@@ -33,7 +33,7 @@
     { id: "logs", label: "Service Logs" },
   ];
 
-  const LOG_SOURCES = ["serve", "edge", "ddns", "slacker", "sync", "nebula"] as const;
+  const LOG_SOURCES = ["serve", "edge", "ddns", "sync", "nebula"] as const;
   const logSourceItems = LOG_SOURCES.map((name) => ({ id: name, label: name }));
 
   const LOG_LINE_COUNTS = [100, 150, 300, 500] as const;

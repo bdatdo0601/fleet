@@ -207,3 +207,111 @@ func TestOnboardSecretsMissingRequiredFieldsError(t *testing.T) {
 		t.Fatalf("unexpected error string: %q", missingErr.Error())
 	}
 }
+
+func TestOnboardSecretsProfilesAndResolveServiceEnv(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	if err := os.WriteFile(paths.OPServiceAccountTokenPath(stateDir), []byte("ops_test_tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inst := InstalledPlugin{
+		Dir: filepath.Join(stateDir, "plugins", "slacker"),
+		Manifest: Manifest{
+			Name:    "slacker",
+			Version: "1.0.0",
+			Secrets: &SecretsConfig{
+				Vault:    "FleetAgent",
+				Item:     "plugin-slacker",
+				Profiles: []string{"purplefish", "personal"},
+				Fields: []SecretFieldSpec{
+					{Env: "APP_TOKEN", Field: "app_token", Required: true},
+					{Env: "USER_TOKEN", Field: "user_token", Required: true},
+					{Env: "BOT_TOKEN", Field: "bot_token", Required: false},
+				},
+			},
+		},
+	}
+
+	stored := map[string]string{}
+	runner := func(_ context.Context, _ []string, name string, args ...string) ([]byte, []byte, error) {
+		if name != "op" || len(args) == 0 {
+			return nil, nil, errors.New("unexpected command")
+		}
+		switch args[0] {
+		case "whoami":
+			return []byte(`{"user":"service"}`), nil, nil
+		case "vault":
+			return []byte(`{"name":"FleetAgent"}`), nil, nil
+		case "item":
+			if args[1] == "get" {
+				if len(stored) == 0 {
+					return nil, []byte("not found"), errors.New("exit 1")
+				}
+				return []byte(`{"id":"item-1"}`), nil, nil
+			}
+			for _, a := range args {
+				if k, v, ok := strings.Cut(a, "="); ok {
+					fieldName, _, _ := strings.Cut(k, "[")
+					stored[fieldName] = v
+				}
+			}
+			return []byte(`{"id":"item-1"}`), nil, nil
+		case "read":
+			ref := args[len(args)-1]
+			parts := strings.Split(strings.TrimPrefix(ref, "op://"), "/")
+			if len(parts) == 3 {
+				if val, ok := stored[parts[2]]; ok {
+					return []byte(val), nil, nil
+				}
+			}
+			return nil, []byte("missing"), errors.New("exit 1")
+		}
+		return nil, nil, errors.New("unexpected op args")
+	}
+
+	sum1, err := OnboardSecrets(context.Background(), stateDir, inst, OnboardOpts{
+		Profile: "purplefish",
+		Overrides: map[string]string{
+			"app_token":  "xapp-pf",
+			"user_token": "xoxp-pf",
+			"bot_token":  "xoxb-pf",
+		},
+		Runner: runner,
+	})
+	if err != nil {
+		t.Fatalf("OnboardSecrets purplefish failed: %v", err)
+	}
+	if sum1.Profile != "purplefish" || stored["purplefish__app_token"] != "xapp-pf" {
+		t.Fatalf("unexpected purplefish onboard: sum=%+v stored=%+v", sum1, stored)
+	}
+
+	_, err = OnboardSecrets(context.Background(), stateDir, inst, OnboardOpts{
+		Profile: "personal",
+		Overrides: map[string]string{
+			"APP_TOKEN":  "xapp-me",
+			"USER_TOKEN": "xoxp-me",
+		},
+		Runner: runner,
+	})
+	if err != nil {
+		t.Fatalf("OnboardSecrets personal failed: %v", err)
+	}
+
+	env, err := ResolveServiceEnv(context.Background(), stateDir, inst, runner)
+	if err != nil {
+		t.Fatalf("ResolveServiceEnv failed: %v", err)
+	}
+	joined := strings.Join(env, "\n")
+	for _, want := range []string{
+		"FLEET_SECRET_PROFILES=purplefish,personal",
+		"PURPLEFISH_APP_TOKEN=xapp-pf",
+		"PURPLEFISH_USER_TOKEN=xoxp-pf",
+		"PURPLEFISH_BOT_TOKEN=xoxb-pf",
+		"PERSONAL_APP_TOKEN=xapp-me",
+		"PERSONAL_USER_TOKEN=xoxp-me",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in resolved env:\n%s", want, joined)
+		}
+	}
+}

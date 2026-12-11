@@ -64,7 +64,7 @@ describe('App shell routing and admin console integration', () => {
     await fireEvent.keyDown(document, { key: 'Escape' });
   });
 
-  it('navigates across Devices, Skills, Slacker, and System routes and submits mutations', async () => {
+  it('navigates across Devices, Skills, Telemetry, and System routes and submits mutations', async () => {
     testServer.use(
       http.get('/v1/devices', () =>
         HttpResponse.json({
@@ -117,10 +117,6 @@ describe('App shell routing and admin console integration', () => {
     window.location.hash = '#skills';
     window.dispatchEvent(new HashChangeEvent('hashchange'));
     await screen.findByText('fleet-deploy');
-
-    window.location.hash = '#slacker';
-    window.dispatchEvent(new HashChangeEvent('hashchange'));
-    await screen.findByText(/Listener Status/i);
 
     window.location.hash = '#telemetry';
     window.dispatchEvent(new HashChangeEvent('hashchange'));

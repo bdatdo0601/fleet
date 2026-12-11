@@ -91,9 +91,7 @@ func restartAndVerifyLighthouse(opts LighthouseUpdateOpts, targetBin, prevBin, o
 			}
 		}
 		if LaunchdLoaded(paths.SlackerLabel) {
-			if err := InstallSlackerDaemon(targetBin, owner, stateDir, stateDir); err != nil {
-				daemonErrs = append(daemonErrs, fmt.Errorf("slacker daemon: %w", err))
-			}
+			_ = UninstallDaemon(paths.SlackerLabel)
 		}
 		if LaunchdLoaded(paths.EdgeLabel) {
 			if err := InstallEdgeDaemon(targetBin, stateDir, stateDir); err != nil {

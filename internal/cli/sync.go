@@ -634,7 +634,7 @@ func ensureLighthousePublishedRelease(cio *IO, stamp string, node client.NodeCon
 // restartStaleLighthouseDaemons restarts lighthouse daemons that still run a replaced fleet binary.
 func restartStaleLighthouseDaemons(cio *IO, stamp string) {
 	restarted, err := system.RestartStaleDaemons(paths.InstalledBinaryPath(),
-		paths.ServeLabel, paths.AssistantLabel, paths.SlackerLabel, paths.EdgeLabel, paths.DDNSLabel, paths.ProxyLabel)
+		paths.ServeLabel, paths.AssistantLabel, paths.EdgeLabel, paths.DDNSLabel, paths.ProxyLabel)
 	if len(restarted) > 0 {
 		cio.printf("%s restarted %s (binary updated)\n", stamp, strings.Join(restarted, ", "))
 	}

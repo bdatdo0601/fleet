@@ -61,15 +61,6 @@ export interface ExtendedOverviewData extends OverviewData {
     online?: number;
     total?: number;
   };
-  slacker?: {
-    enabled?: boolean;
-    configured?: boolean;
-    listener_connected?: boolean;
-    connected?: boolean;
-    accounts?: number;
-    channels?: number;
-    failed_jobs?: number;
-  };
   ca?: {
     ca_id?: string;
     fingerprint?: string;
@@ -150,42 +141,6 @@ export interface SkillRecord {
   source?: {
     source?: string;
   };
-}
-
-export interface SlackerAccount {
-  id: string;
-  enabled?: boolean;
-  allow_unmapped_send?: boolean;
-  allow_self_events?: boolean;
-  authorized_user_id?: string;
-  authorized_user?: string;
-  team_name?: string;
-  team_id?: string;
-  app_token_hint?: string;
-  user_token_hint?: string;
-  bot_token_hint?: string;
-  bot_user?: string;
-  bot_user_id?: string;
-  has_app_token?: boolean;
-  has_user_token?: boolean;
-  has_bot_token?: boolean;
-}
-
-export interface SlackerChannelRow {
-  account: string;
-  channel_id: string;
-  channel_name?: string;
-  device?: string;
-  devices: string[];
-  strategy: string;
-  policy: string;
-  repo_path: string;
-  use_tmux?: boolean;
-}
-
-export interface SlackerEmojiRow {
-  emoji: string;
-  harness: string;
 }
 
 export interface NebulaStatus {
@@ -392,89 +347,6 @@ export function filterSkills(skills: SkillRecord[], query: string) {
       sk.source?.source,
     ].some((v) => (v || '').toLowerCase().includes(q))
   );
-}
-
-export function formatSlackerAccountTokens(a: SlackerAccount) {
-  const botSuffix = a.bot_token_hint
-    ? ` · bot:${a.bot_token_hint}${a.bot_user || a.bot_user_id ? ` (${a.bot_user || a.bot_user_id})` : ''}`
-    : '';
-
-  return `app:${a.app_token_hint || '-'} · user:${a.user_token_hint || '-'}${botSuffix}`;
-}
-
-export type SlackerChannelPayload = {
-  account: string;
-  channel_id: string;
-  channel_name: string;
-  device: string;
-  devices: string[];
-  strategy: string;
-  policy: string;
-  repo_path: string;
-  use_tmux: boolean;
-};
-
-function toSlackerChannelEntry(ch: SlackerChannelRow) {
-  const cid = (ch.channel_id || '').trim();
-
-  if (!cid) {
-    return null;
-  }
-
-  const acct = (ch.account || 'default').trim();
-  const devs: string[] = [];
-
-  for (const dev of Array.isArray(ch.devices) ? ch.devices : []) {
-    const trimmed = dev.trim();
-
-    if (trimmed) {
-      devs.push(trimmed);
-    }
-  }
-
-  const key = acct === 'default' ? cid : `${acct}:${cid}`;
-
-  const value: SlackerChannelPayload = {
-    account: acct,
-    channel_id: cid,
-    channel_name: (ch.channel_name || '').trim(),
-    device: devs.length === 1 ? devs[0] : '',
-    devices: devs,
-    strategy: (ch.strategy || '').trim(),
-    policy: (ch.policy || '').trim(),
-    repo_path: (ch.repo_path || '').trim(),
-    use_tmux: Boolean(ch.use_tmux),
-  };
-
-  return [key, value] as const;
-}
-
-export function buildSlackerChannelsPayload(channels: SlackerChannelRow[]) {
-  const chMap: { [key: string]: SlackerChannelPayload } = {};
-
-  for (const ch of channels) {
-    const entry = toSlackerChannelEntry(ch);
-
-    if (entry) {
-      chMap[entry[0]] = entry[1];
-    }
-  }
-
-  return chMap;
-}
-
-export function buildSlackerEmojisPayload(emojis: SlackerEmojiRow[]) {
-  const emMap: { [key: string]: string } = {};
-
-  for (const e of emojis) {
-    const name = (e.emoji || '').trim();
-
-    if (name) {
-      emMap[name] = e.harness;
-    }
-  }
-
-  return emMap;
 }
 
 export function formatWatchdogSummary(nebStatus?: NebulaStatus | null) {

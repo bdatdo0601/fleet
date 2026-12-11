@@ -19,7 +19,13 @@ func registerEventRoutes(
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/events", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+	mux.HandleFunc("GET /v1/events", route(false, handleListEvents(fleet)))
+	mux.HandleFunc("POST /v1/events", route(false, handlePublishEvent(fleet)))
+	mux.HandleFunc("GET /v1/events/stream", route(false, handleEventSSE(fleet)))
+}
+
+func handleListEvents(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		if fleet.Events == nil {
 			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
 		}
@@ -63,9 +69,11 @@ func registerEventRoutes(
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return nil
-	}))
+	}
+}
 
-	mux.HandleFunc("POST /v1/events", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+func handlePublishEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		if fleet.Events == nil {
 			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
 		}
@@ -105,6 +113,9 @@ func registerEventRoutes(
 			src = "device:" + c.Name
 			actor = c.Name
 			chHint = ""
+			if req.Payload != nil {
+				delete(req.Payload, "origin_plugin")
+			}
 		}
 		ev, created, err := fleet.Events.Publish(events.Event{
 			Type:        evType,
@@ -123,9 +134,7 @@ func registerEventRoutes(
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event": ev, "created": created})
 		return nil
-	}))
-
-	mux.HandleFunc("GET /v1/events/stream", route(false, handleEventSSE(fleet)))
+	}
 }
 
 func serveEventSSE(

@@ -1,4 +1,4 @@
-package slacker
+package slackerplugin
 
 import (
 	"bytes"
@@ -14,6 +14,7 @@ import (
 	"time"
 )
 
+// DefaultSlackBaseURL is the Slack Web API base URL.
 const DefaultSlackBaseURL = "https://slack.com/api"
 
 // SlackClient calls Slack Web API endpoints using user, bot, or app-level tokens.
@@ -127,14 +128,18 @@ type PostedMessage struct {
 }
 
 func (c *SlackClient) httpClient() *http.Client {
-	if c.HTTPClient != nil {
+	if c != nil && c.HTTPClient != nil {
 		return c.HTTPClient
 	}
 	return &http.Client{Timeout: 15 * time.Second}
 }
 
 func (c *SlackClient) apiBase() string {
-	return strings.TrimRight(cmp.Or(c.BaseURL, DefaultSlackBaseURL), "/")
+	base := ""
+	if c != nil {
+		base = c.BaseURL
+	}
+	return strings.TrimRight(cmp.Or(base, DefaultSlackBaseURL), "/")
 }
 
 func (c *SlackClient) doAPI(ctx context.Context, method, path, token string, out any) error {
@@ -251,6 +256,22 @@ func (c *SlackClient) PostMessage(ctx context.Context, token, channelID, text, t
 	return out, nil
 }
 
+// AddReaction adds an emoji reaction to a Slack message via `reactions.add`.
+func (c *SlackClient) AddReaction(ctx context.Context, token, channelID, messageTS, emoji string) error {
+	cleanCh := strings.TrimSpace(channelID)
+	cleanTS := strings.TrimSpace(messageTS)
+	cleanEmoji := NormalizeEmoji(emoji)
+	if cleanCh == "" || cleanTS == "" || cleanEmoji == "" {
+		return newSlackerErr("channel, timestamp, and emoji are required", 400)
+	}
+	payload := map[string]any{
+		"channel":   cleanCh,
+		"timestamp": cleanTS,
+		"name":      cleanEmoji,
+	}
+	return c.doJSONPost(ctx, "/reactions.add", token, payload, nil)
+}
+
 // ListUserChannels returns channels accessible to userToken via `users.conversations`.
 func (c *SlackClient) ListUserChannels(ctx context.Context, userToken string, limit int) ([]SlackChannelInfo, error) {
 	if limit <= 0 {
@@ -269,6 +290,35 @@ func (c *SlackClient) ListUserChannels(ctx context.Context, userToken string, li
 		return nil, err
 	}
 	return res.Channels, nil
+}
+
+// ResolveChannelID resolves a Slack channel ID or "#channel-name" to (channelID, channelName).
+func (c *SlackClient) ResolveChannelID(ctx context.Context, userToken, nameOrID string) (string, string, error) {
+	raw := strings.TrimSpace(nameOrID)
+	if raw == "" {
+		return "", "", newSlackerErr("channel is required", 400)
+	}
+	if slackChannelIDRE.MatchString(raw) {
+		if userToken != "" {
+			name, _ := c.fetchChannelInfo(ctx, userToken, raw)
+			return raw, name, nil
+		}
+		return raw, "", nil
+	}
+	target := strings.TrimPrefix(strings.ToLower(raw), "#")
+	if userToken == "" {
+		return raw, target, nil
+	}
+	channels, err := c.ListUserChannels(ctx, userToken, 500)
+	if err != nil {
+		return "", "", err
+	}
+	for _, ch := range channels {
+		if strings.EqualFold(strings.TrimPrefix(ch.Name, "#"), target) || strings.EqualFold(ch.ID, raw) {
+			return ch.ID, ch.Name, nil
+		}
+	}
+	return "", "", newSlackerErr(fmt.Sprintf("channel %q not found in Slack workspace", nameOrID), 404)
 }
 
 // ReadMessages reads channel history, thread replies, or search results for agent context gathering.
@@ -550,9 +600,18 @@ func (c *SlackClient) fetchUserName(ctx context.Context, userToken, userID strin
 	return cmp.Or(res.User.Profile.DisplayName, res.User.Profile.RealName, res.User.Name)
 }
 
-// FormatTaskPrompt builds the task prompt delivered to `fleet session ... start-task`.
-func FormatTaskPrompt(account string, ev ReactionEvent, msg FetchedMessage, ch ChannelMapping) string {
+// FormatTaskPrompt builds the task prompt delivered to `plugin.action.spawn`.
+func FormatTaskPrompt(account string, ev ReactionEvent, msg FetchedMessage, ch ChannelMapping, em EmojiMapping) string {
 	var b strings.Builder
+
+	if strings.TrimSpace(ch.PromptTemplate) != "" {
+		b.WriteString(strings.TrimSpace(ch.PromptTemplate))
+		b.WriteString("\n\n")
+	}
+	if strings.TrimSpace(em.PromptPrefix) != "" {
+		b.WriteString(strings.TrimSpace(em.PromptPrefix))
+		b.WriteString("\n\n")
+	}
 
 	body := strings.TrimSpace(msg.Message.Text)
 	if body == "" {
@@ -598,6 +657,6 @@ func FormatTaskPrompt(account string, ev ReactionEvent, msg FetchedMessage, ch C
 	if msg.Permalink != "" {
 		fmt.Fprintf(&b, "Link: %s\n", msg.Permalink)
 	}
-	b.WriteString("Use `fleet_slack_read` for more channel/thread context or `fleet_slack_send` to reply.\n")
+	fmt.Fprintf(&b, "Use `%s` for more channel/thread context or `%s` to reply.\n", ReadToolName, SendToolName)
 	return b.String()
 }

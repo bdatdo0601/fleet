@@ -24,7 +24,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/render"
-	"github.com/bdatdo0601/fleet/internal/slacker"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
 
@@ -145,27 +144,25 @@ type ApproveOpts struct {
 	Replace    bool   `json:"replace"`
 }
 
-// Fleet coordinates CA keys, the device registry, the agent session hub, shared memory, and Slacker.
+// Fleet coordinates CA keys, the device registry, the agent session hub, shared memory, and plugins.
 type Fleet struct {
-	Root              string
-	CAKey             string
-	CACrt             string
-	AgentConfigPath   string
-	SlackerConfigPath string
-	Registry          *registry.Registry
-	Agents            *agents.Hub
-	Broker            *agents.NodeBroker
-	Memory            *memory.Store
-	Curator           *memory.Curator
-	Embedder          *memory.Embedder
-	Slacker           *slacker.Store
-	SlackClient       *slacker.SlackClient
-	Events            *events.Bus
-	PluginWebhooks    *PluginWebhookDispatcher
-	EdgeToken         string
-	AdminToken        string
-	OnAgentProgress   func(agents.Session)
-	OnAgentAttention  func(source, id, state string)
+	Root             string
+	CAKey            string
+	CACrt            string
+	AgentConfigPath  string
+	Registry         *registry.Registry
+	Agents           *agents.Hub
+	Broker           *agents.NodeBroker
+	Memory           *memory.Store
+	Curator          *memory.Curator
+	Embedder         *memory.Embedder
+	Events           *events.Bus
+	PluginWebhooks   *PluginWebhookDispatcher
+	PluginStreams    *PluginStreamIngester
+	EdgeToken        string
+	AdminToken       string
+	OnAgentProgress  func(agents.Session)
+	OnAgentAttention func(source, id, state string)
 	// ReleaseAnchor overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedAnchor().
 	ReleaseAnchor *release.TrustAnchor
 	// ReleaseDir overrides paths.ReleaseDir() (tests only); empty uses paths.ReleaseDir().
@@ -179,7 +176,7 @@ type Fleet struct {
 	IdentifyOverride func(peerIP string) *registry.Device // optional hook for tests
 }
 
-// OpenRegistryOnly opens only fleet.db (without agents, memory, slacker, events, or assistant DBs).
+// OpenRegistryOnly opens only fleet.db (without agents, memory, events, or assistant DBs).
 // Use this from lightweight lighthouse CLI commands (such as ddns/tls) so they do not contend
 // with or mutate live daemon state in other SQLite databases.
 func OpenRegistryOnly(root string) (*Fleet, error) {
@@ -191,13 +188,12 @@ func OpenRegistryOnly(root string) (*Fleet, error) {
 		return nil, err
 	}
 	return &Fleet{
-		Root:              root,
-		CAKey:             filepath.Join(root, "ca.key"),
-		CACrt:             filepath.Join(root, "ca.crt"),
-		AgentConfigPath:   filepath.Join(root, "agents.json"),
-		SlackerConfigPath: filepath.Join(root, "slacker.json"),
-		Registry:          reg,
-		Broker:            agents.NewNodeBroker(),
+		Root:            root,
+		CAKey:           filepath.Join(root, "ca.key"),
+		CACrt:           filepath.Join(root, "ca.crt"),
+		AgentConfigPath: filepath.Join(root, "agents.json"),
+		Registry:        reg,
+		Broker:          agents.NewNodeBroker(),
 	}, nil
 }
 
@@ -221,16 +217,8 @@ func Open(root string) (*Fleet, error) {
 		_ = reg.Close()
 		return nil, err
 	}
-	slk, err := slacker.Open(filepath.Join(root, "slacker.db"))
-	if err != nil {
-		_ = mem.Close()
-		_ = hub.Close()
-		_ = reg.Close()
-		return nil, err
-	}
 	evBus, err := events.Open(filepath.Join(root, "events.db"))
 	if err != nil {
-		_ = slk.Close()
 		_ = mem.Close()
 		_ = hub.Close()
 		_ = reg.Close()
@@ -241,21 +229,20 @@ func Open(root string) (*Fleet, error) {
 	curator.SetTrustedDeviceFunc(func(device string) bool { return isTrustedAdminDevice(reg, device) })
 	mem.SetQueryEmbedder(embedder.QueryEmbedFunc())
 	f := &Fleet{
-		Root:              root,
-		CAKey:             filepath.Join(root, "ca.key"),
-		CACrt:             filepath.Join(root, "ca.crt"),
-		AgentConfigPath:   filepath.Join(root, "agents.json"),
-		SlackerConfigPath: filepath.Join(root, "slacker.json"),
-		Registry:          reg,
-		Agents:            hub,
-		Broker:            agents.NewNodeBroker(),
-		Memory:            mem,
-		Curator:           curator,
-		Embedder:          embedder,
-		Slacker:           slk,
-		Events:            evBus,
-		PluginWebhooks:    NewPluginWebhookDispatcher(evBus, root, nil),
+		Root:            root,
+		CAKey:           filepath.Join(root, "ca.key"),
+		CACrt:           filepath.Join(root, "ca.crt"),
+		AgentConfigPath: filepath.Join(root, "agents.json"),
+		Registry:        reg,
+		Agents:          hub,
+		Broker:          agents.NewNodeBroker(),
+		Memory:          mem,
+		Curator:         curator,
+		Embedder:        embedder,
+		Events:          evBus,
+		PluginWebhooks:  NewPluginWebhookDispatcher(evBus, root, nil),
 	}
+	f.PluginStreams = NewPluginStreamIngester(f)
 	f.wireEvents()
 	f.backfillPathsOnce()
 	return f, nil
@@ -272,17 +259,6 @@ func (f *Fleet) backfillPathsOnce() {
 		for dev, dc := range cfg.Devices {
 			if dc.WorkspaceDir != "" {
 				_ = f.Agents.RecordPath(dev, dc.WorkspaceDir, "", "agent_config", false)
-			}
-		}
-	}
-	if cfg, err := slacker.LoadConfig(f.SlackerConfigPath); err == nil {
-		if rCfg, rErr := agents.LoadRoutingConfig(f.AgentConfigPath); rErr == nil {
-			for _, ch := range cfg.Channels {
-				for _, dev := range rCfg.EffectiveDevices(slacker.EffectiveChannelDevices(ch)) {
-					if resolved, pErr := rCfg.ResolveRepoPath(dev, ch.RepoPath); pErr == nil && resolved != "" {
-						_ = f.Agents.RecordPath(dev, resolved, agents.RepoNameFromPath(resolved), "slacker_config", false)
-					}
-				}
 			}
 		}
 	}
@@ -312,7 +288,7 @@ func Initialize(opts InitOpts) (*Fleet, error) {
 	caKey := filepath.Join(root, "ca.key")
 	caCrt := filepath.Join(root, "ca.crt")
 	cleanupFiles := func() {
-		for _, base := range []string{"ca.key", "ca.crt", "fleet.db", "agents.db", "memory.db", "slacker.db", "assistant.db"} {
+		for _, base := range []string{"ca.key", "ca.crt", "fleet.db", "agents.db", "memory.db", "assistant.db"} {
 			p := filepath.Join(root, base)
 			_ = os.Remove(p)
 			if strings.HasSuffix(base, ".db") {
@@ -389,6 +365,9 @@ func (f *Fleet) Close() error {
 	if f.PluginWebhooks != nil {
 		f.PluginWebhooks.Stop()
 	}
+	if f.PluginStreams != nil {
+		f.PluginStreams.Stop()
+	}
 	if f.Registry != nil {
 		if err := f.Registry.Close(); err != nil {
 			errs = append(errs, err)
@@ -401,11 +380,6 @@ func (f *Fleet) Close() error {
 	}
 	if f.Memory != nil {
 		if err := f.Memory.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if f.Slacker != nil {
-		if err := f.Slacker.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

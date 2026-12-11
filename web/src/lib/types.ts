@@ -49,23 +49,12 @@ export interface OverviewAssistantSummary {
   unread_digest?: number;
 }
 
-export interface OverviewSlackerSummary {
-  enabled?: boolean;
-  configured?: boolean;
-  listener_connected?: boolean;
-  connected?: boolean;
-  accounts?: number;
-  channels?: number;
-  failed_jobs?: number;
-}
-
 export interface OverviewData {
   caller: CallerInfo;
   devices?: OverviewDevicesSummary;
   agents?: OverviewAgentsSummary;
   memory?: OverviewMemorySummary;
   assistant?: OverviewAssistantSummary;
-  slacker?: OverviewSlackerSummary;
   usage?: UsageSummary;
 }
 

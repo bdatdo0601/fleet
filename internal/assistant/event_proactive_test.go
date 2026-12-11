@@ -179,6 +179,7 @@ func TestEventAwareHeartbeatDigestAndActionPrompt(t *testing.T) {
 	})
 	_, _, _ = deps.PublishEvent(events.Event{
 		Type: "slack.self", Severity: "info", Source: "slack:socket:work", Subject: "slack:C1", Title: "Own Slack message",
+		Payload: makeConvPayload("slack", "work", "C1", "channel", "", "1", "1", "self", map[string]any{"is_self": true}),
 	})
 	prompt, maxID, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now())
 	if !ok || maxID != 2 || !strings.Contains(prompt, "Unread Event Digest") || !strings.Contains(prompt, "PR #15 merged") {
@@ -454,6 +455,7 @@ func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	eng.enqueueProactiveBatch(events.Event{
 		ID: 91, Type: "slack.dm", Severity: "warn", Subject: "slack:D1:1", Title: "Slack DM from teammate",
+		Payload: makeConvPayload("slack", "work", "D1", "im", "", "1", "1", "dm", map[string]any{"is_dm": true}),
 	}, t0)
 	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(45*time.Second), false) {
 		t.Fatal("expected solo slack.dm to flush after debounce")
@@ -615,14 +617,14 @@ func TestEventLogLastAssistantSweepDwellFYISalienceAndMutes(t *testing.T) {
 	// 2. Broadcast-without-direct-mention and bot Slack messages stay below wake threshold (5.0).
 	bcastWeight := eventSalienceWeight(EventProactiveConfig{}, events.Event{
 		Type:    "slack.mention",
-		Payload: map[string]any{"is_broadcast": true, "direct_mention": false},
+		Payload: makeConvPayload("slack", "work", "C1", "channel", "", "1", "1", "mention", map[string]any{"is_broadcast": true, "is_mention": false}),
 	})
 	if bcastWeight != 1.0 {
 		t.Fatalf("expected broadcast Slack mention weight 1.0, got %v", bcastWeight)
 	}
 	botWeight := eventSalienceWeight(EventProactiveConfig{}, events.Event{
 		Type:    "slack.dm",
-		Payload: map[string]any{"bot_id": "B123"},
+		Payload: makeConvPayload("slack", "work", "D1", "im", "", "1", "1", "dm", map[string]any{"is_bot": true}),
 	})
 	if botWeight != 1.5 {
 		t.Fatalf("expected Slack bot message weight 1.5, got %v", botWeight)
@@ -1462,7 +1464,7 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 	eng.enqueueProactiveBatch(events.Event{
 		ID: 201, Type: "slack.mention", Severity: "warn", Source: "slack:socket:purplefish",
 		Subject: "slack:purplefish:C0AMXGAV47L:179675.100", Title: "Mention in #fillet-packet-review",
-		Payload: map[string]any{"account": "purplefish", "channel_id": "C0AMXGAV47L", "thread_ts": "179675.100", "ts": "179675.100"},
+		Payload: makeConvPayload("slack", "purplefish", "C0AMXGAV47L", "channel", "179675.100", "179675.100", "179675.100", "mention", map[string]any{"is_mention": true}),
 	}, t0)
 	eng.enqueueProactiveBatch(events.Event{
 		ID: 202, Type: "github.ci.failed", Severity: "error", Source: "github",
@@ -1471,7 +1473,7 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 	eng.enqueueProactiveBatch(events.Event{
 		ID: 203, Type: "slack.message", Severity: "info", Source: "slack:socket:purplefish",
 		Subject: "slack:purplefish:C07TCN6EB6E:179676.200", Title: "Minor note",
-		Payload: map[string]any{"account": "purplefish", "channel_id": "C07TCN6EB6E", "thread_ts": "179676.200", "ts": "179676.200"},
+		Payload: makeConvPayload("slack", "purplefish", "C07TCN6EB6E", "channel", "179676.200", "179676.200", "179676.200", "message", nil),
 	}, t0)
 
 	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(45*time.Second), false); !flushed {
@@ -1501,7 +1503,7 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 	if byChannel["work"].ChannelID != "work" || byChannel["general"].ChannelID != "general" {
 		t.Fatalf("expected separate routed channels #work and #general, got %+v", byChannel)
 	}
-	if !strings.Contains(byChannel["work"].PayloadJSON, "slack_bindings") || strings.Contains(byChannel["work"].PayloadJSON, "github:bdatdo0601/fleet#88") {
+	if !strings.Contains(byChannel["work"].PayloadJSON, "conversation_bindings") || strings.Contains(byChannel["work"].PayloadJSON, "github:bdatdo0601/fleet#88") {
 		t.Fatalf("expected #work batch payload isolated to Slack event, got %s", byChannel["work"].PayloadJSON)
 	}
 	if !strings.Contains(byChannel["general"].PayloadJSON, "ops_bindings") || strings.Contains(byChannel["general"].PayloadJSON, "C0AMXGAV47L") {
@@ -1888,7 +1890,7 @@ func TestExplicitChannelRouteIsolatesFuzzyTopicCandidatesAndPreservesBindings(t 
 		Type:    "slack.message",
 		Subject: "slack:purplefish:C0AMXGAV47L:1796825614.346509",
 		Title:   "Slack message in C0AMXGAV47L",
-		Payload: map[string]any{"account": "purplefish", "channel_id": "C0AMXGAV47L", "ts": "1796825614.346509"},
+		Payload: makeConvPayload("slack", "purplefish", "C0AMXGAV47L", "channel", "", "1796825614.346509", "1796825614.346509", "message", nil),
 	}}
 	state := map[string]any{}
 	boundTop, candMap, _ := eng.prepareTriageTopicState(eng.Config().Events, slackBatch, state)
@@ -1919,7 +1921,7 @@ func TestExplicitChannelRouteIsolatesFuzzyTopicCandidatesAndPreservesBindings(t 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	slackBatch[0].Payload["thread_ts"] = "1796825614.346509"
+	slackBatch[0].Payload["conversation"].(map[string]any)["thread_id"] = "1796825614.346509"
 	bound, _, _ := eng.prepareTriageTopicState(eng.Config().Events, slackBatch, map[string]any{})
 	if bound == nil || bound.ID != genTop.ID {
 		t.Fatalf("expected explicit Slack binding to resolve cross-channel topic %s, got %+v", genTop.ID, bound)
@@ -2173,7 +2175,7 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 	// Same-trust bound Slack mention on same topic -> coalesces with Partition A!
 	eng.enqueueProactiveBatch(events.Event{
 		ID: 1602, Type: "slack.mention", Severity: "warn", Source: "trusted-ci", Subject: "slack:work:C55:55.1", Title: "Trusted Slack mention",
-		Payload: map[string]any{"account": "work", "channel_id": "C55", "thread_ts": "55.1", "ts": "55.1"},
+		Payload: makeConvPayload("slack", "work", "C55", "channel", "55.1", "55.1", "55.1", "mention", map[string]any{"is_mention": true}),
 	}, t0.Add(10*time.Second))
 	// Untrusted event on the SAME bound topic at t0+50s -> MUST stay in separate untrusted partition AND not reset Partition A's debounce!
 	eng.enqueueProactiveBatch(events.Event{
@@ -2274,7 +2276,7 @@ func TestNoisyGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
 		t.Fatalf("expected github.release burst not to enter pendingBatch, got %d", pendingLen)
 	}
 
-	infoBatch := []events.Event{{ID: 2150, Type: "slack.message", Severity: "info", Subject: "slack:work:C1:1"}}
+	infoBatch := []events.Event{{ID: 2150, Type: "slack.message", Severity: "info", Subject: "slack:work:C1:1", Payload: makeConvPayload("slack", "work", "C1", "channel", "", "1", "1", "message", nil)}}
 	if res := eng.triageEventBatchWithSystem1(t.Context(), infoBatch, 1.0); res.Decision != "fyi" {
 		t.Fatalf("expected unrecognized triage fallback for info batch to be fyi, got %q", res.Decision)
 	}
@@ -2324,12 +2326,12 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 		t.Fatalf("expected first triaged idle event to wake inbox, got %+v", inbox1)
 	}
 
-	// Second wake in the same hour (slack.reconcile_ambiguous) must hit wake budget and defer to unread digest.
+	// Second wake in the same hour (conversation.reconcile_ambiguous) must hit wake budget and defer to unread digest.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:          2202,
-		Type:        "slack.reconcile_ambiguous",
+		Type:        "conversation.reconcile_ambiguous",
 		Severity:    "warn",
-		Source:      "slack_reconcile",
+		Source:      "conversation_reconcile",
 		Subject:     "slack:work:C10:100.1",
 		ChannelHint: "general",
 		Title:       "Ambiguous Slack update",
@@ -2337,11 +2339,11 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 	})
 	inbox2, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox2) != 1 {
-		t.Fatalf("expected wake budget to suppress slack.reconcile_ambiguous wake, got %+v", inbox2)
+		t.Fatalf("expected wake budget to suppress conversation.reconcile_ambiguous wake, got %+v", inbox2)
 	}
 	unread, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
 	if !slices.ContainsFunc(unread, func(d DigestItem) bool { return d.Subject == "slack:work:C10:100.1" }) {
-		t.Fatalf("expected deferred slack.reconcile_ambiguous in unread digest, got %+v", unread)
+		t.Fatalf("expected deferred conversation.reconcile_ambiguous in unread digest, got %+v", unread)
 	}
 
 	// Second triaged idle transition within the same hour must also defer to unread digest.

@@ -41,19 +41,10 @@ var defaultSalienceWeights = map[string]float64{
 	"github.ci.failed":                5.5,
 	"github.pr.review_requested":      5.0,
 	"github.pr.changes_requested":     5.0,
-	"slack.mention":                   5.0,
-	"slack.delegation":                5.0,
-	"slack.dm":                        5.0,
-	"slack.self":                      0.0,
-	"slack.reply":                     0.0,
-	"slack.reaction":                  0.0,
-	"slack.message_deleted":           0.0,
 	"github.pr.comment":               1.5,
 	"github.issue.comment":            1.5,
 	"github.pr.review_submitted":      1.5,
 	"github.pr.opened":                1.0,
-	"slack.message":                   1.0,
-	"slack.webhook":                   1.0,
 	"external.event":                  1.0,
 	"github.push":                     0.0,
 	"github.star":                     0.0,
@@ -156,12 +147,20 @@ func eventSalienceWeight(cfg EventProactiveConfig, ev events.Event) float64 {
 		}
 		return 0.0
 	}
-	if strings.HasPrefix(evType, "slack.") {
-		if boolVal(ev.Payload["is_broadcast"]) && !boolVal(ev.Payload["direct_mention"]) {
+	if conv, ok := extractConversationPayload(ev); ok {
+		if conv.IsBroadcast && !conv.IsMention {
 			return 1.0
 		}
-		if strings.TrimSpace(strVal(ev.Payload["bot_id"])) != "" {
+		if conv.IsBot {
 			return 1.5
+		}
+		switch conv.Signal {
+		case "mention", "delegation", "dm", "reaction_unmapped":
+			return 5.0
+		case "self", "reply", "reaction", "message_deleted":
+			return 0.0
+		case "message", "webhook":
+			return 1.0
 		}
 	}
 	if w, ok := defaultSalienceWeights[evType]; ok {
@@ -412,7 +411,10 @@ func (e *Engine) enqueueProactiveBatch(ev events.Event, now time.Time) {
 }
 
 func (e *Engine) shouldDebounceImmediate(cfg EventsConfig, action string, ev events.Event, now time.Time) bool {
-	if ev.Subject == "" || ev.Type == "agent.watch" || ev.Type == "agent.handoff" || ev.Type == "slack.delegation" || ev.Type == "slack.reconcile_ambiguous" || ev.Severity == "critical" {
+	if conv, ok := extractConversationPayload(ev); ok && (conv.IsDelegation || conv.Signal == "reconcile_ambiguous") {
+		return false
+	}
+	if ev.Subject == "" || ev.Type == "agent.watch" || ev.Type == "agent.handoff" || ev.Severity == "critical" {
 		return false
 	}
 	if action != routeWakeOps && action != routeTriage {
@@ -538,8 +540,8 @@ type proactiveBatchPartition struct {
 
 func proactiveEventGroupKey(cfg EventsConfig, ev events.Event) string {
 	ch := resolveEventTargetChannel(cfg, ev)
-	if b, ok := extractSlackBindingFromEvent(ev); ok {
-		return ch + "|slack|" + strings.ToLower(b.Account+":"+b.ChannelID+":"+b.ThreadTS)
+	if b, ok := extractConversationBindingFromEvent(ev); ok {
+		return ch + "|" + b.Provider + "|" + strings.ToLower(b.Account+":"+b.ChannelID+":"+b.ThreadTS)
 	}
 	if ob, ok := extractOpsBindingFromEvent(ev); ok {
 		switch ob.Provider {
@@ -940,8 +942,8 @@ func (e *Engine) findBoundTopicForEvent(ev events.Event) (*Topic, bool) {
 			return top, true
 		}
 	}
-	if b, ok := extractSlackBindingFromEvent(ev); ok {
-		if top, found := e.findBoundSlackTopic(evType, b); found {
+	if b, ok := extractConversationBindingFromEvent(ev); ok {
+		if top, found := e.findBoundConversationTopic(ev, b); found {
 			return top, true
 		}
 	}
@@ -974,15 +976,16 @@ func (e *Engine) findBoundAgentTopic(ev events.Event) (*Topic, bool) {
 	return nil, false
 }
 
-func (e *Engine) findBoundSlackTopic(evType string, b TopicBinding) (*Topic, bool) {
-	matches, err := e.store.FindOngoingTopicsBySlackBinding(b.Account, b.ChannelID, b.ThreadTS, b.LastTS)
+func (e *Engine) findBoundConversationTopic(ev events.Event, b TopicBinding) (*Topic, bool) {
+	matches, err := e.store.FindOngoingTopicsByConversation(b.Provider, b.Account, b.ChannelID, b.ThreadTS, b.LastTS)
 	if err != nil || len(matches) == 0 {
 		return nil, false
 	}
+	conv, _ := extractConversationPayload(ev)
 	for _, m := range matches {
 		isExact := (b.ThreadTS != "" && (m.ThreadTS == b.ThreadTS || m.RootTS == b.ThreadTS)) ||
 			(b.LastTS != "" && (m.RootTS == b.LastTS || (m.ThreadTS != "" && m.ThreadTS == b.LastTS)))
-		if isExact || evType == "slack.dm" || b.ChannelType == "im" || b.ChannelType == "mpim" {
+		if isExact || conv.IsDM || b.ChannelType == "im" || b.ChannelType == "mpim" {
 			if top, tErr := e.store.GetTopic(m.TopicID); tErr == nil && top != nil && top.Status == TopicStatusOngoing {
 				return top, true
 			}
@@ -1007,10 +1010,10 @@ func (e *Engine) bindBatchTopicsAndSessions(topicID string, batch []events.Event
 	if e == nil || e.store == nil || strings.TrimSpace(topicID) == "" || len(batch) == 0 {
 		return
 	}
-	bindings := extractSlackBindingsFromEvents(batch)
+	bindings := extractConversationBindingsFromEvents(batch)
 	opsBindings := extractOpsBindingsFromEvents(batch)
 	if len(bindings) > 0 {
-		e.bindTopicSlackContexts(topicID, bindings)
+		e.bindTopicConversationContexts(topicID, bindings)
 	}
 	if len(opsBindings) > 0 {
 		e.bindTopicOpsContexts(topicID, opsBindings)
@@ -1464,7 +1467,7 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 	}
 
 	chID, topicID := e.resolveBatchTargetChannelAndTopic(batch, res)
-	bindings := extractSlackBindingsFromEvents(batch)
+	bindings := extractConversationBindingsFromEvents(batch)
 	opsBindings := extractOpsBindingsFromEvents(batch)
 	e.bindBatchTopicsAndSessions(topicID, batch)
 
@@ -1480,7 +1483,7 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 		"topic_summary":   buildEventTopicSummary(batch),
 	}
 	if len(bindings) > 0 {
-		payload["slack_bindings"] = bindings
+		payload["conversation_bindings"] = bindings
 	}
 	if len(opsBindings) > 0 {
 		payload["ops_bindings"] = opsBindings
@@ -1516,7 +1519,18 @@ func buildBatchInboxPromptWithTrust(batch []events.Event, salience float64, deci
 	case "escalate":
 		fmt.Fprintf(&b, "\nInvestigate immediately with read-only tools, then report root cause and fix in #%s using a 1-line headline (<=80 chars) + <=3 short bullets. Call `render_a2ui` (for structured incident/status triage + action buttons) or `render_card` (`choices`) as a tool (never fenced JSON in text) for follow-up actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
 	default:
-		fmt.Fprintf(&b, "\nComplete brief read-only checks first (1-2 targeted calls max, no exploratory loops; use `fleet_slack_read` for Slack events). If the item is already resolved or answered, call `topic_resolve(status=\"done\", reason=\"...\")` and give a 1-line summary. Otherwise present a 1-line headline (<=80 chars) + <=3 short bullets in #%s and call `render_a2ui` or `render_card` (`choices`) as a tool (never fenced JSON in text) with concrete next actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
+		hasUnmappedReaction := false
+		for _, ev := range batch {
+			if conv, ok := extractConversationPayload(ev); ok && conv.Unmapped {
+				hasUnmappedReaction = true
+				break
+			}
+		}
+		if hasUnmappedReaction {
+			fmt.Fprintf(&b, "\nA user reacted in an unconfigured visible channel or with an unmapped emoji. Present a 1-line headline (<=80 chars) + <=3 short bullets in #%s, and call `render_card` (`choices`) offering to either configure routing for this channel/emoji (using the plugin's `set_channel_mapping` / `set_emoji_mapping` MCP tools) or read/investigate the message once (plus `Snooze 4h` and `Mute similar`).", channelID)
+		} else {
+			fmt.Fprintf(&b, "\nComplete brief read-only checks first (1-2 targeted calls max, no exploratory loops; use the conversation read tool for messaging events). If the item is already resolved or answered, call `topic_resolve(status=\"done\", reason=\"...\")` and give a 1-line summary. Otherwise present a 1-line headline (<=80 chars) + <=3 short bullets in #%s and call `render_a2ui` or `render_card` (`choices`) as a tool (never fenced JSON in text) with concrete next actions plus `Snooze 4h` and `Mute similar` (handled with `fleet_events_mute`).", channelID)
+		}
 	}
 	return b.String()
 }

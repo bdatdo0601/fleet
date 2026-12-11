@@ -16,7 +16,6 @@
   import OverviewView from "./views/OverviewView.svelte";
   import PluginsView from "./views/PluginsView.svelte";
   import SkillsView from "./views/SkillsView.svelte";
-  import SlackerView from "./views/SlackerView.svelte";
   import SystemView from "./views/SystemView.svelte";
   import TelemetryView from "./views/TelemetryView.svelte";
 
@@ -139,8 +138,6 @@
       <AgentsView ctx={navCtx} subRoute={appStore.subRoute} />
     {:else if appStore.route === "memory"}
       <MemoryView ctx={navCtx} subRoute={appStore.subRoute} />
-    {:else if appStore.route === "slacker"}
-      <SlackerView ctx={navCtx} subRoute={appStore.subRoute} />
     {:else if appStore.route === "telemetry"}
       <TelemetryView ctx={navCtx} subRoute={appStore.subRoute} />
     {:else if appStore.route === "system"}

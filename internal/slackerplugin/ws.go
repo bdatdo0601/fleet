@@ -1,4 +1,4 @@
-package slacker
+package slackerplugin
 
 import "github.com/bdatdo0601/fleet/internal/ws"
 
@@ -7,5 +7,3 @@ type WSConn = ws.WSConn
 
 // DialWS connects to a ws:// or wss:// endpoint.
 var DialWS = ws.DialWS
-
-var wsAcceptHash = ws.AcceptHash

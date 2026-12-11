@@ -26,8 +26,6 @@ type OwnerCapabilities struct {
 	AgentsControl bool `json:"agents_control"`
 	MemoryRead    bool `json:"memory_read"`
 	MemoryWrite   bool `json:"memory_write"`
-	SlackRead     bool `json:"slack_read"`
-	SlackSend     bool `json:"slack_send"`
 	OPResolve     bool `json:"op_resolve"`
 	OwnerHostExec bool `json:"owner_host_exec"`
 }
@@ -39,8 +37,6 @@ func DefaultOwnerCapabilities() OwnerCapabilities {
 		AgentsControl: true,
 		MemoryRead:    true,
 		MemoryWrite:   true,
-		SlackRead:     true,
-		SlackSend:     true,
 		OPResolve:     true,
 		OwnerHostExec: false,
 	}
@@ -243,7 +239,6 @@ func defaultEventTrust(ev events.Event, evType string, trustedDeviceFn func(stri
 	case strings.HasPrefix(evType, "infra."),
 		strings.HasPrefix(evType, "usage."),
 		strings.HasPrefix(evType, "memory."),
-		evType == "slacker.job",
 		evType == "mcp.oauth":
 		return true, "default:internal"
 	case evType == "agent.watch", evType == "agent.handoff", evType == "agent.transition":
@@ -259,13 +254,12 @@ func defaultEventTrust(ev events.Event, evType string, trustedDeviceFn func(stri
 			}
 		}
 		return false, "default:untrusted_device"
-	case evType == "slack.delegation":
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ev.Source)), "slack:socket:") &&
-			boolVal(ev.Payload["self"]) && boolVal(ev.Payload["bot_mention"]) {
-			return true, "default:authorized_slack_delegation"
-		}
-		return false, "default:external"
 	default:
+		if conv, ok := extractConversationPayload(ev); ok && conv.IsDelegation && conv.AuthorizedDelegation {
+			if strings.TrimSpace(strVal(ev.Payload["origin_plugin"])) != "" {
+				return true, "default:authorized_conversation_delegation"
+			}
+		}
 		return false, "default:external"
 	}
 }

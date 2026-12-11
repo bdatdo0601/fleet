@@ -691,7 +691,11 @@ func TestDigestLedgerReadReceiptsPaginationAndMute(t *testing.T) {
 	if !eventMatchesMutes(events.Event{Type: "slack.message", Subject: "slack:work:C999:1700000099.2"}, mutes) {
 		t.Fatalf("expected mute rule derived from Slack subject to match subsequent channel events, rules=%+v", mutes)
 	}
-	negBias, _ := eng.streamSalienceBias(events.Event{Type: "slack.message", Subject: "slack:work:C999:1700000000.1"})
+	negBias, _ := eng.streamSalienceBias(events.Event{
+		Type:    "slack.message",
+		Subject: "slack:work:C999:1700000000.1",
+		Payload: makeConvPayload("slack", "work", "C999", "channel", "", "1700000000.1", "1700000000.1", "message", nil),
+	})
 	if negBias >= 0 {
 		t.Fatalf("expected negative streamSalienceBias after mute, got %v", negBias)
 	}

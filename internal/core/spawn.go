@@ -31,6 +31,7 @@ func (f *Fleet) effectiveSpawnRPCTimeout() time.Duration {
 // SpawnAgentRequest configures Fleet.SpawnAgent.
 type SpawnAgentRequest struct {
 	Source     string            `json:"source"`
+	Scope      string            `json:"scope,omitempty"`
 	DedupeKey  string            `json:"dedupe_key,omitempty"`
 	MessageKey string            `json:"message_key,omitempty"`
 	Harness    string            `json:"harness"`
@@ -253,9 +254,8 @@ func (f *Fleet) resolveSpawnRepoAndScope(devs []string, sessName string, req Spa
 		}
 	}
 	switch {
-	case req.Source == "slack" && req.Meta != nil && req.Meta["channel_id"] != "":
-		acct := cmp.Or(req.Meta["account"], "default")
-		scope = "slack:" + acct + ":" + req.Meta["channel_id"]
+	case strings.TrimSpace(req.Scope) != "":
+		scope = strings.TrimSpace(req.Scope)
 	case len(devs) > 0:
 		scope = "devs:" + strings.Join(devs, ",")
 	default:
@@ -816,9 +816,9 @@ func (f *Fleet) finalizeSpawnResult(
 	}
 }
 
-// effectiveSpawnPolicy returns explicit if set, defaults Slack-triggered spawns to auto, and otherwise falls back to cfg.
+// effectiveSpawnPolicy returns explicit if set, defaults plugin-triggered spawns to auto, and otherwise falls back to cfg.
 func effectiveSpawnPolicy(cfg agents.RoutingConfig, source, explicit string) string {
-	if explicit == "" && strings.EqualFold(strings.TrimSpace(source), "slack") {
+	if explicit == "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(source)), "plugin:") {
 		return string(session.PolicyAuto)
 	}
 	return cfg.EffectivePolicy(explicit)

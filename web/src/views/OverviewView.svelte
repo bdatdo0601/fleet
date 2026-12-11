@@ -334,31 +334,6 @@ import { reconcileKeyedArray } from "../lib/reconcile";
         </a>
       {/if}
 
-      {#if appStore.isAdmin && ov.slacker}
-        {@const slk = ov.slacker}
-        {@const slkLabel = slk.enabled
-          ? slk.listener_connected
-            ? "Online"
-            : "Enabled"
-          : slk.configured
-            ? "Disabled"
-            : "Not set"}
-        <a
-          href="#slacker"
-          class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-            <h3 class="m-0 text-[14px] font-semibold text-text">Slacker</h3>
-            <Badge
-              text={slkLabel}
-              variant={slk.listener_connected ? "ok" : slk.enabled ? "warn" : "neutral"}
-            />
-          </div>
-          <div class="text-[26px] font-bold tracking-[-0.02em] leading-[1.15]">{slkLabel}</div>
-          <div class="mt-1.5 text-[12px] text-text-soft">{slk.accounts || 0} acct · {slk.channels || 0} ch</div>
-        </a>
-      {/if}
-
       {#if appStore.isAdmin && ov.ca}
         {@const host = ov.settings?.lighthouse_host || server.lighthouse_ip || ""}
         {@const port = ov.settings?.lighthouse_port || "443"}

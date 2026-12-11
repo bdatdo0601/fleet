@@ -143,16 +143,16 @@ func (e *Engine) bindTopicOpsContextsFromPayload(topicID string, payload map[str
 }
 
 func (e *Engine) attachEventBindings(topicID string, ev events.Event, payload map[string]any) {
-	bindings := extractSlackBindingsFromEvents([]events.Event{ev})
+	bindings := extractConversationBindingsFromEvents([]events.Event{ev})
 	opsBindings := extractOpsBindingsFromEvents([]events.Event{ev})
 	if topicID != "" && len(bindings) > 0 {
-		e.bindTopicSlackContexts(topicID, bindings)
+		e.bindTopicConversationContexts(topicID, bindings)
 	}
 	if topicID != "" && len(opsBindings) > 0 {
 		e.bindTopicOpsContexts(topicID, opsBindings)
 	}
 	if len(bindings) > 0 {
-		payload["slack_bindings"] = bindings
+		payload["conversation_bindings"] = bindings
 	}
 	if len(opsBindings) > 0 {
 		payload["ops_bindings"] = opsBindings
@@ -434,12 +434,10 @@ func (e *Engine) lookupOpsAgentStates() (map[string]string, bool) {
 
 func (e *Engine) resolveAgentTopicRefs(top Topic) (refs []string, isWaitingOps bool) {
 	bindings, _ := e.store.ListTopicBindings(top.ID)
-	hasSlack := false
+	hasConversation := false
 	hasNonAgent := false
 	for _, b := range bindings {
 		switch b.Provider {
-		case "slack":
-			hasSlack = true
 		case "agent":
 			if ref := strings.TrimSpace(cmp.Or(b.Subject, b.ChannelID)); ref != "" {
 				refs = appendUniqueString(refs, ref)
@@ -447,11 +445,17 @@ func (e *Engine) resolveAgentTopicRefs(top Topic) (refs []string, isWaitingOps b
 			if b.ChannelType == "waiting" {
 				isWaitingOps = true
 			}
-		default:
+		case "github", "infra":
 			hasNonAgent = true
+		default:
+			if b.ChannelID != "" {
+				hasConversation = true
+			} else {
+				hasNonAgent = true
+			}
 		}
 	}
-	if len(refs) == 0 && !hasSlack && !hasNonAgent && isOpsChannel(top.ChannelID) {
+	if len(refs) == 0 && !hasConversation && !hasNonAgent && isOpsChannel(top.ChannelID) {
 		for _, ref := range top.ActiveSessions {
 			if clean := strings.TrimSpace(ref); clean != "" {
 				refs = appendUniqueString(refs, clean)
@@ -468,7 +472,7 @@ func (e *Engine) reconcileOpenOpsTopics(ctx context.Context, topics []Topic) []T
 	if e == nil || e.store == nil || len(topics) == 0 {
 		return topics
 	}
-	remaining := e.reconcileOpenSlackTopics(ctx, topics)
+	remaining := e.reconcileOpenConversationTopics(ctx, topics)
 	if len(remaining) == 0 || e.deps == nil {
 		return remaining
 	}

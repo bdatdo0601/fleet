@@ -109,7 +109,7 @@ func (e *Engine) isTopicBlockedForArchive(t Topic) bool {
 	}
 	if t.NeedsUser {
 		maxBlock := staleNeedsUserDecayHours * time.Hour
-		if e.hasSlackBinding(t.ID) {
+		if e.hasConversationBinding(t.ID) {
 			maxBlock = 12 * time.Hour
 		}
 		if ts, ok := parseMessageTime(t.UpdatedAt); ok && time.Since(ts) < maxBlock {
@@ -169,6 +169,7 @@ func (e *Engine) closeTopicOnAutoPass(ctx context.Context, t Topic, status, nowI
 			reason = "Topic archived"
 		}
 		e.ResolveOpenWidgetActionsForTopic(ctx, t.ID, uidsl.WidgetActionStatusResolved, reason, "lifecycle", "")
+		e.emitTopicBindingsClosed(t.ID)
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.ID})
 		e.flushObserverForTopicAsync(ctx, t.ChannelID, t.ID)
 	}
@@ -197,7 +198,7 @@ func (e *Engine) runTopicLifecyclePass(ctx context.Context, cfg Config, now time
 		return report
 	}
 
-	// Tier 0: Deterministic resolution (ops/Slack reconcile + empty orphan pruning).
+	// Tier 0: Deterministic resolution (ops/conversation reconcile + empty orphan pruning).
 	report.Reconciled = e.reconcileOpenOpsTopicsForLifecycle(ctx, nowUTC, manual)
 	report.OrphansPruned = e.pruneEmptyOrphanTopics(nowUTC)
 
@@ -270,8 +271,8 @@ func (e *Engine) runTier1IdleArchive(
 			return
 		}
 		if t.NeedsUser {
-			if e.hasSlackBinding(t.ID) {
-				remaining := e.reconcileOpenSlackTopics(ctx, []Topic{t})
+			if e.hasConversationBinding(t.ID) {
+				remaining := e.reconcileOpenConversationTopics(ctx, []Topic{t})
 				if len(remaining) == 0 {
 					report.Reconciled++
 					continue
@@ -333,7 +334,7 @@ func (e *Engine) runTier1StaleNeedsUserDecay(
 		if timers := e.store.ActiveTimersByTopic(t.ChannelID); timers[t.ID] > 0 {
 			continue
 		}
-		if e.hasSlackBinding(t.ID) {
+		if e.hasConversationBinding(t.ID) {
 			if ts, ok := parseMessageTime(t.UpdatedAt); ok && nowUTC.Sub(ts) < 12*time.Hour {
 				continue
 			}

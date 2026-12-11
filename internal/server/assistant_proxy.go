@@ -365,17 +365,6 @@ func (b *AssistantBridge) NodeBundle(ctx context.Context, tags []string, isPerso
 	return out, nil
 }
 
-// ActiveSlackBindings fetches ongoing Slack topic bindings from assistant.sock.
-func (b *AssistantBridge) ActiveSlackBindings(ctx context.Context) ([]assistant.TopicBinding, error) {
-	var out struct {
-		Bindings []assistant.TopicBinding `json:"bindings"`
-	}
-	if err := b.doJSON(ctx, http.MethodGet, "/internal/v1/slacker-bindings", nil, &out); err != nil {
-		return nil, err
-	}
-	return out.Bindings, nil
-}
-
 // AgentNotifyStates fetches configured proactive agent notify states from assistant.sock.
 func (b *AssistantBridge) AgentNotifyStates(ctx context.Context) ([]string, error) {
 	var out struct {

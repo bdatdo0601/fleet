@@ -492,7 +492,7 @@ func TestInitializeCleansUpPartialFilesOnFailure(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected Initialize to fail with invalid pubkey")
 	}
-	for _, name := range []string{"ca.key", "ca.crt", "fleet.db", "agents.db", "memory.db", "slacker.db", "assistant.db"} {
+	for _, name := range []string{"ca.key", "ca.crt", "fleet.db", "agents.db", "memory.db", "assistant.db"} {
 		if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %s to be cleaned up after failed Initialize, stat err=%v", name, err)
 		}
@@ -790,7 +790,7 @@ func TestSpawnAgentDeduplicatesAcrossMachinesAndMapsSessionExistsConflict(t *tes
 	}
 }
 
-func TestSpawnAgentSlackDefaultPolicyAuto(t *testing.T) {
+func TestSpawnAgentPluginDefaultPolicyAuto(t *testing.T) {
 	f, tmp, _ := newTestFleet(t)
 	_, lapPub := makeKeypair(t, tmp, "laptop")
 	if _, err := f.Approve(ApproveOpts{
@@ -833,9 +833,9 @@ func TestSpawnAgentSlackDefaultPolicyAuto(t *testing.T) {
 		policy string
 		want   string
 	}{
-		{name: "slack_default_auto", source: "slack", policy: "", want: "auto"},
-		{name: "slack_explicit_safe", source: "slack", policy: "safe", want: "safe"},
-		{name: "slack_explicit_auto", source: "slack", policy: "auto", want: "auto"},
+		{name: "plugin_default_auto", source: "plugin:slacker", policy: "", want: "auto"},
+		{name: "plugin_explicit_safe", source: "plugin:slacker", policy: "safe", want: "safe"},
+		{name: "plugin_explicit_auto", source: "plugin:slacker", policy: "auto", want: "auto"},
 		{name: "ui_default_auto", source: "ui", policy: "", want: "auto"},
 		{name: "empty_source_default_auto", source: "", policy: "", want: "auto"},
 	}

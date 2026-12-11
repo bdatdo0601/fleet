@@ -335,7 +335,7 @@
         >
           <Field label="Source">
             {#snippet children(id)}
-              <input {id} type="text" placeholder="source (e.g. slacker)" bind:value={ruleSrc} />
+              <input {id} type="text" placeholder="source (e.g. plugin:slacker)" bind:value={ruleSrc} />
             {/snippet}
           </Field>
           <Field label="Event Type">

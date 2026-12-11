@@ -161,7 +161,6 @@ export function resolveRouteSection(hashSection: string, currentRoute = '', isAd
 export function shouldSkipAutoRefresh(section: string, sub = '') {
   return (
     section === 'system' ||
-    section === 'slacker' ||
     section === 'chat' ||
     section === 'inbox' ||
     section === 'events' ||

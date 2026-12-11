@@ -343,7 +343,7 @@ func upsertPOSIXGrant(grants []assistant.POSIXPathGrant, grant assistant.POSIXPa
 
 func (s *AssistantRPCServer) registerDepsRoutes(mux *http.ServeMux, auth func(func(http.ResponseWriter, *http.Request) error) http.HandlerFunc) {
 	s.registerAgentDepsRoutes(mux, auth)
-	s.registerMemoryAndSlackDepsRoutes(mux, auth)
+	s.registerMemoryDepsRoutes(mux, auth)
 	s.registerEventDepsRoutes(mux, auth)
 }
 
@@ -503,11 +503,9 @@ func (s *AssistantRPCServer) registerAgentWriteDepsRoutes(mux *http.ServeMux, au
 	})
 }
 
-func (s *AssistantRPCServer) registerMemoryAndSlackDepsRoutes(mux *http.ServeMux, auth func(func(http.ResponseWriter, *http.Request) error) http.HandlerFunc) {
+func (s *AssistantRPCServer) registerMemoryDepsRoutes(mux *http.ServeMux, auth func(func(http.ResponseWriter, *http.Request) error) http.HandlerFunc) {
 	capMemR := func(c assistant.OwnerCapabilities) bool { return c.MemoryRead }
 	capMemW := func(c assistant.OwnerCapabilities) bool { return c.MemoryWrite }
-	capSlackR := func(c assistant.OwnerCapabilities) bool { return c.SlackRead }
-	capSlackW := func(c assistant.OwnerCapabilities) bool { return c.SlackSend }
 
 	registerRPC(mux, s, auth, "/rpc/v1/deps/MemorySearch", "memory_read", capMemR, func(_ context.Context, req struct {
 		Query string `json:"query"`
@@ -558,34 +556,6 @@ func (s *AssistantRPCServer) registerMemoryAndSlackDepsRoutes(mux *http.ServeMux
 	},
 	) (any, error) {
 		return s.deps.DecideMemoryProposal(req.ID, req.Approve)
-	})
-	registerRPC(mux, s, auth, "/rpc/v1/deps/SlackChannels", "slack_read", capSlackR, func(ctx context.Context, req struct {
-		Account    string `json:"account"`
-		IncludeAll bool   `json:"include_all"`
-		Limit      int    `json:"limit"`
-	},
-	) (any, error) {
-		return s.deps.SlackChannels(ctx, req.Account, req.IncludeAll, req.Limit)
-	})
-	registerRPC(mux, s, auth, "/rpc/v1/deps/SlackRead", "slack_read", capSlackR, func(ctx context.Context, req struct {
-		Account  string `json:"account"`
-		Channel  string `json:"channel"`
-		ThreadTS string `json:"thread_ts"`
-		Query    string `json:"query"`
-		Oldest   string `json:"oldest"`
-		Limit    int    `json:"limit"`
-	},
-	) (any, error) {
-		return s.deps.SlackRead(ctx, req.Account, req.Channel, req.ThreadTS, req.Query, req.Oldest, req.Limit)
-	})
-	registerRPC(mux, s, auth, "/rpc/v1/deps/SlackSend", "slack_send", capSlackW, func(ctx context.Context, req struct {
-		Account  string `json:"account"`
-		Channel  string `json:"channel"`
-		Text     string `json:"text"`
-		ThreadTS string `json:"thread_ts"`
-	},
-	) (any, error) {
-		return s.deps.SlackSend(ctx, req.Account, req.Channel, req.Text, req.ThreadTS)
 	})
 }
 

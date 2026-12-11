@@ -36,6 +36,8 @@ func MCPExposedToNode(srv MCPServerConfig, effectiveTags []string, isPersonal bo
 		return false
 	}
 	switch NormalizeExposure(srv.Exposure) {
+	case ExposureAllDevices:
+		return true
 	case ExposurePersonalDevices:
 		return isPersonal
 	case ExposureTagged:

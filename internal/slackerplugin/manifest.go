@@ -1,4 +1,4 @@
-package slacker
+package slackerplugin
 
 import (
 	"encoding/json"
@@ -8,6 +8,7 @@ import (
 
 var manifestUserScopes = []string{
 	"reactions:read",
+	"reactions:write",
 	"channels:history",
 	"groups:history",
 	"im:history",
@@ -22,6 +23,7 @@ var manifestUserScopes = []string{
 var manifestBotScopes = []string{
 	"app_mentions:read",
 	"chat:write",
+	"reactions:write",
 }
 
 var manifestBotEvents = []string{
@@ -36,7 +38,8 @@ var manifestUserEvents = []string{
 	"message.groups",
 }
 
-// ManifestYAML returns the Slack App Manifest YAML for Socket Mode, bot mentions, user reaction dispatch, and agent read/send.
+// ManifestYAML returns the Slack App Manifest YAML for Socket Mode, bot mentions,
+// reaction dispatch, reactions:write, and agent read/send.
 func ManifestYAML() string {
 	var b strings.Builder
 	b.WriteString(`display_information:
@@ -78,7 +81,7 @@ oauth_config:
 	return b.String()
 }
 
-// ManifestJSON returns the Slack App Manifest JSON for Socket Mode, bot mentions, user reaction dispatch, and agent read/send.
+// ManifestJSON returns the Slack App Manifest JSON.
 func ManifestJSON() string {
 	obj := map[string]any{
 		"display_information": map[string]any{

@@ -66,28 +66,42 @@ func TestEvaluateEventTrustPrecedenceAndBatch(t *testing.T) {
 		t.Fatalf("expected empty batch to fail closed")
 	}
 
-	// Owner @bot delegation over Socket Mode is trusted by default; non-socket, non-self, or missing bot_mention stay untrusted.
+	// Owner delegation from a conversation-capable plugin is trusted by default; missing origin_plugin, self, or authorization stays untrusted.
 	delegOK := events.Event{
-		Source:  "slack:socket:work",
-		Type:    "slack.delegation",
-		Actor:   "UADMIN",
-		Payload: map[string]any{"self": true, "bot_mention": true},
+		Source: "plugin:slacker",
+		Type:   "slack.delegation",
+		Actor:  "UADMIN",
+		Payload: map[string]any{
+			"origin_plugin": "slacker",
+			"conversation": map[string]any{
+				"provider":              "slack",
+				"signal":                "delegation",
+				"is_self":               true,
+				"is_delegation":         true,
+				"authorized_delegation": true,
+			},
+		},
 	}
-	if tr, src := EvaluateEventTrust(nil, delegOK, nil); !tr || src != "default:authorized_slack_delegation" {
-		t.Fatalf("expected owner socket slack.delegation trusted, got tr=%v src=%q", tr, src)
+	if tr, src := EvaluateEventTrust(nil, delegOK, nil); !tr || src != "default:authorized_conversation_delegation" {
+		t.Fatalf("expected authorized plugin delegation trusted, got tr=%v src=%q", tr, src)
 	}
 	for _, bad := range []events.Event{
-		{Source: "slack:webhook", Type: "slack.delegation", Actor: "UADMIN", Payload: map[string]any{"self": true, "bot_mention": true}},
-		{Source: "slack:socket:work", Type: "slack.delegation", Actor: "UOTHER", Payload: map[string]any{"self": false, "bot_mention": true}},
-		{Source: "slack:socket:work", Type: "slack.delegation", Actor: "UADMIN", Payload: map[string]any{"self": true, "bot_mention": false}},
+		{
+			Source: "slack:webhook", Type: "slack.delegation", Actor: "UADMIN",
+			Payload: map[string]any{"conversation": map[string]any{"provider": "slack", "signal": "delegation", "is_delegation": true, "authorized_delegation": true}},
+		},
+		{
+			Source: "plugin:slacker", Type: "slack.delegation", Actor: "UOTHER",
+			Payload: map[string]any{"origin_plugin": "slacker", "conversation": map[string]any{"provider": "slack", "signal": "delegation", "is_delegation": true, "authorized_delegation": false}},
+		},
 	} {
 		if tr, _ := EvaluateEventTrust(nil, bad, nil); tr {
-			t.Fatalf("expected non-matching slack.delegation untrusted: %+v", bad)
+			t.Fatalf("expected non-matching delegation untrusted: %+v", bad)
 		}
 	}
-	overrideRules := []EventTrustRule{{Source: "slack:socket:*", Type: "slack.delegation", Trust: "untrusted"}}
+	overrideRules := []EventTrustRule{{Source: "plugin:slacker", Type: "slack.delegation", Trust: "untrusted"}}
 	if tr, _ := EvaluateEventTrust(overrideRules, delegOK, nil); tr {
-		t.Fatalf("expected explicit untrusted rule to override default slack.delegation trust")
+		t.Fatalf("expected explicit untrusted rule to override default conversation delegation trust")
 	}
 }
 

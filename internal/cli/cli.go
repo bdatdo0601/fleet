@@ -41,7 +41,6 @@ Commands:
   usage           show quota and usage status across claude, codex, and antigravity
   session         manage detached Claude, Antigravity (agy), and Codex sessions
   events          list, tail, or emit authoritative Fleet events
-  slacker         lighthouse Slack Socket Mode dispatcher
   assistant       always-on lighthouse personal assistant, Obsidian skills & approvals
   memory          manage shared fleet agent memory and LLM curation
   style           manage and install the shared communication style guide
@@ -91,12 +90,12 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		"usage":          cmdUsage,
 		"statusline":     cmdStatusLine,
 		"session":        cmdSession,
-		"slacker":        cmdSlacker,
 		"assistant":      cmdAssistant,
 		"memory":         cmdMemory,
 		"style":          cmdStyle,
 		"mcp":            cmdMCP,
 		"plugin":         cmdPlugin,
+		"plugin-runtime": cmdPluginRuntime,
 		"agent-hook":     cmdAgentHook,
 	}
 	fn, ok := handlers[cmd]

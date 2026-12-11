@@ -328,3 +328,81 @@ func TestManifestPushAndPullSourcesValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestCapabilitiesProfilesStreamAndExposure(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	srcRoot := t.TempDir()
+
+	valid := `{
+  "name": "msg-plugin",
+  "version": "1.0.0",
+  "capabilities": ["spawn", "tracked_paths", "conversation", "spawn"],
+  "secrets": {
+    "profiles": ["Work", "personal", "work"],
+    "fields": [{"env": "TOKEN", "field": "token", "required": true}]
+  },
+  "mcp": {
+    "url": "http://127.0.0.1:7890/mcp",
+    "exposure": "all_devices"
+  },
+  "events": {
+    "emits_prefix": "msg.",
+    "stream_sources": [
+      {"name": "socket", "url": "http://127.0.0.1:7890/events/stream"}
+    ]
+  },
+  "conversation": {
+    "provider": "slack",
+    "read_tool": "mcp__msg-plugin__read_messages"
+  }
+}`
+	inst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "msg-plugin", valid, false))
+	if err != nil {
+		t.Fatalf("expected valid manifest to install, got %v", err)
+	}
+	if !inst.Manifest.HasCapability(CapabilitySpawn) || !inst.Manifest.HasCapability(CapabilityTrackedPaths) || !inst.Manifest.HasCapability(CapabilityConversation) {
+		t.Fatalf("expected capabilities parsed, got %+v", inst.Manifest.Capabilities)
+	}
+	if len(inst.Manifest.Capabilities) != 3 {
+		t.Fatalf("expected deduped capabilities, got %+v", inst.Manifest.Capabilities)
+	}
+	if len(inst.Manifest.Secrets.Profiles) != 2 || inst.Manifest.Secrets.Profiles[0] != "work" || inst.Manifest.Secrets.Profiles[1] != "personal" {
+		t.Fatalf("unexpected normalized profiles: %+v", inst.Manifest.Secrets.Profiles)
+	}
+	if inst.Manifest.MCP.Exposure != "all_devices" {
+		t.Fatalf("expected all_devices exposure, got %q", inst.Manifest.MCP.Exposure)
+	}
+	if len(inst.Manifest.Events.StreamSources) != 1 || inst.Manifest.Events.StreamSources[0].Name != "socket" {
+		t.Fatalf("unexpected stream_sources: %+v", inst.Manifest.Events.StreamSources)
+	}
+	if inst.Manifest.Conversation == nil || inst.Manifest.Conversation.Provider != "slack" {
+		t.Fatalf("unexpected conversation config: %+v", inst.Manifest.Conversation)
+	}
+
+	if err := AddManifestSecretsProfiles(stateDir, "msg-plugin", "staging"); err != nil {
+		t.Fatalf("AddManifestSecretsProfiles failed: %v", err)
+	}
+	reloaded, err := LoadOne(stateDir, "msg-plugin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Manifest.Secrets.Profiles) != 3 || reloaded.Manifest.Secrets.Profiles[2] != "staging" {
+		t.Fatalf("expected staging profile persisted, got %+v", reloaded.Manifest.Secrets.Profiles)
+	}
+
+	invalid := []string{
+		`{"name":"bad-cap","version":"1.0.0","capabilities":["root"]}`,
+		`{"name":"bad-exp","version":"1.0.0","mcp":{"url":"http://127.0.0.1:8080/mcp","exposure":"public"}}`,
+		`{"name":"bad-tag","version":"1.0.0","mcp":{"url":"http://127.0.0.1:8080/mcp","exposure":"tagged"}}`,
+		`{"name":"bad-sse","version":"1.0.0","events":{"stream_sources":[{"name":"s","url":"https://evil.com/stream"}]}}`,
+		`{"name":"bad-prof","version":"1.0.0","secrets":{"profiles":["Bad Profile!"]}}`,
+		`{"name":"bad-conv","version":"1.0.0","conversation":{"provider":"Bad Provider"}}`,
+	}
+	for i, raw := range invalid {
+		dir := writeSamplePluginDir(t, srcRoot, "inv-"+string(rune('a'+i)), raw, false)
+		if _, err := Install(stateDir, dir); err == nil {
+			t.Fatalf("expected invalid manifest #%d to fail: %s", i, raw)
+		}
+	}
+}

@@ -761,7 +761,7 @@ describe('ChatView integration', () => {
           untrusted_allow_network: false,
           observed_events: [
             {
-              source: 'slacker',
+              source: 'plugin:slacker',
               type: 'slack.message',
               sample_actor: 'alice',
               sample_title: 'Deploy alert',
@@ -823,7 +823,7 @@ describe('ChatView integration', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
     await fireEvent.click(screen.getByRole('menuitem', { name: /Permissions & Trust/i }));
     await screen.findByText('Event Trust Scanner');
-    await screen.findByText('slacker · slack.message');
+    await screen.findByText('plugin:slacker · slack.message');
 
     const trustPutPromise = mockMethodJson('put', '/v1/assistant/permissions/event-trust', {
       ok: true,
@@ -833,7 +833,7 @@ describe('ChatView integration', () => {
 
     const trustReq = await trustPutPromise;
     expect(trustReq).toEqual({
-      source: 'slacker',
+      source: 'plugin:slacker',
       type: 'slack.message',
       actor: 'alice',
       trust: 'trusted',

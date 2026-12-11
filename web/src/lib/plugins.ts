@@ -11,157 +11,28 @@ import {
   parseJsonValue,
   readJsonObject,
 } from './decode';
-import type { BadgeVariant } from './types';
+import type {
+  InstalledPlugin,
+  PluginAWSConfig,
+  PluginCapabilityBadge,
+  PluginCollectionSpec,
+  PluginConversationConfig,
+  PluginDetailResponse,
+  PluginDetailTab,
+  PluginDoctorEntry,
+  PluginEdgeConfig,
+  PluginEventsConfig,
+  PluginFilterMode,
+  PluginManifest,
+  PluginMCPConfig,
+  PluginSecretFieldSpec,
+  PluginSecretsConfig,
+  PluginServiceConfig,
+  PluginStorageConfig,
+  PluginStreamSourceConfig,
+} from './pluginTypes';
 
-export interface PluginServiceConfig {
-  upstream: string;
-  health?: string;
-  command?: string[];
-  env?: { [key: string]: string };
-}
-
-export interface PluginSecretFieldSpec {
-  env: string;
-  field: string;
-  required?: boolean;
-  generate?: string;
-  provider?: string;
-  concealed?: boolean;
-  description?: string;
-}
-
-export interface PluginSecretsConfig {
-  vault?: string;
-  item?: string;
-  fields?: PluginSecretFieldSpec[];
-}
-
-export interface PluginAWSConfig {
-  region?: string;
-  stack_name?: string;
-  iam_user?: string;
-  policy_arn_output?: string;
-}
-
-export interface PluginEdgeConfig {
-  subdomain: string;
-  exposure?: string;
-  frame_ancestors?: string[];
-}
-
-export interface PluginMCPConfig {
-  url: string;
-  transport?: string;
-  tags?: string[];
-}
-
-export interface PluginEventsConfig {
-  emits_prefix?: string;
-  subscribes?: string[];
-  webhook?: string;
-}
-
-export interface PluginCollectionSpec {
-  schema: string;
-  search_fields?: string[];
-  filter_fields?: string[];
-}
-
-export interface PluginStorageConfig {
-  collections?: { [key: string]: PluginCollectionSpec };
-}
-
-export interface PluginManifest {
-  name: string;
-  version: string;
-  description?: string;
-  source?: string;
-  auto_update?: boolean;
-  service?: PluginServiceConfig;
-  secrets?: PluginSecretsConfig;
-  aws?: PluginAWSConfig;
-  edge?: PluginEdgeConfig;
-  mcp?: PluginMCPConfig;
-  events?: PluginEventsConfig;
-  storage?: PluginStorageConfig;
-  skills?: string[];
-}
-
-export interface InstalledPlugin {
-  manifest: PluginManifest;
-  dir: string;
-  skill_dirs?: string[];
-}
-
-export interface PluginReleaseState {
-  source: string;
-  tag: string;
-  etag?: string;
-  asset_name?: string;
-  sha256?: string;
-  installed_at?: string;
-  checked_at?: string;
-}
-
-export interface PluginDoctorEntry {
-  name: string;
-  subdomain?: string;
-  health_url?: string;
-  status_code?: number;
-  healthy: boolean;
-  error?: string;
-  release_tag?: string;
-}
-
-export interface PluginUpdateEntry {
-  name: string;
-  old_tag?: string;
-  new_tag?: string;
-  updated: boolean;
-  skipped_reason?: string;
-  plugin?: InstalledPlugin;
-  error?: string;
-}
-
-export interface PluginOnboardSummary {
-  vault: string;
-  item: string;
-  created: boolean;
-  written_fields?: string[];
-  preserved_fields?: string[];
-  generated_fields?: string[];
-  aws_fields?: string[];
-}
-
-export interface PluginCollectionInfo {
-  name: string;
-  schema: string;
-  search_fields?: string[];
-  filter_fields?: string[];
-  count: number;
-}
-
-export interface PluginStoreRecord {
-  collection: string;
-  id: string;
-  data: JsonObject;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface PluginDetailResponse {
-  plugin: InstalledPlugin;
-  release?: PluginReleaseState;
-}
-
-export type PluginDetailTab = 'overview' | 'store' | 'logs' | 'manifest';
-
-export type PluginFilterMode = 'all' | 'healthy' | 'unhealthy' | 'edge' | 'storage';
-
-export interface PluginCapabilityBadge {
-  text: string;
-  variant: BadgeVariant;
-}
+export type * from './pluginTypes';
 
 function decodeStringArray(obj: JsonObject | null, key: string) {
   const out: string[] = [];
@@ -263,6 +134,7 @@ function decodeSecretsConfig(sec: JsonObject | null) {
   return {
     vault: getStringProp(sec, 'vault') || undefined,
     item: getStringProp(sec, 'item') || undefined,
+    profiles: decodeStringArray(sec, 'profiles'),
     fields: decodeSecretFields(getArrayProp(sec, 'fields')),
   } satisfies PluginSecretsConfig;
 }
@@ -300,8 +172,35 @@ function decodeMCPConfig(mcp: JsonObject | null) {
   return {
     url: getStringProp(mcp, 'url'),
     transport: getStringProp(mcp, 'transport') || undefined,
+    exposure: getStringProp(mcp, 'exposure') || undefined,
     tags: decodeStringArray(mcp, 'tags'),
   } satisfies PluginMCPConfig;
+}
+
+function decodeStreamSources(raw: ReturnType<typeof getArrayProp>) {
+  const out: PluginStreamSourceConfig[] = [];
+
+  for (const item of raw) {
+    if (!isJsonObject(item)) {
+      continue;
+    }
+
+    const name = getStringProp(item, 'name');
+    const url = getStringProp(item, 'url');
+
+    if (!(name && url)) {
+      continue;
+    }
+
+    out.push({
+      name,
+      url,
+      enabled: isBoolean(item.enabled) ? item.enabled : undefined,
+      default_channel: getStringProp(item, 'default_channel') || undefined,
+    });
+  }
+
+  return out;
 }
 
 function decodeEventsConfig(events: JsonObject | null) {
@@ -313,7 +212,25 @@ function decodeEventsConfig(events: JsonObject | null) {
     emits_prefix: getStringProp(events, 'emits_prefix') || undefined,
     subscribes: decodeStringArray(events, 'subscribes'),
     webhook: getStringProp(events, 'webhook') || undefined,
+    stream_sources: decodeStreamSources(getArrayProp(events, 'stream_sources')),
   } satisfies PluginEventsConfig;
+}
+
+function decodeConversationConfig(conv: JsonObject | null) {
+  if (!conv) {
+    return undefined;
+  }
+
+  const provider = getStringProp(conv, 'provider');
+
+  if (!provider) {
+    return undefined;
+  }
+
+  return {
+    provider,
+    read_tool: getStringProp(conv, 'read_tool') || undefined,
+  } satisfies PluginConversationConfig;
 }
 
 function decodeStorageConfig(storage: JsonObject | null) {
@@ -333,12 +250,14 @@ function decodeManifest(m: JsonObject | null) {
     description: getStringProp(m, 'description') || undefined,
     source: getStringProp(m, 'source') || undefined,
     auto_update: isBoolean(m?.auto_update) ? m.auto_update : undefined,
+    capabilities: decodeStringArray(m, 'capabilities'),
     service: decodeServiceConfig(getObjectProp(m, 'service')),
     secrets: decodeSecretsConfig(getObjectProp(m, 'secrets')),
     aws: decodeAWSConfig(getObjectProp(m, 'aws')),
     edge: decodeEdgeConfig(getObjectProp(m, 'edge')),
     mcp: decodeMCPConfig(getObjectProp(m, 'mcp')),
     events: decodeEventsConfig(getObjectProp(m, 'events')),
+    conversation: decodeConversationConfig(getObjectProp(m, 'conversation')),
     storage: decodeStorageConfig(getObjectProp(m, 'storage')),
     skills: decodeStringArray(m, 'skills'),
   } satisfies PluginManifest;
@@ -505,6 +424,14 @@ export function filterPlugins(
   );
 }
 
+function hasPluginEvents(events?: PluginEventsConfig) {
+  if (!events) {
+    return false;
+  }
+
+  return Boolean(events.emits_prefix || events.subscribes?.length || events.stream_sources?.length);
+}
+
 export function buildPluginCapabilityBadges(plugin: InstalledPlugin) {
   const badges: PluginCapabilityBadge[] = [];
   const m = plugin.manifest;
@@ -516,30 +443,33 @@ export function buildPluginCapabilityBadges(plugin: InstalledPlugin) {
     });
   }
 
-  if (m.service?.command && m.service.command.length > 0) {
+  if (m.service?.command?.length) {
     badges.push({ text: 'service', variant: 'neutral' });
   }
 
-  if (m.secrets?.fields && m.secrets.fields.length > 0) {
+  if (m.secrets?.fields?.length) {
     badges.push({ text: `secrets:${m.secrets.fields.length}`, variant: 'neutral' });
   }
 
-  if (m.storage?.collections && Object.keys(m.storage.collections).length > 0) {
-    badges.push({
-      text: `store:${Object.keys(m.storage.collections).length}`,
-      variant: 'ok',
-    });
+  const colCount = Object.keys(m.storage?.collections ?? {}).length;
+
+  if (colCount > 0) {
+    badges.push({ text: `store:${colCount}`, variant: 'ok' });
   }
 
   if (m.mcp?.url) {
     badges.push({ text: 'mcp', variant: 'info' });
   }
 
-  if (m.events?.emits_prefix || (m.events?.subscribes && m.events.subscribes.length > 0)) {
+  if (hasPluginEvents(m.events)) {
     badges.push({ text: 'events', variant: 'neutral' });
   }
 
-  if (m.skills && m.skills.length > 0) {
+  if (m.capabilities?.length) {
+    badges.push({ text: `caps:${m.capabilities.length}`, variant: 'info' });
+  }
+
+  if (m.skills?.length) {
     badges.push({ text: `skills:${m.skills.length}`, variant: 'neutral' });
   }
 

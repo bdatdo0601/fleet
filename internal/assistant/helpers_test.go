@@ -79,8 +79,7 @@ func (e *Engine) buildBriefingDigestPromptWithTrust(ctx context.Context, cfg Con
 		if handled[ev.ID] || eventMatchesMutes(ev, mutes) || isNoisyGitHubEvent(ev) {
 			continue
 		}
-		evType := strings.ToLower(strings.TrimSpace(ev.Type))
-		if evType == "slack.self" || evType == "slack.reply" || evType == "slack.reaction" || evType == "slack.message_deleted" {
+		if conv, ok := extractConversationPayload(ev); ok && isConversationFollowUpSignal(conv.Signal) {
 			continue
 		}
 		filtered = append(filtered, ev)
@@ -101,7 +100,8 @@ func formatEventDigestPrompt(evList []events.Event, openOpsTopics []Topic) strin
 	var noteworthy []events.Event
 	for _, ev := range evList {
 		counts[ev.Type]++
-		if ev.Severity != "info" || strings.HasPrefix(ev.Type, "github.") || strings.HasPrefix(ev.Type, "slack.") {
+		_, hasConv := extractConversationPayload(ev)
+		if ev.Severity != "info" || strings.HasPrefix(ev.Type, "github.") || hasConv {
 			noteworthy = append(noteworthy, ev)
 		}
 	}

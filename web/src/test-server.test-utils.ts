@@ -36,15 +36,6 @@ export function buildOverviewPayload(isAdmin = true) {
       attention_count: 3,
       unread_digest: 1,
     },
-    slacker: {
-      enabled: true,
-      configured: true,
-      listener_connected: true,
-      connected: true,
-      accounts: 1,
-      channels: 2,
-      failed_jobs: 0,
-    },
     nodes: { online: 2, total: 2 },
     ddns: { configured: true, name: 'fleet.example.com', zone_id: 'zone-1' },
     telemetry: {
@@ -201,16 +192,6 @@ export function createDefaultHandlers() {
     http.get('/v1/events', () => HttpResponse.json({ events: [], has_more: false })),
     http.get('/v1/devices', () => HttpResponse.json({ devices: [], ca_id: 'ca-1' })),
     http.get('/v1/revocations', () => HttpResponse.json({ revocations: [] })),
-    http.get('/v1/slacker/status', () =>
-      HttpResponse.json({
-        config: { enabled: false, accounts: {}, channels: {}, emojis: {} },
-        counts: { queued: 0, claimed: 0, launched: 0, failed: 0 },
-        runtimes: [],
-      })
-    ),
-    http.get('/v1/slacker/config', () =>
-      HttpResponse.json({ enabled: false, accounts: {}, channels: {}, emojis: {} })
-    ),
     http.get('/v1/assistant/status', () =>
       HttpResponse.json({ enabled: true, pending_approvals: 0, needs_user_topics: 0 })
     ),
