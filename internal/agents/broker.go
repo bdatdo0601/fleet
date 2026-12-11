@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// NodeConn is the minimal write/close interface implemented by *ws.WSConn.
+// NodeConn is the minimal write/close/ping interface implemented by *ws.WSConn.
 type NodeConn interface {
 	WriteText(data []byte) error
 	Close() error
@@ -120,6 +120,25 @@ func (b *NodeBroker) Unregister(device string, conn NodeConn) bool {
 	}
 	delete(b.nodes, device)
 	b.failPendingForConnLocked(conn)
+	return true
+}
+
+// Disconnect closes and detaches any active connection for device.
+// Returns true if an active connection was closed.
+func (b *NodeBroker) Disconnect(device string) bool {
+	b.mu.Lock()
+	cur := b.nodes[device]
+	if cur != nil {
+		delete(b.nodes, device)
+		b.failPendingForConnLocked(cur.conn)
+	}
+	b.mu.Unlock()
+	if cur == nil {
+		return false
+	}
+	if cur.conn != nil {
+		_ = cur.conn.Close()
+	}
 	return true
 }
 

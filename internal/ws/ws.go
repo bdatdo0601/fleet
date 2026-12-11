@@ -23,17 +23,33 @@ import (
 const (
 	wsMagicGUID      = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 	wsMaxFrameBytes  = 4 * 1024 * 1024
+	wsReadChunkBytes = 32 * 1024
 	handshakeTimeout = 15 * time.Second
 )
 
 // WSConn is a minimal RFC 6455 WebSocket connection built on Go stdlib networking.
 type WSConn struct {
-	conn       net.Conn
-	br         *bufio.Reader
-	serverMode bool
-	writeMu    sync.Mutex
-	closeMu    sync.Mutex
-	closed     bool
+	conn         net.Conn
+	br           *bufio.Reader
+	serverMode   bool
+	writeMu      sync.Mutex
+	closeMu      sync.Mutex
+	closed       bool
+	dlMu         sync.Mutex
+	pongTimeout  time.Duration
+	pongDeadline time.Time
+}
+
+// SetPongTimeout configures the maximum idle interval waiting for peer pong frames.
+func (c *WSConn) SetPongTimeout(d time.Duration) {
+	c.dlMu.Lock()
+	defer c.dlMu.Unlock()
+	c.pongTimeout = d
+	if d > 0 {
+		c.pongDeadline = time.Now().Add(d)
+		return
+	}
+	c.pongDeadline = time.Time{}
 }
 
 func headerContainsToken(values []string, token string) bool {
@@ -136,11 +152,25 @@ func performHandshake(ctx context.Context, conn net.Conn, u *url.URL, headers ma
 	if dl, ok := ctx.Deadline(); ok && dl.Before(hsDeadline) {
 		hsDeadline = dl
 	}
+	var dlMu sync.Mutex
+	hsDone := false
+	dlMu.Lock()
 	_ = conn.SetDeadline(hsDeadline)
+	dlMu.Unlock()
 	stopCancel := context.AfterFunc(ctx, func() {
-		_ = conn.SetDeadline(time.Now())
+		dlMu.Lock()
+		defer dlMu.Unlock()
+		if !hsDone {
+			_ = conn.SetDeadline(time.Now())
+		}
 	})
-	defer stopCancel()
+	defer func() {
+		dlMu.Lock()
+		hsDone = true
+		stopCancel()
+		_ = conn.SetDeadline(time.Time{})
+		dlMu.Unlock()
+	}()
 
 	if _, err := io.WriteString(conn, reqStr); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -166,7 +196,6 @@ func performHandshake(ctx context.Context, conn net.Conn, u *url.URL, headers ma
 	if strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")) != AcceptHash(wsKey) {
 		return nil, errors.New("websocket handshake failed: invalid Sec-WebSocket-Accept")
 	}
-	_ = conn.SetDeadline(time.Time{})
 	return br, nil
 }
 
@@ -291,25 +320,56 @@ func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 	return err
 }
 
+func (c *WSConn) effectiveReadDeadlineLocked(ctx context.Context) time.Time {
+	dl, hasCtxDL := ctx.Deadline()
+	if c.pongTimeout > 0 && !c.pongDeadline.IsZero() {
+		if !hasCtxDL || c.pongDeadline.Before(dl) {
+			return c.pongDeadline
+		}
+	}
+	if hasCtxDL {
+		return dl
+	}
+	return time.Time{}
+}
+
+func (c *WSConn) refreshPongDeadline(ctx context.Context, readDone *bool) {
+	c.dlMu.Lock()
+	defer c.dlMu.Unlock()
+	if c.pongTimeout > 0 {
+		c.pongDeadline = time.Now().Add(c.pongTimeout)
+	}
+	if !*readDone {
+		_ = c.conn.SetReadDeadline(c.effectiveReadDeadlineLocked(ctx))
+	}
+}
+
 // ReadText reads the next complete text message, answering pings transparently.
 func (c *WSConn) ReadText(ctx context.Context) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = c.conn.SetReadDeadline(dl)
-	} else {
-		_ = c.conn.SetReadDeadline(time.Time{})
-	}
+	readDone := false
+	c.dlMu.Lock()
+	_ = c.conn.SetReadDeadline(c.effectiveReadDeadlineLocked(ctx))
+	c.dlMu.Unlock()
 	stop := context.AfterFunc(ctx, func() {
-		_ = c.conn.SetReadDeadline(time.Now())
+		c.dlMu.Lock()
+		defer c.dlMu.Unlock()
+		if !readDone {
+			_ = c.conn.SetReadDeadline(time.Now())
+		}
 	})
 	defer func() {
+		c.dlMu.Lock()
+		readDone = true
 		stop()
 		_ = c.conn.SetReadDeadline(time.Time{})
+		c.dlMu.Unlock()
 	}()
 
 	var msgBuf []byte
+	inFragment := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -327,19 +387,79 @@ func (c *WSConn) ReadText(ctx context.Context) ([]byte, error) {
 			return nil, io.EOF
 		case 0x9: // ping
 			_ = c.writeFrame(0xA, payload)
-			continue
 		case 0xA: // pong
-			continue
-		case 0x1, 0x2, 0x0:
-			msgBuf = append(msgBuf, payload...)
-			if len(msgBuf) > wsMaxFrameBytes {
+			c.refreshPongDeadline(ctx, &readDone)
+		case 0x1, 0x2:
+			if inFragment {
+				return nil, errors.New("unexpected data frame inside fragmented websocket message")
+			}
+			if len(msgBuf)+len(payload) > wsMaxFrameBytes {
 				return nil, errors.New("websocket message too large")
 			}
+			msgBuf = append(msgBuf, payload...)
+			if fin {
+				return msgBuf, nil
+			}
+			inFragment = true
+		case 0x0:
+			if !inFragment {
+				return nil, errors.New("unexpected websocket continuation frame")
+			}
+			if !fin && len(payload) == 0 {
+				return nil, errors.New("empty websocket continuation frame")
+			}
+			if len(msgBuf)+len(payload) > wsMaxFrameBytes {
+				return nil, errors.New("websocket message too large")
+			}
+			msgBuf = append(msgBuf, payload...)
 			if fin {
 				return msgBuf, nil
 			}
 		}
 	}
+}
+
+func validateFrameHeader(fin, masked, serverMode bool, rsv, opcode byte, length uint64) error {
+	if rsv != 0 {
+		return fmt.Errorf("unexpected websocket RSV bits: 0x%02x", rsv)
+	}
+	switch opcode {
+	case 0x0, 0x1, 0x2, 0x8, 0x9, 0xA:
+	default:
+		return fmt.Errorf("unsupported websocket opcode: 0x%x", opcode)
+	}
+	if serverMode && !masked {
+		return errors.New("unmasked client frame")
+	}
+	if (opcode & 0x08) != 0 {
+		if !fin {
+			return errors.New("fragmented control frame")
+		}
+		if length > 125 {
+			return fmt.Errorf("control frame too large: %d", length)
+		}
+	}
+	return nil
+}
+
+func readPayloadIncremental(r io.Reader, length uint64) ([]byte, error) {
+	if length == 0 {
+		return nil, nil
+	}
+	payload := make([]byte, 0, min(length, wsReadChunkBytes))
+	var chunk [wsReadChunkBytes]byte
+	remaining := length
+	for remaining > 0 {
+		n, err := io.ReadFull(r, chunk[:min(remaining, uint64(len(chunk)))])
+		if n > 0 {
+			payload = append(payload, chunk[:n]...)
+			remaining -= uint64(n)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return payload, nil
 }
 
 func (c *WSConn) readFrame() (bool, byte, []byte, error) {
@@ -348,20 +468,13 @@ func (c *WSConn) readFrame() (bool, byte, []byte, error) {
 		return false, 0, nil, err
 	}
 	fin := (b2[0] & 0x80) != 0
+	rsv := b2[0] & 0x70
 	opcode := b2[0] & 0x0f
 	masked := (b2[1] & 0x80) != 0
 	length := uint64(b2[1] & 0x7f)
 
-	if c.serverMode && !masked {
-		return false, 0, nil, errors.New("unmasked client frame")
-	}
-	if (opcode & 0x08) != 0 {
-		if !fin {
-			return false, 0, nil, errors.New("fragmented control frame")
-		}
-		if length > 125 {
-			return false, 0, nil, fmt.Errorf("control frame too large: %d", length)
-		}
+	if err := validateFrameHeader(fin, masked, c.serverMode, rsv, opcode, length); err != nil {
+		return false, 0, nil, err
 	}
 
 	switch length {
@@ -387,15 +500,13 @@ func (c *WSConn) readFrame() (bool, byte, []byte, error) {
 			return false, 0, nil, err
 		}
 	}
-	payload := make([]byte, length)
-	if length > 0 {
-		if _, err := io.ReadFull(c.br, payload); err != nil {
-			return false, 0, nil, err
-		}
-		if masked {
-			for i := range payload {
-				payload[i] ^= mask[i%4]
-			}
+	payload, err := readPayloadIncremental(c.br, length)
+	if err != nil {
+		return false, 0, nil, err
+	}
+	if masked && len(payload) > 0 {
+		for i := range payload {
+			payload[i] ^= mask[i%4]
 		}
 	}
 	return fin, opcode, payload, nil

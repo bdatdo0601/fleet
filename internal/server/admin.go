@@ -27,8 +27,8 @@ import (
 
 const logTailMaxBytes = 128 * 1024
 
-func buildAgentSummary(fleet *core.Fleet) (map[string]int, error) {
-	sessions, err := fleet.Agents.ListSessions("", "", "", "", true)
+func buildAgentSummary(fleet *core.Fleet, device string) (map[string]int, error) {
+	sessions, err := fleet.Agents.ListSessions(device, "", "", "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -164,27 +164,47 @@ func buildPluginsSummary(fleet *core.Fleet) map[string]any {
 	}
 }
 
-func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.Device, startedAt time.Time, tlsMgr *tlsdns.Manager, bridge *AssistantBridge) (map[string]any, error) {
-	agentSummary, err := buildAgentSummary(fleet)
-	if err != nil {
-		return nil, err
+func filterUsageForCaller(list []agents.HarnessUsage, caller *registry.Device) []agents.HarnessUsage {
+	if core.IsAdmin(caller) {
+		return list
 	}
-	var memStats memory.Stats
-	if fleet.Memory != nil {
-		memStats, err = fleet.Memory.Stats()
-		if err != nil {
-			return nil, err
+	filtered := make([]agents.HarnessUsage, 0, len(list))
+	for _, u := range list {
+		if u.Device == caller.Name {
+			filtered = append(filtered, u)
 		}
 	}
-	var curatorStatus memory.CuratorStatus
-	if fleet.Curator != nil {
-		curatorStatus = fleet.Curator.Status()
+	return filtered
+}
+
+func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.Device, startedAt time.Time, tlsMgr *tlsdns.Manager, bridge *AssistantBridge) (map[string]any, error) {
+	isAdmin := core.IsAdmin(c)
+	agentDevice := c.Name
+	if isAdmin {
+		agentDevice = ""
+	}
+	agentSummary, err := buildAgentSummary(fleet, agentDevice)
+	if err != nil {
+		return nil, err
 	}
 	usageList, uErr := fleet.Agents.ListUsage()
 	if uErr != nil {
 		usageList = []agents.HarnessUsage{}
 	}
-	isAdmin := core.IsAdmin(c)
+	usageList = filterUsageForCaller(usageList, c)
+	memStats := memory.Stats{Scopes: []string{}}
+	var curatorStatus memory.CuratorStatus
+	if isAdmin {
+		if fleet.Memory != nil {
+			memStats, err = fleet.Memory.Stats()
+			if err != nil {
+				return nil, err
+			}
+		}
+		if fleet.Curator != nil {
+			curatorStatus = fleet.Curator.Status()
+		}
+	}
 	serverInfo := map[string]any{
 		"version":        version.Version,
 		"commit":         version.ShortCommit(),
@@ -216,6 +236,10 @@ func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.De
 		"usage":   usageList,
 		"memory":  memStats,
 		"curator": curatorStatus,
+		"plugins": buildPluginsSummary(fleet),
+	}
+	if !isAdmin {
+		return payload, nil
 	}
 	var asstSummary map[string]any
 	if bridge != nil {
@@ -227,10 +251,6 @@ func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.De
 		asstSummary = map[string]any{"enabled": false, "configured": false}
 	}
 	payload["assistant"] = asstSummary
-	payload["plugins"] = buildPluginsSummary(fleet)
-	if !isAdmin {
-		return payload, nil
-	}
 	asstInf := extractQuickSummary(asstSummary["inference_24h"])
 	var memInf telemetry.QuickSummary
 	if fleet.Memory != nil {

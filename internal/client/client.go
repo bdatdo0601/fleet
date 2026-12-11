@@ -97,6 +97,33 @@ var sharedTransport = &http.Transport{
 
 var sharedClient = &http.Client{
 	Transport: sharedTransport,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if req == nil || req.URL == nil || strings.TrimSpace(req.URL.Host) == "" {
+			return errors.New("redirect target missing host")
+		}
+		if len(via) > 0 && via[0] != nil && via[0].URL != nil {
+			orig := via[0].URL
+			if !strings.EqualFold(req.URL.Host, orig.Host) || !strings.EqualFold(req.URL.Scheme, orig.Scheme) {
+				req.Header.Del("X-Fleet-Admin-Token")
+			}
+		}
+		return nil
+	},
+}
+
+func newValidatedClientRequest(ctx context.Context, method, api, path string, body io.Reader) (*http.Request, error) {
+	rawURL := strings.TrimRight(strings.TrimSpace(api), "/") + path
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
+	if err != nil {
+		return nil, &APIError{Msg: fmt.Sprintf("can't reach the lighthouse at %s: %v", api, err)}
+	}
+	if req.URL == nil || strings.TrimSpace(req.URL.Host) == "" || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		return nil, &APIError{Msg: fmt.Sprintf("invalid lighthouse URL %q", api)}
+	}
+	return req, nil
 }
 
 func parseErrorMsg(statusCode int, statusText string, body []byte) string {
@@ -200,10 +227,9 @@ func CallRawContext(ctx context.Context, api, method, path, contentType string, 
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	url := strings.TrimRight(api, "/") + path
-	req, err := http.NewRequestWithContext(reqCtx, method, url, body)
+	req, err := newValidatedClientRequest(reqCtx, method, api, path, body)
 	if err != nil {
-		return &APIError{Msg: fmt.Sprintf("can't reach the lighthouse at %s: %v", api, err)}
+		return err
 	}
 	if body != nil && contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -259,10 +285,9 @@ func DownloadContext(ctx context.Context, api, path, dstPath string, timeout tim
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	url := strings.TrimRight(api, "/") + path
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	req, err := newValidatedClientRequest(reqCtx, http.MethodGet, api, path, nil)
 	if err != nil {
-		return "", 0, &APIError{Msg: fmt.Sprintf("can't reach the lighthouse at %s: %v", api, err)}
+		return "", 0, err
 	}
 	req.Header.Set("X-Fleet-Client", version.ClientID())
 	if tok := resolveLocalAdminToken(api); tok != "" {

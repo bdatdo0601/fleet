@@ -304,8 +304,24 @@ func redactedRequestURI(u *url.URL) string {
 	return cmp.Or(u.EscapedPath(), "/") + "?" + q.Encode()
 }
 
-func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+func checkAdminRouteToken(r *http.Request, fleet *core.Fleet, caller *registry.Device, peerIP string, isLocal bool) (int, string, bool) {
+	if fleet.AdminToken == "" || !strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/v1/auth/local" || isBootstrapMeshRoute(r) {
+		return 0, "", true
+	}
+	if !isLocal && peerIP != paths.LighthouseIP && caller.Kind != "lighthouse" {
+		return 0, "", true
+	}
+	if !validAdminRequestToken(r, fleet.AdminToken) {
+		return http.StatusUnauthorized, "missing or invalid admin token", false
+	}
+	return 0, "", true
+}
+
+func makeAuthRoute(fleet *core.Fleet, quiet bool, logW io.Writer) func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
 	httpsReady := httpsReadyChecker(fleet)
+	if logW == nil {
+		logW = os.Stderr
+	}
 	return func(adminOnly bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -318,7 +334,7 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseW
 				return
 			}
 			if !quiet {
-				_, _ = fmt.Fprintf(os.Stderr, "%s %s %s\n", peerIP, r.Method, redactedRequestURI(r.URL))
+				_, _ = fmt.Fprintf(logW, "%s %s %s\n", peerIP, r.Method, redactedRequestURI(r.URL))
 			}
 			caller, err := fleet.Identify(peerIP)
 			if err != nil {
@@ -329,13 +345,9 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool) func(bool, func(http.ResponseW
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "not a member of this fleet"})
 				return
 			}
-			if fleet.AdminToken != "" && strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/v1/auth/local" && !isBootstrapMeshRoute(r) {
-				if isLocal || peerIP == paths.LighthouseIP || caller.Kind == "lighthouse" {
-					if !validAdminRequestToken(r, fleet.AdminToken) {
-						writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing or invalid admin token"})
-						return
-					}
-				}
+			if st, msg, ok := checkAdminRouteToken(r, fleet, caller, peerIP, isLocal); !ok {
+				writeJSON(w, st, map[string]string{"error": msg})
+				return
 			}
 			if !isLocal && !viaEdge {
 				if domain, ready := httpsReady(); ready && !isBootstrapMeshRoute(r) {
@@ -463,39 +475,64 @@ func registerDeviceRoutes(
 	}))
 }
 
-// NewHandler returns the HTTP handler for the lighthouse API.
-// Watchdogs, *tlsdns.Manager, *AssistantBridge, and NodeBundleFunc may be passed via extras.
-func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
-	var watchdog *NebulaWatchdog
-	var tlsMgr *tlsdns.Manager
-	var bridge *AssistantBridge
-	var bundleFn NodeBundleFunc
+type handlerExtras struct {
+	watchdog *NebulaWatchdog
+	tlsMgr   *tlsdns.Manager
+	bridge   *AssistantBridge
+	bundleFn NodeBundleFunc
+	wsWG     *sync.WaitGroup
+	logW     io.Writer
+}
+
+func parseHandlerExtras(extras []any) handlerExtras {
+	var parsed handlerExtras
 	for _, x := range extras {
 		switch v := x.(type) {
 		case *NebulaWatchdog:
 			if v != nil {
-				watchdog = v
+				parsed.watchdog = v
 			}
 		case *tlsdns.Manager:
 			if v != nil {
-				tlsMgr = v
+				parsed.tlsMgr = v
 			}
 		case *AssistantBridge:
 			if v != nil {
-				bridge = v
+				parsed.bridge = v
 			}
 		case NodeBundleFunc:
 			if v != nil {
-				bundleFn = v
+				parsed.bundleFn = v
+			}
+		case *sync.WaitGroup:
+			if v != nil {
+				parsed.wsWG = v
+			}
+		case io.Writer:
+			if v != nil {
+				parsed.logW = v
 			}
 		}
 	}
-	if bundleFn == nil && bridge != nil {
-		bundleFn = bridge.NodeBundle
+	if parsed.bundleFn == nil && parsed.bridge != nil {
+		parsed.bundleFn = parsed.bridge.NodeBundle
 	}
+	return parsed
+}
+
+// NewHandler returns the HTTP handler for the lighthouse API.
+// Watchdogs, *tlsdns.Manager, *AssistantBridge, and NodeBundleFunc may be passed via extras.
+func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
+	cfg := parseHandlerExtras(extras)
+	watchdog := cfg.watchdog
+	tlsMgr := cfg.tlsMgr
+	bridge := cfg.bridge
+	bundleFn := cfg.bundleFn
+	wsWG := cfg.wsWG
+	logW := cfg.logW
 	startedAt := time.Now().UTC()
 	mux := http.NewServeMux()
-	route := makeAuthRoute(fleet, quiet)
+	route := makeAuthRoute(fleet, quiet, logW)
 
 	mux.HandleFunc("GET /v1/auth/local", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		if fleet.AdminToken == "" {
@@ -551,7 +588,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 		return nil
 	}))
 
-	registerNodeWSRoute(mux, fleet, bundleFn, route)
+	registerNodeWSRoute(mux, fleet, bundleFn, route, wsWG)
 	registerSessionRoutes(mux, fleet, bridge, route)
 	registerMemoryRoutes(mux, fleet, route)
 	registerAssistantProxyRoutes(mux, bridge, route)
@@ -608,7 +645,7 @@ func handleUsagePost(w http.ResponseWriter, r *http.Request, fleet *core.Fleet, 
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"usage": list})
+	writeJSON(w, http.StatusOK, map[string]any{"usage": filterUsageForCaller(list, caller)})
 	return nil
 }
 
@@ -704,16 +741,20 @@ func Serve(port int, host string) error {
 		},
 	})
 	serveCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	var wg sync.WaitGroup
+	defer func() {
+		stop()
+		wg.Wait()
+	}()
 
-	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge)
+	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge, &wg)
 	_, _ = fmt.Fprintf(os.Stderr, "fleet serve listening on %s\n", addr)
 
-	go func() {
+	wg.Go(func() {
 		if rErr := rpcSrv.Start(serveCtx); rErr != nil && !errors.Is(rErr, context.Canceled) {
 			_, _ = fmt.Fprintf(os.Stderr, "fleet-rpc server error: %v\n", rErr)
 		}
-	}()
+	})
 
 	watchdog.Start(serveCtx)
 	defer watchdog.Stop()

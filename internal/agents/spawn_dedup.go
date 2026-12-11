@@ -76,8 +76,12 @@ func scanSpawnReceipt(scanner interface{ Scan(...any) error }) (SpawnReceipt, er
 	return rec, nil
 }
 
-func (h *Hub) lookupSpawnReceiptLocked(dbKey string) (*SpawnReceipt, error) {
-	rec, err := scanSpawnReceipt(h.db.QueryRow(
+type rowQuerier interface {
+	QueryRow(string, ...any) *sql.Row
+}
+
+func lookupSpawnReceiptOn(q rowQuerier, dbKey string) (*SpawnReceipt, error) {
+	rec, err := scanSpawnReceipt(q.QueryRow(
 		"SELECT "+spawnDedupSelects+" FROM spawn_dedup WHERE key = ?",
 		dbKey,
 	))
@@ -90,12 +94,16 @@ func (h *Hub) lookupSpawnReceiptLocked(dbKey string) (*SpawnReceipt, error) {
 	return &rec, nil
 }
 
-func (h *Hub) isReceiptSessionClosedLocked(sessionID string) (bool, error) {
+func (h *Hub) lookupSpawnReceiptLocked(dbKey string) (*SpawnReceipt, error) {
+	return lookupSpawnReceiptOn(h.db, dbKey)
+}
+
+func isReceiptSessionClosedOn(q rowQuerier, sessionID string) (bool, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return false, nil
 	}
 	var state string
-	err := h.db.QueryRow("SELECT state FROM sessions WHERE session_id = ?", sessionID).Scan(&state)
+	err := q.QueryRow("SELECT state FROM sessions WHERE session_id = ?", sessionID).Scan(&state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -103,6 +111,10 @@ func (h *Hub) isReceiptSessionClosedLocked(sessionID string) (bool, error) {
 		return false, err
 	}
 	return state == "closed", nil
+}
+
+func (h *Hub) isReceiptSessionClosedLocked(sessionID string) (bool, error) {
+	return isReceiptSessionClosedOn(h.db, sessionID)
 }
 
 // LookupSpawnDedup looks up a persisted spawn receipt by exact dedupeKey first, then active messageKey.
@@ -214,6 +226,21 @@ func (h *Hub) recordSpawnDedupKinds(dedupeKey, messageKey, dedupeKind, msgKind s
 		}
 	}
 	if mk != "" {
+		existingMsg, err := lookupSpawnReceiptOn(tx, spawnMessagePfx+mk)
+		if err != nil {
+			return err
+		}
+		if existingMsg != nil && !existingMsg.Pending {
+			closed, cErr := isReceiptSessionClosedOn(tx, existingMsg.SessionID)
+			if cErr != nil {
+				return cErr
+			}
+			if closed {
+				if _, err := tx.Exec("DELETE FROM spawn_dedup WHERE key = ?", spawnMessagePfx+mk); err != nil {
+					return err
+				}
+			}
+		}
 		if err := upsert(spawnMessagePfx+mk, msgKind); err != nil {
 			return err
 		}
@@ -441,6 +468,7 @@ func (h *Hub) FindLiveSessionsByName(harness, sessionName string) ([]Session, er
 		return nil, nil
 	}
 
+	online := h.onlineDevicesMap()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.checkOpenLocked(); err != nil {
@@ -461,7 +489,7 @@ func (h *Hub) FindLiveSessionsByName(harness, sessionName string) ([]Session, er
 	nowUTC := time.Now().UTC().Truncate(time.Second)
 	out := make([]Session, 0, len(rawRows))
 	for i := range rawRows {
-		out = append(out, rowToSession(&rawRows[i], nowUTC))
+		out = append(out, rowToSessionForDevice(&rawRows[i], nowUTC, online[rawRows[i].device]))
 	}
 	return out, nil
 }

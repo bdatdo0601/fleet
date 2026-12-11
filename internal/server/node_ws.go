@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
@@ -94,8 +95,24 @@ func buildNodeWelcome(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundl
 	var bundle NodeBundleResult
 	if bundleFn != nil {
 		bCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		bundle, _ = bundleFn(bCtx, effTags, isPersonal)
+		var bErr error
+		bundle, bErr = bundleFn(bCtx, effTags, isPersonal)
 		cancel()
+		if bErr != nil {
+			welcome := agents.NodeWelcome{
+				Device:            hello.Device,
+				Profile:           prof,
+				EffectiveTags:     effTags,
+				SkillManifestHash: hello.SkillManifestHash,
+				SkillsChanged:     false,
+				CatalogHash:       hello.CatalogHash,
+				CatalogChanged:    false,
+			}
+			if fleet != nil && fleet.Agents != nil {
+				welcome.Peers = fleet.Agents.PeerSummaries()
+			}
+			return welcome
+		}
 	}
 	skillHash := hashSkillBundles(bundle.Skills)
 	catalogHash := hashToolCatalog(bundle.Tools)
@@ -122,7 +139,7 @@ func buildNodeWelcome(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundl
 }
 
 func pushNodeSync(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFunc, device string) {
-	if fleet == nil || fleet.Broker == nil || fleet.Registry == nil {
+	if fleet == nil || fleet.Broker == nil || fleet.Registry == nil || bundleFn == nil {
 		return
 	}
 	hello, online := fleet.Broker.NodeHelloFor(device)
@@ -135,11 +152,11 @@ func pushNodeSync(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFun
 	}
 	effTags := effectiveNodeTags(dev.Tags, hello.LocalTagFilter)
 	isPersonal := core.IsPersonalDevice(dev)
-	var bundle NodeBundleResult
-	if bundleFn != nil {
-		bCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		bundle, _ = bundleFn(bCtx, effTags, isPersonal)
-		cancel()
+	bCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	bundle, err := bundleFn(bCtx, effTags, isPersonal)
+	cancel()
+	if err != nil {
+		return
 	}
 	skillHash := hashSkillBundles(bundle.Skills)
 	catalogHash := hashToolCatalog(bundle.Tools)
@@ -220,24 +237,64 @@ func handleNodeFrame(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundle
 	}
 }
 
+const (
+	defaultNodeWSPingInterval = 25 * time.Second
+	defaultNodeWSPongTimeout  = 75 * time.Second
+)
+
+type nodeWSConfig struct {
+	maxPreHello     int
+	preHelloTimeout time.Duration
+	pingInterval    time.Duration
+	pongTimeout     time.Duration
+	wsWG            *sync.WaitGroup
+}
+
 func registerNodeWSRoute(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
 	bundleFn NodeBundleFunc,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+	wsWG *sync.WaitGroup,
 ) {
-	registerNodeWSRouteWithBundle(mux, fleet, bundleFn, route, maxPreHelloNodeWSConns, nodeWSPreHelloTimeout)
+	registerNodeWSRouteWithConfig(mux, fleet, bundleFn, route, nodeWSConfig{
+		maxPreHello:     maxPreHelloNodeWSConns,
+		preHelloTimeout: nodeWSPreHelloTimeout,
+		pingInterval:    defaultNodeWSPingInterval,
+		pongTimeout:     defaultNodeWSPongTimeout,
+		wsWG:            wsWG,
+	})
 }
 
-func registerNodeWSRouteWithBundle(
+func startNodeWSPingLoop(ctx context.Context, conn *ws.WSConn, interval time.Duration, wg *sync.WaitGroup) {
+	if interval <= 0 {
+		return
+	}
+	wg.Go(func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := conn.WritePing([]byte("fleet-hub")); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	})
+}
+
+func registerNodeWSRouteWithConfig(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
 	bundleFn NodeBundleFunc,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
-	maxPreHello int,
-	preHelloTimeout time.Duration,
+	cfg nodeWSConfig,
 ) {
-	preHelloSem := make(chan struct{}, maxPreHello)
+	preHelloSem := make(chan struct{}, cfg.maxPreHello)
 	mux.HandleFunc("GET /v1/node/ws", route(false, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
 		select {
 		case preHelloSem <- struct{}{}:
@@ -257,7 +314,17 @@ func registerNodeWSRouteWithBundle(
 		if err != nil {
 			return &core.FleetError{Msg: err.Error(), Status: http.StatusBadRequest}
 		}
-		defer func() { _ = conn.Close() }()
+		if cfg.wsWG != nil {
+			cfg.wsWG.Add(1)
+			defer cfg.wsWG.Done()
+		}
+		var pingWG sync.WaitGroup
+		pingCtx, cancelPing := context.WithCancel(r.Context())
+		defer func() {
+			_ = conn.Close()
+			cancelPing()
+			pingWG.Wait()
+		}()
 
 		device := caller.Name
 		defer func() {
@@ -266,7 +333,7 @@ func registerNodeWSRouteWithBundle(
 			}
 		}()
 
-		helloCtx, cancelHello := context.WithTimeout(r.Context(), preHelloTimeout)
+		helloCtx, cancelHello := context.WithTimeout(r.Context(), cfg.preHelloTimeout)
 		defer cancelHello()
 		helloDone := false
 
@@ -281,13 +348,23 @@ func registerNodeWSRouteWithBundle(
 			}
 			var frame agents.NodeFrame
 			if json.Unmarshal(raw, &frame) != nil {
+				if !helloDone {
+					return nil
+				}
 				continue
+			}
+			if !helloDone && (frame.Type != "hello" || frame.Hello == nil) {
+				return nil
 			}
 			handleNodeFrame(r.Context(), fleet, bundleFn, caller, device, conn, frame)
 			if !helloDone && frame.Type == "hello" && frame.Hello != nil {
 				helloDone = true
 				cancelHello()
 				releasePreHello()
+				if cfg.pongTimeout > 0 {
+					conn.SetPongTimeout(cfg.pongTimeout)
+				}
+				startNodeWSPingLoop(pingCtx, conn, cfg.pingInterval, &pingWG)
 			}
 		}
 	}))

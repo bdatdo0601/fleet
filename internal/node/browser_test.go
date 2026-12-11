@@ -353,3 +353,73 @@ func TestBrowserManagerPortConflictAndReconcile(t *testing.T) {
 		t.Fatalf("expected running managed status after reconcile, got %+v", stAfter)
 	}
 }
+
+func TestBrowserManagerNonBlockingStatusAndReapsFailedStartup(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	profileDir := filepath.Join(tmp, "chrome-profile")
+	t.Setenv("FLEET_BROWSER_PROFILE_DIR", profileDir)
+	freePort := reserveFreePort(t)
+	t.Setenv("FLEET_BROWSER_PORT", strconv.Itoa(freePort))
+
+	const fakePID = 61616
+	var started atomic.Bool
+	var alive atomic.Bool
+	var killCalls atomic.Int32
+	var lastSig atomic.Int32
+
+	mgr := NewBrowserManager(BrowserManagerOpts{
+		StateDir:     stateDir,
+		HomeDir:      tmp,
+		FindChromeFn: func() string { return "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
+		StartProcFn: func(_ string, _ []string) (int, error) {
+			alive.Store(true)
+			started.Store(true)
+			return fakePID, nil
+		},
+		PIDAliveFn:           func(pid int) bool { return pid == fakePID && alive.Load() },
+		ProcMatchesProfileFn: func(pid int, pDir string) bool { return pid == fakePID && pDir == profileDir },
+		FindProfilePIDFn:     func(string) int { return 0 },
+		KillPIDFn: func(pid int, sig syscall.Signal) error {
+			if pid == fakePID {
+				killCalls.Add(1)
+				lastSig.Store(int32(sig))
+				alive.Store(false)
+			}
+			return nil
+		},
+		PollInterval: 20 * time.Millisecond,
+		PollTimeout:  2 * time.Second,
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := mgr.Ensure(ctx, BrowserEnsureRequest{})
+		errCh <- err
+	}()
+
+	// Wait until StartProcFn has launched and waitForBrowserReady is polling/sleeping.
+	deadline := time.Now().Add(time.Second)
+	for !started.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Status() must not block on BrowserManager.mu while Ensure sleeps in waitForBrowserReady.
+	statusDone := make(chan BrowserStatus, 1)
+	go func() {
+		statusDone <- mgr.Status(t.Context())
+	}()
+	select {
+	case <-statusDone:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("Status blocked while Ensure waited in waitForBrowserReady")
+	}
+
+	if err := <-errCh; err == nil {
+		t.Fatal("expected Ensure to fail when Chrome never opens CDP port before timeout")
+	}
+	if killCalls.Load() == 0 || alive.Load() {
+		t.Fatalf("expected failed Chrome startup to be reaped, kills=%d alive=%v sig=%d", killCalls.Load(), alive.Load(), lastSig.Load())
+	}
+}

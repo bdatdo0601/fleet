@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -339,5 +340,105 @@ func TestManagedDeviceHealthIsolationAndSeverityCap(t *testing.T) {
 	}
 	if len(adminGet.Devices) != 2 {
 		t.Fatalf("admin expected 2 device health reports, got %+v", adminGet.Devices)
+	}
+}
+
+func TestManagedOverviewUsageAndUniform404Isolation(t *testing.T) {
+	t.Parallel()
+	f, srv, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+	approveTestDevice(t, f, tmp, "laptop", "mac", "managed")
+
+	ownSID := seedManagedTestSession(t, f, "office", "own-1", "own-work")
+	otherSID := seedManagedTestSession(t, f, "laptop", "other-1", "other-work")
+	adminSID := seedManagedTestSession(t, f, "lighthouse", "adm-1", "admin-work")
+
+	for _, dev := range []string{"office", "laptop", "lighthouse"} {
+		if _, err := f.Agents.UpsertUsage(agents.HarnessUsage{
+			Device:  dev,
+			Harness: "claude",
+			Status:  "ok",
+			Source:  "test",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.Memory.Upsert(memory.UpsertParams{
+		Scope: "device:laptop", Key: "secret-note", Kind: "feedback", Body: "secret", EnqueueCurate: new(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Memory.CreateProposal(memory.ProposalParams{
+		Action: "promote_global", TargetScope: "global", TargetKey: "prop-1",
+		Kind: "feedback", Tier: "always", Summary: "one", Body: "proposal body", Reason: "test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Managed device GET /v1/overview strips assistant summary and fleet-wide stats.
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	st, _, rawOv := doRawReq(t, srv.URL+"/v1/overview", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("managed GET /v1/overview failed: %d (%s)", st, string(rawOv))
+	}
+	var managedOv map[string]any
+	if err := json.Unmarshal(rawOv, &managedOv); err != nil {
+		t.Fatalf("unmarshal managed overview: %v", err)
+	}
+	if _, hasAsst := managedOv["assistant"]; hasAsst {
+		t.Fatalf("managed overview must strip assistant summary, got %v", managedOv["assistant"])
+	}
+	agentsSummary, _ := managedOv["agents"].(map[string]any)
+	if agentsSummary["total"] != float64(1) {
+		t.Fatalf("managed overview agents summary must scope to own device (total=1), got %v", agentsSummary)
+	}
+	ovUsage, _ := managedOv["usage"].([]any)
+	if len(ovUsage) != 1 || ovUsage[0].(map[string]any)["device"] != "office" {
+		t.Fatalf("managed overview usage must scope to own device, got %v", ovUsage)
+	}
+	memMap, _ := managedOv["memory"].(map[string]any)
+	if memMap["active"] != float64(0) || memMap["pending_proposals"] != float64(0) {
+		t.Fatalf("managed overview must strip fleet-wide memory counts, got %v", memMap)
+	}
+	if scopes, _ := memMap["scopes"].([]any); len(scopes) != 0 {
+		t.Fatalf("managed overview must strip fleet-wide memory scopes, got %v", scopes)
+	}
+
+	// Managed GET /v1/usage strips other devices' usage.
+	var managedUsage struct {
+		Usage []agents.HarnessUsage `json:"usage"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/usage", nil, 5*time.Second, nil, &managedUsage); err != nil {
+		t.Fatal(err)
+	}
+	if len(managedUsage.Usage) != 1 || managedUsage.Usage[0].Device != "office" {
+		t.Fatalf("managed GET /v1/usage must only return own usage, got %+v", managedUsage.Usage)
+	}
+
+	// Cross-device notes and watcher session references must return uniform 404 (never 403 leaking device).
+	for _, target := range []string{otherSID, adminSID, "laptop/other-work", "missing:claude:none"} {
+		stNote, _, bodyNote := doRawReq(t, srv.URL+"/v1/sessions/"+target+"/notes", http.MethodPost, `{"body":"hi"}`, nil, "")
+		if stNote != http.StatusNotFound || strings.Contains(string(bodyNote), "laptop") || strings.Contains(string(bodyNote), "lighthouse") {
+			t.Fatalf("cross-device note on %q expected uniform 404 without device leak, got %d (%s)", target, stNote, string(bodyNote))
+		}
+	}
+	for _, badWatcher := range []string{otherSID, "laptop/other-work", "laptop:claude:future"} {
+		stW, _, bodyW := doRawReq(t, srv.URL+"/v1/sessions/watches", http.MethodPost,
+			`{"session_id":"`+badWatcher+`","target":"`+ownSID+`","events":["idle"]}`, nil, "")
+		if stW != http.StatusNotFound || strings.Contains(string(bodyW), "laptop") {
+			t.Fatalf("cross-device watcher %q expected uniform 404 without device leak, got %d (%s)", badWatcher, stW, string(bodyW))
+		}
+	}
+
+	// Admin still sees full assistant summary and fleet-wide usage.
+	f.IdentifyOverride = nil
+	var adminUsage struct {
+		Usage []agents.HarnessUsage `json:"usage"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/usage", nil, 5*time.Second, nil, &adminUsage); err != nil {
+		t.Fatal(err)
+	}
+	if len(adminUsage.Usage) != 3 {
+		t.Fatalf("admin GET /v1/usage expected 3 entries, got %+v", adminUsage.Usage)
 	}
 }

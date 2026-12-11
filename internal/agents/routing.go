@@ -105,24 +105,33 @@ func NormalizeDeviceList(raw []string) []string {
 	return out
 }
 
+func normalizeTildePath(raw, field string) (string, error) {
+	if raw == "~" {
+		return "~", nil
+	}
+	rest := path.Clean(strings.TrimSuffix(raw[2:], "/"))
+	if rest == "." {
+		return "~", nil
+	}
+	if rest == ".." || strings.HasPrefix(rest, "../") {
+		return "", newAgentErr(fmt.Sprintf("%s %q cannot escape home directory", field, raw), 400)
+	}
+	return "~/" + rest, nil
+}
+
 // NormalizeWorkspaceDir validates and normalizes a device workspace directory path.
 func NormalizeWorkspaceDir(raw string) (string, error) {
 	ws := strings.TrimSpace(raw)
 	if ws == "" {
 		return "", nil
 	}
-	if !strings.HasPrefix(ws, "/") && ws != "~" && !strings.HasPrefix(ws, "~/") {
+	if ws == "~" || strings.HasPrefix(ws, "~/") {
+		return normalizeTildePath(ws, "workspace_dir")
+	}
+	if !strings.HasPrefix(ws, "/") {
 		return "", newAgentErr(fmt.Sprintf("workspace_dir %q must be an absolute or ~/ path", ws), 400)
 	}
-	if len(ws) > 1 {
-		trimmed := strings.TrimRight(ws, "/")
-		if trimmed == "" {
-			ws = "/"
-		} else {
-			ws = trimmed
-		}
-	}
-	return ws, nil
+	return path.Clean(ws), nil
 }
 
 func normalizeRoutingConfig(cfg *RoutingConfig) {
@@ -283,8 +292,11 @@ func (c RoutingConfig) EffectivePolicy(explicit string) string {
 // ResolveRepoPath resolves repoPath on device, joining relative subpaths (or blank) onto the device's workspace_dir.
 func (c RoutingConfig) ResolveRepoPath(device, repoPath string) (string, error) {
 	repo := strings.TrimSpace(repoPath)
-	if strings.HasPrefix(repo, "/") || repo == "~" || strings.HasPrefix(repo, "~/") {
-		return repo, nil
+	if repo == "~" || strings.HasPrefix(repo, "~/") {
+		return normalizeTildePath(repo, "repo_path")
+	}
+	if strings.HasPrefix(repo, "/") {
+		return path.Clean(repo), nil
 	}
 	if strings.HasPrefix(repo, "~") {
 		return "", newAgentErr(fmt.Sprintf("repo_path %q must use ~/ or an absolute/relative path", repo), 400)
