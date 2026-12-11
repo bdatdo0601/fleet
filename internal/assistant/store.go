@@ -1169,22 +1169,38 @@ const messageSelectCols = `id, channel_id, context_epoch, topic_id, reply_to_id,
 	prompt_tokens, cached_tokens, completion_tokens, cost_usd,
 	tool_calls_json, tool_call_id, widgets_json, source, external_id, observed, created_at`
 
-func scanMessage(scanner interface{ Scan(...any) error }) (Message, error) {
-	var m Message
-	var widgetsRaw string
+type rawScannedMessage struct {
+	msg        Message
+	widgetsRaw string
+}
+
+func scanMessageRaw(scanner interface{ Scan(...any) error }) (rawScannedMessage, error) {
+	var out rawScannedMessage
 	var obs int
 	if err := scanner.Scan(
-		&m.ID, &m.ChannelID, &m.ContextEpoch, &m.TopicID, &m.ReplyToID, &m.Role, &m.Content, &m.Model,
-		&m.PromptTokens, &m.CachedTokens, &m.CompletionTokens, &m.CostUSD,
-		&m.ToolCallsJSON, &m.ToolCallID, &widgetsRaw, &m.Source, &m.ExternalID, &obs, &m.CreatedAt,
+		&out.msg.ID, &out.msg.ChannelID, &out.msg.ContextEpoch, &out.msg.TopicID, &out.msg.ReplyToID, &out.msg.Role, &out.msg.Content, &out.msg.Model,
+		&out.msg.PromptTokens, &out.msg.CachedTokens, &out.msg.CompletionTokens, &out.msg.CostUSD,
+		&out.msg.ToolCallsJSON, &out.msg.ToolCallID, &out.widgetsRaw, &out.msg.Source, &out.msg.ExternalID, &obs, &out.msg.CreatedAt,
 	); err != nil {
+		return rawScannedMessage{}, err
+	}
+	out.msg.Observed = obs != 0
+	return out, nil
+}
+
+func (r rawScannedMessage) decode() Message {
+	if r.widgetsRaw != "" {
+		_ = json.Unmarshal([]byte(r.widgetsRaw), &r.msg.Widgets)
+	}
+	return r.msg
+}
+
+func scanMessage(scanner interface{ Scan(...any) error }) (Message, error) {
+	raw, err := scanMessageRaw(scanner)
+	if err != nil {
 		return Message{}, err
 	}
-	m.Observed = obs != 0
-	if widgetsRaw != "" {
-		_ = json.Unmarshal([]byte(widgetsRaw), &m.Widgets)
-	}
-	return m, nil
+	return raw.decode(), nil
 }
 
 // ListMessages returns chronological messages for a channel (capped by limit).

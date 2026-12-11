@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import {
     buildToolStepModel,
     buildWorkTimelineModel,
@@ -53,6 +54,12 @@
   }: Props = $props();
 
   let liveNowMs = $state(Date.now());
+  let isExpanded = $state(untrack(() => Boolean(open)));
+  let localOpenSteps = $state<Record<string, boolean>>({});
+
+  $effect(() => {
+    isExpanded = Boolean(open);
+  });
 
   const model = $derived(
     buildWorkTimelineModel({
@@ -88,7 +95,7 @@
   const effectiveNowMs = $derived(nowMs !== undefined ? nowMs : liveNowMs);
 
   const completedStepModels = $derived(
-    model
+    model && isExpanded
       ? model.steps
           .map((s, index) => buildToolStepModel(s, { index, running: false }))
           .filter((m): m is ToolStepModel => Boolean(m))
@@ -96,7 +103,7 @@
   );
 
   const activeStepModels = $derived(
-    model
+    model && isExpanded
       ? model.activeTools
           .map((at, index) =>
             buildToolStepModel(at, {
@@ -109,7 +116,7 @@
       : [],
   );
 
-  const allStepModels = $derived([...completedStepModels, ...activeStepModels]);
+  const allStepModels = $derived(isExpanded ? [...completedStepModels, ...activeStepModels] : []);
 
   let lastTimelineOpen: boolean | null = null;
   const lastToolOpenMap = new Map<string, boolean>();
@@ -120,6 +127,7 @@
     }
 
     const curOpen = Boolean(ev.currentTarget.open);
+    isExpanded = curOpen;
     const prev = lastTimelineOpen ?? Boolean(open);
 
     if (curOpen === prev) {
@@ -136,6 +144,7 @@
     }
 
     const curOpen = Boolean(ev.currentTarget.open);
+    localOpenSteps = { ...localOpenSteps, [stepKey]: curOpen };
     const prev = lastToolOpenMap.get(stepKey) ?? Boolean(openToolIDs?.has(stepKey));
 
     if (curOpen === prev) {
@@ -179,7 +188,7 @@
 {#if model}
   <details
     class="group/timeline mb-2.5 border border-border-subtle rounded-[12px] bg-surface-alt shadow-card px-3 py-[7px]"
-    open={model.open}
+    open={isExpanded}
     ontoggle={handleTimelineToggle}
   >
     <summary
@@ -217,7 +226,8 @@
       />
     </summary>
 
-    <div class="mt-2 pt-2 border-t border-dashed border-border flex flex-col gap-1.5">
+    {#if isExpanded}
+      <div class="mt-2 pt-2 border-t border-dashed border-border flex flex-col gap-1.5">
       {#if model.reasoning}
         <div class="px-2.5 py-2 rounded-[8px] bg-surface border border-border">
           <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft mb-1">
@@ -273,10 +283,11 @@
             {/if}
           </div>
         {:else}
+          {@const stepOpen = localOpenSteps[stepModel.key] ?? Boolean(openToolIDs?.has(stepModel.key))}
           <div class={`flex flex-col gap-[3px]${stepModel.isInner ? " pl-2.5" : ""}`}>
             <details
               class={`group/step border rounded-[10px] bg-surface overflow-hidden ${stepModel.running ? "border-accent" : "border-border-subtle"}`}
-              open={Boolean(openToolIDs?.has(stepModel.key))}
+              open={stepOpen}
               ontoggle={(ev) => handleStepToggle(stepModel.key, ev)}
             >
               <summary
@@ -311,49 +322,51 @@
                   className="w-[13px] h-[13px] flex-none text-text-soft transition-transform duration-150 group-open/step:rotate-90"
                 />
               </summary>
-              <div class="border-t border-dashed border-border px-2.5 py-2 bg-bg flex flex-col gap-2">
-                {#if stepModel.argsPreview}
-                  <div class="flex flex-col gap-1">
-                    <div class="flex items-center justify-between gap-2">
-                      <span
-                        class="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text-soft"
-                      >
-                        Input
-                      </span>
-                      <CopyButton
-                        text={stepModel.argsPreview}
-                        className="border border-border rounded-[4px] bg-surface text-text-muted font-sans text-[10.5px] px-1.5 py-[1px] cursor-pointer hover:text-text hover:bg-surface-alt"
-                      />
+              {#if stepOpen}
+                <div class="border-t border-dashed border-border px-2.5 py-2 bg-bg flex flex-col gap-2">
+                  {#if stepModel.argsPreview}
+                    <div class="flex flex-col gap-1">
+                      <div class="flex items-center justify-between gap-2">
+                        <span
+                          class="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text-soft"
+                        >
+                          Input
+                        </span>
+                        <CopyButton
+                          text={stepModel.argsPreview}
+                          className="border border-border rounded-[4px] bg-surface text-text-muted font-sans text-[10.5px] px-1.5 py-[1px] cursor-pointer hover:text-text hover:bg-surface-alt"
+                        />
+                      </div>
+                      <pre
+                        class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-code-bg text-text font-mono text-[11.5px] leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
+                      ><code>{stepModel.argsPreview}</code></pre>
                     </div>
-                    <pre
-                      class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-code-bg text-text font-mono text-[11.5px] leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
-                    ><code>{stepModel.argsPreview}</code></pre>
-                  </div>
-                {/if}
-                {#if stepModel.outputPreview}
-                  <div class="flex flex-col gap-1">
-                    <div class="flex items-center justify-between gap-2">
-                      <span
-                        class="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text-soft"
-                      >
-                        Output
-                      </span>
-                      <CopyButton
-                        text={stepModel.outputPreview}
-                        className="border border-border rounded-[4px] bg-surface text-text-muted font-sans text-[10.5px] px-1.5 py-[1px] cursor-pointer hover:text-text hover:bg-surface-alt"
-                      />
+                  {/if}
+                  {#if stepModel.outputPreview}
+                    <div class="flex flex-col gap-1">
+                      <div class="flex items-center justify-between gap-2">
+                        <span
+                          class="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text-soft"
+                        >
+                          Output
+                        </span>
+                        <CopyButton
+                          text={stepModel.outputPreview}
+                          className="border border-border rounded-[4px] bg-surface text-text-muted font-sans text-[10.5px] px-1.5 py-[1px] cursor-pointer hover:text-text hover:bg-surface-alt"
+                        />
+                      </div>
+                      <pre
+                        class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-code-bg text-text font-mono text-[11.5px] leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
+                      ><code>{stepModel.outputPreview}</code></pre>
                     </div>
-                    <pre
-                      class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-code-bg text-text font-mono text-[11.5px] leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
-                    ><code>{stepModel.outputPreview}</code></pre>
-                  </div>
-                {/if}
-                {#if stepModel.error}
-                  <div class="px-2 py-1.5 rounded-[6px] bg-danger-bg text-danger-text break-words text-xs">
-                    {stepModel.error}
-                  </div>
-                {/if}
-              </div>
+                  {/if}
+                  {#if stepModel.error}
+                    <div class="px-2 py-1.5 rounded-[6px] bg-danger-bg text-danger-text break-words text-xs">
+                      {stepModel.error}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
             </details>
             {#if stepModel.error}
               <div class="ml-[21px] text-danger-text break-words text-xs">{stepModel.error}</div>
@@ -369,6 +382,7 @@
           {/each}
         </div>
       {/if}
-    </div>
+      </div>
+    {/if}
   </details>
 {/if}

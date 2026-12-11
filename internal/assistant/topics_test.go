@@ -1669,3 +1669,48 @@ func TestTopicTitleRefineTokenBudgetAndFailureBackoff(t *testing.T) {
 		}
 	}
 }
+
+func TestListMessagesByTopicDecodesWidgetsChronologically(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "assistant.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	m1, err := st.AppendMessage(Message{
+		ChannelID:    "work",
+		ContextEpoch: 1,
+		TopicID:      "top-w1",
+		Role:         "user",
+		Content:      "first",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := st.AppendMessage(Message{
+		ChannelID:    "work",
+		ContextEpoch: 1,
+		TopicID:      "top-w1",
+		Role:         "assistant",
+		Content:      "second",
+		Widgets: []WidgetPayload{{
+			Kind: "tool_steps",
+			Data: map[string]any{"tool_calls": 2},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := st.ListMessagesByTopic("work", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != m1.ID || got[1].ID != m2.ID {
+		t.Fatalf("expected chronological order [%d, %d], got %+v", m1.ID, m2.ID, got)
+	}
+	if len(got[1].Widgets) != 1 || got[1].Widgets[0].Kind != "tool_steps" {
+		t.Fatalf("expected decoded widgets on second message, got %+v", got[1].Widgets)
+	}
+}

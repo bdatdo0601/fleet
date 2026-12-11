@@ -17,6 +17,8 @@
 
   let { data = null, title = "" }: Props = $props();
 
+  let isExpanded = $state(false);
+
   const langLabel = $derived.by(() => {
     const lang = String(data?.lang || "python").toLowerCase();
 
@@ -49,7 +51,15 @@
 </script>
 
 {#if isObjectLike(data)}
-  <details class="group mt-2 border border-border-subtle rounded-[10px] bg-surface-alt px-[11px] py-2">
+  <details
+    class="group mt-2 border border-border-subtle rounded-[10px] bg-surface-alt px-[11px] py-2"
+    open={isExpanded}
+    ontoggle={(ev) => {
+      if (ev.currentTarget instanceof HTMLDetailsElement) {
+        isExpanded = ev.currentTarget.open;
+      }
+    }}
+  >
     <summary
       class="flex items-center flex-wrap gap-1.5 cursor-pointer list-none [&::-webkit-details-marker]:hidden text-xs select-none after:content-['▸'] group-open:after:content-['▾'] after:ml-auto after:text-[11px] after:text-text-soft"
     >
@@ -78,56 +88,58 @@
         <span class="sr-only">{title}</span>
       {/if}
     </summary>
-    <div class="mt-2 pt-2 border-t border-dashed border-border flex flex-col gap-2">
-      {#if code}
-        <div class="flex flex-col gap-[3px]">
-          <div class="text-xs text-text-soft">Code</div>
-          <pre
-            class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
-          ><code>{code}</code></pre>
-        </div>
-      {/if}
-      {#if stdout}
-        <div class="flex flex-col gap-[3px]">
-          <div class="text-xs text-text-soft">Output</div>
-          <pre
-            class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
-          >{stdout}</pre>
-        </div>
-      {/if}
-      {#if stderr}
-        <div class="flex flex-col gap-[3px]">
-          <div class="text-xs text-text-soft">Stderr</div>
-          <pre
-            class="m-0 px-[9px] py-[7px] rounded-[6px] border border-danger-text bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words text-danger-text"
-          >{stderr}</pre>
-        </div>
-      {/if}
-      {#if toolsUsed.length > 0 || newFiles.length > 0 || hosts.length > 0}
-        <div class="flex flex-wrap gap-1.5">
-          {#each toolsUsed as toolName}
-            <span
-              class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
-            >
-              {String(toolName)}
-            </span>
-          {/each}
-          {#each newFiles as f}
-            <span
-              class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
-            >
-              {String(f)}
-            </span>
-          {/each}
-          {#each hosts as h}
-            <span
-              class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
-            >
-              ↗ {h}
-            </span>
-          {/each}
-        </div>
-      {/if}
-    </div>
+    {#if isExpanded}
+      <div class="mt-2 pt-2 border-t border-dashed border-border flex flex-col gap-2">
+        {#if code}
+          <div class="flex flex-col gap-[3px]">
+            <div class="text-xs text-text-soft">Code</div>
+            <pre
+              class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
+            ><code>{code}</code></pre>
+          </div>
+        {/if}
+        {#if stdout}
+          <div class="flex flex-col gap-[3px]">
+            <div class="text-xs text-text-soft">Output</div>
+            <pre
+              class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
+            >{stdout}</pre>
+          </div>
+        {/if}
+        {#if stderr}
+          <div class="flex flex-col gap-[3px]">
+            <div class="text-xs text-text-soft">Stderr</div>
+            <pre
+              class="m-0 px-[9px] py-[7px] rounded-[6px] border border-danger-text bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words text-danger-text"
+            >{stderr}</pre>
+          </div>
+        {/if}
+        {#if toolsUsed.length > 0 || newFiles.length > 0 || hosts.length > 0}
+          <div class="flex flex-wrap gap-1.5">
+            {#each toolsUsed as toolName}
+              <span
+                class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
+              >
+                {String(toolName)}
+              </span>
+            {/each}
+            {#each newFiles as f}
+              <span
+                class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
+              >
+                {String(f)}
+              </span>
+            {/each}
+            {#each hosts as h}
+              <span
+                class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
+              >
+                ↗ {h}
+              </span>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
   </details>
 {/if}

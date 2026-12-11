@@ -452,6 +452,7 @@
       onCancelStreamRun={(runKey, tid) => void maps.streamCtrl?.cancelStreamRun(runKey, tid)}
       onToggleWorkOpen={(runKey, isOpen) => maps.streamCtrl?.toggleWorkOpen(runKey, isOpen)}
       onToggleToolOpen={(runKey, stepKey, isOpen) => maps.streamCtrl?.toggleToolOpen(runKey, stepKey, isOpen)}
+      onRetryLoad={() => { s.loading = true; s.channelLoadError = ''; void loadChannelData({ forceScrollBottom: true }); }}
     />
 
     <ChatComposer
