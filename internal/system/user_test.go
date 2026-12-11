@@ -3,6 +3,8 @@ package system
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -95,5 +97,89 @@ func TestUserManagerEnsureInspectAndRemove(t *testing.T) {
 	}
 	if stAfter.Exists || stAfter.GroupExists {
 		t.Fatalf("expected user & group removed, got %+v", stAfter)
+	}
+}
+
+func TestUserManagerRejectsSymlinksAndUnsafeRemoveTargets(t *testing.T) {
+	tmp := t.TempDir()
+	outside := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &UserManager{
+		Lookups: UserLookupFuncs{
+			LookupGroup: func(string) (int, []string, error) { return 455, []string{"alice"}, nil },
+			LookupUser:  func(string) (int, int, string, error) { return 456, 455, filepath.Join(tmp, "home"), nil },
+		},
+		Run: func(context.Context, string, ...string) ([]byte, error) { return nil, nil },
+	}
+
+	// EnsureUser rejects symlink inside HomeDir, RunDir, or state files.
+	symHome := filepath.Join(tmp, "sym-home")
+	if err := os.Symlink(outside, symHome); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.EnsureUser(t.Context(), UserOptions{
+		Username:      "fleet-assistant",
+		Groupname:     "fleet-assistant",
+		Owner:         "alice",
+		OwnerStateDir: filepath.Join(tmp, "owner"),
+		HomeDir:       symHome,
+		RunDir:        filepath.Join(tmp, "run"),
+		SkipPackages:  true,
+	}); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected EnsureUser to reject symlink HomeDir, got %v", err)
+	}
+
+	realHome := filepath.Join(tmp, "real-home")
+	realState := filepath.Join(realHome, ".fleet-assistant")
+	if err := os.MkdirAll(realState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "db"), filepath.Join(realState, "assistant.db")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.EnsureUser(t.Context(), UserOptions{
+		Username:      "fleet-assistant",
+		Groupname:     "fleet-assistant",
+		Owner:         "alice",
+		OwnerStateDir: filepath.Join(tmp, "owner"),
+		HomeDir:       realHome,
+		RunDir:        filepath.Join(tmp, "run"),
+		SkipPackages:  true,
+	}); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected EnsureUser to reject symlink assistant.db, got %v", err)
+	}
+
+	// RemoveUser rejects unsafe usernames and protected/symlink directories.
+	for _, badUser := range []string{"../root", "bad user", "-flag", "root/evil"} {
+		if err := mgr.RemoveUser(t.Context(), UserOptions{
+			Username:  badUser,
+			Groupname: "fleet-assistant",
+			HomeDir:   filepath.Join(tmp, "Users", "fleet-assistant"),
+			RunDir:    filepath.Join(tmp, "run-fleet-assistant"),
+		}, false); err == nil {
+			t.Fatalf("expected RemoveUser to reject unsafe username %q", badUser)
+		}
+	}
+	for _, badHome := range []string{"/", "/Users", "/tmp", "relative/path", symHome, "/Users/otheruser/nested", "/Users/alice"} {
+		if err := mgr.RemoveUser(t.Context(), UserOptions{
+			Username:  "fleet-assistant",
+			Groupname: "fleet-assistant",
+			Owner:     "alice",
+			HomeDir:   badHome,
+			RunDir:    filepath.Join(tmp, "run-fleet-assistant"),
+		}, true); err == nil {
+			t.Fatalf("expected RemoveUser(deleteHome=true) to reject protected/invalid HomeDir %q", badHome)
+		}
+	}
+	for _, badRun := range []string{"/", "/tmp", "relative/path", filepath.Join(tmp, "other-run"), symHome} {
+		if err := mgr.RemoveUser(t.Context(), UserOptions{
+			Username:  "fleet-assistant",
+			Groupname: "fleet-assistant",
+			RunDir:    badRun,
+		}, false); err == nil {
+			t.Fatalf("expected RemoveUser to reject unsafe RunDir %q", badRun)
+		}
 	}
 }

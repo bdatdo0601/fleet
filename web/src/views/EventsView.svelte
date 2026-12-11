@@ -21,6 +21,7 @@
     resolveEventsNextBeforeID,
   } from "../lib/eventsStream";
   import { appStore } from "../lib/stores/app.svelte";
+  import { createBackoffEventSource } from "../lib/stores/appSse";
   import type { EventsListResponse, FleetEvent, NavContext } from "../lib/types";
 
   interface Props {
@@ -49,6 +50,7 @@
   let escalatedById = $state<Record<number, EventEscalationResult>>({});
   let tableRef = $state<EventsTable | null>(null);
   let loadSeq = 0;
+  let reconnectStreamFn: (() => void) | null = null;
 
   const severityCounts = $derived.by(() => {
     const counts: Record<EventSeverityFilter, number> = {
@@ -306,6 +308,26 @@
     }
   }
 
+  function handleStreamMessage(msg: MessageEvent) {
+    const rawData = readString(msg.data);
+
+    if (!rawData) {
+      return;
+    }
+
+    const parsed = decodeFleetEvent(rawData);
+
+    if (!parsed) {
+      return;
+    }
+
+    if (paused) {
+      bufferedEvents = mergeLiveEvents(bufferedEvents, [parsed], MAX_STREAM_EVENTS);
+    } else {
+      events = mergeLiveEvents(events, [parsed], MAX_STREAM_EVENTS);
+    }
+  }
+
   $effect(() => {
     const sig = ctx?.signal;
     untrack(() => {
@@ -318,47 +340,60 @@
       return () => undefined;
     }
 
-    const es = new EventSource("/v1/events/stream");
-    streamState = "connecting";
+    let disposed = false;
 
-    const onReady = () => {
-      streamState = "live";
+    const client = createBackoffEventSource({
+      url: "/v1/events/stream",
+      eventTypes: ["ready", "event"],
+      canConnect: () => !(disposed || sig?.aborted),
+      onStatus: (status) => {
+        if (disposed) {
+          streamState = "offline";
+
+          return;
+        }
+
+        streamState = status === "disconnected" ? "offline" : status;
+      },
+      onOpen: () => {
+        if (!disposed) {
+          streamState = "live";
+        }
+      },
+      onEvent: (evType, ev) => {
+        if (disposed) {
+          return;
+        }
+
+        streamState = "live";
+
+        if (evType === "event" && ev instanceof MessageEvent) {
+          handleStreamMessage(ev);
+        }
+      },
+    });
+
+    const onOnline = () => {
+      if (!disposed && streamState !== "live") {
+        client.reconnect();
+      }
     };
 
-    const onEvent = (msg: MessageEvent) => {
-      streamState = "live";
-      const rawData = readString(msg.data);
+    reconnectStreamFn = () => client.reconnect();
+    client.connect(true);
 
-      if (!rawData) {
-        return;
-      }
-
-      const parsed = decodeFleetEvent(rawData);
-
-      if (!parsed) {
-        return;
-      }
-
-      if (paused) {
-        bufferedEvents = mergeLiveEvents(bufferedEvents, [parsed], MAX_STREAM_EVENTS);
-      } else {
-        events = mergeLiveEvents(events, [parsed], MAX_STREAM_EVENTS);
-      }
-    };
-
-    const onError = () => {
-      streamState = es.readyState === EventSource.CLOSED ? "offline" : "reconnecting";
-    };
-
-    es.addEventListener("ready", onReady);
-    es.addEventListener("event", onEvent);
-    es.addEventListener("error", onError);
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onOnline);
+    }
 
     const cleanup = () => {
-      es.removeEventListener("ready", onReady);
-      es.removeEventListener("event", onEvent);
-      es.removeEventListener("error", onError);
-      es.close();
+      disposed = true;
+      reconnectStreamFn = null;
+      client.disconnect();
+
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onOnline);
+      }
     };
 
     sig?.addEventListener("abort", cleanup, { once: true });
@@ -420,7 +455,14 @@
               : "Resume"
             : "Pause"}
         </button>
-        <button type="button" class="btn btn-sm" onclick={() => void loadInitial(true, true)}>
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => {
+            void loadInitial(true, true);
+            reconnectStreamFn?.();
+          }}
+        >
           Refresh
         </button>
         <button type="button" class="btn btn-sm" onclick={() => doNavigate("#inbox")}>

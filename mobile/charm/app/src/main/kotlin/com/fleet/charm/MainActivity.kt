@@ -15,6 +15,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
+
+internal const val APPROVAL_WAKE_TIMEOUT_MS = 20_000L
+
+internal fun shouldKeepScreenOn(state: CharmState): Boolean {
+    return when (state) {
+        CharmState.CONNECTING,
+        CharmState.LISTENING,
+        CharmState.THINKING,
+        CharmState.SPEAKING,
+        -> true
+        else -> false
+    }
+}
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: CharmController
@@ -36,19 +50,19 @@ class MainActivity : ComponentActivity() {
             val uiState by controller.uiState.collectAsState()
             val haptic = LocalHapticFeedback.current
 
-            LaunchedEffect(uiState.state, uiState.pendingApprovals.size) {
-                val keepOn = when (uiState.state) {
-                    CharmState.CONNECTING,
-                    CharmState.LISTENING,
-                    CharmState.THINKING,
-                    CharmState.SPEAKING,
-                    -> true
-                    else -> false
-                } || uiState.pendingApprovals.isNotEmpty()
-                if (keepOn) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            LaunchedEffect(uiState.state, uiState.pendingApprovals.isNotEmpty(), uiState.approvalNoticeSeq) {
+                when {
+                    shouldKeepScreenOn(uiState.state) -> {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    uiState.pendingApprovals.isNotEmpty() && uiState.approvalNoticeSeq > 0 -> {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        delay(APPROVAL_WAKE_TIMEOUT_MS)
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    else -> {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
                 }
             }
 
@@ -127,7 +141,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        controller.shutdown()
+        val ctrl = controller
+        ctrl.cancelSpeechInputOnMain()
+        Thread({ ctrl.shutdown() }, "CharmShutdown").apply { isDaemon = true }.start()
         super.onDestroy()
     }
 

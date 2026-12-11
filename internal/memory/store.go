@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS curation_jobs (
   memory_id  INTEGER NOT NULL UNIQUE,
   status     TEXT NOT NULL DEFAULT 'pending',
   attempts   INTEGER NOT NULL DEFAULT 0,
+  claim_gen  INTEGER NOT NULL DEFAULT 0,
   last_error TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -287,6 +288,7 @@ type CurationJob struct {
 	MemoryID  int64
 	Status    string
 	Attempts  int
+	ClaimGen  int64
 	LastError string
 	CreatedAt string
 	UpdatedAt string
@@ -410,13 +412,48 @@ func (s *Store) invalidateVectorCache() {
 	s.embedMu.Unlock()
 }
 
+func migrateMemorySchema(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(curation_jobs)")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	hasClaimGen := false
+	for rows.Next() {
+		var (
+			cid, notnull, pk int
+			name, ctype      string
+			dflt             sql.NullString
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if strings.EqualFold(name, "claim_gen") {
+			hasClaimGen = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasClaimGen {
+		if _, err := db.Exec("ALTER TABLE curation_jobs ADD COLUMN claim_gen INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Open opens or initializes memory.db at path.
 func Open(path string) (*Store, error) {
 	db, err := registry.OpenSQLite(path, memorySchema, "", nil)
 	if err != nil {
 		return nil, err
 	}
-	_, _ = db.Exec("UPDATE curation_jobs SET status = 'pending' WHERE status = 'running'")
+	if err := migrateMemorySchema(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	_, _ = db.Exec("UPDATE curation_jobs SET status = 'pending', claim_gen = claim_gen + 1 WHERE status = 'running'")
 	dedupePendingProposals(db)
 	return &Store{Path: path, db: db}, nil
 }

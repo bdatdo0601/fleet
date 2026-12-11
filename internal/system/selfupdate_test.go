@@ -237,6 +237,22 @@ func TestRootTrustedPath(t *testing.T) {
 	if RootTrustedPath("/tmp") {
 		t.Fatal("expected world-writable /tmp not to be root-trusted")
 	}
+
+	// Non-root file matching exact artifact hash+size must still fail nebulaBinaryTrustedAndMatches.
+	userBin := filepath.Join(t.TempDir(), "nebula")
+	payload := []byte("matching-binary-bytes")
+	if err := os.WriteFile(userBin, payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(payload)
+	want := release.Artifact{
+		File:   "nebula",
+		SHA256: hex.EncodeToString(sum[:]),
+		Size:   int64(len(payload)),
+	}
+	if nebulaBinaryTrustedAndMatches(userBin, want) {
+		t.Fatal("expected non-root binary to fail nebulaBinaryTrustedAndMatches even with valid hash")
+	}
 }
 
 func TestStageReleaseArtifactsReadableByOwnerUnderRestrictiveUmask(t *testing.T) {

@@ -329,8 +329,9 @@ func (e *Engine) SetAutoApprove(global, discord *bool) (ConfigView, error) {
 	e.configWriteMu.Lock()
 	defer e.configWriteMu.Unlock()
 
-	e.cfgMu.Lock()
+	e.cfgMu.RLock()
 	next := e.cfg
+	e.cfgMu.RUnlock()
 	if global != nil {
 		next.AutoApprove = *global
 	}
@@ -339,9 +340,9 @@ func (e *Engine) SetAutoApprove(global, discord *bool) (ConfigView, error) {
 	}
 	next = NormalizeConfig(next)
 	if err := SaveConfig(e.configPath, next); err != nil {
-		e.cfgMu.Unlock()
 		return ConfigView{}, err
 	}
+	e.cfgMu.Lock()
 	e.cfg = next
 	e.cfgMu.Unlock()
 
@@ -360,9 +361,9 @@ func (e *Engine) persistDiscordMapping(guildID string, channels map[string]strin
 	e.configWriteMu.Lock()
 	defer e.configWriteMu.Unlock()
 
-	e.cfgMu.Lock()
-	defer e.cfgMu.Unlock()
+	e.cfgMu.RLock()
 	next := e.cfg
+	e.cfgMu.RUnlock()
 	if guildID != "" {
 		next.Discord.GuildID = guildID
 	}
@@ -371,7 +372,9 @@ func (e *Engine) persistDiscordMapping(guildID string, channels map[string]strin
 	if err := SaveConfig(e.configPath, next); err != nil {
 		return err
 	}
+	e.cfgMu.Lock()
 	e.cfg = next
+	e.cfgMu.Unlock()
 	return nil
 }
 
@@ -383,19 +386,22 @@ func (e *Engine) removeDeletedChannelConfig(id string) bool {
 	e.configWriteMu.Lock()
 	defer e.configWriteMu.Unlock()
 
-	e.cfgMu.Lock()
-	defer e.cfgMu.Unlock()
+	e.cfgMu.RLock()
 	if e.cfg.Discord.Channels == nil || e.cfg.Discord.Channels[cleanID] == "" {
+		e.cfgMu.RUnlock()
 		return false
 	}
 	next := e.cfg
 	next.Discord.Channels = maps.Clone(e.cfg.Discord.Channels)
+	e.cfgMu.RUnlock()
 	delete(next.Discord.Channels, cleanID)
 	next = NormalizeConfig(next)
 	if err := SaveConfig(e.configPath, next); err != nil {
 		return false
 	}
+	e.cfgMu.Lock()
 	e.cfg = next
+	e.cfgMu.Unlock()
 	return true
 }
 

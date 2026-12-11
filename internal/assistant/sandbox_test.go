@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -268,14 +269,24 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 		t.Fatalf("expected trusted internet exec with allowlist to inject HTTPS_PROXY, err=%v seenProxy=%v", err, seenProxyEnv)
 	}
 
-	// Untrusted event turn runs in ephemeral + offline mode by default, and toggles online when UntrustedAllowNetwork is enabled.
+	// Untrusted event turn requires HITL approval and, once approved, runs in ephemeral + offline mode by default.
 	runner.execFn = nil
 	evCtx := &toolExecContext{ChannelID: "events", Source: "event", UntrustedEvent: true, UntrustedEventSet: true, Config: eng.Config(), Widgets: &[]WidgetPayload{}}
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID: "tc8", Type: "function",
 		Function: ToolCallFunction{Name: "code_exec", Arguments: `{"code":"print(1)","lang":"python"}`},
-	}, evCtx); err != nil {
-		t.Fatalf("expected untrusted code_exec to run zero-HITL in ephemeral offline mode, got %v", err)
+	}, evCtx); err == nil {
+		t.Fatal("expected untrusted code_exec to pause for HITL approval")
+	} else if _, ok := errors.AsType[*approvalRequiredError](err); !ok {
+		t.Fatalf("expected untrusted code_exec approvalRequiredError, got %v", err)
+	}
+	aprEvCtx := *evCtx
+	aprEvCtx.Source = "approval"
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID: "tc8_apr", Type: "function",
+		Function: ToolCallFunction{Name: "code_exec", Arguments: `{"code":"print(1)","lang":"python"}`},
+	}, &aprEvCtx); err != nil {
+		t.Fatalf("expected approved untrusted code_exec to run in ephemeral offline mode, got %v", err)
 	}
 	lastCall := runner.execCalls[len(runner.execCalls)-1]
 	if !lastCall.Offline || !lastCall.Ephemeral {
@@ -998,5 +1009,179 @@ func TestSandboxSymlinkHardeningAndEgressProxySecurity(t *testing.T) {
 	_ = blockedResp.Body.Close()
 	if blockedResp.StatusCode != http.StatusForbidden || strings.Contains(string(blockedBody), "10.213.42.9") {
 		t.Fatalf("expected 403 without leaked resolved IP, got %d body=%q", blockedResp.StatusCode, string(blockedBody))
+	}
+}
+
+func TestBuildLocalCodeSeatbeltProfileSecurityHardening(t *testing.T) {
+	t.Parallel()
+	stateRoot := filepath.Join(t.TempDir(), "state")
+	rpcSock := filepath.Join(t.TempDir(), "run", "fleet-rpc.sock")
+	workDir := t.TempDir()
+
+	offlineNoBridge := BuildLocalCodeSeatbeltProfile(LocalExecOpts{
+		WorkDir:      workDir,
+		Offline:      true,
+		Ephemeral:    true,
+		StateRoot:    stateRoot,
+		FleetRPCSock: rpcSock,
+	})
+	if strings.Contains(offlineNoBridge, `localhost:*`) {
+		t.Fatalf("expected offline Seatbelt profile NOT to allow wildcard localhost:*, got:\n%s", offlineNoBridge)
+	}
+	if strings.Contains(offlineNoBridge, `(allow network-outbound (remote tcp`) {
+		t.Fatalf("expected offline Seatbelt without bridge port not to allow localhost TCP, got:\n%s", offlineNoBridge)
+	}
+	for _, want := range []string{
+		`(deny network-outbound (with no-report) (remote unix-socket (regex #"/assistant\.sock$")))`,
+		`(deny network-outbound (with no-report) (remote unix-socket (regex #"/fleet-rpc\.sock$")))`,
+		"assistant.db-journal",
+		"slacker.json",
+		"ca.key",
+		"fleet.db",
+		"fleet.db-wal",
+		"fleet.db-shm",
+		".ssh",
+		"assistant.sock",
+		"fleet-rpc.sock",
+	} {
+		if !strings.Contains(offlineNoBridge, want) {
+			t.Fatalf("expected Seatbelt profile to contain %q, got:\n%s", want, offlineNoBridge)
+		}
+	}
+
+	offlineWithBridge := BuildLocalCodeSeatbeltProfile(LocalExecOpts{
+		WorkDir:      workDir,
+		Offline:      true,
+		StateRoot:    stateRoot,
+		FleetRPCSock: rpcSock,
+		BridgePort:   45123,
+	})
+	if !strings.Contains(offlineWithBridge, `(allow network-outbound (remote tcp "localhost:45123"))`) {
+		t.Fatalf("expected offline Seatbelt to pin bridge port 45123, got:\n%s", offlineWithBridge)
+	}
+
+	onlinePinned := BuildLocalCodeSeatbeltProfile(LocalExecOpts{
+		WorkDir:      workDir,
+		Offline:      false,
+		StateRoot:    stateRoot,
+		FleetRPCSock: rpcSock,
+		BridgePort:   45123,
+		ProxyPort:    45234,
+	})
+	for _, want := range []string{
+		`(deny network-outbound (with no-report))`,
+		`(allow network-outbound (remote tcp "localhost:45234"))`,
+		`(allow network-outbound (remote tcp "localhost:45123"))`,
+	} {
+		if !strings.Contains(onlinePinned, want) {
+			t.Fatalf("expected online pinned Seatbelt to contain %q, got:\n%s", want, onlinePinned)
+		}
+	}
+
+	// Online execution always starts EgressProxy even when AllowedHosts is empty.
+	envVars, proxy, cleanup, err := prepareLocalExecEnv(t.Context(), workDir, SandboxExecRequest{
+		Offline:      false,
+		AllowedHosts: nil,
+	}, nil)
+	if err != nil {
+		t.Fatalf("prepareLocalExecEnv online failed: %v", err)
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	if proxy != nil {
+		defer func() { _ = proxy.Close() }()
+	}
+	if proxy == nil || proxy.ProxyURL() == "" {
+		t.Fatalf("expected non-nil EgressProxy for online run even with empty AllowedHosts")
+	}
+	var sawHTTPProxy bool
+	for _, kv := range envVars {
+		if strings.HasPrefix(kv, "HTTP_PROXY="+proxy.ProxyURL()) {
+			sawHTTPProxy = true
+		}
+	}
+	if !sawHTTPProxy {
+		t.Fatalf("expected HTTP_PROXY env var for online egress proxy, got %v", envVars)
+	}
+}
+
+func TestSandboxViewMediaUntrustedForcesOfflineAndEphemeral(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	runner := newMockSandboxRunner()
+	eng.SetSandboxRunner(runner)
+
+	cfg := eng.Config()
+	cfg.Enabled = true
+	cfg.Sandbox.Enabled = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	workDir, err := eng.sandbox.WorkDir("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := makeTestPNGBytes(t, 24, 24)
+	if err := os.WriteFile(filepath.Join(workDir, "in", "invoice.pdf"), []byte("%PDF-1.4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "in", "clip.mp4"), []byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var seenOffline, seenEphemeral bool
+	runner.execFn = func(opts LocalExecOpts) (SandboxRawResult, error) {
+		seenOffline = opts.Offline
+		seenEphemeral = opts.Ephemeral
+		if len(opts.Command) >= 2 && strings.HasSuffix(opts.Command[1], ".py") {
+			scriptBytes, _ := os.ReadFile(opts.Command[1])
+			script := string(scriptBytes)
+			if _, after, ok := strings.Cut(script, `\"prefix\":\"`); ok {
+				if prefix, _, okEnd := strings.Cut(after, `\"`); okEnd {
+					_ = os.WriteFile(prefix+"_p1.png", pngBytes, 0o644)
+					_ = os.WriteFile(prefix+"_f0.png", pngBytes, 0o644)
+				}
+			}
+		}
+		return SandboxRawResult{ExitCode: 0}, nil
+	}
+
+	var media []ContentPart
+	untrustedCtx := &toolExecContext{
+		ChannelID:         "general",
+		Source:            "event",
+		UntrustedEvent:    true,
+		UntrustedEventSet: true,
+		Config:            eng.Config(),
+		PendingMedia:      &media,
+	}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID: "v_pdf", Type: "function",
+		Function: ToolCallFunction{Name: "sandbox_view_media", Arguments: `{"path":"in/invoice.pdf","pages":"1"}`},
+	}, untrustedCtx); err != nil {
+		t.Fatalf("untrusted PDF view failed: %v", err)
+	}
+	if !seenOffline || !seenEphemeral {
+		t.Fatalf("expected untrusted PDF view Offline=true Ephemeral=true, got offline=%v ephemeral=%v", seenOffline, seenEphemeral)
+	}
+
+	media = nil
+	seenOffline, seenEphemeral = false, false
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID: "v_vid", Type: "function",
+		Function: ToolCallFunction{Name: "sandbox_view_media", Arguments: `{"path":"in/clip.mp4","timestamps":["00:00:01"]}`},
+	}, untrustedCtx); err != nil {
+		t.Fatalf("untrusted video view failed: %v", err)
+	}
+	if !seenOffline || !seenEphemeral {
+		t.Fatalf("expected untrusted video view Offline=true Ephemeral=true, got offline=%v ephemeral=%v", seenOffline, seenEphemeral)
 	}
 }

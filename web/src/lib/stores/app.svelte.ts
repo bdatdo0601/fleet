@@ -19,13 +19,18 @@ import {
   installAppLifecycle,
   installAutoRefreshInterval,
   isAlertsPermissionActive,
+  type PresenceHeartbeatHandle,
   postWebPresence,
   startPresenceHeartbeat,
   syncNavigatorAppBadge,
   toggleBrowserAlertsState,
   triggerInstallPrompt,
 } from './appPush';
-import { connectAssistantSSE, createSseHostCallbacks } from './appSse';
+import {
+  type AssistantSseClient,
+  createAssistantSseClient,
+  createSseHostCallbacks,
+} from './appSse';
 import {
   applyModalConfirmResolution,
   type BeforeInstallPromptEvent,
@@ -33,7 +38,7 @@ import {
   createComponentModalDescriptor,
   createConfirmModalEntry,
   cycleSavedThemePreference,
-  focusElementIfConnected,
+  focusElementAfterTick,
   isRouteTransitionNeeded,
   type ModalDescriptor,
   NAV_ITEMS,
@@ -97,8 +102,8 @@ class AppStore {
   private toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private lastFocusedEl: HTMLElement | null = null;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
-  private assistantES: EventSource | null = null;
-  private presenceTimer: ReturnType<typeof setInterval> | null = null;
+  private assistantSseClient: AssistantSseClient | null = null;
+  private presenceHandle: PresenceHeartbeatHandle | null = null;
   private overviewBadgeTimer: ReturnType<typeof setTimeout> | null = null;
   private overviewBadgeSeq = 0;
   private refreshSeq = 0;
@@ -170,7 +175,7 @@ class AppStore {
     if (this.modalStack.length === 0) {
       const el = this.lastFocusedEl;
       this.lastFocusedEl = null;
-      focusElementIfConnected(el);
+      focusElementAfterTick(el);
     }
   }
 
@@ -181,7 +186,16 @@ class AppStore {
     opts: ModalOptions = {}
   ) {
     this.captureFocusedElement();
+    const displaced = this.modalStack.slice();
     this.modalStack = [createComponentModalDescriptor(title, component, props, opts)];
+
+    for (const item of displaced.reverse()) {
+      if (item.confirmMessage) {
+        item.onConfirmResolve?.(false);
+      }
+
+      item.onClose?.();
+    }
   }
 
   closeModal(runOnClose = true) {
@@ -449,8 +463,8 @@ class AppStore {
   }
 
   ensurePresenceHeartbeat() {
-    if (!this.presenceTimer) {
-      this.presenceTimer = startPresenceHeartbeat({
+    if (!this.presenceHandle) {
+      this.presenceHandle = startPresenceHeartbeat({
         getSseStatus: () => this.sseStatus,
         reportPresence: (visible) => this.reportWebPresence(visible),
       });
@@ -464,9 +478,11 @@ class AppStore {
   }
 
   ensureAssistantSSE() {
-    this.assistantES = connectAssistantSSE(this.assistantES, createSseHostCallbacks(this), () => {
-      this.assistantES = null;
-    });
+    if (!this.assistantSseClient) {
+      this.assistantSseClient = createAssistantSseClient(createSseHostCallbacks(this));
+    }
+
+    this.assistantSseClient.connect();
   }
 
   handleOnline() {
@@ -496,10 +512,26 @@ class AppStore {
   }
 
   cleanupTimers() {
-    clearTimerRefs(this.refreshTimer, this.presenceTimer, this.assistantES);
+    clearTimerRefs(this.refreshTimer, this.presenceHandle, null);
     this.refreshTimer = null;
-    this.presenceTimer = null;
-    this.assistantES = null;
+    this.presenceHandle = null;
+    this.assistantSseClient?.disconnect();
+    this.assistantSseClient = null;
+    this.overviewBadgeSeq += 1;
+
+    if (this.overviewBadgeTimer) {
+      clearTimeout(this.overviewBadgeTimer);
+      this.overviewBadgeTimer = null;
+    }
+
+    for (const timer of this.toastTimers.values()) {
+      clearTimeout(timer);
+    }
+
+    this.toastTimers.clear();
+    this.routeAbortController?.abort();
+    this.routeAbortController = null;
+    this.runRouteCleanups();
   }
 
   init() {

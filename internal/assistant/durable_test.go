@@ -1,12 +1,16 @@
 package assistant
 
 import (
+	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -857,5 +861,442 @@ func TestPruneOldRunsPreservesActiveAndPaused(t *testing.T) {
 	_ = st.db.QueryRow(`SELECT COUNT(*) FROM assistant_run_steps WHERE run_id = 'run_new_done'`).Scan(&countNewSteps)
 	if countOldDone != 0 || countWaitSteps != 1 || countLimitSteps != 1 || countNewSteps != 1 {
 		t.Fatalf("unexpected prune counts: oldDone=%d waitSteps=%d limitSteps=%d newSteps=%d", countOldDone, countWaitSteps, countLimitSteps, countNewSteps)
+	}
+}
+
+func TestEnsureV2SchemaNeverDropsOnLockedDB(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "assistant.db")
+	st, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "user", Content: "keep-me"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	locker, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = locker.Close() }()
+	if _, err := locker.Exec(`BEGIN EXCLUSIVE`); err != nil {
+		t.Fatal(err)
+	}
+
+	probe, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	_, _ = probe.Exec(`PRAGMA busy_timeout = 1`)
+	if err := ensureV2Schema(probe); err == nil {
+		t.Fatal("expected ensureV2Schema to return lock error when database is exclusively locked")
+	}
+	_, _ = locker.Exec(`ROLLBACK`)
+	_ = locker.Close()
+	_ = probe.Close()
+
+	st2, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st2.Close() }()
+	msgs, err := st2.ListMessages("general", 10)
+	if err != nil || len(msgs) != 1 || msgs[0].Content != "keep-me" {
+		t.Fatalf("expected existing v2 table data intact after locked error, got %+v err=%v", msgs, err)
+	}
+}
+
+func TestSQLiteHygienePartialIndexTriggerAndWildcards(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "assistant.db")
+	st, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if _, err := st.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "user", Source: "discord", ExternalID: "ext-1", Content: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	if !st.HasExternalMessage("discord", "ext-1") || st.HasExternalMessage("discord", "") {
+		t.Fatal("expected HasExternalMessage to match ext-1 and reject empty external_id")
+	}
+	var detail string
+	err = st.db.QueryRow(
+		`EXPLAIN QUERY PLAN SELECT COUNT(*) FROM assistant_messages WHERE source = 'discord' AND external_id = 'ext-1' AND external_id != ''`,
+	).Scan(new(int), new(int), new(int), &detail)
+	if err != nil || !strings.Contains(detail, "idx_assistant_messages_external") {
+		t.Fatalf("expected partial index idx_assistant_messages_external in query plan, got %q err=%v", detail, err)
+	}
+	if found, err := st.FindMessageByExternalID("discord", "ext-1"); err != nil || found == nil || found.ExternalID != "ext-1" {
+		t.Fatalf("expected FindMessageByExternalID hit, found=%+v err=%v", found, err)
+	}
+
+	var trigSQL string
+	if err := st.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='trigger' AND name='vault_chunks_au'`).Scan(&trigSQL); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.ToUpper(trigSQL), "UPDATE OF VAULT_NAME, REL_PATH, HEADING, TEXT") {
+		t.Fatalf("expected column-scoped vault_chunks_au trigger, got: %s", trigSQL)
+	}
+
+	if err := st.UpsertSandboxFileMeta("general", "dir_a/one.txt", "", "tool", "", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSandboxFileMeta("general", "dirXa/two.txt", "", "tool", "", "2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteSandboxFileMetaByPrefix("general", "dir_a/"); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := st.ListSandboxFileMeta("general")
+	if _, exists := meta["dir_a/one.txt"]; exists {
+		t.Fatal("expected dir_a/one.txt deleted")
+	}
+	if _, exists := meta["dirXa/two.txt"]; !exists {
+		t.Fatal("expected dirXa/two.txt NOT deleted by literal dir_a/ LIKE prefix")
+	}
+}
+
+func TestResumeExecutedFailedIdempotentAndOriginSource(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	var mcpDenyCalls atomic.Int32
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		if rpc.Method == "tools/call" {
+			mcpDenyCalls.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{}})
+	}))
+	defer mcpSrv.Close()
+
+	var seenPrompts []string
+	var mu sync.Mutex
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		for _, m := range req.Messages {
+			if txt, _ := m["content"].(string); strings.Contains(txt, "[approval_result]") {
+				seenPrompts = append(seenPrompts, txt)
+			}
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer llmSrv.Close()
+
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = llmSrv.URL
+	cfg.APIKey = "sk-test"
+	cfg.Routing.Mode = RoutingModeOff
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	evTimer, _, err := eng.store.EnqueueInbox("general", "timer", "timer-1", map[string]any{"content": "check"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := eng.store.CreateOrResumeRun(evTimer.ID, "general", "", 1, cfg.Models.DefaultChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evApr, _, err := eng.store.EnqueueInbox("general", "approval", "apr-ev-1", map[string]any{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.store.ReopenRunForResume(run.ID, evApr.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := eng.store.GetRunOriginSource(run.ID); got != "timer" {
+		t.Fatalf("expected immutable OriginSource=timer after ReopenRunForResume, got %q", got)
+	}
+
+	aprExec, _ := eng.store.CreateApproval(Approval{ChannelID: "general", RunID: run.ID, ToolName: "vault_write", Status: "executed"})
+	_ = eng.store.SetApprovalResult(aprExec.ID, "executed", `{"ok":true}`)
+	if err := eng.handleApprovalResume(t.Context(), eng.Config(), Channel{ID: "general", ContextEpoch: 1}, evApr.ID, map[string]any{"approval_id": aprExec.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	evFailSrc, _, _ := eng.store.EnqueueInbox("general", "chat", "chat-fail-1", map[string]any{"content": "try"}, "")
+	runFail, _, _ := eng.store.CreateOrResumeRun(evFailSrc.ID, "general", "", 1, cfg.Models.DefaultChat)
+	evAprFail, _, _ := eng.store.EnqueueInbox("general", "approval", "apr-ev-2", map[string]any{}, "")
+	aprFail, _ := eng.store.CreateApproval(Approval{ChannelID: "general", RunID: runFail.ID, ToolName: "vault_write", Status: "failed"})
+	_ = eng.store.SetApprovalResult(aprFail.ID, "failed", "disk full")
+	if err := eng.handleApprovalResume(t.Context(), eng.Config(), Channel{ID: "general", ContextEpoch: 1}, evAprFail.ID, map[string]any{"approval_id": aprFail.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	evElic, _, _ := eng.store.EnqueueInbox("general", "approval", "apr-ev-3", map[string]any{}, "")
+	elicExec, _ := eng.store.CreateApproval(Approval{ChannelID: "general", ToolName: MCPElicitationApprovalTool, UntrustedTurn: true, ArgsJSON: `{"full_tool_name":"mcp__s__act","server_name":"s","request_state":"rs"}`, Status: "executed"})
+	_ = eng.store.SetApprovalResult(elicExec.ID, "executed", `{"done":1}`)
+	if err := eng.handleMCPElicitationResume(t.Context(), eng.Config(), Channel{ID: "general", ContextEpoch: 1}, evElic.ID, &elicExec, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if mcpDenyCalls.Load() != 0 {
+		t.Fatalf("expected executed elicitation NOT to call MCP cancel/deny, got %d calls", mcpDenyCalls.Load())
+	}
+	mu.Lock()
+	joined := strings.Join(seenPrompts, "\n")
+	mu.Unlock()
+	if strings.Contains(joined, "denied by user") || !strings.Contains(joined, "executed") || !strings.Contains(joined, "disk full") || !strings.Contains(joined, "mcp__s__act") {
+		t.Fatalf("expected idempotent executed/failed summaries without false denial, got:\n%s", joined)
+	}
+}
+
+func TestRestorePostApprovalPostPausedLimitAndAtomicComplete(t *testing.T) {
+	t.Parallel()
+	eng, err := Open(filepath.Join(t.TempDir(), "assistant.db"), filepath.Join(t.TempDir(), "assistant.json"), filepath.Join(t.TempDir(), "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// 1. Atomic CompleteRunWithMessage prevents duplicate replies when already completed.
+	ev1, _, _ := eng.store.EnqueueInbox("general", "chat", "atomic-1", map[string]any{"content": "hi"}, "")
+	run1, _, _ := eng.store.CreateOrResumeRun(ev1.ID, "general", "", 1, "m1")
+	m1, dup1, err := eng.store.CompleteRunWithMessage(&run1, RunStatusCompleted, Message{ChannelID: "general", ContextEpoch: 1, Role: "assistant", Content: "final-once"})
+	if err != nil || dup1 || m1.ID == 0 {
+		t.Fatalf("first CompleteRunWithMessage failed: msg=%+v dup=%v err=%v", m1, dup1, err)
+	}
+	_, dup2, err := eng.store.CompleteRunWithMessage(&run1, RunStatusCompleted, Message{ChannelID: "general", ContextEpoch: 1, Role: "assistant", Content: "final-twice"})
+	if err != nil || !dup2 {
+		t.Fatalf("expected second CompleteRunWithMessage on completed run to be duplicate, got dup=%v err=%v", dup2, err)
+	}
+	msgs, _ := eng.store.ListMessages("general", 10)
+	if len(msgs) != 1 || msgs[0].Content != "final-once" {
+		t.Fatalf("expected exactly one message saved atomically, got %+v", msgs)
+	}
+
+	// 2. Post-approval crash preserves rounds > ResumeRunRound.
+	r1Calls, _ := json.Marshal(assistantCallsStepPayload{ToolCalls: []ToolCall{{ID: "c1", Type: "function", Function: ToolCallFunction{Name: "vault_write", Arguments: "{}"}}}})
+	r2Calls, _ := json.Marshal(assistantCallsStepPayload{ToolCalls: []ToolCall{{ID: "c2", Type: "function", Function: ToolCallFunction{Name: "vault_read", Arguments: "{}"}}}})
+	r2Res, _ := json.Marshal(toolResultStepPayload{Content: "post-approval-round-2-res", Step: ToolStep{CallID: "c2", Name: "vault_read", Status: "ok", Round: 2}})
+	steps := []RunStep{
+		{Round: 1, Kind: RunStepAssistantCalls, PayloadJSON: string(r1Calls)},
+		{Round: 2, Kind: RunStepAssistantCalls, PayloadJSON: string(r2Calls)},
+		{Round: 2, Kind: RunStepToolResult, CallID: "c2", PayloadJSON: string(r2Res)},
+	}
+	tsPostApr := &turnExecState{
+		ch:        Channel{ID: "general", ContextEpoch: 1},
+		model:     "m1",
+		run:       &AssistantRun{ID: run1.ID, Round: 2},
+		opts:      turnOptions{ResumeRunRound: 1, ResumeSkipCallID: "c1"},
+		msgs:      []ChatMessage{{Role: "user", Content: "go"}, {Role: "assistant", Content: "Paused awaiting your approval: x"}, {Role: "user", Content: "[approval_result] ok"}},
+		toolLimit: 5,
+	}
+	paused, err := eng.restoreDurableRunState(t.Context(), tsPostApr, &toolExecContext{ChannelID: "general"}, steps, true, false)
+	if err != nil || paused {
+		t.Fatalf("unexpected restore error: paused=%v err=%v", paused, err)
+	}
+	var sawR2 bool
+	for _, m := range tsPostApr.msgs {
+		if m.Role == "tool" && m.ToolCallID == "c2" && strings.Contains(fmt.Sprint(m.Content), "post-approval-round-2-res") {
+			sawR2 = true
+		}
+	}
+	if !sawR2 {
+		t.Fatalf("expected post-approval round 2 tool result in replayed msgs, got %+v", tsPostApr.msgs)
+	}
+
+	// 3. Post-paused_limit crash keeps bounded prefix before stop marker and appends post-continue rounds after continue.
+	tsLimitCrash := &turnExecState{
+		ch:        Channel{ID: "general", ContextEpoch: 1},
+		model:     "m1",
+		run:       &AssistantRun{ID: run1.ID, Round: 2, PausedLimitRound: 1},
+		msgs:      []ChatMessage{{Role: "assistant", Content: "Stopped after reaching max tool rounds (1)"}, {Role: "user", Content: "continue"}},
+		toolLimit: 5,
+	}
+	r1Res, _ := json.Marshal(toolResultStepPayload{Content: "pre-limit-r1", Step: ToolStep{CallID: "c1", Name: "vault_write", Status: "ok", Round: 1}})
+	stepsLimit := []RunStep{
+		{Round: 1, Kind: RunStepAssistantCalls, PayloadJSON: string(r1Calls)},
+		{Round: 1, Kind: RunStepToolResult, CallID: "c1", PayloadJSON: string(r1Res)},
+		{Round: 2, Kind: RunStepAssistantCalls, PayloadJSON: string(r2Calls)},
+		{Round: 2, Kind: RunStepToolResult, CallID: "c2", PayloadJSON: string(r2Res)},
+	}
+	if _, err := eng.restoreDurableRunState(t.Context(), tsLimitCrash, &toolExecContext{ChannelID: "general"}, stepsLimit, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(tsLimitCrash.msgs) < 4 {
+		t.Fatalf("expected both pre-limit and post-limit messages, got %+v", tsLimitCrash.msgs)
+	}
+	if !strings.Contains(fmt.Sprint(tsLimitCrash.msgs[len(tsLimitCrash.msgs)-1].Content), "post-approval-round-2-res") {
+		t.Fatalf("expected post-limit round 2 at tail after continue, got %+v", tsLimitCrash.msgs)
+	}
+}
+
+func TestOnePasswordStoreScrubsSecretsAndMCPRemoveClonesSlice(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.AutoApprove = false
+	cfg.MCPServers = []MCPServerConfig{
+		{Name: "srv-a", Transport: "http", URL: "http://127.0.0.1:1"},
+		{Name: "srv-b", Transport: "http", URL: "http://127.0.0.1:2"},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	snapBefore := eng.Config()
+	if _, err := eng.execMCPRemoveTool(map[string]any{"name": "srv-a"}, `{"name":"srv-a"}`, &toolExecContext{ChannelID: "general", Source: "chat", Config: snapBefore, BypassHITL: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapBefore.MCPServers) != 2 || snapBefore.MCPServers[0].Name != "srv-a" {
+		t.Fatalf("expected pre-existing Config().MCPServers slice snapshot unmodified, got %+v", snapBefore.MCPServers)
+	}
+
+	rawSecretArgs := `{"vault":"Private","title":"Prod Token","fields":{"api_key":"super-secret-xyz","custom_field":"val-secret-999"}}`
+	tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config()}
+	_, execErr := eng.executeTool(t.Context(), ToolCall{ID: "op1", Type: "function", Function: ToolCallFunction{Name: "onepassword_store_item", Arguments: rawSecretArgs}}, tctx)
+	aprErr, ok := errors.AsType[*approvalRequiredError](execErr)
+	if !ok {
+		t.Fatalf("expected approvalRequiredError, got %v", execErr)
+	}
+	if strings.Contains(aprErr.ArgsJSON, "super-secret-xyz") || strings.Contains(aprErr.ArgsJSON, "val-secret-999") {
+		t.Fatalf("expected scrubbed ArgsJSON in approvalRequiredError, got %s", aprErr.ArgsJSON)
+	}
+	if prev := formatToolArgsPreviewForTool("onepassword_store_item", rawSecretArgs); strings.Contains(prev, "super-secret-xyz") || strings.Contains(prev, "val-secret-999") {
+		t.Fatalf("expected scrubbed SSE preview, got %s", prev)
+	}
+	if st, err := eng.executeTool(t.Context(), ToolCall{ID: "op2", Type: "function", Function: ToolCallFunction{Name: "onepassword_store_item", Arguments: aprErr.ArgsJSON}}, &toolExecContext{ChannelID: "general", Source: "approval", BypassHITL: true, Config: eng.Config()}); err == nil {
+		t.Fatalf("expected redacted restart args to fail loudly instead of writing [redacted], got %s", st)
+	}
+}
+
+func TestOpenRouterRetryIdleTimeoutAndPrematureEOF(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			n := attempts.Add(1)
+			if n == 1 {
+				w.Header().Set("Retry-After", "0")
+				http.Error(w, "rate limited", http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok-after-retry\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		case "/hang/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.(http.Flusher).Flush()
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		}
+	}))
+	defer srv.Close()
+
+	cli := newOpenRouterClient()
+	cli.retryBaseDelay = 2 * time.Millisecond
+	cli.sseIdleTimeout = 50 * time.Millisecond
+
+	res, err := cli.StreamChat(t.Context(), Config{APIKey: "k", BaseURL: srv.URL + "/v1"}, "m", []ChatMessage{{Role: "user", Content: "hi"}}, nil, nil)
+	if err != nil || res.Content != "ok-after-retry" || attempts.Load() != 2 {
+		t.Fatalf("expected 429 retry success, got res=%+v attempts=%d err=%v", res, attempts.Load(), err)
+	}
+
+	_, err = cli.StreamChat(t.Context(), Config{APIKey: "k", BaseURL: srv.URL + "/hang"}, "m", []ChatMessage{{Role: "user", Content: "hi"}}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "idle timeout") {
+		t.Fatalf("expected per-chunk SSE idle timeout error, got %v", err)
+	}
+
+	if _, _, err := readChatSSEWithIdleTimeout(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"), 0, nil); err == nil {
+		t.Fatal("expected premature-EOF error before [DONE] with empty finish_reason")
+	}
+}
+
+func TestMCPStdioEnvFilterSetpgidAndBoundedLine(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "secret-key-do-not-leak")
+	t.Setenv("OP_SERVICE_ACCOUNT_TOKEN", "ops-secret-do-not-leak")
+	t.Setenv("PATH", "/usr/bin:/bin")
+
+	env := filteredMCPParentEnv()
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "OPENROUTER_API_KEY") || strings.Contains(joined, "OP_SERVICE_ACCOUNT_TOKEN") {
+		t.Fatalf("expected sensitive parent env vars stripped from filteredMCPParentEnv, got %v", env)
+	}
+	if !slices.ContainsFunc(env, func(s string) bool { return strings.HasPrefix(s, "PATH=") }) {
+		t.Fatalf("expected PATH preserved in filteredMCPParentEnv, got %v", env)
+	}
+
+	oversized := strings.Repeat("x", mcpMaxStdioLineBytes+64) + "\n"
+	if _, err := readBoundedStdioLine(bufio.NewReader(strings.NewReader(oversized)), mcpMaxStdioLineBytes); err == nil {
+		t.Fatal("expected readBoundedStdioLine to reject oversized stdio message")
+	}
+}
+
+func TestMemorySlotUnlocksMemoryMuDuringLLMAndPauseAtomic(t *testing.T) {
+	t.Parallel()
+	llmStarted := make(chan struct{})
+	lockFreeDuringLLM := make(chan bool, 1)
+	var eng *Engine
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(llmStarted)
+		lockedOK := eng.memoryMu.TryLock()
+		if lockedOK {
+			eng.memoryMu.Unlock()
+		}
+		lockFreeDuringLLM <- lockedOK
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"- 🟢 observed"}}]}`))
+	}))
+	defer srv.Close()
+
+	var err error
+	eng, err = Open(filepath.Join(t.TempDir(), "assistant.db"), filepath.Join(t.TempDir(), "assistant.json"), filepath.Join(t.TempDir(), "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = srv.URL
+	cfg.APIKey = "sk-test"
+	cfg.Models.Observer = "m1"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "user", Content: "important note"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.RunObserver(t.Context(), "general"); err != nil {
+		t.Fatal(err)
+	}
+	<-llmStarted
+	if !<-lockFreeDuringLLM {
+		t.Fatal("expected eng.memoryMu to be unlocked while observer LLM call is in flight")
 	}
 }

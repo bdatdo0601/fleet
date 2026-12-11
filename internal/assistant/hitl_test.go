@@ -217,10 +217,13 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 	if dec := eng.EvaluateHITL(eng.Config(), ctxTopB, "vault_write", "vault_write"); dec.Action != hitlActionAsk {
 		t.Fatalf("expected topB not to inherit topA grant, got %+v", dec)
 	}
-	// code_exec / sandbox_exec runs with zero HITL even on untrusted event turns (ephemeral Seatbelt), while
-	// other risks stay gated.
-	if dec := eng.EvaluateHITL(eng.Config(), ctxBg, "sandbox_exec", "code_exec"); dec.Action != hitlActionAllow {
-		t.Fatalf("expected sandbox_exec allowed in user space even in background, got %+v", dec)
+	// Untrusted event turns always gate sandbox_exec via HITL; trusted background turns still allow sandbox_exec in user space.
+	if dec := eng.EvaluateHITL(eng.Config(), ctxBg, "sandbox_exec", "code_exec"); dec.Action != hitlActionAsk || dec.Reason != "untrusted_turn" {
+		t.Fatalf("expected untrusted background sandbox_exec to ask/untrusted_turn, got %+v", dec)
+	}
+	ctxTrustedBg := &toolExecContext{ChannelID: "general", TopicID: topA.ID, Source: "timer", UntrustedEvent: false, UntrustedEventSet: true, BypassHITL: true, Config: eng.Config()}
+	if dec := eng.EvaluateHITL(eng.Config(), ctxTrustedBg, "sandbox_exec", "code_exec"); dec.Action != hitlActionAllow {
+		t.Fatalf("expected trusted background sandbox_exec allowed in user space, got %+v", dec)
 	}
 	if dec := eng.EvaluateHITL(eng.Config(), ctxBg, "vault_write", "vault_write"); dec.Action != hitlActionAsk {
 		t.Fatalf("expected background turn not to use vault grant, got %+v", dec)
@@ -543,5 +546,19 @@ func TestTrustedEventAutoApproveAndGuardrails(t *testing.T) {
 				t.Fatal("expected resolveTurnRoute BypassHITL=false")
 			}
 		})
+	}
+
+	// 5. Untrusted event turn with BypassHITL=true STILL requires HITL approval for sandbox_exec.
+	untrustedSandboxCtx := &toolExecContext{
+		ChannelID:         "general",
+		Source:            "event",
+		TriggerSource:     "event",
+		BypassHITL:        true,
+		UntrustedEvent:    true,
+		UntrustedEventSet: true,
+		Config:            eng.Config(),
+	}
+	if dec := eng.EvaluateHITL(eng.Config(), untrustedSandboxCtx, "sandbox", "sandbox_exec"); dec.Action != hitlActionAsk || dec.Reason != "untrusted_turn" {
+		t.Fatalf("expected untrusted_turn HITL gate on sandbox_exec even with BypassHITL=true, got %+v", dec)
 	}
 }

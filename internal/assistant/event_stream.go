@@ -1206,6 +1206,9 @@ func (e *Engine) handleScheduledRuleCheck(ctx context.Context, ev events.Event, 
 }
 
 func (e *Engine) handleScheduledBusEvent(ctx context.Context, cfg Config, ev events.Event, now time.Time) bool {
+	if !strings.EqualFold(strings.TrimSpace(ev.Source), "scheduler") {
+		return false
+	}
 	evType := strings.ToLower(strings.TrimSpace(ev.Type))
 	if !strings.HasPrefix(evType, "schedule.") {
 		return false

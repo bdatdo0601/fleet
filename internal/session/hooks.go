@@ -135,7 +135,7 @@ func HandleHook(harness string, stdin io.Reader, stdout io.Writer) error {
 	if id == "" || dir == "" {
 		return nil
 	}
-	RecordHookState(spec.Name, id, dir, transcript)
+	RecordHookStateWithPID(spec.Name, id, dir, transcript, os.Getppid())
 	return nil
 }
 
@@ -190,11 +190,6 @@ func IsNestedSessionChild(harness, rawID string, pid int) bool {
 		return false
 	}
 	return hookPIDAlive(rootPID)
-}
-
-// RecordHookState updates tmux pane or Rex state tracking when a session was started via `fleet session`.
-func RecordHookState(harness, rawID, cwd, transcript string) {
-	RecordHookStateWithPID(harness, rawID, cwd, transcript, 0)
 }
 
 // RecordHookStateWithPID updates tmux pane or Rex state tracking, preserving the root PID and ignoring nested child processes.

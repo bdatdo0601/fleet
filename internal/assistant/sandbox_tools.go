@@ -334,17 +334,26 @@ func (e *Engine) viewSandboxPDFPages(ctx context.Context, cleanRel string, args 
 	if err != nil {
 		return nil, err
 	}
-	defer cleanupSandboxViewArtifacts(workDir, tag)
+	untrusted := isUntrustedEventTurn(tctx)
+	viewDir, cleanupView, err := prepareSandboxViewOutputDir(workDir, tag, untrusted)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupView()
 
 	resolvedWork := workDir
 	if r, rErr := filepath.EvalSymlinks(workDir); rErr == nil {
 		resolvedWork = r
 	}
+	resolvedView := viewDir
+	if r, rErr := filepath.EvalSymlinks(viewDir); rErr == nil {
+		resolvedView = r
+	}
 	payloadJSON, _ := json.Marshal(map[string]any{
 		"pdf":    filepath.Join(resolvedWork, filepath.FromSlash(cleanRel)),
 		"pages":  pages,
 		"dpi":    dpi,
-		"prefix": filepath.Join(resolvedWork, ".fleet_view_"+tag),
+		"prefix": filepath.Join(resolvedView, ".fleet_view_"+tag),
 	})
 	script := fmt.Sprintf(`import json, subprocess, sys
 cfg = json.loads(%q)
@@ -362,6 +371,8 @@ for p in cfg["pages"]:
 		Script:     script,
 		Lang:       "python",
 		TimeoutSec: 60,
+		Offline:    untrusted,
+		Ephemeral:  untrusted,
 	})
 	if err != nil {
 		return nil, err
@@ -371,7 +382,7 @@ for p in cfg["pages"]:
 	}
 
 	renderedIdx, attached := e.attachRenderedViewPNGs(
-		workDir,
+		viewDir,
 		func(i int) string { return fmt.Sprintf(".fleet_view_%s_p%d.png", tag, pages[i]) },
 		func(i int) string { return fmt.Sprintf("[Sandbox PDF /work/%s page %d]", cleanRel, pages[i]) },
 		len(pages),
@@ -448,16 +459,25 @@ func (e *Engine) viewSandboxVideoFrames(ctx context.Context, cleanRel, mimeType 
 	if err != nil {
 		return nil, err
 	}
-	defer cleanupSandboxViewArtifacts(workDir, tag)
+	untrusted := isUntrustedEventTurn(tctx)
+	viewDir, cleanupView, err := prepareSandboxViewOutputDir(workDir, tag, untrusted)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupView()
 
 	resolvedWork := workDir
 	if r, rErr := filepath.EvalSymlinks(workDir); rErr == nil {
 		resolvedWork = r
 	}
+	resolvedView := viewDir
+	if r, rErr := filepath.EvalSymlinks(viewDir); rErr == nil {
+		resolvedView = r
+	}
 	payloadJSON, _ := json.Marshal(map[string]any{
 		"video":      filepath.Join(resolvedWork, filepath.FromSlash(cleanRel)),
 		"timestamps": timestamps,
-		"prefix":     filepath.Join(resolvedWork, ".fleet_view_"+tag),
+		"prefix":     filepath.Join(resolvedView, ".fleet_view_"+tag),
 	})
 	script := fmt.Sprintf(`import json, subprocess, sys
 cfg = json.loads(%q)
@@ -475,12 +495,14 @@ for idx, ts in enumerate(cfg["timestamps"]):
 		Script:     script,
 		Lang:       "python",
 		TimeoutSec: 60,
+		Offline:    untrusted,
+		Ephemeral:  untrusted,
 	})
 	if err != nil {
 		return nil, err
 	}
 	matchedIdx, attached := e.attachRenderedViewPNGs(
-		workDir,
+		viewDir,
 		func(i int) string { return fmt.Sprintf(".fleet_view_%s_f%d.png", tag, i) },
 		func(i int) string { return fmt.Sprintf("[Sandbox video /work/%s frame @ %s]", cleanRel, timestamps[i]) },
 		len(timestamps),
@@ -499,6 +521,21 @@ for idx, ts in enumerate(cfg["timestamps"]):
 		"timestamps":      extracted,
 		"images_attached": attached,
 	}, nil
+}
+
+func prepareSandboxViewOutputDir(workDir, tag string, untrusted bool) (string, func(), error) {
+	if !untrusted {
+		return workDir, func() { cleanupSandboxViewArtifacts(workDir, tag) }, nil
+	}
+	base := ""
+	if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {
+		base = "/tmp"
+	}
+	tmpDir, err := os.MkdirTemp(base, "fleet-view-*")
+	if err != nil {
+		return "", nil, err
+	}
+	return tmpDir, func() { _ = os.RemoveAll(tmpDir) }, nil
 }
 
 func cleanupSandboxViewArtifacts(workDir, tag string) {

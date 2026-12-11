@@ -42,11 +42,16 @@ func RootTrustedPath(p string) bool {
 // NebulaBinariesCurrent reports whether the root-owned nebula and nebula-cert match the compiled-in pin.
 func NebulaBinariesCurrent() bool {
 	for name, want := range release.Nebula.Binaries {
-		if !release.FileMatches(installedNebulaFile(name), want) {
+		p := installedNebulaFile(name)
+		if !nebulaBinaryTrustedAndMatches(p, want) {
 			return false
 		}
 	}
 	return true
+}
+
+func nebulaBinaryTrustedAndMatches(path string, want release.Artifact) bool {
+	return RootTrustedPath(path) && release.FileMatches(path, want)
 }
 
 func installedNebulaFile(name string) string {

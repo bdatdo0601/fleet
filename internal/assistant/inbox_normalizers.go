@@ -105,7 +105,7 @@ func sanitizeExternalEventType(raw, requiredPrefix, fallback string) string {
 		}
 		return requiredPrefix + "." + strings.TrimPrefix(clean, ".")
 	}
-	for _, reserved := range []string{"agent", "infra", "memory", "usage", "github"} {
+	for _, reserved := range []string{"agent", "infra", "memory", "usage", "github", "schedule", "slacker", "mcp"} {
 		if clean == reserved || strings.HasPrefix(clean, reserved+".") {
 			return "external." + clean
 		}

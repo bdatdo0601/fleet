@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net"
@@ -926,4 +929,264 @@ func TestSplitDaemonPluginDiscoveryAndLiveReload(t *testing.T) {
 		t.Fatalf("expected big-boi MCP removed after DELETE, got %d body=%s", st, string(body))
 	}
 	_ = f
+}
+
+func TestSecurityHardeningSocketAuthApprovalBindingAndFailClosed(t *testing.T) {
+	t.Parallel()
+	f, eng, _, _, tmp := setupTestAssistantServer(t)
+
+	// 1. assistant.sock enforces X-Fleet-Assistant-Token, blocks headerless admin escalation,
+	// and auto-loads paths.AssistantOwnerRPCTokenPath when BridgeOpts.SocketToken is unset.
+	sockDir, err := os.MkdirTemp("", "fltau-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	authSock := filepath.Join(sockDir, "assistant.sock")
+	authLn, err := net.Listen("unix", authSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sockToken = "assistant-sock-secret-token-xyz"
+	if err := os.WriteFile(paths.AssistantOwnerRPCTokenPath(f.Root), []byte(sockToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	authHTTP := &http.Server{
+		Handler:           NewAssistantDaemonHandler(eng, true, sockToken),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() { _ = authHTTP.Serve(authLn) }()
+	t.Cleanup(func() { _ = authHTTP.Close() })
+
+	unixClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", authSock)
+			},
+		},
+	}
+	doSock := func(tok string) int {
+		req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://assistant.local/internal/v1/summary", nil)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		if tok != "" {
+			req.Header.Set(headerAssistantSocketToken, tok)
+		}
+		resp, doErr := unixClient.Do(req)
+		if doErr != nil {
+			t.Fatal(doErr)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if st := doSock(""); st != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without socket token, got %d", st)
+	}
+	if st := doSock("wrong-token"); st != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong socket token, got %d", st)
+	}
+	if st := doSock(sockToken); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for headerless caller on admin route when socket token is configured, got %d", st)
+	}
+
+	signer := assistant.NewApprovalTicketSigner([]byte("0123456789abcdef0123456789abcdef"))
+	authedBridge := NewAssistantBridge(AssistantBridgeOpts{
+		SocketPath:    authSock,
+		Fleet:         f,
+		Signer:        signer,
+		PolicyDir:     f.Root,
+		ACL:           system.NewACLManager(),
+		OwnerHome:     tmp,
+		AssistantUser: paths.DefaultAssistantUser,
+	})
+	var summaryOut map[string]any
+	if err := authedBridge.doJSON(t.Context(), http.MethodGet, "/internal/v1/summary", nil, &summaryOut); err != nil {
+		t.Fatalf("expected NewAssistantBridge auto-loaded socket token to authenticate, got %v", err)
+	}
+
+	// 2. HandleDecideApproval rejects non-pending approvals and expected_risk_level / expected_args_sha256 mismatches.
+	authSrv := httptest.NewServer(NewHandler(f, true, authedBridge))
+	defer authSrv.Close()
+
+	aclTarget := filepath.Join(tmp, "vault-notes")
+	if err := os.MkdirAll(aclTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aprArgs := `{"path":"` + aclTarget + `","mode":"read_only","reason":"notes"}`
+	sum := sha256.Sum256([]byte(aprArgs))
+	wantSHA := hex.EncodeToString(sum[:])
+	if _, err := eng.Store().CreateApproval(assistant.Approval{
+		ID:        "apr-hardening-1",
+		ChannelID: "general",
+		ToolName:  "host_request_path_access",
+		RiskLevel: "host_acl_grant",
+		Domain:    "host",
+		ArgsJSON:  aprArgs,
+		Summary:   "Grant ACL",
+		Status:    "pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"wrong_risk", `{"decision":"approve","expected_risk_level":"host_exec","expected_args_sha256":"` + wantSHA + `"}`},
+		{"wrong_hash", `{"decision":"approve","expected_risk_level":"host_acl_grant","expected_args_sha256":"` + strings.Repeat("0", 64) + `"}`},
+	} {
+		st, _, respBody := doRawReq(t, authSrv.URL+"/v1/assistant/approvals/apr-hardening-1/decide", http.MethodPost, tc.body, map[string]string{
+			"Content-Type": "application/json",
+		}, "")
+		if st != http.StatusConflict {
+			t.Fatalf("%s: expected 409 conflict, got %d (%s)", tc.name, st, string(respBody))
+		}
+		gotApr, err := eng.Store().GetApproval("apr-hardening-1")
+		if err != nil || gotApr.Status != "pending" {
+			t.Fatalf("%s: expected approval still pending, got %+v err=%v", tc.name, gotApr, err)
+		}
+	}
+	stOK, _, okBody := doRawReq(t, authSrv.URL+"/v1/assistant/approvals/apr-hardening-1/decide", http.MethodPost,
+		`{"decision":"approve","expected_risk_level":"host_acl_grant","expected_args_sha256":"`+wantSHA+`"}`,
+		map[string]string{"Content-Type": "application/json"}, "")
+	if stOK != http.StatusOK || !strings.Contains(string(okBody), `"approved"`) {
+		t.Fatalf("expected matching approval decision to succeed, got %d (%s)", stOK, string(okBody))
+	}
+	if stReplay, _, replayBody := doRawReq(t, authSrv.URL+"/v1/assistant/approvals/apr-hardening-1/decide", http.MethodPost,
+		`{"decision":"approve"}`, map[string]string{"Content-Type": "application/json"}, ""); stReplay != http.StatusConflict {
+		t.Fatalf("expected 409 deciding non-pending approval, got %d (%s)", stReplay, string(replayBody))
+	}
+
+	// 3. /rpc/v1/host/exec reconstructs validated fields from signed ApprovalArgsJSON, rejects mismatches, and recomputes DeniedPaths.
+	var capturedExecReq assistant.HostExecRequest
+	rpcSrv := NewAssistantRPCServer(AssistantRPCOpts{
+		Fleet:         f,
+		RPCToken:      "rpc-secret-1",
+		PolicyDir:     f.Root,
+		Signer:        signer,
+		ACL:           system.NewACLManager(),
+		OwnerHome:     tmp,
+		AssistantUser: paths.DefaultAssistantUser,
+		HostExec: &mockServerHostExecRunner{
+			fn: func(_ context.Context, req assistant.HostExecRequest) (assistant.HostExecResult, error) {
+				capturedExecReq = req
+				return assistant.HostExecResult{ExitCode: 0, Stdout: "ok"}, nil
+			},
+		},
+		OPReader: func(context.Context, string) (string, error) { return "", nil },
+	})
+	rpcMux := rpcSrv.Handler()
+	doRPC := func(path string, body any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer rpc-secret-1")
+		rec := httptest.NewRecorder()
+		rpcMux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	pol := assistant.DefaultOwnerPolicy()
+	pol.Capabilities.OwnerHostExec = true
+	if err := assistant.SaveOwnerPolicy(f.Root, pol); err != nil {
+		t.Fatal(err)
+	}
+	execArgs := `{"command":"echo","argv":["echo","hi"],"work_dir":"/tmp/w1","writable_paths":["/tmp/w1/out"],"allow_network":false}`
+	for i, mutate := range []func(*assistant.HostExecRequest){
+		func(r *assistant.HostExecRequest) { r.Command = "sh" },
+		func(r *assistant.HostExecRequest) { r.Argv = []string{"echo", "evil"} },
+		func(r *assistant.HostExecRequest) { r.WorkDir = "/etc" },
+		func(r *assistant.HostExecRequest) { r.WritablePaths = []string{"/etc"} },
+		func(r *assistant.HostExecRequest) { r.AllowNetwork = true },
+	} {
+		aprID := fmt.Sprintf("apr-exec-mismatch-%d", i)
+		req := assistant.HostExecRequest{
+			Command:          "echo",
+			Argv:             []string{"echo", "hi"},
+			WorkDir:          "/tmp/w1",
+			WritablePaths:    []string{"/tmp/w1/out"},
+			AllowNetwork:     false,
+			ApprovalID:       aprID,
+			ApprovalArgsJSON: execArgs,
+			ApprovalTicket:   signer.Sign(aprID, "host_exec", execArgs, 60*time.Second),
+		}
+		mutate(&req)
+		if rec := doRPC("/rpc/v1/host/exec", req); rec.Code != http.StatusForbidden {
+			t.Fatalf("mismatch case %d: expected 403, got %d (%s)", i, rec.Code, rec.Body.String())
+		}
+	}
+	validExecReq := assistant.HostExecRequest{
+		Command:          "echo",
+		Argv:             []string{"echo", "hi"},
+		WorkDir:          "/tmp/w1",
+		WritablePaths:    []string{"/tmp/w1/out"},
+		AllowNetwork:     false,
+		DeniedPaths:      []string{"/caller-forged-only"},
+		ApprovalID:       "apr-exec-valid",
+		ApprovalArgsJSON: execArgs,
+		ApprovalTicket:   signer.Sign("apr-exec-valid", "host_exec", execArgs, 60*time.Second),
+	}
+	if rec := doRPC("/rpc/v1/host/exec", validExecReq); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on matching host/exec, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if slices.Contains(capturedExecReq.DeniedPaths, "/caller-forged-only") || len(capturedExecReq.DeniedPaths) == 0 {
+		t.Fatalf("expected server to recompute DeniedPaths instead of trusting caller slice, got %v", capturedExecReq.DeniedPaths)
+	}
+
+	// 4. /rpc/v1/host/grant-acl enforces OwnerHostACL capability and validates path/mode against ApprovalArgsJSON.
+	pol.Capabilities.OwnerHostACL = false
+	if err := assistant.SaveOwnerPolicy(f.Root, pol); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doRPC("/rpc/v1/host/grant-acl", map[string]any{
+		"path":        aclTarget,
+		"mode":        "read_only",
+		"approval_id": "apr-acl-cap-off",
+		"ticket":      signer.Sign("apr-acl-cap-off", "host_acl_grant", aprArgs, 60*time.Second),
+		"args_json":   aprArgs,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when OwnerHostACL=false, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	pol.Capabilities.OwnerHostACL = true
+	if err := assistant.SaveOwnerPolicy(f.Root, pol); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doRPC("/rpc/v1/host/grant-acl", map[string]any{
+		"path":        aclTarget + "/other",
+		"mode":        "read_only",
+		"approval_id": "apr-acl-path-mismatch",
+		"ticket":      signer.Sign("apr-acl-path-mismatch", "host_acl_grant", aprArgs, 60*time.Second),
+		"args_json":   aprArgs,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on ACL path mismatch, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doRPC("/rpc/v1/host/grant-acl", map[string]any{
+		"path":        aclTarget,
+		"mode":        "read_write",
+		"approval_id": "apr-acl-mode-mismatch",
+		"ticket":      signer.Sign("apr-acl-mode-mismatch", "host_acl_grant", aprArgs, 60*time.Second),
+		"args_json":   aprArgs,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on ACL mode mismatch, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 5. Corrupt assistant-policy.json fails closed (500) on both /v1/assistant/permissions and /rpc/v1/* without wiping defaults.
+	policyFile := paths.AssistantPolicyPath(f.Root)
+	if err := os.WriteFile(policyFile, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, body := doRawReq(t, authSrv.URL+"/v1/assistant/permissions", http.MethodGet, "", nil, ""); st != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on corrupt policy JSON in GET permissions, got %d (%s)", st, string(body))
+	}
+	if st, _, body := doRawReq(t, authSrv.URL+"/v1/assistant/permissions/untrusted-network", http.MethodPut, `{"allow":true}`, map[string]string{
+		"Content-Type": "application/json",
+	}, ""); st != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on corrupt policy JSON in PUT untrusted-network, got %d (%s)", st, string(body))
+	}
+	if rawAfter, err := os.ReadFile(policyFile); err != nil || string(rawAfter) != "{corrupt" {
+		t.Fatalf("expected corrupt policy file preserved untouched, got %q (err=%v)", string(rawAfter), err)
+	}
+	if rec := doRPC("/rpc/v1/op/read", map[string]string{"ref": "op://Private/Key/credential"}); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 fail-closed on corrupt policy JSON in RPC, got %d (%s)", rec.Code, rec.Body.String())
+	}
 }

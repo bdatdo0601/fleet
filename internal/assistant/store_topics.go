@@ -463,8 +463,9 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	t.Status = normalizeTopicStatus(t.Status)
 	t.Model = strings.TrimSpace(t.Model)
 	now := registry.NowISO()
-	t.CreatedAt = cmp.Or(t.CreatedAt, now)
-	t.UpdatedAt = cmp.Or(t.UpdatedAt, now)
+	t.CreatedAt = cmp.Or(normalizeUTCISO(t.CreatedAt), now)
+	t.UpdatedAt = cmp.Or(normalizeUTCISO(t.UpdatedAt), now)
+	t.NextArchiveCheckAt = normalizeUTCISO(t.NextArchiveCheckAt)
 	pinned := 0
 	if t.Pinned {
 		pinned = 1
@@ -679,7 +680,7 @@ func applyTopicMetaPatchFields(cur *Topic, patch TopicPatch) {
 		cur.ArchiveCheckCount = max(*patch.ArchiveCheckCount, 0)
 	}
 	if patch.NextArchiveCheckAt != nil {
-		cur.NextArchiveCheckAt = strings.TrimSpace(*patch.NextArchiveCheckAt)
+		cur.NextArchiveCheckAt = normalizeUTCISO(*patch.NextArchiveCheckAt)
 	}
 	if patch.ActiveMCPServers != nil {
 		cur.ActiveMCPServers = normalizeStringSlice(*patch.ActiveMCPServers)
@@ -812,7 +813,7 @@ func (s *Store) FindAutoArchiveCandidates(nowISO, idleCutoffISO string, limit in
 		   AND (t.next_archive_check_at = '' OR t.next_archive_check_at <= ?)
 		 ORDER BY t.updated_at ASC
 		 LIMIT ?`,
-		idleCutoffISO, nowISO, limit,
+		normalizeUTCISO(idleCutoffISO), normalizeUTCISO(nowISO), limit,
 	)
 	if err != nil {
 		return nil, err
@@ -1014,7 +1015,7 @@ func (s *Store) FindMessageByExternalID(source, externalID string) (*Message, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, err := scanMessage(s.db.QueryRow(
-		`SELECT `+messageSelectCols+` FROM assistant_messages WHERE source = ? AND external_id = ? LIMIT 1`,
+		`SELECT `+messageSelectCols+` FROM assistant_messages WHERE source = ? AND external_id = ? AND external_id != '' LIMIT 1`,
 		cleanSource, cleanExt,
 	))
 	if err == nil {
@@ -1486,6 +1487,7 @@ func (s *Store) RecordTopicFrontierGrantUsage(channelID, topicID string, addCost
 	cleanCh := strings.TrimSpace(channelID)
 	cleanTop := strings.TrimSpace(topicID)
 	now := registry.NowISO()
+	exp := normalizeUTCISO(newExpiresAt)
 	res, err := s.db.Exec(
 		`UPDATE assistant_frontier_grants
 		 SET turns_used = turns_used + 1,
@@ -1493,7 +1495,7 @@ func (s *Store) RecordTopicFrontierGrantUsage(channelID, topicID string, addCost
 		     expires_at = CASE WHEN ? != '' THEN ? ELSE expires_at END,
 		     updated_at = ?
 		 WHERE channel_id = ? AND topic_id = ?`,
-		max(addCostUSD, 0.0), newExpiresAt, newExpiresAt, now, cleanCh, cleanTop,
+		max(addCostUSD, 0.0), exp, exp, now, cleanCh, cleanTop,
 	)
 	if err != nil || cleanTop == "" {
 		return err
@@ -1506,7 +1508,7 @@ func (s *Store) RecordTopicFrontierGrantUsage(channelID, topicID string, addCost
 			     expires_at = CASE WHEN ? != '' THEN ? ELSE expires_at END,
 			     updated_at = ?
 			 WHERE channel_id = ? AND topic_id = ''`,
-			max(addCostUSD, 0.0), newExpiresAt, newExpiresAt, now, cleanCh,
+			max(addCostUSD, 0.0), exp, exp, now, cleanCh,
 		)
 	}
 	return err
@@ -1581,7 +1583,7 @@ func (s *Store) UpsertAuthGrant(g AuthGrant) error {
 			expires_at = excluded.expires_at,
 			updated_at = excluded.updated_at`,
 		chID, topID, dom, g.ContextEpoch, strings.TrimSpace(g.Mode), scope, strings.TrimSpace(g.Purpose),
-		strings.TrimSpace(g.ApprovalID), strings.TrimSpace(g.GrantedBy), strings.TrimSpace(g.ExpiresAt), now, now,
+		strings.TrimSpace(g.ApprovalID), strings.TrimSpace(g.GrantedBy), normalizeUTCISO(g.ExpiresAt), now, now,
 	)
 	return err
 }
@@ -2861,7 +2863,7 @@ func (s *Store) FindEmptyOrphanTopics(olderThanISO string, limit int) ([]Topic, 
 		   AND NOT EXISTS (SELECT 1 FROM assistant_topic_bindings b WHERE b.topic_id = t.id)
 		 ORDER BY t.created_at ASC
 		 LIMIT ?`,
-		olderThanISO, limit,
+		normalizeUTCISO(olderThanISO), limit,
 	)
 	if err != nil {
 		return nil, err
@@ -2901,7 +2903,7 @@ func (s *Store) FindStaleNeedsUserTopics(nowISO, idleCutoffISO string, limit int
 		   AND NOT EXISTS (SELECT 1 FROM assistant_approvals a WHERE a.topic_id = t.id AND a.status = 'pending')
 		 ORDER BY t.updated_at ASC
 		 LIMIT ?`,
-		idleCutoffISO, nowISO, limit,
+		normalizeUTCISO(idleCutoffISO), normalizeUTCISO(nowISO), limit,
 	)
 	if err != nil {
 		return nil, err

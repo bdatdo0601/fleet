@@ -95,6 +95,10 @@ func cmdAssistantUserCreate(args []string, cio *IO) error {
 	})
 
 	owner, ownerHome, ownerStateDir := resolveOwnerIdentity()
+	pol, err := assistant.LoadOwnerPolicy(ownerStateDir)
+	if err != nil {
+		return fmt.Errorf("load assistant owner policy: %w", err)
+	}
 	mgr := assistantUserMgrFactory()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -105,7 +109,7 @@ func cmdAssistantUserCreate(args []string, cio *IO) error {
 		Owner:         owner,
 		OwnerStateDir: ownerStateDir,
 		RunDir:        *runDir,
-		BinPath:       paths.LauncherPath(),
+		BinPath:       paths.InstalledBinaryPath(),
 		SkipPackages:  *skipVenv,
 		InstallDaemon: !*skipDaemons,
 	})
@@ -113,10 +117,6 @@ func cmdAssistantUserCreate(args []string, cio *IO) error {
 		return err
 	}
 
-	pol, pErr := assistant.LoadOwnerPolicy(ownerStateDir)
-	if pErr != nil {
-		pol = assistant.DefaultOwnerPolicy()
-	}
 	if untrustedNetSet {
 		pol.UntrustedAllowNetwork = *untrustedNet
 	}
@@ -176,7 +176,7 @@ func cmdAssistantUserUpdate(args []string, cio *IO) error {
 		Owner:         owner,
 		OwnerStateDir: ownerStateDir,
 		RunDir:        *runDir,
-		BinPath:       paths.LauncherPath(),
+		BinPath:       paths.InstalledBinaryPath(),
 		SkipPackages:  *skipVenv,
 		InstallDaemon: !*skipDaemons,
 	})
@@ -184,7 +184,9 @@ func cmdAssistantUserUpdate(args []string, cio *IO) error {
 		return err
 	}
 	if !*skipDaemons && mgr.Run != nil {
-		_ = installAssistantDaemon(paths.LauncherPath(), st.Username, st.StateDir, st.StateDir)
+		if dErr := installAssistantDaemon(paths.InstalledBinaryPath(), st.Username, st.StateDir, st.StateDir); dErr != nil {
+			return dErr
+		}
 	}
 	cio.info(fmt.Sprintf("updated assistant user=%s (uid=%d state=%s models=%d migrated=%d daemon=%v)", st.Username, st.UID, st.StateDir, st.ModelsPresent, st.ModelsMigrated, st.DaemonLoaded))
 	return nil
@@ -221,7 +223,7 @@ func cmdAssistantUserStatus(args []string, cio *IO) error {
 	}
 	pol, pErr := assistant.LoadOwnerPolicy(ownerStateDir)
 	if pErr != nil {
-		pol = assistant.DefaultOwnerPolicy()
+		return fmt.Errorf("load assistant owner policy: %w", pErr)
 	}
 
 	if *jsonOut {
@@ -258,6 +260,10 @@ func cmdAssistantUserGrantPath(args []string, cio *IO) error {
 	}
 
 	_, ownerHome, ownerStateDir := resolveOwnerIdentity()
+	pol, err := assistant.LoadOwnerPolicy(ownerStateDir)
+	if err != nil {
+		return fmt.Errorf("load assistant owner policy: %w", err)
+	}
 	acl := assistantACLMgrFactory()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -265,10 +271,6 @@ func cmdAssistantUserGrantPath(args []string, cio *IO) error {
 	target, err := acl.GrantPathACL(ctx, *userName, ownerHome, ownerStateDir, pos[0], *mode)
 	if err != nil {
 		return err
-	}
-	pol, pErr := assistant.LoadOwnerPolicy(ownerStateDir)
-	if pErr != nil {
-		pol = assistant.DefaultOwnerPolicy()
 	}
 	pol.PathGrants = upsertUserPOSIXGrant(pol.PathGrants, assistant.POSIXPathGrant{
 		Path:      target,
@@ -296,6 +298,10 @@ func cmdAssistantUserRevokePath(args []string, cio *IO) error {
 	}
 
 	_, ownerHome, ownerStateDir := resolveOwnerIdentity()
+	pol, err := assistant.LoadOwnerPolicy(ownerStateDir)
+	if err != nil {
+		return fmt.Errorf("load assistant owner policy: %w", err)
+	}
 	raw := strings.TrimSpace(pos[0])
 	expanded := raw
 	if strings.HasPrefix(expanded, "~/") && ownerHome != "" {
@@ -314,20 +320,17 @@ func cmdAssistantUserRevokePath(args []string, cio *IO) error {
 		return err
 	}
 
-	pol, pErr := assistant.LoadOwnerPolicy(ownerStateDir)
-	if pErr == nil {
-		kept := pol.PathGrants[:0]
-		for _, g := range pol.PathGrants {
-			cp := filepath.Clean(g.Path)
-			if cp == resolved || cp == expanded || cp == filepath.Clean(raw) {
-				continue
-			}
-			kept = append(kept, g)
+	kept := pol.PathGrants[:0]
+	for _, g := range pol.PathGrants {
+		cp := filepath.Clean(g.Path)
+		if cp == resolved || cp == expanded || cp == filepath.Clean(raw) {
+			continue
 		}
-		pol.PathGrants = kept
-		if err := assistant.SaveOwnerPolicy(ownerStateDir, pol); err != nil {
-			return err
-		}
+		kept = append(kept, g)
+	}
+	pol.PathGrants = kept
+	if err := assistant.SaveOwnerPolicy(ownerStateDir, pol); err != nil {
+		return err
 	}
 	cio.info(fmt.Sprintf("revoked %s POSIX ACL from %s", *userName, resolved))
 	return nil
@@ -352,6 +355,10 @@ func cmdAssistantUserRemove(args []string, cio *IO) error {
 	}
 
 	owner, _, ownerStateDir := resolveOwnerIdentity()
+	pol, err := assistant.LoadOwnerPolicy(ownerStateDir)
+	if err != nil {
+		return fmt.Errorf("load assistant owner policy: %w", err)
+	}
 	acl := assistantACLMgrFactory()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -359,12 +366,14 @@ func cmdAssistantUserRemove(args []string, cio *IO) error {
 	_ = removeAssistantDaemon(paths.AssistantLabel)
 	_ = removeAssistantDaemon(paths.ObsidianSyncLabelFor("primary"))
 
-	if pol, pErr := assistant.LoadOwnerPolicy(ownerStateDir); pErr == nil && len(pol.PathGrants) > 0 {
+	if len(pol.PathGrants) > 0 {
 		for _, g := range pol.PathGrants {
 			_ = acl.RevokePathACL(ctx, *userName, g.Path)
 		}
 		pol.PathGrants = nil
-		_ = assistant.SaveOwnerPolicy(ownerStateDir, pol)
+		if sErr := assistant.SaveOwnerPolicy(ownerStateDir, pol); sErr != nil {
+			return sErr
+		}
 	}
 
 	mgr := assistantUserMgrFactory()

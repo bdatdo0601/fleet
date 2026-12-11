@@ -629,6 +629,9 @@ func TestHostExecSecurityHardening(t *testing.T) {
 		{"/usr/bin/../sbin/chown"},
 		{"git", "diff", "--no-index", "/etc/passwd", "/etc/hosts"},
 		{"git", "branch", "-D", "main"},
+		{"git", "-ccore.fsmonitor=evil", "status"},
+		{"git", "-cfoo=bar", "log"},
+		{"git", "--config-env=core.sshCommand=ENV", "status"},
 		{"brew", "info", "/tmp/evil.rb"},
 	} {
 		if isSafeReadOnlyArgv(argv, nil) {
@@ -1176,5 +1179,34 @@ func TestHostRequestPathAccessTool(t *testing.T) {
 	}
 	if !strings.Contains(resJSON, `"granted":true`) || len(deps.aclGrants) != 1 || deps.aclGrants[0].Mode != HostPathModeReadWrite {
 		t.Fatalf("expected ACL grant recorded, res=%s grants=%+v", resJSON, deps.aclGrants)
+	}
+
+	// Ancestor dirs of protected roots, system subtrees, and symlinked host_write_file escapes are rejected.
+	ownerHome := filepath.Join(tmp, "owner-home")
+	ownerFleetState := filepath.Join(ownerHome, ".fleet")
+	if !isDeniedACLRequestPath(ownerFleetState, ownerHome) {
+		t.Fatalf("expected ancestor %q of stateRoot %q to be denied for ACL request", ownerHome, ownerFleetState)
+	}
+	if !isDeniedACLRequestPath(stateRoot, "/Library/Preferences") {
+		t.Fatalf("expected /Library subtree path to be denied")
+	}
+	outsideRootDir := filepath.Join(tmp, "outside-root")
+	escapeParent := filepath.Join(vaultDir, "..", "configs-openroot")
+	_ = os.MkdirAll(outsideRootDir, 0o755)
+	_ = os.MkdirAll(escapeParent, 0o755)
+	_ = os.Symlink(outsideRootDir, filepath.Join(escapeParent, "linkdir"))
+	cfgRoot := eng.Config()
+	cfgRoot.Enabled = true
+	cfgRoot.HostAccess = HostAccessConfig{
+		Enabled: true,
+		Paths:   []HostPathMount{{Name: "rootmount", Path: escapeParent, Mode: HostPathModeReadWrite}},
+	}
+	if _, err := eng.UpdateConfig(cfgRoot, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		Function: ToolCallFunction{Name: "host_write_file", Arguments: `{"mount":"rootmount","path":"linkdir/pwn.txt","content":"nope"}`},
+	}, chatCtx); err == nil {
+		t.Fatalf("expected OpenRoot host_write_file through symlinked directory to fail")
 	}
 }

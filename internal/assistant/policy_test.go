@@ -186,3 +186,17 @@ func TestObsidianSyncDoctorRunningWithoutLocalBin(t *testing.T) {
 		t.Fatalf("expected ok external running check, got %+v", chk)
 	}
 }
+
+func TestMCPOAuthEventTrustRequiresInternalSource(t *testing.T) {
+	t.Parallel()
+	for _, src := range []string{"webhook", "external:hook", "github:webhook", "slack:socket:personal", ""} {
+		if trusted, reason := EvaluateEventTrust(nil, events.Event{Type: "mcp.oauth", Source: src}, nil); trusted {
+			t.Fatalf("expected spoofed mcp.oauth from source %q to be untrusted, got trusted (%s)", src, reason)
+		}
+	}
+	for _, src := range []string{"assistant", "fleet"} {
+		if trusted, reason := EvaluateEventTrust(nil, events.Event{Type: "mcp.oauth", Source: src}, nil); !trusted {
+			t.Fatalf("expected internal mcp.oauth from source %q to be trusted, got untrusted (%s)", src, reason)
+		}
+	}
+}

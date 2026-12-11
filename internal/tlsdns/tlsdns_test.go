@@ -1515,3 +1515,41 @@ func TestCheckWildcardStaticAAndRenewNowSync(t *testing.T) {
 		t.Fatalf("expected 0 upserts when both apex and wildcard match, got upserts=%d res=%+v", upserts, res2)
 	}
 }
+
+func TestWaitChangeInSyncEmptyProfileAndAtomicCertPairRollback(t *testing.T) {
+	var gotArgs []string
+	err := WaitChangeInSync(t.Context(), "", "/change/C2", "/opt/homebrew/bin/aws", func(_ string, args ...string) (string, string, error) {
+		gotArgs = slices.Clone(args)
+		return `{"ChangeInfo":{"Status":"INSYNC"}}`, "", nil
+	}, time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitChangeInSync with empty profile failed: %v", err)
+	}
+	if slices.Contains(gotArgs, "--profile") {
+		t.Fatalf("expected --profile omitted when profile empty, got args %v", gotArgs)
+	}
+
+	dir := t.TempDir()
+	priv := filepath.Join(dir, "privkey.pem")
+	full := filepath.Join(dir, "fullchain.pem")
+	if err := writeCertPairAtomic(priv, full, []byte("key-v1"), []byte("cert-v1")); err != nil {
+		t.Fatalf("initial writeCertPairAtomic: %v", err)
+	}
+	// Replace fullchain.pem with a non-empty directory so renaming fullchain fails mid-pair and triggers privkey rollback.
+	if err := os.Remove(full); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(full, "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(full, "blocker", "keep"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCertPairAtomic(priv, full, []byte("key-v2"), []byte("cert-v2")); err == nil {
+		t.Fatal("expected writeCertPairAtomic to fail when fullchain path is non-empty directory")
+	}
+	gotKey, rErr := os.ReadFile(priv)
+	if rErr != nil || string(gotKey) != "key-v1" {
+		t.Fatalf("expected privkey.pem rolled back to key-v1 after fullchain failure, got %q err=%v", string(gotKey), rErr)
+	}
+}

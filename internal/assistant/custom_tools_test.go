@@ -434,3 +434,125 @@ func mustJSONString(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestCustomToolsSecurityPoliciesAndApprovalHashPin(t *testing.T) {
+	t.Parallel()
+	eng, _, vaultDir := setupCodeModeTestEngine(t, true)
+	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), BypassHITL: true}
+
+	// 1. Write a tool with require_approval=true, internet=true, allow_background=false.
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID: "cw_sec", Type: "function",
+		Function: ToolCallFunction{
+			Name: "custom_tool_write",
+			Arguments: mustJSONString(map[string]any{
+				"name":             "guarded_tool",
+				"description":      "Guarded custom tool",
+				"code":             "RESULT = {'ok': True}",
+				"internet":         true,
+				"require_approval": true,
+				"allow_background": false,
+			}),
+		},
+	}, chatCtx); err != nil {
+		t.Fatalf("custom_tool_write failed: %v", err)
+	}
+
+	// RequireApproval=true forces HITL approval even during direct chat with BypassHITL=true.
+	_, reqAprErr := eng.executeTool(t.Context(), ToolCall{
+		ID: "run_guarded", Type: "function",
+		Function: ToolCallFunction{Name: "custom__guarded_tool", Arguments: `{}`},
+	}, chatCtx)
+	if aprErr, ok := errors.AsType[*approvalRequiredError](reqAprErr); !ok || aprErr.ToolName != "custom__guarded_tool" {
+		t.Fatalf("expected approvalRequiredError for require_approval=true custom tool, got %v", reqAprErr)
+	}
+
+	// Background timer/event turn requires HITL approval when allow_background=false (even with BypassHITL=true).
+	bgCtx := &toolExecContext{ChannelID: "general", Source: "timer", Config: eng.Config(), BypassHITL: true}
+	_, bgErr := eng.executeTool(t.Context(), ToolCall{
+		ID: "run_bg", Type: "function",
+		Function: ToolCallFunction{Name: "custom__guarded_tool", Arguments: `{}`},
+	}, bgCtx)
+	if aprErr, ok := errors.AsType[*approvalRequiredError](bgErr); !ok || aprErr.RiskLevel != "custom_tool_exec" {
+		t.Fatalf("expected approvalRequiredError(custom_tool_exec) when allow_background=false in timer turn, got %v", bgErr)
+	}
+
+	// Untrusted turn also requires HITL approval even for background/event execution.
+	untrustedCtx := &toolExecContext{ChannelID: "general", Source: "event", UntrustedEvent: true, UntrustedEventSet: true, BypassHITL: true, Config: eng.Config()}
+	_, untrustedErr := eng.executeTool(t.Context(), ToolCall{
+		ID: "run_untrusted", Type: "function",
+		Function: ToolCallFunction{Name: "custom__guarded_tool", Arguments: `{}`},
+	}, untrustedCtx)
+	if aprErr, ok := errors.AsType[*approvalRequiredError](untrustedErr); !ok || aprErr.RiskLevel != "custom_tool_exec" {
+		t.Fatalf("expected approvalRequiredError in untrusted turn, got %v", untrustedErr)
+	}
+
+	// 2. custom_tool_approve pins expected_sha256 at prompt time and rejects modified bundle at replay time.
+	if err := os.WriteFile(filepath.Join(vaultDir, "_tools", "guarded_tool", "run.py"), []byte("RESULT = {'v': 1}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgNoAuto := eng.Config()
+	cfgNoAuto.AutoApprove = false
+	chatAskCtx := &toolExecContext{ChannelID: "general", Source: "chat", Config: cfgNoAuto, BypassHITL: false}
+	_, aprPromptErr := eng.executeTool(t.Context(), ToolCall{
+		ID: "apr_ask", Type: "function",
+		Function: ToolCallFunction{Name: "custom_tool_approve", Arguments: `{"name":"guarded_tool"}`},
+	}, chatAskCtx)
+	aprErr, ok := errors.AsType[*approvalRequiredError](aprPromptErr)
+	if !ok || !strings.Contains(aprErr.ArgsJSON, "expected_sha256") {
+		t.Fatalf("expected custom_tool_approve HITL args to pin expected_sha256, got err=%v", aprPromptErr)
+	}
+
+	// Mutate run.py before owner clicks approve -> replay must return 409 Conflict instead of approving tampered bundle.
+	if err := os.WriteFile(filepath.Join(vaultDir, "_tools", "guarded_tool", "run.py"), []byte("RESULT = {'v': 'tampered'}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	aprReplayCtx := &toolExecContext{
+		ChannelID:        "general",
+		Source:           "approval",
+		ApprovalArgsJSON: aprErr.ArgsJSON,
+		Config:           eng.Config(),
+		BypassHITL:       true,
+	}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID: "apr_replay", Type: "function",
+		Function: ToolCallFunction{Name: "custom_tool_approve", Arguments: aprErr.ArgsJSON},
+	}, aprReplayCtx); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("expected SHA-256 mismatch conflict on tampered custom_tool_approve replay, got %v", err)
+	}
+
+	// 3. internet=true custom tool requires HITL approval on first run and passes Offline=false on approval replay.
+	runner := newMockSandboxRunner()
+	eng.SetSandboxRunner(runner)
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID: "cw_net", Type: "function",
+		Function: ToolCallFunction{
+			Name: "custom_tool_write",
+			Arguments: mustJSONString(map[string]any{
+				"name":        "net_tool",
+				"description": "Network custom tool",
+				"code":        "RESULT = {'net': True}",
+				"internet":    true,
+			}),
+		},
+	}, chatCtx); err != nil {
+		t.Fatal(err)
+	}
+	_, netAprErr := eng.executeTool(t.Context(), ToolCall{
+		ID: "run_net_ask", Type: "function",
+		Function: ToolCallFunction{Name: "custom__net_tool", Arguments: `{}`},
+	}, chatCtx)
+	if aprErr, ok := errors.AsType[*approvalRequiredError](netAprErr); !ok || aprErr.ToolName != "custom__net_tool" {
+		t.Fatalf("expected approvalRequiredError for internet=true custom tool, got %v", netAprErr)
+	}
+	netReplayCtx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID: "run_net", Type: "function",
+		Function: ToolCallFunction{Name: "custom__net_tool", Arguments: `{}`},
+	}, netReplayCtx); err != nil {
+		t.Fatalf("approved net_tool execution failed: %v", err)
+	}
+	if len(runner.execCalls) == 0 || runner.execCalls[len(runner.execCalls)-1].Offline {
+		t.Fatalf("expected internet=true custom tool to run with Offline=false, calls=%+v", runner.execCalls)
+	}
+}

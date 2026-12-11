@@ -94,6 +94,100 @@ jobs:
           cat "$logdir/build.log"
           exit "$rc"
 
+  test-go:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: test-go-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            mobile/nebulanet/go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: web/node_modules
+          key: web-node-modules-${{ runner.os }}-node22-${{ hashFiles('web/package-lock.json') }}
+      - id: test-tools-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fleet-ci-tools/bin
+          key: test-tools-${{ runner.os }}-nebula1.12.0
+      - name: Install test dependencies
+        run: |
+          set -euo pipefail
+          TOOL_BIN="$HOME/.cache/fleet-ci-tools/bin"
+          mkdir -p "$TOOL_BIN"
+          echo "$TOOL_BIN" >> "$GITHUB_PATH"
+          if [[ ! -x "$TOOL_BIN/nebula" || ! -x "$TOOL_BIN/nebula-cert" ]]; then
+            curl -sSfL -o /tmp/nebula.tar.gz \
+              https://github.com/slackhq/nebula/releases/download/v1.12.0/nebula-linux-amd64.tar.gz
+            echo "44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  /tmp/nebula.tar.gz" | sha256sum -c -
+            tar -xzf /tmp/nebula.tar.gz -C "$TOOL_BIN" nebula nebula-cert
+          fi
+      - name: Build embedded web assets
+        run: make web-build
+      - name: Run Go tests
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -timeout 300s ./...
+          (cd mobile/nebulanet && go test -race -count=1 -timeout 300s ./...)
+
+  web-test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: web-test-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: web/node_modules
+          key: web-node-modules-${{ runner.os }}-node22-${{ hashFiles('web/package-lock.json') }}
+      - name: Run web tests
+        run: make web-test
+
+  tla:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: tla-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - id: tla-tools-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fleet-ci-tools/tla
+          key: tla-tools-${{ runner.os }}-v1.8.0-f2f243b0
+      - name: Run TLA+ model checks
+        run: make tla
+
   build:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -117,6 +211,15 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: web/node_modules
+          key: web-node-modules-${{ runner.os }}-node22-${{ hashFiles('web/package-lock.json') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/darwin-gocache
@@ -124,6 +227,8 @@ jobs:
           restore-keys: |
             build-gocache-${{ runner.os }}-${{ matrix.arch }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
             build-gocache-${{ runner.os }}-${{ matrix.arch }}-go${{ steps.go.outputs.go-version }}-
+      - name: Build embedded web assets
+        run: make web-build
       - name: Build
         env:
           GOCACHE: ${{ runner.temp }}/darwin-gocache
@@ -147,22 +252,83 @@ jobs:
           exit "$rc"
 
   check:
-    needs: [lint-go, lint-web, build]
+    needs: [lint-go, lint-web, test-go, web-test, tla, build]
     if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - name: Verify lint-go, lint-web, and build succeeded
+      - name: Verify all PR checks succeeded
         run: |
-          if [[ "${{ needs.lint-go.result }}" != "success" || "${{ needs.lint-web.result }}" != "success" || "${{ needs.build.result }}" != "success" ]]; then
-            echo "lint-go=${{ needs.lint-go.result }} lint-web=${{ needs.lint-web.result }} build=${{ needs.build.result }}" >&2
+          if [[ "${{ needs.lint-go.result }}" != "success" || "${{ needs.lint-web.result }}" != "success" || "${{ needs.test-go.result }}" != "success" || "${{ needs.web-test.result }}" != "success" || "${{ needs.tla.result }}" != "success" || "${{ needs.build.result }}" != "success" ]]; then
+            echo "lint-go=${{ needs.lint-go.result }} lint-web=${{ needs.lint-web.result }} test-go=${{ needs.test-go.result }} web-test=${{ needs.web-test.result }} tla=${{ needs.tla.result }} build=${{ needs.build.result }}" >&2
             exit 1
           fi
 
-  # Builds, signs, and publishes the release every Mac installs as root. The signing keys exist only
-  # as GitHub Actions secrets and are exposed to the single "Sign" step below.
-  release:
+  # Builds and tests the release artifacts without signing secrets or write permissions.
+  release-build:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: release-build
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install test dependencies
+        run: |
+          set -euo pipefail
+          TOOL_BIN="${RUNNER_TEMP}/fleet-ci-tools/bin"
+          mkdir -p "$TOOL_BIN"
+          echo "$TOOL_BIN" >> "$GITHUB_PATH"
+          curl -sSfL -o /tmp/nebula.tar.gz \
+            https://github.com/slackhq/nebula/releases/download/v1.12.0/nebula-linux-amd64.tar.gz
+          echo "44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  /tmp/nebula.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/nebula.tar.gz -C "$TOOL_BIN" nebula nebula-cert
+      - name: Build embedded web assets
+        env:
+          NPM_CI_FLAGS: --ignore-scripts
+        run: make web-build
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -timeout 300s ./...
+          (cd mobile/nebulanet && go test -race -count=1 -timeout 300s ./...)
+          make web-test
+      - name: Cross-compile release binaries
+        run: |
+          set -euo pipefail
+          SEQ="$(git show -s --format=%ct HEAD)"
+          BUILT_AT="$(git show -s --format=%cI HEAD)"
+          PKG=github.com/bdatdo0601/fleet/internal/version
+          LDFLAGS="-s -w -X ${PKG}.Commit=${GITHUB_SHA} -X ${PKG}.BuiltAt=${BUILT_AT} -X ${PKG}.ReleaseSeq=${SEQ}"
+          mkdir -p dist
+          go mod download
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "dist/fleet-darwin-arm64" ./cmd/fleet & p1=$!
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o "dist/fleet-darwin-amd64" ./cmd/fleet & p2=$!
+          wait "$p1"
+          wait "$p2"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Signs and publishes the release in an isolated job with zero npm execution and no build caches.
+  release-sign-publish:
+    needs: [release-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
     concurrency:
@@ -176,36 +342,28 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Build
+      - name: Build release-sign
         run: |
           set -euo pipefail
-          make web-build
           SEQ="$(git show -s --format=%ct HEAD)"
           BUILT_AT="$(git show -s --format=%cI HEAD)"
           PKG=github.com/bdatdo0601/fleet/internal/version
           LDFLAGS="-s -w -X ${PKG}.Commit=${GITHUB_SHA} -X ${PKG}.BuiltAt=${BUILT_AT} -X ${PKG}.ReleaseSeq=${SEQ}"
-          mkdir -p dist
-          go mod download
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "dist/fleet-darwin-arm64" ./cmd/fleet & p1=$!
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o "dist/fleet-darwin-amd64" ./cmd/fleet & p2=$!
-          CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "${RUNNER_TEMP}/release-sign" ./cmd/release-sign & p3=$!
-          wait "$p1"
-          wait "$p2"
-          wait "$p3"
+          CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "${RUNNER_TEMP}/release-sign" ./cmd/release-sign
           {
             echo "SEQ=$SEQ"
             echo "BUILT_AT=$BUILT_AT"
           } >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
       - name: Sign
         env:
           FLEET_RELEASE_SIGNING_KEY: ${{ secrets.FLEET_RELEASE_SIGNING_KEY }}
           FLEET_RELEASE_SIGNING_KEY_MLDSA: ${{ secrets.FLEET_RELEASE_SIGNING_KEY_MLDSA }}
         run: |
+          set -euo pipefail
           "${RUNNER_TEMP}/release-sign" --dir dist --commit "$GITHUB_SHA" --seq "$SEQ" --built-at "$BUILT_AT"
       - name: Publish
         env:

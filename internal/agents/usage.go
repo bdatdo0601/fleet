@@ -120,12 +120,10 @@ func (h *Hub) UpsertUsage(u HarnessUsage) (HarnessUsage, error) {
 	if err == nil {
 		prevCopy := existing
 		prevPtr = &prevCopy
-		if existing.Status == "ok" && norm.Status != "ok" {
-			h.mu.Unlock()
-			return existing, nil
-		}
-		if existing.Status == "ok" && norm.Status == "ok" && len(existing.Windows) > 0 && len(norm.Windows) == 0 {
-			if ts, ok := parseUsageTime(existing.UpdatedAt); ok && time.Since(ts) < 24*time.Hour {
+		ts, tsOK := parseUsageTime(existing.UpdatedAt)
+		freshOK := tsOK && time.Since(ts) < 24*time.Hour
+		if existing.Status == "ok" && len(existing.Windows) > 0 && freshOK {
+			if norm.Status != "ok" || (norm.Status == "ok" && len(norm.Windows) == 0) {
 				h.mu.Unlock()
 				return existing, nil
 			}

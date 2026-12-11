@@ -290,6 +290,10 @@ func (b *Bus) Unsubscribe(ch chan Event) {
 	b.subMu.Unlock()
 }
 
+func escapeLikePattern(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
 func scanEvent(scanner interface{ Scan(...any) error }) (Event, error) {
 	var ev Event
 	if err := scanner.Scan(
@@ -329,16 +333,16 @@ func (b *Bus) ListPage(f Filter) ([]Event, bool, error) {
 		args = append(args, f.ID)
 	}
 	if tp := strings.TrimSpace(f.TypePrefix); tp != "" {
-		clauses = append(clauses, "type LIKE ?")
-		args = append(args, tp+"%")
+		clauses = append(clauses, `type LIKE ? ESCAPE '\'`)
+		args = append(args, escapeLikePattern(tp)+"%")
 	}
 	if sev := strings.TrimSpace(f.Severity); sev != "" {
 		clauses = append(clauses, "severity = ?")
 		args = append(args, NormalizeSeverity(sev))
 	}
 	if src := strings.TrimSpace(f.Source); src != "" {
-		clauses = append(clauses, "(source = ? OR source LIKE ?)")
-		args = append(args, src, src+":%")
+		clauses = append(clauses, `(source = ? OR source LIKE ? ESCAPE '\')`)
+		args = append(args, src, escapeLikePattern(src)+":%")
 	}
 	if sub := strings.TrimSpace(f.Subject); sub != "" {
 		clauses = append(clauses, "subject = ?")

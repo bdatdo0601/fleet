@@ -93,9 +93,7 @@
 
     routingLoading = !routingLoadedOnce;
 
-    if (!routingLoadedOnce) {
-      routingError = "";
-    }
+    routingError = "";
 
     try {
       const [provRes, devicesRes] = await Promise.all([
@@ -120,9 +118,7 @@
         return;
       }
 
-      if (!routingLoadedOnce) {
-        routingError = err instanceof Error ? err.message : "Failed to load routing configuration";
-      }
+      routingError = err instanceof Error ? err.message : "Failed to load routing configuration";
     } finally {
       if (!reqSignal?.aborted) {
         routingLoading = false;
@@ -218,9 +214,12 @@
   <div class={EMPTY_BOX_CLS}>Admin privileges required to configure agent routing.</div>
 {:else if routingLoading && routingRows.length === 0}
   <div class={EMPTY_BOX_CLS}>Loading routing configuration…</div>
-{:else if routingError}
-  <div class={ALERT_DANGER_CLS}>{routingError}</div>
+{:else if routingError && !routingLoadedOnce}
+  <div class={ALERT_DANGER_CLS} role="alert">{routingError}</div>
 {:else}
+  {#if routingError}
+    <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{routingError}</div>
+  {/if}
   <Section
     title="Machine Workspaces & Default Pool"
     subtitle="Global spawn routing defaults shared by UI, CLI, MCP, Assistant, and plugins"

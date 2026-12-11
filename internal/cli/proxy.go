@@ -270,23 +270,32 @@ func resolveOrGenerateClientKeys(cfgPath string) (privKey, pubKey string, err er
 }
 
 func runLightsailStackDeploy(opts lightsailDeployOpts, srvPriv, cliPub string, cio *IO) (map[string]string, error) {
-	tmpFile, err := os.CreateTemp("", "fleet-lightsail-proxy-*.yaml")
+	tmpPath, cleanupTmpl, err := writeTempFile0600("fleet-lightsail-proxy-*.yaml", infra.LightsailProxyCloudFormationYAML)
 	if err != nil {
 		return nil, err
 	}
-	tmpPath := tmpFile.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-
-	if _, err := tmpFile.WriteString(infra.LightsailProxyCloudFormationYAML); err != nil {
-		_ = tmpFile.Close()
-		return nil, err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return nil, err
-	}
+	defer cleanupTmpl()
 
 	instName := cmp.Or(strings.TrimSpace(opts.InstanceName), opts.StackName)
 	staticIPName := cmp.Or(strings.TrimSpace(opts.StaticIPName), opts.StackName+"-ip")
+
+	paramsPath, cleanupParams, err := writeCFNParamsTempFile("fleet-lightsail-params-*.json", []cfnParam{
+		{ParameterKey: "InstanceName", ParameterValue: instName},
+		{ParameterKey: "StaticIpName", ParameterValue: staticIPName},
+		{ParameterKey: "BundleId", ParameterValue: opts.BundleID},
+		{ParameterKey: "NebulaPort", ParameterValue: strconv.Itoa(opts.Port)},
+		{ParameterKey: "WireGuardPort", ParameterValue: strconv.Itoa(opts.WGPort)},
+		{ParameterKey: "ServerPrivateKey", ParameterValue: srvPriv},
+		{ParameterKey: "ClientPublicKey", ParameterValue: cliPub},
+		{ParameterKey: "PerIPRateLimit", ParameterValue: strconv.Itoa(opts.PerIPRate)},
+		{ParameterKey: "GlobalRateLimit", ParameterValue: strconv.Itoa(opts.GlobalRate)},
+		{ParameterKey: "MaxMbitPerSec", ParameterValue: strconv.Itoa(opts.MaxMbit)},
+		{ParameterKey: "SSHAllowedCidr", ParameterValue: strings.TrimSpace(opts.SSHCIDR)},
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupParams()
 
 	cmdArgs := appendAWSProfile([]string{
 		"cloudformation", "deploy",
@@ -294,18 +303,7 @@ func runLightsailStackDeploy(opts lightsailDeployOpts, srvPriv, cliPub string, c
 		"--stack-name", opts.StackName,
 		"--template-file", tmpPath,
 		"--no-fail-on-empty-changeset",
-		"--parameter-overrides",
-		"InstanceName=" + instName,
-		"StaticIpName=" + staticIPName,
-		"BundleId=" + opts.BundleID,
-		"NebulaPort=" + strconv.Itoa(opts.Port),
-		"WireGuardPort=" + strconv.Itoa(opts.WGPort),
-		"ServerPrivateKey=" + srvPriv,
-		"ClientPublicKey=" + cliPub,
-		"PerIPRateLimit=" + strconv.Itoa(opts.PerIPRate),
-		"GlobalRateLimit=" + strconv.Itoa(opts.GlobalRate),
-		"MaxMbitPerSec=" + strconv.Itoa(opts.MaxMbit),
-		"SSHAllowedCidr=" + strings.TrimSpace(opts.SSHCIDR),
+		"--parameter-overrides", "file://" + paramsPath,
 	}, opts.Profile)
 
 	cio.printf("Deploying Lightsail proxy stack %s in %s (%s)...\n", opts.StackName, opts.Region, opts.BundleID)
@@ -722,7 +720,10 @@ func cmdProxyDestroy(args []string, cio *IO) error {
 		return fmt.Errorf("--region is required to delete stack %q", stack)
 	}
 
-	if !*yes && (cio.AskLine != nil || cio.isInteractive()) {
+	if !*yes {
+		if cio.AskLine == nil && !cio.isInteractive() {
+			return fmt.Errorf("pass --yes to confirm deleting Lightsail stack %q in non-interactive mode", stack)
+		}
 		ans, err := cio.askLine(fmt.Sprintf("Delete Lightsail stack %q in %s and stop local proxy? [y/N]: ", stack, reg))
 		if err != nil {
 			return err

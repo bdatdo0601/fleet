@@ -2,7 +2,6 @@ package server
 
 import (
 	"cmp"
-	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -240,12 +239,8 @@ func registerSessionInteractionRoutes(
 		target := decodedSessionPathParam(r)
 		author := cmp.Or(req.Author, c.Name)
 		if !core.IsAdmin(c) {
-			detail, dErr := fleet.Agents.GetSessionDetail(target, 0)
-			if dErr != nil {
-				return dErr
-			}
-			if detail.Device != c.Name {
-				return &core.FleetError{Msg: fmt.Sprintf("%s cannot add notes to %s session", c.Name, detail.Device), Status: http.StatusForbidden}
+			if _, err := visibleSession(fleet, c, target); err != nil {
+				return err
 			}
 			author = c.Name
 		}
@@ -372,12 +367,12 @@ func registerUsageRoutes(
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/usage", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("GET /v1/usage", route(false, func(w http.ResponseWriter, _ *http.Request, c *registry.Device) error {
 		list, err := fleet.Agents.ListUsage()
 		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"usage": list})
+		writeJSON(w, http.StatusOK, map[string]any{"usage": filterUsageForCaller(list, c)})
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/usage", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
@@ -526,12 +521,12 @@ func validateManagedWatcherSession(fleet *core.Fleet, callerName, watcherSess st
 	}
 	if detail, dErr := fleet.Agents.GetSessionDetail(watcherSess, 0); dErr == nil {
 		if detail.Device != callerName {
-			return &core.FleetError{Msg: fmt.Sprintf("%s cannot register watches for %s", callerName, detail.Device), Status: http.StatusForbidden}
+			return agents.ErrSessionNotFound(watcherSess)
 		}
 		return nil
 	}
 	if devPart, _, hasColon := strings.Cut(watcherSess, ":"); hasColon && devPart != "" && devPart != callerName {
-		return &core.FleetError{Msg: fmt.Sprintf("%s cannot register watches for %s", callerName, devPart), Status: http.StatusForbidden}
+		return agents.ErrSessionNotFound(watcherSess)
 	}
 	return nil
 }

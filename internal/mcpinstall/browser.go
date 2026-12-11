@@ -14,6 +14,8 @@ import (
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
+const chromeDevToolsMCPPackage = "chrome-devtools-mcp@1.16.0"
+
 // BrowserSetupOpts configures ConfigureSharedBrowser.
 type BrowserSetupOpts struct {
 	Home           string
@@ -121,7 +123,7 @@ func updateCodexBrowserTOML(raw, cdpURL, pwURL string, includePlaywright bool) s
 	}
 	lines = upsertCodexTOMLSection(lines, "[mcp_servers.chrome_devtools]", []string{
 		`command = "npx"`,
-		fmt.Sprintf(`args = ["-y", "chrome-devtools-mcp@latest", "--browserUrl", %s]`, strconv.Quote(cdpURL)),
+		fmt.Sprintf(`args = ["-y", %s, "--browserUrl", %s]`, strconv.Quote(chromeDevToolsMCPPackage), strconv.Quote(cdpURL)),
 	})
 	if includePlaywright {
 		lines = upsertCodexTOMLSection(lines, "[mcp_servers.playwright]", []string{
@@ -166,7 +168,7 @@ func ConfigureSharedBrowser(opts BrowserSetupOpts) ([]string, error) {
 			servers["chrome_devtools"] = map[string]any{
 				"type":    "stdio",
 				"command": "npx",
-				"args":    []any{"-y", "chrome-devtools-mcp@latest", "--browserUrl", cdpURL},
+				"args":    []any{"-y", chromeDevToolsMCPPackage, "--browserUrl", cdpURL},
 				"env":     map[string]any{},
 			}
 			if hasPW {
@@ -187,7 +189,7 @@ func ConfigureSharedBrowser(opts BrowserSetupOpts) ([]string, error) {
 			}
 			servers["chrome_devtools"] = map[string]any{
 				"command": "npx",
-				"args":    []any{"-y", "chrome-devtools-mcp@latest", "--browserUrl", cdpURL},
+				"args":    []any{"-y", chromeDevToolsMCPPackage, "--browserUrl", cdpURL},
 			}
 			if hasPW {
 				servers["playwright"] = map[string]any{

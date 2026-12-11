@@ -23,10 +23,89 @@ const (
 	statusLineMarker = " statusline claude"
 )
 
-var (
-	tomlHeaderRE = regexp.MustCompile(`^\s*\[[^\]]+\]\s*$`)
-	tomlHooksRE  = regexp.MustCompile(`^\s*hooks\s*=`)
-)
+var tomlHooksRE = regexp.MustCompile(`^\s*hooks\s*=`)
+
+func scanTOMLOutsideQuotes(s string, onUnquoted func(i int, ch byte) bool) bool {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		default:
+			if onUnquoted(i, ch) {
+				return true
+			}
+		}
+	}
+	return !inDouble && !inSingle
+}
+
+func stripTOMLComment(line string) string {
+	cut := len(line)
+	scanTOMLOutsideQuotes(line, func(i int, ch byte) bool {
+		if ch == '#' {
+			cut = i
+			return true
+		}
+		return false
+	})
+	return line[:cut]
+}
+
+func validTOMLTableBody(body string) bool {
+	if strings.TrimSpace(body) == "" {
+		return false
+	}
+	bad := false
+	closed := scanTOMLOutsideQuotes(body, func(_ int, ch byte) bool {
+		if ch == '[' || ch == ']' || ch == ',' || ch == '=' {
+			bad = true
+			return true
+		}
+		return false
+	})
+	return closed && !bad
+}
+
+func parseTOMLSectionHeader(line string) (string, bool) {
+	trimmed := strings.TrimSpace(stripTOMLComment(line))
+	if strings.HasPrefix(trimmed, "[[") && strings.HasSuffix(trimmed, "]]") && len(trimmed) > 4 {
+		if validTOMLTableBody(trimmed[2 : len(trimmed)-2]) {
+			return trimmed, true
+		}
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.HasPrefix(trimmed, "[[") && len(trimmed) > 2 {
+		if validTOMLTableBody(trimmed[1 : len(trimmed)-1]) {
+			return trimmed, true
+		}
+	}
+	return "", false
+}
 
 type hookEventSpec struct {
 	event   string
@@ -199,7 +278,7 @@ func isFleetHookGroup(group any, harness string) bool {
 }
 
 func upsertClaudeStyleHooks(hooksRoot map[string]any, harness, cmdBin string) {
-	hookCmd := fmt.Sprintf("%s agent-hook --harness %s", cmdBin, harness)
+	hookCmd := fmt.Sprintf("%s agent-hook --harness %s", shellQuote(cmdBin), harness)
 	events := claudeHookEvents
 	if harness == "codex" {
 		events = codexHookEvents
@@ -247,12 +326,11 @@ func stripTOMLSection(lines []string, header string) []string {
 	var cleaned []string
 	skipping := false
 	for _, line := range lines {
-		stripped := strings.TrimSpace(line)
-		if stripped == header {
-			skipping = true
-			continue
-		}
-		if skipping && tomlHeaderRE.MatchString(stripped) {
+		if hdr, isHdr := parseTOMLSectionHeader(line); isHdr {
+			if hdr == header {
+				skipping = true
+				continue
+			}
 			skipping = false
 		}
 		if !skipping {
@@ -264,7 +342,8 @@ func stripTOMLSection(lines []string, header string) []string {
 
 func ensureCodexFeaturesHook(lines []string) []string {
 	featIdx := slices.IndexFunc(lines, func(ln string) bool {
-		return strings.TrimSpace(ln) == "[features]"
+		hdr, ok := parseTOMLSectionHeader(ln)
+		return ok && hdr == "[features]"
 	})
 	if featIdx < 0 {
 		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
@@ -274,7 +353,7 @@ func ensureCodexFeaturesHook(lines []string) []string {
 	}
 	endIdx := len(lines)
 	for i := featIdx + 1; i < len(lines); i++ {
-		if tomlHeaderRE.MatchString(strings.TrimSpace(lines[i])) {
+		if _, ok := parseTOMLSectionHeader(lines[i]); ok {
 			endIdx = i
 			break
 		}
@@ -327,15 +406,12 @@ func hasCodexFleetMCP(raw string) bool {
 	inFleet := false
 	hasBridge := false
 	for line := range strings.SplitSeq(clean, "\n") {
-		if idx := strings.IndexByte(line, '#'); idx >= 0 {
-			line = line[:idx]
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		if hdr, ok := parseTOMLSectionHeader(line); ok {
+			inFleet = hdr == "[mcp_servers.fleet]"
 			continue
 		}
-		if tomlHeaderRE.MatchString(trimmed) {
-			inFleet = trimmed == "[mcp_servers.fleet]"
+		trimmed := strings.TrimSpace(stripTOMLComment(line))
+		if trimmed == "" {
 			continue
 		}
 		if inFleet && strings.Contains(trimmed, "bridge") {
@@ -451,18 +527,12 @@ func codexHooksEnabled(raw string) bool {
 	clean := strings.ReplaceAll(raw, "\r\n", "\n")
 	inFeatures := false
 	for line := range strings.SplitSeq(clean, "\n") {
-		if idx := strings.IndexByte(line, '#'); idx >= 0 {
-			line = line[:idx]
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		if hdr, ok := parseTOMLSectionHeader(line); ok {
+			inFeatures = hdr == "[features]"
 			continue
 		}
-		if tomlHeaderRE.MatchString(trimmed) {
-			inFeatures = trimmed == "[features]"
-			continue
-		}
-		if !inFeatures {
+		trimmed := strings.TrimSpace(stripTOMLComment(line))
+		if trimmed == "" || !inFeatures {
 			continue
 		}
 		if k, v, ok := strings.Cut(trimmed, "="); ok {
@@ -496,7 +566,7 @@ func applyEdits(home string, uid, gid *int, create bool, specs []jsonEditSpec) (
 
 // Install idempotently writes Fleet MCP bridge, canonical skill symlinks, and lifecycle hook configs for detected harnesses.
 func antigravityInstallSpecs(cmdBin string) (createSpecs, cleanupSpecs []jsonEditSpec) {
-	handler := map[string]any{"type": "command", "command": cmdBin + " agent-hook --harness antigravity", "timeout": 5}
+	handler := map[string]any{"type": "command", "command": shellQuote(cmdBin) + " agent-hook --harness antigravity", "timeout": 5}
 	cleanupSpecs = []jsonEditSpec{
 		{filepath.Join(".gemini", "config", "config.json"), func(d map[string]any) bool {
 			return deleteFleetKey(d, "sidecars")
@@ -662,6 +732,7 @@ func shellUnquote(s string) string {
 }
 
 func wrapClaudeStatusLine(d map[string]any, cmdBin string) {
+	quotedBin := shellQuote(cmdBin)
 	sl, hasSL := d["statusLine"].(map[string]any)
 	if !hasSL {
 		if _, exists := d["statusLine"]; exists {
@@ -669,7 +740,7 @@ func wrapClaudeStatusLine(d map[string]any, cmdBin string) {
 		}
 		d["statusLine"] = map[string]any{
 			"type":    "command",
-			"command": cmdBin + statusLineMarker,
+			"command": quotedBin + statusLineMarker,
 		}
 		return
 	}
@@ -679,14 +750,14 @@ func wrapClaudeStatusLine(d map[string]any, cmdBin string) {
 	origCmd, _ := sl["command"].(string)
 	if strings.Contains(origCmd, statusLineMarker) {
 		if _, tail, ok := strings.Cut(origCmd, statusLineMarker); ok {
-			sl["command"] = cmdBin + statusLineMarker + tail
+			sl["command"] = quotedBin + statusLineMarker + tail
 		}
 		return
 	}
 	if strings.TrimSpace(origCmd) != "" {
-		sl["command"] = cmdBin + statusLineMarker + " --wrap " + shellQuote(origCmd)
+		sl["command"] = quotedBin + statusLineMarker + " --wrap " + shellQuote(origCmd)
 	} else {
-		sl["command"] = cmdBin + statusLineMarker
+		sl["command"] = quotedBin + statusLineMarker
 	}
 }
 

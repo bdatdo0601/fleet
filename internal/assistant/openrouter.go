@@ -10,9 +10,13 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/telemetry"
@@ -130,10 +134,14 @@ func (a DecisionAnswer) Prob(key string) float64 {
 }
 
 type openRouterClient struct {
-	http         *http.Client
-	streamHTTP   *http.Client
-	acquireLocal func(context.Context) (func(), error)
-	onCall       func(telemetry.InferenceCall)
+	http           *http.Client
+	streamHTTP     *http.Client
+	acquireLocal   func(context.Context) (func(), error)
+	onCall         func(telemetry.InferenceCall)
+	maxHTTPRetries int
+	retryBaseDelay time.Duration
+	retryMaxDelay  time.Duration
+	sseIdleTimeout time.Duration
 }
 
 func (c *openRouterClient) emitCall(rec telemetry.InferenceCall) {
@@ -179,8 +187,90 @@ func newOpenRouterClient() *openRouterClient {
 		IdleConnTimeout:       90 * time.Second,
 	}
 	return &openRouterClient{
-		http:       &http.Client{Timeout: 120 * time.Second},
-		streamHTTP: &http.Client{Transport: streamTransport},
+		http:           &http.Client{Timeout: 120 * time.Second},
+		streamHTTP:     &http.Client{Transport: streamTransport},
+		maxHTTPRetries: 3,
+		retryBaseDelay: 250 * time.Millisecond,
+		retryMaxDelay:  3 * time.Second,
+		sseIdleTimeout: 45 * time.Second,
+	}
+}
+
+func isRetryableHTTPStatus(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests || (statusCode >= 500 && statusCode <= 599)
+}
+
+func (c *openRouterClient) retryDelayForAttempt(attempt int, resp *http.Response) time.Duration {
+	base := 250 * time.Millisecond
+	maxDelay := 3 * time.Second
+	if c != nil {
+		if c.retryBaseDelay > 0 {
+			base = c.retryBaseDelay
+		}
+		if c.retryMaxDelay > 0 {
+			maxDelay = c.retryMaxDelay
+		}
+	}
+	if resp != nil {
+		if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
+			if secs, err := strconv.Atoi(raw); err == nil && secs >= 0 {
+				d := min(time.Duration(secs)*time.Second, maxDelay)
+				return d
+			}
+		}
+	}
+	backoff := min(base<<min(attempt, 6), maxDelay)
+	half := backoff / 2
+	if half <= 0 {
+		return backoff
+	}
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (c *openRouterClient) doHTTPWithRetry(
+	ctx context.Context,
+	httpCli *http.Client,
+	makeReq func() (*http.Request, error),
+) (*http.Response, error) {
+	retries := 3
+	if c != nil && c.maxHTTPRetries > 0 {
+		retries = c.maxHTTPRetries
+	}
+	if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok && meta.Stream == "topics.title_refine" {
+		retries = 0
+	}
+	for attempt := 0; ; attempt++ {
+		req, err := makeReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := httpCli.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if !isRetryableHTTPStatus(resp.StatusCode) || attempt >= retries {
+			return resp, nil
+		}
+		delay := c.retryDelayForAttempt(attempt, resp)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
+		_ = resp.Body.Close()
+		if sErr := sleepWithContext(ctx, delay); sErr != nil {
+			return nil, sErr
+		}
 	}
 }
 
@@ -391,19 +481,21 @@ func (c *openRouterClient) StreamChat(
 	if err != nil {
 		return ChatTurnResult{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(rawBody))
-	if err != nil {
-		return ChatTurnResult{}, err
-	}
-	applyOpenRouterHeaders(req, apiKey, isLocal)
-
 	httpCli := c.streamHTTP
 	if httpCli == nil {
 		httpCli = c.http
 	}
+	endpoint := strings.TrimRight(baseURL, "/") + "/chat/completions"
 	rec := buildCallBase(ctx, "stream_chat", telemetry.InferProviderName(baseURL, isLocal, ""), effModel, isLocal, "foreground", "chat", "chat.stream")
 	started := time.Now()
-	resp, err := httpCli.Do(req)
+	resp, err := c.doHTTPWithRetry(ctx, httpCli, func() (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		applyOpenRouterHeaders(req, apiKey, isLocal)
+		return req, nil
+	})
 	if err != nil {
 		rec.DurationMS = time.Since(started).Milliseconds()
 		rec.Status = telemetry.ClassifyErrorStatus(ctx, err)
@@ -423,7 +515,8 @@ func (c *openRouterClient) StreamChat(
 		c.emitCall(rec)
 		return ChatTurnResult{}, callErr
 	}
-	res, meta, readErr := readChatSSEWithMeta(resp.Body, onDelta, onReasoning...)
+	idleTimeout := c.sseIdleTimeout
+	res, meta, readErr := readChatSSEWithIdleTimeout(resp.Body, idleTimeout, onDelta, onReasoning...)
 	rec.DurationMS = time.Since(started).Milliseconds()
 	rec.HTTPStatus = resp.StatusCode
 	rec.UpstreamProvider = meta.upstreamProvider
@@ -506,78 +599,162 @@ func applySSEUsage(chunk *streamChunk, usage *StreamUsage, meta *sseStreamMeta) 
 	}
 }
 
-func readChatSSEWithMeta(r io.Reader, onDelta func(string), onReasoning ...func(string)) (ChatTurnResult, sseStreamMeta, error) {
-	scanner := bufio.NewScanner(r)
+type idleTimeoutReadCloser struct {
+	rc       io.ReadCloser
+	timeout  time.Duration
+	timedOut atomic.Bool
+
+	mu    sync.Mutex
+	timer *time.Timer
+}
+
+func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
+	if r.timeout > 0 {
+		r.mu.Lock()
+		if r.timer == nil {
+			r.timer = time.AfterFunc(r.timeout, func() {
+				r.timedOut.Store(true)
+				_ = r.rc.Close()
+			})
+		} else {
+			r.timer.Reset(r.timeout)
+		}
+		r.mu.Unlock()
+	}
+	n, err := r.rc.Read(p)
+	if r.timeout > 0 {
+		r.mu.Lock()
+		if r.timer != nil {
+			r.timer.Stop()
+		}
+		r.mu.Unlock()
+	}
+	return n, err
+}
+
+func (r *idleTimeoutReadCloser) StopTimer() {
+	r.mu.Lock()
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.mu.Unlock()
+}
+
+type sseParseState struct {
+	content      strings.Builder
+	reasoning    strings.Builder
+	reasonFn     func(string)
+	onDelta      func(string)
+	finishReason string
+	sawDone      bool
+	usage        StreamUsage
+	meta         sseStreamMeta
+	tcMap        map[int]*ToolCall
+}
+
+func parseSSEChunk(data string) (*streamChunk, bool) {
+	var chunk streamChunk
+	if json.Unmarshal([]byte(data), &chunk) != nil {
+		return nil, false
+	}
+	return &chunk, true
+}
+
+func (s *sseParseState) consumeLine(line string) error {
+	data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
+	if !ok {
+		return nil
+	}
+	data = strings.TrimSpace(data)
+	if data == "[DONE]" {
+		s.sawDone = true
+		return nil
+	}
+	chunk, ok := parseSSEChunk(data)
+	if !ok {
+		return nil
+	}
+	applySSEUsage(chunk, &s.usage, &s.meta)
+	if chunk.Error != nil {
+		msg := cmp.Or(strings.TrimSpace(chunk.Error.Message), "upstream stream error")
+		if chunk.Error.Code != nil {
+			return fmt.Errorf("LLM stream error (%v): %s", chunk.Error.Code, msg)
+		}
+		return fmt.Errorf("LLM stream error: %s", msg)
+	}
+	if len(chunk.Choices) == 0 {
+		return nil
+	}
+	ch := chunk.Choices[0]
+	if ch.FinishReason != "" {
+		s.finishReason = ch.FinishReason
+	}
+	rDelta := cmp.Or(ch.Delta.Reasoning, ch.Delta.ReasoningContent)
+	if s.meta.firstTokenAt.IsZero() && (ch.Delta.Content != "" || rDelta != "" || len(ch.Delta.ToolCalls) > 0) {
+		s.meta.firstTokenAt = time.Now()
+	}
+	if rDelta != "" {
+		s.reasoning.WriteString(rDelta)
+		if s.reasonFn != nil {
+			s.reasonFn(rDelta)
+		}
+	}
+	if ch.Delta.Content != "" {
+		s.content.WriteString(ch.Delta.Content)
+		if s.onDelta != nil {
+			s.onDelta(ch.Delta.Content)
+		}
+	}
+	mergeToolCallDeltas(s.tcMap, ch.Delta.ToolCalls)
+	return nil
+}
+
+func readChatSSEWithIdleTimeout(r io.Reader, idleTimeout time.Duration, onDelta func(string), onReasoning ...func(string)) (ChatTurnResult, sseStreamMeta, error) {
+	src := r
+	var watchdog *idleTimeoutReadCloser
+	if idleTimeout > 0 {
+		if rc, ok := r.(io.ReadCloser); ok {
+			watchdog = &idleTimeoutReadCloser{rc: rc, timeout: idleTimeout}
+			src = watchdog
+			defer watchdog.StopTimer()
+		}
+	}
+	scanner := bufio.NewScanner(src)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
-	var content strings.Builder
-	var reasoning strings.Builder
-	var reasonFn func(string)
+	st := sseParseState{onDelta: onDelta, tcMap: map[int]*ToolCall{}}
 	if len(onReasoning) > 0 && onReasoning[0] != nil {
-		reasonFn = onReasoning[0]
+		st.reasonFn = onReasoning[0]
 	}
-	var finishReason string
-	var usage StreamUsage
-	var meta sseStreamMeta
-	tcMap := map[int]*ToolCall{}
-
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		data, ok := strings.CutPrefix(line, "data:")
-		if !ok {
-			continue
+		if err := st.consumeLine(scanner.Text()); err != nil {
+			return ChatTurnResult{Usage: st.usage}, st.meta, err
 		}
-		data = strings.TrimSpace(data)
-		if data == "[DONE]" {
+		if st.sawDone {
 			break
 		}
-		var chunk streamChunk
-		if json.Unmarshal([]byte(data), &chunk) != nil {
-			continue
-		}
-		applySSEUsage(&chunk, &usage, &meta)
-		if chunk.Error != nil {
-			msg := cmp.Or(strings.TrimSpace(chunk.Error.Message), "upstream stream error")
-			if chunk.Error.Code != nil {
-				return ChatTurnResult{Usage: usage}, meta, fmt.Errorf("LLM stream error (%v): %s", chunk.Error.Code, msg)
-			}
-			return ChatTurnResult{Usage: usage}, meta, fmt.Errorf("LLM stream error: %s", msg)
-		}
-		if len(chunk.Choices) == 0 {
-			continue
-		}
-		ch := chunk.Choices[0]
-		if ch.FinishReason != "" {
-			finishReason = ch.FinishReason
-		}
-		rDelta := cmp.Or(ch.Delta.Reasoning, ch.Delta.ReasoningContent)
-		if meta.firstTokenAt.IsZero() && (ch.Delta.Content != "" || rDelta != "" || len(ch.Delta.ToolCalls) > 0) {
-			meta.firstTokenAt = time.Now()
-		}
-		if rDelta != "" {
-			reasoning.WriteString(rDelta)
-			if reasonFn != nil {
-				reasonFn(rDelta)
-			}
-		}
-		if ch.Delta.Content != "" {
-			content.WriteString(ch.Delta.Content)
-			if onDelta != nil {
-				onDelta(ch.Delta.Content)
-			}
-		}
-		mergeToolCallDeltas(tcMap, ch.Delta.ToolCalls)
+	}
+	if watchdog != nil && watchdog.timedOut.Load() {
+		return ChatTurnResult{Usage: st.usage}, st.meta, fmt.Errorf("SSE stream idle timeout after %s", idleTimeout)
 	}
 	if err := scanner.Err(); err != nil {
-		return ChatTurnResult{Usage: usage}, meta, err
+		return ChatTurnResult{Usage: st.usage}, st.meta, err
+	}
+	if !st.sawDone && st.finishReason == "" {
+		return ChatTurnResult{
+			Content:   st.content.String(),
+			Reasoning: st.reasoning.String(),
+			ToolCalls: sortedToolCalls(st.tcMap),
+			Usage:     st.usage,
+		}, st.meta, errors.New("SSE stream ended prematurely before [DONE] with empty finish_reason")
 	}
 	return ChatTurnResult{
-		Content:      content.String(),
-		Reasoning:    reasoning.String(),
-		ToolCalls:    sortedToolCalls(tcMap),
-		FinishReason: finishReason,
-		Usage:        usage,
-	}, meta, nil
+		Content:      st.content.String(),
+		Reasoning:    st.reasoning.String(),
+		ToolCalls:    sortedToolCalls(st.tcMap),
+		FinishReason: st.finishReason,
+		Usage:        st.usage,
+	}, st.meta, nil
 }
 
 func mergeToolCallDeltas(tcMap map[int]*ToolCall, deltas []struct {
@@ -703,18 +880,21 @@ func (c *openRouterClient) completeTextOnce(ctx context.Context, baseURL, apiKey
 	if err != nil {
 		return "", 0, "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(rawBody))
-	if err != nil {
-		return "", 0, "", err
-	}
-	applyOpenRouterHeaders(req, apiKey, isLocal)
+	endpoint := strings.TrimRight(baseURL, "/") + "/chat/completions"
 	httpCli := c.streamHTTP
 	if httpCli == nil {
 		httpCli = c.http
 	}
 	rec := buildCallBase(ctx, "complete_text", telemetry.InferProviderName(baseURL, isLocal, ""), effModel, isLocal, "background", "assistant", "assistant.complete_text")
 	started := time.Now()
-	resp, err := httpCli.Do(req)
+	resp, err := c.doHTTPWithRetry(ctx, httpCli, func() (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		applyOpenRouterHeaders(req, apiKey, isLocal)
+		return req, nil
+	})
 	if err != nil {
 		rec.DurationMS = time.Since(started).Milliseconds()
 		rec.Status = telemetry.ClassifyErrorStatus(ctx, err)
@@ -886,18 +1066,21 @@ func (c *openRouterClient) DecideState(ctx context.Context, cfg Config, state ma
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(dCtx, http.MethodPost, decisionsEndpoint(cfg.BaseURL), bytes.NewReader(rawBody))
-	if err != nil {
-		return nil, err
-	}
-	applyOpenRouterHeaders(req, cfg.APIKey, false)
+	endpoint := decisionsEndpoint(cfg.BaseURL)
 	httpCli := c.streamHTTP
 	if httpCli == nil {
 		httpCli = c.http
 	}
 	rec := buildCallBase(ctx, "decision", telemetry.InferProviderName(cfg.BaseURL, false, ""), cfg.Models.Decision, false, "background", "decisions", "decisions.evaluate")
 	started := time.Now()
-	resp, err := httpCli.Do(req)
+	resp, err := c.doHTTPWithRetry(dCtx, httpCli, func() (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(dCtx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		applyOpenRouterHeaders(req, cfg.APIKey, false)
+		return req, nil
+	})
 	if err != nil {
 		rec.DurationMS = time.Since(started).Milliseconds()
 		rec.Status = telemetry.ClassifyErrorStatus(dCtx, err)

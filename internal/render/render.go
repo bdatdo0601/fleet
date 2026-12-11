@@ -26,12 +26,28 @@ func BlocklistYAML(fingerprints []string) string {
 	var b strings.Builder
 	b.WriteString("  blocklist:")
 	for _, fp := range fingerprints {
+		escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", "", "\n", "").Replace(fp)
 		// Quoted: an all-digit fingerprint would otherwise parse as a YAML integer.
 		b.WriteString("\n    - \"")
-		b.WriteString(fp)
+		b.WriteString(escaped)
 		b.WriteByte('"')
 	}
 	return b.String()
+}
+
+func validateYAMLSafeValue(label, val string) error {
+	if strings.TrimSpace(val) == "" {
+		return fmt.Errorf("render %s must not be empty", label)
+	}
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("render %s contains invalid control character", label)
+		}
+	}
+	if strings.ContainsAny(val, "\"'\\`#$&*{[]}|<>") || strings.Contains(val, ": ") {
+		return fmt.Errorf("render %s contains disallowed YAML characters", label)
+	}
+	return nil
 }
 
 // Render builds a Nebula config for kind ("lighthouse" or "mac") using embedded templates.
@@ -47,15 +63,45 @@ func Render(kind string, settings map[string]string, blocklist []string, pkiDir 
 	if pkiDir == "" {
 		pkiDir = paths.NebulaEtc()
 	}
-	lanIP := settings["lighthouse_lan_ip"]
+	lhHost := strings.TrimSpace(settings["lighthouse_host"])
+	lhPort := strings.TrimSpace(settings["lighthouse_port"])
+	lanIP := strings.TrimSpace(settings["lighthouse_lan_ip"])
 	if lanIP == "" {
-		lanIP = settings["lighthouse_host"]
+		lanIP = lhHost
+	}
+	if err := validateYAMLSafeValue("pki_dir", pkiDir); err != nil {
+		return "", err
+	}
+	if strings.ContainsAny(pkiDir, " \t") {
+		return "", fmt.Errorf("render pki_dir contains whitespace")
+	}
+	if kind == "mac" || lhHost != "" {
+		if err := validateYAMLSafeValue("lighthouse_host", lhHost); err != nil {
+			return "", err
+		}
+	}
+	if err := validateYAMLSafeValue("lighthouse_port", lhPort); err != nil {
+		return "", err
+	}
+	portNum, pErr := strconv.Atoi(lhPort)
+	if pErr != nil || portNum < 1 || portNum > 65535 {
+		return "", fmt.Errorf("render lighthouse_port invalid: %q", lhPort)
+	}
+	if kind == "mac" || lanIP != "" {
+		if err := validateYAMLSafeValue("lighthouse_lan_ip", lanIP); err != nil {
+			return "", err
+		}
+	}
+	for i, fp := range blocklist {
+		if err := validateYAMLSafeValue(fmt.Sprintf("blocklist[%d]", i), fp); err != nil {
+			return "", err
+		}
 	}
 	replacements := []string{
 		"@NEBULA_ETC@", pkiDir,
 		"@LIGHTHOUSE_IP@", paths.LighthouseIP,
-		"@LIGHTHOUSE_HOST@", settings["lighthouse_host"],
-		"@LIGHTHOUSE_PORT@", settings["lighthouse_port"],
+		"@LIGHTHOUSE_HOST@", lhHost,
+		"@LIGHTHOUSE_PORT@", lhPort,
 		"@LIGHTHOUSE_LAN_IP@", lanIP,
 		"@API_PORT@", strconv.Itoa(paths.APIPort()),
 		"@BLOCKLIST@", BlocklistYAML(blocklist),

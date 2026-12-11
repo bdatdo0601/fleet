@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"strings"
@@ -221,7 +222,9 @@ type Curator struct {
 	running  bool
 	onEvent  func(kind, scope, key, detail string)
 
-	trustedDevice func(device string) bool
+	trustedDevice  func(device string) bool
+	retryBaseDelay time.Duration
+	retryMaxDelay  time.Duration
 }
 
 // SetTrustedDeviceFunc registers the predicate deciding whether a device may have its memory
@@ -258,10 +261,12 @@ func (c *Curator) emitEvent(kind, scope, key, detail string) {
 // NewCurator constructs a Curator and loads configPath if it exists.
 func NewCurator(store *Store, configPath string) *Curator {
 	c := &Curator{
-		store:      store,
-		configPath: configPath,
-		httpClient: &http.Client{Timeout: 120 * time.Second},
-		notifyCh:   make(chan struct{}, 1),
+		store:          store,
+		configPath:     configPath,
+		httpClient:     &http.Client{Timeout: 120 * time.Second},
+		notifyCh:       make(chan struct{}, 1),
+		retryBaseDelay: 100 * time.Millisecond,
+		retryMaxDelay:  2 * time.Second,
 	}
 	loadJSONConfigFile(configPath, &c.cfg)
 	return c
@@ -948,7 +953,19 @@ func (c *Curator) applyUpdate(cand Item, cfg CuratorConfig, dec CuratorDecision,
 	}, nil
 }
 
+func isValidCuratorAction(action string) bool {
+	switch action {
+	case "keep", "update", "archive", "merge", "supersede", "promote_global":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Curator) applyDecision(cand Item, cfg CuratorConfig, dec CuratorDecision) (CurateActionReport, error) {
+	if !isValidCuratorAction(dec.Action) {
+		return CurateActionReport{}, fmt.Errorf("unknown curator action %q", dec.Action)
+	}
 	targetScope, targetKey, kind, tier, summary, body := normalizeDecisionFields(cand, dec)
 
 	if dec.Action == "keep" {
@@ -981,8 +998,10 @@ func (c *Curator) applyDecision(cand Item, cfg CuratorConfig, dec CuratorDecisio
 		return c.applyUpdate(cand, cfg, dec, cand.Kind, cand.Tier, "archived", cand.Summary, cand.Body)
 	case "merge", "supersede":
 		return c.applyMergeOrSupersede(cand, cfg, dec, targetKey, kind, tier, summary, body)
-	default:
+	case "update":
 		return c.applyUpdate(cand, cfg, dec, kind, tier, "active", summary, body)
+	default:
+		return CurateActionReport{}, fmt.Errorf("unknown curator action %q", dec.Action)
 	}
 }
 
@@ -1012,6 +1031,36 @@ func (c *Curator) failJob(job *CurationJob, scope, key, errMsg string) {
 	_ = c.store.FailJob(job, errMsg)
 	if job.Attempts >= maxCurateAttempts {
 		c.emitEvent("curator_failed", scope, key, errMsg)
+	}
+}
+
+func (c *Curator) waitRetryBackoff(ctx context.Context, retryIdx int) error {
+	if retryIdx < 0 {
+		return nil
+	}
+	base := 100 * time.Millisecond
+	maxD := 2 * time.Second
+	if c != nil {
+		if c.retryBaseDelay > 0 {
+			base = c.retryBaseDelay
+		}
+		if c.retryMaxDelay > 0 {
+			maxD = c.retryMaxDelay
+		}
+	}
+	backoff := min(base<<min(retryIdx, 5), maxD)
+	half := backoff / 2
+	delay := half
+	if half > 0 {
+		delay += time.Duration(rand.Int64N(int64(half) + 1))
+	}
+	t := time.NewTimer(delay)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 
@@ -1046,6 +1095,13 @@ func (c *Curator) drainQueueLocked(ctx context.Context, limit int) ([]CurateActi
 		}
 		if job == nil {
 			break
+		}
+		if job.Attempts > 1 {
+			if bErr := c.waitRetryBackoff(ctx, job.Attempts-2); bErr != nil {
+				recordFailure(job, "", fmt.Sprintf("job-%d", job.ID), bErr.Error())
+				claimErr = bErr.Error()
+				break
+			}
 		}
 		cand, err := c.store.GetByID(job.MemoryID)
 		if err != nil {

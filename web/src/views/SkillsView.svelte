@@ -73,9 +73,7 @@
   async function loadLibraryTab(signal: AbortSignal) {
     skillsLoading = !skillsLoadedOnce;
 
-    if (!skillsLoadedOnce) {
-      skillsError = "";
-    }
+    skillsError = "";
 
     try {
       const res = await api<{ skills?: SkillRecord[] }>(
@@ -98,10 +96,7 @@
         return;
       }
 
-      if (!skillsLoadedOnce) {
-        skillsError = err instanceof Error ? err.message : String(err);
-      }
-
+      skillsError = err instanceof Error ? err.message : String(err);
       skillsLoading = false;
     }
   }
@@ -308,13 +303,19 @@
       </div>
     {:else if tab === "vault" || tab === "history"}
       <SkillsHealthSection tab={tab} signal={ctx?.signal} onRefresh={doRefresh} />
-    {:else if skillsError}
+    {:else if skillsError && !skillsLoadedOnce}
       <AlertBanner variant="danger" role="alert">{skillsError}</AlertBanner>
     {:else if skillsLoading && skills.length === 0}
       <EmptyState description="Loading skills…" />
     {:else if skills.length === 0}
+      {#if skillsError}
+        <AlertBanner variant="danger" role="alert" className="mb-3">{skillsError}</AlertBanner>
+      {/if}
       <EmptyState description="No skills yet in _skills/. Create one or ask the assistant in #chat to draft a SKILL.md." />
     {:else}
+      {#if skillsError}
+        <AlertBanner variant="danger" role="alert" className="mb-3">{skillsError}</AlertBanner>
+      {/if}
       {#if skills.length > 3}
         <div class="flex flex-wrap items-center gap-2 m-0">
           <input

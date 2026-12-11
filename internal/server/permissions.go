@@ -2,9 +2,12 @@ package server
 
 import (
 	"cmp"
+	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/assistant"
@@ -14,6 +17,8 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/system"
 )
+
+var ownerPolicyMu sync.Mutex
 
 type permissionContext struct {
 	policyDir     string
@@ -66,18 +71,49 @@ func registerPermissionsRoutes(
 	mux.HandleFunc("PUT /v1/assistant/permissions/untrusted-network", route(true, handlePutUntrustedNetwork(fleet, bridge)))
 }
 
-func loadPolicyOrDefault(policyDir string) assistant.OwnerPolicy {
+func loadPolicyStrict(policyDir string) (assistant.OwnerPolicy, error) {
 	pol, err := assistant.LoadOwnerPolicy(policyDir)
 	if err != nil {
-		return assistant.DefaultOwnerPolicy()
+		if errors.Is(err, os.ErrNotExist) {
+			return assistant.DefaultOwnerPolicy(), nil
+		}
+		return assistant.OwnerPolicy{}, &core.FleetError{
+			Msg:    "failed to load owner policy: " + err.Error(),
+			Status: http.StatusInternalServerError,
+		}
 	}
-	return pol
+	return pol, nil
+}
+
+func readOwnerPolicy(policyDir string) (assistant.OwnerPolicy, error) {
+	ownerPolicyMu.Lock()
+	defer ownerPolicyMu.Unlock()
+	return loadPolicyStrict(policyDir)
+}
+
+func updateOwnerPolicy(policyDir string, fn func(*assistant.OwnerPolicy) error) (assistant.OwnerPolicy, error) {
+	ownerPolicyMu.Lock()
+	defer ownerPolicyMu.Unlock()
+	pol, err := loadPolicyStrict(policyDir)
+	if err != nil {
+		return assistant.OwnerPolicy{}, err
+	}
+	if err := fn(&pol); err != nil {
+		return assistant.OwnerPolicy{}, err
+	}
+	if err := assistant.SaveOwnerPolicy(policyDir, pol); err != nil {
+		return assistant.OwnerPolicy{}, err
+	}
+	return pol, nil
 }
 
 func handleGetPermissions(fleet *core.Fleet, bridge *AssistantBridge) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		pctx := resolvePermissionContext(fleet, bridge)
-		pol := loadPolicyOrDefault(pctx.policyDir)
+		pol, err := readOwnerPolicy(pctx.policyDir)
+		if err != nil {
+			return err
+		}
 
 		var observed []events.ObservedEventCategory
 		if fleet != nil && fleet.Events != nil {
@@ -147,9 +183,11 @@ func handlePutEventTrust(fleet *core.Fleet, bridge *AssistantBridge) func(http.R
 			return &core.FleetError{Msg: "trust must be trusted or untrusted", Status: http.StatusBadRequest}
 		}
 
-		pol := loadPolicyOrDefault(pctx.policyDir)
-		pol.EventTrust = assistant.UpsertEventTrustRule(pol.EventTrust, req, false)
-		if err := assistant.SaveOwnerPolicy(pctx.policyDir, pol); err != nil {
+		pol, err := updateOwnerPolicy(pctx.policyDir, func(pol *assistant.OwnerPolicy) error {
+			pol.EventTrust = assistant.UpsertEventTrustRule(pol.EventTrust, req, false)
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "owner_policy": pol})
@@ -177,13 +215,15 @@ func handleDeleteEventTrust(fleet *core.Fleet, bridge *AssistantBridge) func(htt
 			return &core.FleetError{Msg: "source is required", Status: http.StatusBadRequest}
 		}
 
-		pol := loadPolicyOrDefault(pctx.policyDir)
-		pol.EventTrust = assistant.UpsertEventTrustRule(pol.EventTrust, assistant.EventTrustRule{
-			Source: source,
-			Type:   cmp.Or(evType, "*"),
-			Actor:  actor,
-		}, true)
-		if err := assistant.SaveOwnerPolicy(pctx.policyDir, pol); err != nil {
+		pol, err := updateOwnerPolicy(pctx.policyDir, func(pol *assistant.OwnerPolicy) error {
+			pol.EventTrust = assistant.UpsertEventTrustRule(pol.EventTrust, assistant.EventTrustRule{
+				Source: source,
+				Type:   cmp.Or(evType, "*"),
+				Actor:  actor,
+			}, true)
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "owner_policy": pol})
@@ -197,7 +237,10 @@ func handleSuggestEventTrust(fleet *core.Fleet, bridge *AssistantBridge) func(ht
 			return &core.FleetError{Msg: "assistant daemon unavailable", Status: http.StatusServiceUnavailable}
 		}
 		pctx := resolvePermissionContext(fleet, bridge)
-		pol := loadPolicyOrDefault(pctx.policyDir)
+		pol, err := readOwnerPolicy(pctx.policyDir)
+		if err != nil {
+			return err
+		}
 		var observed []events.ObservedEventCategory
 		if fleet != nil && fleet.Events != nil {
 			var err error
@@ -238,9 +281,11 @@ func handlePostPathACL(fleet *core.Fleet, bridge *AssistantBridge) func(http.Res
 			GrantedAt: time.Now().UTC().Format(time.RFC3339),
 			GrantedBy: "web",
 		}
-		pol := loadPolicyOrDefault(pctx.policyDir)
-		pol.PathGrants = upsertPOSIXGrant(pol.PathGrants, grant)
-		if err := assistant.SaveOwnerPolicy(pctx.policyDir, pol); err != nil {
+		pol, err := updateOwnerPolicy(pctx.policyDir, func(pol *assistant.OwnerPolicy) error {
+			pol.PathGrants = upsertPOSIXGrant(pol.PathGrants, grant)
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "grant": grant, "owner_policy": pol})
@@ -276,9 +321,11 @@ func handleDeletePathACL(fleet *core.Fleet, bridge *AssistantBridge) func(http.R
 		if err := pctx.acl.RevokePathACL(r.Context(), pctx.assistantUser, resolved); err != nil {
 			return &core.FleetError{Msg: err.Error(), Status: http.StatusBadRequest}
 		}
-		pol := loadPolicyOrDefault(pctx.policyDir)
-		pol.PathGrants = deletePOSIXGrant(pol.PathGrants, resolved, rawPath)
-		if err := assistant.SaveOwnerPolicy(pctx.policyDir, pol); err != nil {
+		pol, err := updateOwnerPolicy(pctx.policyDir, func(pol *assistant.OwnerPolicy) error {
+			pol.PathGrants = deletePOSIXGrant(pol.PathGrants, resolved, rawPath)
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "owner_policy": pol})
@@ -317,9 +364,11 @@ func handlePutUntrustedNetwork(fleet *core.Fleet, bridge *AssistantBridge) func(
 		if valPtr == nil {
 			return &core.FleetError{Msg: "allow boolean is required", Status: http.StatusBadRequest}
 		}
-		pol := loadPolicyOrDefault(pctx.policyDir)
-		pol.UntrustedAllowNetwork = *valPtr
-		if err := assistant.SaveOwnerPolicy(pctx.policyDir, pol); err != nil {
+		pol, err := updateOwnerPolicy(pctx.policyDir, func(pol *assistant.OwnerPolicy) error {
+			pol.UntrustedAllowNetwork = *valPtr
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{

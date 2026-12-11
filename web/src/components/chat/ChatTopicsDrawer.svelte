@@ -30,6 +30,7 @@
     open?: boolean;
     activeTab?: ChatDrawerTab;
     width?: number;
+    drawerEl?: HTMLElement | null;
     channel?: string;
     topics?: readonly TopicRecord[];
     writableChannels?: readonly { id: string; title?: string }[];
@@ -74,6 +75,7 @@
     open = $bindable(false),
     activeTab = $bindable<ChatDrawerTab>("topics"),
     width = $bindable(DEFAULT_CHAT_DRAWER_WIDTH),
+    drawerEl = $bindable<HTMLElement | null>(null),
     channel = "general",
     topics = [],
     writableChannels = [],
@@ -144,7 +146,6 @@
     },
   });
 
-  let drawerEl = $state<HTMLElement | null>(null);
   let headerRef = $state<{ pickFocusTarget: () => HTMLElement | null } | null>(null);
 
   let schedulesDrawerRef = $state<{

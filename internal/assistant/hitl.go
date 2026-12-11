@@ -189,7 +189,7 @@ func authGrantDuration(mode string) (time.Duration, bool) {
 }
 
 // EvaluateHITL resolves the approval action for a tool invocation or pending approval challenge.
-func (e *Engine) EvaluateHITL(cfg Config, tctx *toolExecContext, riskLevel, _ string) HITLDecision {
+func (e *Engine) EvaluateHITL(cfg Config, tctx *toolExecContext, riskLevel, toolName string) HITLDecision {
 	cleanRisk := strings.ToLower(strings.TrimSpace(riskLevel))
 	dom := hitlDomainForRisk(cleanRisk)
 	if tctx != nil && tctx.Source == "approval" {
@@ -210,6 +210,14 @@ func (e *Engine) EvaluateHITL(cfg Config, tctx *toolExecContext, riskLevel, _ st
 	if dec, handled := evaluateSpecialTurnHITL(tctx, cleanRisk, dom, rule); handled {
 		return dec
 	}
+	if cleanRisk == "custom_tool_exec" {
+		if e.customToolRequiresManifestHITL(toolName, tctx) {
+			return HITLDecision{Action: hitlActionAsk, Reason: "manifest_policy", Domain: dom, Rule: rule}
+		}
+		if rule != hitlActionAsk {
+			return HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: rule}
+		}
+	}
 	return e.evaluateTrustedTurnHITL(cfg, tctx, chID, topicID, cleanRisk, dom, rule)
 }
 
@@ -220,6 +228,9 @@ func evaluateSpecialTurnHITL(tctx *toolExecContext, cleanRisk, dom, rule string)
 		}
 		return HITLDecision{Action: hitlActionAsk, Reason: "once_only_mandatory", Domain: dom, Rule: rule}, true
 	}
+	if isUntrustedEventTurn(tctx) {
+		return HITLDecision{Action: hitlActionAsk, Reason: "untrusted_turn", Domain: dom, Rule: rule}, true
+	}
 	// Inside the assistant's own OS user space, code_exec is allowed unless explicitly overridden to ask/deny.
 	if cleanRisk == "sandbox_exec" {
 		if rule == hitlActionAsk {
@@ -227,13 +238,29 @@ func evaluateSpecialTurnHITL(tctx *toolExecContext, cleanRisk, dom, rule string)
 		}
 		return HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: rule}, true
 	}
-	if cleanRisk == "custom_tool_exec" && !isUntrustedEventTurn(tctx) && rule != hitlActionAsk {
-		return HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: rule}, true
-	}
-	if isUntrustedEventTurn(tctx) {
-		return HITLDecision{Action: hitlActionAsk, Reason: "untrusted_turn", Domain: dom, Rule: rule}, true
-	}
 	return HITLDecision{}, false
+}
+
+func (e *Engine) customToolRequiresManifestHITL(toolName string, tctx *toolExecContext) bool {
+	if e == nil {
+		return false
+	}
+	cleanName := strings.TrimPrefix(strings.TrimSpace(toolName), "custom__")
+	if cleanName == "" || cleanName == strings.TrimSpace(toolName) {
+		return false
+	}
+	isDirectChat := tctx != nil && isDirectChatSource(tctx.Source)
+	if v, err := e.vault(); err == nil {
+		if b, bErr := v.LoadCustomToolBundle(cleanName); bErr == nil {
+			return b.Manifest.RequireApproval || b.Manifest.Internet || (!isDirectChat && !b.Manifest.AllowBackground)
+		}
+	}
+	if e.store != nil {
+		if trust, ok, err := e.store.GetCustomToolTrust(cleanName); err == nil && ok {
+			return trust.RequireApproval || trust.Internet || (!isDirectChat && !trust.AllowBackground)
+		}
+	}
+	return true
 }
 
 func (e *Engine) evaluateTrustedTurnHITL(cfg Config, tctx *toolExecContext, chID, topicID, cleanRisk, dom, rule string) HITLDecision {

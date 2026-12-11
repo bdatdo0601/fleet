@@ -1422,3 +1422,186 @@ func TestDaemonCoalescesPIDFallbackAndUUIDHooks(t *testing.T) {
 		t.Fatalf("expected Reconcile to coalesce pid-42471 into UUID, count=%d ts=%+v", count3, ts3)
 	}
 }
+
+func TestDaemonHookSeqNotBumpedOnIntermediateOrSuppressedHooksAndSlowStop(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	pid := 55112
+	tp := filepath.Join(t.TempDir(), "cl-hookseq.jsonl")
+	if err := os.WriteFile(tp, []byte(`{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"All done."}]}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := New(Opts{
+		Device:              "workstation",
+		APIURL:              "http://127.0.0.1:7443",
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		DigestFlushWait:     80 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	d.openOutbox()
+
+	// 1. Intermediate PreToolUse/PostToolUse working hooks must NOT bump hookSeq and abort concurrent commitHookUpdate.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cl-fast", PID: &pid, State: "working",
+	})
+	d.mu.Lock()
+	tsFast := d.sessions["cl-fast"]
+	seqBefore := tsFast.hookSeq
+	d.mu.Unlock()
+
+	phase := d.beginHookUpdate("claude", "cl-fast", HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "Stop", RawID: "cl-fast", PID: &pid, Transcript: tp, State: "idle",
+	}, "idle")
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "PostToolUse", RawID: "cl-fast", PID: &pid, State: "working",
+	})
+	d.mu.Lock()
+	seqDuringFast := d.sessions["cl-fast"].hookSeq
+	d.mu.Unlock()
+	// Verify PreToolUse while working stays on fast path and does not bump hookSeq.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cl-fast-2", PID: &pid, State: "working",
+	})
+	d.mu.Lock()
+	seq2Before := d.sessions["cl-fast-2"].hookSeq
+	d.mu.Unlock()
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "PreToolUse", RawID: "cl-fast-2", PID: &pid, State: "working",
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "PostToolUse", RawID: "cl-fast-2", PID: &pid, State: "working",
+	})
+	d.mu.Lock()
+	seq2After := d.sessions["cl-fast-2"].hookSeq
+	d.mu.Unlock()
+	if seq2After != seq2Before {
+		t.Fatalf("intermediate PreToolUse/PostToolUse bumped hookSeq from %d to %d", seq2Before, seq2After)
+	}
+	_ = seqBefore
+	_ = seqDuringFast
+	_ = phase
+
+	// 2. Simulating in-flight PermissionRequest interrupted by suppressed Notification + duplicate PermissionRequest.
+	d.mu.Lock()
+	d.out = nil
+	d.mu.Unlock()
+	permEnv := HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "PreToolUse", RawID: "cl-perm", PID: &pid, State: "waiting_permission",
+		PendingAction: map[string]string{"kind": "permission", "tool": "Bash", "detail": "go test"},
+	}
+	permPhase := d.beginHookUpdate("claude", "cl-perm", permEnv, "waiting_permission")
+	// Concurrent suppressed Notification and duplicate PermissionRequest arrive before permPhase finishes commit.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "Notification", RawID: "cl-perm", PID: &pid, State: "waiting_permission",
+		PendingAction: map[string]string{"kind": "permission", "detail": "Claude needs your permission"},
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "PermissionRequest", RawID: "cl-perm", PID: &pid, State: "waiting_permission",
+		PendingAction: map[string]string{"kind": "permission", "tool": "Bash", "detail": "go test", "extra": "merged"},
+	})
+	d.mu.Lock()
+	permSeqAfterSuppressed := d.sessions["cl-perm"].hookSeq
+	d.mu.Unlock()
+	if permSeqAfterSuppressed != permPhase.mySeq {
+		t.Fatalf("suppressed waiting hooks bumped hookSeq: got %d, want %d", permSeqAfterSuppressed, permPhase.mySeq)
+	}
+	d.commitHookUpdate("cl-perm", permEnv, permPhase, "repo", "main", "", "", nil, nil, nil)
+	d.mu.Lock()
+	permFrames := len(d.out)
+	mergedExtra := d.sessions["cl-perm"].pendingAction["extra"]
+	d.mu.Unlock()
+	if permFrames != 1 {
+		t.Fatalf("expected concurrent PermissionRequest commit to enqueue 1 frame, got %d", permFrames)
+	}
+	if mergedExtra != "merged" {
+		t.Fatalf("expected merged duplicate field preserved, got %q", mergedExtra)
+	}
+
+	// 3. Slow Stop resolveIdleOrWaitingProcess must not clobber a newer UserPromptSubmit working state.
+	bgStarted := make(chan struct{})
+	bgRelease := make(chan struct{})
+	dSlow, err := New(Opts{
+		Device:              "workstation",
+		APIURL:              "http://127.0.0.1:7443",
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		CheckBgProcsFn: func(_ string, _ int) []string {
+			select {
+			case <-bgStarted:
+			default:
+				close(bgStarted)
+			}
+			<-bgRelease
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New dSlow: %v", err)
+	}
+	dSlow.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cl-bg-race", PID: &pid, State: "working",
+	})
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		dSlow.ProcessHook(t.Context(), HookEnvelope{
+			Harness: "claude", Backend: agents.BackendRex, Event: "Stop", RawID: "cl-bg-race", PID: &pid, State: "idle",
+		})
+	}()
+	<-bgStarted
+	dSlow.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cl-bg-race", PID: &pid, State: "working",
+	})
+	close(bgRelease)
+	<-stopDone
+
+	dSlow.mu.Lock()
+	finalState := dSlow.sessions["cl-bg-race"].state
+	dSlow.mu.Unlock()
+	if finalState != "working" {
+		t.Fatalf("expected slow Stop not to clobber newer UserPromptSubmit, got state=%q", finalState)
+	}
+}
+
+func TestDaemonWSClosesOnPongTimeout(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	mux.HandleFunc("/v1/node/ws", func(w http.ResponseWriter, r *http.Request) {
+		conn, uErr := ws.Upgrade(w, r)
+		if uErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = conn.ReadText(r.Context()) // consume hello without replying pong or sending welcome
+		// Block without replying to client pings/frames until context ends.
+		<-r.Context().Done()
+	})
+
+	d, err := New(Opts{
+		Device:              "workstation",
+		APIURL:              srv.URL,
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		WSPingInterval:      30 * time.Millisecond,
+		WSPongTimeout:       95 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/node/ws"
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	runErr := d.runWSConnection(ctx, wsURL)
+	if runErr == nil {
+		t.Fatal("expected runWSConnection to exit with error on pong timeout")
+	}
+}

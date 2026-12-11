@@ -10,10 +10,16 @@ if [[ ! "$user" =~ ^[a-zA-Z0-9._-]+$ ]]; then
   exit 1
 fi
 mesh="10.213.0.0/16"
-conf=/etc/ssh/sshd_config.d/200-fleet.conf
+conf=/etc/ssh/sshd_config.d/00-fleet.conf
 
 tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT
+backup="$(mktemp)"
+had_prev=0
+trap 'rm -f "$tmp" "$backup"' EXIT
+if sudo test -f "$conf"; then
+  sudo cp "$conf" "$backup"
+  had_prev=1
+fi
 cat >"$tmp" <<EOF
 # Managed by fleet/bin/ssh-harden. Key-only SSH, reachable only over the Nebula mesh.
 PasswordAuthentication no
@@ -24,8 +30,13 @@ AllowUsers ${user}@${mesh}
 EOF
 sudo install -m 644 "$tmp" "$conf"
 if ! sudo /usr/sbin/sshd -t; then
-  sudo rm -f "$conf"
-  echo "error: sshd rejected the config; removed $conf" >&2
+  if [ "$had_prev" -eq 1 ]; then
+    sudo install -m 644 "$backup" "$conf"
+    echo "error: sshd rejected the config; restored previous $conf" >&2
+  else
+    sudo rm -f "$conf"
+    echo "error: sshd rejected the config; removed $conf" >&2
+  fi
   exit 1
 fi
 echo "==> installed $conf (AllowUsers ${user}@${mesh})"

@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Fleet Always-On Assistant Event Inbox (HTTP API v2 -> SQS)
+Description: Fleet Always-On Assistant Event Inbox (HTTP API v2 -> Lambda -> SQS)
 
 Parameters:
   DomainName:
@@ -14,6 +14,8 @@ Parameters:
     Type: String
     NoEcho: true
     MinLength: 16
+    AllowedPattern: "^[A-Za-z0-9._~-]+$"
+    ConstraintDescription: Must contain at least 16 URL-safe token characters.
     Description: Secret path token embedded in /in/<token>/<source> to reject random internet traffic.
   QueueName:
     Type: String
@@ -57,7 +59,7 @@ Resources:
         - DomainName: !Ref DomainName
           HostedZoneId: !Ref HostedZoneId
 
-  ApiGatewaySQSRole:
+  InboxIngestRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
@@ -65,7 +67,7 @@ Resources:
         Statement:
           - Effect: Allow
             Principal:
-              Service: apigateway.amazonaws.com
+              Service: lambda.amazonaws.com
             Action: sts:AssumeRole
       Policies:
         - PolicyName: AllowSendInboxSQS
@@ -76,6 +78,84 @@ Resources:
                 Action:
                   - sqs:SendMessage
                 Resource: !GetAtt InboxQueue.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-*:*"
+
+  InboxIngestFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt InboxIngestRole.Arn
+      Timeout: 10
+      MemorySize: 128
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref InboxQueue
+          INGEST_TOKEN: !Ref IngestToken
+      Code:
+        ZipFile: |
+          import base64
+          import hmac
+          import os
+          import boto3
+
+          sqs = boto3.client("sqs")
+          QUEUE_URL = os.environ["QUEUE_URL"]
+          INGEST_TOKEN = os.environ["INGEST_TOKEN"]
+          ALLOWED_HEADERS = {
+              "github": ("x-github-event", "x-github-delivery", "x-hub-signature-256"),
+              "slack": ("x-slack-signature", "x-slack-request-timestamp", "x-slack-retry-num"),
+              "generic": ("x-fleet-source", "x-fleet-event", "x-fleet-delivery", "x-fleet-signature"),
+          }
+
+          def _clean_attr(val):
+              filtered = []
+              for ch in str(val):
+                  cp = ord(ch)
+                  if ch == "\t" or 0x20 <= cp <= 0x7E or (cp >= 0xA0 and not 0xD800 <= cp <= 0xDFFF):
+                      filtered.append(ch)
+              return "".join(filtered)[:2048].strip()
+
+          def _resp(status, body):
+              return {"statusCode": status, "headers": {"content-type": "application/json"}, "body": body}
+
+          def handler(event, _ctx):
+              params = event.get("pathParameters") or {}
+              token = str(params.get("token") or "")
+              if not INGEST_TOKEN or not hmac.compare_digest(token, INGEST_TOKEN):
+                  return _resp(403, '{"error":"forbidden"}')
+
+              route_key = (event.get("routeKey") or event.get("rawPath") or "").rstrip("/")
+              source = route_key.rsplit("/", 1)[-1].lower()
+              allowed = ALLOWED_HEADERS.get(source)
+              if allowed is None:
+                  return _resp(404, '{"error":"not found"}')
+
+              raw_body = event.get("body") or ""
+              if event.get("isBase64Encoded"):
+                  try:
+                      raw_body = base64.b64decode(raw_body).decode("utf-8")
+                  except (ValueError, UnicodeDecodeError):
+                      return _resp(400, '{"error":"invalid body encoding"}')
+              if not raw_body:
+                  return _resp(400, '{"error":"empty body"}')
+              if len(raw_body.encode("utf-8")) > 240000:
+                  return _resp(413, '{"error":"payload too large"}')
+
+              headers = {str(k).lower(): v for k, v in (event.get("headers") or {}).items() if v is not None}
+              attrs = {"source": {"DataType": "String", "StringValue": source}}
+              for name in allowed:
+                  val = _clean_attr(headers.get(name, ""))
+                  if val:
+                      attrs[name] = {"DataType": "String", "StringValue": "v:" + val}
+
+              sqs.send_message(QueueUrl=QUEUE_URL, MessageBody=raw_body, MessageAttributes=attrs)
+              return _resp(200, '{"ok":true}')
 
   InboxHttpApi:
     Type: AWS::ApiGatewayV2::Api
@@ -94,123 +174,42 @@ Resources:
         ThrottlingBurstLimit: !Ref ThrottleBurstLimit
         ThrottlingRateLimit: !Ref ThrottleRateLimit
 
-  GitHubIntegration:
+  InboxIngestIntegration:
     Type: AWS::ApiGatewayV2::Integration
     Properties:
       ApiId: !Ref InboxHttpApi
       IntegrationType: AWS_PROXY
-      IntegrationSubtype: SQS-SendMessage
-      CredentialsArn: !GetAtt ApiGatewaySQSRole.Arn
-      PayloadFormatVersion: "1.0"
-      RequestParameters:
-        QueueUrl: !Ref InboxQueue
-        MessageBody: "$request.body"
-        MessageAttributes: >-
-          {
-            "source": {
-              "DataType": "String",
-              "StringValue": "github"
-            },
-            "x-github-event": {
-              "DataType": "String",
-              "StringValue": "v:${request.header.x-github-event}"
-            },
-            "x-github-delivery": {
-              "DataType": "String",
-              "StringValue": "v:${request.header.x-github-delivery}"
-            },
-            "x-hub-signature-256": {
-              "DataType": "String",
-              "StringValue": "v:${request.header.x-hub-signature-256}"
-            }
-          }
+      IntegrationUri: !GetAtt InboxIngestFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  InboxIngestPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref InboxIngestFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${InboxHttpApi}/*/*/in/*"
 
   GitHubRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties:
       ApiId: !Ref InboxHttpApi
-      RouteKey: !Sub "POST /in/${IngestToken}/github"
-      Target: !Sub "integrations/${GitHubIntegration}"
-
-  SlackIntegration:
-    Type: AWS::ApiGatewayV2::Integration
-    Properties:
-      ApiId: !Ref InboxHttpApi
-      IntegrationType: AWS_PROXY
-      IntegrationSubtype: SQS-SendMessage
-      CredentialsArn: !GetAtt ApiGatewaySQSRole.Arn
-      PayloadFormatVersion: "1.0"
-      RequestParameters:
-        QueueUrl: !Ref InboxQueue
-        MessageBody: "$request.body"
-        MessageAttributes: >-
-          {
-            "source": {
-              "DataType": "String",
-              "StringValue": "slack"
-            },
-            "x-slack-signature": {
-              "DataType": "String",
-              "StringValue": "v:${request.header.x-slack-signature}"
-            },
-            "x-slack-request-timestamp": {
-              "DataType": "String",
-              "StringValue": "v:${request.header.x-slack-request-timestamp}"
-            },
-            "x-slack-retry-num": {
-              "DataType": "String",
-              "StringValue": "v:${request.header.x-slack-retry-num}"
-            }
-          }
+      RouteKey: "POST /in/{token}/github"
+      Target: !Sub "integrations/${InboxIngestIntegration}"
 
   SlackRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties:
       ApiId: !Ref InboxHttpApi
-      RouteKey: !Sub "POST /in/${IngestToken}/slack"
-      Target: !Sub "integrations/${SlackIntegration}"
-
-  GenericIntegration:
-    Type: AWS::ApiGatewayV2::Integration
-    Properties:
-      ApiId: !Ref InboxHttpApi
-      IntegrationType: AWS_PROXY
-      IntegrationSubtype: SQS-SendMessage
-      CredentialsArn: !GetAtt ApiGatewaySQSRole.Arn
-      PayloadFormatVersion: "1.0"
-      RequestParameters:
-        QueueUrl: !Ref InboxQueue
-        MessageBody: "$request.body"
-        MessageAttributes: >-
-          {
-            "source": {
-              "DataType": "String",
-              "StringValue": "generic"
-            },
-            "x-fleet-source": {
-              "DataType": "String",
-              "StringValue": "v:${request.header.x-fleet-source}"
-            },
-            "x-fleet-event": {
-              "DataType": "String",
-              "StringValue": "v:${request.header.x-fleet-event}"
-            },
-            "x-fleet-delivery": {
-              "DataType": "String",
-              "StringValue": "v:${request.header.x-fleet-delivery}"
-            },
-            "x-fleet-signature": {
-              "DataType": "String",
-              "StringValue": "v:${request.header.x-fleet-signature}"
-            }
-          }
+      RouteKey: "POST /in/{token}/slack"
+      Target: !Sub "integrations/${InboxIngestIntegration}"
 
   GenericRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties:
       ApiId: !Ref InboxHttpApi
-      RouteKey: !Sub "POST /in/${IngestToken}/generic"
-      Target: !Sub "integrations/${GenericIntegration}"
+      RouteKey: "POST /in/{token}/generic"
+      Target: !Sub "integrations/${InboxIngestIntegration}"
 
   InboxDomainName:
     Type: AWS::ApiGatewayV2::DomainName

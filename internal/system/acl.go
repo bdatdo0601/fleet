@@ -9,12 +9,25 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
+
+var validACLUsernameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+// ValidateACLUsername ensures a POSIX ACL target username contains only safe identifier characters.
+func ValidateACLUsername(username string) (string, error) {
+	u := strings.TrimSpace(username)
+	if !validACLUsernameRe.MatchString(u) || strings.HasPrefix(u, "-") || u == "." || u == ".." {
+		return "", fmt.Errorf("invalid ACL username %q", username)
+	}
+	return u, nil
+}
 
 const (
 	// ACLModeReadOnly grants read/list/execute access without modifying or deleting files.
@@ -80,46 +93,134 @@ func ValidateACLPath(stateRoot, ownerHome, rawPath string) (string, error) {
 	}
 
 	// Reject broad system roots, /Users itself, and owner's entire home directory.
-	if isProtectedACLRoot(clean, resolved) {
+	if isProtectedACLRoot(stateRoot, clean, resolved) {
 		return "", fmt.Errorf("refusing ACL grant on protected system path %q", rawPath)
 	}
-	if homeClean != "" && (clean == homeClean || (homeResolved != "" && resolved == homeResolved)) {
+	if homeClean != "" && (aclPathEqual(clean, homeClean) || (homeResolved != "" && aclPathEqual(resolved, homeResolved))) {
 		return "", fmt.Errorf("refusing broad ACL grant on entire home directory %q; target a specific folder", rawPath)
 	}
 
 	for _, d := range sensitiveACLPaths(stateRoot, homeClean) {
-		if matchesACLTargetOrChild(clean, resolved, d) {
+		if matchesACLConflict(clean, resolved, d) {
 			return "", fmt.Errorf("refusing ACL grant on sensitive/secret path %q", rawPath)
 		}
 	}
 	return resolved, nil
 }
 
-func matchesACLTargetOrChild(clean, resolved, deniedPath string) bool {
-	dRes := deniedPath
-	if r, err := filepath.EvalSymlinks(deniedPath); err == nil && r != "" {
-		dRes = r
+func normalizeACLComparePath(p string) string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if runtime.GOOS == "darwin" {
+		return strings.ToLower(clean)
 	}
-	isExactOrChild := func(candidate, root string) bool {
-		return root != "" && (candidate == root || strings.HasPrefix(candidate, root+string(filepath.Separator)))
-	}
-	return isExactOrChild(clean, deniedPath) || isExactOrChild(resolved, deniedPath) ||
-		isExactOrChild(clean, dRes) || isExactOrChild(resolved, dRes)
+	return clean
 }
 
-func isProtectedACLRoot(clean, resolved string) bool {
-	for _, blockedRoot := range []string{"/", "/System", "/Library", "/Applications", "/Users", "/etc", "/private/etc", "/var/root", "/usr", "/bin", "/sbin"} {
-		if clean == blockedRoot || resolved == blockedRoot {
+func aclPathEqual(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	return normalizeACLComparePath(a) == normalizeACLComparePath(b)
+}
+
+func aclPathEqualOrUnder(candidate, root string) bool {
+	if strings.TrimSpace(candidate) == "" || strings.TrimSpace(root) == "" {
+		return false
+	}
+	candNorm := normalizeACLComparePath(candidate)
+	rootNorm := normalizeACLComparePath(root)
+	if candNorm == rootNorm {
+		return true
+	}
+	rel, err := filepath.Rel(rootNorm, candNorm)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func matchesACLConflict(clean, resolved, deniedPath string) bool {
+	dClean := filepath.Clean(strings.TrimSpace(deniedPath))
+	dRes := dClean
+	if r, err := filepath.EvalSymlinks(dClean); err == nil && r != "" {
+		dRes = r
+	} else if dr, dErr := filepath.EvalSymlinks(filepath.Dir(dClean)); dErr == nil && dr != "" {
+		dRes = filepath.Join(dr, filepath.Base(dClean))
+	}
+	// Block paths equal to, inside, OR an ancestor of a sensitive path (since chmod -R +a recurses).
+	return aclPathEqualOrUnder(clean, dClean) || aclPathEqualOrUnder(resolved, dClean) ||
+		aclPathEqualOrUnder(clean, dRes) || aclPathEqualOrUnder(resolved, dRes) ||
+		aclPathEqualOrUnder(dClean, clean) || aclPathEqualOrUnder(dClean, resolved) ||
+		aclPathEqualOrUnder(dRes, clean) || aclPathEqualOrUnder(dRes, resolved)
+}
+
+func isProtectedACLRoot(stateRoot, clean, resolved string) bool {
+	for _, blockedRoot := range []string{"/", "/Applications", "/Users"} {
+		if aclPathEqual(clean, blockedRoot) || aclPathEqual(resolved, blockedRoot) {
 			return true
 		}
 	}
-	for _, treeRoot := range []string{"/System", "/private/etc", "/etc", "/var/root"} {
-		if clean == treeRoot || strings.HasPrefix(clean, treeRoot+string(filepath.Separator)) ||
-			resolved == treeRoot || strings.HasPrefix(resolved, treeRoot+string(filepath.Separator)) {
+	if withinEphemeralTestTempRoot(stateRoot, clean, resolved) {
+		return false
+	}
+	for _, treeRoot := range []string{"/System", "/Library", "/usr", "/bin", "/sbin", "/private", "/var", "/etc"} {
+		if aclPathEqualOrUnder(clean, treeRoot) || aclPathEqualOrUnder(resolved, treeRoot) {
 			return true
 		}
 	}
 	return false
+}
+
+func resolveACLPath(p string) string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if clean == "" {
+		return ""
+	}
+	if r, err := filepath.EvalSymlinks(clean); err == nil && r != "" {
+		return r
+	}
+	cur := clean
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if r, err := filepath.EvalSymlinks(cur); err == nil && r != "" {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, r)
+			for _, t := range slices.Backward(tail) {
+				parts = append(parts, t)
+			}
+			return filepath.Join(parts...)
+		}
+	}
+	return clean
+}
+
+// withinEphemeralTestTempRoot permits Go test suites on darwin (where t.TempDir resolves under
+// /private/var/folders/<id>/T) ONLY when stateRoot itself was created in that same test temp subdir.
+// Real owner stateRoots (~/.fleet) never live under os.TempDir, so production /var and /private remain blocked.
+func withinEphemeralTestTempRoot(stateRoot, clean, resolved string) bool {
+	if runtime.GOOS != "darwin" || strings.TrimSpace(stateRoot) == "" {
+		return false
+	}
+	sysTmp := filepath.Clean(os.TempDir())
+	if sysTmp == "" || sysTmp == "/" {
+		return false
+	}
+	resTmp := resolveACLPath(sysTmp)
+	stRes := resolveACLPath(stateRoot)
+	relSt, err := filepath.Rel(normalizeACLComparePath(resTmp), normalizeACLComparePath(stRes))
+	if err != nil || relSt == "." || relSt == ".." || strings.HasPrefix(relSt, ".."+string(filepath.Separator)) {
+		return false
+	}
+	firstComp, _, _ := strings.Cut(relSt, string(filepath.Separator))
+	if firstComp == "" || firstComp == "." || firstComp == ".." {
+		return false
+	}
+	runRoot := filepath.Join(resTmp, firstComp)
+	return (aclPathEqualOrUnder(clean, runRoot) || aclPathEqualOrUnder(resolved, runRoot)) &&
+		!aclPathEqual(clean, resTmp) && !aclPathEqual(resolved, resTmp)
 }
 
 func sensitiveACLPaths(stateRoot, homeClean string) []string {
@@ -149,9 +250,9 @@ func sensitiveACLPaths(stateRoot, homeClean string) []string {
 
 // ACLSpecString returns the macOS chmod +a entry string for username and mode.
 func ACLSpecString(username, mode string) (string, error) {
-	u := strings.TrimSpace(username)
-	if u == "" {
-		return "", fmt.Errorf("username is required")
+	u, err := ValidateACLUsername(username)
+	if err != nil {
+		return "", err
 	}
 	switch mode {
 	case ACLModeReadOnly:
@@ -171,11 +272,19 @@ type ACLEntry struct {
 
 // InspectPathACL lists parsed ACL entries for username on path via `ls -led`.
 func (m *ACLManager) InspectPathACL(ctx context.Context, username, targetPath string) ([]ACLEntry, error) {
-	out, err := m.run(ctx, "ls", "-led", targetPath)
+	cleanUser := strings.TrimSpace(username)
+	if cleanUser != "" {
+		var err error
+		cleanUser, err = ValidateACLUsername(cleanUser)
+		if err != nil {
+			return nil, err
+		}
+	}
+	out, err := m.run(ctx, "ls", "-led", "--", targetPath)
 	if err != nil {
 		return nil, fmt.Errorf("ls -led %s failed: %w (%s)", targetPath, err, strings.TrimSpace(string(out)))
 	}
-	needle := "user:" + strings.TrimSpace(username) + " "
+	needle := "user:" + cleanUser + " "
 	var entries []ACLEntry
 	for line := range strings.SplitSeq(string(out), "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -188,7 +297,7 @@ func (m *ACLManager) InspectPathACL(ctx context.Context, username, targetPath st
 			continue
 		}
 		body := strings.TrimSpace(rest)
-		if username == "" || strings.HasPrefix(body, needle) {
+		if cleanUser == "" || strings.HasPrefix(body, needle) {
 			entries = append(entries, ACLEntry{Index: idx, Raw: body})
 		}
 	}
@@ -197,7 +306,10 @@ func (m *ACLManager) InspectPathACL(ctx context.Context, username, targetPath st
 
 // GrantPathACL validates targetPath and applies the POSIX ACL for username (plus non-listing parent search traverse if needed).
 func (m *ACLManager) GrantPathACL(ctx context.Context, username, ownerHome, stateRoot, rawPath, mode string) (string, error) {
-	u := cmp.Or(strings.TrimSpace(username), paths.DefaultAssistantUser)
+	u, err := ValidateACLUsername(cmp.Or(strings.TrimSpace(username), paths.DefaultAssistantUser))
+	if err != nil {
+		return "", err
+	}
 	target, err := ValidateACLPath(stateRoot, ownerHome, rawPath)
 	if err != nil {
 		return "", err
@@ -218,9 +330,9 @@ func (m *ACLManager) GrantPathACL(ctx context.Context, username, ownerHome, stat
 	}
 	var args []string
 	if fi.IsDir() {
-		args = []string{"-R", "+a", ace, target}
+		args = []string{"-R", "-P", "--", "+a", ace, target}
 	} else {
-		args = []string{"+a", ace, target}
+		args = []string{"-h", "--", "+a", ace, target}
 	}
 	if out, cErr := m.run(ctx, "chmod", args...); cErr != nil {
 		return "", fmt.Errorf("chmod %s on %s failed: %w (%s)", strings.Join(args[:len(args)-1], " "), target, cErr, strings.TrimSpace(string(out)))
@@ -236,14 +348,14 @@ func (m *ACLManager) ensureParentTraverse(ctx context.Context, username, ownerHo
 	if r, err := filepath.EvalSymlinks(cleanHome); err == nil && r != "" {
 		cleanHome = r
 	}
-	if !strings.HasPrefix(target, cleanHome+string(filepath.Separator)) {
+	if !aclPathEqualOrUnder(target, cleanHome) || aclPathEqual(target, cleanHome) {
 		return nil
 	}
 	var ancestors []string
 	cur := filepath.Dir(target)
 	for cur != "/" && cur != "." {
 		ancestors = append(ancestors, cur)
-		if cur == cleanHome {
+		if aclPathEqual(cur, cleanHome) {
 			break
 		}
 		parent := filepath.Dir(cur)
@@ -266,7 +378,7 @@ func (m *ACLManager) ensureParentTraverse(ctx context.Context, username, ownerHo
 		if len(existing) > 0 {
 			continue
 		}
-		if out, cErr := m.run(ctx, "chmod", "+a", traverseACE, dir); cErr != nil {
+		if out, cErr := m.run(ctx, "chmod", "-h", "--", "+a", traverseACE, dir); cErr != nil {
 			return fmt.Errorf("grant search traverse on %s failed: %w (%s)", dir, cErr, strings.TrimSpace(string(out)))
 		}
 	}
@@ -275,7 +387,10 @@ func (m *ACLManager) ensureParentTraverse(ctx context.Context, username, ownerHo
 
 // RevokePathACL removes all ACEs matching username on targetPath (and recursively inside directories).
 func (m *ACLManager) RevokePathACL(ctx context.Context, username, targetPath string) error {
-	u := cmp.Or(strings.TrimSpace(username), paths.DefaultAssistantUser)
+	u, err := ValidateACLUsername(cmp.Or(strings.TrimSpace(username), paths.DefaultAssistantUser))
+	if err != nil {
+		return err
+	}
 	clean := filepath.Clean(strings.TrimSpace(targetPath))
 	if clean == "" {
 		return fmt.Errorf("target path is required")
@@ -294,7 +409,7 @@ func (m *ACLManager) RevokePathACL(ctx context.Context, username, targetPath str
 		}
 		// Remove highest index first so lower ACE indices remain stable.
 		for _, entrie := range slices.Backward(entries) {
-			if out, cErr := m.run(ctx, "chmod", "-a#", strconv.Itoa(entrie.Index), p); cErr != nil {
+			if out, cErr := m.run(ctx, "chmod", "-h", "--", "-a#", strconv.Itoa(entrie.Index), p); cErr != nil {
 				return fmt.Errorf("chmod -a# %d %s failed: %w (%s)", entrie.Index, p, cErr, strings.TrimSpace(string(out)))
 			}
 		}

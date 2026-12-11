@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { appStore, NAV_ITEMS } from "../lib/stores/app.svelte";
+  import { focusElementAfterTick, trapFocusInContainer } from "../lib/stores/appTypes";
   import SvgIcon from "./SvgIcon.svelte";
 
   interface Props {
@@ -8,7 +9,10 @@
   }
 
   let { badgeFor }: Props = $props();
+  let drawerEl = $state<HTMLDivElement | null>(null);
   let closeBtnEl = $state<HTMLButtonElement | null>(null);
+  let wasOpen = false;
+  let returnFocusEl: HTMLElement | null = null;
 
   const visibleItems = $derived(NAV_ITEMS.filter((item) => !item.adminOnly || appStore.isAdmin));
 
@@ -23,8 +27,34 @@
   const alertsLabel = $derived(appStore.alertsActive ? "Alerts: On" : "Alerts: Off");
 
   $effect(() => {
-    if (appStore.drawerOpen) {
-      void tick().then(() => closeBtnEl?.focus());
+    const isOpen = appStore.drawerOpen;
+
+    if (isOpen && !wasOpen) {
+      wasOpen = true;
+      returnFocusEl =
+        typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      void tick().then(() => {
+        if (appStore.drawerOpen) {
+          closeBtnEl?.focus();
+        }
+      });
+    } else if (!isOpen && wasOpen) {
+      wasOpen = false;
+      const target = returnFocusEl;
+      returnFocusEl = null;
+
+      if (
+        !appStore.modalOpen &&
+        typeof document !== "undefined" &&
+        (document.activeElement === document.body ||
+          (drawerEl &&
+            document.activeElement instanceof Node &&
+            drawerEl.contains(document.activeElement)))
+      ) {
+        focusElementAfterTick(target);
+      }
     }
   });
 </script>
@@ -44,13 +74,27 @@
     }
   }}
   onkeydown={(ev) => {
+    if (!appStore.drawerOpen) {
+      return;
+    }
+
     if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
       appStore.drawerOpen = false;
+
+      return;
+    }
+
+    if (ev.key === "Tab" && trapFocusInContainer(drawerEl, ev)) {
+      ev.stopPropagation();
     }
   }}
 >
   <div
+    bind:this={drawerEl}
     id="nav-drawer"
+    tabindex="-1"
     class="flex h-full w-[min(300px,84vw)] flex-col gap-3 overflow-y-auto border-r border-border bg-surface px-3 pt-[max(12px,env(safe-area-inset-top))] pb-[max(14px,env(safe-area-inset-bottom))] shadow-overlay"
   >
     <div class="flex items-center justify-between border-b border-border pb-2">

@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/paths"
@@ -32,6 +33,7 @@ import (
 
 const (
 	mcpMaxHTTPResponseBytes    = 4 * 1024 * 1024
+	mcpMaxStdioLineBytes       = 4 * 1024 * 1024
 	mcpAppMaxHTMLBytes         = 512 * 1024
 	mcpProtocolVersion         = "2026-07-28"
 	mcpLegacyProtocolVersion   = "2024-11-05"
@@ -1049,6 +1051,9 @@ func (c *mcpClientConn) terminateStdioHandlesLocked() {
 		c.stdin = nil
 	}
 	if c.cmd != nil && c.cmd.Process != nil {
+		if pid := c.cmd.Process.Pid; pid > 0 {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
 		_ = c.cmd.Process.Kill()
 	}
 	if c.stdout != nil {
@@ -1168,6 +1173,31 @@ func setEnvVar(env []string, key, value string) []string {
 	return append(env, prefix+value)
 }
 
+func mcpAllowedParentEnvKey(key string) bool {
+	switch key {
+	case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "LANG",
+		"TMPDIR", "TEMP", "TMP", "PWD", "SHLVL",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy":
+		return true
+	}
+	return strings.HasPrefix(key, "LC_") ||
+		strings.HasPrefix(key, "XDG_") ||
+		strings.HasPrefix(key, "GO_WANT_") ||
+		strings.HasPrefix(key, "TEST_MCP_")
+}
+
+func filteredMCPParentEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && mcpAllowedParentEnvKey(k) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
 func (c *mcpClientConn) startStdioLocked(ctx context.Context, opReader OPReaderFunc) error {
 	if strings.TrimSpace(c.cfg.Command) == "" {
 		return errors.New("MCP command is empty")
@@ -1179,7 +1209,8 @@ func (c *mcpClientConn) startStdioLocked(ctx context.Context, opReader OPReaderF
 	}
 	resolvedCmd := resolveMCPCommand(c.cfg.Command, effectivePath)
 	cmd := exec.Command(resolvedCmd, c.cfg.Args...)
-	env := setEnvVar(os.Environ(), "PATH", effectivePath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	env := setEnvVar(filteredMCPParentEnv(), "PATH", effectivePath)
 	for k, v := range c.cfg.Env {
 		if k == "PATH" {
 			continue
@@ -1645,6 +1676,25 @@ type stdioReadResult struct {
 	err  error
 }
 
+func readBoundedStdioLine(reader *bufio.Reader, maxBytes int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := reader.ReadSlice('\n')
+		if len(buf) == 0 && err == nil {
+			out := make([]byte, len(frag))
+			copy(out, frag)
+			return out, nil
+		}
+		if len(buf)+len(frag) > maxBytes {
+			return nil, fmt.Errorf("MCP stdio message exceeded %d bytes", maxBytes)
+		}
+		buf = append(buf, frag...)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return buf, err
+		}
+	}
+}
+
 func (c *mcpClientConn) readStdioLineLocked(ctx context.Context) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		c.resetStdioLocked()
@@ -1657,7 +1707,7 @@ func (c *mcpClientConn) readStdioLineLocked(ctx context.Context) ([]byte, error)
 	}
 	ch := make(chan stdioReadResult, 1)
 	go func() {
-		line, err := reader.ReadBytes('\n')
+		line, err := readBoundedStdioLine(reader, mcpMaxStdioLineBytes)
 		ch <- stdioReadResult{line: line, err: err}
 	}()
 	select {

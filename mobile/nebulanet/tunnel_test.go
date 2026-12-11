@@ -1,12 +1,15 @@
 package nebulanet
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"sync"
@@ -449,5 +452,217 @@ func TestNebulaNetstackEndToEndHTTPAndSSE(t *testing.T) {
 
 	if err := cli.Close(); err != nil {
 		t.Fatalf("Client.Close failed: %v", err)
+	}
+}
+
+func newTestHTTPClient(baseURL string, httpClient *http.Client) *Client {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Client{
+		baseURL:   strings.TrimRight(baseURL, "/"),
+		reqClient: httpClient,
+		sseClient: httpClient,
+		ctx:       ctx,
+		cancel:    cancel,
+		streams:   make(map[*StreamHandle]struct{}),
+	}
+}
+
+type callbackStopHandler struct {
+	mu           sync.Mutex
+	events       []testEvent
+	stopOnEvent  bool
+	stopOnClose  bool
+	stopTarget   func()
+	closed       chan struct{}
+	firstEventCh chan struct{}
+	once         sync.Once
+}
+
+func (h *callbackStopHandler) OnEvent(eventType, data string) {
+	h.mu.Lock()
+	h.events = append(h.events, testEvent{eventType: eventType, data: data})
+	h.mu.Unlock()
+	h.once.Do(func() { close(h.firstEventCh) })
+	if h.stopOnEvent && h.stopTarget != nil {
+		h.stopTarget()
+	}
+}
+
+func (h *callbackStopHandler) OnError(string) {}
+
+func (h *callbackStopHandler) OnClose() {
+	if h.stopOnClose && h.stopTarget != nil {
+		h.stopTarget()
+	}
+	close(h.closed)
+}
+
+func TestReadSSEStreamDiscardsPartialOnAbruptEOF(t *testing.T) {
+	rec := newRecordingSSEHandler()
+	raw := "event: delta\ndata: {\"ok\":1}\n\nevent: delta\ndata: {\"truncated\":true"
+	err := readSSEStream(context.Background(), strings.NewReader(raw), rec)
+	if err != nil {
+		t.Fatalf("unexpected scanner error on EOF: %v", err)
+	}
+	evs, _ := rec.snapshot()
+	if len(evs) != 1 || evs[0] != (testEvent{eventType: "delta", data: `{"ok":1}`}) {
+		t.Fatalf("expected only complete first event, got %+v", evs)
+	}
+
+	errReader := io.MultiReader(
+		strings.NewReader("event: delta\ndata: {\"ok\":2}\n\nevent: delta\ndata: {\"abrupt\":"),
+		io.NopCloser(errReaderStub{err: io.ErrUnexpectedEOF}),
+	)
+	rec2 := newRecordingSSEHandler()
+	err = readSSEStream(context.Background(), errReader, rec2)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected ErrUnexpectedEOF, got %v", err)
+	}
+	evs2, _ := rec2.snapshot()
+	if len(evs2) != 1 || evs2[0] != (testEvent{eventType: "delta", data: `{"ok":2}`}) {
+		t.Fatalf("expected only complete event before abrupt EOF, got %+v", evs2)
+	}
+}
+
+type errReaderStub struct {
+	err error
+}
+
+func (e errReaderStub) Read([]byte) (int, error) {
+	return 0, e.err
+}
+
+func TestStreamHandleStopInsideCallbackDoesNotDeadlock(t *testing.T) {
+	sendReady := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		select {
+		case <-sendReady:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "event: delta\ndata: {\"n\":1}\n\n")
+		_, _ = io.WriteString(w, "event: delta\ndata: {\"n\":2}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	cli := newTestHTTPClient(srv.URL, srv.Client())
+	defer func() { _ = cli.Close() }()
+
+	var handleMu sync.Mutex
+	var handle *StreamHandle
+	h := &callbackStopHandler{
+		stopOnEvent:  true,
+		stopOnClose:  true,
+		closed:       make(chan struct{}),
+		firstEventCh: make(chan struct{}),
+		stopTarget: func() {
+			handleMu.Lock()
+			s := handle
+			handleMu.Unlock()
+			if s != nil {
+				s.Stop()
+			}
+		},
+	}
+
+	started, err := cli.StartSSE("/stream", h)
+	if err != nil {
+		t.Fatalf("StartSSE failed: %v", err)
+	}
+	handleMu.Lock()
+	handle = started
+	handleMu.Unlock()
+	close(sendReady)
+
+	select {
+	case <-h.closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock or timeout waiting for StreamHandle.Stop() inside callback")
+	}
+
+	h.mu.Lock()
+	evs := append([]testEvent(nil), h.events...)
+	h.mu.Unlock()
+	if len(evs) != 1 || evs[0].data != `{"n":1}` {
+		t.Fatalf("expected only first event before self-Stop, got %+v", evs)
+	}
+}
+
+func TestClientResponseSizeLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		buf := make([]byte, 64*1024)
+		for written := 0; written < maxHTTPResponseBytes+1024; written += len(buf) {
+			if _, err := w.Write(buf); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	cli := newTestHTTPClient(srv.URL, srv.Client())
+	defer func() { _ = cli.Close() }()
+
+	if got, err := cli.Get("/ok"); err != nil || got != "ok" {
+		t.Fatalf("unexpected small response: got=%q err=%v", got, err)
+	}
+	if _, err := cli.Get("/oversized"); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected response size limit error, got %v", err)
+	}
+}
+
+func TestClientCloseCancelsInFlightHTTPRequest(t *testing.T) {
+	reqStarted := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(reqStarted)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	cli := newTestHTTPClient(srv.URL, srv.Client())
+
+	type getResult struct {
+		body string
+		err  error
+	}
+	resCh := make(chan getResult, 1)
+	go func() {
+		body, err := cli.Get("/hang")
+		resCh <- getResult{body: body, err: err}
+	}()
+
+	select {
+	case <-reqStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server to receive request")
+	}
+
+	if err := cli.Close(); err != nil {
+		t.Fatalf("Client.Close failed: %v", err)
+	}
+
+	select {
+	case res := <-resCh:
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error after Close, got body=%q err=%v", res.body, res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight HTTP request did not abort after Client.Close")
+	}
+
+	if _, err := cli.Get("/after-close"); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected closed error after Close, got %v", err)
 	}
 }

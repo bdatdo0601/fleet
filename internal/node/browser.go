@@ -101,6 +101,7 @@ type BrowserManagerOpts struct {
 // BrowserManager supervises a single dedicated Chrome instance with a non-default user-data-dir.
 type BrowserManager struct {
 	mu              sync.Mutex
+	opMu            sync.Mutex
 	stateDir        string
 	homeDir         string
 	stderr          io.Writer
@@ -432,7 +433,7 @@ func (m *BrowserManager) conflictMessage(port int) string {
 	return fmt.Sprintf("port %d is occupied by another process", port)
 }
 
-func (m *BrowserManager) statusLocked(ctx context.Context, cfg BrowserConfig) BrowserStatus {
+func (m *BrowserManager) probeStatus(ctx context.Context, cfg BrowserConfig, saved BrowserState) BrowserStatus {
 	chromeBin := cmp.Or(cfg.ChromeBin, m.findChrome())
 	st := BrowserStatus{
 		Enabled:    cfg.Enabled,
@@ -441,7 +442,6 @@ func (m *BrowserManager) statusLocked(ctx context.Context, cfg BrowserConfig) Br
 		ProfileDir: cfg.ProfileDir,
 		ChromeBin:  chromeBin,
 	}
-	saved := m.loadState()
 	managedPID := m.resolveManagedPID(cfg, saved)
 
 	ver, verErr := m.fetchCDPVersion(ctx, cfg.Port)
@@ -472,11 +472,13 @@ func (m *BrowserManager) statusLocked(ctx context.Context, cfg BrowserConfig) Br
 	return st
 }
 
-// Status returns the current shared agent Chrome status.
+// Status returns the current shared agent Chrome status without holding locks across I/O.
 func (m *BrowserManager) Status(ctx context.Context) BrowserStatus {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.statusLocked(ctx, m.loadConfig())
+	cfg := m.loadConfig()
+	saved := m.loadState()
+	m.mu.Unlock()
+	return m.probeStatus(ctx, cfg, saved)
 }
 
 func browserLaunchArgs(port int, profileDir string) []string {
@@ -493,7 +495,7 @@ func browserLaunchArgs(port int, profileDir string) []string {
 func (m *BrowserManager) waitForBrowserReady(ctx context.Context, cfg BrowserConfig, pid int) (BrowserStatus, error) {
 	deadline := m.now().Add(m.opts.PollTimeout)
 	for {
-		st := m.statusLocked(ctx, cfg)
+		st := m.probeStatus(ctx, cfg, BrowserState{PID: pid, ProfileDir: cfg.ProfileDir})
 		if st.State == "running" && st.Managed {
 			if st.PID == 0 && pid > 0 && m.pidAlive(pid) {
 				st.PID = pid
@@ -517,7 +519,7 @@ func (m *BrowserManager) waitForBrowserReady(ctx context.Context, cfg BrowserCon
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return m.statusLocked(ctx, cfg), ctx.Err()
+			return m.probeStatus(ctx, cfg, BrowserState{PID: pid, ProfileDir: cfg.ProfileDir}), ctx.Err()
 		case <-t.C:
 		}
 	}
@@ -546,18 +548,34 @@ func (m *BrowserManager) openTabURL(ctx context.Context, port int, targetURL str
 	return opened.ID, cmp.Or(opened.URL, target), nil
 }
 
-func (m *BrowserManager) ensureLocked(ctx context.Context, cfg BrowserConfig, openURL string) (BrowserStatus, error) {
-	st := m.statusLocked(ctx, cfg)
+func (m *BrowserManager) reapFailedStartup(ctx context.Context, cfg BrowserConfig, pid int) {
+	if pid <= 0 || !m.pidAlive(pid) {
+		return
+	}
+	if m.opts.StartProcFn == nil && !m.procMatchesProfile(pid, cfg.ProfileDir) {
+		return
+	}
+	reapCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	_ = m.killPID(pid, syscall.SIGTERM)
+	if !m.waitPIDExit(reapCtx, pid, 500*time.Millisecond) && m.pidAlive(pid) {
+		_ = m.killPID(pid, syscall.SIGKILL)
+		_ = m.waitPIDExit(reapCtx, pid, 500*time.Millisecond)
+	}
+}
+
+func (m *BrowserManager) ensureRunning(ctx context.Context, cfg BrowserConfig, openURL string) (BrowserStatus, error) {
+	m.mu.Lock()
+	saved := m.loadState()
+	m.mu.Unlock()
+
+	st := m.probeStatus(ctx, cfg, saved)
 	if st.State == "running" && st.Managed {
+		m.mu.Lock()
 		m.failStreak = 0
 		m.nextRetryAt = time.Time{}
-		if strings.TrimSpace(openURL) != "" {
-			if _, _, err := m.openTabURL(ctx, cfg.Port, openURL); err != nil {
-				return st, err
-			}
-			st = m.statusLocked(ctx, cfg)
-		}
-		return st, nil
+		m.mu.Unlock()
+		return m.maybeOpenEnsureTab(ctx, cfg, st, saved, openURL)
 	}
 	if st.State == "port_conflict" {
 		return st, errors.New(st.ConflictReason)
@@ -584,49 +602,62 @@ func (m *BrowserManager) ensureLocked(ctx context.Context, cfg BrowserConfig, op
 	}
 	ready, err := m.waitForBrowserReady(ctx, cfg, pid)
 	if err != nil {
+		m.reapFailedStartup(ctx, cfg, pid)
 		return ready, err
 	}
-	_ = m.saveState(BrowserState{
+	newState := BrowserState{
 		PID:        cmp.Or(ready.PID, pid),
 		Port:       cfg.Port,
 		ProfileDir: cfg.ProfileDir,
 		WSURL:      ready.WSURL,
 		StartedAt:  registry.NowISO(),
-	})
+	}
+	m.mu.Lock()
+	_ = m.saveState(newState)
 	m.failStreak = 0
 	m.nextRetryAt = time.Time{}
-	if strings.TrimSpace(openURL) != "" {
-		if _, _, oErr := m.openTabURL(ctx, cfg.Port, openURL); oErr != nil {
-			return ready, oErr
-		}
-		ready = m.statusLocked(ctx, cfg)
+	m.mu.Unlock()
+	return m.maybeOpenEnsureTab(ctx, cfg, ready, newState, openURL)
+}
+
+func (m *BrowserManager) maybeOpenEnsureTab(ctx context.Context, cfg BrowserConfig, st BrowserStatus, saved BrowserState, openURL string) (BrowserStatus, error) {
+	if strings.TrimSpace(openURL) == "" {
+		return st, nil
 	}
-	return ready, nil
+	if _, _, err := m.openTabURL(ctx, cfg.Port, openURL); err != nil {
+		return st, err
+	}
+	return m.probeStatus(ctx, cfg, saved), nil
 }
 
 // Ensure enables and starts the shared agent Chrome if it is not already running.
 func (m *BrowserManager) Ensure(ctx context.Context, req BrowserEnsureRequest) (BrowserStatus, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	cfg := m.applyEnsureConfig(req, true)
-	if err := m.saveConfig(cfg); err != nil {
+	cfg := m.applyEnsureConfigLocked(req, true)
+	err := m.saveConfig(cfg)
+	m.mu.Unlock()
+	if err != nil {
 		return BrowserStatus{Enabled: true, State: "error", Port: cfg.Port, ProfileDir: cfg.ProfileDir, Error: err.Error()}, err
 	}
-	return m.ensureLocked(ctx, cfg, req.OpenURL)
+	return m.ensureRunning(ctx, cfg, req.OpenURL)
 }
 
 // Configure updates browser.json without launching Chrome immediately.
 func (m *BrowserManager) Configure(req BrowserEnsureRequest, enabled bool) (BrowserConfig, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	cfg := m.applyEnsureConfig(req, enabled)
-	if err := m.saveConfig(cfg); err != nil {
+	cfg := m.applyEnsureConfigLocked(req, enabled)
+	err := m.saveConfig(cfg)
+	m.mu.Unlock()
+	if err != nil {
 		return cfg, err
 	}
 	return cfg, nil
 }
 
-func (m *BrowserManager) applyEnsureConfig(req BrowserEnsureRequest, enabled bool) BrowserConfig {
+func (m *BrowserManager) applyEnsureConfigLocked(req BrowserEnsureRequest, enabled bool) BrowserConfig {
 	cfg := m.loadConfig()
 	if req.Port > 0 {
 		cfg.Port = req.Port
@@ -660,15 +691,20 @@ func (m *BrowserManager) waitPIDExit(ctx context.Context, pid int, timeout time.
 	}
 }
 
-func (m *BrowserManager) stopLocked(ctx context.Context, disable bool) (BrowserStatus, error) {
+func (m *BrowserManager) stopOp(ctx context.Context, disable bool) (BrowserStatus, error) {
+	m.mu.Lock()
 	cfg := m.loadConfig()
 	if disable {
 		cfg.Enabled = false
 		if err := m.saveConfig(cfg); err != nil {
-			return m.statusLocked(ctx, cfg), err
+			saved := m.loadState()
+			m.mu.Unlock()
+			return m.probeStatus(ctx, cfg, saved), err
 		}
 	}
 	saved := m.loadState()
+	m.mu.Unlock()
+
 	pid := m.resolveManagedPID(cfg, saved)
 	if pid > 0 && m.procMatchesProfile(pid, cfg.ProfileDir) {
 		_ = m.killPID(pid, syscall.SIGTERM)
@@ -677,50 +713,60 @@ func (m *BrowserManager) stopLocked(ctx context.Context, disable bool) (BrowserS
 			_ = m.waitPIDExit(ctx, pid, time.Second)
 		}
 	}
+	m.mu.Lock()
 	m.removeState()
 	m.failStreak = 0
 	m.nextRetryAt = time.Time{}
-	return m.statusLocked(ctx, cfg), nil
+	m.mu.Unlock()
+	return m.probeStatus(ctx, cfg, BrowserState{}), nil
 }
 
 // Stop stops the managed Chrome instance (and disables auto-restart when disable is true).
 func (m *BrowserManager) Stop(ctx context.Context, disable bool) (BrowserStatus, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.stopLocked(ctx, disable)
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.stopOp(ctx, disable)
 }
 
 // Restart stops and re-launches the managed shared agent Chrome.
 func (m *BrowserManager) Restart(ctx context.Context) (BrowserStatus, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, err := m.stopLocked(ctx, false); err != nil {
-		return m.statusLocked(ctx, m.loadConfig()), err
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if _, err := m.stopOp(ctx, false); err != nil {
+		return m.Status(ctx), err
 	}
+	m.mu.Lock()
 	cfg := m.loadConfig()
 	cfg.Enabled = true
 	if cfg.ChromeBin == "" {
 		cfg.ChromeBin = m.findChrome()
 	}
-	if err := m.saveConfig(cfg); err != nil {
-		return m.statusLocked(ctx, cfg), err
+	err := m.saveConfig(cfg)
+	m.mu.Unlock()
+	if err != nil {
+		return m.probeStatus(ctx, cfg, BrowserState{}), err
 	}
-	return m.ensureLocked(ctx, cfg, "")
+	return m.ensureRunning(ctx, cfg, "")
 }
 
 // OpenTab ensures the shared Chrome is running and opens targetURL in a new tab.
 func (m *BrowserManager) OpenTab(ctx context.Context, targetURL string) (BrowserOpenResult, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	cfg := m.loadConfig()
 	cfg.Enabled = true
 	if cfg.ChromeBin == "" {
 		cfg.ChromeBin = m.findChrome()
 	}
-	if err := m.saveConfig(cfg); err != nil {
-		return BrowserOpenResult{Status: m.statusLocked(ctx, cfg)}, err
+	err := m.saveConfig(cfg)
+	saved := m.loadState()
+	m.mu.Unlock()
+	if err != nil {
+		return BrowserOpenResult{Status: m.probeStatus(ctx, cfg, saved)}, err
 	}
-	st, err := m.ensureLocked(ctx, cfg, "")
+	st, err := m.ensureRunning(ctx, cfg, "")
 	if err != nil {
 		return BrowserOpenResult{Status: st}, err
 	}
@@ -728,36 +774,50 @@ func (m *BrowserManager) OpenTab(ctx context.Context, targetURL string) (Browser
 	if err != nil {
 		return BrowserOpenResult{Status: st}, err
 	}
-	st = m.statusLocked(ctx, cfg)
+	m.mu.Lock()
+	saved = m.loadState()
+	m.mu.Unlock()
+	st = m.probeStatus(ctx, cfg, saved)
 	return BrowserOpenResult{Status: st, TargetID: targetID, URL: resolvedURL}, nil
 }
 
 // Reconcile keeps the shared agent Chrome running when enabled in browser.json.
 func (m *BrowserManager) Reconcile(ctx context.Context) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if !m.opMu.TryLock() {
+		return
+	}
+	defer m.opMu.Unlock()
 
+	m.mu.Lock()
 	now := m.now()
 	if !m.lastReconcileAt.IsZero() && now.Sub(m.lastReconcileAt) < m.opts.ReconcileInterval {
+		m.mu.Unlock()
 		return
 	}
 	m.lastReconcileAt = now
 
 	cfg := m.loadConfig()
 	if !cfg.Enabled {
+		m.mu.Unlock()
 		return
 	}
 	if !m.nextRetryAt.IsZero() && now.Before(m.nextRetryAt) {
+		m.mu.Unlock()
 		return
 	}
-	st := m.statusLocked(ctx, cfg)
+	saved := m.loadState()
+	m.mu.Unlock()
+
+	st := m.probeStatus(ctx, cfg, saved)
 	if st.State != "stopped" {
 		return
 	}
-	if _, err := m.ensureLocked(ctx, cfg, ""); err != nil {
+	if _, err := m.ensureRunning(ctx, cfg, ""); err != nil {
+		m.mu.Lock()
 		m.failStreak++
 		backoff := min(m.opts.ReconcileInterval<<min(m.failStreak-1, 4), maxBrowserReconcileBackoff)
-		m.nextRetryAt = now.Add(backoff)
+		m.nextRetryAt = m.now().Add(backoff)
+		m.mu.Unlock()
 		_, _ = fmt.Fprintf(m.stderr, "fleet browser reconcile error: %v (next retry in %s)\n", err, backoff)
 	}
 }

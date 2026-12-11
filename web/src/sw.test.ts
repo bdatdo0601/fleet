@@ -1,0 +1,235 @@
+import { HttpResponse, http } from 'msw';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  createSwHandlers,
+  deriveSwCacheName,
+  isImmutableHashedAsset,
+  type ManifestEntry,
+  type SwExtendableEvent,
+  type SwFetchEvent,
+} from './sw';
+import { setupFleetTestServer, testServer } from './test-server.test-utils';
+
+setupFleetTestServer();
+
+function createMockCacheStorage(initialEntries: Record<string, Record<string, Response>> = {}) {
+  const stores = new Map<string, Map<string, Response>>();
+
+  for (const [name, entries] of Object.entries(initialEntries)) {
+    const store = new Map<string, Response>();
+
+    for (const [key, resp] of Object.entries(entries)) {
+      store.set(key, resp);
+    }
+
+    stores.set(name, store);
+  }
+
+  const getUrlKey = (req: RequestInfo | URL) => {
+    if (req instanceof Request) {
+      return new URL(req.url).pathname;
+    }
+
+    if (req instanceof URL) {
+      return req.pathname;
+    }
+
+    return req.startsWith('http') ? new URL(req).pathname : req;
+  };
+
+  const open = (name: string) => {
+    let store = stores.get(name);
+
+    if (!store) {
+      store = new Map<string, Response>();
+      stores.set(name, store);
+    }
+
+    const cache: Pick<Cache, 'match' | 'put' | 'addAll'> = {
+      match: (req) => Promise.resolve(store.get(getUrlKey(req))?.clone()),
+      put: (req, resp) => {
+        store.set(getUrlKey(req), resp);
+
+        return Promise.resolve();
+      },
+      addAll: (urls) => {
+        for (const u of urls) {
+          store.set(getUrlKey(u), new Response(`cached:${getUrlKey(u)}`, { status: 200 }));
+        }
+
+        return Promise.resolve();
+      },
+    };
+
+    // WARNING: Mock Cache implements all Cache methods invoked by sw.ts in tests.
+    return Promise.resolve(cache as Cache);
+  };
+
+  const storage: Pick<CacheStorage, 'open' | 'keys' | 'delete' | 'match'> = {
+    open,
+    keys: () => Promise.resolve(Array.from(stores.keys())),
+    delete: (name) => Promise.resolve(stores.delete(name)),
+    match: (req) => {
+      const key = getUrlKey(req);
+
+      for (const store of stores.values()) {
+        const hit = store.get(key);
+
+        if (hit) {
+          return Promise.resolve(hit.clone());
+        }
+      }
+
+      return Promise.resolve(undefined);
+    },
+  };
+
+  return { storage, stores };
+}
+
+function makeExtendableHarness() {
+  const pending: Promise<void>[] = [];
+
+  const event: SwExtendableEvent = {
+    waitUntil: (promise) => {
+      pending.push(promise);
+    },
+  };
+
+  return {
+    event,
+    flush: async () => {
+      await Promise.all(pending);
+    },
+  };
+}
+
+function makeFetchHarness(url: string, opts: { headers?: Record<string, string> } = {}) {
+  const pending: Promise<void>[] = [];
+  let responded: Response | PromiseLike<Response> | null = null;
+  const req = new Request(url, { method: 'GET', headers: opts.headers });
+
+  const event: SwFetchEvent = {
+    request: req,
+    waitUntil: (promise) => {
+      pending.push(promise);
+    },
+    respondWith: (resp) => {
+      responded = resp;
+    },
+  };
+
+  return {
+    event,
+    getResponse: async () => {
+      const resolved = responded ? await responded : null;
+      await Promise.all(pending);
+
+      return resolved;
+    },
+  };
+}
+
+const originalCaches = globalThis.caches;
+
+afterEach(() => {
+  Object.defineProperty(globalThis, 'caches', { configurable: true, value: originalCaches });
+});
+
+describe('service worker cache versioning and fetch routing', () => {
+  const manifest: ManifestEntry[] = [
+    { url: 'index.html', revision: 'rev-html-1' },
+    { url: 'manifest.webmanifest', revision: 'rev-manifest-1' },
+    { url: 'assets/index-BK319mbR.js', revision: null },
+    { url: 'assets/style-vEwshcQV.css', revision: null },
+    { url: 'assets/icon-192.png', revision: 'rev-icon-1' },
+  ];
+
+  it('derives deterministic cache names from __WB_MANIFEST URLs and revisions', () => {
+    const c1 = deriveSwCacheName(manifest);
+    const c2 = deriveSwCacheName([...manifest].reverse());
+
+    const c3 = deriveSwCacheName([
+      { url: 'index.html', revision: 'rev-html-2' },
+      ...manifest.slice(1),
+    ]);
+
+    expect(c1).toMatch(/^fleet-console-[0-9a-f]{16}$/);
+    expect(c1).toBe(c2);
+    expect(c1).not.toBe(c3);
+    expect(deriveSwCacheName([])).toBe('fleet-console-dev');
+  });
+
+  it('identifies immutable hashed /assets/* vs revisioned static assets', () => {
+    expect(isImmutableHashedAsset('/assets/index-BK319mbR.js', manifest)).toBe(true);
+    expect(isImmutableHashedAsset('/assets/chunk-AbCdEf12.js', manifest)).toBe(true);
+    expect(isImmutableHashedAsset('/assets/icon-192.png', manifest)).toBe(false);
+    expect(isImmutableHashedAsset('/index.html', manifest)).toBe(false);
+  });
+
+  it('cleans obsolete caches on activate and serves immutable /assets/* cache-first', async () => {
+    const currentCache = deriveSwCacheName(manifest);
+
+    const { storage, stores } = createMockCacheStorage({
+      'fleet-console-stale-1': { '/': new Response('old shell', { status: 200 }) },
+      [currentCache]: {
+        '/assets/index-BK319mbR.js': new Response('console.log("cached bundle")', {
+          status: 200,
+        }),
+        '/assets/icon-192.png': new Response('cached-icon', { status: 200 }),
+        '/': new Response('<html>cached shell</html>', { status: 200 }),
+      },
+    });
+
+    Object.defineProperty(globalThis, 'caches', { configurable: true, value: storage });
+
+    let assetNetHits = 0;
+    let iconNetHits = 0;
+
+    testServer.use(
+      http.get('https://fleet.test/assets/index-BK319mbR.js', () => {
+        assetNetHits += 1;
+
+        return new Response('console.log("fresh bundle")', { status: 200 });
+      }),
+      http.get('https://fleet.test/assets/icon-192.png', () => {
+        iconNetHits += 1;
+
+        return new Response('fresh-icon', { status: 200 });
+      }),
+      http.get('https://fleet.test/v1/overview', () => HttpResponse.error())
+    );
+
+    const sw = createSwHandlers(manifest, 'https://fleet.test');
+    const act = makeExtendableHarness();
+    let claimed = false;
+
+    sw.onActivate(act.event, () => {
+      claimed = true;
+
+      return Promise.resolve();
+    });
+
+    await act.flush();
+    expect(claimed).toBe(true);
+    expect(Array.from(stores.keys())).toEqual([currentCache]);
+
+    const assetEv = makeFetchHarness('https://fleet.test/assets/index-BK319mbR.js');
+    sw.onFetch(assetEv.event);
+    const assetResp = await assetEv.getResponse();
+    expect(await assetResp?.text()).toBe('console.log("cached bundle")');
+    expect(assetNetHits).toBe(0);
+
+    const iconEv = makeFetchHarness('https://fleet.test/assets/icon-192.png');
+    sw.onFetch(iconEv.event);
+    const iconResp = await iconEv.getResponse();
+    expect(await iconResp?.text()).toBe('fresh-icon');
+    expect(iconNetHits).toBe(1);
+
+    const apiEv = makeFetchHarness('https://fleet.test/v1/overview');
+    sw.onFetch(apiEv.event);
+    const apiResp = await apiEv.getResponse();
+    expect(apiResp?.status).toBe(503);
+    expect(await apiResp?.json()).toEqual({ error: 'Offline: unable to reach fleet lighthouse' });
+  });
+});

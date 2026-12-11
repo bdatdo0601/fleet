@@ -17,7 +17,7 @@ import (
 func TestCLIAssistantUserOnboardingLifecycleAndOpen(t *testing.T) {
 	tmp := t.TempDir()
 	stateDir := filepath.Join(tmp, "owner-state")
-	runDir := filepath.Join(tmp, "run")
+	runDir := filepath.Join(tmp, "run-fleet-assistant")
 	vaultDir := filepath.Join(tmp, "ObsidianVault")
 	for _, d := range []string{stateDir, runDir, vaultDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -28,6 +28,7 @@ func TestCLIAssistantUserOnboardingLifecycleAndOpen(t *testing.T) {
 	t.Setenv("FLEET_ASSISTANT_RUN_DIR", runDir)
 
 	var recordedCmds []string
+	var recordedBinPaths []string
 	var daemonInstalls int
 	var daemonRemovals []string
 
@@ -78,7 +79,8 @@ func TestCLIAssistantUserOnboardingLifecycleAndOpen(t *testing.T) {
 			},
 		}
 	}
-	installAssistantDaemon = func(_, _, _, _ string) error {
+	installAssistantDaemon = func(binPath, _, _, _ string) error {
+		recordedBinPaths = append(recordedBinPaths, binPath)
 		daemonInstalls++
 		return nil
 	}
@@ -113,6 +115,9 @@ func TestCLIAssistantUserOnboardingLifecycleAndOpen(t *testing.T) {
 	rc = Run([]string{"assistant", "user", "update", "--run-dir", runDir, "--skip-venv"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
 	if rc != 0 || daemonInstalls != 1 {
 		t.Fatalf("assistant user update failed: rc=%d daemonInstalls=%d out=%q err=%q", rc, daemonInstalls, out.String(), errBuf.String())
+	}
+	if len(recordedBinPaths) != 1 || recordedBinPaths[0] != paths.InstalledBinaryPath() {
+		t.Fatalf("expected LaunchDaemon BinPath=%q, got %v", paths.InstalledBinaryPath(), recordedBinPaths)
 	}
 
 	// 3. `fleet assistant user grant-path <dir>` + `status --json` + `revoke-path <dir>`
@@ -179,5 +184,68 @@ func TestCLIAssistantUserOnboardingLifecycleAndOpen(t *testing.T) {
 	}
 	if len(recordedCmds) == 0 {
 		t.Fatal("expected recorded mock OS commands")
+	}
+}
+
+func TestCLIAssistantUserFailsClosedOnCorruptPolicy(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "owner-state")
+	runDir := filepath.Join(tmp, "run-fleet-assistant")
+	grantDir := filepath.Join(tmp, "Docs")
+	for _, d := range []string{stateDir, runDir, grantDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("FLEET_STATE_DIR", stateDir)
+	t.Setenv("FLEET_ASSISTANT_RUN_DIR", runDir)
+	corruptRaw := []byte("{corrupt-json")
+	polPath := paths.AssistantPolicyPath(stateDir)
+	if err := os.WriteFile(polPath, corruptRaw, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	origUserMgr := assistantUserMgrFactory
+	origACLMgr := assistantACLMgrFactory
+	origRemoveDaemon := removeAssistantDaemon
+	t.Cleanup(func() {
+		assistantUserMgrFactory = origUserMgr
+		assistantACLMgrFactory = origACLMgr
+		removeAssistantDaemon = origRemoveDaemon
+	})
+	assistantUserMgrFactory = func() *system.UserManager {
+		return &system.UserManager{
+			Run: func(context.Context, string, ...string) ([]byte, error) { return nil, nil },
+			Lookups: system.UserLookupFuncs{
+				LookupUser: func(string) (int, int, string, error) { return 451, 451, tmp, nil },
+				LookupGroup: func(string) (int, []string, error) {
+					return 451, []string{"owner", "fleet-assistant"}, nil
+				},
+			},
+		}
+	}
+	assistantACLMgrFactory = func() *system.ACLManager {
+		return &system.ACLManager{
+			Run: func(context.Context, string, ...string) ([]byte, error) { return nil, nil },
+		}
+	}
+	removeAssistantDaemon = func(string) error { return nil }
+
+	for _, args := range [][]string{
+		{"assistant", "user", "create", "--skip-venv", "--skip-daemons"},
+		{"assistant", "user", "status", "--run-dir", runDir},
+		{"assistant", "user", "grant-path", grantDir},
+		{"assistant", "user", "revoke-path", grantDir},
+		{"assistant", "user", "remove", "--run-dir", runDir, "--yes"},
+	} {
+		var out, errBuf bytes.Buffer
+		rc := Run(args, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+		if rc == 0 {
+			t.Fatalf("expected %v to fail closed on corrupt policy, got rc=0 out=%q", args, out.String())
+		}
+		got, rErr := os.ReadFile(polPath)
+		if rErr != nil || !bytes.Equal(got, corruptRaw) {
+			t.Fatalf("%v overwrote corrupt policy file: err=%v got=%q", args, rErr, string(got))
+		}
 	}
 }

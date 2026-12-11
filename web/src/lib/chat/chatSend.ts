@@ -1,5 +1,6 @@
 import { ApiError, api } from '../api';
 import {
+  getStringProp,
   isJsonObject,
   isNumber,
   type JsonObject,
@@ -7,24 +8,20 @@ import {
   readErrorMessage,
   toJsonValue,
 } from '../decode';
-import { reconcileKeyedArray, reconcileValue } from '../reconcile';
 import { appStore } from '../stores/app.svelte';
 import type { ChatMessage } from '../types';
 import type { ChatViewState } from './chatActions';
-import { type ChatRuntimeMaps, decodeChannelList } from './chatHelpers';
+import type { ChatRuntimeMaps } from './chatHelpers';
 import { isSlashRevoke, parseSlashGrant } from './composer';
 import type { ComposerDraftState, ComposerReplyTarget } from './composerMedia';
 import type { EmbedContextPayload } from './embedContext';
 import { buildClientContextPayload, loadLocationOptIn, type RawClientLocation } from './location';
-import {
-  createChannelEventSyncCallbacks,
-  maxRecentServerID,
-  upsertLoadedMessage,
-} from './messageSync';
-import { createChatStreamController, type SSEEventPayload } from './stream';
+import { maxRecentServerID, upsertLoadedMessage } from './messageSync';
 import { executeTopicSlashCommand } from './topicSlash';
 import type { TopicRecord } from './topics';
 import type { WidgetActionSelection } from './widgetActionState';
+
+export { buildChannelStreamController } from './chatStreamController';
 
 export interface ChatSendHooks {
   getTopicByID: () => ReadonlyMap<string, TopicRecord>;
@@ -161,47 +158,69 @@ export function createChatSendController(
     hooks.onToast(errMsg, 'error');
   };
 
+  const commitServerSendResult = async (
+    optMsg: ChatMessage,
+    res: { message?: ChatMessage; event_seq?: number },
+    isStale: () => boolean
+  ) => {
+    const clientID = optMsg._clientID || '';
+    maps.retryInfoByClientID.delete(clientID);
+    s.optimisticMsgs = s.optimisticMsgs.filter((m) => m._clientID !== clientID);
+    const serverMsg = res.message;
+
+    if (serverMsg && isNumber(serverMsg.id) && serverMsg.id > 0) {
+      upsertLoadedMessage(s, maps, serverMsg, isNumber(res.event_seq) ? res.event_seq : 0);
+      await hooks.onTick();
+
+      if (!isStale()) {
+        hooks.onScrollToBottom();
+      }
+
+      return;
+    }
+
+    await hooks.onLoadChannelData({ forceScrollBottom: true });
+  };
+
   const dispatchOptimisticSend = async (
     optMsg: ChatMessage,
     msgPayloadBase: JsonObject,
     needsLocation: boolean,
     isWidgetAction = false
   ) => {
+    const routeSignal = maps.routeAbort?.signal;
+    const targetChannel = getStringProp(msgPayloadBase, 'channel', s.activeChannel);
+    const isStale = () => (routeSignal?.aborted ?? false) || s.activeChannel !== targetChannel;
+
     const clientContext = await resolveClientContextForSend(
       msgPayloadBase.client_context,
       needsLocation
     );
 
-    const msgPayload: JsonObject = { ...msgPayloadBase };
-
-    if (clientContext) {
-      msgPayload.client_context = toJsonValue(clientContext);
+    if (isStale()) {
+      return;
     }
+
+    const msgPayload: JsonObject = clientContext
+      ? { ...msgPayloadBase, client_context: toJsonValue(clientContext) }
+      : { ...msgPayloadBase };
 
     try {
       const res = await api<{ message?: ChatMessage; event_seq?: number }>(
         'POST',
         '/v1/assistant/messages',
-        msgPayload
+        msgPayload,
+        { signal: routeSignal }
       );
 
-      const serverMsg = res.message;
-
-      if (serverMsg && isNumber(serverMsg.id) && serverMsg.id > 0) {
-        maps.retryInfoByClientID.delete(optMsg._clientID || '');
-        s.optimisticMsgs = s.optimisticMsgs.filter((m) => m._clientID !== optMsg._clientID);
-        upsertLoadedMessage(s, maps, serverMsg, isNumber(res.event_seq) ? res.event_seq : 0);
-
-        await hooks.onTick();
-        hooks.onScrollToBottom();
-
+      if (!isStale()) {
+        await commitServerSendResult(optMsg, res, isStale);
+      }
+    } catch (err) {
+      if ((err instanceof Error && err.name === 'AbortError') || isStale()) {
         return;
       }
 
-      maps.retryInfoByClientID.delete(optMsg._clientID || '');
-      s.optimisticMsgs = s.optimisticMsgs.filter((m) => m._clientID !== optMsg._clientID);
-      await hooks.onLoadChannelData({ forceScrollBottom: true });
-    } catch (err) {
       const errMsg = readErrorMessage(err, 'Failed to send');
       const isConflict = err instanceof ApiError && err.status === 409;
 
@@ -373,29 +392,58 @@ export function createChatSendController(
     return { optMsg, payload };
   };
 
+  const resolveSendOrigin = (
+    draft: ComposerDraftState | null,
+    overrideText?: string,
+    widgetAction?: WidgetActionSelection,
+    opts?: { widgetOrigin?: boolean }
+  ) => {
+    const isComposer = draft !== null && overrideText === undefined;
+    const composerDraft = isComposer ? draft : null;
+    const rawText = composerDraft ? composerDraft.rawText : overrideText || '';
+    const text = rawText.trim();
+    const hasFiles = Boolean(composerDraft && composerDraft.pendingFiles.length > 0);
+    const isWidgetOrigin = Boolean(widgetAction) || Boolean(opts?.widgetOrigin) || !isComposer;
+
+    return {
+      isComposer,
+      isWidgetOrigin,
+      text,
+      hasContent: Boolean(text) || hasFiles,
+      replyTarget: composerDraft?.replyTarget ?? null,
+    };
+  };
+
   const sendChatDraft = async (
     draft: ComposerDraftState | null,
     overrideText?: string,
-    widgetAction?: WidgetActionSelection
+    widgetAction?: WidgetActionSelection,
+    opts?: { widgetOrigin?: boolean }
   ) => {
-    const isComposer = draft !== null && overrideText === undefined;
-    const prevFiles = isComposer ? draft.pendingFiles : [];
-    const prevReply = isComposer ? draft.replyTarget : null;
-    const text = (isComposer ? draft.rawText : overrideText || '').trim();
+    const meta = resolveSendOrigin(draft, overrideText, widgetAction, opts);
 
-    if (!text && prevFiles.length === 0) {
+    if (!meta.hasContent) {
       return;
     }
 
-    if (await tryHandleSlashCommand(text, isComposer, prevReply)) {
+    if (
+      !meta.isWidgetOrigin &&
+      (await tryHandleSlashCommand(meta.text, meta.isComposer, meta.replyTarget))
+    ) {
       return;
     }
 
-    if (isComposer) {
+    if (meta.isComposer) {
       hooks.clearComposerAfterSend();
     }
 
-    const { optMsg, payload } = buildOptimisticMsgAndPayload(text, draft, isComposer, widgetAction);
+    const { optMsg, payload } = buildOptimisticMsgAndPayload(
+      meta.text,
+      draft,
+      meta.isComposer,
+      widgetAction
+    );
+
     s.optimisticMsgs = [...s.optimisticMsgs, optMsg];
     await hooks.onTick();
     hooks.onScrollToBottom();
@@ -437,87 +485,6 @@ export function createChatSendController(
   };
 
   return { sendChatDraft, retryOptimisticMessage, removeOptimisticMessage };
-}
-
-export function buildChannelStreamController(
-  s: ChatViewState,
-  maps: ChatRuntimeMaps,
-  deps: {
-    signal: AbortSignal;
-    channel: string;
-    initialStreamStatus: string;
-    getTopicByID: () => ReadonlyMap<string, TopicRecord>;
-    shouldFollow: () => boolean;
-    followIfSticky: () => void;
-    onTick: () => Promise<void>;
-    loadChannelData: () => Promise<void>;
-    loadAllTopics: () => Promise<void>;
-    syncSelectedModel: () => void;
-    onToast: (msg: string, level?: 'ok' | 'info' | 'warn' | 'error') => void;
-    onSessionsSSE: (type: string, payload: SSEEventPayload) => void;
-    onSchedulesSSE: (type: string) => void;
-    onDismissPendingApproval: (id: string) => boolean;
-  }
-) {
-  const syncCb = createChannelEventSyncCallbacks(
-    s,
-    maps,
-    deps.syncSelectedModel,
-    deps.loadChannelData,
-    deps.loadAllTopics
-  );
-
-  const ctrl = createChatStreamController({
-    signal: deps.signal,
-    activeChannel: deps.channel,
-    isEventsFeed: deps.channel === 'events',
-    initialStreamStatus: deps.initialStreamStatus,
-    api: (m, p, b, o) => api<JsonObject | null>(m, p, b, { signal: o?.signal ?? undefined }),
-    listenWindow: true,
-    getFocusedTopicID: () => s.focusedTopicID,
-    getTopicByID: deps.getTopicByID,
-    isNearBottom: () => deps.shouldFollow(),
-    scrollMessagesToBottom: () => {
-      void deps.onTick().then(() => deps.followIfSticky());
-    },
-    loadChannelData: deps.loadChannelData,
-    refreshAllTopics: deps.loadAllTopics,
-    onChannelsUpdated: (list) => {
-      s.channels = reconcileKeyedArray(s.channels, decodeChannelList(list), (c) => c.id);
-    },
-    onAutoApproveUpdated: (enabled) => {
-      if (s.cfgView.auto_approve !== enabled) {
-        s.cfgView.auto_approve = enabled;
-      }
-    },
-    onStatusChange: (_s, cls) => {
-      s.streamStatus = reconcileValue(s.streamStatus, cls);
-    },
-    onStreamsChange: (nextStreams, nextQueued) => {
-      s.streams = reconcileKeyedArray(s.streams, nextStreams, (st) => st.key);
-      s.queuedCount = nextQueued;
-    },
-    onToast: (msg, level) => deps.onToast(msg, level || 'info'),
-    onSessionsSSE: deps.onSessionsSSE,
-    onSchedulesSSE: deps.onSchedulesSSE,
-    onDismissPendingApproval: deps.onDismissPendingApproval,
-    onApprovalCreated: syncCb.onApprovalCreated,
-    onMessageCreated: syncCb.onMessageCreated,
-    onMessageUpdated: syncCb.onMessageUpdated,
-    onTopicsUpdated: syncCb.onTopicsUpdated,
-    onGrantUpdated: syncCb.onGrantUpdated,
-    onChannelReset: syncCb.onChannelReset,
-  });
-
-  const origDestroy = ctrl.destroy;
-
-  return {
-    ...ctrl,
-    destroy: () => {
-      syncCb.cleanup();
-      origDestroy();
-    },
-  };
 }
 
 export async function retryFrontierAction(

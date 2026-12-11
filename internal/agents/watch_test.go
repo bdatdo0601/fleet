@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
 func TestWatchesFireOnTransitionAndArchiveClose(t *testing.T) {
@@ -406,5 +408,85 @@ func TestWatchesIgnoreWaitingProcessByDefaultAndFireOnExplicitOrIdle(t *testing.
 	}
 	if remaining, err := hub.ListWatches(AssistantDevice, AssistantSessionID("general"), ""); err != nil || len(remaining) != 0 {
 		t.Fatalf("expected default watch cleaned up on permanent close, got %+v err=%v", remaining, err)
+	}
+}
+
+func TestAddSessionNoteBroadcastsToWatchSubsAndLiveTTLAndSnapshotPartialFailure(t *testing.T) {
+	t.Parallel()
+	hub := openTestHub(t)
+
+	sess, err := hub.ApplyNodeEvent("mac-online", NodeEventPush{
+		Session: SessionSnapshot{
+			Harness: "claude", Backend: BackendRex, RawID: "note-1", Name: "note-watch", ExplicitName: true, State: "working",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. AddSessionNote wakes WaitForSessionEvent waiting on "note".
+	waitDone := make(chan WatchWaitResult, 1)
+	go func() {
+		res, wErr := hub.WaitForSessionEvent(context.Background(), WatchWaitParams{
+			Target:  sess.SessionID,
+			Events:  []string{"note"},
+			Timeout: 3.0,
+		})
+		if wErr == nil {
+			waitDone <- res
+		}
+	}()
+	time.Sleep(40 * time.Millisecond)
+	if _, err := hub.AddSessionNote(sess.SessionID, "ops", "checkpoint reached"); err != nil {
+		t.Fatalf("AddSessionNote: %v", err)
+	}
+	select {
+	case res := <-waitDone:
+		if !res.Matched || res.Event == nil || res.Event.NewState != "note" {
+			t.Fatalf("expected WaitForSessionEvent to match note transition, got %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("AddSessionNote did not broadcast note transition to watchSubs")
+	}
+
+	// 2. Online device unifies Live=true between ListSessions and SweepStaleSessions up to AgentOnlineActiveSeconds.
+	hub.SetOnlineDevicesFn(func() map[string]bool { return map[string]bool{"mac-online": true} })
+	staleBeyondOffline := time.Now().UTC().Add(-time.Duration(paths.AgentIdleActiveSeconds+120) * time.Second).Format("2006-01-02T15:04:05+00:00")
+	if _, err := hub.db.Exec(`UPDATE sessions SET state = 'idle', updated_at = ? WHERE session_id = ?`, staleBeyondOffline, sess.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	hub.SweepStaleSessions(time.Now().UTC())
+	gotSess, err := hub.GetSession(sess.SessionID)
+	if err != nil || !gotSess.Live || gotSess.State != "idle" {
+		t.Fatalf("expected online session to stay Live=true matching SweepStaleSessions, got %+v err=%v", gotSess, err)
+	}
+
+	// 3. ApplyNodeSnapshot FullSync preserves seen[sid] even when upsertSnapshotLocked fails for that session.
+	if _, err := hub.db.Exec(`
+		CREATE TRIGGER fail_upsert_note1 BEFORE UPDATE ON sessions
+		WHEN NEW.session_id = '` + sess.SessionID + `' AND NEW.state = 'idle' AND NEW.title = 'trigger-fail'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated partial upsert failure');
+		END
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.ApplyNodeSnapshot("mac-online", NodeSnapshot{
+		FullSync: true,
+		Sessions: []SessionSnapshot{
+			{
+				Harness: "claude",
+				Backend: BackendRex,
+				RawID:   "note-1",
+				Title:   "trigger-fail",
+				State:   "idle",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyNodeSnapshot: %v", err)
+	}
+	stillOpen, err := hub.GetSession(sess.SessionID)
+	if err != nil || stillOpen.State == "closed" {
+		t.Fatalf("expected partial upsert failure not to drop seen[sid] and falsely close session, got %+v err=%v", stillOpen, err)
 	}
 }

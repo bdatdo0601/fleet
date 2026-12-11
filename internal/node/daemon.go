@@ -75,6 +75,8 @@ type Opts struct {
 	StreamPollInterval   time.Duration
 	TurnCompleteGrace    time.Duration
 	DigestFlushWait      time.Duration
+	WSPingInterval       time.Duration
+	WSPongTimeout        time.Duration
 	AgentAPIBin          string
 	CodexBin             string
 	CodexAppServerSock   string
@@ -575,6 +577,9 @@ type hookPhaseResult struct {
 	effState            string
 	suppressWaiting     bool
 	redundantIdleNotify bool
+	needIdleResolve     bool
+	resolvePID          *int
+	activeSubagents     map[string]string
 	mySeq               uint64
 	turnNum             int
 	cwd                 string
@@ -612,6 +617,14 @@ func isRedundantIdleDigest(cur *trackedSession, env HookEnvelope, digest *agents
 		strings.TrimSpace(digest.FinalAssistant) == strings.TrimSpace(cur.lastDigest.FinalAssistant)
 }
 
+func cloneOptionalIntPtr(p *int) *int {
+	if p == nil || *p <= 0 {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 func (d *Daemon) beginHookUpdate(normHarness, rawID string, env HookEnvelope, state string) hookPhaseResult {
 	d.mu.Lock()
 	ts, exists := d.ensureHookTrackedSessionLocked(normHarness, rawID, env)
@@ -623,12 +636,10 @@ func (d *Daemon) beginHookUpdate(normHarness, rawID string, env HookEnvelope, st
 			metaChanged = true
 		}
 	}
-	effState, suppressWaiting := applyHookEnvelopeLocked(ts, env, state, prevState)
-	mySeq := ts.hookSeq
-	if env.Event == "UserPromptSubmit" || (normHarness == "antigravity" && env.Event == "PreInvocation") || effState == "idle" {
-		ts.resetProgressLocked()
-	}
-	if isIntermediateWorkingHook(env, exists, prevState, effState) {
+	candidateState := cmp.Or(state, prevState)
+	if isIntermediateWorkingHook(env, exists, prevState, candidateState) {
+		ts.pendingTurnCompleteAt = time.Time{}
+		ts.pendingFinalAssistant = ""
 		var seq uint64
 		var persistData []byte
 		if metaChanged {
@@ -637,6 +648,31 @@ func (d *Daemon) beginHookUpdate(normHarness, rawID string, env HookEnvelope, st
 		d.mu.Unlock()
 		d.writePersistedSessions(seq, persistData)
 		return hookPhaseResult{fastDone: true}
+	}
+	effState, suppressWaiting, pendingChanged := applyHookEnvelopeLocked(ts, env, state, prevState)
+	if suppressWaiting && env.ToolError == "" {
+		var seq uint64
+		var persistData []byte
+		if metaChanged || pendingChanged {
+			seq, persistData = d.snapshotPersistLocked()
+		}
+		d.mu.Unlock()
+		d.writePersistedSessions(seq, persistData)
+		return hookPhaseResult{fastDone: true}
+	}
+	ts.hookSeq++
+	mySeq := ts.hookSeq
+	if env.Event == "UserPromptSubmit" || (normHarness == "antigravity" && env.Event == "PreInvocation") || effState == "idle" {
+		ts.resetProgressLocked()
+	}
+	resolvePID := cloneOptionalIntPtr(env.PID)
+	if resolvePID == nil {
+		resolvePID = cloneOptionalIntPtr(ts.pid)
+	}
+	var subCopy map[string]string
+	if len(ts.activeSubagents) > 0 {
+		subCopy = make(map[string]string, len(ts.activeSubagents))
+		maps.Copy(subCopy, ts.activeSubagents)
 	}
 	turnNum := ts.turnCount + 1
 	if redundantIdle {
@@ -648,6 +684,9 @@ func (d *Daemon) beginHookUpdate(normHarness, rawID string, env HookEnvelope, st
 		effState:            effState,
 		suppressWaiting:     suppressWaiting,
 		redundantIdleNotify: redundantIdle,
+		needIdleResolve:     state == "idle" && env.Event != "StopFailure",
+		resolvePID:          resolvePID,
+		activeSubagents:     subCopy,
 		mySeq:               mySeq,
 		turnNum:             turnNum,
 		cwd:                 ts.cwd,
@@ -657,12 +696,24 @@ func (d *Daemon) beginHookUpdate(normHarness, rawID string, env HookEnvelope, st
 	return res
 }
 
-func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhaseResult, repo, branch, gitStatus, diffStat string, digest *agents.TurnDigest, freshArts []agents.ArtifactInfo) {
+func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhaseResult, repo, branch, gitStatus, diffStat string, digest *agents.TurnDigest, freshArts []agents.ArtifactInfo, resolvedPending map[string]string) {
 	d.mu.Lock()
 	cur, ok := d.sessions[rawID]
 	if !ok || cur.hookSeq != phase.mySeq {
 		d.mu.Unlock()
 		return
+	}
+	if phase.needIdleResolve {
+		if phase.effState == "idle" && len(cur.activeSubagents) > 0 {
+			phase.effState = "waiting_process"
+			resolvedPending = buildWaitingProcessAction(cur.activeSubagents, nil, env.Event)
+		}
+		cur.state = phase.effState
+		if phase.effState == "waiting_process" {
+			cur.pendingAction = maps.Clone(resolvedPending)
+		} else {
+			cur.pendingAction = nil
+		}
 	}
 	if repo != "" {
 		cur.repo = repo
@@ -673,7 +724,7 @@ func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhas
 	cur.gitStatus = gitStatus
 	cur.gitDiffStat = diffStat
 	_, cur.artifacts = diffArtifacts(cur.artifacts, freshArts)
-	if phase.redundantIdleNotify && isRedundantIdleDigest(cur, env, digest) {
+	if phase.redundantIdleNotify && phase.effState == "idle" && isRedundantIdleDigest(cur, env, digest) {
 		seq, persistData := d.snapshotPersistLocked()
 		d.mu.Unlock()
 		d.writePersistedSessions(seq, persistData)
@@ -716,13 +767,14 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	if d.isUntrackedAgySubagent(normHarness, rawID) {
 		return
 	}
-	if state == "idle" && env.Event != "StopFailure" {
-		state, env.PendingAction = d.resolveIdleOrWaitingProcess(ctx, normHarness, rawID, env)
-	}
 
 	phase := d.beginHookUpdate(normHarness, rawID, env, state)
 	if phase.fastDone {
 		return
+	}
+	var resolvedPending map[string]string
+	if phase.needIdleResolve {
+		phase.effState, resolvedPending = d.resolveIdleOrWaitingProcessSnapshot(ctx, normHarness, rawID, env, phase.resolvePID, phase.activeSubagents)
 	}
 
 	repo, branch, gitStatus, diffStat := CollectGitInfo(ctx, phase.cwd)
@@ -742,7 +794,7 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 		})
 	}
 	freshArts := d.collectArtifacts(normHarness, rawID, phase.cwd)
-	d.commitHookUpdate(rawID, env, phase, repo, branch, gitStatus, diffStat, digest, freshArts)
+	d.commitHookUpdate(rawID, env, phase, repo, branch, gitStatus, diffStat, digest, freshArts, resolvedPending)
 }
 
 func matchesPIDPlaceholder(ts, other *trackedSession, envPID *int, envTranscript string) bool {
@@ -905,32 +957,33 @@ func isSameWaitingPrompt(existing, incoming map[string]string) bool {
 	return inDetail == "" || exDetail == inDetail
 }
 
-func mergePendingActionMissing(dst, src map[string]string) {
+func mergePendingActionMissing(dst, src map[string]string) bool {
+	changed := false
 	for k, v := range src {
 		if k == "action_id" {
 			continue
 		}
 		if strings.TrimSpace(v) != "" && strings.TrimSpace(dst[k]) == "" {
 			dst[k] = v
+			changed = true
 		}
 	}
+	return changed
 }
 
-func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state, prevState string) (effectiveState string, suppressEvent bool) {
-	ts.hookSeq++
-	ts.pendingTurnCompleteAt = time.Time{}
-	ts.pendingFinalAssistant = ""
+func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state, prevState string) (effectiveState string, suppressEvent, pendingChanged bool) {
 	// Generic Notification reminders (e.g., Claude Notification:permission_prompt) must not
 	// overwrite an active waiting_question or specific waiting_permission prompt.
 	if env.Event == "Notification" && agents.IsWaitingState(state) && agents.IsWaitingState(ts.state) {
-		return ts.state, true
+		return ts.state, true, false
 	}
 	// Duplicate waiting hooks for the same prompt (e.g., PreToolUse followed by PermissionRequest)
 	// preserve the existing action_id and merge any newly supplied fields without emitting twice.
 	if agents.IsWaitingState(state) && ts.state == state && isSameWaitingPrompt(ts.pendingAction, env.PendingAction) {
-		mergePendingActionMissing(ts.pendingAction, env.PendingAction)
-		return ts.state, true
+		return ts.state, true, mergePendingActionMissing(ts.pendingAction, env.PendingAction)
 	}
+	ts.pendingTurnCompleteAt = time.Time{}
+	ts.pendingFinalAssistant = ""
 	if state != "" {
 		ts.state = state
 	}
@@ -958,10 +1011,28 @@ func applyHookEnvelopeLocked(ts *trackedSession, env HookEnvelope, state, prevSt
 	} else {
 		ts.pendingAction = nil
 	}
-	return ts.state, false
+	return ts.state, false, true
 }
 
 func (d *Daemon) resolveIdleOrWaitingProcess(ctx context.Context, normHarness, rawID string, env HookEnvelope) (string, map[string]string) {
+	var resolvePID *int
+	var subCopy map[string]string
+	d.mu.Lock()
+	if ts, ok := d.sessions[rawID]; ok {
+		resolvePID = cloneOptionalIntPtr(ts.pid)
+		if len(ts.activeSubagents) > 0 {
+			subCopy = make(map[string]string, len(ts.activeSubagents))
+			maps.Copy(subCopy, ts.activeSubagents)
+		}
+	}
+	d.mu.Unlock()
+	if pid := cloneOptionalIntPtr(env.PID); pid != nil {
+		resolvePID = pid
+	}
+	return d.resolveIdleOrWaitingProcessSnapshot(ctx, normHarness, rawID, env, resolvePID, subCopy)
+}
+
+func (d *Daemon) resolveIdleOrWaitingProcessSnapshot(ctx context.Context, normHarness, rawID string, env HookEnvelope, effPID *int, subCopy map[string]string) (string, map[string]string) {
 	if normHarness == "antigravity" {
 		if env.FullyIdle == nil {
 			if st, err := d.checkAgyStatus(rawID); err == nil && st.NotFullyIdle {
@@ -977,20 +1048,6 @@ func (d *Daemon) resolveIdleOrWaitingProcess(ctx context.Context, normHarness, r
 	if normHarness != "claude" && normHarness != "codex" {
 		return "idle", nil
 	}
-	d.mu.Lock()
-	var subCopy map[string]string
-	effPID := env.PID
-	if ts, ok := d.sessions[rawID]; ok {
-		if effPID == nil || *effPID <= 0 {
-			effPID = ts.pid
-		}
-		if len(ts.activeSubagents) > 0 {
-			subCopy = make(map[string]string, len(ts.activeSubagents))
-			maps.Copy(subCopy, ts.activeSubagents)
-		}
-	}
-	d.mu.Unlock()
-
 	bgProcs := d.checkBackgroundProcesses(ctx, normHarness, effPID)
 	if len(subCopy) > 0 || len(bgProcs) > 0 {
 		return "waiting_process", buildWaitingProcessAction(subCopy, bgProcs, env.Event)
@@ -1191,6 +1248,10 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 	gen, wake := d.openOutboxWithSnapshot()
 	defer d.closeOutbox(gen)
 
+	pingInterval := cmp.Or(d.opts.WSPingInterval, 25*time.Second)
+	pongTimeout := cmp.Or(d.opts.WSPongTimeout, 75*time.Second)
+	conn.SetPongTimeout(pongTimeout)
+
 	pingCtx, cancelPing := context.WithCancel(ctx)
 	defer cancelPing()
 	connWG.Go(func() {
@@ -1199,7 +1260,7 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 		}
 	})
 	connWG.Go(func() {
-		t := time.NewTicker(25 * time.Second)
+		t := time.NewTicker(pingInterval)
 		hb := time.NewTicker(d.opts.HeartbeatInterval)
 		defer t.Stop()
 		defer hb.Stop()
@@ -1208,7 +1269,10 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 			case <-pingCtx.Done():
 				return
 			case <-t.C:
-				_ = conn.WritePing([]byte("fleet-node"))
+				if err := conn.WritePing([]byte("fleet-node")); err != nil {
+					_ = conn.Close()
+					return
+				}
 			case <-hb.C:
 				d.sendHeartbeat()
 			}

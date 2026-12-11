@@ -166,19 +166,22 @@ func cmdEventsInboxDeploy(args []string, cio *IO) error {
 		return fmt.Errorf("--token must be at least 16 characters")
 	}
 
-	tmpFile, err := os.CreateTemp("", "fleet-inbox-*.yaml")
+	tmpPath, cleanupTmpl, err := writeTempFile0600("fleet-inbox-*.yaml", infra.InboxCloudFormationYAML)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmpFile.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-	if _, err := tmpFile.WriteString(infra.InboxCloudFormationYAML); err != nil {
-		_ = tmpFile.Close()
+	defer cleanupTmpl()
+
+	paramsPath, cleanupParams, err := writeCFNParamsTempFile("fleet-inbox-params-*.json", []cfnParam{
+		{ParameterKey: "DomainName", ParameterValue: dom},
+		{ParameterKey: "HostedZoneId", ParameterValue: zid},
+		{ParameterKey: "IngestToken", ParameterValue: ingestToken},
+		{ParameterKey: "QueueName", ParameterValue: *queueName},
+	})
+	if err != nil {
 		return err
 	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
+	defer cleanupParams()
 
 	cmdArgs := appendAWSProfile([]string{
 		"cloudformation", "deploy",
@@ -187,11 +190,7 @@ func cmdEventsInboxDeploy(args []string, cio *IO) error {
 		"--template-file", tmpPath,
 		"--capabilities", "CAPABILITY_IAM",
 		"--no-fail-on-empty-changeset",
-		"--parameter-overrides",
-		"DomainName=" + dom,
-		"HostedZoneId=" + zid,
-		"IngestToken=" + ingestToken,
-		"QueueName=" + *queueName,
+		"--parameter-overrides", "file://" + paramsPath,
 	}, *profile)
 
 	cio.printf("Deploying CloudFormation stack %s in %s (%s)...\n", *stackName, reg, dom)
@@ -436,4 +435,41 @@ func randomHexToken(numBytes int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+type cfnParam struct {
+	ParameterKey   string
+	ParameterValue string
+}
+
+func writeTempFile0600(pattern, content string) (string, func(), error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return "", nil, err
+	}
+	p := f.Name()
+	cleanup := func() { _ = os.Remove(p) }
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", nil, err
+	}
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return p, cleanup, nil
+}
+
+func writeCFNParamsTempFile(pattern string, params []cfnParam) (string, func(), error) {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return "", nil, err
+	}
+	return writeTempFile0600(pattern, string(raw))
 }

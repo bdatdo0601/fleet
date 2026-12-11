@@ -39,8 +39,92 @@ func TestEventsInboxPolicyAndTemplateCLI(t *testing.T) {
 	if rc != 0 {
 		t.Fatalf("inbox-template failed rc=%d err=%s", rc, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "SQS-SendMessage") || !strings.Contains(out.String(), "DomainName:") || !strings.Contains(out.String(), "MinLength: 1") {
+	if !strings.Contains(out.String(), "AWS::SQS::Queue") || !strings.Contains(out.String(), "POST /in/{token}/github") || !strings.Contains(out.String(), "DomainName:") || !strings.Contains(out.String(), "MinLength: 1") {
 		t.Fatalf("unexpected template output")
+	}
+}
+
+func TestEventsInboxDeployPassesTokenViaTempFile(t *testing.T) {
+	binDir := t.TempDir()
+	captureArgv := filepath.Join(binDir, "argv.txt")
+	captureParams := filepath.Join(binDir, "params.json")
+	captureMode := filepath.Join(binDir, "mode.txt")
+	awsShim := filepath.Join(binDir, "aws")
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = "cloudformation" ] && [ "$2" = "deploy" ]; then
+  printf '%s\n' "$@" > "` + captureArgv + `"
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--parameter-overrides" ]; then
+      p="${a#file://}"
+      stat -f '%Lp' "$p" > "` + captureMode + `" 2>/dev/null || stat -c '%a' "$p" > "` + captureMode + `"
+      cp "$p" "` + captureParams + `"
+    fi
+    prev="$a"
+  done
+  exit 0
+fi
+if [ "$1" = "cloudformation" ] && [ "$2" = "describe-stacks" ]; then
+  printf '[{"OutputKey":"QueueUrl","OutputValue":"https://sqs.us-east-1.amazonaws.com/123/q"},{"OutputKey":"QueueArn","OutputValue":"arn:aws:sqs:us-east-1:123:q"}]\n'
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(awsShim, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+
+	secretTok := "super-secret-ingest-token-123456"
+	var out, errBuf bytes.Buffer
+	rc := Run([]string{
+		"events", "inbox-deploy",
+		"--domain", "inbox.example.com",
+		"--region", "us-east-1",
+		"--zone-id", "Z123456",
+		"--token", secretTok,
+	}, &IO{
+		Stdin:  strings.NewReader(""),
+		Stdout: &out,
+		Stderr: &errBuf,
+	})
+	if rc != 0 {
+		t.Fatalf("events inbox-deploy failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+	argvBytes, err := os.ReadFile(captureArgv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(argvBytes), secretTok) {
+		t.Fatalf("IngestToken leaked into aws argv: %s", string(argvBytes))
+	}
+	if !strings.Contains(string(argvBytes), "file://") {
+		t.Fatalf("expected file:// parameter overrides in argv, got: %s", string(argvBytes))
+	}
+	modeBytes, err := os.ReadFile(captureMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(modeBytes)) != "600" {
+		t.Fatalf("expected 0600 params temp file, got mode %q", strings.TrimSpace(string(modeBytes)))
+	}
+	paramsBytes, err := os.ReadFile(captureParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var params []cfnParam
+	if err := json.Unmarshal(paramsBytes, &params); err != nil {
+		t.Fatalf("decode params json: %v", err)
+	}
+	found := false
+	for _, p := range params {
+		if p.ParameterKey == "IngestToken" && p.ParameterValue == secretTok {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("IngestToken not found in temp params file: %+v", params)
 	}
 }
 

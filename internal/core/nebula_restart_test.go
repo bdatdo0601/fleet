@@ -80,4 +80,17 @@ func TestNebulaRestartRequestAndStatusLifecycle(t *testing.T) {
 	if err != nil || pending == nil || pending.ID != req2.ID {
 		t.Fatalf("expected req2 to be pending, got %+v err=%v", pending, err)
 	}
+
+	// Symlinked nebula-restart.req is rejected via O_NOFOLLOW instead of reading outside JSON.
+	symDir := t.TempDir()
+	outsideReq := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(outsideReq, []byte(`{"id":"sym-1","reason":"manual","by":"evil","requested_at":"2026-12-01T00:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideReq, filepath.Join(symDir, NebulaRestartReqFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PendingNebulaRestart(symDir); err == nil {
+		t.Fatal("expected PendingNebulaRestart to reject symlinked request file")
+	}
 }

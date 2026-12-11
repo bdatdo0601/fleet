@@ -6,6 +6,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -24,9 +25,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import nebulanet.Client
 import nebulanet.Nebulanet
@@ -38,7 +43,12 @@ import java.io.File
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
 enum class CharmState {
@@ -111,24 +121,32 @@ class CharmController(private val appContext: Context) {
     )
     val uiState: StateFlow<CharmUiState> = _uiState.asStateFlow()
 
-    private var keypair: LocalKeypair? = null
-    private var config: CharmConfig? = null
-    private var client: Client? = null
-    private var sseHandle: StreamHandle? = null
-    private var activeTopicId: String = ""
-    private var streamingBuffer = StringBuilder()
-    private var speechHints: List<String> = listOf("Fleet", "Charm", "Nebula", "Rex")
-    private var activeSttSession: SttMode? = null
+    @Volatile private var keypair: LocalKeypair? = null
+    @Volatile private var config: CharmConfig? = null
+    @Volatile private var client: Client? = null
+    @Volatile private var sseHandle: StreamHandle? = null
+    @Volatile private var activeTopicId: String = ""
+    private val streamingBuffer = StringBuilder()
+    private val bufferLock = Any()
+    @Volatile private var speechHints: List<String> = listOf("Fleet", "Charm", "Nebula", "Rex")
+    @Volatile private var activeSttSession: SttMode? = null
+
+    private val configLock = Any()
+    private val connectionMutex = Mutex()
+    private val pendingAutoListen = AtomicBoolean(false)
+    private val shutdownStarted = AtomicBoolean(false)
 
     private var recordTimeoutJob: Job? = null
     private var idleDisconnectJob: Job? = null
     private var speakJob: Job? = null
-    private var pendingAutoListen = false
 
+    private val mediaExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "CharmMediaPlayer").apply { isDaemon = true }
+    }
     private var mediaPlayer: MediaPlayer? = null
     private var audioFocusReq: AudioFocusRequest? = null
     private var tts: TextToSpeech? = null
-    private var ttsReady = false
+    @Volatile private var ttsReady = false
 
     private val speechAudioAttributes: AudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -184,32 +202,39 @@ class CharmController(private val appContext: Context) {
 
     private fun reloadConfigInternal(kp: LocalKeypair?) {
         val cfg = CharmConfigStore.loadConfig(appContext)
-        config = cfg
         val keyHint = kp?.publicKeyPem
             ?.lines()
             ?.firstOrNull { !it.startsWith("-----") && it.isNotBlank() }
             ?.take(12)
             .orEmpty()
 
-        if (cfg == null) {
-            pendingAutoListen = false
-            _uiState.value = _uiState.value.copy(
-                state = CharmState.UNCONFIGURED,
-                caption = "Push charm_config.json via ADB",
-                subStatus = if (keyHint.isNotEmpty()) "Key: $keyHint..." else "No config",
-                publicKeyShort = keyHint,
-            )
-            return
+        val shouldAutoListen = synchronized(configLock) {
+            config = cfg
+            if (cfg == null) {
+                pendingAutoListen.set(false)
+                _uiState.update {
+                    it.copy(
+                        state = CharmState.UNCONFIGURED,
+                        caption = "Push charm_config.json via ADB",
+                        subStatus = if (keyHint.isNotEmpty()) "Key: $keyHint..." else "No config",
+                        publicKeyShort = keyHint,
+                    )
+                }
+                return
+            }
+
+            _uiState.update {
+                it.copy(
+                    state = CharmState.IDLE,
+                    caption = "Tap orb to talk",
+                    subStatus = cfg.deviceName,
+                    publicKeyShort = keyHint,
+                )
+            }
+            pendingAutoListen.getAndSet(false)
         }
 
-        _uiState.value = _uiState.value.copy(
-            state = CharmState.IDLE,
-            caption = "Tap orb to talk",
-            subStatus = cfg.deviceName,
-            publicKeyShort = keyHint,
-        )
-        if (pendingAutoListen) {
-            pendingAutoListen = false
+        if (shouldAutoListen) {
             scope.launch {
                 if (_uiState.value.state == CharmState.IDLE) {
                     startListening()
@@ -223,17 +248,20 @@ class CharmController(private val appContext: Context) {
             onNeedPermission()
             return
         }
-        when (_uiState.value.state) {
-            CharmState.UNCONFIGURED -> {
-                if (config == null) {
-                    pendingAutoListen = true
-                }
+        val state = synchronized(configLock) {
+            val cur = _uiState.value.state
+            if (cur == CharmState.UNCONFIGURED && config == null) {
+                pendingAutoListen.set(true)
             }
+            cur
+        }
+        when (state) {
             CharmState.IDLE, CharmState.ERROR -> startListening()
             CharmState.SPEAKING -> {
                 stopSpeaking()
                 startListening()
             }
+            CharmState.UNCONFIGURED,
             CharmState.CONNECTING,
             CharmState.LISTENING,
             CharmState.THINKING,
@@ -282,44 +310,59 @@ class CharmController(private val appContext: Context) {
         speechInput.cancel()
         recorder.cancel()
         activeSttSession = null
-        _uiState.value = _uiState.value.copy(
-            state = CharmState.IDLE,
-            liveTranscript = "",
-            caption = "Recording cancelled",
-            subStatus = statusTag(),
-        )
+        _uiState.update {
+            it.copy(
+                state = CharmState.IDLE,
+                liveTranscript = "",
+                caption = "Recording cancelled",
+                subStatus = statusTag(),
+            )
+        }
     }
 
     fun toggleSttMode() {
-        val next = if (_uiState.value.sttMode == SttMode.FLEET_WHISPER) {
-            SttMode.ANDROID_SPEECH
-        } else {
-            SttMode.FLEET_WHISPER
-        }
-        prefs.edit().putString(KEY_STT_MODE, next.name).apply()
-        _uiState.value = _uiState.value.copy(
-            sttMode = next,
-            caption = if (next == SttMode.FLEET_WHISPER) {
-                "Mac Whisper · Tap orb to talk"
+        var chosen = SttMode.FLEET_WHISPER
+        _uiState.update { cur ->
+            val next = if (cur.sttMode == SttMode.FLEET_WHISPER) {
+                SttMode.ANDROID_SPEECH
             } else {
-                "Watch STT · Tap orb to talk"
-            },
-        )
+                SttMode.FLEET_WHISPER
+            }
+            chosen = next
+            cur.copy(
+                sttMode = next,
+                caption = if (next == SttMode.FLEET_WHISPER) {
+                    "Mac Whisper · Tap orb to talk"
+                } else {
+                    "Watch STT · Tap orb to talk"
+                },
+            )
+        }
+        prefs.edit().putString(KEY_STT_MODE, chosen.name).apply()
     }
 
     fun toggleSound() {
-        val next = !_uiState.value.soundEnabled
-        prefs.edit().putBoolean(KEY_SOUND_ENABLED, next).apply()
-        if (!next && _uiState.value.state == CharmState.SPEAKING) {
-            stopSpeaking()
-            _uiState.value = _uiState.value.copy(
-                soundEnabled = false,
-                state = CharmState.IDLE,
-                subStatus = statusTag(),
-            )
-            return
+        var nextEnabled = true
+        var stopActiveSpeech = false
+        _uiState.update { cur ->
+            val next = !cur.soundEnabled
+            nextEnabled = next
+            if (!next && cur.state == CharmState.SPEAKING) {
+                stopActiveSpeech = true
+                cur.copy(
+                    soundEnabled = false,
+                    state = CharmState.IDLE,
+                    subStatus = statusTag(),
+                )
+            } else {
+                stopActiveSpeech = false
+                cur.copy(soundEnabled = next)
+            }
         }
-        _uiState.value = _uiState.value.copy(soundEnabled = next)
+        prefs.edit().putBoolean(KEY_SOUND_ENABLED, nextEnabled).apply()
+        if (stopActiveSpeech) {
+            stopSpeaking()
+        }
     }
 
     fun startNewConversation() {
@@ -327,15 +370,17 @@ class CharmController(private val appContext: Context) {
         if (current == CharmState.LISTENING || current == CharmState.CONNECTING) return
         stopSpeaking()
         activeTopicId = ""
-        streamingBuffer.clear()
-        _uiState.value = _uiState.value.copy(
-            state = CharmState.IDLE,
-            topicId = "",
-            liveTranscript = "",
-            lastSpokenText = "",
-            caption = "New conversation",
-            subStatus = statusTag(),
-        )
+        clearStreamingBuffer()
+        _uiState.update {
+            it.copy(
+                state = CharmState.IDLE,
+                topicId = "",
+                liveTranscript = "",
+                lastSpokenText = "",
+                caption = "New conversation",
+                subStatus = statusTag(),
+            )
+        }
     }
 
     fun replayTurn(turn: ChatTurn) {
@@ -366,14 +411,14 @@ class CharmController(private val appContext: Context) {
     fun refreshApprovals() {
         val cfg = config ?: return
         val kp = keypair ?: return
-        _uiState.value = _uiState.value.copy(approvalsLoading = true)
+        _uiState.update { it.copy(approvalsLoading = true) }
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val activeClient = ensureConnected(cfg, kp)
                 refreshPendingApprovals(activeClient)
             }.onFailure { err ->
                 Log.w(TAG, "Approval refresh failed", err)
-                _uiState.value = _uiState.value.copy(approvalsLoading = false)
+                _uiState.update { it.copy(approvalsLoading = false) }
             }
         }
     }
@@ -387,11 +432,12 @@ class CharmController(private val appContext: Context) {
         }
 
         val decision = if (approve) "approve" else "deny"
-        val remaining = _uiState.value.pendingApprovals.filterNot { it.id == approvalId }
-        _uiState.value = _uiState.value.copy(
-            pendingApprovals = remaining,
-            subStatus = if (approve) "Approved" else "Denied",
-        )
+        _uiState.update { cur ->
+            cur.copy(
+                pendingApprovals = cur.pendingApprovals.filterNot { it.id == approvalId },
+                subStatus = if (approve) "Approved" else "Denied",
+            )
+        }
 
         scope.launch(Dispatchers.IO) {
             runCatching {
@@ -404,10 +450,12 @@ class CharmController(private val appContext: Context) {
             }.onFailure { err ->
                 Log.e(TAG, "Approval decide failed", err)
                 refreshPendingApprovals(activeClient)
-                _uiState.value = _uiState.value.copy(
-                    state = CharmState.ERROR,
-                    caption = err.message?.take(80) ?: "Approval failed",
-                )
+                _uiState.update {
+                    it.copy(
+                        state = CharmState.ERROR,
+                        caption = err.message?.take(80) ?: "Approval failed",
+                    )
+                }
             }
         }
     }
@@ -436,26 +484,49 @@ class CharmController(private val appContext: Context) {
             speechInput.cancel()
             recorder.cancel()
             activeSttSession = null
-            _uiState.value = _uiState.value.copy(
-                state = CharmState.IDLE,
-                liveTranscript = "",
-                caption = "Cancelled",
-                subStatus = statusTag(),
-            )
+            _uiState.update {
+                it.copy(
+                    state = CharmState.IDLE,
+                    liveTranscript = "",
+                    caption = "Cancelled",
+                    subStatus = statusTag(),
+                )
+            }
         }
         if (_uiState.value.state == CharmState.IDLE || _uiState.value.state == CharmState.ERROR) {
             scheduleIdleDisconnect(delayMs = 15_000L)
         }
     }
 
+    fun cancelSpeechInputOnMain() {
+        runCatching {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                speechInput.cancel()
+            }
+        }
+    }
+
     fun shutdown() {
+        if (!shutdownStarted.compareAndSet(false, true)) return
         recordTimeoutJob?.cancel()
         idleDisconnectJob?.cancel()
         stopSpeaking()
-        speechInput.cancel()
+        cancelSpeechInputOnMain()
         recorder.cancel()
         runCatching { tts?.shutdown() }
-        disconnectInternal()
+        runBlocking {
+            connectionMutex.withLock {
+                disconnectInternalLocked()
+            }
+        }
+        runCatching {
+            if (!mediaExecutor.isShutdown) {
+                mediaExecutor.submit {
+                    mediaPlayer?.let { releaseSpecificPlayer(it) }
+                }.get(2, TimeUnit.SECONDS)
+            }
+        }
+        runCatching { mediaExecutor.shutdownNow() }
         scope.cancel()
     }
 
@@ -471,33 +542,38 @@ class CharmController(private val appContext: Context) {
 
     private fun startAndroidSpeechListening() {
         activeSttSession = SttMode.ANDROID_SPEECH
-        _uiState.value = _uiState.value.copy(
-            state = CharmState.LISTENING,
-            liveTranscript = "",
-            caption = "Listening... Tap Send when done",
-            subStatus = "Watch STT",
-        )
+        _uiState.update {
+            it.copy(
+                state = CharmState.LISTENING,
+                liveTranscript = "",
+                caption = "Listening... Tap Send when done",
+                subStatus = "Watch STT",
+            )
+        }
 
         val started = speechInput.start(
             biasingStrings = speechHints,
             onPartial = { partial ->
-                if (_uiState.value.state == CharmState.LISTENING) {
-                    _uiState.value = _uiState.value.copy(
-                        liveTranscript = partial,
-                        caption = partial,
-                    )
+                _uiState.update { cur ->
+                    if (cur.state == CharmState.LISTENING) {
+                        cur.copy(liveTranscript = partial, caption = partial)
+                    } else {
+                        cur
+                    }
                 }
             },
             onFinal = { text ->
                 recordTimeoutJob?.cancel()
                 activeSttSession = null
                 if (text.isBlank()) {
-                    _uiState.value = _uiState.value.copy(
-                        state = CharmState.IDLE,
-                        liveTranscript = "",
-                        caption = "Didn't catch that",
-                        subStatus = statusTag(),
-                    )
+                    _uiState.update {
+                        it.copy(
+                            state = CharmState.IDLE,
+                            liveTranscript = "",
+                            caption = "Didn't catch that",
+                            subStatus = statusTag(),
+                        )
+                    }
                 } else {
                     sendTextTurn(text)
                 }
@@ -506,12 +582,14 @@ class CharmController(private val appContext: Context) {
                 recordTimeoutJob?.cancel()
                 activeSttSession = null
                 Log.w(TAG, "Android Speech error: $errMsg")
-                _uiState.value = _uiState.value.copy(
-                    state = CharmState.ERROR,
-                    liveTranscript = "",
-                    caption = errMsg,
-                    subStatus = statusTag(),
-                )
+                _uiState.update {
+                    it.copy(
+                        state = CharmState.ERROR,
+                        liveTranscript = "",
+                        caption = errMsg,
+                        subStatus = statusTag(),
+                    )
+                }
             },
         )
         if (!started) {
@@ -528,19 +606,18 @@ class CharmController(private val appContext: Context) {
         }.onFailure { err ->
             activeSttSession = null
             Log.e(TAG, "Failed to start audio recorder", err)
-            _uiState.value = _uiState.value.copy(
-                state = CharmState.ERROR,
-                caption = "Mic unavailable",
-            )
+            _uiState.update { it.copy(state = CharmState.ERROR, caption = "Mic unavailable") }
             return
         }
 
-        _uiState.value = _uiState.value.copy(
-            state = CharmState.LISTENING,
-            liveTranscript = "",
-            caption = "Tap Send or double-tap orb",
-            subStatus = "Recording · Mac Whisper",
-        )
+        _uiState.update {
+            it.copy(
+                state = CharmState.LISTENING,
+                liveTranscript = "",
+                caption = "Tap Send or double-tap orb",
+                subStatus = "Recording · Mac Whisper",
+            )
+        }
         armRecordTimeout()
     }
 
@@ -557,7 +634,7 @@ class CharmController(private val appContext: Context) {
     private fun stopListeningAndSend() {
         recordTimeoutJob?.cancel()
         if (activeSttSession == SttMode.ANDROID_SPEECH) {
-            _uiState.value = _uiState.value.copy(subStatus = "Finalizing...")
+            _uiState.update { it.copy(subStatus = "Finalizing...") }
             speechInput.stopAndFinalize()
             return
         }
@@ -565,21 +642,23 @@ class CharmController(private val appContext: Context) {
         activeSttSession = null
         val audioBytes = runCatching { recorder.stopAndReadBytes() }.getOrElse { err ->
             Log.e(TAG, "Failed to read recorded clip", err)
-            _uiState.value = _uiState.value.copy(state = CharmState.ERROR, caption = "Recording failed")
+            _uiState.update { it.copy(state = CharmState.ERROR, caption = "Recording failed") }
             return
         }
         if (audioBytes.size < 256) {
-            _uiState.value = _uiState.value.copy(
-                state = CharmState.IDLE,
-                caption = "Tap orb to talk",
-                subStatus = statusTag(),
-            )
+            _uiState.update {
+                it.copy(
+                    state = CharmState.IDLE,
+                    caption = "Tap orb to talk",
+                    subStatus = statusTag(),
+                )
+            }
             return
         }
 
         val cfg = config ?: return
         val kp = keypair ?: return
-        streamingBuffer.clear()
+        clearStreamingBuffer()
         appendChatTurn(
             ChatTurn(
                 id = "local-voice-${orderSeq.getAndIncrement()}",
@@ -590,11 +669,13 @@ class CharmController(private val appContext: Context) {
                 orderKey = orderSeq.getAndIncrement(),
             ),
         )
-        _uiState.value = _uiState.value.copy(
-            state = CharmState.CONNECTING,
-            caption = if (client == null) "Connecting..." else "Sending audio...",
-            subStatus = cfg.deviceName,
-        )
+        _uiState.update {
+            it.copy(
+                state = CharmState.CONNECTING,
+                caption = if (client == null) "Connecting..." else "Sending audio...",
+                subStatus = cfg.deviceName,
+            )
+        }
 
         scope.launch(Dispatchers.IO) {
             runCatching {
@@ -603,11 +684,13 @@ class CharmController(private val appContext: Context) {
                 if (!hadClient) {
                     syncConnectedContext(activeClient, cfg.channel)
                 }
-                _uiState.value = _uiState.value.copy(
-                    state = CharmState.THINKING,
-                    caption = "Transcribing on Mac...",
-                    localIp = activeClient.localIP(),
-                )
+                _uiState.update {
+                    it.copy(
+                        state = CharmState.THINKING,
+                        caption = "Transcribing on Mac...",
+                        localIp = activeClient.localIP(),
+                    )
+                }
 
                 val uploadResp = activeClient.uploadFile(
                     "/v1/assistant/files",
@@ -629,7 +712,7 @@ class CharmController(private val appContext: Context) {
     private fun sendTextTurn(transcript: String) {
         val cfg = config ?: return
         val kp = keypair ?: return
-        streamingBuffer.clear()
+        clearStreamingBuffer()
         appendChatTurn(
             ChatTurn(
                 id = "local-${orderSeq.getAndIncrement()}",
@@ -640,22 +723,26 @@ class CharmController(private val appContext: Context) {
                 orderKey = orderSeq.getAndIncrement(),
             ),
         )
-        _uiState.value = _uiState.value.copy(
-            state = if (client == null) CharmState.CONNECTING else CharmState.THINKING,
-            liveTranscript = "",
-            caption = transcript,
-            subStatus = if (client == null) "Connecting..." else "Thinking...",
-        )
+        _uiState.update {
+            it.copy(
+                state = if (client == null) CharmState.CONNECTING else CharmState.THINKING,
+                liveTranscript = "",
+                caption = transcript,
+                subStatus = if (client == null) "Connecting..." else "Thinking...",
+            )
+        }
 
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val hadClient = client != null
                 val activeClient = ensureConnected(cfg, kp)
-                _uiState.value = _uiState.value.copy(
-                    state = CharmState.THINKING,
-                    localIp = activeClient.localIP(),
-                    subStatus = "Thinking...",
-                )
+                _uiState.update {
+                    it.copy(
+                        state = CharmState.THINKING,
+                        localIp = activeClient.localIP(),
+                        subStatus = "Thinking...",
+                    )
+                }
                 if (!hadClient) {
                     syncConnectedContext(activeClient, cfg.channel)
                 }
@@ -715,55 +802,86 @@ class CharmController(private val appContext: Context) {
                 ),
             )
         }
-        _uiState.value = _uiState.value.copy(
-            state = CharmState.THINKING,
-            topicId = activeTopicId,
-            caption = "Thinking...",
-            subStatus = statusTag(),
-        )
+        _uiState.update {
+            it.copy(
+                state = CharmState.THINKING,
+                topicId = activeTopicId,
+                caption = "Thinking...",
+                subStatus = statusTag(),
+            )
+        }
     }
 
     private fun handleTurnFailure(err: Throwable) {
         Log.e(TAG, "Watch turn failed", err)
-        _uiState.value = _uiState.value.copy(
-            state = CharmState.ERROR,
-            caption = err.message?.take(80) ?: "Send failed",
-            subStatus = statusTag(),
-        )
+        _uiState.update {
+            it.copy(
+                state = CharmState.ERROR,
+                caption = err.message?.take(80) ?: "Send failed",
+                subStatus = statusTag(),
+            )
+        }
         scheduleIdleDisconnect()
     }
 
-    private fun ensureConnected(cfg: CharmConfig, kp: LocalKeypair): Client {
-        client?.let { existing ->
-            if (sseHandle != null) return existing
-        }
-        disconnectInternal()
-        val resolvedYaml = cfg.resolveNebulaYaml(kp.privateKeyPem)
-        val created = Nebulanet.newClient(resolvedYaml, cfg.baseUrl, cfg.tlsCaPem, 15_000L)
-        client = created
-        sseHandle = created.startSSE("/v1/assistant/stream", object : SSEHandler {
-            override fun onEvent(eventType: String, data: String) {
-                handleSseEvent(cfg.channel, eventType, data)
+    private suspend fun ensureConnected(cfg: CharmConfig, kp: LocalKeypair): Client {
+        return connectionMutex.withLock {
+            val existing = client
+            if (existing != null && sseHandle != null) {
+                return@withLock existing
             }
-
-            override fun onError(errMsg: String) {
-                Log.w(TAG, "SSE error: $errMsg")
-                scope.launch {
-                    sseHandle = null
-                    if (_uiState.value.state == CharmState.THINKING) {
-                        _uiState.value = _uiState.value.copy(
-                            state = CharmState.ERROR,
-                            caption = "Stream interrupted",
-                        )
+            disconnectInternalLocked()
+            val resolvedYaml = cfg.resolveNebulaYaml(kp.privateKeyPem)
+            val created = Nebulanet.newClient(resolvedYaml, cfg.baseUrl, cfg.tlsCaPem, 15_000L)
+            val handleRef = AtomicReference<StreamHandle?>(null)
+            val closedBeforeAttach = AtomicBoolean(false)
+            try {
+                val createdHandle = created.startSSE("/v1/assistant/stream", object : SSEHandler {
+                    override fun onEvent(eventType: String, data: String) {
+                        handleSseEvent(cfg.channel, eventType, data)
                     }
-                }
-            }
 
-            override fun onClose() {
+                    override fun onError(errMsg: String) {
+                        Log.w(TAG, "SSE error: $errMsg")
+                        scope.launch {
+                            val h = handleRef.get()
+                            if (h == null) {
+                                closedBeforeAttach.set(true)
+                            } else if (sseHandle === h) {
+                                sseHandle = null
+                            }
+                            _uiState.update { cur ->
+                                if (cur.state == CharmState.THINKING) {
+                                    cur.copy(state = CharmState.ERROR, caption = "Stream interrupted")
+                                } else {
+                                    cur
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onClose() {
+                        scope.launch {
+                            val h = handleRef.get()
+                            if (h == null) {
+                                closedBeforeAttach.set(true)
+                            } else if (sseHandle === h) {
+                                sseHandle = null
+                            }
+                        }
+                    }
+                })
+                handleRef.set(createdHandle)
+                client = created
+                sseHandle = if (closedBeforeAttach.get()) null else createdHandle
+                created
+            } catch (err: Throwable) {
+                runCatching { created.close() }
+                client = null
                 sseHandle = null
+                throw err
             }
-        })
-        return created
+        }
     }
 
     private fun syncConnectedContext(activeClient: Client, channel: String) {
@@ -783,7 +901,7 @@ class CharmController(private val appContext: Context) {
         }
         if (parsed.isNotEmpty()) {
             speechHints = parsed
-            _uiState.value = _uiState.value.copy(speechHintsCount = parsed.size)
+            _uiState.update { it.copy(speechHintsCount = parsed.size) }
         }
     }
 
@@ -819,8 +937,22 @@ class CharmController(private val appContext: Context) {
         }
         if (history.isEmpty()) return
         scope.launch {
-            val merged = mergeHistoryTurns(_uiState.value.messages, history)
-            _uiState.value = _uiState.value.copy(messages = merged)
+            _uiState.update { cur ->
+                cur.copy(messages = mergeHistoryTurns(cur.messages, history))
+            }
+        }
+    }
+
+    private fun clearStreamingBuffer() {
+        synchronized(bufferLock) {
+            streamingBuffer.clear()
+        }
+    }
+
+    private fun appendStreamingDelta(delta: String): String {
+        return synchronized(bufferLock) {
+            streamingBuffer.append(delta)
+            streamingBuffer.toString()
         }
     }
 
@@ -842,8 +974,9 @@ class CharmController(private val appContext: Context) {
                 val decidedId = aprObj.optString("id", "")
                 scope.launch {
                     if (decidedId.isNotEmpty()) {
-                        val updated = _uiState.value.pendingApprovals.filterNot { it.id == decidedId }
-                        _uiState.value = _uiState.value.copy(pendingApprovals = updated)
+                        _uiState.update { cur ->
+                            cur.copy(pendingApprovals = cur.pendingApprovals.filterNot { it.id == decidedId })
+                        }
                     }
                 }
                 client?.let { active ->
@@ -868,37 +1001,42 @@ class CharmController(private val appContext: Context) {
                 if (activeTopicId.isEmpty() && evTopic.isNotEmpty()) {
                     activeTopicId = evTopic
                 }
-                streamingBuffer.clear()
+                clearStreamingBuffer()
                 scope.launch {
-                    _uiState.value = _uiState.value.copy(
-                        state = CharmState.THINKING,
-                        topicId = activeTopicId,
-                        caption = "Thinking...",
-                    )
+                    _uiState.update {
+                        it.copy(
+                            state = CharmState.THINKING,
+                            topicId = activeTopicId,
+                            caption = "Thinking...",
+                        )
+                    }
                 }
             }
             "tool_start" -> {
                 val toolName = ev.optJSONObject("data")?.optString("name", "").orEmpty()
                 if (toolName.isNotEmpty()) {
                     scope.launch {
-                        _uiState.value = _uiState.value.copy(
-                            state = CharmState.THINKING,
-                            subStatus = toolName,
-                        )
+                        _uiState.update {
+                            it.copy(
+                                state = CharmState.THINKING,
+                                subStatus = toolName,
+                            )
+                        }
                     }
                 }
             }
             "delta" -> {
                 val delta = ev.optJSONObject("data")?.optString("delta", "").orEmpty()
                 if (delta.isNotEmpty()) {
-                    streamingBuffer.append(delta)
-                    val preview = stripSpeakTags(streamingBuffer.toString())
+                    val preview = stripSpeakTags(appendStreamingDelta(delta))
                     if (preview.isNotEmpty()) {
                         scope.launch {
-                            _uiState.value = _uiState.value.copy(
-                                state = CharmState.THINKING,
-                                caption = preview,
-                            )
+                            _uiState.update {
+                                it.copy(
+                                    state = CharmState.THINKING,
+                                    caption = preview,
+                                )
+                            }
                         }
                     }
                 }
@@ -934,7 +1072,7 @@ class CharmController(private val appContext: Context) {
                 if (msgTopic.isNotEmpty()) {
                     activeTopicId = msgTopic
                 }
-                streamingBuffer.clear()
+                clearStreamingBuffer()
                 scope.launch {
                     if (displayReply.isNotEmpty()) {
                         appendChatTurn(
@@ -949,16 +1087,24 @@ class CharmController(private val appContext: Context) {
                             ),
                         )
                     }
-                    _uiState.value = _uiState.value.copy(lastSpokenText = spokenReply)
-                    if (_uiState.value.soundEnabled) {
+                    var soundOn = true
+                    _uiState.update { cur ->
+                        soundOn = cur.soundEnabled
+                        if (soundOn) {
+                            cur.copy(lastSpokenText = spokenReply)
+                        } else {
+                            cur.copy(
+                                lastSpokenText = spokenReply,
+                                state = CharmState.IDLE,
+                                topicId = activeTopicId,
+                                caption = displayReply.ifEmpty { "Done" },
+                                subStatus = statusTag(),
+                            )
+                        }
+                    }
+                    if (soundOn) {
                         speakReply(spoken = spokenReply, displayCaption = displayReply)
                     } else {
-                        _uiState.value = _uiState.value.copy(
-                            state = CharmState.IDLE,
-                            topicId = activeTopicId,
-                            caption = displayReply.ifEmpty { "Done" },
-                            subStatus = statusTag(),
-                        )
                         scheduleIdleDisconnect()
                     }
                     client?.let { active ->
@@ -979,7 +1125,7 @@ class CharmController(private val appContext: Context) {
         }.getOrNull()
 
         if (raw == null) {
-            scope.launch { _uiState.value = _uiState.value.copy(approvalsLoading = false) }
+            scope.launch { _uiState.update { it.copy(approvalsLoading = false) } }
             return
         }
 
@@ -997,27 +1143,40 @@ class CharmController(private val appContext: Context) {
         }
 
         scope.launch {
-            val prevIds = _uiState.value.pendingApprovals.map { it.id }.toSet()
-            val hasNew = parsedList.any { it.id !in prevIds }
-            if (hasNew) {
+            var shouldVibrate = false
+            _uiState.update { cur ->
+                val prevIds = cur.pendingApprovals.map { it.id }.toSet()
+                val hasNew = parsedList.any { it.id !in prevIds }
+                shouldVibrate = hasNew
+                cur.copy(
+                    pendingApprovals = parsedList,
+                    approvalsLoading = false,
+                    approvalNoticeSeq = if (hasNew) cur.approvalNoticeSeq + 1 else cur.approvalNoticeSeq,
+                )
+            }
+            if (shouldVibrate) {
                 vibrateApprovalPrompt()
             }
-            _uiState.value = _uiState.value.copy(
-                pendingApprovals = parsedList,
-                approvalsLoading = false,
-                approvalNoticeSeq = if (hasNew) _uiState.value.approvalNoticeSeq + 1 else _uiState.value.approvalNoticeSeq,
-            )
         }
     }
 
     private fun addPendingApproval(approval: PendingApproval) {
-        val cur = _uiState.value.pendingApprovals
-        if (cur.any { it.id == approval.id }) return
-        vibrateApprovalPrompt()
-        _uiState.value = _uiState.value.copy(
-            pendingApprovals = listOf(approval) + cur,
-            approvalNoticeSeq = _uiState.value.approvalNoticeSeq + 1,
-        )
+        var added = false
+        _uiState.update { cur ->
+            if (cur.pendingApprovals.any { it.id == approval.id }) {
+                added = false
+                cur
+            } else {
+                added = true
+                cur.copy(
+                    pendingApprovals = listOf(approval) + cur.pendingApprovals,
+                    approvalNoticeSeq = cur.approvalNoticeSeq + 1,
+                )
+            }
+        }
+        if (added) {
+            vibrateApprovalPrompt()
+        }
     }
 
     private fun vibrateApprovalPrompt() {
@@ -1037,24 +1196,28 @@ class CharmController(private val appContext: Context) {
         val cleanSpoken = spoken.trim()
         val cleanDisplay = displayCaption.trim().ifEmpty { cleanSpoken }
         if (cleanSpoken.isBlank()) {
-            _uiState.value = _uiState.value.copy(
-                state = CharmState.IDLE,
-                caption = "Done",
-                subStatus = statusTag(),
-            )
+            _uiState.update {
+                it.copy(
+                    state = CharmState.IDLE,
+                    caption = "Done",
+                    subStatus = statusTag(),
+                )
+            }
             scheduleIdleDisconnect()
             return
         }
 
         stopSpeaking()
         requestSpeechAudioFocus()
-        _uiState.value = _uiState.value.copy(
-            state = CharmState.SPEAKING,
-            topicId = activeTopicId,
-            caption = cleanDisplay,
-            lastSpokenText = cleanSpoken,
-            subStatus = "Speaking · Tap to interrupt",
-        )
+        _uiState.update {
+            it.copy(
+                state = CharmState.SPEAKING,
+                topicId = activeTopicId,
+                caption = cleanDisplay,
+                lastSpokenText = cleanSpoken,
+                subStatus = "Speaking · Tap to interrupt",
+            )
+        }
 
         val activeClient = client
         if (activeClient == null) {
@@ -1083,9 +1246,7 @@ class CharmController(private val appContext: Context) {
                         speakOfflineFallback(remaining)
                         return@launch
                     }
-                    val played = withContext(Dispatchers.IO) {
-                        playAudioBytesSuspend(bytes, idx)
-                    }
+                    val played = playAudioBytesSuspend(bytes, idx)
                     if (!played) {
                         val remaining = chunks.subList(idx, chunks.size).joinToString(" ")
                         Log.w(TAG, "MediaPlayer failed for chunk $idx, using Android TTS")
@@ -1113,50 +1274,73 @@ class CharmController(private val appContext: Context) {
     }
 
     private suspend fun playAudioBytesSuspend(audioBytes: ByteArray, chunkIndex: Int): Boolean {
-        val outFile = File(appContext.cacheDir, "charm_tts_${chunkIndex % 2}.mp3")
-        outFile.writeBytes(audioBytes)
+        val outFile = withContext(Dispatchers.IO) {
+            File(appContext.cacheDir, "charm_tts_${chunkIndex % 2}.mp3").also {
+                it.writeBytes(audioBytes)
+            }
+        }
         return suspendCancellableCoroutine { cont ->
-            val player = MediaPlayer()
-            mediaPlayer = player
+            val playerRef = AtomicReference<MediaPlayer?>(null)
             cont.invokeOnCancellation {
                 runCatching {
-                    if (player.isPlaying) {
-                        player.stop()
+                    if (!mediaExecutor.isShutdown) {
+                        mediaExecutor.execute {
+                            val p = playerRef.getAndSet(null) ?: return@execute
+                            releaseSpecificPlayer(p)
+                        }
                     }
-                }
-                runCatching { player.release() }
-                if (mediaPlayer === player) {
-                    mediaPlayer = null
                 }
             }
-            runCatching {
-                player.setAudioAttributes(speechAudioAttributes)
-                player.setDataSource(outFile.absolutePath)
-                player.setOnCompletionListener {
-                    runCatching { player.release() }
-                    if (mediaPlayer === player) {
-                        mediaPlayer = null
+            val scheduled = runCatching {
+                mediaExecutor.execute {
+                    if (!cont.isActive) return@execute
+                    val player = MediaPlayer()
+                    playerRef.set(player)
+                    mediaPlayer = player
+                    runCatching {
+                        player.setAudioAttributes(speechAudioAttributes)
+                        player.setDataSource(outFile.absolutePath)
+                        player.setOnCompletionListener {
+                            runCatching {
+                                if (!mediaExecutor.isShutdown) {
+                                    mediaExecutor.execute {
+                                        playerRef.set(null)
+                                        releaseSpecificPlayer(player)
+                                    }
+                                }
+                            }
+                            if (cont.isActive) cont.resume(true)
+                        }
+                        player.setOnErrorListener { _, what, extra ->
+                            Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
+                            runCatching {
+                                if (!mediaExecutor.isShutdown) {
+                                    mediaExecutor.execute {
+                                        playerRef.set(null)
+                                        releaseSpecificPlayer(player)
+                                    }
+                                }
+                            }
+                            if (cont.isActive) cont.resume(false)
+                            true
+                        }
+                        player.prepare()
+                        if (!cont.isActive) {
+                            playerRef.set(null)
+                            releaseSpecificPlayer(player)
+                            return@execute
+                        }
+                        player.start()
+                    }.onFailure { err ->
+                        Log.w(TAG, "MediaPlayer prepare/start failed", err)
+                        playerRef.set(null)
+                        releaseSpecificPlayer(player)
+                        if (cont.isActive) cont.resume(false)
                     }
-                    if (cont.isActive) cont.resume(true)
                 }
-                player.setOnErrorListener { _, what, extra ->
-                    Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
-                    runCatching { player.release() }
-                    if (mediaPlayer === player) {
-                        mediaPlayer = null
-                    }
-                    if (cont.isActive) cont.resume(false)
-                    true
-                }
-                player.prepare()
-                player.start()
-            }.onFailure { err ->
-                Log.w(TAG, "MediaPlayer prepare/start failed", err)
-                runCatching { player.release() }
-                if (mediaPlayer === player) {
-                    mediaPlayer = null
-                }
-                if (cont.isActive) cont.resume(false)
+            }.isSuccess
+            if (!scheduled && cont.isActive) {
+                cont.resume(false)
             }
         }
     }
@@ -1183,11 +1367,20 @@ class CharmController(private val appContext: Context) {
     private fun finishSpeaking() {
         releaseMediaPlayer()
         abandonSpeechAudioFocus()
-        if (_uiState.value.state == CharmState.SPEAKING) {
-            _uiState.value = _uiState.value.copy(
-                state = CharmState.IDLE,
-                subStatus = statusTag(),
-            )
+        var transitionedToIdle = false
+        _uiState.update { cur ->
+            if (cur.state == CharmState.SPEAKING) {
+                transitionedToIdle = true
+                cur.copy(
+                    state = CharmState.IDLE,
+                    subStatus = statusTag(),
+                )
+            } else {
+                transitionedToIdle = false
+                cur
+            }
+        }
+        if (transitionedToIdle) {
             scheduleIdleDisconnect()
         }
     }
@@ -1200,16 +1393,25 @@ class CharmController(private val appContext: Context) {
         runCatching { tts?.stop() }
     }
 
-    private fun releaseMediaPlayer() {
-        mediaPlayer?.let { player ->
-            runCatching {
-                if (player.isPlaying) {
-                    player.stop()
-                }
+    private fun releaseSpecificPlayer(player: MediaPlayer) {
+        runCatching {
+            if (player.isPlaying) {
+                player.stop()
             }
-            runCatching { player.release() }
         }
-        mediaPlayer = null
+        runCatching { player.release() }
+        if (mediaPlayer === player) {
+            mediaPlayer = null
+        }
+    }
+
+    private fun releaseMediaPlayer() {
+        if (mediaExecutor.isShutdown) return
+        runCatching {
+            mediaExecutor.execute {
+                mediaPlayer?.let { releaseSpecificPlayer(it) }
+            }
+        }
     }
 
     private fun requestSpeechAudioFocus() {
@@ -1231,67 +1433,26 @@ class CharmController(private val appContext: Context) {
     }
 
     private fun appendChatTurn(turn: ChatTurn) {
-        val current = _uiState.value.messages.toMutableList()
-        val existingIdx = current.indexOfFirst { it.id == turn.id }
-        if (existingIdx >= 0) {
-            val old = current[existingIdx]
-            current[existingIdx] = turn.copy(
-                spokenText = turn.spokenText.ifEmpty { old.spokenText },
-                serverId = minOf(turn.serverId, old.serverId),
-                orderKey = if (old.orderKey > 0L) old.orderKey else turn.orderKey,
-            )
-        } else {
-            if (turn.role == "user" && !turn.id.startsWith("local-")) {
-                val localIdx = current.indexOfFirst {
-                    it.id.startsWith("local-") && it.role == "user"
-                }
-                if (localIdx >= 0) {
-                    current[localIdx] = turn
-                    _uiState.value = _uiState.value.copy(
-                        messages = current.sortedWith(TURN_COMPARATOR).takeLast(MAX_HISTORY_TURNS),
-                    )
-                    return
-                }
-            }
-            current.add(turn)
+        _uiState.update { cur ->
+            cur.copy(messages = mergeAppendedTurn(cur.messages, turn))
         }
-        _uiState.value = _uiState.value.copy(
-            messages = current.sortedWith(TURN_COMPARATOR).takeLast(MAX_HISTORY_TURNS),
-        )
-    }
-
-    private fun mergeHistoryTurns(existing: List<ChatTurn>, fetched: List<ChatTurn>): List<ChatTurn> {
-        val byId = LinkedHashMap<String, ChatTurn>()
-        for (t in fetched) {
-            byId[t.id] = t
-        }
-        for (t in existing) {
-            if (t.id.startsWith("local-") && fetched.any { it.role == "user" && it.text == t.text }) {
-                continue
-            }
-            val prev = byId[t.id]
-            byId[t.id] = if (prev != null) {
-                prev.copy(spokenText = prev.spokenText.ifEmpty { t.spokenText })
-            } else {
-                t
-            }
-        }
-        return byId.values.sortedWith(TURN_COMPARATOR).takeLast(MAX_HISTORY_TURNS)
     }
 
     private fun scheduleIdleDisconnect(delayMs: Long = IDLE_DISCONNECT_MS) {
         idleDisconnectJob?.cancel()
         idleDisconnectJob = scope.launch(Dispatchers.IO) {
             delay(delayMs)
-            val s = _uiState.value.state
-            if (s == CharmState.IDLE || s == CharmState.ERROR) {
-                disconnectInternal()
-                _uiState.value = _uiState.value.copy(localIp = "")
+            connectionMutex.withLock {
+                val s = _uiState.value.state
+                if (s == CharmState.IDLE || s == CharmState.ERROR) {
+                    disconnectInternalLocked()
+                    _uiState.update { it.copy(localIp = "") }
+                }
             }
         }
     }
 
-    private fun disconnectInternal() {
+    private fun disconnectInternalLocked() {
         runCatching { sseHandle?.stop() }
         sseHandle = null
         runCatching { client?.close() }
@@ -1303,58 +1464,7 @@ class CharmController(private val appContext: Context) {
         return if (activeTopicId.isNotEmpty()) "$dev · live" else dev
     }
 
-    private fun stripSpeakTags(raw: String): String {
-        return raw
-            .replace(SPEAK_START_REGEX, "")
-            .replace(SPEAK_END_REGEX, " ")
-            .trim()
-    }
-
-    private fun splitSpokenSentences(text: String, maxChunkChars: Int): List<String> {
-        val parts = SENTENCE_SPLIT_REGEX.split(text.trim())
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-        if (parts.isEmpty()) return listOf(text)
-        val out = ArrayList<String>()
-        val cur = StringBuilder()
-        for (part in parts) {
-            if (cur.isNotEmpty() && cur.length + 1 + part.length > maxChunkChars) {
-                out.add(cur.toString())
-                cur.clear()
-            }
-            if (cur.isNotEmpty()) cur.append(' ')
-            cur.append(part)
-        }
-        if (cur.isNotEmpty()) {
-            out.add(cur.toString())
-        }
-        return out
-    }
-
-    private data class ParsedApproval(val approval: PendingApproval, val status: String)
-
-    private fun parseApproval(obj: JSONObject): ParsedApproval? {
-        val id = obj.optString("id", "").trim()
-        if (id.isEmpty()) return null
-        val status = obj.optString("status", "pending").lowercase(Locale.US)
-        val rawArgs = obj.optString("args_json", "").trim()
-        val argsPreview = if (rawArgs.isNotEmpty() && rawArgs != "{}" && rawArgs != "null") {
-            rawArgs.replace('\n', ' ').take(100)
-        } else {
-            ""
-        }
-        val approval = PendingApproval(
-            id = id,
-            toolName = obj.optString("tool_name", "").ifBlank { obj.optString("server_name", "tool") },
-            serverName = obj.optString("server_name", ""),
-            summary = obj.optString("summary", ""),
-            riskLevel = obj.optString("risk_level", ""),
-            channelId = obj.optString("channel_id", ""),
-            topicId = obj.optString("topic_id", ""),
-            argsPreview = argsPreview,
-        )
-        return ParsedApproval(approval, status)
-    }
+    internal data class ParsedApproval(val approval: PendingApproval, val status: String)
 
     companion object {
         private const val TAG = "FleetCharm"
@@ -1363,11 +1473,106 @@ class CharmController(private val appContext: Context) {
         private const val KEY_SOUND_ENABLED = "sound_enabled_v2"
         private const val MAX_RECORD_MS = 120_000L
         private const val IDLE_DISCONNECT_MS = 120_000L
-        private const val MAX_HISTORY_TURNS = 40
+        internal const val MAX_HISTORY_TURNS = 40
         private const val MAX_TTS_CHUNK_CHARS = 180
         private val SPEAK_START_REGEX = Regex("(?is)<speak>")
         private val SPEAK_END_REGEX = Regex("(?is)</speak>")
         private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?])\\s+")
         private val TURN_COMPARATOR = compareBy<ChatTurn>({ it.serverId }, { it.orderKey })
+
+        internal fun mergeAppendedTurn(existing: List<ChatTurn>, turn: ChatTurn): List<ChatTurn> {
+            val current = existing.toMutableList()
+            val existingIdx = current.indexOfFirst { it.id == turn.id }
+            if (existingIdx >= 0) {
+                val old = current[existingIdx]
+                current[existingIdx] = turn.copy(
+                    spokenText = turn.spokenText.ifEmpty { old.spokenText },
+                    serverId = minOf(turn.serverId, old.serverId),
+                    orderKey = if (old.orderKey > 0L) old.orderKey else turn.orderKey,
+                )
+            } else {
+                if (turn.role == "user" && !turn.id.startsWith("local-")) {
+                    val localIdx = current.indexOfFirst {
+                        it.id.startsWith("local-") && it.role == "user"
+                    }
+                    if (localIdx >= 0) {
+                        current[localIdx] = turn
+                        return current.sortedWith(TURN_COMPARATOR).takeLast(MAX_HISTORY_TURNS)
+                    }
+                }
+                current.add(turn)
+            }
+            return current.sortedWith(TURN_COMPARATOR).takeLast(MAX_HISTORY_TURNS)
+        }
+
+        internal fun mergeHistoryTurns(existing: List<ChatTurn>, fetched: List<ChatTurn>): List<ChatTurn> {
+            val byId = LinkedHashMap<String, ChatTurn>()
+            for (t in fetched) {
+                byId[t.id] = t
+            }
+            for (t in existing) {
+                if (t.id.startsWith("local-") && fetched.any { it.role == "user" && it.text == t.text }) {
+                    continue
+                }
+                val prev = byId[t.id]
+                byId[t.id] = if (prev != null) {
+                    prev.copy(spokenText = prev.spokenText.ifEmpty { t.spokenText })
+                } else {
+                    t
+                }
+            }
+            return byId.values.sortedWith(TURN_COMPARATOR).takeLast(MAX_HISTORY_TURNS)
+        }
+
+        internal fun stripSpeakTags(raw: String): String {
+            return raw
+                .replace(SPEAK_START_REGEX, "")
+                .replace(SPEAK_END_REGEX, " ")
+                .trim()
+        }
+
+        internal fun splitSpokenSentences(text: String, maxChunkChars: Int): List<String> {
+            val parts = SENTENCE_SPLIT_REGEX.split(text.trim())
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (parts.isEmpty()) return listOf(text)
+            val out = ArrayList<String>()
+            val cur = StringBuilder()
+            for (part in parts) {
+                if (cur.isNotEmpty() && cur.length + 1 + part.length > maxChunkChars) {
+                    out.add(cur.toString())
+                    cur.clear()
+                }
+                if (cur.isNotEmpty()) cur.append(' ')
+                cur.append(part)
+            }
+            if (cur.isNotEmpty()) {
+                out.add(cur.toString())
+            }
+            return out
+        }
+
+        internal fun parseApproval(obj: JSONObject): ParsedApproval? {
+            val id = obj.optString("id", "").trim()
+            if (id.isEmpty()) return null
+            val status = obj.optString("status", "pending").lowercase(Locale.US)
+            val rawArgs = obj.optString("args_json", "").trim()
+            val argsPreview = if (rawArgs.isNotEmpty() && rawArgs != "{}" && rawArgs != "null") {
+                rawArgs.replace('\n', ' ').take(100)
+            } else {
+                ""
+            }
+            val approval = PendingApproval(
+                id = id,
+                toolName = obj.optString("tool_name", "").ifBlank { obj.optString("server_name", "tool") },
+                serverName = obj.optString("server_name", ""),
+                summary = obj.optString("summary", ""),
+                riskLevel = obj.optString("risk_level", ""),
+                channelId = obj.optString("channel_id", ""),
+                topicId = obj.optString("topic_id", ""),
+                argsPreview = argsPreview,
+            )
+            return ParsedApproval(approval, status)
+        }
     }
 }

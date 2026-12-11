@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import AgentRoutingTab from "../components/agents/AgentRoutingTab.svelte";
   import AgentSessionsTab from "../components/agents/AgentSessionsTab.svelte";
   import { openSpawnSessionModal } from "../components/agents/AgentSpawnModal.svelte";
@@ -88,12 +88,35 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
     persistedAgentFilter.query = queryFilter;
   }
 
-  async function loadSessionsAndPaths(signal?: AbortSignal) {
-    loading = !sessionsLoadedOnce;
+  let sessionsSeq = 0;
+  let providersSeq = 0;
+  let manualAbort: AbortController | null = null;
 
-    if (!sessionsLoadedOnce) {
-      loadError = "";
+  function nextManualSignal(base?: AbortSignal) {
+    manualAbort?.abort();
+    const ac = new AbortController();
+    manualAbort = ac;
+
+    if (base) {
+      if (base.aborted) {
+        ac.abort();
+      } else {
+        base.addEventListener("abort", () => ac.abort(), { once: true });
+      }
     }
+
+    return ac.signal;
+  }
+
+  onDestroy(() => {
+    manualAbort?.abort();
+    manualAbort = null;
+  });
+
+  async function loadSessionsAndPaths(signal?: AbortSignal) {
+    const seq = ++sessionsSeq;
+    loading = !sessionsLoadedOnce;
+    loadError = "";
 
     try {
       const [res, cat] = await Promise.all([
@@ -103,22 +126,26 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
         fetchPathsCatalog("", { signal }),
       ]);
 
-      if (!signal?.aborted) {
-        sessions = reconcileKeyedArray(sessions, res.sessions || [], (s) => s.session_id);
-        pathsCatalog = reconcileValue(pathsCatalog, cat);
-        loadError = "";
-        sessionsLoadedOnce = true;
-      }
-    } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
-        return;
+      if (signal?.aborted || seq !== sessionsSeq) {
+        return false;
       }
 
-      if (!sessionsLoadedOnce) {
-        loadError = err instanceof Error ? err.message : "Failed to load sessions";
+      sessions = reconcileKeyedArray(sessions, res.sessions || [], (s) => s.session_id);
+      pathsCatalog = reconcileValue(pathsCatalog, cat);
+      loadError = "";
+      sessionsLoadedOnce = true;
+
+      return true;
+    } catch (err) {
+      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== sessionsSeq) {
+        return false;
       }
+
+      loadError = err instanceof Error ? err.message : "Failed to load sessions";
+
+      return false;
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === sessionsSeq) {
         loading = false;
       }
     }
@@ -136,11 +163,9 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   }
 
   async function loadProviders(signal?: AbortSignal) {
+    const seq = ++providersSeq;
     providersLoading = !providersLoadedOnce;
-
-    if (!providersLoadedOnce) {
-      providersError = "";
-    }
+    providersError = "";
 
     try {
       const provRes = await api<{ nodes?: ProviderNode[]; profiles?: ProviderProfile[] }>(
@@ -150,29 +175,27 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
         { signal }
       );
 
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === providersSeq) {
         applyProvidersResult(provRes);
       }
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
+      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== providersSeq) {
         return;
       }
 
-      if (!providersLoadedOnce) {
-        providersError = err instanceof Error ? err.message : "Failed to load providers";
-      }
+      providersError = err instanceof Error ? err.message : "Failed to load providers";
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === providersSeq) {
         providersLoading = false;
       }
     }
   }
 
   async function refreshAll() {
-    const signal = ctx?.signal ?? appStore.currentSignal;
+    const signal = nextManualSignal(ctx?.signal ?? appStore.currentSignal);
     await loadSessionsAndPaths(signal);
 
-    if (tab === "nodes") {
+    if (tab === "nodes" && !signal.aborted) {
       await loadProviders(signal);
     }
   }
@@ -219,8 +242,11 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
     }
 
     if (lastSessionRefreshKey !== refreshKey) {
-      lastSessionRefreshKey = refreshKey;
-      void loadSessionsAndPaths(ac.signal);
+      void loadSessionsAndPaths(ac.signal).then((ok) => {
+        if (ok && !ac.signal.aborted) {
+          lastSessionRefreshKey = refreshKey;
+        }
+      });
     }
 
     if (activeTab === "nodes") {
@@ -295,6 +321,9 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
 {#if loadError && sessions.length === 0}
   <AlertBanner variant="danger" role="alert">{loadError}</AlertBanner>
 {:else}
+  {#if loadError}
+    <AlertBanner variant="danger" role="alert" className="mb-3">{loadError}</AlertBanner>
+  {/if}
   <header class="flex flex-wrap items-center justify-between gap-x-[14px] gap-y-[10px] mb-4 max-md:items-start">
     <div>
       <h1 class="fn-heading m-0 text-[20px] font-bold" data-fn-args={sessions.length > 0 ? String(sessions.length) : undefined}>AI Agents</h1>
@@ -344,9 +373,12 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   {:else if tab === "nodes"}
     {#if providersLoading && providerNodes.length === 0 && providerProfiles.length === 0}
       <EmptyState description="Loading nodes & providers…" />
-    {:else if providersError}
+    {:else if providersError && providerNodes.length === 0 && providerProfiles.length === 0}
       <AlertBanner variant="danger" role="alert">{providersError}</AlertBanner>
     {:else}
+      {#if providersError}
+        <AlertBanner variant="danger" role="alert" className="mb-3">{providersError}</AlertBanner>
+      {/if}
       <Section title="Connected Mac Nodes (`fleet node`)">
         {#if providerNodes.length === 0}
           <EmptyState description="No fleet node daemons registered yet." />

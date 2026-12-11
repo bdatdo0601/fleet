@@ -267,6 +267,7 @@ func (s *Store) ResolveProposal(id int64, approve bool, device string) (Proposal
 	if err := tx.Commit(); err != nil {
 		return Proposal{}, nil, err
 	}
+	s.invalidateVectorCache()
 	p.Status = "approved"
 	p.ResolvedAt = now
 	return p, applied, nil

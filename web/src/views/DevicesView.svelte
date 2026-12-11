@@ -62,9 +62,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
   async function loadDevicesData(signal: AbortSignal) {
     loading = !loadedOnce;
 
-    if (!loadedOnce) {
-      loadError = "";
-    }
+    loadError = "";
 
     try {
       const [devData, revData] = await Promise.all([
@@ -95,10 +93,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
         return;
       }
 
-      if (!loadedOnce) {
-        loadError = err instanceof Error ? err.message : String(err);
-      }
-
+      loadError = err instanceof Error ? err.message : String(err);
       loading = false;
     }
   }
@@ -209,11 +204,14 @@ import { reconcileKeyedArray } from "../lib/reconcile";
 
 {#if !appStore.isAdmin}
   <EmptyState description="Admin privileges required to manage devices." />
-{:else if loadError}
+{:else if loadError && !loadedOnce}
   <AlertBanner variant="danger" role="alert">{loadError}</AlertBanner>
 {:else if loading && allDevices.length === 0}
   <EmptyState description="Loading devices…" />
 {:else}
+  {#if loadError}
+    <AlertBanner variant="danger" role="alert" className="mb-3">{loadError}</AlertBanner>
+  {/if}
   <header class="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 mb-4 max-md:items-start">
     <div>
       <h1 class="fn-heading m-0 text-[20px] font-bold" data-fn-args={allDevices.length > 0 ? String(allDevices.length) : undefined}>Devices &amp; PKI</h1>

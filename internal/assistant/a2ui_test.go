@@ -167,6 +167,26 @@ func TestRenderA2UIValidationAndNormalization(t *testing.T) {
 			t.Fatalf("expected safe image URL %q to succeed: %v", safeURL, err)
 		}
 	}
+
+	// 5. Reject data:image/svg+xml data URIs (scriptable XML vector payload).
+	for _, svgURI := range []string{
+		"data:image/svg+xml;base64,PHN2Zy8+",
+		"data:image/svg+xml;charset=utf-8,<svg xmlns='http://www.w3.org/2000/svg'/>",
+	} {
+		badSVG, _ := json.Marshal(map[string]any{
+			"title":      "SVG",
+			"summary":    "Reject",
+			"root":       "img1",
+			"components": []any{map[string]any{"id": "img1", "component": "Image", "url": svgURI}},
+		})
+		if _, err := eng.executeTool(t.Context(), ToolCall{
+			ID:       "img_svg",
+			Type:     "function",
+			Function: ToolCallFunction{Name: "render_a2ui", Arguments: string(badSVG)},
+		}, tctx); err == nil {
+			t.Fatalf("expected SVG data URI %q to be rejected", svgURI)
+		}
+	}
 }
 
 func TestRenderCardSchemaNormalizationAndErrors(t *testing.T) {

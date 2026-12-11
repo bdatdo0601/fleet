@@ -288,7 +288,7 @@ func Initialize(opts InitOpts) (*Fleet, error) {
 	caKey := filepath.Join(root, "ca.key")
 	caCrt := filepath.Join(root, "ca.crt")
 	cleanupFiles := func() {
-		for _, base := range []string{"ca.key", "ca.crt", "fleet.db", "agents.db", "memory.db", "assistant.db"} {
+		for _, base := range []string{"ca.key", "ca.crt", "fleet.db", "agents.db", "events.db", "memory.db", "assistant.db"} {
 			p := filepath.Join(root, base)
 			_ = os.Remove(p)
 			if strings.HasSuffix(base, ".db") {
@@ -995,7 +995,16 @@ func (f *Fleet) Revoke(name string) error {
 	if !dev.Active() {
 		return newFleetErr(fmt.Sprintf("%s is already revoked", name), 409)
 	}
-	return f.Registry.Revoke(name)
+	if err := f.Registry.Revoke(name); err != nil {
+		return err
+	}
+	if f.Broker != nil {
+		f.Broker.Disconnect(name)
+	}
+	if f.Agents != nil {
+		_ = f.Agents.MarkNodeOffline(name)
+	}
+	return nil
 }
 
 // List returns all devices for GET /v1/devices.

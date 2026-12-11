@@ -441,8 +441,25 @@ func isSafeA2UIImageURL(raw string) bool {
 		return false
 	}
 	low := strings.ToLower(u)
-	if strings.HasPrefix(low, "data:image/") {
-		return true
+	for _, prefix := range []string{
+		"data:image/png;",
+		"data:image/png,",
+		"data:image/jpeg;",
+		"data:image/jpeg,",
+		"data:image/jpg;",
+		"data:image/jpg,",
+		"data:image/gif;",
+		"data:image/gif,",
+		"data:image/webp;",
+		"data:image/webp,",
+		"data:image/bmp;",
+		"data:image/bmp,",
+		"data:image/x-icon;",
+		"data:image/x-icon,",
+	} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
 	}
 	if strings.HasPrefix(u, "/v1/assistant/files/") && !strings.Contains(u, "..") {
 		return true

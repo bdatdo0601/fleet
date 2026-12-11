@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -149,6 +150,7 @@ func TestSQSPollSigV4AndDelete(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
+	eng.inboxHTTP = srv.Client()
 
 	eng.SetOPReader(func(_ context.Context, ref string) (string, error) {
 		switch ref {
@@ -643,5 +645,102 @@ func TestPullSourceFailureSurfacesInInboxStatusAndTrigger(t *testing.T) {
 	}
 	if pullSt.LastError != "" || pullSt.LastItemCount != 1 || pullSt.Cursor != "cur-ok" {
 		t.Fatalf("expected cleared error and 1 item on TriggerPullSource, got %+v", pullSt)
+	}
+}
+
+func TestSQSURLValidationAndBatchFailureBackoff(t *testing.T) {
+	t.Parallel()
+	for _, badURL := range []string{
+		"http://127.0.0.1:8080/123456789012/fleet-inbox",
+		"http://sqs.us-east-1.amazonaws.com/123456789012/fleet-inbox",
+		"https://evil.example.com/123456789012/fleet-inbox",
+		"https://sqs.us-east-1.amazonaws.com.evil.com/123456789012/fleet-inbox",
+	} {
+		if err := validateInboxQueueURL(badURL); err == nil {
+			t.Fatalf("expected validateInboxQueueURL(%q) rejected", badURL)
+		}
+	}
+	for _, goodURL := range []string{
+		"https://sqs.us-east-1.amazonaws.com/123456789012/fleet-inbox",
+		"https://sqs.us-west-2.api.aws/123456789012/fleet-inbox",
+	} {
+		if err := validateInboxQueueURL(goodURL); err != nil {
+			t.Fatalf("expected validateInboxQueueURL(%q) valid, got %v", goodURL, err)
+		}
+	}
+
+	var deleted atomic.Int32
+	sqsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := r.Header.Get("X-Amz-Target")
+		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+		switch target {
+		case "AmazonSQS.ReceiveMessage":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Messages": []map[string]any{
+					{
+						"MessageId":     "m-fail-1",
+						"ReceiptHandle": "rh-fail-1",
+						"Body":          `{"bad":true}`,
+						"MessageAttributes": map[string]any{
+							"source": map[string]any{"DataType": "String", "StringValue": "github"},
+						},
+					},
+				},
+			})
+		case "AmazonSQS.DeleteMessage":
+			deleted.Add(1)
+			_, _ = w.Write([]byte("{}"))
+		}
+	}))
+	defer sqsSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	eng.SetOPReader(func(_ context.Context, ref string) (string, error) {
+		switch ref {
+		case "op://Fleet-Agent/AWS/ak":
+			return "AKIAIOSFODNN7EXAMPLE", nil
+		case "op://Fleet-Agent/AWS/sk":
+			return "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", nil
+		default:
+			return "", fmt.Errorf("missing secret %s", ref)
+		}
+	})
+	eng.inboxHTTP = sqsSrv.Client()
+	inCfg := EventInboxConfig{
+		Enabled:           true,
+		SQSQueueURL:       sqsSrv.URL + "/123456789012/q",
+		AWSRegion:         "us-east-1",
+		AWSAccessKeyOPRef: "op://Fleet-Agent/AWS/ak",
+		AWSSecretKeyOPRef: "op://Fleet-Agent/AWS/sk",
+		Sources: map[string]InboxSourceConfig{
+			"github": {
+				Kind:               "plugin_webhook",
+				PluginName:         "big-boi",
+				WebhookSecretOPRef: "op://Fleet-Agent/Missing/sec",
+			},
+		},
+	}
+	err := eng.pollSQSOnce(t.Context(), inCfg)
+	if _, ok := errors.AsType[sqsBatchProcessError](err); !ok {
+		t.Fatalf("expected sqsBatchProcessError when message processing fails, got %v", err)
+	}
+	if deleted.Load() != 0 {
+		t.Fatalf("expected failed SQS message not to be deleted, deleted=%d", deleted.Load())
+	}
+	if eng.InboxStatus().LastError == "" {
+		t.Fatalf("expected LastError populated on message processing failure")
+	}
+}
+
+func TestSanitizeExternalEventTypeReservesInternalPrefixes(t *testing.T) {
+	t.Parallel()
+	for _, reserved := range []string{"schedule", "schedule.timer_due", "slacker", "slacker.job", "mcp", "mcp.oauth", "MCP.OAuth"} {
+		got := sanitizeExternalEventType(reserved, "", "external.event")
+		if !strings.HasPrefix(got, "external.") {
+			t.Fatalf("expected reserved external type %q prefixed with external., got %q", reserved, got)
+		}
+	}
+	if got := sanitizeExternalEventType("billing.invoice_paid", "", "external.event"); got != "billing.invoice_paid" {
+		t.Fatalf("expected non-reserved type unchanged, got %q", got)
 	}
 }

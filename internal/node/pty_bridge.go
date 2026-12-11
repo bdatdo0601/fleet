@@ -201,7 +201,7 @@ func (d *Daemon) sendPTYText(ctx context.Context, tgt ptyTarget, text string) er
 		}
 		return nil
 	case agents.BackendTmux:
-		if rc, detail := d.runDeliveryCmd(ctx, []string{"tmux", "send-keys", "-t", tgt.pane, "-l", text}); rc != 0 {
+		if rc, detail := d.runDeliveryCmd(ctx, []string{"tmux", "send-keys", "-t", tgt.pane, "-l", "--", text}); rc != 0 {
 			return fmt.Errorf("tmux send-keys failed (%d): %s", rc, detail)
 		}
 		return nil
@@ -253,12 +253,26 @@ func (d *Daemon) sendPTYEscape(ctx context.Context, tgt ptyTarget) error {
 
 func looksLikeWaitingPrompt(screen string) bool {
 	low := strings.ToLower(screen)
-	markers := []string{
-		"allow", "approve", "deny", "yes", "no", "proceed", "confirm",
-		"permission", "[y/n]", "(y/n)", "❯", "1.", "1)", "esc", "cancel", "?",
-	}
-	for _, m := range markers {
+	for _, m := range []string{
+		"[y/n]", "(y/n)", "(yes/no)", "esc to cancel", "enter to confirm",
+		"allow once", "allow for this session", "don't ask again",
+	} {
 		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	menuCount := 0
+	hasFirst := false
+	for line := range strings.SplitSeq(screen, "\n") {
+		idx, _, ok := parseNumberedMenuLine(line)
+		if !ok {
+			continue
+		}
+		if idx == 1 {
+			hasFirst = true
+		}
+		menuCount++
+		if hasFirst && menuCount >= 2 {
 			return true
 		}
 	}
@@ -289,6 +303,9 @@ func parseNumberedMenuLine(line string) (int, string, bool) {
 		return 0, "", false
 	}
 	if s[digits] != '.' && s[digits] != ')' {
+		return 0, "", false
+	}
+	if digits+1 >= len(s) || (s[digits+1] != ' ' && s[digits+1] != '\t') {
 		return 0, "", false
 	}
 	rest := strings.TrimSpace(s[digits+1:])

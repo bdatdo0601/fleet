@@ -35,10 +35,16 @@ Parameters:
     Type: String
     NoEcho: true
     MinLength: 40
+    MaxLength: 48
+    AllowedPattern: "^[A-Za-z0-9+/]+={0,2}$"
+    ConstraintDescription: Must be a valid base64-encoded WireGuard X25519 key.
     Description: WireGuard server X25519 private key (base64).
   ClientPublicKey:
     Type: String
     MinLength: 40
+    MaxLength: 48
+    AllowedPattern: "^[A-Za-z0-9+/]+={0,2}$"
+    ConstraintDescription: Must be a valid base64-encoded WireGuard X25519 key.
     Description: Home lighthouse WireGuard X25519 public key (base64).
   PerIPRateLimit:
     Type: Number
@@ -134,7 +140,7 @@ Resources:
 
         umask 077
         mkdir -p /etc/wireguard
-        cat >/etc/wireguard/wg0.conf <<EOF
+        cat >/etc/wireguard/wg0.conf <<'EOF'
         [Interface]
         Address = 10.99.0.1/24
         ListenPort = ${WireGuardPort}
@@ -146,6 +152,7 @@ Resources:
         AllowedIPs = 10.99.0.2/32
         EOF
         chmod 600 /etc/wireguard/wg0.conf
+        rm -f /var/lib/cloud/instance/user-data* /var/lib/cloud/instances/*/user-data*
 
         IFACE=$(ip -4 route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
         if [ -z "$IFACE" ]; then
@@ -180,6 +187,7 @@ Resources:
 
           chain forward {
             type filter hook forward priority filter; policy drop;
+            iifname "wg0" oifname "$IFACE" ct state established,related limit rate over $MAX_KBPS kbytes/second burst 1024 kbytes drop
             iifname "wg0" oifname "$IFACE" ct state established,related accept
             iifname "$IFACE" oifname "wg0" ip daddr 10.99.0.2 udp dport ${NebulaPort} ct state established,related limit rate over $MAX_KBPS kbytes/second burst 1024 kbytes drop
             iifname "$IFACE" oifname "wg0" ip daddr 10.99.0.2 udp dport ${NebulaPort} ct state established,related accept

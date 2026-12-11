@@ -2,11 +2,13 @@
 package registry
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -118,26 +120,56 @@ type ColumnMigration struct {
 	Def string
 }
 
+func sqliteDSN(path string) (string, error) {
+	pragmas := url.Values{}
+	pragmas.Add("_pragma", "journal_mode(WAL)")
+	pragmas.Add("_pragma", "busy_timeout(5000)")
+	pragmas.Add("_pragma", "foreign_keys(ON)")
+	q := pragmas.Encode()
+
+	if path == ":memory:" {
+		return ":memory:?" + q, nil
+	}
+	if strings.HasPrefix(path, "file:") {
+		u, err := url.Parse(path)
+		if err != nil {
+			return "", err
+		}
+		if u.RawQuery == "" {
+			u.RawQuery = q
+		} else {
+			u.RawQuery += "&" + q
+		}
+		return u.String(), nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(abs),
+		RawQuery: q,
+	}
+	return u.String(), nil
+}
+
 // OpenSQLite opens a single-connection WAL SQLite database, initializes schema, and applies additive migrations.
 func OpenSQLite(path, dbSchema, table string, migrations []ColumnMigration) (*sql.DB, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, err
+		}
 	}
-	db, err := sql.Open("sqlite", path)
+	dsn, err := sqliteDSN(path)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite dsn %s: %w", path, err)
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
 	}
 	db.SetMaxOpenConns(1)
-	for _, pragma := range []string{
-		"PRAGMA journal_mode = WAL",
-		"PRAGMA foreign_keys = ON",
-		"PRAGMA busy_timeout = 5000",
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("sqlite %s: %w", pragma, err)
-		}
-	}
 	if _, err := db.Exec(dbSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init schema %s: %w", path, err)
@@ -549,40 +581,63 @@ func (r *Registry) SetProfile(name, profile string) (*Device, error) {
 	return r.getLocked(name)
 }
 
+func (r *Registry) withImmediateTx(fn func(ctx context.Context, conn *sql.Conn) error) error {
+	ctx := context.Background()
+	conn, err := r.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+	if err := fn(ctx, conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 // ReplaceCert assigns a new certificate to an existing device, blocklisting the old one
-// and clearing revoked_at inside a single transaction.
+// and clearing revoked_at inside a single IMMEDIATE transaction.
 func (r *Registry) ReplaceCert(p ReplaceCertParams) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.db == nil {
 		return errRegistryClosed
 	}
-	old, err := r.getLocked(p.Name)
-	if err != nil {
+	return r.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		old, err := scanDevice(conn.QueryRowContext(ctx, "SELECT "+deviceSelectCols+" FROM devices WHERE name = ?", p.Name))
+		if err != nil {
+			return err
+		}
+		if old == nil {
+			return fmt.Errorf("no device named %s", p.Name)
+		}
+		now := NowISO()
+		if _, err := conn.ExecContext(
+			ctx,
+			"INSERT OR IGNORE INTO revoked_certs(fingerprint, name, revoked_at, reason) VALUES (?, ?, ?, ?)",
+			old.Fingerprint, p.Name, now, p.Reason,
+		); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(
+			ctx,
+			"UPDATE devices SET grp = ?, pubkey = ?, cert = ?, fingerprint = ?, not_after = ?, revoked_at = NULL WHERE name = ?",
+			p.Grp, p.Pubkey, p.Cert, p.Fingerprint, p.NotAfter, p.Name,
+		)
 		return err
-	}
-	if old == nil {
-		return fmt.Errorf("no device named %s", p.Name)
-	}
-	tx, err := r.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	now := NowISO()
-	if _, err := tx.Exec(
-		"INSERT OR IGNORE INTO revoked_certs(fingerprint, name, revoked_at, reason) VALUES (?, ?, ?, ?)",
-		old.Fingerprint, p.Name, now, p.Reason,
-	); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(
-		"UPDATE devices SET grp = ?, pubkey = ?, cert = ?, fingerprint = ?, not_after = ?, revoked_at = NULL WHERE name = ?",
-		p.Grp, p.Pubkey, p.Cert, p.Fingerprint, p.NotAfter, p.Name,
-	); err != nil {
-		return err
-	}
-	return tx.Commit()
+	})
 }
 
 // Revoke blocklists a device's current certificate and marks the device revoked.
@@ -592,29 +647,25 @@ func (r *Registry) Revoke(name string) error {
 	if r.db == nil {
 		return errRegistryClosed
 	}
-	dev, err := r.getLocked(name)
-	if err != nil {
+	return r.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		dev, err := scanDevice(conn.QueryRowContext(ctx, "SELECT "+deviceSelectCols+" FROM devices WHERE name = ?", name))
+		if err != nil {
+			return err
+		}
+		if dev == nil {
+			return fmt.Errorf("no device named %s", name)
+		}
+		now := NowISO()
+		if _, err := conn.ExecContext(
+			ctx,
+			"INSERT OR IGNORE INTO revoked_certs(fingerprint, name, revoked_at, reason) VALUES (?, ?, ?, ?)",
+			dev.Fingerprint, name, now, "revoked",
+		); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, "UPDATE devices SET revoked_at = ? WHERE name = ?", now, name)
 		return err
-	}
-	if dev == nil {
-		return fmt.Errorf("no device named %s", name)
-	}
-	tx, err := r.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	now := NowISO()
-	if _, err := tx.Exec(
-		"INSERT OR IGNORE INTO revoked_certs(fingerprint, name, revoked_at, reason) VALUES (?, ?, ?, ?)",
-		dev.Fingerprint, name, now, "revoked",
-	); err != nil {
-		return err
-	}
-	if _, err := tx.Exec("UPDATE devices SET revoked_at = ? WHERE name = ?", now, name); err != nil {
-		return err
-	}
-	return tx.Commit()
+	})
 }
 
 // Blocklist returns all revoked certificate fingerprints sorted ascending.

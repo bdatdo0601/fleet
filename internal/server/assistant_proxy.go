@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +33,7 @@ type callerContextKey struct{}
 // AssistantBridgeOpts configures the owner-side proxy and internal client talking to assistant.sock.
 type AssistantBridgeOpts struct {
 	SocketPath    string
+	SocketToken   string
 	Fleet         *core.Fleet
 	Signer        *assistant.ApprovalTicketSigner
 	PolicyDir     string
@@ -50,6 +54,7 @@ type AssistantBridge struct {
 	ACL           *system.ACLManager
 	OwnerHome     string
 	AssistantUser string
+	socketToken   string
 	opCheckFn     func(ctx context.Context, tokenPath string) (string, bool, string, error)
 
 	client *http.Client
@@ -72,6 +77,14 @@ func NewAssistantBridge(opts AssistantBridgeOpts) *AssistantBridge {
 	if opts.OPCheckFn == nil {
 		opts.OPCheckFn = assistant.CheckOPHealth
 	}
+	socketToken := strings.TrimSpace(opts.SocketToken)
+	if socketToken == "" {
+		if tokRoot := cmp.Or(strings.TrimSpace(stateRoot), opts.PolicyDir); tokRoot != "" {
+			if loaded, err := assistant.LoadRPCToken(paths.AssistantOwnerRPCTokenPath(tokRoot)); err == nil {
+				socketToken = strings.TrimSpace(loaded)
+			}
+		}
+	}
 
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -92,6 +105,7 @@ func NewAssistantBridge(opts AssistantBridgeOpts) *AssistantBridge {
 		ACL:           opts.ACL,
 		OwnerHome:     opts.OwnerHome,
 		AssistantUser: opts.AssistantUser,
+		socketToken:   socketToken,
 		opCheckFn:     opts.OPCheckFn,
 		client: &http.Client{
 			Transport: transport,
@@ -105,6 +119,10 @@ func NewAssistantBridge(opts AssistantBridgeOpts) *AssistantBridge {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.Host = "assistant.local"
+			pr.Out.Header.Del(headerAssistantSocketToken)
+			if b.socketToken != "" {
+				pr.Out.Header.Set(headerAssistantSocketToken, b.socketToken)
+			}
 			pr.Out.Header.Del(headerCallerName)
 			pr.Out.Header.Del(headerCallerGroup)
 			pr.Out.Header.Del(headerCallerKind)
@@ -191,6 +209,51 @@ func (b *AssistantBridge) HandleOPToken(w http.ResponseWriter, r *http.Request, 
 	return nil
 }
 
+type decideApprovalRequest struct {
+	Decision           string `json:"decision"`
+	Approve            *bool  `json:"approve"`
+	Scope              string `json:"scope"`
+	Note               string `json:"note"`
+	ExpectedRiskLevel  string `json:"expected_risk_level"`
+	ExpectedArgsSHA256 string `json:"expected_args_sha256"`
+}
+
+func parseApprovalDecision(req decideApprovalRequest) (bool, error) {
+	dec := strings.ToLower(strings.TrimSpace(req.Decision))
+	if dec == "" && req.Approve != nil {
+		if *req.Approve {
+			dec = "approve"
+		} else {
+			dec = "deny"
+		}
+	}
+	switch dec {
+	case "approve", "approved":
+		return true, nil
+	case "deny", "denied":
+		return false, nil
+	default:
+		return false, &core.FleetError{Msg: "decision must be approve or deny", Status: http.StatusBadRequest}
+	}
+}
+
+func validatePendingApprovalForDecision(apr assistant.Approval, req decideApprovalRequest) error {
+	if !strings.EqualFold(strings.TrimSpace(apr.Status), "pending") {
+		return &core.FleetError{Msg: "approval is not pending", Status: http.StatusConflict}
+	}
+	if expRisk := strings.TrimSpace(req.ExpectedRiskLevel); expRisk != "" && !strings.EqualFold(expRisk, strings.TrimSpace(apr.RiskLevel)) {
+		return &core.FleetError{Msg: "approval risk_level mismatch", Status: http.StatusConflict}
+	}
+	if expHash := strings.ToLower(strings.TrimSpace(req.ExpectedArgsSHA256)); expHash != "" {
+		sum := sha256.Sum256([]byte(apr.ArgsJSON))
+		gotHash := hex.EncodeToString(sum[:])
+		if len(gotHash) != len(expHash) || subtle.ConstantTimeCompare([]byte(gotHash), []byte(expHash)) != 1 {
+			return &core.FleetError{Msg: "approval args_sha256 mismatch", Status: http.StatusConflict}
+		}
+	}
+	return nil
+}
+
 // HandleDecideApproval intercepts approval decisions on the owner daemon so host_exec and
 // host_acl_grant approvals receive a 60s single-use owner HMAC ticket and are forced to once.
 func (b *AssistantBridge) HandleDecideApproval(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
@@ -201,44 +264,32 @@ func (b *AssistantBridge) HandleDecideApproval(w http.ResponseWriter, r *http.Re
 	if id == "" {
 		return &core.FleetError{Msg: "approval id is required", Status: http.StatusBadRequest}
 	}
-	var req struct {
-		Decision string `json:"decision"`
-		Approve  *bool  `json:"approve"`
-		Scope    string `json:"scope"`
-		Note     string `json:"note"`
-	}
+	var req decideApprovalRequest
 	if err := readJSONBody(w, r, &req); err != nil {
 		return err
 	}
-	dec := strings.ToLower(strings.TrimSpace(req.Decision))
-	if dec == "" && req.Approve != nil {
-		if *req.Approve {
-			dec = "approve"
-		} else {
-			dec = "deny"
-		}
+	approved, err := parseApprovalDecision(req)
+	if err != nil {
+		return err
 	}
-	if dec != "approve" && dec != "deny" && dec != "approved" && dec != "denied" {
-		return &core.FleetError{Msg: "decision must be approve or deny", Status: http.StatusBadRequest}
-	}
-	approved := dec == "approve" || dec == "approved"
 	scope := strings.TrimSpace(req.Scope)
 	var ticket string
 
-	if approved {
-		var aprWrap struct {
-			Approval assistant.Approval `json:"approval"`
+	var aprWrap struct {
+		Approval assistant.Approval `json:"approval"`
+	}
+	if err := b.doJSON(r.Context(), http.MethodGet, "/internal/v1/approvals/"+url.PathEscape(id), nil, &aprWrap); err != nil {
+		return err
+	}
+	if err := validatePendingApprovalForDecision(aprWrap.Approval, req); err != nil {
+		return err
+	}
+	if approved && (aprWrap.Approval.RiskLevel == "host_exec" || aprWrap.Approval.RiskLevel == "host_acl_grant") {
+		if b.Signer == nil {
+			return &core.FleetError{Msg: "approval ticket signer unavailable", Status: http.StatusServiceUnavailable}
 		}
-		if err := b.doJSON(r.Context(), http.MethodGet, "/internal/v1/approvals/"+url.PathEscape(id), nil, &aprWrap); err != nil {
-			return err
-		}
-		if aprWrap.Approval.RiskLevel == "host_exec" || aprWrap.Approval.RiskLevel == "host_acl_grant" {
-			if b.Signer == nil {
-				return &core.FleetError{Msg: "approval ticket signer unavailable", Status: http.StatusServiceUnavailable}
-			}
-			ticket = b.Signer.Sign(aprWrap.Approval.ID, aprWrap.Approval.RiskLevel, aprWrap.Approval.ArgsJSON, 60*time.Second)
-			scope = assistant.HostExecScopeOnce
-		}
+		ticket = b.Signer.Sign(aprWrap.Approval.ID, aprWrap.Approval.RiskLevel, aprWrap.Approval.ArgsJSON, 60*time.Second)
+		scope = assistant.HostExecScopeOnce
 	}
 
 	payload := map[string]any{
@@ -273,6 +324,10 @@ func (b *AssistantBridge) doJSON(ctx context.Context, method, path string, in, o
 	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Del(headerAssistantSocketToken)
+	if b.socketToken != "" {
+		req.Header.Set(headerAssistantSocketToken, b.socketToken)
 	}
 	req.Header.Set(headerCallerName, "local")
 	req.Header.Set(headerCallerKind, "lighthouse")

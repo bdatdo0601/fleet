@@ -254,15 +254,15 @@ func TestManagedEventWatchAndNotesBoundaries(t *testing.T) {
 	}`, nil, ""); st != http.StatusForbidden {
 		t.Fatalf("expected 403 creating assistant watch from managed device, got %d", st)
 	}
-	if st, _, _ := doRawReq(t, srv.URL+"/v1/sessions/watches", http.MethodPost, `{
+	if st, _, body := doRawReq(t, srv.URL+"/v1/sessions/watches", http.MethodPost, `{
 		"watcher_device":"laptop","session_id":"laptop:claude:lap-1","target":"office:claude:off-1"
-	}`, nil, ""); st != http.StatusForbidden {
-		t.Fatalf("expected 403 creating cross-device watch from managed device, got %d", st)
+	}`, nil, ""); st != http.StatusNotFound || strings.Contains(string(body), "cannot") {
+		t.Fatalf("expected uniform 404 creating cross-device watch from managed device, got %d (%s)", st, string(body))
 	}
 
-	// 4. Managed device cannot post notes onto another device's session.
-	if st, _, _ := doRawReq(t, srv.URL+"/v1/sessions/laptop:claude:lap-1/notes", http.MethodPost, `{"note":"tamper"}`, nil, ""); st != http.StatusForbidden {
-		t.Fatalf("expected 403 posting note on cross-device session, got %d", st)
+	// 4. Managed device cannot post notes onto another device's session (uniform 404 without device leak).
+	if st, _, body := doRawReq(t, srv.URL+"/v1/sessions/laptop:claude:lap-1/notes", http.MethodPost, `{"note":"tamper"}`, nil, ""); st != http.StatusNotFound || strings.Contains(string(body), "cannot") {
+		t.Fatalf("expected uniform 404 posting note on cross-device session, got %d (%s)", st, string(body))
 	}
 }
 

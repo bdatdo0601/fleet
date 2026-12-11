@@ -225,8 +225,11 @@ func finishInit(cio *IO, fleet *core.Fleet, keyStr, root, host string, port int,
 		return fmt.Errorf("lighthouse missing from registry after init")
 	}
 	cfgPtr, err := fleet.ConfigFor(lh)
-	if err != nil || cfgPtr == nil {
+	if err != nil {
 		return err
+	}
+	if cfgPtr == nil {
+		return fmt.Errorf("missing Nebula config for lighthouse %q", lh.Name)
 	}
 	caPEM, err := fleet.CAPem()
 	if err != nil {
@@ -449,13 +452,27 @@ func finishJoin(cio *IO, keyPath, pubPath, pubkey string) error {
 	if want := paths.MeshAPIURL(); resp.API != want {
 		return fmt.Errorf("that response names API %q; a fleet join response must use %s (the block may have been tampered with)", resp.API, want)
 	}
-	cio.info(fmt.Sprintf("approved as %s (%s), CA id %s", resp.Name, resp.IP, resp.CAID))
+	caInfo, err := pki.Info(resp.CA)
+	if err != nil {
+		return fmt.Errorf("invalid CA certificate in join response: %w", err)
+	}
+	if !caInfo.IsCA || caInfo.Fingerprint == "" {
+		return errors.New("join response CA is not a valid CA certificate")
+	}
+	caID := codes.ShortID(caInfo.Fingerprint)
+	if strings.TrimSpace(resp.CAID) != caID {
+		return fmt.Errorf("CA id mismatch in join response (got %q, want %s)", resp.CAID, caID)
+	}
+	cio.info(fmt.Sprintf("approved as %s (%s), CA id %s", resp.Name, resp.IP, caID))
 
 	keyBytes, err := os.ReadFile(keyPath)
 	if err != nil {
 		return err
 	}
 	keyStr := string(keyBytes)
+	if err := validateJoinNebulaConfig(paths.NebulaEtc(), resp.CA, resp.Cert, keyStr, resp.Config); err != nil {
+		return fmt.Errorf("invalid nebula config in join response: %w", err)
+	}
 	if err := installNodeFiles(&keyStr, resp.CA, resp.Cert, resp.Config, client.NodeConfig{
 		Name:  resp.Name,
 		API:   resp.API,
@@ -504,6 +521,35 @@ func cmdJoin(args []string, cio *IO) error {
 		return err
 	}
 	return finishJoin(cio, keyPath, pubPath, pubkey)
+}
+
+func validateJoinNebulaConfig(etc, ca, cert, key, config string) error {
+	if strings.TrimSpace(config) == "" {
+		return errors.New("missing nebula config")
+	}
+	tmpDir, err := os.MkdirTemp("", "fleet-join-validate-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	for _, item := range []struct {
+		name    string
+		content string
+	}{
+		{"ca.crt", ca},
+		{"host.crt", cert},
+		{"host.key", key},
+	} {
+		if err := os.WriteFile(filepath.Join(tmpDir, item.name), []byte(item.content), 0o600); err != nil {
+			return err
+		}
+	}
+	rewritten := strings.NewReplacer(
+		filepath.Join(etc, "ca.crt"), filepath.Join(tmpDir, "ca.crt"),
+		filepath.Join(etc, "host.crt"), filepath.Join(tmpDir, "host.crt"),
+		filepath.Join(etc, "host.key"), filepath.Join(tmpDir, "host.key"),
+	).Replace(config)
+	return validateNebulaConfigContent(tmpDir, rewritten)
 }
 
 func cmdApprove(args []string, cio *IO) error {

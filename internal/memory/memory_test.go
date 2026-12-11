@@ -761,15 +761,21 @@ func TestCuratorTOCTOUProtectionAndProposalPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. TOCTOU on candidate update: human edit during LLM call must NOT be overwritten.
+	// 1. TOCTOU on candidate update: human edit during LLM call bumps revision so Stale fires before Protected
+	//    (dropping the stale LLM update instead of overwriting the human edit or queuing a stale proposal).
 	mode = "update"
 	reps, err := cur.RunPending(context.Background(), 10, false, false)
-	if err != nil || len(reps) != 1 || reps[0].Applied || reps[0].QueuedProposalID == 0 {
-		t.Fatalf("expected queued proposal on TOCTOU human edit, got %+v err=%v", reps, err)
+	if err != nil || len(reps) != 1 || reps[0].Applied || reps[0].Action != "keep" || reps[0].QueuedProposalID != 0 || !strings.Contains(reps[0].Reason, "concurrently") {
+		t.Fatalf("expected stale skip on TOCTOU human edit, got %+v err=%v", reps, err)
 	}
 	det, _ := st.Get("repo:app", "cand-note", false)
 	if det.Item.Body != "Human edited body" || det.Item.Source != "human" || !det.Item.Locked {
 		t.Fatalf("human edit was overwritten by curator: %+v", det.Item)
+	}
+	// When the candidate is already protected at matching revision, ApplyCuratorUpdate returns Protected and queues a proposal.
+	protRes, err := st.ApplyCuratorUpdate(det.Item.ID, det.Item.Revision, "feedback", "searchable", "active", "New sum", "New body", "refine")
+	if err != nil || !protRes.Protected || protRes.Stale {
+		t.Fatalf("expected Protected when revision matches locked human item, got %+v err=%v", protRes, err)
 	}
 
 	// 2. TOCTOU on merge target: human edit on target during LLM call must NOT overwrite target or supersede candidate2.
@@ -1276,5 +1282,57 @@ func TestUpsertGuardProtectedRefusesLockedHumanAlways(t *testing.T) {
 	}
 	if res, err := st.Upsert(UpsertParams{Scope: "global", Key: "always-rule", Kind: "feedback", Tier: "always", Body: "admin edit", Source: "fleet"}); err != nil || res.Action != "updated" {
 		t.Fatalf("expected admin update of always item, got %+v err=%v", res, err)
+	}
+}
+
+func TestCuratorRejectsUnknownActionAndBacksOffRetries(t *testing.T) {
+	st := openTestStore(t)
+	cur := NewCurator(st, filepath.Join(t.TempDir(), "curator.json"))
+	cur.retryBaseDelay = 40 * time.Millisecond
+
+	var calls int
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		msgs := req["messages"].([]any)
+		userMsg := msgs[1].(map[string]any)["content"].(string)
+		if !strings.Contains(userMsg, "CANDIDATE:") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"{\"ok\":true}"}}]}`))
+			return
+		}
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"{\"action\":\"drop_everything\",\"target_key\":\"\",\"scope\":\"global\",\"kind\":\"preference\",\"tier\":\"always\",\"summary\":\"x\",\"body\":\"y\",\"reason\":\"bad\"}"}}]}`))
+	}))
+	defer llmSrv.Close()
+
+	if _, err := cur.Configure(context.Background(), CuratorConfig{
+		Enabled: true, Provider: "openrouter", BaseURL: llmSrv.URL,
+		Model: DefaultOpenRouterModel, APIKey: "sk-or-test",
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Upsert(UpsertParams{
+		Scope: "repo:x", Key: "unk-rule", Kind: "feedback", Tier: "searchable",
+		Summary: "Orig", Body: "Original immutable body", Source: "fleet",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	reps, err := cur.RunPending(context.Background(), 10, false, false)
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reps) != 3 || reps[0].Action != "error" || !strings.Contains(reps[0].Error, "unknown curator action") {
+		t.Fatalf("expected unknown curator action errors without update fallthrough, got %+v", reps)
+	}
+	if elapsed < 50*time.Millisecond {
+		t.Fatalf("expected retry backoff delay across failed attempts, elapsed=%s", elapsed)
+	}
+	det, gErr := st.Get("repo:x", "unk-rule", false)
+	if gErr != nil || det.Item.Body != "Original immutable body" {
+		t.Fatalf("unknown action must not mutate memory item: %+v err=%v", det.Item, gErr)
 	}
 }

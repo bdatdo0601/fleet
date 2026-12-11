@@ -53,10 +53,13 @@
   const toolbarSelectCls = "max-md:flex-[1_1_calc(50%-4px)] max-md:min-w-0";
 </script>
 
-{#if entriesError}
-  <div class={ALERT_DANGER_CLS}>{entriesError}</div>
+{#if entriesError && entries.length === 0}
+  <div class={ALERT_DANGER_CLS} role="alert">{entriesError}</div>
 {:else}
   <Section title="Memory Entries">
+    {#if entriesError}
+      <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{entriesError}</div>
+    {/if}
     <div>
       {#if scopes.length <= 6}
         <div class="flex flex-wrap gap-1.5 items-center mb-2">

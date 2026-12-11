@@ -65,45 +65,58 @@ func (b *uiGraphBuilder) addCard(title, tone string, children []string) string {
 	return b.add("Card", props)
 }
 
+const maxUIDSLFieldWalkDepth = 64
+
 func (b *uiGraphBuilder) collectFields(ids []string) []string {
+	byID := make(map[string]map[string]any, len(b.components))
+	for _, raw := range b.components {
+		if comp, _ := raw.(map[string]any); comp != nil {
+			if cid := strArg(comp, "id"); cid != "" {
+				byID[cid] = comp
+			}
+		}
+	}
 	seen := map[string]bool{}
+	visited := map[string]bool{}
 	var out []string
-	var walk func(id string)
-	walk = func(id string) {
+	var walk func(id string, depth int)
+	walk = func(id string, depth int) {
+		if id == "" || depth > maxUIDSLFieldWalkDepth || visited[id] {
+			return
+		}
+		visited[id] = true
 		for _, f := range b.compInputs[id] {
 			if f != "" && !seen[f] {
 				seen[f] = true
 				out = append(out, f)
 			}
 		}
-		for _, raw := range b.components {
-			comp, _ := raw.(map[string]any)
-			if comp == nil || strArg(comp, "id") != id {
-				continue
-			}
-			if c := strArg(comp, "child"); c != "" {
-				walk(c)
-			}
-			if ch, ok := comp["children"].([]any); ok {
-				for _, item := range ch {
-					if cid, ok := item.(string); ok {
-						walk(cid)
-					}
+		comp := byID[id]
+		if comp == nil {
+			return
+		}
+		if c := strArg(comp, "child"); c != "" {
+			walk(c, depth+1)
+		}
+		if ch, ok := comp["children"].([]any); ok {
+			for _, item := range ch {
+				if cid, ok := item.(string); ok {
+					walk(cid, depth+1)
 				}
 			}
-			if tabs, ok := comp["tabItems"].([]any); ok {
-				for _, item := range tabs {
-					if tabMap, ok := item.(map[string]any); ok {
-						if cid := strArg(tabMap, "child"); cid != "" {
-							walk(cid)
-						}
+		}
+		if tabs, ok := comp["tabItems"].([]any); ok {
+			for _, item := range tabs {
+				if tabMap, ok := item.(map[string]any); ok {
+					if cid := strArg(tabMap, "child"); cid != "" {
+						walk(cid, depth+1)
 					}
 				}
 			}
 		}
 	}
 	for _, id := range ids {
-		walk(id)
+		walk(id, 0)
 	}
 	return out
 }

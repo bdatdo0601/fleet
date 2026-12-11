@@ -8,13 +8,14 @@ DEADCODE := $(or $(shell command -v deadcode 2>/dev/null),$(shell go env GOPATH)
 COMMIT := $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo dev)
 BUILT_AT := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X github.com/bdatdo0601/fleet/internal/version.Commit=$(COMMIT) -X github.com/bdatdo0601/fleet/internal/version.BuiltAt=$(BUILT_AT)
+NPM_CI_FLAGS ?=
 
 .PHONY: fmt lint lint-go test test-go build-release-check build-release-check-go check build install-hooks web-install web-build web-lint web-test web-fmt tla
 
 web-install:
 	@want=$$(cksum web/package-lock.json); \
 	if [ ! -f web/node_modules/.fleet-install-stamp ] || [ "$$(cat web/node_modules/.fleet-install-stamp 2>/dev/null)" != "$$want" ]; then \
-		npm --prefix web ci && printf '%s\n' "$$want" > web/node_modules/.fleet-install-stamp; \
+		npm --prefix web ci $(NPM_CI_FLAGS) && printf '%s\n' "$$want" > web/node_modules/.fleet-install-stamp; \
 	fi
 
 web-build: web-install
@@ -71,7 +72,9 @@ lint-go:
 	) >"$$logdir/deadcode.log" 2>&1 & p3=$$!; \
 	( \
 		if command -v shellcheck >/dev/null 2>&1; then \
-			shellcheck shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh; \
+			sh_files="shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh"; \
+			[ ! -f mobile/charm/scripts/build-aar.sh ] || sh_files="$$sh_files mobile/charm/scripts/build-aar.sh"; \
+			shellcheck $$sh_files; \
 		fi \
 	) >"$$logdir/shellcheck.log" 2>&1 & p4=$$!; \
 	rc=0; \
@@ -91,7 +94,7 @@ lint: web-install
 	wait "$$p2" || rc=1; cat "$$logdir/web-lint.log"; \
 	exit "$$rc"
 
-test-go:
+test-go: web-install
 	@set -u; \
 	logdir=$$(mktemp -d); trap 'rm -rf "$$logdir"' EXIT; \
 	go test -race -count=1 -timeout 300s ./... >"$$logdir/go.log" 2>&1 & p1=$$!; \
@@ -127,9 +130,9 @@ build-release-check: web-build build-release-check-go
 tla:
 	@set -u; \
 	meta=$$(mktemp -d); trap 'rm -rf "$$meta"' EXIT; \
-	TLA_SHA="28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"; \
+	TLA_SHA="f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a"; \
 	TLA_DIR="$${HOME}/.cache/fleet-ci-tools/tla"; \
-	TLA_JAR="$$TLA_DIR/tla2tools.jar"; \
+	TLA_JAR="$$TLA_DIR/tla2tools-$$TLA_SHA.jar"; \
 	use_everystate=0; \
 	JAVA_BIN=""; \
 	if command -v everystate >/dev/null 2>&1; then \
@@ -143,15 +146,22 @@ tla:
 		done; \
 		[ -n "$$JAVA_BIN" ] || { echo "java is required to run TLC when everystate is not installed (e.g. brew install openjdk)" >&2; exit 1; }; \
 		mkdir -p "$$TLA_DIR"; \
+		verify_tla_sha() { \
+			if command -v sha256sum >/dev/null 2>&1; then \
+				echo "$$TLA_SHA  $$1" | sha256sum -c - >/dev/null; \
+			elif command -v shasum >/dev/null 2>&1; then \
+				echo "$$TLA_SHA  $$1" | shasum -a 256 -c - >/dev/null; \
+			else \
+				echo "sha256sum or shasum is required to verify tla2tools.jar" >&2; \
+				return 1; \
+			fi; \
+		}; \
 		if [ ! -f "$$TLA_JAR" ]; then \
-			curl -sSfL -o "$$TLA_JAR.tmp" "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar" || exit 1; \
+			curl -sSfL -o "$$TLA_JAR.tmp" "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar" || { rm -f "$$TLA_JAR.tmp"; exit 1; }; \
+			verify_tla_sha "$$TLA_JAR.tmp" || { rm -f "$$TLA_JAR.tmp"; echo "tla2tools.jar checksum mismatch" >&2; exit 1; }; \
 			mv "$$TLA_JAR.tmp" "$$TLA_JAR"; \
 		fi; \
-		if command -v sha256sum >/dev/null 2>&1; then \
-			echo "$$TLA_SHA  $$TLA_JAR" | sha256sum -c - >/dev/null || exit 1; \
-		elif command -v shasum >/dev/null 2>&1; then \
-			echo "$$TLA_SHA  $$TLA_JAR" | shasum -a 256 -c - >/dev/null || exit 1; \
-		fi; \
+		verify_tla_sha "$$TLA_JAR" || { echo "cached tla2tools.jar checksum mismatch" >&2; exit 1; }; \
 	fi; \
 	cd specs/tla || exit 1; \
 	pids=""; cfgs=""; \

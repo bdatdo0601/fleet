@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
@@ -192,33 +193,41 @@ func (e *Engine) pollSinglePullSource(ctx context.Context, ps PullSourceConfig, 
 	}
 }
 
+var (
+	defaultPullHTTPOnce sync.Once
+	defaultPullHTTP     *http.Client
+)
+
 func (e *Engine) pullHTTPClient() *http.Client {
 	if e != nil && e.inboxHTTP != nil {
 		return e.inboxHTTP
 	}
-	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr = base.Clone()
-		tr.DialContext = safeCredentialDialContext
-	} else {
-		tr = &http.Transport{DialContext: safeCredentialDialContext}
-	}
-	return &http.Client{
-		Timeout:   20 * time.Second,
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			if req.URL.Scheme != "https" {
-				return newErr("pull source redirect to non-https scheme blocked", http.StatusForbidden)
-			}
-			if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
-				return newErr("pull source cross-domain redirect blocked", http.StatusForbidden)
-			}
-			return nil
-		},
-	}
+	defaultPullHTTPOnce.Do(func() {
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = base.Clone()
+			tr.DialContext = safeCredentialDialContext
+		} else {
+			tr = &http.Transport{DialContext: safeCredentialDialContext}
+		}
+		defaultPullHTTP = &http.Client{
+			Timeout:   20 * time.Second,
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				if req.URL.Scheme != "https" {
+					return newErr("pull source redirect to non-https scheme blocked", http.StatusForbidden)
+				}
+				if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+					return newErr("pull source cross-domain redirect blocked", http.StatusForbidden)
+				}
+				return nil
+			},
+		}
+	})
+	return defaultPullHTTP
 }
 
 func (e *Engine) validatePullURL(rawURL string) error {
