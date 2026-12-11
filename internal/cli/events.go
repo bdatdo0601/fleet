@@ -28,7 +28,7 @@ Commands:
   emit             [--type T] [--severity info|warn|error|critical] [--subject SUB] [--channel CH] [--title TITLE] [--summary BODY] [--json]
   inbox-deploy     --domain HOST [--region REGION] [--zone-id Z...] [--stack fleet-inbox] [--token SECRET] [--profile P]
   inbox-policy     [--queue-arn ARN] [--stack fleet-inbox] [--region REGION] [--profile P]
-  inbox-configure  [--queue-url URL] [--region REGION] [--aws-access-key-op-ref op://...] [--aws-secret-key-op-ref op://...] [--github-secret-op-ref op://...] [--slack-secret-op-ref op://...] [--generic-secret-op-ref op://...] [--enable|--disable]
+  inbox-configure  [--queue-url URL] [--region REGION] [--aws-access-key-op-ref op://...] [--aws-secret-key-op-ref op://...] [--slack-secret-op-ref op://...] [--generic-secret-op-ref op://...] [--enable|--disable]
   inbox-status     [--json]
   inbox-template   (print embedded AWS CloudFormation template)
 `

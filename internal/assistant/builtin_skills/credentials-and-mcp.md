@@ -13,7 +13,7 @@ Before configuring a new integration, check the 4-question domain test:
 4. **Domain quirks:** Does it carry opinionated workflow rules or provider workarounds?
 
 - **0–1 yes (stateless / low-ceremony):** Self-configure directly with `mcp_configure` (set `exposure`, `load_mode: "on_demand"` for specialized tools, `approval_policy`, and optional `_skills/<slug>/SKILL.md`).
-- **2+ yes (account-bound / stateful / UI-backed):** Recommend extending a matching installed plugin (such as `big-boi` for personal-account services like `gsuite`, `doordash`, or `home`, or `slacker` for Slack) or building a new Fleet plugin. Offer to spawn a coding agent (`fleet_spawn_agent`) on that plugin repo, or wire a temporary ad-hoc MCP only if immediate interim access is requested.
+- **2+ yes (account-bound / stateful / UI-backed):** Recommend extending a matching installed plugin (such as `big-boi` for personal-account services like `gsuite`, `doordash`, `github`, or `home`, or `slacker` for Slack) or building a new Fleet plugin. Offer to spawn a coding agent (`fleet_spawn_agent`) on that plugin repo, or wire a temporary ad-hoc MCP only if immediate interim access is requested.
 
 ## 2. Zero-Exposure 1Password (`creds.*`)
 - Use `onepassword_list_items`, `onepassword_get_item_meta`, `credential_list_aliases`, `http_request_with_credential`, and `onepassword_store_item` without ever requesting or displaying plaintext secrets.

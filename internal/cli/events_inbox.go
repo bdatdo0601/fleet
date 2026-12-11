@@ -219,18 +219,17 @@ func printInboxDeploySuccess(cio *IO, stackName, dom, reg, ingestToken string, o
 	cio.printf("  Queue URL: %s\n", qURL)
 	cio.printf("  Queue ARN: %s\n", qARN)
 	cio.printf("\nWebhook URLs (keep the secret token path private):\n")
-	cio.printf("  GitHub:  %s/github\n", base)
+	cio.printf("  GitHub:  %s/github (forwarded to plugin push_sources such as big-boi)\n", base)
 	cio.printf("  Slack:   %s/slack\n", base)
 	cio.printf("  Generic: %s/generic\n", base)
 	cio.printf("\nNext steps:\n")
 	cio.printf("  1. Create a least-privilege IAM reader user with policy from:\n")
 	cio.printf("     fleet events inbox-policy --queue-arn %s\n", qARN)
-	cio.printf("  2. Save the IAM Access Key, Secret Key, and GitHub/Slack webhook secrets into 1Password (e.g. Fleet-Agent vault).\n")
+	cio.printf("  2. Save the IAM Access Key, Secret Key, and webhook secrets into 1Password (e.g. Fleet-Agent vault).\n")
 	cio.printf("  3. Wire the lighthouse assistant:\n")
 	cio.printf("     fleet events inbox-configure --queue-url %s --region %s --enable \\\n", qURL, reg)
 	cio.printf("       --aws-access-key-op-ref 'op://Fleet-Agent/AWS-Inbox/access_key' \\\n")
-	cio.printf("       --aws-secret-key-op-ref 'op://Fleet-Agent/AWS-Inbox/secret_key' \\\n")
-	cio.printf("       --github-secret-op-ref 'op://Fleet-Agent/GitHub-Webhook/secret'\n")
+	cio.printf("       --aws-secret-key-op-ref 'op://Fleet-Agent/AWS-Inbox/secret_key'\n")
 }
 
 func cmdEventsInboxConfigure(args []string, cio *IO) error {
@@ -240,7 +239,6 @@ func cmdEventsInboxConfigure(args []string, cio *IO) error {
 	region := fs.String("region", "", "AWS region (inferred from --queue-url or AWS config if omitted)")
 	akRef := fs.String("aws-access-key-op-ref", "", "1Password op:// ref for AWS access key ID")
 	skRef := fs.String("aws-secret-key-op-ref", "", "1Password op:// ref for AWS secret access key")
-	ghRef := fs.String("github-secret-op-ref", "", "1Password op:// ref for GitHub webhook secret")
 	slackRef := fs.String("slack-secret-op-ref", "", "1Password op:// ref for Slack signing secret")
 	genRef := fs.String("generic-secret-op-ref", "", "1Password op:// ref for generic webhook HMAC secret")
 	allowUnsignedGen := fs.Bool("allow-unsigned-generic", false, "allow unsigned generic webhooks")
@@ -284,7 +282,6 @@ func cmdEventsInboxConfigure(args []string, cio *IO) error {
 	if in.Sources == nil {
 		in.Sources = make(map[string]assistant.InboxSourceConfig)
 	}
-	setInboxSourceSecret(in.Sources, "github", *ghRef, false)
 	setInboxSourceSecret(in.Sources, "slack", *slackRef, false)
 	setInboxSourceSecret(in.Sources, "generic", *genRef, *allowUnsignedGen)
 	if *enableFlag {

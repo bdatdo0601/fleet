@@ -130,6 +130,7 @@ func MergePluginManifestInboxSources(in EventInboxConfig, manifests []plugins.Ma
 				WebhookSecretOPRef: ps.WebhookSecretOPRef,
 				AllowUnsigned:      ps.AllowUnsigned,
 				ForwardURL:         ps.ForwardURL,
+				ForwardOnly:        ps.ForwardOnly,
 				DefaultChannel:     ps.DefaultChannel,
 			}
 		}

@@ -18,8 +18,7 @@ import (
 )
 
 const (
-	defaultGitHubNotificationsURL = "https://api.github.com/notifications"
-	metaPrefixPullCursor          = "pull_cursor:"
+	metaPrefixPullCursor = "pull_cursor:"
 )
 
 type pullSourceCursor struct {
@@ -180,8 +179,6 @@ func (e *Engine) pollSinglePullSource(ctx context.Context, ps PullSourceConfig, 
 		token = val
 	}
 	switch ps.Kind {
-	case "github_notifications":
-		return e.pollGitHubNotifications(ctx, ps, token, now)
 	case "http_json":
 		return e.pollHTTPJSON(ctx, ps, token, now)
 	case "plugin_pull":
@@ -193,22 +190,6 @@ func (e *Engine) pollSinglePullSource(ctx context.Context, ps PullSourceConfig, 
 	default:
 		return nil
 	}
-}
-
-type ghNotification struct {
-	ID         string `json:"id"`
-	Unread     bool   `json:"unread"`
-	Reason     string `json:"reason"`
-	UpdatedAt  string `json:"updated_at"`
-	Repository struct {
-		FullName string `json:"full_name"`
-		Private  bool   `json:"private"`
-	} `json:"repository"`
-	Subject struct {
-		Title string `json:"title"`
-		Type  string `json:"type"`
-		URL   string `json:"url"`
-	} `json:"subject"`
 }
 
 func (e *Engine) pullHTTPClient() *http.Client {
@@ -252,69 +233,6 @@ func (e *Engine) validatePullURL(rawURL string) error {
 		return nil
 	}
 	return newErr("pull source requires https:// URL", http.StatusForbidden)
-}
-
-func (e *Engine) pollGitHubNotifications(ctx context.Context, ps PullSourceConfig, token string, now time.Time) error {
-	endpoint := cmp.Or(strings.TrimSpace(ps.URL), defaultGitHubNotificationsURL)
-	if err := e.validatePullURL(endpoint); err != nil {
-		return err
-	}
-	cur := e.loadPullCursor(ps.Name)
-	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "fleet-assistant")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if cur.ETag != "" {
-		req.Header.Set("If-None-Match", cur.ETag)
-	}
-
-	resp, err := e.pullHTTPClient().Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotModified {
-		cur.LastSyncAt = now.UTC().Format(time.RFC3339)
-		cur.LastError = ""
-		e.savePullCursor(ps.Name, cur)
-		return nil
-	}
-	body, rErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	if rErr != nil {
-		return rErr
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("github notifications HTTP %d: %s", resp.StatusCode, truncateText(string(body), 200))
-	}
-	var items []ghNotification
-	if err := json.Unmarshal(body, &items); err != nil {
-		return err
-	}
-	published := 0
-	for _, n := range items {
-		if !n.Unread {
-			continue
-		}
-		ev := normalizeGitHubNotification(n, ps.DefaultChannel)
-		_, _, _ = e.deps.PublishEvent(ev)
-		published++
-	}
-	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
-		cur.ETag = etag
-	}
-	cur.LastItemCount = published
-	cur.LastError = ""
-	cur.LastSyncAt = now.UTC().Format(time.RFC3339)
-	e.savePullCursor(ps.Name, cur)
-	return nil
 }
 
 func (e *Engine) pollPluginPull(ctx context.Context, ps PullSourceConfig, token string, now time.Time) error {
@@ -598,47 +516,6 @@ func (e *Engine) pollAssistantPull(ps PullSourceConfig, now time.Time) error {
 	cur.LastSyncAt = now.UTC().Format(time.RFC3339)
 	e.savePullCursor(ps.Name, cur)
 	return nil
-}
-
-func normalizeGitHubNotification(n ghNotification, defaultChannel string) events.Event {
-	reason := strings.ToLower(cmp.Or(strings.TrimSpace(n.Reason), "subscribed"))
-	sev := "info"
-	if reason == "review_requested" || reason == "mention" || reason == "assign" || reason == "ci_activity" {
-		sev = "warn"
-	}
-	subj := githubNotificationSubject(n.Repository.FullName, n.Subject.URL)
-	return events.Event{
-		Type:        "github.notification." + reason,
-		Severity:    sev,
-		Source:      "github:pull",
-		Subject:     subj,
-		ChannelHint: defaultChannel,
-		DedupeKey:   fmt.Sprintf("ghnotif:%s:%s", n.ID, n.UpdatedAt),
-		Title:       fmt.Sprintf("GitHub %s (%s)", reason, cmp.Or(n.Repository.FullName, "repo")),
-		Summary:     truncateText(n.Subject.Title, 280),
-		Payload: map[string]any{
-			"repo":         n.Repository.FullName,
-			"repo_private": n.Repository.Private,
-			"reason":       reason,
-			"subject_type": n.Subject.Type,
-			"url":          n.Subject.URL,
-		},
-	}
-}
-
-func githubNotificationSubject(repo, apiURL string) string {
-	if repo == "" {
-		return ""
-	}
-	parts := strings.Split(strings.TrimRight(apiURL, "/"), "/")
-	if len(parts) >= 2 {
-		kind := parts[len(parts)-2]
-		last := parts[len(parts)-1]
-		if (kind == "pulls" || kind == "issues") && last != "" {
-			return fmt.Sprintf("github:%s#%s", repo, last)
-		}
-	}
-	return "github:" + repo
 }
 
 func (e *Engine) pollHTTPJSON(ctx context.Context, ps PullSourceConfig, token string, now time.Time) error {

@@ -225,19 +225,20 @@ type EventProactiveConfig struct {
 
 // InboxSourceConfig configures one push webhook source received via AWS HTTP API v2 -> SQS.
 type InboxSourceConfig struct {
-	Kind               string `json:"kind,omitempty"` // "" (built-in github/generic) | plugin_webhook
+	Kind               string `json:"kind,omitempty"` // "" (generic) | plugin_webhook
 	PluginName         string `json:"plugin_name,omitempty"`
 	Enabled            *bool  `json:"enabled,omitempty"`
 	WebhookSecretOPRef string `json:"webhook_secret_op_ref,omitempty"`
 	AllowUnsigned      bool   `json:"allow_unsigned,omitempty"`
 	ForwardURL         string `json:"forward_url,omitempty"`
+	ForwardOnly        bool   `json:"forward_only,omitempty"`
 	DefaultChannel     string `json:"default_channel,omitempty"`
 }
 
 // PullSourceConfig configures one scheduled outbound pull event adapter.
 type PullSourceConfig struct {
 	Name            string `json:"name"`
-	Kind            string `json:"kind"` // github_notifications | http_json | plugin_pull | rss | assistant
+	Kind            string `json:"kind"` // http_json | plugin_pull | rss | assistant
 	PluginName      string `json:"plugin_name,omitempty"`
 	Enabled         *bool  `json:"enabled,omitempty"`
 	IntervalMinutes int    `json:"interval_minutes,omitempty"`
@@ -842,6 +843,9 @@ func normalizeEventInboxConfig(in EventInboxConfig) EventInboxConfig {
 				continue
 			}
 			src.Kind = strings.ToLower(strings.TrimSpace(src.Kind))
+			if ck == "github" && src.Kind == "" {
+				continue
+			}
 			src.PluginName = strings.ToLower(strings.TrimSpace(src.PluginName))
 			src.Enabled = cloneBoolPtr(src.Enabled, nil)
 			src.WebhookSecretOPRef = strings.TrimSpace(src.WebhookSecretOPRef)
@@ -856,6 +860,9 @@ func normalizeEventInboxConfig(in EventInboxConfig) EventInboxConfig {
 		for _, ps := range in.PullSources {
 			ps.Name = strings.TrimSpace(ps.Name)
 			ps.Kind = strings.ToLower(strings.TrimSpace(ps.Kind))
+			if ps.Kind == "github_notifications" {
+				continue
+			}
 			ps.PluginName = strings.ToLower(strings.TrimSpace(ps.PluginName))
 			ps.Enabled = cloneBoolPtr(ps.Enabled, nil)
 			if ps.IntervalMinutes <= 0 {
@@ -1049,6 +1056,8 @@ func validateEventInboxConfig(in EventInboxConfig) error {
 			if !isLoopbackURL(src.ForwardURL) {
 				return newErr(fmt.Sprintf("events.inbox.sources[%q].forward_url must target loopback", name), http.StatusBadRequest)
 			}
+		} else if src.ForwardOnly {
+			return newErr(fmt.Sprintf("events.inbox.sources[%q].forward_only requires forward_url", name), http.StatusBadRequest)
 		}
 	}
 	seenPull := make(map[string]struct{}, len(in.PullSources))
@@ -1070,12 +1079,6 @@ func validateInboxPullSource(i int, ps PullSourceConfig, seenPull map[string]str
 	}
 	seenPull[key] = struct{}{}
 	switch ps.Kind {
-	case "github_notifications":
-		if ps.URL != "" {
-			if err := validateHTTPURLField(ps.URL, fmt.Sprintf("events.inbox.pull_sources[%d].url", i)); err != nil {
-				return err
-			}
-		}
 	case "http_json":
 		return validateHTTPURLField(ps.URL, fmt.Sprintf("events.inbox.pull_sources[%d].url", i))
 	case "rss":
@@ -1097,7 +1100,7 @@ func validateInboxPullSource(i int, ps PullSourceConfig, seenPull map[string]str
 			return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].prompt is required for assistant", i), http.StatusBadRequest)
 		}
 	default:
-		return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].kind %q must be github_notifications, http_json, plugin_pull, rss, or assistant", i, ps.Kind), http.StatusBadRequest)
+		return newErr(fmt.Sprintf("events.inbox.pull_sources[%d].kind %q must be http_json, plugin_pull, rss, or assistant", i, ps.Kind), http.StatusBadRequest)
 	}
 	return validateOPRefOptional(ps.TokenOPRef, fmt.Sprintf("events.inbox.pull_sources[%d].token_op_ref", i))
 }

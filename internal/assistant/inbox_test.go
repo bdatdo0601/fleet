@@ -39,8 +39,8 @@ func TestVerifyWebhookSignatureAndNormalize(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1700000000, 0).UTC()
 
-	t.Run("github hmac valid and invalid", func(t *testing.T) {
-		body := []byte(`{"action":"review_requested","pull_request":{"number":42,"title":"Add SQS inbox","html_url":"https://github.com/org/repo/pull/42"},"repository":{"full_name":"org/repo"},"sender":{"login":"octocat"}}`)
+	t.Run("built-in github source rejected when unclaimed by plugin", func(t *testing.T) {
+		body := []byte(`{"action":"opened"}`)
 		sig := "sha256=" + hmacSHA256Hex("gh-secret", body)
 		headers := map[string]string{
 			"source":              "github",
@@ -48,44 +48,23 @@ func TestVerifyWebhookSignatureAndNormalize(t *testing.T) {
 			"x-github-delivery":   "deliv-1",
 			"x-hub-signature-256": sig,
 		}
-		if err := verifyWebhookSignature("github", body, headers, InboxSourceConfig{}, "gh-secret", now); err != nil {
-			t.Fatalf("expected valid github hmac, got %v", err)
+		if err := verifyWebhookSignature("github", body, headers, InboxSourceConfig{}, "gh-secret", now); err == nil {
+			t.Fatal("expected built-in github webhook verification to be rejected")
 		}
-		badHeaders := map[string]string{"x-hub-signature-256": "sha256=deadbeef"}
-		if err := verifyWebhookSignature("github", body, badHeaders, InboxSourceConfig{}, "gh-secret", now); err == nil {
-			t.Fatal("expected github signature mismatch error")
-		}
-		ev, keep, err := normalizeInboxWebhook("github", body, headers, "")
-		if err != nil || !keep {
-			t.Fatalf("expected kept normalized event, got keep=%v err=%v", keep, err)
-		}
-		if ev.Type != "github.pr.review_requested" || ev.Source != "github:webhook" || ev.Subject != "github:org/repo#42" || ev.Severity != "warn" || ev.DedupeKey != "gh:deliv-1" {
-			t.Fatalf("unexpected github event: %+v", ev)
+		if _, _, err := normalizeInboxWebhook("github", body, headers, ""); err == nil {
+			t.Fatal("expected built-in github webhook normalization to be rejected")
 		}
 	})
 
-	t.Run("github merged pr uses merged label and sets pr_title", func(t *testing.T) {
-		body := []byte(`{"action":"closed","pull_request":{"number":42,"merged":true,"title":"feat(events): friendly public stream","html_url":"https://github.com/bdatdo0601/big-boi/pull/42"},"repository":{"full_name":"bdatdo0601/big-boi"}}`)
-		ev, keep, err := normalizeInboxWebhook("github", body, map[string]string{"x-github-event": "pull_request"}, "")
-		if err != nil || !keep {
-			t.Fatalf("normalize merged pr failed: keep=%v err=%v", keep, err)
+	t.Run("plugin_webhook accepts x-hub-signature-256", func(t *testing.T) {
+		body := []byte(`{"action":"opened","pull_request":{"number":42}}`)
+		sig := "sha256=" + hmacSHA256Hex("gh-secret", body)
+		headers := map[string]string{"x-hub-signature-256": sig}
+		if err := verifyWebhookSignature("plugin_webhook", body, headers, InboxSourceConfig{}, "gh-secret", now); err != nil {
+			t.Fatalf("expected valid plugin_webhook x-hub-signature-256, got %v", err)
 		}
-		if ev.Type != "github.pr.merged" || ev.Title != "PR #42 merged (bdatdo0601/big-boi)" {
-			t.Fatalf("unexpected merged PR event: %+v", ev)
-		}
-		if ev.Payload["pr_title"] != "feat(events): friendly public stream" {
-			t.Fatalf("expected pr_title in payload, got %+v", ev.Payload)
-		}
-	})
-
-	t.Run("github ci failure", func(t *testing.T) {
-		body := []byte(`{"action":"completed","workflow_run":{"name":"CI","status":"completed","conclusion":"failure","head_branch":"main","html_url":"https://github.com/org/repo/actions/runs/9","pull_requests":[{"number":77}]},"repository":{"full_name":"org/repo"}}`)
-		ev, keep, err := normalizeInboxWebhook("github", body, map[string]string{"x-github-event": "workflow_run"}, "")
-		if err != nil || !keep {
-			t.Fatalf("normalize ci failed: keep=%v err=%v", keep, err)
-		}
-		if ev.Type != "github.ci.failed" || ev.Severity != "error" || ev.Subject != "github:org/repo#77" {
-			t.Fatalf("unexpected ci event: %+v", ev)
+		if err := verifyWebhookSignature("plugin_webhook", body, map[string]string{"x-hub-signature-256": "sha256=deadbeef"}, InboxSourceConfig{}, "gh-secret", now); err == nil {
+			t.Fatal("expected signature mismatch error")
 		}
 	})
 
@@ -184,6 +163,23 @@ func TestSQSPollSigV4AndDelete(t *testing.T) {
 		}
 	})
 
+	var forwardedMu sync.Mutex
+	var forwardedBodies []string
+	var forwardedEventHdr string
+	var forwardedDeliveryHdr string
+	var forwardedSigHdr string
+	pluginSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		forwardedMu.Lock()
+		forwardedBodies = append(forwardedBodies, string(b))
+		forwardedEventHdr = r.Header.Get("X-GitHub-Event")
+		forwardedDeliveryHdr = r.Header.Get("X-GitHub-Delivery")
+		forwardedSigHdr = r.Header.Get("X-Hub-Signature-256")
+		forwardedMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer pluginSrv.Close()
+
 	inCfg := EventInboxConfig{
 		Enabled:           true,
 		SQSQueueURL:       srv.URL + "/123456789012/fleet-inbox-events",
@@ -192,7 +188,13 @@ func TestSQSPollSigV4AndDelete(t *testing.T) {
 		AWSSecretKeyOPRef: "op://Fleet-Agent/AWS/sk",
 		PollWaitSeconds:   1,
 		Sources: map[string]InboxSourceConfig{
-			"github": {WebhookSecretOPRef: "op://Fleet-Agent/GitHub/sec"},
+			"github": {
+				Kind:               "plugin_webhook",
+				PluginName:         "big-boi",
+				WebhookSecretOPRef: "op://Fleet-Agent/GitHub/sec",
+				ForwardURL:         pluginSrv.URL + "/internal/push/github",
+				ForwardOnly:        true,
+			},
 		},
 	}
 
@@ -211,8 +213,16 @@ func TestSQSPollSigV4AndDelete(t *testing.T) {
 	if len(deletedHandles) != 2 || deletedHandles[0] != "rh-1" || deletedHandles[1] != "rh-bad" {
 		t.Fatalf("expected both valid and invalid-sig messages deleted, got %v", deletedHandles)
 	}
-	if len(deps.events) != 1 || deps.events[0].Subject != "github:a/b#12" {
-		t.Fatalf("expected 1 published event for valid msg, got %+v", deps.events)
+	forwardedMu.Lock()
+	defer forwardedMu.Unlock()
+	if len(forwardedBodies) != 1 || forwardedBodies[0] != ghBody {
+		t.Fatalf("expected 1 forwarded GitHub body, got %v", forwardedBodies)
+	}
+	if forwardedEventHdr != "pull_request" || forwardedDeliveryHdr != "d-100" || forwardedSigHdr != ghSig {
+		t.Fatalf("expected GitHub headers forwarded, got event=%q delivery=%q sig=%q", forwardedEventHdr, forwardedDeliveryHdr, forwardedSigHdr)
+	}
+	if len(deps.events) != 0 {
+		t.Fatalf("expected 0 duplicate Fleet events published when forward_only=true, got %+v", deps.events)
 	}
 	st := eng.InboxStatus()
 	if st.ReceivedCount != 1 || st.DroppedCount != 1 {
@@ -220,67 +230,43 @@ func TestSQSPollSigV4AndDelete(t *testing.T) {
 	}
 }
 
-func TestGitHubNotificationsPullETag(t *testing.T) {
+func TestLegacyGitHubInboxConfigStrippedOnNormalize(t *testing.T) {
 	t.Parallel()
-	deps := &fakeDeps{}
-	eng := openInboxTestEngine(t, deps)
-	eng.SetOPReader(func(_ context.Context, _ string) (string, error) {
-		return "ghp_testtoken", nil
+	norm := normalizeEventInboxConfig(EventInboxConfig{
+		Sources: map[string]InboxSourceConfig{
+			"github":  {WebhookSecretOPRef: "op://Vault/GH/sec"},
+			"generic": {AllowUnsigned: true},
+		},
+		PullSources: []PullSourceConfig{
+			{Name: "gh-notif", Kind: "github_notifications"},
+			{Name: "rss-feed", Kind: "rss", URL: "https://example.com/rss"},
+		},
 	})
-
-	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if r.Header.Get("Authorization") != "Bearer ghp_testtoken" {
-			http.Error(w, "missing auth", http.StatusUnauthorized)
-			return
-		}
-		if calls == 1 {
-			w.Header().Set("ETag", `"etag-v1"`)
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{
-					"id":         "n-1",
-					"unread":     true,
-					"reason":     "review_requested",
-					"updated_at": "2026-11-30T00:00:00Z",
-					"repository": map[string]any{"full_name": "org/repo"},
-					"subject":    map[string]any{"title": "Review PR", "type": "PullRequest", "url": "https://api.github.com/repos/org/repo/pulls/88"},
-				},
-			})
-			return
-		}
-		if r.Header.Get("If-None-Match") != `"etag-v1"` {
-			t.Fatalf("expected If-None-Match ETag on second poll, got %q", r.Header.Get("If-None-Match"))
-		}
-		w.WriteHeader(http.StatusNotModified)
-	}))
-	defer srv.Close()
-	eng.inboxHTTP = srv.Client()
-
-	inCfg := EventInboxConfig{
-		PullSources: []PullSourceConfig{{
-			Name:            "gh-notif",
-			Kind:            "github_notifications",
-			IntervalMinutes: 15,
-			TokenOPRef:      "op://Fleet-Agent/GitHub/pat",
-			URL:             srv.URL,
-		}},
+	if _, exists := norm.Sources["github"]; exists {
+		t.Fatalf("expected legacy built-in github source stripped, got %+v", norm.Sources)
+	}
+	if _, exists := norm.Sources["generic"]; !exists {
+		t.Fatalf("expected generic source kept, got %+v", norm.Sources)
+	}
+	if len(norm.PullSources) != 1 || norm.PullSources[0].Name != "rss-feed" {
+		t.Fatalf("expected legacy github_notifications stripped, got %+v", norm.PullSources)
 	}
 
-	now := time.Now().UTC()
-	eng.runPullSources(t.Context(), inCfg, now)
-	if len(deps.events) != 1 || deps.events[0].Subject != "github:org/repo#88" || deps.events[0].Source != "github:pull" {
-		t.Fatalf("expected 1 pulled github notification, got %+v", deps.events)
+	// Plugin-owned github webhook (kind=plugin_webhook) is preserved, and forward_only without forward_url is rejected.
+	pluginOwned := normalizeEventInboxConfig(EventInboxConfig{
+		Sources: map[string]InboxSourceConfig{
+			"github": {Kind: "plugin_webhook", PluginName: "big-boi", ForwardURL: "http://127.0.0.1:7810/push/github", ForwardOnly: true},
+		},
+	})
+	if src, ok := pluginOwned.Sources["github"]; !ok || !src.ForwardOnly {
+		t.Fatalf("expected plugin_webhook github source preserved, got %+v", pluginOwned.Sources)
 	}
-
-	// Second call within interval is skipped; after interval uses ETag -> 304.
-	eng.runPullSources(t.Context(), inCfg, now.Add(5*time.Minute))
-	if calls != 1 {
-		t.Fatalf("expected second call within interval skipped, got calls=%d", calls)
-	}
-	eng.runPullSources(t.Context(), inCfg, now.Add(20*time.Minute))
-	if calls != 2 || len(deps.events) != 1 {
-		t.Fatalf("expected ETag 304 on 20m poll with 0 new events, got calls=%d events=%d", calls, len(deps.events))
+	if err := validateEventInboxConfig(EventInboxConfig{
+		Sources: map[string]InboxSourceConfig{
+			"github": {Kind: "plugin_webhook", ForwardOnly: true},
+		},
+	}); err == nil {
+		t.Fatal("expected forward_only without forward_url rejected")
 	}
 }
 
@@ -319,66 +305,6 @@ func TestEventsConfigValidationAndPreservation(t *testing.T) {
 	bad.Events.Inbox.SQSQueueURL = "http://example.com/not-https"
 	if _, err := eng.UpdateConfig(bad, false); err == nil {
 		t.Fatal("expected non-https non-local sqs_queue_url rejected")
-	}
-}
-
-func TestGitHubReleaseAndRepoPrivateNormalizer(t *testing.T) {
-	t.Parallel()
-
-	pubReleaseBody := []byte(`{
-  "action": "published",
-  "release": {
-    "tag_name": "v2.1.0",
-    "name": "Big Boi v2.1.0",
-    "html_url": "https://github.com/bdatdo0601/big-boi/releases/tag/v2.1.0",
-    "body": "Unified event pipeline release",
-    "draft": false,
-    "prerelease": false
-  },
-  "repository": {
-    "full_name": "bdatdo0601/big-boi",
-    "private": false
-  },
-  "sender": { "login": "bdatdo0601" }
-}`)
-	ev, keep, err := normalizeInboxWebhook("github", pubReleaseBody, map[string]string{
-		"x-github-event":    "release",
-		"x-github-delivery": "rel-1",
-	}, "")
-	if err != nil || !keep {
-		t.Fatalf("normalize release failed: keep=%v err=%v", keep, err)
-	}
-	if ev.Type != "github.release.published" || ev.Subject != "github:bdatdo0601/big-boi@v2.1.0" {
-		t.Fatalf("unexpected release event: %+v", ev)
-	}
-	if ev.Payload["url"] != "https://github.com/bdatdo0601/big-boi/releases/tag/v2.1.0" || ev.Payload["tag_name"] != "v2.1.0" {
-		t.Fatalf("missing release payload metadata: %+v", ev.Payload)
-	}
-	if priv, ok := ev.Payload["repo_private"].(bool); !ok || priv {
-		t.Fatalf("expected repo_private=false, got %+v", ev.Payload)
-	}
-
-	privPRBody := []byte(`{
-  "action": "closed",
-  "pull_request": {
-    "number": 9,
-    "merged": true,
-    "title": "Secret fix",
-    "html_url": "https://github.com/bdatdo0601/private-repo/pull/9"
-  },
-  "repository": {
-    "full_name": "bdatdo0601/private-repo",
-    "private": true
-  }
-}`)
-	privEv, keep, err := normalizeInboxWebhook("github", privPRBody, map[string]string{
-		"x-github-event": "pull_request",
-	}, "")
-	if err != nil || !keep {
-		t.Fatalf("normalize private PR failed: keep=%v err=%v", keep, err)
-	}
-	if priv, ok := privEv.Payload["repo_private"].(bool); !ok || !priv {
-		t.Fatalf("expected repo_private=true, got %+v", privEv.Payload)
 	}
 }
 

@@ -480,11 +480,21 @@ func TestManifestMultiMCPAndPolicyFields(t *testing.T) {
 		`{"name":"bad-dup","version":"1.0.0","mcp_servers":[{"name":"sub","url":"http://127.0.0.1:9100/a"},{"name":"SUB","url":"http://127.0.0.1:9100/b"}]}`,
 		`{"name":"bad-name","version":"1.0.0","mcp_servers":[{"name":"Bad Name!","url":"http://127.0.0.1:9100/a"}]}`,
 		`{"name":"bad-sub-lm","version":"1.0.0","mcp_servers":[{"name":"sub","url":"http://127.0.0.1:9100/a","load_mode":"lazy"}]}`,
+		`{"name":"bad-fwdo","version":"1.0.0","events":{"push_sources":[{"name":"github","kind":"plugin_webhook","forward_only":true}]}}`,
 	}
 	for i, raw := range invalid {
 		dir := writeSamplePluginDir(t, srcRoot, "inv-mcp-"+string(rune('a'+i)), raw, false)
 		if _, err := Install(stateDir, dir); err == nil {
 			t.Fatalf("expected invalid multi-MCP manifest #%d to fail: %s", i, raw)
 		}
+	}
+
+	fwdoRaw := `{"name":"good-fwdo","version":"1.0.0","events":{"push_sources":[{"name":"github","kind":"plugin_webhook","forward_url":"http://127.0.0.1:7810/internal/push/github","forward_only":true}]}}`
+	fwdoInst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "good-fwdo", fwdoRaw, false))
+	if err != nil {
+		t.Fatalf("expected valid forward_only push_source to install, got %v", err)
+	}
+	if len(fwdoInst.Manifest.Events.PushSources) != 1 || !fwdoInst.Manifest.Events.PushSources[0].ForwardOnly {
+		t.Fatalf("expected forward_only=true preserved, got %+v", fwdoInst.Manifest.Events.PushSources)
 	}
 }

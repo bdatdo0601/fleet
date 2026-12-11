@@ -945,7 +945,7 @@ func (e *Engine) buildInstalledPluginsPromptSection() string {
 			}
 		}
 	}
-	b.WriteString("- **Scope routing:** Self-configure stateless/ad-hoc connectors via `mcp_configure`; for account-bound, stateful, event-emitting, or UI-backed integrations (e.g., personal Google Workspace/DoorDash/home -> `big-boi`, Slack -> `slacker`), recommend and offer to extend matching plugin or build a new plugin (`skill_read(\"credentials-and-mcp\")`).\n")
+	b.WriteString("- **Scope routing:** Self-configure stateless/ad-hoc connectors via `mcp_configure`; for account-bound, stateful, event-emitting, or UI-backed integrations (e.g., personal Google Workspace/DoorDash/GitHub/home -> `big-boi`, Slack -> `slacker`), recommend and offer to extend matching plugin or build a new plugin (`skill_read(\"credentials-and-mcp\")`).\n")
 	return b.String()
 }
 

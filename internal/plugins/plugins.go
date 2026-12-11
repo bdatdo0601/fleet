@@ -151,6 +151,7 @@ type PluginPushSourceConfig struct {
 	WebhookSecretOPRef string `json:"webhook_secret_op_ref,omitempty"`
 	AllowUnsigned      bool   `json:"allow_unsigned,omitempty"`
 	ForwardURL         string `json:"forward_url,omitempty"`
+	ForwardOnly        bool   `json:"forward_only,omitempty"`
 	DefaultChannel     string `json:"default_channel,omitempty"`
 }
 
@@ -552,6 +553,8 @@ func validatePluginPushSources(sources []PluginPushSourceConfig) error {
 			if err := validateLoopbackHTTPURL(ps.ForwardURL, fmt.Sprintf("events.push_sources[%d].forward_url", i)); err != nil {
 				return err
 			}
+		} else if ps.ForwardOnly {
+			return fmt.Errorf("events.push_sources[%d].forward_only requires forward_url", i)
 		}
 	}
 	return nil
