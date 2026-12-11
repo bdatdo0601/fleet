@@ -55,24 +55,36 @@ export interface OverviewData {
   agents?: OverviewAgentsSummary;
   memory?: OverviewMemorySummary;
   assistant?: OverviewAssistantSummary;
-  usage?: UsageSummary;
+  usage?: HarnessUsageItem[];
 }
 
-export interface UsageSummary {
-  window_days?: number;
-  total_cost_usd?: number;
-  total_tokens?: number;
-  by_model?: {
-    model: string;
-    cost_usd?: number;
-    tokens?: number;
-    calls?: number;
-  }[];
-  by_channel?: {
-    channel_id: string;
-    cost_usd?: number;
-    tokens?: number;
-  }[];
+export interface UsageWindow {
+  label: string;
+  used_percent?: number;
+  resets_at?: string;
+}
+
+export interface UsageMetrics {
+  model?: string;
+  session_cost_usd?: number | string;
+  context_used_pct?: number | string;
+  lifetime_tokens?: number | string;
+  current_streak_days?: number | string;
+  conversations_24h?: number | string;
+  steps_24h?: number | string;
+  active_conversations?: number | string;
+}
+
+export interface HarnessUsageItem {
+  harness: string;
+  plan?: string;
+  status?: string;
+  detail?: string;
+  device?: string;
+  source?: string;
+  updated_at?: string;
+  windows?: UsageWindow[];
+  metrics?: UsageMetrics;
 }
 
 export interface PathCatalogEntry {

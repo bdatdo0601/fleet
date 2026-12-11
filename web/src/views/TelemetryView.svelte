@@ -375,6 +375,12 @@
   {:else if loading && !dashboard}
     <EmptyState description="Loading inference telemetry…" />
   {:else if dashboard}
+    {#if loadError}
+      <AlertBanner variant="danger" className="mb-4" role="alert">
+        Failed to refresh inference telemetry: {loadError}
+      </AlertBanner>
+    {/if}
+
     {#if dashboard.truncated}
       <AlertBanner variant="warn" className="mb-4" role="status">
         Showing the most recent {dashboard.total_scanned} inference records; older records in this window were truncated.

@@ -151,9 +151,7 @@
   async function loadList(signal: AbortSignal) {
     listLoading = !listLoadedOnce;
 
-    if (!listLoadedOnce) {
-      listError = "";
-    }
+    listError = "";
 
     try {
       const res = await api<{ plugins?: InstalledPlugin[] }>("GET", "/v1/plugins", undefined, {
@@ -172,9 +170,7 @@
         return;
       }
 
-      if (!listLoadedOnce) {
-        listError = err instanceof Error ? err.message : String(err);
-      }
+      listError = err instanceof Error ? err.message : String(err);
     } finally {
       listLoading = false;
     }
@@ -474,43 +470,49 @@
       />
     </div>
 
-    {#if listError}
+    {#if listError && !listLoadedOnce}
       <AlertBanner variant="danger" role="alert">{listError}</AlertBanner>
     {:else if listLoading && plugins.length === 0}
       <EmptyState title="Loading installed plugins…" />
-    {:else if plugins.length === 0}
-      <EmptyState
-        title="No plugins installed"
-        description="Install a built-in plugin, a GitHub release, or a .tar.gz plugin bundle."
-      >
-        {#snippet actions()}
-          {#if appStore.isAdmin}
-            <button type="button" class="btn btn-sm btn-primary" onclick={openInstallModal}>
-              Install Plugin
-            </button>
-          {/if}
-        {/snippet}
-      </EmptyState>
-    {:else if visiblePlugins.length === 0}
-      <EmptyState title="No matching plugins" description="Adjust your search query or filter chip." />
     {:else}
-      <div class="grid grid-cols-[repeat(auto-fill,minmax(min(320px,100%),1fr))] gap-3 [&>*]:min-w-0">
-        {#each visiblePlugins as plugin (plugin.manifest.name)}
-          <PluginCard
-            {plugin}
-            doctor={doctorMap[plugin.manifest.name]}
-            docBadge={doctorBadgeFor(plugin.manifest.name)}
-            {tlsDomain}
-            updating={updatingName === plugin.manifest.name}
-            restarting={restartingName === plugin.manifest.name}
-            onNavigate={doNavigate}
-            onSetupSecrets={openSetupModal}
-            onRestart={(name) => void runRestart(name)}
-            onUpdate={(name) => void runUpdate(name)}
-            onRemove={(name) => void removePlugin(name)}
-          />
-        {/each}
-      </div>
+      {#if listError}
+        <AlertBanner variant="danger" role="alert" className="mb-3">{listError}</AlertBanner>
+      {/if}
+
+      {#if plugins.length === 0}
+        <EmptyState
+          title="No plugins installed"
+          description="Install a built-in plugin, a GitHub release, or a .tar.gz plugin bundle."
+        >
+          {#snippet actions()}
+            {#if appStore.isAdmin}
+              <button type="button" class="btn btn-sm btn-primary" onclick={openInstallModal}>
+                Install Plugin
+              </button>
+            {/if}
+          {/snippet}
+        </EmptyState>
+      {:else if visiblePlugins.length === 0}
+        <EmptyState title="No matching plugins" description="Adjust your search query or filter chip." />
+      {:else}
+        <div class="grid grid-cols-[repeat(auto-fill,minmax(min(320px,100%),1fr))] gap-3 [&>*]:min-w-0">
+          {#each visiblePlugins as plugin (plugin.manifest.name)}
+            <PluginCard
+              {plugin}
+              doctor={doctorMap[plugin.manifest.name]}
+              docBadge={doctorBadgeFor(plugin.manifest.name)}
+              {tlsDomain}
+              updating={updatingName === plugin.manifest.name}
+              restarting={restartingName === plugin.manifest.name}
+              onNavigate={doNavigate}
+              onSetupSecrets={openSetupModal}
+              onRestart={(name) => void runRestart(name)}
+              onUpdate={(name) => void runUpdate(name)}
+              onRemove={(name) => void removePlugin(name)}
+            />
+          {/each}
+        </div>
+      {/if}
     {/if}
   </Section>
 {/if}

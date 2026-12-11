@@ -166,6 +166,27 @@
     }
   }
 
+  function pruneRowHeights() {
+    if (totalCount === 0) {
+      unseenNewCount = 0;
+      rowHeights.clear();
+
+      return;
+    }
+
+    if (events.length !== totalCount && rowHeights.size <= 2500) {
+      return;
+    }
+
+    const activeKeys = new Set(rowKeys);
+
+    for (const k of rowHeights.keys()) {
+      if (!activeKeys.has(k)) {
+        rowHeights.delete(k);
+      }
+    }
+  }
+
   $effect(() => {
     const newestId = events.length > 0 ? events[0].id : 0;
 
@@ -184,10 +205,7 @@
       }
     }
 
-    if (totalCount === 0) {
-      unseenNewCount = 0;
-    }
-
+    pruneRowHeights();
     prevNewestId = newestId;
     prevTotalCount = totalCount;
   });

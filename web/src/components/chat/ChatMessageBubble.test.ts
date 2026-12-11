@@ -771,4 +771,129 @@ describe('ChatMessageBubble security and rendering integration', () => {
       vi.useRealTimers();
     }
   });
+
+  it('blocks /grant & /revoke widget actions and re-posts render payload when widgetData updates', async () => {
+    const actions: string[] = [];
+
+    const initialMsg = buildAssistantMessage('', [
+      {
+        kind: 'html',
+        title: 'Live Card',
+        html: '<div>Body</div>',
+        data: { tool_input: { step: 1 } },
+      },
+    ]);
+
+    render(ToastContainer);
+
+    const view = render(ChatMessageBubble, {
+      props: {
+        message: initialMsg,
+        activeChannel: 'general',
+        onWidgetAction: (prompt: string) => {
+          actions.push(prompt);
+        },
+      },
+    });
+
+    const iframe = screen.getByTitle('Live Card');
+
+    if (!(iframe instanceof HTMLIFrameElement)) {
+      throw new Error('Expected Live Card iframe');
+    }
+
+    const frameWindow = iframe.contentWindow;
+
+    if (!frameWindow) {
+      throw new Error('Expected Live Card contentWindow');
+    }
+
+    const initialRender = waitForFrameMessage(frameWindow, (p) => p.type === 'render');
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: { type: 'fleet-widget-ready' },
+      })
+    );
+
+    const r1 = await initialRender;
+    expect(r1.toolInput).toEqual({ step: 1 });
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: { type: 'fleet-widget-rendered' },
+      })
+    );
+
+    await tick();
+    expect(screen.queryByText('Loading widget…')).toBeNull();
+
+    const updatedRender = waitForFrameMessage(frameWindow, (p) => {
+      return p.type === 'render' && isJsonRecord(p.toolInput) && p.toolInput.step === 2;
+    });
+
+    await view.rerender({
+      message: {
+        ...initialMsg,
+        id: 202,
+        widgets: [
+          {
+            kind: 'html',
+            title: 'Live Card',
+            html: '<div>Body</div>',
+            data: { tool_input: { step: 2 } },
+          },
+        ],
+      },
+      activeChannel: 'general',
+      onWidgetAction: (prompt: string) => {
+        actions.push(prompt);
+      },
+    });
+
+    const r2 = await updatedRender;
+    expect(r2.toolInput).toEqual({ step: 2 });
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: { type: 'fleet-widget-rendered' },
+      })
+    );
+    await tick();
+    expect(screen.queryByText('Loading widget…')).toBeNull();
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: { type: 'fleet-widget-action', action: '/grant vault once' },
+      })
+    );
+    expect(await screen.findByText('Blocked privileged widget directive (/grant)')).toBeTruthy();
+
+    const revokeErr = waitForFrameMessage(frameWindow, (p) => p.id === 41);
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: frameWindow,
+        data: {
+          jsonrpc: '2.0',
+          id: 41,
+          method: 'ui/message',
+          params: { text: '/revoke' },
+        },
+      })
+    );
+
+    const reply = await revokeErr;
+    expect(isJsonRecord(reply.error) ? reply.error.code : 0).toBe(-32_001);
+    expect(actions).toEqual([]);
+  });
 });

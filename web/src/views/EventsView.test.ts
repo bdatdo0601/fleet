@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { tick } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import ModalHost from '../components/ModalHost.svelte';
 import ToastContainer from '../components/ToastContainer.svelte';
 import { getStringProp, parseJsonObject } from '../lib/decode';
@@ -285,5 +285,104 @@ describe('EventsView integration', () => {
     await screen.findByText('No events match the current filters.');
     await fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
     await screen.findByText('Event item #1');
+  });
+
+  it('reconnects EventsView SSE with exponential backoff on CLOSED and on Refresh button click', async () => {
+    const origES = globalThis.EventSource;
+
+    const streams: {
+      url: string;
+      readyState: number;
+      closed: boolean;
+      listeners: Map<string, Set<EventListener>>;
+      emitOpen: () => void;
+      emitError: (state?: number) => void;
+    }[] = [];
+
+    class EventsMockES {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 2;
+
+      url: string;
+      readyState = EventsMockES.CONNECTING;
+      closed = false;
+      listeners = new Map<string, Set<EventListener>>();
+
+      constructor(url: string | URL) {
+        this.url = String(url);
+        streams.push(this);
+      }
+
+      addEventListener(type: string, cb: EventListener) {
+        let set = this.listeners.get(type);
+
+        if (!set) {
+          set = new Set();
+          this.listeners.set(type, set);
+        }
+
+        set.add(cb);
+      }
+
+      removeEventListener(type: string, cb: EventListener) {
+        this.listeners.get(type)?.delete(cb);
+      }
+
+      close() {
+        this.closed = true;
+        this.readyState = EventsMockES.CLOSED;
+      }
+
+      emitOpen() {
+        this.readyState = EventsMockES.OPEN;
+
+        for (const cb of this.listeners.get('open') ?? []) {
+          cb(new Event('open'));
+        }
+      }
+
+      emitError(state = EventsMockES.CLOSED) {
+        this.readyState = state;
+
+        for (const cb of this.listeners.get('error') ?? []) {
+          cb(new Event('error'));
+        }
+      }
+    }
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: EventsMockES });
+
+    testServer.use(
+      http.get('/v1/events', () => HttpResponse.json({ events: [], has_more: false })),
+      http.get('/v1/assistant/channels', () => HttpResponse.json({ channels: [] }))
+    );
+
+    try {
+      render(EventsView, {
+        props: {
+          ctx: { navigate: () => undefined, signal: new AbortController().signal },
+        },
+      });
+
+      await waitFor(() => expect(streams).toHaveLength(1));
+      streams[0].emitOpen();
+      await screen.findByText('Live');
+
+      streams[0].emitError(EventsMockES.CLOSED);
+      await screen.findByText('Reconnecting');
+
+      vi.advanceTimersByTime(1000);
+      await waitFor(() => expect(streams).toHaveLength(2));
+      streams[1].emitOpen();
+      await screen.findByText('Live');
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+      await waitFor(() => expect(streams).toHaveLength(3));
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: origES });
+    }
   });
 });

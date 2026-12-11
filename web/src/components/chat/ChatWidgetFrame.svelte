@@ -65,6 +65,7 @@
   let frameEl = $state<HTMLIFrameElement | null>(null);
   let loading = $state(true);
   let acked = false;
+  let loadedFrameEl: HTMLIFrameElement | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let frameHeight = $state<number | null>(null);
 
@@ -118,6 +119,7 @@
   }
 
   function handleFrameLoad() {
+    loadedFrameEl = frameEl;
     postRender();
 
     if (!(acked || retryTimer)) {
@@ -272,12 +274,14 @@
     const msgType = getStringProp(msgData, 'type');
 
     if (msgType === 'fleet-widget-ready') {
+      loadedFrameEl = frameEl;
       postRender();
 
       return;
     }
 
     if (msgType === 'fleet-widget-rendered') {
+      loadedFrameEl = frameEl;
       acked = true;
       loading = false;
 
@@ -312,8 +316,16 @@
 
   $effect(() => {
     if (!hasContent) {
+      loadedFrameEl = null;
+
       return;
     }
+
+    void html;
+    void widgetData;
+    void msgID;
+    void channelID;
+    void widgetIndex;
 
     acked = false;
     loading = true;
@@ -337,6 +349,10 @@
 
     window.addEventListener("message", onWindowMessage);
     window.addEventListener("fleet-theme-change", onThemeChange);
+
+    if (loadedFrameEl && loadedFrameEl === frameEl) {
+      handleFrameLoad();
+    }
 
     return () => {
       window.removeEventListener("message", onWindowMessage);

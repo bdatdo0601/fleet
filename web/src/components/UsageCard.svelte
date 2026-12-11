@@ -1,36 +1,11 @@
+<script module lang="ts">
+  export type { HarnessUsageItem, UsageMetrics, UsageWindow } from "../lib/types";
+</script>
+
 <script lang="ts">
   import { relTime } from "../lib/api";
-  import type { BadgeVariant } from "../lib/types";
+  import type { BadgeVariant, HarnessUsageItem, UsageMetrics } from "../lib/types";
   import Badge from "./Badge.svelte";
-
-  export interface UsageWindow {
-    label: string;
-    used_percent?: number;
-    resets_at?: string;
-  }
-
-  export interface UsageMetrics {
-    model?: string;
-    session_cost_usd?: number | string;
-    context_used_pct?: number | string;
-    lifetime_tokens?: number | string;
-    current_streak_days?: number | string;
-    conversations_24h?: number | string;
-    steps_24h?: number | string;
-    active_conversations?: number | string;
-  }
-
-  export interface HarnessUsageItem {
-    harness: string;
-    plan?: string;
-    status?: string;
-    detail?: string;
-    device?: string;
-    source?: string;
-    updated_at?: string;
-    windows?: UsageWindow[];
-    metrics?: UsageMetrics;
-  }
 
   interface Props {
     usageList: HarnessUsageItem[];

@@ -209,8 +209,8 @@
 </script>
 
 {#if tab === "history"}
-  {#if historyError}
-    <div class={ALERT_DANGER_CLS}>{historyError}</div>
+  {#if historyError && revisions.length === 0}
+    <div class={ALERT_DANGER_CLS} role="alert">{historyError}</div>
   {:else if historyLoading && revisions.length === 0}
     <div class={EMPTY_BOX_CLS}>Loading audit history…</div>
   {:else if revisions.length === 0}
@@ -219,6 +219,9 @@
     </Section>
   {:else}
     <Section title="Audit History">
+      {#if historyError}
+        <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{historyError}</div>
+      {/if}
       <div class="grid gap-3 min-w-0">
         {#each revisions as r (`${r.scope}/${r.key}:${r.revision}`)}
           <details class="border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 m-0">
@@ -258,10 +261,13 @@
   {/if}
 {:else if curatorLoading && !curatorStatus}
   <div class={EMPTY_BOX_CLS}>Loading curator status…</div>
-{:else if curatorError}
-  <div class={ALERT_DANGER_CLS}>{curatorError}</div>
+{:else if curatorError && !curatorStatus}
+  <div class={ALERT_DANGER_CLS} role="alert">{curatorError}</div>
 {:else if curatorStatus}
   {@const curBadge = curatorStateBadge(curatorStatus)}
+  {#if curatorError}
+    <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{curatorError}</div>
+  {/if}
   {#if !appStore.isAdmin}
     <Section title="Curator">
       <article class={CARD_CLS}>

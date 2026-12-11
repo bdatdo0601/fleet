@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import Badge from "../components/Badge.svelte";
   import CopyButton from "../components/CopyButton.svelte";
   import Field from "../components/Field.svelte";
@@ -40,6 +40,7 @@
 
   let tab = $state<MemoryTab>(persistedMem.tab);
   let scopes = $state<string[]>(["global"]);
+  let scopesLoadedOnce = $state(false);
 
   let searchQ = $state(persistedMem.q);
   let scopeFilter = $state(persistedMem.scope);
@@ -95,30 +96,73 @@
     persistedMem.curatorReports = curatorReports;
   }
 
+  let scopesSeq = 0;
+  let entriesSeq = 0;
+  let proposalsSeq = 0;
+  let contextSeq = 0;
+  let historySeq = 0;
+  let curatorSeq = 0;
+  const manualCtrls = new Map<string, AbortController>();
+
+  function nextManualSignal(key: string, base?: AbortSignal) {
+    manualCtrls.get(key)?.abort();
+    const ac = new AbortController();
+    manualCtrls.set(key, ac);
+
+    if (base) {
+      if (base.aborted) {
+        ac.abort();
+      } else {
+        base.addEventListener("abort", () => ac.abort(), { once: true });
+      }
+    }
+
+    return ac.signal;
+  }
+
+  onDestroy(() => {
+    for (const ac of manualCtrls.values()) {
+      ac.abort();
+    }
+
+    manualCtrls.clear();
+  });
+
   async function loadScopes(signal?: AbortSignal) {
+    const seq = ++scopesSeq;
+
     try {
       const next = await fetchMemoryScopes(signal);
 
-      if (!signal?.aborted) {
-        scopes = reconcileValue(scopes, next);
+      if (signal?.aborted || seq !== scopesSeq) {
+        return false;
       }
+
+      scopes = reconcileValue(scopes, next);
+      scopesLoadedOnce = true;
+
+      return true;
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
-        return;
+      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== scopesSeq) {
+        return false;
       }
 
       if (scopes.length === 0) {
         scopes = ["global"];
       }
+
+      if (scopesLoadedOnce) {
+        appStore.toast(err instanceof Error ? err.message : "Failed to refresh scopes", "error");
+      }
+
+      return false;
     }
   }
 
   async function loadEntries(signal?: AbortSignal) {
+    const seq = ++entriesSeq;
     entriesLoading = !entriesLoadedOnce;
-
-    if (!entriesLoadedOnce) {
-      entriesError = "";
-    }
+    entriesError = "";
 
     try {
       const next = await fetchMemoryEntries(
@@ -133,37 +177,33 @@
         signal
       );
 
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === entriesSeq) {
         entries = reconcileKeyedArray(entries, next, (e) => `${e.scope}/${e.key}`);
         entriesError = "";
         entriesLoadedOnce = true;
       }
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
+      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== entriesSeq) {
         return;
       }
 
-      if (!entriesLoadedOnce) {
-        entriesError = err instanceof Error ? err.message : "Failed to load memories";
-      }
+      entriesError = err instanceof Error ? err.message : "Failed to load memories";
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === entriesSeq) {
         entriesLoading = false;
       }
     }
   }
 
   async function loadProposals(signal?: AbortSignal) {
+    const seq = ++proposalsSeq;
     proposalsLoading = !proposalsLoadedOnce;
-
-    if (!proposalsLoadedOnce) {
-      proposalsError = "";
-    }
+    proposalsError = "";
 
     try {
       const next = await fetchMemoryProposals(propViewMode, propStatus, signal);
 
-      if (signal?.aborted) {
+      if (signal?.aborted || seq !== proposalsSeq) {
         return;
       }
 
@@ -178,21 +218,20 @@
         syncPersisted();
       }
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
+      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== proposalsSeq) {
         return;
       }
 
-      if (!proposalsLoadedOnce) {
-        proposalsError = err instanceof Error ? err.message : "Failed to load proposals";
-      }
+      proposalsError = err instanceof Error ? err.message : "Failed to load proposals";
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === proposalsSeq) {
         proposalsLoading = false;
       }
     }
   }
 
   async function loadContext(signal?: AbortSignal, silent = false) {
+    const seq = ++contextSeq;
     ctxRepo = ctxRepo.trim();
     ctxDevice = ctxDevice.trim();
     syncPersisted();
@@ -204,77 +243,69 @@
     try {
       const res = await fetchMemoryContext(ctxRepo, ctxDevice, signal);
 
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === contextSeq) {
         ctxResult = reconcileValue(ctxResult, res);
       }
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
+      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== contextSeq) {
         return;
       }
 
       appStore.toast(err instanceof Error ? err.message : "Failed to preview context", "error");
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === contextSeq) {
         ctxLoading = false;
       }
     }
   }
 
   async function loadHistory(signal?: AbortSignal) {
+    const seq = ++historySeq;
     historyLoading = !historyLoadedOnce;
-
-    if (!historyLoadedOnce) {
-      historyError = "";
-    }
+    historyError = "";
 
     try {
       const next = await fetchMemoryHistory(signal);
 
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === historySeq) {
         revisions = reconcileKeyedArray(revisions, next, (r) => `${r.scope}/${r.key}:${r.revision}`);
         historyError = "";
         historyLoadedOnce = true;
       }
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
+      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== historySeq) {
         return;
       }
 
-      if (!historyLoadedOnce) {
-        historyError = err instanceof Error ? err.message : "Failed to load history";
-      }
+      historyError = err instanceof Error ? err.message : "Failed to load history";
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === historySeq) {
         historyLoading = false;
       }
     }
   }
 
   async function loadCurator(signal?: AbortSignal) {
+    const seq = ++curatorSeq;
     curatorLoading = !curatorLoadedOnce;
-
-    if (!curatorLoadedOnce) {
-      curatorError = "";
-    }
+    curatorError = "";
 
     try {
       const st = await fetchCuratorStatus(signal);
 
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === curatorSeq) {
         curatorStatus = reconcileValue(curatorStatus, st);
         curatorError = "";
         curatorLoadedOnce = true;
       }
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
+      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== curatorSeq) {
         return;
       }
 
-      if (!curatorLoadedOnce) {
-        curatorError = err instanceof Error ? err.message : "Failed to load curator status";
-      }
+      curatorError = err instanceof Error ? err.message : "Failed to load curator status";
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === curatorSeq) {
         curatorLoading = false;
       }
     }
@@ -301,9 +332,12 @@
   }
 
   async function refreshCurrentTab() {
-    const signal = ctx?.signal ?? appStore.currentSignal;
+    const signal = nextManualSignal("refresh", ctx?.signal ?? appStore.currentSignal);
     await loadScopes(signal);
-    await loadActiveTab(tab, signal, true);
+
+    if (!signal.aborted) {
+      await loadActiveTab(tab, signal, true);
+    }
   }
 
   let lastScopesRefreshKey = "";
@@ -350,11 +384,14 @@
 
     void (async () => {
       if (lastScopesRefreshKey !== refreshKey) {
-        lastScopesRefreshKey = refreshKey;
-        await loadScopes(ac.signal);
+        const ok = await loadScopes(ac.signal);
 
         if (ac.signal.aborted) {
           return;
+        }
+
+        if (ok) {
+          lastScopesRefreshKey = refreshKey;
         }
       }
 
@@ -386,7 +423,7 @@
       localStorage.setItem("fleet_proposals_view", next);
     }
 
-    void loadProposals();
+    void loadProposals(nextManualSignal("proposals", ctx?.signal ?? appStore.currentSignal));
   }
 
   const memoryTabs = $derived<Array<{ id: MemoryTab; label: string }>>([
@@ -445,7 +482,7 @@
     bind:statusFilter
     onSearch={() => {
       syncPersisted();
-      void loadEntries();
+      void loadEntries(nextManualSignal("entries", ctx?.signal ?? appStore.currentSignal));
     }}
     onRefresh={refreshCurrentTab}
   />
@@ -461,7 +498,7 @@
     onStatusChange={() => {
       selectedPropIds = [];
       syncPersisted();
-      void loadProposals();
+      void loadProposals(nextManualSignal("proposals", ctx?.signal ?? appStore.currentSignal));
     }}
     onSelectionChange={(ids) => {
       selectedPropIds = ids;
@@ -490,7 +527,7 @@
         </Field>
       </div>
       <div class="flex flex-wrap items-center justify-end gap-1.5">
-        <button type="button" class="btn btn-primary" disabled={ctxLoading} onclick={() => void loadContext()}>
+        <button type="button" class="btn btn-primary" disabled={ctxLoading} onclick={() => void loadContext(nextManualSignal("context", ctx?.signal ?? appStore.currentSignal))}>
           Preview SessionStart Context
         </button>
       </div>
@@ -527,7 +564,7 @@
     {curatorError}
     {curatorReports}
     onRefresh={refreshCurrentTab}
-    onReloadCurator={() => loadCurator()}
+    onReloadCurator={() => loadCurator(nextManualSignal("curator", ctx?.signal ?? appStore.currentSignal))}
     onReportsChange={(reports) => {
       curatorReports = reports;
       syncPersisted();

@@ -79,9 +79,7 @@
   async function loadHistoryTab(reqSignal: AbortSignal) {
     historyLoading = !historyLoadedOnce;
 
-    if (!historyLoadedOnce) {
-      historyError = "";
-    }
+    historyError = "";
 
     try {
       const res = await api<{ commits?: VaultCommit[] }>(
@@ -104,10 +102,7 @@
         return;
       }
 
-      if (!historyLoadedOnce) {
-        historyError = err instanceof Error ? err.message : String(err);
-      }
-
+      historyError = err instanceof Error ? err.message : String(err);
       historyLoading = false;
     }
   }
@@ -242,8 +237,8 @@
       {/each}
     {/if}
   </div>
-{:else if historyError}
-  <div class={ALERT_DANGER_CLS}>{historyError}</div>
+{:else if historyError && commits.length === 0}
+  <div class={ALERT_DANGER_CLS} role="alert">{historyError}</div>
 {:else if historyLoading && commits.length === 0}
   <div class={EMPTY_BOX_CLS}>Loading history…</div>
 {:else if commits.length === 0}
@@ -251,6 +246,9 @@
     <div class="text-[12px] text-text-soft">No git commit history found in the primary agent vault.</div>
   </div>
 {:else}
+  {#if historyError}
+    <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{historyError}</div>
+  {/if}
   {#each commits as c (c.sha)}
     <article class={CARD_CLS}>
       <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">

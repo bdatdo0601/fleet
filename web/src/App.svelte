@@ -56,18 +56,28 @@
     },
   };
 
+  const backgroundInert = $derived(appStore.modalOpen || appStore.drawerOpen);
+
   onMount(() => {
     const destroyStore = appStore.init();
 
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        if (appStore.modalOpen) {
-          appStore.closeModal();
-        } else if (appStore.drawerOpen) {
-          appStore.drawerOpen = false;
-        } else {
-          appStore.controlsOpen = false;
-        }
+      if (ev.defaultPrevented || ev.key !== "Escape") {
+        return;
+      }
+
+      if (appStore.modalOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        appStore.closeModal();
+      } else if (appStore.drawerOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        appStore.drawerOpen = false;
+      } else if (appStore.controlsOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        appStore.controlsOpen = false;
       }
     };
 
@@ -82,12 +92,16 @@
 
 <a
   href="#app-main"
+  inert={backgroundInert}
+  aria-hidden={backgroundInert ? "true" : undefined}
   class="fixed -left-[9999px] top-2 z-100 rounded-[6px] bg-accent px-3 py-2 font-semibold text-accent-fg focus:left-2"
 >
   Skip to content
 </a>
 
 <div
+  inert={backgroundInert}
+  aria-hidden={backgroundInert ? "true" : undefined}
   class="flex min-h-dvh flex-row max-md:flex-col view-chat:fixed view-chat:inset-x-0 view-chat:top-[var(--vvt,0px)] view-chat:h-[var(--vvh,100dvh)] view-chat:min-h-0 view-chat:overflow-clip"
 >
   <SideNav {badgeFor} />

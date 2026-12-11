@@ -82,9 +82,7 @@
   async function loadSystemStatus(signal: AbortSignal) {
     statusLoading = !statusLoadedOnce;
 
-    if (!statusLoadedOnce) {
-      statusError = "";
-    }
+    statusError = "";
 
     try {
       const [ddns, tls, neb] = await Promise.all([
@@ -108,10 +106,7 @@
         return;
       }
 
-      if (!statusLoadedOnce) {
-        statusError = err instanceof Error ? err.message : String(err);
-      }
-
+      statusError = err instanceof Error ? err.message : String(err);
       statusLoading = false;
     }
   }
@@ -152,10 +147,7 @@
 
   async function loadLogsData(name: string, lines: number, signal: AbortSignal) {
     logsLoading = !logsLoadedOnce;
-
-    if (!logsLoadedOnce) {
-      logsError = "";
-    }
+    logsError = "";
 
     try {
       const res = await api<LogTailResponse>(
@@ -178,10 +170,7 @@
         return;
       }
 
-      if (!logsLoadedOnce) {
-        logsError = err instanceof Error ? err.message : String(err);
-      }
-
+      logsError = err instanceof Error ? err.message : String(err);
       logsLoading = false;
     }
   }
@@ -263,11 +252,14 @@
 
   {#if tab === "logs"}
     <Section title="Lighthouse Logs">
-      {#if logsError}
+      {#if logsError && !logRes}
         <AlertBanner variant="danger" role="alert">{logsError}</AlertBanner>
       {:else if logsLoading && !logRes}
         <EmptyState description="Loading logs…" />
       {:else if logRes}
+        {#if logsError}
+          <AlertBanner variant="danger" role="alert" className="mb-3">{logsError}</AlertBanner>
+        {/if}
         <Card as="article">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
             <h3 class="m-0 text-[14px] font-semibold text-text">Service Log Tail</h3>
@@ -329,11 +321,14 @@
         </Card>
       {/if}
     </Section>
-  {:else if statusError}
+  {:else if statusError && !statusLoadedOnce}
     <AlertBanner variant="danger" role="alert">{statusError}</AlertBanner>
   {:else if statusLoading && !nebStatus && !ddnsData.name && !tlsData.domain}
     <EmptyState description="Loading system status…" />
   {:else}
+    {#if statusError}
+      <AlertBanner variant="danger" role="alert" className="mb-3">{statusError}</AlertBanner>
+    {/if}
     <SystemNebulaSection
       {ov}
       {nebStatus}

@@ -218,6 +218,7 @@ function toFallbackChatMessage(m: StreamChatMessage) {
   return {
     role: m.role || 'assistant',
     content: m.content,
+    channel_id: m.channel_id,
     topic_id: m.topic_id,
     reply_to_id: m.reply_to_id,
     source: m.source,
@@ -240,13 +241,15 @@ function toFallbackChatMessage(m: StreamChatMessage) {
 export function buildMergedMessages(
   lastLoadedMsgs: readonly ChatMessage[],
   optimisticMsgs: readonly ChatMessage[],
-  focusedTopicID: string
+  focusedTopicID: string,
+  activeChannel: string = ''
 ) {
   const rawMerged = mergeChatMessages(
     lastLoadedMsgs.slice(),
     optimisticMsgs.slice(),
     null,
-    focusedTopicID
+    focusedTopicID,
+    activeChannel
   );
 
   const byClient = new Map<string, ChatMessage>();

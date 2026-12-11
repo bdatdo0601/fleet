@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
+import { tick } from 'svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import App from './App.svelte';
 import {
@@ -10,6 +11,10 @@ import {
 } from './test-server.test-utils';
 
 setupFleetTestServer();
+
+function isElementInert(el: Element | null) {
+  return el instanceof HTMLElement && (el.hasAttribute('inert') || el.inert);
+}
 
 afterEach(() => {
   cleanup();
@@ -238,5 +243,126 @@ describe('App shell routing and admin console integration', () => {
     const chatLink = within(mainNav).getByRole('link', { name: /Chat/i });
     expect(chatLink.getAttribute('aria-current')).toBe('page');
     expect(overviewLink.getAttribute('aria-current')).toBeNull();
+  });
+
+  it('isolates Escape across stacked modals, sets background inert, traps focus, and restores drawer focus', async () => {
+    testServer.use(
+      http.get('/v1/memory/scopes', () => HttpResponse.json({ scopes: ['global'] })),
+      http.get('/v1/memory', () =>
+        HttpResponse.json({
+          memories: [
+            {
+              scope: 'global',
+              key: 'release-policy',
+              kind: 'fact',
+              tier: 'always',
+              status: 'active',
+              summary: 'Release rule summary',
+              body: 'Full body text',
+              source: 'human',
+              revision: 1,
+            },
+          ],
+        })
+      ),
+      http.get('/v1/memory/item', () =>
+        HttpResponse.json({
+          memory: {
+            scope: 'global',
+            key: 'release-policy',
+            kind: 'fact',
+            tier: 'always',
+            status: 'active',
+            summary: 'Release rule summary',
+            body: 'Full body text',
+            source: 'human',
+            revision: 1,
+          },
+          history: [],
+        })
+      )
+    );
+
+    window.location.hash = '#memory';
+    render(App);
+
+    const entryCell = await screen.findByText('release-policy');
+    const mainEl = document.querySelector('#app-main');
+    const shellEl = mainEl?.closest('[class*="min-h-dvh"]') ?? null;
+    expect(isElementInert(shellEl)).toBe(false);
+
+    await fireEvent.click(entryCell);
+    await screen.findByRole('button', { name: 'Save Changes' });
+    expect(isElementInert(shellEl)).toBe(true);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Hard Delete' }));
+    await screen.findByText(/Permanently delete global\/release-policy/i);
+
+    let windowEscapeCount = 0;
+
+    const onWinKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        windowEscapeCount += 1;
+      }
+    };
+
+    window.addEventListener('keydown', onWinKey);
+
+    try {
+      const backdrop = document.querySelector('#modal-backdrop');
+
+      if (!backdrop) {
+        throw new Error('#modal-backdrop missing');
+      }
+
+      await fireEvent.keyDown(backdrop, { key: 'Escape' });
+
+      expect(windowEscapeCount).toBe(0);
+      await waitFor(() => {
+        expect(screen.queryByText(/Permanently delete global\/release-policy/i)).toBeNull();
+      });
+      expect(screen.getByRole('button', { name: 'Save Changes' })).toBeTruthy();
+      expect(isElementInert(shellEl)).toBe(true);
+
+      const closeBtn = document.querySelector('#modal-close');
+
+      if (!(closeBtn instanceof HTMLElement)) {
+        throw new Error('#modal-close missing');
+      }
+
+      closeBtn.focus();
+      await fireEvent.keyDown(backdrop, { key: 'Tab' });
+      expect(backdrop.contains(document.activeElement)).toBe(true);
+
+      await fireEvent.keyDown(backdrop, { key: 'Escape' });
+      await waitFor(() => {
+        expect(backdrop.getAttribute('aria-hidden')).toBe('true');
+      });
+      expect(isElementInert(shellEl)).toBe(false);
+
+      const menuBtn = screen.getAllByRole('button', { name: 'Open Fleet menu' })[0];
+      menuBtn.focus();
+      await fireEvent.click(menuBtn);
+      await tick();
+
+      const drawerBackdrop = document.querySelector('#nav-drawer-backdrop');
+      const drawerClose = document.querySelector('#drawer-close');
+
+      if (!drawerBackdrop) {
+        throw new Error('#nav-drawer-backdrop missing');
+      }
+
+      expect(isElementInert(shellEl)).toBe(true);
+      expect(document.activeElement).toBe(drawerClose);
+
+      await fireEvent.keyDown(drawerBackdrop, { key: 'Escape' });
+      await tick();
+      await tick();
+      expect(drawerBackdrop.getAttribute('aria-hidden')).toBe('true');
+      expect(isElementInert(shellEl)).toBe(false);
+      expect(document.activeElement).toBe(menuBtn);
+    } finally {
+      window.removeEventListener('keydown', onWinKey);
+    }
   });
 });

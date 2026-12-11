@@ -487,6 +487,22 @@ export function openWorkspaceModalAction(s: ChatViewState, cb: ChatActionCallbac
   });
 }
 
+async function cancelRemoteTopic(
+  targetCh: string,
+  tid: string,
+  onReloadTopics: () => Promise<void>
+) {
+  try {
+    await api('POST', `/v1/assistant/channels/${encodeURIComponent(targetCh)}/cancel`, {
+      topic_id: tid,
+      clear_queued: false,
+    });
+    await onReloadTopics();
+  } catch (err) {
+    appStore.toast(readErrorMessage(err, 'Failed to stop topic'), 'error');
+  }
+}
+
 export function stopTopicAction(
   s: ChatViewState,
   maps: ChatRuntimeMaps,
@@ -497,10 +513,7 @@ export function stopTopicAction(
   const targetCh = topObj.channel_id || '';
 
   if (targetCh && targetCh !== s.activeChannel) {
-    void api('POST', `/v1/assistant/channels/${encodeURIComponent(targetCh)}/cancel`, {
-      topic_id: tid,
-      clear_queued: false,
-    }).then(() => void onReloadTopics());
+    void cancelRemoteTopic(targetCh, tid, onReloadTopics);
 
     return;
   }
