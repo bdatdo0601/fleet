@@ -600,6 +600,7 @@ func registerAssistantMessageRoutes(
 			FileIDs       []string                         `json:"file_ids"`
 			AutoApprove   bool                             `json:"auto_approve"`
 			SandboxMode   string                           `json:"sandbox_mode"`
+			DeliveryMode  string                           `json:"delivery_mode"`
 			TopicID       string                           `json:"topic_id"`
 			ReplyToID     int64                            `json:"reply_to_id"`
 			ForceNewTopic bool                             `json:"force_new_topic"`
@@ -621,6 +622,7 @@ func registerAssistantMessageRoutes(
 			FileIDs:       req.FileIDs,
 			AutoApprove:   req.AutoApprove,
 			SandboxMode:   req.SandboxMode,
+			DeliveryMode:  req.DeliveryMode,
 			TopicID:       req.TopicID,
 			ReplyToID:     req.ReplyToID,
 			ForceNewTopic: req.ForceNewTopic,

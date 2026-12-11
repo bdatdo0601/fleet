@@ -116,6 +116,11 @@
   );
 
   const hasActiveRun = $derived(visibleStreams.length > 0 || s.queuedCount > 0);
+
+  const canSteerActiveRun = $derived(
+    visibleStreams.some((st) => !st.run.stopping && Boolean(st.run.topic_id))
+  );
+
   const cancellingAny = $derived(visibleStreams.some((st) => Boolean(st.run.stopping)));
 
   const activeRunHeadline = $derived(
@@ -453,7 +458,7 @@
       activeChannel={s.activeChannel} focusedTopicId={s.focusedTopicID} channelTopics={s.channelTopics} topicById={topicByID}
       {isEventsFeed} {sandboxEnabled} {transcribeEnabled}
       locationPrecision={s.cfgView.location?.precision || 'coarse'}
-      {hasActiveRun} cancellingRun={cancellingAny}
+      {hasActiveRun} {canSteerActiveRun} cancellingRun={cancellingAny}
       onSend={(draft) => chatSend.sendChatDraft(draft)}
       onSendPrompt={(prompt) => chatSend.sendChatDraft(null, prompt)}
       onCancelRun={() => maps.streamCtrl?.cancelStreamRun(visibleStreams[0]?.key || s.focusedTopicID, s.focusedTopicID)}

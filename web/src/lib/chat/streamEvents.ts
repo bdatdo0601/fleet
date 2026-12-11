@@ -9,7 +9,9 @@ import {
 } from '../decode';
 import { buildMessagePatchFromData, dispatchStreamMetadataSSE } from './messageSync';
 import {
+  applyRoundToEntry,
   applyServerRunSnapshotToEntry,
+  applySteerToEntry,
   applyToolDoneToEntry,
   applyToolStartToEntry,
   cancelFrame,
@@ -51,6 +53,7 @@ export interface StreamEventContext {
   scheduleAllTopicsRefresh: () => void;
   isNearBottom: () => boolean;
   scrollMessagesToBottom: () => void;
+  adjustQueuedCount?: (delta: number) => void;
 }
 
 function clearRevealTimer(
@@ -87,6 +90,7 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     scheduleAllTopicsRefresh,
     isNearBottom,
     scrollMessagesToBottom,
+    adjustQueuedCount,
   } = ctx;
 
   const {
@@ -327,26 +331,30 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
   };
 
   const handleRunRound = (d: SSEEventPayload, seq: number) => {
-    if (d.channel_id !== activeChannel) {
-      return;
-    }
-
-    const runKey = resolveRunKey(d);
+    const runKey = d.channel_id === activeChannel ? resolveRunKey(d) : '';
     const entry = runKey ? activeStreams.get(runKey) : undefined;
 
     if (!entry) {
       return;
     }
 
-    entry.lastSeq = Math.max(entry.lastSeq, seq);
-    const note = (getStringProp(d.data, 'note') || entry.text || '').trim();
+    applyRoundToEntry(entry, d.data, seq);
+    emitStreams();
+  };
 
-    if (note && entry.notes[entry.notes.length - 1] !== note) {
-      entry.notes.push(note);
+  const handleRunSteered = (d: SSEEventPayload, seq: number) => {
+    if (d.channel_id !== activeChannel) {
+      return;
     }
 
-    entry.text = '';
-    entry.run.has_text = false;
+    adjustQueuedCount?.(-(getNumberProp(d.data, 'count', 1) || 1));
+    const runKey = resolveRunKey(d);
+    const entry = runKey ? activeStreams.get(runKey) : undefined;
+
+    if (entry) {
+      applySteerToEntry(entry, d.data, seq);
+    }
+
     emitStreams();
   };
 
@@ -481,6 +489,10 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
         return true;
       case 'run.round':
         handleRunRound(d, seq);
+
+        return true;
+      case 'run.steered':
+        handleRunSteered(d, seq);
 
         return true;
       case 'run.ended':

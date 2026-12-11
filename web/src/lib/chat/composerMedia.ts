@@ -42,6 +42,7 @@ export interface ComposerDraftState {
   pendingFiles: PendingAttachment[];
   replyTarget: ComposerReplyTarget | null;
   sandboxMode: SandboxMode;
+  deliveryMode?: 'steer' | 'queue';
 }
 
 const DRAFT_KEY_PREFIX = 'fleet_chat_draft:';

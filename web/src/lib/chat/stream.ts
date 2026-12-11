@@ -470,6 +470,9 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     scheduleAllTopicsRefresh,
     isNearBottom,
     scrollMessagesToBottom,
+    adjustQueuedCount: (delta: number) => {
+      queuedCount = Math.max(0, queuedCount + delta);
+    },
   });
 
   const onFleetSSEEvent = (ev: Event) => {

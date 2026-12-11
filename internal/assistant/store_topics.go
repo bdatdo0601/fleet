@@ -1292,6 +1292,40 @@ func (s *Store) CountQueuedInboxByTopic(channelID string) map[string]int {
 	return s.topicCountsByQuery(`SELECT topic_id, COUNT(*) FROM assistant_inbox WHERE channel_id = ? AND status = 'queued' GROUP BY topic_id`, channelID)
 }
 
+// ListQueuedTopicChatInbox returns queued interactive chat inbox events for (channelID, topicID) in FIFO order.
+func (s *Store) ListQueuedTopicChatInbox(channelID, topicID string) ([]InboxEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("assistant store is closed")
+	}
+	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
+	cleanTop := strings.TrimSpace(topicID)
+	if cleanTop == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(
+		`SELECT id, channel_id, topic_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at
+		 FROM assistant_inbox
+		 WHERE channel_id = ? AND topic_id = ? AND source = 'chat' AND status = 'queued'
+		 ORDER BY id ASC`,
+		cleanCh, cleanTop,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []InboxEvent
+	for rows.Next() {
+		var ev InboxEvent
+		if scanErr := rows.Scan(&ev.ID, &ev.ChannelID, &ev.TopicID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt); scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
 // CancelTopicQueuedInbox cancels queued inbox items for channelID (or only topicID when non-empty).
 func (s *Store) CancelTopicQueuedInbox(channelID, topicID, reason string) (int64, error) {
 	s.mu.Lock()

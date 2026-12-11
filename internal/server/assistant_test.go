@@ -1372,6 +1372,21 @@ func TestAssistantSandboxWorkspaceAndVaultFilesEndpoints(t *testing.T) {
 		t.Fatalf("expected 400 on invalid sandbox_mode, got %d", st)
 	}
 
+	// Accept valid delivery_mode and reject invalid delivery_mode on POST /v1/assistant/messages.
+	if st, _, body := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"steer check","delivery_mode":"steer"}`, nil, ""); st != http.StatusAccepted {
+		t.Fatalf("expected 202 with delivery_mode=steer, got %d %s", st, string(body))
+	} else {
+		var postRes struct {
+			Event assistant.InboxEvent `json:"event"`
+		}
+		if err := json.Unmarshal(body, &postRes); err != nil || !strings.Contains(postRes.Event.PayloadJSON, `"delivery_mode":"steer"`) {
+			t.Fatalf("expected delivery_mode=steer in event payload_json, err=%v body=%s", err, string(body))
+		}
+	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/assistant/messages", http.MethodPost, `{"channel":"general","content":"hi","delivery_mode":"bogus"}`, nil, ""); st != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid delivery_mode, got %d", st)
+	}
+
 	// Topic-linked upload, topic filtering, and POST /v1/assistant/sandbox/cleanup.
 	top, err := eng.Store().CreateTopic(assistant.Topic{
 		ChannelID:    "general",
