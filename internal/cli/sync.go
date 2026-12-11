@@ -116,7 +116,10 @@ func applySyncedFiles(cio *IO, stamp string, payload core.SyncResult) error {
 		{"host.crt", payload.Cert},
 		{"config.yml", cfgContent},
 	} {
-		if f.content == "" && f.name == "config.yml" {
+		if strings.TrimSpace(f.content) == "" {
+			if f.name != "config.yml" {
+				cio.printf("%s warning: keeping the current %s; sync payload was empty\n", stamp, f.name)
+			}
 			continue
 		}
 		if f.name == "config.yml" && f.content != oldCfg {

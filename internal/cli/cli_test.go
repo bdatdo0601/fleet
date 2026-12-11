@@ -581,3 +581,103 @@ func TestValidateNebulaConfigContentRejectsBrokenConfig(t *testing.T) {
 		t.Fatalf("validation left temp files behind: %v", entries)
 	}
 }
+
+func TestApplySyncedFilesSkipsEmptyCerts(t *testing.T) {
+	etc := t.TempDir()
+	t.Setenv("FLEET_NEBULA_ETC", etc)
+	if err := os.WriteFile(filepath.Join(etc, "ca.crt"), []byte("existing-ca"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(etc, "host.crt"), []byte("existing-cert"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cio := &IO{Stdout: &out, Stderr: &out}
+	if err := applySyncedFiles(cio, "2026-12-11T00:00:00", core.SyncResult{Name: "laptop"}); err != nil {
+		t.Fatalf("applySyncedFiles: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(etc, "ca.crt")); string(b) != "existing-ca" {
+		t.Fatalf("ca.crt overwritten on empty sync payload: %q", string(b))
+	}
+	if b, _ := os.ReadFile(filepath.Join(etc, "host.crt")); string(b) != "existing-cert" {
+		t.Fatalf("host.crt overwritten on empty sync payload: %q", string(b))
+	}
+	if !strings.Contains(out.String(), "skipping") && !strings.Contains(out.String(), "empty") {
+		t.Fatalf("expected warning for empty certs, got %q", out.String())
+	}
+}
+
+func TestFinishJoinVerifiesCAIDAndConfig(t *testing.T) {
+	f, _, tmp := setupCLIServer(t)
+	keyPath := filepath.Join(tmp, "join.key")
+	pubPath := filepath.Join(tmp, "join.pub")
+	if err := pki.Keygen(keyPath, pubPath); err != nil {
+		t.Fatal(err)
+	}
+	pubRaw, _ := os.ReadFile(pubPath)
+	pubkey, err := pki.NormalizePubkey(string(pubRaw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.Approve(core.ApproveOpts{Name: "joiner2", Pubkey: pubkey, Kind: "mac", Group: "managed", Passphrase: testPass})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ""
+	if res.Config != nil {
+		cfg = *res.Config
+	}
+
+	// 1. Mismatched ca_id is rejected even when API matches MeshAPIURL.
+	badCAIDBlock, err := codes.Encode(codes.Response, map[string]any{
+		"name": res.Name, "ip": res.IP, "kind": "mac", "ca": res.CA, "cert": res.Cert,
+		"config": cfg, "api": paths.MeshAPIURL(), "ca_id": "0000-0000-0000",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err = finishJoin(&IO{Stdin: strings.NewReader(badCAIDBlock + "\n"), Stdout: &out, Stderr: &out}, keyPath, pubPath, pubkey)
+	if err == nil || !strings.Contains(err.Error(), "CA id mismatch") {
+		t.Fatalf("expected CA id mismatch error, got %v", err)
+	}
+
+	// 2. Empty config is rejected before installing node files.
+	emptyCfgBlock, err := codes.Encode(codes.Response, map[string]any{
+		"name": res.Name, "ip": res.IP, "kind": "mac", "ca": res.CA, "cert": res.Cert,
+		"config": "", "api": paths.MeshAPIURL(), "ca_id": res.CAID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	err = finishJoin(&IO{Stdin: strings.NewReader(emptyCfgBlock + "\n"), Stdout: &out, Stderr: &out}, keyPath, pubPath, pubkey)
+	if err == nil || !strings.Contains(err.Error(), "missing nebula config") {
+		t.Fatalf("expected missing nebula config error, got %v", err)
+	}
+
+	// 3. Malformed nebula config fails validateNebulaConfigContent when nebula binary is available.
+	if neb, lErr := exec.LookPath("nebula"); lErr == nil {
+		libexec := t.TempDir()
+		t.Setenv("FLEET_INSTALL_BIN", filepath.Join(libexec, "fleet"))
+		if err := os.Symlink(neb, filepath.Join(libexec, "nebula")); err != nil {
+			t.Fatal(err)
+		}
+		badCfgBlock, err := codes.Encode(codes.Response, map[string]any{
+			"name": res.Name, "ip": res.IP, "kind": "mac", "ca": res.CA, "cert": res.Cert,
+			"config": "listen:\n  port: [broken\n", "api": paths.MeshAPIURL(), "ca_id": res.CAID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		err = finishJoin(&IO{Stdin: strings.NewReader(badCfgBlock + "\n"), Stdout: &out, Stderr: &out}, keyPath, pubPath, pubkey)
+		if err == nil || !strings.Contains(err.Error(), "invalid nebula config") {
+			t.Fatalf("expected invalid nebula config error, got %v", err)
+		}
+	}
+
+	if _, statErr := os.Stat(filepath.Join(paths.NebulaEtc(), "host.key")); !os.IsNotExist(statErr) {
+		t.Fatal("rejected join must not install node files")
+	}
+}
