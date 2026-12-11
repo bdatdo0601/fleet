@@ -214,12 +214,13 @@ func (t *toolExecContext) appendStep(step ToolStep) {
 }
 
 type approvalRequiredError struct {
-	ToolName   string
-	ServerName string
-	Summary    string
-	RiskLevel  string
-	ArgsJSON   string
-	CallID     string
+	ToolName    string
+	ServerName  string
+	Summary     string
+	RiskLevel   string
+	ArgsJSON    string
+	rawArgsJSON string
+	CallID      string
 }
 
 func (e *approvalRequiredError) Error() string { return "approval required: " + e.Summary }
@@ -1758,7 +1759,7 @@ func (e *Engine) dispatchAutomationTool(ctx context.Context, name string, args m
 		}
 		var expiresAt string
 		if expMins := intArg(args, "expires_in_minutes", 0); expMins > 0 {
-			expiresAt = time.Now().UTC().Add(time.Duration(expMins) * time.Minute).Format(time.RFC3339)
+			expiresAt = formatTimerUTC(time.Now().Add(time.Duration(expMins) * time.Minute))
 		}
 		item, err := e.store.AddOutboxWithOptions(OutboxInput{
 			ChannelID:     tctx.ChannelID,
@@ -2116,13 +2117,21 @@ func (e *Engine) dispatchCredentialTool(ctx context.Context, name string, args m
 	case "onepassword_get_item_meta":
 		return e.getOPItemMeta(ctx, strArg(args, "item"), strArg(args, "vault"))
 	case "onepassword_store_item":
-		if err := e.checkToolHITL(tctx, "credential_write", name, fmt.Sprintf("Create 1Password item %q in vault %q", strArg(args, "title"), strArg(args, "vault")), cmp.Or(rawArgs, "{}")); err != nil {
+		scrubbedArgs := scrubToolArgsJSONForStorage(name, cmp.Or(rawArgs, "{}"))
+		if err := e.checkToolHITL(tctx, "credential_write", name, fmt.Sprintf("Create 1Password item %q in vault %q", strArg(args, "title"), strArg(args, "vault")), scrubbedArgs); err != nil {
+			if aprErr, ok := errors.AsType[*approvalRequiredError](err); ok {
+				aprErr.rawArgsJSON = cmp.Or(rawArgs, "{}")
+			}
 			return nil, err
 		}
 		fields := map[string]string{}
 		if rawFields, ok := args["fields"].(map[string]any); ok {
 			for k, v := range rawFields {
-				fields[k] = fmt.Sprint(v)
+				s := fmt.Sprint(v)
+				if s == "[redacted]" {
+					return nil, newErr("1Password item secret fields were redacted across restart; please re-issue onepassword_store_item", http.StatusBadRequest)
+				}
+				fields[k] = s
 			}
 		}
 		return e.storeOPItem(ctx, strArg(args, "vault"), strArg(args, "title"), strArg(args, "category"), strArg(args, "url"), fields)
@@ -3091,6 +3100,7 @@ func (e *Engine) execMCPRemoveTool(args map[string]any, rawArgs string, tctx *to
 		e.configWriteMu.Unlock()
 		return nil, newErr(fmt.Sprintf("MCP server %q not found", name), http.StatusNotFound)
 	}
+	cur.MCPServers = slices.Clone(cur.MCPServers)
 	cur.MCPServers = slices.Delete(cur.MCPServers, idx, idx+1)
 	_, err := e.updateConfigLocked(cur, false)
 	e.configWriteMu.Unlock()

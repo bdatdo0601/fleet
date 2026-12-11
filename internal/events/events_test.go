@@ -240,3 +240,37 @@ func TestListPageCursorPagination(t *testing.T) {
 		t.Fatalf("unexpected filtered page 2: more=%v list=%+v err=%v", fMore2, filtered2, err)
 	}
 }
+
+func TestListPageEscapesLikeWildcards(t *testing.T) {
+	bus, err := Open(filepath.Join(t.TempDir(), "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	_, _, err = bus.Publish(Event{Type: "ops_real.ok", Source: "svc_a:w1", DedupeKey: "w-1", Title: "literal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = bus.Publish(Event{Type: "opsXreal.bad", Source: "svcXa:w2", DedupeKey: "w-2", Title: "wildcard-trap"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = bus.Publish(Event{Type: "100%done", Source: "pct%src", DedupeKey: "w-3", Title: "percent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotType, _, err := bus.ListPage(Filter{TypePrefix: "ops_"})
+	if err != nil || len(gotType) != 1 || gotType[0].Type != "ops_real.ok" {
+		t.Fatalf("expected literal underscore TypePrefix match only, got %+v err=%v", gotType, err)
+	}
+	gotSrc, _, err := bus.ListPage(Filter{Source: "svc_a"})
+	if err != nil || len(gotSrc) != 1 || gotSrc[0].Source != "svc_a:w1" {
+		t.Fatalf("expected literal underscore Source match only, got %+v err=%v", gotSrc, err)
+	}
+	gotPct, _, err := bus.ListPage(Filter{TypePrefix: "100%"})
+	if err != nil || len(gotPct) != 1 || gotPct[0].Type != "100%done" {
+		t.Fatalf("expected literal percent TypePrefix match only, got %+v err=%v", gotPct, err)
+	}
+}

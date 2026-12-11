@@ -549,13 +549,13 @@ func (e *Engine) AckAttentionSession(sessionID, stateChangedAt string) error {
 		}
 	}
 	now := time.Now().UTC()
-	stamp = cmp.Or(stamp, now.Format(time.RFC3339))
+	stamp = cmp.Or(stamp, formatTimerUTC(now))
 
 	e.routerMu.Lock()
 	acks := e.loadAttentionSessionAcksLocked(now)
 	acks[cleanID] = attentionSessionAck{
 		StateChangedAt: stamp,
-		AckedAt:        now.Format(time.RFC3339),
+		AckedAt:        formatTimerUTC(now),
 	}
 	err := e.saveAttentionSessionAcksLocked(acks)
 	e.routerMu.Unlock()
@@ -691,7 +691,7 @@ func (e *Engine) actOnAttentionTopicWithSkip(ctx context.Context, topicID, actio
 		if hours <= 0 {
 			hours = 4
 		}
-		until := time.Now().UTC().Add(time.Duration(hours) * time.Hour).Format(time.RFC3339)
+		until := formatTimerUTC(time.Now().Add(time.Duration(hours) * time.Hour))
 		added, mErr := e.AddEventMute(EventMuteRule{
 			Subject: muteTarget,
 			Until:   until,

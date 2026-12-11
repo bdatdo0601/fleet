@@ -447,7 +447,11 @@ func (s *Store) Delete(scope, key string, hard bool, device, harness, sessionID,
 		if _, err := tx.Exec("DELETE FROM memories WHERE id = ?", existing.ID); err != nil {
 			return err
 		}
-		return tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.invalidateVectorCache()
+		return nil
 	}
 
 	rev := existing.Revision + 1

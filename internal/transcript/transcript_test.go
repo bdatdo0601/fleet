@@ -148,3 +148,39 @@ func TestResolvePathRejectsOutsideTranscriptRoots(t *testing.T) {
 		t.Fatalf("expected ResolvePath to reject non-.jsonl file, got %q", got)
 	}
 }
+
+func TestReadTailLargeFinalLineAndOversizedLineBound(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "large-tail.jsonl")
+	prior := `{"type":"user","message":{"content":"earlier short prompt"}}` + "\n"
+	bigText := strings.Repeat("A", 300*1024)
+	lastLine := `{"type":"assistant","message":{"content":"` + bigText + `"}}` + "\n"
+	if err := os.WriteFile(logPath, []byte(prior+lastLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, tail := ReadTail("claude", logPath, "", 10)
+	if len(tail) != 1 || tail[0].Role != "assistant" || len(tail[0].Text) == 0 {
+		t.Fatalf("expected ReadTail to recover >256KB final line, got %+v", tail)
+	}
+
+	tooLongPath := filepath.Join(tmp, "oversized.jsonl")
+	huge := `{"type":"user","payload":{"cwd":"` + tmp + `"},"message":{"content":"` + strings.Repeat("Z", MaxTranscriptLineBytes+1024) + `"}}` + "\n"
+	if err := os.WriteFile(tooLongPath, []byte(huge+prior), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if firstLineCWDMatch(tooLongPath, tmp) {
+		t.Fatal("expected firstLineCWDMatch to skip oversized first line without OOM")
+	}
+	claudeDir := filepath.Join(tmp, "claude", "projects", "p1")
+	_ = os.MkdirAll(claudeDir, 0o755)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(tmp, "claude"))
+	boundedFile := filepath.Join(claudeDir, "s.jsonl")
+	if err := os.WriteFile(boundedFile, []byte(huge+prior), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	full, err := ReadFull(agents.TranscriptRequest{Harness: "claude", TranscriptPath: boundedFile})
+	if err != nil || len(full.Items) != 1 || full.Items[0].Text != "earlier short prompt" {
+		t.Fatalf("expected ReadFull to skip oversized line and keep valid line, got %+v err=%v", full.Items, err)
+	}
+}

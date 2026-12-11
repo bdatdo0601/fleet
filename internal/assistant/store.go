@@ -275,7 +275,7 @@ CREATE TRIGGER IF NOT EXISTS vault_chunks_ad AFTER DELETE ON assistant_vault_chu
   VALUES ('delete', old.id, old.vault_name, old.rel_path, old.heading, old.text);
 END;
 
-CREATE TRIGGER IF NOT EXISTS vault_chunks_au AFTER UPDATE ON assistant_vault_chunks BEGIN
+CREATE TRIGGER IF NOT EXISTS vault_chunks_au AFTER UPDATE OF vault_name, rel_path, heading, text ON assistant_vault_chunks BEGIN
   INSERT INTO assistant_vault_chunks_fts(assistant_vault_chunks_fts, rowid, vault_name, rel_path, heading, text)
   VALUES ('delete', old.id, old.vault_name, old.rel_path, old.heading, old.text);
   INSERT INTO assistant_vault_chunks_fts(rowid, vault_name, rel_path, heading, text)
@@ -685,6 +685,34 @@ func migrateOutboxSchema(db *sql.DB) error {
 	return nil
 }
 
+func migrateVaultChunksTrigger(db *sql.DB) error {
+	var triggerSQL string
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'vault_chunks_au'`).Scan(&triggerSQL)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil && strings.Contains(strings.ToUpper(triggerSQL), "UPDATE OF ") {
+		return nil
+	}
+	if _, err := db.Exec(`DROP TRIGGER IF EXISTS vault_chunks_au`); err != nil {
+		return err
+	}
+	_, err = db.Exec(`CREATE TRIGGER IF NOT EXISTS vault_chunks_au AFTER UPDATE OF vault_name, rel_path, heading, text ON assistant_vault_chunks BEGIN
+  INSERT INTO assistant_vault_chunks_fts(assistant_vault_chunks_fts, rowid, vault_name, rel_path, heading, text)
+  VALUES ('delete', old.id, old.vault_name, old.rel_path, old.heading, old.text);
+  INSERT INTO assistant_vault_chunks_fts(rowid, vault_name, rel_path, heading, text)
+  VALUES (new.id, new.vault_name, new.rel_path, new.heading, new.text);
+END`)
+	return err
+}
+
+func isMissingMetaForReset(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, sql.ErrNoRows) || strings.Contains(strings.ToLower(err.Error()), "no such table")
+}
+
 func ensureV2Schema(db *sql.DB) error {
 	var ver string
 	err := db.QueryRow(`SELECT value FROM assistant_meta WHERE key = 'schema_version'`).Scan(&ver)
@@ -698,7 +726,13 @@ func ensureV2Schema(db *sql.DB) error {
 		if err := migrateOutboxSchema(db); err != nil {
 			return err
 		}
-		return migrateRunsSchema(db)
+		if err := migrateRunsSchema(db); err != nil {
+			return err
+		}
+		return migrateVaultChunksTrigger(db)
+	}
+	if err != nil && !isMissingMetaForReset(err) {
+		return err
 	}
 	// Clean v2 reset: drop v1 conversation/delegation/inbox/outbox tables while preserving OAuth tokens & vault index.
 	drops := []string{
@@ -740,7 +774,13 @@ func ensureV2Schema(db *sql.DB) error {
 	if err := migrateTopicsSchema(db); err != nil {
 		return err
 	}
-	return migrateOutboxSchema(db)
+	if err := migrateOutboxSchema(db); err != nil {
+		return err
+	}
+	if err := migrateRunsSchema(db); err != nil {
+		return err
+	}
+	return migrateVaultChunksTrigger(db)
 }
 
 // Close closes the underlying SQLite connection.
@@ -1066,10 +1106,11 @@ func (s *Store) ResetChannelContext(id string, clearHistory bool) (Channel, erro
 	return ch, nil
 }
 
-// AppendMessage persists a new message in a channel.
-func (s *Store) AppendMessage(m Message) (Message, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func appendMessageExec(exec sqlExecer, m Message) (Message, error) {
 	if m.CreatedAt == "" {
 		m.CreatedAt = registry.NowISO()
 	}
@@ -1085,7 +1126,7 @@ func (s *Store) AppendMessage(m Message) (Message, error) {
 	if m.Observed {
 		obs = 1
 	}
-	res, err := s.db.Exec(
+	res, err := exec.Exec(
 		`INSERT INTO assistant_messages(
 			channel_id, context_epoch, topic_id, reply_to_id, role, content, model,
 			prompt_tokens, cached_tokens, completion_tokens, cost_usd,
@@ -1104,6 +1145,13 @@ func (s *Store) AppendMessage(m Message) (Message, error) {
 	}
 	m.ID = id
 	return m, nil
+}
+
+// AppendMessage persists a new message in a channel.
+func (s *Store) AppendMessage(m Message) (Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return appendMessageExec(s.db, m)
 }
 
 // UpdateMessageContent updates the text content of an existing stored message.
@@ -1693,6 +1741,25 @@ func formatTimerUTC(ts time.Time) string {
 	return ts.UTC().Truncate(time.Second).Format("2006-01-02T15:04:05+00:00")
 }
 
+func normalizeUTCISO(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	ts, err := time.Parse(time.RFC3339Nano, trimmed)
+	if err != nil {
+		ts, err = time.Parse(time.RFC3339, trimmed)
+	}
+	if err != nil {
+		return trimmed
+	}
+	return formatTimerUTC(ts)
+}
+
+func escapeLikePattern(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
 func normalizeTimerTimestamp(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -1880,7 +1947,7 @@ func (s *Store) ListTimers() ([]Timer, error) {
 func (s *Store) DueTimers(nowISO string) ([]Timer, error) {
 	return s.queryTimers(
 		`SELECT `+timerSelectCols+` FROM assistant_timers WHERE enabled = 1 AND next_run_at != '' AND next_run_at <= ?`,
-		nowISO,
+		normalizeUTCISO(nowISO),
 	)
 }
 
@@ -2020,10 +2087,7 @@ func hydrateApprovalPolicyFlags(a *Approval) {
 	a.AllowGrantScopes = !a.UntrustedTurn && a.RiskLevel != "model" && !isOnceOnlyRiskLevel(a.RiskLevel)
 }
 
-// CreateApproval stores a new pending HITL tool approval.
-func (s *Store) CreateApproval(a Approval) (Approval, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func createApprovalExec(exec sqlExecer, a Approval) (Approval, error) {
 	if a.ID == "" {
 		a.ID = randomHexID("apr")
 	}
@@ -2036,7 +2100,7 @@ func (s *Store) CreateApproval(a Approval) (Approval, error) {
 	if a.UntrustedTurn {
 		untrustedInt = 1
 	}
-	_, err := s.db.Exec(
+	_, err := exec.Exec(
 		`INSERT INTO assistant_approvals(
 			id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
 			risk_level, domain, untrusted_turn, status, decision_note, result_json, created_at, decided_at
@@ -2045,6 +2109,13 @@ func (s *Store) CreateApproval(a Approval) (Approval, error) {
 		a.ToolName, a.ServerName, a.ArgsJSON, a.Summary, a.RiskLevel, a.Domain, untrustedInt, a.Status, a.CreatedAt,
 	)
 	return a, err
+}
+
+// CreateApproval stores a new pending HITL tool approval.
+func (s *Store) CreateApproval(a Approval) (Approval, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return createApprovalExec(s.db, a)
 }
 
 const approvalSelectCols = `id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
@@ -2301,7 +2372,7 @@ func (s *Store) DailySpendUSD(sinceISO string) float64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var total float64
-	_ = s.db.QueryRow(`SELECT COALESCE(SUM(cost_usd), 0) FROM assistant_messages WHERE created_at >= ?`, sinceISO).Scan(&total)
+	_ = s.db.QueryRow(`SELECT COALESCE(SUM(cost_usd), 0) FROM assistant_messages WHERE created_at >= ?`, normalizeUTCISO(sinceISO)).Scan(&total)
 	return total
 }
 
@@ -2317,7 +2388,8 @@ func (s *Store) UpsertFrontierGrant(g FrontierGrant) (FrontierGrant, error) {
 	if g.MaxCostUSD <= 0 {
 		g.MaxCostUSD = DefaultFrontierGrantMaxCostUSD
 	}
-	g.CreatedAt = cmp.Or(g.CreatedAt, now)
+	g.ExpiresAt = normalizeUTCISO(g.ExpiresAt)
+	g.CreatedAt = cmp.Or(normalizeUTCISO(g.CreatedAt), now)
 	g.UpdatedAt = now
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_frontier_grants(
@@ -2388,7 +2460,7 @@ func (s *Store) AddOutboxWithOptions(in OutboxInput) (OutboxItem, error) {
 	if in.TimeSensitive {
 		tsInt = 1
 	}
-	exp := strings.TrimSpace(in.ExpiresAt)
+	exp := normalizeUTCISO(in.ExpiresAt)
 	res, err := s.db.Exec(
 		`INSERT INTO assistant_outbox(channel_id, priority, title, body, actionable, time_sensitive, expires_at, delivered, created_at, delivered_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, '')`,
@@ -2476,7 +2548,7 @@ func (s *Store) HasExternalMessage(source, externalID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var n int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_messages WHERE source = ? AND external_id = ?`, source, externalID).Scan(&n)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_messages WHERE source = ? AND external_id = ? AND external_id != ''`, source, externalID).Scan(&n)
 	return n > 0
 }
 
@@ -2788,7 +2860,7 @@ func (s *Store) DeleteSandboxFileMetaByPrefix(channelID, prefix string) error {
 	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`DELETE FROM assistant_sandbox_files WHERE channel_id = ? AND rel_path LIKE ?`, cleanCh, cleanPrefix+"%")
+	_, err := s.db.Exec(`DELETE FROM assistant_sandbox_files WHERE channel_id = ? AND rel_path LIKE ? ESCAPE '\'`, cleanCh, escapeLikePattern(cleanPrefix)+"%")
 	return err
 }
 

@@ -149,6 +149,9 @@ type codeToolBridge struct {
 	toolsUsed []string
 	widgets   []WidgetPayload
 	media     []ContentPart
+
+	cacheOnce sync.Once
+	cacheMap  map[string]codeCallResultPayload
 }
 
 func startCodeToolBridge(ctx context.Context, eng *Engine, gatewayIP string, timer *pausableTimer, tctx *toolExecContext) (*codeToolBridge, error) {
@@ -454,7 +457,8 @@ func (b *codeToolBridge) prepareDurableBridgedCall(canonicalName, argsJSON strin
 		}
 		return seq, stepKey, decodeCodeToolOutputValue(cached.Shaped), nil, true
 	}
-	if intentBytes, mErr := json.Marshal(codeCallIntentPayload{ToolName: canonicalName, Arguments: argsJSON}); mErr == nil {
+	scrubbedArgs := scrubToolArgsJSONForStorage(canonicalName, argsJSON)
+	if intentBytes, mErr := json.Marshal(codeCallIntentPayload{ToolName: canonicalName, Arguments: scrubbedArgs}); mErr == nil {
 		b.eng.warnErr("record code call intent failed", b.eng.store.RecordRunStep(RunStep{
 			RunID:          b.tctx.RunID,
 			Round:          b.tctx.RunRound,
@@ -508,18 +512,18 @@ func (b *codeToolBridge) finishBridgedCall(
 }
 
 func (b *codeToolBridge) lookupCachedCodeCall(runID string, round int, stepKey, toolName, argsJSON string) (codeCallResultPayload, bool) {
-	steps, err := b.eng.store.ListRunSteps(runID)
-	if err != nil {
+	b.cacheOnce.Do(func() {
+		if m, err := b.eng.store.GetCodeCallResultsForRound(runID, round); err == nil {
+			b.cacheMap = m
+		}
+	})
+	res, ok := b.cacheMap[stepKey]
+	if !ok {
 		return codeCallResultPayload{}, false
 	}
-	for _, st := range steps {
-		if st.Round != round || st.Kind != RunStepCodeCallResult || st.CallID != stepKey {
-			continue
-		}
-		var res codeCallResultPayload
-		if json.Unmarshal([]byte(st.PayloadJSON), &res) == nil && res.ToolName == toolName && res.Arguments == argsJSON {
-			return res, true
-		}
+	wantArgs := scrubToolArgsJSONForStorage(toolName, argsJSON)
+	if res.ToolName == toolName && (res.Arguments == wantArgs || res.Arguments == argsJSON) {
+		return res, true
 	}
 	return codeCallResultPayload{}, false
 }
@@ -530,7 +534,7 @@ func (b *codeToolBridge) persistCodeCallResult(seq int, stepKey, toolName, argsJ
 	}
 	payload := codeCallResultPayload{
 		ToolName:  toolName,
-		Arguments: argsJSON,
+		Arguments: scrubToolArgsJSONForStorage(toolName, argsJSON),
 		Shaped:    shaped,
 		Step:      step,
 		Widgets:   widgets,
@@ -576,8 +580,8 @@ func (b *codeToolBridge) recordToolStart(callID, toolName, argsJSON string) {
 	}
 	activeKey := runKey(b.tctx.ChannelID, b.tctx.TopicID)
 	summary := summarizeToolCallArgs(toolName, argsJSON)
-	argsPreview := formatToolArgsPreview(argsJSON)
-	startedISO := time.Now().UTC().Format(time.RFC3339)
+	argsPreview := formatToolArgsPreviewForTool(toolName, argsJSON)
+	startedISO := formatTimerUTC(time.Now())
 	var toolCount, innerCount int
 	b.eng.updateActiveRun(activeKey, func(r *ActiveRun) {
 		r.Phase = "tool"
@@ -623,7 +627,7 @@ func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON, outStr strin
 	}
 	activeKey := runKey(b.tctx.ChannelID, b.tctx.TopicID)
 	summary := summarizeToolCallArgs(toolName, argsJSON)
-	argsPreview := formatToolArgsPreview(argsJSON)
+	argsPreview := formatToolArgsPreviewForTool(toolName, argsJSON)
 	status := "ok"
 	errPreview := ""
 	if bErr != nil {
@@ -790,7 +794,7 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 			resStr, nextApr, execErr := b.executeApprovedChallenge(ctx, Approval{
 				ToolName:   curApr.ToolName,
 				ServerName: curApr.ServerName,
-				ArgsJSON:   curApr.ArgsJSON,
+				ArgsJSON:   cmp.Or(curApr.rawArgsJSON, curApr.ArgsJSON),
 			}, codeApprovalDecision{
 				Approved: true,
 				Choice:   autoChoice,
@@ -820,6 +824,9 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 		})
 		if err != nil {
 			return "", &codeBridgeErr{status: http.StatusInternalServerError, code: "approval_error", message: err.Error()}
+		}
+		if curApr.rawArgsJSON != "" {
+			b.eng.rememberPendingOPArgs(apr.ID, curApr.rawArgsJSON)
 		}
 		dec, wErr := b.awaitSingleApproval(ctx, apr)
 		if wErr != nil {
@@ -922,10 +929,11 @@ func (b *codeToolBridge) executeApprovedChallenge(
 	approvedCtx.ApprovalID = apr.ID
 	approvedCtx.ApprovalTicket = dec.ApprovalTicket
 	approvedCtx.ApprovalArgsJSON = apr.ArgsJSON
+	execArgs := cmp.Or(b.eng.takePendingOPArgs(apr.ID), apr.ArgsJSON)
 	res, err := b.eng.executeTool(ctx, ToolCall{
 		ID:       apr.ID,
 		Type:     "function",
-		Function: ToolCallFunction{Name: apr.ToolName, Arguments: apr.ArgsJSON},
+		Function: ToolCallFunction{Name: apr.ToolName, Arguments: execArgs},
 	}, &approvedCtx)
 	if err != nil {
 		if apr.ID != "" {
