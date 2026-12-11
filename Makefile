@@ -130,9 +130,9 @@ build-release-check: web-build build-release-check-go
 tla:
 	@set -u; \
 	meta=$$(mktemp -d); trap 'rm -rf "$$meta"' EXIT; \
-	TLA_SHA="28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"; \
+	TLA_SHA="f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a"; \
 	TLA_DIR="$${HOME}/.cache/fleet-ci-tools/tla"; \
-	TLA_JAR="$$TLA_DIR/tla2tools.jar"; \
+	TLA_JAR="$$TLA_DIR/tla2tools-$$TLA_SHA.jar"; \
 	use_everystate=0; \
 	JAVA_BIN=""; \
 	if command -v everystate >/dev/null 2>&1; then \

@@ -184,7 +184,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fleet-ci-tools/tla
-          key: tla-tools-${{ runner.os }}-v1.8.0
+          key: tla-tools-${{ runner.os }}-v1.8.0-f2f243b0
       - name: Run TLA+ model checks
         run: make tla
 
