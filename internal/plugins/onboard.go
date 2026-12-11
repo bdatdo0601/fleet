@@ -116,28 +116,98 @@ func checkOPAuthAndVault(ctx context.Context, runner CmdRunner, opEnv []string, 
 	return nil
 }
 
+type opItemFieldJSON struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Value   string `json:"value"`
+	Section *struct {
+		ID    string `json:"id"`
+		Label string `json:"label"`
+	} `json:"section"`
+}
+
+type opItemJSON struct {
+	ID     string            `json:"id"`
+	Fields []opItemFieldJSON `json:"fields"`
+}
+
+func parseOPItemFields(raw []byte) (map[string]string, error) {
+	var doc opItemJSON
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse 1Password item JSON: %w", err)
+	}
+	values := make(map[string]string, len(doc.Fields))
+	// Top-level fields take precedence over sectioned fields with the same bare label.
+	for _, f := range doc.Fields {
+		if f.Section != nil && strings.TrimSpace(f.Section.Label) != "" {
+			continue
+		}
+		val := strings.TrimRight(f.Value, "\r\n")
+		if val == "" || f.Label == "" {
+			continue
+		}
+		values[f.Label] = val
+	}
+	for _, f := range doc.Fields {
+		if f.Section == nil {
+			continue
+		}
+		secLabel := strings.TrimSpace(f.Section.Label)
+		if secLabel == "" {
+			continue
+		}
+		val := strings.TrimRight(f.Value, "\r\n")
+		if val == "" || f.Label == "" {
+			continue
+		}
+		values[secLabel+"/"+f.Label] = val
+		if values[f.Label] == "" {
+			values[f.Label] = val
+		}
+	}
+	for _, f := range doc.Fields {
+		val := strings.TrimRight(f.Value, "\r\n")
+		if val == "" || f.ID == "" {
+			continue
+		}
+		if values[f.ID] == "" {
+			values[f.ID] = val
+		}
+	}
+	return values, nil
+}
+
+func fetchOPItemFields(
+	ctx context.Context,
+	runner CmdRunner,
+	opEnv []string,
+	vault, item string,
+) (map[string]string, error) {
+	out, err := runOPCommand(ctx, runner, opEnv, "item", "get", item, "--vault", vault, "--format", "json", "--reveal")
+	if err != nil {
+		return nil, err
+	}
+	return parseOPItemFields(out)
+}
+
 func readExistingOPFields(
 	ctx context.Context,
 	runner CmdRunner,
 	opEnv []string,
 	vault, item string,
 	fields []SecretFieldSpec,
-) (itemExists bool, existing map[string]string) {
-	existing = make(map[string]string)
-	if _, getErr := runOPCommand(ctx, runner, opEnv, "item", "get", item, "--vault", vault, "--format", "json"); getErr != nil {
-		return false, existing
+) (itemExists bool, existing map[string]string, fetchErr error) {
+	allFields, err := fetchOPItemFields(ctx, runner, opEnv, vault, item)
+	if err != nil {
+		return false, map[string]string{}, err
 	}
+	existing = make(map[string]string, len(fields))
 	for _, f := range fields {
-		ref := fmt.Sprintf("op://%s/%s/%s", vault, item, f.Field)
-		out, rErr := runOPCommand(ctx, runner, opEnv, "read", "--no-newline", "--", ref)
-		if rErr == nil {
-			val := strings.TrimRight(string(out), "\r\n")
-			if val != "" {
-				existing[f.Field] = val
-			}
+		if val := allFields[f.Field]; val != "" {
+			existing[f.Field] = val
 		}
 	}
-	return true, existing
+	return true, existing, nil
 }
 
 func fetchCFNOutputs(ctx context.Context, runner CmdRunner, cfg AWSConfig) (map[string]string, error) {
@@ -339,7 +409,7 @@ func saveOPItem(
 	vault, item string,
 	exists bool,
 	fields []SecretFieldSpec,
-	values map[string]string,
+	values, existing map[string]string,
 ) ([]string, error) {
 	var args []string
 	if exists {
@@ -351,6 +421,9 @@ func saveOPItem(
 	for _, f := range fields {
 		val := strings.TrimSpace(values[f.Field])
 		if val == "" {
+			continue
+		}
+		if exists && val == strings.TrimSpace(existing[f.Field]) {
 			continue
 		}
 		kind := "password"
@@ -429,12 +502,14 @@ func OnboardSecrets(ctx context.Context, stateDir string, inst InstalledPlugin, 
 	item := cmp.Or(strings.TrimSpace(opts.Item), sec.Item, "plugin-"+inst.Manifest.Name)
 	opEnv := buildOPEnv(stateDir)
 
-	if err := checkOPAuthAndVault(ctx, runner, opEnv, vault); err != nil {
-		return OnboardSummary{}, err
-	}
-
 	effectiveFields, origByEffective, effectiveOverrides := buildEffectiveSecretFields(sec.Fields, profile, opts.Overrides)
-	exists, existing := readExistingOPFields(ctx, runner, opEnv, vault, item, effectiveFields)
+	exists, existing, getErr := readExistingOPFields(ctx, runner, opEnv, vault, item, effectiveFields)
+	if getErr != nil {
+		// Verify auth and vault only when item lookup fails so existing items resolve in one op call.
+		if err := checkOPAuthAndVault(ctx, runner, opEnv, vault); err != nil {
+			return OnboardSummary{}, err
+		}
+	}
 	summary := OnboardSummary{Vault: vault, Item: item, Profile: profile, Created: !exists}
 	values := make(map[string]string, len(effectiveFields))
 	for k, v := range existing {
@@ -461,7 +536,7 @@ func OnboardSecrets(ctx context.Context, stateDir string, inst InstalledPlugin, 
 	if missing := missingRequiredSecretFields(effectiveFields, origByEffective, values); len(missing) > 0 {
 		return OnboardSummary{}, &MissingRequiredFieldsError{Fields: missing}
 	}
-	written, err := saveOPItem(ctx, runner, opEnv, vault, item, exists, effectiveFields, values)
+	written, err := saveOPItem(ctx, runner, opEnv, vault, item, exists, effectiveFields, values, existing)
 	if err != nil {
 		return OnboardSummary{}, err
 	}
@@ -488,13 +563,34 @@ func expandServiceTemplate(raw, pluginDir, homeDir, pluginName string) string {
 	return r.Replace(raw)
 }
 
-func resolveSecretFieldsIntoEnv(
-	ctx context.Context,
-	runner CmdRunner,
-	opEnv []string,
+func formatMissingRequiredSecretErr(vault, item, pluginName, profile string, f SecretFieldSpec, cause error) error {
+	fieldPrefix := ""
+	if profile != "" {
+		fieldPrefix = profile + "__"
+	}
+	ref := fmt.Sprintf("op://%s/%s/%s%s", vault, item, fieldPrefix, f.Field)
+	if cause == nil {
+		return fmt.Errorf("1Password field %s returned empty required secret", ref)
+	}
+	if profile != "" {
+		return fmt.Errorf("failed resolving required secret %s for plugin %q profile %q (run `fleet plugin setup %s --profile %s`): %w", ref, pluginName, profile, pluginName, profile, cause)
+	}
+	return fmt.Errorf("failed resolving required secret %s for plugin %q (run `fleet plugin setup %s` / `fleet assistant op-setup`): %w", ref, pluginName, pluginName, cause)
+}
+
+func firstRequiredSecretField(fields []SecretFieldSpec) (SecretFieldSpec, bool) {
+	for _, f := range fields {
+		if f.Required {
+			return f, true
+		}
+	}
+	return SecretFieldSpec{}, false
+}
+
+func resolveSecretFieldsFromMap(
 	pluginName, vault, item, profile string,
 	fields []SecretFieldSpec,
-	envMap map[string]string,
+	itemFields, envMap map[string]string,
 ) error {
 	envPrefix := ""
 	fieldPrefix := ""
@@ -503,21 +599,10 @@ func resolveSecretFieldsIntoEnv(
 		fieldPrefix = profile + "__"
 	}
 	for _, f := range fields {
-		ref := fmt.Sprintf("op://%s/%s/%s%s", vault, item, fieldPrefix, f.Field)
-		out, rErr := runOPCommand(ctx, runner, opEnv, "read", "--no-newline", "--", ref)
-		if rErr != nil {
-			if f.Required {
-				if profile != "" {
-					return fmt.Errorf("failed resolving required secret %s for plugin %q profile %q (run `fleet plugin setup %s --profile %s`): %w", ref, pluginName, profile, pluginName, profile, rErr)
-				}
-				return fmt.Errorf("failed resolving required secret %s for plugin %q (run `fleet plugin setup %s` / `fleet assistant op-setup`): %w", ref, pluginName, pluginName, rErr)
-			}
-			continue
-		}
-		if val := strings.TrimRight(string(out), "\r\n"); val != "" {
+		if val := itemFields[fieldPrefix+f.Field]; val != "" {
 			envMap[envPrefix+f.Env] = val
 		} else if f.Required {
-			return fmt.Errorf("1Password field %s returned empty required secret", ref)
+			return formatMissingRequiredSecretErr(vault, item, pluginName, profile, f, nil)
 		}
 	}
 	return nil
@@ -525,29 +610,42 @@ func resolveSecretFieldsIntoEnv(
 
 func resolveSecretsIntoEnv(ctx context.Context, stateDir string, inst InstalledPlugin, runner CmdRunner, envMap map[string]string) error {
 	sec := inst.Manifest.Secrets
-	if sec == nil {
+	if sec == nil || len(sec.Fields) == 0 {
 		return nil
 	}
 	opEnv := buildOPEnv(stateDir)
 	vault := cmp.Or(sec.Vault, defaultSecretsVault)
 	item := cmp.Or(sec.Item, "plugin-"+inst.Manifest.Name)
-	if len(sec.Profiles) == 0 {
-		return resolveSecretFieldsIntoEnv(ctx, runner, opEnv, inst.Manifest.Name, vault, item, "", sec.Fields, envMap)
-	}
+
 	var activeProfiles []string
 	for _, rawProf := range sec.Profiles {
 		prof := strings.ToLower(strings.TrimSpace(rawProf))
-		if prof == "" {
-			continue
+		if prof != "" {
+			activeProfiles = append(activeProfiles, prof)
 		}
-		activeProfiles = append(activeProfiles, prof)
-		if err := resolveSecretFieldsIntoEnv(ctx, runner, opEnv, inst.Manifest.Name, vault, item, prof, sec.Fields, envMap); err != nil {
+	}
+
+	itemFields, getErr := fetchOPItemFields(ctx, runner, opEnv, vault, item)
+	if getErr != nil {
+		if reqField, ok := firstRequiredSecretField(sec.Fields); ok {
+			firstProf := ""
+			if len(activeProfiles) > 0 {
+				firstProf = activeProfiles[0]
+			}
+			return formatMissingRequiredSecretErr(vault, item, inst.Manifest.Name, firstProf, reqField, getErr)
+		}
+		return nil
+	}
+
+	if len(activeProfiles) == 0 {
+		return resolveSecretFieldsFromMap(inst.Manifest.Name, vault, item, "", sec.Fields, itemFields, envMap)
+	}
+	for _, prof := range activeProfiles {
+		if err := resolveSecretFieldsFromMap(inst.Manifest.Name, vault, item, prof, sec.Fields, itemFields, envMap); err != nil {
 			return err
 		}
 	}
-	if len(activeProfiles) > 0 {
-		envMap["FLEET_SECRET_PROFILES"] = strings.Join(activeProfiles, ",")
-	}
+	envMap["FLEET_SECRET_PROFILES"] = strings.Join(activeProfiles, ",")
 	return nil
 }
 

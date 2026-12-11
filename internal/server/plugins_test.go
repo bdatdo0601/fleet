@@ -29,15 +29,18 @@ func TestPluginRoutesAuthAndLifecycle(t *testing.T) {
 	}
 
 	var agentInstalls []string
+	var agentRestarts []string
 	var agentUninstalls []string
 	storedSecrets := map[string]string{}
 
 	origInstall := pluginInstallAgentFn
+	origRestart := pluginRestartAgentFn
 	origUninstall := pluginUninstallAgentFn
 	origRunner := pluginOnboardRunner
 	origFetcher := pluginReleaseFetcher
 	t.Cleanup(func() {
 		pluginInstallAgentFn = origInstall
+		pluginRestartAgentFn = origRestart
 		pluginUninstallAgentFn = origUninstall
 		pluginOnboardRunner = origRunner
 		pluginReleaseFetcher = origFetcher
@@ -45,6 +48,10 @@ func TestPluginRoutesAuthAndLifecycle(t *testing.T) {
 
 	pluginInstallAgentFn = func(_ string, inst plugins.InstalledPlugin) error {
 		agentInstalls = append(agentInstalls, inst.Manifest.Name)
+		return nil
+	}
+	pluginRestartAgentFn = func(_ string, inst plugins.InstalledPlugin) error {
+		agentRestarts = append(agentRestarts, inst.Manifest.Name)
 		return nil
 	}
 	pluginUninstallAgentFn = func(_ string, name string) error {
@@ -65,7 +72,17 @@ func TestPluginRoutesAuthAndLifecycle(t *testing.T) {
 				if len(storedSecrets) == 0 {
 					return nil, []byte("not found"), errors.New("exit 1")
 				}
-				return []byte(`{"id":"item-1"}`), nil, nil
+				type opField struct {
+					ID    string `json:"id"`
+					Label string `json:"label"`
+					Value string `json:"value"`
+				}
+				fields := make([]opField, 0, len(storedSecrets))
+				for k, v := range storedSecrets {
+					fields = append(fields, opField{ID: k, Label: k, Value: v})
+				}
+				b, _ := json.Marshal(map[string]any{"id": "item-1", "fields": fields})
+				return b, nil, nil
 			}
 			for _, a := range args {
 				if k, v, ok := strings.Cut(a, "="); ok {
@@ -75,14 +92,7 @@ func TestPluginRoutesAuthAndLifecycle(t *testing.T) {
 			}
 			return []byte(`{"id":"item-1"}`), nil, nil
 		case "read":
-			ref := args[len(args)-1]
-			parts := strings.Split(strings.TrimPrefix(ref, "op://"), "/")
-			if len(parts) == 3 {
-				if v, ok := storedSecrets[parts[2]]; ok {
-					return []byte(v), nil, nil
-				}
-			}
-			return nil, []byte("missing"), errors.New("exit 1")
+			return nil, []byte("unexpected op read call"), errors.New("unexpected op read")
 		}
 		return nil, nil, errors.New("unexpected op args")
 	}
@@ -160,6 +170,7 @@ func TestPluginRoutesAuthAndLifecycle(t *testing.T) {
 		{http.MethodPost, "/v1/plugins/install", `{"target":"pocket-id"}`},
 		{http.MethodPost, "/v1/plugins/setup", `{"target":"studio"}`},
 		{http.MethodPost, "/v1/plugins/update", `{}`},
+		{http.MethodPost, "/v1/plugins/studio/restart", ""},
 		{http.MethodDelete, "/v1/plugins/studio", ""},
 	} {
 		st, _, _ = doRawReq(t, srv.URL+tc.path, tc.method, tc.body, nonAdminHdrs, "")
@@ -251,6 +262,33 @@ func TestPluginRoutesAuthAndLifecycle(t *testing.T) {
 	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/update", http.MethodPost, `{"name":"studio"}`, nil, "")
 	if st != http.StatusOK || !strings.Contains(string(body), `"updated":false`) {
 		t.Fatalf("POST /v1/plugins/update failed: status=%d body=%s", st, string(body))
+	}
+
+	// Restart service plugin succeeds, missing plugin returns 404, non-service plugin returns 400.
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/studio/restart", http.MethodPost, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"restarted":true`) || !strings.Contains(string(body), `"name":"studio"`) {
+		t.Fatalf("POST /v1/plugins/studio/restart failed: status=%d body=%s", st, string(body))
+	}
+	if len(agentRestarts) != 1 || agentRestarts[0] != "studio" {
+		t.Fatalf("expected RestartUserAgent hook to run for studio, got %+v", agentRestarts)
+	}
+	st, _, _ = doRawReq(t, srv.URL+"/v1/plugins/nonexistent/restart", http.MethodPost, "", nil, "")
+	if st != http.StatusNotFound {
+		t.Fatalf("expected 404 for nonexistent plugin restart, got %d", st)
+	}
+	noSvcDir := filepath.Join(t.TempDir(), "nosvc")
+	if err := os.MkdirAll(noSvcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(noSvcDir, "manifest.json"), []byte(`{"name":"nosvc","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(f.Root, noSvcDir); err != nil {
+		t.Fatalf("install nosvc failed: %v", err)
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/nosvc/restart", http.MethodPost, "", nil, "")
+	if st != http.StatusBadRequest || !strings.Contains(string(body), "does not define a runnable service") {
+		t.Fatalf("expected 400 for non-service plugin restart, got %d body=%s", st, string(body))
 	}
 
 	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/studio", http.MethodDelete, "", nil, "")

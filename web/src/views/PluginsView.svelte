@@ -1,18 +1,16 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import Badge from "../components/Badge.svelte";
+  import PluginCard from "../components/plugins/PluginCard.svelte";
   import PluginDetailPanel from "../components/plugins/PluginDetailPanel.svelte";
   import PluginInstallModal from "../components/plugins/PluginInstallModal.svelte";
   import PluginSetupModal from "../components/plugins/PluginSetupModal.svelte";
   import Section from "../components/Section.svelte";
   import AlertBanner from "../components/ui/AlertBanner.svelte";
-  import Card from "../components/ui/Card.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
   import FilterChips from "../components/ui/FilterChips.svelte";
   import type { ExtendedOverviewData } from "../lib/adminViews";
   import { api } from "../lib/api";
   import {
-    buildPluginCapabilityBadges,
     filterPlugins,
     type InstalledPlugin,
     type PluginDetailResponse,
@@ -56,6 +54,7 @@
   let filterMode = $state<PluginFilterMode>("all");
   let updatingName = $state("");
   let updatingAll = $state(false);
+  let restartingName = $state("");
 
   let detailPlugin = $state<InstalledPlugin | null>(null);
   let detailRelease = $state<PluginReleaseState | null>(null);
@@ -340,6 +339,20 @@
     }
   }
 
+  async function runRestart(name: string) {
+    restartingName = name;
+
+    try {
+      await api("POST", `/v1/plugins/${encodeURIComponent(name)}/restart`);
+      appStore.toast(`Restarted plugin ${name}`, "ok");
+      doRefresh();
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      restartingName = "";
+    }
+  }
+
   async function removePlugin(name: string) {
     const ok = await appStore.confirmDialog(
       "Remove Plugin?",
@@ -401,9 +414,11 @@
       {activeTab}
       {doctorLoading}
       updating={updatingName === detailPlugin.manifest.name}
+      restarting={restartingName === detailPlugin.manifest.name}
       onNavigate={doNavigate}
       onRunDoctor={() => void loadDoctor(undefined, selectedName)}
       onSetupSecrets={openSetupModal}
+      onRestart={(name) => void runRestart(name)}
       onUpdate={(name) => void runUpdate(name)}
       onRemove={(name) => void removePlugin(name)}
     />
@@ -481,105 +496,19 @@
     {:else}
       <div class="grid grid-cols-[repeat(auto-fill,minmax(min(320px,100%),1fr))] gap-3 [&>*]:min-w-0">
         {#each visiblePlugins as plugin (plugin.manifest.name)}
-          {@const m = plugin.manifest}
-          {@const doc = doctorMap[m.name]}
-          {@const docBadge = doctorBadgeFor(m.name)}
-          {@const edgeUrl = pluginEdgeUrl(plugin, tlsDomain)}
-          {@const capBadges = buildPluginCapabilityBadges(plugin)}
-          <Card as="article" className="flex flex-col justify-between gap-3">
-            <div class="flex flex-col gap-2">
-              <div class="flex flex-wrap items-start justify-between gap-2">
-                <div class="min-w-0">
-                  <h3 class="m-0 text-[15px] font-semibold text-text">
-                    <a
-                      href={`#plugins/${encodeURIComponent(m.name)}`}
-                      class="text-inherit hover:text-accent"
-                      onclick={(ev) => {
-                        ev.preventDefault();
-                        doNavigate(`#plugins/${encodeURIComponent(m.name)}`);
-                      }}
-                    >
-                      {m.name}
-                    </a>
-                  </h3>
-                  <div class="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11.5px] text-text-soft">
-                    <span>v{m.version}</span>
-                    {#if doc?.release_tag && doc.release_tag !== m.version}
-                      <span>· {doc.release_tag}</span>
-                    {/if}
-                  </div>
-                </div>
-                <Badge text={docBadge.text} variant={docBadge.variant} />
-              </div>
-
-              {#if m.description}
-                <p class="m-0 text-[12.5px] leading-[1.45] text-text-muted">{m.description}</p>
-              {/if}
-
-              {#if edgeUrl}
-                <div class="text-xs">
-                  <a
-                    href={edgeUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="font-mono break-all"
-                  >
-                    {edgeUrl}
-                  </a>
-                </div>
-              {/if}
-
-              {#if doc?.error}
-                <div class="text-xs text-danger-text font-mono break-words">{doc.error}</div>
-              {/if}
-
-              {#if capBadges.length > 0}
-                <div class="flex flex-wrap gap-1">
-                  {#each capBadges as b (b.text)}
-                    <Badge text={b.text} variant={b.variant} />
-                  {/each}
-                </div>
-              {/if}
-            </div>
-
-            <div class="flex flex-wrap items-center gap-1.5 border-t border-border-subtle pt-2.5">
-              <button
-                type="button"
-                class="btn btn-sm"
-                onclick={() => doNavigate(`#plugins/${encodeURIComponent(m.name)}`)}
-              >
-                Inspect
-              </button>
-              {#if appStore.isAdmin}
-                {#if m.secrets}
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onclick={() => openSetupModal(plugin)}
-                  >
-                    Setup Secrets
-                  </button>
-                {/if}
-                {#if m.source}
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    disabled={updatingName === m.name}
-                    onclick={() => void runUpdate(m.name)}
-                  >
-                    {updatingName === m.name ? "Updating…" : "Update"}
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  class="btn btn-sm btn-danger"
-                  onclick={() => void removePlugin(m.name)}
-                >
-                  Remove
-                </button>
-              {/if}
-            </div>
-          </Card>
+          <PluginCard
+            {plugin}
+            doctor={doctorMap[plugin.manifest.name]}
+            docBadge={doctorBadgeFor(plugin.manifest.name)}
+            {tlsDomain}
+            updating={updatingName === plugin.manifest.name}
+            restarting={restartingName === plugin.manifest.name}
+            onNavigate={doNavigate}
+            onSetupSecrets={openSetupModal}
+            onRestart={(name) => void runRestart(name)}
+            onUpdate={(name) => void runUpdate(name)}
+            onRemove={(name) => void removePlugin(name)}
+          />
         {/each}
       </div>
     {/if}

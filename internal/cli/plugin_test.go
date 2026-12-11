@@ -127,8 +127,8 @@ func TestPluginUpdateAndSyncHelper(t *testing.T) {
 		t.Fatalf("unexpected warning from syncInstalledPlugins for local plugin: %s", outBuf.String())
 	}
 
-	if code, helpOut, _ := runPluginCLI([]string{"plugin", "--help"}); code != 0 || !strings.Contains(helpOut, "pocket-id") {
-		t.Fatalf("expected pocket-id in plugin help, got code=%d out=%q", code, helpOut)
+	if code, helpOut, _ := runPluginCLI([]string{"plugin", "--help"}); code != 0 || !strings.Contains(helpOut, "pocket-id") || !strings.Contains(helpOut, "restart") {
+		t.Fatalf("expected pocket-id and restart in plugin help, got code=%d out=%q", code, helpOut)
 	}
 }
 
@@ -161,7 +161,7 @@ func TestPluginCLIRemoteNonLighthouseFlow(t *testing.T) {
 		"  vault) echo '{\"name\":\"FleetAgent\"}' ; exit 0 ;;\n" +
 		"  item)\n" +
 		"    if [ \"$2\" = \"get\" ]; then\n" +
-		"      [ -f \"" + opMarker + "\" ] && { echo '{\"id\":\"1\"}'; exit 0; }\n" +
+		"      [ -f \"" + opMarker + "\" ] && { echo '{\"id\":\"1\",\"fields\":[{\"label\":\"api_key\",\"value\":\"secret-from-prompt\"}]}'; exit 0; }\n" +
 		"      exit 1\n" +
 		"    fi\n" +
 		"    printf '%s\\n' \"$*\" > \"" + opMarker + "\"\n" +
@@ -268,7 +268,10 @@ func TestPluginCLIRemoteNonLighthouseFlow(t *testing.T) {
 		t.Fatalf("remote interactive setup failed: code=%d out=%q err=%q", code, setupOut, setupErr)
 	}
 
-	// 5. Update and remove.
+	// 5. Restart (remote-app has no service.command -> error), Update, and remove.
+	if code, _, errOut := runPluginCLI([]string{"plugin", "restart", "remote-app"}); code == 0 || !strings.Contains(errOut, "does not define a runnable service") {
+		t.Fatalf("expected runnable service error on remote restart, got code=%d err=%q", code, errOut)
+	}
 	if code, out, errOut := runPluginCLI([]string{"plugin", "update", "remote-app"}); code != 0 || !strings.Contains(out, "up to date: remote-app") {
 		t.Fatalf("remote update failed: code=%d out=%q err=%q", code, out, errOut)
 	}
@@ -277,5 +280,70 @@ func TestPluginCLIRemoteNonLighthouseFlow(t *testing.T) {
 	}
 	if code, out, errOut := runPluginCLI([]string{"plugin", "list"}); code != 0 || !strings.Contains(out, "no plugins installed") {
 		t.Fatalf("expected empty remote list after remove: code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+func TestPluginCLIRestart(t *testing.T) {
+	f, srv, tmp := setupCLIServer(t)
+	remoteLocalState := filepath.Join(tmp, "non-lighthouse-state")
+	if err := os.MkdirAll(remoteLocalState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLEET_STATE_DIR", remoteLocalState)
+	nodeBytes, err := json.Marshal(client.NodeConfig{Name: "laptop", API: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "etc", "fleet.json"), nodeBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svcDir := filepath.Join(t.TempDir(), "svc-app")
+	if err := os.MkdirAll(svcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(svcDir, "manifest.json"), []byte(`{
+  "name": "svc-app",
+  "version": "1.0.0",
+  "service": { "upstream": "http://127.0.0.1:19988", "command": ["echo", "hi"] }
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(f.Root, svcDir); err != nil {
+		t.Fatalf("install svc-app into remote root failed: %v", err)
+	}
+
+	// Remote restart succeeds for runnable plugin and fails cleanly for missing plugin.
+	if code, out, errOut := runPluginCLI([]string{"plugin", "restart", "svc-app"}); code != 0 || !strings.Contains(out, "restarted plugin svc-app") {
+		t.Fatalf("remote restart failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if code, _, errOut := runPluginCLI([]string{"plugin", "restart", "missing"}); code == 0 || !strings.Contains(errOut, "not installed") {
+		t.Fatalf("expected not installed error on remote restart, got code=%d err=%q", code, errOut)
+	}
+
+	// Local --state-dir restart succeeds for runnable plugin and rejects non-service plugin.
+	localState := t.TempDir()
+	if _, err := plugins.Install(localState, svcDir); err != nil {
+		t.Fatalf("install svc-app into localState failed: %v", err)
+	}
+	noSvcDir := filepath.Join(t.TempDir(), "nosvc-app")
+	if err := os.MkdirAll(noSvcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(noSvcDir, "manifest.json"), []byte(`{"name":"nosvc-app","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(localState, noSvcDir); err != nil {
+		t.Fatalf("install nosvc-app failed: %v", err)
+	}
+
+	if code, out, errOut := runPluginCLI([]string{"plugin", "restart", "--state-dir", localState, "svc-app"}); code != 0 || !strings.Contains(out, "restarted plugin svc-app") {
+		t.Fatalf("local restart failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if code, _, errOut := runPluginCLI([]string{"plugin", "restart", "--state-dir", localState, "nosvc-app"}); code == 0 || !strings.Contains(errOut, "does not define a runnable service") {
+		t.Fatalf("expected runnable service error on local restart, got code=%d err=%q", code, errOut)
+	}
+	if code, _, errOut := runPluginCLI([]string{"plugin", "restart", "--state-dir", localState, "missing"}); code == 0 || !strings.Contains(errOut, "not installed") {
+		t.Fatalf("expected not installed error on local restart, got code=%d err=%q", code, errOut)
 	}
 }

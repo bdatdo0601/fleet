@@ -24,9 +24,11 @@
     activeTab: PluginDetailTab;
     doctorLoading: boolean;
     updating: boolean;
+    restarting: boolean;
     onNavigate: (hash: string) => void;
     onRunDoctor: () => void;
     onSetupSecrets: (plugin: InstalledPlugin) => void;
+    onRestart: (name: string) => void;
     onUpdate: (name: string) => void;
     onRemove: (name: string) => void;
   }
@@ -40,9 +42,11 @@
     activeTab,
     doctorLoading,
     updating,
+    restarting,
     onNavigate,
     onRunDoctor,
     onSetupSecrets,
+    onRestart,
     onUpdate,
     onRemove,
   }: Props = $props();
@@ -117,6 +121,16 @@
           onclick={() => onSetupSecrets(plugin)}
         >
           Setup Secrets
+        </button>
+      {/if}
+      {#if hasService}
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={restarting}
+          onclick={() => onRestart(plugin.manifest.name)}
+        >
+          {restarting ? "Restarting…" : "Restart"}
         </button>
       {/if}
       {#if plugin.manifest.source}
