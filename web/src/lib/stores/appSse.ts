@@ -157,6 +157,7 @@ export function handleSSEFrame(host: SseHostCallbacks, evType: string, payload: 
     evType === 'topics_updated' ||
     evType === 'attention_updated' ||
     evType === 'digest_updated' ||
+    evType === 'inbox_updated' ||
     evType === 'channel_reset' ||
     evType === 'timers_updated' ||
     evType === 'notify_jobs_updated'
@@ -208,6 +209,222 @@ export function createSseHostCallbacks(store: SseStoreAdapter) {
   } satisfies SseHostCallbacks;
 }
 
+export const SSE_RECONNECT_BASE_MS = 1000;
+export const SSE_RECONNECT_MAX_MS = 30_000;
+
+export function computeSseBackoffMs(
+  attempt: number,
+  baseMs = SSE_RECONNECT_BASE_MS,
+  maxMs = SSE_RECONNECT_MAX_MS
+) {
+  const exp = Math.max(0, Math.min(attempt, 10));
+
+  return Math.min(maxMs, baseMs * 2 ** exp);
+}
+
+export interface BackoffEventSourceOptions {
+  url: string;
+  eventTypes: readonly string[];
+  canConnect?: () => boolean;
+  onStatus?: (status: SseStatus) => void;
+  onOpen?: () => void;
+  onEvent: (evType: string, ev: Event) => void;
+}
+
+export interface AssistantSseClient {
+  connect: (resetBackoff?: boolean) => void;
+  reconnect: () => void;
+  disconnect: () => void;
+  getEventSource: () => EventSource | null;
+  getReconnectAttempt: () => number;
+}
+
+function parseSseEventPayload(ev: Event) {
+  let payload: JsonObject = {};
+
+  if (ev instanceof MessageEvent) {
+    const rawData = readString(ev.data);
+
+    if (rawData) {
+      try {
+        payload = parseJsonObject(rawData) ?? {};
+      } catch {
+        payload = {};
+      }
+    }
+  }
+
+  return payload;
+}
+
+export function createBackoffEventSource(opts: BackoffEventSourceOptions) {
+  let es: EventSource | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let attempt = 0;
+  let inBackoff = false;
+  let unbindListeners: (() => void) | null = null;
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const closeSource = () => {
+    unbindListeners?.();
+    unbindListeners = null;
+
+    if (es) {
+      es.close();
+      es = null;
+    }
+  };
+
+  const disconnect = () => {
+    clearReconnectTimer();
+    attempt = 0;
+    inBackoff = false;
+    closeSource();
+    opts.onStatus?.('disconnected');
+  };
+
+  const scheduleReconnect = () => {
+    clearReconnectTimer();
+
+    if (opts.canConnect && !opts.canConnect()) {
+      inBackoff = false;
+      opts.onStatus?.('disconnected');
+
+      return;
+    }
+
+    const delay = computeSseBackoffMs(attempt);
+    attempt += 1;
+    inBackoff = true;
+    opts.onStatus?.('reconnecting');
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect(false);
+    }, delay);
+  };
+
+  const connect = (resetBackoff = true) => {
+    if (typeof EventSource === 'undefined') {
+      inBackoff = false;
+      opts.onStatus?.('disconnected');
+
+      return;
+    }
+
+    if (opts.canConnect && !opts.canConnect()) {
+      disconnect();
+
+      return;
+    }
+
+    if (es && es.readyState !== EventSource.CLOSED) {
+      return;
+    }
+
+    closeSource();
+    clearReconnectTimer();
+
+    if (resetBackoff) {
+      attempt = 0;
+      inBackoff = false;
+    }
+
+    opts.onStatus?.(inBackoff ? 'reconnecting' : 'connecting');
+
+    const nextEs = new EventSource(opts.url);
+    es = nextEs;
+
+    const onOpen = () => {
+      if (es === nextEs) {
+        attempt = 0;
+        inBackoff = false;
+        opts.onOpen?.();
+      }
+    };
+
+    const onError = () => {
+      if (es !== nextEs) {
+        return;
+      }
+
+      if (nextEs.readyState === EventSource.CLOSED) {
+        closeSource();
+        scheduleReconnect();
+
+        return;
+      }
+
+      inBackoff = true;
+      opts.onStatus?.('reconnecting');
+    };
+
+    const eventHandlers: [string, EventListener][] = [];
+    nextEs.addEventListener('open', onOpen);
+    nextEs.addEventListener('error', onError);
+
+    for (const evType of opts.eventTypes) {
+      const listener: EventListener = (ev: Event) => {
+        if (es !== nextEs) {
+          return;
+        }
+
+        attempt = 0;
+        inBackoff = false;
+        opts.onEvent(evType, ev);
+      };
+
+      eventHandlers.push([evType, listener]);
+      nextEs.addEventListener(evType, listener);
+    }
+
+    unbindListeners = () => {
+      nextEs.removeEventListener('open', onOpen);
+      nextEs.removeEventListener('error', onError);
+
+      for (const [evType, listener] of eventHandlers) {
+        nextEs.removeEventListener(evType, listener);
+      }
+    };
+  };
+
+  const reconnect = () => {
+    closeSource();
+    connect(true);
+  };
+
+  return {
+    connect,
+    reconnect,
+    disconnect,
+    getEventSource: () => es,
+    getReconnectAttempt: () => attempt,
+  } satisfies AssistantSseClient;
+}
+
+export function createAssistantSseClient(host: SseHostCallbacks) {
+  return createBackoffEventSource({
+    url: '/v1/assistant/stream',
+    eventTypes: SSE_EVENT_TYPES,
+    canConnect: () => host.getIsAdmin(),
+    onStatus: (status) => {
+      host.setSseStatus(status);
+
+      if (status === 'reconnecting' || status === 'disconnected') {
+        host.dispatchSSE('status', { status });
+      }
+    },
+    onEvent: (evType, ev) => {
+      handleSSEFrame(host, evType, parseSseEventPayload(ev));
+    },
+  });
+}
+
 export function connectAssistantSSE(
   currentES: EventSource | null,
   host: SseHostCallbacks,
@@ -253,21 +470,7 @@ export function connectAssistantSSE(
 
   for (const evType of SSE_EVENT_TYPES) {
     es.addEventListener(evType, (ev: Event) => {
-      let payload: JsonObject = {};
-
-      if (ev instanceof MessageEvent) {
-        const rawData = readString(ev.data);
-
-        if (rawData) {
-          try {
-            payload = parseJsonObject(rawData) ?? {};
-          } catch {
-            payload = {};
-          }
-        }
-      }
-
-      handleSSEFrame(host, evType, payload);
+      handleSSEFrame(host, evType, parseSseEventPayload(ev));
     });
   }
 

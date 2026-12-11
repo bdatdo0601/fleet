@@ -9,7 +9,14 @@ import {
 import type { WidgetActionSelection } from './widgetActionState';
 
 export const MAX_SUBMISSION_CHARS = 3500;
-const PRIVILEGED_WIDGET_DIRECTIVES = new Set(['auto-approve', 'autoapprove', 'yolo']);
+
+const PRIVILEGED_WIDGET_DIRECTIVES = new Set([
+  'auto-approve',
+  'autoapprove',
+  'yolo',
+  'grant',
+  'revoke',
+]);
 
 export type WidgetActionVerdict =
   | { kind: 'empty' }
@@ -126,7 +133,7 @@ export function shouldHandleWidgetActionMessage(ev: WidgetBridgeMessageEvent | n
 
 /**
  * Classify an action string sent from an interactive widget iframe.
- * Privileged directives like /auto-approve or /yolo are blocked; other leading slash commands require confirmation.
+ * Privileged directives like /auto-approve, /yolo, /grant, or /revoke are blocked; other leading slash commands require confirmation.
  */
 export function classifyWidgetAction(action: JsonValue | undefined) {
   const trimmed = toScalarString(action).trim();

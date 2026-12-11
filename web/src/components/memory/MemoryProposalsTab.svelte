@@ -160,8 +160,8 @@
   </div>
 {/snippet}
 
-{#if proposalsError}
-  <div class={ALERT_DANGER_CLS}>{proposalsError}</div>
+{#if proposalsError && proposals.length === 0}
+  <div class={ALERT_DANGER_CLS} role="alert">{proposalsError}</div>
 {:else if propViewMode !== "list"}
   <Section title="Curator Proposals">
     {#snippet actions()}
@@ -169,6 +169,10 @@
         <ViewToggle mode={propViewMode} onChange={onViewModeChange} />
       </div>
     {/snippet}
+
+    {#if proposalsError}
+      <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{proposalsError}</div>
+    {/if}
 
     {#if proposalsLoading && proposals.length === 0}
       <div class={EMPTY_BOX_CLS}>Loading proposals…</div>
@@ -240,6 +244,9 @@
   </Section>
 {:else}
   <Section title="Curator Proposals">
+    {#if proposalsError}
+      <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{proposalsError}</div>
+    {/if}
     <div class="flex flex-wrap items-center gap-2 mb-3">
       <ViewToggle mode={propViewMode} onChange={onViewModeChange} />
       <select

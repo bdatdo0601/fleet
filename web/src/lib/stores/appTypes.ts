@@ -1,4 +1,4 @@
-import { type Component, mount, unmount } from 'svelte';
+import { type Component, mount, tick, unmount } from 'svelte';
 import type { ModalOptions } from '../types';
 
 export const SSE_EVENT_TYPES = [
@@ -46,6 +46,7 @@ export interface ToastItem {
 }
 
 export interface ModalDescriptor {
+  id?: number;
   title: string;
   mountBody?: (target: HTMLElement) => () => void;
   confirmMessage?: string;
@@ -233,6 +234,90 @@ export function focusElementIfConnected(el: HTMLElement | null) {
   }
 }
 
+function hasInertAncestor(el: HTMLElement | null) {
+  let cur: HTMLElement | null = el;
+
+  while (cur) {
+    if (cur.hasAttribute('inert') || cur.inert) {
+      return true;
+    }
+
+    cur = cur.parentElement;
+  }
+
+  return false;
+}
+
+export function focusElementAfterTick(el: HTMLElement | null) {
+  if (!el) {
+    return;
+  }
+
+  void tick().then(() => {
+    if (el.isConnected && !hasInertAncestor(el)) {
+      el.focus();
+    }
+  });
+}
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+export function findVisibleFocusables(container: HTMLElement | null) {
+  if (!container) {
+    return [];
+  }
+
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => !(el.closest('[hidden], .hidden, [aria-hidden="true"]') || hasInertAncestor(el))
+  );
+}
+
+export function trapFocusInContainer(container: HTMLElement | null, ev: KeyboardEvent) {
+  if (ev.key !== 'Tab' || !container) {
+    return false;
+  }
+
+  const focusables = findVisibleFocusables(container);
+
+  if (focusables.length === 0) {
+    ev.preventDefault();
+    container.focus();
+
+    return true;
+  }
+
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+
+  if (ev.shiftKey) {
+    if (active === first || !(active instanceof HTMLElement && container.contains(active))) {
+      ev.preventDefault();
+      last.focus();
+
+      return true;
+    }
+
+    return false;
+  }
+
+  if (active === last || !(active instanceof HTMLElement && container.contains(active))) {
+    ev.preventDefault();
+    first.focus();
+
+    return true;
+  }
+
+  return false;
+}
+
 export function resolveSavedThemeState() {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return null;
@@ -277,6 +362,8 @@ export function cycleSavedThemePreference() {
   return true;
 }
 
+let nextModalId = 1;
+
 export function createComponentModalDescriptor<TProps extends Record<never, never>>(
   title: string,
   component: Component<TProps>,
@@ -284,6 +371,7 @@ export function createComponentModalDescriptor<TProps extends Record<never, neve
   opts: ModalOptions = {}
 ) {
   return {
+    id: nextModalId++,
     title,
     mountBody: (target: HTMLElement) => {
       const instance = mount(component, {
@@ -322,6 +410,7 @@ export function createConfirmModalEntry(
   });
 
   const descriptor: ModalDescriptor = {
+    id: nextModalId++,
     title,
     confirmMessage: message,
     confirmLabel,
@@ -415,20 +504,9 @@ export function applyModalConfirmResolution(stack: ModalDescriptor[], accepted: 
     return stack;
   }
 
-  const resolve = top.onConfirmResolve;
+  const nextStack = stack.slice(0, -1);
+  top.onConfirmResolve?.(accepted);
+  top.onClose?.();
 
-  if (accepted) {
-    const prevStack = stack.slice(0, -1);
-    resolve?.(true);
-
-    for (const m of prevStack.reverse()) {
-      m.onClose?.();
-    }
-
-    return [];
-  }
-
-  resolve?.(false);
-
-  return stack.slice(0, -1);
+  return nextStack;
 }

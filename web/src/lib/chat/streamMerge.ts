@@ -150,6 +150,10 @@ export function optimisticMatchesServerMessage(opt: ChatMessage, srv: ChatMessag
     return false;
   }
 
+  if (opt.channel_id && srv.channel_id && opt.channel_id !== srv.channel_id) {
+    return false;
+  }
+
   if (opt.topic_id && srv.topic_id && opt.topic_id !== srv.topic_id) {
     return false;
   }
@@ -196,7 +200,8 @@ function appendConfirmedMessages(
   base: ChatMessage[],
   serverIDs: Set<number>,
   confirmedMsgs: ConfirmedMessagesInput,
-  focus: string
+  focus: string,
+  channel: string
 ) {
   const extras: ChatMessage[] = [];
 
@@ -204,6 +209,10 @@ function appendConfirmedMessages(
     const m = unwrapConfirmedMessage(item);
 
     if (!(m && isNumber(m.id)) || m.id <= 0 || serverIDs.has(m.id)) {
+      continue;
+    }
+
+    if (channel && m.channel_id && m.channel_id !== channel) {
       continue;
     }
 
@@ -243,12 +252,17 @@ function collectPendingOptimistic(
   optimisticMsgs: readonly ChatMessage[],
   base: readonly ChatMessage[],
   serverIDs: Set<number>,
-  focus: string
+  focus: string,
+  channel: string
 ) {
   const matchedServerIDs = new Set<number>();
   const pendingOrFailed: ChatMessage[] = [];
 
   for (const opt of optimisticMsgs) {
+    if (channel && opt.channel_id && opt.channel_id !== channel) {
+      continue;
+    }
+
     if (focus && opt.topic_id !== focus) {
       continue;
     }
@@ -272,9 +286,11 @@ export function mergeChatMessages(
   serverMsgs: readonly ChatMessage[] = [],
   optimisticMsgs: readonly ChatMessage[] = [],
   confirmedMsgs: ConfirmedMessagesInput = null,
-  focusedTopicID: string = ''
+  focusedTopicID: string = '',
+  activeChannel: string = ''
 ) {
   const focus = focusedTopicID.trim();
+  const channel = activeChannel.trim();
   const base = isArrayOf(serverMsgs) ? serverMsgs.slice() : [];
   const serverIDs = new Set<number>();
 
@@ -284,13 +300,14 @@ export function mergeChatMessages(
     }
   }
 
-  appendConfirmedMessages(base, serverIDs, confirmedMsgs, focus);
+  appendConfirmedMessages(base, serverIDs, confirmedMsgs, focus, channel);
 
   const pendingOrFailed = collectPendingOptimistic(
     isArrayOf(optimisticMsgs) ? optimisticMsgs : [],
     base,
     serverIDs,
-    focus
+    focus,
+    channel
   );
 
   return [...base, ...pendingOrFailed];

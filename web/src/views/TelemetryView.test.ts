@@ -502,5 +502,26 @@ describe('TelemetryView', () => {
 
     render(TelemetryView);
     await screen.findByText(/Failed to load inference telemetry/i);
+
+    cleanup();
+
+    let failTelemetry = false;
+    testServer.use(
+      http.get('/v1/telemetry/inference', () => {
+        if (failTelemetry) {
+          return HttpResponse.json({ error: 'post-load telemetry outage' }, { status: 500 });
+        }
+
+        return HttpResponse.json(makeDashboard());
+      })
+    );
+
+    render(TelemetryView, { props: { subRoute: '' } });
+    await screen.findByText('$0.145');
+
+    failTelemetry = true;
+    await appStore.refresh({ background: true });
+    await screen.findByText(/Failed to refresh inference telemetry: post-load telemetry outage/i);
+    expect(screen.getByText('$0.145')).toBeTruthy();
   });
 });

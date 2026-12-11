@@ -798,4 +798,88 @@ describe('MemoryView integration', () => {
     expect(detailsAfter).toBe(detailsBefore);
     expect(detailsAfter instanceof HTMLDetailsElement && detailsAfter.open).toBe(true);
   });
+
+  it('retries failed initial session refresh and surfaces post-load errors in AgentsView and MemoryView', async () => {
+    let failSessions = true;
+
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/agents/paths', () =>
+        HttpResponse.json({ paths: [], repos: [], workspaces: {} })
+      ),
+      http.get('/v1/sessions', () => {
+        if (failSessions) {
+          return HttpResponse.json({ error: 'initial sessions failure' }, { status: 500 });
+        }
+
+        return HttpResponse.json({ sessions: buildSampleSessions() });
+      })
+    );
+
+    window.location.hash = '#agents/sessions';
+    await appStore.refresh();
+
+    render(AgentsView);
+    await screen.findByText(/initial sessions failure/i);
+
+    failSessions = false;
+    await appStore.refresh({ background: true });
+    await screen.findByText('alpha-approver');
+
+    failSessions = true;
+    await appStore.refresh({ background: true });
+    await screen.findByText(/initial sessions failure/i);
+    expect(screen.getByText('alpha-approver')).toBeTruthy();
+
+    cleanup();
+
+    let failScopes = true;
+    let failEntries = false;
+
+    testServer.use(
+      http.get('/v1/memory/scopes', () => {
+        if (failScopes) {
+          return HttpResponse.json({ error: 'scopes down' }, { status: 500 });
+        }
+
+        return HttpResponse.json({ scopes: ['global', 'repo:fleet'] });
+      }),
+      http.get('/v1/memory', () => {
+        if (failEntries) {
+          return HttpResponse.json({ error: 'entries refresh broken' }, { status: 500 });
+        }
+
+        return HttpResponse.json({
+          memories: [
+            {
+              scope: 'repo:fleet',
+              key: 'k1',
+              kind: 'fact',
+              tier: 'always',
+              status: 'active',
+              summary: 'Visible entry',
+              body: 'Body text',
+              revision: 1,
+            },
+          ],
+        });
+      })
+    );
+
+    window.location.hash = '#memory/entries';
+    await appStore.refresh();
+
+    render(ToastContainer);
+    render(MemoryView);
+    await screen.findByText('Visible entry');
+
+    failScopes = false;
+    await appStore.refresh({ background: true });
+    await screen.findByRole('button', { name: 'repo:fleet' });
+
+    failEntries = true;
+    await appStore.refresh({ background: true });
+    await screen.findByText(/entries refresh broken/i);
+    expect(screen.getByText('Visible entry')).toBeTruthy();
+  });
 });

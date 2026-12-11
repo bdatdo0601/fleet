@@ -74,7 +74,7 @@
   let drawerRef = $state<ChatTopicsDrawer | null>(null);
   let sessionsRef = $state<ChatSessionsDrawer | null>(null);
   let schedulesRef = $state<ChatSchedulesDrawer | null>(null);
-  const drawerRootEl: HTMLElement | null = null;
+  let drawerRootEl = $state<HTMLElement | null>(null);
 
   const scrollFollow = createChatScrollFollow((show) => {
     s.showJumpToLatest = show;
@@ -102,7 +102,8 @@
     chatHelpers.buildMergedMessages(
       s.lastLoadedMsgs,
       s.optimisticMsgs,
-      s.focusedTopicID
+      s.focusedTopicID,
+      s.activeChannel
     )
   );
 
@@ -440,7 +441,7 @@
         )
       }
       onSplitTopic={(msgId) => void chatActions.reassignMessageAction(msgId, '', true, loadChannelData)}
-      onWidgetAction={(act, meta) => chatSend.sendChatDraft(null, act, meta)}
+      onWidgetAction={(act, meta) => chatSend.sendChatDraft(null, act, meta, { widgetOrigin: true })}
       onRetryFrontier={(id, p, g) => retryFrontierAction(s.activeChannel, id, p, g)}
       onOpenLocationModal={(followUp) => composerRef?.openLocationModal(followUp)}
       onRetryOptimisticMessage={chatSend.retryOptimisticMessage}
@@ -518,7 +519,7 @@
     </button>
 
     <ChatTopicsDrawer
-      bind:this={drawerRef} bind:open={s.drawerOpen} bind:activeTab={s.drawerTab} bind:width={drawerWidth}
+      bind:this={drawerRef} bind:drawerEl={drawerRootEl} bind:open={s.drawerOpen} bind:activeTab={s.drawerTab} bind:width={drawerWidth}
       channel={s.activeChannel} topics={drawerTopics}
       writableChannels={s.channels.filter((c) => c.id && c.id !== 'events')}
       focusedTopicId={s.focusedTopicID}

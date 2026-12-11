@@ -1,5 +1,6 @@
 import {
   getStringProp,
+  isString,
   type JsonObject,
   type JsonValue,
   parseJsonValue,
@@ -41,6 +42,70 @@ export class ApiError extends Error {
   }
 }
 
+interface ParsedApiBody {
+  parsed: JsonValue | null;
+  objData: JsonObject | null;
+  parseFailed: boolean;
+}
+
+function parseApiBody(status: number, text: string) {
+  if (status === 204 || !text.trim()) {
+    return { parsed: null, objData: null, parseFailed: false } satisfies ParsedApiBody;
+  }
+
+  try {
+    const parsed = parseJsonValue(text);
+
+    return { parsed, objData: readJsonObject(parsed), parseFailed: false } satisfies ParsedApiBody;
+  } catch {
+    return { parsed: null, objData: null, parseFailed: true } satisfies ParsedApiBody;
+  }
+}
+
+function buildApiError(resp: Response, text: string, bodyState: ParsedApiBody) {
+  const errField = getStringProp(bodyState.objData, 'error');
+  const reasonField = getStringProp(bodyState.objData, 'reason');
+  const trimmed = text.trim();
+
+  const isHtmlError =
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<html');
+
+  const textMsg = isString(bodyState.parsed)
+    ? bodyState.parsed.trim()
+    : bodyState.parseFailed && !isHtmlError && trimmed.length <= 200
+      ? trimmed
+      : '';
+
+  const msg =
+    errField && reasonField
+      ? `${errField}: ${reasonField}`
+      : reasonField || errField || textMsg || `${resp.status} ${resp.statusText}`;
+
+  return new ApiError(msg, resp.status, bodyState.objData);
+}
+
+function resolveApiPayload(resp: Response, text: string, bodyState: ParsedApiBody) {
+  if (bodyState.parseFailed) {
+    throw new ApiError('Invalid JSON response from server', resp.status, null);
+  }
+
+  if (resp.status === 204 || !text.trim()) {
+    return {} satisfies JsonObject;
+  }
+
+  if (bodyState.objData !== null) {
+    return bodyState.objData;
+  }
+
+  if (bodyState.parsed === null) {
+    return {} satisfies JsonObject;
+  }
+
+  return bodyState.parsed;
+}
+
 export async function api<T = JsonObject>(
   method: string,
   path: string,
@@ -66,31 +131,14 @@ export async function api<T = JsonObject>(
 
   const resp = await fetch(path, fetchOpts);
   const text = await resp.text();
-  let data: JsonObject | null = null;
-
-  if (text) {
-    try {
-      const parsed = parseJsonValue(text);
-      data = readJsonObject(parsed);
-    } catch {
-      data = null;
-    }
-  }
+  const bodyState = parseApiBody(resp.status, text);
 
   if (!resp.ok) {
-    const errField = getStringProp(data, 'error');
-    const reasonField = getStringProp(data, 'reason');
-
-    const msg =
-      errField && reasonField
-        ? `${errField}: ${reasonField}`
-        : reasonField || errField || `${resp.status} ${resp.statusText}`;
-
-    throw new ApiError(msg, resp.status, data);
+    throw buildApiError(resp, text, bodyState);
   }
 
   // WARNING: JSON payload shape is governed by the backend endpoint contract for T.
-  return data as T;
+  return resolveApiPayload(resp, text, bodyState) as T;
 }
 
 export async function fetchPathsCatalog(device = '', opts: { signal?: AbortSignal } = {}) {
@@ -209,7 +257,7 @@ export function initUserActivityTracking(onBecomeActive?: () => void) {
     typeof document === 'undefined' ||
     typeof window === 'undefined'
   ) {
-    return;
+    return () => undefined;
   }
 
   activityTrackingInstalled = true;
@@ -240,15 +288,30 @@ export function initUserActivityTracking(onBecomeActive?: () => void) {
     onActiveEvent();
   };
 
-  for (const evName of ['pointerdown', 'keydown', 'wheel', 'touchstart']) {
+  const activeEvents = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
+
+  for (const evName of activeEvents) {
     document.addEventListener(evName, onActiveEvent, { passive: true });
   }
 
-  document.addEventListener('pointermove', onPointerMove, { passive: true });
-  window.addEventListener('focus', onActiveEvent);
-  document.addEventListener('visibilitychange', () => {
+  const onVisibilityChange = () => {
     if (!document.hidden) {
       onActiveEvent();
     }
-  });
+  };
+
+  document.addEventListener('pointermove', onPointerMove, { passive: true });
+  window.addEventListener('focus', onActiveEvent);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  return () => {
+    for (const evName of activeEvents) {
+      document.removeEventListener(evName, onActiveEvent);
+    }
+
+    document.removeEventListener('pointermove', onPointerMove);
+    window.removeEventListener('focus', onActiveEvent);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    activityTrackingInstalled = false;
+  };
 }

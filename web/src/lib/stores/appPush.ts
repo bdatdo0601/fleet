@@ -33,6 +33,11 @@ export interface PresenceHeartbeatOpts {
   reportPresence: (visible: boolean) => void;
 }
 
+export interface PresenceHeartbeatHandle {
+  timer: ReturnType<typeof setInterval>;
+  cleanup: () => void;
+}
+
 export interface AppLifecycleHost {
   applySavedTheme: () => void;
   updateAlertsState: () => void;
@@ -181,28 +186,46 @@ export function startPresenceHeartbeat(opts: PresenceHeartbeatOpts) {
     return null;
   }
 
-  initUserActivityTracking(() => {
+  const stopActivity = initUserActivityTracking(() => {
     if (opts.getSseStatus() === 'live') {
       opts.reportPresence(!document.hidden);
     }
   });
-  window.addEventListener('fleet-presence-sync', () => {
-    if (opts.getSseStatus() === 'live') {
-      opts.reportPresence(!document.hidden);
-    }
-  });
-  document.addEventListener('visibilitychange', () => {
-    if (opts.getSseStatus() === 'live') {
-      opts.reportPresence(!document.hidden);
-    }
-  });
-  window.addEventListener('pagehide', () => opts.reportPresence(false));
 
-  return setInterval(() => {
+  const onPresenceSync = () => {
+    if (opts.getSseStatus() === 'live') {
+      opts.reportPresence(!document.hidden);
+    }
+  };
+
+  const onVisibilityChange = () => {
+    if (opts.getSseStatus() === 'live') {
+      opts.reportPresence(!document.hidden);
+    }
+  };
+
+  const onPageHide = () => opts.reportPresence(false);
+
+  window.addEventListener('fleet-presence-sync', onPresenceSync);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('pagehide', onPageHide);
+
+  const timer = setInterval(() => {
     if (!document.hidden && opts.getSseStatus() === 'live') {
       opts.reportPresence(true);
     }
   }, 45_000);
+
+  return {
+    timer,
+    cleanup: () => {
+      clearInterval(timer);
+      stopActivity();
+      window.removeEventListener('fleet-presence-sync', onPresenceSync);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    },
+  } satisfies PresenceHeartbeatHandle;
 }
 
 async function registerServiceWorker(onError: (msg: string) => void) {
@@ -296,17 +319,14 @@ export async function triggerInstallPrompt(
 
 export function clearTimerRefs(
   refreshTimer: ReturnType<typeof setInterval> | null,
-  presenceTimer: ReturnType<typeof setInterval> | null,
+  presenceHandle: PresenceHeartbeatHandle | null,
   assistantES: EventSource | null
 ) {
   if (refreshTimer) {
     clearInterval(refreshTimer);
   }
 
-  if (presenceTimer) {
-    clearInterval(presenceTimer);
-  }
-
+  presenceHandle?.cleanup();
   assistantES?.close();
 }
 
