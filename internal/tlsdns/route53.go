@@ -210,7 +210,11 @@ func WaitChangeInSync(
 	if pollInterval <= 0 {
 		pollInterval = 2 * time.Second
 	}
-	args := []string{"route53", "get-change", "--profile", profile, "--id", changeID, "--output", "json"}
+	args := []string{"route53", "get-change"}
+	if p := strings.TrimSpace(profile); p != "" {
+		args = append(args, "--profile", p)
+	}
+	args = append(args, "--id", changeID, "--output", "json")
 	consecutiveErrs := 0
 	for {
 		var stdout, stderr string

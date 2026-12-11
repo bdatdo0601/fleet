@@ -197,10 +197,10 @@ func isLiveRowForDevice(state string, age int, deviceOnline bool) bool {
 	return isLiveRow(state, age)
 }
 
-func rowToSession(r *sessionRow, now time.Time) Session {
+func rowToSessionForDevice(r *sessionRow, now time.Time, deviceOnline bool) Session {
 	updated := parseTS(r.updatedAt)
 	age := max(int(now.Sub(updated).Seconds()), 0)
-	live := isLiveRow(r.state, age)
+	live := isLiveRowForDevice(r.state, age, deviceOnline)
 	stateChangedAt := cmp.Or(r.stateChangedAt, r.updatedAt)
 	stateAge := max(int(now.Sub(parseTS(stateChangedAt)).Seconds()), 0)
 	var pendingAction map[string]string
@@ -613,7 +613,17 @@ func nonEmptyStringPtr(s string) *string {
 	return &s
 }
 
-func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKind, eventSummary string, eventPayload map[string]any) (Session, *StateTransition, []watchTrigger, bool, error) {
+func (h *Hub) onlineDevicesMap() map[string]bool {
+	h.mu.Lock()
+	fn := h.onlineDevicesFn
+	h.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKind, eventSummary string, eventPayload map[string]any, deviceOnline bool) (Session, *StateTransition, []watchTrigger, bool, error) {
 	normHarness, ok := NormalizeProvider(snap.Harness)
 	if !ok {
 		return Session{}, nil, nil, false, newAgentErr(fmt.Sprintf("unknown provider %q", snap.Harness), 400)
@@ -642,7 +652,7 @@ func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKin
 		return purged, nil, nil, false, pErr
 	}
 	if snapshotBlockedByClose(existing, state, eventKind) {
-		return rowToSession(existing, nowUTC), nil, nil, false, nil
+		return rowToSessionForDevice(existing, nowUTC, deviceOnline), nil, nil, false, nil
 	}
 
 	row, digestUpdated := mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowISO, snap, existing)
@@ -671,7 +681,7 @@ func (h *Hub) upsertSnapshotLocked(device string, snap SessionSnapshot, eventKin
 		_ = recordPathExecLocked(tx, device, row.cwd, row.repo, "session", nowISO, false)
 	}
 
-	sess := rowToSession(&row, nowUTC)
+	sess := rowToSessionForDevice(&row, nowUTC, deviceOnline)
 	tr, triggers, err := h.recordSessionEventAndWatchesLocked(tx, sess, row, prevState, stateChanged, eventKind, eventSummary, eventPayload, nowISO)
 	if err != nil {
 		return Session{}, nil, nil, false, err
@@ -695,6 +705,8 @@ func (h *Hub) ApplySpawnSnapshot(device string, push NodeEventPush) (Session, er
 }
 
 func (h *Hub) applyNodeEvent(device string, push NodeEventPush, onlyIfMissing bool) (Session, error) {
+	online := h.onlineDevicesMap()
+	deviceOnline := online[device]
 	h.mu.Lock()
 	if err := h.checkOpenLocked(); err != nil {
 		h.mu.Unlock()
@@ -706,11 +718,11 @@ func (h *Hub) applyNodeEvent(device string, push NodeEventPush, onlyIfMissing bo
 			if err != nil {
 				return Session{}, err
 			}
-			return rowToSession(existing, time.Now().UTC().Truncate(time.Second)), nil
+			return rowToSessionForDevice(existing, time.Now().UTC().Truncate(time.Second), deviceOnline), nil
 		}
 	}
 	_ = h.pruneLocked(false)
-	sess, tr, triggers, notifyTurn, err := h.upsertSnapshotLocked(device, push.Session, push.EventKind, push.Summary, push.Payload)
+	sess, tr, triggers, notifyTurn, err := h.upsertSnapshotLocked(device, push.Session, push.EventKind, push.Summary, push.Payload, deviceOnline)
 	if err == nil && notifyTurn {
 		h.turnSubs.notify(sess.SessionID)
 	}
@@ -753,6 +765,8 @@ func (h *Hub) existingSnapshotRowLocked(device string, snap SessionSnapshot) (*s
 
 // ApplyNodeSnapshot reconciles a full node snapshot, closing any missing previously live sessions on device.
 func (h *Hub) ApplyNodeSnapshot(device string, snap NodeSnapshot) error {
+	online := h.onlineDevicesMap()
+	deviceOnline := online[device]
 	h.mu.Lock()
 	if err := h.checkOpenLocked(); err != nil {
 		h.mu.Unlock()
@@ -765,7 +779,12 @@ func (h *Hub) ApplyNodeSnapshot(device string, snap NodeSnapshot) error {
 	var allTriggers []watchTrigger
 
 	for _, s := range snap.Sessions {
-		sess, tr, trigs, notifyTurn, err := h.upsertSnapshotLocked(device, s, "", "", nil)
+		if normHarness, ok := NormalizeProvider(s.Harness); ok {
+			if sid, _, idErr := MakeSessionID(device, normHarness, strings.TrimSpace(s.RawID)); idErr == nil {
+				seen[sid] = true
+			}
+		}
+		sess, tr, trigs, notifyTurn, err := h.upsertSnapshotLocked(device, s, "", "", nil, deviceOnline)
 		if err != nil {
 			continue
 		}
@@ -967,6 +986,7 @@ func (h *Hub) ListSessions(device, repo, harness, state string, includeClosed bo
 		return nil, newAgentErr(fmt.Sprintf("unknown state filter %q", state), 400)
 	}
 
+	online := h.onlineDevicesMap()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.checkOpenLocked(); err != nil {
@@ -983,7 +1003,7 @@ func (h *Hub) ListSessions(device, repo, harness, state string, includeClosed bo
 	nowUTC := time.Now().UTC().Truncate(time.Second)
 	out := []Session{}
 	for i := range allRows {
-		s := rowToSession(&allRows[i], nowUTC)
+		s := rowToSessionForDevice(&allRows[i], nowUTC, online[allRows[i].device])
 		if matchesSessionFilters(s, device, repo, harness, state, includeClosed) {
 			out = append(out, s)
 		}
@@ -993,6 +1013,7 @@ func (h *Hub) ListSessions(device, repo, harness, state string, includeClosed bo
 
 // GetSession resolves target and returns its Session summary.
 func (h *Hub) GetSession(target string) (Session, error) {
+	online := h.onlineDevicesMap()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.checkOpenLocked(); err != nil {
@@ -1002,7 +1023,7 @@ func (h *Hub) GetSession(target string) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	return rowToSession(row, time.Now().UTC().Truncate(time.Second)), nil
+	return rowToSessionForDevice(row, time.Now().UTC().Truncate(time.Second), online[row.device]), nil
 }
 
 // GetSessionDetail resolves target and returns SessionDetail including artifacts, shared notes, and recent events.
@@ -1010,6 +1031,7 @@ func (h *Hub) GetSessionDetail(target string, eventLimit int) (SessionDetail, er
 	if eventLimit <= 0 {
 		eventLimit = 30
 	}
+	online := h.onlineDevicesMap()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.checkOpenLocked(); err != nil {
@@ -1019,7 +1041,7 @@ func (h *Hub) GetSessionDetail(target string, eventLimit int) (SessionDetail, er
 	if err != nil {
 		return SessionDetail{}, err
 	}
-	sess := rowToSession(row, time.Now().UTC().Truncate(time.Second))
+	sess := rowToSessionForDevice(row, time.Now().UTC().Truncate(time.Second), online[row.device])
 	artifacts, err := h.listArtifactsLocked(row.sessionID)
 	if err != nil {
 		return SessionDetail{}, err
@@ -1063,6 +1085,7 @@ func (h *Hub) listArtifactsLocked(sessionID string) ([]ArtifactInfo, error) {
 
 // ListSessionArtifacts returns the indexed artifact manifest for target session.
 func (h *Hub) ListSessionArtifacts(target string) (Session, []ArtifactInfo, error) {
+	online := h.onlineDevicesMap()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.checkOpenLocked(); err != nil {
@@ -1076,7 +1099,7 @@ func (h *Hub) ListSessionArtifacts(target string) (Session, []ArtifactInfo, erro
 	if err != nil {
 		return Session{}, nil, err
 	}
-	return rowToSession(row, time.Now().UTC().Truncate(time.Second)), arts, nil
+	return rowToSessionForDevice(row, time.Now().UTC().Truncate(time.Second), online[row.device]), arts, nil
 }
 
 func (h *Hub) listEventsLocked(sessionID string, kinds []string, limit int) ([]SessionEvent, error) {
@@ -1169,6 +1192,7 @@ func annotateRecoveredToolErrors(sess Session, evts []SessionEvent) {
 
 // ListSessionEvents returns filtered ACP v2-shaped events for target session.
 func (h *Hub) ListSessionEvents(target string, kinds []string, limit int) (Session, []SessionEvent, error) {
+	online := h.onlineDevicesMap()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.checkOpenLocked(); err != nil {
@@ -1182,7 +1206,7 @@ func (h *Hub) ListSessionEvents(target string, kinds []string, limit int) (Sessi
 	if err != nil {
 		return Session{}, nil, err
 	}
-	sess := rowToSession(row, time.Now().UTC().Truncate(time.Second))
+	sess := rowToSessionForDevice(row, time.Now().UTC().Truncate(time.Second), online[row.device])
 	annotateRecoveredToolErrors(sess, evts)
 	return sess, evts, nil
 }
@@ -1216,6 +1240,7 @@ func (h *Hub) listNotesLocked(sessionID string, limit int) ([]SessionNote, error
 
 // ListSessionNotes returns shared notes attached to target session.
 func (h *Hub) ListSessionNotes(target string, limit int) (Session, []SessionNote, error) {
+	online := h.onlineDevicesMap()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.checkOpenLocked(); err != nil {
@@ -1229,7 +1254,7 @@ func (h *Hub) ListSessionNotes(target string, limit int) (Session, []SessionNote
 	if err != nil {
 		return Session{}, nil, err
 	}
-	return rowToSession(row, time.Now().UTC().Truncate(time.Second)), notes, nil
+	return rowToSessionForDevice(row, time.Now().UTC().Truncate(time.Second), online[row.device]), notes, nil
 }
 
 // AddSessionNote appends a shared note to target session without waking it.
@@ -1286,6 +1311,7 @@ func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watc
 		return SessionNote{}, nil, nil, err
 	}
 	var triggers []watchTrigger
+	var noteTr *StateTransition
 	if !strings.HasPrefix(strings.ToLower(cleanAuthor), "assistant:") {
 		tr := StateTransition{
 			SessionID:     row.sessionID,
@@ -1309,9 +1335,13 @@ func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watc
 		if err != nil {
 			return SessionNote{}, nil, nil, err
 		}
+		noteTr = &tr
 	}
 	if err := tx.Commit(); err != nil {
 		return SessionNote{}, nil, nil, err
+	}
+	if noteTr != nil {
+		h.broadcastTransitionLocked(*noteTr)
 	}
 	return SessionNote{
 		ID:        id,
@@ -1333,6 +1363,7 @@ func (h *Hub) RecordSessionHandoff(target, status, message, nextStep string) (Se
 	}
 	cleanNext := strings.TrimSpace(nextStep)
 	cleanStatus := cmp.Or(strings.TrimSpace(status), "ready")
+	online := h.onlineDevicesMap()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1384,7 +1415,7 @@ func (h *Hub) RecordSessionHandoff(target, status, message, nextStep string) (Se
 	if err := tx.Commit(); err != nil {
 		return Session{}, SessionNote{}, nil, err
 	}
-	sess := rowToSession(row, time.Now().UTC().Truncate(time.Second))
+	sess := rowToSessionForDevice(row, time.Now().UTC().Truncate(time.Second), online[row.device])
 	note := SessionNote{
 		ID:        noteID,
 		SessionID: row.sessionID,
@@ -1484,6 +1515,7 @@ func (h *Hub) WaitForNextTurnDigest(ctx context.Context, sessionID string, after
 	}
 	deadline := time.Now().Add(timeout)
 
+	online := h.onlineDevicesMap()
 	h.mu.Lock()
 	ch := h.turnSubs.subscribe(sessionID)
 	defer func() {
@@ -1502,7 +1534,7 @@ func (h *Hub) WaitForNextTurnDigest(ctx context.Context, sessionID string, after
 		if row == nil {
 			return Session{}, false, newAgentErr("session not found: "+sessionID, 404)
 		}
-		sess := rowToSession(row, time.Now().UTC().Truncate(time.Second))
+		sess := rowToSessionForDevice(row, time.Now().UTC().Truncate(time.Second), online[row.device])
 		if sess.TurnCount > afterTurnCount && sess.State == "idle" && sess.LastDigest != nil {
 			return sess, false, nil
 		}
@@ -1514,6 +1546,7 @@ func (h *Hub) WaitForNextTurnDigest(ctx context.Context, sessionID string, after
 			return sess, true, nil
 		}
 		done := h.doneCh
+		onlineFn := h.onlineDevicesFn
 		h.mu.Unlock()
 		timer := time.NewTimer(rem)
 		var ctxErr error
@@ -1525,6 +1558,9 @@ func (h *Hub) WaitForNextTurnDigest(ctx context.Context, sessionID string, after
 			ctxErr = ctx.Err()
 		}
 		timer.Stop()
+		if onlineFn != nil {
+			online = onlineFn()
+		}
 		h.mu.Lock()
 		if ctxErr != nil {
 			return Session{}, false, ctxErr

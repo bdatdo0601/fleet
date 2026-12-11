@@ -216,3 +216,47 @@ func TestNormalizeDeviceTagsAndSetTags(t *testing.T) {
 		t.Fatalf("Devices() did not persist updated tags: %+v err=%v", listed, err)
 	}
 }
+
+func TestOpenSQLiteDSNPragmasAndImmediateTransactions(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "pragmas.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	var jm string
+	var bt, fk int
+	if err := reg.db.QueryRow("PRAGMA journal_mode").Scan(&jm); err != nil || jm != "wal" {
+		t.Fatalf("PRAGMA journal_mode = %q err=%v, want wal", jm, err)
+	}
+	if err := reg.db.QueryRow("PRAGMA busy_timeout").Scan(&bt); err != nil || bt != 5000 {
+		t.Fatalf("PRAGMA busy_timeout = %d err=%v, want 5000", bt, err)
+	}
+	if err := reg.db.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d err=%v, want 1", fk, err)
+	}
+
+	if err := reg.Add(AddParams{
+		Name: "mini", IP: "10.213.0.9", Kind: "mac", Grp: "managed",
+		Pubkey: "pk1", Cert: "c1", Fingerprint: "fp1", NotAfter: "2030-01-01T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.ReplaceCert(ReplaceCertParams{
+		Name: "mini", Grp: "admin", Pubkey: "pk2", Cert: "c2", Fingerprint: "fp2",
+		NotAfter: "2031-01-01T00:00:00Z", Reason: "rotated",
+	}); err != nil {
+		t.Fatalf("ReplaceCert: %v", err)
+	}
+	if err := reg.Revoke("mini"); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	dev, err := reg.Get("mini")
+	if err != nil || dev == nil || dev.RevokedAt == nil || dev.Fingerprint != "fp2" {
+		t.Fatalf("unexpected device after ReplaceCert+Revoke: %+v err=%v", dev, err)
+	}
+	bl, err := reg.Blocklist()
+	if err != nil || len(bl) != 2 {
+		t.Fatalf("expected 2 blocklisted fingerprints after ReplaceCert+Revoke, got %v err=%v", bl, err)
+	}
+}

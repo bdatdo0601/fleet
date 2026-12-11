@@ -1048,22 +1048,14 @@ func TestHardenedOriginLoggingBodyLimitAndAssetETag(t *testing.T) {
 	}
 
 	// Capture stderr from non-quiet handler to verify request log uses redacted URI.
-	origStderr := os.Stderr
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stderr = pw
-	noisyHandler := NewHandler(f, false)
+	var logBuf bytes.Buffer
+	noisyHandler := NewHandler(f, false, &logBuf)
 	reqLog := httptest.NewRequest(http.MethodGet, "/v1/sync?token=topsecret123&os=darwin", nil)
 	reqLog.RemoteAddr = "127.0.0.1:1111"
 	noisyHandler.ServeHTTP(httptest.NewRecorder(), reqLog)
-	_ = pw.Close()
-	os.Stderr = origStderr
-	loggedBytes, _ := io.ReadAll(pr)
-	_ = pr.Close()
-	if strings.Contains(string(loggedBytes), "topsecret123") || !strings.Contains(string(loggedBytes), "token=REDACTED") {
-		t.Fatalf("expected token scrubbed from stderr log, got %q", string(loggedBytes))
+	logged := logBuf.String()
+	if strings.Contains(logged, "topsecret123") || !strings.Contains(logged, "token=REDACTED") {
+		t.Fatalf("expected token scrubbed from stderr log, got %q", logged)
 	}
 
 	// 3. readJSONBodyLimit enforces MaxBytesReader and returns 413 even when ContentLength is -1 (chunked/unknown).
@@ -1127,8 +1119,13 @@ func TestNodeWSPreHelloCapAndTimeout(t *testing.T) {
 	t.Parallel()
 	f, _, _ := setupTestServer(t)
 	mux := http.NewServeMux()
-	route := makeAuthRoute(f, true)
-	registerNodeWSRouteWithBundle(mux, f, nil, route, 2, 100*time.Millisecond)
+	route := makeAuthRoute(f, true, nil)
+	registerNodeWSRouteWithConfig(mux, f, nil, route, nodeWSConfig{
+		maxPreHello:     2,
+		preHelloTimeout: 100 * time.Millisecond,
+		pingInterval:    defaultNodeWSPingInterval,
+		pongTimeout:     defaultNodeWSPongTimeout,
+	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -1202,5 +1199,135 @@ func TestNodeWSPreHelloCapAndTimeout(t *testing.T) {
 	})
 	if err := c1.WriteText(hbRaw); err != nil {
 		t.Fatalf("expected authenticated c1 to stay open past pre-hello timeout, got write err: %v", err)
+	}
+}
+
+func TestNodeWSFailClosedNonHelloPongRevokeAndShutdown(t *testing.T) {
+	t.Parallel()
+	f, _, tmp := setupTestServer(t)
+	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
+
+	// 1. Fail closed when bundleFn returns an error (welcome keeps hashes/false, pushNodeSync skips).
+	bundleErr := errors.New("bundle backend down")
+	failingBundle := func(context.Context, []string, bool) (NodeBundleResult, error) {
+		return NodeBundleResult{}, bundleErr
+	}
+	w := buildNodeWelcome(t.Context(), f, failingBundle, office, agents.NodeHello{
+		Device:            "office",
+		SkillManifestHash: "keep-skill-hash",
+		CatalogHash:       "keep-catalog-hash",
+	})
+	if w.SkillsChanged || w.CatalogChanged || len(w.Skills) != 0 || len(w.Tools) != 0 {
+		t.Fatalf("expected buildNodeWelcome fail-closed, got %+v", w)
+	}
+	if w.SkillManifestHash != "keep-skill-hash" || w.CatalogHash != "keep-catalog-hash" {
+		t.Fatalf("expected existing hashes preserved on bundle error, got %+v", w)
+	}
+
+	mux := http.NewServeMux()
+	route := makeAuthRoute(f, true, nil)
+	var wsWG sync.WaitGroup
+	registerNodeWSRouteWithConfig(mux, f, failingBundle, route, nodeWSConfig{
+		maxPreHello:     8,
+		preHelloTimeout: time.Second,
+		pingInterval:    5 * time.Second,
+		pongTimeout:     110 * time.Millisecond,
+		wsWG:            &wsWG,
+	})
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCtx, cancelSrv := context.WithCancel(t.Context())
+	defer cancelSrv()
+	httpSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = serveUntilCanceled(srvCtx, httpSrv, ln) }()
+	wsURL := "ws://" + ln.Addr().String() + "/v1/node/ws"
+
+	// 2. Non-hello frame before hello is rejected (server closes connection immediately).
+	preConn, err := ws.DialWS(t.Context(), wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial preConn: %v", err)
+	}
+	hbRaw, _ := json.Marshal(agents.NodeFrame{Type: "heartbeat", Heartbeat: &agents.NodeHeartbeat{}})
+	_ = preConn.WriteText(hbRaw)
+	if _, rErr := preConn.ReadText(t.Context()); rErr == nil {
+		t.Fatal("expected pre-hello heartbeat frame to close connection")
+	}
+	_ = preConn.Close()
+
+	// 3. Connect with valid hello -> pushNodeSync skips empty deltas -> pong timeout drops idle peer.
+	c1, err := ws.DialWS(t.Context(), wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	defer func() { _ = c1.Close() }()
+	helloRaw, _ := json.Marshal(agents.NodeFrame{
+		Type:  "hello",
+		Hello: &agents.NodeHello{Device: "lighthouse"},
+	})
+	if err := c1.WriteText(helloRaw); err != nil {
+		t.Fatal(err)
+	}
+	wFrame := readWSFrameMatching(t, c1, func(fr agents.NodeFrame) bool { return fr.Type == "welcome" })
+	if wFrame.Welcome == nil || wFrame.Welcome.SkillsChanged || wFrame.Welcome.CatalogChanged {
+		t.Fatalf("expected welcome with fail-closed changed=false, got %+v", wFrame.Welcome)
+	}
+	pushNodeSync(t.Context(), f, failingBundle, "lighthouse")
+	// Peer sends no pongs -> pongTimeout fires and disconnects c1.
+	if _, rErr := c1.ReadText(t.Context()); rErr == nil {
+		t.Fatal("expected c1 closed on pong timeout")
+	}
+
+	// 4. Revoke disconnects active managed node connection via fleet.Broker.Disconnect.
+	f.IdentifyOverride = func(string) *registry.Device { return office }
+	cRev, err := ws.DialWS(t.Context(), wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial cRev: %v", err)
+	}
+	defer func() { _ = cRev.Close() }()
+	helloOffice, _ := json.Marshal(agents.NodeFrame{
+		Type:  "hello",
+		Hello: &agents.NodeHello{Device: "office"},
+	})
+	if err := cRev.WriteText(helloOffice); err != nil {
+		t.Fatal(err)
+	}
+	_ = readWSFrameMatching(t, cRev, func(fr agents.NodeFrame) bool { return fr.Type == "welcome" })
+	if !f.Broker.IsOnline("office") {
+		t.Fatal("expected office online before Revoke")
+	}
+	if err := f.Revoke("office"); err != nil {
+		t.Fatalf("Revoke failed: %v", err)
+	}
+	if f.Broker.IsOnline("office") {
+		t.Fatal("expected office disconnected from Broker after Revoke")
+	}
+	if _, rErr := cRev.ReadText(t.Context()); rErr == nil {
+		t.Fatal("expected revoked node WS connection closed immediately")
+	}
+
+	// 5. Active hijacked WS connection exits via BaseContext and finishes wsWG on shutdown.
+	f.IdentifyOverride = nil
+	cShut, err := ws.DialWS(t.Context(), wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial cShut: %v", err)
+	}
+	defer func() { _ = cShut.Close() }()
+	if err := cShut.WriteText(helloRaw); err != nil {
+		t.Fatal(err)
+	}
+	_ = readWSFrameMatching(t, cShut, func(fr agents.NodeFrame) bool { return fr.Type == "welcome" })
+
+	cancelSrv()
+	wgDone := make(chan struct{})
+	go func() {
+		wsWG.Wait()
+		close(wgDone)
+	}()
+	select {
+	case <-wgDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("wsWG did not drain active hijacked WS handlers on server shutdown")
 	}
 }

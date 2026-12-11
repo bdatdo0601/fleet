@@ -82,7 +82,7 @@ type rexUpgradeTarget struct {
 }
 
 // Upgrade stops all tracked sessions for harness, upgrades the harness CLI, and resumes every session in place.
-func Upgrade(harness, selfBin string, stdout, stderr io.Writer) error {
+func Upgrade(harness, selfBin string, stdout, stderr io.Writer) (upgradeErr error) {
 	stdout = cmp.Or(stdout, io.Discard)
 	stderr = cmp.Or(stderr, io.Discard)
 	spec, err := GetSpec(harness)
@@ -146,7 +146,6 @@ func Upgrade(harness, selfBin string, stdout, stderr io.Writer) error {
 		}
 	}()
 
-	var upgradeErr error
 	defer func() {
 		restoreAllSessions(spec, self, pathEnv, restartStarted, tmuxTargets, rexTargets, removeLock, stdout, stderr, &upgradeErr)
 	}()
@@ -167,7 +166,7 @@ func Upgrade(harness, selfBin string, stdout, stderr io.Writer) error {
 		}
 		return upgradeErr
 	}
-	return nil
+	return
 }
 
 func signalErr(sig os.Signal) error {

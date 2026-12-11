@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/version"
@@ -131,6 +132,10 @@ func (c *codexAppServerClient) runOnce(ctx context.Context) error {
 		if c.conn == conn {
 			c.conn = nil
 			c.connected = false
+			clear(c.loadedThreads)
+			clear(c.activeTurns)
+			clear(c.agentTextBuf)
+			clear(c.pending)
 		}
 		for id, ch := range c.waiters {
 			close(ch)
@@ -443,11 +448,32 @@ func extractCodexQuestionOptions(raw any) string {
 	if len(labels) == 0 {
 		return ""
 	}
-	b, err := json.Marshal(labels)
-	if err != nil {
-		return ""
+	const maxOptionJSONRunes = 800
+	var kept []string
+	var encoded string
+	for _, lbl := range labels {
+		kept = append(kept, lbl)
+		b, err := json.Marshal(kept)
+		if err != nil {
+			kept = kept[:len(kept)-1]
+			continue
+		}
+		if utf8.RuneCount(b) <= maxOptionJSONRunes {
+			encoded = string(b)
+			continue
+		}
+		kept = kept[:len(kept)-1]
+		if len(kept) == 0 {
+			for runes := maxOptionJSONRunes - 4; runes > 0; runes -= 16 {
+				trimmed := agents.TruncateRunes(lbl, runes)
+				if tb, tErr := json.Marshal([]string{trimmed}); tErr == nil && utf8.RuneCount(tb) <= maxOptionJSONRunes {
+					return string(tb)
+				}
+			}
+		}
+		break
 	}
-	return agents.TruncateRunes(string(b), 800)
+	return encoded
 }
 
 func (c *codexAppServerClient) handleNotification(msg codexRPCMsg) {

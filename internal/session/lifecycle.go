@@ -142,6 +142,9 @@ func validateStartOpts(opts StartOpts) (Spec, string, error) {
 			return Spec{}, "", err
 		}
 	}
+	if m := strings.TrimSpace(opts.Model); m != "" && strings.HasPrefix(m, "-") {
+		return Spec{}, "", fmt.Errorf("invalid model %q", opts.Model)
+	}
 	if exists, _ := SessionExists(spec.Name, opts.Name); exists {
 		return Spec{}, "", sessionExistsError{harness: spec.Name, name: opts.Name}
 	}
@@ -268,6 +271,20 @@ func awaitRexSessionStart(spec Spec, opts StartOpts, directory string, pol Polic
 	return nil
 }
 
+func appendModelArgs(harness string, args []string, model string) []string {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return args
+	}
+	out := make([]string, 0, len(args)+2)
+	if harness == HarnessCodex && len(args) > 0 && args[0] == "resume" {
+		out = append(out, args[0], "--model", m)
+		return append(out, args[1:]...)
+	}
+	out = append(out, "--model", m)
+	return append(out, args...)
+}
+
 func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string, pol Policy) error {
 	session := spec.Prefix + opts.Name
 	// validateStartOpts already confirmed no ready session exists with this name;
@@ -292,6 +309,9 @@ func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string,
 	}
 	if os.Getenv("FLEET_SKIP_AUTO_TRUST") == "1" {
 		rexArgs = append(rexArgs, "FLEET_SKIP_AUTO_TRUST=1")
+	}
+	if m := strings.TrimSpace(opts.Model); m != "" {
+		rexArgs = append(rexArgs, "FLEET_SESSION_MODEL="+m)
 	}
 	rexArgs = append(rexArgs,
 		self, "session", spec.Name, "__rex-run", opts.Name, "--policy", string(pol),
@@ -372,6 +392,7 @@ func startTmuxSession(spec Spec, opts StartOpts, directory, harnessBin, self, pa
 		}
 		return err
 	}
+	baseArgs = appendModelArgs(spec.Name, baseArgs, opts.Model)
 
 	tmuxArgs := []string{"new-session", "-d", "-s", session, "-c", directory}
 	tmuxArgs = append(tmuxArgs, tmuxSessionEnvArgs(spec, opts.Name, pathEnv, pol)...)

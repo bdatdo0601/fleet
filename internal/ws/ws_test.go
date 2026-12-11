@@ -473,3 +473,159 @@ func TestDialWSWithHeaders(t *testing.T) {
 		t.Fatalf("expected sanitized header tok-123|, got %q", got)
 	}
 }
+
+func TestFramingValidationAndDoSProtection(t *testing.T) {
+	t.Run("reject RSV bits and reserved opcodes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			b0   byte
+			want string
+		}{
+			{name: "rsv1", b0: 0xC1, want: "RSV"},
+			{name: "rsv2", b0: 0xA1, want: "RSV"},
+			{name: "rsv3", b0: 0x91, want: "RSV"},
+			{name: "reserved data opcode", b0: 0x83, want: "opcode"},
+			{name: "reserved control opcode", b0: 0x8B, want: "opcode"},
+		} {
+			srv, cli := net.Pipe()
+			c := &WSConn{conn: cli, br: bufio.NewReader(cli), serverMode: false}
+			go func() {
+				_, _ = srv.Write([]byte{tc.b0, 0x02, 'h', 'i'})
+			}()
+			_, err := c.ReadText(t.Context())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.want, err)
+			}
+			_ = srv.Close()
+			_ = cli.Close()
+		}
+	})
+
+	t.Run("reject invalid fragmentation sequences", func(t *testing.T) {
+		// Unexpected continuation without initial non-FIN frame.
+		srv1, cli1 := net.Pipe()
+		c1 := &WSConn{conn: cli1, br: bufio.NewReader(cli1), serverMode: false}
+		go func() {
+			writeServerFrame(t, srv1, true, 0x0, []byte("orphan"))
+		}()
+		if _, err := c1.ReadText(t.Context()); err == nil || !strings.Contains(err.Error(), "unexpected websocket continuation") {
+			t.Fatalf("expected unexpected continuation error, got %v", err)
+		}
+		_ = srv1.Close()
+		_ = cli1.Close()
+
+		// New data frame while fragmented message is still open.
+		srv2, cli2 := net.Pipe()
+		c2 := &WSConn{conn: cli2, br: bufio.NewReader(cli2), serverMode: false}
+		go func() {
+			writeServerFrame(t, srv2, false, 0x1, []byte("part1"))
+			writeServerFrame(t, srv2, true, 0x1, []byte("nested"))
+		}()
+		if _, err := c2.ReadText(t.Context()); err == nil || !strings.Contains(err.Error(), "inside fragmented") {
+			t.Fatalf("expected nested data frame error, got %v", err)
+		}
+		_ = srv2.Close()
+		_ = cli2.Close()
+
+		// Reject empty non-final continuation frame (CPU spin DoS).
+		srv3, cli3 := net.Pipe()
+		c3 := &WSConn{conn: cli3, br: bufio.NewReader(cli3), serverMode: false}
+		go func() {
+			writeServerFrame(t, srv3, false, 0x1, []byte("start"))
+			writeServerFrame(t, srv3, false, 0x0, nil)
+		}()
+		if _, err := c3.ReadText(t.Context()); err == nil || !strings.Contains(err.Error(), "empty websocket continuation") {
+			t.Fatalf("expected empty continuation frame error, got %v", err)
+		}
+		_ = srv3.Close()
+		_ = cli3.Close()
+	})
+
+	t.Run("truncated 4MiB header fails cleanly without huge allocation", func(t *testing.T) {
+		var hdr [10]byte
+		hdr[0] = 0x81
+		hdr[1] = 127
+		binary.BigEndian.PutUint64(hdr[2:10], wsMaxFrameBytes)
+		var wire bytes.Buffer
+		wire.Write(hdr[:])
+		wire.WriteString("short")
+
+		c := &WSConn{conn: &nopConn{}, br: bufio.NewReader(&wire), serverMode: false}
+		if _, err := c.ReadText(t.Context()); err == nil {
+			t.Fatal("expected error reading truncated 4MiB frame")
+		}
+	})
+}
+
+type nopConn struct{}
+
+func (n *nopConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (n *nopConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (n *nopConn) Close() error                     { return nil }
+func (n *nopConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (n *nopConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (n *nopConn) SetDeadline(time.Time) error      { return nil }
+func (n *nopConn) SetReadDeadline(time.Time) error  { return nil }
+func (n *nopConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestReadTextAfterFuncDeadlineRaceAndPongRefresh(t *testing.T) {
+	// 1. Concurrent ReadText completion and context cancellation must not leave a stale read deadline.
+	srv, cli := net.Pipe()
+	defer func() { _ = srv.Close(); _ = cli.Close() }()
+	c := &WSConn{conn: cli, br: bufio.NewReader(cli), serverMode: false}
+
+	for range 25 {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.ReadText(ctx)
+			done <- err
+		}()
+		writeServerFrame(t, srv, true, 0x1, []byte("ok"))
+		cancel()
+		<-done
+	}
+	// Verify connection remains usable after concurrent cancel+return cycles.
+	readDone := make(chan string, 1)
+	go func() {
+		msg, err := c.ReadText(t.Context())
+		if err != nil {
+			readDone <- "ERR:" + err.Error()
+			return
+		}
+		readDone <- string(msg)
+	}()
+	writeServerFrame(t, srv, true, 0x1, []byte("still-alive"))
+	if got := <-readDone; got != "still-alive" {
+		t.Fatalf("expected still-alive after AfterFunc race stress, got %q", got)
+	}
+
+	// 2. Pong frame refreshes pong timeout; missing pong expires ReadText.
+	srv2, cli2 := net.Pipe()
+	defer func() { _ = srv2.Close(); _ = cli2.Close() }()
+	c2 := &WSConn{conn: cli2, br: bufio.NewReader(cli2), serverMode: false}
+	c2.SetPongTimeout(90 * time.Millisecond)
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := c2.ReadText(t.Context())
+		errCh <- err
+	}()
+	time.Sleep(55 * time.Millisecond)
+	writeServerFrame(t, srv2, true, 0xA, []byte("pong"))
+	time.Sleep(55 * time.Millisecond)
+	select {
+	case err := <-errCh:
+		t.Fatalf("ReadText exited prematurely despite pong refresh: %v", err)
+	default:
+	}
+	// Now stop sending pongs; deadline should fire within ~100ms.
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected pong timeout error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadText did not time out after pong stopped")
+	}
+}

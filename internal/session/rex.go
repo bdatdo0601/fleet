@@ -560,6 +560,14 @@ func runRexChild(bin, pathEnv string, args []string, name string, pol Policy, st
 	}
 }
 
+func isRexWrapperOwner(pidFile, expectedOwner string) bool {
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(raw)) == strings.TrimSpace(expectedOwner)
+}
+
 // RunRexWrapper executes the internal `__rex-run` supervision loop inside a Rex block.
 func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, selfBin string, stdout, stderr io.Writer) (retErr error) {
 	stdout = cmp.Or(stdout, io.Discard)
@@ -581,11 +589,15 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 	exitFile := rexExitFilePath(spec, name)
 	readyFile := rexReadyFilePath(spec, name)
 	_ = os.Remove(exitFile)
-	if err := os.WriteFile(pidFile, fmt.Appendf(nil, "%d %s\n", os.Getpid(), os.Getenv("REX_BLOCK")), 0o644); err != nil {
+	pidOwner := fmt.Sprintf("%d %s", os.Getpid(), os.Getenv("REX_BLOCK"))
+	if err := os.WriteFile(pidFile, []byte(pidOwner+"\n"), 0o644); err != nil {
 		return err
 	}
 	interrupted := false
 	defer func() {
+		if !isRexWrapperOwner(pidFile, pidOwner) {
+			return
+		}
 		recordRexEarlyExit(stateFile, readyFile, exitFile, interrupted, retErr)
 		for _, p := range []string{pidFile, stateFile, stateFile + ".tmp", marker, readyFile} {
 			_ = os.Remove(p)
@@ -597,6 +609,7 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 	defer signal.Stop(sigCh)
 
 	pol := cmp.Or(policy, PolicyAuto)
+	model := strings.TrimSpace(os.Getenv("FLEET_SESSION_MODEL"))
 	prompt, err := readPromptFileIfSet(promptFile)
 	if err != nil {
 		return err
@@ -633,6 +646,7 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 		if err != nil {
 			return err
 		}
+		args = appendModelArgs(spec.Name, args, model)
 		prompt = ""
 
 		var runErr error

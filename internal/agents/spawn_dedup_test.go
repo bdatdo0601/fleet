@@ -167,4 +167,19 @@ func TestPendingSpawnDedupAndFullExplicitNames(t *testing.T) {
 	if err != nil || gotConf == nil || gotConf.Pending || gotConf.SessionID != sessA.SessionID || gotConf.TargetDevice != "workstation" {
 		t.Fatalf("expected confirmed receipt preserved with sessA, got %+v err=%v", gotConf, err)
 	}
+
+	// Closing sessA allows re-spawning the same message_key with a new dedupe_key via RecordPendingSpawnDedup.
+	if err := hub.MarkSessionClosed(sessA.SessionID, "session_end_hook"); err != nil {
+		t.Fatalf("MarkSessionClosed: %v", err)
+	}
+	const mkClosed = "slack:acme:C0123456789:1700000100.199929"
+	if err := hub.RecordPendingSpawnDedup("acme:EvReSpawn", mkClosed, SpawnReceipt{
+		TargetDevice: "laptop", Harness: "codex", Backend: BackendRex, SessionName: "respawn-name",
+	}); err != nil {
+		t.Fatalf("RecordPendingSpawnDedup after closed message_key: %v", err)
+	}
+	gotRe, err := hub.LookupSpawnDedup("acme:EvReSpawn2", mkClosed)
+	if err != nil || gotRe == nil || !gotRe.Pending || gotRe.SessionID != "" || gotRe.SessionName != "respawn-name" || gotRe.TargetDevice != "laptop" {
+		t.Fatalf("expected fresh pending receipt after closing previous message_key session, got %+v err=%v", gotRe, err)
+	}
 }

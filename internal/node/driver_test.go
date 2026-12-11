@@ -836,3 +836,94 @@ func TestExtractClaudeRemoteURLAndReconcileCapture(t *testing.T) {
 		t.Fatalf("expected remote_url and rex metadata restored from state.json, got %+v", restored)
 	}
 }
+
+func TestCodexDisconnectClearsStateAndTruncatesOptionsJSON(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	mt := newMockCodexTransport()
+	d, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newCodexAppServerClient(d, "")
+	client.dialFn = func(context.Context) (codexTransport, error) { return mt, nil }
+
+	go func() {
+		raw := <-mt.outCh
+		var req codexRPCMsg
+		if json.Unmarshal(raw, &req) == nil && req.Method == "initialize" {
+			idRaw, _ := json.Marshal(req.ID)
+			mt.inCh <- []byte(`{"id":` + string(idRaw) + `,"result":{"userAgent":"codex-test"}}`)
+		}
+		client.mu.Lock()
+		client.loadedThreads["th-1"] = true
+		client.activeTurns["th-1"] = "turn-1"
+		client.agentTextBuf["turn-1"] = "partial"
+		client.pending["act-1"] = codexPendingReq{ActionID: "act-1"}
+		client.mu.Unlock()
+		_ = mt.Close()
+	}()
+
+	_ = client.runOnce(t.Context())
+	client.mu.Lock()
+	if len(client.loadedThreads) != 0 || len(client.activeTurns) != 0 || len(client.agentTextBuf) != 0 || len(client.pending) != 0 {
+		t.Fatalf("expected codex maps cleared on disconnect: threads=%d turns=%d buf=%d pending=%d",
+			len(client.loadedThreads), len(client.activeTurns), len(client.agentTextBuf), len(client.pending))
+	}
+	client.mu.Unlock()
+
+	var manyOpts []any
+	for i := range 50 {
+		manyOpts = append(manyOpts, map[string]any{"label": strings.Repeat("opt", 10) + string(rune('A'+i%26))})
+	}
+	optsJSON := extractCodexQuestionOptions([]any{map[string]any{"options": manyOpts}})
+	if len(optsJSON) == 0 || !json.Valid([]byte(optsJSON)) {
+		t.Fatalf("expected valid truncated options JSON, got %q", optsJSON)
+	}
+	oversized := []any{map[string]any{"options": []any{map[string]any{"label": strings.Repeat("🚀", 900)}}}}
+	singleJSON := extractCodexQuestionOptions(oversized)
+	if len(singleJSON) == 0 || !json.Valid([]byte(singleJSON)) {
+		t.Fatalf("expected valid single-item truncated options JSON, got %q", singleJSON)
+	}
+}
+
+func TestPTYTmuxSendKeysDashSeparatorAndWaitingPrompt(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	var cmds [][]string
+	d, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		RunCmdFn: func(_ context.Context, cmd []string) (int, string) {
+			cmds = append(cmds, cmd)
+			return 0, ""
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.sendPTYText(t.Context(), ptyTarget{backend: agents.BackendTmux, pane: "%5"}, "-rf"); err != nil {
+		t.Fatalf("sendPTYText tmux failed: %v", err)
+	}
+	want := []string{"tmux", "send-keys", "-t", "%5", "-l", "--", "-rf"}
+	if len(cmds) != 1 || !slices.Equal(cmds[0], want) {
+		t.Fatalf("expected %v, got %v", want, cmds)
+	}
+
+	if looksLikeWaitingPrompt("Build 1.0 completed; yes/no? allow later or cancel.\n❯\n$ ") {
+		t.Fatal("ordinary shell/build output must not match looksLikeWaitingPrompt")
+	}
+	if !looksLikeWaitingPrompt("Allow Bash(ls)?\n❯ 1. Yes\n  2. No\n") {
+		t.Fatal("numbered permission menu should match looksLikeWaitingPrompt")
+	}
+	if !looksLikeWaitingPrompt("Continue? [y/n]") {
+		t.Fatal("[y/n] prompt should match looksLikeWaitingPrompt")
+	}
+}

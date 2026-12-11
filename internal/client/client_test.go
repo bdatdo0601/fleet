@@ -192,3 +192,50 @@ func TestPQClientTLSConfigEnforcesPQAndTLS13(t *testing.T) {
 		t.Fatalf("expected HTTP 200 with X25519MLKEM768, got %d", resp.StatusCode)
 	}
 }
+
+func TestRedirectStripsAdminTokenAndURLHostValidation(t *testing.T) {
+	t.Setenv("FLEET_ADMIN_TOKEN", "secret-admin-tok")
+
+	crossTok := make(chan string, 1)
+	sameTok := make(chan string, 1)
+
+	evilTarget := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		crossTok <- r.Header.Get("X-Fleet-Admin-Token")
+	}))
+	defer evilTarget.Close()
+
+	localSrc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redir-cross":
+			http.Redirect(w, r, evilTarget.URL+"/steal", http.StatusFound)
+		case "/redir-same":
+			http.Redirect(w, r, "/landed", http.StatusFound)
+		case "/landed":
+			sameTok <- r.Header.Get("X-Fleet-Admin-Token")
+		}
+	}))
+	defer localSrc.Close()
+
+	if err := Call(localSrc.URL, http.MethodGet, "/redir-cross", nil, 5*time.Second, nil, nil); err != nil {
+		t.Fatalf("Call cross-host redirect failed: %v", err)
+	}
+	if got := <-crossTok; got != "" {
+		t.Fatalf("expected X-Fleet-Admin-Token stripped on cross-host redirect, got %q", got)
+	}
+
+	if err := Call(localSrc.URL, http.MethodGet, "/redir-same", nil, 5*time.Second, nil, nil); err != nil {
+		t.Fatalf("Call same-host redirect failed: %v", err)
+	}
+	if got := <-sameTok; got != "secret-admin-tok" {
+		t.Fatalf("expected X-Fleet-Admin-Token preserved on same-host redirect, got %q", got)
+	}
+
+	for _, badAPI := range []string{"", "/relative/only", "ftp://127.0.0.1:8080"} {
+		if err := Call(badAPI, http.MethodGet, "/v1/overview", nil, time.Second, nil, nil); err == nil {
+			t.Fatalf("expected Call to reject invalid api URL %q", badAPI)
+		}
+		if _, _, err := Download(badAPI, "/v1/binary", filepath.Join(t.TempDir(), "out"), time.Second); err == nil {
+			t.Fatalf("expected Download to reject invalid api URL %q", badAPI)
+		}
+	}
+}

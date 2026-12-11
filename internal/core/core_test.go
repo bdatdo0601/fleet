@@ -492,7 +492,7 @@ func TestInitializeCleansUpPartialFilesOnFailure(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected Initialize to fail with invalid pubkey")
 	}
-	for _, name := range []string{"ca.key", "ca.crt", "fleet.db", "agents.db", "memory.db", "assistant.db"} {
+	for _, name := range []string{"ca.key", "ca.crt", "fleet.db", "agents.db", "events.db", "memory.db", "assistant.db"} {
 		if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %s to be cleaned up after failed Initialize, stat err=%v", name, err)
 		}
