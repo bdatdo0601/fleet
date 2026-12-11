@@ -279,11 +279,11 @@ func TestBackgroundTurnRoundLimitAndSynthesis(t *testing.T) {
 	for range 20 {
 		_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: ch.ContextEpoch, TopicID: top.ID, Role: "user", Content: "m"})
 	}
-	bgTail, err := eng.loadTurnTail(*ch, "event_batch", turnOptions{TopicID: top.ID})
+	bgTail, _, err := eng.loadTurnTail(*ch, "event_batch", turnOptions{TopicID: top.ID}, nil)
 	if err != nil || len(bgTail) != 12 {
 		t.Fatalf("expected background tail length=12, got %d err=%v", len(bgTail), err)
 	}
-	chatTail, err := eng.loadTurnTail(*ch, "chat", turnOptions{TopicID: top.ID})
+	chatTail, _, err := eng.loadTurnTail(*ch, "chat", turnOptions{TopicID: top.ID}, nil)
 	if err != nil || len(chatTail) != 20 {
 		t.Fatalf("expected chat tail length=20 (cap 40), got %d err=%v", len(chatTail), err)
 	}

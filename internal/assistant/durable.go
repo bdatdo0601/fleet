@@ -72,6 +72,39 @@ type codeCallResultPayload struct {
 	Note       string          `json:"note,omitempty"`
 }
 
+type userSteerStepPayload struct {
+	InboxEventID  int64  `json:"inbox_event_id"`
+	MessageID     int64  `json:"message_id,omitempty"`
+	Content       string `json:"content"`
+	Source        string `json:"source,omitempty"`
+	AssistantText string `json:"assistant_text,omitempty"`
+}
+
+func formatSteeredUserPrompt(content string) string {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return "[User steering mid-turn — adjust your remaining steps accordingly]"
+	}
+	return "[User steering mid-turn — adjust your remaining steps accordingly]\n" + trimmed
+}
+
+func collectSteeredMessageIDs(steps []RunStep) map[int64]bool {
+	var out map[int64]bool
+	for _, st := range steps {
+		if st.Kind != RunStepUserSteer {
+			continue
+		}
+		var p userSteerStepPayload
+		if json.Unmarshal([]byte(st.PayloadJSON), &p) == nil && p.MessageID > 0 {
+			if out == nil {
+				out = make(map[int64]bool)
+			}
+			out[p.MessageID] = true
+		}
+	}
+	return out
+}
+
 type reconstructedRun struct {
 	Msgs              []ChatMessage
 	Steps             []ToolStep
@@ -95,15 +128,24 @@ func reconstructRunHistory(steps []RunStep, maxRoundExclusive int, skipCallID st
 		if maxRoundExclusive > 0 && roundNum > maxRoundExclusive {
 			break
 		}
-		calls, roundResults, roundIntents, hasCalls := parseRoundSteps(byRound[roundNum])
+		calls, roundResults, roundIntents, roundSteers, hasCalls := parseRoundSteps(byRound[roundNum])
 		if !hasCalls {
+			if len(roundSteers) > 0 && (maxRoundExclusive == 0 || roundNum < maxRoundExclusive || skipCallID == "") {
+				appendSteerReplay(&out, roundSteers, true)
+			}
 			continue
 		}
 		if maxRoundExclusive > 0 && roundNum == maxRoundExclusive {
 			appendPartialRoundReplay(&out, roundNum, calls, roundResults, skipCallID)
+			if skipCallID == "" && len(roundSteers) > 0 {
+				appendSteerReplay(&out, roundSteers, false)
+			}
 			continue
 		}
 		if appendCompleteRoundReplay(&out, roundNum, calls, roundResults) {
+			if len(roundSteers) > 0 {
+				appendSteerReplay(&out, roundSteers, false)
+			}
 			continue
 		}
 		if maxRoundExclusive == 0 {
@@ -114,6 +156,20 @@ func reconstructRunHistory(steps []RunStep, maxRoundExclusive int, skipCallID st
 		}
 	}
 	return out
+}
+
+func appendSteerReplay(out *reconstructedRun, steers []userSteerStepPayload, includeAssistant bool) {
+	if len(steers) == 0 {
+		return
+	}
+	if includeAssistant {
+		if txt := strings.TrimSpace(steers[0].AssistantText); txt != "" {
+			out.Msgs = append(out.Msgs, ChatMessage{Role: "assistant", Content: txt})
+		}
+	}
+	for _, s := range steers {
+		out.Msgs = append(out.Msgs, ChatMessage{Role: "user", Content: formatSteeredUserPrompt(s.Content)})
+	}
 }
 
 func groupStepsByRound(steps []RunStep) ([]int, map[int][]RunStep) {
@@ -129,11 +185,12 @@ func groupStepsByRound(steps []RunStep) ([]int, map[int][]RunStep) {
 	return rounds, byRound
 }
 
-func parseRoundSteps(rSteps []RunStep) (assistantCallsStepPayload, map[string]toolResultStepPayload, map[string]RunStep, bool) {
+func parseRoundSteps(rSteps []RunStep) (assistantCallsStepPayload, map[string]toolResultStepPayload, map[string]RunStep, []userSteerStepPayload, bool) {
 	var calls assistantCallsStepPayload
 	var hasCalls bool
 	roundResults := make(map[string]toolResultStepPayload)
 	roundIntents := make(map[string]RunStep)
+	var roundSteers []userSteerStepPayload
 	for _, st := range rSteps {
 		switch st.Kind {
 		case RunStepAssistantCalls:
@@ -147,9 +204,14 @@ func parseRoundSteps(rSteps []RunStep) (assistantCallsStepPayload, map[string]to
 			if json.Unmarshal([]byte(st.PayloadJSON), &res) == nil {
 				roundResults[st.CallID] = res
 			}
+		case RunStepUserSteer:
+			var steer userSteerStepPayload
+			if json.Unmarshal([]byte(st.PayloadJSON), &steer) == nil {
+				roundSteers = append(roundSteers, steer)
+			}
 		}
 	}
-	return calls, roundResults, roundIntents, hasCalls
+	return calls, roundResults, roundIntents, roundSteers, hasCalls
 }
 
 func appendPartialRoundReplay(

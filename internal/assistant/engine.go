@@ -54,6 +54,7 @@ type UserMessageOptions struct {
 	FileIDs               []string
 	AutoApprove           bool
 	SandboxMode           string
+	DeliveryMode          string
 	TopicID               string
 	ReplyToID             int64
 	ForceNewTopic         bool
@@ -105,6 +106,7 @@ type turnOptions struct {
 	InitialWidgets          []WidgetPayload
 	ClientContext           *ClientContext
 	TopicResolvedInTurn     bool
+	QueuedBehindReply       bool
 	TurnAlert               *TurnAlertOverride
 	MatchedNotifyJobs       []MatchedNotifyJob
 	CriticalSystemAlert     bool
@@ -1389,6 +1391,10 @@ func (e *Engine) enqueueMessageWithContext(ctx context.Context, channelID, conte
 	if sbErr != nil {
 		return Message{}, InboxEvent{}, false, sbErr
 	}
+	deliveryMode, dmErr := normalizeDeliveryMode(opts.DeliveryMode)
+	if dmErr != nil {
+		return Message{}, InboxEvent{}, false, dmErr
+	}
 	source := cmp.Or(strings.TrimSpace(opts.Source), "web")
 	externalID := strings.TrimSpace(opts.ExternalID)
 	cleanIDs := normalizeStringListOrdered(opts.FileIDs)
@@ -1451,7 +1457,7 @@ func (e *Engine) enqueueMessageWithContext(ctx context.Context, channelID, conte
 	if externalID != "" {
 		dedupe = source + ":" + externalID
 	}
-	payload := e.buildEnqueueInboxPayload(msg.ID, content, source, externalID, sandboxMode, replyToID, cleanIDs, referencedIDs, opts)
+	payload := e.buildEnqueueInboxPayload(msg.ID, content, source, externalID, sandboxMode, deliveryMode, replyToID, cleanIDs, referencedIDs, opts)
 	ev, _, err := e.store.EnqueueInboxTopic(channelID, topicID, "chat", dedupe, payload, opts.ModelOverride)
 	if err != nil {
 		return Message{}, InboxEvent{}, false, err
@@ -1462,7 +1468,7 @@ func (e *Engine) enqueueMessageWithContext(ctx context.Context, channelID, conte
 
 func (e *Engine) buildEnqueueInboxPayload(
 	msgID int64,
-	content, source, externalID, sandboxMode string,
+	content, source, externalID, sandboxMode, deliveryMode string,
 	replyToID int64,
 	fileIDs, referencedIDs []string,
 	opts UserMessageOptions,
@@ -1483,6 +1489,9 @@ func (e *Engine) buildEnqueueInboxPayload(
 	}
 	if sandboxMode != "" {
 		payload["sandbox_mode"] = sandboxMode
+	}
+	if deliveryMode != "" {
+		payload["delivery_mode"] = deliveryMode
 	}
 	if replyToID > 0 {
 		payload["reply_to_id"] = replyToID
@@ -3223,25 +3232,65 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 	})
 }
 
-func (e *Engine) loadTurnTail(ch Channel, source string, opts turnOptions) ([]Message, error) {
+func (e *Engine) loadTurnTail(ch Channel, source string, opts turnOptions, excludeMsgIDs map[int64]bool) ([]Message, bool, error) {
 	limit := 40
 	if isBackgroundTurnSource(source) {
 		limit = 12
 	}
 	tail, err := e.store.ListTopicContextMessages(ch.ID, ch.ContextEpoch, opts.TopicID, limit)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if opts.RetryReplaceMsgID <= 0 {
-		return tail, nil
+	if opts.RetryReplaceMsgID <= 0 && len(excludeMsgIDs) == 0 && opts.UserMessageID <= 0 {
+		return tail, false, nil
 	}
 	filtered := make([]Message, 0, len(tail))
 	for _, m := range tail {
-		if m.ID < opts.RetryReplaceMsgID {
-			filtered = append(filtered, m)
+		if opts.RetryReplaceMsgID > 0 && m.ID >= opts.RetryReplaceMsgID {
+			continue
+		}
+		if excludeMsgIDs[m.ID] {
+			continue
+		}
+		if opts.UserMessageID > 0 && m.Role == "user" && m.ID > opts.UserMessageID {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	filtered, queuedBehindReply := reorderQueuedTailMessage(filtered, opts.UserMessageID)
+	return filtered, queuedBehindReply, nil
+}
+
+func reorderQueuedTailMessage(msgs []Message, userMsgID int64) ([]Message, bool) {
+	if userMsgID <= 0 {
+		return msgs, false
+	}
+	targetIdx := -1
+	for i := range msgs {
+		if msgs[i].ID == userMsgID && msgs[i].Role == "user" {
+			targetIdx = i
+			break
 		}
 	}
-	return filtered, nil
+	if targetIdx < 0 {
+		return msgs, false
+	}
+	hasNewerAssistant := false
+	for j := targetIdx + 1; j < len(msgs); j++ {
+		if msgs[j].Role == "assistant" {
+			hasNewerAssistant = true
+			break
+		}
+	}
+	if !hasNewerAssistant {
+		return msgs, false
+	}
+	target := msgs[targetIdx]
+	reordered := make([]Message, 0, len(msgs))
+	reordered = append(reordered, msgs[:targetIdx]...)
+	reordered = append(reordered, msgs[targetIdx+1:]...)
+	reordered = append(reordered, target)
+	return reordered, true
 }
 
 const (
@@ -3274,6 +3323,35 @@ func (e *Engine) resolveTurnGrantCounts(chID string, route turnRoute, opts turnO
 	return grantForMeta.TurnsUsed + 1, grantForMeta.MaxTurns
 }
 
+func appendContextLine(base, addition string) string {
+	if addition == "" {
+		return base
+	}
+	if base == "" {
+		return addition
+	}
+	return base + "\n" + addition
+}
+
+func (e *Engine) buildTurnContextBlock(ch Channel, source string, opts turnOptions) string {
+	clientCtxLine := appendContextLine(
+		e.buildTurnClientContextLine(source, opts),
+		e.buildTurnTopicContextLine(ch, opts.TopicID),
+	)
+	if opts.TopicID != "" && e.store != nil {
+		if top, tErr := e.store.GetTopic(opts.TopicID); tErr == nil && len(top.ActiveSessions) > 0 {
+			clientCtxLine = appendContextLine(clientCtxLine, "[Active Fleet sessions bound to this topic: "+strings.Join(top.ActiveSessions, ", ")+"]")
+		}
+	}
+	if opts.SandboxMode == "force" {
+		clientCtxLine = appendContextLine(clientCtxLine, "[Sandbox mode: FORCE — use `sandbox_exec` / `sandbox_*` tools to analyze files, perform calculations, or verify outputs.]")
+	}
+	if opts.QueuedBehindReply {
+		clientCtxLine = appendContextLine(clientCtxLine, "[Timing note: The user sent this message while your previous reply was still generating. Treat it as an adjustment or follow-up to that in-progress turn — NOT as confirmation or approval of any new question posed at the end of your previous reply.]")
+	}
+	return clientCtxLine
+}
+
 func (e *Engine) prepareTurnMessages(
 	ctx context.Context,
 	cfg Config,
@@ -3283,32 +3361,7 @@ func (e *Engine) prepareTurnMessages(
 	opts turnOptions,
 ) []ChatMessage {
 	refContext := e.buildReferencedTopicsContext(ch, opts.ReferencedTopicIDs)
-	clientCtxLine := e.buildTurnClientContextLine(source, opts)
-	if topicCtxLine := e.buildTurnTopicContextLine(ch, opts.TopicID); topicCtxLine != "" {
-		if clientCtxLine != "" {
-			clientCtxLine += "\n" + topicCtxLine
-		} else {
-			clientCtxLine = topicCtxLine
-		}
-	}
-	if opts.TopicID != "" && e.store != nil {
-		if top, tErr := e.store.GetTopic(opts.TopicID); tErr == nil && len(top.ActiveSessions) > 0 {
-			sessLine := "[Active Fleet sessions bound to this topic: " + strings.Join(top.ActiveSessions, ", ") + "]"
-			if clientCtxLine != "" {
-				clientCtxLine += "\n" + sessLine
-			} else {
-				clientCtxLine = sessLine
-			}
-		}
-	}
-	if opts.SandboxMode == "force" {
-		forceLine := "[Sandbox mode: FORCE — use `sandbox_exec` / `sandbox_*` tools to analyze files, perform calculations, or verify outputs.]"
-		if clientCtxLine != "" {
-			clientCtxLine += "\n" + forceLine
-		} else {
-			clientCtxLine = forceLine
-		}
-	}
+	clientCtxLine := e.buildTurnContextBlock(ch, source, opts)
 	hasEphemeralUser := strings.TrimSpace(opts.EphemeralUserPrompt) != ""
 	disableHostTools := opts.DisableHostTools || isBackgroundTurnSource(source)
 	msgs := e.buildPromptMessagesForTurn(ctx, ch, tail, cfg.Models.Aliases, refContext, clientCtxLine, source, opts.ProactiveDecision, opts.SandboxMode, hasEphemeralUser, disableHostTools)
@@ -3702,14 +3755,17 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		return nil
 	}
 
+	existingSteps, excludeMsgIDs := e.loadRunStepsForTurn(run, crashRequeued, opts)
+
 	var skills []Skill
 	if v, err := e.vault(); err == nil && v != nil {
 		skills, _ = v.ListSkills()
 	}
-	tail, err := e.loadTurnTail(ch, source, opts)
+	tail, queuedBehindReply, err := e.loadTurnTail(ch, source, opts, excludeMsgIDs)
 	if err != nil {
 		return err
 	}
+	opts.QueuedBehindReply = queuedBehindReply
 
 	directCrashResume := run != nil && crashRequeued && opts.ResumeRunID == ""
 	route, escalated, err := e.resolveTurnRouteForRun(ctx, cfg, ch, source, userText, explicitModel, tail, skills, opts, run, directCrashResume)
@@ -3783,7 +3839,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		tctx.RunID = ts.run.ID
 	}
 
-	paused, err := e.restoreDurableRunState(ctx, ts, tctx, crashRequeued, directCrashResume)
+	paused, err := e.restoreDurableRunState(ctx, ts, tctx, existingSteps, crashRequeued, directCrashResume)
 	if err != nil || paused {
 		return err
 	}
@@ -3902,12 +3958,15 @@ func (e *Engine) restoreDurableRunState(
 	ctx context.Context,
 	ts *turnExecState,
 	tctx *toolExecContext,
+	existingSteps []RunStep,
 	crashRequeued, directCrashResume bool,
 ) (bool, error) {
 	if ts.run == nil || e.store == nil {
 		return false, nil
 	}
-	existingSteps, _ := e.store.ListRunSteps(ts.run.ID)
+	if len(existingSteps) == 0 {
+		existingSteps, _ = e.store.ListRunSteps(ts.run.ID)
+	}
 	isPausedLimitResume := !crashRequeued && ts.opts.ResumeRunRound == 0 && len(existingSteps) > 0
 	if !isPausedLimitResume && (directCrashResume || ts.opts.ResumeRunRound > 0) {
 		ts.totalUsage = ts.run.Usage
@@ -4016,6 +4075,9 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 		appendBoundedReasoning(&ts.reasoning, turn.Reasoning)
 
 		if len(turn.ToolCalls) == 0 {
+			if offset+1 < ts.toolLimit && e.drainTopicSteerMessages(ctx, ts, roundNum, turn.Content) {
+				continue
+			}
 			return e.finishTurnResponse(ctx, ts, turn.Content)
 		}
 		ts.notes = e.recordTurnRoundBoundary(ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.opts.EventID, roundNum, turn.Content, ts.notes)
@@ -4044,25 +4106,11 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 			return e.finishLoopGuardTurn(ctx, ts, roundNum, toolMsgs, canBeSilent)
 		}
 		ts.msgs = append(ts.msgs, toolMsgs...)
-		if ts.reboundTopic != nil {
-			rb := ts.reboundTopic
-			ts.reboundTopic = nil
-			ts.opts.TopicID = rb.ID
-			ts.activeKey = runKey(rb.ChannelID, rb.ID)
-			tctx.TopicID = rb.ID
-			tctx.ChannelID = rb.ChannelID
-			if newCh, chErr := e.store.GetChannel(rb.ChannelID); chErr == nil && newCh != nil {
-				ts.ch = *newCh
-			}
-			if ts.run != nil {
-				ts.run.TopicID = rb.ID
-				ts.run.ChannelID = rb.ChannelID
-			}
-			ts.toolsDirty.Store(true)
-		}
+		e.applyReboundTopic(ts, tctx)
 		if ts.toolsDirty.Swap(false) && ts.opts.ProactiveDecision != "fyi" {
 			ts.tools = e.buildToolSpecsForTurn(ctx, ts.ch.ID, ts.opts.TopicID, ts.opts.SandboxMode, ts.opts.DisableHostTools || isBackgroundTurnSource(ts.source))
 		}
+		e.drainTopicSteerMessages(ctx, ts, roundNum, "")
 	}
 	if isBackgroundTurnSource(ts.source) && (e == nil || e.maxToolRoundsOverride <= 0) {
 		return e.finishBackgroundTurnAtRoundLimit(ctx, ts, canBeSilent)
@@ -4071,6 +4119,26 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 	ts.widgets = append(ts.widgets, buildMaxToolRoundsChoiceWidget())
 	e.saveRunState(ts.run, RunStatusPausedLimit, ts.model, ts.opts.TopicID, ts.startRound+ts.toolLimit, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
 	return e.finalizeAgentTurn(ctx, ts.cfg, ts.ch, ts.model, stopMsg, ts.totalUsage, ts.widgets, ts.steps, ts.reasoning.String(), ts.notes, ts.route, ts.opts, ts.topicResolved, ts.turnAlert)
+}
+
+func (e *Engine) applyReboundTopic(ts *turnExecState, tctx *toolExecContext) {
+	if ts.reboundTopic == nil {
+		return
+	}
+	rb := ts.reboundTopic
+	ts.reboundTopic = nil
+	ts.opts.TopicID = rb.ID
+	ts.activeKey = runKey(rb.ChannelID, rb.ID)
+	tctx.TopicID = rb.ID
+	tctx.ChannelID = rb.ChannelID
+	if newCh, chErr := e.store.GetChannel(rb.ChannelID); chErr == nil && newCh != nil {
+		ts.ch = *newCh
+	}
+	if ts.run != nil {
+		ts.run.TopicID = rb.ID
+		ts.run.ChannelID = rb.ChannelID
+	}
+	ts.toolsDirty.Store(true)
 }
 
 type toolLoopTracker struct {

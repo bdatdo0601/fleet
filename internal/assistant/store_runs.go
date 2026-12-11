@@ -34,6 +34,8 @@ const (
 	RunStepCodeCallIntent = "code_call_intent"
 	// RunStepCodeCallResult records a completed bridged code_exec tool result for cache hits.
 	RunStepCodeCallResult = "code_call_result"
+	// RunStepUserSteer records a mid-turn user steering message drained at a round boundary.
+	RunStepUserSteer = "user_steer"
 )
 
 const runsSchema = `
@@ -653,4 +655,69 @@ func (s *Store) PruneOldRuns(stepCutoffISO, runCutoffISO string) (int64, error) 
 	n1, _ := resSteps.RowsAffected()
 	n2, _ := resRuns.RowsAffected()
 	return n1 + n2, nil
+}
+
+// TopicSteerCommit represents one queued chat inbox event being drained into an active run.
+type TopicSteerCommit struct {
+	InboxEventID int64
+	Seq          int
+	CallID       string
+	PayloadJSON  string
+}
+
+// CommitTopicSteerInbox atomically marks queued inbox events done and records user_steer run steps.
+func (s *Store) CommitTopicSteerInbox(runID string, round int, commits []TopicSteerCommit, note string) ([]int64, error) {
+	if len(commits) == 0 {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("assistant store is closed")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := registry.NowISO()
+	cleanRunID := strings.TrimSpace(runID)
+	claimed := make([]int64, 0, len(commits))
+	for _, c := range commits {
+		res, execErr := tx.Exec(
+			`UPDATE assistant_inbox SET status = 'done', error = ?, updated_at = ? WHERE id = ? AND status = 'queued'`,
+			note, now, c.InboxEventID,
+		)
+		if execErr != nil {
+			return nil, execErr
+		}
+		n, _ := res.RowsAffected()
+		if n != 1 {
+			continue
+		}
+		claimed = append(claimed, c.InboxEventID)
+		if cleanRunID != "" {
+			if _, stepErr := tx.Exec(
+				`INSERT OR IGNORE INTO assistant_run_steps(
+					run_id, round, seq, kind, call_id, tool_name, replay_policy, payload_json, idempotency_key, created_at
+				) VALUES (?, ?, ?, ?, ?, '', 'safe', ?, ?, ?)`,
+				cleanRunID, round, c.Seq, RunStepUserSteer, c.CallID, cmp.Or(c.PayloadJSON, "{}"), c.CallID, now,
+			); stepErr != nil {
+				return nil, stepErr
+			}
+		}
+	}
+	if len(claimed) > 0 && cleanRunID != "" {
+		if _, updErr := tx.Exec(
+			`UPDATE assistant_runs SET round = MAX(round, ?), updated_at = ? WHERE id = ?`,
+			round, now, cleanRunID,
+		); updErr != nil {
+			return nil, updErr
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return claimed, nil
 }

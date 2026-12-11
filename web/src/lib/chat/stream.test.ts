@@ -7,6 +7,7 @@ import { createInitialChatViewState } from './chatActions';
 import { createChatRuntimeMaps } from './chatHelpers';
 import { mergeLoadedMessagesWithUpserts, upsertLoadedMessage } from './messageSync';
 import { createChatStreamController } from './stream';
+import type { StreamEntrySnapshot } from './streamTypes';
 
 function createControllerHarness({ initialStreamStatus = 'live' } = {}) {
   let loadCalls = 0;
@@ -362,6 +363,81 @@ describe('clean-slate stream state & SSE race regressions', () => {
 
     vi.advanceTimersByTime(200);
     expect(getLoadCalls()).toBe(1);
+    ctrl.destroy();
+  });
+
+  it('appends Steered note to active stream and decrements queuedCount on run.steered', () => {
+    let latestStreams: StreamEntrySnapshot[] = [];
+    let latestQueued = 0;
+    let loadCalls = 0;
+
+    const ctrl = createChatStreamController({
+      activeChannel: 'general',
+      initialStreamStatus: 'live',
+      listenWindow: false,
+      fetchFn: () => Promise.resolve(new Response('{}', { status: 200 })),
+      getFocusedTopicID: () => 'top-1',
+      loadChannelData: () => {
+        loadCalls += 1;
+
+        return Promise.resolve();
+      },
+      onStreamsChange: (streams, queued) => {
+        latestStreams = streams;
+        latestQueued = queued;
+      },
+    });
+
+    ctrl.setQueuedCount(2);
+    ctrl.handleSSE({
+      type: 'run.started',
+      payload: {
+        seq: 1,
+        run_id: 'ev-1',
+        channel_id: 'general',
+        topic_id: 'top-1',
+        data: {
+          run_id: 'ev-1',
+          model: 'google/gemini-4-neon',
+          topic_id: 'top-1',
+          phase: 'thinking',
+        },
+      },
+    });
+    ctrl.handleSSE({
+      type: 'run.tool',
+      payload: {
+        seq: 2,
+        run_id: 'ev-1',
+        channel_id: 'general',
+        topic_id: 'top-1',
+        data: { state: 'start', call_id: 'c1', name: 'vault_read', topic_id: 'top-1', round: 1 },
+      },
+    });
+
+    ctrl.handleSSE({
+      type: 'run.steered',
+      payload: {
+        seq: 3,
+        run_id: 'ev-1',
+        channel_id: 'general',
+        topic_id: 'top-1',
+        data: {
+          topic_id: 'top-1',
+          round: 1,
+          count: 1,
+          preview: 'focus on latency',
+        },
+      },
+    });
+
+    expect(latestQueued).toBe(1);
+    expect(ctrl.getQueuedCount()).toBe(1);
+    expect(loadCalls).toBe(0);
+    expect(latestStreams).toHaveLength(1);
+    expect(latestStreams[0]?.notes).toEqual(['Steered: focus on latency']);
+    expect(latestStreams[0]?.run.phase).toBe('thinking');
+
     ctrl.destroy();
   });
 });

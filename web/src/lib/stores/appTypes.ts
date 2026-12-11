@@ -8,6 +8,7 @@ export const SSE_EVENT_TYPES = [
   'run.delta',
   'run.tool',
   'run.round',
+  'run.steered',
   'run.ended',
   'message.created',
   'message.updated',

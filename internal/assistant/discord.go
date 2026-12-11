@@ -791,10 +791,11 @@ func (e *Engine) handleDiscordMessageCreate(ctx context.Context, tok string, cfg
 		return
 	}
 	if _, _, inserted, err := e.enqueueMessageWithContext(ctx, fleetCh, content, UserMessageOptions{
-		FileIDs:    fileIDs,
-		Source:     "discord",
-		ExternalID: msg.ID,
-		ReplyToID:  replyToID,
+		FileIDs:      fileIDs,
+		DeliveryMode: DeliveryModeSteer,
+		Source:       "discord",
+		ExternalID:   msg.ID,
+		ReplyToID:    replyToID,
 	}); err == nil && inserted {
 		e.spawnBG(ctx, 5*time.Second, func(tCtx context.Context) {
 			e.discordClient().TriggerTyping(tCtx, tok, msg.ChannelID)

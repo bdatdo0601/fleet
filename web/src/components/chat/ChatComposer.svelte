@@ -47,6 +47,7 @@
     transcribeEnabled?: boolean;
     locationPrecision?: LocationPrecision | string;
     hasActiveRun?: boolean;
+    canSteerActiveRun?: boolean;
     cancellingRun?: boolean;
     replyTarget?: ReplyTarget | null;
     activityStrip?: Snippet;
@@ -68,6 +69,7 @@
     transcribeEnabled = false,
     locationPrecision = 'coarse',
     hasActiveRun = false,
+    canSteerActiveRun = false,
     cancellingRun = false,
     replyTarget = $bindable<ReplyTarget | null>(null),
     activityStrip,
@@ -98,6 +100,7 @@
   const hasDraftContent = $derived(rawText.trim().length > 0 || pendingFiles.length > 0);
   const showCancelPrimary = $derived(Boolean(hasActiveRun && onCancelRun && !hasDraftContent));
   const showCompactCancel = $derived(Boolean(hasActiveRun && onCancelRun && hasDraftContent));
+  const showSteerActions = $derived(Boolean(canSteerActiveRun && hasDraftContent && !showCancelPrimary));
 
   let locState = $state<ChatLocationState | null>(null);
 
@@ -212,9 +215,10 @@
     }
   }
 
-  async function submitSend() {
+  async function submitSend(deliveryMode?: 'steer' | 'queue') {
     if (!isEventsFeed) {
-      await onSend?.(getDraftState());
+      const mode = deliveryMode ?? (canSteerActiveRun ? 'steer' : 'queue');
+      await onSend?.({ ...getDraftState(), deliveryMode: mode });
     }
   }
 
@@ -420,7 +424,7 @@
         rows={1}
         disabled={isEventsFeed}
         title={isEventsFeed ? '#events is a live zero-token Fleet event feed (read-only)' : COMPOSER_TOOLTIP}
-        placeholder={isEventsFeed ? '#events is read-only' : 'Message assistant…'}
+        placeholder={isEventsFeed ? '#events is read-only' : canSteerActiveRun ? 'Steer active run…' : 'Message assistant…'}
         oninput={handleInput}
         onclick={() => acRef?.updateFromCaret()}
         onfocus={() => onFocusInput?.()}
@@ -452,6 +456,28 @@
         >
           <SvgIcon paths={['M6 6h12v12H6z']} className="w-[15px] h-[15px] flex-none" />
           <span class="max-[480px]:hidden">{cancellingRun ? 'Stopping…' : 'Stop'}</span>
+        </button>
+      {:else if showSteerActions}
+        <button
+          type="button"
+          class={`${CIRCLE_BTN_CLS} btn-ghost px-[11px] font-medium text-text-soft`}
+          disabled={isEventsFeed}
+          title="Queue message after active run"
+          aria-label="Queue message"
+          onclick={() => void submitSend('queue')}
+        >
+          Queue
+        </button>
+        <button
+          type="button"
+          class={`${PILL_ACTION_CLS} btn-primary`}
+          disabled={isEventsFeed}
+          title="Steer active run at next step"
+          aria-label="Steer active run"
+          onclick={() => void submitSend('steer')}
+        >
+          <SvgIcon paths={['M12 19V5', 'M5 12l7-7 7 7']} className="w-[15px] h-[15px] flex-none" />
+          <span class="max-[480px]:hidden">Steer</span>
         </button>
       {:else}
         <button

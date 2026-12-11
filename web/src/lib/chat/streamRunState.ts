@@ -536,3 +536,27 @@ export function readDataIDString(data: JsonObject | undefined) {
 
   return '';
 }
+
+export function applySteerToEntry(entry: StreamEntry, data: JsonObject | undefined, seq: number) {
+  entry.lastSeq = Math.max(entry.lastSeq, seq);
+  const preview = getStringProp(data, 'preview').trim();
+  const note = preview ? `Steered: ${preview}` : 'Steered mid-turn';
+
+  if (entry.notes[entry.notes.length - 1] !== note) {
+    entry.notes.push(note);
+  }
+
+  entry.run = { ...entry.run, phase: 'thinking' };
+}
+
+export function applyRoundToEntry(entry: StreamEntry, data: JsonObject | undefined, seq: number) {
+  entry.lastSeq = Math.max(entry.lastSeq, seq);
+  const note = (getStringProp(data, 'note') || entry.text || '').trim();
+
+  if (note && entry.notes[entry.notes.length - 1] !== note) {
+    entry.notes.push(note);
+  }
+
+  entry.text = '';
+  entry.run.has_text = false;
+}

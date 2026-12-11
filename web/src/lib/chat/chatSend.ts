@@ -47,6 +47,28 @@ export interface ChatSendHooks {
   getEmbedContext?: () => EmbedContextPayload | null;
 }
 
+function applyDraftPayloadOptions(
+  payload: JsonObject,
+  composerDraft: ComposerDraftState | null,
+  widgetActionPayload: JsonObject | null
+) {
+  if (widgetActionPayload) {
+    payload.widget_action = widgetActionPayload;
+  }
+
+  if (!composerDraft) {
+    return;
+  }
+
+  if (composerDraft.sandboxMode !== 'auto') {
+    payload.sandbox_mode = composerDraft.sandboxMode;
+  }
+
+  if (composerDraft.deliveryMode === 'steer') {
+    payload.delivery_mode = 'steer';
+  }
+}
+
 export function maxLoadedServerID(
   lastLoadedMsgs: readonly ChatMessage[],
   recentUpserts: ReadonlyMap<number, { msg: ChatMessage; seq: number }>
@@ -307,8 +329,9 @@ export function createChatSendController(
     isComposer: boolean,
     widgetAction?: WidgetActionSelection
   ) => {
-    const prevFiles = isComposer && draft ? draft.pendingFiles : [];
-    const prevReply = isComposer && draft ? draft.replyTarget : null;
+    const composerDraft = isComposer ? draft : null;
+    const prevFiles = composerDraft ? composerDraft.pendingFiles : [];
+    const prevReply = composerDraft ? composerDraft.replyTarget : null;
     const fileIDs = prevFiles.map((f) => f.id);
     const targetTopicID = s.focusedTopicID || prevReply?.topicId || '';
     const targetReplyToID = prevReply?.msgId || widgetAction?.message_id || 0;
@@ -345,15 +368,7 @@ export function createChatSendController(
       reply_to_id: targetReplyToID,
     };
 
-    const widgetActionPayload = buildWidgetActionPayload(widgetAction);
-
-    if (widgetActionPayload) {
-      payload.widget_action = widgetActionPayload;
-    }
-
-    if (isComposer && draft && draft.sandboxMode !== 'auto') {
-      payload.sandbox_mode = draft.sandboxMode;
-    }
+    applyDraftPayloadOptions(payload, composerDraft, buildWidgetActionPayload(widgetAction));
 
     return { optMsg, payload };
   };
