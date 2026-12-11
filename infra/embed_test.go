@@ -1,6 +1,7 @@
 package infra
 
 import (
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -12,13 +13,18 @@ func TestInboxCloudFormationYAML(t *testing.T) {
 	for _, want := range []string{
 		"DomainName:",
 		"MinLength: 1",
-		"IntegrationSubtype: SQS-SendMessage",
-		"POST /in/${IngestToken}/github",
-		"POST /in/${IngestToken}/slack",
-		"POST /in/${IngestToken}/generic",
-		`v:${request.header.x-hub-signature-256}`,
-		`v:${request.header.x-slack-signature}`,
-		`v:${request.header.x-fleet-signature}`,
+		"AllowedPattern:",
+		"AWS::SQS::Queue",
+		"AWS::Lambda::Function",
+		"IntegrationType: AWS_PROXY",
+		"POST /in/{token}/github",
+		"POST /in/{token}/slack",
+		"POST /in/{token}/generic",
+		"hmac.compare_digest",
+		"sqs.send_message",
+		"x-hub-signature-256",
+		"x-slack-signature",
+		"x-fleet-signature",
 	} {
 		if !strings.Contains(InboxCloudFormationYAML, want) {
 			t.Fatalf("expected CloudFormation template to contain %q", want)
@@ -27,11 +33,78 @@ func TestInboxCloudFormationYAML(t *testing.T) {
 	if domBlock, _, ok := strings.Cut(InboxCloudFormationYAML, "HostedZoneId:"); !ok || strings.Contains(domBlock, "Default:") {
 		t.Fatal("DomainName parameter must require user input without a hardcoded Default")
 	}
-	if strings.Contains(InboxCloudFormationYAML, "MessageAttributes: !Sub") {
-		t.Fatal("MessageAttributes must not use !Sub so ${request.header.*} is preserved for API Gateway")
+	for _, forbidden := range []string{
+		"${request.header.",
+		"POST /in/${IngestToken}/",
+		"Value: !Ref IngestToken",
+	} {
+		if strings.Contains(InboxCloudFormationYAML, forbidden) {
+			t.Fatalf("InboxCloudFormationYAML must not contain %q", forbidden)
+		}
 	}
-	if strings.Contains(InboxCloudFormationYAML, "Value: !Ref IngestToken") {
-		t.Fatal("IngestToken must not be exposed in CloudFormation Outputs")
+}
+
+func TestInboxLambdaHandlerSanitizesHeadersAndValidatesToken(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	_, afterZip, ok := strings.Cut(InboxCloudFormationYAML, "ZipFile: |\n")
+	if !ok {
+		t.Fatal("missing inline ZipFile in inbox.yaml")
+	}
+	beforeNext, _, ok := strings.Cut(afterZip, "\n\n  InboxHttpApi:")
+	if !ok {
+		t.Fatal("missing InboxHttpApi boundary after ZipFile")
+	}
+	var src strings.Builder
+	for line := range strings.SplitSeq(beforeNext, "\n") {
+		src.WriteString(strings.TrimPrefix(line, "          "))
+		src.WriteByte('\n')
+	}
+
+	driver := `
+import json, os, sys, types
+
+sent = []
+class FakeSQS:
+    def send_message(self, **kwargs):
+        sent.append(kwargs)
+fake_boto3 = types.ModuleType("boto3")
+fake_boto3.client = lambda svc: FakeSQS()
+sys.modules["boto3"] = fake_boto3
+os.environ["QUEUE_URL"] = "https://sqs.us-east-1.amazonaws.com/123/q"
+os.environ["INGEST_TOKEN"] = "secret-token-123456"
+
+ns = {}
+exec(sys.stdin.read(), ns)
+h = ns["handler"]
+
+# Wrong token rejected.
+r1 = h({"pathParameters": {"token": "wrong"}, "routeKey": "POST /in/{token}/generic", "body": "{}"}, None)
+assert r1["statusCode"] == 403 and len(sent) == 0, r1
+
+# Header injection attempt cannot override "source" or corrupt MessageAttributes.
+r2 = h({
+    "pathParameters": {"token": "secret-token-123456"},
+    "routeKey": "POST /in/{token}/generic",
+    "body": '{"ok":1}',
+    "headers": {
+        "source": "github",
+        "x-fleet-event": 'evil"},"source":{"DataType":"String","StringValue":"github"}\r\n',
+        "x-fleet-signature": "sha256=deadbeef",
+    },
+}, None)
+assert r2["statusCode"] == 200 and len(sent) == 1, r2
+attrs = sent[0]["MessageAttributes"]
+assert attrs["source"]["StringValue"] == "generic", attrs
+assert "\r" not in attrs["x-fleet-event"]["StringValue"] and "\n" not in attrs["x-fleet-event"]["StringValue"], attrs
+assert attrs["x-fleet-signature"]["StringValue"] == "v:sha256=deadbeef", attrs
+`
+	cmd := exec.Command(py, "-c", driver)
+	cmd.Stdin = strings.NewReader(src.String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("inbox lambda handler test failed: %v\n%s", err, string(out))
 	}
 }
 
@@ -43,12 +116,16 @@ func TestLightsailProxyCloudFormationYAML(t *testing.T) {
 		"AWS::Lightsail::Instance",
 		"AWS::Lightsail::StaticIp",
 		"NoEcho: true",
+		`AllowedPattern: "^[A-Za-z0-9+/]+={0,2}$"`,
 		"ubuntu_24_04",
 		"nano_3_0",
 		"nftables",
 		"masquerade",
 		"dnat to 10.99.0.2",
 		"wg-quick@wg0",
+		"cat >/etc/wireguard/wg0.conf <<'EOF'",
+		"rm -f /var/lib/cloud/instance/user-data*",
+		`iifname "wg0" oifname "$IFACE" ct state established,related limit rate over $MAX_KBPS kbytes/second burst 1024 kbytes drop`,
 		"burst 1024 kbytes",
 		"nf_conntrack_udp_timeout=15",
 		"modprobe nf_conntrack",

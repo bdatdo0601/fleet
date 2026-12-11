@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -168,5 +169,118 @@ func TestBuildRedeployOpts(t *testing.T) {
 	var helpOut, helpErr bytes.Buffer
 	if rc := Run([]string{"proxy", "--help"}, &IO{Stdout: &helpOut, Stderr: &helpErr}); rc != 0 || !strings.Contains(helpOut.String(), "redeploy") {
 		t.Fatalf("expected proxy --help to document redeploy, rc=%d out=%q err=%q", rc, helpOut.String(), helpErr.String())
+	}
+}
+
+func TestProxyDestroyFailsClosedWhenNonInteractive(t *testing.T) {
+	t.Setenv("FLEET_STATE_DIR", t.TempDir())
+	binDir := t.TempDir()
+	invokedMarker := filepath.Join(binDir, "aws-called")
+	awsShim := filepath.Join(binDir, "aws")
+	if err := os.WriteFile(awsShim, []byte("#!/bin/sh\ntouch "+invokedMarker+"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+
+	var out, errBuf bytes.Buffer
+	rc := Run([]string{"proxy", "destroy", "--region", "us-east-1"}, &IO{
+		Stdin:  strings.NewReader("y\n"),
+		Stdout: &out,
+		Stderr: &errBuf,
+	})
+	if rc == 0 || !strings.Contains(errBuf.String(), "--yes") {
+		t.Fatalf("expected non-interactive proxy destroy without --yes to fail closed, got rc=%d err=%q", rc, errBuf.String())
+	}
+	if _, err := os.Stat(invokedMarker); !os.IsNotExist(err) {
+		t.Fatalf("aws must not be invoked when proxy destroy fails closed")
+	}
+}
+
+func TestRunLightsailStackDeployPassesSecretViaTempFile(t *testing.T) {
+	binDir := t.TempDir()
+	captureArgv := filepath.Join(binDir, "argv.txt")
+	captureParams := filepath.Join(binDir, "params.json")
+	captureMode := filepath.Join(binDir, "mode.txt")
+	awsShim := filepath.Join(binDir, "aws")
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = "cloudformation" ] && [ "$2" = "deploy" ]; then
+  printf '%s\n' "$@" > "` + captureArgv + `"
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--parameter-overrides" ]; then
+      p="${a#file://}"
+      stat -f '%Lp' "$p" > "` + captureMode + `" 2>/dev/null || stat -c '%a' "$p" > "` + captureMode + `"
+      cp "$p" "` + captureParams + `"
+    fi
+    prev="$a"
+  done
+  exit 0
+fi
+if [ "$1" = "cloudformation" ] && [ "$2" = "describe-stacks" ]; then
+  printf '[{"OutputKey":"StaticIp","OutputValue":"203.0.113.10"}]\n'
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(awsShim, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+
+	srvPriv, _, err := proxy.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cliPub, err := proxy.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	outputs, err := runLightsailStackDeploy(lightsailDeployOpts{
+		Host:       "lighthouse.example.com",
+		Port:       443,
+		Region:     "us-east-1",
+		StackName:  "fleet-udp-proxy",
+		BundleID:   proxy.DefaultBundleID,
+		WGPort:     proxy.DefaultWireGuardPort,
+		PerIPRate:  proxy.DefaultPerIPRateLimit,
+		GlobalRate: proxy.DefaultGlobalRateLimit,
+		MaxMbit:    proxy.DefaultMaxMbitPerSec,
+	}, srvPriv, cliPub, &IO{Stdout: &out, Stderr: &errBuf})
+	if err != nil || outputs["StaticIp"] != "203.0.113.10" {
+		t.Fatalf("runLightsailStackDeploy failed: outputs=%+v err=%v", outputs, err)
+	}
+	argvBytes, err := os.ReadFile(captureArgv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(argvBytes), srvPriv) {
+		t.Fatalf("ServerPrivateKey leaked into aws argv: %s", string(argvBytes))
+	}
+	modeBytes, err := os.ReadFile(captureMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(modeBytes)) != "600" {
+		t.Fatalf("expected 0600 params temp file, got mode %q", strings.TrimSpace(string(modeBytes)))
+	}
+	paramsBytes, err := os.ReadFile(captureParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var params []cfnParam
+	if err := json.Unmarshal(paramsBytes, &params); err != nil {
+		t.Fatalf("decode params json: %v", err)
+	}
+	foundPriv := false
+	for _, p := range params {
+		if p.ParameterKey == "ServerPrivateKey" && p.ParameterValue == srvPriv {
+			foundPriv = true
+		}
+	}
+	if !foundPriv {
+		t.Fatalf("ServerPrivateKey missing from temp params file: %+v", params)
 	}
 }

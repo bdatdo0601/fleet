@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/styleguide"
 )
 
@@ -182,5 +185,42 @@ func TestCLIStyleFlowAndConflictResolution(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(claudePath); strings.Contains(string(b), styleguide.MarkerStart) || !strings.Contains(string(b), "## Workflow") {
 		t.Fatalf("expected claude managed block removed while keeping Workflow: %q", string(b))
+	}
+}
+
+func TestShortSHA256AndStyleSetShortHash(t *testing.T) {
+	if got := shortSHA256(""); got != "" {
+		t.Fatalf("shortSHA256 empty = %q, want empty", got)
+	}
+	if got := shortSHA256("abc"); got != "abc" {
+		t.Fatalf("shortSHA256 short = %q, want abc", got)
+	}
+	if got := shortSHA256("0123456789abcdef"); got != "0123456789ab" {
+		t.Fatalf("shortSHA256 long = %q, want 0123456789ab", got)
+	}
+
+	etcDir := t.TempDir()
+	t.Setenv("FLEET_NEBULA_ETC", etcDir)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/style-guide" && r.Method == http.MethodPut {
+			_ = json.NewEncoder(w).Encode(styleGuideResponse{
+				Path:    "/style-guide",
+				Content: "# Custom\n",
+				SHA256:  "abc",
+				Bytes:   9,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	nodeBytes, _ := json.Marshal(client.NodeConfig{Name: "mac", API: srv.URL})
+	if err := os.WriteFile(filepath.Join(etcDir, "fleet.json"), nodeBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rc, out, errOut := runCLIWithIO(strings.NewReader("# Custom\n"), "style", "set", "--stdin")
+	if rc != 0 || !strings.Contains(out, "sha256:abc)") {
+		t.Fatalf("style set with short sha256 failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
 }

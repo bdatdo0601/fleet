@@ -210,6 +210,13 @@ func cmdStyleShow(args []string, cio *IO) error {
 	return nil
 }
 
+func shortSHA256(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
 func cmdStyleSet(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("style set", flag.ContinueOnError)
 	filePath := fs.String("file", "", "read style guide content from local file")
@@ -259,7 +266,7 @@ func cmdStyleSet(args []string, cio *IO) error {
 	if *jsonOut {
 		return writeJSONOut(cio.Stdout, resp)
 	}
-	cio.printf("updated %s (%d bytes, sha256:%s)\n", resp.Path, resp.Bytes, resp.SHA256[:12])
+	cio.printf("updated %s (%d bytes, sha256:%s)\n", resp.Path, resp.Bytes, shortSHA256(resp.SHA256))
 	return nil
 }
 
@@ -283,7 +290,7 @@ func cmdStyleEdit(args []string, cio *IO) error {
 	if err != nil {
 		return err
 	}
-	cio.printf("updated %s (%d bytes, sha256:%s)\n", resp.Path, resp.Bytes, resp.SHA256[:12])
+	cio.printf("updated %s (%d bytes, sha256:%s)\n", resp.Path, resp.Bytes, shortSHA256(resp.SHA256))
 	return nil
 }
 

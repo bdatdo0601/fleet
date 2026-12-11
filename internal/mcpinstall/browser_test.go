@@ -98,7 +98,7 @@ func TestConfigureSharedBrowserIdempotentAndPreservesConfigs(t *testing.T) {
 	if pwMCP, _ := clMCP["playwright"].(map[string]any); pwMCP == nil || pwMCP["url"] != "http://127.0.0.1:8932/mcp" {
 		t.Fatalf("unexpected claude playwright config: %+v", clMCP["playwright"])
 	}
-	if cdMCP, _ := clMCP["chrome_devtools"].(map[string]any); cdMCP == nil || !strings.Contains(strings.Join(toStringSlice(cdMCP["args"]), " "), "--browserUrl http://127.0.0.1:9222") {
+	if cdMCP, _ := clMCP["chrome_devtools"].(map[string]any); cdMCP == nil || !strings.Contains(strings.Join(toStringSlice(cdMCP["args"]), " "), chromeDevToolsMCPPackage+" --browserUrl http://127.0.0.1:9222") {
 		t.Fatalf("unexpected claude chrome_devtools config: %+v", clMCP["chrome_devtools"])
 	}
 
@@ -111,6 +111,9 @@ func TestConfigureSharedBrowserIdempotentAndPreservesConfigs(t *testing.T) {
 	if agyMCP["chrome_devtools"] == nil || agyMCP["playwright"] == nil {
 		t.Fatalf("missing browser servers in antigravity mcp_config.json: %+v", agyMCP)
 	}
+	if agyCD, _ := agyMCP["chrome_devtools"].(map[string]any); !strings.Contains(strings.Join(toStringSlice(agyCD["args"]), " "), chromeDevToolsMCPPackage) {
+		t.Fatalf("expected pinned %s in antigravity config: %+v", chromeDevToolsMCPPackage, agyCD)
+	}
 
 	// Verify Codex config preserves comments and trust hash.
 	codexRaw, _ := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
@@ -119,13 +122,16 @@ func TestConfigureSharedBrowserIdempotentAndPreservesConfigs(t *testing.T) {
 		"# preserve me",
 		`trusted_hash = "sha256:abc"`,
 		`[mcp_servers.chrome_devtools]`,
-		`args = ["-y", "chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:9222"]`,
+		`args = ["-y", "` + chromeDevToolsMCPPackage + `", "--browserUrl", "http://127.0.0.1:9222"]`,
 		`[mcp_servers.playwright]`,
 		`url = "http://127.0.0.1:8932/mcp"`,
 	} {
 		if !strings.Contains(codexTxt, want) {
 			t.Fatalf("missing %q in codex config.toml:\n%s", want, codexTxt)
 		}
+	}
+	if strings.Contains(codexTxt, "chrome-devtools-mcp@latest") {
+		t.Fatalf("codex config.toml must not use @latest:\n%s", codexTxt)
 	}
 }
 

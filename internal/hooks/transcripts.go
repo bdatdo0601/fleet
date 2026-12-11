@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	MaxTranscriptBytes    = transcript.MaxTailScanBytes
-	maxTailItemRunes      = transcript.MaxTailItemRunes
-	maxLastAssistantRunes = transcript.MaxLastAssistantRunes
-	maxTitleScanBytes     = 8 << 20
-	maxTitleCacheEntries  = 256
+	MaxTranscriptBytes         = transcript.MaxTailScanBytes
+	maxTailItemRunes           = transcript.MaxTailItemRunes
+	maxLastAssistantRunes      = transcript.MaxLastAssistantRunes
+	maxTitleScanBytes          = 8 << 20
+	maxTitleCacheEntries       = 256
+	maxAntigravityAncestorWalk = 8
 )
 
 type claudeTitleCacheEntry struct {
@@ -190,6 +191,50 @@ func readCodexTitle(fullRawID, codexHome string) (string, bool) {
 	return titles[fullRawID], false
 }
 
+func isRestrictedWalkRoot(dir string) bool {
+	switch filepath.Clean(dir) {
+	case "/", ".", "/tmp", "/private/tmp", "/var", "/private/var", "/var/tmp", "/private/var/tmp", "/Users", "/home":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRepoRoot(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+func collectAntigravityDBFromAncestors(transcriptPath, geminiHome string, addCand func(string)) {
+	if transcriptPath == "" {
+		return
+	}
+	homeDir, _ := os.UserHomeDir()
+	cleanHome := ""
+	if homeDir != "" {
+		cleanHome = filepath.Clean(homeDir)
+	}
+	cleanGemini := ""
+	if geminiHome != "" {
+		cleanGemini = filepath.Clean(geminiHome)
+	}
+	cur := filepath.Clean(filepath.Dir(transcriptPath))
+	for range maxAntigravityAncestorWalk {
+		if isRestrictedWalkRoot(cur) {
+			break
+		}
+		addCand(filepath.Join(cur, "conversation_summaries.db"))
+		if (cleanHome != "" && cur == cleanHome) || (cleanGemini != "" && cur == cleanGemini) || isRepoRoot(cur) {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+}
+
 func readAntigravityTitle(fullRawID, transcriptPath, geminiHome string) (string, bool) {
 	if fullRawID == "" || strings.HasPrefix(fullRawID, "pid-") {
 		return "", false
@@ -202,14 +247,7 @@ func readAntigravityTitle(fullRawID, transcriptPath, geminiHome string) (string,
 			candidates = append(candidates, p)
 		}
 	}
-	if transcriptPath != "" {
-		for cur := filepath.Dir(transcriptPath); ; cur = filepath.Dir(cur) {
-			addCand(filepath.Join(cur, "conversation_summaries.db"))
-			if filepath.Dir(cur) == cur {
-				break
-			}
-		}
-	}
+	collectAntigravityDBFromAncestors(transcriptPath, geminiHome, addCand)
 	if geminiHome == "" {
 		h, _ := os.UserHomeDir()
 		geminiHome = filepath.Join(h, ".gemini")

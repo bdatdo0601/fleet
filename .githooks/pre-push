@@ -42,7 +42,7 @@ cd "$REPO_ROOT"
 
 HEAD_SHA=$(git rev-parse HEAD 2>/dev/null || true)
 IS_CLEAN=0
-if git diff --quiet && git diff --cached --quiet; then
+if [ -z "$(git status --porcelain)" ]; then
 	IS_CLEAN=1
 fi
 
@@ -51,12 +51,12 @@ has_tla_changes() {
 	_remote="$2"
 	if [ "$_remote" = "$ZERO_SHA" ]; then
 		if git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
-			[ -n "$(git diff --name-only "origin/main...$_local" -- specs/tla)" ]
+			[ -n "$(git diff --name-only "origin/main...$_local" -- specs/tla internal/node internal/agents internal/memory internal/assistant/durable.go)" ]
 			return $?
 		fi
 		return 1
 	fi
-	[ -n "$(git diff --name-only "$_remote..$_local" -- specs/tla)" ]
+	[ -n "$(git diff --name-only "$_remote..$_local" -- specs/tla internal/node internal/agents internal/memory internal/assistant/durable.go)" ]
 }
 
 : >"$TMPDIR_HOOK/checked_shas"

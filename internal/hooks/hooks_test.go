@@ -480,3 +480,58 @@ func TestRunHookRendersPeerRosterAndInbox(t *testing.T) {
 		t.Fatalf("expected [Fleet Peer Updates] in antigravity PreInvocation output, got %s", agyOut.String())
 	}
 }
+
+func writeTestAgySummaryDB(t *testing.T, dbPath, convID, title string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL);`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO conversation_summaries(conversation_id, title) VALUES (?, ?)`, convID, title); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadAntigravityTitleBoundsAncestorWalk(t *testing.T) {
+	root := t.TempDir()
+	homeDir := filepath.Join(root, "home")
+	repoDir := filepath.Join(homeDir, "work", "myrepo")
+	transcriptFile := filepath.Join(repoDir, "sub", "deep", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcriptFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+
+	// 1. DB above $HOME must never be read.
+	writeTestAgySummaryDB(t, filepath.Join(root, "conversation_summaries.db"), "conv-1", "Leaked Above Home")
+	if title, _ := ReadSessionTitle("antigravity", "conv-1", transcriptFile, "", filepath.Join(homeDir, ".gemini")); title != "" {
+		t.Fatalf("expected walk to stop at $HOME, got title=%q", title)
+	}
+
+	// 2. .git repo root stops ancestor walk so DB above repo root (inside $HOME) is not read.
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestAgySummaryDB(t, filepath.Join(homeDir, "work", "conversation_summaries.db"), "conv-1", "Leaked Above Repo")
+	if title, _ := ReadSessionTitle("antigravity", "conv-1", transcriptFile, "", filepath.Join(homeDir, ".gemini")); title != "" {
+		t.Fatalf("expected walk to stop at repo root, got title=%q", title)
+	}
+
+	// 3. DB inside repo root (or under geminiHome) IS found.
+	writeTestAgySummaryDB(t, filepath.Join(repoDir, "conversation_summaries.db"), "conv-1", "Valid Repo Title")
+	if title, _ := ReadSessionTitle("antigravity", "conv-1", transcriptFile, "", filepath.Join(homeDir, ".gemini")); title != "Valid Repo Title" {
+		t.Fatalf("expected Valid Repo Title, got %q", title)
+	}
+
+	// 4. Restricted walk root /tmp is never searched even without .git or $HOME.
+	if isRestrictedWalkRoot("/") != true || isRestrictedWalkRoot("/tmp") != true {
+		t.Fatal("expected / and /tmp to be restricted walk roots")
+	}
+}

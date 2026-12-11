@@ -145,7 +145,7 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 		t.Fatalf("expected crossSessionInbound=accept default, got %v", clSet["crossSessionInbound"])
 	}
 	clSL, _ := clSet["statusLine"].(map[string]any)
-	if cmd, _ := clSL["command"].(string); !strings.Contains(cmd, "/opt/homebrew/bin/fleet statusline claude --wrap ") || !strings.Contains(cmd, "gsd-statusline.js") {
+	if cmd, _ := clSL["command"].(string); !strings.Contains(cmd, shellQuote("/opt/homebrew/bin/fleet")+" statusline claude --wrap ") || !strings.Contains(cmd, "gsd-statusline.js") {
 		t.Fatalf("expected wrapped statusLine command, got %+v", clSL)
 	}
 
@@ -243,5 +243,96 @@ func TestCodexHooksEnabledAndConfigReadError(t *testing.T) {
 	}
 	if _, err := Install(InstallOpts{Home: home, BinPath: "/opt/homebrew/bin/fleet"}); err == nil {
 		t.Fatal("expected Install to fail when config.toml is unreadable/directory")
+	}
+}
+
+func TestCodexTOMLArrayTablesAndInlineComments(t *testing.T) {
+	raw := strings.Join([]string{
+		`[features] # inline comment`,
+		`js_repl = false`,
+		``,
+		`[projects."/Users/x/my#repo"] # path with hash`,
+		`trust_level = "trusted"`,
+		``,
+		`[mcp_servers.fleet] # managed`,
+		`command = "/old/fleet"`,
+		`args = ["mcp", "serve"]`,
+		``,
+		`[[mcp_servers.extra]] # array of tables after fleet`,
+		`name = "keep-me"`,
+		``,
+		`[other] # trailing comment on table`,
+		`keep = true`,
+	}, "\n") + "\n"
+
+	updated := updateCodexTOML(raw, "/opt/homebrew/bin/fleet", false)
+	if strings.Count(updated, "[features]") != 1 {
+		t.Fatalf("expected exactly one [features] section, got:\n%s", updated)
+	}
+	if strings.Count(updated, "[mcp_servers.fleet]") != 1 {
+		t.Fatalf("expected exactly one [mcp_servers.fleet] section, got:\n%s", updated)
+	}
+	for _, want := range []string{
+		`hooks = true`,
+		`js_repl = false`,
+		`[projects."/Users/x/my#repo"]`,
+		`[[mcp_servers.extra]]`,
+		`name = "keep-me"`,
+		`[other] # trailing comment on table`,
+		`keep = true`,
+	} {
+		if !strings.Contains(updated, want) {
+			t.Fatalf("missing %q after updateCodexTOML:\n%s", want, updated)
+		}
+	}
+	if !codexHooksEnabled(updated) || !hasCodexFleetMCP(updated) {
+		t.Fatalf("expected codexHooksEnabled and hasCodexFleetMCP true:\n%s", updated)
+	}
+
+	removed := updateCodexTOML(updated, "", true)
+	if strings.Contains(removed, "[mcp_servers.fleet]") {
+		t.Fatalf("expected [mcp_servers.fleet] stripped:\n%s", removed)
+	}
+	if !strings.Contains(removed, `[[mcp_servers.extra]]`) || !strings.Contains(removed, `name = "keep-me"`) || !strings.Contains(removed, `keep = true`) {
+		t.Fatalf("stripTOMLSection corrupted sections following [mcp_servers.fleet]:\n%s", removed)
+	}
+}
+
+func TestInstallQuotesBinPathWithSpacesAndApostrophes(t *testing.T) {
+	home := t.TempDir()
+	binPath := "/Users/Test User/o'hare/fleet"
+	quoted := shellQuote(binPath)
+
+	if _, err := Install(InstallOpts{Home: home, BinPath: binPath, ForceAll: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Claude hooks + statusLine quote cmdBin.
+	clSet, _ := loadJSON(filepath.Join(home, ".claude", "settings.json"))
+	clHooks := subMap(clSet, "hooks", false)
+	clSS := clHooks["SessionStart"].([]any)
+	clCmd := clSS[0].(map[string]any)["hooks"].([]any)[0].(map[string]any)["command"].(string)
+	if clCmd != quoted+" agent-hook --harness claude" {
+		t.Fatalf("expected quoted claude hook command %q, got %q", quoted+" agent-hook --harness claude", clCmd)
+	}
+	clSL := subMap(clSet, "statusLine", false)
+	if clSL["command"] != quoted+statusLineMarker {
+		t.Fatalf("expected quoted statusLine command %q, got %v", quoted+statusLineMarker, clSL["command"])
+	}
+
+	// Codex hooks quote cmdBin.
+	cxHooksFile, _ := loadJSON(filepath.Join(home, ".codex", "hooks.json"))
+	cxSS := subMap(cxHooksFile, "hooks", false)["SessionStart"].([]any)
+	cxCmd := cxSS[0].(map[string]any)["hooks"].([]any)[0].(map[string]any)["command"].(string)
+	if cxCmd != quoted+" agent-hook --harness codex" {
+		t.Fatalf("expected quoted codex hook command %q, got %q", quoted+" agent-hook --harness codex", cxCmd)
+	}
+
+	// Antigravity hooks quote cmdBin.
+	agyHooks, _ := loadJSON(filepath.Join(home, ".gemini", "config", "hooks.json"))
+	agySS := subMap(agyHooks, "fleet", false)["SessionStart"].([]any)
+	agyCmd := agySS[0].(map[string]any)["command"].(string)
+	if agyCmd != quoted+" agent-hook --harness antigravity" {
+		t.Fatalf("expected quoted antigravity hook command %q, got %q", quoted+" agent-hook --harness antigravity", agyCmd)
 	}
 }
