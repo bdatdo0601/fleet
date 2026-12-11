@@ -54,6 +54,28 @@ export interface PluginNamedMCPConfig extends PluginMCPConfig {
   name: string;
 }
 
+export interface PluginPushSourceConfig {
+  name: string;
+  kind?: string;
+  enabled?: boolean;
+  webhook_secret_op_ref?: string;
+  allow_unsigned?: boolean;
+  forward_url?: string;
+  forward_only?: boolean;
+  default_channel?: string;
+}
+
+export interface PluginPullSourceConfig {
+  name: string;
+  kind: string;
+  enabled?: boolean;
+  interval_minutes?: number;
+  url?: string;
+  token_op_ref?: string;
+  default_channel?: string;
+  prompt?: string;
+}
+
 export interface PluginStreamSourceConfig {
   name: string;
   url: string;
@@ -65,6 +87,8 @@ export interface PluginEventsConfig {
   emits_prefix?: string;
   subscribes?: string[];
   webhook?: string;
+  push_sources?: PluginPushSourceConfig[];
+  pull_sources?: PluginPullSourceConfig[];
   stream_sources?: PluginStreamSourceConfig[];
 }
 

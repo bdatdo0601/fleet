@@ -5,15 +5,17 @@
   import Badge from "../Badge.svelte";
   import Card from "../ui/Card.svelte";
   import KeyValueList, { type KeyValueItem } from "../ui/KeyValueList.svelte";
+  import PluginIntegrationsCard from "./PluginIntegrationsCard.svelte";
 
   interface Props {
     plugin: InstalledPlugin;
     release: PluginReleaseState | null;
     doctor: PluginDoctorEntry | null;
     edgeUrl: string | null;
+    onNavigate?: (hash: string) => void;
   }
 
-  let { plugin, release, doctor, edgeUrl }: Props = $props();
+  let { plugin, release, doctor, edgeUrl, onNavigate }: Props = $props();
 
   const manifest = $derived(plugin.manifest);
   const service = $derived(manifest.service);
@@ -73,46 +75,16 @@
     },
   ]);
 
-  const integrationItems = $derived<KeyValueItem[]>([
+  const platformItems = $derived<KeyValueItem[]>([
     {
       label: "Capabilities",
       value: manifest.capabilities?.length ? manifest.capabilities.join(", ") : "-",
       mono: true,
     },
-    { label: "MCP URL", value: manifest.mcp?.url || "-", mono: true },
-    { label: "MCP Transport", value: manifest.mcp?.transport || "-", mono: true },
-    { label: "MCP Exposure", value: manifest.mcp?.exposure || "-", mono: true },
-    { label: "MCP Load Mode", value: manifest.mcp?.load_mode || "-", mono: true },
-    { label: "MCP Approval Policy", value: manifest.mcp?.approval_policy || "-", mono: true },
-    {
-      label: "MCP Tags",
-      value: manifest.mcp?.tags?.length ? manifest.mcp.tags.join(", ") : "-",
-    },
-    ...(manifest.mcp_servers?.length
-      ? [
-          {
-            label: "Extra MCP Servers",
-            value: manifest.mcp_servers
-              .map(
-                (s) =>
-                  `${s.name} (${s.exposure || "personal_devices"}${s.load_mode ? `, ${s.load_mode}` : ""})`
-              )
-              .join(", "),
-            mono: true,
-          },
-        ]
-      : []),
     { label: "Events Prefix", value: manifest.events?.emits_prefix || "-", mono: true },
     {
       label: "Subscribes",
       value: manifest.events?.subscribes?.length ? manifest.events.subscribes.join(", ") : "-",
-      mono: true,
-    },
-    {
-      label: "Stream Sources",
-      value: manifest.events?.stream_sources?.length
-        ? manifest.events.stream_sources.map((s) => `${s.name} (${s.url})`).join(", ")
-        : "-",
       mono: true,
     },
     { label: "Webhook", value: manifest.events?.webhook || "-", mono: true },
@@ -121,11 +93,6 @@
       value: manifest.conversation
         ? `${manifest.conversation.provider}${manifest.conversation.read_tool ? ` (${manifest.conversation.read_tool})` : ""}`
         : "-",
-      mono: true,
-    },
-    {
-      label: "Skills",
-      value: manifest.skills?.length ? manifest.skills.join(", ") : "-",
       mono: true,
     },
     {
@@ -209,10 +176,12 @@
   </Card>
 
   <Card>
-    <h3 class="mt-0 mb-2.5 text-[14px] font-semibold text-text">Integrations</h3>
-    <KeyValueList items={integrationItems} />
+    <h3 class="mt-0 mb-2.5 text-[14px] font-semibold text-text">Platform &amp; Routing</h3>
+    <KeyValueList items={platformItems} />
   </Card>
 </div>
+
+<PluginIntegrationsCard {plugin} {edgeUrl} {onNavigate} />
 
 {#if manifest.secrets}
   <Card className="mt-3.5">

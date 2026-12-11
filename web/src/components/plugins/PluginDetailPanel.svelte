@@ -187,7 +187,7 @@
   />
 
   {#if safeTab === "overview"}
-    <PluginDetailOverview {plugin} {release} {doctor} {edgeUrl} />
+    <PluginDetailOverview {plugin} {release} {doctor} {edgeUrl} {onNavigate} />
   {:else if safeTab === "config"}
     <PluginConfigTab pluginName={plugin.manifest.name} />
   {:else if safeTab === "store"}

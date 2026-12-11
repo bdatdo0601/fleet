@@ -769,13 +769,17 @@ describe('PluginsView', () => {
     await screen.findByText(/Saved & reloaded big-boi/i);
   });
 
-  it('displays multi-MCP server policies and extra mcp_servers in overview', async () => {
+  it('displays cross-linked MCP, skill, and event integrations matrix and gracefully degrades on 503', async () => {
     const multiMcpPlugin: InstalledPlugin = {
       dir: '/var/lib/fleet/plugins/big-boi',
       manifest: {
         name: 'big-boi',
         version: '2.1.0',
         description: 'Personal second brain and domain hub',
+        edge: {
+          subdomain: 'bigboi',
+          exposure: 'mesh_only',
+        },
         mcp: {
           url: 'http://127.0.0.1:7810/mcp',
           transport: 'streamable-http',
@@ -792,6 +796,14 @@ describe('PluginsView', () => {
             approval_policy: 'writes_only',
           },
           {
+            name: 'big-boi-github',
+            url: 'http://127.0.0.1:7810/mcp/github',
+            exposure: 'tagged',
+            tags: ['personal'],
+            load_mode: 'on_demand',
+            approval_policy: 'all',
+          },
+          {
             name: 'big-boi-doordash',
             url: 'http://127.0.0.1:7810/mcp/doordash',
             exposure: 'tagged',
@@ -800,10 +812,130 @@ describe('PluginsView', () => {
             approval_policy: 'all',
           },
         ],
+        events: {
+          emits_prefix: 'bigboi.',
+          push_sources: [
+            {
+              name: 'github',
+              kind: 'plugin_webhook',
+              forward_only: true,
+              forward_url: 'http://127.0.0.1:7810/webhooks/github',
+              default_channel: 'general',
+              enabled: true,
+            },
+          ],
+          pull_sources: [
+            {
+              name: 'bluesky',
+              kind: 'plugin_pull',
+              interval_minutes: 5,
+              url: 'http://127.0.0.1:7810/internal/pull/bluesky',
+              default_channel: 'general',
+              enabled: true,
+            },
+          ],
+        },
       },
     };
 
     setupPluginFixtures([multiMcpPlugin], [{ name: 'big-boi', healthy: true }]);
+
+    let restartedServer = '';
+
+    testServer.use(
+      http.get('/v1/assistant/mcp', () =>
+        HttpResponse.json({
+          servers: [
+            {
+              name: 'big-boi',
+              transport: 'streamable-http',
+              enabled: true,
+              load_mode: 'default',
+            },
+            {
+              name: 'big-boi-gsuite',
+              transport: 'streamable-http',
+              enabled: true,
+              load_mode: 'on_demand',
+              oauth: { enabled: true },
+            },
+            {
+              name: 'big-boi-github',
+              transport: 'streamable-http',
+              enabled: true,
+              load_mode: 'on_demand',
+            },
+            {
+              name: 'big-boi-doordash',
+              transport: 'streamable-http',
+              enabled: true,
+              load_mode: 'on_demand',
+            },
+          ],
+          statuses: [
+            {
+              name: 'big-boi',
+              enabled: true,
+              connected: true,
+              tool_count: 5,
+            },
+            {
+              name: 'big-boi-gsuite',
+              enabled: true,
+              connected: false,
+            },
+            {
+              name: 'big-boi-github',
+              enabled: true,
+              connected: true,
+              tool_count: 4,
+            },
+            {
+              name: 'big-boi-doordash',
+              enabled: true,
+              connected: false,
+              error: 'upstream timeout',
+            },
+          ],
+        })
+      ),
+      http.get('/v1/assistant/skills', () =>
+        HttpResponse.json({
+          skills: [
+            {
+              name: 'big-boi',
+              plugin_name: 'big-boi',
+              mcp_servers: ['big-boi'],
+            },
+            {
+              name: 'big-boi-gsuite',
+              plugin_name: 'big-boi',
+              mcp_servers: ['big-boi-gsuite'],
+            },
+            {
+              name: 'big-boi-digest',
+              plugin_name: 'big-boi',
+              exposure: 'personal_devices',
+            },
+          ],
+        })
+      ),
+      http.get('/v1/assistant/skills/big-boi-gsuite', () =>
+        HttpResponse.json({
+          skill: {
+            name: 'big-boi-gsuite',
+            plugin_name: 'big-boi',
+            mcp_servers: ['big-boi-gsuite'],
+            content: '---\nname: big-boi-gsuite\n---\n# GSuite\n',
+          },
+        })
+      ),
+      http.post('/v1/assistant/mcp/:name/restart', ({ params }) => {
+        restartedServer = String(params.name);
+
+        return HttpResponse.json({ ok: true });
+      })
+    );
 
     window.location.hash = '#plugins';
     await appStore.refresh();
@@ -823,16 +955,52 @@ describe('PluginsView', () => {
       },
     });
 
+    render(ModalHost);
+    render(ToastContainer);
+
     await screen.findByText('big-boi');
-    expect(screen.getByText('mcp:3')).toBeTruthy();
+    expect(screen.getByText('mcp:4')).toBeTruthy();
 
     await fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
-    await screen.findByText('MCP Load Mode');
-    expect(screen.getByText('writes_only')).toBeTruthy();
-    expect(
-      screen.getByText(
-        'big-boi-gsuite (personal_devices, on_demand), big-boi-doordash (tagged, on_demand)'
+
+    await screen.findByText('MCP Servers & Bound Skills');
+    expect(screen.getByText('4 MCP')).toBeTruthy();
+    await screen.findByText('connected · 5 tool(s)');
+    expect(screen.getByText('on_demand · dormant')).toBeTruthy();
+    expect(screen.getByText('upstream timeout')).toBeTruthy();
+    expect(screen.getByText('oauth:disconnected')).toBeTruthy();
+    expect(screen.getByText('push:github')).toBeTruthy();
+    expect(screen.getByText('forward_only')).toBeTruthy();
+    expect(screen.getByText('every 5m')).toBeTruthy();
+
+    const gsuiteSkillBtn = await screen.findByRole('button', { name: 'big-boi-gsuite' });
+    await fireEvent.click(gsuiteSkillBtn);
+    await screen.findByText('Edit big-boi-gsuite');
+    await fireEvent.click(screen.getByRole('button', { name: 'Close modal' }));
+
+    const tableRows = screen.getAllByRole('row');
+    const primaryRow = tableRows.find((r) => within(r).queryByText('primary') !== null);
+
+    if (!primaryRow) {
+      throw new Error('expected primary MCP row');
+    }
+
+    await fireEvent.click(within(primaryRow).getByRole('button', { name: 'Restart' }));
+
+    await waitFor(() => {
+      expect(restartedServer).toBe('big-boi');
+    });
+    await screen.findByText(/Restarted MCP big-boi/i);
+
+    testServer.use(
+      http.get('/v1/assistant/mcp', () =>
+        HttpResponse.json({ error: 'assistant disabled' }, { status: 503 })
       )
-    ).toBeTruthy();
+    );
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Refresh Status' }));
+    await screen.findByText(/Live MCP status unavailable/i);
+    expect(screen.getAllByText('manifest only').length).toBe(4);
+    expect(screen.getByText('Event Sources')).toBeTruthy();
   });
 });
