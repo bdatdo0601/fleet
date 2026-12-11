@@ -40,23 +40,25 @@ const (
 
 const runsSchema = `
 CREATE TABLE IF NOT EXISTS assistant_runs (
-  id             TEXT PRIMARY KEY,
-  inbox_event_id INTEGER NOT NULL UNIQUE,
-  channel_id     TEXT NOT NULL,
-  topic_id       TEXT NOT NULL DEFAULT '',
-  context_epoch  INTEGER NOT NULL DEFAULT 1,
-  status         TEXT NOT NULL DEFAULT 'running',
-  model          TEXT NOT NULL DEFAULT '',
-  round          INTEGER NOT NULL DEFAULT 0,
-  restart_count  INTEGER NOT NULL DEFAULT 0,
-  usage_json     TEXT NOT NULL DEFAULT '{}',
-  notes_json     TEXT NOT NULL DEFAULT '[]',
-  reasoning      TEXT NOT NULL DEFAULT '',
-  widgets_json   TEXT NOT NULL DEFAULT '[]',
-  last_ui_text   TEXT NOT NULL DEFAULT '',
-  topic_resolved INTEGER NOT NULL DEFAULT 0,
-  created_at     TEXT NOT NULL,
-  updated_at     TEXT NOT NULL
+  id                 TEXT PRIMARY KEY,
+  inbox_event_id     INTEGER NOT NULL UNIQUE,
+  origin_source      TEXT NOT NULL DEFAULT '',
+  channel_id         TEXT NOT NULL,
+  topic_id           TEXT NOT NULL DEFAULT '',
+  context_epoch      INTEGER NOT NULL DEFAULT 1,
+  status             TEXT NOT NULL DEFAULT 'running',
+  model              TEXT NOT NULL DEFAULT '',
+  round              INTEGER NOT NULL DEFAULT 0,
+  paused_limit_round INTEGER NOT NULL DEFAULT 0,
+  restart_count      INTEGER NOT NULL DEFAULT 0,
+  usage_json         TEXT NOT NULL DEFAULT '{}',
+  notes_json         TEXT NOT NULL DEFAULT '[]',
+  reasoning          TEXT NOT NULL DEFAULT '',
+  widgets_json       TEXT NOT NULL DEFAULT '[]',
+  last_ui_text       TEXT NOT NULL DEFAULT '',
+  topic_resolved     INTEGER NOT NULL DEFAULT 0,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_runs_status
   ON assistant_runs(status, updated_at DESC);
@@ -88,13 +90,17 @@ func migrateRunsSchema(db *sql.DB) error {
 	).Scan(&runTables); err != nil {
 		return err
 	}
-	cols, err := listApprovalColumns(db)
+	aprCols, err := listTableColumns(db, "assistant_approvals")
 	if err != nil {
 		return err
 	}
-	missingCols := missingApprovalRunColumns(cols)
-	if runTables == 2 && len(missingCols) == 0 {
-		return nil
+	missingCols := missingApprovalRunColumns(aprCols)
+	if runTables == 2 {
+		runCols, err := listTableColumns(db, "assistant_runs")
+		if err != nil {
+			return err
+		}
+		missingCols = append(missingCols, missingAssistantRunColumns(runCols)...)
 	}
 
 	tx, err := db.Begin()
@@ -112,11 +118,18 @@ func migrateRunsSchema(db *sql.DB) error {
 			return err
 		}
 	}
+	if _, err := tx.Exec(
+		`UPDATE assistant_runs
+		 SET origin_source = COALESCE((SELECT source FROM assistant_inbox WHERE id = assistant_runs.inbox_event_id), '')
+		 WHERE origin_source = ''`,
+	); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
-func listApprovalColumns(db *sql.DB) (map[string]bool, error) {
-	rows, err := db.Query(`PRAGMA table_info(assistant_approvals)`)
+func listTableColumns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return nil, err
 	}
@@ -154,25 +167,44 @@ func missingApprovalRunColumns(cols map[string]bool) []string {
 	return out
 }
 
+func missingAssistantRunColumns(cols map[string]bool) []string {
+	specs := []struct {
+		col   string
+		alter string
+	}{
+		{"origin_source", `ALTER TABLE assistant_runs ADD COLUMN origin_source TEXT NOT NULL DEFAULT ''`},
+		{"paused_limit_round", `ALTER TABLE assistant_runs ADD COLUMN paused_limit_round INTEGER NOT NULL DEFAULT 0`},
+	}
+	var out []string
+	for _, s := range specs {
+		if !cols[s.col] {
+			out = append(out, s.alter)
+		}
+	}
+	return out
+}
+
 // AssistantRun persists durable turn metadata and accumulated state across crashes/restarts.
 type AssistantRun struct {
-	ID            string          `json:"id"`
-	InboxEventID  int64           `json:"inbox_event_id"`
-	ChannelID     string          `json:"channel_id"`
-	TopicID       string          `json:"topic_id,omitempty"`
-	ContextEpoch  int             `json:"context_epoch"`
-	Status        string          `json:"status"`
-	Model         string          `json:"model,omitempty"`
-	Round         int             `json:"round"`
-	RestartCount  int             `json:"restart_count"`
-	Usage         StreamUsage     `json:"usage"`
-	Notes         []string        `json:"notes,omitempty"`
-	Reasoning     string          `json:"reasoning,omitempty"`
-	Widgets       []WidgetPayload `json:"widgets,omitempty"`
-	LastUIText    string          `json:"last_ui_text,omitempty"`
-	TopicResolved bool            `json:"topic_resolved,omitempty"`
-	CreatedAt     string          `json:"created_at"`
-	UpdatedAt     string          `json:"updated_at"`
+	ID               string          `json:"id"`
+	InboxEventID     int64           `json:"inbox_event_id"`
+	OriginSource     string          `json:"origin_source,omitempty"`
+	ChannelID        string          `json:"channel_id"`
+	TopicID          string          `json:"topic_id,omitempty"`
+	ContextEpoch     int             `json:"context_epoch"`
+	Status           string          `json:"status"`
+	Model            string          `json:"model,omitempty"`
+	Round            int             `json:"round"`
+	PausedLimitRound int             `json:"paused_limit_round,omitempty"`
+	RestartCount     int             `json:"restart_count"`
+	Usage            StreamUsage     `json:"usage"`
+	Notes            []string        `json:"notes,omitempty"`
+	Reasoning        string          `json:"reasoning,omitempty"`
+	Widgets          []WidgetPayload `json:"widgets,omitempty"`
+	LastUIText       string          `json:"last_ui_text,omitempty"`
+	TopicResolved    bool            `json:"topic_resolved,omitempty"`
+	CreatedAt        string          `json:"created_at"`
+	UpdatedAt        string          `json:"updated_at"`
 }
 
 // RunStep persists one durable round or tool checkpoint inside an AssistantRun.
@@ -190,8 +222,8 @@ type RunStep struct {
 	CreatedAt      string `json:"created_at"`
 }
 
-const runSelectCols = `id, inbox_event_id, channel_id, topic_id, context_epoch, status, model,
-	round, restart_count, usage_json, notes_json, reasoning, widgets_json, last_ui_text,
+const runSelectCols = `id, inbox_event_id, origin_source, channel_id, topic_id, context_epoch, status, model,
+	round, paused_limit_round, restart_count, usage_json, notes_json, reasoning, widgets_json, last_ui_text,
 	topic_resolved, created_at, updated_at`
 
 func scanAssistantRun(scanner interface{ Scan(...any) error }) (AssistantRun, error) {
@@ -199,8 +231,8 @@ func scanAssistantRun(scanner interface{ Scan(...any) error }) (AssistantRun, er
 	var usageRaw, notesRaw, widgetsRaw string
 	var topicRes int
 	if err := scanner.Scan(
-		&r.ID, &r.InboxEventID, &r.ChannelID, &r.TopicID, &r.ContextEpoch, &r.Status, &r.Model,
-		&r.Round, &r.RestartCount, &usageRaw, &notesRaw, &r.Reasoning, &widgetsRaw, &r.LastUIText,
+		&r.ID, &r.InboxEventID, &r.OriginSource, &r.ChannelID, &r.TopicID, &r.ContextEpoch, &r.Status, &r.Model,
+		&r.Round, &r.PausedLimitRound, &r.RestartCount, &usageRaw, &notesRaw, &r.Reasoning, &widgetsRaw, &r.LastUIText,
 		&topicRes, &r.CreatedAt, &r.UpdatedAt,
 	); err != nil {
 		return AssistantRun{}, err
@@ -248,6 +280,17 @@ func marshalRunStateFields(r AssistantRun) (usageRaw, notesRaw, widgetsRaw strin
 	return usageRaw, notesRaw, widgetsRaw, topicRes, nil
 }
 
+func lookupInboxSource(q interface{ QueryRow(string, ...any) *sql.Row }, inboxEventID int64) string {
+	if inboxEventID <= 0 {
+		return ""
+	}
+	var src string
+	if err := q.QueryRow(`SELECT source FROM assistant_inbox WHERE id = ?`, inboxEventID).Scan(&src); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(src)
+}
+
 // CreateOrResumeRun creates a new AssistantRun for inboxEventID or increments restart_count when resuming an interrupted one.
 func (s *Store) CreateOrResumeRun(inboxEventID int64, channelID, topicID string, epoch int, model string) (AssistantRun, bool, error) {
 	s.mu.Lock()
@@ -263,6 +306,9 @@ func (s *Store) CreateOrResumeRun(inboxEventID int64, channelID, topicID string,
 		if existing.Status == RunStatusCompleted {
 			return existing, true, nil
 		}
+		if existing.OriginSource == "" {
+			existing.OriginSource = lookupInboxSource(s.db, inboxEventID)
+		}
 		existing.RestartCount++
 		existing.Status = RunStatusRunning
 		if existing.TopicID == "" && strings.TrimSpace(topicID) != "" {
@@ -273,8 +319,8 @@ func (s *Store) CreateOrResumeRun(inboxEventID int64, channelID, topicID string,
 		}
 		existing.UpdatedAt = now
 		if _, uErr := s.db.Exec(
-			`UPDATE assistant_runs SET restart_count = ?, status = ?, topic_id = ?, model = ?, updated_at = ? WHERE id = ?`,
-			existing.RestartCount, existing.Status, existing.TopicID, existing.Model, now, existing.ID,
+			`UPDATE assistant_runs SET origin_source = ?, restart_count = ?, status = ?, topic_id = ?, model = ?, updated_at = ? WHERE id = ?`,
+			existing.OriginSource, existing.RestartCount, existing.Status, existing.TopicID, existing.Model, now, existing.ID,
 		); uErr != nil {
 			return AssistantRun{}, false, uErr
 		}
@@ -286,6 +332,7 @@ func (s *Store) CreateOrResumeRun(inboxEventID int64, channelID, topicID string,
 	run := AssistantRun{
 		ID:           randomHexID("run"),
 		InboxEventID: inboxEventID,
+		OriginSource: lookupInboxSource(s.db, inboxEventID),
 		ChannelID:    cmp.Or(strings.TrimSpace(channelID), "general"),
 		TopicID:      strings.TrimSpace(topicID),
 		ContextEpoch: max(epoch, 1),
@@ -296,11 +343,11 @@ func (s *Store) CreateOrResumeRun(inboxEventID int64, channelID, topicID string,
 	}
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_runs(
-			id, inbox_event_id, channel_id, topic_id, context_epoch, status, model,
-			round, restart_count, usage_json, notes_json, reasoning, widgets_json, last_ui_text,
+			id, inbox_event_id, origin_source, channel_id, topic_id, context_epoch, status, model,
+			round, paused_limit_round, restart_count, usage_json, notes_json, reasoning, widgets_json, last_ui_text,
 			topic_resolved, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, '{}', '[]', '', '[]', '', 0, ?, ?)`,
-		run.ID, run.InboxEventID, run.ChannelID, run.TopicID, run.ContextEpoch, run.Status, run.Model, run.CreatedAt, run.UpdatedAt,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, '{}', '[]', '', '[]', '', 0, ?, ?)`,
+		run.ID, run.InboxEventID, run.OriginSource, run.ChannelID, run.TopicID, run.ContextEpoch, run.Status, run.Model, run.CreatedAt, run.UpdatedAt,
 	); err != nil {
 		return AssistantRun{}, false, err
 	}
@@ -326,12 +373,15 @@ func (s *Store) ReopenRunForResume(runID string, newInboxEventID int64) (Assista
 		if run.Status == RunStatusCompleted {
 			return run, true, nil
 		}
+		if run.OriginSource == "" {
+			run.OriginSource = lookupInboxSource(s.db, run.InboxEventID)
+		}
 		run.RestartCount++
 		run.Status = RunStatusRunning
 		run.UpdatedAt = now
 		if _, err := s.db.Exec(
-			`UPDATE assistant_runs SET restart_count = ?, status = ?, updated_at = ? WHERE id = ?`,
-			run.RestartCount, run.Status, now, run.ID,
+			`UPDATE assistant_runs SET origin_source = ?, restart_count = ?, status = ?, updated_at = ? WHERE id = ?`,
+			run.OriginSource, run.RestartCount, run.Status, now, run.ID,
 		); err != nil {
 			return AssistantRun{}, false, err
 		}
@@ -342,6 +392,12 @@ func (s *Store) ReopenRunForResume(runID string, newInboxEventID int64) (Assista
 		return AssistantRun{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if run.OriginSource == "" {
+		run.OriginSource = lookupInboxSource(tx, run.InboxEventID)
+	}
+	if run.Status == RunStatusPausedLimit && run.Round > run.PausedLimitRound {
+		run.PausedLimitRound = run.Round
+	}
 	if newInboxEventID > 0 {
 		if _, err := tx.Exec(`DELETE FROM assistant_runs WHERE inbox_event_id = ? AND id != ?`, newInboxEventID, run.ID); err != nil {
 			return AssistantRun{}, false, err
@@ -352,8 +408,8 @@ func (s *Store) ReopenRunForResume(runID string, newInboxEventID int64) (Assista
 	run.RestartCount = 0
 	run.UpdatedAt = now
 	if _, err := tx.Exec(
-		`UPDATE assistant_runs SET inbox_event_id = ?, status = ?, restart_count = 0, updated_at = ? WHERE id = ?`,
-		run.InboxEventID, run.Status, now, run.ID,
+		`UPDATE assistant_runs SET origin_source = ?, inbox_event_id = ?, status = ?, paused_limit_round = ?, restart_count = 0, updated_at = ? WHERE id = ?`,
+		run.OriginSource, run.InboxEventID, run.Status, run.PausedLimitRound, now, run.ID,
 	); err != nil {
 		return AssistantRun{}, false, err
 	}
@@ -363,7 +419,7 @@ func (s *Store) ReopenRunForResume(runID string, newInboxEventID int64) (Assista
 	return run, false, nil
 }
 
-// GetRunOriginSource returns the inbox event source attached to runID, if present.
+// GetRunOriginSource returns the immutable origin inbox source attached to runID, if present.
 func (s *Store) GetRunOriginSource(runID string) string {
 	cleanID := strings.TrimSpace(runID)
 	if cleanID == "" {
@@ -376,8 +432,9 @@ func (s *Store) GetRunOriginSource(runID string) string {
 	}
 	var src string
 	err := s.db.QueryRow(
-		`SELECT i.source FROM assistant_runs r
-		 JOIN assistant_inbox i ON i.id = r.inbox_event_id
+		`SELECT COALESCE(NULLIF(r.origin_source, ''), COALESCE(i.source, ''))
+		 FROM assistant_runs r
+		 LEFT JOIN assistant_inbox i ON i.id = r.inbox_event_id
 		 WHERE r.id = ?`,
 		cleanID,
 	).Scan(&src)
@@ -509,6 +566,20 @@ func (s *Store) RecordRunStep(step RunStep) error {
 	return err
 }
 
+func updateRunStateExec(exec sqlExecer, run AssistantRun, now string) error {
+	usageRaw, notesRaw, widgetsRaw, topicRes, err := marshalRunStateFields(run)
+	if err != nil {
+		return err
+	}
+	_, err = exec.Exec(
+		`UPDATE assistant_runs SET status = ?, model = ?, topic_id = ?, round = ?, paused_limit_round = ?, usage_json = ?, notes_json = ?,
+		 reasoning = ?, widgets_json = ?, last_ui_text = ?, topic_resolved = ?, updated_at = ? WHERE id = ?`,
+		cmp.Or(run.Status, RunStatusRunning), run.Model, strings.TrimSpace(run.TopicID), run.Round, run.PausedLimitRound,
+		usageRaw, notesRaw, run.Reasoning, widgetsRaw, run.LastUIText, topicRes, now, run.ID,
+	)
+	return err
+}
+
 // UpdateRunState persists updated run status and accumulated metadata for an active/paused run.
 func (s *Store) UpdateRunState(run AssistantRun) error {
 	s.mu.Lock()
@@ -516,18 +587,110 @@ func (s *Store) UpdateRunState(run AssistantRun) error {
 	if s.db == nil {
 		return errors.New("assistant store is closed")
 	}
-	usageRaw, notesRaw, widgetsRaw, topicRes, err := marshalRunStateFields(run)
-	if err != nil {
-		return err
+	return updateRunStateExec(s.db, run, registry.NowISO())
+}
+
+// CompleteRunWithMessage atomically appends the final assistant message and transitions run state in one SQLite transaction.
+func (s *Store) CompleteRunWithMessage(run *AssistantRun, targetStatus string, m Message) (Message, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return Message{}, false, errors.New("assistant store is closed")
 	}
-	now := registry.NowISO()
-	_, err = s.db.Exec(
-		`UPDATE assistant_runs SET status = ?, model = ?, topic_id = ?, round = ?, usage_json = ?, notes_json = ?,
-		 reasoning = ?, widgets_json = ?, last_ui_text = ?, topic_resolved = ?, updated_at = ? WHERE id = ?`,
-		cmp.Or(run.Status, RunStatusRunning), run.Model, strings.TrimSpace(run.TopicID), run.Round,
-		usageRaw, notesRaw, run.Reasoning, widgetsRaw, run.LastUIText, topicRes, now, run.ID,
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Message{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if run != nil && strings.TrimSpace(run.ID) != "" {
+		var curStatus string
+		if err := tx.QueryRow(`SELECT status FROM assistant_runs WHERE id = ?`, run.ID).Scan(&curStatus); err == nil {
+			if curStatus == RunStatusCompleted && targetStatus == RunStatusCompleted {
+				return Message{}, true, nil
+			}
+		}
+	}
+	saved, err := appendMessageExec(tx, m)
+	if err != nil {
+		return Message{}, false, err
+	}
+	if run != nil && strings.TrimSpace(run.ID) != "" {
+		run.Status = targetStatus
+		if targetStatus == RunStatusPausedLimit {
+			run.PausedLimitRound = run.Round
+		}
+		if err := updateRunStateExec(tx, *run, registry.NowISO()); err != nil {
+			return Message{}, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Message{}, false, err
+	}
+	return saved, false, nil
+}
+
+// PauseRunWithApproval atomically transitions run state to waiting_approval, appends the pause prompt, and records the approval card.
+func (s *Store) PauseRunWithApproval(run *AssistantRun, msg Message, apr Approval) (Message, Approval, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return Message{}, Approval{}, errors.New("assistant store is closed")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Message{}, Approval{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if run != nil && strings.TrimSpace(run.ID) != "" {
+		run.Status = RunStatusWaitingApproval
+		if err := updateRunStateExec(tx, *run, registry.NowISO()); err != nil {
+			return Message{}, Approval{}, err
+		}
+	}
+	savedMsg, err := appendMessageExec(tx, msg)
+	if err != nil {
+		return Message{}, Approval{}, err
+	}
+	apr.MessageID = savedMsg.ID
+	savedApr, err := createApprovalExec(tx, apr)
+	if err != nil {
+		return Message{}, Approval{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Message{}, Approval{}, err
+	}
+	return savedMsg, savedApr, nil
+}
+
+// GetCodeCallResultsForRound loads cached code_call_result payloads for (runID, round) keyed by call_id.
+func (s *Store) GetCodeCallResultsForRound(runID string, round int) (map[string]codeCallResultPayload, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("assistant store is closed")
+	}
+	rows, err := s.db.Query(
+		`SELECT call_id, payload_json FROM assistant_run_steps WHERE run_id = ? AND round = ? AND kind = ? ORDER BY seq ASC, id ASC`,
+		strings.TrimSpace(runID), round, RunStepCodeCallResult,
 	)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]codeCallResultPayload)
+	for rows.Next() {
+		var callID, raw string
+		if err := rows.Scan(&callID, &raw); err != nil {
+			return nil, err
+		}
+		var res codeCallResultPayload
+		if json.Unmarshal([]byte(raw), &res) == nil {
+			out[callID] = res
+		}
+	}
+	return out, rows.Err()
 }
 
 // FinishRun marks runID with a terminal status.
@@ -633,18 +796,20 @@ func (s *Store) PruneOldRuns(stepCutoffISO, runCutoffISO string) (int64, error) 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	stepCut := normalizeUTCISO(stepCutoffISO)
+	runCut := normalizeUTCISO(runCutoffISO)
 	resSteps, err := tx.Exec(
 		`DELETE FROM assistant_run_steps WHERE run_id IN (
 			SELECT id FROM assistant_runs WHERE status IN (?, ?, ?) AND updated_at < ?
 		)`,
-		RunStatusCompleted, RunStatusCancelled, RunStatusFailed, stepCutoffISO,
+		RunStatusCompleted, RunStatusCancelled, RunStatusFailed, stepCut,
 	)
 	if err != nil {
 		return 0, err
 	}
 	resRuns, err := tx.Exec(
 		`DELETE FROM assistant_runs WHERE status IN (?, ?, ?) AND updated_at < ?`,
-		RunStatusCompleted, RunStatusCancelled, RunStatusFailed, runCutoffISO,
+		RunStatusCompleted, RunStatusCancelled, RunStatusFailed, runCut,
 	)
 	if err != nil {
 		return 0, err

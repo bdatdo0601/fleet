@@ -10,10 +10,10 @@ import (
 
 func enqueueJobTx(tx *sql.Tx, memID int64, now string) error {
 	_, err := tx.Exec(
-		`INSERT INTO curation_jobs(memory_id, status, attempts, last_error, created_at, updated_at)
-		 VALUES (?, 'pending', 0, '', ?, ?)
+		`INSERT INTO curation_jobs(memory_id, status, attempts, claim_gen, last_error, created_at, updated_at)
+		 VALUES (?, 'pending', 0, 0, '', ?, ?)
 		 ON CONFLICT(memory_id) DO UPDATE SET
-		   status = 'pending', attempts = 0, last_error = '', updated_at = excluded.updated_at`,
+		   status = 'pending', attempts = 0, claim_gen = curation_jobs.claim_gen + 1, last_error = '', updated_at = excluded.updated_at`,
 		memID, now, now,
 	)
 	return err
@@ -30,12 +30,12 @@ func (s *Store) ClaimNextJob() (*CurationJob, error) {
 
 	var job CurationJob
 	err = db.QueryRow(
-		`SELECT id, memory_id, status, attempts, last_error, created_at, updated_at
+		`SELECT id, memory_id, status, attempts, claim_gen, last_error, created_at, updated_at
 		 FROM curation_jobs
 		 WHERE status = 'pending' OR (status = 'failed' AND attempts < 3)
 		 ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, updated_at ASC, id ASC
 		 LIMIT 1`,
-	).Scan(&job.ID, &job.MemoryID, &job.Status, &job.Attempts, &job.LastError, &job.CreatedAt, &job.UpdatedAt)
+	).Scan(&job.ID, &job.MemoryID, &job.Status, &job.Attempts, &job.ClaimGen, &job.LastError, &job.CreatedAt, &job.UpdatedAt)
 	if isErrNoRows(err) {
 		return nil, nil
 	}
@@ -43,21 +43,26 @@ func (s *Store) ClaimNextJob() (*CurationJob, error) {
 		return nil, err
 	}
 	now := registry.NowISO()
-	if _, err := db.Exec(
-		"UPDATE curation_jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ?",
-		now, job.ID,
-	); err != nil {
+	res, err := db.Exec(
+		"UPDATE curation_jobs SET status = 'running', attempts = attempts + 1, claim_gen = claim_gen + 1, updated_at = ? WHERE id = ? AND status = ? AND claim_gen = ?",
+		now, job.ID, job.Status, job.ClaimGen,
+	)
+	if err != nil {
 		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, nil
 	}
 	job.Status = "running"
 	job.Attempts++
+	job.ClaimGen++
 	job.UpdatedAt = now
 	return &job, nil
 }
 
-// CompleteJob removes a finished curation job, but only if the row is still the run that
-// ClaimNextJob handed out. A memory write during the run re-enqueues the same row as pending
-// (enqueueJobTx); that newer request must survive so the new revision gets curated.
+// CompleteJob removes a finished curation job, but only if the row still matches the claimed generation.
+// A memory write during the run re-enqueues the same row as pending (incrementing claim_gen);
+// that newer request must survive so the new revision gets curated without a 1s timestamp ABA race.
 func (s *Store) CompleteJob(job *CurationJob) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -66,13 +71,13 @@ func (s *Store) CompleteJob(job *CurationJob) error {
 		return err
 	}
 	_, err = db.Exec(
-		"DELETE FROM curation_jobs WHERE id = ? AND status = 'running' AND updated_at = ?",
-		job.ID, job.UpdatedAt,
+		"DELETE FROM curation_jobs WHERE id = ? AND status = 'running' AND claim_gen = ?",
+		job.ID, job.ClaimGen,
 	)
 	return err
 }
 
-// FailJob marks a claimed curation job failed, with the same claimed-run guard as CompleteJob.
+// FailJob marks a claimed curation job failed, guarded by the claimed claim_gen.
 func (s *Store) FailJob(job *CurationJob, errMsg string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -81,8 +86,8 @@ func (s *Store) FailJob(job *CurationJob, errMsg string) error {
 		return err
 	}
 	_, err = db.Exec(
-		"UPDATE curation_jobs SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND status = 'running' AND updated_at = ?",
-		TruncateRunes(errMsg, 400), registry.NowISO(), job.ID, job.UpdatedAt,
+		"UPDATE curation_jobs SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND status = 'running' AND claim_gen = ?",
+		TruncateRunes(errMsg, 400), registry.NowISO(), job.ID, job.ClaimGen,
 	)
 	return err
 }
@@ -151,7 +156,7 @@ func (s *Store) ResetFailedJobs() (int, error) {
 		return 0, err
 	}
 	res, err := db.Exec(
-		"UPDATE curation_jobs SET status = 'pending', attempts = 0, last_error = '', updated_at = ? WHERE status = 'failed'",
+		"UPDATE curation_jobs SET status = 'pending', attempts = 0, claim_gen = claim_gen + 1, last_error = '', updated_at = ? WHERE status = 'failed'",
 		registry.NowISO(),
 	)
 	if err != nil {
@@ -239,11 +244,11 @@ func checkCurateCandidateTx(tx *sql.Tx, candID int64, expectedRev int) (*Item, *
 	if cand == nil || cand.Status != "active" {
 		return nil, &CurateMutationResult{Skipped: true, Reason: "candidate no longer active"}, nil
 	}
-	if cand.Locked || cand.Source == "human" {
-		return cand, &CurateMutationResult{Item: *cand, Protected: true, Reason: "source entry is locked/human-edited"}, nil
-	}
 	if expectedRev > 0 && cand.Revision != expectedRev {
 		return cand, &CurateMutationResult{Item: *cand, Stale: true, Reason: "candidate modified concurrently"}, nil
+	}
+	if cand.Locked || cand.Source == "human" {
+		return cand, &CurateMutationResult{Item: *cand, Protected: true, Reason: "source entry is locked/human-edited"}, nil
 	}
 	return cand, nil, nil
 }
@@ -291,6 +296,7 @@ func (s *Store) ApplyCuratorUpdate(candID int64, expectedRev int, kind, tier, st
 	if err := tx.Commit(); err != nil {
 		return CurateMutationResult{}, err
 	}
+	s.invalidateVectorCache()
 	return CurateMutationResult{Item: ur.Item, Applied: ur.Action == "updated"}, nil
 }
 
@@ -346,6 +352,7 @@ func (s *Store) ApplyCuratorMerge(candID int64, expectedRev int, targetScope, ta
 	if err := tx.Commit(); err != nil {
 		return CurateMutationResult{}, err
 	}
+	s.invalidateVectorCache()
 	return CurateMutationResult{Item: *cand, Target: &merged.Item, Applied: true}, nil
 }
 
@@ -401,6 +408,7 @@ func (s *Store) ApplyCuratorSupersede(candID int64, expectedRev int, targetScope
 	if err := tx.Commit(); err != nil {
 		return CurateMutationResult{}, err
 	}
+	s.invalidateVectorCache()
 	return CurateMutationResult{Item: updated.Item, Target: target, Applied: true}, nil
 }
 
@@ -454,5 +462,6 @@ func (s *Store) ApplyCuratorPromoteGlobal(candID int64, expectedRev int, targetK
 	if err := tx.Commit(); err != nil {
 		return CurateMutationResult{}, err
 	}
+	s.invalidateVectorCache()
 	return CurateMutationResult{Item: *cand, Target: &ur.Item, Applied: true}, nil
 }

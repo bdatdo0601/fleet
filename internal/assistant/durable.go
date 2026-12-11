@@ -172,6 +172,17 @@ func appendSteerReplay(out *reconstructedRun, steers []userSteerStepPayload, inc
 	}
 }
 
+func partitionStepsByMaxRound(steps []RunStep, boundaryRound int) (within, after []RunStep) {
+	for _, st := range steps {
+		if st.Round <= boundaryRound {
+			within = append(within, st)
+			continue
+		}
+		after = append(after, st)
+	}
+	return within, after
+}
+
 func groupStepsByRound(steps []RunStep) ([]int, map[int][]RunStep) {
 	var rounds []int
 	byRound := make(map[int][]RunStep)

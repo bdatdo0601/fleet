@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -206,5 +207,47 @@ root = Column([hdr, tabs, form, Button("Refresh", prompt="Refresh release status
 		if !seen[want] {
 			t.Fatalf("expected %s in Code Mode catalog", want)
 		}
+	}
+}
+
+func TestUIDSLDiamondDAGAndDepthCap(t *testing.T) {
+	t.Parallel()
+	var b strings.Builder
+	b.WriteString(`leaf = Column([TextArea("leaf_in", label="Leaf", default="ok")])` + "\n")
+	prev := "leaf"
+	// 24 levels of diamond reuse: 2^24 = 16M paths without memoization, trivial with visited map.
+	for i := range 24 {
+		cur := "n" + string(rune('a'+i))
+		b.WriteString(cur + " = Column([" + prev + ", " + prev + "])\n")
+		prev = cur
+	}
+	b.WriteString(`Form("Submit", [` + prev + `], submit="Go", action="submit_dag")`)
+	wp, err := uidsl.CompileUIDSL(b.String(), "Diamond DAG", "Fast memoized walk")
+	if err != nil {
+		t.Fatalf("expected diamond DAG to compile quickly, got %v", err)
+	}
+	dataMap := wp.Data.(map[string]any)
+	btns, hasInputs := uidsl.ExtractA2UIActionButtons(dataMap)
+	if !hasInputs || len(btns) == 0 || !strings.Contains(btns[0].Prompt, "leaf_in=ok") {
+		t.Fatalf("expected memoized field walk to collect leaf_in=ok, hasInputs=%v btns=%+v", hasInputs, btns)
+	}
+
+	// Depth > maxUIDSLFieldWalkDepth (64) terminates cleanly and caps field walk without stack overflow.
+	var deep strings.Builder
+	deep.WriteString(`deep0 = Column([TextArea("deep_in", label="Deep", default="hidden")])` + "\n")
+	prevDeep := "deep0"
+	for i := 1; i <= 70; i++ {
+		cur := fmt.Sprintf("deep%d", i)
+		fmt.Fprintf(&deep, "%s = Column([%s])\n", cur, prevDeep)
+		prevDeep = cur
+	}
+	deep.WriteString(`Form("Deep", [` + prevDeep + `], submit="Go", action="submit_deep")`)
+	wpDeep, err := uidsl.CompileUIDSL(deep.String(), "Deep DAG", "")
+	if err != nil {
+		t.Fatalf("expected deep DAG to compile safely, got %v", err)
+	}
+	deepBtns, _ := uidsl.ExtractA2UIActionButtons(wpDeep.Data.(map[string]any))
+	if len(deepBtns) == 0 || strings.Contains(deepBtns[0].Prompt, "deep_in=") {
+		t.Fatalf("expected depth > 64 field walk to stop collecting beyond cap, got %+v", deepBtns)
 	}
 }

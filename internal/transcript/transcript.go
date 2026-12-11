@@ -25,6 +25,8 @@ const (
 	MaxTailScanBytes = 256 * 1024
 	// MaxFullScanBytes caps the trailing bytes scanned during on-demand full transcript reads.
 	MaxFullScanBytes = 32 << 20
+	// MaxTranscriptLineBytes bounds a single JSONL line to prevent OOM on adversarial/corrupt lines.
+	MaxTranscriptLineBytes = 4 * 1024 * 1024
 	// MaxTailItemRunes caps normal tail entries stored in heartbeats.
 	MaxTailItemRunes = 400
 	// MaxLastAssistantRunes caps the final assistant response stored in heartbeats.
@@ -41,17 +43,79 @@ func isRegularFile(path string) bool {
 	return err == nil && !fi.IsDir()
 }
 
+func readBoundedTranscriptLine(br *bufio.Reader) ([]byte, bool, error) {
+	var buf []byte
+	tooLong := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if !tooLong {
+			if len(buf)+len(frag) > MaxTranscriptLineBytes {
+				tooLong = true
+				buf = nil
+			} else if len(frag) > 0 {
+				buf = append(buf, frag...)
+			}
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return buf, tooLong, err
+		}
+	}
+}
+
+func discardPartialTranscriptLine(br *bufio.Reader) (reachedEOF bool, err error) {
+	for {
+		_, err = br.ReadSlice('\n')
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return errors.Is(err, io.EOF), err
+		}
+	}
+}
+
+func findLastCompleteLineStart(f *os.File, fileSize, maxLookback int64) (int64, bool) {
+	end := fileSize
+	var tailBuf [1]byte
+	for end > 0 {
+		if _, err := f.ReadAt(tailBuf[:], end-1); err != nil {
+			return 0, false
+		}
+		if tailBuf[0] != '\n' && tailBuf[0] != '\r' {
+			break
+		}
+		end--
+	}
+	if end == 0 {
+		return 0, false
+	}
+	minStart := max(fileSize-maxLookback, 0)
+	const chunkSize = 64 * 1024
+	buf := make([]byte, chunkSize)
+	pos := end
+	for pos > minStart {
+		step := min(chunkSize, pos-minStart)
+		readAt := pos - step
+		n, err := f.ReadAt(buf[:step], readAt)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, false
+		}
+		if idx := bytes.LastIndexByte(buf[:n], '\n'); idx >= 0 {
+			return readAt + int64(idx) + 1, true
+		}
+		pos = readAt
+	}
+	return 0, minStart == 0
+}
+
 func firstLineCWDMatch(path, cwd string) bool {
 	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
-	firstLine, err := bufio.NewReader(f).ReadString('\n')
-	_ = f.Close()
-	if err != nil && !errors.Is(err, io.EOF) {
+	defer func() { _ = f.Close() }()
+	firstLine, tooLong, err := readBoundedTranscriptLine(bufio.NewReader(f))
+	if tooLong || (err != nil && !errors.Is(err, io.EOF)) {
 		return false
 	}
-	trimmed := strings.TrimSpace(firstLine)
+	trimmed := strings.TrimSpace(string(firstLine))
 	if trimmed == "" {
 		return false
 	}
@@ -492,6 +556,52 @@ func lineParser(harness string, itemMax, assistantMax int) func([]byte) []agents
 	}
 }
 
+func scanTranscriptTailWindow(f *os.File, start int64, parser func([]byte) []agents.TailItem) []agents.TailItem {
+	if start > 0 {
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
+			return nil
+		}
+	}
+	br := bufio.NewReader(f)
+	if start > 0 {
+		reachedEOF, _ := discardPartialTranscriptLine(br)
+		if reachedEOF {
+			return nil
+		}
+	}
+	var items []agents.TailItem
+	for {
+		line, tooLong, err := readBoundedTranscriptLine(br)
+		if !tooLong {
+			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+				items = append(items, parser(trimmed)...)
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return items
+}
+
+func readTailSingleLargeLine(f *os.File, fileSize, start int64, parser func([]byte) []agents.TailItem) []agents.TailItem {
+	lastStart, ok := findLastCompleteLineStart(f, fileSize, MaxTranscriptLineBytes)
+	if !ok || lastStart >= start {
+		return nil
+	}
+	if _, err := f.Seek(lastStart, io.SeekStart); err != nil {
+		return nil
+	}
+	line, tooLong, rErr := readBoundedTranscriptLine(bufio.NewReaderSize(f, 64*1024))
+	if tooLong || (rErr != nil && !errors.Is(rErr, io.EOF)) {
+		return nil
+	}
+	if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+		return parser(trimmed)
+	}
+	return nil
+}
+
 // ReadTail reads up to the last maxItems normalized events from a harness transcript JSONL.
 func ReadTail(harness, transcriptPath, cwd string, maxItems int) (string, []agents.TailItem) {
 	if maxItems <= 0 {
@@ -515,24 +625,9 @@ func ReadTail(harness, transcriptPath, cwd string, maxItems int) (string, []agen
 		return "", []agents.TailItem{}
 	}
 	start := max(fi.Size()-MaxTailScanBytes, 0)
-	if start > 0 {
-		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			return "", []agents.TailItem{}
-		}
-	}
-	br := bufio.NewReader(f)
-	if start > 0 {
-		_, _ = br.ReadBytes('\n')
-	}
-	var items []agents.TailItem
-	for {
-		line, err := br.ReadBytes('\n')
-		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
-			items = append(items, parser(trimmed)...)
-		}
-		if err != nil {
-			break
-		}
+	items := scanTranscriptTailWindow(f, start, parser)
+	if len(items) == 0 && start > 0 {
+		items = readTailSingleLargeLine(f, fi.Size(), start, parser)
 	}
 	tail := items
 	if len(tail) > maxItems {
@@ -583,13 +678,15 @@ func ReadFull(req agents.TranscriptRequest) (agents.TranscriptResult, error) {
 	}
 	br := bufio.NewReaderSize(f, 256*1024)
 	if start > 0 {
-		_, _ = br.ReadBytes('\n')
+		_, _ = discardPartialTranscriptLine(br)
 	}
 	var all []agents.TailItem
 	for {
-		line, readErr := br.ReadBytes('\n')
-		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
-			all = append(all, parser(trimmed)...)
+		line, tooLong, readErr := readBoundedTranscriptLine(br)
+		if !tooLong {
+			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+				all = append(all, parser(trimmed)...)
+			}
 		}
 		if readErr != nil {
 			break

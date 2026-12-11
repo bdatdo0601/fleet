@@ -196,22 +196,81 @@ func (e *Engine) runIdleObservePass(ctx context.Context, cfg Config, now time.Ti
 	}
 }
 
-func (e *Engine) observeSnapshot(ctx context.Context, channelID string, msgs []Message) error {
+func (e *Engine) acquireMemorySlot(ctx context.Context) (func(), error) {
+	for {
+		e.memoryMu.Lock()
+		ch := e.memorySlotCh
+		if ch == nil {
+			ch = make(chan struct{})
+			e.memorySlotCh = ch
+			e.memoryMu.Unlock()
+			return func() {
+				e.memoryMu.Lock()
+				if e.memorySlotCh == ch {
+					e.memorySlotCh = nil
+					close(ch)
+				}
+				e.memoryMu.Unlock()
+			}, nil
+		}
+		e.memoryMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (e *Engine) filterUnobservedSnapshot(msgs []Message) []Message {
 	e.memoryMu.Lock()
 	defer e.memoryMu.Unlock()
+	filtered := make([]Message, 0, len(msgs))
+	for _, m := range msgs {
+		if m.ID > 0 && e.observedMaxID != nil {
+			if prev := e.observedMaxID[runKey(m.ChannelID, m.TopicID)]; prev > 0 && m.ID <= prev {
+				continue
+			}
+		}
+		filtered = append(filtered, m)
+	}
+	return filtered
+}
+
+func (e *Engine) recordObservedMaxIDs(msgs []Message) {
+	e.memoryMu.Lock()
+	defer e.memoryMu.Unlock()
+	if e.observedMaxID == nil {
+		e.observedMaxID = make(map[string]int64)
+	}
+	for _, m := range msgs {
+		k := runKey(m.ChannelID, m.TopicID)
+		e.observedMaxID[k] = max(e.observedMaxID[k], m.ID)
+	}
+}
+
+func (e *Engine) observeSnapshot(ctx context.Context, channelID string, msgs []Message) error {
+	release, err := e.acquireMemorySlot(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	cfg, err := e.resolveRuntimeConfig(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = e.observeMessagesLocked(ctx, cfg, channelID, msgs, false)
+	_, err = e.observeMessages(ctx, cfg, channelID, msgs, false)
 	return err
 }
 
 // RunObserver distills unobserved messages into _agent/memory/OBSERVATIONS.md and triggers Reflector when large.
 func (e *Engine) RunObserver(ctx context.Context, channelID string) (map[string]any, error) {
-	e.memoryMu.Lock()
-	defer e.memoryMu.Unlock()
+	release, err := e.acquireMemorySlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	cfg, err := e.resolveRuntimeConfig(ctx)
 	if err != nil {
@@ -221,7 +280,7 @@ func (e *Engine) RunObserver(ctx context.Context, channelID string) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	return e.observeMessagesLocked(ctx, cfg, channelID, msgs, true)
+	return e.observeMessages(ctx, cfg, channelID, msgs, true)
 }
 
 func (e *Engine) flushObserverForTopicAsync(ctx context.Context, channelID, topicID string) {
@@ -237,8 +296,11 @@ func (e *Engine) flushObserverForTopicAsync(ctx context.Context, channelID, topi
 
 // RunObserverForTopic distills unobserved messages belonging strictly to topicID and marks only those IDs observed.
 func (e *Engine) RunObserverForTopic(ctx context.Context, channelID, topicID string) (map[string]any, error) {
-	e.memoryMu.Lock()
-	defer e.memoryMu.Unlock()
+	release, err := e.acquireMemorySlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	cfg, err := e.resolveRuntimeConfig(ctx)
 	if err != nil {
@@ -251,23 +313,15 @@ func (e *Engine) RunObserverForTopic(ctx context.Context, channelID, topicID str
 	if !hasSubstantiveMessages(msgs) {
 		return map[string]any{"observed": 0, "reflected": false}, nil
 	}
-	return e.observeMessagesScopedLocked(ctx, cfg, channelID, msgs, true, true)
+	return e.observeMessagesScoped(ctx, cfg, channelID, msgs, true, true)
 }
 
-func (e *Engine) observeMessagesLocked(ctx context.Context, cfg Config, channelID string, msgs []Message, markObserved bool) (map[string]any, error) {
-	return e.observeMessagesScopedLocked(ctx, cfg, channelID, msgs, markObserved, false)
+func (e *Engine) observeMessages(ctx context.Context, cfg Config, channelID string, msgs []Message, markObserved bool) (map[string]any, error) {
+	return e.observeMessagesScoped(ctx, cfg, channelID, msgs, markObserved, false)
 }
 
-func (e *Engine) observeMessagesScopedLocked(ctx context.Context, cfg Config, channelID string, msgs []Message, markObserved, byIDs bool) (map[string]any, error) {
-	filtered := make([]Message, 0, len(msgs))
-	for _, m := range msgs {
-		if m.ID > 0 && e.observedMaxID != nil {
-			if prev := e.observedMaxID[runKey(m.ChannelID, m.TopicID)]; prev > 0 && m.ID <= prev {
-				continue
-			}
-		}
-		filtered = append(filtered, m)
-	}
+func (e *Engine) observeMessagesScoped(ctx context.Context, cfg Config, channelID string, msgs []Message, markObserved, byIDs bool) (map[string]any, error) {
+	filtered := e.filterUnobservedSnapshot(msgs)
 	if len(filtered) == 0 {
 		return map[string]any{"observed": 0, "reflected": false}, nil
 	}
@@ -316,18 +370,12 @@ Omit small talk. Output only Markdown bullets. If nothing noteworthy occurred, o
 			return nil, err
 		}
 	}
-	if e.observedMaxID == nil {
-		e.observedMaxID = make(map[string]int64)
-	}
-	for _, m := range filtered {
-		k := runKey(m.ChannelID, m.TopicID)
-		e.observedMaxID[k] = max(e.observedMaxID[k], m.ID)
-	}
+	e.recordObservedMaxIDs(filtered)
 	v.MaybeGitCommitContext(ctx, cfg.GitAutoCommit, "assistant: observational memory pass")
 
 	reflected := false
 	if curObs, rErr := v.ReadFile("_agent/memory/OBSERVATIONS.md"); rErr == nil && len(curObs) > cfg.ReflectorThresholdBytes {
-		if _, refErr := e.runReflectorLocked(ctx); refErr != nil {
+		if _, refErr := e.runReflector(ctx); refErr != nil {
 			e.logObserver("auto-reflector failed: %v", refErr)
 		} else {
 			reflected = true
@@ -349,12 +397,15 @@ func (e *Engine) markObservedMessages(channelID string, byIDs bool, obsIDs []int
 
 // RunReflector condenses _agent/memory/OBSERVATIONS.md into _agent/memory/REFLECTIONS.md and archives old observations.
 func (e *Engine) RunReflector(ctx context.Context) (string, error) {
-	e.memoryMu.Lock()
-	defer e.memoryMu.Unlock()
-	return e.runReflectorLocked(ctx)
+	release, err := e.acquireMemorySlot(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return e.runReflector(ctx)
 }
 
-func (e *Engine) runReflectorLocked(ctx context.Context) (string, error) {
+func (e *Engine) runReflector(ctx context.Context) (string, error) {
 	cfg, err := e.resolveRuntimeConfig(ctx)
 	if err != nil {
 		return "", err
