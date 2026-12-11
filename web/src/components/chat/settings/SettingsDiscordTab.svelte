@@ -72,24 +72,24 @@
       <div
         class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
       >
-        <Field label="Default Discord Ping Policy">
+        <Field label="Default Discord Notification Policy">
           {#snippet children(id)}
             <select {id} bind:value={form.evDefaultPing}>
               <option value="opt_in">Opt-in only (Sacred — Notify Jobs &amp; critical only)</option>
               <option value="smart">Smart (System-1 LLM gate)</option>
               <option value="action_only">Actionable items only</option>
               <option value="urgent_only">Urgent alerts only</option>
-              <option value="always">Always ping</option>
-              <option value="never">Never ping</option>
+              <option value="always">Always notify</option>
+              <option value="never">Never notify (always flags: 4096)</option>
             </select>
           {/snippet}
         </Field>
-        <Field label="Default Channel Mirrors">
+        <Field label="Default Channel Mirroring">
           {#snippet children(id)}
             <select {id} bind:value={form.evDefaultChannelNotify}>
-              <option value="smart">Smart (quiet mirrors when #pings fires)</option>
-              <option value="silent">Silent mirrors</option>
-              <option value="loud">Loud mirrors</option>
+              <option value="smart">Smart (in-channel flags: 4096 gating)</option>
+              <option value="silent">Silent (always flags: 4096)</option>
+              <option value="loud">Loud in channel</option>
               <option value="off">Off (no channel mirror)</option>
             </select>
           {/snippet}
@@ -189,7 +189,7 @@
       </label>
       <label class="flex items-center gap-2 text-[13px]">
         <input type="checkbox" bind:checked={form.discSilentMirrors} />
-        <span>Suppress notifications on Web mirrors (flags: 4096; ping #pings only when async/done)</span>
+        <span>Suppress notifications on Web mirrors (flags: 4096; notify in channel when async/done)</span>
       </label>
       <div
         class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
@@ -212,16 +212,6 @@
         <Field label="Category Name">
           {#snippet children(id)}
             <input {id} type="text" placeholder="Fleet Assistant" bind:value={form.discCategoryName} />
-          {/snippet}
-        </Field>
-        <Field label="Ping Channel Name">
-          {#snippet children(id)}
-            <input {id} type="text" placeholder="pings" bind:value={form.discPingName} />
-          {/snippet}
-        </Field>
-        <Field label="Ping Channel ID (auto-synced)">
-          {#snippet children(id)}
-            <input {id} type="text" placeholder="Auto-synced #pings channel ID" bind:value={form.discPingId} />
           {/snippet}
         </Field>
         <Field label="Async Done Ping Threshold (sec)">

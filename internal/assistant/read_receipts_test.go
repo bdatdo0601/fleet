@@ -97,11 +97,6 @@ func TestReadReceiptSuppressesHostExecApprovalOnDiscordAndNotifier(t *testing.T)
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
-	pingCh := discordChannel{ID: "777777777777777777", GuildID: "333333333333333333", Type: 0, Name: "pings", ParentID: "444444444444444444"}
-	disc.mu.Lock()
-	disc.channels = append(disc.channels, pingCh)
-	disc.mu.Unlock()
-
 	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}, disc)
@@ -115,7 +110,6 @@ func TestReadReceiptSuppressesHostExecApprovalOnDiscordAndNotifier(t *testing.T)
 	})
 	eng.notifyMu.Unlock()
 
-	cfg.Discord.PingChannelID = pingCh.ID
 	cfg.Notifications.Enabled = true
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -198,17 +192,11 @@ func TestReadReceiptApprovalImmediateWhenAwayAndSendsAfterGraceTimeout(t *testin
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
-	pingCh := discordChannel{ID: "777777777777777777", GuildID: "333333333333333333", Type: 0, Name: "pings", ParentID: "444444444444444444"}
-	disc.mu.Lock()
-	disc.channels = append(disc.channels, pingCh)
-	disc.mu.Unlock()
-
 	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}, disc)
 	// Long grace window proves away/different-channel cases do NOT wait.
 	eng.readReceiptGraceOverride = 5 * time.Second
-	cfg.Discord.PingChannelID = pingCh.ID
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +220,7 @@ func TestReadReceiptApprovalImmediateWhenAwayAndSendsAfterGraceTimeout(t *testin
 		t.Fatal(err)
 	}
 	post := waitForPost(t, disc.postCh, 1500*time.Millisecond, func(p recordedDiscordPost) bool {
-		return p.ChannelID == pingCh.ID
+		return p.ChannelID == cfg.Discord.Channels["general"]
 	})
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("expected immediate dispatch when user views another channel, took %s", elapsed)
@@ -253,7 +241,7 @@ func TestReadReceiptApprovalImmediateWhenAwayAndSendsAfterGraceTimeout(t *testin
 		t.Fatal(err)
 	}
 	_ = waitForPost(t, disc.postCh, 2*time.Second, func(p recordedDiscordPost) bool {
-		return p.ChannelID == pingCh.ID && strings.Contains(fmtJSON(p.Payload), "stepped away")
+		return p.ChannelID == cfg.Discord.Channels["general"] && strings.Contains(fmtJSON(p.Payload), "stepped away")
 	})
 }
 
@@ -262,16 +250,10 @@ func TestReadReceiptDecidingApprovalCancelsPendingDiscordAlert(t *testing.T) {
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
-	pingCh := discordChannel{ID: "777777777777777777", GuildID: "333333333333333333", Type: 0, Name: "pings", ParentID: "444444444444444444"}
-	disc.mu.Lock()
-	disc.channels = append(disc.channels, pingCh)
-	disc.mu.Unlock()
-
 	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}, disc)
 	eng.readReceiptGraceOverride = 300 * time.Millisecond
-	cfg.Discord.PingChannelID = pingCh.ID
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -316,16 +298,10 @@ func TestReadReceiptFrontierEscalationNotSuppressedByUserMessageWatermark(t *tes
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
-	pingCh := discordChannel{ID: "777777777777777777", GuildID: "333333333333333333", Type: 0, Name: "pings", ParentID: "444444444444444444"}
-	disc.mu.Lock()
-	disc.channels = append(disc.channels, pingCh)
-	disc.mu.Unlock()
-
 	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}, disc)
 	eng.readReceiptGraceOverride = 50 * time.Millisecond
-	cfg.Discord.PingChannelID = pingCh.ID
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +341,7 @@ func TestReadReceiptFrontierEscalationNotSuppressedByUserMessageWatermark(t *tes
 	}
 
 	_ = waitForPost(t, disc.postCh, 2*time.Second, func(p recordedDiscordPost) bool {
-		return p.ChannelID == pingCh.ID && strings.Contains(fmtJSON(p.Payload), "frontier_escalation")
+		return p.ChannelID == cfg.Discord.Channels["general"] && strings.Contains(fmtJSON(p.Payload), "frontier_escalation")
 	})
 }
 
@@ -373,11 +349,6 @@ func TestReadReceiptSuppressesTurnPingAndNotifyJobOutbox(t *testing.T) {
 	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
-
-	pingCh := discordChannel{ID: "777777777777777777", GuildID: "333333333333333333", Type: 0, Name: "pings", ParentID: "444444444444444444"}
-	disc.mu.Lock()
-	disc.channels = append(disc.channels, pingCh)
-	disc.mu.Unlock()
 
 	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
@@ -392,7 +363,6 @@ func TestReadReceiptSuppressesTurnPingAndNotifyJobOutbox(t *testing.T) {
 	})
 	eng.notifyMu.Unlock()
 
-	cfg.Discord.PingChannelID = pingCh.ID
 	cfg.Notifications.Enabled = true
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -447,9 +417,7 @@ func TestReadReceiptSuppressesTurnPingAndNotifyJobOutbox(t *testing.T) {
 	}
 	select {
 	case p := <-disc.postCh:
-		if p.ChannelID == pingCh.ID {
-			t.Fatalf("expected #pings suppressed after read receipt, got %+v", p)
-		}
+		t.Fatalf("expected only one silent mirror post, got extra post %+v", p)
 	case <-time.After(100 * time.Millisecond):
 	}
 
@@ -464,11 +432,6 @@ func TestReadReceiptSuppressesOutboxAndDispatchNotificationGate(t *testing.T) {
 	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
-
-	pingCh := discordChannel{ID: "777777777777777777", GuildID: "333333333333333333", Type: 0, Name: "pings", ParentID: "444444444444444444"}
-	disc.mu.Lock()
-	disc.channels = append(disc.channels, pingCh)
-	disc.mu.Unlock()
 
 	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
@@ -486,7 +449,6 @@ func TestReadReceiptSuppressesOutboxAndDispatchNotificationGate(t *testing.T) {
 	})
 	eng.notifyMu.Unlock()
 
-	cfg.Discord.PingChannelID = pingCh.ID
 	cfg.Notifications.Enabled = true
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)

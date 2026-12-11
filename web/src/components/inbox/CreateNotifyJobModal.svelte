@@ -209,7 +209,7 @@
     <Field label="Routing Action">
       {#snippet children(id)}
         <select {id} bind:value={routingAction}>
-          <option value="notify">Notify (wake + Discord #pings)</option>
+          <option value="notify">Notify (wake + loud Discord alert)</option>
           <option value="wake">Wake (channel policy only)</option>
           <option value="attach_context">Attach Context (silent note, 0 LLM)</option>
           <option value="resolve">Resolve Topic (silent, 0 LLM)</option>
@@ -329,7 +329,7 @@
   <Field label="Priority">
     {#snippet children(id)}
       <select {id} bind:value={priority}>
-        <option value="normal">Normal (#pings)</option>
+        <option value="normal">Normal (loud in channel)</option>
         <option value="urgent">Urgent (@mention + urgent alert)</option>
       </select>
     {/snippet}

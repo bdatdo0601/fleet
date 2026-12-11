@@ -159,8 +159,6 @@ function buildDiscordAndNotificationsPayload(
       authorized_user_id: form.discUserId.trim(),
       guild_id: form.discGuildId.trim(),
       category_name: form.discCategoryName.trim(),
-      ping_channel_name: form.discPingName.trim() || 'pings',
-      ping_channel_id: form.discPingId.trim(),
       auto_sync_channels: form.discAutoSync,
       channels: parsed.discordChannels,
       allow_approvals: form.discAllowApprovals,

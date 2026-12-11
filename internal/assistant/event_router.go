@@ -1255,7 +1255,14 @@ func (e *Engine) EscalateToGeneral(ctx context.Context, title, body, priority, c
 			e.publishEvent(StreamEvent{Type: "message.created", ChannelID: "general", Data: msg})
 		}
 	}
-	item, oErr := e.store.AddOutbox("general", cleanPriority, title, body)
+	item, oErr := e.store.AddOutboxWithOptions(OutboxInput{
+		ChannelID:     "general",
+		Priority:      cleanPriority,
+		Title:         title,
+		Body:          body,
+		Actionable:    true,
+		TimeSensitive: cleanPriority == "urgent",
+	})
 	if oErr != nil {
 		return nil, oErr
 	}

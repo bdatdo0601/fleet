@@ -156,7 +156,6 @@ func TestNotifyJobsEventMatchingWithJevAndSacredDiscordDelivery(t *testing.T) {
 	cfg.Events.QuietHoursEnd = "03:01"
 	cfg.Discord.Enabled = true
 	cfg.Discord.AuthorizedUserID = "222222222222222222"
-	cfg.Discord.PingChannelID = "555555555555555555"
 	cfg.Discord.Channels = map[string]string{
 		"general":   "777777777777777777",
 		"fleet-ops": "666666666666666666",
@@ -221,7 +220,7 @@ func TestNotifyJobsEventMatchingWithJevAndSacredDiscordDelivery(t *testing.T) {
 		t.Fatalf("expected 1 Jev call for slack chatter, got %d", callsAfterChatter)
 	}
 
-	// 3. Matching low-salience Slack deployment failure -> Jev matches (0.92), wakes turn, pings Discord #pings!
+	// 3. Matching low-salience Slack deployment failure -> Jev matches (0.92), wakes turn, notifies Discord #general loudly!
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:        12,
 		Type:      "slack.message",
@@ -236,15 +235,11 @@ func TestNotifyJobsEventMatchingWithJevAndSacredDiscordDelivery(t *testing.T) {
 	})
 
 	pingPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		return p.ChannelID == cfg.Discord.PingChannelID
+		c, _ := p.Payload["content"].(string)
+		return p.ChannelID == cfg.Discord.Channels["general"] && strings.Contains(c, "Notify: Slack deploy failures")
 	})
-	embeds, _ := pingPost.Payload["embeds"].([]any)
-	if len(embeds) == 0 {
-		t.Fatalf("expected embed on #pings message, got %+v", pingPost.Payload)
-	}
-	footerText, _ := embeds[0].(map[string]any)["footer"].(map[string]any)["text"].(string)
-	if !strings.Contains(footerText, "Slack deploy failures") {
-		t.Fatalf("expected job title in #pings embed footer, got %q", footerText)
+	if flags, _ := pingPost.Payload["flags"].(float64); int(flags) != 0 {
+		t.Fatalf("expected loud notification (no flags: 4096) for matched notify job, got %v", pingPost.Payload["flags"])
 	}
 
 	// Wait briefly for finalizeMatchedNotifyJobs background update.
@@ -687,19 +682,19 @@ func TestNotifyJobRoutingActionsAndAutoTopicMatching(t *testing.T) {
 		ID: wakeJob.ID, Title: wakeJob.Title, RoutingAction: NotifyJobActionWake,
 	}}})
 	cfgOptIn := eng.Config()
-	cfgOptIn.Discord.PingChannelID = "555555555555555555"
+	cfgOptIn.Discord.Channels = map[string]string{"general": "777777777777777777"}
 	cfgOptIn.Events.Alerting.DefaultPolicy.DiscordPing = "opt_in"
 	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 	dWake := eng.resolveTurnDiscordDelivery(t.Context(), cfgOptIn, *genCh, turnOptions{
 		TriggerSource: "event", MatchedNotifyJobs: matchedJobs,
 	}, "Handled mention", nil, false, daytime)
-	if dWake.SendPing {
-		t.Fatalf("expected routing_action=wake NOT to force sacred ping under opt_in, got %+v", dWake)
+	if dWake.Notify {
+		t.Fatalf("expected routing_action=wake NOT to force loud notification under opt_in, got %+v", dWake)
 	}
 	dNotify := eng.resolveTurnDiscordDelivery(t.Context(), cfgOptIn, *genCh, turnOptions{
 		TriggerSource: "event", MatchedNotifyJobs: []MatchedNotifyJob{{ID: wakeJob.ID, Title: wakeJob.Title, RoutingAction: NotifyJobActionNotify}},
 	}, "Alert", nil, false, daytime)
-	if !dNotify.SendPing {
-		t.Fatalf("expected routing_action=notify to force sacred ping under opt_in, got %+v", dNotify)
+	if !dNotify.Notify {
+		t.Fatalf("expected routing_action=notify to force loud notification under opt_in, got %+v", dNotify)
 	}
 }

@@ -258,7 +258,7 @@ type EventInboxConfig struct {
 	PullSources       []PullSourceConfig           `json:"pull_sources,omitempty"`
 }
 
-// ChannelAlertPolicy controls Discord #pings, per-channel notification loudness, and System-1 hints.
+// ChannelAlertPolicy controls per-channel Discord notification loudness (via flags: 4096) and System-1 hints.
 type ChannelAlertPolicy struct {
 	DiscordPing           string `json:"discord_ping,omitempty"`   // opt_in | smart | always | action_only | urgent_only | never
 	ChannelNotify         string `json:"channel_notify,omitempty"` // smart | silent | loud | off
@@ -320,8 +320,6 @@ type NotificationsConfig struct {
 const (
 	// DefaultDiscordCategoryName is the Discord server category used to group auto-synced Fleet channels.
 	DefaultDiscordCategoryName = "Fleet Assistant"
-	// DefaultDiscordPingChannelName is the unmuted Discord alert channel for approvals, errors, and done pings.
-	DefaultDiscordPingChannelName = "pings"
 	// DefaultDiscordAsyncPingMinSec is the elapsed turn duration threshold for Web-to-Discord done pings.
 	DefaultDiscordAsyncPingMinSec = 30
 )
@@ -333,8 +331,6 @@ type DiscordConfig struct {
 	AuthorizedUserID    string            `json:"authorized_user_id,omitempty"`
 	GuildID             string            `json:"guild_id,omitempty"`
 	CategoryName        string            `json:"category_name,omitempty"`
-	PingChannelID       string            `json:"ping_channel_id,omitempty"`
-	PingChannelName     string            `json:"ping_channel_name,omitempty"`
 	AutoSyncChannels    *bool             `json:"auto_sync_channels,omitempty"`
 	Channels            map[string]string `json:"channels,omitempty"`
 	AllowApprovals      *bool             `json:"allow_approvals,omitempty"`
@@ -2149,8 +2145,6 @@ func normalizeDiscordConfig(d DiscordConfig) DiscordConfig {
 	d.AuthorizedUserID = strings.TrimSpace(d.AuthorizedUserID)
 	d.GuildID = strings.TrimSpace(d.GuildID)
 	d.CategoryName = cmp.Or(strings.TrimSpace(d.CategoryName), DefaultDiscordCategoryName)
-	d.PingChannelID = strings.TrimSpace(d.PingChannelID)
-	d.PingChannelName = cmp.Or(sanitizeFleetChannelID(d.PingChannelName), DefaultDiscordPingChannelName)
 	d.FleetBaseURL = strings.TrimRight(strings.TrimSpace(d.FleetBaseURL), "/")
 	if d.AutoSyncChannels == nil {
 		t := true
@@ -2201,9 +2195,6 @@ func ValidateDiscordConfig(d DiscordConfig) error {
 	}
 	if d.GuildID != "" && !discordSnowflakeRE.MatchString(d.GuildID) {
 		return newErr("discord.guild_id must be a numeric Discord server ID (15-22 digits)", http.StatusBadRequest)
-	}
-	if d.PingChannelID != "" && !discordSnowflakeRE.MatchString(d.PingChannelID) {
-		return newErr("discord.ping_channel_id must be a numeric Discord channel ID (15-22 digits)", http.StatusBadRequest)
 	}
 	for ch, id := range d.Channels {
 		if !discordSnowflakeRE.MatchString(id) {

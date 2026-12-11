@@ -17,10 +17,69 @@ type TurnAlertOverride struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// NotificationKind identifies the source surface evaluated by the unified notification flowchart.
+type NotificationKind string
+
+const (
+	NotifyKindTurn     NotificationKind = "turn"
+	NotifyKindOutbox   NotificationKind = "outbox"
+	NotifyKindApproval NotificationKind = "approval"
+)
+
+// NotificationAction describes the resolved delivery action from the unified notification flowchart.
+type NotificationAction string
+
+const (
+	NotifyActionDrop   NotificationAction = "drop"
+	NotifyActionSilent NotificationAction = "silent"
+	NotifyActionDefer  NotificationAction = "defer"
+	NotifyActionNotify NotificationAction = "notify"
+	NotifyActionUrgent NotificationAction = "urgent"
+)
+
+// NotificationEvalInput holds all signals consumed by evaluateNotificationFlowchart.
+type NotificationEvalInput struct {
+	Kind             NotificationKind
+	ChannelID        string
+	TriggerSource    string
+	Priority         string
+	Actionable       bool
+	TimeSensitive    bool
+	Urgent           bool
+	FYI              bool
+	ExplicitOptIn    bool
+	BypassQuietHours bool
+	TurnStaticAllow  bool
+	TurnAlert        *TurnAlertOverride
+	HasDiscordCh     bool
+	MirrorAllowed    bool
+	ReadInUI         bool
+	WebViewingTarget bool
+	WebActiveOther   bool
+	QuietHours       bool
+	ChannelPolicy    ChannelAlertPolicy
+	Now              time.Time
+	ExpiresAt        time.Time
+	BaseReason       string
+}
+
+// NotificationDecision is the single authoritative output for Discord, outbox, and webhook delivery.
+type NotificationDecision struct {
+	Action            NotificationAction
+	PostToDiscord     bool
+	Silent            bool
+	Urgent            bool
+	MentionUser       bool
+	DeferToOutbox     bool
+	SuppressedByWebUI bool
+	Expired           bool
+	Reason            string
+}
+
 type discordDeliveryDecision struct {
 	Mirror               bool
 	SilentMirror         bool
-	SendPing             bool
+	Notify               bool
 	Urgent               bool
 	MentionUser          bool
 	DeferredByQuietHours bool
@@ -114,17 +173,15 @@ func (e *Engine) evaluateSmartPingWithSystem1(
 	questions := []DecisionQuestion{{
 		ID:   "alert_level",
 		Type: "choice",
-		Instructions: "Choose how loudly to alert the user on Discord for this Fleet assistant turn. " +
+		Instructions: "Choose how loudly to alert the user on Discord in this channel for this Fleet assistant turn. " +
 			"Respect channel_notes if provided. Pick one: " +
-			"silent (deliver quietly to channel mirror with no push notification), " +
-			"channel_only (audible message in the channel mirror only, no #pings cross-post), " +
-			"ping (post a concise alert to #pings), " +
-			"or urgent (urgent human blocker/outage needing immediate attention).",
+			"silent (deliver quietly to channel with flags: 4096 and no push notification), " +
+			"channel (audible notification in this channel), " +
+			"or urgent (urgent human blocker/outage needing immediate attention + @mention).",
 		Criteria: map[string]string{
-			"silent":       "FYI, routine progress, background waiting, or user is already viewing Web Console and needs no push ping",
-			"channel_only": "Moderate update relevant to this channel without interrupting #pings",
-			"ping":         "Actionable user request, stuck agent needing approval/answer, or important completion",
-			"urgent":       "Critical failure, security/infra outage, or immediate blocker requiring urgent attention",
+			"silent":  "FYI, routine progress, background waiting, or user is already viewing Fleet UI and needs no push ping",
+			"channel": "Actionable user request, stuck agent needing approval/answer, or important completion",
+			"urgent":  "Critical failure, security/infra outage, or immediate blocker requiring urgent attention",
 		},
 	}}
 	dCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -142,39 +199,199 @@ func (e *Engine) evaluateSmartPingWithSystem1(
 	}
 	choice := strings.ToLower(strings.TrimSpace(ans["alert_level"].Value))
 	switch choice {
-	case "silent", "channel_only", "ping", "urgent":
+	case "silent", "channel", "channel_only", "ping", "urgent":
 		return choice, "system1:" + choice
 	default:
 		return "", ""
 	}
 }
 
-type resolvedPingState struct {
-	staticPing bool
-	baseSilent bool
-	actionable bool
-	urgent     bool
-	reason     string
+func resolveAwakeUrgency(in NotificationEvalInput) bool {
+	if in.TurnAlert == nil {
+		return in.Urgent
+	}
+	switch strings.ToLower(strings.TrimSpace(in.TurnAlert.Level)) {
+	case "urgent":
+		return true
+	case "silent":
+		return false
+	default:
+		return in.Urgent
+	}
 }
 
-func (e *Engine) applyAlertLevelChoice(hasPingCh bool, st *resolvedPingState, level, reason string) {
-	st.reason = reason
-	switch strings.ToLower(strings.TrimSpace(level)) {
+func evaluateTurnAlertOverride(ta *TurnAlertOverride, urgent bool) (loud, nextUrgent bool, reason string, handled bool) {
+	if ta == nil {
+		return false, urgent, "", false
+	}
+	lvl := strings.ToLower(strings.TrimSpace(ta.Level))
+	r := cmp.Or(strings.TrimSpace(ta.Reason), "turn_alert:"+lvl)
+	switch lvl {
 	case "silent":
-		st.staticPing = false
-		st.baseSilent = true
-		st.urgent = false
-	case "channel", "channel_only":
-		st.staticPing = false
-		st.baseSilent = false
-		st.actionable = true
-	case "ping":
-		st.staticPing = hasPingCh
-		st.actionable = true
+		return false, false, r, true
+	case "channel", "channel_only", "ping":
+		return true, urgent, r, true
 	case "urgent":
-		st.staticPing = hasPingCh
-		st.actionable = true
-		st.urgent = true
+		return true, true, r, true
+	default:
+		return false, urgent, "", false
+	}
+}
+
+func outboxLoudByDefault(in NotificationEvalInput, urgent bool) bool {
+	return in.Kind == NotifyKindOutbox && !in.FYI && (urgent || in.Actionable || in.TimeSensitive)
+}
+
+func evaluateDiscordPingPolicy(in NotificationEvalInput, urgent bool, baseReason string) (loud bool, reason string) {
+	switch in.ChannelPolicy.DiscordPing {
+	case "never":
+		return false, "policy:never"
+	case "opt_in":
+		loud = in.ExplicitOptIn || in.Kind == NotifyKindApproval || outboxLoudByDefault(in, urgent)
+		if loud && in.BaseReason != "" {
+			return true, in.BaseReason
+		}
+		return loud, "policy:opt_in"
+	case "urgent_only":
+		return urgent, "policy:urgent_only"
+	case "action_only":
+		return urgent || in.Actionable || in.ExplicitOptIn || in.Kind == NotifyKindApproval, "policy:action_only"
+	case "always":
+		return !in.FYI, "policy:always"
+	default:
+		loud = urgent || in.ExplicitOptIn || in.TurnStaticAllow || in.Kind == NotifyKindApproval || outboxLoudByDefault(in, urgent)
+		return loud, baseReason
+	}
+}
+
+func evaluateAwakePolicy(in NotificationEvalInput) (loud, urgent bool, reason string) {
+	urgent = resolveAwakeUrgency(in)
+	baseReason := cmp.Or(strings.TrimSpace(in.BaseReason), "default")
+	switch in.ChannelPolicy.ChannelNotify {
+	case "silent":
+		return false, urgent, "channel_notify:silent"
+	case "loud":
+		return true, urgent, "channel_notify:loud"
+	}
+	if l, u, r, ok := evaluateTurnAlertOverride(in.TurnAlert, urgent); ok {
+		return l, u, r
+	}
+	if in.TriggerSource == "discord" {
+		return true, urgent, "discord_reply"
+	}
+	loud, reason = evaluateDiscordPingPolicy(in, urgent, baseReason)
+	return loud, urgent, reason
+}
+
+func evaluateQuietHoursDecision(in NotificationEvalInput, postAllowed, loudAwake, urgent bool) NotificationDecision {
+	if in.Kind == NotifyKindApproval {
+		return NotificationDecision{
+			Action:        NotifyActionSilent,
+			PostToDiscord: postAllowed,
+			Silent:        true,
+			Urgent:        true,
+			Reason:        "quiet_hours_silent",
+		}
+	}
+	if !loudAwake {
+		return NotificationDecision{
+			Action:        NotifyActionSilent,
+			PostToDiscord: postAllowed,
+			Silent:        true,
+			Urgent:        urgent,
+			Reason:        "quiet_hours_silent",
+		}
+	}
+	post := postAllowed && in.Kind != NotifyKindOutbox
+	return NotificationDecision{
+		Action:        NotifyActionDefer,
+		PostToDiscord: post,
+		Silent:        true,
+		Urgent:        urgent,
+		DeferToOutbox: true,
+		Reason:        "quiet_hours_deferred",
+	}
+}
+
+func evaluateWebActivitySuppression(in NotificationEvalInput, postAllowed, urgent bool) (NotificationDecision, bool) {
+	bypassWebGate := in.TriggerSource == "discord" ||
+		in.ExplicitOptIn ||
+		in.ChannelPolicy.DiscordPing == "always" ||
+		in.ChannelPolicy.ChannelNotify == "loud"
+	if bypassWebGate || (urgent && in.TimeSensitive) {
+		return NotificationDecision{}, false
+	}
+	var reason string
+	if in.WebViewingTarget {
+		reason = "web_viewing_target"
+	} else if in.WebActiveOther {
+		reason = "web_active_ui"
+	}
+	if reason == "" {
+		return NotificationDecision{}, false
+	}
+	return NotificationDecision{
+		Action:            NotifyActionSilent,
+		PostToDiscord:     postAllowed,
+		Silent:            true,
+		Urgent:            urgent,
+		SuppressedByWebUI: true,
+		Reason:            reason,
+	}, true
+}
+
+func evaluateNotificationFlowchart(in NotificationEvalInput, authorizedUserID string) NotificationDecision {
+	now := cmp.Or(in.Now, time.Now())
+	if !in.ExpiresAt.IsZero() && !now.Before(in.ExpiresAt) {
+		return NotificationDecision{Action: NotifyActionDrop, Expired: true, Reason: "expired"}
+	}
+	if in.ChannelPolicy.ChannelNotify == "off" || (in.Kind == NotifyKindTurn && !in.MirrorAllowed) {
+		return NotificationDecision{Action: NotifyActionDrop, Reason: "channel_off"}
+	}
+	if in.ReadInUI {
+		if in.Kind == NotifyKindTurn {
+			return NotificationDecision{
+				Action:        NotifyActionSilent,
+				PostToDiscord: in.MirrorAllowed && in.HasDiscordCh,
+				Silent:        true,
+				Reason:        "read_in_ui",
+			}
+		}
+		return NotificationDecision{Action: NotifyActionDrop, Reason: "read_in_ui"}
+	}
+
+	loudAwake, urgent, policyReason := evaluateAwakePolicy(in)
+	postAllowed := in.HasDiscordCh && (in.Kind != NotifyKindTurn || in.MirrorAllowed)
+	allowQuietBypass := (urgent && boolPtrVal(in.ChannelPolicy.AllowQuietHoursBypass, false)) || in.BypassQuietHours
+	if in.QuietHours && !allowQuietBypass && in.TriggerSource != "discord" {
+		return evaluateQuietHoursDecision(in, postAllowed, loudAwake, urgent)
+	}
+	if webDec, suppressed := evaluateWebActivitySuppression(in, postAllowed, urgent); suppressed {
+		return webDec
+	}
+	if !loudAwake {
+		return NotificationDecision{
+			Action:        NotifyActionSilent,
+			PostToDiscord: postAllowed,
+			Silent:        true,
+			Urgent:        urgent,
+			Reason:        policyReason,
+		}
+	}
+	if urgent {
+		mention := boolPtrVal(in.ChannelPolicy.MentionOnUrgent, true) && strings.TrimSpace(authorizedUserID) != ""
+		return NotificationDecision{
+			Action:        NotifyActionUrgent,
+			PostToDiscord: postAllowed,
+			Urgent:        true,
+			MentionUser:   mention,
+			Reason:        policyReason,
+		}
+	}
+	return NotificationDecision{
+		Action:        NotifyActionNotify,
+		PostToDiscord: postAllowed,
+		Reason:        policyReason,
 	}
 }
 
@@ -203,72 +420,6 @@ func hasPingNotifyJob(jobs []MatchedNotifyJob) bool {
 	return false
 }
 
-func shouldPingOptIn(opts turnOptions) bool {
-	if hasPingNotifyJob(opts.MatchedNotifyJobs) || opts.NotifyOnDone || opts.CriticalSystemAlert {
-		return true
-	}
-	return opts.TurnAlert != nil && (opts.TurnAlert.Level == "ping" || opts.TurnAlert.Level == "urgent")
-}
-
-func resolveDiscordPingByPolicy(cfg Config, pol ChannelAlertPolicy, opts turnOptions, st resolvedPingState, quietNow bool) bool {
-	hasPingCh := strings.TrimSpace(cfg.Discord.PingChannelID) != ""
-	var sendPing bool
-	switch pol.DiscordPing {
-	case "never":
-		sendPing = false
-	case "opt_in":
-		sendPing = hasPingCh && shouldPingOptIn(opts)
-	case "urgent_only":
-		sendPing = hasPingCh && st.urgent
-	case "action_only":
-		sendPing = hasPingCh && (st.actionable || st.urgent)
-	case "always":
-		sendPing = hasPingCh && opts.TriggerSource != "discord" &&
-			opts.ProactiveDecision != "quiet_prep" && opts.ProactiveDecision != "fyi" && !opts.TopicResolvedInTurn
-	default:
-		sendPing = st.staticPing
-	}
-	bypassQuiet := (st.urgent && boolPtrVal(pol.AllowQuietHoursBypass, false)) || opts.NotifyOnDone
-	if quietNow && !bypassQuiet {
-		return false
-	}
-	return sendPing
-}
-
-func resolveMirrorVisibility(cfg Config, pol ChannelAlertPolicy, opts turnOptions, mirrorAllowed, sendPing, quietNow, bypassQuiet bool, st resolvedPingState) (mirror, silent bool) {
-	silent = st.baseSilent
-	switch pol.ChannelNotify {
-	case "off":
-		return false, true
-	case "silent":
-		return mirrorAllowed, true
-	case "loud":
-		return mirrorAllowed, quietNow && !bypassQuiet
-	default:
-		if quietNow && !bypassQuiet {
-			return mirrorAllowed, true
-		}
-		if sendPing {
-			// Avoid double-pinging both the channel mirror and #pings.
-			return mirrorAllowed, true
-		}
-		if opts.TurnAlert != nil && (opts.TurnAlert.Level == "channel" || opts.TurnAlert.Level == "urgent") {
-			return mirrorAllowed, false
-		}
-		if pol.DiscordPing == "opt_in" {
-			optedIn := hasPingNotifyJob(opts.MatchedNotifyJobs) || opts.NotifyOnDone || opts.CriticalSystemAlert
-			if optedIn && strings.TrimSpace(cfg.Discord.PingChannelID) == "" {
-				return mirrorAllowed, false
-			}
-			return mirrorAllowed, silent
-		}
-		if st.actionable && strings.TrimSpace(cfg.Discord.PingChannelID) == "" {
-			return mirrorAllowed, false
-		}
-		return mirrorAllowed, silent
-	}
-}
-
 func hasUrgentMatchedJob(jobs []MatchedNotifyJob) bool {
 	for _, mj := range jobs {
 		if strings.EqualFold(strings.TrimSpace(mj.Priority), "urgent") {
@@ -278,30 +429,77 @@ func hasUrgentMatchedJob(jobs []MatchedNotifyJob) bool {
 	return false
 }
 
-func initialResolvedPingState(cfg Config, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time) resolvedPingState {
-	hasPingCh := strings.TrimSpace(cfg.Discord.PingChannelID) != ""
-	hasMatchedJobs := hasPingNotifyJob(opts.MatchedNotifyJobs)
-	st := resolvedPingState{
-		staticPing: shouldSendDiscordPingForTurn(cfg.Discord, cfg.Events, opts, content, widgets, webViewing, now),
-		baseSilent: shouldSilentMirror(cfg.Discord, cfg.Events.Proactive, opts),
-		actionable: hasMatchedJobs ||
-			opts.NotifyOnDone ||
-			opts.CriticalSystemAlert ||
-			opts.ProactiveDecision == "suggest" ||
-			opts.ProactiveDecision == "escalate" ||
-			hasActionableChoiceWidgets(widgets) ||
-			((opts.TriggerSource == "heartbeat" || opts.TriggerSource == "event_digest") && isBriefingTurnActionable(content, widgets)),
-		urgent: opts.ProactiveDecision == "escalate" || hasUrgentMatchedJob(opts.MatchedNotifyJobs) || opts.CriticalSystemAlert,
-		reason: "default",
+func mapSystem1ChoiceToTurnAlert(choice, gateReason string) *TurnAlertOverride {
+	switch strings.ToLower(strings.TrimSpace(choice)) {
+	case "silent":
+		return &TurnAlertOverride{Level: "silent", Reason: gateReason}
+	case "channel", "channel_only", "ping":
+		return &TurnAlertOverride{Level: "channel", Reason: gateReason}
+	case "urgent":
+		return &TurnAlertOverride{Level: "urgent", Reason: gateReason}
+	default:
+		return nil
 	}
+}
+
+func isActionableTurnInput(opts turnOptions, content string, widgets []WidgetPayload, explicitOptIn bool) bool {
+	if explicitOptIn ||
+		opts.ProactiveDecision == "suggest" ||
+		opts.ProactiveDecision == "escalate" ||
+		hasActionableChoiceWidgets(widgets) {
+		return true
+	}
+	switch opts.TriggerSource {
+	case "agent_watch", "agent_handoff", "slack_delegation", "timer":
+		return true
+	case "event":
+		return opts.EventType == "agent.transition"
+	case "heartbeat", "event_digest":
+		return isBriefingTurnActionable(content, widgets)
+	default:
+		return false
+	}
+}
+
+func shouldRunSmartPingGate(cfg Config, pol ChannelAlertPolicy, opts turnOptions, hasMatchedJobs, staticAllow bool) bool {
+	return opts.TurnAlert == nil &&
+		smartPingGateEnabled(cfg.Events.Alerting) &&
+		pol.DiscordPing == "smart" &&
+		isProactiveSmartGateSource(opts.TriggerSource) &&
+		!opts.NotifyOnDone &&
+		!hasMatchedJobs &&
+		!opts.CriticalSystemAlert &&
+		opts.ProactiveDecision != "escalate" &&
+		staticAllow
+}
+
+func (e *Engine) resolveTurnPresenceState(now time.Time, channelID, topicID string, webViewing bool) (viewingTarget, activeOther bool) {
+	if e != nil && e.hasSubscribers() {
+		viewingTarget, activeOther = e.webPresenceState(now, "message", channelID, topicID)
+	}
+	if webViewing && !viewingTarget && !activeOther {
+		viewingTarget = true
+	}
+	return viewingTarget, activeOther
+}
+
+func applySilentWebMirrorOverride(cfg Config, pol ChannelAlertPolicy, opts turnOptions, turnAlert *TurnAlertOverride, explicitOptIn bool) (*TurnAlertOverride, bool) {
+	isWebTurn := opts.TriggerSource == "web" || opts.TriggerSource == "chat" || opts.TriggerSource == ""
+	if isWebTurn && cfg.Discord.SilentWebMirrors != nil && !*cfg.Discord.SilentWebMirrors &&
+		turnAlert == nil && pol.ChannelNotify == "smart" && pol.DiscordPing != "never" {
+		return &TurnAlertOverride{Level: "channel", Reason: "silent_web_mirrors_off"}, true
+	}
+	return turnAlert, explicitOptIn
+}
+
+func turnBaseAlertReason(opts turnOptions, hasMatchedJobs bool) string {
 	if hasMatchedJobs {
-		st.staticPing = hasPingCh
-		st.reason = "notify_job:" + matchedNotifyJobTitles(opts.MatchedNotifyJobs)
-	} else if opts.CriticalSystemAlert {
-		st.staticPing = hasPingCh
-		st.reason = "critical_system_alert"
+		return "notify_job:" + matchedNotifyJobTitles(opts.MatchedNotifyJobs)
 	}
-	return st
+	if opts.CriticalSystemAlert {
+		return "critical_system_alert"
+	}
+	return "default"
 }
 
 func (e *Engine) resolveTurnDiscordDelivery(
@@ -316,47 +514,56 @@ func (e *Engine) resolveTurnDiscordDelivery(
 ) discordDeliveryDecision {
 	pol := effectiveChannelAlertPolicy(cfg.Events.Alerting, ch.ID)
 	quietNow := inQuietHours(cfg.Events, now)
-	mirrorAllowed := cfg.Discord.Channels[ch.ID] != "" &&
+	hasDiscordCh := resolveDiscordTargetChannelID(cfg.Discord, ch.ID, false) != ""
+	mirrorAllowed := hasDiscordCh &&
 		(opts.TriggerSource == "discord" || cfg.Discord.MirrorWebTurns == nil || *cfg.Discord.MirrorWebTurns)
-	hasPingCh := strings.TrimSpace(cfg.Discord.PingChannelID) != ""
-	st := initialResolvedPingState(cfg, opts, content, widgets, webViewing, now)
 
-	if opts.TurnAlert != nil {
-		e.applyAlertLevelChoice(hasPingCh, &st, opts.TurnAlert.Level, cmp.Or(opts.TurnAlert.Reason, "turn_alert:"+opts.TurnAlert.Level))
-	} else if smartPingGateEnabled(cfg.Events.Alerting) &&
-		pol.DiscordPing == "smart" &&
-		isProactiveSmartGateSource(opts.TriggerSource) &&
-		!opts.NotifyOnDone &&
-		!hasPingNotifyJob(opts.MatchedNotifyJobs) &&
-		!opts.CriticalSystemAlert &&
-		opts.ProactiveDecision != "escalate" &&
-		st.staticPing {
+	hasMatchedJobs := hasPingNotifyJob(opts.MatchedNotifyJobs)
+	explicitOptIn := hasMatchedJobs || opts.NotifyOnDone || opts.CriticalSystemAlert ||
+		(opts.TurnAlert != nil && opts.TurnAlert.Level != "silent")
+	urgent := opts.ProactiveDecision == "escalate" || hasUrgentMatchedJob(opts.MatchedNotifyJobs) || opts.CriticalSystemAlert ||
+		(opts.TurnAlert != nil && opts.TurnAlert.Level == "urgent")
+	staticAllow := shouldSendDiscordPingForTurnCore(cfg.Discord, cfg.Events, opts, content, widgets, webViewing, now, true)
+
+	turnAlert := opts.TurnAlert
+	if shouldRunSmartPingGate(cfg, pol, opts, hasMatchedJobs, staticAllow) {
 		if choice, gateReason := e.evaluateSmartPingWithSystem1(ctx, ch, pol, opts, content, widgets, webViewing, quietNow); choice != "" {
-			e.applyAlertLevelChoice(hasPingCh, &st, choice, gateReason)
+			turnAlert = mapSystem1ChoiceToTurnAlert(choice, gateReason)
 		}
 	}
+	viewingTarget, activeOther := e.resolveTurnPresenceState(now, ch.ID, opts.TopicID, webViewing)
+	turnAlert, explicitOptIn = applySilentWebMirrorOverride(cfg, pol, opts, turnAlert, explicitOptIn)
 
-	sendPing := resolveDiscordPingByPolicy(cfg, pol, opts, st, quietNow)
-	deferredByQuietHours := false
-	if quietNow && !sendPing {
-		awakeState := st
-		awakeState.staticPing = shouldSendDiscordPingForTurnIgnoreQuiet(cfg.Discord, cfg.Events, opts, content, widgets, webViewing, now)
-		if opts.TurnAlert != nil {
-			e.applyAlertLevelChoice(hasPingCh, &awakeState, opts.TurnAlert.Level, st.reason)
-		}
-		deferredByQuietHours = resolveDiscordPingByPolicy(cfg, pol, opts, awakeState, false)
-	}
-	bypassQuiet := (st.urgent && boolPtrVal(pol.AllowQuietHoursBypass, false)) || opts.NotifyOnDone
-	mirror, silentMirror := resolveMirrorVisibility(cfg, pol, opts, mirrorAllowed, sendPing, quietNow, bypassQuiet, st)
-	mentionUser := st.urgent && boolPtrVal(pol.MentionOnUrgent, true) && strings.TrimSpace(cfg.Discord.AuthorizedUserID) != ""
+	dec := evaluateNotificationFlowchart(NotificationEvalInput{
+		Kind:             NotifyKindTurn,
+		ChannelID:        ch.ID,
+		TriggerSource:    opts.TriggerSource,
+		Actionable:       isActionableTurnInput(opts, content, widgets, explicitOptIn),
+		TimeSensitive:    urgent || opts.TriggerSource == "agent_watch" || opts.TriggerSource == "timer",
+		Urgent:           urgent,
+		FYI:              opts.ProactiveDecision == "quiet_prep" || opts.ProactiveDecision == "fyi" || opts.TopicResolvedInTurn,
+		ExplicitOptIn:    explicitOptIn,
+		BypassQuietHours: opts.NotifyOnDone,
+		TurnStaticAllow:  staticAllow,
+		TurnAlert:        turnAlert,
+		HasDiscordCh:     hasDiscordCh,
+		MirrorAllowed:    mirrorAllowed,
+		WebViewingTarget: viewingTarget,
+		WebActiveOther:   activeOther,
+		QuietHours:       quietNow,
+		ChannelPolicy:    pol,
+		Now:              now,
+		BaseReason:       turnBaseAlertReason(opts, hasMatchedJobs),
+	}, cfg.Discord.AuthorizedUserID)
+
 	return discordDeliveryDecision{
-		Mirror:               mirror,
-		SilentMirror:         silentMirror,
-		SendPing:             sendPing,
-		Urgent:               st.urgent,
-		MentionUser:          mentionUser,
-		DeferredByQuietHours: deferredByQuietHours,
-		Reason:               st.reason,
+		Mirror:               dec.PostToDiscord,
+		SilentMirror:         dec.Silent,
+		Notify:               dec.PostToDiscord && !dec.Silent,
+		Urgent:               dec.Urgent,
+		MentionUser:          dec.MentionUser,
+		DeferredByQuietHours: dec.DeferToOutbox,
+		Reason:               dec.Reason,
 	}
 }
 
@@ -369,7 +576,7 @@ func (e *Engine) execSetTurnAlertTool(args map[string]any, tctx *toolExecContext
 	}
 	reason := truncateText(strings.TrimSpace(strArg(args, "reason")), 200)
 	if level == "urgent" && isUntrustedEventTurn(tctx) {
-		level = "ping"
+		level = "channel"
 	}
 	if tctx != nil && tctx.TurnAlert != nil {
 		*tctx.TurnAlert = &TurnAlertOverride{Level: level, Reason: reason}
@@ -499,8 +706,6 @@ func (e *Engine) execAssistantConfigAlertsTool(ctx context.Context, args map[str
 			"channel_routes":              cfg.Events.ChannelRoutes,
 			"discord_alerting": map[string]any{
 				"enabled":                cfg.Discord.Enabled,
-				"ping_channel_id":        cfg.Discord.PingChannelID,
-				"ping_channel_name":      cfg.Discord.PingChannelName,
 				"silent_web_mirrors":     cfg.Discord.SilentWebMirrors,
 				"async_ping_min_seconds": cfg.Discord.AsyncPingMinSeconds,
 			},

@@ -151,7 +151,6 @@ func TestWidgetActionDiscordClickUpdatesSiblingAndPreventsReplay(t *testing.T) {
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	}, disc)
-	cfg.Discord.PingChannelID = "777777777777777777"
 	noSilent := false
 	cfg.Discord.SilentWebMirrors = &noSilent
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
@@ -186,46 +185,43 @@ func TestWidgetActionDiscordClickUpdatesSiblingAndPreventsReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Wait for both mirror (#general) and ping (#pings) posts.
-	var mirrorPost, pingPost recordedDiscordPost
-	for mirrorPost.ChannelID == "" || pingPost.ChannelID == "" {
-		select {
-		case p := <-disc.postCh:
-			switch p.ChannelID {
-			case "555555555555555555":
-				mirrorPost = p
-			case "777777777777777777":
-				pingPost = p
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for mirror+ping posts (mirror=%q ping=%q)", mirrorPost.ChannelID, pingPost.ChannelID)
-		}
+	// Wait for loud in-channel post (#general).
+	mirrorPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		c, _ := p.Payload["content"].(string)
+		return p.ChannelID == "555555555555555555" && strings.Contains(c, "Ready to deploy?")
+	})
+	if flags, _ := mirrorPost.Payload["flags"].(float64); int(flags) != 0 {
+		t.Fatalf("expected loud channel notification (no flags: 4096), got %v", mirrorPost.Payload["flags"])
 	}
 	msgs, _ := eng.store.ListMessagesByTopic("general", top.ID, 10)
 	srcMsg := msgs[0]
-	refs := waitForExternalRefsCount(t, eng, srcMsg.ID, 2)
-	var pingExtID, mirrorExtID string
-	for _, r := range refs {
-		switch r.ExternalChannelID {
-		case "777777777777777777":
-			pingExtID = r.ExternalID
-		case "555555555555555555":
-			mirrorExtID = r.ExternalID
-		}
+	refs := waitForExternalRefsCount(t, eng, srcMsg.ID, 1)
+	mirrorExtID := refs[0].ExternalID
+	if mirrorExtID == "" {
+		t.Fatalf("expected external channel ref populated, got %+v", refs)
 	}
-	if pingExtID == "" || mirrorExtID == "" {
-		t.Fatalf("expected both external channel refs populated, got %+v", refs)
+	siblingExtID := "sibling-ext-1"
+	if err := eng.store.RecordExternalMessageRefWithMeta(ExternalMessageRef{
+		Source:            "discord",
+		ExternalID:        siblingExtID,
+		ExternalChannelID: "555555555555555555",
+		MessageID:         srcMsg.ID,
+		ChannelID:         "general",
+		TopicID:           top.ID,
+		HasComponents:     true,
+	}); err != nil {
+		t.Fatal(err)
 	}
 
-	// Click "Deploy" from the #pings Discord message.
-	row1 := pingPost.Payload["components"].([]any)[0].(map[string]any)["components"].([]any)
+	// Click "Deploy" from the Discord message.
+	row1 := mirrorPost.Payload["components"].([]any)[0].(map[string]any)["components"].([]any)
 	deployCustomID := row1[0].(map[string]any)["custom_id"].(string)
 	_ = disc.SendGatewayJSON(map[string]any{
 		"op": 0, "t": "INTERACTION_CREATE", "s": 2,
 		"d": map[string]any{
 			"id": "inter-1", "type": 3, "token": "tok-1",
-			"channel_id": "777777777777777777",
-			"message":    map[string]any{"id": pingExtID, "content": "Ready to deploy?"},
+			"channel_id": "555555555555555555",
+			"message":    map[string]any{"id": mirrorExtID, "content": "Ready to deploy?"},
 			"user":       map[string]any{"id": "222222222222222222"},
 			"data":       map[string]any{"custom_id": deployCustomID},
 		},
@@ -236,9 +232,9 @@ func TestWidgetActionDiscordClickUpdatesSiblingAndPreventsReplay(t *testing.T) {
 		t.Fatalf("expected type 7 UPDATE_MESSAGE, got %+v", cb1.Payload)
 	}
 
-	// Sibling mirror copy in #general receives PATCH disabling buttons; #pings copy was skipped.
+	// Sibling Discord ref receives PATCH disabling buttons; clicked copy was skipped.
 	patch := waitForDiscordPatch(t, disc.patchCh, 5*time.Second, func(p recordedDiscordPatch) bool {
-		return p.ChannelID == "555555555555555555" && p.MessageID == mirrorExtID
+		return p.ChannelID == "555555555555555555" && p.MessageID == siblingExtID
 	})
 	patchRows := patch.Payload["components"].([]any)
 	row1Btns := patchRows[0].(map[string]any)["components"].([]any)
@@ -261,13 +257,13 @@ func TestWidgetActionDiscordClickUpdatesSiblingAndPreventsReplay(t *testing.T) {
 		t.Fatalf("unexpected SSE channel: %+v", sseEv)
 	}
 
-	// Replay / double-click on the stale mirror message does NOT enqueue a second reply and self-heals with type 7.
+	// Replay / double-click on the sibling message does NOT enqueue a second reply and self-heals with type 7.
 	_ = disc.SendGatewayJSON(map[string]any{
 		"op": 0, "t": "INTERACTION_CREATE", "s": 3,
 		"d": map[string]any{
 			"id": "inter-2", "type": 3, "token": "tok-2",
 			"channel_id": "555555555555555555",
-			"message":    map[string]any{"id": mirrorExtID, "content": "Ready to deploy?"},
+			"message":    map[string]any{"id": siblingExtID, "content": "Ready to deploy?"},
 			"user":       map[string]any{"id": "222222222222222222"},
 			"data":       map[string]any{"custom_id": deployCustomID},
 		},

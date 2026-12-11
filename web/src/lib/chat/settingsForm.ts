@@ -100,8 +100,6 @@ function buildDiscordFormFields(cfg: AssistantConfig) {
     discUserId: discCfg.authorized_user_id || '',
     discGuildId: discCfg.guild_id || '',
     discCategoryName: discCfg.category_name || 'Fleet Assistant',
-    discPingName: discCfg.ping_channel_name || 'pings',
-    discPingId: discCfg.ping_channel_id || '',
     discAsyncPingSec: String(discCfg.async_ping_min_seconds ?? 30),
     discChannelsJson: JSON.stringify(discCfg.channels || {}, null, 2),
   };
