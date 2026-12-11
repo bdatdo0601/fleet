@@ -340,12 +340,6 @@ func deriveTopicMuteSpec(t Topic, bindings []TopicBinding) (source, target, labe
 	source = "ops"
 	for _, b := range bindings {
 		switch b.Provider {
-		case "slack":
-			source = "slack"
-			if chID := strings.TrimSpace(b.ChannelID); chID != "" {
-				acct := cmp.Or(strings.TrimSpace(b.Account), "default")
-				return source, fmt.Sprintf("slack:%s:%s*", acct, chID), "Mute Slack channel"
-			}
 		case "github":
 			source = "github"
 			if subj := strings.TrimSpace(b.Subject); subj != "" {
@@ -360,6 +354,12 @@ func deriveTopicMuteSpec(t Topic, bindings []TopicBinding) (source, target, labe
 			source = "agent"
 			if subj := strings.TrimSpace(b.Subject); subj != "" {
 				return source, subj, "Mute session"
+			}
+		default:
+			if chID := strings.TrimSpace(b.ChannelID); chID != "" {
+				prov := cmp.Or(strings.TrimSpace(b.Provider), "external")
+				acct := cmp.Or(strings.TrimSpace(b.Account), "default")
+				return prov, fmt.Sprintf("%s:%s:%s*", prov, acct, chID), "Mute channel"
 			}
 		}
 	}

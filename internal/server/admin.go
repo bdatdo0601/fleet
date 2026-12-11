@@ -265,7 +265,6 @@ func appendAdminOverviewFields(payload map[string]any, fleet *core.Fleet, tlsMgr
 	if err != nil {
 		return nil, err
 	}
-	slkSummary := buildSlackerSummary(fleet)
 	payload["devices"] = devSummary
 	payload["ca"] = caInfo
 	payload["settings"] = settings
@@ -292,7 +291,6 @@ func appendAdminOverviewFields(payload map[string]any, fleet *core.Fleet, tlsMgr
 			degraded = append(degraded, h)
 		}
 	}
-	payload["slacker"] = slkSummary
 	payload["nodes"] = map[string]any{"online": onlineNodes, "total": len(nodes), "degraded": len(degraded)}
 	payload["degraded_devices"] = degraded
 	return payload, nil

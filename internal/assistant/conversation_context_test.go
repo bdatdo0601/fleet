@@ -3,109 +3,170 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 )
 
-func TestTopicSlackBindingsAndMerge(t *testing.T) {
+func makeConvPayload(provider, account, channelID, channelType, threadID, rootID, msgID, signal string, extra map[string]any) map[string]any {
+	conv := map[string]any{
+		"provider":     provider,
+		"account":      account,
+		"channel_id":   channelID,
+		"channel_type": channelType,
+		"thread_id":    threadID,
+		"root_id":      rootID,
+		"message_id":   msgID,
+		"signal":       signal,
+	}
+	maps.Copy(conv, extra)
+	return map[string]any{"conversation": conv}
+}
+
+func startTestConversationReadMCPServer(t *testing.T, onRead func(args map[string]any) map[string]any) (*httptest.Server, []plugins.Manifest) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"serverInfo":      map[string]any{"name": "slacker", "version": "1.0.0"},
+					"capabilities":    map[string]any{},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{
+						"name":        "read_messages",
+						"description": "Read conversation messages",
+						"inputSchema": map[string]any{"type": "object"},
+					}},
+				},
+			})
+		case "tools/call":
+			snap := onRead(req.Params.Arguments)
+			rawSnap, _ := json.Marshal(snap)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": string(rawSnap)}},
+				},
+			})
+		}
+	}))
+	t.Cleanup(srv.Close)
+	manifests := []plugins.Manifest{{
+		Name:         "slacker",
+		Version:      "1.0.0",
+		Capabilities: []string{plugins.CapabilityConversation},
+		MCP: &plugins.MCPConfig{
+			URL:       srv.URL,
+			Transport: "streamable-http",
+			Exposure:  "all_devices",
+		},
+		Conversation: &plugins.ConversationConfig{
+			Provider: "slack",
+			ReadTool: "mcp__slacker__read_messages",
+		},
+	}}
+	return srv, manifests
+}
+
+func TestTopicConversationBindingsMergeAndLifecycleEvents(t *testing.T) {
 	t.Parallel()
-	eng := openInboxTestEngine(t, &fakeDeps{})
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
 	ch, err := eng.store.GetChannel("work")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	tThread, err := eng.store.CreateTopic(Topic{
-		ChannelID:    ch.ID,
-		ContextEpoch: ch.ContextEpoch,
-		Title:        "Thread Issue",
-		Status:       TopicStatusOngoing,
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Thread Issue", Status: TopicStatusOngoing,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	tDM, err := eng.store.CreateTopic(Topic{
-		ChannelID:    ch.ID,
-		ContextEpoch: ch.ContextEpoch,
-		Title:        "DM Followup",
-		Status:       TopicStatusOngoing,
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "DM Followup", Status: TopicStatusOngoing,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	tMergeDst, err := eng.store.CreateTopic(Topic{
-		ChannelID:    ch.ID,
-		ContextEpoch: ch.ContextEpoch,
-		Title:        "Merged Dest",
-		Status:       TopicStatusOngoing,
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Merged Dest", Status: TopicStatusOngoing,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Root message starts without thread_ts; numeric TS comparison advances last_ts even across digit widths.
-	if err := eng.store.UpsertTopicBinding(TopicBinding{
-		TopicID:     tThread.ID,
+	// Numeric TS comparison advances last_ts even across digit widths and emits topic.binding.upserted on initial bind.
+	eng.bindTopicConversationContexts(tThread.ID, []TopicBinding{{
 		Provider:    "slack",
 		Account:     "work",
 		ChannelID:   "C1",
 		ChannelType: "channel",
 		RootTS:      "99.9",
 		LastTS:      "99.9",
-	}); err != nil {
-		t.Fatal(err)
-	}
+		ReadTool:    "mcp__slacker__read_messages",
+	}})
 	if err := eng.store.UpsertTopicBinding(TopicBinding{
-		TopicID:   tThread.ID,
-		Provider:  "slack",
-		Account:   "work",
-		ChannelID: "C1",
-		RootTS:    "99.9",
-		LastTS:    "100.2",
+		TopicID: tThread.ID, Provider: "slack", Account: "work", ChannelID: "C1", RootTS: "99.9", LastTS: "100.2",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	// Earlier TS should not regress last_ts.
 	if err := eng.store.UpsertTopicBinding(TopicBinding{
-		TopicID:   tThread.ID,
-		Provider:  "slack",
-		Account:   "work",
-		ChannelID: "C1",
-		RootTS:    "99.9",
-		LastTS:    "99.8",
+		TopicID: tThread.ID, Provider: "slack", Account: "work", ChannelID: "C1", RootTS: "99.9", LastTS: "99.8",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	bindings, err := eng.store.ListTopicBindings(tThread.ID)
-	if err != nil || len(bindings) != 1 || bindings[0].LastTS != "100.2" {
-		t.Fatalf("expected last_ts=100.2, got %+v (err=%v)", bindings, err)
+	if err != nil || len(bindings) != 1 || bindings[0].LastTS != "100.2" || bindings[0].ReadTool != "mcp__slacker__read_messages" {
+		t.Fatalf("expected last_ts=100.2 and read_tool preserved, got %+v (err=%v)", bindings, err)
 	}
 
-	// Reply in thread (thread_ts="99.9") matches root_ts="99.9".
-	matches, err := eng.store.FindOngoingTopicsBySlackBinding("work", "C1", "99.9", "100.3")
+	matches, err := eng.store.FindOngoingTopicsByConversation("slack", "work", "C1", "99.9", "100.3")
 	if err != nil || len(matches) != 1 || matches[0].TopicID != tThread.ID {
 		t.Fatalf("expected thread reply to match tThread, got %+v (err=%v)", matches, err)
 	}
 
-	// DM fallback matches open DM binding on same channel with newer message TS.
 	if err := eng.store.UpsertTopicBinding(TopicBinding{
-		TopicID:     tDM.ID,
-		Provider:    "slack",
-		Account:     "work",
-		ChannelID:   "D1",
-		ChannelType: "im",
-		RootTS:      "200.1",
-		LastTS:      "200.1",
+		TopicID: tDM.ID, Provider: "slack", Account: "work", ChannelID: "D1", ChannelType: "im", RootTS: "200.1", LastTS: "200.1",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	dmMatches, err := eng.store.FindOngoingTopicsBySlackBinding("work", "D1", "", "200.5")
+	dmMatches, err := eng.store.FindOngoingTopicsByConversation("slack", "work", "D1", "", "200.5")
 	if err != nil || len(dmMatches) != 1 || dmMatches[0].TopicID != tDM.ID {
 		t.Fatalf("expected DM fallback match, got %+v (err=%v)", dmMatches, err)
 	}
@@ -118,9 +179,27 @@ func TestTopicSlackBindingsAndMerge(t *testing.T) {
 	if err != nil || len(dstBindings) != 1 || dstBindings[0].RootTS != "99.9" {
 		t.Fatalf("expected merged topic bindings, got %+v (err=%v)", dstBindings, err)
 	}
+
+	// Closing tMergeDst emits topic.binding.closed.
+	done := TopicStatusDone
+	if _, err := eng.UpdateChannelTopic(t.Context(), tMergeDst.ID, TopicPatch{Status: &done}); err != nil {
+		t.Fatal(err)
+	}
+	var sawUpsert, sawClose bool
+	for _, ev := range deps.events {
+		switch ev.Type {
+		case "topic.binding.upserted":
+			sawUpsert = true
+		case "topic.binding.closed":
+			sawClose = true
+		}
+	}
+	if !sawUpsert || !sawClose {
+		t.Fatalf("expected topic.binding.upserted and topic.binding.closed, got %+v", deps.events)
+	}
 }
 
-func TestPendingBatchSlackDebounceCancelAndContext(t *testing.T) {
+func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 	t.Parallel()
 	var seenBatchEvents []string
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -165,16 +244,16 @@ func TestPendingBatchSlackDebounceCancelAndContext(t *testing.T) {
 
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-	// 1. DM buffered, then cancelled immediately by self :white_check_mark: reaction.
+	// 1. DM buffered, then cancelled immediately by self resolution reaction.
 	eng.enqueueProactiveBatch(events.Event{
-		ID: 1, Type: "slack.dm", Severity: "warn", Source: "slack:socket:work",
+		ID: 1, Type: "slack.dm", Severity: "warn", Source: "plugin:slacker",
 		Subject: "slack:work:D1:100.1", Title: "DM from Alice",
-		Payload: map[string]any{"account": "work", "channel_id": "D1", "channel_type": "im", "ts": "100.1"},
+		Payload: makeConvPayload("slack", "work", "D1", "im", "", "100.1", "100.1", "dm", map[string]any{"is_dm": true}),
 	}, t0)
-	if !eng.handlePendingBatchSlackUpdate(events.Event{
-		ID: 2, Type: "slack.reaction", Severity: "info", Source: "slack:socket:work",
+	if !eng.handlePendingBatchConversationUpdate(events.Event{
+		ID: 2, Type: "slack.reaction", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:D1:100.1",
-		Payload: map[string]any{"account": "work", "channel_id": "D1", "ts": "100.1", "self": true, "is_resolution": true, "reaction": "white_check_mark"},
+		Payload: makeConvPayload("slack", "work", "D1", "im", "", "100.1", "100.1", "reaction", map[string]any{"is_self": true, "is_resolution": true, "reaction": "white_check_mark"}),
 	}, t0.Add(10*time.Second)) {
 		t.Fatal("expected self resolution reaction to cancel buffered DM")
 	}
@@ -187,14 +266,14 @@ func TestPendingBatchSlackDebounceCancelAndContext(t *testing.T) {
 
 	// 2. DM buffered, then self reply attaches to pendingBatch and System-1 sees both events and returns sleep.
 	eng.enqueueProactiveBatch(events.Event{
-		ID: 3, Type: "slack.dm", Severity: "warn", Source: "slack:socket:work",
+		ID: 3, Type: "slack.dm", Severity: "warn", Source: "plugin:slacker",
 		Subject: "slack:work:D2:200.1", Title: "DM from Bob", Summary: "Can you approve?",
-		Payload: map[string]any{"account": "work", "channel_id": "D2", "channel_type": "im", "ts": "200.1"},
+		Payload: makeConvPayload("slack", "work", "D2", "im", "", "200.1", "200.1", "dm", map[string]any{"is_dm": true}),
 	}, t0)
-	if !eng.handlePendingBatchSlackUpdate(events.Event{
-		ID: 4, Type: "slack.self", Severity: "info", Source: "slack:socket:work",
+	if !eng.handlePendingBatchConversationUpdate(events.Event{
+		ID: 4, Type: "slack.self", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:D2:200.2", Summary: "Approved!",
-		Payload: map[string]any{"account": "work", "channel_id": "D2", "channel_type": "im", "ts": "200.2", "self": true},
+		Payload: makeConvPayload("slack", "work", "D2", "im", "", "200.2", "200.2", "self", map[string]any{"is_self": true}),
 	}, t0.Add(20*time.Second)) {
 		t.Fatal("expected self reply to attach to pendingBatch")
 	}
@@ -210,7 +289,7 @@ func TestPendingBatchSlackDebounceCancelAndContext(t *testing.T) {
 	}
 }
 
-func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
+func TestConversationTopicResolutionDeterministicAndSystem1(t *testing.T) {
 	t.Parallel()
 	var nextValue string
 	var nextProbs map[string]float64
@@ -230,20 +309,25 @@ func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
 	}))
 	defer llmSrv.Close()
 
-	deps := &fakeDeps{
-		slackReadFn: func(_ context.Context, _, channel, threadTS, _, _ string, _ int) (any, error) {
-			return map[string]any{
-				"account":    "work",
-				"channel_id": channel,
-				"thread_ts":  threadTS,
-				"messages": []map[string]any{
-					{"author_name": "Alice", "ts": "100.1", "text": "Need review on PR #5"},
-					{"author_name": "Me", "ts": "100.2", "text": "Looked at it"},
-				},
-			}, nil
-		},
+	_, manifests := startTestConversationReadMCPServer(t, func(args map[string]any) map[string]any {
+		return map[string]any{
+			"account":    "work",
+			"channel_id": args["channel"],
+			"thread_ts":  args["thread_ts"],
+			"messages": []map[string]any{
+				{"author_name": "Alice", "ts": "100.1", "text": "Need review on PR #5"},
+				{"author_name": "Me", "ts": "100.2", "text": "Looked at it"},
+			},
+		}
+	})
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	eng.SetPluginLoader(func(_ context.Context) (PluginSnapshot, error) {
+		return PluginSnapshot{Plugins: manifests}, nil
+	})
+	if err := eng.ReloadPlugins(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	eng := openInboxTestEngine(t, deps)
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
@@ -254,24 +338,14 @@ func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
 	ch, _ := eng.store.GetChannel("work")
 	makeBoundTopic := func(title, channelID, channelType, rootTS, threadTS string) Topic {
 		top, err := eng.store.CreateTopic(Topic{
-			ChannelID:    ch.ID,
-			ContextEpoch: ch.ContextEpoch,
-			Title:        title,
-			Status:       TopicStatusOngoing,
-			NeedsUser:    true,
+			ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: title, Status: TopicStatusOngoing, NeedsUser: true,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := eng.store.UpsertTopicBinding(TopicBinding{
-			TopicID:     top.ID,
-			Provider:    "slack",
-			Account:     "work",
-			ChannelID:   channelID,
-			ChannelType: channelType,
-			ThreadTS:    threadTS,
-			RootTS:      rootTS,
-			LastTS:      rootTS,
+			TopicID: top.ID, Provider: "slack", Account: "work", ChannelID: channelID, ChannelType: channelType,
+			ThreadTS: threadTS, RootTS: rootTS, LastTS: rootTS, ReadTool: "mcp__slacker__read_messages",
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -281,9 +355,9 @@ func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
 	// 1. Deterministic close on self :white_check_mark: reaction.
 	topReact := makeBoundTopic("React Close", "D10", "im", "10.1", "")
 	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 101, Type: "slack.reaction", Severity: "info", Source: "slack:socket:work",
+		ID: 101, Type: "slack.reaction", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:D10:10.1",
-		Payload: map[string]any{"account": "work", "channel_id": "D10", "ts": "10.1", "self": true, "is_resolution": true, "reaction": "white_check_mark"},
+		Payload: makeConvPayload("slack", "work", "D10", "im", "", "10.1", "10.1", "reaction", map[string]any{"is_self": true, "is_resolution": true, "reaction": "white_check_mark"}),
 	})
 	gotReact, _ := eng.store.GetTopic(topReact.ID)
 	if gotReact.Status != TopicStatusDone || gotReact.NeedsUser {
@@ -293,9 +367,9 @@ func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
 	// 2. Deterministic close on triggering message deletion.
 	topDel := makeBoundTopic("Delete Close", "C11", "channel", "20.1", "20.1")
 	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 102, Type: "slack.message_deleted", Severity: "info", Source: "slack:socket:work",
+		ID: 102, Type: "slack.message_deleted", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:C11:20.1",
-		Payload: map[string]any{"account": "work", "channel_id": "C11", "deleted_ts": "20.1", "thread_ts": "20.1"},
+		Payload: makeConvPayload("slack", "work", "C11", "channel", "20.1", "20.1", "20.1", "message_deleted", nil),
 	})
 	gotDel, _ := eng.store.GetTopic(topDel.ID)
 	if gotDel.Status != TopicStatusDone || gotDel.NeedsUser {
@@ -307,17 +381,17 @@ func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
 	nextValue = "resolved"
 	nextProbs = map[string]float64{"resolved": 0.90, "waiting_other": 0.05, "still_needs_user": 0.03, "ambiguous": 0.02}
 	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 103, Type: "slack.reply", Severity: "info", Source: "slack:socket:work",
+		ID: 103, Type: "slack.reply", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:C12:30.1", Summary: "Thanks, merged!",
-		Payload: map[string]any{"account": "work", "channel_id": "C12", "thread_ts": "30.1", "ts": "30.2"},
+		Payload: makeConvPayload("slack", "work", "C12", "channel", "30.1", "30.1", "30.2", "reply", nil),
 	})
 	gotSysRes, _ := eng.store.GetTopic(topSysRes.ID)
 	if gotSysRes.Status != TopicStatusDone || gotSysRes.NeedsUser {
 		t.Fatalf("expected System-1 resolved to close topic, got %+v", gotSysRes)
 	}
 	resMsgs, _ := eng.store.ListMessagesByTopic(ch.ID, topSysRes.ID, 5)
-	if len(resMsgs) == 0 || resMsgs[len(resMsgs)-1].Source != "slack_resolution" {
-		t.Fatalf("expected silent slack_resolution note, got %+v", resMsgs)
+	if len(resMsgs) == 0 || resMsgs[len(resMsgs)-1].Source != "conversation_resolution" {
+		t.Fatalf("expected silent conversation_resolution note, got %+v", resMsgs)
 	}
 
 	// 4. System-1 high-confidence waiting_other -> keeps ongoing, clears needs_user.
@@ -325,9 +399,9 @@ func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
 	nextValue = "waiting_other"
 	nextProbs = map[string]float64{"resolved": 0.05, "waiting_other": 0.85, "still_needs_user": 0.05, "ambiguous": 0.05}
 	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 104, Type: "slack.self", Severity: "info", Source: "slack:socket:work",
+		ID: 104, Type: "slack.self", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:D13:40.2", Summary: "Can you share the logs?",
-		Payload: map[string]any{"account": "work", "channel_id": "D13", "channel_type": "im", "ts": "40.2", "self": true},
+		Payload: makeConvPayload("slack", "work", "D13", "im", "", "40.2", "40.2", "self", map[string]any{"is_self": true}),
 	})
 	gotWait, _ := eng.store.GetTopic(topWait.ID)
 	if gotWait.Status != TopicStatusOngoing || gotWait.NeedsUser {
@@ -339,9 +413,9 @@ func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
 	nextValue = "still_needs_user"
 	nextProbs = map[string]float64{"resolved": 0.05, "waiting_other": 0.05, "still_needs_user": 0.85, "ambiguous": 0.05}
 	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 105, Type: "slack.reply", Severity: "info", Source: "slack:socket:work",
+		ID: 105, Type: "slack.reply", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:C14:50.1", Summary: "Ping, still waiting on your review",
-		Payload: map[string]any{"account": "work", "channel_id": "C14", "thread_ts": "50.1", "ts": "50.2"},
+		Payload: makeConvPayload("slack", "work", "C14", "channel", "50.1", "50.1", "50.2", "reply", nil),
 	})
 	gotStill, _ := eng.store.GetTopic(topStill.ID)
 	if gotStill.Status != TopicStatusOngoing || !gotStill.NeedsUser {
@@ -353,12 +427,12 @@ func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
 	nextValue = "resolved"
 	nextProbs = map[string]float64{"resolved": 0.55, "waiting_other": 0.10, "still_needs_user": 0.05, "ambiguous": 0.30}
 	ambigEv := events.Event{
-		ID: 106, Type: "slack.reply", Severity: "info", Source: "slack:socket:work",
+		ID: 106, Type: "slack.reply", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:C15:60.1", Summary: "Maybe done, checking one more thing",
-		Payload: map[string]any{"account": "work", "channel_id": "C15", "thread_ts": "60.1", "ts": "60.2"},
+		Payload: makeConvPayload("slack", "work", "C15", "channel", "60.1", "60.1", "60.2", "reply", nil),
 	}
 	eng.HandleBusEvent(t.Context(), ambigEv)
-	eng.HandleBusEvent(t.Context(), ambigEv) // Duplicate event for same TS should dedupe.
+	eng.HandleBusEvent(t.Context(), ambigEv)
 
 	gotAmbig, _ := eng.store.GetTopic(topAmbig.ID)
 	if gotAmbig.Status != TopicStatusOngoing || !gotAmbig.NeedsUser {
@@ -376,7 +450,7 @@ func TestSlackTopicResolutionDeterministicAndSystem1(t *testing.T) {
 	}
 }
 
-func TestBriefingDigestReconcilesLiveSlackTopics(t *testing.T) {
+func TestBriefingDigestReconcilesLiveConversationTopics(t *testing.T) {
 	t.Parallel()
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
@@ -394,20 +468,25 @@ func TestBriefingDigestReconcilesLiveSlackTopics(t *testing.T) {
 	}))
 	defer llmSrv.Close()
 
-	deps := &fakeDeps{
-		slackReadFn: func(_ context.Context, _, channel, threadTS, _, _ string, _ int) (any, error) {
-			return map[string]any{
-				"account":    "work",
-				"channel_id": channel,
-				"thread_ts":  threadTS,
-				"messages": []map[string]any{
-					{"author_name": "Alice", "ts": "300.1", "text": "Can you restart staging?"},
-					{"author_name": "Me", "ts": "300.2", "text": "Restarted, all green now!", "reactions": []map[string]any{{"name": "white_check_mark", "count": 1}}},
-				},
-			}, nil
-		},
+	_, manifests := startTestConversationReadMCPServer(t, func(args map[string]any) map[string]any {
+		return map[string]any{
+			"account":    "work",
+			"channel_id": args["channel"],
+			"thread_ts":  args["thread_ts"],
+			"messages": []map[string]any{
+				{"author_name": "Alice", "ts": "300.1", "text": "Can you restart staging?"},
+				{"author_name": "Me", "ts": "300.2", "text": "Restarted, all green now!", "reactions": []map[string]any{{"name": "white_check_mark", "count": 1}}},
+			},
+		}
+	})
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	eng.SetPluginLoader(func(_ context.Context) (PluginSnapshot, error) {
+		return PluginSnapshot{Plugins: manifests}, nil
+	})
+	if err := eng.ReloadPlugins(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	eng := openInboxTestEngine(t, deps)
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
@@ -417,30 +496,20 @@ func TestBriefingDigestReconcilesLiveSlackTopics(t *testing.T) {
 
 	ch, _ := eng.store.GetChannel("work")
 	top, err := eng.store.CreateTopic(Topic{
-		ChannelID:    ch.ID,
-		ContextEpoch: ch.ContextEpoch,
-		Title:        "Staging Restart DM",
-		Status:       TopicStatusOngoing,
-		NeedsUser:    true,
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Staging Restart DM", Status: TopicStatusOngoing, NeedsUser: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := eng.store.UpsertTopicBinding(TopicBinding{
-		TopicID:     top.ID,
-		Provider:    "slack",
-		Account:     "work",
-		ChannelID:   "D88",
-		ChannelType: "im",
-		RootTS:      "300.1",
-		LastTS:      "300.1",
+		TopicID: top.ID, Provider: "slack", Account: "work", ChannelID: "D88", ChannelType: "im", RootTS: "300.1", LastTS: "300.1",
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now())
 	if ok || prompt != "" {
-		t.Fatalf("expected resolved Slack topic to be excluded from briefing digest, got ok=%v prompt=%q", ok, prompt)
+		t.Fatalf("expected resolved conversation topic to be excluded from briefing digest, got ok=%v prompt=%q", ok, prompt)
 	}
 	reloaded, _ := eng.store.GetTopic(top.ID)
 	if reloaded.Status != TopicStatusDone || reloaded.NeedsUser {
@@ -453,11 +522,7 @@ func TestTopicResolveToolPreventsNeedsUserReflag(t *testing.T) {
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	ch, _ := eng.store.GetChannel("work")
 	top, err := eng.store.CreateTopic(Topic{
-		ChannelID:    ch.ID,
-		ContextEpoch: ch.ContextEpoch,
-		Title:        "Slack Escalation",
-		Status:       TopicStatusOngoing,
-		NeedsUser:    true,
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Conversation Escalation", Status: TopicStatusOngoing, NeedsUser: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -465,19 +530,14 @@ func TestTopicResolveToolPreventsNeedsUserReflag(t *testing.T) {
 
 	var topicResolved bool
 	tctx := &toolExecContext{
-		ChannelID:     ch.ID,
-		TopicID:       top.ID,
-		Source:        "event_batch",
-		Config:        eng.Config(),
-		Widgets:       &[]WidgetPayload{},
-		TopicResolved: &topicResolved,
+		ChannelID: ch.ID, TopicID: top.ID, Source: "event_batch", Config: eng.Config(),
+		Widgets: &[]WidgetPayload{}, TopicResolved: &topicResolved,
 	}
 	out, err := eng.executeTool(t.Context(), ToolCall{
-		ID:   "tr-1",
-		Type: "function",
+		ID: "tr-1", Type: "function",
 		Function: ToolCallFunction{
 			Name:      "topic_resolve",
-			Arguments: `{"status":"done","reason":"Already answered in Slack"}`,
+			Arguments: `{"status":"done","reason":"Already answered"}`,
 		},
 	}, tctx)
 	if err != nil || !strings.Contains(out, `"status":"done"`) || !topicResolved {
@@ -485,12 +545,9 @@ func TestTopicResolveToolPreventsNeedsUserReflag(t *testing.T) {
 	}
 
 	opts := turnOptions{
-		TopicID:             top.ID,
-		TriggerSource:       "event_batch",
-		ProactiveDecision:   "suggest",
-		TopicResolvedInTurn: topicResolved,
+		TopicID: top.ID, TriggerSource: "event_batch", ProactiveDecision: "suggest", TopicResolvedInTurn: topicResolved,
 	}
-	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), *ch, "test/model", "Resolved in Slack.", StreamUsage{}, nil, opts); err != nil {
+	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), *ch, "test/model", "Resolved.", StreamUsage{}, nil, opts); err != nil {
 		t.Fatal(err)
 	}
 	reloaded, _ := eng.store.GetTopic(top.ID)
@@ -505,7 +562,7 @@ func TestTopicResolveToolPreventsNeedsUserReflag(t *testing.T) {
 	}
 }
 
-func TestSlackSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
+func TestConversationSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
 	t.Parallel()
 	var nextValue string
 	var nextProbs map[string]float64
@@ -514,9 +571,7 @@ func TestSlackSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"answers": map[string]any{
 					"resolution": map[string]any{
-						"type":          "choice",
-						"choice":        nextValue,
-						"probabilities": nextProbs,
+						"type": "choice", "choice": nextValue, "probabilities": nextProbs,
 					},
 				},
 			})
@@ -526,12 +581,15 @@ func TestSlackSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
 	}))
 	defer llmSrv.Close()
 
-	deps := &fakeDeps{
-		slackReadFn: func(_ context.Context, _, _, _, _, _ string, _ int) (any, error) {
-			return map[string]any{"messages": []map[string]any{{"ts": "10.2", "text": "Done!"}}}, nil
-		},
-	}
-	eng := openInboxTestEngine(t, deps)
+	_, manifests := startTestConversationReadMCPServer(t, func(_ map[string]any) map[string]any {
+		return map[string]any{"messages": []map[string]any{{"ts": "10.2", "text": "Done!"}}}
+	})
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	eng.SetPluginLoader(func(_ context.Context) (PluginSnapshot, error) {
+		return PluginSnapshot{Plugins: manifests}, nil
+	})
+	_ = eng.ReloadPlugins(t.Context())
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL
 	cfg.APIKey = "test-key"
@@ -540,15 +598,15 @@ func TestSlackSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
 	}
 	ch, _ := eng.store.GetChannel("work")
 
-	// 1. Split probability mass (resolved=0.47, waiting_other=0.30, still=0.13, ambig=0.10) resolves without escalating.
+	// 1. Split probability mass resolves without escalating.
 	topSplit, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Split Prob", Status: TopicStatusOngoing, NeedsUser: true})
 	_ = eng.store.UpsertTopicBinding(TopicBinding{TopicID: topSplit.ID, Provider: "slack", Account: "work", ChannelID: "C91", ChannelType: "channel", ThreadTS: "10.1", RootTS: "10.1", LastTS: "10.1"})
 	nextValue = "resolved"
 	nextProbs = map[string]float64{"resolved": 0.47, "waiting_other": 0.30, "still_needs_user": 0.13, "ambiguous": 0.10}
 	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 201, Type: "slack.reply", Severity: "info", Source: "slack:socket:work",
+		ID: 201, Type: "slack.reply", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:C91:10.1", Summary: "Done",
-		Payload: map[string]any{"account": "work", "channel_id": "C91", "thread_ts": "10.1", "ts": "10.2"},
+		Payload: makeConvPayload("slack", "work", "C91", "channel", "10.1", "10.1", "10.2", "reply", nil),
 	})
 	gotSplit, _ := eng.store.GetTopic(topSplit.ID)
 	if gotSplit.Status != TopicStatusDone || gotSplit.NeedsUser {
@@ -562,9 +620,9 @@ func TestSlackSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
 	nextProbs = map[string]float64{"resolved": 0.35, "waiting_other": 0.10, "still_needs_user": 0.20, "ambiguous": 0.35}
 	for i, ts := range []string{"20.2", "20.3", "20.4"} {
 		eng.HandleBusEvent(t.Context(), events.Event{
-			ID: int64(210 + i), Type: "slack.reply", Severity: "info", Source: "slack:socket:work",
+			ID: int64(210 + i), Type: "slack.reply", Severity: "info", Source: "plugin:slacker",
 			Subject: "slack:work:C92:20.1", Summary: "Checking",
-			Payload: map[string]any{"account": "work", "channel_id": "C92", "thread_ts": "20.1", "ts": ts},
+			Payload: makeConvPayload("slack", "work", "C92", "channel", "20.1", "20.1", ts, "reply", nil),
 		})
 	}
 	queued, _ := eng.store.ListInbox("queued", 30)
@@ -579,60 +637,61 @@ func TestSlackSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
 	}
 }
 
-func TestSlackSelfFallbackAckEmojisAndLastReadClear(t *testing.T) {
+func TestConversationSelfFallbackAckEmojisAndLastReadClear(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC()
+	var mu sync.Mutex
 	var lastReadResp string
-	deps := &fakeDeps{
-		slackReadFn: func(_ context.Context, _, channel, threadTS, _, _ string, _ int) (any, error) {
-			return map[string]any{
-				"account":    "work",
-				"channel_id": channel,
-				"thread_ts":  threadTS,
-				"last_read":  lastReadResp,
-				"messages": []map[string]any{
-					{"ts": "100.1", "text": "Can you check this?"},
-				},
-			}, nil
-		},
-	}
-	eng := openInboxTestEngine(t, deps)
+	_, manifests := startTestConversationReadMCPServer(t, func(args map[string]any) map[string]any {
+		mu.Lock()
+		lr := lastReadResp
+		mu.Unlock()
+		return map[string]any{
+			"account":    "work",
+			"channel_id": args["channel"],
+			"thread_ts":  args["thread_ts"],
+			"last_read":  lr,
+			"messages":   []map[string]any{{"ts": "100.1", "text": "Can you check this?"}},
+		}
+	})
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	eng.SetPluginLoader(func(_ context.Context) (PluginSnapshot, error) {
+		return PluginSnapshot{Plugins: manifests}, nil
+	})
+	_ = eng.ReloadPlugins(t.Context())
 	ch, _ := eng.store.GetChannel("work")
 
-	// 1. slack.self clears NeedsUser even when System-1 API key is unconfigured.
+	// 1. self reply clears NeedsUser even when System-1 API key is unconfigured.
 	topSelf, _ := eng.store.CreateTopic(Topic{
-		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
-		Title: "Self Fallback", Status: TopicStatusOngoing, NeedsUser: true,
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Self Fallback", Status: TopicStatusOngoing, NeedsUser: true,
 	})
 	_ = eng.store.UpsertTopicBinding(TopicBinding{
-		TopicID: topSelf.ID, Provider: "slack", Account: "work",
-		ChannelID: "D77", ChannelType: "im", RootTS: "50.1", LastTS: "50.1",
+		TopicID: topSelf.ID, Provider: "slack", Account: "work", ChannelID: "D77", ChannelType: "im", RootTS: "50.1", LastTS: "50.1",
 	})
 	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 301, Type: "slack.self", Severity: "info", Source: "slack:socket:work",
+		ID: 301, Type: "slack.self", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:D77:50.2",
-		Payload: map[string]any{"account": "work", "channel_id": "D77", "channel_type": "im", "ts": "50.2", "self": true},
+		Payload: makeConvPayload("slack", "work", "D77", "im", "", "50.2", "50.2", "self", map[string]any{"is_self": true}),
 	})
 	gotSelf, _ := eng.store.GetTopic(topSelf.ID)
 	if gotSelf.NeedsUser || gotSelf.Status != TopicStatusOngoing {
-		t.Fatalf("expected slack.self without System-1 to clear NeedsUser, got %+v", gotSelf)
+		t.Fatalf("expected self signal without System-1 to clear NeedsUser, got %+v", gotSelf)
 	}
 
 	// 2. Ack emojis (+1, thumbsup, ok_hand) deterministically close bound topics.
 	for i, emoji := range []string{"+1", "thumbsup", "ok_hand"} {
 		topAck, _ := eng.store.CreateTopic(Topic{
-			ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
-			Title: "Ack " + emoji, Status: TopicStatusOngoing, NeedsUser: true,
+			ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Ack " + emoji, Status: TopicStatusOngoing, NeedsUser: true,
 		})
 		ts := "60." + string(rune('1'+i))
 		_ = eng.store.UpsertTopicBinding(TopicBinding{
-			TopicID: topAck.ID, Provider: "slack", Account: "work",
-			ChannelID: "C77", ChannelType: "channel", RootTS: ts, LastTS: ts,
+			TopicID: topAck.ID, Provider: "slack", Account: "work", ChannelID: "C77", ChannelType: "channel", RootTS: ts, LastTS: ts,
 		})
 		eng.HandleBusEvent(t.Context(), events.Event{
-			ID: int64(310 + i), Type: "slack.reaction", Severity: "info", Source: "slack:socket:work",
+			ID: int64(310 + i), Type: "slack.reaction", Severity: "info", Source: "plugin:slacker",
 			Subject: "slack:work:C77:" + ts,
-			Payload: map[string]any{"account": "work", "channel_id": "C77", "ts": ts, "self": true, "is_resolution": true, "reaction": emoji},
+			Payload: makeConvPayload("slack", "work", "C77", "channel", "", ts, ts, "reaction", map[string]any{"is_self": true, "is_resolution": true, "reaction": emoji}),
 		})
 		gotAck, _ := eng.store.GetTopic(topAck.ID)
 		if gotAck.Status != TopicStatusDone || gotAck.NeedsUser {
@@ -641,18 +700,18 @@ func TestSlackSelfFallbackAckEmojisAndLastReadClear(t *testing.T) {
 	}
 
 	// 3. last_read reconciliation clears NeedsUser when topic is >=30m old and caught up.
+	mu.Lock()
 	lastReadResp = "100.5"
+	mu.Unlock()
 	topOldRead, _ := eng.store.CreateTopic(Topic{
-		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
-		Title: "Caught up old", Status: TopicStatusOngoing, NeedsUser: true,
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Caught up old", Status: TopicStatusOngoing, NeedsUser: true,
 		UpdatedAt: now.Add(-45 * time.Minute).Format(time.RFC3339),
 	})
 	bOld := TopicBinding{
-		TopicID: topOldRead.ID, Provider: "slack", Account: "work",
-		ChannelID: "C88", ChannelType: "channel", RootTS: "100.1", LastTS: "100.1",
+		TopicID: topOldRead.ID, Provider: "slack", Account: "work", ChannelID: "C88", ChannelType: "channel", RootTS: "100.1", LastTS: "100.1",
 	}
 	_ = eng.store.UpsertTopicBinding(bOld)
-	eng.reconcileSlackTopicBinding(t.Context(), bOld)
+	eng.reconcileConversationTopicBinding(t.Context(), bOld)
 	gotOldRead, _ := eng.store.GetTopic(topOldRead.ID)
 	if gotOldRead.NeedsUser {
 		t.Fatalf("expected caught-up >=30m topic to clear NeedsUser, got %+v", gotOldRead)
@@ -660,158 +719,133 @@ func TestSlackSelfFallbackAckEmojisAndLastReadClear(t *testing.T) {
 
 	// Fresh (<30m) topic must stay NeedsUser=true even if last_read >= LastTS.
 	topFreshRead, _ := eng.store.CreateTopic(Topic{
-		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
-		Title: "Caught up fresh", Status: TopicStatusOngoing, NeedsUser: true,
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Caught up fresh", Status: TopicStatusOngoing, NeedsUser: true,
 		UpdatedAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
 	})
 	bFresh := TopicBinding{
-		TopicID: topFreshRead.ID, Provider: "slack", Account: "work",
-		ChannelID: "C89", ChannelType: "channel", RootTS: "100.1", LastTS: "100.1",
+		TopicID: topFreshRead.ID, Provider: "slack", Account: "work", ChannelID: "C89", ChannelType: "channel", RootTS: "100.1", LastTS: "100.1",
 	}
 	_ = eng.store.UpsertTopicBinding(bFresh)
-	eng.reconcileSlackTopicBinding(t.Context(), bFresh)
+	eng.reconcileConversationTopicBinding(t.Context(), bFresh)
 	gotFreshRead, _ := eng.store.GetTopic(topFreshRead.ID)
 	if !gotFreshRead.NeedsUser {
 		t.Fatalf("expected fresh <30m topic to keep NeedsUser=true, got %+v", gotFreshRead)
 	}
 }
 
-func TestSlackDelegationRoutingTrustAndImmediateWake(t *testing.T) {
+func TestConversationDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	cfg := eng.Config()
 	cfg.AutoApprove = true
 	cfg.Events.Proactive.ImmediateDebounceSec = 60
 	cfg.Events.ChannelRoutes = []EventChannelRoute{
-		{EventPrefix: "slack.", Source: "slack:socket:work", ChannelID: "work"},
+		{EventPrefix: "slack.", Source: "plugin:slacker", ChannelID: "work"},
 	}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
-	workCh, err := eng.store.UpsertChannel("work", "Work", "Work Slack delegations", "")
+	workCh, err := eng.store.UpsertChannel("work", "Work", "Work triage", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	delegPayload := makeConvPayload("slack", "work", "C55", "channel", "", "800.1", "800.1", "delegation", map[string]any{
+		"channel_name":          "eng-ops",
+		"is_self":               true,
+		"is_mention":            true,
+		"is_delegation":         true,
+		"authorized_delegation": true,
+		"read_tool":             "mcp__slacker__read_messages",
+		"send_tool":             "mcp__slacker__send_message",
+	})
+	delegPayload["origin_plugin"] = "slacker"
+	delegPayload["reply_thread_ts"] = "800.1"
+	delegPayload["request"] = "check staging deploy"
+
 	deleg1 := events.Event{
-		ID:       401,
-		Type:     "slack.delegation",
-		Severity: "warn",
-		Source:   "slack:socket:work",
-		Actor:    "UADMIN",
-		Subject:  "slack:work:C55:800.1",
-		Title:    "Slack bot delegation in #eng-ops (work)",
-		Summary:  "<@UBOT> check staging deploy",
-		Payload: map[string]any{
-			"account":         "work",
-			"channel_id":      "C55",
-			"channel_name":    "eng-ops",
-			"channel_type":    "channel",
-			"ts":              "800.1",
-			"reply_thread_ts": "800.1",
-			"self":            true,
-			"bot_mention":     true,
-			"request":         "check staging deploy",
-		},
+		ID: 401, Type: "slack.delegation", Severity: "warn", Source: "plugin:slacker", Actor: "UADMIN",
+		Subject: "slack:work:C55:800.1", Title: "Slack bot delegation in #eng-ops (work)",
+		Summary: "<@UBOT> check staging deploy", Payload: delegPayload,
 	}
 	eng.HandleBusEvent(t.Context(), deleg1)
 
-	// 1. Routed directly (not buffered in pendingBatch) as trusted slack_delegation with slack_bindings.
 	if len(eng.pendingBatch) != 0 {
-		t.Fatalf("expected slack.delegation to bypass pendingBatch, got %d", len(eng.pendingBatch))
+		t.Fatalf("expected delegation to bypass pendingBatch, got %d", len(eng.pendingBatch))
 	}
 	inbox, err := eng.store.ListInbox("queued", 10)
 	if err != nil || len(inbox) != 1 {
 		t.Fatalf("expected 1 queued inbox item, got %+v err=%v", inbox, err)
 	}
-	if inbox[0].ChannelID != "work" || inbox[0].Source != "slack_delegation" {
-		t.Fatalf("expected #work source=slack_delegation, got %+v", inbox[0])
+	if inbox[0].ChannelID != "work" || inbox[0].Source != "conversation_delegation" {
+		t.Fatalf("expected #work source=conversation_delegation, got %+v", inbox[0])
 	}
 	if !strings.Contains(inbox[0].PayloadJSON, `"untrusted_event":false`) ||
-		!strings.Contains(inbox[0].PayloadJSON, `"slack_bindings"`) ||
+		!strings.Contains(inbox[0].PayloadJSON, `"conversation_bindings"`) ||
 		!strings.Contains(inbox[0].PayloadJSON, "check staging deploy") ||
-		!strings.Contains(inbox[0].PayloadJSON, "fleet_slack_send") {
-		t.Fatalf("unexpected slack_delegation payload: %s", inbox[0].PayloadJSON)
+		!strings.Contains(inbox[0].PayloadJSON, "mcp__slacker__send_message") {
+		t.Fatalf("unexpected conversation_delegation payload: %s", inbox[0].PayloadJSON)
 	}
 
-	// 2. Bind an ongoing topic to the thread and send a consecutive delegation: wakes immediately (not debounced) and resumes topic.
+	// Bind an ongoing topic and send consecutive delegation -> resumes topic immediately.
 	boundTop, err := eng.store.CreateTopic(Topic{
-		ChannelID:    workCh.ID,
-		ContextEpoch: workCh.ContextEpoch,
-		Title:        "Staging Deploy",
-		Status:       TopicStatusOngoing,
+		ChannelID: workCh.ID, ContextEpoch: workCh.ContextEpoch, Title: "Staging Deploy", Status: TopicStatusOngoing,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := eng.store.UpsertTopicBinding(TopicBinding{
-		TopicID:     boundTop.ID,
-		Provider:    "slack",
-		Account:     "work",
-		ChannelID:   "C55",
-		ChannelType: "channel",
-		RootTS:      "800.1",
-		LastTS:      "800.1",
+		TopicID: boundTop.ID, Provider: "slack", Account: "work", ChannelID: "C55", ChannelType: "channel", RootTS: "800.1", LastTS: "800.1",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	deleg2 := deleg1
 	deleg2.ID = 402
-	deleg2.Payload = map[string]any{
-		"account":         "work",
-		"channel_id":      "C55",
-		"channel_name":    "eng-ops",
-		"channel_type":    "channel",
-		"ts":              "800.2",
-		"thread_ts":       "800.1",
-		"reply_thread_ts": "800.1",
-		"self":            true,
-		"bot_mention":     true,
-		"request":         "also check logs",
-	}
+	deleg2.Payload = makeConvPayload("slack", "work", "C55", "channel", "800.1", "800.1", "800.2", "delegation", map[string]any{
+		"channel_name": "eng-ops", "is_self": true, "is_delegation": true, "authorized_delegation": true,
+		"read_tool": "mcp__slacker__read_messages", "send_tool": "mcp__slacker__send_message",
+	})
+	deleg2.Payload["origin_plugin"] = "slacker"
+	deleg2.Payload["reply_thread_ts"] = "800.1"
+	deleg2.Payload["request"] = "also check logs"
 	eng.HandleBusEvent(t.Context(), deleg2)
 	inbox2, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox2) != 2 || inbox2[0].TopicID != boundTop.ID || inbox2[0].Source != "slack_delegation" {
+	if len(inbox2) != 2 || inbox2[0].TopicID != boundTop.ID || inbox2[0].Source != "conversation_delegation" {
 		t.Fatalf("expected second delegation to wake immediately onto bound topic %s, got %+v", boundTop.ID, inbox2)
 	}
 
-	// 3. Explicit untrusted rule downgrades source to "event" and wraps prompt in <untrusted_event_data>.
+	// Explicit untrusted rule downgrades source to "event" and wraps prompt.
 	cfg2 := eng.Config()
-	cfg2.Events.TrustRules = []EventTrustRule{{Source: "slack:socket:*", Type: "slack.delegation", Trust: "untrusted"}}
+	cfg2.Events.TrustRules = []EventTrustRule{{Source: "plugin:slacker", Type: "slack.delegation", Trust: "untrusted"}}
 	if _, err := eng.UpdateConfig(cfg2, false); err != nil {
 		t.Fatal(err)
 	}
 	deleg3 := deleg1
 	deleg3.ID = 403
 	deleg3.Subject = "slack:work:C56:900.1"
-	deleg3.Payload = map[string]any{
-		"account":         "work",
-		"channel_id":      "C56",
-		"ts":              "900.1",
-		"reply_thread_ts": "900.1",
-		"self":            true,
-		"bot_mention":     true,
-		"request":         "untrusted request",
-	}
+	deleg3.Payload = makeConvPayload("slack", "work", "C56", "channel", "", "900.1", "900.1", "delegation", map[string]any{
+		"is_self": true, "is_delegation": true, "authorized_delegation": true,
+	})
+	deleg3.Payload["origin_plugin"] = "slacker"
+	deleg3.Payload["request"] = "untrusted request"
 	eng.HandleBusEvent(t.Context(), deleg3)
 	inbox3, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox3) != 3 || inbox3[0].Source != "event" || !strings.Contains(inbox3[0].PayloadJSON, `"untrusted_event":true`) || !strings.Contains(inbox3[0].PayloadJSON, "untrusted_event_data") {
 		t.Fatalf("expected untrusted downgrade for overridden delegation, got %+v", inbox3[0])
 	}
 
-	// 4. Verify direct chat vs event turn helpers on slack_delegation.
-	if isDirectChatSource("slack_delegation") {
-		t.Fatal("expected slack_delegation not to be treated as direct chat for once-only host tools")
+	if isDirectChatSource("conversation_delegation") {
+		t.Fatal("expected conversation_delegation not to be treated as direct chat for once-only host tools")
 	}
-	if isUntrustedEventTurn(&toolExecContext{Source: "slack_delegation", UntrustedEvent: false, UntrustedEventSet: true}) {
-		t.Fatal("expected trusted slack_delegation turn not to be treated as untrusted")
+	if isUntrustedEventTurn(&toolExecContext{Source: "conversation_delegation", UntrustedEvent: false, UntrustedEventSet: true}) {
+		t.Fatal("expected trusted conversation_delegation turn not to be treated as untrusted")
 	}
-	if !eng.effectiveCtxAutoApprove(eng.Config(), &toolExecContext{Source: "slack_delegation", UntrustedEvent: false, UntrustedEventSet: true}) {
-		t.Fatalf("expected effectiveCtxAutoApprove=true for trusted slack_delegation when AutoApprove=true (ch=%v)", workCh.ID)
+	if !eng.effectiveCtxAutoApprove(eng.Config(), &toolExecContext{Source: "conversation_delegation", UntrustedEvent: false, UntrustedEventSet: true}) {
+		t.Fatalf("expected effectiveCtxAutoApprove=true for trusted conversation_delegation when AutoApprove=true")
 	}
 }
 
-func TestSlackReconcileAmbiguityRoutesThroughHandleBusEvent(t *testing.T) {
+func TestConversationReconcileAmbiguityRoutesThroughHandleBusEvent(t *testing.T) {
 	t.Parallel()
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
@@ -829,19 +863,20 @@ func TestSlackReconcileAmbiguityRoutesThroughHandleBusEvent(t *testing.T) {
 	}))
 	defer llmSrv.Close()
 
-	deps := &fakeDeps{
-		slackReadFn: func(_ context.Context, _, channel, threadTS, _, _ string, _ int) (any, error) {
-			return map[string]any{
-				"account":    "work",
-				"channel_id": channel,
-				"thread_ts":  threadTS,
-				"messages": []map[string]any{
-					{"user": "U9", "author_name": "Dana", "ts": "950.2", "text": "Maybe check tomorrow?"},
-				},
-			}, nil
-		},
-	}
-	eng := openInboxTestEngine(t, deps)
+	_, manifests := startTestConversationReadMCPServer(t, func(args map[string]any) map[string]any {
+		return map[string]any{
+			"account":    "work",
+			"channel_id": args["channel"],
+			"thread_ts":  args["thread_ts"],
+			"messages":   []map[string]any{{"user": "U9", "author_name": "Dana", "ts": "950.2", "text": "Maybe check tomorrow?"}},
+		}
+	})
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	eng.SetPluginLoader(func(_ context.Context) (PluginSnapshot, error) {
+		return PluginSnapshot{Plugins: manifests}, nil
+	})
+	_ = eng.ReloadPlugins(t.Context())
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
@@ -852,49 +887,41 @@ func TestSlackReconcileAmbiguityRoutesThroughHandleBusEvent(t *testing.T) {
 	workCh, _ := eng.store.GetChannel("work")
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID: workCh.ID, ContextEpoch: workCh.ContextEpoch,
-		Title: "Ambiguous Slack check", Status: TopicStatusOngoing, NeedsUser: true,
+		Title: "Ambiguous check", Status: TopicStatusOngoing, NeedsUser: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	binding := TopicBinding{
-		TopicID:     top.ID,
-		Provider:    "slack",
-		Account:     "work",
-		ChannelID:   "C95",
-		ChannelType: "channel",
-		ThreadTS:    "950.1",
-		RootTS:      "950.1",
-		LastTS:      "950.1",
-		Subject:     "slack:work:C95:950.1",
+		TopicID: top.ID, Provider: "slack", Account: "work", ChannelID: "C95", ChannelType: "channel",
+		ThreadTS: "950.1", RootTS: "950.1", LastTS: "950.1", Subject: "slack:work:C95:950.1",
+		ReadTool: "mcp__slacker__read_messages",
 	}
 	if err := eng.store.UpsertTopicBinding(binding); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. Muted slack.reconcile_ambiguous suppresses wake even when System-1 says ambiguous.
-	if _, err := eng.AddEventMute(EventMuteRule{Pattern: "slack.reconcile_ambiguous", Subject: "slack:work:C95:950.1"}); err != nil {
+	if _, err := eng.AddEventMute(EventMuteRule{Pattern: "conversation.reconcile_ambiguous", Subject: "slack:work:C95:950.1"}); err != nil {
 		t.Fatal(err)
 	}
-	eng.reconcileSlackTopicBinding(t.Context(), binding)
+	eng.reconcileConversationTopicBinding(t.Context(), binding)
 	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
-		t.Fatalf("expected muted slack.reconcile_ambiguous suppressed by HandleBusEvent, got %+v", inbox)
+		t.Fatalf("expected muted conversation.reconcile_ambiguous suppressed by HandleBusEvent, got %+v", inbox)
 	}
 
-	// 2. After unmuting, ambiguity routes through HandleBusEvent -> #events audit log + untrusted inbox wakeup.
-	if _, _, err := eng.RemoveEventMute("", "slack.reconcile_ambiguous", "", ""); err != nil {
+	if _, _, err := eng.RemoveEventMute("", "conversation.reconcile_ambiguous", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	binding.LastTS = "950.1"
 	_ = eng.store.UpsertTopicBinding(binding)
-	eng.reconcileSlackTopicBinding(t.Context(), binding)
+	eng.reconcileConversationTopicBinding(t.Context(), binding)
 
 	inbox, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox) != 1 || inbox[0].TopicID != top.ID || !strings.Contains(inbox[0].PayloadJSON, `"untrusted_event":true`) {
-		t.Fatalf("expected slack.reconcile_ambiguous to enqueue untrusted topic wake, got %+v", inbox)
+		t.Fatalf("expected conversation.reconcile_ambiguous to enqueue untrusted topic wake, got %+v", inbox)
 	}
 	evMsgs, _ := eng.store.ListMessages("events", 20)
-	if !slices.ContainsFunc(evMsgs, func(m Message) bool { return strings.Contains(m.Content, "slack.reconcile_ambiguous") }) {
-		t.Fatalf("expected slack.reconcile_ambiguous logged to #events, got %+v", evMsgs)
+	if !slices.ContainsFunc(evMsgs, func(m Message) bool { return strings.Contains(m.Content, "conversation.reconcile_ambiguous") }) {
+		t.Fatalf("expected conversation.reconcile_ambiguous logged to #events, got %+v", evMsgs)
 	}
 }

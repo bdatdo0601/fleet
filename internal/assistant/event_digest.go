@@ -649,10 +649,12 @@ func inferDigestCategoryAndMeta(evs []events.Event) (category, repo, sessionID, 
 			category = "agent"
 		case strings.HasPrefix(evType, "github.") && category == "other":
 			category = "github"
-		case strings.HasPrefix(evType, "slack.") && category == "other":
-			category = "slack"
 		case strings.HasPrefix(evType, "infra.") && category == "other":
 			category = "infra"
+		case category == "other":
+			if conv, ok := extractConversationPayload(ev); ok && conv.Provider != "" {
+				category = conv.Provider
+			}
 		}
 	}
 	return category, repo, sessionID, sev
@@ -1037,11 +1039,9 @@ func deriveDigestMuteRule(item DigestItem, hours int) EventMuteRule {
 	}
 	subj := strings.TrimSpace(item.Subject)
 	cat := strings.ToLower(strings.TrimSpace(item.Category))
-	if strings.HasPrefix(strings.ToLower(subj), "slack:") {
-		if parts := strings.Split(subj, ":"); len(parts) >= 3 {
-			rule.Subject = parts[0] + ":" + parts[1] + ":" + parts[2] + "*"
-			return rule
-		}
+	if parts := strings.Split(subj, ":"); len(parts) >= 3 && cat != "" && strings.EqualFold(parts[0], cat) {
+		rule.Subject = parts[0] + ":" + parts[1] + ":" + parts[2] + "*"
+		return rule
 	}
 	if subj != "" && !strings.EqualFold(subj, cat) {
 		rule.Subject = subj
@@ -1091,14 +1091,13 @@ func shouldIncludeInScheduledDigest(ev events.Event, handled map[int64]bool, mut
 		return false
 	}
 	evType := strings.ToLower(strings.TrimSpace(ev.Type))
-	switch evType {
-	case "slack.self", "slack.reply", "slack.reaction", "slack.message_deleted":
+	if conv, ok := extractConversationPayload(ev); ok {
+		return !isConversationFollowUpSignal(conv.Signal)
+	}
+	if strings.HasPrefix(evType, "schedule.") || strings.HasPrefix(evType, "topic.binding.") {
 		return false
 	}
-	if strings.HasPrefix(evType, "schedule.") {
-		return false
-	}
-	if ev.Severity == "info" && !strings.HasPrefix(evType, "github.") && !strings.HasPrefix(evType, "slack.") && !strings.HasPrefix(evType, "agent.") {
+	if ev.Severity == "info" && !strings.HasPrefix(evType, "github.") && !strings.HasPrefix(evType, "agent.") {
 		return false
 	}
 	return true

@@ -39,6 +39,34 @@ const (
 	maxMCPElicitationAutoRound = 3
 )
 
+// FleetCaller identifies the verified mesh caller or local assistant invoking a loopback plugin MCP server.
+type FleetCaller struct {
+	Name    string
+	Group   string
+	Kind    string
+	Profile string
+	Tags    []string
+}
+
+type fleetCallerContextKey struct{}
+
+// WithFleetCaller attaches verified caller identity metadata to ctx for loopback plugin MCP requests.
+func WithFleetCaller(ctx context.Context, caller FleetCaller) context.Context {
+	return context.WithValue(ctx, fleetCallerContextKey{}, caller)
+}
+
+// FleetCallerFromContext extracts verified caller identity metadata attached via WithFleetCaller.
+func FleetCallerFromContext(ctx context.Context) (FleetCaller, bool) {
+	if ctx == nil {
+		return FleetCaller{}, false
+	}
+	c, ok := ctx.Value(fleetCallerContextKey{}).(FleetCaller)
+	if !ok || (c.Name == "" && c.Group == "" && c.Kind == "" && c.Profile == "" && len(c.Tags) == 0) {
+		return FleetCaller{}, false
+	}
+	return c, true
+}
+
 type mcpJSONRPCError struct {
 	Method  string
 	Code    int
@@ -1748,6 +1776,30 @@ func (c *mcpClientConn) doHTTPPostOnce(ctx context.Context, opReader OPReaderFun
 	}
 	if sid := c.getSessionID(); sid != "" {
 		req.Header.Set("Mcp-Session-Id", sid)
+	}
+	req.Header.Del("X-Fleet-Caller-Name")
+	req.Header.Del("X-Fleet-Caller-Group")
+	req.Header.Del("X-Fleet-Caller-Kind")
+	req.Header.Del("X-Fleet-Caller-Profile")
+	req.Header.Del("X-Fleet-Caller-Tags")
+	if isLoopbackURL(c.cfg.URL) {
+		if caller, ok := FleetCallerFromContext(ctx); ok {
+			if caller.Name != "" {
+				req.Header.Set("X-Fleet-Caller-Name", caller.Name)
+			}
+			if caller.Group != "" {
+				req.Header.Set("X-Fleet-Caller-Group", caller.Group)
+			}
+			if caller.Kind != "" {
+				req.Header.Set("X-Fleet-Caller-Kind", caller.Kind)
+			}
+			if caller.Profile != "" {
+				req.Header.Set("X-Fleet-Caller-Profile", caller.Profile)
+			}
+			if len(caller.Tags) > 0 {
+				req.Header.Set("X-Fleet-Caller-Tags", strings.Join(caller.Tags, ","))
+			}
+		}
 	}
 	resp, err := httpCli.Do(req)
 	if err != nil {

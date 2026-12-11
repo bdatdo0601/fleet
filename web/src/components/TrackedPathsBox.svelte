@@ -82,7 +82,7 @@
   <div class="mt-2 grid min-w-0 gap-3">
     {#if paths.length === 0}
       <div class="text-xs text-text-soft">
-        No directories or repos recorded yet — they are captured automatically from agent heartbeats, spawns, and Slacker configs.
+        No directories or repos recorded yet — they are captured automatically from agent heartbeats, spawns, and plugins.
       </div>
     {:else}
       <div

@@ -194,8 +194,11 @@ func isProtectedStreamEvent(ev events.Event) bool {
 	if ev.Severity == "critical" {
 		return true
 	}
+	if conv, ok := extractConversationPayload(ev); ok && conv.IsDelegation {
+		return true
+	}
 	evType := strings.ToLower(strings.TrimSpace(ev.Type))
-	return evType == "agent.watch" || evType == "agent.handoff" || evType == "slack.delegation"
+	return evType == "agent.watch" || evType == "agent.handoff"
 }
 
 func (e *Engine) streamSalienceBias(ev events.Event) (bias float64, preferredChannel string) {

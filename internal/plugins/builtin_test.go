@@ -327,3 +327,35 @@ func TestBuiltinPocketIDSkipsMajorBumpAndReconcilesV3Env(t *testing.T) {
 		t.Fatalf("expected reconciled v3 env, got %+v", env)
 	}
 }
+
+func TestInstallBuiltinSlackerPreservesProfilesAndSkill(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	inst, rel, err := InstallBuiltin(t.Context(), stateDir, "slacker", "", BuiltinInstallOpts{})
+	if err != nil {
+		t.Fatalf("InstallBuiltin slacker: %v", err)
+	}
+	if inst.Manifest.Name != SlackerPluginName || rel.Source != "builtin:slacker" {
+		t.Fatalf("unexpected slacker install: %+v %+v", inst.Manifest, rel)
+	}
+	if !inst.Manifest.HasCapability(CapabilitySpawn) || !inst.Manifest.HasCapability(CapabilityTrackedPaths) || !inst.Manifest.HasCapability(CapabilityConversation) {
+		t.Fatalf("expected spawn/tracked_paths/conversation capabilities, got %+v", inst.Manifest.Capabilities)
+	}
+	if inst.Manifest.MCP == nil || inst.Manifest.MCP.Exposure != "all_devices" {
+		t.Fatalf("expected all_devices MCP exposure, got %+v", inst.Manifest.MCP)
+	}
+	if _, err := os.Stat(filepath.Join(inst.Dir, "skills", "fleet-slack", "SKILL.md")); err != nil {
+		t.Fatalf("expected bundled fleet-slack SKILL.md: %v", err)
+	}
+
+	if err := AddManifestSecretsProfiles(stateDir, SlackerPluginName, "purplefish"); err != nil {
+		t.Fatal(err)
+	}
+	reinstalled, _, err := InstallBuiltin(t.Context(), stateDir, "slacker", "", BuiltinInstallOpts{})
+	if err != nil {
+		t.Fatalf("reinstall builtin:slacker: %v", err)
+	}
+	if len(reinstalled.Manifest.Secrets.Profiles) != 1 || reinstalled.Manifest.Secrets.Profiles[0] != "purplefish" {
+		t.Fatalf("expected preserved secrets profile purplefish across reinstall, got %+v", reinstalled.Manifest.Secrets)
+	}
+}

@@ -554,7 +554,6 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerNodeWSRoute(mux, fleet, bundleFn, route)
 	registerSessionRoutes(mux, fleet, bridge, route)
 	registerMemoryRoutes(mux, fleet, route)
-	registerSlackerRoutes(mux, fleet, bridge, route)
 	registerAssistantProxyRoutes(mux, bridge, route)
 	registerPermissionsRoutes(mux, fleet, bridge, route)
 	registerEventRoutes(mux, fleet, route)
@@ -731,6 +730,10 @@ func Serve(port int, host string) error {
 	if fleet.PluginWebhooks != nil {
 		fleet.PluginWebhooks.Start(serveCtx)
 		defer fleet.PluginWebhooks.Stop()
+	}
+	if fleet.PluginStreams != nil {
+		fleet.PluginStreams.Start(serveCtx)
+		defer fleet.PluginStreams.Stop()
 	}
 
 	return serveUntilCanceled(serveCtx, srv, ln)

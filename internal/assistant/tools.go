@@ -101,7 +101,7 @@ type AgentRespondRequest struct {
 	OptionIndex int    `json:"option_index,omitempty"`
 }
 
-// FleetDeps abstracts Fleet subsystem access so assistant does not import core/slacker/agents directly.
+// FleetDeps abstracts Fleet subsystem access so assistant does not import core/agents directly.
 type FleetDeps interface {
 	ListProviders() (any, error)
 	ListAgents(device, repo, harness, state string, includeStale bool) (any, error)
@@ -130,9 +130,6 @@ type FleetDeps interface {
 	MemoryContext(repo, device string) (string, error)
 	ListMemoryProposals(status string, limit int) (any, error)
 	DecideMemoryProposal(id int64, approve bool) (any, error)
-	SlackChannels(ctx context.Context, account string, includeAll bool, limit int) (any, error)
-	SlackRead(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error)
-	SlackSend(ctx context.Context, account, channel, text, threadTS string) (any, error)
 	ListEvents(f events.Filter) ([]events.Event, error)
 	ObservedEventCategories(limit int) ([]events.ObservedEventCategory, error)
 	OwnerPolicy() (OwnerPolicy, error)
@@ -417,7 +414,7 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"note":       strProp("Optional focus prompt or note passed to the escalated topic"),
 			"hours":      intProp("Optional snooze duration in hours for action=mute (0 means permanent mute)"),
 		}, "id")),
-		makeToolSpec("fleet_events_list", "Query the authoritative Fleet event bus (agent transitions, infra alerts, usage thresholds, Slacker jobs, memory events).", schemaObj(map[string]any{
+		makeToolSpec("fleet_events_list", "Query the authoritative Fleet event bus (agent transitions, infra alerts, usage thresholds, plugin/Slack events, memory events).", schemaObj(map[string]any{
 			"type": strProp("Optional event type"), "severity": strProp("info|warn|error|critical"),
 			"source": strProp("Optional source"), "subject": strProp("Optional subject"), "limit": intProp("Max events (default 50)"),
 		})),
@@ -458,7 +455,7 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"reason":           strProp("Completion reason (for action=complete)"),
 			"include_inactive": boolProp("Include recently expired/completed jobs in list"),
 		})),
-		makeToolSpec("fleet_system_health", "Inspect Fleet device cert expirations, Nebula mesh health, TLS cert expiry, Slacker job counts, and harness usage.", schemaObj(map[string]any{})),
+		makeToolSpec("fleet_system_health", "Inspect Fleet device cert expirations, Nebula mesh health, TLS cert expiry, and harness usage.", schemaObj(map[string]any{})),
 		makeToolSpec("fleet_list_paths", "List known project directories and repositories tracked across Fleet Macs.", schemaObj(map[string]any{
 			"device": strProp("Optional device filter"), "query": strProp("Optional path/repo substring"), "limit": intProp("Max results"),
 		})),
@@ -514,16 +511,6 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"kind": strProp("preference|feedback|project|reference"), "tier": strProp("always|searchable"),
 			"summary": strProp("Concise 1-line summary"), "body": strProp("Full markdown body"),
 		}, "scope", "key", "body")),
-		makeToolSpec("fleet_slack_channels", "List configured Slack accounts and mapped channels.", schemaObj(map[string]any{
-			"account": strProp("Optional Slack account"), "include_all": boolProp("Query Slack API for all channels"), "limit": intProp("Limit"),
-		})),
-		makeToolSpec("fleet_slack_read", "Read messages or threads from a Slack channel.", schemaObj(map[string]any{
-			"account": strProp("Optional account"), "channel": strProp("Channel ID"), "thread_ts": strProp("Thread timestamp"),
-			"query": strProp("Search query"), "oldest": strProp("Optional oldest Slack message timestamp to read after"), "limit": intProp("Max messages"),
-		})),
-		makeToolSpec("fleet_slack_send", "Post a Slack message or thread reply (requires human approval).", schemaObj(map[string]any{
-			"account": strProp("Optional account"), "channel": strProp("Channel ID"), "text": strProp("Message text"), "thread_ts": strProp("Optional thread_ts"),
-		}, "channel", "text")),
 		makeToolSpec("topic_list", "List ongoing or archived conversation topics across all channels (or a specific channel) with attention state, summaries, and bound sessions.", schemaObj(map[string]any{
 			"channel":    strProp("Optional channel filter or 'all' (default 'all')"),
 			"status":     strProp("ongoing (default), done, archived, or all"),
@@ -979,6 +966,14 @@ func hasNonEmptyAttendeesArg(args map[string]any) bool {
 }
 
 func (e *Engine) callExternalMCPWithElicitation(ctx context.Context, name string, args map[string]any, bypassHITL bool) (any, error) {
+	if _, ok := FleetCallerFromContext(ctx); !ok {
+		ctx = WithFleetCaller(ctx, FleetCaller{
+			Name:    "assistant",
+			Group:   "admin",
+			Kind:    "lighthouse",
+			Profile: "personal",
+		})
+	}
 	res, err := e.mcp.CallTool(ctx, name, args)
 	for range maxMCPElicitationAutoRound {
 		eligErr, ok := errors.AsType[*MCPElicitationRequiredError](err)
@@ -1167,7 +1162,7 @@ func (e *Engine) execFleetSessionNoteTool(args map[string]any, tctx *toolExecCon
 	return res, true, err
 }
 
-func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
+func (e *Engine) dispatchFleetAuxTool(_ context.Context, name string, args map[string]any, _ string, tctx *toolExecContext) (any, error) {
 	switch name {
 	case "fleet_events_list":
 		return e.execFleetEventsListTool(args)
@@ -1188,15 +1183,6 @@ func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map
 			return nil, newErr("fleet_memory_set is forbidden during event-triggered turns", http.StatusForbidden)
 		}
 		return e.deps.MemorySet(strArg(args, "scope"), strArg(args, "key"), strArg(args, "kind"), strArg(args, "tier"), strArg(args, "summary"), strArg(args, "body"))
-	case "fleet_slack_channels":
-		return e.deps.SlackChannels(ctx, strArg(args, "account"), boolArg(args, "include_all"), intArg(args, "limit", 50))
-	case "fleet_slack_read":
-		return e.deps.SlackRead(ctx, strArg(args, "account"), strArg(args, "channel"), strArg(args, "thread_ts"), strArg(args, "query"), strArg(args, "oldest"), intArg(args, "limit", 20))
-	case "fleet_slack_send":
-		if err := e.checkToolHITL(tctx, "external_write", name, fmt.Sprintf("Send Slack message to %s", strArg(args, "channel")), cmp.Or(rawArgs, "{}")); err != nil {
-			return nil, err
-		}
-		return e.deps.SlackSend(ctx, strArg(args, "account"), strArg(args, "channel"), strArg(args, "text"), strArg(args, "thread_ts"))
 	default:
 		return nil, newErr("unknown fleet tool "+name, http.StatusBadRequest)
 	}

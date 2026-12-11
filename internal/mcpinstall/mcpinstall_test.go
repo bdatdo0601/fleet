@@ -63,7 +63,7 @@ func TestInstallPreservesExistingHandlesEmptyJSONAndUninstalls(t *testing.T) {
 		filepath.Join(home, ".codex", "skills"),
 		filepath.Join(home, ".gemini", "config", "skills"),
 	} {
-		for _, skillName := range []string{"fleet-agents", "fleet-browser", "fleet-memory", "fleet-slack"} {
+		for _, skillName := range []string{"fleet-agents", "fleet-browser", "fleet-memory"} {
 			p := filepath.Join(skillDir, skillName)
 			info, err := os.Lstat(p)
 			if err != nil {

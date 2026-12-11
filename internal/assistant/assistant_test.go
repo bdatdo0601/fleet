@@ -30,7 +30,6 @@ import (
 
 type fakeDeps struct {
 	mu           sync.Mutex
-	sentSlack    []string
 	sentMessages []map[string]any
 	spawned      []SpawnAgentRequest
 	killed       []string
@@ -40,7 +39,6 @@ type fakeDeps struct {
 	eventSubs    map[chan events.Event]struct{}
 	lhWorker     LighthouseWorkerStatus
 	systemHealth map[string]any
-	slackReadFn  func(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error)
 	observedCats []events.ObservedEventCategory
 	ownerPolicy  *OwnerPolicy
 	aclGrants    []POSIXPathGrant
@@ -287,22 +285,6 @@ func (f *fakeDeps) MemorySet(scope, key, _, _, _, _ string) (any, error) {
 
 func (f *fakeDeps) MemoryContext(_, _ string) (string, error) {
 	return "- [global] Always prefer concise responses", nil
-}
-
-func (f *fakeDeps) SlackChannels(_ context.Context, _ string, _ bool, _ int) (any, error) {
-	return map[string]any{"mapped_channels": []string{"C123"}}, nil
-}
-
-func (f *fakeDeps) SlackRead(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error) {
-	if f.slackReadFn != nil {
-		return f.slackReadFn(ctx, account, channel, threadTS, query, oldest, limit)
-	}
-	return map[string]any{"channel": channel, "messages": []string{"hello"}}, nil
-}
-
-func (f *fakeDeps) SlackSend(_ context.Context, _, channel, text, _ string) (any, error) {
-	f.sentSlack = append(f.sentSlack, channel+":"+text)
-	return map[string]any{"ok": true, "channel": channel}, nil
 }
 
 func (f *fakeDeps) ObservedEventCategories(_ int) ([]events.ObservedEventCategory, error) {
@@ -2724,9 +2706,9 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 		t.Fatalf("expected 0 unobserved messages in #events, got %d", len(unobs))
 	}
 
-	// 2. slacker.job failure triggers Stage-1 triage ("ops_turn") -> wakes #general.
+	// 2. agent.job failure triggers Stage-1 triage ("ops_turn") -> wakes #general.
 	eng.HandleBusEvent(t.Context(), events.Event{
-		Type: "slacker.job", Severity: "error", Source: "slacker", Subject: "job-9", Title: "Slacker failed", Summary: "boom",
+		Type: "agent.job", Severity: "error", Source: "agents", Subject: "job-9", Title: "Agent job failed", Summary: "boom",
 		Payload: map[string]any{"status": "failed"},
 	})
 	inbox, _ := eng.store.ListInbox("queued", 10)

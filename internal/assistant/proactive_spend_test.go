@@ -57,7 +57,7 @@ func TestResolveTurnRouteBackgroundSpendGuards(t *testing.T) {
 	}
 
 	// Interactive handoff/delegation with ch.Model="auto" uses DefaultChat without calling decideLegacyTier.
-	for _, src := range []string{"agent_handoff", "slack_delegation"} {
+	for _, src := range []string{"agent_handoff", "conversation_delegation"} {
 		r := eng.resolveTurnRoute(t.Context(), cfg, chAuto, src, "handle handoff", "", nil, nil, turnOptions{})
 		if r.Model != cfg.Models.DefaultChat {
 			t.Fatalf("source=%s with auto channel: expected DefaultChat %q, got %q", src, cfg.Models.DefaultChat, r.Model)

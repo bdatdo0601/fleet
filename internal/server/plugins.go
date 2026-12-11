@@ -18,6 +18,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/slackerplugin"
 	"github.com/bdatdo0601/fleet/internal/system"
 )
 
@@ -60,7 +61,13 @@ type pluginManager struct {
 }
 
 func (m *pluginManager) notifyAssistantPluginsChanged(ctx context.Context) {
-	if m == nil || m.bridge == nil {
+	if m == nil {
+		return
+	}
+	if m.fleet != nil && m.fleet.PluginStreams != nil {
+		m.fleet.PluginStreams.Reload()
+	}
+	if m.bridge == nil {
 		return
 	}
 	reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
@@ -234,6 +241,66 @@ func (m *pluginManager) handleDoctor(w http.ResponseWriter, r *http.Request, _ *
 	return nil
 }
 
+func (m *pluginManager) installFromJSONRequest(w http.ResponseWriter, r *http.Request) (plugins.InstalledPlugin, plugins.ReleaseState, bool, error) {
+	var req struct {
+		Target    string `json:"target"`
+		Domain    string `json:"domain"`
+		AppURL    string `json:"app_url"`
+		NoService bool   `json:"no_service"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil {
+		return plugins.InstalledPlugin{}, plugins.ReleaseState{}, false, err
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		return plugins.InstalledPlugin{}, plugins.ReleaseState{}, false, &core.FleetError{Msg: "target is required", Status: http.StatusBadRequest}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+	switch bName, bTag, isBuiltin := plugins.ParseBuiltinRef(target); {
+	case isBuiltin:
+		inst, relState, err := plugins.InstallBuiltin(ctx, m.fleet.Root, bName, bTag, plugins.BuiltinInstallOpts{
+			Domain:  cmp.Or(strings.TrimSpace(req.Domain), detectFleetDomain(m.fleet)),
+			AppURL:  req.AppURL,
+			Fetcher: pluginReleaseFetcher,
+		})
+		return inst, relState, req.NoService, err
+	case func() bool { _, _, ok := plugins.ParseSourceRef(target); return ok }():
+		inst, relState, err := plugins.InstallFromRelease(ctx, m.fleet.Root, target, pluginReleaseFetcher)
+		return inst, relState, req.NoService, err
+	default:
+		return plugins.InstalledPlugin{}, plugins.ReleaseState{}, false, &core.FleetError{
+			Msg:    "local filesystem paths cannot be installed by path over the API; upload a bundle or specify github:owner/repo or a built-in plugin",
+			Status: http.StatusBadRequest,
+		}
+	}
+}
+
+func (m *pluginManager) migrateSlackerOnInstall(ctx context.Context, inst plugins.InstalledPlugin, noService bool) plugins.InstalledPlugin {
+	if inst.Manifest.Name != plugins.SlackerPluginName {
+		return inst
+	}
+	migCtx, migCancel := context.WithTimeout(ctx, 30*time.Second)
+	migRes, mErr := slackerplugin.MigrateLegacy(migCtx, m.fleet.Root, plugins.PluginDataDir(plugins.SlackerPluginName), inst, pluginOnboardRunner)
+	migCancel()
+	if mErr != nil || !migRes.Migrated {
+		return inst
+	}
+	if len(migRes.Profiles) > 0 {
+		if pErr := plugins.AddManifestSecretsProfiles(m.fleet.Root, plugins.SlackerPluginName, migRes.Profiles...); pErr == nil {
+			if updated, lErr := plugins.LoadOne(m.fleet.Root, plugins.SlackerPluginName); lErr == nil {
+				inst = updated
+			}
+		}
+	}
+	//nolint:contextcheck // launchd helpers manage their own internal bounded command timeout.
+	if !noService && system.LaunchdLoaded(paths.SlackerLabel) {
+		//nolint:contextcheck // launchd helpers manage their own internal bounded command timeout.
+		_ = system.UninstallDaemon(paths.SlackerLabel)
+	}
+	return inst
+}
+
 func (m *pluginManager) handleInstall(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 	m.opsMu.Lock()
 	defer m.opsMu.Unlock()
@@ -267,48 +334,21 @@ func (m *pluginManager) handleInstall(w http.ResponseWriter, r *http.Request, _ 
 			return mapPluginErr(err)
 		}
 	} else {
-		var req struct {
-			Target    string `json:"target"`
-			Domain    string `json:"domain"`
-			AppURL    string `json:"app_url"`
-			NoService bool   `json:"no_service"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		noService = req.NoService
-		target := strings.TrimSpace(req.Target)
-		if target == "" {
-			return &core.FleetError{Msg: "target is required", Status: http.StatusBadRequest}
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
-		defer cancel()
 		var err error
-		switch bName, bTag, isBuiltin := plugins.ParseBuiltinRef(target); {
-		case isBuiltin:
-			inst, relState, err = plugins.InstallBuiltin(ctx, m.fleet.Root, bName, bTag, plugins.BuiltinInstallOpts{
-				Domain:  cmp.Or(strings.TrimSpace(req.Domain), detectFleetDomain(m.fleet)),
-				AppURL:  req.AppURL,
-				Fetcher: pluginReleaseFetcher,
-			})
-		case func() bool { _, _, ok := plugins.ParseSourceRef(target); return ok }():
-			inst, relState, err = plugins.InstallFromRelease(ctx, m.fleet.Root, target, pluginReleaseFetcher)
-		default:
-			return &core.FleetError{
-				Msg:    "local filesystem paths cannot be installed by path over the API; upload a bundle or specify github:owner/repo or a built-in plugin",
-				Status: http.StatusBadRequest,
-			}
-		}
+		inst, relState, noService, err = m.installFromJSONRequest(w, r)
 		if err != nil {
 			return mapPluginErr(err)
 		}
 	}
+
+	inst = m.migrateSlackerOnInstall(r.Context(), inst, noService)
 
 	if m.storeMgr != nil {
 		m.storeMgr.close(inst.Manifest.Name)
 	}
 	if m.fleet.Events != nil {
 		_ = m.fleet.Events.DeleteWebhookCursor(inst.Manifest.Name)
+		_ = m.fleet.Events.DeletePluginStreamCursors(inst.Manifest.Name)
 	}
 	if !noService {
 		if err := pluginInstallAgentFn(m.fleet.Root, inst); err != nil {
@@ -331,6 +371,7 @@ func (m *pluginManager) handleSetup(w http.ResponseWriter, r *http.Request, _ *r
 		Target       string            `json:"target"`
 		Vault        string            `json:"vault"`
 		Item         string            `json:"item"`
+		Profile      string            `json:"profile"`
 		SetupAWS     bool              `json:"setup_aws"`
 		ForceRotate  bool              `json:"force_rotate"`
 		Overrides    map[string]string `json:"overrides"`
@@ -352,7 +393,11 @@ func (m *pluginManager) handleSetup(w http.ResponseWriter, r *http.Request, _ *r
 		if existing, lErr := plugins.LoadOne(m.fleet.Root, bName); lErr == nil {
 			inst = existing
 		} else {
-			inst = plugins.InstalledPlugin{Manifest: plugins.BuiltinPocketIDManifest("latest", "")}
+			mf, bErr := plugins.BuiltinManifest(bName, "latest", "")
+			if bErr != nil {
+				return mapPluginErr(bErr)
+			}
+			inst = plugins.InstalledPlugin{Manifest: mf}
 		}
 	} else if _, _, isGH := plugins.ParseSourceRef(target); isGH {
 		mf, mErr := plugins.FetchReleaseManifest(ctx, target, pluginReleaseFetcher)
@@ -371,6 +416,7 @@ func (m *pluginManager) handleSetup(w http.ResponseWriter, r *http.Request, _ *r
 	sum, err := plugins.OnboardSecrets(ctx, m.fleet.Root, inst, plugins.OnboardOpts{
 		Vault:       req.Vault,
 		Item:        req.Item,
+		Profile:     req.Profile,
 		SetupAWS:    req.SetupAWS,
 		ForceRotate: req.ForceRotate,
 		Interactive: false,
@@ -393,6 +439,11 @@ func (m *pluginManager) handleSetup(w http.ResponseWriter, r *http.Request, _ *r
 			return fmt.Errorf("persist secrets target override: %w", uErr)
 		}
 	}
+	if inst.Dir != "" && sum.Profile != "" {
+		if pErr := plugins.AddManifestSecretsProfiles(m.fleet.Root, inst.Manifest.Name, sum.Profile); pErr != nil {
+			return fmt.Errorf("persist secrets profile: %w", pErr)
+		}
+	}
 	if req.StartService && inst.Dir != "" {
 		if refreshed, rErr := plugins.LoadOne(m.fleet.Root, inst.Manifest.Name); rErr == nil {
 			inst = refreshed
@@ -400,6 +451,7 @@ func (m *pluginManager) handleSetup(w http.ResponseWriter, r *http.Request, _ *r
 		if sErr := pluginInstallAgentFn(m.fleet.Root, inst); sErr != nil {
 			return fmt.Errorf("install LaunchAgent: %w", sErr)
 		}
+		m.notifyAssistantPluginsChanged(r.Context())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"summary": sum})
 	return nil
@@ -482,6 +534,7 @@ func (m *pluginManager) handleRemove(w http.ResponseWriter, r *http.Request, _ *
 	}
 	if m.fleet.Events != nil {
 		_ = m.fleet.Events.DeleteWebhookCursor(inst.Manifest.Name)
+		_ = m.fleet.Events.DeletePluginStreamCursors(inst.Manifest.Name)
 	}
 	if err := plugins.Remove(m.fleet.Root, inst.Manifest.Name); err != nil {
 		return mapPluginErr(err)

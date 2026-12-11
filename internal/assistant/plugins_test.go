@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -297,5 +298,142 @@ func TestCheckMCPDoctorIncludesPluginMCPServers(t *testing.T) {
 	chk := eng.checkMCPDoctor(t.Context(), eng.Config())
 	if chk.Status != "ok" || !strings.Contains(chk.Detail, "1 external MCP server(s) enabled") || !strings.Contains(chk.Detail, "1 tool(s) ready") {
 		t.Fatalf("unexpected checkMCPDoctor result for plugin MCP: %+v", chk)
+	}
+}
+
+func TestPluginMCPAllDevicesExposureAndCallerHeaderForwarding(t *testing.T) {
+	t.Parallel()
+
+	var gotCallerName, gotCallerGroup, gotCallerProfile, gotCallerTags string
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"serverInfo":      map[string]any{"name": "slacker", "version": "1.0.0"},
+					"capabilities":    map[string]any{},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{
+						"name":        "ping",
+						"description": "Ping",
+						"inputSchema": map[string]any{"type": "object"},
+					}},
+				},
+			})
+		case "tools/call":
+			gotCallerName = r.Header.Get("X-Fleet-Caller-Name")
+			gotCallerGroup = r.Header.Get("X-Fleet-Caller-Group")
+			gotCallerProfile = r.Header.Get("X-Fleet-Caller-Profile")
+			gotCallerTags = r.Header.Get("X-Fleet-Caller-Tags")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "pong"}},
+				},
+			})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	merged := MergePluginManifestMCPServers(nil, []plugins.Manifest{{
+		Name:    "slacker",
+		Version: "1.0.0",
+		MCP: &plugins.MCPConfig{
+			URL:       mcpSrv.URL,
+			Transport: "streamable-http",
+			Exposure:  "all_devices",
+		},
+	}})
+	if len(merged) != 1 || merged[0].Exposure != ExposureAllDevices {
+		t.Fatalf("expected ExposureAllDevices from manifest, got %+v", merged)
+	}
+	if !MCPExposedToNode(merged[0], nil, false) {
+		t.Fatal("expected all_devices MCP to be exposed to non-personal work devices")
+	}
+
+	stateRoot := t.TempDir()
+	eng, err := Open(filepath.Join(stateRoot, "assistant.db"), filepath.Join(stateRoot, "assistant.json"), filepath.Join(stateRoot, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	eng.SetPluginLoader(func(_ context.Context) (PluginSnapshot, error) {
+		return PluginSnapshot{
+			Plugins: []plugins.Manifest{{
+				Name:    "slacker",
+				Version: "1.0.0",
+				MCP: &plugins.MCPConfig{
+					URL:       mcpSrv.URL,
+					Transport: "streamable-http",
+					Exposure:  "all_devices",
+				},
+			}},
+		}, nil
+	})
+	if err := eng.ReloadPlugins(t.Context()); err != nil {
+		t.Fatalf("ReloadPlugins failed: %v", err)
+	}
+
+	tools := eng.ListFleetMCPTools(t.Context(), nil, false)
+	if len(tools) != 1 || tools[0].FullName != "mcp__slacker__ping" {
+		t.Fatalf("expected mcp__slacker__ping for work device, got %+v", tools)
+	}
+
+	ctx := WithFleetCaller(t.Context(), FleetCaller{
+		Name:    "mbpppf2",
+		Group:   "managed",
+		Kind:    "mac",
+		Profile: "work",
+		Tags:    []string{"work-mac"},
+	})
+	if _, err := eng.CallFleetMCPTool(ctx, "mbpppf2", nil, false, "mcp__slacker__ping", map[string]any{}); err != nil {
+		t.Fatalf("CallFleetMCPTool failed: %v", err)
+	}
+	if gotCallerName != "mbpppf2" || gotCallerGroup != "managed" || gotCallerProfile != "work" || gotCallerTags != "work-mac" {
+		t.Fatalf("caller headers mismatch: name=%q group=%q profile=%q tags=%q", gotCallerName, gotCallerGroup, gotCallerProfile, gotCallerTags)
+	}
+
+	// Non-loopback URLs must never receive X-Fleet-Caller-* headers.
+	nonLoopConn := &mcpClientConn{
+		cfg: MCPServerConfig{
+			Name:    "remote",
+			URL:     "https://mcp.example.com/mcp",
+			Headers: map[string]string{"X-Fleet-Caller-Name": "spoofed"},
+		},
+		httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if got := req.Header.Get("X-Fleet-Caller-Name"); got != "" {
+				t.Fatalf("expected X-Fleet-Caller-Name stripped for non-loopback URL, got %q", got)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)),
+			}, nil
+		})},
+	}
+	if _, err := nonLoopConn.httpPostLocked(ctx, nil, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"}, 1, nil); err != nil {
+		t.Fatalf("nonLoopConn post failed: %v", err)
 	}
 }

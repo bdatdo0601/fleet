@@ -11,7 +11,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/memory"
-	"github.com/bdatdo0601/fleet/internal/slacker"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
 
@@ -233,10 +232,6 @@ func (d *AssistantDeps) SystemHealth() (map[string]any, error) {
 		cert := tlsdns.InspectCert(d.fleet.Root+"/tls", tlsCfg.Domain, time.Now().UTC())
 		out["tls"] = map[string]any{"domain": tlsCfg.Domain, "cert": cert}
 	}
-	if d.fleet.Slacker != nil {
-		rts, _ := d.fleet.Slacker.ListRuntimes()
-		out["slacker_runtimes"] = rts
-	}
 	if d.fleet.Agents != nil {
 		var online map[string]bool
 		if d.fleet.Broker != nil {
@@ -337,84 +332,6 @@ func (d *AssistantDeps) DecideMemoryProposal(id int64, approve bool) (any, error
 		return nil, err
 	}
 	return map[string]any{"proposal": prop, "memory": item}, nil
-}
-
-func (d *AssistantDeps) slackClient() *slacker.SlackClient {
-	if d.fleet.SlackClient != nil {
-		return d.fleet.SlackClient
-	}
-	return &slacker.SlackClient{}
-}
-
-func (d *AssistantDeps) SlackChannels(ctx context.Context, account string, includeAll bool, limit int) (any, error) {
-	cfg, err := slacker.LoadConfig(d.fleet.SlackerConfigPath)
-	if err != nil {
-		return nil, err
-	}
-	acctFilter := strings.ToLower(strings.TrimSpace(account))
-	mapped := make([]slacker.ChannelMapping, 0, len(cfg.Channels))
-	for _, ch := range cfg.SortedChannels() {
-		if acctFilter != "" && cmp.Or(ch.Account, slacker.DefaultAccountID) != acctFilter {
-			continue
-		}
-		mapped = append(mapped, ch)
-	}
-	res := map[string]any{"mapped_channels": mapped}
-	if includeAll {
-		acct, rErr := cfg.ResolveAccount(acctFilter, "")
-		if rErr != nil {
-			return nil, rErr
-		}
-		if acct.UserToken == "" {
-			return nil, newFleetErr("account "+acct.ID+" has no user_token configured", 400)
-		}
-		chs, lErr := d.slackClient().ListUserChannels(ctx, acct.UserToken, limit)
-		if lErr != nil {
-			return nil, lErr
-		}
-		res["channels"] = chs
-	}
-	return res, nil
-}
-
-func (d *AssistantDeps) SlackRead(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error) {
-	cfg, err := slacker.LoadConfig(d.fleet.SlackerConfigPath)
-	if err != nil {
-		return nil, err
-	}
-	acct, err := cfg.ResolveAccount(account, channel)
-	if err != nil {
-		return nil, err
-	}
-	if acct.UserToken == "" {
-		return nil, newFleetErr("account "+acct.ID+" has no user_token configured", 400)
-	}
-	return d.slackClient().ReadMessages(ctx, acct.UserToken, slacker.ReadMessagesOpts{
-		ChannelID: channel,
-		ThreadTS:  threadTS,
-		Query:     query,
-		Oldest:    oldest,
-		Limit:     limit,
-	})
-}
-
-func (d *AssistantDeps) SlackSend(ctx context.Context, account, channel, text, threadTS string) (any, error) {
-	cfg, err := slacker.LoadConfig(d.fleet.SlackerConfigPath)
-	if err != nil {
-		return nil, err
-	}
-	acct, err := cfg.ResolveAccount(account, channel)
-	if err != nil {
-		return nil, err
-	}
-	if !cfg.CanSendToChannel(acct.ID, channel) {
-		return nil, newFleetErr("channel "+channel+" is not mapped on account "+acct.ID, 403)
-	}
-	tok := cmp.Or(acct.BotToken, acct.UserToken)
-	if tok == "" {
-		return nil, newFleetErr("account "+acct.ID+" has no user_token or bot_token configured", 400)
-	}
-	return d.slackClient().PostMessage(ctx, tok, channel, text, threadTS)
 }
 
 func (d *AssistantDeps) ListEvents(f events.Filter) ([]events.Event, error) {

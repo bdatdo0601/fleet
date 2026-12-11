@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/version"
 )
 
 const (
@@ -23,7 +26,12 @@ const (
 	PocketIDPluginName = "pocket-id"
 	// PocketIDGitHubRepo is the upstream GitHub release repository for Pocket ID binaries.
 	PocketIDGitHubRepo = "pocket-id/pocket-id"
+	// SlackerPluginName is the built-in Fleet plugin name for Slack Socket Mode & MCP.
+	SlackerPluginName = "slacker"
 )
+
+//go:embed builtin_skills/fleet-slack/SKILL.md
+var builtinSlackerSkill []byte
 
 // BuiltinInstallOpts configures installation of a first-class built-in Fleet plugin.
 type BuiltinInstallOpts struct {
@@ -36,6 +44,7 @@ type BuiltinInstallOpts struct {
 
 var builtinRegistry = map[string]bool{
 	PocketIDPluginName: true,
+	SlackerPluginName:  true,
 }
 
 // ParseBuiltinRef parses `builtin:<name>[@tag]` or bare built-in plugin names (e.g. `pocket-id`, `pocket-id@v2.19.3`).
@@ -57,6 +66,91 @@ func ParseBuiltinRef(raw string) (name, tag string, ok bool) {
 		return "", "", false
 	}
 	return name, tag, true
+}
+
+// BuiltinManifest returns the canonical manifest for a built-in plugin by name.
+func BuiltinManifest(name, ver, appURL string) (Manifest, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case PocketIDPluginName:
+		return BuiltinPocketIDManifest(ver, appURL), nil
+	case SlackerPluginName:
+		return BuiltinSlackerManifest(ver), nil
+	default:
+		return Manifest{}, fmt.Errorf("unknown built-in plugin %q", name)
+	}
+}
+
+// BuiltinSlackerManifest returns the canonical normalized manifest for the built-in slacker plugin.
+func BuiltinSlackerManifest(ver string) Manifest {
+	resolvedVer := cmp.Or(strings.TrimSpace(ver), version.Version, "dev")
+	m := Manifest{
+		Name:         SlackerPluginName,
+		Version:      resolvedVer,
+		Description:  "Multi-account Slack Socket Mode dispatcher, MCP server & UI (mesh-only)",
+		Source:       "builtin:" + SlackerPluginName,
+		Capabilities: []string{CapabilitySpawn, CapabilityTrackedPaths, CapabilityConversation},
+		Service: &ServiceConfig{
+			Upstream: "http://127.0.0.1:18421",
+			Health:   "/healthz",
+			Command:  []string{"fleet", "plugin-runtime", SlackerPluginName},
+			Env: map[string]string{
+				"HOST":     "127.0.0.1",
+				"PORT":     "18421",
+				"DATA_DIR": "${DATA_DIR}",
+			},
+		},
+		Edge: &EdgeConfig{
+			Subdomain: SlackerPluginName,
+			Exposure:  defaultEdgeExposure,
+		},
+		MCP: &MCPConfig{
+			URL:       "http://127.0.0.1:18421/mcp",
+			Transport: "streamable-http",
+			Exposure:  "all_devices",
+		},
+		Conversation: &ConversationConfig{
+			Provider: "slack",
+			ReadTool: "mcp__slacker__read_messages",
+		},
+		Events: &EventsConfig{
+			EmitsPrefix: "slack.",
+			StreamSources: []PluginStreamSourceConfig{
+				{Name: "events", URL: "http://127.0.0.1:18421/events/stream"},
+			},
+			Subscribes: []string{"topic.binding.upserted", "topic.binding.closed"},
+			Webhook:    "http://127.0.0.1:18421/webhooks/fleet",
+		},
+		Skills: []string{"skills/fleet-slack"},
+		Secrets: &SecretsConfig{
+			Vault: defaultSecretsVault,
+			Item:  "plugin-" + SlackerPluginName,
+			Fields: []SecretFieldSpec{
+				{
+					Env:         "APP_TOKEN",
+					Field:       "app_token",
+					Required:    true,
+					Description: "Slack Socket Mode app-level token (xapp-...)",
+				},
+				{
+					Env:         "USER_TOKEN",
+					Field:       "user_token",
+					Required:    true,
+					Description: "Slack workspace OAuth user token (xoxp-...)",
+				},
+				{
+					Env:         "BOT_TOKEN",
+					Field:       "bot_token",
+					Description: "Optional Slack bot OAuth token (xoxb-...)",
+				},
+				{
+					Env:         "SIGNING_SECRET",
+					Field:       "signing_secret",
+					Description: "Optional Slack Events API HTTP webhook signing secret",
+				},
+			},
+		},
+	}
+	return normalizeManifest(m)
 }
 
 // BuiltinPocketIDManifest returns the canonical normalized manifest for the built-in pocket-id plugin.
@@ -259,10 +353,69 @@ func stageAndInstallBuiltin(stateDir string, m Manifest, tmpStage string) (Insta
 	return Install(stateDir, tmpStage)
 }
 
-// InstallBuiltin downloads, SHA-256 verifies, and installs a first-class built-in Fleet plugin (e.g. pocket-id).
+func preserveBuiltinSecrets(stateDir, name string, m *Manifest) {
+	if m == nil || m.Secrets == nil {
+		return
+	}
+	existing, err := LoadOne(stateDir, name)
+	if err != nil || existing.Manifest.Secrets == nil {
+		return
+	}
+	if existing.Manifest.Secrets.Vault != "" {
+		m.Secrets.Vault = existing.Manifest.Secrets.Vault
+	}
+	if existing.Manifest.Secrets.Item != "" {
+		m.Secrets.Item = existing.Manifest.Secrets.Item
+	}
+	if len(existing.Manifest.Secrets.Profiles) > 0 {
+		m.Secrets.Profiles = append([]string(nil), existing.Manifest.Secrets.Profiles...)
+	}
+}
+
+func installBuiltinSlacker(stateDir string) (InstalledPlugin, ReleaseState, error) {
+	tmpStage, err := os.MkdirTemp("", "fleet-builtin-slacker-*")
+	if err != nil {
+		return InstalledPlugin{}, ReleaseState{}, err
+	}
+	defer func() { _ = os.RemoveAll(tmpStage) }()
+
+	skillDir := filepath.Join(tmpStage, skillsSubdir, "fleet-slack")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		return InstalledPlugin{}, ReleaseState{}, err
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), builtinSlackerSkill, 0o644); err != nil {
+		return InstalledPlugin{}, ReleaseState{}, err
+	}
+
+	relVer := cmp.Or(strings.TrimSpace(version.Version), "dev")
+	manifest := BuiltinSlackerManifest(relVer)
+	preserveBuiltinSecrets(stateDir, SlackerPluginName, &manifest)
+
+	inst, err := stageAndInstallBuiltin(stateDir, manifest, tmpStage)
+	if err != nil {
+		return InstalledPlugin{}, ReleaseState{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	st := ReleaseState{
+		Source:      "builtin:" + SlackerPluginName,
+		Tag:         version.String(),
+		InstalledAt: now,
+		CheckedAt:   now,
+	}
+	if err := SaveReleaseState(inst.Dir, st); err != nil {
+		return InstalledPlugin{}, ReleaseState{}, err
+	}
+	return inst, st, nil
+}
+
+// InstallBuiltin downloads, SHA-256 verifies, and installs a first-class built-in Fleet plugin (e.g. pocket-id, slacker).
 func InstallBuiltin(ctx context.Context, stateDir, name, tag string, opts BuiltinInstallOpts) (InstalledPlugin, ReleaseState, error) {
 	cleanName := strings.ToLower(strings.TrimSpace(name))
-	if cleanName != PocketIDPluginName {
+	switch cleanName {
+	case SlackerPluginName:
+		return installBuiltinSlacker(stateDir)
+	case PocketIDPluginName:
+	default:
 		return InstalledPlugin{}, ReleaseState{}, fmt.Errorf("unknown built-in plugin %q", name)
 	}
 	appURL, err := resolveBuiltinAppURL(opts)
@@ -315,7 +468,26 @@ func InstallBuiltin(ctx context.Context, stateDir, name, tag string, opts Builti
 }
 
 func updateBuiltinPlugin(ctx context.Context, stateDir string, inst InstalledPlugin, fetcher *ReleaseFetcher) (UpdateResult, error) {
-	if inst.Manifest.Name != PocketIDPluginName {
+	switch inst.Manifest.Name {
+	case SlackerPluginName:
+		prevState, _ := LoadReleaseState(inst.Dir)
+		wantTag := version.String()
+		if prevState.Tag == wantTag {
+			return UpdateResult{Name: inst.Manifest.Name, OldTag: prevState.Tag, NewTag: wantTag, Plugin: inst}, nil
+		}
+		updatedInst, newState, err := installBuiltinSlacker(stateDir)
+		if err != nil {
+			return UpdateResult{Name: inst.Manifest.Name, OldTag: prevState.Tag, Plugin: inst, Err: err}, err
+		}
+		return UpdateResult{
+			Name:    inst.Manifest.Name,
+			OldTag:  prevState.Tag,
+			NewTag:  newState.Tag,
+			Updated: true,
+			Plugin:  updatedInst,
+		}, nil
+	case PocketIDPluginName:
+	default:
 		return UpdateResult{Name: inst.Manifest.Name, Plugin: inst}, nil
 	}
 	prevState, _ := LoadReleaseState(inst.Dir)

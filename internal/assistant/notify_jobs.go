@@ -696,8 +696,6 @@ func notifyJobMatchesSourceToken(token, evType, evSource string) bool {
 	switch token {
 	case "", "*", "all":
 		return true
-	case "slack":
-		return strings.HasPrefix(evType, "slack.") || strings.HasPrefix(evSource, "slack:")
 	case "github":
 		return strings.HasPrefix(evType, "github.") || strings.HasPrefix(evSource, "github")
 	case "agent", "agents":
@@ -706,8 +704,6 @@ func notifyJobMatchesSourceToken(token, evType, evSource string) bool {
 		return strings.HasPrefix(evType, "infra.") || evSource == "infra"
 	case "external":
 		return strings.HasPrefix(evType, "external.")
-	case "slacker":
-		return strings.HasPrefix(evType, "slacker.") || strings.HasPrefix(evSource, "slacker")
 	default:
 		clean := strings.TrimSuffix(token, "*")
 		return strings.HasPrefix(evType, clean) || strings.HasPrefix(evSource, clean)
@@ -719,9 +715,10 @@ func notifyJobMatchesEventSource(j NotifyJob, ev events.Event) bool {
 	evSource := strings.ToLower(strings.TrimSpace(ev.Source))
 	explicitExact := slices.Contains(j.Sources, evType)
 	if !explicitExact {
-		if evType == "slack.self" || evType == "slack.message_deleted" || evType == "slack.reaction" ||
-			evType == "slack.reconcile_ambiguous" ||
-			evType == "agent.watch" || evType == "agent.handoff" || isNoisyGitHubEvent(ev) {
+		if conv, ok := extractConversationPayload(ev); ok && (isConversationFollowUpSignal(conv.Signal) || conv.Signal == "reconcile_ambiguous") {
+			return false
+		}
+		if evType == "agent.watch" || evType == "agent.handoff" || isNoisyGitHubEvent(ev) {
 			return false
 		}
 	}
@@ -1003,12 +1000,12 @@ func buildNotifyJobEventPrompt(ev events.Event, matched []MatchedNotifyJob, targ
 	}
 	b.WriteString(wrapUntrustedEventData(body))
 	if len(matched) > 0 && matched[0].RoutingAction == NotifyJobActionWake {
-		fmt.Fprintf(&b, "\nRun brief read-only verification if helpful (e.g. `fleet_slack_read` or `fleet_inspect_agent`). "+
+		fmt.Fprintf(&b, "\nRun brief read-only verification if helpful (e.g. `fleet_inspect_agent` or an external conversation read MCP tool). "+
 			"If this is a false positive or already resolved, reply exact `%s`. "+
 			"Otherwise summarize or take the next step concisely in #%s with a 1-line headline (<=80 chars) + <=3 short bullets.",
 			SilentTurnToken, targetCh)
 	} else {
-		fmt.Fprintf(&b, "\nRun brief read-only verification if helpful (e.g. `fleet_slack_read` or `fleet_inspect_agent`). "+
+		fmt.Fprintf(&b, "\nRun brief read-only verification if helpful (e.g. `fleet_inspect_agent` or an external conversation read MCP tool). "+
 			"If this is a false positive or already resolved, reply exact `%s`. "+
 			"Otherwise notify the user concisely in #%s with a 1-line headline (<=80 chars) + <=3 short bullets.",
 			SilentTurnToken, targetCh)

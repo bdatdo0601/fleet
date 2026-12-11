@@ -183,7 +183,7 @@ func MergePluginManifestMCPServers(servers []MCPServerConfig, manifests []plugin
 			Transport: mf.MCP.Transport,
 			URL:       mf.MCP.URL,
 			Enabled:   true,
-			Exposure:  ExposurePersonalDevices,
+			Exposure:  cmp.Or(mf.MCP.Exposure, ExposurePersonalDevices),
 			FleetTags: mf.MCP.Tags,
 		}))
 	}

@@ -116,7 +116,6 @@ func registerAssistantInternalRoutes(
 ) {
 	mux.HandleFunc("GET /internal/v1/summary", route(true, internalSummaryHandler(eng)))
 	mux.HandleFunc("GET /internal/v1/node-bundle", route(true, internalNodeBundleHandler(eng)))
-	mux.HandleFunc("GET /internal/v1/slacker-bindings", route(true, internalSlackerBindingsHandler(eng)))
 	mux.HandleFunc("GET /internal/v1/agent-notify-states", route(true, internalAgentNotifyStatesHandler(eng)))
 	mux.HandleFunc("GET /internal/v1/approvals/{id}", route(true, internalGetApprovalHandler(eng)))
 	mux.HandleFunc("POST /internal/v1/approvals/{id}/decide", route(true, internalDecideApprovalHandler(eng)))
@@ -366,19 +365,6 @@ func internalNodeBundleHandler(eng *assistant.Engine) func(http.ResponseWriter, 
 		}
 		out.Tools = append(out.Tools, personalBuiltInCatalogTools(eng, isPersonal)...)
 		writeJSON(w, http.StatusOK, out)
-		return nil
-	}
-}
-
-func internalSlackerBindingsHandler(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
-	return func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
-		out := []assistant.TopicBinding{}
-		if eng != nil {
-			if b := eng.ActiveSlackBindings(); b != nil {
-				out = b
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"bindings": out})
 		return nil
 	}
 }

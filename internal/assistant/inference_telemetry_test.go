@@ -303,7 +303,7 @@ func TestTurnInferenceMetaClassification(t *testing.T) {
 		{"event_proactive", "event", "event", "background", "events", "events.proactive_turn"},
 		{"event_batch", "event_batch", "event_batch", "background", "events", "events.proactive_turn"},
 		{"event_digest", "event_digest", "event_digest", "background", "events", "events.digest"},
-		{"slack_delegation", "slack_delegation", "slack_delegation", "background", "events", "events.slack_delegation"},
+		{"conversation_delegation", "conversation_delegation", "conversation_delegation", "background", "events", "events.conversation_delegation"},
 		{"agent_watch", "agent_watch", "agent_watch", "background", "agents", "agents.agent_watch"},
 		{"agent_handoff", "agent_handoff", "agent_handoff", "background", "agents", "agents.agent_handoff"},
 		{"heartbeat", "heartbeat", "heartbeat", "background", "schedules", "schedules.heartbeat"},

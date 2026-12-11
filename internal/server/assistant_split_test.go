@@ -15,6 +15,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -39,7 +40,7 @@ func TestLoopbackAdminTokenHardeningAndLocalAuthCookie(t *testing.T) {
 	if stSync, _, _ := doRawReq(t, srv.URL+"/v1/sync", http.MethodGet, "", nil, ""); stSync != http.StatusOK {
 		t.Fatalf("expected 200 for GET /v1/sync without admin token, got %d", stSync)
 	}
-	for _, protectedPath := range []string{"/v1/overview", "/v1/node/ws", "/v1/slacker/tracked", "/v1/events/stream"} {
+	for _, protectedPath := range []string{"/v1/overview", "/v1/node/ws", "/v1/plugins", "/v1/events/stream"} {
 		st, _, _ := doRawReq(t, srv.URL+protectedPath, http.MethodGet, "", nil, "")
 		if st != http.StatusUnauthorized {
 			t.Fatalf("expected 401 without admin token on %s, got %d", protectedPath, st)
@@ -422,7 +423,14 @@ func TestAssistantPermissionsEndpointsCRUD(t *testing.T) {
 	if !permRes.UntrustedAllowNetwork {
 		t.Fatal("expected untrusted_allow_network=true in permissions response")
 	}
-	if len(permRes.ObservedEvents) == 0 || !permRes.ObservedEvents[0].Trusted {
+	if !slices.ContainsFunc(permRes.ObservedEvents, func(o struct {
+		Source  string `json:"source"`
+		Type    string `json:"type"`
+		Trusted bool   `json:"trusted"`
+	},
+	) bool {
+		return o.Source == "slacker" && o.Type == "slack.message" && o.Trusted
+	}) {
 		t.Fatalf("expected observed slack.message marked trusted, got %+v", permRes.ObservedEvents)
 	}
 	if len(permRes.ActiveGrants) != 1 || permRes.ActiveGrants[0].Domain != "vault" {

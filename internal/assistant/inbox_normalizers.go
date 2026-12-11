@@ -9,15 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
 )
-
-const maxSlackTimestampSkew = 5 * time.Minute
 
 func extractPrefixedAttr(attrs map[string]sqsMessageAttr, key string) string {
 	for k, v := range attrs {
@@ -64,7 +60,7 @@ func constantTimeHexEqual(got, want string) bool {
 	return subtle.ConstantTimeCompare([]byte(strings.ToLower(got)), []byte(strings.ToLower(want))) == 1
 }
 
-func verifyWebhookSignature(source string, rawBody []byte, headers map[string]string, srcCfg InboxSourceConfig, secret string, now time.Time) error {
+func verifyWebhookSignature(source string, rawBody []byte, headers map[string]string, srcCfg InboxSourceConfig, secret string, _ time.Time) error {
 	cleanSecret := strings.TrimSpace(secret)
 	if cleanSecret == "" {
 		if srcCfg.AllowUnsigned {
@@ -81,26 +77,6 @@ func verifyWebhookSignature(source string, rawBody []byte, headers map[string]st
 		want := hmacSHA256Hex(cleanSecret, rawBody)
 		if !constantTimeHexEqual(sig[len("sha256="):], want) {
 			return errors.New("github webhook signature mismatch")
-		}
-		return nil
-	case "slack":
-		tsStr := strings.TrimSpace(headers["x-slack-request-timestamp"])
-		sig := strings.TrimSpace(headers["x-slack-signature"])
-		tsSec, err := strconv.ParseInt(tsStr, 10, 64)
-		if err != nil {
-			return errors.New("missing or invalid x-slack-request-timestamp")
-		}
-		diff := now.Sub(time.Unix(tsSec, 0))
-		if math.Abs(diff.Seconds()) > maxSlackTimestampSkew.Seconds() {
-			return errors.New("slack webhook timestamp outside replay window")
-		}
-		if !strings.HasPrefix(sig, "v0=") {
-			return errors.New("missing or invalid x-slack-signature")
-		}
-		base := "v0:" + tsStr + ":" + string(rawBody)
-		want := hmacSHA256Hex(cleanSecret, []byte(base))
-		if !constantTimeHexEqual(strings.TrimPrefix(sig, "v0="), want) {
-			return errors.New("slack webhook signature mismatch")
 		}
 		return nil
 	case "generic", "plugin_webhook":
@@ -123,8 +99,6 @@ func normalizeInboxWebhook(source string, rawBody []byte, headers map[string]str
 	switch source {
 	case "github":
 		return normalizeGitHubWebhook(rawBody, headers, defaultChannel)
-	case "slack":
-		return normalizeSlackWebhook(rawBody, headers, defaultChannel)
 	case "generic":
 		return normalizeGenericWebhook(rawBody, headers, defaultChannel)
 	default:
@@ -353,82 +327,6 @@ func populateGitHubReleaseEvent(ev *events.Event, body map[string]any, repo, act
 	ev.Summary = truncateText(cmp.Or(relBody, name, tag), 260)
 }
 
-func normalizeSlackWebhook(rawBody []byte, headers map[string]string, defaultChannel string) (events.Event, bool, error) {
-	var body map[string]any
-	if err := json.Unmarshal(rawBody, &body); err != nil {
-		return events.Event{}, false, fmt.Errorf("decode slack payload: %w", err)
-	}
-	if strVal(body["type"]) == "url_verification" {
-		return events.Event{}, false, nil
-	}
-	if strVal(body["type"]) == "event_callback" {
-		evMap, _ := body["event"].(map[string]any)
-		evSubtype := strings.ToLower(cmp.Or(strVal(evMap["type"]), "event"))
-		chID := strVal(evMap["channel"])
-		user := cmp.Or(strVal(evMap["user"]), strVal(evMap["bot_id"]))
-		text := strVal(evMap["text"])
-		ts := cmp.Or(strVal(evMap["thread_ts"]), strVal(evMap["ts"]))
-		evID := cmp.Or(strVal(body["event_id"]), strVal(evMap["client_msg_id"]), ts)
-
-		evType := "slack." + evSubtype
-		sev := "info"
-		if evSubtype == "app_mention" || strVal(evMap["channel_type"]) == "im" {
-			evType = "slack.mention"
-			sev = "warn"
-		}
-		subj := "slack:" + cmp.Or(chID, "workspace")
-		if ts != "" {
-			subj += ":" + ts
-		}
-		return events.Event{
-			Type:        evType,
-			Severity:    sev,
-			Source:      "slack:webhook",
-			Actor:       user,
-			Subject:     subj,
-			ChannelHint: defaultChannel,
-			DedupeKey:   "slack:" + cmp.Or(evID, sha256Hex(rawBody)[:24]),
-			Title:       fmt.Sprintf("Slack %s in %s", evSubtype, cmp.Or(chID, "channel")),
-			Summary:     truncateText(text, 280),
-			Payload: map[string]any{
-				"channel":   chID,
-				"user":      user,
-				"ts":        strVal(evMap["ts"]),
-				"thread_ts": strVal(evMap["thread_ts"]),
-				"retry":     headers["x-slack-retry-num"],
-			},
-		}, true, nil
-	}
-
-	// Slack Workflow / custom Slack webhook JSON payload
-	chName := cmp.Or(strVal(body["channel"]), strVal(body["channel_id"]), strVal(body["channel_name"]))
-	user := cmp.Or(strVal(body["user"]), strVal(body["user_name"]), strVal(body["actor"]))
-	text := cmp.Or(strVal(body["text"]), strVal(body["summary"]), strVal(body["message"]))
-	title := cmp.Or(strVal(body["title"]), fmt.Sprintf("Slack workflow message%s", suffixInChannel(chName)))
-	ts := cmp.Or(strVal(body["thread_ts"]), strVal(body["ts"]))
-	subj := "slack:" + cmp.Or(chName, "workflow")
-	if ts != "" {
-		subj += ":" + ts
-	}
-	sev := capExternalSeverity(cmp.Or(strVal(body["severity"]), "info"))
-	return events.Event{
-		Type:        sanitizeExternalEventType(strVal(body["type"]), "slack.workflow", "slack.workflow"),
-		Severity:    sev,
-		Source:      "slack:webhook",
-		Actor:       user,
-		Subject:     subj,
-		ChannelHint: defaultChannel,
-		DedupeKey:   "slack:" + cmp.Or(strVal(body["dedupe_key"]), sha256Hex(rawBody)[:24]),
-		Title:       truncateText(title, 180),
-		Summary:     truncateText(text, 280),
-		Payload: map[string]any{
-			"channel":   chName,
-			"user":      user,
-			"thread_ts": ts,
-		},
-	}, true, nil
-}
-
 func sanitizeExternalEventType(raw, requiredPrefix, fallback string) string {
 	clean := strings.ToLower(strings.TrimSpace(raw))
 	if clean == "" {
@@ -440,7 +338,7 @@ func sanitizeExternalEventType(raw, requiredPrefix, fallback string) string {
 		}
 		return requiredPrefix + "." + strings.TrimPrefix(clean, ".")
 	}
-	for _, reserved := range []string{"agent", "infra", "memory", "usage", "github", "slack"} {
+	for _, reserved := range []string{"agent", "infra", "memory", "usage", "github"} {
 		if clean == reserved || strings.HasPrefix(clean, reserved+".") {
 			return "external." + clean
 		}
@@ -590,11 +488,4 @@ func suffixAction(action string) string {
 		return ""
 	}
 	return " " + action
-}
-
-func suffixInChannel(ch string) string {
-	if ch == "" {
-		return ""
-	}
-	return " in " + ch
 }

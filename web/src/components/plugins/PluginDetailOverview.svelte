@@ -74,8 +74,14 @@
   ]);
 
   const integrationItems = $derived<KeyValueItem[]>([
+    {
+      label: "Capabilities",
+      value: manifest.capabilities?.length ? manifest.capabilities.join(", ") : "-",
+      mono: true,
+    },
     { label: "MCP URL", value: manifest.mcp?.url || "-", mono: true },
     { label: "MCP Transport", value: manifest.mcp?.transport || "-", mono: true },
+    { label: "MCP Exposure", value: manifest.mcp?.exposure || "-", mono: true },
     {
       label: "MCP Tags",
       value: manifest.mcp?.tags?.length ? manifest.mcp.tags.join(", ") : "-",
@@ -86,7 +92,21 @@
       value: manifest.events?.subscribes?.length ? manifest.events.subscribes.join(", ") : "-",
       mono: true,
     },
+    {
+      label: "Stream Sources",
+      value: manifest.events?.stream_sources?.length
+        ? manifest.events.stream_sources.map((s) => `${s.name} (${s.url})`).join(", ")
+        : "-",
+      mono: true,
+    },
     { label: "Webhook", value: manifest.events?.webhook || "-", mono: true },
+    {
+      label: "Conversation",
+      value: manifest.conversation
+        ? `${manifest.conversation.provider}${manifest.conversation.read_tool ? ` (${manifest.conversation.read_tool})` : ""}`
+        : "-",
+      mono: true,
+    },
     {
       label: "Skills",
       value: manifest.skills?.length ? manifest.skills.join(", ") : "-",
@@ -186,6 +206,10 @@
         <span>vault: {manifest.secrets.vault || "FleetAgent"}</span>
         <span>·</span>
         <span>item: {manifest.secrets.item || `plugin-${manifest.name}`}</span>
+        {#if manifest.secrets.profiles?.length}
+          <span>·</span>
+          <span>profiles: {manifest.secrets.profiles.join(", ")}</span>
+        {/if}
       </div>
     </div>
 

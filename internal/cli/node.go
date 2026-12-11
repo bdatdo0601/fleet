@@ -376,3 +376,65 @@ func cmdNodeLogs(args []string, cio *IO) error {
 	}
 	return tailLocalFile(nodeLogPath(), *lines, cio.Stdout)
 }
+
+func tailLocalFile(path string, lines int, w io.Writer) error {
+	if lines <= 0 {
+		return fmt.Errorf("lines must be positive")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := fi.Size()
+	if size == 0 {
+		return nil
+	}
+	var lastByte [1]byte
+	if _, err := f.ReadAt(lastByte[:], size-1); err != nil {
+		return err
+	}
+	hasTrailingNL := lastByte[0] == '\n'
+	pos := size
+	if hasTrailingNL {
+		pos--
+	}
+	var start int64
+	if pos > 0 {
+		const chunkSize = int64(4096)
+		buf := make([]byte, chunkSize)
+		seen := 0
+		for pos > 0 {
+			readSize := min(chunkSize, pos)
+			pos -= readSize
+			if _, err := f.ReadAt(buf[:readSize], pos); err != nil {
+				return err
+			}
+			for i := int(readSize) - 1; i >= 0; i-- {
+				if buf[i] == '\n' {
+					seen++
+					if seen == lines {
+						start = pos + int64(i) + 1
+						pos = 0
+						break
+					}
+				}
+			}
+		}
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := io.Copy(w, f); err != nil {
+		return err
+	}
+	if !hasTrailingNL {
+		_, err = io.WriteString(w, "\n")
+		return err
+	}
+	return nil
+}

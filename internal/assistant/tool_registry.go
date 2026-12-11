@@ -84,9 +84,6 @@ var builtInToolDefs = []builtInToolDef{
 	{Name: "fleet_memory_search", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
 	{Name: "fleet_memory_get", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
 	{Name: "fleet_memory_set", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet"},
-	{Name: "fleet_slack_channels", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
-	{Name: "fleet_slack_read", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
-	{Name: "fleet_slack_send", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet"},
 
 	// Timers
 	{Name: "timer_schedule", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "timer"},

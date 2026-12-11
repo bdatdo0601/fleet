@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fleet Slacker</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div>
+        <h1>Fleet Slacker</h1>
+        <p class="subtitle">Multi-account Slack Socket Mode, reaction dispatch &amp; device ACLs</p>
+      </div>
+      <div class="topbar-actions">
+        <span id="listener-pill" class="pill pill-muted">Loading...</span>
+        <button id="refresh-btn" class="btn btn-secondary" type="button">Refresh</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner hidden" role="alert"></div>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Slack Accounts</h2>
+        <span class="hint">Secrets are injected from 1Password item <code>plugin-slacker</code> via <code>fleet plugin setup slacker --profile &lt;id&gt;</code>.</span>
+      </div>
+      <div id="accounts-list" class="cards"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Channel Mappings &amp; Device ACLs</h2>
+      </div>
+      <form id="channel-form" class="grid-form">
+        <label>Account
+          <select id="ch-account"></select>
+        </label>
+        <label>Channel ID or #name
+          <input id="ch-id" type="text" placeholder="C01234567 or #agent-alert" required />
+        </label>
+        <label>Display Name
+          <input id="ch-name" type="text" placeholder="agent-alert" />
+        </label>
+        <label>Spawn Devices (comma-sep)
+          <input id="ch-devices" type="text" placeholder="mac-mini, laptop" />
+        </label>
+        <label>Default Harness
+          <select id="ch-harness">
+            <option value="">None (emoji map only)</option>
+            <option value="claude">claude</option>
+            <option value="agy">agy</option>
+            <option value="codex">codex</option>
+          </select>
+        </label>
+        <label>Strategy
+          <select id="ch-strategy">
+            <option value="least_agents">least_agents</option>
+            <option value="round_robin">round_robin</option>
+          </select>
+        </label>
+        <label>Policy
+          <select id="ch-policy">
+            <option value="auto">auto</option>
+            <option value="ask">ask</option>
+            <option value="deny">deny</option>
+          </select>
+        </label>
+        <label>Repo Path
+          <input id="ch-repo" type="text" placeholder="~/workspace/fleet" />
+        </label>
+        <label>Allowed MCP Devices (empty = all)
+          <input id="ch-allowed-devices" type="text" placeholder="mac-mini" />
+        </label>
+        <label>Channel Reaction Emojis (comma-sep)
+          <input id="ch-emojis" type="text" placeholder="eyes, robot_face" />
+        </label>
+        <label class="checkbox-row">
+          <input id="ch-read" type="checkbox" checked /> Allow Agent Read
+        </label>
+        <label class="checkbox-row">
+          <input id="ch-send" type="checkbox" checked /> Allow Agent Send/React
+        </label>
+        <div class="form-actions">
+          <button class="btn btn-primary" type="submit">Save Channel Mapping</button>
+        </div>
+      </form>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Account</th>
+              <th>Channel</th>
+              <th>Harness / Emojis</th>
+              <th>Spawn Devices</th>
+              <th>Repo</th>
+              <th>MCP ACL</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="channels-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Emoji Mappings</h2>
+      </div>
+      <form id="emoji-form" class="inline-form">
+        <input id="em-name" type="text" placeholder="emoji (e.g. claude)" required />
+        <select id="em-harness">
+          <option value="claude">claude</option>
+          <option value="agy">agy</option>
+          <option value="codex">codex</option>
+        </select>
+        <input id="em-backend" type="text" placeholder="backend (optional)" />
+        <input id="em-prefix" type="text" placeholder="prompt prefix (optional)" />
+        <button class="btn btn-primary" type="submit">Save Emoji</button>
+      </form>
+      <div id="emojis-list" class="chips"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Slack App Manifest</h2>
+        <div class="manifest-tabs">
+          <button id="manifest-yaml-btn" class="btn btn-secondary" type="button">YAML</button>
+          <button id="manifest-json-btn" class="btn btn-secondary" type="button">JSON</button>
+          <button id="manifest-copy-btn" class="btn btn-primary" type="button">Copy</button>
+        </div>
+      </div>
+      <pre id="manifest-code" class="manifest-pre"></pre>
+    </section>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

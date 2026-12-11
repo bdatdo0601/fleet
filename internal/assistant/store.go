@@ -1283,7 +1283,7 @@ func (s *Store) ClaimNextInbox(busyChannels ...map[string]struct{}) (*InboxEvent
 
 func isCoalescableInboxSource(source string) bool {
 	switch strings.ToLower(strings.TrimSpace(source)) {
-	case "event", "event_batch", "agent_watch", "agent_handoff", "slack_delegation", "notify_job":
+	case "event", "event_batch", "agent_watch", "agent_handoff", "conversation_delegation", "notify_job":
 		return true
 	default:
 		return false
@@ -1415,8 +1415,8 @@ func (s *Store) prepareCoalescedInboxLocked(chosen InboxEvent) (mergedIDs []int6
 			fmt.Fprintf(&promptBuf, "[Coalesced wakeup #%d (%s)]\n%s", c.id, c.source, secPrompt)
 		}
 		totalEvents += max(intArg(sec, "event_count", 1), 1)
-		mergeInboxObjectSlice(base, "slack_bindings", sec["slack_bindings"], func(m map[string]any) string {
-			return strings.ToLower(fmt.Sprintf("%s:%s:%s:%s", strArg(m, "account"), strArg(m, "channel_id"), strArg(m, "thread_ts"), strArg(m, "root_ts")))
+		mergeInboxObjectSlice(base, "conversation_bindings", sec["conversation_bindings"], func(m map[string]any) string {
+			return strings.ToLower(fmt.Sprintf("%s:%s:%s:%s:%s", strArg(m, "provider"), strArg(m, "account"), strArg(m, "channel_id"), strArg(m, "thread_ts"), strArg(m, "root_ts")))
 		})
 		mergeInboxObjectSlice(base, "ops_bindings", sec["ops_bindings"], func(m map[string]any) string {
 			return strings.ToLower(fmt.Sprintf("%s:%s:%s", strArg(m, "provider"), strArg(m, "channel_id"), strArg(m, "subject")))

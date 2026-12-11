@@ -1132,6 +1132,7 @@ func (e *Engine) updateChannelTopicInternal(ctx context.Context, topicID string,
 			reason = "Topic archived"
 		}
 		e.ResolveOpenWidgetActionsForTopic(ctx, updated.ID, uidsl.WidgetActionStatusResolved, reason, "topic", skipDiscordExternalID)
+		e.emitTopicBindingsClosed(updated.ID)
 		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: updated.ChannelID, TopicID: updated.ID})
 		e.flushObserverForTopicAsync(ctx, updated.ChannelID, updated.ID)
 	} else if before.NeedsUser && !updated.NeedsUser {

@@ -22,6 +22,7 @@
 
   let vault = $state("");
   let item = $state("");
+  let profile = $state("");
   let setupAws = $state(false);
   let forceRotate = $state(false);
   let startService = $state(true);
@@ -42,6 +43,7 @@
     initializedFor = name;
     vault = plugin.manifest.secrets?.vault || "FleetAgent";
     item = plugin.manifest.secrets?.item || `plugin-${name}`;
+    profile = "";
     startService = Boolean(plugin.manifest.service?.command?.length);
     setupAws = false;
     forceRotate = false;
@@ -108,6 +110,7 @@
         target: plugin.manifest.name,
         vault: vault.trim(),
         item: item.trim(),
+        profile: profile.trim(),
         setup_aws: setupAws,
         force_rotate: forceRotate,
         overrides: buildNonEmptyOverrides(),
@@ -137,7 +140,7 @@
 </script>
 
 <form class="flex min-w-0 flex-col gap-3" onsubmit={submitSetup}>
-  <div class="grid grid-cols-2 gap-2.5 max-md:grid-cols-1">
+  <div class="grid grid-cols-3 gap-2.5 max-md:grid-cols-1">
     <Field label="1Password Vault">
       {#snippet children(id)}
         <input {id} type="text" class={INPUT_CLS} bind:value={vault} />
@@ -147,6 +150,18 @@
     <Field label="1Password Item">
       {#snippet children(id)}
         <input {id} type="text" class={INPUT_CLS} bind:value={item} />
+      {/snippet}
+    </Field>
+
+    <Field label="Profile (Optional)">
+      {#snippet children(id)}
+        <input
+          {id}
+          type="text"
+          class={INPUT_CLS}
+          placeholder="e.g. work, personal"
+          bind:value={profile}
+        />
       {/snippet}
     </Field>
   </div>

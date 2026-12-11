@@ -142,13 +142,6 @@ export const NAV_ITEMS: NavItem[] = [
     icon: ['M4 5h16v10H4z', 'M8 19h8M12 15v4'],
   },
   {
-    id: 'slacker',
-    label: 'Slacker',
-    href: '#slacker',
-    adminOnly: true,
-    icon: ['M4 9h16M4 15h16M9 4v16M15 4v16'],
-  },
-  {
     id: 'telemetry',
     label: 'Telemetry',
     href: '#telemetry',
@@ -170,7 +163,6 @@ export const NAV_ITEMS: NavItem[] = [
 const ADMIN_ROUTES = new Set([
   'devices',
   'system',
-  'slacker',
   'chat',
   'inbox',
   'events',

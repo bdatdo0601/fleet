@@ -208,7 +208,7 @@ var GatewayTools = []MCPToolDef{
 		InputSchema: mcpToolInputSchema{
 			Type: "object",
 			Properties: map[string]mcpToolSchemaProp{
-				"tool":       {Type: "string", Description: "Full tool name (e.g. fleet_memory_search, fleet_slack_read, mcp__gcal__list_events, personal_vault_search)."},
+				"tool":       {Type: "string", Description: "Full tool name (e.g. fleet_memory_search, mcp__slacker__read_messages, mcp__gcal__list_events, personal_vault_search)."},
 				"arguments":  {Type: "object", Description: "JSON arguments matching the tool's input_schema."},
 				"session_id": {Type: "string", Description: "Optional caller session_id for repo-scoped calls."},
 			},
@@ -278,51 +278,6 @@ var builtInExtendedCatalog = []agents.ToolCatalogEntry{
 				"session_id": map[string]any{"type": "string"},
 			},
 			"required": []string{"key"},
-		},
-	},
-	{
-		FullName:    "fleet_slack_channels",
-		Category:    "fleet",
-		Description: "List configured Slack accounts and mapped channels.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"account":     map[string]any{"type": "string"},
-				"include_all": map[string]any{"type": "boolean"},
-				"limit":       map[string]any{"type": "integer"},
-			},
-		},
-	},
-	{
-		FullName:    "fleet_slack_read",
-		Category:    "fleet",
-		Description: "Read Slack channel history, a full thread, or search messages.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"account":   map[string]any{"type": "string"},
-				"channel":   map[string]any{"type": "string"},
-				"thread_ts": map[string]any{"type": "string"},
-				"query":     map[string]any{"type": "string"},
-				"oldest":    map[string]any{"type": "string"},
-				"latest":    map[string]any{"type": "string"},
-				"limit":     map[string]any{"type": "integer"},
-			},
-		},
-	},
-	{
-		FullName:    "fleet_slack_send",
-		Category:    "fleet",
-		Description: "Send a message or thread reply to a Slack channel using Slacker.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"account":   map[string]any{"type": "string"},
-				"channel":   map[string]any{"type": "string"},
-				"text":      map[string]any{"type": "string"},
-				"thread_ts": map[string]any{"type": "string"},
-			},
-			"required": []string{"channel", "text"},
 		},
 	},
 	{
@@ -1461,12 +1416,6 @@ func (d *Daemon) callGatewayToolCall(ctx context.Context, rawArgs json.RawMessag
 		return d.callGatewayMemorySet(ctx, argsRaw, meta, a.SessionID)
 	case "fleet_memory_delete":
 		return d.callGatewayMemoryDelete(ctx, argsRaw, meta, a.SessionID)
-	case "fleet_slack_channels":
-		return d.callGatewaySlackChannels(ctx, argsRaw)
-	case "fleet_slack_read":
-		return d.callGatewaySlackRead(ctx, argsRaw)
-	case "fleet_slack_send":
-		return d.callGatewaySlackSend(ctx, argsRaw)
 	case "fleet_events_emit":
 		return d.callGatewayEventsEmit(ctx, argsRaw)
 	case "fleet_events_list":
@@ -1678,96 +1627,6 @@ func (d *Daemon) callGatewayMemoryDelete(ctx context.Context, raw json.RawMessag
 		q.Set("session_id", sid)
 	}
 	return d.callGatewayAPI(ctx, http.MethodDelete, "/v1/memory/item?"+q.Encode(), nil, 15*time.Second)
-}
-
-func (d *Daemon) callGatewaySlackChannels(ctx context.Context, raw json.RawMessage) (any, error) {
-	a, err := decodeMCPArgs[struct {
-		Account    string `json:"account"`
-		IncludeAll bool   `json:"include_all"`
-		Limit      *int   `json:"limit"`
-	}](raw)
-	if err != nil {
-		return nil, err
-	}
-	q := url.Values{}
-	if acct := strings.TrimSpace(a.Account); acct != "" {
-		q.Set("account", acct)
-	}
-	if a.IncludeAll {
-		q.Set("include_all", "true")
-	}
-	if a.Limit != nil && *a.Limit > 0 {
-		q.Set("limit", strconv.Itoa(*a.Limit))
-	}
-	qs := ""
-	if enc := q.Encode(); enc != "" {
-		qs = "?" + enc
-	}
-	return d.callGatewayAPI(ctx, http.MethodGet, "/v1/slacker/channels"+qs, nil, 15*time.Second)
-}
-
-func (d *Daemon) callGatewaySlackRead(ctx context.Context, raw json.RawMessage) (any, error) {
-	a, err := decodeMCPArgs[struct {
-		Account  string `json:"account"`
-		Channel  string `json:"channel"`
-		ThreadTS string `json:"thread_ts"`
-		Query    string `json:"query"`
-		Oldest   string `json:"oldest"`
-		Latest   string `json:"latest"`
-		Limit    *int   `json:"limit"`
-	}](raw)
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(a.Channel) == "" && strings.TrimSpace(a.Query) == "" {
-		return nil, errors.New("channel or query is required")
-	}
-	q := url.Values{}
-	if acct := strings.TrimSpace(a.Account); acct != "" {
-		q.Set("account", acct)
-	}
-	if ch := strings.TrimSpace(a.Channel); ch != "" {
-		q.Set("channel", ch)
-	}
-	if ts := strings.TrimSpace(a.ThreadTS); ts != "" {
-		q.Set("thread_ts", ts)
-	}
-	if query := strings.TrimSpace(a.Query); query != "" {
-		q.Set("query", query)
-	}
-	if oldest := strings.TrimSpace(a.Oldest); oldest != "" {
-		q.Set("oldest", oldest)
-	}
-	if latest := strings.TrimSpace(a.Latest); latest != "" {
-		q.Set("latest", latest)
-	}
-	if a.Limit != nil && *a.Limit > 0 {
-		q.Set("limit", strconv.Itoa(*a.Limit))
-	}
-	return d.callGatewayAPI(ctx, http.MethodGet, "/v1/slacker/messages?"+q.Encode(), nil, 15*time.Second)
-}
-
-func (d *Daemon) callGatewaySlackSend(ctx context.Context, raw json.RawMessage) (any, error) {
-	a, err := decodeMCPArgs[struct {
-		Account  string `json:"account"`
-		Channel  string `json:"channel"`
-		Text     string `json:"text"`
-		ThreadTS string `json:"thread_ts"`
-	}](raw)
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(a.Channel) == "" || strings.TrimSpace(a.Text) == "" {
-		return nil, errors.New("channel and text are required")
-	}
-	body := map[string]string{"channel": strings.TrimSpace(a.Channel), "text": a.Text}
-	if acct := strings.TrimSpace(a.Account); acct != "" {
-		body["account"] = acct
-	}
-	if ts := strings.TrimSpace(a.ThreadTS); ts != "" {
-		body["thread_ts"] = ts
-	}
-	return d.callGatewayAPI(ctx, http.MethodPost, "/v1/slacker/send", body, 15*time.Second)
 }
 
 func (d *Daemon) callGatewayEventsEmit(ctx context.Context, raw json.RawMessage) (any, error) {

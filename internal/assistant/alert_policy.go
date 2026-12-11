@@ -134,7 +134,7 @@ func effectiveChannelAlertPolicy(cfg AlertingConfig, channelID string) ChannelAl
 
 func isProactiveSmartGateSource(source string) bool {
 	switch source {
-	case "agent_watch", "agent_handoff", "slack_delegation", "event", "event_batch", "event_digest", "heartbeat", "timer":
+	case "agent_watch", "agent_handoff", "conversation_delegation", "event", "event_batch", "event_digest", "heartbeat", "timer":
 		return true
 	default:
 		return false
@@ -450,7 +450,7 @@ func isActionableTurnInput(opts turnOptions, content string, widgets []WidgetPay
 		return true
 	}
 	switch opts.TriggerSource {
-	case "agent_watch", "agent_handoff", "slack_delegation", "timer":
+	case "agent_watch", "agent_handoff", "conversation_delegation", "timer":
 		return true
 	case "event":
 		return opts.EventType == "agent.transition"

@@ -260,27 +260,27 @@ type Engine struct {
 	notifyMu sync.RWMutex
 	notifier Notifier
 
-	routerMu              sync.Mutex
-	lastEscalate          map[string]time.Time
-	lastSlackEscalate     map[string]time.Time
-	lastOpsReconcileAt    time.Time
-	waitingAlerted        map[string]string
-	waitingWatchAlerted   map[string]time.Time
-	certAlerted           map[string]string
-	lastImmediateBySub    map[string]time.Time
-	lastHandoffAt         map[string]time.Time
-	idleNotifyBySession   map[string]idleNotifyRecord
-	notifyJobRecentEval   map[string]time.Time
-	notifyJobInFlight     map[string]time.Time
-	lastStreamLearnAt     time.Time
-	streamLearnFailStreak int
-	pendingBatch          []pendingBatchItem
-	batchFirstAt          time.Time
-	batchLastAt           time.Time
-	batchSalience         float64
-	proactiveWakes        []time.Time
-	proactiveGeneralPings []time.Time
-	eventStream           *eventStream
+	routerMu                 sync.Mutex
+	lastEscalate             map[string]time.Time
+	lastConversationEscalate map[string]time.Time
+	lastOpsReconcileAt       time.Time
+	waitingAlerted           map[string]string
+	waitingWatchAlerted      map[string]time.Time
+	certAlerted              map[string]string
+	lastImmediateBySub       map[string]time.Time
+	lastHandoffAt            map[string]time.Time
+	idleNotifyBySession      map[string]idleNotifyRecord
+	notifyJobRecentEval      map[string]time.Time
+	notifyJobInFlight        map[string]time.Time
+	lastStreamLearnAt        time.Time
+	streamLearnFailStreak    int
+	pendingBatch             []pendingBatchItem
+	batchFirstAt             time.Time
+	batchLastAt              time.Time
+	batchSalience            float64
+	proactiveWakes           []time.Time
+	proactiveGeneralPings    []time.Time
+	eventStream              *eventStream
 
 	inboxMu       sync.RWMutex
 	inboxStatus   InboxStatus
@@ -503,8 +503,8 @@ func turnInferenceMeta(turnSource, triggerSource, channelID, topicID string, rou
 		module, stream = "events", "events.proactive_turn"
 	case "event_digest":
 		module, stream = "events", "events.digest"
-	case "slack_delegation":
-		module, stream = "events", "events.slack_delegation"
+	case "conversation_delegation":
+		module, stream = "events", "events.conversation_delegation"
 	case "timer", "schedule", "heartbeat":
 		module, stream = "schedules", "schedules."+cleanTurn
 	case "inbox", "sqs":
@@ -2781,7 +2781,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		return err
 	}
 	if topicID != "" {
-		e.bindTopicSlackContextsFromPayload(topicID, payload)
+		e.bindTopicConversationContextsFromPayload(topicID, payload)
 		e.bindTopicOpsContextsFromPayload(topicID, payload)
 	}
 	referencedIDs = mergeTopicRefIDs(referencedIDs, autoRefs)
@@ -4330,7 +4330,7 @@ func (e *Engine) effectiveMaxToolRoundsForTurn(source, proactiveDecision string)
 		return maxToolRounds
 	}
 	switch {
-	case source == "agent_handoff" || source == "slack_delegation":
+	case source == "agent_handoff" || source == "conversation_delegation":
 		return defaultDelegatedMaxToolRounds
 	case proactiveDecision == "fyi":
 		return 1
@@ -5121,7 +5121,7 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 }
 
 func isSilentTurnSource(source string) bool {
-	return source == "agent_watch" || source == "agent_handoff" || source == "slack_delegation" || source == "event" || source == "event_batch" || source == "event_digest" || source == "heartbeat" || source == "timer" || source == "notify_job"
+	return source == "agent_watch" || source == "agent_handoff" || source == "conversation_delegation" || source == "event" || source == "event_batch" || source == "event_digest" || source == "heartbeat" || source == "timer" || source == "notify_job"
 }
 
 func isSilentTurnContent(source, content string) bool {
@@ -5310,7 +5310,7 @@ func turnRequiresUserAttention(ch Channel, opts turnOptions, widgets []WidgetPay
 		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
 	}
 	switch opts.TriggerSource {
-	case "agent_watch", "agent_handoff", "slack_delegation", "heartbeat", "timer":
+	case "agent_watch", "agent_handoff", "conversation_delegation", "heartbeat", "timer":
 		return hasActionableChoiceWidgets(widgets)
 	case "event", "event_digest":
 		if opts.TriggerSource == "event" && opts.EventType == "agent.transition" {

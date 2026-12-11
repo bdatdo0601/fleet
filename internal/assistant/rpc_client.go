@@ -526,37 +526,6 @@ func (d *RemoteFleetDeps) DecideMemoryProposal(id int64, approve bool) (any, err
 	return out, d.client.call(context.Background(), "/rpc/v1/deps/DecideMemoryProposal", map[string]any{"id": id, "approve": approve}, &out)
 }
 
-func (d *RemoteFleetDeps) SlackChannels(ctx context.Context, account string, includeAll bool, limit int) (any, error) {
-	var out any
-	return out, d.client.call(ctx, "/rpc/v1/deps/SlackChannels", map[string]any{
-		"account":     account,
-		"include_all": includeAll,
-		"limit":       limit,
-	}, &out)
-}
-
-func (d *RemoteFleetDeps) SlackRead(ctx context.Context, account, channel, threadTS, query, oldest string, limit int) (any, error) {
-	var out any
-	return out, d.client.call(ctx, "/rpc/v1/deps/SlackRead", map[string]any{
-		"account":   account,
-		"channel":   channel,
-		"thread_ts": threadTS,
-		"query":     query,
-		"oldest":    oldest,
-		"limit":     limit,
-	}, &out)
-}
-
-func (d *RemoteFleetDeps) SlackSend(ctx context.Context, account, channel, text, threadTS string) (any, error) {
-	var out any
-	return out, d.client.call(ctx, "/rpc/v1/deps/SlackSend", map[string]any{
-		"account":   account,
-		"channel":   channel,
-		"text":      text,
-		"thread_ts": threadTS,
-	}, &out)
-}
-
 func (d *RemoteFleetDeps) ListEvents(f events.Filter) ([]events.Event, error) {
 	var out []events.Event
 	return out, d.client.call(context.Background(), "/rpc/v1/deps/ListEvents", f, &out)

@@ -89,34 +89,6 @@ func TestVerifyWebhookSignatureAndNormalize(t *testing.T) {
 		}
 	})
 
-	t.Run("slack signature, replay guard, url_verification skip, and callback", func(t *testing.T) {
-		body := []byte(`{"type":"event_callback","event_id":"Ev123","event":{"type":"app_mention","channel":"C99","user":"U1","text":"<@Ubot> check PR 42","ts":"1700000000.000100"}}`)
-		ts := fmt.Sprint(now.Unix())
-		sig := "v0=" + hmacSHA256Hex("slack-secret", []byte("v0:"+ts+":"+string(body)))
-		headers := map[string]string{
-			"x-slack-request-timestamp": ts,
-			"x-slack-signature":         sig,
-		}
-		if err := verifyWebhookSignature("slack", body, headers, InboxSourceConfig{}, "slack-secret", now); err != nil {
-			t.Fatalf("expected valid slack sig, got %v", err)
-		}
-		if err := verifyWebhookSignature("slack", body, headers, InboxSourceConfig{}, "slack-secret", now.Add(10*time.Minute)); err == nil {
-			t.Fatal("expected slack timestamp outside replay window error")
-		}
-		ev, keep, err := normalizeInboxWebhook("slack", body, headers, "")
-		if err != nil || !keep {
-			t.Fatalf("normalize slack failed: keep=%v err=%v", keep, err)
-		}
-		if ev.Type != "slack.mention" || ev.Source != "slack:webhook" || ev.Severity != "warn" || ev.Subject != "slack:C99:1700000000.000100" {
-			t.Fatalf("unexpected slack event: %+v", ev)
-		}
-
-		_, keepUV, err := normalizeInboxWebhook("slack", []byte(`{"type":"url_verification","challenge":"abc"}`), nil, "")
-		if err != nil || keepUV {
-			t.Fatalf("expected url_verification skipped cleanly, got keep=%v err=%v", keepUV, err)
-		}
-	})
-
 	t.Run("generic unsigned policy and hmac", func(t *testing.T) {
 		body := []byte(`{"event":"deploy.finished","severity":"warn","subject":"svc:api","title":"Deploy done"}`)
 		if err := verifyWebhookSignature("generic", body, nil, InboxSourceConfig{}, "", now); err == nil {

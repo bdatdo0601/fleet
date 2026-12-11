@@ -49,8 +49,18 @@ var (
 		"www":       true,
 		"localhost": true,
 	}
-	envVarPattern    = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
-	fieldNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	envVarPattern      = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+	fieldNamePattern   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	profileNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+)
+
+const (
+	// CapabilitySpawn grants a plugin permission to trigger session spawns via plugin.action.spawn events.
+	CapabilitySpawn = "spawn"
+	// CapabilityTrackedPaths grants a plugin permission to register tracked repo paths via plugin.action.tracked_paths events.
+	CapabilityTrackedPaths = "tracked_paths"
+	// CapabilityConversation grants a plugin permission to integrate external conversation threads and delegations with the assistant.
+	CapabilityConversation = "conversation"
 )
 
 // ServiceConfig defines the plugin's loopback HTTP backend, supervised command, and health endpoint.
@@ -72,11 +82,12 @@ type SecretFieldSpec struct {
 	Description string `json:"description,omitempty"`
 }
 
-// SecretsConfig declares the 1Password vault/item and fields for plugin onboarding and supervision.
+// SecretsConfig declares the 1Password vault/item, optional profile prefixes, and fields for plugin onboarding and supervision.
 type SecretsConfig struct {
-	Vault  string            `json:"vault,omitempty"`
-	Item   string            `json:"item,omitempty"`
-	Fields []SecretFieldSpec `json:"fields,omitempty"`
+	Vault    string            `json:"vault,omitempty"`
+	Item     string            `json:"item,omitempty"`
+	Profiles []string          `json:"profiles,omitempty"`
+	Fields   []SecretFieldSpec `json:"fields,omitempty"`
 }
 
 // AWSConfig declares optional CloudFormation, SSM, and IAM provisioning metadata for onboarding.
@@ -94,21 +105,31 @@ type EdgeConfig struct {
 	FrameAncestors []string `json:"frame_ancestors,omitempty"`
 }
 
-// MCPConfig defines a plugin-hosted MCP server endpoint and target device tags.
+// MCPConfig defines a plugin-hosted MCP server endpoint, exposure scope, and target device tags.
 type MCPConfig struct {
 	URL       string   `json:"url"`
 	Transport string   `json:"transport,omitempty"`
+	Exposure  string   `json:"exposure,omitempty"`
 	Tags      []string `json:"tags,omitempty"`
 }
 
-// EventsConfig declares plugin event prefixes, subscriptions, webhook target, and plugin-owned inbox sources.
+// PluginStreamSourceConfig declares a loopback SSE event stream owned by a plugin.
+type PluginStreamSourceConfig struct {
+	Name           string `json:"name"`
+	URL            string `json:"url"`
+	Enabled        *bool  `json:"enabled,omitempty"`
+	DefaultChannel string `json:"default_channel,omitempty"`
+}
+
+// EventsConfig declares plugin event prefixes, subscriptions, webhook target, and plugin-owned inbox/stream sources.
 type EventsConfig struct {
-	EmitsPrefix string                     `json:"emits_prefix,omitempty"`
-	Subscribes  []string                   `json:"subscribes,omitempty"`
-	Webhook     string                     `json:"webhook,omitempty"`
-	PushSources []PluginPushSourceConfig   `json:"push_sources,omitempty"`
-	PullSources []PluginPullSourceConfig   `json:"pull_sources,omitempty"`
-	Stream      *events.PluginStreamConfig `json:"stream,omitempty"`
+	EmitsPrefix   string                     `json:"emits_prefix,omitempty"`
+	Subscribes    []string                   `json:"subscribes,omitempty"`
+	Webhook       string                     `json:"webhook,omitempty"`
+	PushSources   []PluginPushSourceConfig   `json:"push_sources,omitempty"`
+	PullSources   []PluginPullSourceConfig   `json:"pull_sources,omitempty"`
+	StreamSources []PluginStreamSourceConfig `json:"stream_sources,omitempty"`
+	Stream        *events.PluginStreamConfig `json:"stream,omitempty"`
 }
 
 // PluginPushSourceConfig declares a plugin-owned push webhook source merged into Fleet's inbox.
@@ -146,21 +167,43 @@ type StorageConfig struct {
 	Collections map[string]CollectionSpec `json:"collections,omitempty"`
 }
 
+// ConversationConfig declares external conversation provider integration metadata for assistant reconciliation.
+type ConversationConfig struct {
+	Provider string `json:"provider"`
+	ReadTool string `json:"read_tool,omitempty"`
+}
+
 // Manifest describes a Fleet plugin loaded from manifest.json.
 type Manifest struct {
-	Name        string         `json:"name"`
-	Version     string         `json:"version"`
-	Description string         `json:"description,omitempty"`
-	Source      string         `json:"source,omitempty"`
-	AutoUpdate  *bool          `json:"auto_update,omitempty"`
-	Service     *ServiceConfig `json:"service,omitempty"`
-	Secrets     *SecretsConfig `json:"secrets,omitempty"`
-	AWS         *AWSConfig     `json:"aws,omitempty"`
-	Edge        *EdgeConfig    `json:"edge,omitempty"`
-	MCP         *MCPConfig     `json:"mcp,omitempty"`
-	Events      *EventsConfig  `json:"events,omitempty"`
-	Storage     *StorageConfig `json:"storage,omitempty"`
-	Skills      []string       `json:"skills,omitempty"`
+	Name         string              `json:"name"`
+	Version      string              `json:"version"`
+	Description  string              `json:"description,omitempty"`
+	Source       string              `json:"source,omitempty"`
+	AutoUpdate   *bool               `json:"auto_update,omitempty"`
+	Capabilities []string            `json:"capabilities,omitempty"`
+	Service      *ServiceConfig      `json:"service,omitempty"`
+	Secrets      *SecretsConfig      `json:"secrets,omitempty"`
+	AWS          *AWSConfig          `json:"aws,omitempty"`
+	Edge         *EdgeConfig         `json:"edge,omitempty"`
+	MCP          *MCPConfig          `json:"mcp,omitempty"`
+	Events       *EventsConfig       `json:"events,omitempty"`
+	Conversation *ConversationConfig `json:"conversation,omitempty"`
+	Storage      *StorageConfig      `json:"storage,omitempty"`
+	Skills       []string            `json:"skills,omitempty"`
+}
+
+// HasCapability reports whether m declares the given capability name.
+func (m Manifest) HasCapability(capName string) bool {
+	want := strings.ToLower(strings.TrimSpace(capName))
+	if want == "" {
+		return false
+	}
+	for _, c := range m.Capabilities {
+		if strings.EqualFold(strings.TrimSpace(c), want) {
+			return true
+		}
+	}
+	return false
 }
 
 // AutoUpdateEnabled reports whether `fleet sync` should automatically update this plugin from Source.
@@ -227,6 +270,9 @@ func ValidateManifest(m Manifest) error {
 			return fmt.Errorf("invalid plugin source %q (expected github:<owner>/<repo> or builtin:<name>)", m.Source)
 		}
 	}
+	if err := validateCapabilities(m.Capabilities); err != nil {
+		return err
+	}
 	if err := validateServiceConfig(m.Service); err != nil {
 		return err
 	}
@@ -242,8 +288,37 @@ func ValidateManifest(m Manifest) error {
 	if err := validateEventsConfig(m.Events); err != nil {
 		return err
 	}
+	if err := validateConversationConfig(m.Conversation); err != nil {
+		return err
+	}
 	if err := validateStorageConfig(m.Storage); err != nil {
 		return err
+	}
+	return nil
+}
+
+func validateCapabilities(caps []string) error {
+	for _, raw := range caps {
+		clean := strings.ToLower(strings.TrimSpace(raw))
+		switch clean {
+		case CapabilitySpawn, CapabilityTrackedPaths, CapabilityConversation:
+		default:
+			return fmt.Errorf("unsupported capability %q (expected spawn, tracked_paths, or conversation)", raw)
+		}
+	}
+	return nil
+}
+
+func validateConversationConfig(conv *ConversationConfig) error {
+	if conv == nil {
+		return nil
+	}
+	prov := strings.ToLower(strings.TrimSpace(conv.Provider))
+	if !paths.NamePattern.MatchString(prov) {
+		return fmt.Errorf("invalid conversation.provider %q", conv.Provider)
+	}
+	if rt := strings.TrimSpace(conv.ReadTool); rt != "" && strings.ContainsAny(rt, " \t\r\n") {
+		return fmt.Errorf("invalid conversation.read_tool %q", conv.ReadTool)
 	}
 	return nil
 }
@@ -269,6 +344,12 @@ func validateServiceConfig(svc *ServiceConfig) error {
 func validateSecretsConfig(sec *SecretsConfig) error {
 	if sec == nil {
 		return nil
+	}
+	for _, p := range sec.Profiles {
+		clean := strings.ToLower(strings.TrimSpace(p))
+		if !profileNamePattern.MatchString(clean) {
+			return fmt.Errorf("invalid secrets.profiles entry %q (expected lowercase alphanumeric, _, or -)", p)
+		}
 	}
 	for _, f := range sec.Fields {
 		if !envVarPattern.MatchString(strings.TrimSpace(f.Env)) {
@@ -374,6 +455,9 @@ func validateEventsConfig(ev *EventsConfig) error {
 	if err := validatePluginPullSources(ev.PullSources); err != nil {
 		return err
 	}
+	if err := validatePluginStreamSources(ev.StreamSources); err != nil {
+		return err
+	}
 	if ev.Stream != nil {
 		if _, err := events.CompilePluginStream(*ev.Stream); err != nil {
 			return err
@@ -444,12 +528,39 @@ func validatePluginPullSources(sources []PluginPullSourceConfig) error {
 	return nil
 }
 
+func validatePluginStreamSources(sources []PluginStreamSourceConfig) error {
+	seen := make(map[string]struct{}, len(sources))
+	for i, ss := range sources {
+		name := strings.ToLower(strings.TrimSpace(ss.Name))
+		if !paths.NamePattern.MatchString(name) {
+			return fmt.Errorf("invalid events.stream_sources[%d].name %q", i, ss.Name)
+		}
+		if _, dup := seen[name]; dup {
+			return fmt.Errorf("invalid duplicate events.stream_sources name %q", ss.Name)
+		}
+		seen[name] = struct{}{}
+		if err := validateLoopbackHTTPURL(ss.URL, fmt.Sprintf("events.stream_sources[%d].url", i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func validateMCPConfig(mcpCfg *MCPConfig) error {
 	if mcpCfg == nil {
 		return nil
 	}
 	if err := validateLoopbackHTTPURL(mcpCfg.URL, "mcp.url"); err != nil {
 		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(mcpCfg.Exposure)) {
+	case "", "personal_devices", "all_devices", "assistant_only":
+	case "tagged":
+		if len(mcpCfg.Tags) == 0 {
+			return errors.New("mcp.exposure=\"tagged\" requires at least one mcp.tags entry")
+		}
+	default:
+		return fmt.Errorf("unsupported mcp.exposure %q (expected personal_devices, all_devices, tagged, or assistant_only)", mcpCfg.Exposure)
 	}
 	tr := strings.ToLower(strings.TrimSpace(mcpCfg.Transport))
 	switch tr {
@@ -460,11 +571,32 @@ func validateMCPConfig(mcpCfg *MCPConfig) error {
 	}
 }
 
+func normalizeStringList(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		val := strings.ToLower(strings.TrimSpace(raw))
+		if val == "" {
+			continue
+		}
+		if _, ok := seen[val]; ok {
+			continue
+		}
+		seen[val] = struct{}{}
+		out = append(out, val)
+	}
+	return out
+}
+
 func normalizeManifest(m Manifest) Manifest {
 	m.Name = strings.ToLower(strings.TrimSpace(m.Name))
 	m.Version = strings.TrimSpace(m.Version)
 	m.Description = strings.TrimSpace(m.Description)
 	m.Source = strings.TrimSpace(m.Source)
+	m.Capabilities = normalizeStringList(m.Capabilities)
 	if m.Service != nil {
 		svc := *m.Service
 		svc.Upstream = strings.TrimRight(strings.TrimSpace(svc.Upstream), "/")
@@ -478,6 +610,7 @@ func normalizeManifest(m Manifest) Manifest {
 		sec := *m.Secrets
 		sec.Vault = cmp.Or(strings.TrimSpace(sec.Vault), defaultSecretsVault)
 		sec.Item = cmp.Or(strings.TrimSpace(sec.Item), "plugin-"+m.Name)
+		sec.Profiles = normalizeStringList(sec.Profiles)
 		m.Secrets = &sec
 	}
 	if m.AWS != nil {
@@ -514,7 +647,14 @@ func normalizeManifest(m Manifest) Manifest {
 		mc := *m.MCP
 		mc.URL = strings.TrimSpace(mc.URL)
 		mc.Transport = cmp.Or(strings.ToLower(strings.TrimSpace(mc.Transport)), defaultMCPTransport)
+		mc.Exposure = strings.ToLower(strings.TrimSpace(mc.Exposure))
 		m.MCP = &mc
+	}
+	if m.Conversation != nil {
+		conv := *m.Conversation
+		conv.Provider = strings.ToLower(strings.TrimSpace(conv.Provider))
+		conv.ReadTool = strings.TrimSpace(conv.ReadTool)
+		m.Conversation = &conv
 	}
 	m.Events = normalizeManifestEvents(m.Events)
 	m.Storage = normalizeStorageConfig(m.Storage)
@@ -552,6 +692,16 @@ func normalizeManifestEvents(in *EventsConfig) *EventsConfig {
 			pull = append(pull, ps)
 		}
 		ev.PullSources = pull
+	}
+	if len(ev.StreamSources) > 0 {
+		streams := make([]PluginStreamSourceConfig, 0, len(ev.StreamSources))
+		for _, ss := range ev.StreamSources {
+			ss.Name = strings.ToLower(strings.TrimSpace(ss.Name))
+			ss.URL = strings.TrimSpace(ss.URL)
+			ss.DefaultChannel = strings.TrimSpace(ss.DefaultChannel)
+			streams = append(streams, ss)
+		}
+		ev.StreamSources = streams
 	}
 	if ev.Stream != nil {
 		norm := events.NormalizePluginStreamConfig(*ev.Stream)
@@ -1019,6 +1169,29 @@ func UpdateManifestSecretsTarget(stateDir, name, vault, item string) error {
 	if it := strings.TrimSpace(item); it != "" {
 		inst.Manifest.Secrets.Item = it
 	}
+	return persistManifestSource(inst.Dir, inst.Manifest)
+}
+
+// AddManifestSecretsProfiles merges profile names into an installed plugin manifest's secrets.profiles list.
+func AddManifestSecretsProfiles(stateDir, name string, profiles ...string) error {
+	norm := normalizeStringList(profiles)
+	if len(norm) == 0 {
+		return nil
+	}
+	for _, p := range norm {
+		if !profileNamePattern.MatchString(p) {
+			return fmt.Errorf("invalid secrets profile %q", p)
+		}
+	}
+	inst, err := LoadOne(stateDir, name)
+	if err != nil {
+		return err
+	}
+	if inst.Manifest.Secrets == nil {
+		return fmt.Errorf("plugin %q does not declare a secrets schema", inst.Manifest.Name)
+	}
+	merged := append(slices.Clone(inst.Manifest.Secrets.Profiles), norm...)
+	inst.Manifest.Secrets.Profiles = normalizeStringList(merged)
 	return persistManifestSource(inst.Dir, inst.Manifest)
 }
 

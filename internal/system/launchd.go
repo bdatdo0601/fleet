@@ -372,27 +372,6 @@ func InstallDDNSDaemon(binPath, username, stateDir, workDir string) error {
 	})
 }
 
-// InstallSlackerDaemon installs/updates the lighthouse `fleet slacker listen` LaunchDaemon.
-func InstallSlackerDaemon(binPath, username, stateDir, workDir string) error {
-	if binPath == "" {
-		binPath = paths.InstalledBinaryPath()
-	}
-	if stateDir == "" {
-		stateDir = paths.StateDirForOwner(username)
-	}
-	if workDir == "" {
-		workDir = stateDir
-	}
-	return InstallDaemon(DaemonOpts{
-		Label:     paths.SlackerLabel,
-		Args:      []string{binPath, "slacker", "listen"},
-		User:      username,
-		KeepAlive: true,
-		LogPath:   filepath.Join(stateDir, "slacker.log"),
-		WorkDir:   workDir,
-	})
-}
-
 // InstallAssistantDaemon installs/updates the isolated `fleet assistant serve` LaunchDaemon
 // running under the non-admin assistant OS user (default `fleet-assistant`).
 func InstallAssistantDaemon(binPath, assistantUser, assistantStateDir, workDir string) error {

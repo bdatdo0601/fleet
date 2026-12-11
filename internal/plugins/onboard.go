@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,7 @@ type CmdRunner func(ctx context.Context, env []string, name string, args ...stri
 type OnboardOpts struct {
 	Vault       string
 	Item        string
+	Profile     string
 	SetupAWS    bool
 	ForceRotate bool
 	Interactive bool
@@ -39,6 +41,7 @@ type OnboardOpts struct {
 type OnboardSummary struct {
 	Vault           string   `json:"vault"`
 	Item            string   `json:"item"`
+	Profile         string   `json:"profile,omitempty"`
 	Created         bool     `json:"created"`
 	WrittenFields   []string `json:"written_fields,omitempty"`
 	PreservedFields []string `json:"preserved_fields,omitempty"`
@@ -366,12 +369,57 @@ func saveOPItem(
 	return written, nil
 }
 
+func buildEffectiveSecretFields(
+	fields []SecretFieldSpec,
+	profile string,
+	rawOverrides map[string]string,
+) (effectiveFields []SecretFieldSpec, origByEffective map[string]SecretFieldSpec, effectiveOverrides map[string]string) {
+	effectiveFields = make([]SecretFieldSpec, len(fields))
+	origByEffective = make(map[string]SecretFieldSpec, len(fields))
+	effectiveOverrides = make(map[string]string, len(rawOverrides))
+	maps.Copy(effectiveOverrides, rawOverrides)
+	for i, f := range fields {
+		eff := f
+		if profile != "" {
+			eff.Field = profile + "__" + f.Field
+			if _, hasPrefixed := effectiveOverrides[eff.Field]; !hasPrefixed {
+				if v, ok := rawOverrides[f.Field]; ok && strings.TrimSpace(v) != "" {
+					effectiveOverrides[eff.Field] = v
+				} else if v, ok := rawOverrides[f.Env]; ok && strings.TrimSpace(v) != "" {
+					effectiveOverrides[eff.Field] = v
+				}
+			}
+		}
+		effectiveFields[i] = eff
+		origByEffective[eff.Field] = f
+	}
+	return effectiveFields, origByEffective, effectiveOverrides
+}
+
+func missingRequiredSecretFields(fields []SecretFieldSpec, origByEffective map[string]SecretFieldSpec, values map[string]string) []SecretFieldSpec {
+	var missing []SecretFieldSpec
+	for _, f := range fields {
+		if f.Required && strings.TrimSpace(values[f.Field]) == "" {
+			if orig, ok := origByEffective[f.Field]; ok {
+				missing = append(missing, orig)
+			} else {
+				missing = append(missing, f)
+			}
+		}
+	}
+	return missing
+}
+
 // OnboardSecrets populates op://<vault>/<item>/<field> entries for a plugin using existing values,
 // optional AWS CloudFormation/SSM/IAM provisioning, overrides, hex32 generation, and prompts.
 func OnboardSecrets(ctx context.Context, stateDir string, inst InstalledPlugin, opts OnboardOpts) (OnboardSummary, error) {
 	sec := inst.Manifest.Secrets
 	if sec == nil {
 		return OnboardSummary{}, fmt.Errorf("plugin %q does not declare a secrets schema", inst.Manifest.Name)
+	}
+	profile := strings.ToLower(strings.TrimSpace(opts.Profile))
+	if profile != "" && !profileNamePattern.MatchString(profile) {
+		return OnboardSummary{}, fmt.Errorf("invalid secrets profile %q (expected lowercase alphanumeric, _, or -)", opts.Profile)
 	}
 	runner := opts.Runner
 	if runner == nil {
@@ -384,9 +432,11 @@ func OnboardSecrets(ctx context.Context, stateDir string, inst InstalledPlugin, 
 	if err := checkOPAuthAndVault(ctx, runner, opEnv, vault); err != nil {
 		return OnboardSummary{}, err
 	}
-	exists, existing := readExistingOPFields(ctx, runner, opEnv, vault, item, sec.Fields)
-	summary := OnboardSummary{Vault: vault, Item: item, Created: !exists}
-	values := make(map[string]string, len(sec.Fields))
+
+	effectiveFields, origByEffective, effectiveOverrides := buildEffectiveSecretFields(sec.Fields, profile, opts.Overrides)
+	exists, existing := readExistingOPFields(ctx, runner, opEnv, vault, item, effectiveFields)
+	summary := OnboardSummary{Vault: vault, Item: item, Profile: profile, Created: !exists}
+	values := make(map[string]string, len(effectiveFields))
 	for k, v := range existing {
 		values[k] = v
 		if !opts.ForceRotate {
@@ -394,35 +444,36 @@ func OnboardSecrets(ctx context.Context, stateDir string, inst InstalledPlugin, 
 		}
 	}
 	if opts.SetupAWS && inst.Manifest.AWS != nil {
-		awsResolved, aErr := populateAWSFields(ctx, runner, *inst.Manifest.AWS, sec.Fields, values, opts.ForceRotate)
+		awsResolved, aErr := populateAWSFields(ctx, runner, *inst.Manifest.AWS, effectiveFields, values, opts.ForceRotate)
 		if aErr != nil {
 			return OnboardSummary{}, aErr
 		}
 		summary.AWSFields = awsResolved
 	}
-	if err := applyOverridesAndGenerate(sec.Fields, opts.Overrides, values, &summary); err != nil {
+	if err := applyOverridesAndGenerate(effectiveFields, effectiveOverrides, values, &summary); err != nil {
 		return OnboardSummary{}, err
 	}
 	if opts.Interactive && opts.In != nil {
-		if err := promptMissingRequiredFields(sec.Fields, values, opts.In, opts.Out); err != nil {
+		if err := promptMissingRequiredFields(effectiveFields, values, opts.In, opts.Out); err != nil {
 			return OnboardSummary{}, err
 		}
 	}
-	var missing []SecretFieldSpec
-	for _, f := range sec.Fields {
-		if f.Required && strings.TrimSpace(values[f.Field]) == "" {
-			missing = append(missing, f)
-		}
-	}
-	if len(missing) > 0 {
+	if missing := missingRequiredSecretFields(effectiveFields, origByEffective, values); len(missing) > 0 {
 		return OnboardSummary{}, &MissingRequiredFieldsError{Fields: missing}
 	}
-	written, err := saveOPItem(ctx, runner, opEnv, vault, item, exists, sec.Fields, values)
+	written, err := saveOPItem(ctx, runner, opEnv, vault, item, exists, effectiveFields, values)
 	if err != nil {
 		return OnboardSummary{}, err
 	}
 	summary.WrittenFields = written
 	return summary, nil
+}
+
+// PluginDataDir returns the persistent per-plugin data directory expanded for ${DATA_DIR}.
+func PluginDataDir(pluginName string) string {
+	homeDir, _ := os.UserHomeDir()
+	homeDir = cmp.Or(strings.TrimSpace(homeDir), os.Getenv("HOME"), ".")
+	return filepath.Join(homeDir, ".local", "share", pluginName)
 }
 
 func expandServiceTemplate(raw, pluginDir, homeDir, pluginName string) string {
@@ -435,6 +486,69 @@ func expandServiceTemplate(raw, pluginDir, homeDir, pluginName string) string {
 		"${CONFIG_DIR}", cfgDir,
 	)
 	return r.Replace(raw)
+}
+
+func resolveSecretFieldsIntoEnv(
+	ctx context.Context,
+	runner CmdRunner,
+	opEnv []string,
+	pluginName, vault, item, profile string,
+	fields []SecretFieldSpec,
+	envMap map[string]string,
+) error {
+	envPrefix := ""
+	fieldPrefix := ""
+	if profile != "" {
+		envPrefix = strings.ToUpper(strings.ReplaceAll(profile, "-", "_")) + "_"
+		fieldPrefix = profile + "__"
+	}
+	for _, f := range fields {
+		ref := fmt.Sprintf("op://%s/%s/%s%s", vault, item, fieldPrefix, f.Field)
+		out, rErr := runOPCommand(ctx, runner, opEnv, "read", "--no-newline", "--", ref)
+		if rErr != nil {
+			if f.Required {
+				if profile != "" {
+					return fmt.Errorf("failed resolving required secret %s for plugin %q profile %q (run `fleet plugin setup %s --profile %s`): %w", ref, pluginName, profile, pluginName, profile, rErr)
+				}
+				return fmt.Errorf("failed resolving required secret %s for plugin %q (run `fleet plugin setup %s` / `fleet assistant op-setup`): %w", ref, pluginName, pluginName, rErr)
+			}
+			continue
+		}
+		if val := strings.TrimRight(string(out), "\r\n"); val != "" {
+			envMap[envPrefix+f.Env] = val
+		} else if f.Required {
+			return fmt.Errorf("1Password field %s returned empty required secret", ref)
+		}
+	}
+	return nil
+}
+
+func resolveSecretsIntoEnv(ctx context.Context, stateDir string, inst InstalledPlugin, runner CmdRunner, envMap map[string]string) error {
+	sec := inst.Manifest.Secrets
+	if sec == nil {
+		return nil
+	}
+	opEnv := buildOPEnv(stateDir)
+	vault := cmp.Or(sec.Vault, defaultSecretsVault)
+	item := cmp.Or(sec.Item, "plugin-"+inst.Manifest.Name)
+	if len(sec.Profiles) == 0 {
+		return resolveSecretFieldsIntoEnv(ctx, runner, opEnv, inst.Manifest.Name, vault, item, "", sec.Fields, envMap)
+	}
+	var activeProfiles []string
+	for _, rawProf := range sec.Profiles {
+		prof := strings.ToLower(strings.TrimSpace(rawProf))
+		if prof == "" {
+			continue
+		}
+		activeProfiles = append(activeProfiles, prof)
+		if err := resolveSecretFieldsIntoEnv(ctx, runner, opEnv, inst.Manifest.Name, vault, item, prof, sec.Fields, envMap); err != nil {
+			return err
+		}
+	}
+	if len(activeProfiles) > 0 {
+		envMap["FLEET_SECRET_PROFILES"] = strings.Join(activeProfiles, ",")
+	}
+	return nil
 }
 
 // ResolveServiceEnv builds the child process environment for `fleet plugin run`, expanding
@@ -467,25 +581,8 @@ func ResolveServiceEnv(ctx context.Context, stateDir string, inst InstalledPlugi
 		}
 	}
 
-	if sec := inst.Manifest.Secrets; sec != nil {
-		opEnv := buildOPEnv(stateDir)
-		vault := cmp.Or(sec.Vault, defaultSecretsVault)
-		item := cmp.Or(sec.Item, "plugin-"+inst.Manifest.Name)
-		for _, f := range sec.Fields {
-			ref := fmt.Sprintf("op://%s/%s/%s", vault, item, f.Field)
-			out, rErr := runOPCommand(ctx, runner, opEnv, "read", "--no-newline", "--", ref)
-			if rErr != nil {
-				if f.Required {
-					return nil, fmt.Errorf("failed resolving required secret %s for plugin %q (run `fleet plugin setup %s` / `fleet assistant op-setup`): %w", ref, inst.Manifest.Name, inst.Manifest.Name, rErr)
-				}
-				continue
-			}
-			if val := strings.TrimRight(string(out), "\r\n"); val != "" {
-				envMap[f.Env] = val
-			} else if f.Required {
-				return nil, fmt.Errorf("1Password field %s returned empty required secret", ref)
-			}
-		}
+	if err := resolveSecretsIntoEnv(ctx, stateDir, inst, runner, envMap); err != nil {
+		return nil, err
 	}
 
 	outEnv := make([]string, 0, len(envMap))
@@ -504,6 +601,14 @@ func ResolveServiceCommand(inst InstalledPlugin) ([]string, error) {
 	for i, arg := range inst.Manifest.Service.Command {
 		if after, ok := strings.CutPrefix(arg, "./"); ok {
 			out[i] = filepath.Join(inst.Dir, after)
+		} else if i == 0 && arg == "fleet" {
+			if resolved, lErr := exec.LookPath("fleet"); lErr == nil && resolved != "" {
+				out[i] = resolved
+			} else if exe, eErr := os.Executable(); eErr == nil && exe != "" {
+				out[i] = exe
+			} else {
+				out[i] = paths.InstalledBinaryPath()
+			}
 		} else {
 			out[i] = arg
 		}

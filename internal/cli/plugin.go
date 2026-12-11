@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/server"
+	"github.com/bdatdo0601/fleet/internal/slackerplugin"
 	"github.com/bdatdo0601/fleet/internal/system"
 )
 
@@ -49,8 +51,8 @@ func pluginUsageText() string {
 Manage fleet-wide plugins on the lighthouse over the mesh API (use --state-dir for local/offline mode).
 
 Subcommands:
-  install [--state-dir DIR] [--setup] [--setup-aws] <manifest-or-dir|github:owner/repo[@tag]|pocket-id>
-  setup   [--state-dir DIR] [--setup-aws] [--vault V] [--item I] [--set k=v] <name|github:...|pocket-id>
+  install [--state-dir DIR] [--setup] [--setup-aws] [--profile ID] <manifest-or-dir|github:owner/repo[@tag]|pocket-id>
+  setup   [--state-dir DIR] [--setup-aws] [--vault V] [--item I] [--profile ID] [--set k=v] <name|github:...|pocket-id>
   update  [--state-dir DIR] [name]
   run     [--state-dir DIR] <name>
   list    [--state-dir DIR] [--json]
@@ -59,6 +61,7 @@ Subcommands:
 
 Built-in plugins:
   pocket-id   Passkey-first OIDC identity provider (served at https://auth.<mesh-domain>)
+  slacker     Multi-account Slack Socket Mode, reaction dispatch & MCP (https://slacker.<mesh-domain>)
 `
 }
 
@@ -134,6 +137,9 @@ func printPluginInstallSummary(cio *IO, inst plugins.InstalledPlugin, relState p
 	if relState.Tag != "" {
 		cio.printf("  release tag:    %s (%s)\n", relState.Tag, relState.Source)
 	}
+	if len(inst.Manifest.Capabilities) > 0 {
+		cio.printf("  capabilities:   %s\n", strings.Join(inst.Manifest.Capabilities, ", "))
+	}
 	if inst.Manifest.Edge != nil && inst.Manifest.Edge.Subdomain != "" {
 		cio.printf("  edge subdomain: %s (exposure=%s)\n", inst.Manifest.Edge.Subdomain, inst.Manifest.Edge.Exposure)
 	}
@@ -141,9 +147,68 @@ func printPluginInstallSummary(cio *IO, inst plugins.InstalledPlugin, relState p
 		cio.printf("  upstream:       %s (health=%s)\n", inst.Manifest.Service.Upstream, inst.Manifest.Service.Health)
 	}
 	if inst.Manifest.MCP != nil {
-		cio.printf("  mcp endpoint:   %s (%s)\n", inst.Manifest.MCP.URL, inst.Manifest.MCP.Transport)
+		exp := cmp.Or(inst.Manifest.MCP.Exposure, "personal_devices")
+		cio.printf("  mcp endpoint:   %s (%s, exposure=%s)\n", inst.Manifest.MCP.URL, inst.Manifest.MCP.Transport, exp)
+	}
+	if inst.Manifest.Events != nil && len(inst.Manifest.Events.StreamSources) > 0 {
+		cio.printf("  stream sources: %d\n", len(inst.Manifest.Events.StreamSources))
 	}
 	cio.printf("  skills bundled: %d\n", len(inst.SkillDirs))
+}
+
+func postInstallBuiltinPlugin(sd string, inst plugins.InstalledPlugin, noService bool, cio *IO) plugins.InstalledPlugin {
+	if inst.Manifest.Name == plugins.SlackerPluginName {
+		migCtx, migCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		migRes, mErr := slackerplugin.MigrateLegacy(migCtx, sd, plugins.PluginDataDir(plugins.SlackerPluginName), inst, nil)
+		migCancel()
+		if mErr != nil {
+			cio.printf("  migration warn: %v\n", mErr)
+			return inst
+		}
+		if migRes.Migrated {
+			if len(migRes.Profiles) > 0 {
+				if pErr := plugins.AddManifestSecretsProfiles(sd, plugins.SlackerPluginName, migRes.Profiles...); pErr == nil {
+					if updated, lErr := plugins.LoadOne(sd, plugins.SlackerPluginName); lErr == nil {
+						inst = updated
+					}
+				}
+			}
+			cio.printf("  migrated legacy slacker.json -> slacker.db (%d channels, %d emojis, profiles=%v)\n",
+				migRes.Channels, migRes.Emojis, migRes.Profiles)
+			for _, w := range migRes.Warnings {
+				cio.printf("  migration warn: %s\n", w)
+			}
+			if !noService && runtime.GOOS == "darwin" && !system.IsRoot() && system.LaunchdLoaded(paths.SlackerLabel) {
+				_ = system.UninstallDaemon(paths.SlackerLabel)
+			}
+		}
+		return inst
+	}
+	if inst.Manifest.Name == plugins.PocketIDPluginName && inst.Manifest.Service != nil {
+		if appURL := inst.Manifest.Service.Env["APP_URL"]; strings.HasPrefix(appURL, "https://") {
+			cio.printf("  setup URL:      %s/setup\n", appURL)
+		}
+	}
+	return inst
+}
+
+func installPluginTarget(sd, target, domainFlag, appURLFlag string) (plugins.InstalledPlugin, plugins.ReleaseState, error) {
+	switch bName, bTag, isBuiltin := plugins.ParseBuiltinRef(target); {
+	case isBuiltin:
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		return plugins.InstallBuiltin(ctx, sd, bName, bTag, plugins.BuiltinInstallOpts{
+			Domain: cmp.Or(strings.TrimSpace(domainFlag), detectMeshDomain(sd)),
+			AppURL: appURLFlag,
+		})
+	case func() bool { _, _, ok := plugins.ParseSourceRef(target); return ok }():
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		return plugins.InstallFromRelease(ctx, sd, target, nil)
+	default:
+		inst, err := plugins.Install(sd, target)
+		return inst, plugins.ReleaseState{}, err
+	}
 }
 
 func cmdPluginInstall(args []string, cio *IO) error {
@@ -153,6 +218,7 @@ func cmdPluginInstall(args []string, cio *IO) error {
 	setupAWS := fs.Bool("setup-aws", false, "provision AWS CFN/SSM/IAM credentials into 1Password")
 	vault := fs.String("vault", "", "override 1Password vault name")
 	item := fs.String("item", "", "override 1Password item title")
+	profile := fs.String("profile", "", "optional secrets profile prefix (e.g. work, personal)")
 	noService := fs.Bool("no-service", false, "skip installing launchd service even if service.command is set")
 	nonInteractive := fs.Bool("non-interactive", false, "do not prompt for missing secrets")
 	domainFlag := fs.String("domain", "", "mesh domain override for built-in plugins (auto-detected on lighthouse)")
@@ -174,6 +240,7 @@ func cmdPluginInstall(args []string, cio *IO) error {
 			*appURLFlag,
 			*vault,
 			*item,
+			*profile,
 			*doSetup,
 			*setupAWS,
 			*noService,
@@ -184,36 +251,19 @@ func cmdPluginInstall(args []string, cio *IO) error {
 	}
 	sd := resolvePluginStateDir(*stateDir)
 
-	var inst plugins.InstalledPlugin
-	var relState plugins.ReleaseState
-	switch bName, bTag, isBuiltin := plugins.ParseBuiltinRef(target); {
-	case isBuiltin:
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		inst, relState, err = plugins.InstallBuiltin(ctx, sd, bName, bTag, plugins.BuiltinInstallOpts{
-			Domain: cmp.Or(strings.TrimSpace(*domainFlag), detectMeshDomain(sd)),
-			AppURL: *appURLFlag,
-		})
-		cancel()
-	case func() bool { _, _, ok := plugins.ParseSourceRef(target); return ok }():
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		inst, relState, err = plugins.InstallFromRelease(ctx, sd, target, nil)
-		cancel()
-	default:
-		inst, err = plugins.Install(sd, target)
-	}
+	inst, relState, err := installPluginTarget(sd, target, *domainFlag, *appURLFlag)
 	if err != nil {
 		return err
 	}
 	printPluginInstallSummary(cio, inst, relState)
-	if inst.Manifest.Name == plugins.PocketIDPluginName && inst.Manifest.Service != nil {
-		if appURL := inst.Manifest.Service.Env["APP_URL"]; strings.HasPrefix(appURL, "https://") {
-			cio.printf("  setup URL:      %s/setup\n", appURL)
-		}
-	}
+	inst = postInstallBuiltinPlugin(sd, inst, *noService, cio)
 
 	if *doSetup || *setupAWS {
-		if err := runPluginOnboard(sd, inst, *vault, *item, *setupAWS, false, !*nonInteractive, overrides, cio); err != nil {
+		if err := runPluginOnboard(sd, inst, *vault, *item, *profile, *setupAWS, false, !*nonInteractive, overrides, cio); err != nil {
 			return err
+		}
+		if refreshed, rErr := plugins.LoadOne(sd, inst.Manifest.Name); rErr == nil {
+			inst = refreshed
 		}
 	}
 	if !*noService {
@@ -225,7 +275,7 @@ func cmdPluginInstall(args []string, cio *IO) error {
 }
 
 func cmdPluginInstallRemote(
-	target, domain, appURL, vault, item string,
+	target, domain, appURL, vault, item, profile string,
 	doSetup, setupAWS, noService, interactive bool,
 	overrides map[string]string,
 	cio *IO,
@@ -275,7 +325,7 @@ func cmdPluginInstallRemote(
 	}
 
 	if doSetup || setupAWS {
-		return runRemotePluginSetup(api, resp.Plugin.Manifest.Name, vault, item, setupAWS, false, interactive, !noService, overrides, cio)
+		return runRemotePluginSetup(api, resp.Plugin.Manifest.Name, vault, item, profile, setupAWS, false, interactive, !noService, overrides, cio)
 	}
 	return nil
 }
@@ -283,7 +333,7 @@ func cmdPluginInstallRemote(
 func runPluginOnboard(
 	stateDir string,
 	inst plugins.InstalledPlugin,
-	vault, item string,
+	vault, item, profile string,
 	setupAWS, forceRotate, interactive bool,
 	overrides map[string]string,
 	cio *IO,
@@ -293,6 +343,7 @@ func runPluginOnboard(
 	sum, err := plugins.OnboardSecrets(ctx, stateDir, inst, plugins.OnboardOpts{
 		Vault:       vault,
 		Item:        item,
+		Profile:     profile,
 		SetupAWS:    setupAWS,
 		ForceRotate: forceRotate,
 		Interactive: interactive,
@@ -303,11 +354,20 @@ func runPluginOnboard(
 	if err != nil {
 		return err
 	}
-	cio.info(fmt.Sprintf("onboarded op://%s/%s (written=%d preserved=%d generated=%d aws=%d)",
-		sum.Vault, sum.Item, len(sum.WrittenFields), len(sum.PreservedFields), len(sum.GeneratedFields), len(sum.AWSFields)))
+	profNote := ""
+	if sum.Profile != "" {
+		profNote = " profile=" + sum.Profile
+	}
+	cio.info(fmt.Sprintf("onboarded op://%s/%s%s (written=%d preserved=%d generated=%d aws=%d)",
+		sum.Vault, sum.Item, profNote, len(sum.WrittenFields), len(sum.PreservedFields), len(sum.GeneratedFields), len(sum.AWSFields)))
 	if inst.Dir != "" && (strings.TrimSpace(vault) != "" || strings.TrimSpace(item) != "") {
 		if uErr := plugins.UpdateManifestSecretsTarget(stateDir, inst.Manifest.Name, vault, item); uErr != nil {
 			return fmt.Errorf("persist secrets target override: %w", uErr)
+		}
+	}
+	if inst.Dir != "" && sum.Profile != "" {
+		if pErr := plugins.AddManifestSecretsProfiles(stateDir, inst.Manifest.Name, sum.Profile); pErr != nil {
+			return fmt.Errorf("persist secrets profile: %w", pErr)
 		}
 	}
 	return nil
@@ -319,6 +379,7 @@ func cmdPluginSetup(args []string, cio *IO) error {
 	setupAWS := fs.Bool("setup-aws", false, "provision AWS CFN/SSM/IAM credentials into 1Password")
 	vault := fs.String("vault", "", "override 1Password vault name")
 	item := fs.String("item", "", "override 1Password item title")
+	profile := fs.String("profile", "", "optional secrets profile prefix (e.g. work, personal)")
 	forceRotate := fs.Bool("force-rotate", false, "rotate generated/IAM credentials even if already present")
 	nonInteractive := fs.Bool("non-interactive", false, "do not prompt for missing secrets")
 	overrides := make(kvSetFlag)
@@ -336,15 +397,19 @@ func cmdPluginSetup(args []string, cio *IO) error {
 		if aErr != nil {
 			return aErr
 		}
-		return runRemotePluginSetup(api, target, *vault, *item, *setupAWS, *forceRotate, !*nonInteractive, false, overrides, cio)
+		return runRemotePluginSetup(api, target, *vault, *item, *profile, *setupAWS, *forceRotate, !*nonInteractive, true, overrides, cio)
 	}
 	sd := resolvePluginStateDir(*stateDir)
 	var inst plugins.InstalledPlugin
-	if _, _, isBuiltin := plugins.ParseBuiltinRef(target); isBuiltin {
-		if existing, lErr := plugins.LoadOne(sd, plugins.PocketIDPluginName); lErr == nil {
+	if bName, _, isBuiltin := plugins.ParseBuiltinRef(target); isBuiltin {
+		if existing, lErr := plugins.LoadOne(sd, bName); lErr == nil {
 			inst = existing
 		} else {
-			inst = plugins.InstalledPlugin{Manifest: plugins.BuiltinPocketIDManifest("latest", "")}
+			mf, bErr := plugins.BuiltinManifest(bName, "latest", "")
+			if bErr != nil {
+				return bErr
+			}
+			inst = plugins.InstalledPlugin{Manifest: mf}
 		}
 	} else if _, _, isGH := plugins.ParseSourceRef(target); isGH {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -360,11 +425,11 @@ func cmdPluginSetup(args []string, cio *IO) error {
 			return err
 		}
 	}
-	return runPluginOnboard(sd, inst, *vault, *item, *setupAWS, *forceRotate, !*nonInteractive, overrides, cio)
+	return runPluginOnboard(sd, inst, *vault, *item, *profile, *setupAWS, *forceRotate, !*nonInteractive, overrides, cio)
 }
 
 func runRemotePluginSetup(
-	api, target, vault, item string,
+	api, target, vault, item, profile string,
 	setupAWS, forceRotate, interactive, startService bool,
 	overrides map[string]string,
 	cio *IO,
@@ -380,6 +445,7 @@ func runRemotePluginSetup(
 			"target":        target,
 			"vault":         vault,
 			"item":          item,
+			"profile":       profile,
 			"setup_aws":     setupAWS,
 			"force_rotate":  forceRotate,
 			"overrides":     merged,
@@ -411,8 +477,12 @@ func runRemotePluginSetup(
 	if err != nil {
 		return err
 	}
-	cio.info(fmt.Sprintf("onboarded op://%s/%s (written=%d preserved=%d generated=%d aws=%d)",
-		sum.Vault, sum.Item, len(sum.WrittenFields), len(sum.PreservedFields), len(sum.GeneratedFields), len(sum.AWSFields)))
+	profNote := ""
+	if sum.Profile != "" {
+		profNote = " profile=" + sum.Profile
+	}
+	cio.info(fmt.Sprintf("onboarded op://%s/%s%s (written=%d preserved=%d generated=%d aws=%d)",
+		sum.Vault, sum.Item, profNote, len(sum.WrittenFields), len(sum.PreservedFields), len(sum.GeneratedFields), len(sum.AWSFields)))
 	return nil
 }
 
@@ -732,4 +802,19 @@ func cmdPluginRemove(args []string, cio *IO) error {
 	}
 	cio.info(fmt.Sprintf("removed plugin %s", name))
 	return nil
+}
+
+func cmdPluginRuntime(args []string, _ *IO) error {
+	if len(args) == 0 {
+		return errors.New("usage: fleet plugin-runtime <name>")
+	}
+	name := strings.ToLower(strings.TrimSpace(args[0]))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	switch name {
+	case plugins.SlackerPluginName:
+		return slackerplugin.Run(ctx)
+	default:
+		return fmt.Errorf("unknown built-in plugin runtime %q", args[0])
+	}
 }

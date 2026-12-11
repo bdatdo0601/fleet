@@ -223,7 +223,7 @@
 {:else}
   <Section
     title="Machine Workspaces & Default Pool"
-    subtitle="Global spawn routing defaults shared by UI, CLI, MCP, Assistant, and Slacker"
+    subtitle="Global spawn routing defaults shared by UI, CLI, MCP, Assistant, and plugins"
   >
     <form class={CARD_GRID_CLS} onsubmit={saveRoutingConfig}>
       <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">

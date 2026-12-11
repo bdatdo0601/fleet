@@ -25,67 +25,8 @@ func registerPersonalRoutes(
 	eng *assistant.Engine,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/fleet/mcp/tools", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if eng == nil {
-			return &core.FleetError{Msg: "assistant is unavailable", Status: http.StatusServiceUnavailable}
-		}
-		var tags []string
-		if c != nil {
-			tags = c.Tags
-		}
-		list := eng.ListFleetMCPTools(r.Context(), tags, core.IsPersonalDevice(c))
-		type toolDTO struct {
-			FullName        string         `json:"full_name"`
-			ServerName      string         `json:"server_name"`
-			RemoteName      string         `json:"remote_name"`
-			Description     string         `json:"description"`
-			InputSchema     map[string]any `json:"input_schema,omitempty"`
-			RequireApproval bool           `json:"require_approval"`
-		}
-		out := make([]toolDTO, 0, len(list))
-		for _, t := range list {
-			out = append(out, toolDTO{
-				FullName:        t.FullName,
-				ServerName:      t.ServerName,
-				RemoteName:      t.RemoteName,
-				Description:     t.Description,
-				InputSchema:     t.InputSchema,
-				RequireApproval: t.RequireApproval,
-			})
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"tools": out})
-		return nil
-	}))
-
-	mux.HandleFunc("POST /v1/fleet/mcp/call", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if eng == nil {
-			return &core.FleetError{Msg: "assistant is unavailable", Status: http.StatusServiceUnavailable}
-		}
-		var req struct {
-			Tool      string         `json:"tool"`
-			Name      string         `json:"name"`
-			Arguments map[string]any `json:"arguments"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		fullName := cmp.Or(req.Tool, req.Name)
-		if fullName == "" {
-			return &core.FleetError{Msg: "tool name is required", Status: http.StatusBadRequest}
-		}
-		callerName := ""
-		var tags []string
-		if c != nil {
-			callerName = c.Name
-			tags = c.Tags
-		}
-		res, err := eng.CallFleetMCPTool(r.Context(), callerName, tags, core.IsPersonalDevice(c), fullName, req.Arguments)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"result": res})
-		return nil
-	}))
+	mux.HandleFunc("GET /v1/fleet/mcp/tools", route(false, handleFleetMCPTools(eng)))
+	mux.HandleFunc("POST /v1/fleet/mcp/call", route(false, handleFleetMCPCall(eng)))
 
 	mux.HandleFunc("GET /v1/personal/vault/search", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		if err := requirePersonalCaller(eng, c); err != nil {
@@ -181,4 +122,78 @@ func registerPersonalLocationRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resolved": res})
 		return nil
 	}))
+}
+
+func handleFleetMCPTools(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		if eng == nil {
+			return &core.FleetError{Msg: "assistant is unavailable", Status: http.StatusServiceUnavailable}
+		}
+		var tags []string
+		if c != nil {
+			tags = c.Tags
+		}
+		list := eng.ListFleetMCPTools(r.Context(), tags, core.IsPersonalDevice(c))
+		type toolDTO struct {
+			FullName        string         `json:"full_name"`
+			ServerName      string         `json:"server_name"`
+			RemoteName      string         `json:"remote_name"`
+			Description     string         `json:"description"`
+			InputSchema     map[string]any `json:"input_schema,omitempty"`
+			RequireApproval bool           `json:"require_approval"`
+		}
+		out := make([]toolDTO, 0, len(list))
+		for _, t := range list {
+			out = append(out, toolDTO{
+				FullName:        t.FullName,
+				ServerName:      t.ServerName,
+				RemoteName:      t.RemoteName,
+				Description:     t.Description,
+				InputSchema:     t.InputSchema,
+				RequireApproval: t.RequireApproval,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tools": out})
+		return nil
+	}
+}
+
+func handleFleetMCPCall(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
+		if eng == nil {
+			return &core.FleetError{Msg: "assistant is unavailable", Status: http.StatusServiceUnavailable}
+		}
+		var req struct {
+			Tool      string         `json:"tool"`
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		fullName := cmp.Or(req.Tool, req.Name)
+		if fullName == "" {
+			return &core.FleetError{Msg: "tool name is required", Status: http.StatusBadRequest}
+		}
+		callerName := ""
+		var tags []string
+		ctx := r.Context()
+		if c != nil {
+			callerName = c.Name
+			tags = c.Tags
+			ctx = assistant.WithFleetCaller(ctx, assistant.FleetCaller{
+				Name:    c.Name,
+				Group:   c.Grp,
+				Kind:    c.Kind,
+				Profile: c.Profile,
+				Tags:    c.Tags,
+			})
+		}
+		res, err := eng.CallFleetMCPTool(ctx, callerName, tags, core.IsPersonalDevice(c), fullName, req.Arguments)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"result": res})
+		return nil
+	}
 }

@@ -55,6 +55,14 @@ CREATE TABLE IF NOT EXISTS plugin_stream_items (
   updated_at  TEXT NOT NULL,
   PRIMARY KEY (plugin_name, item_id)
 );
+
+CREATE TABLE IF NOT EXISTS plugin_stream_cursors (
+  plugin_name TEXT NOT NULL,
+  source_name TEXT NOT NULL,
+  cursor      TEXT NOT NULL DEFAULT '',
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (plugin_name, source_name)
+);
 `
 
 const (
@@ -488,6 +496,67 @@ func (b *Bus) DeleteWebhookCursor(pluginName string) error {
 		return errBusClosed
 	}
 	_, err := b.db.Exec(`DELETE FROM webhook_cursors WHERE plugin_name = ?`, clean)
+	return err
+}
+
+// GetPluginStreamCursor returns the persisted SSE stream cursor for pluginName/sourceName.
+func (b *Bus) GetPluginStreamCursor(pluginName, sourceName string) (string, bool, error) {
+	p := strings.ToLower(strings.TrimSpace(pluginName))
+	s := strings.ToLower(strings.TrimSpace(sourceName))
+	if p == "" || s == "" {
+		return "", false, errors.New("plugin and source names are required")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return "", false, errBusClosed
+	}
+	var cursor string
+	err := b.db.QueryRow(`SELECT cursor FROM plugin_stream_cursors WHERE plugin_name = ? AND source_name = ?`, p, s).Scan(&cursor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return cursor, true, nil
+}
+
+// SetPluginStreamCursor persists the latest SSE stream cursor for pluginName/sourceName.
+func (b *Bus) SetPluginStreamCursor(pluginName, sourceName, cursor string) error {
+	p := strings.ToLower(strings.TrimSpace(pluginName))
+	s := strings.ToLower(strings.TrimSpace(sourceName))
+	if p == "" || s == "" {
+		return errors.New("plugin and source names are required")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return errBusClosed
+	}
+	_, err := b.db.Exec(
+		`INSERT INTO plugin_stream_cursors (plugin_name, source_name, cursor, updated_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(plugin_name, source_name) DO UPDATE SET
+		   cursor     = excluded.cursor,
+		   updated_at = excluded.updated_at`,
+		p, s, strings.TrimSpace(cursor), registry.NowISO(),
+	)
+	return err
+}
+
+// DeletePluginStreamCursors removes all persisted SSE stream cursors for pluginName.
+func (b *Bus) DeletePluginStreamCursors(pluginName string) error {
+	p := strings.ToLower(strings.TrimSpace(pluginName))
+	if p == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return errBusClosed
+	}
+	_, err := b.db.Exec(`DELETE FROM plugin_stream_cursors WHERE plugin_name = ?`, p)
 	return err
 }
 

@@ -85,6 +85,7 @@ const (
 
 	ExposureAssistantOnly   = "assistant_only"
 	ExposurePersonalDevices = "personal_devices"
+	ExposureAllDevices      = "all_devices"
 	ExposureTagged          = "tagged"
 
 	DefaultEventsWaitingDwellMins     = 2
@@ -224,7 +225,7 @@ type EventProactiveConfig struct {
 
 // InboxSourceConfig configures one push webhook source received via AWS HTTP API v2 -> SQS.
 type InboxSourceConfig struct {
-	Kind               string `json:"kind,omitempty"` // "" (built-in github/slack/generic) | plugin_webhook
+	Kind               string `json:"kind,omitempty"` // "" (built-in github/generic) | plugin_webhook
 	PluginName         string `json:"plugin_name,omitempty"`
 	Enabled            *bool  `json:"enabled,omitempty"`
 	WebhookSecretOPRef string `json:"webhook_secret_op_ref,omitempty"`
@@ -598,11 +599,13 @@ var legacyAliasUpgrades = map[string]string{
 	"openai/gpt-5-nano":           DefaultFastModel,
 }
 
-// NormalizeExposure normalizes an assistant capability exposure scope ("assistant_only", "personal_devices", or "tagged").
+// NormalizeExposure normalizes an assistant capability exposure scope ("assistant_only", "personal_devices", "all_devices", or "tagged").
 func NormalizeExposure(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case ExposurePersonalDevices:
 		return ExposurePersonalDevices
+	case ExposureAllDevices:
+		return ExposureAllDevices
 	case ExposureTagged:
 		return ExposureTagged
 	default:
@@ -613,10 +616,10 @@ func NormalizeExposure(raw string) string {
 // ValidateExposure validates an optional exposure setting.
 func ValidateExposure(raw, label string) error {
 	clean := strings.ToLower(strings.TrimSpace(raw))
-	if clean == "" || clean == ExposureAssistantOnly || clean == ExposurePersonalDevices || clean == ExposureTagged {
+	if clean == "" || clean == ExposureAssistantOnly || clean == ExposurePersonalDevices || clean == ExposureAllDevices || clean == ExposureTagged {
 		return nil
 	}
-	return newErr(fmt.Sprintf("%s invalid exposure %q (expected %s, %s, or %s)", label, raw, ExposureAssistantOnly, ExposurePersonalDevices, ExposureTagged), http.StatusBadRequest)
+	return newErr(fmt.Sprintf("%s invalid exposure %q (expected %s, %s, %s, or %s)", label, raw, ExposureAssistantOnly, ExposurePersonalDevices, ExposureAllDevices, ExposureTagged), http.StatusBadRequest)
 }
 
 var validAgentNotifyStates = []string{

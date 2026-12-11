@@ -31,7 +31,7 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Agent routing config records workspace_dir and slacker config records channel-mapped repo paths.
+	// 2. Agent routing config records workspace_dir and tracked paths record channel-mapped repo paths.
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/agents/config", map[string]any{
 		"devices": map[string]any{
 			"lighthouse": map[string]any{"workspace_dir": "~/workspace"},
@@ -41,12 +41,8 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 	}, 5*time.Second, nil, nil); err != nil {
 		t.Fatalf("POST /v1/agents/config failed: %v", err)
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/slacker/config", map[string]any{
-		"channels": map[string]any{
-			"C1": map[string]any{"channel_id": "C1", "device": "office", "repo_path": "alpha"},
-		},
-	}, 5*time.Second, nil, nil); err != nil {
-		t.Fatalf("POST /v1/slacker/config failed: %v", err)
+	if err := f.Agents.RecordPath("office", "/Users/alice/src/alpha", "alpha", "plugin:slacker", false); err != nil {
+		t.Fatal(err)
 	}
 
 	// 3. RecordPath records spawned/tracked repos.
@@ -83,7 +79,7 @@ func TestAgentPathsTrackingAPIAndPermissions(t *testing.T) {
 		t.Fatalf("expected channel mapping office|/Users/alice/src/alpha in %+v", cat.Paths)
 	}
 	if _, ok := byKey["office|/Users/alice/src/gamma"]; !ok {
-		t.Fatalf("expected slacker job office|/Users/alice/src/gamma in %+v", cat.Paths)
+		t.Fatalf("expected tracked path office|/Users/alice/src/gamma in %+v", cat.Paths)
 	}
 	for _, wantRepo := range []string{"alpha", "beta", "fleet", "gamma"} {
 		if !slices.Contains(cat.Repos, wantRepo) {
