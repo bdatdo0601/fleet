@@ -248,44 +248,55 @@ func compileSchemaFile(pluginDir, relPath string) (*jsonschema.Schema, error) {
 	return compiled, nil
 }
 
-func copyAndValidateSchemas(srcRoot, tmpDir string, cfg *StorageConfig) error {
+func ensureSchemaFileCopiedAndCompiled(srcRoot, tmpDir, relSchema, label string) error {
+	relOS := filepath.FromSlash(relSchema)
+	dstFile := filepath.Join(tmpDir, relOS)
+	if _, err := os.Stat(dstFile); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		srcFile := filepath.Clean(filepath.Join(srcRoot, relOS))
+		rootWithSep := filepath.Clean(srcRoot) + string(filepath.Separator)
+		if !strings.HasPrefix(srcFile, rootWithSep) {
+			return fmt.Errorf("%s schema %q escapes plugin directory", label, relSchema)
+		}
+		raw, rErr := os.ReadFile(srcFile)
+		if rErr != nil {
+			return fmt.Errorf("%s schema %q unreadable: %w", label, relSchema, rErr)
+		}
+		if int64(len(raw)) > maxPluginSchemaBytes {
+			return fmt.Errorf("%s schema %q exceeds size limit", label, relSchema)
+		}
+		if mErr := os.MkdirAll(filepath.Dir(dstFile), 0o755); mErr != nil {
+			return mErr
+		}
+		if wErr := os.WriteFile(dstFile, raw, 0o644); wErr != nil {
+			return wErr
+		}
+	}
+	if _, err := compileSchemaFile(tmpDir, relSchema); err != nil {
+		return fmt.Errorf("%s invalid schema: %w", label, err)
+	}
+	return nil
+}
+
+func copyAndValidateSchemas(srcRoot, tmpDir string, cfg *StorageConfig, pluginCfg *ConfigSpec) error {
 	srcSchemas := filepath.Join(srcRoot, schemasSubdir)
 	if info, err := os.Stat(srcSchemas); err == nil && info.IsDir() {
 		if err := copyTreeBounded(srcSchemas, filepath.Join(tmpDir, schemasSubdir), maxPluginSchemaFiles, maxPluginSchemaBytes, maxPluginSchemaBytes, true); err != nil {
 			return err
 		}
 	}
-	if cfg == nil {
-		return nil
-	}
-	for colName, spec := range cfg.Collections {
-		relOS := filepath.FromSlash(spec.Schema)
-		dstFile := filepath.Join(tmpDir, relOS)
-		if _, err := os.Stat(dstFile); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
+	if cfg != nil {
+		for colName, spec := range cfg.Collections {
+			if err := ensureSchemaFileCopiedAndCompiled(srcRoot, tmpDir, spec.Schema, fmt.Sprintf("collection %q", colName)); err != nil {
 				return err
 			}
-			srcFile := filepath.Clean(filepath.Join(srcRoot, relOS))
-			rootWithSep := filepath.Clean(srcRoot) + string(filepath.Separator)
-			if !strings.HasPrefix(srcFile, rootWithSep) {
-				return fmt.Errorf("collection %q schema %q escapes plugin directory", colName, spec.Schema)
-			}
-			raw, rErr := os.ReadFile(srcFile)
-			if rErr != nil {
-				return fmt.Errorf("collection %q schema %q unreadable: %w", colName, spec.Schema, rErr)
-			}
-			if int64(len(raw)) > maxPluginSchemaBytes {
-				return fmt.Errorf("collection %q schema %q exceeds size limit", colName, spec.Schema)
-			}
-			if mErr := os.MkdirAll(filepath.Dir(dstFile), 0o755); mErr != nil {
-				return mErr
-			}
-			if wErr := os.WriteFile(dstFile, raw, 0o644); wErr != nil {
-				return wErr
-			}
 		}
-		if _, err := compileSchemaFile(tmpDir, spec.Schema); err != nil {
-			return fmt.Errorf("collection %q invalid schema: %w", colName, err)
+	}
+	if pluginCfg != nil {
+		if err := ensureSchemaFileCopiedAndCompiled(srcRoot, tmpDir, pluginCfg.Schema, "config"); err != nil {
+			return err
 		}
 	}
 	return nil

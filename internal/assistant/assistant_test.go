@@ -933,25 +933,10 @@ func TestOPMetadataRedactionAndPromptAwareness(t *testing.T) {
 	}
 }
 
-func TestMultiVaultToolsPolicyAndDoctor(t *testing.T) {
+func TestPrimaryVaultToolsPolicyAndDoctor(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
 	agentDir := filepath.Join(tmp, "agent-vault")
-	personalDir := filepath.Join(tmp, "personal-vault")
-	roDir := filepath.Join(tmp, "ref-vault")
-
-	if err := os.MkdirAll(filepath.Join(personalDir, "Notes"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(personalDir, "Notes", "Idea.md"), []byte("# Espresso\nDial in grinder\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(roDir, "Handbook"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(roDir, "Handbook", "Policy.md"), []byte("# Espresso Policy\nClean portafilter\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), agentDir, nil)
 	if err != nil {
@@ -959,102 +944,67 @@ func TestMultiVaultToolsPolicyAndDoctor(t *testing.T) {
 	}
 	defer func() { _ = eng.Close() }()
 
-	for _, bad := range []string{"agent", "all", "Bad Name!"} {
-		badCfg := DefaultConfig()
-		badCfg.ExtraVaults = []VaultMount{{Name: bad, Path: personalDir}}
-		if _, uErr := eng.UpdateConfig(badCfg, false); uErr == nil {
-			t.Fatalf("expected invalid vault name error for %q", bad)
-		}
+	cfg := DefaultConfig()
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
 	}
 
-	cfg := DefaultConfig()
-	cfg.ExtraVaults = []VaultMount{
-		{Name: "personal", Path: personalDir, AutoWriteDirs: []string{"Inbox"}},
-		{Name: "ref", Path: roDir, ReadOnly: true},
+	// Unknown extra vaults reject cleanly (personal vaults are managed via plugins).
+	if _, _, uErr := eng.ResolveVault("personal"); uErr == nil {
+		t.Fatalf("expected unknown vault error for extra vault name")
 	}
-	view, err := eng.UpdateConfig(cfg, false)
+
+	pv, err := eng.Vault()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(view.ExtraVaults) != 2 {
-		t.Fatalf("expected 2 extra vaults in view, got %+v", view.ExtraVaults)
-	}
-
-	// Extra vaults must never be scaffolded with _agent or _skills.
-	for _, forbidden := range []string{"_agent", "_skills", "Daily"} {
-		if _, sErr := os.Stat(filepath.Join(personalDir, forbidden)); !os.IsNotExist(sErr) {
-			t.Fatalf("extra vault must not contain %s", forbidden)
-		}
-	}
-
-	// UpdateConfig with nil ExtraVaults must preserve existing mounts.
-	upd := DefaultConfig()
-	upd.Enabled = true
-	if _, err := eng.UpdateConfig(upd, false); err != nil {
+	if _, err := pv.WriteFile("Notes/Idea.md", "# Espresso\nDial in grinder\n"); err != nil {
 		t.Fatal(err)
 	}
-	if len(eng.Config().ExtraVaults) != 2 {
-		t.Fatalf("expected omitted ExtraVaults preserved, got %+v", eng.Config().ExtraVaults)
-	}
 
-	// Cross-vault search and single-vault search tag hits by vault name.
+	// Search and read in primary agent vault + traversal check.
 	allHits, err := eng.SearchVaults("all", "Espresso", 10)
-	if err != nil || len(allHits) != 2 {
-		t.Fatalf("expected 2 hits across extra vaults, got %+v (%v)", allHits, err)
-	}
-	personalHits, err := eng.SearchVaults("personal", "Espresso", 10)
-	if err != nil || len(personalHits) != 1 || personalHits[0].Vault != "personal" {
-		t.Fatalf("expected 1 personal hit, got %+v (%v)", personalHits, err)
+	if err != nil || len(allHits) != 1 || allHits[0].Vault != PrimaryVaultName {
+		t.Fatalf("expected 1 hit in primary vault, got %+v (%v)", allHits, err)
 	}
 
 	tctx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config()}
 
-	// vault_read from extra vault + traversal check.
 	readOut, err := eng.executeTool(t.Context(), ToolCall{
 		ID:       "r1",
 		Type:     "function",
-		Function: ToolCallFunction{Name: "vault_read", Arguments: `{"vault":"personal","path":"Notes/Idea.md"}`},
+		Function: ToolCallFunction{Name: "vault_read", Arguments: `{"vault":"agent","path":"Notes/Idea.md"}`},
 	}, tctx)
 	if err != nil || !strings.Contains(readOut, "Dial in grinder") {
-		t.Fatalf("expected personal vault read, got %q (%v)", readOut, err)
+		t.Fatalf("expected agent vault read, got %q (%v)", readOut, err)
 	}
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID:       "r2",
 		Type:     "function",
-		Function: ToolCallFunction{Name: "vault_read", Arguments: `{"vault":"personal","path":"../agent-vault/_agent/SOUL.md"}`},
+		Function: ToolCallFunction{Name: "vault_read", Arguments: `{"vault":"agent","path":"../secret.md"}`},
 	}, tctx); err == nil {
-		t.Fatalf("expected traversal out of personal vault to fail")
+		t.Fatalf("expected traversal out of vault to fail")
 	}
 
-	// Read-only vault rejects writes.
-	_, roErr := eng.executeTool(t.Context(), ToolCall{
-		ID:       "w_ro",
-		Type:     "function",
-		Function: ToolCallFunction{Name: "vault_write", Arguments: `{"vault":"ref","path":"Handbook/New.md","content":"nope"}`},
-	}, tctx)
-	if roErr == nil {
-		t.Fatalf("expected read-only vault write error")
-	}
-
-	// Writable extra vault auto-writes inside Inbox/.
+	// Auto-writes inside Inbox/ succeed without HITL.
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID:       "w_inbox",
 		Type:     "function",
-		Function: ToolCallFunction{Name: "vault_write", Arguments: `{"vault":"personal","path":"Inbox/Capture.md","content":"hello"}`},
+		Function: ToolCallFunction{Name: "vault_write", Arguments: `{"path":"Inbox/Capture.md","content":"hello"}`},
 	}, tctx); err != nil {
-		t.Fatalf("expected Inbox write in personal vault without approval, got %v", err)
+		t.Fatalf("expected Inbox write without approval, got %v", err)
 	}
 
-	// Write outside auto_write_dirs triggers HITL approval and resumes into personal vault.
-	protArgs := `{"vault":"personal","path":"Notes/Project.md","content":"# Project"}`
+	// Write outside auto_write_dirs triggers HITL approval and resumes into agent vault.
+	protArgs := `{"path":"Notes/Project.md","content":"# Project"}`
 	_, protErr := eng.executeTool(t.Context(), ToolCall{
 		ID:       "w_prot",
 		Type:     "function",
 		Function: ToolCallFunction{Name: "vault_write", Arguments: protArgs},
 	}, tctx)
 	aprErr, ok := errors.AsType[*approvalRequiredError](protErr)
-	if !ok || !strings.Contains(aprErr.Summary, "personal:Notes/Project.md") {
-		t.Fatalf("expected approvalRequiredError for personal:Notes/Project.md, got %v", protErr)
+	if !ok || !strings.Contains(aprErr.Summary, "agent:Notes/Project.md") {
+		t.Fatalf("expected approvalRequiredError for agent:Notes/Project.md, got %v", protErr)
 	}
 	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
 	if _, err := eng.executeTool(t.Context(), ToolCall{
@@ -1062,30 +1012,25 @@ func TestMultiVaultToolsPolicyAndDoctor(t *testing.T) {
 		Type:     "function",
 		Function: ToolCallFunction{Name: "vault_write", Arguments: aprErr.ArgsJSON},
 	}, tctxApproved); err != nil {
-		t.Fatalf("expected approved write to personal vault to succeed, got %v", err)
+		t.Fatalf("expected approved write to succeed, got %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(personalDir, "Notes", "Project.md")); err != nil {
-		t.Fatalf("expected Notes/Project.md in personal vault: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(agentDir, "Notes", "Project.md")); !os.IsNotExist(err) {
-		t.Fatalf("write leaked into primary agent vault")
+	if _, err := os.Stat(filepath.Join(agentDir, "Notes", "Project.md")); err != nil {
+		t.Fatalf("expected Notes/Project.md in agent vault: %v", err)
 	}
 
-	// System prompt announces mounted vaults and policies.
+	// System prompt announces assistant Obsidian vault.
 	msgs := eng.buildPromptMessages(t.Context(), Channel{ID: "general"}, nil, DefaultAliases())
 	rawPrompt, _ := json.Marshal(msgs[0])
-	if !strings.Contains(string(rawPrompt), "Mounted Obsidian Vaults") || !strings.Contains(string(rawPrompt), "personal") {
-		t.Fatalf("expected Mounted Obsidian Vaults section in prompt, got %s", rawPrompt)
+	if !strings.Contains(string(rawPrompt), "Assistant Obsidian Vault") || !strings.Contains(string(rawPrompt), "big-boi") {
+		t.Fatalf("expected Assistant Obsidian Vault section in prompt, got %s", rawPrompt)
 	}
 
-	// Doctor checks primary + extra vaults and named sync status.
+	// Doctor checks primary vault and sync status.
 	_ = os.MkdirAll(filepath.Join(agentDir, ".obsidian"), 0o755)
-	_ = os.MkdirAll(filepath.Join(personalDir, ".obsidian"), 0o755)
-	_ = os.MkdirAll(filepath.Join(roDir, ".obsidian"), 0o755)
 	eng.Probes = DoctorProbes{
 		FindOB: func() string { return "/opt/homebrew/bin/ob" },
 		OBRunningFor: func(name, _ string) bool {
-			return name == "" || name == "personal"
+			return name == ""
 		},
 	}
 	rep := eng.Doctor(t.Context())
@@ -1093,11 +1038,8 @@ func TestMultiVaultToolsPolicyAndDoctor(t *testing.T) {
 	for _, c := range rep.Checks {
 		byName[c.Name] = c
 	}
-	if byName["vault:personal"].Status != "ok" || byName["obsidian_sync:personal"].Status != "ok" {
-		t.Fatalf("expected personal vault and sync ok, got %+v", byName)
-	}
-	if byName["vault:ref"].Status != "ok" || byName["obsidian_sync:ref"].Status != "warn" {
-		t.Fatalf("expected ref vault ok and sync warn, got %+v", byName)
+	if byName["vault"].Status != "ok" || byName["obsidian_sync"].Status != "ok" {
+		t.Fatalf("expected primary vault and sync ok, got %+v", byName)
 	}
 }
 
@@ -2053,24 +1995,13 @@ func TestAutoApproveBypassAndSlashDirectives(t *testing.T) {
 	}
 	defer func() { _ = eng.Close() }()
 
-	roDir := filepath.Join(tmp, "readonly-vault")
-	if err := os.MkdirAll(roDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
 	cfg := DefaultConfig()
 	cfg.Enabled = true
 	cfg.BaseURL = mockLLM.URL
 	cfg.APIKey = "sk-or-test"
 	cfg.AutoApprove = true
-	cfg.ExtraVaults = []VaultMount{{Name: "ref", Path: roDir, ReadOnly: true}}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
-	}
-
-	// Read-only vault invariant must remain enforced even with BypassHITL=true.
-	if _, roErr := eng.execVaultWriteTool(t.Context(), "vault_write", map[string]any{"vault": "ref", "path": "Note.md", "content": "x"}, "{}", &toolExecContext{ChannelID: "general", Source: "chat", Config: cfg, BypassHITL: true}); roErr == nil {
-		t.Fatalf("expected read-only vault write to stay forbidden even under BypassHITL")
 	}
 
 	eng.Start(t.Context())
@@ -2128,13 +2059,13 @@ func TestAutoApproveBypassAndSlashDirectives(t *testing.T) {
 		t.Fatalf("expected Projects/Bypass.md written directly, got %q (%v)", got, rErr)
 	}
 
-	// 2. SetAutoApprove(false) restores HITL while preserving ExtraVaults/APIKey.
+	// 2. SetAutoApprove(false) restores HITL while preserving APIKey.
 	fVal := false
 	view, err := eng.SetAutoApprove(&fVal, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.AutoApprove || len(view.ExtraVaults) != 1 || !view.Configured {
+	if view.AutoApprove || !view.Configured {
 		t.Fatalf("unexpected view after SetAutoApprove(false): %+v", view)
 	}
 
@@ -2665,7 +2596,6 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 	cfg.Enabled = true
 	cfg.BaseURL = mockLLM.URL
 	cfg.APIKey = "sk-test"
-	cfg.VaultExposure = ExposureAssistantOnly
 	cfg.Events.QuietHoursStart = "00:00"
 	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.MCPServers = []MCPServerConfig{
@@ -2754,9 +2684,6 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 		if m, _ := aprRes.(map[string]any); m["status"] != "approval_required" || m["channel_id"] != "general" {
 			t.Fatalf("unexpected personal approval result: %+v", aprRes)
 		}
-	}
-	if _, err := eng.PersonalVaultSearch(t.Context(), "test", "", 5); err == nil {
-		t.Fatalf("expected PersonalVaultSearch to reject when vault_exposure=assistant_only")
 	}
 }
 
@@ -4612,31 +4539,13 @@ func TestVaultDeleteTool(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
 	agentDir := filepath.Join(tmp, "agent-vault")
-	personalDir := filepath.Join(tmp, "personal-vault")
-	roDir := filepath.Join(tmp, "ref-vault")
 	outsideDir := filepath.Join(tmp, "outside")
 
-	for _, dir := range []string{
-		filepath.Join(personalDir, "Inbox"),
-		filepath.Join(personalDir, "Notes"),
-		filepath.Join(roDir, "Handbook"),
-		outsideDir,
-	} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
 	outsideFile := filepath.Join(outsideDir, "secret.md")
 	if err := os.WriteFile(outsideFile, []byte("keep me"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(personalDir, "Inbox", "Capture.md"), []byte("# Capture\ntemp\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(personalDir, "Notes", "Idea.md"), []byte("# Idea\nkeep until approved\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(roDir, "Handbook", "Policy.md"), []byte("# Policy\nimmutable\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -4647,10 +4556,6 @@ func TestVaultDeleteTool(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 
 	cfg := DefaultConfig()
-	cfg.ExtraVaults = []VaultMount{
-		{Name: "personal", Path: personalDir, AutoWriteDirs: []string{"Inbox"}},
-		{Name: "ref", Path: roDir, ReadOnly: true},
-	}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -4722,44 +4627,7 @@ func TestVaultDeleteTool(t *testing.T) {
 		t.Fatalf("expected Projects/Protected.md to be deleted after approval")
 	}
 
-	// 3. Extra vault mirrors write policy: Inbox auto-deletes, Notes requires approval, read-only rejects.
-	if out, dErr := eng.executeTool(t.Context(), ToolCall{
-		ID:       "del-pers-inbox",
-		Type:     "function",
-		Function: ToolCallFunction{Name: "vault_delete", Arguments: `{"vault":"personal","path":"Inbox/Capture.md"}`},
-	}, tctx); dErr != nil || !strings.Contains(out, `"vault":"personal"`) {
-		t.Fatalf("expected Inbox delete in personal vault without approval, got out=%q err=%v", out, dErr)
-	}
-	_, persProtErr := eng.executeTool(t.Context(), ToolCall{
-		ID:       "del-pers-notes",
-		Type:     "function",
-		Function: ToolCallFunction{Name: "vault_delete", Arguments: `{"vault":"personal","path":"Notes/Idea.md"}`},
-	}, tctx)
-	persApr, ok := errors.AsType[*approvalRequiredError](persProtErr)
-	if !ok || !strings.Contains(persApr.Summary, "personal:Notes/Idea.md") {
-		t.Fatalf("expected approvalRequiredError for personal:Notes/Idea.md, got %v", persProtErr)
-	}
-	if _, dErr := eng.executeTool(t.Context(), ToolCall{
-		ID:       "del-pers-notes-ok",
-		Type:     "function",
-		Function: ToolCallFunction{Name: "vault_delete", Arguments: persApr.ArgsJSON},
-	}, tctxApproved); dErr != nil {
-		t.Fatalf("expected approved personal vault_delete to succeed, got %v", dErr)
-	}
-	if _, statErr := os.Stat(filepath.Join(personalDir, "Notes", "Idea.md")); !os.IsNotExist(statErr) {
-		t.Fatalf("expected personal Notes/Idea.md to be deleted")
-	}
-
-	if _, roErr := eng.executeTool(t.Context(), ToolCall{
-		ID:       "del-ro",
-		Type:     "function",
-		Function: ToolCallFunction{Name: "vault_delete", Arguments: `{"vault":"ref","path":"Handbook/Policy.md"}`},
-	}, tctxApproved); roErr == nil || !strings.Contains(roErr.Error(), "read-only") {
-		t.Fatalf("expected read-only vault error, got %v", roErr)
-	}
-	if _, statErr := os.Stat(filepath.Join(roDir, "Handbook", "Policy.md")); statErr != nil {
-		t.Fatalf("read-only vault file must remain untouched: %v", statErr)
-	}
+	// 3. Unknown vault names reject cleanly.
 	if _, unkErr := eng.executeTool(t.Context(), ToolCall{
 		ID:       "del-unk",
 		Type:     "function",

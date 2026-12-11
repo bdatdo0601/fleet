@@ -16,6 +16,7 @@ import type {
   PluginAWSConfig,
   PluginCapabilityBadge,
   PluginCollectionSpec,
+  PluginConfigSpec,
   PluginConversationConfig,
   PluginDetailResponse,
   PluginDetailTab,
@@ -243,6 +244,23 @@ function decodeStorageConfig(storage: JsonObject | null) {
   } satisfies PluginStorageConfig;
 }
 
+function decodeConfigSpec(cfg: JsonObject | null) {
+  if (!cfg) {
+    return undefined;
+  }
+
+  const schema = getStringProp(cfg, 'schema');
+
+  if (!schema) {
+    return undefined;
+  }
+
+  return {
+    schema,
+    reload_url: getStringProp(cfg, 'reload_url') || undefined,
+  } satisfies PluginConfigSpec;
+}
+
 function decodeManifest(m: JsonObject | null) {
   return {
     name: getStringProp(m, 'name'),
@@ -259,6 +277,7 @@ function decodeManifest(m: JsonObject | null) {
     events: decodeEventsConfig(getObjectProp(m, 'events')),
     conversation: decodeConversationConfig(getObjectProp(m, 'conversation')),
     storage: decodeStorageConfig(getObjectProp(m, 'storage')),
+    config: decodeConfigSpec(getObjectProp(m, 'config')),
     skills: decodeStringArray(m, 'skills'),
   } satisfies PluginManifest;
 }
@@ -325,7 +344,7 @@ export async function uploadPluginBundle(file: File, noService: boolean) {
 
 function normalizeDetailTab(raw: string) {
   const tab: PluginDetailTab =
-    raw === 'store' || raw === 'logs' || raw === 'manifest' ? raw : 'overview';
+    raw === 'config' || raw === 'store' || raw === 'logs' || raw === 'manifest' ? raw : 'overview';
 
   return tab;
 }

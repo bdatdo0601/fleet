@@ -54,6 +54,7 @@ Subcommands:
   install [--state-dir DIR] [--setup] [--setup-aws] [--profile ID] <manifest-or-dir|github:owner/repo[@tag]|pocket-id>
   setup   [--state-dir DIR] [--setup-aws] [--vault V] [--item I] [--profile ID] [--set k=v] <name|github:...|pocket-id>
   update  [--state-dir DIR] [name]
+  config  get|set [--state-dir DIR] ... <name>
   restart [--state-dir DIR] <name>
   run     [--state-dir DIR] <name>
   list    [--state-dir DIR] [--json]
@@ -95,6 +96,7 @@ func cmdPlugin(args []string, cio *IO) error {
 		"install": cmdPluginInstall,
 		"setup":   cmdPluginSetup,
 		"update":  cmdPluginUpdate,
+		"config":  cmdPluginConfig,
 		"restart": cmdPluginRestart,
 		"run":     cmdPluginRun,
 		"list":    cmdPluginList,
@@ -786,6 +788,134 @@ func cmdPluginDoctor(args []string, cio *IO) error {
 		return err
 	}
 	return printPluginDoctorEntries(cio, entries, *jsonOut)
+}
+
+func cmdPluginConfig(args []string, cio *IO) error {
+	usage := `usage: fleet plugin config <get|set> [options] <name>
+  fleet plugin config get [--state-dir DIR] [--json] <name>
+  fleet plugin config set [--state-dir DIR] (--file PATH | --json-data JSON) <name>`
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		cio.printf("%s\n", usage)
+		return nil
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "get":
+		return cmdPluginConfigGet(rest, cio)
+	case "set":
+		return cmdPluginConfigSet(rest, cio)
+	default:
+		return fmt.Errorf("unknown plugin config subcommand %q\n%s", sub, usage)
+	}
+}
+
+func cmdPluginConfigGet(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("plugin config get", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "fleet state directory (~/.fleet)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+		return errors.New("usage: fleet plugin config get [--state-dir DIR] [--json] <name>")
+	}
+	name := strings.ToLower(strings.TrimSpace(pos[0]))
+	var state plugins.PluginConfigState
+	if strings.TrimSpace(*stateDir) == "" {
+		api, aErr := client.ResolveAPI("")
+		if aErr != nil {
+			return aErr
+		}
+		if cErr := client.Call(api, http.MethodGet, "/v1/plugins/"+url.PathEscape(name)+"/config", nil, 15*time.Second, nil, &state); cErr != nil {
+			return cErr
+		}
+	} else {
+		sd := resolvePluginStateDir(*stateDir)
+		inst, lErr := plugins.LoadOne(sd, name)
+		if lErr != nil {
+			return lErr
+		}
+		state, err = plugins.LoadPluginConfig(sd, inst)
+		if err != nil {
+			return err
+		}
+	}
+	if *jsonOut {
+		return writeJSONOut(cio.Stdout, state)
+	}
+	return writeJSONOut(cio.Stdout, state.Config)
+}
+
+func cmdPluginConfigSet(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("plugin config set", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "fleet state directory (~/.fleet)")
+	filePath := fs.String("file", "", "path to JSON config file")
+	jsonData := fs.String("json-data", "", "inline JSON config object")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+		return errors.New("usage: fleet plugin config set [--state-dir DIR] (--file PATH | --json-data JSON) <name>")
+	}
+	if (strings.TrimSpace(*filePath) == "") == (strings.TrimSpace(*jsonData) == "") {
+		return errors.New("specify exactly one of --file or --json-data")
+	}
+	var rawBytes []byte
+	if strings.TrimSpace(*filePath) != "" {
+		rawBytes, err = os.ReadFile(strings.TrimSpace(*filePath))
+		if err != nil {
+			return fmt.Errorf("read config file: %w", err)
+		}
+	} else {
+		rawBytes = []byte(*jsonData)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rawBytes, &payload); err != nil || payload == nil {
+		return errors.New("config payload must be a valid JSON object")
+	}
+
+	name := strings.ToLower(strings.TrimSpace(pos[0]))
+	if strings.TrimSpace(*stateDir) == "" {
+		api, aErr := client.ResolveAPI("")
+		if aErr != nil {
+			return aErr
+		}
+		var resp struct {
+			Plugin      string         `json:"plugin"`
+			Config      map[string]any `json:"config"`
+			UpdatedAt   string         `json:"updated_at"`
+			Reloaded    bool           `json:"reloaded"`
+			ReloadError string         `json:"reload_error"`
+		}
+		if cErr := client.Call(api, http.MethodPut, "/v1/plugins/"+url.PathEscape(name)+"/config", map[string]any{"config": payload}, 15*time.Second, nil, &resp); cErr != nil {
+			return cErr
+		}
+		cio.info(fmt.Sprintf("updated config for %s (reloaded=%v)", resp.Plugin, resp.Reloaded))
+		if resp.ReloadError != "" {
+			cio.printf("  reload warning: %s\n", resp.ReloadError)
+		}
+		return nil
+	}
+
+	sd := resolvePluginStateDir(*stateDir)
+	inst, err := plugins.LoadOne(sd, name)
+	if err != nil {
+		return err
+	}
+	saved, err := plugins.SavePluginConfig(sd, inst, payload)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	reloaded, reloadErr := plugins.NotifyPluginConfigReload(ctx, inst, saved, nil)
+	cancel()
+	cio.info(fmt.Sprintf("updated config for %s (reloaded=%v)", saved.Plugin, reloaded))
+	if reloadErr != "" {
+		cio.printf("  reload warning: %s\n", reloadErr)
+	}
+	return nil
 }
 
 func cmdPluginRestart(args []string, cio *IO) error {

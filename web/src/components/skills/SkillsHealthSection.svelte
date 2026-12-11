@@ -6,11 +6,6 @@
   import Badge from "../Badge.svelte";
   import VaultTextModal from "./VaultTextModal.svelte";
 
-  interface ExtraVault {
-    name: string;
-    read_only?: boolean;
-  }
-
   interface VaultSearchHit {
     vault?: string;
     title?: string;
@@ -33,8 +28,6 @@
 
   let { tab, signal, onRefresh }: Props = $props();
 
-  let extraVaults = $state<ExtraVault[]>([]);
-  let selectedVault = $state("all");
   let vaultQuery = $state("");
   let vaultHits = $state<VaultSearchHit[]>([]);
   let vaultSearched = $state(false);
@@ -51,7 +44,7 @@
     try {
       const res = await api<{ hits?: VaultSearchHit[] }>(
         "GET",
-        `/v1/assistant/vault/search?vault=${encodeURIComponent(selectedVault)}&q=${encodeURIComponent(vaultQuery.trim())}&limit=25`,
+        `/v1/assistant/vault/search?vault=agent&q=${encodeURIComponent(vaultQuery.trim())}&limit=25`,
         undefined,
         reqSignal ? { signal: reqSignal } : {}
       );
@@ -78,27 +71,6 @@
   }
 
   async function loadVaultTab(reqSignal: AbortSignal) {
-    try {
-      const cfgRes = await api<{ config?: { extra_vaults?: ExtraVault[] } }>(
-        "GET",
-        "/v1/assistant/config",
-        undefined,
-        { signal: reqSignal }
-      );
-
-      if (!reqSignal.aborted) {
-        extraVaults = reconcileKeyedArray(
-          extraVaults,
-          cfgRes.config?.extra_vaults || [],
-          (v) => v.name
-        );
-      }
-    } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || reqSignal.aborted) {
-        return;
-      }
-    }
-
     if (!reqSignal.aborted) {
       await runVaultSearch(reqSignal);
     }
@@ -227,17 +199,6 @@
 
 {#if tab === "vault"}
   <div class="flex flex-wrap items-center gap-1.5">
-    <select
-      aria-label="Target vault"
-      bind:value={selectedVault}
-      onchange={() => void runVaultSearch()}
-    >
-      <option value="all">All vaults</option>
-      <option value="agent">agent (primary)</option>
-      {#each extraVaults as m (m.name)}
-        <option value={m.name}>{m.name}{m.read_only ? " (read-only)" : ""}</option>
-      {/each}
-    </select>
     <input
       type="search"
       placeholder="Search Obsidian Markdown notes…"

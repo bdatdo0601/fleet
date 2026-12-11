@@ -269,9 +269,7 @@ export function buildAssistantConfigPayload(
     base_url: cfg.base_url,
     data_collection: cfg.data_collection,
     vault_path: form.vaultPath.trim(),
-    vault_exposure: form.vaultExposure,
     auto_write_dirs: cfg.auto_write_dirs,
-    extra_vaults: parsed.extraVaults,
     git_auto_commit: cfg.git_auto_commit !== false,
     heartbeat_interval_minutes: Number.parseInt(form.heartbeatIntervalMinutes || '0', 10) || 0,
     observer_threshold_tokens: Math.max(

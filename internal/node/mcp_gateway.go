@@ -208,7 +208,7 @@ var GatewayTools = []MCPToolDef{
 		InputSchema: mcpToolInputSchema{
 			Type: "object",
 			Properties: map[string]mcpToolSchemaProp{
-				"tool":       {Type: "string", Description: "Full tool name (e.g. fleet_memory_search, mcp__slacker__read_messages, mcp__gcal__list_events, personal_vault_search)."},
+				"tool":       {Type: "string", Description: "Full tool name (e.g. fleet_memory_search, mcp__slacker__read_messages, mcp__gcal__list_events, mcp__big-boi__bigboi_vault_search)."},
 				"arguments":  {Type: "object", Description: "JSON arguments matching the tool's input_schema."},
 				"session_id": {Type: "string", Description: "Optional caller session_id for repo-scoped calls."},
 			},
@@ -1422,7 +1422,7 @@ func (d *Daemon) callGatewayToolCall(ctx context.Context, rawArgs json.RawMessag
 		return d.callGatewayEventsList(ctx, argsRaw)
 	case "fleet_browser_status", "fleet_browser_ensure", "fleet_browser_open", "fleet_browser_restart", "fleet_browser_stop":
 		return d.callGatewayBrowserTool(ctx, toolName, argsRaw)
-	case "personal_vault_search", "personal_vault_read", "personal_vault_capture", "personal_user_location":
+	case "personal_user_location":
 		return d.callGatewayPersonalTool(ctx, toolName, argsRaw)
 	default:
 		if strings.HasPrefix(toolName, "mcp__") {
@@ -1441,54 +1441,8 @@ func (d *Daemon) callGatewayToolCall(ctx context.Context, rawArgs json.RawMessag
 	}
 }
 
-func (d *Daemon) callGatewayPersonalTool(ctx context.Context, toolName string, argsRaw json.RawMessage) (any, error) {
+func (d *Daemon) callGatewayPersonalTool(ctx context.Context, toolName string, _ json.RawMessage) (any, error) {
 	switch toolName {
-	case "personal_vault_search":
-		p, err := decodeMCPArgs[struct {
-			Query string `json:"query"`
-			Vault string `json:"vault"`
-			Limit int    `json:"limit"`
-		}](argsRaw)
-		if err != nil {
-			return nil, err
-		}
-		q := url.Values{"q": {strings.TrimSpace(p.Query)}}
-		if p.Vault != "" {
-			q.Set("vault", p.Vault)
-		}
-		if p.Limit > 0 {
-			q.Set("limit", strconv.Itoa(p.Limit))
-		}
-		return d.callGatewayAPI(ctx, http.MethodGet, "/v1/personal/vault/search?"+q.Encode(), nil, 30*time.Second)
-	case "personal_vault_read":
-		p, err := decodeMCPArgs[struct {
-			Path  string `json:"path"`
-			Vault string `json:"vault"`
-		}](argsRaw)
-		if err != nil {
-			return nil, err
-		}
-		q := url.Values{"path": {strings.TrimSpace(p.Path)}}
-		if p.Vault != "" {
-			q.Set("vault", p.Vault)
-		}
-		return d.callGatewayAPI(ctx, http.MethodGet, "/v1/personal/vault/read?"+q.Encode(), nil, 30*time.Second)
-	case "personal_vault_capture":
-		p, err := decodeMCPArgs[struct {
-			Path    string `json:"path"`
-			Content string `json:"content"`
-			Vault   string `json:"vault"`
-			Append  bool   `json:"append"`
-		}](argsRaw)
-		if err != nil {
-			return nil, err
-		}
-		return d.callGatewayAPI(ctx, http.MethodPost, "/v1/personal/vault/capture", map[string]any{
-			"path":    p.Path,
-			"content": p.Content,
-			"vault":   p.Vault,
-			"append":  p.Append,
-		}, 30*time.Second)
 	case "personal_user_location":
 		return d.callGatewayAPI(ctx, http.MethodGet, "/v1/personal/location", nil, 15*time.Second)
 	default:

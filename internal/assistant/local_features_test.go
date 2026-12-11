@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -165,21 +164,18 @@ func TestVaultHybridSearchAndChunking(t *testing.T) {
 	}
 	defer func() { _ = eng.Close() }()
 
-	extraRoot := filepath.Join(tmp, "personal")
-	if err := os.MkdirAll(filepath.Join(extraRoot, "Notes"), 0o755); err != nil {
+	v, err := eng.Vault()
+	if err != nil {
 		t.Fatal(err)
 	}
-	autoNote := filepath.Join(extraRoot, "Notes", "Honda.md")
-	if err := os.WriteFile(autoNote, []byte("# Maintenance\nRotate tires in the garage and inspect vehicle brakes.\n"), 0o644); err != nil {
+	if _, err := v.WriteFile("Notes/Honda.md", "# Maintenance\nRotate tires in the garage and inspect vehicle brakes.\n"); err != nil {
 		t.Fatal(err)
 	}
-	coffeeNote := filepath.Join(extraRoot, "Notes", "Coffee.md")
-	if err := os.WriteFile(coffeeNote, []byte("# Espresso\nDial in dark roast beans at 9 bars.\n"), 0o644); err != nil {
+	if _, err := v.WriteFile("Notes/Coffee.md", "# Espresso\nDial in dark roast beans at 9 bars.\n"); err != nil {
 		t.Fatal(err)
 	}
 
 	cfg := DefaultConfig()
-	cfg.ExtraVaults = []VaultMount{{Name: "personal", Path: extraRoot, ReadOnly: true}}
 	cfg.Embeddings = memory.EmbedConfig{
 		Enabled:  true,
 		Provider: "ollama",
@@ -196,7 +192,7 @@ func TestVaultHybridSearchAndChunking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits) == 0 || hits[0].Path != "Notes/Honda.md" || hits[0].Vault != "personal" {
+	if len(hits) == 0 || hits[0].Path != "Notes/Honda.md" || hits[0].Vault != PrimaryVaultName {
 		t.Fatalf("expected Honda.md top semantic hit, got %+v", hits)
 	}
 	if hits[0].Heading != "Maintenance" {
@@ -204,8 +200,10 @@ func TestVaultHybridSearchAndChunking(t *testing.T) {
 	}
 
 	// Incremental delete removes deleted note from index.
-	_ = os.Remove(coffeeNote)
-	hitsCoffee, err := eng.SearchVaults("personal", "Espresso", 10)
+	if _, err := v.DeleteFile("Notes/Coffee.md"); err != nil {
+		t.Fatal(err)
+	}
+	hitsCoffee, err := eng.SearchVaults(PrimaryVaultName, "Espresso", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +218,7 @@ func TestVaultHybridSearchAndChunking(t *testing.T) {
 
 	// Graceful FTS5 fallback when embedder goes down.
 	failEmbed = true
-	ftsHits, err := eng.SearchVaults("personal", "brakes", 10)
+	ftsHits, err := eng.SearchVaults(PrimaryVaultName, "brakes", 10)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -352,15 +352,6 @@ type CredentialPolicy struct {
 	RequireApproval bool     `json:"require_approval"`
 }
 
-// VaultMount configures an additional named Obsidian vault mounted alongside the primary agent vault.
-type VaultMount struct {
-	Name          string   `json:"name"`
-	Path          string   `json:"path"`
-	Exposure      string   `json:"exposure,omitempty"`
-	ReadOnly      bool     `json:"read_only,omitempty"`
-	AutoWriteDirs []string `json:"auto_write_dirs,omitempty"`
-}
-
 // LocalLLMConfig configures an optional local OpenAI-compatible/Ollama LLM endpoint for local/<model> routing.
 type LocalLLMConfig struct {
 	Enabled   bool   `json:"enabled"`
@@ -455,15 +446,6 @@ var (
 	airportCodeRE      = regexp.MustCompile(`^[A-Z0-9]{3,4}$`)
 )
 
-// IsValidVaultName reports whether name is a valid mounted extra vault identifier.
-func IsValidVaultName(name string) bool {
-	clean := strings.ToLower(strings.TrimSpace(name))
-	if clean == "" || clean == PrimaryVaultName || clean == "all" {
-		return false
-	}
-	return vaultNameRE.MatchString(clean)
-}
-
 // Config holds persistent configuration for the lighthouse assistant.
 type Config struct {
 	Enabled                  bool                `json:"enabled"`
@@ -474,9 +456,7 @@ type Config struct {
 	AutoApprove              bool                `json:"auto_approve"`
 	DataCollection           string              `json:"data_collection,omitempty"`
 	VaultPath                string              `json:"vault_path,omitempty"`
-	VaultExposure            string              `json:"vault_exposure,omitempty"`
 	AutoWriteDirs            []string            `json:"auto_write_dirs,omitempty"`
-	ExtraVaults              []VaultMount        `json:"extra_vaults,omitempty"`
 	GitAutoCommit            bool                `json:"git_auto_commit"`
 	HeartbeatIntervalMinutes int                 `json:"heartbeat_interval_minutes"`
 	ObserverThresholdTokens  int                 `json:"observer_threshold_tokens"`
@@ -537,10 +517,8 @@ type ConfigView struct {
 	AutoApprove              bool                `json:"auto_approve"`
 	DataCollection           string              `json:"data_collection"`
 	VaultPath                string              `json:"vault_path"`
-	VaultExposure            string              `json:"vault_exposure"`
 	EffectiveVaultPath       string              `json:"effective_vault_path"`
 	AutoWriteDirs            []string            `json:"auto_write_dirs"`
-	ExtraVaults              []VaultMount        `json:"extra_vaults"`
 	GitAutoCommit            bool                `json:"git_auto_commit"`
 	HeartbeatIntervalMinutes int                 `json:"heartbeat_interval_minutes"`
 	ObserverThresholdTokens  int                 `json:"observer_threshold_tokens"`
@@ -1225,7 +1203,6 @@ func DefaultConfig() Config {
 		BaseURL:                  DefaultOpenRouterURL,
 		ZDR:                      true,
 		DataCollection:           "deny",
-		VaultExposure:            ExposureAssistantOnly,
 		AutoWriteDirs:            []string{"_agent", "_skills", "Daily", "Inbox"},
 		GitAutoCommit:            true,
 		HeartbeatIntervalMinutes: DefaultHeartbeatMins,
@@ -1498,7 +1475,6 @@ func NormalizeConfig(cfg Config) Config {
 		cfg.DataCollection = def.DataCollection
 	}
 	cfg.VaultPath = strings.TrimSpace(cfg.VaultPath)
-	cfg.VaultExposure = NormalizeExposure(cfg.VaultExposure)
 	if len(cfg.AutoWriteDirs) == 0 {
 		cfg.AutoWriteDirs = append([]string(nil), def.AutoWriteDirs...)
 	}
@@ -1544,7 +1520,6 @@ func NormalizeConfig(cfg Config) Config {
 	cfg.Routing = normalizeRoutingConfig(cfg.Routing)
 	cfg.Topics = normalizeTopicsConfig(cfg.Topics)
 	cfg.Events = normalizeEventsConfig(cfg.Events)
-	cfg.ExtraVaults = normalizeVaultMounts(cfg.ExtraVaults)
 	cfg.MCPServers = normalizeMCPServers(cfg.MCPServers)
 	cfg.Notifications = normalizeNotificationsConfig(cfg.Notifications)
 	cfg.Discord = normalizeDiscordConfig(cfg.Discord)
@@ -1783,27 +1758,6 @@ func copySandboxConfig(s SandboxConfig) SandboxConfig {
 	return cp
 }
 
-func normalizeVaultMounts(mounts []VaultMount) []VaultMount {
-	if mounts == nil {
-		return nil
-	}
-	out := make([]VaultMount, 0, len(mounts))
-	for _, m := range mounts {
-		m.Name = strings.ToLower(strings.TrimSpace(m.Name))
-		m.Path = strings.TrimSpace(m.Path)
-		m.Exposure = NormalizeExposure(m.Exposure)
-		var dirs []string
-		for _, d := range m.AutoWriteDirs {
-			if clean := strings.Trim(strings.TrimSpace(d), "/"); clean != "" {
-				dirs = append(dirs, clean)
-			}
-		}
-		m.AutoWriteDirs = dirs
-		out = append(out, m)
-	}
-	return out
-}
-
 func validateVaultMountPath(rawPath, label string) error {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
@@ -1821,41 +1775,6 @@ func validateVaultMountPath(rawPath, label string) error {
 		return newErr(fmt.Sprintf("%s path is blocked by secret policy", label), http.StatusForbidden)
 	}
 	return nil
-}
-
-func validateExtraVaults(mounts []VaultMount) error {
-	seen := make(map[string]struct{}, len(mounts))
-	for _, m := range mounts {
-		if !IsValidVaultName(m.Name) {
-			return newErr(fmt.Sprintf("invalid extra vault name %q (must match [a-z0-9][a-z0-9_-]* and cannot be %q or \"all\")", m.Name, PrimaryVaultName), http.StatusBadRequest)
-		}
-		if _, dup := seen[m.Name]; dup {
-			return newErr(fmt.Sprintf("duplicate extra vault name %q", m.Name), http.StatusBadRequest)
-		}
-		seen[m.Name] = struct{}{}
-		if strings.TrimSpace(m.Path) == "" {
-			return newErr(fmt.Sprintf("extra vault %q path is required", m.Name), http.StatusBadRequest)
-		}
-		if err := validateVaultMountPath(m.Path, fmt.Sprintf("extra vault %q", m.Name)); err != nil {
-			return err
-		}
-		if err := ValidateExposure(m.Exposure, fmt.Sprintf("extra vault %q", m.Name)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func copyVaultMounts(mounts []VaultMount) []VaultMount {
-	out := make([]VaultMount, 0, len(mounts))
-	for _, m := range mounts {
-		cp := m
-		if len(m.AutoWriteDirs) > 0 {
-			cp.AutoWriteDirs = append([]string(nil), m.AutoWriteDirs...)
-		}
-		out = append(out, cp)
-	}
-	return out
 }
 
 // LoadConfig reads assistant.json from path, returning defaults when absent.
@@ -2422,10 +2341,8 @@ func (c Config) View(effectiveVault string) ConfigView {
 		AutoApprove:              c.AutoApprove,
 		DataCollection:           c.DataCollection,
 		VaultPath:                c.VaultPath,
-		VaultExposure:            NormalizeExposure(c.VaultExposure),
 		EffectiveVaultPath:       effectiveVault,
 		AutoWriteDirs:            append([]string(nil), c.AutoWriteDirs...),
-		ExtraVaults:              copyVaultMounts(c.ExtraVaults),
 		GitAutoCommit:            c.GitAutoCommit,
 		HeartbeatIntervalMinutes: c.HeartbeatIntervalMinutes,
 		ObserverThresholdTokens:  c.ObserverThresholdTokens,

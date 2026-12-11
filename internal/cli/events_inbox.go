@@ -299,7 +299,6 @@ func cmdEventsInboxConfigure(args []string, cio *IO) error {
 	cfg.APIKey = ""
 	cfg.MCPServers = nil
 	cfg.Credentials = nil
-	cfg.ExtraVaults = nil
 	cfg.Embeddings.APIKey = ""
 
 	var out struct {

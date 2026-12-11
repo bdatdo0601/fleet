@@ -76,14 +76,6 @@
         />
       {/snippet}
     </Field>
-    <Field label="Primary Vault Exposure (MCP Profile)">
-      {#snippet children(id)}
-        <select {id} bind:value={form.vaultExposure}>
-          <option value="assistant_only">assistant_only (default)</option>
-          <option value="personal_devices">personal_devices (personal MCP profile)</option>
-        </select>
-      {/snippet}
-    </Field>
     <div class="flex flex-wrap items-center gap-1.5">
       <button type="button" class="btn btn-sm" onclick={() => onNavigateTo("#skills/memory")}>
         Open Observational Memory

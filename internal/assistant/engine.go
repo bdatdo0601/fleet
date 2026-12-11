@@ -834,160 +834,89 @@ func (e *Engine) vault() (*Vault, error) {
 	return v, nil
 }
 
-// ResolveVault opens either the primary "agent" vault (default) or a mounted extra vault without scaffolding it.
-func (e *Engine) ResolveVault(name string) (*Vault, VaultMount, error) {
+// ResolveVault opens the primary "agent" vault.
+func (e *Engine) ResolveVault(name string) (*Vault, VaultTarget, error) {
 	cfg := e.Config()
 	target := strings.ToLower(strings.TrimSpace(name))
 	if target == "" || target == PrimaryVaultName {
 		v, err := e.vault()
 		if err != nil {
-			return nil, VaultMount{}, err
+			return nil, VaultTarget{}, err
 		}
-		return v, VaultMount{
+		return v, VaultTarget{
 			Name:          PrimaryVaultName,
 			Path:          v.Root,
 			AutoWriteDirs: append([]string(nil), cfg.AutoWriteDirs...),
 		}, nil
 	}
-	for _, m := range cfg.ExtraVaults {
-		if m.Name == target {
-			resolved := ResolveVaultRoot(m.Path, "")
-			v, err := OpenVaultNoScaffold(resolved)
-			if err != nil {
-				return nil, VaultMount{}, err
-			}
-			return v, VaultMount{
-				Name:          m.Name,
-				Path:          v.Root,
-				ReadOnly:      m.ReadOnly,
-				AutoWriteDirs: append([]string(nil), m.AutoWriteDirs...),
-			}, nil
-		}
-	}
-	return nil, VaultMount{}, newErr(fmt.Sprintf("unknown vault %q", name), http.StatusNotFound)
+	return nil, VaultTarget{}, newErr(fmt.Sprintf("unknown vault %q (personal vaults are managed via plugins such as big-boi)", name), http.StatusNotFound)
 }
 
-// SearchVaults searches Markdown notes across a specific vault or all mounted vaults ("all" or empty).
+// SearchVaults searches Markdown notes in the primary agent vault ("all", "agent", or empty).
 func (e *Engine) SearchVaults(vaultName, query string, limit int) ([]VaultSearchHit, error) {
 	return e.SearchVaultsContext(context.Background(), vaultName, query, limit)
 }
 
-// SearchVaultsContext searches Markdown notes with caller context across one or all mounted vaults.
+// SearchVaultsContext searches Markdown notes with caller context in the primary agent vault.
 func (e *Engine) SearchVaultsContext(ctx context.Context, vaultName, query string, limit int) ([]VaultSearchHit, error) {
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
 	target := strings.ToLower(strings.TrimSpace(vaultName))
-	if target != "" && target != "all" {
-		v, mount, err := e.ResolveVault(target)
-		if err != nil {
-			return nil, err
-		}
-		idxCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		e.maybeSyncVaultIndex(idxCtx, mount.Name)
-		hits, iErr := e.SearchVaultIndex(idxCtx, mount.Name, query, limit, e.Config().Embeddings)
-		cancel()
-		if iErr == nil && len(hits) > 0 {
-			return hits, nil
-		}
-		hits, err = v.Search(query, limit)
-		if err != nil {
-			return nil, err
-		}
-		for i := range hits {
-			hits[i].Vault = mount.Name
-		}
+	if target == "all" {
+		target = PrimaryVaultName
+	}
+	v, mount, err := e.ResolveVault(target)
+	if err != nil {
+		return nil, err
+	}
+	idxCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	e.maybeSyncVaultIndex(idxCtx, mount.Name)
+	hits, iErr := e.SearchVaultIndex(idxCtx, mount.Name, query, limit, e.Config().Embeddings)
+	cancel()
+	if iErr == nil && len(hits) > 0 {
 		return hits, nil
 	}
-	idxCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	e.maybeSyncVaultIndex(idxCtx, "all")
-	idxHits, iErr := e.SearchVaultIndex(idxCtx, "all", query, limit, e.Config().Embeddings)
-	cancel()
-	if iErr == nil && len(idxHits) > 0 {
-		return idxHits, nil
+	hits, err = v.Search(query, limit)
+	if err != nil {
+		return nil, err
 	}
-	var out []VaultSearchHit
-	if pv, err := e.vault(); err == nil {
-		if hits, sErr := pv.Search(query, limit); sErr == nil {
-			for i := range hits {
-				hits[i].Vault = PrimaryVaultName
-			}
-			out = append(out, hits...)
-		}
+	for i := range hits {
+		hits[i].Vault = mount.Name
 	}
-	for _, m := range e.Config().ExtraVaults {
-		if len(out) >= limit {
-			break
-		}
-		v, err := OpenVaultNoScaffold(ResolveVaultRoot(m.Path, ""))
-		if err != nil {
-			continue
-		}
-		hits, sErr := v.Search(query, limit-len(out))
-		if sErr != nil {
-			continue
-		}
-		for i := range hits {
-			hits[i].Vault = m.Name
-		}
-		out = append(out, hits...)
-	}
-	return out, nil
+	return hits, nil
 }
 
-// ListVaultFiles lists files across a specific mounted vault or all mounted vaults ("all" or empty).
+// ListVaultFiles lists files in the primary agent vault ("all", "agent", or empty).
 func (e *Engine) ListVaultFiles(vaultName, query string, limit int) ([]VaultFileInfo, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
 	target := strings.ToLower(strings.TrimSpace(vaultName))
-	if target != "" && target != "all" {
-		v, mount, err := e.ResolveVault(target)
-		if err != nil {
-			return nil, err
-		}
-		files, err := v.ListFiles(query, limit)
-		if err != nil {
-			return nil, err
-		}
-		for i := range files {
-			files[i].Vault = mount.Name
-		}
-		return files, nil
+	if target == "all" {
+		target = PrimaryVaultName
 	}
-	var out []VaultFileInfo
-	if pv, err := e.vault(); err == nil {
-		if files, lErr := pv.ListFiles(query, limit); lErr == nil {
-			for i := range files {
-				files[i].Vault = PrimaryVaultName
-			}
-			out = append(out, files...)
-		}
+	v, mount, err := e.ResolveVault(target)
+	if err != nil {
+		return nil, err
 	}
-	for _, m := range e.Config().ExtraVaults {
-		v, err := OpenVaultNoScaffold(ResolveVaultRoot(m.Path, ""))
-		if err != nil {
-			continue
-		}
-		files, lErr := v.ListFiles(query, limit)
-		if lErr != nil {
-			continue
-		}
-		for i := range files {
-			files[i].Vault = m.Name
-		}
-		out = append(out, files...)
+	files, err := v.ListFiles(query, limit)
+	if err != nil {
+		return nil, err
 	}
-	slices.SortFunc(out, func(a, b VaultFileInfo) int {
+	for i := range files {
+		files[i].Vault = mount.Name
+	}
+	slices.SortFunc(files, func(a, b VaultFileInfo) int {
 		if a.ModTimeNs != b.ModTimeNs {
 			return cmp.Compare(b.ModTimeNs, a.ModTimeNs)
 		}
 		return cmp.Compare(a.Path, b.Path)
 	})
-	if len(out) > limit {
-		out = out[:limit]
+	if len(files) > limit {
+		files = files[:limit]
 	}
-	return out, nil
+	return files, nil
 }
 
 // SubscribeWithSeq registers an SSE subscriber channel and returns the latest emitted event sequence number.
