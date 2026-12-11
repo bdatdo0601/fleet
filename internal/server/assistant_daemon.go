@@ -205,64 +205,18 @@ func skillBundleHash(b agents.SkillBundle) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func personalBuiltInCatalogTools(eng *assistant.Engine, isPersonal bool) []agents.ToolCatalogEntry {
+func personalBuiltInCatalogTools(_ *assistant.Engine, isPersonal bool) []agents.ToolCatalogEntry {
 	if !isPersonal {
 		return nil
 	}
-	var out []agents.ToolCatalogEntry
-	if eng.PersonalVaultExposed(isPersonal) {
-		out = append(out,
-			agents.ToolCatalogEntry{
-				FullName:    "personal_vault_search",
-				Category:    "personal",
-				Description: "Search Obsidian vaults exposed to personal devices.",
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"query": map[string]any{"type": "string", "description": "Search query terms."},
-						"vault": map[string]any{"type": "string", "description": "Optional vault name ('all', 'agent', or mounted vault name)."},
-						"limit": map[string]any{"type": "integer", "description": "Max results (default 20)."},
-					},
-					"required": []string{"query"},
-				},
-			},
-			agents.ToolCatalogEntry{
-				FullName:    "personal_vault_read",
-				Category:    "personal",
-				Description: "Read one Markdown note from an exposed Obsidian vault.",
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"path":  map[string]any{"type": "string", "description": "Relative Markdown note path."},
-						"vault": map[string]any{"type": "string", "description": "Optional vault name (default: 'agent')."},
-					},
-					"required": []string{"path"},
-				},
-			},
-			agents.ToolCatalogEntry{
-				FullName:    "personal_vault_capture",
-				Category:    "personal",
-				Description: "Write or append a note inside an auto-writable directory (e.g. Inbox/ or Daily/) of an exposed Obsidian vault.",
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"path":    map[string]any{"type": "string", "description": "Relative Markdown note path inside auto-write directory."},
-						"content": map[string]any{"type": "string", "description": "Markdown content to write or append."},
-						"vault":   map[string]any{"type": "string", "description": "Optional vault name (default: 'agent')."},
-						"append":  map[string]any{"type": "boolean", "description": "Append instead of overwriting (default false)."},
-					},
-					"required": []string{"path", "content"},
-				},
-			},
-		)
+	return []agents.ToolCatalogEntry{
+		{
+			FullName:    "personal_user_location",
+			Category:    "personal",
+			Description: "Get the user's opt-in approximate current location, city/region, timezone, local time, and configured home airports.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
 	}
-	out = append(out, agents.ToolCatalogEntry{
-		FullName:    "personal_user_location",
-		Category:    "personal",
-		Description: "Get the user's opt-in approximate current location, city/region, timezone, local time, and configured home airports.",
-		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-	})
-	return out
 }
 
 func internalNodeBundleHandler(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {

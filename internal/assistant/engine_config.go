@@ -131,9 +131,6 @@ func mergePreservedConfig(cur, next Config, clearAPIKey bool) Config {
 		next.APIKey = cur.APIKey
 		next.APIKeyOPRef = cur.APIKeyOPRef
 	}
-	if strings.TrimSpace(next.VaultExposure) == "" {
-		next.VaultExposure = cur.VaultExposure
-	}
 	if next.Credentials == nil {
 		next.Credentials = append([]CredentialPolicy(nil), cur.Credentials...)
 	}
@@ -141,9 +138,6 @@ func mergePreservedConfig(cur, next Config, clearAPIKey bool) Config {
 		next.MCPServers = append([]MCPServerConfig(nil), cur.MCPServers...)
 	} else {
 		next.MCPServers = preserveMaskedMCPEnv(cur.MCPServers, next.MCPServers)
-	}
-	if next.ExtraVaults == nil {
-		next.ExtraVaults = append([]VaultMount(nil), cur.ExtraVaults...)
 	}
 	if next.ObserverThresholdTokens <= 0 && cur.ObserverThresholdTokens > 0 {
 		next.ObserverThresholdTokens = cur.ObserverThresholdTokens
@@ -286,12 +280,6 @@ func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, 
 		}
 	}
 	if err := validateVaultMountPath(next.VaultPath, "vault_path"); err != nil {
-		return ConfigView{}, err
-	}
-	if err := validateExtraVaults(next.ExtraVaults); err != nil {
-		return ConfigView{}, err
-	}
-	if err := ValidateExposure(next.VaultExposure, "vault_exposure"); err != nil {
 		return ConfigView{}, err
 	}
 	if err := ValidateEventsConfig(next.Events); err != nil {

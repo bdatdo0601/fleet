@@ -177,7 +177,6 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 		`{"base_url":"https://evil.example/v1"}`,
 		`{"api_key_op_ref":"op://vault/item/key"}`,
 		`{"vault_path":"/"}`,
-		`{"extra_vaults":[{"name":"root","path":"/"}]}`,
 		`{"host_access":{"enabled":true}}`,
 		`{"discord":{"auto_approve":true}}`,
 		`{"discord":{"bot_token_op_ref":"op://vault/bot/tok"}}`,

@@ -11,6 +11,7 @@
   import CopyButton from "../CopyButton.svelte";
   import Section from "../Section.svelte";
   import SubTabs from "../ui/SubTabs.svelte";
+  import PluginConfigTab from "./PluginConfigTab.svelte";
   import PluginDetailOverview from "./PluginDetailOverview.svelte";
   import PluginLogsTab from "./PluginLogsTab.svelte";
   import PluginStoreTab from "./PluginStoreTab.svelte";
@@ -52,6 +53,7 @@
   }: Props = $props();
 
   const collectionsConfig = $derived(plugin.manifest.storage?.collections || {});
+  const hasConfig = $derived(Boolean(plugin.manifest.config?.schema));
   const hasStorage = $derived(Object.keys(collectionsConfig).length > 0);
   const hasService = $derived(Boolean(plugin.manifest.service?.command?.length));
 
@@ -59,6 +61,10 @@
     const tabs: { id: PluginDetailTab; label: string }[] = [
       { id: "overview", label: "Overview" },
     ];
+
+    if (appStore.isAdmin && hasConfig) {
+      tabs.push({ id: "config", label: "Config" });
+    }
 
     if (appStore.isAdmin && hasStorage) {
       tabs.push({ id: "store", label: "Data Store" });
@@ -182,6 +188,8 @@
 
   {#if safeTab === "overview"}
     <PluginDetailOverview {plugin} {release} {doctor} {edgeUrl} />
+  {:else if safeTab === "config"}
+    <PluginConfigTab pluginName={plugin.manifest.name} />
   {:else if safeTab === "store"}
     <PluginStoreTab pluginName={plugin.manifest.name} {collectionsConfig} />
   {:else if safeTab === "logs"}

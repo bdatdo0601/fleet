@@ -74,6 +74,11 @@ export interface PluginStorageConfig {
   collections?: { [key: string]: PluginCollectionSpec };
 }
 
+export interface PluginConfigSpec {
+  schema: string;
+  reload_url?: string;
+}
+
 export interface PluginManifest {
   name: string;
   version: string;
@@ -89,6 +94,7 @@ export interface PluginManifest {
   events?: PluginEventsConfig;
   conversation?: PluginConversationConfig;
   storage?: PluginStorageConfig;
+  config?: PluginConfigSpec;
   skills?: string[];
 }
 
@@ -160,7 +166,23 @@ export interface PluginDetailResponse {
   release?: PluginReleaseState;
 }
 
-export type PluginDetailTab = 'overview' | 'store' | 'logs' | 'manifest';
+export interface PluginConfigResponse {
+  plugin: string;
+  schema?: JsonObject;
+  config: JsonObject;
+  updated_at?: string;
+  reload_url?: string;
+}
+
+export interface PluginConfigSaveResponse {
+  plugin: string;
+  config: JsonObject;
+  updated_at?: string;
+  reloaded: boolean;
+  reload_error?: string;
+}
+
+export type PluginDetailTab = 'overview' | 'config' | 'store' | 'logs' | 'manifest';
 
 export type PluginFilterMode = 'all' | 'healthy' | 'unhealthy' | 'edge' | 'storage';
 

@@ -506,16 +506,11 @@ func (e *Engine) backfillVaultEmbeddings(ctx context.Context, vaultName string, 
 	return nil
 }
 
-// SyncAllVaultIndexes incrementally indexes the primary agent vault and all mounted extra vaults.
+// SyncAllVaultIndexes incrementally indexes the primary agent vault.
 func (e *Engine) SyncAllVaultIndexes(ctx context.Context) {
 	cfg := e.Config()
 	if pv, err := e.vault(); err == nil {
 		_ = e.SyncVaultIndex(ctx, PrimaryVaultName, pv.Root, cfg.Embeddings)
-	}
-	for _, m := range cfg.ExtraVaults {
-		if v, err := OpenVaultNoScaffold(ResolveVaultRoot(m.Path, "")); err == nil {
-			_ = e.SyncVaultIndex(ctx, m.Name, v.Root, cfg.Embeddings)
-		}
 	}
 }
 
@@ -533,11 +528,6 @@ func (e *Engine) maybeSyncVaultIndex(ctx context.Context, vaultName string) {
 	if target == "" || target == "all" {
 		if pv, err := e.vault(); err == nil {
 			syncOne(PrimaryVaultName, pv.Root)
-		}
-		for _, m := range cfg.ExtraVaults {
-			if v, err := OpenVaultNoScaffold(ResolveVaultRoot(m.Path, "")); err == nil {
-				syncOne(m.Name, v.Root)
-			}
 		}
 		return
 	}

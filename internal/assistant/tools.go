@@ -555,9 +555,9 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 		makeToolSpec("speech_vocabulary_add", "Save domain terms, project names, or proper nouns to shared speech-recognition vocabulary so watch voice input and whisper-cli recognize them accurately.", schemaObj(map[string]any{
 			"terms": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "List of domain words or short phrases to remember for voice recognition"},
 		}, "terms")),
-		makeToolSpec("vault_search", "Search Markdown notes across the primary agent vault and any mounted Obsidian vaults.", schemaObj(map[string]any{
+		makeToolSpec("vault_search", "Search Markdown notes in the primary agent vault.", schemaObj(map[string]any{
 			"query": strProp("Search query terms"), "limit": intProp("Max results"),
-			"vault": strProp("Optional vault name (\"all\" searches agent + mounted vaults, or specify \"agent\" / mounted vault name)"),
+			"vault": strProp("Optional vault name (default \"agent\")"),
 		}, "query")),
 		makeToolSpec("vault_read", "Read one Markdown file from the Obsidian vault.", schemaObj(map[string]any{
 			"path":  strProp("Relative path inside vault"),
@@ -1414,23 +1414,23 @@ func (e *Engine) dispatchVaultTool(ctx context.Context, name string, args map[st
 	}
 }
 
-func (e *Engine) prepareVaultMutation(args map[string]any, tctx *toolExecContext) (*Vault, VaultMount, string, string, error) {
+func (e *Engine) prepareVaultMutation(args map[string]any, tctx *toolExecContext) (*Vault, VaultTarget, string, string, error) {
 	v, mount, err := e.ResolveVault(strArg(args, "vault"))
 	if err != nil {
-		return nil, VaultMount{}, "", "", err
+		return nil, VaultTarget{}, "", "", err
 	}
 	if mount.ReadOnly {
-		return nil, VaultMount{}, "", "", newErr(fmt.Sprintf("vault %q is read-only", mount.Name), http.StatusForbidden)
+		return nil, VaultTarget{}, "", "", newErr(fmt.Sprintf("vault %q is read-only", mount.Name), http.StatusForbidden)
 	}
 	norm, full, err := v.ResolveRel(strArg(args, "path"))
 	if err != nil {
-		return nil, VaultMount{}, "", "", err
+		return nil, VaultTarget{}, "", "", err
 	}
 	if norm == "_tools" || strings.HasPrefix(norm, "_tools/") {
-		return nil, VaultMount{}, "", "", newErr("_tools/ cannot be modified with vault_write/vault_append/vault_delete; use custom_tool_write or custom_tool_remove", http.StatusForbidden)
+		return nil, VaultTarget{}, "", "", newErr("_tools/ cannot be modified with vault_write/vault_append/vault_delete; use custom_tool_write or custom_tool_remove", http.StatusForbidden)
 	}
 	if isUntrustedEventTurn(tctx) && (norm == "_agent" || strings.HasPrefix(norm, "_agent/") || norm == "_skills" || strings.HasPrefix(norm, "_skills/")) {
-		return nil, VaultMount{}, "", "", newErr("modifying _agent/ or _skills/ is forbidden during event-triggered turns", http.StatusForbidden)
+		return nil, VaultTarget{}, "", "", newErr("modifying _agent/ or _skills/ is forbidden during event-triggered turns", http.StatusForbidden)
 	}
 	return v, mount, norm, full, nil
 }

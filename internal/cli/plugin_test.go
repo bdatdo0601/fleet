@@ -347,3 +347,81 @@ func TestPluginCLIRestart(t *testing.T) {
 		t.Fatalf("expected not installed error on local restart, got code=%d err=%q", code, errOut)
 	}
 }
+
+func TestPluginCLIConfigGetSet(t *testing.T) {
+	f, srv, tmp := setupCLIServer(t)
+	remoteLocalState := filepath.Join(tmp, "non-lighthouse-state")
+	if err := os.MkdirAll(remoteLocalState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLEET_STATE_DIR", remoteLocalState)
+	nodeBytes, err := json.Marshal(client.NodeConfig{Name: "laptop", API: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "etc", "fleet.json"), nodeBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var reloadCount int
+	reloadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reloadCount++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer reloadSrv.Close()
+
+	srcDir := filepath.Join(t.TempDir(), "cfg-app")
+	if err := os.MkdirAll(filepath.Join(srcDir, "schemas"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "schemas", "config.schema.json"), []byte(`{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "enabled": { "type": "boolean" },
+    "path": { "type": "string" }
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(`{
+  "name": "cfg-app",
+  "version": "1.0.0",
+  "config": { "schema": "schemas/config.schema.json", "reload_url": "`+reloadSrv.URL+`/reload" }
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(f.Root, srcDir); err != nil {
+		t.Fatalf("install into remote root failed: %v", err)
+	}
+
+	// Remote set + get
+	if code, out, errOut := runPluginCLI([]string{"plugin", "config", "set", "--json-data", `{"enabled":true,"path":"~/personal-vault"}`, "cfg-app"}); code != 0 || !strings.Contains(out, "reloaded=true") {
+		t.Fatalf("remote config set failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if reloadCount != 1 {
+		t.Fatalf("expected 1 reload call, got %d", reloadCount)
+	}
+	code, out, errOut := runPluginCLI([]string{"plugin", "config", "get", "cfg-app"})
+	if code != 0 || !strings.Contains(out, "~/personal-vault") {
+		t.Fatalf("remote config get failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Local --state-dir set via --file + get --json
+	localState := t.TempDir()
+	if _, err := plugins.Install(localState, srcDir); err != nil {
+		t.Fatalf("install into localState failed: %v", err)
+	}
+	cfgFile := filepath.Join(t.TempDir(), "cfg.json")
+	if err := os.WriteFile(cfgFile, []byte(`{"enabled":false,"path":"/tmp/vault"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := runPluginCLI([]string{"plugin", "config", "set", "--state-dir", localState, "--file", cfgFile, "cfg-app"}); code != 0 || !strings.Contains(out, "updated config for cfg-app") {
+		t.Fatalf("local config set failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, errOut = runPluginCLI([]string{"plugin", "config", "get", "--state-dir", localState, "--json", "cfg-app"})
+	if code != 0 || !strings.Contains(out, "/tmp/vault") {
+		t.Fatalf("local config get --json failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+}

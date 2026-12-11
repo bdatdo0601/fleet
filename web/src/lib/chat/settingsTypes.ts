@@ -67,9 +67,7 @@ export interface AssistantConfig {
   data_collection?: string;
   vault_path?: string;
   effective_vault_path?: string;
-  vault_exposure?: string;
   auto_write_dirs?: string[];
-  extra_vaults?: JsonValue[];
   git_auto_commit?: boolean;
   heartbeat_interval_minutes?: number;
   observer_threshold_tokens?: number;
@@ -200,7 +198,6 @@ export interface SettingsFormState {
   autoApprove: boolean;
   apiKey: string;
   vaultPath: string;
-  vaultExposure: string;
   defaultChatModel: string;
   fastModel: string;
   frontierModel: string;
@@ -221,7 +218,6 @@ export interface SettingsFormState {
   locHomeLabel: string;
   locHomeAirports: string;
   locDefaultTimezone: string;
-  extraVaultsJson: string;
   mcpServersJson: string;
   credentialsJson: string;
   sharedBaseUrl: string;
@@ -281,7 +277,6 @@ export interface SettingsFormState {
 
 export type SettingsJsonFieldKey =
   | 'mcpServersJson'
-  | 'extraVaultsJson'
   | 'haPathsJson'
   | 'credentialsJson'
   | 'notifChannelRefsJson'
@@ -289,7 +284,6 @@ export type SettingsJsonFieldKey =
 
 export interface ParsedSettingsJson {
   mcpServers: JsonValue[];
-  extraVaults: JsonValue[];
   hostPaths: JsonValue[];
   credentialsPayload: JsonValue | null;
   discordChannelOPRefs: JsonObject;
@@ -303,5 +297,5 @@ export type ValidateSettingsJsonResult =
       tab: SettingsTabId;
       field: SettingsJsonFieldKey;
       message: string;
-      detailsKey?: 'mcp' | 'extraVaults' | 'creds' | 'notifRefs' | 'discChannels';
+      detailsKey?: 'mcp' | 'creds' | 'notifRefs' | 'discChannels';
     };

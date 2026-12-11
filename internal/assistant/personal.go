@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 )
 
@@ -62,14 +61,6 @@ func (e *Engine) ExposedMCPServerNames(effectiveTags []string, isPersonal bool) 
 		}
 	}
 	return out
-}
-
-// PersonalVaultExposed reports whether at least one Obsidian vault is exposed to personal devices.
-func (e *Engine) PersonalVaultExposed(isPersonal bool) bool {
-	if e == nil || !isPersonal {
-		return false
-	}
-	return len(e.exposedVaultNames()) > 0
 }
 
 // ListFleetMCPTools returns external MCP tools exposed to a node with effectiveTags and isPersonal.
@@ -169,132 +160,4 @@ func (e *Engine) queuePersonalApproval(ctx context.Context, toolName, serverName
 		"channel_id":  "general",
 		"summary":     apr.Summary,
 	}, nil
-}
-
-func (e *Engine) exposedVaultNames() map[string]bool {
-	cfg := e.Config()
-	out := make(map[string]bool)
-	if NormalizeExposure(cfg.VaultExposure) == ExposurePersonalDevices {
-		out[PrimaryVaultName] = true
-	}
-	for _, m := range cfg.ExtraVaults {
-		if NormalizeExposure(m.Exposure) == ExposurePersonalDevices {
-			out[strings.ToLower(m.Name)] = true
-		}
-	}
-	return out
-}
-
-func (e *Engine) resolvePersonalVault(vaultName string) (*Vault, VaultMount, error) {
-	clean := strings.ToLower(cmp.Or(strings.TrimSpace(vaultName), PrimaryVaultName))
-	exposed := e.exposedVaultNames()
-	if !exposed[clean] {
-		return nil, VaultMount{}, newErr(fmt.Sprintf("vault %q is restricted to assistant_only", clean), http.StatusForbidden)
-	}
-	return e.ResolveVault(clean)
-}
-
-// PersonalVaultSearch searches Obsidian vaults whose exposure is set to personal_devices.
-func (e *Engine) PersonalVaultSearch(ctx context.Context, query, vaultName string, limit int) (any, error) {
-	cleanQuery := strings.TrimSpace(query)
-	if cleanQuery == "" {
-		return nil, newErr("query is required", http.StatusBadRequest)
-	}
-	if limit <= 0 || limit > 50 {
-		limit = 20
-	}
-	exposed := e.exposedVaultNames()
-	if len(exposed) == 0 {
-		return nil, newErr("no vaults have exposure=personal_devices enabled", http.StatusForbidden)
-	}
-	target := strings.ToLower(strings.TrimSpace(vaultName))
-	var names []string
-	if target == "" || target == "all" {
-		for k := range exposed {
-			names = append(names, k)
-		}
-		slices.Sort(names)
-	} else {
-		if !exposed[target] {
-			return nil, newErr(fmt.Sprintf("vault %q is restricted to assistant_only", target), http.StatusForbidden)
-		}
-		names = []string{target}
-	}
-	type personalHit struct {
-		Vault   string  `json:"vault"`
-		Path    string  `json:"path"`
-		Title   string  `json:"title"`
-		Heading string  `json:"heading,omitempty"`
-		Snippet string  `json:"snippet"`
-		Score   float64 `json:"score,omitempty"`
-	}
-	var results []personalHit
-	for _, name := range names {
-		v, _, err := e.ResolveVault(name)
-		if err != nil {
-			continue
-		}
-		hits, sErr := v.Search(cleanQuery, limit)
-		if sErr != nil {
-			continue
-		}
-		for _, h := range hits {
-			results = append(results, personalHit{
-				Vault:   name,
-				Path:    h.Path,
-				Title:   h.Title,
-				Heading: h.Heading,
-				Snippet: h.Snippet,
-				Score:   h.Score,
-			})
-			if len(results) >= limit {
-				break
-			}
-		}
-		if len(results) >= limit {
-			break
-		}
-	}
-	_ = ctx
-	return map[string]any{"query": cleanQuery, "vaults": names, "hits": results}, nil
-}
-
-// PersonalVaultRead reads one Markdown note from a personal_devices-exposed vault.
-func (e *Engine) PersonalVaultRead(vaultName, relPath string) (any, error) {
-	v, mount, err := e.resolvePersonalVault(vaultName)
-	if err != nil {
-		return nil, err
-	}
-	content, err := v.ReadFile(relPath)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"vault": mount.Name, "path": relPath, "content": content}, nil
-}
-
-// PersonalVaultCapture writes or appends a note into an auto-writable folder of a personal_devices-exposed vault.
-func (e *Engine) PersonalVaultCapture(ctx context.Context, vaultName, relPath, content string, appendMode bool) (any, error) {
-	v, mount, err := e.resolvePersonalVault(vaultName)
-	if err != nil {
-		return nil, err
-	}
-	if mount.ReadOnly {
-		return nil, newErr(fmt.Sprintf("vault %q is read-only", mount.Name), http.StatusForbidden)
-	}
-	if !IsAutoWritable(relPath, mount.AutoWriteDirs) {
-		return nil, newErr(fmt.Sprintf("path %q is outside auto-write directories (%s) of vault %q", relPath, strings.Join(mount.AutoWriteDirs, ", "), mount.Name), http.StatusForbidden)
-	}
-	var clean string
-	if appendMode {
-		clean, err = v.AppendFile(relPath, content)
-	} else {
-		clean, err = v.WriteFile(relPath, content)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if mount.Name == PrimaryVaultName {
-		v.MaybeGitCommitContext(ctx, e.Config().GitAutoCommit, "personal-mcp: update "+clean)
-	}
-	return map[string]any{"vault": mount.Name, "path": clean, "status": "saved"}, nil
 }

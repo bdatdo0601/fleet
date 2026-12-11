@@ -22,7 +22,6 @@ function buildGeneralFormFields(cfg: AssistantConfig) {
     autoApprove: Boolean(cfg.auto_approve),
     apiKey: '',
     vaultPath: cfg.vault_path || '',
-    vaultExposure: cfg.vault_exposure || 'assistant_only',
   };
 }
 
@@ -67,7 +66,6 @@ function buildLocationAndIntegrationsFormFields(cfg: AssistantConfig) {
     locHomeLabel: locCfg.home_label || '',
     locHomeAirports: Array.isArray(locCfg.home_airports) ? locCfg.home_airports.join(', ') : '',
     locDefaultTimezone: locCfg.default_timezone || '',
-    extraVaultsJson: JSON.stringify(cfg.extra_vaults || [], null, 2),
     mcpServersJson: JSON.stringify(cfg.mcp_servers || [], null, 2),
     credentialsJson: '',
     sharedBaseUrl: discCfg.fleet_base_url || notifCfg.fleet_base_url || '',
@@ -233,7 +231,7 @@ function makeJsonValidationError(
   tab: SettingsTabId,
   field: SettingsJsonFieldKey,
   message: string,
-  detailsKey?: 'mcp' | 'extraVaults' | 'creds' | 'notifRefs' | 'discChannels'
+  detailsKey?: 'mcp' | 'creds' | 'notifRefs' | 'discChannels'
 ) {
   return {
     ok: false as const,
@@ -253,17 +251,6 @@ export function validateSettingsJsonFields(form: SettingsFormState) {
       'mcpServersJson',
       'Invalid MCP servers JSON',
       'mcp'
-    );
-  }
-
-  const extraVaults = tryParseArrayField(form.extraVaultsJson);
-
-  if (!extraVaults) {
-    return makeJsonValidationError(
-      'integrations',
-      'extraVaultsJson',
-      'Invalid extra vaults JSON',
-      'extraVaults'
     );
   }
 
@@ -310,7 +297,6 @@ export function validateSettingsJsonFields(form: SettingsFormState) {
     ok: true as const,
     data: {
       mcpServers,
-      extraVaults,
       hostPaths,
       credentialsPayload: creds.value,
       discordChannelOPRefs,

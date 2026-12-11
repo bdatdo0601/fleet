@@ -77,6 +77,14 @@ type VaultFileInfo struct {
 	ModTimeNs int64  `json:"-"`
 }
 
+// VaultTarget describes the resolved primary assistant vault and its auto-write policy.
+type VaultTarget struct {
+	Name          string   `json:"name"`
+	Path          string   `json:"path"`
+	ReadOnly      bool     `json:"read_only,omitempty"`
+	AutoWriteDirs []string `json:"auto_write_dirs,omitempty"`
+}
+
 // Vault manages path-jailed Markdown operations on an Obsidian vault or local assistant workspace.
 type Vault struct {
 	Root           string
@@ -123,28 +131,6 @@ func OpenVault(dir string) (*Vault, error) {
 		return nil, err
 	}
 	return v, nil
-}
-
-// OpenVaultNoScaffold opens an existing Obsidian vault directory without creating any agent files or folders.
-func OpenVaultNoScaffold(dir string) (*Vault, error) {
-	if strings.TrimSpace(dir) == "" {
-		return nil, newErr("vault path is required", http.StatusBadRequest)
-	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return nil, err
-	}
-	fi, err := os.Stat(abs)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, newErr(fmt.Sprintf("vault directory %q not found", abs), http.StatusNotFound)
-		}
-		return nil, err
-	}
-	if !fi.IsDir() {
-		return nil, newErr(fmt.Sprintf("vault path %q is not a directory", abs), http.StatusBadRequest)
-	}
-	return &Vault{Root: abs}, nil
 }
 
 // ResolveRel validates and resolves a relative vault path without escaping Root.
@@ -227,7 +213,7 @@ Pick the lightest, safest tool that actually has the permissions required. Never
 
 | Goal | Use This | Do NOT Use |
 | --- | --- | --- |
-| Change assistant settings, models (` + "`default_chat`" + `, ` + "`fast`" + `, ` + "`heartbeat`" + `, ` + "`frontier`" + `, ` + "`observer`" + `, ` + "`reflector`" + `, ` + "`decision`" + `), aliases, ` + "`routing`" + `, ` + "`zdr`" + `, quiet hours, ` + "`sandbox`" + `, ` + "`local_llm`" + `, ` + "`transcribe`" + `, ` + "`discord`" + `, ` + "`notifications`" + `, or ` + "`channel_model`" + ` (` + "`host_access`" + `, ` + "`extra_vaults`" + `, and ` + "`auto_approve`" + ` are Settings/CLI-only) | ` + "`assistant_config_get`" + ` -> ` + "`assistant_config_update`" + ` | ` + "`host_*`" + ` (` + "`assistant.json`" + ` is hard-denied) or ` + "`fleet_spawn_agent`" + ` |
+| Change assistant settings, models (` + "`default_chat`" + `, ` + "`fast`" + `, ` + "`heartbeat`" + `, ` + "`frontier`" + `, ` + "`observer`" + `, ` + "`reflector`" + `, ` + "`decision`" + `), aliases, ` + "`routing`" + `, ` + "`zdr`" + `, quiet hours, ` + "`sandbox`" + `, ` + "`local_llm`" + `, ` + "`transcribe`" + `, ` + "`discord`" + `, ` + "`notifications`" + `, or ` + "`channel_model`" + ` (` + "`host_access`" + ` and ` + "`auto_approve`" + ` are Settings/CLI-only) | ` + "`assistant_config_get`" + ` -> ` + "`assistant_config_update`" + ` | ` + "`host_*`" + ` (` + "`assistant.json`" + ` is hard-denied) or ` + "`fleet_spawn_agent`" + ` |
 | Add, update, restart, test, remove, or OAuth-connect MCP servers (` + "`mcp_servers`" + `) | ` + "`mcp_list`" + `, ` + "`onepassword_list_items`" + `/` + "`onepassword_get_item_meta`" + `, ` + "`mcp_configure`" + `, ` + "`mcp_oauth_connect`" + `, ` + "`mcp_restart`" + `, ` + "`mcp_test`" + `, ` + "`mcp_remove`" + ` | ` + "`assistant_config_update`" + `, ` + "`host_*`" + `, or spawning an agent (unless a stdio MCP binary itself must be installed on the host) |
 | Read lighthouse logs or files inside a configured ` + "`host_access.paths`" + ` mount (e.g. ` + "`~/.fleet/*.log`" + `, ` + "`~/.config/...`" + `) | ` + "`host_list_dir`" + `, ` + "`host_read_file`" + ` | ` + "`fleet_spawn_agent`" + ` or ` + "`host_exec`" + ` with ` + "`cat`" + ` |
 | Small targeted edit to a file inside a configured ` + "`read_write`" + ` ` + "`host_access.paths`" + ` mount | ` + "`host_edit_file`" + ` / ` + "`host_write_file`" + ` | ` + "`fleet_spawn_agent`" + ` |

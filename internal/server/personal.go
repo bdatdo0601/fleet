@@ -28,53 +28,6 @@ func registerPersonalRoutes(
 	mux.HandleFunc("GET /v1/fleet/mcp/tools", route(false, handleFleetMCPTools(eng)))
 	mux.HandleFunc("POST /v1/fleet/mcp/call", route(false, handleFleetMCPCall(eng)))
 
-	mux.HandleFunc("GET /v1/personal/vault/search", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(eng, c); err != nil {
-			return err
-		}
-		q := r.URL.Query()
-		res, err := eng.PersonalVaultSearch(r.Context(), cmp.Or(q.Get("q"), q.Get("query")), q.Get("vault"), queryInt(r, "limit"))
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
-
-	mux.HandleFunc("GET /v1/personal/vault/read", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(eng, c); err != nil {
-			return err
-		}
-		q := r.URL.Query()
-		res, err := eng.PersonalVaultRead(q.Get("vault"), q.Get("path"))
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
-
-	mux.HandleFunc("POST /v1/personal/vault/capture", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		if err := requirePersonalCaller(eng, c); err != nil {
-			return err
-		}
-		var req struct {
-			Vault   string `json:"vault"`
-			Path    string `json:"path"`
-			Content string `json:"content"`
-			Append  bool   `json:"append"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		res, err := eng.PersonalVaultCapture(r.Context(), req.Vault, req.Path, req.Content, req.Append)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
-
 	registerPersonalLocationRoutes(mux, eng, route)
 }
 

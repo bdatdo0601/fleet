@@ -134,11 +134,6 @@ func (e *Engine) Doctor(ctx context.Context) DoctorReport {
 	checks = append(checks, e.checkDecisionsDoctor(ctx, rtCfg, rtErr))
 	checks = append(checks, e.checkVaultDoctor(view.EffectiveVaultPath))
 	checks = append(checks, e.checkObsidianSyncForDoctor("", view.EffectiveVaultPath))
-	for _, m := range cfg.ExtraVaults {
-		resolved := ResolveVaultRoot(m.Path, "")
-		checks = append(checks, checkExtraVaultDoctor(m, resolved))
-		checks = append(checks, e.checkObsidianSyncForDoctor(m.Name, resolved))
-	}
 	checks = append(checks, opCheck)
 	checks = append(checks, e.checkMCPDoctor(ctx, cfg))
 	checks = append(checks, e.checkNotificationsDoctor(ctx, cfg))
@@ -273,41 +268,12 @@ func (e *Engine) checkVaultDoctor(vaultPath string) DoctorCheck {
 	}
 }
 
-func checkExtraVaultDoctor(m VaultMount, resolved string) DoctorCheck {
-	name := "vault:" + m.Name
-	v, err := OpenVaultNoScaffold(resolved)
-	if err != nil {
-		return DoctorCheck{
-			Name:   name,
-			Status: "fail",
-			Detail: err.Error(),
-			Hint:   fmt.Sprintf("Create/sync %s (e.g. `ob sync-setup` inside it) or update extra_vaults", resolved),
-		}
-	}
-	policy := "approval-gated writes"
-	if m.ReadOnly {
-		policy = "read-only"
-	} else if len(m.AutoWriteDirs) > 0 {
-		policy = "auto-write: " + strings.Join(m.AutoWriteDirs, ", ")
-	}
-	gitState := "no git"
-	if _, gitErr := os.Stat(filepath.Join(v.Root, ".git")); gitErr == nil {
-		gitState = "git-backed"
-	}
-	return DoctorCheck{
-		Name:   name,
-		Status: "ok",
-		Detail: fmt.Sprintf("%s (%s, %s)", v.Root, policy, gitState),
-	}
-}
-
 func (e *Engine) checkObsidianSyncForDoctor(name, vaultPath string) DoctorCheck {
 	cleanName := strings.ToLower(strings.TrimSpace(name))
 	checkName := "obsidian_sync"
 	installCmd := "fleet assistant sync-install"
 	if cleanName != "" && cleanName != PrimaryVaultName {
 		checkName = "obsidian_sync:" + cleanName
-		installCmd = fmt.Sprintf("fleet assistant sync-install --name %s --vault %s", cleanName, vaultPath)
 	}
 	findOB := e.Probes.FindOB
 	if findOB == nil {

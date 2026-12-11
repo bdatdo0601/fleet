@@ -4,7 +4,7 @@ import { HttpResponse, http } from 'msw';
 import { afterEach, describe, expect, it } from 'vitest';
 import ModalHost from '../components/ModalHost.svelte';
 import ToastContainer from '../components/ToastContainer.svelte';
-import { getStringProp, parseJsonObject } from '../lib/decode';
+import { getStringProp, type JsonObject, parseJsonObject } from '../lib/decode';
 import type { InstalledPlugin, PluginDoctorEntry } from '../lib/plugins';
 import { appStore } from '../lib/stores/app.svelte';
 import {
@@ -657,5 +657,115 @@ describe('PluginsView', () => {
     await waitFor(() => {
       expect(restartCount).toBe(2);
     });
+  });
+
+  it('renders Config tab for plugins declaring manifest.config and saves config via PUT', async () => {
+    const configurablePlugin: InstalledPlugin = {
+      dir: '/var/lib/fleet/plugins/big-boi',
+      manifest: {
+        name: 'big-boi',
+        version: '2.0.0',
+        description: 'Second brain plugin',
+        config: {
+          schema: 'schemas/config.schema.json',
+          reload_url: 'http://127.0.0.1:7810/internal/config-reload',
+        },
+      },
+    };
+
+    setupPluginFixtures([configurablePlugin], [{ name: 'big-boi', healthy: true }]);
+
+    let savedBody: JsonObject | null = null;
+
+    testServer.use(
+      http.get('/v1/plugins/big-boi/config', () =>
+        HttpResponse.json({
+          plugin: 'big-boi',
+          schema: {
+            type: 'object',
+            properties: {
+              vault: {
+                type: 'object',
+                properties: {
+                  enabled: { type: 'boolean', description: 'Enable personal vault' },
+                  path: { type: 'string', description: 'Vault directory path' },
+                  autoWriteDirs: { type: 'array', items: { type: 'string' } },
+                },
+              },
+            },
+          },
+          config: {
+            vault: {
+              enabled: true,
+              path: '~/personal-vault',
+              autoWriteDirs: ['Inbox'],
+            },
+          },
+          reload_url: 'http://127.0.0.1:7810/internal/config-reload',
+        })
+      ),
+      http.put('/v1/plugins/big-boi/config', async ({ request }) => {
+        const text = await request.text();
+        savedBody = text ? parseJsonObject(text) : null;
+
+        return HttpResponse.json({
+          plugin: 'big-boi',
+          config: {
+            vault: {
+              enabled: true,
+              path: '~/obsidian-personal',
+              autoWriteDirs: ['Inbox'],
+            },
+          },
+          updated_at: '2026-12-11T12:00:00Z',
+          reloaded: true,
+        });
+      })
+    );
+
+    window.location.hash = '#plugins/big-boi';
+    await appStore.refresh();
+
+    let currentSub = 'big-boi';
+
+    const { rerender } = render(PluginsView, {
+      props: {
+        subRoute: currentSub,
+        ctx: {
+          navigate: (hash: string) => {
+            window.location.hash = hash;
+            currentSub = hash.replace(/^#plugins\/?/, '');
+            void rerender({ subRoute: currentSub });
+          },
+        },
+      },
+    });
+
+    render(ToastContainer);
+
+    await fireEvent.click(await screen.findByRole('tab', { name: 'Config' }));
+    const pathInput = await screen.findByLabelText('vault.path');
+
+    if (!(pathInput instanceof HTMLInputElement)) {
+      throw new Error('expected vault.path HTMLInputElement');
+    }
+
+    expect(pathInput.value).toBe('~/personal-vault');
+
+    await fireEvent.change(pathInput, { target: { value: '~/obsidian-personal' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Config' }));
+
+    await waitFor(() => {
+      expect(savedBody).toEqual({
+        config: {
+          vault: {
+            enabled: true,
+            path: '~/obsidian-personal',
+            autoWriteDirs: ['Inbox'],
+          },
+        },
+      });
+    });
+    await screen.findByText(/Saved & reloaded big-boi/i);
   });
 });

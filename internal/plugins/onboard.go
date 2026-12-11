@@ -682,6 +682,9 @@ func ResolveServiceEnv(ctx context.Context, stateDir string, inst InstalledPlugi
 	if err := resolveSecretsIntoEnv(ctx, stateDir, inst, runner, envMap); err != nil {
 		return nil, err
 	}
+	if inst.Manifest.Config != nil {
+		envMap["FLEET_PLUGIN_CONFIG_PATH"] = PluginConfigPath(stateDir, inst.Manifest.Name)
+	}
 
 	outEnv := make([]string, 0, len(envMap))
 	for k, v := range envMap {

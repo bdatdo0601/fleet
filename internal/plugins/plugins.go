@@ -173,6 +173,12 @@ type ConversationConfig struct {
 	ReadTool string `json:"read_tool,omitempty"`
 }
 
+// ConfigSpec declares a schema-validated JSON configuration document for a plugin.
+type ConfigSpec struct {
+	Schema    string `json:"schema"`
+	ReloadURL string `json:"reload_url,omitempty"`
+}
+
 // Manifest describes a Fleet plugin loaded from manifest.json.
 type Manifest struct {
 	Name         string              `json:"name"`
@@ -189,6 +195,7 @@ type Manifest struct {
 	Events       *EventsConfig       `json:"events,omitempty"`
 	Conversation *ConversationConfig `json:"conversation,omitempty"`
 	Storage      *StorageConfig      `json:"storage,omitempty"`
+	Config       *ConfigSpec         `json:"config,omitempty"`
 	Skills       []string            `json:"skills,omitempty"`
 }
 
@@ -293,6 +300,24 @@ func ValidateManifest(m Manifest) error {
 	}
 	if err := validateStorageConfig(m.Storage); err != nil {
 		return err
+	}
+	if err := validateConfigSpec(m.Config); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateConfigSpec(cfg *ConfigSpec) error {
+	if cfg == nil {
+		return nil
+	}
+	if err := validateSchemaRelPath(cfg.Schema, "config.schema"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.ReloadURL) != "" {
+		if err := validateLoopbackHTTPURL(cfg.ReloadURL, "config.reload_url"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -658,6 +683,12 @@ func normalizeManifest(m Manifest) Manifest {
 	}
 	m.Events = normalizeManifestEvents(m.Events)
 	m.Storage = normalizeStorageConfig(m.Storage)
+	if m.Config != nil {
+		cfg := *m.Config
+		cfg.Schema = filepath.ToSlash(filepath.Clean(strings.TrimSpace(cfg.Schema)))
+		cfg.ReloadURL = strings.TrimSpace(cfg.ReloadURL)
+		m.Config = &cfg
+	}
 	return m
 }
 
@@ -966,7 +997,7 @@ func stagePluginFromManifest(srcRoot string, m Manifest, dstDir string) (Manifes
 			return Manifest{}, err
 		}
 	}
-	if err := copyAndValidateSchemas(srcRoot, dstDir, m.Storage); err != nil {
+	if err := copyAndValidateSchemas(srcRoot, dstDir, m.Storage, m.Config); err != nil {
 		return Manifest{}, err
 	}
 

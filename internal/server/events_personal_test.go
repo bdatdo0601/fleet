@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -97,15 +95,7 @@ func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
 
 	cfg := assistant.DefaultConfig()
 	cfg.Enabled = true
-	cfg.VaultExposure = assistant.ExposurePersonalDevices
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
-		t.Fatal(err)
-	}
-	v, err := eng.Vault()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(v.Root, "Inbox", "todo.md"), []byte("# Home Todo\nBuy coffee"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -116,9 +106,6 @@ func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
 		path   string
 		body   string
 	}{
-		{http.MethodGet, "/v1/personal/vault/search?q=coffee", ""},
-		{http.MethodGet, "/v1/personal/vault/read?path=Inbox/todo.md", ""},
-		{http.MethodPost, "/v1/personal/vault/capture", `{"path":"Inbox/new.md","content":"hi"}`},
 		{http.MethodGet, "/v1/personal/location", ""},
 		{http.MethodPost, "/v1/personal/location", `{"lat":42.36,"lng":-71.05}`},
 		{http.MethodDelete, "/v1/personal/location", ""},
@@ -135,22 +122,13 @@ func TestPersonalProfileGatesAndEndpoints(t *testing.T) {
 		t.Fatalf("GET /v1/fleet/mcp/tools as work device expected 200 with tools, got %d (%s)", st, string(b))
 	}
 
-	// Personal device succeeds for personal-exposed vault search/read/capture and rejects writes outside auto_write_dirs.
+	// Personal device succeeds for personal MCP tools; removed /v1/personal/vault/* routes return 404.
 	f.IdentifyOverride = func(string) *registry.Device { return personalDev }
 	if st, _, b := doRawReq(t, srv.URL+"/v1/fleet/mcp/tools", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"tools"`) {
 		t.Fatalf("GET /v1/fleet/mcp/tools as personal failed: %d (%s)", st, string(b))
 	}
-	if st, _, b := doRawReq(t, srv.URL+"/v1/personal/vault/search?q=coffee", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), "Inbox/todo.md") {
-		t.Fatalf("GET /v1/personal/vault/search as personal failed: %d (%s)", st, string(b))
-	}
-	if st, _, b := doRawReq(t, srv.URL+"/v1/personal/vault/read?path=Inbox/todo.md", http.MethodGet, "", nil, ""); st != http.StatusOK || !strings.Contains(string(b), "Buy coffee") {
-		t.Fatalf("GET /v1/personal/vault/read as personal failed: %d (%s)", st, string(b))
-	}
-	if st, _, b := doRawReq(t, srv.URL+"/v1/personal/vault/capture", http.MethodPost, `{"path":"Inbox/cap.md","content":"captured item"}`, nil, ""); st != http.StatusOK || !strings.Contains(string(b), `"saved"`) {
-		t.Fatalf("POST /v1/personal/vault/capture failed: %d (%s)", st, string(b))
-	}
-	if st, _, _ := doRawReq(t, srv.URL+"/v1/personal/vault/capture", http.MethodPost, `{"path":"Outside/bad.md","content":"no"}`, nil, ""); st != http.StatusForbidden {
-		t.Fatalf("POST /v1/personal/vault/capture outside auto_write_dirs expected 403, got %d", st)
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/personal/vault/search?q=coffee", http.MethodGet, "", nil, ""); st != http.StatusNotFound {
+		t.Fatalf("GET /v1/personal/vault/search expected 404 after removal, got %d", st)
 	}
 
 	// Personal device can read/set/clear coarse location via /v1/personal/location and /v1/assistant/location.

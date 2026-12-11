@@ -34,7 +34,6 @@ var allowedConfigPatchKeys = map[string]bool{
 	"enabled":                    true,
 	"zdr":                        true,
 	"data_collection":            true,
-	"vault_exposure":             true,
 	"auto_write_dirs":            true,
 	"git_auto_commit":            true,
 	"heartbeat_interval_minutes": true,
@@ -123,7 +122,7 @@ func validateTopLevelPatchKeys(patch map[string]any) error {
 		switch k {
 		case "api_key":
 			return newErr("plaintext api_key cannot be set via assistant_config_update; store the key in 1Password and use api_key_op_ref", http.StatusForbidden)
-		case "auto_approve", "base_url", "api_key_op_ref", "vault_path", "extra_vaults", "host_access":
+		case "auto_approve", "base_url", "api_key_op_ref", "vault_path", "host_access":
 			return newErr(fmt.Sprintf("%s cannot be modified via assistant_config_update; change it in Assistant Settings or CLI", k), http.StatusForbidden)
 		case "mcp_servers":
 			return newErr("mcp_servers must be managed via mcp_configure and mcp_remove", http.StatusBadRequest)
@@ -410,12 +409,6 @@ func (e *Engine) validatePatchedConfig(next Config, rawPatch map[string]any) err
 		}
 	}
 	if err := ValidateDiscordConfig(next.Discord); err != nil {
-		return err
-	}
-	if err := validateExtraVaults(next.ExtraVaults); err != nil {
-		return err
-	}
-	if err := ValidateExposure(next.VaultExposure, "vault_exposure"); err != nil {
 		return err
 	}
 	for _, dir := range next.AutoWriteDirs {

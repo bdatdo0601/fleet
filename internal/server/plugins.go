@@ -182,6 +182,8 @@ func registerPluginRoutes(
 	mux.HandleFunc("GET /v1/plugins", route(false, mgr.handleList))
 	mux.HandleFunc("GET /v1/plugins/doctor", route(false, mgr.handleDoctor))
 	mux.HandleFunc("GET /v1/plugins/{name}", route(false, mgr.handleGet))
+	mux.HandleFunc("GET /v1/plugins/{name}/config", route(true, mgr.handleGetConfig))
+	mux.HandleFunc("PUT /v1/plugins/{name}/config", route(true, mgr.handlePutConfig))
 	mux.HandleFunc("POST /v1/plugins/install", route(true, mgr.handleInstall))
 	mux.HandleFunc("POST /v1/plugins/setup", route(true, mgr.handleSetup))
 	mux.HandleFunc("POST /v1/plugins/update", route(true, mgr.handleUpdate))

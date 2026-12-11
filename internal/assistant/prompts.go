@@ -719,21 +719,9 @@ func formatAttachedFilesHint(widgets []WidgetPayload) string {
 func (e *Engine) buildVaultsPromptSection() string {
 	cfg := e.Config()
 	var b strings.Builder
-	b.WriteString("\n## Mounted Obsidian Vaults\n")
+	b.WriteString("\n## Assistant Obsidian Vault\n")
 	fmt.Fprintf(&b, "- %s (primary): _agent/, _skills/, Observational Memory; auto-write: [%s]; approval required elsewhere\n", PrimaryVaultName, strings.Join(cfg.AutoWriteDirs, ", "))
-	for _, m := range cfg.ExtraVaults {
-		var policy string
-		switch {
-		case m.ReadOnly:
-			policy = "read-only"
-		case len(m.AutoWriteDirs) > 0:
-			policy = fmt.Sprintf("auto-write: [%s]; approval required elsewhere", strings.Join(m.AutoWriteDirs, ", "))
-		default:
-			policy = "read anywhere; all writes require human approval"
-		}
-		fmt.Fprintf(&b, "- %s (%s): %s\n", m.Name, m.Path, policy)
-	}
-	b.WriteString("Use `vault_search` (`vault`: \"all\"|\"agent\"|<name>), `vault_read`, `vault_write`, `vault_append`, and `vault_delete`.\n")
+	b.WriteString("Use `vault_search`, `vault_read`, `vault_write`, `vault_append`, and `vault_delete`. Personal Obsidian vaults are managed by plugins (e.g. `big-boi` via `mcp__big-boi__bigboi_vault_*`).\n")
 	return b.String()
 }
 

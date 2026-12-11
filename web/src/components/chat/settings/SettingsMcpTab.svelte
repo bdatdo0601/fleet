@@ -24,10 +24,8 @@
     mcpStatusByName: Map<string, MCPServerStatus>;
     mcpLoadError: string;
     mcpDetailsOpen: boolean;
-    extraVaultsDetailsOpen: boolean;
     credsDetailsOpen: boolean;
     mcpTextareaEl: HTMLTextAreaElement | null;
-    extraVaultsTextareaEl: HTMLTextAreaElement | null;
     credsTextareaEl: HTMLTextAreaElement | null;
     onReloadMCPStatus: () => Promise<void>;
     onSubmit?: () => void;
@@ -41,10 +39,8 @@
     mcpStatusByName,
     mcpLoadError,
     mcpDetailsOpen = $bindable(),
-    extraVaultsDetailsOpen = $bindable(),
     credsDetailsOpen = $bindable(),
     mcpTextareaEl = $bindable(),
-    extraVaultsTextareaEl = $bindable(),
     credsTextareaEl = $bindable(),
     onReloadMCPStatus,
     onSubmit,
@@ -194,35 +190,6 @@
       </div>
     </details>
   </section>
-
-  <details
-    class="mt-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 [&_summary]:cursor-pointer [&_summary]:font-semibold [&_summary]:text-[13px] [&_summary]:text-text"
-    bind:open={extraVaultsDetailsOpen}
-  >
-    <summary>Mounted Extra Vaults ({(cfg.extra_vaults || []).length})</summary>
-    <div class="mt-2">
-      <Field
-        label="Extra Vaults (JSON)"
-        hint="Extra vaults are never scaffolded; writes/deletes outside auto_write_dirs require approval."
-      >
-        {#snippet children(id)}
-          <textarea
-            bind:this={extraVaultsTextareaEl}
-            {id}
-            rows="4"
-            class="font-mono text-xs"
-            placeholder={`[{"name":"personal","path":"~/personal-vault","exposure":"assistant_only","read_only":false,"auto_write_dirs":["Inbox"]}]`}
-            bind:value={form.extraVaultsJson}
-            onkeydown={(ev) => {
-              if (onSubmit) {
-                handleTextareaSubmitKeydown(ev, onSubmit);
-              }
-            }}
-          ></textarea>
-        {/snippet}
-      </Field>
-    </div>
-  </details>
 
   <details
     class="mt-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 [&_summary]:cursor-pointer [&_summary]:font-semibold [&_summary]:text-[13px] [&_summary]:text-text"

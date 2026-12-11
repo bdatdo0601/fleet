@@ -36,8 +36,8 @@ Subcommands:
   setup           configure OpenRouter, vault path, and models (--check runs doctor)
   doctor          verify OpenRouter, Decisions, Vault, obsidian-headless, 1Password, and MCP on lighthouse
   op-setup        send a 1Password Service Account token to the lighthouse (~/.fleet/op-service-account.token)
-  sync-install    (lighthouse) install & start obsidian-headless LaunchAgent (--name for extra vaults)
-  sync-uninstall  (lighthouse) stop & remove obsidian-headless LaunchAgent (--name for extra vaults)
+  sync-install    (lighthouse) install & start primary obsidian-headless LaunchAgent
+  sync-uninstall  (lighthouse) stop & remove obsidian-headless LaunchAgent ([deprecated] --name for legacy mounts)
   status          show assistant status, models, and pending counts
   ask             send a prompt to an assistant channel
   approvals       list pending or recent tool approvals
@@ -732,7 +732,6 @@ func resolveOBBinary(explicit string) (string, error) {
 
 func cmdAssistantSyncInstall(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("assistant sync-install", flag.ContinueOnError)
-	mountName := fs.String("name", "", "mounted vault name (omit for primary agent vault; e.g. personal)")
 	vaultPath := fs.String("vault", "", "local vault directory (defaults to configured vault path)")
 	obBinFlag := fs.String("ob-bin", "", "path to `ob` binary")
 	pos, err := parseFlagsInterspersed(fs, args)
@@ -741,10 +740,6 @@ func cmdAssistantSyncInstall(args []string, cio *IO) error {
 	}
 	if len(pos) > 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
-	}
-	cleanName := strings.ToLower(strings.TrimSpace(*mountName))
-	if cleanName != "" && cleanName != assistant.PrimaryVaultName && !assistant.IsValidVaultName(cleanName) {
-		return fmt.Errorf("invalid vault name %q (must match [a-z0-9][a-z0-9_-]*)", *mountName)
 	}
 	obBin, err := resolveOBBinary(*obBinFlag)
 	if err != nil {
@@ -762,30 +757,14 @@ func cmdAssistantSyncInstall(args []string, cio *IO) error {
 		if err := client.Call(api, http.MethodGet, "/v1/assistant/config", nil, 15*time.Second, nil, &cfgRes); err != nil {
 			return err
 		}
-		if cleanName == "" || cleanName == assistant.PrimaryVaultName {
-			vaultDir = cfgRes.Config.EffectiveVaultPath
-		} else {
-			for _, m := range cfgRes.Config.ExtraVaults {
-				if m.Name == cleanName {
-					vaultDir = m.Path
-					break
-				}
-			}
-			if vaultDir == "" {
-				return fmt.Errorf("extra vault %q is not configured yet (pass --vault or add it in extra_vaults)", cleanName)
-			}
-		}
+		vaultDir = cfgRes.Config.EffectiveVaultPath
 	}
 	vaultDir = assistant.ResolveVaultRoot(vaultDir, filepath.Join(paths.StateDir(), "assistant-vault"))
 	if _, err := os.Stat(filepath.Join(vaultDir, ".obsidian")); err != nil {
 		return fmt.Errorf("vault %s is not linked to Obsidian Sync yet (missing .obsidian; run `cd %s && ob login && ob sync-setup --vault \"<Name>\"`)", vaultDir, vaultDir)
 	}
-	label := paths.ObsidianSyncLabelFor(cleanName)
-	logName := "obsidian-sync.log"
-	if cleanName != "" && cleanName != assistant.PrimaryVaultName {
-		logName = fmt.Sprintf("obsidian-sync-%s.log", cleanName)
-	}
-	logPath := filepath.Join(paths.StateDir(), logName)
+	label := paths.ObsidianSyncLabel
+	logPath := filepath.Join(paths.StateDir(), "obsidian-sync.log")
 	if err := system.InstallUserAgent(system.AgentOpts{
 		Label:     label,
 		Args:      []string{obBin, "sync", "--continuous"},
@@ -801,7 +780,7 @@ func cmdAssistantSyncInstall(args []string, cio *IO) error {
 
 func cmdAssistantSyncUninstall(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("assistant sync-uninstall", flag.ContinueOnError)
-	mountName := fs.String("name", "", "mounted vault name (omit for primary agent vault)")
+	mountName := fs.String("name", "", "[deprecated] legacy extra vault name (omit for primary agent vault)")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -810,7 +789,7 @@ func cmdAssistantSyncUninstall(args []string, cio *IO) error {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
 	}
 	cleanName := strings.ToLower(strings.TrimSpace(*mountName))
-	if cleanName != "" && cleanName != assistant.PrimaryVaultName && !assistant.IsValidVaultName(cleanName) {
+	if cleanName != "" && cleanName != assistant.PrimaryVaultName && !paths.NamePattern.MatchString(cleanName) {
 		return fmt.Errorf("invalid vault name %q (must match [a-z0-9][a-z0-9_-]*)", *mountName)
 	}
 	label := paths.ObsidianSyncLabelFor(cleanName)
@@ -847,15 +826,6 @@ func cmdAssistantStatus(args []string, cio *IO) error {
 	}
 	cio.printf("enabled:           %v (configured=%v, zdr=%v, auto_approve=%v, discord_auto_approve=%v)\n", res.Config.Enabled, res.Config.Configured, res.Config.ZDR, res.Config.AutoApprove, res.Config.Discord.AutoApprove)
 	cio.printf("vault:             %s\n", res.Config.EffectiveVaultPath)
-	for _, m := range res.Config.ExtraVaults {
-		mode := "approval-writes"
-		if m.ReadOnly {
-			mode = "read-only"
-		} else if len(m.AutoWriteDirs) > 0 {
-			mode = "auto-write:" + strings.Join(m.AutoWriteDirs, ",")
-		}
-		cio.printf("extra vault %-5s  %s (%s)\n", m.Name+":", m.Path, mode)
-	}
 	cio.printf("default model:     %s (fast=%s, heartbeat=%s)\n", res.Config.Models.DefaultChat, res.Config.Models.Fast, res.Config.Models.Heartbeat)
 	cio.printf("routing/memory:    %s (frontier=%s, decision=%s, observer=%s, grant=%d turns / $%.2f)\n", res.Config.Routing.Mode, res.Config.Models.Frontier, res.Config.Models.Decision, res.Config.Models.Observer, res.Config.Routing.GrantMaxTurns, res.Config.Routing.GrantMaxCostUSD)
 	cio.printf("sandbox:           enabled=%v untrusted_allow_network=%v max_timeout=%ds max_file=%dMB\n", res.Config.Sandbox.Enabled, res.Config.Sandbox.UntrustedAllowNetwork, res.Config.Sandbox.MaxTimeoutSec, res.Config.Sandbox.MaxFileMB)

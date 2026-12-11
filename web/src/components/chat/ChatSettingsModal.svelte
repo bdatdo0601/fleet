@@ -87,13 +87,11 @@
   let saving = $state(false);
 
   let mcpDetailsOpen = $state(false);
-  let extraVaultsDetailsOpen = $state(false);
   let credsDetailsOpen = $state(false);
   let discChannelsDetailsOpen = $state(false);
   let notifChannelRefsDetailsOpen = $state(false);
 
   let mcpTextareaEl = $state<HTMLTextAreaElement | null>(null);
-  let extraVaultsTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let haPathsTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let credsTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let notifRefsTextareaEl = $state<HTMLTextAreaElement | null>(null);
@@ -112,7 +110,6 @@
     form = createSettingsFormState(cfg);
     timers = Array.isArray(loadedTimers) ? loadedTimers : [];
     mcpDetailsOpen = (cfg.mcp_servers || []).length === 0;
-    extraVaultsDetailsOpen = (cfg.extra_vaults || []).length > 0;
   }
 
   async function loadMCPStatus() {
@@ -188,8 +185,6 @@
     switch (key) {
       case "mcpServersJson":
         return mcpTextareaEl;
-      case "extraVaultsJson":
-        return extraVaultsTextareaEl;
       case "haPathsJson":
         return haPathsTextareaEl;
       case "credentialsJson":
@@ -204,8 +199,6 @@
   function expandDetailsSection(detailsKey: string | undefined) {
     if (detailsKey === "mcp") {
       mcpDetailsOpen = true;
-    } else if (detailsKey === "extraVaults") {
-      extraVaultsDetailsOpen = true;
     } else if (detailsKey === "creds") {
       credsDetailsOpen = true;
     } else if (detailsKey === "notifRefs") {
@@ -296,10 +289,8 @@
           {mcpStatusByName}
           {mcpLoadError}
           bind:mcpDetailsOpen
-          bind:extraVaultsDetailsOpen
           bind:credsDetailsOpen
           bind:mcpTextareaEl
-          bind:extraVaultsTextareaEl
           bind:credsTextareaEl
           onReloadMCPStatus={loadMCPStatus}
           onSubmit={() => void handleSave()}

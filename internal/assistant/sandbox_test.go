@@ -139,14 +139,6 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 	cfg.Enabled = true
 	cfg.APIKey = "sk-test"
 	cfg.Sandbox.Enabled = true
-	extraDir := filepath.Join(tmp, "extra-vault")
-	if err := os.MkdirAll(filepath.Join(extraDir, "Notes"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(extraDir, "Notes", "data.csv"), []byte("a,b\n1,2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg.ExtraVaults = []VaultMount{{Name: "personal", Path: extraDir, AutoWriteDirs: []string{"Inbox"}}}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -230,10 +222,16 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 		t.Fatalf("expected path traversal to fail")
 	}
 
-	// Vault bridge: import personal:Notes/data.csv -> /work/in/data.csv; export to protected path requires HITL.
+	// Vault bridge: import agent:Notes/data.csv -> /work/in/data.csv and export /work/out/summary.md -> agent:Projects/Summary.md.
+	if err := os.MkdirAll(filepath.Join(vaultDir, "Notes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "Notes", "data.csv"), []byte("a,b\n1,2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID: "tc4", Type: "function",
-		Function: ToolCallFunction{Name: "sandbox_vault_bridge", Arguments: `{"action":"import","vault":"personal","vault_path":"Notes/data.csv"}`},
+		Function: ToolCallFunction{Name: "sandbox_vault_bridge", Arguments: `{"action":"import","vault":"agent","vault_path":"Notes/data.csv"}`},
 	}, tctx); err != nil {
 		t.Fatalf("vault import failed: %v", err)
 	}
@@ -242,9 +240,15 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 	}
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID: "tc5", Type: "function",
-		Function: ToolCallFunction{Name: "sandbox_vault_bridge", Arguments: `{"action":"export","vault":"personal","vault_path":"Projects/Summary.md","sandbox_path":"out/summary.md"}`},
+		Function: ToolCallFunction{Name: "sandbox_vault_bridge", Arguments: `{"action":"export","vault":"agent","vault_path":"Projects/Summary.md","sandbox_path":"out/summary.md"}`},
 	}, tctx); err == nil || !strings.Contains(err.Error(), "approval required") {
 		t.Fatalf("expected HITL approval for protected vault export, got %v", err)
+	}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID: "tc6", Type: "function",
+		Function: ToolCallFunction{Name: "sandbox_vault_bridge", Arguments: `{"action":"import","vault":"personal","vault_path":"Notes/data.csv"}`},
+	}, tctx); err == nil || !strings.Contains(err.Error(), `unknown vault "personal"`) {
+		t.Fatalf("expected unknown vault error for personal, got %v", err)
 	}
 
 	// In trusted direct chat, internet=true with explicit allowed_hosts injects egress proxy env vars without pausing.
