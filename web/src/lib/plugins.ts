@@ -11,6 +11,7 @@ import {
   parseJsonValue,
   readJsonObject,
 } from './decode';
+import { decodePullSources, decodePushSources } from './pluginIntegrations';
 import type {
   InstalledPlugin,
   PluginAWSConfig,
@@ -251,6 +252,8 @@ function decodeEventsConfig(events: JsonObject | null) {
     emits_prefix: getStringProp(events, 'emits_prefix') || undefined,
     subscribes: decodeStringArray(events, 'subscribes'),
     webhook: getStringProp(events, 'webhook') || undefined,
+    push_sources: decodePushSources(getArrayProp(events, 'push_sources')),
+    pull_sources: decodePullSources(getArrayProp(events, 'pull_sources')),
     stream_sources: decodeStreamSources(getArrayProp(events, 'stream_sources')),
   } satisfies PluginEventsConfig;
 }
@@ -488,7 +491,13 @@ function hasPluginEvents(events?: PluginEventsConfig) {
     return false;
   }
 
-  return Boolean(events.emits_prefix || events.subscribes?.length || events.stream_sources?.length);
+  return Boolean(
+    events.emits_prefix ||
+      events.subscribes?.length ||
+      events.push_sources?.length ||
+      events.pull_sources?.length ||
+      events.stream_sources?.length
+  );
 }
 
 export function buildPluginCapabilityBadges(plugin: InstalledPlugin) {
