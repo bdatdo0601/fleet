@@ -1232,7 +1232,7 @@ func TestOpenRouterRetryIdleTimeoutAndPrematureEOF(t *testing.T) {
 		t.Fatalf("expected per-chunk SSE idle timeout error, got %v", err)
 	}
 
-	if _, _, err := readChatSSEWithMeta(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"), nil); err == nil {
+	if _, _, err := readChatSSEWithIdleTimeout(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"), 0, nil); err == nil {
 		t.Fatal("expected premature-EOF error before [DONE] with empty finish_reason")
 	}
 }

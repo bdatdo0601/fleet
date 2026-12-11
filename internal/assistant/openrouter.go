@@ -640,10 +640,6 @@ func (r *idleTimeoutReadCloser) StopTimer() {
 	r.mu.Unlock()
 }
 
-func readChatSSEWithMeta(r io.Reader, onDelta func(string), onReasoning ...func(string)) (ChatTurnResult, sseStreamMeta, error) {
-	return readChatSSEWithIdleTimeout(r, 0, onDelta, onReasoning...)
-}
-
 type sseParseState struct {
 	content      strings.Builder
 	reasoning    strings.Builder

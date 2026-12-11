@@ -17,7 +17,7 @@ import (
 func TestCLIAssistantUserOnboardingLifecycleAndOpen(t *testing.T) {
 	tmp := t.TempDir()
 	stateDir := filepath.Join(tmp, "owner-state")
-	runDir := filepath.Join(tmp, "run")
+	runDir := filepath.Join(tmp, "run-fleet-assistant")
 	vaultDir := filepath.Join(tmp, "ObsidianVault")
 	for _, d := range []string{stateDir, runDir, vaultDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -190,7 +190,7 @@ func TestCLIAssistantUserOnboardingLifecycleAndOpen(t *testing.T) {
 func TestCLIAssistantUserFailsClosedOnCorruptPolicy(t *testing.T) {
 	tmp := t.TempDir()
 	stateDir := filepath.Join(tmp, "owner-state")
-	runDir := filepath.Join(tmp, "run")
+	runDir := filepath.Join(tmp, "run-fleet-assistant")
 	grantDir := filepath.Join(tmp, "Docs")
 	for _, d := range []string{stateDir, runDir, grantDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {

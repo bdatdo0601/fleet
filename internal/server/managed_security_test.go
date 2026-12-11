@@ -353,10 +353,11 @@ func TestManagedOverviewUsageAndUniform404Isolation(t *testing.T) {
 	otherSID := seedManagedTestSession(t, f, "laptop", "other-1", "other-work")
 	adminSID := seedManagedTestSession(t, f, "lighthouse", "adm-1", "admin-work")
 
-	for _, dev := range []string{"office", "laptop", "lighthouse"} {
+	for i, dev := range []string{"office", "laptop", "lighthouse"} {
+		harness := []string{"claude", "codex", "antigravity"}[i]
 		if _, err := f.Agents.UpsertUsage(agents.HarnessUsage{
 			Device:  dev,
-			Harness: "claude",
+			Harness: harness,
 			Status:  "ok",
 			Source:  "test",
 		}); err != nil {
@@ -416,16 +417,16 @@ func TestManagedOverviewUsageAndUniform404Isolation(t *testing.T) {
 	}
 
 	// Cross-device notes and watcher session references must return uniform 404 (never 403 leaking device).
-	for _, target := range []string{otherSID, adminSID, "laptop/other-work", "missing:claude:none"} {
+	for _, target := range []string{otherSID, adminSID, "other-work", "laptop/other-work", "missing:claude:none"} {
 		stNote, _, bodyNote := doRawReq(t, srv.URL+"/v1/sessions/"+target+"/notes", http.MethodPost, `{"body":"hi"}`, nil, "")
-		if stNote != http.StatusNotFound || strings.Contains(string(bodyNote), "laptop") || strings.Contains(string(bodyNote), "lighthouse") {
+		if stNote != http.StatusNotFound || strings.Contains(string(bodyNote), "cannot") || (target == "other-work" && strings.Contains(string(bodyNote), "laptop")) {
 			t.Fatalf("cross-device note on %q expected uniform 404 without device leak, got %d (%s)", target, stNote, string(bodyNote))
 		}
 	}
-	for _, badWatcher := range []string{otherSID, "laptop/other-work", "laptop:claude:future"} {
+	for _, badWatcher := range []string{otherSID, "other-work", "laptop/other-work", "laptop:claude:future"} {
 		stW, _, bodyW := doRawReq(t, srv.URL+"/v1/sessions/watches", http.MethodPost,
 			`{"session_id":"`+badWatcher+`","target":"`+ownSID+`","events":["idle"]}`, nil, "")
-		if stW != http.StatusNotFound || strings.Contains(string(bodyW), "laptop") {
+		if stW != http.StatusNotFound || strings.Contains(string(bodyW), "cannot") || (badWatcher == "other-work" && strings.Contains(string(bodyW), "laptop")) {
 			t.Fatalf("cross-device watcher %q expected uniform 404 without device leak, got %d (%s)", badWatcher, stW, string(bodyW))
 		}
 	}

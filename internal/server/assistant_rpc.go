@@ -429,7 +429,7 @@ func bindHostExecRequest(req *assistant.HostExecRequest, pol assistant.OwnerPoli
 		return &core.FleetError{Msg: "host_exec work_dir is denied by owner policy", Status: http.StatusForbidden}
 	}
 	_, hasExplicitWP := rawMap["writable_paths"]
-	wp, err := validateSignedWritablePaths(req.WritablePaths, signed.WritablePaths, hasExplicitWP, signedWritable, pol.PathGrants, denied)
+	wp, err := validateSignedWritablePaths(req.WritablePaths, signed.WritablePaths, hasExplicitWP, signedWritable || (hasExplicitWP && len(signed.WritablePaths) > 0), pol.PathGrants, denied)
 	if err != nil {
 		return err
 	}
