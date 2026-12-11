@@ -14,10 +14,12 @@ import (
 
 // PluginSkillBundle holds a read-only skill bundle loaded from an installed plugin.
 type PluginSkillBundle struct {
-	Slug       string            `json:"slug"`
-	PluginName string            `json:"plugin_name"`
-	Content    string            `json:"content"`
-	Files      map[string]string `json:"files,omitempty"`
+	Slug            string            `json:"slug"`
+	PluginName      string            `json:"plugin_name"`
+	Exposure        string            `json:"exposure,omitempty"`
+	RequirePersonal *bool             `json:"require_personal,omitempty"`
+	Content         string            `json:"content"`
+	Files           map[string]string `json:"files,omitempty"`
 }
 
 // PluginSnapshot captures installed plugin manifests (redacted of secrets/AWS metadata) and skill bundles.
@@ -78,6 +80,7 @@ func BuildLocalPluginSnapshot(stateDir string) (PluginSnapshot, error) {
 			snap.Skills = append(snap.Skills, PluginSkillBundle{
 				Slug:       slug,
 				PluginName: p.Manifest.Name,
+				Exposure:   defaultPluginSkillScope(p.Manifest),
 				Content:    content,
 				Files:      files,
 			})
@@ -127,6 +130,7 @@ func MergePluginManifestInboxSources(in EventInboxConfig, manifests []plugins.Ma
 				WebhookSecretOPRef: ps.WebhookSecretOPRef,
 				AllowUnsigned:      ps.AllowUnsigned,
 				ForwardURL:         ps.ForwardURL,
+				ForwardOnly:        ps.ForwardOnly,
 				DefaultChannel:     ps.DefaultChannel,
 			}
 		}
@@ -156,6 +160,34 @@ func MergePluginManifestInboxSources(in EventInboxConfig, manifests []plugins.Ma
 	return normalizeEventInboxConfig(out)
 }
 
+func defaultPluginSkillScope(mf plugins.Manifest) string {
+	servers := mf.AllMCPServers()
+	if len(servers) == 0 {
+		return ""
+	}
+	allAssistantOnly := true
+	for _, srv := range servers {
+		exp := assistantExposureOrDefault(srv.Exposure)
+		if exp == ExposureAllDevices {
+			return ""
+		}
+		if exp == ExposureTagged && srv.RequirePersonal != nil && !*srv.RequirePersonal {
+			return ""
+		}
+		if exp != ExposureAssistantOnly {
+			allAssistantOnly = false
+		}
+	}
+	if allAssistantOnly {
+		return ExposureAssistantOnly
+	}
+	return ExposurePersonalDevices
+}
+
+func assistantExposureOrDefault(raw string) string {
+	return NormalizeExposure(cmp.Or(raw, ExposurePersonalDevices))
+}
+
 // MergePluginManifestMCPServers appends enabled MCPServerConfig entries from manifests
 // without overwriting any explicitly configured MCP server of the same name.
 func MergePluginManifestMCPServers(servers []MCPServerConfig, manifests []plugins.Manifest) []MCPServerConfig {
@@ -170,22 +202,26 @@ func MergePluginManifestMCPServers(servers []MCPServerConfig, manifests []plugin
 		}
 	}
 	for _, mf := range manifests {
-		if mf.MCP == nil || strings.TrimSpace(mf.MCP.URL) == "" {
-			continue
+		for _, srv := range mf.AllMCPServers() {
+			name := strings.ToLower(strings.TrimSpace(srv.Name))
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, NormalizeMCPServerConfig(MCPServerConfig{
+				Name:                 name,
+				Transport:            srv.Transport,
+				URL:                  srv.URL,
+				Enabled:              true,
+				Exposure:             cmp.Or(srv.Exposure, ExposurePersonalDevices),
+				FleetTags:            srv.Tags,
+				RequirePersonal:      cloneBoolPtr(srv.RequirePersonal, nil),
+				FleetRepos:           srv.Repos,
+				LoadMode:             srv.LoadMode,
+				ApprovalPolicy:       srv.ApprovalPolicy,
+				RequireApprovalTools: srv.RequireApprovalTools,
+			}))
 		}
-		name := strings.ToLower(strings.TrimSpace(mf.Name))
-		if name == "" || seen[name] {
-			continue
-		}
-		seen[name] = true
-		out = append(out, NormalizeMCPServerConfig(MCPServerConfig{
-			Name:      name,
-			Transport: mf.MCP.Transport,
-			URL:       mf.MCP.URL,
-			Enabled:   true,
-			Exposure:  cmp.Or(mf.MCP.Exposure, ExposurePersonalDevices),
-			FleetTags: mf.MCP.Tags,
-		}))
 	}
 	return out
 }

@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/assistant"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/ws"
 )
@@ -155,5 +158,114 @@ func TestSetTagsAndNodeWSGatewayHandshakeAndDeltas(t *testing.T) {
 	})
 	if frUpdate.SkillsDelta == nil {
 		t.Fatal("expected updated skills_delta frame")
+	}
+}
+
+func TestInternalNodeBundleSuppressesGatedMCPSkillsAndRespectsPersonalProfile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	eng, err := assistant.Open(filepath.Join(dir, "assistant.db"), filepath.Join(dir, "assistant.json"), filepath.Join(dir, "vault"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	eng.SetPluginLoader(func(_ context.Context) (assistant.PluginSnapshot, error) {
+		return assistant.PluginSnapshot{
+			Plugins: []plugins.Manifest{
+				{
+					Name:    "big-boi",
+					Version: "2.1.0",
+					MCP: &plugins.MCPConfig{
+						URL:      "http://127.0.0.1:19991/mcp",
+						Exposure: "personal_devices",
+					},
+				},
+				{
+					Name:    "slacker",
+					Version: "1.0.0",
+					MCP: &plugins.MCPConfig{
+						URL:      "http://127.0.0.1:19992/mcp",
+						Exposure: "all_devices",
+					},
+				},
+			},
+			Skills: []assistant.PluginSkillBundle{
+				{
+					Slug:       "big-boi-gsuite",
+					PluginName: "big-boi",
+					Exposure:   assistant.ExposurePersonalDevices,
+					Content:    "---\nname: big-boi-gsuite\ndescription: Personal Google Workspace\nsync_to_fleet: true\nmcp_servers: [big-boi]\n---\nGsuite\n",
+				},
+				{
+					Slug:       "fleet-slack",
+					PluginName: "slacker",
+					Content:    "---\nname: fleet-slack\ndescription: Slack tools\nsync_to_fleet: true\nmcp_servers: [slacker]\n---\nSlack\n",
+				},
+			},
+		}, nil
+	})
+	if err := eng.ReloadPlugins(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	v, err := eng.Vault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Vault skill whose required MCP is gated to personal_devices (even without explicit exposure on skill)
+	if _, err := v.SaveSkill("gated-personal-mcp", "---\nname: gated-personal-mcp\ndescription: Needs big-boi MCP\nsync_to_fleet: true\nmcp_servers: [big-boi]\n---\nBody\n"); err != nil {
+		t.Fatal(err)
+	}
+	// Vault skill whose required MCP is unknown/unconfigured still reports missing_mcps
+	if _, err := v.SaveSkill("unknown-mcp-skill", "---\nname: unknown-mcp-skill\ndescription: Needs unconfigured MCP\nsync_to_fleet: true\nmcp_servers: [unconfigured-srv]\n---\nBody\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := internalNodeBundleHandler(eng)
+
+	// Work node (personal=false): suppresses big-boi-gsuite and gated-personal-mcp; keeps fleet-slack and unknown-mcp-skill (with missing_mcps).
+	workRec := httptest.NewRecorder()
+	workReq := httptest.NewRequest(http.MethodGet, "/internal/v1/node/bundle?personal=false&tags=work", nil)
+	if err := handler(workRec, workReq, nil); err != nil {
+		t.Fatalf("work bundle handler failed: %v", err)
+	}
+	var workBundle nodeBundlePayload
+	if err := json.Unmarshal(workRec.Body.Bytes(), &workBundle); err != nil {
+		t.Fatal(err)
+	}
+	workSkills := make(map[string]agents.SkillBundle, len(workBundle.Skills))
+	for _, sk := range workBundle.Skills {
+		workSkills[sk.Name] = sk
+	}
+	if _, ok := workSkills["big-boi-gsuite"]; ok {
+		t.Fatal("work node must not receive personal big-boi-gsuite skill")
+	}
+	if _, ok := workSkills["gated-personal-mcp"]; ok {
+		t.Fatal("work node must not receive skill whose only required MCP is gated off")
+	}
+	if _, ok := workSkills["fleet-slack"]; !ok {
+		t.Fatal("work node should receive all_devices fleet-slack skill")
+	}
+	if unk, ok := workSkills["unknown-mcp-skill"]; !ok || len(unk.MissingMCPs) != 1 || unk.MissingMCPs[0] != "unconfigured-srv" {
+		t.Fatalf("expected unknown-mcp-skill with MissingMCPs=[unconfigured-srv], got %+v ok=%v", unk, ok)
+	}
+
+	// Personal node (personal=true): receives big-boi-gsuite and gated-personal-mcp.
+	persRec := httptest.NewRecorder()
+	persReq := httptest.NewRequest(http.MethodGet, "/internal/v1/node/bundle?personal=true&tags=personal", nil)
+	if err := handler(persRec, persReq, nil); err != nil {
+		t.Fatalf("personal bundle handler failed: %v", err)
+	}
+	var persBundle nodeBundlePayload
+	if err := json.Unmarshal(persRec.Body.Bytes(), &persBundle); err != nil {
+		t.Fatal(err)
+	}
+	persSkills := make(map[string]bool, len(persBundle.Skills))
+	for _, sk := range persBundle.Skills {
+		persSkills[sk.Name] = true
+	}
+	if !persSkills["big-boi-gsuite"] || !persSkills["gated-personal-mcp"] || !persSkills["fleet-slack"] {
+		t.Fatalf("expected personal node to receive big-boi-gsuite, gated-personal-mcp, and fleet-slack, got %+v", persSkills)
 	}
 }

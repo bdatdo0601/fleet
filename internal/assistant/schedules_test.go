@@ -29,8 +29,8 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 	cfg.Events.Proactive.DigestEnabled = new(true)
 	cfg.Events.Proactive.DigestTimes = []string{"08:30", "17:30"}
 	cfg.Events.Inbox.PullSources = []PullSourceConfig{
-		{Name: "gh-notifs", Kind: "github_notifications", Enabled: new(true), IntervalMinutes: 15, DefaultChannel: "general"},
-		{Name: "disabled-src", Kind: "http_json", Enabled: new(false), IntervalMinutes: 10},
+		{Name: "gh-notifs", Kind: "http_json", URL: "https://example.com/feed.json", Enabled: new(true), IntervalMinutes: 15, DefaultChannel: "general"},
+		{Name: "disabled-src", Kind: "http_json", URL: "https://example.com/disabled.json", Enabled: new(false), IntervalMinutes: 10},
 	}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatalf("UpdateConfig failed: %v", err)

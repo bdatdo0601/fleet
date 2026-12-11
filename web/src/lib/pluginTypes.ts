@@ -43,6 +43,15 @@ export interface PluginMCPConfig {
   transport?: string;
   exposure?: string;
   tags?: string[];
+  require_personal?: boolean;
+  repos?: string[];
+  load_mode?: string;
+  approval_policy?: string;
+  require_approval_tools?: string[];
+}
+
+export interface PluginNamedMCPConfig extends PluginMCPConfig {
+  name: string;
 }
 
 export interface PluginStreamSourceConfig {
@@ -91,6 +100,7 @@ export interface PluginManifest {
   aws?: PluginAWSConfig;
   edge?: PluginEdgeConfig;
   mcp?: PluginMCPConfig;
+  mcp_servers?: PluginNamedMCPConfig[];
   events?: PluginEventsConfig;
   conversation?: PluginConversationConfig;
   storage?: PluginStorageConfig;

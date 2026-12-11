@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/styleguide"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
@@ -447,6 +448,7 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 	sysStatic.WriteString("- You ARE the coordinator: call `fleet_agent_transcript(final_only=true)` on `[agent_watch]` idle wakeups, `topic_resolve(status=\"done\", reason=\"...\")` when done, and `skill_read(\"fleet-session-supervisor\")` for active work summaries.\n" +
 		buildBiasToActionPromptSection())
 	writeSkillsCatalogSection(&sysStatic, cfg, skills)
+	sysStatic.WriteString(e.buildInstalledPluginsPromptSection())
 	if calSection := buildGoogleCalendarGuidanceSection(cfg); calSection != "" {
 		sysStatic.WriteString(calSection)
 	}
@@ -854,7 +856,7 @@ func (e *Engine) buildOPPromptSection(ctx context.Context) string {
 		}
 		b.WriteString("Accessible vaults: " + strings.Join(names, ", ") + "\n")
 	}
-	b.WriteString("Use `onepassword_list_items`, `onepassword_get_item_meta`, `http_request_with_credential` (`save_to_sandbox`), and `mcp_configure`/`mcp_oauth_connect` without exposing secrets. Load `skill_read(\"credentials-and-mcp\")` for Google Workspace `/mcp/v1` OAuth & attachment details.\n")
+	b.WriteString("Use `onepassword_list_items`, `onepassword_get_item_meta`, `http_request_with_credential` (`save_to_sandbox`), and `mcp_configure`/`mcp_oauth_connect` without exposing secrets. Load `skill_read(\"credentials-and-mcp\")` for OAuth 2.1 HTTP MCP setup, domain-scope routing (ad-hoc MCP vs. plugin), and attachment details.\n")
 	return b.String()
 }
 
@@ -890,6 +892,60 @@ func buildOnDemandMCPPromptSection(cfg Config, skills []Skill) string {
 			fmt.Fprintf(&b, "- `%s` (no skill bound — use `mcp_activate`)\n", srv.Name)
 		}
 	}
+	return b.String()
+}
+
+func (e *Engine) buildInstalledPluginsPromptSection() string {
+	var snap PluginSnapshot
+	if e != nil {
+		snap = e.currentPluginSnapshot()
+	}
+	var b strings.Builder
+	b.WriteString("\n## Installed Plugins & Integration Scope\n")
+	if len(snap.Plugins) == 0 {
+		b.WriteString("- Installed: (none)\n")
+	} else {
+		skillsByPlugin := make(map[string][]string)
+		for _, sk := range snap.Skills {
+			pName := strings.ToLower(strings.TrimSpace(sk.PluginName))
+			if pName != "" && sk.Slug != "" {
+				skillsByPlugin[pName] = appendUniqueString(skillsByPlugin[pName], sk.Slug)
+			}
+		}
+		sortedPlugins := slices.Clone(snap.Plugins)
+		slices.SortFunc(sortedPlugins, func(x, y plugins.Manifest) int {
+			return strings.Compare(x.Name, y.Name)
+		})
+		for _, mf := range sortedPlugins {
+			var facets []string
+			if mcps := mf.AllMCPServers(); len(mcps) > 0 {
+				parts := make([]string, 0, len(mcps))
+				for _, m := range mcps {
+					exp := cmp.Or(m.Exposure, ExposurePersonalDevices)
+					if m.LoadMode != "" {
+						parts = append(parts, fmt.Sprintf("%s (%s, %s)", m.Name, exp, m.LoadMode))
+					} else {
+						parts = append(parts, fmt.Sprintf("%s (%s)", m.Name, exp))
+					}
+				}
+				facets = append(facets, "mcp: "+strings.Join(parts, ", "))
+			}
+			if mf.Events != nil && strings.TrimSpace(mf.Events.EmitsPrefix) != "" {
+				facets = append(facets, "events: "+strings.TrimSpace(mf.Events.EmitsPrefix))
+			}
+			if sks := skillsByPlugin[strings.ToLower(strings.TrimSpace(mf.Name))]; len(sks) > 0 {
+				slices.Sort(sks)
+				facets = append(facets, "skills: "+strings.Join(sks, ", "))
+			}
+			desc := cmp.Or(strings.TrimSpace(mf.Description), "installed plugin")
+			if len(facets) > 0 {
+				fmt.Fprintf(&b, "- `%s`: %s [%s]\n", mf.Name, desc, strings.Join(facets, "; "))
+			} else {
+				fmt.Fprintf(&b, "- `%s`: %s\n", mf.Name, desc)
+			}
+		}
+	}
+	b.WriteString("- **Scope routing:** Self-configure stateless/ad-hoc connectors via `mcp_configure`; for account-bound, stateful, event-emitting, or UI-backed integrations (e.g., personal Google Workspace/DoorDash/GitHub/home -> `big-boi`, Slack -> `slacker`), recommend and offer to extend matching plugin or build a new plugin (`skill_read(\"credentials-and-mcp\")`).\n")
 	return b.String()
 }
 

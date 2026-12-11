@@ -307,6 +307,12 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 			})
 			return false
 		}
+		if srcCfg.ForwardOnly {
+			e.setInboxState(func(st *InboxStatus) {
+				st.ReceivedCount++
+			})
+			return true
+		}
 	}
 
 	var (
@@ -355,7 +361,14 @@ func (e *Engine) forwardPluginWebhook(ctx context.Context, forwardURL string, ra
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	for _, h := range []string{"x-fleet-source", "x-fleet-event", "x-fleet-delivery"} {
+	for _, h := range []string{
+		"x-fleet-source",
+		"x-fleet-event",
+		"x-fleet-delivery",
+		"x-github-event",
+		"x-github-delivery",
+		"x-hub-signature-256",
+	} {
 		if v := strings.TrimSpace(headers[h]); v != "" {
 			req.Header.Set(h, v)
 		}

@@ -406,3 +406,95 @@ func TestManifestCapabilitiesProfilesStreamAndExposure(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestMultiMCPAndPolicyFields(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	srcRoot := t.TempDir()
+
+	valid := `{
+  "name": "big-boi",
+  "version": "2.1.0",
+  "mcp": {
+    "url": "http://127.0.0.1:9100/mcp",
+    "exposure": "personal_devices",
+    "load_mode": "DEFAULT",
+    "approval_policy": "WRITES_ONLY",
+    "require_personal": true,
+    "repos": ["Big-Boi", "big-boi"],
+    "require_approval_tools": ["Vault_Delete"]
+  },
+  "mcp_servers": [
+    {
+      "name": "big-boi-gsuite",
+      "url": "http://127.0.0.1:9100/mcp/gsuite",
+      "transport": "HTTP",
+      "exposure": "personal_devices",
+      "load_mode": "on_demand",
+      "approval_policy": "writes_only"
+    },
+    {
+      "name": "big-boi-doordash",
+      "url": "http://127.0.0.1:9100/mcp/doordash",
+      "exposure": "tagged",
+      "tags": ["Personal", "Laptop"],
+      "load_mode": "on_demand",
+      "approval_policy": "all"
+    }
+  ]
+}`
+	inst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "big-boi", valid, false))
+	if err != nil {
+		t.Fatalf("expected valid multi-MCP manifest to install, got %v", err)
+	}
+	if !inst.Manifest.HasMCP() {
+		t.Fatal("expected HasMCP() to be true")
+	}
+	all := inst.Manifest.AllMCPServers()
+	if len(all) != 3 {
+		t.Fatalf("expected 3 MCP servers, got %+v", all)
+	}
+	if all[0].Name != "big-boi" || all[0].LoadMode != "default" || all[0].ApprovalPolicy != "writes_only" {
+		t.Fatalf("unexpected normalized primary MCP: %+v", all[0])
+	}
+	if all[0].RequirePersonal == nil || !*all[0].RequirePersonal {
+		t.Fatalf("expected require_personal=true, got %+v", all[0].RequirePersonal)
+	}
+	if len(all[0].Repos) != 1 || all[0].Repos[0] != "big-boi" {
+		t.Fatalf("expected normalized repos, got %+v", all[0].Repos)
+	}
+	if len(all[0].RequireApprovalTools) != 1 || all[0].RequireApprovalTools[0] != "vault_delete" {
+		t.Fatalf("expected normalized require_approval_tools, got %+v", all[0].RequireApprovalTools)
+	}
+	if all[1].Name != "big-boi-gsuite" || all[1].Transport != "http" || all[1].LoadMode != "on_demand" {
+		t.Fatalf("unexpected gsuite MCP: %+v", all[1])
+	}
+	if all[2].Name != "big-boi-doordash" || all[2].ApprovalPolicy != "all" || len(all[2].Tags) != 2 {
+		t.Fatalf("unexpected doordash MCP: %+v", all[2])
+	}
+
+	invalid := []string{
+		`{"name":"bad-lm","version":"1.0.0","mcp":{"url":"http://127.0.0.1:9100/mcp","load_mode":"eager"}}`,
+		`{"name":"bad-ap","version":"1.0.0","mcp":{"url":"http://127.0.0.1:9100/mcp","approval_policy":"strict"}}`,
+		`{"name":"bad-coll","version":"1.0.0","mcp":{"url":"http://127.0.0.1:9100/mcp"},"mcp_servers":[{"name":"bad-coll","url":"http://127.0.0.1:9100/mcp/2"}]}`,
+		`{"name":"bad-dup","version":"1.0.0","mcp_servers":[{"name":"sub","url":"http://127.0.0.1:9100/a"},{"name":"SUB","url":"http://127.0.0.1:9100/b"}]}`,
+		`{"name":"bad-name","version":"1.0.0","mcp_servers":[{"name":"Bad Name!","url":"http://127.0.0.1:9100/a"}]}`,
+		`{"name":"bad-sub-lm","version":"1.0.0","mcp_servers":[{"name":"sub","url":"http://127.0.0.1:9100/a","load_mode":"lazy"}]}`,
+		`{"name":"bad-fwdo","version":"1.0.0","events":{"push_sources":[{"name":"github","kind":"plugin_webhook","forward_only":true}]}}`,
+	}
+	for i, raw := range invalid {
+		dir := writeSamplePluginDir(t, srcRoot, "inv-mcp-"+string(rune('a'+i)), raw, false)
+		if _, err := Install(stateDir, dir); err == nil {
+			t.Fatalf("expected invalid multi-MCP manifest #%d to fail: %s", i, raw)
+		}
+	}
+
+	fwdoRaw := `{"name":"good-fwdo","version":"1.0.0","events":{"push_sources":[{"name":"github","kind":"plugin_webhook","forward_url":"http://127.0.0.1:7810/internal/push/github","forward_only":true}]}}`
+	fwdoInst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "good-fwdo", fwdoRaw, false))
+	if err != nil {
+		t.Fatalf("expected valid forward_only push_source to install, got %v", err)
+	}
+	if len(fwdoInst.Manifest.Events.PushSources) != 1 || !fwdoInst.Manifest.Events.PushSources[0].ForwardOnly {
+		t.Fatalf("expected forward_only=true preserved, got %+v", fwdoInst.Manifest.Events.PushSources)
+	}
+}

@@ -105,12 +105,23 @@ type EdgeConfig struct {
 	FrameAncestors []string `json:"frame_ancestors,omitempty"`
 }
 
-// MCPConfig defines a plugin-hosted MCP server endpoint, exposure scope, and target device tags.
+// MCPConfig defines a plugin-hosted MCP server endpoint, exposure scope, and policy defaults.
 type MCPConfig struct {
-	URL       string   `json:"url"`
-	Transport string   `json:"transport,omitempty"`
-	Exposure  string   `json:"exposure,omitempty"`
-	Tags      []string `json:"tags,omitempty"`
+	URL                  string   `json:"url"`
+	Transport            string   `json:"transport,omitempty"`
+	Exposure             string   `json:"exposure,omitempty"`
+	Tags                 []string `json:"tags,omitempty"`
+	RequirePersonal      *bool    `json:"require_personal,omitempty"`
+	Repos                []string `json:"repos,omitempty"`
+	LoadMode             string   `json:"load_mode,omitempty"`
+	ApprovalPolicy       string   `json:"approval_policy,omitempty"`
+	RequireApprovalTools []string `json:"require_approval_tools,omitempty"`
+}
+
+// NamedMCPConfig defines an additional named plugin-hosted MCP server endpoint.
+type NamedMCPConfig struct {
+	Name string `json:"name"`
+	MCPConfig
 }
 
 // PluginStreamSourceConfig declares a loopback SSE event stream owned by a plugin.
@@ -140,6 +151,7 @@ type PluginPushSourceConfig struct {
 	WebhookSecretOPRef string `json:"webhook_secret_op_ref,omitempty"`
 	AllowUnsigned      bool   `json:"allow_unsigned,omitempty"`
 	ForwardURL         string `json:"forward_url,omitempty"`
+	ForwardOnly        bool   `json:"forward_only,omitempty"`
 	DefaultChannel     string `json:"default_channel,omitempty"`
 }
 
@@ -192,6 +204,7 @@ type Manifest struct {
 	AWS          *AWSConfig          `json:"aws,omitempty"`
 	Edge         *EdgeConfig         `json:"edge,omitempty"`
 	MCP          *MCPConfig          `json:"mcp,omitempty"`
+	MCPServers   []NamedMCPConfig    `json:"mcp_servers,omitempty"`
 	Events       *EventsConfig       `json:"events,omitempty"`
 	Conversation *ConversationConfig `json:"conversation,omitempty"`
 	Storage      *StorageConfig      `json:"storage,omitempty"`
@@ -216,6 +229,30 @@ func (m Manifest) HasCapability(capName string) bool {
 // AutoUpdateEnabled reports whether `fleet sync` should automatically update this plugin from Source.
 func (m Manifest) AutoUpdateEnabled() bool {
 	return strings.TrimSpace(m.Source) != "" && (m.AutoUpdate == nil || *m.AutoUpdate)
+}
+
+// AllMCPServers returns the plugin's primary MCP server (named m.Name) followed by any additional mcp_servers entries.
+func (m Manifest) AllMCPServers() []NamedMCPConfig {
+	var out []NamedMCPConfig
+	if m.MCP != nil && strings.TrimSpace(m.MCP.URL) != "" {
+		out = append(out, NamedMCPConfig{
+			Name:      strings.ToLower(strings.TrimSpace(m.Name)),
+			MCPConfig: *m.MCP,
+		})
+	}
+	for _, srv := range m.MCPServers {
+		if strings.TrimSpace(srv.URL) == "" {
+			continue
+		}
+		srv.Name = strings.ToLower(strings.TrimSpace(srv.Name))
+		out = append(out, srv)
+	}
+	return out
+}
+
+// HasMCP reports whether the plugin declares at least one MCP server endpoint.
+func (m Manifest) HasMCP() bool {
+	return len(m.AllMCPServers()) > 0
 }
 
 // InstalledPlugin represents a validated plugin installed under stateDir/plugins/<name>.
@@ -289,7 +326,10 @@ func ValidateManifest(m Manifest) error {
 	if err := validateEdgeConfig(m.Edge, m.Service); err != nil {
 		return err
 	}
-	if err := validateMCPConfig(m.MCP); err != nil {
+	if err := validateMCPConfig(m.MCP, "mcp"); err != nil {
+		return err
+	}
+	if err := validateNamedMCPServers(name, m.MCP, m.MCPServers); err != nil {
 		return err
 	}
 	if err := validateEventsConfig(m.Events); err != nil {
@@ -513,6 +553,8 @@ func validatePluginPushSources(sources []PluginPushSourceConfig) error {
 			if err := validateLoopbackHTTPURL(ps.ForwardURL, fmt.Sprintf("events.push_sources[%d].forward_url", i)); err != nil {
 				return err
 			}
+		} else if ps.ForwardOnly {
+			return fmt.Errorf("events.push_sources[%d].forward_only requires forward_url", i)
 		}
 	}
 	return nil
@@ -571,29 +613,81 @@ func validatePluginStreamSources(sources []PluginStreamSourceConfig) error {
 	return nil
 }
 
-func validateMCPConfig(mcpCfg *MCPConfig) error {
+func validateMCPConfig(mcpCfg *MCPConfig, prefix string) error {
 	if mcpCfg == nil {
 		return nil
 	}
-	if err := validateLoopbackHTTPURL(mcpCfg.URL, "mcp.url"); err != nil {
+	if err := validateLoopbackHTTPURL(mcpCfg.URL, prefix+".url"); err != nil {
 		return err
 	}
 	switch strings.ToLower(strings.TrimSpace(mcpCfg.Exposure)) {
 	case "", "personal_devices", "all_devices", "assistant_only":
 	case "tagged":
 		if len(mcpCfg.Tags) == 0 {
-			return errors.New("mcp.exposure=\"tagged\" requires at least one mcp.tags entry")
+			return fmt.Errorf("%s.exposure=\"tagged\" requires at least one %s.tags entry", prefix, prefix)
 		}
 	default:
-		return fmt.Errorf("unsupported mcp.exposure %q (expected personal_devices, all_devices, tagged, or assistant_only)", mcpCfg.Exposure)
+		return fmt.Errorf("unsupported %s.exposure %q (expected personal_devices, all_devices, tagged, or assistant_only)", prefix, mcpCfg.Exposure)
 	}
 	tr := strings.ToLower(strings.TrimSpace(mcpCfg.Transport))
 	switch tr {
 	case "", defaultMCPTransport, "streamable_http", "http", "sse":
+	default:
+		return fmt.Errorf("unsupported %s.transport %q (expected streamable-http, http, or sse)", prefix, mcpCfg.Transport)
+	}
+	switch strings.ToLower(strings.TrimSpace(mcpCfg.LoadMode)) {
+	case "", "default", "on_demand":
+	default:
+		return fmt.Errorf("unsupported %s.load_mode %q (expected default or on_demand)", prefix, mcpCfg.LoadMode)
+	}
+	switch strings.ToLower(strings.TrimSpace(mcpCfg.ApprovalPolicy)) {
+	case "", "writes_only", "all", "none":
 		return nil
 	default:
-		return fmt.Errorf("unsupported mcp.transport %q (expected streamable-http, http, or sse)", mcpCfg.Transport)
+		return fmt.Errorf("unsupported %s.approval_policy %q (expected writes_only, all, or none)", prefix, mcpCfg.ApprovalPolicy)
 	}
+}
+
+func validateNamedMCPServers(pluginName string, primary *MCPConfig, servers []NamedMCPConfig) error {
+	if len(servers) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(servers)+1)
+	if primary != nil && strings.TrimSpace(primary.URL) != "" {
+		seen[strings.ToLower(strings.TrimSpace(pluginName))] = struct{}{}
+	}
+	for i := range servers {
+		srv := servers[i]
+		name := strings.ToLower(strings.TrimSpace(srv.Name))
+		if !paths.NamePattern.MatchString(name) {
+			return fmt.Errorf("invalid mcp_servers[%d].name %q (must match %s)", i, srv.Name, paths.NamePattern.String())
+		}
+		if _, dup := seen[name]; dup {
+			return fmt.Errorf("duplicate MCP server name %q in mcp_servers[%d]", name, i)
+		}
+		seen[name] = struct{}{}
+		cfg := srv.MCPConfig
+		if err := validateMCPConfig(&cfg, fmt.Sprintf("mcp_servers[%d]", i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func normalizeMCPConfig(mc MCPConfig) MCPConfig {
+	mc.URL = strings.TrimSpace(mc.URL)
+	mc.Transport = cmp.Or(strings.ToLower(strings.TrimSpace(mc.Transport)), defaultMCPTransport)
+	mc.Exposure = strings.ToLower(strings.TrimSpace(mc.Exposure))
+	mc.Tags = normalizeStringList(mc.Tags)
+	mc.Repos = normalizeStringList(mc.Repos)
+	mc.LoadMode = strings.ToLower(strings.TrimSpace(mc.LoadMode))
+	mc.ApprovalPolicy = strings.ToLower(strings.TrimSpace(mc.ApprovalPolicy))
+	mc.RequireApprovalTools = normalizeStringList(mc.RequireApprovalTools)
+	if mc.RequirePersonal != nil {
+		v := *mc.RequirePersonal
+		mc.RequirePersonal = &v
+	}
+	return mc
 }
 
 func normalizeStringList(items []string) []string {
@@ -669,11 +763,17 @@ func normalizeManifest(m Manifest) Manifest {
 		m.Edge = &edge
 	}
 	if m.MCP != nil {
-		mc := *m.MCP
-		mc.URL = strings.TrimSpace(mc.URL)
-		mc.Transport = cmp.Or(strings.ToLower(strings.TrimSpace(mc.Transport)), defaultMCPTransport)
-		mc.Exposure = strings.ToLower(strings.TrimSpace(mc.Exposure))
+		mc := normalizeMCPConfig(*m.MCP)
 		m.MCP = &mc
+	}
+	if len(m.MCPServers) > 0 {
+		next := make([]NamedMCPConfig, 0, len(m.MCPServers))
+		for _, srv := range m.MCPServers {
+			srv.Name = strings.ToLower(strings.TrimSpace(srv.Name))
+			srv.MCPConfig = normalizeMCPConfig(srv.MCPConfig)
+			next = append(next, srv)
+		}
+		m.MCPServers = next
 	}
 	if m.Conversation != nil {
 		conv := *m.Conversation

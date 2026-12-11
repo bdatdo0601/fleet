@@ -152,7 +152,7 @@ func buildPluginsSummary(fleet *core.Fleet) map[string]any {
 		if p.Manifest.Storage != nil && len(p.Manifest.Storage.Collections) > 0 {
 			withStorage++
 		}
-		if p.Manifest.MCP != nil && p.Manifest.MCP.URL != "" {
+		if p.Manifest.HasMCP() {
 			withMCP++
 		}
 	}

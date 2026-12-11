@@ -22,6 +22,8 @@ describe('SkillsView & MCP exposure badges', () => {
             {
               name: 'gpu-deploy',
               description: 'Deploy GPU workers',
+              plugin_name: 'big-boi',
+              exposure: 'personal_devices',
               fleet_delivery: 'mcp',
               fleet_tags: ['laptop', 'gpu'],
               fleet_repos: ['fleet'],
@@ -39,6 +41,8 @@ describe('SkillsView & MCP exposure badges', () => {
     render(SkillsView);
 
     await screen.findByText('gpu-deploy');
+    expect(screen.getByText('plugin:big-boi')).toBeTruthy();
+    expect(screen.getByText('scope:personal_devices')).toBeTruthy();
     expect(screen.getByText('delivery:mcp')).toBeTruthy();
     expect(screen.getByText('tag:laptop')).toBeTruthy();
     expect(screen.getByText('tag:gpu')).toBeTruthy();

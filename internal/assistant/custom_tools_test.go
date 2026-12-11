@@ -356,9 +356,9 @@ func TestMinimalPromptSelfModParityAndFrontierRouting(t *testing.T) {
 	}
 	sysPrompt := parts[0].Text
 
-	// Base static prompt should stay compact (< 8500 bytes).
-	if len(sysPrompt) >= 8500 {
-		t.Fatalf("expected minimal static system prompt (< 8500 bytes), got %d bytes", len(sysPrompt))
+	// Base static prompt should stay compact (< 9000 bytes).
+	if len(sysPrompt) >= 9000 {
+		t.Fatalf("expected minimal static system prompt (< 9000 bytes), got %d bytes", len(sysPrompt))
 	}
 
 	// Must include self-mod ladder, self-ownership anti-refusal, code_only anti-refusal parity, custom tools, and all scaffolded skills.

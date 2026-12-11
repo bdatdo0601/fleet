@@ -219,6 +219,93 @@ func personalBuiltInCatalogTools(_ *assistant.Engine, isPersonal bool) []agents.
 	}
 }
 
+func buildNodeSkillBundles(eng *assistant.Engine, tags []string, isPersonal bool, exposedSet map[string]bool, cfgByName map[string]assistant.MCPServerConfig) []agents.SkillBundle {
+	v, err := eng.Vault()
+	if err != nil {
+		return nil
+	}
+	list, err := v.ListSkills()
+	if err != nil {
+		return nil
+	}
+	var out []agents.SkillBundle
+	for _, meta := range list {
+		matched, delivery := assistant.MatchSkillForNodeWithProfile(meta, tags, isPersonal)
+		if !matched {
+			continue
+		}
+		full, gErr := v.GetSkill(meta.Name)
+		if gErr != nil {
+			continue
+		}
+		missing, allGated := checkSkillMissingMCPs(full.MCPServers, exposedSet, cfgByName)
+		if allGated {
+			continue
+		}
+		bundle := agents.SkillBundle{
+			Name:            full.Name,
+			Description:     full.Description,
+			Delivery:        delivery,
+			Repos:           full.FleetRepos,
+			MCPServers:      full.MCPServers,
+			LocalMCPServers: full.LocalMCPServers,
+			MissingMCPs:     missing,
+			Content:         full.Content,
+		}
+		populateNodeSkillBundleFiles(v, full, &bundle)
+		bundle.SHA256 = skillBundleHash(bundle)
+		out = append(out, bundle)
+	}
+	return out
+}
+
+func checkSkillMissingMCPs(required []string, exposedSet map[string]bool, cfgByName map[string]assistant.MCPServerConfig) ([]string, bool) {
+	if len(required) == 0 {
+		return nil, false
+	}
+	var missing []string
+	allKnownGated := true
+	for _, reqSrv := range required {
+		key := strings.ToLower(reqSrv)
+		if exposedSet[key] {
+			allKnownGated = false
+			continue
+		}
+		missing = append(missing, reqSrv)
+		if _, known := cfgByName[key]; !known {
+			allKnownGated = false
+		}
+	}
+	return missing, allKnownGated && len(missing) == len(required)
+}
+
+func populateNodeSkillBundleFiles(v *assistant.Vault, full assistant.Skill, bundle *agents.SkillBundle) {
+	totalBytes := len(full.Content)
+	for _, rel := range full.Files {
+		if len(bundle.Files)+1 >= maxNodeSkillBundleFiles {
+			break
+		}
+		txt, fErr := v.ReadSkillFile(full.Name, rel)
+		if fErr != nil || totalBytes+len(txt) > maxNodeSkillBundleBytes {
+			continue
+		}
+		totalBytes += len(txt)
+		execFlag := strings.HasPrefix(rel, "scripts/")
+		if !execFlag {
+			if _, fullPath, pErr := v.ResolveRel("_skills/" + full.Name + "/" + rel); pErr == nil {
+				if fi, sErr := os.Stat(fullPath); sErr == nil && fi.Mode().Perm()&0o111 != 0 {
+					execFlag = true
+				}
+			}
+		}
+		bundle.Files = append(bundle.Files, agents.SkillBundleFile{
+			Path:       rel,
+			Content:    txt,
+			Executable: execFlag,
+		})
+	}
+}
+
 func internalNodeBundleHandler(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		q := r.URL.Query()
@@ -246,61 +333,8 @@ func internalNodeBundleHandler(eng *assistant.Engine) func(http.ResponseWriter, 
 			cfgByName[strings.ToLower(srv.Name)] = srv
 		}
 
-		if v, err := eng.Vault(); err == nil {
-			if list, lErr := v.ListSkills(); lErr == nil {
-				for _, meta := range list {
-					matched, delivery := assistant.MatchSkillForNode(meta, tags)
-					if !matched {
-						continue
-					}
-					full, gErr := v.GetSkill(meta.Name)
-					if gErr != nil {
-						continue
-					}
-					var missing []string
-					for _, reqSrv := range full.MCPServers {
-						if !exposedSet[strings.ToLower(reqSrv)] {
-							missing = append(missing, reqSrv)
-						}
-					}
-					bundle := agents.SkillBundle{
-						Name:            full.Name,
-						Description:     full.Description,
-						Delivery:        delivery,
-						Repos:           full.FleetRepos,
-						MCPServers:      full.MCPServers,
-						LocalMCPServers: full.LocalMCPServers,
-						MissingMCPs:     missing,
-						Content:         full.Content,
-					}
-					totalBytes := len(full.Content)
-					for _, rel := range full.Files {
-						if len(bundle.Files)+1 >= maxNodeSkillBundleFiles {
-							break
-						}
-						txt, fErr := v.ReadSkillFile(full.Name, rel)
-						if fErr != nil || totalBytes+len(txt) > maxNodeSkillBundleBytes {
-							continue
-						}
-						totalBytes += len(txt)
-						execFlag := strings.HasPrefix(rel, "scripts/")
-						if !execFlag {
-							if _, fullPath, pErr := v.ResolveRel("_skills/" + full.Name + "/" + rel); pErr == nil {
-								if fi, sErr := os.Stat(fullPath); sErr == nil && fi.Mode().Perm()&0o111 != 0 {
-									execFlag = true
-								}
-							}
-						}
-						bundle.Files = append(bundle.Files, agents.SkillBundleFile{
-							Path:       rel,
-							Content:    txt,
-							Executable: execFlag,
-						})
-					}
-					bundle.SHA256 = skillBundleHash(bundle)
-					out.Skills = append(out.Skills, bundle)
-				}
-			}
+		if bundles := buildNodeSkillBundles(eng, tags, isPersonal, exposedSet, cfgByName); len(bundles) > 0 {
+			out.Skills = bundles
 		}
 
 		extTools := eng.ListFleetMCPTools(r.Context(), tags, isPersonal)

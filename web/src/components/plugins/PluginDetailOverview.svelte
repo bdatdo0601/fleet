@@ -82,10 +82,26 @@
     { label: "MCP URL", value: manifest.mcp?.url || "-", mono: true },
     { label: "MCP Transport", value: manifest.mcp?.transport || "-", mono: true },
     { label: "MCP Exposure", value: manifest.mcp?.exposure || "-", mono: true },
+    { label: "MCP Load Mode", value: manifest.mcp?.load_mode || "-", mono: true },
+    { label: "MCP Approval Policy", value: manifest.mcp?.approval_policy || "-", mono: true },
     {
       label: "MCP Tags",
       value: manifest.mcp?.tags?.length ? manifest.mcp.tags.join(", ") : "-",
     },
+    ...(manifest.mcp_servers?.length
+      ? [
+          {
+            label: "Extra MCP Servers",
+            value: manifest.mcp_servers
+              .map(
+                (s) =>
+                  `${s.name} (${s.exposure || "personal_devices"}${s.load_mode ? `, ${s.load_mode}` : ""})`
+              )
+              .join(", "),
+            mono: true,
+          },
+        ]
+      : []),
     { label: "Events Prefix", value: manifest.events?.emits_prefix || "-", mono: true },
     {
       label: "Subscribes",

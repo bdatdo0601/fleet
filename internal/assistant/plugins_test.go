@@ -437,3 +437,183 @@ func TestPluginMCPAllDevicesExposureAndCallerHeaderForwarding(t *testing.T) {
 		t.Fatalf("nonLoopConn post failed: %v", err)
 	}
 }
+
+func TestMergeMultiMCPPoliciesAndPluginSkillExposure(t *testing.T) {
+	t.Parallel()
+	stateRoot := t.TempDir()
+
+	// 1. big-boi plugin with primary MCP + sub-domain MCPs (gsuite, doordash) and bundled skills.
+	bbDir := filepath.Join(t.TempDir(), "big-boi")
+	gsuiteSkill := filepath.Join(bbDir, "skills", "big-boi-gsuite")
+	if err := os.MkdirAll(gsuiteSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gsuiteSkill, "SKILL.md"), []byte("---\nname: big-boi-gsuite\ndescription: Personal Gmail and Calendar\nsync_to_fleet: true\nmcp_servers: [big-boi-gsuite]\n---\nUse mcp__big-boi-gsuite__*.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bbManifest := `{
+  "name": "big-boi",
+  "version": "2.1.0",
+  "description": "Personal second brain, Google Workspace, and DoorDash",
+  "mcp": {
+    "url": "http://127.0.0.1:7810/mcp",
+    "exposure": "personal_devices",
+    "load_mode": "default",
+    "approval_policy": "writes_only"
+  },
+  "mcp_servers": [
+    {
+      "name": "big-boi-gsuite",
+      "url": "http://127.0.0.1:7810/mcp/gsuite",
+      "exposure": "personal_devices",
+      "load_mode": "on_demand",
+      "approval_policy": "writes_only",
+      "require_personal": true
+    },
+    {
+      "name": "big-boi-doordash",
+      "url": "http://127.0.0.1:7810/mcp/doordash",
+      "exposure": "tagged",
+      "tags": ["personal", "laptop"],
+      "load_mode": "on_demand",
+      "approval_policy": "all",
+      "require_approval_tools": ["place_order"]
+    }
+  ],
+  "skills": ["./skills/big-boi-gsuite"]
+}`
+	if err := os.WriteFile(filepath.Join(bbDir, "manifest.json"), []byte(bbManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateRoot, bbDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. slacker plugin with all_devices exposure must leave bundled skill unrestricted.
+	slackerDir := filepath.Join(t.TempDir(), "slacker")
+	slackSkill := filepath.Join(slackerDir, "skills", "fleet-slack")
+	if err := os.MkdirAll(slackSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(slackSkill, "SKILL.md"), []byte("---\nname: fleet-slack\ndescription: Slack MCP\nsync_to_fleet: true\nmcp_servers: [slacker]\n---\nUse mcp__slacker__*.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	slackerManifest := `{
+  "name": "slacker",
+  "version": "1.0.0",
+  "mcp": { "url": "http://127.0.0.1:18421/mcp", "exposure": "all_devices" },
+  "skills": ["./skills/fleet-slack"]
+}`
+	if err := os.WriteFile(filepath.Join(slackerDir, "manifest.json"), []byte(slackerManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateRoot, slackerDir); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := BuildLocalPluginSnapshot(stateRoot)
+	if err != nil {
+		t.Fatalf("BuildLocalPluginSnapshot failed: %v", err)
+	}
+	merged := MergePluginManifestMCPServers(nil, snap.Plugins)
+	byName := make(map[string]MCPServerConfig, len(merged))
+	for _, s := range merged {
+		byName[s.Name] = s
+	}
+	if len(byName) != 4 {
+		t.Fatalf("expected 4 merged MCP servers, got %+v", byName)
+	}
+	if gs := byName["big-boi-gsuite"]; gs.LoadMode != MCPLoadModeOnDemand || gs.ApprovalPolicy != MCPApprovalPolicyWritesOnly || gs.Exposure != ExposurePersonalDevices || gs.RequirePersonal == nil || !*gs.RequirePersonal {
+		t.Fatalf("unexpected big-boi-gsuite MCP config: %+v", gs)
+	}
+	if dd := byName["big-boi-doordash"]; dd.LoadMode != MCPLoadModeOnDemand || dd.ApprovalPolicy != MCPApprovalPolicyAll || dd.Exposure != ExposureTagged || len(dd.RequireApprovalTools) != 1 || dd.RequireApprovalTools[0] != "place_order" {
+		t.Fatalf("unexpected big-boi-doordash MCP config: %+v", dd)
+	}
+
+	v, err := OpenVault(filepath.Join(t.TempDir(), "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.ExtraSkills = append(v.ExtraSkills, snap.Skills...)
+	gsSk, err := v.GetSkill("big-boi-gsuite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gsSk.PluginName != "big-boi" || gsSk.Exposure != ExposurePersonalDevices {
+		t.Fatalf("expected big-boi-gsuite to inherit plugin=big-boi and exposure=personal_devices, got %+v", gsSk)
+	}
+	slSk, err := v.GetSkill("fleet-slack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slSk.PluginName != "slacker" || slSk.Exposure != "" {
+		t.Fatalf("expected fleet-slack from all_devices plugin to remain unrestricted, got %+v", slSk)
+	}
+}
+
+func TestSystemPromptIncludesInstalledPluginsAndScopeRouting(t *testing.T) {
+	t.Parallel()
+	stateRoot := t.TempDir()
+	eng, err := Open(filepath.Join(stateRoot, "assistant.db"), filepath.Join(stateRoot, "assistant.json"), filepath.Join(stateRoot, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	eng.SetPluginLoader(func(_ context.Context) (PluginSnapshot, error) {
+		return PluginSnapshot{
+			Plugins: []plugins.Manifest{
+				{
+					Name:        "big-boi",
+					Version:     "2.1.0",
+					Description: "Personal second brain, gsuite, and doordash",
+					MCP: &plugins.MCPConfig{
+						URL:      "http://127.0.0.1:7810/mcp",
+						Exposure: "personal_devices",
+						LoadMode: "default",
+					},
+					MCPServers: []plugins.NamedMCPConfig{{
+						Name:     "big-boi-gsuite",
+						URL:      "http://127.0.0.1:7810/mcp/gsuite",
+						Exposure: "personal_devices",
+						LoadMode: "on_demand",
+					}},
+					Events: &plugins.EventsConfig{EmitsPrefix: "bigboi."},
+				},
+			},
+			Skills: []PluginSkillBundle{{
+				Slug:       "big-boi-gsuite",
+				PluginName: "big-boi",
+				Exposure:   ExposurePersonalDevices,
+				Content:    "---\nname: big-boi-gsuite\ndescription: Gsuite skill\n---\nBody\n",
+			}},
+		}, nil
+	})
+	if err := eng.ReloadPlugins(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	ch, _ := eng.store.GetChannel("general")
+	msgs := eng.buildPromptMessages(t.Context(), *ch, []Message{{Role: "user", Content: "Add Gmail and DoorDash"}}, nil)
+	var sb strings.Builder
+	if parts, ok := msgs[0].Content.([]PromptPart); ok {
+		for _, p := range parts {
+			sb.WriteString(p.Text)
+		}
+	}
+	sysStr := sb.String()
+	for _, want := range []string{
+		"Installed Plugins & Integration Scope",
+		"`big-boi`",
+		"big-boi-gsuite (personal_devices, on_demand)",
+		"events: bigboi.",
+		"skills: big-boi-gsuite",
+		"mcp_configure",
+		"extend matching plugin",
+		"new plugin",
+	} {
+		if !strings.Contains(sysStr, want) {
+			t.Fatalf("expected %q in system prompt, got %s", want, sysStr)
+		}
+	}
+}

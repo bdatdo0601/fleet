@@ -768,4 +768,71 @@ describe('PluginsView', () => {
     });
     await screen.findByText(/Saved & reloaded big-boi/i);
   });
+
+  it('displays multi-MCP server policies and extra mcp_servers in overview', async () => {
+    const multiMcpPlugin: InstalledPlugin = {
+      dir: '/var/lib/fleet/plugins/big-boi',
+      manifest: {
+        name: 'big-boi',
+        version: '2.1.0',
+        description: 'Personal second brain and domain hub',
+        mcp: {
+          url: 'http://127.0.0.1:7810/mcp',
+          transport: 'streamable-http',
+          exposure: 'personal_devices',
+          load_mode: 'default',
+          approval_policy: 'writes_only',
+        },
+        mcp_servers: [
+          {
+            name: 'big-boi-gsuite',
+            url: 'http://127.0.0.1:7810/mcp/gsuite',
+            exposure: 'personal_devices',
+            load_mode: 'on_demand',
+            approval_policy: 'writes_only',
+          },
+          {
+            name: 'big-boi-doordash',
+            url: 'http://127.0.0.1:7810/mcp/doordash',
+            exposure: 'tagged',
+            tags: ['personal'],
+            load_mode: 'on_demand',
+            approval_policy: 'all',
+          },
+        ],
+      },
+    };
+
+    setupPluginFixtures([multiMcpPlugin], [{ name: 'big-boi', healthy: true }]);
+
+    window.location.hash = '#plugins';
+    await appStore.refresh();
+
+    let currentSub = '';
+
+    const { rerender } = render(PluginsView, {
+      props: {
+        subRoute: currentSub,
+        ctx: {
+          navigate: (hash: string) => {
+            window.location.hash = hash;
+            currentSub = hash.replace(/^#plugins\/?/, '');
+            void rerender({ subRoute: currentSub });
+          },
+        },
+      },
+    });
+
+    await screen.findByText('big-boi');
+    expect(screen.getByText('mcp:3')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
+    await screen.findByText('MCP Load Mode');
+    expect(screen.getByText('writes_only')).toBeTruthy();
+    expect(
+      screen.getByText(
+        'big-boi-gsuite (personal_devices, on_demand), big-boi-doordash (tagged, on_demand)'
+      )
+    ).toBeTruthy();
+  });
 });
