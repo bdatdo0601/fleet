@@ -1,56 +1,49 @@
 # TLA+ verification pass: fleet session, watch, queue, and lock protocols
 
-Found on `66d6d1d`; fixes rebased onto `f15daa9`. Branch: `verify/tlaplus`.
+Model checker: Java TLC (`tla2tools.jar` v1.8.0 via `make tla` and `./run.sh`), or [everystate](https://github.com/mattzcarey/everystate) when installed on `PATH` / `EVERYSTATE`. Both read the same `.tla` and `.cfg` files and use the same exit codes (0 pass, 12 safety, 13 liveness).
 
-Model checker: [everystate](https://github.com/mattzcarey/everystate) 0.4.3. It is a TLC-compatible
-checker: it reads the same `.tla` and `.cfg` files, gives the same exit codes (0 pass, 12 safety,
-13 liveness), and prints TLC-format traces. Java TLC was not installed, so this pass uses
-everystate instead.
-
-**Status:** The pass found 6 bugs (F1–F6). Commit `f15daa9` fixed F1, and this branch fixes
-F2–F6. Every `*_current`
-config (current code) passes all of its properties. Every `*_prefix` config (code at `66d6d1d`)
-still reproduces its bug. `WaitForNextTurnDigest` had no bug and did not change.
+**Status:** All `*_current*.cfg` configs pass every safety and liveness property. Every negative config (`*_prefix*.cfg`, `SessionSync_offline`, `TurnWait_mutant`) reproduces its expected violation. `run.sh` and `run-per-property.sh` exit non-zero whenever any checked config or property fails.
 
 ## How to run
 
 ```sh
-npm install -g everystate@0.4.3      # or: brew install mattzcarey/tap/everystate
+make tla                             # runs all *_current*.cfg specs via Java TLC or everystate
 cd specs/tla
-./run.sh                             # every config -> results/<config>.txt, results/SUMMARY.txt
-./run-per-property.sh                # each property on its own -> results/per-property.txt
+./run.sh SessionSync_current         # run one config -> results/<config>.txt
+./run.sh                             # run every config (exits non-zero because negative configs fail)
+./run-per-property.sh                # check each INVARIANT/PROPERTY on its own -> results/per-property.txt
 ```
 
 Config names:
 
 - `*_current`: the current code.
-- `*_prefix`: the code at `66d6d1d`.
-- `SessionSync_offline`: the current code without the stale-reopen guard. It shows that the guard is needed.
-- `TurnWait_mutant`: a deliberate bug. It shows that the property can fail.
+- `*_prefix`: pre-fix baseline (`66d6d1d`) reproducing bugs F1–F6.
+- `SessionSync_offline`: current code without the stale-reopen guard (`StaleReopen = FALSE`). Shows the guard is needed.
+- `TurnWait_mutant`: deliberate bug (`SubscribeLate = TRUE`). Shows `NoLostWakeup` can fail.
 
 ## Results per property
 
+Measured with Java TLC (`tla2tools.jar` v1.8.0 via `run-per-property.sh`):
+
 | Config | Property | Result | States (gen / distinct) |
 |---|---|---|---|
-| SessionSync_current | QuiescentConsistent, NoReopenAfterNodeClose, EventuallyConsistent | pass | 1,462,713 / 551,040 |
-| SessionSync_offline | QuiescentConsistent | FAIL (expected) | 1,670 / 999 |
-| SessionSync_offline | EventuallyConsistent | FAIL (expected) | 2,544 / 1,311 |
-| SessionSync_offline | NoReopenAfterNodeClose | pass | 2,544 / 1,311 |
-| SessionSync_prefix_hooks | QuiescentConsistent / EventuallyConsistent | **FAIL** / **FAIL** (F3) | 11,487 / 7,271 |
-| SessionSync_prefix_close | all 3 | **FAIL** (F2) | 369 / 240 |
-| SessionSync_prefix_sweep | QuiescentConsistent / EventuallyConsistent | **FAIL** / **FAIL** (F1) | 355 / 247 |
-| WatchDispatch_current, _current_once | NoLostNotification, OnceFiresAtMostOnce, NothingAfterClose | pass | 1,488 / 369; 918 / 165 |
-| WatchDispatch_prefix | NoLostNotification | **FAIL** (F4) | 14 / 10 |
-| CurationQueue_current | NoLostReview, EventuallyReviewed | pass | 338 / 172 |
-| CurationQueue_prefix | both | **FAIL** (F5) | 75 / 61 |
-| NodePidLock_current | MutualExclusion, LockNamesRunner | pass | 64 / 47 |
-| NodePidLock_prefix | both | **FAIL** (F6) | 138 / 93 |
+| SessionSync_current | QuiescentConsistent, NoReopenAfterNodeClose, EventuallyConsistent | pass | 2,279,860 / 853,820 |
+| SessionSync_offline | QuiescentConsistent | FAIL (expected) | 2,297 / 1,324 |
+| SessionSync_offline | EventuallyConsistent | FAIL (expected) | 3,483 / 1,766 |
+| SessionSync_offline | NoReopenAfterNodeClose | pass | 3,483 / 1,766 |
+| SessionSync_prefix_hooks | QuiescentConsistent / EventuallyConsistent | **FAIL** / **FAIL** (F3) | 12,898 / 8,114; 34,511 / 18,373 |
+| SessionSync_prefix_close | all 3 | **FAIL** (F2) | 393 / 254; 346 / 227; 577 / 349 |
+| SessionSync_prefix_sweep | QuiescentConsistent / EventuallyConsistent | **FAIL** / **FAIL** (F1) | 417 / 294; 3,975 / 1,975 |
+| WatchDispatch_current, _current_once | NoLostNotification, OnceFiresAtMostOnce, NothingAfterClose | pass | 7,220 / 1,416; 1,895 / 234 |
+| WatchDispatch_prefix | NoLostNotification | **FAIL** (F4) | 21 / 16 |
+| CurationQueue_current | NoLostReview, EventuallyReviewed | pass | 868 / 490 |
+| CurationQueue_prefix | both | **FAIL** (F5) | 82 / 68; 803 / 484 |
+| NodePidLock_current | MutualExclusion, LockNamesRunner | pass | 259 / 141 |
+| NodePidLock_prefix | both | **FAIL** (F6) | 399 / 179; 730 / 326 |
 | TurnWait_current | NoLostWakeup, ReturnsOnlyWhenReady | pass | 843 / 267 |
 | TurnWait_mutant | NoLostWakeup | FAIL (expected) | 1,204 / 397 |
 
-The table summarizes `results/per-property.txt`, which also lists the properties that pass inside
-the `*_prefix` configs. For a failing property, the state count is the count at the point the
-checker stopped.
+The table summarizes `results/per-property.txt`, which also lists the individual properties that pass inside the failing configs. For a failing property, the state count is the count at the point TLC stopped.
 
 ## Findings and fixes
 
@@ -74,8 +67,7 @@ confirmed this.
 This branch sends the heartbeat through the ordered outbox (F2/F3). Without that, a heartbeat
 could still overtake a close.
 
-Model knobs: `Heartbeat` (a touch frame) and `StaleReopen`. `SessionSync_offline` shows that the
-heartbeat alone does not repair a node that was offline for longer than the TTL.
+Model knobs: `Heartbeat` (a touch frame + 14,400 s online TTL) and `StaleReopen`. `SessionSync_offline` shows that the heartbeat alone does not repair a node that was offline for longer than the TTL. `Tick` fires freely even while online and tracked (no circular `Heartbeat` guard on `Tick`), exercising `HeartbeatSend` and `TouchDeviceSessions`, while `Sweep` models the `isLiveRowForDevice` online TTL grace (`14,400 s >> 60 s` heartbeat interval). `SessionSync.tla` also models `hookSeq`, where fast-path intermediate working hooks and suppressed waiting hooks do not bump `hookSeq` so in-flight commits are not invalidated.
 
 Tests:
 
@@ -125,7 +117,7 @@ was not told about the second prompt. A Go replay confirmed this.
 `internal/agents/watch.go`. `appendEventLocked` returns the row id it writes in the same
 transaction.
 
-`note` pseudo-transitions (from `f15daa9`) use their `note_update` event id in the same way.
+`note` pseudo-transitions use their `note_update` event id in the same way. `WatchDispatch.tla` also reflects `defaultWatchEvents` (`idle`, `waiting_permission`, `waiting_question`), `waiting_process`, non-stale closes deleting watches even when `"closed"` is not subscribed, and `stale_timeout` closes preserving non-`Once` watches across reconnect.
 
 Model knob: `UniqueKey`. Test: `TestWatchFiresForEachTransitionInSameSecond`.
 
@@ -135,8 +127,7 @@ Model knob: `UniqueKey`. Test: `TestWatchFiresForEachTransitionInSameSecond`.
 `CompleteJob` deleted the row by id. A stale CAS returns `keep` with a nil error, so the
 deletion also happened on that path. A Go replay confirmed this.
 
-**Fix:** `CompleteJob(job)` and `FailJob(job, msg)` in `internal/memory/jobs.go` touch the row
-only `WHERE status = 'running' AND updated_at = <claim time>`.
+**Design (`CurationQueue`):** `CompleteJob(job)` and `FailJob(job, msg)` in `internal/memory/jobs.go` guard the update/delete on `status = 'running'` and the claimed run token (`claim_gen` / `updated_at`). `CurationQueue.tla` models a monotonic `claim_gen` counter incremented on both `enqueueJobTx` and `ClaimNextJob` so sub-second writes or restarts never collide with an earlier run.
 
 Model knob: `GuardedFinish`. Test: `TestJobFinishKeepsReenqueuedJob` (both the complete and
 the fail paths).
@@ -147,9 +138,9 @@ the fail paths).
 starts could both run. Release removed the file without checking the owner.
 
 **Fix:** `AcquirePIDLock` takes `flock(LOCK_EX|LOCK_NB)` on `node.pid`. The kernel releases the
-lock when the process exits. The file is never unlinked.
+lock when the process exits (gracefully or via `Crash(p)`). The file is never unlinked.
 
-Model knob: `Atomic`. Test: `TestAcquirePIDLockIsExclusive`.
+Model knob: `Atomic` (plus `Crash(p)` action). Test: `TestAcquirePIDLockIsExclusive`.
 
 ## Deploy and behavior notes
 
@@ -166,8 +157,7 @@ Model knob: `Atomic`. Test: `TestAcquirePIDLockIsExclusive`.
 ## Modeling errors found and fixed
 
 1. **Sweep during in-flight frames.** An early run failed because `Tick` could expire the TTL
-   while frames were in flight. `Tick` now requires `Idle`. This is a timing assumption, written
-   in the spec: work in flight lasts seconds, and the TTL is 300 s.
+   while frames were in flight. `Tick` requires `Idle`. Removing the circular `Heartbeat` guard from `Tick` lets `HeartbeatSend` run when online and tracked while `Sweep` models the `isLiveRowForDevice` online TTL grace.
 2. **`NoReopenAfterEnd` was too strong.** It keyed on the node-side `ended` flag. In this trace
    the sweep closed a stale row, a reconnect snapshot in flight reopened it, and the node's
    queued close event closed it again. That replays real history in order. The property is now
@@ -189,10 +179,6 @@ Model knob: `Atomic`. Test: `TestAcquirePIDLockIsExclusive`.
 
 ## Evidence files
 
-- `results/<config>.txt`: full checker output for each config, including counterexample traces.
-- `results/go-confirm.txt`: Go replays against the pre-fix code at `66d6d1d`. They reproduced
-  F1, F2, F4, and F5. The replay sources are in `results/go-confirm-*_test.go.txt`. They use
-  the pre-fix API and are kept as a record.
-- Repo checks on this branch:
-  - `make test`: pass (Go packages with `-race`, plus 34 web tests).
-  - `make lint`: 46 issues. All 46 also exist on `f15daa9`, and this branch adds no new ones.
+- `results/<config>.txt`: full checker output for each config, including counterexample traces (gitignored under `specs/tla/results/`).
+- `results/go-confirm.txt`: historical Go replays against the pre-fix code at `66d6d1d` that reproduced F1, F2, F4, and F5.
+- Current verification: `make tla` (all 6 `*_current*.cfg` specs pass), `shellcheck specs/tla/run.sh specs/tla/run-per-property.sh`, and `make check` (`lint-go`, `web-lint`, `test-go`, `build-release-check-go`).
