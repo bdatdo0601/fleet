@@ -6,6 +6,9 @@ description: >-
   add reactions, and configure channel/emoji spawn mappings and device ACLs). Use
   when investigating Slack threads, replying on Slack, reacting to messages,
   handling slack.reaction_unmapped events, or setting up Slack channel/emoji rules.
+sync_to_fleet: true
+fleet_delivery: disk
+mcp_servers: [slacker]
 ---
 
 # Fleet Slacker (MCP)

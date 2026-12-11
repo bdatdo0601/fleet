@@ -344,8 +344,15 @@ func TestInstallBuiltinSlackerPreservesProfilesAndSkill(t *testing.T) {
 	if inst.Manifest.MCP == nil || inst.Manifest.MCP.Exposure != "all_devices" {
 		t.Fatalf("expected all_devices MCP exposure, got %+v", inst.Manifest.MCP)
 	}
-	if _, err := os.Stat(filepath.Join(inst.Dir, "skills", "fleet-slack", "SKILL.md")); err != nil {
+	skillBytes, err := os.ReadFile(filepath.Join(inst.Dir, "skills", "fleet-slack", "SKILL.md"))
+	if err != nil {
 		t.Fatalf("expected bundled fleet-slack SKILL.md: %v", err)
+	}
+	skillText := string(skillBytes)
+	for _, want := range []string{"sync_to_fleet: true", "fleet_delivery: disk", "mcp_servers: [slacker]"} {
+		if !strings.Contains(skillText, want) {
+			t.Fatalf("expected fleet-slack SKILL.md to contain %q, got:\n%s", want, skillText)
+		}
 	}
 
 	if err := AddManifestSecretsProfiles(stateDir, SlackerPluginName, "purplefish"); err != nil {
