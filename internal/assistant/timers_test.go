@@ -389,9 +389,8 @@ func TestDispatchDueTimersSilentPollMaxRunsExpiryAndTopicBinding(t *testing.T) {
 	mu.Unlock()
 
 	// Discord ping check for timer source.
-	discCfg := DiscordConfig{PingChannelID: "pings-ch"}
-	if !shouldSendDiscordPingForTurn(discCfg, EventsConfig{}, turnOptions{TriggerSource: "timer", TopicID: top.ID}, "Build #42 succeeded.", nil, false, run2Time) {
-		t.Fatal("expected shouldSendDiscordPingForTurn to return true for timer source")
+	if !shouldSendDiscordPingForTurnCore(DiscordConfig{}, EventsConfig{}, turnOptions{TriggerSource: "timer", TopicID: top.ID}, "Build #42 succeeded.", nil, false, run2Time, false) {
+		t.Fatal("expected shouldSendDiscordPingForTurnCore to return true for timer source")
 	}
 
 	// Expired timer is disabled without enqueueing.

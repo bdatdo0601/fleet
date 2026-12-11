@@ -448,9 +448,9 @@ func matchesActiveChatTarget(route, visCh, visTop, channelID, topicID string) bo
 	return true
 }
 
-func (e *Engine) hasActiveReceiptClient(now time.Time, surface, channelID, topicID string) bool {
+func (e *Engine) webPresenceState(now time.Time, surface, channelID, topicID string) (viewingTarget, activeOther bool) {
 	if e == nil || !e.hasSubscribers() {
-		return false
+		return false, false
 	}
 	e.presenceMu.Lock()
 	seen := e.webPresenceSeen
@@ -462,22 +462,26 @@ func (e *Engine) hasActiveReceiptClient(now time.Time, surface, channelID, topic
 	e.presenceMu.Unlock()
 
 	if !seen || !active || last.IsZero() || now.Sub(last) > webPresenceTTLSeconds*time.Second {
-		return false
+		return false, false
 	}
 
 	switch surface {
 	case "message":
-		return matchesActiveChatTarget(route, visCh, visTop, channelID, topicID)
-	case "approval":
-		if route == "inbox" {
-			return true
-		}
-		return matchesActiveChatTarget(route, visCh, visTop, channelID, topicID)
-	case "outbox":
-		return true
+		viewingTarget = matchesActiveChatTarget(route, visCh, visTop, channelID, topicID)
+	case "approval", "outbox":
+		viewingTarget = route == "inbox" || matchesActiveChatTarget(route, visCh, visTop, channelID, topicID)
 	default:
-		return false
+		return false, false
 	}
+	return viewingTarget, !viewingTarget
+}
+
+func (e *Engine) hasActiveReceiptClient(now time.Time, surface, channelID, topicID string) bool {
+	viewingTarget, activeOther := e.webPresenceState(now, surface, channelID, topicID)
+	if surface == "outbox" {
+		return viewingTarget || activeOther
+	}
+	return viewingTarget
 }
 
 func (e *Engine) registerReceiptWaiter(ch chan struct{}, keys ...string) {
@@ -624,18 +628,17 @@ func (e *Engine) suppressTurnPingIfRead(
 	opts turnOptions,
 	assistantMsgID int64,
 	mirrorAllowed bool,
-	sendPing *bool,
 	dec *discordDeliveryDecision,
 ) {
-	if e == nil || sendPing == nil || dec == nil {
+	if e == nil || dec == nil {
 		return
 	}
-	wouldNotify := *sendPing || (mirrorAllowed && !dec.SilentMirror)
+	wouldNotify := dec.Notify || (mirrorAllowed && !dec.SilentMirror)
 	if !wouldNotify || opts.TriggerSource == "discord" || assistantMsgID <= 0 {
 		return
 	}
 	if e.waitForMessageReadReceipt(ctx, cfg, channelID, opts.TopicID, assistantMsgID) {
-		*sendPing = false
+		dec.Notify = false
 		dec.MentionUser = false
 		dec.SilentMirror = true
 	}
@@ -677,7 +680,30 @@ func (e *Engine) dispatchApprovalNotification(ctx context.Context, ch Channel, a
 		if e.IsApprovalReadOrDecided(apr.ID) {
 			return
 		}
-		sentInteractive := e.sendApprovalToDiscord(nCtx, liveCfg, ch, apr)
+		now := time.Now()
+		pol := effectiveChannelAlertPolicy(liveCfg.Events.Alerting, ch.ID)
+		viewingTarget, activeOther := e.webPresenceState(now, "approval", apr.ChannelID, apr.TopicID)
+		dec := evaluateNotificationFlowchart(NotificationEvalInput{
+			Kind:             NotifyKindApproval,
+			ChannelID:        ch.ID,
+			TriggerSource:    triggerSource,
+			Priority:         "urgent",
+			Actionable:       true,
+			TimeSensitive:    true,
+			Urgent:           true,
+			ExplicitOptIn:    true,
+			HasDiscordCh:     resolveDiscordTargetChannelID(liveCfg.Discord, ch.ID, true) != "",
+			WebViewingTarget: viewingTarget,
+			WebActiveOther:   activeOther,
+			QuietHours:       inQuietHours(liveCfg.Events, now),
+			ChannelPolicy:    pol,
+			Now:              now,
+			BaseReason:       "approval",
+		}, liveCfg.Discord.AuthorizedUserID)
+		if dec.Action == NotifyActionDrop {
+			return
+		}
+		sentInteractive := dec.PostToDiscord && e.sendApprovalToDiscord(nCtx, liveCfg, ch, apr, dec.Silent, dec.MentionUser)
 		if !sentInteractive && allowWebhookFallback && liveCfg.Notifications.Enabled && (liveCfg.Notifications.NotifyApprovals == nil || *liveCfg.Notifications.NotifyApprovals) {
 			fields := []NotificationField{
 				{Name: "Channel", Value: "#" + cmp.Or(ch.ID, "general"), Inline: true},
@@ -711,6 +737,7 @@ func (e *Engine) dispatchApprovalNotification(ctx context.Context, ch Channel, a
 				Priority:   "urgent",
 				Title:      "Approval needed: " + apr.ToolName,
 				Summary:    apr.Summary,
+				Silent:     dec.Silent,
 				Fields:     fields,
 			})
 		}

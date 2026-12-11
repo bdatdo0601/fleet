@@ -24,7 +24,7 @@ tags: [routing, digest, notifications, timers, topics, alerting]
   - **`debounce_seconds`** (`0-600`): settle bursty events before invoking `jev`/`haiku`/`llm`.
   - **`auto_complete: true`:** automatically retires the rule (`status="completed"`) once it triggers — ideal for *"watch this until it completes"*.
   - **`mode`:** `event` (inbound stream), `schedule` (periodic check every `interval_minutes`), or `hybrid` (event trigger + periodic fallback check, e.g. *"check every 15m until done"*).
-  - **`routing_action`:** `notify` (wake + `#pings`), `wake` (channel policy), `attach_context` (silent note, 0 LLM), `resolve` (auto-resolve topic, 0 LLM), or `ignore` (suppress).
+  - **`routing_action`:** `notify` (wake + loud Discord alert), `wake` (channel policy), `attach_context` (silent note, 0 LLM), `resolve` (auto-resolve topic, 0 LLM), or `ignore` (suppress).
 - User escalations, dismissals, and mutes feed into `_agent/memory/STREAM_PREFS.md` (readable/editable via `vault_read` / `vault_write`) so Jev adapts salience and channel preferences over time.
 
 ## 4. Watches, Timers & Topic Completion

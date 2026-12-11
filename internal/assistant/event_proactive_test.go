@@ -323,8 +323,8 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	if eng.shouldDebounceImmediate(cfg.Events, routeWakeOps, events.Event{Type: "agent.handoff", Subject: "s4"}, time.Now()) {
 		t.Fatal("expected agent.handoff never debounced")
 	}
-	if !shouldSendDiscordPingForTurn(DiscordConfig{PingChannelID: "123"}, EventsConfig{}, turnOptions{TriggerSource: "agent_handoff"}, "", nil, false, time.Now()) {
-		t.Fatal("expected shouldSendDiscordPingForTurn true for agent_handoff")
+	if !shouldSendDiscordPingForTurnCore(DiscordConfig{}, EventsConfig{}, turnOptions{TriggerSource: "agent_handoff"}, "", nil, false, time.Now(), false) {
+		t.Fatal("expected shouldSendDiscordPingForTurnCore true for agent_handoff")
 	}
 
 	// 2. slack.self and github.push have 0.0 weight -> never enter pending batch.

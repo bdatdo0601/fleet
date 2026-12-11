@@ -1523,7 +1523,14 @@ func (e *Engine) finalizeMatchedNotifyJobs(ctx context.Context, cfg Config, ch C
 	}
 	title := cmp.Or(matchedNotifyJobTitles(opts.MatchedNotifyJobs), "Notification")
 	body := cmp.Or(extractNotificationHeadline(msg.Content), truncateText(strings.TrimSpace(msg.Content), 240))
-	if item, err := e.store.AddOutbox(ch.ID, priority, title, body); err == nil {
+	if item, err := e.store.AddOutboxWithOptions(OutboxInput{
+		ChannelID:     ch.ID,
+		Priority:      priority,
+		Title:         title,
+		Body:          body,
+		Actionable:    true,
+		TimeSensitive: priority == "urgent",
+	}); err == nil {
 		e.publishEvent(StreamEvent{Type: "outbox", ChannelID: ch.ID, Data: item})
 		if discordNotified || e.IsMessageRead(ch.ID, msg.ID) {
 			_ = e.store.MarkOutboxDelivered(item.ID)

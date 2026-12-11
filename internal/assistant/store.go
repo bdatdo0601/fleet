@@ -124,14 +124,17 @@ CREATE INDEX IF NOT EXISTS idx_assistant_approvals_status
   ON assistant_approvals(status, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS assistant_outbox (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  channel_id   TEXT NOT NULL,
-  priority     TEXT NOT NULL DEFAULT 'normal',
-  title        TEXT NOT NULL DEFAULT '',
-  body         TEXT NOT NULL,
-  delivered    INTEGER NOT NULL DEFAULT 0,
-  created_at   TEXT NOT NULL,
-  delivered_at TEXT NOT NULL DEFAULT ''
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel_id     TEXT NOT NULL,
+  priority       TEXT NOT NULL DEFAULT 'normal',
+  title          TEXT NOT NULL DEFAULT '',
+  body           TEXT NOT NULL,
+  actionable     INTEGER NOT NULL DEFAULT 0,
+  time_sensitive INTEGER NOT NULL DEFAULT 0,
+  expires_at     TEXT NOT NULL DEFAULT '',
+  delivered      INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL,
+  delivered_at   TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS assistant_frontier_grants (
@@ -520,14 +523,28 @@ type Approval struct {
 
 // OutboxItem records a proactive assistant notification.
 type OutboxItem struct {
-	ID          int64  `json:"id"`
-	ChannelID   string `json:"channel_id"`
-	Priority    string `json:"priority"`
-	Title       string `json:"title,omitempty"`
-	Body        string `json:"body"`
-	Delivered   bool   `json:"delivered"`
-	CreatedAt   string `json:"created_at"`
-	DeliveredAt string `json:"delivered_at,omitempty"`
+	ID            int64  `json:"id"`
+	ChannelID     string `json:"channel_id"`
+	Priority      string `json:"priority"`
+	Title         string `json:"title,omitempty"`
+	Body          string `json:"body"`
+	Actionable    bool   `json:"actionable,omitempty"`
+	TimeSensitive bool   `json:"time_sensitive,omitempty"`
+	ExpiresAt     string `json:"expires_at,omitempty"`
+	Delivered     bool   `json:"delivered"`
+	CreatedAt     string `json:"created_at"`
+	DeliveredAt   string `json:"delivered_at,omitempty"`
+}
+
+// OutboxInput configures an outbound proactive notification stored in assistant_outbox.
+type OutboxInput struct {
+	ChannelID     string
+	Priority      string
+	Title         string
+	Body          string
+	Actionable    bool
+	TimeSensitive bool
+	ExpiresAt     string
 }
 
 // FrontierGrant represents a context-scoped auto-approval grant for frontier model turns on a channel topic.
@@ -653,6 +670,21 @@ func OpenStore(path string) (*Store, error) {
 	return s, nil
 }
 
+func migrateOutboxSchema(db *sql.DB) error {
+	for _, spec := range []struct {
+		col, def string
+	}{
+		{"actionable", "INTEGER NOT NULL DEFAULT 0"},
+		{"time_sensitive", "INTEGER NOT NULL DEFAULT 0"},
+		{"expires_at", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := ensureColumn(db, "assistant_outbox", spec.col, spec.def); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func ensureV2Schema(db *sql.DB) error {
 	var ver string
 	err := db.QueryRow(`SELECT value FROM assistant_meta WHERE key = 'schema_version'`).Scan(&ver)
@@ -661,6 +693,9 @@ func ensureV2Schema(db *sql.DB) error {
 			return err
 		}
 		if err := migrateTopicsSchema(db); err != nil {
+			return err
+		}
+		if err := migrateOutboxSchema(db); err != nil {
 			return err
 		}
 		return migrateRunsSchema(db)
@@ -702,7 +737,10 @@ func ensureV2Schema(db *sql.DB) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	return migrateTopicsSchema(db)
+	if err := migrateTopicsSchema(db); err != nil {
+		return err
+	}
+	return migrateOutboxSchema(db)
 }
 
 // Close closes the underlying SQLite connection.
@@ -2319,27 +2357,57 @@ func (s *Store) DeleteFrontierGrant(channelID string) error {
 	return s.DeleteTopicFrontierGrant(channelID, "")
 }
 
-// AddOutbox stores an outbound proactive notification.
+// AddOutbox stores an outbound proactive notification with priority-inferred metadata.
 func (s *Store) AddOutbox(channelID, priority, title, body string) (OutboxItem, error) {
+	cleanPriority := strings.ToLower(cmp.Or(strings.TrimSpace(priority), "normal"))
+	return s.AddOutboxWithOptions(OutboxInput{
+		ChannelID:     channelID,
+		Priority:      cleanPriority,
+		Title:         title,
+		Body:          body,
+		Actionable:    cleanPriority != "low",
+		TimeSensitive: cleanPriority == "urgent",
+	})
+}
+
+// AddOutboxWithOptions stores an outbound proactive notification with explicit actionability and expiry metadata.
+func (s *Store) AddOutboxWithOptions(in OutboxInput) (OutboxItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := registry.NowISO()
+	ch := cmp.Or(strings.TrimSpace(in.ChannelID), "briefing")
+	prio := strings.ToLower(cmp.Or(strings.TrimSpace(in.Priority), "normal"))
+	if prio != "low" && prio != "urgent" {
+		prio = "normal"
+	}
+	actInt := 0
+	if in.Actionable {
+		actInt = 1
+	}
+	tsInt := 0
+	if in.TimeSensitive {
+		tsInt = 1
+	}
+	exp := strings.TrimSpace(in.ExpiresAt)
 	res, err := s.db.Exec(
-		`INSERT INTO assistant_outbox(channel_id, priority, title, body, delivered, created_at, delivered_at)
-		 VALUES (?, ?, ?, ?, 0, ?, '')`,
-		cmp.Or(channelID, "briefing"), cmp.Or(priority, "normal"), title, body, now,
+		`INSERT INTO assistant_outbox(channel_id, priority, title, body, actionable, time_sensitive, expires_at, delivered, created_at, delivered_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, '')`,
+		ch, prio, in.Title, in.Body, actInt, tsInt, exp, now,
 	)
 	if err != nil {
 		return OutboxItem{}, err
 	}
 	id, _ := res.LastInsertId()
 	return OutboxItem{
-		ID:        id,
-		ChannelID: cmp.Or(channelID, "briefing"),
-		Priority:  cmp.Or(priority, "normal"),
-		Title:     title,
-		Body:      body,
-		CreatedAt: now,
+		ID:            id,
+		ChannelID:     ch,
+		Priority:      prio,
+		Title:         in.Title,
+		Body:          in.Body,
+		Actionable:    in.Actionable,
+		TimeSensitive: in.TimeSensitive,
+		ExpiresAt:     exp,
+		CreatedAt:     now,
 	}, nil
 }
 
@@ -2350,7 +2418,7 @@ func (s *Store) ListOutbox(limit int, undeliveredOnly bool) ([]OutboxItem, error
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	query := `SELECT id, channel_id, priority, title, body, delivered, created_at, delivered_at FROM assistant_outbox`
+	query := `SELECT id, channel_id, priority, title, body, actionable, time_sensitive, expires_at, delivered, created_at, delivered_at FROM assistant_outbox`
 	if undeliveredOnly {
 		query += ` WHERE delivered = 0`
 	}
@@ -2363,10 +2431,12 @@ func (s *Store) ListOutbox(limit int, undeliveredOnly bool) ([]OutboxItem, error
 	var out []OutboxItem
 	for rows.Next() {
 		var it OutboxItem
-		var del int
-		if err := rows.Scan(&it.ID, &it.ChannelID, &it.Priority, &it.Title, &it.Body, &del, &it.CreatedAt, &it.DeliveredAt); err != nil {
+		var act, ts, del int
+		if err := rows.Scan(&it.ID, &it.ChannelID, &it.Priority, &it.Title, &it.Body, &act, &ts, &it.ExpiresAt, &del, &it.CreatedAt, &it.DeliveredAt); err != nil {
 			return nil, err
 		}
+		it.Actionable = act != 0
+		it.TimeSensitive = ts != 0
 		it.Delivered = del != 0
 		out = append(out, it)
 	}

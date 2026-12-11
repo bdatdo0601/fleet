@@ -153,7 +153,6 @@ export async function syncDiscordChannelsAction(form: SettingsFormState) {
     const res = await api<{
       sync?: {
         guild_id?: string;
-        ping_channel_id?: string;
         channels?: Record<string, string>;
         created_in_discord?: JsonValue[];
         adopted_in_discord?: JsonValue[];
@@ -164,10 +163,6 @@ export async function syncDiscordChannelsAction(form: SettingsFormState) {
 
     if (s.guild_id) {
       form.discGuildId = s.guild_id;
-    }
-
-    if (s.ping_channel_id) {
-      form.discPingId = s.ping_channel_id;
     }
 
     if (s.channels) {

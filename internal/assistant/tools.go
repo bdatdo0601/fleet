@@ -484,7 +484,12 @@ func fleetOpsToolSpecs() []ToolSpec {
 		})),
 		makeToolSpec("timer_cancel", "Delete a scheduled timer by id.", schemaObj(map[string]any{"id": strProp("Timer ID")}, "id")),
 		makeToolSpec("outbox_notify", "Queue a proactive notification card/outbox item.", schemaObj(map[string]any{
-			"title": strProp("Short title"), "body": strProp("Notification body"), "priority": strProp("low|normal|urgent"),
+			"title":              strProp("Short title"),
+			"body":               strProp("Notification body"),
+			"priority":           strProp("low|normal|urgent"),
+			"actionable":         boolProp("Whether the item requires user action (defaults to true for normal/urgent, false for low)"),
+			"time_sensitive":     boolProp("Whether the item is time-sensitive (defaults to true for urgent)"),
+			"expires_in_minutes": intProp("Optional expiration window in minutes; expired items are dropped instead of delivered"),
 		}, "body")),
 	}
 }
@@ -557,7 +562,7 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"topic_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of topic IDs or $slugs for batch resolution"},
 		}, "reason")),
 		makeToolSpec("set_turn_alert", "Explicitly set Discord/channel notification loudness for the current assistant turn (overrides default smart gating for this reply).", schemaObj(map[string]any{
-			"level":  strProp("silent (quiet channel mirror, no ping), channel (audible in channel only, no #pings), ping (post concise alert in #pings), or urgent (red urgent #pings + @mention)"),
+			"level":  strProp("silent (flags: 4096 quiet mirror), channel (loud notification in channel), ping (loud notification in channel), or urgent (loud + @mention)"),
 			"reason": strProp("Short reason for choosing this alert level"),
 		}, "level")),
 		makeToolSpec("speech_vocabulary_add", "Save domain terms, project names, or proper nouns to shared speech-recognition vocabulary so watch voice input and whisper-cli recognize them accurately.", schemaObj(map[string]any{
@@ -1753,7 +1758,31 @@ func (e *Engine) dispatchAutomationTool(ctx context.Context, name string, args m
 		}
 		return map[string]bool{"ok": true}, nil
 	case "outbox_notify":
-		item, err := e.store.AddOutbox(tctx.ChannelID, cmp.Or(strArg(args, "priority"), "normal"), strArg(args, "title"), strArg(args, "body"))
+		prio := strings.ToLower(cmp.Or(strings.TrimSpace(strArg(args, "priority")), "normal"))
+		if prio != "low" && prio != "urgent" {
+			prio = "normal"
+		}
+		actionable := prio != "low"
+		if _, has := args["actionable"]; has {
+			actionable = boolArg(args, "actionable")
+		}
+		timeSensitive := prio == "urgent"
+		if _, has := args["time_sensitive"]; has {
+			timeSensitive = boolArg(args, "time_sensitive")
+		}
+		var expiresAt string
+		if expMins := intArg(args, "expires_in_minutes", 0); expMins > 0 {
+			expiresAt = time.Now().UTC().Add(time.Duration(expMins) * time.Minute).Format(time.RFC3339)
+		}
+		item, err := e.store.AddOutboxWithOptions(OutboxInput{
+			ChannelID:     tctx.ChannelID,
+			Priority:      prio,
+			Title:         strArg(args, "title"),
+			Body:          strArg(args, "body"),
+			Actionable:    actionable,
+			TimeSensitive: timeSensitive,
+			ExpiresAt:     expiresAt,
+		})
 		if err != nil {
 			return nil, err
 		}

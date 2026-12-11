@@ -5678,16 +5678,8 @@ func (e *Engine) dispatchNotification(ctx context.Context, n Notification) error
 	return e.activeNotifier(cfg.Notifications).Send(ctx, n)
 }
 
-func outboxAllowsQuietHoursBypass(cfg Config, item OutboxItem) bool {
-	if !strings.EqualFold(strings.TrimSpace(item.Priority), "urgent") {
-		return false
-	}
-	pol := effectiveChannelAlertPolicy(cfg.Events.Alerting, item.ChannelID)
-	return boolPtrVal(pol.AllowQuietHoursBypass, false)
-}
-
 func canDeliverOutboxExternally(cfg Config, item OutboxItem) bool {
-	if cfg.Discord.Enabled && item.ChannelID != "events" && resolvePingDiscordChannelID(cfg.Discord, item.ChannelID) != "" {
+	if cfg.Discord.Enabled && item.ChannelID != "events" && resolveDiscordTargetChannelID(cfg.Discord, item.ChannelID, true) != "" {
 		return true
 	}
 	return cfg.Notifications.Enabled && priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority)
@@ -5763,11 +5755,27 @@ func (e *Engine) dispatchOutboxNotification(ctx context.Context, item OutboxItem
 	e.dispatchOutboxNotificationAt(ctx, item, time.Now())
 }
 
-func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxItem, now time.Time) {
-	cfg := e.Config()
-	if inQuietHours(cfg.Events, now) && !outboxAllowsQuietHoursBypass(cfg, item) {
-		e.logOutboxDeferredOnce(item)
+func (e *Engine) expireOutboxItem(item OutboxItem) {
+	if e == nil || e.store == nil || item.ID <= 0 {
 		return
+	}
+	e.warnErr("mark expired outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
+	e.clearOutboxTracking(item.ID)
+	headline := cmp.Or(strings.TrimSpace(item.Title), truncateText(strings.TrimSpace(item.Body), 80), "Notification")
+	e.appendSystemChannelNotice("events", "event:outbox",
+		fmt.Sprintf("[OUTBOX] expired #%s (%s): %s", item.ChannelID, cmp.Or(item.Priority, "normal"), headline))
+}
+
+func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxItem, now time.Time) {
+	var expiresAt time.Time
+	if strings.TrimSpace(item.ExpiresAt) != "" {
+		if exp, ok := parseMessageTime(item.ExpiresAt); ok {
+			expiresAt = exp
+			if !now.Before(expiresAt) {
+				e.expireOutboxItem(item)
+				return
+			}
+		}
 	}
 	if !e.claimOutboxInFlight(item.ID) {
 		return
@@ -5778,6 +5786,7 @@ func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxIt
 		return
 	}
 
+	cfg := e.Config()
 	reqCtx, cancel := context.WithTimeout(ctx, e.readReceiptGraceDuration(cfg)+15*time.Second)
 	defer cancel()
 	if e.waitForOutboxReadReceipt(reqCtx, cfg, item) {
@@ -5785,7 +5794,45 @@ func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxIt
 		e.clearOutboxTracking(item.ID)
 		return
 	}
-	if e.sendOutboxToDiscord(reqCtx, cfg, item) {
+
+	prio := strings.ToLower(cmp.Or(strings.TrimSpace(item.Priority), "normal"))
+	pol := effectiveChannelAlertPolicy(cfg.Events.Alerting, item.ChannelID)
+	viewingTarget, activeOther := e.webPresenceState(now, "outbox", item.ChannelID, "")
+	dec := evaluateNotificationFlowchart(NotificationEvalInput{
+		Kind:             NotifyKindOutbox,
+		ChannelID:        item.ChannelID,
+		TriggerSource:    "outbox",
+		Priority:         prio,
+		Actionable:       item.Actionable,
+		TimeSensitive:    item.TimeSensitive,
+		Urgent:           prio == "urgent",
+		FYI:              prio == "low",
+		HasDiscordCh:     resolveDiscordTargetChannelID(cfg.Discord, item.ChannelID, true) != "",
+		MirrorAllowed:    true,
+		WebViewingTarget: viewingTarget,
+		WebActiveOther:   activeOther,
+		QuietHours:       inQuietHours(cfg.Events, now),
+		ChannelPolicy:    pol,
+		Now:              now,
+		ExpiresAt:        expiresAt,
+		BaseReason:       "outbox",
+	}, cfg.Discord.AuthorizedUserID)
+
+	switch dec.Action {
+	case NotifyActionDrop:
+		if dec.Expired {
+			e.expireOutboxItem(item)
+		} else {
+			e.warnErr("mark dropped outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
+			e.clearOutboxTracking(item.ID)
+		}
+		return
+	case NotifyActionDefer:
+		e.logOutboxDeferredOnce(item)
+		return
+	}
+
+	if cfg.Discord.Enabled && e.sendOutboxToDiscord(reqCtx, cfg, item, dec) {
 		e.warnErr("mark outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
 		e.clearOutboxTracking(item.ID)
 		return
@@ -5803,6 +5850,7 @@ func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxIt
 		Priority:  item.Priority,
 		Title:     cmp.Or(item.Title, "Assistant Notification"),
 		Summary:   item.Body,
+		Silent:    dec.Silent,
 	}); err == nil {
 		e.warnErr("mark outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
 		e.clearOutboxTracking(item.ID)
@@ -5829,11 +5877,18 @@ func (e *Engine) FlushDeferredOutboxNotifications(ctx context.Context, now time.
 
 	sent := 0
 	for _, item := range items {
-		if sent >= 10 {
-			break
+		if strings.TrimSpace(item.ExpiresAt) != "" {
+			if exp, ok := parseMessageTime(item.ExpiresAt); ok && !now.Before(exp) {
+				e.expireOutboxItem(item)
+				continue
+			}
 		}
 		if createdAt, ok := parseMessageTime(item.CreatedAt); ok && now.Sub(createdAt) > 24*time.Hour {
+			e.expireOutboxItem(item)
 			continue
+		}
+		if sent >= 10 {
+			break
 		}
 		if !canDeliverOutboxExternally(cfg, item) {
 			continue

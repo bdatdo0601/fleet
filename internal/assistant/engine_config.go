@@ -50,8 +50,7 @@ func isZeroDiscordConfig(d DiscordConfig) bool {
 	return d.AllowApprovals == nil && d.MirrorWebTurns == nil && d.SilentWebMirrors == nil &&
 		d.AutoSyncChannels == nil && !d.Enabled && !d.AutoApprove &&
 		d.BotTokenOPRef == "" && d.AuthorizedUserID == "" && d.GuildID == "" &&
-		d.CategoryName == "" && d.PingChannelID == "" && d.PingChannelName == "" &&
-		d.AsyncPingMinSeconds == 0 && len(d.Channels) == 0 && d.FleetBaseURL == ""
+		d.CategoryName == "" && d.AsyncPingMinSeconds == 0 && len(d.Channels) == 0 && d.FleetBaseURL == ""
 }
 
 func isZeroSandboxConfig(s SandboxConfig) bool {
@@ -369,7 +368,7 @@ func (e *Engine) SetAutoApprove(global, discord *bool) (ConfigView, error) {
 	return view, nil
 }
 
-func (e *Engine) persistDiscordMapping(guildID, pingChannelID string, channels map[string]string) error {
+func (e *Engine) persistDiscordMapping(guildID string, channels map[string]string) error {
 	e.configWriteMu.Lock()
 	defer e.configWriteMu.Unlock()
 
@@ -378,9 +377,6 @@ func (e *Engine) persistDiscordMapping(guildID, pingChannelID string, channels m
 	next := e.cfg
 	if guildID != "" {
 		next.Discord.GuildID = guildID
-	}
-	if pingChannelID != "" {
-		next.Discord.PingChannelID = pingChannelID
 	}
 	next.Discord.Channels = maps.Clone(channels)
 	next = NormalizeConfig(next)

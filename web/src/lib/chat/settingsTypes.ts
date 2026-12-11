@@ -117,8 +117,6 @@ export interface AssistantConfig {
     authorized_user_id?: string;
     guild_id?: string;
     category_name?: string;
-    ping_channel_name?: string;
-    ping_channel_id?: string;
     auto_sync_channels?: boolean;
     channels?: { [key: string]: string };
     allow_approvals?: boolean;
@@ -242,8 +240,6 @@ export interface SettingsFormState {
   discUserId: string;
   discGuildId: string;
   discCategoryName: string;
-  discPingName: string;
-  discPingId: string;
   discAsyncPingSec: string;
   discChannelsJson: string;
   sbEnabled: boolean;

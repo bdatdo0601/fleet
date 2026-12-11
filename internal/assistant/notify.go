@@ -33,6 +33,7 @@ type Notification struct {
 	Title      string              `json:"title"`
 	Summary    string              `json:"summary"`
 	DeepLink   string              `json:"deep_link,omitempty"`
+	Silent     bool                `json:"silent,omitempty"`
 	Fields     []NotificationField `json:"fields,omitempty"`
 }
 
@@ -194,6 +195,9 @@ func (d *DiscordWebhookNotifier) Send(ctx context.Context, n Notification) error
 			"footer":      map[string]string{"text": "Fleet Always-On Assistant · Read-only alerts"},
 			"timestamp":   time.Now().UTC().Format(time.RFC3339),
 		}},
+	}
+	if n.Silent {
+		payload["flags"] = 1 << 12
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
