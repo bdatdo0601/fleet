@@ -111,16 +111,16 @@ Run the deploy script carefully.
 		t.Fatalf("unexpected local_mcp_servers: %+v", sk.LocalMCPServers)
 	}
 
-	if ok, del := MatchSkillForNode(sk, []string{"work"}); ok || del != "" {
+	if ok, del := MatchSkillForNodeWithProfile(sk, []string{"work"}, true); ok || del != "" {
 		t.Fatalf("expected unmatched node not to receive skill, got ok=%v del=%q", ok, del)
 	}
-	if ok, del := MatchSkillForNode(sk, []string{"deploy-host"}); !ok || del != "mcp" {
+	if ok, del := MatchSkillForNodeWithProfile(sk, []string{"deploy-host"}, true); !ok || del != "mcp" {
 		t.Fatalf("expected matched node with delivery=mcp, got ok=%v del=%q", ok, del)
 	}
 
 	// Legacy sync_to_fleet defaults to disk delivery.
 	legacySk := ParseSkillFrontmatter("daily", "---\nname: daily\nsync_to_fleet: true\n---\nHello\n")
-	if ok, del := MatchSkillForNode(legacySk, nil); !ok || del != "disk" {
+	if ok, del := MatchSkillForNodeWithProfile(legacySk, nil, true); !ok || del != "disk" {
 		t.Fatalf("expected legacy sync_to_fleet to match with disk delivery, got ok=%v del=%q", ok, del)
 	}
 
@@ -132,5 +132,30 @@ Run the deploy script carefully.
 	}
 	if strings.Contains(sanitized, "sync_to_fleet") || strings.Contains(sanitized, "fleet_tags") {
 		t.Fatalf("expected sync_to_fleet and fleet_tags stripped, got:\n%s", sanitized)
+	}
+}
+
+func TestMatchSkillForNodeWithProfileCeilings(t *testing.T) {
+	t.Parallel()
+
+	personalSk := ParseSkillFrontmatter("gsuite", "---\nname: gsuite\nsync_to_fleet: true\nexposure: personal_devices\n---\nBody\n")
+	if ok, _ := MatchSkillForNodeWithProfile(personalSk, []string{"work"}, false); ok {
+		t.Fatal("expected personal_devices skill to be blocked on non-personal node")
+	}
+	if ok, del := MatchSkillForNodeWithProfile(personalSk, nil, true); !ok || del != "disk" {
+		t.Fatalf("expected personal_devices skill delivered as disk on personal node, got ok=%v del=%q", ok, del)
+	}
+
+	reqPersonalSk := ParseSkillFrontmatter("tagged-personal", "---\nname: tagged-personal\nfleet_tags: [laptop]\nrequire_personal: true\n---\nBody\n")
+	if ok, _ := MatchSkillForNodeWithProfile(reqPersonalSk, []string{"laptop"}, false); ok {
+		t.Fatal("expected require_personal=true skill to be blocked on non-personal node")
+	}
+	if ok, del := MatchSkillForNodeWithProfile(reqPersonalSk, []string{"laptop"}, true); !ok || del != "mcp" {
+		t.Fatalf("expected require_personal=true skill allowed on matching personal node, got ok=%v del=%q", ok, del)
+	}
+
+	assistantOnlySk := ParseSkillFrontmatter("internal-only", "---\nname: internal-only\nsync_to_fleet: true\nexposure: assistant_only\n---\nBody\n")
+	if ok, _ := MatchSkillForNodeWithProfile(assistantOnlySk, []string{"*"}, true); ok {
+		t.Fatal("expected assistant_only skill never delivered to nodes")
 	}
 }

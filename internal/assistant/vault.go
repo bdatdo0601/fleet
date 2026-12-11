@@ -41,6 +41,9 @@ var skillSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 type Skill struct {
 	Name            string           `json:"name"`
 	Description     string           `json:"description"`
+	PluginName      string           `json:"plugin_name,omitempty"`
+	Exposure        string           `json:"exposure,omitempty"`
+	RequirePersonal *bool            `json:"require_personal,omitempty"`
 	Model           string           `json:"model,omitempty"`
 	Approval        string           `json:"approval,omitempty"`
 	SyncToFleet     bool             `json:"sync_to_fleet,omitempty"`
@@ -480,6 +483,19 @@ func applyFrontmatterField(sk *Skill, k, val string) string {
 		sk.Model = val
 	case "approval":
 		sk.Approval = val
+	case "exposure":
+		clean := strings.ToLower(strings.TrimSpace(val))
+		if clean == ExposureAssistantOnly || clean == ExposurePersonalDevices || clean == ExposureAllDevices || clean == ExposureTagged {
+			sk.Exposure = clean
+		}
+	case "require_personal":
+		if strings.EqualFold(val, "true") {
+			v := true
+			sk.RequirePersonal = &v
+		} else if strings.EqualFold(val, "false") {
+			v := false
+			sk.RequirePersonal = &v
+		}
 	case "sync_to_fleet":
 		sk.SyncToFleet = strings.EqualFold(val, "true")
 	case "fleet_delivery":
@@ -532,8 +548,19 @@ func applyFrontmatterListField(sk *Skill, k, val string) string {
 	return ""
 }
 
-// MatchSkillForNode reports whether sk should be delivered to a node with effectiveTags and its delivery mode ("mcp" or "disk").
-func MatchSkillForNode(sk Skill, effectiveTags []string) (bool, string) {
+// MatchSkillForNodeWithProfile enforces exposure/personal ceilings before matching tags for delivery ("mcp" or "disk").
+func MatchSkillForNodeWithProfile(sk Skill, effectiveTags []string, isPersonal bool) (bool, string) {
+	switch sk.Exposure {
+	case ExposureAssistantOnly:
+		return false, ""
+	case ExposurePersonalDevices:
+		if !isPersonal {
+			return false, ""
+		}
+	}
+	if sk.RequirePersonal != nil && *sk.RequirePersonal && !isPersonal {
+		return false, ""
+	}
 	if sk.SyncToFleet {
 		return true, cmp.Or(sk.FleetDelivery, "disk")
 	}
@@ -592,6 +619,17 @@ func (v *Vault) extraSkillBundleMap() map[string]PluginSkillBundle {
 		}
 	}
 	return out
+}
+
+func applyPluginSkillBundleDefaults(sk Skill, b PluginSkillBundle) Skill {
+	sk.PluginName = b.PluginName
+	if sk.Exposure == "" && b.Exposure != "" {
+		sk.Exposure = b.Exposure
+	}
+	if sk.RequirePersonal == nil && b.RequirePersonal != nil {
+		sk.RequirePersonal = cloneBoolPtr(b.RequirePersonal, nil)
+	}
+	return sk
 }
 
 func sortedSkillBundleFileKeys(files map[string]string) []string {
@@ -681,7 +719,7 @@ func (v *Vault) ListSkills() ([]Skill, error) {
 		if seen[slug] {
 			continue
 		}
-		sk := ParseSkillFrontmatter(slug, b.Content)
+		sk := applyPluginSkillBundleDefaults(ParseSkillFrontmatter(slug, b.Content), b)
 		sk.Name = slug
 		sk.Path = "_skills/" + slug + "/SKILL.md"
 		sk.Files = sortedSkillBundleFileKeys(b.Files)
@@ -714,7 +752,7 @@ func (v *Vault) GetSkill(name string) (Skill, error) {
 			return sk, nil
 		}
 		if b, ok := v.extraSkillBundleMap()[strings.ToLower(slug)]; ok {
-			sk := ParseSkillFrontmatter(slug, b.Content)
+			sk := applyPluginSkillBundleDefaults(ParseSkillFrontmatter(slug, b.Content), b)
 			sk.Name = slug
 			sk.Path = rel
 			sk.Content = b.Content

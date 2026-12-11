@@ -26,6 +26,7 @@ import type {
   PluginFilterMode,
   PluginManifest,
   PluginMCPConfig,
+  PluginNamedMCPConfig,
   PluginSecretFieldSpec,
   PluginSecretsConfig,
   PluginServiceConfig,
@@ -175,7 +176,44 @@ function decodeMCPConfig(mcp: JsonObject | null) {
     transport: getStringProp(mcp, 'transport') || undefined,
     exposure: getStringProp(mcp, 'exposure') || undefined,
     tags: decodeStringArray(mcp, 'tags'),
+    require_personal: isBoolean(mcp.require_personal) ? mcp.require_personal : undefined,
+    repos: decodeStringArray(mcp, 'repos'),
+    load_mode: getStringProp(mcp, 'load_mode') || undefined,
+    approval_policy: getStringProp(mcp, 'approval_policy') || undefined,
+    require_approval_tools: decodeStringArray(mcp, 'require_approval_tools'),
   } satisfies PluginMCPConfig;
+}
+
+function decodeNamedMCPServers(raw: ReturnType<typeof getArrayProp>) {
+  const out: PluginNamedMCPConfig[] = [];
+
+  for (const item of raw) {
+    if (!isJsonObject(item)) {
+      continue;
+    }
+
+    const name = getStringProp(item, 'name');
+    const url = getStringProp(item, 'url');
+
+    if (!(name && url)) {
+      continue;
+    }
+
+    out.push({
+      name,
+      url,
+      transport: getStringProp(item, 'transport') || undefined,
+      exposure: getStringProp(item, 'exposure') || undefined,
+      tags: decodeStringArray(item, 'tags'),
+      require_personal: isBoolean(item.require_personal) ? item.require_personal : undefined,
+      repos: decodeStringArray(item, 'repos'),
+      load_mode: getStringProp(item, 'load_mode') || undefined,
+      approval_policy: getStringProp(item, 'approval_policy') || undefined,
+      require_approval_tools: decodeStringArray(item, 'require_approval_tools'),
+    });
+  }
+
+  return out;
 }
 
 function decodeStreamSources(raw: ReturnType<typeof getArrayProp>) {
@@ -274,6 +312,7 @@ function decodeManifest(m: JsonObject | null) {
     aws: decodeAWSConfig(getObjectProp(m, 'aws')),
     edge: decodeEdgeConfig(getObjectProp(m, 'edge')),
     mcp: decodeMCPConfig(getObjectProp(m, 'mcp')),
+    mcp_servers: decodeNamedMCPServers(getArrayProp(m, 'mcp_servers')),
     events: decodeEventsConfig(getObjectProp(m, 'events')),
     conversation: decodeConversationConfig(getObjectProp(m, 'conversation')),
     storage: decodeStorageConfig(getObjectProp(m, 'storage')),
@@ -424,6 +463,7 @@ function matchesPluginQuery(plugin: InstalledPlugin, query: string) {
     m.source || '',
     m.edge?.subdomain || '',
     m.mcp?.url || '',
+    ...(m.mcp_servers || []).flatMap((s) => [s.name, s.url]),
     ...(m.skills || []),
   ];
 
@@ -476,8 +516,10 @@ export function buildPluginCapabilityBadges(plugin: InstalledPlugin) {
     badges.push({ text: `store:${colCount}`, variant: 'ok' });
   }
 
-  if (m.mcp?.url) {
-    badges.push({ text: 'mcp', variant: 'info' });
+  const mcpCount = (m.mcp?.url ? 1 : 0) + (m.mcp_servers?.length || 0);
+
+  if (mcpCount > 0) {
+    badges.push({ text: mcpCount > 1 ? `mcp:${mcpCount}` : 'mcp', variant: 'info' });
   }
 
   if (hasPluginEvents(m.events)) {

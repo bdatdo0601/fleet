@@ -333,6 +333,8 @@
         {:else}
           {#each visibleSkills as sk (sk.name)}
             {@const hasMetaBadges =
+              Boolean(sk.plugin_name) ||
+              Boolean(sk.exposure) ||
               Boolean(sk.sync_to_fleet) ||
               Boolean(sk.fleet_delivery) ||
               Boolean(sk.fleet_tags && sk.fleet_tags.length > 0) ||
@@ -362,6 +364,12 @@
               <div class="text-[12px] text-text-soft mb-2">{sk.description || "(no description)"}</div>
               {#if hasMetaBadges}
                 <div class="flex flex-wrap items-center gap-1.5">
+                  {#if sk.plugin_name}
+                    <Badge text={`plugin:${sk.plugin_name}`} variant="info" />
+                  {/if}
+                  {#if sk.exposure}
+                    <Badge text={`scope:${sk.exposure}`} variant="neutral" />
+                  {/if}
                   {#if sk.sync_to_fleet}
                     <Badge text="sync_to_fleet" variant="ok" />
                   {/if}

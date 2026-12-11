@@ -165,9 +165,13 @@ func printPluginInstallSummary(cio *IO, inst plugins.InstalledPlugin, relState p
 	if inst.Manifest.Service != nil {
 		cio.printf("  upstream:       %s (health=%s)\n", inst.Manifest.Service.Upstream, inst.Manifest.Service.Health)
 	}
-	if inst.Manifest.MCP != nil {
-		exp := cmp.Or(inst.Manifest.MCP.Exposure, "personal_devices")
-		cio.printf("  mcp endpoint:   %s (%s, exposure=%s)\n", inst.Manifest.MCP.URL, inst.Manifest.MCP.Transport, exp)
+	for _, srv := range inst.Manifest.AllMCPServers() {
+		exp := cmp.Or(srv.Exposure, "personal_devices")
+		if srv.LoadMode != "" {
+			cio.printf("  mcp endpoint:   %s -> %s (%s, exposure=%s, load_mode=%s)\n", srv.Name, srv.URL, srv.Transport, exp, srv.LoadMode)
+		} else {
+			cio.printf("  mcp endpoint:   %s -> %s (%s, exposure=%s)\n", srv.Name, srv.URL, srv.Transport, exp)
+		}
 	}
 	if inst.Manifest.Events != nil && len(inst.Manifest.Events.StreamSources) > 0 {
 		cio.printf("  stream sources: %d\n", len(inst.Manifest.Events.StreamSources))

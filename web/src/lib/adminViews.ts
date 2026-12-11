@@ -128,6 +128,9 @@ export interface MobileApprovalResponse {
 export interface SkillRecord {
   name: string;
   description?: string;
+  plugin_name?: string;
+  exposure?: string;
+  require_personal?: boolean;
   content?: string;
   model?: string;
   sync_to_fleet?: boolean;
@@ -337,6 +340,8 @@ export function filterSkills(skills: SkillRecord[], query: string) {
     [
       sk.name,
       sk.description,
+      sk.plugin_name,
+      sk.exposure,
       sk.model,
       sk.fleet_delivery,
       ...(sk.tags || []),
