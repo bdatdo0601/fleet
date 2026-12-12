@@ -2,13 +2,18 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/plugins"
 )
 
@@ -43,7 +48,8 @@ func installServerStorePlugin(t *testing.T, stateDir string) {
       "posts": {
         "schema": "schemas/post.schema.json",
         "search_fields": ["title", "summary", "tags"],
-        "filter_fields": ["published", "tags"]
+        "filter_fields": ["published", "tags"],
+        "emit_events": true
       }
     }
   }
@@ -89,7 +95,7 @@ func TestPluginStoreHTTPRoutesAndEvents(t *testing.T) {
 		t.Fatalf("expected 400 for invalid schema payload, got %d (%s)", st, body)
 	}
 
-	// PUT valid published and draft records.
+	// PUT valid published and draft records; identical repeat PUT does not emit a second event.
 	st, _, body = doRawReq(
 		t,
 		srv.URL+"/v1/plugins/big-boi/store/posts/typst-resume",
@@ -100,6 +106,17 @@ func TestPluginStoreHTTPRoutesAndEvents(t *testing.T) {
 	)
 	if st != http.StatusOK {
 		t.Fatalf("PUT typst-resume status = %d: %s", st, body)
+	}
+	st, _, body = doRawReq(
+		t,
+		srv.URL+"/v1/plugins/big-boi/store/posts/typst-resume",
+		http.MethodPut,
+		`{"tags":["go","typst"],"published":true,"summary":"US Letter packer","title":"Typst Auto Packer"}`,
+		nil,
+		"",
+	)
+	if st != http.StatusOK {
+		t.Fatalf("repeat PUT typst-resume status = %d: %s", st, body)
 	}
 	st, _, body = doRawReq(
 		t,
@@ -245,7 +262,7 @@ func TestPluginStoreManagerCloseAllAndServerShutdown(t *testing.T) {
 	}
 }
 
-func TestPluginStoreEmitEventsOptOut(t *testing.T) {
+func TestPluginStoreEmitEventsOptInAndNoOpSkip(t *testing.T) {
 	t.Parallel()
 	f, srv, _ := setupTestServer(t)
 
@@ -272,12 +289,16 @@ func TestPluginStoreEmitEventsOptOut(t *testing.T) {
   "events": { "emits_prefix": "bigboi" },
   "storage": {
     "collections": {
-      "posts": {
+      "default_silent": {
         "schema": "schemas/item.schema.json"
       },
       "feed_items": {
         "schema": "schemas/item.schema.json",
         "emit_events": false
+      },
+      "posts": {
+        "schema": "schemas/item.schema.json",
+        "emit_events": true
       }
     }
   }
@@ -289,8 +310,18 @@ func TestPluginStoreEmitEventsOptOut(t *testing.T) {
 		t.Fatalf("install plugin: %v", err)
 	}
 
-	// Silent collection persists and deletes normally without emitting store events.
-	st, _, body := doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/feed_items/fi-1", http.MethodPut, `{"title":"Silent RSS item"}`, nil, "")
+	// Collection omitting emit_events defaults to silent.
+	st, _, body := doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/default_silent/d-1", http.MethodPut, `{"title":"Default silent"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("PUT default_silent status = %d: %s", st, body)
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/default_silent/d-1", http.MethodDelete, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("DELETE default_silent status = %d: %s", st, body)
+	}
+
+	// Explicit emit_events=false persists and deletes normally without emitting store events.
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/feed_items/fi-1", http.MethodPut, `{"title":"Silent RSS item"}`, nil, "")
 	if st != http.StatusOK {
 		t.Fatalf("PUT silent feed_items status = %d: %s", st, body)
 	}
@@ -303,10 +334,18 @@ func TestPluginStoreEmitEventsOptOut(t *testing.T) {
 		t.Fatalf("DELETE silent feed_items status = %d: %s", st, body)
 	}
 
-	// Default collection still emits store.upserted and store.deleted.
+	// Opted-in collection emits on insert, skips identical no-op PUT, emits on change, and emits on delete.
 	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/posts/p-1", http.MethodPut, `{"title":"Loud post"}`, nil, "")
 	if st != http.StatusOK {
 		t.Fatalf("PUT posts status = %d: %s", st, body)
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/posts/p-1", http.MethodPut, `{"title":"Loud post"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("repeat PUT posts status = %d: %s", st, body)
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/posts/p-1", http.MethodPut, `{"title":"Loud post v2"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("modified PUT posts status = %d: %s", st, body)
 	}
 	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/posts/p-1", http.MethodDelete, "", nil, "")
 	if st != http.StatusOK {
@@ -317,12 +356,164 @@ func TestPluginStoreEmitEventsOptOut(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list events: %v", err)
 	}
-	if len(evList) != 2 {
-		t.Fatalf("expected exactly 2 store events (from posts only), got %d (%+v)", len(evList), evList)
+	if len(evList) != 3 {
+		t.Fatalf("expected exactly 3 store events (insert + modified update + delete on posts), got %d (%+v)", len(evList), evList)
 	}
+	var upsertKeys []string
 	for _, ev := range evList {
 		if ev.Subject != "posts/p-1" {
 			t.Fatalf("unexpected store event subject %q (%+v)", ev.Subject, ev)
 		}
+		switch ev.Type {
+		case "bigboi.store.upserted":
+			upsertKeys = append(upsertKeys, ev.DedupeKey)
+			parts := strings.Split(ev.DedupeKey, ":")
+			if len(parts) != 7 || parts[0] != "plugin-store" || parts[1] != "big-boi" || parts[2] != "posts" || parts[3] != "p-1" || parts[4] != "upserted" || len(parts[5]) != 16 {
+				t.Fatalf("unexpected deterministic upsert dedupe_key %q", ev.DedupeKey)
+			}
+		case "bigboi.store.deleted":
+			parts := strings.Split(ev.DedupeKey, ":")
+			if len(parts) != 6 || parts[0] != "plugin-store" || parts[4] != "deleted" {
+				t.Fatalf("unexpected deterministic delete dedupe_key %q", ev.DedupeKey)
+			}
+		}
+	}
+	if len(upsertKeys) != 2 || upsertKeys[0] == upsertKeys[1] {
+		t.Fatalf("expected 2 distinct content-hashed upsert dedupe keys, got %+v", upsertKeys)
+	}
+}
+
+func TestPluginStoreObservabilityTelemetry(t *testing.T) {
+	t.Parallel()
+	f, srv, _ := setupTestServer(t)
+	t.Cleanup(func() { observability.DefaultHose(f.Root).Close() })
+
+	var mu sync.Mutex
+	var gotMetrics []string
+	var gotLogs []string
+	obsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/import/prometheus":
+			gotMetrics = append(gotMetrics, string(raw))
+		case "/insert/jsonline":
+			gotLogs = append(gotLogs, string(raw))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer obsSrv.Close()
+
+	obsDir := filepath.Join(f.Root, "plugins", "observability")
+	if err := os.MkdirAll(obsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(obsDir, "manifest.json"),
+		[]byte(`{"name":"observability","version":"1.0.0","service":{"upstream":"`+obsSrv.URL+`"}}`),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	srcDir := filepath.Join(t.TempDir(), "big-boi")
+	schemasDir := filepath.Join(srcDir, "schemas")
+	if err := os.MkdirAll(schemasDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	schemaJSON := `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["title"],
+  "additionalProperties": false,
+  "properties": {
+    "title": { "type": "string", "minLength": 1 }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(schemasDir, "source.schema.json"), []byte(schemaJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "big-boi",
+  "version": "2.0.0",
+  "events": { "emits_prefix": "bigboi" },
+  "storage": {
+    "collections": {
+      "feed_sources": {
+        "schema": "schemas/source.schema.json"
+      }
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(f.Root, srcDir); err != nil {
+		t.Fatalf("install plugin: %v", err)
+	}
+
+	// 1. Valid PUT (insert -> changed=true).
+	st, _, body := doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/feed_sources/src-1", http.MethodPut, `{"title":"Go Blog"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("PUT insert status = %d: %s", st, body)
+	}
+	// 2. Identical repeat PUT (no-op -> changed=false).
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/feed_sources/src-1", http.MethodPut, `{"title":"Go Blog"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("PUT no-op status = %d: %s", st, body)
+	}
+	// 3. Schema-invalid PUT (400 error -> status="error").
+	st, _, _ = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/feed_sources/bad-1", http.MethodPut, `{}`, nil, "")
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for schema-invalid PUT, got %d", st)
+	}
+	// 4. DELETE (200 -> action="deleted", changed=true).
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/feed_sources/src-1", http.MethodDelete, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("DELETE status = %d: %s", st, body)
+	}
+
+	// Event bus must have 0 bigboi.store.* events for default silent collection.
+	evList, _, err := f.Events.ListPage(events.Filter{TypePrefix: "bigboi.store.", Limit: 20})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(evList) != 0 {
+		t.Fatalf("expected 0 bus events on silent collection, got %+v", evList)
+	}
+
+	if err := observability.DefaultHose(f.Root).Flush(t.Context()); err != nil {
+		t.Fatalf("flush observability hose: %v", err)
+	}
+
+	mu.Lock()
+	metrics := strings.Join(gotMetrics, "\n")
+	logs := strings.Join(gotLogs, "\n")
+	mu.Unlock()
+
+	for _, want := range []string{
+		`fleet_plugin_store_ops_total{plugin="big-boi",collection="feed_sources",action="upserted",changed="true",status="ok"} 1`,
+		`fleet_plugin_store_ops_total{plugin="big-boi",collection="feed_sources",action="upserted",changed="false",status="ok"} 1`,
+		`fleet_plugin_store_ops_total{plugin="big-boi",collection="feed_sources",action="upserted",changed="false",status="error"} 1`,
+		`fleet_plugin_store_ops_total{plugin="big-boi",collection="feed_sources",action="deleted",changed="true",status="ok"} 1`,
+		`fleet_plugin_store_op_duration_seconds_sum{plugin="big-boi",collection="feed_sources",action="upserted",status="ok"}`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("expected metric %q in:\n%s", want, metrics)
+		}
+	}
+
+	logLines := strings.Split(strings.TrimSpace(logs), "\n")
+	if len(logLines) != 3 {
+		t.Fatalf("expected 3 log entries (insert, error, delete; no-op omitted), got %d:\n%s", len(logLines), logs)
+	}
+	if !strings.Contains(logs, `"_msg":"plugin store upserted feed_sources/src-1"`) ||
+		!strings.Contains(logs, `"_msg":"plugin store upserted feed_sources/bad-1 failed:`) ||
+		!strings.Contains(logs, `"_msg":"plugin store deleted feed_sources/src-1"`) {
+		t.Fatalf("unexpected store log lines:\n%s", logs)
 	}
 }

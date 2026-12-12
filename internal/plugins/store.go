@@ -75,8 +75,9 @@ type CollectionSpec struct {
 }
 
 // ShouldEmitEvents reports whether mutations on this collection emit *.store.upserted / *.store.deleted events.
+// Defaults to false (opt-in) so raw storage CRUD does not flood the Fleet event bus.
 func (c CollectionSpec) ShouldEmitEvents() bool {
-	return c.EmitEvents == nil || *c.EmitEvents
+	return c.EmitEvents != nil && *c.EmitEvents
 }
 
 // StorageConfig declares plugin-owned document collections persisted by Fleet in SQLite.
@@ -424,34 +425,35 @@ func (s *PluginStore) Collections() ([]CollectionInfo, error) {
 	return out, nil
 }
 
-// Upsert validates data against the collection's JSON Schema, persists the record, and updates FTS5.
-func (s *PluginStore) Upsert(collection, id string, data map[string]any) (StoreRecord, error) {
+// Upsert validates data against the collection's JSON Schema, persists the record if changed,
+// updates FTS5, and reports whether the stored document changed.
+func (s *PluginStore) Upsert(collection, id string, data map[string]any) (StoreRecord, bool, error) {
 	col, err := s.lookupCollection(collection)
 	if err != nil {
-		return StoreRecord{}, err
+		return StoreRecord{}, false, err
 	}
 	cleanID := strings.TrimSpace(id)
 	if !recordIDPattern.MatchString(cleanID) {
-		return StoreRecord{}, fmt.Errorf("invalid record id %q", id)
+		return StoreRecord{}, false, fmt.Errorf("invalid record id %q", id)
 	}
 	if data == nil {
-		return StoreRecord{}, fmt.Errorf("%w: record data must be a JSON object", ErrSchemaValidation)
+		return StoreRecord{}, false, fmt.Errorf("%w: record data must be a JSON object", ErrSchemaValidation)
 	}
 	normalizedJSON, err := json.Marshal(data)
 	if err != nil {
-		return StoreRecord{}, fmt.Errorf("%w: %w", ErrSchemaValidation, err)
+		return StoreRecord{}, false, fmt.Errorf("%w: %w", ErrSchemaValidation, err)
 	}
 	decoded, err := jsonschema.UnmarshalJSON(strings.NewReader(string(normalizedJSON)))
 	if err != nil {
-		return StoreRecord{}, fmt.Errorf("%w: %w", ErrSchemaValidation, err)
+		return StoreRecord{}, false, fmt.Errorf("%w: %w", ErrSchemaValidation, err)
 	}
 	if err := col.schema.Validate(decoded); err != nil {
-		return StoreRecord{}, fmt.Errorf("%w: %w", ErrSchemaValidation, err)
+		return StoreRecord{}, false, fmt.Errorf("%w: %w", ErrSchemaValidation, err)
 	}
 
 	var storedMap map[string]any
 	if err := json.Unmarshal(normalizedJSON, &storedMap); err != nil {
-		return StoreRecord{}, err
+		return StoreRecord{}, false, err
 	}
 	searchBody := extractSearchText(storedMap, col.spec.SearchFields)
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -459,21 +461,35 @@ func (s *PluginStore) Upsert(collection, id string, data map[string]any) (StoreR
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
-		return StoreRecord{}, errors.New("plugin store is closed")
+		return StoreRecord{}, false, errors.New("plugin store is closed")
 	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return StoreRecord{}, err
+		return StoreRecord{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	createdAt := now
-	var existingCreated string
-	if qErr := tx.QueryRow(`SELECT created_at FROM records WHERE collection = ? AND id = ?`, col.name, cleanID).Scan(&existingCreated); qErr == nil && existingCreated != "" {
-		createdAt = existingCreated
-	} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
-		return StoreRecord{}, qErr
+	var existingDataJSON, existingCreated, existingUpdated string
+	if qErr := tx.QueryRow(
+		`SELECT data_json, created_at, updated_at FROM records WHERE collection = ? AND id = ?`,
+		col.name, cleanID,
+	).Scan(&existingDataJSON, &existingCreated, &existingUpdated); qErr == nil {
+		if existingDataJSON == string(normalizedJSON) {
+			return StoreRecord{
+				Collection: col.name,
+				ID:         cleanID,
+				Data:       storedMap,
+				CreatedAt:  existingCreated,
+				UpdatedAt:  existingUpdated,
+			}, false, nil
+		}
+		if existingCreated != "" {
+			createdAt = existingCreated
+		}
+	} else if !errors.Is(qErr, sql.ErrNoRows) {
+		return StoreRecord{}, false, qErr
 	}
 
 	if _, err := tx.Exec(
@@ -484,16 +500,16 @@ func (s *PluginStore) Upsert(collection, id string, data map[string]any) (StoreR
 		   updated_at = excluded.updated_at`,
 		col.name, cleanID, string(normalizedJSON), createdAt, now,
 	); err != nil {
-		return StoreRecord{}, err
+		return StoreRecord{}, false, err
 	}
 	if _, err := tx.Exec(`DELETE FROM records_fts WHERE collection = ? AND record_id = ?`, col.name, cleanID); err != nil {
-		return StoreRecord{}, err
+		return StoreRecord{}, false, err
 	}
 	if _, err := tx.Exec(`INSERT INTO records_fts(collection, record_id, body) VALUES (?, ?, ?)`, col.name, cleanID, searchBody); err != nil {
-		return StoreRecord{}, err
+		return StoreRecord{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return StoreRecord{}, err
+		return StoreRecord{}, false, err
 	}
 
 	return StoreRecord{
@@ -502,7 +518,7 @@ func (s *PluginStore) Upsert(collection, id string, data map[string]any) (StoreR
 		Data:       storedMap,
 		CreatedAt:  createdAt,
 		UpdatedAt:  now,
-	}, nil
+	}, true, nil
 }
 
 // Get fetches one record by collection and ID.

@@ -42,6 +42,9 @@ Query metrics and logs across Fleet hosts and plugins through `mcp__observabilit
   - `fleet_http_ingress_bytes_total{service,subdomain,method,status_class}`
   - `fleet_http_egress_bytes_total{service,subdomain,method,status_class}`
   - `fleet_http_request_duration_seconds_sum{service,subdomain,method,status_class}`
+- **Plugin Store**:
+  - `fleet_plugin_store_ops_total{plugin,collection,action,changed,status}`
+  - `fleet_plugin_store_op_duration_seconds_sum{plugin,collection,action,status}`
 - **Plugin Metrics**: Scraped plugin metrics carry `plugin="<name>"`.
 
 ## Common Query Recipes
@@ -49,4 +52,5 @@ Query metrics and logs across Fleet hosts and plugins through `mcp__observabilit
 - Top Fleet process RSS by role: `topk(10, fleet_process_rss_bytes)`
 - Inference spend over 24h by model: `sum by (model) (increase(fleet_inference_cost_usd_total[24h]))`
 - Edge/API egress rate by service: `sum by (service) (rate(fleet_http_egress_bytes_total[5m]))`
+- Plugin Store no-op write churn: `sum by (plugin, collection, changed) (increase(fleet_plugin_store_ops_total[1h]))`
 - Recent error logs across Fleet: `level:error` or `service:serve AND error` (with `start: "1h"`)

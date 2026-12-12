@@ -38,6 +38,17 @@ type HTTPMetricEvent struct {
 	EgressBytes  int64
 }
 
+// PluginStoreOpEvent captures one Plugin Store mutation for metrics and structured audit logs.
+type PluginStoreOpEvent struct {
+	Plugin     string
+	Collection string
+	RecordID   string
+	Action     string // "upserted" | "deleted"
+	Changed    bool
+	Duration   time.Duration
+	Err        string
+}
+
 // LogEntry represents one structured log event shaped for VictoriaLogs JSON line ingestion.
 type LogEntry struct {
 	Time    string `json:"_time"`
@@ -110,6 +121,8 @@ type Hose struct {
 	httpDurSec  map[string]float64
 	httpIngress map[string]int64
 	httpEgress  map[string]int64
+	storeOps    map[string]int64
+	storeDurSec map[string]float64
 }
 
 type httpPostReq struct {
@@ -214,6 +227,8 @@ func NewHose(opts HoseOpts) *Hose {
 		httpDurSec:    map[string]float64{},
 		httpIngress:   map[string]int64{},
 		httpEgress:    map[string]int64{},
+		storeOps:      map[string]int64{},
+		storeDurSec:   map[string]float64{},
 	}
 	go h.runLoop()
 	return h

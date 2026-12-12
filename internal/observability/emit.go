@@ -245,6 +245,81 @@ func (h *Hose) RecordHTTPRequest(ev HTTPMetricEvent) {
 	h.PushMetricLine(strings.Join(lines, "\n"))
 }
 
+// RecordPluginStoreOp records Plugin Store mutation counters/duration and emits structured logs on changes or errors.
+func (h *Hose) RecordPluginStoreOp(ev PluginStoreOpEvent) {
+	if h == nil || h.noop {
+		return
+	}
+	plugin := cmp.Or(strings.TrimSpace(ev.Plugin), "unknown")
+	collection := cmp.Or(strings.TrimSpace(ev.Collection), "unknown")
+	cleanID := strings.TrimSpace(ev.RecordID)
+	action := cmp.Or(strings.ToLower(strings.TrimSpace(ev.Action)), "upserted")
+	changedStr := "false"
+	if ev.Changed {
+		changedStr = "true"
+	}
+	errMsg := strings.TrimSpace(ev.Err)
+	status := "ok"
+	if errMsg != "" {
+		status = "error"
+	}
+	tsMS := h.nowFn().UTC().UnixMilli()
+
+	opsKey := strings.Join([]string{plugin, collection, action, changedStr, status}, "\x00")
+	durKey := strings.Join([]string{plugin, collection, action, status}, "\x00")
+	h.counterMu.Lock()
+	h.storeOps[opsKey]++
+	opsTotal := h.storeOps[opsKey]
+	h.storeDurSec[durKey] += max(ev.Duration.Seconds(), 0.0)
+	durSum := h.storeDurSec[durKey]
+	h.counterMu.Unlock()
+
+	lines := make([]string, 0, 2)
+	lines = appendPromInt(
+		lines,
+		"fleet_plugin_store_ops_total",
+		opsTotal,
+		tsMS,
+		"plugin", plugin, "collection", collection, "action", action, "changed", changedStr, "status", status,
+	)
+	lines = appendPromFloat(
+		lines,
+		"fleet_plugin_store_op_duration_seconds_sum",
+		durSum,
+		tsMS,
+		"plugin", plugin, "collection", collection, "action", action, "status", status,
+	)
+	h.PushMetricLine(strings.Join(lines, "\n"))
+
+	subject := collection
+	if cleanID != "" {
+		subject = collection + "/" + cleanID
+	}
+	if status == "error" {
+		h.EmitLog(LogEntry{
+			Time:    time.UnixMilli(tsMS).UTC().Format(time.RFC3339Nano),
+			Msg:     fmt.Sprintf("plugin store %s %s failed: %s", action, subject, errMsg),
+			Service: "plugin-store",
+			Source:  "plugin_store",
+			Plugin:  plugin,
+			Level:   "error",
+			Stream:  collection,
+			Status:  action,
+		})
+	} else if ev.Changed {
+		h.EmitLog(LogEntry{
+			Time:    time.UnixMilli(tsMS).UTC().Format(time.RFC3339Nano),
+			Msg:     fmt.Sprintf("plugin store %s %s", action, subject),
+			Service: "plugin-store",
+			Source:  "plugin_store",
+			Plugin:  plugin,
+			Level:   "info",
+			Stream:  collection,
+			Status:  action,
+		})
+	}
+}
+
 // EmitLog encodes a structured log entry as a VictoriaLogs JSON line and pushes it to the hose.
 func (h *Hose) EmitLog(entry LogEntry) {
 	if h == nil || h.noop || strings.TrimSpace(entry.Msg) == "" {
