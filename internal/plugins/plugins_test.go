@@ -499,6 +499,46 @@ func TestManifestMultiMCPAndPolicyFields(t *testing.T) {
 	}
 }
 
+func TestEdgeExposureValidationAndBuiltinDefaults(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	srcRoot := t.TempDir()
+
+	// admin_only is normalized and accepted; empty defaults to mesh_only; unknown values fail.
+	adminRaw := `{"name":"admin-app","version":"1.0.0","service":{"upstream":"http://127.0.0.1:7820"},"edge":{"subdomain":"adminapp","exposure":"ADMIN_ONLY"}}`
+	adminInst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "admin-app", adminRaw, false))
+	if err != nil {
+		t.Fatalf("expected admin_only edge exposure to install, got %v", err)
+	}
+	if adminInst.Manifest.Edge == nil || adminInst.Manifest.Edge.Exposure != EdgeExposureAdminOnly {
+		t.Fatalf("expected normalized exposure %q, got %+v", EdgeExposureAdminOnly, adminInst.Manifest.Edge)
+	}
+
+	defaultRaw := `{"name":"default-app","version":"1.0.0","service":{"upstream":"http://127.0.0.1:7821"},"edge":{"subdomain":"defaultapp"}}`
+	defaultInst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "default-app", defaultRaw, false))
+	if err != nil {
+		t.Fatalf("expected default edge exposure to install, got %v", err)
+	}
+	if defaultInst.Manifest.Edge == nil || defaultInst.Manifest.Edge.Exposure != EdgeExposureMeshOnly {
+		t.Fatalf("expected default exposure %q, got %+v", EdgeExposureMeshOnly, defaultInst.Manifest.Edge)
+	}
+
+	badRaw := `{"name":"public-app","version":"1.0.0","service":{"upstream":"http://127.0.0.1:7822"},"edge":{"subdomain":"pubapp","exposure":"public"}}`
+	if _, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "public-app", badRaw, false)); err == nil || !strings.Contains(err.Error(), "edge.exposure") {
+		t.Fatalf("expected unsupported edge.exposure error, got %v", err)
+	}
+
+	// Built-in slacker uses admin_only, while pocket-id stays mesh_only for managed OIDC login.
+	slacker := BuiltinSlackerManifest("1.0.0")
+	if slacker.Edge == nil || slacker.Edge.Exposure != EdgeExposureAdminOnly {
+		t.Fatalf("expected slacker edge.exposure=%q, got %+v", EdgeExposureAdminOnly, slacker.Edge)
+	}
+	pocketID := BuiltinPocketIDManifest("2.19.3", "https://auth.fleet.example.com")
+	if pocketID.Edge == nil || pocketID.Edge.Exposure != EdgeExposureMeshOnly {
+		t.Fatalf("expected pocket-id edge.exposure=%q, got %+v", EdgeExposureMeshOnly, pocketID.Edge)
+	}
+}
+
 func TestManifestOSGating(t *testing.T) {
 	t.Parallel()
 	stateDir := t.TempDir()

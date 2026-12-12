@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -1502,5 +1503,227 @@ func TestHandleScheduledBusEventRejectsSpoofedSource(t *testing.T) {
 		Payload: map[string]any{"timer_id": "nonexistent"},
 	}, now) {
 		t.Fatalf("expected internal source=scheduler schedule.timer_due to be accepted")
+	}
+}
+
+type routerBurstDeps struct {
+	*fakeDeps
+	mu      sync.Mutex
+	subCh   chan events.Event
+	subDone chan struct{}
+	dropped atomic.Int64
+}
+
+func (d *routerBurstDeps) SubscribeEvents() chan events.Event {
+	d.mu.Lock()
+	ch := make(chan events.Event, 128)
+	d.subCh = ch
+	if d.subDone != nil {
+		close(d.subDone)
+		d.subDone = nil
+	}
+	d.mu.Unlock()
+	return ch
+}
+
+func (d *routerBurstDeps) UnsubscribeEvents(ch chan events.Event) {
+	d.mu.Lock()
+	if d.subCh == ch {
+		d.subCh = nil
+	}
+	d.mu.Unlock()
+	close(ch)
+}
+
+func (d *routerBurstDeps) PublishEvent(ev events.Event) (events.Event, bool, error) {
+	ev, ok, err := d.fakeDeps.PublishEvent(ev)
+	d.mu.Lock()
+	ch := d.subCh
+	d.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- ev:
+		default:
+			d.dropped.Add(1)
+		}
+	}
+	return ev, ok, err
+}
+
+func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
+	t.Parallel()
+
+	var slowMu sync.Mutex
+	var callNum int
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var closeFirstOnce sync.Once
+	closeFirst := func() { closeFirstOnce.Do(func() { close(releaseFirst) }) }
+	secondStarted := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	var closeSecondOnce sync.Once
+	closeSecond := func() { closeSecondOnce.Do(func() { close(releaseSecond) }) }
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		slowMu.Lock()
+		callNum++
+		n := callNum
+		slowMu.Unlock()
+		switch n {
+		case 1:
+			close(firstStarted)
+			select {
+			case <-releaseFirst:
+			case <-r.Context().Done():
+			}
+		case 2:
+			close(secondStarted)
+			select {
+			case <-releaseSecond:
+			case <-r.Context().Done():
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"action": map[string]any{
+					"choice":        "archive",
+					"probabilities": map[string]float64{"archive": 0.99},
+				},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+	defer closeFirst()
+	defer closeSecond()
+
+	deps := &routerBurstDeps{
+		fakeDeps: &fakeDeps{},
+		subDone:  make(chan struct{}),
+	}
+	subReady := deps.subDone
+	eng := openInboxTestEngine(t, deps)
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	routerCtx, cancelRouter := context.WithCancel(t.Context())
+	defer func() {
+		cancelRouter()
+		closeFirst()
+		closeSecond()
+		eng.wg.Wait()
+	}()
+	eng.wg.Add(1)
+	go eng.runEventRouter(routerCtx)
+
+	select {
+	case <-subReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runEventRouter to subscribe")
+	}
+
+	// Publish slow triage event #1 (agent.job error routes directly to System-1 triage) and wait until worker blocks on it.
+	if _, _, err := deps.PublishEvent(events.Event{
+		Type:     "agent.job",
+		Severity: "error",
+		Title:    "slow-triage-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first slow triage handler")
+	}
+
+	// Burst 150 (>128) events in two 75-event batches while worker #1 remains blocked,
+	// letting runEventRouter actively drain the 128-slot bus channel into its bounded queue.
+	deps.mu.Lock()
+	busCh := deps.subCh
+	deps.mu.Unlock()
+	const batchSize = 75
+	const batches = 2
+	const burstCount = batchSize * batches
+	for b := range batches {
+		for i := range batchSize {
+			if _, _, err := deps.PublishEvent(events.Event{
+				Type:     "mcp.restarted",
+				Severity: "info",
+				Title:    fmt.Sprintf("burst-%d", b*batchSize+i),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		drainDeadline := time.Now().Add(5 * time.Second)
+		for len(busCh) > 0 && time.Now().Before(drainDeadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if remaining := len(busCh); remaining != 0 {
+			t.Fatalf("expected runEventRouter to drain bus channel on batch %d while handler blocks, remaining=%d", b, remaining)
+		}
+	}
+	if dropped := deps.dropped.Load(); dropped != 0 {
+		t.Fatalf("expected 0 dropped bus events during burst, got %d", dropped)
+	}
+
+	// Release slow handler #1 and verify all 1 + burstCount events are processed.
+	closeFirst()
+	wantTotal := 1 + burstCount
+	procDeadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(procDeadline) {
+		msgs, err := eng.store.ListMessages("events", 500)
+		if err == nil && len(msgs) >= wantTotal {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	msgs, err := eng.store.ListMessages("events", 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != wantTotal {
+		t.Fatalf("expected %d logged #events messages, got %d", wantTotal, len(msgs))
+	}
+
+	// Trigger a second blocking handler, queue a follow-up, and verify clean exit on cancel.
+	if _, _, err := deps.PublishEvent(events.Event{
+		Type:     "agent.job",
+		Severity: "error",
+		Title:    "slow-triage-2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-secondStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for second slow triage handler")
+	}
+	for i := range 20 {
+		_, _, _ = deps.PublishEvent(events.Event{
+			Type:     "mcp.restarted",
+			Severity: "info",
+			Title:    fmt.Sprintf("tail-%d", i),
+		})
+	}
+
+	cancelRouter()
+	closeSecond()
+
+	waitDone := make(chan struct{})
+	go func() {
+		eng.wg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for runEventRouter and worker to exit on ctx cancellation")
 	}
 }

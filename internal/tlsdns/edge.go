@@ -35,11 +35,16 @@ type edgeAuthInfo struct {
 	isPlugin bool
 }
 
-func newPluginRouteLoader(stateDir string) func() map[string]*url.URL {
+type pluginRoute struct {
+	upstream  *url.URL
+	adminOnly bool
+}
+
+func newPluginRouteLoader(stateDir string) func() map[string]pluginRoute {
 	var mu sync.Mutex
-	var cached map[string]*url.URL
+	var cached map[string]pluginRoute
 	var lastChecked time.Time
-	return func() map[string]*url.URL {
+	return func() map[string]pluginRoute {
 		mu.Lock()
 		defer mu.Unlock()
 		if cached != nil && time.Since(lastChecked) < certCheckInterval {
@@ -50,7 +55,7 @@ func newPluginRouteLoader(stateDir string) func() map[string]*url.URL {
 		if err != nil {
 			return cached
 		}
-		next := make(map[string]*url.URL, len(list))
+		next := make(map[string]pluginRoute, len(list))
 		for _, p := range list {
 			if p.Manifest.Edge == nil || p.Manifest.Edge.Subdomain == "" || p.Manifest.Service == nil || p.Manifest.Service.Upstream == "" {
 				continue
@@ -59,16 +64,19 @@ func newPluginRouteLoader(stateDir string) func() map[string]*url.URL {
 			if uErr != nil {
 				continue
 			}
-			next[strings.ToLower(p.Manifest.Edge.Subdomain)] = u
+			next[strings.ToLower(p.Manifest.Edge.Subdomain)] = pluginRoute{
+				upstream:  u,
+				adminOnly: strings.EqualFold(strings.TrimSpace(p.Manifest.Edge.Exposure), plugins.EdgeExposureAdminOnly),
+			}
 		}
 		cached = next
 		return cached
 	}
 }
 
-func resolvePluginTarget(hostHeader string, routes map[string]*url.URL) (*url.URL, bool) {
+func resolvePluginTarget(hostHeader string, routes map[string]pluginRoute) (pluginRoute, bool) {
 	if len(routes) == 0 {
-		return nil, false
+		return pluginRoute{}, false
 	}
 	host := strings.TrimSpace(hostHeader)
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -77,10 +85,10 @@ func resolvePluginTarget(hostHeader string, routes map[string]*url.URL) (*url.UR
 	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
 	sub, rest, ok := strings.Cut(host, ".")
 	if !ok || rest == "" {
-		return nil, false
+		return pluginRoute{}, false
 	}
-	u, exists := routes[sub]
-	return u, exists
+	route, exists := routes[sub]
+	return route, exists
 }
 
 func newCachedTokenLoader(readFn func() (string, error)) func() string {
@@ -216,9 +224,40 @@ func peerIPFromAddr(remoteAddr string) (string, netip.Addr, bool) {
 	return addr.String(), addr, true
 }
 
+func isAdminPeer(addr netip.Addr, adminIPs []string) bool {
+	for _, raw := range adminIPs {
+		ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err == nil && ip.Unmap() == addr {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveEdgeRecordProvider(upstreamURL, stateDir string, providers []RecordProvider) RecordProvider {
+	for _, p := range providers {
+		if p != nil {
+			return p
+		}
+	}
+	return NewCachedRecordProvider(upstreamURL, stateDir, nil)
+}
+
+func allowEdgePluginPeer(ctx context.Context, addr netip.Addr, route pluginRoute, provider RecordProvider) bool {
+	if !route.adminOnly || addr.IsLoopback() {
+		return true
+	}
+	if provider == nil {
+		return false
+	}
+	snap, err := provider(ctx)
+	return err == nil && isAdminPeer(addr, snap.AdminIPs)
+}
+
 // NewHTTPSProxy returns a reverse proxy to upstreamURL that authenticates via stateDir/edge.token
 // and forwards the verified mesh peer IP in X-Fleet-Client-IP.
-func NewHTTPSProxy(upstreamURL, stateDir string) (http.Handler, error) {
+func NewHTTPSProxy(upstreamURL, stateDir string, providers ...RecordProvider) (http.Handler, error) {
+	recordProvider := resolveEdgeRecordProvider(upstreamURL, stateDir, providers)
 	target, err := url.Parse(upstreamURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid upstream URL %q: %w", upstreamURL, err)
@@ -256,7 +295,11 @@ func NewHTTPSProxy(upstreamURL, stateDir string) (http.Handler, error) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		pluginTarget, isPlugin := resolvePluginTarget(r.Host, loadPlugins())
+		pluginRoute, isPlugin := resolvePluginTarget(r.Host, loadPlugins())
+		if isPlugin && !allowEdgePluginPeer(r.Context(), addr, pluginRoute, recordProvider) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		tok := ""
 		if !isPlugin {
 			tok = loadToken()
@@ -275,8 +318,8 @@ func NewHTTPSProxy(upstreamURL, stateDir string) (http.Handler, error) {
 			upstream: target,
 			isPlugin: isPlugin,
 		}
-		if isPlugin && pluginTarget != nil {
-			info.upstream = pluginTarget
+		if isPlugin && pluginRoute.upstream != nil {
+			info.upstream = pluginRoute.upstream
 		}
 		ctx := context.WithValue(r.Context(), edgeAuthCtxKey{}, info)
 		proxy.ServeHTTP(w, r.WithContext(ctx))
@@ -377,7 +420,7 @@ func (p *cachedRecordProvider) get(ctx context.Context) (DNSSnapshot, error) {
 			p.refreshing = true
 			p.refreshDone = make(chan struct{})
 			go func() {
-				bgCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer cancel()
 				_, _ = p.fetchOnce(bgCtx)
 			}()
@@ -467,7 +510,8 @@ func RunEdge(ctx context.Context, opts EdgeOpts) error {
 		}
 	}
 
-	proxyHandler, err := NewHTTPSProxy(opts.UpstreamURL, opts.StateDir)
+	provider := NewCachedRecordProvider(opts.UpstreamURL, opts.StateDir, nil)
+	proxyHandler, err := NewHTTPSProxy(opts.UpstreamURL, opts.StateDir, provider)
 	if err != nil {
 		return err
 	}
@@ -500,7 +544,6 @@ func RunEdge(ctx context.Context, opts EdgeOpts) error {
 		errCh <- nil
 	}()
 	go func() {
-		provider := NewCachedRecordProvider(opts.UpstreamURL, opts.StateDir, nil)
 		errCh <- ServeDNS(runCtx, opts.DNSPort, provider, logf)
 	}()
 

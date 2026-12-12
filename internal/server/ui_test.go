@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -789,7 +790,8 @@ func TestTLSDNSAndEdgeProxyAuth(t *testing.T) {
 		t.Fatalf("expected wrong edge token to fail closed with 403, got %d", st)
 	}
 
-	// GET /v1/dns/records returns active devices mapped under fleet.example.com (plus plugin subdomains).
+	// GET /v1/dns/records returns active devices mapped under fleet.example.com (plus plugin subdomains and admin IPs).
+	_, laptop := approveTestDevice(t, f, tmp, "laptop", "mac", "admin")
 	pluginSrc := filepath.Join(t.TempDir(), "big-boi")
 	if err := os.MkdirAll(pluginSrc, 0o755); err != nil {
 		t.Fatal(err)
@@ -807,6 +809,9 @@ func TestTLSDNSAndEdgeProxyAuth(t *testing.T) {
 	}
 	if !snap.Enabled || snap.Domain != "fleet.example.com" || snap.Records["office.fleet.example.com"] != office.IP || snap.Records["fleet.example.com"] != paths.LighthouseIP || snap.Records["bigboi.fleet.example.com"] != paths.LighthouseIP {
 		t.Fatalf("unexpected DNS records snapshot: %+v", snap)
+	}
+	if !slices.Contains(snap.AdminIPs, paths.LighthouseIP) || !slices.Contains(snap.AdminIPs, laptop.IP) || slices.Contains(snap.AdminIPs, office.IP) {
+		t.Fatalf("expected AdminIPs to contain lighthouse (%s) and admin (%s) and exclude managed (%s), got %+v", paths.LighthouseIP, laptop.IP, office.IP, snap.AdminIPs)
 	}
 
 	// GET /v1/tls/policy returns TXT + A statements (including wildcard A).

@@ -1,0 +1,222 @@
+package openrouter
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/telemetry"
+)
+
+func TestRetryStatusAndDelay(t *testing.T) {
+	t.Parallel()
+	if !IsRetryableHTTPStatus(http.StatusTooManyRequests) || !IsRetryableHTTPStatus(http.StatusBadGateway) {
+		t.Fatal("expected 429 and 502 to be retryable")
+	}
+	if IsRetryableHTTPStatus(http.StatusBadRequest) || IsRetryableHTTPStatus(http.StatusOK) {
+		t.Fatal("expected 400 and 200 not to be retryable")
+	}
+	cli := NewClient()
+	cli.RetryBaseDelay = 20 * time.Millisecond
+	cli.RetryMaxDelay = 500 * time.Millisecond
+
+	resp := &http.Response{Header: http.Header{"Retry-After": []string{"1"}}}
+	if got := cli.RetryDelayForAttempt(0, resp); got != 500*time.Millisecond {
+		t.Fatalf("expected Retry-After clamped to 500ms, got %v", got)
+	}
+	for range 10 {
+		d := cli.RetryDelayForAttempt(2, nil)
+		if d < 40*time.Millisecond || d > 80*time.Millisecond {
+			t.Fatalf("expected jittered delay in [40ms,80ms], got %v", d)
+		}
+	}
+}
+
+func TestResolveTargetFlattenAndRequestBody(t *testing.T) {
+	t.Parallel()
+	cfg := Config{
+		APIKey:           "sk-test",
+		BaseURL:          "https://openrouter.ai/api/v1",
+		DefaultChatModel: "anthropic/claude-haiku-5.5",
+		ZDR:              true,
+		DataCollection:   "deny",
+		LocalLLM: LocalLLMConfig{
+			Enabled:   true,
+			BaseURL:   "http://127.0.0.1:11434/v1",
+			Model:     "qwen3:8b",
+			KeepAlive: "3m",
+			NumCtx:    16384,
+		},
+	}
+
+	base, key, mod, isLocal, err := ResolveLLMTarget(cfg, "")
+	if err != nil || isLocal || base != cfg.BaseURL || key != "sk-test" || mod != "anthropic/claude-haiku-5.5" {
+		t.Fatalf("unexpected remote target: base=%q key=%q mod=%q local=%v err=%v", base, key, mod, isLocal, err)
+	}
+	lBase, lKey, lMod, isLocal, err := ResolveLLMTarget(cfg, "local/default")
+	if err != nil || !isLocal || lKey != "" || lBase != "http://127.0.0.1:11434/v1" || lMod != "qwen3:8b" {
+		t.Fatalf("unexpected local target: base=%q key=%q mod=%q local=%v err=%v", lBase, lKey, lMod, isLocal, err)
+	}
+	if _, _, _, _, err := ResolveLLMTarget(Config{}, ""); err == nil {
+		t.Fatal("expected error when APIKey missing")
+	}
+	if _, _, _, _, err := ResolveLLMTarget(Config{LocalLLM: LocalLLMConfig{Enabled: false}}, "local/default"); err == nil {
+		t.Fatal("expected error when LocalLLM disabled")
+	}
+
+	msgs := []ChatMessage{
+		{Role: "system", Content: []PromptPart{{Type: "text", Text: "A", CacheControl: map[string]any{"type": "ephemeral"}}, {Type: "text", Text: "B"}}},
+		{Role: "user", Content: []ContentPart{{Type: "image_url", ImageURL: &ImageURLPart{URL: "data:image/png;base64,AA"}}}},
+	}
+	flat := FlattenPromptParts(msgs)
+	if flat[0].Content != "A\n\nB" || flat[1].Content != "[image omitted for local model]" {
+		t.Fatalf("unexpected FlattenPromptParts output: %+v", flat)
+	}
+
+	ctx := telemetry.WithInferenceMeta(t.Context(), telemetry.InferenceMeta{
+		ChannelID: "general",
+		TopicID:   strings.Repeat("x", 300),
+	})
+	sid := SessionID(ctx)
+	if len(sid) == 0 || len(sid) > 256 {
+		t.Fatalf("unexpected SessionID len=%d", len(sid))
+	}
+
+	streamBody := BuildChatRequestBody(cfg, cfg.BaseURL, "anthropic/claude-haiku-5.5", msgs, nil, true, 1024, false)
+	ApplySessionID(streamBody, cfg.BaseURL, false, sid)
+	if cc, _ := streamBody["cache_control"].(map[string]any); cc["type"] != "ephemeral" {
+		t.Fatalf("expected top-level cache_control on Anthropic stream, got %#v", streamBody["cache_control"])
+	}
+	if streamBody["session_id"] != sid {
+		t.Fatalf("expected session_id attached, got %#v", streamBody["session_id"])
+	}
+	museBody := BuildChatRequestBody(cfg, cfg.BaseURL, "meta/muse-ember", msgs, nil, false, 256, false)
+	if r, _ := museBody["reasoning"].(map[string]any); r["effort"] != "minimal" {
+		t.Fatalf("expected minimal reasoning effort on small muse call, got %#v", museBody["reasoning"])
+	}
+	localBody := BuildChatRequestBody(cfg, "http://127.0.0.1:11434/v1", "qwen3:8b", msgs, nil, true, 1024, true)
+	if localBody["keep_alive"] != "3m" {
+		t.Fatalf("expected keep_alive=3m, got %#v", localBody)
+	}
+}
+
+func TestStreamChatRetrySSEAndIdleTimeout(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hang/chat/completions" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		if attempts.Add(1) == 1 {
+			http.Error(w, "rate limited", http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, strings.Join([]string{
+			`data: {"provider":"Anthropic","choices":[{"delta":{"reasoning_content":"Think."}}]}`,
+			`data: {"choices":[{"delta":{"content":"Hello","tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"vault_","arguments":"{\"a\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"1}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.01,"prompt_tokens_details":{"cached_tokens":4},"completion_tokens_details":{"reasoning_tokens":2}}}`,
+			`data: [DONE]`,
+			``,
+		}, "\n\n"))
+	}))
+	defer srv.Close()
+
+	var emitted []telemetry.InferenceCall
+	cli := NewClient()
+	cli.RetryBaseDelay = 2 * time.Millisecond
+	cli.SSEIdleTimeout = 50 * time.Millisecond
+	cli.OnCall = func(rec telemetry.InferenceCall) { emitted = append(emitted, rec) }
+
+	var deltas, reasons []string
+	cfg := Config{APIKey: "k", BaseURL: srv.URL + "/v1"}
+	res, err := cli.StreamChat(
+		t.Context(),
+		cfg,
+		"anthropic/claude-haiku-5.5",
+		[]ChatMessage{{Role: "user", Content: "hi"}},
+		nil,
+		func(d string) { deltas = append(deltas, d) },
+		func(r string) { reasons = append(reasons, r) },
+	)
+	if err != nil {
+		t.Fatalf("StreamChat failed: %v", err)
+	}
+	if res.Content != "Hello" || res.Reasoning != "Think." || len(res.ToolCalls) != 1 || res.ToolCalls[0].Function.Name != "vault_read" || res.Usage.CachedTokens != 4 {
+		t.Fatalf("unexpected StreamChat result: %+v", res)
+	}
+	if len(deltas) != 1 || len(reasons) != 1 || len(emitted) != 1 || emitted[0].UpstreamProvider != "Anthropic" {
+		t.Fatalf("unexpected callbacks/telemetry: deltas=%v reasons=%v emitted=%+v", deltas, reasons, emitted)
+	}
+
+	_, err = cli.StreamChat(t.Context(), Config{APIKey: "k", BaseURL: srv.URL + "/hang"}, "m", []ChatMessage{{Role: "user", Content: "hi"}}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "idle timeout") {
+		t.Fatalf("expected idle timeout error, got %v", err)
+	}
+
+	if _, _, err := ReadChatSSEWithIdleTimeout(strings.NewReader(`data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n"), 0, nil); err == nil {
+		t.Fatal("expected premature EOF error")
+	}
+}
+
+func TestCompleteTextRetriesAndDecisions(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/chat/completions":
+			n := calls.Add(1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = io.WriteString(w, `{"provider":"Anthropic","choices":[{"finish_reason":"length","message":{"content":"","reasoning_details":[{"type":"summary"}]}}],"usage":{"prompt_tokens":50,"completion_tokens":256,"completion_tokens_details":{"reasoning_tokens":256}}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"provider":"Anthropic","choices":[{"finish_reason":"stop","message":{"content":"Resolved"}}],"usage":{"prompt_tokens":50,"completion_tokens":10}}`)
+		case "/api/alpha/decisions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"provider":"Google","answers":{"urgent":{"noul":0.8},"route":{"probabilities":[{"key":"fast","probability":0.85},{"key":"frontier","probability":0.15}]}},"usage":{"prompt_tokens":30,"completion_tokens":2}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient()
+	cfg := Config{
+		APIKey:          "sk-test",
+		BaseURL:         srv.URL + "/api/v1",
+		DecisionModel:   "google/gemini-decision-1",
+		DecisionTimeout: 2 * time.Second,
+	}
+	txt, err := cli.CompleteText(t.Context(), cfg, "anthropic/claude-haiku-5.5", "sys", "usr", 32)
+	if err != nil || txt != "Resolved" || calls.Load() != 2 {
+		t.Fatalf("expected length-retry CompleteText success, got txt=%q calls=%d err=%v", txt, calls.Load(), err)
+	}
+
+	ans, err := cli.Decide(t.Context(), cfg, "check server", []DecisionQuestion{
+		{ID: "urgent", Type: "noul", Prompt: "urgent?"},
+		{ID: "route", Type: "choice", Options: []string{"fast", "frontier"}},
+	})
+	if err != nil {
+		t.Fatalf("Decide failed: %v", err)
+	}
+	if ans["urgent"].Value != "true" || ans["route"].Value != "fast" || ans["route"].Prob("FAST") != 0.85 {
+		t.Fatalf("unexpected Decide answers: %+v", ans)
+	}
+}

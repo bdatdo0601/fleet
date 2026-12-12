@@ -61,7 +61,7 @@ while IFS= read -r f; do
 			has_unstaged_go=1
 		fi
 		;;
-	shell/gauth.zsh | bin/ssh-harden | .githooks/* | specs/tla/run.sh | specs/tla/run-per-property.sh | mobile/charm/scripts/build-aar.sh)
+	shell/gauth.zsh | bin/ssh-harden | .githooks/* | specs/tla/run.sh | specs/tla/run-per-property.sh | mobile/charm/scripts/build-aar.sh | scripts/check-go-file-lines.sh)
 		printf '%s\n' "$f" >>"$TMPDIR_HOOK/shell_files"
 		;;
 	esac
