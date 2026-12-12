@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/plugins"
@@ -221,16 +222,23 @@ func TestPluginStoreManagerCloseAllAndServerShutdown(t *testing.T) {
 		t.Fatal("expected newly opened store instance after CloseAll")
 	}
 
-	// Verify NewServer registers CloseAll on Shutdown.
+	// Verify NewServer registers CloseAll on Shutdown (net/http invokes onShutdown callbacks asynchronously).
 	srv := NewServer(f, "127.0.0.1:0", true, mgr)
 	if err := srv.Shutdown(t.Context()); err != nil {
 		t.Fatalf("server shutdown: %v", err)
 	}
-	mgr.mu.Lock()
-	cachedPostShutdown := len(mgr.stores)
-	mgr.mu.Unlock()
-	if cachedPostShutdown != 0 {
-		t.Fatalf("expected 0 cached stores after server Shutdown, got %d", cachedPostShutdown)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mgr.mu.Lock()
+		cachedPostShutdown := len(mgr.stores)
+		mgr.mu.Unlock()
+		if cachedPostShutdown == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 0 cached stores after server Shutdown, got %d", cachedPostShutdown)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if _, err := st2.Collections(); err == nil {
 		t.Fatal("expected store closed by server Shutdown")

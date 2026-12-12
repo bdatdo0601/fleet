@@ -234,13 +234,30 @@ func isAdminPeer(addr netip.Addr, adminIPs []string) bool {
 	return false
 }
 
-// NewHTTPSProxy returns a reverse proxy to upstreamURL that authenticates via stateDir/edge.token
-// and forwards the verified mesh peer IP in X-Fleet-Client-IP.
-func NewHTTPSProxy(upstreamURL, stateDir string) (http.Handler, error) {
-	return newHTTPSProxy(upstreamURL, stateDir, NewCachedRecordProvider(upstreamURL, stateDir, nil))
+func resolveEdgeRecordProvider(upstreamURL, stateDir string, providers []RecordProvider) RecordProvider {
+	for _, p := range providers {
+		if p != nil {
+			return p
+		}
+	}
+	return NewCachedRecordProvider(upstreamURL, stateDir, nil)
 }
 
-func newHTTPSProxy(upstreamURL, stateDir string, recordProvider RecordProvider) (http.Handler, error) {
+func allowEdgePluginPeer(ctx context.Context, addr netip.Addr, route pluginRoute, provider RecordProvider) bool {
+	if !route.adminOnly || addr.IsLoopback() {
+		return true
+	}
+	if provider == nil {
+		return false
+	}
+	snap, err := provider(ctx)
+	return err == nil && isAdminPeer(addr, snap.AdminIPs)
+}
+
+// NewHTTPSProxy returns a reverse proxy to upstreamURL that authenticates via stateDir/edge.token
+// and forwards the verified mesh peer IP in X-Fleet-Client-IP.
+func NewHTTPSProxy(upstreamURL, stateDir string, providers ...RecordProvider) (http.Handler, error) {
+	recordProvider := resolveEdgeRecordProvider(upstreamURL, stateDir, providers)
 	target, err := url.Parse(upstreamURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid upstream URL %q: %w", upstreamURL, err)
@@ -279,16 +296,9 @@ func newHTTPSProxy(upstreamURL, stateDir string, recordProvider RecordProvider) 
 			return
 		}
 		pluginRoute, isPlugin := resolvePluginTarget(r.Host, loadPlugins())
-		if isPlugin && pluginRoute.adminOnly && !addr.IsLoopback() {
-			if recordProvider == nil {
-				http.Error(w, "forbidden", http.StatusForbidden)
-				return
-			}
-			snap, sErr := recordProvider(r.Context())
-			if sErr != nil || !isAdminPeer(addr, snap.AdminIPs) {
-				http.Error(w, "forbidden", http.StatusForbidden)
-				return
-			}
+		if isPlugin && !allowEdgePluginPeer(r.Context(), addr, pluginRoute, recordProvider) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
 		}
 		tok := ""
 		if !isPlugin {
@@ -501,7 +511,7 @@ func RunEdge(ctx context.Context, opts EdgeOpts) error {
 	}
 
 	provider := NewCachedRecordProvider(opts.UpstreamURL, opts.StateDir, nil)
-	proxyHandler, err := newHTTPSProxy(opts.UpstreamURL, opts.StateDir, provider)
+	proxyHandler, err := NewHTTPSProxy(opts.UpstreamURL, opts.StateDir, provider)
 	if err != nil {
 		return err
 	}
