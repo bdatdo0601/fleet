@@ -126,6 +126,12 @@ export interface ReceiptAckState {
   digestIDs: Set<string>;
 }
 
+export interface UntrustedEventRef {
+  source: string;
+  type: string;
+  actor?: string;
+}
+
 export interface ApprovalRecord {
   id: string;
   channel_id?: string;
@@ -137,6 +143,7 @@ export interface ApprovalRecord {
   domain?: string;
   web_only?: boolean;
   untrusted_turn?: boolean;
+  untrusted_events?: UntrustedEventRef[];
   created_at?: string;
   mcp_server?: string;
   command?: string;

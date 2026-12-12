@@ -63,6 +63,133 @@ type EventTrustRule struct {
 	UpdatedAt string `json:"updated_at,omitempty"`
 }
 
+// UntrustedEventRef identifies an untrusted event source/type (and optional actor)
+// that caused an assistant turn to run in untrusted mode.
+type UntrustedEventRef struct {
+	Source string `json:"source"`
+	Type   string `json:"type"`
+	Actor  string `json:"actor,omitempty"`
+}
+
+const maxUntrustedEventRefs = 10
+
+// NormalizeUntrustedEventRefs trims, lowercases Source/Type, deduplicates, and caps UntrustedEventRef slices.
+func NormalizeUntrustedEventRefs(in []UntrustedEventRef) []UntrustedEventRef {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]UntrustedEventRef, 0, min(len(in), maxUntrustedEventRefs))
+	for _, r := range in {
+		src := strings.ToLower(strings.TrimSpace(r.Source))
+		typ := strings.ToLower(strings.TrimSpace(r.Type))
+		act := strings.TrimSpace(r.Actor)
+		if src == "" || typ == "" {
+			continue
+		}
+		key := src + "\x00" + typ + "\x00" + strings.ToLower(act)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, UntrustedEventRef{
+			Source: src,
+			Type:   typ,
+			Actor:  act,
+		})
+		if len(out) >= maxUntrustedEventRefs {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// NormalizeTrustEventScope validates and canonicalizes a trust-event scope ("actor" or "category").
+func NormalizeTrustEventScope(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "actor", "exact":
+		return "actor", nil
+	case "category", "type":
+		return "category", nil
+	default:
+		return "", newErr(fmt.Sprintf("invalid trust_event_scope %q (expected actor or category)", raw), 400)
+	}
+}
+
+// BuildTrustRulesFromUntrustedRefs converts recorded untrusted event refs into trusted EventTrustRule entries.
+func BuildTrustRulesFromUntrustedRefs(refs []UntrustedEventRef, scope, note string) ([]EventTrustRule, error) {
+	normScope, err := NormalizeTrustEventScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	normRefs := NormalizeUntrustedEventRefs(refs)
+	if len(normRefs) == 0 {
+		return nil, nil
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	cleanNote := strings.TrimSpace(note)
+	rawRules := make([]EventTrustRule, 0, len(normRefs))
+	for _, ref := range normRefs {
+		actor := ref.Actor
+		if normScope == "category" {
+			actor = ""
+		}
+		rawRules = append(rawRules, EventTrustRule{
+			Source:    ref.Source,
+			Type:      ref.Type,
+			Actor:     actor,
+			Trust:     "trusted",
+			Note:      cleanNote,
+			UpdatedAt: nowStr,
+		})
+	}
+	return normalizeEventTrustRules(rawRules), nil
+}
+
+// FormatUntrustedEventRefs renders untrusted event refs for human-facing summaries.
+func FormatUntrustedEventRefs(refs []UntrustedEventRef) string {
+	norm := NormalizeUntrustedEventRefs(refs)
+	if len(norm) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(norm))
+	for _, ref := range norm {
+		label := ref.Source + " · " + ref.Type
+		if ref.Actor != "" {
+			label += " (actor: " + ref.Actor + ")"
+		}
+		parts = append(parts, label)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func marshalUntrustedEventsJSON(refs []UntrustedEventRef) string {
+	norm := NormalizeUntrustedEventRefs(refs)
+	if len(norm) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(norm)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
+func unmarshalUntrustedEventsJSON(raw string) []UntrustedEventRef {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil
+	}
+	var refs []UntrustedEventRef
+	if err := json.Unmarshal([]byte(raw), &refs); err != nil {
+		return nil
+	}
+	return NormalizeUntrustedEventRefs(refs)
+}
+
 // OwnerPolicy stores owner-controlled security policy in `~/.fleet/assistant-policy.json`.
 type OwnerPolicy struct {
 	Capabilities          OwnerCapabilities `json:"capabilities"`

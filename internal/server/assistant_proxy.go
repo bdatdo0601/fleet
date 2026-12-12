@@ -215,6 +215,17 @@ type decideApprovalRequest struct {
 	Note               string `json:"note"`
 	ExpectedRiskLevel  string `json:"expected_risk_level"`
 	ExpectedArgsSHA256 string `json:"expected_args_sha256"`
+	TrustEvent         bool   `json:"trust_event"`
+	TrustEventScope    string `json:"trust_event_scope"`
+}
+
+func isNonTrustableApprovalRisk(riskLevel string) bool {
+	switch strings.ToLower(strings.TrimSpace(riskLevel)) {
+	case "hitl_policy", "host_exec", "host_acl_grant", "host_write", "lighthouse_spawn":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseApprovalDecision(req decideApprovalRequest) (bool, error) {
@@ -253,6 +264,50 @@ func validatePendingApprovalForDecision(apr assistant.Approval, req decideApprov
 	return nil
 }
 
+func (b *AssistantBridge) applyApprovalTrustEvent(
+	apr assistant.Approval,
+	approved bool,
+	req decideApprovalRequest,
+) ([]assistant.EventTrustRule, string, error) {
+	if !req.TrustEvent {
+		return nil, "", nil
+	}
+	if !approved {
+		return nil, "", &core.FleetError{Msg: "trust_event requires approve decision", Status: http.StatusBadRequest}
+	}
+	if !apr.UntrustedTurn || len(apr.UntrustedEvents) == 0 {
+		return nil, "", &core.FleetError{Msg: "approval has no untrusted event to trust", Status: http.StatusBadRequest}
+	}
+	if apr.WebOnlyApproval || isNonTrustableApprovalRisk(apr.RiskLevel) {
+		return nil, "", &core.FleetError{Msg: "trust_event is not supported for this approval risk level", Status: http.StatusBadRequest}
+	}
+	normTrustScope, err := assistant.NormalizeTrustEventScope(req.TrustEventScope)
+	if err != nil {
+		return nil, "", &core.FleetError{Msg: err.Error(), Status: http.StatusBadRequest}
+	}
+	trustRules, err := assistant.BuildTrustRulesFromUntrustedRefs(
+		apr.UntrustedEvents,
+		normTrustScope,
+		"trusted via HITL approval "+apr.ID,
+	)
+	if err != nil {
+		return nil, "", &core.FleetError{Msg: err.Error(), Status: http.StatusBadRequest}
+	}
+	if len(trustRules) == 0 {
+		return nil, "", &core.FleetError{Msg: "approval has no valid untrusted event to trust", Status: http.StatusBadRequest}
+	}
+	pctx := resolvePermissionContext(b.Fleet, b)
+	if _, pErr := updateOwnerPolicy(pctx.policyDir, func(pol *assistant.OwnerPolicy) error {
+		for _, rule := range trustRules {
+			pol.EventTrust = assistant.UpsertEventTrustRule(pol.EventTrust, rule, false)
+		}
+		return nil
+	}); pErr != nil {
+		return nil, "", pErr
+	}
+	return trustRules, normTrustScope, nil
+}
+
 // HandleDecideApproval intercepts approval decisions on the owner daemon so host_exec and
 // host_acl_grant approvals receive a 60s single-use owner HMAC ticket and are forced to once.
 func (b *AssistantBridge) HandleDecideApproval(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
@@ -283,6 +338,10 @@ func (b *AssistantBridge) HandleDecideApproval(w http.ResponseWriter, r *http.Re
 	if err := validatePendingApprovalForDecision(aprWrap.Approval, req); err != nil {
 		return err
 	}
+	trustRules, normTrustScope, err := b.applyApprovalTrustEvent(aprWrap.Approval, approved, req)
+	if err != nil {
+		return err
+	}
 	if approved && (aprWrap.Approval.RiskLevel == "host_exec" || aprWrap.Approval.RiskLevel == "host_acl_grant") {
 		if b.Signer == nil {
 			return &core.FleetError{Msg: "approval ticket signer unavailable", Status: http.StatusServiceUnavailable}
@@ -297,9 +356,19 @@ func (b *AssistantBridge) HandleDecideApproval(w http.ResponseWriter, r *http.Re
 		"note":            req.Note,
 		"approval_ticket": ticket,
 	}
+	if req.TrustEvent {
+		payload["trust_event"] = true
+		payload["trust_event_scope"] = normTrustScope
+	}
 	var out map[string]any
 	if err := b.doJSON(r.Context(), http.MethodPost, "/internal/v1/approvals/"+url.PathEscape(id)+"/decide", payload, &out); err != nil {
 		return err
+	}
+	if len(trustRules) > 0 {
+		if out == nil {
+			out = map[string]any{}
+		}
+		out["trusted_rules"] = trustRules
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil

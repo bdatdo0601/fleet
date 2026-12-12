@@ -1738,6 +1738,7 @@ func buildApprovalDiscordPayload(apr Approval, deepLink string) map[string]any {
 		{"name": "Channel", "value": "#" + apr.ChannelID, "inline": true},
 		{"name": "Risk", "value": cmp.Or(apr.RiskLevel, "write"), "inline": true},
 	}
+	fields = appendUntrustedEventDiscordField(fields, apr)
 	var buttons []map[string]any
 	switch {
 	case isWebOnlyApprovalRiskLevel(apr.RiskLevel):
@@ -1773,9 +1774,7 @@ func buildApprovalDiscordPayload(apr Approval, deepLink string) map[string]any {
 			if meta.Writable {
 				perm = "writable"
 			}
-			fields = append(fields,
-				map[string]any{"name": "Scope", "value": fmt.Sprintf("%s · %s · %s", cmp.Or(meta.Tier, "tier1"), perm, cmp.Or(meta.Mount, meta.WorkDir, "default")), "inline": true},
-			)
+			fields = append(fields, map[string]any{"name": "Scope", "value": fmt.Sprintf("%s · %s · %s", cmp.Or(meta.Tier, "tier1"), perm, cmp.Or(meta.Mount, meta.WorkDir, "default")), "inline": true})
 			if meta.Purpose != "" {
 				fields = append(fields, map[string]any{"name": "Purpose", "value": truncateText(meta.Purpose, 200), "inline": false})
 			}

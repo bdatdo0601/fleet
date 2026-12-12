@@ -2583,3 +2583,41 @@ func TestDiscordMultiChunkLoudReplyOnlyNotifiesFirstChunk(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildApprovalDiscordPayloadIncludesUntrustedEventField(t *testing.T) {
+	t.Parallel()
+	payload := buildApprovalDiscordPayload(Approval{
+		ID:              "apr-disc-1",
+		ChannelID:       "general",
+		ToolName:        "mcp__github__create_issue",
+		Summary:         "Create issue",
+		RiskLevel:       "external",
+		UntrustedTurn:   true,
+		UntrustedEvents: []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U123"}},
+	}, "")
+	embeds, _ := payload["embeds"].([]map[string]any)
+	if len(embeds) != 1 {
+		t.Fatalf("expected 1 embed, got %+v", payload["embeds"])
+	}
+	fields, _ := embeds[0]["fields"].([]map[string]any)
+	foundField := false
+	for _, f := range fields {
+		if f["name"] == "Untrusted Event" {
+			val, _ := f["value"].(string)
+			if strings.Contains(val, "plugin:slacker · slack.message (actor: U123)") {
+				foundField = true
+			}
+		}
+	}
+	if !foundField {
+		t.Fatalf("expected Untrusted Event embed field, got %+v", fields)
+	}
+	rows, _ := payload["components"].([]map[string]any)
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 button row, got %+v", payload["components"])
+	}
+	btns, _ := rows[0]["components"].([]map[string]any)
+	if len(btns) != 2 || btns[0]["label"] != "Approve (once)" || btns[1]["label"] != "Deny" {
+		t.Fatalf("expected once-only Approve (once) / Deny buttons on Discord untrusted approval, got %+v", btns)
+	}
+}

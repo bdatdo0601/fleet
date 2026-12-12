@@ -350,6 +350,74 @@ describe('InboxView integration', () => {
     });
   });
 
+  it('surfaces trust event options on untrusted-turn approvals in inbox', async () => {
+    const nowIso = new Date().toISOString();
+
+    let currentApprovals: ApprovalRecord[] = [
+      {
+        id: 'apr-inbox-untrusted',
+        channel_id: 'general',
+        tool_name: 'mcp__github__list_issues',
+        risk_level: 'external',
+        summary: 'List issues from untrusted Slack ping',
+        untrusted_turn: true,
+        untrusted_events: [{ source: 'plugin:slacker', type: 'slack.message', actor: 'U_INBOX' }],
+        created_at: nowIso,
+      },
+    ];
+
+    testServer.use(
+      http.get('/v1/assistant/attention', () =>
+        buildAttentionResponse({
+          approvals: currentApprovals,
+        })
+      )
+    );
+
+    const trustSignal = createJsonSignal();
+
+    testServer.use(
+      http.post('/v1/assistant/approvals/apr-inbox-untrusted/decide', async ({ request }) => {
+        await trustSignal.record(request);
+        currentApprovals = [];
+
+        return HttpResponse.json({ ok: true });
+      })
+    );
+
+    render(ToastContainer);
+    render(ModalHost);
+    render(InboxView, { props: { initialTab: 'all' } });
+
+    const card = (await screen.findByText('List issues from untrusted Slack ping')).closest(
+      'article'
+    );
+
+    if (!(card instanceof HTMLElement)) {
+      throw new Error('expected approval article element');
+    }
+
+    expect(within(card).getByText('Untrusted event')).toBeTruthy();
+    expect(
+      within(card).getByText(
+        'Triggered by untrusted event: plugin:slacker · slack.message (actor: U_INBOX)'
+      )
+    ).toBeTruthy();
+
+    await fireEvent.click(
+      within(card).getByRole('button', { name: 'Approve & trust event (all actors)' })
+    );
+
+    const body = await trustSignal.promise;
+    expect(body).toEqual({
+      decision: 'approve',
+      scope: 'once',
+      trust_event: true,
+      trust_event_scope: 'category',
+    });
+    await screen.findByText('Approved and trusted event type');
+  });
+
   it('handles digest Escalate, Mute similar, topic mute creation, and mute Unmute', async () => {
     const nowIso = new Date().toISOString();
     const navigatedHashes: string[] = [];

@@ -1475,13 +1475,13 @@ func (e *Engine) executeBatchTriage(ctx context.Context, cfg EventsConfig, batch
 	prompt := buildBatchInboxPromptWithTrust(batch, salience, decision, chID, trusted)
 	dedupe := fmt.Sprintf("evbatch:%d:%d", maxEventID(batch), now.UTC().UnixNano())
 	payload := map[string]any{
-		"event_count":     len(batch),
-		"decision":        decision,
-		"untrusted_event": !trusted,
-		"prompt":          prompt,
-		"topic_title":     buildEventTopicTitle(batch),
-		"topic_summary":   buildEventTopicSummary(batch),
+		"event_count":   len(batch),
+		"decision":      decision,
+		"prompt":        prompt,
+		"topic_title":   buildEventTopicTitle(batch),
+		"topic_summary": buildEventTopicSummary(batch),
 	}
+	e.setBatchPayloadEventTrust(payload, trusted, batch)
 	if len(bindings) > 0 {
 		payload["conversation_bindings"] = bindings
 	}

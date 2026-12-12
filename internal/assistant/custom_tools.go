@@ -993,13 +993,6 @@ func (e *Engine) dispatchCustomToolExec(ctx context.Context, fullName string, ar
 	return e.finishCustomToolExecResult(tctx, bundle, res, bridge, capturedWorkDir, capturedEnv)
 }
 
-func truncateErrorTail(s string, maxLen int) string {
-	if maxLen <= 0 || len(s) <= maxLen {
-		return s
-	}
-	return "..." + s[len(s)-maxLen:]
-}
-
 func (e *Engine) finishCustomToolExecResult(
 	tctx *toolExecContext,
 	bundle *CustomToolBundle,
@@ -1014,6 +1007,9 @@ func (e *Engine) finishCustomToolExecResult(
 	var bridgeMedia []ContentPart
 	if bridge != nil {
 		toolsUsed, _, bridgeWidgets, bridgeMedia = bridge.Snapshot()
+		if bridge.TrustedOverride() && tctx != nil {
+			clearUntrustedEventContext(tctx)
+		}
 	}
 	if tctx.Widgets != nil && len(bridgeWidgets) > 0 {
 		*tctx.Widgets = append(*tctx.Widgets, bridgeWidgets...)
@@ -1025,7 +1021,6 @@ func (e *Engine) finishCustomToolExecResult(
 		_ = e.store.UpsertSandboxFileMeta(tctx.ChannelID, rel, tctx.TopicID, "custom:"+bundle.Manifest.Name, "", "")
 	}
 	autoPublished := e.autoPublishSandboxImages(tctx, res.NewFiles)
-
 	if res.ExitCode != 0 {
 		detail := cmp.Or(strings.TrimSpace(res.Stderr), strings.TrimSpace(res.Stdout), fmt.Sprintf("exit code %d", res.ExitCode))
 		return nil, newErr(fmt.Sprintf("custom tool %s failed: %s", bundle.Manifest.Name, truncateErrorTail(detail, 1200)), http.StatusBadRequest)

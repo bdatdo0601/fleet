@@ -463,27 +463,28 @@ type Timer struct {
 
 // Approval represents a deferred Human-in-the-Loop tool call authorization.
 type Approval struct {
-	ID               string `json:"id"`
-	ChannelID        string `json:"channel_id"`
-	TopicID          string `json:"topic_id,omitempty"`
-	MessageID        int64  `json:"message_id"`
-	RunID            string `json:"run_id,omitempty"`
-	RunRound         int    `json:"run_round,omitempty"`
-	CallID           string `json:"call_id,omitempty"`
-	ToolName         string `json:"tool_name"`
-	ServerName       string `json:"server_name,omitempty"`
-	ArgsJSON         string `json:"args_json"`
-	Summary          string `json:"summary"`
-	RiskLevel        string `json:"risk_level"`
-	Domain           string `json:"domain,omitempty"`
-	UntrustedTurn    bool   `json:"untrusted_turn,omitempty"`
-	AllowGrantScopes bool   `json:"allow_grant_scopes"`
-	WebOnlyApproval  bool   `json:"web_only_approval,omitempty"`
-	Status           string `json:"status"`
-	DecisionNote     string `json:"decision_note,omitempty"`
-	ResultJSON       string `json:"result_json,omitempty"`
-	CreatedAt        string `json:"created_at"`
-	DecidedAt        string `json:"decided_at,omitempty"`
+	ID               string              `json:"id"`
+	ChannelID        string              `json:"channel_id"`
+	TopicID          string              `json:"topic_id,omitempty"`
+	MessageID        int64               `json:"message_id"`
+	RunID            string              `json:"run_id,omitempty"`
+	RunRound         int                 `json:"run_round,omitempty"`
+	CallID           string              `json:"call_id,omitempty"`
+	ToolName         string              `json:"tool_name"`
+	ServerName       string              `json:"server_name,omitempty"`
+	ArgsJSON         string              `json:"args_json"`
+	Summary          string              `json:"summary"`
+	RiskLevel        string              `json:"risk_level"`
+	Domain           string              `json:"domain,omitempty"`
+	UntrustedTurn    bool                `json:"untrusted_turn,omitempty"`
+	UntrustedEvents  []UntrustedEventRef `json:"untrusted_events,omitempty"`
+	AllowGrantScopes bool                `json:"allow_grant_scopes"`
+	WebOnlyApproval  bool                `json:"web_only_approval,omitempty"`
+	Status           string              `json:"status"`
+	DecisionNote     string              `json:"decision_note,omitempty"`
+	ResultJSON       string              `json:"result_json,omitempty"`
+	CreatedAt        string              `json:"created_at"`
+	DecidedAt        string              `json:"decided_at,omitempty"`
 }
 
 // OutboxItem records a proactive assistant notification.
@@ -1453,6 +1454,9 @@ func (s *Store) prepareCoalescedInboxLocked(chosen InboxEvent) (mergedIDs []int6
 		mergeInboxObjectSlice(base, "matched_notify_jobs", sec["matched_notify_jobs"], func(m map[string]any) string {
 			return strArg(m, "id")
 		})
+		mergeInboxObjectSlice(base, "untrusted_events", sec["untrusted_events"], func(m map[string]any) string {
+			return strings.ToLower(fmt.Sprintf("%s\x00%s\x00%s", strArg(m, "source"), strArg(m, "type"), strArg(m, "actor")))
+		})
 		mergedIDs = append(mergedIDs, c.id)
 	}
 	if promptBuf.Len() > 0 {
@@ -2066,6 +2070,7 @@ func hydrateApprovalPolicyFlags(a *Approval) {
 	}
 	a.WebOnlyApproval = isWebOnlyApprovalRiskLevel(a.RiskLevel)
 	a.AllowGrantScopes = !a.UntrustedTurn && a.RiskLevel != "model" && !isOnceOnlyRiskLevel(a.RiskLevel)
+	a.UntrustedEvents = NormalizeUntrustedEventRefs(a.UntrustedEvents)
 }
 
 func createApprovalExec(exec sqlExecer, a Approval) (Approval, error) {
@@ -2084,10 +2089,10 @@ func createApprovalExec(exec sqlExecer, a Approval) (Approval, error) {
 	_, err := exec.Exec(
 		`INSERT INTO assistant_approvals(
 			id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
-			risk_level, domain, untrusted_turn, status, decision_note, result_json, created_at, decided_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
+			risk_level, domain, untrusted_turn, untrusted_events_json, status, decision_note, result_json, created_at, decided_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
 		a.ID, a.ChannelID, strings.TrimSpace(a.TopicID), a.MessageID, strings.TrimSpace(a.RunID), a.RunRound, strings.TrimSpace(a.CallID),
-		a.ToolName, a.ServerName, a.ArgsJSON, a.Summary, a.RiskLevel, a.Domain, untrustedInt, a.Status, a.CreatedAt,
+		a.ToolName, a.ServerName, a.ArgsJSON, a.Summary, a.RiskLevel, a.Domain, untrustedInt, marshalUntrustedEventsJSON(a.UntrustedEvents), a.Status, a.CreatedAt,
 	)
 	return a, err
 }
@@ -2100,19 +2105,21 @@ func (s *Store) CreateApproval(a Approval) (Approval, error) {
 }
 
 const approvalSelectCols = `id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
-	risk_level, domain, untrusted_turn, status, decision_note, result_json, created_at, decided_at`
+	risk_level, domain, untrusted_turn, untrusted_events_json, status, decision_note, result_json, created_at, decided_at`
 
 const activePendingApprovalWhere = `status = 'pending' AND channel_id != 'events' AND (topic_id = '' OR EXISTS (SELECT 1 FROM assistant_topics t JOIN assistant_channels c ON c.id = t.channel_id AND c.context_epoch = t.context_epoch WHERE t.id = assistant_approvals.topic_id AND t.status = 'ongoing'))`
 
 func scanApproval(scanner interface{ Scan(...any) error }) (Approval, error) {
 	var a Approval
 	var untrustedInt int
+	var untrustedEvJSON string
 	err := scanner.Scan(
 		&a.ID, &a.ChannelID, &a.TopicID, &a.MessageID, &a.RunID, &a.RunRound, &a.CallID, &a.ToolName, &a.ServerName, &a.ArgsJSON, &a.Summary,
-		&a.RiskLevel, &a.Domain, &untrustedInt, &a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
+		&a.RiskLevel, &a.Domain, &untrustedInt, &untrustedEvJSON, &a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
 	)
 	if err == nil {
 		a.UntrustedTurn = untrustedInt != 0
+		a.UntrustedEvents = unmarshalUntrustedEventsJSON(untrustedEvJSON)
 		hydrateApprovalPolicyFlags(&a)
 	}
 	return a, err

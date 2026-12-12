@@ -181,6 +181,7 @@ type toolExecContext struct {
 	DisableHostTools  bool
 	UntrustedEvent    bool
 	UntrustedEventSet bool
+	UntrustedEvents   []UntrustedEventRef
 	ApprovalID        string
 	ApprovalTicket    string
 	ApprovalArgsJSON  string
@@ -212,18 +213,6 @@ func (t *toolExecContext) appendStep(step ToolStep) {
 	}
 	*t.Steps = append(*t.Steps, step)
 }
-
-type approvalRequiredError struct {
-	ToolName    string
-	ServerName  string
-	Summary     string
-	RiskLevel   string
-	ArgsJSON    string
-	rawArgsJSON string
-	CallID      string
-}
-
-func (e *approvalRequiredError) Error() string { return "approval required: " + e.Summary }
 
 func schemaObj(props map[string]any, required ...string) map[string]any {
 	s := map[string]any{"type": "object", "properties": props}

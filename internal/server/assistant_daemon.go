@@ -380,16 +380,22 @@ func internalGetApprovalHandler(eng *assistant.Engine) func(http.ResponseWriter,
 }
 
 func internalDecideApprovalHandler(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return decideApprovalHTTPHandler(eng, true)
+}
+
+func decideApprovalHTTPHandler(eng *assistant.Engine, withTicket bool) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		if eng == nil {
 			return &core.FleetError{Msg: "assistant is unavailable", Status: http.StatusServiceUnavailable}
 		}
 		var req struct {
-			Decision       string `json:"decision"`
-			Approve        *bool  `json:"approve"`
-			Scope          string `json:"scope"`
-			Note           string `json:"note"`
-			ApprovalTicket string `json:"approval_ticket"`
+			Decision        string `json:"decision"`
+			Approve         *bool  `json:"approve"`
+			Scope           string `json:"scope"`
+			Note            string `json:"note"`
+			ApprovalTicket  string `json:"approval_ticket"`
+			TrustEvent      bool   `json:"trust_event"`
+			TrustEventScope string `json:"trust_event_scope"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
@@ -405,7 +411,18 @@ func internalDecideApprovalHandler(eng *assistant.Engine) func(http.ResponseWrit
 		if dec != "approve" && dec != "deny" && dec != "approved" && dec != "denied" {
 			return &core.FleetError{Msg: "decision must be approve or deny", Status: http.StatusBadRequest}
 		}
-		apr, err := eng.DecideApprovalWithTicket(r.PathValue("id"), dec == "approve" || dec == "approved", req.Scope, req.Note, req.ApprovalTicket)
+		ticket := ""
+		if withTicket {
+			ticket = req.ApprovalTicket
+		}
+		apr, err := eng.DecideApprovalWithOptions(r.PathValue("id"), assistant.DecideApprovalOpts{
+			Approve:         dec == "approve" || dec == "approved",
+			Scope:           req.Scope,
+			Note:            req.Note,
+			ApprovalTicket:  ticket,
+			TrustEvent:      req.TrustEvent,
+			TrustEventScope: req.TrustEventScope,
+		})
 		if err != nil {
 			return err
 		}
