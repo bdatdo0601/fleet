@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -202,4 +203,50 @@ func TestPluginStreamIngesterReplayPrefixAndCapabilities(t *testing.T) {
 	if !strings.Contains(strings.Join(seenCursors["demo"], ","), "3") {
 		t.Fatalf("expected reconnect with cursor=3 for demo, saw %+v", seenCursors)
 	}
+}
+
+func TestPluginStreamIngesterConcurrentReloadAndStop(t *testing.T) {
+	f, _, _ := newTestFleet(t)
+
+	streamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer streamSrv.Close()
+
+	manifestJSON := fmt.Sprintf(`{
+  "name": "race-demo",
+  "version": "1.0.0",
+  "events": {
+    "emits_prefix": "racedemo.",
+    "stream_sources": [{"name": "main", "url": %q}]
+  }
+}`, streamSrv.URL)
+	installTestPluginForStream(t, f.Root, "race-demo", manifestJSON)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.PluginStreams.Start(ctx)
+
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Go(func() {
+			for range 10 {
+				f.PluginStreams.Reload()
+			}
+		})
+	}
+	wg.Go(func() {
+		time.Sleep(5 * time.Millisecond)
+		f.PluginStreams.Stop()
+	})
+	wg.Wait()
+
+	// Subsequent Reload and Stop after Stop must be safe no-ops.
+	f.PluginStreams.Reload()
+	f.PluginStreams.Stop()
 }

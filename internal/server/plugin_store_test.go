@@ -183,3 +183,56 @@ func TestPluginStoreHTTPRoutesAndEvents(t *testing.T) {
 		t.Fatalf("missing expected store events: sawUpsert=%v sawDelete=%v events=%+v", sawUpsert, sawDelete, evList)
 	}
 }
+
+func TestPluginStoreManagerCloseAllAndServerShutdown(t *testing.T) {
+	t.Parallel()
+	f, _, _ := setupTestServer(t)
+	installServerStorePlugin(t, f.Root)
+
+	mgr := newPluginStoreManager(f)
+	st1, _, err := mgr.open("big-boi")
+	if err != nil {
+		t.Fatalf("open plugin store: %v", err)
+	}
+	mgr.mu.Lock()
+	cachedBefore := len(mgr.stores)
+	mgr.mu.Unlock()
+	if cachedBefore != 1 {
+		t.Fatalf("expected 1 cached store before CloseAll, got %d", cachedBefore)
+	}
+
+	mgr.CloseAll()
+
+	mgr.mu.Lock()
+	cachedAfter := len(mgr.stores)
+	mgr.mu.Unlock()
+	if cachedAfter != 0 {
+		t.Fatalf("expected 0 cached stores after CloseAll, got %d", cachedAfter)
+	}
+	if _, err := st1.Collections(); err == nil {
+		t.Fatal("expected closed store to fail Collections() after CloseAll")
+	}
+
+	st2, _, err := mgr.open("big-boi")
+	if err != nil {
+		t.Fatalf("reopen plugin store after CloseAll: %v", err)
+	}
+	if st2 == st1 {
+		t.Fatal("expected newly opened store instance after CloseAll")
+	}
+
+	// Verify NewServer registers CloseAll on Shutdown.
+	srv := NewServer(f, "127.0.0.1:0", true, mgr)
+	if err := srv.Shutdown(t.Context()); err != nil {
+		t.Fatalf("server shutdown: %v", err)
+	}
+	mgr.mu.Lock()
+	cachedPostShutdown := len(mgr.stores)
+	mgr.mu.Unlock()
+	if cachedPostShutdown != 0 {
+		t.Fatalf("expected 0 cached stores after server Shutdown, got %d", cachedPostShutdown)
+	}
+	if _, err := st2.Collections(); err == nil {
+		t.Fatal("expected store closed by server Shutdown")
+	}
+}

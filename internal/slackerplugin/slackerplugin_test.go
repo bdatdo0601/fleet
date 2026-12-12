@@ -608,3 +608,58 @@ func TestMigrateLegacyImportsDBProfilesAndBacksUpFile(t *testing.T) {
 		t.Fatalf("expected migrated emoji rocket->claude, got ok=%v %+v", ok, em)
 	}
 }
+
+func TestRunLifecycleCleanShutdown(t *testing.T) {
+	for range 3 {
+		dataDir := t.TempDir()
+		t.Setenv("DATA_DIR", dataDir)
+		t.Setenv("HOST", "127.0.0.1")
+		t.Setenv("PORT", "0")
+		t.Setenv("FLEET_SECRET_PROFILES", "")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- Run(ctx)
+		}()
+
+		dbPath := filepath.Join(dataDir, "slacker.db")
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(dbPath); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("Run returned unexpected error on shutdown: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Run to exit after context cancellation")
+		}
+
+		st, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen slacker.db after Run shutdown: %v", err)
+		}
+		runtimes, err := st.ListRuntimes()
+		_ = st.Close()
+		if err != nil {
+			t.Fatalf("list runtimes: %v", err)
+		}
+		var sawStoppedListener bool
+		for _, rt := range runtimes {
+			if rt.Role == "listener" && !rt.Connected && rt.LastError == "" {
+				sawStoppedListener = true
+			}
+		}
+		if !sawStoppedListener {
+			t.Fatalf("expected hub.Run deferred UpsertRuntime to finish before store.Close, got runtimes=%+v", runtimes)
+		}
+	}
+}

@@ -526,12 +526,13 @@ func registerDeviceRoutes(
 }
 
 type handlerExtras struct {
-	watchdog *NebulaWatchdog
-	tlsMgr   *tlsdns.Manager
-	bridge   *AssistantBridge
-	bundleFn NodeBundleFunc
-	wsWG     *sync.WaitGroup
-	logW     io.Writer
+	watchdog       *NebulaWatchdog
+	tlsMgr         *tlsdns.Manager
+	bridge         *AssistantBridge
+	bundleFn       NodeBundleFunc
+	wsWG           *sync.WaitGroup
+	logW           io.Writer
+	pluginStoreMgr *pluginStoreManager
 }
 
 func parseHandlerExtras(extras []any) handlerExtras {
@@ -561,6 +562,10 @@ func parseHandlerExtras(extras []any) handlerExtras {
 		case io.Writer:
 			if v != nil {
 				parsed.logW = v
+			}
+		case *pluginStoreManager:
+			if v != nil {
+				parsed.pluginStoreMgr = v
 			}
 		}
 	}
@@ -646,7 +651,10 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerEventRoutes(mux, fleet, route)
 	registerTelemetryRoutes(mux, fleet, bridge, route)
 	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, bridge, route)
-	pluginStoreMgr := newPluginStoreManager(fleet)
+	pluginStoreMgr := cfg.pluginStoreMgr
+	if pluginStoreMgr == nil {
+		pluginStoreMgr = newPluginStoreManager(fleet)
+	}
 	registerPluginStoreRoutes(mux, fleet, pluginStoreMgr, route)
 	registerPluginStreamRoutes(mux, fleet, route)
 	registerPluginRoutes(mux, fleet, pluginStoreMgr, bridge, route)
@@ -703,13 +711,22 @@ func handleUsagePost(w http.ResponseWriter, r *http.Request, fleet *core.Fleet, 
 // WriteTimeout is intentionally omitted so long-poll /v1/agents/wait and /v1/agents/ask
 // requests can stay open up to 120 seconds.
 func NewServer(fleet *core.Fleet, addr string, quiet bool, extras ...any) *http.Server {
-	return &http.Server{
+	cfg := parseHandlerExtras(extras)
+	pluginStoreMgr := cfg.pluginStoreMgr
+	allExtras := extras
+	if pluginStoreMgr == nil {
+		pluginStoreMgr = newPluginStoreManager(fleet)
+		allExtras = append(append([]any(nil), extras...), pluginStoreMgr)
+	}
+	srv := &http.Server{
 		Addr:              addr,
-		Handler:           NewHandler(fleet, quiet, extras...),
+		Handler:           NewHandler(fleet, quiet, allExtras...),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    64 * 1024,
 	}
+	srv.RegisterOnShutdown(pluginStoreMgr.CloseAll)
+	return srv
 }
 
 // Serve runs the lighthouse HTTP API server until SIGINT or SIGTERM.
@@ -797,7 +814,10 @@ func Serve(port int, host string) error {
 		wg.Wait()
 	}()
 
-	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge, &wg)
+	pluginStoreMgr := newPluginStoreManager(fleet)
+	defer pluginStoreMgr.CloseAll()
+
+	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge, &wg, pluginStoreMgr)
 	_, _ = fmt.Fprintf(os.Stderr, "fleet serve listening on %s\n", addr)
 
 	wg.Go(func() {

@@ -83,11 +83,11 @@ func isZeroTTSConfig(t TTSConfig) bool {
 }
 
 func isZeroEventProactiveConfig(p EventProactiveConfig) bool {
-	return p.Enabled == nil && p.BatchDebounceSeconds == 0 && p.BatchMaxWaitMinutes == 0 &&
-		p.SalienceThreshold == 0 && p.ImmediateDebounceSec == 0 && p.MaxWakesPerHour == 0 &&
-		p.MaxGeneralPingsHour == 0 && p.DigestEnabled == nil && p.DigestPing == nil &&
-		p.DigestTimes == nil && p.AgentNotifyStates == nil && len(p.SalienceWeights) == 0 &&
-		p.DigestChannel == ""
+	return p.Enabled == nil && p.BatchDebounceSeconds == 0 && p.AgentDebounceSeconds == 0 &&
+		p.BatchMaxWaitMinutes == 0 && p.SalienceThreshold == 0 && p.ImmediateDebounceSec == 0 &&
+		p.MaxWakesPerHour == 0 && p.MaxGeneralPingsHour == 0 && p.DigestEnabled == nil &&
+		p.DigestPing == nil && p.DigestTimes == nil && p.TriageNotes == "" &&
+		p.AgentNotifyStates == nil && len(p.SalienceWeights) == 0 && p.DigestChannel == ""
 }
 
 func isZeroEventInboxConfig(in EventInboxConfig) bool {
@@ -106,7 +106,7 @@ func isZeroAlertingConfig(a AlertingConfig) bool {
 func isZeroEventsConfig(ev EventsConfig) bool {
 	return ev.Enabled == nil && ev.QuietHoursStart == "" && ev.QuietHoursEnd == "" &&
 		ev.Timezone == "" && ev.WaitingDwellMinutes == 0 && ev.EscalationCooldownMinutes == 0 &&
-		len(ev.Routes) == 0 && len(ev.ChannelRoutes) == 0 &&
+		len(ev.Routes) == 0 && len(ev.TrustRules) == 0 && len(ev.ChannelRoutes) == 0 &&
 		isZeroEventProactiveConfig(ev.Proactive) && isZeroAlertingConfig(ev.Alerting) && isZeroEventInboxConfig(ev.Inbox)
 }
 
