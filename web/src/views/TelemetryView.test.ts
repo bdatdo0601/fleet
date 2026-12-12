@@ -409,6 +409,7 @@ function makeDashboard(overrides: Partial<InferenceTelemetryDashboard> = {}) {
 
 afterEach(() => {
   cleanup();
+  appStore.navigate('#telemetry');
 });
 
 describe('TelemetryView', () => {
@@ -488,6 +489,9 @@ describe('TelemetryView', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: /Run Doctor Checks/i }));
     await screen.findByText(/Connected \(fast=anthropic\/claude-haiku-4\.5\)/i);
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Machines' }));
+    await screen.findByText('Fleet CPU Intensity');
   });
 
   it('shows error banner when telemetry API fails', async () => {

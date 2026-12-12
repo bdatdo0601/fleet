@@ -25,6 +25,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/session"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 	"github.com/bdatdo0601/fleet/internal/version"
 	"github.com/bdatdo0601/fleet/internal/ws"
 )
@@ -99,17 +100,20 @@ type Opts struct {
 	ListAgyAppFn         func() []session.AgyAppSessionInfo
 	CollectArtifactsFn   func(harness, rawID, cwd string) []agents.ArtifactInfo
 	ReadArtifactFn       func(agents.NodeReadArtifactParams) (agents.NodeReadArtifactResult, error)
+	CollectMachineFn     func(context.Context) (telemetry.MachineSample, error)
 }
 
 // Daemon is the unified per-Mac Fleet node daemon.
 type Daemon struct {
-	opts     Opts
-	device   string
-	apiURL   string
-	mu       sync.Mutex
-	sessions map[string]*trackedSession
-	connMu   sync.Mutex
-	conn     *ws.WSConn
+	opts                Opts
+	device              string
+	apiURL              string
+	startedAt           time.Time
+	mu                  sync.Mutex
+	sessions            map[string]*trackedSession
+	lastMachineSampleAt time.Time
+	connMu              sync.Mutex
+	conn                *ws.WSConn
 
 	drivers map[string]ProviderDriver
 	codexAS *codexAppServerClient
@@ -181,10 +185,11 @@ func New(opts Opts) (*Daemon, error) {
 		}
 	}
 	d := &Daemon{
-		opts:     opts,
-		device:   dev,
-		apiURL:   apiURL,
-		sessions: map[string]*trackedSession{},
+		opts:      opts,
+		device:    dev,
+		apiURL:    apiURL,
+		startedAt: time.Now().UTC(),
+		sessions:  map[string]*trackedSession{},
 		browser: NewBrowserManager(BrowserManagerOpts{
 			StateDir: opts.StateDir,
 			HomeDir:  opts.HomeDir,
@@ -1264,6 +1269,7 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 		hb := time.NewTicker(d.opts.HeartbeatInterval)
 		defer t.Stop()
 		defer hb.Stop()
+		d.sendHeartbeat(pingCtx)
 		for {
 			select {
 			case <-pingCtx.Done():
@@ -1274,7 +1280,7 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 					return
 				}
 			case <-hb.C:
-				d.sendHeartbeat()
+				d.sendHeartbeat(pingCtx)
 			}
 		}
 	})
@@ -1333,18 +1339,6 @@ func writeFrame(conn *ws.WSConn, frame agents.NodeFrame) error {
 	return conn.WriteText(b)
 }
 
-// sendHeartbeat refreshes the hub's liveness timestamps for every tracked session. It joins the
-// ordered outbox so it never overtakes a close for a session it no longer lists.
-func (d *Daemon) sendHeartbeat() {
-	d.mu.Lock()
-	ids := make([]string, 0, len(d.sessions))
-	for id := range d.sessions {
-		ids = append(ids, id)
-	}
-	d.enqueueLocked(agents.NodeFrame{Type: "heartbeat", Heartbeat: &agents.NodeHeartbeat{RawIDs: ids}})
-	d.mu.Unlock()
-}
-
 // handleRPC runs one hub RPC. The response joins the ordered outbox of the connection that
 // sent the request, so frames the RPC enqueued (for example a spawn's state_update) reach
 // the hub first.
@@ -1358,6 +1352,8 @@ func (d *Daemon) dispatchRPC(ctx context.Context, req agents.RPCRequest) agents.
 	switch req.Method {
 	case agents.RPCNodePing:
 		resp.Result = json.RawMessage(`{"ok":true}`)
+	case agents.RPCNodeProfile:
+		d.execRPCProfile(ctx, &resp)
 	case agents.RPCNodeSpawn:
 		d.execRPCSpawn(ctx, req.Params, &resp)
 	case agents.RPCNodeFollowUp:

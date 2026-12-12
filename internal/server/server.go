@@ -187,17 +187,6 @@ func handleError(w http.ResponseWriter, r *http.Request, err error, quiet bool) 
 	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error (see serve log)"})
 }
 
-func optBoolDefaultTrue(p *bool) bool {
-	return p == nil || *p
-}
-
-func optFloat(p *float64, def float64) float64 {
-	if p == nil {
-		return def
-	}
-	return *p
-}
-
 func hostWithoutPort(rawHost string) string {
 	if h, _, err := net.SplitHostPort(rawHost); err == nil {
 		return strings.Trim(h, "[]")
@@ -649,7 +638,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerAssistantProxyRoutes(mux, bridge, route)
 	registerPermissionsRoutes(mux, fleet, bridge, route)
 	registerEventRoutes(mux, fleet, route)
-	registerTelemetryRoutes(mux, fleet, bridge, route)
+	registerTelemetryRoutes(mux, fleet, bridge, startedAt, route)
 	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, bridge, route)
 	pluginStoreMgr := cfg.pluginStoreMgr
 	if pluginStoreMgr == nil {
@@ -820,6 +809,7 @@ func Serve(port int, host string) error {
 	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge, &wg, pluginStoreMgr)
 	_, _ = fmt.Fprintf(os.Stderr, "fleet serve listening on %s\n", addr)
 
+	startMachineSampler(serveCtx, &wg, fleet)
 	wg.Go(func() {
 		if rErr := rpcSrv.Start(serveCtx); rErr != nil && !errors.Is(rErr, context.Canceled) {
 			_, _ = fmt.Fprintf(os.Stderr, "fleet-rpc server error: %v\n", rErr)

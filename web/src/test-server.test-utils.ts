@@ -275,6 +275,33 @@ export function createDefaultHandlers() {
         failed_calls: [],
       })
     ),
+    http.get('/v1/telemetry/machines', () =>
+      HttpResponse.json({
+        window: '24h',
+        since: new Date(Date.now() - 86_400_000).toISOString(),
+        generated_at: new Date().toISOString(),
+        selected_device: '',
+        summary: {
+          machine_count: 0,
+          reporting_count: 0,
+          online_count: 0,
+          total_fleet_binaries: 0,
+          total_fleet_processes: 0,
+          total_browser_processes: 0,
+          total_orphan_processes: 0,
+          total_fleet_cpu_pct: 0,
+          avg_fleet_cpu_host_pct: 0,
+          total_fleet_rss_bytes: 0,
+          total_browser_rss_bytes: 0,
+        },
+        machines: [],
+        timeline: [],
+        insights: [],
+      })
+    ),
+    http.post('/v1/telemetry/machines/sample', () =>
+      HttpResponse.json({ ok: true, sampled: [], errors: {} })
+    ),
   ];
 }
 

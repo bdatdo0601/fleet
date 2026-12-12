@@ -19,8 +19,10 @@ func registerTelemetryRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
 	bridge *AssistantBridge,
+	startedAt time.Time,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
+	registerMachineTelemetryRoutes(mux, fleet, startedAt, route)
 	mux.HandleFunc("GET /v1/telemetry/inference", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		q := r.URL.Query()
 		now := time.Now().UTC()
