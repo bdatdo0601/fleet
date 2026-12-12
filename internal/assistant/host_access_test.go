@@ -533,14 +533,15 @@ func TestHostAccessDoctorAndConfigMerge(t *testing.T) {
 	// Doctor fails when exec runner is unavailable.
 	mockExec.availErr = errors.New("sandbox.sock missing")
 	repFail := eng.Doctor(context.Background())
+	wantHint := hostAccessExecDoctorHint()
 	foundFail := false
 	for _, c := range repFail.Checks {
-		if c.Name == "host_access" && c.Status == "fail" && strings.Contains(c.Hint, "Seatbelt") {
+		if c.Name == "host_access" && c.Status == "fail" && c.Hint == wantHint {
 			foundFail = true
 		}
 	}
 	if !foundFail {
-		t.Fatalf("expected fail host_access check with Seatbelt hint, got %+v", repFail.Checks)
+		t.Fatalf("expected fail host_access check with hint %q, got %+v", wantHint, repFail.Checks)
 	}
 }
 
