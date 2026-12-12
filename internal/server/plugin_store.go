@@ -1,6 +1,9 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -114,16 +117,16 @@ func mapPluginStoreErr(err error) error {
 
 func shouldEmitPluginStoreEvent(inst plugins.InstalledPlugin, collection string) bool {
 	if inst.Manifest.Storage == nil {
-		return true
+		return false
 	}
 	spec, ok := inst.Manifest.Storage.Collections[strings.ToLower(strings.TrimSpace(collection))]
 	if !ok {
-		return true
+		return false
 	}
 	return spec.ShouldEmitEvents()
 }
 
-func publishPluginStoreEvent(fleet *core.Fleet, inst plugins.InstalledPlugin, collection, id, action string) {
+func publishPluginStoreEvent(fleet *core.Fleet, inst plugins.InstalledPlugin, collection, id, action string, data map[string]any) {
 	if fleet.Events == nil {
 		return
 	}
@@ -131,12 +134,23 @@ func publishPluginStoreEvent(fleet *core.Fleet, inst plugins.InstalledPlugin, co
 	if inst.Manifest.Events != nil && strings.TrimSpace(inst.Manifest.Events.EmitsPrefix) != "" {
 		prefix = strings.TrimRight(strings.TrimSpace(inst.Manifest.Events.EmitsPrefix), ".")
 	}
+	bucket := time.Now().UTC().Unix() / 60
+	dedupeKey := fmt.Sprintf("plugin-store:%s:%s:%s:%s:%d", inst.Manifest.Name, collection, id, action, bucket)
+	if data != nil {
+		if raw, err := json.Marshal(data); err == nil {
+			sum := sha256.Sum256(raw)
+			dedupeKey = fmt.Sprintf(
+				"plugin-store:%s:%s:%s:%s:%s:%d",
+				inst.Manifest.Name, collection, id, action, hex.EncodeToString(sum[:])[:16], bucket,
+			)
+		}
+	}
 	_, _, _ = fleet.Events.Publish(events.Event{
 		Type:      prefix + ".store." + action,
 		Severity:  "info",
 		Source:    "plugin:" + inst.Manifest.Name,
 		Subject:   collection + "/" + id,
-		DedupeKey: fmt.Sprintf("plugin-store:%s:%s:%s:%s:%d", inst.Manifest.Name, collection, id, action, time.Now().UTC().UnixNano()),
+		DedupeKey: dedupeKey,
 		Title:     fmt.Sprintf("%s %s/%s %s", inst.Manifest.Name, collection, id, action),
 		Payload: map[string]any{
 			"plugin":     inst.Manifest.Name,
@@ -258,12 +272,12 @@ func handlePluginStoreUpsert(fleet *core.Fleet, mgr *pluginStoreManager) func(ht
 		}
 		collection := r.PathValue("collection")
 		id := r.PathValue("id")
-		rec, err := st.Upsert(collection, id, data)
+		rec, changed, err := st.Upsert(collection, id, data)
 		if err != nil {
 			return mapPluginStoreErr(err)
 		}
-		if shouldEmitPluginStoreEvent(inst, rec.Collection) {
-			publishPluginStoreEvent(fleet, inst, rec.Collection, rec.ID, "upserted")
+		if changed && shouldEmitPluginStoreEvent(inst, rec.Collection) {
+			publishPluginStoreEvent(fleet, inst, rec.Collection, rec.ID, "upserted", rec.Data)
 		}
 		writeJSON(w, http.StatusOK, rec)
 		return nil
@@ -283,7 +297,7 @@ func handlePluginStoreDelete(fleet *core.Fleet, mgr *pluginStoreManager) func(ht
 		}
 		colName := strings.ToLower(strings.TrimSpace(collection))
 		if shouldEmitPluginStoreEvent(inst, colName) {
-			publishPluginStoreEvent(fleet, inst, colName, strings.TrimSpace(id), "deleted")
+			publishPluginStoreEvent(fleet, inst, colName, strings.TrimSpace(id), "deleted", nil)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"deleted":    true,

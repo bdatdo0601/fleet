@@ -147,14 +147,14 @@ func TestPluginStoreCRUDFilterSearchAndUpgradePreservation(t *testing.T) {
 	}
 
 	// Schema validation failure should return ErrSchemaValidation.
-	if _, err := store.Upsert("posts", "bad-post", map[string]any{"title": "Missing published"}); !errors.Is(err, ErrSchemaValidation) {
+	if _, _, err := store.Upsert("posts", "bad-post", map[string]any{"title": "Missing published"}); !errors.Is(err, ErrSchemaValidation) {
 		t.Fatalf("expected ErrSchemaValidation, got %v", err)
 	}
-	if _, err := store.Upsert("posts", "extra-prop", map[string]any{"title": "Hi", "published": true, "unknown": 1}); !errors.Is(err, ErrSchemaValidation) {
+	if _, _, err := store.Upsert("posts", "extra-prop", map[string]any{"title": "Hi", "published": true, "unknown": 1}); !errors.Is(err, ErrSchemaValidation) {
 		t.Fatalf("expected ErrSchemaValidation on additionalProperties, got %v", err)
 	}
 
-	created, err := store.Upsert("posts", "go-ssg", map[string]any{
+	created, changed, err := store.Upsert("posts", "go-ssg", map[string]any{
 		"title":     "Go Templ SSG",
 		"summary":   "Fast incremental static builder with Typst",
 		"published": true,
@@ -164,10 +164,29 @@ func TestPluginStoreCRUDFilterSearchAndUpgradePreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upsert go-ssg: %v", err)
 	}
+	if !changed {
+		t.Fatal("expected initial upsert to report changed=true")
+	}
 	if created.CreatedAt == "" || created.UpdatedAt == "" {
 		t.Fatalf("expected timestamps on upsert, got %+v", created)
 	}
-	if _, err := store.Upsert("posts", "draft-1", map[string]any{
+	noopRec, changed, err := store.Upsert("posts", "go-ssg", map[string]any{
+		"title":     "Go Templ SSG",
+		"summary":   "Fast incremental static builder with Typst",
+		"published": true,
+		"tags":      []any{"go", "typst"},
+		"meta":      map[string]any{"author": "dat"},
+	})
+	if err != nil {
+		t.Fatalf("repeat identical upsert go-ssg: %v", err)
+	}
+	if changed {
+		t.Fatal("expected identical re-upsert to report changed=false")
+	}
+	if noopRec.UpdatedAt != created.UpdatedAt || noopRec.CreatedAt != created.CreatedAt {
+		t.Fatalf("expected identical re-upsert to preserve timestamps, got %+v vs %+v", noopRec, created)
+	}
+	if _, _, err := store.Upsert("posts", "draft-1", map[string]any{
 		"title":     "Draft Idea",
 		"summary":   "Work in progress",
 		"published": false,
@@ -176,14 +195,14 @@ func TestPluginStoreCRUDFilterSearchAndUpgradePreservation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("upsert draft-1: %v", err)
 	}
-	if _, err := store.Upsert("notes", "note-1", map[string]any{
+	if _, _, err := store.Upsert("notes", "note-1", map[string]any{
 		"body": "Remember Typst margin check",
 	}); err != nil {
 		t.Fatalf("upsert note-1: %v", err)
 	}
 
-	// Update preserves created_at.
-	updated, err := store.Upsert("posts", "go-ssg", map[string]any{
+	// Update preserves created_at and reports changed=true.
+	updated, changed, err := store.Upsert("posts", "go-ssg", map[string]any{
 		"title":     "Go Templ SSG v2",
 		"summary":   "Fast incremental static builder with Typst and Swup",
 		"published": true,
@@ -192,6 +211,9 @@ func TestPluginStoreCRUDFilterSearchAndUpgradePreservation(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("update go-ssg: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected modified upsert to report changed=true")
 	}
 	if updated.CreatedAt != created.CreatedAt {
 		t.Fatalf("created_at changed across update: %q -> %q", created.CreatedAt, updated.CreatedAt)
@@ -266,8 +288,8 @@ func TestPluginStoreCRUDFilterSearchAndUpgradePreservation(t *testing.T) {
 }
 
 func TestCollectionSpecShouldEmitEventsAndNormalizeStorageConfig(t *testing.T) {
-	if !(CollectionSpec{Schema: "schemas/a.json"}).ShouldEmitEvents() {
-		t.Fatal("expected nil EmitEvents to default to true")
+	if (CollectionSpec{Schema: "schemas/a.json"}).ShouldEmitEvents() {
+		t.Fatal("expected nil EmitEvents to default to false (opt-in)")
 	}
 	trueVal := true
 	if !(CollectionSpec{Schema: "schemas/a.json", EmitEvents: &trueVal}).ShouldEmitEvents() {
@@ -285,6 +307,10 @@ func TestCollectionSpecShouldEmitEventsAndNormalizeStorageConfig(t *testing.T) {
 				SearchFields: []string{"title", "title"},
 				EmitEvents:   &falseVal,
 			},
+			" Posts ": {
+				Schema:     "schemas/post.schema.json",
+				EmitEvents: &trueVal,
+			},
 		},
 	}
 	norm := normalizeStorageConfig(orig)
@@ -295,9 +321,17 @@ func TestCollectionSpecShouldEmitEventsAndNormalizeStorageConfig(t *testing.T) {
 	if got.ShouldEmitEvents() {
 		t.Fatal("expected normalized feed_items to preserve emit_events=false")
 	}
-	// Mutating original pointer must not affect normalized copy.
+	gotPosts, ok := norm.Collections["posts"]
+	if !ok || !gotPosts.ShouldEmitEvents() {
+		t.Fatalf("expected normalized posts to preserve emit_events=true, got %+v", gotPosts)
+	}
+	// Mutating original pointers must not affect normalized copies.
 	falseVal = true
+	trueVal = false
 	if got.ShouldEmitEvents() {
-		t.Fatal("expected normalized EmitEvents to be deep-copied")
+		t.Fatal("expected normalized EmitEvents=false to be deep-copied")
+	}
+	if !gotPosts.ShouldEmitEvents() {
+		t.Fatal("expected normalized EmitEvents=true to be deep-copied")
 	}
 }
