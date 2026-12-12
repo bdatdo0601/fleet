@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"maps"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -151,7 +152,10 @@ func MergePluginManifestInboxSources(in EventInboxConfig, manifests []plugins.Ma
 }
 
 func defaultPluginSkillScope(mf plugins.Manifest) string {
-	servers := mf.AllMCPServers()
+	servers := mf.ActiveMCPServersForOS(runtime.GOOS)
+	if len(servers) == 0 {
+		servers = mf.AllMCPServers()
+	}
 	if len(servers) == 0 {
 		return ""
 	}
@@ -192,7 +196,7 @@ func MergePluginManifestMCPServers(servers []MCPServerConfig, manifests []plugin
 		}
 	}
 	for _, mf := range manifests {
-		for _, srv := range mf.AllMCPServers() {
+		for _, srv := range mf.ActiveMCPServersForOS(runtime.GOOS) {
 			name := strings.ToLower(strings.TrimSpace(srv.Name))
 			if name == "" || seen[name] {
 				continue

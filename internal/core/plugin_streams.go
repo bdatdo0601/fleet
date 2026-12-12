@@ -148,6 +148,9 @@ func (s *PluginStreamIngester) startWorkersLocked(parent context.Context) {
 			if src.Enabled != nil && !*src.Enabled {
 				continue
 			}
+			if !plugins.SupportsCurrentOS(src.OS) {
+				continue
+			}
 			if !isLoopbackWebhookURL(src.URL) {
 				continue
 			}

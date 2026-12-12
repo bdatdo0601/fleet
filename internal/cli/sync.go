@@ -411,6 +411,19 @@ func syncInstalledPlugins(cio *IO, stamp, stateDir string) {
 			}
 		}
 	}
+	installed, lErr := plugins.LoadAll(stateDir)
+	if lErr != nil {
+		return
+	}
+	for _, inst := range installed {
+		for _, pr := range plugins.CheckPrerequisites(ctx, inst, plugins.PrereqCheckOpts{Passive: true}) {
+			if pr.Status != plugins.PrereqStatusMissing {
+				continue
+			}
+			cio.printf("%s plugin %s prerequisite warning [%s]: %s — run 'fleet plugin setup %s' to configure\n",
+				stamp, inst.Manifest.Name, pr.ID, pr.Detail, inst.Manifest.Name)
+		}
+	}
 }
 
 func restartStaleOwnerAgents(cio *IO, stamp, owner string) bool {

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -363,37 +364,80 @@ func runPluginOnboard(
 ) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	sum, err := plugins.OnboardSecrets(ctx, stateDir, inst, plugins.OnboardOpts{
-		Vault:       vault,
-		Item:        item,
-		Profile:     profile,
-		SetupAWS:    setupAWS,
-		ForceRotate: forceRotate,
-		Interactive: interactive,
-		Overrides:   overrides,
-		In:          cio.Stdin,
-		Out:         cio.Stdout,
-	})
-	if err != nil {
-		return err
-	}
-	profNote := ""
-	if sum.Profile != "" {
-		profNote = " profile=" + sum.Profile
-	}
-	cio.info(fmt.Sprintf("onboarded op://%s/%s%s (written=%d preserved=%d generated=%d aws=%d)",
-		sum.Vault, sum.Item, profNote, len(sum.WrittenFields), len(sum.PreservedFields), len(sum.GeneratedFields), len(sum.AWSFields)))
-	if inst.Dir != "" && (strings.TrimSpace(vault) != "" || strings.TrimSpace(item) != "") {
-		if uErr := plugins.UpdateManifestSecretsTarget(stateDir, inst.Manifest.Name, vault, item); uErr != nil {
-			return fmt.Errorf("persist secrets target override: %w", uErr)
+	if inst.Manifest.Secrets != nil || len(inst.Manifest.Prerequisites) == 0 {
+		sum, err := plugins.OnboardSecrets(ctx, stateDir, inst, plugins.OnboardOpts{
+			Vault:       vault,
+			Item:        item,
+			Profile:     profile,
+			SetupAWS:    setupAWS,
+			ForceRotate: forceRotate,
+			Interactive: interactive,
+			Overrides:   overrides,
+			In:          cio.Stdin,
+			Out:         cio.Stdout,
+		})
+		if err != nil {
+			return err
+		}
+		profNote := ""
+		if sum.Profile != "" {
+			profNote = " profile=" + sum.Profile
+		}
+		cio.info(fmt.Sprintf("onboarded op://%s/%s%s (written=%d preserved=%d generated=%d aws=%d)",
+			sum.Vault, sum.Item, profNote, len(sum.WrittenFields), len(sum.PreservedFields), len(sum.GeneratedFields), len(sum.AWSFields)))
+		if inst.Dir != "" && (strings.TrimSpace(vault) != "" || strings.TrimSpace(item) != "") {
+			if uErr := plugins.UpdateManifestSecretsTarget(stateDir, inst.Manifest.Name, vault, item); uErr != nil {
+				return fmt.Errorf("persist secrets target override: %w", uErr)
+			}
+		}
+		if inst.Dir != "" && sum.Profile != "" {
+			if pErr := plugins.AddManifestSecretsProfiles(stateDir, inst.Manifest.Name, sum.Profile); pErr != nil {
+				return fmt.Errorf("persist secrets profile: %w", pErr)
+			}
 		}
 	}
-	if inst.Dir != "" && sum.Profile != "" {
-		if pErr := plugins.AddManifestSecretsProfiles(stateDir, inst.Manifest.Name, sum.Profile); pErr != nil {
-			return fmt.Errorf("persist secrets profile: %w", pErr)
+
+	if len(inst.Manifest.Prerequisites) > 0 {
+		prereqs, pErr := plugins.SetupPrerequisites(ctx, inst, plugins.PrereqSetupOpts{
+			Interactive: interactive,
+			In:          cio.Stdin,
+			Out:         cio.Stdout,
+		})
+		if pErr != nil {
+			return pErr
 		}
+		printPrerequisiteResults(cio, inst.Manifest.Name, prereqs)
 	}
 	return nil
+}
+
+func printPrerequisiteResults(cio *IO, pluginName string, prereqs []plugins.PrerequisiteResult) {
+	for _, pr := range prereqs {
+		switch pr.Status {
+		case plugins.PrereqStatusOK:
+			cio.printf("  OK   prereq %s (%s): %s\n", pr.ID, pr.Kind, pr.Detail)
+		case plugins.PrereqStatusSkipped:
+			cio.printf("  SKIP prereq %s (%s): %s\n", pr.ID, pr.Kind, pr.Detail)
+		case plugins.PrereqStatusMissing:
+			level := "WARN"
+			if !pr.Optional {
+				level = "FAIL"
+			}
+			cio.printf("  %s prereq %s (%s) [%s]: %s\n", level, pr.ID, pr.Kind, pluginName, pr.Detail)
+			if pr.Help != "" {
+				cio.printf("       hint: %s\n", pr.Help)
+			}
+		}
+	}
+}
+
+func isLocalLoopbackAPI(api string) bool {
+	u, err := url.Parse(strings.TrimSpace(api))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 func cmdPluginSetup(args []string, cio *IO) error {
@@ -460,24 +504,26 @@ func runRemotePluginSetup(
 	merged := make(map[string]string, len(overrides))
 	maps.Copy(merged, overrides)
 
-	callSetup := func() (plugins.OnboardSummary, error) {
+	callSetup := func(installPrereqs []string) (plugins.OnboardSummary, []plugins.PrerequisiteResult, error) {
 		var resp struct {
-			Summary plugins.OnboardSummary `json:"summary"`
+			Summary       plugins.OnboardSummary       `json:"summary"`
+			Prerequisites []plugins.PrerequisiteResult `json:"prerequisites"`
 		}
 		err := client.Call(api, http.MethodPost, "/v1/plugins/setup", map[string]any{
-			"target":        target,
-			"vault":         vault,
-			"item":          item,
-			"profile":       profile,
-			"setup_aws":     setupAWS,
-			"force_rotate":  forceRotate,
-			"overrides":     merged,
-			"start_service": startService,
+			"target":                target,
+			"vault":                 vault,
+			"item":                  item,
+			"profile":               profile,
+			"setup_aws":             setupAWS,
+			"force_rotate":          forceRotate,
+			"overrides":             merged,
+			"start_service":         startService,
+			"install_prerequisites": installPrereqs,
 		}, 3*time.Minute, nil, &resp)
-		return resp.Summary, err
+		return resp.Summary, resp.Prerequisites, err
 	}
 
-	sum, err := callSetup()
+	sum, prereqs, err := callSetup(nil)
 	if err != nil {
 		if apiErr, ok := errors.AsType[*client.APIError](err); ok && apiErr.StatusCode == http.StatusUnprocessableEntity && interactive && cio.Stdin != nil {
 			var missing struct {
@@ -493,19 +539,82 @@ func runRemotePluginSetup(
 						merged[k] = v
 					}
 				}
-				sum, err = callSetup()
+				sum, prereqs, err = callSetup(nil)
 			}
 		}
 	}
 	if err != nil {
 		return err
 	}
-	profNote := ""
-	if sum.Profile != "" {
-		profNote = " profile=" + sum.Profile
+	if sum.Vault != "" || sum.Item != "" {
+		profNote := ""
+		if sum.Profile != "" {
+			profNote = " profile=" + sum.Profile
+		}
+		cio.info(fmt.Sprintf("onboarded op://%s/%s%s (written=%d preserved=%d generated=%d aws=%d)",
+			sum.Vault, sum.Item, profNote, len(sum.WrittenFields), len(sum.PreservedFields), len(sum.GeneratedFields), len(sum.AWSFields)))
 	}
-	cio.info(fmt.Sprintf("onboarded op://%s/%s%s (written=%d preserved=%d generated=%d aws=%d)",
-		sum.Vault, sum.Item, profNote, len(sum.WrittenFields), len(sum.PreservedFields), len(sum.GeneratedFields), len(sum.AWSFields)))
+
+	if len(prereqs) > 0 {
+		return setupRemotePrerequisites(api, target, prereqs, interactive, cio, callSetup)
+	}
+	return nil
+}
+
+func setupRemotePrerequisites(
+	api, target string,
+	prereqs []plugins.PrerequisiteResult,
+	interactive bool,
+	cio *IO,
+	callSetup func([]string) (plugins.OnboardSummary, []plugins.PrerequisiteResult, error),
+) error {
+	if interactive && cio.Stdin != nil && isLocalLoopbackAPI(api) {
+		if localInst, lErr := plugins.LoadOne(paths.StateDir(), target); lErr == nil && len(localInst.Manifest.Prerequisites) > 0 {
+			pCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			localResults, sErr := plugins.SetupPrerequisites(pCtx, localInst, plugins.PrereqSetupOpts{
+				Interactive: true,
+				In:          cio.Stdin,
+				Out:         cio.Stdout,
+			})
+			cancel()
+			if sErr != nil {
+				return sErr
+			}
+			printPrerequisiteResults(cio, localInst.Manifest.Name, localResults)
+			return nil
+		}
+	}
+
+	if interactive && cio.Stdin != nil {
+		var toInstall []string
+		reader := bufio.NewReader(cio.Stdin)
+		for _, pr := range prereqs {
+			if pr.Status != plugins.PrereqStatusMissing || !pr.CanAutoInstall {
+				continue
+			}
+			cio.printf("Install %s on lighthouse via Homebrew (`brew install %s`)? [Y/n]: ", pr.ID, pr.BrewFormula)
+			line, _ := reader.ReadString('\n')
+			ans := strings.ToLower(strings.TrimSpace(line))
+			if ans == "" || ans == "y" || ans == "yes" {
+				toInstall = append(toInstall, pr.ID)
+			}
+		}
+		if len(toInstall) > 0 {
+			_, updatedPrereqs, iErr := callSetup(toInstall)
+			if iErr != nil {
+				cio.printf("  [warn] prerequisite install on lighthouse failed: %v\n", iErr)
+			} else {
+				prereqs = updatedPrereqs
+			}
+		}
+	}
+	printPrerequisiteResults(cio, target, prereqs)
+	for _, pr := range prereqs {
+		if pr.Status == plugins.PrereqStatusMissing && (pr.Kind == plugins.PrereqKindMacOSFullDiskAccess || pr.Kind == plugins.PrereqKindMacOSAutomation) {
+			cio.printf("  Note: run `fleet plugin setup %s` directly on the lighthouse macOS GUI session to configure macOS permissions interactively.\n", target)
+			break
+		}
+	}
 	return nil
 }
 
@@ -714,16 +823,28 @@ func runLocalPluginDoctor(stateDir, target string) ([]server.PluginDoctorEntry, 
 	for _, p := range list {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		st := plugins.CheckHealth(ctx, p, nil)
+		prereqs := plugins.CheckPrerequisites(ctx, p, plugins.PrereqCheckOpts{Passive: true})
 		cancel()
 		relSt, _ := plugins.LoadReleaseState(p.Dir)
+		healthy := st.Healthy
+		errMsg := st.Error
+		for _, pr := range prereqs {
+			if pr.Status == plugins.PrereqStatusMissing && !pr.Optional {
+				healthy = false
+				if errMsg == "" {
+					errMsg = fmt.Sprintf("missing prerequisite %s: %s", pr.ID, pr.Detail)
+				}
+			}
+		}
 		entries = append(entries, server.PluginDoctorEntry{
-			Name:       st.Name,
-			Subdomain:  st.Subdomain,
-			HealthURL:  st.HealthURL,
-			StatusCode: st.StatusCode,
-			Healthy:    st.Healthy,
-			Error:      st.Error,
-			ReleaseTag: relSt.Tag,
+			Name:          st.Name,
+			Subdomain:     st.Subdomain,
+			HealthURL:     st.HealthURL,
+			StatusCode:    st.StatusCode,
+			Healthy:       healthy,
+			Error:         errMsg,
+			ReleaseTag:    relSt.Tag,
+			Prerequisites: prereqs,
 		})
 	}
 	return entries, nil
@@ -759,6 +880,15 @@ func printPluginDoctorEntries(cio *IO, entries []server.PluginDoctorEntry, jsonO
 		} else {
 			unhealthy++
 			cio.printf("FAIL %s (%s%s): %s\n", st.Name, st.HealthURL, tagNote, st.Error)
+		}
+		for _, pr := range st.Prerequisites {
+			if pr.Status == plugins.PrereqStatusMissing {
+				level := "WARN"
+				if !pr.Optional {
+					level = "FAIL"
+				}
+				cio.printf("  %s prereq [%s]: %s\n", level, pr.ID, pr.Detail)
+			}
 		}
 	}
 	if unhealthy > 0 {

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -249,4 +250,64 @@ func TestPluginStreamIngesterConcurrentReloadAndStop(t *testing.T) {
 	// Subsequent Reload and Stop after Stop must be safe no-ops.
 	f.PluginStreams.Reload()
 	f.PluginStreams.Stop()
+}
+
+func TestPluginStreamIngesterSkipsMismatchedOS(t *testing.T) {
+	f, _, _ := newTestFleet(t)
+	otherOS := "linux"
+	if runtime.GOOS == "linux" {
+		otherOS = "darwin"
+	}
+
+	var mu sync.Mutex
+	var hitStreams []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hitStreams = append(hitStreams, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	manifestJSON := fmt.Sprintf(`{
+  "name": "os-stream",
+  "version": "1.0.0",
+  "events": {
+    "emits_prefix": "osstream.",
+    "stream_sources": [
+      {"name": "match", "url": %q, "os": [%q]},
+      {"name": "skip", "url": %q, "os": [%q]}
+    ]
+  }
+}`, srv.URL+"/match", runtime.GOOS, srv.URL+"/skip", otherOS)
+	installTestPluginForStream(t, f.Root, "os-stream", manifestJSON)
+
+	f.PluginStreams.Start(t.Context())
+	defer f.PluginStreams.Stop()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		hits := len(hitStreams)
+		mu.Unlock()
+		if hits > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(strings.Join(hitStreams, ","), "/match") {
+		t.Fatalf("expected matching OS stream to connect, got %+v", hitStreams)
+	}
+	if strings.Contains(strings.Join(hitStreams, ","), "/skip") {
+		t.Fatalf("expected mismatched OS stream to be skipped, got %+v", hitStreams)
+	}
 }

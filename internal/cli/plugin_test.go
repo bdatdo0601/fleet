@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -423,5 +424,63 @@ func TestPluginCLIConfigGetSet(t *testing.T) {
 	code, out, errOut = runPluginCLI([]string{"plugin", "config", "get", "--state-dir", localState, "--json", "cfg-app"})
 	if code != 0 || !strings.Contains(out, "/tmp/vault") {
 		t.Fatalf("local config get --json failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+func TestPluginPrerequisitesWarnOnSyncAndPromptOnSetup(t *testing.T) {
+	t.Parallel()
+	localState := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "prereq-app")
+	skillDir := filepath.Join(srcDir, "skills", "prereq-app")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: prereq-app\ndescription: test\n---\nBody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "prereq-app",
+  "version": "1.0.0",
+  "skills": ["./skills/prereq-app"],
+  "prerequisites": [
+    {
+      "id": "missing-cli",
+      "kind": "binary",
+      "name": "fleet-missing-prereq-test-bin",
+      "os": ["darwin", "linux"],
+      "optional": true,
+      "brew_formula": "signal-cli",
+      "description": "Test messaging CLI",
+      "help": "Install via Homebrew"
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := runPluginCLI([]string{"plugin", "install", "--state-dir", localState, srcDir}); code != 0 {
+		t.Fatalf("local install failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	var syncOut, syncErr bytes.Buffer
+	syncCIO := &IO{
+		Stdin:  strings.NewReader(""),
+		Stdout: &syncOut,
+		Stderr: &syncErr,
+	}
+	syncInstalledPlugins(syncCIO, "[test]", localState)
+	if !strings.Contains(syncOut.String(), "plugin prereq-app prerequisite warning [missing-cli]:") ||
+		!strings.Contains(syncOut.String(), "fleet plugin setup prereq-app") {
+		t.Fatalf("expected sync prerequisite warning, got out=%q err=%q", syncOut.String(), syncErr.String())
+	}
+
+	if code, out, errOut := runPluginCLI([]string{"plugin", "doctor", "--state-dir", localState, "prereq-app"}); code != 0 || !strings.Contains(out, "WARN prereq [missing-cli]") {
+		t.Fatalf("expected WARN prereq in doctor output, got code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Prerequisites-only plugin (no secrets schema) should prompt interactively and succeed cleanly.
+	code, out, errOut := runCLIWithIO(strings.NewReader("n\n"), "plugin", "setup", "--state-dir", localState, "prereq-app")
+	if code != 0 || !strings.Contains(out, "missing-cli") {
+		t.Fatalf("expected interactive setup for prerequisites-only plugin, got code=%d out=%q err=%q", code, out, errOut)
 	}
 }

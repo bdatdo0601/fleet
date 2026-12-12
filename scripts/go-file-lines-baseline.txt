@@ -15,7 +15,7 @@
 913 internal/assistant/mcp_oauth.go
 2013 internal/assistant/mcpclient.go
 1788 internal/assistant/notify_jobs.go
-999 internal/assistant/prompts.go
+1000 internal/assistant/prompts.go
 1298 internal/assistant/sandbox.go
 946 internal/assistant/skill_registry.go
 3159 internal/assistant/store.go
@@ -29,8 +29,8 @@
 1209 internal/cli/assistant.go
 1165 internal/cli/memory.go
 889 internal/cli/pki.go
-1008 internal/cli/plugin.go
-858 internal/cli/sync.go
+1138 internal/cli/plugin.go
+871 internal/cli/sync.go
 1128 internal/core/core.go
 1330 internal/core/spawn.go
 1063 internal/events/stream.go
@@ -40,7 +40,7 @@
 899 internal/node/codex_appserver.go
 1639 internal/node/daemon.go
 1672 internal/node/mcp_gateway.go
-1389 internal/plugins/plugins.go
+1549 internal/plugins/plugins.go
 2026 internal/server/assistant.go
 924 internal/server/assistant_rpc.go
 914 internal/server/server.go

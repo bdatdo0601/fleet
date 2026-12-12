@@ -538,3 +538,70 @@ func TestEdgeExposureValidationAndBuiltinDefaults(t *testing.T) {
 		t.Fatalf("expected pocket-id edge.exposure=%q, got %+v", EdgeExposureMeshOnly, pocketID.Edge)
 	}
 }
+
+func TestManifestOSGating(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	srcRoot := t.TempDir()
+
+	valid := `{
+  "name": "os-gated",
+  "version": "1.0.0",
+  "mcp": {
+    "url": "http://127.0.0.1:9101/mcp",
+    "os": ["Darwin", "linux"]
+  },
+  "mcp_servers": [
+    {
+      "name": "os-gated-mac",
+      "url": "http://127.0.0.1:9101/mcp/imessage",
+      "os": ["DARWIN"]
+    },
+    {
+      "name": "os-gated-linux",
+      "url": "http://127.0.0.1:9101/mcp/linux",
+      "os": ["linux"]
+    }
+  ],
+  "events": {
+    "emits_prefix": "osgated.",
+    "stream_sources": [
+      {
+        "name": "mac-stream",
+        "url": "http://127.0.0.1:9101/stream/mac",
+        "os": ["Darwin"]
+      }
+    ]
+  }
+}`
+	inst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "os-gated", valid, false))
+	if err != nil {
+		t.Fatalf("expected valid OS-gated manifest to install, got %v", err)
+	}
+	if got := inst.Manifest.Events.StreamSources[0].OS; len(got) != 1 || got[0] != "darwin" {
+		t.Fatalf("expected normalized stream source OS [darwin], got %+v", got)
+	}
+	macMCPs := inst.Manifest.ActiveMCPServersForOS("darwin")
+	if len(macMCPs) != 2 || macMCPs[0].Name != "os-gated" || macMCPs[1].Name != "os-gated-mac" {
+		t.Fatalf("unexpected darwin MCP servers: %+v", macMCPs)
+	}
+	linuxMCPs := inst.Manifest.ActiveMCPServersForOS("linux")
+	if len(linuxMCPs) != 2 || linuxMCPs[0].Name != "os-gated" || linuxMCPs[1].Name != "os-gated-linux" {
+		t.Fatalf("unexpected linux MCP servers: %+v", linuxMCPs)
+	}
+	if !SupportsOS(nil, "linux") || !SupportsOS([]string{"darwin"}, "DARWIN") || SupportsOS([]string{"darwin"}, "linux") {
+		t.Fatal("SupportsOS returned unexpected result")
+	}
+
+	invalid := []string{
+		`{"name":"bad-os-mcp","version":"1.0.0","mcp":{"url":"http://127.0.0.1:9101/mcp","os":["plan9"]}}`,
+		`{"name":"bad-os-sub","version":"1.0.0","mcp_servers":[{"name":"sub","url":"http://127.0.0.1:9101/sub","os":["freebsd"]}]}`,
+		`{"name":"bad-os-stream","version":"1.0.0","events":{"stream_sources":[{"name":"s","url":"http://127.0.0.1:9101/s","os":["solaris"]}]}}`,
+	}
+	for i, raw := range invalid {
+		dir := writeSamplePluginDir(t, srcRoot, "inv-os-"+string(rune('a'+i)), raw, false)
+		if _, err := Install(stateDir, dir); err == nil {
+			t.Fatalf("expected invalid OS manifest #%d to fail: %s", i, raw)
+		}
+	}
+}
