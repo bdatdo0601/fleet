@@ -3,54 +3,35 @@ package assistant
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/assistant/vault"
 )
 
 func resolveJailedPath(root, cleanRel, escapeMsg string) (string, error) {
-	rootClean := filepath.Clean(root)
-	rootReal, err := filepath.EvalSymlinks(rootClean)
+	full, err := vault.ResolveJailedPath(root, cleanRel, escapeMsg)
 	if err != nil {
-		rootReal = rootClean
+		status := http.StatusForbidden
+		if se, ok := errors.AsType[interface {
+			error
+			HTTPStatus() int
+		}](err); ok {
+			status = se.HTTPStatus()
+		}
+		return "", newErr(err.Error(), status)
 	}
-	full := filepath.Join(rootClean, cleanRel)
-	cur := full
-	for {
-		if resolved, rErr := filepath.EvalSymlinks(cur); rErr == nil {
-			relCheck, relErr := filepath.Rel(rootReal, resolved)
-			if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-				return "", newErr(escapeMsg, http.StatusForbidden)
-			}
-			return full, nil
-		}
-		if fi, lErr := os.Lstat(cur); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return "", newErr(escapeMsg, http.StatusForbidden)
-		}
-		if cur == rootClean {
-			return full, nil
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", newErr(escapeMsg, http.StatusForbidden)
-		}
-		cur = parent
-	}
+	return full, nil
 }
 
 func isSafeInlineImageMIME(m string) bool {
-	base := strings.ToLower(strings.TrimSpace(strings.Split(m, ";")[0]))
-	switch base {
-	case "image/png", "image/jpeg", "image/webp", "image/gif":
-		return true
-	default:
-		return false
-	}
+	return vault.IsSafeInlineImageMIME(m)
 }
 
 // IsSafeInlinePreviewMIME reports whether mimeType is safe to serve inline (images excluding SVG, plus PDF).
@@ -92,39 +73,8 @@ func SanitizeFileName(name string) string {
 	return clean
 }
 
-var extraMIMEByExt = map[string]string{
-	".aac":  "audio/aac",
-	".csv":  "text/csv; charset=utf-8",
-	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-	".flac": "audio/flac",
-	".json": "application/json; charset=utf-8",
-	".m4a":  "audio/mp4",
-	".md":   "text/markdown; charset=utf-8",
-	".mp3":  "audio/mpeg",
-	".ogg":  "audio/ogg",
-	".opus": "audio/opus",
-	".pdf":  "application/pdf",
-	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-	".wav":  "audio/wav",
-	".webm": "audio/webm",
-	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-}
-
 func detectFileMIME(name, headerMIME string, sample []byte) string {
-	ext := strings.ToLower(filepath.Ext(name))
-	if m, ok := extraMIMEByExt[ext]; ok {
-		return m
-	}
-	if m := mime.TypeByExtension(ext); m != "" {
-		return m
-	}
-	if cleanHdr := strings.TrimSpace(strings.Split(headerMIME, ";")[0]); cleanHdr != "" && cleanHdr != "application/octet-stream" {
-		return cleanHdr
-	}
-	if len(sample) > 0 {
-		return http.DetectContentType(sample)
-	}
-	return "application/octet-stream"
+	return vault.DetectFileMIME(name, headerMIME, sample)
 }
 
 func fileWidgetEntry(f AssistantFile) map[string]any {
@@ -288,14 +238,7 @@ func (e *Engine) SaveUploadedFileWithTopic(channelID, topicID, origName, headerM
 }
 
 func readHeadSample(path string, maxBytes int) []byte {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = f.Close() }()
-	buf := make([]byte, maxBytes)
-	n, _ := io.ReadFull(f, buf)
-	return buf[:n]
+	return vault.ReadHeadSample(path, maxBytes)
 }
 
 // OpenStoredFile validates storage path containment and opens a stored AssistantFile for download/preview.

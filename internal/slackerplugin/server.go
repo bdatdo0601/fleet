@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
@@ -117,8 +118,14 @@ func Run(ctx context.Context) error {
 	}
 
 	hubCtx, cancelHub := context.WithCancel(ctx)
-	defer cancelHub()
-	go hub.Run(hubCtx)
+	var hubWg sync.WaitGroup
+	defer func() {
+		cancelHub()
+		hubWg.Wait()
+	}()
+	hubWg.Go(func() {
+		hub.Run(hubCtx)
+	})
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -132,12 +139,14 @@ func Run(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		cancelHub()
+		hubWg.Wait()
 		shCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shCtx)
-		return nil
+		return <-errCh
 	case err := <-errCh:
 		cancelHub()
+		hubWg.Wait()
 		return err
 	}
 }

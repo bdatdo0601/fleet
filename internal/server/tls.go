@@ -187,6 +187,26 @@ func attachLiveTLSStatus(res map[string]any, cfg tlsdns.Config) {
 	}
 }
 
+func buildDNSRecordsSnapshot(fleet *core.Fleet) (tlsdns.DNSSnapshot, error) {
+	snap, err := fleet.DNSRecords()
+	if err != nil {
+		return tlsdns.DNSSnapshot{}, err
+	}
+	if fleet.Registry != nil {
+		devs, dErr := fleet.Registry.Devices()
+		if dErr != nil {
+			return tlsdns.DNSSnapshot{}, dErr
+		}
+		for i := range devs {
+			d := &devs[i]
+			if d.Active() && core.IsAdmin(d) && strings.TrimSpace(d.IP) != "" {
+				snap.AdminIPs = append(snap.AdminIPs, strings.TrimSpace(d.IP))
+			}
+		}
+	}
+	return snap, nil
+}
+
 func registerTLSRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
@@ -194,7 +214,7 @@ func registerTLSRoutes(
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/dns/records", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
-		snap, err := fleet.DNSRecords()
+		snap, err := buildDNSRecordsSnapshot(fleet)
 		if err != nil {
 			return err
 		}

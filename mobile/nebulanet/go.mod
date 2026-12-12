@@ -5,6 +5,7 @@ go 1.27.3
 require (
 	github.com/slackhq/nebula v1.12.0
 	golang.org/x/crypto v0.59.0
+	golang.org/x/net v0.63.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
 )
 
@@ -36,7 +37,6 @@ require (
 	golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc // indirect
 	golang.org/x/mobile v0.0.0-20261202152028-1141fba19917 // indirect
 	golang.org/x/mod v0.43.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/term v0.48.0 // indirect

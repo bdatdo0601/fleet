@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
@@ -26,7 +27,22 @@ const (
 	routeResolveTopic    = "resolve_topic"
 
 	handoffIdleSuppressWindow = 30 * time.Second
+	eventRouterQueueCapacity  = 256
 )
+
+type eventRouterTaskKind uint8
+
+const (
+	eventRouterTaskEvent eventRouterTaskKind = iota
+	eventRouterTaskIdleTick
+	eventRouterTaskBatchTick
+)
+
+type eventRouterTask struct {
+	kind eventRouterTaskKind
+	ev   events.Event
+	now  time.Time
+}
 
 func (e *Engine) runEventRouter(ctx context.Context) {
 	defer e.wg.Done()
@@ -44,20 +60,64 @@ func (e *Engine) runEventRouter(ctx context.Context) {
 	idleTicker := time.NewTicker(5 * time.Second)
 	defer idleTicker.Stop()
 
+	workCh := make(chan eventRouterTask, eventRouterQueueCapacity)
+	var workerWg sync.WaitGroup
+	workerWg.Go(func() {
+		e.runEventRouterWorker(ctx, workCh)
+	})
+	defer func() {
+		close(workCh)
+		workerWg.Wait()
+	}()
+
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-idleTicker.C:
-			e.FlushPendingRuleDebounces(ctx, now)
-			e.FlushPendingIdleChecks(ctx, now)
+			select {
+			case workCh <- eventRouterTask{kind: eventRouterTaskIdleTick, now: now}:
+			default:
+			}
 		case now := <-batchTicker.C:
-			e.FlushProactiveBatchIfReady(ctx, now, false)
+			select {
+			case workCh <- eventRouterTask{kind: eventRouterTaskBatchTick, now: now}:
+			default:
+			}
 		case ev, ok := <-ch:
 			if !ok {
 				return
 			}
-			e.HandleBusEvent(ctx, ev)
+			select {
+			case workCh <- eventRouterTask{kind: eventRouterTaskEvent, ev: ev}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (e *Engine) runEventRouterWorker(ctx context.Context, workCh <-chan eventRouterTask) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case task, ok := <-workCh:
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			switch task.kind {
+			case eventRouterTaskEvent:
+				e.HandleBusEvent(ctx, task.ev)
+			case eventRouterTaskIdleTick:
+				e.FlushPendingRuleDebounces(ctx, task.now)
+				e.FlushPendingIdleChecks(ctx, task.now)
+			case eventRouterTaskBatchTick:
+				e.FlushProactiveBatchIfReady(ctx, task.now, false)
+			}
 		}
 	}
 }

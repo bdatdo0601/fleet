@@ -81,6 +81,20 @@ func (m *pluginStoreManager) close(pluginName string) {
 	}
 }
 
+func (m *pluginStoreManager) CloseAll() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.stores {
+		if existing.store != nil {
+			_ = existing.store.Close()
+		}
+	}
+	clear(m.stores)
+}
+
 func mapPluginStoreErr(err error) error {
 	if err == nil {
 		return nil

@@ -13,16 +13,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/plugins"
 )
 
-// PluginSkillBundle holds a read-only skill bundle loaded from an installed plugin.
-type PluginSkillBundle struct {
-	Slug            string            `json:"slug"`
-	PluginName      string            `json:"plugin_name"`
-	Exposure        string            `json:"exposure,omitempty"`
-	RequirePersonal *bool             `json:"require_personal,omitempty"`
-	Content         string            `json:"content"`
-	Files           map[string]string `json:"files,omitempty"`
-}
-
 // PluginSnapshot captures installed plugin manifests (redacted of secrets/AWS metadata) and skill bundles.
 type PluginSnapshot struct {
 	Plugins []plugins.Manifest  `json:"plugins"`

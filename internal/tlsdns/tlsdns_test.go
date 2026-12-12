@@ -1430,6 +1430,113 @@ func TestNewHTTPSProxyRoutesPluginSubdomainsWithoutLeakingEdgeToken(t *testing.T
 	}
 }
 
+func TestNewHTTPSProxyAdminOnlyPluginExposure(t *testing.T) {
+	stateDir := t.TempDir()
+	edgeTok := strings.Repeat("c", 64)
+	if err := os.WriteFile(paths.EdgeTokenPath(stateDir), []byte(edgeTok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.AdminTokenPath(stateDir), []byte("admin-tok-test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var dnsAuthorized atomic.Bool
+	dnsAuthorized.Store(true)
+	fleetUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/dns/records" {
+			if !dnsAuthorized.Load() {
+				http.Error(w, "dns unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(DNSSnapshot{
+				Domain:       "fleet.example.com",
+				Enabled:      true,
+				LighthouseIP: "10.213.0.1",
+				Records:      map[string]string{"fleet.example.com": "10.213.0.1"},
+				AdminIPs:     []string{"10.213.0.1", "10.213.0.2"},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer fleetUpstream.Close()
+
+	meshPluginUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("mesh-plugin-ok"))
+	}))
+	defer meshPluginUpstream.Close()
+
+	adminPluginUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("admin-plugin-ok"))
+	}))
+	defer adminPluginUpstream.Close()
+
+	installPlugin := func(name, subdomain, exposure, upstream string) {
+		srcDir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		manifest := `{"name":"` + name + `","version":"1.0.0","service":{"upstream":"` + upstream + `"},"edge":{"subdomain":"` + subdomain + `","exposure":"` + exposure + `"}}`
+		if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plugins.Install(stateDir, srcDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installPlugin("pocket-id", "auth", "mesh_only", meshPluginUpstream.URL)
+	installPlugin("slacker", "slacker", "admin_only", adminPluginUpstream.URL)
+
+	proxyHandler, err := NewHTTPSProxy(fleetUpstream.URL, stateDir)
+	if err != nil {
+		t.Fatalf("NewHTTPSProxy failed: %v", err)
+	}
+
+	sendReq := func(host, remoteAddr string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://"+host+"/", nil)
+		req.Host = host
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. mesh_only plugin allows managed mesh peer (10.213.0.4).
+	if rec := sendReq("auth.fleet.example.com", "10.213.0.4:50001"); rec.Code != http.StatusOK || rec.Body.String() != "mesh-plugin-ok" {
+		t.Fatalf("expected mesh_only plugin to allow managed peer, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 2. admin_only plugin returns 403 for managed mesh peer (10.213.0.4).
+	if rec := sendReq("slacker.fleet.example.com", "10.213.0.4:50002"); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected admin_only plugin to forbid managed peer with 403, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 3. admin_only plugin allows admin mesh peer (10.213.0.2).
+	if rec := sendReq("slacker.fleet.example.com", "10.213.0.2:50003"); rec.Code != http.StatusOK || rec.Body.String() != "admin-plugin-ok" {
+		t.Fatalf("expected admin_only plugin to allow admin peer, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 4. admin_only plugin allows loopback peer even without relying on AdminIPs.
+	if rec := sendReq("slacker.fleet.example.com", "127.0.0.1:50004"); rec.Code != http.StatusOK || rec.Body.String() != "admin-plugin-ok" {
+		t.Fatalf("expected admin_only plugin to allow loopback peer, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 5. Fail closed (403) when record provider errors on cold cache for mesh peer.
+	dnsAuthorized.Store(false)
+	coldProxy, err := NewHTTPSProxy(fleetUpstream.URL, stateDir)
+	if err != nil {
+		t.Fatalf("NewHTTPSProxy cold failed: %v", err)
+	}
+	reqFail := httptest.NewRequest(http.MethodGet, "https://slacker.fleet.example.com/", nil)
+	reqFail.Host = "slacker.fleet.example.com"
+	reqFail.RemoteAddr = "10.213.0.2:50005"
+	recFail := httptest.NewRecorder()
+	coldProxy.ServeHTTP(recFail, reqFail)
+	if recFail.Code != http.StatusForbidden {
+		t.Fatalf("expected admin_only to fail closed with 403 when record provider fails, got %d", recFail.Code)
+	}
+}
+
 func TestCheckWildcardStaticAAndRenewNowSync(t *testing.T) {
 	domain := "fleet.example.com"
 	cfg := Config{

@@ -200,14 +200,6 @@ func appendLocalCodeNetworkRules(b *strings.Builder, opts LocalExecOpts) {
 			fmt.Fprintf(b, "(allow network-outbound (remote tcp %s))\n", sbQuote("localhost:"+strconv.Itoa(port)))
 		}
 	}
-	if opts.Offline {
-		b.WriteString("(deny network-outbound (with no-report))\n")
-		allowLocalhostTCPPort(opts.BridgePort)
-	} else if opts.ProxyPort > 0 && opts.ProxyPort <= 65535 {
-		b.WriteString("(deny network-outbound (with no-report))\n")
-		allowLocalhostTCPPort(opts.ProxyPort)
-		allowLocalhostTCPPort(opts.BridgePort)
-	}
 
 	var sockPaths []string
 	if sock := strings.TrimSpace(opts.FleetRPCSock); sock != "" {
@@ -223,6 +215,21 @@ func appendLocalCodeNetworkRules(b *strings.Builder, opts LocalExecOpts) {
 	}
 	b.WriteString("(deny network-outbound (with no-report) (remote unix-socket (regex #\"/assistant\\.sock$\")))\n")
 	b.WriteString("(deny network-outbound (with no-report) (remote unix-socket (regex #\"/fleet-rpc\\.sock$\")))\n")
+
+	// Emit TCP rules after unix-socket denies so later (deny network-outbound ...) rules do not override allowLocalhostTCPPort.
+	switch {
+	case opts.Offline:
+		b.WriteString("(deny network-outbound (with no-report))\n")
+		allowLocalhostTCPPort(opts.BridgePort)
+	case opts.ProxyPort > 0 && opts.ProxyPort <= 65535:
+		b.WriteString("(deny network-outbound (with no-report))\n")
+		allowLocalhostTCPPort(opts.ProxyPort)
+		allowLocalhostTCPPort(opts.BridgePort)
+	default:
+		// SBPL only permits "*" or "localhost" in (remote tcp ...); "localhost:*" covers 127.0.0.1 and ::1.
+		b.WriteString("(deny network-outbound (with no-report) (remote tcp \"localhost:*\"))\n")
+		allowLocalhostTCPPort(opts.BridgePort)
+	}
 }
 
 func appendLocalCodeSecretShield(b *strings.Builder, opts LocalExecOpts) {

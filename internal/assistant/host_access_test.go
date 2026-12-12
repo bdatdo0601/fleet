@@ -1210,3 +1210,36 @@ func TestHostRequestPathAccessTool(t *testing.T) {
 		t.Fatalf("expected OpenRoot host_write_file through symlinked directory to fail")
 	}
 }
+
+func TestHostDeniedPathsIncludesFleetSecretsAndPlugins(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	ownerHome := filepath.Join(tmp, "home")
+	stateRoot := filepath.Join(tmp, "custom-state")
+	homeFleet := filepath.Join(ownerHome, ".fleet")
+
+	denied := HostDeniedPaths(ownerHome, stateRoot)
+	wantNames := []string{
+		"admin.token",
+		"assistant-approval.key",
+		"assistant-rpc.token",
+		"rpc.token",
+		"assistant-policy.json",
+		"plugins",
+	}
+	for _, root := range []string{stateRoot, homeFleet} {
+		for _, name := range wantNames {
+			wantPath := filepath.Join(root, name)
+			if !slices.Contains(denied, wantPath) {
+				t.Fatalf("expected HostDeniedPaths to include %q", wantPath)
+			}
+			if !IsDeniedHostPath(wantPath, denied) {
+				t.Fatalf("expected IsDeniedHostPath(%q) to return true", wantPath)
+			}
+		}
+		nestedPluginFile := filepath.Join(root, "plugins", "slacker", "manifest.json")
+		if !IsDeniedHostPath(nestedPluginFile, denied) {
+			t.Fatalf("expected IsDeniedHostPath(%q) to block files under plugins dir", nestedPluginFile)
+		}
+	}
+}

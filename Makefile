@@ -52,6 +52,8 @@ lint-go:
 	@set -u; \
 	logdir=$$(mktemp -d); trap 'rm -rf "$$logdir"' EXIT; \
 	( \
+		diff=$$(go mod tidy -diff) || { [ -n "$$diff" ] && printf '%s\n' "$$diff"; echo "Run 'go mod tidy' to tidy go.mod/go.sum."; exit 1; }; \
+		if [ -n "$$diff" ]; then printf '%s\n' "$$diff"; echo "Run 'go mod tidy' to tidy go.mod/go.sum."; exit 1; fi; \
 		diff=$$(golangci-lint fmt --diff ./...) || { [ -n "$$diff" ] && printf '%s\n' "$$diff"; echo "Run 'make fmt' to fix formatting."; exit 1; }; \
 		if [ -n "$$diff" ]; then printf '%s\n' "$$diff"; echo "Run 'make fmt' to fix formatting."; exit 1; fi; \
 		diff=$$(go fix -diff ./...) || { [ -n "$$diff" ] && printf '%s\n' "$$diff"; echo "Run 'go fix ./...' to apply fixes."; exit 1; }; \
@@ -60,6 +62,8 @@ lint-go:
 	) >"$$logdir/go.log" 2>&1 & p1=$$!; \
 	( \
 		cd mobile/nebulanet || exit 1; \
+		diff=$$(go mod tidy -diff) || { [ -n "$$diff" ] && printf '%s\n' "$$diff"; echo "Run 'go mod tidy' to tidy go.mod/go.sum."; exit 1; }; \
+		if [ -n "$$diff" ]; then printf '%s\n' "$$diff"; echo "Run 'go mod tidy' to tidy go.mod/go.sum."; exit 1; fi; \
 		diff=$$(golangci-lint fmt --config ../../.golangci.yml --diff ./...) || { [ -n "$$diff" ] && printf '%s\n' "$$diff"; echo "Run 'make fmt' to fix formatting."; exit 1; }; \
 		if [ -n "$$diff" ]; then printf '%s\n' "$$diff"; echo "Run 'make fmt' to fix formatting."; exit 1; fi; \
 		diff=$$(go fix -diff ./...) || { [ -n "$$diff" ] && printf '%s\n' "$$diff"; echo "Run 'go fix ./...' in mobile/nebulanet to apply fixes."; exit 1; }; \
@@ -72,16 +76,17 @@ lint-go:
 	) >"$$logdir/deadcode.log" 2>&1 & p3=$$!; \
 	( \
 		if command -v shellcheck >/dev/null 2>&1; then \
-			sh_files="shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh"; \
-			[ ! -f mobile/charm/scripts/build-aar.sh ] || sh_files="$$sh_files mobile/charm/scripts/build-aar.sh"; \
+			sh_files="shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh mobile/charm/scripts/build-aar.sh scripts/check-go-file-lines.sh"; \
 			shellcheck $$sh_files; \
 		fi \
 	) >"$$logdir/shellcheck.log" 2>&1 & p4=$$!; \
+	./scripts/check-go-file-lines.sh >"$$logdir/lines.log" 2>&1 & p5=$$!; \
 	rc=0; \
 	wait "$$p1" || rc=1; cat "$$logdir/go.log"; \
 	wait "$$p2" || rc=1; cat "$$logdir/mobile.log"; \
 	wait "$$p3" || rc=1; cat "$$logdir/deadcode.log"; \
 	wait "$$p4" || rc=1; cat "$$logdir/shellcheck.log"; \
+	wait "$$p5" || rc=1; cat "$$logdir/lines.log"; \
 	exit "$$rc"
 
 lint: web-install

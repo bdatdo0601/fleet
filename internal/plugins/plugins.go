@@ -28,12 +28,16 @@ import (
 )
 
 const (
-	manifestFileName      = "manifest.json"
-	skillsSubdir          = "skills"
-	runtimeSubdir         = "runtime"
-	defaultHealthPath     = "/healthz"
-	defaultMCPTransport   = "streamable-http"
-	defaultEdgeExposure   = "mesh_only"
+	manifestFileName    = "manifest.json"
+	skillsSubdir        = "skills"
+	runtimeSubdir       = "runtime"
+	defaultHealthPath   = "/healthz"
+	defaultMCPTransport = "streamable-http"
+	// EdgeExposureMeshOnly exposes the plugin subdomain to all mesh peers.
+	EdgeExposureMeshOnly = "mesh_only"
+	// EdgeExposureAdminOnly restricts the plugin subdomain to loopback and active admin mesh peers.
+	EdgeExposureAdminOnly = "admin_only"
+	defaultEdgeExposure   = EdgeExposureMeshOnly
 	defaultSecretsVault   = "FleetAgent"
 	defaultAWSRegion      = "us-east-1"
 	maxPluginSkillBytes   = 512 * 1024
@@ -584,8 +588,10 @@ func validateEdgeConfig(edge *EdgeConfig, svc *ServiceConfig) error {
 		}
 	}
 	exp := strings.ToLower(strings.TrimSpace(edge.Exposure))
-	if exp != "" && exp != defaultEdgeExposure {
-		return fmt.Errorf("unsupported edge.exposure %q (only %q is allowed)", edge.Exposure, defaultEdgeExposure)
+	switch exp {
+	case "", defaultEdgeExposure, EdgeExposureAdminOnly:
+	default:
+		return fmt.Errorf("unsupported edge.exposure %q (expected %q or %q)", edge.Exposure, defaultEdgeExposure, EdgeExposureAdminOnly)
 	}
 	for _, fa := range edge.FrameAncestors {
 		if err := validateFrameAncestorOrigin(fa); err != nil {
