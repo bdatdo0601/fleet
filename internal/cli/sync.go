@@ -369,6 +369,9 @@ func cmdSyncOwner(args []string, cio *IO) error {
 	uninstallLegacyOwnerAgents(cio, stamp, owner)
 	nodeJustRestarted := restartStaleOwnerAgents(cio, stamp, owner)
 	nodeJustRestarted = maybeRestartUpgradedNodeAgent(cio, stamp, in.RestartNode, nodeJustRestarted)
+	if strings.HasPrefix(node.API, "http://127.0.0.1") {
+		restartStaleFleetPlugins(cio, stamp, owner, cmp.Or(node.StateDir, paths.StateDir()))
+	}
 	if strings.HasPrefix(node.API, "http://127.0.0.1") && !in.NoUpdate {
 		syncInstalledPlugins(cio, stamp, cmp.Or(node.StateDir, paths.StateDir()))
 	}
