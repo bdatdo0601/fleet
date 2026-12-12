@@ -405,8 +405,8 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"hours":      intProp("Optional snooze duration in hours for action=mute (0 means permanent mute)"),
 		}, "id")),
 		makeToolSpec("fleet_events_list", "Query the authoritative Fleet event bus (agent transitions, infra alerts, usage thresholds, plugin/Slack events, memory events).", schemaObj(map[string]any{
-			"type": strProp("Optional event type"), "severity": strProp("info|warn|error|critical"),
-			"source": strProp("Optional source"), "subject": strProp("Optional subject"), "limit": intProp("Max events (default 50)"),
+			"type": strProp("Optional event type"), "severity": strProp("info|warn|error|critical"), "source": strProp("Optional source"),
+			"subject": strProp("Optional subject"), "event_id": intProp("Fetch one event with full payload by ID"), "detail": strProp("concise (default) or full"), "limit": intProp("Max events (default 20)"),
 		})),
 		makeToolSpec("fleet_events_mute", "List, snooze, mute, or unmute proactive event patterns, subjects, or actors (e.g. from 1-tap Snooze 4h / Mute similar actions).", schemaObj(map[string]any{
 			"action":  strProp("list, snooze, mute, or unmute (default list)"),
@@ -832,11 +832,7 @@ func (e *Engine) executeTool(ctx context.Context, tc ToolCall, tctx *toolExecCon
 	if err != nil {
 		return "", err
 	}
-	b, mErr := json.Marshal(res)
-	if mErr != nil {
-		return "", mErr
-	}
-	return string(b), nil
+	return marshalCompactToolResult(res)
 }
 
 func isCredentialTool(name string) bool {
@@ -2537,13 +2533,7 @@ func (e *Engine) execFleetWatchTool(args map[string]any, tctx *toolExecContext) 
 }
 
 func (e *Engine) execFleetEventsListTool(args map[string]any) (any, error) {
-	return e.deps.ListEvents(events.Filter{
-		TypePrefix: strArg(args, "type"),
-		Severity:   strArg(args, "severity"),
-		Source:     strArg(args, "source"),
-		Subject:    strArg(args, "subject"),
-		Limit:      intArg(args, "limit", 50),
-	})
+	return e.execFleetEventsListCompact(args)
 }
 
 func (e *Engine) execFleetMemoryProposalsTool(args map[string]any, tctx *toolExecContext) (any, error) {

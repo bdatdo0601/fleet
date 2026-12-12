@@ -53,8 +53,9 @@ type mcpTextContent struct {
 }
 
 type mcpToolCallResult struct {
-	Content []mcpTextContent `json:"content"`
-	IsError bool             `json:"isError"`
+	Content           []mcpTextContent `json:"content"`
+	StructuredContent any              `json:"structuredContent,omitempty"`
+	IsError           bool             `json:"isError"`
 }
 
 type mcpToolSchemaProp struct {
@@ -93,6 +94,7 @@ var GatewayTools = []MCPToolDef{
 				"harness":         {Type: "string", Enum: paths.Harnesses, Description: "Optional harness filter (for action='list')."},
 				"state":           {Type: "string", Enum: []string{"working", "waiting", "waiting_permission", "waiting_question", "waiting_process", "idle", "closed"}, Description: "Optional state filter (for action='list')."},
 				"include_closed":  {Type: "boolean", Description: "Include recently closed sessions (for action='list')."},
+				"detail":          {Type: "string", Enum: []string{"concise", "full"}, Description: "Response detail for action='list' (default: concise)."},
 				"event_limit":     {Type: "integer", Description: "Maximum events to include (for inspect)."},
 				"kinds":           {Type: "array", Items: map[string]string{"type": "string"}, Description: "Event kinds filter (for action='events')."},
 				"limit":           {Type: "integer", Description: "Maximum events to return (for action='events')."},
@@ -309,7 +311,8 @@ var builtInExtendedCatalog = []agents.ToolCatalogEntry{
 				"source":   map[string]any{"type": "string"},
 				"subject":  map[string]any{"type": "string"},
 				"after_id": map[string]any{"type": "integer"},
-				"limit":    map[string]any{"type": "integer"},
+				"limit":    map[string]any{"type": "integer", "description": "Max events to return (default 20)."},
+				"detail":   map[string]any{"type": "string", "enum": []string{"concise", "full"}},
 			},
 		},
 	},
@@ -409,18 +412,6 @@ func decodeMCPArgs[T any](raw json.RawMessage) (T, error) {
 	return out, err
 }
 
-func formatMCPToolError(err error) string {
-	if apiErr, ok := errors.AsType[*client.APIError](err); ok && len(apiErr.RawBody) > 0 {
-		var obj map[string]any
-		if json.Unmarshal(apiErr.RawBody, &obj) == nil && (obj["reason"] != nil || obj["capability"] != nil || obj["session_state"] != nil) {
-			if pretty, mErr := json.MarshalIndent(obj, "", "  "); mErr == nil {
-				return string(pretty)
-			}
-		}
-	}
-	return err.Error()
-}
-
 func (d *Daemon) dispatchMCPRPC(ctx context.Context, req mcpRPCRequest, meta mcpCallerMeta) mcpRPCResponse {
 	switch req.Method {
 	case "initialize":
@@ -478,11 +469,7 @@ func (d *Daemon) dispatchMCPRPC(ctx context.Context, req mcpRPCRequest, meta mcp
 				IsError: true,
 			}}
 		}
-		pretty, _ := json.MarshalIndent(data, "", "  ")
-		return mcpRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: mcpToolCallResult{
-			Content: []mcpTextContent{{Type: "text", Text: string(pretty)}},
-			IsError: false,
-		}}
+		return mcpRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: formatGatewayToolResult(p.Name, data)}
 	default:
 		return mcpRPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpRPCError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)}}
 	}
@@ -678,6 +665,7 @@ type peerGatewayArgs struct {
 	Harness        string   `json:"harness"`
 	State          string   `json:"state"`
 	IncludeClosed  bool     `json:"include_closed"`
+	Detail         string   `json:"detail"`
 	EventLimit     *int     `json:"event_limit"`
 	Kinds          []string `json:"kinds"`
 	Limit          *int     `json:"limit"`
@@ -763,7 +751,11 @@ func (d *Daemon) callGatewayPeersList(ctx context.Context, a peerGatewayArgs) (a
 	if enc := q.Encode(); enc != "" {
 		qs = "?" + enc
 	}
-	return d.callGatewayAPI(ctx, http.MethodGet, "/v1/sessions"+qs, nil, 30*time.Second)
+	res, err := d.callGatewayAPI(ctx, http.MethodGet, "/v1/sessions"+qs, nil, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return compactGatewayPeersList(res, a.Detail), nil
 }
 
 func (d *Daemon) callGatewayPeersEvents(ctx context.Context, a peerGatewayArgs) (any, error) {
@@ -1615,6 +1607,7 @@ func (d *Daemon) callGatewayEventsList(ctx context.Context, raw json.RawMessage)
 		Subject  string `json:"subject"`
 		AfterID  int64  `json:"after_id"`
 		Limit    int    `json:"limit"`
+		Detail   string `json:"detail"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -1628,14 +1621,20 @@ func (d *Daemon) callGatewayEventsList(ctx context.Context, raw json.RawMessage)
 	if a.AfterID > 0 {
 		q.Set("after_id", strconv.FormatInt(a.AfterID, 10))
 	}
-	if a.Limit > 0 {
-		q.Set("limit", strconv.Itoa(a.Limit))
+	limit := a.Limit
+	if limit <= 0 {
+		limit = 20
 	}
+	q.Set("limit", strconv.Itoa(limit))
 	qs := ""
 	if enc := q.Encode(); enc != "" {
 		qs = "?" + enc
 	}
-	return d.callGatewayAPI(ctx, http.MethodGet, "/v1/events"+qs, nil, 30*time.Second)
+	res, err := d.callGatewayAPI(ctx, http.MethodGet, "/v1/events"+qs, nil, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return compactGatewayEventsList(res, a.Detail), nil
 }
 
 func (d *Daemon) callGatewayBrowserTool(ctx context.Context, toolName string, raw json.RawMessage) (any, error) {

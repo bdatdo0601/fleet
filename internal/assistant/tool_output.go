@@ -14,10 +14,12 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/bdatdo0601/fleet/internal/mcpfmt"
 )
 
 const (
-	defaultToolResultMaxBytes    = 24 * 1024
+	defaultToolResultMaxBytes    = 12 * 1024
 	toolOutputDefaultReadBytes   = 16 * 1024
 	toolOutputMaxReadBytes       = 32 * 1024
 	toolOutputMaxSpillBytes      = 4 * 1024 * 1024
@@ -114,7 +116,7 @@ func formatMCPContentItem(item mcpContentItem, onBinary func(kind, uri, mimeType
 	return fmt.Sprintf("[%s content: %s]", cmp.Or(item.Type, "binary"), cmp.Or(item.MimeType, item.URI, "omitted"))
 }
 
-func unwrapMCPToolResultWithMedia(raw string, onBinary func(kind, uri, mimeType, b64 string) string) string {
+func unwrapMCPToolResultWithMedia(raw string, preferStructured bool, onBinary func(kind, uri, mimeType, b64 string) string) string {
 	var env struct {
 		Content           []mcpContentItem `json:"content"`
 		StructuredContent json.RawMessage  `json:"structuredContent"`
@@ -134,7 +136,15 @@ func unwrapMCPToolResultWithMedia(raw string, onBinary func(kind, uri, mimeType,
 			parts = append(parts, part)
 		}
 	}
-	if len(parts) == 0 && len(structured) > 0 && !bytes.Equal(structured, []byte("null")) {
+	hasStructured := len(structured) > 0 && !bytes.Equal(structured, []byte("null"))
+	if preferStructured && hasStructured {
+		out := string(structured)
+		if env.IsError {
+			return "[MCP tool error]\n" + out
+		}
+		return out
+	}
+	if len(parts) == 0 && hasStructured {
 		parts = append(parts, string(structured))
 	}
 	if len(parts) == 0 {
@@ -257,7 +267,16 @@ func (e *Engine) unwrapToolOutputForCode(channelID, topicID, toolName, raw strin
 	if !strings.HasPrefix(toolName, "mcp__") {
 		return raw
 	}
-	return unwrapMCPToolResultWithMedia(raw, func(kind, uri, mimeType, b64 string) string {
+	return unwrapMCPToolResultWithMedia(raw, true, func(kind, uri, mimeType, b64 string) string {
+		return e.stageMCPBinaryContent(channelID, topicID, toolName, kind, uri, mimeType, b64, pendingMedia)
+	})
+}
+
+func (e *Engine) unwrapToolOutputForLLM(channelID, topicID, toolName, raw string, pendingMedia *[]ContentPart) string {
+	if !strings.HasPrefix(toolName, "mcp__") {
+		return raw
+	}
+	return unwrapMCPToolResultWithMedia(raw, false, func(kind, uri, mimeType, b64 string) string {
 		return e.stageMCPBinaryContent(channelID, topicID, toolName, kind, uri, mimeType, b64, pendingMedia)
 	})
 }
@@ -266,14 +285,20 @@ func (e *Engine) formatToolResultForLLMWithMedia(channelID, topicID, toolName, r
 	if toolName == "tool_output_read" {
 		return raw
 	}
-	shaped := e.unwrapToolOutputForCode(channelID, topicID, toolName, raw, pendingMedia)
+	shaped := e.unwrapToolOutputForLLM(channelID, topicID, toolName, raw, pendingMedia)
 	if len(shaped) <= defaultToolResultMaxBytes {
 		return shaped
 	}
-	head := truncateUTF8Bytes(shaped, defaultToolResultMaxBytes)
+	prefix := ""
+	headBudget := defaultToolResultMaxBytes
+	if summary, ok := mcpfmt.PreviewLargeJSON(shaped, 240); ok && summary != "" {
+		prefix = summary + "\n"
+		headBudget = max(defaultToolResultMaxBytes-len(prefix), 1024)
+	}
+	head := truncateUTF8Bytes(shaped, headBudget)
 	outID, stagedPath, err := e.spillToolOutput(channelID, topicID, toolName, shaped)
 	if err != nil {
-		return head + fmt.Sprintf("\n\n... [truncated: showing %d of %d bytes]", len(head), len(shaped))
+		return prefix + head + fmt.Sprintf("\n\n... [truncated: showing %d of %d bytes]", len(head), len(shaped))
 	}
 	sandboxHint := ""
 	if stagedPath != "" {
@@ -283,7 +308,7 @@ func (e *Engine) formatToolResultForLLMWithMedia(channelID, topicID, toolName, r
 		"\n\n... [truncated: showing %d of %d bytes; full output saved as output_id=%q — call `tool_output_read` with output_id=%q and offset=%d to read more%s]",
 		len(head), len(shaped), outID, outID, len(head), sandboxHint,
 	)
-	return head + footer
+	return prefix + head + footer
 }
 
 func (e *Engine) execToolOutputRead(channelID string, args map[string]any) (any, error) {

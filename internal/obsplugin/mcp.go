@@ -82,10 +82,7 @@ func handleMCPMethod(ctx context.Context, w http.ResponseWriter, opts ProxyOpts,
 			})
 			return
 		}
-		encoded, _ := json.MarshalIndent(out, "", "  ")
-		writeRPCResult(w, req.ID, map[string]any{
-			"content": []map[string]any{{"type": "text", "text": string(encoded)}},
-		})
+		writeRPCResult(w, req.ID, formatObsMCPResult(params.Name, params.Arguments, out))
 	default:
 		writeRPCError(w, req.ID, -32601, "method not found: "+req.Method)
 	}
@@ -100,10 +97,11 @@ func observabilityMCPTools() []mcpToolSpec {
 				"type":     "object",
 				"required": []string{"query"},
 				"properties": map[string]any{
-					"query": map[string]any{"type": "string", "description": "PromQL / MetricsQL expression."},
-					"start": map[string]any{"type": "string", "description": "Optional RFC3339 or relative start (e.g. 1h, 24h) for range queries."},
-					"end":   map[string]any{"type": "string", "description": "Optional RFC3339 or relative end time."},
-					"step":  map[string]any{"type": "string", "description": "Step interval for range queries (default 1m)."},
+					"query":  map[string]any{"type": "string", "description": "PromQL / MetricsQL expression."},
+					"start":  map[string]any{"type": "string", "description": "Optional RFC3339 or relative start (e.g. 1h, 24h) for range queries."},
+					"end":    map[string]any{"type": "string", "description": "Optional RFC3339 or relative end time."},
+					"step":   map[string]any{"type": "string", "description": "Step interval for range queries (default 1m)."},
+					"detail": map[string]any{"type": "string", "enum": []string{"concise", "full"}, "description": "Response detail: concise (default) or full."},
 				},
 			},
 		},
@@ -125,10 +123,11 @@ func observabilityMCPTools() []mcpToolSpec {
 				"type":     "object",
 				"required": []string{"query"},
 				"properties": map[string]any{
-					"query": map[string]any{"type": "string", "description": "LogsQL filter query (e.g. * or level:error)."},
-					"start": map[string]any{"type": "string", "description": "Lookback start (e.g. 1h, 24h, or RFC3339; default 1h)."},
-					"end":   map[string]any{"type": "string", "description": "Optional end timestamp."},
-					"limit": map[string]any{"type": "integer", "description": "Max log lines to return (default 50, max 500)."},
+					"query":  map[string]any{"type": "string", "description": "LogsQL filter query (e.g. * or level:error)."},
+					"start":  map[string]any{"type": "string", "description": "Lookback start (e.g. 1h, 24h, or RFC3339; default 1h)."},
+					"end":    map[string]any{"type": "string", "description": "Optional end timestamp."},
+					"limit":  map[string]any{"type": "integer", "description": "Max log lines to return (default 20, max 500)."},
+					"detail": map[string]any{"type": "string", "enum": []string{"concise", "full"}, "description": "Response detail: concise (default) or full."},
 				},
 			},
 		},
@@ -205,7 +204,7 @@ func mcpListMetrics(ctx context.Context, vmBase string, client *http.Client, arg
 
 func mcpQueryLogs(ctx context.Context, vlBase string, client *http.Client, args map[string]any) (any, error) {
 	q := cmp.Or(strArg(args, "query"), "*")
-	limit := min(max(intArg(args, "limit", 50), 1), 500)
+	limit := min(max(intArg(args, "limit", 20), 1), 500)
 	v := url.Values{}
 	v.Set("query", q)
 	v.Set("start", cmp.Or(strArg(args, "start"), "1h"))

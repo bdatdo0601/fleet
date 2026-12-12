@@ -1060,10 +1060,8 @@ func buildEventInboxPromptWithTrust(ev events.Event, channelID string, resumedTo
 			return buildConversationDelegationInboxPrompt(ev, conv, channelID, resumedTopic, trusted)
 		}
 		body := fmt.Sprintf("Fleet event [%s] %s: %s", ev.Type, ev.Title, ev.Summary)
-		if len(ev.Payload) > 0 {
-			if b, err := json.Marshal(ev.Payload); err == nil {
-				body += "\nPayload: " + truncateText(string(b), 600)
-			}
+		if kv := formatEventPayloadKV(ev.Payload, 600); kv != "" {
+			body += "\nPayload: " + kv
 		}
 		if !trusted {
 			body = wrapUntrustedEventData(body)
@@ -1231,15 +1229,11 @@ func appendAgentEventDetails(details []string, payload map[string]any) []string 
 	} else if gitStatus := strVal(payload["git_status"]); gitStatus != "" {
 		details = append(details, "Git status: "+truncateText(gitStatus, 250))
 	}
-	if rawPA, ok := payload["pending_action"]; ok && rawPA != nil {
-		if b, err := json.Marshal(rawPA); err == nil && string(b) != "{}" && string(b) != "null" {
-			details = append(details, "Pending action: "+string(b))
-		}
+	if pa := formatEventDetailValue(payload["pending_action"], 400); pa != "" {
+		details = append(details, "Pending action: "+pa)
 	}
-	if rawLP, ok := payload["live_progress"]; ok && rawLP != nil {
-		if b, err := json.Marshal(rawLP); err == nil && string(b) != "{}" && string(b) != "null" {
-			details = append(details, "Live progress: "+truncateText(string(b), 900))
-		}
+	if lp := formatEventDetailValue(payload["live_progress"], 900); lp != "" {
+		details = append(details, "Live progress: "+lp)
 	}
 	return details
 }
