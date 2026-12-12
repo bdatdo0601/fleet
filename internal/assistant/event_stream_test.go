@@ -1557,8 +1557,12 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 	var callNum int
 	firstStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})
+	var closeFirstOnce sync.Once
+	closeFirst := func() { closeFirstOnce.Do(func() { close(releaseFirst) }) }
 	secondStarted := make(chan struct{})
 	releaseSecond := make(chan struct{})
+	var closeSecondOnce sync.Once
+	closeSecond := func() { closeSecondOnce.Do(func() { close(releaseSecond) }) }
 
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
@@ -1593,6 +1597,8 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 		})
 	}))
 	defer llmSrv.Close()
+	defer closeFirst()
+	defer closeSecond()
 
 	deps := &routerBurstDeps{
 		fakeDeps: &fakeDeps{},
@@ -1608,6 +1614,12 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 	}
 
 	routerCtx, cancelRouter := context.WithCancel(t.Context())
+	defer func() {
+		cancelRouter()
+		closeFirst()
+		closeSecond()
+		eng.wg.Wait()
+	}()
 	eng.wg.Add(1)
 	go eng.runEventRouter(routerCtx)
 
@@ -1631,35 +1643,38 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 		t.Fatal("timed out waiting for first slow triage handler")
 	}
 
-	// Burst 200 (>128) events onto the 128-slot bus channel while worker #1 is blocked.
-	const burstCount = 200
-	for i := range burstCount {
-		if _, _, err := deps.PublishEvent(events.Event{
-			Type:     "mcp.restarted",
-			Severity: "info",
-			Title:    fmt.Sprintf("burst-%d", i),
-		}); err != nil {
-			t.Fatal(err)
+	// Burst 200 (>128) events in two 100-event batches while worker #1 remains blocked,
+	// letting runEventRouter actively drain the 128-slot bus channel into its bounded queue.
+	deps.mu.Lock()
+	busCh := deps.subCh
+	deps.mu.Unlock()
+	const batchSize = 100
+	const batches = 2
+	const burstCount = batchSize * batches
+	for b := range batches {
+		for i := range batchSize {
+			if _, _, err := deps.PublishEvent(events.Event{
+				Type:     "mcp.restarted",
+				Severity: "info",
+				Title:    fmt.Sprintf("burst-%d", b*batchSize+i),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		drainDeadline := time.Now().Add(2 * time.Second)
+		for len(busCh) > 0 && time.Now().Before(drainDeadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if remaining := len(busCh); remaining != 0 {
+			t.Fatalf("expected runEventRouter to drain bus channel on batch %d while handler blocks, remaining=%d", b, remaining)
 		}
 	}
 	if dropped := deps.dropped.Load(); dropped != 0 {
 		t.Fatalf("expected 0 dropped bus events during burst, got %d", dropped)
 	}
 
-	// Verify runEventRouter actively drained the 128-slot bus channel into the bounded queue.
-	deps.mu.Lock()
-	busCh := deps.subCh
-	deps.mu.Unlock()
-	drainDeadline := time.Now().Add(2 * time.Second)
-	for len(busCh) > 0 && time.Now().Before(drainDeadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if remaining := len(busCh); remaining != 0 {
-		t.Fatalf("expected runEventRouter to drain bus channel while handler blocks, remaining=%d", remaining)
-	}
-
 	// Release slow handler #1 and verify all 1 + burstCount events are processed.
-	close(releaseFirst)
+	closeFirst()
 	wantTotal := 1 + burstCount
 	procDeadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(procDeadline) {
@@ -1699,7 +1714,7 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 	}
 
 	cancelRouter()
-	close(releaseSecond)
+	closeSecond()
 
 	waitDone := make(chan struct{})
 	go func() {
