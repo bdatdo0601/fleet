@@ -27,6 +27,17 @@ import (
 
 const logTailMaxBytes = 128 * 1024
 
+func optBoolDefaultTrue(p *bool) bool {
+	return p == nil || *p
+}
+
+func optFloat(p *float64, def float64) float64 {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
 func buildAgentSummary(fleet *core.Fleet, device string) (map[string]int, error) {
 	sessions, err := fleet.Agents.ListSessions(device, "", "", "", true)
 	if err != nil {

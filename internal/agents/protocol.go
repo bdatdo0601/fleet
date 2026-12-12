@@ -1,6 +1,10 @@
 package agents
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/bdatdo0601/fleet/internal/telemetry"
+)
 
 // ACP v2-shaped normalized session event kinds projected from node collectors.
 const (
@@ -25,6 +29,7 @@ const (
 	RPCNodeCloseAll       = "node.close_all"
 	RPCNodeReadArtifact   = "node.read_artifact"
 	RPCNodePing           = "node.ping"
+	RPCNodeProfile        = "node.profile"
 )
 
 // ProgressStep represents one checklist/plan step inside a live mid-turn summary.
@@ -124,7 +129,8 @@ type NodeInfo struct {
 
 // NodeHeartbeat refreshes liveness timestamps on the lighthouse for active sessions on a connected node.
 type NodeHeartbeat struct {
-	RawIDs []string `json:"raw_ids"`
+	RawIDs  []string                 `json:"raw_ids"`
+	Machine *telemetry.MachineSample `json:"machine,omitempty"`
 }
 
 // SkillBundleFile describes one companion file inside a synced skill bundle.

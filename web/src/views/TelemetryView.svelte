@@ -1,6 +1,7 @@
 <script lang="ts">
   import Badge from "../components/Badge.svelte";
   import Section from "../components/Section.svelte";
+  import MachineProfilingTab from "../components/telemetry/MachineProfilingTab.svelte";
   import TelemetryCallsTab from "../components/telemetry/TelemetryCallsTab.svelte";
   import TelemetryHealthTab from "../components/telemetry/TelemetryHealthTab.svelte";
   import TelemetryModelsTable from "../components/telemetry/TelemetryModelsTable.svelte";
@@ -38,6 +39,7 @@
 
   const telTabs: readonly { id: TelemetryTab; label: string }[] = [
     { id: "profiling", label: "Profiling" },
+    { id: "machines", label: "Machines" },
     { id: "health", label: "Health & Ops" },
     { id: "calls", label: "Call Log" },
   ];
@@ -61,7 +63,9 @@
   let tab = $state<TelemetryTab>("profiling");
 
   $effect(() => {
-    if (activeSubRoute === "health") {
+    if (activeSubRoute === "machines") {
+      tab = "machines";
+    } else if (activeSubRoute === "health") {
       tab = "health";
     } else if (activeSubRoute === "calls") {
       tab = "calls";
@@ -277,7 +281,8 @@
     </button>
   </header>
 
-  <Card as="section" className="mb-4">
+  {#if tab !== "machines"}
+    <Card as="section" className="mb-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2">
         <FilterChips
@@ -351,7 +356,8 @@
         </button>
       </div>
     {/if}
-  </Card>
+    </Card>
+  {/if}
 
   <SubTabs
     tabs={telTabs}
@@ -360,7 +366,9 @@
     className="mb-4"
     onSelect={(next) => {
       tab = next;
-      if (next === "health") {
+      if (next === "machines") {
+        doNavigate("#telemetry/machines");
+      } else if (next === "health") {
         doNavigate("#telemetry/health");
       } else if (next === "calls") {
         doNavigate("#telemetry/calls");
@@ -370,7 +378,9 @@
     }}
   />
 
-  {#if loadError && !dashboard}
+  {#if tab === "machines"}
+    <MachineProfilingTab {ctx} {reloadSeq} />
+  {:else if loadError && !dashboard}
     <AlertBanner variant="danger" role="alert">Failed to load inference telemetry: {loadError}</AlertBanner>
   {:else if loading && !dashboard}
     <EmptyState description="Loading inference telemetry…" />

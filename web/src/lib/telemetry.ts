@@ -4,7 +4,7 @@ export type TelemetryWindow = '1h' | '6h' | '24h' | '7d' | '30d';
 
 export type TelemetryLaneFilter = '' | 'foreground' | 'background' | 'probe';
 
-export type TelemetryTab = 'profiling' | 'health' | 'calls';
+export type TelemetryTab = 'profiling' | 'machines' | 'health' | 'calls';
 
 export type ProfileSortKey = 'cost' | 'calls' | 'p95' | 'ttft' | 'cache' | 'errors' | 'tokens';
 
