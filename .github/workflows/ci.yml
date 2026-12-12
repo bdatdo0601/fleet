@@ -143,7 +143,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fleet-ci-tools/test-bin
-          key: test-tools-v2-${{ runner.os }}-nebula1.12.0
+          key: test-tools-v3-${{ runner.os }}-nebula1.12.0-perses0.55.1
       - name: Install test dependencies
         run: |
           set -euo pipefail
@@ -156,6 +156,23 @@ jobs:
             echo "44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  /tmp/nebula.tar.gz" | sha256sum -c -
             tar -xzf /tmp/nebula.tar.gz -C "$TOOL_BIN" nebula nebula-cert
           fi
+          PERSES_RT="$TOOL_BIN/perses-runtime"
+          if [[ ! -x "$PERSES_RT/perses" ]]; then
+            mkdir -p "$PERSES_RT"
+            curl -sSfL -o /tmp/perses.tar.gz \
+              https://github.com/perses/perses/releases/download/v0.55.1/perses_0.55.1_linux_amd64.tar.gz
+            echo "7c38ace5ce665e22d7d4f823b8bc0c8e91f9bcef381f218d8c564e0fe62ba750  /tmp/perses.tar.gz" | sha256sum -c -
+            tar --wildcards -xzf /tmp/perses.tar.gz -C "$PERSES_RT" \
+              perses \
+              'plugins-archive/Prometheus-*.tar.gz' \
+              'plugins-archive/VictoriaLogs-*.tar.gz' \
+              'plugins-archive/LogsTable-*.tar.gz' \
+              'plugins-archive/TimeSeriesChart-*.tar.gz' \
+              'plugins-archive/StatChart-*.tar.gz' \
+              'plugins-archive/BarChart-*.tar.gz'
+            rm -f /tmp/perses.tar.gz
+          fi
+          echo "FLEET_TEST_PERSES_DIR=$PERSES_RT" >> "$GITHUB_ENV"
       - name: Build embedded web assets
         run: make web-build
       - name: Run Go tests
@@ -319,7 +336,7 @@ jobs:
         with:
           lookup-only: true
           path: ~/.cache/fleet-ci-tools/test-bin
-          key: test-tools-v2-${{ runner.os }}-nebula1.12.0
+          key: test-tools-v3-${{ runner.os }}-nebula1.12.0-perses0.55.1
       - id: check-tla-tools
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -439,12 +456,26 @@ jobs:
           echo "44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  /tmp/nebula.tar.gz" | sha256sum -c -
           tar -xzf /tmp/nebula.tar.gz -C "$TOOL_BIN" nebula nebula-cert
           rm -f /tmp/nebula.tar.gz
+          PERSES_RT="$TOOL_BIN/perses-runtime"
+          mkdir -p "$PERSES_RT"
+          curl -sSfL -o /tmp/perses.tar.gz \
+            https://github.com/perses/perses/releases/download/v0.55.1/perses_0.55.1_linux_amd64.tar.gz
+          echo "7c38ace5ce665e22d7d4f823b8bc0c8e91f9bcef381f218d8c564e0fe62ba750  /tmp/perses.tar.gz" | sha256sum -c -
+          tar --wildcards -xzf /tmp/perses.tar.gz -C "$PERSES_RT" \
+            perses \
+            'plugins-archive/Prometheus-*.tar.gz' \
+            'plugins-archive/VictoriaLogs-*.tar.gz' \
+            'plugins-archive/LogsTable-*.tar.gz' \
+            'plugins-archive/TimeSeriesChart-*.tar.gz' \
+            'plugins-archive/StatChart-*.tar.gz' \
+            'plugins-archive/BarChart-*.tar.gz'
+          rm -f /tmp/perses.tar.gz
       - name: Save test tools cache
         if: steps.check-test-tools.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fleet-ci-tools/test-bin
-          key: test-tools-v2-${{ runner.os }}-nebula1.12.0
+          key: test-tools-v3-${{ runner.os }}-nebula1.12.0-perses0.55.1
       - name: Install TLA+ tools
         if: steps.check-tla-tools.outputs.cache-hit != 'true'
         run: |

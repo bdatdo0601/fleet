@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -64,22 +67,79 @@ func TestPreparePersesConfigAndSyncPluginDashboards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(cfgBytes), "127.0.0.0/8") {
-		t.Fatalf("expected allowed_networks loopback in config.yaml: %s", string(cfgBytes))
+	if !strings.Contains(string(cfgBytes), "127.0.0.0/8") || !strings.Contains(string(cfgBytes), "case_sensitive: true") {
+		t.Fatalf("expected allowed_networks loopback and case_sensitive in config.yaml: %s", string(cfgBytes))
 	}
 
-	for _, name := range []string{
-		"1-project.json",
-		"2-datasources.json",
+	dashFiles := []string{
 		"3-dashboard-machines.json",
 		"4-dashboard-inference.json",
 		"5-dashboard-traffic.json",
 		"6-dashboard-logs.json",
 		"7-dashboard-calls.json",
 		"8-dashboard-ops.json",
-	} {
+	}
+	for _, name := range append([]string{"1-project.json", "2-datasources.json"}, dashFiles...) {
 		if _, err := os.Stat(filepath.Join(files.ProvisioningDir, name)); err != nil {
 			t.Fatalf("expected %s: %v", name, err)
+		}
+	}
+
+	validUnits := map[string]bool{
+		"percent":      true,
+		"bytes":        true,
+		"bytes/sec":    true,
+		"requests/sec": true,
+		"milliseconds": true,
+		"usd":          true,
+	}
+	for _, name := range dashFiles {
+		raw, rErr := os.ReadFile(filepath.Join(files.ProvisioningDir, name))
+		if rErr != nil {
+			t.Fatalf("read %s: %v", name, rErr)
+		}
+		var list []struct {
+			Spec struct {
+				Panels map[string]struct {
+					Spec struct {
+						Plugin struct {
+							Kind string         `json:"kind"`
+							Spec map[string]any `json:"spec"`
+						} `json:"plugin"`
+					} `json:"spec"`
+				} `json:"panels"`
+			} `json:"spec"`
+		}
+		if uErr := json.Unmarshal(raw, &list); uErr != nil || len(list) != 1 {
+			t.Fatalf("unmarshal %s: err=%v len=%d", name, uErr, len(list))
+		}
+		for key, panel := range list[0].Spec.Panels {
+			kind := panel.Spec.Plugin.Kind
+			pspec := panel.Spec.Plugin.Spec
+			switch kind {
+			case "TimeSeriesChart":
+				if _, bad := pspec["format"]; bad {
+					t.Fatalf("%s panel %s: TimeSeriesChart must not set top-level spec.format (use yAxis.format)", name, key)
+				}
+				if yAxis, ok := pspec["yAxis"].(map[string]any); ok {
+					if fmtObj, ok := yAxis["format"].(map[string]any); ok {
+						unit, _ := fmtObj["unit"].(string)
+						if !validUnits[unit] {
+							t.Fatalf("%s panel %s: invalid yAxis format unit %q", name, key, unit)
+						}
+					}
+				}
+			case "StatChart", "BarChart":
+				if calc, _ := pspec["calculation"].(string); calc == "" {
+					t.Fatalf("%s panel %s (%s): missing required spec.calculation", name, key, kind)
+				}
+				if fmtObj, ok := pspec["format"].(map[string]any); ok {
+					unit, _ := fmtObj["unit"].(string)
+					if !validUnits[unit] {
+						t.Fatalf("%s panel %s (%s): invalid format unit %q", name, key, kind, unit)
+					}
+				}
+			}
 		}
 	}
 
@@ -345,5 +405,158 @@ func TestPluginScraperAndMCPTools(t *testing.T) {
 		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"isError":true`) {
 			t.Fatalf("MCP call failed for %s -> %d %s", payload, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+type syncedLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncedLogBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestPersesProvisionsAllDashboards(t *testing.T) {
+	t.Parallel()
+	persesDir := strings.TrimSpace(os.Getenv("FLEET_TEST_PERSES_DIR"))
+	if persesDir == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			persesDir = filepath.Join(home, ".cache", "fleet-ci-tools", "test-bin", "perses-runtime")
+		}
+	}
+	persesBin := filepath.Join(persesDir, "perses")
+	if _, err := os.Stat(persesBin); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("CI requires cached Perses runtime at %s: %v", persesBin, err)
+		}
+		t.Skipf("perses test runtime not installed at %s; set FLEET_TEST_PERSES_DIR to run", persesDir)
+	}
+	if _, err := os.Stat(filepath.Join(persesDir, "plugins-archive")); err != nil {
+		t.Fatalf("perses plugins-archive missing under %s: %v", persesDir, err)
+	}
+
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate loopback port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	dataDir := t.TempDir()
+	files, err := PreparePersesConfig(Config{
+		VMPort:     18428,
+		VLPort:     18431,
+		PersesPort: port,
+		DataDir:    dataDir,
+		RuntimeDir: persesDir,
+		StateDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("PreparePersesConfig failed: %v", err)
+	}
+
+	listenAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	var logBuf syncedLogBuf
+	cmd := exec.Command(persesBin, "--config="+files.ConfigPath, "--web.listen-address="+listenAddr)
+	cmd.Stdout = &logBuf
+	cmd.Stderr = &logBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start perses: %v", err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-waitDone:
+		case <-time.After(3 * time.Second):
+			_ = cmd.Process.Kill()
+			<-waitDone
+		}
+	})
+
+	baseURL := "http://" + listenAddr
+	wantDash := DefaultDashboards()
+	type apiResource struct {
+		Metadata struct {
+			Name string `json:"name"`
+		} `json:"metadata"`
+	}
+	var gotDash []apiResource
+	var lastStatus int
+	var lastBody string
+	deadline := time.Now().Add(20 * time.Second)
+	client := &http.Client{Timeout: 2 * time.Second}
+	for {
+		select {
+		case exitErr := <-waitDone:
+			t.Fatalf("perses exited early (%v):\n%s", exitErr, logBuf.String())
+		default:
+		}
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/api/v1/projects/fleet/dashboards", nil)
+		resp, reqErr := client.Do(req)
+		if reqErr == nil {
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			lastStatus = resp.StatusCode
+			lastBody = string(body)
+			if resp.StatusCode == http.StatusOK && json.Unmarshal(body, &gotDash) == nil && len(gotDash) == len(wantDash) {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			pluginsList, _ := filepath.Glob(filepath.Join(persesDir, "plugins-archive", "*.tar.gz"))
+			dbList, _ := filepath.Glob(filepath.Join(dataDir, "perses", "db", "*"))
+			t.Fatalf("timed out waiting for %d dashboards (got %d, last_status=%d last_body=%q, plugins=%v, db=%v):\n%s",
+				len(wantDash), len(gotDash), lastStatus, lastBody, pluginsList, dbList, logBuf.String())
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	seen := make(map[string]bool, len(gotDash))
+	for _, d := range gotDash {
+		seen[d.Metadata.Name] = true
+	}
+	for _, want := range wantDash {
+		if !seen[want.Slug] {
+			t.Fatalf("missing dashboard %q in Perses API; got=%v\nlogs:\n%s", want.Slug, gotDash, logBuf.String())
+		}
+	}
+
+	dsReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/api/v1/projects/fleet/datasources", nil)
+	dsResp, err := client.Do(dsReq)
+	if err != nil {
+		t.Fatalf("GET datasources: %v", err)
+	}
+	dsBody, _ := io.ReadAll(dsResp.Body)
+	_ = dsResp.Body.Close()
+	var gotDS []apiResource
+	if err := json.Unmarshal(dsBody, &gotDS); err != nil {
+		t.Fatalf("decode datasources (%s): %v", string(dsBody), err)
+	}
+	seenDS := make(map[string]bool, len(gotDS))
+	for _, ds := range gotDS {
+		seenDS[ds.Metadata.Name] = true
+	}
+	for _, dsName := range []string{"victoriametrics", "victorialogs"} {
+		if !seenDS[dsName] {
+			t.Fatalf("missing datasource %q in Perses API; got=%v", dsName, gotDS)
+		}
+	}
+
+	if logs := logBuf.String(); strings.Contains(logs, "level=error") {
+		t.Fatalf("perses logged provisioning/runtime errors:\n%s", logs)
 	}
 }
