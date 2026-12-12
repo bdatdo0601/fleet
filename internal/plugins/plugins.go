@@ -43,7 +43,7 @@ const (
 	maxPluginSkillBytes   = 512 * 1024
 	maxPluginSkillFiles   = 64
 	maxPluginRuntimeFiles = 4096
-	maxPluginRuntimeBytes = 128 << 20
+	maxPluginRuntimeBytes = 256 << 20
 	defaultHealthTimeout  = 3 * time.Second
 )
 
@@ -214,24 +214,25 @@ type ConfigSpec struct {
 
 // Manifest describes a Fleet plugin loaded from manifest.json.
 type Manifest struct {
-	Name          string              `json:"name"`
-	Version       string              `json:"version"`
-	Description   string              `json:"description,omitempty"`
-	Source        string              `json:"source,omitempty"`
-	AutoUpdate    *bool               `json:"auto_update,omitempty"`
-	Capabilities  []string            `json:"capabilities,omitempty"`
-	Service       *ServiceConfig      `json:"service,omitempty"`
-	Secrets       *SecretsConfig      `json:"secrets,omitempty"`
-	AWS           *AWSConfig          `json:"aws,omitempty"`
-	Edge          *EdgeConfig         `json:"edge,omitempty"`
-	MCP           *MCPConfig          `json:"mcp,omitempty"`
-	MCPServers    []NamedMCPConfig    `json:"mcp_servers,omitempty"`
-	Events        *EventsConfig       `json:"events,omitempty"`
-	Conversation  *ConversationConfig `json:"conversation,omitempty"`
-	Storage       *StorageConfig      `json:"storage,omitempty"`
-	Config        *ConfigSpec         `json:"config,omitempty"`
-	Prerequisites []PrerequisiteSpec  `json:"prerequisites,omitempty"`
-	Skills        []string            `json:"skills,omitempty"`
+	Name          string               `json:"name"`
+	Version       string               `json:"version"`
+	Description   string               `json:"description,omitempty"`
+	Source        string               `json:"source,omitempty"`
+	AutoUpdate    *bool                `json:"auto_update,omitempty"`
+	Capabilities  []string             `json:"capabilities,omitempty"`
+	Service       *ServiceConfig       `json:"service,omitempty"`
+	Secrets       *SecretsConfig       `json:"secrets,omitempty"`
+	AWS           *AWSConfig           `json:"aws,omitempty"`
+	Edge          *EdgeConfig          `json:"edge,omitempty"`
+	MCP           *MCPConfig           `json:"mcp,omitempty"`
+	MCPServers    []NamedMCPConfig     `json:"mcp_servers,omitempty"`
+	Events        *EventsConfig        `json:"events,omitempty"`
+	Conversation  *ConversationConfig  `json:"conversation,omitempty"`
+	Storage       *StorageConfig       `json:"storage,omitempty"`
+	Config        *ConfigSpec          `json:"config,omitempty"`
+	Observability *ObservabilityConfig `json:"observability,omitempty"`
+	Prerequisites []PrerequisiteSpec   `json:"prerequisites,omitempty"`
+	Skills        []string             `json:"skills,omitempty"`
 }
 
 // HasCapability reports whether m declares the given capability name.
@@ -401,6 +402,10 @@ func ValidateManifest(m Manifest) error {
 		return err
 	}
 	if err := validateConfigSpec(m.Config); err != nil {
+		return err
+	}
+	hasUpstream := m.Service != nil && strings.TrimSpace(m.Service.Upstream) != ""
+	if err := validateObservabilityConfig(m.Observability, hasUpstream); err != nil {
 		return err
 	}
 	if err := validatePrerequisites(m.Prerequisites); err != nil {
@@ -915,6 +920,7 @@ func normalizeManifest(m Manifest) Manifest {
 		cfg.ReloadURL = strings.TrimSpace(cfg.ReloadURL)
 		m.Config = &cfg
 	}
+	m.Observability = normalizeObservabilityConfig(m.Observability)
 	m.Prerequisites = normalizeManifestPrerequisites(m.Prerequisites)
 	return m
 }

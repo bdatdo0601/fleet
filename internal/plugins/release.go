@@ -26,7 +26,7 @@ import (
 const (
 	releaseStateFileName = ".release-state.json"
 	maxMetadataJSONBytes = 1 << 20
-	maxReleaseTarBytes   = 128 << 20
+	maxReleaseTarBytes   = 256 << 20
 	maxExtractEntries    = 8192
 )
 

@@ -29,6 +29,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
@@ -639,6 +640,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerPermissionsRoutes(mux, fleet, bridge, route)
 	registerEventRoutes(mux, fleet, route)
 	registerTelemetryRoutes(mux, fleet, bridge, startedAt, route)
+	registerObservabilityRoutes(mux, fleet, route)
 	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, bridge, route)
 	pluginStoreMgr := cfg.pluginStoreMgr
 	if pluginStoreMgr == nil {
@@ -709,7 +711,7 @@ func NewServer(fleet *core.Fleet, addr string, quiet bool, extras ...any) *http.
 	}
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           NewHandler(fleet, quiet, allExtras...),
+		Handler:           wrapServerWithObservability(fleet, NewHandler(fleet, quiet, allExtras...)),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    64 * 1024,
@@ -728,6 +730,7 @@ func Serve(port int, host string) error {
 		return err
 	}
 	defer func() { _ = fleet.Close() }()
+	defer observability.DefaultHose(fleet.Root).Close()
 
 	tok, err := tlsdns.EnsureEdgeToken(fleet.Root)
 	if err != nil {

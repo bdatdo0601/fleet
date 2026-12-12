@@ -6,7 +6,6 @@
   import Badge from "../Badge.svelte";
   import Field from "../Field.svelte";
   import AlertBanner from "../ui/AlertBanner.svelte";
-  import Card from "../ui/Card.svelte";
   import SubTabs from "../ui/SubTabs.svelte";
 
   type InstallMode = "github" | "builtin" | "bundle";
@@ -25,6 +24,7 @@
   ];
 
   let mode = $state<InstallMode>("github");
+  let builtinChoice = $state<"observability" | "pocket-id">("pocket-id");
   let githubTarget = $state("");
   let builtinTag = $state("");
   let domain = $state("");
@@ -43,7 +43,7 @@
   function buildBuiltinTarget() {
     const tag = builtinTag.trim();
 
-    return tag ? `pocket-id@${tag}` : "pocket-id";
+    return tag ? `${builtinChoice}@${tag}` : builtinChoice;
   }
 
   function executeInstall() {
@@ -56,11 +56,12 @@
     }
 
     const target = mode === "github" ? githubTarget.trim() : buildBuiltinTarget();
+    const includeDomainFields = mode === "builtin" && builtinChoice === "pocket-id";
 
     return api<PluginDetailResponse>("POST", "/v1/plugins/install", {
       target,
-      domain: mode === "builtin" ? domain.trim() : undefined,
-      app_url: mode === "builtin" ? appUrl.trim() : undefined,
+      domain: includeDomainFields ? domain.trim() : undefined,
+      app_url: includeDomainFields ? appUrl.trim() : undefined,
       no_service: noService,
     });
   }
@@ -137,56 +138,91 @@
       {/snippet}
     </Field>
   {:else if mode === "builtin"}
-    <Card padding="compact" className="bg-surface-alt">
-      <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
-        <strong class="text-[13.5px]">Pocket ID</strong>
-        <div class="flex items-center gap-1.5">
-          <Badge text="builtin:pocket-id" variant="info" />
-          <Badge text="mesh_only" variant="neutral" />
+    <div class="grid grid-cols-2 gap-2 max-sm:grid-cols-1">
+      <button
+        type="button"
+        class={`cursor-pointer rounded-[10px] border p-2.5 text-left transition-colors ${builtinChoice === "observability" ? "border-accent bg-accent-soft/20" : "border-border-subtle bg-surface-alt"}`}
+        onclick={() => {
+          builtinChoice = "observability";
+        }}
+      >
+        <div class="flex items-center justify-between gap-1.5 mb-1">
+          <strong class="text-[13px]">Observability</strong>
+          <Badge text="builtin:observability" variant="info" />
         </div>
-      </div>
-      <p class="m-0 text-xs text-text-muted">
-        Passkey-first OIDC identity provider served at <span class="font-mono">auth.&lt;mesh-domain&gt;</span>.
-      </p>
-    </Card>
+        <p class="m-0 text-xs text-text-muted">
+          VictoriaMetrics, VictoriaLogs, 10m scale-to-zero Perses &amp; MCP skill.
+        </p>
+      </button>
 
-    <div class="grid grid-cols-2 gap-2.5 max-md:grid-cols-1">
-      <Field label="Mesh Domain" hint="Used for WebAuthn APP_URL (https://auth.<domain>)">
+      <button
+        type="button"
+        class={`cursor-pointer rounded-[10px] border p-2.5 text-left transition-colors ${builtinChoice === "pocket-id" ? "border-accent bg-accent-soft/20" : "border-border-subtle bg-surface-alt"}`}
+        onclick={() => {
+          builtinChoice = "pocket-id";
+        }}
+      >
+        <div class="flex items-center justify-between gap-1.5 mb-1">
+          <strong class="text-[13px]">Pocket ID</strong>
+          <Badge text="builtin:pocket-id" variant="info" />
+        </div>
+        <p class="m-0 text-xs text-text-muted">
+          Passkey-first OIDC identity provider at <span class="font-mono">auth.&lt;mesh&gt;</span>.
+        </p>
+      </button>
+    </div>
+
+    {#if builtinChoice === "pocket-id"}
+      <div class="grid grid-cols-2 gap-2.5 max-md:grid-cols-1">
+        <Field label="Mesh Domain" hint="Used for WebAuthn APP_URL (https://auth.<domain>)">
+          {#snippet children(id)}
+            <input
+              {id}
+              type="text"
+              class={INPUT_CLS}
+              placeholder="fleet.example.com"
+              bind:value={domain}
+            />
+          {/snippet}
+        </Field>
+
+        <Field label="Version Tag (optional)" hint="Leave blank for latest release">
+          {#snippet children(id)}
+            <input
+              {id}
+              type="text"
+              class={INPUT_CLS}
+              placeholder="v1.0.0"
+              bind:value={builtinTag}
+            />
+          {/snippet}
+        </Field>
+      </div>
+
+      <Field label="App URL Override (optional)" hint="Overrides https://auth.<domain> when specified">
         {#snippet children(id)}
           <input
             {id}
-            type="text"
+            type="url"
             class={INPUT_CLS}
-            placeholder="fleet.example.com"
-            bind:value={domain}
+            placeholder="https://auth.fleet.example.com"
+            bind:value={appUrl}
           />
         {/snippet}
       </Field>
-
-      <Field label="Version Tag (optional)" hint="Leave blank for latest release">
+    {:else}
+      <Field label="Version Tag (optional)" hint="Leave blank for latest VictoriaMetrics release">
         {#snippet children(id)}
           <input
             {id}
             type="text"
             class={INPUT_CLS}
-            placeholder="v1.0.0"
+            placeholder="v1.158.0"
             bind:value={builtinTag}
           />
         {/snippet}
       </Field>
-    </div>
-
-    <Field label="App URL Override (optional)" hint="Overrides https://auth.<domain> when specified">
-      {#snippet children(id)}
-        <input
-          {id}
-          type="url"
-          class={INPUT_CLS}
-          placeholder="https://auth.fleet.example.com"
-          bind:value={appUrl}
-        />
-      {/snippet}
-    </Field>
+    {/if}
   {:else}
     <Field label="Plugin Bundle (.tar.gz)" hint="Archive containing manifest.json, skills/, schemas/, and runtime/">
       {#snippet children(id)}

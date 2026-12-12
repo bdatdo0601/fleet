@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/plugins"
 )
@@ -36,8 +37,9 @@ type edgeAuthInfo struct {
 }
 
 type pluginRoute struct {
-	upstream  *url.URL
-	adminOnly bool
+	pluginName string
+	upstream   *url.URL
+	adminOnly  bool
 }
 
 func newPluginRouteLoader(stateDir string) func() map[string]pluginRoute {
@@ -65,8 +67,9 @@ func newPluginRouteLoader(stateDir string) func() map[string]pluginRoute {
 				continue
 			}
 			next[strings.ToLower(p.Manifest.Edge.Subdomain)] = pluginRoute{
-				upstream:  u,
-				adminOnly: strings.EqualFold(strings.TrimSpace(p.Manifest.Edge.Exposure), plugins.EdgeExposureAdminOnly),
+				pluginName: p.Manifest.Name,
+				upstream:   u,
+				adminOnly:  strings.EqualFold(strings.TrimSpace(p.Manifest.Edge.Exposure), plugins.EdgeExposureAdminOnly),
 			}
 		}
 		cached = next
@@ -289,7 +292,7 @@ func NewHTTPSProxy(upstreamURL, stateDir string, providers ...RecordProvider) (h
 		},
 	}
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	rawHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peerIP, addr, ok := peerIPFromAddr(r.RemoteAddr)
 		if !ok || (!addr.IsLoopback() && !meshPrefix.Contains(addr)) {
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -323,7 +326,14 @@ func NewHTTPSProxy(upstreamURL, stateDir string, providers ...RecordProvider) (h
 		}
 		ctx := context.WithValue(r.Context(), edgeAuthCtxKey{}, info)
 		proxy.ServeHTTP(w, r.WithContext(ctx))
-	}), nil
+	})
+	return observability.WrapHTTPHandler("edge", func(r *http.Request) (string, string) {
+		sub := observability.SubdomainFromHost(r.Host)
+		if pr, ok := resolvePluginTarget(r.Host, loadPlugins()); ok && pr.pluginName != "" {
+			return "plugin:" + pr.pluginName, sub
+		}
+		return "edge", sub
+	}, observability.DefaultHose(stateDir), rawHandler), nil
 }
 
 func dnsBackoffDuration(failCount int) time.Duration {

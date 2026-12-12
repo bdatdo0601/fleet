@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1120,19 +1119,4 @@ func cmdPluginRemove(args []string, cio *IO) error {
 	}
 	cio.info(fmt.Sprintf("removed plugin %s", name))
 	return nil
-}
-
-func cmdPluginRuntime(args []string, _ *IO) error {
-	if len(args) == 0 {
-		return errors.New("usage: fleet plugin-runtime <name>")
-	}
-	name := strings.ToLower(strings.TrimSpace(args[0]))
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	switch name {
-	case plugins.SlackerPluginName:
-		return slackerplugin.Run(ctx)
-	default:
-		return fmt.Errorf("unknown built-in plugin runtime %q", args[0])
-	}
 }

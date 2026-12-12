@@ -1,0 +1,209 @@
+package observability
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/telemetry"
+)
+
+func TestHoseLivePluginRoutingAndFallbackSpool(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	var mu sync.Mutex
+	var gotMetrics []string
+	var gotLogs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/import/prometheus":
+			gotMetrics = append(gotMetrics, string(raw))
+		case "/insert/jsonline":
+			gotLogs = append(gotLogs, string(raw))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
+	h := NewHose(HoseOpts{
+		StateDir:      stateDir,
+		FlushInterval: time.Hour,
+		NowFn:         func() time.Time { return now },
+	})
+	defer h.Close()
+
+	// 1. Plugin absent -> falls back to 1-day spool.
+	h.RecordMachineSample(telemetry.MachineSample{
+		Device:         "macmini",
+		SampledAt:      now.Format(time.RFC3339),
+		OS:             "darwin",
+		Arch:           "arm64",
+		HostCPUPct:     18.5,
+		NetRxBytes:     1024,
+		NetTxBytes:     2048,
+		MeshNetRxBytes: 512,
+		MeshNetTxBytes: 768,
+		FleetProcesses: []telemetry.FleetProcessInfo{
+			{Role: "serve", Category: "core", CPUPct: 2.0, RSSBytes: 4096},
+		},
+	})
+	if err := h.Flush(context.Background()); err != nil {
+		t.Fatalf("flush spool: %v", err)
+	}
+	spool := InspectSpool(stateDir)
+	if spool.FileCount != 1 || spool.SizeBytes == 0 {
+		t.Fatalf("expected active spool file, got %+v", spool)
+	}
+
+	// 2. Install observability manifest pointing to mock server -> advances clock past cache TTL and ships live.
+	plugDir := filepath.Join(stateDir, "plugins", "observability")
+	if err := os.MkdirAll(plugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(`{"name":"observability","version":"1.0.0","service":{"upstream":"`+srv.URL+`"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Second)
+
+	h.RecordInferenceCall(telemetry.InferenceCall{
+		CreatedAt:        now.Format(time.RFC3339),
+		Lane:             "foreground",
+		Module:           "assistant",
+		Stream:           "chat",
+		Model:            "gpt-5",
+		Provider:         "openrouter",
+		Status:           "error",
+		ErrorText:        "rate limit",
+		DurationMS:       450,
+		PromptTokens:     100,
+		CompletionTokens: 25,
+		CostUSD:          0.012,
+	})
+	if err := h.Flush(context.Background()); err != nil {
+		t.Fatalf("flush live: %v", err)
+	}
+
+	mu.Lock()
+	metricsJoined := strings.Join(gotMetrics, "\n")
+	logsJoined := strings.Join(gotLogs, "\n")
+	mu.Unlock()
+	if !strings.Contains(metricsJoined, `fleet_inference_cost_usd_total{`) {
+		t.Fatalf("expected inference cost metric, got %q", metricsJoined)
+	}
+	if !strings.Contains(logsJoined, `"_msg":"rate limit"`) {
+		t.Fatalf("expected inference error log line, got %q", logsJoined)
+	}
+}
+
+func TestHoseSpoolRetentionAndCap(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	spoolDir := filepath.Join(stateDir, "telemetry")
+	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := filepath.Join(spoolDir, "hose-2026-12-09.jsonl")
+	if err := os.WriteFile(oldPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(oldPath, oldTime, oldTime)
+
+	now := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
+	h := NewHose(HoseOpts{
+		StateDir:      stateDir,
+		FlushInterval: time.Hour,
+		MaxSpoolBytes: 512,
+		NowFn:         func() time.Time { return now },
+	})
+	defer h.Close()
+
+	for range 10 {
+		h.EmitLog(LogEntry{Msg: strings.Repeat("a", 64), Service: "serve", Level: "info"})
+	}
+	if err := h.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Fatalf("expected expired spool file %s to be pruned", oldPath)
+	}
+	todayPath := filepath.Join(spoolDir, "hose-2026-12-12.jsonl")
+	info, err := os.Stat(todayPath)
+	if err != nil {
+		t.Fatalf("stat today spool: %v", err)
+	}
+	if info.Size() == 0 || info.Size() > 512 {
+		t.Fatalf("spool size %d not within (0, 512]", info.Size())
+	}
+}
+
+func TestWrapHTTPHandlerIngressEgress(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	var mu sync.Mutex
+	var gotMetrics string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotMetrics += string(raw)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	plugDir := filepath.Join(stateDir, "plugins", "observability")
+	_ = os.MkdirAll(plugDir, 0o755)
+	_ = os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(`{"name":"observability","version":"1.0.0","service":{"upstream":"`+srv.URL+`"}}`), 0o600)
+
+	h := NewHose(HoseOpts{StateDir: stateDir, FlushInterval: time.Hour})
+	defer h.Close()
+
+	handler := WrapHTTPHandler("edge", func(r *http.Request) (string, string) {
+		return "plugin:slacker", SubdomainFromHost(r.Host)
+	}, h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		_, _ = w.Write([]byte("hello world"))
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "https://slacker.example.test/hook", bytes.NewBufferString("12345"))
+	req.Host = "slacker.example.test"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if !rec.Flushed {
+		t.Fatalf("expected ResponseWriter Flush delegation to work")
+	}
+
+	if err := h.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	metrics := gotMetrics
+	mu.Unlock()
+	if !strings.Contains(metrics, `fleet_http_ingress_bytes_total{service="plugin:slacker",subdomain="slacker",method="POST",status_class="2xx"} 5`) {
+		t.Fatalf("unexpected ingress metric: %s", metrics)
+	}
+	if !strings.Contains(metrics, `fleet_http_egress_bytes_total{service="plugin:slacker",subdomain="slacker",method="POST",status_class="2xx"} 11`) {
+		t.Fatalf("unexpected egress metric: %s", metrics)
+	}
+}

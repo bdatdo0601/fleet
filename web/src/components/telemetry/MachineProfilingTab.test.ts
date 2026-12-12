@@ -6,6 +6,7 @@ import type { MachineTelemetryDashboard } from '../../lib/machineTelemetry';
 import { appStore } from '../../lib/stores/app.svelte';
 import {
   buildOverviewPayload,
+  mockPostJson,
   setupFleetTestServer,
   testServer,
 } from '../../test-server.test-utils';
@@ -272,8 +273,37 @@ describe('MachineProfilingTab', () => {
 
     const requestedUrls: string[] = [];
     let samplePostCount = 0;
+    let persesStopCount = 0;
 
     testServer.use(
+      http.get('/v1/telemetry/observability/status', () =>
+        HttpResponse.json({
+          installed: true,
+          running: true,
+          url: 'https://observability.fleet.example.com',
+          vm_ok: true,
+          vl_ok: true,
+          perses_running: true,
+          idle_timeout: '10m',
+          dashboards: [
+            {
+              slug: 'machines',
+              title: 'Fleet Machines',
+              path: '/projects/fleet/dashboards/machines',
+              url: 'https://observability.fleet.example.com/projects/fleet/dashboards/machines',
+            },
+          ],
+          tailed_logs: ['serve', 'plugin:slacker'],
+          scraped_plugins: ['slacker'],
+          spool_bytes: 0,
+          spool_files: 0,
+        })
+      ),
+      http.post('/v1/telemetry/observability/perses/stop', () => {
+        persesStopCount += 1;
+
+        return HttpResponse.json({ ok: true, stopped: true });
+      }),
       http.get('/v1/telemetry/machines', ({ request }) => {
         requestedUrls.push(request.url);
         const u = new URL(request.url);
@@ -295,6 +325,14 @@ describe('MachineProfilingTab', () => {
     render(MachineProfilingTab);
 
     await screen.findByText('Fleet CPU Intensity');
+    expect(screen.getByText('VictoriaMetrics · ok')).toBeTruthy();
+    expect(screen.getByText('VictoriaLogs · ok')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Fleet Machines' })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Sleep Perses' }));
+    await waitFor(() => {
+      expect(persesStopCount).toBe(1);
+    });
     expect(screen.getByText('24.5%')).toBeTruthy();
     expect(screen.getByText('1 orphan')).toBeTruthy();
     expect(screen.getByText(/1 orphaned Fleet test\/temp process/i)).toBeTruthy();
@@ -326,5 +364,48 @@ describe('MachineProfilingTab', () => {
     await waitFor(() => {
       expect(samplePostCount).toBe(1);
     });
+  });
+
+  it('shows only the install prompt and avoids polling /v1/telemetry/machines when observability plugin is not installed', async () => {
+    testServer.use(http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))));
+    await appStore.refresh();
+
+    let machineCalls = 0;
+
+    testServer.use(
+      http.get('/v1/telemetry/observability/status', () =>
+        HttpResponse.json({
+          installed: false,
+          running: false,
+          vm_ok: false,
+          vl_ok: false,
+          perses_running: false,
+          spool_path: '/tmp/fleet/telemetry/hose-2026-12-12.jsonl',
+          spool_bytes: 2048,
+          spool_files: 1,
+        })
+      ),
+      http.get('/v1/telemetry/machines', () => {
+        machineCalls += 1;
+
+        return HttpResponse.json(makeMachineDashboard());
+      })
+    );
+
+    const installPayloadPromise = mockPostJson('/v1/plugins/install', {
+      ok: true,
+      plugin: { manifest: { name: 'observability' } },
+    });
+
+    render(MachineProfilingTab);
+
+    await screen.findByText('Observability Plugin Required');
+    expect(screen.getByText(/hose-2026-12-12\.jsonl/)).toBeTruthy();
+    expect(machineCalls).toBe(0);
+    expect(screen.queryByRole('button', { name: 'Sample Now' })).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Install Observability Plugin' }));
+    const installBody = await installPayloadPromise;
+    expect(installBody.target).toBe('observability');
   });
 });

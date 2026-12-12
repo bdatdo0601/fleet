@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
@@ -64,6 +65,24 @@ func (s *Store) RecordInferenceCall(rec telemetry.InferenceCall) error {
 			inferenceMaxRows,
 		)
 	}
+	observability.DefaultHose(observability.StateDirFromDBPath(s.Path)).RecordInferenceCall(telemetry.InferenceCall{
+		CreatedAt:        createdAt,
+		Lane:             lane,
+		Module:           module,
+		Stream:           stream,
+		CallKind:         callKind,
+		Provider:         provider,
+		Model:            model,
+		Status:           status,
+		ErrorText:        errText,
+		DurationMS:       max(rec.DurationMS, 0),
+		TTFTMS:           max(rec.TTFTMS, 0),
+		PromptTokens:     max(rec.PromptTokens, 0),
+		CachedTokens:     max(rec.CachedTokens, 0),
+		CompletionTokens: max(rec.CompletionTokens, 0),
+		ReasoningTokens:  max(rec.ReasoningTokens, 0),
+		CostUSD:          max(rec.CostUSD, 0.0),
+	})
 	return nil
 }
 
