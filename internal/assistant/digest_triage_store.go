@@ -37,12 +37,17 @@ func (s *Store) tryCoalesceDigestItem(item DigestItem, itemTrusted bool, nowISO 
 	existing.SessionID = cmp.Or(item.SessionID, existing.SessionID)
 	existing.Repo = cmp.Or(item.Repo, existing.Repo)
 	existing.Severity = higherSeverity(existing.Severity, item.Severity)
-	existing.DispositionReason = cmp.Or(item.DispositionReason, existing.DispositionReason)
+	isSelfFollowUp := item.DispositionReason == "self_followup"
+	if !isSelfFollowUp {
+		existing.DispositionReason = cmp.Or(item.DispositionReason, existing.DispositionReason)
+	} else if existing.ReviewedEventCount > 0 {
+		existing.ReviewedEventCount += item.EventCount
+	}
 	mergedTrusted := existing.IsTrusted() && itemTrusted
 	existing.Trusted = &mergedTrusted
 	existing.Bindings = mergeDigestBindings(existing.Bindings, item.Bindings)
 	existing.UntrustedEvents = NormalizeUntrustedEventRefs(append(existing.UntrustedEvents, item.UntrustedEvents...))
-	if existing.Status == DigestStatusUnread {
+	if existing.Status == DigestStatusUnread && !isSelfFollowUp {
 		existing.HoldUntil = ""
 	}
 	existing.UpdatedAt = nowISO
@@ -54,8 +59,8 @@ func (s *Store) tryCoalesceDigestItem(item DigestItem, itemTrusted bool, nowISO 
 	}
 	untrustedEvJSON := marshalUntrustedEventsJSON(existing.UntrustedEvents)
 	if _, uErr := s.db.Exec(
-		`UPDATE assistant_digest_items SET suggested_channel = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?, event_count = ?, session_id = ?, repo = ?, severity = ?, disposition_reason = ?, trusted = ?, hold_until = ?, bindings_json = ?, untrusted_events_json = ?, updated_at = ? WHERE id = ?`,
-		existing.SuggestedChannel, existing.Title, existing.Summary, string(bulletsB), string(idsB), existing.EventCount, existing.SessionID, existing.Repo, existing.Severity, existing.DispositionReason, boolToSQLInt(mergedTrusted), existing.HoldUntil, string(bindingsB), untrustedEvJSON, existing.UpdatedAt, existing.ID,
+		`UPDATE assistant_digest_items SET suggested_channel = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?, event_count = ?, reviewed_event_count = ?, session_id = ?, repo = ?, severity = ?, disposition_reason = ?, trusted = ?, hold_until = ?, bindings_json = ?, untrusted_events_json = ?, updated_at = ? WHERE id = ?`,
+		existing.SuggestedChannel, existing.Title, existing.Summary, string(bulletsB), string(idsB), existing.EventCount, existing.ReviewedEventCount, existing.SessionID, existing.Repo, existing.Severity, existing.DispositionReason, boolToSQLInt(mergedTrusted), existing.HoldUntil, string(bindingsB), untrustedEvJSON, existing.UpdatedAt, existing.ID,
 	); uErr != nil {
 		return DigestItem{}, false, uErr
 	}

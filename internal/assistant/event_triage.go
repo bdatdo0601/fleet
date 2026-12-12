@@ -267,13 +267,14 @@ func (e *Engine) decideTriageBatch(
 	}
 	payloadJSON, _ := json.Marshal(payload)
 
-	sysPrompt := `You are Fleet's Chief of Staff Triage engine. Review all digest cards together against open_topics, triage_notes, and learned_prefs.
+	sysPrompt := `You are Fleet's Chief of Staff Triage engine. Review all digest cards together against mode, open_topics, triage_notes, and learned_prefs.
+Always follow triage_notes and learned_prefs first as overriding rules.
 For EACH card ID, choose one action:
-- "direct_notify": self-explanatory update or personal/work message that needs NO tool investigation (e.g. text message, PR merged, routine completion). Post concisely to user.
+- "direct_notify": self-explanatory update that requires user action, reply, or immediate awareness without tool investigation (e.g. direct actionable request, important PR merged/blocked). Do NOT use for casual personal-chat banter, small talk, routine status chatter, or already-answered messages.
 - "investigate": needs read-only tool inspection (CI failure, bug report, ambiguous Slack/agent blocker) before reporting.
-- "hold": not urgent yet or waiting for more context/reply; keep in unread digest (optionally set hold_minutes).
-- "handled": already answered/resolved (e.g. "[You replied]" present or open topic already closed/handled).
-- "noise": low-signal clutter to archive.
+- "hold": non-urgent update or waiting for more context/reply; keep in unread digest until the scheduled briefing or hold_minutes expires. When mode="sweep", prefer "hold" over "direct_notify" unless genuinely time-sensitive or actionable now.
+- "handled": already answered/resolved (e.g. "[You replied]" present, self-resolved back-and-forth, or open topic already closed/handled).
+- "noise": low-signal clutter, casual banter, or routine acknowledgements to archive silently.
 
 Prefer matching an existing open topic (matched_topic_id) when relevant. For multiple related "investigate" cards, assign the same short "group_key" so they share one topic.
 Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigate|hold|handled|noise","channel":"general|work","matched_topic_id":"","group_key":"","title":"<=90 chars","summary":"1-2 crisp sentences","triage_note":"<=120 chars reason","hold_minutes":0}]}.`

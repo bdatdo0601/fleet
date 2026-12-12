@@ -28,6 +28,7 @@ type triageExecutionBatches struct {
 	investigateOrder         []string
 	notifiedSummaryByChannel map[string][]string
 	discordMirroredByChannel map[string]bool
+	loudByChannel            map[string]bool
 }
 
 func (e *Engine) executeTriageDecisions(
@@ -51,13 +52,14 @@ func (e *Engine) executeTriageDecisions(
 		investigateBatches:       make(map[string][]resolvedTriageCard),
 		notifiedSummaryByChannel: make(map[string][]string),
 		discordMirroredByChannel: make(map[string]bool),
+		loudByChannel:            make(map[string]bool),
 	}
 	for _, it := range due {
 		e.applyTriageDecisionCard(ctx, &b, it, decisions[it.ID], st)
 	}
 	e.flushTriageDirectBatches(ctx, &b, st)
 	e.flushTriageInvestigateBatches(ctx, &b, st)
-	e.emitRolledUpTriageNotifications(ctx, cfg, b.notifiedSummaryByChannel, b.discordMirroredByChannel)
+	e.emitRolledUpTriageNotifications(ctx, cfg, b.notifiedSummaryByChannel, b.discordMirroredByChannel, b.loudByChannel)
 }
 
 func (e *Engine) applyTriageDecisionCard(ctx context.Context, b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, st *TriageStatus) {
@@ -142,6 +144,12 @@ func (e *Engine) stageDirectTriageCard(ctx context.Context, b *triageExecutionBa
 	if matchedTopicID != "" && e.appendDirectTriageToTopic(ctx, it, dec, matchedTopicID, b.nowISO) {
 		st.DirectNotifiedCount++
 		b.notifiedSummaryByChannel[chID] = append(b.notifiedSummaryByChannel[chID], dec.Title)
+		sev := strings.ToLower(strings.TrimSpace(it.Severity))
+		hasUrgent := sev == "error" || sev == "critical"
+		alertDec := e.resolveTriageBriefingDelivery(e.Config(), chID, b.mode, hasUrgent, b.now)
+		if alertDec.Action != NotifyActionDrop && !alertDec.Silent {
+			b.loudByChannel[chID] = true
+		}
 		return
 	}
 	pk := chID + "|" + triageTrustKey(it)
@@ -179,7 +187,7 @@ func triageTrustKey(it DigestItem) string {
 func (e *Engine) flushTriageDirectBatches(ctx context.Context, b *triageExecutionBatches, st *TriageStatus) {
 	for _, pk := range b.directBatchOrder {
 		group := b.directBatches[pk]
-		postedCount, mirroredDiscord := e.emitDirectTriageBriefing(ctx, group, b.mode, b.nowISO)
+		postedCount, mirroredDiscord, loud := e.emitDirectTriageBriefing(ctx, group, b.mode, b.now, b.nowISO)
 		if postedCount <= 0 {
 			continue
 		}
@@ -187,6 +195,9 @@ func (e *Engine) flushTriageDirectBatches(ctx context.Context, b *triageExecutio
 		chID := group[0].Channel
 		if mirroredDiscord {
 			b.discordMirroredByChannel[chID] = true
+		}
+		if loud {
+			b.loudByChannel[chID] = true
 		}
 		for _, g := range group {
 			b.notifiedSummaryByChannel[chID] = append(b.notifiedSummaryByChannel[chID], g.Decision.Title)
@@ -277,12 +288,23 @@ func (e *Engine) appendDirectTriageToTopic(_ context.Context, it DigestItem, dec
 	return true
 }
 
-func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedTriageCard, mode, nowISO string) (int, bool) {
+func triageGroupHasUrgentCard(group []resolvedTriageCard) bool {
+	for _, g := range group {
+		sev := strings.ToLower(strings.TrimSpace(g.Item.Severity))
+		if sev == "error" || sev == "critical" {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedTriageCard, mode string, now time.Time, nowISO string) (int, bool, bool) {
 	if len(group) == 0 {
-		return 0, false
+		return 0, false, false
 	}
 	chID := normalizeDigestChannel(group[0].Channel)
 	trusted := group[0].Item.IsTrusted()
+	hasUrgent := triageGroupHasUrgentCard(group)
 
 	lines := make([]string, 0, len(group))
 	widgetItems := make([]map[string]any, 0, len(group))
@@ -329,7 +351,7 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 		SkipOutbox: true,
 	})
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	for _, g := range group {
 		_, _ = e.store.UpdateDigestItemTriage(g.Item.ID, TriageDigestUpdate{
@@ -348,8 +370,8 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 		e.publishEvent(StreamEvent{Type: "digest_updated", ChannelID: chID, Data: map[string]any{"action": "escalated", "id": g.Item.ID}})
 	}
 	e.publishEvent(StreamEvent{Type: "attention_updated", ChannelID: chID, Data: map[string]any{"kind": "triage_briefing", "count": len(group)}})
-	mirrored := e.mirrorTriageBriefingToDiscord(ctx, posted)
-	return len(group), mirrored
+	mirrored, loud := e.mirrorTriageBriefingToDiscord(ctx, posted, mode, hasUrgent, now)
+	return len(group), mirrored, loud
 }
 
 func (e *Engine) enqueueInvestigateTriageGroup(_ context.Context, group []resolvedTriageCard, now time.Time, nowISO string) int {
@@ -490,7 +512,7 @@ func (e *Engine) recordInvestigatedGroupItems(chID, topicID string, inboxID int6
 	}
 }
 
-func (e *Engine) emitRolledUpTriageNotifications(ctx context.Context, cfg Config, byChannel map[string][]string, discordMirrored map[string]bool) {
+func (e *Engine) emitRolledUpTriageNotifications(ctx context.Context, cfg Config, byChannel map[string][]string, discordMirrored, loudByChannel map[string]bool) {
 	if len(byChannel) == 0 {
 		return
 	}
@@ -501,17 +523,22 @@ func (e *Engine) emitRolledUpTriageNotifications(ctx context.Context, cfg Config
 	slices.Sort(channels)
 	for _, chID := range channels {
 		titles := byChannel[chID]
-		if len(titles) == 0 || (discordMirrored[chID] && !cfg.Notifications.Enabled) {
+		loud := loudByChannel[chID]
+		if len(titles) == 0 || (discordMirrored[chID] && (!cfg.Notifications.Enabled || !loud)) {
 			continue
 		}
 		summaryTitle := fmt.Sprintf("Triage Briefing in #%s (%d item%s)", chID, len(titles), pluralS(len(titles)))
 		body := "- " + strings.Join(titles[:min(len(titles), 5)], "\n- ")
+		prio := "normal"
+		if !loud {
+			prio = "low"
+		}
 		item, oErr := e.store.AddOutboxWithOptions(OutboxInput{
 			ChannelID:  chID,
-			Priority:   "normal",
+			Priority:   prio,
 			Title:      summaryTitle,
 			Body:       body,
-			Actionable: true,
+			Actionable: loud,
 		})
 		if oErr != nil {
 			continue

@@ -690,8 +690,13 @@ func inferDigestCategoryAndMeta(evs []events.Event) (category, repo, sessionID, 
 
 func conversationDigestSubject(conv conversationPayload, ev events.Event) string {
 	threadOrContact := cmp.Or(conv.RootID, conv.ThreadID, conv.ChannelID, ev.Subject, ev.Actor)
+	prov := strings.ToLower(strings.TrimSpace(conv.Provider))
+	if prov == "signal" || prov == "imessage" ||
+		(conv.ThreadID == "" && (conv.IsDM || conv.ChannelType == "im" || conv.ChannelType == "mpim")) {
+		threadOrContact = cmp.Or(conv.ChannelID, ev.Subject, ev.Actor)
+	}
 	raw := fmt.Sprintf("conv:%s:%s:%s:%s",
-		cmp.Or(strings.ToLower(strings.TrimSpace(conv.Provider)), "external"),
+		cmp.Or(prov, "external"),
 		cmp.Or(strings.ToLower(strings.TrimSpace(conv.Account)), "default"),
 		strings.ToLower(strings.TrimSpace(conv.ChannelID)),
 		strings.ToLower(strings.TrimSpace(threadOrContact)),
@@ -807,7 +812,9 @@ func (e *Engine) recordUnreadDigest(
 	if err != nil {
 		return err
 	}
-	e.recordUnreadSalience(evs)
+	if !strings.HasPrefix(strings.TrimSpace(reason), "ingress_rule:") {
+		e.recordUnreadSalience(evs)
+	}
 	e.appendSystemChannelNotice("events", "event:digest",
 		fmt.Sprintf("[DIGEST] `%s` (%d event(s)) -> #%s: %s", saved.Category, saved.EventCount, saved.SuggestedChannel, saved.Title))
 	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "upserted", "item": saved}})
@@ -954,18 +961,23 @@ func (e *Engine) handlePendingDigestConversationUpdate(ev events.Event, conv con
 	}
 	excerpt := strings.TrimSpace(cmp.Or(ev.Summary, ev.Title, strVal(ev.Payload["text"])))
 	bullet := strings.TrimSpace(prefix + " " + truncateText(strings.Join(strings.Fields(excerpt), " "), 160))
+	reason := ""
+	if conv.IsSelf || conv.Signal == "self" || conv.Signal == "reaction" {
+		reason = "self_followup"
+	}
 	upItem := DigestItem{
-		Category:         matched.Category,
-		SuggestedChannel: matched.SuggestedChannel,
-		Subject:          matched.Subject,
-		Title:            matched.Title,
-		Bullets:          []string{bullet},
-		EventIDs:         batchEventIDs([]events.Event{ev}),
-		EventCount:       1,
-		Severity:         "info",
-		Status:           DigestStatusUnread,
-		Trusted:          matched.Trusted,
-		Bindings:         extractConversationBindingsFromEvents([]events.Event{ev}),
+		Category:          matched.Category,
+		SuggestedChannel:  matched.SuggestedChannel,
+		Subject:           matched.Subject,
+		Title:             matched.Title,
+		Bullets:           []string{bullet},
+		EventIDs:          batchEventIDs([]events.Event{ev}),
+		EventCount:        1,
+		Severity:          "info",
+		Status:            DigestStatusUnread,
+		DispositionReason: reason,
+		Trusted:           matched.Trusted,
+		Bindings:          extractConversationBindingsFromEvents([]events.Event{ev}),
 	}
 	if saved, err := e.store.UpsertDigestItem(upItem); err == nil {
 		e.markEventsHandled(ev.ID)
