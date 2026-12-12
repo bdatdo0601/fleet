@@ -145,6 +145,31 @@ function buildLocalAIAndTranscribeFormFields(cfg: AssistantConfig) {
   };
 }
 
+function buildTriageFormFields(evCfg: NonNullable<AssistantConfig['events']>) {
+  const evProactiveCfg = evCfg.proactive || {};
+  const evTriageCfg = evCfg.triage || {};
+
+  const evIngressRules = Array.isArray(evCfg.ingress_rules)
+    ? evCfg.ingress_rules.map((r) => ({ ...r }))
+    : [];
+
+  const digestTimes = Array.isArray(evProactiveCfg.digest_times)
+    ? evProactiveCfg.digest_times.join(', ')
+    : '';
+
+  return {
+    evIngressRules,
+    evTriageEnabled: evTriageCfg.enabled !== false,
+    evTriageIntervalMinutes: String(evTriageCfg.interval_minutes ?? 15),
+    evTriageMaxEscalationsPerHour: String(evTriageCfg.max_escalations_per_hour ?? 12),
+    evTriageMinSalience: String(evTriageCfg.min_salience_early_trigger ?? 8),
+    evTriageRespectQuietHours: evTriageCfg.respect_quiet_hours !== false,
+    evTriageModel: evTriageCfg.model || '',
+    evTriageNotes: evProactiveCfg.triage_notes || '',
+    evDigestTimes: digestTimes,
+  };
+}
+
 function buildEventsFormFields(cfg: AssistantConfig) {
   const evCfg = cfg.events || {};
   const evProactiveCfg = evCfg.proactive || {};
@@ -174,6 +199,7 @@ function buildEventsFormFields(cfg: AssistantConfig) {
     evTimezone: evCfg.timezone || 'Local',
     evDwellMinutes: String(evCfg.waiting_dwell_minutes ?? 2),
     evCooldownMinutes: String(evCfg.escalation_cooldown_minutes ?? 30),
+    ...buildTriageFormFields(evCfg),
   };
 }
 

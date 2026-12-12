@@ -159,32 +159,6 @@ func (e *Engine) attachEventBindings(topicID string, ev events.Event, payload ma
 	}
 }
 
-func (e *Engine) cancelPendingBatchSubjectLocked(subject, onlyTypePrefix string) (handledIDs []int64, maxRemovedID int64, ok bool) {
-	cleanSubj := strings.TrimSpace(subject)
-	if cleanSubj == "" || len(e.pendingBatch) == 0 {
-		return nil, 0, false
-	}
-	kept := make([]pendingBatchItem, 0, len(e.pendingBatch))
-	for _, item := range e.pendingBatch {
-		bev := item.Event
-		matchSubj := strings.EqualFold(strings.TrimSpace(bev.Subject), cleanSubj)
-		matchType := onlyTypePrefix == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(bev.Type)), onlyTypePrefix)
-		if matchSubj && matchType {
-			if bev.ID > 0 {
-				handledIDs = append(handledIDs, bev.ID)
-				maxRemovedID = max(maxRemovedID, bev.ID)
-			}
-			continue
-		}
-		kept = append(kept, item)
-	}
-	if len(kept) == len(e.pendingBatch) {
-		return nil, 0, false
-	}
-	e.syncPendingBatchStatsLocked(kept)
-	return handledIDs, maxRemovedID, true
-}
-
 func (e *Engine) resolveOpsTopic(ctx context.Context, top Topic, closeDone bool, note string) bool {
 	if closeDone {
 		done := TopicStatusDone
@@ -247,10 +221,10 @@ func (e *Engine) applyAgentTransitionStateForOps(sid, source, newState string) b
 	switch newState {
 	case "working":
 		e.markSessionTurnActive(sid)
-		e.cancelPendingBatchAgent(sid)
+		e.resolveUnreadDigestBySession(sid, "Agent session resumed working", time.Now())
 		return true
 	case "waiting_process":
-		e.cancelPendingBatchAgent(sid)
+		e.resolveUnreadDigestBySession(sid, "Agent session waiting on background process", time.Now())
 		return false
 	case "idle":
 		return true
@@ -336,14 +310,12 @@ func (e *Engine) finishOpsRecoveryBatch(ev events.Event, handledIDs []int64, max
 	e.markEventsHandled(handledIDs...)
 }
 
-func (e *Engine) handleBindingRecoveryEvent(ctx context.Context, ev events.Event, provider, batchPrefix string, filter func(Topic) bool, note string) bool {
+func (e *Engine) handleBindingRecoveryEvent(ctx context.Context, ev events.Event, provider, _ string, filter func(Topic) bool, note string) bool {
 	subj := strings.TrimSpace(ev.Subject)
 	if subj == "" {
 		return false
 	}
-	e.routerMu.Lock()
-	handledIDs, maxRemovedID, cancelled := e.cancelPendingBatchSubjectLocked(subj, batchPrefix)
-	e.routerMu.Unlock()
+	cancelled := e.resolveUnreadDigestBySubject(subj, note, time.Now()) > 0
 
 	resolved := false
 	var firstResolvedTop *Topic
@@ -371,7 +343,7 @@ func (e *Engine) handleBindingRecoveryEvent(ctx context.Context, ev events.Event
 	} else {
 		_ = e.recordNoiseDigest("general", "ops_recovery_cancelled", []events.Event{ev}, time.Now())
 	}
-	e.finishOpsRecoveryBatch(ev, handledIDs, maxRemovedID)
+	e.finishOpsRecoveryBatch(ev, nil, 0)
 	return true
 }
 

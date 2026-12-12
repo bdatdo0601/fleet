@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
-	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
@@ -35,7 +34,7 @@ type eventRouterTaskKind uint8
 const (
 	eventRouterTaskEvent eventRouterTaskKind = iota
 	eventRouterTaskIdleTick
-	eventRouterTaskBatchTick
+	eventRouterTaskTriageTick
 )
 
 type eventRouterTask struct {
@@ -55,8 +54,8 @@ func (e *Engine) runEventRouter(ctx context.Context) {
 	}
 	defer e.deps.UnsubscribeEvents(ch)
 
-	batchTicker := time.NewTicker(15 * time.Second)
-	defer batchTicker.Stop()
+	triageTicker := time.NewTicker(30 * time.Second)
+	defer triageTicker.Stop()
 	idleTicker := time.NewTicker(5 * time.Second)
 	defer idleTicker.Stop()
 
@@ -82,9 +81,9 @@ func (e *Engine) runEventRouter(ctx context.Context) {
 			case workCh <- eventRouterTask{kind: eventRouterTaskIdleTick, now: now}:
 			default:
 			}
-		case now := <-batchTicker.C:
+		case now := <-triageTicker.C:
 			select {
-			case workCh <- eventRouterTask{kind: eventRouterTaskBatchTick, now: now}:
+			case workCh <- eventRouterTask{kind: eventRouterTaskTriageTick, now: now}:
 			default:
 			}
 		case ev, ok := <-ch:
@@ -115,8 +114,8 @@ func (e *Engine) runEventRouterWorker(ctx context.Context, workCh <-chan eventRo
 			case eventRouterTaskIdleTick:
 				e.FlushPendingRuleDebounces(ctx, task.now)
 				e.FlushPendingIdleChecks(ctx, task.now)
-			case eventRouterTaskBatchTick:
-				e.FlushProactiveBatchIfReady(ctx, task.now, false)
+			case eventRouterTaskTriageTick:
+				e.maybeRunTriageSweep(ctx, task.now)
 			}
 		}
 	}
@@ -182,19 +181,11 @@ func (e *Engine) shouldSuppressBusEvent(ctx context.Context, cfg Config, ev even
 }
 
 func (e *Engine) resolveAndExecuteBusEvent(ctx context.Context, cfg Config, ev events.Event, action, targetChannel string, now time.Time) {
-	matchedTopicID := ""
-	if action == routeTriage {
-		action, targetChannel, matchedTopicID = e.triageEventWithSystem1(ctx, ev, targetChannel)
-		if action == routeWakeOps {
-			pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
-			if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
-				_ = e.recordUnreadDigest(ctx, targetChannel, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "wake_budget_deferred", []events.Event{ev}, ev.Severity)
-				e.appendSystemChannelNotice("events", "event:stream", "Deferred triaged event to Event Digest — hourly proactive wake budget reached.")
-				e.markEventsHandled(ev.ID)
-				return
-			}
-		}
-	} else if action == routeWakeOps && ev.Type == "conversation.reconcile_ambiguous" {
+	if action == routeBatch || action == routeTriage {
+		e.stageEventToDigestForTriage(ctx, cfg.Events, ev, targetChannel, action, now)
+		return
+	}
+	if action == routeWakeOps && ev.Type == "conversation.reconcile_ambiguous" {
 		pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
 		if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
 			_ = e.recordUnreadDigest(ctx, targetChannel, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "wake_budget_deferred", []events.Event{ev}, ev.Severity)
@@ -203,7 +194,7 @@ func (e *Engine) resolveAndExecuteBusEvent(ctx context.Context, cfg Config, ev e
 			return
 		}
 	}
-	e.executeRoutedEventWithTopic(ctx, cfg, ev, action, targetChannel, matchedTopicID)
+	e.executeRoutedEventWithTopic(ctx, cfg, ev, action, targetChannel, "")
 }
 
 // HandleBusEvent logs an authoritative bus event to #events (zero-token) and runs the Event Filter Stream.
@@ -244,6 +235,10 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 	if e.handleIncomingConversationEvent(ctx, ev, now) || e.handleIncomingOpsResolutionEvent(ctx, ev, now) {
 		return
 	}
+	if rule, matched := evaluateIngressRules(cfg.Events, ev); matched {
+		e.executeIngressRuleMatch(ctx, cfg, ev, rule, now)
+		return
+	}
 
 	action, targetChannel := decideStage0Route(cfg.Events, ev)
 	if action == routeBatch && ev.Type == "agent.transition" {
@@ -259,7 +254,7 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 		}
 	}
 	if e.shouldDebounceImmediate(cfg.Events, action, ev, now) {
-		e.enqueueProactiveBatch(ev, now)
+		e.stageEventToDigestForTriage(ctx, cfg.Events, ev, targetChannel, "immediate_debounced", now)
 		return
 	}
 	e.resolveAndExecuteBusEvent(ctx, cfg, ev, action, targetChannel, now)
@@ -500,95 +495,6 @@ func routeBySeverity(severity string, triageWarn bool, targetChannel string) (st
 	return routeEventsOnly, "events"
 }
 
-func (e *Engine) triageEventWithSystem1(ctx context.Context, ev events.Event, targetChannel string) (string, string, string) {
-	rtCfg, err := e.resolveRuntimeConfig(ctx)
-	if err != nil || (strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled) {
-		return routeOpsNotify, "events", ""
-	}
-	pCfg := normalizeEventProactiveConfig(e.Config().Events.Proactive)
-	state := map[string]any{
-		"type":     ev.Type,
-		"severity": ev.Severity,
-		"source":   ev.Source,
-		"actor":    ev.Actor,
-		"subject":  ev.Subject,
-		"title":    ev.Title,
-		"summary":  truncateText(ev.Summary, 400),
-		"payload":  ev.Payload,
-	}
-	if pCfg.TriageNotes != "" {
-		state["triage_notes"] = pCfg.TriageNotes
-	}
-	if prefs := e.loadLearnedStreamPrefs(); prefs != "" {
-		state["learned_prefs"] = prefs
-	}
-	boundTop, candMap, criteria := e.prepareTriageTopicState(e.Config().Events, []events.Event{ev}, state)
-	var matchedTopicID, matchedTopicChannel string
-	if boundTop != nil {
-		matchedTopicID = boundTop.ID
-		matchedTopicChannel = boundTop.ChannelID
-	}
-	questions := []DecisionQuestion{{
-		ID:   "action",
-		Type: "choice",
-		Instructions: "Decide how the always-on Fleet assistant should handle this event (honoring triage_notes and learned_prefs if present): " +
-			"archive (keep only in #events), " +
-			"attach_context (append a silent note to matched_topic with 0 LLM tokens), " +
-			"resolve (resolve/clear attention on matched_topic with 0 LLM tokens), " +
-			"ops_turn (wake matched_topic or target channel to investigate or inspect), " +
-			"or escalate_general (alert the user immediately in #general and Discord).",
-		Criteria: map[string]string{
-			"archive":          "Routine or low-value noise that requires no action beyond the event log",
-			"attach_context":   "Relevant update for an open topic that only needs silent context attached",
-			"resolve":          "Event resolves or completes the work an open topic was waiting on",
-			"ops_turn":         "Actionable engineering/agent/job failure or warning that the assistant should investigate",
-			"escalate_general": "Urgent human attention needed now (blocked critical work, security, infra outage, or repeat failures)",
-		},
-	}}
-	if boundTop == nil && len(criteria) > 1 {
-		questions = append(questions, buildMatchedTopicQuestion(criteria))
-	}
-	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
-		Lane:   "background",
-		Module: "events",
-		Stream: "events.route_triage",
-	})
-	ans, err := e.llm.DecideState(tCtx, rtCfg, state, questions)
-	if err != nil {
-		return routeOpsNotify, "events", ""
-	}
-	if boundTop == nil && len(candMap) > 0 {
-		if mt, ok := ans["matched_topic"]; ok {
-			if top, _, matched := selectMatchedOpenTopic(mt, candMap); matched {
-				matchedTopicID = top.ID
-				matchedTopicChannel = top.ChannelID
-			}
-		}
-	}
-	switch ans["action"].Value {
-	case "archive":
-		return routeEventsOnly, "events", ""
-	case "attach_context":
-		if matchedTopicID != "" {
-			return routeAttachContext, matchedTopicChannel, matchedTopicID
-		}
-		return routeOpsNotify, "events", ""
-	case "resolve":
-		if matchedTopicID != "" {
-			return routeResolveTopic, matchedTopicChannel, matchedTopicID
-		}
-		return routeOpsNotify, "events", ""
-	case "ops_turn":
-		return routeWakeOps, cmp.Or(matchedTopicChannel, strings.TrimSpace(ev.ChannelHint), targetChannel, "general"), matchedTopicID
-	case "escalate_general":
-		return routeEscalateGeneral, "general", ""
-	default:
-		return routeOpsNotify, "events", ""
-	}
-}
-
 func isCriticalSystemEvent(ev events.Event) bool {
 	return ev.Severity == "critical" || staticStage0Routes[ev.Type] == routeEscalateGeneral
 }
@@ -631,7 +537,7 @@ func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev
 		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "resolve_no_topic", []events.Event{ev}, time.Now())
 		e.markEventsHandled(ev.ID)
 	case routeBatch:
-		e.enqueueProactiveBatch(ev, time.Now())
+		e.stageEventToDigestForTriage(ctx, cfg.Events, ev, targetChannel, "route_batch", time.Now())
 	case routeWakeOps:
 		e.enqueueEventTurnWithTopic(ev, targetChannel, matchedTopicID)
 	case routeEscalateGeneral:
@@ -877,7 +783,7 @@ func (e *Engine) recordEnqueuedEventTurnState(ev events.Event, chID, topicID str
 		e.routerMu.Unlock()
 	}
 	if sid != "" && (ev.Type == "agent.handoff" || (ev.Type == "agent.watch" && (watchState == "idle" || watchState == "closed"))) {
-		e.cancelPendingBatchAgent(sid)
+		e.resolveUnreadDigestBySession(sid, "Agent handed off or settled", time.Now())
 		e.recordSessionHandoff(sid, time.Now())
 		if ev.Type == "agent.watch" && watchState == "idle" {
 			e.recordIdleNotified(ev, time.Now())
@@ -1282,69 +1188,6 @@ func (e *Engine) escalationSuppressionReason(cfg EventsConfig, ev events.Event, 
 		return fmt.Sprintf("cooldown (%s remaining)", (cooldown - now.UTC().Sub(last)).Round(time.Second))
 	}
 	return ""
-}
-
-// EscalateToGeneral posts a high-signal alert in #general, records outbox delivery, and dispatches external notifications.
-func (e *Engine) EscalateToGeneral(ctx context.Context, title, body, priority, cooldownKey string) (map[string]any, error) {
-	if e == nil || e.store == nil {
-		return nil, newErr("assistant store unavailable", 503)
-	}
-	cfg := e.Config()
-	cleanPriority := strings.ToLower(cmp.Or(strings.TrimSpace(priority), "normal"))
-	if cleanPriority != "low" && cleanPriority != "urgent" {
-		cleanPriority = "normal"
-	}
-	cleanKey := strings.TrimSpace(cooldownKey)
-	if cleanKey != "" && cleanPriority != "urgent" {
-		cooldown := time.Duration(cfg.Events.EscalationCooldownMinutes) * time.Minute
-		e.routerMu.Lock()
-		last := e.lastEscalate[cleanKey]
-		if !last.IsZero() && time.Now().UTC().Sub(last) < cooldown {
-			e.routerMu.Unlock()
-			return map[string]any{"escalated": false, "suppressed": "cooldown", "cooldown_key": cleanKey}, nil
-		}
-		e.lastEscalate[cleanKey] = time.Now().UTC()
-		e.routerMu.Unlock()
-	} else if cleanKey != "" {
-		e.routerMu.Lock()
-		e.lastEscalate[cleanKey] = time.Now().UTC()
-		e.routerMu.Unlock()
-	}
-
-	title = cmp.Or(strings.TrimSpace(title), "Fleet Alert")
-	body = strings.TrimSpace(body)
-	content := fmt.Sprintf("**%s**\n%s", title, body)
-	ch, err := e.store.GetChannel("general")
-	if err == nil && ch != nil {
-		msg, aErr := e.store.AppendMessage(Message{
-			ChannelID:    "general",
-			ContextEpoch: ch.ContextEpoch,
-			Role:         "assistant",
-			Content:      content,
-			Source:       "escalation",
-		})
-		if aErr == nil {
-			e.publishEvent(StreamEvent{Type: "message.created", ChannelID: "general", Data: msg})
-		}
-	}
-	item, oErr := e.store.AddOutboxWithOptions(OutboxInput{
-		ChannelID:     "general",
-		Priority:      cleanPriority,
-		Title:         title,
-		Body:          body,
-		Actionable:    true,
-		TimeSensitive: cleanPriority == "urgent",
-	})
-	if oErr != nil {
-		return nil, oErr
-	}
-	e.publishEvent(StreamEvent{Type: "outbox", ChannelID: "general", Data: item})
-	if (cfg.Discord.Enabled || cfg.Notifications.Enabled) && priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority) {
-		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
-			e.dispatchOutboxNotification(nCtx, item)
-		})
-	}
-	return map[string]any{"escalated": true, "outbox_id": item.ID, "channel_id": "general", "priority": cleanPriority}, nil
 }
 
 type sweepAgentSnapshot struct {

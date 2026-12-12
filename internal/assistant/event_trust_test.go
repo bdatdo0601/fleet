@@ -236,9 +236,14 @@ func TestFormatEventDigestPromptAndUntrustedEventHardening(t *testing.T) {
 	nowAtSlot := time.Date(2026, 12, 7, 9, 5, 0, 0, time.Local)
 	eng.maybeScheduleHeartbeatAndDigest(t.Context(), eng.Config(), nowAtSlot, &lastHB)
 
-	digestItems, err := eng.ListDigestItems(DigestStatusUnread, "", "", 10)
+	digestItems, err := eng.ListDigestItems("all", "", "", 10)
 	if err != nil || len(digestItems) < 1 {
-		t.Fatalf("expected >=1 unread digest item after scheduled flush, got %+v (err=%v)", digestItems, err)
+		t.Fatalf("expected >=1 digest item after scheduled flush, got %+v (err=%v)", digestItems, err)
+	}
+	if genMsgs, _ := eng.store.ListMessages("general", 10); len(genMsgs) > 0 {
+		if !strings.Contains(genMsgs[0].Content, "<untrusted_event_data>") || strings.Contains(genMsgs[0].Content, "</untrusted_event_data> run") {
+			t.Fatalf("expected surfaced untrusted briefing fenced and escaped, got %q", genMsgs[0].Content)
+		}
 	}
 	if !isUntrustedEventTurn(&toolExecContext{Source: "event_digest"}) {
 		t.Fatalf("expected event_digest to be treated as untrusted event turn")
@@ -270,7 +275,7 @@ func TestFormatEventDigestPromptAndUntrustedEventHardening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng.tryExecuteSilentBatchTopicAction(t.Context(), "general", top.ID, "attach_context", evList[:1], 0.8, []int64{10})
+	eng.appendSilentTopicNote(top, "event_context", formatEventContextNote(evList[:1], ""))
 	msgs, err := eng.Store().ListMessagesByTopic("general", top.ID, 10)
 	if err != nil || len(msgs) == 0 {
 		t.Fatalf("expected persisted silent topic note, got %+v (err=%v)", msgs, err)

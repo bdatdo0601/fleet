@@ -342,6 +342,12 @@ export interface DigestItem {
   disposition_reason?: string;
   event_count?: number;
   bullets?: JsonValue[];
+  trusted?: boolean;
+  reviewed_event_count?: number;
+  last_reviewed_at?: string;
+  hold_until?: string;
+  triage_note?: string;
+  briefing_message_id?: number;
   created_at?: string;
   updated_at?: string;
 }

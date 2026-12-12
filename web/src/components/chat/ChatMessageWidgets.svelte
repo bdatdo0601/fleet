@@ -31,6 +31,7 @@
   import ChatMarkdown from './ChatMarkdown.svelte';
   import ChatMCPOAuthCard from './ChatMCPOAuthCard.svelte';
   import ChatSandboxRunCard from './ChatSandboxRunCard.svelte';
+  import ChatTriageBriefingCard from './ChatTriageBriefingCard.svelte';
   import ChatWidgetFrame from './ChatWidgetFrame.svelte';
   import ChatWorkTimeline from './ChatWorkTimeline.svelte';
 
@@ -288,6 +289,13 @@
     <ChatMCPOAuthCard
       data={decodeMCPOAuthData(dataObj)}
       onSendPrompt={triggerWidgetAction}
+    />
+  {:else if kind === 'triage_briefing' && dataObj}
+    <ChatTriageBriefingCard
+      title={w.title}
+      data={dataObj}
+      messageId={message.id}
+      {onFocusTopic}
     />
   {:else}
     <div

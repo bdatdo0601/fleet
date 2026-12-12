@@ -1,45 +1,37 @@
-# Unified Event Filter Stream & Wakeup Queue Design
+# Event Filter Stream & Digest-First Triage Design
 
-## Overview
+Fleet uses a unified **Digest-first Triage** pipeline to filter noisy event streams, batch related updates, and escalate or brief the user without per-event LLM overhead.
 
-Fleet separates assistant wakeups into two clear ingress lanes that both converge on a single durable queue (`assistant_inbox`) consumed by `Engine.runWorker`:
+## Pipeline Stages
 
-1. **Interactive lane** (Web chat, Discord replies/buttons, HITL approvals, Event Digest escalations, Frontier retries, Attention Inspect Session, and multi-topic prompt splits) writes directly to `assistant_inbox` with zero debounce, no mute suppression, and no hourly wake budget.
-2. **Automated lane** (bus webhooks, SQS inbox, pull adapters, scheduled `schedule.*` events, settled-idle sweeps, and background Slack reconciliation) routes through `HandleBusEvent` — the **Event Filter Stream**.
+1. **Deterministic Ingress (`internal/assistant/event_router.go`)**
+   - Ordered `events.ingress_rules` evaluate first-match-wins against each event using the stream query parser (`parseStreamQuery` / `matchStreamQueryTerms`).
+   - Rule sinks:
+     - `noise`: dropped before touching the LLM or Digest.
+     - `digest`: written directly into `assistant_digest_items` (`recordUnreadDigest`) with trust propagation and subject coalescing.
+     - `immediate`: escalates immediately when no rule holds the event back.
+   - Events matching no rule fall back to static channel routes, `NotifyJobs`, mute rules, and urgent/salience fast-path checks before staging into `assistant_digest_items` (no per-event Haiku compaction or in-memory `pendingBatch`).
 
-```
-Interactive UI / Chat / Approvals ─────────────────────────────┐
-                                                               ▼
-Automated Signals ──► HandleBusEvent (Event Filter Stream) ──► assistant_inbox ──► runWorker ──► runAgentTurn
-  (Bus, SQS, Pull,     ├── Drop (#events log only, 0 tokens)
-   Timers, Sweeps,     ├── EscalateToGeneral (0-token critical alert)
-   Slack Reconcile)    ├── Silent Topic Update (attach_context / resolve)
-                       └── Event Digest (FYI / over wake budget)
-```
+2. **Staging Ledger (`assistant_digest_items`)**
+   - Conversation-like sources coalesce by normalized `(category, channel, subject)` and append chronological bullets rather than spawning duplicate rows.
+   - If any coalesced event is untrusted, the digest item downgrades to `trusted = false`.
+   - Each item tracks `reviewed_event_count`, `last_reviewed_at`, `hold_until`, `triage_note`, `briefing_message_id`, and `bindings_json`.
 
-## Four-State Digest Ledger & Exit Actions
+3. **Cadenced Triage Sweep (`internal/assistant/event_triage.go`)**
+   - A lightweight 30-second ticker triggers `RunTriageSweep` when due (configurable `events.triage.interval_minutes`, early salience trigger `min_salience_early_trigger`, or scheduled `events.proactive.digest_times` in `briefing` mode).
+   - Evaluates due items (`status = 'unread'`, expired/empty `hold_until`, or new `event_count > reviewed_event_count`) in one batched JSON LLM call guided by `STREAM_PREFS.md` and `events.proactive.triage_notes` (with offline deterministic fallback).
+   - Dispositions:
+     - `direct_notify`: 0-turn, 0-tool post (`Source = "triage"`) to `#general` or `#work` — either directly into a matched open topic or batched per `(channel_id, trusted)` as a topicless briefing with a `triage_briefing` widget (and interactive Discord buttons).
+     - `investigate`: grouped by `(channel_id, trusted, matched_topic_id || group_key || item.ID)`, creating or resuming a dedicated topic with accumulated `TopicBinding`s and enqueueing an `event_batch` inbox turn (`untrusted_event: !trusted`).
+     - `hold`: keeps the item buffered until `hold_until` or a new coalesced event arrives.
+     - `handled` / `noise`: closes the item silently.
+   - Enforces quiet hours and hourly escalation budget (`max_escalations_per_hour`).
 
-Every non-scheduled automated signal entering `HandleBusEvent` exits into one of four states in `assistant_digest_items`, guaranteeing full event accountability while ensuring **Unread Digest strictly means "nothing sent to `#general` or `#work`"**:
+4. **Lazy Per-Item Topic Seeding**
+   - Topicless briefing items remain isolated until acted on (`Open thread`, `Investigate`, `Done`, `Snooze 4h` in Web UI/Discord via `POST /v1/assistant/digest/{id}/action`, or freeform reply in Web Chat/Discord matching the virtual `triage:<digest_id>` candidate).
+   - Spawning a topic seeds **only that item's** summary, bullets, and `TopicBinding`s into the new topic and updates its row/pill in the `triage_briefing` widget without affecting sibling briefing items.
 
-- Global `Events.Enabled` check, idle-flap suppression, and global `eventMatchesMutes` gate (critical system alerts bypass mutes; muted non-idle transitions still clean up pending idle state).
-- Digest ledger states:
-  1. **`unread`** (`read_at = ''`): informational, deferred (`wake_budget_deferred` / `batch_deferred`), `ops_notify`, or fallback updates not sent to `#general` or `#work`. Compacted with Haiku (deterministic fallback) and surfaced expanded in Inbox.
-  2. **`escalated`** (`read_at != ''`, auto-read): events that woke `assistant_inbox` or posted via `EscalateToGeneral` (`critical_alert`). Recorded with 0 LLM tokens and linked via `escalated_channel`, `escalated_inbox_id`, and `escalated_topic_id`. `ClaimNextInbox` repoints `escalated_inbox_id` on coalescing, and `resolveTurnTopicAndLock` backfills `escalated_topic_id` once a topic is resolved or created.
-  3. **`handled`** (`read_at != ''`, auto-read): zero-token silent filter actions (`attach_context`, `resolve`, notify-job attach/resolve, ops recovery, Slack resolution) linked to the updated topic when available.
-  4. **`noise`** (`read_at != ''`, auto-read): muted events, idle flaps, zero-salience events, `routeEventsOnly` archives, `triage_sleep`, `opt_in` suppressions, and ignored notify jobs. Recorded with 0 LLM tokens, coalesced into daily buckets (`noise:<type>:<scope>:<YYYY-MM-DD>`), omitted from `attention_updated`/`digest_updated` SSE churn, and pruned after 14 days (90 days for non-noise).
-- Internal `schedule.*` ticks stay in `#events` and Schedules (excluded from Noise Digest).
-- In the UI, the **Digest** tab renders a single chronological stream with filter chips (`All`, `Unread`, `Escalated`, `Handled`, `Noise`) where non-unread/noise cards are collapsed by default with tiered opacity and clickable escalation/inbox links.
-
-## Trust Isolation & Topic-Aware Batching
-
-- `pendingBatch` tracks `pendingBatchItem` entries carrying per-event `Trusted`, `Weight` (including `streamSalienceBias`), and `ReceivedAt`.
-- Partition keys include `trustKey` (`trusted` vs `untrusted`) and bound `TopicID` (when a bound ongoing topic exists), ensuring:
-  - Multiple same-trust events on the same bound topic coalesce into a single batch partition and turn.
-  - `trusted` and `untrusted` events never mix in the same `pendingBatch` partition or `assistant_inbox` turn, preserving `isUntrustedEventTurn` isolation without stripping tools from trusted turns.
-- Each partition evaluates `BatchDebounceSeconds` (or `AgentDebounceSeconds` for actionable agent completions) and `BatchMaxWaitMinutes` against its own `FirstAt` / `LastAt` timestamps.
-
-## `assistant_inbox` Coalescing & Wakeup Queue UI
-
-- `Store.ClaimNextInbox` coalesces additional queued automated wakeups sharing the same non-empty `(channel_id, topic_id)`, `model_override`, and `untrusted_event` classification inside a single transaction, marking secondary rows `done` with `coalesced into inbox #<id>` while keeping `chosen.ID` as the sole `assistant_runs.inbox_event_id`.
-- Interactive sources (`chat`, `approval`, `timer`, `heartbeat`) never coalesce.
-- Attention Inbox exposes a **Wakeup Queue** tab backed by `GET /v1/assistant/inbox` and `POST /v1/assistant/inbox/{id}/cancel` with live `inbox_updated` SSE updates.
+5. **Unified Triage & Events UI**
+   - **Inbox → Digest** (`TriageToolbar.svelte`, `DigestCard.svelte`): live Triage status, **Run Triage now**, **Configure**, triage notes, hold badges, and quick per-item actions.
+   - **Settings → Triage & Events** (`SettingsTriageTab.svelte`, `IngressRuleEditor.svelte`): cadence/budget settings, ordered ingress rules with live **Test rule** preview (`POST /v1/assistant/events/rules/test`), `STREAM_PREFS.md` editor (`GET/PUT /v1/assistant/stream-prefs`), and active mutes.
+   - **Chat Widgets** (`ChatTriageBriefingCard.svelte`): inline interactive briefing cards with independent per-item resolution and `$slug` topic pills.

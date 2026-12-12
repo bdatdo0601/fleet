@@ -447,7 +447,7 @@ func TestAcyclicSchedulerStreamAndChannelRetirement(t *testing.T) {
 	if len(inbox) != 1 || inbox[0].Source != "timer" {
 		t.Fatalf("expected only schedule.timer_due enqueued (retired rule dropped), got %+v", inbox)
 	}
-	digestAll, _ := eng.ListDigestItems(DigestStatusUnread, "", "", 20)
+	digestAll, _ := eng.ListDigestItems("all", "", "", 20)
 	if len(digestAll) < 2 {
 		t.Fatalf("expected schedule.digest_flush item recorded alongside routeOpsNotify, got %+v", digestAll)
 	}
@@ -465,19 +465,10 @@ func TestDigestCompactionEscalateDismissToolsAndLearning(t *testing.T) {
 		bodyBytes, _ := json.Marshal(map[string]any{
 			"choices": []map[string]any{{
 				"message": map[string]any{
-					"content": `{"title":"GitHub PRs & CI Digest","summary":"3 CI/PR updates batched across org/repo.","bullets":["PR #1 opened","PR #2 review","CI #3 passed"]}`,
+					"content": "- Prefer escalating org/repo updates to #work.\n- Keep routine info items in Digest.",
 				},
 			}},
 		})
-		if n := completeCalls.Load(); n >= 2 {
-			bodyBytes, _ = json.Marshal(map[string]any{
-				"choices": []map[string]any{{
-					"message": map[string]any{
-						"content": "- Prefer escalating org/repo updates to #work.\n- Keep routine info items in Digest.",
-					},
-				}},
-			})
-		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(bodyBytes)
 	}))
@@ -500,8 +491,8 @@ func TestDigestCompactionEscalateDismissToolsAndLearning(t *testing.T) {
 	if err := eng.recordUnreadDigest(t.Context(), "work", "github:org/repo", "", "", "test_compaction", evs, "warn"); err != nil {
 		t.Fatal(err)
 	}
-	if completeCalls.Load() != 1 {
-		t.Fatalf("expected 1 Haiku compaction call for 3 events, got %d", completeCalls.Load())
+	if completeCalls.Load() != 0 {
+		t.Fatalf("expected 0 Haiku compaction calls on deterministic digest ingress, got %d", completeCalls.Load())
 	}
 
 	// List via tool.
@@ -510,8 +501,8 @@ func TestDigestCompactionEscalateDismissToolsAndLearning(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := listOut.(map[string]any)["items"].([]DigestItem)
-	if len(items) != 1 || items[0].Title != "GitHub PRs & CI Digest" || len(items[0].Bullets) != 3 {
-		t.Fatalf("unexpected compacted digest item: %+v", items)
+	if len(items) != 1 || len(items[0].Bullets) != 3 {
+		t.Fatalf("unexpected deterministic digest item: %+v", items)
 	}
 
 	// Escalate with user focus prompt to #work via tool.
@@ -1171,11 +1162,36 @@ func TestFourStateDigestLedgerAccountingNoiseCoalescingAndBackfill(t *testing.T)
 				"answers": map[string]any{"action": map[string]any{"value": "sleep", "prob": 0.9}},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			var req struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var payload struct {
+				Cards []struct {
+					ID string `json:"id"`
+				} `json:"cards"`
+			}
+			for _, m := range req.Messages {
+				if m.Role == "user" {
+					_ = json.Unmarshal([]byte(m.Content), &payload)
+				}
+			}
+			decs := make([]map[string]any, 0, len(payload.Cards))
+			for _, c := range payload.Cards {
+				decs = append(decs, map[string]any{
+					"id":          c.ID,
+					"action":      "noise",
+					"channel":     "work",
+					"triage_note": "triage_noise",
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{
-					"message": map[string]any{
-						"content": `{"title":"Compacted FYI","summary":"One FYI item.","bullets":["item 1"]}`,
-					},
+					"message": map[string]any{"content": string(rawJSON)},
 				}},
 			})
 		default:
@@ -1236,9 +1252,12 @@ func TestFourStateDigestLedgerAccountingNoiseCoalescingAndBackfill(t *testing.T)
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 2110, Type: "slack.message", Severity: "info", Source: "slack", Subject: "slack:work:C999:1", Title: "Bot noise",
 	})
-	eng.executeBatchTriage(t.Context(), cfg.Events, []events.Event{{
+	if err := eng.recordUnreadDigest(t.Context(), "work", "github:org/repo#9", "Low priority PR", "", "digest", []events.Event{{
 		ID: 2111, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#9", Title: "Low priority PR",
-	}}, 1.0, batchTriageResult{Decision: "sleep", TargetChannel: "work"}, time.Now().UTC())
+	}}, "info"); err != nil {
+		t.Fatal(err)
+	}
+	eng.RunTriageSweep(t.Context(), time.Now().UTC(), TriageSweepOptions{Force: true})
 	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
 		t.Fatalf("expected 0 unread after muted + sleep, got %d", unread)
 	}
@@ -1564,6 +1583,7 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 	var closeSecondOnce sync.Once
 	closeSecond := func() { closeSecondOnce.Do(func() { close(releaseSecond) }) }
 
+	var notifyJobID string
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
 			http.NotFound(w, r)
@@ -1572,6 +1592,7 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 		slowMu.Lock()
 		callNum++
 		n := callNum
+		jid := notifyJobID
 		slowMu.Unlock()
 		switch n {
 		case 1:
@@ -1589,9 +1610,9 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"answers": map[string]any{
-				"action": map[string]any{
-					"choice":        "archive",
-					"probabilities": map[string]float64{"archive": 0.99},
+				"job_" + jid: map[string]any{
+					"choice":        "false",
+					"probabilities": map[string]float64{"false": 0.99},
 				},
 			},
 		})
@@ -1613,6 +1634,18 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	nj, err := eng.CreateNotifyJob(NotifyJob{
+		Title: "Slow Jev watcher", Description: "Evaluate agent events via System-1",
+		Mode: NotifyJobModeEvent, Evaluator: NotifyJobEvaluatorJev,
+		MatchQuery: "type:agent.job", RoutingAction: NotifyJobActionIgnore, Indefinite: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowMu.Lock()
+	notifyJobID = nj.ID
+	slowMu.Unlock()
+
 	routerCtx, cancelRouter := context.WithCancel(t.Context())
 	defer func() {
 		cancelRouter()
@@ -1632,7 +1665,7 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 	// Publish slow triage event #1 (agent.job error routes directly to System-1 triage) and wait until worker blocks on it.
 	if _, _, err := deps.PublishEvent(events.Event{
 		Type:     "agent.job",
-		Severity: "error",
+		Severity: "info",
 		Title:    "slow-triage-1",
 	}); err != nil {
 		t.Fatal(err)
@@ -1695,7 +1728,7 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 	// Trigger a second blocking handler, queue a follow-up, and verify clean exit on cancel.
 	if _, _, err := deps.PublishEvent(events.Event{
 		Type:     "agent.job",
-		Severity: "error",
+		Severity: "info",
 		Title:    "slow-triage-2",
 	}); err != nil {
 		t.Fatal(err)

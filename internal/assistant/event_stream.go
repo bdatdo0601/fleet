@@ -357,11 +357,7 @@ func matchStreamQueryTerm(term streamQueryTerm, ev events.Event) bool {
 	return matched
 }
 
-func matchStreamQuery(raw string, ev events.Event) bool {
-	terms, err := parseStreamQuery(raw)
-	if err != nil {
-		return false
-	}
+func matchStreamQueryTerms(terms []streamQueryTerm, ev events.Event) bool {
 	for _, term := range terms {
 		if term.Op == "expr" && term.ExprProg != nil {
 			ok, evalErr := events.EvalEventExpr(term.ExprProg, ev)
@@ -375,6 +371,14 @@ func matchStreamQuery(raw string, ev events.Event) bool {
 		}
 	}
 	return true
+}
+
+func matchStreamQuery(raw string, ev events.Event) bool {
+	terms, err := parseStreamQuery(raw)
+	if err != nil {
+		return false
+	}
+	return matchStreamQueryTerms(terms, ev)
 }
 
 func headTailExcerpt(s string, headRunes, tailRunes int) string {
@@ -842,33 +846,20 @@ func (e *Engine) dispatchUnwatchedIdleTransition(ctx context.Context, ev events.
 		e.markEventsHandled(ev.ID)
 		return
 	}
-	action, targetChannel := decideStage0Route(cfg.Events, ev)
-	if action == routeBatch {
-		if e.hasOngoingCandidateTopics() {
-			e.enqueueProactiveBatch(ev, now)
-			return
-		}
-		// Unwatched terminal session with no ongoing topic lands in Digest instead of spamming chat.
-		_ = e.recordUnreadDigest(ctx, targetChannel, sid, cmp.Or(ev.Title, "Session completed"), cmp.Or(strVal(ev.Payload["last_assistant"]), ev.Summary), "idle_summary", []events.Event{ev}, ev.Severity)
+	if rule, matched := evaluateIngressRules(cfg.Events, ev); matched {
+		e.executeIngressRuleMatch(ctx, cfg, ev, rule, now)
 		e.recordIdleNotified(ev, now)
-		e.markEventsHandled(ev.ID)
 		return
 	}
-	if action == routeTriage {
-		var matchedTopicID string
-		action, targetChannel, matchedTopicID = e.triageEventWithSystem1(ctx, ev, targetChannel)
-		if action == routeWakeOps {
-			pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
-			if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
-				_ = e.recordUnreadDigest(ctx, targetChannel, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "wake_budget_deferred", []events.Event{ev}, ev.Severity)
-				e.appendSystemChannelNotice("events", "event:stream", "Deferred triaged idle event to Event Digest — hourly proactive wake budget reached.")
-				e.recordIdleNotified(ev, now)
-				e.markEventsHandled(ev.ID)
-				return
-			}
+	action, targetChannel := decideStage0Route(cfg.Events, ev)
+	if action == routeBatch || action == routeTriage {
+		reason := "idle_summary"
+		if action == routeBatch && e.hasOngoingCandidateTopics() {
+			reason = "agent_idle"
 		}
-		e.executeRoutedEventWithTopic(ctx, cfg, ev, action, targetChannel, matchedTopicID)
+		_ = e.recordUnreadDigest(ctx, targetChannel, sid, cmp.Or(ev.Title, "Session completed"), cmp.Or(strVal(ev.Payload["last_assistant"]), ev.Summary), reason, []events.Event{ev}, ev.Severity)
 		e.recordIdleNotified(ev, now)
+		e.markEventsHandled(ev.ID)
 		return
 	}
 	e.executeRoutedEventWithTopic(ctx, cfg, ev, action, targetChannel, "")
@@ -1233,6 +1224,7 @@ func (e *Engine) handleScheduledBusEvent(ctx context.Context, cfg Config, ev eve
 		}
 	case "schedule.digest_flush":
 		e.flushScheduledDigestToStore(ctx, cfg, now)
+		e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: "briefing", Force: true})
 		e.markEventsHandled(ev.ID)
 	case "schedule.stream_learn":
 		e.handleScheduledStreamLearn(ctx, ev, now)

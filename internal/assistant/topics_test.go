@@ -683,7 +683,7 @@ func TestClassifyTurnRichContextSmartContinueBiasAndAutoRefs(t *testing.T) {
 	ch, _ := eng.store.GetChannel("general")
 	ongoing, _ := eng.store.ListTopics("general", 1, false)
 
-	res1 := eng.classifyTurnWithTopics(t.Context(), eng.Config(), *ch, "option B please", ongoing, false, false)
+	res1 := eng.classifyTurnWithTopicsAndBriefings(t.Context(), eng.Config(), *ch, "option B please", ongoing, nil, false, false)
 	if res1.TopicID != topRecent.ID {
 		t.Fatalf("expected weak new_topic on short answer to stay on %s, got %q", topRecent.ID, res1.TopicID)
 	}
@@ -702,7 +702,7 @@ func TestClassifyTurnRichContextSmartContinueBiasAndAutoRefs(t *testing.T) {
 	}
 
 	mode.Store("auto_refs")
-	res2 := eng.classifyTurnWithTopics(t.Context(), eng.Config(), *ch, "check stays for those travel dates", ongoing, false, false)
+	res2 := eng.classifyTurnWithTopicsAndBriefings(t.Context(), eng.Config(), *ch, "check stays for those travel dates", ongoing, nil, false, false)
 	if res2.TopicID != topRecent.ID || len(res2.ReferencedTopicIDs) != 1 || res2.ReferencedTopicIDs[0] != topOld.ID {
 		t.Fatalf("expected primary=%s with auto secondary ref=%s, got %+v", topRecent.ID, topOld.ID, res2)
 	}

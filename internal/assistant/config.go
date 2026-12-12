@@ -303,6 +303,8 @@ type EventsConfig struct {
 	EscalationCooldownMinutes int                  `json:"escalation_cooldown_minutes,omitempty"`
 	Routes                    map[string]string    `json:"routes,omitempty"`
 	TrustRules                []EventTrustRule     `json:"trust_rules,omitempty"`
+	IngressRules              []EventIngressRule   `json:"ingress_rules,omitempty"`
+	Triage                    EventTriageConfig    `json:"triage,omitzero"`
 	Proactive                 EventProactiveConfig `json:"proactive,omitzero"`
 	Alerting                  AlertingConfig       `json:"alerting,omitzero"`
 	Inbox                     EventInboxConfig     `json:"inbox,omitzero"`
@@ -737,6 +739,7 @@ func DefaultEventsConfig() EventsConfig {
 		Timezone:                  "Local",
 		WaitingDwellMinutes:       DefaultEventsWaitingDwellMins,
 		EscalationCooldownMinutes: DefaultEventsCooldownMins,
+		Triage:                    DefaultEventTriageConfig(),
 		Proactive:                 DefaultEventProactiveConfig(),
 		Alerting:                  DefaultAlertingConfig(),
 		Inbox:                     DefaultEventInboxConfig(),
@@ -933,6 +936,8 @@ func normalizeEventsConfig(e EventsConfig) EventsConfig {
 		}
 		e.Routes = clean
 	}
+	e.Triage = normalizeEventTriageConfig(e.Triage)
+	e.IngressRules = normalizeIngressRules(e.IngressRules)
 	e.Proactive = normalizeEventProactiveConfig(e.Proactive)
 	e.Alerting = normalizeAlertingConfig(e.Alerting)
 	e.Inbox = normalizeEventInboxConfig(e.Inbox)
@@ -977,6 +982,7 @@ func copyEventsConfig(e EventsConfig) EventsConfig {
 	if len(cp.ChannelRoutes) > 0 {
 		cp.ChannelRoutes = slices.Clone(cp.ChannelRoutes)
 	}
+	cp.IngressRules = cloneIngressRules(cp.IngressRules)
 	return cp
 }
 
@@ -1144,20 +1150,8 @@ func ValidateEventsConfig(e EventsConfig) error {
 			return newErr(fmt.Sprintf("invalid events.timezone %q: %v", e.Timezone, err), http.StatusBadRequest)
 		}
 	}
-	for evType, route := range e.Routes {
-		switch route {
-		case "events_only", "ops_notify", "batch", "triage", "wake_ops", "escalate_general":
-		default:
-			return newErr(fmt.Sprintf("events.routes[%q] invalid action %q (expected events_only, ops_notify, batch, triage, wake_ops, or escalate_general)", evType, route), http.StatusBadRequest)
-		}
-	}
-	for i, r := range e.ChannelRoutes {
-		if !isValidAssistantChannelID(r.ChannelID) || r.ChannelID == "events" {
-			return newErr(fmt.Sprintf("events.channel_routes[%d].channel_id invalid %q", i, r.ChannelID), http.StatusBadRequest)
-		}
-		if r.EventPrefix == "" && r.Source == "" && r.Subject == "" && r.Repo == "" {
-			return newErr(fmt.Sprintf("events.channel_routes[%d] must specify at least one matcher (event_prefix, source, subject, or repo)", i), http.StatusBadRequest)
-		}
+	if err := validateIngressRulesAndTriage(e); err != nil {
+		return err
 	}
 	if err := validateEventProactiveConfig(e.Proactive); err != nil {
 		return err

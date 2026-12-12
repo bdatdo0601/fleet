@@ -362,3 +362,46 @@ Never invent rules with 0 evidence. Output ONLY Markdown.`
 	e.recordStreamLearnResult(now, true)
 	return true, nil
 }
+
+// GetStreamPreferences returns the current contents of _agent/memory/STREAM_PREFS.md.
+func (e *Engine) GetStreamPreferences() (string, error) {
+	if e == nil {
+		return "", newErr("assistant unavailable", 503)
+	}
+	v, err := e.vault()
+	if err != nil {
+		return "", err
+	}
+	raw, rErr := v.ReadFile(streamPrefsVaultRelPath)
+	if rErr != nil {
+		if errors.Is(rErr, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", rErr
+	}
+	return raw, nil
+}
+
+// SaveStreamPreferences writes _agent/memory/STREAM_PREFS.md and resets the eventStream cache.
+func (e *Engine) SaveStreamPreferences(content string) (string, error) {
+	if e == nil {
+		return "", newErr("assistant unavailable", 503)
+	}
+	v, err := e.vault()
+	if err != nil {
+		return "", err
+	}
+	clean := strings.TrimSpace(content)
+	if clean != "" {
+		clean = truncateText(clean, streamPrefsMaxChars) + "\n"
+	}
+	if _, wErr := v.WriteFile(streamPrefsVaultRelPath, clean); wErr != nil {
+		return "", wErr
+	}
+	if e.eventStream != nil {
+		e.eventStream.prefsMu.Lock()
+		e.eventStream.prefsLoadedAt = time.Time{}
+		e.eventStream.prefsMu.Unlock()
+	}
+	return clean, nil
+}

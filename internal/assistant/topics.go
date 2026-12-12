@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -308,10 +307,11 @@ func (e *Engine) buildReferencedTopicsContext(ch Channel, refIDs []string) strin
 }
 
 type topicClassificationResult struct {
-	TopicID            string
-	ReferencedTopicIDs []string
-	IsCompoundSplit    bool
-	FrontierProb       *float64
+	TopicID                 string
+	MatchedBriefingDigestID string
+	ReferencedTopicIDs      []string
+	IsCompoundSplit         bool
+	FrontierProb            *float64
 }
 
 type topicCandidateMeta struct {
@@ -437,11 +437,12 @@ func (e *Engine) buildTopicClassificationInputs(
 	ch Channel,
 	cleanText string,
 	candidates []Topic,
+	briefingItems []DigestItem,
 	wantsFrontier, allowCompound bool,
-) (map[string]any, []DecisionQuestion, map[string]Topic, map[string]topicCandidateMeta) {
+) (map[string]any, []DecisionQuestion, map[string]Topic, map[string]DigestItem, map[string]topicCandidateMeta) {
 	now := time.Now().UTC()
 	pendingByTopic := e.store.PendingApprovalsByTopic(ch.ID)
-	criteria := make(map[string]string, len(candidates)+1)
+	criteria := make(map[string]string, len(candidates)+len(briefingItems)+1)
 	criteria["new_topic"] = "Start a brand new topic if this begins an unrelated subject or a new coding/agent task targeting a different repo or goal (not a follow-up, short reply, or clarification to any ongoing topic)"
 	topicSummaryList := make([]map[string]any, 0, len(candidates))
 	candSet := make(map[string]Topic, len(candidates))
@@ -456,10 +457,12 @@ func (e *Engine) buildTopicClassificationInputs(
 		metaMap[t.ID] = meta
 	}
 
+	briefingMap, briefingSummaryList := buildBriefingClassificationEntries(briefingItems, criteria)
+
 	questions := []DecisionQuestion{{
 		ID:           "target_topic",
 		Type:         "choice",
-		Instructions: "Which ongoing topic does this user message belong to? Prefer continuing an ongoing topic (especially the most recent topic or one where the assistant asked a question) unless there is a clear shift to an unrelated subject.",
+		Instructions: "Which ongoing topic or recent briefing item does this user message belong to? Prefer continuing an ongoing topic when relevant, or pick a matching triage:<id> briefing item when replying to a surfaced briefing alert; otherwise pick new_topic.",
 		Criteria:     criteria,
 	}}
 	if wantsFrontier {
@@ -488,15 +491,20 @@ func (e *Engine) buildTopicClassificationInputs(
 	}
 
 	state := map[string]any{
-		"input":                    cleanText,
-		"user_message":             cleanText,
-		"channel":                  ch.ID,
-		"current_time":             now.Format(time.RFC3339),
-		"most_recent_topic_id":     candidates[0].ID,
-		"most_recent_idle_seconds": metaMap[candidates[0].ID].IdleSeconds,
-		"ongoing_topics":           topicSummaryList,
+		"input":          cleanText,
+		"user_message":   cleanText,
+		"channel":        ch.ID,
+		"current_time":   now.Format(time.RFC3339),
+		"ongoing_topics": topicSummaryList,
 	}
-	return state, questions, candSet, metaMap
+	if len(candidates) > 0 {
+		state["most_recent_topic_id"] = candidates[0].ID
+		state["most_recent_idle_seconds"] = metaMap[candidates[0].ID].IdleSeconds
+	}
+	if len(briefingSummaryList) > 0 {
+		state["briefing_items"] = briefingSummaryList
+	}
+	return state, questions, candSet, briefingMap, metaMap
 }
 
 func bestTopicCandidate(tt DecisionAnswer, candSet map[string]Topic) (string, float64) {
@@ -596,15 +604,16 @@ func collectAutoSecondaryRefs(tt DecisionAnswer, primaryID string, candSet map[s
 	return out
 }
 
-func (e *Engine) classifyTurnWithTopics(
+func (e *Engine) classifyTurnWithTopicsAndBriefings(
 	ctx context.Context,
 	cfg Config,
 	ch Channel,
 	cleanText string,
 	ongoing []Topic,
+	briefingItems []DigestItem,
 	wantsFrontierCheck, allowCompoundSplit bool,
 ) topicClassificationResult {
-	if len(ongoing) == 0 {
+	if len(ongoing) == 0 && len(briefingItems) == 0 {
 		return topicClassificationResult{}
 	}
 	candidates := sortTopicsByUpdatedDesc(ongoing)
@@ -613,8 +622,10 @@ func (e *Engine) classifyTurnWithTopics(
 	}
 
 	recencyFallback := func() string {
-		if ts, ok := parseMessageTime(candidates[0].UpdatedAt); ok && time.Since(ts) <= 10*time.Minute {
-			return candidates[0].ID
+		if len(candidates) > 0 {
+			if ts, ok := parseMessageTime(candidates[0].UpdatedAt); ok && time.Since(ts) <= 10*time.Minute {
+				return candidates[0].ID
+			}
 		}
 		return ""
 	}
@@ -624,7 +635,7 @@ func (e *Engine) classifyTurnWithTopics(
 	}
 
 	canCompound := allowCompoundSplit && len(strings.TrimSpace(cleanText)) >= 24 && canRunObserver(cfg)
-	state, questions, candSet, metaMap := e.buildTopicClassificationInputs(ch, cleanText, candidates, wantsFrontierCheck, canCompound)
+	state, questions, candSet, briefingMap, metaMap := e.buildTopicClassificationInputs(ch, cleanText, candidates, briefingItems, wantsFrontierCheck, canCompound)
 	cCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
 		Lane:      "foreground",
 		Module:    "topics",
@@ -636,38 +647,14 @@ func (e *Engine) classifyTurnWithTopics(
 		return topicClassificationResult{TopicID: recencyFallback()}
 	}
 
-	var res topicClassificationResult
-	if nf, ok := ans["needs_frontier"]; ok {
-		p := nf.Prob("true")
-		res.FrontierProb = &p
-	} else if tAns, hasTier := ans["tier"]; hasTier {
-		p := tAns.Prob("frontier")
-		res.FrontierProb = &p
-	}
-	if comp, ok := ans["is_compound_multi_topic"]; ok {
-		res.IsCompoundSplit = comp.Prob("true") >= 0.78
-	}
-
-	if tt, ok := ans["target_topic"]; ok && strings.TrimSpace(tt.Value) != "" {
-		chosen := strings.TrimSpace(tt.Value)
-		res.TopicID = selectTargetTopicFromDecision(tt, candSet, cleanText, candidates[0], metaMap, normalizeTopicsConfig(cfg.Topics).SmartContinueProb)
-		if chosen == res.TopicID || res.TopicID != "" || chosen == "new_topic" {
-			if res.TopicID != "" {
-				res.ReferencedTopicIDs = collectAutoSecondaryRefs(tt, res.TopicID, candSet)
-			}
-			return res
-		}
-	}
-
-	// Compatibility with single-topic Decisions mocks returning `same_topic`.
-	if st, ok := ans["same_topic"]; ok {
-		if st.Prob("true") >= DefaultSameTopicProb {
-			res.TopicID = candidates[0].ID
-		}
+	if res, matched := interpretTopicClassifierAnswers(ans, cleanText, candidates, candSet, briefingMap, metaMap, normalizeTopicsConfig(cfg.Topics).SmartContinueProb); matched {
+		return res
+	} else if res.FrontierProb != nil || res.IsCompoundSplit {
+		res.TopicID = recencyFallback()
 		return res
 	}
 
-	res.TopicID = recencyFallback()
+	res := topicClassificationResult{TopicID: recencyFallback()}
 	return res
 }
 
@@ -1436,191 +1423,6 @@ func extractJSONObjectText(raw string) string {
 		return trimmed[start : end+1]
 	}
 	return trimmed
-}
-
-func (e *Engine) splitCompoundPrompt(ctx context.Context, cfg Config, userText string, ongoing []Topic) ([]compoundSplitPart, error) {
-	model := cmp.Or(cfg.Models.Fast, concreteDefaultChat(cfg))
-	if strings.TrimSpace(model) == "" {
-		return nil, errSplitDispatched
-	}
-	candRows := make([]map[string]string, 0, len(ongoing))
-	validIDs := make(map[string]bool, len(ongoing))
-	for i, t := range sortTopicsByUpdatedDesc(ongoing) {
-		if i >= 8 {
-			break
-		}
-		validIDs[t.ID] = true
-		candRows = append(candRows, map[string]string{
-			"id":      t.ID,
-			"slug":    t.Slug,
-			"title":   t.Title,
-			"summary": truncateText(t.Summary, 140),
-		})
-	}
-	candJSON, _ := json.Marshal(candRows)
-	sys := "Split a multi-topic user message into 2 to 3 focused sub-prompts ONLY when it contains genuinely distinct requests on different topics. " +
-		"Never split a single project checklist or related questions into multiple parts. " +
-		"Respond ONLY with valid JSON: {\"parts\":[{\"topic_id\":\"<existing id or new_topic>\",\"title\":\"<short 2-5 word title if new_topic>\",\"text\":\"<standalone sub-prompt preserving user intent>\"}]}"
-	prompt := fmt.Sprintf("Ongoing topics: %s\n\nUser message:\n%s", string(candJSON), userText)
-	sCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
-		Lane:   "foreground",
-		Module: "topics",
-		Stream: "topics.compound_split",
-	})
-	raw, err := e.llm.CompleteText(sCtx, cfg, model, sys, prompt, 360)
-	if err != nil {
-		return nil, err
-	}
-	var parsed struct {
-		Parts []compoundSplitPart `json:"parts"`
-	}
-	if err := json.Unmarshal([]byte(extractJSONObjectText(raw)), &parsed); err != nil {
-		return nil, err
-	}
-	var cleaned []compoundSplitPart
-	for _, p := range parsed.Parts {
-		txt := strings.TrimSpace(p.Text)
-		if txt == "" {
-			continue
-		}
-		tid := strings.TrimSpace(p.TopicID)
-		if tid != "new_topic" && !validIDs[tid] {
-			tid = "new_topic"
-		}
-		cleaned = append(cleaned, compoundSplitPart{
-			TopicID: tid,
-			Title:   strings.TrimSpace(p.Title),
-			Text:    txt,
-		})
-		if len(cleaned) >= 3 {
-			break
-		}
-	}
-	if len(cleaned) < 2 {
-		return nil, fmt.Errorf("fewer than 2 parts extracted")
-	}
-	return cleaned, nil
-}
-
-func (e *Engine) dispatchCompoundSplit(
-	ctx context.Context,
-	cfg Config,
-	ch Channel,
-	ev InboxEvent,
-	payload map[string]any,
-	userText string,
-	msgID int64,
-	ongoing []Topic,
-) bool {
-	parts, err := e.splitCompoundPrompt(ctx, cfg, userText, ongoing)
-	if err != nil || len(parts) < 2 {
-		return false
-	}
-
-	parentMsg, _ := e.store.GetMessageByID(msgID)
-	candByID := make(map[string]Topic, len(ongoing))
-	for _, t := range ongoing {
-		candByID[t.ID] = t
-	}
-
-	type resolvedPart struct {
-		topic Topic
-		text  string
-	}
-	var resolved []resolvedPart
-	seenExisting := make(map[string]int)
-	for _, p := range parts {
-		if p.TopicID != "new_topic" {
-			if idx, dup := seenExisting[p.TopicID]; dup {
-				resolved[idx].text += "\n\n" + p.Text
-				continue
-			}
-			if top, ok := candByID[p.TopicID]; ok {
-				seenExisting[top.ID] = len(resolved)
-				resolved = append(resolved, resolvedPart{topic: top, text: p.Text})
-				continue
-			}
-		}
-		title := cmp.Or(p.Title, makeInitialTopicTitle(p.Text, cfg.Models.Aliases))
-		created, cErr := e.store.CreateTopic(Topic{
-			ChannelID:     ch.ID,
-			ContextEpoch:  ch.ContextEpoch,
-			Title:         title,
-			Summary:       truncateText(p.Text, 160),
-			Model:         strings.TrimSpace(ev.ModelOverride),
-			Status:        TopicStatusOngoing,
-			TitleRefined:  p.Title != "",
-			TitleMsgCount: 2,
-		})
-		if cErr != nil {
-			continue
-		}
-		resolved = append(resolved, resolvedPart{topic: created, text: p.Text})
-	}
-	if len(resolved) < 2 {
-		return false
-	}
-
-	trigSource := cmp.Or(strArg(payload, "source"), ev.Source)
-	extID := strArg(payload, "external_id")
-	fileIDs := extractFileIDsFromPayload(payload)
-	autoApprove, _ := payload["auto_approve"].(bool)
-
-	widgetParts := make([]map[string]any, 0, len(resolved))
-	for _, rp := range resolved {
-		_ = e.store.TouchTopic(rp.topic.ID, truncateText(rp.text, 160), true)
-		childMsg, mErr := e.store.AppendMessage(Message{
-			ChannelID:    ch.ID,
-			ContextEpoch: ch.ContextEpoch,
-			TopicID:      rp.topic.ID,
-			ReplyToID:    msgID,
-			Role:         "user",
-			Content:      rp.text,
-			Source:       "split",
-		})
-		if mErr != nil {
-			continue
-		}
-		childPayload := map[string]any{
-			"message_id":  childMsg.ID,
-			"reply_to_id": msgID,
-			"content":     rp.text,
-			"source":      trigSource,
-		}
-		if extID != "" {
-			childPayload["external_id"] = extID
-		}
-		if len(fileIDs) > 0 {
-			childPayload["file_ids"] = fileIDs
-		}
-		if autoApprove {
-			childPayload["auto_approve"] = true
-		}
-		if _, _, qErr := e.store.EnqueueInboxTopic(ch.ID, rp.topic.ID, "chat", "", childPayload, ev.ModelOverride); qErr == nil {
-			widgetParts = append(widgetParts, map[string]any{
-				"topic_id": rp.topic.ID,
-				"slug":     rp.topic.Slug,
-				"title":    rp.topic.Title,
-				"text":     truncateText(rp.text, 120),
-			})
-		}
-	}
-	if len(widgetParts) == 0 {
-		return false
-	}
-
-	if parentMsg != nil {
-		widgets := append([]WidgetPayload(nil), parentMsg.Widgets...)
-		widgets = append(widgets, WidgetPayload{
-			Kind: "topic_split",
-			Data: map[string]any{"parts": widgetParts},
-		})
-		_ = e.store.UpdateMessageWidgets(msgID, widgets)
-	}
-	e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: ch.ID, Data: map[string]any{"id": msgID, "topic_id": ""}})
-	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID})
-	e.notify()
-	return true
 }
 
 func (e *Engine) attachTopicRefsWidget(channelID string, msgID int64, refIDs []string) {

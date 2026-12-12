@@ -336,88 +336,6 @@ func conversationEventsMatch(buffered, incoming TopicBinding) bool {
 	return buffered.ThreadTS == "" && incoming.ThreadTS == ""
 }
 
-func findPendingConversationMatchTrust(batch []pendingBatchItem, incoming TopicBinding) (trusted, matched bool) {
-	for _, item := range batch {
-		if bb, ok := extractConversationBindingFromEvent(item.Event); ok && conversationEventsMatch(bb, incoming) {
-			return item.Trusted, true
-		}
-	}
-	return false, false
-}
-
-func (e *Engine) cancelPendingBatchConversationLocked(conv conversationPayload, incoming TopicBinding) (handledIDs []int64, maxRemovedID int64, ok bool) {
-	kept := make([]pendingBatchItem, 0, len(e.pendingBatch))
-	for _, item := range e.pendingBatch {
-		bev := item.Event
-		bb, bOK := extractConversationBindingFromEvent(bev)
-		if bOK && conversationEventsMatch(bb, incoming) {
-			keepDiffMsg := conv.Signal == "message_deleted" && incoming.LastTS != "" && bb.LastTS != "" && incoming.LastTS != bb.LastTS && incoming.ThreadTS == ""
-			if !keepDiffMsg {
-				if bev.ID > 0 {
-					handledIDs = append(handledIDs, bev.ID)
-					maxRemovedID = max(maxRemovedID, bev.ID)
-				}
-				continue
-			}
-		}
-		kept = append(kept, item)
-	}
-	if len(kept) == len(e.pendingBatch) {
-		return nil, 0, false
-	}
-	e.syncPendingBatchStatsLocked(kept)
-	return handledIDs, maxRemovedID, true
-}
-
-func (e *Engine) handlePendingBatchConversationUpdate(ev events.Event, now time.Time) bool {
-	if e == nil {
-		return false
-	}
-	conv, ok := extractConversationPayload(ev)
-	if !ok {
-		return false
-	}
-	incoming, bOK := extractConversationBindingFromEvent(ev)
-	if !bOK {
-		return false
-	}
-	isCancel := conv.Signal == "message_deleted" ||
-		(conv.Signal == "reaction" && conv.IsSelf && conv.IsResolution)
-	isAttach := conv.Signal == "self" || conv.Signal == "reply" || conv.Signal == "reaction"
-	if !isCancel && !isAttach {
-		return false
-	}
-
-	e.routerMu.Lock()
-	matchedTrusted, matched := findPendingConversationMatchTrust(e.pendingBatch, incoming)
-	if !matched {
-		e.routerMu.Unlock()
-		return false
-	}
-	if isCancel {
-		handledIDs, maxRemovedID, cancelled := e.cancelPendingBatchConversationLocked(conv, incoming)
-		if cancelled && ev.ID > 0 {
-			handledIDs = append(handledIDs, ev.ID)
-			maxRemovedID = max(maxRemovedID, ev.ID)
-		}
-		e.routerMu.Unlock()
-		if cancelled {
-			e.advanceProactiveCursor(maxRemovedID)
-			e.markEventsHandled(handledIDs...)
-		}
-		return cancelled
-	}
-	e.pendingBatch = append(e.pendingBatch, pendingBatchItem{
-		Event:      ev,
-		Weight:     0,
-		Trusted:    matchedTrusted,
-		ReceivedAt: now,
-	})
-	e.batchLastAt = now
-	e.routerMu.Unlock()
-	return true
-}
-
 func (e *Engine) handleIncomingConversationEvent(ctx context.Context, ev events.Event, now time.Time) (consumed bool) {
 	if e == nil || e.store == nil {
 		return false
@@ -425,9 +343,6 @@ func (e *Engine) handleIncomingConversationEvent(ctx context.Context, ev events.
 	conv, ok := extractConversationPayload(ev)
 	if !ok {
 		return false
-	}
-	if e.handlePendingBatchConversationUpdate(ev, now) {
-		return true
 	}
 
 	isFollowUp := isConversationFollowUpSignal(conv.Signal)
@@ -437,10 +352,16 @@ func (e *Engine) handleIncomingConversationEvent(ctx context.Context, ev events.
 
 	incoming, bOK := extractConversationBindingFromEvent(ev)
 	if !bOK {
+		if e.handlePendingDigestConversationUpdate(ev, conv, now) {
+			return true
+		}
 		return isFollowUp
 	}
 	matches, err := e.store.FindOngoingTopicsByConversation(incoming.Provider, incoming.Account, incoming.ChannelID, incoming.ThreadTS, incoming.LastTS)
 	if err != nil || len(matches) == 0 {
+		if e.handlePendingDigestConversationUpdate(ev, conv, now) {
+			return true
+		}
 		if isFollowUp {
 			_ = e.recordNoiseDigest("general", "conversation_followup_unmatched", []events.Event{ev}, now)
 			e.markEventsHandled(ev.ID)
@@ -470,6 +391,9 @@ func (e *Engine) handleIncomingConversationEvent(ctx context.Context, ev events.
 		}
 	}
 	if isFollowUp && !recordedLedger {
+		if e.handlePendingDigestConversationUpdate(ev, conv, now) {
+			return true
+		}
 		_ = e.recordNoiseDigest("general", "conversation_followup_ignored", []events.Event{ev}, now)
 	}
 	if isFollowUp || resolvedOrActed {

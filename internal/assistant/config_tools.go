@@ -763,7 +763,7 @@ func configToolSpecs() []ToolSpec {
 				"git_auto_commit":            boolProp("Auto-commit Obsidian vault changes"),
 				"auto_write_dirs":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Primary vault auto-writable directories"},
 				"topics":                     map[string]any{"type": "object", "description": "Topic routing/auto-archive settings (auto_archive_minutes, auto_archive_prob, smart_continue_prob)"},
-				"events":                     map[string]any{"type": "object", "description": "Event router, quiet hours, proactive 3-lane batching, and SQS/pull inbox settings (enabled, quiet_hours_start, quiet_hours_end, timezone, waiting_dwell_minutes, escalation_cooldown_minutes, routes, channel_routes, proactive.{enabled,salience_threshold,agent_notify_states,digest_enabled,digest_times,digest_ping,digest_channel,...}, inbox)"},
+				"events":                     map[string]any{"type": "object", "description": "Event router, quiet hours, triage sweep, ingress rules, proactive settings, and SQS/pull inbox settings (enabled, quiet_hours_start, quiet_hours_end, timezone, waiting_dwell_minutes, escalation_cooldown_minutes, routes, channel_routes, ingress_rules, triage, proactive, inbox)"},
 				"local_llm":                  map[string]any{"type": "object", "description": "Local Ollama/MLX LLM settings (enabled, base_url, model, keep_alive, num_ctx)"},
 				"embeddings":                 map[string]any{"type": "object", "description": "Semantic vault embeddings settings (enabled, provider, base_url, model, keep_alive)"},
 				"transcribe":                 map[string]any{"type": "object", "description": "Local whisper audio transcription settings (enabled, command, model_path, language, auto_transcribe)"},
@@ -804,6 +804,8 @@ func configToolSpecs() []ToolSpec {
 				"digest_channel":              strProp("Default channel ID for scheduled digests/heartbeats (defaults to briefing if present, else general)"),
 				"routes":                      map[string]any{"type": "object", "description": "Event type -> static stage-0 route overrides (null removes)"},
 				"channel_routes":              map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Ordered channel routing rules: [{event_prefix, source, subject, repo, channel_id}]"},
+				"ingress_rules":               map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Ordered deterministic ingress rules: [{id, name, enabled, match_query, sink, channel_id, priority}]"},
+				"triage":                      map[string]any{"type": "object", "description": "Cadenced Digest-first Triage config (enabled, interval_minutes, max_escalations_per_hour, min_salience_early_trigger, respect_quiet_hours, model)"},
 			}),
 		),
 		hitlPolicyToolSpec(),
@@ -895,12 +897,9 @@ func (e *Engine) execAssistantConfigUpdateTool(ctx context.Context, args map[str
 
 	var view ConfigView
 	if hasGlobalConfigPatch(args) {
-		var changes []string
-		view, changes, err = e.PatchConfig(ctx, args, verifyModels)
-		if err != nil {
+		if view, prep.changes, err = e.PatchConfig(ctx, args, verifyModels); err != nil {
 			return nil, err
 		}
-		prep.changes = changes
 	} else {
 		if verifyModels {
 			if err := e.probeCandidateModels(ctx, prep.next, prep.probeModels, prep.probeDecision); err != nil {
@@ -910,12 +909,10 @@ func (e *Engine) execAssistantConfigUpdateTool(ctx context.Context, args map[str
 		view = e.ConfigView()
 	}
 
-	var updatedChannelModel *string
 	if prep.channelModel != nil {
 		if err := e.applyChannelModelUpdate(ctx, tctx.ChannelID, prep.channelModel); err != nil {
 			return nil, err
 		}
-		updatedChannelModel = prep.channelModel
 	}
 
 	tctx.Config = e.Config()
@@ -925,9 +922,9 @@ func (e *Engine) execAssistantConfigUpdateTool(ctx context.Context, args map[str
 		"verified_models": verifyModels && (len(prep.probeModels) > 0 || prep.probeDecision != ""),
 		"config":          view,
 	}
-	if updatedChannelModel != nil {
+	if prep.channelModel != nil {
 		res["channel_id"] = tctx.ChannelID
-		res["channel_model"] = *updatedChannelModel
+		res["channel_model"] = *prep.channelModel
 	} else if tctx.ChannelID != "" && e.store != nil {
 		if ch, cErr := e.store.GetChannel(tctx.ChannelID); cErr == nil && ch != nil && strings.TrimSpace(ch.Model) != "" {
 			res["channel_model_override"] = ch.Model

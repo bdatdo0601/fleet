@@ -378,6 +378,7 @@ export function parseSettingsTab(tab: string) {
     tab === 'integrations' ||
     tab === 'sandbox' ||
     tab === 'alerts' ||
+    tab === 'triage' ||
     tab === 'timers'
   ) {
     return tab;

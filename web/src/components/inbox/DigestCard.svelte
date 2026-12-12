@@ -16,6 +16,11 @@
     onEscalate: (item: DigestItem, channel: string, note: string) => Promise<void>;
     onMuteSimilar: (item: DigestItem) => Promise<void>;
     onMarkUnread: (item: DigestItem) => Promise<void>;
+    onDigestAction?: (
+      item: DigestItem,
+      action: "open_thread" | "investigate" | "done" | "snooze",
+      opts?: { snoozeHours?: number }
+    ) => Promise<void>;
     onNavigate: (hash: string) => void;
     readObserver?: DigestReadObserver | null;
   }
@@ -28,6 +33,7 @@
     onEscalate,
     onMuteSimilar,
     onMarkUnread,
+    onDigestAction,
     onNavigate,
     readObserver = null,
   }: Props = $props();
@@ -182,10 +188,54 @@
       </ul>
     {/if}
 
+    {#if item.triage_note}
+      <div
+        class="text-xs text-text-soft bg-surface-2/60 border border-border-subtle rounded-[8px] px-2.5 py-1.5"
+      >
+        Triage: {item.triage_note}
+      </div>
+    {/if}
+
     <div class="flex flex-wrap gap-2 mt-0.5">
+      {#if onDigestAction}
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={busy}
+          onclick={() => void onDigestAction(item, "open_thread")}
+        >
+          Open thread
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={busy}
+          onclick={() => void onDigestAction(item, "investigate")}
+        >
+          Investigate
+        </button>
+        {#if (item.status || "").toLowerCase() !== "handled"}
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={busy}
+            onclick={() => void onDigestAction(item, "snooze", { snoozeHours: 4 })}
+          >
+            Snooze 4h
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={busy}
+            onclick={() => void onDigestAction(item, "done")}
+          >
+            Done
+          </button>
+        {/if}
+      {/if}
       <button
         type="button"
-        class={isUnreadStatus ? "btn btn-sm btn-primary" : "btn btn-sm"}
+        class={!onDigestAction && isUnreadStatus ? "btn btn-sm btn-primary" : "btn btn-sm"}
         disabled={busy}
         onclick={toggleEscalate}
       >

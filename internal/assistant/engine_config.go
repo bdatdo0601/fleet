@@ -103,10 +103,16 @@ func isZeroAlertingConfig(a AlertingConfig) bool {
 		a.DefaultPolicy.Notes == ""
 }
 
+func isZeroEventTriageConfig(t EventTriageConfig) bool {
+	return t.Enabled == nil && t.IntervalMinutes == 0 && t.MaxEscalationsPerHour == 0 &&
+		t.MinSalienceEarlyTrigger == 0 && t.RespectQuietHours == nil && t.Model == ""
+}
+
 func isZeroEventsConfig(ev EventsConfig) bool {
 	return ev.Enabled == nil && ev.QuietHoursStart == "" && ev.QuietHoursEnd == "" &&
 		ev.Timezone == "" && ev.WaitingDwellMinutes == 0 && ev.EscalationCooldownMinutes == 0 &&
-		len(ev.Routes) == 0 && len(ev.TrustRules) == 0 && len(ev.ChannelRoutes) == 0 &&
+		len(ev.Routes) == 0 && len(ev.TrustRules) == 0 && len(ev.IngressRules) == 0 && len(ev.ChannelRoutes) == 0 &&
+		isZeroEventTriageConfig(ev.Triage) &&
 		isZeroEventProactiveConfig(ev.Proactive) && isZeroAlertingConfig(ev.Alerting) && isZeroEventInboxConfig(ev.Inbox)
 }
 
@@ -162,6 +168,9 @@ func mergeOptionalSubconfigs(cur Config, next *Config) {
 	if isZeroEventsConfig(next.Events) {
 		next.Events = cur.Events
 	} else {
+		if isZeroEventTriageConfig(next.Events.Triage) {
+			next.Events.Triage = cur.Events.Triage
+		}
 		if isZeroEventProactiveConfig(next.Events.Proactive) {
 			next.Events.Proactive = cur.Events.Proactive
 		}

@@ -660,11 +660,8 @@ func TestNotifyJobRoutingActionsAndAutoTopicMatching(t *testing.T) {
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 803, Type: "github.ci.failed", Severity: "error", Source: "github", Subject: "github:org/repo@staging", Title: "Staging flake",
 	})
-	eng.routerMu.Lock()
-	batchAfterIgnore := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if batchAfterIgnore != 0 {
-		t.Fatalf("expected ignored event not to enter pendingBatch, got %d", batchAfterIgnore)
+	if unreadAfterIgnore := eng.store.CountUnreadDigestItems(); unreadAfterIgnore != 0 {
+		t.Fatalf("expected ignored event not to enter unread digest, got %d", unreadAfterIgnore)
 	}
 	if updatedIgn, _ := eng.store.GetNotifyJob(ignJob.ID); updatedIgn.TriggerCount != 1 {
 		t.Fatalf("expected ignore job TriggerCount=1, got %+v", updatedIgn)

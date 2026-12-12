@@ -89,9 +89,26 @@ function describeHandledDisposition(item: DigestItem, ch: string) {
   } satisfies DigestDispositionBadge;
 }
 
+function formatHeldUntilTime(raw?: string) {
+  if (!raw) {
+    return '';
+  }
+
+  const ts = Date.parse(raw);
+
+  if (Number.isNaN(ts) || ts <= Date.now()) {
+    return '';
+  }
+
+  const d = new Date(ts);
+
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
 export function describeDigestDisposition(item: DigestItem, isRead: boolean) {
   const st = (item.status || '').toLowerCase();
   const ch = item.escalated_channel || item.suggested_channel || 'general';
+  const heldUntil = formatHeldUntilTime(item.hold_until);
 
   switch (st) {
     case 'escalated':
@@ -107,9 +124,18 @@ export function describeDigestDisposition(item: DigestItem, isRead: boolean) {
       } satisfies DigestDispositionBadge;
     }
 
-    default:
+    default: {
+      if (heldUntil) {
+        return {
+          label: `Held until ${heldUntil}`,
+          variant: 'warn',
+          targetHash: undefined,
+        } satisfies DigestDispositionBadge;
+      }
+
       return isRead
         ? ({ label: 'Read', variant: 'neutral' } satisfies DigestDispositionBadge)
         : null;
+    }
   }
 }

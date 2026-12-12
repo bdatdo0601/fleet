@@ -847,6 +847,9 @@ func (e *Engine) dispatchDiscordCustomID(ctx context.Context, tok string, cfg Di
 	case strings.HasPrefix(inter.Data.CustomID, "fleet_mute:"):
 		e.handleDiscordTopicActionInteraction(ctx, tok, cfg, api, inter, strings.TrimPrefix(inter.Data.CustomID, "fleet_mute:"), "mute", 0, "Muted")
 		return true
+	case strings.HasPrefix(inter.Data.CustomID, "triage:"):
+		e.handleDiscordTriageInteraction(ctx, tok, cfg, api, inter, strings.TrimPrefix(inter.Data.CustomID, "triage:"))
+		return true
 	default:
 		return false
 	}
@@ -1503,6 +1506,9 @@ func summarizeDiscordWidgetActionStatus(widgets []WidgetPayload) (status, label 
 }
 
 func buildResolvedDiscordChoiceRows(msg Message, deepLink string) []map[string]any {
+	if messageHasTriageBriefingWidget(msg.Widgets) {
+		return buildDiscordTriageBriefingRows(msg, deepLink)
+	}
 	entries := extractDiscordWidgetChoiceEntries(msg.ID, msg.Widgets)
 	var rows []map[string]any
 	if len(entries) > 0 {
@@ -2284,25 +2290,7 @@ func (e *Engine) syncDiscordWidgetActions(ctx context.Context, msgs []Message, s
 	api := e.discordClient()
 	cleanSkip := strings.TrimSpace(skipExternalID)
 	for _, ref := range refs {
-		if cleanSkip != "" && ref.ExternalID == cleanSkip {
-			continue
-		}
-		msg, ok := msgByID[ref.MessageID]
-		if !ok {
-			continue
-		}
-		if !ref.HasComponents && !hasActionableChoiceWidgets(msg.Widgets) {
-			continue
-		}
-		discChID := cmp.Or(strings.TrimSpace(ref.ExternalChannelID), strings.TrimSpace(cfg.Discord.Channels[ref.ChannelID]))
-		if discChID == "" {
-			continue
-		}
-		deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, msg.ChannelID, msg.TopicID, msg.ID)
-		rows := buildResolvedDiscordChoiceRows(msg, deepLink)
-		if editErr := api.EditMessage(reqCtx, tok, discChID, ref.ExternalID, map[string]any{"components": rows}); editErr != nil && !isDiscordNotFoundErr(editErr) {
-			e.warnErr("discord widget action sync edit failed", editErr, "message_id", msg.ID, "discord_message_id", ref.ExternalID)
-		}
+		e.syncSingleDiscordWidgetRef(reqCtx, cfg, tok, api, msgByID, ref, cleanSkip)
 	}
 }
 

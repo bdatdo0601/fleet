@@ -672,6 +672,12 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	if rawChannelRoutes, has := args["channel_routes"]; has {
 		ev["channel_routes"] = rawChannelRoutes
 	}
+	if rawIngressRules, has := args["ingress_rules"]; has {
+		ev["ingress_rules"] = rawIngressRules
+	}
+	if rawTriage, ok := args["triage"].(map[string]any); ok {
+		ev["triage"] = rawTriage
+	}
 	if pro := buildProactiveAlertPatch(args); len(pro) > 0 {
 		ev["proactive"] = pro
 	}
@@ -702,6 +708,8 @@ func (e *Engine) execAssistantConfigAlertsTool(ctx context.Context, args map[str
 			"waiting_dwell_minutes":       cfg.Events.WaitingDwellMinutes,
 			"escalation_cooldown_minutes": cfg.Events.EscalationCooldownMinutes,
 			"proactive":                   cfg.Events.Proactive,
+			"triage":                      cfg.Events.Triage,
+			"ingress_rules":               cfg.Events.IngressRules,
 			"routes":                      cfg.Events.Routes,
 			"channel_routes":              cfg.Events.ChannelRoutes,
 			"discord_alerting": map[string]any{

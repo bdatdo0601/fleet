@@ -201,24 +201,39 @@ func TestTopicConversationBindingsMergeAndLifecycleEvents(t *testing.T) {
 
 func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 	t.Parallel()
-	var seenBatchEvents []string
+	var seenPrompt string
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
-			var body struct {
-				State struct {
-					Events []map[string]any `json:"events"`
-				} `json:"state"`
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			var req struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			for _, ev := range body.State.Events {
-				if tp, _ := ev["type"].(string); tp != "" {
-					seenBatchEvents = append(seenBatchEvents, tp)
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var payload struct {
+				Cards []struct {
+					ID string `json:"id"`
+				} `json:"cards"`
+			}
+			for _, m := range req.Messages {
+				seenPrompt += "\n" + m.Content
+				if m.Role == "user" {
+					_ = json.Unmarshal([]byte(m.Content), &payload)
 				}
 			}
+			decs := make([]map[string]any, 0, len(payload.Cards))
+			for _, c := range payload.Cards {
+				decs = append(decs, map[string]any{
+					"id":          c.ID,
+					"action":      "handled",
+					"channel":     "work",
+					"triage_note": "Resolved by self reply",
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"action": map[string]any{"value": "sleep", "prob": 0.95},
-				},
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
 			return
 		}
@@ -232,60 +247,60 @@ func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Proactive = EventProactiveConfig{
-		BatchDebounceSeconds: 120,
-		BatchMaxWaitMinutes:  10,
-		SalienceThreshold:    5.0,
-		MaxWakesPerHour:      4,
-	}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-	// 1. DM buffered, then cancelled immediately by self resolution reaction.
-	eng.enqueueProactiveBatch(events.Event{
+	// 1. DM staged in digest, then cancelled immediately by self resolution reaction.
+	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:work:D1:100.1", "DM from Alice", "", "digest", []events.Event{{
 		ID: 1, Type: "slack.dm", Severity: "warn", Source: "plugin:slacker",
 		Subject: "slack:work:D1:100.1", Title: "DM from Alice",
 		Payload: makeConvPayload("slack", "work", "D1", "im", "", "100.1", "100.1", "dm", map[string]any{"is_dm": true}),
-	}, t0)
-	if !eng.handlePendingBatchConversationUpdate(events.Event{
+	}}, "warn"); err != nil {
+		t.Fatal(err)
+	}
+	evRes := events.Event{
 		ID: 2, Type: "slack.reaction", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:D1:100.1",
 		Payload: makeConvPayload("slack", "work", "D1", "im", "", "100.1", "100.1", "reaction", map[string]any{"is_self": true, "is_resolution": true, "reaction": "white_check_mark"}),
-	}, t0.Add(10*time.Second)) {
-		t.Fatal("expected self resolution reaction to cancel buffered DM")
 	}
-	eng.routerMu.Lock()
-	batchLen := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if batchLen != 0 {
-		t.Fatalf("expected pendingBatch cleared after cancel, got %d", batchLen)
+	convRes, _ := extractConversationPayload(evRes)
+	if !eng.handlePendingDigestConversationUpdate(evRes, convRes, t0.Add(10*time.Second)) {
+		t.Fatal("expected self resolution reaction to resolve unread DM digest")
+	}
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected unread digest cleared after cancel, got %d", unread)
 	}
 
-	// 2. DM buffered, then self reply attaches to pendingBatch and System-1 sees both events and returns sleep.
-	eng.enqueueProactiveBatch(events.Event{
+	// 2. DM staged in digest, then self reply attaches bullet and Triage sweep sees both and marks handled.
+	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:work:D2:200.1", "DM from Bob", "", "digest", []events.Event{{
 		ID: 3, Type: "slack.dm", Severity: "warn", Source: "plugin:slacker",
 		Subject: "slack:work:D2:200.1", Title: "DM from Bob", Summary: "Can you approve?",
 		Payload: makeConvPayload("slack", "work", "D2", "im", "", "200.1", "200.1", "dm", map[string]any{"is_dm": true}),
-	}, t0)
-	if !eng.handlePendingBatchConversationUpdate(events.Event{
+	}}, "warn"); err != nil {
+		t.Fatal(err)
+	}
+	evReply := events.Event{
 		ID: 4, Type: "slack.self", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:D2:200.2", Summary: "Approved!",
 		Payload: makeConvPayload("slack", "work", "D2", "im", "", "200.2", "200.2", "self", map[string]any{"is_self": true}),
-	}, t0.Add(20*time.Second)) {
-		t.Fatal("expected self reply to attach to pendingBatch")
 	}
-	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(3*time.Minute), false) {
-		t.Fatal("expected batch flush to run")
+	convReply, _ := extractConversationPayload(evReply)
+	if !eng.handlePendingDigestConversationUpdate(evReply, convReply, t0.Add(20*time.Second)) {
+		t.Fatal("expected self reply to attach to unread DM digest")
 	}
-	if len(seenBatchEvents) != 2 || seenBatchEvents[0] != "slack.dm" || seenBatchEvents[1] != "slack.self" {
-		t.Fatalf("expected System-1 to see [slack.dm, slack.self], got %+v", seenBatchEvents)
+	st := eng.RunTriageSweep(t.Context(), t0.Add(3*time.Minute), TriageSweepOptions{Force: true})
+	if st.HandledCount == 0 {
+		t.Fatalf("expected triage sweep to mark item handled, got %+v", st)
+	}
+	if !strings.Contains(seenPrompt, "DM from Bob") || !strings.Contains(seenPrompt, "Approved!") {
+		t.Fatalf("expected Triage prompt to see DM and self reply, got: %s", seenPrompt)
 	}
 	queued, _ := eng.store.ListInbox("queued", 10)
 	if len(queued) != 0 {
-		t.Fatalf("expected sleep decision to enqueue 0 inbox items, got %+v", queued)
+		t.Fatalf("expected handled decision to enqueue 0 inbox items, got %+v", queued)
 	}
 }
 
@@ -770,8 +785,8 @@ func TestConversationDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 	}
 	eng.HandleBusEvent(t.Context(), deleg1)
 
-	if len(eng.pendingBatch) != 0 {
-		t.Fatalf("expected delegation to bypass pendingBatch, got %d", len(eng.pendingBatch))
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected delegation to bypass unread digest, got %d", unread)
 	}
 	inbox, err := eng.store.ListInbox("queued", 10)
 	if err != nil || len(inbox) != 1 {

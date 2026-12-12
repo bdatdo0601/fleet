@@ -9,6 +9,7 @@
   import InboxDigestSection from "../components/inbox/InboxDigestSection.svelte";
   import InboxQueueSection from "../components/inbox/InboxQueueSection.svelte";
   import NotifyJobsSection from "../components/inbox/NotifyJobsSection.svelte";
+  import TriageToolbar from "../components/inbox/TriageToolbar.svelte";
   import AlertBanner from "../components/ui/AlertBanner.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
   import FilterChips from "../components/ui/FilterChips.svelte";
@@ -340,6 +341,7 @@
           [
             "attention_updated",
             "digest_updated",
+            "triage_updated",
             "inbox_updated",
             "notify_jobs_updated",
             "session_progress",
@@ -471,6 +473,9 @@
   {:else if feed === null}
     <EmptyState description="Loading Attention Inbox…" />
   {:else if !hasAny}
+    {#if activeTab === "digest"}
+      <TriageToolbar onRefresh={refreshAfterAction} onNavigate={doNavigate} />
+    {/if}
     <EmptyState>
       {#if activeTab === "mutes"}
         No active snoozes or mutes.

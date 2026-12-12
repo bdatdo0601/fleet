@@ -49,6 +49,7 @@
   import SettingsModelsTab from "./settings/SettingsModelsTab.svelte";
   import SettingsSandboxTab from "./settings/SettingsSandboxTab.svelte";
   import SettingsTimersTab from "./settings/SettingsTimersTab.svelte";
+  import SettingsTriageTab from "./settings/SettingsTriageTab.svelte";
   import { loadMCPStatusData } from "./settings/settingsActions";
 
   interface Props {
@@ -311,6 +312,11 @@
           bind:notifRefsTextareaEl
           onNavigateTo={navigateTo}
           onSubmit={() => void handleSave()}
+        />
+        <SettingsTriageTab
+          active={activeTab === "triage"}
+          bind:form
+          onRefresh={onSaved}
         />
         <SettingsTimersTab
           active={activeTab === "timers"}
