@@ -23,29 +23,40 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            mobile/nebulanet/go.sum
-      - id: lint-tools-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          cache: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/fleet-ci-tools/bin
-          key: lint-tools-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-golangci2.15.0-deadcode0.53.0
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fleet-ci-tools/lint-bin
+          key: lint-tools-v2-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-golangci2.15.0-deadcode0.53.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gocache-lint
+          key: gocache-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-pr
+          restore-keys: |
+            gocache-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-
+            gocache-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/golangci-lint
-          key: golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-${{ github.sha }}
+          key: golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-pr
           restore-keys: |
             golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-
             golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
       - name: Install lint dependencies
         run: |
           set -euo pipefail
-          TOOL_BIN="$HOME/.cache/fleet-ci-tools/bin"
+          TOOL_BIN="$HOME/.cache/fleet-ci-tools/lint-bin"
           mkdir -p "$TOOL_BIN"
           echo "$TOOL_BIN" >> "$GITHUB_PATH"
           if [[ ! -x "$TOOL_BIN/deadcode" ]]; then
-            GOBIN="$TOOL_BIN" go install golang.org/x/tools/cmd/deadcode@v0.53.0
+            GOMODCACHE="${RUNNER_TEMP}/tool-modcache" GOCACHE="${RUNNER_TEMP}/tool-gocache" GOBIN="$TOOL_BIN" \
+              go install golang.org/x/tools/cmd/deadcode@v0.53.0
           fi
           if [[ ! -x "$TOOL_BIN/golangci-lint" ]]; then
             curl -sSfL -o /tmp/golangci-lint.tar.gz \
@@ -57,6 +68,8 @@ jobs:
             sudo apt-get update && sudo apt-get install -y shellcheck
           fi
       - name: Run Go & shell lint
+        env:
+          GOCACHE: ${{ runner.temp }}/gocache-lint
         run: make lint-go
 
   lint-web:
@@ -72,9 +85,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: web/node_modules
           key: web-node-modules-${{ runner.os }}-node22-${{ hashFiles('web/package-lock.json') }}
@@ -104,30 +115,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            mobile/nebulanet/go.sum
+          cache: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gocache-test-race
+          key: gocache-test-race-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}-pr
+          restore-keys: |
+            gocache-test-race-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}-
+            gocache-test-race-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: web/node_modules
           key: web-node-modules-${{ runner.os }}-node22-${{ hashFiles('web/package-lock.json') }}
-      - id: test-tools-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/fleet-ci-tools/bin
-          key: test-tools-${{ runner.os }}-nebula1.12.0
+          path: ~/.cache/fleet-ci-tools/test-bin
+          key: test-tools-v2-${{ runner.os }}-nebula1.12.0
       - name: Install test dependencies
         run: |
           set -euo pipefail
-          TOOL_BIN="$HOME/.cache/fleet-ci-tools/bin"
+          TOOL_BIN="$HOME/.cache/fleet-ci-tools/test-bin"
           mkdir -p "$TOOL_BIN"
           echo "$TOOL_BIN" >> "$GITHUB_PATH"
           if [[ ! -x "$TOOL_BIN/nebula" || ! -x "$TOOL_BIN/nebula-cert" ]]; then
@@ -139,6 +159,8 @@ jobs:
       - name: Build embedded web assets
         run: make web-build
       - name: Run Go tests
+        env:
+          GOCACHE: ${{ runner.temp }}/gocache-test-race
         run: |
           set -euo pipefail
           go test -race -count=1 -timeout 300s ./...
@@ -157,9 +179,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: web/node_modules
           key: web-node-modules-${{ runner.os }}-node22-${{ hashFiles('web/package-lock.json') }}
@@ -180,8 +200,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - id: tla-tools-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fleet-ci-tools/tla
           key: tla-tools-${{ runner.os }}-v1.8.0-f2f243b0
@@ -192,16 +211,8 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     concurrency:
-      group: build-${{ matrix.arch }}-pr-${{ github.event.pull_request.number }}
+      group: build-pr-${{ github.event.pull_request.number }}
       cancel-in-progress: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            build_sign: true
-          - arch: amd64
-            build_sign: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -210,28 +221,32 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache-dependency-path: go.sum
+          cache: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gocache-build
+          key: gocache-build-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-pr
+          restore-keys: |
+            gocache-build-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            gocache-build-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: web/node_modules
           key: web-node-modules-${{ runner.os }}-node22-${{ hashFiles('web/package-lock.json') }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/darwin-gocache
-          key: build-gocache-${{ runner.os }}-${{ matrix.arch }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            build-gocache-${{ runner.os }}-${{ matrix.arch }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
-            build-gocache-${{ runner.os }}-${{ matrix.arch }}-go${{ steps.go.outputs.go-version }}-
       - name: Build embedded web assets
         run: make web-build
       - name: Build
         env:
-          GOCACHE: ${{ runner.temp }}/darwin-gocache
+          GOCACHE: ${{ runner.temp }}/gocache-build
         run: |
           set -euo pipefail
           COMMIT="$(git rev-parse --short=7 HEAD)"
@@ -239,16 +254,15 @@ jobs:
           BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           PKG=github.com/bdatdo0601/fleet/internal/version
           LDFLAGS="-s -w -X ${PKG}.Commit=${COMMIT} -X ${PKG}.BuiltAt=${BUILT_AT} -X ${PKG}.ReleaseSeq=${SEQ}"
-          CGO_ENABLED=0 GOOS=darwin GOARCH="${{ matrix.arch }}" go build -trimpath -ldflags "$LDFLAGS" \
-            -o "${RUNNER_TEMP}/fleet-darwin-${{ matrix.arch }}" ./cmd/fleet & p1=$!
-          if [[ "${{ matrix.build_sign }}" == "true" ]]; then
-            CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/release-sign" ./cmd/release-sign & p2=$!
-          fi
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" \
+            -o "${RUNNER_TEMP}/fleet-darwin-arm64" ./cmd/fleet & p1=$!
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" \
+            -o "${RUNNER_TEMP}/fleet-darwin-amd64" ./cmd/fleet & p2=$!
+          CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/release-sign" ./cmd/release-sign & p3=$!
           rc=0
           wait "$p1" || rc=1
-          if [[ "${{ matrix.build_sign }}" == "true" ]]; then
-            wait "$p2" || rc=1
-          fi
+          wait "$p2" || rc=1
+          wait "$p3" || rc=1
           exit "$rc"
 
   check:
@@ -262,6 +276,292 @@ jobs:
             echo "lint-go=${{ needs.lint-go.result }} lint-web=${{ needs.lint-web.result }} test-go=${{ needs.test-go.result }} web-test=${{ needs.web-test.result }} tla=${{ needs.tla.result }} build=${{ needs.build.result }}" >&2
             exit 1
           fi
+
+  warm-caches:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: warm-caches
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - id: cache-meta
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - id: check-gomod
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}
+      - id: check-lint-tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ~/.cache/fleet-ci-tools/lint-bin
+          key: lint-tools-v2-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-golangci2.15.0-deadcode0.53.0
+      - id: check-test-tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ~/.cache/fleet-ci-tools/test-bin
+          key: test-tools-v2-${{ runner.os }}-nebula1.12.0
+      - id: check-tla-tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ~/.cache/fleet-ci-tools/tla
+          key: tla-tools-${{ runner.os }}-v1.8.0-f2f243b0
+      - id: check-web-node-modules
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: web/node_modules
+          key: web-node-modules-${{ runner.os }}-node22-${{ hashFiles('web/package-lock.json') }}
+      - id: check-gocache-lint
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ${{ runner.temp }}/gocache-lint
+          key: gocache-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-${{ steps.cache-meta.outputs.week }}
+      - id: check-golangci-lint
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-${{ steps.cache-meta.outputs.week }}
+      - id: check-gocache-test-race
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ${{ runner.temp }}/gocache-test-race
+          key: gocache-test-race-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}-${{ steps.cache-meta.outputs.week }}
+      - id: check-gocache-build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ${{ runner.temp }}/gocache-build
+          key: gocache-build-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ steps.cache-meta.outputs.week }}
+      - id: need
+        env:
+          HIT_GOMOD: ${{ steps.check-gomod.outputs.cache-hit }}
+          HIT_LINT_TOOLS: ${{ steps.check-lint-tools.outputs.cache-hit }}
+          HIT_GOCACHE_LINT: ${{ steps.check-gocache-lint.outputs.cache-hit }}
+          HIT_GOLANGCI_LINT: ${{ steps.check-golangci-lint.outputs.cache-hit }}
+          HIT_GOCACHE_TEST_RACE: ${{ steps.check-gocache-test-race.outputs.cache-hit }}
+          HIT_GOCACHE_BUILD: ${{ steps.check-gocache-build.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          go_work=false
+          if [[ "$HIT_GOMOD" != "true" || "$HIT_GOCACHE_LINT" != "true" || "$HIT_GOLANGCI_LINT" != "true" || "$HIT_GOCACHE_TEST_RACE" != "true" || "$HIT_GOCACHE_BUILD" != "true" ]]; then
+            go_work=true
+          fi
+          lint_bin=false
+          lint_warm=false
+          if [[ "$HIT_GOCACHE_LINT" != "true" || "$HIT_GOLANGCI_LINT" != "true" ]]; then
+            lint_warm=true
+            lint_bin=true
+          elif [[ "$HIT_LINT_TOOLS" != "true" ]]; then
+            lint_bin=true
+          fi
+          {
+            echo "go_work=$go_work"
+            echo "lint_bin=$lint_bin"
+            echo "lint_warm=$lint_warm"
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore gomod cache
+        if: steps.need.outputs.go_work == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
+      - name: Download Go modules
+        if: steps.check-gomod.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          go mod download
+          (cd mobile/nebulanet && go mod download)
+      - name: Save gomod cache
+        if: steps.check-gomod.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}
+      - name: Restore lint tools cache
+        if: steps.need.outputs.lint_bin == 'true' && steps.check-lint-tools.outputs.cache-hit == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fleet-ci-tools/lint-bin
+          key: lint-tools-v2-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-golangci2.15.0-deadcode0.53.0
+      - name: Install lint tools
+        if: steps.check-lint-tools.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TOOL_BIN="$HOME/.cache/fleet-ci-tools/lint-bin"
+          mkdir -p "$TOOL_BIN"
+          GOMODCACHE="${RUNNER_TEMP}/tool-modcache" GOCACHE="${RUNNER_TEMP}/tool-gocache" GOBIN="$TOOL_BIN" \
+            go install golang.org/x/tools/cmd/deadcode@v0.53.0
+          curl -sSfL -o /tmp/golangci-lint.tar.gz \
+            https://github.com/golangci/golangci-lint/releases/download/v2.15.0/golangci-lint-2.15.0-linux-amd64.tar.gz
+          echo "9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea  /tmp/golangci-lint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/golangci-lint.tar.gz --strip-components=1 -C "$TOOL_BIN" golangci-lint-2.15.0-linux-amd64/golangci-lint
+          rm -f /tmp/golangci-lint.tar.gz
+      - name: Save lint tools cache
+        if: steps.check-lint-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fleet-ci-tools/lint-bin
+          key: lint-tools-v2-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-golangci2.15.0-deadcode0.53.0
+      - name: Install test tools
+        if: steps.check-test-tools.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TOOL_BIN="$HOME/.cache/fleet-ci-tools/test-bin"
+          mkdir -p "$TOOL_BIN"
+          curl -sSfL -o /tmp/nebula.tar.gz \
+            https://github.com/slackhq/nebula/releases/download/v1.12.0/nebula-linux-amd64.tar.gz
+          echo "44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  /tmp/nebula.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/nebula.tar.gz -C "$TOOL_BIN" nebula nebula-cert
+          rm -f /tmp/nebula.tar.gz
+      - name: Save test tools cache
+        if: steps.check-test-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fleet-ci-tools/test-bin
+          key: test-tools-v2-${{ runner.os }}-nebula1.12.0
+      - name: Install TLA+ tools
+        if: steps.check-tla-tools.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TLA_SHA="f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a"
+          TLA_DIR="$HOME/.cache/fleet-ci-tools/tla"
+          TLA_JAR="$TLA_DIR/tla2tools-${TLA_SHA}.jar"
+          mkdir -p "$TLA_DIR"
+          curl -sSfL -o "$TLA_JAR" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "${TLA_SHA}  ${TLA_JAR}" | sha256sum -c -
+      - name: Save TLA+ tools cache
+        if: steps.check-tla-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fleet-ci-tools/tla
+          key: tla-tools-${{ runner.os }}-v1.8.0-f2f243b0
+      - name: Set up Node for web cache
+        if: steps.check-web-node-modules.outputs.cache-hit != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install web dependencies
+        if: steps.check-web-node-modules.outputs.cache-hit != 'true'
+        run: make web-install
+      - name: Save web node_modules cache
+        if: steps.check-web-node-modules.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: web/node_modules
+          key: web-node-modules-${{ runner.os }}-node22-${{ hashFiles('web/package-lock.json') }}
+      - name: Restore prior gocache-lint
+        if: steps.need.outputs.lint_warm == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gocache-lint
+          key: gocache-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-${{ steps.cache-meta.outputs.week }}
+          restore-keys: |
+            gocache-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-
+            gocache-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
+      - name: Restore prior golangci-lint cache
+        if: steps.need.outputs.lint_warm == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-${{ steps.cache-meta.outputs.week }}
+          restore-keys: |
+            golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-
+            golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
+      - name: Warm golangci-lint caches
+        if: steps.need.outputs.lint_warm == 'true'
+        env:
+          GOCACHE: ${{ runner.temp }}/gocache-lint
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cache/fleet-ci-tools/lint-bin:$PATH"
+          golangci-lint run --issues-exit-code=0 ./...
+          (cd mobile/nebulanet && golangci-lint run --issues-exit-code=0 --config ../../.golangci.yml ./...)
+      - name: Save gocache-lint
+        if: steps.check-gocache-lint.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gocache-lint
+          key: gocache-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-${{ steps.cache-meta.outputs.week }}
+      - name: Save golangci-lint cache
+        if: steps.check-golangci-lint.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum', '.golangci.yml') }}-${{ steps.cache-meta.outputs.week }}
+      - name: Restore prior gocache-test-race
+        if: steps.check-gocache-test-race.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gocache-test-race
+          key: gocache-test-race-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}-${{ steps.cache-meta.outputs.week }}
+          restore-keys: |
+            gocache-test-race-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}-
+            gocache-test-race-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
+      - name: Warm race test Go build cache
+        if: steps.check-gocache-test-race.outputs.cache-hit != 'true'
+        env:
+          GOCACHE: ${{ runner.temp }}/gocache-test-race
+        run: |
+          set -euo pipefail
+          go test -race -exec=true ./...
+          (cd mobile/nebulanet && go test -race -exec=true ./...)
+      - name: Save gocache-test-race
+        if: steps.check-gocache-test-race.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gocache-test-race
+          key: gocache-test-race-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'mobile/nebulanet/go.sum') }}-${{ steps.cache-meta.outputs.week }}
+      - name: Restore prior gocache-build
+        if: steps.check-gocache-build.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gocache-build
+          key: gocache-build-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ steps.cache-meta.outputs.week }}
+          restore-keys: |
+            gocache-build-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            gocache-build-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-
+      - name: Warm cross-compile Go build cache
+        if: steps.check-gocache-build.outputs.cache-hit != 'true'
+        env:
+          GOCACHE: ${{ runner.temp }}/gocache-build
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o "${RUNNER_TEMP}/warm-arm64" ./cmd/fleet & p1=$!
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -o "${RUNNER_TEMP}/warm-amd64" ./cmd/fleet & p2=$!
+          CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/warm-release-sign" ./cmd/release-sign & p3=$!
+          rc=0
+          wait "$p1" || rc=1
+          wait "$p2" || rc=1
+          wait "$p3" || rc=1
+          rm -f "${RUNNER_TEMP}/warm-arm64" "${RUNNER_TEMP}/warm-amd64" "${RUNNER_TEMP}/warm-release-sign"
+          exit "$rc"
+      - name: Save gocache-build
+        if: steps.check-gocache-build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gocache-build
+          key: gocache-build-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ steps.cache-meta.outputs.week }}
 
   # Builds and tests the release artifacts without signing secrets or write permissions.
   release-build:
