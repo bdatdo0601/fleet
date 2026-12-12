@@ -207,3 +207,104 @@ func TestWrapHTTPHandlerIngressEgress(t *testing.T) {
 		t.Fatalf("unexpected egress metric: %s", metrics)
 	}
 }
+
+func TestHoseRecordPluginStoreOp(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	var mu sync.Mutex
+	var gotMetrics []string
+	var gotLogs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/import/prometheus":
+			gotMetrics = append(gotMetrics, string(raw))
+		case "/insert/jsonline":
+			gotLogs = append(gotLogs, string(raw))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	plugDir := filepath.Join(stateDir, "plugins", "observability")
+	_ = os.MkdirAll(plugDir, 0o755)
+	_ = os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(`{"name":"observability","version":"1.0.0","service":{"upstream":"`+srv.URL+`"}}`), 0o600)
+
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	h := NewHose(HoseOpts{
+		StateDir:      stateDir,
+		FlushInterval: time.Hour,
+		NowFn:         func() time.Time { return now },
+	})
+	defer h.Close()
+
+	h.RecordPluginStoreOp(PluginStoreOpEvent{
+		Plugin:     "big-boi",
+		Collection: "feed_sources",
+		RecordID:   "src-1",
+		Action:     "upserted",
+		Changed:    true,
+		Duration:   15 * time.Millisecond,
+	})
+	h.RecordPluginStoreOp(PluginStoreOpEvent{
+		Plugin:     "big-boi",
+		Collection: "feed_sources",
+		RecordID:   "src-1",
+		Action:     "upserted",
+		Changed:    false,
+		Duration:   5 * time.Millisecond,
+	})
+	h.RecordPluginStoreOp(PluginStoreOpEvent{
+		Plugin:     "big-boi",
+		Collection: "feed_sources",
+		RecordID:   "bad-1",
+		Action:     "upserted",
+		Changed:    false,
+		Duration:   2 * time.Millisecond,
+		Err:        "schema validation failed",
+	})
+	h.RecordPluginStoreOp(PluginStoreOpEvent{
+		Plugin:     "big-boi",
+		Collection: "feed_sources",
+		RecordID:   "src-1",
+		Action:     "deleted",
+		Changed:    true,
+		Duration:   8 * time.Millisecond,
+	})
+	if err := h.Flush(context.Background()); err != nil {
+		t.Fatalf("flush store ops: %v", err)
+	}
+
+	mu.Lock()
+	metrics := strings.Join(gotMetrics, "\n")
+	logs := strings.Join(gotLogs, "\n")
+	mu.Unlock()
+
+	for _, want := range []string{
+		`fleet_plugin_store_ops_total{plugin="big-boi",collection="feed_sources",action="upserted",changed="true",status="ok"} 1`,
+		`fleet_plugin_store_ops_total{plugin="big-boi",collection="feed_sources",action="upserted",changed="false",status="ok"} 1`,
+		`fleet_plugin_store_ops_total{plugin="big-boi",collection="feed_sources",action="upserted",changed="false",status="error"} 1`,
+		`fleet_plugin_store_ops_total{plugin="big-boi",collection="feed_sources",action="deleted",changed="true",status="ok"} 1`,
+		`fleet_plugin_store_op_duration_seconds_sum{plugin="big-boi",collection="feed_sources",action="upserted",status="ok"}`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("expected metric %q in:\n%s", want, metrics)
+		}
+	}
+
+	logLines := strings.Split(strings.TrimSpace(logs), "\n")
+	if len(logLines) != 3 {
+		t.Fatalf("expected 3 log lines (changed upsert, error, delete; no-op omitted), got %d:\n%s", len(logLines), logs)
+	}
+	if !strings.Contains(logs, `"_msg":"plugin store upserted feed_sources/src-1"`) ||
+		!strings.Contains(logs, `"_msg":"plugin store upserted feed_sources/bad-1 failed: schema validation failed"`) ||
+		!strings.Contains(logs, `"_msg":"plugin store deleted feed_sources/src-1"`) {
+		t.Fatalf("unexpected store logs:\n%s", logs)
+	}
+}

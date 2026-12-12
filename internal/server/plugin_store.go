@@ -13,6 +13,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
@@ -257,6 +258,13 @@ func handlePluginStoreGet(mgr *pluginStoreManager) func(http.ResponseWriter, *ht
 	}
 }
 
+func recordPluginStoreOp(fleet *core.Fleet, ev observability.PluginStoreOpEvent) {
+	if fleet == nil {
+		return
+	}
+	observability.DefaultHose(fleet.Root).RecordPluginStoreOp(ev)
+}
+
 func handlePluginStoreUpsert(fleet *core.Fleet, mgr *pluginStoreManager) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		st, inst, err := mgr.open(r.PathValue("name"))
@@ -272,10 +280,28 @@ func handlePluginStoreUpsert(fleet *core.Fleet, mgr *pluginStoreManager) func(ht
 		}
 		collection := r.PathValue("collection")
 		id := r.PathValue("id")
+		start := time.Now()
 		rec, changed, err := st.Upsert(collection, id, data)
 		if err != nil {
+			recordPluginStoreOp(fleet, observability.PluginStoreOpEvent{
+				Plugin:     inst.Manifest.Name,
+				Collection: strings.ToLower(strings.TrimSpace(collection)),
+				RecordID:   strings.TrimSpace(id),
+				Action:     "upserted",
+				Changed:    false,
+				Duration:   time.Since(start),
+				Err:        err.Error(),
+			})
 			return mapPluginStoreErr(err)
 		}
+		recordPluginStoreOp(fleet, observability.PluginStoreOpEvent{
+			Plugin:     inst.Manifest.Name,
+			Collection: rec.Collection,
+			RecordID:   rec.ID,
+			Action:     "upserted",
+			Changed:    changed,
+			Duration:   time.Since(start),
+		})
 		if changed && shouldEmitPluginStoreEvent(inst, rec.Collection) {
 			publishPluginStoreEvent(fleet, inst, rec.Collection, rec.ID, "upserted", rec.Data)
 		}
@@ -292,17 +318,36 @@ func handlePluginStoreDelete(fleet *core.Fleet, mgr *pluginStoreManager) func(ht
 		}
 		collection := r.PathValue("collection")
 		id := r.PathValue("id")
+		colName := strings.ToLower(strings.TrimSpace(collection))
+		cleanID := strings.TrimSpace(id)
+		start := time.Now()
 		if err := st.Delete(collection, id); err != nil {
+			recordPluginStoreOp(fleet, observability.PluginStoreOpEvent{
+				Plugin:     inst.Manifest.Name,
+				Collection: colName,
+				RecordID:   cleanID,
+				Action:     "deleted",
+				Changed:    false,
+				Duration:   time.Since(start),
+				Err:        err.Error(),
+			})
 			return mapPluginStoreErr(err)
 		}
-		colName := strings.ToLower(strings.TrimSpace(collection))
+		recordPluginStoreOp(fleet, observability.PluginStoreOpEvent{
+			Plugin:     inst.Manifest.Name,
+			Collection: colName,
+			RecordID:   cleanID,
+			Action:     "deleted",
+			Changed:    true,
+			Duration:   time.Since(start),
+		})
 		if shouldEmitPluginStoreEvent(inst, colName) {
-			publishPluginStoreEvent(fleet, inst, colName, strings.TrimSpace(id), "deleted", nil)
+			publishPluginStoreEvent(fleet, inst, colName, cleanID, "deleted", nil)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"deleted":    true,
 			"collection": colName,
-			"id":         strings.TrimSpace(id),
+			"id":         cleanID,
 		})
 		return nil
 	}
