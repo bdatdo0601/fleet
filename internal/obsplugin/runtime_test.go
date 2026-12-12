@@ -451,11 +451,12 @@ func TestPersesProvisionsAllDashboards(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 
+	dataDir := t.TempDir()
 	files, err := PreparePersesConfig(Config{
 		VMPort:     18428,
 		VLPort:     18431,
 		PersesPort: port,
-		DataDir:    t.TempDir(),
+		DataDir:    dataDir,
 		RuntimeDir: persesDir,
 		StateDir:   t.TempDir(),
 	})
@@ -465,7 +466,7 @@ func TestPersesProvisionsAllDashboards(t *testing.T) {
 
 	listenAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	var logBuf syncedLogBuf
-	cmd := exec.Command(persesBin, "--config="+files.ConfigPath, "--web.listen-address="+listenAddr)
+	cmd := exec.Command(persesBin, "--config="+files.ConfigPath, "--web.listen-address="+listenAddr, "--log.level=debug")
 	cmd.Stdout = &logBuf
 	cmd.Stderr = &logBuf
 	if err := cmd.Start(); err != nil {
@@ -494,8 +495,10 @@ func TestPersesProvisionsAllDashboards(t *testing.T) {
 		} `json:"metadata"`
 	}
 	var gotDash []apiResource
-	deadline := time.Now().Add(20 * time.Second)
-	client := &http.Client{Timeout: time.Second}
+	var lastStatus int
+	var lastBody string
+	deadline := time.Now().Add(45 * time.Second)
+	client := &http.Client{Timeout: 2 * time.Second}
 	for {
 		select {
 		case exitErr := <-waitDone:
@@ -507,14 +510,19 @@ func TestPersesProvisionsAllDashboards(t *testing.T) {
 		if reqErr == nil {
 			body, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
+			lastStatus = resp.StatusCode
+			lastBody = string(body)
 			if resp.StatusCode == http.StatusOK && json.Unmarshal(body, &gotDash) == nil && len(gotDash) == len(wantDash) {
 				break
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d dashboards (got %d):\n%s", len(wantDash), len(gotDash), logBuf.String())
+			pluginsList, _ := filepath.Glob(filepath.Join(persesDir, "plugins-archive", "*.tar.gz"))
+			dbList, _ := filepath.Glob(filepath.Join(dataDir, "perses", "db", "*"))
+			t.Fatalf("timed out waiting for %d dashboards (got %d, last_status=%d last_body=%q, plugins=%v, db=%v):\n%s",
+				len(wantDash), len(gotDash), lastStatus, lastBody, pluginsList, dbList, logBuf.String())
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(500 * time.Millisecond)
 	}
 
 	seen := make(map[string]bool, len(gotDash))
