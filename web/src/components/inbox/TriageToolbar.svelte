@@ -1,7 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { api, relTime } from "../../lib/api";
-  import { openAssistantSettingsModal } from "../../lib/chat/modals";
   import { readErrorMessage } from "../../lib/decode";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { TriageStatus } from "../../lib/triageTypes";
@@ -10,9 +9,10 @@
   interface Props {
     onRefresh: () => Promise<void>;
     onNavigate?: (hash: string) => void;
+    onConfigure?: () => void;
   }
 
-  let { onRefresh, onNavigate }: Props = $props();
+  let { onRefresh, onNavigate, onConfigure }: Props = $props();
 
   let status = $state<TriageStatus | null>(null);
   let loading = $state(false);
@@ -60,14 +60,19 @@
   }
 
   function openTriageSettings() {
-    openAssistantSettingsModal(
-      async () => {
-        await loadStatus();
-        await onRefresh();
-      },
-      onNavigate,
-      { initialTab: "triage" },
-    );
+    if (onConfigure) {
+      onConfigure();
+
+      return;
+    }
+
+    if (onNavigate) {
+      onNavigate("#inbox/triage");
+
+      return;
+    }
+
+    appStore.navigate("#inbox/triage");
   }
 
   $effect(() => {
@@ -118,7 +123,7 @@
 >
   <div class="flex flex-col gap-0.5 min-w-0">
     <div class="flex flex-wrap items-center gap-2">
-      <strong class="text-[13px] text-text">Triage Butler</strong>
+      <strong class="text-[13px] text-text">Triage</strong>
       {#if status}
         <Badge
           text={status.enabled ? `Every ${status.interval_minutes}m` : "Paused"}

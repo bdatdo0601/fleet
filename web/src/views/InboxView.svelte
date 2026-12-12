@@ -8,6 +8,7 @@
   import InboxAttentionSection from "../components/inbox/InboxAttentionSection.svelte";
   import InboxDigestSection from "../components/inbox/InboxDigestSection.svelte";
   import InboxQueueSection from "../components/inbox/InboxQueueSection.svelte";
+  import InboxTriageSettingsSection from "../components/inbox/InboxTriageSettingsSection.svelte";
   import NotifyJobsSection from "../components/inbox/NotifyJobsSection.svelte";
   import TriageToolbar from "../components/inbox/TriageToolbar.svelte";
   import AlertBanner from "../components/ui/AlertBanner.svelte";
@@ -470,11 +471,13 @@
     />
   {:else if activeTab === "queue"}
     <InboxQueueSection onNavigate={doNavigate} onChanged={refreshAfterAction} />
+  {:else if activeTab === "triage"}
+    <InboxTriageSettingsSection mutes={grouped.mutes} onChanged={refreshAfterAction} />
   {:else if feed === null}
     <EmptyState description="Loading Attention Inbox…" />
   {:else if !hasAny}
     {#if activeTab === "digest"}
-      <TriageToolbar onRefresh={refreshAfterAction} onNavigate={doNavigate} />
+      <TriageToolbar onRefresh={refreshAfterAction} onNavigate={doNavigate} onConfigure={() => selectTab("triage")} />
     {/if}
     <EmptyState>
       {#if activeTab === "mutes"}
@@ -514,6 +517,7 @@
         showMutes={activeTab === "mutes" || activeTab === "all"}
         onNavigate={doNavigate}
         onRefresh={refreshAfterAction}
+        onConfigureTriage={() => selectTab("triage")}
         onReceiptsSent={refreshQuietly}
         onSessionReadCountChange={(count) => {
           sessionReadDigestCount = count;

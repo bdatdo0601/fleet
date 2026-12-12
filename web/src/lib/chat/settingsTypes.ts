@@ -2,14 +2,7 @@ import type { JsonObject, JsonValue } from '../decode';
 import type { EventIngressRule, EventTriageConfig } from '../triageTypes';
 import type { RawTimerRecord } from './schedules';
 
-export type SettingsTabId =
-  | 'general'
-  | 'models'
-  | 'integrations'
-  | 'sandbox'
-  | 'alerts'
-  | 'triage'
-  | 'timers';
+export type SettingsTabId = 'general' | 'models' | 'integrations' | 'sandbox' | 'alerts' | 'timers';
 
 export interface SettingsTabSpec {
   readonly id: SettingsTabId;
@@ -22,7 +15,6 @@ export const SETTINGS_TABS: readonly SettingsTabSpec[] = [
   { id: 'integrations', label: 'Integrations' },
   { id: 'sandbox', label: 'Sandbox & Host' },
   { id: 'alerts', label: 'Alerts & Discord' },
-  { id: 'triage', label: 'Triage & Events' },
   { id: 'timers', label: 'Timers & Health' },
 ];
 

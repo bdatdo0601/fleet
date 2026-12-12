@@ -8,7 +8,6 @@
   import { openAgentInspectModal } from "../lib/agentsModals";
   import { api } from "../lib/api";
   import type { ChannelInfo } from "../lib/chat/chatHelpers";
-  import { openAssistantSettingsModal } from "../lib/chat/modals";
   import { readString } from "../lib/decode";
   import {
     decodeFleetEvent,
@@ -472,10 +471,7 @@
         <button
           type="button"
           class="btn btn-sm"
-          onclick={() =>
-            openAssistantSettingsModal(() => void loadInitial(true, true), doNavigate, {
-              initialTab: "triage",
-            })}
+          onclick={() => doNavigate("#inbox/triage")}
         >
           Configure Triage
         </button>
