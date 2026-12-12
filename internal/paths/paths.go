@@ -8,6 +8,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -321,6 +322,9 @@ func LauncherPath() string {
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		return exe
+	}
+	if runtime.GOOS != "darwin" {
+		return DefaultLocalSymlink
 	}
 	return DefaultBrewSymlink
 }

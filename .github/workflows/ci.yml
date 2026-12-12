@@ -258,11 +258,17 @@ jobs:
             -o "${RUNNER_TEMP}/fleet-darwin-arm64" ./cmd/fleet & p1=$!
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" \
             -o "${RUNNER_TEMP}/fleet-darwin-amd64" ./cmd/fleet & p2=$!
-          CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/release-sign" ./cmd/release-sign & p3=$!
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" \
+            -o "${RUNNER_TEMP}/fleet-linux-arm64" ./cmd/fleet & p3=$!
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" \
+            -o "${RUNNER_TEMP}/fleet-linux-amd64" ./cmd/fleet & p4=$!
+          CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/release-sign" ./cmd/release-sign & p5=$!
           rc=0
           wait "$p1" || rc=1
           wait "$p2" || rc=1
           wait "$p3" || rc=1
+          wait "$p4" || rc=1
+          wait "$p5" || rc=1
           exit "$rc"
 
   check:
@@ -614,8 +620,12 @@ jobs:
           go mod download
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "dist/fleet-darwin-arm64" ./cmd/fleet & p1=$!
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o "dist/fleet-darwin-amd64" ./cmd/fleet & p2=$!
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "dist/fleet-linux-arm64" ./cmd/fleet & p3=$!
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o "dist/fleet-linux-amd64" ./cmd/fleet & p4=$!
           wait "$p1"
           wait "$p2"
+          wait "$p3"
+          wait "$p4"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist

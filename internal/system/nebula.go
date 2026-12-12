@@ -41,7 +41,11 @@ func RootTrustedPath(p string) bool {
 
 // NebulaBinariesCurrent reports whether the root-owned nebula and nebula-cert match the compiled-in pin.
 func NebulaBinariesCurrent() bool {
-	for name, want := range release.Nebula.Binaries {
+	pin, err := release.NebulaForHost()
+	if err != nil {
+		return false
+	}
+	for name, want := range pin.Binaries {
 		p := installedNebulaFile(name)
 		if !nebulaBinaryTrustedAndMatches(p, want) {
 			return false
@@ -65,12 +69,15 @@ func installedNebulaFile(name string) string {
 // directory when they are missing or differ from the pin. It reports whether anything changed.
 // Non-root callers (fleet init / fleet join) install through sudo.
 func EnsureNebula() (bool, error) {
+	pin, err := release.NebulaForHost()
+	if err != nil {
+		return false, err
+	}
 	if NebulaBinariesCurrent() {
 		return false, nil
 	}
 	libexec := filepath.Dir(paths.InstalledBinaryPath())
 	var stage string
-	var err error
 	if IsRoot() {
 		uid, gid := rootIDs()
 		if err := paths.EnsureDir(libexec, 0o755, uid, gid); err != nil {
@@ -85,13 +92,13 @@ func EnsureNebula() (bool, error) {
 	}
 	defer func() { _ = os.RemoveAll(stage) }()
 	if !IsRoot() {
-		fmt.Printf("==> downloading nebula %s (pinned, sha256-verified)\n", release.Nebula.Version)
+		fmt.Printf("==> downloading nebula %s (pinned, sha256-verified)\n", pin.Version)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	files, err := nebulaFetcher.FetchNebula(ctx, release.Nebula, stage)
+	files, err := nebulaFetcher.FetchNebula(ctx, pin, stage)
 	if err != nil {
-		return false, fmt.Errorf("fetch nebula %s: %w", release.Nebula.Version, err)
+		return false, fmt.Errorf("fetch nebula %s: %w", pin.Version, err)
 	}
 	for name, src := range files {
 		if err := installRootExecutable(src, installedNebulaFile(name)); err != nil {
@@ -102,7 +109,7 @@ func EnsureNebula() (bool, error) {
 	return true, nil
 }
 
-// installRootExecutable atomically installs src at dst as root:wheel 0755.
+// installRootExecutable atomically installs src at dst as root:wheel (macOS) or root:root (Linux) 0755.
 func installRootExecutable(src, dst string) error {
 	if IsRoot() {
 		return copyFileAtomic(src, dst)
@@ -111,7 +118,7 @@ func installRootExecutable(src, dst string) error {
 		return err
 	}
 	tmp := dst + ".new." + randomSuffix()
-	if _, _, _, err := Sudo(true, "install", "-m", "755", "-o", "root", "-g", "wheel", src, tmp); err != nil {
+	if _, _, _, err := Sudo(true, "install", "-m", "755", "-o", "root", "-g", rootGroupName(), src, tmp); err != nil {
 		return err
 	}
 	if _, _, _, err := Sudo(true, "mv", "-f", tmp, dst); err != nil {

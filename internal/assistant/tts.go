@@ -159,7 +159,7 @@ func (s *DefaultAudioSynthesizer) SynthesizeStream(ctx context.Context, cfg TTSC
 	case "openai":
 		return s.streamOpenAI(ctx, norm, req, spoken, dst, onHeaders)
 	case "say":
-		audio, err := s.synthesizeMacOSSay(ctx, norm, req, spoken)
+		audio, err := s.synthesizeLocal(ctx, norm, req, spoken)
 		if err != nil {
 			return err
 		}
@@ -175,7 +175,7 @@ func (s *DefaultAudioSynthesizer) SynthesizeStream(ctx context.Context, cfg TTSC
 		if norm.BaseURL != "" {
 			return s.streamOpenAI(ctx, norm, req, spoken, dst, onHeaders)
 		}
-		audio, err := s.synthesizeMacOSSay(ctx, norm, req, spoken)
+		audio, err := s.synthesizeLocal(ctx, norm, req, spoken)
 		if err != nil {
 			return err
 		}
@@ -291,7 +291,72 @@ func (s *DefaultAudioSynthesizer) resolveFFmpegBinary() string {
 	return findExecutable([]string{"ffmpeg"}, []string{
 		"/opt/homebrew/bin/ffmpeg",
 		"/usr/local/bin/ffmpeg",
+		"/usr/bin/ffmpeg",
 	})
+}
+
+func (s *DefaultAudioSynthesizer) resolveEspeakBinary() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	return findExecutable([]string{"espeak-ng", "espeak"}, []string{
+		"/usr/bin/espeak-ng",
+		"/usr/bin/espeak",
+		"/usr/local/bin/espeak-ng",
+		"/usr/local/bin/espeak",
+	})
+}
+
+func (s *DefaultAudioSynthesizer) synthesizeLocal(ctx context.Context, cfg TTSConfig, req TTSRequest, spoken string) (TTSAudio, error) {
+	if runtime.GOOS == "linux" {
+		return s.synthesizeLinuxEspeak(ctx, cfg, req, spoken)
+	}
+	return s.synthesizeMacOSSay(ctx, cfg, req, spoken)
+}
+
+func (s *DefaultAudioSynthesizer) synthesizeLinuxEspeak(ctx context.Context, cfg TTSConfig, req TTSRequest, spoken string) (TTSAudio, error) {
+	espeakBin := s.resolveEspeakBinary()
+	if espeakBin == "" {
+		return TTSAudio{}, newErr("tts unavailable (no tts.base_url configured and espeak-ng/espeak not found)", http.StatusServiceUnavailable)
+	}
+	ffmpegBin := s.resolveFFmpegBinary()
+	if ffmpegBin == "" {
+		return TTSAudio{}, newErr("ffmpeg not found (install ffmpeg or configure tts.base_url)", http.StatusServiceUnavailable)
+	}
+	runCtx, cancel := context.WithTimeout(ctx, ttsHTTPTimeout)
+	defer cancel()
+
+	tmpDir, err := os.MkdirTemp("", "fleet-tts-*")
+	if err != nil {
+		return TTSAudio{}, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	wavPath := filepath.Join(tmpDir, "speech.wav")
+	mp3Path := filepath.Join(tmpDir, "speech.mp3")
+
+	args := make([]string, 0, 5)
+	voice := cmp.Or(strings.TrimSpace(req.Voice), cfg.SayVoice)
+	if voice != "" && voice != DefaultTTSVoice {
+		args = append(args, "-v", voice)
+	}
+	args = append(args, "-w", wavPath, "--stdin")
+
+	espeakCmd := exec.CommandContext(runCtx, espeakBin, args...)
+	espeakCmd.Stdin = strings.NewReader(spoken)
+	if out, err := espeakCmd.CombinedOutput(); err != nil {
+		return TTSAudio{}, newErr(fmt.Sprintf("espeak failed: %v (%s)", err, truncateTailText(string(out), 240)), http.StatusInternalServerError)
+	}
+
+	ffOut, ffErr := exec.CommandContext(runCtx, ffmpegBin, "-y", "-i", wavPath, "-ac", "1", "-ar", "24000", "-b:a", "48k", mp3Path).CombinedOutput()
+	if ffErr != nil {
+		return TTSAudio{}, newErr(fmt.Sprintf("ffmpeg tts encoding failed: %v (%s)", ffErr, truncateTailText(string(ffOut), 240)), http.StatusInternalServerError)
+	}
+	mp3Data, err := os.ReadFile(mp3Path)
+	if err != nil {
+		return TTSAudio{}, err
+	}
+	return TTSAudio{Data: mp3Data, ContentType: "audio/mpeg", Provider: "espeak"}, nil
 }
 
 func (s *DefaultAudioSynthesizer) synthesizeMacOSSay(ctx context.Context, cfg TTSConfig, req TTSRequest, spoken string) (TTSAudio, error) {

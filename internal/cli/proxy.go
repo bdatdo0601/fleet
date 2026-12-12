@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -344,9 +343,7 @@ func updateProxyRoute53DNS(cfg *proxy.Config, staticIP string, cio *IO) {
 }
 
 func disableConflictingDDNS(cio *IO) {
-	plistPath := filepath.Join(system.LaunchDaemonsDir, paths.DDNSLabel+".plist")
-	_, statErr := os.Stat(plistPath)
-	if !system.LaunchdLoaded(paths.DDNSLabel) && statErr != nil {
+	if !system.LaunchdLoaded(paths.DDNSLabel) && !system.DaemonInstalled(paths.DDNSLabel) {
 		return
 	}
 	if err := system.UninstallDaemon(paths.DDNSLabel); err != nil {

@@ -81,7 +81,7 @@ func cmdReleaseKeygen(args []string, cio *IO) error {
 // cmdReleaseSign writes manifest.json, manifest.json.sig, and manifest.json.mldsa.sig for --dir (CI only).
 func cmdReleaseSign(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("release sign", flag.ContinueOnError)
-	dir := fs.String("dir", "", "directory holding fleet-darwin-arm64 and fleet-darwin-amd64")
+	dir := fs.String("dir", "", "directory holding fleet-{darwin,linux}-{arm64,amd64}")
 	commit := fs.String("commit", "", "release commit SHA")
 	seq := fs.Int64("seq", 0, "release sequence (the commit's Unix time)")
 	builtAt := fs.String("built-at", "", "release build time (RFC 3339)")

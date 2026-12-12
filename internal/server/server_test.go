@@ -243,6 +243,11 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 	sum := sha256.Sum256(payload)
 	shaHex := hex.EncodeToString(sum[:])
 	_ = os.WriteFile(filepath.Join(relDir, "fleet-darwin-arm64"), payload, 0o755)
+	linuxPayload := []byte("fake-elf-binary-content")
+	linuxSum := sha256.Sum256(linuxPayload)
+	linuxShaHex := hex.EncodeToString(linuxSum[:])
+	_ = os.WriteFile(filepath.Join(relDir, "fleet-linux-amd64"), linuxPayload, 0o755)
+	_ = os.WriteFile(filepath.Join(relDir, "fleet-linux-arm64"), linuxPayload, 0o755)
 	relPub, relPriv, _ := ed25519.GenerateKey(rand.Reader)
 	mlPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 	manifestBytes, _ := json.Marshal(release.Manifest{
@@ -253,6 +258,8 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 		BuiltAt: "2026-12-01T00:00:00Z",
 		Artifacts: map[string]release.Artifact{
 			release.FleetArtifactKey("darwin", "arm64"): {File: "fleet-darwin-arm64", SHA256: shaHex, Size: int64(len(payload))},
+			release.FleetArtifactKey("linux", "amd64"):  {File: "fleet-linux-amd64", SHA256: linuxShaHex, Size: int64(len(linuxPayload))},
+			release.FleetArtifactKey("linux", "arm64"):  {File: "fleet-linux-arm64", SHA256: linuxShaHex, Size: int64(len(linuxPayload))},
 		},
 	})
 	mlSig, err := release.SignMLDSA(manifestBytes, mlPriv)
@@ -270,6 +277,15 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 	f.ReleaseAnchor = &release.TrustAnchor{
 		Ed25519: []ed25519.PublicKey{relPub},
 		MLDSA:   []*mldsa.PublicKey{mlPriv.PublicKey()},
+	}
+	if _, gotLinuxSHA, _, err := f.BinaryForPlatform("linux", "amd64"); err != nil || gotLinuxSHA != linuxShaHex {
+		t.Fatalf("BinaryForPlatform(linux, amd64) = sha=%q err=%v", gotLinuxSHA, err)
+	}
+	if _, gotLinuxARM, _, err := f.BinaryForPlatform("linux", "arm64"); err != nil || gotLinuxARM != linuxShaHex {
+		t.Fatalf("BinaryForPlatform(linux, arm64) = sha=%q err=%v", gotLinuxARM, err)
+	}
+	if _, _, _, err := f.BinaryForPlatform("windows", "amd64"); err == nil {
+		t.Fatal("expected BinaryForPlatform(windows, amd64) to fail")
 	}
 
 	var syncWithBin core.SyncResult

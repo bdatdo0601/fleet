@@ -39,9 +39,17 @@ const (
 // ACLCmdRunner executes OS ACL commands (injectable for unit tests).
 type ACLCmdRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
 
-// ACLManager manages macOS POSIX/NFSv4 ACL grants for the unprivileged assistant user.
+// ACLManager manages POSIX/NFSv4 ACL grants for the unprivileged assistant user.
 type ACLManager struct {
-	Run ACLCmdRunner
+	Run  ACLCmdRunner
+	GOOS string // overrides runtime.GOOS in tests
+}
+
+func (m *ACLManager) targetOS() string {
+	if m != nil && strings.TrimSpace(m.GOOS) != "" {
+		return m.GOOS
+	}
+	return runtime.GOOS
 }
 
 // NewACLManager returns an ACLManager using os/exec by default.
@@ -152,7 +160,7 @@ func matchesACLConflict(clean, resolved, deniedPath string) bool {
 }
 
 func isProtectedACLRoot(stateRoot, clean, resolved string) bool {
-	for _, blockedRoot := range []string{"/", "/Applications", "/Users"} {
+	for _, blockedRoot := range []string{"/", "/Applications", "/Users", "/home"} {
 		if aclPathEqual(clean, blockedRoot) || aclPathEqual(resolved, blockedRoot) {
 			return true
 		}
@@ -160,7 +168,7 @@ func isProtectedACLRoot(stateRoot, clean, resolved string) bool {
 	if withinEphemeralTestTempRoot(stateRoot, clean, resolved) {
 		return false
 	}
-	for _, treeRoot := range []string{"/System", "/Library", "/usr", "/bin", "/sbin", "/private", "/var", "/etc"} {
+	for _, treeRoot := range []string{"/System", "/Library", "/usr", "/bin", "/sbin", "/private", "/var", "/etc", "/root", "/proc", "/sys", "/dev", "/boot"} {
 		if aclPathEqualOrUnder(clean, treeRoot) || aclPathEqualOrUnder(resolved, treeRoot) {
 			return true
 		}
@@ -241,7 +249,7 @@ func sensitiveACLPaths(stateRoot, homeClean string) []string {
 			denied = append(denied, filepath.Join(homeClean, rel))
 		}
 	}
-	denied = append(denied, "/Library/Keychains")
+	denied = append(denied, "/Library/Keychains", "/etc/shadow")
 	if neb := strings.TrimSpace(paths.NebulaEtc()); neb != "" {
 		denied = append(denied, filepath.Clean(neb))
 	}
@@ -270,7 +278,7 @@ type ACLEntry struct {
 	Raw   string
 }
 
-// InspectPathACL lists parsed ACL entries for username on path via `ls -led`.
+// InspectPathACL lists parsed ACL entries for username on path.
 func (m *ACLManager) InspectPathACL(ctx context.Context, username, targetPath string) ([]ACLEntry, error) {
 	cleanUser := strings.TrimSpace(username)
 	if cleanUser != "" {
@@ -279,6 +287,9 @@ func (m *ACLManager) InspectPathACL(ctx context.Context, username, targetPath st
 		if err != nil {
 			return nil, err
 		}
+	}
+	if m.targetOS() == "linux" {
+		return m.inspectLinuxPathACL(ctx, cleanUser, targetPath)
 	}
 	out, err := m.run(ctx, "ls", "-led", "--", targetPath)
 	if err != nil {
@@ -304,6 +315,52 @@ func (m *ACLManager) InspectPathACL(ctx context.Context, username, targetPath st
 	return entries, nil
 }
 
+func (m *ACLManager) inspectLinuxPathACL(ctx context.Context, username, targetPath string) ([]ACLEntry, error) {
+	out, err := m.run(ctx, "getfacl", "--absolute-names", "--omit-header", "--", targetPath)
+	if err != nil {
+		return nil, fmt.Errorf("getfacl %s failed: %w (%s)", targetPath, err, strings.TrimSpace(string(out)))
+	}
+	u := strings.TrimSpace(username)
+	var entries []ACLEntry
+	idx := 0
+	for line := range strings.SplitSeq(string(out), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if u == "" {
+			if (strings.HasPrefix(trimmed, "user:") && !strings.HasPrefix(trimmed, "user::")) ||
+				(strings.HasPrefix(trimmed, "default:user:") && !strings.HasPrefix(trimmed, "default:user::")) {
+				entries = append(entries, ACLEntry{Index: idx, Raw: trimmed})
+				idx++
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "user:"+u+":") || strings.HasPrefix(trimmed, "default:user:"+u+":") {
+			entries = append(entries, ACLEntry{Index: idx, Raw: trimmed})
+			idx++
+		}
+	}
+	return entries, nil
+}
+
+func linuxACLPerms(mode string, isDir bool) (string, error) {
+	switch mode {
+	case ACLModeReadOnly:
+		if isDir {
+			return "rX", nil
+		}
+		return "r", nil
+	case ACLModeReadWrite:
+		if isDir {
+			return "rwX", nil
+		}
+		return "rw", nil
+	default:
+		return "", fmt.Errorf("invalid ACL mode %q (expected read_only or read_write)", mode)
+	}
+}
+
 // GrantPathACL validates targetPath and applies the POSIX ACL for username (plus non-listing parent search traverse if needed).
 func (m *ACLManager) GrantPathACL(ctx context.Context, username, ownerHome, stateRoot, rawPath, mode string) (string, error) {
 	u, err := ValidateACLUsername(cmp.Or(strings.TrimSpace(username), paths.DefaultAssistantUser))
@@ -317,6 +374,9 @@ func (m *ACLManager) GrantPathACL(ctx context.Context, username, ownerHome, stat
 	fi, err := os.Stat(target)
 	if err != nil {
 		return "", fmt.Errorf("target path %q unavailable: %w", target, err)
+	}
+	if m.targetOS() == "linux" {
+		return m.grantLinuxPathACL(ctx, u, ownerHome, target, fi.IsDir(), mode)
 	}
 	ace, err := ACLSpecString(u, mode)
 	if err != nil {
@@ -336,6 +396,49 @@ func (m *ACLManager) GrantPathACL(ctx context.Context, username, ownerHome, stat
 	}
 	if out, cErr := m.run(ctx, "chmod", args...); cErr != nil {
 		return "", fmt.Errorf("chmod %s on %s failed: %w (%s)", strings.Join(args[:len(args)-1], " "), target, cErr, strings.TrimSpace(string(out)))
+	}
+	return target, nil
+}
+
+func (m *ACLManager) grantLinuxPathACL(ctx context.Context, username, ownerHome, target string, isDir bool, mode string) (string, error) {
+	perms, err := linuxACLPerms(mode, isDir)
+	if err != nil {
+		return "", err
+	}
+	if err := m.RevokePathACL(ctx, username, target); err != nil {
+		return "", err
+	}
+	if err := m.ensureParentTraverse(ctx, username, ownerHome, target); err != nil {
+		return "", err
+	}
+	spec := fmt.Sprintf("u:%s:%s", username, perms)
+	if !isDir {
+		if out, cErr := m.run(ctx, "setfacl", "-m", spec, "--", target); cErr != nil {
+			return "", fmt.Errorf("setfacl -m %s %s failed: %w (%s)", spec, target, cErr, strings.TrimSpace(string(out)))
+		}
+		return target, nil
+	}
+	if out, cErr := m.run(ctx, "setfacl", "-R", "-m", spec, "--", target); cErr != nil {
+		return "", fmt.Errorf("setfacl -R -m %s %s failed: %w (%s)", spec, target, cErr, strings.TrimSpace(string(out)))
+	}
+	defSpec := "d:" + spec
+	err = filepath.WalkDir(target, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			if errors.Is(wErr, os.ErrNotExist) || errors.Is(wErr, os.ErrPermission) {
+				return nil
+			}
+			return wErr
+		}
+		if d == nil || !d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		if out, cErr := m.run(ctx, "setfacl", "-m", defSpec, "--", p); cErr != nil {
+			return fmt.Errorf("setfacl -m %s %s failed: %w (%s)", defSpec, p, cErr, strings.TrimSpace(string(out)))
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
 	return target, nil
 }
@@ -364,7 +467,9 @@ func (m *ACLManager) ensureParentTraverse(ctx context.Context, username, ownerHo
 		}
 		cur = parent
 	}
+	isLinux := m.targetOS() == "linux"
 	traverseACE := fmt.Sprintf("user:%s allow search", username)
+	linuxSpec := fmt.Sprintf("u:%s:--x", username)
 	for _, dir := range ancestors {
 		fi, err := os.Stat(dir)
 		if err != nil || !fi.IsDir() {
@@ -376,6 +481,12 @@ func (m *ACLManager) ensureParentTraverse(ctx context.Context, username, ownerHo
 		}
 		existing, _ := m.InspectPathACL(ctx, username, dir)
 		if len(existing) > 0 {
+			continue
+		}
+		if isLinux {
+			if out, cErr := m.run(ctx, "setfacl", "-m", linuxSpec, "--", dir); cErr != nil {
+				return fmt.Errorf("grant search traverse on %s failed: %w (%s)", dir, cErr, strings.TrimSpace(string(out)))
+			}
 			continue
 		}
 		if out, cErr := m.run(ctx, "chmod", "-h", "--", "+a", traverseACE, dir); cErr != nil {
@@ -401,6 +512,9 @@ func (m *ACLManager) RevokePathACL(ctx context.Context, username, targetPath str
 			return nil
 		}
 		return err
+	}
+	if m.targetOS() == "linux" {
+		return m.revokeLinuxPathACL(ctx, u, clean, fi.IsDir())
 	}
 	removeOn := func(p string) error {
 		entries, iErr := m.InspectPathACL(ctx, u, p)
@@ -429,5 +543,32 @@ func (m *ACLManager) RevokePathACL(ctx context.Context, username, targetPath str
 			return nil
 		}
 		return removeOn(p)
+	})
+}
+
+func (m *ACLManager) revokeLinuxPathACL(ctx context.Context, username, clean string, isDir bool) error {
+	spec := "u:" + username
+	if !isDir {
+		if out, cErr := m.run(ctx, "setfacl", "-x", spec, "--", clean); cErr != nil {
+			return fmt.Errorf("setfacl -x %s %s failed: %w (%s)", spec, clean, cErr, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	if out, cErr := m.run(ctx, "setfacl", "-R", "-x", spec, "--", clean); cErr != nil {
+		return fmt.Errorf("setfacl -R -x %s %s failed: %w (%s)", spec, clean, cErr, strings.TrimSpace(string(out)))
+	}
+	defSpec := "d:" + spec
+	return filepath.WalkDir(clean, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			if errors.Is(wErr, os.ErrNotExist) || errors.Is(wErr, os.ErrPermission) {
+				return nil
+			}
+			return wErr
+		}
+		if d == nil || !d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		_, _ = m.run(ctx, "setfacl", "-x", defSpec, "--", p)
+		return nil
 	})
 }

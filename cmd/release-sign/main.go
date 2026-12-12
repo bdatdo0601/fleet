@@ -9,7 +9,7 @@ import (
 )
 
 func main() {
-	dir := flag.String("dir", "", "directory holding fleet-darwin-arm64 and fleet-darwin-amd64")
+	dir := flag.String("dir", "", "directory holding fleet-{darwin,linux}-{arm64,amd64}")
 	commit := flag.String("commit", "", "release commit SHA")
 	seq := flag.Int64("seq", 0, "release sequence (the commit's Unix time)")
 	builtAt := flag.String("built-at", "", "release build time (RFC 3339)")

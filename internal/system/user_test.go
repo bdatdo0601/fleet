@@ -18,6 +18,7 @@ func TestUserManagerEnsureInspectAndRemove(t *testing.T) {
 	var userExists, groupExists, ownerInGroup bool
 	var cmds [][]string
 	mgr := &UserManager{
+		GOOS: "darwin",
 		Lookups: UserLookupFuncs{
 			LookupGroup: func(_ string) (int, []string, error) {
 				if !groupExists {
@@ -181,5 +182,98 @@ func TestUserManagerRejectsSymlinksAndUnsafeRemoveTargets(t *testing.T) {
 		}, false); err == nil {
 			t.Fatalf("expected RemoveUser to reject unsafe RunDir %q", badRun)
 		}
+	}
+}
+
+func TestUserManagerLinuxEnsureInspectAndRemove(t *testing.T) {
+	tmp := t.TempDir()
+	ownerState := tmp + "/owner/.fleet"
+	runDir := tmp + "/var-run-fleet-assistant"
+	homeDir := tmp + "/home/fleet-assistant"
+
+	var userExists, groupExists, ownerInGroup bool
+	var cmds [][]string
+	mgr := &UserManager{
+		GOOS: "linux",
+		Lookups: UserLookupFuncs{
+			LookupGroup: func(_ string) (int, []string, error) {
+				if !groupExists {
+					return 0, nil, fmt.Errorf("no group")
+				}
+				var members []string
+				if ownerInGroup {
+					members = []string{"alice"}
+				}
+				return 995, members, nil
+			},
+			LookupUser: func(_ string) (int, int, string, error) {
+				if !userExists {
+					return 0, 0, "", fmt.Errorf("no user")
+				}
+				return 996, 995, homeDir, nil
+			},
+		},
+		Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			full := name + " " + strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(full, "groupadd --system"):
+				groupExists = true
+			case strings.HasPrefix(full, "usermod -aG fleet-assistant alice"):
+				ownerInGroup = true
+			case strings.HasPrefix(full, "useradd --system"):
+				userExists = true
+			case strings.HasPrefix(full, "userdel fleet-assistant"):
+				userExists = false
+			case strings.HasPrefix(full, "groupdel fleet-assistant"):
+				groupExists = false
+			}
+			return nil, nil
+		},
+	}
+
+	opts := UserOptions{
+		Username:      "fleet-assistant",
+		Groupname:     "fleet-assistant",
+		Owner:         "alice",
+		OwnerStateDir: ownerState,
+		HomeDir:       homeDir,
+		RunDir:        runDir,
+		SkipPackages:  true,
+	}
+	st, err := mgr.EnsureUser(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("Linux EnsureUser failed: %v", err)
+	}
+	if !st.Exists || !st.GroupExists || !st.OwnerInGroup {
+		t.Fatalf("expected Linux user+group+membership created, got %+v", st)
+	}
+	var sawGroupAdd, sawUserMod, sawUserAdd, sawTmpfiles bool
+	for _, c := range cmds {
+		joined := strings.Join(c, " ")
+		switch {
+		case strings.Contains(joined, "groupadd --system fleet-assistant"):
+			sawGroupAdd = true
+		case strings.Contains(joined, "usermod -aG fleet-assistant alice"):
+			sawUserMod = true
+		case strings.Contains(joined, "useradd --system"):
+			sawUserAdd = true
+		case strings.Contains(joined, "systemd-tmpfiles --create"):
+			sawTmpfiles = true
+		}
+	}
+	if !sawGroupAdd || !sawUserMod || !sawUserAdd || !sawTmpfiles {
+		t.Fatalf("missing expected Linux commands in %+v", cmds)
+	}
+
+	if err := mgr.RemoveUser(t.Context(), opts, false); err != nil {
+		t.Fatalf("Linux RemoveUser failed: %v", err)
+	}
+	stAfter, err := mgr.Inspect(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.Exists || stAfter.GroupExists {
+		t.Fatalf("expected Linux user & group removed, got %+v", stAfter)
 	}
 }

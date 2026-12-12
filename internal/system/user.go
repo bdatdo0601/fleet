@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -47,10 +48,18 @@ type UserLookupFuncs struct {
 	LookupGroup func(groupname string) (gid int, members []string, err error)
 }
 
-// UserManager provisions and inspects the non-admin assistant OS user space on macOS.
+// UserManager provisions and inspects the non-admin assistant OS user space.
 type UserManager struct {
 	Run     UserCmdRunner
 	Lookups UserLookupFuncs
+	GOOS    string // overrides runtime.GOOS in tests
+}
+
+func (m *UserManager) targetOS() string {
+	if m != nil && strings.TrimSpace(m.GOOS) != "" {
+		return m.GOOS
+	}
+	return runtime.GOOS
 }
 
 // NewUserManager constructs a UserManager backed by real macOS OS commands.
@@ -116,12 +125,16 @@ type UserStatus struct {
 	FleetRPCSock    bool   `json:"fleet_rpc_sock"`
 }
 
-func resolveUserOpts(opts UserOptions) UserOptions {
+func resolveUserOptsForOS(opts UserOptions, goos string) UserOptions {
 	opts.Username = cmp.Or(strings.TrimSpace(opts.Username), paths.DefaultAssistantUser)
 	opts.Groupname = cmp.Or(strings.TrimSpace(opts.Groupname), paths.DefaultAssistantGroup)
 	opts.Owner = cmp.Or(strings.TrimSpace(opts.Owner), os.Getenv("SUDO_USER"), os.Getenv("USER"))
 	if strings.TrimSpace(opts.HomeDir) == "" {
-		opts.HomeDir = filepath.Join("/Users", opts.Username)
+		if goos == "linux" {
+			opts.HomeDir = filepath.Join("/home", opts.Username)
+		} else {
+			opts.HomeDir = filepath.Join("/Users", opts.Username)
+		}
 	}
 	if strings.TrimSpace(opts.OwnerStateDir) == "" && opts.Owner != "" {
 		opts.OwnerStateDir = paths.StateDirForOwner(opts.Owner)
@@ -135,6 +148,13 @@ func (m *UserManager) lookupGroup(ctx context.Context, group string) (int, []str
 	if m != nil && m.Lookups.LookupGroup != nil {
 		gid, members, err := m.Lookups.LookupGroup(group)
 		return gid, members, err == nil
+	}
+	if m.targetOS() == "linux" {
+		out, err := m.run(ctx, "getent", "group", group)
+		if err != nil {
+			return 0, nil, false
+		}
+		return parseGetentGroup(string(out))
 	}
 	out, err := m.run(ctx, "dscl", ".", "-read", "/Groups/"+group, "PrimaryGroupID", "GroupMembership")
 	if err != nil {
@@ -160,6 +180,13 @@ func (m *UserManager) lookupUser(ctx context.Context, username string) (int, int
 	}
 	uid, gid, err := paths.LookupUIDGID(username)
 	if err != nil {
+		if m.targetOS() == "linux" {
+			out, gErr := m.run(ctx, "getent", "passwd", username)
+			if gErr != nil {
+				return 0, 0, "", false
+			}
+			return parseGetentPasswd(string(out))
+		}
 		out, dErr := m.run(ctx, "dscl", ".", "-read", "/Users/"+username, "UniqueID", "PrimaryGroupID", "NFSHomeDirectory")
 		if dErr != nil {
 			return 0, 0, "", false
@@ -177,7 +204,11 @@ func (m *UserManager) lookupUser(ctx context.Context, username string) (int, int
 		}
 		return uid, gid, pHome, uid > 0
 	}
-	home := cmp.Or(paths.HomeForUser(username), filepath.Join("/Users", username))
+	defaultHome := filepath.Join("/Users", username)
+	if m.targetOS() == "linux" {
+		defaultHome = filepath.Join("/home", username)
+	}
+	home := cmp.Or(paths.HomeForUser(username), defaultHome)
 	return uid, gid, home, true
 }
 
@@ -208,7 +239,7 @@ func (m *UserManager) findFreeID(ctx context.Context, dsclPath, key string, floo
 
 // Inspect returns the current assistant user space status without modifying system state.
 func (m *UserManager) Inspect(ctx context.Context, opts UserOptions) (UserStatus, error) {
-	opts = resolveUserOpts(opts)
+	opts = resolveUserOptsForOS(opts, m.targetOS())
 	st := UserStatus{
 		Username:  opts.Username,
 		Groupname: opts.Groupname,
@@ -267,7 +298,7 @@ func (m *UserManager) Inspect(ctx context.Context, opts UserOptions) (UserStatus
 
 // EnsureUser creates or updates the assistant group/user, shared socket dir, tokens, venv, and models.
 func (m *UserManager) EnsureUser(ctx context.Context, opts UserOptions) (UserStatus, error) {
-	opts = resolveUserOpts(opts)
+	opts = resolveUserOptsForOS(opts, m.targetOS())
 	gid, err := m.ensureGroupMembership(ctx, opts)
 	if err != nil {
 		return UserStatus{}, err
@@ -310,6 +341,9 @@ func (m *UserManager) EnsureUser(ctx context.Context, opts UserOptions) (UserSta
 }
 
 func (m *UserManager) ensureGroupMembership(ctx context.Context, opts UserOptions) (int, error) {
+	if m.targetOS() == "linux" {
+		return m.ensureLinuxGroupMembership(ctx, opts)
+	}
 	gid, members, grpOK := m.lookupGroup(ctx, opts.Groupname)
 	if !grpOK {
 		gid = m.findFreeID(ctx, "/Groups", "PrimaryGroupID", 450)
@@ -325,7 +359,29 @@ func (m *UserManager) ensureGroupMembership(ctx context.Context, opts UserOption
 	return gid, nil
 }
 
+func (m *UserManager) ensureLinuxGroupMembership(ctx context.Context, opts UserOptions) (int, error) {
+	gid, members, grpOK := m.lookupGroup(ctx, opts.Groupname)
+	if !grpOK {
+		if out, err := m.runSudo(ctx, "groupadd", "--system", opts.Groupname); err != nil {
+			return 0, fmt.Errorf("create group %s: %w (%s)", opts.Groupname, err, strings.TrimSpace(string(out)))
+		}
+		gid, members, grpOK = m.lookupGroup(ctx, opts.Groupname)
+		if !grpOK {
+			return 0, fmt.Errorf("group %s created but lookup failed", opts.Groupname)
+		}
+	}
+	if opts.Owner != "" && opts.Owner != "root" && !slices.Contains(members, opts.Owner) {
+		if out, err := m.runSudo(ctx, "usermod", "-aG", opts.Groupname, opts.Owner); err != nil {
+			return 0, fmt.Errorf("add %s to group %s: %w (%s)", opts.Owner, opts.Groupname, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return gid, nil
+}
+
 func (m *UserManager) ensureUserAccount(ctx context.Context, opts UserOptions, gid int) (int, error) {
+	if m.targetOS() == "linux" {
+		return m.ensureLinuxUserAccount(ctx, opts, gid)
+	}
 	uid, _, _, usrOK := m.lookupUser(ctx, opts.Username)
 	if usrOK {
 		return uid, nil
@@ -375,7 +431,7 @@ func validateRemoveDirTarget(label, dirPath string, requireFleetAssistantName bo
 		return "", fmt.Errorf("%s must be an absolute path: %q", label, dirPath)
 	}
 	clean := filepath.Clean(raw)
-	if slices.Contains([]string{"/", "/System", "/Library", "/Applications", "/Users", "/etc", "/private", "/private/etc", "/private/var", "/var", "/tmp", "/private/tmp", "/usr", "/bin", "/sbin"}, clean) {
+	if slices.Contains([]string{"/", "/System", "/Library", "/Applications", "/Users", "/home", "/root", "/etc", "/private", "/private/etc", "/private/var", "/var", "/tmp", "/private/tmp", "/usr", "/bin", "/sbin"}, clean) {
 		return "", fmt.Errorf("refusing protected path for %s: %s", label, clean)
 	}
 	if requireFleetAssistantName && !strings.Contains(strings.ToLower(filepath.Base(clean)), "fleet-assistant") {
@@ -434,6 +490,9 @@ func (m *UserManager) prepareAssistantDirs(ctx context.Context, opts UserOptions
 	}
 	if out, err := m.runSudo(ctx, "chmod", "1770", opts.RunDir); err != nil {
 		return fmt.Errorf("chmod %s: %w (%s)", opts.RunDir, err, strings.TrimSpace(string(out)))
+	}
+	if m.targetOS() == "linux" {
+		m.ensureLinuxTmpfiles(ctx, opts)
 	}
 	return nil
 }
@@ -592,7 +651,7 @@ func (m *UserManager) SetupPythonVenv(ctx context.Context, username, homeDir str
 	venvDir := filepath.Join(homeDir, ".local", "venv")
 	uvBin, _ := exec.LookPath("uv")
 	if uvBin == "" {
-		for _, cand := range []string{"/opt/homebrew/bin/uv", "/usr/local/bin/uv"} {
+		for _, cand := range []string{"/opt/homebrew/bin/uv", "/usr/local/bin/uv", "/usr/bin/uv", filepath.Join(homeDir, ".local", "bin", "uv")} {
 			if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
 				uvBin = cand
 				break
@@ -632,9 +691,10 @@ func (m *UserManager) SetupPythonVenv(ctx context.Context, username, homeDir str
 	return nil
 }
 
-// RemoveUser stops assistant daemons, deletes the assistant macOS user & group, and optionally deletes HomeDir.
+// RemoveUser stops assistant daemons, deletes the assistant OS user & group, and optionally deletes HomeDir.
 func (m *UserManager) RemoveUser(ctx context.Context, opts UserOptions, deleteHome bool) error {
-	opts = resolveUserOpts(opts)
+	osName := m.targetOS()
+	opts = resolveUserOptsForOS(opts, osName)
 	cleanUser, err := ValidateACLUsername(opts.Username)
 	if err != nil {
 		return err
@@ -656,12 +716,19 @@ func (m *UserManager) RemoveUser(ctx context.Context, opts UserOptions, deleteHo
 		if err != nil {
 			return err
 		}
-		if !strings.HasPrefix(cleanHomeDir, "/Users/") || cleanHomeDir == "/Users/"+opts.Owner || filepath.Dir(cleanHomeDir) != "/Users" {
-			return fmt.Errorf("refusing home_dir removal outside /Users/<user>: %s", cleanHomeDir)
+		homeRoot := "/Users"
+		if osName == "linux" {
+			homeRoot = "/home"
+		}
+		if !strings.HasPrefix(cleanHomeDir, homeRoot+"/") || cleanHomeDir == filepath.Join(homeRoot, opts.Owner) || filepath.Dir(cleanHomeDir) != homeRoot {
+			return fmt.Errorf("refusing home_dir removal outside %s/<user>: %s", homeRoot, cleanHomeDir)
 		}
 	}
 	if m.Run == nil {
-		_ = UninstallDaemon(paths.AssistantLabel) //nolint:contextcheck // launchctl helper manages its own bounded timeout
+		_ = UninstallDaemon(paths.AssistantLabel) //nolint:contextcheck // launchctl/systemd helper manages its own bounded timeout
+	}
+	if osName == "linux" {
+		return m.removeLinuxUser(ctx, opts.Owner, cleanUser, cleanGroup, cleanRunDir, cleanHomeDir, deleteHome)
 	}
 	if _, _, _, ok := m.lookupUser(ctx, cleanUser); ok {
 		if out, err := m.runSudo(ctx, "dscl", ".", "-delete", "/Users/"+cleanUser); err != nil {

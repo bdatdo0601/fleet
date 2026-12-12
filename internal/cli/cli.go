@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/server"
 	"github.com/bdatdo0601/fleet/internal/version"
@@ -113,6 +114,9 @@ func Run(args []string, cio *IO) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		_, _ = io.WriteString(cio.Stdout, usageText())
 		return 0
+	}
+	if args[0] == "sandbox-relay" {
+		return assistant.RunSandboxRelay(args[1:])
 	}
 	ok, err := dispatchCommand(args[0], args[1:], cio)
 	if !ok {

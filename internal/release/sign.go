@@ -27,8 +27,19 @@ type SignDirOptions struct {
 	TrustAnchor *TrustAnchor // nil uses embedded trust.json
 }
 
+// ReleaseTargets lists every platform binary included in a signed fleet release.
+var ReleaseTargets = []struct {
+	OS   string
+	Arch string
+}{
+	{OS: "darwin", Arch: "arm64"},
+	{OS: "darwin", Arch: "amd64"},
+	{OS: "linux", Arch: "arm64"},
+	{OS: "linux", Arch: "amd64"},
+}
+
 // SignDir builds, verifies against TrustAnchor, and writes manifest.json, manifest.json.sig,
-// and manifest.json.mldsa.sig for the darwin/arm64 and darwin/amd64 fleet binaries in opts.Dir.
+// and manifest.json.mldsa.sig for all darwin and linux fleet binaries in opts.Dir.
 func SignDir(opts SignDirOptions) (*Manifest, error) {
 	dir := strings.TrimSpace(opts.Dir)
 	commit := strings.TrimSpace(opts.Commit)
@@ -52,13 +63,13 @@ func SignDir(opts SignDirOptions) (*Manifest, error) {
 		BuiltAt:   builtAt,
 		Artifacts: map[string]Artifact{},
 	}
-	for _, arch := range []string{"arm64", "amd64"} {
-		name := "fleet-darwin-" + arch
+	for _, target := range ReleaseTargets {
+		name := fmt.Sprintf("fleet-%s-%s", target.OS, target.Arch)
 		a, err := describeArtifact(filepath.Join(dir, name))
 		if err != nil {
 			return nil, err
 		}
-		m.Artifacts[FleetArtifactKey("darwin", arch)] = a
+		m.Artifacts[FleetArtifactKey(target.OS, target.Arch)] = a
 	}
 	if err := m.Validate(); err != nil {
 		return nil, err

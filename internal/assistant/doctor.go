@@ -97,22 +97,6 @@ func FindOBBinaryCtx(ctx context.Context, home string) string {
 	return ""
 }
 
-// DefaultOBRunningFor reports whether obsidian-headless sync is running for the named vault.
-func DefaultOBRunningFor(name, vaultPath string) bool {
-	label := paths.ObsidianSyncLabelFor(name)
-	if exec.Command("launchctl", "print", "system/"+label).Run() == nil ||
-		exec.Command("launchctl", "print", fmt.Sprintf("gui/%d/%s", os.Getuid(), label)).Run() == nil {
-		return true
-	}
-	if name == "" || name == PrimaryVaultName {
-		if exec.Command("pgrep", "-f", "ob sync").Run() == nil {
-			return true
-		}
-		return exec.Command("pgrep", "-f", "obsidian-headless").Run() == nil
-	}
-	return vaultPath != "" && exec.Command("pgrep", "-f", vaultPath).Run() == nil
-}
-
 // CheckOP verifies 1Password CLI availability, token presence, and authentication health.
 func (e *Engine) CheckOP(ctx context.Context) DoctorCheck {
 	return e.checkOPDoctor(ctx, e.Config())
@@ -579,12 +563,13 @@ func (e *Engine) checkSandboxDoctor(ctx context.Context, cfg Config) DoctorCheck
 	} else {
 		runner = NewLocalSeatbeltRunner()
 	}
+	sandboxBackend, sandboxMissingHint := sandboxDoctorLabels()
 	if err := runner.Available(ctx); err != nil {
 		return DoctorCheck{
 			Name:   "sandbox",
 			Status: "fail",
 			Detail: err.Error(),
-			Hint:   "macOS Seatbelt (/usr/bin/sandbox-exec) is required for native Code Mode",
+			Hint:   sandboxMissingHint,
 		}
 	}
 	py := ResolvePythonBinary(e.stateRoot, sb.PythonBin)
@@ -592,12 +577,12 @@ func (e *Engine) checkSandboxDoctor(ctx context.Context, cfg Config) DoctorCheck
 		return DoctorCheck{
 			Name:   "sandbox",
 			Status: "warn",
-			Detail: "Seatbelt ready, but python3 not found",
+			Detail: fmt.Sprintf("%s ready, but python3 not found", sandboxBackend),
 			Hint:   "Run `fleet assistant user update` to install the Python environment",
 		}
 	}
 	bun := ResolveBunBinary(sb.BunBin)
-	detail := fmt.Sprintf("Native Seatbelt ready (python=%s, bun=%s, untrusted_network=%v)", py, cmp.Or(bun, "missing"), e.effectiveUntrustedAllowNetwork(cfg))
+	detail := fmt.Sprintf("Native %s ready (python=%s, bun=%s, untrusted_network=%v)", sandboxBackend, py, cmp.Or(bun, "missing"), e.effectiveUntrustedAllowNetwork(cfg))
 	if bun == "" {
 		return DoctorCheck{
 			Name:   "sandbox",
@@ -634,7 +619,7 @@ func (e *Engine) checkHostAccessDoctor(ctx context.Context, cfg Config) DoctorCh
 				Name:   "host_access",
 				Status: "fail",
 				Detail: err.Error(),
-				Hint:   "Host exec uses Seatbelt confinement on the owner daemon",
+				Hint:   hostAccessExecDoctorHint(),
 			}
 		}
 	}

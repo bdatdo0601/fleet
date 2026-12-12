@@ -93,8 +93,10 @@ func (t *LocalWhisperTranscriber) FindBinary(configured string) string {
 	return findExecutable(names, []string{
 		"/opt/homebrew/bin/whisper-cli",
 		"/usr/local/bin/whisper-cli",
+		"/usr/bin/whisper-cli",
 		"/opt/homebrew/bin/whisper-cpp",
 		"/usr/local/bin/whisper-cpp",
+		"/usr/bin/whisper-cpp",
 	})
 }
 
@@ -103,6 +105,7 @@ func (t *LocalWhisperTranscriber) FindFFmpeg() string {
 	return findExecutable([]string{"ffmpeg"}, []string{
 		"/opt/homebrew/bin/ffmpeg",
 		"/usr/local/bin/ffmpeg",
+		"/usr/bin/ffmpeg",
 	})
 }
 
@@ -152,6 +155,7 @@ func (t *LocalWhisperTranscriber) ResolveModelPath(configured string) string {
 	for _, glob := range []string{
 		"/opt/homebrew/share/whisper-cpp/*.bin",
 		"/usr/local/share/whisper-cpp/*.bin",
+		"/usr/share/whisper-cpp/*.bin",
 	} {
 		if matches, err := filepath.Glob(glob); err == nil && len(matches) > 0 {
 			sort.Strings(matches)

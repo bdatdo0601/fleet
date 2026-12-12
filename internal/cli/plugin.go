@@ -113,7 +113,7 @@ func cmdPlugin(args []string, cio *IO) error {
 }
 
 func shouldManagePluginUserAgent(stateDir string, inst plugins.InstalledPlugin) bool {
-	if runtime.GOOS != "darwin" || system.IsRoot() {
+	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") || system.IsRoot() {
 		return false
 	}
 	if filepath.Clean(stateDir) != filepath.Clean(paths.StateDir()) {
@@ -202,7 +202,7 @@ func postInstallBuiltinPlugin(sd string, inst plugins.InstalledPlugin, noService
 			for _, w := range migRes.Warnings {
 				cio.printf("  migration warn: %s\n", w)
 			}
-			if !noService && runtime.GOOS == "darwin" && !system.IsRoot() && system.LaunchdLoaded(paths.SlackerLabel) {
+			if !noService && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && !system.IsRoot() && system.LaunchdLoaded(paths.SlackerLabel) {
 				_ = system.UninstallDaemon(paths.SlackerLabel)
 			}
 		}
@@ -1112,7 +1112,7 @@ func cmdPluginRemove(args []string, cio *IO) error {
 		return nil
 	}
 	sd := resolvePluginStateDir(*stateDir)
-	if runtime.GOOS == "darwin" && !system.IsRoot() && filepath.Clean(sd) == filepath.Clean(paths.StateDir()) {
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && !system.IsRoot() && filepath.Clean(sd) == filepath.Clean(paths.StateDir()) {
 		_ = system.UninstallUserAgent(paths.PluginLabelFor(name))
 	}
 	if err := plugins.Remove(sd, name); err != nil {
