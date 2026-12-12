@@ -216,3 +216,31 @@ func (e *Engine) EscalateToGeneral(ctx context.Context, title, body, priority, c
 	})
 	return res, err
 }
+
+func idleEvalDigestKey(key string, hasWatch bool) string {
+	if hasWatch && key != "" {
+		return key + "|watch"
+	}
+	return key
+}
+
+func recordEvaluatedIdleDigest(m map[string]string, key, digestKey string, hasWatch bool) {
+	if m == nil || key == "" || digestKey == "" {
+		return
+	}
+	m[key] = digestKey
+	if hasWatch {
+		m[key+"|watch"] = digestKey
+	}
+}
+
+func clearEvaluatedIdleKeys(m map[string]string, key string) bool {
+	if m == nil || key == "" {
+		return false
+	}
+	_, hasBase := m[key]
+	_, hasWatch := m[key+"|watch"]
+	delete(m, key)
+	delete(m, key+"|watch")
+	return hasBase || hasWatch
+}

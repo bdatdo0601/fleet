@@ -1760,3 +1760,99 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 		t.Fatal("timed out waiting for runEventRouter and worker to exit on ctx cancellation")
 	}
 }
+
+func TestUnwatchedIdleSettleDoesNotSuppressExplicitWatchSameDigest(t *testing.T) {
+	t.Parallel()
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"idle_status": map[string]any{
+					"choice":        "terminal_complete",
+					"probabilities": map[string]float64{"terminal_complete": 0.95},
+				},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Proactive.AgentDebounceSeconds = 30
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	const sid = "office:claude:idle-race-1"
+	const lastMsg = "Finished edits; waiting on bg task."
+
+	// 1. Unwatched transition settles first and records unwatched digest key only.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:       501,
+		Type:     "agent.transition",
+		Severity: "info",
+		Source:   "agents",
+		Subject:  sid,
+		Payload: map[string]any{
+			"session_id":     sid,
+			"old_state":      "waiting_process",
+			"new_state":      "idle",
+			"last_assistant": lastMsg,
+		},
+	})
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
+	if inbox, _ := eng.store.ListInbox("", 10); len(inbox) != 0 {
+		t.Fatalf("expected unwatched transition not to enqueue watch inbox item, got %+v", inbox)
+	}
+
+	// 2. Arriving explicit agent.watch with identical digest still triggers wakeup.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:          502,
+		Type:        "agent.watch",
+		Severity:    "info",
+		Source:      "agents",
+		Subject:     sid,
+		ChannelHint: "general",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"explicit_watch": true,
+			"session_id":     sid,
+			"old_state":      "waiting_process",
+			"new_state":      "idle",
+			"last_assistant": lastMsg,
+		},
+	})
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(80*time.Second))
+	inbox, err := eng.store.ListInbox("", 10)
+	if err != nil || len(inbox) != 1 {
+		t.Fatalf("expected 1 watch inbox wakeup after unwatched settle, got %d (err=%v)", len(inbox), err)
+	}
+
+	// 3. Repeat flap agent.watch with identical digest is deduplicated.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:          503,
+		Type:        "agent.watch",
+		Severity:    "info",
+		Source:      "agents",
+		Subject:     sid,
+		ChannelHint: "general",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"explicit_watch": true,
+			"session_id":     sid,
+			"old_state":      "waiting_process",
+			"new_state":      "idle",
+			"last_assistant": lastMsg,
+		},
+	})
+	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(120*time.Second))
+	inboxAfter, _ := eng.store.ListInbox("", 10)
+	if len(inboxAfter) != 1 {
+		t.Fatalf("expected second identical watch flap to be suppressed, got %d inbox items", len(inboxAfter))
+	}
+}

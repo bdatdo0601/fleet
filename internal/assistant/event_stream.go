@@ -468,8 +468,7 @@ func (e *Engine) cancelPendingIdle(sid string, clearEvaluated bool) {
 	delete(e.eventStream.pendingIdle, key)
 	hadEvaluated := false
 	if clearEvaluated {
-		_, hadEvaluated = e.eventStream.evaluatedIdleDigest[key]
-		delete(e.eventStream.evaluatedIdleDigest, key)
+		hadEvaluated = clearEvaluatedIdleKeys(e.eventStream.evaluatedIdleDigest, key)
 	}
 	e.eventStream.mu.Unlock()
 	if hadEvaluated {
@@ -757,7 +756,7 @@ func (e *Engine) processSettledIdleCheck(ctx context.Context, entry *pendingIdle
 	}
 
 	digestKey := idleEventDigestKey(*primary)
-	if e.isEvaluatedIdleDigestUnchanged(key, digestKey) {
+	if e.isEvaluatedIdleDigestUnchanged(idleEvalDigestKey(key, entry.WatchEvent != nil), digestKey) {
 		markIdleEntryHandled(e, entry)
 		return
 	}
@@ -776,7 +775,7 @@ func (e *Engine) processSettledIdleCheck(ctx context.Context, entry *pendingIdle
 	if key != "" && digestKey != "" && (available || actionable) {
 		e.ensureEvaluatedIdleDigestsLoaded()
 		e.eventStream.mu.Lock()
-		e.eventStream.evaluatedIdleDigest[key] = digestKey
+		recordEvaluatedIdleDigest(e.eventStream.evaluatedIdleDigest, key, digestKey, entry.WatchEvent != nil)
 		e.eventStream.mu.Unlock()
 		e.saveEvaluatedIdleDigests()
 	}
