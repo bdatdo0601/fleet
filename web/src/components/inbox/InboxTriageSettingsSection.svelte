@@ -1,0 +1,320 @@
+<script lang="ts">
+  import { untrack } from "svelte";
+  import { api } from "../../lib/api";
+  import {
+    type AssistantConfig,
+    buildAssistantConfigPayload,
+    createSettingsFormState,
+    type SettingsFormState,
+    validateSettingsJsonFields,
+  } from "../../lib/chat/settings";
+  import { isString, readErrorMessage } from "../../lib/decode";
+  import { appStore } from "../../lib/stores/app.svelte";
+  import type { AttentionFeed, MuteRule } from "../../lib/types";
+  import Field from "../Field.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import EmptyState from "../ui/EmptyState.svelte";
+  import InboxMutesSection from "./InboxMutesSection.svelte";
+  import IngressRuleEditor from "./IngressRuleEditor.svelte";
+
+  interface Props {
+    mutes?: MuteRule[];
+    onChanged?: () => Promise<void> | void;
+  }
+
+  let { mutes = undefined, onChanged = undefined }: Props = $props();
+
+  let loading = $state(true);
+  let loadError = $state("");
+  let cfg = $state<AssistantConfig>({});
+  let form = $state<SettingsFormState>(createSettingsFormState({}));
+  let streamPrefs = $state("");
+  let localMutes = $state<MuteRule[]>([]);
+  let auxError = $state("");
+  let savingSettings = $state(false);
+  let savingPrefs = $state(false);
+
+  const effectiveMutes = $derived(mutes !== undefined ? mutes : localMutes);
+
+  async function loadAll() {
+    loading = true;
+    loadError = "";
+    auxError = "";
+
+    try {
+      const cfgPromise = api<{ config?: AssistantConfig }>("GET", "/v1/assistant/config");
+      const prefsPromise = api<{ content?: string }>("GET", "/v1/assistant/stream-prefs");
+
+      const mutesPromise =
+        mutes === undefined ? api<AttentionFeed>("GET", "/v1/assistant/attention") : Promise.resolve(null);
+
+      const [cfgRes, prefsRes, attentionRes] = await Promise.all([
+        cfgPromise,
+        prefsPromise,
+        mutesPromise,
+      ]);
+
+      cfg = cfgRes?.config || {};
+      form = createSettingsFormState(cfg);
+      streamPrefs = prefsRes?.content || "";
+
+      if (attentionRes) {
+        localMutes = Array.isArray(attentionRes.mutes) ? attentionRes.mutes : [];
+      }
+    } catch (err) {
+      loadError = readErrorMessage(err);
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function refreshAux() {
+    auxError = "";
+
+    try {
+      const prefsPromise = api<{ content?: string }>("GET", "/v1/assistant/stream-prefs");
+
+      const mutesPromise =
+        mutes === undefined ? api<AttentionFeed>("GET", "/v1/assistant/attention") : Promise.resolve(null);
+
+      const [prefsRes, attentionRes] = await Promise.all([prefsPromise, mutesPromise]);
+      streamPrefs = prefsRes?.content || "";
+
+      if (attentionRes) {
+        localMutes = Array.isArray(attentionRes.mutes) ? attentionRes.mutes : [];
+      }
+
+      if (mutes !== undefined) {
+        await onChanged?.();
+      }
+    } catch (err) {
+      auxError = readErrorMessage(err);
+    }
+  }
+
+  async function saveTriageSettings() {
+    if (savingSettings) {
+      return;
+    }
+
+    const res = validateSettingsJsonFields(form);
+
+    if (!res.ok) {
+      appStore.toast(res.message, "error");
+
+      return;
+    }
+
+    const payload = buildAssistantConfigPayload(cfg, form, res.data);
+    savingSettings = true;
+
+    try {
+      const updated = await api<{ config?: AssistantConfig }>(
+        "POST",
+        "/v1/assistant/config",
+        payload,
+      );
+
+      if (updated?.config) {
+        cfg = updated.config;
+        form = createSettingsFormState(updated.config);
+      }
+
+      appStore.toast("Triage settings saved", "ok");
+      await onChanged?.();
+    } catch (err) {
+      appStore.toast(readErrorMessage(err), "error");
+    } finally {
+      savingSettings = false;
+    }
+  }
+
+  async function saveStreamPreferences() {
+    if (savingPrefs) {
+      return;
+    }
+
+    savingPrefs = true;
+
+    try {
+      const res = await api<{ ok?: boolean; content?: string }>("PUT", "/v1/assistant/stream-prefs", {
+        content: streamPrefs,
+      });
+
+      if (isString(res.content)) {
+        streamPrefs = res.content;
+      }
+
+      appStore.toast("Saved STREAM_PREFS.md", "ok");
+      await onChanged?.();
+    } catch (err) {
+      appStore.toast(readErrorMessage(err), "error");
+    } finally {
+      savingPrefs = false;
+    }
+  }
+
+  $effect(() => {
+    untrack(() => {
+      void loadAll();
+    });
+  });
+</script>
+
+{#if loading}
+  <EmptyState description="Loading Triage settings…" />
+{:else if loadError}
+  <AlertBanner variant="danger" role="alert">
+    Unable to load Triage settings: {loadError}
+  </AlertBanner>
+{:else}
+  <div class="flex flex-col gap-3 min-w-0">
+    <section
+      class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
+        <div>
+          <h4 class="m-0 text-[14px] font-semibold text-text">Triage Cadence &amp; Budgets</h4>
+          <div class="text-xs text-text-soft">
+            Triage periodically reviews unread Digest items in batches and either posts a zero-turn briefing or spawns an investigation thread.
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button type="button" class="btn btn-sm" disabled={loading || savingSettings} onclick={() => void loadAll()}>
+            Reload
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={savingSettings}
+            onclick={() => void saveTriageSettings()}
+          >
+            {savingSettings ? "Saving..." : "Save Triage Settings"}
+          </button>
+        </div>
+      </div>
+
+      <div class="flex flex-col gap-1.5 min-w-0">
+        <label class="flex items-center gap-2 text-[13px] cursor-pointer">
+          <input type="checkbox" bind:checked={form.evTriageEnabled} />
+          <span>Enable cadenced Triage sweeps</span>
+        </label>
+        <label class="flex items-center gap-2 text-[13px] cursor-pointer">
+          <input type="checkbox" bind:checked={form.evTriageRespectQuietHours} />
+          <span>Respect quiet hours for non-urgent Triage escalations</span>
+        </label>
+      </div>
+
+      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(210px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0">
+        <Field label="Sweep Interval (minutes)">
+          {#snippet children(id)}
+            <input {id} type="number" min="1" max="1440" bind:value={form.evTriageIntervalMinutes} />
+          {/snippet}
+        </Field>
+        <Field label="Max Escalations / Hour">
+          {#snippet children(id)}
+            <input {id} type="number" min="1" max="200" bind:value={form.evTriageMaxEscalationsPerHour} />
+          {/snippet}
+        </Field>
+        <Field label="Early-Trigger Salience Threshold">
+          {#snippet children(id)}
+            <input {id} type="number" min="0.1" max="100" step="0.5" bind:value={form.evTriageMinSalience} />
+          {/snippet}
+        </Field>
+        <Field label="Triage Model Override" hint="Blank uses configured fast model">
+          {#snippet children(id)}
+            <input {id} type="text" placeholder="e.g. openrouter/anthropic/claude-haiku-4.5" bind:value={form.evTriageModel} />
+          {/snippet}
+        </Field>
+      </div>
+
+      <Field label="Scheduled Briefing Times (comma-separated HH:MM)" hint="Triggers a full Triage briefing mode sweep at these times">
+        {#snippet children(id)}
+          <input {id} type="text" placeholder="08:30, 17:30" bind:value={form.evDigestTimes} />
+        {/snippet}
+      </Field>
+
+      <Field label="Triage Guidance Notes">
+        {#snippet children(id)}
+          <textarea
+            {id}
+            rows="3"
+            placeholder="Standing instructions for the Triage sweep..."
+            bind:value={form.evTriageNotes}
+          ></textarea>
+        {/snippet}
+      </Field>
+    </section>
+
+    <IngressRuleEditor bind:rules={form.evIngressRules} />
+
+    <div class="flex justify-end">
+      <button
+        type="button"
+        class="btn btn-sm btn-primary"
+        disabled={savingSettings}
+        onclick={() => void saveTriageSettings()}
+      >
+        {savingSettings ? "Saving..." : "Save Cadence & Rules"}
+      </button>
+    </div>
+
+    <section
+      class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-2.5 min-w-0"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
+        <div>
+          <h4 class="m-0 text-[14px] font-semibold text-text">Stream Preferences (STREAM_PREFS.md)</h4>
+          <div class="text-xs text-text-soft">
+            Learned preferences and standing overrides injected into Triage decisions.
+          </div>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button type="button" class="btn btn-sm" onclick={() => void refreshAux()}>
+            Reload
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={savingPrefs}
+            onclick={() => void saveStreamPreferences()}
+          >
+            {savingPrefs ? "Saving..." : "Save Stream Preferences"}
+          </button>
+        </div>
+      </div>
+
+      {#if auxError}
+        <div class="text-xs text-danger">{auxError}</div>
+      {/if}
+
+      <Field label="STREAM_PREFS.md Content">
+        {#snippet children(id)}
+          <textarea
+            {id}
+            rows="6"
+            class="font-mono text-xs"
+            placeholder="# Stream Preferences..."
+            bind:value={streamPrefs}
+          ></textarea>
+        {/snippet}
+      </Field>
+    </section>
+
+    <section
+      class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-2 min-w-0"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <h4 class="m-0 text-[14px] font-semibold text-text">Active Mutes</h4>
+        <button type="button" class="btn btn-sm" onclick={() => void refreshAux()}>
+          Refresh
+        </button>
+      </div>
+      {#if effectiveMutes.length === 0}
+        <div class="text-xs text-text-soft">No active mute rules.</div>
+      {:else}
+        <InboxMutesSection mutes={effectiveMutes} onRefresh={refreshAux} />
+      {/if}
+    </section>
+  </div>
+{/if}

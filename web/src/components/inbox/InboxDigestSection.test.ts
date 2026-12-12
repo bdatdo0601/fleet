@@ -165,7 +165,9 @@ describe('InboxDigestSection mark all read', () => {
           channel_id: 'general',
           topic_id: 'top-new',
         });
-      })
+      }),
+      http.get('/v1/assistant/config', () => HttpResponse.json({ config: { enabled: true } })),
+      http.get('/v1/assistant/stream-prefs', () => HttpResponse.json({ content: '' }))
     );
 
     window.location.hash = '#inbox/digest';
@@ -173,7 +175,7 @@ describe('InboxDigestSection mark all read', () => {
     render(ToastContainer);
     render(InboxView, { props: { initialTab: 'digest' } });
 
-    await screen.findByText('Triage Butler');
+    await screen.findByText('Every 15m');
     await screen.findByText('Triage: Waiting for retry run');
     await screen.findByText(/Held until /);
 
@@ -190,5 +192,8 @@ describe('InboxDigestSection mark all read', () => {
       expect(lastAction).toBe('done');
     });
     await screen.findByText('Marked done');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Configure' }));
+    await screen.findByText('Triage Cadence & Budgets');
   });
 });

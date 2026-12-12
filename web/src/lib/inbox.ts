@@ -19,6 +19,7 @@ export interface InboxFilterTab {
 export const INBOX_FILTER_TABS: InboxFilterTab[] = [
   { id: 'all', label: 'All' },
   { id: 'digest', label: 'Digest' },
+  { id: 'triage', label: 'Triage' },
   { id: 'sessions', label: 'Sessions' },
   { id: 'topics', label: 'Action Items' },
   { id: 'approvals', label: 'Approvals' },

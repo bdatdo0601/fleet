@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { api } from "../../../lib/api";
-  import { readErrorMessage } from "../../../lib/decode";
-  import type { EventIngressRule, RuleTestResponse } from "../../../lib/triageTypes";
-  import Badge from "../../Badge.svelte";
-  import Field from "../../Field.svelte";
+  import { api } from "../../lib/api";
+  import { readErrorMessage } from "../../lib/decode";
+  import type { EventIngressRule, RuleTestResponse } from "../../lib/triageTypes";
+  import Badge from "../Badge.svelte";
+  import Field from "../Field.svelte";
 
   interface Props {
     rules: EventIngressRule[];

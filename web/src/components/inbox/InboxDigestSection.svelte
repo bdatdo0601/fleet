@@ -35,6 +35,7 @@
     showMutes: boolean;
     onNavigate: (hash: string) => void;
     onRefresh: () => Promise<void>;
+    onConfigureTriage?: () => void;
     onReceiptsSent?: () => Promise<void>;
     onSessionReadCountChange?: (count: number) => void;
   }
@@ -51,6 +52,7 @@
     showMutes,
     onNavigate,
     onRefresh,
+    onConfigureTriage,
     onReceiptsSent,
     onSessionReadCountChange,
   }: Props = $props();
@@ -504,7 +506,7 @@
 {/snippet}
 
 {#if showReadLedger}
-  <TriageToolbar {onRefresh} {onNavigate} />
+  <TriageToolbar {onRefresh} {onNavigate} onConfigure={onConfigureTriage} />
   <Section
     title={`Event Digest (${effectiveUnreadCount} unread)`}
     actions={markAllAction}
@@ -561,7 +563,7 @@
     {/if}
   </Section>
 {:else if mergedUnreadItems.length > 0}
-  <TriageToolbar {onRefresh} {onNavigate} />
+  <TriageToolbar {onRefresh} {onNavigate} onConfigure={onConfigureTriage} />
   <Section title={`Digest (${effectiveUnreadCount})`} actions={markAllAction} className="mb-[18px]">
     <div class="flex flex-col gap-2.5">
       {#each mergedUnreadItems as item (item.id)}

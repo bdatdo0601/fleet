@@ -1,12 +1,12 @@
-// oxlint-disable landmines/colocated-tests -- component integration test exercises SettingsTriageTab via ChatSettingsModal
+// oxlint-disable landmines/colocated-tests -- integration test exercises InboxTriageSettingsSection standalone
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { afterEach, describe, expect, it } from 'vitest';
-import { getStringProp, parseJsonObject } from '../../../lib/decode';
-import { appStore } from '../../../lib/stores/app.svelte';
-import { setupFleetTestServer, testServer } from '../../../test-server.test-utils';
-import ToastContainer from '../../ToastContainer.svelte';
-import ChatSettingsModal from '../ChatSettingsModal.svelte';
+import { getObjectProp, getStringProp, parseJsonObject } from '../../lib/decode';
+import { appStore } from '../../lib/stores/app.svelte';
+import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
+import ToastContainer from '../ToastContainer.svelte';
+import InboxTriageSettingsSection from './InboxTriageSettingsSection.svelte';
 
 setupFleetTestServer();
 
@@ -18,14 +18,23 @@ afterEach(() => {
   }
 });
 
-describe('SettingsTriageTab', () => {
-  it('loads STREAM_PREFS.md, saves updates, displays mutes, and tests ingress rules', async () => {
+describe('InboxTriageSettingsSection', () => {
+  it('loads triage config, STREAM_PREFS.md, and mutes, tests ingress rules, and saves both', async () => {
     let savedPrefs = '';
     let testedQuery = '';
+    let savedInterval = 0;
+    let savedRuleCount = 0;
 
     const initialConfig = {
       enabled: true,
       events: {
+        triage: {
+          enabled: true,
+          interval_minutes: 15,
+          max_escalations_per_hour: 12,
+          min_salience_early_trigger: 8,
+          respect_quiet_hours: true,
+        },
         ingress_rules: [
           {
             id: 'r-1',
@@ -39,8 +48,16 @@ describe('SettingsTriageTab', () => {
     };
 
     testServer.use(
-      http.get('/v1/assistant/config', () => HttpResponse.json(initialConfig)),
-      http.get('/v1/assistant/mcp/status', () => HttpResponse.json({ servers: [] })),
+      http.get('/v1/assistant/config', () => HttpResponse.json({ config: initialConfig })),
+      http.post('/v1/assistant/config', async ({ request }) => {
+        const body = parseJsonObject(await request.text()) ?? {};
+        const events = getObjectProp(body, 'events');
+        const triage = events ? getObjectProp(events, 'triage') : null;
+        savedInterval = Number(triage?.interval_minutes || 0);
+        savedRuleCount = Array.isArray(events?.ingress_rules) ? events.ingress_rules.length : 0;
+
+        return HttpResponse.json({ config: { ...initialConfig, ...body } });
+      }),
       http.get('/v1/assistant/stream-prefs', () =>
         HttpResponse.json({ content: '# Initial Prefs\n- Prioritize CI errors.\n' })
       ),
@@ -90,20 +107,12 @@ describe('SettingsTriageTab', () => {
     );
 
     render(ToastContainer);
-    render(ChatSettingsModal, {
-      props: {
-        initialTab: 'triage',
-        initialConfig,
-        initialTimers: [],
-      },
-    });
+    render(InboxTriageSettingsSection);
 
     await screen.findByDisplayValue(/Prioritize CI errors/);
     await screen.findByText(/noisy webhook bots/);
 
-    const testBtn = screen.getByRole('button', { name: 'Test rule' });
-    await fireEvent.click(testBtn);
-
+    await fireEvent.click(screen.getByRole('button', { name: 'Test rule' }));
     await waitFor(() => {
       expect(testedQuery).toBe('source:slack type:slack.notification');
     });
@@ -112,6 +121,16 @@ describe('SettingsTriageTab', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: '+ Add rule' }));
     expect(screen.getAllByPlaceholderText('e.g. Mute noisy bots')).toHaveLength(2);
+
+    const intervalInput = screen.getByLabelText('Sweep Interval (minutes)');
+    await fireEvent.input(intervalInput, { target: { value: '30' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Triage Settings' }));
+
+    await waitFor(() => {
+      expect(savedInterval).toBe(30);
+      expect(savedRuleCount).toBe(2);
+    });
+    await screen.findByText('Triage settings saved');
 
     const prefsBox = screen.getByLabelText('STREAM_PREFS.md Content');
     await fireEvent.input(prefsBox, {
