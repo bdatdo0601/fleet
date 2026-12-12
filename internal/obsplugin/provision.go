@@ -260,8 +260,20 @@ func buildPanelObject(p dashPanelSpec) map[string]any {
 	}
 
 	pluginSpec := map[string]any{}
-	if p.Unit != "" {
-		pluginSpec["format"] = map[string]any{"unit": p.Unit}
+	switch p.Kind {
+	case "TimeSeriesChart":
+		if p.Unit != "" {
+			pluginSpec["yAxis"] = map[string]any{"format": map[string]any{"unit": p.Unit}}
+		}
+	case "StatChart", "BarChart":
+		pluginSpec["calculation"] = "last-number"
+		if p.Unit != "" {
+			pluginSpec["format"] = map[string]any{"unit": p.Unit}
+		}
+	default:
+		if p.Unit != "" {
+			pluginSpec["format"] = map[string]any{"unit": p.Unit}
+		}
 	}
 	return map[string]any{
 		"kind": "Panel",
@@ -302,13 +314,13 @@ func buildMachinesDashboard() map[string]any {
 
 func buildInferenceDashboard() map[string]any {
 	return assembleDashboard("inference", "Fleet Inference & Cost", "24h", []dashPanelSpec{
-		{Key: "spend", Title: "24h Spend by Model (USD)", Kind: "StatChart", Query: "sum by (model) (increase(fleet_inference_cost_usd_total[24h]))", X: 0, Y: 0, W: 8, H: 6},
-		{Key: "spend_lane", Title: "24h Spend by Lane & Module (USD)", Kind: "BarChart", Query: "sum by (lane, module) (increase(fleet_inference_cost_usd_total[24h]))", X: 8, Y: 0, W: 8, H: 6},
+		{Key: "spend", Title: "24h Spend by Model (USD)", Kind: "StatChart", Query: "sum by (model) (increase(fleet_inference_cost_usd_total[24h]))", Unit: "usd", X: 0, Y: 0, W: 8, H: 6},
+		{Key: "spend_lane", Title: "24h Spend by Lane & Module (USD)", Kind: "BarChart", Query: "sum by (lane, module) (increase(fleet_inference_cost_usd_total[24h]))", Unit: "usd", X: 8, Y: 0, W: 8, H: 6},
 		{Key: "errors", Title: "Inference Errors Rate", Kind: "TimeSeriesChart", Query: "sum by (module, status) (rate(fleet_inference_errors_total[5m]))", X: 16, Y: 0, W: 8, H: 6},
 		{Key: "calls", Title: "Call Rate by Lane & Stream", Kind: "TimeSeriesChart", Query: "sum by (lane, stream) (rate(fleet_inference_calls_total[5m]))", X: 0, Y: 6, W: 12, H: 7},
 		{Key: "locality", Title: "Local vs Fallback Calls/s", Kind: "TimeSeriesChart", Query: "sum by (is_local, is_fallback) (rate(fleet_inference_calls_total[5m]))", X: 12, Y: 6, W: 12, H: 7},
 		{Key: "tokens", Title: "Tokens/s by Type", Kind: "TimeSeriesChart", Query: "sum by (token_type) (rate(fleet_inference_tokens_total[5m]))", X: 0, Y: 13, W: 12, H: 7},
-		{Key: "latency", Title: "Last Call Latency & TTFT (ms)", Kind: "TimeSeriesChart", Query: "fleet_inference_last_duration_ms", Unit: "ms", X: 12, Y: 13, W: 12, H: 7},
+		{Key: "latency", Title: "Last Call Latency & TTFT (ms)", Kind: "TimeSeriesChart", Query: "fleet_inference_last_duration_ms", Unit: "milliseconds", X: 12, Y: 13, W: 12, H: 7},
 	})
 }
 
@@ -324,7 +336,7 @@ func buildOpsDashboard() map[string]any {
 	return assembleDashboard("ops", "Ops & Health", "6h", []dashPanelSpec{
 		{Key: "asst_up", Title: "Assistant Reachable (1=up)", Kind: "StatChart", Query: "fleet_assistant_reachable", X: 0, Y: 0, W: 6, H: 5},
 		{Key: "asst_runs", Title: "Assistant Active Runs", Kind: "TimeSeriesChart", Query: "fleet_assistant_active_runs", X: 6, Y: 0, W: 6, H: 5},
-		{Key: "spend_cap", Title: "Daily Spend vs Cap (USD)", Kind: "TimeSeriesChart", Query: "fleet_assistant_daily_spend_usd", X: 12, Y: 0, W: 12, H: 5},
+		{Key: "spend_cap", Title: "Daily Spend vs Cap (USD)", Kind: "TimeSeriesChart", Query: "fleet_assistant_daily_spend_usd", Unit: "usd", X: 12, Y: 0, W: 12, H: 5},
 		{Key: "curator", Title: "Memory Curator Queue & Failures", Kind: "TimeSeriesChart", Query: "fleet_curator_pending_jobs", X: 0, Y: 5, W: 12, H: 7},
 		{Key: "embedder", Title: "Memory Embedder Embedded vs Pending", Kind: "TimeSeriesChart", Query: "fleet_embedder_embedded_count", X: 12, Y: 5, W: 12, H: 7},
 		{Key: "inf_err_rate", Title: "Inference Errors / sec", Kind: "TimeSeriesChart", Query: "sum by (module, status) (rate(fleet_inference_errors_total[5m]))", X: 0, Y: 12, W: 24, H: 6},
@@ -333,7 +345,7 @@ func buildOpsDashboard() map[string]any {
 
 func buildTrafficDashboard() map[string]any {
 	return assembleDashboard("traffic", "Fleet Ingress & Egress", "6h", []dashPanelSpec{
-		{Key: "http_reqs", Title: "HTTP Requests/s by Service", Kind: "TimeSeriesChart", Query: "sum by (service, status_class) (rate(fleet_http_requests_total[5m]))", X: 0, Y: 0, W: 12, H: 7},
+		{Key: "http_reqs", Title: "HTTP Requests/s by Service", Kind: "TimeSeriesChart", Query: "sum by (service, status_class) (rate(fleet_http_requests_total[5m]))", Unit: "requests/sec", X: 0, Y: 0, W: 12, H: 7},
 		{Key: "http_io", Title: "HTTP Ingress & Egress Bytes/s", Kind: "TimeSeriesChart", Query: "sum by (service) (rate(fleet_http_ingress_bytes_total[5m]) + rate(fleet_http_egress_bytes_total[5m]))", Unit: "bytes/sec", X: 12, Y: 0, W: 12, H: 7},
 		{Key: "mesh_net", Title: "Nebula Mesh Rx/Tx Bytes/s", Kind: "TimeSeriesChart", Query: "rate(fleet_machine_mesh_net_rx_bytes_total[5m]) + rate(fleet_machine_mesh_net_tx_bytes_total[5m])", Unit: "bytes/sec", X: 0, Y: 7, W: 12, H: 7},
 		{Key: "host_net", Title: "Host Rx/Tx Bytes/s", Kind: "TimeSeriesChart", Query: "rate(fleet_machine_net_rx_bytes_total[5m]) + rate(fleet_machine_net_tx_bytes_total[5m])", Unit: "bytes/sec", X: 12, Y: 7, W: 12, H: 7},

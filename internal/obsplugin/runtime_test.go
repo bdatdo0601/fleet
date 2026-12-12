@@ -68,18 +68,75 @@ func TestPreparePersesConfigAndSyncPluginDashboards(t *testing.T) {
 		t.Fatalf("expected allowed_networks loopback in config.yaml: %s", string(cfgBytes))
 	}
 
-	for _, name := range []string{
-		"1-project.json",
-		"2-datasources.json",
+	dashFiles := []string{
 		"3-dashboard-machines.json",
 		"4-dashboard-inference.json",
 		"5-dashboard-traffic.json",
 		"6-dashboard-logs.json",
 		"7-dashboard-calls.json",
 		"8-dashboard-ops.json",
-	} {
+	}
+	for _, name := range append([]string{"1-project.json", "2-datasources.json"}, dashFiles...) {
 		if _, err := os.Stat(filepath.Join(files.ProvisioningDir, name)); err != nil {
 			t.Fatalf("expected %s: %v", name, err)
+		}
+	}
+
+	validUnits := map[string]bool{
+		"percent":      true,
+		"bytes":        true,
+		"bytes/sec":    true,
+		"requests/sec": true,
+		"milliseconds": true,
+		"usd":          true,
+	}
+	for _, name := range dashFiles {
+		raw, rErr := os.ReadFile(filepath.Join(files.ProvisioningDir, name))
+		if rErr != nil {
+			t.Fatalf("read %s: %v", name, rErr)
+		}
+		var list []struct {
+			Spec struct {
+				Panels map[string]struct {
+					Spec struct {
+						Plugin struct {
+							Kind string         `json:"kind"`
+							Spec map[string]any `json:"spec"`
+						} `json:"plugin"`
+					} `json:"spec"`
+				} `json:"panels"`
+			} `json:"spec"`
+		}
+		if uErr := json.Unmarshal(raw, &list); uErr != nil || len(list) != 1 {
+			t.Fatalf("unmarshal %s: err=%v len=%d", name, uErr, len(list))
+		}
+		for key, panel := range list[0].Spec.Panels {
+			kind := panel.Spec.Plugin.Kind
+			pspec := panel.Spec.Plugin.Spec
+			switch kind {
+			case "TimeSeriesChart":
+				if _, bad := pspec["format"]; bad {
+					t.Fatalf("%s panel %s: TimeSeriesChart must not set top-level spec.format (use yAxis.format)", name, key)
+				}
+				if yAxis, ok := pspec["yAxis"].(map[string]any); ok {
+					if fmtObj, ok := yAxis["format"].(map[string]any); ok {
+						unit, _ := fmtObj["unit"].(string)
+						if !validUnits[unit] {
+							t.Fatalf("%s panel %s: invalid yAxis format unit %q", name, key, unit)
+						}
+					}
+				}
+			case "StatChart", "BarChart":
+				if calc, _ := pspec["calculation"].(string); calc == "" {
+					t.Fatalf("%s panel %s (%s): missing required spec.calculation", name, key, kind)
+				}
+				if fmtObj, ok := pspec["format"].(map[string]any); ok {
+					unit, _ := fmtObj["unit"].(string)
+					if !validUnits[unit] {
+						t.Fatalf("%s panel %s (%s): invalid format unit %q", name, key, kind, unit)
+					}
+				}
+			}
 		}
 	}
 
