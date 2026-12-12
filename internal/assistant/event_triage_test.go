@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -502,5 +503,216 @@ func TestFreeformReplyAndCompoundSplitLazyTopicSeeding(t *testing.T) {
 	otherBindings, _ := eng.store.ListTopicBindings(otherTopID)
 	if len(otherBindings) != 0 {
 		t.Fatalf("expected 0 bindings on unrelated split topic, got %+v", otherBindings)
+	}
+}
+
+func TestTriageBriefingRespectsChannelPolicyDigestPingAndGeneralRateLimit(t *testing.T) {
+	t.Parallel()
+	mockDisc := newMockDiscordServer(t)
+	defer mockDisc.Close()
+
+	decisionsByID := map[string]map[string]any{}
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var payload struct {
+			Cards []struct {
+				ID string `json:"id"`
+			} `json:"cards"`
+		}
+		for _, m := range req.Messages {
+			if m.Role == "user" {
+				_ = json.Unmarshal([]byte(m.Content), &payload)
+			}
+		}
+		var decs []map[string]any
+		for _, c := range payload.Cards {
+			if d, ok := decisionsByID[c.ID]; ok {
+				cp := map[string]any{"id": c.ID}
+				maps.Copy(cp, d)
+				decs = append(decs, cp)
+			}
+		}
+		raw, _ := json.Marshal(map[string]any{"decisions": decs})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(raw)}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	eng.discordAPIBase = mockDisc.APIURL()
+	eng.SetOPReader(func(_ context.Context, ref string) (string, error) {
+		if ref == "op://Fleet-Agent/DiscordBot/token" {
+			return "test-bot-token", nil
+		}
+		return "", fmt.Errorf("missing ref %s", ref)
+	})
+	if _, err := eng.store.UpsertChannel("work", "#work", "Work", ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Proactive.DigestPing = new(false)
+	cfg.Events.Proactive.MaxGeneralPingsHour = 1
+	cfg.Events.Alerting.ChannelPolicies = map[string]ChannelAlertPolicy{
+		"general": {ChannelNotify: "smart", DiscordPing: "opt_in"},
+		"work":    {ChannelNotify: "smart", DiscordPing: "action_only"},
+	}
+	cfg.Discord.Enabled = true
+	cfg.Discord.BotTokenOPRef = "op://Fleet-Agent/DiscordBot/token"
+	cfg.Discord.AuthorizedUserID = "12345678901234567"
+	cfg.Discord.Channels = map[string]string{
+		"general": "11111111111111111",
+		"work":    "22222222222222222",
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	seed := func(id, ch, sev, title string) {
+		_, err := eng.store.UpsertDigestItem(DigestItem{
+			ID: id, Category: "signal", SuggestedChannel: ch, Subject: id,
+			Title: title, Summary: "Update", Severity: sev, Status: DigestStatusUnread, EventCount: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	day := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
+
+	// 1. Non-urgent #general briefing under discord_ping=opt_in must post silently (flags=4096).
+	seed("dg-gen-optin", "general", "info", "General info update")
+	decisionsByID["dg-gen-optin"] = map[string]any{"action": "direct_notify", "channel": "general"}
+	eng.RunTriageSweep(t.Context(), day, TriageSweepOptions{Mode: "sweep", Force: true})
+	post1 := <-mockDisc.postCh
+	if f, _ := post1.Payload["flags"].(float64); int(f) != discordFlagSuppressNotifications {
+		t.Fatalf("expected silent flags=%d under #general opt_in, got %v", discordFlagSuppressNotifications, post1.Payload["flags"])
+	}
+
+	// 2. Scheduled briefing (mode=briefing) with digest_ping=false must post silently even on #work action_only.
+	seed("dg-work-brief", "work", "info", "Scheduled work roundup")
+	decisionsByID["dg-work-brief"] = map[string]any{"action": "direct_notify", "channel": "work"}
+	eng.RunTriageSweep(t.Context(), day.Add(1*time.Minute), TriageSweepOptions{Mode: "briefing", Force: true})
+	post2 := <-mockDisc.postCh
+	if f, _ := post2.Payload["flags"].(float64); int(f) != discordFlagSuppressNotifications {
+		t.Fatalf("expected silent flags=%d for scheduled briefing with digest_ping=false, got %v", discordFlagSuppressNotifications, post2.Payload["flags"])
+	}
+
+	// 3. Non-briefing sweep on #work (action_only) posts loudly (no suppress flag).
+	seed("dg-work-sweep", "work", "info", "Actionable work item")
+	decisionsByID["dg-work-sweep"] = map[string]any{"action": "direct_notify", "channel": "work"}
+	eng.RunTriageSweep(t.Context(), day.Add(2*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
+	post3 := <-mockDisc.postCh
+	if _, hasFlags := post3.Payload["flags"]; hasFlags {
+		t.Fatalf("expected loud post without flags on #work action_only sweep, got %v", post3.Payload["flags"])
+	}
+
+	// 4. With #general set to action_only, max_general_pings_per_hour=1 allows 1st loud ping and silences 2nd.
+	cfg = eng.Config()
+	cfg.Events.Alerting.ChannelPolicies["general"] = ChannelAlertPolicy{ChannelNotify: "smart", DiscordPing: "action_only"}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	seed("dg-gen-1", "general", "info", "First loud ping")
+	decisionsByID["dg-gen-1"] = map[string]any{"action": "direct_notify", "channel": "general"}
+	eng.RunTriageSweep(t.Context(), day.Add(3*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
+	post4 := <-mockDisc.postCh
+	if _, hasFlags := post4.Payload["flags"]; hasFlags {
+		t.Fatalf("expected 1st #general ping loud, got flags=%v", post4.Payload["flags"])
+	}
+
+	seed("dg-gen-2", "general", "info", "Second ping rate-limited")
+	decisionsByID["dg-gen-2"] = map[string]any{"action": "direct_notify", "channel": "general"}
+	eng.RunTriageSweep(t.Context(), day.Add(4*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
+	post5 := <-mockDisc.postCh
+	if f, _ := post5.Payload["flags"].(float64); int(f) != discordFlagSuppressNotifications {
+		t.Fatalf("expected 2nd #general ping silenced by max_general_pings_per_hour=1, got %v", post5.Payload["flags"])
+	}
+}
+
+func TestSelfFollowUpPreservesHoldAndIngressDigestSkipsEarlySalience(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.Events.IngressRules = []EventIngressRule{
+		{
+			ID:         "hold-signal-banter",
+			Enabled:    new(true),
+			MatchQuery: `(type startsWith "bigboi.signal." || type startsWith "bigboi.imessage.") && payload?.conversation?.is_dm == false`,
+			Sink:       "digest",
+		},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 12, 17, 11, 0, 0, time.UTC)
+	incoming := events.Event{
+		ID: 701, Type: "bigboi.signal.message", Severity: "info", Source: "signal:personal",
+		Actor: "Friend", Subject: "signal:personal:group1:100", Title: "Signal from Friend", Summary: "Sus!",
+		Payload: makeConvPayload("signal", "personal", "group1", "group", "", "100", "100", "message", map[string]any{"is_dm": false}),
+	}
+	eng.HandleBusEvent(t.Context(), incoming)
+
+	// Ingress rule sink=digest staged the card without adding early-trigger salience.
+	if got := eng.GetTriageStatus(); got.PendingUnreadCount != 1 || got.UnreadSalience != 0 {
+		t.Fatalf("expected 1 unread digest card with 0 unread salience from ingress digest rule, got %+v", got)
+	}
+
+	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "signal", "", 10)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 signal digest card, got %+v", items)
+	}
+	holdUntil := formatTimerUTC(t0.Add(60 * time.Minute))
+	if _, err := eng.store.UpdateDigestItemTriage(items[0].ID, TriageDigestUpdate{
+		Status:             DigestStatusUnread,
+		HoldUntil:          holdUntil,
+		ReviewedEventCount: items[0].EventCount,
+		TriageNote:         "Hold banter",
+		NowISO:             formatTimerUTC(t0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Self-reply attaches [You replied], keeps hold_until intact, and stays un-due for sweep.
+	selfReply := events.Event{
+		ID: 702, Type: "bigboi.signal.message", Severity: "info", Source: "signal:personal",
+		Actor: "me", Subject: "signal:personal:group1:101", Title: "Signal sent to Sojo Gang", Summary: "Hyatt place",
+		Payload: makeConvPayload("signal", "personal", "group1", "group", "", "101", "101", "self", map[string]any{"is_self": true, "is_dm": false}),
+	}
+	eng.HandleBusEvent(t.Context(), selfReply)
+	afterSelf, _ := eng.store.GetDigestItem(items[0].ID)
+	if afterSelf.HoldUntil != holdUntil || afterSelf.ReviewedEventCount != afterSelf.EventCount {
+		t.Fatalf("expected self_followup to preserve hold_until=%q and sync reviewed_event_count, got %+v", holdUntil, afterSelf)
+	}
+	due, err := eng.store.ListDigestItemsDueForTriage(formatTimerUTC(t0.Add(5*time.Minute)), false, 20)
+	if err != nil || len(due) != 0 {
+		t.Fatalf("expected 0 due items after self_followup while held, got len=%d err=%v", len(due), err)
+	}
+
+	// New incoming message from someone else clears hold_until and makes it due again.
+	incoming2 := events.Event{
+		ID: 703, Type: "bigboi.signal.message", Severity: "info", Source: "signal:personal",
+		Actor: "Friend", Subject: "signal:personal:group1:102", Title: "Signal from Friend", Summary: "Address please",
+		Payload: makeConvPayload("signal", "personal", "group1", "group", "", "102", "102", "message", map[string]any{"is_dm": false}),
+	}
+	eng.HandleBusEvent(t.Context(), incoming2)
+	afterIncoming, _ := eng.store.GetDigestItem(items[0].ID)
+	if afterIncoming.HoldUntil != "" || afterIncoming.EventCount <= afterIncoming.ReviewedEventCount {
+		t.Fatalf("expected incoming reply to clear hold_until and advance event_count, got %+v", afterIncoming)
 	}
 }
