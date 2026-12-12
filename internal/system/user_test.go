@@ -18,6 +18,7 @@ func TestUserManagerEnsureInspectAndRemove(t *testing.T) {
 	var userExists, groupExists, ownerInGroup bool
 	var cmds [][]string
 	mgr := &UserManager{
+		GOOS: "darwin",
 		Lookups: UserLookupFuncs{
 			LookupGroup: func(_ string) (int, []string, error) {
 				if !groupExists {

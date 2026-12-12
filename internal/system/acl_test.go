@@ -101,6 +101,7 @@ func TestACLManagerGrantInspectRevoke(t *testing.T) {
 
 	var calls [][]string
 	mgr := &ACLManager{
+		GOOS: "darwin",
 		Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
 			calls = append(calls, append([]string{name}, args...))
 			if name == "ls" && len(args) > 0 && strings.Contains(args[len(args)-1], "Obsidian") {
