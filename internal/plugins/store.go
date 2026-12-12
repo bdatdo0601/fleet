@@ -66,6 +66,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
 );
 `
 
+// CollectionSpec declares one schema-validated JSON document collection stored by Fleet for a plugin.
+type CollectionSpec struct {
+	Schema       string   `json:"schema"`
+	SearchFields []string `json:"search_fields,omitempty"`
+	FilterFields []string `json:"filter_fields,omitempty"`
+	EmitEvents   *bool    `json:"emit_events,omitempty"`
+}
+
+// ShouldEmitEvents reports whether mutations on this collection emit *.store.upserted / *.store.deleted events.
+func (c CollectionSpec) ShouldEmitEvents() bool {
+	return c.EmitEvents == nil || *c.EmitEvents
+}
+
+// StorageConfig declares plugin-owned document collections persisted by Fleet in SQLite.
+type StorageConfig struct {
+	Collections map[string]CollectionSpec `json:"collections,omitempty"`
+}
+
 // StoreRecord represents one schema-validated document stored for a plugin collection.
 type StoreRecord struct {
 	Collection string         `json:"collection"`
@@ -205,6 +223,10 @@ func normalizeStorageConfig(cfg *StorageConfig) *StorageConfig {
 			}
 			s.SearchFields = normalizeFieldList(s.SearchFields)
 			s.FilterFields = normalizeFieldList(s.FilterFields)
+			if spec.EmitEvents != nil {
+				v := *spec.EmitEvents
+				s.EmitEvents = &v
+			}
 			cols[name] = s
 		}
 		norm.Collections = cols

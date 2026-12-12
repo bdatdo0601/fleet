@@ -244,3 +244,85 @@ func TestPluginStoreManagerCloseAllAndServerShutdown(t *testing.T) {
 		t.Fatal("expected store closed by server Shutdown")
 	}
 }
+
+func TestPluginStoreEmitEventsOptOut(t *testing.T) {
+	t.Parallel()
+	f, srv, _ := setupTestServer(t)
+
+	srcDir := filepath.Join(t.TempDir(), "big-boi")
+	schemasDir := filepath.Join(srcDir, "schemas")
+	if err := os.MkdirAll(schemasDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	schemaJSON := `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["title"],
+  "additionalProperties": false,
+  "properties": {
+    "title": { "type": "string", "minLength": 1 }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(schemasDir, "item.schema.json"), []byte(schemaJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "big-boi",
+  "version": "2.0.0",
+  "events": { "emits_prefix": "bigboi" },
+  "storage": {
+    "collections": {
+      "posts": {
+        "schema": "schemas/item.schema.json"
+      },
+      "feed_items": {
+        "schema": "schemas/item.schema.json",
+        "emit_events": false
+      }
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(f.Root, srcDir); err != nil {
+		t.Fatalf("install plugin: %v", err)
+	}
+
+	// Silent collection persists and deletes normally without emitting store events.
+	st, _, body := doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/feed_items/fi-1", http.MethodPut, `{"title":"Silent RSS item"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("PUT silent feed_items status = %d: %s", st, body)
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/feed_items/fi-1", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET silent feed_items status = %d: %s", st, body)
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/feed_items/fi-1", http.MethodDelete, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("DELETE silent feed_items status = %d: %s", st, body)
+	}
+
+	// Default collection still emits store.upserted and store.deleted.
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/posts/p-1", http.MethodPut, `{"title":"Loud post"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("PUT posts status = %d: %s", st, body)
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/plugins/big-boi/store/posts/p-1", http.MethodDelete, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("DELETE posts status = %d: %s", st, body)
+	}
+
+	evList, _, err := f.Events.ListPage(events.Filter{TypePrefix: "bigboi.store.", Limit: 20})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(evList) != 2 {
+		t.Fatalf("expected exactly 2 store events (from posts only), got %d (%+v)", len(evList), evList)
+	}
+	for _, ev := range evList {
+		if ev.Subject != "posts/p-1" {
+			t.Fatalf("unexpected store event subject %q (%+v)", ev.Subject, ev)
+		}
+	}
+}
