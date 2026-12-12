@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -918,7 +919,7 @@ func (e *Engine) buildInstalledPluginsPromptSection() string {
 		})
 		for _, mf := range sortedPlugins {
 			var facets []string
-			if mcps := mf.AllMCPServers(); len(mcps) > 0 {
+			if mcps := mf.ActiveMCPServersForOS(runtime.GOOS); len(mcps) > 0 {
 				parts := make([]string, 0, len(mcps))
 				for _, m := range mcps {
 					exp := cmp.Or(m.Exposure, ExposurePersonalDevices)

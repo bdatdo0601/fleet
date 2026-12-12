@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -110,6 +111,7 @@ type MCPConfig struct {
 	URL                  string   `json:"url"`
 	Transport            string   `json:"transport,omitempty"`
 	Exposure             string   `json:"exposure,omitempty"`
+	OS                   []string `json:"os,omitempty"`
 	Tags                 []string `json:"tags,omitempty"`
 	RequirePersonal      *bool    `json:"require_personal,omitempty"`
 	Repos                []string `json:"repos,omitempty"`
@@ -126,10 +128,11 @@ type NamedMCPConfig struct {
 
 // PluginStreamSourceConfig declares a loopback SSE event stream owned by a plugin.
 type PluginStreamSourceConfig struct {
-	Name           string `json:"name"`
-	URL            string `json:"url"`
-	Enabled        *bool  `json:"enabled,omitempty"`
-	DefaultChannel string `json:"default_channel,omitempty"`
+	Name           string   `json:"name"`
+	URL            string   `json:"url"`
+	Enabled        *bool    `json:"enabled,omitempty"`
+	DefaultChannel string   `json:"default_channel,omitempty"`
+	OS             []string `json:"os,omitempty"`
 }
 
 // EventsConfig declares plugin event prefixes, subscriptions, webhook target, and plugin-owned inbox/stream sources.
@@ -231,6 +234,28 @@ func (m Manifest) AutoUpdateEnabled() bool {
 	return strings.TrimSpace(m.Source) != "" && (m.AutoUpdate == nil || *m.AutoUpdate)
 }
 
+// SupportsOS reports whether goos is allowed by the given OS allowlist (empty allows all OSes).
+func SupportsOS(allowed []string, goos string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	target := strings.ToLower(strings.TrimSpace(goos))
+	if target == "" {
+		return false
+	}
+	for _, entry := range allowed {
+		if strings.EqualFold(strings.TrimSpace(entry), target) {
+			return true
+		}
+	}
+	return false
+}
+
+// SupportsCurrentOS reports whether runtime.GOOS is allowed by the given OS allowlist.
+func SupportsCurrentOS(allowed []string) bool {
+	return SupportsOS(allowed, runtime.GOOS)
+}
+
 // AllMCPServers returns the plugin's primary MCP server (named m.Name) followed by any additional mcp_servers entries.
 func (m Manifest) AllMCPServers() []NamedMCPConfig {
 	var out []NamedMCPConfig
@@ -246,6 +271,21 @@ func (m Manifest) AllMCPServers() []NamedMCPConfig {
 		}
 		srv.Name = strings.ToLower(strings.TrimSpace(srv.Name))
 		out = append(out, srv)
+	}
+	return out
+}
+
+// ActiveMCPServersForOS returns all declared MCP servers eligible to run on goos.
+func (m Manifest) ActiveMCPServersForOS(goos string) []NamedMCPConfig {
+	all := m.AllMCPServers()
+	if len(all) == 0 {
+		return nil
+	}
+	out := make([]NamedMCPConfig, 0, len(all))
+	for _, srv := range all {
+		if SupportsOS(srv.OS, goos) {
+			out = append(out, srv)
+		}
 	}
 	return out
 }
@@ -595,6 +635,18 @@ func validatePluginPullSources(sources []PluginPullSourceConfig) error {
 	return nil
 }
 
+func validateOSList(values []string, field string) error {
+	for i, raw := range values {
+		clean := strings.ToLower(strings.TrimSpace(raw))
+		switch clean {
+		case "darwin", "linux", "windows":
+		default:
+			return fmt.Errorf("unsupported %s[%d] %q (expected darwin, linux, or windows)", field, i, raw)
+		}
+	}
+	return nil
+}
+
 func validatePluginStreamSources(sources []PluginStreamSourceConfig) error {
 	seen := make(map[string]struct{}, len(sources))
 	for i, ss := range sources {
@@ -609,6 +661,9 @@ func validatePluginStreamSources(sources []PluginStreamSourceConfig) error {
 		if err := validateLoopbackHTTPURL(ss.URL, fmt.Sprintf("events.stream_sources[%d].url", i)); err != nil {
 			return err
 		}
+		if err := validateOSList(ss.OS, fmt.Sprintf("events.stream_sources[%d].os", i)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -618,6 +673,9 @@ func validateMCPConfig(mcpCfg *MCPConfig, prefix string) error {
 		return nil
 	}
 	if err := validateLoopbackHTTPURL(mcpCfg.URL, prefix+".url"); err != nil {
+		return err
+	}
+	if err := validateOSList(mcpCfg.OS, prefix+".os"); err != nil {
 		return err
 	}
 	switch strings.ToLower(strings.TrimSpace(mcpCfg.Exposure)) {
@@ -678,6 +736,7 @@ func normalizeMCPConfig(mc MCPConfig) MCPConfig {
 	mc.URL = strings.TrimSpace(mc.URL)
 	mc.Transport = cmp.Or(strings.ToLower(strings.TrimSpace(mc.Transport)), defaultMCPTransport)
 	mc.Exposure = strings.ToLower(strings.TrimSpace(mc.Exposure))
+	mc.OS = normalizeStringList(mc.OS)
 	mc.Tags = normalizeStringList(mc.Tags)
 	mc.Repos = normalizeStringList(mc.Repos)
 	mc.LoadMode = strings.ToLower(strings.TrimSpace(mc.LoadMode))
@@ -830,6 +889,7 @@ func normalizeManifestEvents(in *EventsConfig) *EventsConfig {
 			ss.Name = strings.ToLower(strings.TrimSpace(ss.Name))
 			ss.URL = strings.TrimSpace(ss.URL)
 			ss.DefaultChannel = strings.TrimSpace(ss.DefaultChannel)
+			ss.OS = normalizeStringList(ss.OS)
 			streams = append(streams, ss)
 		}
 		ev.StreamSources = streams
