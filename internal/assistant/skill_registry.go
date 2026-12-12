@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/bdatdo0601/fleet/internal/assistant/vault"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -29,9 +30,9 @@ const (
 	// DefaultGitHubRawBaseURL is the default GitHub raw content base URL.
 	DefaultGitHubRawBaseURL = "https://raw.githubusercontent.com"
 
-	maxSkillBundleFiles = 32
-	maxSkillFileBytes   = 256 * 1024
-	maxSkillBundleBytes = 1024 * 1024
+	maxSkillBundleFiles = vault.MaxSkillBundleFiles
+	maxSkillFileBytes   = vault.MaxSkillFileBytes
+	maxSkillBundleBytes = vault.MaxSkillBundleBytes
 )
 
 var (
@@ -48,18 +49,6 @@ type SkillSearchResult struct {
 	Installs    int    `json:"installs"`
 	InstallSpec string `json:"install_spec"`
 	URL         string `json:"url"`
-}
-
-// SkillProvenance records upstream source metadata for an installed skill bundle.
-type SkillProvenance struct {
-	Source      string `json:"source"`
-	SkillID     string `json:"skill_id,omitempty"`
-	Repo        string `json:"repo,omitempty"`
-	Subpath     string `json:"subpath,omitempty"`
-	Ref         string `json:"ref,omitempty"`
-	CommitSHA   string `json:"commit_sha,omitempty"`
-	URL         string `json:"url,omitempty"`
-	InstalledAt string `json:"installed_at,omitempty"`
 }
 
 // FetchedSkillBundle holds a validated, sanitized skill bundle fetched from a remote source.
