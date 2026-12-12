@@ -153,7 +153,7 @@
     {:else if appStore.route === "memory"}
       <MemoryView ctx={navCtx} subRoute={appStore.subRoute} />
     {:else if appStore.route === "telemetry"}
-      <TelemetryView ctx={navCtx} subRoute={appStore.subRoute} />
+      <TelemetryView ctx={navCtx} />
     {:else if appStore.route === "system"}
       <SystemView ctx={navCtx} subRoute={appStore.subRoute} />
     {:else}

@@ -25,7 +25,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/system"
-	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 type callerContextKey struct{}
@@ -373,26 +372,6 @@ func (b *AssistantBridge) Summary(ctx context.Context) (map[string]any, error) {
 		return nil, err
 	}
 	return out, nil
-}
-
-// InferenceCalls fetches assistant inference call records since sinceISO from assistant.sock.
-func (b *AssistantBridge) InferenceCalls(ctx context.Context, sinceISO string, limit int) ([]telemetry.InferenceCall, bool, error) {
-	if limit <= 0 {
-		limit = 50000
-	}
-	q := url.Values{}
-	if strings.TrimSpace(sinceISO) != "" {
-		q.Set("since", strings.TrimSpace(sinceISO))
-	}
-	q.Set("limit", fmt.Sprintf("%d", limit))
-	var out struct {
-		Calls     []telemetry.InferenceCall `json:"calls"`
-		Truncated bool                      `json:"truncated"`
-	}
-	if err := b.doJSON(ctx, http.MethodGet, "/internal/v1/inference-calls?"+q.Encode(), nil, &out); err != nil {
-		return nil, false, err
-	}
-	return out.Calls, out.Truncated, nil
 }
 
 // NodeBundleResult holds the tag-filtered skill bundles and MCP tool catalog returned by assistant.sock.

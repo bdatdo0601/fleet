@@ -2,10 +2,8 @@
 package telemetry
 
 import (
-	"cmp"
 	"context"
 	"errors"
-	"math"
 	"net"
 	"strings"
 	"unicode/utf8"
@@ -124,93 +122,4 @@ func TruncateError(s string, maxRunes int) string {
 		return string(runes[:maxRunes])
 	}
 	return string(runes[:maxRunes-1]) + "…"
-}
-
-// QuickSummary holds lightweight 24h rollup metrics for /v1/overview and assistant summary checks.
-type QuickSummary struct {
-	Calls             int     `json:"calls_24h"`
-	CostUSD           float64 `json:"cost_24h_usd"`
-	ForegroundCostUSD float64 `json:"fg_cost_24h_usd"`
-	BackgroundCostUSD float64 `json:"bg_cost_24h_usd"`
-	ErrorCount        int     `json:"error_count_24h"`
-	TimeoutCount      int     `json:"timeout_count_24h"`
-	AvgDurationMS     int64   `json:"avg_duration_24h_ms"`
-	ErrorRatePct      float64 `json:"error_rate_24h_pct"`
-}
-
-// MergeQuickSummaries combines two QuickSummary rollups with weighted average latency and error rate.
-func MergeQuickSummaries(a, b QuickSummary) QuickSummary {
-	totalCalls := a.Calls + b.Calls
-	totalErrs := a.ErrorCount + b.ErrorCount
-	var avgDur int64
-	var errPct float64
-	if totalCalls > 0 {
-		weightedMS := a.AvgDurationMS*int64(a.Calls) + b.AvgDurationMS*int64(b.Calls)
-		avgDur = weightedMS / int64(totalCalls)
-		errPct = roundPct(float64(totalErrs) * 100 / float64(totalCalls))
-	}
-	return QuickSummary{
-		Calls:             totalCalls,
-		CostUSD:           roundUSD(a.CostUSD + b.CostUSD),
-		ForegroundCostUSD: roundUSD(a.ForegroundCostUSD + b.ForegroundCostUSD),
-		BackgroundCostUSD: roundUSD(a.BackgroundCostUSD + b.BackgroundCostUSD),
-		ErrorCount:        totalErrs,
-		TimeoutCount:      a.TimeoutCount + b.TimeoutCount,
-		AvgDurationMS:     avgDur,
-		ErrorRatePct:      errPct,
-	}
-}
-
-func roundUSD(v float64) float64 {
-	return math.Round(v*1e6) / 1e6
-}
-
-func roundPct(v float64) float64 {
-	return math.Round(v*100) / 100
-}
-
-func normalizeLane(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "foreground", "fg":
-		return "foreground"
-	case "probe", "probes":
-		return "probe"
-	default:
-		return "background"
-	}
-}
-
-func normalizeStatus(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "ok":
-		return "ok"
-	case "timeout":
-		return "timeout"
-	case "canceled", "cancelled":
-		return "canceled"
-	default:
-		return "error"
-	}
-}
-
-func sanitizeCallRecord(rec InferenceCall) InferenceCall {
-	rec.Source = cmp.Or(strings.TrimSpace(rec.Source), "assistant")
-	rec.Lane = normalizeLane(rec.Lane)
-	rec.Module = cmp.Or(strings.TrimSpace(rec.Module), "unknown")
-	rec.Stream = cmp.Or(strings.TrimSpace(rec.Stream), rec.Module+".call")
-	rec.CallKind = cmp.Or(strings.TrimSpace(rec.CallKind), "complete_text")
-	rec.Provider = cmp.Or(strings.TrimSpace(rec.Provider), "openrouter")
-	rec.Model = cmp.Or(strings.TrimSpace(rec.Model), "unknown")
-	rec.Status = normalizeStatus(rec.Status)
-	rec.ErrorText = TruncateError(rec.ErrorText, 280)
-	if rec.DurationMS < 0 {
-		rec.DurationMS = 0
-	}
-	if rec.TTFTMS < 0 {
-		rec.TTFTMS = 0
-	}
-	if rec.CostUSD < 0 {
-		rec.CostUSD = 0
-	}
-	return rec
 }

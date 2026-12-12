@@ -93,7 +93,7 @@ func TestObservabilityStatusAndPersesStopRoutes(t *testing.T) {
 	if !st2.Installed || !st2.Running || !st2.VMOK || !st2.VLOK || !st2.PersesRunning {
 		t.Fatalf("unexpected installed status: %+v", st2)
 	}
-	if st2.URL != "https://observability.mesh.example.com" || len(st2.Dashboards) != 4 {
+	if st2.URL != "https://observability.mesh.example.com" || len(st2.Dashboards) != 6 {
 		t.Fatalf("unexpected dashboard URLs: %+v", st2)
 	}
 

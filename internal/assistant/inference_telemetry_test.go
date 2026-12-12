@@ -8,13 +8,45 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
+
+func readSpoolInferenceCalls(t *testing.T, stateDir string) []observability.LogEntry {
+	t.Helper()
+	if err := observability.DefaultHose(stateDir).Flush(t.Context()); err != nil {
+		t.Fatalf("flush observability hose: %v", err)
+	}
+	spool := observability.InspectSpool(stateDir)
+	raw, err := os.ReadFile(spool.Path)
+	if err != nil {
+		t.Fatalf("read spool %s: %v", spool.Path, err)
+	}
+	var out []observability.LogEntry
+	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var outer struct {
+			Kind    string `json:"kind"`
+			Payload string `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(line), &outer); err != nil || outer.Kind != "log" {
+			continue
+		}
+		var entry observability.LogEntry
+		if err := json.Unmarshal([]byte(outer.Payload), &entry); err == nil && entry.Source == "inference_call" {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
 
 func TestOpenRouterClientRecordsInferenceTelemetry(t *testing.T) {
 	tmp := t.TempDir()
@@ -125,17 +157,12 @@ func TestOpenRouterClientRecordsInferenceTelemetry(t *testing.T) {
 		t.Fatal("expected timeout error")
 	}
 
-	since := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
-	calls, truncated, err := st.ListInferenceCallsSince(since, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if truncated || len(calls) != 5 {
-		t.Fatalf("expected 5 calls (truncated=false), got len=%d truncated=%v", len(calls), truncated)
+	calls := readSpoolInferenceCalls(t, tmp)
+	if len(calls) != 5 {
+		t.Fatalf("expected 5 spooled calls, got len=%d (%+v)", len(calls), calls)
 	}
 
-	// Verify newest-first ordering and captured telemetry fields across records.
-	byStream := map[string][]telemetry.InferenceCall{}
+	byStream := map[string][]observability.LogEntry{}
 	for _, c := range calls {
 		byStream[c.Stream] = append(byStream[c.Stream], c)
 	}
@@ -166,20 +193,6 @@ func TestOpenRouterClientRecordsInferenceTelemetry(t *testing.T) {
 	}
 	if !statuses["ok"] || !statuses["error"] || !statuses["timeout"] {
 		t.Fatalf("expected ok, error, and timeout statuses, got %+v", statuses)
-	}
-
-	sum, err := st.InferenceSummary24h()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sum.Calls != 5 || sum.ErrorCount != 2 || sum.TimeoutCount != 1 {
-		t.Fatalf("unexpected 24h summary: %+v", sum)
-	}
-
-	// Verify limit truncation detection.
-	limited, isTrunc, err := st.ListInferenceCallsSince(since, 2)
-	if err != nil || !isTrunc || len(limited) != 2 {
-		t.Fatalf("expected truncated=true len=2, got len=%d trunc=%v err=%v", len(limited), isTrunc, err)
 	}
 }
 
@@ -267,19 +280,16 @@ func TestCompleteTextReasoningEmptyRetryAndFloor(t *testing.T) {
 		t.Fatalf("expected reasoning_present=true and reasoning_tokens=2048 in error, got %q", err.Error())
 	}
 
-	calls, _, err := st.ListInferenceCallsSince(time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), 20)
-	if err != nil {
-		t.Fatal(err)
-	}
+	calls := readSpoolInferenceCalls(t, tmp)
 	if len(calls) != 3 {
 		t.Fatalf("expected 3 recorded inference calls (2 from retry flow + 1 at cap), got %d", len(calls))
 	}
-	// Newest-first: calls[0]=cap error, calls[1]=retry ok (IsFallback=true), calls[2]=initial length error.
+	// FIFO order in spool: calls[0]=initial length error, calls[1]=retry ok (IsFallback=true), calls[2]=cap error.
+	if calls[0].IsFallback || calls[0].Status != "error" || calls[0].ReasoningTokens != 256 {
+		t.Fatalf("expected initial attempt to record error with reasoning_tokens=256, got %+v", calls[0])
+	}
 	if !calls[1].IsFallback || calls[1].Status != "ok" {
 		t.Fatalf("expected retry attempt to record is_fallback=true and status=ok, got %+v", calls[1])
-	}
-	if calls[2].IsFallback || calls[2].Status != "error" || calls[2].ReasoningTokens != 256 {
-		t.Fatalf("expected initial attempt to record error with reasoning_tokens=256, got %+v", calls[2])
 	}
 }
 

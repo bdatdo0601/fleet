@@ -75,6 +75,8 @@ func TestPreparePersesConfigAndSyncPluginDashboards(t *testing.T) {
 		"4-dashboard-inference.json",
 		"5-dashboard-traffic.json",
 		"6-dashboard-logs.json",
+		"7-dashboard-calls.json",
+		"8-dashboard-ops.json",
 	} {
 		if _, err := os.Stat(filepath.Join(files.ProvisioningDir, name)); err != nil {
 			t.Fatalf("expected %s: %v", name, err)

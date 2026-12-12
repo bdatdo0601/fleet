@@ -1,7 +1,6 @@
 package server
 
 import (
-	"cmp"
 	"context"
 	"net/http"
 	"slices"
@@ -18,47 +17,16 @@ import (
 )
 
 const (
-	machineSamplerInterval    = 60 * time.Second
-	machineFreshnessThreshold = 45 * time.Second
-	machineProfileRPCTimeout  = 4 * time.Second
+	machineSamplerInterval   = 60 * time.Second
+	machineProfileRPCTimeout = 4 * time.Second
 )
 
-func registerMachineTelemetryRoutes(
+func registerMachineSampleRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
 	startedAt time.Time,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/telemetry/machines", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		q := r.URL.Query()
-		now := time.Now().UTC()
-		winLabel, winDur, _ := telemetry.ParseMachineWindow(q.Get("window"))
-		sinceISO := now.Add(-winDur).Format(time.RFC3339)
-
-		devices := buildMachineDeviceSpecs(fleet)
-		var latest map[string]telemetry.MachineSample
-		var points []telemetry.MachineSamplePoint
-		if fleet != nil && fleet.Agents != nil {
-			if l, err := fleet.Agents.ListLatestMachineSamples(); err == nil {
-				latest = l
-			}
-			if pts, err := fleet.Agents.ListMachineSamplePoints("", sinceISO, 25000); err == nil {
-				points = pts
-			}
-		}
-
-		dash := telemetry.BuildMachineDashboard(telemetry.MachineDashboardInput{
-			Window:         winLabel,
-			Now:            now,
-			SelectedDevice: q.Get("device"),
-			Devices:        devices,
-			Latest:         latest,
-			Points:         points,
-		})
-		writeJSON(w, http.StatusOK, dash)
-		return nil
-	}))
-
 	mux.HandleFunc("POST /v1/telemetry/machines/sample", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			Device string `json:"device"`
@@ -85,33 +53,6 @@ func resolveLighthouseName(fleet *core.Fleet) string {
 	return "lighthouse"
 }
 
-func buildMachineDeviceSpecs(fleet *core.Fleet) []telemetry.MachineDeviceSpec {
-	if fleet == nil {
-		return nil
-	}
-	var onlineMap map[string]bool
-	if fleet.Broker != nil {
-		onlineMap = fleet.Broker.OnlineDevices()
-	}
-	devs, err := fleet.List()
-	if err != nil {
-		return nil
-	}
-	out := make([]telemetry.MachineDeviceSpec, 0, len(devs))
-	for _, d := range devs {
-		if d.Kind == "mobile" || (d.RevokedAt != nil && *d.RevokedAt != "") {
-			continue
-		}
-		online := d.Kind == "lighthouse" || onlineMap[d.Name]
-		out = append(out, telemetry.MachineDeviceSpec{
-			Name:   d.Name,
-			Kind:   cmp.Or(d.Kind, "mac"),
-			Online: online,
-		})
-	}
-	return out
-}
-
 func triggerMachineSampling(
 	ctx context.Context,
 	fleet *core.Fleet,
@@ -119,7 +60,7 @@ func triggerMachineSampling(
 	targetDevice string,
 ) (sampled []string, errMap map[string]string) {
 	errMap = map[string]string{}
-	if fleet == nil || fleet.Agents == nil {
+	if fleet == nil {
 		return []string{}, errMap
 	}
 	lhName := resolveLighthouseName(fleet)
@@ -144,10 +85,6 @@ func triggerMachineSampling(
 				return
 			}
 			sample.Device = lhName
-			if rErr := fleet.Agents.RecordMachineSample(sample); rErr != nil {
-				errMap[lhName] = rErr.Error()
-				return
-			}
 			observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
 			sampled = append(sampled, lhName)
 		})
@@ -172,12 +109,6 @@ func triggerMachineSampling(
 					return
 				}
 				sample.Device = dev
-				if rErr := fleet.Agents.RecordMachineSample(sample); rErr != nil {
-					mu.Lock()
-					errMap[dev] = rErr.Error()
-					mu.Unlock()
-					return
-				}
 				observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
 				mu.Lock()
 				sampled = append(sampled, dev)
@@ -194,19 +125,20 @@ func triggerMachineSampling(
 	return sampled, errMap
 }
 
-func startMachineSampler(ctx context.Context, wg *sync.WaitGroup, fleet *core.Fleet) {
+func startMachineSampler(ctx context.Context, wg *sync.WaitGroup, fleet *core.Fleet, bridge *AssistantBridge) {
 	startedAt := time.Now().UTC()
 	wg.Go(func() {
-		runMachineSampler(ctx, fleet, startedAt)
+		runMachineSampler(ctx, fleet, bridge, startedAt)
 	})
 }
 
-func runMachineSampler(ctx context.Context, fleet *core.Fleet, startedAt time.Time) {
-	if fleet == nil || fleet.Agents == nil {
+func runMachineSampler(ctx context.Context, fleet *core.Fleet, bridge *AssistantBridge, startedAt time.Time) {
+	if fleet == nil {
 		return
 	}
 	if _, ok := plugins.ResolveObservabilityEndpoints(fleet.Root); ok {
-		sampleLighthouseOnce(ctx, fleet, startedAt, false)
+		sampleLighthouseOnce(ctx, fleet, startedAt)
+		sampleOpsHealthOnce(ctx, fleet, bridge)
 	}
 
 	ticker := time.NewTicker(machineSamplerInterval)
@@ -217,19 +149,15 @@ func runMachineSampler(ctx context.Context, fleet *core.Fleet, startedAt time.Ti
 			return
 		case <-ticker.C:
 			if _, ok := plugins.ResolveObservabilityEndpoints(fleet.Root); ok {
-				sampleLighthouseOnce(ctx, fleet, startedAt, true)
+				sampleLighthouseOnce(ctx, fleet, startedAt)
+				sampleOpsHealthOnce(ctx, fleet, bridge)
 			}
 		}
 	}
 }
 
-func sampleLighthouseOnce(ctx context.Context, fleet *core.Fleet, startedAt time.Time, respectFreshness bool) {
+func sampleLighthouseOnce(ctx context.Context, fleet *core.Fleet, startedAt time.Time) {
 	lhName := resolveLighthouseName(fleet)
-	if respectFreshness {
-		if ts, ok := fleet.Agents.LatestMachineSampleTime(lhName); ok && time.Since(ts) < machineFreshnessThreshold {
-			return
-		}
-	}
 	sCtx, cancel := context.WithTimeout(ctx, machineProfileRPCTimeout)
 	defer cancel()
 	sample, err := telemetry.CollectMachineSample(sCtx, telemetry.MachineCollectOpts{
@@ -242,6 +170,61 @@ func sampleLighthouseOnce(ctx context.Context, fleet *core.Fleet, startedAt time
 		return
 	}
 	sample.Device = lhName
-	_ = fleet.Agents.RecordMachineSample(sample)
 	observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
+}
+
+func sampleOpsHealthOnce(ctx context.Context, fleet *core.Fleet, bridge *AssistantBridge) {
+	if fleet == nil {
+		return
+	}
+	var ops observability.OpsHealthSample
+	if bridge != nil {
+		sCtx, cancel := context.WithTimeout(ctx, machineProfileRPCTimeout)
+		summary, err := bridge.Summary(sCtx)
+		cancel()
+		if err == nil && summary != nil {
+			ops.AssistantReachable = true
+			ops.AssistantActiveRuns = summaryInt(summary, "active_runs")
+			ops.DailySpendUSD = summaryFloat(summary, "daily_spend_usd")
+			ops.DailySoftCapUSD = summaryFloat(summary, "daily_soft_cap_usd")
+		}
+	}
+	if fleet.Curator != nil {
+		st := fleet.Curator.Status()
+		ops.CuratorEnabled = st.Enabled
+		ops.CuratorPendingJobs = st.PendingJobs
+		ops.CuratorFailedJobs = st.FailedJobs
+	}
+	if fleet.Embedder != nil {
+		st := fleet.Embedder.Status()
+		ops.EmbedderEnabled = st.Enabled
+		ops.EmbedderEmbedded = st.EmbeddedCount
+		ops.EmbedderPending = st.PendingCount
+		ops.EmbedderTotal = st.TotalCount
+	}
+	observability.DefaultHose(fleet.Root).RecordOpsHealth(ops)
+}
+
+func summaryInt(m map[string]any, key string) int {
+	switch v := m[key].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	}
+	return 0
+}
+
+func summaryFloat(m map[string]any, key string) float64 {
+	switch v := m[key].(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	}
+	return 0
 }

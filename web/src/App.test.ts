@@ -125,7 +125,7 @@ describe('App shell routing and admin console integration', () => {
 
     window.location.hash = '#telemetry';
     window.dispatchEvent(new HashChangeEvent('hashchange'));
-    await screen.findByRole('heading', { name: /Inference & Telemetry/i });
+    await screen.findByRole('heading', { name: 'Observability' });
 
     window.location.hash = '#system';
     window.dispatchEvent(new HashChangeEvent('hashchange'));

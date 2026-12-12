@@ -33,10 +33,16 @@ Query metrics and logs across Fleet hosts and plugins through `mcp__observabilit
   - `fleet_process_cpu_pct{device,role,category}`, `fleet_process_rss_bytes{device,role,category}`, `fleet_process_count{device,role,category}`
   - `fleet_go_goroutines{device,daemon}`, `fleet_go_heap_alloc_bytes{device,daemon}`
 - **Inference & Cost**:
-  - `fleet_inference_cost_usd_total{lane,module,stream,model,provider,status}`
-  - `fleet_inference_calls_total{lane,module,stream,model,provider,status}`
+  - `fleet_inference_cost_usd_total{lane,module,stream,call_kind,model,provider,status,is_local,is_fallback}`
+  - `fleet_inference_calls_total{...}`
   - `fleet_inference_tokens_total{...,token_type}` (`prompt|cached|completion|reasoning`)
   - `fleet_inference_errors_total{...}`, `fleet_inference_last_duration_ms{...}`, `fleet_inference_last_ttft_ms{...}`
+- **Ops & Health**:
+  - `fleet_assistant_reachable`, `fleet_assistant_active_runs`, `fleet_assistant_daily_spend_usd`, `fleet_assistant_daily_cap_usd`
+  - `fleet_curator_enabled`, `fleet_curator_pending_jobs`, `fleet_curator_failed_jobs`
+  - `fleet_embedder_enabled`, `fleet_embedder_embedded_count`, `fleet_embedder_pending_count`, `fleet_embedder_total_count`
+- **Inference Call Log (VictoriaLogs)**:
+  - Structured JSON logs with `source:inference_call` and fields `lane`, `module`, `stream`, `call_kind`, `model`, `provider`, `status`, `duration_ms`, `ttft_ms`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `is_local`, `is_fallback`, `error_text`.
 - **HTTP Edge & API Traffic**:
   - `fleet_http_requests_total{service,subdomain,method,status_class}`
   - `fleet_http_ingress_bytes_total{service,subdomain,method,status_class}`
@@ -54,3 +60,5 @@ Query metrics and logs across Fleet hosts and plugins through `mcp__observabilit
 - Edge/API egress rate by service: `sum by (service) (rate(fleet_http_egress_bytes_total[5m]))`
 - Plugin Store no-op write churn: `sum by (plugin, collection, changed) (increase(fleet_plugin_store_ops_total[1h]))`
 - Recent error logs across Fleet: `level:error` or `service:serve AND error` (with `start: "1h"`)
+- Slowest inference calls: `source:inference_call | sort by (duration_ms) desc`
+- Failed inference calls: `source:inference_call AND (status:error OR status:timeout)`

@@ -20,7 +20,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/release"
-	"github.com/bdatdo0601/fleet/internal/telemetry"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 	"github.com/bdatdo0601/fleet/internal/version"
 )
@@ -262,12 +261,6 @@ func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.De
 		asstSummary = map[string]any{"enabled": false, "configured": false}
 	}
 	payload["assistant"] = asstSummary
-	asstInf := extractQuickSummary(asstSummary["inference_24h"])
-	var memInf telemetry.QuickSummary
-	if fleet.Memory != nil {
-		memInf, _ = fleet.Memory.InferenceSummary24h()
-	}
-	payload["telemetry"] = telemetry.MergeQuickSummaries(asstInf, memInf)
 	return appendAdminOverviewFields(payload, fleet, tlsMgr) //nolint:contextcheck // cached 2s launchctl probe uses independent timeout
 }
 

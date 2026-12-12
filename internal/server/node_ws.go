@@ -224,10 +224,9 @@ func handleNodeFrame(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundle
 			return
 		}
 		_ = fleet.Agents.TouchDeviceSessions(device, frame.Heartbeat.RawIDs)
-		if frame.Heartbeat.Machine != nil && fleet.Agents != nil {
+		if frame.Heartbeat.Machine != nil {
 			sample := *frame.Heartbeat.Machine
 			sample.Device = device
-			_ = fleet.Agents.RecordMachineSample(sample)
 			observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
 		}
 	case "event":

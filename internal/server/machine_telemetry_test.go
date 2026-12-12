@@ -3,11 +3,13 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 	"github.com/bdatdo0601/fleet/internal/ws"
@@ -15,23 +17,20 @@ import (
 
 func TestMachineTelemetryAuthWSHeartbeatAndSampleRPC(t *testing.T) {
 	t.Parallel()
-	f, _, _, srv, tmp := setupTestAssistantServer(t)
+	f, _, bridge, srv, tmp := setupTestAssistantServer(t)
 	f.AdminToken = "test-admin-secret-machine-0123456"
 	_, workDev := approveTestDevice(t, f, tmp, "workbox", "mac", "managed")
 	_, adminDev := approveTestDevice(t, f, tmp, "adminmac", "mac", "admin")
 
-	// 1. Non-admin gets 403 on GET /v1/telemetry/machines and POST /v1/telemetry/machines/sample.
+	// 1. Non-admin gets 403 on POST /v1/telemetry/machines/sample.
 	f.IdentifyOverride = func(string) *registry.Device { return workDev }
 	headers := map[string]string{adminTokenHeader: f.AdminToken}
-	if st, _, _ := doRawReq(t, srv.URL+"/v1/telemetry/machines", http.MethodGet, "", headers, ""); st != http.StatusForbidden {
-		t.Fatalf("expected 403 for non-admin GET /v1/telemetry/machines, got %d", st)
-	}
 	if st, _, _ := doRawReq(t, srv.URL+"/v1/telemetry/machines/sample", http.MethodPost, `{}`, headers, ""); st != http.StatusForbidden {
 		t.Fatalf("expected 403 for non-admin POST /v1/telemetry/machines/sample, got %d", st)
 	}
 
 	// 2. Connect "workbox" over WS and send heartbeat carrying a spoofed device name.
-	// Server must overwrite device with the authenticated WS identity ("workbox").
+	// Server must overwrite device with the authenticated WS identity ("workbox") in observability hose.
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/node/ws"
 	conn, err := ws.DialWSWithHeaders(t.Context(), wsURL, nil, headers)
 	if err != nil {
@@ -78,35 +77,28 @@ func TestMachineTelemetryAuthWSHeartbeatAndSampleRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Switch HTTP caller to adminmac and wait for heartbeat machine sample persistence.
-	f.IdentifyOverride = func(string) *registry.Device { return adminDev }
-	var dash telemetry.MachineDashboard
+	hose := observability.DefaultHose(f.Root)
+	var spoolRaw string
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		st, _, body := doRawReq(t, srv.URL+"/v1/telemetry/machines?window=24h", http.MethodGet, "", headers, "")
-		if st != http.StatusOK {
-			t.Fatalf("GET /v1/telemetry/machines failed: %d (%s)", st, string(body))
-		}
-		if err := json.Unmarshal(body, &dash); err != nil {
-			t.Fatal(err)
-		}
-		if dash.Summary.ReportingCount >= 1 && dash.Summary.TotalOrphanProcesses == 1 {
-			break
+		_ = hose.Flush(t.Context())
+		if data, readErr := os.ReadFile(observability.InspectSpool(f.Root).Path); readErr == nil {
+			spoolRaw = string(data)
+			if strings.Contains(spoolRaw, "fleet_machine_cpu_pct") && strings.Contains(spoolRaw, "workbox") {
+				break
+			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for machine sample on dashboard: %+v", dash.Summary)
+			t.Fatalf("timed out waiting for heartbeat machine sample in spool; got:\n%s", spoolRaw)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-
-	if dash.SelectedDevice != "workbox" {
-		t.Fatalf("SelectedDevice = %q, want workbox", dash.SelectedDevice)
-	}
-	if _, spoofed := findMachineSummary(dash.Machines, "spoofed-device"); spoofed {
-		t.Fatalf("spoofed device leaked into dashboard: %+v", dash.Machines)
+	if strings.Contains(spoolRaw, "spoofed-device") {
+		t.Fatalf("spoofed device leaked into spool:\n%s", spoolRaw)
 	}
 
 	// 3. Respond to node.profile RPC triggered by POST /v1/telemetry/machines/sample.
+	f.IdentifyOverride = func(string) *registry.Device { return adminDev }
 	rpcDone := make(chan struct{})
 	go func() {
 		defer close(rpcDone)
@@ -153,24 +145,34 @@ func TestMachineTelemetryAuthWSHeartbeatAndSampleRPC(t *testing.T) {
 		t.Fatalf("unexpected sample response: %+v", sampleRes)
 	}
 
-	st, _, body = doRawReq(t, srv.URL+"/v1/telemetry/machines?window=24h&device=workbox", http.MethodGet, "", headers, "")
-	if st != http.StatusOK {
-		t.Fatalf("GET /v1/telemetry/machines after RPC failed: %d", st)
+	if err := hose.Flush(t.Context()); err != nil {
+		t.Fatalf("flush RPC sample: %v", err)
 	}
-	if err := json.Unmarshal(body, &dash); err != nil {
-		t.Fatal(err)
+	data, err := os.ReadFile(observability.InspectSpool(f.Root).Path)
+	if err != nil {
+		t.Fatalf("read spool after RPC: %v", err)
 	}
-	wb, ok := findMachineSummary(dash.Machines, "workbox")
-	if !ok || wb.Latest == nil || wb.Latest.FleetBinaryCount != 4 || wb.Window.Samples < 2 {
-		t.Fatalf("unexpected workbox summary after RPC: %+v", wb)
+	spoolRaw = string(data)
+	if strings.Contains(spoolRaw, "spoofed-again") {
+		t.Fatalf("spoofed RPC device leaked into spool:\n%s", spoolRaw)
 	}
-}
+	if !strings.Contains(spoolRaw, "21") {
+		t.Fatalf("expected RPC sample value 21 in spool:\n%s", spoolRaw)
+	}
 
-func findMachineSummary(machines []telemetry.MachineSummary, name string) (telemetry.MachineSummary, bool) {
-	for _, m := range machines {
-		if m.Device == name {
-			return m, true
+	// 4. Ops health sampler emits assistant, curator, and embedder gauges into the hose.
+	sampleOpsHealthOnce(t.Context(), f, bridge)
+	if err := hose.Flush(t.Context()); err != nil {
+		t.Fatalf("flush ops health: %v", err)
+	}
+	data, err = os.ReadFile(observability.InspectSpool(f.Root).Path)
+	if err != nil {
+		t.Fatalf("read spool after ops health: %v", err)
+	}
+	spoolRaw = string(data)
+	for _, metric := range []string{"fleet_assistant_reachable", "fleet_curator_pending_jobs", "fleet_embedder_total_count"} {
+		if !strings.Contains(spoolRaw, metric) {
+			t.Fatalf("expected ops metric %q in spool:\n%s", metric, spoolRaw)
 		}
 	}
-	return telemetry.MachineSummary{}, false
 }

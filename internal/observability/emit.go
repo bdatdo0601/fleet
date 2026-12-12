@@ -128,7 +128,57 @@ func (h *Hose) RecordMachineSample(sample telemetry.MachineSample) {
 	h.PushMetricLine(strings.Join(lines, "\n"))
 }
 
-// RecordInferenceCall updates cumulative cost/token/call counters and pushes inference gauges.
+func boolLabel(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
+}
+
+func boolInt(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// OpsHealthSample captures live operational readiness across assistant, curator, and embedder.
+type OpsHealthSample struct {
+	AssistantReachable  bool
+	AssistantActiveRuns int
+	DailySpendUSD       float64
+	DailySoftCapUSD     float64
+	CuratorEnabled      bool
+	CuratorPendingJobs  int
+	CuratorFailedJobs   int
+	EmbedderEnabled     bool
+	EmbedderEmbedded    int
+	EmbedderPending     int
+	EmbedderTotal       int
+}
+
+// RecordOpsHealth pushes subsystem availability, queue depth, and spend cap gauges.
+func (h *Hose) RecordOpsHealth(sample OpsHealthSample) {
+	if h == nil || h.noop {
+		return
+	}
+	tsMS := h.nowFn().UTC().UnixMilli()
+	lines := make([]string, 0, 11)
+	lines = appendPromInt(lines, "fleet_assistant_reachable", boolInt(sample.AssistantReachable), tsMS)
+	lines = appendPromInt(lines, "fleet_assistant_active_runs", int64(max(sample.AssistantActiveRuns, 0)), tsMS)
+	lines = appendPromFloat(lines, "fleet_assistant_daily_spend_usd", max(sample.DailySpendUSD, 0), tsMS)
+	lines = appendPromFloat(lines, "fleet_assistant_daily_cap_usd", max(sample.DailySoftCapUSD, 0), tsMS)
+	lines = appendPromInt(lines, "fleet_curator_enabled", boolInt(sample.CuratorEnabled), tsMS)
+	lines = appendPromInt(lines, "fleet_curator_pending_jobs", int64(max(sample.CuratorPendingJobs, 0)), tsMS)
+	lines = appendPromInt(lines, "fleet_curator_failed_jobs", int64(max(sample.CuratorFailedJobs, 0)), tsMS)
+	lines = appendPromInt(lines, "fleet_embedder_enabled", boolInt(sample.EmbedderEnabled), tsMS)
+	lines = appendPromInt(lines, "fleet_embedder_embedded_count", int64(max(sample.EmbedderEmbedded, 0)), tsMS)
+	lines = appendPromInt(lines, "fleet_embedder_pending_count", int64(max(sample.EmbedderPending, 0)), tsMS)
+	lines = appendPromInt(lines, "fleet_embedder_total_count", int64(max(sample.EmbedderTotal, 0)), tsMS)
+	h.PushMetricLine(strings.Join(lines, "\n"))
+}
+
+// RecordInferenceCall updates cumulative cost/token/call counters, pushes gauges, and logs every call trace.
 func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 	if h == nil || h.noop {
 		return
@@ -136,16 +186,19 @@ func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 	lane := cmp.Or(strings.TrimSpace(rec.Lane), "background")
 	module := cmp.Or(strings.TrimSpace(rec.Module), "assistant")
 	stream := cmp.Or(strings.TrimSpace(rec.Stream), module+".call")
+	callKind := cmp.Or(strings.TrimSpace(rec.CallKind), "complete_text")
 	model := cmp.Or(strings.TrimSpace(rec.Model), "unknown")
 	provider := cmp.Or(strings.TrimSpace(rec.Provider), "openrouter")
 	status := cmp.Or(strings.TrimSpace(rec.Status), "ok")
+	localStr := boolLabel(rec.IsLocal)
+	fallbackStr := boolLabel(rec.IsFallback)
 
 	tsMS := h.nowFn().UTC().UnixMilli()
 	if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(rec.CreatedAt)); err == nil {
 		tsMS = parsed.UTC().UnixMilli()
 	}
 
-	key := strings.Join([]string{lane, module, stream, model, provider, status}, "\x00")
+	key := strings.Join([]string{lane, module, stream, callKind, model, provider, status, localStr, fallbackStr}, "\x00")
 	h.counterMu.Lock()
 	h.infCalls[key]++
 	callsTotal := h.infCalls[key]
@@ -163,7 +216,17 @@ func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 	reasoningTotal := h.addTokenCounter(key, "reasoning", rec.ReasoningTokens)
 	h.counterMu.Unlock()
 
-	labels := []string{"lane", lane, "module", module, "stream", stream, "model", model, "provider", provider, "status", status}
+	labels := []string{
+		"lane", lane,
+		"module", module,
+		"stream", stream,
+		"call_kind", callKind,
+		"model", model,
+		"provider", provider,
+		"status", status,
+		"is_local", localStr,
+		"is_fallback", fallbackStr,
+	}
 	lines := make([]string, 0, 11)
 	lines = appendPromInt(lines, "fleet_inference_calls_total", callsTotal, tsMS, labels...)
 	lines = appendPromFloat(lines, "fleet_inference_cost_usd_total", costTotal, tsMS, labels...)
@@ -182,19 +245,52 @@ func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 	lines = appendPromInt(lines, "fleet_inference_tokens_total", reasoningTotal, tsMS, appendTokenLabel(labels, "reasoning")...)
 	h.PushMetricLine(strings.Join(lines, "\n"))
 
-	if isErr {
-		msg := cmp.Or(strings.TrimSpace(rec.ErrorText), fmt.Sprintf("inference call finished with status %s", status))
-		h.EmitLog(LogEntry{
-			Time:    time.UnixMilli(tsMS).UTC().Format(time.RFC3339Nano),
-			Msg:     msg,
-			Service: module,
-			Source:  "inference",
-			Level:   "error",
-			Stream:  stream,
-			Model:   model,
-			Status:  status,
-		})
+	h.emitInferenceCallLog(tsMS, lane, module, stream, callKind, provider, model, status, rec)
+}
+
+func (h *Hose) emitInferenceCallLog(
+	tsMS int64,
+	lane, module, stream, callKind, provider, model, status string,
+	rec telemetry.InferenceCall,
+) {
+	level := "info"
+	if status != "ok" {
+		level = "error"
 	}
+	msg := strings.TrimSpace(rec.ErrorText)
+	if msg == "" {
+		msg = fmt.Sprintf("%s %s (%s) %s %dms $%.4f", stream, callKind, model, status, max(rec.DurationMS, 0), max(rec.CostUSD, 0.0))
+	}
+	h.EmitLog(LogEntry{
+		Time:             time.UnixMilli(tsMS).UTC().Format(time.RFC3339Nano),
+		Msg:              msg,
+		Service:          cmp.Or(strings.TrimSpace(rec.Source), module),
+		Source:           "inference_call",
+		Level:            level,
+		Lane:             lane,
+		Module:           module,
+		Stream:           stream,
+		CallKind:         callKind,
+		Provider:         provider,
+		UpstreamProvider: strings.TrimSpace(rec.UpstreamProvider),
+		Model:            model,
+		Status:           status,
+		HTTPStatus:       rec.HTTPStatus,
+		DurationMS:       max(rec.DurationMS, 0),
+		TTFTMS:           max(rec.TTFTMS, 0),
+		PromptTokens:     max(rec.PromptTokens, 0),
+		CachedTokens:     max(rec.CachedTokens, 0),
+		CompletionTokens: max(rec.CompletionTokens, 0),
+		ReasoningTokens:  max(rec.ReasoningTokens, 0),
+		CostUSD:          max(rec.CostUSD, 0.0),
+		IsLocal:          rec.IsLocal,
+		IsFallback:       rec.IsFallback,
+		ChannelID:        strings.TrimSpace(rec.ChannelID),
+		TopicID:          strings.TrimSpace(rec.TopicID),
+		RoundNum:         rec.RoundNum,
+		FinishReason:     strings.TrimSpace(rec.FinishReason),
+		ErrorText:        strings.TrimSpace(rec.ErrorText),
+	})
 }
 
 func (h *Hose) addTokenCounter(baseKey, tokenType string, delta int) int64 {

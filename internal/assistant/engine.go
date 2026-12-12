@@ -467,22 +467,6 @@ func (e *Engine) recordInferenceCall(rec telemetry.InferenceCall) {
 	_ = e.store.RecordInferenceCall(rec)
 }
 
-// ListInferenceCallsSince returns assistant inference calls at or after sinceISO (up to limit).
-func (e *Engine) ListInferenceCallsSince(sinceISO string, limit int) ([]telemetry.InferenceCall, bool, error) {
-	if e == nil || e.store == nil {
-		return nil, false, nil
-	}
-	return e.store.ListInferenceCallsSince(sinceISO, limit)
-}
-
-// InferenceSummary24h returns a 24-hour inference rollup for assistant calls.
-func (e *Engine) InferenceSummary24h() (telemetry.QuickSummary, error) {
-	if e == nil || e.store == nil {
-		return telemetry.QuickSummary{}, nil
-	}
-	return e.store.InferenceSummary24h()
-}
-
 func turnInferenceMeta(turnSource, triggerSource, channelID, topicID string, roundNum int) telemetry.InferenceMeta {
 	cleanTurn := strings.ToLower(strings.TrimSpace(turnSource))
 	if !isBackgroundTurnSource(cleanTurn) {
