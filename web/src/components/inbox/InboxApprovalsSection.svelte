@@ -1,7 +1,11 @@
 <script lang="ts">
   import { ApiError, api, relTime } from "../../lib/api";
-  import { parseHostExecApprovalDetails } from "../../lib/chat/messages";
-  import { buildApprovalCardActions } from "../../lib/inbox";
+  import {
+    type ApprovalCardAction,
+    buildApprovalCardActions,
+    buildApprovalDecidePayload,
+  } from "../../lib/approvalActions";
+  import { formatUntrustedEventsSummary, parseHostExecApprovalDetails } from "../../lib/chat/messages";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { ApprovalRecord } from "../../lib/types";
   import Badge from "../Badge.svelte";
@@ -54,7 +58,21 @@
       .join(" · ");
   }
 
-  async function decideApproval(apr: ApprovalRecord, decision: "approve" | "deny", scope = "") {
+  function formatInboxDecisionToast(act: ApprovalCardAction) {
+    if (act.decision !== "approve") {
+      return "Denied";
+    }
+
+    if (!act.trustEvent) {
+      return "Approved";
+    }
+
+    return act.trustEventScope === "category"
+      ? "Approved and trusted event type"
+      : "Approved and trusted event";
+  }
+
+  async function decideApproval(apr: ApprovalRecord, act: ApprovalCardAction) {
     if (busyIds[apr.id]) {
       return;
     }
@@ -62,14 +80,20 @@
     setBusy(apr.id, true);
 
     try {
-      await api("POST", `/v1/assistant/approvals/${encodeURIComponent(apr.id)}/decide`, {
-        decision,
-        scope,
-      });
-      appStore.toast(
-        decision === "approve" ? "Approved" : "Denied",
-        decision === "approve" ? "ok" : "info"
+      const body = buildApprovalDecidePayload(
+        act.decision,
+        act.scope,
+        Boolean(act.trustEvent),
+        act.trustEventScope
       );
+
+      await api("POST", `/v1/assistant/approvals/${encodeURIComponent(apr.id)}/decide`, body);
+
+      appStore.toast(
+        formatInboxDecisionToast(act),
+        act.decision === "approve" ? "ok" : "info"
+      );
+
       onDismissLocally(apr.id);
       await onRefreshQuietly();
     } catch (err) {
@@ -95,6 +119,7 @@
     <div class="flex flex-col gap-2.5">
       {#each approvals as apr (apr.id)}
         {@const hostDetail = formatHostDetailLine(apr)}
+        {@const untrustedSummary = formatUntrustedEventsSummary(apr.untrusted_events)}
         {@const aprBusy = Boolean(busyIds[apr.id])}
         {@const chatHref = `#chat/${encodeURIComponent(apr.channel_id || "general")}${apr.topic_id ? `?topic=${encodeURIComponent(apr.topic_id)}` : ""}`}
         <article
@@ -103,6 +128,9 @@
           <div class="flex flex-wrap items-baseline justify-between gap-2">
             <div class="inline-flex flex-wrap items-center gap-2 min-w-0">
               <Badge text="Approval" variant="danger" />
+              {#if apr.untrusted_turn}
+                <Badge text="Untrusted event" variant="warn" />
+              {/if}
               <strong>{apr.tool_name || "Tool Approval"}</strong>
             </div>
             <span class="text-xs text-text-soft">
@@ -117,13 +145,19 @@
           {#if hostDetail}
             <div class="text-xs text-text-soft">{hostDetail}</div>
           {/if}
+          {#if apr.untrusted_turn && untrustedSummary}
+            <div class="text-xs text-text-soft">
+              Triggered by untrusted event: {untrustedSummary}
+            </div>
+          {/if}
           <div class="flex flex-wrap gap-2 mt-0.5">
-            {#each buildApprovalCardActions(apr) as act (`${act.decision}:${act.scope}:${act.label}`)}
+            {#each buildApprovalCardActions(apr) as act (`${act.decision}:${act.scope}:${act.trustEventScope ?? ""}:${act.label}`)}
               <button
                 type="button"
                 class={act.className}
+                title={act.title}
                 disabled={aprBusy}
-                onclick={() => void decideApproval(apr, act.decision, act.scope)}
+                onclick={() => void decideApproval(apr, act)}
               >
                 {act.label}
               </button>

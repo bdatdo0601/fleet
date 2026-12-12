@@ -1226,9 +1226,9 @@ func (e *Engine) evaluateImmediateNotifyJobs(ctx context.Context, cfg Config, ev
 		"subject":               ev.Subject,
 		"matched_notify_jobs":   matched,
 		"critical_system_alert": isCriticalSystemEvent(ev),
-		"untrusted_event":       !trusted,
 		"prompt":                buildNotifyJobEventPrompt(ev, matched, chID),
 	}
+	setPayloadEventTrust(payload, trusted, untrustedEventRefsForEvent(ev))
 	e.attachEventBindings(topicID, ev, payload)
 	dedupe := fmt.Sprintf("nj-ev:%s:%d:%d", matched[0].ID, ev.ID, now.UTC().UnixNano())
 	if inboxEv, ins, qErr := e.store.EnqueueInboxTopic(chID, topicID, "event", dedupe, payload, ""); qErr == nil && ins {

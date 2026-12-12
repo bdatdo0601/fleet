@@ -10,7 +10,7 @@ import {
   parseJsonObject,
   parseJsonValue,
 } from '../decode';
-import type { ApprovalRecord, ChatMessage, ChatTopic } from '../types';
+import type { ApprovalRecord, ChatMessage, ChatTopic, UntrustedEventRef } from '../types';
 
 const SILENT_ACTIVITY_SOURCES = new Set([
   'event_context',
@@ -400,30 +400,71 @@ function formatGrantApprovalToast(scope: string) {
   }
 }
 
+export function formatUntrustedEventsSummary(refs?: readonly UntrustedEventRef[] | null) {
+  if (!refs || refs.length === 0) {
+    return '';
+  }
+
+  return refs
+    .filter((ref) => Boolean(ref.source && ref.type))
+    .map((ref) =>
+      ref.actor
+        ? `${ref.source} · ${ref.type} (actor: ${ref.actor})`
+        : `${ref.source} · ${ref.type}`
+    )
+    .join(', ');
+}
+
+export function isHostOrWebOnlyApproval(apr?: ApprovalRecord | null) {
+  if (!apr) {
+    return false;
+  }
+
+  const toolName = apr.tool_name || '';
+
+  return Boolean(
+    apr.risk_level === 'host_exec' ||
+      apr.risk_level === 'host_acl_grant' ||
+      apr.risk_level === 'host_write' ||
+      apr.risk_level === 'lighthouse_spawn' ||
+      toolName === 'host_exec' ||
+      toolName === 'host_request_path_access' ||
+      apr.web_only
+  );
+}
+
+function formatFrontierDecisionToast(decision: 'approve' | 'deny', scope: string) {
+  if (decision === 'approve') {
+    return scope === 'topic' ? 'Frontier unlocked for this topic' : 'Running Frontier once';
+  }
+
+  return 'Using default chat model';
+}
+
 export function approvalDecisionToast(
   apr: ApprovalRecord,
   decision: 'approve' | 'deny',
-  scope = ''
+  scope = '',
+  trustEvent = false,
+  trustEventScope = ''
 ) {
+  if (decision === 'approve' && trustEvent) {
+    return trustEventScope === 'category'
+      ? 'Approved and trusted event type — resuming'
+      : 'Approved and trusted event — resuming';
+  }
+
   if (apr.tool_name === 'frontier_escalation') {
-    if (decision === 'approve') {
-      return scope === 'topic' ? 'Frontier unlocked for this topic' : 'Running Frontier once';
-    }
-
-    return 'Using default chat model';
+    return formatFrontierDecisionToast(decision, scope);
   }
 
-  if (apr.tool_name === 'mcp_elicitation') {
-    return decision === 'approve' ? 'Confirmed — resuming' : 'Declined';
+  if (apr.tool_name === 'mcp_elicitation' || apr.risk_level === 'hitl_policy') {
+    return decision === 'approve'
+      ? apr.risk_level === 'hitl_policy'
+        ? 'Policy confirmed — resuming'
+        : 'Confirmed — resuming'
+      : 'Declined';
   }
 
-  if (apr.risk_level === 'hitl_policy') {
-    return decision === 'approve' ? 'Policy confirmed — resuming' : 'Declined';
-  }
-
-  if (decision === 'approve') {
-    return formatGrantApprovalToast(scope);
-  }
-
-  return 'Denied';
+  return decision === 'approve' ? formatGrantApprovalToast(scope) : 'Denied';
 }

@@ -26,6 +26,28 @@ type HITLDecision struct {
 	Grant  *AuthGrant `json:"grant,omitempty"`
 }
 
+type approvalRequiredError struct {
+	ToolName    string
+	ServerName  string
+	Summary     string
+	RiskLevel   string
+	ArgsJSON    string
+	rawArgsJSON string
+	CallID      string
+}
+
+func (e *approvalRequiredError) Error() string { return "approval required: " + e.Summary }
+
+// DecideApprovalOpts configures how a pending HITL approval is resolved.
+type DecideApprovalOpts struct {
+	Approve         bool
+	Scope           string
+	Note            string
+	ApprovalTicket  string
+	TrustEvent      bool
+	TrustEventScope string
+}
+
 var hitlDomainsCatalog = []struct {
 	Domain      string   `json:"domain"`
 	Label       string   `json:"label"`
@@ -525,4 +547,216 @@ func (e *Engine) RevokeAuthGrant(channelID, topicID, domain, reason string) erro
 	}
 	e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: cleanCh, TopicID: cleanTop})
 	return nil
+}
+
+func (e *Engine) activateApprovedScopeGrant(apr Approval, cleanScope, storedNote string) {
+	if apr.UntrustedTurn || apr.RiskLevel == "model" || isOnceOnlyRiskLevel(apr.RiskLevel) || cleanScope == HostExecScopeOnce {
+		return
+	}
+	dom := cmp.Or(strings.TrimSpace(apr.Domain), hitlDomainForRisk(apr.RiskLevel))
+	if dom == "" || dom == "host" {
+		return
+	}
+	grantedBy := "web"
+	if strings.Contains(strings.ToLower(storedNote), "discord") {
+		grantedBy = "discord"
+	}
+	grantPurpose := truncateText(apr.Summary, 160)
+	_, _ = e.GrantAuth(apr.ChannelID, apr.TopicID, dom, cleanScope, grantPurpose, apr.ID, grantedBy)
+}
+
+// DecideApprovalWithScope resolves a pending HITL approval with an optional scope ("once", "topic", "ttl_15m", "ttl_30m", "ttl_2h", or "session") or elicitation choice.
+func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note string) (Approval, error) {
+	return e.DecideApprovalWithTicket(id, approve, scope, note, "")
+}
+
+// DecideApprovalWithTicket resolves a pending HITL approval and attaches an optional owner-signed approvalTicket.
+func (e *Engine) DecideApprovalWithTicket(id string, approve bool, scope, note, approvalTicket string) (Approval, error) {
+	return e.DecideApprovalWithOptions(id, DecideApprovalOpts{
+		Approve:        approve,
+		Scope:          scope,
+		Note:           note,
+		ApprovalTicket: approvalTicket,
+	})
+}
+
+func normalizeApprovalDecisionScope(rawScope string) (rawChoice, cleanScope string) {
+	rawChoice = strings.TrimSpace(rawScope)
+	cleanScope = strings.ToLower(rawChoice)
+	switch cleanScope {
+	case "topic", AuthGrantModeTTL15m, AuthGrantModeTTL30m, AuthGrantModeTTL2h, AuthGrantModeSession:
+	default:
+		cleanScope = HostExecScopeOnce
+	}
+	return rawChoice, cleanScope
+}
+
+func resolveApprovalDecisionNote(opts DecideApprovalOpts, rawChoice, cleanScope, trustScope string) string {
+	if storedNote := strings.TrimSpace(opts.Note); storedNote != "" {
+		return storedNote
+	}
+	switch {
+	case opts.Approve && opts.TrustEvent:
+		return "trusted_event:" + trustScope
+	case opts.Approve && cleanScope != HostExecScopeOnce:
+		return "scope:" + cleanScope
+	case rawChoice != "" && cleanScope == HostExecScopeOnce && !strings.EqualFold(rawChoice, HostExecScopeOnce):
+		return "choice:" + rawChoice
+	default:
+		return ""
+	}
+}
+
+func (e *Engine) logApprovalEventTrusted(apr Approval, trustScope string) {
+	e.logAuthEvent(
+		"hitl.event_trusted",
+		apr.ChannelID,
+		apr.TopicID,
+		apr.ID,
+		"Untrusted event trusted via HITL approval",
+		fmt.Sprintf("Approved %s (%s) and trusted %s (%s)", apr.ToolName, apr.ID, cmp.Or(FormatUntrustedEventRefs(apr.UntrustedEvents), "untrusted event"), trustScope),
+		map[string]any{
+			"channel_id":        apr.ChannelID,
+			"topic_id":          apr.TopicID,
+			"approval_id":       apr.ID,
+			"tool_name":         apr.ToolName,
+			"trust_event_scope": trustScope,
+			"untrusted_events":  apr.UntrustedEvents,
+		},
+	)
+}
+
+// DecideApprovalWithOptions resolves a pending HITL approval with optional ticket and trust-event handling.
+func (e *Engine) DecideApprovalWithOptions(id string, opts DecideApprovalOpts) (Approval, error) {
+	if opts.TrustEvent && !opts.Approve {
+		return Approval{}, newErr("trust_event requires approve decision", http.StatusBadRequest)
+	}
+	trustScope := ""
+	if opts.TrustEvent {
+		var sErr error
+		trustScope, sErr = NormalizeTrustEventScope(opts.TrustEventScope)
+		if sErr != nil {
+			return Approval{}, sErr
+		}
+	}
+	rawChoice, cleanScope := normalizeApprovalDecisionScope(opts.Scope)
+	storedNote := resolveApprovalDecisionNote(opts, rawChoice, cleanScope, trustScope)
+	apr, err := e.store.DecideApproval(id, opts.Approve, storedNote)
+	if err != nil {
+		return Approval{}, err
+	}
+	if opts.Approve {
+		e.activateApprovedScopeGrant(apr, cleanScope, storedNote)
+		if opts.TrustEvent {
+			e.logApprovalEventTrusted(apr, trustScope)
+		}
+	}
+	receiptSource := "web"
+	if strings.Contains(strings.ToLower(storedNote), "discord") {
+		receiptSource = "discord"
+	}
+	_, _ = e.RecordReadReceipt(ReadReceiptInput{
+		Source:      receiptSource,
+		ChannelID:   apr.ChannelID,
+		TopicID:     apr.TopicID,
+		ApprovalIDs: []string{apr.ID},
+	})
+	e.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: apr.ChannelID, TopicID: apr.TopicID, Data: apr})
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: apr.ChannelID, TopicID: apr.TopicID})
+	e.PublishAttentionUpdated("approval", "", "")
+	if e.deliverCodeApprovalDecision(apr.ID, codeApprovalDecision{
+		Approved:        opts.Approve,
+		Scope:           cleanScope,
+		Choice:          rawChoice,
+		Note:            storedNote,
+		ApprovalTicket:  strings.TrimSpace(opts.ApprovalTicket),
+		TrustEvent:      opts.Approve && opts.TrustEvent,
+		TrustEventScope: trustScope,
+	}) {
+		return apr, nil
+	}
+	payload := map[string]any{
+		"approval_id": apr.ID,
+		"approved":    opts.Approve,
+		"scope":       cleanScope,
+		"choice":      rawChoice,
+	}
+	if cleanTicket := strings.TrimSpace(opts.ApprovalTicket); cleanTicket != "" {
+		payload["approval_ticket"] = cleanTicket
+	}
+	if opts.Approve && opts.TrustEvent {
+		payload["trust_event"] = true
+		payload["trust_event_scope"] = trustScope
+	}
+	_, _, err = e.store.EnqueueInboxTopic(apr.ChannelID, apr.TopicID, "approval", "apr:"+apr.ID, payload, "")
+	if err != nil {
+		return Approval{}, err
+	}
+	e.notify()
+	return apr, nil
+}
+
+func approvalUntrustedEventsForTurn(opts turnOptions) []UntrustedEventRef {
+	if !opts.UntrustedEvent {
+		return nil
+	}
+	return NormalizeUntrustedEventRefs(opts.UntrustedEvents)
+}
+
+func approvalUntrustedEventsForCtx(tctx *toolExecContext) []UntrustedEventRef {
+	if !isUntrustedEventTurn(tctx) || tctx == nil {
+		return nil
+	}
+	return NormalizeUntrustedEventRefs(tctx.UntrustedEvents)
+}
+
+func approvalResumeUntrustedState(apr *Approval, payload map[string]any) (bool, []UntrustedEventRef) {
+	if apr == nil {
+		return false, nil
+	}
+	trustEvent, _ := payload["trust_event"].(bool)
+	if !apr.UntrustedTurn || trustEvent {
+		return false, nil
+	}
+	return true, apr.UntrustedEvents
+}
+
+func clearUntrustedEventContext(tctx *toolExecContext) {
+	if tctx == nil {
+		return
+	}
+	tctx.UntrustedEvent = false
+	tctx.UntrustedEventSet = true
+	tctx.UntrustedEvents = nil
+}
+
+// TrustedOverride reports whether an approval inside this bridge trusted the triggering event.
+func (b *codeToolBridge) TrustedOverride() bool {
+	return b != nil && b.trustedOverride.Load()
+}
+
+func (b *codeToolBridge) applyTrustedOverride(localCtx *toolExecContext) {
+	if b != nil && b.trustedOverride.Load() {
+		clearUntrustedEventContext(localCtx)
+	}
+}
+
+func (b *codeToolBridge) recordTrustedApprovalDecision(dec codeApprovalDecision, localCtx *toolExecContext) {
+	if dec.Approved && dec.TrustEvent {
+		if b != nil {
+			b.trustedOverride.Store(true)
+		}
+		clearUntrustedEventContext(localCtx)
+	}
+}
+
+func appendUntrustedEventDiscordField(fields []map[string]any, apr Approval) []map[string]any {
+	if !apr.UntrustedTurn {
+		return fields
+	}
+	return append(fields, map[string]any{
+		"name":   "Untrusted Event",
+		"value":  cmp.Or(FormatUntrustedEventRefs(apr.UntrustedEvents), "untrusted turn (manage trust rules in Fleet Console)"),
+		"inline": false,
+	})
 }

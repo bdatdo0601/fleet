@@ -912,14 +912,14 @@ func (e *Engine) enqueueEventTurnWithTopic(ev events.Event, targetChannel, prefe
 		dedupe = fmt.Sprintf("slackambig:%s:%s", topicID, cmp.Or(strVal(ev.Payload["latest_ts"]), fmt.Sprint(ev.ID)))
 	}
 	payload := map[string]any{
-		"event_id":        ev.ID,
-		"event_type":      ev.Type,
-		"subject":         ev.Subject,
-		"untrusted_event": !trusted,
-		"prompt":          prompt,
-		"topic_title":     buildEventTopicTitle([]events.Event{ev}),
-		"topic_summary":   buildEventTopicSummary([]events.Event{ev}),
+		"event_id":      ev.ID,
+		"event_type":    ev.Type,
+		"subject":       ev.Subject,
+		"prompt":        prompt,
+		"topic_title":   buildEventTopicTitle([]events.Event{ev}),
+		"topic_summary": buildEventTopicSummary([]events.Event{ev}),
 	}
+	setPayloadEventTrust(payload, trusted, resolveEventUntrustedRefs(ev))
 	if triggerSource != "" {
 		payload["source"] = triggerSource
 	}

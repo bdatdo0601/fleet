@@ -1194,3 +1194,155 @@ func TestSecurityHardeningSocketAuthApprovalBindingAndFailClosed(t *testing.T) {
 		t.Fatalf("expected 500 fail-closed on corrupt policy JSON in RPC, got %d (%s)", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHandleDecideApprovalTrustEventWritesOwnerPolicyAndValidates(t *testing.T) {
+	tmp := t.TempDir()
+	ownerRoot := filepath.Join(tmp, "owner-state")
+	if err := os.MkdirAll(ownerRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := &core.Fleet{Root: ownerRoot}
+
+	eng, bridge, _ := startTestAssistant(t, f, tmp)
+	mux := http.NewServeMux()
+	adminRoute := func(_ bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if rErr := fn(w, r, &registry.Device{Name: "admin", Grp: "admin"}); rErr != nil {
+				handleError(w, r, rErr, true)
+			}
+		}
+	}
+	registerAssistantProxyRoutes(mux, bridge, adminRoute)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Create approvals covering invalid and valid trust_event cases.
+	_, err := eng.Store().CreateApproval(assistant.Approval{
+		ID:            "apr-trusted-1",
+		ChannelID:     "general",
+		ToolName:      "vault_write",
+		RiskLevel:     "vault_write",
+		Summary:       "Trusted turn approval",
+		UntrustedTurn: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng.Store().CreateApproval(assistant.Approval{
+		ID:            "apr-empty-refs",
+		ChannelID:     "general",
+		ToolName:      "vault_write",
+		RiskLevel:     "vault_write",
+		Summary:       "Untrusted without refs",
+		UntrustedTurn: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng.Store().CreateApproval(assistant.Approval{
+		ID:              "apr-host-exec",
+		ChannelID:       "general",
+		ToolName:        "host_exec",
+		RiskLevel:       "host_exec",
+		Summary:         "Host exec",
+		UntrustedTurn:   true,
+		UntrustedEvents: []assistant.UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng.Store().CreateApproval(assistant.Approval{
+		ID:              "apr-hitl-policy",
+		ChannelID:       "general",
+		ToolName:        "assistant_hitl_policy",
+		RiskLevel:       "hitl_policy",
+		Summary:         "Policy change",
+		UntrustedTurn:   true,
+		UntrustedEvents: []assistant.UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng.Store().CreateApproval(assistant.Approval{
+		ID:              "apr-untrusted-actor",
+		ChannelID:       "general",
+		ToolName:        "mcp__github__list_issues",
+		RiskLevel:       "external",
+		Summary:         "List issues",
+		UntrustedTurn:   true,
+		UntrustedEvents: []assistant.UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U_ALICE"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng.Store().CreateApproval(assistant.Approval{
+		ID:              "apr-untrusted-cat",
+		ChannelID:       "general",
+		ToolName:        "mcp__github__list_issues",
+		RiskLevel:       "external",
+		Summary:         "List issues category",
+		UntrustedTurn:   true,
+		UntrustedEvents: []assistant.UntrustedEventRef{{Source: "github:webhook", Type: "github.pr_comment", Actor: "octocat"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Validation error cases must return 400 and keep policy untouched.
+	for _, tc := range []struct {
+		name string
+		id   string
+		body string
+	}{
+		{"deny_with_trust", "apr-untrusted-actor", `{"decision":"deny","trust_event":true}`},
+		{"non_untrusted_turn", "apr-trusted-1", `{"decision":"approve","trust_event":true}`},
+		{"empty_refs", "apr-empty-refs", `{"decision":"approve","trust_event":true}`},
+		{"invalid_scope", "apr-untrusted-actor", `{"decision":"approve","trust_event":true,"trust_event_scope":"bogus"}`},
+		{"host_exec", "apr-host-exec", `{"decision":"approve","trust_event":true}`},
+		{"hitl_policy", "apr-hitl-policy", `{"decision":"approve","trust_event":true}`},
+	} {
+		st, _, respBody := doRawReq(t, srv.URL+"/v1/assistant/approvals/"+tc.id+"/decide", http.MethodPost, tc.body, map[string]string{
+			"Content-Type": "application/json",
+		}, "")
+		if st != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d (%s)", tc.name, st, string(respBody))
+		}
+	}
+
+	// Actor-scoped trust approval writes actor rule and forwards trust_event=true.
+	st, _, body := doRawReq(t, srv.URL+"/v1/assistant/approvals/apr-untrusted-actor/decide", http.MethodPost,
+		`{"decision":"approve","scope":"once","trust_event":true,"trust_event_scope":"actor"}`,
+		map[string]string{"Content-Type": "application/json"}, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"trusted_rules"`) {
+		t.Fatalf("expected 200 with trusted_rules, got %d (%s)", st, string(body))
+	}
+	pol, err := assistant.LoadOwnerPolicy(f.Root)
+	if err != nil || len(pol.EventTrust) != 1 || pol.EventTrust[0].Actor != "U_ALICE" || pol.EventTrust[0].Trust != "trusted" {
+		t.Fatalf("expected actor-scoped EventTrust rule saved in assistant-policy.json, got %+v err=%v", pol.EventTrust, err)
+	}
+	inboxItems, err := eng.Store().ListInbox("", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundTrustPayload := false
+	for _, item := range inboxItems {
+		if item.Source == "approval" && strings.Contains(item.PayloadJSON, `"trust_event":true`) {
+			foundTrustPayload = true
+		}
+	}
+	if !foundTrustPayload {
+		t.Fatalf("expected approval resume inbox item to include trust_event:true, got %+v", inboxItems)
+	}
+
+	// Category-scoped trust approval strips actor from saved rule.
+	stCat, _, catBody := doRawReq(t, srv.URL+"/v1/assistant/approvals/apr-untrusted-cat/decide", http.MethodPost,
+		`{"decision":"approve","scope":"once","trust_event":true,"trust_event_scope":"category"}`,
+		map[string]string{"Content-Type": "application/json"}, "")
+	if stCat != http.StatusOK || !strings.Contains(string(catBody), `"trusted_rules"`) {
+		t.Fatalf("expected 200 for category trust_event, got %d (%s)", stCat, string(catBody))
+	}
+	pol, err = assistant.LoadOwnerPolicy(f.Root)
+	if err != nil || len(pol.EventTrust) != 2 || pol.EventTrust[1].Source != "github:webhook" || pol.EventTrust[1].Actor != "" {
+		t.Fatalf("expected category rule with empty Actor, got %+v err=%v", pol.EventTrust, err)
+	}
+}

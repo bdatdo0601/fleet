@@ -200,3 +200,53 @@ func TestMCPOAuthEventTrustRequiresInternalSource(t *testing.T) {
 		}
 	}
 }
+
+func TestUntrustedEventRefNormalizationAndTrustRuleBuilder(t *testing.T) {
+	t.Parallel()
+	in := []UntrustedEventRef{
+		{Source: " Plugin:Slacker ", Type: " Slack.Message ", Actor: " U123 "},
+		{Source: "plugin:slacker", Type: "slack.message", Actor: "u123"}, // case-insensitive dup
+		{Source: "", Type: "slack.message", Actor: "U999"},               // missing source dropped
+		{Source: "github:webhook", Type: "", Actor: "octocat"},           // missing type dropped
+		{Source: "github:webhook", Type: "github.pr_comment", Actor: ""},
+	}
+	norm := NormalizeUntrustedEventRefs(in)
+	if len(norm) != 2 {
+		t.Fatalf("expected 2 normalized refs, got %+v", norm)
+	}
+	if norm[0].Source != "plugin:slacker" || norm[0].Type != "slack.message" || norm[0].Actor != "U123" {
+		t.Fatalf("unexpected first normalized ref: %+v", norm[0])
+	}
+	if got := FormatUntrustedEventRefs(norm); got != "plugin:slacker · slack.message (actor: U123), github:webhook · github.pr_comment" {
+		t.Fatalf("unexpected formatted refs: %q", got)
+	}
+
+	// Cap at maxUntrustedEventRefs.
+	var many []UntrustedEventRef
+	for i := range 15 {
+		many = append(many, UntrustedEventRef{Source: "webhook", Type: "evt." + string(rune('a'+i))})
+	}
+	if capped := NormalizeUntrustedEventRefs(many); len(capped) != maxUntrustedEventRefs {
+		t.Fatalf("expected %d capped refs, got %d", maxUntrustedEventRefs, len(capped))
+	}
+
+	if _, err := NormalizeTrustEventScope("global"); err == nil {
+		t.Fatal("expected invalid trust_event_scope error")
+	}
+
+	actorRules, err := BuildTrustRulesFromUntrustedRefs(norm, "actor", "approved in UI")
+	if err != nil {
+		t.Fatalf("BuildTrustRulesFromUntrustedRefs(actor) failed: %v", err)
+	}
+	if len(actorRules) != 2 || actorRules[0].Actor != "U123" || actorRules[0].Trust != "trusted" || actorRules[0].Note != "approved in UI" {
+		t.Fatalf("unexpected actor rules: %+v", actorRules)
+	}
+
+	catRules, err := BuildTrustRulesFromUntrustedRefs(norm, "category", "approved category")
+	if err != nil {
+		t.Fatalf("BuildTrustRulesFromUntrustedRefs(category) failed: %v", err)
+	}
+	if len(catRules) != 2 || catRules[0].Actor != "" || catRules[1].Actor != "" || catRules[0].Trust != "trusted" {
+		t.Fatalf("unexpected category rules: %+v", catRules)
+	}
+}
