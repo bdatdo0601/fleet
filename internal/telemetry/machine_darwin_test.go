@@ -48,3 +48,20 @@ Pages occupied by compressor:                 280917.`
 		t.Fatalf("parseDarwinVMStat = %d, want %d", used, wantUsed)
 	}
 }
+
+func TestParseDarwinNetstat(t *testing.T) {
+	raw := `Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
+lo0        16384 <Link#1>                             10     0       1000       10     0       1000     0
+en0        1500  <Link#15>   46:81:82:ad:6c:99      5000     0     600000     3000     0     250000     0
+en0        1500  192.168.4/22  192.168.4.85         5000     -     600000     3000     -     250000     -
+utun4      1300  <Link#22>                           200     0      40000      150     0      20000     0
+utun4      1300  10.213        10.213.0.15           200     -      40000      150     -      20000     -`
+
+	rx, tx, meshRx, meshTx := parseDarwinNetstat(raw)
+	if rx != 640000 || tx != 270000 {
+		t.Fatalf("got rx=%d tx=%d, want 640000/270000", rx, tx)
+	}
+	if meshRx != 40000 || meshTx != 20000 {
+		t.Fatalf("got meshRx=%d meshTx=%d, want 40000/20000", meshRx, meshTx)
+	}
+}

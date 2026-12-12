@@ -57,6 +57,10 @@ export interface MachineSample {
   disk_used_pct: number;
   uptime_seconds: number;
   total_processes: number;
+  net_rx_bytes?: number;
+  net_tx_bytes?: number;
+  mesh_net_rx_bytes?: number;
+  mesh_net_tx_bytes?: number;
   fleet_cpu_pct: number;
   fleet_cpu_host_pct: number;
   fleet_rss_bytes: number;

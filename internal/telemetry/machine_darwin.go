@@ -32,7 +32,54 @@ func collectOSMetrics(
 		snap.PSOutput = psOut
 	}
 
+	if netOut, err := runCmd(ctx, "netstat", "-ibn"); err == nil {
+		snap.NetRxBytes, snap.NetTxBytes, snap.MeshNetRxBytes, snap.MeshNetTxBytes = parseDarwinNetstat(netOut)
+	}
+
 	return snap, nil
+}
+
+func parseDarwinNetstat(raw string) (rx, tx, meshRx, meshTx int64) {
+	meshIfaces := map[string]bool{}
+	for line := range strings.SplitSeq(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[0] == "Name" {
+			continue
+		}
+		iface := strings.TrimSuffix(fields[0], "*")
+		if strings.HasPrefix(iface, "nebula") || strings.Contains(line, "10.213.") {
+			meshIfaces[iface] = true
+		}
+	}
+
+	seen := map[string]bool{}
+	for line := range strings.SplitSeq(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 10 || fields[0] == "Name" {
+			continue
+		}
+		if !strings.HasPrefix(fields[2], "<Link#") {
+			continue
+		}
+		iface := strings.TrimSuffix(fields[0], "*")
+		if iface == "" || iface == "lo0" || strings.HasPrefix(iface, "lo") || seen[iface] {
+			continue
+		}
+		seen[iface] = true
+		n := len(fields)
+		ibytes, errIn := strconv.ParseInt(fields[n-5], 10, 64)
+		obytes, errOut := strconv.ParseInt(fields[n-2], 10, 64)
+		if errIn != nil || errOut != nil || ibytes < 0 || obytes < 0 {
+			continue
+		}
+		rx += ibytes
+		tx += obytes
+		if meshIfaces[iface] {
+			meshRx += ibytes
+			meshTx += obytes
+		}
+	}
+	return rx, tx, meshRx, meshTx
 }
 
 func parseDarwinSysctl(raw string, now time.Time, snap *osMetricsSnapshot) {

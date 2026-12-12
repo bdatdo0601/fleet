@@ -46,6 +46,10 @@ func collectOSMetrics(
 		snap.PSOutput = psOut
 	}
 
+	if raw, err := os.ReadFile("/proc/net/dev"); err == nil {
+		snap.NetRxBytes, snap.NetTxBytes, snap.MeshNetRxBytes, snap.MeshNetTxBytes = parseLinuxProcNetDev(string(raw))
+	}
+
 	return snap, nil
 }
 
@@ -76,4 +80,33 @@ func parseLinuxMeminfo(raw string, snap *osMetricsSnapshot) {
 			snap.SwapUsedBytes = swapTotal - swapFree
 		}
 	}
+}
+
+func parseLinuxProcNetDev(raw string) (rx, tx, meshRx, meshTx int64) {
+	for line := range strings.SplitSeq(raw, "\n") {
+		iface, rest, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		name := strings.TrimSpace(iface)
+		if name == "" || name == "lo" {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) < 9 {
+			continue
+		}
+		ibytes, errIn := strconv.ParseInt(fields[0], 10, 64)
+		obytes, errOut := strconv.ParseInt(fields[8], 10, 64)
+		if errIn != nil || errOut != nil || ibytes < 0 || obytes < 0 {
+			continue
+		}
+		rx += ibytes
+		tx += obytes
+		if strings.HasPrefix(name, "nebula") {
+			meshRx += ibytes
+			meshTx += obytes
+		}
+	}
+	return rx, tx, meshRx, meshTx
 }

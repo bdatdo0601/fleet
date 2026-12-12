@@ -79,6 +79,10 @@ type MachineSample struct {
 	DiskUsedPct         float64            `json:"disk_used_pct"`
 	UptimeSeconds       int64              `json:"uptime_seconds"`
 	TotalProcesses      int                `json:"total_processes"`
+	NetRxBytes          int64              `json:"net_rx_bytes"`
+	NetTxBytes          int64              `json:"net_tx_bytes"`
+	MeshNetRxBytes      int64              `json:"mesh_net_rx_bytes"`
+	MeshNetTxBytes      int64              `json:"mesh_net_tx_bytes"`
 	FleetCPUPct         float64            `json:"fleet_cpu_pct"`      // sum of core %CPU across Fleet processes (non-browser)
 	FleetCPUHostPct     float64            `json:"fleet_cpu_host_pct"` // FleetCPUPct / CPUCores
 	FleetRSSBytes       int64              `json:"fleet_rss_bytes"`    // sum RSS across Fleet processes (non-browser)
@@ -107,16 +111,20 @@ type MachineCollectOpts struct {
 }
 
 type osMetricsSnapshot struct {
-	Model         string
-	CPUCores      int
-	Load1         float64
-	Load5         float64
-	Load15        float64
-	MemTotalBytes int64
-	MemUsedBytes  int64
-	SwapUsedBytes int64
-	UptimeSeconds int64
-	PSOutput      string
+	Model          string
+	CPUCores       int
+	Load1          float64
+	Load5          float64
+	Load15         float64
+	MemTotalBytes  int64
+	MemUsedBytes   int64
+	SwapUsedBytes  int64
+	UptimeSeconds  int64
+	PSOutput       string
+	NetRxBytes     int64
+	NetTxBytes     int64
+	MeshNetRxBytes int64
+	MeshNetTxBytes int64
 }
 
 type parsedPSRow struct {
@@ -179,6 +187,10 @@ func CollectMachineSample(ctx context.Context, opts MachineCollectOpts) (Machine
 		DiskTotalBytes: diskTotal,
 		DiskUsedBytes:  diskUsed,
 		UptimeSeconds:  osSnap.UptimeSeconds,
+		NetRxBytes:     osSnap.NetRxBytes,
+		NetTxBytes:     osSnap.NetTxBytes,
+		MeshNetRxBytes: osSnap.MeshNetRxBytes,
+		MeshNetTxBytes: osSnap.MeshNetTxBytes,
 		GoRuntime: &GoRuntimeStats{
 			Daemon:         cmp.Or(strings.TrimSpace(opts.DaemonName), "fleet"),
 			PID:            os.Getpid(),

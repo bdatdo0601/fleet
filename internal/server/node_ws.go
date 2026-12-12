@@ -14,6 +14,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/ws"
 )
@@ -227,6 +228,7 @@ func handleNodeFrame(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundle
 			sample := *frame.Heartbeat.Machine
 			sample.Device = device
 			_ = fleet.Agents.RecordMachineSample(sample)
+			observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
 		}
 	case "event":
 		if frame.Event == nil {

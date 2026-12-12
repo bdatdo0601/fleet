@@ -1,0 +1,347 @@
+package obsplugin
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/plugins"
+)
+
+func TestPersesHelperProcess(_ *testing.T) {
+	if os.Getenv("FLEET_TEST_PERSES_HELPER") != "1" {
+		return
+	}
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
+}
+
+func TestPreparePersesConfigAndSyncPluginDashboards(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	rtDir := t.TempDir()
+	stateDir := t.TempDir()
+
+	plugDir := filepath.Join(stateDir, "plugins", "demo")
+	if err := os.MkdirAll(filepath.Join(plugDir, "dashboards"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(`{
+  "name": "demo",
+  "version": "1.0.0",
+  "service": {"upstream": "http://127.0.0.1:19001"},
+  "observability": {"metrics_path": "/metrics", "dashboards": ["dashboards/demo.json"]}
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plugDir, "dashboards", "demo.json"), []byte(`[{"kind":"Dashboard"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	files, err := PreparePersesConfig(Config{
+		VMPort:     18428,
+		VLPort:     18431,
+		PersesPort: 18430,
+		DataDir:    dataDir,
+		RuntimeDir: rtDir,
+		StateDir:   stateDir,
+	})
+	if err != nil {
+		t.Fatalf("PreparePersesConfig failed: %v", err)
+	}
+	cfgBytes, err := os.ReadFile(files.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cfgBytes), "127.0.0.0/8") {
+		t.Fatalf("expected allowed_networks loopback in config.yaml: %s", string(cfgBytes))
+	}
+
+	for _, name := range []string{
+		"1-project.json",
+		"2-datasources.json",
+		"3-dashboard-machines.json",
+		"4-dashboard-inference.json",
+		"5-dashboard-traffic.json",
+		"6-dashboard-logs.json",
+	} {
+		if _, err := os.Stat(filepath.Join(files.ProvisioningDir, name)); err != nil {
+			t.Fatalf("expected %s: %v", name, err)
+		}
+	}
+
+	dsBytes, _ := os.ReadFile(filepath.Join(files.ProvisioningDir, "2-datasources.json"))
+	if !strings.Contains(string(dsBytes), "PrometheusDatasource") || !strings.Contains(string(dsBytes), "VictoriaLogsDatasource") {
+		t.Fatalf("expected both VM and VL datasources in 2-datasources.json: %s", string(dsBytes))
+	}
+
+	synced := SyncPluginDashboards(stateDir, files.ProvisioningDir)
+	if len(synced) != 1 || synced[0] != "demo/demo.json" {
+		t.Fatalf("unexpected synced plugin dashboards: %v", synced)
+	}
+	if _, err := os.Stat(filepath.Join(files.ProvisioningDir, "plugin-demo-0.json")); err != nil {
+		t.Fatalf("expected plugin-demo-0.json: %v", err)
+	}
+}
+
+func TestProxyRoutingDoesNotWakePersesOnTelemetryOrMCP(t *testing.T) {
+	t.Parallel()
+	var vmHits, vlHits, persesHits atomic.Int32
+	vmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vmHits.Add(1)
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+	}))
+	defer vmSrv.Close()
+
+	vlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vlHits.Add(1)
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer vlSrv.Close()
+
+	persesSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		persesHits.Add(1)
+		_, _ = w.Write([]byte("perses-ui"))
+	}))
+	defer persesSrv.Close()
+
+	var starts atomic.Int32
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	pm := NewPersesManager(PersesManagerOpts{
+		IdleTimeout: 10 * time.Minute,
+		NowFn:       func() time.Time { return now },
+		HealthURL:   persesSrv.URL + "/api/v1/health",
+		StartCmdFn: func(_ context.Context, _ string, _ ...string) (*exec.Cmd, error) {
+			starts.Add(1)
+			exe, _ := os.Executable()
+			cmd := exec.Command(exe, "-test.run=^TestPersesHelperProcess$")
+			cmd.Env = append(os.Environ(), "FLEET_TEST_PERSES_HELPER=1")
+			if err := cmd.Start(); err != nil {
+				return nil, err
+			}
+			return cmd, nil
+		},
+	})
+	defer pm.Stop()
+
+	handler, err := NewProxyHandler(ProxyOpts{
+		VMBaseURL:     vmSrv.URL,
+		VLBaseURL:     vlSrv.URL,
+		PersesBaseURL: persesSrv.URL,
+		Perses:        pm,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Telemetry push, healthz, and MCP must NOT wake Perses.
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, "/healthz", ""},
+		{http.MethodPost, "/api/v1/import/prometheus", "up 1\n"},
+		{http.MethodPost, "/insert/jsonline", `{"_msg":"hi"}` + "\n"},
+		{http.MethodPost, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		handler.ServeHTTP(rec, req)
+		if rec.Code >= 400 {
+			t.Fatalf("%s %s failed HTTP %d: %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	if starts.Load() != 0 {
+		t.Fatalf("expected 0 Perses starts on non-UI routes, got %d", starts.Load())
+	}
+
+	// Dashboard request MUST wake Perses.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/projects/fleet/dashboards/machines", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "perses-ui" {
+		t.Fatalf("unexpected Perses response %d: %q", rec.Code, rec.Body.String())
+	}
+	if starts.Load() != 1 || !pm.Status().Running {
+		t.Fatalf("expected Perses running after UI visit; starts=%d status=%+v", starts.Load(), pm.Status())
+	}
+
+	// Advancing clock past 10m idle timeout reaps Perses to zero.
+	now = now.Add(11 * time.Minute)
+	if !pm.ReapOnce() || pm.Status().Running {
+		t.Fatalf("expected Perses to stop after idle timeout")
+	}
+}
+
+func TestLogTailerIncrementalAndRotation(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	plugName := "alpha"
+	plugLog := filepath.Join(stateDir, "plugins", plugName+".log")
+	if err := os.MkdirAll(filepath.Dir(plugLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "plugins", plugName, "manifest.json"), []byte(`{"name":"alpha","version":"1.0.0"}`), 0o600); err != nil {
+		// Create manifest dir cleanly.
+		_ = os.MkdirAll(filepath.Join(stateDir, "plugins", plugName), 0o755)
+		if err := os.WriteFile(filepath.Join(stateDir, "plugins", plugName, "manifest.json"), []byte(`{"name":"alpha","version":"1.0.0"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var mu sync.Mutex
+	var received []string
+	vlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		received = append(received, string(raw))
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer vlSrv.Close()
+
+	if err := os.WriteFile(plugLog, []byte("2026-12-12T08:00:00Z started plugin alpha\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tailer := NewLogTailer(stateDir, vlSrv.URL)
+	tailer.PollOnce(context.Background())
+
+	// Append error line.
+	f, err := os.OpenFile(plugLog, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("connection error on upstream\n")
+	_ = f.Close()
+	tailer.PollOnce(context.Background())
+
+	// Truncate and write fresh line (log rotation).
+	if err := os.WriteFile(plugLog, []byte("rotated log entry\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tailer.PollOnce(context.Background())
+
+	mu.Lock()
+	joined := strings.Join(received, "\n")
+	mu.Unlock()
+	for _, want := range []string{
+		`"plugin":"alpha"`,
+		`"service":"plugin:alpha"`,
+		`"level":"error"`,
+		`"_msg":"rotated log entry"`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %s in shipped logs: %s", want, joined)
+		}
+	}
+}
+
+func TestPluginScraperAndMCPTools(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	plugMetricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("custom_queue_depth 7\n"))
+	}))
+	defer plugMetricsSrv.Close()
+
+	plugDir := filepath.Join(stateDir, "plugins", "worker")
+	if err := os.MkdirAll(plugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := plugins.Manifest{
+		Name:    "worker",
+		Version: "1.0.0",
+		Service: &plugins.ServiceConfig{Upstream: plugMetricsSrv.URL},
+		Observability: &plugins.ObservabilityConfig{
+			MetricsPath:    "/metrics",
+			ScrapeInterval: "30s",
+		},
+	}
+	rawMan, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), rawMan, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var gotImportPath string
+	var gotImportBody string
+	vmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/import/prometheus":
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			gotImportPath = r.URL.RequestURI()
+			gotImportBody = string(b)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case "/api/v1/query":
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		case "/api/v1/label/__name__/values":
+			_, _ = w.Write([]byte(`{"status":"success","data":["fleet_machine_cpu_pct"]}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer vmSrv.Close()
+
+	vlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/select/logsql/query" {
+			_, _ = w.Write([]byte(`{"_time":"2026-12-12T08:00:00Z","_msg":"boom","service":"serve","level":"error"}` + "\n"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer vlSrv.Close()
+
+	scraper := NewPluginScraper(stateDir, vmSrv.URL)
+	scraper.ScrapeDue(context.Background(), true)
+
+	mu.Lock()
+	impPath, impBody := gotImportPath, gotImportBody
+	mu.Unlock()
+	if !strings.Contains(impPath, "extra_label=plugin%3Dworker") || !strings.Contains(impBody, "custom_queue_depth 7") {
+		t.Fatalf("unexpected plugin scrape import path=%q body=%q", impPath, impBody)
+	}
+	if active := scraper.ScrapedPlugins(); len(active) != 1 || active[0] != "worker" {
+		t.Fatalf("unexpected active scraped plugins: %v", active)
+	}
+
+	mcp := NewMCPHandler(ProxyOpts{VMBaseURL: vmSrv.URL, VLBaseURL: vlSrv.URL, Scraper: scraper}, vmSrv.Client())
+	for _, payload := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query_metrics","arguments":{"query":"up"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_metrics","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query_logs","arguments":{"query":"level:error"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"log_stats","arguments":{"service":"serve"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"observability_status","arguments":{}}}`,
+	} {
+		rec := httptest.NewRecorder()
+		mcp.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(payload)))
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"isError":true`) {
+			t.Fatalf("MCP call failed for %s -> %d %s", payload, rec.Code, rec.Body.String())
+		}
+	}
+}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { api, formatBytes, relTime } from '../../lib/api';
   import {
     formatCpuPct,
@@ -9,6 +10,7 @@
     type MachineWindow,
     usageBarColor,
   } from '../../lib/machineTelemetry';
+  import type { ObservabilityStatus } from '../../lib/observability';
   import { reconcileValue } from '../../lib/reconcile';
   import { appStore } from '../../lib/stores/app.svelte';
   import type { BadgeVariant, NavContext } from '../../lib/types';
@@ -21,6 +23,7 @@
   import FilterChips from '../ui/FilterChips.svelte';
   import MachineProcessTable from './MachineProcessTable.svelte';
   import MachineTimelineChart from './MachineTimelineChart.svelte';
+  import ObservabilityStackCard from './ObservabilityStackCard.svelte';
 
   interface Props {
     ctx?: Partial<NavContext>;
@@ -42,6 +45,7 @@
   let sampling = $state(false);
   let loading = $state(true);
   let loadError = $state('');
+  let obsStatus = $state<ObservabilityStatus | null>(null);
   let dashboard = $state<MachineTelemetryDashboard | null>(null);
 
   function insightVariant(severity: MachineInsight['severity']) {
@@ -96,6 +100,51 @@
     }
   }
 
+  async function loadProfilingData(ac: AbortController, queryString: string) {
+    try {
+      const obsRes = await api<ObservabilityStatus>(
+        'GET',
+        '/v1/telemetry/observability/status',
+        undefined,
+        { signal: ac.signal }
+      );
+
+      if (ac.signal.aborted) {
+        return;
+      }
+
+      obsStatus = obsRes;
+
+      if (!obsRes.installed) {
+        dashboard = null;
+        loading = false;
+
+        return;
+      }
+
+      const res = await api<MachineTelemetryDashboard>(
+        'GET',
+        `/v1/telemetry/machines?${queryString}`,
+        undefined,
+        { signal: ac.signal }
+      );
+
+      if (ac.signal.aborted) {
+        return;
+      }
+
+      dashboard = dashboard ? reconcileValue(dashboard, res) : res;
+      loading = false;
+    } catch (err) {
+      if ((err instanceof Error && err.name === 'AbortError') || ac.signal.aborted) {
+        return;
+      }
+
+      loadError = err instanceof Error ? err.message : String(err);
+      loading = false;
+    }
+  }
+
   $effect(() => {
     const admin = appStore.isAdmin;
     const curWin = win;
@@ -134,38 +183,10 @@
       qs.set('device', curDev);
     }
 
-    loading = !dashboard;
+    loading = untrack(() => !(dashboard || obsStatus));
     loadError = '';
 
-    void (async () => {
-      try {
-        const res = await api<MachineTelemetryDashboard>(
-          'GET',
-          `/v1/telemetry/machines?${qs.toString()}`,
-          undefined,
-          { signal: ac.signal }
-        );
-
-        if (ac.signal.aborted) {
-          return;
-        }
-
-        if (dashboard) {
-          dashboard = reconcileValue(dashboard, res);
-        } else {
-          dashboard = res;
-        }
-
-        loading = false;
-      } catch (err) {
-        if ((err instanceof Error && err.name === 'AbortError') || ac.signal.aborted) {
-          return;
-        }
-
-        loadError = err instanceof Error ? err.message : String(err);
-        loading = false;
-      }
-    })();
+    void loadProfilingData(ac, qs.toString());
 
     return () => {
       ac.abort();
@@ -174,7 +195,28 @@
   });
 </script>
 
-<Card as="section" className="mb-4">
+{#if loadError && !dashboard && !obsStatus}
+  <AlertBanner variant="danger" role="alert">Failed to load machine profiling: {loadError}</AlertBanner>
+{:else if loading && !dashboard && !obsStatus}
+  <EmptyState description="Loading observability status…" />
+{:else if obsStatus && !obsStatus.installed}
+  <ObservabilityStackCard
+    status={obsStatus}
+    onChanged={() => {
+      localReloadSeq += 1;
+    }}
+  />
+{:else}
+  {#if obsStatus}
+    <ObservabilityStackCard
+      status={obsStatus}
+      onChanged={() => {
+        localReloadSeq += 1;
+      }}
+    />
+  {/if}
+
+  <Card as="section" className="mb-4">
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div class="flex flex-wrap items-center gap-2">
       <FilterChips
@@ -220,11 +262,11 @@
   </div>
 </Card>
 
-{#if loadError && !dashboard}
-  <AlertBanner variant="danger" role="alert">Failed to load machine profiling: {loadError}</AlertBanner>
-{:else if loading && !dashboard}
-  <EmptyState description="Loading machine profiling…" />
-{:else if dashboard}
+  {#if loadError && !dashboard}
+    <AlertBanner variant="danger" role="alert">Failed to load machine profiling: {loadError}</AlertBanner>
+  {:else if loading && !dashboard}
+    <EmptyState description="Loading machine profiling…" />
+  {:else if dashboard}
   {#if loadError}
     <AlertBanner variant="danger" className="mb-4" role="alert">
       Failed to refresh machine profiling: {loadError}
@@ -401,5 +443,6 @@
   {#if activeMachine}
     <MachineTimelineChart timeline={dashboard.timeline} deviceLabel={activeMachine.device} />
     <MachineProcessTable machine={activeMachine} />
+  {/if}
   {/if}
 {/if}

@@ -28,10 +28,21 @@ const (
 	PocketIDGitHubRepo = "pocket-id/pocket-id"
 	// SlackerPluginName is the built-in Fleet plugin name for Slack Socket Mode & MCP.
 	SlackerPluginName = "slacker"
+	// ObservabilityPluginName is the built-in Fleet plugin name for VictoriaMetrics, VictoriaLogs, and Perses.
+	ObservabilityPluginName = "observability"
+	// VictoriaMetricsGitHubRepo is the upstream GitHub release repository for VictoriaMetrics binaries.
+	VictoriaMetricsGitHubRepo = "VictoriaMetrics/VictoriaMetrics"
+	// VictoriaLogsGitHubRepo is the upstream GitHub release repository for VictoriaLogs binaries.
+	VictoriaLogsGitHubRepo = "VictoriaMetrics/VictoriaLogs"
+	// PersesGitHubRepo is the upstream GitHub release repository for Perses binaries and UI plugins.
+	PersesGitHubRepo = "perses/perses"
 )
 
 //go:embed builtin_skills/fleet-slack/SKILL.md
 var builtinSlackerSkill []byte
+
+//go:embed builtin_skills/fleet-observability/SKILL.md
+var builtinObservabilitySkill []byte
 
 // BuiltinInstallOpts configures installation of a first-class built-in Fleet plugin.
 type BuiltinInstallOpts struct {
@@ -43,8 +54,9 @@ type BuiltinInstallOpts struct {
 }
 
 var builtinRegistry = map[string]bool{
-	PocketIDPluginName: true,
-	SlackerPluginName:  true,
+	PocketIDPluginName:      true,
+	SlackerPluginName:       true,
+	ObservabilityPluginName: true,
 }
 
 // ParseBuiltinRef parses `builtin:<name>[@tag]` or bare built-in plugin names (e.g. `pocket-id`, `pocket-id@v2.19.3`).
@@ -75,6 +87,8 @@ func BuiltinManifest(name, ver, appURL string) (Manifest, error) {
 		return BuiltinPocketIDManifest(ver, appURL), nil
 	case SlackerPluginName:
 		return BuiltinSlackerManifest(ver), nil
+	case ObservabilityPluginName:
+		return BuiltinObservabilityManifest(ver), nil
 	default:
 		return Manifest{}, fmt.Errorf("unknown built-in plugin %q", name)
 	}
@@ -414,6 +428,8 @@ func InstallBuiltin(ctx context.Context, stateDir, name, tag string, opts Builti
 	switch cleanName {
 	case SlackerPluginName:
 		return installBuiltinSlacker(stateDir)
+	case ObservabilityPluginName:
+		return installBuiltinObservability(ctx, stateDir, tag, opts)
 	case PocketIDPluginName:
 	default:
 		return InstalledPlugin{}, ReleaseState{}, fmt.Errorf("unknown built-in plugin %q", name)
@@ -486,6 +502,8 @@ func updateBuiltinPlugin(ctx context.Context, stateDir string, inst InstalledPlu
 			Updated: true,
 			Plugin:  updatedInst,
 		}, nil
+	case ObservabilityPluginName:
+		return updateBuiltinObservability(ctx, stateDir, inst, fetcher)
 	case PocketIDPluginName:
 	default:
 		return UpdateResult{Name: inst.Manifest.Name, Plugin: inst}, nil

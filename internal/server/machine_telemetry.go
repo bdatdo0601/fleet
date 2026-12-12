@@ -11,6 +11,8 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/observability"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
@@ -146,6 +148,7 @@ func triggerMachineSampling(
 				errMap[lhName] = rErr.Error()
 				return
 			}
+			observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
 			sampled = append(sampled, lhName)
 		})
 	}
@@ -175,6 +178,7 @@ func triggerMachineSampling(
 					mu.Unlock()
 					return
 				}
+				observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
 				mu.Lock()
 				sampled = append(sampled, dev)
 				mu.Unlock()
@@ -201,7 +205,9 @@ func runMachineSampler(ctx context.Context, fleet *core.Fleet, startedAt time.Ti
 	if fleet == nil || fleet.Agents == nil {
 		return
 	}
-	sampleLighthouseOnce(ctx, fleet, startedAt, false)
+	if _, ok := plugins.ResolveObservabilityEndpoints(fleet.Root); ok {
+		sampleLighthouseOnce(ctx, fleet, startedAt, false)
+	}
 
 	ticker := time.NewTicker(machineSamplerInterval)
 	defer ticker.Stop()
@@ -210,7 +216,9 @@ func runMachineSampler(ctx context.Context, fleet *core.Fleet, startedAt time.Ti
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			sampleLighthouseOnce(ctx, fleet, startedAt, true)
+			if _, ok := plugins.ResolveObservabilityEndpoints(fleet.Root); ok {
+				sampleLighthouseOnce(ctx, fleet, startedAt, true)
+			}
 		}
 	}
 }
@@ -235,4 +243,5 @@ func sampleLighthouseOnce(ctx context.Context, fleet *core.Fleet, startedAt time
 	}
 	sample.Device = lhName
 	_ = fleet.Agents.RecordMachineSample(sample)
+	observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
 }

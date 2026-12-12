@@ -685,6 +685,13 @@ func ResolveServiceEnv(ctx context.Context, stateDir string, inst InstalledPlugi
 	if inst.Manifest.Config != nil {
 		envMap["FLEET_PLUGIN_CONFIG_PATH"] = PluginConfigPath(stateDir, inst.Manifest.Name)
 	}
+	if inst.Manifest.Name != ObservabilityPluginName {
+		if baseURL, ok := ResolveObservabilityEndpoints(stateDir); ok {
+			envMap["FLEET_OBSERVABILITY_URL"] = baseURL
+			envMap["FLEET_METRICS_PUSH_URL"] = baseURL + "/api/v1/import/prometheus"
+			envMap["FLEET_LOGS_PUSH_URL"] = baseURL + "/insert/jsonline"
+		}
+	}
 
 	outEnv := make([]string, 0, len(envMap))
 	for k, v := range envMap {

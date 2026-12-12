@@ -302,6 +302,51 @@ export function createDefaultHandlers() {
     http.post('/v1/telemetry/machines/sample', () =>
       HttpResponse.json({ ok: true, sampled: [], errors: {} })
     ),
+    http.get('/v1/telemetry/observability/status', () =>
+      HttpResponse.json({
+        installed: true,
+        running: true,
+        url: 'https://observability.fleet.example.com',
+        domain: 'fleet.example.com',
+        vm_ok: true,
+        vl_ok: true,
+        perses_running: false,
+        idle_timeout: '10m',
+        dashboards: [
+          {
+            slug: 'machines',
+            title: 'Fleet Machines',
+            path: '/projects/fleet/dashboards/machines',
+            url: 'https://observability.fleet.example.com/projects/fleet/dashboards/machines',
+          },
+          {
+            slug: 'inference',
+            title: 'Inference & Cost',
+            path: '/projects/fleet/dashboards/inference',
+            url: 'https://observability.fleet.example.com/projects/fleet/dashboards/inference',
+          },
+          {
+            slug: 'traffic',
+            title: 'Ingress & Egress',
+            path: '/projects/fleet/dashboards/traffic',
+            url: 'https://observability.fleet.example.com/projects/fleet/dashboards/traffic',
+          },
+          {
+            slug: 'logs',
+            title: 'Logs Explorer',
+            path: '/projects/fleet/dashboards/logs',
+            url: 'https://observability.fleet.example.com/projects/fleet/dashboards/logs',
+          },
+        ],
+        tailed_logs: ['serve'],
+        scraped_plugins: [],
+        spool_bytes: 0,
+        spool_files: 0,
+      })
+    ),
+    http.post('/v1/telemetry/observability/perses/stop', () =>
+      HttpResponse.json({ ok: true, stopped: true })
+    ),
   ];
 }
 
