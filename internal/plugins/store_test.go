@@ -264,3 +264,40 @@ func TestPluginStoreCRUDFilterSearchAndUpgradePreservation(t *testing.T) {
 		t.Fatalf("expected data to survive plugin upgrade, got %+v, err=%v", persisted, err)
 	}
 }
+
+func TestCollectionSpecShouldEmitEventsAndNormalizeStorageConfig(t *testing.T) {
+	if !(CollectionSpec{Schema: "schemas/a.json"}).ShouldEmitEvents() {
+		t.Fatal("expected nil EmitEvents to default to true")
+	}
+	trueVal := true
+	if !(CollectionSpec{Schema: "schemas/a.json", EmitEvents: &trueVal}).ShouldEmitEvents() {
+		t.Fatal("expected true EmitEvents to return true")
+	}
+	falseVal := false
+	if (CollectionSpec{Schema: "schemas/a.json", EmitEvents: &falseVal}).ShouldEmitEvents() {
+		t.Fatal("expected false EmitEvents to return false")
+	}
+
+	orig := &StorageConfig{
+		Collections: map[string]CollectionSpec{
+			" Feed_Items ": {
+				Schema:       "schemas/feed_item.schema.json",
+				SearchFields: []string{"title", "title"},
+				EmitEvents:   &falseVal,
+			},
+		},
+	}
+	norm := normalizeStorageConfig(orig)
+	got, ok := norm.Collections["feed_items"]
+	if !ok {
+		t.Fatalf("expected normalized feed_items collection, got %+v", norm.Collections)
+	}
+	if got.ShouldEmitEvents() {
+		t.Fatal("expected normalized feed_items to preserve emit_events=false")
+	}
+	// Mutating original pointer must not affect normalized copy.
+	falseVal = true
+	if got.ShouldEmitEvents() {
+		t.Fatal("expected normalized EmitEvents to be deep-copied")
+	}
+}

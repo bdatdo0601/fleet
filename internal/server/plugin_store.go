@@ -112,6 +112,17 @@ func mapPluginStoreErr(err error) error {
 	return err
 }
 
+func shouldEmitPluginStoreEvent(inst plugins.InstalledPlugin, collection string) bool {
+	if inst.Manifest.Storage == nil {
+		return true
+	}
+	spec, ok := inst.Manifest.Storage.Collections[strings.ToLower(strings.TrimSpace(collection))]
+	if !ok {
+		return true
+	}
+	return spec.ShouldEmitEvents()
+}
+
 func publishPluginStoreEvent(fleet *core.Fleet, inst plugins.InstalledPlugin, collection, id, action string) {
 	if fleet.Events == nil {
 		return
@@ -251,7 +262,9 @@ func handlePluginStoreUpsert(fleet *core.Fleet, mgr *pluginStoreManager) func(ht
 		if err != nil {
 			return mapPluginStoreErr(err)
 		}
-		publishPluginStoreEvent(fleet, inst, rec.Collection, rec.ID, "upserted")
+		if shouldEmitPluginStoreEvent(inst, rec.Collection) {
+			publishPluginStoreEvent(fleet, inst, rec.Collection, rec.ID, "upserted")
+		}
 		writeJSON(w, http.StatusOK, rec)
 		return nil
 	}
@@ -268,10 +281,13 @@ func handlePluginStoreDelete(fleet *core.Fleet, mgr *pluginStoreManager) func(ht
 		if err := st.Delete(collection, id); err != nil {
 			return mapPluginStoreErr(err)
 		}
-		publishPluginStoreEvent(fleet, inst, strings.ToLower(strings.TrimSpace(collection)), strings.TrimSpace(id), "deleted")
+		colName := strings.ToLower(strings.TrimSpace(collection))
+		if shouldEmitPluginStoreEvent(inst, colName) {
+			publishPluginStoreEvent(fleet, inst, colName, strings.TrimSpace(id), "deleted")
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"deleted":    true,
-			"collection": strings.ToLower(strings.TrimSpace(collection)),
+			"collection": colName,
 			"id":         strings.TrimSpace(id),
 		})
 		return nil

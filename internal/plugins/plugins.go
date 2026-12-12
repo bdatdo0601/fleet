@@ -200,18 +200,6 @@ type PluginPullSourceConfig struct {
 	Prompt          string `json:"prompt,omitempty"`
 }
 
-// CollectionSpec declares one schema-validated JSON document collection stored by Fleet for a plugin.
-type CollectionSpec struct {
-	Schema       string   `json:"schema"`
-	SearchFields []string `json:"search_fields,omitempty"`
-	FilterFields []string `json:"filter_fields,omitempty"`
-}
-
-// StorageConfig declares plugin-owned document collections persisted by Fleet in SQLite.
-type StorageConfig struct {
-	Collections map[string]CollectionSpec `json:"collections,omitempty"`
-}
-
 // ConversationConfig declares external conversation provider integration metadata for assistant reconciliation.
 type ConversationConfig struct {
 	Provider string `json:"provider"`
