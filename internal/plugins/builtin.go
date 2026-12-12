@@ -101,7 +101,7 @@ func BuiltinSlackerManifest(ver string) Manifest {
 		},
 		Edge: &EdgeConfig{
 			Subdomain: SlackerPluginName,
-			Exposure:  defaultEdgeExposure,
+			Exposure:  EdgeExposureAdminOnly,
 		},
 		MCP: &MCPConfig{
 			URL:       "http://127.0.0.1:18421/mcp",

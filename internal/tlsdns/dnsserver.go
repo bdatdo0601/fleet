@@ -34,6 +34,7 @@ type DNSSnapshot struct {
 	Enabled      bool              `json:"enabled"`
 	LighthouseIP string            `json:"lighthouse_ip"`
 	Records      map[string]string `json:"records"`
+	AdminIPs     []string          `json:"admin_ips,omitempty"`
 }
 
 // RecordProvider returns the latest zone snapshot for incoming DNS queries.

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1075,6 +1076,92 @@ func TestBuildLocalCodeSeatbeltProfileSecurityHardening(t *testing.T) {
 	} {
 		if !strings.Contains(onlinePinned, want) {
 			t.Fatalf("expected online pinned Seatbelt to contain %q, got:\n%s", want, onlinePinned)
+		}
+	}
+
+	onlineNoProxy := BuildLocalCodeSeatbeltProfile(LocalExecOpts{
+		WorkDir:      workDir,
+		Offline:      false,
+		StateRoot:    stateRoot,
+		FleetRPCSock: rpcSock,
+		BridgePort:   45123,
+		ProxyPort:    0,
+	})
+	for _, want := range []string{
+		`(deny network-outbound (with no-report) (remote tcp "localhost:*"))`,
+		`(allow network-outbound (remote tcp "localhost:45123"))`,
+	} {
+		if !strings.Contains(onlineNoProxy, want) {
+			t.Fatalf("expected online no-proxy Seatbelt to contain %q, got:\n%s", want, onlineNoProxy)
+		}
+	}
+	if strings.Contains(onlineNoProxy, "(deny network-outbound (with no-report))\n") {
+		t.Fatalf("expected online no-proxy Seatbelt not to deny all outbound internet, got:\n%s", onlineNoProxy)
+	}
+
+	// Real macOS sandbox-exec integration test: Offline=false, ProxyPort=0 blocks loopback TCP except BridgePort.
+	if _, err := os.Stat("/usr/bin/sandbox-exec"); err == nil {
+		bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("bridge-ok"))
+		}))
+		defer bridgeSrv.Close()
+		blockedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("blocked-should-not-reach"))
+		}))
+		defer blockedSrv.Close()
+
+		bridgePort := bridgeSrv.Listener.Addr().(*net.TCPAddr).Port
+		runner := NewLocalSeatbeltRunner()
+
+		resAllowed, execErr := runner.ExecLocal(t.Context(), LocalExecOpts{
+			WorkDir:      workDir,
+			Command:      []string{"/usr/bin/curl", "-fsS", bridgeSrv.URL},
+			Offline:      false,
+			ProxyPort:    0,
+			BridgePort:   bridgePort,
+			StateRoot:    stateRoot,
+			FleetRPCSock: rpcSock,
+		})
+		if execErr != nil || resAllowed.ExitCode != 0 || resAllowed.Stdout != "bridge-ok" {
+			t.Fatalf("expected bridge port %d allowed when Offline=false ProxyPort=0, got err=%v exit=%d out=%q errOut=%q", bridgePort, execErr, resAllowed.ExitCode, resAllowed.Stdout, resAllowed.Stderr)
+		}
+
+		resBlocked, execErr := runner.ExecLocal(t.Context(), LocalExecOpts{
+			WorkDir:      workDir,
+			Command:      []string{"/usr/bin/curl", "-fsS", "--connect-timeout", "2", blockedSrv.URL},
+			Offline:      false,
+			ProxyPort:    0,
+			BridgePort:   bridgePort,
+			StateRoot:    stateRoot,
+			FleetRPCSock: rpcSock,
+		})
+		if execErr != nil || resBlocked.ExitCode == 0 || strings.Contains(resBlocked.Stdout, "blocked-should-not-reach") {
+			t.Fatalf("expected non-bridge loopback port %d blocked when Offline=false ProxyPort=0, got err=%v exit=%d out=%q", blockedSrv.Listener.Addr().(*net.TCPAddr).Port, execErr, resBlocked.ExitCode, resBlocked.Stdout)
+		}
+
+		if v6Ln, v6Err := net.Listen("tcp6", "[::1]:0"); v6Err == nil {
+			defer func() { _ = v6Ln.Close() }()
+			v6Srv := &httptest.Server{
+				Listener: v6Ln,
+				Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte("v6-blocked"))
+				})},
+			}
+			v6Srv.Start()
+			defer v6Srv.Close()
+			v6Port := v6Ln.Addr().(*net.TCPAddr).Port
+			resV6, v6ExecErr := runner.ExecLocal(t.Context(), LocalExecOpts{
+				WorkDir:      workDir,
+				Command:      []string{"/usr/bin/curl", "-fsS", "--connect-timeout", "2", "http://[::1]:" + strconv.Itoa(v6Port)},
+				Offline:      false,
+				ProxyPort:    0,
+				BridgePort:   bridgePort,
+				StateRoot:    stateRoot,
+				FleetRPCSock: rpcSock,
+			})
+			if v6ExecErr != nil || resV6.ExitCode == 0 || strings.Contains(resV6.Stdout, "v6-blocked") {
+				t.Fatalf("expected IPv6 loopback [::1]:%d blocked when Offline=false ProxyPort=0, got err=%v exit=%d out=%q", v6Port, v6ExecErr, resV6.ExitCode, resV6.Stdout)
+			}
 		}
 	}
 
