@@ -61,6 +61,7 @@ func messagingMCPTools() []mcpToolSpec {
 					"account":     map[string]any{"type": "string", "description": "Optional Slack account ID."},
 					"include_all": map[string]any{"type": "boolean", "description": "Admin only: also query Slack users.conversations."},
 					"limit":       map[string]any{"type": "integer", "description": "Max workspace channels when include_all=true."},
+					"detail":      map[string]any{"type": "string", "enum": []string{"concise", "full"}, "description": "Response detail: concise (default) or full."},
 				},
 			},
 		},
@@ -76,6 +77,7 @@ func messagingMCPTools() []mcpToolSpec {
 					"query":     map[string]any{"type": "string", "description": "Optional search/filter text."},
 					"oldest":    map[string]any{"type": "string", "description": "Optional oldest Slack timestamp."},
 					"limit":     map[string]any{"type": "integer", "description": "Max messages to return (default 20, max 100)."},
+					"detail":    map[string]any{"type": "string", "enum": []string{"concise", "full"}, "description": "Response detail: concise (default) or full."},
 				},
 			},
 		},
@@ -269,13 +271,10 @@ func (s *PluginServer) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, mcpErrorResult(req.ID, callErr.Error()))
 			return
 		}
-		raw, _ := json.Marshal(res)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"jsonrpc": "2.0",
 			"id":      req.ID,
-			"result": map[string]any{
-				"content": []map[string]any{{"type": "text", "text": string(raw)}},
-			},
+			"result":  formatSlackerMCPResult(params.Name, params.Arguments, res),
 		})
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -283,17 +282,6 @@ func (s *PluginServer) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"id":      req.ID,
 			"error":   map[string]any{"code": -32601, "message": "method not found: " + req.Method},
 		})
-	}
-}
-
-func mcpErrorResult(id any, msg string) map[string]any {
-	return map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"result": map[string]any{
-			"isError": true,
-			"content": []map[string]any{{"type": "text", "text": msg}},
-		},
 	}
 }
 
