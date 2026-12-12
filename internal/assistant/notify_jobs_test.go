@@ -256,8 +256,16 @@ func TestNotifyJobsEventMatchingWithJevAndSacredDiscordDelivery(t *testing.T) {
 		t.Fatalf("expected trigger_count=1 and last_matched_at set, got %+v", updatedJob)
 	}
 
-	// Outbox item created for Web alerts and already marked delivered since Discord Bot pinged.
-	outbox, _ := eng.store.ListOutbox(10, false)
+	// Outbox item created for Web alerts and marked delivered after Discord Bot ping.
+	var outbox []OutboxItem
+	outboxDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(outboxDeadline) {
+		outbox, _ = eng.store.ListOutbox(10, false)
+		if len(outbox) > 0 && outbox[0].Delivered {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	if len(outbox) == 0 || !outbox[0].Delivered {
 		t.Fatalf("expected delivered outbox record for web toast/alert, got %+v", outbox)
 	}
