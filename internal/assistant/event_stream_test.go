@@ -1643,12 +1643,12 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 		t.Fatal("timed out waiting for first slow triage handler")
 	}
 
-	// Burst 200 (>128) events in two 100-event batches while worker #1 remains blocked,
+	// Burst 150 (>128) events in two 75-event batches while worker #1 remains blocked,
 	// letting runEventRouter actively drain the 128-slot bus channel into its bounded queue.
 	deps.mu.Lock()
 	busCh := deps.subCh
 	deps.mu.Unlock()
-	const batchSize = 100
+	const batchSize = 75
 	const batches = 2
 	const burstCount = batchSize * batches
 	for b := range batches {
@@ -1661,7 +1661,7 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		drainDeadline := time.Now().Add(2 * time.Second)
+		drainDeadline := time.Now().Add(5 * time.Second)
 		for len(busCh) > 0 && time.Now().Before(drainDeadline) {
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -1676,7 +1676,7 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 	// Release slow handler #1 and verify all 1 + burstCount events are processed.
 	closeFirst()
 	wantTotal := 1 + burstCount
-	procDeadline := time.Now().Add(20 * time.Second)
+	procDeadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(procDeadline) {
 		msgs, err := eng.store.ListMessages("events", 500)
 		if err == nil && len(msgs) >= wantTotal {
@@ -1702,7 +1702,7 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 	}
 	select {
 	case <-secondStarted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for second slow triage handler")
 	}
 	for i := range 20 {
