@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -615,5 +616,50 @@ func TestSystemPromptIncludesInstalledPluginsAndScopeRouting(t *testing.T) {
 		if !strings.Contains(sysStr, want) {
 			t.Fatalf("expected %q in system prompt, got %s", want, sysStr)
 		}
+	}
+}
+
+func TestMergePluginManifestMCPServersRespectsOS(t *testing.T) {
+	t.Parallel()
+	otherOS := "linux"
+	if runtime.GOOS == "linux" {
+		otherOS = "darwin"
+	}
+	manifests := []plugins.Manifest{
+		{
+			Name: "big-boi",
+			MCP: &plugins.MCPConfig{
+				URL:      "http://127.0.0.1:7810/mcp",
+				Exposure: "personal_devices",
+			},
+			MCPServers: []plugins.NamedMCPConfig{
+				{
+					Name:     "big-boi-current",
+					URL:      "http://127.0.0.1:7810/mcp/current",
+					Exposure: "personal_devices",
+					OS:       []string{runtime.GOOS},
+				},
+				{
+					Name:     "big-boi-other",
+					URL:      "http://127.0.0.1:7810/mcp/other",
+					Exposure: "personal_devices",
+					OS:       []string{otherOS},
+				},
+			},
+		},
+	}
+	merged := MergePluginManifestMCPServers(nil, manifests)
+	byName := make(map[string]MCPServerConfig, len(merged))
+	for _, srv := range merged {
+		byName[srv.Name] = srv
+	}
+	if _, ok := byName["big-boi"]; !ok {
+		t.Fatalf("expected unrestricted big-boi server to be included: %+v", merged)
+	}
+	if _, ok := byName["big-boi-current"]; !ok {
+		t.Fatalf("expected matching OS server to be included: %+v", merged)
+	}
+	if _, ok := byName["big-boi-other"]; ok {
+		t.Fatalf("expected non-matching OS server to be excluded: %+v", merged)
 	}
 }

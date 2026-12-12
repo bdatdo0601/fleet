@@ -34,13 +34,14 @@ var (
 
 // PluginDoctorEntry describes the health check result for one plugin on the lighthouse.
 type PluginDoctorEntry struct {
-	Name       string `json:"name"`
-	Subdomain  string `json:"subdomain,omitempty"`
-	HealthURL  string `json:"health_url,omitempty"`
-	StatusCode int    `json:"status_code,omitempty"`
-	Healthy    bool   `json:"healthy"`
-	Error      string `json:"error,omitempty"`
-	ReleaseTag string `json:"release_tag,omitempty"`
+	Name          string                       `json:"name"`
+	Subdomain     string                       `json:"subdomain,omitempty"`
+	HealthURL     string                       `json:"health_url,omitempty"`
+	StatusCode    int                          `json:"status_code,omitempty"`
+	Healthy       bool                         `json:"healthy"`
+	Error         string                       `json:"error,omitempty"`
+	ReleaseTag    string                       `json:"release_tag,omitempty"`
+	Prerequisites []plugins.PrerequisiteResult `json:"prerequisites,omitempty"`
 }
 
 // PluginUpdateEntry describes the update outcome for one plugin on the lighthouse.
@@ -238,19 +239,31 @@ func (m *pluginManager) handleDoctor(w http.ResponseWriter, r *http.Request, _ *
 	for _, p := range list {
 		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 		st := plugins.CheckHealth(ctx, p, nil)
+		prereqs := plugins.CheckPrerequisites(ctx, p, plugins.PrereqCheckOpts{Passive: true})
 		cancel()
 		relSt, _ := plugins.LoadReleaseState(p.Dir)
-		if !st.Healthy {
+		healthy := st.Healthy
+		errMsg := st.Error
+		for _, pr := range prereqs {
+			if pr.Status == plugins.PrereqStatusMissing && !pr.Optional {
+				healthy = false
+				if errMsg == "" {
+					errMsg = fmt.Sprintf("missing prerequisite %s: %s", pr.ID, pr.Detail)
+				}
+			}
+		}
+		if !healthy {
 			allHealthy = false
 		}
 		entries = append(entries, PluginDoctorEntry{
-			Name:       st.Name,
-			Subdomain:  st.Subdomain,
-			HealthURL:  st.HealthURL,
-			StatusCode: st.StatusCode,
-			Healthy:    st.Healthy,
-			Error:      st.Error,
-			ReleaseTag: relSt.Tag,
+			Name:          st.Name,
+			Subdomain:     st.Subdomain,
+			HealthURL:     st.HealthURL,
+			StatusCode:    st.StatusCode,
+			Healthy:       healthy,
+			Error:         errMsg,
+			ReleaseTag:    relSt.Tag,
+			Prerequisites: prereqs,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -387,14 +400,15 @@ func (m *pluginManager) handleSetup(w http.ResponseWriter, r *http.Request, _ *r
 	defer m.opsMu.Unlock()
 
 	var req struct {
-		Target       string            `json:"target"`
-		Vault        string            `json:"vault"`
-		Item         string            `json:"item"`
-		Profile      string            `json:"profile"`
-		SetupAWS     bool              `json:"setup_aws"`
-		ForceRotate  bool              `json:"force_rotate"`
-		Overrides    map[string]string `json:"overrides"`
-		StartService bool              `json:"start_service"`
+		Target         string            `json:"target"`
+		Vault          string            `json:"vault"`
+		Item           string            `json:"item"`
+		Profile        string            `json:"profile"`
+		SetupAWS       bool              `json:"setup_aws"`
+		ForceRotate    bool              `json:"force_rotate"`
+		Overrides      map[string]string `json:"overrides"`
+		StartService   bool              `json:"start_service"`
+		InstallPrereqs []string          `json:"install_prerequisites,omitempty"`
 	}
 	if err := readJSONBody(w, r, &req); err != nil {
 		return err
@@ -407,50 +421,47 @@ func (m *pluginManager) handleSetup(w http.ResponseWriter, r *http.Request, _ *r
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
 
-	var inst plugins.InstalledPlugin
-	if bName, _, isBuiltin := plugins.ParseBuiltinRef(target); isBuiltin {
-		if existing, lErr := plugins.LoadOne(m.fleet.Root, bName); lErr == nil {
-			inst = existing
-		} else {
-			mf, bErr := plugins.BuiltinManifest(bName, "latest", "")
-			if bErr != nil {
-				return mapPluginErr(bErr)
+	inst, rErr := m.resolveSetupPlugin(ctx, target)
+	if rErr != nil {
+		return rErr
+	}
+
+	var sum plugins.OnboardSummary
+	if inst.Manifest.Secrets != nil || len(inst.Manifest.Prerequisites) == 0 {
+		var err error
+		sum, err = plugins.OnboardSecrets(ctx, m.fleet.Root, inst, plugins.OnboardOpts{
+			Vault:       req.Vault,
+			Item:        req.Item,
+			Profile:     req.Profile,
+			SetupAWS:    req.SetupAWS,
+			ForceRotate: req.ForceRotate,
+			Interactive: false,
+			Overrides:   req.Overrides,
+			Runner:      pluginOnboardRunner,
+		})
+		if err != nil {
+			if missingErr, ok := errors.AsType[*plugins.MissingRequiredFieldsError](err); ok {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+					"error":          missingErr.Error(),
+					"missing_fields": missingErr.Fields,
+				})
+				return nil
 			}
-			inst = plugins.InstalledPlugin{Manifest: mf}
-		}
-	} else if _, _, isGH := plugins.ParseSourceRef(target); isGH {
-		mf, mErr := plugins.FetchReleaseManifest(ctx, target, pluginReleaseFetcher)
-		if mErr != nil {
-			return mapPluginErr(mErr)
-		}
-		inst = plugins.InstalledPlugin{Manifest: mf}
-	} else {
-		var lErr error
-		inst, lErr = plugins.LoadOne(m.fleet.Root, target)
-		if lErr != nil {
-			return mapPluginErr(lErr)
+			return mapPluginErr(err)
 		}
 	}
 
-	sum, err := plugins.OnboardSecrets(ctx, m.fleet.Root, inst, plugins.OnboardOpts{
-		Vault:       req.Vault,
-		Item:        req.Item,
-		Profile:     req.Profile,
-		SetupAWS:    req.SetupAWS,
-		ForceRotate: req.ForceRotate,
-		Interactive: false,
-		Overrides:   req.Overrides,
-		Runner:      pluginOnboardRunner,
+	checkOpts := plugins.PrereqCheckOpts{
+		Passive: true,
+		Runner:  pluginOnboardRunner,
+	}
+	prereqs, pErr := plugins.SetupPrerequisites(ctx, inst, plugins.PrereqSetupOpts{
+		PrereqCheckOpts: checkOpts,
+		Interactive:     false,
+		InstallIDs:      req.InstallPrereqs,
 	})
-	if err != nil {
-		if missingErr, ok := errors.AsType[*plugins.MissingRequiredFieldsError](err); ok {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-				"error":          missingErr.Error(),
-				"missing_fields": missingErr.Fields,
-			})
-			return nil
-		}
-		return mapPluginErr(err)
+	if pErr != nil {
+		return mapPluginErr(pErr)
 	}
 
 	if inst.Dir != "" && (strings.TrimSpace(req.Vault) != "" || strings.TrimSpace(req.Item) != "") {
@@ -472,8 +483,36 @@ func (m *pluginManager) handleSetup(w http.ResponseWriter, r *http.Request, _ *r
 		}
 		m.notifyAssistantPluginsChanged(r.Context())
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"summary": sum})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary":       sum,
+		"prerequisites": prereqs,
+	})
 	return nil
+}
+
+func (m *pluginManager) resolveSetupPlugin(ctx context.Context, target string) (plugins.InstalledPlugin, error) {
+	if bName, _, isBuiltin := plugins.ParseBuiltinRef(target); isBuiltin {
+		if existing, lErr := plugins.LoadOne(m.fleet.Root, bName); lErr == nil {
+			return existing, nil
+		}
+		mf, bErr := plugins.BuiltinManifest(bName, "latest", "")
+		if bErr != nil {
+			return plugins.InstalledPlugin{}, mapPluginErr(bErr)
+		}
+		return plugins.InstalledPlugin{Manifest: mf}, nil
+	}
+	if _, _, isGH := plugins.ParseSourceRef(target); isGH {
+		mf, mErr := plugins.FetchReleaseManifest(ctx, target, pluginReleaseFetcher)
+		if mErr != nil {
+			return plugins.InstalledPlugin{}, mapPluginErr(mErr)
+		}
+		return plugins.InstalledPlugin{Manifest: mf}, nil
+	}
+	inst, lErr := plugins.LoadOne(m.fleet.Root, target)
+	if lErr != nil {
+		return plugins.InstalledPlugin{}, mapPluginErr(lErr)
+	}
+	return inst, nil
 }
 
 func (m *pluginManager) handleUpdate(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
