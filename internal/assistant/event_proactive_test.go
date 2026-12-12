@@ -14,17 +14,52 @@ import (
 	"github.com/bdatdo0601/fleet/internal/events"
 )
 
+func extractTriageMockPayload(r *http.Request) ([]map[string]any, map[string]any) {
+	var req struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	var payload map[string]any
+	for _, m := range req.Messages {
+		if m.Role == "user" {
+			_ = json.Unmarshal([]byte(m.Content), &payload)
+		}
+	}
+	rawCards, _ := payload["cards"].([]any)
+	cards := make([]map[string]any, 0, len(rawCards))
+	for _, rc := range rawCards {
+		if m, ok := rc.(map[string]any); ok {
+			cards = append(cards, m)
+		}
+	}
+	return cards, payload
+}
+
 func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	t.Parallel()
 	var decisionCalls int
-	nextDecision := "suggest"
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			decisionCalls++
+			cards, _ := extractTriageMockPayload(r)
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":          strVal(c["id"]),
+					"action":      "investigate",
+					"channel":     "general",
+					"group_key":   strVal(c["subject"]),
+					"title":       strVal(c["title"]),
+					"summary":     strVal(c["summary"]),
+					"triage_note": "Investigate CI/PR alert",
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"action": map[string]any{"value": nextDecision, "prob": 0.9},
-				},
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
 			return
 		}
@@ -40,20 +75,16 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Proactive = EventProactiveConfig{
-		BatchDebounceSeconds: 60,
-		BatchMaxWaitMinutes:  10,
-		SalienceThreshold:    5.0,
-		MaxWakesPerHour:      1,
-		MaxGeneralPingsHour:  1,
-	}
+	cfg.Events.Triage.IntervalMinutes = 15
+	cfg.Events.Triage.MaxEscalationsPerHour = 1
+	cfg.Events.Triage.MinSalienceEarlyTrigger = 15.0
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
-	t0 := time.Now()
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-	// Two medium-salience GitHub events arrive (3.0 + 3.5 = 6.5 >= 5.0).
+	// Two medium-salience GitHub events arrive (3.0 + 3.5 = 6.5 < 8.0 early threshold) -> staged in Digest without LLM calls.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 10, Type: "github.pr.review_requested", Severity: "warn", Source: "github",
 		Subject: "github:org/repo#42", Title: "Review requested on PR #42", Summary: "Add event inbox",
@@ -63,35 +94,38 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 		Subject: "github:org/repo#42", Title: "CI failed on PR #42", Summary: "TestRouter failed",
 	})
 
-	// Before debounce window expires, flush does not fire yet.
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0, false); flushed {
-		t.Fatal("expected batch flush to wait for debounce window")
+	// Seed lastSweepAt so interval has not elapsed yet -> non-forced maybeRunTriageSweep waits.
+	eng.routerMu.Lock()
+	eng.triageLastSweepAt = t0
+	eng.routerMu.Unlock()
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(2*time.Minute))
+	if decisionCalls != 0 {
+		t.Fatalf("expected triage sweep to wait for interval, got calls=%d", decisionCalls)
 	}
 
-	// After debounce window, flush fires one System-1 batch triage and enqueues one #general turn.
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(90*time.Second), false); !flushed {
-		t.Fatal("expected batch flush after debounce window")
-	}
+	// After interval window, sweep fires one batched Triage LLM call and enqueues #general investigation turn(s).
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(16*time.Minute))
 	if decisionCalls != 1 {
-		t.Fatalf("expected 1 System-1 batch decision call, got %d", decisionCalls)
+		t.Fatalf("expected 1 Triage LLM call after interval window, got %d", decisionCalls)
 	}
 	inbox, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox) != 1 || inbox[0].ChannelID != "general" || inbox[0].Source != "event_batch" {
-		t.Fatalf("expected 1 event_batch inbox item in #general, got %+v", inbox)
+	if len(inbox) == 0 || inbox[0].ChannelID != "general" || inbox[0].Source != "event_batch" {
+		t.Fatalf("expected event_batch inbox item in #general, got %+v", inbox)
 	}
+	queuedAfterFirst := len(inbox)
 
-	// Another burst within the same hour (above threshold, reaching max_wait) hits MaxWakesPerHour=1 and is deferred without calling System-1.
-	eng.enqueueProactiveBatch(events.Event{
-		ID: 12, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#99", Title: "CI failed #99",
-	}, t0.Add(2*time.Minute))
-	eng.enqueueProactiveBatch(events.Event{
-		ID: 13, Type: "slack.mention", Severity: "warn", Subject: "github:org/repo#99", Title: "Mentioned on #99",
-	}, t0.Add(2*time.Minute))
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); !flushed {
-		t.Fatal("expected budget check flush to drain pending batch")
+	// Another CI failure in the same hour hits MaxEscalationsPerHour=1 and is deferred (stays unread).
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 12, Type: "github.ci.failed", Severity: "error", Source: "github",
+		Subject: "github:org/repo#99", Title: "CI failed #99",
+	})
+	st2 := eng.RunTriageSweep(t.Context(), t0.Add(35*time.Minute), TriageSweepOptions{})
+	if st2.DeferredCount == 0 {
+		t.Fatalf("expected hourly escalation cap to defer #99, got %+v", st2)
 	}
-	if decisionCalls != 1 {
-		t.Fatalf("expected hourly wake budget to skip extra System-1 call, got calls=%d", decisionCalls)
+	inboxAfter, _ := eng.store.ListInbox("queued", 10)
+	if len(inboxAfter) != queuedAfterFirst {
+		t.Fatalf("expected hourly cap to prevent extra inbox enqueue, got %d vs %d", len(inboxAfter), queuedAfterFirst)
 	}
 }
 
@@ -141,14 +175,11 @@ func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
 		t.Fatalf("unexpected mute result: %+v", res)
 	}
 
-	eng.enqueueProactiveBatch(events.Event{
+	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 50, Type: "github.push", Severity: "info", Subject: "github:org/repo@main",
-	}, time.Now())
-	eng.routerMu.Lock()
-	pendingLen := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if pendingLen != 0 {
-		t.Fatalf("expected snoozed github.push excluded from pending batch, got len=%d", pendingLen)
+	})
+	if pendingLen := eng.store.CountUnreadDigestItems(); pendingLen != 0 {
+		t.Fatalf("expected snoozed github.push excluded from unread digest, got len=%d", pendingLen)
 	}
 
 	unmuteRes, err := eng.execEventsMuteTool(map[string]any{"action": "unmute", "pattern": "github.push"})
@@ -214,14 +245,25 @@ func TestEventAwareHeartbeatDigestAndActionPrompt(t *testing.T) {
 func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	t.Parallel()
 	var decisionCalls int
-	nextAction := "escalate"
+	nextAction := "hold"
+	nextChannel := "general"
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			decisionCalls++
+			cards, _ := extractTriageMockPayload(r)
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":      strVal(c["id"]),
+					"action":  nextAction,
+					"channel": nextChannel,
+					"title":   strVal(c["title"]),
+					"summary": strVal(c["summary"]),
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"action": map[string]any{"value": nextAction, "prob": 0.95},
-				},
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
 			return
 		}
@@ -238,8 +280,6 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
 	cfg.Events.Proactive.DigestTimes = []string{"08:30", "17:30"}
-	cfg.Events.Proactive.BatchMaxWaitMinutes = 10
-	cfg.Events.Proactive.SalienceThreshold = 5.0
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -283,11 +323,9 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 		}
 		eng.HandleBusEvent(t.Context(), ev)
 	}
-	eng.routerMu.Lock()
-	if len(eng.pendingBatch) != 0 {
-		t.Fatalf("expected closed agent.transition events excluded from pendingBatch, got %d", len(eng.pendingBatch))
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected closed agent.transition events excluded from unread digest, got %d", unread)
 	}
-	eng.routerMu.Unlock()
 	if evMsgs, _ := eng.store.ListMessages("events", 20); len(evMsgs) < 3 {
 		t.Fatalf("expected closed agent.transition events logged to #events, got %d", len(evMsgs))
 	}
@@ -328,40 +366,48 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 		t.Fatal("expected shouldSendDiscordPingForTurnCore true for agent_handoff")
 	}
 
-	// 2. slack.self and github.push have 0.0 weight -> never enter pending batch.
+	// 2. slack.self and github.push have 0.0 weight -> never enter unread digest.
 	eng.HandleBusEvent(t.Context(), events.Event{ID: 1, Type: "slack.self", Severity: "info", Subject: "slack:C1"})
 	eng.HandleBusEvent(t.Context(), events.Event{ID: 2, Type: "github.push", Severity: "info", Subject: "github:org/repo@main"})
-	eng.routerMu.Lock()
-	if len(eng.pendingBatch) != 0 {
-		t.Fatalf("expected 0 weight events skipped from pendingBatch, got %d", len(eng.pendingBatch))
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected 0 weight events skipped from unread digest, got %d", unread)
 	}
-	eng.routerMu.Unlock()
 
-	// 3. Low-salience batch flushes through Jev at maxWait into Event Digest without waking chat.
-	nextAction = "fyi"
+	// 3. Low-salience PR event enters Digest, and hold decision keeps it unread without waking chat.
+	nextAction = "hold"
 	t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	eng.enqueueProactiveBatch(events.Event{ID: 3, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#3", Title: "PR opened"}, t0)
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); !flushed {
-		t.Fatal("expected maxWait sub-threshold batch to flush through Jev into Event Digest")
+	if err := eng.recordUnreadDigest(t.Context(), "general", "github:org/repo#3", "PR opened", "", "digest", []events.Event{
+		{ID: 3, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#3", Title: "PR opened"},
+	}, "info"); err != nil {
+		t.Fatal(err)
+	}
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(15*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
+		t.Fatal("expected forced triage sweep to review unread digest item")
 	}
 	if decisionCalls != 1 {
-		t.Fatalf("expected 1 System-1 call for maxWait batch, got %d", decisionCalls)
+		t.Fatalf("expected 1 Triage call, got %d", decisionCalls)
 	}
-	nextAction = "escalate"
 	expiredDigest, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
 	if len(expiredDigest) != 1 || expiredDigest[0].Subject != "github:org/repo#3" {
-		t.Fatalf("expected 1 unread digest item for maxWait batch, got %+v", expiredDigest)
+		t.Fatalf("expected 1 unread digest item after hold, got %+v", expiredDigest)
 	}
 	inboxAt3, _ := eng.store.ListInbox("queued", 10)
 	if len(inboxAt3) != 0 {
-		t.Fatalf("expected 0 chat inbox wakes for fyi batch, got %d", len(inboxAt3))
+		t.Fatalf("expected 0 chat inbox wakes for hold batch, got %d", len(inboxAt3))
 	}
 
-	// 4. escalate decision wakes #work once and does NOT double-escalate to #general.
-	eng.executeBatchTriage(t.Context(), cfg.Events, []events.Event{{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"}}, 6.0, batchTriageResult{Decision: "escalate", TargetChannel: "work"}, t0)
+	// 4. investigate decision wakes #work once and does NOT double-escalate to #general.
+	nextAction = "investigate"
+	nextChannel = "work"
+	if err := eng.recordUnreadDigest(t.Context(), "work", "github:org/repo#4", "CI failed", "", "digest", []events.Event{
+		{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"},
+	}, "error"); err != nil {
+		t.Fatal(err)
+	}
+	eng.RunTriageSweep(t.Context(), t0.Add(35*time.Minute), TriageSweepOptions{Force: true})
 	genMsgs, _ := eng.store.ListMessages("general", 10)
 	if len(genMsgs) != 0 {
-		t.Fatalf("expected no duplicate EscalateToGeneral message on batch escalate, got %+v", genMsgs)
+		t.Fatalf("expected no duplicate #general message on #work investigate, got %+v", genMsgs)
 	}
 
 	// 5. Fixed digest_times slot triggers once per slot.
@@ -389,12 +435,21 @@ func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
 	t.Parallel()
 	var decisionCalls int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			decisionCalls++
+			cards, _ := extractTriageMockPayload(r)
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":      strVal(c["id"]),
+					"action":  "investigate",
+					"channel": "general",
+					"title":   strVal(c["title"]),
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"action": map[string]any{"value": "suggest", "prob": 0.9},
-				},
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
 			return
 		}
@@ -409,8 +464,7 @@ func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Proactive.BatchDebounceSeconds = 30
-	cfg.Events.Proactive.SalienceThreshold = 5.0
+	cfg.Events.Triage.MinSalienceEarlyTrigger = 5.0
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -427,11 +481,9 @@ func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
 		stored, _, _ := deps.PublishEvent(ev)
 		eng.HandleBusEvent(t.Context(), stored)
 	}
-	eng.routerMu.Lock()
-	if len(eng.pendingBatch) != 0 {
-		t.Fatalf("expected noisy GitHub events skipped from pendingBatch, got %d", len(eng.pendingBatch))
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected noisy GitHub events skipped from unread digest, got %d", unread)
 	}
-	eng.routerMu.Unlock()
 	if prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok {
 		t.Fatalf("expected noisy GitHub events excluded from briefing digest, got %q", prompt)
 	}
@@ -451,28 +503,31 @@ func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
 		t.Fatalf("expected repo-bearing advisory in digest, got ok=%v prompt=%q", ok, prompt)
 	}
 
-	// Solo slack.dm clears salience_threshold=5.0 on its own and triggers triage after debounce.
+	// Solo slack.dm clears min_salience_early_trigger=5.0 and triggers an early triage sweep.
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	eng.enqueueProactiveBatch(events.Event{
+	eng.routerMu.Lock()
+	eng.triageLastSweepAt = t0
+	eng.routerMu.Unlock()
+	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 91, Type: "slack.dm", Severity: "warn", Subject: "slack:D1:1", Title: "Slack DM from teammate",
 		Payload: makeConvPayload("slack", "work", "D1", "im", "", "1", "1", "dm", map[string]any{"is_dm": true}),
-	}, t0)
-	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(45*time.Second), false) {
-		t.Fatal("expected solo slack.dm to flush after debounce")
+	})
+	if eng.RunTriageSweep(t.Context(), t0.Add(45*time.Second), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount == 0 {
+		t.Fatal("expected solo slack.dm to trigger early triage sweep")
 	}
 	if decisionCalls != 1 {
-		t.Fatalf("expected 1 System-1 call for solo slack.dm, got %d", decisionCalls)
+		t.Fatalf("expected 1 Triage call for solo slack.dm, got %d", decisionCalls)
 	}
 
-	// Solo github.ci.failed clears salience_threshold=5.0 on its own as well.
-	eng.enqueueProactiveBatch(events.Event{
+	// Solo github.ci.failed clears min_salience_early_trigger=5.0 on its own as well.
+	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 92, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo@main", Title: "CI failed on main",
-	}, t0.Add(2*time.Minute))
-	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(3*time.Minute), false) {
-		t.Fatal("expected solo github.ci.failed to flush after debounce")
+	})
+	if eng.RunTriageSweep(t.Context(), t0.Add(2*time.Minute), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount == 0 {
+		t.Fatal("expected solo github.ci.failed to trigger early triage sweep")
 	}
 	if decisionCalls != 2 {
-		t.Fatalf("expected 2nd System-1 call for solo github.ci.failed, got %d", decisionCalls)
+		t.Fatalf("expected 2nd Triage call for solo github.ci.failed, got %d", decisionCalls)
 	}
 }
 
@@ -698,59 +753,45 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
 	var decCalls int
-	var lastReqState map[string]any
-	nextAction := "attach_context"
+	var lastPayload map[string]any
+	nextAction := "direct_notify"
 	nextTopicID := ""
-	nextTopicProb := 0.90
-	nextNoneProb := 0.05
 
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
-			http.NotFound(w, r)
-			return
-		}
-		var req struct {
-			State     map[string]any `json:"state"`
-			Questions map[string]any `json:"questions"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if _, ok := req.Questions["idle_status"]; ok {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"answers": map[string]any{
 					"idle_status": map[string]any{"choice": "terminal_complete", "probabilities": map[string]float64{"terminal_complete": 0.95}},
 				},
 			})
-			return
-		}
-		mu.Lock()
-		decCalls++
-		lastReqState = req.State
-		act := nextAction
-		tid := nextTopicID
-		tp := nextTopicProb
-		np := nextNoneProb
-		mu.Unlock()
-
-		answers := map[string]any{
-			"action": map[string]any{"choice": act, "probabilities": map[string]float64{act: 0.92}},
-		}
-		if tid != "" {
-			answers["matched_topic"] = map[string]any{
-				"choice": tid,
-				"probabilities": map[string]float64{
-					tid:    tp,
-					"none": np,
-				},
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			cards, payload := extractTriageMockPayload(r)
+			mu.Lock()
+			decCalls++
+			lastPayload = payload
+			act := nextAction
+			tid := nextTopicID
+			mu.Unlock()
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":               strVal(c["id"]),
+					"action":           act,
+					"channel":          "general",
+					"matched_topic_id": tid,
+					"title":            strVal(c["title"]),
+					"summary":          strVal(c["summary"]),
+					"triage_note":      "Agent completion update",
+				})
 			}
-		} else {
-			answers["matched_topic"] = map[string]any{
-				"choice": "none",
-				"probabilities": map[string]float64{
-					"none": 0.95,
-				},
-			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
+			})
+		default:
+			http.NotFound(w, r)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers})
 	}))
 	defer llmSrv.Close()
 
@@ -794,10 +835,10 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Completed agent.transition enters debounced idle gate, flushes at 35s, routes to Lane-2, matches #general topic,
-	// binds session, attaches silent context note without waking System-2, and passes triage_notes.
+	// 1. Completed agent.transition enters debounced idle gate, flushes at 35s into Digest, Triage direct_notify posts
+	// directly to matched open topic authTop without waking System-2, and passes triage_notes.
 	mu.Lock()
-	nextAction = "attach_context"
+	nextAction = "direct_notify"
 	nextTopicID = authTop.ID
 	mu.Unlock()
 
@@ -827,39 +868,35 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		t.Fatalf("expected idle gate to wait for 30s settle, got %d", idleFlushed)
 	}
 	eng.FlushPendingIdleChecks(t.Context(), t0.Add(35*time.Second))
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(70*time.Second), false); !flushed {
-		t.Fatal("expected agent completion batch to flush after settle")
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(70*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
+		t.Fatal("expected agent completion digest to flush on triage sweep")
 	}
 	mu.Lock()
 	calls1 := decCalls
-	reqState1 := lastReqState
+	payload1 := lastPayload
 	mu.Unlock()
 	if calls1 != 1 {
-		t.Fatalf("expected 1 Jev batch_triage call, got %d", calls1)
+		t.Fatalf("expected 1 Triage sweep call, got %d", calls1)
 	}
-	if reqState1["triage_notes"] != "Treat auth-api PR updates as urgent." {
-		t.Fatalf("expected triage_notes passed to Jev state, got %+v", reqState1["triage_notes"])
+	if payload1["triage_notes"] != "Treat auth-api PR updates as urgent." {
+		t.Fatalf("expected triage_notes passed to Triage payload, got %+v", payload1["triage_notes"])
 	}
-	openTopicsRaw, _ := reqState1["open_topics"].([]any)
+	openTopicsRaw, _ := payload1["open_topics"].([]any)
 	if len(openTopicsRaw) < 2 {
-		t.Fatalf("expected open_topics from #general and #work, got %+v", reqState1["open_topics"])
-	}
-	reloadedAuth, _ := eng.store.GetTopic(authTop.ID)
-	if !strings.Contains(strings.Join(reloadedAuth.ActiveSessions, ","), "laptop:codex:auth-1") {
-		t.Fatalf("expected session bound to matched topic, got %+v", reloadedAuth.ActiveSessions)
+		t.Fatalf("expected open_topics from #general and #work, got %+v", payload1["open_topics"])
 	}
 	authMsgs, _ := eng.store.ListMessagesByTopic(genCh.ID, authTop.ID, 10)
 	if len(authMsgs) != 1 || !strings.Contains(authMsgs[0].Content, "Implemented refresh token rotation") {
-		t.Fatalf("expected silent context note appended to #general topic, got %+v", authMsgs)
+		t.Fatalf("expected direct_notify note appended to #general topic, got %+v", authMsgs)
 	}
 	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
-		t.Fatalf("expected attach_context not to wake System-2, got %+v", inbox)
+		t.Fatalf("expected direct_notify not to wake System-2, got %+v", inbox)
 	}
 
-	// 2. Subsequent update from bound session skips open_topics search and can suggest -> wakes #general topic directly.
+	// 2. Subsequent update from session can investigate -> wakes #general authTop directly.
 	mu.Lock()
-	nextAction = "suggest"
-	nextTopicID = ""
+	nextAction = "investigate"
+	nextTopicID = authTop.ID
 	mu.Unlock()
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:       702,
@@ -877,23 +914,17 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		},
 	})
 	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), time.Now().Add(90*time.Second), false); !flushed {
-		t.Fatal("expected second bound session completion to flush")
-	}
-	mu.Lock()
-	reqState2 := lastReqState
-	mu.Unlock()
-	if reqState2["bound_topic"] == nil {
-		t.Fatalf("expected bound_topic in state for already-bound session, got %+v", reqState2)
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(90*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
+		t.Fatal("expected second completion to flush on triage sweep")
 	}
 	inbox, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox) != 1 || inbox[0].ChannelID != "general" || inbox[0].TopicID != authTop.ID || inbox[0].Source != "event_batch" {
-		t.Fatalf("expected suggest decision to wake #general authTop, got %+v", inbox)
+		t.Fatalf("expected investigate decision to wake #general authTop, got %+v", inbox)
 	}
 
-	// 3. resolve decision marks #work topic done without waking System-2.
+	// 3. handled decision closes digest card silently without waking System-2.
 	mu.Lock()
-	nextAction = "resolve"
+	nextAction = "handled"
 	nextTopicID = opsTop.ID
 	mu.Unlock()
 	eng.HandleBusEvent(t.Context(), events.Event{
@@ -912,15 +943,14 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		},
 	})
 	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), time.Now().Add(150*time.Second), false); !flushed {
-		t.Fatal("expected resolve batch to flush")
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(150*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
+		t.Fatal("expected handled batch to flush")
 	}
-	reloadedOps, _ := eng.store.GetTopic(opsTop.ID)
-	if reloadedOps.Status != TopicStatusDone || reloadedOps.NeedsUser {
-		t.Fatalf("expected resolve decision to close #work topic, got %+v", reloadedOps)
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected handled decision to leave 0 unread digest items, got %d", unread)
 	}
 
-	// 4. Rapid working -> idle -> working cancels buffered idle transition before flush (0 extra Jev calls).
+	// 4. Rapid working -> idle -> working cancels buffered idle transition before flush (0 extra Triage calls).
 	mu.Lock()
 	callsBeforeCancel := decCalls
 	mu.Unlock()
@@ -935,14 +965,14 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 	if idleFlushed := eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second)); idleFlushed != 0 {
 		t.Fatalf("expected working transition to cancel buffered idle check, got %d", idleFlushed)
 	}
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(200*time.Second), false); flushed {
-		t.Fatal("expected no batch flush after cancellation")
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(200*time.Second), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount > 0; flushed {
+		t.Fatal("expected no triage sweep after cancellation")
 	}
 	mu.Lock()
 	callsAfterCancel := decCalls
 	mu.Unlock()
 	if callsAfterCancel != callsBeforeCancel {
-		t.Fatalf("expected 0 Jev calls after rapid working resume, got %d -> %d", callsBeforeCancel, callsAfterCancel)
+		t.Fatalf("expected 0 Triage calls after rapid working resume, got %d -> %d", callsBeforeCancel, callsAfterCancel)
 	}
 
 	// 5. agent.watch idle coalesces with agent.transition idle in pendingIdle AND suppresses follow-on agent.transition idle.
@@ -960,16 +990,14 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		Payload: map[string]any{"session_id": "laptop:claude:watch-1", "old_state": "working", "new_state": "idle", "last_assistant": "Done."},
 	})
 	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(85*time.Second))
-	eng.routerMu.Lock()
-	pendingAfterSuppress := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if pendingAfterSuppress != 0 {
-		t.Fatalf("expected immediate agent.transition idle after watch/handoff to be suppressed, got %d", pendingAfterSuppress)
+	unreadWatch, _ := eng.store.ListDigestItems(DigestStatusUnread, "agent", "", 10)
+	if slices.ContainsFunc(unreadWatch, func(d DigestItem) bool { return d.Subject == "laptop:claude:watch-1" }) {
+		t.Fatalf("expected immediate agent.transition idle after watch/handoff to be suppressed, got %+v", unreadWatch)
 	}
 
-	// 6. Unmatched info agent.transition with matched_topic=none lands in Event Digest (no inbox spam).
+	// 6. Unmatched info agent.transition held in Event Digest (no inbox spam).
 	mu.Lock()
-	nextAction = "suggest"
+	nextAction = "hold"
 	nextTopicID = ""
 	mu.Unlock()
 	eng.HandleBusEvent(t.Context(), events.Event{
@@ -977,11 +1005,11 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		Payload: map[string]any{"session_id": "laptop:codex:unrelated", "old_state": "working", "new_state": "idle", "last_assistant": "Edited local scratch file."},
 	})
 	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), time.Now().Add(250*time.Second), false); !flushed {
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(250*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
 		t.Fatal("expected flush to run")
 	}
 	inboxAfterUnmatched, _ := eng.store.ListInbox("queued", 10)
-	if len(inboxAfterUnmatched) != 2 { // 1 from suggest (#general) + 1 from agent.watch (#work)
+	if len(inboxAfterUnmatched) != 2 { // 1 from investigate (#general) + 1 from agent.watch (#work)
 		t.Fatalf("expected unmatched info agent completion not to create new inbox item, got %d (%+v)", len(inboxAfterUnmatched), inboxAfterUnmatched)
 	}
 	unmatchedDigest, _ := eng.store.ListDigestItems(DigestStatusUnread, "agent", "", 10)
@@ -997,35 +1025,36 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 	var targetTopicID string
 
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
-			http.NotFound(w, r)
-			return
-		}
-		var req struct {
-			Questions map[string]any `json:"questions"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if _, ok := req.Questions["idle_status"]; ok {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"answers": map[string]any{
 					"idle_status": map[string]any{"choice": "terminal_complete", "probabilities": map[string]float64{"terminal_complete": 0.95}},
 				},
 			})
-			return
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			cards, _ := extractTriageMockPayload(r)
+			mu.Lock()
+			decCalls++
+			tid := targetTopicID
+			mu.Unlock()
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":               strVal(c["id"]),
+					"action":           "investigate",
+					"channel":          "work",
+					"matched_topic_id": tid,
+					"title":            strVal(c["title"]),
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
+			})
+		default:
+			http.NotFound(w, r)
 		}
-		mu.Lock()
-		decCalls++
-		tid := targetTopicID
-		mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"answers": map[string]any{
-				"action": map[string]any{"choice": "suggest", "probabilities": map[string]float64{"suggest": 0.93}},
-				"matched_topic": map[string]any{
-					"choice":        tid,
-					"probabilities": map[string]float64{tid: 0.92, "none": 0.03},
-				},
-			},
-		})
 	}))
 	defer llmSrv.Close()
 
@@ -1074,7 +1103,7 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		},
 	})
 	eng.FlushPendingIdleChecks(t.Context(), t0.Add(35*time.Second))
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(75*time.Second), false); !flushed {
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(75*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
 		t.Fatal("expected waiting_process -> idle transition to flush")
 	}
 	mu.Lock()
@@ -1111,11 +1140,8 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 	if idleFlushed := eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second)); idleFlushed != 0 {
 		t.Fatalf("expected transient idle <-> waiting_process flap not to enter pendingIdle, got %d", idleFlushed)
 	}
-	eng.routerMu.Lock()
-	pendingAfterFlap := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if pendingAfterFlap != 0 {
-		t.Fatalf("expected transient idle <-> waiting_process flap not to enter pendingBatch, got %d", pendingAfterFlap)
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected transient idle <-> waiting_process flap not to create unread digest, got %d", unread)
 	}
 
 	// 3. New active turn (via PublishAttentionUpdated working) unlocks next waiting_process -> idle notification.
@@ -1132,7 +1158,7 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		},
 	})
 	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), time.Now().Add(90*time.Second), false); !flushed {
+	if flushed := eng.RunTriageSweep(t.Context(), time.Now().Add(90*time.Second), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount > 0; !flushed {
 		t.Fatal("expected waiting_process -> idle after new working turn to flush")
 	}
 	inbox2, _ := eng.store.ListInbox("queued", 10)
@@ -1170,7 +1196,7 @@ func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		},
 	})
 	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), time.Now().Add(150*time.Second), false); !flushed {
+	if flushed := eng.RunTriageSweep(t.Context(), time.Now().Add(150*time.Second), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount > 0; !flushed {
 		t.Fatal("expected settled waiting_process -> idle to flush once")
 	}
 	inbox3, _ := eng.store.ListInbox("queued", 10)
@@ -1398,37 +1424,44 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 	var mu sync.Mutex
 	var triages [][]string
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
-			http.NotFound(w, r)
-			return
-		}
-		var req struct {
-			State     map[string]any `json:"state"`
-			Questions map[string]any `json:"questions"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if _, ok := req.Questions["idle_status"]; ok {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"answers": map[string]any{
 					"idle_status": map[string]any{"choice": "terminal_complete", "probabilities": map[string]float64{"terminal_complete": 0.95}},
 				},
 			})
-			return
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			cards, _ := extractTriageMockPayload(r)
+			var subjs []string
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				subj := strVal(c["subject"])
+				subjs = append(subjs, subj)
+				act := "investigate"
+				ch := strVal(c["suggested_channel"])
+				if strings.Contains(strings.ToLower(subj), "c07tcn6eb6e") {
+					act = "hold"
+				}
+				decs = append(decs, map[string]any{
+					"id":        strVal(c["id"]),
+					"action":    act,
+					"channel":   ch,
+					"group_key": subj,
+					"title":     strVal(c["title"]),
+					"summary":   strVal(c["summary"]),
+				})
+			}
+			mu.Lock()
+			triages = append(triages, subjs)
+			mu.Unlock()
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
+			})
+		default:
+			http.NotFound(w, r)
 		}
-		evs, _ := req.State["events"].([]any)
-		var subjs []string
-		for _, raw := range evs {
-			m, _ := raw.(map[string]any)
-			subjs = append(subjs, strVal(m["subject"]))
-		}
-		mu.Lock()
-		triages = append(triages, subjs)
-		mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"answers": map[string]any{
-				"action": map[string]any{"value": "suggest", "prob": 0.9},
-			},
-		})
 	}))
 	defer llmSrv.Close()
 
@@ -1442,11 +1475,7 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Proactive.BatchDebounceSeconds = 30
-	cfg.Events.Proactive.AgentDebounceSeconds = 30
-	cfg.Events.Proactive.BatchMaxWaitMinutes = 10
-	cfg.Events.Proactive.SalienceThreshold = 5.0
-	cfg.Events.Proactive.MaxWakesPerHour = 10
+	cfg.Events.Triage.MaxEscalationsPerHour = 10
 	cfg.Events.ChannelRoutes = []EventChannelRoute{
 		{EventPrefix: "slack.", ChannelID: "work"},
 		{Repo: "iron-fillet", ChannelID: "work"},
@@ -1457,39 +1486,36 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 	}
 
 	t0 := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
-	// Mixed burst:
-	// 1) Slack mention -> #work (salience 5.0, ready)
-	// 2) Fleet PR CI failure -> #fleet-ops (salience 5.5, ready)
-	// 3) Low-salience Slack message in another thread -> #work (salience 1.0, must stay pending on debounce!)
-	eng.enqueueProactiveBatch(events.Event{
+	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:purplefish:C0AMXGAV47L:179675.100", "Mention in #fillet-packet-review", "", "slack", []events.Event{{
 		ID: 201, Type: "slack.mention", Severity: "warn", Source: "slack:socket:purplefish",
 		Subject: "slack:purplefish:C0AMXGAV47L:179675.100", Title: "Mention in #fillet-packet-review",
 		Payload: makeConvPayload("slack", "purplefish", "C0AMXGAV47L", "channel", "179675.100", "179675.100", "179675.100", "mention", map[string]any{"is_mention": true}),
-	}, t0)
-	eng.enqueueProactiveBatch(events.Event{
+	}}, "warn"); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#88", "CI failed on PR #88", "", "github", []events.Event{{
 		ID: 202, Type: "github.ci.failed", Severity: "error", Source: "github",
 		Subject: "github:bdatdo0601/fleet#88", Title: "CI failed on PR #88",
-	}, t0)
-	eng.enqueueProactiveBatch(events.Event{
+	}}, "error"); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:purplefish:C07TCN6EB6E:179676.200", "Minor note", "", "slack", []events.Event{{
 		ID: 203, Type: "slack.message", Severity: "info", Source: "slack:socket:purplefish",
 		Subject: "slack:purplefish:C07TCN6EB6E:179676.200", Title: "Minor note",
 		Payload: makeConvPayload("slack", "purplefish", "C07TCN6EB6E", "channel", "179676.200", "179676.200", "179676.200", "message", nil),
-	}, t0)
+	}}, "info"); err != nil {
+		t.Fatal(err)
+	}
 
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(45*time.Second), false); !flushed {
-		t.Fatal("expected ready partitions to flush after debounce")
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(45*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
+		t.Fatal("expected forced triage sweep to review all 3 cards")
 	}
 
 	mu.Lock()
 	gotTriages := slices.Clone(triages)
 	mu.Unlock()
-	if len(gotTriages) != 2 {
-		t.Fatalf("expected 2 separate partition triages, got %d: %+v", len(gotTriages), gotTriages)
-	}
-	for _, subjs := range gotTriages {
-		if len(subjs) != 1 {
-			t.Fatalf("expected each partition triage to contain 1 isolated subject, got %+v", gotTriages)
-		}
+	if len(gotTriages) != 1 || len(gotTriages[0]) != 3 {
+		t.Fatalf("expected 1 batched triage sweep reviewing 3 cards, got %+v", gotTriages)
 	}
 
 	inbox, err := eng.store.ListInbox("queued", 10)
@@ -1510,21 +1536,8 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 		t.Fatalf("expected #general batch payload isolated to GitHub event, got %s", byChannel["general"].PayloadJSON)
 	}
 
-	// Sub-threshold Slack message (ID 203) stayed in pendingBatch during debounce, then flushes through Jev at maxWait.
-	eng.routerMu.Lock()
-	pendingLen := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if pendingLen != 1 {
-		t.Fatalf("expected 1 sub-threshold partition retained in pendingBatch, got %d", pendingLen)
-	}
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(15*time.Minute), false); !flushed {
-		t.Fatal("expected remaining low-salience partition to flush through Jev at maxWait")
-	}
-	eng.routerMu.Lock()
-	pendingAfter := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if pendingAfter != 0 {
-		t.Fatalf("expected pendingBatch drained after maxWait expiration, got %d", pendingAfter)
+	if pendingLen := eng.store.CountUnreadDigestItems(); pendingLen != 1 {
+		t.Fatalf("expected 1 held minor note retained unread, got %d", pendingLen)
 	}
 }
 
@@ -1578,11 +1591,22 @@ func TestIsSpecificTopicSubjectSubstringSafety(t *testing.T) {
 func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 	t.Parallel()
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			cards, _ := extractTriageMockPayload(r)
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":          strVal(c["id"]),
+					"action":      "investigate",
+					"channel":     "general",
+					"title":       strVal(c["title"]),
+					"summary":     strVal(c["summary"]),
+					"triage_note": "Critical error escalated",
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"action": map[string]any{"value": "suggest", "prob": 0.92},
-				},
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
 			return
 		}
@@ -1597,14 +1621,14 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "23:00"
 	cfg.Events.QuietHoursEnd = "07:00"
-	cfg.Events.Proactive.SalienceThreshold = 5.0
-	cfg.Events.Proactive.BatchDebounceSeconds = 60
+	respectQuiet := false
+	cfg.Events.Triage.RespectQuietHours = &respectQuiet
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
 	t0 := time.Date(2026, 12, 9, 0, 15, 0, 0, time.UTC)
-	eng.enqueueProactiveBatch(events.Event{
+	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#99", "CI failed on PR #99", "", "github", []events.Event{{
 		ID:       901,
 		Type:     "github.ci.failed",
 		Severity: "error",
@@ -1613,36 +1637,43 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 		Title:    "CI failed on PR #99",
 		Summary:  "test job failed",
 		Payload:  map[string]any{"repo": "bdatdo0601/fleet"},
-	}, t0)
+	}}, "error"); err != nil {
+		t.Fatal(err)
+	}
 
-	if flushed := eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(3*time.Minute), false); !flushed {
-		t.Fatal("expected quiet-hours batch to preserve priority and flush")
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(3*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
+		t.Fatal("expected quiet-hours triage sweep to escalate high-priority item")
 	}
 	inbox, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox) != 1 {
 		t.Fatalf("expected 1 queued inbox turn preserving priority during quiet hours, got %d (%+v)", len(inbox), inbox)
 	}
 	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected 0 unread digest items when quiet-hours batch escalated to inbox, got %d", unread)
+		t.Fatalf("expected 0 unread digest items when escalated to inbox, got %d", unread)
 	}
 	items, _ := eng.store.ListDigestItems(DigestStatusEscalated, "github", "", 10)
 	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#99" || items[0].EscalatedInboxID <= 0 {
-		t.Fatalf("expected salient quiet-hours batch to record escalated Digest ledger card with inbox ID, got %+v", items)
-	}
-	evMsgs, _ := eng.store.ListMessages("events", 20)
-	if !slices.ContainsFunc(evMsgs, func(m Message) bool { return strings.Contains(m.Content, "-> suggest (#") }) {
-		t.Fatalf("expected [STREAM] suggest trace line in #events, got %+v", evMsgs)
+		t.Fatalf("expected escalated Digest ledger card with inbox ID, got %+v", items)
 	}
 }
 
 func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 	t.Parallel()
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			cards, _ := extractTriageMockPayload(r)
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":      strVal(c["id"]),
+					"action":  "investigate",
+					"channel": "general",
+					"title":   strVal(c["title"]),
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"action": map[string]any{"value": "suggest", "prob": 0.9},
-				},
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
 			return
 		}
@@ -1657,34 +1688,28 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Proactive.SalienceThreshold = 5.0
-	cfg.Events.Proactive.BatchDebounceSeconds = 60
-	cfg.Events.Proactive.MaxWakesPerHour = 1
+	cfg.Events.Triage.MaxEscalationsPerHour = 1
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
 	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-	eng.enqueueProactiveBatch(events.Event{
-		ID:       911,
-		Type:     "github.ci.failed",
-		Severity: "error",
-		Subject:  "github:bdatdo0601/fleet#101",
-		Title:    "CI failed #101",
-	}, t0)
-	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(2*time.Minute), false) {
-		t.Fatal("expected first batch to flush")
+	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#101", "CI failed #101", "", "github", []events.Event{{
+		ID: 911, Type: "github.ci.failed", Severity: "error", Subject: "github:bdatdo0601/fleet#101", Title: "CI failed #101",
+	}}, "error"); err != nil {
+		t.Fatal(err)
+	}
+	if eng.RunTriageSweep(t.Context(), t0.Add(2*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount == 0 {
+		t.Fatal("expected first sweep to escalate #101")
 	}
 
-	eng.enqueueProactiveBatch(events.Event{
-		ID:       912,
-		Type:     "github.ci.failed",
-		Severity: "error",
-		Subject:  "github:bdatdo0601/fleet#102",
-		Title:    "CI failed #102",
-	}, t0.Add(3*time.Minute))
-	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(5*time.Minute), false) {
-		t.Fatal("expected wake-cap deferral flush to succeed")
+	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#102", "CI failed #102", "", "github", []events.Event{{
+		ID: 912, Type: "github.ci.failed", Severity: "error", Subject: "github:bdatdo0601/fleet#102", Title: "CI failed #102",
+	}}, "error"); err != nil {
+		t.Fatal(err)
+	}
+	if eng.RunTriageSweep(t.Context(), t0.Add(5*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount == 0 {
+		t.Fatal("expected wake-cap deferral sweep to review #102")
 	}
 
 	inbox, _ := eng.store.ListInbox("queued", 10)
@@ -1704,26 +1729,31 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 
 func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing.T) {
 	t.Parallel()
-	nextAction := "suggest"
+	nextAction := "investigate"
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			cards, _ := extractTriageMockPayload(r)
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				title := "Triage PR Summary"
+				if nextAction == "investigate" {
+					title = strVal(c["title"])
+				}
+				decs = append(decs, map[string]any{
+					"id":      strVal(c["id"]),
+					"action":  nextAction,
+					"channel": "general",
+					"title":   title,
+					"summary": "Compact triage summary.",
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"action": map[string]any{"value": nextAction, "prob": 0.91},
-				},
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
-		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"choices": []map[string]any{{
-					"message": map[string]any{
-						"content": `{"title":"Haiku PR Summary","summary":"Compact Haiku summary.","bullets":["bullet 1"]}`,
-					},
-				}},
-			})
-		default:
-			http.NotFound(w, r)
+			return
 		}
+		http.NotFound(w, r)
 	}))
 	defer llmSrv.Close()
 
@@ -1734,14 +1764,10 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Proactive.BatchDebounceSeconds = 60
-	cfg.Events.Proactive.BatchMaxWaitMinutes = 5
-	cfg.Events.Proactive.SalienceThreshold = 5.0
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
-	// Part 1: Single sub-threshold PR comment (1.5 < 5.0) flushed at 5m maxWait; Jev flags suggest -> inbox + Haiku Digest card.
 	t0 := time.Now()
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:       921,
@@ -1753,23 +1779,22 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 		Summary:  "Please check race condition",
 		Payload:  map[string]any{"repo": "bdatdo0601/fleet"},
 	})
-	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(6*time.Minute), false) {
-		t.Fatal("expected sub-threshold github.pr.comment to flush at 5m maxWait")
+	if eng.RunTriageSweep(t.Context(), t0.Add(20*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount == 0 {
+		t.Fatal("expected triage sweep to process sub-threshold github.pr.comment")
 	}
 	inbox1, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox1) != 1 {
-		t.Fatalf("expected 1 queued inbox turn when Jev flagged suggest, got %d", len(inbox1))
+		t.Fatalf("expected 1 queued inbox turn when Triage flagged investigate, got %d", len(inbox1))
 	}
 	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
 		t.Fatalf("expected 0 unread digest items when #104 escalated to inbox, got %d", unread)
 	}
 	items1, _ := eng.store.ListDigestItems(DigestStatusEscalated, "github", "", 10)
 	if len(items1) != 1 || items1[0].Subject != "github:bdatdo0601/fleet#104" || items1[0].EscalatedInboxID <= 0 {
-		t.Fatalf("expected 1 zero-token escalated ledger item for #104, got %+v", items1)
+		t.Fatalf("expected 1 escalated ledger item for #104, got %+v", items1)
 	}
 
-	// Part 2: github.pr.merged (weight 1.0) flushed with Jev=fyi -> Digest card only, no new inbox turn.
-	nextAction = "fyi"
+	nextAction = "hold"
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:       922,
 		Type:     "github.pr.merged",
@@ -1780,25 +1805,60 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 		Summary:  "Merged feat/digest",
 		Payload:  map[string]any{"repo": "bdatdo0601/fleet"},
 	})
-	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(12*time.Minute), false) {
-		t.Fatal("expected github.pr.merged (weight 1.0) to flush at 5m maxWait")
+	if eng.RunTriageSweep(t.Context(), t0.Add(40*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount == 0 {
+		t.Fatal("expected github.pr.merged sweep to run")
 	}
 	inbox2, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox2) != 1 {
-		t.Fatalf("expected no new inbox turn for github.pr.merged with fyi, got %d", len(inbox2))
+		t.Fatalf("expected no new inbox turn for github.pr.merged with hold, got %d", len(inbox2))
 	}
 	items2, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
 	has105 := slices.ContainsFunc(items2, func(d DigestItem) bool {
-		return d.Subject == "github:bdatdo0601/fleet#105" && d.Title == "Haiku PR Summary"
+		return d.Subject == "github:bdatdo0601/fleet#105" && d.Title == "Triage PR Summary"
 	})
 	if !has105 {
-		t.Fatalf("expected Haiku-summarized Digest item for #105 merged PR, got %+v", items2)
+		t.Fatalf("expected Triage-summarized Digest item for #105 merged PR, got %+v", items2)
 	}
 }
 
 func TestBatchFYIDoesNotReopenDoneTopicAndAttachRespectsDone(t *testing.T) {
 	t.Parallel()
+	nextAction := "direct_notify"
+	var doneID string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			cards, _ := extractTriageMockPayload(r)
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":               strVal(c["id"]),
+					"action":           nextAction,
+					"channel":          "general",
+					"matched_topic_id": doneID,
+					"title":            strVal(c["title"]),
+					"summary":          strVal(c["summary"]),
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer llmSrv.Close()
+
 	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
 	doneTop, err := eng.store.CreateTopic(Topic{
 		ChannelID:    "general",
 		ContextEpoch: 1,
@@ -1808,6 +1868,7 @@ func TestBatchFYIDoesNotReopenDoneTopicAndAttachRespectsDone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	doneID = doneTop.ID
 	if _, err := eng.store.AppendMessage(Message{
 		ChannelID:    "general",
 		ContextEpoch: 1,
@@ -1818,51 +1879,40 @@ func TestBatchFYIDoesNotReopenDoneTopicAndAttachRespectsDone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ev := events.Event{
-		ID:      1201,
-		Type:    "github.pr.merged",
-		Subject: "github:bdatdo0601/fleet#109",
-		Title:   "PR #109 merged",
-		Summary: "PR #109 closed",
+	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#109", "PR #109 merged", "", "github", []events.Event{{
+		ID: 1201, Type: "github.pr.merged", Subject: "github:bdatdo0601/fleet#109", Title: "PR #109 merged", Summary: "PR #109 closed",
+	}}, "info"); err != nil {
+		t.Fatal(err)
 	}
-	now := time.Now()
-	eng.executeBatchTriage(t.Context(), eng.Config().Events, []events.Event{ev}, 5.0, batchTriageResult{
-		Decision:      "fyi",
-		TargetChannel: "general",
-	}, now)
+	eng.RunTriageSweep(t.Context(), time.Now(), TriageSweepOptions{Force: true})
 
 	reloaded, err := eng.store.GetTopic(doneTop.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if reloaded.Status != TopicStatusDone {
-		t.Fatalf("expected fyi batch not to reopen done topic, got status=%q", reloaded.Status)
+		t.Fatalf("expected direct_notify not to reopen done topic, got status=%q", reloaded.Status)
 	}
 	msgs, _ := eng.store.ListMessagesByTopic("general", doneTop.ID, 10)
 	if len(msgs) != 1 {
-		t.Fatalf("expected fyi batch not to append messages to done topic, got %d", len(msgs))
+		t.Fatalf("expected direct_notify not to append messages to done topic, got %d", len(msgs))
 	}
 
-	ev2 := ev
-	ev2.ID = 1202
-	eng.executeBatchTriage(t.Context(), eng.Config().Events, []events.Event{ev2}, 5.0, batchTriageResult{
-		Decision:              "attach_context",
-		TargetChannel:         "general",
-		MatchedTopicID:        doneTop.ID,
-		MatchedTopicChannelID: "general",
-	}, now.Add(time.Minute))
+	nextAction = "investigate"
+	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#109b", "PR #109 followup", "", "github", []events.Event{{
+		ID: 1202, Type: "github.pr.comment", Subject: "github:bdatdo0601/fleet#109", Title: "PR #109 comment",
+	}}, "warn"); err != nil {
+		t.Fatal(err)
+	}
+	eng.RunTriageSweep(t.Context(), time.Now().Add(time.Minute), TriageSweepOptions{Force: true})
 
 	reloaded, _ = eng.store.GetTopic(doneTop.ID)
 	if reloaded.Status != TopicStatusDone {
-		t.Fatalf("expected attach_context not to reopen done topic, got status=%q", reloaded.Status)
+		t.Fatalf("expected investigate not to reopen done topic, got status=%q", reloaded.Status)
 	}
 	msgs, _ = eng.store.ListMessagesByTopic("general", doneTop.ID, 10)
 	if len(msgs) != 1 {
-		t.Fatalf("expected attach_context not to attach to done topic, got %d", len(msgs))
-	}
-	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
-	if len(items) == 0 {
-		t.Fatal("expected attach_context fallback to record event in Event Digest")
+		t.Fatalf("expected investigate not to append messages to done topic, got %d", len(msgs))
 	}
 }
 
@@ -1892,9 +1942,9 @@ func TestExplicitChannelRouteIsolatesFuzzyTopicCandidatesAndPreservesBindings(t 
 		Title:   "Slack message in C0AMXGAV47L",
 		Payload: makeConvPayload("slack", "purplefish", "C0AMXGAV47L", "channel", "", "1796825614.346509", "1796825614.346509", "message", nil),
 	}}
-	state := map[string]any{}
-	boundTop, candMap, _ := eng.prepareTriageTopicState(eng.Config().Events, slackBatch, state)
-	if boundTop != nil || len(candMap) != 0 {
+	boundTop, hasBound := eng.findBoundTopicForBatch(slackBatch)
+	candMap, _, _ := eng.loadCandidateOpenTopics(10, explicitEventTargetChannel(eng.Config().Events, slackBatch[0]))
+	if hasBound || boundTop != nil || len(candMap) != 0 {
 		t.Fatalf("expected slack.* routed to #work not to see #general fuzzy candidates, got bound=%+v candMap=%+v", boundTop, candMap)
 	}
 
@@ -1905,7 +1955,7 @@ func TestExplicitChannelRouteIsolatesFuzzyTopicCandidatesAndPreservesBindings(t 
 		Subject: "laptop:antigravity:abc",
 		Title:   "Agent abc idle",
 	}}
-	_, candUnrouted, _ := eng.prepareTriageTopicState(eng.Config().Events, unrouted, map[string]any{})
+	candUnrouted, _, _ := eng.loadCandidateOpenTopics(10, explicitEventTargetChannel(eng.Config().Events, unrouted[0]))
 	if _, ok := candUnrouted[genTop.ID]; !ok {
 		t.Fatalf("expected unrouted event to see #general ongoing candidate, got %+v", candUnrouted)
 	}
@@ -1922,8 +1972,8 @@ func TestExplicitChannelRouteIsolatesFuzzyTopicCandidatesAndPreservesBindings(t 
 		t.Fatal(err)
 	}
 	slackBatch[0].Payload["conversation"].(map[string]any)["thread_id"] = "1796825614.346509"
-	bound, _, _ := eng.prepareTriageTopicState(eng.Config().Events, slackBatch, map[string]any{})
-	if bound == nil || bound.ID != genTop.ID {
+	bound, ok := eng.findBoundTopicForBatch(slackBatch)
+	if !ok || bound == nil || bound.ID != genTop.ID {
 		t.Fatalf("expected explicit Slack binding to resolve cross-channel topic %s, got %+v", genTop.ID, bound)
 	}
 }
@@ -2034,18 +2084,34 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 	var mu sync.Mutex
 	var jevCalls int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
+			mu.Lock()
+			jevCalls++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action": map[string]any{"value": "ops_turn", "prob": 0.92},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			cards, _ := extractTriageMockPayload(r)
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":      strVal(c["id"]),
+					"action":  "investigate",
+					"channel": "general",
+					"title":   strVal(c["title"]),
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
+			})
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		mu.Lock()
-		jevCalls++
-		mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"answers": map[string]any{
-				"action": map[string]any{"value": "ops_turn", "prob": 0.92},
-			},
-		})
 	}))
 	defer llmSrv.Close()
 
@@ -2055,6 +2121,7 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.WaitingDwellMinutes = 2
 	cfg.Events.Proactive.MaxWakesPerHour = 1
+	cfg.Events.Triage.MaxEscalationsPerHour = 1
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -2096,15 +2163,17 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 		t.Fatal("expected waitingWatchAlerted cleared when session left waiting state")
 	}
 
-	// 2. routeTriage respects MaxWakesPerHour=1 and defers 2nd ops_turn to Event Digest.
+	// 2. Triage respects MaxEscalationsPerHour=1 and defers 2nd investigate turn to Event Digest.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 1503, Type: "agent.job", Severity: "error", Source: "agents", Subject: "job-1", Title: "Job 1 failed",
 		Payload: map[string]any{"status": "failed"},
 	})
+	eng.RunTriageSweep(t.Context(), t0.Add(time.Minute), TriageSweepOptions{Force: true})
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 1504, Type: "agent.job", Severity: "error", Source: "agents", Subject: "job-2", Title: "Job 2 failed",
 		Payload: map[string]any{"status": "failed"},
 	})
+	eng.RunTriageSweep(t.Context(), t0.Add(2*time.Minute), TriageSweepOptions{Force: true})
 	inboxAfter, _ := eng.store.ListInbox("queued", 10)
 	if len(inboxAfter) != 2 { // 1 watch + 1 first job triage
 		t.Fatalf("expected 2nd routeTriage wake capped at MaxWakesPerHour=1, got %d (%+v)", len(inboxAfter), inboxAfter)
@@ -2117,122 +2186,23 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 
 func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 	t.Parallel()
-	var mu sync.Mutex
-	var triages [][]string
+	var topID string
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
-			http.NotFound(w, r)
-			return
-		}
-		var req struct {
-			State map[string]any `json:"state"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		evs, _ := req.State["events"].([]any)
-		var ids []string
-		for _, raw := range evs {
-			m, _ := raw.(map[string]any)
-			ids = append(ids, strVal(m["subject"]))
-		}
-		mu.Lock()
-		triages = append(triages, ids)
-		mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"answers": map[string]any{"action": map[string]any{"value": "suggest", "prob": 0.9}},
-		})
-	}))
-	defer llmSrv.Close()
-
-	eng := openInboxTestEngine(t, &fakeDeps{})
-	cfg := eng.Config()
-	cfg.BaseURL = llmSrv.URL + "/v1"
-	cfg.APIKey = "test-key"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Proactive.BatchDebounceSeconds = 60
-	cfg.Events.Proactive.BatchMaxWaitMinutes = 5
-	cfg.Events.Proactive.SalienceThreshold = 5.0
-	cfg.Events.Proactive.MaxWakesPerHour = 10
-	cfg.Events.TrustRules = []EventTrustRule{{Source: "trusted-ci", Type: "*", Trust: "trusted"}}
-	if _, err := eng.UpdateConfig(cfg, false); err != nil {
-		t.Fatal(err)
-	}
-
-	ch, _ := eng.store.GetChannel("work")
-	top, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "PR #55", Status: TopicStatusOngoing})
-	_ = eng.store.UpsertTopicBinding(TopicBinding{
-		TopicID: top.ID, Provider: "github", Account: "org/repo", ChannelID: "github:org/repo#55", ChannelType: "pr", Subject: "github:org/repo#55",
-	})
-	_ = eng.store.UpsertTopicBinding(TopicBinding{
-		TopicID: top.ID, Provider: "slack", Account: "work", ChannelID: "C55", ChannelType: "channel", ThreadTS: "55.1", RootTS: "55.1", Subject: "slack:work:C55:55.1",
-	})
-
-	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-	// Partition A (ready at t0, debounce 60s): trusted CI failure bound to top.
-	eng.enqueueProactiveBatch(events.Event{
-		ID: 1601, Type: "github.ci.failed", Severity: "error", Source: "trusted-ci", Subject: "github:org/repo#55", Title: "Trusted CI failed",
-	}, t0)
-	// Same-trust bound Slack mention on same topic -> coalesces with Partition A!
-	eng.enqueueProactiveBatch(events.Event{
-		ID: 1602, Type: "slack.mention", Severity: "warn", Source: "trusted-ci", Subject: "slack:work:C55:55.1", Title: "Trusted Slack mention",
-		Payload: makeConvPayload("slack", "work", "C55", "channel", "55.1", "55.1", "55.1", "mention", map[string]any{"is_mention": true}),
-	}, t0.Add(10*time.Second))
-	// Untrusted event on the SAME bound topic at t0+50s -> MUST stay in separate untrusted partition AND not reset Partition A's debounce!
-	eng.enqueueProactiveBatch(events.Event{
-		ID: 1603, Type: "github.pr.comment", Severity: "info", Source: "github:webhook", Subject: "github:org/repo#55", Title: "Untrusted comment",
-	}, t0.Add(50*time.Second))
-
-	// At t0+75s: Partition A's LastAt (t0+10s) is 65s old (>=60s debounce), so Partition A flushes immediately despite untrusted arriving at t0+50s!
-	if !eng.FlushProactiveBatchIfReady(t.Context(), t0.Add(75*time.Second), false) {
-		t.Fatal("expected trusted Partition A to flush on its own debounce")
-	}
-	inbox1, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox1) != 1 || inbox1[0].TopicID != top.ID || !strings.Contains(inbox1[0].PayloadJSON, `"untrusted_event":false`) {
-		t.Fatalf("expected 1 trusted bound-topic wakeup coalescing github+slack, got %+v", inbox1)
-	}
-	// Untrusted partition must still remain pending (not prematurely flushed by Partition A).
-	eng.routerMu.Lock()
-	remLen := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if remLen != 1 {
-		t.Fatalf("expected untrusted partition retained until its own maxWait, got %d", remLen)
-	}
-
-	// Verify learned streamSalienceBias is preserved in partition salience.
-	patKey := streamPatternKey("github", "github.pr.comment", "org/repo", "", "github:org/repo#88")
-	_ = eng.store.RecordStreamFeedback(patKey, "github", "github.pr.comment", "escalate", "work", "important", t0.Format(time.RFC3339))
-	_ = eng.store.RecordStreamFeedback(patKey, "github", "github.pr.comment", "escalate", "work", "important", t0.Format(time.RFC3339))
-	biasEv := events.Event{
-		ID: 1604, Type: "github.pr.comment", Severity: "info", Source: "github:webhook", Subject: "github:org/repo#88",
-		Payload: map[string]any{"repo": "org/repo"},
-	}
-	eng.enqueueProactiveBatch(biasEv, t0.Add(6*time.Minute))
-	eng.routerMu.Lock()
-	parts := eng.partitionProactiveBatch(eng.Config().Events, eng.pendingBatch)
-	eng.routerMu.Unlock()
-	var foundBiasSalience float64
-	for _, p := range parts {
-		for _, ev := range p.Events {
-			if ev.ID == 1604 {
-				foundBiasSalience = p.Salience
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			cards, _ := extractTriageMockPayload(r)
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":               strVal(c["id"]),
+					"action":           "investigate",
+					"channel":          "work",
+					"matched_topic_id": topID,
+					"title":            strVal(c["title"]),
+				})
 			}
-		}
-	}
-	rawW := eventSalienceWeight(eng.Config().Events.Proactive, biasEv)
-	if foundBiasSalience <= rawW {
-		t.Fatalf("expected partition salience to retain positive streamSalienceBias (> %.2f), got %.2f", rawW, foundBiasSalience)
-	}
-}
-
-func TestNoisyGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
-	t.Parallel()
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
-			// Return an unrecognized decision value to exercise fallback handling.
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"action": map[string]any{"value": "unknown_choice", "prob": 0.5},
-				},
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
 			return
 		}
@@ -2244,9 +2214,85 @@ func TestNoisyGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Triage.MaxEscalationsPerHour = 10
+	cfg.Events.TrustRules = []EventTrustRule{{Source: "trusted-ci", Type: "*", Trust: "trusted"}}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
+
+	ch, _ := eng.store.GetChannel("work")
+	top, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "PR #55", Status: TopicStatusOngoing})
+	topID = top.ID
+	_ = eng.store.UpsertTopicBinding(TopicBinding{
+		TopicID: top.ID, Provider: "github", Account: "org/repo", ChannelID: "github:org/repo#55", ChannelType: "pr", Subject: "github:org/repo#55",
+	})
+	_ = eng.store.UpsertTopicBinding(TopicBinding{
+		TopicID: top.ID, Provider: "slack", Account: "work", ChannelID: "C55", ChannelType: "channel", ThreadTS: "55.1", RootTS: "55.1", Subject: "slack:work:C55:55.1",
+	})
+
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	if err := eng.recordUnreadDigest(t.Context(), "work", "github:org/repo#55", "Trusted CI failed", "", "github", []events.Event{{
+		ID: 1601, Type: "github.ci.failed", Severity: "error", Source: "trusted-ci", Subject: "github:org/repo#55", Title: "Trusted CI failed",
+	}}, "error"); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:work:C55:55.1", "Trusted Slack mention", "", "slack", []events.Event{{
+		ID: 1602, Type: "slack.mention", Severity: "warn", Source: "trusted-ci", Subject: "slack:work:C55:55.1", Title: "Trusted Slack mention",
+		Payload: makeConvPayload("slack", "work", "C55", "channel", "55.1", "55.1", "55.1", "mention", map[string]any{"is_mention": true}),
+	}}, "warn"); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.recordUnreadDigest(t.Context(), "work", "github:org/repo#55-untrusted", "Untrusted comment", "", "github", []events.Event{{
+		ID: 1603, Type: "github.pr.comment", Severity: "info", Source: "github:webhook", Subject: "github:org/repo#55", Title: "Untrusted comment",
+	}}, "info"); err != nil {
+		t.Fatal(err)
+	}
+
+	if eng.RunTriageSweep(t.Context(), t0.Add(20*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount == 0 {
+		t.Fatal("expected triage sweep to flush trusted and untrusted cards")
+	}
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 2 {
+		t.Fatalf("expected 2 separate inbox turns (trusted + untrusted isolated), got %+v", inbox)
+	}
+	var hasTrusted, hasUntrusted bool
+	for _, it := range inbox {
+		if it.TopicID != top.ID {
+			t.Fatalf("expected topic %s, got %+v", top.ID, it)
+		}
+		if strings.Contains(it.PayloadJSON, `"untrusted_event":false`) {
+			hasTrusted = true
+		}
+		if strings.Contains(it.PayloadJSON, `"untrusted_event":true`) {
+			hasUntrusted = true
+		}
+	}
+	if !hasTrusted || !hasUntrusted {
+		t.Fatalf("expected separate trusted and untrusted turns, got %+v", inbox)
+	}
+
+	patKey := streamPatternKey("github", "github.pr.comment", "org/repo", "", "github:org/repo#88")
+	_ = eng.store.RecordStreamFeedback(patKey, "github", "github.pr.comment", "escalate", "work", "important", t0.Format(time.RFC3339))
+	_ = eng.store.RecordStreamFeedback(patKey, "github", "github.pr.comment", "escalate", "work", "important", t0.Format(time.RFC3339))
+	biasEv := events.Event{
+		ID: 1604, Type: "github.pr.comment", Severity: "info", Source: "github:webhook", Subject: "github:org/repo#88",
+		Payload: map[string]any{"repo": "org/repo"},
+	}
+	rawW := eventSalienceWeight(eng.Config().Events.Proactive, biasEv)
+	eng.recordUnreadSalience([]events.Event{biasEv})
+	beforeSal := eng.GetTriageStatus().UnreadSalience
+	bias, _ := eng.streamSalienceBias(biasEv)
+	if bias <= 0 || beforeSal <= rawW {
+		t.Fatalf("expected positive streamSalienceBias and boosted salience (> %.2f), got bias=%.2f sal=%.2f", rawW, bias, beforeSal)
+	}
+}
+
+func TestNoisyGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
 
 	for _, action := range []string{"created", "edited", "released", "deleted", "published"} {
 		ev := events.Event{
@@ -2269,35 +2315,54 @@ func TestNoisyGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
 		}
 		eng.HandleBusEvent(t.Context(), ev)
 	}
-	eng.routerMu.Lock()
-	pendingLen := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if pendingLen != 0 {
-		t.Fatalf("expected github.release burst not to enter pendingBatch, got %d", pendingLen)
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected github.release burst not to enter unread digest, got %d", unread)
 	}
 
-	infoBatch := []events.Event{{ID: 2150, Type: "slack.message", Severity: "info", Subject: "slack:work:C1:1", Payload: makeConvPayload("slack", "work", "C1", "channel", "", "1", "1", "message", nil)}}
-	if res := eng.triageEventBatchWithSystem1(t.Context(), infoBatch, 1.0); res.Decision != "fyi" {
-		t.Fatalf("expected unrecognized triage fallback for info batch to be fyi, got %q", res.Decision)
+	decs := fallbackTriageDecisions([]DigestItem{
+		{ID: "info-1", Severity: "info"},
+		{ID: "warn-1", Severity: "warn"},
+		{ID: "err-1", Severity: "error"},
+	})
+	if decs["info-1"].Action != "hold" {
+		t.Fatalf("expected offline fallback for info to be hold, got %q", decs["info-1"].Action)
 	}
-	errBatch := []events.Event{{ID: 2151, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#1"}}
-	if res := eng.triageEventBatchWithSystem1(t.Context(), errBatch, 5.5); res.Decision != "quiet_prep" {
-		t.Fatalf("expected unrecognized triage fallback for error batch to be quiet_prep, got %q", res.Decision)
+	if decs["warn-1"].Action != "direct_notify" {
+		t.Fatalf("expected offline fallback for warn to be direct_notify, got %q", decs["warn-1"].Action)
+	}
+	if decs["err-1"].Action != "investigate" {
+		t.Fatalf("expected offline fallback for error to be investigate, got %q", decs["err-1"].Action)
 	}
 }
 
 func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 	t.Parallel()
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"answers": map[string]any{
 					"action": map[string]any{"value": "ops_turn", "prob": 0.9},
 				},
 			})
-			return
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			cards, _ := extractTriageMockPayload(r)
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":      strVal(c["id"]),
+					"action":  "investigate",
+					"channel": "general",
+					"title":   strVal(c["title"]),
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
+			})
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	}))
 	defer llmSrv.Close()
 
@@ -2306,6 +2371,7 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.Proactive.MaxWakesPerHour = 1
+	cfg.Events.Triage.MaxEscalationsPerHour = 1
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -2321,6 +2387,7 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 		Title:    "Agent s1 failed",
 		Payload:  map[string]any{"session_id": "mac:claude:s1", "new_state": "idle"},
 	}, now)
+	eng.RunTriageSweep(t.Context(), now.Add(time.Second), TriageSweepOptions{Force: true})
 	inbox1, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox1) != 1 {
 		t.Fatalf("expected first triaged idle event to wake inbox, got %+v", inbox1)
@@ -2356,6 +2423,7 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 		Title:    "Agent s2 failed",
 		Payload:  map[string]any{"session_id": "mac:claude:s2", "new_state": "idle"},
 	}, now.Add(time.Minute))
+	eng.RunTriageSweep(t.Context(), now.Add(2*time.Minute), TriageSweepOptions{Force: true})
 	inbox3, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox3) != 1 {
 		t.Fatalf("expected wake budget to defer second triaged idle event, got %+v", inbox3)

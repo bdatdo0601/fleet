@@ -581,10 +581,10 @@ func TestUntrustedEventsPropagateToApprovalAndTrustResume(t *testing.T) {
 		{ID: 1, Type: "usage.alert", Source: "fleet", Actor: "system", Title: "quota ok"},
 		{ID: 2, Type: "slack.message", Source: "plugin:slacker", Actor: "U_EXT", Title: "ping"},
 	}
-	eng.executeBatchTriage(t.Context(), DefaultConfig().Events, batch, 0.9, batchTriageResult{
-		Decision:      "escalate",
-		TargetChannel: "general",
-	}, now)
+	if err := eng.recordUnreadDigest(t.Context(), "general", "mixed-batch", "", "", "test", batch, "error"); err != nil {
+		t.Fatal(err)
+	}
+	eng.RunTriageSweep(t.Context(), now, TriageSweepOptions{Mode: "sweep", Force: true})
 	inboxBatch, err := eng.store.ListInbox("", 10)
 	if err != nil || len(inboxBatch) == 0 {
 		t.Fatalf("expected batch inbox item, got %+v err=%v", inboxBatch, err)

@@ -158,14 +158,6 @@ func setPayloadEventTrust(payload map[string]any, trusted bool, refs []Untrusted
 	}
 }
 
-func (e *Engine) setBatchPayloadEventTrust(payload map[string]any, trusted bool, batch []events.Event) {
-	var refs []UntrustedEventRef
-	if !trusted {
-		refs = e.collectUntrustedEventRefs(batch)
-	}
-	setPayloadEventTrust(payload, trusted, refs)
-}
-
 // BuildEventTrustView merges observed events.db categories with explicit trust rules and defaults.
 func BuildEventTrustView(observed []events.ObservedEventCategory, rules []EventTrustRule, trustedDeviceFn func(string) bool) []EventTrustCategoryView {
 	out := make([]EventTrustCategoryView, 0, len(observed)+len(rules))

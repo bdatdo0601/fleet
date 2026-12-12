@@ -349,6 +349,12 @@ export interface DigestItem {
   disposition_reason?: string;
   event_count?: number;
   bullets?: JsonValue[];
+  trusted?: boolean;
+  reviewed_event_count?: number;
+  last_reviewed_at?: string;
+  hold_until?: string;
+  triage_note?: string;
+  briefing_message_id?: number;
   created_at?: string;
   updated_at?: string;
 }
@@ -525,23 +531,4 @@ export interface ModalOptions {
   onClose?: () => void;
 }
 
-export interface FleetEvent {
-  id: number;
-  type: string;
-  severity: string;
-  source: string;
-  actor?: string;
-  subject?: string;
-  channel_hint?: string;
-  dedupe_key?: string;
-  title?: string;
-  summary?: string;
-  payload?: JsonObject;
-  created_at: string;
-}
-
-export interface EventsListResponse {
-  events: FleetEvent[];
-  has_more?: boolean;
-  next_before_id?: number;
-}
+export type { EventsListResponse, FleetEvent } from './triageTypes';

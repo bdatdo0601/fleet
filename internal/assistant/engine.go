@@ -63,6 +63,7 @@ type UserMessageOptions struct {
 	ClientContext         *ClientContext
 	WidgetAction          *WidgetActionSelection
 	SkipDiscordExternalID string
+	UntrustedEvent        bool
 }
 
 type frontierEscalationArgs struct {
@@ -281,10 +282,9 @@ type Engine struct {
 	notifyJobInFlight        map[string]time.Time
 	lastStreamLearnAt        time.Time
 	streamLearnFailStreak    int
-	pendingBatch             []pendingBatchItem
-	batchFirstAt             time.Time
-	batchLastAt              time.Time
-	batchSalience            float64
+	triageMu                 sync.Mutex
+	triageLastSweepAt        time.Time
+	triageUnreadSalience     float64
 	proactiveWakes           []time.Time
 	proactiveGeneralPings    []time.Time
 	eventStream              *eventStream
@@ -1460,6 +1460,9 @@ func (e *Engine) buildEnqueueInboxPayload(
 	if len(referencedIDs) > 0 {
 		payload["referenced_topic_ids"] = referencedIDs
 	}
+	if opts.UntrustedEvent {
+		payload["untrusted_event"] = true
+	}
 	if cc := e.sanitizeClientContextForPayload(opts.ClientContext); cc != nil {
 		payload["client_context"] = cc
 	}
@@ -2155,7 +2158,7 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	}
 	e.runEventSweeps(ctx, now, tickCount)
 	e.runPullSources(ctx, e.EffectiveInboxConfig(), now)
-	e.FlushProactiveBatchIfReady(ctx, now, false)
+	e.maybeRunTriageSweep(ctx, now)
 	e.FlushDeferredOutboxNotifications(ctx, now)
 	e.FlushPendingRuleDebounces(ctx, now)
 	e.FlushPendingIdleChecks(ctx, now)
@@ -2492,12 +2495,12 @@ func (e *Engine) resolveChatOrNonChatTopic(
 	ongoing, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
 	_, _, cleanText := parseTurnDirectives(userText, cfg.Models.Aliases)
 	wantsFrontier := cfg.Routing.Mode != RoutingModeOff && strings.TrimSpace(ev.ModelOverride) == "" && strings.TrimSpace(ch.Model) == ""
-	allowCompound := msgID > 0 && int64Arg(payload, "reply_to_id") == 0
-	cls := e.classifyTurnWithTopics(ctx, cfg, ch, cleanText, ongoing, wantsFrontier, allowCompound)
-	if cls.IsCompoundSplit && allowCompound {
-		if e.dispatchCompoundSplit(ctx, cfg, ch, ev, payload, userText, msgID, ongoing) {
-			return "", "", nil, nil, true
-		}
+	replyToID := int64Arg(payload, "reply_to_id")
+	briefingItems := e.loadBriefingDigestCandidates(ch, replyToID)
+	allowCompound := msgID > 0 && (replyToID == 0 || len(briefingItems) > 0)
+	cls := e.classifyTurnWithTopicsAndBriefings(ctx, cfg, ch, cleanText, ongoing, briefingItems, wantsFrontier, allowCompound)
+	if cls.IsCompoundSplit && allowCompound && e.dispatchCompoundSplit(ctx, cfg, ch, ev, payload, userText, msgID, ongoing, briefingItems) {
+		return "", "", nil, nil, true
 	}
 	resolvedID = cls.TopicID
 	if resolvedID != "" {
@@ -2509,6 +2512,11 @@ func (e *Engine) resolveChatOrNonChatTopic(
 		}
 		e.warnErr("touch resolved topic failed", e.store.TouchTopic(resolvedID, truncateText(cleanText, 160), true), "topic_id", resolvedID)
 		return resolvedID, resolvedTitle, cls.ReferencedTopicIDs, cls.FrontierProb, false
+	}
+	if cls.MatchedBriefingDigestID != "" {
+		if created, ok := e.createTopicForMatchedBriefing(ch, cfg, ev, userText, cleanText, briefingItems, cls.MatchedBriefingDigestID, payload); ok {
+			return created.ID, created.Title, cls.ReferencedTopicIDs, cls.FrontierProb, false
+		}
 	}
 	if created, err := e.store.CreateTopic(Topic{
 		ChannelID:    ch.ID,
@@ -2641,6 +2649,9 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	}
 	var payload map[string]any
 	_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
+	if payload == nil {
+		payload = make(map[string]any)
+	}
 
 	if ev.Source == "approval" {
 		return e.handleApprovalResume(ctx, cfg, *ch, ev.ID, payload)
@@ -3317,6 +3328,7 @@ func (e *Engine) prepareTurnMessages(
 	opts turnOptions,
 ) []ChatMessage {
 	refContext := e.buildReferencedTopicsContext(ch, opts.ReferencedTopicIDs)
+	refContext = appendBriefingSeedRefContext(refContext, e.store, opts.InboxPayload)
 	clientCtxLine := e.buildTurnContextBlock(ch, source, opts)
 	hasEphemeralUser := strings.TrimSpace(opts.EphemeralUserPrompt) != ""
 	disableHostTools := opts.DisableHostTools || isBackgroundTurnSource(source)

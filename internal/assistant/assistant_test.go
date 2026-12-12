@@ -2636,14 +2636,15 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 		t.Fatalf("expected 0 unobserved messages in #events, got %d", len(unobs))
 	}
 
-	// 2. agent.job failure triggers Stage-1 triage ("ops_turn") -> wakes #general.
+	// 2. agent.job failure stages in Digest, and Triage sweep escalates it to #general.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		Type: "agent.job", Severity: "error", Source: "agents", Subject: "job-9", Title: "Agent job failed", Summary: "boom",
 		Payload: map[string]any{"status": "failed"},
 	})
+	eng.RunTriageSweep(t.Context(), time.Now(), TriageSweepOptions{Force: true})
 	inbox, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox) == 0 || inbox[0].ChannelID != "general" {
-		t.Fatalf("expected queued inbox wakeup on general from Stage-1 triage, got %+v", inbox)
+		t.Fatalf("expected queued inbox wakeup on general from Triage sweep, got %+v", inbox)
 	}
 
 	// 3. Critical outage escalates to #general, and non-critical repeat respects cooldown.

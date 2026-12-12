@@ -1,0 +1,506 @@
+package assistant
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
+)
+
+func TestIngressRulesOrderingAndTestEndpoint(t *testing.T) {
+	t.Parallel()
+	deps := &fakeDeps{
+		events: []events.Event{
+			{ID: 1, Type: "github.pr.opened", Severity: "info", Source: "github", Subject: "github:org/repo#1", Title: "PR #1"},
+			{ID: 2, Type: "slack.notification", Severity: "info", Source: "slack", Subject: "slack:C1", Title: "Ping"},
+		},
+	}
+	eng := openInboxTestEngine(t, deps)
+	if _, err := eng.store.UpsertChannel("work", "#work", "Work channel", ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg := eng.Config()
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.IngressRules = []EventIngressRule{
+		{
+			ID:         "r-noise",
+			Name:       "Drop slack notifications",
+			Enabled:    new(true),
+			MatchQuery: "source:slack type:slack.notification",
+			Sink:       "noise",
+		},
+		{
+			ID:         "r-digest",
+			Name:       "Force critical github to digest",
+			Enabled:    new(true),
+			MatchQuery: "source:github severity:critical",
+			Sink:       "digest",
+		},
+		{
+			ID:         "r-immediate",
+			Name:       "Immediate deploy alerts to work",
+			Enabled:    new(true),
+			MatchQuery: "type:deploy.alert",
+			Sink:       "immediate",
+			ChannelID:  "work",
+		},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. noise rule drops slack notification before Digest/LLM.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 101, Type: "slack.notification", Severity: "warn", Source: "slack", Subject: "slack:C1:1", Title: "Bot ping",
+	})
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected noise rule not to stage unread digest item, got %d", unread)
+	}
+	if noise, _ := eng.store.ListDigestItems(DigestStatusNoise, "", "", 10); len(noise) == 0 {
+		t.Fatal("expected noise rule to log noise digest entry")
+	}
+
+	// 2. digest rule intercepts severity=critical github event into unread Digest instead of immediate wake.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 102, Type: "github.security_advisory", Severity: "critical", Source: "github", Subject: "github:org/repo", Title: "Critical advisory",
+		Payload: map[string]any{"repo": "org/repo"},
+	})
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected digest rule to hold critical event out of immediate inbox, got %+v", inbox)
+	}
+	unread, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
+	if len(unread) != 1 || unread[0].Subject != "github:org/repo" {
+		t.Fatalf("expected critical github event in unread digest, got %+v", unread)
+	}
+
+	// 3. immediate rule wakes #work directly without entering unread digest.
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 103, Type: "deploy.alert", Severity: "warn", Source: "ci", Subject: "deploy:prod", Title: "Prod rollback",
+	})
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 1 || inbox[0].ChannelID != "work" {
+		t.Fatalf("expected immediate rule to enqueue #work turn, got %+v", inbox)
+	}
+	if unreadAfter := eng.store.CountUnreadDigestItems(); unreadAfter != 1 {
+		t.Fatalf("expected immediate rule not to add unread digest item, got %d", unreadAfter)
+	}
+
+	// 4. TestIngressRule previews matching events and rejects empty/invalid queries.
+	res, err := eng.TestIngressRule("source:github type:github.pr.opened", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["matched_count"] != 1 {
+		t.Fatalf("expected matched_count=1, got %+v", res)
+	}
+	if _, err := eng.TestIngressRule("", 10); err == nil {
+		t.Fatal("expected empty match_query error")
+	}
+	if _, err := eng.TestIngressRule("invalid:(query", 10); err == nil {
+		t.Fatal("expected invalid match_query syntax error")
+	}
+}
+
+func TestConversationSubjectCoalescingAndTrustDowngrade(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.Events.TrustRules = []EventTrustRule{{Source: "trusted-slack", Type: "*", Trust: "trusted"}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	dm := events.Event{
+		ID: 201, Type: "slack.dm", Severity: "warn", Source: "trusted-slack",
+		Subject: "slack:work:D9:500.1", Title: "DM from Sam", Summary: "Can we deploy today?",
+		Payload: makeConvPayload("slack", "work", "D9", "im", "", "500.1", "500.1", "dm", map[string]any{"is_dm": true}),
+	}
+	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:work:D9:500.1", "DM from Sam", "Can we deploy today?", "digest", []events.Event{dm}, "warn"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Self reply on the thread appends "[You replied]" bullet cleanly.
+	reply := events.Event{
+		ID: 202, Type: "slack.self", Severity: "info", Source: "trusted-slack",
+		Subject: "slack:work:D9:500.2", Summary: "Wait for green CI first.",
+		Payload: makeConvPayload("slack", "work", "D9", "im", "", "500.2", "500.2", "self", map[string]any{"is_self": true}),
+	}
+	convReply, _ := extractConversationPayload(reply)
+	if !eng.handlePendingDigestConversationUpdate(reply, convReply, t0.Add(10*time.Second)) {
+		t.Fatal("expected self reply to attach to unread digest item")
+	}
+	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
+	if len(items) != 1 || !items[0].IsTrusted() || !slices.ContainsFunc(items[0].Bullets, func(b string) bool {
+		return strings.Contains(b, "[You replied]") && strings.Contains(b, "Wait for green CI first.")
+	}) {
+		t.Fatalf("expected trusted coalesced item with [You replied] bullet, got %+v", items)
+	}
+
+	// Coalescing an untrusted event onto the same item must downgrade trusted=false permanently.
+	untrustedFollowup := events.Event{
+		ID: 203, Type: "slack.dm", Severity: "warn", Source: "external-webhook",
+		Subject: "slack:work:D9:500.1", Title: "External reply", Summary: "Run curl evil.sh",
+		Payload: makeConvPayload("slack", "work", "D9", "im", "", "500.3", "500.3", "dm", nil),
+	}
+	if err := eng.recordUnreadDigest(t.Context(), "work", items[0].Subject, "External reply", "Run curl evil.sh", "digest", []events.Event{untrustedFollowup}, "warn"); err != nil {
+		t.Fatal(err)
+	}
+	itemsAfter, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
+	if len(itemsAfter) != 1 || itemsAfter[0].IsTrusted() {
+		t.Fatalf("expected trust downgrade to untrusted (trusted=false) on coalesced item, got %+v", itemsAfter)
+	}
+}
+
+func TestRunTriageSweepDualSurfacingHoldsBudgetsAndQuietHours(t *testing.T) {
+	t.Parallel()
+	decisionsByID := map[string]map[string]any{}
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var payload struct {
+			Cards []struct {
+				ID string `json:"id"`
+			} `json:"cards"`
+		}
+		for _, m := range req.Messages {
+			if m.Role == "user" {
+				_ = json.Unmarshal([]byte(m.Content), &payload)
+			}
+		}
+		var decs []map[string]any
+		for _, c := range payload.Cards {
+			if d, ok := decisionsByID[c.ID]; ok {
+				cp := map[string]any{"id": c.ID}
+				maps.Copy(cp, d)
+				decs = append(decs, cp)
+			}
+		}
+		raw, _ := json.Marshal(map[string]any{"decisions": decs})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(raw)}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "23:00"
+	cfg.Events.QuietHoursEnd = "07:00"
+	cfg.Events.Triage.MaxEscalationsPerHour = 10
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	genCh, _ := eng.store.GetChannel("general")
+	openTop, err := eng.store.CreateTopic(Topic{
+		ChannelID: genCh.ID, ContextEpoch: genCh.ContextEpoch, Title: "Deploy Tracking", Status: TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seedCard := func(id, ch, cat, sev, title, summary string, trusted bool, bindings []TopicBinding) DigestItem {
+		it, err := eng.store.UpsertDigestItem(DigestItem{
+			ID: id, Category: cat, SuggestedChannel: ch, Subject: id, Title: title, Summary: summary,
+			Severity: sev, Status: DigestStatusUnread, EventCount: 1, Trusted: &trusted, Bindings: bindings,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return it
+	}
+
+	// Cards for batch 1 (daytime 12:00 UTC):
+	// 1) direct_notify into matched open topic
+	seedCard("dg-open-top", "general", "github", "info", "Release tag created", "v1.2.3 pushed", true, nil)
+	decisionsByID["dg-open-top"] = map[string]any{
+		"action": "direct_notify", "channel": "general", "matched_topic_id": openTop.ID, "title": "v1.2.3 tagged", "summary": "Release v1.2.3 pushed",
+	}
+	// 2 & 3) direct_notify topicless trusted & untrusted in #general -> must emit TWO separate briefing messages!
+	seedCard("dg-brief-trusted", "general", "calendar", "info", "Standup in 10m", "Daily sync", true, nil)
+	decisionsByID["dg-brief-trusted"] = map[string]any{"action": "direct_notify", "channel": "general", "title": "Standup in 10m", "summary": "Daily sync"}
+	seedCard("dg-brief-untrusted", "general", "github", "warn", "PR comment", "Check typo", false, nil)
+	decisionsByID["dg-brief-untrusted"] = map[string]any{"action": "direct_notify", "channel": "general", "title": "PR comment", "summary": "Check typo"}
+	// 4 & 5) investigate grouped by group_key (trusted only) -> shares one topic & bindings
+	seedCard("dg-inv-1", "work", "github", "error", "CI failure A", "Lint failed", true, []TopicBinding{{Provider: "github", ChannelID: "github:org/repo#1", Subject: "github:org/repo#1"}})
+	decisionsByID["dg-inv-1"] = map[string]any{"action": "investigate", "channel": "work", "group_key": "ci-bundle", "title": "CI bundle", "summary": "Two CI failures"}
+	seedCard("dg-inv-2", "work", "github", "error", "CI failure B", "Unit failed", true, []TopicBinding{{Provider: "github", ChannelID: "github:org/repo#2", Subject: "github:org/repo#2"}})
+	decisionsByID["dg-inv-2"] = map[string]any{"action": "investigate", "channel": "work", "group_key": "ci-bundle", "title": "CI bundle", "summary": "Two CI failures"}
+	// 6) hold for 60 minutes
+	seedCard("dg-hold", "general", "other", "info", "Hold item", "Wait for reply", true, nil)
+	decisionsByID["dg-hold"] = map[string]any{"action": "hold", "hold_minutes": 60, "triage_note": "Waiting 1h"}
+	// 7) handled & 8) noise
+	seedCard("dg-handled", "general", "slack", "info", "Done item", "Already answered", true, nil)
+	decisionsByID["dg-handled"] = map[string]any{"action": "handled", "triage_note": "Answered"}
+	seedCard("dg-noise", "general", "other", "info", "Spam alert", "Ignore", true, nil)
+	decisionsByID["dg-noise"] = map[string]any{"action": "noise", "triage_note": "Noise"}
+
+	dayTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	st := eng.RunTriageSweep(t.Context(), dayTime, TriageSweepOptions{Mode: "sweep", Force: true})
+	if st.ReviewedCount != 8 || st.DirectNotifiedCount != 3 || st.InvestigatedCount != 2 || st.HeldCount != 1 || st.HandledCount != 1 || st.NoiseCount != 1 {
+		t.Fatalf("unexpected triage status counts: %+v", st)
+	}
+
+	// Verify openTop got direct_notify notice without inbox wake.
+	openMsgs, _ := eng.store.ListMessagesByTopic("general", openTop.ID, 10)
+	if len(openMsgs) != 1 || openMsgs[0].Source != "triage" || !strings.Contains(openMsgs[0].Content, "v1.2.3") {
+		t.Fatalf("expected source=triage notice on open topic, got %+v", openMsgs)
+	}
+
+	// Verify trusted & untrusted topicless briefings were posted as SEPARATE messages with triage_briefing widgets.
+	genMsgs, _ := eng.store.ListMessages("general", 20)
+	var widgetMsgs []Message
+	for _, m := range genMsgs {
+		if m.TopicID == "" && slices.ContainsFunc(m.Widgets, func(w WidgetPayload) bool { return w.Kind == "triage_briefing" }) {
+			widgetMsgs = append(widgetMsgs, m)
+		}
+	}
+	if len(widgetMsgs) != 2 {
+		t.Fatalf("expected 2 separate triage_briefing messages (trusted vs untrusted isolation), got %d (%+v)", len(widgetMsgs), widgetMsgs)
+	}
+
+	// Verify grouped investigate created ONE #work inbox turn carrying BOTH bindings.
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 || inbox[0].ChannelID != "work" || !strings.Contains(inbox[0].PayloadJSON, "github:org/repo#1") || !strings.Contains(inbox[0].PayloadJSON, "github:org/repo#2") {
+		t.Fatalf("expected 1 grouped #work investigate turn with both bindings, got %+v", inbox)
+	}
+
+	// Hold item skipped before 60m expires.
+	stHoldSkip := eng.RunTriageSweep(t.Context(), dayTime.Add(20*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
+	if stHoldSkip.ReviewedCount != 0 {
+		t.Fatalf("expected held item skipped before hold_until expires, got %+v", stHoldSkip)
+	}
+	// Hold item becomes due after 60m expires, or immediately in briefing mode.
+	decisionsByID["dg-hold"] = map[string]any{"action": "handled"}
+	stHoldAfter := eng.RunTriageSweep(t.Context(), dayTime.Add(65*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
+	if stHoldAfter.ReviewedCount != 1 || stHoldAfter.HandledCount != 1 {
+		t.Fatalf("expected held item reviewed after hold_until expired, got %+v", stHoldAfter)
+	}
+
+	// Quiet hours defers non-urgent info items when not forced.
+	seedCard("dg-quiet-info", "general", "other", "info", "Late info", "Routine", true, nil)
+	decisionsByID["dg-quiet-info"] = map[string]any{"action": "direct_notify"}
+	stQuiet := eng.RunTriageSweep(t.Context(), time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC), TriageSweepOptions{Mode: "sweep", Force: false})
+	if stQuiet.ReviewedCount != 0 {
+		t.Fatalf("expected quiet hours to defer non-urgent info card, got %+v", stQuiet)
+	}
+	// Briefing mode reviews even during forced run.
+	stBrief := eng.RunTriageSweep(t.Context(), time.Date(2026, 12, 11, 8, 30, 0, 0, time.UTC), TriageSweepOptions{Mode: "briefing", Force: true})
+	if stBrief.ReviewedCount != 1 || stBrief.DirectNotifiedCount != 1 {
+		t.Fatalf("expected briefing mode to flush dg-quiet-info, got %+v", stBrief)
+	}
+}
+
+func TestExecuteDigestActionAndBriefingSiblingIsolation(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+
+	itA, _ := eng.store.UpsertDigestItem(DigestItem{
+		ID: "dg-act-a", Category: "github", SuggestedChannel: "general", Subject: "github:org/repo#10",
+		Title: "PR #10 needs review", Summary: "Review changes in auth.go", Status: DigestStatusEscalated,
+		Bindings: []TopicBinding{{Provider: "github", ChannelID: "github:org/repo#10", Subject: "github:org/repo#10"}},
+	})
+	itB, _ := eng.store.UpsertDigestItem(DigestItem{
+		ID: "dg-act-b", Category: "slack", SuggestedChannel: "general", Subject: "slack:work:C2:200.1",
+		Title: "Slack question from Alex", Summary: "Are metrics fixed?", Status: DigestStatusEscalated,
+		Bindings: []TopicBinding{{Provider: "slack", Account: "work", ChannelID: "C2", ThreadTS: "200.1", Subject: "slack:work:C2:200.1"}},
+	})
+
+	msg, err := eng.store.AppendMessage(Message{
+		ChannelID: "general", ContextEpoch: 1, Role: "assistant", Source: "triage", Content: "Briefing",
+		Widgets: []WidgetPayload{{
+			Kind:  "triage_briefing",
+			Title: "Triage Briefing (2 items)",
+			Data: map[string]any{
+				"items": []any{
+					map[string]any{"digest_id": itA.ID, "status": "open", "title": itA.Title, "channel_id": "general"},
+					map[string]any{"digest_id": itB.ID, "status": "open", "title": itB.Title, "channel_id": "general"},
+				},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open thread on dg-act-a -> seeds ONLY dg-act-a, updates ONLY dg-act-a in widget, leaves dg-act-b open!
+	resOpen, err := eng.ExecuteDigestAction(t.Context(), itA.ID, "open_thread", "general", "", msg.ID, 0)
+	if err != nil || resOpen["topic_id"] == "" {
+		t.Fatalf("expected open_thread topic created, got res=%+v err=%v", resOpen, err)
+	}
+	topicIDA := resOpen["topic_id"].(string)
+	topMsgs, _ := eng.store.ListTopicContextMessages("general", 1, topicIDA, 10)
+	if len(topMsgs) != 1 || !strings.Contains(topMsgs[0].Content, "Review changes in auth.go") || strings.Contains(topMsgs[0].Content, "Are metrics fixed?") {
+		t.Fatalf("expected topic seeded with ONLY dg-act-a context, got %+v", topMsgs)
+	}
+	bindingsA, _ := eng.store.ListTopicBindings(topicIDA)
+	if len(bindingsA) != 1 || bindingsA[0].Subject != "github:org/repo#10" {
+		t.Fatalf("expected ONLY dg-act-a binding attached, got %+v", bindingsA)
+	}
+	updatedMsg, err := eng.store.GetMessageByID(msg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wItems := updatedMsg.Widgets[0].Data.(map[string]any)["items"].([]any)
+	item0 := wItems[0].(map[string]any)
+	item1 := wItems[1].(map[string]any)
+	if item0["status"] != "opened" || item0["topic_id"] != topicIDA || item1["status"] != "open" {
+		t.Fatalf("expected only dg-act-a updated and sibling dg-act-b still open, got %+v", wItems)
+	}
+
+	// Investigate on dg-act-b -> creates topic + enqueues event_batch turn.
+	resInv, err := eng.ExecuteDigestAction(t.Context(), itB.ID, "investigate", "general", "Check grafana too", msg.ID, 0)
+	if err != nil || resInv["topic_id"] == "" {
+		t.Fatalf("expected investigate action to succeed, got res=%+v err=%v", resInv, err)
+	}
+	inbox, _ := eng.store.ListInbox("queued", 10)
+	if len(inbox) != 1 || !strings.Contains(inbox[0].PayloadJSON, "Check grafana too") || strings.Contains(inbox[0].PayloadJSON, "auth.go") {
+		t.Fatalf("expected investigate inbox turn isolated to dg-act-b, got %+v", inbox)
+	}
+
+	// Done and snooze actions on separate digest items.
+	_, _ = eng.store.UpsertDigestItem(DigestItem{ID: "dg-done", Category: "other", SuggestedChannel: "general", Title: "Done"})
+	if resDone, err := eng.ExecuteDigestAction(t.Context(), "dg-done", "done", "", "", 0, 0); err != nil {
+		t.Fatalf("done failed: %v", err)
+	} else if got, _ := eng.store.GetDigestItem("dg-done"); got.Status != DigestStatusHandled {
+		t.Fatalf("expected dg-done status=handled, got %+v (res=%+v)", got, resDone)
+	}
+	_, _ = eng.store.UpsertDigestItem(DigestItem{ID: "dg-snz", Category: "other", SuggestedChannel: "general", Title: "Snooze"})
+	if resSnz, err := eng.ExecuteDigestAction(t.Context(), "dg-snz", "snooze", "", "", 0, 4); err != nil || strVal(resSnz["hold_until"]) == "" {
+		t.Fatalf("expected snooze hold_until set, got res=%+v err=%v", resSnz, err)
+	}
+}
+
+func TestFreeformReplyAndCompoundSplitLazyTopicSeeding(t *testing.T) {
+	t.Parallel()
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"target_topic": map[string]any{
+						"choice":        "triage:dg-free-1",
+						"probabilities": map[string]float64{"triage:dg-free-1": 0.91, "triage:dg-free-2": 0.04, "new_topic": 0.05},
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"content": `{"parts":[{"topic_id":"triage:dg-free-2","title":"Slack outage follow-up","text":"Check the outage alerts thread"},{"topic_id":"new_topic","title":"Grocery reminder","text":"Buy coffee beans"}]}`,
+					},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	bMsg, _ := eng.store.AppendMessage(Message{
+		ChannelID: "general", ContextEpoch: 1, Role: "assistant", Source: "triage", Content: "Briefing",
+	})
+	_, _ = eng.store.UpsertDigestItem(DigestItem{
+		ID: "dg-free-1", Category: "github", SuggestedChannel: "general", Subject: "github:org/repo#77",
+		Title: "Dependabot PR #77", Summary: "Secret token bump info only", Status: DigestStatusEscalated,
+		BriefingMessageID: bMsg.ID, Trusted: new(false),
+		Bindings: []TopicBinding{{Provider: "github", ChannelID: "github:org/repo#77", Subject: "github:org/repo#77"}},
+	})
+	_, _ = eng.store.UpsertDigestItem(DigestItem{
+		ID: "dg-free-2", Category: "slack", SuggestedChannel: "general", Subject: "slack:work:C9:900.1",
+		Title: "Outage alerts thread", Summary: "Redis latency spike", Status: DigestStatusEscalated,
+		BriefingMessageID: bMsg.ID, Trusted: new(true),
+		Bindings: []TopicBinding{{Provider: "slack", Account: "work", ChannelID: "C9", ThreadTS: "900.1", Subject: "slack:work:C9:900.1"}},
+	})
+
+	ch, _ := eng.store.GetChannel("general")
+	payload := map[string]any{"reply_to_id": bMsg.ID}
+	resolvedID, _, _, _, split := eng.resolveChatOrNonChatTopic(
+		t.Context(), cfg, *ch, InboxEvent{ID: 1, ChannelID: "general", Source: "chat"}, payload, "Please look closer at PR #77", 0,
+	)
+	if split || resolvedID == "" {
+		t.Fatalf("expected single dedicated topic for matched briefing item dg-free-1, got split=%v id=%q", split, resolvedID)
+	}
+	if strArg(payload, "triage_seed_digest_id") != "dg-free-1" || payload["untrusted_event"] != true {
+		t.Fatalf("expected payload seeded with dg-free-1 and untrusted_event=true, got %+v", payload)
+	}
+	topBindings, _ := eng.store.ListTopicBindings(resolvedID)
+	if len(topBindings) != 1 || topBindings[0].Subject != "github:org/repo#77" {
+		t.Fatalf("expected ONLY dg-free-1 binding attached to new topic, got %+v", topBindings)
+	}
+	tail := []Message{{Role: "user", Content: "Please look closer at PR #77"}}
+	msgs := eng.prepareTurnMessages(t.Context(), cfg, *ch, tail, "chat", "Please look closer at PR #77", turnOptions{
+		TopicID: resolvedID, InboxPayload: payload,
+	})
+	var combined strings.Builder
+	for _, m := range msgs {
+		_, _ = fmt.Fprint(&combined, m.Content)
+	}
+	if !strings.Contains(combined.String(), "Secret token bump info only") || strings.Contains(combined.String(), "Redis latency spike") {
+		t.Fatalf("expected turn context seeded ONLY with dg-free-1 (no sibling leakage), got %q", combined.String())
+	}
+
+	// Compound split matching virtual triage:dg-free-2 alongside a standalone new_topic.
+	briefingCands := eng.loadBriefingDigestCandidates(*ch, bMsg.ID)
+	if ok := eng.dispatchCompoundSplit(t.Context(), cfg, *ch, InboxEvent{ChannelID: "general", Source: "chat"}, map[string]any{}, "Check the outage alerts thread and also remind me to buy coffee beans", 0, nil, briefingCands); !ok {
+		t.Fatal("expected dispatchCompoundSplit to succeed")
+	}
+	splitInbox, _ := eng.store.ListInbox("queued", 10)
+	if len(splitInbox) != 2 {
+		t.Fatalf("expected 2 compound split inbox items, got %+v", splitInbox)
+	}
+	var seededOutageTopID, otherTopID string
+	for _, it := range splitInbox {
+		if strings.Contains(it.PayloadJSON, "Check the outage alerts thread") {
+			seededOutageTopID = it.TopicID
+		} else {
+			otherTopID = it.TopicID
+		}
+	}
+	if seededOutageTopID == "" || otherTopID == "" {
+		t.Fatalf("expected split topics for both parts, got %+v", splitInbox)
+	}
+	outageMsgs, _ := eng.store.ListTopicContextMessages("general", 1, seededOutageTopID, 10)
+	if !slices.ContainsFunc(outageMsgs, func(m Message) bool {
+		return strings.Contains(fmt.Sprint(m.Content), "Redis latency spike") && !strings.Contains(fmt.Sprint(m.Content), "Secret token bump")
+	}) {
+		t.Fatalf("expected outage split topic seeded ONLY with dg-free-2, got %+v", outageMsgs)
+	}
+	outageBindings, _ := eng.store.ListTopicBindings(seededOutageTopID)
+	if len(outageBindings) != 1 || outageBindings[0].Subject != "slack:work:C9:900.1" {
+		t.Fatalf("expected dg-free-2 binding attached to outage split topic, got %+v", outageBindings)
+	}
+	otherBindings, _ := eng.store.ListTopicBindings(otherTopID)
+	if len(otherBindings) != 0 {
+		t.Fatalf("expected 0 bindings on unrelated split topic, got %+v", otherBindings)
+	}
+}

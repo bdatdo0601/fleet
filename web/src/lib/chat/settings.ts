@@ -93,11 +93,51 @@ function buildLocationPayload(cfg: AssistantConfig, form: SettingsFormState) {
   };
 }
 
+function buildTriagePayload(
+  evCfg: NonNullable<AssistantConfig['events']>,
+  form: SettingsFormState
+) {
+  const evTriageCfg = evCfg.triage || {};
+
+  return {
+    ingress_rules: form.evIngressRules.map((rule) => ({
+      ...rule,
+      name: (rule.name || '').trim(),
+      match_query: (rule.match_query || '').trim(),
+      channel_id: (rule.channel_id || '').trim(),
+      priority: rule.priority === 'urgent' ? 'urgent' : rule.priority === 'normal' ? 'normal' : '',
+    })),
+    triage: {
+      ...evTriageCfg,
+      enabled: form.evTriageEnabled,
+      interval_minutes: Math.max(
+        1,
+        Number.parseInt(form.evTriageIntervalMinutes || '15', 10) || 15
+      ),
+      max_escalations_per_hour: Math.max(
+        1,
+        Number.parseInt(form.evTriageMaxEscalationsPerHour || '12', 10) || 12
+      ),
+      min_salience_early_trigger: Math.max(
+        0.1,
+        Number.parseFloat(form.evTriageMinSalience || '8') || 8
+      ),
+      respect_quiet_hours: form.evTriageRespectQuietHours,
+      model: form.evTriageModel.trim(),
+    },
+  };
+}
+
 function buildEventsPayload(cfg: AssistantConfig, form: SettingsFormState) {
   const evCfg = cfg.events || {};
   const evProactiveCfg = evCfg.proactive || {};
   const evAlertCfg = evCfg.alerting || {};
   const evDefaultPolicy = evAlertCfg.default_policy || {};
+
+  const digestTimes = form.evDigestTimes
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   return {
     ...evCfg,
@@ -110,11 +150,14 @@ function buildEventsPayload(cfg: AssistantConfig, form: SettingsFormState) {
       1,
       Number.parseInt(form.evCooldownMinutes || '30', 10) || 30
     ),
+    ...buildTriagePayload(evCfg, form),
     proactive: {
       ...evProactiveCfg,
       agent_notify_states: AGENT_NOTIFY_OPTIONS.flatMap((opt) =>
         form.evAgentNotifyStates[opt.value] ? [opt.value] : []
       ),
+      triage_notes: form.evTriageNotes.trim(),
+      digest_times: digestTimes,
     },
     alerting: {
       ...evAlertCfg,

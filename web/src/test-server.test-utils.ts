@@ -1,7 +1,7 @@
 import { HttpResponse, http } from 'msw';
 import { setupServer } from 'msw/node';
 import { afterAll, afterEach, beforeAll } from 'vitest';
-import { type JsonObject, parseJsonObject } from './lib/decode';
+import { getStringProp, type JsonObject, parseJsonObject } from './lib/decode';
 
 export function buildOverviewPayload(isAdmin = true) {
   return {
@@ -110,6 +110,51 @@ export function createDefaultHandlers() {
         noise_count: 0,
         has_more: false,
         next_cursor: '',
+      })
+    ),
+    http.post('/v1/assistant/digest/:id/action', async ({ params, request }) => {
+      const body = parseJsonObject(await request.text()) ?? {};
+
+      return HttpResponse.json({
+        ok: true,
+        action: getStringProp(body, 'action') || 'done',
+        digest_id: String(params.id || ''),
+      });
+    }),
+    http.get('/v1/assistant/triage/status', () =>
+      HttpResponse.json({
+        enabled: true,
+        interval_minutes: 15,
+        pending_unread_count: 0,
+        unread_salience: 0,
+      })
+    ),
+    http.post('/v1/assistant/triage/run', () =>
+      HttpResponse.json({
+        ok: true,
+        status: {
+          enabled: true,
+          interval_minutes: 15,
+          reviewed_count: 0,
+          pending_unread_count: 0,
+        },
+      })
+    ),
+    http.get('/v1/assistant/stream-prefs', () => HttpResponse.json({ content: '' })),
+    http.put('/v1/assistant/stream-prefs', async ({ request }) => {
+      const body = parseJsonObject(await request.text()) ?? {};
+
+      return HttpResponse.json({
+        ok: true,
+        content: getStringProp(body, 'content'),
+      });
+    }),
+    http.post('/v1/assistant/events/rules/test', () =>
+      HttpResponse.json({
+        ok: true,
+        total_checked: 0,
+        matched_count: 0,
+        samples: [],
       })
     ),
     http.get('/v1/assistant/channels', () =>

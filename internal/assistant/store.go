@@ -335,9 +335,17 @@ CREATE TABLE IF NOT EXISTS assistant_digest_items (
   escalated_channel  TEXT NOT NULL DEFAULT '',
   escalated_topic_id TEXT NOT NULL DEFAULT '',
   escalated_inbox_id INTEGER NOT NULL DEFAULT 0,
-  disposition_reason TEXT NOT NULL DEFAULT '',
-  created_at         TEXT NOT NULL,
-  updated_at         TEXT NOT NULL
+  disposition_reason   TEXT NOT NULL DEFAULT '',
+  trusted              INTEGER NOT NULL DEFAULT 1,
+  reviewed_event_count INTEGER NOT NULL DEFAULT 0,
+  last_reviewed_at     TEXT NOT NULL DEFAULT '',
+  hold_until           TEXT NOT NULL DEFAULT '',
+  triage_note          TEXT NOT NULL DEFAULT '',
+  briefing_message_id  INTEGER NOT NULL DEFAULT 0,
+  bindings_json        TEXT NOT NULL DEFAULT '[]',
+  untrusted_events_json TEXT NOT NULL DEFAULT '[]',
+  created_at           TEXT NOT NULL,
+  updated_at           TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_digest_status
   ON assistant_digest_items(status, updated_at DESC);
@@ -689,6 +697,9 @@ func ensureV2Schema(db *sql.DB) error {
 		if err := migrateTopicsSchema(db); err != nil {
 			return err
 		}
+		if err := migrateDigestSchema(db); err != nil {
+			return err
+		}
 		if err := migrateOutboxSchema(db); err != nil {
 			return err
 		}
@@ -738,6 +749,9 @@ func ensureV2Schema(db *sql.DB) error {
 		return err
 	}
 	if err := migrateTopicsSchema(db); err != nil {
+		return err
+	}
+	if err := migrateDigestSchema(db); err != nil {
 		return err
 	}
 	if err := migrateOutboxSchema(db); err != nil {

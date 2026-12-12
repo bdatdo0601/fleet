@@ -2825,3 +2825,58 @@ func TestAssistantMessagesGzipNegotiation(t *testing.T) {
 		t.Fatalf("expected plain payload to contain message content")
 	}
 }
+
+func TestTriageAndEventRulesHTTPRoutes(t *testing.T) {
+	t.Parallel()
+	f, eng, _, srv, _ := setupTestAssistantServer(t)
+	stStore := eng.Store()
+
+	// Seed an event for rule testing and an unread digest item for action/run endpoints.
+	_, _, _ = f.Events.Publish(events.Event{
+		Type: "github.pr.opened", Severity: "info", Source: "github", Subject: "github:org/repo#42", Title: "Open PR #42",
+	})
+	if _, err := stStore.UpsertDigestItem(assistant.DigestItem{
+		ID: "dg-triage-1", Category: "github", SuggestedChannel: "general", Subject: "github:org/repo#42",
+		Title: "PR #42 needs look", Summary: "Check CI", Severity: "info", Status: assistant.DigestStatusUnread,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. GET /v1/assistant/triage/status
+	st, _, rawStatus := doRawReq(t, srv.URL+"/v1/assistant/triage/status", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawStatus), `"interval_minutes"`) {
+		t.Fatalf("GET /v1/assistant/triage/status failed: %d %s", st, string(rawStatus))
+	}
+
+	// 2. POST /v1/assistant/triage/run
+	st, _, rawRun := doRawReq(t, srv.URL+"/v1/assistant/triage/run", http.MethodPost, `{"mode":"sweep"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawRun), `"ok":true`) {
+		t.Fatalf("POST /v1/assistant/triage/run failed: %d %s", st, string(rawRun))
+	}
+
+	// 3. POST /v1/assistant/digest/{id}/action (open_thread, snooze, done)
+	st, _, rawOpen := doRawReq(t, srv.URL+"/v1/assistant/digest/dg-triage-1/action", http.MethodPost, `{"action":"open_thread","channel_id":"general"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawOpen), `"topic_id"`) {
+		t.Fatalf("POST /v1/assistant/digest/dg-triage-1/action failed: %d %s", st, string(rawOpen))
+	}
+	st, _, rawDone := doRawReq(t, srv.URL+"/v1/assistant/digest/dg-triage-1/action", http.MethodPost, `{"action":"done"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawDone), `"action":"done"`) {
+		t.Fatalf("POST done action failed: %d %s", st, string(rawDone))
+	}
+
+	// 4. POST /v1/assistant/events/rules/test
+	st, _, rawRuleTest := doRawReq(t, srv.URL+"/v1/assistant/events/rules/test", http.MethodPost, `{"match_query":"source:github","limit":10}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawRuleTest), `"matched_count":1`) {
+		t.Fatalf("POST /v1/assistant/events/rules/test failed: %d %s", st, string(rawRuleTest))
+	}
+
+	// 5. GET & PUT /v1/assistant/stream-prefs
+	st, _, rawPutPrefs := doRawReq(t, srv.URL+"/v1/assistant/stream-prefs", http.MethodPut, `{"content":"- Keep CI failures high priority.\n"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawPutPrefs), `"ok":true`) {
+		t.Fatalf("PUT /v1/assistant/stream-prefs failed: %d %s", st, string(rawPutPrefs))
+	}
+	st, _, rawGetPrefs := doRawReq(t, srv.URL+"/v1/assistant/stream-prefs", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawGetPrefs), "Keep CI failures high priority") {
+		t.Fatalf("GET /v1/assistant/stream-prefs failed: %d %s", st, string(rawGetPrefs))
+	}
+}

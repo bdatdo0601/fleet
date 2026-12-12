@@ -1,7 +1,15 @@
 import type { JsonObject, JsonValue } from '../decode';
+import type { EventIngressRule, EventTriageConfig } from '../triageTypes';
 import type { RawTimerRecord } from './schedules';
 
-export type SettingsTabId = 'general' | 'models' | 'integrations' | 'sandbox' | 'alerts' | 'timers';
+export type SettingsTabId =
+  | 'general'
+  | 'models'
+  | 'integrations'
+  | 'sandbox'
+  | 'alerts'
+  | 'triage'
+  | 'timers';
 
 export interface SettingsTabSpec {
   readonly id: SettingsTabId;
@@ -14,6 +22,7 @@ export const SETTINGS_TABS: readonly SettingsTabSpec[] = [
   { id: 'integrations', label: 'Integrations' },
   { id: 'sandbox', label: 'Sandbox & Host' },
   { id: 'alerts', label: 'Alerts & Discord' },
+  { id: 'triage', label: 'Triage & Events' },
   { id: 'timers', label: 'Timers & Health' },
 ];
 
@@ -162,7 +171,11 @@ export interface AssistantConfig {
     escalation_cooldown_minutes?: number;
     proactive?: {
       agent_notify_states?: string[];
+      digest_times?: string[];
+      triage_notes?: string;
     };
+    ingress_rules?: EventIngressRule[];
+    triage?: EventTriageConfig;
     alerting?: {
       smart_ping_gate?: boolean;
       default_policy?: {
@@ -269,6 +282,15 @@ export interface SettingsFormState {
   evTimezone: string;
   evDwellMinutes: string;
   evCooldownMinutes: string;
+  evIngressRules: EventIngressRule[];
+  evTriageEnabled: boolean;
+  evTriageIntervalMinutes: string;
+  evTriageMaxEscalationsPerHour: string;
+  evTriageMinSalience: string;
+  evTriageRespectQuietHours: boolean;
+  evTriageModel: string;
+  evTriageNotes: string;
+  evDigestTimes: string;
   transEnabled: boolean;
   transAutoTranscribe: boolean;
   transModelPath: string;

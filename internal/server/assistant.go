@@ -1236,6 +1236,7 @@ func registerAssistantFeedRoutes(
 		return nil
 	}))
 	registerAssistantDigestRoutes(mux, eng, route)
+	registerAssistantTriageAndRuleRoutes(mux, eng, route)
 	registerAssistantNotifyJobRoutes(mux, eng, route)
 }
 

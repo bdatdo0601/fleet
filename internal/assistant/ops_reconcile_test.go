@@ -47,7 +47,7 @@ func TestOpsEventAutoResolutionForAgentsGitHubAndInfra(t *testing.T) {
 		t.Fatal("expected waitingAlerted cleared on working transition")
 	}
 
-	// 2. GitHub CI failure topic resolves on github.ci.succeeded and cancels pending buffered CI failures.
+	// 2. GitHub CI failure topic resolves on github.ci.succeeded and cancels pending unread CI digest item.
 	topCI, _ := eng.store.CreateTopic(Topic{
 		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
 		Title: "CI failing on main", Status: TopicStatusOngoing, NeedsUser: true,
@@ -56,9 +56,11 @@ func TestOpsEventAutoResolutionForAgentsGitHubAndInfra(t *testing.T) {
 		Type: "github.ci.failed", Subject: "github:org/repo@main",
 		Payload: map[string]any{"repo": "org/repo"},
 	}}))
-	eng.enqueueProactiveBatch(events.Event{
+	if err := eng.recordUnreadDigest(t.Context(), "work", "github:org/repo@main", "CI failing on main", "", "ci", []events.Event{{
 		ID: 302, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo@main", Title: "CI failed again",
-	}, time.Now())
+	}}, "error"); err != nil {
+		t.Fatal(err)
+	}
 
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 303, Type: "github.ci.succeeded", Severity: "info", Subject: "github:org/repo@main", Title: "CI success: check (org/repo)",
@@ -67,11 +69,8 @@ func TestOpsEventAutoResolutionForAgentsGitHubAndInfra(t *testing.T) {
 	if gotCI.Status != TopicStatusDone || gotCI.NeedsUser {
 		t.Fatalf("expected CI topic resolved on github.ci.succeeded, got %+v", gotCI)
 	}
-	eng.routerMu.Lock()
-	pendingLen := len(eng.pendingBatch)
-	eng.routerMu.Unlock()
-	if pendingLen != 0 {
-		t.Fatalf("expected pending buffered CI failure cancelled, got %d remaining", pendingLen)
+	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
+		t.Fatalf("expected unread CI failure digest resolved on ci.succeeded, got %d remaining", unread)
 	}
 
 	// 3. GitHub PR topic resolves on github.pr.merged.

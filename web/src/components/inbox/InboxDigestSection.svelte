@@ -7,13 +7,21 @@
     type DigestStreamFilter,
   } from "../../lib/digest";
   import { createDigestReadObserver, type DigestReadObserver } from "../../lib/digestVisibility";
-  import { mergeReadItems, sortLedgerItems } from "../../lib/inboxDigestHelpers";
+  import {
+    buildSessionReadSnapshots,
+    digestActionToastMessage,
+    digestItemTopicHash,
+    mergeReadItems,
+    postDigestAction,
+    sortLedgerItems,
+  } from "../../lib/inboxDigestHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { DigestItem, DigestPageResponse, MuteRule } from "../../lib/types";
   import Section from "../Section.svelte";
   import FilterChips from "../ui/FilterChips.svelte";
   import DigestCard from "./DigestCard.svelte";
   import InboxMutesSection from "./InboxMutesSection.svelte";
+  import TriageToolbar from "./TriageToolbar.svelte";
 
   interface Props {
     digest: DigestItem[];
@@ -166,29 +174,11 @@
   );
 
   function buildReceiptSnapshots(ids: string[]) {
-    const nowIso = new Date().toISOString();
-    const nextSnapshots = { ...sessionReadItems };
-    let changed = false;
+    const res = buildSessionReadSnapshots(sessionReadItems, unreadById, streamItems, ids);
 
-    for (const id of ids) {
-      const src = unreadById.get(id) ?? streamItems.find((it) => it.id === id);
-
-      if (!src || nextSnapshots[id]) {
-        continue;
-      }
-
-      nextSnapshots[id] = {
-        ...src,
-        status: src.status === "escalated" ? "escalated" : "read",
-        read_at: src.read_at || nowIso,
-        read_source: src.read_source || "web",
-      };
-      changed = true;
-    }
-
-    if (changed) {
-      sessionReadItems = nextSnapshots;
-      onSessionReadCountChange?.(Object.keys(nextSnapshots).length);
+    if (res.changed) {
+      sessionReadItems = res.nextSnapshots;
+      onSessionReadCountChange?.(Object.keys(res.nextSnapshots).length);
     }
   }
 
@@ -344,7 +334,11 @@
     }
   }
 
-  async function escalateDigest(item: DigestItem, ch: string, note: string) {
+  async function runDigestItemTask(
+    item: DigestItem,
+    task: () => Promise<string | undefined>,
+    fallbackError: string
+  ) {
     const key = `dig:${item.id}`;
 
     if (busyMap[key]) {
@@ -354,81 +348,104 @@
     setBusy(key, true);
 
     try {
-      const res = await api<{ channel_id?: string; topic_id?: string }>(
-        "POST",
-        `/v1/assistant/digest/${encodeURIComponent(item.id)}/escalate`,
-        { channel_id: ch || "general", note }
-      );
+      const navHash = await task();
 
-      dropLocalItem(item.id);
-      appStore.toast(`Escalated to #${res?.channel_id || ch}`, "ok");
       await onRefresh();
 
       if (showReadLedger) {
         await fetchStreamPage(streamFilter);
       }
 
-      if (res?.topic_id) {
-        onNavigate(
-          `#chat/${encodeURIComponent(res.channel_id || ch)}?topic=${encodeURIComponent(res.topic_id)}`
+      if (navHash) {
+        onNavigate(navHash);
+      }
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : fallbackError, "error");
+    } finally {
+      setBusy(key, false);
+    }
+  }
+
+  function escalateDigest(item: DigestItem, ch: string, note: string) {
+    return runDigestItemTask(
+      item,
+      async () => {
+        const res = await api<{ channel_id?: string; topic_id?: string }>(
+          "POST",
+          `/v1/assistant/digest/${encodeURIComponent(item.id)}/escalate`,
+          { channel_id: ch || "general", note }
         );
-      }
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to escalate digest item", "error");
-    } finally {
-      setBusy(key, false);
-    }
+
+        dropLocalItem(item.id);
+        appStore.toast(`Escalated to #${res?.channel_id || ch}`, "ok");
+
+        if (res?.topic_id) {
+          return `#chat/${encodeURIComponent(res.channel_id || ch)}?topic=${encodeURIComponent(res.topic_id)}`;
+        }
+
+        return undefined;
+      },
+      "Failed to escalate digest item"
+    );
   }
 
-  async function muteDigestSimilar(item: DigestItem) {
-    const key = `dig:${item.id}`;
+  function muteDigestSimilar(item: DigestItem) {
+    return runDigestItemTask(
+      item,
+      async () => {
+        await api("POST", `/v1/assistant/digest/${encodeURIComponent(item.id)}/mute`, {});
+        dropLocalItem(item.id);
+        appStore.toast("Muted similar events", "ok");
 
-    if (busyMap[key]) {
-      return;
-    }
-
-    setBusy(key, true);
-
-    try {
-      await api("POST", `/v1/assistant/digest/${encodeURIComponent(item.id)}/mute`, {});
-      dropLocalItem(item.id);
-      appStore.toast("Muted similar events", "ok");
-      await onRefresh();
-
-      if (showReadLedger) {
-        await fetchStreamPage(streamFilter);
-      }
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to mute similar events", "error");
-    } finally {
-      setBusy(key, false);
-    }
+        return undefined;
+      },
+      "Failed to mute similar events"
+    );
   }
 
-  async function markDigestUnread(item: DigestItem) {
-    const key = `dig:${item.id}`;
+  function handleDigestAction(
+    item: DigestItem,
+    action: "open_thread" | "investigate" | "done" | "snooze",
+    opts: { snoozeHours?: number } = {}
+  ) {
+    return runDigestItemTask(
+      item,
+      async () => {
+        const res = await postDigestAction(item.id, action, { snoozeHours: opts.snoozeHours });
 
-    if (busyMap[key]) {
-      return;
-    }
+        if (action !== "open_thread") {
+          dropLocalItem(item.id);
+        }
 
-    setBusy(key, true);
+        const toastMsg = digestActionToastMessage(action);
 
-    try {
-      await api("POST", `/v1/assistant/digest/${encodeURIComponent(item.id)}/unread`, {});
-      forgetDigestReadAck(item.id);
-      dropLocalItem(item.id);
-      appStore.toast("Marked unread", "ok");
-      await onRefresh();
+        if (toastMsg) {
+          appStore.toast(toastMsg, "ok");
+        }
 
-      if (showReadLedger) {
-        await fetchStreamPage(streamFilter);
-      }
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to mark digest unread", "error");
-    } finally {
-      setBusy(key, false);
-    }
+        if (action === "open_thread" || action === "investigate") {
+          return digestItemTopicHash(res?.channel_id || item.escalated_channel || item.suggested_channel, res?.topic_id);
+        }
+
+        return undefined;
+      },
+      "Failed to run digest action"
+    );
+  }
+
+  function markDigestUnread(item: DigestItem) {
+    return runDigestItemTask(
+      item,
+      async () => {
+        await api("POST", `/v1/assistant/digest/${encodeURIComponent(item.id)}/unread`, {});
+        forgetDigestReadAck(item.id);
+        dropLocalItem(item.id);
+        appStore.toast("Marked unread", "ok");
+
+        return undefined;
+      },
+      "Failed to mark digest unread"
+    );
   }
 
   async function markAllDigestRead() {
@@ -487,6 +504,7 @@
 {/snippet}
 
 {#if showReadLedger}
+  <TriageToolbar {onRefresh} {onNavigate} />
   <Section
     title={`Event Digest (${effectiveUnreadCount} unread)`}
     actions={markAllAction}
@@ -522,6 +540,7 @@
             onEscalate={escalateDigest}
             onMuteSimilar={muteDigestSimilar}
             onMarkUnread={markDigestUnread}
+            onDigestAction={handleDigestAction}
             {onNavigate}
             readObserver={activeObserver}
           />
@@ -542,6 +561,7 @@
     {/if}
   </Section>
 {:else if mergedUnreadItems.length > 0}
+  <TriageToolbar {onRefresh} {onNavigate} />
   <Section title={`Digest (${effectiveUnreadCount})`} actions={markAllAction} className="mb-[18px]">
     <div class="flex flex-col gap-2.5">
       {#each mergedUnreadItems as item (item.id)}
@@ -553,6 +573,7 @@
           onEscalate={escalateDigest}
           onMuteSimilar={muteDigestSimilar}
           onMarkUnread={markDigestUnread}
+          onDigestAction={handleDigestAction}
           {onNavigate}
           readObserver={activeObserver}
         />
@@ -560,12 +581,7 @@
     </div>
     {#if hasMoreUnread}
       <div class="mt-2.5">
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={loadingMoreUnread}
-          onclick={() => void loadMoreUnread()}
-        >
+        <button type="button" class="btn btn-sm" disabled={loadingMoreUnread} onclick={() => void loadMoreUnread()}>
           {loadingMoreUnread ? "Loading…" : "Load more unread"}
         </button>
       </div>
