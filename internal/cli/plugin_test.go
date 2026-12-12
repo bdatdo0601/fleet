@@ -484,3 +484,31 @@ func TestPluginPrerequisitesWarnOnSyncAndPromptOnSetup(t *testing.T) {
 		t.Fatalf("expected interactive setup for prerequisites-only plugin, got code=%d out=%q err=%q", code, out, errOut)
 	}
 }
+
+func TestIsFleetRuntimePlugin(t *testing.T) {
+	t.Parallel()
+	obs := plugins.InstalledPlugin{Manifest: plugins.BuiltinObservabilityManifest("1.0.0")}
+	if !isFleetRuntimePlugin(obs) {
+		t.Fatalf("expected builtin:observability to be detected as fleet runtime plugin")
+	}
+
+	absFleet := plugins.InstalledPlugin{
+		Manifest: plugins.Manifest{
+			Name:    "slacker",
+			Service: &plugins.ServiceConfig{Command: []string{"/opt/homebrew/bin/fleet", "plugin-runtime", "slacker"}},
+		},
+	}
+	if !isFleetRuntimePlugin(absFleet) {
+		t.Fatalf("expected absolute /opt/homebrew/bin/fleet plugin-runtime to be detected")
+	}
+
+	thirdParty := plugins.InstalledPlugin{
+		Manifest: plugins.Manifest{
+			Name:    "pocket-id",
+			Service: &plugins.ServiceConfig{Command: []string{"./runtime/pocket-id"}},
+		},
+	}
+	if isFleetRuntimePlugin(thirdParty) {
+		t.Fatalf("expected third-party binary plugin not to match fleet runtime plugin")
+	}
+}

@@ -630,6 +630,21 @@ jobs:
             https://github.com/slackhq/nebula/releases/download/v1.12.0/nebula-linux-amd64.tar.gz
           echo "44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  /tmp/nebula.tar.gz" | sha256sum -c -
           tar -xzf /tmp/nebula.tar.gz -C "$TOOL_BIN" nebula nebula-cert
+          PERSES_RT="$TOOL_BIN/perses-runtime"
+          mkdir -p "$PERSES_RT"
+          curl -sSfL -o /tmp/perses.tar.gz \
+            https://github.com/perses/perses/releases/download/v0.55.1/perses_0.55.1_linux_amd64.tar.gz
+          echo "7c38ace5ce665e22d7d4f823b8bc0c8e91f9bcef381f218d8c564e0fe62ba750  /tmp/perses.tar.gz" | sha256sum -c -
+          tar --wildcards -xzf /tmp/perses.tar.gz -C "$PERSES_RT" \
+            perses \
+            'plugins-archive/Prometheus-*.tar.gz' \
+            'plugins-archive/VictoriaLogs-*.tar.gz' \
+            'plugins-archive/LogsTable-*.tar.gz' \
+            'plugins-archive/TimeSeriesChart-*.tar.gz' \
+            'plugins-archive/StatChart-*.tar.gz' \
+            'plugins-archive/BarChart-*.tar.gz'
+          rm -f /tmp/perses.tar.gz
+          echo "FLEET_TEST_PERSES_DIR=$PERSES_RT" >> "$GITHUB_ENV"
       - name: Build embedded web assets
         env:
           NPM_CI_FLAGS: --ignore-scripts
