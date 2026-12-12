@@ -214,16 +214,15 @@ func defaultStatfs(path string) (totalBytes, usedBytes int64, err error) {
 	if err := syscall.Statfs(path, &st); err != nil {
 		return 0, 0, err
 	}
-	bsize := int64(st.Bsize)
-	if bsize <= 0 {
+	if st.Bsize <= 0 {
 		return 0, 0, nil
 	}
-	total := int64(st.Blocks) * bsize
+	bsize := uint64(st.Bsize)
 	var used uint64
 	if st.Blocks >= st.Bavail {
 		used = st.Blocks - st.Bavail
 	}
-	return total, int64(used) * bsize, nil
+	return int64(st.Blocks * bsize), int64(used * bsize), nil
 }
 
 func clampPct(v float64) float64 {
