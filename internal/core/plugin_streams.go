@@ -31,11 +31,12 @@ type PluginStreamIngester struct {
 	fleet      *Fleet
 	httpClient *http.Client
 
-	mu        sync.Mutex
-	started   bool
-	parentCtx context.Context
-	runCancel context.CancelFunc
-	workersWg sync.WaitGroup
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	started     bool
+	parentCtx   context.Context
+	runCancel   context.CancelFunc
+	workersWg   sync.WaitGroup
 }
 
 // NewPluginStreamIngester constructs a loopback SSE event stream ingester for installed plugins.
@@ -64,6 +65,9 @@ func (s *PluginStreamIngester) Start(parent context.Context) {
 	if s == nil || s.fleet == nil {
 		return
 	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
 	s.mu.Lock()
 	if s.started {
 		s.mu.Unlock()
@@ -80,6 +84,9 @@ func (s *PluginStreamIngester) Stop() {
 	if s == nil {
 		return
 	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
 	s.mu.Lock()
 	if !s.started {
 		s.mu.Unlock()
@@ -101,6 +108,9 @@ func (s *PluginStreamIngester) Reload() {
 	if s == nil || s.fleet == nil {
 		return
 	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
 	s.mu.Lock()
 	if !s.started {
 		s.mu.Unlock()

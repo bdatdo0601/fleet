@@ -241,3 +241,86 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 		t.Fatalf("expected prompt to mention assistant_config_get and assistant_config_update")
 	}
 }
+
+func TestUpdateConfigPreservesPartialEventsFields(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	initCfg := eng.Config()
+	initCfg.Events = EventsConfig{
+		QuietHoursStart: "23:00",
+		QuietHoursEnd:   "07:00",
+		TrustRules: []EventTrustRule{
+			{Source: "ci", Type: "github.*", Trust: "trusted"},
+		},
+		Proactive: EventProactiveConfig{
+			AgentDebounceSeconds: 30,
+			TriageNotes:          "initial triage notes",
+		},
+		Inbox: EventInboxConfig{
+			Enabled:           true,
+			SQSQueueURL:       "https://sqs.us-east-2.amazonaws.com/123456789012/fleet-partial-test",
+			AWSRegion:         "us-east-2",
+			AWSAccessKeyOPRef: "op://Fleet/AWS/ak",
+			AWSSecretKeyOPRef: "op://Fleet/AWS/sk",
+		},
+	}
+	if _, err := eng.UpdateConfig(initCfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Partial update setting ONLY AgentDebounceSeconds must not be overwritten by previous config.
+	p1 := eng.Config()
+	p1.Events = EventsConfig{
+		Proactive: EventProactiveConfig{AgentDebounceSeconds: 12},
+	}
+	if _, err := eng.UpdateConfig(p1, false); err != nil {
+		t.Fatalf("partial AgentDebounceSeconds update failed: %v", err)
+	}
+	got := eng.Config()
+	if got.Events.Proactive.AgentDebounceSeconds != 12 {
+		t.Fatalf("expected AgentDebounceSeconds=12, got %d", got.Events.Proactive.AgentDebounceSeconds)
+	}
+	if !got.Events.Inbox.Enabled {
+		t.Fatalf("expected Inbox config preserved, got %+v", got.Events.Inbox)
+	}
+
+	// 2. Partial update setting ONLY TriageNotes must not be overwritten by previous config.
+	p2 := eng.Config()
+	p2.Events = EventsConfig{
+		Proactive: EventProactiveConfig{TriageNotes: "only triage notes"},
+	}
+	if _, err := eng.UpdateConfig(p2, false); err != nil {
+		t.Fatalf("partial TriageNotes update failed: %v", err)
+	}
+	got = eng.Config()
+	if got.Events.Proactive.TriageNotes != "only triage notes" {
+		t.Fatalf("expected TriageNotes=%q, got %q", "only triage notes", got.Events.Proactive.TriageNotes)
+	}
+	if !got.Events.Inbox.Enabled {
+		t.Fatalf("expected Inbox config preserved, got %+v", got.Events.Inbox)
+	}
+
+	// 3. Partial update setting ONLY TrustRules must not be overwritten by previous config.
+	p3 := eng.Config()
+	p3.Events = EventsConfig{
+		TrustRules: []EventTrustRule{
+			{Source: "plugin:slacker", Type: "slack.delegation", Trust: "untrusted"},
+		},
+	}
+	if _, err := eng.UpdateConfig(p3, false); err != nil {
+		t.Fatalf("partial TrustRules update failed: %v", err)
+	}
+	got = eng.Config()
+	if len(got.Events.TrustRules) != 1 || got.Events.TrustRules[0].Source != "plugin:slacker" {
+		t.Fatalf("expected TrustRules preserved with plugin:slacker, got %+v", got.Events.TrustRules)
+	}
+	if got.Events.Proactive.TriageNotes != "only triage notes" || !got.Events.Inbox.Enabled {
+		t.Fatalf("expected Proactive and Inbox preserved across TrustRules update, got %+v", got.Events)
+	}
+}
