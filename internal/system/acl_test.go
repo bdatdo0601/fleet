@@ -30,6 +30,9 @@ func TestValidateACLPathBlocksSecretsAndBroadRoots(t *testing.T) {
 		"/",
 		"/System",
 		"/Users",
+		"/home",
+		"/root",
+		"/etc/shadow",
 		home,
 		"~",
 		stateRoot,
@@ -170,5 +173,76 @@ func TestACLManagerRealRoundTripOnTmp(t *testing.T) {
 	entriesAfter, err := mgr.InspectPathACL(t.Context(), userName, resolved)
 	if err != nil || len(entriesAfter) != 0 {
 		t.Fatalf("expected 0 ACL entries after revoke, got %+v err=%v", entriesAfter, err)
+	}
+}
+
+func TestACLManagerLinuxGrantInspectRevoke(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "owner")
+	stateRoot := filepath.Join(home, ".fleet")
+	vault := filepath.Join(home, "Obsidian", "Personal")
+	if err := os.MkdirAll(vault, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(home, 0o700)
+	_ = os.Chmod(filepath.Dir(vault), 0o755)
+	_ = os.WriteFile(filepath.Join(vault, "note.md"), []byte("# Hi\n"), 0o644)
+
+	var calls [][]string
+	mgr := &ACLManager{
+		GOOS: "linux",
+		Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			calls = append(calls, append([]string{name}, args...))
+			if name == "getfacl" && len(args) > 0 && strings.Contains(args[len(args)-1], "Personal") {
+				return []byte("user::rwx\nuser:fleet-assistant:rwx\ngroup::---\nmask::rwx\nother::---\ndefault:user::rwx\ndefault:user:fleet-assistant:rwx\n"), nil
+			}
+			return nil, nil
+		},
+	}
+
+	resolvedVault, err := mgr.GrantPathACL(t.Context(), "fleet-assistant", home, stateRoot, vault, ACLModeReadWrite)
+	if err != nil {
+		t.Fatalf("Linux GrantPathACL failed: %v", err)
+	}
+	if resolvedVault == "" {
+		t.Fatal("expected resolved vault path")
+	}
+	var sawRecursiveSet, sawDefaultSet, sawSearchHome bool
+	for _, c := range calls {
+		joined := strings.Join(c, " ")
+		switch {
+		case strings.Contains(joined, "setfacl -R -m u:fleet-assistant:rwX --"):
+			sawRecursiveSet = true
+		case strings.Contains(joined, "setfacl -m d:u:fleet-assistant:rwX --"):
+			sawDefaultSet = true
+		case strings.Contains(joined, "setfacl -m u:fleet-assistant:--x --") && strings.Contains(joined, "owner"):
+			sawSearchHome = true
+		}
+	}
+	if !sawRecursiveSet || !sawDefaultSet || !sawSearchHome {
+		t.Fatalf("expected Linux setfacl -R, default ACL, and parent traverse ACL, got calls: %+v", calls)
+	}
+
+	entries, err := mgr.InspectPathACL(t.Context(), "fleet-assistant", resolvedVault)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected 2 Linux ACL entries, got %+v err=%v", entries, err)
+	}
+
+	calls = nil
+	if err := mgr.RevokePathACL(t.Context(), "fleet-assistant", resolvedVault); err != nil {
+		t.Fatalf("Linux RevokePathACL failed: %v", err)
+	}
+	var sawRevoke, sawRevokeDefault bool
+	for _, c := range calls {
+		joined := strings.Join(c, " ")
+		if strings.Contains(joined, "setfacl -R -x u:fleet-assistant --") {
+			sawRevoke = true
+		}
+		if strings.Contains(joined, "setfacl -x d:u:fleet-assistant --") {
+			sawRevokeDefault = true
+		}
+	}
+	if !sawRevoke || !sawRevokeDefault {
+		t.Fatalf("expected Linux setfacl -R -x and -x d: calls, got %+v", calls)
 	}
 }

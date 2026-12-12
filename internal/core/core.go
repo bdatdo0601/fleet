@@ -733,7 +733,7 @@ func (f *Fleet) ReadRelease() (*release.Published, error) {
 
 // BinaryForPlatform returns the path, SHA-256 hex, and version for osName/archName if published.
 func (f *Fleet) BinaryForPlatform(osName, archName string) (string, string, string, error) {
-	if osName != "darwin" {
+	if osName != "darwin" && osName != "linux" {
 		return "", "", "", newFleetErr(fmt.Sprintf("unsupported os %q", osName), 400)
 	}
 	if archName != "arm64" && archName != "amd64" {

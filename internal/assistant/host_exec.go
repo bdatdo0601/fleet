@@ -219,15 +219,22 @@ func findSeatbeltBinary() string {
 	return ""
 }
 
-// Available verifies that macOS sandbox-exec is present (never falling back to unsandboxed execution).
+// Available verifies that a supported kernel sandbox binary (macOS sandbox-exec or Linux bwrap) is present.
 func (r *LocalHostExecRunner) Available(_ context.Context) error {
-	if runtime.GOOS != "darwin" {
-		return newErr("host_exec Seatbelt sandboxing is only supported on macOS", http.StatusServiceUnavailable)
+	switch runtime.GOOS {
+	case "darwin":
+		if findSeatbeltBinary() == "" {
+			return newErr("macOS sandbox-exec binary not found; refusing unsandboxed host_exec", http.StatusServiceUnavailable)
+		}
+		return nil
+	case "linux":
+		if findBwrapBinary() == "" {
+			return newErr("Linux bubblewrap (bwrap) binary not found; refusing unsandboxed host_exec", http.StatusServiceUnavailable)
+		}
+		return nil
+	default:
+		return newErr("host_exec sandboxing is only supported on macOS and Linux", http.StatusServiceUnavailable)
 	}
-	if findSeatbeltBinary() == "" {
-		return newErr("macOS sandbox-exec binary not found; refusing unsandboxed host_exec", http.StatusServiceUnavailable)
-	}
-	return nil
 }
 
 func buildSanitizedHostEnv() []string {
@@ -298,10 +305,13 @@ func scrubHostProxyToken(s string, px *EgressProxy) string {
 	return s
 }
 
-// ExecHost runs req inside macOS Seatbelt with sanitized environment, timeout kill, and capped output.
+// ExecHost runs req inside macOS Seatbelt (or Linux bubblewrap) with sanitized environment, timeout kill, and capped output.
 func (r *LocalHostExecRunner) ExecHost(ctx context.Context, req HostExecRequest) (HostExecResult, error) {
 	if err := r.Available(ctx); err != nil {
 		return HostExecResult{}, err
+	}
+	if runtime.GOOS == "linux" {
+		return r.execHostLinux(ctx, req)
 	}
 	sbBin := findSeatbeltBinary()
 	if (req.Command == "" && len(req.Argv) == 0) || (req.Command != "" && len(req.Argv) > 0) {

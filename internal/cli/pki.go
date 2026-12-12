@@ -67,16 +67,6 @@ func installNodeFiles(keyPEM *string, ca, cert, config string, node client.NodeC
 	return err
 }
 
-func (cio *IO) checkLighthouse() {
-	cio.info(fmt.Sprintf("checking the lighthouse (%s) ...", paths.LighthouseIP))
-	err := exec.Command("ping", "-c", "3", "-t", "15", paths.LighthouseIP).Run()
-	if err == nil {
-		cio.printf("    reachable\n")
-	} else {
-		cio.printf("    not reachable yet; see `fleet status` and %s\n", paths.NebulaLogPath)
-	}
-}
-
 func withPassphrase(cio *IO, path string, payload map[string]any, attempts int, out any) error {
 	if attempts <= 0 {
 		attempts = 3

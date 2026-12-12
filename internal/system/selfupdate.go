@@ -218,7 +218,7 @@ func UpdateLighthouseFromRelease(opts LighthouseUpdateOpts) (bool, error) {
 		return false, err
 	}
 	m := latest.Manifest
-	hostKey := release.FleetArtifactKey("darwin", runtime.GOARCH)
+	hostKey := release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH)
 	hostArt, ok := m.Artifact(hostKey)
 	if !ok {
 		return false, fmt.Errorf("release %s has no %s artifact", m.ShortCommit(), hostKey)

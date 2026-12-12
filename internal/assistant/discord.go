@@ -565,7 +565,7 @@ func sendDiscordIdentify(conn *ws.WSConn, tok string) error {
 		"token":   tok,
 		"intents": discordGatewayIntents,
 		"properties": map[string]string{
-			"os":      "darwin",
+			"os":      discordIdentifyOS(),
 			"browser": "fleet",
 			"device":  "fleet-lighthouse",
 		},

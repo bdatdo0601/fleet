@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -25,6 +26,13 @@ const (
 	StandardPathEnv   = paths.StandardPathEnv
 	defaultCmdTimeout = 30 * time.Second
 )
+
+func rootGroupName() string {
+	if runtime.GOOS == "darwin" {
+		return "wheel"
+	}
+	return "root"
+}
 
 func rootIDs() (*int, *int) {
 	if !IsRoot() {
@@ -112,7 +120,7 @@ func Sudo(check bool, args ...string) (string, string, int, error) {
 	return stdout.String(), stderr.String(), code, err
 }
 
-// WriteRootFile writes content to path owned by root:wheel with mode; returns true if content changed.
+// WriteRootFile writes content to path owned by root:wheel (macOS) or root:root (Linux) with mode; returns true if content changed.
 func WriteRootFile(path, content string, mode os.FileMode) (bool, error) {
 	if mode == 0 {
 		mode = 0o644
@@ -141,7 +149,7 @@ func WriteRootFile(path, content string, mode os.FileMode) (bool, error) {
 	if _, _, _, err := Sudo(true, "mkdir", "-p", filepath.Dir(path)); err != nil {
 		return false, err
 	}
-	if _, _, _, err := Sudo(true, "install", "-m", fmt.Sprintf("%o", mode), "-o", "root", "-g", "wheel", tmpName, path); err != nil {
+	if _, _, _, err := Sudo(true, "install", "-m", fmt.Sprintf("%o", mode), "-o", "root", "-g", rootGroupName(), tmpName, path); err != nil {
 		return false, err
 	}
 	return true, nil

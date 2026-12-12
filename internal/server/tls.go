@@ -1,14 +1,10 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,13 +14,11 @@ import (
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/system"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
 
-const (
-	edgeDaemonCacheTTL     = 5 * time.Second
-	edgeDaemonProbeTimeout = 2 * time.Second
-)
+const edgeDaemonCacheTTL = 5 * time.Second
 
 var edgeDaemonCache struct {
 	mu        sync.Mutex
@@ -38,12 +32,7 @@ func isEdgeDaemonLoaded() bool {
 	if !edgeDaemonCache.checkedAt.IsZero() && time.Since(edgeDaemonCache.checkedAt) < edgeDaemonCacheTTL {
 		return edgeDaemonCache.loaded
 	}
-	loaded := false
-	if _, err := os.Stat(filepath.Join("/Library/LaunchDaemons", paths.EdgeLabel+".plist")); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), edgeDaemonProbeTimeout)
-		defer cancel()
-		loaded = exec.CommandContext(ctx, "launchctl", "print", "system/"+paths.EdgeLabel).Run() == nil
-	}
+	loaded := system.DaemonInstalled(paths.EdgeLabel) && system.LaunchdLoaded(paths.EdgeLabel)
 	edgeDaemonCache.checkedAt = time.Now()
 	edgeDaemonCache.loaded = loaded
 	return loaded

@@ -120,14 +120,19 @@ build-release-check-go:
 	ldflags="$(LDFLAGS) -X github.com/bdatdo0601/fleet/internal/version.ReleaseSeq=$$seq"; \
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$$ldflags" -o "$$out/fleet-darwin-arm64" ./cmd/fleet & p1=$$!; \
 	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$$ldflags" -o "$$out/fleet-darwin-amd64" ./cmd/fleet & p2=$$!; \
-	CGO_ENABLED=0 go build -trimpath -o "$$out/release-sign" ./cmd/release-sign & p3=$$!; \
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$$ldflags" -o "$$out/fleet-linux-arm64" ./cmd/fleet & p3=$$!; \
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$$ldflags" -o "$$out/fleet-linux-amd64" ./cmd/fleet & p4=$$!; \
+	CGO_ENABLED=0 go build -trimpath -o "$$out/release-sign" ./cmd/release-sign & p5=$$!; \
 	rc=0; \
 	wait "$$p1" || rc=1; \
 	wait "$$p2" || rc=1; \
 	wait "$$p3" || rc=1; \
+	wait "$$p4" || rc=1; \
+	wait "$$p5" || rc=1; \
 	if [ "$$rc" -ne 0 ]; then exit "$$rc"; fi; \
-	if [ "$$(go env GOOS)" = "darwin" ]; then \
-		"$$out/fleet-darwin-$$(go env GOARCH)" version >/dev/null; \
+	host_os=$$(go env GOOS); \
+	if [ "$$host_os" = "darwin" ] || [ "$$host_os" = "linux" ]; then \
+		"$$out/fleet-$$host_os-$$(go env GOARCH)" version >/dev/null; \
 	fi
 
 build-release-check: web-build build-release-check-go

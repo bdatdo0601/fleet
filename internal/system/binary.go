@@ -141,7 +141,7 @@ func InstallBinaryAtomicForOwner(srcPath, targetPath, symlinkPath, smokeOwner st
 		if copyFileAtomic(targetPath, prevCandidate) == nil {
 			prevPath = prevCandidate
 		} else if !IsRoot() {
-			_, _, rc, _ := Sudo(false, "install", "-m", "755", "-o", "root", "-g", "wheel", targetPath, prevCandidate)
+			_, _, rc, _ := Sudo(false, "install", "-m", "755", "-o", "root", "-g", rootGroupName(), targetPath, prevCandidate)
 			if rc == 0 {
 				prevPath = prevCandidate
 			}
@@ -155,7 +155,7 @@ func InstallBinaryAtomicForOwner(srcPath, targetPath, symlinkPath, smokeOwner st
 			return prevPath, sErr
 		}
 		tmpDst := targetPath + ".new." + randomSuffix()
-		if _, _, _, sErr := Sudo(true, "install", "-m", "755", "-o", "root", "-g", "wheel", srcPath, tmpDst); sErr != nil {
+		if _, _, _, sErr := Sudo(true, "install", "-m", "755", "-o", "root", "-g", rootGroupName(), srcPath, tmpDst); sErr != nil {
 			return prevPath, sErr
 		}
 		if _, _, _, sErr := Sudo(true, "mv", "-f", tmpDst, targetPath); sErr != nil {

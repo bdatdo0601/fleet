@@ -468,14 +468,6 @@ func runOwnerHealthCheck(cio *IO, stamp string, node client.NodeConfig, nodeJust
 	}
 }
 
-func syncMacResolverForPayload(cio *IO, stamp string, payload core.SyncResult) {
-	if resChanged, resAction, rErr := system.SyncMacResolver(paths.ResolverDir, payload.DNSDomain, paths.LighthouseIP); rErr != nil {
-		cio.printf("%s resolver sync warning: %v\n", stamp, rErr)
-	} else if resChanged && resAction != "" {
-		cio.printf("%s updated %s\n", stamp, resAction)
-	}
-}
-
 func syncLighthousePhase(cio *IO, stamp string, node client.NodeConfig, noUpdate, force bool) bool {
 	if handlePendingNebulaRestart(cio, stamp, node) {
 		return true
@@ -659,25 +651,6 @@ func restartStaleLighthouseDaemons(cio *IO, stamp string) {
 	}
 }
 
-// syncNebulaRuntime keeps the root-owned nebula binaries on the compiled-in pin and the fleet nebula
-// LaunchDaemon installed.
-func syncNebulaRuntime(cio *IO, stamp string) error {
-	changed, err := system.EnsureNebula()
-	if err != nil {
-		return err
-	}
-	if changed {
-		cio.printf("%s installed nebula %s\n", stamp, release.Nebula.Version)
-		if system.NebulaLoaded() {
-			return system.RestartService(paths.NebulaLabel)
-		}
-	}
-	if !system.NebulaLoaded() {
-		return system.InstallDaemon(system.NebulaDaemonOpts())
-	}
-	return nil
-}
-
 func cmdStatus(args []string, cio *IO) error {
 	if err := parseFlagsNoPositional("status", args); err != nil {
 		return err
@@ -702,8 +675,8 @@ func cmdStatus(args []string, cio *IO) error {
 		cio.printf("%-44s %s\n", label+":", st)
 	}
 	if isLighthouse {
-		for _, label := range []string{paths.SlackerLabel, paths.EdgeLabel, paths.ProxyLabel} {
-			if _, err := os.Stat(filepath.Join(system.LaunchDaemonsDir, label+".plist")); err == nil {
+		for _, label := range []string{paths.SlackerLabel, paths.EdgeLabel, paths.ProxyLabel, paths.AssistantLabel} {
+			if system.DaemonInstalled(label) {
 				st := "NOT loaded"
 				if system.LaunchdLoaded(label) {
 					st = "loaded"
@@ -713,7 +686,7 @@ func cmdStatus(args []string, cio *IO) error {
 		}
 	}
 	for _, label := range []string{paths.NodeLabel, paths.SlackerWorkerLabel, paths.LegacySandboxAgentLabel} {
-		if _, err := os.Stat(system.LaunchAgentPath(label)); err == nil {
+		if system.UserAgentInstalled(label) {
 			st := "NOT loaded"
 			if system.UserAgentLoaded(label) {
 				st = "loaded"

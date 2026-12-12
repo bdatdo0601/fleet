@@ -18,6 +18,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/ddns"
 	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/system"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
@@ -212,10 +213,10 @@ func installAndStartTLSDaemons(cio *IO, fleet *core.Fleet, cfg tlsdns.Config) er
 	}
 	refreshLighthouseConfigAndNebula(cio, fleet)
 	if cfg.PrivateDNS {
-		if _, _, err := system.SyncMacResolver(paths.ResolverDir, cfg.Domain, paths.LighthouseIP); err != nil {
-			cio.printf("warning: configure local /etc/resolver/%s: %v\n", cfg.Domain, err)
-		} else {
-			cio.info(fmt.Sprintf("configured macOS split-DNS /etc/resolver/%s -> %s", cfg.Domain, paths.LighthouseIP))
+		if changed, action, err := system.SyncLocalResolver(cfg.Domain, paths.LighthouseIP); err != nil {
+			cio.printf("warning: configure local split-DNS for %s: %v\n", cfg.Domain, err)
+		} else if changed && action != "" {
+			cio.info(fmt.Sprintf("configured split-DNS %s -> %s", action, paths.LighthouseIP))
 		}
 	}
 	return nil
@@ -350,11 +351,8 @@ func cmdTLSStatus(args []string, cio *IO) error {
 			cio.printf("certificate:  missing (%s)\n", cmp.Or(errMsg, "none"))
 		}
 	}
-	if _, err := os.Stat(filepath.Join(paths.ResolverDir, domain)); err == nil {
-		cio.printf("mac resolver: /etc/resolver/%s present\n", domain)
-	} else {
-		cio.printf("mac resolver: /etc/resolver/%s missing (run `sudo fleet sync`)\n", domain)
-	}
+	label, detail, _ := system.LocalResolverStatus(domain)
+	cio.printf("%-13s %s\n", label+":", detail)
 	if liveErr, ok := res["live_error"].(string); ok && liveErr != "" {
 		cio.printf("warning:      %s\n", liveErr)
 	}
@@ -411,9 +409,40 @@ func cmdTLSDisable(args []string, cio *IO) error {
 			cio.printf("warning: restart %s: %v\n", paths.ServeLabel, err)
 		}
 	}
-	if _, _, err := system.SyncMacResolver(paths.ResolverDir, "", ""); err != nil {
-		cio.printf("warning: cleanup /etc/resolver: %v\n", err)
+	if _, _, err := system.SyncLocalResolver("", ""); err != nil {
+		cio.printf("warning: cleanup local resolver: %v\n", err)
 	}
 	cio.info("disabled HTTPS edge proxy and private mesh DNS")
+	return nil
+}
+
+func syncMacResolverForPayload(cio *IO, stamp string, payload core.SyncResult) {
+	if resChanged, resAction, rErr := system.SyncLocalResolver(payload.DNSDomain, paths.LighthouseIP); rErr != nil {
+		cio.printf("%s resolver sync warning: %v\n", stamp, rErr)
+	} else if resChanged && resAction != "" {
+		cio.printf("%s updated %s\n", stamp, resAction)
+	}
+}
+
+// syncNebulaRuntime keeps the root-owned nebula binaries on the compiled-in pin and the fleet nebula
+// daemon installed.
+func syncNebulaRuntime(cio *IO, stamp string) error {
+	changed, err := system.EnsureNebula()
+	if err != nil {
+		return err
+	}
+	if changed {
+		nebVer := release.Nebula.Version
+		if pin, pErr := release.NebulaForHost(); pErr == nil {
+			nebVer = pin.Version
+		}
+		cio.printf("%s installed nebula %s\n", stamp, nebVer)
+		if system.NebulaLoaded() {
+			return system.RestartService(paths.NebulaLabel)
+		}
+	}
+	if !system.NebulaLoaded() {
+		return system.InstallDaemon(system.NebulaDaemonOpts())
+	}
 	return nil
 }

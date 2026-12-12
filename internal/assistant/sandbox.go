@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -129,14 +130,6 @@ func (r *LocalSeatbeltRunner) findBinary() string {
 		return r.bin
 	}
 	return ""
-}
-
-// Available checks whether macOS sandbox-exec is present.
-func (r *LocalSeatbeltRunner) Available(_ context.Context) error {
-	if r.findBinary() == "" {
-		return newErr("macOS `sandbox-exec` binary not found at /usr/bin/sandbox-exec", http.StatusServiceUnavailable)
-	}
-	return nil
 }
 
 func sbQuote(s string) string {
@@ -346,8 +339,11 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// ExecLocal executes Command inside Seatbelt confinement with WorkDir as the working directory.
+// ExecLocal executes Command inside Seatbelt (macOS) or bubblewrap (Linux) confinement with WorkDir as the working directory.
 func (r *LocalSeatbeltRunner) ExecLocal(ctx context.Context, opts LocalExecOpts) (SandboxRawResult, error) {
+	if runtime.GOOS == "linux" {
+		return r.execLocalLinux(ctx, opts)
+	}
 	sbBin := r.findBinary()
 	if sbBin == "" {
 		return SandboxRawResult{}, newErr("macOS `sandbox-exec` binary not found", http.StatusServiceUnavailable)
@@ -799,7 +795,7 @@ func ResolveBunBinary(configured string) string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		cands = append(cands, filepath.Join(home, ".bun", "bin", "bun"))
 	}
-	cands = append(cands, "/opt/homebrew/bin/bun", "/usr/local/bin/bun")
+	cands = append(cands, "/opt/homebrew/bin/bun", "/usr/local/bin/bun", "/usr/bin/bun")
 	for _, cand := range cands {
 		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
 			return cand

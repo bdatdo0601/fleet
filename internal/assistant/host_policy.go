@@ -111,7 +111,7 @@ func HostDeniedPaths(ownerHome, stateRoot string) []string {
 	if nebEtc := strings.TrimSpace(paths.NebulaEtc()); nebEtc != "" {
 		denied = append(denied, nebEtc)
 	}
-	denied = append(denied, "/opt/homebrew/etc/nebula", "/Library/Keychains", "/private/etc/master.passwd")
+	denied = append(denied, "/opt/homebrew/etc/nebula", "/Library/Keychains", "/private/etc/master.passwd", "/etc/shadow", "/root")
 	return normalizeStringListOrdered(denied)
 }
 

@@ -66,6 +66,20 @@ func parseDSCLUserShell(out string) string {
 	return ""
 }
 
+func parseGetentPasswdShell(out string) string {
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, ":")
+		if len(fields) >= 7 {
+			return strings.TrimSpace(fields[6])
+		}
+	}
+	return ""
+}
+
 // ResolveUserShell returns the user's configured login shell path.
 func ResolveUserShell(ctx context.Context, username string) string {
 	if username == "" {
@@ -84,6 +98,15 @@ func ResolveUserShell(ctx context.Context, username string) string {
 		out, err := exec.CommandContext(dsclCtx, "dscl", ".", "-read", "/Users/"+username, "UserShell").Output()
 		if err == nil {
 			if sh := parseDSCLUserShell(string(out)); isExecutableFile(sh) {
+				return sh
+			}
+		}
+	} else if runtime.GOOS == "linux" && username != "" {
+		getentCtx, cancel := context.WithTimeout(ctx, dsclTimeout)
+		defer cancel()
+		out, err := exec.CommandContext(getentCtx, "getent", "passwd", username).Output()
+		if err == nil {
+			if sh := parseGetentPasswdShell(string(out)); isExecutableFile(sh) {
 				return sh
 			}
 		}

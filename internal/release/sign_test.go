@@ -31,7 +31,7 @@ func TestSignDirSuccessAndVerification(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	for _, name := range []string{"fleet-darwin-arm64", "fleet-darwin-amd64"} {
+	for _, name := range []string{"fleet-darwin-arm64", "fleet-darwin-amd64", "fleet-linux-arm64", "fleet-linux-amd64"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("binary-"+name), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -69,8 +69,8 @@ func TestSignDirSuccessAndVerification(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyWithKeys failed: %v", err)
 	}
-	if len(got.Artifacts) != 2 {
-		t.Fatalf("expected 2 artifacts, got %d", len(got.Artifacts))
+	if len(got.Artifacts) != 4 {
+		t.Fatalf("expected 4 artifacts, got %d", len(got.Artifacts))
 	}
 }
 
@@ -84,10 +84,12 @@ func TestSignDirRejectsMissingBinaryAndUntrustedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Missing fleet-darwin-amd64 must fail before writing any output files.
+	// Missing fleet-linux-amd64 must fail before writing any output files.
 	missingDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(missingDir, "fleet-darwin-arm64"), []byte("arm64"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"fleet-darwin-arm64", "fleet-darwin-amd64", "fleet-linux-arm64"} {
+		if err := os.WriteFile(filepath.Join(missingDir, name), []byte(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := SignDir(SignDirOptions{
 		Dir:         missingDir,
@@ -98,12 +100,12 @@ func TestSignDirRejectsMissingBinaryAndUntrustedKey(t *testing.T) {
 		MLDSAKey:    mlPrivB64,
 		TrustAnchor: &TrustAnchor{},
 	}); err == nil {
-		t.Fatal("expected error when fleet-darwin-amd64 is missing")
+		t.Fatal("expected error when fleet-linux-amd64 is missing")
 	}
 
 	// Untrusted signing key must be rejected before writing manifest files.
 	untrustedDir := t.TempDir()
-	for _, name := range []string{"fleet-darwin-arm64", "fleet-darwin-amd64"} {
+	for _, name := range []string{"fleet-darwin-arm64", "fleet-darwin-amd64", "fleet-linux-arm64", "fleet-linux-amd64"} {
 		if err := os.WriteFile(filepath.Join(untrustedDir, name), []byte(name), 0o755); err != nil {
 			t.Fatal(err)
 		}

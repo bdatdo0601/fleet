@@ -1,8 +1,10 @@
 package release
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/mldsa"
@@ -194,14 +196,106 @@ func TestExtractNebulaVerifiesZipAndBinaries(t *testing.T) {
 }
 
 func TestPinnedNebulaIsWellFormed(t *testing.T) {
-	if !strings.HasPrefix(Nebula.ZipURL, "https://github.com/slackhq/nebula/releases/download/v"+Nebula.Version+"/") {
-		t.Fatalf("nebula zip URL does not match pinned version: %s", Nebula.ZipURL)
-	}
-	for _, name := range []string{"nebula", "nebula-cert"} {
-		a, ok := Nebula.Binaries[name]
-		if !ok || len(a.SHA256) != 64 || a.Size <= 0 {
-			t.Fatalf("pinned nebula binary %s malformed: %+v", name, a)
+	for _, tc := range []struct {
+		goos, goarch, format string
+	}{
+		{"darwin", "arm64", "zip"},
+		{"darwin", "amd64", "zip"},
+		{"linux", "amd64", "tar.gz"},
+		{"linux", "arm64", "tar.gz"},
+	} {
+		pin, err := NebulaForPlatform(tc.goos, tc.goarch)
+		if err != nil {
+			t.Fatalf("NebulaForPlatform(%s, %s) failed: %v", tc.goos, tc.goarch, err)
 		}
+		if pin.Format != tc.format {
+			t.Fatalf("NebulaForPlatform(%s, %s).Format = %q, want %q", tc.goos, tc.goarch, pin.Format, tc.format)
+		}
+		if !strings.HasPrefix(pin.ZipURL, "https://github.com/slackhq/nebula/releases/download/v"+pin.Version+"/") {
+			t.Fatalf("nebula archive URL does not match pinned version: %s", pin.ZipURL)
+		}
+		if len(pin.ZipSHA256) != 64 {
+			t.Fatalf("nebula archive sha256 malformed: %q", pin.ZipSHA256)
+		}
+		for _, name := range []string{"nebula", "nebula-cert"} {
+			a, ok := pin.Binaries[name]
+			if !ok || len(a.SHA256) != 64 || a.Size <= 0 {
+				t.Fatalf("pinned nebula binary %s/%s %s malformed: %+v", tc.goos, tc.goarch, name, a)
+			}
+		}
+	}
+	if _, err := NebulaForPlatform("windows", "amd64"); err == nil {
+		t.Fatal("expected unsupported platform error")
+	}
+}
+
+func buildNebulaTarGz(t *testing.T, files map[string][]byte) ([]byte, NebulaPin) {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	pin := NebulaPin{Version: "test", Format: "tar.gz", Binaries: map[string]Artifact{}}
+	for name, data := range files {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Mode:     0o755,
+			Size:     int64(len(data)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(name, "/") && !strings.HasPrefix(name, "..") {
+			sum := sha256.Sum256(data)
+			pin.Binaries[name] = Artifact{File: name, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data))}
+		}
+	}
+	_ = tw.Close()
+	_ = gw.Close()
+	zsum := sha256.Sum256(buf.Bytes())
+	pin.ZipSHA256 = hex.EncodeToString(zsum[:])
+	return buf.Bytes(), pin
+}
+
+func TestExtractNebulaTarGzVerifiesArchiveAndRejectsTraversal(t *testing.T) {
+	tgzBytes, pin := buildNebulaTarGz(t, map[string][]byte{
+		"./nebula":      []byte("linux-neb"),
+		"nebula-cert":   []byte("linux-cert"),
+		"../evil":       []byte("nope"),
+		"subdir/nested": []byte("ignored"),
+	})
+	// Re-compute pin for ./nebula normalized to "nebula".
+	nebSum := sha256.Sum256([]byte("linux-neb"))
+	certSum := sha256.Sum256([]byte("linux-cert"))
+	pin.Binaries = map[string]Artifact{
+		"nebula":      {File: "nebula", SHA256: hex.EncodeToString(nebSum[:]), Size: 9},
+		"nebula-cert": {File: "nebula-cert", SHA256: hex.EncodeToString(certSum[:]), Size: 10},
+	}
+
+	outDir := t.TempDir()
+	out, err := ExtractNebula(tgzBytes, pin, outDir)
+	if err != nil || len(out) != 2 {
+		t.Fatalf("ExtractNebula tar.gz = %v, %v", out, err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(outDir), "evil")); !os.IsNotExist(err) {
+		t.Fatalf("traversal entry must not be extracted")
+	}
+
+	badTgz := NebulaPin{Version: pin.Version, Format: "tar.gz", ZipSHA256: strings.Repeat("0", 64), Binaries: pin.Binaries}
+	if _, err := ExtractNebula(tgzBytes, badTgz, t.TempDir()); err == nil {
+		t.Fatal("expected tar.gz sha mismatch")
+	}
+
+	missing := NebulaPin{
+		Version:   pin.Version,
+		Format:    "tar.gz",
+		ZipSHA256: pin.ZipSHA256,
+		Binaries:  map[string]Artifact{"nebula": pin.Binaries["nebula"], "other": {File: "other", SHA256: strings.Repeat("1", 64), Size: 1}},
+	}
+	if _, err := ExtractNebula(tgzBytes, missing, t.TempDir()); err == nil {
+		t.Fatal("expected missing pinned binary to fail")
 	}
 }
 

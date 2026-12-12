@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -307,4 +309,18 @@ func checkLocalDeviceHealth(opts deviceHealthOpts, deps deviceHealthDeps) agents
 
 func reportDeviceHealth(apiURL string, report agents.DeviceHealthReport) error {
 	return client.Call(apiURL, http.MethodPost, "/v1/device/health", report, 5*time.Second, nil, nil)
+}
+
+func (cio *IO) checkLighthouse() {
+	cio.info(fmt.Sprintf("checking the lighthouse (%s) ...", paths.LighthouseIP))
+	timeoutFlag := "-t"
+	if runtime.GOOS == "linux" {
+		timeoutFlag = "-w"
+	}
+	err := exec.Command("ping", "-c", "3", timeoutFlag, "15", paths.LighthouseIP).Run()
+	if err == nil {
+		cio.printf("    reachable\n")
+	} else {
+		cio.printf("    not reachable yet; see `fleet status` and %s\n", paths.NebulaLogPath)
+	}
 }

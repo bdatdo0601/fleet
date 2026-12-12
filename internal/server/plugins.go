@@ -78,7 +78,7 @@ func (m *pluginManager) notifyAssistantPluginsChanged(ctx context.Context) {
 }
 
 func shouldManagePluginUserAgent(stateDir string, inst plugins.InstalledPlugin) bool {
-	if runtime.GOOS != "darwin" || system.IsRoot() {
+	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") || system.IsRoot() {
 		return false
 	}
 	if filepath.Clean(stateDir) != filepath.Clean(paths.StateDir()) {
@@ -118,7 +118,7 @@ func defaultServerRestartPluginAgent(stateDir string, inst plugins.InstalledPlug
 }
 
 func defaultServerUninstallPluginAgent(stateDir, name string) error {
-	if runtime.GOOS != "darwin" || system.IsRoot() {
+	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") || system.IsRoot() {
 		return nil
 	}
 	if filepath.Clean(stateDir) != filepath.Clean(paths.StateDir()) {

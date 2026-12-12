@@ -136,12 +136,12 @@ func TestUpdateLighthouseFromReleaseVerifiesInstallsAndPublishes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hostKey := release.FleetArtifactKey("darwin", runtime.GOARCH)
+	hostKey := release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH)
 	otherArch := "amd64"
 	if runtime.GOARCH == "amd64" {
 		otherArch = "arm64"
 	}
-	files := map[string]string{hostKey: v2, release.FleetArtifactKey("darwin", otherArch): other}
+	files := map[string]string{hostKey: v2, release.FleetArtifactKey(runtime.GOOS, otherArch): other}
 
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	mlPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
@@ -198,7 +198,7 @@ func TestUpdateLighthouseFromReleaseVerifiesInstallsAndPublishes(t *testing.T) {
 	if err != nil || published == nil || published.Manifest == nil || published.Manifest.Seq != 200 {
 		t.Fatalf("expected published verified release seq 200, got %+v err=%v", published, err)
 	}
-	for _, key := range []string{hostKey, release.FleetArtifactKey("darwin", otherArch)} {
+	for _, key := range []string{hostKey, release.FleetArtifactKey(runtime.GOOS, otherArch)} {
 		a := published.Manifest.Artifacts[key]
 		if !release.FileMatches(filepath.Join(releaseDir, a.File), a) {
 			t.Fatalf("published artifact %s does not match manifest", key)
@@ -263,7 +263,7 @@ func TestStageReleaseArtifactsReadableByOwnerUnderRestrictiveUmask(t *testing.T)
 	mlPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 	anchor := &release.TrustAnchor{Ed25519: []ed25519.PublicKey{pub}, MLDSA: []*mldsa.PublicKey{mlPriv.PublicKey()}}
 	gh := newFakeGitHub(t)
-	gh.publish(t, priv, mlPriv, 300, map[string]string{release.FleetArtifactKey("darwin", runtime.GOARCH): bin})
+	gh.publish(t, priv, mlPriv, 300, map[string]string{release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH): bin})
 	fetcher := &release.Fetcher{APIBase: gh.srv.URL, Repo: "o/r", AllowHTTP: true, Anchor: anchor}
 	latest, err := fetcher.FetchLatest(t.Context())
 	if err != nil {
@@ -280,7 +280,7 @@ func TestStageReleaseArtifactsReadableByOwnerUnderRestrictiveUmask(t *testing.T)
 	if fi, err := os.Stat(stage); err != nil || fi.Mode().Perm() != 0o755 {
 		t.Fatalf("stage dir perm = %v err=%v, want 0755", fi.Mode().Perm(), err)
 	}
-	a := latest.Manifest.Artifacts[release.FleetArtifactKey("darwin", runtime.GOARCH)]
+	a := latest.Manifest.Artifacts[release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH)]
 	if fi, err := os.Stat(filepath.Join(stage, a.File)); err != nil || fi.Mode().Perm() != 0o755 {
 		t.Fatalf("staged binary perm = %v err=%v, want 0755", fi.Mode().Perm(), err)
 	}

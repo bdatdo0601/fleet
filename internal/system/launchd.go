@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,16 +20,22 @@ import (
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
-// LaunchdLoaded reports whether system/<label> is currently loaded in launchd.
+// LaunchdLoaded reports whether system/<label> is currently loaded in launchd (or active in systemd on Linux).
 // `launchctl print` of a system job needs no privileges, so it runs directly (a non-interactive sudo
 // would fail for normal users and make `fleet status` report running services as not loaded).
 func LaunchdLoaded(label string) bool {
+	if runtime.GOOS == "linux" {
+		return systemdDaemonLoaded(label)
+	}
 	_, err := runCmdTimeout(nil, "launchctl", "print", "system/"+label)
 	return err == nil
 }
 
-// RestartService kickstarts a launchd system service and returns any error.
+// RestartService kickstarts a launchd system service (or restarts the systemd unit on Linux) and returns any error.
 func RestartService(label string) error {
+	if runtime.GOOS == "linux" {
+		return systemdRestartService(label)
+	}
 	_, stderrStr, rc, err := Sudo(false, "launchctl", "kickstart", "-k", "system/"+label)
 	if err != nil || rc != 0 {
 		return fmt.Errorf("launchctl kickstart system/%s failed: %w (%s)", label, err, strings.TrimSpace(stderrStr))
@@ -36,8 +43,11 @@ func RestartService(label string) error {
 	return nil
 }
 
-// Reload sends SIGHUP to a launchd system service for live configuration reloads.
+// Reload sends SIGHUP to a launchd/systemd system service for live configuration reloads.
 func Reload(label string) error {
+	if runtime.GOOS == "linux" {
+		return systemdReloadService(label)
+	}
 	_, stderrStr, rc, err := Sudo(false, "launchctl", "kill", "HUP", "system/"+label)
 	if err != nil || rc != 0 {
 		return fmt.Errorf("launchctl kill HUP system/%s failed: %w (%s)", label, err, strings.TrimSpace(stderrStr))
@@ -174,12 +184,17 @@ func BuildDaemonPlist(opts DaemonOpts) (string, error) {
 	}), nil
 }
 
-// BuildAgentPlist renders a valid Apple XML plist for a per-user LaunchAgent.
-func BuildAgentPlist(opts AgentOpts) (string, error) {
+func resolveCurrentHome() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		home = os.Getenv("HOME")
 	}
+	return home
+}
+
+// BuildAgentPlist renders a valid Apple XML plist for a per-user LaunchAgent.
+func BuildAgentPlist(opts AgentOpts) (string, error) {
+	home := resolveCurrentHome()
 	if home == "" {
 		return "", fmt.Errorf("cannot determine user home directory")
 	}
@@ -256,8 +271,11 @@ func reloadDaemon(label, plistPath string) error {
 	)
 }
 
-// InstallDaemon writes the LaunchDaemon plist and loads/restarts it in launchd.
+// InstallDaemon writes the LaunchDaemon plist (or systemd units on Linux) and loads/restarts it.
 func InstallDaemon(opts DaemonOpts) error {
+	if runtime.GOOS == "linux" {
+		return installSystemdDaemon(opts)
+	}
 	plist, err := BuildDaemonPlist(opts)
 	if err != nil {
 		return err
@@ -457,8 +475,11 @@ func InstallProxyDaemon(binPath, username, stateDir, workDir string) error {
 	})
 }
 
-// StartDaemon kickstarts or bootstraps a system LaunchDaemon.
+// StartDaemon kickstarts or bootstraps a system daemon.
 func StartDaemon(label string) error {
+	if runtime.GOOS == "linux" {
+		return systemdStartDaemon(label)
+	}
 	plistPath := filepath.Join(LaunchDaemonsDir, label+".plist")
 	if LaunchdLoaded(label) {
 		return RestartService(label)
@@ -469,8 +490,11 @@ func StartDaemon(label string) error {
 	return reloadDaemon(label, plistPath)
 }
 
-// StopDaemon boots out a system LaunchDaemon without removing its plist.
+// StopDaemon stops a system daemon without removing its definition file.
 func StopDaemon(label string) error {
+	if runtime.GOOS == "linux" {
+		return systemdStopDaemon(label)
+	}
 	if !LaunchdLoaded(label) {
 		return nil
 	}
@@ -484,8 +508,11 @@ func StopDaemon(label string) error {
 	return nil
 }
 
-// UninstallDaemon stops and removes a system LaunchDaemon plist.
+// UninstallDaemon stops and removes a system daemon definition file.
 func UninstallDaemon(label string) error {
+	if runtime.GOOS == "linux" {
+		return systemdUninstallDaemon(label)
+	}
 	if err := StopDaemon(label); err != nil {
 		return err
 	}
@@ -507,27 +534,30 @@ func launchAgentDomain() string {
 	return fmt.Sprintf("gui/%d", os.Getuid())
 }
 
-// LaunchAgentPath returns the per-user LaunchAgent plist path for label.
+// LaunchAgentPath returns the per-user service path (LaunchAgent plist on macOS, systemd user unit on Linux).
 func LaunchAgentPath(label string) string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		home = os.Getenv("HOME")
+	home := resolveCurrentHome()
+	if runtime.GOOS == "linux" {
+		return filepath.Join(home, ".config", "systemd", "user", systemdServiceName(label))
 	}
 	return filepath.Join(home, "Library", "LaunchAgents", label+".plist")
 }
 
-// UserAgentLoaded reports whether gui/<uid>/<label> is currently loaded in launchd.
+// UserAgentLoaded reports whether the per-user service is currently active.
 func UserAgentLoaded(label string) bool {
+	if runtime.GOOS == "linux" {
+		return systemdUserAgentLoaded(label)
+	}
 	_, err := runCmdTimeout(nil, "launchctl", "print", launchAgentDomain()+"/"+label)
 	return err == nil
 }
 
-// InstallUserAgent writes the per-user LaunchAgent plist and bootstraps it in gui/<uid>.
+// InstallUserAgent writes the per-user service file and starts it.
 func InstallUserAgent(opts AgentOpts) error {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		home = os.Getenv("HOME")
+	if runtime.GOOS == "linux" {
+		return systemdInstallUserAgent(opts)
 	}
+	home := resolveCurrentHome()
 	if opts.Shell == "" {
 		opts.Shell = paths.ResolveUserShell(context.Background(), "")
 	}
@@ -572,8 +602,11 @@ func reloadUserAgent(label, plistPath string) error {
 	)
 }
 
-// StartUserAgent kickstarts or bootstraps a per-user LaunchAgent.
+// StartUserAgent starts or restarts a per-user service.
 func StartUserAgent(label string) error {
+	if runtime.GOOS == "linux" {
+		return systemdStartUserAgent(label)
+	}
 	domain := launchAgentDomain()
 	if UserAgentLoaded(label) {
 		if out, err := runCmdTimeout(nil, "launchctl", "kickstart", "-k", domain+"/"+label); err != nil {
@@ -588,8 +621,11 @@ func StartUserAgent(label string) error {
 	return reloadUserAgent(label, plistPath)
 }
 
-// StopUserAgent boots out a per-user LaunchAgent without removing its plist.
+// StopUserAgent stops a per-user service without removing its unit/plist.
 func StopUserAgent(label string) error {
+	if runtime.GOOS == "linux" {
+		return systemdStopUserAgent(label)
+	}
 	if !UserAgentLoaded(label) {
 		return nil
 	}
@@ -601,8 +637,11 @@ func StopUserAgent(label string) error {
 	return nil
 }
 
-// UninstallUserAgent stops and removes a per-user LaunchAgent plist.
+// UninstallUserAgent stops and removes a per-user service definition.
 func UninstallUserAgent(label string) error {
+	if runtime.GOOS == "linux" {
+		return systemdUninstallUserAgent(label)
+	}
 	if err := StopUserAgent(label); err != nil {
 		return err
 	}
@@ -613,8 +652,11 @@ func UninstallUserAgent(label string) error {
 	return nil
 }
 
-// UninstallUserAgentForOwner stops and removes a logged-in user's LaunchAgent plist for owner.
+// UninstallUserAgentForOwner stops and removes a logged-in user's service definition for owner.
 func UninstallUserAgentForOwner(owner, label string) (bool, error) {
+	if runtime.GOOS == "linux" {
+		return systemdUninstallUserAgentForOwner(owner, label)
+	}
 	if owner == "" || owner == "root" || label == "" {
 		return false, nil
 	}
@@ -706,14 +748,20 @@ func startedBeforeBinary(procStart, modTime time.Time) bool {
 	return procStart.Before(modTime.Truncate(time.Second))
 }
 
-// RestartStaleDaemons kickstarts each loaded system LaunchDaemon whose process started before binPath was
+// RestartStaleDaemons restarts each loaded system daemon whose process started before binPath was
 // replaced. It covers the case where the binary changed without the updater restarting the daemons
 // (for example a manual install), so long-running daemons never keep serving an old binary.
 func RestartStaleDaemons(binPath string, labels ...string) ([]string, error) {
 	var restarted []string
 	var errs []error
 	for _, label := range labels {
-		if !launchdJobOlderThan("system/"+label, binPath) {
+		stale := false
+		if runtime.GOOS == "linux" {
+			stale = systemdJobOlderThan(false, "", label, binPath)
+		} else {
+			stale = launchdJobOlderThan("system/"+label, binPath)
+		}
+		if !stale {
 			continue
 		}
 		if err := RestartService(label); err != nil {
@@ -725,8 +773,11 @@ func RestartStaleDaemons(binPath string, labels ...string) ([]string, error) {
 	return restarted, errors.Join(errs...)
 }
 
-// RestartStaleUserAgent kickstarts gui/<uid>/<label> if it is running a process started before binPath's modtime.
+// RestartStaleUserAgent restarts the user service if it is running a process started before binPath's modtime.
 func RestartStaleUserAgent(owner, label, binPath string) (bool, error) {
+	if runtime.GOOS == "linux" {
+		return systemdRestartStaleUserAgent(owner, label, binPath)
+	}
 	target, stale := userAgentNeedsRestart(owner, label, binPath)
 	if !stale {
 		return false, nil

@@ -362,10 +362,14 @@ func TestAssistantPermissionsEndpointsCRUD(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		bridge.ACL = &system.ACLManager{
 			Run: func(_ context.Context, name string, _ ...string) ([]byte, error) {
-				if name == "ls" {
+				switch name {
+				case "ls":
 					return []byte("drwxr-xr-x 2 user group 64 Dec 8 15:00 shared-notes\n"), nil
+				case "getfacl":
+					return []byte("user::rwx\ngroup::r-x\nother::r-x\n"), nil
+				default:
+					return nil, nil
 				}
-				return nil, nil
 			},
 		}
 	}

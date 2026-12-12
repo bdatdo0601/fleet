@@ -102,6 +102,15 @@ func TestParseDSCLUserShell(t *testing.T) {
 	}
 }
 
+func TestParseGetentPasswdShell(t *testing.T) {
+	if got := parseGetentPasswdShell("alice:x:1000:1000:Alice:/home/alice:/bin/bash\n"); got != "/bin/bash" {
+		t.Fatalf("parseGetentPasswdShell = %q, want /bin/bash", got)
+	}
+	if got := parseGetentPasswdShell("badline"); got != "" {
+		t.Fatalf("parseGetentPasswdShell(bad) = %q, want empty", got)
+	}
+}
+
 func TestLoginShellPathFromDotfiles(t *testing.T) {
 	if _, err := os.Stat("/bin/zsh"); err != nil {
 		t.Skip("/bin/zsh not installed")
