@@ -67,8 +67,8 @@ func TestPreparePersesConfigAndSyncPluginDashboards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(cfgBytes), "127.0.0.0/8") {
-		t.Fatalf("expected allowed_networks loopback in config.yaml: %s", string(cfgBytes))
+	if !strings.Contains(string(cfgBytes), "127.0.0.0/8") || !strings.Contains(string(cfgBytes), "case_sensitive: true") {
+		t.Fatalf("expected allowed_networks loopback and case_sensitive in config.yaml: %s", string(cfgBytes))
 	}
 
 	dashFiles := []string{
@@ -466,7 +466,7 @@ func TestPersesProvisionsAllDashboards(t *testing.T) {
 
 	listenAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	var logBuf syncedLogBuf
-	cmd := exec.Command(persesBin, "--config="+files.ConfigPath, "--web.listen-address="+listenAddr, "--log.level=debug")
+	cmd := exec.Command(persesBin, "--config="+files.ConfigPath, "--web.listen-address="+listenAddr)
 	cmd.Stdout = &logBuf
 	cmd.Stderr = &logBuf
 	if err := cmd.Start(); err != nil {
@@ -497,7 +497,7 @@ func TestPersesProvisionsAllDashboards(t *testing.T) {
 	var gotDash []apiResource
 	var lastStatus int
 	var lastBody string
-	deadline := time.Now().Add(45 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	client := &http.Client{Timeout: 2 * time.Second}
 	for {
 		select {
@@ -522,7 +522,7 @@ func TestPersesProvisionsAllDashboards(t *testing.T) {
 			t.Fatalf("timed out waiting for %d dashboards (got %d, last_status=%d last_body=%q, plugins=%v, db=%v):\n%s",
 				len(wantDash), len(gotDash), lastStatus, lastBody, pluginsList, dbList, logBuf.String())
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 
 	seen := make(map[string]bool, len(gotDash))

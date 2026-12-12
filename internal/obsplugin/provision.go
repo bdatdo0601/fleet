@@ -66,6 +66,7 @@ database:
   file:
     folder: %q
     extension: json
+    case_sensitive: true
 `, pluginDir, archiveDir, provDir, filepath.Join(baseDir, "db"))
 
 	configPath := filepath.Join(baseDir, "config.yaml")
