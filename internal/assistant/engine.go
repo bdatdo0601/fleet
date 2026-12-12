@@ -118,6 +118,7 @@ type turnOptions struct {
 	ResumeSkipCallID        string
 	UntrustedEvent          bool
 	UntrustedEventSet       bool
+	UntrustedEvents         []UntrustedEventRef
 	DisableHostTools        bool
 	FinalizeRunState        *AssistantRun
 	FinalizeRunStatus       string
@@ -376,11 +377,13 @@ func (e *Engine) runCatalogNotifier(ctx context.Context) {
 }
 
 type codeApprovalDecision struct {
-	Approved       bool
-	Scope          string
-	Choice         string
-	Note           string
-	ApprovalTicket string
+	Approved        bool
+	Scope           string
+	Choice          string
+	Note            string
+	ApprovalTicket  string
+	TrustEvent      bool
+	TrustEventScope string
 }
 
 // Open initializes assistant.db, assistant.json, and the default Obsidian/assistant vault directory.
@@ -1528,90 +1531,6 @@ func (e *Engine) deliverCodeApprovalDecision(approvalID string, dec codeApproval
 	default:
 	}
 	return true
-}
-
-func (e *Engine) activateApprovedScopeGrant(apr Approval, cleanScope, storedNote string) {
-	if apr.UntrustedTurn || apr.RiskLevel == "model" || isOnceOnlyRiskLevel(apr.RiskLevel) || cleanScope == HostExecScopeOnce {
-		return
-	}
-	dom := cmp.Or(strings.TrimSpace(apr.Domain), hitlDomainForRisk(apr.RiskLevel))
-	if dom == "" || dom == "host" {
-		return
-	}
-	grantedBy := "web"
-	if strings.Contains(strings.ToLower(storedNote), "discord") {
-		grantedBy = "discord"
-	}
-	grantPurpose := truncateText(apr.Summary, 160)
-	_, _ = e.GrantAuth(apr.ChannelID, apr.TopicID, dom, cleanScope, grantPurpose, apr.ID, grantedBy)
-}
-
-// DecideApprovalWithScope resolves a pending HITL approval with an optional scope ("once", "topic", "ttl_15m", "ttl_30m", "ttl_2h", or "session") or elicitation choice.
-func (e *Engine) DecideApprovalWithScope(id string, approve bool, scope, note string) (Approval, error) {
-	return e.DecideApprovalWithTicket(id, approve, scope, note, "")
-}
-
-// DecideApprovalWithTicket resolves a pending HITL approval and attaches an optional owner-signed approvalTicket.
-func (e *Engine) DecideApprovalWithTicket(id string, approve bool, scope, note, approvalTicket string) (Approval, error) {
-	rawChoice := strings.TrimSpace(scope)
-	cleanScope := strings.ToLower(rawChoice)
-	switch cleanScope {
-	case "topic", AuthGrantModeTTL15m, AuthGrantModeTTL30m, AuthGrantModeTTL2h, AuthGrantModeSession:
-	default:
-		cleanScope = HostExecScopeOnce
-	}
-	storedNote := strings.TrimSpace(note)
-	if storedNote == "" {
-		if approve && cleanScope != HostExecScopeOnce {
-			storedNote = "scope:" + cleanScope
-		} else if rawChoice != "" && cleanScope == HostExecScopeOnce && !strings.EqualFold(rawChoice, HostExecScopeOnce) {
-			storedNote = "choice:" + rawChoice
-		}
-	}
-	apr, err := e.store.DecideApproval(id, approve, storedNote)
-	if err != nil {
-		return Approval{}, err
-	}
-	if approve {
-		e.activateApprovedScopeGrant(apr, cleanScope, storedNote)
-	}
-	receiptSource := "web"
-	if strings.Contains(strings.ToLower(storedNote), "discord") {
-		receiptSource = "discord"
-	}
-	_, _ = e.RecordReadReceipt(ReadReceiptInput{
-		Source:      receiptSource,
-		ChannelID:   apr.ChannelID,
-		TopicID:     apr.TopicID,
-		ApprovalIDs: []string{apr.ID},
-	})
-	e.publishEvent(StreamEvent{Type: "approval_decided", ChannelID: apr.ChannelID, TopicID: apr.TopicID, Data: apr})
-	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: apr.ChannelID, TopicID: apr.TopicID})
-	e.PublishAttentionUpdated("approval", "", "")
-	if e.deliverCodeApprovalDecision(apr.ID, codeApprovalDecision{
-		Approved:       approve,
-		Scope:          cleanScope,
-		Choice:         rawChoice,
-		Note:           storedNote,
-		ApprovalTicket: strings.TrimSpace(approvalTicket),
-	}) {
-		return apr, nil
-	}
-	payload := map[string]any{
-		"approval_id": apr.ID,
-		"approved":    approve,
-		"scope":       cleanScope,
-		"choice":      rawChoice,
-	}
-	if cleanTicket := strings.TrimSpace(approvalTicket); cleanTicket != "" {
-		payload["approval_ticket"] = cleanTicket
-	}
-	_, _, err = e.store.EnqueueInboxTopic(apr.ChannelID, apr.TopicID, "approval", "apr:"+apr.ID, payload, "")
-	if err != nil {
-		return Approval{}, err
-	}
-	e.notify()
-	return apr, nil
 }
 
 func (e *Engine) cancelPendingApprovals(aprs []Approval, note string) {
@@ -2787,6 +2706,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		}
 	}
 	untrustedEv, untrustedEvSet := payload["untrusted_event"].(bool)
+	untrustedEvents := extractUntrustedEventRefsFromPayload(payload)
 	return e.runAgentTurn(ctx, cfg, *ch, ev.Source, userText, ev.ModelOverride, turnOptions{
 		EventID:                 ev.ID,
 		TopicID:                 topicID,
@@ -2814,6 +2734,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		ResumeRunID:             resumeRunID,
 		UntrustedEvent:          untrustedEv,
 		UntrustedEventSet:       untrustedEvSet,
+		UntrustedEvents:         untrustedEvents,
 	})
 }
 
@@ -2964,6 +2885,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 	}
 	resumeSkipCallID := e.recordCodeApprovalOutcome(apr, ephemeral, toolSummary)
 	resumeModel := e.store.GetMessageModel(apr.MessageID)
+	resumeUntrusted, resumeUntrustedEvents := approvalResumeUntrustedState(apr, payload)
 	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
 		EventID:             eventID,
 		TopicID:             apr.TopicID,
@@ -2976,8 +2898,9 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 		ResumeRunID:         apr.RunID,
 		ResumeRunRound:      apr.RunRound,
 		ResumeSkipCallID:    resumeSkipCallID,
-		UntrustedEvent:      apr.UntrustedTurn,
+		UntrustedEvent:      resumeUntrusted,
 		UntrustedEventSet:   true,
+		UntrustedEvents:     resumeUntrustedEvents,
 		DisableHostTools:    bgOrigin,
 	})
 }
@@ -3094,6 +3017,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 	var toolSummary string
 	var ephemeral *ephemeralToolResult
 
+	resumeUntrusted, resumeUntrustedEvents := approvalResumeUntrustedState(apr, payload)
 	switch {
 	case apr.Status == "executed":
 		if apr.ResultJSON == "chained confirmation" && apr.RunID != "" && e.store != nil {
@@ -3107,7 +3031,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 	case apr.Status == "failed":
 		toolSummary = fmt.Sprintf("Confirmed action `%s` failed: %s", toolLabel, truncateText(apr.ResultJSON, 600))
 	case apr.Status == "approved" && !strings.HasPrefix(strings.ToUpper(choice), "DENY_"):
-		chainedPause, summary, eph, chainErr := e.executeApprovedMCPElicitationResume(ctx, cfg, ch, eventID, apr, challenge, choice, resumeModel, resumeAutoApprove, bgOrigin)
+		chainedPause, summary, eph, chainErr := e.executeApprovedMCPElicitationResume(ctx, cfg, ch, eventID, apr, challenge, choice, resumeModel, resumeAutoApprove, bgOrigin, resumeUntrusted, resumeUntrustedEvents)
 		if chainedPause {
 			return chainErr
 		}
@@ -3133,8 +3057,9 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		ResumeRunID:         apr.RunID,
 		ResumeRunRound:      apr.RunRound,
 		ResumeSkipCallID:    resumeSkipCallID,
-		UntrustedEvent:      apr.UntrustedTurn,
+		UntrustedEvent:      resumeUntrusted,
 		UntrustedEventSet:   true,
+		UntrustedEvents:     resumeUntrustedEvents,
 		DisableHostTools:    bgOrigin,
 	})
 }
@@ -3147,7 +3072,8 @@ func (e *Engine) executeApprovedMCPElicitationResume(
 	apr *Approval,
 	challenge MCPElicitationChallenge,
 	choice, resumeModel string,
-	resumeAutoApprove, bgOrigin bool,
+	resumeAutoApprove, bgOrigin, resumeUntrusted bool,
+	resumeUntrustedEvents []UntrustedEventRef,
 ) (bool, string, *ephemeralToolResult, error) {
 	toolLabel := cmp.Or(challenge.FullToolName, apr.ToolName)
 	if e.mcp == nil {
@@ -3176,8 +3102,9 @@ func (e *Engine) executeApprovedMCPElicitationResume(
 				ResumeRunID:       apr.RunID,
 				ResumeRunRound:    apr.RunRound,
 				ResumeSkipCallID:  apr.CallID,
-				UntrustedEvent:    apr.UntrustedTurn,
+				UntrustedEvent:    resumeUntrusted,
 				UntrustedEventSet: true,
+				UntrustedEvents:   resumeUntrustedEvents,
 				DisableHostTools:  bgOrigin,
 			})
 		}
@@ -3222,6 +3149,7 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 	scope, _ := payload["scope"].(string)
 	isTopic := strings.EqualFold(scope, "topic") || strings.Contains(apr.DecisionNote, "scope:topic")
 	frontierModel := cmp.Or(args.FrontierModel, cfg.Models.Frontier)
+	resumeUntrusted, resumeUntrustedEvents := approvalResumeUntrustedState(apr, payload)
 
 	switch apr.Status {
 	case "approved":
@@ -3252,8 +3180,9 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 			AutoApprove:       resumeAutoApprove,
 			TriggerSource:     "approval",
 			TriggerUserText:   args.OriginalPrompt,
-			UntrustedEvent:    apr.UntrustedTurn,
+			UntrustedEvent:    resumeUntrusted,
 			UntrustedEventSet: true,
+			UntrustedEvents:   resumeUntrustedEvents,
 		})
 	}
 	return e.runAgentTurn(ctx, cfg, ch, "chat", args.OriginalPrompt, frontierModel, turnOptions{
@@ -3264,8 +3193,9 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 		AutoApprove:       resumeAutoApprove,
 		TriggerSource:     "approval",
 		TriggerUserText:   args.OriginalPrompt,
-		UntrustedEvent:    apr.UntrustedTurn,
+		UntrustedEvent:    resumeUntrusted,
 		UntrustedEventSet: true,
+		UntrustedEvents:   resumeUntrustedEvents,
 	})
 }
 
@@ -3862,6 +3792,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		DisableHostTools:  disableHostTools,
 		UntrustedEvent:    opts.UntrustedEvent,
 		UntrustedEventSet: opts.UntrustedEventSet,
+		UntrustedEvents:   opts.UntrustedEvents,
 		SandboxMode:       opts.SandboxMode,
 		Widgets:           &ts.widgets,
 		Published:         &publishedPathTracker{},
@@ -5706,6 +5637,7 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 			BypassHITL:        true,
 			UntrustedEvent:    opts.UntrustedEvent,
 			UntrustedEventSet: opts.UntrustedEventSet,
+			UntrustedEvents:   opts.UntrustedEvents,
 			DisableHostTools:  opts.DisableHostTools,
 			Widgets:           &extraWidgets,
 		})
@@ -5749,6 +5681,7 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 		ResumeSkipCallID:    resumeSkipCallID,
 		UntrustedEvent:      opts.UntrustedEvent,
 		UntrustedEventSet:   opts.UntrustedEventSet,
+		UntrustedEvents:     opts.UntrustedEvents,
 		DisableHostTools:    opts.DisableHostTools,
 	})
 }
@@ -5776,17 +5709,18 @@ func (e *Engine) pauseForApprovalLockedFallback(ctx context.Context, ch Channel,
 		CostUSD:          usage.CostUSD,
 		Widgets:          widgets,
 	}, Approval{
-		ChannelID:     ch.ID,
-		TopicID:       opts.TopicID,
-		RunID:         opts.ResumeRunID,
-		RunRound:      opts.ResumeRunRound,
-		CallID:        aprErr.CallID,
-		ToolName:      aprErr.ToolName,
-		ServerName:    aprErr.ServerName,
-		ArgsJSON:      aprErr.ArgsJSON,
-		Summary:       aprErr.Summary,
-		RiskLevel:     aprErr.RiskLevel,
-		UntrustedTurn: opts.UntrustedEvent,
+		ChannelID:       ch.ID,
+		TopicID:         opts.TopicID,
+		RunID:           opts.ResumeRunID,
+		RunRound:        opts.ResumeRunRound,
+		CallID:          aprErr.CallID,
+		ToolName:        aprErr.ToolName,
+		ServerName:      aprErr.ServerName,
+		ArgsJSON:        aprErr.ArgsJSON,
+		Summary:         aprErr.Summary,
+		RiskLevel:       aprErr.RiskLevel,
+		UntrustedTurn:   opts.UntrustedEvent,
+		UntrustedEvents: approvalUntrustedEventsForTurn(opts),
 	})
 	if err != nil {
 		return err

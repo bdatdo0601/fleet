@@ -837,7 +837,6 @@ func (e *Engine) emitConversationReconcileAmbiguityEvent(
 			"decision":              decision,
 			"p_ambiguous":           pAmbig,
 			"top_prob":              topProb,
-			"untrusted_event":       !trusted,
 			"prompt":                prompt,
 			"conversation_bindings": []TopicBinding{binding},
 			"conversation": map[string]any{
@@ -853,6 +852,7 @@ func (e *Engine) emitConversationReconcileAmbiguityEvent(
 			},
 		},
 	}
+	setPayloadEventTrust(ambigEv.Payload, trusted, untrustedEventRefsForEvent(ev))
 	e.HandleBusEvent(ctx, ambigEv)
 }
 
@@ -890,10 +890,10 @@ func (e *Engine) enqueueConversationAmbiguityEscalation(
 		"event_id":              ev.ID,
 		"event_type":            cmp.Or(ev.Type, "conversation.ambiguous"),
 		"subject":               cmp.Or(ev.Subject, binding.Subject),
-		"untrusted_event":       !trusted,
 		"prompt":                prompt,
 		"conversation_bindings": []TopicBinding{binding},
 	}
+	setPayloadEventTrust(payload, trusted, untrustedEventRefsForEvent(ev))
 	if inboxEv, ins, err := e.store.EnqueueInboxTopic(top.ChannelID, top.ID, "event", dedupeKey, payload, ""); err == nil && ins {
 		_ = e.recordEscalatedDigest(top.ChannelID, top.ID, inboxEv.ID, "conversation_ambiguous", []events.Event{ev})
 		e.routerMu.Lock()

@@ -29,34 +29,35 @@ const (
 
 // DigestItem represents a coalesced background digest ledger entry surfaced in the Inbox modal for user review or escalation.
 type DigestItem struct {
-	ID                 string         `json:"id"`
-	Category           string         `json:"category"`
-	SuggestedChannel   string         `json:"suggested_channel"`
-	Subject            string         `json:"subject,omitempty"`
-	Title              string         `json:"title"`
-	Summary            string         `json:"summary,omitempty"`
-	Bullets            []string       `json:"bullets,omitempty"`
-	EventIDs           []int64        `json:"event_ids,omitempty"`
-	EventCount         int            `json:"event_count"`
-	SessionID          string         `json:"session_id,omitempty"`
-	Repo               string         `json:"repo,omitempty"`
-	Severity           string         `json:"severity"`
-	Status             string         `json:"status"`
-	ReadAt             string         `json:"read_at,omitempty"`
-	ReadSource         string         `json:"read_source,omitempty"`
-	EscalatedChannel   string         `json:"escalated_channel,omitempty"`
-	EscalatedTopicID   string         `json:"escalated_topic_id,omitempty"`
-	EscalatedInboxID   int64          `json:"escalated_inbox_id,omitempty"`
-	DispositionReason  string         `json:"disposition_reason,omitempty"`
-	Trusted            *bool          `json:"trusted,omitempty"`
-	ReviewedEventCount int            `json:"reviewed_event_count,omitempty"`
-	LastReviewedAt     string         `json:"last_reviewed_at,omitempty"`
-	HoldUntil          string         `json:"hold_until,omitempty"`
-	TriageNote         string         `json:"triage_note,omitempty"`
-	BriefingMessageID  int64          `json:"briefing_message_id,omitempty"`
-	Bindings           []TopicBinding `json:"bindings,omitempty"`
-	CreatedAt          string         `json:"created_at"`
-	UpdatedAt          string         `json:"updated_at"`
+	ID                 string              `json:"id"`
+	Category           string              `json:"category"`
+	SuggestedChannel   string              `json:"suggested_channel"`
+	Subject            string              `json:"subject,omitempty"`
+	Title              string              `json:"title"`
+	Summary            string              `json:"summary,omitempty"`
+	Bullets            []string            `json:"bullets,omitempty"`
+	EventIDs           []int64             `json:"event_ids,omitempty"`
+	EventCount         int                 `json:"event_count"`
+	SessionID          string              `json:"session_id,omitempty"`
+	Repo               string              `json:"repo,omitempty"`
+	Severity           string              `json:"severity"`
+	Status             string              `json:"status"`
+	ReadAt             string              `json:"read_at,omitempty"`
+	ReadSource         string              `json:"read_source,omitempty"`
+	EscalatedChannel   string              `json:"escalated_channel,omitempty"`
+	EscalatedTopicID   string              `json:"escalated_topic_id,omitempty"`
+	EscalatedInboxID   int64               `json:"escalated_inbox_id,omitempty"`
+	DispositionReason  string              `json:"disposition_reason,omitempty"`
+	Trusted            *bool               `json:"trusted,omitempty"`
+	ReviewedEventCount int                 `json:"reviewed_event_count,omitempty"`
+	LastReviewedAt     string              `json:"last_reviewed_at,omitempty"`
+	HoldUntil          string              `json:"hold_until,omitempty"`
+	TriageNote         string              `json:"triage_note,omitempty"`
+	BriefingMessageID  int64               `json:"briefing_message_id,omitempty"`
+	Bindings           []TopicBinding      `json:"bindings,omitempty"`
+	UntrustedEvents    []UntrustedEventRef `json:"untrusted_events,omitempty"`
+	CreatedAt          string              `json:"created_at"`
+	UpdatedAt          string              `json:"updated_at"`
 }
 
 // IsTrusted reports whether all events coalesced into this digest item came from trusted sources.
@@ -87,18 +88,18 @@ type DigestPage struct {
 
 const digestSelectCols = `id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json,
 	event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason,
-	trusted, reviewed_event_count, last_reviewed_at, hold_until, triage_note, briefing_message_id, bindings_json, created_at, updated_at`
+	trusted, reviewed_event_count, last_reviewed_at, hold_until, triage_note, briefing_message_id, bindings_json, untrusted_events_json, created_at, updated_at`
 
 func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error) {
 	var d DigestItem
-	var bulletsJSON, eventIDsJSON, bindingsJSON string
+	var bulletsJSON, eventIDsJSON, bindingsJSON, untrustedEvJSON string
 	var trustedInt int
 	if err := scanner.Scan(
 		&d.ID, &d.Category, &d.SuggestedChannel, &d.Subject, &d.Title, &d.Summary,
 		&bulletsJSON, &eventIDsJSON, &d.EventCount, &d.SessionID, &d.Repo, &d.Severity,
 		&d.Status, &d.ReadAt, &d.ReadSource, &d.EscalatedChannel, &d.EscalatedTopicID,
 		&d.EscalatedInboxID, &d.DispositionReason,
-		&trustedInt, &d.ReviewedEventCount, &d.LastReviewedAt, &d.HoldUntil, &d.TriageNote, &d.BriefingMessageID, &bindingsJSON,
+		&trustedInt, &d.ReviewedEventCount, &d.LastReviewedAt, &d.HoldUntil, &d.TriageNote, &d.BriefingMessageID, &bindingsJSON, &untrustedEvJSON,
 		&d.CreatedAt, &d.UpdatedAt,
 	); err != nil {
 		return DigestItem{}, err
@@ -114,6 +115,7 @@ func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error)
 	if strings.TrimSpace(bindingsJSON) != "" {
 		_ = json.Unmarshal([]byte(bindingsJSON), &d.Bindings)
 	}
+	d.UntrustedEvents = unmarshalUntrustedEventsJSON(untrustedEvJSON)
 	return d, nil
 }
 
@@ -235,47 +237,10 @@ func (s *Store) UpsertDigestItem(item DigestItem) (DigestItem, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	coalesceQuery := ""
-	switch {
-	case item.Subject != "" && item.Status == DigestStatusUnread && item.ReadAt == "":
-		coalesceQuery = `SELECT ` + digestSelectCols + ` FROM assistant_digest_items WHERE read_at = '' AND status = 'unread' AND category = ? AND subject = ? ORDER BY updated_at DESC LIMIT 1`
-	case item.Subject != "" && item.Status == DigestStatusNoise:
-		coalesceQuery = `SELECT ` + digestSelectCols + ` FROM assistant_digest_items WHERE status = 'noise' AND category = ? AND subject = ? ORDER BY updated_at DESC LIMIT 1`
-	}
-	if coalesceQuery != "" {
-		existing, err := scanDigestItem(s.db.QueryRow(coalesceQuery, item.Category, item.Subject))
-		if err == nil {
-			existing.Title = cmp.Or(item.Title, existing.Title)
-			existing.Summary = cmp.Or(item.Summary, existing.Summary)
-			existing.SuggestedChannel = cmp.Or(item.SuggestedChannel, existing.SuggestedChannel)
-			existing.Bullets = mergeDigestBullets(existing.Bullets, item.Bullets)
-			existing.EventIDs = mergeDigestEventIDs(existing.EventIDs, item.EventIDs)
-			existing.EventCount += item.EventCount
-			existing.SessionID = cmp.Or(item.SessionID, existing.SessionID)
-			existing.Repo = cmp.Or(item.Repo, existing.Repo)
-			existing.Severity = higherSeverity(existing.Severity, item.Severity)
-			existing.DispositionReason = cmp.Or(item.DispositionReason, existing.DispositionReason)
-			mergedTrusted := existing.IsTrusted() && itemTrusted
-			existing.Trusted = &mergedTrusted
-			existing.Bindings = mergeDigestBindings(existing.Bindings, item.Bindings)
-			if existing.Status == DigestStatusUnread {
-				existing.HoldUntil = ""
-			}
-			existing.UpdatedAt = nowISO
-			bulletsB, _ := json.Marshal(existing.Bullets)
-			idsB, _ := json.Marshal(existing.EventIDs)
-			bindingsB, _ := json.Marshal(existing.Bindings)
-			if len(existing.Bindings) == 0 {
-				bindingsB = []byte("[]")
-			}
-			if _, uErr := s.db.Exec(
-				`UPDATE assistant_digest_items SET suggested_channel = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?, event_count = ?, session_id = ?, repo = ?, severity = ?, disposition_reason = ?, trusted = ?, hold_until = ?, bindings_json = ?, updated_at = ? WHERE id = ?`,
-				existing.SuggestedChannel, existing.Title, existing.Summary, string(bulletsB), string(idsB), existing.EventCount, existing.SessionID, existing.Repo, existing.Severity, existing.DispositionReason, boolToSQLInt(mergedTrusted), existing.HoldUntil, string(bindingsB), existing.UpdatedAt, existing.ID,
-			); uErr != nil {
-				return DigestItem{}, uErr
-			}
-			return existing, nil
-		}
+	if existing, merged, mErr := s.tryCoalesceDigestItem(item, itemTrusted, nowISO); mErr != nil {
+		return DigestItem{}, mErr
+	} else if merged {
+		return existing, nil
 	}
 
 	if item.ID == "" {
@@ -295,15 +260,16 @@ func (s *Store) UpsertDigestItem(item DigestItem) (DigestItem, error) {
 	if len(item.Bindings) == 0 {
 		bindingsB = []byte("[]")
 	}
+	item.UntrustedEvents = NormalizeUntrustedEventRefs(item.UntrustedEvents)
 	if _, err := s.db.Exec(
-		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, trusted, reviewed_event_count, last_reviewed_at, hold_until, triage_note, briefing_message_id, bindings_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, trusted, reviewed_event_count, last_reviewed_at, hold_until, triage_note, briefing_message_id, bindings_json, untrusted_events_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		item.ID, item.Category, item.SuggestedChannel, item.Subject, item.Title, item.Summary,
 		string(bulletsB), string(idsB), item.EventCount, item.SessionID, item.Repo, item.Severity,
 		item.Status, item.ReadAt, item.ReadSource, item.EscalatedChannel, item.EscalatedTopicID,
 		item.EscalatedInboxID, item.DispositionReason, boolToSQLInt(itemTrusted), item.ReviewedEventCount,
 		item.LastReviewedAt, item.HoldUntil, item.TriageNote, item.BriefingMessageID, string(bindingsB),
-		item.CreatedAt, item.UpdatedAt,
+		marshalUntrustedEventsJSON(item.UntrustedEvents), item.CreatedAt, item.UpdatedAt,
 	); err != nil {
 		return DigestItem{}, err
 	}
@@ -792,8 +758,12 @@ func (e *Engine) buildDigestItemBase(
 		severity = infSev
 	}
 	trusted := true
+	var untrustedEvents []UntrustedEventRef
 	if e != nil && len(evs) > 0 {
 		trusted = e.isBatchTrusted(evs)
+		if !trusted {
+			untrustedEvents = e.collectUntrustedEventRefs(evs)
+		}
 	}
 	bindings := mergeDigestBindings(extractConversationBindingsFromEvents(evs), extractOpsBindingsFromEvents(evs))
 	cleanSubj := strings.TrimSpace(subject)
@@ -817,6 +787,7 @@ func (e *Engine) buildDigestItemBase(
 		DispositionReason: reason,
 		Trusted:           &trusted,
 		Bindings:          bindings,
+		UntrustedEvents:   untrustedEvents,
 	}
 }
 

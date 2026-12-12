@@ -681,3 +681,44 @@ func TestFinishJoinVerifiesCAIDAndConfig(t *testing.T) {
 		t.Fatal("rejected join must not install node files")
 	}
 }
+
+func TestCLIAssistantApprovalsAndTrustEvent(t *testing.T) {
+	f, eng, _, _ := setupCLIAssistantServer(t)
+
+	apr, err := eng.Store().CreateApproval(assistant.Approval{
+		ID:              "apr-cli-untrusted",
+		ChannelID:       "general",
+		ToolName:        "mcp__github__list_issues",
+		RiskLevel:       "external",
+		Summary:         "List GitHub issues",
+		UntrustedTurn:   true,
+		UntrustedEvents: []assistant.UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U_CLI"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	rc := Run([]string{"assistant", "approvals"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rc != 0 || !strings.Contains(out.String(), "[untrusted: plugin:slacker · slack.message (actor: U_CLI)]") {
+		t.Fatalf("expected untrusted metadata in approvals list, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	rc = Run([]string{"assistant", "deny", "--trust-event", apr.ID}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rc == 0 || !strings.Contains(errBuf.String(), "--trust-event cannot be combined with deny") {
+		t.Fatalf("expected deny --trust-event rejection, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	rc = Run([]string{"assistant", "approve", "--trust-event", "--trust-event-scope", "actor", apr.ID}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rc != 0 || !strings.Contains(out.String(), "apr-cli-untrusted -> approved") || !strings.Contains(out.String(), "trusted event: plugin:slacker · slack.message (actor: U_CLI)") {
+		t.Fatalf("expected approve --trust-event success, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+	pol, err := assistant.LoadOwnerPolicy(f.Root)
+	if err != nil || len(pol.EventTrust) != 1 || pol.EventTrust[0].Actor != "U_CLI" || pol.EventTrust[0].Trust != "trusted" {
+		t.Fatalf("expected CLI trust-event to update assistant-policy.json, got %+v err=%v", pol.EventTrust, err)
+	}
+}

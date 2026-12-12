@@ -84,6 +84,80 @@ func (e *Engine) isBatchTrusted(batch []events.Event) bool {
 	})
 }
 
+func untrustedEventRefsForEvent(ev events.Event) []UntrustedEventRef {
+	return NormalizeUntrustedEventRefs([]UntrustedEventRef{{
+		Source: ev.Source,
+		Type:   ev.Type,
+		Actor:  ev.Actor,
+	}})
+}
+
+func (e *Engine) collectUntrustedEventRefs(evs []events.Event) []UntrustedEventRef {
+	if len(evs) == 0 {
+		return nil
+	}
+	refs := make([]UntrustedEventRef, 0, len(evs))
+	for _, ev := range evs {
+		if !e.isEventTrusted(ev) {
+			refs = append(refs, UntrustedEventRef{
+				Source: ev.Source,
+				Type:   ev.Type,
+				Actor:  ev.Actor,
+			})
+		}
+	}
+	return NormalizeUntrustedEventRefs(refs)
+}
+
+func extractUntrustedEventRefsFromPayload(payload map[string]any) []UntrustedEventRef {
+	if len(payload) == 0 {
+		return nil
+	}
+	raw, ok := payload["untrusted_events"]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []UntrustedEventRef:
+		return NormalizeUntrustedEventRefs(v)
+	case []any:
+		out := make([]UntrustedEventRef, 0, len(v))
+		for _, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			out = append(out, UntrustedEventRef{
+				Source: strArg(m, "source"),
+				Type:   strArg(m, "type"),
+				Actor:  strArg(m, "actor"),
+			})
+		}
+		return NormalizeUntrustedEventRefs(out)
+	default:
+		return nil
+	}
+}
+
+func resolveEventUntrustedRefs(ev events.Event) []UntrustedEventRef {
+	if refs := extractUntrustedEventRefsFromPayload(ev.Payload); len(refs) > 0 {
+		return refs
+	}
+	return untrustedEventRefsForEvent(ev)
+}
+
+func setPayloadEventTrust(payload map[string]any, trusted bool, refs []UntrustedEventRef) {
+	if payload == nil {
+		return
+	}
+	payload["untrusted_event"] = !trusted
+	if !trusted {
+		if norm := NormalizeUntrustedEventRefs(refs); len(norm) > 0 {
+			payload["untrusted_events"] = norm
+		}
+	}
+}
+
 // BuildEventTrustView merges observed events.db categories with explicit trust rules and defaults.
 func BuildEventTrustView(observed []events.ObservedEventCategory, rules []EventTrustRule, trustedDeviceFn func(string) bool) []EventTrustCategoryView {
 	out := make([]EventTrustCategoryView, 0, len(observed)+len(rules))

@@ -1,0 +1,133 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { ApprovalRecord } from '../../lib/types';
+import { mockPostJson, setupFleetTestServer } from '../../test-server.test-utils';
+import ToastContainer from '../ToastContainer.svelte';
+import ChatApprovalCard from './ChatApprovalCard.svelte';
+
+setupFleetTestServer();
+
+afterEach(() => {
+  cleanup();
+});
+
+describe('ChatApprovalCard untrusted event trust options', () => {
+  it('renders actor and category trust options when triggering event has an actor', async () => {
+    const approval = {
+      id: 'apr-untrusted-actor',
+      channel_id: 'general',
+      tool_name: 'mcp__github__list_issues',
+      risk_level: 'external',
+      summary: 'List GitHub issues',
+      args_json: '{}',
+      status: 'pending',
+      untrusted_turn: true,
+      untrusted_events: [{ source: 'plugin:slacker', type: 'slack.message', actor: 'U_ALICE' }],
+    } satisfies ApprovalRecord;
+
+    render(ToastContainer);
+    render(ChatApprovalCard, { props: { approval } });
+
+    expect(screen.getByText('untrusted event')).toBeTruthy();
+    expect(
+      screen.getByText(
+        'Triggered by untrusted event: plugin:slacker · slack.message (actor: U_ALICE)'
+      )
+    ).toBeTruthy();
+
+    const actorTrustPromise = mockPostJson('/v1/assistant/approvals/apr-untrusted-actor/decide', {
+      ok: true,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Approve & trust event (actor)' }));
+
+    const reqBody = await actorTrustPromise;
+    expect(reqBody).toEqual({
+      decision: 'approve',
+      scope: 'once',
+      trust_event: true,
+      trust_event_scope: 'actor',
+    });
+
+    await screen.findByText('Approved and trusted event — resuming');
+  });
+
+  it('renders single category trust option when triggering event has no actor', async () => {
+    const approval = {
+      id: 'apr-untrusted-no-actor',
+      channel_id: 'general',
+      tool_name: 'vault_write',
+      risk_level: 'vault_write',
+      summary: 'Write note from webhook',
+      args_json: '{}',
+      status: 'pending',
+      untrusted_turn: true,
+      untrusted_events: [{ source: 'github:webhook', type: 'github.issue_comment' }],
+    } satisfies ApprovalRecord;
+
+    render(ToastContainer);
+    render(ChatApprovalCard, { props: { approval } });
+
+    expect(
+      screen.getByText('Triggered by untrusted event: github:webhook · github.issue_comment')
+    ).toBeTruthy();
+
+    const catTrustPromise = mockPostJson('/v1/assistant/approvals/apr-untrusted-no-actor/decide', {
+      ok: true,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Approve & trust event' }));
+
+    const reqBody = await catTrustPromise;
+    expect(reqBody).toEqual({
+      decision: 'approve',
+      scope: 'once',
+      trust_event: true,
+      trust_event_scope: 'category',
+    });
+
+    await screen.findByText('Approved and trusted event type — resuming');
+  });
+
+  it('supports trust-event checkbox on untrusted MCP elicitation cards', async () => {
+    const approval = {
+      id: 'apr-untrusted-elic',
+      channel_id: 'general',
+      tool_name: 'mcp_elicitation',
+      risk_level: 'mcp_elicitation',
+      summary: 'Confirm Slack post',
+      args_json: JSON.stringify({
+        server_name: 'slacker',
+        remote_tool: 'post_message',
+        title: 'Confirm Slack post',
+        options: [
+          { value: 'ALLOW_ONCE', label: 'Allow once' },
+          { value: 'DENY_ONCE', label: "Don't allow" },
+        ],
+      }),
+      status: 'pending',
+      untrusted_turn: true,
+      untrusted_events: [{ source: 'plugin:slacker', type: 'slack.message', actor: 'U_ELIC' }],
+    } satisfies ApprovalRecord;
+
+    render(ToastContainer);
+    render(ChatApprovalCard, { props: { approval } });
+
+    const checkbox = screen.getByRole('checkbox');
+    await fireEvent.click(checkbox);
+
+    const elicPromise = mockPostJson('/v1/assistant/approvals/apr-untrusted-elic/decide', {
+      ok: true,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
+
+    const reqBody = await elicPromise;
+    expect(reqBody).toEqual({
+      decision: 'approve',
+      scope: 'ALLOW_ONCE',
+      trust_event: true,
+      trust_event_scope: 'actor',
+    });
+  });
+});

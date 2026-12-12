@@ -205,6 +205,21 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 	return e.buildCodeExecResult(tctx, lang, code, res, durMs, bridge, capturedWorkDir, capturedEnv), nil
 }
 
+func (b *codeToolBridge) URL() string {
+	return "http://" + b.listener.Addr().String()
+}
+
+func (b *codeToolBridge) Token() string {
+	return b.token
+}
+
+func truncateErrorTail(s string, maxLen int) string {
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	return "..." + s[len(s)-maxLen:]
+}
+
 func (e *Engine) buildCodeExecResult(
 	tctx *toolExecContext,
 	lang, code string,
@@ -221,6 +236,9 @@ func (e *Engine) buildCodeExecResult(
 	var bridgeMedia []ContentPart
 	if bridge != nil {
 		toolsUsed, toolCalls, bridgeWidgets, bridgeMedia = bridge.Snapshot()
+		if bridge.TrustedOverride() && tctx != nil {
+			clearUntrustedEventContext(tctx)
+		}
 	}
 	if tctx.Widgets != nil && len(bridgeWidgets) > 0 {
 		*tctx.Widgets = append(*tctx.Widgets, bridgeWidgets...)

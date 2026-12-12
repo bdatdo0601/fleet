@@ -126,6 +126,12 @@ export interface ReceiptAckState {
   digestIDs: Set<string>;
 }
 
+export interface UntrustedEventRef {
+  source: string;
+  type: string;
+  actor?: string;
+}
+
 export interface ApprovalRecord {
   id: string;
   channel_id?: string;
@@ -137,6 +143,7 @@ export interface ApprovalRecord {
   domain?: string;
   web_only?: boolean;
   untrusted_turn?: boolean;
+  untrusted_events?: UntrustedEventRef[];
   created_at?: string;
   mcp_server?: string;
   command?: string;
@@ -524,23 +531,4 @@ export interface ModalOptions {
   onClose?: () => void;
 }
 
-export interface FleetEvent {
-  id: number;
-  type: string;
-  severity: string;
-  source: string;
-  actor?: string;
-  subject?: string;
-  channel_hint?: string;
-  dedupe_key?: string;
-  title?: string;
-  summary?: string;
-  payload?: JsonObject;
-  created_at: string;
-}
-
-export interface EventsListResponse {
-  events: FleetEvent[];
-  has_more?: boolean;
-  next_before_id?: number;
-}
+export type { EventsListResponse, FleetEvent } from './triageTypes';

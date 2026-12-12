@@ -371,7 +371,7 @@ func TestPluginScraperAndMCPTools(t *testing.T) {
 
 	vlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/select/logsql/query" {
-			_, _ = w.Write([]byte(`{"_time":"2026-12-12T08:00:00Z","_msg":"boom","service":"serve","level":"error"}` + "\n"))
+			_, _ = w.Write([]byte(`{"_time":"2026-12-12T08:00:00Z","_msg":"boom","service":"serve","level":"error","_stream":"{service=\"serve\"}","_stream_id":"0001"}` + "\n"))
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -405,6 +405,53 @@ func TestPluginScraperAndMCPTools(t *testing.T) {
 		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"isError":true`) {
 			t.Fatalf("MCP call failed for %s -> %d %s", payload, rec.Code, rec.Body.String())
 		}
+		var rpcResp struct {
+			Result map[string]any `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &rpcResp); err == nil {
+			if content, ok := rpcResp.Result["content"].([]any); ok && len(content) > 0 {
+				txt, _ := content[0].(map[string]any)["text"].(string)
+				if strings.Contains(txt, "\n  ") {
+					t.Fatalf("expected compact non-indented text for %s, got %q", payload, txt)
+				}
+			}
+		}
+	}
+
+	// Verify concise query_logs strips _stream/_stream_id and populates structuredContent.
+	logsRec := httptest.NewRecorder()
+	mcp.ServeHTTP(logsRec, httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"query_logs","arguments":{"query":"level:error"}}}`)))
+	var logsRPC struct {
+		Result struct {
+			Content           []struct{ Text string } `json:"content"`
+			StructuredContent map[string]any          `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(logsRec.Body.Bytes(), &logsRPC); err != nil {
+		t.Fatal(err)
+	}
+	if len(logsRPC.Result.Content) == 0 || !strings.Contains(logsRPC.Result.Content[0].Text, "2026-12-12T08:00:00Z | error | serve | boom") {
+		t.Fatalf("unexpected concise query_logs text: %+v", logsRPC.Result.Content)
+	}
+	row0 := logsRPC.Result.StructuredContent["rows"].([]any)[0].(map[string]any)
+	if _, hasStream := row0["_stream_id"]; hasStream {
+		t.Fatalf("expected _stream_id stripped in concise structuredContent: %+v", row0)
+	}
+
+	// Verify detail="full" returns minified JSON in content.
+	fullRec := httptest.NewRecorder()
+	mcp.ServeHTTP(fullRec, httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"query_logs","arguments":{"query":"level:error","detail":"full"}}}`)))
+	var fullRPC struct {
+		Result struct {
+			Content []struct{ Text string } `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(fullRec.Body.Bytes(), &fullRPC); err != nil {
+		t.Fatal(err)
+	}
+	fullTxt := fullRPC.Result.Content[0].Text
+	if strings.Contains(fullTxt, "\n  ") || !strings.Contains(fullTxt, `"_stream_id":"0001"`) {
+		t.Fatalf("expected minified full JSON, got %q", fullTxt)
 	}
 }
 

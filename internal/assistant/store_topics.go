@@ -142,6 +142,7 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_approvals", "topic_id", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_approvals", "domain", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_approvals", "untrusted_turn", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_approvals", "untrusted_events_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"assistant_topics", "title_msg_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "title_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "needs_user", "INTEGER NOT NULL DEFAULT 0"},
@@ -170,7 +171,6 @@ func migrateTopicsSchema(db *sql.DB) error {
 	if err := migrateFrontierAndAuthTables(db); err != nil {
 		return err
 	}
-
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS assistant_topic_aliases (
 			channel_id    TEXT NOT NULL,

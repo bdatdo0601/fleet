@@ -2,11 +2,100 @@ package assistant
 
 import (
 	"cmp"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
+
+func (s *Store) tryCoalesceDigestItem(item DigestItem, itemTrusted bool, nowISO string) (DigestItem, bool, error) {
+	coalesceQuery := ""
+	switch {
+	case item.Subject != "" && item.Status == DigestStatusUnread && item.ReadAt == "":
+		coalesceQuery = `SELECT ` + digestSelectCols + ` FROM assistant_digest_items WHERE read_at = '' AND status = 'unread' AND category = ? AND subject = ? ORDER BY updated_at DESC LIMIT 1`
+	case item.Subject != "" && item.Status == DigestStatusNoise:
+		coalesceQuery = `SELECT ` + digestSelectCols + ` FROM assistant_digest_items WHERE status = 'noise' AND category = ? AND subject = ? ORDER BY updated_at DESC LIMIT 1`
+	default:
+		return DigestItem{}, false, nil
+	}
+	existing, err := scanDigestItem(s.db.QueryRow(coalesceQuery, item.Category, item.Subject))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return DigestItem{}, false, nil
+		}
+		return DigestItem{}, false, err
+	}
+	existing.Title = cmp.Or(item.Title, existing.Title)
+	existing.Summary = cmp.Or(item.Summary, existing.Summary)
+	existing.SuggestedChannel = cmp.Or(item.SuggestedChannel, existing.SuggestedChannel)
+	existing.Bullets = mergeDigestBullets(existing.Bullets, item.Bullets)
+	existing.EventIDs = mergeDigestEventIDs(existing.EventIDs, item.EventIDs)
+	existing.EventCount += item.EventCount
+	existing.SessionID = cmp.Or(item.SessionID, existing.SessionID)
+	existing.Repo = cmp.Or(item.Repo, existing.Repo)
+	existing.Severity = higherSeverity(existing.Severity, item.Severity)
+	existing.DispositionReason = cmp.Or(item.DispositionReason, existing.DispositionReason)
+	mergedTrusted := existing.IsTrusted() && itemTrusted
+	existing.Trusted = &mergedTrusted
+	existing.Bindings = mergeDigestBindings(existing.Bindings, item.Bindings)
+	existing.UntrustedEvents = NormalizeUntrustedEventRefs(append(existing.UntrustedEvents, item.UntrustedEvents...))
+	if existing.Status == DigestStatusUnread {
+		existing.HoldUntil = ""
+	}
+	existing.UpdatedAt = nowISO
+	bulletsB, _ := json.Marshal(existing.Bullets)
+	idsB, _ := json.Marshal(existing.EventIDs)
+	bindingsB, _ := json.Marshal(existing.Bindings)
+	if len(existing.Bindings) == 0 {
+		bindingsB = []byte("[]")
+	}
+	untrustedEvJSON := marshalUntrustedEventsJSON(existing.UntrustedEvents)
+	if _, uErr := s.db.Exec(
+		`UPDATE assistant_digest_items SET suggested_channel = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?, event_count = ?, session_id = ?, repo = ?, severity = ?, disposition_reason = ?, trusted = ?, hold_until = ?, bindings_json = ?, untrusted_events_json = ?, updated_at = ? WHERE id = ?`,
+		existing.SuggestedChannel, existing.Title, existing.Summary, string(bulletsB), string(idsB), existing.EventCount, existing.SessionID, existing.Repo, existing.Severity, existing.DispositionReason, boolToSQLInt(mergedTrusted), existing.HoldUntil, string(bindingsB), untrustedEvJSON, existing.UpdatedAt, existing.ID,
+	); uErr != nil {
+		return DigestItem{}, false, uErr
+	}
+	return existing, true, nil
+}
+
+func migrateDigestSchema(db *sql.DB) error {
+	for _, spec := range []struct {
+		col, def string
+	}{
+		{"trusted", "INTEGER NOT NULL DEFAULT 1"},
+		{"reviewed_event_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"last_reviewed_at", "TEXT NOT NULL DEFAULT ''"},
+		{"hold_until", "TEXT NOT NULL DEFAULT ''"},
+		{"triage_note", "TEXT NOT NULL DEFAULT ''"},
+		{"briefing_message_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"bindings_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"untrusted_events_json", "TEXT NOT NULL DEFAULT '[]'"},
+	} {
+		if err := ensureColumn(db, "assistant_digest_items", spec.col, spec.def); err != nil {
+			return err
+		}
+	}
+	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_assistant_digest_briefing ON assistant_digest_items(briefing_message_id)`)
+	return err
+}
+
+// EffectiveUntrustedEvents returns stored untrusted event refs or synthesizes a category/subject ref when trusted=false.
+func (d DigestItem) EffectiveUntrustedEvents() []UntrustedEventRef {
+	if len(d.UntrustedEvents) > 0 {
+		return d.UntrustedEvents
+	}
+	if !d.IsTrusted() {
+		return NormalizeUntrustedEventRefs([]UntrustedEventRef{{
+			Source: cmp.Or(d.Category, "triage"),
+			Type:   cmp.Or(d.Subject, d.Category),
+		}})
+	}
+	return nil
+}
 
 // ListDigestItemsDueForTriage returns unread digest items that have unseen events or expired holds.
 func (s *Store) ListDigestItemsDueForTriage(nowISO string, includeAllUnread bool, limit int) ([]DigestItem, error) {
@@ -55,7 +144,7 @@ func (s *Store) ListRecentBriefingDigestItems(channelID, sinceISO string, limit 
 	return queryStoreRows(s, scanDigestItem,
 		`SELECT d.id, d.category, d.suggested_channel, d.subject, d.title, d.summary, d.bullets_json, d.event_ids_json,
 		        d.event_count, d.session_id, d.repo, d.severity, d.status, d.read_at, d.read_source, d.escalated_channel, d.escalated_topic_id, d.escalated_inbox_id, d.disposition_reason,
-		        d.trusted, d.reviewed_event_count, d.last_reviewed_at, d.hold_until, d.triage_note, d.briefing_message_id, d.bindings_json, d.created_at, d.updated_at
+		        d.trusted, d.reviewed_event_count, d.last_reviewed_at, d.hold_until, d.triage_note, d.briefing_message_id, d.bindings_json, d.untrusted_events_json, d.created_at, d.updated_at
 		 FROM assistant_digest_items d
 		 JOIN assistant_messages m ON m.id = d.briefing_message_id
 		 WHERE m.channel_id = ? AND m.topic_id = '' AND m.source = 'triage' AND m.created_at >= ?

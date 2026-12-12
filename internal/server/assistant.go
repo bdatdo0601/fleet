@@ -1030,34 +1030,7 @@ func registerAssistantActionRoutes(
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/assistant/approvals", route(true, handleListApprovals(eng)))
-	mux.HandleFunc("POST /v1/assistant/approvals/{id}/decide", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			Decision string `json:"decision"`
-			Approve  *bool  `json:"approve"`
-			Scope    string `json:"scope"`
-			Note     string `json:"note"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		dec := strings.ToLower(strings.TrimSpace(req.Decision))
-		if dec == "" && req.Approve != nil {
-			if *req.Approve {
-				dec = "approve"
-			} else {
-				dec = "deny"
-			}
-		}
-		if dec != "approve" && dec != "deny" && dec != "approved" && dec != "denied" {
-			return &core.FleetError{Msg: "decision must be approve or deny", Status: http.StatusBadRequest}
-		}
-		apr, err := eng.DecideApprovalWithScope(r.PathValue("id"), dec == "approve" || dec == "approved", req.Scope, req.Note)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"approval": apr})
-		return nil
-	}))
+	mux.HandleFunc("POST /v1/assistant/approvals/{id}/decide", route(true, decideApprovalHTTPHandler(eng, false)))
 	registerAssistantScheduleRoutes(mux, eng, route)
 	mux.HandleFunc("GET /v1/assistant/outbox", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		items, err := eng.Store().ListOutbox(queryInt(r, "limit"), queryBool(r, "undelivered"))

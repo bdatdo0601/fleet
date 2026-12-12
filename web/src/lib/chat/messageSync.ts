@@ -1,5 +1,6 @@
 import { api } from '../api';
 import {
+  getArrayProp,
   getBooleanProp,
   getStringProp,
   isJsonArray,
@@ -8,7 +9,7 @@ import {
   type JsonObject,
 } from '../decode';
 import { reconcileKeyedArray, reconcileValue } from '../reconcile';
-import type { ApprovalRecord, ChatMessage } from '../types';
+import type { ApprovalRecord, ChatMessage, UntrustedEventRef } from '../types';
 import { applyPendingModelPatches, type ChatViewState } from './chatActions';
 import {
   type ChannelMessagesPayload,
@@ -269,6 +270,27 @@ export function buildMessagePatchFromData(msgID: number, data: JsonObject) {
   return patch;
 }
 
+function decodeUntrustedEventRefs(raw: JsonObject) {
+  const arr = getArrayProp(raw, 'untrusted_events');
+  const out: UntrustedEventRef[] = [];
+
+  for (const item of arr) {
+    if (!isJsonObject(item)) {
+      continue;
+    }
+
+    const source = getStringProp(item, 'source').trim();
+    const type = getStringProp(item, 'type').trim();
+    const actor = getStringProp(item, 'actor').trim();
+
+    if (source && type) {
+      out.push(actor ? { source, type, actor } : { source, type });
+    }
+  }
+
+  return out.length > 0 ? out : undefined;
+}
+
 function decodeApprovalFromSSE(raw: JsonObject) {
   const id = getStringProp(raw, 'id');
 
@@ -287,6 +309,7 @@ function decodeApprovalFromSSE(raw: JsonObject) {
     domain: getStringProp(raw, 'domain') || undefined,
     web_only: Boolean(raw.web_only),
     untrusted_turn: Boolean(raw.untrusted_turn),
+    untrusted_events: decodeUntrustedEventRefs(raw),
     created_at: getStringProp(raw, 'created_at') || undefined,
     mcp_server: getStringProp(raw, 'mcp_server') || undefined,
     command: getStringProp(raw, 'command') || undefined,

@@ -180,7 +180,7 @@ func (e *Engine) createTopicForMatchedBriefing(
 		if payload != nil {
 			payload["triage_seed_digest_id"] = matchedItem.ID
 			if !matchedItem.IsTrusted() {
-				payload["untrusted_event"] = true
+				setPayloadEventTrust(payload, false, matchedItem.EffectiveUntrustedEvents())
 			}
 		}
 		_, _ = e.store.UpdateDigestItemTriage(matchedItem.ID, TriageDigestUpdate{
@@ -449,7 +449,7 @@ func (e *Engine) enqueueCompoundSplitChild(
 		"source":      trigSource,
 	}
 	if rp.briefingItem != nil && !rp.briefingItem.IsTrusted() {
-		childPayload["untrusted_event"] = true
+		setPayloadEventTrust(childPayload, false, rp.briefingItem.EffectiveUntrustedEvents())
 	}
 	if extID != "" {
 		childPayload["external_id"] = extID

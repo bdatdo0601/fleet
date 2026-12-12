@@ -394,6 +394,34 @@ func TestMCPCallerACLsChannelResolutionAndAdminTools(t *testing.T) {
 	if okRead["result"].(map[string]any)["isError"] == true {
 		t.Fatalf("expected laptop read_messages success, got %+v", okRead)
 	}
+	readRes := okRead["result"].(map[string]any)
+	readTxt := readRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(readTxt, "account=purplefish") || !strings.Contains(readTxt, " | ") {
+		t.Fatalf("expected concise line format in read_messages content, got %q", readTxt)
+	}
+	if _, hasSC := readRes["structuredContent"].(map[string]any); !hasSC {
+		t.Fatalf("expected structuredContent on read_messages, got %+v", readRes)
+	}
+	fullRead := callMCPJSON(t, srv.Handler(), "laptop", "managed", "tools/call", map[string]any{
+		"name":      "read_messages",
+		"arguments": map[string]any{"channel": "C001", "detail": "full"},
+	})
+	fullTxt := fullRead["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.HasPrefix(fullTxt, "{") || strings.Contains(fullTxt, "\n  ") {
+		t.Fatalf("expected minified JSON in full read_messages, got %q", fullTxt)
+	}
+	listCh := callMCPJSON(t, srv.Handler(), "laptop", "managed", "tools/call", map[string]any{
+		"name":      "list_channels",
+		"arguments": map[string]any{},
+	})
+	listChRes := listCh["result"].(map[string]any)
+	listChTxt := listChRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(listChTxt, "mapped=1") || !strings.Contains(listChTxt, "#agent-alert (C001)") {
+		t.Fatalf("expected concise list_channels text, got %q", listChTxt)
+	}
+	if _, hasSC := listChRes["structuredContent"].(map[string]any); !hasSC {
+		t.Fatalf("expected structuredContent on list_channels, got %+v", listChRes)
+	}
 	okSend := callMCPJSON(t, srv.Handler(), "laptop", "managed", "tools/call", map[string]any{
 		"name":      "send_message",
 		"arguments": map[string]any{"channel": "#agent-alert", "text": "hello from laptop"},

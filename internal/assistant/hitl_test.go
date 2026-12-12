@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 func TestHITLConfigValidationAndDomainMapping(t *testing.T) {
@@ -560,5 +563,185 @@ func TestTrustedEventAutoApproveAndGuardrails(t *testing.T) {
 	}
 	if dec := eng.EvaluateHITL(eng.Config(), untrustedSandboxCtx, "sandbox", "sandbox_exec"); dec.Action != hitlActionAsk || dec.Reason != "untrusted_turn" {
 		t.Fatalf("expected untrusted_turn HITL gate on sandbox_exec even with BypassHITL=true, got %+v", dec)
+	}
+}
+
+func TestUntrustedEventsPropagateToApprovalAndTrustResume(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// 1. Mixed trusted/untrusted proactive batch records only untrusted event refs.
+	now := time.Now().UTC()
+	batch := []events.Event{
+		{ID: 1, Type: "usage.alert", Source: "fleet", Actor: "system", Title: "quota ok"},
+		{ID: 2, Type: "slack.message", Source: "plugin:slacker", Actor: "U_EXT", Title: "ping"},
+	}
+	if err := eng.recordUnreadDigest(t.Context(), "general", "mixed-batch", "", "", "test", batch, "error"); err != nil {
+		t.Fatal(err)
+	}
+	eng.RunTriageSweep(t.Context(), now, TriageSweepOptions{Mode: "sweep", Force: true})
+	inboxBatch, err := eng.store.ListInbox("", 10)
+	if err != nil || len(inboxBatch) == 0 {
+		t.Fatalf("expected batch inbox item, got %+v err=%v", inboxBatch, err)
+	}
+	var batchPayload map[string]any
+	if err := json.Unmarshal([]byte(inboxBatch[0].PayloadJSON), &batchPayload); err != nil {
+		t.Fatal(err)
+	}
+	batchRefs := extractUntrustedEventRefsFromPayload(batchPayload)
+	if len(batchRefs) != 1 || batchRefs[0].Source != "plugin:slacker" || batchRefs[0].Type != "slack.message" || batchRefs[0].Actor != "U_EXT" {
+		t.Fatalf("expected only untrusted slack ref in batch payload, got %+v (payload=%s)", batchRefs, inboxBatch[0].PayloadJSON)
+	}
+	_ = eng.store.FinishInbox(inboxBatch[0].ID, "done", "")
+
+	// 2. Coalesced untrusted wakeups merge untrusted_events refs.
+	top, err := eng.store.CreateTopic(Topic{ChannelID: "general", Title: "Coalesce topic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.enqueueEventTurnWithTopic(events.Event{ID: 11, Source: "github:webhook", Type: "github.pr_comment", Actor: "octocat", Title: "c1"}, "general", top.ID)
+	eng.enqueueEventTurnWithTopic(events.Event{ID: 12, Source: "plugin:slacker", Type: "slack.message", Actor: "U2", Title: "c2"}, "general", top.ID)
+	chosen, err := eng.store.ClaimNextInbox()
+	if err != nil || chosen == nil {
+		t.Fatalf("expected coalesced inbox wakeup, got %+v err=%v", chosen, err)
+	}
+	var coalPayload map[string]any
+	if err := json.Unmarshal([]byte(chosen.PayloadJSON), &coalPayload); err != nil {
+		t.Fatal(err)
+	}
+	coalRefs := extractUntrustedEventRefsFromPayload(coalPayload)
+	if len(coalRefs) != 2 {
+		t.Fatalf("expected 2 merged untrusted_events refs, got %+v", coalRefs)
+	}
+	_ = eng.store.FinishInbox(chosen.ID, "done", "")
+
+	// 3. conversation.reconcile_ambiguous preserves underlying event ref in ambigEv.Payload.
+	eng.emitConversationReconcileAmbiguityEvent(
+		t.Context(),
+		top,
+		TopicBinding{Provider: "slack", ChannelID: "C123", ThreadTS: "1.1"},
+		events.Event{ID: 13, Source: "plugin:slacker", Type: "slack.message", Actor: "U_AMBIG", Title: "ambig"},
+		conversationReadSnapshot{},
+		"ambiguous",
+		0.5,
+		0.5,
+	)
+	eng.enqueueEventTurnWithTopic(events.Event{
+		ID:      14,
+		Source:  "conversation_reconcile",
+		Type:    "conversation.reconcile_ambiguous",
+		Actor:   "U_AMBIG",
+		Payload: map[string]any{"untrusted_event": true, "untrusted_events": []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U_AMBIG"}}},
+	}, "general", top.ID)
+	inboxAmbig, err := eng.store.ListInbox("queued", 10)
+	if err != nil || len(inboxAmbig) == 0 {
+		t.Fatalf("expected queued ambiguity item, got %+v err=%v", inboxAmbig, err)
+	}
+	var ambigPayload map[string]any
+	_ = json.Unmarshal([]byte(inboxAmbig[0].PayloadJSON), &ambigPayload)
+	ambigRefs := extractUntrustedEventRefsFromPayload(ambigPayload)
+	if len(ambigRefs) != 1 || ambigRefs[0].Source != "plugin:slacker" || ambigRefs[0].Type != "slack.message" {
+		t.Fatalf("expected underlying slack ref on ambiguity event, got %+v", ambigRefs)
+	}
+
+	// 4. pauseForApprovalLockedFallback persists UntrustedEvents in SQLite and DecideApprovalWithOptions propagates trust_event.
+	ch, _ := eng.store.GetChannel("general")
+	if err := eng.pauseForApprovalLockedFallback(t.Context(), *ch, DefaultChatModel, StreamUsage{}, nil, &approvalRequiredError{
+		ToolName:  "vault_write",
+		Summary:   "Write test.md",
+		RiskLevel: "vault_write",
+		ArgsJSON:  `{"path":"test.md"}`,
+	}, turnOptions{
+		TopicID:           top.ID,
+		UntrustedEvent:    true,
+		UntrustedEventSet: true,
+		UntrustedEvents:   coalRefs,
+	}); err != nil {
+		t.Fatalf("pauseForApprovalLockedFallback failed: %v", err)
+	}
+	pending, err := eng.store.ListApprovals("pending", 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("expected 1 pending approval, got %+v err=%v", pending, err)
+	}
+	gotApr, err := eng.store.GetApproval(pending[0].ID)
+	if err != nil || gotApr == nil || len(gotApr.UntrustedEvents) != 2 || !gotApr.UntrustedTurn {
+		t.Fatalf("expected persisted UntrustedEvents on GetApproval, got %+v err=%v", gotApr, err)
+	}
+	if _, err := eng.DecideApprovalWithOptions(gotApr.ID, DecideApprovalOpts{
+		Approve:         true,
+		Scope:           "once",
+		TrustEvent:      true,
+		TrustEventScope: "actor",
+	}); err != nil {
+		t.Fatalf("DecideApprovalWithOptions failed: %v", err)
+	}
+	// Verify resume payload clears untrusted state while UntrustedTurn without trust_event keeps it.
+	untrustedResume, _ := approvalResumeUntrustedState(gotApr, map[string]any{"trust_event": false})
+	if !untrustedResume {
+		t.Fatal("expected UntrustedTurn to remain true when trust_event=false")
+	}
+	trustedResume, _ := approvalResumeUntrustedState(gotApr, map[string]any{"trust_event": true})
+	if trustedResume {
+		t.Fatal("expected UntrustedTurn cleared when trust_event=true")
+	}
+
+	// 5. codeToolBridge live approval propagates UntrustedEvents and sets TrustedOverride on approval.
+	localCtx := &toolExecContext{
+		ChannelID:         "general",
+		TopicID:           top.ID,
+		Source:            "event",
+		UntrustedEvent:    true,
+		UntrustedEventSet: true,
+		UntrustedEvents:   []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U_CODE"}},
+		Config:            eng.Config(),
+		Widgets:           &[]WidgetPayload{},
+	}
+	bridge := &codeToolBridge{eng: eng, tctx: localCtx}
+	errCh := make(chan *codeBridgeErr, 1)
+	go func() {
+		_, bErr := bridge.waitForLiveApproval(context.Background(), &approvalRequiredError{
+			ToolName:  "vault_write",
+			Summary:   "Write from code_exec",
+			RiskLevel: "vault_write",
+			ArgsJSON:  `{"path":"code.md","content":"ok"}`,
+		}, localCtx, "step-1")
+		errCh <- bErr
+	}()
+	var liveApr Approval
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		aprs, _ := eng.store.ListApprovals("pending", 5)
+		if len(aprs) > 0 {
+			liveApr = aprs[0]
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if liveApr.ID == "" || len(liveApr.UntrustedEvents) != 1 || liveApr.UntrustedEvents[0].Actor != "U_CODE" {
+		t.Fatalf("expected live code approval with UntrustedEvents, got %+v", liveApr)
+	}
+	if _, err := eng.DecideApprovalWithOptions(liveApr.ID, DecideApprovalOpts{
+		Approve:         true,
+		Scope:           "once",
+		TrustEvent:      true,
+		TrustEventScope: "actor",
+	}); err != nil {
+		t.Fatalf("DecideApprovalWithOptions(liveApr) failed: %v", err)
+	}
+	select {
+	case bErr := <-errCh:
+		if bErr != nil {
+			t.Fatalf("expected live approval execution to succeed, got %+v", bErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for codeToolBridge live approval")
+	}
+	if !bridge.TrustedOverride() || isUntrustedEventTurn(localCtx) {
+		t.Fatalf("expected TrustedOverride=true and cleared localCtx untrusted state, got override=%v untrusted=%v", bridge.TrustedOverride(), isUntrustedEventTurn(localCtx))
 	}
 }

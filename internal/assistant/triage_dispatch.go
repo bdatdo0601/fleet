@@ -372,11 +372,19 @@ func (e *Engine) enqueueInvestigateTriageGroup(_ context.Context, group []resolv
 		"event_count":        len(group),
 		"decision":           decision,
 		"triage_investigate": true,
-		"untrusted_event":    !trusted,
 		"prompt":             prompt,
 		"topic_title":        truncateText(firstTitle, 64),
 		"topic_summary":      truncateText(cmp.Or(group[0].Decision.Summary, group[0].Item.Summary), 160),
 	}
+	var untrustedRefs []UntrustedEventRef
+	if !trusted {
+		for _, g := range group {
+			if !g.Item.IsTrusted() {
+				untrustedRefs = append(untrustedRefs, g.Item.EffectiveUntrustedEvents()...)
+			}
+		}
+	}
+	setPayloadEventTrust(payload, trusted, untrustedRefs)
 	attachSplitBindingsToPayload(payload, allBindings)
 	inboxEv, ins, qErr := e.store.EnqueueInboxTopic(ch.ID, topicID, "event_batch", dedupe, payload, "")
 	if qErr != nil || !ins {

@@ -132,18 +132,19 @@ type codeBridgeErr struct {
 }
 
 type codeToolBridge struct {
-	eng       *Engine
-	tctx      *toolExecContext
-	timer     *pausableTimer
-	token     string
-	listener  net.Listener
-	srv       *http.Server
-	sem       chan struct{}
-	callCount atomic.Int32
-	callSeq   atomic.Int64
-	closedCh  chan struct{}
-	closeOnce sync.Once
-	callWG    sync.WaitGroup
+	eng             *Engine
+	tctx            *toolExecContext
+	timer           *pausableTimer
+	token           string
+	listener        net.Listener
+	srv             *http.Server
+	sem             chan struct{}
+	callCount       atomic.Int32
+	callSeq         atomic.Int64
+	trustedOverride atomic.Bool
+	closedCh        chan struct{}
+	closeOnce       sync.Once
+	callWG          sync.WaitGroup
 
 	mu        sync.Mutex
 	toolsUsed []string
@@ -187,14 +188,6 @@ func startCodeToolBridge(ctx context.Context, eng *Engine, gatewayIP string, tim
 		_ = b.srv.Serve(ln)
 	}()
 	return b, nil
-}
-
-func (b *codeToolBridge) URL() string {
-	return "http://" + b.listener.Addr().String()
-}
-
-func (b *codeToolBridge) Token() string {
-	return b.token
 }
 
 func (b *codeToolBridge) Close() {
@@ -408,6 +401,7 @@ func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, args
 	var localWidgets []WidgetPayload
 	var localMedia []ContentPart
 	localCtx := *b.tctx
+	b.applyTrustedOverride(&localCtx)
 	localCtx.Widgets = &localWidgets
 	localCtx.PendingMedia = &localMedia
 	if b.timer != nil {
@@ -810,17 +804,18 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 			return resStr, nil
 		}
 		apr, err := b.eng.store.CreateApproval(Approval{
-			ChannelID:     b.tctx.ChannelID,
-			TopicID:       b.tctx.TopicID,
-			RunID:         b.tctx.RunID,
-			RunRound:      b.tctx.RunRound,
-			CallID:        stepKey,
-			ToolName:      curApr.ToolName,
-			ServerName:    curApr.ServerName,
-			ArgsJSON:      curApr.ArgsJSON,
-			Summary:       curApr.Summary,
-			RiskLevel:     curApr.RiskLevel,
-			UntrustedTurn: isUntrustedEventTurn(localCtx),
+			ChannelID:       b.tctx.ChannelID,
+			TopicID:         b.tctx.TopicID,
+			RunID:           b.tctx.RunID,
+			RunRound:        b.tctx.RunRound,
+			CallID:          stepKey,
+			ToolName:        curApr.ToolName,
+			ServerName:      curApr.ServerName,
+			ArgsJSON:        curApr.ArgsJSON,
+			Summary:         curApr.Summary,
+			RiskLevel:       curApr.RiskLevel,
+			UntrustedTurn:   isUntrustedEventTurn(localCtx),
+			UntrustedEvents: approvalUntrustedEventsForCtx(localCtx),
 		})
 		if err != nil {
 			return "", &codeBridgeErr{status: http.StatusInternalServerError, code: "approval_error", message: err.Error()}
@@ -832,6 +827,7 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 		if wErr != nil {
 			return "", wErr
 		}
+		b.recordTrustedApprovalDecision(dec, localCtx)
 		resStr, nextApr, execErr := b.executeApprovedChallenge(ctx, apr, dec, localCtx)
 		if nextApr != nil {
 			curApr = nextApr

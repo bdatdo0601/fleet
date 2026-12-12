@@ -417,17 +417,126 @@ func TestMCPGatewayBrowserTools(t *testing.T) {
 	}
 
 	st0 := callTool(2, "fleet_tool_call", map[string]any{"tool": "fleet_browser_status", "arguments": map[string]any{}})
-	if !strings.Contains(st0, `"state": "stopped"`) {
+	if !strings.Contains(st0, `"state":"stopped"`) {
 		t.Fatalf("expected stopped status, got: %s", st0)
 	}
 
 	enOut := callTool(3, "fleet_tool_call", map[string]any{"tool": "fleet_browser_ensure", "arguments": map[string]any{"open_url": "https://example.org"}})
-	if !strings.Contains(enOut, `"state": "running"`) || !strings.Contains(enOut, `"managed": true`) {
+	if !strings.Contains(enOut, `"state":"running"`) || !strings.Contains(enOut, `"managed":true`) {
 		t.Fatalf("expected running managed status, got: %s", enOut)
 	}
 
 	stopOut := callTool(4, "fleet_tool_call", map[string]any{"tool": "fleet_browser_stop", "arguments": map[string]any{}})
-	if !strings.Contains(stopOut, `"state": "stopped"`) {
+	if !strings.Contains(stopOut, `"state":"stopped"`) {
 		t.Fatalf("expected stopped status after fleet_browser_stop, got: %s", stopOut)
+	}
+}
+
+func TestMCPGatewayCompactResponses(t *testing.T) {
+	lhSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sessions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sessions": []map[string]any{{
+					"session_id":   "studio:codex:p1",
+					"device":       "studio",
+					"harness":      "codex",
+					"name":         "worker",
+					"repo":         "fleet",
+					"branch":       "main",
+					"state":        "idle",
+					"summary":      "Done",
+					"extra_unused": "drop-in-concise",
+				}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"events": []map[string]any{{
+					"id":         42,
+					"type":       "github.pr.opened",
+					"severity":   "info",
+					"source":     "github",
+					"title":      "PR #10",
+					"summary":    "Opened PR",
+					"dedupe_key": "gh:10",
+					"payload":    map[string]any{"repo": "fleet"},
+				}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/fleet/mcp/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"content":           []map[string]any{{"type": "text", "text": "compact line"}},
+					"structuredContent": map[string]any{"rows": 1, "empty": ""},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer lhSrv.Close()
+
+	sockPath := filepath.Join(os.TempDir(), "fng-compact-test.sock")
+	_ = os.Remove(sockPath)
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+
+	tmp := t.TempDir()
+	d, err := New(Opts{
+		Device:     "laptop",
+		APIURL:     lhSrv.URL,
+		SocketPath: sockPath,
+		StateDir:   filepath.Join(tmp, "state"),
+		HomeDir:    tmp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	udsSrv, _, err := d.startLocalUDSServer(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = udsSrv.Close() }()
+
+	cli := unixHTTPClient(sockPath)
+
+	// Concise fleet_peers returns compact line text + structuredContent.
+	peersConcise := callMCPRPC(t, cli, "claude", tmp, 1, "tools/call", map[string]any{"name": "fleet_peers", "arguments": map[string]any{}})
+	peersText := peersConcise["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.HasPrefix(peersText, "sessions=1\nstudio:codex:p1 | studio/worker (codex) | state=idle") {
+		t.Fatalf("unexpected concise fleet_peers text: %q", peersText)
+	}
+	if strings.Contains(peersText, "extra_unused") {
+		t.Fatalf("concise fleet_peers should omit extra_unused: %q", peersText)
+	}
+	if peersConcise["structuredContent"] == nil {
+		t.Fatalf("expected structuredContent on concise fleet_peers: %+v", peersConcise)
+	}
+
+	// Full fleet_peers returns minified JSON without indentation.
+	peersFull := callMCPRPC(t, cli, "claude", tmp, 2, "tools/call", map[string]any{"name": "fleet_peers", "arguments": map[string]any{"detail": "full"}})
+	peersFullText := peersFull["content"].([]any)[0].(map[string]any)["text"].(string)
+	if strings.Contains(peersFullText, "\n  ") || !strings.Contains(peersFullText, `"extra_unused":"drop-in-concise"`) {
+		t.Fatalf("expected minified full JSON, got: %q", peersFullText)
+	}
+
+	// Concise fleet_events_list omits payload/dedupe_key and sets has_payload=true.
+	evConcise := callMCPRPC(t, cli, "claude", tmp, 3, "tools/call", map[string]any{"name": "fleet_tool_call", "arguments": map[string]any{"tool": "fleet_events_list"}})
+	evText := evConcise["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(evText, "#42 [info] github.pr.opened PR #10") {
+		t.Fatalf("unexpected concise fleet_events_list text: %q", evText)
+	}
+	scEvents := evConcise["structuredContent"].(map[string]any)["events"].([]any)[0].(map[string]any)
+	if scEvents["has_payload"] != true || scEvents["payload"] != nil || scEvents["dedupe_key"] != nil {
+		t.Fatalf("expected projected event in structuredContent, got: %+v", scEvents)
+	}
+
+	// fleet_tool_call unwraps inner MCP envelope without double-escaping.
+	extRes := callMCPRPC(t, cli, "claude", tmp, 4, "tools/call", map[string]any{"name": "fleet_tool_call", "arguments": map[string]any{"tool": "mcp__obs__query_logs"}})
+	extText := extRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if extText != "compact line" {
+		t.Fatalf("expected unwrapped inner MCP text, got: %q", extText)
+	}
+	extSC := extRes["structuredContent"].(map[string]any)
+	if extSC["rows"] != float64(1) {
+		t.Fatalf("expected forwarded structuredContent, got: %+v", extSC)
 	}
 }

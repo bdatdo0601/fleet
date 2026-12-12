@@ -916,69 +916,6 @@ func cmdAssistantAsk(args []string, cio *IO) error {
 	return nil
 }
 
-func cmdAssistantApprovals(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("assistant approvals", flag.ContinueOnError)
-	status := fs.String("status", "pending", "filter status")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
-	}
-	api, err := client.ResolveAPI("")
-	if err != nil {
-		return err
-	}
-	var out struct {
-		Approvals []assistant.Approval `json:"approvals"`
-	}
-	if err := client.Call(api, http.MethodGet, "/v1/assistant/approvals?status="+url.QueryEscape(*status), nil, 15*time.Second, nil, &out); err != nil {
-		return err
-	}
-	if len(out.Approvals) == 0 {
-		cio.printf("no approvals (%s)\n", *status)
-		return nil
-	}
-	for _, a := range out.Approvals {
-		cio.printf("%s  %-8s  %-14s  #%s  %s\n", a.ID, a.Status, a.ToolName, a.ChannelID, a.Summary)
-	}
-	return nil
-}
-
-func cmdAssistantDecide(args []string, approve bool, cio *IO) error {
-	fs := flag.NewFlagSet("assistant decide", flag.ContinueOnError)
-	note := fs.String("note", "", "optional decision note")
-	scope := fs.String("scope", "", "approval scope for frontier escalations (once|topic)")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet assistant approve|deny [--note NOTE] [--scope once|topic] ID")
-	}
-	api, err := client.ResolveAPI("")
-	if err != nil {
-		return err
-	}
-	dec := "deny"
-	if approve {
-		dec = "approve"
-	}
-	var out struct {
-		Approval assistant.Approval `json:"approval"`
-	}
-	if err := client.Call(api, http.MethodPost, "/v1/assistant/approvals/"+url.PathEscape(pos[0])+"/decide", map[string]string{
-		"decision": dec,
-		"scope":    *scope,
-		"note":     *note,
-	}, 15*time.Second, nil, &out); err != nil {
-		return err
-	}
-	cio.printf("%s -> %s\n", out.Approval.ID, out.Approval.Status)
-	return nil
-}
-
 func cmdAssistantTimers(args []string, cio *IO) error {
 	if err := parseFlagsNoPositional("assistant timers", args); err != nil {
 		return err

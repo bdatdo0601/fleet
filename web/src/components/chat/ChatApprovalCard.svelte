@@ -1,8 +1,13 @@
 <script lang="ts">
   import { ApiError, api } from "../../lib/api";
   import {
+    buildApprovalDecidePayload,
+    buildUntrustedEventTrustActions,
+  } from "../../lib/approvalActions";
+  import {
     approvalDecisionToast,
     formatApprovalArgs,
+    formatUntrustedEventsSummary,
     parseHostExecApprovalDetails,
   } from "../../lib/chat/messages";
   import { shortModelName } from "../../lib/chat/stream";
@@ -63,6 +68,7 @@
   }: Props = $props();
 
   let localDeciding = $state(false);
+  let trustElicitationEvent = $state(false);
   const deciding = $derived(Boolean(isDeciding) || localDeciding);
 
   function safeParseJsonObject(raw: string | undefined) {
@@ -218,6 +224,10 @@
       Boolean(approval.untrusted_turn),
   );
 
+  const untrustedSummary = $derived(formatUntrustedEventsSummary(approval.untrusted_events));
+  const untrustedTrustActions = $derived(buildUntrustedEventTrustActions(approval));
+  const untrustedElicitationScope = $derived(untrustedTrustActions[0]?.trustEventScope);
+
   async function finishDecided(msg: string, toastKind: "ok" | "info") {
     appStore.toast(msg, toastKind);
     onDismiss?.(approval.id);
@@ -235,7 +245,12 @@
     }
   }
 
-  async function decide(decision: 'approve' | 'deny', scope = '') {
+  async function decide(
+    decision: 'approve' | 'deny',
+    scope = '',
+    trustEvent = false,
+    trustEventScope?: 'actor' | 'category'
+  ) {
     if (deciding) {
       return;
     }
@@ -244,11 +259,10 @@
     onDecideStart?.(approval.id);
 
     try {
-      await api('POST', `/v1/assistant/approvals/${encodeURIComponent(approval.id)}/decide`, {
-        decision,
-        scope,
-      });
-      const msg = approvalDecisionToast(approval, decision, scope);
+      const body = buildApprovalDecidePayload(decision, scope, trustEvent, trustEventScope);
+
+      await api('POST', `/v1/assistant/approvals/${encodeURIComponent(approval.id)}/decide`, body);
+      const msg = approvalDecisionToast(approval, decision, scope, trustEvent, trustEventScope);
       await finishDecided(msg, decision === 'approve' ? 'ok' : 'info');
     } catch (err) {
       onDecideCancel?.(approval.id);
@@ -278,10 +292,18 @@
         variant="info"
       />
       <Badge text={String(elicArgs.remote_tool || "confirm")} variant="warn" />
+      {#if approval.untrusted_turn}
+        <Badge text="untrusted event" variant="warn" />
+      {/if}
       <strong class="flex-1 min-w-0 wrap-anywhere break-words leading-[1.35]">
         {elicArgs.title || approval.summary || "Confirm MCP action"}
       </strong>
     </div>
+    {#if approval.untrusted_turn && untrustedSummary}
+      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
+        Triggered by untrusted event: {untrustedSummary}
+      </div>
+    {/if}
     {#if elicArgs.message}
       <div class="text-xs min-w-0 wrap-anywhere break-words leading-[1.4]">
         <ChatMarkdown content={String(elicArgs.message)} />
@@ -295,6 +317,12 @@
         />
       </div>
     {:else}
+      {#if untrustedTrustActions.length > 0}
+        <label class="inline-flex items-center gap-1.5 text-xs text-text-muted cursor-pointer">
+          <input type="checkbox" bind:checked={trustElicitationEvent} disabled={deciding} />
+          <span>Trust triggering event ({untrustedSummary})</span>
+        </label>
+      {/if}
       <div
         class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
       >
@@ -303,7 +331,13 @@
             type="button"
             class={opt.className}
             disabled={deciding}
-            onclick={() => void decide(opt.isDeny ? "deny" : "approve", opt.value)}
+            onclick={() =>
+              void decide(
+                opt.isDeny ? "deny" : "approve",
+                opt.value,
+                !opt.isDeny && trustElicitationEvent,
+                untrustedElicitationScope,
+              )}
           >
             {opt.label}
           </button>
@@ -368,6 +402,9 @@
   >
     <div class="flex items-start gap-2 min-w-0 [&>.badge]:flex-none [&>.badge]:mt-0.5">
       <Badge text={approval.risk_level || "approval"} variant="warn" />
+      {#if approval.untrusted_turn}
+        <Badge text="untrusted event" variant="warn" />
+      {/if}
       <strong class="flex-1 min-w-0 wrap-anywhere break-words leading-[1.35]">
         {approval.summary || approval.tool_name || "Approval"}
       </strong>
@@ -375,6 +412,11 @@
     {#if hostMetaLine}
       <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
         {hostMetaLine}
+      </div>
+    {/if}
+    {#if approval.untrusted_turn && untrustedSummary}
+      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
+        Triggered by untrusted event: {untrustedSummary}
       </div>
     {/if}
     <pre
@@ -420,6 +462,17 @@
         >
           Approve once
         </button>
+        {#each untrustedTrustActions as act (`${act.decision}:${act.scope}:${act.trustEventScope ?? ""}:${act.label}`)}
+          <button
+            type="button"
+            class={act.className}
+            title={act.title}
+            disabled={deciding}
+            onclick={() => void decide(act.decision, act.scope, Boolean(act.trustEvent), act.trustEventScope)}
+          >
+            {act.label}
+          </button>
+        {/each}
         <button
           type="button"
           class="btn btn-sm btn-danger"
