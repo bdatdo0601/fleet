@@ -51,15 +51,35 @@ type PluginStoreOpEvent struct {
 
 // LogEntry represents one structured log event shaped for VictoriaLogs JSON line ingestion.
 type LogEntry struct {
-	Time    string `json:"_time"`
-	Msg     string `json:"_msg"`
-	Service string `json:"service"`
-	Source  string `json:"source,omitempty"`
-	Plugin  string `json:"plugin,omitempty"`
-	Level   string `json:"level,omitempty"`
-	Stream  string `json:"stream,omitempty"`
-	Model   string `json:"model,omitempty"`
-	Status  string `json:"status,omitempty"`
+	Time             string  `json:"_time"`
+	Msg              string  `json:"_msg"`
+	Service          string  `json:"service"`
+	Source           string  `json:"source,omitempty"`
+	Plugin           string  `json:"plugin,omitempty"`
+	Level            string  `json:"level,omitempty"`
+	Lane             string  `json:"lane,omitempty"`
+	Module           string  `json:"module,omitempty"`
+	Stream           string  `json:"stream,omitempty"`
+	CallKind         string  `json:"call_kind,omitempty"`
+	Provider         string  `json:"provider,omitempty"`
+	UpstreamProvider string  `json:"upstream_provider,omitempty"`
+	Model            string  `json:"model,omitempty"`
+	Status           string  `json:"status,omitempty"`
+	HTTPStatus       int     `json:"http_status,omitempty"`
+	DurationMS       int64   `json:"duration_ms,omitempty"`
+	TTFTMS           int64   `json:"ttft_ms,omitempty"`
+	PromptTokens     int     `json:"prompt_tokens,omitempty"`
+	CachedTokens     int     `json:"cached_tokens,omitempty"`
+	CompletionTokens int     `json:"completion_tokens,omitempty"`
+	ReasoningTokens  int     `json:"reasoning_tokens,omitempty"`
+	CostUSD          float64 `json:"cost_usd,omitempty"`
+	IsLocal          bool    `json:"is_local,omitempty"`
+	IsFallback       bool    `json:"is_fallback,omitempty"`
+	ChannelID        string  `json:"channel_id,omitempty"`
+	TopicID          string  `json:"topic_id,omitempty"`
+	RoundNum         int     `json:"round_num,omitempty"`
+	FinishReason     string  `json:"finish_reason,omitempty"`
+	ErrorText        string  `json:"error_text,omitempty"`
 }
 
 // SpoolStatus summarizes the fallback 1-day debug spool directory for a state directory.

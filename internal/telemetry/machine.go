@@ -3,6 +3,7 @@ package telemetry
 import (
 	"cmp"
 	"context"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -245,6 +246,10 @@ func clampPct(v float64) float64 {
 		return 100
 	}
 	return v
+}
+
+func roundPct(v float64) float64 {
+	return math.Round(v*100) / 100
 }
 
 func populateProcessMetrics(sample *MachineSample, psOutput string) {

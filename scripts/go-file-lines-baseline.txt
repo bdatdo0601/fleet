@@ -47,4 +47,3 @@
 1211 internal/slackerplugin/listener.go
 865 internal/slackerplugin/mcp.go
 875 internal/slackerplugin/store.go
-889 internal/telemetry/aggregate.go

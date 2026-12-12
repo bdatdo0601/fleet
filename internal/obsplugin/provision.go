@@ -24,11 +24,13 @@ type DashboardMeta struct {
 	Path  string `json:"path"`
 }
 
-// DefaultDashboards returns the four core Fleet dashboards provisioned inside Perses.
+// DefaultDashboards returns the six core Fleet dashboards provisioned inside Perses.
 func DefaultDashboards() []DashboardMeta {
 	return []DashboardMeta{
 		{Slug: "machines", Title: "Fleet Machines", Path: "/projects/fleet/dashboards/machines"},
 		{Slug: "inference", Title: "Inference & Cost", Path: "/projects/fleet/dashboards/inference"},
+		{Slug: "calls", Title: "Inference Call Log", Path: "/projects/fleet/dashboards/calls"},
+		{Slug: "ops", Title: "Ops & Health", Path: "/projects/fleet/dashboards/ops"},
 		{Slug: "traffic", Title: "Ingress & Egress", Path: "/projects/fleet/dashboards/traffic"},
 		{Slug: "logs", Title: "Logs Explorer", Path: "/projects/fleet/dashboards/logs"},
 	}
@@ -127,6 +129,8 @@ database:
 		"4-dashboard-inference.json": buildInferenceDashboard(),
 		"5-dashboard-traffic.json":   buildTrafficDashboard(),
 		"6-dashboard-logs.json":      buildLogsDashboard(),
+		"7-dashboard-calls.json":     buildCallsDashboard(),
+		"8-dashboard-ops.json":       buildOpsDashboard(),
 	}
 	for fname, payload := range dashFiles {
 		if err := writeProvisionJSON(filepath.Join(provDir, fname), []any{payload}); err != nil {
@@ -299,10 +303,31 @@ func buildMachinesDashboard() map[string]any {
 func buildInferenceDashboard() map[string]any {
 	return assembleDashboard("inference", "Fleet Inference & Cost", "24h", []dashPanelSpec{
 		{Key: "spend", Title: "24h Spend by Model (USD)", Kind: "StatChart", Query: "sum by (model) (increase(fleet_inference_cost_usd_total[24h]))", X: 0, Y: 0, W: 8, H: 6},
-		{Key: "calls", Title: "Call Rate by Lane", Kind: "TimeSeriesChart", Query: "sum by (lane) (rate(fleet_inference_calls_total[5m]))", X: 8, Y: 0, W: 8, H: 6},
+		{Key: "spend_lane", Title: "24h Spend by Lane & Module (USD)", Kind: "BarChart", Query: "sum by (lane, module) (increase(fleet_inference_cost_usd_total[24h]))", X: 8, Y: 0, W: 8, H: 6},
 		{Key: "errors", Title: "Inference Errors Rate", Kind: "TimeSeriesChart", Query: "sum by (module, status) (rate(fleet_inference_errors_total[5m]))", X: 16, Y: 0, W: 8, H: 6},
-		{Key: "tokens", Title: "Tokens/s by Type", Kind: "TimeSeriesChart", Query: "sum by (token_type) (rate(fleet_inference_tokens_total[5m]))", X: 0, Y: 6, W: 12, H: 7},
-		{Key: "latency", Title: "Last Call Latency (ms)", Kind: "TimeSeriesChart", Query: "fleet_inference_last_duration_ms", Unit: "ms", X: 12, Y: 6, W: 12, H: 7},
+		{Key: "calls", Title: "Call Rate by Lane & Stream", Kind: "TimeSeriesChart", Query: "sum by (lane, stream) (rate(fleet_inference_calls_total[5m]))", X: 0, Y: 6, W: 12, H: 7},
+		{Key: "locality", Title: "Local vs Fallback Calls/s", Kind: "TimeSeriesChart", Query: "sum by (is_local, is_fallback) (rate(fleet_inference_calls_total[5m]))", X: 12, Y: 6, W: 12, H: 7},
+		{Key: "tokens", Title: "Tokens/s by Type", Kind: "TimeSeriesChart", Query: "sum by (token_type) (rate(fleet_inference_tokens_total[5m]))", X: 0, Y: 13, W: 12, H: 7},
+		{Key: "latency", Title: "Last Call Latency & TTFT (ms)", Kind: "TimeSeriesChart", Query: "fleet_inference_last_duration_ms", Unit: "ms", X: 12, Y: 13, W: 12, H: 7},
+	})
+}
+
+func buildCallsDashboard() map[string]any {
+	return assembleDashboard("calls", "Inference Call Log", "24h", []dashPanelSpec{
+		{Key: "recent_calls", Title: "Recent Inference Calls", LogsQL: "source:inference_call", X: 0, Y: 0, W: 24, H: 10},
+		{Key: "error_calls", Title: "Errors & Timeouts", LogsQL: "source:inference_call AND (status:error OR status:timeout)", X: 0, Y: 10, W: 24, H: 7},
+		{Key: "slow_calls", Title: "Slow Calls (>= 3000ms)", LogsQL: "source:inference_call AND duration_ms:>=3000", X: 0, Y: 17, W: 24, H: 7},
+	})
+}
+
+func buildOpsDashboard() map[string]any {
+	return assembleDashboard("ops", "Ops & Health", "6h", []dashPanelSpec{
+		{Key: "asst_up", Title: "Assistant Reachable (1=up)", Kind: "StatChart", Query: "fleet_assistant_reachable", X: 0, Y: 0, W: 6, H: 5},
+		{Key: "asst_runs", Title: "Assistant Active Runs", Kind: "TimeSeriesChart", Query: "fleet_assistant_active_runs", X: 6, Y: 0, W: 6, H: 5},
+		{Key: "spend_cap", Title: "Daily Spend vs Cap (USD)", Kind: "TimeSeriesChart", Query: "fleet_assistant_daily_spend_usd", X: 12, Y: 0, W: 12, H: 5},
+		{Key: "curator", Title: "Memory Curator Queue & Failures", Kind: "TimeSeriesChart", Query: "fleet_curator_pending_jobs", X: 0, Y: 5, W: 12, H: 7},
+		{Key: "embedder", Title: "Memory Embedder Embedded vs Pending", Kind: "TimeSeriesChart", Query: "fleet_embedder_embedded_count", X: 12, Y: 5, W: 12, H: 7},
+		{Key: "inf_err_rate", Title: "Inference Errors / sec", Kind: "TimeSeriesChart", Query: "sum by (module, status) (rate(fleet_inference_errors_total[5m]))", X: 0, Y: 12, W: 24, H: 6},
 	})
 }
 

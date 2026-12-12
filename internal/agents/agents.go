@@ -179,38 +179,6 @@ CREATE TABLE IF NOT EXISTS device_health (
   issues_json TEXT NOT NULL DEFAULT '[]',
   checked_at  TEXT NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS machine_latest (
-  device       TEXT PRIMARY KEY,
-  sampled_at   TEXT NOT NULL,
-  payload_json TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS machine_samples (
-  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
-  device                TEXT NOT NULL,
-  sampled_at            TEXT NOT NULL,
-  host_cpu_pct          REAL NOT NULL DEFAULT 0,
-  load_1                REAL NOT NULL DEFAULT 0,
-  mem_used_pct          REAL NOT NULL DEFAULT 0,
-  disk_used_pct         REAL NOT NULL DEFAULT 0,
-  fleet_cpu_pct         REAL NOT NULL DEFAULT 0,
-  fleet_cpu_host_pct    REAL NOT NULL DEFAULT 0,
-  fleet_rss_bytes       INTEGER NOT NULL DEFAULT 0,
-  fleet_mem_pct         REAL NOT NULL DEFAULT 0,
-  fleet_binary_count    INTEGER NOT NULL DEFAULT 0,
-  fleet_process_count   INTEGER NOT NULL DEFAULT 0,
-  browser_cpu_pct       REAL NOT NULL DEFAULT 0,
-  browser_rss_bytes     INTEGER NOT NULL DEFAULT 0,
-  browser_process_count INTEGER NOT NULL DEFAULT 0,
-  orphan_count          INTEGER NOT NULL DEFAULT 0,
-  go_goroutines         INTEGER NOT NULL DEFAULT 0,
-  go_heap_bytes         INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_machine_samples_device_time
-  ON machine_samples(device, sampled_at DESC);
-CREATE INDEX IF NOT EXISTS idx_machine_samples_time
-  ON machine_samples(sampled_at DESC);
 `
 
 const (
@@ -422,8 +390,8 @@ func Open(path string) (*Hub, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	// On fresh lighthouse startup, mark previously persisted nodes offline until they reconnect over WS.
-	_, _ = db.Exec("UPDATE nodes SET online = 0")
+	// Drop obsolete machine telemetry tables and reset offline nodes on startup.
+	_, _ = db.Exec("DROP TABLE IF EXISTS machine_latest; DROP TABLE IF EXISTS machine_samples; UPDATE nodes SET online = 0")
 	_ = os.Chmod(path, 0o600)
 	return &Hub{
 		Path:      path,
@@ -488,10 +456,6 @@ func (h *Hub) pruneLocked(force bool) error {
 		if execErr != nil {
 			return execErr
 		}
-	}
-	machineCutoff := now.UTC().Truncate(time.Second).Add(-7 * 24 * time.Hour).Format(time.RFC3339)
-	if _, execErr := tx.Exec("DELETE FROM machine_samples WHERE sampled_at < ?", machineCutoff); execErr != nil {
-		return execErr
 	}
 	return tx.Commit()
 }

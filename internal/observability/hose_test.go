@@ -83,6 +83,23 @@ func TestHoseLivePluginRoutingAndFallbackSpool(t *testing.T) {
 
 	h.RecordInferenceCall(telemetry.InferenceCall{
 		CreatedAt:        now.Format(time.RFC3339),
+		Source:           "assistant",
+		Lane:             "foreground",
+		Module:           "chat",
+		Stream:           "chat.web",
+		CallKind:         "stream_chat",
+		Model:            "qwen-local",
+		Provider:         "ollama",
+		Status:           "ok",
+		IsLocal:          true,
+		IsFallback:       false,
+		DurationMS:       180,
+		PromptTokens:     50,
+		CompletionTokens: 12,
+		CostUSD:          0,
+	})
+	h.RecordInferenceCall(telemetry.InferenceCall{
+		CreatedAt:        now.Format(time.RFC3339),
 		Lane:             "foreground",
 		Module:           "assistant",
 		Stream:           "chat",
@@ -95,6 +112,19 @@ func TestHoseLivePluginRoutingAndFallbackSpool(t *testing.T) {
 		CompletionTokens: 25,
 		CostUSD:          0.012,
 	})
+	h.RecordOpsHealth(OpsHealthSample{
+		AssistantReachable:  true,
+		AssistantActiveRuns: 2,
+		DailySpendUSD:       0.42,
+		DailySoftCapUSD:     5.0,
+		CuratorEnabled:      true,
+		CuratorPendingJobs:  3,
+		CuratorFailedJobs:   1,
+		EmbedderEnabled:     true,
+		EmbedderEmbedded:    100,
+		EmbedderPending:     4,
+		EmbedderTotal:       104,
+	})
 	if err := h.Flush(context.Background()); err != nil {
 		t.Fatalf("flush live: %v", err)
 	}
@@ -103,11 +133,27 @@ func TestHoseLivePluginRoutingAndFallbackSpool(t *testing.T) {
 	metricsJoined := strings.Join(gotMetrics, "\n")
 	logsJoined := strings.Join(gotLogs, "\n")
 	mu.Unlock()
-	if !strings.Contains(metricsJoined, `fleet_inference_cost_usd_total{`) {
-		t.Fatalf("expected inference cost metric, got %q", metricsJoined)
+	for _, wantMetric := range []string{
+		`fleet_inference_cost_usd_total{`,
+		`call_kind="stream_chat"`,
+		`is_local="true"`,
+		`fleet_assistant_reachable 1`,
+		`fleet_curator_pending_jobs 3`,
+		`fleet_embedder_pending_count 4`,
+	} {
+		if !strings.Contains(metricsJoined, wantMetric) {
+			t.Fatalf("expected metric %s in %q", wantMetric, metricsJoined)
+		}
 	}
-	if !strings.Contains(logsJoined, `"_msg":"rate limit"`) {
-		t.Fatalf("expected inference error log line, got %q", logsJoined)
+	for _, wantLog := range []string{
+		`"_msg":"rate limit"`,
+		`"source":"inference_call"`,
+		`"model":"qwen-local"`,
+		`"is_local":true`,
+	} {
+		if !strings.Contains(logsJoined, wantLog) {
+			t.Fatalf("expected log fragment %s in %q", wantLog, logsJoined)
+		}
 	}
 }
 

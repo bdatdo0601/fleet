@@ -311,7 +311,6 @@ func TestWebChatTurnRecordsForegroundChatWebTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	since := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
 	eng.Start(t.Context())
 	sub := eng.Subscribe()
 	defer eng.Unsubscribe(sub)
@@ -330,10 +329,7 @@ func TestWebChatTurnRecordsForegroundChatWebTelemetry(t *testing.T) {
 		return ok && d["status"] == "completed"
 	})
 
-	calls, _, err := eng.ListInferenceCallsSince(since, 50)
-	if err != nil {
-		t.Fatal(err)
-	}
+	calls := readSpoolInferenceCalls(t, filepath.Dir(eng.Store().Path))
 	var found bool
 	for _, c := range calls {
 		if c.CallKind != "stream_chat" {

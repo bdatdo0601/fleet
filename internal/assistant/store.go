@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
@@ -381,40 +380,6 @@ CREATE TABLE IF NOT EXISTS assistant_read_receipts (
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_read_receipts_channel
   ON assistant_read_receipts(channel_id, read_at DESC);
-
-CREATE TABLE IF NOT EXISTS assistant_inference_calls (
-  id                INTEGER PRIMARY KEY AUTOINCREMENT,
-  created_at        TEXT NOT NULL,
-  lane              TEXT NOT NULL,
-  module            TEXT NOT NULL,
-  stream            TEXT NOT NULL,
-  call_kind         TEXT NOT NULL,
-  provider          TEXT NOT NULL,
-  upstream_provider TEXT NOT NULL DEFAULT '',
-  model             TEXT NOT NULL,
-  channel_id        TEXT NOT NULL DEFAULT '',
-  topic_id          TEXT NOT NULL DEFAULT '',
-  round_num         INTEGER NOT NULL DEFAULT 0,
-  is_local          INTEGER NOT NULL DEFAULT 0,
-  is_fallback       INTEGER NOT NULL DEFAULT 0,
-  status            TEXT NOT NULL,
-  http_status       INTEGER NOT NULL DEFAULT 0,
-  finish_reason     TEXT NOT NULL DEFAULT '',
-  error_text        TEXT NOT NULL DEFAULT '',
-  duration_ms       INTEGER NOT NULL DEFAULT 0,
-  ttft_ms           INTEGER NOT NULL DEFAULT 0,
-  prompt_tokens     INTEGER NOT NULL DEFAULT 0,
-  cached_tokens     INTEGER NOT NULL DEFAULT 0,
-  completion_tokens INTEGER NOT NULL DEFAULT 0,
-  reasoning_tokens  INTEGER NOT NULL DEFAULT 0,
-  cost_usd          REAL NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_assistant_inference_created
-  ON assistant_inference_calls(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_assistant_inference_module_created
-  ON assistant_inference_calls(module, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_assistant_inference_status_created
-  ON assistant_inference_calls(status, created_at DESC);
 `
 
 // Channel represents one persistent assistant conversation stream.
@@ -630,10 +595,9 @@ type MCPOAuthToken struct {
 
 // Store wraps SQLite persistence in ~/.fleet/assistant.db.
 type Store struct {
-	Path             string
-	mu               sync.Mutex
-	db               *sql.DB
-	inferenceInserts atomic.Int64
+	Path string
+	mu   sync.Mutex
+	db   *sql.DB
 }
 
 func randomHexID(prefix string) string {
@@ -662,6 +626,7 @@ func OpenStore(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	_, _ = db.Exec(`DROP TABLE IF EXISTS assistant_inference_calls`)
 	s := &Store{Path: path, db: db}
 	if err := s.seedDefaultChannels(); err != nil {
 		_ = db.Close()

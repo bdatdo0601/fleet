@@ -639,7 +639,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerAssistantProxyRoutes(mux, bridge, route)
 	registerPermissionsRoutes(mux, fleet, bridge, route)
 	registerEventRoutes(mux, fleet, route)
-	registerTelemetryRoutes(mux, fleet, bridge, startedAt, route)
+	registerMachineSampleRoutes(mux, fleet, startedAt, route)
 	registerObservabilityRoutes(mux, fleet, route)
 	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, bridge, route)
 	pluginStoreMgr := cfg.pluginStoreMgr
@@ -812,7 +812,7 @@ func Serve(port int, host string) error {
 	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge, &wg, pluginStoreMgr)
 	_, _ = fmt.Fprintf(os.Stderr, "fleet serve listening on %s\n", addr)
 
-	startMachineSampler(serveCtx, &wg, fleet)
+	startMachineSampler(serveCtx, &wg, fleet, bridge)
 	wg.Go(func() {
 		if rErr := rpcSrv.Start(serveCtx); rErr != nil && !errors.Is(rErr, context.Canceled) {
 			_, _ = fmt.Fprintf(os.Stderr, "fleet-rpc server error: %v\n", rErr)

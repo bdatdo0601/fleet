@@ -2,12 +2,15 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/bdatdo0601/fleet/internal/observability"
 )
 
 func TestCuratorAndEmbedderRecordInferenceTelemetry(t *testing.T) {
@@ -69,19 +72,40 @@ func TestCuratorAndEmbedderRecordInferenceTelemetry(t *testing.T) {
 		t.Fatalf("BackfillNow got n=%d err=%v", n, err)
 	}
 
-	since := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
-	calls, truncated, err := st.ListInferenceCallsSince(since, 100)
-	if err != nil || truncated {
-		t.Fatalf("ListInferenceCallsSince failed: err=%v truncated=%v", err, truncated)
+	stateDir := observability.StateDirFromDBPath(st.Path)
+	if err := observability.DefaultHose(stateDir).Flush(t.Context()); err != nil {
+		t.Fatalf("flush hose: %v", err)
+	}
+	spool := observability.InspectSpool(stateDir)
+	raw, err := os.ReadFile(spool.Path)
+	if err != nil {
+		t.Fatalf("read spool %s: %v", spool.Path, err)
+	}
+
+	var calls []observability.LogEntry
+	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+		var outer struct {
+			Kind    string `json:"kind"`
+			Payload string `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(line), &outer); err != nil || outer.Kind != "log" {
+			continue
+		}
+		var entry observability.LogEntry
+		if err := json.Unmarshal([]byte(outer.Payload), &entry); err == nil && entry.Source == "inference_call" {
+			calls = append(calls, entry)
+		}
 	}
 	if len(calls) != 5 {
-		t.Fatalf("expected 5 memory inference calls, got %d (%+v)", len(calls), calls)
+		t.Fatalf("expected 5 memory inference calls in spool, got %d (%+v)", len(calls), calls)
 	}
 	streams := map[string]bool{}
+	var totalCost float64
 	for _, c := range calls {
 		streams[c.Stream] = true
-		if c.Source != "memory" {
-			t.Fatalf("expected Source=memory, got %q", c.Source)
+		totalCost += c.CostUSD
+		if c.Service != "memory" {
+			t.Fatalf("expected Service=memory, got %q", c.Service)
 		}
 	}
 	for _, want := range []string{"memory_curator.test", "memory_curator.curate", "memory_embeddings.test", "memory_embeddings.query", "memory_embeddings.backfill"} {
@@ -89,12 +113,7 @@ func TestCuratorAndEmbedderRecordInferenceTelemetry(t *testing.T) {
 			t.Fatalf("missing stream %q in %+v", want, streams)
 		}
 	}
-
-	sum, err := st.InferenceSummary24h()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sum.Calls != 5 || sum.CostUSD <= 0 {
-		t.Fatalf("unexpected memory 24h summary: %+v", sum)
+	if totalCost <= 0 {
+		t.Fatalf("expected positive total CostUSD across spooled calls, got %v", totalCost)
 	}
 }
