@@ -50,9 +50,12 @@ var (
 		"www":       true,
 		"localhost": true,
 	}
-	envVarPattern      = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
-	fieldNamePattern   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-	profileNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	envVarPattern            = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+	fieldNamePattern         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	profileNamePattern       = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	prereqBinaryNamePattern  = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	prereqBrewFormulaPattern = regexp.MustCompile(`^[a-zA-Z0-9._/@-]+$`)
+	prereqMacAppPattern      = regexp.MustCompile(`^[a-zA-Z0-9 ._-]+$`)
 )
 
 const (
@@ -62,7 +65,30 @@ const (
 	CapabilityTrackedPaths = "tracked_paths"
 	// CapabilityConversation grants a plugin permission to integrate external conversation threads and delegations with the assistant.
 	CapabilityConversation = "conversation"
+
+	// PrereqKindBinary checks for an executable binary (with optional Homebrew auto-install).
+	PrereqKindBinary = "binary"
+	// PrereqKindMacOSFullDiskAccess checks read access to a protected macOS path (e.g. ~/Library/Messages/chat.db).
+	PrereqKindMacOSFullDiskAccess = "macos_full_disk_access"
+	// PrereqKindMacOSAutomation checks/guides macOS Automation permission for controlling an app via AppleScript.
+	PrereqKindMacOSAutomation = "macos_automation"
+
+	defaultIMessageProbePath = "~/Library/Messages/chat.db"
 )
+
+// PrerequisiteSpec declares a host binary or OS permission prerequisite for a plugin.
+type PrerequisiteSpec struct {
+	ID          string   `json:"id"`
+	Kind        string   `json:"kind"` // binary | macos_full_disk_access | macos_automation
+	Name        string   `json:"name,omitempty"`
+	Description string   `json:"description,omitempty"`
+	OS          []string `json:"os,omitempty"`
+	Optional    bool     `json:"optional,omitempty"`
+	BrewFormula string   `json:"brew_formula,omitempty"`
+	ProbePath   string   `json:"probe_path,omitempty"`
+	App         string   `json:"app,omitempty"`
+	Help        string   `json:"help,omitempty"`
+}
 
 // ServiceConfig defines the plugin's loopback HTTP backend, supervised command, and health endpoint.
 type ServiceConfig struct {
@@ -196,23 +222,24 @@ type ConfigSpec struct {
 
 // Manifest describes a Fleet plugin loaded from manifest.json.
 type Manifest struct {
-	Name         string              `json:"name"`
-	Version      string              `json:"version"`
-	Description  string              `json:"description,omitempty"`
-	Source       string              `json:"source,omitempty"`
-	AutoUpdate   *bool               `json:"auto_update,omitempty"`
-	Capabilities []string            `json:"capabilities,omitempty"`
-	Service      *ServiceConfig      `json:"service,omitempty"`
-	Secrets      *SecretsConfig      `json:"secrets,omitempty"`
-	AWS          *AWSConfig          `json:"aws,omitempty"`
-	Edge         *EdgeConfig         `json:"edge,omitempty"`
-	MCP          *MCPConfig          `json:"mcp,omitempty"`
-	MCPServers   []NamedMCPConfig    `json:"mcp_servers,omitempty"`
-	Events       *EventsConfig       `json:"events,omitempty"`
-	Conversation *ConversationConfig `json:"conversation,omitempty"`
-	Storage      *StorageConfig      `json:"storage,omitempty"`
-	Config       *ConfigSpec         `json:"config,omitempty"`
-	Skills       []string            `json:"skills,omitempty"`
+	Name          string              `json:"name"`
+	Version       string              `json:"version"`
+	Description   string              `json:"description,omitempty"`
+	Source        string              `json:"source,omitempty"`
+	AutoUpdate    *bool               `json:"auto_update,omitempty"`
+	Capabilities  []string            `json:"capabilities,omitempty"`
+	Service       *ServiceConfig      `json:"service,omitempty"`
+	Secrets       *SecretsConfig      `json:"secrets,omitempty"`
+	AWS           *AWSConfig          `json:"aws,omitempty"`
+	Edge          *EdgeConfig         `json:"edge,omitempty"`
+	MCP           *MCPConfig          `json:"mcp,omitempty"`
+	MCPServers    []NamedMCPConfig    `json:"mcp_servers,omitempty"`
+	Events        *EventsConfig       `json:"events,omitempty"`
+	Conversation  *ConversationConfig `json:"conversation,omitempty"`
+	Storage       *StorageConfig      `json:"storage,omitempty"`
+	Config        *ConfigSpec         `json:"config,omitempty"`
+	Prerequisites []PrerequisiteSpec  `json:"prerequisites,omitempty"`
+	Skills        []string            `json:"skills,omitempty"`
 }
 
 // HasCapability reports whether m declares the given capability name.
@@ -383,6 +410,52 @@ func ValidateManifest(m Manifest) error {
 	}
 	if err := validateConfigSpec(m.Config); err != nil {
 		return err
+	}
+	if err := validatePrerequisites(m.Prerequisites); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validatePrerequisites(prereqs []PrerequisiteSpec) error {
+	if len(prereqs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(prereqs))
+	for i, pr := range prereqs {
+		id := strings.ToLower(strings.TrimSpace(pr.ID))
+		if !paths.NamePattern.MatchString(id) {
+			return fmt.Errorf("invalid prerequisites[%d].id %q (must match %s)", i, pr.ID, paths.NamePattern.String())
+		}
+		if _, dup := seen[id]; dup {
+			return fmt.Errorf("duplicate prerequisite id %q", pr.ID)
+		}
+		seen[id] = struct{}{}
+		if err := validateOSList(pr.OS, fmt.Sprintf("prerequisites[%d].os", i)); err != nil {
+			return err
+		}
+		kind := strings.ToLower(strings.TrimSpace(pr.Kind))
+		switch kind {
+		case PrereqKindBinary:
+			name := strings.TrimSpace(pr.Name)
+			if !prereqBinaryNamePattern.MatchString(name) {
+				return fmt.Errorf("invalid prerequisites[%d].name %q for binary prerequisite", i, pr.Name)
+			}
+			if f := strings.TrimSpace(pr.BrewFormula); f != "" && !prereqBrewFormulaPattern.MatchString(f) {
+				return fmt.Errorf("invalid prerequisites[%d].brew_formula %q", i, pr.BrewFormula)
+			}
+		case PrereqKindMacOSFullDiskAccess:
+			if p := strings.TrimSpace(pr.ProbePath); p != "" && strings.Contains(p, "..") {
+				return fmt.Errorf("invalid prerequisites[%d].probe_path %q (must not contain ..)", i, pr.ProbePath)
+			}
+		case PrereqKindMacOSAutomation:
+			app := strings.TrimSpace(pr.App)
+			if !prereqMacAppPattern.MatchString(app) {
+				return fmt.Errorf("invalid prerequisites[%d].app %q for macos_automation prerequisite", i, pr.App)
+			}
+		default:
+			return fmt.Errorf("unsupported prerequisites[%d].kind %q (expected binary, macos_full_disk_access, or macos_automation)", i, pr.Kind)
+		}
 	}
 	return nil
 }
@@ -848,7 +921,34 @@ func normalizeManifest(m Manifest) Manifest {
 		cfg.ReloadURL = strings.TrimSpace(cfg.ReloadURL)
 		m.Config = &cfg
 	}
+	m.Prerequisites = normalizeManifestPrerequisites(m.Prerequisites)
 	return m
+}
+
+func normalizeManifestPrerequisites(in []PrerequisiteSpec) []PrerequisiteSpec {
+	if len(in) == 0 {
+		return in
+	}
+	next := make([]PrerequisiteSpec, 0, len(in))
+	for _, pr := range in {
+		pr.ID = strings.ToLower(strings.TrimSpace(pr.ID))
+		pr.Kind = strings.ToLower(strings.TrimSpace(pr.Kind))
+		pr.Name = strings.TrimSpace(pr.Name)
+		pr.Description = strings.TrimSpace(pr.Description)
+		pr.OS = normalizeStringList(pr.OS)
+		pr.BrewFormula = strings.TrimSpace(pr.BrewFormula)
+		pr.ProbePath = strings.TrimSpace(pr.ProbePath)
+		pr.App = strings.TrimSpace(pr.App)
+		pr.Help = strings.TrimSpace(pr.Help)
+		if (pr.Kind == PrereqKindMacOSFullDiskAccess || pr.Kind == PrereqKindMacOSAutomation) && len(pr.OS) == 0 {
+			pr.OS = []string{"darwin"}
+		}
+		if pr.Kind == PrereqKindMacOSFullDiskAccess && pr.ProbePath == "" {
+			pr.ProbePath = defaultIMessageProbePath
+		}
+		next = append(next, pr)
+	}
+	return next
 }
 
 func normalizeManifestEvents(in *EventsConfig) *EventsConfig {
