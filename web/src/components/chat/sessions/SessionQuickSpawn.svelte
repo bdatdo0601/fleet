@@ -240,6 +240,8 @@
         `Spawned ${res.harness}:${res.backend} ${res.session_name} on ${res.target_device}`,
         "ok",
       );
+      promptValue = "";
+      nameValue = "";
       onSpawned(res?.session);
     } catch (err) {
       spawnSubmitError =
