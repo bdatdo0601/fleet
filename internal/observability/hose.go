@@ -132,17 +132,23 @@ type Hose struct {
 	manifestCheckedAt time.Time
 	pluginUpstream    string
 
-	counterMu   sync.Mutex
-	infCalls    map[string]int64
-	infCostUSD  map[string]float64
-	infTokens   map[string]int64
-	infErrors   map[string]int64
-	httpReqs    map[string]int64
-	httpDurSec  map[string]float64
-	httpIngress map[string]int64
-	httpEgress  map[string]int64
-	storeOps    map[string]int64
-	storeDurSec map[string]float64
+	counterMu      sync.Mutex
+	infCalls       map[string]int64
+	infCostUSD     map[string]float64
+	infTokens      map[string]int64
+	infErrors      map[string]int64
+	infDurBuckets  map[string][]int64
+	infDurSum      map[string]int64
+	infDurCount    map[string]int64
+	infTTFTBuckets map[string][]int64
+	infTTFTSum     map[string]int64
+	infTTFTCount   map[string]int64
+	httpReqs       map[string]int64
+	httpDurSec     map[string]float64
+	httpIngress    map[string]int64
+	httpEgress     map[string]int64
+	storeOps       map[string]int64
+	storeDurSec    map[string]float64
 }
 
 type httpPostReq struct {
@@ -230,25 +236,31 @@ func NewHose(opts HoseOpts) *Hose {
 		client = &http.Client{Timeout: 3 * time.Second}
 	}
 	h := &Hose{
-		stateDir:      filepath.Clean(clean),
-		httpClient:    client,
-		flushInterval: flushEvery,
-		maxSpoolBytes: maxSpool,
-		nowFn:         nowFn,
-		metricsCh:     make(chan string, hoseChannelCap),
-		logsCh:        make(chan string, hoseChannelCap),
-		flushCh:       make(chan chan struct{}, 16),
-		doneCh:        make(chan struct{}),
-		infCalls:      map[string]int64{},
-		infCostUSD:    map[string]float64{},
-		infTokens:     map[string]int64{},
-		infErrors:     map[string]int64{},
-		httpReqs:      map[string]int64{},
-		httpDurSec:    map[string]float64{},
-		httpIngress:   map[string]int64{},
-		httpEgress:    map[string]int64{},
-		storeOps:      map[string]int64{},
-		storeDurSec:   map[string]float64{},
+		stateDir:       filepath.Clean(clean),
+		httpClient:     client,
+		flushInterval:  flushEvery,
+		maxSpoolBytes:  maxSpool,
+		nowFn:          nowFn,
+		metricsCh:      make(chan string, hoseChannelCap),
+		logsCh:         make(chan string, hoseChannelCap),
+		flushCh:        make(chan chan struct{}, 16),
+		doneCh:         make(chan struct{}),
+		infCalls:       map[string]int64{},
+		infCostUSD:     map[string]float64{},
+		infTokens:      map[string]int64{},
+		infErrors:      map[string]int64{},
+		infDurBuckets:  map[string][]int64{},
+		infDurSum:      map[string]int64{},
+		infDurCount:    map[string]int64{},
+		infTTFTBuckets: map[string][]int64{},
+		infTTFTSum:     map[string]int64{},
+		infTTFTCount:   map[string]int64{},
+		httpReqs:       map[string]int64{},
+		httpDurSec:     map[string]float64{},
+		httpIngress:    map[string]int64{},
+		httpEgress:     map[string]int64{},
+		storeOps:       map[string]int64{},
+		storeDurSec:    map[string]float64{},
 	}
 	go h.runLoop()
 	return h

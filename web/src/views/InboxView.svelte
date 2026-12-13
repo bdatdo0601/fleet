@@ -437,7 +437,7 @@
         <h2 class="fn-heading m-0 text-[20px] font-bold">Attention Inbox</h2>
       {/if}
       <div class="flex flex-wrap gap-2">
-        <button type="button" class="btn btn-sm" onclick={() => doNavigate("#events")}>
+        <button type="button" class="btn btn-sm" onclick={() => doNavigate("#overview/events")}>
           Event Stream
         </button>
         <button

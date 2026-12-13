@@ -33,9 +33,10 @@ import { reconcileKeyedArray } from "../lib/reconcile";
 
   interface Props {
     ctx?: Partial<NavContext>;
+    embedded?: boolean;
   }
 
-  let { ctx }: Props = $props();
+  let { ctx, embedded = false }: Props = $props();
 
   let statusFilter = $state<"all" | "active" | "revoked">("all");
   let query = $state("");
@@ -212,16 +213,26 @@ import { reconcileKeyedArray } from "../lib/reconcile";
   {#if loadError}
     <AlertBanner variant="danger" role="alert" className="mb-3">{loadError}</AlertBanner>
   {/if}
-  <header class="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 mb-4 max-md:items-start">
-    <div>
-      <h1 class="fn-heading m-0 text-[20px] font-bold" data-fn-args={allDevices.length > 0 ? String(allDevices.length) : undefined}>Devices &amp; PKI</h1>
-      <p class="mt-0.5 mb-0 text-text-soft text-[13px]">{allDevices.length} registered · CA id {caId}</p>
+  {#if embedded}
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-2.5 max-md:items-start">
+      <p class="m-0 text-[13px] text-text-soft">{allDevices.length} registered · CA id {caId}</p>
+      <div class="flex flex-wrap items-center gap-1.5 max-md:w-full">
+        <button type="button" class="btn btn-sm btn-primary max-md:flex-auto" onclick={openApproveMac}>+ Approve Mac</button>
+        <button type="button" class="btn btn-sm max-md:flex-auto" onclick={openApproveMobile}>+ Approve Mobile</button>
+      </div>
     </div>
-    <div class="flex flex-wrap items-center gap-1.5 max-md:w-full">
-      <button type="button" class="btn btn-primary max-md:flex-auto" onclick={openApproveMac}>+ Approve Mac</button>
-      <button type="button" class="btn max-md:flex-auto" onclick={openApproveMobile}>+ Approve Mobile</button>
-    </div>
-  </header>
+  {:else}
+    <header class="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 mb-4 max-md:items-start">
+      <div>
+        <h1 class="fn-heading m-0 text-[20px] font-bold" data-fn-args={allDevices.length > 0 ? String(allDevices.length) : undefined}>Devices &amp; PKI</h1>
+        <p class="mt-0.5 mb-0 text-text-soft text-[13px]">{allDevices.length} registered · CA id {caId}</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 max-md:w-full">
+        <button type="button" class="btn btn-primary max-md:flex-auto" onclick={openApproveMac}>+ Approve Mac</button>
+        <button type="button" class="btn max-md:flex-auto" onclick={openApproveMobile}>+ Approve Mobile</button>
+      </div>
+    </header>
+  {/if}
 
   <Section title="Registered Devices">
     <div class="flex flex-wrap items-center gap-2 mb-3">

@@ -5,19 +5,15 @@
   import NavDrawer from "./components/NavDrawer.svelte";
   import SideNav from "./components/SideNav.svelte";
   import ToastContainer from "./components/ToastContainer.svelte";
+  import { openInboxModal } from "./lib/openInboxModal";
   import { appStore } from "./lib/stores/app.svelte";
   import type { NavContext } from "./lib/types";
   import AgentsView from "./views/AgentsView.svelte";
+  import AgentView from "./views/AgentView.svelte";
   import ChatView from "./views/ChatView.svelte";
-  import DevicesView from "./views/DevicesView.svelte";
-  import EventsView from "./views/EventsView.svelte";
-  import InboxView from "./views/InboxView.svelte";
-  import MemoryView from "./views/MemoryView.svelte";
   import OverviewView from "./views/OverviewView.svelte";
   import PluginsView from "./views/PluginsView.svelte";
-  import SkillsView from "./views/SkillsView.svelte";
   import SystemView from "./views/SystemView.svelte";
-  import TelemetryView from "./views/TelemetryView.svelte";
 
   function badgeFor(id: string) {
     const ov = appStore.overview;
@@ -26,20 +22,16 @@
       return 0;
     }
 
-    if (id === "agents") {
+    if (id === "fleet") {
       return ov.agents?.waiting || 0;
     }
 
-    if (id === "memory") {
+    if (id === "agent") {
       return ov.memory?.pending_proposals || 0;
     }
 
     if (id === "chat") {
       return appStore.chatBadgeCount(ov);
-    }
-
-    if (id === "inbox") {
-      return ov.assistant?.attention_count || 0;
     }
 
     return 0;
@@ -57,6 +49,15 @@
   };
 
   const backgroundInert = $derived(appStore.modalOpen || appStore.drawerOpen);
+
+  $effect(() => {
+    const inboxTab = appStore.pendingInboxTab;
+
+    if (inboxTab && appStore.overview && appStore.route === "chat") {
+      appStore.pendingInboxTab = null;
+      openInboxModal(navCtx, { initialTab: inboxTab });
+    }
+  });
 
   onMount(() => {
     const destroyStore = appStore.init();
@@ -138,26 +139,16 @@
       </div>
     {:else if appStore.route === "chat"}
       <ChatView ctx={navCtx} sub={appStore.subRoute} />
-    {:else if appStore.route === "inbox"}
-      <InboxView ctx={navCtx} sub={appStore.subRoute} />
-    {:else if appStore.route === "events"}
-      <EventsView ctx={navCtx} sub={appStore.subRoute} />
-    {:else if appStore.route === "skills"}
-      <SkillsView ctx={navCtx} subRoute={appStore.subRoute} />
+    {:else if appStore.route === "agent"}
+      <AgentView ctx={navCtx} subRoute={appStore.subRoute} />
+    {:else if appStore.route === "fleet"}
+      <AgentsView ctx={navCtx} subRoute={appStore.subRoute} />
     {:else if appStore.route === "plugins"}
       <PluginsView ctx={navCtx} subRoute={appStore.subRoute} />
-    {:else if appStore.route === "devices"}
-      <DevicesView ctx={navCtx} />
-    {:else if appStore.route === "agents"}
-      <AgentsView ctx={navCtx} subRoute={appStore.subRoute} />
-    {:else if appStore.route === "memory"}
-      <MemoryView ctx={navCtx} subRoute={appStore.subRoute} />
-    {:else if appStore.route === "telemetry"}
-      <TelemetryView ctx={navCtx} />
     {:else if appStore.route === "system"}
       <SystemView ctx={navCtx} subRoute={appStore.subRoute} />
     {:else}
-      <OverviewView ctx={navCtx} />
+      <OverviewView ctx={navCtx} subRoute={appStore.subRoute} />
     {/if}
     </main>
   </div>

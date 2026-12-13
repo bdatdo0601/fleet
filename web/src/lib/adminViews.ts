@@ -185,7 +185,7 @@ function appendWorkAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
       label: 'Agents',
       text: `${waitingAgents} agent session(s) waiting for permission or user question.`,
       btnLabel: 'View Waiting',
-      hash: '#agents/waiting',
+      hash: '#fleet/waiting',
     });
   }
 
@@ -197,7 +197,7 @@ function appendWorkAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
       label: 'Proposals',
       text: `${pendingProposals} memory curator proposal(s) awaiting review.`,
       btnLabel: 'Review',
-      hash: '#memory/proposals',
+      hash: '#agent/memory/proposals',
     });
   }
 }
@@ -211,7 +211,7 @@ function appendDeviceAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
       label: 'Certs',
       text: `${expiring} active device certificate(s) expire within 30 days.`,
       btnLabel: 'Manage',
-      hash: '#devices',
+      hash: '#fleet/devices',
     });
   }
 
@@ -223,7 +223,7 @@ function appendDeviceAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
       label: 'Binaries',
       text: `${outdated} Mac device(s) have not yet synced to the latest published binary.`,
       btnLabel: 'View Devices',
-      hash: '#devices',
+      hash: '#fleet/devices',
     });
   }
 
@@ -238,7 +238,7 @@ function appendDeviceAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
       label: 'Health',
       text: `${ov.degraded_devices.length} device(s) reporting degraded features${names ? ` (${names})` : ''}.`,
       btnLabel: 'View Nodes',
-      hash: '#agents/nodes',
+      hash: '#fleet/nodes',
     });
   }
 }
@@ -250,7 +250,7 @@ function appendCuratorAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
       label: 'Curator',
       text: `Curator last error: ${ov.curator.last_error}`,
       btnLabel: 'Open Curator',
-      hash: '#memory/curator',
+      hash: '#agent/memory/curator',
     });
 
     return;
@@ -264,7 +264,7 @@ function appendCuratorAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
       label: 'Curator',
       text: `${failedJobs} memory curation job(s) failed after retries.`,
       btnLabel: 'Inspect',
-      hash: '#memory/curator',
+      hash: '#agent/memory/curator',
     });
   }
 }

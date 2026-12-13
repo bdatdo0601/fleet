@@ -94,9 +94,10 @@ func (h *Hose) RecordMachineSample(sample telemetry.MachineSample) {
 		tsMS = parsed.UTC().UnixMilli()
 	}
 
-	lines := make([]string, 0, 32)
+	lines := make([]string, 0, 48)
 	hostLabels := []string{"device", dev, "os", osName, "arch", archName}
 	lines = appendPromFloat(lines, "fleet_machine_cpu_pct", sample.HostCPUPct, tsMS, hostLabels...)
+	lines = appendPromInt(lines, "fleet_machine_cpu_cores", int64(max(sample.CPUCores, 0)), tsMS, "device", dev)
 	lines = appendPromFloat(lines, "fleet_machine_load1", sample.Load1, tsMS, "device", dev)
 	lines = appendPromFloat(lines, "fleet_machine_load5", sample.Load5, tsMS, "device", dev)
 	lines = appendPromFloat(lines, "fleet_machine_load15", sample.Load15, tsMS, "device", dev)
@@ -108,24 +109,89 @@ func (h *Hose) RecordMachineSample(sample telemetry.MachineSample) {
 	lines = appendPromInt(lines, "fleet_machine_disk_used_bytes", sample.DiskUsedBytes, tsMS, "device", dev)
 	lines = appendPromFloat(lines, "fleet_machine_disk_used_pct", sample.DiskUsedPct, tsMS, "device", dev)
 	lines = appendPromInt(lines, "fleet_machine_uptime_seconds", sample.UptimeSeconds, tsMS, "device", dev)
+	lines = appendPromInt(lines, "fleet_machine_total_processes", int64(max(sample.TotalProcesses, 0)), tsMS, "device", dev)
 	lines = appendPromInt(lines, "fleet_machine_net_rx_bytes_total", sample.NetRxBytes, tsMS, "device", dev)
 	lines = appendPromInt(lines, "fleet_machine_net_tx_bytes_total", sample.NetTxBytes, tsMS, "device", dev)
 	lines = appendPromInt(lines, "fleet_machine_mesh_net_rx_bytes_total", sample.MeshNetRxBytes, tsMS, "device", dev)
 	lines = appendPromInt(lines, "fleet_machine_mesh_net_tx_bytes_total", sample.MeshNetTxBytes, tsMS, "device", dev)
+	lines = appendPromFloat(lines, "fleet_machine_fleet_cpu_pct", sample.FleetCPUPct, tsMS, "device", dev)
+	lines = appendPromFloat(lines, "fleet_machine_fleet_cpu_host_pct", sample.FleetCPUHostPct, tsMS, "device", dev)
+	lines = appendPromInt(lines, "fleet_machine_fleet_rss_bytes", sample.FleetRSSBytes, tsMS, "device", dev)
+	lines = appendPromFloat(lines, "fleet_machine_fleet_mem_pct", sample.FleetMemPct, tsMS, "device", dev)
+	lines = appendPromInt(lines, "fleet_machine_fleet_binary_count", int64(max(sample.FleetBinaryCount, 0)), tsMS, "device", dev)
+	lines = appendPromInt(lines, "fleet_machine_fleet_process_count", int64(max(sample.FleetProcessCount, 0)), tsMS, "device", dev)
 	lines = appendPromFloat(lines, "fleet_browser_cpu_pct", sample.BrowserCPUPct, tsMS, "device", dev)
 	lines = appendPromInt(lines, "fleet_browser_rss_bytes", sample.BrowserRSSBytes, tsMS, "device", dev)
+	lines = appendPromInt(lines, "fleet_machine_browser_process_count", int64(max(sample.BrowserProcessCount, 0)), tsMS, "device", dev)
+	lines = appendPromInt(lines, "fleet_machine_orphan_count", int64(max(sample.OrphanCount, 0)), tsMS, "device", dev)
 
 	for _, b := range aggregateProcRoles(sample.FleetProcesses) {
 		lines = appendPromFloat(lines, "fleet_process_cpu_pct", b.cpuPct, tsMS, "device", dev, "role", b.role, "category", b.category)
 		lines = appendPromInt(lines, "fleet_process_rss_bytes", b.rssBytes, tsMS, "device", dev, "role", b.role, "category", b.category)
 		lines = appendPromInt(lines, "fleet_process_count", b.count, tsMS, "device", dev, "role", b.role, "category", b.category)
 	}
+	lines = appendTopHostProcessLines(lines, dev, tsMS, sample.TopHostProcesses)
 	if sample.GoRuntime != nil {
 		daemon := cmp.Or(strings.TrimSpace(sample.GoRuntime.Daemon), "fleet")
 		lines = appendPromInt(lines, "fleet_go_goroutines", int64(sample.GoRuntime.Goroutines), tsMS, "device", dev, "daemon", daemon)
 		lines = appendPromInt(lines, "fleet_go_heap_alloc_bytes", int64(sample.GoRuntime.HeapAllocBytes), tsMS, "device", dev, "daemon", daemon)
+		lines = appendPromInt(lines, "fleet_go_heap_inuse_bytes", int64(sample.GoRuntime.HeapInuseBytes), tsMS, "device", dev, "daemon", daemon)
+		lines = appendPromInt(lines, "fleet_go_sys_bytes", int64(sample.GoRuntime.SysBytes), tsMS, "device", dev, "daemon", daemon)
+		lines = appendPromInt(lines, "fleet_go_gc_cycles_total", int64(sample.GoRuntime.NumGC), tsMS, "device", dev, "daemon", daemon)
+		lines = appendPromInt(lines, "fleet_go_uptime_seconds", sample.GoRuntime.UptimeSeconds, tsMS, "device", dev, "daemon", daemon)
 	}
 	h.PushMetricLine(strings.Join(lines, "\n"))
+	h.emitOrphanProcessLogs(dev, tsMS, sample.FleetProcesses)
+}
+
+func appendTopHostProcessLines(lines []string, dev string, tsMS int64, procs []telemetry.HostProcessInfo) []string {
+	type hostProcBucket struct {
+		name     string
+		rssBytes int64
+		cpuPct   float64
+	}
+	idx := make(map[string]int, len(procs))
+	buckets := make([]hostProcBucket, 0, len(procs))
+	for _, p := range procs {
+		name := cmp.Or(strings.TrimSpace(p.Name), "unknown")
+		pos, ok := idx[name]
+		if !ok {
+			pos = len(buckets)
+			idx[name] = pos
+			buckets = append(buckets, hostProcBucket{name: name})
+		}
+		buckets[pos].rssBytes += p.RSSBytes
+		buckets[pos].cpuPct += p.CPUPct
+	}
+	for _, b := range buckets {
+		lines = appendPromInt(lines, "fleet_host_top_process_rss_bytes", b.rssBytes, tsMS, "device", dev, "name", b.name)
+		lines = appendPromFloat(lines, "fleet_host_top_process_cpu_pct", b.cpuPct, tsMS, "device", dev, "name", b.name)
+	}
+	return lines
+}
+
+func (h *Hose) emitOrphanProcessLogs(dev string, tsMS int64, procs []telemetry.FleetProcessInfo) {
+	ts := time.UnixMilli(tsMS).UTC().Format(time.RFC3339Nano)
+	for _, p := range procs {
+		if p.Expected {
+			continue
+		}
+		role := cmp.Or(strings.TrimSpace(p.Role), strings.TrimSpace(p.Binary), "orphan")
+		summary := strings.TrimSpace(p.Summary)
+		msg := fmt.Sprintf("orphan process on %s pid=%d role=%s rss=%d cpu=%.1f%%", dev, p.PID, role, p.RSSBytes, p.CPUPct)
+		if summary != "" {
+			msg += ": " + summary
+		}
+		h.EmitLog(LogEntry{
+			Time:    ts,
+			Msg:     msg,
+			Service: "machine-profiler",
+			Source:  "machine_orphan",
+			Level:   "warn",
+			Stream:  dev,
+			Status:  "orphan",
+		})
+	}
 }
 
 func boolLabel(b bool) string {
@@ -142,7 +208,7 @@ func boolInt(b bool) int64 {
 	return 0
 }
 
-// OpsHealthSample captures live operational readiness across assistant, curator, and embedder.
+// OpsHealthSample captures live operational readiness across assistant, curator, embedder, nodes, and agents.
 type OpsHealthSample struct {
 	AssistantReachable  bool
 	AssistantActiveRuns int
@@ -155,6 +221,10 @@ type OpsHealthSample struct {
 	EmbedderEmbedded    int
 	EmbedderPending     int
 	EmbedderTotal       int
+	NodesOnline         int
+	NodesTotal          int
+	AgentsLive          int
+	AgentsWaiting       int
 }
 
 // RecordOpsHealth pushes subsystem availability, queue depth, and spend cap gauges.
@@ -163,7 +233,7 @@ func (h *Hose) RecordOpsHealth(sample OpsHealthSample) {
 		return
 	}
 	tsMS := h.nowFn().UTC().UnixMilli()
-	lines := make([]string, 0, 11)
+	lines := make([]string, 0, 15)
 	lines = appendPromInt(lines, "fleet_assistant_reachable", boolInt(sample.AssistantReachable), tsMS)
 	lines = appendPromInt(lines, "fleet_assistant_active_runs", int64(max(sample.AssistantActiveRuns, 0)), tsMS)
 	lines = appendPromFloat(lines, "fleet_assistant_daily_spend_usd", max(sample.DailySpendUSD, 0), tsMS)
@@ -175,10 +245,19 @@ func (h *Hose) RecordOpsHealth(sample OpsHealthSample) {
 	lines = appendPromInt(lines, "fleet_embedder_embedded_count", int64(max(sample.EmbedderEmbedded, 0)), tsMS)
 	lines = appendPromInt(lines, "fleet_embedder_pending_count", int64(max(sample.EmbedderPending, 0)), tsMS)
 	lines = appendPromInt(lines, "fleet_embedder_total_count", int64(max(sample.EmbedderTotal, 0)), tsMS)
+	lines = appendPromInt(lines, "fleet_nodes_online", int64(max(sample.NodesOnline, 0)), tsMS)
+	lines = appendPromInt(lines, "fleet_nodes_total", int64(max(sample.NodesTotal, 0)), tsMS)
+	lines = appendPromInt(lines, "fleet_agents_live", int64(max(sample.AgentsLive, 0)), tsMS)
+	lines = appendPromInt(lines, "fleet_agents_waiting", int64(max(sample.AgentsWaiting, 0)), tsMS)
 	h.PushMetricLine(strings.Join(lines, "\n"))
 }
 
-// RecordInferenceCall updates cumulative cost/token/call counters, pushes gauges, and logs every call trace.
+var (
+	inferenceDurBoundsMS  = []int64{100, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000}
+	inferenceTTFTBoundsMS = []int64{50, 150, 300, 600, 1000, 2000, 5000, 10000}
+)
+
+// RecordInferenceCall updates cumulative cost/token/call counters, histograms, gauges, and logs every call trace.
 func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 	if h == nil || h.noop {
 		return
@@ -189,6 +268,7 @@ func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 	callKind := cmp.Or(strings.TrimSpace(rec.CallKind), "complete_text")
 	model := cmp.Or(strings.TrimSpace(rec.Model), "unknown")
 	provider := cmp.Or(strings.TrimSpace(rec.Provider), "openrouter")
+	upstreamProvider := cmp.Or(strings.TrimSpace(rec.UpstreamProvider), "direct")
 	status := cmp.Or(strings.TrimSpace(rec.Status), "ok")
 	localStr := boolLabel(rec.IsLocal)
 	fallbackStr := boolLabel(rec.IsFallback)
@@ -198,13 +278,16 @@ func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 		tsMS = parsed.UTC().UnixMilli()
 	}
 
-	key := strings.Join([]string{lane, module, stream, callKind, model, provider, status, localStr, fallbackStr}, "\x00")
+	key := strings.Join([]string{lane, module, stream, callKind, model, provider, upstreamProvider, status, localStr, fallbackStr}, "\x00")
+	histKey := strings.Join([]string{lane, module, stream, model, provider}, "\x00")
+	durMS := max(rec.DurationMS, 0)
+	isErr := status != "ok"
+
 	h.counterMu.Lock()
 	h.infCalls[key]++
 	callsTotal := h.infCalls[key]
 	h.infCostUSD[key] += max(rec.CostUSD, 0.0)
 	costTotal := h.infCostUSD[key]
-	isErr := status != "ok"
 	var errTotal int64
 	if isErr {
 		h.infErrors[key]++
@@ -214,6 +297,12 @@ func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 	cachedTotal := h.addTokenCounter(key, "cached", rec.CachedTokens)
 	completionTotal := h.addTokenCounter(key, "completion", rec.CompletionTokens)
 	reasoningTotal := h.addTokenCounter(key, "reasoning", rec.ReasoningTokens)
+	durBuckets, durSum, durCount := observeHistogram(h.infDurBuckets, h.infDurSum, h.infDurCount, histKey, inferenceDurBoundsMS, durMS)
+	var ttftBuckets []int64
+	var ttftSum, ttftCount int64
+	if rec.TTFTMS > 0 {
+		ttftBuckets, ttftSum, ttftCount = observeHistogram(h.infTTFTBuckets, h.infTTFTSum, h.infTTFTCount, histKey, inferenceTTFTBoundsMS, rec.TTFTMS)
+	}
 	h.counterMu.Unlock()
 
 	labels := []string{
@@ -223,29 +312,77 @@ func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 		"call_kind", callKind,
 		"model", model,
 		"provider", provider,
+		"upstream_provider", upstreamProvider,
 		"status", status,
 		"is_local", localStr,
 		"is_fallback", fallbackStr,
 	}
-	lines := make([]string, 0, 11)
+	lines := make([]string, 0, 32)
 	lines = appendPromInt(lines, "fleet_inference_calls_total", callsTotal, tsMS, labels...)
 	lines = appendPromFloat(lines, "fleet_inference_cost_usd_total", costTotal, tsMS, labels...)
 	lines = appendPromFloat(lines, "fleet_inference_call_cost_usd", max(rec.CostUSD, 0.0), tsMS, labels...)
-	lines = appendPromInt(lines, "fleet_inference_call_duration_ms", max(rec.DurationMS, 0), tsMS, labels...)
-	lines = appendPromInt(lines, "fleet_inference_last_duration_ms", max(rec.DurationMS, 0), tsMS, labels...)
+	lines = appendPromInt(lines, "fleet_inference_call_duration_ms", durMS, tsMS, labels...)
+	lines = appendPromInt(lines, "fleet_inference_last_duration_ms", durMS, tsMS, labels...)
 	if rec.TTFTMS > 0 {
 		lines = appendPromInt(lines, "fleet_inference_last_ttft_ms", rec.TTFTMS, tsMS, labels...)
 	}
 	if isErr {
 		lines = appendPromInt(lines, "fleet_inference_errors_total", errTotal, tsMS, labels...)
 	}
-	lines = appendPromInt(lines, "fleet_inference_tokens_total", promptTotal, tsMS, appendTokenLabel(labels, "prompt")...)
-	lines = appendPromInt(lines, "fleet_inference_tokens_total", cachedTotal, tsMS, appendTokenLabel(labels, "cached")...)
-	lines = appendPromInt(lines, "fleet_inference_tokens_total", completionTotal, tsMS, appendTokenLabel(labels, "completion")...)
-	lines = appendPromInt(lines, "fleet_inference_tokens_total", reasoningTotal, tsMS, appendTokenLabel(labels, "reasoning")...)
+	lines = appendPromInt(lines, "fleet_inference_tokens_total", promptTotal, tsMS, appendExtraLabel(labels, "token_type", "prompt")...)
+	lines = appendPromInt(lines, "fleet_inference_tokens_total", cachedTotal, tsMS, appendExtraLabel(labels, "token_type", "cached")...)
+	lines = appendPromInt(lines, "fleet_inference_tokens_total", completionTotal, tsMS, appendExtraLabel(labels, "token_type", "completion")...)
+	lines = appendPromInt(lines, "fleet_inference_tokens_total", reasoningTotal, tsMS, appendExtraLabel(labels, "token_type", "reasoning")...)
+
+	histLabels := []string{"lane", lane, "module", module, "stream", stream, "model", model, "provider", provider}
+	lines = appendHistogramLines(lines, "fleet_inference_duration_ms", inferenceDurBoundsMS, durBuckets, durSum, durCount, tsMS, histLabels...)
+	if rec.TTFTMS > 0 {
+		lines = appendHistogramLines(lines, "fleet_inference_ttft_ms", inferenceTTFTBoundsMS, ttftBuckets, ttftSum, ttftCount, tsMS, histLabels...)
+	}
 	h.PushMetricLine(strings.Join(lines, "\n"))
 
 	h.emitInferenceCallLog(tsMS, lane, module, stream, callKind, provider, model, status, rec)
+}
+
+func observeHistogram(
+	bucketsMap map[string][]int64,
+	sumMap, countMap map[string]int64,
+	key string,
+	bounds []int64,
+	val int64,
+) (buckets []int64, sum, count int64) {
+	b := bucketsMap[key]
+	if len(b) != len(bounds) {
+		b = make([]int64, len(bounds))
+		bucketsMap[key] = b
+	}
+	for i, bound := range bounds {
+		if val <= bound {
+			b[i]++
+		}
+	}
+	sumMap[key] += val
+	countMap[key]++
+	snap := make([]int64, len(b))
+	copy(snap, b)
+	return snap, sumMap[key], countMap[key]
+}
+
+func appendHistogramLines(
+	lines []string,
+	metricPrefix string,
+	bounds, buckets []int64,
+	sum, count, tsMS int64,
+	labels ...string,
+) []string {
+	bucketMetric := metricPrefix + "_bucket"
+	for i, bound := range bounds {
+		lines = appendPromInt(lines, bucketMetric, buckets[i], tsMS, appendExtraLabel(labels, "le", strconv.FormatInt(bound, 10))...)
+	}
+	lines = appendPromInt(lines, bucketMetric, count, tsMS, appendExtraLabel(labels, "le", "+Inf")...)
+	lines = appendPromInt(lines, metricPrefix+"_sum", sum, tsMS, labels...)
+	lines = appendPromInt(lines, metricPrefix+"_count", count, tsMS, labels...)
+	return lines
 }
 
 func (h *Hose) emitInferenceCallLog(
@@ -301,11 +438,11 @@ func (h *Hose) addTokenCounter(baseKey, tokenType string, delta int) int64 {
 	return h.infTokens[fullKey]
 }
 
-func appendTokenLabel(base []string, tokenType string) []string {
+func appendExtraLabel(base []string, key, val string) []string {
 	out := make([]string, len(base)+2)
 	copy(out, base)
-	out[len(base)] = "token_type"
-	out[len(base)+1] = tokenType
+	out[len(base)] = key
+	out[len(base)+1] = val
 	return out
 }
 

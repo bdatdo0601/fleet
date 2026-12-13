@@ -20,9 +20,10 @@
 
   interface Props {
     ctx?: Partial<NavContext>;
+    embedded?: boolean;
   }
 
-  let { ctx }: Props = $props();
+  let { ctx, embedded = false }: Props = $props();
 
   let obsStatus = $state<ObservabilityStatus | null>(null);
   let obsLoading = $state(false);
@@ -157,7 +158,11 @@
 {:else}
   <header class="mb-4 flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 max-md:items-start">
     <div>
-      <h1 class="fn-heading m-0 text-[20px] font-bold">Observability</h1>
+      {#if embedded}
+        <h2 class="fn-heading m-0 text-[18px] font-bold">Observability</h2>
+      {:else}
+        <h1 class="fn-heading m-0 text-[20px] font-bold">Observability</h1>
+      {/if}
       <p class="m-0 mt-0.5 text-[13px] text-text-soft">
         Host profiling, inference cost, call traces, operational health, and unified logs
       </p>

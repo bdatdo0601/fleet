@@ -208,7 +208,7 @@
         <button
           type="button"
           class="btn btn-sm"
-          onclick={() => onNavigate("#skills/library")}
+          onclick={() => onNavigate("#agent/skills/library")}
         >
           Skills Library
         </button>
@@ -418,7 +418,7 @@
           <button
             type="button"
             class="btn btn-sm"
-            onclick={() => onNavigate("#events")}
+            onclick={() => onNavigate("#overview/events")}
           >
             View Events
           </button>

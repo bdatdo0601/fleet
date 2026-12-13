@@ -826,7 +826,7 @@ describe('InboxView integration', () => {
     expect(cleanupCalls).toBe(0);
 
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Event Stream' }));
-    expect(navigatedHashes).toEqual(['#events']);
+    expect(navigatedHashes).toEqual(['#overview/events']);
     expect(appStore.modalOpen).toBe(false);
     expect(cleanupCalls).toBe(0);
 

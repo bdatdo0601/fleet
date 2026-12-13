@@ -76,23 +76,6 @@ export const NAV_ITEMS: NavItem[] = [
     icon: ['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'],
   },
   {
-    id: 'inbox',
-    label: 'Inbox',
-    href: '#inbox',
-    adminOnly: true,
-    icon: [
-      'M22 12h-6l-2 3h-4l-2-3H2',
-      'M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z',
-    ],
-  },
-  {
-    id: 'events',
-    label: 'Events',
-    href: '#events',
-    adminOnly: true,
-    icon: ['M13 2L3 14h9l-1 8 10-12h-9l1-8z'],
-  },
-  {
     id: 'overview',
     label: 'Overview',
     href: '#overview',
@@ -100,13 +83,23 @@ export const NAV_ITEMS: NavItem[] = [
     icon: ['M3 9.5L12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1V9.5z'],
   },
   {
-    id: 'skills',
-    label: 'Skills',
-    href: '#skills',
-    adminOnly: true,
+    id: 'agent',
+    label: 'Agent',
+    href: '#agent',
+    adminOnly: false,
     icon: [
       'M4 19.5A2.5 2.5 0 0 1 6.5 17H20',
       'M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z',
+    ],
+  },
+  {
+    id: 'fleet',
+    label: 'Fleet',
+    href: '#fleet',
+    adminOnly: false,
+    icon: [
+      'M12 2a3 3 0 0 0-3 3v1H7a3 3 0 0 0-3 3v7a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3V9a3 3 0 0 0-3-3h-2V5a3 3 0 0 0-3-3z',
+      'M9 13h.01M15 13h.01',
     ],
   },
   {
@@ -115,40 +108,6 @@ export const NAV_ITEMS: NavItem[] = [
     href: '#plugins',
     adminOnly: false,
     icon: ['M12 22v-5', 'M9 8V2', 'M15 8V2', 'M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z'],
-  },
-  {
-    id: 'agents',
-    label: 'Agents',
-    href: '#agents',
-    adminOnly: false,
-    icon: [
-      'M12 2a3 3 0 0 0-3 3v1H7a3 3 0 0 0-3 3v7a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3V9a3 3 0 0 0-3-3h-2V5a3 3 0 0 0-3-3z',
-      'M9 13h.01M15 13h.01',
-    ],
-  },
-  {
-    id: 'memory',
-    label: 'Memory',
-    href: '#memory',
-    adminOnly: false,
-    icon: [
-      'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6z',
-      'M8 9h8M8 13h6M8 17h4',
-    ],
-  },
-  {
-    id: 'devices',
-    label: 'Devices',
-    href: '#devices',
-    adminOnly: true,
-    icon: ['M4 5h16v10H4z', 'M8 19h8M12 15v4'],
-  },
-  {
-    id: 'telemetry',
-    label: 'Telemetry',
-    href: '#telemetry',
-    adminOnly: true,
-    icon: ['M3 3v18h18', 'M7 15l4-4 3 3 5-6'],
   },
   {
     id: 'system',
@@ -162,23 +121,88 @@ export const NAV_ITEMS: NavItem[] = [
   },
 ];
 
-const ADMIN_ROUTES = new Set([
-  'devices',
-  'system',
-  'chat',
-  'inbox',
-  'events',
-  'skills',
-  'telemetry',
-]);
+export interface NormalizedRoute {
+  section: string;
+  sub: string;
+  adminOnly: boolean;
+  openInboxTab: string;
+}
+
+export function normalizeRoute(rawSection: string, rawSub = '') {
+  const section = (rawSection || '').trim();
+  const sub = (rawSub || '').trim();
+
+  switch (section) {
+    case 'telemetry':
+      return { section: 'overview', sub: 'observability', adminOnly: true, openInboxTab: '' };
+    case 'events':
+      return {
+        section: 'overview',
+        sub: sub ? `events/${sub}` : 'events',
+        adminOnly: true,
+        openInboxTab: '',
+      };
+    case 'overview':
+      return {
+        section: 'overview',
+        sub,
+        adminOnly: sub === 'observability' || sub === 'events' || sub.startsWith('events/'),
+        openInboxTab: '',
+      };
+    case 'skills':
+      return {
+        section: 'agent',
+        sub: sub ? `skills/${sub}` : 'skills',
+        adminOnly: true,
+        openInboxTab: '',
+      };
+    case 'memory':
+      return {
+        section: 'agent',
+        sub: sub ? `memory/${sub}` : 'memory',
+        adminOnly: false,
+        openInboxTab: '',
+      };
+    case 'agent':
+      return {
+        section: 'agent',
+        sub,
+        adminOnly: sub === 'skills' || sub.startsWith('skills/'),
+        openInboxTab: '',
+      };
+    case 'devices':
+      return { section: 'fleet', sub: 'devices', adminOnly: true, openInboxTab: '' };
+    case 'agents':
+      return {
+        section: 'fleet',
+        sub,
+        adminOnly: sub === 'routing',
+        openInboxTab: '',
+      };
+    case 'fleet':
+      return {
+        section: 'fleet',
+        sub,
+        adminOnly: sub === 'devices' || sub === 'routing',
+        openInboxTab: '',
+      };
+    case 'inbox':
+      return { section: 'chat', sub: '', adminOnly: true, openInboxTab: sub || 'all' };
+    case 'chat':
+    case 'system':
+      return { section, sub, adminOnly: true, openInboxTab: '' };
+    default:
+      return { section, sub, adminOnly: false, openInboxTab: '' };
+  }
+}
 
 export interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
-export function isAdminOnlyRoute(section: string) {
-  return ADMIN_ROUTES.has(section);
+export function isAdminOnlyRoute(section: string, sub = '') {
+  return normalizeRoute(section, sub).adminOnly;
 }
 
 export function parseHash() {
@@ -423,25 +447,26 @@ export function createConfirmModalEntry(
 }
 
 export function resolveRouteTransition(isAdmin: boolean) {
-  let { section, sub } = parseHash();
-
-  if (!section) {
-    section = isAdmin ? 'chat' : 'overview';
-  }
-
+  const parsed = parseHash();
+  const rawSection = parsed.section || (isAdmin ? 'chat' : 'overview');
+  const norm = normalizeRoute(rawSection, parsed.sub);
+  let section = norm.section;
+  let sub = norm.sub;
+  let openInboxTab = norm.openInboxTab;
   let deniedAdmin = false;
 
-  if (isAdminOnlyRoute(section) && !isAdmin) {
+  if (norm.adminOnly && !isAdmin) {
     deniedAdmin = true;
     section = 'overview';
     sub = '';
+    openInboxTab = '';
 
     if (typeof window !== 'undefined') {
       window.location.hash = '#overview';
     }
   }
 
-  return { section, sub, deniedAdmin };
+  return { section, sub, deniedAdmin, openInboxTab };
 }
 
 export function isRouteTransitionNeeded(
@@ -456,13 +481,14 @@ export function isRouteTransitionNeeded(
   }
 
   const parsed = parseHash();
-  const section = parsed.section || (curAdmin ? 'chat' : 'overview');
+  const rawSection = parsed.section || (curAdmin ? 'chat' : 'overview');
+  const norm = normalizeRoute(rawSection, parsed.sub);
 
-  if (isAdminOnlyRoute(section) && !curAdmin) {
+  if (norm.adminOnly && !curAdmin) {
     return true;
   }
 
-  return section !== curRoute || parsed.sub !== curSubRoute;
+  return Boolean(norm.openInboxTab) || norm.section !== curRoute || norm.sub !== curSubRoute;
 }
 
 export function syncDocumentChatState(isChat: boolean) {

@@ -18,19 +18,24 @@
   interface Props {
     ctx?: Partial<NavContext>;
     subRoute?: string;
+    embedded?: boolean;
+    hashPrefix?: string;
   }
 
-  let { ctx, subRoute }: Props = $props();
+  let { ctx, subRoute, embedded = false, hashPrefix = "#skills" }: Props = $props();
 
-  const TAB_DEFS: [string, string, string][] = [
-    ["library", "Skills Library", "#skills/library"],
-    ["agent", "SOUL & Heartbeat", "#skills/agent"],
-    ["memory", "Observational Memory", "#skills/memory"],
-    ["vault", "Vault Search", "#skills/vault"],
-    ["history", "History", "#skills/history"],
-  ];
+  const tabDefs = $derived<[string, string, string][]>([
+    ["library", "Skills Library", `${hashPrefix}/library`],
+    ["agent", "SOUL & Heartbeat", `${hashPrefix}/agent`],
+    ["memory", "Observational Memory", `${hashPrefix}/memory`],
+    ["vault", "Vault Search", `${hashPrefix}/vault`],
+    ["history", "History", `${hashPrefix}/history`],
+  ]);
 
-  const activeSubRoute = $derived(subRoute ?? appStore.subRoute);
+  const activeSubRoute = $derived(
+    (subRoute ?? appStore.subRoute ?? "").trim().replace(/^skills(?:\/|$)/, "")
+  );
+
   let tab = $state("library");
 
   $effect(() => {
@@ -208,12 +213,29 @@
   }
 </script>
 
-<Section
-  title="Skills & Second Brain"
-  subtitle="Obsidian-backed SKILL.md library, agent directives, and Observational Memory"
->
-  {#snippet actions()}
-    {#if tab === "library"}
+{#snippet skillsBody()}
+  <div
+    class="flex flex-wrap items-center justify-between gap-2 mb-4 border-b border-border-subtle pb-2"
+  >
+    <div
+      class="flex flex-wrap gap-1.5 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden max-md:gap-1"
+      role="tablist"
+      aria-label="Skills views"
+    >
+      {#each tabDefs as [id, label, hash] (id)}
+        <a
+          href={hash}
+          role="tab"
+          aria-selected={tab === id ? "true" : "false"}
+          class={subtabCls(tab === id)}
+          onclick={(ev) => switchTab(ev, id, hash)}
+        >
+          {label}
+        </a>
+      {/each}
+    </div>
+
+    {#if embedded && tab === "library"}
       <div class="flex flex-wrap items-center gap-1.5">
         <button type="button" class="btn btn-sm" onclick={openRegistry}>
           Install from Registry
@@ -223,24 +245,6 @@
         </button>
       </div>
     {/if}
-  {/snippet}
-
-  <div
-    class="flex flex-wrap gap-1.5 mb-4 border-b border-border-subtle pb-2 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden max-md:gap-1"
-    role="tablist"
-    aria-label="Skills views"
-  >
-    {#each TAB_DEFS as [id, label, hash] (id)}
-      <a
-        href={hash}
-        role="tab"
-        aria-selected={tab === id ? "true" : "false"}
-        class={subtabCls(tab === id)}
-        onclick={(ev) => switchTab(ev, id, hash)}
-      >
-        {label}
-      </a>
-    {/each}
   </div>
 
   <div class="flex flex-col gap-3 min-w-0">
@@ -409,4 +413,27 @@
       </div>
     {/if}
   </div>
-</Section>
+{/snippet}
+
+{#if embedded}
+  {@render skillsBody()}
+{:else}
+  <Section
+    title="Skills & Second Brain"
+    subtitle="Obsidian-backed SKILL.md library, agent directives, and Observational Memory"
+  >
+    {#snippet actions()}
+      {#if tab === "library"}
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button type="button" class="btn btn-sm" onclick={openRegistry}>
+            Install from Registry
+          </button>
+          <button type="button" class="btn btn-sm btn-primary" onclick={openNewSkill}>
+            New Skill
+          </button>
+        </div>
+      {/if}
+    {/snippet}
+    {@render skillsBody()}
+  </Section>
+{/if}

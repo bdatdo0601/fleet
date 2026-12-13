@@ -365,4 +365,116 @@ describe('App shell routing and admin console integration', () => {
       window.removeEventListener('keydown', onWinKey);
     }
   });
+
+  it('renders consolidated 6-item sidebar, switches tabs in Overview/Agent/Fleet, and opens Inbox modal from #inbox/queue', async () => {
+    testServer.use(
+      http.get('/v1/events', () => HttpResponse.json({ events: [], has_more: false })),
+      http.get('/v1/assistant/channels', () =>
+        HttpResponse.json({ channels: [{ id: 'general', title: '#general' }] })
+      ),
+      http.get('/v1/assistant/skills', () =>
+        HttpResponse.json({
+          skills: [{ name: 'fleet-deploy', description: 'Deploy skill', sync_to_fleet: true }],
+        })
+      ),
+      http.get('/v1/memory/scopes', () => HttpResponse.json({ scopes: ['global'] })),
+      http.get('/v1/memory', () =>
+        HttpResponse.json({
+          memories: [
+            {
+              scope: 'global',
+              key: 'test-mem',
+              kind: 'fact',
+              tier: 'always',
+              status: 'active',
+              summary: 'Test memory summary',
+              body: 'Body',
+              source: 'human',
+              revision: 1,
+            },
+          ],
+        })
+      ),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          devices: [
+            {
+              name: 'workstation',
+              ip: '100.64.0.15',
+              kind: 'managed',
+              group: 'work',
+              last_seen: new Date().toISOString(),
+              not_after: '2028-01-01T00:00:00Z',
+              client_version: '1.2.3',
+            },
+          ],
+          ca_id: 'ca-1',
+        })
+      ),
+      http.get('/v1/sessions', () =>
+        HttpResponse.json({
+          sessions: [
+            {
+              session_id: 'sess-fleet-1',
+              name: 'fleet-worker',
+              device: 'macbook',
+              harness: 'claude',
+              backend: 'rex',
+              repo: 'fleet',
+              state: 'working',
+              live: true,
+              summary: 'Active fleet session',
+              updated_at: new Date().toISOString(),
+            },
+          ],
+        })
+      )
+    );
+
+    window.location.hash = '#overview';
+    render(App);
+
+    await screen.findByRole('heading', { name: 'Fleet Overview' });
+
+    const mainNav = document.querySelector('#side-nav #main-nav');
+
+    if (!(mainNav instanceof HTMLElement)) {
+      throw new Error('#side-nav #main-nav missing');
+    }
+
+    const navLabels = within(mainNav)
+      .getAllByRole('link')
+      .map((el) => el.getAttribute('href'));
+
+    expect(navLabels).toEqual(['#chat', '#overview', '#agent', '#fleet', '#plugins', '#system']);
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Observability' }));
+    await screen.findByRole('heading', { name: 'Observability' });
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Event Stream' }));
+    await screen.findByRole('heading', { name: 'Event Stream' });
+
+    await fireEvent.click(within(mainNav).getByRole('link', { name: /^Agent/i }));
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await screen.findByRole('heading', { name: /^Agent$/ });
+    await screen.findByText('fleet-deploy');
+
+    await fireEvent.click(screen.getByRole('button', { name: /Memory/i }));
+    await screen.findByText('test-mem');
+
+    await fireEvent.click(within(mainNav).getByRole('link', { name: /^Fleet/i }));
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await screen.findByRole('heading', { name: /^Fleet$/ });
+    await screen.findByText('fleet-worker');
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Devices' }));
+    await screen.findByText('workstation');
+
+    window.location.hash = '#inbox/queue';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Attention Inbox & Digest')).toBeTruthy();
+    expect(window.location.hash).toBe('#chat');
+  });
 });

@@ -34,9 +34,11 @@
   interface Props {
     subRoute?: string;
     ctx?: NavContext;
+    embedded?: boolean;
+    hashPrefix?: string;
   }
 
-  let { subRoute = "", ctx }: Props = $props();
+  let { subRoute = "", ctx, embedded = false, hashPrefix = "#memory" }: Props = $props();
 
   let tab = $state<MemoryTab>(persistedMem.tab);
   let scopes = $state<string[]>(["global"]);
@@ -76,7 +78,10 @@
   let curatorError = $state("");
   let curatorReports = $state<CuratorReport[] | null>(persistedMem.curatorReports);
 
-  const effectiveSubRoute = $derived(subRoute || appStore.subRoute || "");
+  const effectiveSubRoute = $derived(
+    (subRoute || appStore.subRoute || "").trim().replace(/^memory(?:\/|$)/, "")
+  );
+
   const ovMem = $derived(appStore.overview?.memory ?? null);
   const pendingCount = $derived(Number(ovMem?.pending_proposals ?? 0));
   const repoChoices = $derived(scopes.filter((s) => s.startsWith("repo:")).map((s) => s.slice(5)));
@@ -434,32 +439,38 @@
     { id: "curator", label: "Curator" },
   ]);
 
-  const memoryTabHash: Record<MemoryTab, string> = {
-    entries: "#memory",
-    proposals: "#memory/proposals",
-    context: "#memory/context",
-    history: "#memory/history",
-    curator: "#memory/curator",
-  };
+  const memoryTabHash = $derived<Record<MemoryTab, string>>({
+    entries: hashPrefix,
+    proposals: `${hashPrefix}/proposals`,
+    context: `${hashPrefix}/context`,
+    history: `${hashPrefix}/history`,
+    curator: `${hashPrefix}/curator`,
+  });
+
+  const memSummary = $derived(
+    ovMem
+      ? `${ovMem.active ?? 0} active (${ovMem.always_count ?? 0} always, ${ovMem.searchable_count ?? 0} searchable) · ${ovMem.archived ?? 0} archived · ${ovMem.total_revisions ?? 0} revisions`
+      : "Cross-harness memory store & curator"
+  );
 </script>
 
-<header class="flex flex-wrap items-center justify-between gap-x-[14px] gap-y-[10px] mb-4 max-md:items-start">
+<div class={embedded ? "mb-3 flex flex-wrap items-center justify-between gap-2" : "flex flex-wrap items-center justify-between gap-x-[14px] gap-y-[10px] mb-4 max-md:items-start"}>
   <div>
-    <h1 class="fn-heading m-0 text-[20px] font-bold">Shared Agent Memory</h1>
-    <p class="mt-0.5 mb-0 text-text-soft text-[13px]">
-      {ovMem
-        ? `${ovMem.active ?? 0} active (${ovMem.always_count ?? 0} always, ${ovMem.searchable_count ?? 0} searchable) · ${ovMem.archived ?? 0} archived · ${ovMem.total_revisions ?? 0} revisions`
-        : "Cross-harness memory store & curator"}
+    {#if !embedded}
+      <h1 class="fn-heading m-0 text-[20px] font-bold">Shared Agent Memory</h1>
+    {/if}
+    <p class={embedded ? "m-0 text-[13px] text-text-soft" : "mt-0.5 mb-0 text-text-soft text-[13px]"}>
+      {memSummary}
     </p>
   </div>
   <button
     type="button"
-    class="btn btn-primary max-md:w-full"
+    class={embedded ? "btn btn-sm btn-primary max-md:w-full" : "btn btn-primary max-md:w-full"}
     onclick={() => openNewMemoryModal(scopes, refreshCurrentTab, scopeFilter || "global")}
   >
     + New Memory
   </button>
-</header>
+</div>
 
 <SubTabs
   tabs={memoryTabs}
