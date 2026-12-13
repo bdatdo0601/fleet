@@ -183,7 +183,7 @@ describe('Chat drawer cards, topbar select, and #events redirect', () => {
 
     await fireEvent.click(screen.getByLabelText('More chat options'));
     await fireEvent.click(screen.getByRole('menuitem', { name: 'Event Stream' }));
-    expect(navigated).toEqual(['#events']);
+    expect(navigated).toEqual(['#overview/events']);
   });
 
   it('redirects #chat/events to #events', async () => {
@@ -214,7 +214,7 @@ describe('Chat drawer cards, topbar select, and #events redirect', () => {
     });
 
     await waitFor(() => {
-      expect(navigated).toContain('#events');
+      expect(navigated).toContain('#overview/events');
     });
   });
 });

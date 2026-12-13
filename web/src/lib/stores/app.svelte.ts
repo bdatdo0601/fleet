@@ -89,6 +89,7 @@ class AppStore {
   controlsOpen = $state(false);
   toasts = $state<ToastItem[]>([]);
   modalStack = $state<ModalDescriptor[]>([]);
+  pendingInboxTab = $state<string | null>(null);
 
   get activeModal() {
     return this.modalStack.length > 0 ? this.modalStack[this.modalStack.length - 1] : null;
@@ -380,7 +381,7 @@ class AppStore {
     this.routeAbortController = new AbortController();
     this.runRouteCleanups();
 
-    const { section, sub, deniedAdmin } = resolveRouteTransition(this.isAdmin);
+    const { section, sub, deniedAdmin, openInboxTab } = resolveRouteTransition(this.isAdmin);
 
     if (deniedAdmin) {
       this.toast('Admin device required for that view', 'warn');
@@ -390,6 +391,14 @@ class AppStore {
     this.subRoute = sub;
     this.editing = false;
     this.routeEpoch += 1;
+
+    if (openInboxTab) {
+      this.pendingInboxTab = openInboxTab;
+
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(null, '', '#chat');
+      }
+    }
 
     const isChat = section === 'chat';
 

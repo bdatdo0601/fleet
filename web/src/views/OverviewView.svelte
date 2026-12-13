@@ -7,6 +7,7 @@
     type UsageWindow,
   } from "../components/UsageCard.svelte";
   import Card from "../components/ui/Card.svelte";
+  import SubTabs from "../components/ui/SubTabs.svelte";
   import {
     buildOverviewAlerts,
     type ExtendedOverviewData,
@@ -28,14 +29,47 @@
 import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { AgentSession, BadgeVariant, NavContext } from "../lib/types";
+  import EventsView from "./EventsView.svelte";
+  import TelemetryView from "./TelemetryView.svelte";
 
   interface Props {
     ctx?: Partial<NavContext>;
+    subRoute?: string;
     onInspectAgent?: (sid: string, onDone?: () => void) => void;
     onFollowUpAgent?: (ag: AgentSession, onDone?: () => void) => void;
   }
 
-  let { ctx, onInspectAgent, onFollowUpAgent }: Props = $props();
+  let { ctx, subRoute = "", onInspectAgent, onFollowUpAgent }: Props = $props();
+
+  type OverviewTab = "summary" | "observability" | "events";
+
+  const activeSub = $derived((subRoute || appStore.subRoute || "").trim());
+
+  const tab = $derived<OverviewTab>(
+    !appStore.isAdmin
+      ? "summary"
+      : activeSub === "observability"
+        ? "observability"
+        : activeSub === "events" || activeSub.startsWith("events/")
+          ? "events"
+          : "summary"
+  );
+
+  const eventsQuery = $derived(
+    activeSub.startsWith("events/") ? activeSub.slice("events/".length) : ""
+  );
+
+  const overviewTabs: readonly { id: OverviewTab; label: string }[] = [
+    { id: "summary", label: "Overview" },
+    { id: "observability", label: "Observability" },
+    { id: "events", label: "Event Stream" },
+  ];
+
+  const overviewTabHash: Record<OverviewTab, string> = {
+    summary: "#overview",
+    observability: "#overview/observability",
+    events: "#overview/events",
+  };
 
   let recentSessions = $state<AgentSession[]>([]);
 
@@ -179,12 +213,13 @@ import { reconcileKeyedArray } from "../lib/reconcile";
 
   $effect(() => {
     const hasOverview = Boolean(ov);
+    const activeTab = tab;
     const _epoch = appStore.routeEpoch;
     const _refresh = appStore.refreshEpoch;
     void _epoch;
     void _refresh;
 
-    if (!hasOverview) {
+    if (!hasOverview || activeTab !== "summary") {
       return;
     }
 
@@ -256,7 +291,22 @@ import { reconcileKeyedArray } from "../lib/reconcile";
     </div>
   </header>
 
-  {#if alerts.length > 0}
+  {#if appStore.isAdmin}
+    <SubTabs
+      tabs={overviewTabs}
+      active={tab}
+      ariaLabel="Overview views"
+      className="mb-4"
+      onSelect={(next) => doNavigate(overviewTabHash[next])}
+    />
+  {/if}
+
+  {#if tab === "observability"}
+    <TelemetryView {ctx} embedded={true} />
+  {:else if tab === "events"}
+    <EventsView {ctx} sub={eventsQuery} embedded={true} />
+  {:else}
+    {#if alerts.length > 0}
     <section
       class="flex flex-col bg-surface border border-border-subtle border-l-[3.5px] border-l-warn-text rounded-[12px] shadow-card mb-4 overflow-hidden"
       aria-label="Attention required"
@@ -278,7 +328,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
   <Section title="Fleet Status">
     <div class="grid grid-cols-[repeat(auto-fit,minmax(min(230px,100%),1fr))] gap-3 [&>*]:min-w-0">
       <a
-        href="#agents"
+        href="#fleet"
         class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
       >
         <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
@@ -296,7 +346,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
       </a>
 
       <a
-        href="#memory"
+        href="#agent/memory"
         class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
       >
         <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
@@ -313,7 +363,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
         {@const devices = ov.devices}
         {@const devWarn = (devices.expiring_soon || 0) + (devices.outdated || 0)}
         <a
-          href="#devices"
+          href="#fleet/devices"
           class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
         >
           <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
@@ -385,7 +435,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
     <Card as="article">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
         <h3 class="m-0 text-[14px] font-semibold text-text">Recent Sessions</h3>
-        <a href="#agents" class="text-[12px]">Open Sessions</a>
+        <a href="#fleet" class="text-[12px]">Open Sessions</a>
       </div>
       {#if recentSessions.length === 0}
         <div class="text-text-soft text-[12px]">No live sessions active right now.</div>
@@ -426,7 +476,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
         <Card as="article">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
             <h3 class="m-0 text-[14px] font-semibold text-text">Waiting Agents</h3>
-            <a href="#agents/waiting" class="text-[12px]">Open board</a>
+            <a href="#fleet/waiting" class="text-[12px]">Open board</a>
           </div>
           {#each waiting.slice(0, 6) as ag (ag.session_id)}
             {@const pending = ag.pending_action || {}}
@@ -462,4 +512,5 @@ import { reconcileKeyedArray } from "../lib/reconcile";
       {@render recentCard()}
     {/if}
   </Section>
+  {/if}
 {/if}

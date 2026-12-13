@@ -77,7 +77,7 @@
       {/snippet}
     </Field>
     <div class="flex flex-wrap items-center gap-1.5">
-      <button type="button" class="btn btn-sm" onclick={() => onNavigateTo("#skills/memory")}>
+      <button type="button" class="btn btn-sm" onclick={() => onNavigateTo("#agent/skills/memory")}>
         Open Observational Memory
       </button>
     </div>

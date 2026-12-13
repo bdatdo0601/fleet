@@ -370,7 +370,7 @@
           <span>Inbox &amp; Digest</span>
         </button>
 
-        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onNavigate('#events'); }}>
+        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onNavigate('#overview/events'); }}>
           <SvgIcon paths={['M13 2L3 14h9l-1 8 10-12h-9l1-8z']} className="w-[15px] h-[15px] flex-none" />
           <span>Event Stream</span>
         </button>

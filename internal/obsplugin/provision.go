@@ -203,6 +203,7 @@ const (
 	unitBytesPerSec  persesUnit = "bytes/sec"
 	unitReqsPerSec   persesUnit = "requests/sec"
 	unitMilliseconds persesUnit = "milliseconds"
+	unitSeconds      persesUnit = "seconds"
 	unitUSD          persesUnit = "usd"
 )
 
@@ -234,20 +235,64 @@ type logsTableSpec struct {
 	ShowTime      bool `json:"showTime"`
 }
 
-type dashPanelSpec struct {
-	Key    string
-	Title  string
-	Kind   persesPanelKind
-	Query  string
-	Unit   persesUnit
-	X      int
-	Y      int
-	W      int
-	H      int
-	LogsQL string
+type dashVarSpec struct {
+	Name        string
+	DisplayName string
+	LabelName   string
+	Matcher     string
 }
 
-func assembleDashboard(slug, title, duration string, specPanels []dashPanelSpec) map[string]any {
+type dashQuerySpec struct {
+	Query            string
+	SeriesNameFormat string
+}
+
+type dashPanelSpec struct {
+	Key     string
+	Title   string
+	Kind    persesPanelKind
+	Query   string
+	Queries []dashQuerySpec
+	Unit    persesUnit
+	X       int
+	Y       int
+	W       int
+	H       int
+	LogsQL  string
+}
+
+func buildDashboardVariables(vars []dashVarSpec) []map[string]any {
+	if len(vars) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(vars))
+	for _, v := range vars {
+		var matchers []string
+		if v.Matcher != "" {
+			matchers = []string{v.Matcher}
+		}
+		out = append(out, map[string]any{
+			"kind": "ListVariable",
+			"spec": map[string]any{
+				"name":          v.Name,
+				"display":       map[string]any{"name": v.DisplayName},
+				"allowAllValue": true,
+				"allowMultiple": true,
+				"plugin": map[string]any{
+					"kind": "PrometheusLabelValuesVariable",
+					"spec": map[string]any{
+						"datasource": map[string]any{"kind": "PrometheusDatasource", "name": "victoriametrics"},
+						"labelName":  v.LabelName,
+						"matchers":   matchers,
+					},
+				},
+			},
+		})
+	}
+	return out
+}
+
+func assembleDashboard(slug, title, duration string, vars []dashVarSpec, specPanels []dashPanelSpec) map[string]any {
 	panels := make(map[string]any, len(specPanels))
 	items := make([]map[string]any, 0, len(specPanels))
 	for _, p := range specPanels {
@@ -257,27 +302,58 @@ func assembleDashboard(slug, title, duration string, specPanels []dashPanelSpec)
 			"content": map[string]any{"$ref": "#/spec/panels/" + p.Key},
 		})
 	}
+	spec := map[string]any{
+		"display":  map[string]any{"name": title},
+		"duration": duration,
+		"layouts": []map[string]any{
+			{
+				"kind": "Grid",
+				"spec": map[string]any{
+					"display": map[string]any{"title": title, "collapse": map[string]any{"open": true}},
+					"items":   items,
+				},
+			},
+		},
+		"panels": panels,
+	}
+	if builtVars := buildDashboardVariables(vars); len(builtVars) > 0 {
+		spec["variables"] = builtVars
+	}
 	return map[string]any{
 		"kind": "Dashboard",
 		"metadata": map[string]any{
 			"name":    slug,
 			"project": "fleet",
 		},
-		"spec": map[string]any{
-			"display":  map[string]any{"name": title},
-			"duration": duration,
-			"layouts": []map[string]any{
-				{
-					"kind": "Grid",
-					"spec": map[string]any{
-						"display": map[string]any{"title": title, "collapse": map[string]any{"open": true}},
-						"items":   items,
-					},
+		"spec": spec,
+	}
+}
+
+func buildTimeSeriesQueries(p dashPanelSpec) []map[string]any {
+	specs := p.Queries
+	if len(specs) == 0 && p.Query != "" {
+		specs = []dashQuerySpec{{Query: p.Query}}
+	}
+	out := make([]map[string]any, 0, len(specs))
+	for _, q := range specs {
+		qSpec := map[string]any{
+			"datasource": map[string]any{"kind": "PrometheusDatasource", "name": "victoriametrics"},
+			"query":      q.Query,
+		}
+		if q.SeriesNameFormat != "" {
+			qSpec["seriesNameFormat"] = q.SeriesNameFormat
+		}
+		out = append(out, map[string]any{
+			"kind": "TimeSeriesQuery",
+			"spec": map[string]any{
+				"plugin": map[string]any{
+					"kind": "PrometheusTimeSeriesQuery",
+					"spec": qSpec,
 				},
 			},
-			"panels": panels,
-		},
+		})
 	}
+	return out
 }
 
 func buildPanelObject(p dashPanelSpec) map[string]any {
@@ -337,78 +413,7 @@ func buildPanelObject(p dashPanelSpec) map[string]any {
 				"kind": string(p.Kind),
 				"spec": pluginSpec,
 			},
-			"queries": []map[string]any{
-				{
-					"kind": "TimeSeriesQuery",
-					"spec": map[string]any{
-						"plugin": map[string]any{
-							"kind": "PrometheusTimeSeriesQuery",
-							"spec": map[string]any{
-								"datasource": map[string]any{"kind": "PrometheusDatasource", "name": "victoriametrics"},
-								"query":      p.Query,
-							},
-						},
-					},
-				},
-			},
+			"queries": buildTimeSeriesQueries(p),
 		},
 	}
-}
-
-func buildMachinesDashboard() map[string]any {
-	return assembleDashboard("machines", "Fleet Machines", "6h", []dashPanelSpec{
-		{Key: "cpu", Title: "Host CPU %", Kind: panelTimeSeries, Query: "fleet_machine_cpu_pct", Unit: unitPercent, X: 0, Y: 0, W: 12, H: 7},
-		{Key: "mem", Title: "Host Memory Used %", Kind: panelTimeSeries, Query: "fleet_machine_mem_used_pct", Unit: unitPercent, X: 12, Y: 0, W: 12, H: 7},
-		{Key: "proc_rss", Title: "Fleet Process RSS by Role", Kind: panelTimeSeries, Query: "fleet_process_rss_bytes", Unit: unitBytes, X: 0, Y: 7, W: 12, H: 7},
-		{Key: "proc_cnt", Title: "Fleet Process Count by Role", Kind: panelTimeSeries, Query: "fleet_process_count", X: 12, Y: 7, W: 12, H: 7},
-		{Key: "disk", Title: "Disk Used %", Kind: panelTimeSeries, Query: "fleet_machine_disk_used_pct", Unit: unitPercent, X: 0, Y: 14, W: 12, H: 6},
-		{Key: "net", Title: "Host Network Bytes/s (Rx vs Tx)", Kind: panelTimeSeries, Query: "rate(fleet_machine_net_rx_bytes_total[5m]) + rate(fleet_machine_net_tx_bytes_total[5m])", Unit: unitBytesPerSec, X: 12, Y: 14, W: 12, H: 6},
-	})
-}
-
-func buildInferenceDashboard() map[string]any {
-	return assembleDashboard("inference", "Fleet Inference & Cost", "24h", []dashPanelSpec{
-		{Key: "spend", Title: "24h Spend by Model (USD)", Kind: panelStat, Query: "sum by (model) (increase(fleet_inference_cost_usd_total[24h]))", Unit: unitUSD, X: 0, Y: 0, W: 8, H: 6},
-		{Key: "spend_lane", Title: "24h Spend by Lane & Module (USD)", Kind: panelBar, Query: "sum by (lane, module) (increase(fleet_inference_cost_usd_total[24h]))", Unit: unitUSD, X: 8, Y: 0, W: 8, H: 6},
-		{Key: "errors", Title: "Inference Errors Rate", Kind: panelTimeSeries, Query: "sum by (module, status) (rate(fleet_inference_errors_total[5m]))", X: 16, Y: 0, W: 8, H: 6},
-		{Key: "calls", Title: "Call Rate by Lane & Stream", Kind: panelTimeSeries, Query: "sum by (lane, stream) (rate(fleet_inference_calls_total[5m]))", X: 0, Y: 6, W: 12, H: 7},
-		{Key: "locality", Title: "Local vs Fallback Calls/s", Kind: panelTimeSeries, Query: "sum by (is_local, is_fallback) (rate(fleet_inference_calls_total[5m]))", X: 12, Y: 6, W: 12, H: 7},
-		{Key: "tokens", Title: "Tokens/s by Type", Kind: panelTimeSeries, Query: "sum by (token_type) (rate(fleet_inference_tokens_total[5m]))", X: 0, Y: 13, W: 12, H: 7},
-		{Key: "latency", Title: "Last Call Latency & TTFT (ms)", Kind: panelTimeSeries, Query: "fleet_inference_last_duration_ms", Unit: unitMilliseconds, X: 12, Y: 13, W: 12, H: 7},
-	})
-}
-
-func buildCallsDashboard() map[string]any {
-	return assembleDashboard("calls", "Inference Call Log", "24h", []dashPanelSpec{
-		{Key: "recent_calls", Title: "Recent Inference Calls", LogsQL: "source:inference_call", X: 0, Y: 0, W: 24, H: 10},
-		{Key: "error_calls", Title: "Errors & Timeouts", LogsQL: "source:inference_call AND (status:error OR status:timeout)", X: 0, Y: 10, W: 24, H: 7},
-		{Key: "slow_calls", Title: "Slow Calls (>= 3000ms)", LogsQL: "source:inference_call AND duration_ms:>=3000", X: 0, Y: 17, W: 24, H: 7},
-	})
-}
-
-func buildOpsDashboard() map[string]any {
-	return assembleDashboard("ops", "Ops & Health", "6h", []dashPanelSpec{
-		{Key: "asst_up", Title: "Assistant Reachable (1=up)", Kind: panelStat, Query: "fleet_assistant_reachable", X: 0, Y: 0, W: 6, H: 5},
-		{Key: "asst_runs", Title: "Assistant Active Runs", Kind: panelTimeSeries, Query: "fleet_assistant_active_runs", X: 6, Y: 0, W: 6, H: 5},
-		{Key: "spend_cap", Title: "Daily Spend vs Cap (USD)", Kind: panelTimeSeries, Query: "fleet_assistant_daily_spend_usd", Unit: unitUSD, X: 12, Y: 0, W: 12, H: 5},
-		{Key: "curator", Title: "Memory Curator Queue & Failures", Kind: panelTimeSeries, Query: "fleet_curator_pending_jobs", X: 0, Y: 5, W: 12, H: 7},
-		{Key: "embedder", Title: "Memory Embedder Embedded vs Pending", Kind: panelTimeSeries, Query: "fleet_embedder_embedded_count", X: 12, Y: 5, W: 12, H: 7},
-		{Key: "inf_err_rate", Title: "Inference Errors / sec", Kind: panelTimeSeries, Query: "sum by (module, status) (rate(fleet_inference_errors_total[5m]))", X: 0, Y: 12, W: 24, H: 6},
-	})
-}
-
-func buildTrafficDashboard() map[string]any {
-	return assembleDashboard("traffic", "Fleet Ingress & Egress", "6h", []dashPanelSpec{
-		{Key: "http_reqs", Title: "HTTP Requests/s by Service", Kind: panelTimeSeries, Query: "sum by (service, status_class) (rate(fleet_http_requests_total[5m]))", Unit: unitReqsPerSec, X: 0, Y: 0, W: 12, H: 7},
-		{Key: "http_io", Title: "HTTP Ingress & Egress Bytes/s", Kind: panelTimeSeries, Query: "sum by (service) (rate(fleet_http_ingress_bytes_total[5m]) + rate(fleet_http_egress_bytes_total[5m]))", Unit: unitBytesPerSec, X: 12, Y: 0, W: 12, H: 7},
-		{Key: "mesh_net", Title: "Nebula Mesh Rx/Tx Bytes/s", Kind: panelTimeSeries, Query: "rate(fleet_machine_mesh_net_rx_bytes_total[5m]) + rate(fleet_machine_mesh_net_tx_bytes_total[5m])", Unit: unitBytesPerSec, X: 0, Y: 7, W: 12, H: 7},
-		{Key: "host_net", Title: "Host Rx/Tx Bytes/s", Kind: panelTimeSeries, Query: "rate(fleet_machine_net_rx_bytes_total[5m]) + rate(fleet_machine_net_tx_bytes_total[5m])", Unit: unitBytesPerSec, X: 12, Y: 7, W: 12, H: 7},
-	})
-}
-
-func buildLogsDashboard() map[string]any {
-	return assembleDashboard("logs", "Fleet Logs Explorer", "1h", []dashPanelSpec{
-		{Key: "all_logs", Title: "All Service & Plugin Logs", LogsQL: "*", X: 0, Y: 0, W: 24, H: 10},
-		{Key: "error_logs", Title: "Errors & Warnings", LogsQL: "level:error OR level:warn", X: 0, Y: 10, W: 24, H: 8},
-	})
 }

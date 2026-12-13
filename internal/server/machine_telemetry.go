@@ -202,6 +202,31 @@ func sampleOpsHealthOnce(ctx context.Context, fleet *core.Fleet, bridge *Assista
 		ops.EmbedderPending = st.PendingCount
 		ops.EmbedderTotal = st.TotalCount
 	}
+	if fleet.Agents != nil {
+		var onlineMap map[string]bool
+		if fleet.Broker != nil {
+			onlineMap = fleet.Broker.OnlineDevices()
+		}
+		if nodes, err := fleet.Agents.ListNodes(onlineMap); err == nil {
+			ops.NodesTotal = len(nodes)
+			for _, n := range nodes {
+				if n.Online {
+					ops.NodesOnline++
+				}
+			}
+		}
+		if sessions, err := fleet.Agents.ListSessions("", "", "", "", false); err == nil {
+			for _, s := range sessions {
+				if !s.Live {
+					continue
+				}
+				ops.AgentsLive++
+				if s.State == "waiting_permission" || s.State == "waiting_question" {
+					ops.AgentsWaiting++
+				}
+			}
+		}
+	}
 	observability.DefaultHose(fleet.Root).RecordOpsHealth(ops)
 }
 

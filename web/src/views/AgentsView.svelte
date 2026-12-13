@@ -34,6 +34,7 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
     TBODY_CLS,
     THEAD_CLS,
   } from "../lib/uiClasses";
+  import DevicesView from "./DevicesView.svelte";
 
   interface Props {
     subRoute?: string;
@@ -213,11 +214,13 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
       stateChip = "waiting";
     } else if (sr === "nodes" || sr === "providers") {
       tab = "nodes";
+    } else if (sr === "devices") {
+      tab = isAdmin ? "devices" : "sessions";
     } else if (sr === "paths" || sr === "usage") {
       tab = "paths";
     } else if (sr === "routing") {
       tab = isAdmin ? "routing" : "sessions";
-    } else if (sr === "sessions") {
+    } else if (sr === "" || sr === "sessions") {
       tab = "sessions";
     }
 
@@ -296,8 +299,13 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
     const base: Array<{ id: AgentsTab; label: string }> = [
       { id: "sessions", label: `Sessions (${liveCount})` },
       { id: "nodes", label: "Nodes & Providers" },
-      { id: "paths", label: "Directories" },
     ];
+
+    if (appStore.isAdmin) {
+      base.push({ id: "devices", label: "Devices" });
+    }
+
+    base.push({ id: "paths", label: "Directories" });
 
     if (appStore.isAdmin) {
       base.push({ id: "routing", label: "Routing & Workspaces" });
@@ -307,10 +315,11 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   });
 
   const agentTabHash: Record<AgentsTab, string> = {
-    sessions: "#agents",
-    nodes: "#agents/nodes",
-    paths: "#agents/paths",
-    routing: "#agents/routing",
+    sessions: "#fleet",
+    nodes: "#fleet/nodes",
+    devices: "#fleet/devices",
+    paths: "#fleet/paths",
+    routing: "#fleet/routing",
   };
 
   function handleSelectAgentTab(id: AgentsTab) {
@@ -326,7 +335,7 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   {/if}
   <header class="flex flex-wrap items-center justify-between gap-x-[14px] gap-y-[10px] mb-4 max-md:items-start">
     <div>
-      <h1 class="fn-heading m-0 text-[20px] font-bold" data-fn-args={sessions.length > 0 ? String(sessions.length) : undefined}>AI Agents</h1>
+      <h1 class="fn-heading m-0 text-[20px] font-bold" data-fn-args={sessions.length > 0 ? String(sessions.length) : undefined}>Fleet</h1>
       <p class="mt-0.5 mb-0 text-text-soft text-[13px]">
         {`${liveCount} live · ${waitCount} waiting · ${sessions.length} retained`}
       </p>
@@ -490,6 +499,8 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
         </div>
       </Section>
     {/if}
+  {:else if tab === "devices"}
+    <DevicesView {ctx} embedded={true} />
   {:else if tab === "paths"}
     <div
       class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-accent-soft text-accent-text mb-3"

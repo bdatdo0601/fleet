@@ -139,7 +139,7 @@
             <span>{item.label}</span>
           </span>
           {#if badgeCount > 0}
-            <span class={`badge ${item.id === "memory" ? "badge-info" : "badge-warn"}`}>{badgeCount}</span>
+            <span class={`badge ${item.id === "agent" ? "badge-info" : "badge-warn"}`}>{badgeCount}</span>
           {/if}
         </a>
       {/each}

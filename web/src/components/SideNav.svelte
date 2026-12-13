@@ -139,13 +139,13 @@
         {#if count > 0}
           {#if expanded}
             <span
-              class={`inline-flex h-[17px] min-w-[17px] shrink-0 items-center justify-center rounded-full px-[5px] text-[10.5px] leading-none font-bold ${item.id === 'memory' ? 'bg-accent-soft text-accent-text' : 'bg-warn-bg text-warn-text'}`}
+              class={`inline-flex h-[17px] min-w-[17px] shrink-0 items-center justify-center rounded-full px-[5px] text-[10.5px] leading-none font-bold ${item.id === 'agent' ? 'bg-accent-soft text-accent-text' : 'bg-warn-bg text-warn-text'}`}
             >
               {count > 99 ? '99+' : String(count)}
             </span>
           {:else}
             <span
-              class={`absolute top-0.5 right-0.5 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9.5px] leading-none font-bold ${item.id === 'memory' ? 'bg-accent text-accent-fg' : 'bg-warn-bg text-warn-text'}`}
+              class={`absolute top-0.5 right-0.5 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9.5px] leading-none font-bold ${item.id === 'agent' ? 'bg-accent text-accent-fg' : 'bg-warn-bg text-warn-text'}`}
             >
               {count > 99 ? '99+' : String(count)}
             </span>

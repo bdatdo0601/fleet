@@ -214,6 +214,13 @@ export function shouldSkipAutoRefresh(section: string, sub = '') {
     section === 'events' ||
     section === 'skills' ||
     section === 'plugins' ||
+    (section === 'overview' && (sub === 'events' || sub.startsWith('events/'))) ||
+    (section === 'agent' &&
+      (sub === 'skills' ||
+        sub.startsWith('skills/') ||
+        sub === 'memory/curator' ||
+        sub === 'memory/context')) ||
+    (section === 'fleet' && (sub === 'messages' || sub === 'routing')) ||
     (section === 'memory' && (sub === 'curator' || sub === 'context')) ||
     (section === 'agents' && (sub === 'messages' || sub === 'routing'))
   );

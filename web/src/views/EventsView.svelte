@@ -20,6 +20,7 @@
     mergeLiveEvents,
     resolveEventsNextBeforeID,
   } from "../lib/eventsStream";
+  import { openInboxModal } from "../lib/openInboxModal";
   import { appStore } from "../lib/stores/app.svelte";
   import { createBackoffEventSource } from "../lib/stores/appSse";
   import type { EventsListResponse, FleetEvent, NavContext } from "../lib/types";
@@ -27,9 +28,10 @@
   interface Props {
     ctx?: Partial<NavContext>;
     sub?: string;
+    embedded?: boolean;
   }
 
-  let { ctx, sub = "" }: Props = $props();
+  let { ctx, sub = "", embedded = false }: Props = $props();
 
   let events = $state<FleetEvent[]>([]);
   let bufferedEvents = $state<FleetEvent[]>([]);
@@ -427,7 +429,9 @@
   );
 </script>
 
-<div class="flex flex-col h-[calc(100dvh-96px)] max-md:h-[calc(100dvh-146px-env(safe-area-inset-bottom))] min-h-[360px] min-w-0">
+<div
+  class={`flex flex-col min-h-[360px] min-w-0 ${embedded ? "h-[calc(100dvh-196px)] max-md:h-[calc(100dvh-236px-env(safe-area-inset-bottom))]" : "h-[calc(100dvh-96px)] max-md:h-[calc(100dvh-146px-env(safe-area-inset-bottom))]"}`}
+>
   <div class="flex-none flex flex-col gap-2 mb-3">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2">
@@ -465,7 +469,7 @@
         >
           Refresh
         </button>
-        <button type="button" class="btn btn-sm" onclick={() => doNavigate("#inbox")}>
+        <button type="button" class="btn btn-sm" onclick={() => openInboxModal(ctx)}>
           Inbox
         </button>
         <button

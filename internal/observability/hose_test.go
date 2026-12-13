@@ -354,3 +354,156 @@ func TestHoseRecordPluginStoreOp(t *testing.T) {
 		t.Fatalf("unexpected store logs:\n%s", logs)
 	}
 }
+
+func TestHoseExpandedMachineInferenceHistogramsAndOpsMetrics(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	var mu sync.Mutex
+	var gotMetrics []string
+	var gotLogs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/import/prometheus":
+			gotMetrics = append(gotMetrics, string(raw))
+		case "/insert/jsonline":
+			gotLogs = append(gotLogs, string(raw))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	plugDir := filepath.Join(stateDir, "plugins", "observability")
+	if err := os.MkdirAll(plugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(`{"name":"observability","version":"1.0.0","service":{"upstream":"`+srv.URL+`"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	h := NewHose(HoseOpts{
+		StateDir:      stateDir,
+		FlushInterval: time.Hour,
+		NowFn:         func() time.Time { return now },
+	})
+	defer h.Close()
+
+	h.RecordMachineSample(telemetry.MachineSample{
+		Device:              "studio",
+		SampledAt:           now.Format(time.RFC3339),
+		OS:                  "darwin",
+		Arch:                "arm64",
+		CPUCores:            12,
+		HostCPUPct:          24.5,
+		TotalProcesses:      320,
+		FleetCPUPct:         36.0,
+		FleetCPUHostPct:     3.0,
+		FleetRSSBytes:       256 << 20,
+		FleetMemPct:         1.5,
+		FleetBinaryCount:    4,
+		FleetProcessCount:   7,
+		BrowserCPUPct:       8.5,
+		BrowserRSSBytes:     128 << 20,
+		BrowserProcessCount: 3,
+		OrphanCount:         1,
+		GoRuntime: &telemetry.GoRuntimeStats{
+			Daemon:         "fleet node",
+			Goroutines:     42,
+			HeapAllocBytes: 16 << 20,
+			HeapInuseBytes: 20 << 20,
+			SysBytes:       48 << 20,
+			NumGC:          19,
+			UptimeSeconds:  7200,
+		},
+		FleetProcesses: []telemetry.FleetProcessInfo{
+			{PID: 10, Role: "fleet node", Category: "core", Binary: "fleet", CPUPct: 2.0, RSSBytes: 32 << 20, Expected: true},
+			{PID: 99, Role: "fleet test/temp", Category: "orphan", Binary: "fleet", CPUPct: 14.2, RSSBytes: 64 << 20, Summary: "fleet test temp-bin", Expected: false},
+		},
+		TopHostProcesses: []telemetry.HostProcessInfo{
+			{PID: 201, Name: "clang", CPUPct: 45.0, RSSBytes: 512 << 20},
+			{PID: 202, Name: "clang", CPUPct: 25.0, RSSBytes: 256 << 20},
+		},
+	})
+
+	h.RecordInferenceCall(telemetry.InferenceCall{
+		CreatedAt:        now.Format(time.RFC3339),
+		Lane:             "foreground",
+		Module:           "assistant",
+		Stream:           "chat.web",
+		CallKind:         "stream_chat",
+		Provider:         "openrouter",
+		UpstreamProvider: "anthropic",
+		Model:            "claude-sonnet-4",
+		Status:           "ok",
+		DurationMS:       420,
+		TTFTMS:           140,
+		PromptTokens:     500,
+		CachedTokens:     300,
+		CompletionTokens: 120,
+		CostUSD:          0.008,
+	})
+
+	h.RecordOpsHealth(OpsHealthSample{
+		AssistantReachable: true,
+		NodesOnline:        2,
+		NodesTotal:         3,
+		AgentsLive:         5,
+		AgentsWaiting:      1,
+	})
+
+	if err := h.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	mu.Lock()
+	metrics := strings.Join(gotMetrics, "\n")
+	logs := strings.Join(gotLogs, "\n")
+	mu.Unlock()
+
+	for _, want := range []string{
+		`fleet_machine_cpu_cores{device="studio"} 12`,
+		`fleet_machine_total_processes{device="studio"} 320`,
+		`fleet_machine_fleet_cpu_pct{device="studio"} 36`,
+		`fleet_machine_fleet_cpu_host_pct{device="studio"} 3`,
+		`fleet_machine_fleet_rss_bytes{device="studio"} 268435456`,
+		`fleet_machine_fleet_mem_pct{device="studio"} 1.5`,
+		`fleet_machine_fleet_binary_count{device="studio"} 4`,
+		`fleet_machine_fleet_process_count{device="studio"} 7`,
+		`fleet_machine_browser_process_count{device="studio"} 3`,
+		`fleet_machine_orphan_count{device="studio"} 1`,
+		`fleet_go_heap_inuse_bytes{device="studio",daemon="fleet node"} 20971520`,
+		`fleet_go_sys_bytes{device="studio",daemon="fleet node"} 50331648`,
+		`fleet_go_gc_cycles_total{device="studio",daemon="fleet node"} 19`,
+		`fleet_go_uptime_seconds{device="studio",daemon="fleet node"} 7200`,
+		`fleet_host_top_process_rss_bytes{device="studio",name="clang"} 805306368`,
+		`fleet_host_top_process_cpu_pct{device="studio",name="clang"} 70`,
+		`upstream_provider="anthropic"`,
+		`fleet_inference_duration_ms_bucket{lane="foreground",module="assistant",stream="chat.web",model="claude-sonnet-4",provider="openrouter",le="250"} 0`,
+		`fleet_inference_duration_ms_bucket{lane="foreground",module="assistant",stream="chat.web",model="claude-sonnet-4",provider="openrouter",le="500"} 1`,
+		`fleet_inference_duration_ms_bucket{lane="foreground",module="assistant",stream="chat.web",model="claude-sonnet-4",provider="openrouter",le="+Inf"} 1`,
+		`fleet_inference_duration_ms_sum{lane="foreground",module="assistant",stream="chat.web",model="claude-sonnet-4",provider="openrouter"} 420`,
+		`fleet_inference_duration_ms_count{lane="foreground",module="assistant",stream="chat.web",model="claude-sonnet-4",provider="openrouter"} 1`,
+		`fleet_inference_ttft_ms_bucket{lane="foreground",module="assistant",stream="chat.web",model="claude-sonnet-4",provider="openrouter",le="150"} 1`,
+		`fleet_inference_ttft_ms_sum{lane="foreground",module="assistant",stream="chat.web",model="claude-sonnet-4",provider="openrouter"} 140`,
+		`fleet_inference_ttft_ms_count{lane="foreground",module="assistant",stream="chat.web",model="claude-sonnet-4",provider="openrouter"} 1`,
+		`fleet_nodes_online 2`,
+		`fleet_nodes_total 3`,
+		`fleet_agents_live 5`,
+		`fleet_agents_waiting 1`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("expected metric %q in:\n%s", want, metrics)
+		}
+	}
+
+	if !strings.Contains(logs, `"source":"machine_orphan"`) || !strings.Contains(logs, `"level":"warn"`) || !strings.Contains(logs, `pid=99`) {
+		t.Fatalf("expected machine_orphan warning log in:\n%s", logs)
+	}
+}

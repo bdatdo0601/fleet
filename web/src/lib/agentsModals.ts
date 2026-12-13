@@ -128,7 +128,7 @@ export async function openSpawnSessionModal(
   }
 }
 
-export type AgentsTab = 'sessions' | 'nodes' | 'paths' | 'routing';
+export type AgentsTab = 'sessions' | 'nodes' | 'devices' | 'paths' | 'routing';
 
 export interface PersistedAgentsFilter {
   tab: AgentsTab;

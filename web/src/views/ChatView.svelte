@@ -269,7 +269,7 @@
       prevEpoch = curEpoch;
 
       if (chatRoute.parseChatSub(curSub).channel === 'events') {
-        doNavigate('#events');
+        doNavigate('#overview/events');
 
         return;
       }
@@ -331,7 +331,7 @@
 
   onMount(() => {
     if (chatRoute.parseChatSub(sub).channel === 'events') {
-      doNavigate('#events');
+      doNavigate('#overview/events');
     } else {
       void routeCtrl.initForSub(sub, ctx?.signal, emitReceipts);
     }

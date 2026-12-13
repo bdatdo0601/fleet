@@ -91,7 +91,12 @@ func TestPreparePersesConfigAndSyncPluginDashboards(t *testing.T) {
 		"bytes/sec":    true,
 		"requests/sec": true,
 		"milliseconds": true,
+		"seconds":      true,
 		"usd":          true,
+	}
+	wantVars := map[string][]string{
+		"3-dashboard-machines.json":  {"device"},
+		"4-dashboard-inference.json": {"lane", "module", "model"},
 	}
 	for _, name := range dashFiles {
 		raw, rErr := os.ReadFile(filepath.Join(files.ProvisioningDir, name))
@@ -100,12 +105,30 @@ func TestPreparePersesConfigAndSyncPluginDashboards(t *testing.T) {
 		}
 		var list []struct {
 			Spec struct {
+				Variables []struct {
+					Kind string `json:"kind"`
+					Spec struct {
+						Name   string `json:"name"`
+						Plugin struct {
+							Kind string `json:"kind"`
+						} `json:"plugin"`
+					} `json:"spec"`
+				} `json:"variables"`
 				Panels map[string]struct {
 					Spec struct {
 						Plugin struct {
 							Kind string         `json:"kind"`
 							Spec map[string]any `json:"spec"`
 						} `json:"plugin"`
+						Queries []struct {
+							Kind string `json:"kind"`
+							Spec struct {
+								Plugin struct {
+									Kind string         `json:"kind"`
+									Spec map[string]any `json:"spec"`
+								} `json:"plugin"`
+							} `json:"spec"`
+						} `json:"queries"`
 					} `json:"spec"`
 				} `json:"panels"`
 			} `json:"spec"`
@@ -113,7 +136,20 @@ func TestPreparePersesConfigAndSyncPluginDashboards(t *testing.T) {
 		if uErr := json.Unmarshal(raw, &list); uErr != nil || len(list) != 1 {
 			t.Fatalf("unmarshal %s: err=%v len=%d", name, uErr, len(list))
 		}
+		if expectedVars, ok := wantVars[name]; ok {
+			if len(list[0].Spec.Variables) != len(expectedVars) {
+				t.Fatalf("%s: expected %d variables, got %d", name, len(expectedVars), len(list[0].Spec.Variables))
+			}
+			for i, v := range list[0].Spec.Variables {
+				if v.Kind != "ListVariable" || v.Spec.Plugin.Kind != "PrometheusLabelValuesVariable" || v.Spec.Name != expectedVars[i] {
+					t.Fatalf("%s: unexpected variable[%d]: %+v", name, i, v)
+				}
+			}
+		}
 		for key, panel := range list[0].Spec.Panels {
+			if len(panel.Spec.Queries) == 0 {
+				t.Fatalf("%s panel %s: missing queries", name, key)
+			}
 			kind := panel.Spec.Plugin.Kind
 			pspec := panel.Spec.Plugin.Spec
 			switch kind {
