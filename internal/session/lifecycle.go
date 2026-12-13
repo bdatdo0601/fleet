@@ -218,6 +218,9 @@ func Start(opts StartOpts) (string, error) {
 		return "", err
 	}
 	if spec.Name == HarnessAgy && !opts.UseRex && !opts.UseTmux && !opts.Worktree {
+		if isUpgradeLockActive(upgradeLockPath(spec.Name)) {
+			return "", errors.New("an upgrade is running; wait for it to finish before starting sessions")
+		}
 		if err := startAgyAppSession(opts, directory); err != nil {
 			return "", err
 		}

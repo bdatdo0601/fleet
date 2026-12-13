@@ -357,6 +357,11 @@ func SessionStateDir(harness string) string {
 	return filepath.Join(LocalStateRoot(), "fleet-session", harness)
 }
 
+// SessionProviderUpdateStatePath returns the owner-local state file for throttled session provider updates.
+func SessionProviderUpdateStatePath() string {
+	return filepath.Join(LocalStateRoot(), "fleet-session", "provider-updates.json")
+}
+
 // NodeLocalStateDir returns the local fleet node daemon state directory under LocalStateRoot.
 func NodeLocalStateDir() string {
 	return filepath.Join(LocalStateRoot(), "fleet-node")

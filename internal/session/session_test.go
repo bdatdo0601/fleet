@@ -288,6 +288,13 @@ sessions_file = rex_dir / "sessions.json"
 clients_file = rex_dir / "clients.json"
 actions_file = rex_dir / "actions.json"
 args = sys.argv[1:]
+while args:
+    if args[0].startswith("--autostart="):
+        args = args[1:]
+    elif args[0] == "--autostart" and len(args) > 1:
+        args = args[2:]
+    else:
+        break
 if args == ["ls", "--json"]:
     alive = []
     for s in json.loads(sessions_file.read_text()):
