@@ -65,3 +65,14 @@ Every Mac runs a single `fleet node` daemon over a persistent WebSocket to the l
   `fleet agents close TARGET [--json]` (or MCP `fleet_spawn(action="close", agent_id=TARGET)`)
 - **Close all matching live sessions (destructive — confirm intent first):**
   `fleet agents close-all --yes [--harness claude|agy|codex|all] [--device DEV] [--json]` (or MCP `fleet_spawn(action="close_all")`)
+
+## Remote Mesh Recovery (`fleet recover`)
+
+When a remote Mac's Nebula certificate expires or loses mesh connectivity, use an agent session backchannel (`claude` / `antigravity`) to recover non-interactively in three steps:
+
+1. **On the stranded remote Mac**, print a compact recovery request block:
+   `fleet recover request`
+2. **On the lighthouse or an admin Mac**, approve the block (rejects revoked devices with 403 and mismatched keys with 409):
+   `fleet recover approve --block /tmp/recover.req` (or `--block -` via stdin; add `--passphrase-stdin` if piping passphrase)
+3. **On the remote Mac**, apply the returned `FLEET RECOVER RESPONSE` block, run `nebula -test`, reload Nebula, and verify lighthouse reachability:
+   `sudo fleet recover apply --block /tmp/recover.resp` (or pipe via `--block -`)

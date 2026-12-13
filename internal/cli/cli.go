@@ -24,6 +24,9 @@ Commands:
   approve-mobile  (admin) sign a phone/tablet key from Mobile Nebula
   ls              (admin) list devices
   revoke          (admin) revoke a device
+  recover         (remote recovery) request, approve, or apply a recovery cert block
+  auth            configure or inspect core edge OIDC SSO and CLI sessions
+  ssh-login       request an ephemeral SSH user certificate from Fleet CA
   set             (admin) change a device's group (re-signs its cert)
   set-profile     (admin) change a device's trust profile (personal|work)
   set-tags        (admin) manage a device's node tags for MCP/skill targeting
@@ -73,6 +76,9 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		"approve-mobile": cmdApproveMobile,
 		"ls":             cmdLS,
 		"revoke":         cmdRevoke,
+		"recover":        cmdRecover,
+		"auth":           cmdAuth,
+		"ssh-login":      cmdSSHLogin,
 		"set":            cmdSet,
 		"set-profile":    cmdSetProfile,
 		"set-tags":       cmdSetTags,

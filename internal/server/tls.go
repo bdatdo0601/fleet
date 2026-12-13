@@ -181,18 +181,13 @@ func buildDNSRecordsSnapshot(fleet *core.Fleet) (tlsdns.DNSSnapshot, error) {
 	if err != nil {
 		return tlsdns.DNSSnapshot{}, err
 	}
-	if fleet.Registry != nil {
-		devs, dErr := fleet.Registry.Devices()
-		if dErr != nil {
-			return tlsdns.DNSSnapshot{}, dErr
-		}
-		for i := range devs {
-			d := &devs[i]
-			if d.Active() && core.IsAdmin(d) && strings.TrimSpace(d.IP) != "" {
-				snap.AdminIPs = append(snap.AdminIPs, strings.TrimSpace(d.IP))
-			}
-		}
+	snap.RevocationEpoch = fleet.CurrentRevocationEpoch()
+	active, adminIPs, err := fleet.BuildEdgeActiveDevices()
+	if err != nil {
+		return tlsdns.DNSSnapshot{}, err
 	}
+	snap.ActiveDevices = active
+	snap.AdminIPs = adminIPs
 	return snap, nil
 }
 

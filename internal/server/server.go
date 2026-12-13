@@ -373,9 +373,7 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool, logW io.Writer) func(bool, fun
 				handleError(w, r, err, quiet)
 				return
 			}
-			if !quiet {
-				_, _ = fmt.Fprintf(logW, "%s %s %s\n", peerIP, r.Method, redactedRequestURI(r.URL))
-			}
+			logEdgeAwareRequest(logW, r, fleet, peerIP, quiet)
 			caller, err := fleet.Identify(peerIP)
 			if err != nil {
 				handleError(w, r, err, quiet)
@@ -386,6 +384,10 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool, logW io.Writer) func(bool, fun
 				return
 			}
 			if st, msg, ok := checkAdminRouteToken(r, fleet, caller, peerIP, isLocal); !ok {
+				writeJSON(w, st, map[string]string{"error": msg})
+				return
+			}
+			if st, msg, ok := checkCLIAdminSession(r, fleet, caller, isLocal); !ok {
 				writeJSON(w, st, map[string]string{"error": msg})
 				return
 			}
@@ -642,6 +644,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerMachineSampleRoutes(mux, fleet, startedAt, route)
 	registerObservabilityRoutes(mux, fleet, route)
 	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, bridge, route)
+	registerAuthRoutes(mux, fleet, route)
 	pluginStoreMgr := cfg.pluginStoreMgr
 	if pluginStoreMgr == nil {
 		pluginStoreMgr = newPluginStoreManager(fleet)

@@ -50,8 +50,34 @@ func validateYAMLSafeValue(label, val string) error {
 	return nil
 }
 
-// Render builds a Nebula config for kind ("lighthouse" or "mac") using embedded templates.
-func Render(kind string, settings map[string]string, blocklist []string, pkiDir string) (string, error) {
+// OutboundRulesYAML formats Nebula outbound firewall rules scoped to the device group.
+// Managed devices may initiate traffic only to the lighthouse control/edge/DNS plane,
+// while stateful conntrack still permits replies to admin-initiated connections.
+func OutboundRulesYAML(group string, apiPort int) string {
+	if strings.EqualFold(strings.TrimSpace(group), "managed") {
+		return fmt.Sprintf(`    - port: 443
+      proto: tcp
+      group: lighthouse
+    - port: %d
+      proto: tcp
+      group: lighthouse
+    - port: 53
+      proto: udp
+      group: lighthouse
+    - port: 53
+      proto: tcp
+      group: lighthouse
+    - port: any
+      proto: icmp
+      group: lighthouse`, apiPort)
+	}
+	return `    - port: any
+      proto: any
+      host: any`
+}
+
+// RenderForDevice builds a Nebula config for kind ("lighthouse" or "mac") and device group.
+func RenderForDevice(kind, group string, settings map[string]string, blocklist []string, pkiDir string) (string, error) {
 	tmpl, ok := templateForKind[kind]
 	if !ok {
 		return "", fmt.Errorf("no Nebula config for kind %q", kind)
@@ -97,14 +123,16 @@ func Render(kind string, settings map[string]string, blocklist []string, pkiDir 
 			return "", err
 		}
 	}
+	apiPort := paths.APIPort()
 	replacements := []string{
 		"@NEBULA_ETC@", pkiDir,
 		"@LIGHTHOUSE_IP@", paths.LighthouseIP,
 		"@LIGHTHOUSE_HOST@", lhHost,
 		"@LIGHTHOUSE_PORT@", lhPort,
 		"@LIGHTHOUSE_LAN_IP@", lanIP,
-		"@API_PORT@", strconv.Itoa(paths.APIPort()),
+		"@API_PORT@", strconv.Itoa(apiPort),
 		"@BLOCKLIST@", BlocklistYAML(blocklist),
+		"@OUTBOUND_RULES@", OutboundRulesYAML(group, apiPort),
 	}
 	text := strings.NewReplacer(replacements...).Replace(string(raw))
 	if leftovers := placeholderRE.FindAllString(text, -1); len(leftovers) > 0 {

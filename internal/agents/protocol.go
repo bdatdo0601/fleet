@@ -227,9 +227,15 @@ type NodePeersDelta struct {
 	Peers []PeerSummary `json:"peers"`
 }
 
+// NodeSyncNebula triggers an immediate local Nebula/PKI sync on an online node.
+type NodeSyncNebula struct {
+	Reason          string `json:"reason,omitempty"`
+	RevocationEpoch uint64 `json:"revocation_epoch,omitempty"`
+}
+
 // NodeFrame is the multiplexed JSON envelope exchanged over `/v1/node/ws`.
 type NodeFrame struct {
-	Type         string            `json:"type"` // hello | welcome | snapshot | heartbeat | event | rpc_req | rpc_resp | skills_delta | catalog_delta | peers_delta | peer_inbox | ping | pong
+	Type         string            `json:"type"` // hello | welcome | snapshot | heartbeat | event | rpc_req | rpc_resp | skills_delta | catalog_delta | peers_delta | peer_inbox | sync_nebula | ping | pong
 	Hello        *NodeHello        `json:"hello,omitempty"`
 	Welcome      *NodeWelcome      `json:"welcome,omitempty"`
 	Snapshot     *NodeSnapshot     `json:"snapshot,omitempty"`
@@ -241,6 +247,7 @@ type NodeFrame struct {
 	CatalogDelta *NodeCatalogDelta `json:"catalog_delta,omitempty"`
 	PeersDelta   *NodePeersDelta   `json:"peers_delta,omitempty"`
 	PeerInbox    *PeerInboxItem    `json:"peer_inbox,omitempty"`
+	SyncNebula   *NodeSyncNebula   `json:"sync_nebula,omitempty"`
 	Raw          json.RawMessage   `json:"raw,omitempty"`
 }
 

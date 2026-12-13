@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/version"
@@ -58,9 +59,15 @@ func NewPluginServer(store *Store, slack *SlackClient, hub *ListenerHub, ver str
 	return ps
 }
 
-// Handler returns the HTTP handler for PluginServer.
+// Handler returns the HTTP handler for PluginServer, enforcing X-Fleet-Identity on UI/API routes when configured.
 func (s *PluginServer) Handler() http.Handler {
-	return s.mux
+	wrapped, err := auth.WrapPluginAuthFromEnv(s.mux, "/healthz", "/mcp", "/webhooks/fleet", "/webhooks/slack", "/events/stream")
+	if err != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		})
+	}
+	return wrapped
 }
 
 func (s *PluginServer) registerRoutes() {

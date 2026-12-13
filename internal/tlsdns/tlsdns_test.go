@@ -721,7 +721,7 @@ func TestEdgeHTTPSProxyStripsSpoofedHeaders(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxyHandler, err := NewHTTPSProxy(upstream.URL, stateDir)
+	proxyHandler, err := newHTTPSProxyWithTracker(upstream.URL, stateDir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -851,7 +851,7 @@ func TestEdgeHTTPSProxyFailClosedAndUnmap(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxyNoTok, err := NewHTTPSProxy(upstream.URL, emptyDir)
+	proxyNoTok, err := newHTTPSProxyWithTracker(upstream.URL, emptyDir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -877,7 +877,7 @@ func TestEdgeHTTPSProxyFailClosedAndUnmap(t *testing.T) {
 	}))
 	defer upstream2.Close()
 
-	proxyWithTok, err := NewHTTPSProxy(upstream2.URL, tokDir)
+	proxyWithTok, err := newHTTPSProxyWithTracker(upstream2.URL, tokDir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1390,7 +1390,7 @@ func TestNewHTTPSProxyRoutesPluginSubdomainsWithoutLeakingEdgeToken(t *testing.T
 		t.Fatal(err)
 	}
 
-	proxyHandler, err := NewHTTPSProxy(fleetUpstream.URL, stateDir)
+	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, nil)
 	if err != nil {
 		t.Fatalf("NewHTTPSProxy failed: %v", err)
 	}
@@ -1487,7 +1487,7 @@ func TestNewHTTPSProxyAdminOnlyPluginExposure(t *testing.T) {
 	installPlugin("pocket-id", "auth", "mesh_only", meshPluginUpstream.URL)
 	installPlugin("slacker", "slacker", "admin_only", adminPluginUpstream.URL)
 
-	proxyHandler, err := NewHTTPSProxy(fleetUpstream.URL, stateDir)
+	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, nil)
 	if err != nil {
 		t.Fatalf("NewHTTPSProxy failed: %v", err)
 	}
@@ -1523,7 +1523,7 @@ func TestNewHTTPSProxyAdminOnlyPluginExposure(t *testing.T) {
 
 	// 5. Fail closed (403) when record provider errors on cold cache for mesh peer.
 	dnsAuthorized.Store(false)
-	coldProxy, err := NewHTTPSProxy(fleetUpstream.URL, stateDir)
+	coldProxy, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, nil)
 	if err != nil {
 		t.Fatalf("NewHTTPSProxy cold failed: %v", err)
 	}

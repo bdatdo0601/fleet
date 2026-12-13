@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/plugins"
@@ -608,6 +609,14 @@ func (m *pluginManager) handleRemove(w http.ResponseWriter, r *http.Request, _ *
 	inst, err := plugins.LoadOne(m.fleet.Root, r.PathValue("name"))
 	if err != nil {
 		return mapPluginErr(err)
+	}
+	if inst.Manifest.Name == plugins.PocketIDPluginName {
+		if cfg, cErr := auth.LoadConfig(m.fleet.Root); cErr == nil && cfg.Enabled && strings.Contains(strings.ToLower(cfg.Issuer), "auth.") {
+			return &core.FleetError{
+				Msg:    "cannot remove pocket-id while core edge auth uses it; run 'fleet auth disable' first",
+				Status: http.StatusConflict,
+			}
+		}
 	}
 	if err := pluginUninstallAgentFn(m.fleet.Root, inst.Manifest.Name); err != nil {
 		return fmt.Errorf("uninstall LaunchAgent: %w", err)

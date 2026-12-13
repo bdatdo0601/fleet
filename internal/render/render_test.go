@@ -23,7 +23,7 @@ func TestAllPlaceholdersRendered(t *testing.T) {
 	}
 	re := regexp.MustCompile(`@[A-Z_]+@`)
 	for _, kind := range []string{"lighthouse", "mac"} {
-		out, err := Render(kind, settings, nil, "")
+		out, err := RenderForDevice(kind, "admin", settings, nil, "")
 		if err != nil {
 			t.Fatalf("render %s: %v", kind, err)
 		}
@@ -41,7 +41,7 @@ func TestAllPlaceholdersRendered(t *testing.T) {
 			}
 		}
 	}
-	out, err := Render("mac", settings, nil, "")
+	out, err := RenderForDevice("mac", "admin", settings, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestAllPlaceholdersRendered(t *testing.T) {
 		"lighthouse_port":   "443",
 		"lighthouse_lan_ip": "192.168.1.50",
 	}
-	lanOut, err := Render("mac", lanSettings, nil, "")
+	lanOut, err := RenderForDevice("mac", "admin", lanSettings, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,13 +70,13 @@ func TestConfigChangeRequiresRestart(t *testing.T) {
 		"lighthouse_host": "home.example.com",
 		"lighthouse_port": "443",
 	}
-	base, err := Render("mac", settings, nil, "")
+	base, err := RenderForDevice("mac", "admin", settings, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Blocklist-only (pki) change can be SIGHUP-reloaded.
-	withBlocklist, err := Render("mac", settings, []string{"deadbeef"}, "")
+	withBlocklist, err := RenderForDevice("mac", "admin", settings, []string{"deadbeef"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,8 +141,44 @@ func TestRenderRejectsYAMLInjectionInputs(t *testing.T) {
 		{"bad_lan_ip", map[string]string{"lighthouse_host": "home.example.com", "lighthouse_port": "443", "lighthouse_lan_ip": "192.168.1.50 # injected"}, ""},
 		{"bad_extra_host", map[string]string{"lighthouse_host": "home.example.com", "lighthouse_port": "443"}, "extra.example.com\nfoo: bar"},
 	} {
-		if _, err := Render("mac", tc.settings, nil, tc.extra); err == nil {
+		if _, err := RenderForDevice("mac", "admin", tc.settings, nil, tc.extra); err == nil {
 			t.Fatalf("%s: expected Render to reject YAML injection input", tc.name)
 		}
+	}
+}
+
+func TestRenderDisconnectInvalidAndManagedOutboundScope(t *testing.T) {
+	settings := map[string]string{
+		"lighthouse_host": "home.example.com",
+		"lighthouse_port": "443",
+	}
+	lh, err := RenderForDevice("lighthouse", "lighthouse", settings, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(lh, "disconnect_invalid: true") {
+		t.Fatalf("expected disconnect_invalid: true in lighthouse config:\n%s", lh)
+	}
+
+	adminCfg, err := RenderForDevice("mac", "admin", settings, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(adminCfg, "disconnect_invalid: true") {
+		t.Fatalf("expected disconnect_invalid: true in admin mac config:\n%s", adminCfg)
+	}
+	if !strings.Contains(adminCfg, "host: any") {
+		t.Fatalf("expected unrestricted outbound for admin mac:\n%s", adminCfg)
+	}
+
+	managedCfg, err := RenderForDevice("mac", "managed", settings, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(managedCfg, "group: lighthouse") || strings.Contains(managedCfg, "outbound:\n    - port: any\n      proto: any\n      host: any") {
+		t.Fatalf("expected managed outbound restricted to lighthouse:\n%s", managedCfg)
+	}
+	if ConfigChangeRequiresRestart(adminCfg, managedCfg) {
+		t.Fatal("expected firewall outbound change to be SIGHUP-reloadable without restart")
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/auth"
 )
 
 // ProxyOpts configures the unified HTTP reverse proxy and MCP router.
@@ -109,7 +111,7 @@ func NewProxyHandler(opts ProxyOpts) (http.Handler, error) {
 	probeClient := &http.Client{Timeout: 1200 * time.Millisecond}
 	mcpHandler := NewMCPHandler(opts, probeClient)
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		switch {
 		case path == "/healthz":
@@ -158,5 +160,6 @@ func NewProxyHandler(opts ProxyOpts) (http.Handler, error) {
 		}
 		opts.Perses.Touch()
 		persesProxy.ServeHTTP(w, r)
-	}), nil
+	})
+	return auth.WrapPluginAuthFromEnv(h, "/healthz", "/mcp")
 }

@@ -4,6 +4,7 @@ pki:
   ca: @NEBULA_ETC@/ca.crt
   cert: @NEBULA_ETC@/host.crt
   key: @NEBULA_ETC@/host.key
+  disconnect_invalid: true
 @BLOCKLIST@
 
 # LAN address first so home Wi-Fi devices stay on the LAN instead of hairpinning
@@ -60,9 +61,7 @@ firewall:
     udp_timeout: 3m
     default_timeout: 10m
   outbound:
-    - port: any
-      proto: any
-      host: any
+@OUTBOUND_RULES@
   inbound:
     - proto: icmp
       host: any

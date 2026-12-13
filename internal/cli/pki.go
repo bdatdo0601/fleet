@@ -67,10 +67,8 @@ func installNodeFiles(keyPEM *string, ca, cert, config string, node client.NodeC
 	return err
 }
 
-func withPassphrase(cio *IO, path string, payload map[string]any, attempts int, out any) error {
-	if attempts <= 0 {
-		attempts = 3
-	}
+func withPassphrase(cio *IO, path string, payload map[string]any, out any) error {
+	const attempts = 3
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
@@ -141,14 +139,14 @@ func activateNodeRuntime(cio *IO, owner, root, syncWorkDir string, serve bool) (
 	if err != nil {
 		return "", err
 	}
-	var syncWatch []string
 	if serve {
 		if err := system.InstallServeDaemon(instBin, owner, root, syncWorkDir); err != nil {
 			return "", err
 		}
-		if root != "" {
-			syncWatch = append(syncWatch, filepath.Join(root, core.NebulaRestartReqFile))
-		}
+	}
+	syncWatch := syncWatchPaths(owner, root)
+	if !serve {
+		syncWatch = syncWatchPaths(owner, "")
 	}
 	if err := system.InstallSyncDaemon(instBin, syncWorkDir, false, syncWatch...); err != nil {
 		return "", err
@@ -593,7 +591,7 @@ func cmdApprove(args []string, cio *IO) error {
 		"group":   *group,
 		"profile": *profile,
 		"replace": *replace,
-	}, 3, &resp); err != nil {
+	}, &resp); err != nil {
 		return err
 	}
 	block, err := codes.Encode(codes.Response, map[string]any{
@@ -653,7 +651,7 @@ func cmdApproveMobile(args []string, cio *IO) error {
 		"group":   *group,
 		"profile": *profile,
 		"replace": *replace,
-	}, 3, &resp); err != nil {
+	}, &resp); err != nil {
 		return err
 	}
 	printMobile(cio, resp)
@@ -741,7 +739,7 @@ func cmdSet(args []string, cio *IO) error {
 	if err := withPassphrase(cio, "/v1/set-group", map[string]any{
 		"name":  name,
 		"group": *group,
-	}, 3, &resp); err != nil {
+	}, &resp); err != nil {
 		return err
 	}
 	if resp.Kind == "mobile" {

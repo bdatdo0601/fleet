@@ -727,6 +727,7 @@ func cmdPluginRun(args []string, _ *IO) error {
 	if err != nil {
 		return err
 	}
+	env = injectPluginAuthEnv(sd, env)
 	return syscall.Exec(binPath, argv, env)
 }
 

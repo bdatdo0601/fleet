@@ -5,6 +5,8 @@
   import NavDrawer from "./components/NavDrawer.svelte";
   import SideNav from "./components/SideNav.svelte";
   import ToastContainer from "./components/ToastContainer.svelte";
+  import { AUTH_REQUIRED_EVENT } from "./lib/api";
+  import { getStringProp, readJsonObject } from "./lib/decode";
   import { openInboxModal } from "./lib/openInboxModal";
   import { appStore } from "./lib/stores/app.svelte";
   import type { NavContext } from "./lib/types";
@@ -49,6 +51,7 @@
   };
 
   const backgroundInert = $derived(appStore.modalOpen || appStore.drawerOpen);
+  let authLoginUrl = $state("");
 
   $effect(() => {
     const inboxTab = appStore.pendingInboxTab;
@@ -82,10 +85,23 @@
       }
     };
 
+    const onAuthRequired = (ev: Event) => {
+      if (ev instanceof CustomEvent) {
+        const obj = readJsonObject(ev.detail);
+        const raw = getStringProp(obj, "loginUrl");
+
+        if (raw.startsWith("/")) {
+          authLoginUrl = raw;
+        }
+      }
+    };
+
     document.addEventListener("keydown", onKeyDown);
+    window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
 
     return () => {
       document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
       destroyStore();
     };
   });
@@ -119,6 +135,17 @@
     >
       Offline — unable to reach lighthouse. Reconnect to load live fleet state.
     </div>
+
+    {#if authLoginUrl}
+      <div
+        id="auth-required-banner"
+        class="flex flex-wrap items-center justify-center gap-3 border-b border-border bg-warn-bg px-4 py-2 text-[12.5px] font-medium text-warn-text"
+        role="alert"
+      >
+        <span>Passkey authentication required to access the mesh console.</span>
+        <a class="btn btn-sm btn-primary" href={authLoginUrl}>Sign In with Passkey</a>
+      </div>
+    {/if}
 
     <main
       id="app-main"

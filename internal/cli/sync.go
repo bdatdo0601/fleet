@@ -25,7 +25,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/release"
-	"github.com/bdatdo0601/fleet/internal/render"
 	"github.com/bdatdo0601/fleet/internal/system"
 	"github.com/bdatdo0601/fleet/internal/usage"
 	"github.com/bdatdo0601/fleet/internal/version"
@@ -94,102 +93,6 @@ func waitSyncPayload(cio *IO, api, stamp string, waitSec int) (core.SyncResult, 
 		}
 		time.Sleep(1 * time.Second)
 	}
-}
-
-func applySyncedFiles(cio *IO, stamp string, payload core.SyncResult) error {
-	etc := paths.NebulaEtc()
-	var oldCfg string
-	if raw, err := os.ReadFile(filepath.Join(etc, "config.yml")); err == nil {
-		oldCfg = string(raw)
-	}
-	var changed []string
-	cfgChanged := false
-	cfgContent := ""
-	if payload.Config != nil {
-		cfgContent = *payload.Config
-	}
-	for _, f := range []struct {
-		name    string
-		content string
-	}{
-		{"ca.crt", payload.CA},
-		{"host.crt", payload.Cert},
-		{"config.yml", cfgContent},
-	} {
-		if strings.TrimSpace(f.content) == "" {
-			if f.name != "config.yml" {
-				cio.printf("%s warning: keeping the current %s; sync payload was empty\n", stamp, f.name)
-			}
-			continue
-		}
-		if f.name == "config.yml" && f.content != oldCfg {
-			if vErr := validateNebulaConfigContent(etc, f.content); vErr != nil {
-				cio.printf("%s warning: keeping the current nebula config; the new one failed validation: %v\n", stamp, vErr)
-				continue
-			}
-		}
-		wrote, err := system.WriteRootFile(filepath.Join(etc, f.name), f.content, 0o644)
-		if err != nil {
-			return err
-		}
-		if wrote {
-			changed = append(changed, f.name)
-			if f.name == "config.yml" {
-				cfgChanged = true
-			}
-		}
-	}
-	actionNote := ""
-	if len(changed) > 0 {
-		actionNote = reloadNebulaForChange(cio, stamp, cfgChanged && render.ConfigChangeRequiresRestart(oldCfg, cfgContent))
-	}
-	if len(changed) > 0 {
-		cio.printf("%s synced %s: updated %s%s\n", stamp, payload.Name, strings.Join(changed, ", "), actionNote)
-	} else {
-		cio.printf("%s synced %s: no changes\n", stamp, payload.Name)
-	}
-	return nil
-}
-
-// reloadNebulaForChange reloads (SIGHUP) the active nebula service after a file change, or restarts it when
-// the change touches a section nebula cannot reload. It returns a note for the sync log.
-func reloadNebulaForChange(cio *IO, stamp string, needRestart bool) string {
-	label := paths.NebulaLabel
-	if !system.LaunchdLoaded(label) {
-		return ""
-	}
-	if !needRestart {
-		if err := system.Reload(label); err == nil {
-			return " (reloaded nebula)"
-		}
-	}
-	if err := system.RestartService(label); err != nil {
-		cio.printf("%s warning: restart %s: %v\n", stamp, label, err)
-		return ""
-	}
-	return " (restarted nebula)"
-}
-
-// validateNebulaConfigContent tests content with the pinned nebula before sync applies it, so a bad config
-// push can never take a running (possibly unattended) nebula down. Validation is skipped only when the pinned
-// binary is not installed yet.
-func validateNebulaConfigContent(etc, content string) error {
-	if _, err := os.Stat(paths.InstalledNebulaPath()); err != nil {
-		return nil
-	}
-	tmp, err := os.CreateTemp(etc, ".config-test-*.yml")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return system.ValidateNebulaConfigFile(tmp.Name())
 }
 
 func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) bool {
@@ -480,10 +383,7 @@ func syncLighthousePhase(cio *IO, stamp string, node client.NodeConfig, noUpdate
 	if handlePendingNebulaRestart(cio, stamp, node) {
 		return true
 	}
-	var lhWatch []string
-	if node.StateDir != "" {
-		lhWatch = append(lhWatch, filepath.Join(node.StateDir, core.NebulaRestartReqFile))
-	}
+	lhWatch := syncWatchPaths(node.Owner, node.StateDir)
 	if !noUpdate {
 		updateLighthouseRelease(cio, stamp, node, force, lhWatch)
 	} else {
@@ -511,7 +411,7 @@ func updateClientRelease(cio *IO, stamp string, node client.NodeConfig, payload 
 	}
 	if updated {
 		cio.printf("%s updated binary to %s\n", stamp, payload.BinaryVersion)
-		reexecSyncUpdated(cio, stamp, "")
+		reexecSyncUpdated(cio, stamp, "", syncWatchPaths(node.Owner, "")...)
 	}
 }
 
@@ -562,11 +462,12 @@ func cmdSync(args []string, cio *IO) error {
 	if err := syncNebulaRuntime(cio, stamp); err != nil {
 		cio.printf("%s nebula warning: %v\n", stamp, err)
 	}
-	if err := applySyncedFiles(cio, stamp, payload); err != nil {
+	if err := applySyncedFilesWithRollback(cio, stamp, node.API, isLighthouse, payload); err != nil {
 		return err
 	}
 	syncMacResolverForPayload(cio, stamp, payload)
 	syncSSHPQCHardening(cio, stamp)
+	syncSSHUserCA(cio, stamp, payload.SSHUserCAPub)
 	upgradedAPI := upgradeMeshAPItoHTTPS(cio, stamp, &node, payload, isLighthouse)
 	runOwnerPhase(cio, stamp, node, payload, upgradedAPI, *noUpdate)
 	return nil

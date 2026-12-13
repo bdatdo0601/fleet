@@ -30,6 +30,8 @@ export {
   sendReadReceipt,
 } from './receipts';
 
+export const AUTH_REQUIRED_EVENT = 'fleet:auth-required';
+
 export class ApiError extends Error {
   status: number;
   data: JsonObject | null;
@@ -65,6 +67,12 @@ function parseApiBody(status: number, text: string) {
 function buildApiError(resp: Response, text: string, bodyState: ParsedApiBody) {
   const errField = getStringProp(bodyState.objData, 'error');
   const reasonField = getStringProp(bodyState.objData, 'reason');
+  const loginUrl = getStringProp(bodyState.objData, 'login_url');
+
+  if (resp.status === 401 && loginUrl && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT, { detail: { loginUrl } }));
+  }
+
   const trimmed = text.trim();
 
   const isHtmlError =
