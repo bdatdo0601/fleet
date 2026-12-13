@@ -109,8 +109,9 @@ describe('InboxTriageSettingsSection', () => {
     render(ToastContainer);
     render(InboxTriageSettingsSection);
 
-    await screen.findByDisplayValue(/Prioritize CI errors/);
-    await screen.findByText(/noisy webhook bots/);
+    await screen.findByRole('button', { name: 'Test rule' });
+    expect(screen.queryByRole('button', { name: 'Save Cadence & Rules' })).toBeNull();
+    expect(screen.getAllByRole('button', { name: 'Save Triage Settings' })).toHaveLength(1);
 
     await fireEvent.click(screen.getByRole('button', { name: 'Test rule' }));
     await waitFor(() => {
@@ -131,6 +132,10 @@ describe('InboxTriageSettingsSection', () => {
       expect(savedRuleCount).toBe(2);
     });
     await screen.findByText('Triage settings saved');
+
+    await fireEvent.click(screen.getByRole('tab', { name: /Preferences & Mutes/ }));
+    await screen.findByDisplayValue(/Prioritize CI errors/);
+    await screen.findByText(/noisy webhook bots/);
 
     const prefsBox = screen.getByLabelText('STREAM_PREFS.md Content');
     await fireEvent.input(prefsBox, {

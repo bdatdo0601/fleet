@@ -9,20 +9,41 @@
     validateSettingsJsonFields,
   } from "../../lib/chat/settings";
   import { isString, readErrorMessage } from "../../lib/decode";
+  import type { InboxTriageSectionId } from "../../lib/inbox";
   import { appStore } from "../../lib/stores/app.svelte";
-  import type { AttentionFeed, MuteRule } from "../../lib/types";
+  import type { AttentionFeed, MuteRule, NotifyJob } from "../../lib/types";
   import Field from "../Field.svelte";
+  import ActionSplitButton from "../ui/ActionSplitButton.svelte";
   import AlertBanner from "../ui/AlertBanner.svelte";
   import EmptyState from "../ui/EmptyState.svelte";
+  import SubTabs from "../ui/SubTabs.svelte";
   import InboxMutesSection from "./InboxMutesSection.svelte";
   import IngressRuleEditor from "./IngressRuleEditor.svelte";
+  import NotifyJobsSection from "./NotifyJobsSection.svelte";
+  import TriageToolbar from "./TriageToolbar.svelte";
 
   interface Props {
+    initialSection?: InboxTriageSectionId;
+    activeNotifyJobs?: NotifyJob[];
+    retiredNotifyJobs?: NotifyJob[];
     mutes?: MuteRule[];
+    onNavigate?: (hash: string) => void;
     onChanged?: () => Promise<void> | void;
+    onBackToInbox?: () => void;
   }
 
-  let { mutes = undefined, onChanged = undefined }: Props = $props();
+  let {
+    initialSection = "cadence",
+    activeNotifyJobs = [],
+    retiredNotifyJobs = [],
+    mutes = undefined,
+    onNavigate = undefined,
+    onChanged = undefined,
+    onBackToInbox = undefined,
+  }: Props = $props();
+
+  let activeSection = $state<InboxTriageSectionId>(untrack(() => initialSection));
+  let lastInitialSection = untrack(() => initialSection);
 
   let loading = $state(true);
   let loadError = $state("");
@@ -35,6 +56,27 @@
   let savingPrefs = $state(false);
 
   const effectiveMutes = $derived(mutes !== undefined ? mutes : localMutes);
+
+  const settingsTabs = $derived([
+    { id: "cadence" as const, label: "Cadence & Rules" },
+    {
+      id: "notify" as const,
+      label: "Notify Jobs",
+      count: activeNotifyJobs.length > 0 ? activeNotifyJobs.length : null,
+    },
+    {
+      id: "prefs" as const,
+      label: "Preferences & Mutes",
+      count: effectiveMutes.length > 0 ? effectiveMutes.length : null,
+    },
+  ]);
+
+  $effect(() => {
+    if (initialSection !== lastInitialSection) {
+      lastInitialSection = initialSection;
+      activeSection = initialSection;
+    }
+  });
 
   async function loadAll() {
     loading = true;
@@ -154,6 +196,10 @@
     }
   }
 
+  async function handleToolbarRefresh() {
+    await onChanged?.();
+  }
+
   $effect(() => {
     untrack(() => {
       void loadAll();
@@ -161,14 +207,53 @@
   });
 </script>
 
-{#if loading}
-  <EmptyState description="Loading Triage settings…" />
-{:else if loadError}
-  <AlertBanner variant="danger" role="alert">
-    Unable to load Triage settings: {loadError}
-  </AlertBanner>
-{:else}
-  <div class="flex flex-col gap-3 min-w-0">
+<div class="flex flex-col gap-3 min-w-0">
+  <div
+    class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-[12px] border border-border-subtle bg-surface-alt/70"
+  >
+    <div class="flex flex-wrap items-center gap-2 min-w-0">
+      {#if onBackToInbox}
+        <button type="button" class="btn btn-sm" onclick={onBackToInbox}>
+          ← Back to Inbox
+        </button>
+      {/if}
+      <div class="flex flex-col gap-0.5 min-w-0">
+        <h3 class="m-0 text-[15px] font-semibold text-text">Triage Settings</h3>
+        <span class="text-xs text-text-soft">
+          Configure sweep cadence, ingress rules, sacred notify jobs, and mute preferences
+        </span>
+      </div>
+    </div>
+  </div>
+
+  <TriageToolbar
+    onRefresh={handleToolbarRefresh}
+    {onNavigate}
+    showConfigure={false}
+  />
+
+  <SubTabs
+    tabs={settingsTabs}
+    active={activeSection}
+    ariaLabel="Triage settings sections"
+    onSelect={(id) => {
+      activeSection = id;
+    }}
+  />
+
+  {#if activeSection === "notify"}
+    <NotifyJobsSection
+      activeJobs={activeNotifyJobs}
+      retiredJobs={retiredNotifyJobs}
+      onChanged={onChanged}
+    />
+  {:else if loading}
+    <EmptyState description="Loading Triage settings…" />
+  {:else if loadError}
+    <AlertBanner variant="danger" role="alert">
+      Unable to load Triage settings: {loadError}
+    </AlertBanner>
+  {:else if activeSection === "cadence"}
     <section
       class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
     >
@@ -179,19 +264,20 @@
             Triage periodically reviews unread Digest items in batches and either posts a zero-turn briefing or spawns an investigation thread.
           </div>
         </div>
-        <div class="flex flex-wrap items-center gap-1.5">
-          <button type="button" class="btn btn-sm" disabled={loading || savingSettings} onclick={() => void loadAll()}>
-            Reload
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            disabled={savingSettings}
-            onclick={() => void saveTriageSettings()}
-          >
-            {savingSettings ? "Saving..." : "Save Triage Settings"}
-          </button>
-        </div>
+        <ActionSplitButton
+          label={savingSettings ? "Saving..." : "Save Triage Settings"}
+          variant="primary"
+          align="right"
+          disabled={loading || savingSettings}
+          items={[
+            {
+              id: "reload-settings",
+              label: "Reload from server",
+              onSelect: () => loadAll(),
+            },
+          ]}
+          onPrimary={() => saveTriageSettings()}
+        />
       </div>
 
       <div class="flex flex-col gap-1.5 min-w-0">
@@ -247,18 +333,7 @@
     </section>
 
     <IngressRuleEditor bind:rules={form.evIngressRules} />
-
-    <div class="flex justify-end">
-      <button
-        type="button"
-        class="btn btn-sm btn-primary"
-        disabled={savingSettings}
-        onclick={() => void saveTriageSettings()}
-      >
-        {savingSettings ? "Saving..." : "Save Cadence & Rules"}
-      </button>
-    </div>
-
+  {:else}
     <section
       class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-2.5 min-w-0"
     >
@@ -269,19 +344,20 @@
             Learned preferences and standing overrides injected into Triage decisions.
           </div>
         </div>
-        <div class="flex items-center gap-1.5">
-          <button type="button" class="btn btn-sm" onclick={() => void refreshAux()}>
-            Reload
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            disabled={savingPrefs}
-            onclick={() => void saveStreamPreferences()}
-          >
-            {savingPrefs ? "Saving..." : "Save Stream Preferences"}
-          </button>
-        </div>
+        <ActionSplitButton
+          label={savingPrefs ? "Saving..." : "Save Stream Preferences"}
+          variant="primary"
+          align="right"
+          disabled={savingPrefs}
+          items={[
+            {
+              id: "reload-prefs",
+              label: "Reload from server",
+              onSelect: () => refreshAux(),
+            },
+          ]}
+          onPrimary={() => saveStreamPreferences()}
+        />
       </div>
 
       {#if auxError}
@@ -316,5 +392,5 @@
         <InboxMutesSection mutes={effectiveMutes} onRefresh={refreshAux} />
       {/if}
     </section>
-  </div>
-{/if}
+  {/if}
+</div>

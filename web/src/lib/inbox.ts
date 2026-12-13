@@ -11,22 +11,96 @@ import type {
   NotifyJob,
 } from './types';
 
-export interface InboxFilterTab {
-  id: string;
+export type InboxViewMode = 'stream' | 'queue';
+
+export type InboxTriageSectionId = 'cadence' | 'notify' | 'prefs';
+
+export type InboxTypeFilter = 'all' | 'approval' | 'session' | 'topic' | 'digest';
+
+export interface InboxViewTab {
+  id: InboxViewMode;
   label: string;
 }
 
-export const INBOX_FILTER_TABS: InboxFilterTab[] = [
-  { id: 'all', label: 'All' },
-  { id: 'digest', label: 'Digest' },
-  { id: 'triage', label: 'Triage' },
-  { id: 'sessions', label: 'Sessions' },
-  { id: 'topics', label: 'Action Items' },
-  { id: 'approvals', label: 'Approvals' },
-  { id: 'notify', label: 'Notify Jobs' },
-  { id: 'queue', label: 'Wakeup Queue' },
-  { id: 'mutes', label: 'Mutes' },
+export const INBOX_VIEW_TABS: InboxViewTab[] = [
+  { id: 'stream', label: 'Inbox' },
+  { id: 'queue', label: 'Queue' },
 ];
+
+export interface InboxRouteTarget {
+  view: InboxViewMode;
+  typeFilter: InboxTypeFilter;
+  triageOpen: boolean;
+  triageSection: InboxTriageSectionId;
+}
+
+export function parseInboxRouteTarget(rawTab = '') {
+  switch (rawTab.trim().toLowerCase()) {
+    case 'queue':
+      return {
+        view: 'queue',
+        typeFilter: 'all',
+        triageOpen: false,
+        triageSection: 'cadence',
+      } satisfies InboxRouteTarget;
+    case 'triage':
+      return {
+        view: 'stream',
+        typeFilter: 'all',
+        triageOpen: true,
+        triageSection: 'cadence',
+      } satisfies InboxRouteTarget;
+    case 'notify':
+      return {
+        view: 'stream',
+        typeFilter: 'all',
+        triageOpen: true,
+        triageSection: 'notify',
+      } satisfies InboxRouteTarget;
+    case 'mutes':
+      return {
+        view: 'stream',
+        typeFilter: 'all',
+        triageOpen: true,
+        triageSection: 'prefs',
+      } satisfies InboxRouteTarget;
+    case 'approvals':
+      return {
+        view: 'stream',
+        typeFilter: 'approval',
+        triageOpen: false,
+        triageSection: 'cadence',
+      } satisfies InboxRouteTarget;
+    case 'sessions':
+      return {
+        view: 'stream',
+        typeFilter: 'session',
+        triageOpen: false,
+        triageSection: 'cadence',
+      } satisfies InboxRouteTarget;
+    case 'topics':
+      return {
+        view: 'stream',
+        typeFilter: 'topic',
+        triageOpen: false,
+        triageSection: 'cadence',
+      } satisfies InboxRouteTarget;
+    case 'digest':
+      return {
+        view: 'stream',
+        typeFilter: 'digest',
+        triageOpen: false,
+        triageSection: 'cadence',
+      } satisfies InboxRouteTarget;
+    default:
+      return {
+        view: 'stream',
+        typeFilter: 'all',
+        triageOpen: false,
+        triageSection: 'cadence',
+      } satisfies InboxRouteTarget;
+  }
+}
 
 export interface AttentionStateBadge {
   label: string;
@@ -336,6 +410,40 @@ export function sourceBadgeVariant(source?: string) {
     default:
       return 'neutral' satisfies BadgeVariant;
   }
+}
+
+export function filterUndecidedApprovals(
+  sourceFeed: AttentionFeed,
+  decidedApprovalIDs: Set<string>
+) {
+  if (!Array.isArray(sourceFeed.approvals)) {
+    return sourceFeed;
+  }
+
+  const nextApprovals = sourceFeed.approvals.filter((a) => !decidedApprovalIDs.has(a.id));
+  const removed = sourceFeed.approvals.length - nextApprovals.length;
+
+  if (removed <= 0) {
+    return sourceFeed;
+  }
+
+  const nextCounts = sourceFeed.counts ? { ...sourceFeed.counts } : undefined;
+
+  if (nextCounts) {
+    if (isNumber(nextCounts.approvals)) {
+      nextCounts.approvals = nextApprovals.length;
+    }
+
+    if (isNumber(nextCounts.total)) {
+      nextCounts.total = Math.max(0, nextCounts.total - removed);
+    }
+  }
+
+  return {
+    ...sourceFeed,
+    approvals: nextApprovals,
+    counts: nextCounts,
+  };
 }
 
 export {

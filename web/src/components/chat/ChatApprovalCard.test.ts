@@ -39,7 +39,8 @@ describe('ChatApprovalCard untrusted event trust options', () => {
       ok: true,
     });
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Approve & trust event (actor)' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'More Approve once actions' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Approve & trust event (actor)' }));
 
     const reqBody = await actorTrustPromise;
     expect(reqBody).toEqual({
@@ -76,7 +77,8 @@ describe('ChatApprovalCard untrusted event trust options', () => {
       ok: true,
     });
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Approve & trust event' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'More Approve once actions' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Approve & trust event' }));
 
     const reqBody = await catTrustPromise;
     expect(reqBody).toEqual({
@@ -129,5 +131,35 @@ describe('ChatApprovalCard untrusted event trust options', () => {
       trust_event: true,
       trust_event_scope: 'actor',
     });
+  });
+
+  it('groups domain/topic/session approve scopes in the Approve split-button menu', async () => {
+    const approval = {
+      id: 'apr-scopes',
+      channel_id: 'general',
+      topic_id: 'top-1',
+      tool_name: 'web_fetch',
+      domain: 'example.com',
+      risk_level: 'external',
+      summary: 'Fetch docs from example.com',
+      args_json: '{}',
+      status: 'pending',
+    } satisfies ApprovalRecord;
+
+    render(ToastContainer);
+    render(ChatApprovalCard, { props: { approval } });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'More Approve actions' }));
+
+    expect(screen.getByRole('menuitem', { name: 'Allow example.com (30m)' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Allow example.com (topic)' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Allow example.com (session)' })).toBeTruthy();
+
+    const scopePromise = mockPostJson('/v1/assistant/approvals/apr-scopes/decide', {
+      ok: true,
+    });
+
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Allow example.com (30m)' }));
+    expect(await scopePromise).toEqual({ decision: 'approve', scope: 'ttl_30m' });
   });
 });

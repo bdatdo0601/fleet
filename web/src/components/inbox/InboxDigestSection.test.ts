@@ -175,11 +175,11 @@ describe('InboxDigestSection mark all read', () => {
     render(ToastContainer);
     render(InboxView, { props: { initialTab: 'digest' } });
 
-    await screen.findByText('Every 15m');
     await screen.findByText('Triage: Waiting for retry run');
     await screen.findByText(/Held until /);
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Run Triage now' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'More Triage actions' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Run Triage sweep now/ }));
 
     await waitFor(() => {
       expect(runCalls).toBe(1);
@@ -193,7 +193,8 @@ describe('InboxDigestSection mark all read', () => {
     });
     await screen.findByText('Marked done');
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Configure' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Triage' }));
+    await screen.findByText('Every 15m');
     await screen.findByText('Triage Cadence & Budgets');
   });
 });

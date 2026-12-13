@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { api, relTime } from "../../lib/api";
   import {
     getArrayProp,
@@ -8,6 +9,7 @@
     type JsonObject,
     parseJsonObject,
   } from "../../lib/decode";
+  import { parseTimestampMs } from "../../lib/inboxStream";
   import { appStore } from "../../lib/stores/app.svelte";
   import type {
     BadgeVariant,
@@ -15,12 +17,11 @@
     InboxQueueItem,
     InboxQueueResponse,
   } from "../../lib/types";
+  import { INPUT_CLS, SELECT_CLS } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
-  import Section from "../Section.svelte";
   import AlertBanner from "../ui/AlertBanner.svelte";
   import Card from "../ui/Card.svelte";
   import EmptyState from "../ui/EmptyState.svelte";
-  import FilterChips from "../ui/FilterChips.svelte";
 
   interface Props {
     onNavigate: (hash: string) => void;
@@ -31,7 +32,13 @@
 
   type QueueStatusFilter = "" | "queued" | "running" | "done" | "failed" | "cancelled";
 
+  type QueueSortKey = "newest" | "oldest";
+
   let statusFilter = $state<QueueStatusFilter>("");
+  let sortKey = $state<QueueSortKey>("newest");
+  let searchQuery = $state("");
+  let bulkCollapsed = $state<boolean | null>(null);
+  let collapseOverrides = $state<Record<number, boolean>>({});
   let items = $state<InboxQueueItem[]>([]);
   let counts = $state<InboxQueueCounts>({});
   let loading = $state(true);
@@ -39,23 +46,30 @@
   let busyIds = $state<number[]>([]);
   let loadSeq = 0;
 
-  const filterChipItems = $derived.by(() => {
-    const q = counts.queued ?? 0;
-    const r = counts.running ?? 0;
-    const d = counts.done ?? 0;
-    const f = counts.failed ?? 0;
-    const c = counts.cancelled ?? 0;
-    const total = q + r + d + f + c;
+  function parseQueueStatus(raw: string) {
+    switch (raw) {
+      case "queued":
+      case "running":
+      case "done":
+      case "failed":
+      case "cancelled":
+        return raw;
+      default:
+        return "" satisfies QueueStatusFilter;
+    }
+  }
 
-    return [
-      { id: "" as const, label: "All", count: total > 0 ? total : null },
-      { id: "queued" as const, label: "Queued", count: q > 0 ? q : null },
-      { id: "running" as const, label: "Running", count: r > 0 ? r : null },
-      { id: "done" as const, label: "Done", count: d > 0 ? d : null },
-      { id: "failed" as const, label: "Failed", count: f > 0 ? f : null },
-      { id: "cancelled" as const, label: "Cancelled", count: c > 0 ? c : null },
-    ];
-  });
+  function parseQueueSort(raw: string) {
+    return raw === "oldest" ? ("oldest" satisfies QueueSortKey) : ("newest" satisfies QueueSortKey);
+  }
+
+  const totalCount = $derived(
+    (counts.queued ?? 0) +
+      (counts.running ?? 0) +
+      (counts.done ?? 0) +
+      (counts.failed ?? 0) +
+      (counts.cancelled ?? 0)
+  );
 
   function statusVariant(status: string) {
     switch (status.toLowerCase()) {
@@ -130,6 +144,71 @@
 
   function isCoalescedNote(errText?: string) {
     return Boolean(errText?.startsWith("coalesced into inbox #"));
+  }
+
+  const visibleEntries = $derived.by(() => {
+    const needle = searchQuery.trim().toLowerCase();
+
+    const mapped = items.map((item) => {
+      const meta = parseQueueItemMeta(item);
+      const ts = parseTimestampMs(item.created_at || item.updated_at);
+      const st = item.status.toLowerCase();
+      const defaultExpanded = st === "queued" || st === "running" || st === "failed";
+
+      const haystack = [
+        `#${item.id}`,
+        item.status,
+        item.source,
+        item.channel_id,
+        item.topic_id,
+        meta.eventType,
+        meta.preview,
+        item.error,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+
+      return { item, meta, ts, defaultExpanded, haystack };
+    });
+
+    const filtered = needle
+      ? mapped.filter((entry) => entry.haystack.includes(needle))
+      : mapped;
+
+    return [...filtered].sort((a, b) => {
+      if (a.ts !== b.ts) {
+        return sortKey === "oldest" ? a.ts - b.ts : b.ts - a.ts;
+      }
+
+      return sortKey === "oldest" ? a.item.id - b.item.id : b.item.id - a.item.id;
+    });
+  });
+
+  function isExpanded(id: number, defaultExpanded: boolean) {
+    if (Object.hasOwn(collapseOverrides, id)) {
+      return collapseOverrides[id];
+    }
+
+    if (bulkCollapsed !== null) {
+      return !bulkCollapsed;
+    }
+
+    return defaultExpanded;
+  }
+
+  const anyVisibleExpanded = $derived(
+    visibleEntries.some((entry) => isExpanded(entry.item.id, entry.defaultExpanded))
+  );
+
+  function toggleAllCollapsed() {
+    bulkCollapsed = anyVisibleExpanded;
+    collapseOverrides = {};
+  }
+
+  function toggleCard(id: number, defaultExpanded: boolean) {
+    const nextVal = !isExpanded(id, defaultExpanded);
+    collapseOverrides = { ...collapseOverrides, [id]: nextVal };
   }
 
   async function loadQueue(showErr = true) {
@@ -234,7 +313,9 @@
       window.addEventListener("fleet-sse", onSSE);
     }
 
-    void loadQueue(true);
+    untrack(() => {
+      void loadQueue(true);
+    });
 
     return () => {
       if (typeof window !== "undefined") {
@@ -249,60 +330,105 @@
   });
 </script>
 
-<Section title={`Wakeup Queue (${items.length})`} className="mb-[18px]">
-  <div class="flex flex-col gap-2.5 mb-3">
-    <p class="m-0 text-xs text-text-soft">
-      Durable assistant_inbox queue feeding the worker loop across interactive turns and Event Filter Stream wakes.
-    </p>
-    <FilterChips
-      items={filterChipItems}
-      active={statusFilter}
-      ariaLabel="Wakeup queue status filters"
-      onSelect={(id) => selectFilter(id)}
-    />
-  </div>
+<div class="flex flex-wrap items-center gap-2 mb-3">
+  <input
+    type="search"
+    aria-label="Search queue"
+    placeholder="Filter queue…"
+    class={`${INPUT_CLS} flex-[1_1_170px] py-[5px] text-xs`}
+    bind:value={searchQuery}
+  />
 
-  {#if loadError}
-    <AlertBanner variant="danger" role="alert">Unable to load Wakeup Queue: {loadError}</AlertBanner>
-  {:else if loading && items.length === 0}
-    <EmptyState description="Loading Wakeup Queue…" />
-  {:else if items.length === 0}
-    <EmptyState description="No wakeups match this status filter." />
-  {:else}
-    <div class="flex flex-col gap-2.5">
-      {#each items as item (item.id)}
-        {@const meta = parseQueueItemMeta(item)}
-        {@const isBusy = busyIds.includes(item.id)}
-        <Card as="article" className="flex flex-col gap-2">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="inline-flex flex-wrap items-center gap-1.5 min-w-0">
-              <Badge text={item.status} variant={statusVariant(item.status)} />
-              <Badge text={item.source} variant="neutral" />
-              {#if meta.eventType}
-                <Badge text={meta.eventType} variant="neutral" />
-              {/if}
-              {#if meta.untrusted}
-                <Badge text="Untrusted" variant="warn" />
-              {/if}
-              {#if meta.mergedCount > 0}
-                <Badge text={`+${meta.mergedCount} merged`} variant="info" />
-              {/if}
-              {#if meta.eventCount > 1}
-                <Badge text={`${meta.eventCount} events`} variant="info" />
-              {/if}
-              <button
-                type="button"
-                class="btn btn-xs"
-                onclick={() => onNavigate(targetChatHash(item))}
-              >
+  <select
+    aria-label="Filter queue status"
+    class={`${SELECT_CLS} py-[5px] text-xs`}
+    value={statusFilter}
+    onchange={(e) => {
+      selectFilter(parseQueueStatus(e.currentTarget.value));
+    }}
+  >
+    <option value="">All ({totalCount})</option>
+    <option value="queued">Queued ({counts.queued ?? 0})</option>
+    <option value="running">Running ({counts.running ?? 0})</option>
+    <option value="done">Done ({counts.done ?? 0})</option>
+    <option value="failed">Failed ({counts.failed ?? 0})</option>
+    <option value="cancelled">Cancelled ({counts.cancelled ?? 0})</option>
+  </select>
+
+  <select
+    aria-label="Sort queue"
+    class={`${SELECT_CLS} py-[5px] text-xs`}
+    value={sortKey}
+    onchange={(e) => {
+      sortKey = parseQueueSort(e.currentTarget.value);
+    }}
+  >
+    <option value="newest">Sort: Newest</option>
+    <option value="oldest">Sort: Oldest</option>
+  </select>
+
+  <button
+    type="button"
+    class="btn btn-sm"
+    disabled={visibleEntries.length === 0}
+    onclick={toggleAllCollapsed}
+  >
+    {anyVisibleExpanded ? "Collapse all" : "Expand all"}
+  </button>
+</div>
+
+{#if loadError}
+  <AlertBanner variant="danger" role="alert">Unable to load Wakeup Queue: {loadError}</AlertBanner>
+{:else if loading && items.length === 0}
+  <EmptyState description="Loading Wakeup Queue…" />
+{:else if visibleEntries.length === 0}
+  <EmptyState
+    description={searchQuery.trim()
+      ? `No wakeups match "${searchQuery.trim()}".`
+      : "No wakeups match this status filter."}
+  />
+{:else}
+  <div class="flex flex-col gap-2.5">
+    {#each visibleEntries as entry (entry.item.id)}
+      {@const item = entry.item}
+      {@const meta = entry.meta}
+      {@const expanded = isExpanded(item.id, entry.defaultExpanded)}
+      {@const isBusy = busyIds.includes(item.id)}
+      <Card as="article" className="flex flex-col gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <div class="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
+            <Badge text={item.status} variant={statusVariant(item.status)} />
+            <Badge text={item.source} variant="neutral" />
+            {#if meta.eventType}
+              <Badge text={meta.eventType} variant="neutral" />
+            {/if}
+            {#if meta.untrusted}
+              <Badge text="Untrusted" variant="warn" />
+            {/if}
+            {#if meta.mergedCount > 0}
+              <Badge text={`+${meta.mergedCount} merged`} variant="info" />
+            {/if}
+            {#if meta.eventCount > 1}
+              <Badge text={`${meta.eventCount} events`} variant="info" />
+            {/if}
+            <button
+              type="button"
+              class="flex items-center gap-1.5 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold text-xs"
+              aria-expanded={expanded}
+              onclick={() => toggleCard(item.id, entry.defaultExpanded)}
+            >
+              <span class="text-[11px] text-text-soft shrink-0">{expanded ? "▾" : "▸"}</span>
+              <span class="truncate">
                 #{item.channel_id || "general"}{item.topic_id ? ` · ${item.topic_id}` : ""}
-              </button>
-            </div>
-            <span class="font-mono text-[11px] text-text-soft">
-              #{item.id}{item.created_at ? ` · ${relTime(item.created_at)}` : ""}
-            </span>
+              </span>
+            </button>
           </div>
+          <span class="font-mono text-[11px] text-text-soft shrink-0">
+            #{item.id}{item.created_at ? ` · ${relTime(item.created_at)}` : ""}
+          </span>
+        </div>
 
+        {#if expanded}
           {#if meta.preview}
             <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-3">
               {meta.preview}
@@ -317,8 +443,15 @@
             </div>
           {/if}
 
-          {#if item.status === "queued"}
-            <div class="flex flex-wrap gap-2 mt-0.5">
+          <div class="flex flex-wrap items-center gap-2 mt-0.5">
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() => onNavigate(targetChatHash(item))}
+            >
+              Open Chat
+            </button>
+            {#if item.status === "queued"}
               <button
                 type="button"
                 class="btn btn-sm btn-danger"
@@ -327,10 +460,12 @@
               >
                 {isBusy ? "Cancelling…" : "Cancel"}
               </button>
-            </div>
-          {/if}
-        </Card>
-      {/each}
-    </div>
-  {/if}
-</Section>
+            {/if}
+          </div>
+        {:else if meta.preview}
+          <div class="text-xs text-text-soft truncate">{meta.preview}</div>
+        {/if}
+      </Card>
+    {/each}
+  </div>
+{/if}

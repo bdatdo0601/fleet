@@ -7,12 +7,15 @@
   import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
   import type { DigestItem } from "../../lib/types";
   import Badge from "../Badge.svelte";
+  import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
 
   interface Props {
     item: DigestItem;
     isRead: boolean;
     busy: boolean;
     defaultExpanded?: boolean;
+    expanded?: boolean;
+    onToggleExpanded?: () => void;
     onEscalate: (item: DigestItem, channel: string, note: string) => Promise<void>;
     onMuteSimilar: (item: DigestItem) => Promise<void>;
     onMarkUnread: (item: DigestItem) => Promise<void>;
@@ -30,6 +33,8 @@
     isRead,
     busy,
     defaultExpanded,
+    expanded: controlledExpanded = undefined,
+    onToggleExpanded = undefined,
     onEscalate,
     onMuteSimilar,
     onMarkUnread,
@@ -42,13 +47,18 @@
     () => defaultExpanded ?? (!isRead && (!item.status || item.status === "unread"))
   );
 
-  let expanded = $state(initialExpanded);
+  let localExpanded = $state(initialExpanded);
   let escalateOpen = $state(false);
   let escalateChannel = $state("");
   let escalateNote = $state("");
   let noteInputEl = $state<HTMLTextAreaElement | null>(null);
 
+  const expanded = $derived(
+    controlledExpanded === undefined ? localExpanded : controlledExpanded
+  );
+
   const isUnreadStatus = $derived(!isRead && (!item.status || item.status === "unread"));
+  const isHandled = $derived((item.status || "").toLowerCase() === "handled");
   const isNoiseStatus = $derived((item.status || "").toLowerCase() === "noise");
 
   const canMarkUnread = $derived(
@@ -86,11 +96,23 @@
     return `${base} bg-surface-alt opacity-75 hover:opacity-100`;
   });
 
+  function toggleCardExpanded() {
+    if (onToggleExpanded) {
+      onToggleExpanded();
+
+      return;
+    }
+
+    localExpanded = !localExpanded;
+  }
+
   function toggleEscalate() {
     escalateOpen = !escalateOpen;
 
     if (escalateOpen) {
-      expanded = true;
+      if (!expanded) {
+        toggleCardExpanded();
+      }
 
       if (!escalateChannel) {
         escalateChannel = defaultChannel;
@@ -107,6 +129,122 @@
     escalateOpen = false;
     escalateNote = "";
   }
+
+  const openActionConfig = $derived.by(() => {
+    const actionHandler = onDigestAction;
+    const emptyItems: ActionSplitItem[] = [];
+
+    if (!actionHandler) {
+      const variant: "default" | "primary" = isUnreadStatus ? "primary" : "default";
+
+      return {
+        label: "Escalate",
+        variant,
+        items: emptyItems,
+        onPrimary: () => {
+          toggleEscalate();
+        },
+      };
+    }
+
+    const variant: "default" | "primary" = "primary";
+
+    const items: ActionSplitItem[] = [
+      {
+        id: "investigate",
+        label: "Investigate",
+        description: "Queue an assistant investigation run",
+        onSelect: () => actionHandler(item, "investigate"),
+      },
+      {
+        id: "escalate",
+        label: "Escalate with note…",
+        description: "Send to a specific channel with prompt instructions",
+        onSelect: () => {
+          toggleEscalate();
+        },
+      },
+    ];
+
+    return {
+      label: "Open thread",
+      variant,
+      items,
+      onPrimary: () => actionHandler(item, "open_thread"),
+    };
+  });
+
+  const resolveActionConfig = $derived.by(() => {
+    const actionHandler = onDigestAction;
+
+    if (canMarkUnread && (isHandled || isRead)) {
+      const items: ActionSplitItem[] = [];
+
+      if (actionHandler && !isHandled) {
+        items.push(
+          {
+            id: "done",
+            label: "Done",
+            onSelect: () => actionHandler(item, "done"),
+          },
+          {
+            id: "snooze",
+            label: "Snooze 4h",
+            onSelect: () => actionHandler(item, "snooze", { snoozeHours: 4 }),
+          }
+        );
+      }
+
+      items.push({
+        id: "mute-similar",
+        label: "Mute similar",
+        onSelect: () => onMuteSimilar(item),
+      });
+
+      return {
+        label: "Mark unread",
+        items,
+        onPrimary: () => onMarkUnread(item),
+      };
+    }
+
+    if (actionHandler && !isHandled) {
+      const items: ActionSplitItem[] = [
+        {
+          id: "snooze",
+          label: "Snooze 4h",
+          onSelect: () => actionHandler(item, "snooze", { snoozeHours: 4 }),
+        },
+        {
+          id: "mute-similar",
+          label: "Mute similar",
+          onSelect: () => onMuteSimilar(item),
+        },
+      ];
+
+      if (canMarkUnread) {
+        items.push({
+          id: "mark-unread",
+          label: "Mark unread",
+          onSelect: () => onMarkUnread(item),
+        });
+      }
+
+      return {
+        label: "Done",
+        items,
+        onPrimary: () => actionHandler(item, "done"),
+      };
+    }
+
+    const emptyItems: ActionSplitItem[] = [];
+
+    return {
+      label: "Mute similar",
+      items: emptyItems,
+      onPrimary: () => onMuteSimilar(item),
+    };
+  });
 
   function trackVisibility(
     node: HTMLElement,
@@ -131,7 +269,7 @@
   class={cardCls}
   use:trackVisibility={{ id: item.id, track: isUnreadStatus, observer: readObserver }}
 >
-  <div class="flex flex-wrap items-center justify-between gap-2">
+  <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
     <div class="flex flex-wrap items-center gap-2 min-w-0 flex-1">
       <Badge
         text={item.category || item.source || "digest"}
@@ -158,9 +296,7 @@
         type="button"
         class="flex items-center gap-1.5 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold"
         aria-expanded={expanded}
-        onclick={() => {
-          expanded = !expanded;
-        }}
+        onclick={toggleCardExpanded}
       >
         <span class="text-[11px] text-text-soft shrink-0">{expanded ? "▾" : "▸"}</span>
         <span class={expanded ? "break-words" : "truncate"}>{item.title || item.id}</span>
@@ -196,69 +332,20 @@
       </div>
     {/if}
 
-    <div class="flex flex-wrap gap-2 mt-0.5">
-      {#if onDigestAction}
-        <button
-          type="button"
-          class="btn btn-sm btn-primary"
-          disabled={busy}
-          onclick={() => void onDigestAction(item, "open_thread")}
-        >
-          Open thread
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={busy}
-          onclick={() => void onDigestAction(item, "investigate")}
-        >
-          Investigate
-        </button>
-        {#if (item.status || "").toLowerCase() !== "handled"}
-          <button
-            type="button"
-            class="btn btn-sm"
-            disabled={busy}
-            onclick={() => void onDigestAction(item, "snooze", { snoozeHours: 4 })}
-          >
-            Snooze 4h
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            disabled={busy}
-            onclick={() => void onDigestAction(item, "done")}
-          >
-            Done
-          </button>
-        {/if}
-      {/if}
-      <button
-        type="button"
-        class={!onDigestAction && isUnreadStatus ? "btn btn-sm btn-primary" : "btn btn-sm"}
+    <div class="flex flex-wrap items-center gap-2 mt-0.5">
+      <ActionSplitButton
+        label={openActionConfig.label}
+        variant={openActionConfig.variant}
         disabled={busy}
-        onclick={toggleEscalate}
-      >
-        Escalate
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
+        items={openActionConfig.items}
+        onPrimary={openActionConfig.onPrimary}
+      />
+      <ActionSplitButton
+        label={resolveActionConfig.label}
         disabled={busy}
-        onclick={() => void onMuteSimilar(item)}
-      >
-        Mute similar
-      </button>
-      {#if canMarkUnread}
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={busy}
-          onclick={() => void onMarkUnread(item)}
-        >
-          Mark unread
-        </button>
-      {/if}
+        items={resolveActionConfig.items}
+        onPrimary={resolveActionConfig.onPrimary}
+      />
     </div>
 
     <div
@@ -309,5 +396,7 @@
         </button>
       </div>
     </div>
+  {:else if item.summary}
+    <div class="text-xs text-text-soft truncate">{item.summary}</div>
   {/if}
 </article>

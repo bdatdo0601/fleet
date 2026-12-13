@@ -25,6 +25,7 @@
   import { appStore } from '../../lib/stores/app.svelte';
   import type { ApprovalRecord } from "../../lib/types";
   import Badge from "../Badge.svelte";
+  import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
   import ChatMarkdown from "./ChatMarkdown.svelte";
 
   interface ElicitationOption {
@@ -228,6 +229,50 @@
   const untrustedTrustActions = $derived(buildUntrustedEventTrustActions(approval));
   const untrustedElicitationScope = $derived(untrustedTrustActions[0]?.trustEventScope);
 
+  const untrustedApproveMenuItems = $derived<ActionSplitItem[]>(
+    untrustedTrustActions.map((act, idx) => ({
+      id: `${idx}:${act.scope}:${act.trustEventScope ?? ""}`,
+      label: act.label,
+      title: act.title,
+      onSelect: () =>
+        decide(act.decision, act.scope, Boolean(act.trustEvent), act.trustEventScope),
+    }))
+  );
+
+  const scopeApproveMenuItems = $derived.by(() => {
+    const items: ActionSplitItem[] = [
+      {
+        id: "ttl_30m",
+        label: approval.domain ? `Allow ${approval.domain} (30m)` : "Allow for 30 minutes",
+        onSelect: () => decide("approve", "ttl_30m"),
+      },
+    ];
+
+    if (approval.topic_id) {
+      items.push({
+        id: "topic",
+        label: approval.domain ? `Allow ${approval.domain} (topic)` : "Allow for topic",
+        onSelect: () => decide("approve", "topic"),
+      });
+    }
+
+    items.push({
+      id: "session",
+      label: approval.domain ? `Allow ${approval.domain} (session)` : "Allow for session",
+      onSelect: () => decide("approve", "session"),
+    });
+
+    return items;
+  });
+
+  const escalationApproveMenuItems = $derived<ActionSplitItem[]>([
+    {
+      id: "once",
+      label: "Once",
+      onSelect: () => decide("approve", "once"),
+    },
+  ]);
+
   async function finishDecided(msg: string, toastKind: "ok" | "info") {
     appStore.toast(msg, toastKind);
     onDismiss?.(approval.id);
@@ -369,22 +414,13 @@
       <div
         class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
       >
-        <button
-          type="button"
-          class="btn btn-sm btn-primary"
+        <ActionSplitButton
+          label={`Use ${shortFrontier} (this topic)`}
+          variant="primary"
           disabled={deciding}
-          onclick={() => void decide("approve", "topic")}
-        >
-          Use {shortFrontier} (this topic)
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={deciding}
-          onclick={() => void decide("approve", "once")}
-        >
-          Once
-        </button>
+          items={escalationApproveMenuItems}
+          onPrimary={() => decide("approve", "topic")}
+        />
         <button
           type="button"
           class="btn btn-sm"
@@ -454,25 +490,13 @@
       <div
         class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
       >
-        <button
-          type="button"
-          class="btn btn-sm btn-primary"
+        <ActionSplitButton
+          label="Approve once"
+          variant="primary"
           disabled={deciding}
-          onclick={() => void decide("approve", "once")}
-        >
-          Approve once
-        </button>
-        {#each untrustedTrustActions as act (`${act.decision}:${act.scope}:${act.trustEventScope ?? ""}:${act.label}`)}
-          <button
-            type="button"
-            class={act.className}
-            title={act.title}
-            disabled={deciding}
-            onclick={() => void decide(act.decision, act.scope, Boolean(act.trustEvent), act.trustEventScope)}
-          >
-            {act.label}
-          </button>
-        {/each}
+          items={untrustedApproveMenuItems}
+          onPrimary={() => decide("approve", "once")}
+        />
         <button
           type="button"
           class="btn btn-sm btn-danger"
@@ -486,40 +510,13 @@
       <div
         class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
       >
-        <button
-          type="button"
-          class="btn btn-sm btn-primary"
+        <ActionSplitButton
+          label="Approve"
+          variant="primary"
           disabled={deciding}
-          onclick={() => void decide("approve", "once")}
-        >
-          Approve
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={deciding}
-          onclick={() => void decide("approve", "ttl_30m")}
-        >
-          {approval.domain ? `Allow ${approval.domain} (30m)` : "Allow for 30 minutes"}
-        </button>
-        {#if approval.topic_id}
-          <button
-            type="button"
-            class="btn btn-sm"
-            disabled={deciding}
-            onclick={() => void decide("approve", "topic")}
-          >
-            {approval.domain ? `Allow ${approval.domain} (topic)` : "Allow for topic"}
-          </button>
-        {/if}
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={deciding}
-          onclick={() => void decide("approve", "session")}
-        >
-          {approval.domain ? `Allow ${approval.domain} (session)` : "Allow for session"}
-        </button>
+          items={scopeApproveMenuItems}
+          onPrimary={() => decide("approve", "once")}
+        />
         <button
           type="button"
           class="btn btn-sm btn-danger"
