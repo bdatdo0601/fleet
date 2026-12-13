@@ -307,3 +307,37 @@ func TestUpdatePluginSkipsMajorBump(t *testing.T) {
 		t.Fatalf("expected 304 no-op after skipped major bump, got %+v dlHits=%d err=%v", results, dlHits.Load(), err)
 	}
 }
+
+func TestPickReleaseAssetsForTarget(t *testing.T) {
+	t.Parallel()
+
+	multiArch := []ghReleaseAsset{
+		{Name: "big-boi-plugin-v2.0.0-darwin-arm64.tar.gz", URL: "https://example.com/darwin-arm64.tar.gz"},
+		{Name: "big-boi-plugin-v2.0.0-darwin-amd64.tar.gz", URL: "https://example.com/darwin-amd64.tar.gz"},
+		{Name: "big-boi-plugin-v2.0.0-linux-amd64.tar.gz", URL: "https://example.com/linux-amd64.tar.gz"},
+		{Name: "SHA256SUMS", URL: "https://example.com/SHA256SUMS"},
+	}
+
+	tarAsset, sumAsset, err := pickReleaseAssetsForTarget(multiArch, "darwin", "arm64")
+	if err != nil || tarAsset.Name != "big-boi-plugin-v2.0.0-darwin-arm64.tar.gz" || sumAsset.Name != "SHA256SUMS" {
+		t.Fatalf("darwin/arm64 pick = (%+v, %+v, %v)", tarAsset, sumAsset, err)
+	}
+
+	tarAsset, _, err = pickReleaseAssetsForTarget(multiArch, "linux", "amd64")
+	if err != nil || tarAsset.Name != "big-boi-plugin-v2.0.0-linux-amd64.tar.gz" {
+		t.Fatalf("linux/amd64 pick = (%+v, %v)", tarAsset, err)
+	}
+
+	if _, _, err := pickReleaseAssetsForTarget(multiArch, "linux", "arm64"); err == nil || !strings.Contains(err.Error(), "no plugin bundle for linux/arm64") {
+		t.Fatalf("expected clear error for missing target linux/arm64, got %v", err)
+	}
+
+	legacy := []ghReleaseAsset{
+		{Name: "big-boi-plugin.tar.gz", URL: "https://example.com/legacy.tar.gz"},
+		{Name: "SHA256SUMS", URL: "https://example.com/SHA256SUMS"},
+	}
+	tarAsset, _, err = pickReleaseAssetsForTarget(legacy, "linux", "arm64")
+	if err != nil || tarAsset.Name != "big-boi-plugin.tar.gz" {
+		t.Fatalf("legacy fallback pick = (%+v, %v)", tarAsset, err)
+	}
+}

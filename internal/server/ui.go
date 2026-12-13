@@ -22,15 +22,24 @@ var webFS embed.FS
 
 const webCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
-func sameRegistrableParent(origin, tlsDomain string) bool {
+func registrableParent(tlsDomain string) string {
 	parent := strings.ToLower(strings.TrimSpace(tlsDomain))
+	if parent == "" || strings.Count(parent, ".") < 2 {
+		return ""
+	}
+	if _, after, ok := strings.Cut(parent, "."); ok && after != "" {
+		return after
+	}
+	return ""
+}
+
+func sameRegistrableParent(origin, tlsDomain string) bool {
+	parent := registrableParent(tlsDomain)
+	if parent == "" {
+		parent = strings.ToLower(strings.TrimSpace(tlsDomain))
+	}
 	if parent == "" {
 		return false
-	}
-	if strings.Count(parent, ".") >= 2 {
-		if _, after, ok := strings.Cut(parent, "."); ok && after != "" {
-			parent = after
-		}
 	}
 	host := strings.ToLower(strings.TrimSpace(origin))
 	host = strings.TrimPrefix(host, "https://")
@@ -72,12 +81,17 @@ func pluginFrameAncestors(fleet *core.Fleet) []string {
 		seen[origin] = struct{}{}
 		ancestors = append(ancestors, origin)
 	}
+	parent := registrableParent(domain)
 	for _, p := range installed {
 		if p.Manifest.Edge == nil {
 			continue
 		}
 		if sub := strings.ToLower(strings.TrimSpace(p.Manifest.Edge.Subdomain)); sub != "" {
 			addAncestor("https://" + sub + "." + domain)
+		}
+		if p.Manifest.Edge.AllowParentDomainFraming && parent != "" {
+			addAncestor("https://" + parent)
+			addAncestor("https://*." + parent)
 		}
 		for _, fa := range p.Manifest.Edge.FrameAncestors {
 			if norm := strings.ToLower(strings.TrimSpace(fa)); norm != "" && sameRegistrableParent(norm, domain) {

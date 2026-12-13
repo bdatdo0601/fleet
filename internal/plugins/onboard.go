@@ -551,16 +551,41 @@ func PluginDataDir(pluginName string) string {
 	return filepath.Join(homeDir, ".local", "share", pluginName)
 }
 
-func expandServiceTemplate(raw, pluginDir, homeDir, pluginName string) string {
+var fleetDomainTemplateTokens = []string{
+	"${FLEET_DOMAIN}",
+	"${FLEET_UI_URL}",
+	"${PLUGIN_URL}",
+}
+
+func expandServiceTemplate(raw, pluginDir, homeDir, pluginName, fleetDomain, subdomain string) (string, bool) {
+	if fleetDomain == "" {
+		for _, tok := range fleetDomainTemplateTokens {
+			if strings.Contains(raw, tok) {
+				return "", false
+			}
+		}
+	}
 	dataDir := filepath.Join(homeDir, ".local", "share", pluginName)
 	cfgDir := filepath.Join(homeDir, ".config", pluginName)
+	fleetUIURL := ""
+	if fleetDomain != "" {
+		fleetUIURL = "https://" + fleetDomain
+	}
+	pluginURL := ""
+	if fleetDomain != "" && subdomain != "" {
+		pluginURL = "https://" + subdomain + "." + fleetDomain
+	}
 	r := strings.NewReplacer(
 		"${PLUGIN_DIR}", pluginDir,
 		"${HOME}", homeDir,
 		"${DATA_DIR}", dataDir,
 		"${CONFIG_DIR}", cfgDir,
+		"${PLUGIN_SUBDOMAIN}", subdomain,
+		"${FLEET_DOMAIN}", fleetDomain,
+		"${FLEET_UI_URL}", fleetUIURL,
+		"${PLUGIN_URL}", pluginURL,
 	)
-	return r.Replace(raw)
+	return r.Replace(raw), true
 }
 
 func formatMissingRequiredSecretErr(vault, item, pluginName, profile string, f SecretFieldSpec, cause error) error {
@@ -668,9 +693,19 @@ func ResolveServiceEnv(ctx context.Context, stateDir string, inst InstalledPlugi
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("prepare plugin data dir %s: %w", dataDir, err)
 	}
+	fleetDomain := strings.TrimSpace(envMap["FLEET_DOMAIN"])
+	if fleetDomain != "" {
+		envMap["FLEET_DOMAIN"] = fleetDomain
+	}
+	subdomain := ""
+	if inst.Manifest.Edge != nil {
+		subdomain = strings.ToLower(strings.TrimSpace(inst.Manifest.Edge.Subdomain))
+	}
 	if inst.Manifest.Service != nil {
 		for k, v := range inst.Manifest.Service.Env {
-			envMap[k] = expandServiceTemplate(v, inst.Dir, homeDir, inst.Manifest.Name)
+			if expanded, ok := expandServiceTemplate(v, inst.Dir, homeDir, inst.Manifest.Name, fleetDomain, subdomain); ok {
+				envMap[k] = expanded
+			}
 		}
 		if uploadPath := strings.TrimSpace(envMap["UPLOAD_PATH"]); uploadPath != "" {
 			if err := os.MkdirAll(uploadPath, 0o700); err != nil {

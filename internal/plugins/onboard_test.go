@@ -509,3 +509,73 @@ func TestResolveServiceEnvMissingItemOptionalVsRequired(t *testing.T) {
 		t.Fatalf("expected helpful setup error for missing required item, got %v", err)
 	}
 }
+
+func TestResolveServiceEnvFleetDomainExpansion(t *testing.T) {
+	stateDir := t.TempDir()
+	inst := InstalledPlugin{
+		Dir: filepath.Join(stateDir, "plugins", "demo"),
+		Manifest: Manifest{
+			Name:    "demo",
+			Version: "1.0.0",
+			Service: &ServiceConfig{
+				Upstream: "http://127.0.0.1:7810",
+				Env: map[string]string{
+					"POCKET_ID_ISSUER":       "https://auth.${FLEET_DOMAIN}",
+					"POCKET_ID_REDIRECT_URI": "${PLUGIN_URL}/auth/callback",
+					"FLEET_UI_URL":           "${FLEET_UI_URL}",
+					"PLUGIN_SUB":             "${PLUGIN_SUBDOMAIN}",
+					"PLUGIN_DATA":            "${DATA_DIR}",
+				},
+			},
+			Edge: &EdgeConfig{Subdomain: "bigboi"},
+		},
+	}
+
+	t.Setenv("FLEET_DOMAIN", "fleet.alice.dev")
+	envList, err := ResolveServiceEnv(context.Background(), stateDir, inst, nil)
+	if err != nil {
+		t.Fatalf("ResolveServiceEnv failed: %v", err)
+	}
+	envMap := make(map[string]string, len(envList))
+	for _, kv := range envList {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["FLEET_DOMAIN"] != "fleet.alice.dev" {
+		t.Fatalf("FLEET_DOMAIN = %q, want fleet.alice.dev", envMap["FLEET_DOMAIN"])
+	}
+	if envMap["POCKET_ID_ISSUER"] != "https://auth.fleet.alice.dev" {
+		t.Fatalf("POCKET_ID_ISSUER = %q", envMap["POCKET_ID_ISSUER"])
+	}
+	if envMap["POCKET_ID_REDIRECT_URI"] != "https://bigboi.fleet.alice.dev/auth/callback" {
+		t.Fatalf("POCKET_ID_REDIRECT_URI = %q", envMap["POCKET_ID_REDIRECT_URI"])
+	}
+	if envMap["FLEET_UI_URL"] != "https://fleet.alice.dev" {
+		t.Fatalf("FLEET_UI_URL = %q", envMap["FLEET_UI_URL"])
+	}
+	if envMap["PLUGIN_SUB"] != "bigboi" {
+		t.Fatalf("PLUGIN_SUB = %q", envMap["PLUGIN_SUB"])
+	}
+
+	// When FLEET_DOMAIN is empty, keys referencing ${FLEET_DOMAIN}/${PLUGIN_URL}/${FLEET_UI_URL} must not expand to broken literals.
+	t.Setenv("FLEET_DOMAIN", "")
+	envListEmpty, err := ResolveServiceEnv(context.Background(), stateDir, inst, nil)
+	if err != nil {
+		t.Fatalf("ResolveServiceEnv empty domain failed: %v", err)
+	}
+	emptyMap := make(map[string]string, len(envListEmpty))
+	for _, kv := range envListEmpty {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			emptyMap[k] = v
+		}
+	}
+	for _, k := range []string{"POCKET_ID_ISSUER", "POCKET_ID_REDIRECT_URI", "FLEET_UI_URL"} {
+		if v, ok := emptyMap[k]; ok {
+			t.Fatalf("expected %s to be omitted when FLEET_DOMAIN is empty, got %q", k, v)
+		}
+	}
+	if emptyMap["PLUGIN_SUB"] != "bigboi" {
+		t.Fatalf("PLUGIN_SUB = %q, want bigboi", emptyMap["PLUGIN_SUB"])
+	}
+}
