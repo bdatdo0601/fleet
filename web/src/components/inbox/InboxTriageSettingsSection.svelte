@@ -292,19 +292,55 @@
       </div>
 
       <div class="grid grid-cols-[repeat(auto-fit,minmax(min(210px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0">
-        <Field label="Sweep Interval (minutes)">
+        <Field label="Trigger Mode">
           {#snippet children(id)}
-            <input {id} type="number" min="1" max="1440" bind:value={form.evTriageIntervalMinutes} />
+            <select {id} bind:value={form.evTriageMode}>
+              <option value="debounce">Priority Debounce (realtime)</option>
+              <option value="interval">Fixed Interval</option>
+            </select>
           {/snippet}
         </Field>
+        {#if form.evTriageMode === "interval"}
+          <Field label="Sweep Interval (minutes)">
+            {#snippet children(id)}
+              <input {id} type="number" min="1" max="1440" bind:value={form.evTriageIntervalMinutes} />
+            {/snippet}
+          </Field>
+          <Field label="Early-Trigger Salience Threshold">
+            {#snippet children(id)}
+              <input {id} type="number" min="0.1" max="100" step="0.5" bind:value={form.evTriageMinSalience} />
+            {/snippet}
+          </Field>
+        {:else}
+          <Field label="Fast Debounce (seconds)" hint="PRs, emails, Slack DMs/@mentions">
+            {#snippet children(id)}
+              <input {id} type="number" min="1" max="600" bind:value={form.evTriageFastDebounceSec} />
+            {/snippet}
+          </Field>
+          <Field label="Fast Max Wait (seconds)">
+            {#snippet children(id)}
+              <input {id} type="number" min="1" max="1800" bind:value={form.evTriageFastMaxWaitSec} />
+            {/snippet}
+          </Field>
+          <Field label="Bursty Debounce (seconds)" hint="Signal, iMessage, Slack channels">
+            {#snippet children(id)}
+              <input {id} type="number" min="1" max="600" bind:value={form.evTriageBurstyDebounceSec} />
+            {/snippet}
+          </Field>
+          <Field label="Bursty Max Wait (seconds)">
+            {#snippet children(id)}
+              <input {id} type="number" min="1" max="3600" bind:value={form.evTriageBurstyMaxWaitSec} />
+            {/snippet}
+          </Field>
+          <Field label="Briefing Merge Window (minutes)" hint="0 disables in-place briefing merge">
+            {#snippet children(id)}
+              <input {id} type="number" min="0" max="120" bind:value={form.evTriageBriefingMergeMins} />
+            {/snippet}
+          </Field>
+        {/if}
         <Field label="Max Escalations / Hour">
           {#snippet children(id)}
             <input {id} type="number" min="1" max="200" bind:value={form.evTriageMaxEscalationsPerHour} />
-          {/snippet}
-        </Field>
-        <Field label="Early-Trigger Salience Threshold">
-          {#snippet children(id)}
-            <input {id} type="number" min="0.1" max="100" step="0.5" bind:value={form.evTriageMinSalience} />
           {/snippet}
         </Field>
         <Field label="Triage Model Override" hint="Blank uses configured fast model">

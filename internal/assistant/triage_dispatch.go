@@ -20,6 +20,7 @@ type triageExecutionBatches struct {
 	now                      time.Time
 	nowISO                   string
 	mode                     string
+	force                    bool
 	tCfg                     EventTriageConfig
 	candMap                  map[string]Topic
 	directBatches            map[string][]resolvedTriageCard
@@ -39,6 +40,7 @@ func (e *Engine) executeTriageDecisions(
 	decisions map[string]triageDecisionItem,
 	candMap map[string]Topic,
 	mode string,
+	force bool,
 	now time.Time,
 	st *TriageStatus,
 ) {
@@ -46,6 +48,7 @@ func (e *Engine) executeTriageDecisions(
 		now:                      now,
 		nowISO:                   formatTimerUTC(now.UTC()),
 		mode:                     mode,
+		force:                    force,
 		tCfg:                     tCfg,
 		candMap:                  candMap,
 		directBatches:            make(map[string][]resolvedTriageCard),
@@ -187,7 +190,7 @@ func triageTrustKey(it DigestItem) string {
 func (e *Engine) flushTriageDirectBatches(ctx context.Context, b *triageExecutionBatches, st *TriageStatus) {
 	for _, pk := range b.directBatchOrder {
 		group := b.directBatches[pk]
-		postedCount, mirroredDiscord, loud := e.emitDirectTriageBriefing(ctx, group, b.mode, b.now, b.nowISO)
+		postedCount, mirroredDiscord, loud := e.emitDirectTriageBriefing(ctx, group, b.mode, b.force, b.now, b.nowISO)
 		if postedCount <= 0 {
 			continue
 		}
@@ -298,20 +301,13 @@ func triageGroupHasUrgentCard(group []resolvedTriageCard) bool {
 	return false
 }
 
-func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedTriageCard, mode string, now time.Time, nowISO string) (int, bool, bool) {
-	if len(group) == 0 {
-		return 0, false, false
-	}
-	chID := normalizeDigestChannel(group[0].Channel)
-	trusted := group[0].Item.IsTrusted()
-	hasUrgent := triageGroupHasUrgentCard(group)
+const maxMergedBriefingItems = 12
 
-	lines := make([]string, 0, len(group))
-	widgetItems := make([]map[string]any, 0, len(group))
+func buildTriageBriefingItemsAndContent(group []resolvedTriageCard, chID, mode string, trusted bool) (header, body string, widgetItems []map[string]any) {
+	widgetItems = make([]map[string]any, 0, len(group))
 	for _, g := range group {
 		title := cmp.Or(strings.TrimSpace(g.Decision.Title), g.Item.Title)
 		summary := cmp.Or(strings.TrimSpace(g.Decision.Summary), g.Item.Summary)
-		lines = append(lines, fmt.Sprintf("- **[%s]** %s — %s", g.Item.Category, title, truncateText(summary, 180)))
 		widgetItems = append(widgetItems, map[string]any{
 			"digest_id":  g.Item.ID,
 			"category":   g.Item.Category,
@@ -324,34 +320,193 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 			"topic_id":   "",
 		})
 	}
-	body := strings.Join(lines, "\n")
+	header, body = formatTriageBriefingText(widgetItems, mode, trusted)
+	return header, body, widgetItems
+}
+
+func formatTriageBriefingText(items []map[string]any, mode string, trusted bool) (header, body string) {
+	lines := make([]string, 0, len(items))
+	for _, entry := range items {
+		cat := cmp.Or(strings.TrimSpace(strVal(entry["category"])), "other")
+		title := cmp.Or(strings.TrimSpace(strVal(entry["title"])), "Event Update")
+		summary := strings.TrimSpace(strVal(entry["summary"]))
+		lines = append(lines, fmt.Sprintf("- **[%s]** %s — %s", cat, title, truncateText(summary, 180)))
+	}
+	body = strings.Join(lines, "\n")
 	if !trusted {
 		body = wrapUntrustedEventData(body)
 	}
-	header := fmt.Sprintf("Triage Briefing (%d item%s)", len(group), pluralS(len(group)))
+	header = fmt.Sprintf("Triage Briefing (%d item%s)", len(items), pluralS(len(items)))
 	if mode == "briefing" {
-		header = fmt.Sprintf("Scheduled Triage Briefing (%d item%s)", len(group), pluralS(len(group)))
+		header = fmt.Sprintf("Scheduled Triage Briefing (%d item%s)", len(items), pluralS(len(items)))
 	}
-	widget := WidgetPayload{
-		Kind:  "triage_briefing",
-		Title: header,
-		Data: map[string]any{
-			"trusted":    trusted,
-			"mode":       mode,
-			"channel_id": chID,
-			"items":      widgetItems,
-		},
+	return header, body
+}
+
+func extractTriageBriefingItems(dataMap map[string]any) []map[string]any {
+	switch raw := dataMap["items"].(type) {
+	case []map[string]any:
+		return slices.Clone(raw)
+	case []any:
+		out := make([]map[string]any, 0, len(raw))
+		for _, el := range raw {
+			if m, ok := el.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	default:
+		return nil
 	}
-	posted, _, err := e.PostDirectChannelNotice(ctx, DirectChannelNoticeInput{
-		ChannelID:  chID,
-		Title:      header,
-		Body:       body,
-		Source:     "triage",
-		Widgets:    []WidgetPayload{widget},
-		SkipOutbox: true,
-	})
-	if err != nil {
+}
+
+func (e *Engine) findRecentMergeableBriefingID(chID string, now time.Time) (int64, bool) {
+	mergeMins := effectiveBriefingMergeMinutes(e.Config().Events.Triage)
+	if mergeMins <= 0 {
+		return 0, false
+	}
+	ch, err := e.store.GetChannel(chID)
+	if err != nil || ch == nil {
+		return 0, false
+	}
+	latest, err := e.store.GetLatestChannelMessage(ch.ID, ch.ContextEpoch)
+	if err != nil || latest == nil || latest.TopicID != "" || latest.Role != "assistant" || latest.Source != "triage" {
+		return 0, false
+	}
+	createdAt := parseStoreTimestampUTC(latest.CreatedAt, time.Time{})
+	if createdAt.IsZero() {
+		return 0, false
+	}
+	age := now.UTC().Sub(createdAt)
+	if age < -5*time.Second || age > time.Duration(mergeMins)*time.Minute {
+		return 0, false
+	}
+	return latest.ID, true
+}
+
+func mergeBriefingWidgetItems(existing, newItems []map[string]any) ([]map[string]any, bool) {
+	seen := make(map[string]bool, len(existing))
+	for _, it := range existing {
+		if did := strings.ToLower(strings.TrimSpace(strVal(it["digest_id"]))); did != "" {
+			seen[did] = true
+		}
+	}
+	merged := slices.Clone(existing)
+	for _, ni := range newItems {
+		did := strings.ToLower(strings.TrimSpace(strVal(ni["digest_id"])))
+		if did != "" && seen[did] {
+			continue
+		}
+		if did != "" {
+			seen[did] = true
+		}
+		merged = append(merged, ni)
+	}
+	if len(merged) == 0 || len(merged) > maxMergedBriefingItems {
+		return nil, false
+	}
+	return merged, true
+}
+
+func (e *Engine) tryMergeIntoRecentTriageBriefing(
+	chID string,
+	newItems []map[string]any,
+	mode string,
+	trusted bool,
+	now time.Time,
+) (Message, bool) {
+	if e == nil || e.store == nil || len(newItems) == 0 {
+		return Message{}, false
+	}
+	msgID, ok := e.findRecentMergeableBriefingID(chID, now)
+	if !ok {
+		return Message{}, false
+	}
+
+	e.widgetActionMu.Lock()
+	defer e.widgetActionMu.Unlock()
+
+	msg, err := e.store.GetMessageByID(msgID)
+	if err != nil || msg == nil || msg.TopicID != "" || msg.Source != "triage" {
+		return Message{}, false
+	}
+	for wi := range msg.Widgets {
+		if msg.Widgets[wi].Kind != "triage_briefing" {
+			continue
+		}
+		dataMap, ok := msg.Widgets[wi].Data.(map[string]any)
+		if !ok || strVal(dataMap["mode"]) != mode || boolVal(dataMap["trusted"]) != trusted {
+			continue
+		}
+		merged, fit := mergeBriefingWidgetItems(extractTriageBriefingItems(dataMap), newItems)
+		if !fit {
+			return Message{}, false
+		}
+		header, body := formatTriageBriefingText(merged, mode, trusted)
+		content := header
+		if body != "" {
+			content = fmt.Sprintf("**%s**\n%s", header, body)
+		}
+		msg.Widgets[wi].Title = header
+		dataMap["items"] = merged
+		if e.store.UpdateMessageContent(msg.ID, content) != nil || e.store.UpdateMessageWidgets(msg.ID, msg.Widgets) != nil {
+			return Message{}, false
+		}
+		msg.Content = content
+		e.publishEvent(StreamEvent{
+			Type:      "message.updated",
+			ChannelID: msg.ChannelID,
+			TopicID:   msg.TopicID,
+			Data: map[string]any{
+				"id":       msg.ID,
+				"topic_id": msg.TopicID,
+				"content":  msg.Content,
+				"widgets":  msg.Widgets,
+			},
+		})
+		return *msg, true
+	}
+	return Message{}, false
+}
+
+func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedTriageCard, mode string, force bool, now time.Time, nowISO string) (int, bool, bool) {
+	if len(group) == 0 {
 		return 0, false, false
+	}
+	chID := normalizeDigestChannel(group[0].Channel)
+	trusted := group[0].Item.IsTrusted()
+	hasUrgent := triageGroupHasUrgentCard(group)
+
+	header, body, widgetItems := buildTriageBriefingItemsAndContent(group, chID, mode, trusted)
+
+	var posted Message
+	mergedExisting := false
+	if !force && mode == "sweep" && !hasUrgent {
+		posted, mergedExisting = e.tryMergeIntoRecentTriageBriefing(chID, widgetItems, mode, trusted, now)
+	}
+	if !mergedExisting {
+		widget := WidgetPayload{
+			Kind:  "triage_briefing",
+			Title: header,
+			Data: map[string]any{
+				"trusted":    trusted,
+				"mode":       mode,
+				"channel_id": chID,
+				"items":      widgetItems,
+			},
+		}
+		var err error
+		posted, _, err = e.PostDirectChannelNotice(ctx, DirectChannelNoticeInput{
+			ChannelID:  chID,
+			Title:      header,
+			Body:       body,
+			Source:     "triage",
+			Widgets:    []WidgetPayload{widget},
+			SkipOutbox: true,
+		})
+		if err != nil {
+			return 0, false, false
+		}
 	}
 	for _, g := range group {
 		_, _ = e.store.UpdateDigestItemTriage(g.Item.ID, TriageDigestUpdate{
@@ -370,7 +525,12 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 		e.publishEvent(StreamEvent{Type: "digest_updated", ChannelID: chID, Data: map[string]any{"action": "escalated", "id": g.Item.ID}})
 	}
 	e.publishEvent(StreamEvent{Type: "attention_updated", ChannelID: chID, Data: map[string]any{"kind": "triage_briefing", "count": len(group)}})
-	mirrored, loud := e.mirrorTriageBriefingToDiscord(ctx, posted, mode, hasUrgent, now)
+	var mirrored, loud bool
+	if mergedExisting {
+		mirrored, loud = e.syncMergedTriageBriefingToDiscord(ctx, posted, mode, hasUrgent, now)
+	} else {
+		mirrored, loud = e.mirrorTriageBriefingToDiscord(ctx, posted, mode, hasUrgent, now)
+	}
 	return len(group), mirrored, loud
 }
 

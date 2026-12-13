@@ -15,13 +15,18 @@ Fleet uses a unified **Digest-first Triage** pipeline to filter noisy event stre
 2. **Staging Ledger (`assistant_digest_items`)**
    - Conversation-like sources coalesce by normalized `(category, channel, subject)` and append chronological bullets rather than spawning duplicate rows.
    - If any coalesced event is untrusted, the digest item downgrades to `trusted = false`.
-   - Each item tracks `reviewed_event_count`, `last_reviewed_at`, `hold_until`, `triage_note`, `briefing_message_id`, and `bindings_json`.
+   - Each item tracks `reviewed_event_count`, `last_reviewed_at`, `hold_until`, `triage_note`, `briefing_message_id`, `bindings_json`, `triage_tier` (`immediate` | `fast` | `bursty` | `low`), `first_unreviewed_at`, and `settle_until = min(now + tier.debounce, first_unreviewed_at + tier.max_wait)`.
 
-3. **Cadenced Triage Sweep (`internal/assistant/event_triage.go`)**
-   - A lightweight 30-second ticker triggers `RunTriageSweep` when due (configurable `events.triage.interval_minutes`, early salience trigger `min_salience_early_trigger`, or scheduled `events.proactive.digest_times` in `briefing` mode).
-   - Evaluates due items (`status = 'unread'`, expired/empty `hold_until`, or new `event_count > reviewed_event_count`) in one batched JSON LLM call guided by `STREAM_PREFS.md` and `events.proactive.triage_notes` (with offline deterministic fallback).
+3. **EDF Priority Debounce Triage Sweep (`internal/assistant/event_triage.go`)**
+   - A lightweight 5-second ticker triggers `RunTriageSweep` using **Earliest-Deadline-First (EDF)** priority debounce (default `events.triage.mode = "debounce"`, with legacy `"interval"` mode still supported):
+     - `immediate` (`0s` / `0s`): `error`/`critical`, `agent.watch`, `agent.handoff`, urgent ingress rules.
+     - `fast` (`15s` / `45s`): GitHub PRs/issues/reviews/CI, email/Gmail, Slack DMs/@mentions, agent completions, `warn`.
+     - `bursty` (`30s` / `120s`): Signal, iMessage, Slack channel chats.
+     - `low` (`30s` / `120s` settle): RSS/routine `info`; never triggers a sweep alone, riding along when a higher tier fires or waiting for scheduled `digest_times` in `briefing` mode.
+   - **Visibility gate (`settle_until <= now`):** Normal sweeps only inspect settled cards, so active chat bursts remain hidden from triage until quiet or capped by `max_wait`—even when an unrelated `fast`/`immediate` card triggers a sweep earlier.
+   - Evaluates due items (`status = 'unread'`, expired/empty `hold_until`, settled `event_count > reviewed_event_count`) in one batched JSON LLM call guided by `STREAM_PREFS.md` and `events.proactive.triage_notes` (with offline deterministic fallback).
    - Dispositions:
-     - `direct_notify`: 0-turn, 0-tool post (`Source = "triage"`) to `#general` or `#work` — either directly into a matched open topic or batched per `(channel_id, trusted)` as a topicless briefing with a `triage_briefing` widget (and interactive Discord buttons).
+     - `direct_notify`: 0-turn, 0-tool post (`Source = "triage"`) to `#general` or `#work` — either directly into a matched open topic or batched per `(channel_id, trusted)` as a topicless briefing with a `triage_briefing` widget (and interactive Discord buttons). Non-forced, non-urgent sweep briefings within `briefing_merge_minutes` (default `15`) merge in place into the latest open `triage_briefing` message in the channel (and edit its Discord mirror) instead of posting stacked 1-item briefings.
      - `investigate`: grouped by `(channel_id, trusted, matched_topic_id || group_key || item.ID)`, creating or resuming a dedicated topic with accumulated `TopicBinding`s and enqueueing an `event_batch` inbox turn (`untrusted_event: !trusted`).
      - `hold`: keeps the item buffered until `hold_until` or a new coalesced event arrives.
      - `handled` / `noise`: closes the item silently.

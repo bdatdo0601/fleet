@@ -87,32 +87,23 @@
       return loading ? "Loading triage status…" : "Triage status unavailable";
     }
 
-    const parts: string[] = [];
+    const head = status.last_run_at ? `Last sweep ${relTime(status.last_run_at)}` : "No sweep run yet";
 
-    if (status.last_run_at) {
-      parts.push(`Last sweep ${relTime(status.last_run_at)}`);
-    } else {
-      parts.push("No sweep run yet");
-    }
+    const metrics: [number | undefined, string][] = [
+      [status.reviewed_count, "reviewed"],
+      [status.direct_notified_count, "briefed"],
+      [status.investigated_count, "investigated"],
+      [status.held_count, "held"],
+      [status.pending_unread_count, "pending"],
+      [status.settling_count, "settling"],
+    ];
 
-    if ((status.reviewed_count || 0) > 0) {
-      parts.push(`${status.reviewed_count} reviewed`);
-    }
+    const parts = [head];
 
-    if ((status.direct_notified_count || 0) > 0) {
-      parts.push(`${status.direct_notified_count} briefed`);
-    }
-
-    if ((status.investigated_count || 0) > 0) {
-      parts.push(`${status.investigated_count} investigated`);
-    }
-
-    if ((status.held_count || 0) > 0) {
-      parts.push(`${status.held_count} held`);
-    }
-
-    if ((status.pending_unread_count || 0) > 0) {
-      parts.push(`${status.pending_unread_count} pending`);
+    for (const [val, label] of metrics) {
+      if ((val || 0) > 0) {
+        parts.push(`${val} ${label}`);
+      }
     }
 
     return parts.join(" · ");
@@ -127,7 +118,11 @@
       <strong class="text-[13px] text-text">Triage</strong>
       {#if status}
         <Badge
-          text={status.enabled ? `Every ${status.interval_minutes}m` : "Paused"}
+          text={status.enabled
+            ? status.mode === "interval"
+              ? `Every ${status.interval_minutes}m`
+              : "Debounce"
+            : "Paused"}
           variant={status.enabled ? "ok" : "neutral"}
         />
       {/if}

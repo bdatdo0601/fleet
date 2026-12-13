@@ -29,35 +29,40 @@ const (
 
 // DigestItem represents a coalesced background digest ledger entry surfaced in the Inbox modal for user review or escalation.
 type DigestItem struct {
-	ID                 string              `json:"id"`
-	Category           string              `json:"category"`
-	SuggestedChannel   string              `json:"suggested_channel"`
-	Subject            string              `json:"subject,omitempty"`
-	Title              string              `json:"title"`
-	Summary            string              `json:"summary,omitempty"`
-	Bullets            []string            `json:"bullets,omitempty"`
-	EventIDs           []int64             `json:"event_ids,omitempty"`
-	EventCount         int                 `json:"event_count"`
-	SessionID          string              `json:"session_id,omitempty"`
-	Repo               string              `json:"repo,omitempty"`
-	Severity           string              `json:"severity"`
-	Status             string              `json:"status"`
-	ReadAt             string              `json:"read_at,omitempty"`
-	ReadSource         string              `json:"read_source,omitempty"`
-	EscalatedChannel   string              `json:"escalated_channel,omitempty"`
-	EscalatedTopicID   string              `json:"escalated_topic_id,omitempty"`
-	EscalatedInboxID   int64               `json:"escalated_inbox_id,omitempty"`
-	DispositionReason  string              `json:"disposition_reason,omitempty"`
-	Trusted            *bool               `json:"trusted,omitempty"`
-	ReviewedEventCount int                 `json:"reviewed_event_count,omitempty"`
-	LastReviewedAt     string              `json:"last_reviewed_at,omitempty"`
-	HoldUntil          string              `json:"hold_until,omitempty"`
-	TriageNote         string              `json:"triage_note,omitempty"`
-	BriefingMessageID  int64               `json:"briefing_message_id,omitempty"`
-	Bindings           []TopicBinding      `json:"bindings,omitempty"`
-	UntrustedEvents    []UntrustedEventRef `json:"untrusted_events,omitempty"`
-	CreatedAt          string              `json:"created_at"`
-	UpdatedAt          string              `json:"updated_at"`
+	ID                    string              `json:"id"`
+	Category              string              `json:"category"`
+	SuggestedChannel      string              `json:"suggested_channel"`
+	Subject               string              `json:"subject,omitempty"`
+	Title                 string              `json:"title"`
+	Summary               string              `json:"summary,omitempty"`
+	Bullets               []string            `json:"bullets,omitempty"`
+	EventIDs              []int64             `json:"event_ids,omitempty"`
+	EventCount            int                 `json:"event_count"`
+	SessionID             string              `json:"session_id,omitempty"`
+	Repo                  string              `json:"repo,omitempty"`
+	Severity              string              `json:"severity"`
+	Status                string              `json:"status"`
+	ReadAt                string              `json:"read_at,omitempty"`
+	ReadSource            string              `json:"read_source,omitempty"`
+	EscalatedChannel      string              `json:"escalated_channel,omitempty"`
+	EscalatedTopicID      string              `json:"escalated_topic_id,omitempty"`
+	EscalatedInboxID      int64               `json:"escalated_inbox_id,omitempty"`
+	DispositionReason     string              `json:"disposition_reason,omitempty"`
+	Trusted               *bool               `json:"trusted,omitempty"`
+	ReviewedEventCount    int                 `json:"reviewed_event_count,omitempty"`
+	LastReviewedAt        string              `json:"last_reviewed_at,omitempty"`
+	HoldUntil             string              `json:"hold_until,omitempty"`
+	TriageNote            string              `json:"triage_note,omitempty"`
+	BriefingMessageID     int64               `json:"briefing_message_id,omitempty"`
+	Bindings              []TopicBinding      `json:"bindings,omitempty"`
+	UntrustedEvents       []UntrustedEventRef `json:"untrusted_events,omitempty"`
+	TriageTier            string              `json:"triage_tier,omitempty"`
+	FirstUnreviewedAt     string              `json:"first_unreviewed_at,omitempty"`
+	SettleUntil           string              `json:"settle_until,omitempty"`
+	SettleDebounceSeconds int                 `json:"-"`
+	SettleMaxWaitSeconds  int                 `json:"-"`
+	CreatedAt             string              `json:"created_at"`
+	UpdatedAt             string              `json:"updated_at"`
 }
 
 // IsTrusted reports whether all events coalesced into this digest item came from trusted sources.
@@ -88,7 +93,8 @@ type DigestPage struct {
 
 const digestSelectCols = `id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json,
 	event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason,
-	trusted, reviewed_event_count, last_reviewed_at, hold_until, triage_note, briefing_message_id, bindings_json, untrusted_events_json, created_at, updated_at`
+	trusted, reviewed_event_count, last_reviewed_at, hold_until, triage_note, briefing_message_id, bindings_json, untrusted_events_json,
+	triage_tier, first_unreviewed_at, settle_until, created_at, updated_at`
 
 func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error) {
 	var d DigestItem
@@ -100,7 +106,7 @@ func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error)
 		&d.Status, &d.ReadAt, &d.ReadSource, &d.EscalatedChannel, &d.EscalatedTopicID,
 		&d.EscalatedInboxID, &d.DispositionReason,
 		&trustedInt, &d.ReviewedEventCount, &d.LastReviewedAt, &d.HoldUntil, &d.TriageNote, &d.BriefingMessageID, &bindingsJSON, &untrustedEvJSON,
-		&d.CreatedAt, &d.UpdatedAt,
+		&d.TriageTier, &d.FirstUnreviewedAt, &d.SettleUntil, &d.CreatedAt, &d.UpdatedAt,
 	); err != nil {
 		return DigestItem{}, err
 	}
@@ -215,7 +221,7 @@ func normalizeDigestChannel(ch string) string {
 
 // UpsertDigestItem inserts a new digest card or coalesces it into an existing unread or noise bucket card for (category, subject).
 func (s *Store) UpsertDigestItem(item DigestItem) (DigestItem, error) {
-	nowISO := registry.NowISO()
+	nowISO := cmp.Or(strings.TrimSpace(item.UpdatedAt), registry.NowISO())
 	item.Category = cmp.Or(strings.ToLower(strings.TrimSpace(item.Category)), "other")
 	item.SuggestedChannel = normalizeDigestChannel(item.SuggestedChannel)
 	item.Subject = truncateText(strings.TrimSpace(item.Subject), 240)
@@ -226,6 +232,7 @@ func (s *Store) UpsertDigestItem(item DigestItem) (DigestItem, error) {
 	item.Repo = strings.TrimSpace(item.Repo)
 	item.Status = cmp.Or(strings.ToLower(strings.TrimSpace(item.Status)), DigestStatusUnread)
 	item.DispositionReason = truncateText(strings.TrimSpace(item.DispositionReason), 120)
+	item.TriageTier = cmp.Or(normalizeTriageTier(item.TriageTier), TriageTierFast)
 	if item.Status != DigestStatusUnread && item.ReadAt == "" {
 		item.ReadAt = nowISO
 	}
@@ -248,6 +255,12 @@ func (s *Store) UpsertDigestItem(item DigestItem) (DigestItem, error) {
 	}
 	item.CreatedAt = cmp.Or(item.CreatedAt, nowISO)
 	item.UpdatedAt = nowISO
+	if item.Status == DigestStatusUnread {
+		item.FirstUnreviewedAt = cmp.Or(strings.TrimSpace(item.FirstUnreviewedAt), nowISO)
+		if item.SettleUntil == "" && (item.SettleDebounceSeconds > 0 || item.SettleMaxWaitSeconds > 0) {
+			item.SettleUntil = computeSettleUntilISO(item.FirstUnreviewedAt, nowISO, item.SettleDebounceSeconds, item.SettleMaxWaitSeconds)
+		}
+	}
 	bulletsB, _ := json.Marshal(item.Bullets)
 	if len(item.Bullets) == 0 {
 		bulletsB = []byte("[]")
@@ -262,14 +275,14 @@ func (s *Store) UpsertDigestItem(item DigestItem) (DigestItem, error) {
 	}
 	item.UntrustedEvents = NormalizeUntrustedEventRefs(item.UntrustedEvents)
 	if _, err := s.db.Exec(
-		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, trusted, reviewed_event_count, last_reviewed_at, hold_until, triage_note, briefing_message_id, bindings_json, untrusted_events_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, trusted, reviewed_event_count, last_reviewed_at, hold_until, triage_note, briefing_message_id, bindings_json, untrusted_events_json, triage_tier, first_unreviewed_at, settle_until, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		item.ID, item.Category, item.SuggestedChannel, item.Subject, item.Title, item.Summary,
 		string(bulletsB), string(idsB), item.EventCount, item.SessionID, item.Repo, item.Severity,
 		item.Status, item.ReadAt, item.ReadSource, item.EscalatedChannel, item.EscalatedTopicID,
 		item.EscalatedInboxID, item.DispositionReason, boolToSQLInt(itemTrusted), item.ReviewedEventCount,
 		item.LastReviewedAt, item.HoldUntil, item.TriageNote, item.BriefingMessageID, string(bindingsB),
-		marshalUntrustedEventsJSON(item.UntrustedEvents), item.CreatedAt, item.UpdatedAt,
+		marshalUntrustedEventsJSON(item.UntrustedEvents), item.TriageTier, item.FirstUnreviewedAt, item.SettleUntil, item.CreatedAt, item.UpdatedAt,
 	); err != nil {
 		return DigestItem{}, err
 	}
@@ -797,10 +810,20 @@ func (e *Engine) buildDigestItemBase(
 }
 
 func (e *Engine) recordUnreadDigest(
-	_ context.Context,
+	ctx context.Context,
 	suggestedChannel, subject, title, summary, reason string,
 	evs []events.Event,
 	severity string,
+) error {
+	return e.recordUnreadDigestWithPriorityAt(ctx, suggestedChannel, subject, title, summary, reason, "", evs, severity, time.Time{})
+}
+
+func (e *Engine) recordUnreadDigestWithPriorityAt(
+	_ context.Context,
+	suggestedChannel, subject, title, summary, reason, rulePriority string,
+	evs []events.Event,
+	severity string,
+	now time.Time,
 ) error {
 	if e == nil || e.store == nil {
 		return newErr("assistant store unavailable", http.StatusServiceUnavailable)
@@ -808,6 +831,20 @@ func (e *Engine) recordUnreadDigest(
 	item := e.buildDigestItemBase(suggestedChannel, subject, title, summary, reason, evs, severity)
 	item.Title, item.Summary, item.Bullets = buildDeterministicDigestSummary(evs, title, summary)
 	item.Status = DigestStatusUnread
+	tier := classifyDigestTriageTier(evs, item.Category, item.Severity, rulePriority)
+	debSec, maxSec := triageTierTimings(normalizeEventTriageConfig(e.Config().Events.Triage), tier)
+	item.TriageTier = tier
+	item.SettleDebounceSeconds = debSec
+	item.SettleMaxWaitSeconds = maxSec
+	ts := now
+	if ts.IsZero() {
+		ts = time.Now()
+	} else {
+		item.UpdatedAt = formatTimerUTC(ts.UTC())
+	}
+	if debSec <= 0 {
+		item.SettleUntil = formatTimerUTC(ts.UTC())
+	}
 	saved, err := e.store.UpsertDigestItem(item)
 	if err != nil {
 		return err

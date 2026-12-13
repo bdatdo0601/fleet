@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -714,5 +715,333 @@ func TestSelfFollowUpPreservesHoldAndIngressDigestSkipsEarlySalience(t *testing.
 	afterIncoming, _ := eng.store.GetDigestItem(items[0].ID)
 	if afterIncoming.HoldUntil != "" || afterIncoming.EventCount <= afterIncoming.ReviewedEventCount {
 		t.Fatalf("expected incoming reply to clear hold_until and advance event_count, got %+v", afterIncoming)
+	}
+}
+
+func TestTriagePriorityDebounceVisibilityGateAndEDF(t *testing.T) {
+	t.Parallel()
+	type recordedCard struct {
+		Subject    string `json:"subject"`
+		EventCount int    `json:"event_count"`
+	}
+	var mu sync.Mutex
+	var sweeps [][]recordedCard
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var payload struct {
+			Cards []struct {
+				ID         string `json:"id"`
+				Subject    string `json:"subject"`
+				EventCount int    `json:"event_count"`
+			} `json:"cards"`
+		}
+		for _, m := range req.Messages {
+			if m.Role == "user" {
+				_ = json.Unmarshal([]byte(m.Content), &payload)
+			}
+		}
+		batch := make([]recordedCard, 0, len(payload.Cards))
+		decs := make([]map[string]any, 0, len(payload.Cards))
+		for _, c := range payload.Cards {
+			batch = append(batch, recordedCard{Subject: c.Subject, EventCount: c.EventCount})
+			decs = append(decs, map[string]any{"id": c.ID, "action": "handled", "triage_note": "triaged"})
+		}
+		mu.Lock()
+		sweeps = append(sweeps, batch)
+		mu.Unlock()
+		raw, _ := json.Marshal(map[string]any{"decisions": decs})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(raw)}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "23:00"
+	cfg.Events.QuietHoursEnd = "07:00"
+	cfg.Events.Triage.Mode = TriageModeDebounce
+	cfg.Events.Triage.FastDebounceSeconds = 15
+	cfg.Events.Triage.FastMaxWaitSeconds = 45
+	cfg.Events.Triage.BurstyDebounceSeconds = 30
+	cfg.Events.Triage.BurstyMaxWaitSeconds = 120
+	cfg.Events.IngressRules = []EventIngressRule{
+		{
+			ID:         "gsuite-digest",
+			Enabled:    new(true),
+			MatchQuery: `source:gsuite`,
+			Sink:       "digest",
+		},
+		{
+			ID:         "low-pr-labels",
+			Enabled:    new(true),
+			MatchQuery: `type == "github.pr.labeled"`,
+			Sink:       "digest",
+			Priority:   "low",
+		},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
+
+	// 1. Signal burst at t=0 and t=10s (bursty: 30s debounce -> settle_until = t0 + 40s).
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 801, Type: "bigboi.signal.message", Severity: "info", Source: "signal:personal",
+		Actor: "Alex", Subject: "signal:personal:group-edf:1", Title: "Signal from Alex", Summary: "Hey",
+		Payload: makeConvPayload("signal", "personal", "group-edf", "group", "", "1", "1", "message", map[string]any{"is_dm": false}),
+	}, t0)
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 802, Type: "bigboi.signal.message", Severity: "info", Source: "signal:personal",
+		Actor: "Alex", Subject: "signal:personal:group-edf:2", Title: "Signal from Alex", Summary: "Dinner at 7?",
+		Payload: makeConvPayload("signal", "personal", "group-edf", "group", "", "2", "2", "message", map[string]any{"is_dm": false}),
+	}, t0.Add(10*time.Second))
+
+	// 2. Email arrives at t=12s (fast: 15s debounce -> settle_until = t0 + 27s).
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 803, Type: "bigboi.gsuite.email.received", Severity: "info", Source: "gsuite",
+		Subject: "email:thread-edf", Title: "Contract review", Summary: "Please review today",
+	}, t0.Add(12*time.Second))
+
+	// At t=20s neither card is settled -> no sweep runs.
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(20*time.Second))
+	if len(sweeps) != 0 {
+		t.Fatalf("expected 0 sweeps while all cards are settling, got %+v", sweeps)
+	}
+	if st := eng.GetTriageStatus(); st.Mode != TriageModeDebounce {
+		t.Fatalf("expected debounce mode in status, got %+v", st)
+	}
+
+	// At t=28s, email has settled (t0+27s) while Signal burst is still settling (t0+40s).
+	// Triage MUST see only the email and MUST NOT see the active Signal burst!
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(28*time.Second))
+	if len(sweeps) != 1 || len(sweeps[0]) != 1 || sweeps[0][0].Subject != "email:thread-edf" {
+		t.Fatalf("expected 1st sweep to see only settled email card, got %+v", sweeps)
+	}
+
+	// At t=41s, the 2-message Signal burst has settled and is triaged as 1 coalesced card.
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(41*time.Second))
+	if len(sweeps) != 2 || len(sweeps[1]) != 1 || sweeps[1][0].EventCount != 2 {
+		t.Fatalf("expected 2nd sweep to see coalesced 2-event Signal card, got %+v", sweeps)
+	}
+
+	// 3. Continuous bursty chatter hits max_wait (120s) even when updates arrive every 25s.
+	t1 := t0.Add(5 * time.Minute)
+	for i := range 5 {
+		eng.handleBusEventAt(t.Context(), events.Event{
+			ID: int64(810 + i), Type: "bigboi.signal.message", Severity: "info", Source: "signal:personal",
+			Actor: "Sam", Subject: fmt.Sprintf("signal:personal:group-cap:%d", i), Title: "Chatter", Summary: fmt.Sprintf("msg %d", i),
+			Payload: makeConvPayload("signal", "personal", "group-cap", "group", "", fmt.Sprint(i), fmt.Sprint(i), "message", map[string]any{"is_dm": false}),
+		}, t1.Add(time.Duration(i*25)*time.Second))
+	}
+	eng.maybeRunTriageSweep(t.Context(), t1.Add(119*time.Second))
+	if len(sweeps) != 2 {
+		t.Fatalf("expected max_wait cap not yet reached at +119s, got %+v", sweeps)
+	}
+	eng.maybeRunTriageSweep(t.Context(), t1.Add(121*time.Second))
+	if len(sweeps) != 3 || len(sweeps[2]) != 1 || sweeps[2][0].EventCount != 5 {
+		t.Fatalf("expected 3rd sweep at +121s to flush 5-event Signal burst via max_wait, got %+v", sweeps)
+	}
+
+	// 4. Low-tier events (RSS + ingress-overridden PR label) never trigger alone, but ride along with an immediate error event.
+	t2 := t0.Add(10 * time.Minute)
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 820, Type: "external.rss.item", Severity: "info", Source: "plugin:big-boi",
+		Subject: "rss:hn-digest", Title: "RSS feed items", Summary: "3 new articles",
+	}, t2)
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 821, Type: "github.pr.labeled", Severity: "info", Source: "github",
+		Subject: "github:org/repo#91", Title: "PR #91 labeled", Summary: "Added docs label",
+	}, t2)
+	eng.maybeRunTriageSweep(t.Context(), t2.Add(35*time.Second))
+	if len(sweeps) != 3 {
+		t.Fatalf("expected low-tier cards not to trigger sweep alone, got %+v", sweeps)
+	}
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 822, Type: "agent.job", Severity: "error", Source: "agents",
+		Subject: "job:build-prod", Title: "Build job failed", Summary: "exit 1",
+		Payload: map[string]any{"status": "failed"},
+	}, t2.Add(36*time.Second))
+	eng.maybeRunTriageSweep(t.Context(), t2.Add(36*time.Second))
+	if len(sweeps) != 4 || len(sweeps[3]) != 3 {
+		t.Fatalf("expected immediate error at +36s (0s debounce) plus 2 settled low cards riding along, got %+v", sweeps)
+	}
+
+	// 5. Quiet hours suppresses non-urgent trigger spin even after card settles.
+	tQuiet := time.Date(2026, 12, 13, 1, 0, 0, 0, time.UTC)
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 830, Type: "bigboi.gsuite.email.received", Severity: "info", Source: "gsuite",
+		Subject: "email:quiet-check", Title: "Newsletter", Summary: "Weekly roundup",
+	}, tQuiet)
+	dueNow, _, _, err := eng.store.NextTriageTriggerState(formatTimerUTC(tQuiet.Add(20*time.Second)), true)
+	if err != nil || dueNow {
+		t.Fatalf("expected urgentOnly=true during quiet hours not to mark non-urgent card due, got dueNow=%v err=%v", dueNow, err)
+	}
+	eng.maybeRunTriageSweep(t.Context(), tQuiet.Add(20*time.Second))
+	if len(sweeps) != 4 {
+		t.Fatalf("expected quiet hours to skip LLM sweep for non-urgent card, got %+v", sweeps)
+	}
+}
+
+func TestTriageBriefingMergesIntoRecentOpenBriefing(t *testing.T) {
+	t.Parallel()
+	mockDisc := newMockDiscordServer(t)
+	defer mockDisc.Close()
+
+	decisionsByID := map[string]map[string]any{}
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var payload struct {
+			Cards []struct {
+				ID string `json:"id"`
+			} `json:"cards"`
+		}
+		for _, m := range req.Messages {
+			if m.Role == "user" {
+				_ = json.Unmarshal([]byte(m.Content), &payload)
+			}
+		}
+		var decs []map[string]any
+		for _, c := range payload.Cards {
+			if d, ok := decisionsByID[c.ID]; ok {
+				cp := map[string]any{"id": c.ID}
+				maps.Copy(cp, d)
+				decs = append(decs, cp)
+			}
+		}
+		raw, _ := json.Marshal(map[string]any{"decisions": decs})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(raw)}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	eng.discordAPIBase = mockDisc.APIURL()
+	eng.SetOPReader(func(_ context.Context, ref string) (string, error) {
+		if ref == "op://Fleet-Agent/DiscordBot/token" {
+			return "test-bot-token", nil
+		}
+		return "", fmt.Errorf("missing ref %s", ref)
+	})
+
+	day := time.Now().UTC()
+	qhStart := day.Add(3 * time.Hour).Format("15:04")
+	qhEnd := day.Add(3*time.Hour + 2*time.Minute).Format("15:04")
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = qhStart
+	cfg.Events.QuietHoursEnd = qhEnd
+	cfg.Events.Triage.Mode = TriageModeDebounce
+	cfg.Events.Alerting.ChannelPolicies = map[string]ChannelAlertPolicy{
+		"general": {ChannelNotify: "smart", DiscordPing: "action_only"},
+	}
+	cfg.Discord.Enabled = true
+	cfg.Discord.BotTokenOPRef = "op://Fleet-Agent/DiscordBot/token"
+	cfg.Discord.AuthorizedUserID = "12345678901234567"
+	cfg.Discord.Channels = map[string]string{"general": "11111111111111111"}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	seed := func(id, sev, title string) {
+		if _, err := eng.store.UpsertDigestItem(DigestItem{
+			ID: id, Category: "github", SuggestedChannel: "general", Subject: id,
+			Title: title, Summary: "Update for " + title, Severity: sev, Status: DigestStatusUnread, EventCount: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. First non-forced sweep creates 1 briefing message and posts to Discord.
+	seed("dg-merge-1", "info", "PR #101 ready")
+	decisionsByID["dg-merge-1"] = map[string]any{"action": "direct_notify", "channel": "general", "title": "PR #101 ready", "summary": "Needs review"}
+	eng.RunTriageSweep(t.Context(), day, TriageSweepOptions{Mode: "sweep", Force: false})
+	post1 := <-mockDisc.postCh
+	if !strings.Contains(fmt.Sprint(post1.Payload["content"]), "Triage Briefing (1 item)") {
+		t.Fatalf("unexpected initial Discord briefing post: %+v", post1.Payload)
+	}
+
+	// 2. Second non-forced, non-urgent sweep 3m later merges in place into the same message and edits Discord.
+	seed("dg-merge-2", "info", "PR #102 ready")
+	decisionsByID["dg-merge-2"] = map[string]any{"action": "direct_notify", "channel": "general", "title": "PR #102 ready", "summary": "Approved"}
+	eng.RunTriageSweep(t.Context(), day.Add(3*time.Minute), TriageSweepOptions{Mode: "sweep", Force: false})
+	patch1 := <-mockDisc.patchCh
+	if !strings.Contains(fmt.Sprint(patch1.Payload["content"]), "Triage Briefing (2 items)") {
+		t.Fatalf("expected merged Discord edit with 2 items, got %+v", patch1.Payload)
+	}
+	select {
+	case extraPost := <-mockDisc.postCh:
+		t.Fatalf("expected in-place merge without extra Discord POST, got %+v", extraPost.Payload)
+	default:
+	}
+
+	d1, _ := eng.store.GetDigestItem("dg-merge-1")
+	d2, _ := eng.store.GetDigestItem("dg-merge-2")
+	if d1.BriefingMessageID == 0 || d1.BriefingMessageID != d2.BriefingMessageID {
+		t.Fatalf("expected merged items to share BriefingMessageID, got d1=%d d2=%d", d1.BriefingMessageID, d2.BriefingMessageID)
+	}
+	mergedMsg, _ := eng.store.GetMessageByID(d1.BriefingMessageID)
+	if mergedMsg == nil || !strings.Contains(mergedMsg.Content, "Triage Briefing (2 items)") || !strings.Contains(mergedMsg.Content, "PR #102 ready") {
+		t.Fatalf("expected merged message content updated, got %+v", mergedMsg)
+	}
+
+	// 3. A user message in #general breaks the merge chain so the next sweep posts a fresh briefing.
+	genCh, _ := eng.store.GetChannel("general")
+	if _, err := eng.store.AppendMessage(Message{
+		ChannelID: genCh.ID, ContextEpoch: genCh.ContextEpoch, Role: "user", Content: "Thanks, checking now",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seed("dg-merge-3", "info", "PR #103 ready")
+	decisionsByID["dg-merge-3"] = map[string]any{"action": "direct_notify", "channel": "general", "title": "PR #103 ready", "summary": "New review"}
+	eng.RunTriageSweep(t.Context(), day.Add(4*time.Minute), TriageSweepOptions{Mode: "sweep", Force: false})
+	post2 := <-mockDisc.postCh
+	if !strings.Contains(fmt.Sprint(post2.Payload["content"]), "Triage Briefing (1 item)") {
+		t.Fatalf("expected new briefing after user reply, got %+v", post2.Payload)
+	}
+	d3, _ := eng.store.GetDigestItem("dg-merge-3")
+	if d3.BriefingMessageID == d1.BriefingMessageID {
+		t.Fatalf("expected separate BriefingMessageID after user reply, got same %d", d3.BriefingMessageID)
+	}
+
+	// 4. Urgent (error) card bypasses merge and posts its own briefing immediately.
+	seed("dg-merge-4", "error", "Deploy failed")
+	decisionsByID["dg-merge-4"] = map[string]any{"action": "direct_notify", "channel": "general", "title": "Deploy failed", "summary": "Prod error"}
+	eng.RunTriageSweep(t.Context(), day.Add(5*time.Minute), TriageSweepOptions{Mode: "sweep", Force: false})
+	post3 := <-mockDisc.postCh
+	if !strings.Contains(fmt.Sprint(post3.Payload["content"]), "Deploy failed") {
+		t.Fatalf("expected urgent briefing posted separately, got %+v", post3.Payload)
+	}
+	d4, _ := eng.store.GetDigestItem("dg-merge-4")
+	if d4.BriefingMessageID == d3.BriefingMessageID {
+		t.Fatalf("expected urgent card to get separate BriefingMessageID, got same %d", d4.BriefingMessageID)
 	}
 }

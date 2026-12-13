@@ -75,6 +75,7 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Triage.Mode = TriageModeInterval
 	cfg.Events.Triage.IntervalMinutes = 15
 	cfg.Events.Triage.MaxEscalationsPerHour = 1
 	cfg.Events.Triage.MinSalienceEarlyTrigger = 15.0
@@ -464,6 +465,7 @@ func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Triage.Mode = TriageModeInterval
 	cfg.Events.Triage.MinSalienceEarlyTrigger = 5.0
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)

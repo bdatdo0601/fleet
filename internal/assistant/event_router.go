@@ -54,7 +54,7 @@ func (e *Engine) runEventRouter(ctx context.Context) {
 	}
 	defer e.deps.UnsubscribeEvents(ch)
 
-	triageTicker := time.NewTicker(30 * time.Second)
+	triageTicker := time.NewTicker(5 * time.Second)
 	defer triageTicker.Stop()
 	idleTicker := time.NewTicker(5 * time.Second)
 	defer idleTicker.Stop()
@@ -188,19 +188,26 @@ func (e *Engine) resolveAndExecuteBusEvent(ctx context.Context, cfg Config, ev e
 	if action == routeWakeOps && ev.Type == "conversation.reconcile_ambiguous" {
 		pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
 		if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
-			_ = e.recordUnreadDigest(ctx, targetChannel, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "wake_budget_deferred", []events.Event{ev}, ev.Severity)
+			_ = e.recordUnreadDigestWithPriorityAt(ctx, targetChannel, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "wake_budget_deferred", "", []events.Event{ev}, ev.Severity, now)
 			e.appendSystemChannelNotice("events", "event:stream", "Deferred ambiguous Slack update to Event Digest — hourly proactive wake budget reached.")
 			e.markEventsHandled(ev.ID)
 			return
 		}
 	}
-	e.executeRoutedEventWithTopic(ctx, cfg, ev, action, targetChannel, "")
+	e.executeRoutedEventWithTopicAt(ctx, cfg, ev, action, targetChannel, "", now)
 }
 
 // HandleBusEvent logs an authoritative bus event to #events (zero-token) and runs the Event Filter Stream.
 func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
+	e.handleBusEventAt(ctx, ev, time.Now())
+}
+
+func (e *Engine) handleBusEventAt(ctx context.Context, ev events.Event, now time.Time) {
 	if e == nil || e.store == nil {
 		return
+	}
+	if now.IsZero() {
+		now = time.Now()
 	}
 	e.appendSystemChannelNotice("events", "event:"+ev.Type, formatEventLogLine(ev))
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
@@ -212,7 +219,6 @@ func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
 		})
 	}
 
-	now := time.Now()
 	if e.handleScheduledBusEvent(ctx, e.Config(), ev, now) {
 		return
 	}
@@ -500,14 +506,21 @@ func isCriticalSystemEvent(ev events.Event) bool {
 }
 
 func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev events.Event, action, targetChannel, matchedTopicID string) {
+	e.executeRoutedEventWithTopicAt(ctx, cfg, ev, action, targetChannel, matchedTopicID, time.Now())
+}
+
+func (e *Engine) executeRoutedEventWithTopicAt(ctx context.Context, cfg Config, ev events.Event, action, targetChannel, matchedTopicID string, now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
 	switch action {
 	case routeEventsOnly:
-		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "archived", []events.Event{ev}, time.Now())
+		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "archived", []events.Event{ev}, now)
 		e.markEventsHandled(ev.ID)
 		return
 	case routeOpsNotify:
 		ch := resolveEventTargetChannel(cfg.Events, ev)
-		_ = e.recordUnreadDigest(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "ops_notify", []events.Event{ev}, ev.Severity)
+		_ = e.recordUnreadDigestWithPriorityAt(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "ops_notify", "", []events.Event{ev}, ev.Severity, now)
 		e.markEventsHandled(ev.ID)
 	case routeAttachContext:
 		if matchedTopicID != "" {
@@ -521,7 +534,7 @@ func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev
 			}
 		}
 		ch := resolveEventTargetChannel(cfg.Events, ev)
-		_ = e.recordUnreadDigest(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "attach_fallback", []events.Event{ev}, ev.Severity)
+		_ = e.recordUnreadDigestWithPriorityAt(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "attach_fallback", "", []events.Event{ev}, ev.Severity, now)
 		e.markEventsHandled(ev.ID)
 	case routeResolveTopic:
 		if matchedTopicID != "" {
@@ -534,22 +547,22 @@ func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev
 				return
 			}
 		}
-		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "resolve_no_topic", []events.Event{ev}, time.Now())
+		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "resolve_no_topic", []events.Event{ev}, now)
 		e.markEventsHandled(ev.ID)
 	case routeBatch:
-		e.stageEventToDigestForTriage(ctx, cfg.Events, ev, targetChannel, "route_batch", time.Now())
+		e.stageEventToDigestForTriage(ctx, cfg.Events, ev, targetChannel, "route_batch", now)
 	case routeWakeOps:
 		e.enqueueEventTurnWithTopic(ev, targetChannel, matchedTopicID)
 	case routeEscalateGeneral:
 		e.markEventsHandled(ev.ID)
 		if effectiveChannelAlertPolicy(cfg.Events.Alerting, "general").DiscordPing == "opt_in" && !isCriticalSystemEvent(ev) {
 			e.appendSystemChannelNotice("events", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: opt-in mode)_")
-			_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "opt_in_suppressed", []events.Event{ev}, time.Now())
+			_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "opt_in_suppressed", []events.Event{ev}, now)
 			return
 		}
-		if reason := e.escalationSuppressionReason(cfg.Events, ev, time.Now()); reason != "" {
+		if reason := e.escalationSuppressionReason(cfg.Events, ev, now); reason != "" {
 			e.appendSystemChannelNotice("events", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: "+reason+")_")
-			_ = e.recordUnreadDigest(ctx, resolveEventTargetChannel(cfg.Events, ev), cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "escalation_cooldown", []events.Event{ev}, ev.Severity)
+			_ = e.recordUnreadDigestWithPriorityAt(ctx, resolveEventTargetChannel(cfg.Events, ev), cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "escalation_cooldown", "", []events.Event{ev}, ev.Severity, now)
 			return
 		}
 		priority := "normal"

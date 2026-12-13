@@ -23,9 +23,10 @@ type TriageSweepOptions struct {
 	Force bool   `json:"force,omitempty"`
 }
 
-// TriageStatus summarizes the latest cadenced Triage sweep and current unread backlog.
+// TriageStatus summarizes the latest Triage sweep and current unread backlog.
 type TriageStatus struct {
 	Enabled             bool    `json:"enabled"`
+	Mode                string  `json:"mode,omitempty"`
 	IntervalMinutes     int     `json:"interval_minutes"`
 	LastRunAt           string  `json:"last_run_at,omitempty"`
 	LastMode            string  `json:"last_mode,omitempty"`
@@ -37,6 +38,8 @@ type TriageStatus struct {
 	NoiseCount          int     `json:"noise_count"`
 	DeferredCount       int     `json:"deferred_count"`
 	PendingUnreadCount  int     `json:"pending_unread_count"`
+	SettlingCount       int     `json:"settling_count,omitempty"`
+	NextDueAt           string  `json:"next_due_at,omitempty"`
 	UnreadSalience      float64 `json:"unread_salience"`
 	LastError           string  `json:"last_error,omitempty"`
 }
@@ -96,11 +99,13 @@ func (e *Engine) GetTriageStatus() TriageStatus {
 			_ = json.Unmarshal([]byte(raw), &st)
 		}
 		st.PendingUnreadCount = e.store.CountUnreadDigestItems()
+		_, st.NextDueAt, st.SettlingCount, _ = e.store.NextTriageTriggerState(formatTimerUTC(time.Now().UTC()), false)
 	}
 	e.routerMu.Lock()
 	st.UnreadSalience = e.triageUnreadSalience
 	e.routerMu.Unlock()
 	st.Enabled = (cfg.Events.Enabled == nil || *cfg.Events.Enabled) && triageEnabled(cfg.Events)
+	st.Mode = tCfg.Mode
 	st.IntervalMinutes = tCfg.IntervalMinutes
 	return st
 }
@@ -123,14 +128,26 @@ func (e *Engine) maybeRunTriageSweep(ctx context.Context, now time.Time) {
 		return
 	}
 	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
-	e.routerMu.Lock()
-	lastSweep := e.triageLastSweepAt
-	salience := e.triageUnreadSalience
-	e.routerMu.Unlock()
+	if tCfg.Mode == TriageModeInterval {
+		e.routerMu.Lock()
+		lastSweep := e.triageLastSweepAt
+		salience := e.triageUnreadSalience
+		e.routerMu.Unlock()
 
-	intervalDue := lastSweep.IsZero() || now.Sub(lastSweep) >= time.Duration(tCfg.IntervalMinutes)*time.Minute
-	earlyDue := salience >= tCfg.MinSalienceEarlyTrigger
-	if !intervalDue && !earlyDue {
+		intervalDue := lastSweep.IsZero() || now.Sub(lastSweep) >= time.Duration(tCfg.IntervalMinutes)*time.Minute
+		earlyDue := salience >= tCfg.MinSalienceEarlyTrigger
+		if !intervalDue && !earlyDue {
+			return
+		}
+		e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: "sweep", Force: false})
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	urgentOnly := (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now)
+	dueNow, _, _, err := e.store.NextTriageTriggerState(formatTimerUTC(now.UTC()), urgentOnly)
+	if err != nil || !dueNow {
 		return
 	}
 	e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: "sweep", Force: false})
@@ -167,12 +184,14 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 
 	st := TriageStatus{
 		Enabled:         (cfg.Events.Enabled == nil || *cfg.Events.Enabled) && triageEnabled(cfg.Events),
+		Mode:            tCfg.Mode,
 		IntervalMinutes: tCfg.IntervalMinutes,
 		LastRunAt:       formatTimerUTC(now.UTC()),
 		LastMode:        mode,
 	}
 	if !opts.Force && !st.Enabled {
 		st.PendingUnreadCount = e.store.CountUnreadDigestItems()
+		_, st.NextDueAt, st.SettlingCount, _ = e.store.NextTriageTriggerState(formatTimerUTC(now.UTC()), false)
 		return st
 	}
 
@@ -182,10 +201,12 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	e.routerMu.Unlock()
 
 	nowISO := formatTimerUTC(now.UTC())
-	due, err := e.store.ListDigestItemsDueForTriage(nowISO, mode == "briefing", triageMaxCardsPerSweep)
+	respectSettle := !opts.Force && tCfg.Mode != TriageModeInterval
+	due, err := e.store.ListDigestItemsDueForTriageWithSettle(nowISO, mode == "briefing", respectSettle, triageMaxCardsPerSweep)
 	if err != nil {
 		st.LastError = err.Error()
 		st.PendingUnreadCount = e.store.CountUnreadDigestItems()
+		_, st.NextDueAt, st.SettlingCount, _ = e.store.NextTriageTriggerState(nowISO, false)
 		e.saveTriageStatus(st)
 		return st
 	}
@@ -194,6 +215,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	}
 	if len(due) == 0 {
 		st.PendingUnreadCount = e.store.CountUnreadDigestItems()
+		_, st.NextDueAt, st.SettlingCount, _ = e.store.NextTriageTriggerState(nowISO, false)
 		e.saveTriageStatus(st)
 		return st
 	}
@@ -204,8 +226,9 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 		st.LastError = llmErr.Error()
 	}
 
-	e.executeTriageDecisions(ctx, cfg, tCfg, due, decisions, candMap, mode, now, &st)
+	e.executeTriageDecisions(ctx, cfg, tCfg, due, decisions, candMap, mode, opts.Force, now, &st)
 	st.PendingUnreadCount = e.store.CountUnreadDigestItems()
+	_, st.NextDueAt, st.SettlingCount, _ = e.store.NextTriageTriggerState(nowISO, false)
 	e.saveTriageStatus(st)
 	e.publishEvent(StreamEvent{Type: "triage_updated", Data: st})
 	return st

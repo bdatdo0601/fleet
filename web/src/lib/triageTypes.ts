@@ -7,20 +7,27 @@ export interface EventIngressRule {
   match_query: string;
   sink: 'noise' | 'digest' | 'immediate';
   channel_id?: string;
-  priority?: 'normal' | 'urgent' | '';
+  priority?: 'normal' | 'urgent' | 'immediate' | 'fast' | 'bursty' | 'low' | '';
 }
 
 export interface EventTriageConfig {
   enabled?: boolean;
+  mode?: 'debounce' | 'interval';
   interval_minutes?: number;
   max_escalations_per_hour?: number;
   min_salience_early_trigger?: number;
+  fast_debounce_seconds?: number;
+  fast_max_wait_seconds?: number;
+  bursty_debounce_seconds?: number;
+  bursty_max_wait_seconds?: number;
+  briefing_merge_minutes?: number;
   respect_quiet_hours?: boolean;
   model?: string;
 }
 
 export interface TriageStatus {
   enabled: boolean;
+  mode?: 'debounce' | 'interval';
   interval_minutes: number;
   last_run_at?: string;
   last_mode?: string;
@@ -32,6 +39,8 @@ export interface TriageStatus {
   noise_count?: number;
   deferred_count?: number;
   pending_unread_count?: number;
+  settling_count?: number;
+  next_due_at?: string;
   unread_salience?: number;
   last_error?: string;
 }

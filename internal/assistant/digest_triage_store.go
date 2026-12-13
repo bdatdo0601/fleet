@@ -11,6 +11,35 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
+func parseStoreTimestampUTC(raw string, fallback time.Time) time.Time {
+	clean := strings.TrimSpace(raw)
+	if clean != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, clean); err == nil {
+			return ts.UTC()
+		}
+		if ts, err := time.Parse(time.RFC3339, clean); err == nil {
+			return ts.UTC()
+		}
+	}
+	return fallback.UTC()
+}
+
+func computeSettleUntilISO(firstUnreviewedISO, nowISO string, debounceSec, maxWaitSec int) string {
+	now := parseStoreTimestampUTC(nowISO, time.Now().UTC())
+	if debounceSec <= 0 {
+		return formatTimerUTC(now)
+	}
+	firstAt := parseStoreTimestampUTC(firstUnreviewedISO, now)
+	deadline := now.Add(time.Duration(debounceSec) * time.Second)
+	if maxWaitSec > 0 {
+		capAt := firstAt.Add(time.Duration(maxWaitSec) * time.Second)
+		if capAt.Before(deadline) {
+			deadline = capAt
+		}
+	}
+	return formatTimerUTC(deadline)
+}
+
 func (s *Store) tryCoalesceDigestItem(item DigestItem, itemTrusted bool, nowISO string) (DigestItem, bool, error) {
 	coalesceQuery := ""
 	switch {
@@ -37,6 +66,7 @@ func (s *Store) tryCoalesceDigestItem(item DigestItem, itemTrusted bool, nowISO 
 	existing.SessionID = cmp.Or(item.SessionID, existing.SessionID)
 	existing.Repo = cmp.Or(item.Repo, existing.Repo)
 	existing.Severity = higherSeverity(existing.Severity, item.Severity)
+	existing.TriageTier = higherTriageTier(existing.TriageTier, item.TriageTier)
 	isSelfFollowUp := item.DispositionReason == "self_followup"
 	if !isSelfFollowUp {
 		existing.DispositionReason = cmp.Or(item.DispositionReason, existing.DispositionReason)
@@ -49,6 +79,20 @@ func (s *Store) tryCoalesceDigestItem(item DigestItem, itemTrusted bool, nowISO 
 	existing.UntrustedEvents = NormalizeUntrustedEventRefs(append(existing.UntrustedEvents, item.UntrustedEvents...))
 	if existing.Status == DigestStatusUnread && !isSelfFollowUp {
 		existing.HoldUntil = ""
+		if existing.FirstUnreviewedAt == "" {
+			existing.FirstUnreviewedAt = nowISO
+		}
+		if item.SettleDebounceSeconds > 0 || item.SettleMaxWaitSeconds > 0 || existing.TriageTier == TriageTierImmediate {
+			debSec := item.SettleDebounceSeconds
+			maxSec := item.SettleMaxWaitSeconds
+			if existing.TriageTier == TriageTierImmediate {
+				debSec = 0
+				maxSec = 0
+			}
+			existing.SettleUntil = computeSettleUntilISO(existing.FirstUnreviewedAt, nowISO, debSec, maxSec)
+		} else if item.SettleUntil != "" {
+			existing.SettleUntil = item.SettleUntil
+		}
 	}
 	existing.UpdatedAt = nowISO
 	bulletsB, _ := json.Marshal(existing.Bullets)
@@ -59,8 +103,8 @@ func (s *Store) tryCoalesceDigestItem(item DigestItem, itemTrusted bool, nowISO 
 	}
 	untrustedEvJSON := marshalUntrustedEventsJSON(existing.UntrustedEvents)
 	if _, uErr := s.db.Exec(
-		`UPDATE assistant_digest_items SET suggested_channel = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?, event_count = ?, reviewed_event_count = ?, session_id = ?, repo = ?, severity = ?, disposition_reason = ?, trusted = ?, hold_until = ?, bindings_json = ?, untrusted_events_json = ?, updated_at = ? WHERE id = ?`,
-		existing.SuggestedChannel, existing.Title, existing.Summary, string(bulletsB), string(idsB), existing.EventCount, existing.ReviewedEventCount, existing.SessionID, existing.Repo, existing.Severity, existing.DispositionReason, boolToSQLInt(mergedTrusted), existing.HoldUntil, string(bindingsB), untrustedEvJSON, existing.UpdatedAt, existing.ID,
+		`UPDATE assistant_digest_items SET suggested_channel = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?, event_count = ?, reviewed_event_count = ?, session_id = ?, repo = ?, severity = ?, disposition_reason = ?, trusted = ?, hold_until = ?, bindings_json = ?, untrusted_events_json = ?, triage_tier = ?, first_unreviewed_at = ?, settle_until = ?, updated_at = ? WHERE id = ?`,
+		existing.SuggestedChannel, existing.Title, existing.Summary, string(bulletsB), string(idsB), existing.EventCount, existing.ReviewedEventCount, existing.SessionID, existing.Repo, existing.Severity, existing.DispositionReason, boolToSQLInt(mergedTrusted), existing.HoldUntil, string(bindingsB), untrustedEvJSON, existing.TriageTier, existing.FirstUnreviewedAt, existing.SettleUntil, existing.UpdatedAt, existing.ID,
 	); uErr != nil {
 		return DigestItem{}, false, uErr
 	}
@@ -79,12 +123,18 @@ func migrateDigestSchema(db *sql.DB) error {
 		{"briefing_message_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"bindings_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"untrusted_events_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"triage_tier", "TEXT NOT NULL DEFAULT 'fast'"},
+		{"first_unreviewed_at", "TEXT NOT NULL DEFAULT ''"},
+		{"settle_until", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, "assistant_digest_items", spec.col, spec.def); err != nil {
 			return err
 		}
 	}
-	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_assistant_digest_briefing ON assistant_digest_items(briefing_message_id)`)
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_assistant_digest_briefing ON assistant_digest_items(briefing_message_id)`); err != nil {
+		return err
+	}
+	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_assistant_digest_settle ON assistant_digest_items(status, read_at, triage_tier, settle_until)`)
 	return err
 }
 
@@ -102,18 +152,41 @@ func (d DigestItem) EffectiveUntrustedEvents() []UntrustedEventRef {
 	return nil
 }
 
-// ListDigestItemsDueForTriage returns unread digest items that have unseen events or expired holds.
+// ListDigestItemsDueForTriage returns unread digest items that have unseen settled events or expired holds.
 func (s *Store) ListDigestItemsDueForTriage(nowISO string, includeAllUnread bool, limit int) ([]DigestItem, error) {
+	return s.ListDigestItemsDueForTriageWithSettle(nowISO, includeAllUnread, true, limit)
+}
+
+// ListDigestItemsDueForTriageWithSettle returns unread digest items eligible for triage, optionally enforcing settle_until.
+func (s *Store) ListDigestItemsDueForTriageWithSettle(nowISO string, includeAllUnread, respectSettle bool, limit int) ([]DigestItem, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 40
 	}
 	cleanNow := cmp.Or(strings.TrimSpace(nowISO), registry.NowISO())
 	if includeAllUnread {
+		if respectSettle {
+			return queryStoreRows(s, scanDigestItem,
+				`SELECT `+digestSelectCols+` FROM assistant_digest_items
+				 WHERE status = 'unread' AND read_at = '' AND (hold_until = '' OR hold_until <= ?) AND (settle_until = '' OR settle_until <= ?)
+				 ORDER BY updated_at ASC LIMIT ?`,
+				cleanNow, cleanNow, limit,
+			)
+		}
 		return queryStoreRows(s, scanDigestItem,
 			`SELECT `+digestSelectCols+` FROM assistant_digest_items
 			 WHERE status = 'unread' AND read_at = '' AND (hold_until = '' OR hold_until <= ?)
 			 ORDER BY updated_at ASC LIMIT ?`,
 			cleanNow, limit,
+		)
+	}
+	if respectSettle {
+		return queryStoreRows(s, scanDigestItem,
+			`SELECT `+digestSelectCols+` FROM assistant_digest_items
+			 WHERE status = 'unread' AND read_at = ''
+			   AND ((event_count > reviewed_event_count AND (settle_until = '' OR settle_until <= ?))
+			     OR (hold_until != '' AND hold_until <= ?))
+			 ORDER BY updated_at ASC LIMIT ?`,
+			cleanNow, cleanNow, limit,
 		)
 	}
 	return queryStoreRows(s, scanDigestItem,
@@ -123,6 +196,55 @@ func (s *Store) ListDigestItemsDueForTriage(nowISO string, includeAllUnread bool
 		 ORDER BY updated_at ASC LIMIT ?`,
 		cleanNow, limit,
 	)
+}
+
+// NextTriageTriggerState checks whether EDF debounce has a settled non-low trigger ready, the earliest next deadline, and settling card count.
+func (s *Store) NextTriageTriggerState(nowISO string, urgentOnly bool) (dueNow bool, nextDueAt string, settlingCount int, err error) {
+	cleanNow := cmp.Or(strings.TrimSpace(nowISO), registry.NowISO())
+	urgentFilter := ""
+	if urgentOnly {
+		urgentFilter = " AND LOWER(severity) IN ('error', 'critical')"
+	}
+	var dueFlag int
+	err = s.db.QueryRow(
+		`SELECT EXISTS(
+			SELECT 1 FROM assistant_digest_items
+			WHERE status = 'unread' AND read_at = ''`+urgentFilter+`
+			  AND (
+				(event_count > reviewed_event_count AND triage_tier != 'low' AND (settle_until = '' OR settle_until <= ?))
+				OR (hold_until != '' AND hold_until <= ?)
+			  )
+		)`,
+		cleanNow, cleanNow,
+	).Scan(&dueFlag)
+	if err != nil {
+		return false, "", 0, err
+	}
+	dueNow = dueFlag != 0
+
+	err = s.db.QueryRow(
+		`SELECT COUNT(*) FROM assistant_digest_items
+		 WHERE status = 'unread' AND read_at = '' AND event_count > reviewed_event_count AND settle_until > ?`,
+		cleanNow,
+	).Scan(&settlingCount)
+	if err != nil {
+		return dueNow, "", 0, err
+	}
+
+	var nextNull sql.NullString
+	err = s.db.QueryRow(
+		`SELECT MIN(settle_until) FROM assistant_digest_items
+		 WHERE status = 'unread' AND read_at = ''`+urgentFilter+`
+		   AND event_count > reviewed_event_count AND triage_tier != 'low' AND settle_until > ?`,
+		cleanNow,
+	).Scan(&nextNull)
+	if err != nil {
+		return dueNow, "", settlingCount, err
+	}
+	if nextNull.Valid {
+		nextDueAt = nextNull.String
+	}
+	return dueNow, nextDueAt, settlingCount, nil
 }
 
 // ListDigestItemsByBriefingMessage returns all digest items surfaced in the given topicless briefing message.
@@ -149,7 +271,8 @@ func (s *Store) ListRecentBriefingDigestItems(channelID, sinceISO string, limit 
 	return queryStoreRows(s, scanDigestItem,
 		`SELECT d.id, d.category, d.suggested_channel, d.subject, d.title, d.summary, d.bullets_json, d.event_ids_json,
 		        d.event_count, d.session_id, d.repo, d.severity, d.status, d.read_at, d.read_source, d.escalated_channel, d.escalated_topic_id, d.escalated_inbox_id, d.disposition_reason,
-		        d.trusted, d.reviewed_event_count, d.last_reviewed_at, d.hold_until, d.triage_note, d.briefing_message_id, d.bindings_json, d.untrusted_events_json, d.created_at, d.updated_at
+		        d.trusted, d.reviewed_event_count, d.last_reviewed_at, d.hold_until, d.triage_note, d.briefing_message_id, d.bindings_json, d.untrusted_events_json,
+		        d.triage_tier, d.first_unreviewed_at, d.settle_until, d.created_at, d.updated_at
 		 FROM assistant_digest_items d
 		 JOIN assistant_messages m ON m.id = d.briefing_message_id
 		 WHERE m.channel_id = ? AND m.topic_id = '' AND m.source = 'triage' AND m.created_at >= ?
@@ -212,6 +335,10 @@ func (s *Store) UpdateDigestItemTriage(id string, upd TriageDigestUpdate) (Diges
 	if upd.ReviewedEventCount > cur.ReviewedEventCount {
 		cur.ReviewedEventCount = upd.ReviewedEventCount
 	}
+	if cur.ReviewedEventCount >= cur.EventCount || cur.Status != DigestStatusUnread {
+		cur.FirstUnreviewedAt = ""
+		cur.SettleUntil = ""
+	}
 	cur.LastReviewedAt = ts
 	if upd.BriefingMessageID > 0 {
 		cur.BriefingMessageID = upd.BriefingMessageID
@@ -251,11 +378,11 @@ func (s *Store) UpdateDigestItemTriage(id string, upd TriageDigestUpdate) (Diges
 		`UPDATE assistant_digest_items
 		 SET status = ?, suggested_channel = ?, escalated_channel = ?, escalated_topic_id = ?, escalated_inbox_id = ?,
 		     title = ?, summary = ?, triage_note = ?, hold_until = ?, reviewed_event_count = ?, last_reviewed_at = ?,
-		     briefing_message_id = ?, disposition_reason = ?, read_at = ?, read_source = ?, updated_at = ?
+		     briefing_message_id = ?, disposition_reason = ?, read_at = ?, read_source = ?, first_unreviewed_at = ?, settle_until = ?, updated_at = ?
 		 WHERE id = ?`,
 		cur.Status, cur.SuggestedChannel, cur.EscalatedChannel, cur.EscalatedTopicID, cur.EscalatedInboxID,
 		cur.Title, cur.Summary, cur.TriageNote, cur.HoldUntil, cur.ReviewedEventCount, cur.LastReviewedAt,
-		cur.BriefingMessageID, cur.DispositionReason, cur.ReadAt, cur.ReadSource, cur.UpdatedAt, cur.ID,
+		cur.BriefingMessageID, cur.DispositionReason, cur.ReadAt, cur.ReadSource, cur.FirstUnreviewedAt, cur.SettleUntil, cur.UpdatedAt, cur.ID,
 	); uErr != nil {
 		return DigestItem{}, uErr
 	}
@@ -344,4 +471,24 @@ func (e *Engine) resolveUnreadDigestBySubject(subject, note string, now time.Tim
 		e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "digest", "action": "handled"}})
 	}
 	return resolved
+}
+
+// GetLatestChannelMessage returns the newest message in (channelID, contextEpoch) across all topics, or nil if none.
+func (s *Store) GetLatestChannelMessage(channelID string, contextEpoch int) (*Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.db.QueryRow(
+		`SELECT `+messageSelectCols+` FROM assistant_messages
+		 WHERE channel_id = ? AND context_epoch = ?
+		 ORDER BY id DESC LIMIT 1`,
+		strings.TrimSpace(channelID), contextEpoch,
+	)
+	msg, err := scanMessage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &msg, nil
 }
