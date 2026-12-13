@@ -320,6 +320,14 @@ export function createDefaultHandlers() {
     http.post('/v1/telemetry/observability/perses/stop', () =>
       HttpResponse.json({ ok: true, stopped: true })
     ),
+    http.get('/v1/auth/status', () =>
+      HttpResponse.json({
+        config: { enabled: false },
+        jwks_kid: 'kid-test',
+        has_ssh_ca: false,
+        revocation_epoch: 0,
+      })
+    ),
   ];
 }
 

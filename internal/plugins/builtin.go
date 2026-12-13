@@ -116,6 +116,10 @@ func BuiltinSlackerManifest(ver string) Manifest {
 		Edge: &EdgeConfig{
 			Subdomain: SlackerPluginName,
 			Exposure:  EdgeExposureAdminOnly,
+			Auth: &EdgeAuthConfig{
+				Mode:         EdgeAuthModeSSO,
+				MachinePaths: []string{"/healthz", "/mcp", "/webhooks/", "/events/stream"},
+			},
 		},
 		MCP: &MCPConfig{
 			URL:       "http://127.0.0.1:18421/mcp",
@@ -210,6 +214,9 @@ func BuiltinPocketIDManifest(version, appURL string) Manifest {
 		Edge: &EdgeConfig{
 			Subdomain: "auth",
 			Exposure:  defaultEdgeExposure,
+			Auth: &EdgeAuthConfig{
+				Mode: EdgeAuthModeNone,
+			},
 		},
 	}
 	return normalizeManifest(m)

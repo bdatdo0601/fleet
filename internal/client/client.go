@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/version"
 )
@@ -108,6 +109,7 @@ var sharedClient = &http.Client{
 			orig := via[0].URL
 			if !strings.EqualFold(req.URL.Host, orig.Host) || !strings.EqualFold(req.URL.Scheme, orig.Scheme) {
 				req.Header.Del("X-Fleet-Admin-Token")
+				req.Header.Del(auth.HeaderCLISession)
 			}
 		}
 		return nil
@@ -196,6 +198,11 @@ func AttachLocalAdminToken(req *http.Request) {
 	}
 	if tok := resolveLocalAdminToken(req.URL.String()); tok != "" {
 		req.Header.Set("X-Fleet-Admin-Token", tok)
+	}
+	if req.Header.Get(auth.HeaderCLISession) == "" {
+		if cliTok := auth.ReadCLISessionToken(); cliTok != "" {
+			req.Header.Set(auth.HeaderCLISession, cliTok)
+		}
 	}
 }
 

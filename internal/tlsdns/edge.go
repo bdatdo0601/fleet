@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/plugins"
@@ -34,12 +35,15 @@ type edgeAuthInfo struct {
 	token    string
 	upstream *url.URL
 	isPlugin bool
+	identity edgeIdentityResult
 }
 
 type pluginRoute struct {
-	pluginName string
-	upstream   *url.URL
-	adminOnly  bool
+	pluginName     string
+	upstream       *url.URL
+	adminOnly      bool
+	authCfg        *plugins.EdgeAuthConfig
+	frameAncestors []string
 }
 
 func newPluginRouteLoader(stateDir string) func() map[string]pluginRoute {
@@ -66,10 +70,18 @@ func newPluginRouteLoader(stateDir string) func() map[string]pluginRoute {
 			if uErr != nil {
 				continue
 			}
+			var ancestors []string
+			for _, fa := range p.Manifest.Edge.FrameAncestors {
+				if norm := strings.ToLower(strings.TrimSpace(fa)); norm != "" {
+					ancestors = append(ancestors, norm)
+				}
+			}
 			next[strings.ToLower(p.Manifest.Edge.Subdomain)] = pluginRoute{
-				pluginName: p.Manifest.Name,
-				upstream:   u,
-				adminOnly:  strings.EqualFold(strings.TrimSpace(p.Manifest.Edge.Exposure), plugins.EdgeExposureAdminOnly),
+				pluginName:     p.Manifest.Name,
+				upstream:       u,
+				adminOnly:      strings.EqualFold(strings.TrimSpace(p.Manifest.Edge.Exposure), plugins.EdgeExposureAdminOnly),
+				authCfg:        p.Manifest.Edge.Auth,
+				frameAncestors: ancestors,
 			}
 		}
 		cached = next
@@ -246,51 +258,109 @@ func resolveEdgeRecordProvider(upstreamURL, stateDir string, providers []RecordP
 	return NewCachedRecordProvider(upstreamURL, stateDir, nil)
 }
 
-func allowEdgePluginPeer(ctx context.Context, addr netip.Addr, route pluginRoute, provider RecordProvider) bool {
-	if !route.adminOnly || addr.IsLoopback() {
-		return true
+func resolveExplicitEdgeRecordProvider(providers []RecordProvider) RecordProvider {
+	for _, p := range providers {
+		if p != nil {
+			return p
+		}
 	}
-	if provider == nil {
-		return false
-	}
-	snap, err := provider(ctx)
-	return err == nil && isAdminPeer(addr, snap.AdminIPs)
+	return nil
 }
 
-// NewHTTPSProxy returns a reverse proxy to upstreamURL that authenticates via stateDir/edge.token
-// and forwards the verified mesh peer IP in X-Fleet-Client-IP.
-func NewHTTPSProxy(upstreamURL, stateDir string, providers ...RecordProvider) (http.Handler, error) {
-	recordProvider := resolveEdgeRecordProvider(upstreamURL, stateDir, providers)
-	target, err := url.Parse(upstreamURL)
-	if err != nil {
-		return nil, fmt.Errorf("invalid upstream URL %q: %w", upstreamURL, err)
+func allowEdgeMeshPeer(ctx context.Context, addr netip.Addr, isPlugin bool, route pluginRoute, explicitProvider, fallbackProvider RecordProvider, tracker *edgeConnTracker) (DNSSnapshot, bool) {
+	if addr.IsLoopback() {
+		return DNSSnapshot{}, true
 	}
+	provider := explicitProvider
+	if provider == nil && isPlugin && route.adminOnly {
+		provider = fallbackProvider
+	}
+	if provider == nil {
+		return DNSSnapshot{}, !isPlugin || !route.adminOnly
+	}
+	snap, err := provider(ctx)
+	if err != nil {
+		return DNSSnapshot{}, false
+	}
+	if tracker != nil {
+		tracker.ApplySnapshot(snap)
+	}
+	if len(snap.ActiveDevices) > 0 {
+		dev, ok := snap.ActiveDevices[addr.String()]
+		if !ok {
+			return snap, false
+		}
+		if isPlugin && route.adminOnly {
+			return snap, strings.EqualFold(dev.Group, "admin") || strings.EqualFold(dev.Group, "lighthouse") || isAdminPeer(addr, snap.AdminIPs)
+		}
+		return snap, true
+	}
+	if isPlugin && route.adminOnly {
+		return snap, isAdminPeer(addr, snap.AdminIPs)
+	}
+	return snap, true
+}
 
-	loadToken := newEdgeTokenLoader(stateDir)
-	loadPlugins := newPluginRouteLoader(stateDir)
-
-	proxy := &httputil.ReverseProxy{
+func buildEdgeReverseProxy(target *url.URL) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
 		FlushInterval: -1, // Preserve SSE streaming (/v1/assistant/stream).
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			auth, hasAuth := pr.In.Context().Value(edgeAuthCtxKey{}).(edgeAuthInfo)
+			edgeInfo, hasAuth := pr.In.Context().Value(edgeAuthCtxKey{}).(edgeAuthInfo)
 			upstream := target
-			if hasAuth && auth.upstream != nil {
-				upstream = auth.upstream
+			if hasAuth && edgeInfo.upstream != nil {
+				upstream = edgeInfo.upstream
 			}
 			pr.SetURL(upstream)
 			// Preserve browser Host header so server.checkBrowserOrigin matches Origin vs Host.
 			pr.Out.Host = pr.In.Host
 			pr.Out.Header.Del(HeaderClientIP)
 			pr.Out.Header.Del(HeaderEdgeToken)
+			auth.StripIdentityHeaders(pr.Out.Header)
 			if hasAuth {
-				pr.Out.Header.Set(HeaderClientIP, auth.peerIP)
-				if !auth.isPlugin {
-					pr.Out.Header.Set(HeaderEdgeToken, auth.token)
+				pr.Out.Header.Set(HeaderClientIP, edgeInfo.peerIP)
+				if !edgeInfo.isPlugin {
+					pr.Out.Header.Set(HeaderEdgeToken, edgeInfo.token)
 				}
+				setEdgeIdentityHeaders(pr.Out.Header, edgeInfo.identity)
 			}
 			pr.Out.Header.Set("X-Forwarded-Proto", "https")
 		},
 	}
+}
+
+func setEdgeIdentityHeaders(h http.Header, id edgeIdentityResult) {
+	if id.jwt != "" {
+		h.Set(auth.HeaderIdentity, id.jwt)
+	}
+	if id.user != "" {
+		h.Set(auth.HeaderUser, id.user)
+	}
+	if id.email != "" {
+		h.Set(auth.HeaderEmail, id.email)
+	}
+	if id.group != "" {
+		h.Set(auth.HeaderGroups, id.group)
+	}
+	if id.sub != "" {
+		h.Set(auth.HeaderSub, id.sub)
+	}
+}
+
+func newHTTPSProxyWithTracker(upstreamURL, stateDir string, tracker *edgeConnTracker, providers ...RecordProvider) (http.Handler, error) {
+	explicitProvider := resolveExplicitEdgeRecordProvider(providers)
+	fallbackProvider := resolveEdgeRecordProvider(upstreamURL, stateDir, providers)
+	target, err := url.Parse(upstreamURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid upstream URL %q: %w", upstreamURL, err)
+	}
+	if tracker == nil {
+		tracker = newEdgeConnTracker()
+	}
+
+	loadToken := newEdgeTokenLoader(stateDir)
+	loadPlugins := newPluginRouteLoader(stateDir)
+	authLoader := newEdgeAuthLoader(stateDir, nil)
+	proxy := buildEdgeReverseProxy(target)
 
 	rawHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peerIP, addr, ok := peerIPFromAddr(r.RemoteAddr)
@@ -299,10 +369,6 @@ func NewHTTPSProxy(upstreamURL, stateDir string, providers ...RecordProvider) (h
 			return
 		}
 		pluginRoute, isPlugin := resolvePluginTarget(r.Host, loadPlugins())
-		if isPlugin && !allowEdgePluginPeer(r.Context(), addr, pluginRoute, recordProvider) {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
 		tok := ""
 		if !isPlugin {
 			tok = loadToken()
@@ -315,17 +381,41 @@ func NewHTTPSProxy(upstreamURL, stateDir string, providers ...RecordProvider) (h
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		snap, allowed := allowEdgeMeshPeer(r.Context(), addr, isPlugin, pluginRoute, explicitProvider, fallbackProvider, tracker)
+		if !allowed {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		devInfo, hasDev := snap.ActiveDevices[addr.String()]
+		if authLoader.handleAuthEndpoint(w, r, snap, peerIP, devInfo, hasDev, isPlugin, pluginRoute) {
+			return
+		}
+		idRes, authed := authLoader.authenticateAndMintJWT(w, r, snap, peerIP, devInfo, hasDev, isPlugin, pluginRoute)
+		if !authed {
+			return
+		}
+		reqCtx, cancelReq := context.WithCancel(r.Context())
+		defer cancelReq()
+		connID, cleanupConn := tracker.register(peerIP, cancelReq)
+		defer cleanupConn()
+		tw := &trackableResponseWriter{
+			ResponseWriter: w,
+			tracker:        tracker,
+			peerIP:         peerIP,
+			connID:         connID,
+		}
 		info := edgeAuthInfo{
 			peerIP:   peerIP,
 			token:    tok,
 			upstream: target,
 			isPlugin: isPlugin,
+			identity: idRes,
 		}
 		if isPlugin && pluginRoute.upstream != nil {
 			info.upstream = pluginRoute.upstream
 		}
-		ctx := context.WithValue(r.Context(), edgeAuthCtxKey{}, info)
-		proxy.ServeHTTP(w, r.WithContext(ctx))
+		ctx := context.WithValue(reqCtx, edgeAuthCtxKey{}, info)
+		proxy.ServeHTTP(tw, r.WithContext(ctx))
 	})
 	return observability.WrapHTTPHandler("edge", func(r *http.Request) (string, string) {
 		sub := observability.SubdomainFromHost(r.Host)
@@ -346,9 +436,11 @@ func dnsBackoffDuration(failCount int) time.Duration {
 
 type cachedRecordProvider struct {
 	endpoint       string
+	eventsEndpoint string
 	httpClient     *http.Client
 	loadToken      func() string
 	loadAdminToken func() string
+	onUpdate       func(DNSSnapshot)
 
 	mu          sync.Mutex
 	cached      DNSSnapshot
@@ -363,7 +455,6 @@ type cachedRecordProvider struct {
 
 func (p *cachedRecordProvider) finishRefresh(snap DNSSnapshot, err error) (DNSSnapshot, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if err != nil {
 		p.failCount++
 		p.retryAfter = time.Now().Add(dnsBackoffDuration(p.failCount))
@@ -381,11 +472,19 @@ func (p *cachedRecordProvider) finishRefresh(snap DNSSnapshot, err error) (DNSSn
 		close(p.refreshDone)
 		p.refreshDone = nil
 	}
+	onUpdate := p.onUpdate
 	if err != nil {
 		if p.hasCached {
-			return p.cached, nil
+			cached := p.cached
+			p.mu.Unlock()
+			return cached, nil
 		}
+		p.mu.Unlock()
 		return DNSSnapshot{}, err
+	}
+	p.mu.Unlock()
+	if onUpdate != nil {
+		onUpdate(snap)
 	}
 	return snap, nil
 }
@@ -467,16 +566,24 @@ func (p *cachedRecordProvider) get(ctx context.Context) (DNSSnapshot, error) {
 
 // NewCachedRecordProvider polls upstreamURL/v1/dns/records with TTL caching, failure backoff, and stale fallback.
 func NewCachedRecordProvider(upstreamURL, stateDir string, httpClient *http.Client) RecordProvider {
+	prov, _ := newCachedRecordProviderWithEvents(upstreamURL, stateDir, httpClient, nil)
+	return prov.get
+}
+
+func newCachedRecordProviderWithEvents(upstreamURL, stateDir string, httpClient *http.Client, onUpdate func(DNSSnapshot)) (*cachedRecordProvider, RecordProvider) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 3 * time.Second}
 	}
+	base := strings.TrimRight(upstreamURL, "/")
 	p := &cachedRecordProvider{
-		endpoint:       strings.TrimRight(upstreamURL, "/") + "/v1/dns/records",
+		endpoint:       base + "/v1/dns/records",
+		eventsEndpoint: base + "/v1/edge/events",
 		httpClient:     httpClient,
 		loadToken:      newEdgeTokenLoader(stateDir),
 		loadAdminToken: newAdminTokenLoader(stateDir),
+		onUpdate:       onUpdate,
 	}
-	return p.get
+	return p, p.get
 }
 
 // EdgeOpts configures the root-owned `fleet edge` HTTPS + DNS daemon.
@@ -520,8 +627,9 @@ func RunEdge(ctx context.Context, opts EdgeOpts) error {
 		}
 	}
 
-	provider := NewCachedRecordProvider(opts.UpstreamURL, opts.StateDir, nil)
-	proxyHandler, err := NewHTTPSProxy(opts.UpstreamURL, opts.StateDir, provider)
+	tracker := newEdgeConnTracker()
+	recProv, provider := newCachedRecordProviderWithEvents(opts.UpstreamURL, opts.StateDir, nil, tracker.ApplySnapshot)
+	proxyHandler, err := newHTTPSProxyWithTracker(opts.UpstreamURL, opts.StateDir, tracker, provider)
 	if err != nil {
 		return err
 	}
@@ -532,6 +640,7 @@ func RunEdge(ctx context.Context, opts EdgeOpts) error {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	go recProv.StartEdgeEventsLoop(runCtx)
 
 	srv := &http.Server{
 		Addr:              opts.HTTPSAddr,

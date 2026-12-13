@@ -60,6 +60,10 @@ func BuiltinObservabilityManifest(ver string) Manifest {
 		Edge: &EdgeConfig{
 			Subdomain: ObservabilityPluginName,
 			Exposure:  defaultEdgeExposure,
+			Auth: &EdgeAuthConfig{
+				Mode:         EdgeAuthModeSSO,
+				MachinePaths: []string{"/healthz", "/mcp"},
+			},
 		},
 		MCP: &MCPConfig{
 			URL:       "http://127.0.0.1:18429/mcp",

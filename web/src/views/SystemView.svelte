@@ -2,6 +2,7 @@
   import { tick } from "svelte";
   import CopyButton from "../components/CopyButton.svelte";
   import Section from "../components/Section.svelte";
+  import SystemAuthCard, { type AuthStatusData } from "../components/system/SystemAuthCard.svelte";
   import SystemDdnsCard, { type DDNSData } from "../components/system/SystemDdnsCard.svelte";
   import SystemNebulaSection from "../components/system/SystemNebulaSection.svelte";
   import SystemTlsCard, { type TLSData } from "../components/system/SystemTlsCard.svelte";
@@ -58,6 +59,7 @@
   let ddnsData = $state<DDNSData>({});
   let tlsData = $state<TLSData>({});
   let nebStatus = $state<NebulaStatus | null>(null);
+  let authStatus = $state<AuthStatusData | null>(null);
 
   let logName = $state("serve");
   let logLines = $state(150);
@@ -85,10 +87,11 @@
     statusError = "";
 
     try {
-      const [ddns, tls, neb] = await Promise.all([
+      const [ddns, tls, neb, authRes] = await Promise.all([
         api<DDNSData>("GET", "/v1/ddns", undefined, { signal }),
         api<TLSData>("GET", "/v1/tls", undefined, { signal }),
         api<NebulaStatus>("GET", "/v1/nebula/status", undefined, { signal }),
+        api<AuthStatusData>("GET", "/v1/auth/status", undefined, { signal }).catch(() => null),
       ]);
 
       if (signal.aborted) {
@@ -98,6 +101,7 @@
       ddnsData = reconcileValue(ddnsData, ddns || {});
       tlsData = reconcileValue(tlsData, tls || {});
       nebStatus = reconcileValue(nebStatus, neb || null);
+      authStatus = reconcileValue(authStatus, authRes);
       statusError = "";
       statusLoadedOnce = true;
       statusLoading = false;
@@ -342,6 +346,10 @@
         <SystemDdnsCard {ddnsData} defaultHost={ov.settings?.lighthouse_host || ""} />
         <SystemTlsCard {tlsData} defaultZoneId={ov.ddns?.zone_id || ""} />
       </div>
+    </Section>
+
+    <Section title="Core Auth &amp; SSH CA">
+      <SystemAuthCard {authStatus} />
     </Section>
   {/if}
 {/if}

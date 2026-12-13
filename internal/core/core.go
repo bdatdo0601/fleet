@@ -63,6 +63,9 @@ type SyncResult struct {
 	ReleaseSignature      string `json:"release_signature,omitempty"`
 	ReleaseMLDSASignature string `json:"release_mldsa_signature,omitempty"`
 	BinaryVersion         string `json:"binary_version,omitempty"`
+	IdentityJWKS          string `json:"identity_jwks,omitempty"`
+	AuthIssuer            string `json:"auth_issuer,omitempty"`
+	SSHUserCAPub          string `json:"ssh_user_ca_pub,omitempty"`
 }
 
 // LighthouseInfo describes the lighthouse endpoint for mobile devices.
@@ -163,11 +166,13 @@ type Fleet struct {
 	AdminToken       string
 	OnAgentProgress  func(agents.Session)
 	OnAgentAttention func(source, id, state string)
+	OnDeviceRevoked  func(name string, epoch uint64)
 	// ReleaseAnchor overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedAnchor().
 	ReleaseAnchor *release.TrustAnchor
 	// ReleaseDir overrides paths.ReleaseDir() (tests only); empty uses paths.ReleaseDir().
 	ReleaseDir       string
 	approveMu        sync.Mutex
+	revEpochMu       sync.Mutex
 	spawnLocksMu     sync.Mutex
 	spawnLocks       map[string]*spawnKeyLock
 	dupKillMu        sync.Mutex
@@ -355,6 +360,7 @@ func Initialize(opts InitOpts) (*Fleet, error) {
 
 // Close stops background workers and closes underlying SQLite databases.
 func (f *Fleet) Close() error {
+	dropEdgeStateHub(f)
 	var errs []error
 	if f.Curator != nil {
 		f.Curator.Stop()
@@ -622,7 +628,7 @@ func (f *Fleet) ConfigFor(dev *registry.Device) (*string, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := render.Render(dev.Kind, settings, blocklist, "")
+	cfg, err := render.RenderForDevice(dev.Kind, dev.Grp, settings, blocklist, "")
 	if err != nil {
 		return nil, err
 	}
@@ -793,6 +799,7 @@ func (f *Fleet) Sync(dev *registry.Device, clientVersion, osName, archName strin
 			}
 		}
 	}
+	f.PopulateSyncAuth(&res)
 	return res, nil
 }
 
@@ -933,6 +940,7 @@ func (f *Fleet) Approve(opts ApproveOpts) (ApproveResult, error) {
 	if dev == nil {
 		return ApproveResult{}, newFleetErr("device missing after registration", 500)
 	}
+	f.NotifyEdgeStateChanged()
 	return f.buildApproveResult(opts, dev, ip, cert, meta.NotAfter)
 }
 
@@ -966,7 +974,11 @@ func (f *Fleet) SetProfile(name, profile string) (*registry.Device, error) {
 	if dev.Kind == "lighthouse" && profile != "personal" {
 		return nil, newFleetErr("the lighthouse profile must remain personal", 409)
 	}
-	return f.Registry.SetProfile(name, profile)
+	dev, err = f.Registry.SetProfile(name, profile)
+	if err == nil {
+		f.NotifyEdgeStateChanged()
+	}
+	return dev, err
 }
 
 // SetTags updates a device's authoritative node tags on the lighthouse.
@@ -978,33 +990,13 @@ func (f *Fleet) SetTags(name string, tags []string) (*registry.Device, error) {
 	if err != nil {
 		return nil, newFleetErr(err.Error(), 400)
 	}
+	f.NotifyEdgeStateChanged()
 	return dev, nil
 }
 
-// Revoke cuts off a device and blocklists its current certificate.
+// Revoke cuts off a device, blocklists its cert, cancels watches, and pushes mesh/edge invalidation.
 func (f *Fleet) Revoke(name string) error {
-	f.approveMu.Lock()
-	defer f.approveMu.Unlock()
-	dev, err := f.existing(name)
-	if err != nil {
-		return err
-	}
-	if dev.Kind == "lighthouse" {
-		return newFleetErr("the lighthouse can't be revoked", 409)
-	}
-	if !dev.Active() {
-		return newFleetErr(fmt.Sprintf("%s is already revoked", name), 409)
-	}
-	if err := f.Registry.Revoke(name); err != nil {
-		return err
-	}
-	if f.Broker != nil {
-		f.Broker.Disconnect(name)
-	}
-	if f.Agents != nil {
-		_ = f.Agents.MarkNodeOffline(name)
-	}
-	return nil
+	return f.revokeDevice(name)
 }
 
 // List returns all devices for GET /v1/devices.

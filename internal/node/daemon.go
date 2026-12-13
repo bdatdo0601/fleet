@@ -1327,6 +1327,8 @@ func (d *Daemon) dispatchIncomingWSFrame(pingCtx context.Context, gen uint64, fr
 		d.applyPeersDelta(frame.PeersDelta)
 	case "peer_inbox":
 		d.enqueuePeerInbox(frame.PeerInbox)
+	case "sync_nebula":
+		d.handleSyncNebula(frame.SyncNebula)
 	}
 	return nil
 }

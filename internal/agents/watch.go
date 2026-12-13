@@ -659,6 +659,25 @@ func (h *Hub) DeleteWatch(callerDevice string, isAdmin bool, watchID, watcherSes
 	return int(n), nil
 }
 
+// CancelDeviceWatches removes all watches owned by watcherDevice (used on device revocation).
+func (h *Hub) CancelDeviceWatches(watcherDevice string) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.checkOpenLocked(); err != nil {
+		return 0, err
+	}
+	dev := strings.TrimSpace(watcherDevice)
+	if dev == "" {
+		return 0, nil
+	}
+	res, err := h.db.Exec("DELETE FROM session_watches WHERE watcher_device = ?", dev)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 // WaitForSessionEvent blocks until a matching state transition occurs or timeout elapses.
 func (h *Hub) WaitForSessionEvent(ctx context.Context, p WatchWaitParams) (WatchWaitResult, error) {
 	events, err := ParseWatchEvents(p.Events)

@@ -28,13 +28,25 @@ const (
 
 var meshPrefix = netip.MustParsePrefix(paths.MeshCIDR)
 
+// EdgeDeviceInfo describes one active mesh device known to `fleet edge`.
+type EdgeDeviceInfo struct {
+	Name    string   `json:"name"`
+	IP      string   `json:"ip"`
+	Group   string   `json:"group"`
+	Profile string   `json:"profile"`
+	Tags    []string `json:"tags,omitempty"`
+	CertID  string   `json:"cert_id,omitempty"`
+}
+
 // DNSSnapshot describes the authoritative private zone and active A-record mappings.
 type DNSSnapshot struct {
-	Domain       string            `json:"domain"`
-	Enabled      bool              `json:"enabled"`
-	LighthouseIP string            `json:"lighthouse_ip"`
-	Records      map[string]string `json:"records"`
-	AdminIPs     []string          `json:"admin_ips,omitempty"`
+	Domain          string                    `json:"domain"`
+	Enabled         bool                      `json:"enabled"`
+	LighthouseIP    string                    `json:"lighthouse_ip"`
+	Records         map[string]string         `json:"records"`
+	AdminIPs        []string                  `json:"admin_ips,omitempty"`
+	RevocationEpoch uint64                    `json:"revocation_epoch,omitempty"`
+	ActiveDevices   map[string]EdgeDeviceInfo `json:"active_devices,omitempty"`
 }
 
 // RecordProvider returns the latest zone snapshot for incoming DNS queries.

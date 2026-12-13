@@ -20,8 +20,10 @@ import (
 )
 
 const (
-	Request  = "FLEET JOIN REQUEST"
-	Response = "FLEET JOIN RESPONSE"
+	Request         = "FLEET JOIN REQUEST"
+	Response        = "FLEET JOIN RESPONSE"
+	RecoverRequest  = "FLEET RECOVER REQUEST"
+	RecoverResponse = "FLEET RECOVER RESPONSE"
 
 	maxDecodedBytes = 1 << 20
 	maxBlockBytes   = 1 << 20

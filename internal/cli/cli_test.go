@@ -593,8 +593,8 @@ func TestApplySyncedFilesSkipsEmptyCerts(t *testing.T) {
 	}
 	var out bytes.Buffer
 	cio := &IO{Stdout: &out, Stderr: &out}
-	if err := applySyncedFiles(cio, "2026-12-11T00:00:00", core.SyncResult{Name: "laptop"}); err != nil {
-		t.Fatalf("applySyncedFiles: %v", err)
+	if err := applySyncedFilesWithOpts(cio, "2026-12-11T00:00:00", core.SyncResult{Name: "laptop"}, syncRollbackOpts{}); err != nil {
+		t.Fatalf("applySyncedFilesWithOpts: %v", err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(etc, "ca.crt")); string(b) != "existing-ca" {
 		t.Fatalf("ca.crt overwritten on empty sync payload: %q", string(b))
