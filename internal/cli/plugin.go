@@ -708,6 +708,11 @@ func cmdPluginRun(args []string, _ *IO) error {
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(os.Getenv("FLEET_DOMAIN")) == "" {
+		if dom := detectMeshDomain(sd); dom != "" {
+			_ = os.Setenv("FLEET_DOMAIN", dom)
+		}
+	}
 	argv, err := plugins.ResolveServiceCommand(inst)
 	if err != nil {
 		return err

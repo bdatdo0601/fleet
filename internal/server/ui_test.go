@@ -994,3 +994,48 @@ func TestWebUIPluginIframeEmbedding(t *testing.T) {
 		t.Fatalf("expected 200 for /assistant-widget with Sec-Fetch-Site: same-site, got %d", st)
 	}
 }
+
+func TestWebUIPluginAllowParentDomainFraming(t *testing.T) {
+	t.Parallel()
+	f, srv, _ := setupTestServer(t)
+
+	if err := f.Registry.SetSetting("tls_domain", "fleet.alice.dev"); err != nil {
+		t.Fatal(err)
+	}
+	pluginDir := filepath.Join(f.Root, "plugins", "big-boi")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := plugins.Manifest{
+		Name:    "big-boi",
+		Version: "1.0.0",
+		Service: &plugins.ServiceConfig{Upstream: "http://127.0.0.1:7810"},
+		Edge: &plugins.EdgeConfig{
+			Subdomain:                "bigboi",
+			Exposure:                 "mesh_only",
+			AllowParentDomainFraming: true,
+		},
+	}
+	rawManifest, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "manifest.json"), rawManifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, hdr, _ := doRawReq(t, srv.URL+"/assistant-widget", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET /assistant-widget expected 200, got %d", st)
+	}
+	csp := hdr.Get("Content-Security-Policy")
+	for _, want := range []string{
+		"https://bigboi.fleet.alice.dev",
+		"https://alice.dev",
+		"https://*.alice.dev",
+	} {
+		if !strings.Contains(csp, want) {
+			t.Fatalf("expected CSP to include %q, got %q", want, csp)
+		}
+	}
+}

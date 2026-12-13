@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -231,20 +232,77 @@ func parseSHA256Sums(raw []byte, wantName string) (string, error) {
 	return "", fmt.Errorf("SHA256SUMS missing digest for %s", wantName)
 }
 
-func pickReleaseAssets(assets []ghReleaseAsset) (tarAsset, sumAsset ghReleaseAsset, err error) {
-	for _, a := range assets {
-		switch {
-		case a.Name == "SHA256SUMS":
-			sumAsset = a
-		case strings.HasSuffix(a.Name, ".tar.gz") || strings.HasSuffix(a.Name, ".tgz"):
-			if tarAsset.Name == "" || strings.Contains(a.Name, "plugin") {
-				tarAsset = a
-			}
+var knownReleasePlatformTokens = []string{
+	"darwin-arm64", "darwin_arm64",
+	"darwin-amd64", "darwin_amd64",
+	"linux-arm64", "linux_arm64",
+	"linux-amd64", "linux_amd64",
+	"windows-amd64", "windows_amd64",
+}
+
+func assetHasTargetToken(lowerName, goos, goarch string) bool {
+	dash := strings.ToLower(goos + "-" + goarch)
+	under := strings.ToLower(goos + "_" + goarch)
+	return strings.Contains(lowerName, dash) || strings.Contains(lowerName, under)
+}
+
+func assetHasAnyPlatformToken(lowerName string) bool {
+	for _, tok := range knownReleasePlatformTokens {
+		if strings.Contains(lowerName, tok) {
+			return true
 		}
 	}
-	if tarAsset.URL == "" {
+	return false
+}
+
+func pickReleaseAssets(assets []ghReleaseAsset) (tarAsset, sumAsset ghReleaseAsset, err error) {
+	return pickReleaseAssetsForTarget(assets, runtime.GOOS, runtime.GOARCH)
+}
+
+func pickReleaseAssetsForTarget(assets []ghReleaseAsset, goos, goarch string) (tarAsset, sumAsset ghReleaseAsset, err error) {
+	var targetMatch ghReleaseAsset
+	var agnosticMatch ghReleaseAsset
+	var sawPlatformAsset bool
+	var available []string
+
+	for _, a := range assets {
+		if a.Name == "SHA256SUMS" {
+			sumAsset = a
+			continue
+		}
+		if !strings.HasSuffix(a.Name, ".tar.gz") && !strings.HasSuffix(a.Name, ".tgz") {
+			continue
+		}
+		available = append(available, a.Name)
+		lower := strings.ToLower(a.Name)
+		switch {
+		case assetHasTargetToken(lower, goos, goarch):
+			if targetMatch.Name == "" || strings.Contains(lower, "plugin") {
+				targetMatch = a
+			}
+		case assetHasAnyPlatformToken(lower):
+			sawPlatformAsset = true
+		case agnosticMatch.Name == "" || strings.Contains(lower, "plugin"):
+			agnosticMatch = a
+		}
+	}
+
+	switch {
+	case targetMatch.URL != "":
+		tarAsset = targetMatch
+	case agnosticMatch.URL != "":
+		tarAsset = agnosticMatch
+	case sawPlatformAsset:
+		return ghReleaseAsset{}, ghReleaseAsset{}, fmt.Errorf(
+			"release has no plugin bundle for %s/%s (available: %s)",
+			goos,
+			goarch,
+			strings.Join(available, ", "),
+		)
+	default:
 		return ghReleaseAsset{}, ghReleaseAsset{}, errors.New("release does not contain a .tar.gz plugin bundle asset")
 	}
+
 	if sumAsset.URL == "" {
 		return ghReleaseAsset{}, ghReleaseAsset{}, errors.New("release does not contain a SHA256SUMS asset")
 	}

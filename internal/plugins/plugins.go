@@ -131,9 +131,10 @@ type AWSConfig struct {
 
 // EdgeConfig defines how `fleet edge` and mesh DNS expose a plugin subdomain.
 type EdgeConfig struct {
-	Subdomain      string   `json:"subdomain"`
-	Exposure       string   `json:"exposure,omitempty"`
-	FrameAncestors []string `json:"frame_ancestors,omitempty"`
+	Subdomain                string   `json:"subdomain"`
+	Exposure                 string   `json:"exposure,omitempty"`
+	FrameAncestors           []string `json:"frame_ancestors,omitempty"`
+	AllowParentDomainFraming bool     `json:"allow_parent_domain_framing,omitempty"`
 }
 
 // MCPConfig defines a plugin-hosted MCP server endpoint, exposure scope, and policy defaults.
