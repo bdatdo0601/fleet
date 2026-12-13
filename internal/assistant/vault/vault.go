@@ -165,6 +165,44 @@ func (v *Vault) ResolveRel(rel string) (string, string, error) {
 	return filepath.ToSlash(clean), full, nil
 }
 
+// NormalizeVaultPrefix validates and normalizes a relative vault directory prefix.
+func NormalizeVaultPrefix(prefix string) (string, error) {
+	if strings.ContainsRune(prefix, 0) {
+		return "", newErr("invalid prefix", http.StatusBadRequest)
+	}
+	trimmed := strings.TrimSpace(prefix)
+	if trimmed == "" {
+		return "", nil
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return "", newErr("prefix must be relative and stay inside vault", http.StatusBadRequest)
+	}
+	slash := strings.ReplaceAll(trimmed, `\`, "/")
+	clean := filepath.ToSlash(filepath.Clean(slash))
+	if clean == "." {
+		return "", nil
+	}
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", newErr("prefix must stay inside vault", http.StatusBadRequest)
+	}
+	return strings.Trim(clean, "/"), nil
+}
+
+// MatchVaultPrefix reports whether relPath sits under normPrefix (or equals it), case-insensitively.
+func MatchVaultPrefix(relPath, normPrefix string) bool {
+	p := strings.ToLower(strings.Trim(normPrefix, "/"))
+	if p == "" {
+		return true
+	}
+	rel := strings.ToLower(strings.Trim(filepath.ToSlash(relPath), "/"))
+	return rel == p || strings.HasPrefix(rel, p+"/")
+}
+
+// IsRawVaultPath reports whether relPath sits inside the top-level raw/ directory.
+func IsRawVaultPath(relPath string) bool {
+	return MatchVaultPrefix(relPath, "raw")
+}
+
 // IsAutoWritable reports whether rel sits inside an auto-writable vault folder.
 func IsAutoWritable(rel string, allowedDirs []string) bool {
 	slash := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(rel), "/"))
@@ -180,9 +218,22 @@ func IsAutoWritable(rel string, allowedDirs []string) bool {
 	return false
 }
 
-// EnsureScaffold creates baseline _agent and _skills files only if missing.
+// EnsureScaffold creates baseline _agent, _skills, raw, and wiki files only if missing.
 func (v *Vault) EnsureScaffold() error {
-	for _, dir := range []string{"_agent/memory/archive", "_skills", "_tools", "Daily", "Inbox"} {
+	for _, dir := range []string{
+		"_agent/memory/archive",
+		"_skills",
+		"_tools",
+		"Daily",
+		"Inbox",
+		"raw",
+		"raw/assets",
+		"wiki",
+		"wiki/sources",
+		"wiki/entities",
+		"wiki/concepts",
+		"wiki/comparisons",
+	} {
 		if err := os.MkdirAll(filepath.Join(v.Root, dir), 0o755); err != nil {
 			return err
 		}
@@ -230,6 +281,17 @@ _Append-only dated observation log maintained by the background Observer._
 `,
 		"_agent/memory/STREAM_PREFS.md": `# Event Stream Preferences
 _Learned routing, escalation, and mute preferences distilled from your Digest actions and chat instructions._
+`,
+		"wiki/index.md": `# Wiki Index
+_Content catalog of compiled knowledge pages in wiki/. Maintained on every ingest, filed query, and lint pass._
+
+## Sources
+## Entities
+## Concepts
+## Comparisons
+`,
+		"wiki/log.md": `# Wiki Log
+_Append-only chronological record of wiki operations (## [YYYY-MM-DD] ingest|query|lint | Title)._
 `,
 		"_skills/lighthouse-self-config/SKILL.md": lighthouseSelfConfigSkill,
 	}
@@ -422,14 +484,20 @@ func NonEmptyBody(content string) bool {
 	return false
 }
 
-// ListFiles lists regular files inside the vault matching query (case-insensitive path substring), sorted newest first.
-func (v *Vault) ListFiles(query string, limit int) ([]VaultFileInfo, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 50
+// ListFilesWithPrefix lists regular files under prefix matching optional query, sorted newest first.
+func (v *Vault) ListFilesWithPrefix(prefix, query string, limit int) ([]VaultFileInfo, error) {
+	normPrefix, err := NormalizeVaultPrefix(prefix)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 100
+	} else if limit > 500 {
+		limit = 500
 	}
 	needle := strings.ToLower(strings.TrimSpace(query))
 	var out []VaultFileInfo
-	err := filepath.WalkDir(v.Root, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(v.Root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if d != nil && d.IsDir() {
 				return filepath.SkipDir
@@ -449,6 +517,9 @@ func (v *Vault) ListFiles(query string, limit int) ([]VaultFileInfo, error) {
 		rel, rErr := filepath.Rel(v.Root, path)
 		if rErr == nil {
 			slashRel := filepath.ToSlash(rel)
+			if !MatchVaultPrefix(slashRel, normPrefix) {
+				return nil
+			}
 			if needle == "" || strings.Contains(strings.ToLower(slashRel), needle) {
 				if info, iErr := d.Info(); iErr == nil {
 					mimeType := DetectFileMIME(name, "", ReadHeadSample(path, 256))

@@ -483,8 +483,12 @@ func TestVaultSafetySkillsAndSearch(t *testing.T) {
 		t.Fatalf("unexpected parsed frontmatter: %+v", sk)
 	}
 	skills, err := v.ListSkills()
-	if err != nil || len(skills) != 7 {
-		t.Fatalf("expected 7 skills (6 scaffolded + morning-briefing), got %d (%v)", len(skills), err)
+	if err != nil || len(skills) != 8 {
+		t.Fatalf("expected 8 skills (7 scaffolded + morning-briefing), got %d (%v)", len(skills), err)
+	}
+	wikiSk, err := v.GetSkill("llm-wiki")
+	if err != nil || !strings.Contains(wikiSk.Content, "vault_list") {
+		t.Fatalf("expected scaffolded llm-wiki skill, got %+v (%v)", wikiSk, err)
 	}
 	supSkill, err := v.GetSkill("fleet-session-supervisor")
 	if err != nil || !strings.Contains(supSkill.Content, "fleet_respond_agent") {
@@ -505,12 +509,18 @@ func TestVaultSafetySkillsAndSearch(t *testing.T) {
 	if after, err := v.GetSkill("lighthouse-self-config"); err != nil || !strings.Contains(after.Content, "Custom note") {
 		t.Fatalf("expected user edits to lighthouse-self-config preserved, got %+v (%v)", after, err)
 	}
-	hits, err := v.Search("calendar", 10)
+	hits, err := v.SearchWithOptions("calendar", 10, VaultSearchOptions{})
 	if err != nil || len(hits) == 0 {
 		t.Fatalf("expected vault search hit, got %+v (%v)", hits, err)
 	}
 	if !IsAutoWritable("Daily/2026-11-27.md", DefaultConfig().AutoWriteDirs) {
 		t.Fatalf("Daily/ should be auto-writable")
+	}
+	if !IsAutoWritable("wiki/concepts/note.md", DefaultConfig().AutoWriteDirs) {
+		t.Fatalf("wiki/ should be auto-writable")
+	}
+	if IsAutoWritable("raw/article.md", DefaultConfig().AutoWriteDirs) {
+		t.Fatalf("raw/ must require approval")
 	}
 	if IsAutoWritable("Projects/RoadMap.md", DefaultConfig().AutoWriteDirs) {
 		t.Fatalf("Projects/ must require approval")

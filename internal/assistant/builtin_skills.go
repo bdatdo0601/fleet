@@ -13,3 +13,6 @@ var fleetOpsRoutingSkill string
 
 //go:embed builtin_skills/credentials-and-mcp.md
 var credentialsAndMCPSkill string
+
+//go:embed builtin_skills/llm-wiki.md
+var llmWikiSkill string

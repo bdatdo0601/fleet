@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"database/sql"
 	"io/fs"
 	"net/http"
 	"os"
@@ -13,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/bdatdo0601/fleet/internal/assistant/vault"
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
@@ -268,32 +268,36 @@ func (s *Store) VaultChunkCounts(model string) (chunks, embedded int, err error)
 	return chunks, embedded, nil
 }
 
-func (s *Store) searchVaultChunksFTS(vaultName, matchExpr string, limit int) ([]vaultChunkHit, error) {
+func escapeSQLLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+func appendVaultPrefixClause(where *strings.Builder, args *[]any, col, normPrefix string) {
+	p := strings.ToLower(strings.Trim(normPrefix, "/"))
+	if p == "" {
+		return
+	}
+	where.WriteString(` AND (LOWER(` + col + `) = ? OR LOWER(` + col + `) LIKE ? ESCAPE '\')`)
+	*args = append(*args, p, escapeSQLLike(p)+"/%")
+}
+
+func (s *Store) searchVaultChunksFTS(vaultName, matchExpr, normPrefix string, limit int) ([]vaultChunkHit, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var rows *sql.Rows
-	var err error
+	var q strings.Builder
+	args := []any{matchExpr}
+	q.WriteString(`SELECT c.vault_name, c.rel_path, c.heading, c.text, -bm25(assistant_vault_chunks_fts, 0.5, 2.0, 2.5, 1.0) AS score
+		 FROM assistant_vault_chunks_fts
+		 JOIN assistant_vault_chunks c ON c.id = assistant_vault_chunks_fts.rowid
+		 WHERE assistant_vault_chunks_fts MATCH ?`)
 	if vaultName != "" && vaultName != "all" {
-		rows, err = s.db.Query(
-			`SELECT c.vault_name, c.rel_path, c.heading, c.text, -bm25(assistant_vault_chunks_fts, 0.5, 2.0, 2.5, 1.0) AS score
-			 FROM assistant_vault_chunks_fts
-			 JOIN assistant_vault_chunks c ON c.id = assistant_vault_chunks_fts.rowid
-			 WHERE assistant_vault_chunks_fts MATCH ? AND c.vault_name = ?
-			 ORDER BY bm25(assistant_vault_chunks_fts, 0.5, 2.0, 2.5, 1.0) ASC
-			 LIMIT ?`,
-			matchExpr, vaultName, limit,
-		)
-	} else {
-		rows, err = s.db.Query(
-			`SELECT c.vault_name, c.rel_path, c.heading, c.text, -bm25(assistant_vault_chunks_fts, 0.5, 2.0, 2.5, 1.0) AS score
-			 FROM assistant_vault_chunks_fts
-			 JOIN assistant_vault_chunks c ON c.id = assistant_vault_chunks_fts.rowid
-			 WHERE assistant_vault_chunks_fts MATCH ?
-			 ORDER BY bm25(assistant_vault_chunks_fts, 0.5, 2.0, 2.5, 1.0) ASC
-			 LIMIT ?`,
-			matchExpr, limit,
-		)
+		q.WriteString(` AND c.vault_name = ?`)
+		args = append(args, vaultName)
 	}
+	appendVaultPrefixClause(&q, &args, "c.rel_path", normPrefix)
+	q.WriteString(` ORDER BY bm25(assistant_vault_chunks_fts, 0.5, 2.0, 2.5, 1.0) ASC LIMIT ?`)
+	args = append(args, limit)
+	rows, err := s.db.Query(q.String(), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -309,26 +313,20 @@ func (s *Store) searchVaultChunksFTS(vaultName, matchExpr string, limit int) ([]
 	return out, rows.Err()
 }
 
-func (s *Store) listVaultChunkVectors(vaultName, model string) ([]vaultChunkVec, error) {
+func (s *Store) listVaultChunkVectors(vaultName, model, normPrefix string) ([]vaultChunkVec, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var rows *sql.Rows
-	var err error
+	var q strings.Builder
+	args := []any{model}
+	q.WriteString(`SELECT id, vault_name, rel_path, heading, text, embedding
+		 FROM assistant_vault_chunks
+		 WHERE embedding IS NOT NULL AND embedding_model = ?`)
 	if vaultName != "" && vaultName != "all" {
-		rows, err = s.db.Query(
-			`SELECT id, vault_name, rel_path, heading, text, embedding
-			 FROM assistant_vault_chunks
-			 WHERE vault_name = ? AND embedding IS NOT NULL AND embedding_model = ?`,
-			vaultName, model,
-		)
-	} else {
-		rows, err = s.db.Query(
-			`SELECT id, vault_name, rel_path, heading, text, embedding
-			 FROM assistant_vault_chunks
-			 WHERE embedding IS NOT NULL AND embedding_model = ?`,
-			model,
-		)
+		q.WriteString(` AND vault_name = ?`)
+		args = append(args, vaultName)
 	}
+	appendVaultPrefixClause(&q, &args, "rel_path", normPrefix)
+	rows, err := s.db.Query(q.String(), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +375,8 @@ func (e *Engine) syncVaultFiles(ctx context.Context, vaultName, rootDir string) 
 		return err
 	}
 	seen := make(map[string]struct{}, len(prevStates))
-	walkErr := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, wErr error) error {
+	rootClean := filepath.Clean(rootDir)
+	walkErr := filepath.WalkDir(rootClean, func(path string, d fs.DirEntry, wErr error) error {
 		if wErr != nil || d == nil {
 			return filepath.SkipDir
 		}
@@ -389,12 +388,15 @@ func (e *Engine) syncVaultFiles(ctx context.Context, vaultName, rootDir string) 
 			if name == ".git" || name == ".obsidian" || name == ".trash" {
 				return filepath.SkipDir
 			}
+			if rel, rErr := filepath.Rel(rootClean, path); rErr == nil && vault.IsRawVaultPath(filepath.ToSlash(rel)) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if !strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
 			return nil
 		}
-		if rel, err := filepath.Rel(rootDir, path); err == nil {
+		if rel, err := filepath.Rel(rootClean, path); err == nil {
 			rel = filepath.ToSlash(rel)
 			seen[rel] = struct{}{}
 			if info, err := d.Info(); err == nil {
@@ -536,8 +538,12 @@ func (e *Engine) maybeSyncVaultIndex(ctx context.Context, vaultName string) {
 	}
 }
 
-// SearchVaultIndex runs FTS5 + optional cosine vector RRF search across indexed vault chunks.
-func (e *Engine) SearchVaultIndex(ctx context.Context, vaultName, query string, limit int, embedCfg memory.EmbedConfig) ([]VaultSearchHit, error) {
+// SearchVaultIndexWithPrefix runs FTS5 + optional cosine vector RRF search scoped to pathPrefix.
+func (e *Engine) SearchVaultIndexWithPrefix(ctx context.Context, vaultName, query, pathPrefix string, limit int, embedCfg memory.EmbedConfig) ([]VaultSearchHit, error) {
+	normPrefix, err := vault.NormalizeVaultPrefix(pathPrefix)
+	if err != nil {
+		return nil, err
+	}
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
@@ -551,13 +557,12 @@ func (e *Engine) SearchVaultIndex(ctx context.Context, vaultName, query string, 
 	tokens := tokenizeVaultFTS(trimmed)
 	var ftsHits []vaultChunkHit
 	if len(tokens) > 0 {
-		var err error
-		ftsHits, err = e.store.searchVaultChunksFTS(target, strings.Join(tokens, " "), candLimit)
+		ftsHits, err = e.store.searchVaultChunksFTS(target, strings.Join(tokens, " "), normPrefix, candLimit)
 		if err != nil {
 			return nil, err
 		}
 		if len(ftsHits) == 0 && len(tokens) > 1 {
-			ftsHits, err = e.store.searchVaultChunksFTS(target, strings.Join(tokens, " OR "), candLimit)
+			ftsHits, err = e.store.searchVaultChunksFTS(target, strings.Join(tokens, " OR "), normPrefix, candLimit)
 			if err != nil {
 				return nil, err
 			}
@@ -566,12 +571,12 @@ func (e *Engine) SearchVaultIndex(ctx context.Context, vaultName, query string, 
 
 	var vecHits []vaultChunkHit
 	if embedCfg.Enabled && strings.TrimSpace(embedCfg.Model) != "" {
-		vecHits = e.searchVaultVectors(ctx, target, trimmed, candLimit, embedCfg)
+		vecHits = e.searchVaultVectors(ctx, target, trimmed, normPrefix, candLimit, embedCfg)
 	}
 	return fuseVaultChunkHits(ftsHits, vecHits, strings.Fields(strings.ToLower(trimmed)), limit), nil
 }
 
-func (e *Engine) searchVaultVectors(ctx context.Context, vaultName, query string, limit int, embedCfg memory.EmbedConfig) []vaultChunkHit {
+func (e *Engine) searchVaultVectors(ctx context.Context, vaultName, query, normPrefix string, limit int, embedCfg memory.EmbedConfig) []vaultChunkHit {
 	qCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	res, err := memory.EmbedTextsWithResult(qCtx, &http.Client{Timeout: 2 * time.Second}, embedCfg, []string{query})
@@ -584,7 +589,7 @@ func (e *Engine) searchVaultVectors(ctx context.Context, vaultName, query string
 	if len(qVec) == 0 {
 		return nil
 	}
-	cands, err := e.store.listVaultChunkVectors(vaultName, embedCfg.Model)
+	cands, err := e.store.listVaultChunkVectors(vaultName, embedCfg.Model, normPrefix)
 	if err != nil || len(cands) == 0 {
 		return nil
 	}

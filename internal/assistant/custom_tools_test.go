@@ -374,6 +374,7 @@ func TestMinimalPromptSelfModParityAndFrontierRouting(t *testing.T) {
 		"fleet-ops-routing",
 		"credentials-and-mcp",
 		"lighthouse-self-config",
+		"llm-wiki",
 		"Settings/CLI-only",
 	} {
 		if !strings.Contains(sysPrompt, want) {

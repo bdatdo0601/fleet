@@ -91,6 +91,7 @@ var builtInToolDefs = []builtInToolDef{
 	{Name: "timer_cancel", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "timer"},
 
 	// Vault
+	{Name: "vault_list", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "vault"},
 	{Name: "vault_search", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "vault"},
 	{Name: "vault_read", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "vault"},
 	{Name: "vault_append", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "vault"},
