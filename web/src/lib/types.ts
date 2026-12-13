@@ -355,6 +355,9 @@ export interface DigestItem {
   hold_until?: string;
   triage_note?: string;
   briefing_message_id?: number;
+  triage_tier?: string;
+  first_unreviewed_at?: string;
+  settle_until?: string;
   created_at?: string;
   updated_at?: string;
 }

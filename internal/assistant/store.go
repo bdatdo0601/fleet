@@ -344,6 +344,9 @@ CREATE TABLE IF NOT EXISTS assistant_digest_items (
   briefing_message_id  INTEGER NOT NULL DEFAULT 0,
   bindings_json        TEXT NOT NULL DEFAULT '[]',
   untrusted_events_json TEXT NOT NULL DEFAULT '[]',
+  triage_tier          TEXT NOT NULL DEFAULT 'fast',
+  first_unreviewed_at  TEXT NOT NULL DEFAULT '',
+  settle_until         TEXT NOT NULL DEFAULT '',
   created_at           TEXT NOT NULL,
   updated_at           TEXT NOT NULL
 );

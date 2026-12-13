@@ -170,7 +170,19 @@
                 </select>
               {/snippet}
             </Field>
-            {#if rule.sink === "immediate"}
+            {#if rule.sink === "digest"}
+              <Field label="Triage Priority Tier">
+                {#snippet children(id)}
+                  <select {id} bind:value={rule.priority}>
+                    <option value="">Auto</option>
+                    <option value="immediate">Immediate (0s)</option>
+                    <option value="fast">Fast (15s / 45s)</option>
+                    <option value="bursty">Bursty (30s / 2m)</option>
+                    <option value="low">Low (briefing only)</option>
+                  </select>
+                {/snippet}
+              </Field>
+            {:else if rule.sink === "immediate"}
               <Field label="Target Channel (optional)">
                 {#snippet children(id)}
                   <input {id} type="text" placeholder="general or work" bind:value={rule.channel_id} />

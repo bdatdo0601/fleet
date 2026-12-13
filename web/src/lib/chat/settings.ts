@@ -93,11 +93,42 @@ function buildLocationPayload(cfg: AssistantConfig, form: SettingsFormState) {
   };
 }
 
+const VALID_INGRESS_PRIORITIES = new Set([
+  'normal',
+  'urgent',
+  'immediate',
+  'fast',
+  'bursty',
+  'low',
+]);
+
+function normalizeRulePriority(raw?: string) {
+  const clean = (raw || '').trim().toLowerCase();
+
+  return VALID_INGRESS_PRIORITIES.has(clean) ? clean : '';
+}
+
+function clampParsedInt(raw: string, fallback: number, minVal: number, maxVal: number) {
+  const parsed = Number.parseInt(raw, 10);
+  const val = Number.isNaN(parsed) ? fallback : parsed;
+
+  return Math.min(maxVal, Math.max(minVal, val));
+}
+
 function buildTriagePayload(
   evCfg: NonNullable<AssistantConfig['events']>,
   form: SettingsFormState
 ) {
   const evTriageCfg = evCfg.triage || {};
+  const fastDebounce = clampParsedInt(form.evTriageFastDebounceSec, 15, 1, 600);
+  const fastMaxWait = clampParsedInt(form.evTriageFastMaxWaitSec, 45, fastDebounce, 1800);
+  const burstyDebounce = clampParsedInt(form.evTriageBurstyDebounceSec, 30, 1, 600);
+  const burstyMaxWait = clampParsedInt(form.evTriageBurstyMaxWaitSec, 120, burstyDebounce, 3600);
+  const briefingMergeMinutes = clampParsedInt(form.evTriageBriefingMergeMins, 15, 0, 120);
+  const intervalMinutes = clampParsedInt(form.evTriageIntervalMinutes, 15, 1, 1440);
+  const maxEscalationsPerHour = clampParsedInt(form.evTriageMaxEscalationsPerHour, 12, 1, 200);
+  const parsedSalience = Number.parseFloat(form.evTriageMinSalience || '8');
+  const minSalienceEarlyTrigger = Math.max(0.1, Number.isNaN(parsedSalience) ? 8 : parsedSalience);
 
   return {
     ingress_rules: form.evIngressRules.map((rule) => ({
@@ -105,23 +136,20 @@ function buildTriagePayload(
       name: (rule.name || '').trim(),
       match_query: (rule.match_query || '').trim(),
       channel_id: (rule.channel_id || '').trim(),
-      priority: rule.priority === 'urgent' ? 'urgent' : rule.priority === 'normal' ? 'normal' : '',
+      priority: normalizeRulePriority(rule.priority),
     })),
     triage: {
       ...evTriageCfg,
       enabled: form.evTriageEnabled,
-      interval_minutes: Math.max(
-        1,
-        Number.parseInt(form.evTriageIntervalMinutes || '15', 10) || 15
-      ),
-      max_escalations_per_hour: Math.max(
-        1,
-        Number.parseInt(form.evTriageMaxEscalationsPerHour || '12', 10) || 12
-      ),
-      min_salience_early_trigger: Math.max(
-        0.1,
-        Number.parseFloat(form.evTriageMinSalience || '8') || 8
-      ),
+      mode: form.evTriageMode === 'interval' ? 'interval' : 'debounce',
+      interval_minutes: intervalMinutes,
+      max_escalations_per_hour: maxEscalationsPerHour,
+      min_salience_early_trigger: minSalienceEarlyTrigger,
+      fast_debounce_seconds: fastDebounce,
+      fast_max_wait_seconds: fastMaxWait,
+      bursty_debounce_seconds: burstyDebounce,
+      bursty_max_wait_seconds: burstyMaxWait,
+      briefing_merge_minutes: briefingMergeMinutes,
       respect_quiet_hours: form.evTriageRespectQuietHours,
       model: form.evTriageModel.trim(),
     },

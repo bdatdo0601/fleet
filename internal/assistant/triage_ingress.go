@@ -90,7 +90,7 @@ func (e *Engine) stageEventToDigestForTriage(ctx context.Context, cfg EventsConf
 		return
 	}
 	ch := cmp.Or(strings.TrimSpace(targetChannel), resolveEventTargetChannel(cfg, ev))
-	_ = e.recordUnreadDigest(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, cmp.Or(reason, "triage_staged"), []events.Event{ev}, ev.Severity)
+	_ = e.recordUnreadDigestWithPriorityAt(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, cmp.Or(reason, "triage_staged"), "", []events.Event{ev}, ev.Severity, now)
 	e.markEventsHandled(ev.ID)
 }
 
@@ -102,7 +102,7 @@ func (e *Engine) executeIngressRuleMatch(ctx context.Context, cfg Config, ev eve
 		_ = e.recordNoiseDigest(ch, reason, []events.Event{ev}, now)
 		e.markEventsHandled(ev.ID)
 	case "digest":
-		_ = e.recordUnreadDigest(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, reason, []events.Event{ev}, ev.Severity)
+		_ = e.recordUnreadDigestWithPriorityAt(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, reason, rule.Priority, []events.Event{ev}, ev.Severity, now)
 		e.markEventsHandled(ev.ID)
 	case "immediate":
 		if rule.Priority == "urgent" {

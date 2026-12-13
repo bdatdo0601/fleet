@@ -104,8 +104,10 @@ func isZeroAlertingConfig(a AlertingConfig) bool {
 }
 
 func isZeroEventTriageConfig(t EventTriageConfig) bool {
-	return t.Enabled == nil && t.IntervalMinutes == 0 && t.MaxEscalationsPerHour == 0 &&
-		t.MinSalienceEarlyTrigger == 0 && t.RespectQuietHours == nil && t.Model == ""
+	return t.Enabled == nil && t.Mode == "" && t.IntervalMinutes == 0 && t.MaxEscalationsPerHour == 0 &&
+		t.MinSalienceEarlyTrigger == 0 && t.FastDebounceSeconds == 0 && t.FastMaxWaitSeconds == 0 &&
+		t.BurstyDebounceSeconds == 0 && t.BurstyMaxWaitSeconds == 0 && t.BriefingMergeMinutes == nil &&
+		t.RespectQuietHours == nil && t.Model == ""
 }
 
 func isZeroEventsConfig(ev EventsConfig) bool {

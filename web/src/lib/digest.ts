@@ -133,6 +133,19 @@ export function describeDigestDisposition(item: DigestItem, isRead: boolean) {
         } satisfies DigestDispositionBadge;
       }
 
+      if (
+        !isRead &&
+        item.settle_until &&
+        Number.isFinite(Date.parse(item.settle_until)) &&
+        Date.parse(item.settle_until) > Date.now()
+      ) {
+        return {
+          label: 'Settling',
+          variant: 'neutral',
+          targetHash: undefined,
+        } satisfies DigestDispositionBadge;
+      }
+
       return isRead
         ? ({ label: 'Read', variant: 'neutral' } satisfies DigestDispositionBadge)
         : null;

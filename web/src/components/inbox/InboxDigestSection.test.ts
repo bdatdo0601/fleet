@@ -113,11 +113,13 @@ describe('InboxDigestSection mark all read', () => {
       http.get('/v1/assistant/triage/status', () =>
         HttpResponse.json({
           enabled: true,
+          mode: 'debounce',
           interval_minutes: 15,
           last_run_at: '2026-12-09T11:00:00Z',
           reviewed_count: 3,
           direct_notified_count: 1,
           pending_unread_count: 1,
+          settling_count: 2,
         })
       ),
       http.post('/v1/assistant/triage/run', () => {
@@ -127,10 +129,12 @@ describe('InboxDigestSection mark all read', () => {
           ok: true,
           status: {
             enabled: true,
+            mode: 'debounce',
             interval_minutes: 15,
             last_run_at: '2026-12-09T11:15:00Z',
             reviewed_count: 1,
             pending_unread_count: 0,
+            settling_count: 0,
           },
         });
       }),
@@ -194,7 +198,8 @@ describe('InboxDigestSection mark all read', () => {
     await screen.findByText('Marked done');
 
     await fireEvent.click(screen.getByRole('button', { name: 'Triage' }));
-    await screen.findByText('Every 15m');
+    await screen.findByText('Debounce');
+    await screen.findByText(/2 settling/);
     await screen.findByText('Triage Cadence & Budgets');
   });
 });

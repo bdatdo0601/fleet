@@ -124,8 +124,10 @@ export function createDefaultHandlers() {
     http.get('/v1/assistant/triage/status', () =>
       HttpResponse.json({
         enabled: true,
+        mode: 'debounce',
         interval_minutes: 15,
         pending_unread_count: 0,
+        settling_count: 0,
         unread_salience: 0,
       })
     ),
@@ -134,9 +136,11 @@ export function createDefaultHandlers() {
         ok: true,
         status: {
           enabled: true,
+          mode: 'debounce',
           interval_minutes: 15,
           reviewed_count: 0,
           pending_unread_count: 0,
+          settling_count: 0,
         },
       })
     ),
