@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -35,13 +36,69 @@ func testManifest(seq int64) Manifest {
 }
 
 func TestEmbeddedTrustAnchorParses(t *testing.T) {
-	repo, err := TrustedRepo()
-	if err != nil || repo == "" {
-		t.Fatalf("trust.json must parse: repo=%q err=%v", repo, err)
+	_, _, enabled, err := ParseTrustJSON(trustJSON)
+	if err != nil {
+		t.Fatalf("embedded trust.json must parse: %v", err)
+	}
+	if enabled {
+		if !UpdatesEnabled() {
+			t.Fatal("expected UpdatesEnabled() == true when embedded trust.json is enabled")
+		}
+		repo, err := TrustedRepo()
+		if err != nil || repo == "" {
+			t.Fatalf("trust.json must parse: repo=%q err=%v", repo, err)
+		}
+		anchor := TrustedAnchor()
+		if len(anchor.Ed25519) == 0 || len(anchor.MLDSA) == 0 {
+			t.Fatalf("expected embedded Ed25519 and ML-DSA keys in trust.json, got %+v", anchor)
+		}
+		return
+	}
+	if UpdatesEnabled() {
+		t.Fatal("expected UpdatesEnabled() == false when embedded trust.json is empty")
+	}
+	if _, err := TrustedRepo(); !errors.Is(err, ErrUpdatesDisabled) {
+		t.Fatalf("TrustedRepo() err = %v, want ErrUpdatesDisabled", err)
 	}
 	anchor := TrustedAnchor()
-	if len(anchor.Ed25519) == 0 || len(anchor.MLDSA) == 0 {
-		t.Fatalf("expected embedded Ed25519 and ML-DSA keys in trust.json, got %+v", anchor)
+	if len(anchor.Ed25519) != 0 || len(anchor.MLDSA) != 0 {
+		t.Fatalf("expected empty anchor when disabled, got %+v", anchor)
+	}
+}
+
+func TestParseAndFormatTrustJSON(t *testing.T) {
+	repo, anchor, enabled, err := ParseTrustJSON([]byte(`{"repo":"","keys":[],"mldsa_keys":[]}`))
+	if err != nil || enabled || repo != "" || len(anchor.Ed25519) != 0 || len(anchor.MLDSA) != 0 {
+		t.Fatalf("empty trust.json = repo=%q anchor=%+v enabled=%v err=%v", repo, anchor, enabled, err)
+	}
+
+	edPub, _, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mlPub, _, err := GenerateMLDSAKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	formatted, err := FormatTrustJSON("alice/fleet-releases", []string{edPub}, []string{mlPub})
+	if err != nil {
+		t.Fatalf("FormatTrustJSON failed: %v", err)
+	}
+	repo, anchor, enabled, err = ParseTrustJSON(formatted)
+	if err != nil || !enabled || repo != "alice/fleet-releases" || len(anchor.Ed25519) != 1 || len(anchor.MLDSA) != 1 {
+		t.Fatalf("ParseTrustJSON(formatted) = repo=%q anchor=%+v enabled=%v err=%v", repo, anchor, enabled, err)
+	}
+
+	for _, bad := range []string{
+		`{"repo":"alice/fleet-releases","keys":[],"mldsa_keys":[]}`,
+		`{"repo":"alice/fleet-releases","keys":["` + edPub + `"],"mldsa_keys":[]}`,
+		`{"repo":"alice/fleet-releases","keys":[],"mldsa_keys":["` + mlPub + `"]}`,
+		`{"repo":"not-a-repo","keys":["` + edPub + `"],"mldsa_keys":["` + mlPub + `"]}`,
+		`{"repo":"alice/fleet-releases","keys":["` + edPub + `"],"mldsa_keys":["` + mlPub + `"],"extra":1}`,
+	} {
+		if _, _, _, err := ParseTrustJSON([]byte(bad)); err == nil {
+			t.Fatalf("expected error for %s", bad)
+		}
 	}
 }
 
@@ -378,5 +435,104 @@ func TestFetcherRedirectsAndMaxArtifactSizeGuards(t *testing.T) {
 	oversized := Artifact{File: "big", SHA256: strings.Repeat("b", 64), Size: MaxArtifactBytes + 1}
 	if err := httpFetcher.DownloadArtifact(context.Background(), redirSrv.URL+"/big", oversized, dst); err == nil || !strings.Contains(err.Error(), "invalid size") {
 		t.Fatalf("expected MaxArtifactBytes rejection, got %v", err)
+	}
+}
+
+func TestFetchLatestPrivateRepoUsesAPIURLAndStripsAuthOnRedirect(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	mlPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	anchor := &TrustAnchor{Ed25519: []ed25519.PublicKey{pub}, MLDSA: []*mldsa.PublicKey{mlPriv.PublicKey()}}
+
+	binBytes := []byte("private-fleet-binary")
+	binSum := sha256.Sum256(binBytes)
+	artKey := FleetArtifactKey("darwin", "arm64")
+	m := Manifest{
+		Schema:  SchemaVersion,
+		Version: "0.1.0",
+		Commit:  "0123456789abcdef0123456789abcdef01234567",
+		Seq:     99,
+		BuiltAt: "2026-12-13T00:00:00Z",
+		Artifacts: map[string]Artifact{
+			artKey: {File: "fleet-darwin-arm64", SHA256: hex.EncodeToString(binSum[:]), Size: int64(len(binBytes))},
+		},
+	}
+	mBytes, _ := json.Marshal(m)
+	sig := Sign(mBytes, priv)
+	mlSig, _ := SignMLDSA(mBytes, mlPriv)
+
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			http.Error(w, "unexpected authorization header on CDN: "+auth, http.StatusBadRequest)
+			return
+		}
+		if ver := r.Header.Get("X-GitHub-Api-Version"); ver != "" {
+			http.Error(w, "unexpected api version header on CDN", http.StatusBadRequest)
+			return
+		}
+		switch r.URL.Path {
+		case "/cdn/m":
+			_, _ = w.Write(mBytes)
+		case "/cdn/s":
+			_, _ = w.Write([]byte(sig))
+		case "/cdn/ms":
+			_, _ = w.Write([]byte(mlSig))
+		case "/cdn/bin":
+			_, _ = w.Write(binBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cdnSrv.Close()
+
+	var apiSrv *httptest.Server
+	apiSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret-tok" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		switch r.URL.Path {
+		case "/repos/o/priv/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "main-priv",
+				"assets": []map[string]string{
+					{"name": ManifestFile, "url": apiSrv.URL + "/api-asset/m", "browser_download_url": apiSrv.URL + "/browser-404"},
+					{"name": SignatureFile, "url": apiSrv.URL + "/api-asset/s", "browser_download_url": apiSrv.URL + "/browser-404"},
+					{"name": MLDSASignatureFile, "url": apiSrv.URL + "/api-asset/ms", "browser_download_url": apiSrv.URL + "/browser-404"},
+					{"name": "fleet-darwin-arm64", "url": apiSrv.URL + "/api-asset/bin", "browser_download_url": apiSrv.URL + "/browser-404"},
+				},
+			})
+		case "/api-asset/m", "/api-asset/s", "/api-asset/ms", "/api-asset/bin":
+			if r.Header.Get("Accept") != "application/octet-stream" {
+				http.Error(w, "missing octet-stream accept", http.StatusUnsupportedMediaType)
+				return
+			}
+			suffix := strings.TrimPrefix(r.URL.Path, "/api-asset/")
+			http.Redirect(w, r, cdnSrv.URL+"/cdn/"+suffix, http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	unauth := &Fetcher{APIBase: apiSrv.URL, Repo: "o/priv", AllowHTTP: true, Anchor: anchor}
+	if _, err := unauth.FetchLatest(context.Background()); err == nil {
+		t.Fatal("expected unauthenticated private repo fetch to fail")
+	}
+
+	authed := &Fetcher{APIBase: apiSrv.URL, Repo: "o/priv", AllowHTTP: true, Anchor: anchor, Token: "secret-tok"}
+	latest, err := authed.FetchLatest(context.Background())
+	if err != nil || latest.Manifest.Seq != 99 {
+		t.Fatalf("FetchLatest with token = %+v, %v", latest, err)
+	}
+	artURL, ok := latest.AssetURL("fleet-darwin-arm64")
+	if !ok {
+		t.Fatal("missing asset URL")
+	}
+	dst := filepath.Join(t.TempDir(), "fleet")
+	if err := authed.DownloadArtifact(context.Background(), artURL, m.Artifacts[artKey], dst); err != nil {
+		t.Fatalf("DownloadArtifact failed: %v", err)
+	}
+	if !FileMatches(dst, m.Artifacts[artKey]) {
+		t.Fatal("downloaded artifact mismatch")
 	}
 }

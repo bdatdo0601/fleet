@@ -1,6 +1,7 @@
 package release
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -33,6 +34,9 @@ type Fetcher struct {
 	AllowHTTP bool
 	// Anchor overrides the compiled-in trust anchor (tests only); nil uses TrustedAnchor().
 	Anchor *TrustAnchor
+	// Token is an optional GitHub bearer token for fetching releases from a private repository.
+	// It is sent only to the GitHub API host and stripped on cross-host redirects.
+	Token string
 }
 
 // Latest is the verified latest release.
@@ -59,6 +63,18 @@ func (l *Latest) AssetURL(file string) (string, bool) {
 	return u, ok
 }
 
+func (f *Fetcher) apiHost() string {
+	base := strings.TrimRight(f.APIBase, "/")
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Host)
+}
+
 func (f *Fetcher) client() *http.Client {
 	if f.Client != nil {
 		return f.Client
@@ -74,6 +90,10 @@ func (f *Fetcher) client() *http.Client {
 			}
 			if len(via) > 0 && !f.isTrustedRedirectHost(via[0].URL, req.URL) {
 				return fmt.Errorf("release redirect to untrusted host %q blocked", req.URL.Hostname())
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("X-GitHub-Api-Version")
 			}
 			return nil
 		},
@@ -121,6 +141,10 @@ func (f *Fetcher) get(ctx context.Context, rawURL, accept string) (*http.Respons
 	req.Header.Set("User-Agent", "fleet-sync")
 	if accept != "" {
 		req.Header.Set("Accept", accept)
+	}
+	if tok := strings.TrimSpace(f.Token); tok != "" && strings.EqualFold(req.URL.Host, f.apiHost()) {
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	}
 	resp, err := f.client().Do(req)
 	if err != nil {
@@ -177,16 +201,22 @@ func (f *Fetcher) FetchLatest(ctx context.Context) (*Latest, error) {
 	var rel struct {
 		TagName string `json:"tag_name"`
 		Assets  []struct {
-			Name string `json:"name"`
-			URL  string `json:"browser_download_url"`
+			Name       string `json:"name"`
+			APIURL     string `json:"url"`
+			BrowserURL string `json:"browser_download_url"`
 		} `json:"assets"`
 	}
 	if err := json.Unmarshal(raw, &rel); err != nil {
 		return nil, fmt.Errorf("decode latest release: %w", err)
 	}
 	urls := make(map[string]string, len(rel.Assets))
+	hasToken := strings.TrimSpace(f.Token) != ""
 	for _, a := range rel.Assets {
-		urls[a.Name] = a.URL
+		if hasToken && strings.TrimSpace(a.APIURL) != "" {
+			urls[a.Name] = a.APIURL
+		} else {
+			urls[a.Name] = cmp.Or(a.BrowserURL, a.APIURL)
+		}
 	}
 	mURL, ok1 := urls[ManifestFile]
 	sURL, ok2 := urls[SignatureFile]

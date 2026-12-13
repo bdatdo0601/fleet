@@ -29,7 +29,7 @@ Commands:
   set-tags        (admin) manage a device's node tags for MCP/skill targeting
   sync            (root, launchd) pull config/certs/revocations and signed binary updates
   sync-owner      (internal) owner half of sync, run by root sync as the machine owner
-  release         create the release signing key (keygen) or sign a CI build (sign)
+  release         manage release trust anchor, signing keys, token, or CI signing (init-trust|keygen|set-token|sign)
   serve           (lighthouse, launchd) run the API
   edge            (lighthouse, root launchd) run HTTPS :443 proxy & private mesh DNS :53
   ddns            (lighthouse) keep the public DNS name pointed at home

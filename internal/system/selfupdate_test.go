@@ -311,3 +311,39 @@ func TestStartedBeforeBinaryIgnoresSubsecondInstallTime(t *testing.T) {
 		t.Fatal("a process started after the install must not count as stale")
 	}
 }
+
+func TestReadReleaseTokenAndDisabledOTA(t *testing.T) {
+	t.Setenv("FLEET_RELEASE_TOKEN", "")
+	tokPath := filepath.Join(t.TempDir(), "release.token")
+	if got := readReleaseToken(tokPath); got != "" {
+		t.Fatalf("missing token file = %q, want empty", got)
+	}
+	if err := os.WriteFile(tokPath, []byte("  ghp_secret123 \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readReleaseToken(tokPath); got != "ghp_secret123" {
+		t.Fatalf("readReleaseToken(file) = %q, want ghp_secret123", got)
+	}
+	t.Setenv("FLEET_RELEASE_TOKEN", "ghp_env_override")
+	if got := readReleaseToken(tokPath); got != "ghp_env_override" {
+		t.Fatalf("readReleaseToken(env) = %q, want ghp_env_override", got)
+	}
+
+	if !release.UpdatesEnabled() {
+		updated, err := UpdateLighthouseFromRelease(LighthouseUpdateOpts{
+			StateDir:          t.TempDir(),
+			TargetBin:         filepath.Join(t.TempDir(), "fleet"),
+			SkipDaemonControl: true,
+		})
+		if err != nil || updated {
+			t.Fatalf("expected disabled OTA lighthouse update to be a no-op, got updated=%v err=%v", updated, err)
+		}
+		updated, err = UpdateClientFromRelease(ClientUpdateOpts{
+			APIURL:        "http://127.0.0.1:1",
+			ManifestBytes: []byte(`{}`),
+		})
+		if err != nil || updated {
+			t.Fatalf("expected disabled OTA client update to be a no-op, got updated=%v err=%v", updated, err)
+		}
+	}
+}

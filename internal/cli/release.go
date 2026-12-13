@@ -1,13 +1,17 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/release"
+	"github.com/bdatdo0601/fleet/internal/system"
 )
 
 const (
@@ -17,16 +21,137 @@ const (
 
 func cmdRelease(args []string, cio *IO) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: fleet release <keygen|sign>")
+		return fmt.Errorf("usage: fleet release <init-trust|keygen|set-token|sign>")
 	}
 	switch args[0] {
+	case "init-trust":
+		return cmdReleaseInitTrust(args[1:], cio)
 	case "keygen":
 		return cmdReleaseKeygen(args[1:], cio)
+	case "set-token":
+		return cmdReleaseSetToken(args[1:], cio)
 	case "sign":
 		return cmdReleaseSign(args[1:], cio)
 	default:
-		return fmt.Errorf("unknown release command %q (expected keygen or sign)", args[0])
+		return fmt.Errorf("unknown release command %q (expected init-trust, keygen, set-token, or sign)", args[0])
 	}
+}
+
+func writeNewPrivateKeyFile(path, priv string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.WriteString(f, priv+"\n"); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// cmdReleaseInitTrust generates (or formats) a FLEET_RELEASE_TRUST_JSON payload for CI release builds.
+func cmdReleaseInitTrust(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("release init-trust", flag.ContinueOnError)
+	repo := fs.String("repo", "", "GitHub owner/repo hosting signed releases (e.g. alice/fleet-releases)")
+	outDir := fs.String("out-dir", "", "generate new Ed25519 + ML-DSA-87 private keys in this directory (mode 0600)")
+	edPubFlag := fs.String("ed25519-pub", "", "existing base64 Ed25519 public key")
+	mlPubFlag := fs.String("mldsa-pub", "", "existing base64 ML-DSA-87 public key")
+	if _, err := parseFlagsInterspersed(fs, args); err != nil {
+		return err
+	}
+	r := strings.TrimSpace(*repo)
+	dir := strings.TrimSpace(*outDir)
+	edPub := strings.TrimSpace(*edPubFlag)
+	mlPub := strings.TrimSpace(*mlPubFlag)
+	if r == "" {
+		return fmt.Errorf("usage: fleet release init-trust --repo OWNER/REPO (--out-dir DIR | --ed25519-pub PUB --mldsa-pub PUB)")
+	}
+	if dir != "" && (edPub != "" || mlPub != "") {
+		return fmt.Errorf("--out-dir cannot be combined with --ed25519-pub or --mldsa-pub")
+	}
+	if dir == "" && (edPub == "" || mlPub == "") {
+		return fmt.Errorf("provide --out-dir DIR to generate keys or both --ed25519-pub and --mldsa-pub")
+	}
+
+	var edPrivPath, mlPrivPath string
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		var edPriv, mlPriv string
+		var err error
+		edPub, edPriv, err = release.GenerateKey()
+		if err != nil {
+			return err
+		}
+		mlPub, mlPriv, err = release.GenerateMLDSAKey()
+		if err != nil {
+			return err
+		}
+		edPrivPath = filepath.Join(dir, "fleet-release.key")
+		if err := writeNewPrivateKeyFile(edPrivPath, edPriv); err != nil {
+			return err
+		}
+		mlPrivPath = filepath.Join(dir, "fleet-release-mldsa.key")
+		if err := writeNewPrivateKeyFile(mlPrivPath, mlPriv); err != nil {
+			_ = os.Remove(edPrivPath)
+			return err
+		}
+	}
+
+	trustBytes, err := release.FormatTrustJSON(r, []string{edPub}, []string{mlPub})
+	if err != nil {
+		return err
+	}
+	cio.printf("%s", trustBytes)
+	cio.printf("\nNext (run in your code repository):\n")
+	cio.printf("  1. gh variable set FLEET_RELEASE_TRUST_JSON --body '%s'\n", strings.TrimSpace(string(trustBytes)))
+	if dir != "" {
+		cio.printf("  2. gh secret set %s < %s\n", releaseSigningKeyEnv, edPrivPath)
+		cio.printf("  3. gh secret set %s < %s\n", releaseMLDSASigningKeyEnv, mlPrivPath)
+		cio.printf("  4. Back up %s and %s in your password manager, then delete them.\n", edPrivPath, mlPrivPath)
+	}
+	cio.printf("  If %s is a separate/private release repo:\n", r)
+	cio.printf("    - gh secret set FLEET_RELEASE_PUBLISH_TOKEN  # fine-grained PAT with Contents: Read and write on %s\n", r)
+	cio.printf("    - On the lighthouse: printf '%%s\\n' \"$READ_PAT\" | sudo fleet release set-token\n")
+	return nil
+}
+
+// cmdReleaseSetToken installs or clears the root-owned GitHub token used by the lighthouse to fetch private releases.
+func cmdReleaseSetToken(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("release set-token", flag.ContinueOnError)
+	clearToken := fs.Bool("clear", false, "remove the stored release token")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
+	}
+	if !system.IsRoot() {
+		return fmt.Errorf("fleet release set-token runs as root (sudo fleet release set-token)")
+	}
+	tokenPath := paths.ReleaseTokenPath()
+	if *clearToken {
+		if err := os.Remove(tokenPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		cio.printf("removed %s\n", tokenPath)
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(cio.Stdin, 4096))
+	if err != nil {
+		return err
+	}
+	tok := strings.TrimSpace(string(raw))
+	if tok == "" {
+		return fmt.Errorf("empty token; pipe a GitHub token on stdin")
+	}
+	if _, err := system.WriteRootFile(tokenPath, tok+"\n", 0o600); err != nil {
+		return err
+	}
+	cio.printf("wrote %s (mode 0600)\n", tokenPath)
+	return nil
 }
 
 // cmdReleaseKeygen writes a new private signing key to a 0600 file and prints only the public key.
@@ -60,20 +185,12 @@ func cmdReleaseKeygen(args []string, cio *IO) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(*out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := io.WriteString(f, priv+"\n"); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
+	if err := writeNewPrivateKeyFile(*out, priv); err != nil {
 		return err
 	}
 	cio.printf("public key: %s\n", pub)
 	cio.printf("private key written to %s\n\n", *out)
-	cio.printf("Next:\n  1. Add the public key to internal/release/trust.json %q.\n", trustField)
+	cio.printf("Next:\n  1. Include this key in %q of FLEET_RELEASE_TRUST_JSON (or run 'fleet release init-trust').\n", trustField)
 	cio.printf("  2. gh secret set %s < %s\n  3. Delete %s after storing it in your password manager.\n", envVar, *out, *out)
 	return nil
 }
