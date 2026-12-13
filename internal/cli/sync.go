@@ -237,6 +237,8 @@ type ownerPhaseInput struct {
 	NoUpdate    bool `json:"no_update,omitempty"`
 }
 
+const ownerPhaseTimeout = 15 * time.Minute
+
 // runOwnerPhase hands every task that touches the owner's home directory to `fleet sync-owner`,
 // which runs as the owner. Root never reads, writes, or executes anything the owner controls.
 func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, _ core.SyncResult, restartNode, noUpdate bool) {
@@ -250,7 +252,7 @@ func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, _ core.SyncRes
 	if err != nil {
 		return
 	}
-	out, errOut, err := system.RunAsOwnerInput(node.Owner, "", nil, 5*time.Minute, in, paths.InstalledBinaryPath(), "sync-owner")
+	out, errOut, err := system.RunAsOwnerInput(node.Owner, "", nil, ownerPhaseTimeout, in, paths.InstalledBinaryPath(), "sync-owner")
 	if txt := strings.TrimRight(out, "\n"); txt != "" {
 		cio.printf("%s\n", txt)
 	}
@@ -374,6 +376,9 @@ func cmdSyncOwner(args []string, cio *IO) error {
 	}
 	if strings.HasPrefix(node.API, "http://127.0.0.1") && !in.NoUpdate {
 		syncInstalledPlugins(cio, stamp, cmp.Or(node.StateDir, paths.StateDir()))
+	}
+	if !in.NoUpdate {
+		syncSessionProviders(cio, stamp)
 	}
 	if home := paths.HomeForUser(owner); home != "" {
 		items := usage.CollectAll(context.Background(), usage.CollectOpts{
