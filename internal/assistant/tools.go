@@ -545,9 +545,18 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 		makeToolSpec("speech_vocabulary_add", "Save domain terms, project names, or proper nouns to shared speech-recognition vocabulary so watch voice input and whisper-cli recognize them accurately.", schemaObj(map[string]any{
 			"terms": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "List of domain words or short phrases to remember for voice recognition"},
 		}, "terms")),
-		makeToolSpec("vault_search", "Search Markdown notes in the primary agent vault.", schemaObj(map[string]any{
-			"query": strProp("Search query terms"), "limit": intProp("Max results"),
-			"vault": strProp("Optional vault name (default \"agent\")"),
+		makeToolSpec("vault_list", "List files in the primary agent vault under an optional folder prefix (useful for wiki lint and source discovery).", schemaObj(map[string]any{
+			"prefix": strProp("Optional relative directory prefix (e.g. \"wiki/\", \"wiki/concepts/\", \"raw/\")"),
+			"query":  strProp("Optional case-insensitive path substring filter"),
+			"limit":  intProp("Max files to return (default 100, max 500)"),
+			"vault":  strProp("Optional vault name (default \"agent\")"),
+		})),
+		makeToolSpec("vault_search", "Search Markdown notes in the primary agent vault (excludes raw/ by default unless path_prefix targets raw/ or include_raw is true).", schemaObj(map[string]any{
+			"query":       strProp("Search query terms"),
+			"path_prefix": strProp("Optional relative path prefix filter (e.g. \"wiki/\", \"wiki/concepts/\", \"raw/\")"),
+			"include_raw": boolProp("Include raw/ source documents in search results (default false)"),
+			"limit":       intProp("Max results"),
+			"vault":       strProp("Optional vault name (default \"agent\")"),
 		}, "query")),
 		makeToolSpec("vault_read", "Read one Markdown file from the Obsidian vault.", schemaObj(map[string]any{
 			"path":  strProp("Relative path inside vault"),
@@ -1378,8 +1387,13 @@ func (e *Engine) execSkillFetchTool(ctx context.Context, args map[string]any) (a
 
 func (e *Engine) dispatchVaultTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	switch name {
+	case "vault_list":
+		return e.ListVaultFilesWithPrefix(strArg(args, "vault"), strArg(args, "prefix"), strArg(args, "query"), intArg(args, "limit", 100))
 	case "vault_search":
-		return e.SearchVaultsContext(ctx, strArg(args, "vault"), strArg(args, "query"), intArg(args, "limit", 15))
+		return e.SearchVaultsWithOptions(ctx, strArg(args, "vault"), strArg(args, "query"), intArg(args, "limit", 15), VaultSearchOptions{
+			PathPrefix: strArg(args, "path_prefix"),
+			IncludeRaw: boolArg(args, "include_raw"),
+		})
 	case "vault_read":
 		v, mount, err := e.ResolveVault(strArg(args, "vault"))
 		if err != nil {

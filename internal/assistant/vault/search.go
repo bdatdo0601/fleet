@@ -7,14 +7,26 @@ import (
 	"strings"
 )
 
-// Search scans Markdown files in the vault for query terms.
-func (v *Vault) Search(query string, limit int) ([]VaultSearchHit, error) {
+// VaultSearchOptions configures vault search path scoping and raw/ source visibility.
+type VaultSearchOptions struct {
+	PathPrefix string
+	IncludeRaw bool
+}
+
+// SearchWithOptions scans Markdown files in the vault matching query terms and opts (excluding raw/ by default).
+func (v *Vault) SearchWithOptions(query string, limit int, opts VaultSearchOptions) ([]VaultSearchHit, error) {
+	normPrefix, err := NormalizeVaultPrefix(opts.PathPrefix)
+	if err != nil {
+		return nil, err
+	}
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
+	includeRaw := opts.IncludeRaw || IsRawVaultPath(normPrefix)
+	rootClean := filepath.Clean(v.Root)
 	terms := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
 	var hits []VaultSearchHit
-	err := filepath.WalkDir(v.Root, func(path string, d fs.DirEntry, wErr error) error {
+	err = filepath.WalkDir(rootClean, func(path string, d fs.DirEntry, wErr error) error {
 		if wErr != nil || d == nil {
 			return filepath.SkipDir
 		}
@@ -23,12 +35,22 @@ func (v *Vault) Search(query string, limit int) ([]VaultSearchHit, error) {
 			if name == ".git" || name == ".obsidian" || name == ".trash" {
 				return filepath.SkipDir
 			}
+			if !includeRaw && filepath.Dir(path) == rootClean && strings.EqualFold(name, "raw") {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if !strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
 			return nil
 		}
-		hit, ok := matchVaultFile(v.Root, path, terms)
+		rel, rErr := filepath.Rel(rootClean, path)
+		if rErr != nil {
+			return rErr
+		}
+		if !MatchVaultPrefix(filepath.ToSlash(rel), normPrefix) {
+			return nil
+		}
+		hit, ok := matchVaultFile(rootClean, path, terms)
 		if !ok {
 			return nil
 		}

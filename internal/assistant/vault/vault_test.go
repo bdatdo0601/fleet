@@ -39,10 +39,22 @@ func TestResolveVaultRootAndOpenVaultScaffold(t *testing.T) {
 		"_agent/memory/REFLECTIONS.md",
 		"_skills/lighthouse-self-config/SKILL.md",
 		"_skills/extra-builtin/SKILL.md",
+		"wiki/index.md",
+		"wiki/log.md",
 	} {
 		if _, err := v.ReadFile(rel); err != nil {
 			t.Fatalf("expected scaffolded %s: %v", rel, err)
 		}
+	}
+	for _, sub := range []string{"raw", "raw/assets", "wiki", "wiki/sources", "wiki/entities", "wiki/concepts", "wiki/comparisons"} {
+		info, statErr := os.Stat(filepath.Join(dir, sub))
+		if statErr != nil || !info.IsDir() {
+			t.Fatalf("expected scaffolded directory %s: %v", sub, statErr)
+		}
+	}
+	idxText, err := v.ReadFile("wiki/index.md")
+	if err != nil || NonEmptyBody(idxText) {
+		t.Fatalf("expected fresh wiki/index.md to have empty body, got err=%v text=%q", err, idxText)
 	}
 	// Existing files must not be overwritten by EnsureScaffold.
 	if _, err := v.WriteFile("_agent/SOUL.md", "custom soul\n"); err != nil {
@@ -128,6 +140,67 @@ func TestIsAutoWritableAndNonEmptyBody(t *testing.T) {
 	}
 }
 
+func TestVaultListPrefixAndSearchOptions(t *testing.T) {
+	t.Parallel()
+	v, err := OpenVault(filepath.Join(t.TempDir(), "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.WriteFile("wiki/concepts/raft.md", "# Raft\nConsensus leader election.\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.WriteFile("wiki2/other.md", "# Other\nConsensus sibling dir.\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.WriteFile("raw/paper.md", "# Paper\nConsensus source paper.\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err := v.ListFilesWithPrefix("wiki/", "", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, f := range listed {
+		paths = append(paths, f.Path)
+		if strings.HasPrefix(f.Path, "wiki2/") {
+			t.Fatalf("prefix wiki/ must not match wiki2/: %v", f.Path)
+		}
+	}
+	if len(paths) != 3 {
+		t.Fatalf("expected 3 files under wiki/ (index, log, raft), got %v", paths)
+	}
+	filtered, err := v.ListFilesWithPrefix("wiki/concepts", "raft", 50)
+	if err != nil || len(filtered) != 1 || filtered[0].Path != "wiki/concepts/raft.md" {
+		t.Fatalf("unexpected filtered list: %+v (%v)", filtered, err)
+	}
+	if _, err := v.ListFilesWithPrefix("../escape", "", 10); err == nil {
+		t.Fatal("expected invalid traversal prefix error")
+	}
+
+	defHits, err := v.SearchWithOptions("Consensus", 10, VaultSearchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range defHits {
+		if IsRawVaultPath(h.Path) {
+			t.Fatalf("default search must exclude raw/, got %+v", h)
+		}
+	}
+	wikiHits, err := v.SearchWithOptions("Consensus", 10, VaultSearchOptions{PathPrefix: "wiki/"})
+	if err != nil || len(wikiHits) != 1 || wikiHits[0].Path != "wiki/concepts/raft.md" {
+		t.Fatalf("expected only wiki/concepts/raft.md under wiki/, got %+v (%v)", wikiHits, err)
+	}
+	rawHits, err := v.SearchWithOptions("Consensus", 10, VaultSearchOptions{PathPrefix: "raw/"})
+	if err != nil || len(rawHits) != 1 || rawHits[0].Path != "raw/paper.md" {
+		t.Fatalf("expected raw/paper.md when path_prefix=raw/, got %+v (%v)", rawHits, err)
+	}
+	incHits, err := v.SearchWithOptions("Consensus", 10, VaultSearchOptions{IncludeRaw: true})
+	if err != nil || len(incHits) != 3 {
+		t.Fatalf("expected 3 hits with IncludeRaw=true, got %+v (%v)", incHits, err)
+	}
+}
+
 func TestSkillFrontmatterMatchingAndBundles(t *testing.T) {
 	t.Parallel()
 	sk := ParseSkillFrontmatter("deploy-app", `---
@@ -205,11 +278,11 @@ func TestVaultSearchListFilesAndGit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hits, err := v.Search("postgres tuning", 10)
+	hits, err := v.SearchWithOptions("postgres tuning", 10, VaultSearchOptions{})
 	if err != nil || len(hits) != 1 || hits[0].Path != "Notes/Postgres.md" {
 		t.Fatalf("unexpected Search hits: %+v (%v)", hits, err)
 	}
-	files, err := v.ListFiles("photo", 10)
+	files, err := v.ListFilesWithPrefix("", "photo", 10)
 	if err != nil || len(files) != 1 || !files[0].IsImage {
 		t.Fatalf("unexpected ListFiles result: %+v (%v)", files, err)
 	}

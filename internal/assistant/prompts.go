@@ -419,11 +419,9 @@ func (e *Engine) buildRuntimeHeader(nowUTC time.Time, channelID, source, proacti
 
 func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tail []Message, slashAliases map[string]string, refContext, clientCtxLine, source, proactiveDecision, sandboxMode string, skipTailMemory, disableHostTools bool) []ChatMessage {
 	v, _ := e.vault()
-	var reflections, observations, fleetCtx string
+	var fleetCtx string
 	var skills []Skill
 	if v != nil {
-		reflections, _ = v.ReadFile("_agent/memory/REFLECTIONS.md")
-		observations, _ = v.ReadFile("_agent/memory/OBSERVATIONS.md")
 		skills, _ = v.ListSkills()
 	}
 	if e.deps != nil {
@@ -492,19 +490,13 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 	sysStatic.WriteString(buildGenerativeUIPromptSection())
 	sysStatic.WriteString(buildLocationPromptSection())
 
-	var memPrefix strings.Builder
-	if reflections != "" {
-		memPrefix.WriteString("## Reflections\n" + reflections + "\n\n")
-	}
-	if observations != "" {
-		memPrefix.WriteString("## Observations\n" + observations + "\n")
-	}
+	memPrefix := buildVaultMemPrefix(v)
 
 	parts := []PromptPart{{Type: "text", Text: sysStatic.String()}}
-	if memPrefix.Len() > 0 {
+	if memPrefix != "" {
 		parts = append(parts, PromptPart{
 			Type:         "text",
-			Text:         memPrefix.String(),
+			Text:         memPrefix,
 			CacheControl: map[string]any{"type": "ephemeral"},
 		})
 	} else {
@@ -613,9 +605,7 @@ func (e *Engine) buildChatTurnMessages(ctx context.Context, tail []Message, slas
 				txt += "\n" + clientCtxLine
 			}
 			if i == lastIdx && injectTurnMemory {
-				if memBlock := e.buildTurnMemoryBlock(ctx, rawUserText); memBlock != "" {
-					txt += "\n" + memBlock
-				}
+				txt = e.appendTurnContextHints(ctx, txt, rawUserText)
 			}
 			if (i == lastUserIdx || i == prevUserIdx) && remainingImgs > 0 {
 				imgParts = e.loadUserImageParts(m.Widgets, remainingImgs)
@@ -723,8 +713,8 @@ func (e *Engine) buildVaultsPromptSection() string {
 	cfg := e.Config()
 	var b strings.Builder
 	b.WriteString("\n## Assistant Obsidian Vault\n")
-	fmt.Fprintf(&b, "- %s (primary): _agent/, _skills/, Observational Memory; auto-write: [%s]; approval required elsewhere\n", PrimaryVaultName, strings.Join(cfg.AutoWriteDirs, ", "))
-	b.WriteString("Use `vault_search`, `vault_read`, `vault_write`, `vault_append`, and `vault_delete`. Personal Obsidian vaults are managed by plugins (e.g. `big-boi` via `mcp__big-boi__bigboi_vault_*`).\n")
+	fmt.Fprintf(&b, "- %s (primary): _agent/, _skills/, wiki/ (KB), raw/ (immutable), Observational Memory; auto-write: [%s]; HITL elsewhere\n", PrimaryVaultName, strings.Join(cfg.AutoWriteDirs, ", "))
+	b.WriteString("Use `vault_list`, `vault_search` (`path_prefix`), `vault_read`, `vault_write`, `vault_append`, `vault_delete`, and `skill_read(\"llm-wiki\")`. Personal vaults use plugins (`big-boi`).\n")
 	return b.String()
 }
 

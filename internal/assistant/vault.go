@@ -14,6 +14,9 @@ type PluginSkillBundle = vault.PluginSkillBundle
 // VaultSearchHit represents one search match in the Obsidian vault.
 type VaultSearchHit = vault.VaultSearchHit
 
+// VaultSearchOptions configures vault search filtering.
+type VaultSearchOptions = vault.VaultSearchOptions
+
 // VaultFileInfo describes a file inside a mounted Obsidian vault for UI/sandbox import.
 type VaultFileInfo = vault.VaultFileInfo
 
@@ -37,6 +40,7 @@ func builtinScaffoldSkills() map[string]string {
 		"_skills/self-extension/SKILL.md":           selfExtensionSkill,
 		"_skills/fleet-ops-routing/SKILL.md":        fleetOpsRoutingSkill,
 		"_skills/credentials-and-mcp/SKILL.md":      credentialsAndMCPSkill,
+		"_skills/llm-wiki/SKILL.md":                 llmWikiSkill,
 	}
 }
 

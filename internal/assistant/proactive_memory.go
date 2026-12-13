@@ -65,7 +65,8 @@ func stripTurnMemoryBoilerplate(raw string) string {
 			strings.HasPrefix(trim, "[Attached files staged") ||
 			strings.HasPrefix(trim, "[Active Fleet sessions") ||
 			strings.HasPrefix(trim, "[Sandbox mode:") ||
-			strings.HasPrefix(trim, "[Relevant Fleet Memory") {
+			strings.HasPrefix(trim, "[Relevant Fleet Memory") ||
+			strings.HasPrefix(trim, "[Relevant Wiki") {
 			continue
 		}
 		for strings.HasPrefix(trim, "[") {

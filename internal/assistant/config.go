@@ -1197,7 +1197,7 @@ func DefaultConfig() Config {
 		BaseURL:                  DefaultOpenRouterURL,
 		ZDR:                      true,
 		DataCollection:           "deny",
-		AutoWriteDirs:            []string{"_agent", "_skills", "Daily", "Inbox"},
+		AutoWriteDirs:            []string{"_agent", "_skills", "Daily", "Inbox", "wiki"},
 		GitAutoCommit:            true,
 		HeartbeatIntervalMinutes: DefaultHeartbeatMins,
 		ObserverThresholdTokens:  DefaultObserveTokens,
