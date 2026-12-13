@@ -87,41 +87,85 @@ into it from anywhere. No third-party servers are involved.
 
 ### 2. Install
 
-On the lighthouse (and on any new Mac before `fleet join`):
+Source builds (`make build`) compile with an empty `internal/release/trust.json`, so OTA self-updates are **disabled** by default and a local build or unconfigured fork never pulls binaries from upstream. To enable signed OTA updates for your own fleet, configure [Release signing & OTA setup](#release-signing--ota-setup) first, then install your signed release binary on the lighthouse (and on any new Mac before `fleet join`):
 ```bash
 arch=$(uname -m | sed 's/x86_64/amd64/')
-gh release download --repo bdatdo0601/fleet --pattern "fleet-darwin-$arch" --dir /tmp
+# Use your own release repo (private or fork):
+gh release download --repo <owner>/fleet-releases --pattern "fleet-darwin-$arch" --dir /tmp
 sudo install -d -m 755 /usr/local/libexec/fleet
 sudo install -m 755 "/tmp/fleet-darwin-$arch" /usr/local/libexec/fleet/fleet
 rm "/tmp/fleet-darwin-$arch"
 ln -s /usr/local/libexec/fleet/fleet /opt/homebrew/bin/fleet
 ```
-`fleet init` / `fleet join` download the pinned Nebula release and install it root-owned. After that, `fleet sync`
-on the lighthouse fetches the latest GitHub release, verifies both `manifest.json.sig` (Ed25519) and
-`manifest.json.mldsa.sig` (ML-DSA-87) against the public keys compiled into the running binary, installs it,
-checks `fleet serve` health (rolling back on failure), and mirrors the release to the other Macs
-(`GET /v1/sync`, `GET /v1/binary`). Each Mac verifies both signatures again before it installs anything.
-`sudo fleet sync --force-update` re-downloads and republishes the latest release.
+(Or build directly from source with `make build` if you prefer manual updates without OTA.)
 
-#### Release signing (once per fork)
+`fleet init` / `fleet join` download the pinned Nebula release and install it root-owned. When OTA is enabled in `FLEET_RELEASE_TRUST_JSON`, `fleet sync` on the lighthouse fetches the latest GitHub release, verifies both `manifest.json.sig` (Ed25519) and `manifest.json.mldsa.sig` (ML-DSA-87) against the public keys compiled into the running binary, installs it, checks `fleet serve` health (rolling back on failure), and mirrors the release to the other Macs (`GET /v1/sync`, `GET /v1/binary`). Each Mac verifies both signatures again before it installs anything. `sudo fleet sync --force-update` re-downloads and republishes the latest release.
 
-Dual signing with both **Ed25519** and **ML-DSA-87** is mandatory (`internal/release/sign.go`); `fleet sync` rejects any release unless both signatures verify against `internal/release/trust.json`.
+#### Release signing & OTA setup
 
-1. Generate both signing keys:
+Dual signing with both **Ed25519** and **ML-DSA-87** is mandatory (`internal/release/sign.go`); `fleet sync` rejects any release unless both signatures verify against the trust anchor compiled into the running binary. `internal/release/trust.json` stays empty in git and is injected at CI build time from the `FLEET_RELEASE_TRUST_JSON` repository variable so forks and upstream never conflict.
+
+##### Option 1: Private release repository (recommended)
+
+Publish signed releases to a separate private GitHub repository (for example `<owner>/fleet-releases`) so nobody outside your account can download your prebuilt OTA binaries even when your code repo is public:
+
+1. Create a private release repository (with at least an initial commit so GitHub Releases work):
    ```bash
-   fleet release keygen --alg ed25519 --out ~/fleet-release.key
-   fleet release keygen --alg mldsa87 --out ~/fleet-release-mldsa.key
+   gh repo create <owner>/fleet-releases --private --add-readme
    ```
-   Each command prints its public key to stdout and writes the private key (`0600`) to `--out`.
-2. Put the Ed25519 public key in `internal/release/trust.json` under `"keys"`, put the ML-DSA-87 public key under `"mldsa_keys"`, and set `"repo"` to your fork.
-3. Upload both private keys as GitHub Actions secrets, back them up in your password manager, and delete the local key files:
+2. Generate both signing keys and format `FLEET_RELEASE_TRUST_JSON`:
    ```bash
-   gh secret set FLEET_RELEASE_SIGNING_KEY < ~/fleet-release.key
-   gh secret set FLEET_RELEASE_SIGNING_KEY_MLDSA < ~/fleet-release-mldsa.key
-   rm -f ~/fleet-release.key ~/fleet-release-mldsa.key
+   fleet release init-trust --repo <owner>/fleet-releases --out-dir ~/fleet-release-keys
    ```
+   (Or pass `--ed25519-pub ... --mldsa-pub ...` to reuse existing public keys without rotating.)
+3. In your code repository, save the trust anchor as a **repository variable** and the private signing keys as GitHub Actions **secrets** (in the `release` environment or repository secrets), then back up and delete the local key files:
+   ```bash
+   gh variable set FLEET_RELEASE_TRUST_JSON --body '{"repo":"<owner>/fleet-releases","keys":["..."],"mldsa_keys":["..."]}'
+   gh secret set FLEET_RELEASE_SIGNING_KEY < ~/fleet-release-keys/fleet-release.key
+   gh secret set FLEET_RELEASE_SIGNING_KEY_MLDSA < ~/fleet-release-keys/fleet-release-mldsa.key
+   rm -rf ~/fleet-release-keys
+   ```
+4. Create two fine-grained PATs scoped **only** to `<owner>/fleet-releases`:
+   - **CI publish token** (`Contents: Read and write`): save as the `FLEET_RELEASE_PUBLISH_TOKEN` secret in your code repository's `release` environment so `release-sign-publish` can publish and prune releases on `<owner>/fleet-releases`.
+   - **Lighthouse read token** (`Contents: Read-only`): install on the lighthouse root-owned (`/etc/fleet/release.token`, mode `0600`):
+     ```bash
+     printf '%s\n' "$READ_PAT" | sudo fleet release set-token
+     ```
+     Joined Macs never need a GitHub token; they download verified binaries from the lighthouse mirror (`/v1/binary`).
 
-CI signs every push to `main` with both keys (`.github/workflows/ci.yml`, job `release`). To rotate either algorithm, add the new public key next to the old one in `"keys"` or `"mldsa_keys"`, let one signed release roll out, then switch the GitHub secret and remove the old key.
+##### Option 2: Same-repo releases (public fork)
+
+If your fork is public and you want releases hosted on the fork itself:
+
+1. Generate keys and trust JSON targeting `<owner>/fleet`:
+   ```bash
+   fleet release init-trust --repo <owner>/fleet --out-dir ~/fleet-release-keys
+   ```
+2. Set `FLEET_RELEASE_TRUST_JSON`, `FLEET_RELEASE_SIGNING_KEY`, and `FLEET_RELEASE_SIGNING_KEY_MLDSA` in your fork's GitHub Actions settings, then back up and delete `~/fleet-release-keys`. No `FLEET_RELEASE_PUBLISH_TOKEN` or lighthouse token is needed.
+
+CI signs every push to `main` with both keys (`.github/workflows/ci.yml`, job `release-sign-publish`) whenever `FLEET_RELEASE_TRUST_JSON` is non-empty. To rotate either algorithm, add the new public key next to the old one in `FLEET_RELEASE_TRUST_JSON`, let one signed release roll out, then switch the GitHub secret and remove the old key.
+
+#### Migrating from public releases to a private release repo & pruning old releases
+
+1. Set up the private release repo (`<owner>/fleet-releases`), `FLEET_RELEASE_TRUST_JSON`, and `FLEET_RELEASE_PUBLISH_TOKEN` (keep your existing `FLEET_RELEASE_SIGNING_KEY` and `FLEET_RELEASE_SIGNING_KEY_MLDSA` if you do not want to rotate keys).
+2. Install the read-only token on the lighthouse (`printf '%s\n' "$READ_PAT" | sudo fleet release set-token`).
+3. Push to `main` so CI publishes the first signed release to `<owner>/fleet-releases`.
+4. Bootstrap the lighthouse onto the first private-repo binary once:
+   ```bash
+   arch=$(uname -m | sed 's/x86_64/amd64/')
+   gh release download --repo <owner>/fleet-releases --pattern "fleet-darwin-$arch" --dir /tmp
+   sudo install -m 755 "/tmp/fleet-darwin-$arch" /usr/local/libexec/fleet/fleet
+   rm "/tmp/fleet-darwin-$arch"
+   sudo fleet sync --force-update
+   ```
+   Your other Macs will automatically update from the lighthouse mirror on their next `fleet sync` (within 5 minutes).
+5. Prune all existing releases and tags from the public code repository:
+   ```bash
+   gh release list --repo <owner>/fleet --limit 200 --json tagName --jq '.[].tagName' |
+     while read -r tag; do
+       gh release delete "$tag" --repo <owner>/fleet --yes --cleanup-tag
+     done
+   ```
 
 ### 3. DNS updates (Route 53, optional)
 
@@ -428,7 +472,7 @@ Slack Socket Mode listening, reaction-triggered session dispatch, `@bot` delegat
   each approval and is used only in memory.
 - **Paste channels:** both ends show a **request id** and a **CA id**. Compare them to detect a block
   that was swapped in transit. `fleet join` also refuses a response whose API is not the lighthouse mesh address.
-- **Code updates run as root, and only signed code.** CI signs each release with dual Ed25519 and ML-DSA-87 keys (`FLEET_RELEASE_SIGNING_KEY` and `FLEET_RELEASE_SIGNING_KEY_MLDSA`) held only as GitHub Actions secrets. Every Mac (the lighthouse included) installs a `fleet` binary only when both `manifest.json.sig` and `manifest.json.mldsa.sig` verify against the `keys` and `mldsa_keys` compiled into the binary it already runs (`internal/release/trust.json`), and never installs an older release than it runs. The lighthouse is a mirror: a compromised lighthouse user cannot push code to other Macs. Anyone who can push to `main` still gets root on every Mac, so protect the repo with 2FA and branch protection.
+- **Code updates run as root, and only signed code.** Source builds embed an empty `internal/release/trust.json` (OTA disabled). When `FLEET_RELEASE_TRUST_JSON` is configured in GitHub Actions, CI injects it at build time and signs each release with dual Ed25519 and ML-DSA-87 keys (`FLEET_RELEASE_SIGNING_KEY` and `FLEET_RELEASE_SIGNING_KEY_MLDSA`) held only as GitHub Actions secrets. Every Mac (the lighthouse included) installs a `fleet` binary only when both `manifest.json.sig` and `manifest.json.mldsa.sig` verify against the `keys` and `mldsa_keys` compiled into the binary it already runs, and never installs an older release than it runs. When releases live in a private repo, only the lighthouse holds a read-only token (`/etc/fleet/release.token`, mode `0600`); the lighthouse acts as a mirror, so a compromised lighthouse user cannot push code to other Macs. Anyone who can push to `main` still gets root on every Mac, so protect the repo with 2FA and branch protection.
 - **Root never trusts user-writable paths.** Root `fleet` processes use `PATH=/usr/bin:/bin:/usr/sbin:/sbin`.
   Nebula runs from root-owned `/usr/local/libexec/fleet/nebula` with config in `/etc/fleet/nebula/`, not from the
   Homebrew prefix. Work in the owner's home directory (agent configs, skills, memory harvest, usage) runs in a

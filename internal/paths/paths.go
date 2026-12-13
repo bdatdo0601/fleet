@@ -57,6 +57,9 @@ const (
 	DefaultInstalledBinary = "/usr/local/libexec/fleet/fleet"
 	// DefaultReleaseDir holds the verified release (manifest, signature, artifacts) the lighthouse serves.
 	DefaultReleaseDir = "/usr/local/libexec/fleet/release"
+	// DefaultReleaseTokenPath is the root-owned 0600 file holding an optional read-only GitHub token
+	// used by the lighthouse to fetch signed releases from a private repository.
+	DefaultReleaseTokenPath = "/etc/fleet/release.token"
 	// DefaultNebulaEtc is the root-owned directory holding Nebula config, PKI, and fleet.json.
 	DefaultNebulaEtc = "/etc/fleet/nebula"
 	// NebulaLogPath is where the fleet-managed Nebula LaunchDaemon writes its log.
@@ -259,6 +262,14 @@ func ReleaseDir() string {
 		return v
 	}
 	return DefaultReleaseDir
+}
+
+// ReleaseTokenPath returns the root-owned path for the optional private-release GitHub token.
+func ReleaseTokenPath() string {
+	if v := strings.TrimSpace(os.Getenv("FLEET_RELEASE_TOKEN_FILE")); v != "" {
+		return v
+	}
+	return DefaultReleaseTokenPath
 }
 
 // InstalledNebulaPath returns the root-owned nebula binary run by the fleet nebula LaunchDaemon.

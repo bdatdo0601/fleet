@@ -27,6 +27,7 @@ type LighthouseUpdateOpts struct {
 	LocalAPI           string
 	Force              bool
 	Fetcher            *release.Fetcher
+	TokenFile          string // optional override for tests; empty uses paths.ReleaseTokenPath()
 	HealthcheckTimeout time.Duration
 	SkipDaemonControl  bool // for unit tests without launchd
 	HealthcheckFn      func(apiURL string) bool
@@ -192,6 +193,21 @@ func stageReleaseArtifacts(ctx context.Context, fetcher *release.Fetcher, latest
 	return stage, nil
 }
 
+func readReleaseToken(tokenFile string) string {
+	if tok := strings.TrimSpace(os.Getenv("FLEET_RELEASE_TOKEN")); tok != "" {
+		return tok
+	}
+	p := cmp.Or(strings.TrimSpace(tokenFile), paths.ReleaseTokenPath())
+	if strings.TrimSpace(tokenFile) == "" && IsRoot() && !RootTrustedPath(p) {
+		return ""
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
 // UpdateLighthouseFromRelease installs and republishes the latest CI-signed release on the lighthouse.
 // It verifies the GitHub release manifest against the compiled-in trust anchor, downloads every fleet
 // artifact into a root-owned staging directory, installs the host binary (rolling back if `fleet serve`
@@ -208,7 +224,10 @@ func UpdateLighthouseFromRelease(opts LighthouseUpdateOpts) (bool, error) {
 	releaseDir := cmp.Or(opts.ReleaseDir, paths.ReleaseDir())
 	fetcher := opts.Fetcher
 	if fetcher == nil {
-		fetcher = &release.Fetcher{}
+		if !release.UpdatesEnabled() {
+			return false, nil
+		}
+		fetcher = &release.Fetcher{Token: readReleaseToken(opts.TokenFile)}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -305,6 +324,9 @@ type ClientUpdateOpts struct {
 // compiled-in trust anchor, must not be older than the running release, and the downloaded binary
 // must match the manifest's size and SHA-256 before it is installed.
 func UpdateClientFromRelease(opts ClientUpdateOpts) (bool, error) {
+	if opts.Anchor == nil && !release.UpdatesEnabled() {
+		return false, nil
+	}
 	if len(opts.ManifestBytes) == 0 {
 		return false, errors.New("the lighthouse has not published a signed release yet")
 	}

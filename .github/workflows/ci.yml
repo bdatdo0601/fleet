@@ -602,7 +602,7 @@ jobs:
 
   # Builds and tests the release artifacts without signing secrets or write permissions.
   release-build:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FLEET_RELEASE_TRUST_JSON != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -613,6 +613,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Write release trust anchor
+        env:
+          FLEET_RELEASE_TRUST_JSON: ${{ vars.FLEET_RELEASE_TRUST_JSON }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$FLEET_RELEASE_TRUST_JSON" > internal/release/trust.json
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -682,7 +688,7 @@ jobs:
   # Signs and publishes the release in an isolated job with zero npm execution and no build caches.
   release-sign-publish:
     needs: [release-build]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FLEET_RELEASE_TRUST_JSON != ''
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -694,6 +700,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Write release trust anchor
+        env:
+          FLEET_RELEASE_TRUST_JSON: ${{ vars.FLEET_RELEASE_TRUST_JSON }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$FLEET_RELEASE_TRUST_JSON" > internal/release/trust.json
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -723,15 +735,32 @@ jobs:
           "${RUNNER_TEMP}/release-sign" --dir dist --commit "$GITHUB_SHA" --seq "$SEQ" --built-at "$BUILT_AT"
       - name: Publish
         env:
-          GH_TOKEN: ${{ github.token }}
+          DEFAULT_GH_TOKEN: ${{ github.token }}
+          PUBLISH_TOKEN: ${{ secrets.FLEET_RELEASE_PUBLISH_TOKEN }}
         run: |
           set -euo pipefail
+          RELEASE_REPO="$(jq -r '.repo // empty' internal/release/trust.json)"
+          if [ -z "$RELEASE_REPO" ]; then
+            echo "internal/release/trust.json has no repo" >&2
+            exit 1
+          fi
           TAG="main-$(date -u -d "@$SEQ" +%Y%m%d%H%M%S)-${GITHUB_SHA::7}"
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$TAG" --notes "Signed build of ${GITHUB_SHA}." --latest
+          if [ "$RELEASE_REPO" = "$GITHUB_REPOSITORY" ]; then
+            export GH_TOKEN="${PUBLISH_TOKEN:-$DEFAULT_GH_TOKEN}"
+            gh release create "$TAG" dist/* --repo "$RELEASE_REPO" --target "$GITHUB_SHA" \
+              --title "$TAG" --notes "Signed build of ${GITHUB_REPOSITORY}@${GITHUB_SHA}." --latest
+          else
+            if [ -z "$PUBLISH_TOKEN" ]; then
+              echo "FLEET_RELEASE_PUBLISH_TOKEN secret is required to publish releases to $RELEASE_REPO" >&2
+              exit 1
+            fi
+            export GH_TOKEN="$PUBLISH_TOKEN"
+            gh release create "$TAG" dist/* --repo "$RELEASE_REPO" \
+              --title "$TAG" --notes "Signed build of ${GITHUB_REPOSITORY}@${GITHUB_SHA}." --latest
+          fi
           # Keep the 20 newest signed builds.
-          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,createdAt \
+          gh release list --repo "$RELEASE_REPO" --limit 200 --json tagName,createdAt \
             --jq 'map(select(.tagName | startswith("main-"))) | sort_by(.createdAt) | reverse | .[20:][] | .tagName' |
             while read -r old; do
-              gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+              gh release delete "$old" --repo "$RELEASE_REPO" --yes --cleanup-tag
             done
