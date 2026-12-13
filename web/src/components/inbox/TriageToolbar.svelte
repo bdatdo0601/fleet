@@ -10,9 +10,10 @@
     onRefresh: () => Promise<void>;
     onNavigate?: (hash: string) => void;
     onConfigure?: () => void;
+    showConfigure?: boolean;
   }
 
-  let { onRefresh, onNavigate, onConfigure }: Props = $props();
+  let { onRefresh, onNavigate, onConfigure, showConfigure = true }: Props = $props();
 
   let status = $state<TriageStatus | null>(null);
   let loading = $state(false);
@@ -151,8 +152,10 @@
     >
       {running ? "Running…" : "Run Triage now"}
     </button>
-    <button type="button" class="btn btn-sm" onclick={openTriageSettings}>
-      Configure
-    </button>
+    {#if showConfigure}
+      <button type="button" class="btn btn-sm" onclick={openTriageSettings}>
+        Configure
+      </button>
+    {/if}
   </div>
 </div>

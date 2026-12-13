@@ -76,7 +76,7 @@ function buildAttentionResponse(feed: AttentionFeed) {
 }
 
 describe('InboxView integration', () => {
-  it('renders unified attention stream and filters across All, Approvals, Sessions, Action Items, Digest, Mutes, and Notify Jobs tabs', async () => {
+  it('renders 2 top-level views (Inbox, Queue), unified collapsible stream with filter/sort, and Triage settings next to Refresh', async () => {
     const nowIso = new Date().toISOString();
 
     const feed: AttentionFeed = {
@@ -184,58 +184,74 @@ describe('InboxView integration', () => {
     render(InboxView, { props: { initialTab: 'all' } });
 
     await screen.findByText('Post release note to #deployments');
-    const filterBar = screen.getByRole('group', { name: 'Inbox filters' });
-    const allChip = within(filterBar).getByRole('button', { name: /^All/ });
-    expect(allChip.textContent).toContain('5');
-    expect(screen.getByText('Approvals (1)')).toBeTruthy();
-    expect(screen.getByText('Live Sessions (2)')).toBeTruthy();
+
+    const viewTabs = screen.getByRole('tablist', { name: 'Inbox views' });
+    const tabButtons = within(viewTabs).getAllByRole('tab');
+    expect(tabButtons).toHaveLength(2);
+    expect(tabButtons[0].textContent).toContain('Inbox');
+    expect(tabButtons[0].textContent).toContain('5');
+    expect(tabButtons[1].textContent).toContain('Queue');
+
     expect(screen.getByText('claude-deployer')).toBeTruthy();
     expect(screen.getByText('Bash: kubectl apply -f prod.yaml')).toBeTruthy();
     expect(screen.getByText('codex-reviewer')).toBeTruthy();
-    expect(screen.getByText('Action Items (1)')).toBeTruthy();
     expect(screen.getByText('Investigate API latency spike')).toBeTruthy();
-    expect(screen.getByText('Digest (1)')).toBeTruthy();
     expect(screen.getByText('Nightly CI Summary')).toBeTruthy();
     expect(screen.getByText('e2e-suite retried once')).toBeTruthy();
-    expect(screen.getByText('Active Mutes (1)')).toBeTruthy();
-    expect(screen.getByText('pattern:dependabot/*')).toBeTruthy();
 
-    await fireEvent.click(screen.getByRole('button', { name: /^Approvals/ }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Collapse all' }));
+    expect(screen.queryByRole('link', { name: 'Open Chat' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(screen.queryByText('e2e-suite retried once')).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Expand all' }));
+    expect(screen.getByRole('link', { name: 'Open Chat' })).toBeTruthy();
+    expect(screen.getByText('Ready for follow-up review')).toBeTruthy();
+    expect(screen.getByText('e2e-suite retried once')).toBeTruthy();
+
+    const typeSelect = screen.getByLabelText('Filter by type');
+    await fireEvent.change(typeSelect, { target: { value: 'approval' } });
     expect(screen.getByText('Post release note to #deployments')).toBeTruthy();
     expect(screen.queryByText('claude-deployer')).toBeNull();
     expect(screen.queryByText('Investigate API latency spike')).toBeNull();
     expect(screen.queryByText('Nightly CI Summary')).toBeNull();
-    expect(screen.queryByText('pattern:dependabot/*')).toBeNull();
 
-    await fireEvent.click(screen.getByRole('button', { name: /^Sessions/ }));
+    await fireEvent.change(typeSelect, { target: { value: 'session' } });
     expect(screen.getByText('claude-deployer')).toBeTruthy();
     expect(screen.getByText('codex-reviewer')).toBeTruthy();
     expect(screen.queryByText('Post release note to #deployments')).toBeNull();
     expect(screen.queryByText('Investigate API latency spike')).toBeNull();
     expect(screen.queryByText('Nightly CI Summary')).toBeNull();
 
-    await fireEvent.click(screen.getByRole('button', { name: /^Action Items/ }));
+    await fireEvent.change(typeSelect, { target: { value: 'topic' } });
     expect(screen.getByText('Investigate API latency spike')).toBeTruthy();
     expect(screen.queryByText('Post release note to #deployments')).toBeNull();
     expect(screen.queryByText('claude-deployer')).toBeNull();
     expect(screen.queryByText('Nightly CI Summary')).toBeNull();
 
-    await fireEvent.click(screen.getByRole('button', { name: /^Digest/ }));
+    await fireEvent.change(typeSelect, { target: { value: 'digest' } });
     expect(screen.getByText('Nightly CI Summary')).toBeTruthy();
     expect(screen.queryByText('Post release note to #deployments')).toBeNull();
     expect(screen.queryByText('claude-deployer')).toBeNull();
     expect(screen.queryByText('Investigate API latency spike')).toBeNull();
 
-    await fireEvent.click(screen.getByRole('button', { name: /^Mutes/ }));
-    expect(screen.getByText('pattern:dependabot/*')).toBeTruthy();
-    expect(screen.queryByText('Post release note to #deployments')).toBeNull();
+    await fireEvent.change(typeSelect, { target: { value: 'all' } });
+    await fireEvent.input(screen.getByLabelText('Search inbox'), { target: { value: 'latency' } });
+    expect(screen.getByText('Investigate API latency spike')).toBeTruthy();
     expect(screen.queryByText('Nightly CI Summary')).toBeNull();
+    await fireEvent.input(screen.getByLabelText('Search inbox'), { target: { value: '' } });
 
-    await fireEvent.click(screen.getByRole('button', { name: /^Notify Jobs/ }));
-    expect(screen.getByText('Prod Error Watch')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Triage' }));
+    await screen.findByText('Triage Settings');
 
-    await fireEvent.click(screen.getByRole('button', { name: /^All/ }));
-    expect(screen.getByText('Post release note to #deployments')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('tab', { name: /Preferences & Mutes/ }));
+    expect(await screen.findByText('pattern:dependabot/*')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('tab', { name: /Notify Jobs/ }));
+    expect(await screen.findByText('Prod Error Watch')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: '← Back to Inbox' }));
+    await screen.findByText('Post release note to #deployments');
     expect(screen.getByText('Nightly CI Summary')).toBeTruthy();
   });
 
@@ -404,8 +420,9 @@ describe('InboxView integration', () => {
       )
     ).toBeTruthy();
 
+    await fireEvent.click(within(card).getByRole('button', { name: 'More Approve once actions' }));
     await fireEvent.click(
-      within(card).getByRole('button', { name: 'Approve & trust event (all actors)' })
+      within(card).getByRole('menuitem', { name: 'Approve & trust event (all actors)' })
     );
 
     const body = await trustSignal.promise;
@@ -517,12 +534,23 @@ describe('InboxView integration', () => {
     });
 
     await screen.findByText('Noisy Disk Alert');
-    await fireEvent.click(screen.getByRole('button', { name: 'Mute disk alerts' }));
+    const topicCard = screen.getByText('Noisy Disk Alert').closest('article');
+    expect(topicCard).toBeInstanceOf(HTMLElement);
+
+    if (topicCard instanceof HTMLElement) {
+      await fireEvent.click(within(topicCard).getByRole('button', { name: 'More Done actions' }));
+      await fireEvent.click(within(topicCard).getByRole('menuitem', { name: 'Mute disk alerts' }));
+    }
 
     const muteReq = await muteTopicSignal.promise;
     expect(muteReq).toEqual({ action: 'mute', hours: 0 });
+    await waitFor(() => {
+      expect(screen.queryByText('Noisy Disk Alert')).toBeNull();
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'More Triage actions' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Preferences & Mutes/ }));
     await screen.findByText('Active Mutes (1)');
-    expect(screen.queryByText('Noisy Disk Alert')).toBeNull();
 
     await fireEvent.click(screen.getByRole('button', { name: 'Unmute' }));
     await unmuteSignal.promise;
@@ -531,7 +559,9 @@ describe('InboxView integration', () => {
       expect(screen.queryByText('Active Mutes (1)')).toBeNull();
     });
 
-    const escalateCard = screen.getByText('GitHub PR Backlog').closest('article');
+    await fireEvent.click(screen.getByRole('button', { name: '← Back to Inbox' }));
+
+    const escalateCard = (await screen.findByText('GitHub PR Backlog')).closest('article');
     expect(escalateCard).toBeInstanceOf(HTMLElement);
 
     if (!(escalateCard instanceof HTMLElement)) {
@@ -539,7 +569,12 @@ describe('InboxView integration', () => {
     }
 
     expect(within(escalateCard).queryByRole('button', { name: 'Dismiss' })).toBeNull();
-    await fireEvent.click(within(escalateCard).getByRole('button', { name: 'Escalate' }));
+    await fireEvent.click(
+      within(escalateCard).getByRole('button', { name: 'More Open thread actions' })
+    );
+    await fireEvent.click(
+      within(escalateCard).getByRole('menuitem', { name: /Escalate with note/ })
+    );
     await fireEvent.change(within(escalateCard).getByLabelText('Target channel'), {
       target: { value: 'general' },
     });
@@ -570,7 +605,8 @@ describe('InboxView integration', () => {
     }
 
     expect(within(muteCard).queryByRole('button', { name: 'Dismiss' })).toBeNull();
-    await fireEvent.click(within(muteCard).getByRole('button', { name: 'Mute similar' }));
+    await fireEvent.click(within(muteCard).getByRole('button', { name: 'More Done actions' }));
+    await fireEvent.click(within(muteCard).getByRole('menuitem', { name: 'Mute similar' }));
 
     await muteDigestSignal.promise;
     await screen.findByText('Muted similar events');
@@ -656,11 +692,12 @@ describe('InboxView integration', () => {
     render(InboxView, { props: { initialTab: 'all' } });
 
     await screen.findByText(
-      'Inbox clear — no sessions, action items, digest updates, or approvals need your attention.'
+      'Inbox clear — no approvals, sessions, action items, or digest updates need your attention.'
     );
-    await fireEvent.click(screen.getByRole('button', { name: /^Notify Jobs/ }));
+    await fireEvent.click(screen.getByRole('button', { name: 'More Triage actions' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Notify Jobs/ }));
 
-    await screen.findByText('Notification Jobs (1)');
+    await screen.findByText('Existing Deploy Watch');
     await fireEvent.click(screen.getByRole('button', { name: '+ Add Notify Job' }));
 
     const dialog = await screen.findByRole('dialog');
@@ -743,8 +780,7 @@ describe('InboxView integration', () => {
     });
 
     await screen.findByText('Created notify job "CI Failure Tiered Watch"');
-    await screen.findByText('Notification Jobs (2)');
-    expect(screen.getByText('CI Failure Tiered Watch')).toBeTruthy();
+    expect(await screen.findByText('CI Failure Tiered Watch')).toBeTruthy();
 
     const activeCard = screen.getByText('Existing Deploy Watch').closest('article');
     expect(activeCard).toBeInstanceOf(HTMLElement);
@@ -759,7 +795,10 @@ describe('InboxView integration', () => {
       expect(screen.queryByText('Existing Deploy Watch')).toBeNull();
     });
 
-    await fireEvent.click(screen.getByText('Recently Auto-Retired (1)'));
+    await fireEvent.change(screen.getByLabelText('Filter notify jobs'), {
+      target: { value: 'retired' },
+    });
+    await fireEvent.click(await screen.findByRole('button', { name: /Old Release Check/ }));
     const retiredCard = screen.getByText('Old Release Check').closest('article');
     expect(retiredCard).toBeInstanceOf(HTMLElement);
 
@@ -1141,7 +1180,8 @@ describe('InboxView integration', () => {
     expect(receiptPayloads[0]).toEqual({ source: 'web', digest_ids: ['dig-view-1'] });
     expect(within(unreadCard).getByText('Read')).toBeTruthy();
 
-    await fireEvent.click(screen.getByRole('button', { name: /^Digest/ }));
+    const statusSelect = screen.getByLabelText('Filter by status');
+    await fireEvent.change(statusSelect, { target: { value: 'all' } });
     expect(await screen.findByText('Earlier Escalated Digest')).toBeTruthy();
     expect(digestQueries[0]).toContain('status=all');
 
@@ -1152,12 +1192,19 @@ describe('InboxView integration', () => {
     expect(screen.getByRole('button', { name: 'Handled → #work' })).toBeTruthy();
 
     const escCard = screen.getByText('Earlier Escalated Digest').closest('article');
-    expect(escCard?.className).toContain('bg-surface-alt');
-    expect(escCard?.className).toContain('opacity-75');
-    expect(screen.queryByText('Investigated deploy issue')).toBeNull();
+    expect(escCard).toBeInstanceOf(HTMLElement);
+
+    if (!(escCard instanceof HTMLElement)) {
+      throw new Error('escCard missing');
+    }
+
+    expect(escCard.className).toContain('bg-surface-alt');
+    expect(escCard.className).toContain('opacity-75');
+    expect(within(escCard).queryByRole('button', { name: 'Open thread' })).toBeNull();
 
     await fireEvent.click(screen.getByRole('button', { name: /Earlier Escalated Digest/ }));
-    expect(await screen.findByText('Investigated deploy issue')).toBeTruthy();
+    expect(await within(escCard).findByRole('button', { name: 'Open thread' })).toBeTruthy();
+
     await fireEvent.click(escBtn);
     await fireEvent.click(queueBtn);
     expect(navigated).toEqual(['#chat/work?topic=top-esc-1', '#inbox/queue']);
@@ -1166,15 +1213,14 @@ describe('InboxView integration', () => {
     expect(await screen.findByText('Older Routine Digest')).toBeTruthy();
     expect(digestQueries.some((q) => q.includes('before='))).toBe(true);
 
-    await fireEvent.click(screen.getByRole('button', { name: /^Noise/ }));
+    await fireEvent.change(statusSelect, { target: { value: 'noise' } });
     expect(await screen.findByText('Daily CI Noise Bucket')).toBeTruthy();
     const noiseCard = screen.getByText('Daily CI Noise Bucket').closest('article');
     expect(noiseCard?.className).toContain('opacity-60');
     await fireEvent.click(screen.getByRole('button', { name: /Daily CI Noise Bucket/ }));
     expect(await screen.findByText('12 CI checks passed')).toBeTruthy();
 
-    const digestFilters = screen.getByRole('group', { name: 'Digest stream filters' });
-    await fireEvent.click(within(digestFilters).getByRole('button', { name: /^All/ }));
+    await fireEvent.change(statusSelect, { target: { value: 'all' } });
     await fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
     await fireEvent.click(await screen.findByRole('button', { name: /Older Routine Digest/ }));
     const readCard = screen.getByText('Older Routine Digest').closest('article');
@@ -1280,7 +1326,7 @@ describe('InboxView integration', () => {
     render(ModalHost);
     render(InboxView, { props: { initialTab: 'all' } });
 
-    const queueTab = await screen.findByRole('button', { name: /Wakeup Queue/ });
+    const queueTab = await screen.findByRole('tab', { name: /Queue/ });
 
     await waitFor(() => {
       expect(queueTab.textContent).toContain('1');
@@ -1301,7 +1347,15 @@ describe('InboxView integration', () => {
     expect(within(card42).getByText('Untrusted')).toBeTruthy();
     expect(within(card42).getByText('+2 merged')).toBeTruthy();
     expect(within(card42).getByText('3 events')).toBeTruthy();
-    expect(screen.getByText('coalesced into inbox #42')).toBeTruthy();
+
+    const card41 = screen.getByText('Earlier PR comment').closest('article');
+    expect(card41).toBeInstanceOf(HTMLElement);
+
+    if (card41 instanceof HTMLElement) {
+      await fireEvent.click(within(card41).getByRole('button', { name: /#work/ }));
+    }
+
+    expect(await screen.findByText('coalesced into inbox #42')).toBeTruthy();
 
     await fireEvent.click(within(card42).getByRole('button', { name: 'Cancel' }));
 
@@ -1311,9 +1365,9 @@ describe('InboxView integration', () => {
 
     await screen.findByText('Cancelled wakeup #42');
 
-    const queuedChip = screen.getByRole('button', { name: /^Queued/ });
-
-    await fireEvent.click(queuedChip);
+    await fireEvent.change(screen.getByLabelText('Filter queue status'), {
+      target: { value: 'queued' },
+    });
 
     await waitFor(() => {
       expect(queries).toContain('queued');

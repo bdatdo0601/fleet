@@ -1,19 +1,19 @@
 <script module lang="ts">
-  let savedInboxTab = "all";
+  import type { InboxTypeFilter, InboxViewMode } from "../lib/inbox";
+
+  let savedView: InboxViewMode = "stream";
+  let savedTypeFilter: InboxTypeFilter = "all";
 </script>
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import InboxApprovalsSection from "../components/inbox/InboxApprovalsSection.svelte";
-  import InboxAttentionSection from "../components/inbox/InboxAttentionSection.svelte";
-  import InboxDigestSection from "../components/inbox/InboxDigestSection.svelte";
   import InboxQueueSection from "../components/inbox/InboxQueueSection.svelte";
+  import InboxStreamSection from "../components/inbox/InboxStreamSection.svelte";
   import InboxTriageSettingsSection from "../components/inbox/InboxTriageSettingsSection.svelte";
-  import NotifyJobsSection from "../components/inbox/NotifyJobsSection.svelte";
-  import TriageToolbar from "../components/inbox/TriageToolbar.svelte";
+  import ActionSplitButton, { type ActionSplitItem } from "../components/ui/ActionSplitButton.svelte";
   import AlertBanner from "../components/ui/AlertBanner.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
-  import FilterChips from "../components/ui/FilterChips.svelte";
+  import SubTabs from "../components/ui/SubTabs.svelte";
   import { openAgentInspectModal, openFollowUpModal } from "../lib/agentsModals";
   import {
     api,
@@ -21,11 +21,13 @@
     sendReadReceipt,
     syncWebPresence,
   } from "../lib/api";
-  import { getObjectProp, getStringProp, isNumber, type JsonObject } from "../lib/decode";
+  import { getObjectProp, getStringProp, type JsonObject, readErrorMessage } from "../lib/decode";
   import {
-    filterAttentionFeed,
+    filterUndecidedApprovals,
     groupAttentionItems,
-    INBOX_FILTER_TABS,
+    INBOX_VIEW_TABS,
+    type InboxTriageSectionId,
+    parseInboxRouteTarget,
     reconcileAttentionFeed,
   } from "../lib/inbox";
   import { appStore } from "../lib/stores/app.svelte";
@@ -50,52 +52,87 @@
   }: Props = $props();
 
   const initStartTab = untrack(() => initialTab || sub || "");
+  const initialRoute = parseInboxRouteTarget(initStartTab);
 
-  let activeTab = $state(
-    INBOX_FILTER_TABS.some((t) => t.id === initStartTab) ? initStartTab : savedInboxTab
-  );
+  let activeView = $state<InboxViewMode>(initStartTab ? initialRoute.view : savedView);
+  let typeFilter = $state<InboxTypeFilter>(initStartTab ? initialRoute.typeFilter : savedTypeFilter);
+  let triageOpen = $state(initialRoute.triageOpen);
+  let triageSection = $state<InboxTriageSectionId>(initialRoute.triageSection);
 
-  savedInboxTab = untrack(() => activeTab);
+  savedView = untrack(() => activeView);
+
+  savedTypeFilter = untrack(() => typeFilter);
 
   let feed = $state<AttentionFeed | null>(null);
   let loadError = $state("");
   let loadSeq = 0;
   let lastInitialProp = initStartTab;
   let digestViewEpoch = $state(0);
-  let sessionReadDigestCount = $state(0);
+  let runningTriageSweep = $state(false);
   const decidedApprovalIDs = new Set<string>();
 
   const grouped = $derived(groupAttentionItems(feed));
-  const filtered = $derived(filterAttentionFeed(feed, activeTab));
-  const digestCount = $derived(grouped.counts.unread_digest);
-  const readDigestCount = $derived(grouped.counts.read_digest);
+
+  const sessions = $derived([...grouped.waitingAgents, ...grouped.idleAgents]);
+  const unreadDigestCount = $derived(grouped.counts.unread_digest);
   const escalatedDigestCount = $derived(grouped.counts.escalated_digest);
   const handledDigestCount = $derived(grouped.counts.handled_digest);
   const noiseDigestCount = $derived(grouped.counts.noise_digest);
-  const sessions = $derived([...filtered.waitingAgents, ...filtered.idleAgents]);
 
-  const filterChipItems = $derived(
-    INBOX_FILTER_TABS.map((t) => {
-      const cnt = tabCount(t.id);
-
-      return { id: t.id, label: t.label, count: cnt > 0 ? cnt : null };
-    })
+  const queueCount = $derived(
+    (grouped.counts.queued_inbox || 0) + (grouped.counts.running_inbox || 0)
   );
 
-  const hasAny = $derived(
-    filtered.approvals.length > 0 ||
-      filtered.waitingAgents.length > 0 ||
-      filtered.idleAgents.length > 0 ||
-      filtered.topics.length > 0 ||
-      filtered.digest.length > 0 ||
-      sessionReadDigestCount > 0 ||
-      (activeTab === "digest" &&
-        (readDigestCount > 0 ||
-          escalatedDigestCount > 0 ||
-          handledDigestCount > 0 ||
-          noiseDigestCount > 0)) ||
-      ((activeTab === "mutes" || activeTab === "all") && filtered.mutes.length > 0)
+  const streamAttentionCount = $derived(Math.max(0, grouped.counts.total || 0));
+
+  const viewTabs = $derived(
+    INBOX_VIEW_TABS.map((t) => ({
+      id: t.id,
+      label: t.label,
+      count:
+        t.id === "stream"
+          ? streamAttentionCount > 0
+            ? streamAttentionCount
+            : null
+          : queueCount > 0
+            ? queueCount
+            : null,
+    }))
   );
+
+  const triageMenuItems = $derived<ActionSplitItem[]>([
+    {
+      id: "run-sweep",
+      label: runningTriageSweep ? "Running sweep…" : "Run Triage sweep now",
+      description: "Batch-review unread digest items now",
+      disabled: runningTriageSweep,
+      onSelect: () => runTriageSweepNow(),
+    },
+    {
+      id: "cadence",
+      label: "Cadence & Rules",
+      description: "Sweep schedule, budgets, and ingress rules",
+      onSelect: () => openTriageSection("cadence"),
+    },
+    {
+      id: "notify",
+      label:
+        grouped.notifyJobs.length > 0
+          ? `Notify Jobs (${grouped.notifyJobs.length})`
+          : "Notify Jobs",
+      description: "Sacred event notifications",
+      onSelect: () => openTriageSection("notify"),
+    },
+    {
+      id: "prefs",
+      label:
+        grouped.mutes.length > 0
+          ? `Preferences & Mutes (${grouped.mutes.length})`
+          : "Preferences & Mutes",
+      description: "STREAM_PREFS.md and active mute rules",
+      onSelect: () => openTriageSection("prefs"),
+    },
+  ]);
 
   function doNavigate(hash: string) {
     if (ctx?.navigate) {
@@ -105,98 +142,40 @@
     }
   }
 
-  function selectTab(id: string) {
-    if (activeTab !== id) {
+  function selectView(next: InboxViewMode) {
+    if (activeView !== next) {
       digestViewEpoch += 1;
-      sessionReadDigestCount = 0;
     }
 
-    activeTab = id;
-    savedInboxTab = id;
+    activeView = next;
+    savedView = next;
   }
 
-  function tabCount(id: string) {
-    switch (id) {
-      case "all":
-        return grouped.counts.total || 0;
-      case "digest":
-        return digestCount;
-      case "sessions":
-        return (grouped.counts.waiting_agents || 0) + (grouped.counts.idle_agents || 0);
-      case "topics":
-        return grouped.counts.topics || 0;
-      case "approvals":
-        return grouped.counts.approvals || 0;
-      case "notify":
-        return grouped.notifyJobs.length;
-      case "queue":
-        return (grouped.counts.queued_inbox || 0) + (grouped.counts.running_inbox || 0);
-      case "mutes":
-        return grouped.mutes.length;
-      default:
-        return 0;
-    }
+  function setTypeFilter(next: InboxTypeFilter) {
+    typeFilter = next;
+    savedTypeFilter = next;
+  }
+
+  function openTriageSection(section: InboxTriageSectionId) {
+    triageSection = section;
+    triageOpen = true;
   }
 
   function emitVisibleInboxReceipts() {
-    if (!isUserActivelyViewing() || activeTab === "notify" || filtered.approvals.length === 0) {
+    if (
+      !isUserActivelyViewing() ||
+      triageOpen ||
+      activeView !== "stream" ||
+      grouped.approvals.length === 0
+    ) {
       return;
     }
 
-    const approvalIDs = filtered.approvals.map((a) => a.id).filter(Boolean);
+    const approvalIDs = grouped.approvals.map((a) => a.id).filter(Boolean);
 
     if (approvalIDs.length > 0) {
       void sendReadReceipt({ approvalIDs }, appStore.isAdmin);
     }
-  }
-
-  function pruneDecidedApprovalCache() {
-    while (decidedApprovalIDs.size > 200) {
-      const oldest = decidedApprovalIDs.values().next().value;
-
-      if (oldest === undefined) {
-        break;
-      }
-
-      decidedApprovalIDs.delete(oldest);
-    }
-  }
-
-  function adjustFeedCounts(counts: AttentionFeed["counts"], nextCount: number, removed: number) {
-    if (!counts) {
-      return undefined;
-    }
-
-    const nextCounts = { ...counts };
-
-    if (isNumber(nextCounts.approvals)) {
-      nextCounts.approvals = nextCount;
-    }
-
-    if (isNumber(nextCounts.total)) {
-      nextCounts.total = Math.max(0, nextCounts.total - removed);
-    }
-
-    return nextCounts;
-  }
-
-  function filterUndecidedApprovals(sourceFeed: AttentionFeed) {
-    if (!Array.isArray(sourceFeed.approvals)) {
-      return sourceFeed;
-    }
-
-    const nextApprovals = sourceFeed.approvals.filter((a) => a && !decidedApprovalIDs.has(a.id));
-    const removed = sourceFeed.approvals.length - nextApprovals.length;
-
-    if (removed <= 0) {
-      return sourceFeed;
-    }
-
-    return {
-      ...sourceFeed,
-      approvals: nextApprovals,
-      counts: adjustFeedCounts(sourceFeed.counts, nextApprovals.length, removed),
-    };
   }
 
   function dismissApprovalLocally(approvalID: string) {
@@ -207,10 +186,19 @@
     }
 
     decidedApprovalIDs.add(cleanID);
-    pruneDecidedApprovalCache();
+
+    while (decidedApprovalIDs.size > 200) {
+      const oldest = decidedApprovalIDs.values().next().value;
+
+      if (oldest === undefined) {
+        break;
+      }
+
+      decidedApprovalIDs.delete(oldest);
+    }
 
     if (feed && Array.isArray(feed.approvals)) {
-      feed = filterUndecidedApprovals(feed);
+      feed = filterUndecidedApprovals(feed, decidedApprovalIDs);
     }
   }
 
@@ -229,7 +217,10 @@
         return;
       }
 
-      const filteredNext = nextFeed ? filterUndecidedApprovals(nextFeed) : nextFeed;
+      const filteredNext = nextFeed
+        ? filterUndecidedApprovals(nextFeed, decidedApprovalIDs)
+        : nextFeed;
+
       feed = reconcileAttentionFeed(feed, filteredNext);
       loadError = "";
     } catch (err) {
@@ -260,6 +251,24 @@
       await refreshAfterAction();
     } catch {
       return;
+    }
+  }
+
+  async function runTriageSweepNow() {
+    if (runningTriageSweep) {
+      return;
+    }
+
+    runningTriageSweep = true;
+
+    try {
+      await api("POST", "/v1/assistant/triage/run", { mode: "sweep" });
+      appStore.toast("Triage sweep completed", "ok");
+      await refreshAfterAction();
+    } catch (err) {
+      appStore.toast(readErrorMessage(err), "error");
+    } finally {
+      runningTriageSweep = false;
     }
   }
 
@@ -296,17 +305,20 @@
 
     if (nextInitial !== lastInitialProp) {
       lastInitialProp = nextInitial;
-
-      if (INBOX_FILTER_TABS.some((t) => t.id === nextInitial)) {
-        activeTab = nextInitial;
-        savedInboxTab = nextInitial;
-      }
+      const route = parseInboxRouteTarget(nextInitial);
+      activeView = route.view;
+      typeFilter = route.typeFilter;
+      triageOpen = route.triageOpen;
+      triageSection = route.triageSection;
+      savedView = route.view;
+      savedTypeFilter = route.typeFilter;
     }
   });
 
   $effect(() => {
     void feed;
-    void activeTab;
+    void activeView;
+    void triageOpen;
     emitVisibleInboxReceipts();
   });
 
@@ -426,8 +438,26 @@
   });
 </script>
 
+{#snippet slidersIcon()}
+  <svg
+    width="13"
+    height="13"
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.5"
+    stroke-linecap="round"
+    aria-hidden="true"
+  >
+    <path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
+    <circle cx="6" cy="4" r="1.5" fill="currentColor" />
+    <circle cx="11" cy="8" r="1.5" fill="currentColor" />
+    <circle cx="5" cy="12" r="1.5" fill="currentColor" />
+  </svg>
+{/snippet}
+
 <div class={isModal ? "px-0.5 py-1" : undefined}>
-  <div class="flex flex-col gap-2.5 mb-4">
+  <div class="flex flex-col gap-2.5 mb-3.5">
     <div class="flex flex-wrap items-center justify-between gap-2.5">
       {#if isModal}
         <span class="text-xs text-text-soft">
@@ -436,16 +466,26 @@
       {:else}
         <h2 class="fn-heading m-0 text-[20px] font-bold">Attention Inbox</h2>
       {/if}
-      <div class="flex flex-wrap gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <button type="button" class="btn btn-sm" onclick={() => doNavigate("#overview/events")}>
           Event Stream
         </button>
+        <ActionSplitButton
+          label="Triage"
+          title="Open Triage settings or run a sweep"
+          align="right"
+          active={triageOpen}
+          icon={slidersIcon}
+          items={triageMenuItems}
+          onPrimary={() => {
+            triageOpen = !triageOpen;
+          }}
+        />
         <button
           type="button"
           class="btn btn-sm"
           onclick={() => {
             digestViewEpoch += 1;
-            sessionReadDigestCount = 0;
             void loadFeed(true);
           }}
         >
@@ -453,76 +493,56 @@
         </button>
       </div>
     </div>
-    <FilterChips
-      items={filterChipItems}
-      active={activeTab}
-      ariaLabel="Inbox filters"
-      onSelect={(id) => selectTab(id)}
-    />
+
+    {#if !triageOpen}
+      <SubTabs
+        tabs={viewTabs}
+        active={activeView}
+        ariaLabel="Inbox views"
+        onSelect={(id) => selectView(id)}
+      />
+    {/if}
   </div>
 
   {#if loadError}
     <AlertBanner variant="danger" role="alert">Unable to load Attention Inbox: {loadError}</AlertBanner>
-  {:else if activeTab === "notify"}
-    <NotifyJobsSection
-      activeJobs={filtered.notifyJobs}
-      retiredJobs={filtered.retiredNotifyJobs}
+  {:else if triageOpen}
+    <InboxTriageSettingsSection
+      initialSection={triageSection}
+      activeNotifyJobs={grouped.notifyJobs}
+      retiredNotifyJobs={grouped.retiredNotifyJobs}
+      mutes={grouped.mutes}
+      onNavigate={doNavigate}
       onChanged={refreshAfterAction}
+      onBackToInbox={() => {
+        triageOpen = false;
+      }}
     />
-  {:else if activeTab === "queue"}
+  {:else if activeView === "queue"}
     <InboxQueueSection onNavigate={doNavigate} onChanged={refreshAfterAction} />
-  {:else if activeTab === "triage"}
-    <InboxTriageSettingsSection mutes={grouped.mutes} onChanged={refreshAfterAction} />
   {:else if feed === null}
     <EmptyState description="Loading Attention Inbox…" />
-  {:else if !hasAny}
-    {#if activeTab === "digest"}
-      <TriageToolbar onRefresh={refreshAfterAction} onNavigate={doNavigate} onConfigure={() => selectTab("triage")} />
-    {/if}
-    <EmptyState>
-      {#if activeTab === "mutes"}
-        No active snoozes or mutes.
-      {:else if activeTab === "digest"}
-        Digest clear — no batched background items waiting.
-      {:else}
-        Inbox clear — no sessions, action items, digest updates, or approvals need your attention.
-      {/if}
-    </EmptyState>
   {:else}
-    <InboxApprovalsSection
-      approvals={filtered.approvals}
-      {isModal}
-      onNavigate={doNavigate}
-      onDismissLocally={dismissApprovalLocally}
-      onRefreshQuietly={refreshQuietly}
-    />
-    <InboxAttentionSection
+    <InboxStreamSection
+      approvals={grouped.approvals}
       {sessions}
-      topics={filtered.topics}
+      topics={grouped.topics}
+      digest={grouped.digest}
+      {unreadDigestCount}
+      {escalatedDigestCount}
+      {handledDigestCount}
+      {noiseDigestCount}
+      {typeFilter}
+      onTypeFilterChange={setTypeFilter}
+      {isModal}
       onNavigate={doNavigate}
       onInspectAgent={inspectAgent}
       onFollowUpAgent={followUpAgent}
+      onDismissApprovalLocally={dismissApprovalLocally}
+      onRefreshQuietly={refreshQuietly}
       onRefresh={refreshAfterAction}
+      onReceiptsSent={refreshQuietly}
+      refreshEpoch={digestViewEpoch}
     />
-    {#key digestViewEpoch}
-      <InboxDigestSection
-        digest={filtered.digest}
-        unreadCount={digestCount}
-        readCount={readDigestCount}
-        escalatedCount={escalatedDigestCount}
-        handledCount={handledDigestCount}
-        noiseCount={noiseDigestCount}
-        showReadLedger={activeTab === "digest"}
-        mutes={filtered.mutes}
-        showMutes={activeTab === "mutes" || activeTab === "all"}
-        onNavigate={doNavigate}
-        onRefresh={refreshAfterAction}
-        onConfigureTriage={() => selectTab("triage")}
-        onReceiptsSent={refreshQuietly}
-        onSessionReadCountChange={(count) => {
-          sessionReadDigestCount = count;
-        }}
-      />
-    {/key}
   {/if}
 </div>
