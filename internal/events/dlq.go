@@ -331,7 +331,7 @@ func (b *Bus) SetConsumerCursor(consumerName string, lastEventID int64) error {
 		`INSERT INTO event_consumer_cursors (consumer_name, last_event_id, updated_at)
 		 VALUES (?, ?, ?)
 		 ON CONFLICT(consumer_name) DO UPDATE SET
-		   last_event_id = excluded.last_event_id,
+		   last_event_id = MAX(event_consumer_cursors.last_event_id, excluded.last_event_id),
 		   updated_at    = excluded.updated_at`,
 		clean, lastEventID, registry.NowISO(),
 	)

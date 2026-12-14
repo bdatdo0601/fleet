@@ -311,3 +311,46 @@ func TestPluginStreamIngesterSkipsMismatchedOS(t *testing.T) {
 		t.Fatalf("expected mismatched OS stream to be skipped, got %+v", hitStreams)
 	}
 }
+
+func TestPluginStreamIngesterRecordsMalformedPayloadToDLQ(t *testing.T) {
+	f, _, _ := newTestFleet(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "id: 1\nevent: bad.event\ndata: {not-valid-json\n\n")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	manifestJSON := fmt.Sprintf(`{
+  "name": "bad-payload-plugin",
+  "version": "1.0.0",
+  "events": {
+    "emits_prefix": "bad.",
+    "stream_sources": [{"name": "main", "url": %q}]
+  }
+}`, srv.URL)
+	installTestPluginForStream(t, f.Root, "bad-payload-plugin", manifestJSON)
+
+	f.PluginStreams.Start(t.Context())
+	defer f.PluginStreams.Stop()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		dead, err := f.Events.ListDeadEvents(events.DeadEventFilter{
+			Consumer: "plugin_stream:bad-payload-plugin:main",
+			Status:   events.DeadEventStatusDead,
+		})
+		if err == nil && len(dead) == 1 {
+			if dead[0].ErrorCode != events.DeadEventErrNormalizer || dead[0].EventType != "bad.event" {
+				t.Fatalf("unexpected dead event record: %+v", dead[0])
+			}
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for malformed plugin stream payload in DLQ")
+}

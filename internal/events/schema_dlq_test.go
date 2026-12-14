@@ -133,3 +133,50 @@ func TestConsumerDLQIsolatesPoisonPillAndAdvancesCursor(t *testing.T) {
 		t.Fatalf("MarkDeadEventStatus failed: %+v err=%v", updated, err)
 	}
 }
+
+func TestNormalizeEventKindBigBoiMessagingAndListFilters(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		evType string
+		want   string
+	}{
+		{"bigboi.imessage.message", EventKindConversation},
+		{"bigboi.signal.message", EventKindConversation},
+		{"bigboi.gmessages.message", EventKindConversation},
+		{"gmessages.message", EventKindConversation},
+	} {
+		if got := NormalizeEventKind("", tc.evType, nil); got != tc.want {
+			t.Fatalf("NormalizeEventKind(%q) = %q, want %q", tc.evType, got, tc.want)
+		}
+	}
+
+	bus, err := Open(t.TempDir() + "/events.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	if _, _, err := bus.Publish(Event{
+		Type:       "bigboi.signal.message",
+		Kind:       EventKindConversation,
+		Visibility: "private",
+		Source:     "plugin:big-boi:signal",
+		Title:      "Private signal ping",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := bus.Publish(Event{
+		Type:       "bigboi.public.published",
+		Kind:       EventKindCustom,
+		Visibility: "public",
+		Source:     "plugin:big-boi",
+		Title:      "Site published",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	convPrivate, err := bus.List(Filter{Kind: EventKindConversation, Visibility: "private"})
+	if err != nil || len(convPrivate) != 1 || convPrivate[0].Type != "bigboi.signal.message" {
+		t.Fatalf("expected 1 private conversation event, got %+v err=%v", convPrivate, err)
+	}
+}

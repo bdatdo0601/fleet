@@ -131,3 +131,87 @@ func strconvItoa(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestEventsV1PublishFiltersConsumerCursorsAndSSEID(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	bus, err := events.Open(filepath.Join(dir, "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	fleet := &core.Fleet{Events: bus}
+	caller := &registry.Device{Name: "admin-cli", Kind: "mac", Grp: "admin", Profile: "personal"}
+	route := func(adminOnly bool, h func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if adminOnly && !core.IsAdmin(caller) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin required"})
+				return
+			}
+			if err := h(w, r, caller); err != nil {
+				handleError(w, r, err, true)
+			}
+		}
+	}
+	mux := http.NewServeMux()
+	registerEventRoutes(mux, fleet, nil, route)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. POST /v1/events preserves fleet.event.v1 envelope fields.
+	st, _, rawPub := doRawReq(t, srv.URL+"/v1/events", http.MethodPost, `{
+		"schema_version":"fleet.event.v1",
+		"type":"bigboi.imessage.message",
+		"kind":"conversation",
+		"visibility":"private",
+		"source":"plugin:big-boi:imessage",
+		"title":"New text",
+		"tags":["messaging","imessage"],
+		"entity":{"provider":"imessage","channel_id":"chat-1","thread_id":"t-1"}
+	}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawPub), `"kind":"conversation"`) || !strings.Contains(string(rawPub), `"visibility":"private"`) {
+		t.Fatalf("POST /v1/events v1 failed: %d %s", st, string(rawPub))
+	}
+
+	// Publish a second public event to test kind/visibility/order=asc filtering.
+	st, _, _ = doRawReq(t, srv.URL+"/v1/events", http.MethodPost, `{
+		"type":"bigboi.public.published",
+		"visibility":"public",
+		"source":"plugin:big-boi",
+		"title":"Site deployed"
+	}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("second POST /v1/events failed: %d", st)
+	}
+
+	st, _, rawFiltered := doRawReq(t, srv.URL+"/v1/events?kind=conversation&visibility=private&order=asc&limit=10", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawFiltered), "New text") || strings.Contains(string(rawFiltered), "Site deployed") {
+		t.Fatalf("GET /v1/events filtered failed: %d %s", st, string(rawFiltered))
+	}
+
+	// 2. Admin consumer cursor endpoints persist monotonically and block non-admins.
+	st, _, rawCur0 := doRawReq(t, srv.URL+"/v1/events/consumers/big-boi:signals", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawCur0), `"found":false`) {
+		t.Fatalf("initial GET consumer cursor failed: %d %s", st, string(rawCur0))
+	}
+	st, _, rawPut1 := doRawReq(t, srv.URL+"/v1/events/consumers/big-boi:signals", http.MethodPut, `{"last_event_id":5}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawPut1), `"last_event_id":5`) {
+		t.Fatalf("PUT consumer cursor 5 failed: %d %s", st, string(rawPut1))
+	}
+	st, _, rawPutRegress := doRawReq(t, srv.URL+"/v1/events/consumers/big-boi:signals", http.MethodPut, `{"last_event_id":2}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawPutRegress), `"last_event_id":5`) {
+		t.Fatalf("expected monotonic consumer cursor 5, got: %d %s", st, string(rawPutRegress))
+	}
+	st, _, rawCur1 := doRawReq(t, srv.URL+"/v1/events/consumers/big-boi:signals", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawCur1), `"found":true`) || !strings.Contains(string(rawCur1), `"last_event_id":5`) {
+		t.Fatalf("GET consumer cursor after PUT failed: %d %s", st, string(rawCur1))
+	}
+
+	// Non-admin receives 403 on consumer cursor endpoints.
+	caller = &registry.Device{Name: "phone", Kind: "ios", Grp: "managed", Profile: "personal"}
+	st, _, _ = doRawReq(t, srv.URL+"/v1/events/consumers/big-boi:signals", http.MethodGet, "", nil, "")
+	if st != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin GET consumer cursor, got %d", st)
+	}
+}

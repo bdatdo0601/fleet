@@ -303,6 +303,18 @@ func (s *PluginStreamIngester) handleStreamPayload(
 ) {
 	var ev events.Event
 	if err := json.Unmarshal([]byte(rawJSON), &ev); err != nil {
+		if s.fleet.Events != nil {
+			_, _ = s.fleet.Events.RecordDeadEvent(events.DeadEvent{
+				Stage:          events.DeadEventStageIngestion,
+				Consumer:       "plugin_stream:" + inst.Manifest.Name + ":" + src.Name,
+				Source:         "plugin:" + inst.Manifest.Name,
+				EventType:      strings.TrimSpace(frameEvent),
+				RawPayloadJSON: rawJSON,
+				ErrorCode:      events.DeadEventErrNormalizer,
+				ErrorMessage:   err.Error(),
+				Attempts:       1,
+			})
+		}
 		return
 	}
 	ev.Type = cmp.Or(strings.TrimSpace(ev.Type), strings.TrimSpace(frameEvent))
@@ -351,5 +363,16 @@ func (s *PluginStreamIngester) handleStreamPayload(
 	ev.Payload["origin_plugin"] = inst.Manifest.Name
 	ev.Payload["stream_source"] = src.Name
 
-	_, _, _ = s.fleet.Events.Publish(ev)
+	if _, _, err := s.fleet.Events.Publish(ev); err != nil {
+		_, _ = s.fleet.Events.RecordDeadEvent(events.DeadEvent{
+			Stage:          events.DeadEventStageIngestion,
+			Consumer:       "plugin_stream:" + inst.Manifest.Name + ":" + src.Name,
+			Source:         ev.Source,
+			EventType:      ev.Type,
+			RawPayloadJSON: rawJSON,
+			ErrorCode:      events.DeadEventErrSchemaInvalid,
+			ErrorMessage:   err.Error(),
+			Attempts:       1,
+		})
+	}
 }

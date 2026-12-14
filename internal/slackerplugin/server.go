@@ -290,17 +290,25 @@ func (s *PluginServer) handleFleetWebhook(w http.ResponseWriter, r *http.Request
 	}
 	switch ev.Type {
 	case "topic.binding.upserted":
-		prov := strings.ToLower(strings.TrimSpace(strArg(ev.Payload, "provider")))
+		entityProv, entityAcct, entityCh, entityThread := "", "", "", ""
+		if ev.Entity != nil {
+			entityProv = ev.Entity.Provider
+			entityAcct = ev.Entity.Account
+			entityCh = ev.Entity.ChannelID
+			entityThread = ev.Entity.ThreadID
+		}
+		prov := strings.ToLower(cmp.Or(strings.TrimSpace(strArg(ev.Payload, "provider")), strings.TrimSpace(entityProv)))
 		if prov != "" && prov != "slack" {
 			writeJSON(w, http.StatusOK, map[string]any{"ignored": true})
 			return
 		}
+		threadTS := cmp.Or(strings.TrimSpace(strArg(ev.Payload, "thread_id")), strings.TrimSpace(strArg(ev.Payload, "thread_ts")), strings.TrimSpace(entityThread))
 		tc := TrackedContext{
-			Account:     cmp.Or(strings.TrimSpace(strArg(ev.Payload, "account")), DefaultAccountID),
-			ChannelID:   strings.TrimSpace(strArg(ev.Payload, "channel_id")),
+			Account:     cmp.Or(strings.TrimSpace(strArg(ev.Payload, "account")), strings.TrimSpace(entityAcct), DefaultAccountID),
+			ChannelID:   cmp.Or(strings.TrimSpace(strArg(ev.Payload, "channel_id")), strings.TrimSpace(entityCh)),
 			ChannelType: strings.TrimSpace(strArg(ev.Payload, "channel_type")),
-			ThreadTS:    cmp.Or(strings.TrimSpace(strArg(ev.Payload, "thread_id")), strings.TrimSpace(strArg(ev.Payload, "thread_ts"))),
-			RootTS:      cmp.Or(strings.TrimSpace(strArg(ev.Payload, "root_id")), strings.TrimSpace(strArg(ev.Payload, "root_ts"))),
+			ThreadTS:    threadTS,
+			RootTS:      cmp.Or(strings.TrimSpace(strArg(ev.Payload, "root_id")), strings.TrimSpace(strArg(ev.Payload, "root_ts")), threadTS),
 			TopicID:     strings.TrimSpace(strArg(ev.Payload, "topic_id")),
 		}
 		if tc.ChannelID != "" {

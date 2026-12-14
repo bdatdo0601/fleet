@@ -780,9 +780,7 @@ func (s *Store) ListTrackedContexts() ([]TrackedContext, error) {
 
 // AppendEvent inserts an event into event_outbox, enforces ring retention, and wakes SSE subscribers.
 func (s *Store) AppendEvent(ev events.Event) (OutboxEvent, error) {
-	if ev.CreatedAt == "" {
-		ev.CreatedAt = registry.NowISO()
-	}
+	ev = normalizeSlackerEvent(ev)
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return OutboxEvent{}, err

@@ -691,3 +691,44 @@ func TestRunLifecycleCleanShutdown(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendEventNormalizesFleetEventV1AndWebhookEntityFallback(t *testing.T) {
+	t.Parallel()
+	st, err := Open(filepath.Join(t.TempDir(), "slacker.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rec, err := st.AppendEvent(events.Event{
+		Type:    "slack.message",
+		Source:  "slack:socket:work",
+		Title:   "Hello",
+		Payload: map[string]any{"account": "work", "channel_id": "C99", "thread_ts": "123.45"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Event.SchemaVersion != events.SchemaVersionV1 || rec.Event.Kind != events.EventKindConversation || rec.Event.Visibility != "private" || rec.Event.OccurredAt == "" {
+		t.Fatalf("expected normalized fleet.event.v1 fields, got %+v", rec.Event)
+	}
+	if rec.Event.Entity == nil || rec.Event.Entity.Provider != "slack" || rec.Event.Entity.ChannelID != "C99" || rec.Event.Entity.ThreadID != "123.45" {
+		t.Fatalf("expected Entity fallback from payload, got %+v", rec.Event.Entity)
+	}
+
+	ps := &PluginServer{
+		store: st,
+		hub:   NewListenerHub(st, nil, nil, nil, nil, 0),
+	}
+	body := `{"type":"topic.binding.upserted","entity":{"provider":"slack","account":"work","channel_id":"C123","thread_id":"99.1"},"payload":{"topic_id":"top-ent"}}`
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/fleet", strings.NewReader(body))
+	w := httptest.NewRecorder()
+	ps.handleFleetWebhook(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on handleFleetWebhook, got %d (%s)", w.Code, w.Body.String())
+	}
+	tcs, err := st.ListTrackedContexts()
+	if err != nil || len(tcs) != 1 || tcs[0].ChannelID != "C123" || tcs[0].ThreadTS != "99.1" || tcs[0].TopicID != "top-ent" {
+		t.Fatalf("expected tracked context populated from ev.Entity, got %+v err=%v", tcs, err)
+	}
+}

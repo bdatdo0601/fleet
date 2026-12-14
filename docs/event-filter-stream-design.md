@@ -69,8 +69,10 @@ Pending `Approval` records persist full provenance (`hitl_reason`, `hitl_rule`, 
 
 - **HTTP Endpoints**:
   - `GET /v1/events/schema`: returns `fleet.event.v1` JSON Schema.
-  - `GET /v1/events` (admin): enriches events with their latest `decision`.
-  - `GET /v1/events/dead`, `POST /v1/events/dead/{id}/replay`, `POST /v1/events/dead/{id}/discard`: DLQ operations.
+  - `GET /v1/events` (admin): enriches events with their latest `decision`; supports `?kind=`, `?visibility=`, and `?order=asc` alongside `?type=`, `?source=`, `?after_id=`, `?before_id=`, and `?limit=`.
+  - `GET /v1/events/stream`: emits `id: <event_id>\nevent: event\ndata: <fleet.event.v1>` frames for cursor-aware consumers.
+  - `GET /v1/events/consumers/{name}` and `PUT /v1/events/consumers/{name}` (admin): read or monotonically advance named plugin/subsystem consumer cursors in `event_consumers`.
+  - `GET /v1/events/dead`, `POST /v1/events/dead/{id}/replay`, `POST /v1/events/dead/{id}/discard`: DLQ operations (including malformed `plugin_stream:<plugin>:<source>` payloads quarantined during SSE ingestion).
   - `GET /v1/assistant/events/decisions`, `GET /v1/assistant/events/{id}/trace`, `GET /v1/assistant/digest/{id}/trace`, `GET /v1/assistant/approvals/{id}/trace`: full decision timeline across stages.
 - **Assistant Self-Configuration Tools**:
   - `assistant_config_alerts`, `assistant_config_get`, `fleet_events_trace`, `fleet_events_dead_list`, `fleet_events_dead_action`, `fleet_events_mute`.
