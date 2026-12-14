@@ -235,6 +235,10 @@ export function createSwHandlers(entries: readonly ManifestEntry[], origin: stri
         return;
       }
 
+      if (url.pathname.startsWith('/_fleet/')) {
+        return;
+      }
+
       if (
         url.pathname === '/v1/assistant/stream' ||
         (req.headers.get('accept') || '').includes('text/event-stream')

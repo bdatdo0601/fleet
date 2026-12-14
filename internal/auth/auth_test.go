@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -227,6 +228,35 @@ func TestOIDCDiscoveryExchangeAndIDTokenVerification(t *testing.T) {
 	}
 	if got := ValidateReturnTo("https://bigboi.fleet.example.com/posts", "fleet.example.com"); got != "https://bigboi.fleet.example.com/posts" {
 		t.Fatalf("expected subdomain return_to allowed, got %q", got)
+	}
+
+	// BuildAuthURL includes offline_access by default or when advertised, and omits when excluded.
+	defaultAuthURL, err := BuildAuthURL(doc, clientID, "https://fleet.example.com/_fleet/auth/callback", "s1", "n1", "ch1")
+	if err != nil {
+		t.Fatalf("BuildAuthURL default: %v", err)
+	}
+	if u, pErr := url.Parse(defaultAuthURL); pErr != nil || !strings.Contains(u.Query().Get("scope"), "offline_access") {
+		t.Fatalf("expected offline_access in default scope, got %q (err=%v)", defaultAuthURL, pErr)
+	}
+
+	supportedDoc := doc
+	supportedDoc.ScopesSupported = []string{"openid", "profile", "email", "groups", "offline_access"}
+	supportedAuthURL, err := BuildAuthURL(supportedDoc, clientID, "https://fleet.example.com/_fleet/auth/callback", "s1", "n1", "ch1")
+	if err != nil {
+		t.Fatalf("BuildAuthURL supported: %v", err)
+	}
+	if u, pErr := url.Parse(supportedAuthURL); pErr != nil || !strings.Contains(u.Query().Get("scope"), "offline_access") {
+		t.Fatalf("expected offline_access when advertised, got %q (err=%v)", supportedAuthURL, pErr)
+	}
+
+	noOfflineDoc := doc
+	noOfflineDoc.ScopesSupported = []string{"openid", "profile", "email", "groups"}
+	noOfflineURL, err := BuildAuthURL(noOfflineDoc, clientID, "https://fleet.example.com/_fleet/auth/callback", "s1", "n1", "ch1")
+	if err != nil {
+		t.Fatalf("BuildAuthURL no-offline: %v", err)
+	}
+	if u, pErr := url.Parse(noOfflineURL); pErr != nil || strings.Contains(u.Query().Get("scope"), "offline_access") {
+		t.Fatalf("expected offline_access omitted when unsupported, got %q (err=%v)", noOfflineURL, pErr)
 	}
 }
 

@@ -53,6 +53,12 @@
   const backgroundInert = $derived(appStore.modalOpen || appStore.drawerOpen);
   let authLoginUrl = $state("");
 
+  const authSignInHref = $derived(
+    authLoginUrl && typeof window !== "undefined" && !authLoginUrl.includes("?")
+      ? `${authLoginUrl}?return_to=${encodeURIComponent(window.location.href)}`
+      : authLoginUrl,
+  );
+
   $effect(() => {
     const inboxTab = appStore.pendingInboxTab;
 
@@ -143,7 +149,7 @@
         role="alert"
       >
         <span>Passkey authentication required to access the mesh console.</span>
-        <a class="btn btn-sm btn-primary" href={authLoginUrl}>Sign In with Passkey</a>
+        <a class="btn btn-sm btn-primary" href={authSignInHref}>Sign In with Passkey</a>
       </div>
     {/if}
 

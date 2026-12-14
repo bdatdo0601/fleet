@@ -232,4 +232,18 @@ describe('service worker cache versioning and fetch routing', () => {
     expect(apiResp?.status).toBe(503);
     expect(await apiResp?.json()).toEqual({ error: 'Offline: unable to reach fleet lighthouse' });
   });
+
+  it('bypasses /_fleet/ auth endpoints so navigation and callbacks reach the edge directly', async () => {
+    const sw = createSwHandlers(manifest, 'https://fleet.test');
+
+    for (const url of [
+      'https://fleet.test/_fleet/auth/login',
+      'https://fleet.test/_fleet/auth/callback?code=abc&state=xyz',
+      'https://fleet.test/_fleet/auth/status',
+    ]) {
+      const ev = makeFetchHarness(url);
+      sw.onFetch(ev.event);
+      expect(await ev.getResponse()).toBeNull();
+    }
+  });
 });
