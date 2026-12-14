@@ -143,6 +143,14 @@ func (f *Fleet) TriggerReleaseCheck(reason string) (triggered bool, cooldownRema
 	return true, 0, nil
 }
 
+// TriggerPluginUpdateCheck schedules an auto-update check for one plugin (or all when name is empty).
+func (f *Fleet) TriggerPluginUpdateCheck(name, reason string) (bool, time.Duration, error) {
+	if f == nil || f.OnPluginUpdateCheck == nil {
+		return false, 0, nil
+	}
+	return f.OnPluginUpdateCheck(strings.TrimSpace(name), cmp.Or(strings.TrimSpace(reason), "plugin_check"))
+}
+
 // SyncPushEvent describes a lighthouse-originated push sync notification for online nodes.
 type SyncPushEvent struct {
 	TargetDevice    string

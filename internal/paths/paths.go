@@ -52,6 +52,8 @@ const (
 	LighthouseSyncIntervalSeconds = 60
 	PeerSyncIntervalSeconds       = 900
 	FullHousekeepingInterval      = 15 * time.Minute
+	PluginSyncInterval            = 60 * time.Second
+	PluginSyncStartupDelay        = 5 * time.Second
 
 	DefaultBrowserPort       = 9222
 	DefaultPlaywrightMCPPort = 8931

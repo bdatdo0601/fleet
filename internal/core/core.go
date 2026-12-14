@@ -152,26 +152,27 @@ type ApproveOpts struct {
 
 // Fleet coordinates CA keys, the device registry, the agent session hub, shared memory, and plugins.
 type Fleet struct {
-	Root             string
-	CAKey            string
-	CACrt            string
-	AgentConfigPath  string
-	Registry         *registry.Registry
-	Agents           *agents.Hub
-	Broker           *agents.NodeBroker
-	Memory           *memory.Store
-	Curator          *memory.Curator
-	Embedder         *memory.Embedder
-	Events           *events.Bus
-	PluginWebhooks   *PluginWebhookDispatcher
-	PluginStreams    *PluginStreamIngester
-	MachineCache     *telemetry.MachineSnapshotCache
-	EdgeToken        string
-	AdminToken       string
-	OnAgentProgress  func(agents.Session)
-	OnAgentAttention func(source, id, state string)
-	OnDeviceRevoked  func(name string, epoch uint64)
-	OnSyncNeeded     func(SyncPushEvent)
+	Root                string
+	CAKey               string
+	CACrt               string
+	AgentConfigPath     string
+	Registry            *registry.Registry
+	Agents              *agents.Hub
+	Broker              *agents.NodeBroker
+	Memory              *memory.Store
+	Curator             *memory.Curator
+	Embedder            *memory.Embedder
+	Events              *events.Bus
+	PluginWebhooks      *PluginWebhookDispatcher
+	PluginStreams       *PluginStreamIngester
+	MachineCache        *telemetry.MachineSnapshotCache
+	EdgeToken           string
+	AdminToken          string
+	OnAgentProgress     func(agents.Session)
+	OnAgentAttention    func(source, id, state string)
+	OnDeviceRevoked     func(name string, epoch uint64)
+	OnSyncNeeded        func(SyncPushEvent)
+	OnPluginUpdateCheck func(name, reason string) (triggered bool, cooldownRemaining time.Duration, err error)
 	// ReleaseAnchor overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedAnchor().
 	ReleaseAnchor *release.TrustAnchor
 	// ReleaseDir overrides paths.ReleaseDir() (tests only); empty uses paths.ReleaseDir().

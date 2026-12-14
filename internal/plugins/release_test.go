@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -339,5 +340,74 @@ func TestPickReleaseAssetsForTarget(t *testing.T) {
 	tarAsset, _, err = pickReleaseAssetsForTarget(legacy, "linux", "arm64")
 	if err != nil || tarAsset.Name != "big-boi-plugin.tar.gz" {
 		t.Fatalf("legacy fallback pick = (%+v, %v)", tarAsset, err)
+	}
+}
+
+func TestAutoUpdateGitHubReposAndMatching(t *testing.T) {
+	t.Parallel()
+	disabled := false
+
+	cases := []struct {
+		name      string
+		manifest  Manifest
+		wantRepos []string
+		matchRepo string
+		wantMatch bool
+	}{
+		{
+			name:      "github unpinned",
+			manifest:  Manifest{Name: "big-boi", Source: "github:bdatdo0601/big-boi"},
+			wantRepos: []string{"bdatdo0601/big-boi"},
+			matchRepo: "BDATDO0601/big-boi",
+			wantMatch: true,
+		},
+		{
+			name:      "github pinned tag",
+			manifest:  Manifest{Name: "big-boi", Source: "github:bdatdo0601/big-boi@v2.0.0"},
+			wantRepos: nil,
+			matchRepo: "bdatdo0601/big-boi",
+			wantMatch: false,
+		},
+		{
+			name:      "auto_update disabled",
+			manifest:  Manifest{Name: "big-boi", Source: "github:bdatdo0601/big-boi", AutoUpdate: &disabled},
+			wantRepos: nil,
+			matchRepo: "bdatdo0601/big-boi",
+			wantMatch: false,
+		},
+		{
+			name:      "builtin pocket-id",
+			manifest:  Manifest{Name: "pocket-id", Source: "builtin:pocket-id"},
+			wantRepos: []string{PocketIDGitHubRepo},
+			matchRepo: PocketIDGitHubRepo,
+			wantMatch: true,
+		},
+		{
+			name:      "builtin observability",
+			manifest:  Manifest{Name: "observability", Source: "builtin:observability"},
+			wantRepos: []string{VictoriaMetricsGitHubRepo},
+			matchRepo: VictoriaMetricsGitHubRepo,
+			wantMatch: true,
+		},
+		{
+			name:      "builtin slacker",
+			manifest:  Manifest{Name: "slacker", Source: "builtin:slacker"},
+			wantRepos: nil,
+			matchRepo: "bdatdo0601/fleet",
+			wantMatch: false,
+		},
+	}
+
+	for _, tc := range cases {
+		got := AutoUpdateGitHubRepos(tc.manifest)
+		if !slices.Equal(got, tc.wantRepos) {
+			t.Fatalf("%s: AutoUpdateGitHubRepos = %v, want %v", tc.name, got, tc.wantRepos)
+		}
+		if m := MatchesAutoUpdateRepo(tc.manifest, tc.matchRepo); m != tc.wantMatch {
+			t.Fatalf("%s: MatchesAutoUpdateRepo(%q) = %v, want %v", tc.name, tc.matchRepo, m, tc.wantMatch)
+		}
+	}
+	if MatchesAutoUpdateRepo(Manifest{Name: "big-boi", Source: "github:bdatdo0601/big-boi"}, " ") {
+		t.Fatal("expected empty repo not to match")
 	}
 }
