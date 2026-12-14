@@ -4416,8 +4416,21 @@ func buildMaxToolRoundsChoiceWidget() WidgetPayload {
 }
 
 func buildMaxToolRoundsStopContent(limit int, steps []ToolStep, notes []string) string {
+	topSteps := make([]ToolStep, 0, len(steps))
+	innerCount := 0
+	for _, s := range steps {
+		if s.Inner {
+			innerCount++
+			continue
+		}
+		topSteps = append(topSteps, s)
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Stopped after reaching max tool rounds (%d; %d tool call(s) executed).", limit, len(steps))
+	if innerCount > 0 {
+		fmt.Fprintf(&b, "Stopped after reaching max tool rounds (%d; %d tool call(s) executed; %d inner code call(s)).", limit, len(topSteps), innerCount)
+	} else {
+		fmt.Fprintf(&b, "Stopped after reaching max tool rounds (%d; %d tool call(s) executed).", limit, len(topSteps))
+	}
 	if len(notes) > 0 {
 		b.WriteString("\n\nRecent progress notes:")
 		start := max(0, len(notes)-3)
@@ -4425,10 +4438,14 @@ func buildMaxToolRoundsStopContent(limit int, steps []ToolStep, notes []string) 
 			fmt.Fprintf(&b, "\n- %s", truncateText(strings.TrimSpace(n), 200))
 		}
 	}
-	if len(steps) > 0 {
+	lastSteps := topSteps
+	if len(lastSteps) == 0 {
+		lastSteps = steps
+	}
+	if len(lastSteps) > 0 {
 		b.WriteString("\n\nLast tool calls:")
-		start := max(0, len(steps)-5)
-		for _, s := range steps[start:] {
+		start := max(0, len(lastSteps)-5)
+		for _, s := range lastSteps[start:] {
 			detail := cmp.Or(s.Error, s.Summary)
 			if detail != "" {
 				fmt.Fprintf(&b, "\n- round %d `%s` (%s): %s", s.Round, s.Name, s.Status, truncateText(detail, 160))
