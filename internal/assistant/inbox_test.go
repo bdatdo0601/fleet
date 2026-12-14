@@ -232,6 +232,70 @@ func TestSQSPollSigV4AndDelete(t *testing.T) {
 	}
 }
 
+func TestForwardOnlyDelegatesVerificationWhenSecretOmitted(t *testing.T) {
+	t.Parallel()
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+
+	ghBody := `{"action":"closed","pull_request":{"number":99,"merged":true,"title":"Delegate sig"},"repository":{"full_name":"a/b"}}`
+	ghSig := "sha256=" + hmacSHA256Hex("plugin-only-secret", []byte(ghBody))
+
+	var mu sync.Mutex
+	var bodies []string
+	var eventHdr, deliveryHdr, sigHdr string
+	pluginSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		eventHdr = r.Header.Get("X-GitHub-Event")
+		deliveryHdr = r.Header.Get("X-GitHub-Delivery")
+		sigHdr = r.Header.Get("X-Hub-Signature-256")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer pluginSrv.Close()
+
+	cfg := EventInboxConfig{
+		Sources: map[string]InboxSourceConfig{
+			"github": {
+				Kind:        "plugin_webhook",
+				PluginName:  "big-boi",
+				ForwardURL:  pluginSrv.URL + "/internal/webhooks/github",
+				ForwardOnly: true,
+			},
+		},
+	}
+
+	ok := eng.processInboxSQSMessage(t.Context(), cfg, sqsMessage{
+		MessageID: "msg-fwd",
+		Body:      ghBody,
+		MessageAttributes: map[string]sqsMessageAttr{
+			"source":              {DataType: "String", StringValue: "github"},
+			"x-github-event":      {DataType: "String", StringValue: "v:pull_request"},
+			"x-github-delivery":   {DataType: "String", StringValue: "v:d-999"},
+			"x-hub-signature-256": {DataType: "String", StringValue: "v:" + ghSig},
+		},
+	})
+	if !ok {
+		t.Fatal("expected forward_only message without WebhookSecretOPRef to forward instead of dropping")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 1 || bodies[0] != ghBody {
+		t.Fatalf("expected 1 forwarded body, got %v", bodies)
+	}
+	if eventHdr != "pull_request" || deliveryHdr != "d-999" || sigHdr != ghSig {
+		t.Fatalf("expected GitHub headers forwarded, got event=%q delivery=%q sig=%q", eventHdr, deliveryHdr, sigHdr)
+	}
+	if len(deps.events) != 0 {
+		t.Fatalf("expected 0 duplicate Fleet events published, got %+v", deps.events)
+	}
+	st := eng.InboxStatus()
+	if st.ReceivedCount != 1 || st.DroppedCount != 0 {
+		t.Fatalf("expected received=1 dropped=0, got %+v", st)
+	}
+}
+
 func TestLegacyGitHubInboxConfigStrippedOnNormalize(t *testing.T) {
 	t.Parallel()
 	norm := normalizeEventInboxConfig(EventInboxConfig{

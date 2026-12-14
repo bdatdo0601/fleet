@@ -21,7 +21,7 @@ export const EVENT_SEVERITY_CHIPS: { id: EventSeverityFilter; label: string }[] 
 export const EVENT_TYPE_PREFIX_OPTIONS = [
   { value: '', label: 'All domains' },
   { value: 'agent.', label: 'Agent (agent.*)' },
-  { value: 'github.', label: 'GitHub (github.*)' },
+  { value: 'github.', label: 'GitHub (bigboi.github.*)' },
   { value: 'slack.', label: 'Slack (slack.*)' },
   { value: 'infra.', label: 'Infra (infra.*)' },
   { value: 'memory.', label: 'Memory (memory.*)' },
@@ -228,6 +228,20 @@ export function mergeLiveEvents(
   return [...byId.values()].sort((a, b) => b.id - a.id).slice(0, limit);
 }
 
+function matchesEventTypePrefix(rawType: string, prefix: string) {
+  if (!prefix) {
+    return true;
+  }
+
+  const evType = rawType.toLowerCase();
+
+  if (prefix === 'github.') {
+    return evType.startsWith('github.') || evType.startsWith('bigboi.github.');
+  }
+
+  return evType.startsWith(prefix);
+}
+
 export function filterEvents(
   events: readonly FleetEvent[],
   opts: {
@@ -245,7 +259,7 @@ export function filterEvents(
       return false;
     }
 
-    if (prefix && !ev.type.toLowerCase().startsWith(prefix)) {
+    if (!matchesEventTypePrefix(ev.type, prefix)) {
       return false;
     }
 

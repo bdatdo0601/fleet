@@ -697,7 +697,7 @@ func notifyJobMatchesSourceToken(token, evType, evSource string) bool {
 	case "", "*", "all":
 		return true
 	case "github":
-		return strings.HasPrefix(evType, "github.") || strings.HasPrefix(evSource, "github")
+		return strings.HasPrefix(normalizeGitHubEventType(evType), "github.") || strings.HasPrefix(evSource, "github")
 	case "agent", "agents":
 		return strings.HasPrefix(evType, "agent.") || strings.HasPrefix(evSource, "agent")
 	case "infra":

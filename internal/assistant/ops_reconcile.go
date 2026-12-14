@@ -27,7 +27,7 @@ type opsAgentSnapshot struct {
 }
 
 func extractOpsBindingFromEvent(ev events.Event) (TopicBinding, bool) {
-	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	evType := normalizeGitHubEventType(ev.Type)
 	subj := strings.TrimSpace(ev.Subject)
 	switch {
 	case evType == "agent.transition" || evType == "agent.watch" || evType == "agent.handoff":
@@ -352,7 +352,7 @@ func (e *Engine) handleIncomingOpsResolutionEvent(ctx context.Context, ev events
 		return false
 	}
 	_ = now
-	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	evType := normalizeGitHubEventType(ev.Type)
 	subj := strings.TrimSpace(ev.Subject)
 	switch evType {
 	case "agent.transition":
@@ -516,7 +516,7 @@ func (e *Engine) findOngoingTopicByOpsSubject(ch Channel, ev events.Event) strin
 		return ""
 	}
 	var provider string
-	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	evType := normalizeGitHubEventType(ev.Type)
 	switch {
 	case strings.HasPrefix(evType, "github."):
 		provider = "github"
@@ -547,5 +547,5 @@ func (e *Engine) findOngoingTopicByOpsSubject(ch Channel, ev events.Event) strin
 }
 
 func shouldReuseOpsTopic(ev events.Event) bool {
-	return !slices.Contains([]string{"github.push", "github.ping"}, strings.ToLower(strings.TrimSpace(ev.Type)))
+	return !slices.Contains([]string{"github.push", "github.ping"}, normalizeGitHubEventType(ev.Type))
 }

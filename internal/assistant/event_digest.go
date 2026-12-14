@@ -688,7 +688,7 @@ func inferDigestCategoryAndMeta(evs []events.Event) (category, repo, sessionID, 
 		switch {
 		case strings.HasPrefix(evType, "agent."):
 			category = "agent"
-		case strings.HasPrefix(evType, "github.") && category == "other":
+		case strings.HasPrefix(normalizeGitHubEventType(evType), "github.") && category == "other":
 			category = "github"
 		case strings.HasPrefix(evType, "infra.") && category == "other":
 			category = "infra"
@@ -734,7 +734,7 @@ func buildDeterministicDigestSummary(evs []events.Event, fallbackTitle, fallback
 }
 
 func noiseBucketEventType(evType string) string {
-	clean := strings.ToLower(strings.TrimSpace(evType))
+	clean := normalizeGitHubEventType(evType)
 	switch {
 	case clean == "github.workflow_job",
 		strings.HasPrefix(clean, "github.workflow_job."),
@@ -1149,7 +1149,7 @@ func shouldIncludeInScheduledDigest(ev events.Event, handled map[int64]bool, mut
 	if strings.HasPrefix(evType, "schedule.") || strings.HasPrefix(evType, "topic.binding.") {
 		return false
 	}
-	if ev.Severity == "info" && !strings.HasPrefix(evType, "github.") && !strings.HasPrefix(evType, "agent.") {
+	if ev.Severity == "info" && !strings.HasPrefix(normalizeGitHubEventType(evType), "github.") && !strings.HasPrefix(evType, "agent.") {
 		return false
 	}
 	return true

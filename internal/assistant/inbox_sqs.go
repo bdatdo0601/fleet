@@ -341,11 +341,7 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 	}
 
 	rawBody := []byte(msg.Body)
-	sigSource := source
-	if srcCfg.Kind == "plugin_webhook" {
-		sigSource = "plugin_webhook"
-	}
-	if err := verifyWebhookSignature(sigSource, rawBody, headers, srcCfg, secret, time.Now()); err != nil {
+	if err := verifyInboxSQSSignature(source, srcCfg, rawBody, headers, secret, time.Now()); err != nil {
 		e.setInboxState(func(st *InboxStatus) {
 			st.DroppedCount++
 			st.LastError = truncateText(fmt.Sprintf("%s webhook rejected: %v", source, err), 240)
@@ -469,6 +465,27 @@ func (e *Engine) maybeTriggerReleaseCheckFromWebhook(rawBody []byte, headers map
 	}
 }
 
+func verifyInboxSQSSignature(
+	source string,
+	srcCfg InboxSourceConfig,
+	rawBody []byte,
+	headers map[string]string,
+	secret string,
+	now time.Time,
+) error {
+	if srcCfg.Kind == "plugin_webhook" &&
+		srcCfg.ForwardOnly &&
+		strings.TrimSpace(srcCfg.ForwardURL) != "" &&
+		strings.TrimSpace(srcCfg.WebhookSecretOPRef) == "" {
+		return nil
+	}
+	sigSource := source
+	if srcCfg.Kind == "plugin_webhook" {
+		sigSource = "plugin_webhook"
+	}
+	return verifyWebhookSignature(sigSource, rawBody, headers, srcCfg, secret, now)
+}
+
 func (e *Engine) forwardPluginWebhook(ctx context.Context, forwardURL string, rawBody []byte, headers map[string]string) error {
 	if !isLoopbackURL(forwardURL) {
 		return fmt.Errorf("forward_url %q must target loopback", forwardURL)
@@ -484,6 +501,7 @@ func (e *Engine) forwardPluginWebhook(ctx context.Context, forwardURL string, ra
 		"x-fleet-source",
 		"x-fleet-event",
 		"x-fleet-delivery",
+		"x-fleet-signature",
 		"x-github-event",
 		"x-github-delivery",
 		"x-hub-signature-256",

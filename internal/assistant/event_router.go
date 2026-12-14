@@ -479,7 +479,7 @@ func isProactiveBatchCandidate(ev events.Event) bool {
 	if _, ok := extractConversationPayload(ev); ok {
 		return true
 	}
-	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	evType := normalizeGitHubEventType(ev.Type)
 	if strings.HasPrefix(evType, "github.") || strings.HasPrefix(evType, "external.") {
 		return true
 	}
