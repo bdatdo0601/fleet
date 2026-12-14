@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -263,4 +264,36 @@ func TestUpdateTimerValidationAndSSE(t *testing.T) {
 		t.Fatal(err)
 	}
 	drainTimerEvent("deleted")
+}
+
+func TestPullSourceScheduleFallbackOmitsGitHubAPI(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := eng.Config()
+	cfg.Events.Enabled = new(true)
+	cfg.Events.Inbox.PullSources = []PullSourceConfig{
+		{Name: "custom-pull", Kind: "plugin_pull", IntervalMinutes: 5, DefaultChannel: "general"},
+	}
+	eng.cfgMu.Lock()
+	eng.cfg = cfg
+	eng.cfgMu.Unlock()
+	built := eng.buildBuiltinSchedules(cfg, time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC))
+	var found bool
+	for _, b := range built {
+		if b.ID == "builtin:pull:custom-pull" {
+			found = true
+			if strings.Contains(b.Description, "GitHub API") || !strings.Contains(b.Description, "custom-pull") {
+				t.Fatalf("unexpected pull source schedule description: %q", b.Description)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected builtin:pull:custom-pull in %+v", built)
+	}
 }
