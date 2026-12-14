@@ -143,6 +143,13 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_approvals", "domain", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_approvals", "untrusted_turn", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_approvals", "untrusted_events_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_approvals", "hitl_reason", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "hitl_rule", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "hitl_effect_class", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "trigger_source", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "trigger_actor", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "trigger_digest_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "trigger_event_ids_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"assistant_topics", "title_msg_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "title_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "needs_user", "INTEGER NOT NULL DEFAULT 0"},
@@ -153,11 +160,6 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_timers", "max_runs", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_timers", "run_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_timers", "expires_at", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_notify_jobs", "routing_action", "TEXT NOT NULL DEFAULT 'notify'"},
-		{"assistant_notify_jobs", "match_query", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_notify_jobs", "evaluator", "TEXT NOT NULL DEFAULT 'jev'"},
-		{"assistant_notify_jobs", "debounce_seconds", "INTEGER NOT NULL DEFAULT 0"},
-		{"assistant_notify_jobs", "auto_complete", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_digest_items", "read_at", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_digest_items", "read_source", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_digest_items", "escalated_inbox_id", "INTEGER NOT NULL DEFAULT 0"},
@@ -1904,7 +1906,7 @@ func migrateTopicAliasesOnMergeTx(tx *sql.Tx, src, dst Topic, now string) error 
 	return rewriteTopicAliasesTx(tx, oldAliases, dst, src.Slug, now)
 }
 
-// MergeTopics atomically merges sourceID into targetID (same or cross-channel), moving messages/runs/inbox/approvals/timers/notify_jobs/grants, recording slug aliases, and deleting sourceID.
+// MergeTopics atomically merges sourceID into targetID (same or cross-channel), moving messages/runs/inbox/approvals/timers/grants, recording slug aliases, and deleting sourceID.
 func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	srcID := strings.TrimSpace(sourceID)
 	dstID := strings.TrimSpace(targetID)
@@ -1945,7 +1947,6 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 		`UPDATE assistant_external_message_refs SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_widget_actions SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_timers SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
-		`UPDATE assistant_notify_jobs SET topic_id = ?, channel_id = ? WHERE topic_id = ?`,
 	} {
 		if _, err := tx.Exec(q, dst.ID, dst.ChannelID, src.ID); err != nil {
 			return Topic{}, err
@@ -2562,7 +2563,7 @@ func deduplicateTopicSlugForChannelTx(tx *sql.Tx, channelID string, epoch int, b
 	return cand, nil
 }
 
-// MoveTopicChannel atomically moves a topic (and all linked messages/runs/inbox/approvals/timers/notify_jobs/grants)
+// MoveTopicChannel atomically moves a topic (and all linked messages/runs/inbox/approvals/timers/grants)
 // to targetChannelID's active context epoch, clearing any topic auth grants.
 func (s *Store) MoveTopicChannel(topicID, targetChannelID string) (Topic, error) {
 	cleanID := strings.TrimSpace(topicID)
@@ -2634,7 +2635,6 @@ func (s *Store) MoveTopicChannel(topicID, targetChannelID string) (Topic, error)
 		`UPDATE assistant_external_message_refs SET channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_widget_actions SET channel_id = ? WHERE topic_id = ?`,
 		`UPDATE assistant_timers SET channel_id = ? WHERE topic_id = ?`,
-		`UPDATE assistant_notify_jobs SET channel_id = ? WHERE topic_id = ?`,
 	} {
 		if _, err := tx.Exec(q, cur.ChannelID, cur.ID); err != nil {
 			return Topic{}, err
@@ -2729,26 +2729,6 @@ func (s *Store) DeleteEmptyTopic(topicID string) (bool, error) {
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
-}
-
-// RetireTopicNotifyJobs marks active non-indefinite notify jobs bound to topicID as completed.
-func (s *Store) RetireTopicNotifyJobs(topicID, reason string) (int, error) {
-	cleanID := strings.TrimSpace(topicID)
-	if cleanID == "" || s == nil || s.db == nil {
-		return 0, nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	res, err := s.db.Exec(
-		`UPDATE assistant_notify_jobs SET status = 'completed', status_reason = ?, updated_at = ?
-		 WHERE topic_id = ? AND status = 'active' AND indefinite = 0`,
-		strings.TrimSpace(reason), registry.NowISO(), cleanID,
-	)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return int(n), nil
 }
 
 // FindTopicByRefAnyChannel resolves a topic by exact ID, slug, alias, or unambiguous slug prefix across all writable channels.

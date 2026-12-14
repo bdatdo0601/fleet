@@ -8,12 +8,11 @@ import type {
   ChatTopic,
   DigestItem,
   MuteRule,
-  NotifyJob,
 } from './types';
 
 export type InboxViewMode = 'stream' | 'queue';
 
-export type InboxTriageSectionId = 'cadence' | 'notify' | 'prefs';
+export type InboxTriageSectionId = 'cadence' | 'prefs';
 
 export type InboxTypeFilter = 'all' | 'approval' | 'session' | 'topic' | 'digest';
 
@@ -49,13 +48,6 @@ export function parseInboxRouteTarget(rawTab = '') {
         typeFilter: 'all',
         triageOpen: true,
         triageSection: 'cadence',
-      } satisfies InboxRouteTarget;
-    case 'notify':
-      return {
-        view: 'stream',
-        typeFilter: 'all',
-        triageOpen: true,
-        triageSection: 'notify',
       } satisfies InboxRouteTarget;
     case 'mutes':
       return {
@@ -164,17 +156,15 @@ export interface GroupedAttentionItems {
   topics: ChatTopic[];
   digest: DigestItem[];
   mutes: MuteRule[];
-  notifyJobs: NotifyJob[];
-  retiredNotifyJobs: NotifyJob[];
   counts: {
     total: number;
     waiting_agents: number;
     idle_agents: number;
     topics: number;
     approvals: number;
-    unread_digest: number;
-    read_digest: number;
-    escalated_digest: number;
+    open_digest: number;
+    notified_digest: number;
+    investigating_digest: number;
     handled_digest: number;
     noise_digest: number;
     queued_inbox: number;
@@ -205,23 +195,27 @@ function buildAttentionCounts(
   approvalsLen: number,
   digestLen: number
 ) {
-  const unreadDigest = isNumber(rawCounts?.unread_digest) ? rawCounts.unread_digest : digestLen;
-  const readDigest = isNumber(rawCounts?.read_digest) ? rawCounts.read_digest : 0;
-  const escalatedDigest = isNumber(rawCounts?.escalated_digest) ? rawCounts.escalated_digest : 0;
+  const openDigest = isNumber(rawCounts?.open_digest) ? rawCounts.open_digest : digestLen;
+  const notifiedDigest = isNumber(rawCounts?.notified_digest) ? rawCounts.notified_digest : 0;
+
+  const investigatingDigest = isNumber(rawCounts?.investigating_digest)
+    ? rawCounts.investigating_digest
+    : 0;
+
   const handledDigest = isNumber(rawCounts?.handled_digest) ? rawCounts.handled_digest : 0;
   const noiseDigest = isNumber(rawCounts?.noise_digest) ? rawCounts.noise_digest : 0;
   const queuedInbox = isNumber(rawCounts?.queued_inbox) ? rawCounts.queued_inbox : 0;
   const runningInbox = isNumber(rawCounts?.running_inbox) ? rawCounts.running_inbox : 0;
 
   return {
-    total: rawCounts?.total ?? waitingLen + idleLen + topicsLen + approvalsLen + unreadDigest,
+    total: rawCounts?.total ?? waitingLen + idleLen + topicsLen + approvalsLen + openDigest,
     waiting_agents: rawCounts?.waiting_agents ?? waitingLen,
     idle_agents: rawCounts?.idle_agents ?? idleLen,
     topics: rawCounts?.topics ?? topicsLen,
     approvals: rawCounts?.approvals ?? approvalsLen,
-    unread_digest: unreadDigest,
-    read_digest: readDigest,
-    escalated_digest: escalatedDigest,
+    open_digest: openDigest,
+    notified_digest: notifiedDigest,
+    investigating_digest: investigatingDigest,
     handled_digest: handledDigest,
     noise_digest: noiseDigest,
     queued_inbox: queuedInbox,
@@ -236,8 +230,6 @@ export function groupAttentionItems(feed?: AttentionFeed | null) {
   const approvals = Array.isArray(src.approvals) ? src.approvals : [];
   const digest = Array.isArray(src.digest) ? src.digest : [];
   const mutes = Array.isArray(src.mutes) ? src.mutes : [];
-  const notifyJobs = Array.isArray(src.notify_jobs) ? src.notify_jobs : [];
-  const retiredNotifyJobs = Array.isArray(src.retired_notify_jobs) ? src.retired_notify_jobs : [];
   const { waitingAgents, idleAgents } = partitionAttentionAgents(agents);
 
   const counts = buildAttentionCounts(
@@ -256,8 +248,6 @@ export function groupAttentionItems(feed?: AttentionFeed | null) {
     topics,
     digest,
     mutes,
-    notifyJobs,
-    retiredNotifyJobs,
     counts,
   } satisfies GroupedAttentionItems;
 }
@@ -269,8 +259,6 @@ export interface FilteredAttentionFeed {
   topics: ChatTopic[];
   digest: DigestItem[];
   mutes: MuteRule[];
-  notifyJobs: NotifyJob[];
-  retiredNotifyJobs: NotifyJob[];
 }
 
 export function filterAttentionFeed(feed: AttentionFeed | null | undefined, tab = 'all') {
@@ -286,8 +274,6 @@ export function filterAttentionFeed(feed: AttentionFeed | null | undefined, tab 
         topics: [],
         digest: grouped.digest,
         mutes: [],
-        notifyJobs: [],
-        retiredNotifyJobs: [],
       } satisfies FilteredAttentionFeed;
     case 'sessions':
       return {
@@ -297,8 +283,6 @@ export function filterAttentionFeed(feed: AttentionFeed | null | undefined, tab 
         topics: [],
         digest: [],
         mutes: [],
-        notifyJobs: [],
-        retiredNotifyJobs: [],
       } satisfies FilteredAttentionFeed;
     case 'topics':
       return {
@@ -308,8 +292,6 @@ export function filterAttentionFeed(feed: AttentionFeed | null | undefined, tab 
         topics: grouped.topics,
         digest: [],
         mutes: [],
-        notifyJobs: [],
-        retiredNotifyJobs: [],
       } satisfies FilteredAttentionFeed;
     case 'approvals':
       return {
@@ -319,19 +301,6 @@ export function filterAttentionFeed(feed: AttentionFeed | null | undefined, tab 
         topics: [],
         digest: [],
         mutes: [],
-        notifyJobs: [],
-        retiredNotifyJobs: [],
-      } satisfies FilteredAttentionFeed;
-    case 'notify':
-      return {
-        approvals: [],
-        waitingAgents: [],
-        idleAgents: [],
-        topics: [],
-        digest: [],
-        mutes: [],
-        notifyJobs: grouped.notifyJobs,
-        retiredNotifyJobs: grouped.retiredNotifyJobs,
       } satisfies FilteredAttentionFeed;
     case 'mutes':
       return {
@@ -341,8 +310,6 @@ export function filterAttentionFeed(feed: AttentionFeed | null | undefined, tab 
         topics: [],
         digest: [],
         mutes: grouped.mutes,
-        notifyJobs: [],
-        retiredNotifyJobs: [],
       } satisfies FilteredAttentionFeed;
     default:
       return {
@@ -352,27 +319,12 @@ export function filterAttentionFeed(feed: AttentionFeed | null | undefined, tab 
         topics: grouped.topics,
         digest: grouped.digest,
         mutes: grouped.mutes,
-        notifyJobs: grouped.notifyJobs,
-        retiredNotifyJobs: grouped.retiredNotifyJobs,
       } satisfies FilteredAttentionFeed;
   }
 }
 
 function attentionTopicKey(t: ChatTopic) {
   return t.topic_id || t.id || t.slug || t.title || '';
-}
-
-function reconcileFeedJobs(current: AttentionFeed, next: AttentionFeed) {
-  current.notify_jobs = reconcileKeyedArray(
-    current.notify_jobs || [],
-    next.notify_jobs || [],
-    (j) => j.id
-  );
-  current.retired_notify_jobs = reconcileKeyedArray(
-    current.retired_notify_jobs || [],
-    next.retired_notify_jobs || [],
-    (j) => j.id
-  );
 }
 
 export function reconcileAttentionFeed(current: AttentionFeed | null, next: AttentionFeed | null) {
@@ -393,7 +345,6 @@ export function reconcileAttentionFeed(current: AttentionFeed | null, next: Atte
   );
   current.digest = reconcileKeyedArray(current.digest || [], next.digest || [], (d) => d.id);
   current.mutes = reconcileKeyedArray(current.mutes || [], next.mutes || [], (m) => m.id);
-  reconcileFeedJobs(current, next);
   current.counts = reconcileValue(current.counts, next.counts);
 
   return current;

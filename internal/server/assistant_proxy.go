@@ -546,6 +546,31 @@ func (b *AssistantBridge) ReloadPlugins(ctx context.Context) error {
 	return b.doJSON(ctx, http.MethodPost, "/internal/v1/plugins/reload", struct{}{}, nil)
 }
 
+// LatestEventDecisions fetches best-effort latest decision provenance for rawEventIDs (returning nil if unavailable).
+func (b *AssistantBridge) LatestEventDecisions(ctx context.Context, ids []int64) map[int64]assistant.EventDecision {
+	if b == nil || len(ids) == 0 {
+		return nil
+	}
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			parts = append(parts, fmt.Sprint(id))
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	var out struct {
+		Decisions map[int64]assistant.EventDecision `json:"decisions"`
+	}
+	if err := b.doJSON(callCtx, http.MethodGet, "/v1/assistant/events/decisions?raw_event_ids="+url.QueryEscape(strings.Join(parts, ",")), nil, &out); err != nil {
+		return nil
+	}
+	return out.Decisions
+}
+
 func registerAssistantProxyRoutes(
 	mux *http.ServeMux,
 	bridge *AssistantBridge,

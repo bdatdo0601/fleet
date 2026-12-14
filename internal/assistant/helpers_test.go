@@ -63,7 +63,7 @@ func (e *Engine) buildBriefingDigestPromptWithTrust(ctx context.Context, cfg Con
 	}
 	var sinceID int64
 	if e.store != nil {
-		if raw, ok, _ := e.store.GetMeta(metaKeyDigestCursor); ok {
+		if raw, ok, _ := e.store.GetMeta("test_digest_cursor"); ok {
 			_, _ = fmt.Sscan(raw, &sinceID)
 		}
 	}
@@ -71,13 +71,22 @@ func (e *Engine) buildBriefingDigestPromptWithTrust(ctx context.Context, cfg Con
 	if err != nil {
 		evList = nil
 	}
-	maxDigestID := maxEventID(evList)
-	handled := e.loadHandledEventIDs()
+	var maxDigestID int64
+	for _, ev := range evList {
+		if ev.ID > maxDigestID {
+			maxDigestID = ev.ID
+		}
+	}
 	mutes := e.loadEventMutes(now)
 	filtered := make([]events.Event, 0, len(evList))
 	for _, ev := range evList {
-		if handled[ev.ID] || eventMatchesMutes(ev, mutes) || isNoisyGitHubEvent(ev) {
+		if eventMatchesMutes(ev, mutes) || isNoisyGitHubEvent(ev) {
 			continue
+		}
+		if e.store != nil && ev.ID > 0 {
+			if decs, _ := e.store.ListEventDecisionsByRawEvent(ev.ID); len(decs) > 0 {
+				continue
+			}
 		}
 		if conv, ok := extractConversationPayload(ev); ok && isConversationFollowUpSignal(conv.Signal) {
 			continue

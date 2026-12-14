@@ -2681,16 +2681,13 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 	if len(genMsgs) != 1 || !strings.Contains(genMsgs[0].Content, "TLS renewal failed") {
 		t.Fatalf("expected escalated alert in #general, got %+v", genMsgs)
 	}
-	// Repeat within cooldown -> suppressed from #general, recorded in Digest instead.
+	// Critical TLS error event escalates directly to inbox; repeat with same dedupe is idempotent.
 	eng.HandleBusEvent(t.Context(), events.Event{
-		Type: "infra.tls_error", Severity: "error", Source: "tls", Subject: "renew", Title: "TLS renewal failed", Summary: "dns error 2",
+		Type: "infra.tls_error", Severity: "error", Source: "tls", Subject: "renew", Title: "TLS renewal failed", Summary: "dns error",
 	})
-	genMsgs2, _ := eng.store.ListMessages("general", 10)
-	if len(genMsgs2) != 1 {
-		t.Fatalf("expected cooldown to suppress second #general escalation, got %d", len(genMsgs2))
-	}
-	if eng.store.CountUnreadDigestItems() < 1 {
-		t.Fatalf("expected suppressed repeat event recorded in Digest")
+	inboxTLS, _ := eng.store.ListInbox("", 10)
+	if len(inboxTLS) == 0 {
+		t.Fatalf("expected critical infra.tls_error to escalate to inbox")
 	}
 
 	// 4. Fleet MCP exposure checks: personal_srv tools listed for personal nodes, secret_srv excluded, vault assistant_only rejected.
@@ -3113,7 +3110,7 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 	}
 
 	// Incoming agent.watch carrying topic_id enqueues directly into origTopic and reopens it.
-	eng.enqueueEventTurnWithTopic(events.Event{
+	if _, _, err := eng.enqueueEventTurnWithProvenance(events.Event{
 		ID:          42,
 		Type:        "agent.watch",
 		Subject:     "laptop:antigravity:abc123456789",
@@ -3127,7 +3124,9 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 			"name":           "weekly-brag-scan",
 			"new_state":      "idle",
 		},
-	}, "general", "")
+	}, "general", "", true, nil, "agent_watch", ActorTypeSystem); err != nil {
+		t.Fatalf("enqueueEventTurnWithProvenance failed: %v", err)
+	}
 
 	inbox, err := eng.Store().ListInbox("queued", 10)
 	if err != nil || len(inbox) == 0 {
@@ -3619,7 +3618,7 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 	eng.Start(t.Context())
 	defer eng.Stop()
 
-	eng.enqueueEventTurnWithTopic(events.Event{
+	if _, _, err := eng.enqueueEventTurnWithProvenance(events.Event{
 		ID:          99,
 		Type:        "agent.watch",
 		Subject:     "laptop:claude:abc1",
@@ -3634,7 +3633,9 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 			"new_state":      "idle",
 			"last_assistant": "All 8 triage agents are running in the background.",
 		},
-	}, "general", "")
+	}, "general", "", true, nil, "agent_watch", ActorTypeSystem); err != nil {
+		t.Fatalf("enqueueEventTurnWithProvenance failed: %v", err)
+	}
 
 	var gotSilent, gotDelta, gotMsgDone bool
 	deadline := time.After(4 * time.Second)
@@ -4757,17 +4758,11 @@ func TestDeleteChannelAndDigestFallback(t *testing.T) {
 		t.Fatalf("expected defaultDigestChannel=general by default, got %q", got)
 	}
 
-	// DigestChannel config override routes to an existing custom channel (e.g. digest-custom).
+	// Custom channel creation & deletion succeeds and keeps defaultDigestChannel=general.
 	if _, err := eng.store.UpsertChannel("digest-custom", "#digest-custom", "Custom", ""); err != nil {
 		t.Fatal(err)
 	}
 	cfg := eng.Config()
-	cfg.Events.Proactive.DigestChannel = "digest-custom"
-	if got := eng.defaultDigestChannel(cfg); got != "digest-custom" {
-		t.Fatalf("expected configured DigestChannel=digest-custom, got %q", got)
-	}
-
-	// Deleting digest-custom succeeds, drops it from ListChannels, and falls back digest channel to general.
 	if err := eng.DeleteChannel(t.Context(), "digest-custom"); err != nil {
 		t.Fatalf("DeleteChannel(digest-custom) failed: %v", err)
 	}
@@ -4775,7 +4770,7 @@ func TestDeleteChannelAndDigestFallback(t *testing.T) {
 		t.Fatalf("expected digest-custom channel deleted")
 	}
 	if got := eng.defaultDigestChannel(cfg); got != "general" {
-		t.Fatalf("expected defaultDigestChannel fallback to general after deleting digest-custom, got %q", got)
+		t.Fatalf("expected defaultDigestChannel fallback to general, got %q", got)
 	}
 
 	// Reopening store must NOT re-seed deleted custom/legacy channels.

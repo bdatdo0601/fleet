@@ -50,16 +50,14 @@ describe('InboxDigestSection mark all read', () => {
           approvals: [],
           digest: unreadDigest,
           mutes: [],
-          notify_jobs: [],
-          retired_notify_jobs: [],
           counts: {
             total: unreadDigest.length,
             waiting_agents: 0,
             idle_agents: 0,
             topics: 0,
             approvals: 0,
-            unread_digest: unreadDigest.length,
-            read_digest: readAllCalls > 0 ? 2 : 0,
+            open_digest: unreadDigest.length,
+            handled_digest: readAllCalls > 0 ? 2 : 0,
           },
         })
       ),
@@ -102,7 +100,7 @@ describe('InboxDigestSection mark all read', () => {
         title: 'Held CI warning',
         summary: 'Flaky integration suite on staging',
         source: 'github',
-        status: 'unread',
+        status: 'open',
         triage_note: 'Waiting for retry run',
         hold_until: futureHold,
         updated_at: '2026-12-09T11:10:00Z',
@@ -113,12 +111,12 @@ describe('InboxDigestSection mark all read', () => {
       http.get('/v1/assistant/triage/status', () =>
         HttpResponse.json({
           enabled: true,
-          mode: 'debounce',
-          interval_minutes: 15,
+          max_holds: 4,
+          max_hold_hours: 6,
           last_run_at: '2026-12-09T11:00:00Z',
           reviewed_count: 3,
           direct_notified_count: 1,
-          pending_unread_count: 1,
+          open_count: 1,
           settling_count: 2,
         })
       ),
@@ -129,11 +127,11 @@ describe('InboxDigestSection mark all read', () => {
           ok: true,
           status: {
             enabled: true,
-            mode: 'debounce',
-            interval_minutes: 15,
+            max_holds: 4,
+            max_hold_hours: 6,
             last_run_at: '2026-12-09T11:15:00Z',
             reviewed_count: 1,
-            pending_unread_count: 0,
+            open_count: 0,
             settling_count: 0,
           },
         });
@@ -145,16 +143,15 @@ describe('InboxDigestSection mark all read', () => {
           approvals: [],
           digest: items,
           mutes: [],
-          notify_jobs: [],
-          retired_notify_jobs: [],
-          counts: { total: 1, unread_digest: 1 },
+          counts: { total: 1, open_digest: 1 },
         })
       ),
       http.get('/v1/assistant/digest', () =>
         HttpResponse.json({
           items,
-          unread_count: 1,
-          read_count: 0,
+          open_count: 1,
+          handled_count: 0,
+          noise_count: 0,
           has_more: false,
         })
       ),
@@ -198,7 +195,7 @@ describe('InboxDigestSection mark all read', () => {
     await screen.findByText('Marked done');
 
     await fireEvent.click(screen.getByRole('button', { name: 'Triage' }));
-    await screen.findByText('Debounce');
+    await screen.findByText('EDF Debounce');
     await screen.findByText(/2 settling/);
     await screen.findByText('Triage Cadence & Budgets');
   });

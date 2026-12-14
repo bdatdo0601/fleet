@@ -300,7 +300,11 @@ func (e *Engine) pollPluginPull(ctx context.Context, ps PullSourceConfig, token 
 	published := 0
 	for _, raw := range items {
 		ev, keep, nErr := normalizeGenericWebhook(raw, headers, ps.DefaultChannel)
-		if nErr != nil || !keep {
+		if nErr != nil {
+			e.recordIngestionDeadEvent("pull:"+ps.Name, fallbackSource, "", raw, headers, events.DeadEventErrNormalizer, nErr)
+			continue
+		}
+		if !keep {
 			continue
 		}
 		var meta struct {
@@ -315,7 +319,10 @@ func (e *Engine) pollPluginPull(ctx context.Context, ps PullSourceConfig, token 
 			ev.Payload["pull_plugin"] = cleanPlugin
 			ev.Payload["pull_source"] = ps.Name
 		}
-		_, _, _ = e.deps.PublishEvent(ev)
+		if _, _, pErr := e.deps.PublishEvent(ev); pErr != nil {
+			e.recordIngestionDeadEvent("pull:"+ps.Name, ev.Source, ev.Type, raw, headers, events.DeadEventErrSchemaInvalid, pErr)
+			continue
+		}
 		published++
 	}
 	if nextCursor != "" {
@@ -573,14 +580,28 @@ func (e *Engine) pollHTTPJSON(ctx context.Context, ps PullSourceConfig, token st
 			return err
 		}
 		for _, raw := range arr {
-			if ev, keep, nErr := normalizeGenericWebhook(raw, headers, ps.DefaultChannel); nErr == nil && keep {
+			ev, keep, nErr := normalizeGenericWebhook(raw, headers, ps.DefaultChannel)
+			if nErr != nil {
+				e.recordIngestionDeadEvent("pull:"+ps.Name, pullSource, "", raw, headers, events.DeadEventErrNormalizer, nErr)
+				continue
+			}
+			if keep {
 				ev.Source = pullSource
-				_, _, _ = e.deps.PublishEvent(ev)
+				if _, _, pErr := e.deps.PublishEvent(ev); pErr != nil {
+					e.recordIngestionDeadEvent("pull:"+ps.Name, ev.Source, ev.Type, raw, headers, events.DeadEventErrSchemaInvalid, pErr)
+				}
 			}
 		}
-	} else if ev, keep, nErr := normalizeGenericWebhook([]byte(trimmed), headers, ps.DefaultChannel); nErr == nil && keep {
-		ev.Source = pullSource
-		_, _, _ = e.deps.PublishEvent(ev)
+	} else {
+		ev, keep, nErr := normalizeGenericWebhook([]byte(trimmed), headers, ps.DefaultChannel)
+		if nErr != nil {
+			e.recordIngestionDeadEvent("pull:"+ps.Name, pullSource, "", []byte(trimmed), headers, events.DeadEventErrNormalizer, nErr)
+		} else if keep {
+			ev.Source = pullSource
+			if _, _, pErr := e.deps.PublishEvent(ev); pErr != nil {
+				e.recordIngestionDeadEvent("pull:"+ps.Name, ev.Source, ev.Type, []byte(trimmed), headers, events.DeadEventErrSchemaInvalid, pErr)
+			}
+		}
 	}
 	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
 		cur.ETag = etag

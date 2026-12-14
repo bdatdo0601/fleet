@@ -42,6 +42,11 @@ Measured with Java TLC (`tla2tools.jar` v1.8.0 via `run-per-property.sh`):
 | NodePidLock_prefix | both | **FAIL** (F6) | 399 / 179; 730 / 326 |
 | TurnWait_current | NoLostWakeup, ReturnsOnlyWhenReady | pass | 843 / 267 |
 | TurnWait_mutant | NoLostWakeup | FAIL (expected) | 1,204 / 397 |
+| EventPipeline_current | TypeOK, NoSilentEventLoss, MonotonicTrustTaint, NoAutonomousSideEffectWhenUntrusted, NoLostUpdateOnTriageCommit, DecisionTraceComplete, EventuallyResolved, PluginConsumerIndependence, NoHeadOfLinePoisonBlock | pass | 705,874 / 231,516 |
+| EventPipeline_mutant_no_cas | NoLostUpdateOnTriageCommit | FAIL (expected) | 15,761 / 8,035 |
+| EventPipeline_mutant_trust_leak | MonotonicTrustTaint | FAIL (expected) | 261 / 261 |
+| EventPipeline_mutant_unbounded_hold | EventuallyResolved | FAIL (expected) | 1,003 / 607 |
+| EventPipeline_mutant_no_dlq | NoHeadOfLinePoisonBlock | FAIL (expected) | 763 / 437 |
 
 The table summarizes `results/per-property.txt`, which also lists the individual properties that pass inside the failing configs. For a failing property, the state count is the count at the point TLC stopped.
 

@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fleet.local/schemas/fleet-event-v1.schema.json",
+  "title": "Fleet Event Envelope v1",
+  "description": "Uniform Fleet event envelope vended to plugins, the Event Filter Stream, and external consumers. Provider-specific or unstructured fields live in payload.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "dedupe_key",
+    "type",
+    "kind",
+    "severity",
+    "source",
+    "title",
+    "occurred_at",
+    "created_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "fleet.event.v1"
+    },
+    "id": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "dedupe_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "type": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "agent",
+        "conversation",
+        "vcs",
+        "ci",
+        "infra",
+        "schedule",
+        "alert",
+        "custom"
+      ]
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["info", "warn", "error", "critical"]
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160
+    },
+    "actor": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "subject": {
+      "type": "string",
+      "maxLength": 300
+    },
+    "channel_hint": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 4000
+    },
+    "url": {
+      "type": "string",
+      "maxLength": 2048
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 64
+      },
+      "maxItems": 32
+    },
+    "visibility": {
+      "type": "string",
+      "enum": ["public", "private", "internal"]
+    },
+    "occurred_at": {
+      "type": "string",
+      "minLength": 1
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 1
+    },
+    "trust": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdict", "source"],
+      "properties": {
+        "verdict": {
+          "type": "string",
+          "enum": ["trusted", "untrusted"]
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "entity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": { "type": "string" },
+        "account": { "type": "string" },
+        "repo": { "type": "string" },
+        "branch": { "type": "string" },
+        "pr_number": { "type": "string" },
+        "session_id": { "type": "string" },
+        "device": { "type": "string" },
+        "harness": { "type": "string" },
+        "state": { "type": "string" },
+        "old_state": { "type": "string" },
+        "channel_id": { "type": "string" },
+        "thread_id": { "type": "string" }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  }
+}

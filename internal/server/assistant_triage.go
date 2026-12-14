@@ -2,9 +2,12 @@ package server
 
 import (
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/assistant"
+	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -86,6 +89,56 @@ func registerAssistantTriageAndRuleRoutes(
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "content": saved})
+		return nil
+	}))
+	registerAssistantEventTraceRoutes(mux, eng, route)
+}
+
+func registerAssistantEventTraceRoutes(
+	mux *http.ServeMux,
+	eng *assistant.Engine,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/assistant/events/decisions", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var ids []int64
+		for part := range strings.SplitSeq(r.URL.Query().Get("raw_event_ids"), ",") {
+			if n, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil && n > 0 {
+				ids = append(ids, n)
+			}
+		}
+		decs, err := eng.LatestEventDecisionsByRawIDs(ids)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"decisions": decs})
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/events/{id}/trace", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+		if err != nil || id <= 0 {
+			return &core.FleetError{Msg: "invalid event id", Status: http.StatusBadRequest}
+		}
+		rep, err := eng.TraceRawEvent(id)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, rep)
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/digest/{id}/trace", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		rep, err := eng.TraceDigest(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, rep)
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/approvals/{id}/trace", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		rep, err := eng.TraceApproval(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, rep)
 		return nil
 	}))
 }

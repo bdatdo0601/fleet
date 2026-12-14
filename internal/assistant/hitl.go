@@ -15,15 +15,22 @@ const (
 	hitlActionAllow = "allow"
 	hitlActionAsk   = "ask"
 	hitlActionDeny  = "deny"
+
+	// Canonical Tool Effect Classes.
+	HITLClassReadOnly       = "read_only"
+	HITLClassInternalWrite  = "internal_write"
+	HITLClassExternalEffect = "external_effect"
+	HITLClassHostPrivileged = "host_privileged"
 )
 
 // HITLDecision describes the unified HITL gate decision for a tool invocation or pending challenge.
 type HITLDecision struct {
-	Action string     `json:"action"`
-	Reason string     `json:"reason"`
-	Domain string     `json:"domain,omitempty"`
-	Rule   string     `json:"rule,omitempty"`
-	Grant  *AuthGrant `json:"grant,omitempty"`
+	Action      string     `json:"action"`
+	Reason      string     `json:"reason"`
+	Domain      string     `json:"domain,omitempty"`
+	Rule        string     `json:"rule,omitempty"`
+	EffectClass string     `json:"effect_class,omitempty"`
+	Grant       *AuthGrant `json:"grant,omitempty"`
 }
 
 type approvalRequiredError struct {
@@ -34,6 +41,9 @@ type approvalRequiredError struct {
 	ArgsJSON    string
 	rawArgsJSON string
 	CallID      string
+	HITLReason  string
+	HITLRule    string
+	EffectClass string
 }
 
 func (e *approvalRequiredError) Error() string { return "approval required: " + e.Summary }
@@ -226,14 +236,15 @@ func resolveApprovalResumeSource(originSource string) string {
 func (e *Engine) EvaluateHITL(cfg Config, tctx *toolExecContext, riskLevel, toolName string) HITLDecision {
 	cleanRisk := strings.ToLower(strings.TrimSpace(riskLevel))
 	dom := hitlDomainForRisk(cleanRisk)
+	eff := hitlEffectClassForRisk(cleanRisk, toolName)
 	if isApprovedReplay(tctx) {
-		return HITLDecision{Action: hitlActionAllow, Reason: "approval_replay", Domain: dom}
+		return HITLDecision{Action: hitlActionAllow, Reason: "approval_replay", Domain: dom, EffectClass: eff}
 	}
 	if cleanRisk == "hitl_policy" {
 		if tctx == nil || !isDirectChatSource(tctx.Source) || isUntrustedEventTurn(tctx) || toolCtxDisablesHostTools(tctx) {
-			return HITLDecision{Action: hitlActionDeny, Reason: "direct_chat_only", Domain: dom}
+			return HITLDecision{Action: hitlActionDeny, Reason: "direct_chat_only", Domain: dom, Rule: "policy:hitl_policy=direct_chat_only", EffectClass: eff}
 		}
-		return HITLDecision{Action: hitlActionAsk, Reason: "mandatory_policy_confirm", Domain: dom}
+		return HITLDecision{Action: hitlActionAsk, Reason: "mandatory_policy_confirm", Domain: dom, Rule: "policy:hitl_policy=once_only", EffectClass: eff}
 	}
 	chID, topicID := "", ""
 	if tctx != nil {
@@ -241,39 +252,58 @@ func (e *Engine) EvaluateHITL(cfg Config, tctx *toolExecContext, riskLevel, tool
 		topicID = tctx.TopicID
 	}
 	rule := effectiveHITLRule(cfg.HITL, chID, cleanRisk)
+	ruleLabel := formatHITLRuleLabel(dom, cleanRisk, rule, eff)
 	if rule == hitlActionDeny {
-		return HITLDecision{Action: hitlActionDeny, Reason: "denied_by_policy", Domain: dom, Rule: rule}
+		return HITLDecision{Action: hitlActionDeny, Reason: "denied_by_policy", Domain: dom, Rule: ruleLabel, EffectClass: eff}
 	}
-	if dec, handled := evaluateSpecialTurnHITL(tctx, cleanRisk, dom, rule); handled {
+	if dec, handled := evaluateSpecialTurnHITL(tctx, cleanRisk, toolName, dom, ruleLabel, rule, eff); handled {
 		return dec
 	}
 	if cleanRisk == "custom_tool_exec" {
 		if e.customToolRequiresManifestHITL(toolName, tctx) {
-			return HITLDecision{Action: hitlActionAsk, Reason: "manifest_policy", Domain: dom, Rule: rule}
+			return HITLDecision{Action: hitlActionAsk, Reason: "manifest_policy", Domain: dom, Rule: ruleLabel, EffectClass: eff}
 		}
 		if rule != hitlActionAsk {
-			return HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: rule}
+			return HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: ruleLabel, EffectClass: eff}
 		}
 	}
-	return e.evaluateTrustedTurnHITL(cfg, tctx, chID, topicID, cleanRisk, dom, rule)
+	return e.evaluateTrustedTurnHITL(cfg, tctx, chID, topicID, cleanRisk, dom, rule, ruleLabel, eff)
 }
 
-func evaluateSpecialTurnHITL(tctx *toolExecContext, cleanRisk, dom, rule string) (HITLDecision, bool) {
+func evaluateSpecialTurnHITL(tctx *toolExecContext, cleanRisk, toolName, dom, ruleLabel, rule, eff string) (HITLDecision, bool) {
 	if isOnceOnlyRiskLevel(cleanRisk) {
 		if tctx == nil || !isDirectChatSource(tctx.Source) || isUntrustedEventTurn(tctx) || toolCtxDisablesHostTools(tctx) {
-			return HITLDecision{Action: hitlActionDeny, Reason: "direct_chat_only", Domain: dom, Rule: rule}, true
+			return HITLDecision{Action: hitlActionDeny, Reason: "direct_chat_only", Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
 		}
-		return HITLDecision{Action: hitlActionAsk, Reason: "once_only_mandatory", Domain: dom, Rule: rule}, true
+		return HITLDecision{Action: hitlActionAsk, Reason: "once_only_host", Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
+	}
+	// Offline ephemeral sandbox_exec is read_only with respect to host/external blast radius:
+	// allow autonomously (even on untrusted event turns) unless explicitly configured to ask/deny.
+	// code_exec bridges to external/MCP tools, so it still requires HITL on untrusted turns.
+	if cleanRisk == "sandbox_exec" && strings.EqualFold(strings.TrimSpace(toolName), "sandbox_exec") {
+		if rule == hitlActionAsk {
+			return HITLDecision{Action: hitlActionAsk, Reason: "policy_ask", Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
+		}
+		reason := "user_space"
+		if isUntrustedEventTurn(tctx) {
+			reason = "read_only_sandbox"
+		}
+		return HITLDecision{Action: hitlActionAllow, Reason: reason, Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
 	}
 	if isUntrustedEventTurn(tctx) {
-		return HITLDecision{Action: hitlActionAsk, Reason: "untrusted_turn", Domain: dom, Rule: rule}, true
+		reason := "untrusted_external_effect"
+		if eff == HITLClassInternalWrite {
+			reason = "untrusted_internal_write"
+		}
+		return HITLDecision{Action: hitlActionAsk, Reason: reason, Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
 	}
-	// Inside the assistant's own OS user space, code_exec is allowed unless explicitly overridden to ask/deny.
+	// On trusted turns inside the assistant's own user space, code_exec (sandbox_exec risk)
+	// is allowed unless explicitly configured to ask/deny.
 	if cleanRisk == "sandbox_exec" {
 		if rule == hitlActionAsk {
-			return HITLDecision{Action: hitlActionAsk, Reason: "policy", Domain: dom, Rule: rule}, true
+			return HITLDecision{Action: hitlActionAsk, Reason: "policy_ask", Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
 		}
-		return HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: rule}, true
+		return HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
 	}
 	return HITLDecision{}, false
 }
@@ -300,22 +330,22 @@ func (e *Engine) customToolRequiresManifestHITL(toolName string, tctx *toolExecC
 	return true
 }
 
-func (e *Engine) evaluateTrustedTurnHITL(cfg Config, tctx *toolExecContext, chID, topicID, cleanRisk, dom, rule string) HITLDecision {
+func (e *Engine) evaluateTrustedTurnHITL(cfg Config, tctx *toolExecContext, chID, topicID, cleanRisk, dom, rule, ruleLabel, eff string) HITLDecision {
 	if tctx != nil && isDirectChatSource(tctx.Source) && !toolCtxDisablesHostTools(tctx) && dom != "" && dom != "host" && cleanRisk != "model" {
 		if grant := e.ActiveAuthGrantForDomain(chID, topicID, dom); grant != nil {
-			return HITLDecision{Action: hitlActionAllow, Reason: "grant", Domain: dom, Rule: rule, Grant: grant}
+			return HITLDecision{Action: hitlActionAllow, Reason: "grant", Domain: dom, Rule: ruleLabel, EffectClass: eff, Grant: grant}
 		}
 	}
 	if rule == "auto" {
-		return HITLDecision{Action: hitlActionAllow, Reason: "policy", Domain: dom, Rule: rule}
+		return HITLDecision{Action: hitlActionAllow, Reason: "policy_auto", Domain: dom, Rule: ruleLabel, EffectClass: eff}
 	}
 	if rule == hitlActionAsk {
-		return HITLDecision{Action: hitlActionAsk, Reason: "policy", Domain: dom, Rule: rule}
+		return HITLDecision{Action: hitlActionAsk, Reason: "policy_ask", Domain: dom, Rule: ruleLabel, EffectClass: eff}
 	}
 	if e.effectiveCtxAutoApprove(cfg, tctx) {
-		return HITLDecision{Action: hitlActionAllow, Reason: "auto_approve", Domain: dom}
+		return HITLDecision{Action: hitlActionAllow, Reason: "auto_approve", Domain: dom, Rule: ruleLabel, EffectClass: eff}
 	}
-	return HITLDecision{Action: hitlActionAsk, Reason: "default", Domain: dom}
+	return HITLDecision{Action: hitlActionAsk, Reason: "default_ask", Domain: dom, Rule: ruleLabel, EffectClass: eff}
 }
 
 func (e *Engine) checkToolHITL(tctx *toolExecContext, riskLevel, toolName, summary, argsJSON string) error {
@@ -326,7 +356,8 @@ func (e *Engine) checkToolHITL(tctx *toolExecContext, riskLevel, toolName, summa
 	dec := e.EvaluateHITL(cfg, tctx, riskLevel, toolName)
 	switch dec.Action {
 	case hitlActionDeny:
-		return newErr(fmt.Sprintf("action %s (%s) is denied by HITL policy", toolName, riskLevel), http.StatusForbidden)
+		e.recordHITLDecision(tctx, "", "hitl_deny", dec, toolName, riskLevel)
+		return newErr(fmt.Sprintf("action %s (%s) is denied by HITL policy (%s)", toolName, riskLevel, dec.Reason), http.StatusForbidden)
 	case hitlActionAllow:
 		if dec.Reason == "grant" && dec.Grant != nil && tctx != nil {
 			e.logAuthEvent(
@@ -351,10 +382,13 @@ func (e *Engine) checkToolHITL(tctx *toolExecContext, riskLevel, toolName, summa
 		return nil
 	default:
 		return &approvalRequiredError{
-			ToolName:  toolName,
-			Summary:   summary,
-			RiskLevel: riskLevel,
-			ArgsJSON:  argsJSON,
+			ToolName:    toolName,
+			Summary:     summary,
+			RiskLevel:   riskLevel,
+			ArgsJSON:    argsJSON,
+			HITLReason:  dec.Reason,
+			HITLRule:    dec.Rule,
+			EffectClass: dec.EffectClass,
 		}
 	}
 }
@@ -660,6 +694,34 @@ func (e *Engine) DecideApprovalWithOptions(id string, opts DecideApprovalOpts) (
 	if err != nil {
 		return Approval{}, err
 	}
+	userOutcome := "denied"
+	if opts.Approve {
+		userOutcome = "approved"
+	}
+	trustVerdict := TrustVerdictTrusted
+	if apr.UntrustedTurn {
+		trustVerdict = TrustVerdictUntrusted
+	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		Stage:        DecisionStageUser,
+		Outcome:      userOutcome,
+		ActorType:    ActorTypeUser,
+		ActorID:      "user",
+		Reason:       storedNote,
+		ApprovalID:   apr.ID,
+		DigestID:     apr.TriggerDigestID,
+		RawEventID:   firstPositiveInt64(apr.TriggerEventIDs),
+		TopicID:      apr.TopicID,
+		ChannelID:    apr.ChannelID,
+		TrustVerdict: trustVerdict,
+		Metadata: map[string]any{
+			"tool_name":    apr.ToolName,
+			"risk_level":   apr.RiskLevel,
+			"effect_class": apr.HITLEffectClass,
+			"scope":        cleanScope,
+			"trust_event":  opts.TrustEvent,
+		},
+	})
 	if opts.Approve {
 		e.activateApprovedScopeGrant(apr, cleanScope, storedNote)
 		if opts.TrustEvent {
@@ -709,69 +771,4 @@ func (e *Engine) DecideApprovalWithOptions(id string, opts DecideApprovalOpts) (
 	}
 	e.notify()
 	return apr, nil
-}
-
-func approvalUntrustedEventsForTurn(opts turnOptions) []UntrustedEventRef {
-	if !opts.UntrustedEvent {
-		return nil
-	}
-	return NormalizeUntrustedEventRefs(opts.UntrustedEvents)
-}
-
-func approvalUntrustedEventsForCtx(tctx *toolExecContext) []UntrustedEventRef {
-	if !isUntrustedEventTurn(tctx) || tctx == nil {
-		return nil
-	}
-	return NormalizeUntrustedEventRefs(tctx.UntrustedEvents)
-}
-
-func approvalResumeUntrustedState(apr *Approval, payload map[string]any) (bool, []UntrustedEventRef) {
-	if apr == nil {
-		return false, nil
-	}
-	trustEvent, _ := payload["trust_event"].(bool)
-	if !apr.UntrustedTurn || trustEvent {
-		return false, nil
-	}
-	return true, apr.UntrustedEvents
-}
-
-func clearUntrustedEventContext(tctx *toolExecContext) {
-	if tctx == nil {
-		return
-	}
-	tctx.UntrustedEvent = false
-	tctx.UntrustedEventSet = true
-	tctx.UntrustedEvents = nil
-}
-
-// TrustedOverride reports whether an approval inside this bridge trusted the triggering event.
-func (b *codeToolBridge) TrustedOverride() bool {
-	return b != nil && b.trustedOverride.Load()
-}
-
-func (b *codeToolBridge) applyTrustedOverride(localCtx *toolExecContext) {
-	if b != nil && b.trustedOverride.Load() {
-		clearUntrustedEventContext(localCtx)
-	}
-}
-
-func (b *codeToolBridge) recordTrustedApprovalDecision(dec codeApprovalDecision, localCtx *toolExecContext) {
-	if dec.Approved && dec.TrustEvent {
-		if b != nil {
-			b.trustedOverride.Store(true)
-		}
-		clearUntrustedEventContext(localCtx)
-	}
-}
-
-func appendUntrustedEventDiscordField(fields []map[string]any, apr Approval) []map[string]any {
-	if !apr.UntrustedTurn {
-		return fields
-	}
-	return append(fields, map[string]any{
-		"name":   "Untrusted Event",
-		"value":  cmp.Or(FormatUntrustedEventRefs(apr.UntrustedEvents), "untrusted turn (manage trust rules in Fleet Console)"),
-		"inline": false,
-	})
 }

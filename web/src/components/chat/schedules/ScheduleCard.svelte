@@ -24,7 +24,6 @@
     onNavigate?: (hash: string) => void;
     onOpenSettings?: (tab: string) => void;
     onDeleteTimer: () => void;
-    onRemoveNotifyRule: () => void;
     onDeleteWatch: () => void;
   }
 
@@ -42,7 +41,6 @@
     onNavigate,
     onOpenSettings,
     onDeleteTimer,
-    onRemoveNotifyRule,
     onDeleteWatch,
   }: Props = $props();
 
@@ -97,7 +95,7 @@
     />
   </div>
 
-  {#if item.kind === "event_rule" || item.kind === "watch"}
+  {#if item.kind === "watch"}
     <div class="flex items-center flex-wrap gap-[6px] text-[12.5px]">
       <span class="text-xs text-text-soft">
         {item.enabled ? "Listening" : item.status === "completed" ? "Completed" : "Inactive"}
@@ -176,7 +174,7 @@
     </button>
   {/if}
 
-  {#if item.kind === "timer" || item.kind === "watch" || onPrefillChat || ((item.kind === "notify_job" || item.kind === "event_rule") && onNavigate) || (item.kind === "builtin" && (onOpenSettings || (hasRunNow && item.id === "builtin:topic_lifecycle")))}
+  {#if item.kind === "timer" || item.kind === "watch" || onPrefillChat || (item.kind === "builtin" && (onOpenSettings || (hasRunNow && item.id === "builtin:topic_lifecycle")))}
     <div class="flex flex-wrap items-center gap-[6px]">
       {#if item.kind === "timer"}
         <button
@@ -217,12 +215,6 @@
         </button>
       {/if}
 
-      {#if (item.kind === "notify_job" || item.kind === "event_rule") && onNavigate}
-        <button type="button" class="btn btn-sm" onclick={() => onNavigate("#inbox")}>
-          Inbox
-        </button>
-      {/if}
-
       {#if item.kind === "builtin" && hasRunNow && item.id === "builtin:topic_lifecycle"}
         <button
           type="button"
@@ -251,14 +243,6 @@
           onclick={onDeleteTimer}
         >
           Delete
-        </button>
-      {:else if item.kind === "notify_job" || item.kind === "event_rule"}
-        <button
-          type="button"
-          class="btn btn-sm btn-danger"
-          onclick={onRemoveNotifyRule}
-        >
-          Remove
         </button>
       {:else if item.kind === "watch"}
         <button

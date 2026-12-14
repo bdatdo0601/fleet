@@ -102,7 +102,7 @@ func (e *Engine) resolveTopicModelOverride(source, topicID string) string {
 
 func isAutomatedLowCostTurnSource(source string) bool {
 	switch strings.ToLower(strings.TrimSpace(source)) {
-	case "event", "event_batch", "agent_watch", "notify_job", "timer":
+	case "event", "event_batch", "agent_watch", "timer":
 		return true
 	default:
 		return false
@@ -409,8 +409,8 @@ func (e *Engine) buildRuntimeHeader(nowUTC time.Time, channelID, source, proacti
 	header := "Current UTC time: " + nowUTC.Format(time.RFC3339) + "\n"
 	header += "Active channel: #" + channelID + "\n"
 	if e != nil && e.store != nil {
-		if unread := e.store.CountUnreadDigestItems(); unread > 0 {
-			header += fmt.Sprintf("Unread event digest items (not yet read by user): %d (call `fleet_digest_list` if asked about digest/pending flags).\n", unread)
+		if openCnt := e.store.CountOpenDigestItems(); openCnt > 0 {
+			header += fmt.Sprintf("Open event digest items (awaiting review): %d (call `fleet_digest_list` if asked about digest/pending flags).\n", openCnt)
 		}
 	}
 	header += buildTurnVerbositySection(channelID, source, proactiveDecision)
@@ -443,8 +443,8 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 	}
 	sysStatic.WriteString("\n## Channel & Alerting\n")
 	sysStatic.WriteString(e.formatChannelsPromptLine())
-	sysStatic.WriteString("- Alerts are `opt_in`: use `fleet_notify_job` for watches, `fleet_digest_list`/`fleet_digest_act` for digest; load `skill_read(\"fleet-ops-routing\")` for watch/handoff/topics/timers/alerts.\n")
-	sysStatic.WriteString("- You ARE the coordinator: call `fleet_agent_transcript(final_only=true)` on `[agent_watch]` idle wakeups, `topic_resolve(status=\"done\", reason=\"...\")` when done, and `skill_read(\"fleet-session-supervisor\")` for active work summaries.\n" +
+	sysStatic.WriteString("- Alerts `opt_in`: use `assistant_config_alerts`/`fleet_events_mute` for rules/briefings, `fleet_events_trace` for provenance, `fleet_digest_list`/`fleet_digest_act` for digest; load `skill_read(\"fleet-ops-routing\")` for ops.\n")
+	sysStatic.WriteString("- Coordinator: use `fleet_agent_transcript(final_only=true)` on `[agent_watch]` idle, `topic_resolve(status=\"done\", reason=\"...\")` when done, and `skill_read(\"fleet-session-supervisor\")` for active work.\n" +
 		buildBiasToActionPromptSection())
 	writeSkillsCatalogSection(&sysStatic, cfg, skills)
 	sysStatic.WriteString(e.buildInstalledPluginsPromptSection())
@@ -714,7 +714,7 @@ func (e *Engine) buildVaultsPromptSection() string {
 	var b strings.Builder
 	b.WriteString("\n## Assistant Vault\n")
 	fmt.Fprintf(&b, "- %s (primary): _agent/, _skills/, wiki/ (KB), raw/ (immutable), Observational Memory; auto-write: [%s]; HITL elsewhere\n", PrimaryVaultName, strings.Join(cfg.AutoWriteDirs, ", "))
-	b.WriteString("Use `vault_list`, `vault_search` (`path_prefix`), `vault_read`, `vault_write`, `vault_append`, `vault_delete`, and `skill_read(\"llm-wiki\")`. Personal vaults live in plugins (`big-boi`). Use `wiki_search` for federated cross-wiki queries and `wiki_route` to classify/file captures between `agent` wiki and plugin wikis.\n")
+	b.WriteString("Use `vault_list`, `vault_search` (`path_prefix`), `vault_read`, `vault_write`, `vault_append`, `vault_delete`, and `skill_read(\"llm-wiki\")`. Personal vaults live in plugins (`big-boi`). Use `wiki_search` across wikis and `wiki_route` to file captures between `agent` and plugin wikis.\n")
 	for _, wk := range e.RegisteredWikis() {
 		if wk.IsPrimary {
 			continue
@@ -728,14 +728,14 @@ func buildSelfModPromptSection(codeMode string, customTools []CustomToolSummary)
 	var b strings.Builder
 	b.WriteString("\n## Self-Modification\n")
 	if codeMode == CodeModeOnly {
-		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`, built to `internal/server/web/dist/`), and backend ARE the `fleet` repo. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet.spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
+		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`), and backend ARE `fleet`. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet.spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
 		b.WriteString("- Behavior: edit `_agent/SOUL.md` or `_skills/<name>/SKILL.md` (`vault.write`, `skill.write`).\n")
-		b.WriteString("- Settings/MCP/Alerts: `config.get`/`config.update`, `config.alerts`, `mcp_admin.*`, `fleet.notify_job` (read `self-extension`/`credentials-and-mcp`).\n")
+		b.WriteString("- Settings/MCP/Alerts: `config.get`/`config.update`, `config.alerts`, `mcp_admin.*`, `fleet.events_trace`, `fleet.events_mute` (read `self-extension`/`credentials-and-mcp`).\n")
 		b.WriteString("- Custom tools (`_tools/`): `custom_admin.write(...)` -> hot-reloaded `custom.<name>(...)` in `code_exec` (SHA-256 verified).\n")
 	} else {
-		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`, built to `internal/server/web/dist/`), and backend ARE the `fleet` repo. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet_spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
+		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`), and backend ARE `fleet`. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet_spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
 		b.WriteString("- Behavior: edit `_agent/SOUL.md` or `_skills/<name>/SKILL.md` (`vault_write`, `skill_write`).\n")
-		b.WriteString("- Settings/MCP/Alerts: `assistant_config_get`/`assistant_config_update`, `assistant_config_alerts`, `mcp_*`, `fleet_notify_job` (read `self-extension`/`credentials-and-mcp`).\n")
+		b.WriteString("- Settings/MCP/Alerts: `assistant_config_get`/`assistant_config_update`, `assistant_config_alerts`, `mcp_*`, `fleet_events_trace`, `fleet_events_mute` (read `self-extension`/`credentials-and-mcp`).\n")
 		b.WriteString("- Custom tools (`_tools/`): `custom_tool_write` -> hot-reloaded `custom.<name>` inside Seatbelt Code Mode (SHA-256 verified).\n")
 	}
 	var pending []string

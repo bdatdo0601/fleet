@@ -15,7 +15,6 @@ import (
 	"strings"
 	"text/template"
 	"time"
-	"unicode"
 
 	"github.com/expr-lang/expr"
 	"github.com/expr-lang/expr/vm"
@@ -30,12 +29,8 @@ const (
 )
 
 var (
-	streamGHPRTitleRe         = regexp.MustCompile(`(?i)^PR #(\d+)\s+(closed|merged|opened|reopened|updated)\s+\(([^)]+)\)$`)
-	streamGHReleaseTitleRe    = regexp.MustCompile(`(?i)^Release\s+(.+?)(?:\s+(?:published|released|created))?\s+\(([^)]+)\)$`)
-	streamConventionalPfxRe   = regexp.MustCompile(`(?i)^(?:feat|fix|chore|perf|refactor|docs|test|build|ci|style|revert)(?:\([^)]*\))?!?:\s+`)
-	streamMDLinkRe            = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
-	streamMDHeadingOrBulletRe = regexp.MustCompile(`(?m)^(?:#{1,6}\s+|[-*•]\s+)`)
-	streamMultiSpaceRe        = regexp.MustCompile(`\s+`)
+	streamGHPRTitleRe      = regexp.MustCompile(`(?i)^PR #(\d+)\s+(closed|merged|opened|reopened|updated)\s+\(([^)]+)\)$`)
+	streamGHReleaseTitleRe = regexp.MustCompile(`(?i)^Release\s+(.+?)(?:\s+(?:published|released|created))?\s+\(([^)]+)\)$`)
 )
 
 // StreamEventEnv exposes normalized Fleet bus event fields to expr-lang/expr programs and text/template formatters.
@@ -75,20 +70,40 @@ func BuildStreamEventEnv(ev Event) StreamEventEnv {
 	if p == nil {
 		p = map[string]any{}
 	}
-	repo := resolveStreamRepo(ev.Subject, p)
+	repo := ""
+	branch := ""
+	session := ""
+	device := ""
+	harness := ""
+	state := ""
+	oldState := ""
+	prNum := ""
+	channel := ev.ChannelHint
+	if ev.Entity != nil {
+		repo = ev.Entity.Repo
+		branch = ev.Entity.Branch
+		session = ev.Entity.SessionID
+		device = ev.Entity.Device
+		harness = ev.Entity.Harness
+		state = ev.Entity.State
+		oldState = ev.Entity.OldState
+		prNum = ev.Entity.PRNumber
+		channel = cmp.Or(channel, ev.Entity.ChannelID)
+	}
+	repo = cmp.Or(repo, resolveStreamRepo(ev.Subject, p))
 	repoShort := repo
 	if idx := strings.LastIndex(repo, "/"); idx >= 0 && idx+1 < len(repo) {
 		repoShort = repo[idx+1:]
 	}
-	repoPrivate := payloadBool(p, "repo_private")
-	eventURL := cmp.Or(payloadStr(p, "url"), payloadStr(p, "html_url"))
-	channel := cmp.Or(ev.ChannelHint, payloadStr(p, "channel_id"), payloadStr(p, "channel_name"))
-	session := cmp.Or(payloadStr(p, "session_id"))
+	repoPrivate := payloadBool(p, "repo_private") || ev.Visibility == "private"
+	eventURL := cmp.Or(ev.URL, payloadStr(p, "url"), payloadStr(p, "html_url"))
+	channel = cmp.Or(channel, payloadStr(p, "channel_id"), payloadStr(p, "channel_name"))
+	session = cmp.Or(session, payloadStr(p, "session_id"))
 	if session == "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(ev.Type)), "agent.") {
 		session = strings.TrimSpace(ev.Subject)
 	}
-	state := cmp.Or(payloadStr(p, "new_state"), payloadStr(p, "state"), payloadStr(p, "status"))
-	prNum := cmp.Or(payloadStr(p, "pr_number"), payloadStr(p, "number"))
+	state = cmp.Or(state, payloadStr(p, "new_state"), payloadStr(p, "state"), payloadStr(p, "status"))
+	prNum = cmp.Or(prNum, payloadStr(p, "pr_number"), payloadStr(p, "number"))
 	if prNum == "" {
 		if m := streamGHPRTitleRe.FindStringSubmatch(strings.TrimSpace(ev.Title)); len(m) == 4 {
 			prNum = m[1]
@@ -101,6 +116,11 @@ func BuildStreamEventEnv(ev Event) StreamEventEnv {
 			textParts = append(textParts, c)
 		}
 	}
+	tags := ev.Tags
+	if len(tags) == 0 {
+		tags = payloadStringSlice(p, "tags")
+	}
+	vis := cmp.Or(ev.Visibility, strings.ToLower(payloadStr(p, "visibility")))
 	return StreamEventEnv{
 		ID:          ev.ID,
 		Type:        strings.TrimSpace(ev.Type),
@@ -112,19 +132,19 @@ func BuildStreamEventEnv(ev Event) StreamEventEnv {
 		Repo:        repo,
 		RepoShort:   repoShort,
 		RepoPrivate: repoPrivate,
-		Branch:      payloadStr(p, "branch"),
+		Branch:      cmp.Or(branch, payloadStr(p, "branch")),
 		Session:     session,
-		Device:      payloadStr(p, "device"),
-		Harness:     payloadStr(p, "harness"),
+		Device:      cmp.Or(device, payloadStr(p, "device")),
+		Harness:     cmp.Or(harness, payloadStr(p, "harness")),
 		State:       state,
-		OldState:    payloadStr(p, "old_state"),
+		OldState:    cmp.Or(oldState, payloadStr(p, "old_state")),
 		CloseReason: payloadStr(p, "close_reason"),
 		Title:       strings.TrimSpace(ev.Title),
 		Summary:     strings.TrimSpace(ev.Summary),
 		URL:         eventURL,
 		Text:        strings.Join(textParts, "\n"),
-		Visibility:  strings.ToLower(payloadStr(p, "visibility")),
-		Tags:        payloadStringSlice(p, "tags"),
+		Visibility:  vis,
+		Tags:        tags,
 		Payload:     p,
 		PRNumber:    prNum,
 		PRTitle:     prTitle,
@@ -970,93 +990,4 @@ func payloadStringSlice(p map[string]any, key string) []string {
 	default:
 		return nil
 	}
-}
-
-func stripStreamConventionalPrefix(s string) string {
-	trimmed := strings.TrimSpace(s)
-	stripped := streamConventionalPfxRe.ReplaceAllString(trimmed, "")
-	if stripped == "" {
-		return trimmed
-	}
-	runes := []rune(stripped)
-	runes[0] = unicode.ToUpper(runes[0])
-	return string(runes)
-}
-
-func cleanStreamHeadline(raw string) string {
-	s := streamMDLinkRe.ReplaceAllString(raw, "$1")
-	s = strings.ReplaceAll(s, "`", "")
-	return collapseStreamWhitespace(s)
-}
-
-func cleanStreamSummary(raw, headline string) string {
-	if strings.TrimSpace(raw) == "" {
-		return ""
-	}
-	s := streamMDLinkRe.ReplaceAllString(raw, "$1")
-	s = streamMDHeadingOrBulletRe.ReplaceAllString(s, "")
-	s = strings.ReplaceAll(s, "`", "")
-	s = collapseStreamWhitespace(s)
-	if s == "" || strings.EqualFold(s, strings.TrimSpace(headline)) {
-		return ""
-	}
-	return truncateStreamAtWord(s, 220)
-}
-
-func splitStreamThoughtHeadline(full string) (string, string) {
-	for i := 0; i < len(full) && i <= 120; i++ {
-		if (full[i] == '.' || full[i] == '!' || full[i] == '?') && i >= 20 {
-			if i+1 == len(full) || full[i+1] == ' ' {
-				return strings.TrimSpace(full[:i+1]), strings.TrimSpace(full[i+1:])
-			}
-		}
-	}
-	head := truncateStreamAtWord(full, 120)
-	if prefix, ok := strings.CutSuffix(head, "..."); ok {
-		if len(full) > len(prefix) {
-			return head, "..." + strings.TrimSpace(full[len(prefix):])
-		}
-	}
-	return head, ""
-}
-
-func truncateStreamAtWord(s string, maxLen int) string {
-	trimmed := strings.TrimSpace(s)
-	if len(trimmed) <= maxLen {
-		return trimmed
-	}
-	cut := trimmed[:maxLen]
-	if idx := strings.LastIndexByte(cut, ' '); idx > maxLen/2 {
-		cut = cut[:idx]
-	}
-	return strings.TrimRight(cut, ".,;:- ") + "..."
-}
-
-func collapseStreamWhitespace(s string) string {
-	return strings.TrimSpace(streamMultiSpaceRe.ReplaceAllString(s, " "))
-}
-
-func capitalizeStreamWord(s string) string {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
-		return ""
-	}
-	runes := []rune(trimmed)
-	runes[0] = unicode.ToUpper(runes[0])
-	return string(runes)
-}
-
-func mergeUniqueStreamTags(a, b []string) []string {
-	seen := make(map[string]bool, len(a)+len(b))
-	out := make([]string, 0, len(a)+len(b))
-	for _, list := range [][]string{a, b} {
-		for _, t := range list {
-			c := strings.TrimSpace(t)
-			if c != "" && !seen[c] {
-				seen[c] = true
-				out = append(out, c)
-			}
-		}
-	}
-	return out
 }

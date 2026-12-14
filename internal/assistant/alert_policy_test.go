@@ -213,7 +213,7 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 	}
 
 	// 5. Sacred opt_in policy: suppresses agent_watch, agent_handoff, event_batch suggest/escalate, and event_digest;
-	// allows matched NotifyJob, NotifyOnDone, explicit set_turn_alert(ping), and CriticalSystemAlert.
+	// allows NotifyOnDone, explicit set_turn_alert(ping), and CriticalSystemAlert.
 	cfg.Events.Alerting.ChannelPolicies = nil
 	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "opt_in"
 	for _, tc := range []struct {
@@ -232,12 +232,12 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 			t.Fatalf("opt_in should silence %s notification with flags: 4096, got %+v", tc.name, d)
 		}
 	}
-	dMatched := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
-		TriggerSource:     "event",
-		MatchedNotifyJobs: []MatchedNotifyJob{{ID: "nj-1", Title: "Deploy alerts", Priority: "urgent"}},
+	dUrgentTurn := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+		TriggerSource: "timer",
+		TurnAlert:     &TurnAlertOverride{Level: "urgent", Reason: "deploy"},
 	}, "Deploy failed", nil, false, daytime)
-	if !dMatched.Notify || !dMatched.Urgent || !dMatched.MentionUser {
-		t.Fatalf("opt_in should notify urgently for matched urgent NotifyJob, got %+v", dMatched)
+	if !dUrgentTurn.Notify || !dUrgentTurn.Urgent || !dUrgentTurn.MentionUser {
+		t.Fatalf("opt_in should notify urgently for explicit urgent TurnAlert, got %+v", dUrgentTurn)
 	}
 	dExplicit := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
 		TriggerSource: "timer",

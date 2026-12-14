@@ -122,16 +122,41 @@ func (e *Engine) EscalateBusEvent(ctx context.Context, eventID int64, targetChan
 	}
 
 	cleanNote := strings.TrimSpace(userNote)
-	msg, _, _, qErr := e.enqueueMessageWithContext(ctx, ch.ID, buildBusEventEscalationMessage(ev, category, repo, sessionID, cleanNote), UserMessageOptions{
-		TopicID: topicID,
-		Source:  "web",
+	trusted, trustSrc := e.evaluateEventTrustWithSource(ev)
+	var untrustedRefs []UntrustedEventRef
+	if !trusted {
+		untrustedRefs = resolveEventUntrustedRefs(ev, trustSrc)
+	}
+	msg, inboxEv, _, qErr := e.enqueueMessageWithContext(ctx, ch.ID, buildBusEventEscalationMessage(ev, category, repo, sessionID, cleanNote), UserMessageOptions{
+		TopicID:           topicID,
+		Source:            "web",
+		TriggerSource:     "user_escalate_event",
+		TriggerActor:      ActorTypeUser,
+		TriggerEventIDs:   []int64{ev.ID},
+		UntrustedEvent:    !trusted,
+		UntrustedEventSet: true,
+		UntrustedEvents:   untrustedRefs,
 	})
 	if qErr != nil {
 		return nil, qErr
 	}
 
 	nowISO := registry.NowISO()
-	patKey := streamPatternKey(category, ev.Type, repo, "", ev.Subject)
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		RawEventID:   ev.ID,
+		InboxID:      inboxEv.ID,
+		TopicID:      topicID,
+		Stage:        DecisionStageUser,
+		Outcome:      "escalate",
+		ActorType:    ActorTypeUser,
+		ActorID:      "user",
+		Reason:       cmp.Or(cleanNote, "Escalated event from console"),
+		TrustVerdict: map[bool]string{true: TrustVerdictTrusted, false: TrustVerdictUntrusted}[trusted],
+		TrustSource:  trustSrc,
+		ChannelID:    ch.ID,
+		CreatedAt:    nowISO,
+	})
+	patKey := streamPatternKey(category, ev.Type, repo, ev.Subject)
 	_ = e.store.RecordStreamFeedback(patKey, category, ev.Type, "escalate", ch.ID, cleanNote, nowISO)
 	e.publishEvent(StreamEvent{
 		Type:      "attention_updated",

@@ -16,6 +16,7 @@
   import type { FleetEvent } from "../../lib/types";
   import Badge from "../Badge.svelte";
   import SvgIcon from "../SvgIcon.svelte";
+  import EventTraceTimeline from "./EventTraceTimeline.svelte";
 
   export interface EventEscalationResult {
     channel_id: string;
@@ -50,6 +51,7 @@
 
   let rowEl = $state<HTMLLIElement | null>(null);
   let escalateOpen = $state(false);
+  let traceOpen = $state(false);
   let escalateChannel = $state("");
   let escalateNote = $state("");
   let noteInputEl = $state<HTMLTextAreaElement | null>(null);
@@ -195,6 +197,14 @@
       >
         {headline}
       </span>
+      {#if !expanded && event.decision}
+        <span
+          class="flex-none font-mono text-[10px] text-text-muted bg-surface-alt border border-border-subtle rounded px-1 py-[1px] leading-none"
+          title={event.decision.reason || `${event.decision.stage}: ${event.decision.outcome}`}
+        >
+          {event.decision.stage} · {event.decision.outcome}
+        </span>
+      {/if}
       {#if !expanded && escalated}
         <span class="flex-none font-mono text-[10px] text-accent-text bg-accent-soft border border-accent/25 rounded px-1 py-[1px] leading-none">
           → #{escalated.channel_id}
@@ -262,6 +272,16 @@
         >
           Escalate
         </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          aria-expanded={traceOpen}
+          onclick={() => {
+            traceOpen = !traceOpen;
+          }}
+        >
+          {traceOpen ? "Hide Trace" : "Trace Decision"}
+        </button>
         {#if sessionID && onInspectSession}
           <button
             type="button"
@@ -285,6 +305,10 @@
           </button>
         {/if}
       </div>
+
+      {#if traceOpen}
+        <EventTraceTimeline mode="event" targetId={event.id} {onNavigate} />
+      {/if}
 
       <div
         class={`${escalateOpen ? "" : "hidden "}mt-1 px-3 py-2.5 border border-border-subtle rounded-[10px] bg-surface flex flex-col gap-2`}

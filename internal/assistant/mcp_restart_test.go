@@ -314,9 +314,9 @@ func TestEngineRestartHTTPServerMidTurnAndEventRouting(t *testing.T) {
 	if !sawRestartEv {
 		t.Fatalf("expected mcp.restarted event to be published")
 	}
-	action, _ := decideStage0Route(EventsConfig{}, events.Event{Type: "mcp.restarted", Severity: "info"})
-	if action != routeEventsOnly {
-		t.Fatalf("expected mcp.restarted route %q, got %q", routeEventsOnly, action)
+	sink, _, _, _, _, _ := eng.decideIngressOutcome(EventsConfig{}, events.Event{Type: "mcp.restarted", Severity: "info"}, time.Now().UTC())
+	if sink != IngressSinkNoise {
+		t.Fatalf("expected mcp.restarted sink %q, got %q", IngressSinkNoise, sink)
 	}
 }
 

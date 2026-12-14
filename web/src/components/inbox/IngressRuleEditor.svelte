@@ -115,8 +115,8 @@
                 <span class="font-medium">#{idx + 1}</span>
               </label>
               <Badge
-                text={rule.sink === "immediate" ? "Escalate" : rule.sink === "digest" ? "Hold in Digest" : "Drop"}
-                variant={rule.sink === "immediate" ? "warn" : rule.sink === "digest" ? "info" : "neutral"}
+                text={rule.sink === "escalate" ? "Escalate" : rule.sink === "digest" ? "Hold in Digest" : "Drop"}
+                variant={rule.sink === "escalate" ? "warn" : rule.sink === "digest" ? "info" : "neutral"}
               />
             </div>
             <div class="flex flex-wrap items-center gap-1">
@@ -166,7 +166,7 @@
                 <select {id} bind:value={rule.sink}>
                   <option value="noise">Drop (Noise)</option>
                   <option value="digest">Hold in Digest</option>
-                  <option value="immediate">Escalate Immediately</option>
+                  <option value="escalate">Escalate Immediately</option>
                 </select>
               {/snippet}
             </Field>
@@ -182,7 +182,7 @@
                   </select>
                 {/snippet}
               </Field>
-            {:else if rule.sink === "immediate"}
+            {:else if rule.sink === "escalate"}
               <Field label="Target Channel (optional)">
                 {#snippet children(id)}
                   <input {id} type="text" placeholder="general or work" bind:value={rule.channel_id} />
@@ -197,6 +197,16 @@
                 {/snippet}
               </Field>
             {/if}
+            <Field label="Reason (optional)">
+              {#snippet children(id)}
+                <input {id} type="text" placeholder="Why this rule exists" bind:value={rule.reason} />
+              {/snippet}
+            </Field>
+            <Field label="Expires At (optional RFC3339)">
+              {#snippet children(id)}
+                <input {id} type="text" placeholder="2026-12-31T23:59:00Z" bind:value={rule.expires_at} />
+              {/snippet}
+            </Field>
           </div>
 
           {#if testState?.error}

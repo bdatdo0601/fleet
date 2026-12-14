@@ -187,7 +187,7 @@ func (s *Store) RecordReadReceipts(in ReadReceiptInput) (int, []string, error) {
 		// Preserve updated_at so chronological ledger ordering and cursor pagination remain stable.
 		if _, err := tx.Exec(
 			`UPDATE assistant_digest_items
-			 SET read_at = ?, read_source = ?, status = CASE WHEN status = 'unread' THEN 'read' ELSE status END
+			 SET read_at = ?, read_source = ?, status = CASE WHEN status = 'open' THEN 'handled' ELSE status END
 			 WHERE id = ? AND read_at = ''`,
 			now, source, id,
 		); err != nil {
@@ -346,14 +346,14 @@ func (e *Engine) RecordReadReceipt(in ReadReceiptInput) (int, error) {
 	}
 	e.signalReceiptKeys(keys...)
 	if digestIDs := dedupeNonEmptyStrings(in.DigestIDs); len(digestIDs) > 0 && recorded > 0 {
-		unread := e.store.CountUnreadDigestItems()
+		openCount := e.store.CountOpenDigestItems()
 		e.publishEvent(StreamEvent{
 			Type: "digest_updated",
-			Data: map[string]any{"action": "read", "ids": digestIDs, "unread_count": unread},
+			Data: map[string]any{"action": "read", "ids": digestIDs, "open_count": openCount},
 		})
 		e.publishEvent(StreamEvent{
 			Type: "attention_updated",
-			Data: map[string]any{"kind": "digest", "action": "read", "unread_count": unread},
+			Data: map[string]any{"kind": "digest", "action": "read", "open_count": openCount},
 		})
 	}
 	return recorded, nil

@@ -73,7 +73,6 @@ describe('Chat drawer cards, topbar select, and #events redirect', () => {
         onRunNow: () => undefined,
         onEdit: () => undefined,
         onDeleteTimer: () => undefined,
-        onRemoveNotifyRule: () => undefined,
         onDeleteWatch: () => undefined,
       },
     });

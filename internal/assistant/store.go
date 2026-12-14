@@ -103,22 +103,29 @@ CREATE INDEX IF NOT EXISTS idx_assistant_timers_due
   ON assistant_timers(enabled, next_run_at);
 
 CREATE TABLE IF NOT EXISTS assistant_approvals (
-  id            TEXT PRIMARY KEY,
-  channel_id    TEXT NOT NULL,
-  message_id    INTEGER NOT NULL DEFAULT 0,
-  tool_name     TEXT NOT NULL,
-  server_name   TEXT NOT NULL DEFAULT '',
-  args_json     TEXT NOT NULL DEFAULT '{}',
-  summary       TEXT NOT NULL DEFAULT '',
-  risk_level    TEXT NOT NULL DEFAULT 'write',
-  status        TEXT NOT NULL DEFAULT 'pending',
-  decision_note TEXT NOT NULL DEFAULT '',
-  result_json   TEXT NOT NULL DEFAULT '',
-  run_id        TEXT NOT NULL DEFAULT '',
-  run_round     INTEGER NOT NULL DEFAULT 0,
-  call_id       TEXT NOT NULL DEFAULT '',
-  created_at    TEXT NOT NULL,
-  decided_at    TEXT NOT NULL DEFAULT ''
+  id                     TEXT PRIMARY KEY,
+  channel_id             TEXT NOT NULL,
+  message_id             INTEGER NOT NULL DEFAULT 0,
+  tool_name              TEXT NOT NULL,
+  server_name            TEXT NOT NULL DEFAULT '',
+  args_json              TEXT NOT NULL DEFAULT '{}',
+  summary                TEXT NOT NULL DEFAULT '',
+  risk_level             TEXT NOT NULL DEFAULT 'write',
+  status                 TEXT NOT NULL DEFAULT 'pending',
+  decision_note          TEXT NOT NULL DEFAULT '',
+  result_json            TEXT NOT NULL DEFAULT '',
+  run_id                 TEXT NOT NULL DEFAULT '',
+  run_round              INTEGER NOT NULL DEFAULT 0,
+  call_id                TEXT NOT NULL DEFAULT '',
+  hitl_reason            TEXT NOT NULL DEFAULT '',
+  hitl_rule              TEXT NOT NULL DEFAULT '',
+  hitl_effect_class      TEXT NOT NULL DEFAULT '',
+  trigger_source         TEXT NOT NULL DEFAULT '',
+  trigger_actor          TEXT NOT NULL DEFAULT '',
+  trigger_digest_id      TEXT NOT NULL DEFAULT '',
+  trigger_event_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at             TEXT NOT NULL,
+  decided_at             TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_approvals_status
   ON assistant_approvals(status, created_at DESC);
@@ -282,41 +289,6 @@ CREATE TRIGGER IF NOT EXISTS vault_chunks_au AFTER UPDATE OF vault_name, rel_pat
   VALUES (new.id, new.vault_name, new.rel_path, new.heading, new.text);
 END;
 
-CREATE TABLE IF NOT EXISTS assistant_notify_jobs (
-  id                TEXT PRIMARY KEY,
-  title             TEXT NOT NULL,
-  description       TEXT NOT NULL,
-  mode              TEXT NOT NULL DEFAULT 'event',
-  routing_action    TEXT NOT NULL DEFAULT 'notify',
-  sources_json      TEXT NOT NULL DEFAULT '[]',
-  match_query       TEXT NOT NULL DEFAULT '',
-  evaluator         TEXT NOT NULL DEFAULT 'jev',
-  debounce_seconds  INTEGER NOT NULL DEFAULT 0,
-  auto_complete     INTEGER NOT NULL DEFAULT 0,
-  channel_id        TEXT NOT NULL DEFAULT 'general',
-  topic_id          TEXT NOT NULL DEFAULT '',
-  session_id        TEXT NOT NULL DEFAULT '',
-  interval_seconds  INTEGER NOT NULL DEFAULT 0,
-  always_notify     INTEGER NOT NULL DEFAULT 0,
-  priority          TEXT NOT NULL DEFAULT 'normal',
-  cooldown_seconds  INTEGER NOT NULL DEFAULT 60,
-  indefinite        INTEGER NOT NULL DEFAULT 0,
-  expires_at        TEXT NOT NULL DEFAULT '',
-  auto_expire       INTEGER NOT NULL DEFAULT 1,
-  status            TEXT NOT NULL DEFAULT 'active',
-  status_reason     TEXT NOT NULL DEFAULT '',
-  trigger_count     INTEGER NOT NULL DEFAULT 0,
-  last_matched_at   TEXT NOT NULL DEFAULT '',
-  last_checked_at   TEXT NOT NULL DEFAULT '',
-  next_check_at     TEXT NOT NULL DEFAULT '',
-  next_relevance_at TEXT NOT NULL DEFAULT '',
-  created_by        TEXT NOT NULL DEFAULT 'chat',
-  created_at        TEXT NOT NULL,
-  updated_at        TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_assistant_notify_jobs_active
-  ON assistant_notify_jobs(status, next_check_at);
-
 CREATE TABLE IF NOT EXISTS assistant_digest_items (
   id                 TEXT PRIMARY KEY,
   category           TEXT NOT NULL DEFAULT 'other',
@@ -329,9 +301,12 @@ CREATE TABLE IF NOT EXISTS assistant_digest_items (
   event_count        INTEGER NOT NULL DEFAULT 1,
   session_id         TEXT NOT NULL DEFAULT '',
   repo               TEXT NOT NULL DEFAULT '',
-  severity           TEXT NOT NULL DEFAULT 'info',
-  status             TEXT NOT NULL DEFAULT 'unread',
-  read_at            TEXT NOT NULL DEFAULT '',
+  severity               TEXT NOT NULL DEFAULT 'info',
+  status                 TEXT NOT NULL DEFAULT 'open',
+  revision               INTEGER NOT NULL DEFAULT 1,
+  reviewed_revision      INTEGER NOT NULL DEFAULT 0,
+  hold_count             INTEGER NOT NULL DEFAULT 0,
+  read_at                TEXT NOT NULL DEFAULT '',
   read_source        TEXT NOT NULL DEFAULT '',
   escalated_channel  TEXT NOT NULL DEFAULT '',
   escalated_topic_id TEXT NOT NULL DEFAULT '',
@@ -490,6 +465,13 @@ type Approval struct {
 	Domain           string              `json:"domain,omitempty"`
 	UntrustedTurn    bool                `json:"untrusted_turn,omitempty"`
 	UntrustedEvents  []UntrustedEventRef `json:"untrusted_events,omitempty"`
+	HITLReason       string              `json:"hitl_reason,omitempty"`
+	HITLRule         string              `json:"hitl_rule,omitempty"`
+	HITLEffectClass  string              `json:"hitl_effect_class,omitempty"`
+	TriggerSource    string              `json:"trigger_source,omitempty"`
+	TriggerActor     string              `json:"trigger_actor,omitempty"`
+	TriggerDigestID  string              `json:"trigger_digest_id,omitempty"`
+	TriggerEventIDs  []int64             `json:"trigger_event_ids,omitempty"`
 	AllowGrantScopes bool                `json:"allow_grant_scopes"`
 	WebOnlyApproval  bool                `json:"web_only_approval,omitempty"`
 	Status           string              `json:"status"`
@@ -693,6 +675,22 @@ func isMissingMetaForReset(err error) bool {
 	return errors.Is(err, sql.ErrNoRows) || strings.Contains(strings.ToLower(err.Error()), "no such table")
 }
 
+func runV2SchemaMigrations(db *sql.DB) error {
+	for _, fn := range []func(*sql.DB) error{
+		migrateTopicsSchema,
+		migrateDigestSchema,
+		migrateOutboxSchema,
+		migrateRunsSchema,
+		migrateEventDecisionsSchema,
+		migrateVaultChunksTrigger,
+	} {
+		if err := fn(db); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func ensureV2Schema(db *sql.DB) error {
 	var ver string
 	err := db.QueryRow(`SELECT value FROM assistant_meta WHERE key = 'schema_version'`).Scan(&ver)
@@ -700,19 +698,7 @@ func ensureV2Schema(db *sql.DB) error {
 		if _, err = db.Exec(assistantSchema); err != nil {
 			return err
 		}
-		if err := migrateTopicsSchema(db); err != nil {
-			return err
-		}
-		if err := migrateDigestSchema(db); err != nil {
-			return err
-		}
-		if err := migrateOutboxSchema(db); err != nil {
-			return err
-		}
-		if err := migrateRunsSchema(db); err != nil {
-			return err
-		}
-		return migrateVaultChunksTrigger(db)
+		return runV2SchemaMigrations(db)
 	}
 	if err != nil && !isMissingMetaForReset(err) {
 		return err
@@ -754,19 +740,7 @@ func ensureV2Schema(db *sql.DB) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if err := migrateTopicsSchema(db); err != nil {
-		return err
-	}
-	if err := migrateDigestSchema(db); err != nil {
-		return err
-	}
-	if err := migrateOutboxSchema(db); err != nil {
-		return err
-	}
-	if err := migrateRunsSchema(db); err != nil {
-		return err
-	}
-	return migrateVaultChunksTrigger(db)
+	return runV2SchemaMigrations(db)
 }
 
 // Close closes the underlying SQLite connection.
@@ -1333,7 +1307,7 @@ func (s *Store) ClaimNextInbox(busyChannels ...map[string]struct{}) (*InboxEvent
 
 func isCoalescableInboxSource(source string) bool {
 	switch strings.ToLower(strings.TrimSpace(source)) {
-	case "event", "event_batch", "agent_watch", "agent_handoff", "conversation_delegation", "notify_job":
+	case "event", "event_batch", "agent_watch", "agent_handoff", "conversation_delegation":
 		return true
 	default:
 		return false
@@ -1470,9 +1444,6 @@ func (s *Store) prepareCoalescedInboxLocked(chosen InboxEvent) (mergedIDs []int6
 		})
 		mergeInboxObjectSlice(base, "ops_bindings", sec["ops_bindings"], func(m map[string]any) string {
 			return strings.ToLower(fmt.Sprintf("%s:%s:%s", strArg(m, "provider"), strArg(m, "channel_id"), strArg(m, "subject")))
-		})
-		mergeInboxObjectSlice(base, "matched_notify_jobs", sec["matched_notify_jobs"], func(m map[string]any) string {
-			return strArg(m, "id")
 		})
 		mergeInboxObjectSlice(base, "untrusted_events", sec["untrusted_events"], func(m map[string]any) string {
 			return strings.ToLower(fmt.Sprintf("%s\x00%s\x00%s", strArg(m, "source"), strArg(m, "type"), strArg(m, "actor")))
@@ -2100,19 +2071,31 @@ func createApprovalExec(exec sqlExecer, a Approval) (Approval, error) {
 	a.Status = cmp.Or(a.Status, "pending")
 	a.RiskLevel = cmp.Or(a.RiskLevel, "write")
 	a.Domain = cmp.Or(strings.TrimSpace(a.Domain), hitlDomainForRisk(a.RiskLevel))
+	a.HITLEffectClass = cmp.Or(strings.TrimSpace(a.HITLEffectClass), hitlEffectClassForRisk(a.RiskLevel, a.ToolName))
 	a.CreatedAt = cmp.Or(a.CreatedAt, registry.NowISO())
 	hydrateApprovalPolicyFlags(&a)
 	untrustedInt := 0
 	if a.UntrustedTurn {
 		untrustedInt = 1
 	}
+	triggerIDsJSON := "[]"
+	if len(a.TriggerEventIDs) > 0 {
+		if b, mErr := json.Marshal(a.TriggerEventIDs); mErr == nil {
+			triggerIDsJSON = string(b)
+		}
+	}
 	_, err := exec.Exec(
 		`INSERT INTO assistant_approvals(
 			id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
-			risk_level, domain, untrusted_turn, untrusted_events_json, status, decision_note, result_json, created_at, decided_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
+			risk_level, domain, untrusted_turn, untrusted_events_json,
+			hitl_reason, hitl_rule, hitl_effect_class, trigger_source, trigger_actor, trigger_digest_id, trigger_event_ids_json,
+			status, decision_note, result_json, created_at, decided_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
 		a.ID, a.ChannelID, strings.TrimSpace(a.TopicID), a.MessageID, strings.TrimSpace(a.RunID), a.RunRound, strings.TrimSpace(a.CallID),
-		a.ToolName, a.ServerName, a.ArgsJSON, a.Summary, a.RiskLevel, a.Domain, untrustedInt, marshalUntrustedEventsJSON(a.UntrustedEvents), a.Status, a.CreatedAt,
+		a.ToolName, a.ServerName, a.ArgsJSON, a.Summary, a.RiskLevel, a.Domain, untrustedInt, marshalUntrustedEventsJSON(a.UntrustedEvents),
+		strings.TrimSpace(a.HITLReason), strings.TrimSpace(a.HITLRule), a.HITLEffectClass,
+		strings.TrimSpace(a.TriggerSource), strings.TrimSpace(a.TriggerActor), strings.TrimSpace(a.TriggerDigestID), triggerIDsJSON,
+		a.Status, a.CreatedAt,
 	)
 	return a, err
 }
@@ -2125,21 +2108,28 @@ func (s *Store) CreateApproval(a Approval) (Approval, error) {
 }
 
 const approvalSelectCols = `id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
-	risk_level, domain, untrusted_turn, untrusted_events_json, status, decision_note, result_json, created_at, decided_at`
+	risk_level, domain, untrusted_turn, untrusted_events_json,
+	hitl_reason, hitl_rule, hitl_effect_class, trigger_source, trigger_actor, trigger_digest_id, trigger_event_ids_json,
+	status, decision_note, result_json, created_at, decided_at`
 
 const activePendingApprovalWhere = `status = 'pending' AND channel_id != 'events' AND (topic_id = '' OR EXISTS (SELECT 1 FROM assistant_topics t JOIN assistant_channels c ON c.id = t.channel_id AND c.context_epoch = t.context_epoch WHERE t.id = assistant_approvals.topic_id AND t.status = 'ongoing'))`
 
 func scanApproval(scanner interface{ Scan(...any) error }) (Approval, error) {
 	var a Approval
 	var untrustedInt int
-	var untrustedEvJSON string
+	var untrustedEvJSON, triggerEvIDsJSON string
 	err := scanner.Scan(
 		&a.ID, &a.ChannelID, &a.TopicID, &a.MessageID, &a.RunID, &a.RunRound, &a.CallID, &a.ToolName, &a.ServerName, &a.ArgsJSON, &a.Summary,
-		&a.RiskLevel, &a.Domain, &untrustedInt, &untrustedEvJSON, &a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
+		&a.RiskLevel, &a.Domain, &untrustedInt, &untrustedEvJSON,
+		&a.HITLReason, &a.HITLRule, &a.HITLEffectClass, &a.TriggerSource, &a.TriggerActor, &a.TriggerDigestID, &triggerEvIDsJSON,
+		&a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
 	)
 	if err == nil {
 		a.UntrustedTurn = untrustedInt != 0
 		a.UntrustedEvents = unmarshalUntrustedEventsJSON(untrustedEvJSON)
+		if strings.TrimSpace(triggerEvIDsJSON) != "" && triggerEvIDsJSON != "[]" {
+			_ = json.Unmarshal([]byte(triggerEvIDsJSON), &a.TriggerEventIDs)
+		}
 		hydrateApprovalPolicyFlags(&a)
 	}
 	return a, err
@@ -2601,7 +2591,7 @@ func (s *Store) Summary() SummaryCounts {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_timers WHERE enabled = 1`).Scan(&sc.EnabledTimers)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_inbox WHERE status = 'queued'`).Scan(&sc.QueuedInbox)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_outbox WHERE delivered = 0`).Scan(&sc.OutboxPending)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE read_at = '' AND status = 'unread'`).Scan(&sc.UnreadDigest)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE read_at = '' AND status = 'open'`).Scan(&sc.UnreadDigest)
 	needsCount, byChannel := s.channelAttentionCountsLocked()
 	sc.NeedsUserTopics = needsCount
 	if len(byChannel) > 0 {

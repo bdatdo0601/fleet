@@ -22,11 +22,12 @@ import (
 )
 
 const (
-	pluginWebhookBatchSize  = 100
-	pluginWebhookTimeout    = 5 * time.Second
-	pluginWebhookRetryTick  = 5 * time.Second
-	pluginWebhookMaxBackoff = 60 * time.Second
-	pluginStreamReplayLimit = 5000
+	pluginWebhookBatchSize   = 100
+	pluginWebhookTimeout     = 5 * time.Second
+	pluginWebhookRetryTick   = 5 * time.Second
+	pluginWebhookMaxBackoff  = 60 * time.Second
+	pluginWebhookMaxAttempts = 3
+	pluginStreamReplayLimit  = 5000
 )
 
 // StreamWebhookPayload is sent to a plugin's events.webhook when the plugin declares a filter stream.
@@ -54,8 +55,9 @@ type PluginStreamPreviewSummary struct {
 }
 
 type webhookRetryState struct {
-	failures    int
-	nextRetryAt time.Time
+	failedEventID int64
+	failures      int
+	nextRetryAt   time.Time
 }
 
 // PluginWebhookDispatcher delivers subscribed events.db rows to installed plugin webhook endpoints
@@ -264,7 +266,12 @@ func (d *PluginWebhookDispatcher) dispatchPlugin(ctx context.Context, p plugins.
 			var handled bool
 			handled, existingItems, err = d.dispatchSinglePluginEvent(ctx, name, webhookURL, p.Manifest.Events.Subscribes, compiledStream, existingItems, ev, now)
 			if err != nil {
-				d.recordPluginFailure(name, now)
+				if d.recordPluginFailure(name, ev, err, now) {
+					cursor = ev.ID
+					_ = d.bus.SetWebhookCursor(name, cursor)
+					delete(d.failState, name)
+					continue
+				}
 				return
 			}
 			if handled {
@@ -504,13 +511,33 @@ func upsertStreamItemSlice(items []events.ProjectedStreamItem, item events.Proje
 	return append(items, item)
 }
 
-func (d *PluginWebhookDispatcher) recordPluginFailure(name string, now time.Time) {
+func (d *PluginWebhookDispatcher) recordPluginFailure(name string, ev events.Event, err error, now time.Time) (deadLettered bool) {
 	st := d.failState[name]
+	if st.failedEventID != ev.ID {
+		st.failedEventID = ev.ID
+		st.failures = 0
+	}
 	st.failures++
+	if st.failures >= pluginWebhookMaxAttempts {
+		rawJSON, _ := json.Marshal(ev)
+		_, _ = d.bus.RecordDeadEvent(events.DeadEvent{
+			Stage:          events.DeadEventStageConsumer,
+			Consumer:       "plugin:" + name,
+			RawEventID:     ev.ID,
+			Source:         ev.Source,
+			EventType:      ev.Type,
+			RawPayloadJSON: string(rawJSON),
+			ErrorCode:      events.DeadEventErrDeliveryFailed,
+			ErrorMessage:   err.Error(),
+			Attempts:       st.failures,
+		})
+		return true
+	}
 	shift := min(st.failures-1, 5)
 	backoff := min((2*time.Second)<<shift, pluginWebhookMaxBackoff)
 	st.nextRetryAt = now.Add(backoff)
 	d.failState[name] = st
+	return false
 }
 
 func (d *PluginWebhookDispatcher) postWebhook(ctx context.Context, pluginName, webhookURL string, ev events.Event) error {

@@ -9,7 +9,8 @@
     sessions: number;
     topics: number;
     digest: number;
-    escalated: number;
+    notified: number;
+    investigating: number;
     handled: number;
     noise: number;
   }
@@ -65,7 +66,8 @@
   function parseScopeFilter(raw: string) {
     switch (raw) {
       case "all":
-      case "escalated":
+      case "notified":
+      case "investigating":
       case "handled":
       case "noise":
         return raw;
@@ -122,7 +124,8 @@
   >
     <option value="attention">Needs attention</option>
     <option value="all">All (incl. history)</option>
-    <option value="escalated">Escalated ({counts.escalated})</option>
+    <option value="notified">Notified ({counts.notified})</option>
+    <option value="investigating">Investigating ({counts.investigating})</option>
     <option value="handled">Handled ({counts.handled})</option>
     <option value="noise">Noise ({counts.noise})</option>
   </select>

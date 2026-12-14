@@ -20,6 +20,11 @@ type legacyHeartbeatConfig struct {
 	Models                   struct {
 		Heartbeat string `json:"heartbeat"`
 	} `json:"models"`
+	Events struct {
+		Proactive struct {
+			DigestChannel string `json:"digest_channel"`
+		} `json:"proactive"`
+	} `json:"events"`
 }
 
 // ScheduleTimerView decorates a Timer with optional bound topic metadata for UI display.
@@ -47,23 +52,19 @@ type BuiltinSchedule struct {
 
 // SchedulesCounts summarizes active scheduled job counts across categories.
 type SchedulesCounts struct {
-	ActiveTimers     int `json:"active_timers"`
-	ActiveNotifyJobs int `json:"active_notify_jobs"`
-	ActiveEventRules int `json:"active_event_rules"`
-	ActiveWatches    int `json:"active_watches"`
-	ActiveBuiltin    int `json:"active_builtin"`
-	TotalActive      int `json:"total_active"`
+	ActiveTimers  int `json:"active_timers"`
+	ActiveWatches int `json:"active_watches"`
+	ActiveBuiltin int `json:"active_builtin"`
+	TotalActive   int `json:"total_active"`
 }
 
-// SchedulesView aggregates all user timers, scheduled notify jobs, event rules, watches, and built-in automations.
+// SchedulesView aggregates all user timers, watches, and built-in automations.
 type SchedulesView struct {
 	ServerTimezone string              `json:"server_timezone"`
 	ServerTZAbbr   string              `json:"server_tz_abbr"`
 	ServerTZOffset string              `json:"server_tz_offset"`
 	Now            string              `json:"now"`
 	Timers         []ScheduleTimerView `json:"timers"`
-	NotifyJobs     []NotifyJob         `json:"notify_jobs"`
-	EventRules     []NotifyJob         `json:"event_rules,omitempty"`
 	Watches        []AgentWatchInfo    `json:"watches,omitempty"`
 	Builtin        []BuiltinSchedule   `json:"builtin"`
 	Counts         SchedulesCounts     `json:"counts"`
@@ -302,30 +303,6 @@ func (e *Engine) ListSchedules(includeInactive bool) (SchedulesView, error) {
 		timers = append(timers, item)
 	}
 
-	allJobs, err := e.ListNotifyJobs(includeInactive)
-	if err != nil {
-		return SchedulesView{}, err
-	}
-	notifyJobs := make([]NotifyJob, 0, len(allJobs))
-	eventRules := make([]NotifyJob, 0, len(allJobs))
-	activeNotifyJobs := 0
-	activeEventRules := 0
-	for _, j := range allJobs {
-		mode := strings.ToLower(strings.TrimSpace(j.Mode))
-		isActive := strings.EqualFold(cmp.Or(j.Status, NotifyJobStatusActive), NotifyJobStatusActive)
-		if mode != NotifyJobModeSchedule && mode != NotifyJobModeHybrid {
-			if isActive {
-				activeEventRules++
-			}
-			eventRules = append(eventRules, j)
-			continue
-		}
-		if isActive {
-			activeNotifyJobs++
-		}
-		notifyJobs = append(notifyJobs, j)
-	}
-
 	var watches []AgentWatchInfo
 	if e.deps != nil {
 		if list, wErr := e.deps.ListWatches(""); wErr == nil {
@@ -347,17 +324,13 @@ func (e *Engine) ListSchedules(includeInactive bool) (SchedulesView, error) {
 		ServerTZOffset: formatUTCOffset(offsetSec),
 		Now:            formatTimerUTC(now),
 		Timers:         timers,
-		NotifyJobs:     notifyJobs,
-		EventRules:     eventRules,
 		Watches:        watches,
 		Builtin:        builtin,
 		Counts: SchedulesCounts{
-			ActiveTimers:     activeTimers,
-			ActiveNotifyJobs: activeNotifyJobs,
-			ActiveEventRules: activeEventRules,
-			ActiveWatches:    len(watches),
-			ActiveBuiltin:    activeBuiltin,
-			TotalActive:      activeTimers + activeNotifyJobs + activeBuiltin,
+			ActiveTimers:  activeTimers,
+			ActiveWatches: len(watches),
+			ActiveBuiltin: activeBuiltin,
+			TotalActive:   activeTimers + activeBuiltin,
 		},
 	}, nil
 }
@@ -549,7 +522,12 @@ func (e *Engine) migrateLegacyHeartbeatChecklist() {
 		intervalMins = *legacy.HeartbeatIntervalMinutes
 	}
 	cfg := e.Config()
-	chID := e.defaultDigestChannel(cfg)
+	chID := cmp.Or(strings.TrimSpace(legacy.Events.Proactive.DigestChannel), e.defaultDigestChannel(cfg))
+	if e.store != nil {
+		if ch, _ := e.store.GetChannel(chID); ch == nil {
+			chID = "general"
+		}
+	}
 	model := ""
 	if hbModel := strings.TrimSpace(legacy.Models.Heartbeat); hbModel != "" {
 		upgraded := upgradeLegacyModel(hbModel, "")

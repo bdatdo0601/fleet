@@ -64,7 +64,13 @@ type UserMessageOptions struct {
 	ClientContext         *ClientContext
 	WidgetAction          *WidgetActionSelection
 	SkipDiscordExternalID string
+	TriggerSource         string
+	TriggerActor          string
+	TriggerDigestID       string
+	TriggerEventIDs       []int64
 	UntrustedEvent        bool
+	UntrustedEventSet     bool
+	UntrustedEvents       []UntrustedEventRef
 }
 
 type frontierEscalationArgs struct {
@@ -98,6 +104,9 @@ type turnOptions struct {
 	SandboxMode             string
 	NotifyOnDone            bool
 	TriggerSource           string
+	TriggerActor            string
+	TriggerDigestID         string
+	TriggerEventIDs         []int64
 	EventType               string
 	TriggerUserText         string
 	ProactiveDecision       string
@@ -110,7 +119,6 @@ type turnOptions struct {
 	TopicResolvedInTurn     bool
 	QueuedBehindReply       bool
 	TurnAlert               *TurnAlertOverride
-	MatchedNotifyJobs       []MatchedNotifyJob
 	CriticalSystemAlert     bool
 	ReassignCount           int
 	InboxPayload            map[string]any
@@ -265,6 +273,7 @@ type Engine struct {
 	receiptMu                sync.Mutex
 	receiptWaiters           map[string][]chan struct{}
 	readReceiptGraceOverride time.Duration
+	testOnEventProcess       func(context.Context, events.Event)
 
 	notifyMu sync.RWMutex
 	notifier Notifier
@@ -276,18 +285,13 @@ type Engine struct {
 	waitingAlerted           map[string]string
 	waitingWatchAlerted      map[string]time.Time
 	certAlerted              map[string]string
-	lastImmediateBySub       map[string]time.Time
 	lastHandoffAt            map[string]time.Time
-	idleNotifyBySession      map[string]idleNotifyRecord
-	notifyJobRecentEval      map[string]time.Time
-	notifyJobInFlight        map[string]time.Time
 	lastStreamLearnAt        time.Time
 	streamLearnFailStreak    int
 	triageMu                 sync.Mutex
 	triageLastSweepAt        time.Time
-	triageUnreadSalience     float64
-	proactiveWakes           []time.Time
-	proactiveGeneralPings    []time.Time
+	triageEscalations        []time.Time
+	mutesMigrated            bool
 	eventStream              *eventStream
 
 	inboxMu       sync.RWMutex
@@ -437,11 +441,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		waitingAlerted:       make(map[string]string),
 		waitingWatchAlerted:  make(map[string]time.Time),
 		certAlerted:          make(map[string]string),
-		lastImmediateBySub:   make(map[string]time.Time),
 		lastHandoffAt:        make(map[string]time.Time),
-		idleNotifyBySession:  make(map[string]idleNotifyRecord),
-		notifyJobRecentEval:  make(map[string]time.Time),
-		notifyJobInFlight:    make(map[string]time.Time),
 		eventStream:          newEventStream(),
 		opSecretCache:        make(map[string]opSecretCacheEntry),
 		inboxReloadCh:        make(chan struct{}, 1),
@@ -504,8 +504,6 @@ func turnInferenceMeta(turnSource, triggerSource, channelID, topicID string, rou
 		module, stream = "schedules", "schedules."+cleanTurn
 	case "inbox", "sqs":
 		module, stream = "inbox", "inbox.turn"
-	case "notify_job":
-		module, stream = "notify_jobs", "notify_jobs.turn"
 	case "agent_respond", "handoff", "agent_watch", "agent_handoff":
 		module, stream = "agents", "agents."+cleanTurn
 	}
@@ -1511,8 +1509,22 @@ func (e *Engine) buildEnqueueInboxPayload(
 	if len(referencedIDs) > 0 {
 		payload["referenced_topic_ids"] = referencedIDs
 	}
-	if opts.UntrustedEvent {
-		payload["untrusted_event"] = true
+	if strings.TrimSpace(opts.TriggerSource) != "" {
+		payload["trigger_source"] = strings.TrimSpace(opts.TriggerSource)
+	}
+	if strings.TrimSpace(opts.TriggerActor) != "" {
+		payload["trigger_actor"] = strings.TrimSpace(opts.TriggerActor)
+	}
+	if strings.TrimSpace(opts.TriggerDigestID) != "" {
+		payload["trigger_digest_id"] = strings.TrimSpace(opts.TriggerDigestID)
+	}
+	if len(opts.TriggerEventIDs) > 0 {
+		payload["trigger_event_ids"] = opts.TriggerEventIDs
+	}
+	if opts.UntrustedEventSet && !opts.UntrustedEvent {
+		setPayloadEventTrust(payload, false, nil)
+	} else if opts.UntrustedEvent || len(opts.UntrustedEvents) > 0 {
+		setPayloadEventTrust(payload, false, opts.UntrustedEvents)
 	}
 	if cc := e.sanitizeClientContextForPayload(opts.ClientContext); cc != nil {
 		payload["client_context"] = cc
@@ -2210,11 +2222,7 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	e.runPullSources(ctx, e.EffectiveInboxConfig(), now)
 	e.maybeRunTriageSweep(ctx, now)
 	e.FlushDeferredOutboxNotifications(ctx, now)
-	e.FlushPendingRuleDebounces(ctx, now)
-	e.FlushPendingIdleChecks(ctx, now)
 	e.dispatchDueTimers(ctx, now)
-	e.sweepNotifyJobs(ctx, now, tickCount)
-	e.dispatchDueNotifyJobs(ctx, now)
 	e.maybeScheduleStreamLearn(ctx, now)
 	if cfg.ObserverIdleMinutes > 0 && now.Sub(*lastObserverCheck) >= observerCheckInterval {
 		*lastObserverCheck = now
@@ -2397,12 +2405,7 @@ func (e *Engine) dispatchDueTimers(ctx context.Context, now time.Time) {
 	}
 }
 
-func (e *Engine) defaultDigestChannel(cfg Config) string {
-	if ch := normalizeChannelIDValue(cfg.Events.Proactive.DigestChannel); ch != "" && ch != "events" {
-		if existing, err := e.store.GetChannel(ch); err == nil && existing != nil {
-			return existing.ID
-		}
-	}
+func (e *Engine) defaultDigestChannel(_ Config) string {
 	return "general"
 }
 
@@ -2661,109 +2664,6 @@ func int64Arg(args map[string]any, key string) int64 {
 	return 0
 }
 
-func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
-	cfg, err := e.resolveRuntimeConfig(ctx)
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(cfg.APIKey) == "" && !cfg.LocalLLM.Enabled {
-		return newErr("assistant API key is not configured", http.StatusBadRequest)
-	}
-	ch, err := e.store.GetChannel(ev.ChannelID)
-	if err != nil {
-		return err
-	}
-	var payload map[string]any
-	_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
-	if payload == nil {
-		payload = make(map[string]any)
-	}
-
-	if ev.Source == "approval" {
-		return e.handleApprovalResume(ctx, cfg, *ch, ev.ID, payload)
-	}
-	userText := cmp.Or(strArg(payload, "content"), strArg(payload, "prompt"))
-	if ev.Source == "chat" {
-		userText = e.autoTranscribeAttachments(ctx, cfg, *ch, payload, userText)
-	}
-	msgID := int64Arg(payload, "message_id")
-	replyToID := int64Arg(payload, "reply_to_id")
-	referencedIDs := extractFileIDsFromPayloadKey(payload, "referenced_topic_ids")
-
-	topicID, autoRefs, precomputedFrontierProb, err := e.resolveTurnTopicAndLock(ctx, cfg, *ch, ev, payload, userText, msgID)
-	if err != nil {
-		return err
-	}
-	if topicID != "" {
-		e.bindTopicConversationContextsFromPayload(topicID, payload)
-		e.bindTopicOpsContextsFromPayload(topicID, payload)
-	}
-	referencedIDs = mergeTopicRefIDs(referencedIDs, autoRefs)
-	if ev.Source == "chat" && msgID > 0 && len(referencedIDs) > 0 {
-		e.attachTopicRefsWidget(ch.ID, msgID, referencedIDs)
-	}
-	ephemeralUserPrompt := ""
-	if isSilentTurnSource(ev.Source) {
-		if strings.TrimSpace(userText) != "" {
-			ephemeralUserPrompt = fmt.Sprintf("[%s] %s", ev.Source, userText)
-		}
-	} else if nonChatID := e.appendNonChatInboxMessage(*ch, topicID, ev.Source, userText, ev.ID); nonChatID > 0 {
-		msgID = nonChatID
-	}
-	retryReplaceID := int64Arg(payload, "retry_replace_msg_id")
-	useGrant, _ := payload["use_grant"].(bool)
-	autoApprove, _ := payload["auto_approve"].(bool)
-	sandboxMode, _ := normalizeSandboxMode(strArg(payload, "sandbox_mode"))
-	notifyOnDone, _ := payload["notify_on_done"].(bool)
-	trigSource := cmp.Or(strArg(payload, "source"), ev.Source)
-	eventType := strArg(payload, "event_type")
-	proactiveDecision := strArg(payload, "decision")
-	matchedJobs := extractMatchedNotifyJobs(payload)
-	criticalAlert, _ := payload["critical_system_alert"].(bool)
-	replyToExt := strArg(payload, "external_id")
-	clientCtx := extractClientContextFromPayload(payload)
-	if ev.Source == "chat" {
-		clientCtx = e.enrichClientContext(ctx, clientCtx)
-	}
-	var resumeRunID string
-	if ev.Source == "chat" && isContinueAfterLimitPrompt(userText) && e.store != nil {
-		if paused, pErr := e.store.GetLatestPausedLimitRun(ch.ID, topicID, ch.ContextEpoch); pErr == nil && paused != nil {
-			resumeRunID = paused.ID
-		}
-	}
-	untrustedEv, untrustedEvSet := payload["untrusted_event"].(bool)
-	untrustedEvents := extractUntrustedEventRefsFromPayload(payload)
-	return e.runAgentTurn(ctx, cfg, *ch, ev.Source, userText, ev.ModelOverride, turnOptions{
-		EventID:                 ev.ID,
-		TopicID:                 topicID,
-		ReplyToID:               cmp.Or(replyToID, msgID),
-		UserMessageID:           msgID,
-		ReferencedTopicIDs:      referencedIDs,
-		PrecomputedFrontierProb: precomputedFrontierProb,
-		RetryReplaceMsgID:       retryReplaceID,
-		TrackGrant:              useGrant,
-		AutoApprove:             autoApprove,
-		SandboxMode:             sandboxMode,
-		NotifyOnDone:            notifyOnDone,
-		TriggerSource:           trigSource,
-		EventType:               eventType,
-		TriggerUserText:         userText,
-		ProactiveDecision:       proactiveDecision,
-		MatchedNotifyJobs:       matchedJobs,
-		CriticalSystemAlert:     criticalAlert,
-		ReassignCount:           intArg(payload, "reassign_count", 0),
-		InboxPayload:            maps.Clone(payload),
-		TurnStartedAt:           time.Now(),
-		ReplyToExternalID:       replyToExt,
-		EphemeralUserPrompt:     ephemeralUserPrompt,
-		ClientContext:           clientCtx,
-		ResumeRunID:             resumeRunID,
-		UntrustedEvent:          untrustedEv,
-		UntrustedEventSet:       untrustedEvSet,
-		UntrustedEvents:         untrustedEvents,
-	})
-}
-
 func (e *Engine) acquireLocalCompute(ctx context.Context) (func(), error) {
 	if e.localSem == nil {
 		return func() {}, nil
@@ -2923,6 +2823,9 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 		ReplyToID:           apr.MessageID,
 		AutoApprove:         resumeAutoApprove,
 		TriggerSource:       "approval",
+		TriggerActor:        ActorTypeUser,
+		TriggerDigestID:     apr.TriggerDigestID,
+		TriggerEventIDs:     apr.TriggerEventIDs,
 		TriggerUserText:     toolSummary,
 		EphemeralToolResult: ephemeral,
 		InitialWidgets:      widgets,
@@ -2987,6 +2890,9 @@ func (e *Engine) resolveStandardApprovalOutcome(
 			TopicID:          apr.TopicID,
 			Source:           resumeSource,
 			TriggerSource:    "approval",
+			TriggerActor:     ActorTypeUser,
+			TriggerDigestID:  apr.TriggerDigestID,
+			TriggerEventIDs:  apr.TriggerEventIDs,
 			Config:           cfg,
 			BypassHITL:       resumeAutoApprove,
 			ApprovedReplay:   true,
@@ -3090,6 +2996,9 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		ReplyToID:           apr.MessageID,
 		AutoApprove:         resumeAutoApprove,
 		TriggerSource:       "approval",
+		TriggerActor:        ActorTypeUser,
+		TriggerDigestID:     apr.TriggerDigestID,
+		TriggerEventIDs:     apr.TriggerEventIDs,
 		TriggerUserText:     toolSummary,
 		EphemeralToolResult: ephemeral,
 		ResumeRunID:         apr.RunID,
@@ -3125,18 +3034,24 @@ func (e *Engine) executeApprovedMCPElicitationResume(
 		if mErr == nil {
 			e.warnErr("set approval result chained failed", e.store.SetApprovalResult(apr.ID, "executed", "chained confirmation"), "approval_id", apr.ID)
 			return true, "", nil, e.pauseForApproval(ctx, ch, resumeModel, StreamUsage{}, nil, &approvalRequiredError{
-				ToolName:   MCPElicitationApprovalTool,
-				ServerName: eligErr.Challenge.ServerName,
-				Summary:    cmp.Or(eligErr.Challenge.Title, "Confirm "+eligErr.Challenge.FullToolName),
-				RiskLevel:  "mcp_elicitation",
-				ArgsJSON:   string(rawCh),
-				CallID:     apr.CallID,
+				ToolName:    MCPElicitationApprovalTool,
+				ServerName:  eligErr.Challenge.ServerName,
+				Summary:     cmp.Or(eligErr.Challenge.Title, "Confirm "+eligErr.Challenge.FullToolName),
+				RiskLevel:   "mcp_elicitation",
+				ArgsJSON:    string(rawCh),
+				CallID:      apr.CallID,
+				HITLReason:  "mcp_elicitation",
+				HITLRule:    "policy:mcp_elicitation=ask",
+				EffectClass: HITLClassExternalEffect,
 			}, turnOptions{
 				EventID:           eventID,
 				TopicID:           apr.TopicID,
 				ReplyToID:         apr.MessageID,
 				AutoApprove:       resumeAutoApprove,
 				TriggerSource:     "approval",
+				TriggerActor:      ActorTypeUser,
+				TriggerDigestID:   apr.TriggerDigestID,
+				TriggerEventIDs:   apr.TriggerEventIDs,
 				ResumeRunID:       apr.RunID,
 				ResumeRunRound:    apr.RunRound,
 				ResumeSkipCallID:  apr.CallID,
@@ -3230,6 +3145,9 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 		TrackGrant:        isTopic,
 		AutoApprove:       resumeAutoApprove,
 		TriggerSource:     "approval",
+		TriggerActor:      ActorTypeUser,
+		TriggerDigestID:   apr.TriggerDigestID,
+		TriggerEventIDs:   apr.TriggerEventIDs,
 		TriggerUserText:   args.OriginalPrompt,
 		UntrustedEvent:    resumeUntrusted,
 		UntrustedEventSet: true,
@@ -3825,6 +3743,9 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		TopicID:           opts.TopicID,
 		Source:            source,
 		TriggerSource:     opts.TriggerSource,
+		TriggerActor:      opts.TriggerActor,
+		TriggerDigestID:   opts.TriggerDigestID,
+		TriggerEventIDs:   opts.TriggerEventIDs,
 		Config:            cfg,
 		BypassHITL:        route.BypassHITL,
 		DisableHostTools:  disableHostTools,
@@ -5254,7 +5175,7 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 }
 
 func isSilentTurnSource(source string) bool {
-	return source == "agent_watch" || source == "agent_handoff" || source == "conversation_delegation" || source == "event" || source == "event_batch" || source == "event_digest" || source == "timer" || source == "notify_job"
+	return source == "agent_watch" || source == "agent_handoff" || source == "conversation_delegation" || source == "event" || source == "event_batch" || source == "event_digest" || source == "timer"
 }
 
 func isSilentTurnContent(source, content string) bool {
@@ -5412,8 +5333,7 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	}
 	e.spawnBG(ctx, observerBGTimeout, func(bgCtx context.Context) {
-		pingSent := e.mirrorTurnToDiscord(bgCtx, cfg, ch, opts, msg.ID, msg.Content, widgets)
-		e.finalizeMatchedNotifyJobs(bgCtx, cfg, ch, opts, msg, pingSent)
+		_ = e.mirrorTurnToDiscord(bgCtx, cfg, ch, opts, msg.ID, msg.Content, widgets)
 		e.maybeAutoObserve(bgCtx, cfg, ch.ID)
 	})
 	return nil
@@ -5626,11 +5546,14 @@ func (e *Engine) completeMCPElicitationChallenge(ctx context.Context, cfg Config
 			rawCh, mErr := json.Marshal(eligErr.Challenge)
 			if mErr == nil {
 				return "", &approvalRequiredError{
-					ToolName:   MCPElicitationApprovalTool,
-					ServerName: eligErr.Challenge.ServerName,
-					Summary:    cmp.Or(eligErr.Challenge.Title, "Confirm "+eligErr.Challenge.FullToolName),
-					RiskLevel:  "mcp_elicitation",
-					ArgsJSON:   string(rawCh),
+					ToolName:    MCPElicitationApprovalTool,
+					ServerName:  eligErr.Challenge.ServerName,
+					Summary:     cmp.Or(eligErr.Challenge.Title, "Confirm "+eligErr.Challenge.FullToolName),
+					RiskLevel:   "mcp_elicitation",
+					ArgsJSON:    string(rawCh),
+					HITLReason:  "mcp_elicitation",
+					HITLRule:    "policy:mcp_elicitation=ask",
+					EffectClass: HITLClassExternalEffect,
 				}
 			}
 		}
@@ -5690,6 +5613,9 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 			TopicID:           opts.TopicID,
 			Source:            resumeSource,
 			TriggerSource:     opts.TriggerSource,
+			TriggerActor:      opts.TriggerActor,
+			TriggerDigestID:   opts.TriggerDigestID,
+			TriggerEventIDs:   opts.TriggerEventIDs,
 			Config:            liveCfg,
 			BypassHITL:        opts.AutoApprove,
 			ApprovedReplay:    true,
@@ -5731,6 +5657,9 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 		ReplyToID:           opts.ReplyToID,
 		AutoApprove:         opts.AutoApprove,
 		TriggerSource:       "approval",
+		TriggerActor:        opts.TriggerActor,
+		TriggerDigestID:     opts.TriggerDigestID,
+		TriggerEventIDs:     opts.TriggerEventIDs,
 		TriggerUserText:     toolSummary,
 		EphemeralToolResult: ephemeral,
 		InitialWidgets:      extraWidgets,
@@ -5777,12 +5706,43 @@ func (e *Engine) pauseForApprovalLockedFallback(ctx context.Context, ch Channel,
 		ArgsJSON:        aprErr.ArgsJSON,
 		Summary:         aprErr.Summary,
 		RiskLevel:       aprErr.RiskLevel,
+		HITLReason:      aprErr.HITLReason,
+		HITLRule:        aprErr.HITLRule,
+		HITLEffectClass: cmp.Or(aprErr.EffectClass, hitlEffectClassForRisk(aprErr.RiskLevel, aprErr.ToolName)),
+		TriggerSource:   opts.TriggerSource,
+		TriggerActor:    opts.TriggerActor,
+		TriggerDigestID: opts.TriggerDigestID,
+		TriggerEventIDs: opts.TriggerEventIDs,
 		UntrustedTurn:   opts.UntrustedEvent,
 		UntrustedEvents: approvalUntrustedEventsForTurn(opts),
 	})
 	if err != nil {
 		return err
 	}
+	trustVerdict := TrustVerdictTrusted
+	if opts.UntrustedEvent {
+		trustVerdict = TrustVerdictUntrusted
+	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		Stage:        DecisionStageHITL,
+		Outcome:      "hitl_ask",
+		ActorType:    ActorTypePolicy,
+		ActorID:      apr.HITLRule,
+		Reason:       cmp.Or(apr.HITLReason, "approval_required"),
+		ApprovalID:   apr.ID,
+		DigestID:     apr.TriggerDigestID,
+		RawEventID:   firstPositiveInt64(apr.TriggerEventIDs),
+		TopicID:      apr.TopicID,
+		ChannelID:    apr.ChannelID,
+		TrustVerdict: trustVerdict,
+		Metadata: map[string]any{
+			"tool_name":      apr.ToolName,
+			"risk_level":     apr.RiskLevel,
+			"effect_class":   apr.HITLEffectClass,
+			"trigger_source": apr.TriggerSource,
+			"trigger_actor":  apr.TriggerActor,
+		},
+	})
 	if aprErr.rawArgsJSON != "" {
 		e.rememberPendingOPArgs(apr.ID, aprErr.rawArgsJSON)
 	}

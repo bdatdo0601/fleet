@@ -616,9 +616,12 @@ func (e *Engine) authorizeHostExec(args map[string]any, rawArgs string, tctx *to
 		return false, newErr("action host_exec (host_exec) is denied by HITL policy", http.StatusForbidden)
 	}
 	return false, &approvalRequiredError{
-		ToolName:  "host_exec",
-		Summary:   formatHostExecSummary(meta),
-		RiskLevel: "host_exec",
-		ArgsJSON:  buildHostExecApprovalArgsJSON(args, rawArgs, meta),
+		ToolName:    "host_exec",
+		Summary:     formatHostExecSummary(meta),
+		RiskLevel:   "host_exec",
+		ArgsJSON:    buildHostExecApprovalArgsJSON(args, rawArgs, meta),
+		HITLReason:  dec.Reason,
+		HITLRule:    dec.Rule,
+		EffectClass: dec.EffectClass,
 	}
 }

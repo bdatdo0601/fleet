@@ -16,7 +16,6 @@ import type {
   DigestItem,
   InboxQueueItem,
   MuteRule,
-  NotifyJob,
 } from '../lib/types';
 import { createJsonSignal, setupFleetTestServer, testServer } from '../test-server.test-utils';
 import InboxView from './InboxView.svelte';
@@ -44,8 +43,6 @@ function buildAttentionResponse(feed: AttentionFeed) {
     approvals: feed.approvals ?? [],
     digest: feed.digest ?? [],
     mutes: feed.mutes ?? [],
-    notify_jobs: feed.notify_jobs ?? [],
-    retired_notify_jobs: feed.retired_notify_jobs ?? [],
     counts: feed.counts ?? {
       total:
         (feed.agents?.length ?? 0) +
@@ -56,9 +53,9 @@ function buildAttentionResponse(feed: AttentionFeed) {
       idle_agents: 0,
       topics: feed.topics?.length ?? 0,
       approvals: feed.approvals?.length ?? 0,
-      unread_digest: feed.digest?.length ?? 0,
-      read_digest: 0,
-      escalated_digest: 0,
+      open_digest: feed.digest?.length ?? 0,
+      notified_digest: 0,
+      investigating_digest: 0,
       handled_digest: 0,
       noise_digest: 0,
     },
@@ -144,26 +141,14 @@ describe('InboxView integration', () => {
           scope: 'global',
         },
       ],
-      notify_jobs: [
-        {
-          id: 'job-1',
-          title: 'Prod Error Watch',
-          description: 'Ping on 5xx spikes',
-          mode: 'event',
-          routing_action: 'notify',
-          channel_id: 'ops',
-          trigger_count: 2,
-        },
-      ],
-      retired_notify_jobs: [],
       counts: {
         total: 5,
         waiting_agents: 1,
         idle_agents: 1,
         topics: 1,
         approvals: 1,
-        unread_digest: 1,
-        read_digest: 0,
+        open_digest: 1,
+        handled_digest: 0,
       },
     };
 
@@ -236,9 +221,6 @@ describe('InboxView integration', () => {
 
     await fireEvent.click(screen.getByRole('tab', { name: /Preferences & Mutes/ }));
     expect(await screen.findByText('pattern:dependabot/*')).toBeTruthy();
-
-    await fireEvent.click(screen.getByRole('tab', { name: /Notify Jobs/ }));
-    expect(await screen.findByText('Prod Error Watch')).toBeTruthy();
 
     await fireEvent.click(screen.getByRole('button', { name: '← Back to Inbox' }));
     await screen.findByText('Post release note to #deployments');
@@ -605,203 +587,6 @@ describe('InboxView integration', () => {
     });
   });
 
-  it('validates, creates tiered notify jobs, and removes active or dismisses retired jobs', async () => {
-    const nowIso = new Date().toISOString();
-
-    let activeJobs: NotifyJob[] = [
-      {
-        id: 'job-existing',
-        title: 'Existing Deploy Watch',
-        description: 'Watch deploys',
-        mode: 'event',
-        routing_action: 'notify',
-        channel_id: 'general',
-        trigger_count: 1,
-      },
-    ];
-
-    let retiredJobs: NotifyJob[] = [
-      {
-        id: 'job-retired',
-        title: 'Old Release Check',
-        status: 'completed',
-        status_reason: 'Matched release v1.2',
-        updated_at: nowIso,
-      },
-    ];
-
-    const createJobSignal = createJsonSignal();
-    const deleteActiveSignal = createJsonSignal();
-    const deleteRetiredSignal = createJsonSignal();
-
-    testServer.use(
-      http.get('/v1/assistant/attention', () =>
-        buildAttentionResponse({
-          notify_jobs: activeJobs,
-          retired_notify_jobs: retiredJobs,
-        })
-      ),
-      http.post('/v1/assistant/notify-jobs', async ({ request }) => {
-        const body = await createJobSignal.record(request);
-        activeJobs = [
-          ...activeJobs,
-          {
-            id: 'job-created',
-            title: getStringProp(body, 'title'),
-            description: getStringProp(body, 'description'),
-            mode: getStringProp(body, 'mode') || 'event',
-            routing_action: getStringProp(body, 'routing_action') || 'notify',
-            evaluator: getStringProp(body, 'evaluator'),
-            match_query: getStringProp(body, 'match_query'),
-            topic_id: getStringProp(body, 'topic_id'),
-            channel_id: getStringProp(body, 'channel_id') || 'general',
-            priority: getStringProp(body, 'priority') || 'normal',
-            auto_complete: Boolean(body.auto_complete),
-            trigger_count: 0,
-          },
-        ];
-
-        return HttpResponse.json({ ok: true });
-      }),
-      http.delete('/v1/assistant/notify-jobs/job-existing', async ({ request }) => {
-        await deleteActiveSignal.record(request);
-        activeJobs = activeJobs.filter((j) => j.id !== 'job-existing');
-
-        return HttpResponse.json({ ok: true });
-      }),
-      http.delete('/v1/assistant/notify-jobs/job-retired', async ({ request }) => {
-        await deleteRetiredSignal.record(request);
-        retiredJobs = retiredJobs.filter((j) => j.id !== 'job-retired');
-
-        return HttpResponse.json({ ok: true });
-      })
-    );
-
-    render(ToastContainer);
-    render(ModalHost);
-    render(InboxView, { props: { initialTab: 'all' } });
-
-    await screen.findByText(
-      'Inbox clear — no approvals, sessions, action items, or digest updates need your attention.'
-    );
-    await fireEvent.click(screen.getByRole('button', { name: 'More Triage actions' }));
-    await fireEvent.click(screen.getByRole('menuitem', { name: /Notify Jobs/ }));
-
-    await screen.findByText('Existing Deploy Watch');
-    await fireEvent.click(screen.getByRole('button', { name: '+ Add Notify Job' }));
-
-    const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByRole('heading', { name: 'Add Notification Job' })).toBeTruthy();
-
-    await fireEvent.click(within(dialog).getByRole('button', { name: 'Create Notify Job' }));
-    await screen.findByText('Title and criteria description are required');
-    expect(within(dialog).getByRole('heading', { name: 'Add Notification Job' })).toBeTruthy();
-
-    await fireEvent.input(within(dialog).getByLabelText('Job Title'), {
-      target: { value: 'CI Failure Tiered Watch' },
-    });
-    await fireEvent.input(within(dialog).getByLabelText('Target Channel'), {
-      target: { value: 'work' },
-    });
-    await fireEvent.input(within(dialog).getByLabelText('Notification Criteria / Instructions'), {
-      target: { value: 'Notify when main CI fails' },
-    });
-    await fireEvent.change(within(dialog).getByLabelText('Mode'), {
-      target: { value: 'hybrid' },
-    });
-    await fireEvent.change(within(dialog).getByLabelText('Routing Action'), {
-      target: { value: 'wake' },
-    });
-    await fireEvent.input(within(dialog).getByLabelText('Sources (comma-separated, optional)'), {
-      target: { value: 'github, infra' },
-    });
-    await fireEvent.input(within(dialog).getByLabelText('Topic (optional)'), {
-      target: { value: 'auto' },
-    });
-    await fireEvent.input(within(dialog).getByLabelText('Tier-0 Query DSL (optional)'), {
-      target: { value: 'source:github event_type:check_run' },
-    });
-    await fireEvent.change(within(dialog).getByLabelText('Evaluator'), {
-      target: { value: 'haiku' },
-    });
-    await fireEvent.input(within(dialog).getByLabelText('Check Interval (minutes)'), {
-      target: { value: '15' },
-    });
-    await fireEvent.click(
-      within(dialog).getByLabelText(
-        'Always send summary on every tick (instead of notify-only-on-match)'
-      )
-    );
-    await fireEvent.input(within(dialog).getByLabelText('Debounce Window (seconds, optional)'), {
-      target: { value: '45' },
-    });
-    await fireEvent.input(within(dialog).getByLabelText('Duration Limit (hours, optional)'), {
-      target: { value: '12' },
-    });
-    await fireEvent.change(within(dialog).getByLabelText('Priority'), {
-      target: { value: 'urgent' },
-    });
-    await fireEvent.click(
-      within(dialog).getByLabelText(
-        'Auto-complete rule after first matching trigger (one-shot watch)'
-      )
-    );
-
-    await fireEvent.click(within(dialog).getByRole('button', { name: 'Create Notify Job' }));
-
-    const createdPayload = await createJobSignal.promise;
-    expect(createdPayload).toEqual({
-      title: 'CI Failure Tiered Watch',
-      description: 'Notify when main CI fails',
-      mode: 'hybrid',
-      routing_action: 'wake',
-      sources: ['github', 'infra'],
-      channel_id: 'work',
-      priority: 'urgent',
-      indefinite: false,
-      topic_id: 'auto',
-      match_query: 'source:github event_type:check_run',
-      evaluator: 'haiku',
-      debounce_seconds: 45,
-      auto_complete: true,
-      interval_minutes: 15,
-      always_notify: true,
-      duration_hours: 12,
-    });
-
-    await screen.findByText('Created notify job "CI Failure Tiered Watch"');
-    expect(await screen.findByText('CI Failure Tiered Watch')).toBeTruthy();
-
-    const activeCard = screen.getByText('Existing Deploy Watch').closest('article');
-    expect(activeCard).toBeInstanceOf(HTMLElement);
-
-    if (activeCard instanceof HTMLElement) {
-      await fireEvent.click(within(activeCard).getByRole('button', { name: 'Remove' }));
-    }
-
-    await deleteActiveSignal.promise;
-    await screen.findByText('Removed "Existing Deploy Watch"');
-    await waitFor(() => {
-      expect(screen.queryByText('Existing Deploy Watch')).toBeNull();
-    });
-
-    await fireEvent.change(screen.getByLabelText('Filter notify jobs'), {
-      target: { value: 'retired' },
-    });
-    await fireEvent.click(await screen.findByRole('button', { name: /Old Release Check/ }));
-    const retiredCard = screen.getByText('Old Release Check').closest('article');
-    expect(retiredCard).toBeInstanceOf(HTMLElement);
-
-    if (retiredCard instanceof HTMLElement) {
-      await fireEvent.click(within(retiredCard).getByRole('button', { name: 'Dismiss' }));
-    }
-
-    await deleteRetiredSignal.promise;
-    await waitFor(() => {
-      expect(screen.queryByText('Old Release Check')).toBeNull();
-    });
-  });
-
   it('opens fullscreen Inbox modal via openInboxModal while preserving caller routeCleanups', async () => {
     const nowIso = new Date().toISOString();
     const navigatedHashes: string[] = [];
@@ -929,7 +714,7 @@ describe('InboxView integration', () => {
         title: 'Earlier Escalated Digest',
         summary: 'Investigated deploy issue',
         source: 'infra',
-        status: 'escalated',
+        status: 'investigating',
         read_at: '2026-12-09T09:30:00Z',
         escalated_channel: 'work',
         escalated_topic_id: 'top-esc-1',
@@ -940,7 +725,7 @@ describe('InboxView integration', () => {
         title: 'Queued Escalation Digest',
         summary: 'Waiting in wakeup queue',
         source: 'github',
-        status: 'escalated',
+        status: 'investigating',
         read_at: '2026-12-09T09:15:00Z',
         escalated_channel: 'work',
         escalated_inbox_id: 77,
@@ -973,7 +758,7 @@ describe('InboxView integration', () => {
         title: 'Older Routine Digest',
         summary: 'Page 2 ledger item',
         source: 'slack',
-        status: 'read',
+        status: 'handled',
         read_at: '2026-12-08T08:00:00Z',
         updated_at: '2026-12-08T08:00:00Z',
       },
@@ -994,9 +779,9 @@ describe('InboxView integration', () => {
             idle_agents: 0,
             topics: 0,
             approvals: 0,
-            unread_digest: unreadDigest.length,
-            read_digest: ledgerItems.filter((d) => d.status !== 'noise').length,
-            escalated_digest: ledgerItems.filter((d) => d.status === 'escalated').length,
+            open_digest: unreadDigest.length,
+            notified_digest: 0,
+            investigating_digest: ledgerItems.filter((d) => d.status === 'investigating').length,
             handled_digest: ledgerItems.filter((d) => d.status === 'handled').length,
             noise_digest: ledgerItems.filter((d) => d.status === 'noise').length,
           },
@@ -1019,7 +804,7 @@ describe('InboxView integration', () => {
 
           if (found) {
             unreadDigest = unreadDigest.filter((d) => d.id !== id);
-            ledgerItems.unshift({ ...found, status: 'read', read_at: '2026-12-09T10:00:05Z' });
+            ledgerItems.unshift({ ...found, status: 'handled', read_at: '2026-12-09T10:00:05Z' });
           }
         }
 
@@ -1027,7 +812,7 @@ describe('InboxView integration', () => {
       }),
       http.get('/v1/assistant/digest', ({ request }) => {
         const url = new URL(request.url);
-        const status = url.searchParams.get('status') || 'unread';
+        const status = url.searchParams.get('status') || 'open';
         const before = url.searchParams.get('before') || '';
 
         digestQueries.push(url.search);
@@ -1036,16 +821,16 @@ describe('InboxView integration', () => {
 
         let byStatus = combined;
 
-        if (status === 'unread') {
+        if (status === 'open') {
           byStatus = unreadDigest;
         } else if (status !== 'all') {
           byStatus = combined.filter((d) => d.status === status);
         }
 
         const counts = {
-          unread_count: unreadDigest.length,
-          read_count: ledgerItems.filter((d) => d.status !== 'noise').length,
-          escalated_count: ledgerItems.filter((d) => d.status === 'escalated').length,
+          open_count: unreadDigest.length,
+          notified_count: 0,
+          investigating_count: ledgerItems.filter((d) => d.status === 'investigating').length,
           handled_count: ledgerItems.filter((d) => d.status === 'handled').length,
           noise_count: ledgerItems.filter((d) => d.status === 'noise').length,
         };
@@ -1074,7 +859,7 @@ describe('InboxView integration', () => {
         ledgerItems = ledgerItems.filter((d) => d.id !== 'dig-read-2');
 
         if (item) {
-          unreadDigest = [{ ...item, status: 'unread', read_at: undefined }, ...unreadDigest];
+          unreadDigest = [{ ...item, status: 'open', read_at: undefined }, ...unreadDigest];
         }
 
         return HttpResponse.json({ ok: true });
@@ -1101,7 +886,7 @@ describe('InboxView integration', () => {
     await vi.advanceTimersByTimeAsync(1500);
 
     expect(receiptPayloads).toHaveLength(0);
-    expect(within(unreadCard).queryByText('Read')).toBeNull();
+    expect(within(unreadCard).queryByText('Handled')).toBeNull();
     expect(unreadCard.className).toContain('border-l-accent');
 
     const statusSelect = screen.getByLabelText('Filter by status');
@@ -1109,8 +894,8 @@ describe('InboxView integration', () => {
     expect(await screen.findByText('Earlier Escalated Digest')).toBeTruthy();
     expect(digestQueries[0]).toContain('status=all');
 
-    const escBtn = screen.getByRole('button', { name: 'Escalated → #work' });
-    const queueBtn = screen.getByRole('button', { name: 'Sent to Inbox → #work' });
+    const escBtn = screen.getByRole('button', { name: 'Investigating → #work' });
+    const queueBtn = screen.getByRole('button', { name: 'Queued → #work' });
     expect(escBtn).toBeTruthy();
     expect(queueBtn).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Handled → #work' })).toBeTruthy();
@@ -1203,8 +988,8 @@ describe('InboxView integration', () => {
             idle_agents: 0,
             topics: 0,
             approvals: 0,
-            unread_digest: 0,
-            read_digest: 0,
+            open_digest: 0,
+            handled_digest: 0,
             queued_inbox: items.filter((it) => it.status === 'queued').length,
             running_inbox: 0,
           },

@@ -11,21 +11,17 @@
   import { isString, readErrorMessage } from "../../lib/decode";
   import type { InboxTriageSectionId } from "../../lib/inbox";
   import { appStore } from "../../lib/stores/app.svelte";
-  import type { AttentionFeed, MuteRule, NotifyJob } from "../../lib/types";
+  import type { AttentionFeed, MuteRule } from "../../lib/types";
   import Field from "../Field.svelte";
   import ActionSplitButton from "../ui/ActionSplitButton.svelte";
   import AlertBanner from "../ui/AlertBanner.svelte";
   import EmptyState from "../ui/EmptyState.svelte";
   import SubTabs from "../ui/SubTabs.svelte";
-  import InboxMutesSection from "./InboxMutesSection.svelte";
   import IngressRuleEditor from "./IngressRuleEditor.svelte";
-  import NotifyJobsSection from "./NotifyJobsSection.svelte";
   import TriageToolbar from "./TriageToolbar.svelte";
 
   interface Props {
     initialSection?: InboxTriageSectionId;
-    activeNotifyJobs?: NotifyJob[];
-    retiredNotifyJobs?: NotifyJob[];
     mutes?: MuteRule[];
     onNavigate?: (hash: string) => void;
     onChanged?: () => Promise<void> | void;
@@ -34,8 +30,6 @@
 
   let {
     initialSection = "cadence",
-    activeNotifyJobs = [],
-    retiredNotifyJobs = [],
     mutes = undefined,
     onNavigate = undefined,
     onChanged = undefined,
@@ -54,16 +48,12 @@
   let auxError = $state("");
   let savingSettings = $state(false);
   let savingPrefs = $state(false);
+  let unmutingId = $state("");
 
   const effectiveMutes = $derived(mutes !== undefined ? mutes : localMutes);
 
   const settingsTabs = $derived([
     { id: "cadence" as const, label: "Cadence & Rules" },
-    {
-      id: "notify" as const,
-      label: "Notify Jobs",
-      count: activeNotifyJobs.length > 0 ? activeNotifyJobs.length : null,
-    },
     {
       id: "prefs" as const,
       label: "Preferences & Mutes",
@@ -120,6 +110,7 @@
         mutes === undefined ? api<AttentionFeed>("GET", "/v1/assistant/attention") : Promise.resolve(null);
 
       const [prefsRes, attentionRes] = await Promise.all([prefsPromise, mutesPromise]);
+
       streamPrefs = prefsRes?.content || "";
 
       if (attentionRes) {
@@ -196,6 +187,24 @@
     }
   }
 
+  async function removeMuteRule(id: string) {
+    if (!id || unmutingId === id) {
+      return;
+    }
+
+    unmutingId = id;
+
+    try {
+      await api("DELETE", `/v1/assistant/mutes/${encodeURIComponent(id)}`);
+      appStore.toast("Mute removed", "ok");
+      await refreshAux();
+    } catch (err) {
+      appStore.toast(readErrorMessage(err, "Failed to remove mute rule"), "error");
+    } finally {
+      unmutingId = "";
+    }
+  }
+
   async function handleToolbarRefresh() {
     await onChanged?.();
   }
@@ -241,13 +250,7 @@
     }}
   />
 
-  {#if activeSection === "notify"}
-    <NotifyJobsSection
-      activeJobs={activeNotifyJobs}
-      retiredJobs={retiredNotifyJobs}
-      onChanged={onChanged}
-    />
-  {:else if loading}
+  {#if loading}
     <EmptyState description="Loading Triage settings…" />
   {:else if loadError}
     <AlertBanner variant="danger" role="alert">
@@ -261,7 +264,7 @@
         <div>
           <h4 class="m-0 text-[14px] font-semibold text-text">Triage Cadence &amp; Budgets</h4>
           <div class="text-xs text-text-soft">
-            Triage periodically reviews unread Digest items in batches and either posts a zero-turn briefing or spawns an investigation thread.
+            EDF Triage reviews open Digest items in priority-debounced batches and either sends a briefing, holds with bounded limits, or spawns an investigation thread.
           </div>
         </div>
         <ActionSplitButton
@@ -292,55 +295,44 @@
       </div>
 
       <div class="grid grid-cols-[repeat(auto-fit,minmax(min(210px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0">
-        <Field label="Trigger Mode">
+        <Field label="Fast Debounce (seconds)" hint="PRs, emails, Slack DMs/@mentions">
           {#snippet children(id)}
-            <select {id} bind:value={form.evTriageMode}>
-              <option value="debounce">Priority Debounce (realtime)</option>
-              <option value="interval">Fixed Interval</option>
-            </select>
+            <input {id} type="number" min="1" max="600" bind:value={form.evTriageFastDebounceSec} />
           {/snippet}
         </Field>
-        {#if form.evTriageMode === "interval"}
-          <Field label="Sweep Interval (minutes)">
-            {#snippet children(id)}
-              <input {id} type="number" min="1" max="1440" bind:value={form.evTriageIntervalMinutes} />
-            {/snippet}
-          </Field>
-          <Field label="Early-Trigger Salience Threshold">
-            {#snippet children(id)}
-              <input {id} type="number" min="0.1" max="100" step="0.5" bind:value={form.evTriageMinSalience} />
-            {/snippet}
-          </Field>
-        {:else}
-          <Field label="Fast Debounce (seconds)" hint="PRs, emails, Slack DMs/@mentions">
-            {#snippet children(id)}
-              <input {id} type="number" min="1" max="600" bind:value={form.evTriageFastDebounceSec} />
-            {/snippet}
-          </Field>
-          <Field label="Fast Max Wait (seconds)">
-            {#snippet children(id)}
-              <input {id} type="number" min="1" max="1800" bind:value={form.evTriageFastMaxWaitSec} />
-            {/snippet}
-          </Field>
-          <Field label="Bursty Debounce (seconds)" hint="Signal, iMessage, Slack channels">
-            {#snippet children(id)}
-              <input {id} type="number" min="1" max="600" bind:value={form.evTriageBurstyDebounceSec} />
-            {/snippet}
-          </Field>
-          <Field label="Bursty Max Wait (seconds)">
-            {#snippet children(id)}
-              <input {id} type="number" min="1" max="3600" bind:value={form.evTriageBurstyMaxWaitSec} />
-            {/snippet}
-          </Field>
-          <Field label="Briefing Merge Window (minutes)" hint="0 disables in-place briefing merge">
-            {#snippet children(id)}
-              <input {id} type="number" min="0" max="120" bind:value={form.evTriageBriefingMergeMins} />
-            {/snippet}
-          </Field>
-        {/if}
+        <Field label="Fast Max Wait (seconds)">
+          {#snippet children(id)}
+            <input {id} type="number" min="1" max="1800" bind:value={form.evTriageFastMaxWaitSec} />
+          {/snippet}
+        </Field>
+        <Field label="Bursty Debounce (seconds)" hint="Signal, iMessage, Slack channels">
+          {#snippet children(id)}
+            <input {id} type="number" min="1" max="600" bind:value={form.evTriageBurstyDebounceSec} />
+          {/snippet}
+        </Field>
+        <Field label="Bursty Max Wait (seconds)">
+          {#snippet children(id)}
+            <input {id} type="number" min="1" max="3600" bind:value={form.evTriageBurstyMaxWaitSec} />
+          {/snippet}
+        </Field>
+        <Field label="Briefing Merge Window (minutes)" hint="0 disables in-place briefing merge">
+          {#snippet children(id)}
+            <input {id} type="number" min="0" max="120" bind:value={form.evTriageBriefingMergeMins} />
+          {/snippet}
+        </Field>
         <Field label="Max Escalations / Hour">
           {#snippet children(id)}
             <input {id} type="number" min="1" max="200" bind:value={form.evTriageMaxEscalationsPerHour} />
+          {/snippet}
+        </Field>
+        <Field label="Max Holds per Digest" hint="Forces resolution after N deferrals">
+          {#snippet children(id)}
+            <input {id} type="number" min="1" max="20" bind:value={form.evTriageMaxHolds} />
+          {/snippet}
+        </Field>
+        <Field label="Max Hold Window (hours)">
+          {#snippet children(id)}
+            <input {id} type="number" min="1" max="72" bind:value={form.evTriageMaxHoldHours} />
           {/snippet}
         </Field>
         <Field label="Triage Model Override" hint="Blank uses configured fast model">
@@ -417,7 +409,9 @@
       class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-2 min-w-0"
     >
       <div class="flex items-center justify-between gap-2">
-        <h4 class="m-0 text-[14px] font-semibold text-text">Active Mutes</h4>
+        <h4 class="m-0 text-[14px] font-semibold text-text">
+          {effectiveMutes.length > 0 ? `Active Mutes (${effectiveMutes.length})` : "Active Mutes"}
+        </h4>
         <button type="button" class="btn btn-sm" onclick={() => void refreshAux()}>
           Refresh
         </button>
@@ -425,7 +419,34 @@
       {#if effectiveMutes.length === 0}
         <div class="text-xs text-text-soft">No active mute rules.</div>
       {:else}
-        <InboxMutesSection mutes={effectiveMutes} onRefresh={refreshAux} />
+        <ul class="m-0 p-0 list-none flex flex-col gap-1.5">
+          {#each effectiveMutes as rule (rule.id)}
+            <li class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-border-subtle bg-bg px-2.5 py-2 text-xs">
+              <div class="min-w-0 flex-1 flex flex-col gap-0.5">
+                <span class="font-mono text-text truncate">
+                  {rule.pattern
+                    ? `pattern:${rule.pattern}`
+                    : rule.subject
+                      ? `subject:${rule.subject}`
+                      : rule.actor || rule.source || rule.id}
+                </span>
+                {#if rule.reason || rule.until}
+                  <span class="text-text-soft">
+                    {[rule.reason, rule.until ? `until ${rule.until}` : ""].filter(Boolean).join(" · ")}
+                  </span>
+                {/if}
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm btn-danger"
+                disabled={unmutingId === rule.id}
+                onclick={() => void removeMuteRule(rule.id)}
+              >
+                Unmute
+              </button>
+            </li>
+          {/each}
+        </ul>
       {/if}
     </section>
   {/if}

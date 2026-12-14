@@ -567,6 +567,39 @@ func (d *RemoteFleetDeps) TriggerReleaseCheck(reason string) error {
 	return d.client.call(context.Background(), "/rpc/v1/deps/TriggerReleaseCheck", map[string]any{"reason": reason}, nil)
 }
 
+func (d *RemoteFleetDeps) RecordDeadEvent(ev events.DeadEvent) (events.DeadEvent, error) {
+	var out events.DeadEvent
+	return out, d.client.call(context.Background(), "/rpc/v1/deps/RecordDeadEvent", ev, &out)
+}
+
+func (d *RemoteFleetDeps) ListDeadEvents(f events.DeadEventFilter) ([]events.DeadEvent, error) {
+	var out []events.DeadEvent
+	return out, d.client.call(context.Background(), "/rpc/v1/deps/ListDeadEvents", f, &out)
+}
+
+func (d *RemoteFleetDeps) GetDeadEvent(id int64) (*events.DeadEvent, error) {
+	var out *events.DeadEvent
+	return out, d.client.call(context.Background(), "/rpc/v1/deps/GetDeadEvent", map[string]any{"id": id}, &out)
+}
+
+func (d *RemoteFleetDeps) MarkDeadEventStatus(id int64, status, note string) (events.DeadEvent, error) {
+	var out events.DeadEvent
+	return out, d.client.call(context.Background(), "/rpc/v1/deps/MarkDeadEventStatus", map[string]any{"id": id, "status": status, "note": note}, &out)
+}
+
+func (d *RemoteFleetDeps) GetConsumerCursor(consumerName string) (int64, bool, error) {
+	var out struct {
+		Cursor int64 `json:"cursor"`
+		Found  bool  `json:"found"`
+	}
+	err := d.client.call(context.Background(), "/rpc/v1/deps/GetConsumerCursor", map[string]any{"consumer_name": consumerName}, &out)
+	return out.Cursor, out.Found, err
+}
+
+func (d *RemoteFleetDeps) SetConsumerCursor(consumerName string, lastEventID int64) error {
+	return d.client.call(context.Background(), "/rpc/v1/deps/SetConsumerCursor", map[string]any{"consumer_name": consumerName, "last_event_id": lastEventID}, nil)
+}
+
 func (d *RemoteFleetDeps) TriggerPluginUpdateCheck(name, reason string) error {
 	return d.client.call(context.Background(), "/rpc/v1/deps/TriggerPluginUpdateCheck", map[string]any{"name": name, "reason": reason}, nil)
 }

@@ -13,6 +13,7 @@
   import type { ApprovalRecord } from "../../lib/types";
   import Badge from "../Badge.svelte";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
+  import ApprovalProvenanceBox from "./ApprovalProvenanceBox.svelte";
 
   interface Props {
     approval: ApprovalRecord;
@@ -192,6 +193,8 @@
     {#if approval.untrusted_turn && untrustedSummary}
       <div class="text-xs text-text-soft">Triggered by untrusted event: {untrustedSummary}</div>
     {/if}
+
+    <ApprovalProvenanceBox {approval} {onNavigate} />
 
     <div class="flex flex-wrap items-center gap-2 mt-0.5">
       {#if primaryApprove}

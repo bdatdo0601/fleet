@@ -4,7 +4,13 @@ import type { AgentSession, ApprovalRecord, ChatTopic, DigestItem } from './type
 
 export type InboxItemKind = 'approval' | 'session' | 'topic' | 'digest';
 
-export type InboxScopeFilter = 'attention' | 'all' | 'escalated' | 'handled' | 'noise';
+export type InboxScopeFilter =
+  | 'attention'
+  | 'all'
+  | 'notified'
+  | 'investigating'
+  | 'handled'
+  | 'noise';
 
 export type InboxSortKey = 'priority' | 'newest' | 'oldest';
 
@@ -84,11 +90,21 @@ function digestPriority(item: DigestItem) {
   const isRead = Boolean(item.read_at);
   const sev = (item.severity || '').toLowerCase();
 
-  if (st === 'noise' || st === 'handled' || st === 'dismissed' || (isRead && st !== 'escalated')) {
+  if (
+    st === 'noise' ||
+    st === 'handled' ||
+    (isRead && st !== 'investigating' && st !== 'notified')
+  ) {
     return 6;
   }
 
-  if (st === 'escalated' || sev === 'high' || sev === 'urgent' || sev === 'critical') {
+  if (
+    st === 'investigating' ||
+    st === 'notified' ||
+    sev === 'high' ||
+    sev === 'urgent' ||
+    sev === 'critical'
+  ) {
     return 3;
   }
 
@@ -103,7 +119,7 @@ function isDigestExpandedByDefault(item: DigestItem) {
     return false;
   }
 
-  return !st || st === 'unread' || st === 'escalated';
+  return !st || st === 'open' || st === 'notified' || st === 'investigating';
 }
 
 export interface BuildInboxStreamInput {

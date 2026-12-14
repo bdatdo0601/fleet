@@ -159,10 +159,9 @@ function buildTriageFormFields(evCfg: NonNullable<AssistantConfig['events']>) {
   return {
     evIngressRules,
     evTriageEnabled: evTriageCfg.enabled !== false,
-    evTriageMode: evTriageCfg.mode === 'interval' ? 'interval' : 'debounce',
-    evTriageIntervalMinutes: String(evTriageCfg.interval_minutes ?? 15),
     evTriageMaxEscalationsPerHour: String(evTriageCfg.max_escalations_per_hour ?? 12),
-    evTriageMinSalience: String(evTriageCfg.min_salience_early_trigger ?? 8),
+    evTriageMaxHolds: String(evTriageCfg.max_holds ?? 4),
+    evTriageMaxHoldHours: String(evTriageCfg.max_hold_hours ?? 6),
     evTriageFastDebounceSec: String(evTriageCfg.fast_debounce_seconds ?? 15),
     evTriageFastMaxWaitSec: String(evTriageCfg.fast_max_wait_seconds ?? 45),
     evTriageBurstyDebounceSec: String(evTriageCfg.bursty_debounce_seconds ?? 30),

@@ -223,7 +223,6 @@ export function dispatchStreamMetadataSSE(
 
       return;
     case 'timers_updated':
-    case 'notify_jobs_updated':
     case 'watch_created':
     case 'watch_deleted':
       deps.onSchedulesSSE?.(type, d);

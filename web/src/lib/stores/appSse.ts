@@ -159,8 +159,7 @@ export function handleSSEFrame(host: SseHostCallbacks, evType: string, payload: 
     evType === 'digest_updated' ||
     evType === 'inbox_updated' ||
     evType === 'channel_reset' ||
-    evType === 'timers_updated' ||
-    evType === 'notify_jobs_updated'
+    evType === 'timers_updated'
   ) {
     host.scheduleOverviewBadgeRefresh();
   }

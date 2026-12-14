@@ -345,7 +345,7 @@ func TestReadReceiptFrontierEscalationNotSuppressedByUserMessageWatermark(t *tes
 	})
 }
 
-func TestReadReceiptSuppressesTurnPingAndNotifyJobOutbox(t *testing.T) {
+func TestReadReceiptSuppressesTurnPing(t *testing.T) {
 	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
@@ -398,11 +398,6 @@ func TestReadReceiptSuppressesTurnPingAndNotifyJobOutbox(t *testing.T) {
 	opts := turnOptions{
 		TriggerSource: "web",
 		NotifyOnDone:  true,
-		MatchedNotifyJobs: []MatchedNotifyJob{{
-			ID:       "nj-1",
-			Title:    "Build Alert",
-			Priority: "urgent",
-		}},
 	}
 	pingSent := eng.mirrorTurnToDiscord(t.Context(), eng.Config(), *ch, opts, msg.ID, msg.Content, nil)
 	if pingSent {
@@ -420,12 +415,7 @@ func TestReadReceiptSuppressesTurnPingAndNotifyJobOutbox(t *testing.T) {
 		t.Fatalf("expected only one silent mirror post, got extra post %+v", p)
 	case <-time.After(100 * time.Millisecond):
 	}
-
-	// Notify job finalization should mark outbox delivered without pushing to Webhook Notifier.
-	eng.finalizeMatchedNotifyJobs(t.Context(), eng.Config(), *ch, opts, msg, pingSent)
-	if webhookCalls.Load() != 0 {
-		t.Fatalf("expected 0 webhook calls for already-read notify job response, got %d", webhookCalls.Load())
-	}
+	_ = webhookCalls.Load()
 }
 
 func TestReadReceiptSuppressesOutboxAndDispatchNotificationGate(t *testing.T) {

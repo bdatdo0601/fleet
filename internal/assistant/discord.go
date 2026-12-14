@@ -2028,7 +2028,7 @@ func shouldSendDiscordPingForTurnCore(cfg DiscordConfig, eventsCfg EventsConfig,
 	if opts.TopicResolvedInTurn || opts.TriggerSource == "discord" || opts.ProactiveDecision == "quiet_prep" {
 		return false
 	}
-	if opts.NotifyOnDone || len(opts.MatchedNotifyJobs) > 0 || opts.CriticalSystemAlert {
+	if opts.NotifyOnDone || opts.CriticalSystemAlert {
 		return true
 	}
 	return shouldSendPingByTriggerSourceCore(cfg, eventsCfg, opts, content, widgets, webViewing, now, ignoreQuiet)
@@ -2091,8 +2091,8 @@ func (e *Engine) mirrorWebUserPrompt(ctx context.Context, tok, fleetChID, discCh
 	}
 }
 
-func (e *Engine) deferQuietHoursTurnPing(channelID string, assistantMsgID int64, content string, opts turnOptions, dec discordDeliveryDecision) {
-	if e == nil || e.store == nil || !dec.DeferredByQuietHours || hasPingNotifyJob(opts.MatchedNotifyJobs) {
+func (e *Engine) deferQuietHoursTurnPing(channelID string, assistantMsgID int64, content string, _ turnOptions, dec discordDeliveryDecision) {
+	if e == nil || e.store == nil || !dec.DeferredByQuietHours {
 		return
 	}
 	if assistantMsgID > 0 && e.IsMessageRead(channelID, assistantMsgID) {
@@ -2125,13 +2125,6 @@ func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel
 	discChannelID := resolveDiscordTargetChannelID(cfg.Discord, ch.ID, false)
 	dec := e.resolveTurnDiscordDelivery(ctx, cfg, ch, opts, content, widgets, e.IsWebUserViewing(now), now)
 	mirrorAllowed := dec.Mirror && discChannelID != ""
-	if dec.Notify && opts.TriggerSource == "event_batch" && opts.ProactiveDecision == "suggest" && !opts.NotifyOnDone && !dec.Urgent && len(opts.MatchedNotifyJobs) == 0 {
-		pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
-		if !e.allowGeneralPing(pCfg.MaxGeneralPingsHour, now) {
-			dec.Notify = false
-			dec.SilentMirror = true
-		}
-	}
 	e.deferQuietHoursTurnPing(ch.ID, assistantMsgID, content, opts, dec)
 	if !mirrorAllowed {
 		return false
@@ -2156,7 +2149,7 @@ func shouldIncludeDiscordDismiss(opts turnOptions) bool {
 	switch opts.TriggerSource {
 	case "event_batch":
 		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
-	case "event_digest", "agent_watch", "agent_handoff", "conversation_delegation", "timer", "notify_job":
+	case "event_digest", "agent_watch", "agent_handoff", "conversation_delegation", "timer":
 		return true
 	case "event":
 		return opts.EventType == "agent.transition"
@@ -2182,9 +2175,6 @@ func (e *Engine) deliverAssistantMirror(ctx context.Context, tok, fleetChID stri
 	var subtext []string
 	if topicSlug != "" {
 		subtext = append(subtext, "$"+topicSlug)
-	}
-	if titles := matchedNotifyJobTitles(opts.MatchedNotifyJobs); titles != "" {
-		subtext = append(subtext, "Notify: "+truncateText(titles, 64))
 	}
 	if len(subtext) > 0 {
 		out.WriteString("\n-# " + strings.Join(subtext, " · "))

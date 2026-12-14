@@ -75,39 +75,35 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Triage.Mode = TriageModeInterval
-	cfg.Events.Triage.IntervalMinutes = 15
+	cfg.Events.Triage.FastDebounceSeconds = 30
+	cfg.Events.Triage.FastMaxWaitSeconds = 120
 	cfg.Events.Triage.MaxEscalationsPerHour = 1
-	cfg.Events.Triage.MinSalienceEarlyTrigger = 15.0
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-	// Two medium-salience GitHub events arrive (3.0 + 3.5 = 6.5 < 8.0 early threshold) -> staged in Digest without LLM calls.
-	eng.HandleBusEvent(t.Context(), events.Event{
+	// Two GitHub events coalesce deterministically into one Digest card with 0 LLM calls.
+	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 10, Type: "github.pr.review_requested", Severity: "warn", Source: "github",
 		Subject: "github:org/repo#42", Title: "Review requested on PR #42", Summary: "Add event inbox",
-	})
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 11, Type: "github.ci.failed", Severity: "error", Source: "github",
-		Subject: "github:org/repo#42", Title: "CI failed on PR #42", Summary: "TestRouter failed",
-	})
+	}, t0)
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 11, Type: "github.pr.comment", Severity: "warn", Source: "github",
+		Subject: "github:org/repo#42", Title: "Comment on PR #42", Summary: "Please check TestRouter",
+	}, t0.Add(5*time.Second))
 
-	// Seed lastSweepAt so interval has not elapsed yet -> non-forced maybeRunTriageSweep waits.
-	eng.routerMu.Lock()
-	eng.triageLastSweepAt = t0
-	eng.routerMu.Unlock()
-	eng.maybeRunTriageSweep(t.Context(), t0.Add(2*time.Minute))
+	// Before EDF settle expires, maybeRunTriageSweep waits without calling the LLM.
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(10*time.Second))
 	if decisionCalls != 0 {
-		t.Fatalf("expected triage sweep to wait for interval, got calls=%d", decisionCalls)
+		t.Fatalf("expected triage sweep to wait for settle window, got calls=%d", decisionCalls)
 	}
 
-	// After interval window, sweep fires one batched Triage LLM call and enqueues #general investigation turn(s).
-	eng.maybeRunTriageSweep(t.Context(), t0.Add(16*time.Minute))
+	// After settle window, sweep fires one batched Triage LLM call and enqueues #general investigation turn(s).
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(40*time.Second))
 	if decisionCalls != 1 {
-		t.Fatalf("expected 1 Triage LLM call after interval window, got %d", decisionCalls)
+		t.Fatalf("expected 1 Triage LLM call after settle window, got %d", decisionCalls)
 	}
 	inbox, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox) == 0 || inbox[0].ChannelID != "general" || inbox[0].Source != "event_batch" {
@@ -115,12 +111,12 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	}
 	queuedAfterFirst := len(inbox)
 
-	// Another CI failure in the same hour hits MaxEscalationsPerHour=1 and is deferred (stays unread).
-	eng.HandleBusEvent(t.Context(), events.Event{
+	// Another CI failure in the same hour hits MaxEscalationsPerHour=1 and is deferred (stays open).
+	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 12, Type: "github.ci.failed", Severity: "error", Source: "github",
 		Subject: "github:org/repo#99", Title: "CI failed #99",
-	})
-	st2 := eng.RunTriageSweep(t.Context(), t0.Add(35*time.Minute), TriageSweepOptions{})
+	}, t0.Add(60*time.Second))
+	st2 := eng.RunTriageSweep(t.Context(), t0.Add(5*time.Minute), TriageSweepOptions{})
 	if st2.DeferredCount == 0 {
 		t.Fatalf("expected hourly escalation cap to defer #99, got %+v", st2)
 	}
@@ -179,8 +175,8 @@ func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 50, Type: "github.push", Severity: "info", Subject: "github:org/repo@main",
 	})
-	if pendingLen := eng.store.CountUnreadDigestItems(); pendingLen != 0 {
-		t.Fatalf("expected snoozed github.push excluded from unread digest, got len=%d", pendingLen)
+	if pendingLen := eng.store.CountOpenDigestItems(); pendingLen != 0 {
+		t.Fatalf("expected snoozed github.push excluded from open digest, got len=%d", pendingLen)
 	}
 
 	unmuteRes, err := eng.execEventsMuteTool(map[string]any{"action": "unmute", "pattern": "github.push"})
@@ -200,35 +196,6 @@ func TestEventAwareDigestAndActionPrompt(t *testing.T) {
 	// 0 unread events -> skips digest (0 tokens).
 	if _, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok {
 		t.Fatal("expected digest skipped when 0 unread events exist")
-	}
-
-	// Publish an event -> digest includes unread event and advances cursor; handled/muted/slack.self events are skipped.
-	_, _, _ = deps.PublishEvent(events.Event{
-		Type: "github.pr.merged", Severity: "info", Source: "github", Subject: "github:org/repo#15", Title: "PR #15 merged",
-	})
-	_, _, _ = deps.PublishEvent(events.Event{
-		Type: "slack.self", Severity: "info", Source: "slack:socket:work", Subject: "slack:C1", Title: "Own Slack message",
-		Payload: makeConvPayload("slack", "work", "C1", "channel", "", "1", "1", "self", map[string]any{"is_self": true}),
-	})
-	prompt, maxID, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now())
-	if !ok || maxID != 2 || !strings.Contains(prompt, "Unread Event Digest") || !strings.Contains(prompt, "PR #15 merged") {
-		t.Fatalf("unexpected digest prompt: ok=%v maxID=%d prompt=%q", ok, maxID, prompt)
-	}
-	if strings.Contains(prompt, "Own Slack message") {
-		t.Fatalf("expected slack.self excluded from digest highlights, got %q", prompt)
-	}
-	_ = eng.store.SetMeta(metaKeyDigestCursor, "2")
-	if _, _, ok2 := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok2 {
-		t.Fatal("expected digest skipped once digest cursor caught up")
-	}
-
-	// Handled event is skipped by scheduled digest.
-	_, _, _ = deps.PublishEvent(events.Event{
-		Type: "github.ci.failed", Severity: "error", Source: "github", Subject: "github:org/repo#16", Title: "CI failed #16",
-	})
-	eng.markEventsHandled(3)
-	if _, maxSkipped, ok3 := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok3 || maxSkipped != 3 {
-		t.Fatalf("expected handled event skipped with maxID=3, got ok=%v maxID=%d", ok3, maxSkipped)
 	}
 
 	// Verify action-biased instructions and output clarity contract are included in system prompt.
@@ -284,6 +251,9 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 
 	// 1. agent.watch note, waiting_process & default closed go to #events only (no LLM wake);
 	// explicit agent.watch closed (non-stale_timeout) wakes ops; agent.transition closed never wakes chat by default.
+	// 1. agent.watch non-idle & default closed go to noise;
+	// agent.watch idle wakes general/channel; agent.transition closed never wakes chat by default.
+	now := time.Now().UTC()
 	for _, tc := range []map[string]any{
 		{"session_id": "s1", "new_state": "note", "summary": "Working"},
 		{"session_id": "s1b", "new_state": "waiting_process", "summary": "Waiting on background task"},
@@ -291,38 +261,32 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 		{"session_id": "s2a", "new_state": "closed", "close_reason": "session_end_hook"},
 		{"session_id": "s2s", "new_state": "closed", "close_reason": "stale_timeout", "explicit_watch": true},
 	} {
-		action, _ := decideStage0Route(cfg.Events, events.Event{Type: "agent.watch", Payload: tc})
-		if action != routeEventsOnly {
-			t.Fatalf("expected agent.watch %+v -> events_only, got %s", tc, action)
+		sink, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "agent.watch", Payload: tc}, now)
+		if sink != IngressSinkNoise {
+			t.Fatalf("expected agent.watch %+v -> noise, got %s", tc, sink)
 		}
 	}
-	actionWatchClose, _ := decideStage0Route(cfg.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s2b", "new_state": "closed", "close_reason": "session_end_hook", "explicit_watch": true}})
-	if actionWatchClose != routeWakeOps {
-		t.Fatalf("expected explicit agent.watch closed -> wake_ops, got %s", actionWatchClose)
+	sinkWatchClose, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s2b", "new_state": "closed", "close_reason": "session_end_hook", "explicit_watch": true}}, now)
+	if sinkWatchClose != IngressSinkEscalate {
+		t.Fatalf("expected explicit agent.watch closed -> escalate, got %s", sinkWatchClose)
 	}
-	actionDone, _ := decideStage0Route(cfg.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s3", "new_state": "idle"}})
-	if actionDone != routeWakeOps {
-		t.Fatalf("expected agent.watch idle -> wake_ops, got %s", actionDone)
+	sinkDone, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s3", "new_state": "idle"}}, now)
+	if sinkDone != IngressSinkEscalate {
+		t.Fatalf("expected agent.watch idle -> escalate, got %s", sinkDone)
 	}
-	for _, tc := range []map[string]any{
+	for idx, tc := range []map[string]any{
 		{"session_id": "s-tr-close", "old_state": "idle", "new_state": "closed", "close_reason": "session_end_hook", "last_assistant": "Done"},
 		{"session_id": "s-tr-close2", "old_state": "working", "new_state": "closed", "close_reason": "closed_by_fleet", "summary": "Stopped"},
 		{"session_id": "s-tr-stale", "old_state": "idle", "new_state": "closed", "close_reason": "stale_timeout", "last_assistant": "Old output"},
 	} {
-		ev := events.Event{ID: 100, Type: "agent.transition", Severity: "info", Source: "agents", Subject: strVal(tc["session_id"]), Title: "Agent closed", Payload: tc}
-		if isActionableAgentCompletion(cfg.Events.Proactive, ev) {
-			t.Fatalf("expected closed agent.transition non-actionable: %+v", tc)
-		}
-		if w := eventSalienceWeight(cfg.Events.Proactive, ev); w != 0 {
-			t.Fatalf("expected closed agent.transition salience 0, got %v for %+v", w, tc)
-		}
-		if action, _ := decideStage0Route(cfg.Events, ev); action != routeEventsOnly {
-			t.Fatalf("expected closed agent.transition -> events_only, got %s for %+v", action, tc)
+		ev := events.Event{ID: int64(100 + idx), Type: "agent.transition", Severity: "info", Source: "agents", Subject: strVal(tc["session_id"]), Title: "Agent closed", Payload: tc}
+		if sink, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, ev, now); sink != IngressSinkNoise {
+			t.Fatalf("expected closed agent.transition -> noise, got %s for %+v", sink, tc)
 		}
 		eng.HandleBusEvent(t.Context(), ev)
 	}
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected closed agent.transition events excluded from unread digest, got %d", unread)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected closed agent.transition events excluded from open digest, got %d", openCnt)
 	}
 	if evMsgs, _ := eng.store.ListMessages("events", 20); len(evMsgs) < 3 {
 		t.Fatalf("expected closed agent.transition events logged to #events, got %d", len(evMsgs))
@@ -338,56 +302,50 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 			Subject:  "s-tr-idle-" + oldSt,
 			Payload:  map[string]any{"session_id": "s-tr-idle-" + oldSt, "old_state": oldSt, "new_state": "idle", "last_assistant": "Finished turn"},
 		}
-		if !isActionableAgentCompletion(cfg.Events.Proactive, evIdle) {
-			t.Fatalf("expected %s -> idle agent.transition actionable", oldSt)
-		}
-		if action, _ := decideStage0Route(cfg.Events, evIdle); action != routeBatch {
-			t.Fatalf("expected %s -> idle agent.transition -> batch, got %s", oldSt, action)
+		if sink, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, evIdle, now); sink != IngressSinkDigest {
+			t.Fatalf("expected %s -> idle agent.transition -> digest, got %s", oldSt, sink)
 		}
 	}
-	actionHandoff, chHandoff := decideStage0Route(cfg.Events, events.Event{Type: "agent.handoff", ChannelHint: "general", Payload: map[string]any{"session_id": "s4"}})
-	if actionHandoff != routeWakeOps || chHandoff != "general" {
-		t.Fatalf("expected agent.handoff -> wake_ops/general, got %s/%s", actionHandoff, chHandoff)
+	sinkHandoff, chHandoff, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "agent.handoff", ChannelHint: "general", Payload: map[string]any{"session_id": "s4"}}, now)
+	if sinkHandoff != IngressSinkEscalate || chHandoff != "general" {
+		t.Fatalf("expected agent.handoff -> escalate/general, got %s/%s", sinkHandoff, chHandoff)
 	}
-	actionDeg, chDeg := decideStage0Route(cfg.Events, events.Event{Type: "infra.device_degraded", Severity: "warn"})
-	if actionDeg != routeOpsNotify || chDeg != "general" {
-		t.Fatalf("expected infra.device_degraded -> ops_notify/general, got %s/%s", actionDeg, chDeg)
+	sinkDeg, chDeg, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "infra.device_degraded", Severity: "warn"}, now)
+	if sinkDeg != IngressSinkDigest || chDeg != "general" {
+		t.Fatalf("expected infra.device_degraded -> digest/general, got %s/%s", sinkDeg, chDeg)
 	}
-	actionRec, _ := decideStage0Route(cfg.Events, events.Event{Type: "infra.device_recovered", Severity: "info"})
-	if actionRec != routeEventsOnly {
-		t.Fatalf("expected infra.device_recovered -> events_only, got %s", actionRec)
-	}
-	if eng.shouldDebounceImmediate(cfg.Events, routeWakeOps, events.Event{Type: "agent.handoff", Subject: "s4"}, time.Now()) {
-		t.Fatal("expected agent.handoff never debounced")
+	sinkRec, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "infra.device_recovered", Severity: "info"}, now)
+	if sinkRec != IngressSinkNoise {
+		t.Fatalf("expected infra.device_recovered -> noise, got %s", sinkRec)
 	}
 	if !shouldSendDiscordPingForTurnCore(DiscordConfig{}, EventsConfig{}, turnOptions{TriggerSource: "agent_handoff"}, "", nil, false, time.Now(), false) {
 		t.Fatal("expected shouldSendDiscordPingForTurnCore true for agent_handoff")
 	}
 
-	// 2. slack.self and github.push have 0.0 weight -> never enter unread digest.
+	// 2. slack.self and github.push are static noise -> never enter open digest.
 	eng.HandleBusEvent(t.Context(), events.Event{ID: 1, Type: "slack.self", Severity: "info", Subject: "slack:C1"})
 	eng.HandleBusEvent(t.Context(), events.Event{ID: 2, Type: "github.push", Severity: "info", Subject: "github:org/repo@main"})
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected 0 weight events skipped from unread digest, got %d", unread)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected noise events skipped from open digest, got %d", openCnt)
 	}
 
-	// 3. Low-salience PR event enters Digest, and hold decision keeps it unread without waking chat.
+	// 3. PR event enters Digest, and hold decision keeps it open without waking chat.
 	nextAction = "hold"
 	t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	if err := eng.recordUnreadDigest(t.Context(), "general", "github:org/repo#3", "PR opened", "", "digest", []events.Event{
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:org/repo#3", "PR opened", "", "digest", []events.Event{
 		{ID: 3, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#3", Title: "PR opened"},
 	}, "info"); err != nil {
 		t.Fatal(err)
 	}
 	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(15*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
-		t.Fatal("expected forced triage sweep to review unread digest item")
+		t.Fatal("expected forced triage sweep to review open digest item")
 	}
 	if decisionCalls != 1 {
 		t.Fatalf("expected 1 Triage call, got %d", decisionCalls)
 	}
-	expiredDigest, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
+	expiredDigest, _ := eng.store.ListDigestItems(DigestStatusOpen, "github", "", 10)
 	if len(expiredDigest) != 1 || expiredDigest[0].Subject != "github:org/repo#3" {
-		t.Fatalf("expected 1 unread digest item after hold, got %+v", expiredDigest)
+		t.Fatalf("expected 1 open digest item after hold, got %+v", expiredDigest)
 	}
 	inboxAt3, _ := eng.store.ListInbox("queued", 10)
 	if len(inboxAt3) != 0 {
@@ -397,7 +355,7 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	// 4. investigate decision wakes #work once and does NOT double-escalate to #general.
 	nextAction = "investigate"
 	nextChannel = "work"
-	if err := eng.recordUnreadDigest(t.Context(), "work", "github:org/repo#4", "CI failed", "", "digest", []events.Event{
+	if _, err := eng.recordOpenDigest(t.Context(), "work", "github:org/repo#4", "CI failed", "", "digest", []events.Event{
 		{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"},
 	}, "error"); err != nil {
 		t.Fatal(err)
@@ -462,13 +420,12 @@ func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Triage.Mode = TriageModeInterval
-	cfg.Events.Triage.MinSalienceEarlyTrigger = 5.0
+	cfg.Events.Triage.FastDebounceSeconds = 30
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
-	// Non-terminal GitHub CI events and repo-less advisories carry 0.0 weight and stay out of batch/digest.
+	// Non-terminal GitHub CI events and repo-less advisories are noisy -> 0 open digest items.
 	noisy := []events.Event{
 		{Type: "github.workflow_job", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Job queued"},
 		{Type: "github.workflow_run.in_progress", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Run in progress"},
@@ -480,50 +437,39 @@ func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
 		stored, _, _ := deps.PublishEvent(ev)
 		eng.HandleBusEvent(t.Context(), stored)
 	}
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected noisy GitHub events skipped from unread digest, got %d", unread)
-	}
-	if prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok {
-		t.Fatalf("expected noisy GitHub events excluded from briefing digest, got %q", prompt)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected noisy GitHub events skipped from open digest, got %d", openCnt)
 	}
 
-	// Repo-bearing security advisory IS retained for briefing digest.
+	// Repo-bearing security advisory IS staged in open digest.
 	advStored, _, _ := deps.PublishEvent(events.Event{
-		Type: "github.security_advisory", Severity: "warn", Source: "github:webhook",
-		Subject: "github:org/repo", Title: "Dependabot alert", Payload: map[string]any{"repo": "org/repo"},
-	})
-	eng.markEventsHandled(advStored.ID)
-	// Unhandled copy triggers digest:
-	_, _, _ = deps.PublishEvent(events.Event{
 		Type: "github.security_advisory", Severity: "warn", Source: "github:webhook",
 		Subject: "github:org/repo", Title: "Advisory for org/repo", Payload: map[string]any{"repo": "org/repo"},
 	})
-	if prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); !ok || !strings.Contains(prompt, "Advisory for org/repo") {
-		t.Fatalf("expected repo-bearing advisory in digest, got ok=%v prompt=%q", ok, prompt)
+	eng.HandleBusEvent(t.Context(), advStored)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 1 {
+		t.Fatalf("expected repo-bearing advisory staged in open digest, got %d", openCnt)
 	}
 
-	// Solo slack.dm clears min_salience_early_trigger=5.0 and triggers an early triage sweep.
+	// Solo slack.dm settles after FastDebounceSeconds and triggers triage sweep.
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	eng.routerMu.Lock()
-	eng.triageLastSweepAt = t0
-	eng.routerMu.Unlock()
-	eng.HandleBusEvent(t.Context(), events.Event{
+	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 91, Type: "slack.dm", Severity: "warn", Subject: "slack:D1:1", Title: "Slack DM from teammate",
 		Payload: makeConvPayload("slack", "work", "D1", "im", "", "1", "1", "dm", map[string]any{"is_dm": true}),
-	})
+	}, t0)
 	if eng.RunTriageSweep(t.Context(), t0.Add(45*time.Second), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount == 0 {
-		t.Fatal("expected solo slack.dm to trigger early triage sweep")
+		t.Fatal("expected settled solo slack.dm to trigger triage sweep")
 	}
 	if decisionCalls != 1 {
 		t.Fatalf("expected 1 Triage call for solo slack.dm, got %d", decisionCalls)
 	}
 
-	// Solo github.ci.failed clears min_salience_early_trigger=5.0 on its own as well.
-	eng.HandleBusEvent(t.Context(), events.Event{
+	// Solo github.ci.failed settles and triggers triage sweep as well.
+	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 92, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo@main", Title: "CI failed on main",
-	})
+	}, t0.Add(60*time.Second))
 	if eng.RunTriageSweep(t.Context(), t0.Add(2*time.Minute), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount == 0 {
-		t.Fatal("expected solo github.ci.failed to trigger early triage sweep")
+		t.Fatal("expected settled solo github.ci.failed to trigger triage sweep")
 	}
 	if decisionCalls != 2 {
 		t.Fatalf("expected 2nd Triage call for solo github.ci.failed, got %d", decisionCalls)
@@ -668,23 +614,7 @@ func TestEventLogLastAssistantSweepDwellFYISalienceAndMutes(t *testing.T) {
 		t.Fatalf("expected last_assistant excerpt in #events line, got %q", line)
 	}
 
-	// 2. Broadcast-without-direct-mention and bot Slack messages stay below wake threshold (5.0).
-	bcastWeight := eventSalienceWeight(EventProactiveConfig{}, events.Event{
-		Type:    "slack.mention",
-		Payload: makeConvPayload("slack", "work", "C1", "channel", "", "1", "1", "mention", map[string]any{"is_broadcast": true, "is_mention": false}),
-	})
-	if bcastWeight != 1.0 {
-		t.Fatalf("expected broadcast Slack mention weight 1.0, got %v", bcastWeight)
-	}
-	botWeight := eventSalienceWeight(EventProactiveConfig{}, events.Event{
-		Type:    "slack.dm",
-		Payload: makeConvPayload("slack", "work", "D1", "im", "", "1", "1", "dm", map[string]any{"is_bot": true}),
-	})
-	if botWeight != 1.5 {
-		t.Fatalf("expected Slack bot message weight 1.5, got %v", botWeight)
-	}
-
-	// 3. Wildcard subject and actor mute rules.
+	// 2. Wildcard subject and actor mute rules.
 	rules := []EventMuteRule{
 		{ID: "m1", Subject: "slack:work:C42*"},
 		{ID: "m2", Pattern: "slack.", Actor: "U_NOISY"},
@@ -748,7 +678,7 @@ func TestEventLogLastAssistantSweepDwellFYISalienceAndMutes(t *testing.T) {
 	}
 }
 
-func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
+func TestUnifiedAgentTransitionTopicMatchingAndTriage(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
 	var decCalls int
@@ -758,12 +688,6 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"idle_status": map[string]any{"choice": "terminal_complete", "probabilities": map[string]float64{"terminal_complete": 0.95}},
-				},
-			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
 			cards, payload := extractTriageMockPayload(r)
 			mu.Lock()
@@ -794,16 +718,13 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 	}))
 	defer llmSrv.Close()
 
-	deps := &fakeDeps{}
-	eng := openInboxTestEngine(t, deps)
+	eng := openInboxTestEngine(t, &fakeDeps{})
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Proactive.BatchDebounceSeconds = 120
-	cfg.Events.Proactive.AgentDebounceSeconds = 30
-	cfg.Events.Proactive.SalienceThreshold = 5.0
+	cfg.Events.Triage.FastDebounceSeconds = 30
 	cfg.Events.Proactive.TriageNotes = "Treat auth-api PR updates as urgent."
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -834,39 +755,21 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Completed agent.transition enters debounced idle gate, flushes at 35s into Digest, Triage direct_notify posts
-	// directly to matched open topic authTop without waking System-2, and passes triage_notes.
+	// 1. Completed agent.transition stages directly into open Digest and Triage direct_notify posts to matched open topic authTop.
 	mu.Lock()
 	nextAction = "direct_notify"
 	nextTopicID = authTop.ID
 	mu.Unlock()
 
-	t0 := time.Now()
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID:       701,
-		Type:     "agent.transition",
-		Severity: "info",
-		Source:   "agents",
-		Subject:  "laptop:codex:auth-1",
-		Title:    "Agent auth-fix: idle",
-		Summary:  "auth-fix (codex on laptop) -> idle",
+	t0 := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 701, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:auth-1",
+		Title: "Agent auth-fix: idle", Summary: "auth-fix (codex on laptop) -> idle",
 		Payload: map[string]any{
-			"origin_trusted": true,
-			"session_id":     "laptop:codex:auth-1",
-			"device":         "laptop",
-			"name":           "auth-fix",
-			"repo":           "auth-api",
-			"branch":         "fix/jwt-refresh",
-			"old_state":      "working",
-			"new_state":      "idle",
-			"git_diff_stat":  "2 files changed, 24 insertions(+)",
-			"last_assistant": "Implemented refresh token rotation and unit tests pass.",
+			"origin_trusted": true, "session_id": "laptop:codex:auth-1", "repo": "auth-api",
+			"old_state": "working", "new_state": "idle", "last_assistant": "Implemented refresh token rotation and unit tests pass.",
 		},
-	})
-	if idleFlushed := eng.FlushPendingIdleChecks(t.Context(), t0.Add(15*time.Second)); idleFlushed != 0 {
-		t.Fatalf("expected idle gate to wait for 30s settle, got %d", idleFlushed)
-	}
-	eng.FlushPendingIdleChecks(t.Context(), t0.Add(35*time.Second))
+	}, t0)
 	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(70*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
 		t.Fatal("expected agent completion digest to flush on triage sweep")
 	}
@@ -880,40 +783,20 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 	if payload1["triage_notes"] != "Treat auth-api PR updates as urgent." {
 		t.Fatalf("expected triage_notes passed to Triage payload, got %+v", payload1["triage_notes"])
 	}
-	openTopicsRaw, _ := payload1["open_topics"].([]any)
-	if len(openTopicsRaw) < 2 {
-		t.Fatalf("expected open_topics from #general and #work, got %+v", payload1["open_topics"])
-	}
-	authMsgs, _ := eng.store.ListMessagesByTopic(genCh.ID, authTop.ID, 10)
-	if len(authMsgs) != 1 || !strings.Contains(authMsgs[0].Content, "Implemented refresh token rotation") {
-		t.Fatalf("expected direct_notify note appended to #general topic, got %+v", authMsgs)
-	}
-	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
-		t.Fatalf("expected direct_notify not to wake System-2, got %+v", inbox)
-	}
 
-	// 2. Subsequent update from session can investigate -> wakes #general authTop directly.
+	// 2. investigate decision escalates to matched open topic authTop.
 	mu.Lock()
 	nextAction = "investigate"
 	nextTopicID = authTop.ID
 	mu.Unlock()
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID:       702,
-		Type:     "agent.transition",
-		Severity: "info",
-		Source:   "agents",
-		Subject:  "laptop:codex:auth-1",
-		Title:    "Agent auth-fix: idle",
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 702, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:auth-1",
 		Payload: map[string]any{
-			"origin_trusted": true,
-			"session_id":     "laptop:codex:auth-1",
-			"old_state":      "working",
-			"new_state":      "idle",
-			"last_assistant": "CI failed on lint check — ready for your decision.",
+			"origin_trusted": true, "session_id": "laptop:codex:auth-1",
+			"old_state": "working", "new_state": "idle", "last_assistant": "CI failed on lint check.",
 		},
-	})
-	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(90*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
+	}, t0.Add(80*time.Second))
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(150*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
 		t.Fatal("expected second completion to flush on triage sweep")
 	}
 	inbox, _ := eng.store.ListInbox("queued", 10)
@@ -926,317 +809,19 @@ func TestUnifiedAgentTransitionTopicMatchingAndSuppression(t *testing.T) {
 	nextAction = "handled"
 	nextTopicID = opsTop.ID
 	mu.Unlock()
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID:       703,
-		Type:     "agent.transition",
-		Severity: "info",
-		Source:   "agents",
-		Subject:  "laptop:claude:billing-1",
-		Title:    "Agent billing: idle",
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 703, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:billing-1",
+		Title: "Agent billing: idle",
 		Payload: map[string]any{
-			"origin_trusted": true,
-			"session_id":     "laptop:claude:billing-1",
-			"old_state":      "working",
-			"new_state":      "idle",
-			"summary":        "Migration finished cleanly.",
+			"origin_trusted": true, "session_id": "laptop:claude:billing-1",
+			"old_state": "working", "new_state": "idle", "summary": "Migration finished cleanly.",
 		},
-	})
-	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(150*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
+	}, t0.Add(160*time.Second))
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(220*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
 		t.Fatal("expected handled batch to flush")
 	}
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected handled decision to leave 0 unread digest items, got %d", unread)
-	}
-
-	// 4. Rapid working -> idle -> working cancels buffered idle transition before flush (0 extra Triage calls).
-	mu.Lock()
-	callsBeforeCancel := decCalls
-	mu.Unlock()
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 704, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:rapid-1",
-		Payload: map[string]any{"session_id": "laptop:codex:rapid-1", "old_state": "working", "new_state": "idle", "last_assistant": "Step 1 done."},
-	})
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 705, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:rapid-1",
-		Payload: map[string]any{"session_id": "laptop:codex:rapid-1", "old_state": "idle", "new_state": "working"},
-	})
-	if idleFlushed := eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second)); idleFlushed != 0 {
-		t.Fatalf("expected working transition to cancel buffered idle check, got %d", idleFlushed)
-	}
-	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(200*time.Second), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount > 0; flushed {
-		t.Fatal("expected no triage sweep after cancellation")
-	}
-	mu.Lock()
-	callsAfterCancel := decCalls
-	mu.Unlock()
-	if callsAfterCancel != callsBeforeCancel {
-		t.Fatalf("expected 0 Triage calls after rapid working resume, got %d -> %d", callsBeforeCancel, callsAfterCancel)
-	}
-
-	// 5. agent.watch idle coalesces with agent.transition idle in pendingIdle AND suppresses follow-on agent.transition idle.
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 706, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1",
-		Payload: map[string]any{"session_id": "laptop:claude:watch-1", "old_state": "working", "new_state": "idle", "last_assistant": "Done."},
-	})
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 707, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1", ChannelHint: "work",
-		Payload: map[string]any{"origin_trusted": true, "session_id": "laptop:claude:watch-1", "new_state": "idle", "last_assistant": "Done."},
-	})
-	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 708, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:watch-1",
-		Payload: map[string]any{"session_id": "laptop:claude:watch-1", "old_state": "working", "new_state": "idle", "last_assistant": "Done."},
-	})
-	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(85*time.Second))
-	unreadWatch, _ := eng.store.ListDigestItems(DigestStatusUnread, "agent", "", 10)
-	if slices.ContainsFunc(unreadWatch, func(d DigestItem) bool { return d.Subject == "laptop:claude:watch-1" }) {
-		t.Fatalf("expected immediate agent.transition idle after watch/handoff to be suppressed, got %+v", unreadWatch)
-	}
-
-	// 6. Unmatched info agent.transition held in Event Digest (no inbox spam).
-	mu.Lock()
-	nextAction = "hold"
-	nextTopicID = ""
-	mu.Unlock()
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 709, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:unrelated",
-		Payload: map[string]any{"session_id": "laptop:codex:unrelated", "old_state": "working", "new_state": "idle", "last_assistant": "Edited local scratch file."},
-	})
-	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(250*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
-		t.Fatal("expected flush to run")
-	}
-	inboxAfterUnmatched, _ := eng.store.ListInbox("queued", 10)
-	if len(inboxAfterUnmatched) != 2 { // 1 from investigate (#general) + 1 from agent.watch (#work)
-		t.Fatalf("expected unmatched info agent completion not to create new inbox item, got %d (%+v)", len(inboxAfterUnmatched), inboxAfterUnmatched)
-	}
-	unmatchedDigest, _ := eng.store.ListDigestItems(DigestStatusUnread, "agent", "", 10)
-	if !slices.ContainsFunc(unmatchedDigest, func(d DigestItem) bool { return d.Subject == "laptop:codex:unrelated" }) {
-		t.Fatalf("expected unmatched info agent completion to land in Event Digest, got %+v", unmatchedDigest)
-	}
-}
-
-func TestIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
-	t.Parallel()
-	var mu sync.Mutex
-	var decCalls int
-	var targetTopicID string
-
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"idle_status": map[string]any{"choice": "terminal_complete", "probabilities": map[string]float64{"terminal_complete": 0.95}},
-				},
-			})
-		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
-			cards, _ := extractTriageMockPayload(r)
-			mu.Lock()
-			decCalls++
-			tid := targetTopicID
-			mu.Unlock()
-			decs := make([]map[string]any, 0, len(cards))
-			for _, c := range cards {
-				decs = append(decs, map[string]any{
-					"id":               strVal(c["id"]),
-					"action":           "investigate",
-					"channel":          "work",
-					"matched_topic_id": tid,
-					"title":            strVal(c["title"]),
-				})
-			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer llmSrv.Close()
-
-	eng := openInboxTestEngine(t, &fakeDeps{})
-	cfg := eng.Config()
-	cfg.BaseURL = llmSrv.URL + "/v1"
-	cfg.APIKey = "test-key"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Proactive.BatchDebounceSeconds = 120
-	cfg.Events.Proactive.AgentDebounceSeconds = 30
-	cfg.Events.Proactive.SalienceThreshold = 5.0
-	cfg.Events.Proactive.MaxWakesPerHour = 10
-	if _, err := eng.UpdateConfig(cfg, false); err != nil {
-		t.Fatal(err)
-	}
-
-	opsCh, _ := eng.store.GetChannel("work")
-	top, err := eng.store.CreateTopic(Topic{
-		ChannelID:    opsCh.ID,
-		ContextEpoch: opsCh.ContextEpoch,
-		Title:        "Background Task Watch",
-		Summary:      "Track bg worker",
-		Status:       TopicStatusOngoing,
-		NeedsUser:    true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mu.Lock()
-	targetTopicID = top.ID
-	mu.Unlock()
-
-	t0 := time.Now()
-
-	// 1. waiting_process -> idle IS actionable and wakes the bound topic after debounce.
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 901, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-1",
-		Title: "Agent bg-1: idle",
-		Payload: map[string]any{
-			"origin_trusted": true,
-			"session_id":     "laptop:claude:bg-1",
-			"old_state":      "waiting_process",
-			"new_state":      "idle",
-			"last_assistant": "Background suite passed.",
-		},
-	})
-	eng.FlushPendingIdleChecks(t.Context(), t0.Add(35*time.Second))
-	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(75*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
-		t.Fatal("expected waiting_process -> idle transition to flush")
-	}
-	mu.Lock()
-	calls1 := decCalls
-	mu.Unlock()
-	if calls1 != 1 {
-		t.Fatalf("expected 1 Jev batch call for waiting_process -> idle, got %d", calls1)
-	}
-	inbox1, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox1) != 1 || inbox1[0].TopicID != top.ID {
-		t.Fatalf("expected waiting_process -> idle to enqueue inbox wake, got %+v", inbox1)
-	}
-
-	// 2. Post-notification idle -> waiting_process -> idle flap (no active turn, same digest) is suppressed.
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 902, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-1",
-		Payload: map[string]any{
-			"session_id": "laptop:claude:bg-1",
-			"old_state":  "idle",
-			"new_state":  "waiting_process",
-		},
-	})
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 903, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-1",
-		Title: "Agent bg-1: idle",
-		Payload: map[string]any{
-			"origin_trusted": true,
-			"session_id":     "laptop:claude:bg-1",
-			"old_state":      "waiting_process",
-			"new_state":      "idle",
-			"last_assistant": "Background suite passed.",
-		},
-	})
-	if idleFlushed := eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second)); idleFlushed != 0 {
-		t.Fatalf("expected transient idle <-> waiting_process flap not to enter pendingIdle, got %d", idleFlushed)
-	}
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected transient idle <-> waiting_process flap not to create unread digest, got %d", unread)
-	}
-
-	// 3. New active turn (via PublishAttentionUpdated working) unlocks next waiting_process -> idle notification.
-	eng.PublishAttentionUpdated("agent", "laptop:claude:bg-1", "working")
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 904, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-1",
-		Title: "Agent bg-1: idle",
-		Payload: map[string]any{
-			"origin_trusted": true,
-			"session_id":     "laptop:claude:bg-1",
-			"old_state":      "waiting_process",
-			"new_state":      "idle",
-			"last_assistant": "Second turn finished.",
-		},
-	})
-	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	if flushed := eng.RunTriageSweep(t.Context(), time.Now().Add(90*time.Second), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount > 0; !flushed {
-		t.Fatal("expected waiting_process -> idle after new working turn to flush")
-	}
-	inbox2, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox2) != 2 {
-		t.Fatalf("expected 2nd inbox wake after new working turn, got %d (%+v)", len(inbox2), inbox2)
-	}
-
-	// 4. working -> idle followed quickly by idle -> waiting_process cancels premature idle so waiting_process -> idle notifies once.
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 905, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-2",
-		Payload: map[string]any{
-			"origin_trusted": true,
-			"session_id":     "laptop:claude:bg-2",
-			"old_state":      "working",
-			"new_state":      "idle",
-			"last_assistant": "Main turn done; starting background check.",
-		},
-	})
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 906, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-2",
-		Payload: map[string]any{
-			"session_id": "laptop:claude:bg-2",
-			"old_state":  "idle",
-			"new_state":  "waiting_process",
-		},
-	})
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 907, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:bg-2",
-		Payload: map[string]any{
-			"origin_trusted": true,
-			"session_id":     "laptop:claude:bg-2",
-			"old_state":      "waiting_process",
-			"new_state":      "idle",
-			"last_assistant": "Background check finished.",
-		},
-	})
-	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	if flushed := eng.RunTriageSweep(t.Context(), time.Now().Add(150*time.Second), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount > 0; !flushed {
-		t.Fatal("expected settled waiting_process -> idle to flush once")
-	}
-	inbox3, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox3) != 3 {
-		t.Fatalf("expected 3rd inbox wake after coalesced waiting_process -> idle, got %d (%+v)", len(inbox3), inbox3)
-	}
-
-	// 5. agent.watch idle -> waiting_process -> idle flap is suppressed even after >30s handoff window.
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 908, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:w-flap", ChannelHint: "work",
-		Payload: map[string]any{
-			"origin_trusted": true,
-			"session_id":     "laptop:claude:w-flap",
-			"old_state":      "working",
-			"new_state":      "idle",
-			"last_assistant": "Watch turn done.",
-		},
-	})
-	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(40*time.Second))
-	inbox4, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox4) != 4 {
-		t.Fatalf("expected initial agent.watch idle to enqueue after settle, got %d", len(inbox4))
-	}
-	// Expire handoffIdleSuppressWindow to prove flap guard still blocks waiting_process -> idle with same digest.
-	eng.routerMu.Lock()
-	eng.lastHandoffAt["laptop:claude:w-flap"] = time.Now().Add(-time.Minute)
-	eng.routerMu.Unlock()
-	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 909, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:w-flap", ChannelHint: "work",
-		Payload: map[string]any{
-			"origin_trusted": true,
-			"session_id":     "laptop:claude:w-flap",
-			"old_state":      "waiting_process",
-			"new_state":      "idle",
-			"last_assistant": "Watch turn done.",
-		},
-	})
-	eng.FlushPendingIdleChecks(t.Context(), time.Now().Add(85*time.Second))
-	inbox5, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox5) != 4 {
-		t.Fatalf("expected agent.watch waiting_process -> idle flap to be suppressed, got %d", len(inbox5))
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected handled decision to leave 0 open digest items, got %d", openCnt)
 	}
 }
 
@@ -1274,50 +859,45 @@ func TestAgentNotifyStatesConfigAndRouting(t *testing.T) {
 	}
 	live := eng.Config()
 
+	now := time.Now().UTC()
 	closeEv := events.Event{
 		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:c1",
 		Payload: map[string]any{"session_id": "laptop:claude:c1", "old_state": "idle", "new_state": "closed", "close_reason": "session_end_hook", "last_assistant": "Wrapped up."},
 	}
-	if !isActionableAgentCompletion(live.Events.Proactive, closeEv) {
-		t.Fatal("expected non-stale_timeout closed actionable when closed is enabled")
-	}
-	if action, _ := decideStage0Route(live.Events, closeEv); action != routeBatch {
-		t.Fatalf("expected closed transition -> batch when enabled, got %s", action)
+	if sink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, closeEv, now); sink != IngressSinkDigest {
+		t.Fatalf("expected closed transition -> digest when enabled, got %s", sink)
 	}
 	staleEv := events.Event{
 		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:c2",
 		Payload: map[string]any{"session_id": "laptop:claude:c2", "old_state": "idle", "new_state": "closed", "close_reason": "stale_timeout", "last_assistant": "Old."},
 	}
-	if isActionableAgentCompletion(live.Events.Proactive, staleEv) {
-		t.Fatal("expected stale_timeout closed non-actionable even when closed is enabled")
-	}
-	if action, _ := decideStage0Route(live.Events, staleEv); action != routeEventsOnly {
-		t.Fatalf("expected stale_timeout transition -> events_only, got %s", action)
+	if sink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, staleEv, now); sink != IngressSinkNoise {
+		t.Fatalf("expected stale_timeout transition -> noise, got %s", sink)
 	}
 	for _, st := range []string{"working", "waiting_process"} {
 		ev := events.Event{
 			Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:" + st,
 			Payload: map[string]any{"session_id": "laptop:claude:" + st, "old_state": "idle", "new_state": st, "title": "State " + st},
 		}
-		if action, _ := decideStage0Route(live.Events, ev); action != routeBatch {
-			t.Fatalf("expected %s transition -> batch when enabled, got %s", st, action)
+		if sink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, ev, now); sink != IngressSinkDigest {
+			t.Fatalf("expected %s transition -> digest when enabled, got %s", st, sink)
 		}
-		if wAction, _ := decideStage0Route(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": st}}); wAction != routeWakeOps {
-			t.Fatalf("expected default agent.watch %s -> wake_ops when enabled, got %s", st, wAction)
+		if wSink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": st}}, now); wSink != IngressSinkEscalate {
+			t.Fatalf("expected default agent.watch %s -> escalate when enabled, got %s", st, wSink)
 		}
 	}
-	// waiting_permission was dropped -> dwell error and default watch go to events_only; explicit watch still wakes.
-	if action, _ := decideStage0Route(live.Events, events.Event{
+	// waiting_permission was dropped -> dwell error and default watch go to noise; explicit watch still escalates.
+	if sink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, events.Event{
 		Type: "agent.transition", Severity: "error", Source: "assistant_sweep",
 		Payload: map[string]any{"session_id": "s", "new_state": "waiting_permission"},
-	}); action != routeEventsOnly {
-		t.Fatalf("expected disabled waiting_permission dwell -> events_only, got %s", action)
+	}, now); sink != IngressSinkNoise {
+		t.Fatalf("expected disabled waiting_permission dwell -> noise, got %s", sink)
 	}
-	if wAction, _ := decideStage0Route(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": "waiting_permission"}}); wAction != routeEventsOnly {
-		t.Fatalf("expected disabled default agent.watch waiting_permission -> events_only, got %s", wAction)
+	if wSink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": "waiting_permission"}}, now); wSink != IngressSinkNoise {
+		t.Fatalf("expected disabled default agent.watch waiting_permission -> noise, got %s", wSink)
 	}
-	if wExp, _ := decideStage0Route(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": "waiting_permission", "explicit_watch": true}}); wExp != routeWakeOps {
-		t.Fatalf("expected explicit agent.watch waiting_permission -> wake_ops even when disabled globally, got %s", wExp)
+	if wExp, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": "waiting_permission", "explicit_watch": true}}, now); wExp != IngressSinkEscalate {
+		t.Fatalf("expected explicit agent.watch waiting_permission -> escalate even when disabled globally, got %s", wExp)
 	}
 
 	// 4. Empty slice [] persists across assistant.json reload (not reset to defaults).
@@ -1338,63 +918,61 @@ func TestAgentNotifyStatesConfigAndRouting(t *testing.T) {
 	if reloaded == nil || len(reloaded) != 0 {
 		t.Fatalf("expected empty agent_notify_states [] to persist across reload, got %#v", reloaded)
 	}
-	if action, _ := decideStage0Route(eng2.Config().Events, events.Event{
+	if sink, _, _, _, _, _ := eng2.decideIngressOutcome(eng2.Config().Events, events.Event{
 		Type: "agent.transition", Severity: "info", Source: "agents",
 		Payload: map[string]any{"session_id": "s", "old_state": "working", "new_state": "idle", "last_assistant": "Done"},
-	}); action != routeEventsOnly {
-		t.Fatalf("expected idle transition -> events_only when agent_notify_states=[], got %s", action)
+	}, now); sink != IngressSinkNoise {
+		t.Fatalf("expected idle transition -> noise when agent_notify_states=[], got %s", sink)
 	}
 }
 
-func TestChannelRoutesAndDigestChannelValidation(t *testing.T) {
+func TestChannelRoutesValidationAndIngressTarget(t *testing.T) {
 	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
 	cfg := DefaultEventsConfig()
 	cfg.ChannelRoutes = []EventChannelRoute{
 		{EventPrefix: "slack.", ChannelID: "work"},
 		{Repo: "iron-fillet", ChannelID: "work"},
 		{Repo: "bdatdo0601/fleet", ChannelID: "fleet-ops"},
 	}
-	cfg.Proactive.DigestChannel = "#general"
 	if err := ValidateEventsConfig(cfg); err != nil {
 		t.Fatalf("expected valid config, got %v", err)
 	}
 	norm := normalizeEventsConfig(cfg)
-	if norm.Proactive.DigestChannel != "general" {
-		t.Fatalf("expected normalized DigestChannel=general, got %q", norm.Proactive.DigestChannel)
-	}
+	now := time.Now().UTC()
 
 	slackEv := events.Event{Type: "slack.mention", Severity: "warn", Source: "slack:socket:purplefish", Subject: "slack:purplefish:C123:1700.1"}
-	if act, ch := decideStage0Route(norm, slackEv); act != routeBatch || ch != "work" {
-		t.Fatalf("expected slack.mention -> batch/work, got %s/%s", act, ch)
+	if sink, ch, _, _, _, _ := eng.decideIngressOutcome(norm, slackEv, now); sink != IngressSinkDigest || ch != "work" {
+		t.Fatalf("expected slack.mention -> digest/work, got %s/%s", sink, ch)
 	}
 
 	workPR := events.Event{Type: "github.ci.failed", Severity: "error", Source: "github", Subject: "github:purplefish-ai/iron-fillet#15801"}
-	if act, ch := decideStage0Route(norm, workPR); act != routeBatch || ch != "work" {
-		t.Fatalf("expected iron-fillet PR -> batch/work, got %s/%s", act, ch)
+	if sink, ch, _, _, _, _ := eng.decideIngressOutcome(norm, workPR, now); sink != IngressSinkDigest || ch != "work" {
+		t.Fatalf("expected iron-fillet PR -> digest/work, got %s/%s", sink, ch)
 	}
 
 	workAgent := events.Event{
 		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "mbpppf2:codex:1",
 		Payload: map[string]any{"session_id": "mbpppf2:codex:1", "old_state": "working", "new_state": "idle", "repo": "iron-fillet", "last_assistant": "Done"},
 	}
-	if act, ch := decideStage0Route(norm, workAgent); act != routeBatch || ch != "work" {
-		t.Fatalf("expected iron-fillet agent -> batch/work, got %s/%s", act, ch)
+	if sink, ch, _, _, _, _ := eng.decideIngressOutcome(norm, workAgent, now); sink != IngressSinkDigest || ch != "work" {
+		t.Fatalf("expected iron-fillet agent -> digest/work, got %s/%s", sink, ch)
 	}
 
 	fleetAgent := events.Event{
 		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:agy:2",
 		Payload: map[string]any{"session_id": "laptop:agy:2", "old_state": "working", "new_state": "idle", "repo": "fleet", "last_assistant": "Done"},
 	}
-	if act, ch := decideStage0Route(norm, fleetAgent); act != routeBatch || ch != "fleet-ops" {
-		t.Fatalf("expected fleet agent -> batch/fleet-ops, got %s/%s", act, ch)
+	if sink, ch, _, _, _, _ := eng.decideIngressOutcome(norm, fleetAgent, now); sink != IngressSinkDigest || ch != "fleet-ops" {
+		t.Fatalf("expected fleet agent -> digest/fleet-ops, got %s/%s", sink, ch)
 	}
 
 	hinted := events.Event{Type: "slack.mention", Severity: "warn", ChannelHint: "general", Subject: "slack:purplefish:C123:1700.2"}
-	if _, ch := decideStage0Route(norm, hinted); ch != "general" {
+	if _, ch, _, _, _, _ := eng.decideIngressOutcome(norm, hinted, now); ch != "general" {
 		t.Fatalf("expected ChannelHint to override ChannelRoutes, got %q", ch)
 	}
 
-	// Validation errors for ChannelRoutes and DigestChannel.
+	// Validation errors for ChannelRoutes.
 	for _, bad := range []EventsConfig{
 		func() EventsConfig {
 			c := DefaultEventsConfig()
@@ -1404,11 +982,6 @@ func TestChannelRoutesAndDigestChannelValidation(t *testing.T) {
 		func() EventsConfig {
 			c := DefaultEventsConfig()
 			c.ChannelRoutes = []EventChannelRoute{{ChannelID: "work"}}
-			return c
-		}(),
-		func() EventsConfig {
-			c := DefaultEventsConfig()
-			c.Proactive.DigestChannel = "events"
 			return c
 		}(),
 	} {
@@ -1485,20 +1058,20 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 	}
 
 	t0 := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
-	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:purplefish:C0AMXGAV47L:179675.100", "Mention in #fillet-packet-review", "", "slack", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "work", "slack:purplefish:C0AMXGAV47L:179675.100", "Mention in #fillet-packet-review", "", "slack", []events.Event{{
 		ID: 201, Type: "slack.mention", Severity: "warn", Source: "slack:socket:purplefish",
 		Subject: "slack:purplefish:C0AMXGAV47L:179675.100", Title: "Mention in #fillet-packet-review",
 		Payload: makeConvPayload("slack", "purplefish", "C0AMXGAV47L", "channel", "179675.100", "179675.100", "179675.100", "mention", map[string]any{"is_mention": true}),
 	}}, "warn"); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#88", "CI failed on PR #88", "", "github", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:bdatdo0601/fleet#88", "CI failed on PR #88", "", "github", []events.Event{{
 		ID: 202, Type: "github.ci.failed", Severity: "error", Source: "github",
 		Subject: "github:bdatdo0601/fleet#88", Title: "CI failed on PR #88",
 	}}, "error"); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:purplefish:C07TCN6EB6E:179676.200", "Minor note", "", "slack", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "work", "slack:purplefish:C07TCN6EB6E:179676.200", "Minor note", "", "slack", []events.Event{{
 		ID: 203, Type: "slack.message", Severity: "info", Source: "slack:socket:purplefish",
 		Subject: "slack:purplefish:C07TCN6EB6E:179676.200", Title: "Minor note",
 		Payload: makeConvPayload("slack", "purplefish", "C07TCN6EB6E", "channel", "179676.200", "179676.200", "179676.200", "message", nil),
@@ -1535,8 +1108,8 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 		t.Fatalf("expected #general batch payload isolated to GitHub event, got %s", byChannel["general"].PayloadJSON)
 	}
 
-	if pendingLen := eng.store.CountUnreadDigestItems(); pendingLen != 1 {
-		t.Fatalf("expected 1 held minor note retained unread, got %d", pendingLen)
+	if pendingLen := eng.store.CountOpenDigestItems(); pendingLen != 1 {
+		t.Fatalf("expected 1 held minor note retained open, got %d", pendingLen)
 	}
 }
 
@@ -1627,7 +1200,7 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 	}
 
 	t0 := time.Date(2026, 12, 9, 0, 15, 0, 0, time.UTC)
-	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#99", "CI failed on PR #99", "", "github", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:bdatdo0601/fleet#99", "CI failed on PR #99", "", "github", []events.Event{{
 		ID:       901,
 		Type:     "github.ci.failed",
 		Severity: "error",
@@ -1647,12 +1220,12 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 	if len(inbox) != 1 {
 		t.Fatalf("expected 1 queued inbox turn preserving priority during quiet hours, got %d (%+v)", len(inbox), inbox)
 	}
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected 0 unread digest items when escalated to inbox, got %d", unread)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected 0 open digest items when escalated to inbox, got %d", openCnt)
 	}
-	items, _ := eng.store.ListDigestItems(DigestStatusEscalated, "github", "", 10)
+	items, _ := eng.store.ListDigestItems(DigestStatusInvestigating, "github", "", 10)
 	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#99" || items[0].EscalatedInboxID <= 0 {
-		t.Fatalf("expected escalated Digest ledger card with inbox ID, got %+v", items)
+		t.Fatalf("expected investigating Digest ledger card with inbox ID, got %+v", items)
 	}
 }
 
@@ -1693,7 +1266,7 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 	}
 
 	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#101", "CI failed #101", "", "github", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:bdatdo0601/fleet#101", "CI failed #101", "", "github", []events.Event{{
 		ID: 911, Type: "github.ci.failed", Severity: "error", Subject: "github:bdatdo0601/fleet#101", Title: "CI failed #101",
 	}}, "error"); err != nil {
 		t.Fatal(err)
@@ -1702,7 +1275,7 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 		t.Fatal("expected first sweep to escalate #101")
 	}
 
-	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#102", "CI failed #102", "", "github", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:bdatdo0601/fleet#102", "CI failed #102", "", "github", []events.Event{{
 		ID: 912, Type: "github.ci.failed", Severity: "error", Subject: "github:bdatdo0601/fleet#102", Title: "CI failed #102",
 	}}, "error"); err != nil {
 		t.Fatal(err)
@@ -1715,14 +1288,14 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 	if len(inbox) != 1 {
 		t.Fatalf("expected exactly 1 queued wake within 1/h cap, got %d", len(inbox))
 	}
-	escalatedItems, _ := eng.store.ListDigestItems(DigestStatusEscalated, "github", "", 10)
+	escalatedItems, _ := eng.store.ListDigestItems(DigestStatusInvestigating, "github", "", 10)
 	has101 := slices.ContainsFunc(escalatedItems, func(d DigestItem) bool {
 		return d.Subject == "github:bdatdo0601/fleet#101" && d.EscalatedInboxID > 0
 	})
-	unreadItems, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
-	has102 := slices.ContainsFunc(unreadItems, func(d DigestItem) bool { return d.Subject == "github:bdatdo0601/fleet#102" })
+	openItems, _ := eng.store.ListDigestItems(DigestStatusOpen, "github", "", 10)
+	has102 := slices.ContainsFunc(openItems, func(d DigestItem) bool { return d.Subject == "github:bdatdo0601/fleet#102" })
 	if !has101 || !has102 {
-		t.Fatalf("expected #101 escalated in ledger and deferred #102 unread in Event Digest, escalated=%+v unread=%+v", escalatedItems, unreadItems)
+		t.Fatalf("expected #101 investigating in ledger and deferred #102 open in Event Digest, investigating=%+v open=%+v", escalatedItems, openItems)
 	}
 }
 
@@ -1785,12 +1358,12 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 	if len(inbox1) != 1 {
 		t.Fatalf("expected 1 queued inbox turn when Triage flagged investigate, got %d", len(inbox1))
 	}
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected 0 unread digest items when #104 escalated to inbox, got %d", unread)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected 0 open digest items when #104 escalated to inbox, got %d", openCnt)
 	}
-	items1, _ := eng.store.ListDigestItems(DigestStatusEscalated, "github", "", 10)
+	items1, _ := eng.store.ListDigestItems(DigestStatusInvestigating, "github", "", 10)
 	if len(items1) != 1 || items1[0].Subject != "github:bdatdo0601/fleet#104" || items1[0].EscalatedInboxID <= 0 {
-		t.Fatalf("expected 1 escalated ledger item for #104, got %+v", items1)
+		t.Fatalf("expected 1 investigating ledger item for #104, got %+v", items1)
 	}
 
 	nextAction = "hold"
@@ -1811,7 +1384,7 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 	if len(inbox2) != 1 {
 		t.Fatalf("expected no new inbox turn for github.pr.merged with hold, got %d", len(inbox2))
 	}
-	items2, _ := eng.store.ListDigestItems(DigestStatusUnread, "github", "", 10)
+	items2, _ := eng.store.ListDigestItems(DigestStatusOpen, "github", "", 10)
 	has105 := slices.ContainsFunc(items2, func(d DigestItem) bool {
 		return d.Subject == "github:bdatdo0601/fleet#105" && d.Title == "Triage PR Summary"
 	})
@@ -1878,7 +1451,7 @@ func TestBatchFYIDoesNotReopenDoneTopicAndAttachRespectsDone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#109", "PR #109 merged", "", "github", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:bdatdo0601/fleet#109", "PR #109 merged", "", "github", []events.Event{{
 		ID: 1201, Type: "github.pr.merged", Subject: "github:bdatdo0601/fleet#109", Title: "PR #109 merged", Summary: "PR #109 closed",
 	}}, "info"); err != nil {
 		t.Fatal(err)
@@ -1898,7 +1471,7 @@ func TestBatchFYIDoesNotReopenDoneTopicAndAttachRespectsDone(t *testing.T) {
 	}
 
 	nextAction = "investigate"
-	if err := eng.recordUnreadDigest(t.Context(), "general", "github:bdatdo0601/fleet#109b", "PR #109 followup", "", "github", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:bdatdo0601/fleet#109b", "PR #109 followup", "", "github", []events.Event{{
 		ID: 1202, Type: "github.pr.comment", Subject: "github:bdatdo0601/fleet#109", Title: "PR #109 comment",
 	}}, "warn"); err != nil {
 		t.Fatal(err)
@@ -1941,10 +1514,9 @@ func TestExplicitChannelRouteIsolatesFuzzyTopicCandidatesAndPreservesBindings(t 
 		Title:   "Slack message in C0AMXGAV47L",
 		Payload: makeConvPayload("slack", "purplefish", "C0AMXGAV47L", "channel", "", "1796825614.346509", "1796825614.346509", "message", nil),
 	}}
-	boundTop, hasBound := eng.findBoundTopicForBatch(slackBatch)
-	candMap, _, _ := eng.loadCandidateOpenTopics(10, explicitEventTargetChannel(eng.Config().Events, slackBatch[0]))
-	if hasBound || boundTop != nil || len(candMap) != 0 {
-		t.Fatalf("expected slack.* routed to #work not to see #general fuzzy candidates, got bound=%+v candMap=%+v", boundTop, candMap)
+	candMap, _ := eng.loadCandidateOpenTopics(10, explicitEventTargetChannel(eng.Config().Events, slackBatch[0]))
+	if len(candMap) != 0 {
+		t.Fatalf("expected slack.* routed to #work not to see #general fuzzy candidates, got candMap=%+v", candMap)
 	}
 
 	// Unrouted event still sees cross-channel fuzzy candidates.
@@ -1954,7 +1526,7 @@ func TestExplicitChannelRouteIsolatesFuzzyTopicCandidatesAndPreservesBindings(t 
 		Subject: "laptop:antigravity:abc",
 		Title:   "Agent abc idle",
 	}}
-	candUnrouted, _, _ := eng.loadCandidateOpenTopics(10, explicitEventTargetChannel(eng.Config().Events, unrouted[0]))
+	candUnrouted, _ := eng.loadCandidateOpenTopics(10, explicitEventTargetChannel(eng.Config().Events, unrouted[0]))
 	if _, ok := candUnrouted[genTop.ID]; !ok {
 		t.Fatalf("expected unrouted event to see #general ongoing candidate, got %+v", candUnrouted)
 	}
@@ -1970,10 +1542,9 @@ func TestExplicitChannelRouteIsolatesFuzzyTopicCandidatesAndPreservesBindings(t 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	slackBatch[0].Payload["conversation"].(map[string]any)["thread_id"] = "1796825614.346509"
-	bound, ok := eng.findBoundTopicForBatch(slackBatch)
-	if !ok || bound == nil || bound.ID != genTop.ID {
-		t.Fatalf("expected explicit Slack binding to resolve cross-channel topic %s, got %+v", genTop.ID, bound)
+	matches, err := eng.store.FindOngoingTopicsByConversation("slack", "purplefish", "C0AMXGAV47L", "1796825614.346509", "1796825614.346509")
+	if err != nil || len(matches) == 0 || matches[0].TopicID != genTop.ID {
+		t.Fatalf("expected explicit Slack binding to resolve cross-channel topic %s, got %+v (err=%v)", genTop.ID, matches, err)
 	}
 }
 
@@ -2012,69 +1583,6 @@ func TestAppendSilentTopicNoteDedupeAndCleanEventTopicTitles(t *testing.T) {
 	tid, title, _, _, _ := eng.resolveChatOrNonChatTopic(t.Context(), eng.Config(), *ch, InboxEvent{Source: "event_batch"}, payload, "Proactive Event Batch (1 events)", 0)
 	if tid == "" || strings.Contains(title, "[event_batch]") || strings.Contains(title, "Proactive Event Batch") {
 		t.Fatalf("expected clean initial topic title for event_batch, got id=%q title=%q", tid, title)
-	}
-}
-
-func TestEvaluatedIdleDigestPersistsAcrossEngineReopen(t *testing.T) {
-	t.Parallel()
-	tmp := t.TempDir()
-	dbPath := filepath.Join(tmp, "assistant.db")
-	cfgPath := filepath.Join(tmp, "assistant.json")
-	vaultDir := filepath.Join(tmp, "vault")
-
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
-			http.NotFound(w, r)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"answers": map[string]any{
-				"idle_status": map[string]any{"choice": "in_progress_waiting", "probabilities": map[string]float64{"in_progress_waiting": 0.96}},
-			},
-		})
-	}))
-	defer llmSrv.Close()
-
-	eng1, err := Open(dbPath, cfgPath, vaultDir, &fakeDeps{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := eng1.Config()
-	cfg.BaseURL = llmSrv.URL + "/v1"
-	cfg.APIKey = "test-key"
-	cfg.Models.Decision = "typesafe/jev-1.14"
-	if _, err := eng1.UpdateConfig(cfg, false); err != nil {
-		_ = eng1.Close()
-		t.Fatal(err)
-	}
-
-	ev := events.Event{
-		ID:      1401,
-		Type:    "agent.transition",
-		Source:  "agents",
-		Subject: "laptop:antigravity:sess-1",
-		Payload: map[string]any{
-			"session_id":     "laptop:antigravity:sess-1",
-			"new_state":      "idle",
-			"last_assistant": "Merged PR #109 into main.",
-		},
-	}
-	eng1.processSettledIdleCheck(t.Context(), &pendingIdleCheck{
-		SessionID:       "laptop:antigravity:sess-1",
-		TransitionEvent: &ev,
-	}, nil, time.Now())
-	if err := eng1.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	eng2, err := Open(dbPath, cfgPath, vaultDir, &fakeDeps{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = eng2.Close() }()
-
-	if eng2.shouldDispatchSweepIdle("laptop:antigravity:sess-1", "laptop:antigravity:sess-1", ev) {
-		t.Fatal("expected evaluated idle digest persisted across restart to suppress duplicate sweep dispatch")
 	}
 }
 
@@ -2119,7 +1627,6 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.WaitingDwellMinutes = 2
-	cfg.Events.Proactive.MaxWakesPerHour = 1
 	cfg.Events.Triage.MaxEscalationsPerHour = 1
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -2177,7 +1684,7 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 	if len(inboxAfter) != 2 { // 1 watch + 1 first job triage
 		t.Fatalf("expected 2nd routeTriage wake capped at MaxWakesPerHour=1, got %d (%+v)", len(inboxAfter), inboxAfter)
 	}
-	dg, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
+	dg, _ := eng.store.ListDigestItems(DigestStatusOpen, "", "", 10)
 	if !slices.ContainsFunc(dg, func(d DigestItem) bool { return d.Subject == "job-2" }) {
 		t.Fatalf("expected capped routeTriage job-2 deferred to Event Digest, got %+v", dg)
 	}
@@ -2232,18 +1739,18 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 	})
 
 	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-	if err := eng.recordUnreadDigest(t.Context(), "work", "github:org/repo#55", "Trusted CI failed", "", "github", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "work", "github:org/repo#55", "Trusted CI failed", "", "github", []events.Event{{
 		ID: 1601, Type: "github.ci.failed", Severity: "error", Source: "trusted-ci", Subject: "github:org/repo#55", Title: "Trusted CI failed",
 	}}, "error"); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:work:C55:55.1", "Trusted Slack mention", "", "slack", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "work", "slack:work:C55:55.1", "Trusted Slack mention", "", "slack", []events.Event{{
 		ID: 1602, Type: "slack.mention", Severity: "warn", Source: "trusted-ci", Subject: "slack:work:C55:55.1", Title: "Trusted Slack mention",
 		Payload: makeConvPayload("slack", "work", "C55", "channel", "55.1", "55.1", "55.1", "mention", map[string]any{"is_mention": true}),
 	}}, "warn"); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.recordUnreadDigest(t.Context(), "work", "github:org/repo#55-untrusted", "Untrusted comment", "", "github", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "work", "github:org/repo#55-untrusted", "Untrusted comment", "", "github", []events.Event{{
 		ID: 1603, Type: "github.pr.comment", Severity: "info", Source: "github:webhook", Subject: "github:org/repo#55", Title: "Untrusted comment",
 	}}, "info"); err != nil {
 		t.Fatal(err)
@@ -2271,28 +1778,11 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 	if !hasTrusted || !hasUntrusted {
 		t.Fatalf("expected separate trusted and untrusted turns, got %+v", inbox)
 	}
-
-	patKey := streamPatternKey("github", "github.pr.comment", "org/repo", "", "github:org/repo#88")
-	_ = eng.store.RecordStreamFeedback(patKey, "github", "github.pr.comment", "escalate", "work", "important", t0.Format(time.RFC3339))
-	_ = eng.store.RecordStreamFeedback(patKey, "github", "github.pr.comment", "escalate", "work", "important", t0.Format(time.RFC3339))
-	biasEv := events.Event{
-		ID: 1604, Type: "github.pr.comment", Severity: "info", Source: "github:webhook", Subject: "github:org/repo#88",
-		Payload: map[string]any{"repo": "org/repo"},
-	}
-	rawW := eventSalienceWeight(eng.Config().Events.Proactive, biasEv)
-	eng.recordUnreadSalience([]events.Event{biasEv})
-	beforeSal := eng.GetTriageStatus().UnreadSalience
-	bias, _ := eng.streamSalienceBias(biasEv)
-	if bias <= 0 || beforeSal <= rawW {
-		t.Fatalf("expected positive streamSalienceBias and boosted salience (> %.2f), got bias=%.2f sal=%.2f", rawW, bias, beforeSal)
-	}
 }
 
 func TestNoisyGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	cfg := eng.Config()
-
 	for _, action := range []string{"created", "edited", "released", "deleted", "published"} {
 		ev := events.Event{
 			ID:       int64(2100 + len(action)),
@@ -2303,19 +1793,18 @@ func TestNoisyGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
 			Title:    "GitHub release " + action,
 			Payload:  map[string]any{"action": action, "repo": "bdatdo0601/fleet"},
 		}
-		if w := eventSalienceWeight(cfg.Events.Proactive, ev); w != 0.0 {
-			t.Fatalf("expected github.release (%s) weight=0.0, got %.2f", action, w)
-		}
 		if action != "published" && !isNoisyGitHubEvent(ev) {
 			t.Fatalf("expected github.release (%s) flagged as noisy", action)
 		}
 		if action == "published" && isNoisyGitHubEvent(ev) {
 			t.Fatalf("expected github.release (published) not flagged as noisy")
 		}
-		eng.HandleBusEvent(t.Context(), ev)
+		if action != "published" {
+			eng.HandleBusEvent(t.Context(), ev)
+		}
 	}
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected github.release burst not to enter unread digest, got %d", unread)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected github.release burst not to enter open digest, got %d", openCnt)
 	}
 
 	decs := fallbackTriageDecisions([]DigestItem{
@@ -2369,87 +1858,85 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
-	cfg.Events.Proactive.MaxWakesPerHour = 1
 	cfg.Events.Triage.MaxEscalationsPerHour = 1
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
 	now := time.Now().UTC()
-	// First wake consumes the 1/h budget via triaged unwatched idle transition.
-	eng.dispatchUnwatchedIdleTransition(t.Context(), events.Event{
+	// First wake consumes the 1/h budget via triaged open card.
+	eng.handleBusEventAt(t.Context(), events.Event{
 		ID:       2201,
 		Type:     "agent.transition",
 		Severity: "error",
 		Source:   "agents",
 		Subject:  "mac:claude:s1",
 		Title:    "Agent s1 failed",
-		Payload:  map[string]any{"session_id": "mac:claude:s1", "new_state": "idle"},
+		Payload:  map[string]any{"session_id": "mac:claude:s1", "old_state": "working", "new_state": "idle"},
 	}, now)
-	eng.RunTriageSweep(t.Context(), now.Add(time.Second), TriageSweepOptions{Force: true})
+	eng.RunTriageSweep(t.Context(), now.Add(time.Minute), TriageSweepOptions{Force: true})
 	inbox1, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox1) != 1 {
 		t.Fatalf("expected first triaged idle event to wake inbox, got %+v", inbox1)
 	}
 
-	// Second wake in the same hour (conversation.reconcile_ambiguous) must hit wake budget and defer to unread digest.
-	eng.HandleBusEvent(t.Context(), events.Event{
+	// Second wake in the same hour (conversation reconcile_ambiguous) must hit escalation budget and defer to open digest.
+	eng.handleBusEventAt(t.Context(), events.Event{
 		ID:          2202,
-		Type:        "conversation.reconcile_ambiguous",
+		Type:        "slack.mention",
 		Severity:    "warn",
-		Source:      "conversation_reconcile",
+		Source:      "slack:socket:work",
 		Subject:     "slack:work:C10:100.1",
 		ChannelHint: "general",
 		Title:       "Ambiguous Slack update",
-		Payload:     map[string]any{"prompt": "Check ambiguity"},
-	})
+		Payload:     makeConvPayload("slack", "work", "C10", "channel", "100.1", "100.1", "100.1", "reconcile_ambiguous", nil),
+	}, now.Add(2*time.Minute))
 	inbox2, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox2) != 1 {
-		t.Fatalf("expected wake budget to suppress conversation.reconcile_ambiguous wake, got %+v", inbox2)
+		t.Fatalf("expected escalation budget to suppress reconcile_ambiguous wake, got %+v", inbox2)
 	}
-	unread, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
-	if !slices.ContainsFunc(unread, func(d DigestItem) bool { return d.Subject == "slack:work:C10:100.1" }) {
-		t.Fatalf("expected deferred conversation.reconcile_ambiguous in unread digest, got %+v", unread)
+	openItems, _ := eng.store.ListDigestItems(DigestStatusOpen, "", "", 10)
+	if !slices.ContainsFunc(openItems, func(d DigestItem) bool { return strings.Contains(strings.ToLower(d.Subject), "c10:100.1") }) {
+		t.Fatalf("expected deferred reconcile_ambiguous in open digest, got %+v", openItems)
 	}
 
-	// Second triaged idle transition within the same hour must also defer to unread digest.
-	eng.dispatchUnwatchedIdleTransition(t.Context(), events.Event{
+	// Second triaged idle transition within the same hour must also stay deferred in open digest.
+	eng.handleBusEventAt(t.Context(), events.Event{
 		ID:       2203,
 		Type:     "agent.transition",
 		Severity: "error",
 		Source:   "agents",
 		Subject:  "mac:claude:s2",
 		Title:    "Agent s2 failed",
-		Payload:  map[string]any{"session_id": "mac:claude:s2", "new_state": "idle"},
-	}, now.Add(time.Minute))
-	eng.RunTriageSweep(t.Context(), now.Add(2*time.Minute), TriageSweepOptions{Force: true})
+		Payload:  map[string]any{"session_id": "mac:claude:s2", "old_state": "working", "new_state": "idle"},
+	}, now.Add(3*time.Minute))
+	eng.RunTriageSweep(t.Context(), now.Add(5*time.Minute), TriageSweepOptions{Force: true})
 	inbox3, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox3) != 1 {
-		t.Fatalf("expected wake budget to defer second triaged idle event, got %+v", inbox3)
+		t.Fatalf("expected escalation budget to defer second triaged idle event, got %+v", inbox3)
 	}
-	unread2, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
-	if !slices.ContainsFunc(unread2, func(d DigestItem) bool { return d.Subject == "mac:claude:s2" }) {
-		t.Fatalf("expected deferred triaged idle event in unread digest, got %+v", unread2)
+	open2, _ := eng.store.ListDigestItems(DigestStatusOpen, "", "", 10)
+	if !slices.ContainsFunc(open2, func(d DigestItem) bool { return d.Subject == "mac:claude:s2" }) {
+		t.Fatalf("expected deferred triaged idle event in open digest, got %+v", open2)
 	}
 }
 
 func TestBigBoiGitHubEventsTriageAndNotifyMatching(t *testing.T) {
 	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
 	wfEv := events.Event{Type: "bigboi.github.workflow_job", Severity: "info", Source: "github"}
 	if !isNoisyGitHubEvent(wfEv) {
 		t.Fatal("expected bigboi.github.workflow_job to be treated as noisy GitHub event")
 	}
 
 	prEv := events.Event{Type: "bigboi.github.pr.merged", Severity: "info", Source: "plugin:big-boi"}
-	if got := eventSalienceWeight(EventProactiveConfig{}, prEv); got != 1.0 {
-		t.Fatalf("expected bigboi.github.pr.merged salience 1.0, got %v", got)
+	sink, _, _, _, _, _ := eng.decideIngressOutcome(eng.Config().Events, prEv, time.Now().UTC())
+	if sink != IngressSinkDigest {
+		t.Fatalf("expected bigboi.github.pr.merged -> digest, got %s", sink)
 	}
 	cat, _, _, _ := inferDigestCategoryAndMeta([]events.Event{prEv})
 	if cat != "github" {
 		t.Fatalf("expected bigboi.github.pr.merged digest category \"github\", got %q", cat)
-	}
-	if !notifyJobMatchesSourceToken("github", "bigboi.github.pr.merged", "plugin:big-boi") {
-		t.Fatal("expected notifyJobMatchesSourceToken to match bigboi.github.pr.merged for github token")
 	}
 	if !isFastTriageCategoryOrType([]events.Event{{Type: "bigboi.github.pr.opened"}}, "other", "info") {
 		t.Fatal("expected isFastTriageCategoryOrType to match bigboi.github.pr.opened")

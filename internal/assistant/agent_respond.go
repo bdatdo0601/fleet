@@ -214,10 +214,13 @@ func (e *Engine) execFleetRespondTool(ctx context.Context, args map[string]any, 
 			summary += " — " + detail
 		}
 		return nil, &approvalRequiredError{
-			ToolName:  "fleet_respond_agent",
-			Summary:   summary,
-			RiskLevel: "agent_permission",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
+			ToolName:    "fleet_respond_agent",
+			Summary:     summary,
+			RiskLevel:   "agent_permission",
+			ArgsJSON:    cmp.Or(rawArgs, "{}"),
+			HITLReason:  dec.Reason,
+			HITLRule:    dec.Rule,
+			EffectClass: dec.EffectClass,
 		}
 	}
 

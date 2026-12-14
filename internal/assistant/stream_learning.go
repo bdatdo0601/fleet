@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
@@ -61,13 +60,10 @@ type StreamFeedback struct {
 	DistilledAt      string   `json:"distilled_at,omitempty"`
 }
 
-func streamPatternKey(category, evType, repo, channel, subject string) string {
+func streamPatternKey(category, evType, repo, subject string) string {
 	head := strings.ToLower(cmp.Or(strings.TrimSpace(evType), strings.TrimSpace(category), "other"))
 	if r := strings.ToLower(strings.TrimSpace(repo)); r != "" {
 		return head + "|repo:" + r
-	}
-	if ch := strings.ToLower(strings.TrimSpace(channel)); ch != "" {
-		return head + "|channel:" + ch
 	}
 	if subj := strings.ToLower(strings.TrimSpace(subject)); subj != "" {
 		return head + "|subject:" + truncateText(subj, 80)
@@ -188,51 +184,6 @@ func (s *Store) MarkStreamFeedbackDistilled(nowISO string) error {
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`UPDATE assistant_stream_feedback SET distilled_at = ?`, cleanNow)
 	return err
-}
-
-func isProtectedStreamEvent(ev events.Event) bool {
-	if ev.Severity == "critical" {
-		return true
-	}
-	if conv, ok := extractConversationPayload(ev); ok && conv.IsDelegation {
-		return true
-	}
-	evType := strings.ToLower(strings.TrimSpace(ev.Type))
-	return evType == "agent.watch" || evType == "agent.handoff"
-}
-
-func (e *Engine) streamSalienceBias(ev events.Event) (bias float64, preferredChannel string) {
-	if e == nil || e.store == nil {
-		return 0, ""
-	}
-	cat, repo, _, _ := inferDigestCategoryAndMeta([]events.Event{ev})
-	ch := strings.TrimSpace(strVal(ev.Payload["channel_id"]))
-	candKeys := []string{
-		streamPatternKey(cat, ev.Type, repo, ch, ev.Subject),
-		streamPatternKey(cat, "", repo, ch, ev.Subject),
-	}
-	list, err := e.store.ListStreamFeedback(60)
-	if err != nil || len(list) == 0 {
-		return 0, ""
-	}
-	byKey := make(map[string]StreamFeedback, len(list))
-	for _, f := range list {
-		byKey[f.PatternKey] = f
-	}
-	for _, k := range candKeys {
-		f, ok := byKey[k]
-		if !ok {
-			continue
-		}
-		pos := float64(f.EscalatedCount) * 0.5
-		neg := float64(f.DismissedCount+f.MutedCount) * 0.4
-		if isProtectedStreamEvent(ev) {
-			neg = 0
-		}
-		bias = max(-2.0, min(2.0, pos-neg))
-		return bias, f.PreferredChannel
-	}
-	return 0, ""
 }
 
 func (e *Engine) loadLearnedStreamPrefs() string {

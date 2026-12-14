@@ -38,7 +38,7 @@ func TestResolveTurnRouteBackgroundSpendGuards(t *testing.T) {
 
 	// Channel configured with "auto" / frontier must NOT escalate automated background turns.
 	chAuto := Channel{ID: "work", ContextEpoch: 1, Model: "auto"}
-	for _, src := range []string{"event", "event_batch", "agent_watch", "notify_job", "timer"} {
+	for _, src := range []string{"event", "event_batch", "agent_watch", "timer"} {
 		r := eng.resolveTurnRoute(t.Context(), cfg, chAuto, src, "check status", "", nil, nil, turnOptions{ProactiveDecision: "suggest"})
 		if r.Model != cfg.Models.Fast {
 			t.Fatalf("source=%s: expected Fast model %q, got %q", src, cfg.Models.Fast, r.Model)

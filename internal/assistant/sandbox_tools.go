@@ -159,7 +159,7 @@ func (e *Engine) execSandboxExecTool(ctx context.Context, args map[string]any, r
 				return nil, err
 			}
 		}
-	case tctx.Source == "chat":
+	case isDirectChatSource(tctx.Source):
 		rule := effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "sandbox_exec")
 		if rule == hitlActionDeny || rule == hitlActionAsk {
 			if err := e.checkToolHITL(tctx, "sandbox_exec", "sandbox_exec", "Run sandbox command", cmp.Or(rawArgs, "{}")); err != nil {
