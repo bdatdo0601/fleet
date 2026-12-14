@@ -22,18 +22,8 @@ import InboxView from './InboxView.svelte';
 
 setupFleetTestServer();
 
-const originalObserverDesc = Object.getOwnPropertyDescriptor(globalThis, 'IntersectionObserver');
-
 afterEach(() => {
   vi.useRealTimers();
-
-  if (originalObserverDesc) {
-    // oxlint-disable-next-line landmines/no-test-doubles -- restore jsdom global descriptor
-    Object.defineProperty(globalThis, 'IntersectionObserver', originalObserverDesc);
-  } else {
-    // oxlint-disable-next-line landmines/no-test-doubles -- remove test-only jsdom IntersectionObserver polyfill
-    Reflect.deleteProperty(globalThis, 'IntersectionObserver');
-  }
 
   appStore.closeModal(false);
 
@@ -705,64 +695,7 @@ describe('InboxView integration', () => {
     expect(screen.getByText('inbox-agent').closest('article')).toBe(cardBefore);
   });
 
-  it('auto-marks digest items read after ~1s viewport dwell and renders single-stream collapsible Digest ledger with filters', async () => {
-    const callbacks = new Map<Element, IntersectionObserverCallback>();
-
-    class TestIntersectionObserver implements IntersectionObserver {
-      readonly root = null;
-      readonly rootMargin = '';
-      readonly thresholds = [0.5];
-      private readonly records: IntersectionObserverEntry[] = [];
-      private cb: IntersectionObserverCallback;
-
-      constructor(cb: IntersectionObserverCallback) {
-        this.cb = cb;
-      }
-
-      observe(target: Element) {
-        callbacks.set(target, this.cb);
-      }
-
-      unobserve(target: Element) {
-        callbacks.delete(target);
-      }
-
-      disconnect() {
-        callbacks.clear();
-      }
-
-      takeRecords() {
-        return this.records;
-      }
-    }
-
-    // oxlint-disable-next-line landmines/no-test-doubles -- jsdom lacks IntersectionObserver
-    Object.defineProperty(globalThis, 'IntersectionObserver', {
-      configurable: true,
-      writable: true,
-      value: TestIntersectionObserver,
-    });
-
-    const emitVisibility = (el: Element, isIntersecting: boolean, ratio = 1) => {
-      const cb = callbacks.get(el);
-
-      if (cb) {
-        const rect = el.getBoundingClientRect();
-
-        const entry = {
-          boundingClientRect: rect,
-          intersectionRatio: ratio,
-          intersectionRect: rect,
-          isIntersecting,
-          rootBounds: null,
-          target: el,
-          time: performance.now(),
-        } satisfies IntersectionObserverEntry;
-
-        cb([entry], new TestIntersectionObserver(cb));
-      }
-    };
-
+  it('does not auto-mark digest items read when viewed and renders single-stream collapsible Digest ledger with filters', async () => {
     markUserActivity();
 
     let unreadDigest: DigestItem[] = [
@@ -950,20 +883,11 @@ describe('InboxView integration', () => {
       throw new Error('unreadCard missing');
     }
 
-    emitVisibility(unreadCard, true, 1);
-    await vi.advanceTimersByTimeAsync(600);
-    emitVisibility(unreadCard, false, 0);
-    await vi.advanceTimersByTimeAsync(800);
+    await vi.advanceTimersByTimeAsync(1500);
+
     expect(receiptPayloads).toHaveLength(0);
-
-    emitVisibility(unreadCard, true, 1);
-    await vi.advanceTimersByTimeAsync(1250);
-
-    await waitFor(() => {
-      expect(receiptPayloads).toHaveLength(1);
-    });
-    expect(receiptPayloads[0]).toEqual({ source: 'web', digest_ids: ['dig-view-1'] });
-    expect(within(unreadCard).getByText('Handled')).toBeTruthy();
+    expect(within(unreadCard).queryByText('Handled')).toBeNull();
+    expect(unreadCard.className).toContain('border-l-accent');
 
     const statusSelect = screen.getByLabelText('Filter by status');
     await fireEvent.change(statusSelect, { target: { value: 'all' } });

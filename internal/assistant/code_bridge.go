@@ -22,7 +22,6 @@ import (
 )
 
 const (
-	maxCodeToolCalls         = 50
 	maxBridgeRequestBytes    = 2 * 1024 * 1024
 	defaultCodeExecTimeout   = 60
 	codeBridgeShutdownPeriod = 2 * time.Second
@@ -356,14 +355,8 @@ func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, args
 	if rErr != nil {
 		return nil, rErr
 	}
-	if n := b.callCount.Add(1); n > maxCodeToolCalls {
-		b.callCount.Add(-1)
-		return nil, &codeBridgeErr{
-			status:  http.StatusTooManyRequests,
-			code:    "call_limit_exceeded",
-			message: fmt.Sprintf("code_exec exceeded max %d bridged tool calls", maxCodeToolCalls),
-		}
-	}
+	// Nested code_exec tool calls are tracked for observability but excluded from tool-call limits.
+	b.callCount.Add(1)
 	select {
 	case b.sem <- struct{}{}:
 	case <-reqCtx.Done():
@@ -610,7 +603,7 @@ func (b *codeToolBridge) recordToolStart(callID, toolName, argsJSON string) {
 			"args_preview":     argsPreview,
 			"model":            b.tctx.Model,
 			"round":            b.tctx.Round,
-			"max_rounds":       maxToolRounds,
+			"max_rounds":       b.eng.effectiveMaxToolRounds(),
 			"tool_calls":       toolCount,
 			"inner_tool_calls": innerCount,
 			"inner":            true,
@@ -670,12 +663,13 @@ func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON, outStr strin
 			"duration_ms":      durMs,
 			"error":            errPreview,
 			"round":            b.tctx.Round,
-			"max_rounds":       maxToolRounds,
+			"max_rounds":       b.eng.effectiveMaxToolRounds(),
 			"tool_calls":       toolCount,
 			"inner_tool_calls": innerCount,
 			"inner":            true,
 		},
 	})
+	b.eng.logCodeBridgeCall(b.tctx, runID, callID, toolName, status, durMs, innerCount)
 	return step
 }
 

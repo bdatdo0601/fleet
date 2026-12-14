@@ -600,6 +600,10 @@ func (d *RemoteFleetDeps) SetConsumerCursor(consumerName string, lastEventID int
 	return d.client.call(context.Background(), "/rpc/v1/deps/SetConsumerCursor", map[string]any{"consumer_name": consumerName, "last_event_id": lastEventID}, nil)
 }
 
+func (d *RemoteFleetDeps) TriggerPluginUpdateCheck(name, reason string) error {
+	return d.client.call(context.Background(), "/rpc/v1/deps/TriggerPluginUpdateCheck", map[string]any{"name": name, "reason": reason}, nil)
+}
+
 // NotifyCatalogChanged notifies the owner daemon that synced skills or MCP exposure changed.
 func (d *RemoteFleetDeps) NotifyCatalogChanged(ctx context.Context) error {
 	return d.client.call(ctx, "/rpc/v1/notify-catalog-changed", nil, nil)

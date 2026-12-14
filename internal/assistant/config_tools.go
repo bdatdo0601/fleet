@@ -22,7 +22,6 @@ import (
 type ModelUpdate struct {
 	DefaultChat *string
 	Fast        *string
-	Heartbeat   *string
 	Frontier    *string
 	Observer    *string
 	Reflector   *string
@@ -31,26 +30,25 @@ type ModelUpdate struct {
 }
 
 var allowedConfigPatchKeys = map[string]bool{
-	"enabled":                    true,
-	"zdr":                        true,
-	"data_collection":            true,
-	"auto_write_dirs":            true,
-	"git_auto_commit":            true,
-	"heartbeat_interval_minutes": true,
-	"observer_threshold_tokens":  true,
-	"observer_idle_minutes":      true,
-	"reflector_threshold_bytes":  true,
-	"models":                     true,
-	"local_llm":                  true,
-	"embeddings":                 true,
-	"transcribe":                 true,
-	"routing":                    true,
-	"topics":                     true,
-	"events":                     true,
-	"notifications":              true,
-	"discord":                    true,
-	"sandbox":                    true,
-	"hitl":                       true,
+	"enabled":                   true,
+	"zdr":                       true,
+	"data_collection":           true,
+	"auto_write_dirs":           true,
+	"git_auto_commit":           true,
+	"observer_threshold_tokens": true,
+	"observer_idle_minutes":     true,
+	"reflector_threshold_bytes": true,
+	"models":                    true,
+	"local_llm":                 true,
+	"embeddings":                true,
+	"transcribe":                true,
+	"routing":                   true,
+	"topics":                    true,
+	"events":                    true,
+	"notifications":             true,
+	"discord":                   true,
+	"sandbox":                   true,
+	"hitl":                      true,
 }
 
 type preparedConfigPatch struct {
@@ -295,7 +293,7 @@ func normalizeModelsPatch(cur Config, patch map[string]any, localEnabled bool) (
 
 	var probeModels []string
 	var probeDecision string
-	chatSlots := []string{"default_chat", "fast", "heartbeat", "frontier", "observer", "reflector"}
+	chatSlots := []string{"default_chat", "fast", "frontier", "observer", "reflector"}
 	for _, slot := range chatSlots {
 		rawVal, exists := mp[slot]
 		if !exists {
@@ -696,9 +694,6 @@ func (e *Engine) UpdateModels(ctx context.Context, upd ModelUpdate, verify bool)
 	if upd.Fast != nil {
 		models["fast"] = *upd.Fast
 	}
-	if upd.Heartbeat != nil {
-		models["heartbeat"] = *upd.Heartbeat
-	}
 	if upd.Frontier != nil {
 		models["frontier"] = *upd.Frontier
 	}
@@ -728,7 +723,7 @@ func configToolSpecs() []ToolSpec {
 	return []ToolSpec{
 		makeToolSpec(
 			"assistant_config_get",
-			"Inspect the assistant's current live configuration, settings from assistant.json (secret-free: models, aliases, routing, heartbeat/observer/reflector intervals, topics, events/quiet hours, ingress_rules, triage, local_llm, embeddings, transcribe, sandbox, host_access, vaults, notifications, discord, auto_approve, zdr, and current channel model override), plus current _agent/memory/STREAM_PREFS.md preferences.",
+			"Inspect the assistant's current live configuration and settings from assistant.json (secret-free: models, aliases, recommended model defaults, routing, observer/reflector intervals, topics, events/quiet hours, ingress_rules, triage, local_llm, embeddings, transcribe, sandbox, host_access, vaults, notifications, discord, auto_approve, zdr, and current channel model override), plus current _agent/memory/STREAM_PREFS.md preferences.",
 			schemaObj(map[string]any{}),
 		),
 		makeToolSpec(
@@ -737,11 +732,10 @@ func configToolSpecs() []ToolSpec {
 			schemaObj(map[string]any{
 				"models": map[string]any{
 					"type":        "object",
-					"description": "Model slots (default_chat, fast, heartbeat, frontier, observer, reflector, decision) and/or aliases map (set alias to null or \"\" to remove)",
+					"description": "Model slots (default_chat, fast, frontier, observer, reflector, decision) and/or aliases map (set alias to null or \"\" to remove)",
 					"properties": map[string]any{
 						"default_chat": strProp("Default balanced chat model (alias or provider/model slug)"),
 						"fast":         strProp("Fast utility model (alias or provider/model slug)"),
-						"heartbeat":    strProp("Periodic heartbeat model (alias or provider/model slug)"),
 						"frontier":     strProp("Frontier escalation model (alias or provider/model slug)"),
 						"observer":     strProp("Observational Memory observer model (alias or provider/model slug)"),
 						"reflector":    strProp("Observational Memory reflector model (alias or provider/model slug)"),
@@ -753,25 +747,24 @@ func configToolSpecs() []ToolSpec {
 					"type":        "object",
 					"description": "Auto frontier routing settings (mode: hybrid|gate|auto|off, borderline_prob, gate_prob, grant_max_turns, grant_max_cost_usd, grant_idle_minutes, daily_soft_cap_usd, decision_timeout_ms)",
 				},
-				"enabled":                    boolProp("Enable/disable always-on scheduler & heartbeat"),
-				"zdr":                        boolProp("Enforce OpenRouter Zero Data Retention"),
-				"data_collection":            strProp("OpenRouter data collection policy: deny or allow"),
-				"heartbeat_interval_minutes": intProp("Periodic heartbeat interval in minutes (0 disables)"),
-				"observer_threshold_tokens":  intProp("Unobserved token threshold before running Observer"),
-				"observer_idle_minutes":      intProp("Idle minutes before flushing Observer (0 disables)"),
-				"reflector_threshold_bytes":  intProp("Observations size threshold before running Reflector"),
-				"git_auto_commit":            boolProp("Auto-commit Obsidian vault changes"),
-				"auto_write_dirs":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Primary vault auto-writable directories"},
-				"topics":                     map[string]any{"type": "object", "description": "Topic routing/auto-archive settings (auto_archive_minutes, auto_archive_prob, smart_continue_prob)"},
-				"events":                     map[string]any{"type": "object", "description": "Event router, quiet hours, triage sweep, ingress rules, proactive briefings/notes, and SQS/pull inbox settings (enabled, quiet_hours_start, quiet_hours_end, timezone, waiting_dwell_minutes, escalation_cooldown_minutes, channel_routes, ingress_rules, triage, proactive). trust_rules and inbox require Settings/CLI."},
-				"local_llm":                  map[string]any{"type": "object", "description": "Local Ollama/MLX LLM settings (enabled, base_url, model, keep_alive, num_ctx)"},
-				"embeddings":                 map[string]any{"type": "object", "description": "Semantic vault embeddings settings (enabled, provider, base_url, model, keep_alive)"},
-				"transcribe":                 map[string]any{"type": "object", "description": "Local whisper audio transcription settings (enabled, command, model_path, language, auto_transcribe)"},
-				"sandbox":                    map[string]any{"type": "object", "description": "Code workspace settings (enabled, code_mode: code_only|hybrid|off, code_approval_timeout_sec: 15-600, max_timeout_sec: 15-1800, retention_days: 0-365 (default 7, 0 disables auto cleanup), max_file_mb)"},
-				"notifications":              map[string]any{"type": "object", "description": "Outbound notification settings (enabled, fleet_base_url, discord_webhook_op_ref, discord_channel_op_refs, notify_approvals, min_priority)"},
-				"discord":                    map[string]any{"type": "object", "description": "Discord bot settings (enabled, category_name, auto_sync_channels, channels, allow_approvals, auto_approve, mirror_web_turns, silent_web_mirrors, async_ping_min_seconds, fleet_base_url)"},
-				"channel_model":              strProp("Optional per-channel model override for the current channel (alias, provider/model, \"auto\", or \"\" to clear override and use global default_chat)"),
-				"verify_models":              boolProp("Probe newly selected models before saving (default true)"),
+				"enabled":                   boolProp("Enable/disable always-on scheduler"),
+				"zdr":                       boolProp("Enforce OpenRouter Zero Data Retention"),
+				"data_collection":           strProp("OpenRouter data collection policy: deny or allow"),
+				"observer_threshold_tokens": intProp("Unobserved token threshold before running Observer"),
+				"observer_idle_minutes":     intProp("Idle minutes before flushing Observer (0 disables)"),
+				"reflector_threshold_bytes": intProp("Observations size threshold before running Reflector"),
+				"git_auto_commit":           boolProp("Auto-commit assistant vault changes"),
+				"auto_write_dirs":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Primary vault auto-writable directories"},
+				"topics":                    map[string]any{"type": "object", "description": "Topic routing/auto-archive settings (auto_archive_minutes, auto_archive_prob, smart_continue_prob)"},
+				"events":                    map[string]any{"type": "object", "description": "Event router, quiet hours, triage sweep, ingress rules, proactive briefings/notes, and SQS/pull inbox settings (enabled, quiet_hours_start, quiet_hours_end, timezone, waiting_dwell_minutes, escalation_cooldown_minutes, channel_routes, ingress_rules, triage, proactive). trust_rules and inbox require Settings/CLI."},
+				"local_llm":                 map[string]any{"type": "object", "description": "Local Ollama/MLX LLM settings (enabled, base_url, model, keep_alive, num_ctx)"},
+				"embeddings":                map[string]any{"type": "object", "description": "Semantic vault embeddings settings (enabled, provider, base_url, model, keep_alive)"},
+				"transcribe":                map[string]any{"type": "object", "description": "Local whisper audio transcription settings (enabled, command, model_path, language, auto_transcribe)"},
+				"sandbox":                   map[string]any{"type": "object", "description": "Code workspace settings (enabled, code_mode: code_only|hybrid|off, code_approval_timeout_sec: 15-600, max_timeout_sec: 15-1800, retention_days: 0-365 (default 7, 0 disables auto cleanup), max_file_mb)"},
+				"notifications":             map[string]any{"type": "object", "description": "Outbound notification settings (enabled, fleet_base_url, discord_webhook_op_ref, discord_channel_op_refs, notify_approvals, min_priority)"},
+				"discord":                   map[string]any{"type": "object", "description": "Discord bot settings (enabled, category_name, auto_sync_channels, channels, allow_approvals, auto_approve, mirror_web_turns, silent_web_mirrors, async_ping_min_seconds, fleet_base_url)"},
+				"channel_model":             strProp("Optional per-channel model override for the current channel (alias, provider/model, \"auto\", or \"\" to clear override and use global default_chat)"),
+				"verify_models":             boolProp("Probe newly selected models before saving (default true)"),
 			}),
 		),
 		makeToolSpec(
@@ -850,7 +843,6 @@ func (e *Engine) execAssistantConfigGetTool(tctx *toolExecContext) map[string]an
 		"recommended_model_defaults": map[string]string{
 			"default_chat": defModels.DefaultChat,
 			"fast":         defModels.Fast,
-			"heartbeat":    defModels.Heartbeat,
 			"frontier":     defModels.Frontier,
 			"decision":     defModels.Decision,
 			"observer":     defModels.Observer,

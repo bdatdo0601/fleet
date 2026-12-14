@@ -18,7 +18,7 @@ func TestCLIAssistantUserOnboardingLifecycleAndOpen(t *testing.T) {
 	tmp := t.TempDir()
 	stateDir := filepath.Join(tmp, "owner-state")
 	runDir := filepath.Join(tmp, "run-fleet-assistant")
-	vaultDir := filepath.Join(tmp, "ObsidianVault")
+	vaultDir := filepath.Join(tmp, "AssistantVault")
 	for _, d := range []string{stateDir, runDir, vaultDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
@@ -35,12 +35,16 @@ func TestCLIAssistantUserOnboardingLifecycleAndOpen(t *testing.T) {
 	origUserMgr := assistantUserMgrFactory
 	origACLMgr := assistantACLMgrFactory
 	origInstallDaemon := installAssistantDaemon
+	origInstallObsidian := installObsidianDaemon
 	origRemoveDaemon := removeAssistantDaemon
+	origLookPathOB := lookPathOB
 	t.Cleanup(func() {
 		assistantUserMgrFactory = origUserMgr
 		assistantACLMgrFactory = origACLMgr
 		installAssistantDaemon = origInstallDaemon
+		installObsidianDaemon = origInstallObsidian
 		removeAssistantDaemon = origRemoveDaemon
+		lookPathOB = origLookPathOB
 	})
 
 	assistantHome := filepath.Join(tmp, "assistant-home")
@@ -84,17 +88,22 @@ func TestCLIAssistantUserOnboardingLifecycleAndOpen(t *testing.T) {
 		daemonInstalls++
 		return nil
 	}
+	installObsidianDaemon = func(string, string, string, string, string) error {
+		t.Fatalf("did not expect obsidian-sync LaunchDaemon install for plain vault")
+		return nil
+	}
+	lookPathOB = func() string { return "/opt/homebrew/bin/ob" }
 	removeAssistantDaemon = func(label string) error {
 		daemonRemovals = append(daemonRemovals, label)
 		return nil
 	}
 
-	// 1. `fleet assistant user create --obsidian-vault <dir> --untrusted-network`
+	// 1. `fleet assistant user create --vault <dir> --untrusted-network`
 	var out, errBuf bytes.Buffer
 	rc := Run([]string{
 		"assistant", "user", "create",
 		"--run-dir", runDir,
-		"--obsidian-vault", vaultDir,
+		"--vault", vaultDir,
 		"--untrusted-network",
 		"--skip-venv",
 	}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
@@ -247,5 +256,133 @@ func TestCLIAssistantUserFailsClosedOnCorruptPolicy(t *testing.T) {
 		if rErr != nil || !bytes.Equal(got, corruptRaw) {
 			t.Fatalf("%v overwrote corrupt policy file: err=%v got=%q", args, rErr, string(got))
 		}
+	}
+}
+
+func TestCLIAssistantUserVaultFlagsAndObsidianSyncGuard(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "owner-state")
+	runDir := filepath.Join(tmp, "run-fleet-assistant")
+	plainVault := filepath.Join(tmp, "PlainVault")
+	linkedVault := filepath.Join(tmp, "LinkedVault")
+	for _, d := range []string{stateDir, runDir, plainVault, filepath.Join(linkedVault, ".obsidian")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("FLEET_STATE_DIR", stateDir)
+	t.Setenv("FLEET_ASSISTANT_RUN_DIR", runDir)
+
+	origUserMgr := assistantUserMgrFactory
+	origACLMgr := assistantACLMgrFactory
+	origInstallDaemon := installAssistantDaemon
+	origInstallObsidian := installObsidianDaemon
+	origLookPathOB := lookPathOB
+	t.Cleanup(func() {
+		assistantUserMgrFactory = origUserMgr
+		assistantACLMgrFactory = origACLMgr
+		installAssistantDaemon = origInstallDaemon
+		installObsidianDaemon = origInstallObsidian
+		lookPathOB = origLookPathOB
+	})
+
+	assistantUserMgrFactory = func() *system.UserManager {
+		return &system.UserManager{
+			Run: func(context.Context, string, ...string) ([]byte, error) { return nil, nil },
+			Lookups: system.UserLookupFuncs{
+				LookupUser: func(string) (int, int, string, error) { return 451, 451, tmp, nil },
+				LookupGroup: func(string) (int, []string, error) {
+					return 451, []string{"owner", "fleet-assistant"}, nil
+				},
+			},
+		}
+	}
+	assistantACLMgrFactory = func() *system.ACLManager {
+		return &system.ACLManager{
+			Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "ls" {
+					target := args[len(args)-1]
+					return []byte("drwxr-xr-x+ 2 owner staff 64 Jan 1 00:00 " + target + "\n 0: user:fleet-assistant allow read,execute\n"), nil
+				}
+				return nil, nil
+			},
+		}
+	}
+	installAssistantDaemon = func(string, string, string, string) error { return nil }
+	lookPathOB = func() string { return "/opt/homebrew/bin/ob" }
+
+	wantLinkedDir, evalErr := filepath.EvalSymlinks(linkedVault)
+	if evalErr != nil {
+		wantLinkedDir = linkedVault
+	}
+	obsidianInstalls := 0
+	installObsidianDaemon = func(obBin, vaultName, vaultDir, username, _ string) error {
+		obsidianInstalls++
+		if obBin != "/opt/homebrew/bin/ob" || vaultName != "primary" || vaultDir != wantLinkedDir || username != "fleet-assistant" {
+			t.Fatalf("unexpected obsidian daemon args: ob=%q name=%q dir=%q (want %q) user=%q", obBin, vaultName, vaultDir, wantLinkedDir, username)
+		}
+		return nil
+	}
+
+	// Conflicting --vault and --obsidian-vault flags must fail.
+	var out, errBuf bytes.Buffer
+	if rc := Run([]string{
+		"assistant", "user", "create",
+		"--run-dir", runDir,
+		"--vault", plainVault,
+		"--obsidian-vault", linkedVault,
+		"--skip-venv",
+	}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}); rc == 0 || !strings.Contains(errBuf.String(), "cannot pass both --vault and --obsidian-vault") {
+		t.Fatalf("expected conflicting vault flag error, got rc=%d err=%q", rc, errBuf.String())
+	}
+
+	// Conflicting --vault-mode and --obsidian-mode flags must fail.
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{
+		"assistant", "user", "create",
+		"--run-dir", runDir,
+		"--vault", plainVault,
+		"--vault-mode", system.ACLModeReadOnly,
+		"--obsidian-mode", system.ACLModeReadWrite,
+		"--skip-venv",
+	}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}); rc == 0 || !strings.Contains(errBuf.String(), "cannot pass both --vault-mode and --obsidian-mode") {
+		t.Fatalf("expected conflicting mode flag error, got rc=%d err=%q", rc, errBuf.String())
+	}
+
+	// Deprecated --obsidian-vault and --obsidian-mode on a plain vault must succeed without installing obsidian-sync daemon.
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{
+		"assistant", "user", "create",
+		"--run-dir", runDir,
+		"--obsidian-vault", plainVault,
+		"--obsidian-mode", system.ACLModeReadOnly,
+		"--skip-venv",
+	}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}); rc != 0 {
+		t.Fatalf("deprecated alias create failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+	if obsidianInstalls != 0 {
+		t.Fatalf("expected 0 obsidian daemon installs for plain vault, got %d", obsidianInstalls)
+	}
+	pol, err := assistant.LoadOwnerPolicy(stateDir)
+	if err != nil || len(pol.PathGrants) != 1 || pol.PathGrants[0].Mode != system.ACLModeReadOnly {
+		t.Fatalf("unexpected policy after deprecated alias create: err=%v pol=%+v", err, pol)
+	}
+
+	// Linked vault (.obsidian exists) + ob in PATH installs obsidian-sync daemon once.
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run([]string{
+		"assistant", "user", "create",
+		"--run-dir", runDir,
+		"--vault", linkedVault,
+		"--vault-mode", system.ACLModeReadOnly,
+		"--skip-venv",
+	}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}); rc != 0 {
+		t.Fatalf("linked vault create failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+	if obsidianInstalls != 1 {
+		t.Fatalf("expected 1 obsidian daemon install for linked vault, got %d", obsidianInstalls)
 	}
 }

@@ -36,7 +36,6 @@ function buildModelFormFields(cfg: AssistantConfig) {
     observerModel: models.observer || '',
     observerThresholdTokens: String(cfg.observer_threshold_tokens ?? 3000),
     observerIdleMinutes: String(cfg.observer_idle_minutes ?? 30),
-    heartbeatIntervalMinutes: String(cfg.heartbeat_interval_minutes ?? 30),
   };
 }
 

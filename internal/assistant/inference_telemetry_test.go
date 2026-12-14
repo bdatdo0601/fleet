@@ -316,7 +316,6 @@ func TestTurnInferenceMetaClassification(t *testing.T) {
 		{"conversation_delegation", "conversation_delegation", "conversation_delegation", "background", "events", "events.conversation_delegation"},
 		{"agent_watch", "agent_watch", "agent_watch", "background", "agents", "agents.agent_watch"},
 		{"agent_handoff", "agent_handoff", "agent_handoff", "background", "agents", "agents.agent_handoff"},
-		{"heartbeat", "heartbeat", "heartbeat", "background", "schedules", "schedules.heartbeat"},
 		{"timer", "timer", "timer", "background", "schedules", "schedules.timer"},
 	}
 	for _, tc := range cases {

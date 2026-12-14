@@ -424,18 +424,6 @@ func dueDigestSlot(cfg EventsConfig, now time.Time, lastSlot string) (string, bo
 	return bestSlot, true
 }
 
-func (e *Engine) buildHeartbeatChecklistPrompt() (string, bool) {
-	v, err := e.vault()
-	if err != nil {
-		return "", false
-	}
-	raw, err := v.ReadFile("_agent/HEARTBEAT.md")
-	if err != nil || !NonEmptyBody(raw) {
-		return "", false
-	}
-	return strings.TrimSpace(raw), true
-}
-
 func containsAffirmativePhrase(low, phrase string) bool {
 	offset := 0
 	for {

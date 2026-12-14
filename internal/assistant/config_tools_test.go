@@ -16,7 +16,6 @@ func TestNormalizeConfigUpgradesLegacyModelSlots(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Models.DefaultChat = "anthropic/claude-haiku-4.5"
 	cfg.Models.Fast = "openai/gpt-5-nano"
-	cfg.Models.Heartbeat = "openai/gpt-5-nano"
 	cfg.Models.Frontier = "anthropic/claude-sonnet-4.6"
 	cfg.Models.Observer = "deepseek/deepseek-chat"
 	cfg.Models.Reflector = "openai/gpt-6-astra"
@@ -25,8 +24,8 @@ func TestNormalizeConfigUpgradesLegacyModelSlots(t *testing.T) {
 	if got.Models.DefaultChat != "anthropic/claude-haiku-5.5" {
 		t.Fatalf("expected default_chat upgraded, got %q", got.Models.DefaultChat)
 	}
-	if got.Models.Fast != DefaultFastModel || got.Models.Heartbeat != DefaultFastModel {
-		t.Fatalf("expected fast/heartbeat upgraded to %q, got fast=%q heartbeat=%q", DefaultFastModel, got.Models.Fast, got.Models.Heartbeat)
+	if got.Models.Fast != DefaultFastModel {
+		t.Fatalf("expected fast upgraded to %q, got fast=%q", DefaultFastModel, got.Models.Fast)
 	}
 	if got.Models.Frontier != "anthropic/claude-sonnet-5.5" {
 		t.Fatalf("expected frontier upgraded, got %q", got.Models.Frontier)
@@ -78,7 +77,7 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 
 	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), BypassHITL: false}
 	chatAutoCtx := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config(), BypassHITL: true}
-	bgCtx := &toolExecContext{ChannelID: "briefing", Source: "heartbeat", Config: eng.Config(), BypassHITL: true}
+	bgCtx := &toolExecContext{ChannelID: "briefing", Source: "timer", Config: eng.Config(), BypassHITL: true}
 
 	// 1. assistant_config_get returns secret-free live config and recommended defaults.
 	rawGet, err := eng.executeTool(t.Context(), ToolCall{ID: "g1", Type: "function", Function: ToolCallFunction{Name: "assistant_config_get", Arguments: `{}`}}, chatCtx)
@@ -98,25 +97,24 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 		Type:     "function",
 		Function: ToolCallFunction{Name: "assistant_config_update", Arguments: `{"models":{"default_chat":"sonnet"}}`},
 	}, bgCtx); err == nil {
-		t.Fatalf("expected heartbeat turn to be forbidden from assistant_config_update")
+		t.Fatalf("expected timer turn to be forbidden from assistant_config_update")
 	}
 
 	// 3. Direct chat with HITL enabled pauses for approval with clear summary.
 	_, aprErr := eng.executeTool(t.Context(), ToolCall{
 		ID:       "hitl1",
 		Type:     "function",
-		Function: ToolCallFunction{Name: "assistant_config_update", Arguments: `{"models":{"default_chat":"sonnet"},"heartbeat_interval_minutes":15}`},
+		Function: ToolCallFunction{Name: "assistant_config_update", Arguments: `{"models":{"default_chat":"sonnet"}}`},
 	}, chatCtx)
 	reqApr, isApr := errors.AsType[*approvalRequiredError](aprErr)
 	if !isApr || reqApr.RiskLevel != "assistant_config" || !strings.Contains(reqApr.Summary, "anthropic/claude-sonnet-5.5") {
 		t.Fatalf("expected assistant_config approvalRequiredError, got %v", aprErr)
 	}
 
-	// 4. Verified update switches default_chat via alias, updates fast/heartbeat/routing/settings, and preserves secrets.
+	// 4. Verified update switches default_chat via alias, updates fast/observer/routing/settings, and preserves secrets.
 	updArgs := `{
-		"models": {"default_chat": "sonnet", "fast": "mini", "heartbeat": "/inkling", "aliases": {"work": "google/gemini-4-neon"}},
+		"models": {"default_chat": "sonnet", "fast": "mini", "observer": "/inkling", "aliases": {"work": "google/gemini-4-neon"}},
 		"routing": {"mode": "auto"},
-		"heartbeat_interval_minutes": 15,
 		"events": {"quiet_hours_start": "22:30"},
 		"sandbox": {"retention_days": 14},
 		"transcribe": {"language": "en"}
@@ -133,14 +131,14 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 	if got.Models.DefaultChat != "anthropic/claude-sonnet-5.5" {
 		t.Fatalf("expected default_chat=anthropic/claude-sonnet-5.5, got %q", got.Models.DefaultChat)
 	}
-	if got.Models.Fast != "thinkingmachines/inkling-2-mini" || got.Models.Heartbeat != "thinkingmachines/inkling-2-small" {
-		t.Fatalf("unexpected fast/heartbeat models: fast=%q heartbeat=%q", got.Models.Fast, got.Models.Heartbeat)
+	if got.Models.Fast != "thinkingmachines/inkling-2-mini" || got.Models.Observer != "thinkingmachines/inkling-2-small" {
+		t.Fatalf("unexpected fast/observer models: fast=%q observer=%q", got.Models.Fast, got.Models.Observer)
 	}
 	if got.Models.Aliases["work"] != "google/gemini-4-neon" {
 		t.Fatalf("expected custom alias preserved, got %+v", got.Models.Aliases)
 	}
-	if got.Routing.Mode != RoutingModeAuto || got.HeartbeatIntervalMinutes != 15 || got.Events.QuietHoursStart != "22:30" || got.Sandbox.RetentionDays == nil || *got.Sandbox.RetentionDays != 14 || got.Transcribe.Language != "en" {
-		t.Fatalf("unexpected updated settings: routing=%+v hb=%d events=%+v sandbox=%+v transcribe=%+v", got.Routing, got.HeartbeatIntervalMinutes, got.Events, got.Sandbox, got.Transcribe)
+	if got.Routing.Mode != RoutingModeAuto || got.Events.QuietHoursStart != "22:30" || got.Sandbox.RetentionDays == nil || *got.Sandbox.RetentionDays != 14 || got.Transcribe.Language != "en" {
+		t.Fatalf("unexpected updated settings: routing=%+v events=%+v sandbox=%+v transcribe=%+v", got.Routing, got.Events, got.Sandbox, got.Transcribe)
 	}
 	if got.APIKey != "sk-or-super-secret-value" || got.Embeddings.APIKey != "sk-embed-secret" || got.Discord.AuthorizedUserID != "143190607408398336" || len(got.Credentials) != 1 || len(got.MCPServers) != 1 || got.MCPServers[0].Env["SECRET"] != "raw-mcp-secret" {
 		t.Fatalf("expected secrets and protected fields preserved after patch, got %+v", got)
@@ -164,9 +162,11 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 		t.Fatalf("expected default_chat unchanged after failed probe, got %q", eng.Config().Models.DefaultChat)
 	}
 
-	// 6. Deprecated model, forbidden fields, and unknown keys are rejected.
+	// 6. Deprecated model, removed heartbeat fields, forbidden fields, and unknown keys are rejected.
 	for _, badArgs := range []string{
-		`{"models":{"heartbeat":"openai/gpt-5-nano"}}`,
+		`{"heartbeat_interval_minutes":15}`,
+		`{"models":{"heartbeat":"mini"}}`,
+		`{"models":{"fast":"openai/gpt-5-nano"}}`,
 		`{"models":{"default_chat":"auto"}}`,
 		`{"api_key":"sk-leak"}`,
 		`{"embeddings":{"api_key":"sk-leak"}}`,

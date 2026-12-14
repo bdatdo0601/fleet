@@ -86,8 +86,8 @@ func TestAssistantConfigAlertsInstantAndValidated(t *testing.T) {
 		t.Fatal("expected 400 validation error for invalid discord_ping")
 	}
 
-	// 6. Event/heartbeat turns cannot mutate alerting config (403).
-	for _, src := range []string{"event", "agent_watch", "heartbeat"} {
+	// 6. Event/timer turns cannot mutate alerting config (403).
+	for _, src := range []string{"event", "agent_watch", "timer"} {
 		if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
 			"action":       "set_channel",
 			"channel_id":   "general",
@@ -197,10 +197,10 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 
 	cfg.Events.Alerting.ChannelPolicies["fleet-ops"] = ChannelAlertPolicy{DiscordPing: "action_only"}
 	dAction := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
-		TriggerSource: "heartbeat",
+		TriggerSource: "event_digest",
 	}, "All green, nothing needed.", nil, false, daytime)
 	if dAction.Notify {
-		t.Fatalf("expected action_only not to notify on non-actionable heartbeat, got %+v", dAction)
+		t.Fatalf("expected action_only not to notify on non-actionable event_digest, got %+v", dAction)
 	}
 
 	cfg.Events.Alerting.ChannelPolicies["fleet-ops"] = ChannelAlertPolicy{DiscordPing: "always"}
@@ -212,7 +212,7 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 		t.Fatalf("expected discord_ping=always to notify loudly in channel, got %+v", dAlways)
 	}
 
-	// 5. Sacred opt_in policy: suppresses agent_watch, agent_handoff, event_batch suggest/escalate, and heartbeat;
+	// 5. Sacred opt_in policy: suppresses agent_watch, agent_handoff, event_batch suggest/escalate, and event_digest;
 	// allows NotifyOnDone, explicit set_turn_alert(ping), and CriticalSystemAlert.
 	cfg.Events.Alerting.ChannelPolicies = nil
 	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "opt_in"
@@ -224,7 +224,7 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 		{"agent_handoff", turnOptions{TriggerSource: "agent_handoff"}},
 		{"event_batch_suggest", turnOptions{TriggerSource: "event_batch", ProactiveDecision: "suggest"}},
 		{"event_batch_escalate", turnOptions{TriggerSource: "event_batch", ProactiveDecision: "escalate"}},
-		{"heartbeat", turnOptions{TriggerSource: "heartbeat"}},
+		{"event_digest", turnOptions{TriggerSource: "event_digest"}},
 		{"agent_transition", turnOptions{TriggerSource: "event", EventType: "agent.transition"}},
 	} {
 		d := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, tc.opts, "Action needed: unrequested item", nil, false, daytime)

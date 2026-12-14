@@ -12,10 +12,10 @@ tags: [routing, digest, notifications, timers, topics, alerting, provenance]
 - **Event Filter Stream & Event Digest (`assistant_digest_items`):** Deterministic ingress routes each normalized `fleet.event.v1` event into `noise`, `digest` (0-LLM coalescing), or `escalate` (immediate Assistant Inbox turn).
 
 ## 2. Interacting with the Event Digest (`fleet_digest_list` / `fleet_digest_act`)
-- Canonical digest statuses: `open` (Settling / Ready / Held), `notified`, `investigating`, `handled`, `noise`.
+- Canonical digest statuses: `open` (Settling / Ready / Held), `notified`, `investigating`, `handled`, `noise`. Viewing items in the Attention Inbox does not mark them handled automatically; items leave `open` via triage or explicit actions (`Done`, `Mark all read`, `Mute similar`, or `fleet_digest_act`).
 - When the user asks *"how's my digest?"*, *"anything need flagging?"*, or *"anything open?"*, call `fleet_digest_list(status="open")` (`fleet.digest_list` in Code Mode) first, group high-signal items concisely, and offer to escalate, mark read/done, or mute similar patterns.
-- Use `fleet_digest_act(action="escalate"|"mark_read"|"mark_unread"|"mute", id=..., channel_id="general"|"work", note="...", hours=...)` to act on a digest card.
-- When a turn starts with `[Escalated from Event Digest]`, inspect the `User prompt / focus:` block carefully and focus read-only investigation before acting.
+- Use `fleet_digest_act(action="escalate"|"mark_read"|"mark_unread"|"mute", id=..., channel_id="general"|"work", note="...", hours=...)` to act on a digest card (`status="handled"` or `"all"` inspects earlier ledger entries).
+- When a turn starts with `[Escalated from Event Digest]`, inspect the `User prompt / focus:` block carefully and focus your investigation/action on that exact request using read-only tools (`fleet_inspect_agent`, `fleet_events_list`, or external `mcp__*` read tools) before replying.
 
 ## 3. Deterministic Ingress Rules, Provenance Traces & Self-Configuration
 - **Why was an event surfaced, silenced, or approval-gated?** Call `fleet_events_trace(event_id=..., digest_id=..., approval_id=...)` to inspect the full `assistant_event_decisions` timeline, trust verdict (`trusted` / `untrusted` + `trust_source`), and HITL effect class (`read_only`, `internal_write`, `external_effect`, `host_privileged`).

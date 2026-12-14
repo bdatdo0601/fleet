@@ -136,6 +136,7 @@ type FleetDeps interface {
 	GrantHostPathACL(ctx context.Context, path, mode, reason, approvalID, ticket, argsJSON string) (POSIXPathGrant, error)
 	PublishEvent(ev events.Event) (events.Event, bool, error)
 	TriggerReleaseCheck(reason string) error
+	TriggerPluginUpdateCheck(name, reason string) error
 	SubscribeEvents() chan events.Event
 	UnsubscribeEvents(ch chan events.Event)
 }
@@ -405,7 +406,7 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"priority":     strProp("low, normal, or urgent"),
 			"cooldown_key": strProp("Optional deduplication/cooldown key"),
 		}, "title", "body")),
-		makeToolSpec("fleet_digest_list", "List Event Digest ledger entries filtered by read receipt status (unread by default, read, escalated, or all). Items are automatically marked read when viewed by the user.", schemaObj(map[string]any{
+		makeToolSpec("fleet_digest_list", "List Event Digest ledger entries filtered by status (unread by default, read, escalated, or all).", schemaObj(map[string]any{
 			"status":   strProp("unread (default, no read receipt), read, escalated, or all"),
 			"category": strProp("Optional category filter (agent, github, slack, infra, other)"),
 			"channel":  strProp("Optional suggested channel filter (general or work)"),
@@ -561,7 +562,7 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"limit":       intProp("Max results"),
 			"vault":       strProp("Optional vault name (default \"agent\")"),
 		}, "query")),
-		makeToolSpec("vault_read", "Read one Markdown file from the Obsidian vault.", schemaObj(map[string]any{
+		makeToolSpec("vault_read", "Read one Markdown file from the assistant vault.", schemaObj(map[string]any{
 			"path":  strProp("Relative path inside vault"),
 			"vault": strProp("Optional vault name (default \"agent\")"),
 		}, "path")),
@@ -583,6 +584,7 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"max_bytes": intProp("Max bytes to return (default 16384, max 32768)"),
 		}, "output_id")),
 	}
+	specs = append(specs, wikiToolSpecs()...)
 	return append(specs, uiToolSpecs()...)
 }
 
@@ -686,7 +688,7 @@ func uiToolSpecs() []ToolSpec {
 
 func skillToolSpecs() []ToolSpec {
 	return []ToolSpec{
-		makeToolSpec("skill_list", "List available SKILL.md playbooks in the Obsidian vault.", schemaObj(map[string]any{})),
+		makeToolSpec("skill_list", "List available SKILL.md playbooks in the assistant vault.", schemaObj(map[string]any{})),
 		makeToolSpec("skill_read", "Read the full SKILL.md instructions (or a companion file) for a named skill.", schemaObj(map[string]any{
 			"name": strProp("Skill slug"),
 			"file": strProp("Optional relative companion file inside the skill bundle (e.g. REFERENCE.md or references/guide.md); omit to read SKILL.md"),
@@ -904,7 +906,7 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	if strings.HasPrefix(name, "skill_") {
 		return e.dispatchSkillTool(ctx, name, args, rawArgs, tctx)
 	}
-	if strings.HasPrefix(name, "vault_") {
+	if isVaultOrWikiTool(name) {
 		return e.dispatchVaultTool(ctx, name, args, rawArgs, tctx)
 	}
 	if strings.HasPrefix(name, "timer_") || name == "outbox_notify" {
@@ -1410,6 +1412,9 @@ func (e *Engine) dispatchVaultTool(ctx context.Context, name string, args map[st
 	case "vault_delete":
 		return e.execVaultDeleteTool(ctx, args, rawArgs, tctx)
 	default:
+		if strings.HasPrefix(name, "wiki_") {
+			return e.dispatchWikiTool(ctx, name, args, tctx)
+		}
 		return nil, newErr("unknown vault tool "+name, http.StatusBadRequest)
 	}
 }
@@ -1498,9 +1503,9 @@ func (e *Engine) execSpeechVocabularyAddTool(args map[string]any) (any, error) {
 }
 
 func transcribeToolSpec() ToolSpec {
-	return makeToolSpec("transcribe_audio", "Transcribe a local audio or voice-note file from sandbox /work or a mounted Obsidian vault using local whisper-cli.", schemaObj(map[string]any{
+	return makeToolSpec("transcribe_audio", "Transcribe a local audio or voice-note file from sandbox /work or the assistant vault using local whisper-cli.", schemaObj(map[string]any{
 		"source":   strProp("File location: sandbox (default) or vault"),
-		"path":     strProp("Relative path inside sandbox /work (e.g. in/memo.m4a) or inside the Obsidian vault"),
+		"path":     strProp("Relative path inside sandbox /work (e.g. in/memo.m4a) or inside the assistant vault"),
 		"vault":    strProp("Optional vault name when source=vault (default \"agent\")"),
 		"language": strProp("Optional language code (e.g. en, vi) or auto"),
 	}, "path"))

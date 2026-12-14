@@ -175,7 +175,7 @@
           <Badge text="Online" variant="ok" />
         </div>
         <div class="text-xs text-text-soft">
-          Chat, timers, heartbeats, and trusted events have full {assistantUser} workspace access and outbound network.
+          Chat, timers, and trusted events have full {assistantUser} workspace access and outbound network.
         </div>
       </div>
       <div

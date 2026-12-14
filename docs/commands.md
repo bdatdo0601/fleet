@@ -24,8 +24,8 @@
 | Any Mac | `fleet usage [--cached\|--local] [--json] [--harness H]` | Shows quota windows and usage status across `claude`, `codex`, and `antigravity` |
 | Any Mac | `fleet session <setup\|claude\|agy\|codex> ...` | Manages persistent Rex/tmux/app agent sessions (`start`, `start-attach`, `start-task`, `resume`, `attach`, `list`, `kill`, `kill-all`, `upgrade`) |
 | Any Mac / Admin | `fleet events [ls\|tail\|emit\|inbox-deploy\|inbox-policy\|inbox-configure\|inbox-status]` | Queries, streams, or emits authoritative Fleet Event Bus events and manages the SQS webhook inbox |
-| Lighthouse / Any Mac | `fleet assistant <user\|serve\|open\|setup\|doctor\|status\|ask\|approvals\|approve\|deny\|timers\|sandbox-reset\|node-install\|mcp-*>` | Provisions the isolated `fleet-assistant` OS user space, runs the assistant daemon, opens local auth URLs, and manages Obsidian skills, HITL approvals, and MCP OAuth |
-| Lighthouse / Admin | `fleet plugin <install\|setup\|update\|config\|restart\|list\|doctor\|remove> ...` | Installs, configures, supervises, and updates Fleet plugins on the lighthouse (including built-in `pocket-id` and `slacker`) |
+| Lighthouse / Any Mac | `fleet assistant <user\|serve\|open\|setup\|doctor\|status\|ask\|approvals\|approve\|deny\|timers\|sandbox-reset\|node-install\|mcp-*>` | Provisions the isolated `fleet-assistant` OS user space, runs the assistant daemon, opens local auth URLs, and manages vault skills, HITL approvals, and MCP OAuth |
+| Lighthouse / Admin | `fleet plugin <install\|setup\|update\|check\|config\|restart\|list\|doctor\|remove> ...` | Installs, configures, supervises, and updates Fleet plugins on the lighthouse (including built-in `pocket-id` and `slacker`) |
 | Any Mac / Admin | `fleet memory ...` | Manages shared agent memory (`ls`, `search`, `set`, `import`, `promote`, `review`, `curator setup`) |
 | Any Mac | `fleet mcp install\|uninstall\|status\|bridge` | Installs or inspects skills and lifecycle hooks for installed agent harnesses, or runs the `stdio` bridge to `fleet node` |
 | Any Mac | `fleet status` | Shows the services, whether the lighthouse is reachable, and this device's IP |

@@ -19,7 +19,7 @@
     <div class="flex flex-col gap-1.5 min-w-0">
       <label class="flex items-center gap-2 text-[13px]">
         <input type="checkbox" bind:checked={form.enabled} />
-        <span>Enable always-on scheduler &amp; heartbeat</span>
+        <span>Enable always-on scheduler</span>
       </label>
       <label class="flex items-center gap-2 text-[13px]">
         <input type="checkbox" bind:checked={form.zdr} />
@@ -35,7 +35,7 @@
   <section
     class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
   >
-    <h4 class="m-0 text-[14px] font-semibold text-text">API &amp; Heartbeat</h4>
+    <h4 class="m-0 text-[14px] font-semibold text-text">OpenRouter API</h4>
     <div
       class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
     >
@@ -49,11 +49,6 @@
           />
         {/snippet}
       </Field>
-      <Field label="Heartbeat Interval (mins, 0=off)">
-        {#snippet children(id)}
-          <input {id} type="number" min="0" bind:value={form.heartbeatIntervalMinutes} />
-        {/snippet}
-      </Field>
     </div>
     <div class="flex flex-wrap items-center gap-1.5">
       <button type="button" class="btn btn-sm" onclick={() => void testOpenRouterAction()}>
@@ -65,8 +60,8 @@
   <section
     class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
   >
-    <h4 class="m-0 text-[14px] font-semibold text-text">Primary Obsidian Vault</h4>
-    <Field label="Obsidian Vault Path on Lighthouse" hint={`Active: ${cfg.effective_vault_path || ""}`}>
+    <h4 class="m-0 text-[14px] font-semibold text-text">Assistant Vault</h4>
+    <Field label="Vault Directory Path on Lighthouse" hint={`Active: ${cfg.effective_vault_path || ""} (plain Markdown folder; optional Obsidian Sync)`}>
       {#snippet children(id)}
         <input
           {id}

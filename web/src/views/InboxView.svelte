@@ -531,7 +531,6 @@
       onDismissApprovalLocally={dismissApprovalLocally}
       onRefreshQuietly={refreshQuietly}
       onRefresh={refreshAfterAction}
-      onReceiptsSent={refreshQuietly}
       refreshEpoch={digestViewEpoch}
     />
   {/if}

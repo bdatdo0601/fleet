@@ -34,7 +34,6 @@ func TestResolveTurnRouteBackgroundSpendGuards(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Models.DefaultChat = "thinkingmachines/inkling-2-small"
 	cfg.Models.Fast = "anthropic/claude-haiku-5.5"
-	cfg.Models.Heartbeat = "anthropic/claude-haiku-5.5"
 	cfg.Models.Frontier = "openai/gpt-6.2-sol"
 
 	// Channel configured with "auto" / frontier must NOT escalate automated background turns.

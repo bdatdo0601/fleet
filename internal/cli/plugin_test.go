@@ -512,3 +512,72 @@ func TestIsFleetRuntimePlugin(t *testing.T) {
 		t.Fatalf("expected third-party binary plugin not to match fleet runtime plugin")
 	}
 }
+
+func TestPluginCheckAndSyncViaAPI(t *testing.T) {
+	etc := t.TempDir()
+	t.Setenv("FLEET_NEBULA_ETC", etc)
+	stateDir := t.TempDir()
+
+	var checkCalls, updateCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/plugins/check" && r.Method == http.MethodPost:
+			checkCalls++
+			if checkCalls == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "triggered": true, "cooldown_seconds": 0})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "triggered": false, "cooldown_seconds": 14})
+		case r.URL.Path == "/v1/plugins/update" && r.Method == http.MethodPost:
+			updateCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"name": "demo", "old_tag": "v1", "new_tag": "v2", "updated": true},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	nodeBytes, err := json.Marshal(client.NodeConfig{Name: "lighthouse", API: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(etc, "fleet.json"), nodeBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if code, out, errOut := runPluginCLI([]string{"plugin", "check", "demo"}); code != 0 || !strings.Contains(out, "triggered") {
+		t.Fatalf("plugin check (1) code=%d out=%q err=%q", code, out, errOut)
+	}
+	if code, out, errOut := runPluginCLI([]string{"plugin", "check", "demo"}); code != 0 || !strings.Contains(out, "cooldown 14s") {
+		t.Fatalf("plugin check (2) code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	var syncOut bytes.Buffer
+	syncCIO := &IO{Stdout: &syncOut, Stderr: &syncOut}
+	syncInstalledPluginsViaAPI(syncCIO, "[test]", srv.URL, stateDir)
+	if updateCalls != 1 || !strings.Contains(syncOut.String(), "updated plugin demo (v1 -> v2)") {
+		t.Fatalf("expected syncInstalledPluginsViaAPI to call API, updateCalls=%d out=%q", updateCalls, syncOut.String())
+	}
+
+	// Fallback to local syncInstalledPlugins when API is unreachable.
+	srv.Close()
+	srcDir := filepath.Join(t.TempDir(), "local-only")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(`{"name":"local-only","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateDir, srcDir); err != nil {
+		t.Fatal(err)
+	}
+	syncOut.Reset()
+	syncInstalledPluginsViaAPI(syncCIO, "[test]", srv.URL, stateDir)
+	if strings.Contains(syncOut.String(), "warning") {
+		t.Fatalf("expected clean local fallback when API is offline, got %q", syncOut.String())
+	}
+}

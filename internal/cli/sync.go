@@ -295,7 +295,7 @@ func cmdSyncOwner(args []string, cio *IO) error {
 		restartStaleFleetPlugins(cio, stamp, owner, cmp.Or(node.StateDir, paths.StateDir()))
 	}
 	if strings.HasPrefix(node.API, "http://127.0.0.1") && !in.NoUpdate {
-		syncInstalledPlugins(cio, stamp, cmp.Or(node.StateDir, paths.StateDir()))
+		syncInstalledPluginsViaAPI(cio, stamp, node.API, cmp.Or(node.StateDir, paths.StateDir()))
 	}
 	if !in.NoUpdate {
 		syncSessionProviders(cio, stamp)
@@ -339,19 +339,7 @@ func syncInstalledPlugins(cio *IO, stamp, stateDir string) {
 			}
 		}
 	}
-	installed, lErr := plugins.LoadAll(stateDir)
-	if lErr != nil {
-		return
-	}
-	for _, inst := range installed {
-		for _, pr := range plugins.CheckPrerequisites(ctx, inst, plugins.PrereqCheckOpts{Passive: true}) {
-			if pr.Status != plugins.PrereqStatusMissing {
-				continue
-			}
-			cio.printf("%s plugin %s prerequisite warning [%s]: %s — run 'fleet plugin setup %s' to configure\n",
-				stamp, inst.Manifest.Name, pr.ID, pr.Detail, inst.Manifest.Name)
-		}
-	}
+	warnMissingPluginPrerequisites(cio, stamp, stateDir)
 }
 
 func restartStaleOwnerAgents(cio *IO, stamp, owner string) bool {

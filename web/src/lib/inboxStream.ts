@@ -85,9 +85,9 @@ function topicPriority(top: ChatTopic) {
   return 4;
 }
 
-function digestPriority(item: DigestItem, readIds?: Set<string>) {
+function digestPriority(item: DigestItem) {
   const st = (item.status || '').toLowerCase();
-  const isRead = Boolean(item.read_at) || Boolean(readIds?.has(item.id));
+  const isRead = Boolean(item.read_at);
   const sev = (item.severity || '').toLowerCase();
 
   if (
@@ -111,9 +111,9 @@ function digestPriority(item: DigestItem, readIds?: Set<string>) {
   return 5;
 }
 
-function isDigestExpandedByDefault(item: DigestItem, readIds?: Set<string>) {
+function isDigestExpandedByDefault(item: DigestItem) {
   const st = (item.status || '').toLowerCase();
-  const isRead = Boolean(item.read_at) || Boolean(readIds?.has(item.id));
+  const isRead = Boolean(item.read_at);
 
   if (isRead) {
     return false;
@@ -127,7 +127,6 @@ export interface BuildInboxStreamInput {
   sessions: AgentSession[];
   topics: ChatTopic[];
   digest: DigestItem[];
-  readDigestIds?: Set<string>;
 }
 
 export function buildInboxStreamItems(input: BuildInboxStreamInput) {
@@ -207,7 +206,7 @@ export function buildInboxStreamItems(input: BuildInboxStreamInput) {
       key: `digest:${item.id}`,
       kind: 'digest',
       digest: item,
-      priority: digestPriority(item, input.readDigestIds),
+      priority: digestPriority(item),
       timestampMs: parseTimestampMs(item.updated_at || item.created_at),
       searchText: normalizeSearch([
         'digest',
@@ -220,7 +219,7 @@ export function buildInboxStreamItems(input: BuildInboxStreamInput) {
         item.triage_note,
         ...bullets,
       ]),
-      defaultExpanded: isDigestExpandedByDefault(item, input.readDigestIds),
+      defaultExpanded: isDigestExpandedByDefault(item),
     });
   }
 

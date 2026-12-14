@@ -3,6 +3,7 @@ package assistant
 import (
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,9 +23,8 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 	fixedNow := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
 	eng.SetNowFunc(func() time.Time { return fixedNow })
 
-	// Configure digest in America/New_York with 08:30 and 17:30 slots, heartbeat 30m, and one enabled + one disabled pull source.
+	// Configure digest in America/New_York with 08:30 and 17:30 slots and one enabled + one disabled pull source.
 	cfg := eng.Config()
-	cfg.HeartbeatIntervalMinutes = 30
 	cfg.Events.Enabled = new(true)
 	cfg.Events.Timezone = "America/New_York"
 	cfg.Events.Proactive.DigestEnabled = new(true)
@@ -35,15 +35,6 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 	}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatalf("UpdateConfig failed: %v", err)
-	}
-
-	// Write non-empty _agent/HEARTBEAT.md so Heartbeat Checklist appears.
-	v, err := eng.Vault()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := v.WriteFile("_agent/HEARTBEAT.md", "Check waiting sessions and unread reminders."); err != nil {
-		t.Fatal(err)
 	}
 
 	// Seed digest last slot and pull cursor.
@@ -89,23 +80,21 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSchedules(false) failed: %v", err)
 	}
-	if sv.Counts.ActiveTimers != 1 || sv.Counts.ActiveBuiltin != 4 || sv.Counts.TotalActive != 5 {
+	if sv.Counts.ActiveTimers != 1 || sv.Counts.ActiveBuiltin != 3 || sv.Counts.TotalActive != 4 {
 		t.Fatalf("unexpected counts: %+v", sv.Counts)
 	}
 	if len(sv.Timers) != 1 || sv.Timers[0].ID != cronTmr.ID || sv.Timers[0].TopicSlug != top.Slug || sv.Timers[0].TopicTitle != top.Title {
 		t.Fatalf("unexpected timers view: %+v", sv.Timers)
 	}
-	if len(sv.Builtin) != 4 {
-		t.Fatalf("expected 4 builtin schedules, got %+v", sv.Builtin)
+	if len(sv.Builtin) != 3 {
+		t.Fatalf("expected 3 builtin schedules, got %+v", sv.Builtin)
 	}
 
-	var digestItem, hbItem, pullItem, lifecycleItem *BuiltinSchedule
+	var digestItem, pullItem, lifecycleItem *BuiltinSchedule
 	for i := range sv.Builtin {
 		switch sv.Builtin[i].Kind {
 		case "digest":
 			digestItem = &sv.Builtin[i]
-		case "heartbeat":
-			hbItem = &sv.Builtin[i]
 		case "pull_source":
 			pullItem = &sv.Builtin[i]
 		case "topic_lifecycle":
@@ -115,17 +104,14 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 	if digestItem == nil || digestItem.NextRunAt != "2026-12-08T22:30:00+00:00" || digestItem.LastRunAt != "2026-12-08T13:30:00+00:00" {
 		t.Fatalf("unexpected digest schedule: %+v", digestItem)
 	}
-	if hbItem == nil || hbItem.IntervalSeconds != 1800 || hbItem.SettingsTab != "general" {
-		t.Fatalf("unexpected heartbeat schedule: %+v", hbItem)
-	}
 	if pullItem == nil || pullItem.NextRunAt != "2026-12-08T15:10:00+00:00" {
 		t.Fatalf("unexpected pull source schedule: %+v", pullItem)
 	}
 	if lifecycleItem == nil || lifecycleItem.ID != "builtin:topic_lifecycle" || lifecycleItem.IntervalSeconds != 120 {
 		t.Fatalf("unexpected topic_lifecycle schedule: %+v", lifecycleItem)
 	}
-	if eng.ActiveScheduleCount() != 5 {
-		t.Fatalf("expected ActiveScheduleCount=5, got %d", eng.ActiveScheduleCount())
+	if eng.ActiveScheduleCount() != 4 {
+		t.Fatalf("expected ActiveScheduleCount=4, got %d", eng.ActiveScheduleCount())
 	}
 
 	// 2. Include inactive view returns disabled timer too, without changing active counts.
@@ -135,14 +121,6 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 	}
 	if len(svAll.Timers) != 2 || svAll.Counts.ActiveTimers != 1 {
 		t.Fatalf("unexpected includeInactive timers: len=%d counts=%+v", len(svAll.Timers), svAll.Counts)
-	}
-
-	// 3. Clearing HEARTBEAT.md hides Heartbeat Checklist from builtin schedules.
-	if _, err := v.WriteFile("_agent/HEARTBEAT.md", "   \n"); err != nil {
-		t.Fatal(err)
-	}
-	if cnt := eng.ActiveScheduleCount(); cnt != 4 {
-		t.Fatalf("expected ActiveScheduleCount=4 without heartbeat, got %d", cnt)
 	}
 }
 
@@ -273,4 +251,176 @@ func TestPullSourceScheduleFallbackOmitsGitHubAPI(t *testing.T) {
 	if !found {
 		t.Fatalf("expected builtin:pull:custom-pull in %+v", built)
 	}
+}
+
+func TestMigrateLegacyHeartbeatChecklist(t *testing.T) {
+	t.Parallel()
+
+	t.Run("migrates non-empty HEARTBEAT.md with custom interval and model once", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		cfgPath := filepath.Join(tmp, "assistant.json")
+		legacyJSON := `{
+			"enabled": true,
+			"heartbeat_interval_minutes": 15,
+			"models": {
+				"default_chat": "anthropic/claude-haiku-5.5",
+				"fast": "anthropic/claude-haiku-5.5",
+				"heartbeat": "local/qwen3"
+			},
+			"events": {
+				"proactive": {
+					"digest_channel": "briefing"
+				}
+			}
+		}`
+		if err := os.WriteFile(cfgPath, []byte(legacyJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// LoadConfig ignores removed legacy heartbeat fields cleanly.
+		if _, err := LoadConfig(cfgPath); err != nil {
+			t.Fatalf("LoadConfig on legacy assistant.json failed: %v", err)
+		}
+
+		eng, err := Open(filepath.Join(tmp, "assistant.db"), cfgPath, filepath.Join(tmp, "vault"), &fakeDeps{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = eng.Close() }()
+
+		if _, err := eng.store.UpsertChannel("briefing", "Briefing", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		v, err := eng.Vault()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.WriteFile("_agent/HEARTBEAT.md", "  - Check unread urgent emails\n  - Check open PRs  \n"); err != nil {
+			t.Fatal(err)
+		}
+
+		eng.migrateLegacyHeartbeatChecklist()
+
+		tmr, err := eng.store.GetTimer("tmr_migrated_heartbeat")
+		if err != nil {
+			t.Fatalf("expected migrated timer, got err: %v", err)
+		}
+		if tmr.ChannelID != "briefing" || tmr.Name != "Heartbeat Checklist" || tmr.ScheduleKind != "interval" || tmr.IntervalSeconds != 900 || !tmr.Enabled {
+			t.Fatalf("unexpected migrated timer fields: %+v", tmr)
+		}
+		if tmr.Model != "local/qwen3" {
+			t.Fatalf("expected custom model override local/qwen3, got %q", tmr.Model)
+		}
+		if tmr.Prompt != "- Check unread urgent emails\n  - Check open PRs" {
+			t.Fatalf("unexpected migrated prompt: %q", tmr.Prompt)
+		}
+		if val, ok, _ := eng.store.GetMeta(metaKeyHeartbeatMigrated); !ok || val != "tmr_migrated_heartbeat" {
+			t.Fatalf("unexpected migration meta: ok=%v val=%q", ok, val)
+		}
+
+		// Deleting the migrated timer must not recreate it on subsequent startup runs.
+		if err := eng.DeleteTimer(tmr.ID); err != nil {
+			t.Fatal(err)
+		}
+		eng.migrateLegacyHeartbeatChecklist()
+		if _, err := eng.store.GetTimer("tmr_migrated_heartbeat"); err == nil {
+			t.Fatal("expected migration not to recreate deleted timer")
+		}
+	})
+
+	t.Run("inherits fast model when legacy heartbeat model matches fast", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		cfgPath := filepath.Join(tmp, "assistant.json")
+		legacyJSON := `{
+			"models": {
+				"fast": "anthropic/claude-haiku-5.5",
+				"heartbeat": "anthropic/claude-haiku-5.5"
+			}
+		}`
+		if err := os.WriteFile(cfgPath, []byte(legacyJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		eng, err := Open(filepath.Join(tmp, "assistant.db"), cfgPath, filepath.Join(tmp, "vault"), &fakeDeps{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = eng.Close() }()
+
+		v, err := eng.Vault()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.WriteFile("_agent/HEARTBEAT.md", "Check daily tasks."); err != nil {
+			t.Fatal(err)
+		}
+
+		eng.migrateLegacyHeartbeatChecklist()
+
+		tmr, err := eng.store.GetTimer("tmr_migrated_heartbeat")
+		if err != nil {
+			t.Fatalf("expected migrated timer, got err: %v", err)
+		}
+		if tmr.Model != "" || tmr.IntervalSeconds != 1800 || tmr.ChannelID != "general" {
+			t.Fatalf("unexpected default migrated timer: %+v", tmr)
+		}
+	})
+
+	t.Run("skips when legacy heartbeat_interval_minutes is zero", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		cfgPath := filepath.Join(tmp, "assistant.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"heartbeat_interval_minutes":0}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		eng, err := Open(filepath.Join(tmp, "assistant.db"), cfgPath, filepath.Join(tmp, "vault"), &fakeDeps{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = eng.Close() }()
+
+		v, err := eng.Vault()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.WriteFile("_agent/HEARTBEAT.md", "Check daily tasks."); err != nil {
+			t.Fatal(err)
+		}
+
+		eng.migrateLegacyHeartbeatChecklist()
+
+		if _, err := eng.store.GetTimer("tmr_migrated_heartbeat"); err == nil {
+			t.Fatal("expected disabled legacy heartbeat not to create timer")
+		}
+		if val, ok, _ := eng.store.GetMeta(metaKeyHeartbeatMigrated); !ok || val != "disabled" {
+			t.Fatalf("expected meta=disabled, got ok=%v val=%q", ok, val)
+		}
+	})
+
+	t.Run("skips when HEARTBEAT.md is missing or comments-only", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = eng.Close() }()
+
+		v, err := eng.Vault()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.WriteFile("_agent/HEARTBEAT.md", "# Header\n# only comments\n"); err != nil {
+			t.Fatal(err)
+		}
+
+		eng.migrateLegacyHeartbeatChecklist()
+
+		if _, err := eng.store.GetTimer("tmr_migrated_heartbeat"); err == nil {
+			t.Fatal("expected comments-only HEARTBEAT.md not to create timer")
+		}
+		if val, ok, _ := eng.store.GetMeta(metaKeyHeartbeatMigrated); !ok || val != "empty" {
+			t.Fatalf("expected meta=empty, got ok=%v val=%q", ok, val)
+		}
+	})
 }

@@ -382,17 +382,6 @@ func (e *Engine) handleScheduledBusEvent(ctx context.Context, cfg Config, ev eve
 	switch evType {
 	case "schedule.timer_due":
 		e.handleScheduledTimerDue(ev, now)
-	case "schedule.heartbeat_due":
-		if eventMatchesMutes(ev, e.loadEventMutes(now)) {
-			return true
-		}
-		chID := cmp.Or(strings.TrimSpace(strVal(ev.Payload["channel_id"])), "general")
-		dedupe := cmp.Or(strings.TrimSpace(strVal(ev.Payload["dedupe_key"])), fmt.Sprintf("hb:%d", now.UTC().UnixNano()))
-		model := strings.TrimSpace(strVal(ev.Payload["model"]))
-		payload := map[string]any{"prompt": strVal(ev.Payload["prompt"])}
-		if _, ins, qErr := e.store.EnqueueInbox(chID, "heartbeat", dedupe, payload, model); qErr == nil && ins {
-			e.notify()
-		}
 	case "schedule.digest_flush":
 		e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: "briefing", Force: true})
 	case "schedule.stream_learn":

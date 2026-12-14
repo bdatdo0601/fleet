@@ -99,6 +99,8 @@ var builtInToolDefs = []builtInToolDef{
 	{Name: "vault_append", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "vault"},
 	{Name: "vault_write", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "vault"},
 	{Name: "vault_delete", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "vault"},
+	{Name: "wiki_search", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "vault"},
+	{Name: "wiki_route", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "vault"},
 
 	// UI
 	{Name: "ask_form", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "ui"},

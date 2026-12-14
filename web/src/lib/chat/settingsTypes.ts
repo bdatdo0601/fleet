@@ -70,14 +70,12 @@ export interface AssistantConfig {
   effective_vault_path?: string;
   auto_write_dirs?: string[];
   git_auto_commit?: boolean;
-  heartbeat_interval_minutes?: number;
   observer_threshold_tokens?: number;
   observer_idle_minutes?: number;
   reflector_threshold_bytes?: number;
   models?: {
     default_chat?: string;
     fast?: string;
-    heartbeat?: string;
     frontier?: string;
     decision?: string;
     observer?: string;
@@ -210,7 +208,6 @@ export interface SettingsFormState {
   observerModel: string;
   observerThresholdTokens: string;
   observerIdleMinutes: string;
-  heartbeatIntervalMinutes: string;
   routingMode: string;
   grantMaxTurns: string;
   grantMaxCostUsd: string;

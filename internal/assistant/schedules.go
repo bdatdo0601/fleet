@@ -2,11 +2,30 @@ package assistant
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
+
+const (
+	metaKeyHeartbeatMigrated   = "heartbeat_checklist_migrated_v1"
+	legacyDefaultHeartbeatMins = 30
+)
+
+type legacyHeartbeatConfig struct {
+	HeartbeatIntervalMinutes *int `json:"heartbeat_interval_minutes"`
+	Models                   struct {
+		Heartbeat string `json:"heartbeat"`
+	} `json:"models"`
+	Events struct {
+		Proactive struct {
+			DigestChannel string `json:"digest_channel"`
+		} `json:"proactive"`
+	} `json:"events"`
+}
 
 // ScheduleTimerView decorates a Timer with optional bound topic metadata for UI display.
 type ScheduleTimerView struct {
@@ -15,10 +34,10 @@ type ScheduleTimerView struct {
 	TopicTitle string `json:"topic_title,omitempty"`
 }
 
-// BuiltinSchedule describes a built-in recurring assistant automation (digest, heartbeat, pull source).
+// BuiltinSchedule describes a built-in recurring assistant automation (digest, pull source, topic lifecycle).
 type BuiltinSchedule struct {
 	ID              string `json:"id"`
-	Kind            string `json:"kind"` // digest | heartbeat | pull_source
+	Kind            string `json:"kind"` // digest | pull_source | topic_lifecycle
 	Name            string `json:"name"`
 	Description     string `json:"description"`
 	ScheduleLabel   string `json:"schedule_label"`
@@ -155,23 +174,6 @@ func (e *Engine) buildBuiltinSchedules(cfg Config, now time.Time) []BuiltinSched
 			NextRunAt:     nextRun,
 			SettingsTab:   "alerts",
 		})
-	}
-
-	if cfg.HeartbeatIntervalMinutes > 0 {
-		if body, ok := e.buildHeartbeatChecklistPrompt(); ok {
-			intervalSec := cfg.HeartbeatIntervalMinutes * 60
-			out = append(out, BuiltinSchedule{
-				ID:              "builtin:heartbeat",
-				Kind:            "heartbeat",
-				Name:            "Heartbeat Checklist",
-				Description:     truncateText(strings.Join(strings.Fields(body), " "), 180),
-				ScheduleLabel:   formatIntervalLabel(intervalSec),
-				IntervalSeconds: intervalSec,
-				ChannelID:       "general",
-				Enabled:         true,
-				SettingsTab:     "general",
-			})
-		}
 	}
 
 	if sched := e.buildTopicLifecycleSchedule(cfg, now); sched != nil {
@@ -486,4 +488,67 @@ func (e *Engine) UpdateTimer(id string, patch TimerPatch) (Timer, error) {
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: saved.ChannelID, TopicID: saved.TopicID})
 	}
 	return saved, nil
+}
+
+// migrateLegacyHeartbeatChecklist performs a one-time startup migration of any non-empty _agent/HEARTBEAT.md into a recurring interval timer.
+func (e *Engine) migrateLegacyHeartbeatChecklist() {
+	if e == nil || e.store == nil {
+		return
+	}
+	if val, ok, _ := e.store.GetMeta(metaKeyHeartbeatMigrated); ok && strings.TrimSpace(val) != "" {
+		return
+	}
+	var legacy legacyHeartbeatConfig
+	if cleanPath := strings.TrimSpace(e.configPath); cleanPath != "" {
+		if b, err := os.ReadFile(cleanPath); err == nil {
+			_ = json.Unmarshal(b, &legacy)
+		}
+	}
+	if legacy.HeartbeatIntervalMinutes != nil && *legacy.HeartbeatIntervalMinutes <= 0 {
+		_ = e.store.SetMeta(metaKeyHeartbeatMigrated, "disabled")
+		return
+	}
+	v, err := e.vault()
+	if err != nil {
+		return
+	}
+	raw, err := v.ReadFile("_agent/HEARTBEAT.md")
+	if err != nil || !NonEmptyBody(raw) {
+		_ = e.store.SetMeta(metaKeyHeartbeatMigrated, "empty")
+		return
+	}
+	intervalMins := legacyDefaultHeartbeatMins
+	if legacy.HeartbeatIntervalMinutes != nil && *legacy.HeartbeatIntervalMinutes > 0 {
+		intervalMins = *legacy.HeartbeatIntervalMinutes
+	}
+	cfg := e.Config()
+	chID := cmp.Or(strings.TrimSpace(legacy.Events.Proactive.DigestChannel), e.defaultDigestChannel(cfg))
+	if e.store != nil {
+		if ch, _ := e.store.GetChannel(chID); ch == nil {
+			chID = "general"
+		}
+	}
+	model := ""
+	if hbModel := strings.TrimSpace(legacy.Models.Heartbeat); hbModel != "" {
+		upgraded := upgradeLegacyModel(hbModel, "")
+		if upgraded != "" && upgraded != strings.TrimSpace(cfg.Models.Fast) {
+			model = upgraded
+		}
+	}
+	saved, err := e.UpsertTimer(Timer{
+		ID:              "tmr_migrated_heartbeat",
+		ChannelID:       chID,
+		Name:            "Heartbeat Checklist",
+		Prompt:          strings.TrimSpace(raw),
+		Model:           model,
+		ScheduleKind:    "interval",
+		IntervalSeconds: intervalMins * 60,
+		Enabled:         true,
+	})
+	if err != nil {
+		e.warnErr("migrate legacy HEARTBEAT.md to scheduled timer failed", err)
+		return
+	}
+	_ = e.store.SetMeta(metaKeyHeartbeatMigrated, saved.ID)
+	e.log().Info("migrated legacy _agent/HEARTBEAT.md to scheduled timer", "timer_id", saved.ID, "interval_minutes", intervalMins, "channel_id", chID)
 }

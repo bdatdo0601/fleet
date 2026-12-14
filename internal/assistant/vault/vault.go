@@ -33,7 +33,7 @@ func newErr(msg string, status int) *Error {
 	return &Error{Msg: msg, Status: cmp.Or(status, http.StatusBadRequest)}
 }
 
-// VaultSearchHit represents one search match in the Obsidian vault.
+// VaultSearchHit represents one search match in the assistant vault.
 type VaultSearchHit struct {
 	Vault   string  `json:"vault,omitempty"`
 	Path    string  `json:"path"`
@@ -43,7 +43,7 @@ type VaultSearchHit struct {
 	Score   float64 `json:"score,omitempty"`
 }
 
-// VaultFileInfo describes a file inside a mounted Obsidian vault for UI/sandbox import.
+// VaultFileInfo describes a file inside an assistant vault for UI/sandbox import.
 type VaultFileInfo struct {
 	Vault     string `json:"vault,omitempty"`
 	Path      string `json:"path"`
@@ -62,7 +62,7 @@ type VaultTarget struct {
 	AutoWriteDirs []string `json:"auto_write_dirs,omitempty"`
 }
 
-// Vault manages path-jailed Markdown operations on an Obsidian vault or local assistant workspace.
+// Vault manages path-jailed Markdown operations on a local assistant vault (Obsidian-compatible).
 type Vault struct {
 	Root           string
 	ExtraSkillDirs []string
@@ -265,12 +265,7 @@ You are the user's calm, concise always-on chief of staff running on the Fleet l
 - Prefer direct answers and short bullet points for mobile reading; never claim an action succeeded unless tool output confirmed it.
 - Keep _agent/memory/REFLECTIONS.md and _skills concise; put engineering conventions in fleet memory.
 - Check memory before spawn/merge/kill/PR/order/booking.
-- Self-modify proactively: edit _agent/SOUL.md, HEARTBEAT.md, _skills/, or _tools/, update settings via assistant_config_*, or spawn a coding agent on the fleet repo for core Go/UI fixes.
-`,
-		"_agent/HEARTBEAT.md": `# Heartbeat Checklist
-# Lines starting with # are comments. Add active checks below when ready.
-# Example:
-# - Check fleet_list_agents(state="waiting"); if any session has been waiting >10 minutes, send one concise notification.
+- Self-modify proactively: edit _agent/SOUL.md, _skills/, or _tools/, update settings via assistant_config_*, or spawn a coding agent on the fleet repo for core Go/UI fixes.
 `,
 		styleguide.VaultRelPath: styleguide.DefaultGuide,
 		"_agent/memory/REFLECTIONS.md": `# Reflections
@@ -311,7 +306,7 @@ Pick the lightest, safest tool that actually has the permissions required. Never
 
 | Goal | Use This | Do NOT Use |
 | --- | --- | --- |
-| Change assistant settings, models (` + "`default_chat`" + `, ` + "`fast`" + `, ` + "`heartbeat`" + `, ` + "`frontier`" + `, ` + "`observer`" + `, ` + "`reflector`" + `, ` + "`decision`" + `), aliases, ` + "`routing`" + `, ` + "`zdr`" + `, quiet hours, ` + "`sandbox`" + `, ` + "`local_llm`" + `, ` + "`transcribe`" + `, ` + "`discord`" + `, ` + "`notifications`" + `, or ` + "`channel_model`" + ` (` + "`host_access`" + ` and ` + "`auto_approve`" + ` are Settings/CLI-only) | ` + "`assistant_config_get`" + ` -> ` + "`assistant_config_update`" + ` | ` + "`host_*`" + ` (` + "`assistant.json`" + ` is hard-denied) or ` + "`fleet_spawn_agent`" + ` |
+| Change assistant settings, models (` + "`default_chat`" + `, ` + "`fast`" + `, ` + "`frontier`" + `, ` + "`observer`" + `, ` + "`reflector`" + `, ` + "`decision`" + `), aliases, ` + "`routing`" + `, ` + "`zdr`" + `, quiet hours, ` + "`sandbox`" + `, ` + "`local_llm`" + `, ` + "`transcribe`" + `, ` + "`discord`" + `, ` + "`notifications`" + `, or ` + "`channel_model`" + ` (` + "`host_access`" + ` and ` + "`auto_approve`" + ` are Settings/CLI-only) | ` + "`assistant_config_get`" + ` -> ` + "`assistant_config_update`" + ` | ` + "`host_*`" + ` (` + "`assistant.json`" + ` is hard-denied) or ` + "`fleet_spawn_agent`" + ` |
 | Add, update, restart, test, remove, or OAuth-connect MCP servers (` + "`mcp_servers`" + `) | ` + "`mcp_list`" + `, ` + "`onepassword_list_items`" + `/` + "`onepassword_get_item_meta`" + `, ` + "`mcp_configure`" + `, ` + "`mcp_oauth_connect`" + `, ` + "`mcp_restart`" + `, ` + "`mcp_test`" + `, ` + "`mcp_remove`" + ` | ` + "`assistant_config_update`" + `, ` + "`host_*`" + `, or spawning an agent (unless a stdio MCP binary itself must be installed on the host) |
 | Read lighthouse logs or files inside a configured ` + "`host_access.paths`" + ` mount (e.g. ` + "`~/.fleet/*.log`" + `, ` + "`~/.config/...`" + `) | ` + "`host_list_dir`" + `, ` + "`host_read_file`" + ` | ` + "`fleet_spawn_agent`" + ` or ` + "`host_exec`" + ` with ` + "`cat`" + ` |
 | Small targeted edit to a file inside a configured ` + "`read_write`" + ` ` + "`host_access.paths`" + ` mount | ` + "`host_edit_file`" + ` / ` + "`host_write_file`" + ` | ` + "`fleet_spawn_agent`" + ` |
@@ -320,7 +315,7 @@ Pick the lightest, safest tool that actually has the permissions required. Never
 | Install or upgrade **lighthouse** CLIs/packages/runtimes (` + "`brew install/upgrade`" + `, ` + "`uv self update`" + `, ` + "`nvm`" + `/` + "`node`" + `, ` + "`python`" + `, ` + "`ffmpeg`" + `, ` + "`whisper-cli`" + `, ` + "`ollama pull`" + `), fix/restart LaunchAgents, troubleshoot stdio MCP runtimes, or run ` + "`fleet sync`" + ` / ` + "`worker-install`" + ` / ` + "`assistant user update`" + ` | ` + "`fleet_spawn_agent`" + ` targeting the **lighthouse** device (` + "`device=\"<lh>\"`" + `, ` + "`harness=\"agy\"`" + `, ` + "`repo_path=\"~\"`" + `, ` + "`policy=\"auto\"`" + `) | ` + "`host_exec`" + ` (Seatbelt blocks writes to ` + "`/opt/homebrew`" + `, ` + "`~/.local/bin`" + `, ` + "`~/.nvm`" + `, LaunchAgents; use ` + "`host_request_path_access`" + ` to propose folder ACLs) |
 | Software repo coding, git branches/PRs, test suites, or inspecting/configuring a **remote Mac** (` + "`laptop`" + `, ` + "`office`" + `) | Check ` + "`fleet_providers`" + ` & ` + "`fleet_list_agents`" + ` first (reuse via ` + "`fleet_follow_up`" + `/` + "`fleet_ask_agent`" + `/` + "`fleet_watch_agent`" + `) and ` + "`fleet_list_paths`" + `; otherwise ` + "`fleet_spawn_agent`" + ` targeting that workstation Mac (` + "`policy=\"auto\"`" + `) | ` + "`host_*`" + `/` + "`host_exec`" + ` (lighthouse-only) or spawning on the lighthouse for normal repo coding |
 | Process chat uploads (` + "`/work/in/`" + `), convert/generate files (PDF, DOCX, XLSX, PPTX, CSV, OCR, media), run skill scripts, or install **sandbox** Python/Debian packages | ` + "`sandbox_exec`" + `, ` + "`sandbox_read_file`" + `, ` + "`sandbox_write_file`" + `, ` + "`sandbox_publish_file`" + `, ` + "`sandbox_vault_bridge`" + `, ` + "`sandbox_install_packages`" + ` | ` + "`fleet_spawn_agent`" + ` (for file tasks or sandbox packages) or ` + "`sandbox_exec`" + ` for inline ` + "`#chat`" + ` charts (use ` + "`render_widget`" + ` unless user asked for a downloadable file) |
-| Obsidian notes, assistant skills, shared engineering memory, Fleet health/events, plugin integrations, or authenticated API calls | ` + "`vault_*`" + `, ` + "`skill_*`" + `, ` + "`fleet_memory_*`" + `, ` + "`fleet_system_health`" + `, ` + "`fleet_events_list`" + `, external ` + "`mcp__*`" + ` tools, ` + "`onepassword_*`" + ` + ` + "`http_request_with_credential`" + ` | ` + "`host_exec`" + ` or ` + "`fleet_spawn_agent`" + ` |
+| Vault notes, assistant skills, shared engineering memory, Fleet health/events, plugin integrations, or authenticated API calls | ` + "`vault_*`" + `, ` + "`skill_*`" + `, ` + "`fleet_memory_*`" + `, ` + "`fleet_system_health`" + `, ` + "`fleet_events_list`" + `, external ` + "`mcp__*`" + ` tools, ` + "`onepassword_*`" + ` + ` + "`http_request_with_credential`" + ` | ` + "`host_exec`" + ` or ` + "`fleet_spawn_agent`" + ` |
 
 ## 2. Hard Limits of ` + "`host_exec`" + ` (Seatbelt Sandbox)
 Know these before calling ` + "`host_exec`" + `:

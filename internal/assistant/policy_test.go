@@ -187,6 +187,43 @@ func TestObsidianSyncDoctorRunningWithoutLocalBin(t *testing.T) {
 	}
 }
 
+func TestObsidianSyncDoctorOptionalStatuses(t *testing.T) {
+	t.Parallel()
+	plainVault := t.TempDir()
+	linkedVault := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(linkedVault, ".obsidian"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		vaultPath string
+		obBin     string
+		want      string
+	}{
+		{name: "plain_no_ob", vaultPath: plainVault, obBin: "", want: "skip"},
+		{name: "plain_with_ob", vaultPath: plainVault, obBin: "/opt/homebrew/bin/ob", want: "skip"},
+		{name: "linked_no_ob", vaultPath: linkedVault, obBin: "", want: "skip"},
+		{name: "linked_with_ob_stopped", vaultPath: linkedVault, obBin: "/opt/homebrew/bin/ob", want: "warn"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			eng := &Engine{
+				Probes: DoctorProbes{
+					FindOB:       func() string { return tc.obBin },
+					OBRunningFor: func(string, string) bool { return false },
+				},
+			}
+			chk := eng.checkObsidianSyncForDoctor("", tc.vaultPath)
+			if chk.Status != tc.want {
+				t.Fatalf("checkObsidianSyncForDoctor(%s) status=%q, want %q (%+v)", tc.name, chk.Status, tc.want, chk)
+			}
+		})
+	}
+}
+
 func TestMCPOAuthEventTrustRequiresInternalSource(t *testing.T) {
 	t.Parallel()
 	for _, src := range []string{"webhook", "external:hook", "github:webhook", "slack:socket:personal", ""} {

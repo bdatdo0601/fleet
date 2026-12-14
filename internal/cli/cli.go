@@ -45,7 +45,7 @@ Commands:
   usage           show quota and usage status across claude, codex, and antigravity
   session         manage detached Claude, Antigravity (agy), and Codex sessions
   events          list, tail, or emit authoritative Fleet events
-  assistant       always-on lighthouse personal assistant, Obsidian skills & approvals
+  assistant       always-on lighthouse personal assistant, vault skills & approvals
   memory          manage shared fleet agent memory and LLM curation
   style           manage and install the shared communication style guide
   mcp             manage skills and lifecycle hooks for claude, codex, and antigravity

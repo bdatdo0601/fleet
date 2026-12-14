@@ -645,7 +645,7 @@ func (e *Engine) suppressTurnPingIfRead(
 }
 
 func (e *Engine) recordImplicitEnqueueReadReceipt(channelID, topicID, source string, replyToID, msgID int64) {
-	if e == nil || source == "escalation" || source == "timer" || source == "heartbeat" || source == "event_digest" {
+	if e == nil || source == "escalation" || source == "timer" || source == "event_digest" {
 		return
 	}
 	receiptIn := ReadReceiptInput{

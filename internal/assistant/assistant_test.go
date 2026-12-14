@@ -29,21 +29,22 @@ import (
 )
 
 type fakeDeps struct {
-	mu            sync.Mutex
-	sentMessages  []map[string]any
-	spawned       []SpawnAgentRequest
-	killed        []string
-	watches       []AgentWatchInfo
-	swept         int
-	events        []events.Event
-	eventSubs     map[chan events.Event]struct{}
-	lhWorker      LighthouseWorkerStatus
-	systemHealth  map[string]any
-	observedCats  []events.ObservedEventCategory
-	ownerPolicy   *OwnerPolicy
-	aclGrants     []POSIXPathGrant
-	aclErr        error
-	releaseChecks []string
+	mu                 sync.Mutex
+	sentMessages       []map[string]any
+	spawned            []SpawnAgentRequest
+	killed             []string
+	watches            []AgentWatchInfo
+	swept              int
+	events             []events.Event
+	eventSubs          map[chan events.Event]struct{}
+	lhWorker           LighthouseWorkerStatus
+	systemHealth       map[string]any
+	observedCats       []events.ObservedEventCategory
+	ownerPolicy        *OwnerPolicy
+	aclGrants          []POSIXPathGrant
+	aclErr             error
+	releaseChecks      []string
+	pluginUpdateChecks []string
 }
 
 func (f *fakeDeps) LighthouseWorkerStatus() LighthouseWorkerStatus {
@@ -235,6 +236,13 @@ func (f *fakeDeps) PublishEvent(ev events.Event) (events.Event, bool, error) {
 func (f *fakeDeps) TriggerReleaseCheck(reason string) error {
 	f.mu.Lock()
 	f.releaseChecks = append(f.releaseChecks, reason)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeDeps) TriggerPluginUpdateCheck(name, reason string) error {
+	f.mu.Lock()
+	f.pluginUpdateChecks = append(f.pluginUpdateChecks, name+":"+reason)
 	f.mu.Unlock()
 	return nil
 }
@@ -1036,11 +1044,11 @@ func TestPrimaryVaultToolsPolicyAndDoctor(t *testing.T) {
 		t.Fatalf("expected Notes/Project.md in agent vault: %v", err)
 	}
 
-	// System prompt announces assistant Obsidian vault.
+	// System prompt announces assistant vault.
 	msgs := eng.buildPromptMessages(t.Context(), Channel{ID: "general"}, nil, DefaultAliases())
 	rawPrompt, _ := json.Marshal(msgs[0])
-	if !strings.Contains(string(rawPrompt), "Assistant Obsidian Vault") || !strings.Contains(string(rawPrompt), "big-boi") {
-		t.Fatalf("expected Assistant Obsidian Vault section in prompt, got %s", rawPrompt)
+	if !strings.Contains(string(rawPrompt), "## Assistant Vault") || !strings.Contains(string(rawPrompt), "big-boi") {
+		t.Fatalf("expected Assistant Vault section in prompt, got %s", rawPrompt)
 	}
 
 	// Doctor checks primary vault and sync status.
@@ -1877,15 +1885,15 @@ func TestHybridAutoRoutingTopicGrantsAndModes(t *testing.T) {
 	_, _ = eng.DecideApproval(aprDaily.ID, false, "")
 	_ = waitDone()
 
-	// Background heartbeat never triggers HITL even when Decisions returns frontier.
+	// Background timer never triggers HITL even when Decisions returns frontier.
 	nextDecision.Store(mockTestDecision{NeedsFrontier: 0.99})
-	if _, _, err := eng.store.EnqueueInbox("general", "heartbeat", "hb:test-no-hitl", map[string]any{"prompt": "check fleet"}, "auto"); err != nil {
+	if _, _, err := eng.store.EnqueueInbox("general", "timer", "tmr:test-no-hitl", map[string]any{"prompt": "check fleet"}, "auto"); err != nil {
 		t.Fatal(err)
 	}
 	eng.notify()
-	mHB := waitDone()
-	if mHB.Model != DefaultFrontierModel && mHB.Model != DefaultChatModel {
-		t.Fatalf("unexpected heartbeat model %s", mHB.Model)
+	mTimer := waitDone()
+	if mTimer.Model != DefaultFastModel && mTimer.Model != DefaultChatModel {
+		t.Fatalf("unexpected timer model %s", mTimer.Model)
 	}
 }
 
@@ -2141,7 +2149,7 @@ func TestLighthouseSpawnGuardrailsPromptAndDoctor(t *testing.T) {
 		t.Fatalf("expected 400 when omitting harness on non-lighthouse device, got %v", missingHarnessErr)
 	}
 
-	// 2. Non-interactive timer/heartbeat runs are forbidden from spawning on the lighthouse.
+	// 2. Non-interactive timer runs are forbidden from spawning on the lighthouse.
 	timerCtx := &toolExecContext{ChannelID: "briefing", Source: "timer", Config: cfg, BypassHITL: true}
 	_, timerErr := eng.executeTool(t.Context(), ToolCall{ID: "lh-2", Type: "function", Function: ToolCallFunction{Name: "fleet_spawn_agent", Arguments: lhArgsDefault}}, timerCtx)
 	if ae, ok := errors.AsType[*AssistantError](timerErr); !ok || ae.HTTPStatus() != http.StatusForbidden {
