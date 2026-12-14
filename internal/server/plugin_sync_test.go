@@ -154,14 +154,31 @@ func TestPluginSyncCheckUpgradeAndFanout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Install v1 via API.
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/node/ws"
+	connLaptop, _ := connectTestNodeWS(t, f, wsURL, f.AdminToken, laptopDev)
+
+	// Install v1 via API and consume the initial v1 catalog/skills broadcast before starting step 1.
 	st, _, body := doRawReq(t, srv.URL+"/v1/plugins/install", http.MethodPost, `{"target":"github:acme/demo-sync"}`, nil, "")
 	if st != http.StatusOK {
 		t.Fatalf("install v1 failed: status=%d body=%s", st, string(body))
 	}
+	var gotSkillsV1, gotCatalogV1 bool
+	for !gotSkillsV1 || !gotCatalogV1 {
+		fr := readWSFrameMatching(t, connLaptop, func(fr agents.NodeFrame) bool {
+			return fr.Type == "skills_delta" || fr.Type == "catalog_delta"
+		})
+		if fr.Type == "skills_delta" && fr.SkillsDelta != nil {
+			for _, sk := range fr.SkillsDelta.Skills {
+				if sk.Name == "demo-sync" && strings.Contains(sk.Content, "v1 skill body") {
+					gotSkillsV1 = true
+				}
+			}
+		}
+		if fr.Type == "catalog_delta" && fr.CatalogDelta != nil {
+			gotCatalogV1 = true
+		}
+	}
 
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/node/ws"
-	connLaptop, _ := connectTestNodeWS(t, f, wsURL, f.AdminToken, laptopDev)
 	edgeCh, unsubEdge := f.SubscribeEdgeState()
 	defer unsubEdge()
 
