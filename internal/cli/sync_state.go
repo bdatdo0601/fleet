@@ -269,6 +269,7 @@ func runScopedSyncPass(
 
 	default:
 		rotateSystemLogs(cio, stamp)
+		uninstallLegacySystemDaemons(cio, stamp)
 		if isLighthouse && syncLighthousePhase(cio, stamp, *node, noUpdate, force, ifNoneMatch, st) {
 			return true, nil
 		}

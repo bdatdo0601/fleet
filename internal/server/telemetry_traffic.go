@@ -170,8 +170,8 @@ func queryTrafficEndpoints(ctx context.Context, cli *obsQueryClient, winExpr str
 		errN := int64(math.Round(a.errs))
 		var errPct, avgLat float64
 		if reqN > 0 {
-			errPct = math.Round(float64(errN)*1000/float64(reqN)) / 10
-			avgLat = math.Round((a.durSec*1000/float64(reqN))*10) / 10
+			errPct = finiteFloat(math.Round(float64(errN)*1000/float64(reqN)) / 10)
+			avgLat = finiteFloat(math.Round((a.durSec*1000/float64(reqN))*10) / 10)
 		}
 		rows = append(rows, trafficEndpointRow{
 			Service:      k.service,
@@ -245,10 +245,17 @@ func summarizeTrafficTotals(rows []trafficEndpointRow) trafficTotals {
 		tot.HTTPEgressBytes += r.EgressBytes
 	}
 	if tot.Requests > 0 {
-		tot.ErrorRatePct = math.Round(float64(errCount)*1000/float64(tot.Requests)) / 10
-		tot.AvgLatencyMS = math.Round((weightedLat/float64(tot.Requests))*10) / 10
+		tot.ErrorRatePct = finiteFloat(math.Round(float64(errCount)*1000/float64(tot.Requests)) / 10)
+		tot.AvgLatencyMS = finiteFloat(math.Round((weightedLat/float64(tot.Requests))*10) / 10)
 	}
 	return tot
+}
+
+func finiteFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
 }
 
 func buildHTTPSelector(svc, sub string) string {
@@ -337,7 +344,7 @@ func queryTrafficTimeline(ctx context.Context, cli *obsQueryClient, svc, sub str
 	keys := make([]int64, 0, len(byTS))
 	for ts, pt := range byTS {
 		if pt.RequestsPerSec > 0 && durByTS[ts] > 0 {
-			pt.AvgLatencyMS = math.Round((durByTS[ts]*1000/pt.RequestsPerSec)*10) / 10
+			pt.AvgLatencyMS = finiteFloat(math.Round((durByTS[ts]*1000/pt.RequestsPerSec)*10) / 10)
 		}
 		keys = append(keys, ts)
 	}

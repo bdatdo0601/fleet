@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -97,7 +98,7 @@ func parseVMPair(pair [2]any) (vmSamplePair, bool) {
 		return vmSamplePair{}, false
 	}
 	v, err := strconv.ParseFloat(valStr, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return vmSamplePair{}, false
 	}
 	return vmSamplePair{ts: int64(tsFloat), val: v}, true

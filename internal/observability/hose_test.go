@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -726,5 +728,108 @@ func TestHoseDeliveryDiagnosticsAutoReplayAndClearSpool(t *testing.T) {
 	removed, err := ClearSpool(stateDir)
 	if err != nil || removed != 1 || InspectSpool(stateDir).FileCount != 0 {
 		t.Fatalf("expected ClearSpool to remove 1 file cleanly, removed=%d err=%v", removed, err)
+	}
+}
+
+func TestHoseMonotonicCounterTimestampsAndFinitePromFloats(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	plugDir := filepath.Join(stateDir, "plugins", "observability")
+	if err := os.MkdirAll(plugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var metricBodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/api/v1/import/prometheus" {
+			mu.Lock()
+			metricBodies = append(metricBodies, string(raw))
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(`{"name":"observability","version":"1.0.0","service":{"upstream":"`+srv.URL+`"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fixedNow := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	baseTS := fixedNow.UnixMilli()
+	h := NewHose(HoseOpts{
+		StateDir:      stateDir,
+		FlushInterval: time.Hour,
+		NowFn:         func() time.Time { return fixedNow },
+	})
+	defer h.Close()
+
+	for range 3 {
+		h.RecordHTTPRequest(HTTPMetricEvent{
+			Service:      "edge",
+			Subdomain:    "fleet",
+			Method:       "GET",
+			StatusCode:   200,
+			Duration:     10 * time.Millisecond,
+			IngressBytes: 64,
+			EgressBytes:  128,
+		})
+		h.RecordPluginStoreOp(PluginStoreOpEvent{
+			Plugin:     "slacker",
+			Collection: "msgs",
+			Action:     "upserted",
+			Changed:    false,
+			Duration:   5 * time.Millisecond,
+		})
+	}
+	if err := h.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	mu.Lock()
+	joined := strings.Join(metricBodies, "\n")
+	mu.Unlock()
+
+	extractTS := func(prefix string) []int64 {
+		var out []int64
+		for line := range strings.SplitSeq(joined, "\n") {
+			if !strings.HasPrefix(line, prefix) {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			ts, err := strconv.ParseInt(fields[len(fields)-1], 10, 64)
+			if err != nil {
+				t.Fatalf("bad timestamp in %q: %v", line, err)
+			}
+			out = append(out, ts)
+		}
+		return out
+	}
+
+	httpTS := extractTS("fleet_http_requests_total{")
+	storeTS := extractTS("fleet_plugin_store_ops_total{")
+	want := []int64{baseTS, baseTS + 1, baseTS + 2}
+	for name, got := range map[string][]int64{"http": httpTS, "store": storeTS} {
+		if len(got) != len(want) {
+			t.Fatalf("%s timestamps len = %d, want %d (got=%v)\nmetrics:\n%s", name, len(got), len(want), got, joined)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s timestamp[%d] = %d, want %d (got=%v)", name, i, got[i], want[i], got)
+			}
+		}
+	}
+
+	nanLines := appendPromFloat(nil, "test_metric", math.NaN(), 1234, "k", "v")
+	infLines := appendPromFloat(nil, "test_metric", math.Inf(1), 1234, "k", "v")
+	if len(nanLines) != 1 || nanLines[0] != `test_metric{k="v"} 0 1234` {
+		t.Fatalf("unexpected NaN prom line: %v", nanLines)
+	}
+	if len(infLines) != 1 || infLines[0] != `test_metric{k="v"} 0 1234` {
+		t.Fatalf("unexpected +Inf prom line: %v", infLines)
 	}
 }
