@@ -392,7 +392,7 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"priority":     strProp("low, normal, or urgent"),
 			"cooldown_key": strProp("Optional deduplication/cooldown key"),
 		}, "title", "body")),
-		makeToolSpec("fleet_digest_list", "List Event Digest ledger entries filtered by read receipt status (unread by default, read, escalated, or all). Items are automatically marked read when viewed by the user.", schemaObj(map[string]any{
+		makeToolSpec("fleet_digest_list", "List Event Digest ledger entries filtered by status (unread by default, read, escalated, or all).", schemaObj(map[string]any{
 			"status":   strProp("unread (default, no read receipt), read, escalated, or all"),
 			"category": strProp("Optional category filter (agent, github, slack, infra, other)"),
 			"channel":  strProp("Optional suggested channel filter (general or work)"),

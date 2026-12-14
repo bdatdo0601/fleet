@@ -2,7 +2,6 @@
   import { tick, untrack } from "svelte";
   import { relTime } from "../../lib/api";
   import { describeDigestDisposition } from "../../lib/digest";
-  import type { DigestReadObserver } from "../../lib/digestVisibility";
   import { sourceBadgeVariant } from "../../lib/inbox";
   import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
   import type { DigestItem } from "../../lib/types";
@@ -25,7 +24,6 @@
       opts?: { snoozeHours?: number }
     ) => Promise<void>;
     onNavigate: (hash: string) => void;
-    readObserver?: DigestReadObserver | null;
   }
 
   let {
@@ -40,7 +38,6 @@
     onMarkUnread,
     onDigestAction,
     onNavigate,
-    readObserver = null,
   }: Props = $props();
 
   const initialExpanded = untrack(
@@ -246,29 +243,9 @@
     };
   });
 
-  function trackVisibility(
-    node: HTMLElement,
-    params: { id: string; track: boolean; observer: DigestReadObserver | null }
-  ) {
-    let cleanup =
-      params.track && params.observer ? params.observer.observe(node, params.id) : undefined;
-
-    return {
-      update(next: { id: string; track: boolean; observer: DigestReadObserver | null }) {
-        cleanup?.();
-        cleanup = next.track && next.observer ? next.observer.observe(node, next.id) : undefined;
-      },
-      destroy() {
-        cleanup?.();
-      },
-    };
-  }
 </script>
 
-<article
-  class={cardCls}
-  use:trackVisibility={{ id: item.id, track: isUnreadStatus, observer: readObserver }}
->
+<article class={cardCls}>
   <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
     <div class="flex flex-wrap items-center gap-2 min-w-0 flex-1">
       <Badge

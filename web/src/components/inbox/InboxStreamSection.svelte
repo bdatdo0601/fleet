@@ -1,14 +1,10 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { forgetDigestReadAck, isUserActivelyViewing, sendReadReceipt } from "../../lib/api";
   import { isNumber } from "../../lib/decode";
   import type { DigestStreamFilter } from "../../lib/digest";
-  import { createDigestReadObserver, type DigestReadObserver } from "../../lib/digestVisibility";
   import type { InboxTypeFilter } from "../../lib/inbox";
   import {
-    buildMergedUnreadDigest,
     buildScopedDigestList,
-    buildSessionReadSnapshots,
     buildUnreadDigestMap,
     digestActionToastMessage,
     digestItemTopicHash,
@@ -54,7 +50,6 @@
     onDismissApprovalLocally: (approvalID: string) => void;
     onRefresh: () => Promise<void>;
     onRefreshQuietly: () => Promise<void>;
-    onReceiptsSent?: () => Promise<void>;
     refreshEpoch?: number;
   }
 
@@ -76,7 +71,6 @@
     onDismissApprovalLocally,
     onRefresh,
     onRefreshQuietly,
-    onReceiptsSent,
     refreshEpoch = 0,
   }: Props = $props();
 
@@ -88,7 +82,6 @@
 
   let busyMap = $state<Record<string, boolean>>({});
   let markingAllRead = $state(false);
-  let sessionReadItems = $state<Record<string, DigestItem>>({});
   let extraUnreadItems = $state<DigestItem[]>([]);
   let loadingMoreUnread = $state(false);
 
@@ -98,14 +91,12 @@
   let historyHasMore = $state(false);
   let historyCounts = $state<{ escalated?: number; handled?: number; noise?: number }>({});
 
-  let activeObserver = $state<DigestReadObserver | null>(null);
   let historySeq = 0;
   let lastRefreshEpoch = untrack(() => refreshEpoch);
 
   $effect(() => {
     if (refreshEpoch !== lastRefreshEpoch) {
       lastRefreshEpoch = refreshEpoch;
-      sessionReadItems = {};
       extraUnreadItems = [];
     }
   });
@@ -123,10 +114,10 @@
   }
 
   const unreadById = $derived(buildUnreadDigestMap(digest, extraUnreadItems));
-  const mergedUnreadDigest = $derived(buildMergedUnreadDigest(unreadById, sessionReadItems));
+  const unreadDigestList = $derived(sortLedgerItems([...unreadById.values()]));
 
   const scopedDigest = $derived(
-    buildScopedDigestList(scope, mergedUnreadDigest, historyItems, sessionReadItems)
+    buildScopedDigestList(scope, unreadDigestList, historyItems)
   );
 
   const isDigestHistoryScope = $derived(
@@ -136,7 +127,6 @@
   const scopedApprovals = $derived(isDigestHistoryScope ? [] : approvals);
   const scopedSessions = $derived(isDigestHistoryScope ? [] : sessions);
   const scopedTopics = $derived(isDigestHistoryScope ? [] : topics);
-  const readDigestIds = $derived(new Set(Object.keys(sessionReadItems)));
 
   const allStreamItems = $derived(
     buildInboxStreamItems({
@@ -144,7 +134,6 @@
       sessions: scopedSessions,
       topics: scopedTopics,
       digest: scopedDigest,
-      readDigestIds,
     })
   );
 
@@ -156,11 +145,6 @@
     })
   );
 
-  const pendingServerReadCount = $derived(
-    Object.keys(sessionReadItems).filter((id) => unreadById.has(id)).length
-  );
-
-  const effectiveUnreadCount = $derived(Math.max(0, unreadDigestCount - pendingServerReadCount));
   const hasMoreUnread = $derived(unreadDigestCount > unreadById.size);
 
   const toolbarCounts = $derived({
@@ -200,69 +184,7 @@
     collapseOverrides = { ...collapseOverrides, [key]: nextVal };
   }
 
-  $effect(() => {
-    void refreshEpoch;
-
-    const observer = createDigestReadObserver({
-      isActive: () => isUserActivelyViewing(),
-      onConfirmRead: (ids) => {
-        if (ids.length === 0) {
-          return;
-        }
-
-        const res = buildSessionReadSnapshots(sessionReadItems, unreadById, historyItems, ids);
-
-        if (res.changed) {
-          sessionReadItems = res.nextSnapshots;
-        }
-
-        void sendReadReceipt({ digestIDs: ids }, appStore.isAdmin).then((ok) => {
-          if (ok) {
-            if (typeof window !== "undefined") {
-              window.dispatchEvent(new CustomEvent("fleet-overview-refresh"));
-            }
-
-            void onReceiptsSent?.();
-          }
-        });
-      },
-    });
-
-    activeObserver = observer;
-
-    const onSync = () => {
-      observer.syncActivity();
-    };
-
-    if (typeof window !== "undefined") {
-      window.addEventListener("fleet-user-active", onSync);
-    }
-
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onSync);
-    }
-
-    return () => {
-      if (typeof window !== "undefined") {
-        window.removeEventListener("fleet-user-active", onSync);
-      }
-
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onSync);
-      }
-
-      activeObserver = null;
-      observer.destroy();
-    };
-  });
-
   function dropLocalDigest(id: string) {
-    if (id in sessionReadItems) {
-      const next = { ...sessionReadItems };
-      delete next[id];
-      sessionReadItems = next;
-    }
-
     extraUnreadItems = extraUnreadItems.filter((item) => item.id !== id);
     historyItems = historyItems.filter((item) => item.id !== id);
   }
@@ -439,7 +361,6 @@
   function markDigestUnread(item: DigestItem) {
     return runDigestTask(item, async () => {
       await markDigestItemUnread(item.id);
-      forgetDigestReadAck(item.id);
       dropLocalDigest(item.id);
       appStore.toast("Marked unread", "ok");
 
@@ -448,7 +369,7 @@
   }
 
   async function markAllDigestRead() {
-    if (markingAllRead || effectiveUnreadCount === 0) {
+    if (markingAllRead || unreadDigestCount === 0) {
       return;
     }
 
@@ -456,7 +377,6 @@
 
     try {
       const res = await markAllDigestItemsRead();
-      sessionReadItems = {};
       extraUnreadItems = [];
 
       if (typeof window !== "undefined") {
@@ -505,7 +425,7 @@
   visibleCount={visibleItems.length}
   anyExpanded={anyVisibleExpanded}
   onToggleAllCollapsed={toggleAllCollapsed}
-  unreadCount={effectiveUnreadCount}
+  unreadCount={unreadDigestCount}
   {markingAllRead}
   onMarkAllRead={markAllDigestRead}
 />
@@ -559,7 +479,7 @@
       {:else}
         <DigestCard
           item={entry.digest}
-          isRead={Boolean(entry.digest.read_at) || Boolean(sessionReadItems[entry.digest.id])}
+          isRead={Boolean(entry.digest.read_at)}
           busy={Boolean(busyMap[`dig:${entry.digest.id}`])}
           {expanded}
           onToggleExpanded={() => toggleItemExpanded(entry.key, entry.defaultExpanded)}
@@ -568,7 +488,6 @@
           onMarkUnread={markDigestUnread}
           onDigestAction={handleDigestAction}
           {onNavigate}
-          readObserver={activeObserver}
         />
       {/if}
     {/each}
