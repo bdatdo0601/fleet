@@ -576,7 +576,7 @@ func TestMCPConfigurePartialUpdatePreservesExistingFields(t *testing.T) {
 	}
 
 	var dirty atomic.Bool
-	tctx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ToolsDirty: &dirty}
+	tctx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true, ToolsDirty: &dirty}
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID:       "c1",
 		Type:     "function",

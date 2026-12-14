@@ -3,9 +3,12 @@ package server
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -120,7 +123,7 @@ func TestServerAuthConfigJWKSCLISessionSSHCertAndPocketIDGuard(t *testing.T) {
 		}
 	}
 
-	// 5. Remote admin device requires human OIDC identity for /v1/auth/cli-session and X-Fleet-CLI-Session on sensitive mutations.
+	// 5. Remote admin device requires human-authenticated X-Fleet-CLI-Session on all sensitive mutations when RequireCLIAdminSession=true.
 	_, targetDev := approveTestDevice(t, f, tmp, "victim", "mac", "managed")
 	f.IdentifyOverride = func(string) *registry.Device { return remoteAdmin }
 	edgeHeaders := map[string]string{
@@ -128,42 +131,66 @@ func TestServerAuthConfigJWKSCLISessionSSHCertAndPocketIDGuard(t *testing.T) {
 		tlsdns.HeaderClientIP:  remoteAdmin.IP,
 		"X-Forwarded-Proto":    "https",
 	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/revoke", map[string]string{"name": targetDev.Name}, 5*time.Second, edgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "401") {
-		t.Fatalf("expected 401 without CLI session token, got %v", err)
-	}
-	if err := client.Call(srv.URL, http.MethodPut, "/v1/auth/config", auth.Config{Enabled: false}, 5*time.Second, edgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "401") {
-		t.Fatalf("expected 401 on PUT /v1/auth/config without CLI session token, got %v", err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/ssh-cert", map[string]any{
-		"public_key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))),
-		"principals": []string{"datdo"},
-	}, 5*time.Second, edgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "401") {
-		t.Fatalf("expected 401 on POST /v1/auth/ssh-cert without CLI session token, got %v", err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/set-group", map[string]string{"name": targetDev.Name, "group": "admin"}, 5*time.Second, edgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "401") {
-		t.Fatalf("expected 401 on POST /v1/set-group without CLI session token, got %v", err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/recover/approve", map[string]string{"block": "x"}, 5*time.Second, edgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "401") {
-		t.Fatalf("expected 401 on POST /v1/recover/approve without CLI session token, got %v", err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/cli-session", map[string]int{"ttl_minutes": 15}, 5*time.Second, edgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "401") {
-		t.Fatalf("expected 401 on remote POST /v1/auth/cli-session without human OIDC JWT, got %v", err)
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/v1/revoke", map[string]string{"name": targetDev.Name}},
+		{http.MethodPut, "/v1/auth/config", auth.Config{Enabled: false}},
+		{http.MethodPost, "/v1/auth/ssh-cert", map[string]any{"public_key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))), "principals": []string{"datdo"}, "hours": 4}},
+		{http.MethodPost, "/v1/recover/approve", core.RecoverOpts{Block: "invalid"}},
+		{http.MethodPost, "/v1/set-group", map[string]string{"name": targetDev.Name, "group": "admin"}},
+		{http.MethodPost, "/v1/set-profile", map[string]string{"name": targetDev.Name, "profile": "work"}},
+		{http.MethodPost, "/v1/set-tags", map[string]any{"name": targetDev.Name, "tags": []string{"lab"}}},
+		{http.MethodPost, "/v1/plugins/setup", map[string]string{"name": "demo"}},
+		{http.MethodPost, "/v1/plugins/update", map[string]string{"name": "demo"}},
+		{http.MethodPut, "/v1/plugins/demo/config", map[string]any{}},
+		{http.MethodPost, "/v1/assistant/op-token", map[string]string{"op_ref": "op://a/b/c"}},
+		{http.MethodPost, "/v1/assistant/approvals/apr-1/decide", map[string]any{"approve": true}},
+	} {
+		if err := client.Call(srv.URL, tc.method, tc.path, tc.body, 5*time.Second, edgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "401") {
+			t.Fatalf("expected 401 without CLI session token on %s %s, got %v", tc.method, tc.path, err)
+		}
 	}
 
-	idPriv, _, err := auth.LoadIdentityKey(f.Root)
+	// Remote admin device CANNOT self-mint a CLI session without human OIDC identity (neither unauthenticated nor with machine JWT).
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/cli-session", map[string]int{"ttl_minutes": 15}, 5*time.Second, edgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("expected 401 on unauthenticated remote POST /v1/auth/cli-session, got %v", err)
+	}
+	priv, _, err := auth.LoadIdentityKey(f.Root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	humanJWT, err := auth.SignIdentityJWT(idPriv, auth.IdentityClaims{
-		ActorType: "human",
-		Sub:       "user-1",
-		Email:     "dat@example.com",
-		Groups:    []string{"admin"},
-		Device: auth.DeviceClaims{
-			Name:  remoteAdmin.Name,
-			IP:    remoteAdmin.IP,
-			Group: "admin",
-		},
+	machineJWT, err := auth.SignIdentityJWT(priv, auth.IdentityClaims{
+		ActorType:       "machine",
+		Device:          auth.DeviceClaims{Name: remoteAdmin.Name, IP: remoteAdmin.IP, Group: "admin"},
+		RevocationEpoch: f.CurrentRevocationEpoch(),
+	}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	machineEdgeHeaders := map[string]string{
+		tlsdns.HeaderEdgeToken: f.EdgeToken,
+		tlsdns.HeaderClientIP:  remoteAdmin.IP,
+		"X-Forwarded-Proto":    "https",
+		auth.HeaderIdentity:    machineJWT,
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/cli-session", map[string]int{"ttl_minutes": 15}, 5*time.Second, machineEdgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("expected 401 on machine-JWT remote POST /v1/auth/cli-session, got %v", err)
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/cli-session", map[string]int{"ttl_minutes": -5}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("expected 400 on negative ttl_minutes, got %v", err)
+	}
+
+	// Verified human JWT on remote admin device succeeds and mints a CLI session token.
+	humanJWT, err := auth.SignIdentityJWT(priv, auth.IdentityClaims{
+		ActorType:       "human",
+		Sub:             "pocket-user-1",
+		Email:           "dat@example.com",
+		Groups:          []string{"admin"},
+		Device:          auth.DeviceClaims{Name: remoteAdmin.Name, IP: remoteAdmin.IP, Group: "admin"},
+		RevocationEpoch: f.CurrentRevocationEpoch(),
 	}, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
@@ -175,16 +202,142 @@ func TestServerAuthConfigJWKSCLISessionSSHCertAndPocketIDGuard(t *testing.T) {
 		auth.HeaderIdentity:    humanJWT,
 	}
 	var sessResp struct {
-		Token string `json:"token"`
+		Token   string `json:"token"`
+		Subject string `json:"subject"`
 	}
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/cli-session", map[string]int{"ttl_minutes": 15}, 5*time.Second, humanEdgeHeaders, &sessResp); err != nil {
-		t.Fatalf("POST /v1/auth/cli-session with human OIDC JWT: %v", err)
+		t.Fatalf("POST /v1/auth/cli-session with human JWT: %v", err)
 	}
+	if sessResp.Token == "" || sessResp.Subject != "dat@example.com" {
+		t.Fatalf("unexpected CLI session response: %+v", sessResp)
+	}
+	// 6. Browser-OIDC challenge flow for remote CLI login (/v1/auth/cli-session/start -> /auth/cli-approve -> /v1/auth/cli-session/poll).
+	var startResp struct {
+		ChallengeID  string `json:"challenge_id"`
+		Secret       string `json:"secret"`
+		AuthorizeURL string `json:"authorize_url"`
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/cli-session/start", map[string]int{"ttl_minutes": 20}, 5*time.Second, machineEdgeHeaders, &startResp); err != nil {
+		t.Fatalf("POST /v1/auth/cli-session/start: %v", err)
+	}
+	if startResp.ChallengeID == "" || startResp.Secret == "" || !strings.Contains(startResp.AuthorizeURL, "/auth/cli-approve?challenge=") {
+		t.Fatalf("unexpected start response: %+v", startResp)
+	}
+	var pollPending struct {
+		Status string `json:"status"`
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/cli-session/poll", map[string]string{
+		"challenge_id": startResp.ChallengeID,
+		"secret":       startResp.Secret,
+	}, 5*time.Second, machineEdgeHeaders, &pollPending); err != nil || pollPending.Status != "pending" {
+		t.Fatalf("expected pending poll status, got %+v err=%v", pollPending, err)
+	}
+
+	// GET /auth/cli-approve rejects machine JWT with 401 and renders CSRF form for human JWT without approving.
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	parsedSrv, _ := url.Parse(srv.URL)
+	approveURL := srv.URL + "/auth/cli-approve?challenge=" + url.QueryEscape(startResp.ChallengeID)
+	unauthReq, _ := http.NewRequest(http.MethodGet, approveURL, nil)
+	for k, v := range machineEdgeHeaders {
+		unauthReq.Header.Set(k, v)
+	}
+	unauthResp, err := httpClient.Do(unauthReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on GET /auth/cli-approve with machine JWT, got %d", unauthResp.StatusCode)
+	}
+
+	authReq, _ := http.NewRequest(http.MethodGet, approveURL, nil)
+	for k, v := range humanEdgeHeaders {
+		authReq.Header.Set(k, v)
+	}
+	authResp, err := httpClient.Do(authReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageBytes, _ := io.ReadAll(authResp.Body)
+	_ = authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK || !strings.Contains(string(pageBytes), remoteAdmin.Name) {
+		t.Fatalf("expected 200 approval page containing device name, got %d %q", authResp.StatusCode, string(pageBytes))
+	}
+	csrfMatch := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`).FindStringSubmatch(string(pageBytes))
+	if len(csrfMatch) != 2 {
+		t.Fatalf("expected csrf_token input in approval page: %s", string(pageBytes))
+	}
+	csrfTok := csrfMatch[1]
+
+	// POST /auth/cli-approve rejects bad CSRF token with 403.
+	badForm := url.Values{"challenge_id": {startResp.ChallengeID}, "csrf_token": {"wrong-csrf"}, "decision": {"approve"}}
+	badPostReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/auth/cli-approve", strings.NewReader(badForm.Encode()))
+	badPostReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badPostReq.Header.Set("Origin", "https://"+parsedSrv.Host)
+	badPostReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	for k, v := range humanEdgeHeaders {
+		badPostReq.Header.Set(k, v)
+	}
+	badPostResp, err := httpClient.Do(badPostReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badPostResp.Body.Close()
+	if badPostResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on bad CSRF token, got %d", badPostResp.StatusCode)
+	}
+
+	// Valid POST /auth/cli-approve approves the challenge.
+	goodForm := url.Values{"challenge_id": {startResp.ChallengeID}, "csrf_token": {csrfTok}, "decision": {"approve"}}
+	goodPostReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/auth/cli-approve", strings.NewReader(goodForm.Encode()))
+	goodPostReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	goodPostReq.Header.Set("Origin", "https://"+parsedSrv.Host)
+	goodPostReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	for k, v := range humanEdgeHeaders {
+		goodPostReq.Header.Set(k, v)
+	}
+	goodPostResp, err := httpClient.Do(goodPostReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = goodPostResp.Body.Close()
+	if goodPostResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid POST /auth/cli-approve, got %d", goodPostResp.StatusCode)
+	}
+
+	// Poll with wrong secret fails 403 without consuming the challenge.
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/cli-session/poll", map[string]string{
+		"challenge_id": startResp.ChallengeID,
+		"secret":       "wrong-secret",
+	}, 5*time.Second, machineEdgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 on wrong challenge secret, got %v", err)
+	}
+
+	// Poll with right secret returns token once, then removes challenge.
+	var pollApproved struct {
+		Status  string `json:"status"`
+		Token   string `json:"token"`
+		Subject string `json:"subject"`
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/cli-session/poll", map[string]string{
+		"challenge_id": startResp.ChallengeID,
+		"secret":       startResp.Secret,
+	}, 5*time.Second, machineEdgeHeaders, &pollApproved); err != nil || pollApproved.Status != "approved" || pollApproved.Token == "" || pollApproved.Subject != "dat@example.com" {
+		t.Fatalf("expected approved poll token, got %+v err=%v", pollApproved, err)
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/cli-session/poll", map[string]string{
+		"challenge_id": startResp.ChallengeID,
+		"secret":       startResp.Secret,
+	}, 5*time.Second, machineEdgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected 404 after one-time poll pickup, got %v", err)
+	}
+
+	// 7. Execute sensitive mutation using the human-authenticated CLI session token.
 	edgeHeadersWithCLI := map[string]string{
 		tlsdns.HeaderEdgeToken: f.EdgeToken,
 		tlsdns.HeaderClientIP:  remoteAdmin.IP,
 		"X-Forwarded-Proto":    "https",
-		auth.HeaderCLISession:  sessResp.Token,
+		auth.HeaderCLISession:  pollApproved.Token,
 	}
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/revoke", map[string]string{"name": targetDev.Name}, 5*time.Second, edgeHeadersWithCLI, nil); err != nil {
 		t.Fatalf("expected revoke with valid CLI session token to succeed, got %v", err)

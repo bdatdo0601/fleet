@@ -270,7 +270,7 @@ func TestHostFileToolsSecurityAndHITL(t *testing.T) {
 	}
 
 	// Approval execution applies atomic edit preserving mode.
-	aprCtx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	aprCtx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 	if _, err := eng.executeTool(context.Background(), ToolCall{
 		Function: ToolCallFunction{Name: "host_edit_file", Arguments: editArgs},
 	}, aprCtx); err != nil {
@@ -446,7 +446,7 @@ func TestSeatbeltProfileAndHostExec(t *testing.T) {
 	}
 
 	// Approved replay executes cleanly and scrubs secrets.
-	aprCtx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	aprCtx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 	resJSON, err := eng.executeTool(context.Background(), ToolCall{
 		Function: ToolCallFunction{Name: "host_exec", Arguments: `{"command":"echo hi","mount":"ro","network":true,"purpose":"approved echo"}`},
 	}, aprCtx)
@@ -1167,6 +1167,7 @@ func TestHostRequestPathAccessTool(t *testing.T) {
 	aprCtx := &toolExecContext{
 		ChannelID:      "general",
 		Source:         "approval",
+		ApprovedReplay: true,
 		ApprovalID:     "apr-acl-1",
 		ApprovalTicket: "hmac-ticket-1",
 		Config:         eng.Config(),

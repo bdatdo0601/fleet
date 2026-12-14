@@ -186,6 +186,7 @@ type toolExecContext struct {
 	ApprovalID        string
 	ApprovalTicket    string
 	ApprovalArgsJSON  string
+	ApprovedReplay    bool
 	SandboxMode       string
 	CustomToolDepth   int
 	CodeTimers        []*pausableTimer

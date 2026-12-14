@@ -1186,7 +1186,7 @@ func TestOnePasswordStoreScrubsSecretsAndMCPRemoveClonesSlice(t *testing.T) {
 	if prev := formatToolArgsPreviewForTool("onepassword_store_item", rawSecretArgs); strings.Contains(prev, "super-secret-xyz") || strings.Contains(prev, "val-secret-999") {
 		t.Fatalf("expected scrubbed SSE preview, got %s", prev)
 	}
-	if st, err := eng.executeTool(t.Context(), ToolCall{ID: "op2", Type: "function", Function: ToolCallFunction{Name: "onepassword_store_item", Arguments: aprErr.ArgsJSON}}, &toolExecContext{ChannelID: "general", Source: "approval", BypassHITL: true, Config: eng.Config()}); err == nil {
+	if st, err := eng.executeTool(t.Context(), ToolCall{ID: "op2", Type: "function", Function: ToolCallFunction{Name: "onepassword_store_item", Arguments: aprErr.ArgsJSON}}, &toolExecContext{ChannelID: "general", Source: "approval", BypassHITL: true, ApprovedReplay: true, Config: eng.Config()}); err == nil {
 		t.Fatalf("expected redacted restart args to fail loudly instead of writing [redacted], got %s", st)
 	}
 }

@@ -126,7 +126,7 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 				return nil, err
 			}
 		}
-	} else if tctx.Source != "approval" {
+	} else if !isApprovedReplay(tctx) {
 		if err := e.checkToolHITL(tctx, "sandbox_exec", "code_exec", fmt.Sprintf("Run %s code_exec during %s run", lang, cmp.Or(tctx.Source, "background")), cmp.Or(rawArgs, "{}")); err != nil {
 			return nil, err
 		}

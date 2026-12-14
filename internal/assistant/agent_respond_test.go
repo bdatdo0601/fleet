@@ -174,9 +174,10 @@ func TestFleetRespondAgentAutoApproveLowRiskAndEscalateHighRisk(t *testing.T) {
 		t.Fatalf("expected HITL approvalRequiredError for untrusted device in chat, got %v", untrustedChatErr)
 	}
 	if _, repErr := execRespond(`{"agent_id":"office:claude:s2","decision":"approve"}`, &toolExecContext{
-		ChannelID:  "general",
-		Source:     "approval",
-		BypassHITL: true,
+		ChannelID:      "general",
+		Source:         "approval",
+		BypassHITL:     true,
+		ApprovedReplay: true,
 	}); repErr != nil {
 		t.Fatalf("expected approved replay on untrusted device to succeed, got %v", repErr)
 	}

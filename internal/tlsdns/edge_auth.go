@@ -92,9 +92,7 @@ func isCoreMachineEndpoint(path string) bool {
 		"/v1/sync",
 		"/v1/binary",
 		"/v1/auth/jwks",
-		"/v1/edge/events",
-		"/v1/auth/ssh-cert",
-		"/v1/recover/approve":
+		"/v1/edge/events":
 		return true
 	}
 	return false

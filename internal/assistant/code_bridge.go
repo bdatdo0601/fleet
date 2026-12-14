@@ -402,6 +402,10 @@ func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, args
 	var localMedia []ContentPart
 	localCtx := *b.tctx
 	b.applyTrustedOverride(&localCtx)
+	localCtx.ApprovedReplay = false
+	localCtx.ApprovalID = ""
+	localCtx.ApprovalTicket = ""
+	localCtx.ApprovalArgsJSON = ""
 	localCtx.Widgets = &localWidgets
 	localCtx.PendingMedia = &localMedia
 	if b.timer != nil {
@@ -777,7 +781,6 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 		if b.eng.canAutoApprovePendingChallengeInScope(liveCfg, curApr, localCtx.BypassHITL, cmp.Or(localCtx.TriggerSource, localCtx.Source), localCtx.ChannelID, localCtx.TopicID, localCtx.UntrustedEvent, localCtx.UntrustedEventSet) {
 			autoCtx := *localCtx
 			autoCtx.Config = liveCfg
-			autoCtx.BypassHITL = true
 			autoChoice := ""
 			if curApr.ToolName == MCPElicitationApprovalTool {
 				var ch MCPElicitationChallenge
@@ -920,8 +923,7 @@ func (b *codeToolBridge) executeApprovedChallenge(
 		return b.executeApprovedMCPElicitation(ctx, apr, dec)
 	}
 	approvedCtx := *localCtx
-	approvedCtx.Source = "approval"
-	approvedCtx.BypassHITL = true
+	approvedCtx.ApprovedReplay = true
 	approvedCtx.ApprovalID = apr.ID
 	approvedCtx.ApprovalTicket = dec.ApprovalTicket
 	approvedCtx.ApprovalArgsJSON = apr.ArgsJSON

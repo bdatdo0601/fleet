@@ -250,7 +250,7 @@ func TestMCPOAuthFullPKCEFlowRefreshPaginationAnd401Retry(t *testing.T) {
 	}
 
 	var widgets []WidgetPayload
-	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, Widgets: &widgets}
+	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true, Widgets: &widgets}
 	outStr, err := eng.executeTool(t.Context(), ToolCall{ID: "c2", Type: "function", Function: ToolCallFunction{Name: "mcp_configure", Arguments: aprErr.ArgsJSON}}, tctxApproved)
 	if err != nil {
 		t.Fatalf("approved mcp_configure failed: %v", err)

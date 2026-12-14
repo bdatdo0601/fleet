@@ -210,14 +210,29 @@ func authGrantDuration(mode string) (time.Duration, bool) {
 	}
 }
 
+func isApprovedReplay(tctx *toolExecContext) bool {
+	return tctx != nil && tctx.ApprovedReplay
+}
+
+func resolveApprovalResumeSource(originSource string) string {
+	clean := strings.TrimSpace(originSource)
+	if isBackgroundTurnSource(clean) {
+		return clean
+	}
+	return "chat"
+}
+
 // EvaluateHITL resolves the approval action for a tool invocation or pending approval challenge.
 func (e *Engine) EvaluateHITL(cfg Config, tctx *toolExecContext, riskLevel, toolName string) HITLDecision {
 	cleanRisk := strings.ToLower(strings.TrimSpace(riskLevel))
 	dom := hitlDomainForRisk(cleanRisk)
-	if tctx != nil && tctx.Source == "approval" {
+	if isApprovedReplay(tctx) {
 		return HITLDecision{Action: hitlActionAllow, Reason: "approval_replay", Domain: dom}
 	}
 	if cleanRisk == "hitl_policy" {
+		if tctx == nil || !isDirectChatSource(tctx.Source) || isUntrustedEventTurn(tctx) || toolCtxDisablesHostTools(tctx) {
+			return HITLDecision{Action: hitlActionDeny, Reason: "direct_chat_only", Domain: dom}
+		}
 		return HITLDecision{Action: hitlActionAsk, Reason: "mandatory_policy_confirm", Domain: dom}
 	}
 	chID, topicID := "", ""

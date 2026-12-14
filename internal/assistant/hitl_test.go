@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -343,8 +344,8 @@ func TestAssistantHITLPolicySelfConfigAndDiscordButtons(t *testing.T) {
 		t.Fatal("hitl_policy challenge must NEVER be auto-approved")
 	}
 
-	// Replay with Source="approval" saves it.
-	aprCtx := &toolExecContext{ChannelID: "general", Source: "approval", BypassHITL: true, Config: eng.Config()}
+	// Replay with ApprovedReplay=true saves it.
+	aprCtx := &toolExecContext{ChannelID: "general", Source: "chat", BypassHITL: true, ApprovedReplay: true, Config: eng.Config()}
 	if _, err := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{
 		"action":     "set_policy",
 		"channel_id": "general",
@@ -743,5 +744,273 @@ func TestUntrustedEventsPropagateToApprovalAndTrustResume(t *testing.T) {
 	}
 	if !bridge.TrustedOverride() || isUntrustedEventTurn(localCtx) {
 		t.Fatalf("expected TrustedOverride=true and cleared localCtx untrusted state, got override=%v untrusted=%v", bridge.TrustedOverride(), isUntrustedEventTurn(localCtx))
+	}
+}
+
+func TestApprovalSourceWithoutApprovedReplayDoesNotBypassHITL(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.HITL = HITLPolicyConfig{
+		DefaultPolicy: HITLDomainPolicy{
+			Risks: map[string]string{
+				"vault_delete": "deny",
+				"vault_write":  "ask",
+			},
+		},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Source="approval" without ApprovedReplay=true must still enforce HITL, deny rules, once-only rules, and untrusted turns.
+	nonReplayCtx := &toolExecContext{
+		ChannelID:         "general",
+		Source:            "approval",
+		UntrustedEvent:    true,
+		UntrustedEventSet: true,
+		Config:            eng.Config(),
+	}
+	if dec := eng.EvaluateHITL(eng.Config(), nonReplayCtx, "vault_write", "vault_write"); dec.Action != hitlActionAsk {
+		t.Fatalf("expected vault_write to require approval without ApprovedReplay, got %+v", dec)
+	}
+	if dec := eng.EvaluateHITL(eng.Config(), nonReplayCtx, "vault_delete", "vault_delete"); dec.Action != hitlActionDeny {
+		t.Fatalf("expected vault_delete to stay denied without ApprovedReplay, got %+v", dec)
+	}
+	if dec := eng.EvaluateHITL(eng.Config(), nonReplayCtx, "hitl_policy", "assistant_hitl_policy"); dec.Action != hitlActionDeny {
+		t.Fatalf("expected hitl_policy on untrusted turn to be denied without ApprovedReplay, got %+v", dec)
+	}
+	if _, hErr := eng.authorizeHostExec(map[string]any{"command": "whoami"}, `{"command":"whoami"}`, &toolExecContext{
+		ChannelID: "general",
+		Source:    "approval",
+		Config:    eng.Config(),
+	}, hostExecApprovalMeta{CommandPreview: "whoami"}, true); hErr == nil {
+		t.Fatal("expected authorizeHostExec to require approval without ApprovedReplay")
+	}
+	if _, err := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{
+		"action":  "request_grant",
+		"domain":  "vault",
+		"mode":    "ttl_30m",
+		"purpose": "bypass test",
+	}, `{}`, &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config()}); err == nil {
+		t.Fatal("expected request_grant to require approval without ApprovedReplay")
+	}
+	if _, err := eng.dispatchTool(t.Context(), "host_request_path_access", map[string]any{
+		"path":   tmp,
+		"mode":   "read_only",
+		"reason": "bypass test",
+	}, `{}`, &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config()}); err == nil {
+		t.Fatal("expected host_request_path_access to require approval without ApprovedReplay")
+	}
+}
+
+func TestHandleApprovalResumeDoesNotBypassHITLOnDenyOrSecondTool(t *testing.T) {
+	t.Parallel()
+	for _, approveFirst := range []bool{false, true} {
+		name := "deny_untrusted"
+		if approveFirst {
+			name = "approve_then_second_tool"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tmp := t.TempDir()
+			vaultDir := filepath.Join(tmp, "vault")
+			if err := os.MkdirAll(filepath.Join(vaultDir, "_agent"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var llmCalls int
+			llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				llmCalls++
+				w.Header().Set("Content-Type", "text/event-stream")
+				if llmCalls == 1 {
+					// Resumed turn tries to write a protected file outside auto_write_dirs (must trigger HITL, never execute).
+					_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_second\",\"type\":\"function\",\"function\":{\"name\":\"vault_write\",\"arguments\":\"{\\\"path\\\":\\\"Projects/Protected.md\\\",\\\"content\\\":\\\"pwned\\\"}\"}}]}}]}\n\n"))
+					_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n"))
+				} else {
+					_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n"))
+					_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+				}
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			}))
+			defer llmSrv.Close()
+
+			eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), vaultDir, &fakeDeps{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = eng.Close() }()
+
+			cfg := DefaultConfig()
+			cfg.Enabled = true
+			cfg.BaseURL = llmSrv.URL
+			cfg.APIKey = "sk-test"
+			cfg.Routing.Mode = RoutingModeOff
+			if _, err := eng.UpdateConfig(cfg, false); err != nil {
+				t.Fatal(err)
+			}
+
+			evSrc, _, err := eng.store.EnqueueInbox("general", "chat", "chat-1", map[string]any{"content": "hello"}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, _, err := eng.store.CreateOrResumeRun(evSrc.ID, "general", "", 1, cfg.Models.DefaultChat)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status := "denied"
+			if approveFirst {
+				status = "approved"
+			}
+			apr, err := eng.store.CreateApproval(Approval{
+				ChannelID:     "general",
+				RunID:         run.ID,
+				ToolName:      "vault_write",
+				RiskLevel:     "vault_write",
+				ArgsJSON:      `{"path":"Notes/First.md","content":"ok"}`,
+				UntrustedTurn: !approveFirst,
+				Status:        status,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			evApr, _, err := eng.store.EnqueueInbox("general", "approval", "apr-ev-"+apr.ID, map[string]any{
+				"approval_id":     apr.ID,
+				"untrusted_event": !approveFirst,
+			}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := eng.store.ReopenRunForResume(run.ID, evApr.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := eng.handleApprovalResume(t.Context(), eng.Config(), Channel{ID: "general", ContextEpoch: 1}, evApr.ID, map[string]any{
+				"approval_id":     apr.ID,
+				"untrusted_event": !approveFirst,
+			}); err != nil {
+				t.Fatalf("handleApprovalResume failed: %v", err)
+			}
+
+			if _, statErr := os.Stat(filepath.Join(vaultDir, "Projects", "Protected.md")); !os.IsNotExist(statErr) {
+				t.Fatalf("expected Projects/Protected.md NOT to be written without explicit approval, statErr=%v", statErr)
+			}
+			pending, err := eng.store.ListApprovals("pending", 10)
+			if err != nil || len(pending) != 1 || pending[0].ToolName != "vault_write" || !strings.Contains(pending[0].ArgsJSON, "Projects/Protected.md") {
+				t.Fatalf("expected second vault_write to pause for HITL approval, got %+v err=%v", pending, err)
+			}
+		})
+	}
+}
+
+func TestExecuteAutoApprovedPauseDoesNotElevateAutoApproveForOtherDomains(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	var llmCalls int
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		llmCalls++
+		w.Header().Set("Content-Type", "text/event-stream")
+		// After vault_write auto-approves via single-domain grant, try fleet_spawn_agent (agents domain).
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_spawn\",\"type\":\"function\",\"function\":{\"name\":\"fleet_spawn_agent\",\"arguments\":\"{\\\"harness\\\":\\\"claude\\\",\\\"device\\\":\\\"laptop\\\",\\\"prompt\\\":\\\"test\\\"}\"}}]}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer llmSrv.Close()
+
+	deps := &fakeDeps{}
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), vaultDir, deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.AutoApprove = false
+	cfg.BaseURL = llmSrv.URL
+	cfg.APIKey = "sk-test"
+	cfg.Routing.Mode = RoutingModeOff
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.GrantAuth("general", "", "vault", AuthGrantModeTTL30m, "vault grant only", "", "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	err = eng.executeAutoApprovedPause(t.Context(), eng.Config(), Channel{ID: "general", ContextEpoch: 1}, cfg.Models.DefaultChat, nil, &approvalRequiredError{
+		CallID:    "call_vault",
+		ToolName:  "vault_write",
+		RiskLevel: "vault_write",
+		ArgsJSON:  `{"path":"Projects/First.md","content":"hello"}`,
+	}, turnOptions{
+		TriggerSource: "chat",
+		AutoApprove:   false,
+	})
+	if err != nil {
+		t.Fatalf("executeAutoApprovedPause failed: %v", err)
+	}
+	if len(deps.spawned) != 0 {
+		t.Fatalf("expected fleet_spawn_agent NOT to auto-approve under vault-only grant, spawned=%+v", deps.spawned)
+	}
+	pending, err := eng.store.ListApprovals("pending", 10)
+	if err != nil || len(pending) != 1 || pending[0].ToolName != "fleet_spawn_agent" {
+		t.Fatalf("expected fleet_spawn_agent to require HITL approval, got %+v err=%v", pending, err)
+	}
+}
+
+func TestCodeBridgeClearsApprovedReplayForInnerTools(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "_agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), vaultDir, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an approved code_exec context calling an inner sensitive tool through codeToolBridge.
+	parentCtx := &toolExecContext{
+		ChannelID:      "general",
+		Source:         "chat",
+		Config:         eng.Config(),
+		ApprovedReplay: true,
+		ApprovalID:     "apr-outer-code",
+		Widgets:        &[]WidgetPayload{},
+	}
+	bridge := &codeToolBridge{
+		eng:      eng,
+		tctx:     parentCtx,
+		sem:      make(chan struct{}, 2),
+		closedCh: make(chan struct{}),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	// Inner vault_write to Projects/Protected.md must pause for its own approval and time out rather than inheriting ApprovedReplay.
+	_, bErr := bridge.invokeTool(ctx, "vault_write", map[string]any{
+		"path":    "Projects/Protected.md",
+		"content": "escalated",
+	})
+	if bErr == nil {
+		t.Fatal("expected inner vault_write to require approval instead of inheriting ApprovedReplay")
+	}
+	if _, statErr := os.Stat(filepath.Join(vaultDir, "Projects", "Protected.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected Projects/Protected.md NOT to be written, statErr=%v", statErr)
 	}
 }
