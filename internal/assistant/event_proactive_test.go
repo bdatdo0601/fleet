@@ -2435,3 +2435,23 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 		t.Fatalf("expected deferred triaged idle event in unread digest, got %+v", unread2)
 	}
 }
+
+func TestBigBoiGitHubEventsTriageAndNotifyMatching(t *testing.T) {
+	t.Parallel()
+	wfEv := events.Event{Type: "bigboi.github.workflow_job", Severity: "info", Source: "github"}
+	if !isNoisyGitHubEvent(wfEv) {
+		t.Fatal("expected bigboi.github.workflow_job to be treated as noisy GitHub event")
+	}
+
+	prEv := events.Event{Type: "bigboi.github.pr.merged", Severity: "info", Source: "plugin:big-boi"}
+	if got := eventSalienceWeight(EventProactiveConfig{}, prEv); got != 1.0 {
+		t.Fatalf("expected bigboi.github.pr.merged salience 1.0, got %v", got)
+	}
+	cat, _, _, _ := inferDigestCategoryAndMeta([]events.Event{prEv})
+	if cat != "github" {
+		t.Fatalf("expected bigboi.github.pr.merged digest category \"github\", got %q", cat)
+	}
+	if !notifyJobMatchesSourceToken("github", "bigboi.github.pr.merged", "plugin:big-boi") {
+		t.Fatal("expected notifyJobMatchesSourceToken to match bigboi.github.pr.merged for github token")
+	}
+}

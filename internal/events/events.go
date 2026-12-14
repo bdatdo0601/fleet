@@ -460,6 +460,7 @@ func (b *Bus) ObservedEventCategories(limit int) ([]ObservedEventCategory, error
 				ORDER BY s.id DESC LIMIT 1
 			), '') AS sample_actor
 		 FROM fleet_events e
+		 WHERE e.source NOT IN ('github:webhook', 'github:notifications')
 		 GROUP BY e.source, e.type
 		 ORDER BY last_seen DESC, cnt DESC
 		 LIMIT ?`,
@@ -478,6 +479,14 @@ func (b *Bus) ObservedEventCategories(limit int) ([]ObservedEventCategory, error
 		out = append(out, cat)
 	}
 	return out, rows.Err()
+}
+
+func canonicalGitHubStreamType(evType string) string {
+	lower := strings.ToLower(strings.TrimSpace(evType))
+	if strings.HasPrefix(lower, "bigboi.github.") {
+		return strings.TrimPrefix(lower, "bigboi.")
+	}
+	return lower
 }
 
 // GetWebhookCursor returns the persisted last dispatched event ID for pluginName.

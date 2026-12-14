@@ -718,7 +718,7 @@ func streamItemID(ev Event, ts string) string {
 }
 
 func defaultStreamPublicKind(evType string) string {
-	lower := strings.ToLower(strings.TrimSpace(evType))
+	lower := canonicalGitHubStreamType(evType)
 	switch lower {
 	case "github.pr.merged", "bigboi.github.pr.merged":
 		return "github.pr.merged"
@@ -741,7 +741,7 @@ func defaultStreamPublicKind(evType string) string {
 
 func streamTypeDisplayLabel(kind string) string {
 	raw := strings.TrimSpace(kind)
-	lower := strings.ToLower(raw)
+	lower := canonicalGitHubStreamType(raw)
 	switch lower {
 	case "github.pr.merged", "bigboi.github.pr.merged":
 		return "Shipped"
@@ -809,7 +809,7 @@ func formatStreamEventSource(rawSource, rawRepo string) string {
 }
 
 func formatStreamTitleAndSummary(ev Event, env StreamEventEnv, displaySource string) (string, string) {
-	effType := strings.ToLower(env.Type)
+	effType := canonicalGitHubStreamType(env.Type)
 	rawTitle := collapseStreamWhitespace(ev.Title)
 	rawSummary := strings.TrimSpace(ev.Summary)
 

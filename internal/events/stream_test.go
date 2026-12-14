@@ -107,6 +107,41 @@ func TestCompilePluginStreamExprFilteringMutesAndFormatting(t *testing.T) {
 	if !keepRel || relItem.DisplayLabel != "Release" || relItem.Title != "Released fleet v2.3.0" {
 		t.Fatalf("expected release allowed and formatted, got keep=%v item=%+v", keepRel, relItem)
 	}
+	// Also test bigboi.github.* formatting & public kind mapping.
+	bbCfg := PluginStreamConfig{
+		Rules: []PluginStreamRule{
+			{ID: "bb-pr", Action: StreamActionAllow, Priority: 100, Expr: `type == "bigboi.github.pr.merged" && !repo_private`},
+			{ID: "bb-rel", Action: StreamActionAllow, Priority: 95, Expr: `type == "bigboi.github.release" && !repo_private`},
+		},
+	}
+	bbCompiled, err := CompilePluginStream(bbCfg)
+	if err != nil {
+		t.Fatalf("CompilePluginStream failed: %v", err)
+	}
+	bbPR, keepBBPR, _ := bbCompiled.Evaluate(Event{
+		ID:        106,
+		Type:      "bigboi.github.pr.merged",
+		Source:    "github",
+		Title:     "PR #192 closed (bdatdo0601/big-boi)",
+		Summary:   "fix: unify github source",
+		CreatedAt: "2026-12-14T11:00:00Z",
+		Payload:   map[string]any{"repo": "bdatdo0601/big-boi", "repo_private": false},
+	}, now)
+	if !keepBBPR || bbPR.Kind != "github.pr.merged" || bbPR.DisplayLabel != "Shipped" || bbPR.Title != "Unify github source" {
+		t.Fatalf("unexpected bigboi.github.pr.merged projection: keep=%v item=%+v", keepBBPR, bbPR)
+	}
+	bbRel, keepBBRel, _ := bbCompiled.Evaluate(Event{
+		ID:        107,
+		Type:      "bigboi.github.release",
+		Source:    "github",
+		Title:     "Release v3.0.0 published (bdatdo0601/big-boi)",
+		Summary:   "Unified GitHub release",
+		CreatedAt: "2026-12-14T11:05:00Z",
+		Payload:   map[string]any{"repo": "bdatdo0601/big-boi", "repo_private": false},
+	}, now)
+	if !keepBBRel || bbRel.Kind != "github.release.published" || bbRel.DisplayLabel != "Release" || bbRel.Title != "Released big-boi v3.0.0" {
+		t.Fatalf("unexpected bigboi.github.release projection: keep=%v item=%+v", keepBBRel, bbRel)
+	}
 
 	// 5. Unsubscribed / unmatched type (agent.transition) -> dropped fail-closed.
 	if _, keepAgent, _ := compiled.Evaluate(Event{ID: 105, Type: "agent.transition", Source: "agents", Title: "Working"}, now); keepAgent {

@@ -67,8 +67,16 @@ var defaultSalienceWeights = map[string]float64{
 	"agent.transition":                0.0,
 }
 
+func normalizeGitHubEventType(raw string) string {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(clean, "bigboi.github.") {
+		return strings.TrimPrefix(clean, "bigboi.")
+	}
+	return clean
+}
+
 func isNoisyGitHubEvent(ev events.Event) bool {
-	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	evType := normalizeGitHubEventType(ev.Type)
 	switch {
 	case evType == "github.ping",
 		evType == "github.workflow_job",
@@ -161,7 +169,7 @@ func eventSalienceWeight(cfg EventProactiveConfig, ev events.Event) float64 {
 			return 1.0
 		}
 	}
-	if w, ok := defaultSalienceWeights[evType]; ok {
+	if w, ok := defaultSalienceWeights[normalizeGitHubEventType(evType)]; ok {
 		return w
 	}
 	if strings.HasPrefix(evType, "github.notification.") {

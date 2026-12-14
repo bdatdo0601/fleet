@@ -274,3 +274,35 @@ func TestListPageEscapesLikeWildcards(t *testing.T) {
 		t.Fatalf("expected literal percent TypePrefix match only, got %+v err=%v", gotPct, err)
 	}
 }
+
+func TestObservedEventCategoriesExcludesLegacyGitHubSources(t *testing.T) {
+	bus, err := Open(filepath.Join(t.TempDir(), "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	for _, ev := range []Event{
+		{Type: "github.pr.opened", Source: "github:webhook", DedupeKey: "legacy-wh", Title: "Legacy PR"},
+		{Type: "github.notification.mention", Source: "github:notifications", DedupeKey: "legacy-notif", Title: "Legacy notif"},
+		{Type: "bigboi.github.pr.merged", Source: "github", DedupeKey: "bb-gh", Title: "Big Boi PR"},
+		{Type: "bigboi.post.published", Source: "plugin:big-boi", DedupeKey: "bb-post", Title: "Blog post"},
+	} {
+		if _, _, err := bus.Publish(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cats, err := bus.ObservedEventCategories(50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cats) != 2 {
+		t.Fatalf("expected 2 non-legacy categories, got %+v", cats)
+	}
+	for _, cat := range cats {
+		if cat.Source == "github:webhook" || cat.Source == "github:notifications" {
+			t.Fatalf("expected legacy github source excluded from ObservedEventCategories, got %+v", cat)
+		}
+	}
+}

@@ -72,6 +72,17 @@ describe('EventsView integration', () => {
         summary: 'Add telemetry panel',
         created_at: '2026-12-09T11:10:00Z',
       },
+      {
+        id: 99,
+        type: 'bigboi.github.pr.merged',
+        severity: 'info',
+        source: 'github',
+        actor: 'bdatdo0601',
+        subject: 'org/repo',
+        title: 'Merged PR #89 on org/repo',
+        summary: 'Unify GitHub event source',
+        created_at: '2026-12-09T11:05:00Z',
+      },
     ];
 
     const escalations: { id: string; channel_id: string; note: string }[] = [];
@@ -129,6 +140,7 @@ describe('EventsView integration', () => {
     const domainSelect = screen.getByLabelText('Filter by domain');
     await fireEvent.change(domainSelect, { target: { value: 'github.' } });
     expect(screen.getByText('PR #88 opened')).toBeTruthy();
+    expect(screen.getByText('Merged PR #89 on org/repo')).toBeTruthy();
     expect(screen.queryByText('TLS certificate renewal failed')).toBeNull();
 
     await fireEvent.change(domainSelect, { target: { value: '' } });
