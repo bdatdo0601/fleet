@@ -9,8 +9,8 @@ import (
 
 const (
 	maxPromptWikiIndexBytes        = 4096
-	proactiveTurnWikiLimit         = 3
-	proactiveTurnWikiBudgetBytes   = 1200
+	proactiveTurnWikiLimit         = 5
+	proactiveTurnWikiBudgetBytes   = 1800
 	proactiveTurnWikiSnippetMax    = 240
 	proactiveTurnWikiSearchTimeout = 800 * time.Millisecond
 )
@@ -49,7 +49,7 @@ func buildVaultMemPrefix(v *Vault) string {
 
 func isWikiMetaFile(relPath string) bool {
 	low := strings.ToLower(strings.Trim(strings.TrimSpace(relPath), "/"))
-	return low == "wiki/index.md" || low == "wiki/log.md"
+	return low == "wiki/index.md" || low == "wiki/log.md" || low == "auto/index.md"
 }
 
 func (e *Engine) appendTurnContextHints(ctx context.Context, txt, rawUserText string) string {
@@ -73,12 +73,12 @@ func (e *Engine) buildTurnWikiBlock(ctx context.Context, userText string) string
 	wikiCtx, cancel := context.WithTimeout(ctx, proactiveTurnWikiSearchTimeout)
 	defer cancel()
 
-	hits, err := e.SearchVaultsWithOptions(wikiCtx, PrimaryVaultName, query, proactiveTurnWikiLimit+2, VaultSearchOptions{PathPrefix: "wiki"})
-	if err != nil || len(hits) == 0 {
+	hits := e.SearchFederatedWikis(wikiCtx, query, nil, "", proactiveTurnWikiLimit+2)
+	if len(hits) == 0 {
 		return ""
 	}
 
-	const header = "[Relevant Wiki — ground answers in compiled knowledge; use `vault_read` for full pages]"
+	const header = "[Relevant Wiki — ground answers in compiled knowledge; use `vault_read` or `bigboi_vault_read` for full pages]"
 	var b strings.Builder
 	b.WriteString(header)
 	seen := make(map[string]struct{}, len(hits))
@@ -90,8 +90,9 @@ func (e *Engine) buildTurnWikiBlock(ctx context.Context, userText string) string
 		if isWikiMetaFile(h.Path) {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(h.Path))
-		if key == "" {
+		wikiID := cmp.Or(strings.TrimSpace(h.WikiID), primaryAgentWikiID)
+		key := wikiID + "\x00" + strings.ToLower(strings.TrimSpace(h.Path))
+		if strings.TrimSpace(h.Path) == "" {
 			continue
 		}
 		if _, dup := seen[key]; dup {
@@ -99,7 +100,7 @@ func (e *Engine) buildTurnWikiBlock(ctx context.Context, userText string) string
 		}
 		seen[key] = struct{}{}
 
-		label := h.Path
+		label := wikiID + ": " + h.Path
 		if meta := cmp.Or(strings.TrimSpace(h.Heading), strings.TrimSpace(h.Title)); meta != "" {
 			label += " (" + meta + ")"
 		}

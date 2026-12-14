@@ -605,3 +605,43 @@ func TestManifestOSGating(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestWikiValidationAndNormalization(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	srcRoot := t.TempDir()
+
+	valid := `{
+  "name": "personal-brain",
+  "version": "1.0.0",
+  "wiki": {
+    "id": "Personal",
+    "name": "Personal Notes",
+    "domain": "Personal life, people, and notes.",
+    "search_url": "http://127.0.0.1:7810/internal/wiki/search",
+    "index_url": "http://127.0.0.1:7810/internal/wiki/index",
+    "ingest_url": "http://127.0.0.1:7810/internal/wiki/ingest"
+  }
+}`
+	inst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "personal-brain", valid, false))
+	if err != nil {
+		t.Fatalf("expected valid wiki manifest to install, got %v", err)
+	}
+	if inst.Manifest.Wiki == nil || inst.Manifest.Wiki.ID != "personal" || inst.Manifest.Wiki.TrustProfile != "personal" {
+		t.Fatalf("unexpected normalized wiki config: %+v", inst.Manifest.Wiki)
+	}
+
+	invalid := []string{
+		`{"name":"w1","version":"1.0.0","wiki":{"id":"agent","domain":"Reserved","search_url":"http://127.0.0.1:7810/s"}}`,
+		`{"name":"w2","version":"1.0.0","wiki":{"id":"work","trust_profile":"invalid","domain":"D","search_url":"http://127.0.0.1:7810/s"}}`,
+		`{"name":"w3","version":"1.0.0","wiki":{"id":"work","domain":"","search_url":"http://127.0.0.1:7810/s"}}`,
+		`{"name":"w4","version":"1.0.0","wiki":{"id":"work","domain":"D","search_url":"https://evil.example.com/s"}}`,
+		`{"name":"w5","version":"1.0.0","wiki":{"id":"work","domain":"D","search_url":"http://127.0.0.1:7810/s","ingest_url":"https://evil.example.com/i"}}`,
+	}
+	for i, raw := range invalid {
+		dir := writeSamplePluginDir(t, srcRoot, "inv-wiki-"+string(rune('a'+i)), raw, false)
+		if _, err := Install(stateDir, dir); err == nil {
+			t.Fatalf("expected invalid wiki manifest #%d to fail: %s", i, raw)
+		}
+	}
+}

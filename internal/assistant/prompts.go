@@ -714,7 +714,13 @@ func (e *Engine) buildVaultsPromptSection() string {
 	var b strings.Builder
 	b.WriteString("\n## Assistant Vault\n")
 	fmt.Fprintf(&b, "- %s (primary): _agent/, _skills/, wiki/ (KB), raw/ (immutable), Observational Memory; auto-write: [%s]; HITL elsewhere\n", PrimaryVaultName, strings.Join(cfg.AutoWriteDirs, ", "))
-	b.WriteString("Use `vault_list`, `vault_search` (`path_prefix`), `vault_read`, `vault_write`, `vault_append`, `vault_delete`, and `skill_read(\"llm-wiki\")`. Personal vaults use plugins (`big-boi`).\n")
+	b.WriteString("Use `vault_list`, `vault_search` (`path_prefix`), `vault_read`, `vault_write`, `vault_append`, `vault_delete`, and `skill_read(\"llm-wiki\")`. Personal vaults live in plugins (`big-boi`). Use `wiki_search` for federated cross-wiki queries and `wiki_route` to classify/file captures between `agent` wiki and plugin wikis.\n")
+	for _, wk := range e.RegisteredWikis() {
+		if wk.IsPrimary {
+			continue
+		}
+		fmt.Fprintf(&b, "- Federated wiki `%s` (%s, trust=%s): %s\n", wk.ID, wk.Name, wk.TrustProfile, wk.Domain)
+	}
 	return b.String()
 }
 

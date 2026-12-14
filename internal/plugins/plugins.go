@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
@@ -214,6 +215,17 @@ type ConfigSpec struct {
 	ReloadURL string `json:"reload_url,omitempty"`
 }
 
+// WikiConfig declares a plugin-owned Obsidian/Markdown wiki participating in Fleet's multi-wiki federation.
+type WikiConfig struct {
+	ID           string `json:"id"`
+	Name         string `json:"name,omitempty"`
+	TrustProfile string `json:"trust_profile,omitempty"` // "personal" | "work" | "shared"
+	Domain       string `json:"domain"`
+	SearchURL    string `json:"search_url"`
+	IndexURL     string `json:"index_url,omitempty"`
+	IngestURL    string `json:"ingest_url,omitempty"`
+}
+
 // Manifest describes a Fleet plugin loaded from manifest.json.
 type Manifest struct {
 	Name          string               `json:"name"`
@@ -232,6 +244,7 @@ type Manifest struct {
 	Conversation  *ConversationConfig  `json:"conversation,omitempty"`
 	Storage       *StorageConfig       `json:"storage,omitempty"`
 	Config        *ConfigSpec          `json:"config,omitempty"`
+	Wiki          *WikiConfig          `json:"wiki,omitempty"`
 	Observability *ObservabilityConfig `json:"observability,omitempty"`
 	Prerequisites []PrerequisiteSpec   `json:"prerequisites,omitempty"`
 	Skills        []string             `json:"skills,omitempty"`
@@ -404,6 +417,9 @@ func ValidateManifest(m Manifest) error {
 		return err
 	}
 	if err := validateConfigSpec(m.Config); err != nil {
+		return err
+	}
+	if err := validateWikiConfig(m.Wiki); err != nil {
 		return err
 	}
 	hasUpstream := m.Service != nil && strings.TrimSpace(m.Service.Upstream) != ""
@@ -728,6 +744,45 @@ func validateMCPConfig(mcpCfg *MCPConfig, prefix string) error {
 	}
 }
 
+func validateWikiConfig(w *WikiConfig) error {
+	if w == nil {
+		return nil
+	}
+	id := strings.ToLower(strings.TrimSpace(w.ID))
+	if !paths.NamePattern.MatchString(id) {
+		return fmt.Errorf("invalid wiki.id %q (must match %s)", w.ID, paths.NamePattern.String())
+	}
+	if id == "agent" || id == "primary" {
+		return fmt.Errorf("wiki.id %q is reserved", id)
+	}
+	switch strings.ToLower(strings.TrimSpace(w.TrustProfile)) {
+	case "", "personal", "work", "shared":
+	default:
+		return fmt.Errorf("unsupported wiki.trust_profile %q (expected personal, work, or shared)", w.TrustProfile)
+	}
+	domain := strings.TrimSpace(w.Domain)
+	if domain == "" {
+		return errors.New("wiki.domain is required")
+	}
+	if utf8.RuneCountInString(domain) > 500 {
+		return fmt.Errorf("wiki.domain exceeds 500 characters")
+	}
+	if err := validateLoopbackHTTPURL(w.SearchURL, "wiki.search_url"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(w.IndexURL) != "" {
+		if err := validateLoopbackHTTPURL(w.IndexURL, "wiki.index_url"); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(w.IngestURL) != "" {
+		if err := validateLoopbackHTTPURL(w.IngestURL, "wiki.ingest_url"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func validateNamedMCPServers(pluginName string, primary *MCPConfig, servers []NamedMCPConfig) error {
 	if len(servers) == 0 {
 		return nil
@@ -851,6 +906,17 @@ func normalizeManifest(m Manifest) Manifest {
 		cfg.Schema = filepath.ToSlash(filepath.Clean(strings.TrimSpace(cfg.Schema)))
 		cfg.ReloadURL = strings.TrimSpace(cfg.ReloadURL)
 		m.Config = &cfg
+	}
+	if m.Wiki != nil {
+		wk := *m.Wiki
+		wk.ID = strings.ToLower(strings.TrimSpace(wk.ID))
+		wk.Name = cmp.Or(strings.TrimSpace(wk.Name), wk.ID)
+		wk.TrustProfile = cmp.Or(strings.ToLower(strings.TrimSpace(wk.TrustProfile)), "personal")
+		wk.Domain = strings.TrimSpace(wk.Domain)
+		wk.SearchURL = strings.TrimSpace(wk.SearchURL)
+		wk.IndexURL = strings.TrimSpace(wk.IndexURL)
+		wk.IngestURL = strings.TrimSpace(wk.IngestURL)
+		m.Wiki = &wk
 	}
 	m.Observability = normalizeObservabilityConfig(m.Observability)
 	m.Prerequisites = normalizeManifestPrerequisites(m.Prerequisites)

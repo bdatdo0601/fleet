@@ -582,6 +582,7 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"max_bytes": intProp("Max bytes to return (default 16384, max 32768)"),
 		}, "output_id")),
 	}
+	specs = append(specs, wikiToolSpecs()...)
 	return append(specs, uiToolSpecs()...)
 }
 
@@ -906,7 +907,7 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	if strings.HasPrefix(name, "skill_") {
 		return e.dispatchSkillTool(ctx, name, args, rawArgs, tctx)
 	}
-	if strings.HasPrefix(name, "vault_") {
+	if isVaultOrWikiTool(name) {
 		return e.dispatchVaultTool(ctx, name, args, rawArgs, tctx)
 	}
 	if strings.HasPrefix(name, "timer_") || name == "outbox_notify" {
@@ -1412,6 +1413,9 @@ func (e *Engine) dispatchVaultTool(ctx context.Context, name string, args map[st
 	case "vault_delete":
 		return e.execVaultDeleteTool(ctx, args, rawArgs, tctx)
 	default:
+		if strings.HasPrefix(name, "wiki_") {
+			return e.dispatchWikiTool(ctx, name, args, tctx)
+		}
 		return nil, newErr("unknown vault tool "+name, http.StatusBadRequest)
 	}
 }
