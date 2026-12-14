@@ -243,18 +243,18 @@ func systemdReloadService(label string) error {
 	return nil
 }
 
-func removeRootUnitIfExists(path string) error {
+func removeRootUnitIfExists(path string) (bool, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return nil
+		return false, nil
 	}
 	if IsRoot() {
-		return os.Remove(path)
+		return true, os.Remove(path)
 	}
 	_, stderrStr, rc, err := Sudo(false, "rm", "-f", path)
 	if err != nil || rc != 0 {
-		return fmt.Errorf("remove %s failed: %w (%s)", path, err, strings.TrimSpace(stderrStr))
+		return false, fmt.Errorf("remove %s failed: %w (%s)", path, err, strings.TrimSpace(stderrStr))
 	}
-	return nil
+	return true, nil
 }
 
 func ensureSystemdLogDir(logPath string) {
@@ -272,34 +272,57 @@ func ensureSystemdLogDir(logPath string) {
 	_, _, _, _ = Sudo(false, "mkdir", "-p", dir)
 }
 
-func installSystemdDaemon(opts DaemonOpts) error {
+func writeSystemdUnits(opts DaemonOpts) (bool, error) {
 	svcUnit, err := BuildSystemdServiceUnit(opts)
 	if err != nil {
-		return err
+		return false, err
 	}
 	ensureSystemdLogDir(opts.LogPath)
 
+	changed := false
 	svcPath := filepath.Join(SystemdSystemDir, systemdServiceName(opts.Label))
-	if _, err := WriteRootFile(svcPath, svcUnit, 0o644); err != nil {
-		return err
+	c, err := WriteRootFile(svcPath, svcUnit, 0o644)
+	if err != nil {
+		return false, err
 	}
+	changed = changed || c
+
 	timerPath := filepath.Join(SystemdSystemDir, systemdTimerName(opts.Label))
 	if opts.Interval > 0 {
-		if _, err := WriteRootFile(timerPath, BuildSystemdTimerUnit(opts), 0o644); err != nil {
-			return err
+		c, err = WriteRootFile(timerPath, BuildSystemdTimerUnit(opts), 0o644)
+		if err != nil {
+			return false, err
 		}
-	} else if err := removeRootUnitIfExists(timerPath); err != nil {
-		return err
-	}
-	pathUnitPath := filepath.Join(SystemdSystemDir, systemdPathName(opts.Label))
-	if len(opts.WatchPaths) > 0 {
-		if _, err := WriteRootFile(pathUnitPath, BuildSystemdPathUnit(opts), 0o644); err != nil {
-			return err
+		changed = changed || c
+	} else {
+		c, err = removeRootUnitIfExists(timerPath)
+		if err != nil {
+			return false, err
 		}
-	} else if err := removeRootUnitIfExists(pathUnitPath); err != nil {
-		return err
+		changed = changed || c
 	}
 
+	pathUnitPath := filepath.Join(SystemdSystemDir, systemdPathName(opts.Label))
+	if len(opts.WatchPaths) > 0 {
+		c, err = WriteRootFile(pathUnitPath, BuildSystemdPathUnit(opts), 0o644)
+		if err != nil {
+			return false, err
+		}
+		changed = changed || c
+	} else {
+		c, err = removeRootUnitIfExists(pathUnitPath)
+		if err != nil {
+			return false, err
+		}
+		changed = changed || c
+	}
+	return changed, nil
+}
+
+func installSystemdDaemon(opts DaemonOpts) error {
+	if _, err := writeSystemdUnits(opts); err != nil {
+		return err
+	}
 	if opts.ReloadDetached {
 		return reloadSystemdDaemonDetached(opts.Label, opts.KeepAlive, opts.Interval > 0, len(opts.WatchPaths) > 0)
 	}
@@ -400,7 +423,7 @@ func systemdUninstallDaemon(label string) error {
 	}
 	for _, unit := range []string{systemdPathName(label), systemdTimerName(label), systemdServiceName(label)} {
 		_, _, _, _ = Sudo(false, "systemctl", "disable", unit)
-		if err := removeRootUnitIfExists(filepath.Join(SystemdSystemDir, unit)); err != nil {
+		if _, err := removeRootUnitIfExists(filepath.Join(SystemdSystemDir, unit)); err != nil {
 			return err
 		}
 	}

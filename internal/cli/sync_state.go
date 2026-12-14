@@ -146,6 +146,7 @@ type scheduledSyncDeps struct {
 	nowFn          func() time.Time
 	runPass        func(scope, ifNoneMatch string, st *syncState) (earlyExit bool, err error)
 	probeRelease   func(ifNoneMatch string, st *syncState) error
+	afterFullSync  func()
 }
 
 func executeScheduledSync(deps scheduledSyncDeps) error {
@@ -165,6 +166,9 @@ func executeScheduledSync(deps scheduledSyncDeps) error {
 			if !earlyExit && reqScope == core.SyncScopeFull {
 				st.LastFullSyncAt = nowFn().UTC().Format(time.RFC3339)
 				_ = saveSyncState(deps.statePath, st)
+				if deps.afterFullSync != nil {
+					deps.afterFullSync()
+				}
 			}
 			nextScope, _, hasNext := collectPendingSyncReqs(deps.reqDirs, &st)
 			if !hasNext {
@@ -190,8 +194,24 @@ func executeScheduledSync(deps scheduledSyncDeps) error {
 	if !earlyExit {
 		st.LastFullSyncAt = nowFn().UTC().Format(time.RFC3339)
 		_ = saveSyncState(deps.statePath, st)
+		if deps.afterFullSync != nil {
+			deps.afterFullSync()
+		}
 	}
 	return nil
+}
+
+func ensureSyncDaemonSchedule(cio *IO, stamp string, node client.NodeConfig, isLighthouse bool) {
+	watch := syncWatchPaths(node.Owner, "")
+	if isLighthouse {
+		watch = syncWatchPaths(node.Owner, node.StateDir)
+	}
+	changed, err := system.EnsureSyncDaemonCurrent(paths.InstalledBinaryPath(), "", isLighthouse, watch...)
+	if err != nil {
+		cio.printf("%s sync daemon schedule warning: %v\n", stamp, err)
+	} else if changed {
+		cio.printf("%s updated sync daemon schedule\n", stamp)
+	}
 }
 
 func runScopedSyncPass(
