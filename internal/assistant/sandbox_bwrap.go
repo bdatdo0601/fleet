@@ -20,6 +20,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
 type bwrapMount struct {
@@ -369,23 +371,26 @@ func BuildLocalCodeBwrapArgs(opts LocalExecOpts, relayDir string, forwardSpecs [
 	}
 	var secretCandidates []string
 	if strings.TrimSpace(opts.StateRoot) != "" {
-		for _, name := range []string{
-			"rpc.token",
-			"assistant.db",
-			"assistant.db-wal",
-			"assistant.db-shm",
-			"assistant.json",
-			"op-service-account.token",
-			"admin.token",
-			"edge.token",
-			"assistant-approval.key",
-			"assistant-rpc.token",
-		} {
+		for _, name := range localCodeSecretNames() {
 			secretCandidates = appendResolvedPathVariants(secretCandidates, filepath.Join(opts.StateRoot, name))
 		}
+		for _, sub := range localCodeSecretSubdirs() {
+			secretCandidates = appendResolvedPathVariants(secretCandidates, filepath.Join(opts.StateRoot, sub))
+		}
 	}
-	if strings.TrimSpace(opts.FleetRPCSock) != "" {
-		secretCandidates = appendResolvedPathVariants(secretCandidates, opts.FleetRPCSock)
+	if sock := strings.TrimSpace(opts.FleetRPCSock); sock != "" {
+		secretCandidates = appendResolvedPathVariants(secretCandidates, sock)
+		secretCandidates = appendResolvedPathVariants(secretCandidates, filepath.Join(filepath.Dir(sock), "assistant.sock"))
+	}
+	for _, home := range []string{paths.HomeForUser(""), func() string { h, _ := os.UserHomeDir(); return h }()} {
+		if h := strings.TrimSpace(home); h != "" && h != "/" {
+			secretCandidates = appendResolvedPathVariants(secretCandidates, filepath.Join(h, ".ssh"))
+			secretCandidates = appendResolvedPathVariants(secretCandidates, filepath.Join(h, ".gnupg"))
+			homeFleet := filepath.Join(h, ".fleet")
+			if !isWorkDirInside(opts.WorkDir, homeFleet) {
+				secretCandidates = appendResolvedPathVariants(secretCandidates, homeFleet)
+			}
+		}
 	}
 	args = appendBwrapDeniedMounts(args, collectBwrapDeniedMounts(secretCandidates))
 	if strings.TrimSpace(opts.WorkDir) != "" {

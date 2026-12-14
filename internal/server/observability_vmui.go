@@ -12,7 +12,10 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-const vmuiProxyPrefix = "/v1/telemetry/vmui"
+const (
+	vmuiProxyPrefix = "/v1/telemetry/vmui"
+	vmuiProxyCSP    = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+)
 
 func isAllowedVMUIProxyPath(subpath string) bool {
 	switch {
@@ -70,9 +73,11 @@ func registerVMUIProxyRoutes(
 			return err
 		}
 
-		// Allow same-origin iframe embedding inside Fleet's Explorer tab.
+		// Allow same-origin iframe embedding inside Fleet's Explorer tab with strict fallback CSP.
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
-		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
+		w.Header().Set("Content-Security-Policy", vmuiProxyCSP)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 
 		tok := mintServiceIdentityToken(fleet.Root, "fleet-vmui")
 		proxy := &httputil.ReverseProxy{
@@ -89,7 +94,9 @@ func registerVMUIProxyRoutes(
 			},
 			ModifyResponse: func(resp *http.Response) error {
 				resp.Header.Set("X-Frame-Options", "SAMEORIGIN")
-				resp.Header.Set("Content-Security-Policy", "frame-ancestors 'self'")
+				resp.Header.Set("Content-Security-Policy", vmuiProxyCSP)
+				resp.Header.Set("X-Content-Type-Options", "nosniff")
+				resp.Header.Set("Referrer-Policy", "no-referrer")
 				if loc := resp.Header.Get("Location"); strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, vmuiProxyPrefix+"/") {
 					resp.Header.Set("Location", vmuiProxyPrefix+loc)
 				}

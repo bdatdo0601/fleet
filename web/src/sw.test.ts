@@ -233,17 +233,68 @@ describe('service worker cache versioning and fetch routing', () => {
     expect(await apiResp?.json()).toEqual({ error: 'Offline: unable to reach fleet lighthouse' });
   });
 
-  it('bypasses /_fleet/ auth endpoints so navigation and callbacks reach the edge directly', async () => {
+  it('bypasses /_fleet/ and /assistant-widget, respects no-store/redirects/allowlist, and scopes cache pruning', async () => {
+    const currentCache = deriveSwCacheName(manifest);
+
+    const { storage, stores } = createMockCacheStorage({
+      'fleet-console-stale-2': { '/': new Response('old', { status: 200 }) },
+      'other-app-cache': { '/data': new Response('keep', { status: 200 }) },
+    });
+
+    Object.defineProperty(globalThis, 'caches', { configurable: true, value: storage });
+
+    testServer.use(
+      http.get(
+        'https://fleet.test/index.html',
+        () =>
+          new Response('<html>no-store</html>', {
+            status: 200,
+            headers: { 'Cache-Control': 'no-store' },
+          })
+      ),
+      http.get(
+        'https://fleet.test/some-dynamic-page',
+        () => new Response('dynamic', { status: 200 })
+      ),
+      http.get('https://fleet.test/manifest.webmanifest', () =>
+        Response.redirect('https://fleet.test/other', 302)
+      ),
+      http.get('https://fleet.test/other', () => new Response('redirected target', { status: 200 }))
+    );
+
     const sw = createSwHandlers(manifest, 'https://fleet.test');
+    const act = makeExtendableHarness();
+    sw.onActivate(act.event, () => Promise.resolve());
+    await act.flush();
+    expect(Array.from(stores.keys())).toEqual(['other-app-cache']);
 
     for (const url of [
       'https://fleet.test/_fleet/auth/login',
       'https://fleet.test/_fleet/auth/callback?code=abc&state=xyz',
       'https://fleet.test/_fleet/auth/status',
+      'https://fleet.test/assistant-widget',
+      'https://fleet.test/assistant-widget/frame',
     ]) {
       const ev = makeFetchHarness(url);
       sw.onFetch(ev.event);
       expect(await ev.getResponse()).toBeNull();
     }
+
+    const noStoreEv = makeFetchHarness('https://fleet.test/index.html');
+    sw.onFetch(noStoreEv.event);
+    await noStoreEv.getResponse();
+
+    const dynEv = makeFetchHarness('https://fleet.test/some-dynamic-page');
+    sw.onFetch(dynEv.event);
+    await dynEv.getResponse();
+
+    const redirEv = makeFetchHarness('https://fleet.test/manifest.webmanifest');
+    sw.onFetch(redirEv.event);
+    await redirEv.getResponse();
+
+    const currentStore = stores.get(currentCache);
+    expect(currentStore?.has('/index.html') ?? false).toBe(false);
+    expect(currentStore?.has('/some-dynamic-page') ?? false).toBe(false);
+    expect(currentStore?.has('/manifest.webmanifest') ?? false).toBe(false);
   });
 });

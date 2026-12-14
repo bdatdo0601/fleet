@@ -20,8 +20,30 @@
   let target = $state<ExplorerTarget>('metrics');
   let frameVersion = $state(0);
 
+  function selectIframeBase(external: string | undefined, proxy: string | undefined) {
+    const ext = (external || '').trim();
+    const proxied = (proxy || '').trim();
+
+    if (ext.startsWith('https://')) {
+      try {
+        const parsed = new URL(ext);
+
+        if (typeof window === 'undefined' || parsed.origin !== window.location.origin) {
+          return ext;
+        }
+      } catch {
+        return proxied;
+      }
+    }
+
+    return proxied;
+  }
+
   const iframeUrl = $derived.by(() => {
-    const base = target === 'logs' ? status.vlui_url || '' : status.vmui_url || '';
+    const base =
+      target === 'logs'
+        ? selectIframeBase(status.vlui_external_url, status.vlui_url)
+        : selectIframeBase(status.vmui_external_url, status.vmui_url);
 
     if (!base) {
       return '';
@@ -111,6 +133,8 @@
       <iframe
         src={iframeUrl}
         title={target === 'logs' ? 'VictoriaLogs VMUI Explorer' : 'VictoriaMetrics VMUI Explorer'}
+        sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
+        referrerpolicy="no-referrer"
         class="h-[74dvh] min-h-[540px] w-full rounded-[10px] border border-border bg-surface"
       ></iframe>
     {/key}

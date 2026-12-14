@@ -44,7 +44,7 @@ func BuiltinObservabilityManifest(ver string) Manifest {
 			Exposure:  defaultEdgeExposure,
 			Auth: &EdgeAuthConfig{
 				Mode:         EdgeAuthModeSSO,
-				MachinePaths: []string{"/healthz", "/mcp"},
+				MachinePaths: []string{"/healthz"},
 			},
 		},
 		MCP: &MCPConfig{

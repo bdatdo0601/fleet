@@ -56,7 +56,16 @@ func isSensitiveCLIAdminMutation(r *http.Request) bool {
 	switch {
 	case p == "/v1/approve" && r.Method == http.MethodPost,
 		p == "/v1/revoke" && r.Method == http.MethodPost,
+		p == "/v1/set-group" && r.Method == http.MethodPost,
+		p == "/v1/set-profile" && r.Method == http.MethodPost,
+		p == "/v1/set-tags" && r.Method == http.MethodPost,
+		p == "/v1/recover/approve" && r.Method == http.MethodPost,
+		p == "/v1/auth/config" && r.Method == http.MethodPut,
+		p == "/v1/auth/ssh-cert" && r.Method == http.MethodPost,
 		p == "/v1/plugins/install" && r.Method == http.MethodPost,
+		p == "/v1/plugins/setup" && r.Method == http.MethodPost,
+		p == "/v1/plugins/update" && r.Method == http.MethodPost,
+		strings.HasPrefix(p, "/v1/plugins/") && strings.HasSuffix(p, "/config") && r.Method == http.MethodPut,
 		strings.HasPrefix(p, "/v1/plugins/") && r.Method == http.MethodDelete,
 		strings.HasPrefix(p, "/v1/assistant/permissions") && r.Method != http.MethodGet:
 		return true
@@ -285,12 +294,28 @@ func handlePostCLISession(fleet *core.Fleet) func(http.ResponseWriter, *http.Req
 			return err
 		}
 		cfg, _ := auth.LoadConfig(fleet.Root)
-		priv, _, err := auth.EnsureIdentityKey(fleet.Root)
+		_, isLocal, _, err := resolvePeerIP(r, fleet.EdgeToken)
 		if err != nil {
 			return err
 		}
+		priv, pub, err := auth.EnsureIdentityKey(fleet.Root)
+		if err != nil {
+			return err
+		}
+		var sub string
+		if cfg.Enabled && !isLocal {
+			claims, present, vErr := auth.VerifyIdentityHeader(r, pub, time.Now().UTC())
+			if !present || vErr != nil || claims.ActorType != "human" {
+				return &core.FleetError{
+					Msg:    "verified human OIDC identity required to mint CLI admin session",
+					Status: http.StatusUnauthorized,
+				}
+			}
+			sub = cmp.Or(claims.Email, claims.Sub, caller.Name)
+		} else {
+			sub = cmp.Or(identitySubjectForLog(r, fleet), caller.Name)
+		}
 		ttlMin := min(cmp.Or(req.TTLMinutes, cfg.CLIAdminSessionTTLMinutes, auth.DefaultCLIAdminSessionTTLMinutes), 480)
-		sub := cmp.Or(identitySubjectForLog(r, fleet), caller.Name)
 		tok, exp, err := auth.SignCLISessionToken(priv, caller.Name, sub, fleet.CurrentRevocationEpoch(), time.Duration(ttlMin)*time.Minute, time.Now().UTC())
 		if err != nil {
 			return err

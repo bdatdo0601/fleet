@@ -105,6 +105,11 @@ func UnsealSession(key []byte, raw string) (SessionData, error) {
 
 // ValidateSessionForDevice verifies expiry, device name, and certificate binding of s.
 func ValidateSessionForDevice(s SessionData, deviceName, deviceCertID string, now time.Time) bool {
+	return ValidateSessionForDeviceAtEpoch(s, deviceName, deviceCertID, 0, now)
+}
+
+// ValidateSessionForDeviceAtEpoch verifies expiry, device binding, and revocation epoch of s.
+func ValidateSessionForDeviceAtEpoch(s SessionData, deviceName, deviceCertID string, currentRevocationEpoch uint64, now time.Time) bool {
 	if strings.TrimSpace(s.Sub) == "" {
 		return false
 	}
@@ -112,6 +117,9 @@ func ValidateSessionForDevice(s SessionData, deviceName, deviceCertID string, no
 		now = time.Now().UTC()
 	}
 	if s.SessionExpiresAt <= now.Unix() {
+		return false
+	}
+	if currentRevocationEpoch > 0 && s.RevocationEpoch < currentRevocationEpoch {
 		return false
 	}
 	if deviceName != "" && !strings.EqualFold(strings.TrimSpace(s.DeviceName), strings.TrimSpace(deviceName)) {

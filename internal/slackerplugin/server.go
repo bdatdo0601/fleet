@@ -3,6 +3,7 @@ package slackerplugin
 import (
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"embed"
@@ -70,10 +71,65 @@ func (s *PluginServer) Handler() http.Handler {
 	return wrapped
 }
 
+func rejectProxiedControlRequest(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if auth.IsProxiedRequest(r) {
+			http.Error(w, "forbidden: loopback control endpoint", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func parseMCPCaller(r *http.Request) mcpCaller {
+	if _, pub, err := auth.LoadPluginAuthFromEnv(); err == nil && len(pub) == ed25519.PublicKeySize {
+		if claims, present, vErr := auth.VerifyIdentityHeader(r, pub, time.Now().UTC()); present {
+			if vErr != nil {
+				return mcpCaller{}
+			}
+			group := strings.ToLower(strings.TrimSpace(claims.Device.Group))
+			return mcpCaller{
+				Name:    strings.TrimSpace(claims.Device.Name),
+				Group:   group,
+				Profile: strings.TrimSpace(claims.Device.Profile),
+				IsAdmin: group == "admin",
+			}
+		}
+	}
+	if auth.IsProxiedRequest(r) {
+		return mcpCaller{}
+	}
+	name := strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Name"))
+	group := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Group")))
+	return mcpCaller{
+		Name:    name,
+		Group:   group,
+		Kind:    strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Kind")),
+		Profile: strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Profile")),
+		IsAdmin: group == "admin",
+	}
+}
+
+func requireSlackerMCPAuth(w http.ResponseWriter, r *http.Request) bool {
+	required, pub, authErr := auth.LoadPluginAuthFromEnv()
+	if authErr != nil {
+		http.Error(w, authErr.Error(), http.StatusServiceUnavailable)
+		return false
+	}
+	if required && (auth.IsProxiedRequest(r) || strings.TrimSpace(r.Header.Get(auth.HeaderIdentity)) != "") {
+		claims, present, vErr := auth.VerifyIdentityHeader(r, pub, time.Now().UTC())
+		if !present || vErr != nil || claims.Device.Name == "" {
+			http.Error(w, "unauthorized: valid X-Fleet-Identity required", http.StatusUnauthorized)
+			return false
+		}
+	}
+	return true
+}
+
 func (s *PluginServer) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
-	s.mux.HandleFunc("GET /events/stream", s.handleEventsStream)
-	s.mux.HandleFunc("POST /webhooks/fleet", s.handleFleetWebhook)
+	s.mux.HandleFunc("GET /events/stream", rejectProxiedControlRequest(s.handleEventsStream))
+	s.mux.HandleFunc("POST /webhooks/fleet", rejectProxiedControlRequest(s.handleFleetWebhook))
 	s.mux.HandleFunc("POST /webhooks/slack", s.handleSlackWebhook)
 	s.mux.HandleFunc("POST /mcp", s.handleMCP)
 

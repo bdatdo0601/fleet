@@ -137,10 +137,19 @@ func PKCEChallengeS256(verifier string) string {
 // ValidateReturnTo ensures redirect destinations stay within the Fleet mesh domain or relative paths.
 func ValidateReturnTo(rawURL, domain string) string {
 	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
+	if trimmed == "" || strings.Contains(trimmed, "\\") {
 		return "/"
 	}
+	for i := range len(trimmed) {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "/"
+		}
+	}
 	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Scheme != "" || u.Host != "" || !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
+			return "/"
+		}
 		return trimmed
 	}
 	u, err := url.Parse(trimmed)

@@ -158,16 +158,41 @@ export async function handleImmutableAssetFetch(
   }
 }
 
+export function isCacheableAppShellResponse(resp: Response) {
+  if (!resp.ok || resp.redirected) {
+    return false;
+  }
+
+  const cc = (resp.headers.get('cache-control') || '').toLowerCase();
+
+  if (cc.includes('no-store') || cc.includes('private')) {
+    return false;
+  }
+
+  if (resp.headers.has('set-cookie')) {
+    return false;
+  }
+
+  return true;
+}
+
 export async function handleAppShellFetch(
   event: SwFetchEvent,
   req: Request,
   url: URL,
-  cacheName: string
+  cacheName: string,
+  appShellSet?: ReadonlySet<string>
 ) {
   try {
     const resp = await fetch(req);
 
-    if (resp.ok) {
+    const allowedPath =
+      !appShellSet ||
+      url.pathname === '/' ||
+      appShellSet.has(url.pathname) ||
+      url.pathname.startsWith('/assets/');
+
+    if (allowedPath && isCacheableAppShellResponse(resp)) {
       const copy = resp.clone();
       event.waitUntil(writeCacheEntry(cacheName, req, copy));
     }
@@ -199,6 +224,7 @@ export async function handleAppShellFetch(
 export function createSwHandlers(entries: readonly ManifestEntry[], origin: string) {
   const cacheName = deriveSwCacheName(entries);
   const appShell = buildAppShellUrls(entries);
+  const appShellSet = new Set(appShell);
   const immutableUrls = buildImmutableAssetSet(entries);
 
   return {
@@ -217,7 +243,11 @@ export function createSwHandlers(entries: readonly ManifestEntry[], origin: stri
         caches
           .keys()
           .then((keys) =>
-            Promise.all(keys.filter((k) => k !== cacheName).map((k) => caches.delete(k)))
+            Promise.all(
+              keys
+                .filter((k) => k.startsWith(CACHE_PREFIX) && k !== cacheName)
+                .map((k) => caches.delete(k))
+            )
           )
           .then(() => claimClients())
       );
@@ -235,7 +265,11 @@ export function createSwHandlers(entries: readonly ManifestEntry[], origin: stri
         return;
       }
 
-      if (url.pathname.startsWith('/_fleet/')) {
+      if (
+        url.pathname.startsWith('/_fleet/') ||
+        url.pathname === '/assistant-widget' ||
+        url.pathname.startsWith('/assistant-widget/')
+      ) {
         return;
       }
 
@@ -266,7 +300,7 @@ export function createSwHandlers(entries: readonly ManifestEntry[], origin: stri
         return;
       }
 
-      event.respondWith(handleAppShellFetch(event, req, url, cacheName));
+      event.respondWith(handleAppShellFetch(event, req, url, cacheName, appShellSet));
     },
   };
 }

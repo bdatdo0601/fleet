@@ -237,6 +237,40 @@ func StripIdentityHeaders(h http.Header) {
 	h.Del(HeaderSub)
 }
 
+// StripCallerHeaders removes untrusted X-Fleet-Caller-* headers before edge proxy forwarding.
+func StripCallerHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	h.Del("X-Fleet-Caller-Name")
+	h.Del("X-Fleet-Caller-Group")
+	h.Del("X-Fleet-Caller-Kind")
+	h.Del("X-Fleet-Caller-Profile")
+	h.Del("X-Fleet-Caller-Tags")
+}
+
+// IsProxiedRequest reports whether r carries reverse-proxy forwarding headers.
+func IsProxiedRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Fleet-Client-IP")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != ""
+}
+
+// LoadPluginAuthFromEnv reads FLEET_AUTH_REQUIRED and FLEET_IDENTITY_PUBKEY from the environment.
+func LoadPluginAuthFromEnv() (required bool, pub ed25519.PublicKey, err error) {
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("FLEET_AUTH_REQUIRED")), "true") {
+		return false, nil, nil
+	}
+	pub, err = DecodePublicKeyBase64(os.Getenv("FLEET_IDENTITY_PUBKEY"))
+	if err != nil {
+		return true, nil, fmt.Errorf("FLEET_AUTH_REQUIRED=true requires valid FLEET_IDENTITY_PUBKEY: %w", err)
+	}
+	return true, pub, nil
+}
+
 // RequireIdentityMiddleware enforces a valid X-Fleet-Identity JWT on all paths except skipPaths.
 func RequireIdentityMiddleware(pub ed25519.PublicKey, skipPaths []string, next http.Handler) http.Handler {
 	skip := make(map[string]bool, len(skipPaths))
@@ -260,12 +294,12 @@ func RequireIdentityMiddleware(pub ed25519.PublicKey, skipPaths []string, next h
 // WrapPluginAuthFromEnv wraps next with RequireIdentityMiddleware when FLEET_AUTH_REQUIRED=true
 // and FLEET_IDENTITY_PUBKEY is set in the plugin process environment.
 func WrapPluginAuthFromEnv(next http.Handler, skipPaths ...string) (http.Handler, error) {
-	if !strings.EqualFold(strings.TrimSpace(os.Getenv("FLEET_AUTH_REQUIRED")), "true") {
+	required, pub, err := LoadPluginAuthFromEnv()
+	if !required {
 		return next, nil
 	}
-	pub, err := DecodePublicKeyBase64(os.Getenv("FLEET_IDENTITY_PUBKEY"))
 	if err != nil {
-		return nil, fmt.Errorf("FLEET_AUTH_REQUIRED=true requires valid FLEET_IDENTITY_PUBKEY: %w", err)
+		return nil, err
 	}
 	return RequireIdentityMiddleware(pub, skipPaths, next), nil
 }

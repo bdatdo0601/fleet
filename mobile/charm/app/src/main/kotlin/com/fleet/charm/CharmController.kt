@@ -128,6 +128,7 @@ class CharmController(private val appContext: Context) {
     @Volatile private var activeTopicId: String = ""
     private val streamingBuffer = StringBuilder()
     private val bufferLock = Any()
+    private val handledAssistantMsgIds = LinkedHashSet<Long>()
     @Volatile private var speechHints: List<String> = listOf("Fleet", "Charm", "Nebula", "Rex")
     @Volatile private var activeSttSession: SttMode? = null
 
@@ -956,6 +957,95 @@ class CharmController(private val appContext: Context) {
         }
     }
 
+    private fun markAssistantMessageHandled(numId: Long): Boolean {
+        if (numId <= 0L) return true
+        synchronized(bufferLock) {
+            if (!handledAssistantMsgIds.add(numId)) {
+                return false
+            }
+            if (handledAssistantMsgIds.size > 64) {
+                val oldest = handledAssistantMsgIds.firstOrNull()
+                if (oldest != null) {
+                    handledAssistantMsgIds.remove(oldest)
+                }
+            }
+            return true
+        }
+    }
+
+    private fun handleParsedMessage(action: SseAction.MessageDone) {
+        val msgId = if (action.numId > 0L) action.numId.toString() else "sse-${orderSeq.getAndIncrement()}"
+        if (action.role == "user") {
+            val userText = action.content.trim()
+            if (userText.isNotEmpty()) {
+                scope.launch {
+                    appendChatTurn(
+                        ChatTurn(
+                            id = msgId,
+                            role = "user",
+                            text = userText,
+                            topicId = action.topicId,
+                            serverId = if (action.numId > 0L) action.numId else Long.MAX_VALUE - 1L,
+                            orderKey = orderSeq.getAndIncrement(),
+                        ),
+                    )
+                }
+            }
+            return
+        }
+        if (action.role != "assistant") return
+        if (!markAssistantMessageHandled(action.numId)) return
+
+        val displayReply = stripSpeakTags(action.content)
+        val spokenReply = action.spokenText.trim().ifEmpty { displayReply }
+        if (action.topicId.isNotEmpty()) {
+            activeTopicId = action.topicId
+        }
+        clearStreamingBuffer()
+        scope.launch {
+            if (displayReply.isNotEmpty()) {
+                appendChatTurn(
+                    ChatTurn(
+                        id = msgId,
+                        role = "assistant",
+                        text = displayReply,
+                        spokenText = spokenReply,
+                        topicId = activeTopicId,
+                        serverId = if (action.numId > 0L) action.numId else Long.MAX_VALUE - 1L,
+                        orderKey = orderSeq.getAndIncrement(),
+                    ),
+                )
+            }
+            var soundOn = true
+            _uiState.update { cur ->
+                soundOn = cur.soundEnabled
+                if (soundOn) {
+                    cur.copy(lastSpokenText = spokenReply)
+                } else {
+                    cur.copy(
+                        lastSpokenText = spokenReply,
+                        state = CharmState.IDLE,
+                        topicId = activeTopicId,
+                        caption = displayReply.ifEmpty { "Done" },
+                        subStatus = statusTag(),
+                    )
+                }
+            }
+            if (soundOn) {
+                speakReply(spoken = spokenReply, displayCaption = displayReply)
+            } else {
+                scheduleIdleDisconnect()
+            }
+            client?.let { active ->
+                config?.let { cfg ->
+                    scope.launch(Dispatchers.IO) {
+                        refreshHistoryInternal(active, cfg.channel)
+                    }
+                }
+            }
+        }
+    }
+
     private fun handleSseEvent(expectedChannel: String, eventType: String, rawData: String) {
         if (eventType == "ready" || rawData.isBlank()) return
         val ev = runCatching { JSONObject(rawData) }.getOrNull() ?: return
@@ -996,10 +1086,10 @@ class CharmController(private val appContext: Context) {
             return
         }
 
-        when (eventType) {
-            "run_start" -> {
-                if (activeTopicId.isEmpty() && evTopic.isNotEmpty()) {
-                    activeTopicId = evTopic
+        when (val action = parseSseAction(eventType, ev)) {
+            is SseAction.RunStarted -> {
+                if (activeTopicId.isEmpty() && action.topicId.isNotEmpty()) {
+                    activeTopicId = action.topicId
                 }
                 clearStreamingBuffer()
                 scope.launch {
@@ -1012,110 +1102,57 @@ class CharmController(private val appContext: Context) {
                     }
                 }
             }
-            "tool_start" -> {
-                val toolName = ev.optJSONObject("data")?.optString("name", "").orEmpty()
-                if (toolName.isNotEmpty()) {
+            is SseAction.ToolStart -> {
+                scope.launch {
+                    _uiState.update {
+                        it.copy(
+                            state = CharmState.THINKING,
+                            subStatus = action.toolName,
+                        )
+                    }
+                }
+            }
+            is SseAction.TextDelta -> {
+                val preview = stripSpeakTags(appendStreamingDelta(action.delta))
+                if (preview.isNotEmpty()) {
                     scope.launch {
                         _uiState.update {
                             it.copy(
                                 state = CharmState.THINKING,
-                                subStatus = toolName,
+                                caption = preview,
                             )
                         }
                     }
                 }
             }
-            "delta" -> {
-                val delta = ev.optJSONObject("data")?.optString("delta", "").orEmpty()
-                if (delta.isNotEmpty()) {
-                    val preview = stripSpeakTags(appendStreamingDelta(delta))
-                    if (preview.isNotEmpty()) {
-                        scope.launch {
-                            _uiState.update {
-                                it.copy(
-                                    state = CharmState.THINKING,
-                                    caption = preview,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            "message_done" -> {
-                val msg = ev.optJSONObject("data") ?: return
-                val role = msg.optString("role", "")
-                val numId = msg.optLong("id", 0L)
-                val msgId = if (numId > 0L) numId.toString() else "sse-${orderSeq.getAndIncrement()}"
-                val msgTopic = msg.optString("topic_id", evTopic)
-                if (role == "user") {
-                    val userText = msg.optString("content", "").trim()
-                    if (userText.isNotEmpty()) {
-                        scope.launch {
-                            appendChatTurn(
-                                ChatTurn(
-                                    id = msgId,
-                                    role = "user",
-                                    text = userText,
-                                    topicId = msgTopic,
-                                    serverId = if (numId > 0L) numId else Long.MAX_VALUE - 1L,
-                                    orderKey = orderSeq.getAndIncrement(),
-                                ),
-                            )
-                        }
-                    }
+            is SseAction.MessageDone -> handleParsedMessage(action)
+            is SseAction.RunEnded -> {
+                if (action.message != null) {
+                    handleParsedMessage(action.message)
                     return
-                }
-                if (role != "assistant") return
-
-                val displayReply = stripSpeakTags(msg.optString("content", ""))
-                val spokenReply = msg.optString("spoken_text", "").trim().ifEmpty { displayReply }
-                if (msgTopic.isNotEmpty()) {
-                    activeTopicId = msgTopic
                 }
                 clearStreamingBuffer()
                 scope.launch {
-                    if (displayReply.isNotEmpty()) {
-                        appendChatTurn(
-                            ChatTurn(
-                                id = msgId,
-                                role = "assistant",
-                                text = displayReply,
-                                spokenText = spokenReply,
-                                topicId = activeTopicId,
-                                serverId = if (numId > 0L) numId else Long.MAX_VALUE - 1L,
-                                orderKey = orderSeq.getAndIncrement(),
-                            ),
-                        )
-                    }
-                    var soundOn = true
                     _uiState.update { cur ->
-                        soundOn = cur.soundEnabled
-                        if (soundOn) {
-                            cur.copy(lastSpokenText = spokenReply)
-                        } else {
+                        if (action.error.isNotEmpty()) {
                             cur.copy(
-                                lastSpokenText = spokenReply,
                                 state = CharmState.IDLE,
-                                topicId = activeTopicId,
-                                caption = displayReply.ifEmpty { "Done" },
+                                caption = action.error,
                                 subStatus = statusTag(),
                             )
+                        } else if (cur.state == CharmState.THINKING) {
+                            cur.copy(
+                                state = CharmState.IDLE,
+                                subStatus = statusTag(),
+                            )
+                        } else {
+                            cur
                         }
                     }
-                    if (soundOn) {
-                        speakReply(spoken = spokenReply, displayCaption = displayReply)
-                    } else {
-                        scheduleIdleDisconnect()
-                    }
-                    client?.let { active ->
-                        config?.let { cfg ->
-                            scope.launch(Dispatchers.IO) {
-                                refreshHistoryInternal(active, cfg.channel)
-                            }
-                        }
-                    }
+                    scheduleIdleDisconnect()
                 }
             }
+            null -> Unit
         }
     }
 
@@ -1466,6 +1503,24 @@ class CharmController(private val appContext: Context) {
 
     internal data class ParsedApproval(val approval: PendingApproval, val status: String)
 
+    internal sealed interface SseAction {
+        data class RunStarted(val topicId: String) : SseAction
+        data class ToolStart(val toolName: String) : SseAction
+        data class TextDelta(val delta: String) : SseAction
+        data class MessageDone(
+            val numId: Long,
+            val role: String,
+            val content: String,
+            val spokenText: String,
+            val topicId: String,
+        ) : SseAction
+        data class RunEnded(
+            val status: String,
+            val error: String,
+            val message: MessageDone?,
+        ) : SseAction
+    }
+
     companion object {
         private const val TAG = "FleetCharm"
         private const val PREFS_NAME = "charm_prefs"
@@ -1573,6 +1628,57 @@ class CharmController(private val appContext: Context) {
                 argsPreview = argsPreview,
             )
             return ParsedApproval(approval, status)
+        }
+
+        private fun parseSseMessageObject(msg: JSONObject, fallbackTopic: String): SseAction.MessageDone? {
+            val role = msg.optString("role", "")
+            if (role.isEmpty()) return null
+            return SseAction.MessageDone(
+                numId = msg.optLong("id", 0L),
+                role = role,
+                content = msg.optString("content", ""),
+                spokenText = msg.optString("spoken_text", ""),
+                topicId = msg.optString("topic_id", fallbackTopic).ifEmpty { fallbackTopic },
+            )
+        }
+
+        internal fun parseSseAction(eventType: String, ev: JSONObject): SseAction? {
+            val evTopic = ev.optString("topic_id", "")
+            val data = ev.optJSONObject("data")
+            return when (eventType) {
+                "run.started" -> {
+                    val topicId = data?.optString("topic_id", "").orEmpty().ifEmpty { evTopic }
+                    SseAction.RunStarted(topicId)
+                }
+                "run.tool" -> {
+                    if (data == null) return null
+                    val state = data.optString("state", "")
+                    if (state.isNotEmpty() && state != "start") return null
+                    val toolName = data.optString("tool", "").ifEmpty { data.optString("name", "") }
+                    if (toolName.isEmpty()) null else SseAction.ToolStart(toolName)
+                }
+                "run.delta" -> {
+                    if (data == null) return null
+                    if (data.optString("kind", "text") == "reasoning") return null
+                    val delta = data.optString("delta", "").ifEmpty { data.optString("text", "") }
+                    if (delta.isEmpty()) null else SseAction.TextDelta(delta)
+                }
+                "message.created" -> {
+                    val msgObj = data?.optJSONObject("message") ?: data ?: return null
+                    parseSseMessageObject(msgObj, evTopic)
+                }
+                "run.ended" -> {
+                    if (data == null) return SseAction.RunEnded("", "", null)
+                    val msgObj = data.optJSONObject("message")
+                    val parsedMsg = msgObj?.let { parseSseMessageObject(it, evTopic) }
+                    SseAction.RunEnded(
+                        status = data.optString("status", ""),
+                        error = data.optString("error", ""),
+                        message = parsedMsg,
+                    )
+                }
+                else -> null
+            }
         }
     }
 }

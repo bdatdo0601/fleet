@@ -103,11 +103,41 @@ func pluginFrameAncestors(fleet *core.Fleet) []string {
 	return ancestors
 }
 
+func observabilityFrameSrc(fleet *core.Fleet) string {
+	if fleet == nil {
+		return ""
+	}
+	tlsCfg, err := fleet.TLSConfig()
+	if err != nil || tlsCfg == nil {
+		return ""
+	}
+	domain := strings.ToLower(strings.TrimSpace(tlsCfg.Domain))
+	if domain == "" {
+		return ""
+	}
+	inst, err := plugins.LoadOne(fleet.Root, plugins.ObservabilityPluginName)
+	if err != nil {
+		return ""
+	}
+	sub := plugins.ObservabilityPluginName
+	if inst.Manifest.Edge != nil && strings.TrimSpace(inst.Manifest.Edge.Subdomain) != "" {
+		sub = strings.ToLower(strings.TrimSpace(inst.Manifest.Edge.Subdomain))
+	}
+	return "https://" + sub + "." + domain
+}
+
 func webCSPWithFrameAncestors(ancestors []string) string {
 	if len(ancestors) == 0 {
 		return webCSP
 	}
 	return strings.Replace(webCSP, "frame-ancestors 'none'", "frame-ancestors 'self' "+strings.Join(ancestors, " "), 1)
+}
+
+func webCSPWithFrameSrc(csp, frameSrc string) string {
+	if frameSrc == "" {
+		return csp
+	}
+	return strings.Replace(csp, "frame-src 'self'", "frame-src 'self' "+frameSrc, 1)
 }
 
 func widgetCSPWithFrameAncestors(baseCSP string, ancestors []string) string {
@@ -231,8 +261,9 @@ func registerWebRoutes(
 		if len(ancestors) > 0 {
 			w.Header().Del("X-Frame-Options")
 		}
+		csp := webCSPWithFrameSrc(webCSPWithFrameAncestors(ancestors), observabilityFrameSrc(fleet))
 		return serveEmbeddedAsset(w, r, "web/dist/index.html", "text/html; charset=utf-8", map[string]string{
-			"Content-Security-Policy":    webCSPWithFrameAncestors(ancestors),
+			"Content-Security-Policy":    csp,
 			"Cross-Origin-Opener-Policy": "same-origin",
 		})
 	}))

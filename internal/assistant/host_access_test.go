@@ -1226,6 +1226,16 @@ func TestHostDeniedPathsIncludesFleetSecretsAndPlugins(t *testing.T) {
 		"assistant-rpc.token",
 		"rpc.token",
 		"assistant-policy.json",
+		"identity.key",
+		"edge-session.key",
+		"ssh-user-ca",
+		"ssh-user-ca.pub",
+		"auth.json",
+		"proxy.json",
+		"ca.key",
+		"fleet.db",
+		"assistant.sock",
+		"fleet-rpc.sock",
 		"plugins",
 	}
 	for _, root := range []string{stateRoot, homeFleet} {
@@ -1242,5 +1252,8 @@ func TestHostDeniedPathsIncludesFleetSecretsAndPlugins(t *testing.T) {
 		if !IsDeniedHostPath(nestedPluginFile, denied) {
 			t.Fatalf("expected IsDeniedHostPath(%q) to block files under plugins dir", nestedPluginFile)
 		}
+	}
+	if !IsDeniedHostPath(filepath.Join(homeFleet, "custom-secret.pem"), denied) {
+		t.Fatalf("expected IsDeniedHostPath to block arbitrary files under ~/.fleet")
 	}
 }

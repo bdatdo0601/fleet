@@ -221,12 +221,22 @@ func (l *edgeAuthLoader) finishRefreshCall(key string, call *edgeRefreshCall, se
 }
 
 func (l *edgeAuthLoader) executeRefresh(ctx context.Context, st edgeAuthState, sess auth.SessionData, now time.Time) (updated auth.SessionData, ok, transientErr bool) {
+	if sess.AuthTime > 0 {
+		maxDays := max(st.cfg.SessionTTLDays*2, 30)
+		if now.Unix()-sess.AuthTime > int64(maxDays)*86400 {
+			log.Printf("edge auth: session exceeded max absolute lifetime (%dd) for sub=%s device=%s", maxDays, sess.Sub, sess.DeviceName)
+			return sess, false, false
+		}
+	}
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
 	doc, err := l.oidc.Discover(refreshCtx, st.cfg.Issuer)
 	if err != nil {
 		log.Printf("edge auth: OIDC discovery failed during refresh for sub=%s device=%s: %v", sess.Sub, sess.DeviceName, err)
+		if sess.AccessExpiresAt > 0 && now.Unix()-sess.AccessExpiresAt > 300 {
+			return sess, false, false
+		}
 		return sess, true, true
 	}
 	ref, err := l.oidc.RefreshTokens(refreshCtx, doc, st.cfg.ClientID, st.cfg.ClientSecret, sess.RefreshToken)
@@ -235,11 +245,14 @@ func (l *edgeAuthLoader) executeRefresh(ctx context.Context, st edgeAuthState, s
 		return sess, false, false
 	}
 	if ref.IDToken != "" {
-		if idClaims, vErr := l.oidc.VerifyIDToken(refreshCtx, doc, st.cfg.ClientID, "", ref.IDToken); vErr == nil {
-			sess.Email = cmp.Or(idClaims.Email, sess.Email)
-			if len(idClaims.Groups) > 0 {
-				sess.Groups = idClaims.Groups
-			}
+		idClaims, vErr := l.oidc.VerifyIDToken(refreshCtx, doc, st.cfg.ClientID, "", ref.IDToken)
+		if vErr != nil {
+			log.Printf("edge auth: refreshed ID token verification failed for sub=%s device=%s: %v", sess.Sub, sess.DeviceName, vErr)
+			return sess, false, false
+		}
+		sess.Email = cmp.Or(idClaims.Email, sess.Email)
+		if len(idClaims.Groups) > 0 {
+			sess.Groups = idClaims.Groups
 		}
 	}
 	ttl := time.Duration(st.cfg.SessionTTLDays) * 24 * time.Hour
