@@ -88,6 +88,27 @@ func TestServerAuthConfigJWKSCLISessionSSHCertAndPocketIDGuard(t *testing.T) {
 		t.Fatalf("expected trust anchors in SyncResult, got %+v", syncRes)
 	}
 
+	// 4b. GET /v1/auth/status includes overview metadata (plugins, active device count, callback_url).
+	var statusResp struct {
+		ActiveDevices  int  `json:"active_devices"`
+		RevokedDevices int  `json:"revoked_devices"`
+		HasSSHCA       bool `json:"has_ssh_ca"`
+		Plugins        []struct {
+			Name         string `json:"name"`
+			Subdomain    string `json:"subdomain"`
+			AuthMode     string `json:"auth_mode"`
+			CookieScope  string `json:"cookie_scope"`
+			IssuerExempt bool   `json:"issuer_exempt"`
+		} `json:"plugins"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/auth/status", nil, 5*time.Second, nil, &statusResp); err != nil {
+		t.Fatalf("GET /v1/auth/status: %v", err)
+	}
+	if statusResp.ActiveDevices == 0 || !statusResp.HasSSHCA || len(statusResp.Plugins) == 0 ||
+		statusResp.Plugins[0].Name != plugins.PocketIDPluginName || statusResp.Plugins[0].AuthMode != plugins.EdgeAuthModeNone || !statusResp.Plugins[0].IssuerExempt {
+		t.Fatalf("unexpected /v1/auth/status overview payload: %+v", statusResp)
+	}
+
 	// 5. Remote admin device requires X-Fleet-CLI-Session on sensitive mutations when RequireCLIAdminSession=true.
 	_, targetDev := approveTestDevice(t, f, tmp, "victim", "mac", "managed")
 	f.IdentifyOverride = func(string) *registry.Device { return remoteAdmin }

@@ -326,6 +326,11 @@ export function createDefaultHandlers() {
         jwks_kid: 'kid-test',
         has_ssh_ca: false,
         revocation_epoch: 0,
+        mesh_domain: 'fleet.example.com',
+        callback_url: 'https://fleet.example.com/_fleet/auth/callback',
+        active_devices: 2,
+        revoked_devices: 0,
+        plugins: [],
       })
     ),
   ];

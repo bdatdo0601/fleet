@@ -129,7 +129,7 @@ describe('App shell routing and admin console integration', () => {
 
     window.location.hash = '#system';
     window.dispatchEvent(new HashChangeEvent('hashchange'));
-    await screen.findByText('fleet.example.com');
+    await screen.findAllByText('fleet.example.com');
 
     const updateDnsBtn = await screen.findByRole('button', { name: /Sync DNS Now/i });
     await fireEvent.click(updateDnsBtn);
