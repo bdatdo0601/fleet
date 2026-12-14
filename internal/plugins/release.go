@@ -740,6 +740,39 @@ func UpdatePlugin(ctx context.Context, stateDir, name string, fetcher *ReleaseFe
 	return res, nil
 }
 
+// AutoUpdateGitHubRepos returns the GitHub owner/repo strings watched for auto-updates of m.
+func AutoUpdateGitHubRepos(m Manifest) []string {
+	if !m.AutoUpdateEnabled() {
+		return nil
+	}
+	if repo, pinnedTag, ok := ParseSourceRef(m.Source); ok && pinnedTag == "" {
+		return []string{repo}
+	}
+	if bName, bTag, ok := ParseBuiltinRef(m.Source); ok && bTag == "" {
+		switch bName {
+		case PocketIDPluginName:
+			return []string{PocketIDGitHubRepo}
+		case ObservabilityPluginName:
+			return []string{VictoriaMetricsGitHubRepo}
+		}
+	}
+	return nil
+}
+
+// MatchesAutoUpdateRepo reports whether a GitHub release event for repo should trigger an auto-update check for m.
+func MatchesAutoUpdateRepo(m Manifest, repo string) bool {
+	clean := strings.TrimSpace(repo)
+	if clean == "" {
+		return false
+	}
+	for _, cand := range AutoUpdateGitHubRepos(m) {
+		if strings.EqualFold(clean, cand) {
+			return true
+		}
+	}
+	return false
+}
+
 // UpdateAll updates all installed plugins that declare a source and do not disable auto_update.
 func UpdateAll(ctx context.Context, stateDir string, fetcher *ReleaseFetcher) ([]UpdateResult, error) {
 	all, err := LoadAll(stateDir)

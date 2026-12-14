@@ -54,6 +54,7 @@ Subcommands:
   install [--state-dir DIR] [--setup] [--setup-aws] [--profile ID] <manifest-or-dir|github:owner/repo[@tag]|pocket-id>
   setup   [--state-dir DIR] [--setup-aws] [--vault V] [--item I] [--profile ID] [--set k=v] <name|github:...|pocket-id>
   update  [--state-dir DIR] [name]
+  check   [name]
   config  get|set [--state-dir DIR] ... <name>
   restart [--state-dir DIR] <name>
   run     [--state-dir DIR] <name>
@@ -96,6 +97,7 @@ func cmdPlugin(args []string, cio *IO) error {
 		"install": cmdPluginInstall,
 		"setup":   cmdPluginSetup,
 		"update":  cmdPluginUpdate,
+		"check":   cmdPluginCheck,
 		"config":  cmdPluginConfig,
 		"restart": cmdPluginRestart,
 		"run":     cmdPluginRun,

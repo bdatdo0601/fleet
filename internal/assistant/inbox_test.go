@@ -912,3 +912,123 @@ func TestSQSReleaseWebhookTriggersReleaseCheck(t *testing.T) {
 		t.Fatalf("TriggerReleaseCheck calls = %v, want %v", got, want)
 	}
 }
+
+func TestSQSReleaseWebhookTriggersPluginUpdateCheck(t *testing.T) {
+	t.Parallel()
+	deps := &fakeDeps{}
+	stateRoot := t.TempDir()
+
+	writePlugin := func(name, manifestJSON string) {
+		dir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(manifestJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plugins.Install(stateRoot, dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePlugin("big-boi", `{"name":"big-boi","version":"2.0.0","source":"github:bdatdo0601/big-boi"}`)
+	writePlugin("pocket-id", `{"name":"pocket-id","version":"2.0.0","source":"builtin:pocket-id"}`)
+	writePlugin("pinned-app", `{"name":"pinned-app","version":"1.0.0","source":"github:acme/pinned@v1.0.0"}`)
+	writePlugin("disabled-app", `{"name":"disabled-app","version":"1.0.0","source":"github:acme/disabled","auto_update":false}`)
+
+	eng, err := Open(
+		filepath.Join(stateRoot, "assistant.db"),
+		filepath.Join(stateRoot, "assistant.json"),
+		filepath.Join(stateRoot, "vault"),
+		deps,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	// Empty trustedRepo verifies plugin webhooks still trigger in dev builds or without Fleet release trust.
+	eng.trustedRepoFn = func() (string, bool) { return "", false }
+
+	forwardSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer forwardSrv.Close()
+
+	cfg := EventInboxConfig{
+		Enabled: true,
+		Sources: map[string]InboxSourceConfig{
+			"github": {
+				Kind:               "plugin_webhook",
+				PluginName:         "github-plugin",
+				WebhookSecretOPRef: "op://vault/gh/secret",
+				ForwardURL:         forwardSrv.URL + "/hook",
+				ForwardOnly:        true,
+			},
+			"generic": {
+				Kind:          "generic",
+				AllowUnsigned: true,
+			},
+		},
+	}
+	eng.SetOPReader(func(_ context.Context, _ string) (string, error) {
+		return "gh-rel-sec", nil
+	})
+
+	sendGH := func(id string, body string) {
+		sig := "sha256=" + hmacSHA256Hex("gh-rel-sec", []byte(body))
+		ok := eng.processInboxSQSMessage(t.Context(), cfg, sqsMessage{
+			MessageID: id,
+			Body:      body,
+			MessageAttributes: map[string]sqsMessageAttr{
+				"source":              {DataType: "String", StringValue: "github"},
+				"x-github-event":      {DataType: "String", StringValue: "v:release"},
+				"x-hub-signature-256": {DataType: "String", StringValue: "v:" + sig},
+			},
+		})
+		if !ok {
+			t.Fatalf("message %s failed to process", id)
+		}
+	}
+
+	// 1. GitHub release.published for github: plugin (with ForwardOnly=true and empty trustedRepo).
+	sendGH("p1", `{"action":"published","repository":{"full_name":"BDATDO0601/big-boi"},"release":{"tag_name":"v2.1.0"}}`)
+	// 2. GitHub release.published for builtin:pocket-id upstream repo.
+	sendGH("p2", `{"action":"published","repository":{"full_name":"pocket-id/pocket-id"},"release":{"tag_name":"v2.20.0"}}`)
+	// 3. Pinned tag and auto_update=false plugins are ignored.
+	sendGH("p3", `{"action":"published","repository":{"full_name":"acme/pinned"},"release":{"tag_name":"v1.1.0"}}`)
+	sendGH("p4", `{"action":"published","repository":{"full_name":"acme/disabled"},"release":{"tag_name":"v1.1.0"}}`)
+
+	// 4. x-fleet-event: release.published with repo or plugin.
+	_ = eng.processInboxSQSMessage(t.Context(), cfg, sqsMessage{
+		MessageID: "p5",
+		Body:      `{"repo":"bdatdo0601/big-boi","tag":"v2.1.1"}`,
+		MessageAttributes: map[string]sqsMessageAttr{
+			"source":        {DataType: "String", StringValue: "generic"},
+			"x-fleet-event": {DataType: "String", StringValue: "v:release.published"},
+		},
+	})
+	_ = eng.processInboxSQSMessage(t.Context(), cfg, sqsMessage{
+		MessageID: "p6",
+		Body:      `{"plugin":"pocket-id","tag":"v2.20.1"}`,
+		MessageAttributes: map[string]sqsMessageAttr{
+			"source":        {DataType: "String", StringValue: "generic"},
+			"x-fleet-event": {DataType: "String", StringValue: "v:release.published"},
+		},
+	})
+
+	deps.mu.Lock()
+	gotPlugins := slices.Clone(deps.pluginUpdateChecks)
+	gotRel := slices.Clone(deps.releaseChecks)
+	deps.mu.Unlock()
+	wantPlugins := []string{
+		"big-boi:sqs_release:v2.1.0",
+		"pocket-id:sqs_release:v2.20.0",
+		"big-boi:sqs_release:v2.1.1",
+		"pocket-id:sqs_release:v2.20.1",
+	}
+	if !slices.Equal(gotPlugins, wantPlugins) {
+		t.Fatalf("TriggerPluginUpdateCheck calls = %v, want %v", gotPlugins, wantPlugins)
+	}
+	if len(gotRel) != 0 {
+		t.Fatalf("expected 0 Fleet release checks when trustedRepo is empty, got %v", gotRel)
+	}
+}

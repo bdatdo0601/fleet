@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -60,15 +61,20 @@ type pluginManager struct {
 	fleet    *core.Fleet
 	storeMgr *pluginStoreManager
 	bridge   *AssistantBridge
+	logW     io.Writer
 	opsMu    sync.Mutex
+	sync     pluginSyncState
 }
 
 func (m *pluginManager) notifyAssistantPluginsChanged(ctx context.Context) {
 	if m == nil {
 		return
 	}
-	if m.fleet != nil && m.fleet.PluginStreams != nil {
-		m.fleet.PluginStreams.Reload()
+	if m.fleet != nil {
+		if m.fleet.PluginStreams != nil {
+			m.fleet.PluginStreams.Reload()
+		}
+		m.fleet.NotifyEdgeStateChanged()
 	}
 	if m.bridge == nil {
 		return
@@ -174,12 +180,17 @@ func registerPluginRoutes(
 	fleet *core.Fleet,
 	storeMgr *pluginStoreManager,
 	bridge *AssistantBridge,
+	logW io.Writer,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mgr := &pluginManager{
 		fleet:    fleet,
 		storeMgr: storeMgr,
 		bridge:   bridge,
+		logW:     logW,
+	}
+	if fleet != nil && fleet.OnPluginUpdateCheck == nil {
+		fleet.OnPluginUpdateCheck = mgr.triggerCheck
 	}
 	mux.HandleFunc("GET /v1/plugins", route(false, mgr.handleList))
 	mux.HandleFunc("GET /v1/plugins/doctor", route(false, mgr.handleDoctor))
@@ -189,6 +200,7 @@ func registerPluginRoutes(
 	mux.HandleFunc("POST /v1/plugins/install", route(true, mgr.handleInstall))
 	mux.HandleFunc("POST /v1/plugins/setup", route(true, mgr.handleSetup))
 	mux.HandleFunc("POST /v1/plugins/update", route(true, mgr.handleUpdate))
+	mux.HandleFunc("POST /v1/plugins/check", route(true, mgr.handleCheck))
 	mux.HandleFunc("POST /v1/plugins/{name}/restart", route(true, mgr.handleRestart))
 	mux.HandleFunc("DELETE /v1/plugins/{name}", route(true, mgr.handleRemove))
 }
@@ -516,6 +528,38 @@ func (m *pluginManager) resolveSetupPlugin(ctx context.Context, target string) (
 	return inst, nil
 }
 
+func (m *pluginManager) applyPluginUpdateResults(ctx context.Context, results []plugins.UpdateResult) []PluginUpdateEntry {
+	entries := make([]PluginUpdateEntry, 0, len(results))
+	anyUpdated := false
+	for _, res := range results {
+		entry := PluginUpdateEntry{
+			Name:          res.Name,
+			OldTag:        res.OldTag,
+			NewTag:        res.NewTag,
+			Updated:       res.Updated,
+			SkippedReason: res.SkippedReason,
+		}
+		if res.Err != nil {
+			entry.Error = res.Err.Error()
+		} else if res.Updated {
+			anyUpdated = true
+			p := res.Plugin
+			entry.Plugin = &p
+			if m.storeMgr != nil {
+				m.storeMgr.close(res.Name)
+			}
+			if sErr := pluginInstallAgentFn(m.fleet.Root, res.Plugin); sErr != nil {
+				entry.Error = fmt.Sprintf("restart plugin %s service: %v", res.Name, sErr)
+			}
+		}
+		entries = append(entries, entry)
+	}
+	if anyUpdated {
+		m.notifyAssistantPluginsChanged(ctx)
+	}
+	return entries
+}
+
 func (m *pluginManager) handleUpdate(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 	m.opsMu.Lock()
 	defer m.opsMu.Unlock()
@@ -545,34 +589,7 @@ func (m *pluginManager) handleUpdate(w http.ResponseWriter, r *http.Request, _ *
 		}
 	}
 
-	entries := make([]PluginUpdateEntry, 0, len(results))
-	anyUpdated := false
-	for _, res := range results {
-		entry := PluginUpdateEntry{
-			Name:          res.Name,
-			OldTag:        res.OldTag,
-			NewTag:        res.NewTag,
-			Updated:       res.Updated,
-			SkippedReason: res.SkippedReason,
-		}
-		if res.Err != nil {
-			entry.Error = res.Err.Error()
-		} else if res.Updated {
-			anyUpdated = true
-			p := res.Plugin
-			entry.Plugin = &p
-			if m.storeMgr != nil {
-				m.storeMgr.close(res.Name)
-			}
-			if sErr := pluginInstallAgentFn(m.fleet.Root, res.Plugin); sErr != nil {
-				entry.Error = fmt.Sprintf("restart plugin %s service: %v", res.Name, sErr)
-			}
-		}
-		entries = append(entries, entry)
-	}
-	if anyUpdated {
-		m.notifyAssistantPluginsChanged(r.Context())
-	}
+	entries := m.applyPluginUpdateResults(r.Context(), results)
 	writeJSON(w, http.StatusOK, map[string]any{"results": entries})
 	return nil
 }

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/release"
 )
 
@@ -401,6 +402,28 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 	return true
 }
 
+func (e *Engine) triggerMatchingPluginUpdateChecks(repo, pluginName, reason string) {
+	if e == nil || e.deps == nil {
+		return
+	}
+	cleanRepo := strings.TrimSpace(repo)
+	cleanPlugin := strings.TrimSpace(pluginName)
+	if cleanRepo == "" && cleanPlugin == "" {
+		return
+	}
+	snap := e.currentPluginSnapshot()
+	for _, mf := range snap.Plugins {
+		if !mf.AutoUpdateEnabled() {
+			continue
+		}
+		matched := (cleanRepo != "" && plugins.MatchesAutoUpdateRepo(mf, cleanRepo)) ||
+			(cleanPlugin != "" && strings.EqualFold(mf.Name, cleanPlugin))
+		if matched {
+			_ = e.deps.TriggerPluginUpdateCheck(mf.Name, reason)
+		}
+	}
+}
+
 func (e *Engine) maybeTriggerReleaseCheckFromWebhook(rawBody []byte, headers map[string]string) {
 	if e == nil || e.deps == nil {
 		return
@@ -413,10 +436,10 @@ func (e *Engine) maybeTriggerReleaseCheckFromWebhook(rawBody []byte, headers map
 		}
 	}
 	trustedRepo, ok := repoFn()
-	trustedRepo = strings.TrimSpace(trustedRepo)
-	if !ok || trustedRepo == "" {
-		return
+	if !ok {
+		trustedRepo = ""
 	}
+	trustedRepo = strings.TrimSpace(trustedRepo)
 
 	switch {
 	case strings.EqualFold(strings.TrimSpace(headers["x-github-event"]), "release"):
@@ -435,33 +458,36 @@ func (e *Engine) maybeTriggerReleaseCheckFromWebhook(rawBody []byte, headers map
 		if !strings.EqualFold(strings.TrimSpace(payload.Action), "published") {
 			return
 		}
-		if !strings.EqualFold(strings.TrimSpace(payload.Repository.FullName), trustedRepo) {
-			return
-		}
+		repo := strings.TrimSpace(payload.Repository.FullName)
 		tag := strings.TrimSpace(payload.Release.TagName)
 		reason := "sqs_release"
 		if tag != "" {
 			reason = "sqs_release:" + tag
 		}
-		_ = e.deps.TriggerReleaseCheck(reason)
+		if trustedRepo != "" && strings.EqualFold(repo, trustedRepo) {
+			_ = e.deps.TriggerReleaseCheck(reason)
+		}
+		e.triggerMatchingPluginUpdateChecks(repo, "", reason)
 	case strings.EqualFold(strings.TrimSpace(headers["x-fleet-event"]), "release.published"):
 		var payload struct {
-			Repo string `json:"repo"`
-			Tag  string `json:"tag"`
+			Repo   string `json:"repo"`
+			Tag    string `json:"tag"`
+			Plugin string `json:"plugin"`
 		}
 		if json.Unmarshal(rawBody, &payload) != nil {
 			return
 		}
 		repo := strings.TrimSpace(payload.Repo)
-		if repo != "" && !strings.EqualFold(repo, trustedRepo) {
-			return
-		}
+		pluginName := strings.TrimSpace(payload.Plugin)
 		tag := strings.TrimSpace(payload.Tag)
 		reason := "sqs_release"
 		if tag != "" {
 			reason = "sqs_release:" + tag
 		}
-		_ = e.deps.TriggerReleaseCheck(reason)
+		if trustedRepo != "" && ((repo == "" && pluginName == "") || (repo != "" && strings.EqualFold(repo, trustedRepo))) {
+			_ = e.deps.TriggerReleaseCheck(reason)
+		}
+		e.triggerMatchingPluginUpdateChecks(repo, pluginName, reason)
 	}
 }
 

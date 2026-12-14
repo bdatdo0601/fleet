@@ -377,6 +377,14 @@ func (d *AssistantDeps) TriggerReleaseCheck(reason string) error {
 	return err
 }
 
+func (d *AssistantDeps) TriggerPluginUpdateCheck(name, reason string) error {
+	if d == nil || d.fleet == nil {
+		return nil
+	}
+	_, _, err := d.fleet.TriggerPluginUpdateCheck(name, reason)
+	return err
+}
+
 func (d *AssistantDeps) SubscribeEvents() chan events.Event {
 	if d.fleet.Events == nil {
 		return make(chan events.Event)

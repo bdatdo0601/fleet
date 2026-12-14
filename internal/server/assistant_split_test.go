@@ -835,7 +835,7 @@ func TestSplitDaemonPluginDiscoveryAndLiveReload(t *testing.T) {
 			}
 		}
 	}
-	registerPluginRoutes(mux, f, nil, bridge, adminRoute)
+	registerPluginRoutes(mux, f, nil, bridge, nil, adminRoute)
 	registerAssistantProxyRoutes(mux, bridge, adminRoute)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()

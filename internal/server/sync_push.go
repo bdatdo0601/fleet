@@ -166,4 +166,12 @@ func (s *AssistantRPCServer) registerEventDepsRoutes(mux *http.ServeMux, auth fu
 		err := s.deps.TriggerReleaseCheck(req.Reason)
 		return map[string]any{"ok": err == nil}, err
 	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/TriggerPluginUpdateCheck", "", nil, func(_ context.Context, req struct {
+		Name   string `json:"name"`
+		Reason string `json:"reason"`
+	},
+	) (map[string]any, error) {
+		err := s.deps.TriggerPluginUpdateCheck(req.Name, req.Reason)
+		return map[string]any{"ok": err == nil}, err
+	})
 }
