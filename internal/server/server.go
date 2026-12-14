@@ -654,6 +654,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerPluginRoutes(mux, fleet, pluginStoreMgr, bridge, route)
 	registerWebRoutes(mux, fleet, route)
 	registerDeviceRoutes(mux, fleet, bundleFn, route)
+	registerMobileRoutes(mux, fleet, route)
 
 	mux.HandleFunc("/", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})

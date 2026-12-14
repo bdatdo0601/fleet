@@ -21,7 +21,7 @@ Commands:
   init            (lighthouse, once) create CA + registry, start services
   join            (new Mac) request to join, then paste the approval
   approve         (admin) approve a pasted join request
-  approve-mobile  (admin) sign a phone/tablet key from Mobile Nebula
+  approve-mobile  (admin) issue a Mobile Nebula config or QR/cert for a phone/tablet
   ls              (admin) list devices
   revoke          (admin) revoke a device
   recover         (remote recovery) request, approve, or apply a recovery cert block
