@@ -369,6 +369,14 @@ func (d *AssistantDeps) PublishEvent(ev events.Event) (events.Event, bool, error
 	return d.fleet.Events.Publish(ev)
 }
 
+func (d *AssistantDeps) TriggerReleaseCheck(reason string) error {
+	if d == nil || d.fleet == nil {
+		return nil
+	}
+	_, _, err := d.fleet.TriggerReleaseCheck(reason)
+	return err
+}
+
 func (d *AssistantDeps) SubscribeEvents() chan events.Event {
 	if d.fleet.Events == nil {
 		return make(chan events.Event)

@@ -388,22 +388,22 @@ func TestFetchLatestRejectsUnsignedAndNonHTTPS(t *testing.T) {
 	defer srv.Close()
 
 	f := &Fetcher{APIBase: srv.URL, Repo: "o/r", AllowHTTP: true, Anchor: anchor}
-	latest, err := f.FetchLatest(context.Background())
+	latest, err := f.FetchLatestIfChanged(context.Background(), "")
 	if err != nil || latest.Manifest.Seq != 7 {
-		t.Fatalf("FetchLatest = %+v, %v", latest, err)
+		t.Fatalf("FetchLatestIfChanged = %+v, %v", latest, err)
 	}
 	includeMLDSA = false
-	if _, err := f.FetchLatest(context.Background()); err == nil {
+	if _, err := f.FetchLatestIfChanged(context.Background(), ""); err == nil {
 		t.Fatal("expected release missing ML-DSA signature asset to fail")
 	}
 	includeMLDSA = true
 	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	f.Anchor = &TrustAnchor{Ed25519: []ed25519.PublicKey{otherPub}, MLDSA: anchor.MLDSA}
-	if _, err := f.FetchLatest(context.Background()); err == nil {
+	if _, err := f.FetchLatestIfChanged(context.Background(), ""); err == nil {
 		t.Fatal("expected untrusted release to fail")
 	}
 	strict := &Fetcher{APIBase: srv.URL, Repo: "o/r", Anchor: anchor}
-	if _, err := strict.FetchLatest(context.Background()); err == nil || !strings.Contains(err.Error(), "https") {
+	if _, err := strict.FetchLatestIfChanged(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "https") {
 		t.Fatalf("expected http URL refusal, got %v", err)
 	}
 }
@@ -515,14 +515,14 @@ func TestFetchLatestPrivateRepoUsesAPIURLAndStripsAuthOnRedirect(t *testing.T) {
 	defer apiSrv.Close()
 
 	unauth := &Fetcher{APIBase: apiSrv.URL, Repo: "o/priv", AllowHTTP: true, Anchor: anchor}
-	if _, err := unauth.FetchLatest(context.Background()); err == nil {
+	if _, err := unauth.FetchLatestIfChanged(context.Background(), ""); err == nil {
 		t.Fatal("expected unauthenticated private repo fetch to fail")
 	}
 
 	authed := &Fetcher{APIBase: apiSrv.URL, Repo: "o/priv", AllowHTTP: true, Anchor: anchor, Token: "secret-tok"}
-	latest, err := authed.FetchLatest(context.Background())
+	latest, err := authed.FetchLatestIfChanged(context.Background(), "")
 	if err != nil || latest.Manifest.Seq != 99 {
-		t.Fatalf("FetchLatest with token = %+v, %v", latest, err)
+		t.Fatalf("FetchLatestIfChanged with token = %+v, %v", latest, err)
 	}
 	artURL, ok := latest.AssetURL("fleet-darwin-arm64")
 	if !ok {
@@ -534,5 +534,83 @@ func TestFetchLatestPrivateRepoUsesAPIURLAndStripsAuthOnRedirect(t *testing.T) {
 	}
 	if !FileMatches(dst, m.Artifacts[artKey]) {
 		t.Fatal("downloaded artifact mismatch")
+	}
+}
+
+func TestFetchLatestIfChangedReturnsNotModifiedAndETag(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	mlPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	anchor := &TrustAnchor{Ed25519: []ed25519.PublicKey{pub}, MLDSA: []*mldsa.PublicKey{mlPriv.PublicKey()}}
+
+	binBytes := []byte("etag-fleet-binary")
+	binSum := sha256.Sum256(binBytes)
+	artKey := FleetArtifactKey("darwin", "arm64")
+	m := Manifest{
+		Schema:  SchemaVersion,
+		Version: "0.1.0",
+		Commit:  "0123456789abcdef0123456789abcdef01234567",
+		Seq:     101,
+		BuiltAt: "2026-12-13T00:00:00Z",
+		Artifacts: map[string]Artifact{
+			artKey: {File: "fleet-darwin-arm64", SHA256: hex.EncodeToString(binSum[:]), Size: int64(len(binBytes))},
+		},
+	}
+	mBytes, _ := json.Marshal(m)
+	sig := Sign(mBytes, priv)
+	mlSig, _ := SignMLDSA(mBytes, mlPriv)
+
+	const wantETag = `"rel-101"`
+	var sawINM string
+	var sawAuth string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/priv/releases/latest":
+			sawAuth = r.Header.Get("Authorization")
+			sawINM = r.Header.Get("If-None-Match")
+			if sawAuth != "Bearer tok-etag" {
+				http.Error(w, "unauthorized", http.StatusNotFound)
+				return
+			}
+			if sawINM == wantETag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", wantETag)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "main-101",
+				"assets": []map[string]string{
+					{"name": ManifestFile, "url": srv.URL + "/dl/m"},
+					{"name": SignatureFile, "url": srv.URL + "/dl/s"},
+					{"name": MLDSASignatureFile, "url": srv.URL + "/dl/ms"},
+				},
+			})
+		case "/dl/m":
+			_, _ = w.Write(mBytes)
+		case "/dl/s":
+			_, _ = w.Write([]byte(sig))
+		case "/dl/ms":
+			_, _ = w.Write([]byte(mlSig))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	f := &Fetcher{APIBase: srv.URL, Repo: "o/priv", AllowHTTP: true, Anchor: anchor, Token: "tok-etag"}
+	latest, err := f.FetchLatestIfChanged(context.Background(), "")
+	if err != nil {
+		t.Fatalf("FetchLatestIfChanged(empty): %v", err)
+	}
+	if latest.ETag != wantETag || latest.Manifest.Seq != 101 {
+		t.Fatalf("unexpected latest: etag=%q seq=%d", latest.ETag, latest.Manifest.Seq)
+	}
+
+	got, err := f.FetchLatestIfChanged(context.Background(), wantETag)
+	if !errors.Is(err, ErrNotModified) || got != nil {
+		t.Fatalf("expected ErrNotModified, got latest=%v err=%v", got, err)
+	}
+	if sawINM != wantETag || sawAuth != "Bearer tok-etag" {
+		t.Fatalf("expected If-None-Match=%q and auth token, got inm=%q auth=%q", wantETag, sawINM, sawAuth)
 	}
 }

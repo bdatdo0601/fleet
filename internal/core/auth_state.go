@@ -9,7 +9,10 @@ import (
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
 
-const settingRevocationEpoch = "revocation_epoch"
+const (
+	settingRevocationEpoch = "revocation_epoch"
+	settingSyncEpoch       = "sync_epoch"
+)
 
 type edgeStateHub struct {
 	mu   sync.Mutex
@@ -88,10 +91,29 @@ func (f *Fleet) NotifyEdgeStateChanged() {
 
 // CurrentRevocationEpoch returns the monotonic revocation epoch persisted in SQLite settings.
 func (f *Fleet) CurrentRevocationEpoch() uint64 {
+	return f.currentUint64Setting(settingRevocationEpoch)
+}
+
+// BumpRevocationEpoch atomically increments and persists the fleet revocation epoch.
+func (f *Fleet) BumpRevocationEpoch() uint64 {
+	return f.bumpUint64Setting(settingRevocationEpoch)
+}
+
+// CurrentSyncEpoch returns the monotonic sync epoch persisted in SQLite settings.
+func (f *Fleet) CurrentSyncEpoch() uint64 {
+	return f.currentUint64Setting(settingSyncEpoch)
+}
+
+// BumpSyncEpoch atomically increments and persists the fleet sync epoch.
+func (f *Fleet) BumpSyncEpoch() uint64 {
+	return f.bumpUint64Setting(settingSyncEpoch)
+}
+
+func (f *Fleet) currentUint64Setting(key string) uint64 {
 	if f == nil || f.Registry == nil {
 		return 0
 	}
-	raw, ok, err := f.Registry.Setting(settingRevocationEpoch)
+	raw, ok, err := f.Registry.Setting(key)
 	if err != nil || !ok {
 		return 0
 	}
@@ -102,15 +124,14 @@ func (f *Fleet) CurrentRevocationEpoch() uint64 {
 	return n
 }
 
-// BumpRevocationEpoch atomically increments and persists the fleet revocation epoch.
-func (f *Fleet) BumpRevocationEpoch() uint64 {
+func (f *Fleet) bumpUint64Setting(key string) uint64 {
 	if f == nil || f.Registry == nil {
 		return 0
 	}
 	f.revEpochMu.Lock()
 	defer f.revEpochMu.Unlock()
-	next := f.CurrentRevocationEpoch() + 1
-	_ = f.Registry.SetSetting(settingRevocationEpoch, strconv.FormatUint(next, 10))
+	next := f.currentUint64Setting(key) + 1
+	_ = f.Registry.SetSetting(key, strconv.FormatUint(next, 10))
 	return next
 }
 

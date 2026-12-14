@@ -169,18 +169,22 @@ type Fleet struct {
 	OnAgentProgress  func(agents.Session)
 	OnAgentAttention func(source, id, state string)
 	OnDeviceRevoked  func(name string, epoch uint64)
+	OnSyncNeeded     func(SyncPushEvent)
 	// ReleaseAnchor overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedAnchor().
 	ReleaseAnchor *release.TrustAnchor
 	// ReleaseDir overrides paths.ReleaseDir() (tests only); empty uses paths.ReleaseDir().
-	ReleaseDir       string
-	approveMu        sync.Mutex
-	revEpochMu       sync.Mutex
-	spawnLocksMu     sync.Mutex
-	spawnLocks       map[string]*spawnKeyLock
-	dupKillMu        sync.Mutex
-	dupKilling       map[string]bool
-	spawnRPCTimeout  time.Duration
-	IdentifyOverride func(peerIP string) *registry.Device // optional hook for tests
+	ReleaseDir         string
+	approveMu          sync.Mutex
+	revEpochMu         sync.Mutex
+	releaseCheckMu     sync.Mutex
+	lastReleaseCheckAt time.Time
+	nowFn              func() time.Time
+	spawnLocksMu       sync.Mutex
+	spawnLocks         map[string]*spawnKeyLock
+	dupKillMu          sync.Mutex
+	dupKilling         map[string]bool
+	spawnRPCTimeout    time.Duration
+	IdentifyOverride   func(peerIP string) *registry.Device // optional hook for tests
 }
 
 // OpenRegistryOnly opens only fleet.db (without agents, memory, events, or assistant DBs).
@@ -471,7 +475,7 @@ func (f *Fleet) TLSConfig() (*tlsdns.Config, error) {
 
 // SetTLS persists TLS + private mesh DNS settings in fleet.db.
 func (f *Fleet) SetTLS(cfg tlsdns.Config) error {
-	return f.Registry.SetSettings(map[string]string{
+	return f.finishTLSChange(f.Registry.SetSettings(map[string]string{
 		"tls_domain":      cfg.Domain,
 		"tls_zone_id":     cfg.ZoneID,
 		"tls_profile":     cfg.Profile,
@@ -480,12 +484,12 @@ func (f *Fleet) SetTLS(cfg tlsdns.Config) error {
 		"tls_public_a":    strconv.FormatBool(cfg.PublicA),
 		"tls_private_dns": strconv.FormatBool(cfg.PrivateDNS),
 		"tls_staging":     strconv.FormatBool(cfg.Staging),
-	})
+	}))
 }
 
 // ClearTLS disables TLS + private mesh DNS configuration in fleet.db.
 func (f *Fleet) ClearTLS() error {
-	return f.Registry.SetSettings(map[string]string{
+	return f.finishTLSChange(f.Registry.SetSettings(map[string]string{
 		"tls_domain":      "",
 		"tls_zone_id":     "",
 		"tls_profile":     "",
@@ -494,7 +498,7 @@ func (f *Fleet) ClearTLS() error {
 		"tls_public_a":    "",
 		"tls_private_dns": "",
 		"tls_staging":     "",
-	})
+	}))
 }
 
 // DNSRecords builds the authoritative private mesh DNS snapshot from active devices in fleet.db.
@@ -953,7 +957,7 @@ func (f *Fleet) SetGroup(name, group, passphrase string) (ApproveResult, error) 
 	if err != nil {
 		return ApproveResult{}, err
 	}
-	return f.Approve(ApproveOpts{
+	res, err := f.Approve(ApproveOpts{
 		Name:       name,
 		Pubkey:     dev.Pubkey,
 		Kind:       dev.Kind,
@@ -962,6 +966,7 @@ func (f *Fleet) SetGroup(name, group, passphrase string) (ApproveResult, error) 
 		Passphrase: passphrase,
 		Replace:    true,
 	})
+	return f.finishSetGroup(name, res, err)
 }
 
 // SetProfile updates a device's trust profile ("personal" or "work") without re-signing its Nebula cert.

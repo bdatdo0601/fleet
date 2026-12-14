@@ -5,10 +5,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/system"
@@ -21,7 +24,7 @@ const (
 
 func cmdRelease(args []string, cio *IO) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: fleet release <init-trust|keygen|set-token|sign>")
+		return fmt.Errorf("usage: fleet release <init-trust|keygen|set-token|sign|check>")
 	}
 	switch args[0] {
 	case "init-trust":
@@ -32,8 +35,10 @@ func cmdRelease(args []string, cio *IO) error {
 		return cmdReleaseSetToken(args[1:], cio)
 	case "sign":
 		return cmdReleaseSign(args[1:], cio)
+	case "check":
+		return cmdReleaseCheck(args[1:], cio)
 	default:
-		return fmt.Errorf("unknown release command %q (expected init-trust, keygen, set-token, or sign)", args[0])
+		return fmt.Errorf("unknown release command %q (expected init-trust, keygen, set-token, sign, or check)", args[0])
 	}
 }
 
@@ -220,5 +225,29 @@ func cmdReleaseSign(args []string, cio *IO) error {
 		return err
 	}
 	cio.printf("signed release %s (seq %d) in %s\n", m.ShortCommit(), m.Seq, *dir)
+	return nil
+}
+
+func cmdReleaseCheck(args []string, cio *IO) error {
+	if err := parseFlagsNoPositional("release check", args); err != nil {
+		return err
+	}
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	var res struct {
+		OK              bool `json:"ok"`
+		Triggered       bool `json:"triggered"`
+		CooldownSeconds int  `json:"cooldown_seconds"`
+	}
+	if err := client.Call(api, http.MethodPost, "/v1/release/check", map[string]string{"reason": "cli_release_check"}, 10*time.Second, nil, &res); err != nil {
+		return err
+	}
+	if res.Triggered {
+		cio.printf("release check triggered on lighthouse\n")
+	} else {
+		cio.printf("release check already queued (cooldown %ds remaining)\n", res.CooldownSeconds)
+	}
 	return nil
 }

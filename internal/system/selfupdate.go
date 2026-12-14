@@ -31,6 +31,8 @@ type LighthouseUpdateOpts struct {
 	HealthcheckTimeout time.Duration
 	SkipDaemonControl  bool // for unit tests without launchd
 	HealthcheckFn      func(apiURL string) bool
+	IfNoneMatch        string
+	OnETag             func(etag string)
 }
 
 func waitHealthy(apiURL string, timeout time.Duration, checkFn func(string) bool) bool {
@@ -140,19 +142,25 @@ func publishedArtifactsMatch(dir string, m *release.Manifest) bool {
 
 // fetchNewerRelease fetches and verifies the latest GitHub release and refuses it when it is older than the
 // running binary or the release already published locally. It also returns the published manifest (or nil).
-func fetchNewerRelease(ctx context.Context, fetcher *release.Fetcher, releaseDir string) (*release.Latest, *release.Manifest, error) {
-	latest, err := fetcher.FetchLatest(ctx)
+func fetchNewerRelease(ctx context.Context, fetcher *release.Fetcher, releaseDir, ifNoneMatch string, force bool) (*release.Latest, *release.Manifest, error) {
+	// A local copy that is absent or no longer verifies (e.g. after a key rotation) bypasses If-None-Match so it is replaced.
+	pub, _ := release.ReadPublished(releaseDir, fetcher.Anchor)
+	var published *release.Manifest
+	effectiveINM := ""
+	if pub != nil && pub.Manifest != nil {
+		published = pub.Manifest
+		if !force {
+			effectiveINM = strings.TrimSpace(ifNoneMatch)
+		}
+	}
+	latest, err := fetcher.FetchLatestIfChanged(ctx, effectiveINM)
 	if err != nil {
 		return nil, nil, err
 	}
 	if err := latest.Manifest.CheckNotOlder(release.CurrentSeq()); err != nil {
 		return nil, nil, err
 	}
-	// A local copy that no longer verifies (e.g. after a key rotation) is treated as absent and replaced.
-	pub, _ := release.ReadPublished(releaseDir, fetcher.Anchor)
-	var published *release.Manifest
-	if pub != nil && pub.Manifest != nil {
-		published = pub.Manifest
+	if published != nil {
 		if err := latest.Manifest.CheckNotOlder(published.Seq); err != nil {
 			return nil, nil, err
 		}
@@ -232,8 +240,11 @@ func UpdateLighthouseFromRelease(opts LighthouseUpdateOpts) (bool, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	latest, published, err := fetchNewerRelease(ctx, fetcher, releaseDir)
+	latest, published, err := fetchNewerRelease(ctx, fetcher, releaseDir, opts.IfNoneMatch, opts.Force)
 	if err != nil {
+		if errors.Is(err, release.ErrNotModified) {
+			return false, nil
+		}
 		return false, err
 	}
 	m := latest.Manifest
@@ -245,6 +256,9 @@ func UpdateLighthouseFromRelease(opts LighthouseUpdateOpts) (bool, error) {
 	upToDate := published != nil && published.Commit == m.Commit &&
 		publishedArtifactsMatch(releaseDir, m) && release.FileMatches(targetBin, hostArt)
 	if upToDate && !opts.Force {
+		if opts.OnETag != nil && latest.ETag != "" {
+			opts.OnETag(latest.ETag)
+		}
 		return false, nil
 	}
 
@@ -265,6 +279,9 @@ func UpdateLighthouseFromRelease(opts LighthouseUpdateOpts) (bool, error) {
 	}
 	if err := publishRelease(releaseDir, stage, m, latest.ManifestBytes, latest.Signature, latest.MLDSASignature); err != nil {
 		return false, err
+	}
+	if opts.OnETag != nil && latest.ETag != "" {
+		opts.OnETag(latest.ETag)
 	}
 	return true, nil
 }

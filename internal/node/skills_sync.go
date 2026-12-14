@@ -34,6 +34,7 @@ type persistedGatewayCache struct {
 	Skills            []agents.SkillBundle      `json:"skills,omitempty"`
 	CatalogHash       string                    `json:"catalog_hash,omitempty"`
 	Tools             []agents.ToolCatalogEntry `json:"tools,omitempty"`
+	LastSyncEpoch     uint64                    `json:"last_sync_epoch,omitempty"`
 }
 
 func (d *Daemon) effectiveHomeDir() string {
@@ -385,6 +386,7 @@ func (d *Daemon) loadGatewayCache() {
 	d.remoteSkills = slices.Clone(cached.Skills)
 	d.skills = mergeNodeSkills(cached.Skills)
 	d.tools = slices.Clone(cached.Tools)
+	d.lastSyncEpoch = cached.LastSyncEpoch
 }
 
 func (d *Daemon) saveGatewayCacheLocked() {
@@ -400,6 +402,7 @@ func (d *Daemon) saveGatewayCacheLocked() {
 		Skills:            slices.Clone(d.remoteSkills),
 		CatalogHash:       d.catalogHash,
 		Tools:             slices.Clone(d.tools),
+		LastSyncEpoch:     d.lastSyncEpoch,
 	}
 	b, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -434,12 +437,17 @@ func (d *Daemon) applyWelcome(w *agents.NodeWelcome) {
 		d.tools = slices.Clone(w.Tools)
 	}
 	d.peers = slices.Clone(w.Peers)
+	prevSyncEpoch := d.lastSyncEpoch
+	if w.SyncEpoch > d.lastSyncEpoch {
+		d.lastSyncEpoch = w.SyncEpoch
+	}
 	d.saveGatewayCacheLocked()
 	d.gatewayMu.Unlock()
 
 	if toMaterialize != nil {
 		d.materializeSkills(toMaterialize)
 	}
+	d.maybeTriggerWelcomeSync(prevSyncEpoch, w)
 }
 
 func (d *Daemon) applySkillsDelta(delta *agents.NodeSkillsDelta) {

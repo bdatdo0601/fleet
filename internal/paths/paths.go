@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -47,7 +48,10 @@ const (
 	DefaultAssistantGroup  = "fleet-assistant"
 	DefaultAssistantRunDir = "/var/run/fleet-assistant"
 
-	SyncIntervalSeconds = 300
+	SyncIntervalSeconds           = 300
+	LighthouseSyncIntervalSeconds = 60
+	PeerSyncIntervalSeconds       = 900
+	FullHousekeepingInterval      = 15 * time.Minute
 
 	DefaultBrowserPort       = 9222
 	DefaultPlaywrightMCPPort = 8931
@@ -60,6 +64,8 @@ const (
 	// DefaultReleaseTokenPath is the root-owned 0600 file holding an optional read-only GitHub token
 	// used by the lighthouse to fetch signed releases from a private repository.
 	DefaultReleaseTokenPath = "/etc/fleet/release.token"
+	// DefaultSyncStatePath is the root-owned file tracking sync housekeeping timestamps, release ETag, and handled request IDs.
+	DefaultSyncStatePath = "/etc/fleet/sync-state.json"
 	// DefaultNebulaEtc is the root-owned directory holding Nebula config, PKI, and fleet.json.
 	DefaultNebulaEtc = "/etc/fleet/nebula"
 	// NebulaLogPath is where the fleet-managed Nebula LaunchDaemon writes its log.
@@ -270,6 +276,14 @@ func ReleaseTokenPath() string {
 		return v
 	}
 	return DefaultReleaseTokenPath
+}
+
+// SyncStatePath returns the root-owned path for persisted sync state (housekeeping, ETag, handled IDs).
+func SyncStatePath() string {
+	if v := strings.TrimSpace(os.Getenv("FLEET_SYNC_STATE_PATH")); v != "" {
+		return v
+	}
+	return DefaultSyncStatePath
 }
 
 // InstalledNebulaPath returns the root-owned nebula binary run by the fleet nebula LaunchDaemon.

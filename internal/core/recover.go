@@ -92,6 +92,7 @@ func (f *Fleet) RecoverApprove(opts RecoverOpts) (ApproveResult, error) {
 		return ApproveResult{}, err
 	}
 	res.ResponseBlock = block
+	f.triggerConfigSync("recover:" + dev.Name)
 	if f.Events != nil {
 		_, _, _ = f.Events.Publish(events.Event{
 			Type:      "device.recovered",

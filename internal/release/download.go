@@ -22,6 +22,9 @@ const MaxArtifactBytes = 256 << 20
 
 const maxMetadataBytes = 1 << 20
 
+// ErrNotModified is returned by FetchLatestIfChanged when GitHub returns 304 Not Modified.
+var ErrNotModified = errors.New("release not modified")
+
 // Fetcher downloads signed releases from GitHub.
 type Fetcher struct {
 	// Client defaults to an http.Client with a 5 minute timeout.
@@ -42,6 +45,7 @@ type Fetcher struct {
 // Latest is the verified latest release.
 type Latest struct {
 	Tag            string
+	ETag           string
 	Manifest       *Manifest
 	ManifestBytes  []byte
 	Signature      string
@@ -131,6 +135,10 @@ func (f *Fetcher) checkURL(raw string) error {
 }
 
 func (f *Fetcher) get(ctx context.Context, rawURL, accept string) (*http.Response, error) {
+	return f.getConditional(ctx, rawURL, accept, "")
+}
+
+func (f *Fetcher) getConditional(ctx context.Context, rawURL, accept, ifNoneMatch string) (*http.Response, error) {
 	if err := f.checkURL(rawURL); err != nil {
 		return nil, err
 	}
@@ -141,6 +149,9 @@ func (f *Fetcher) get(ctx context.Context, rawURL, accept string) (*http.Respons
 	req.Header.Set("User-Agent", "fleet-sync")
 	if accept != "" {
 		req.Header.Set("Accept", accept)
+	}
+	if inm := strings.TrimSpace(ifNoneMatch); inm != "" {
+		req.Header.Set("If-None-Match", inm)
 	}
 	if tok := strings.TrimSpace(f.Token); tok != "" && strings.EqualFold(req.URL.Host, f.apiHost()) {
 		req.Header.Set("Authorization", "Bearer "+tok)
@@ -156,6 +167,11 @@ func (f *Fetcher) get(ctx context.Context, rawURL, accept string) (*http.Respons
 			return nil, err
 		}
 	}
+	if resp.StatusCode == http.StatusNotModified {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, ErrNotModified
+	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		_ = resp.Body.Close()
@@ -165,23 +181,29 @@ func (f *Fetcher) get(ctx context.Context, rawURL, accept string) (*http.Respons
 }
 
 func (f *Fetcher) getSmall(ctx context.Context, rawURL, accept string) ([]byte, error) {
-	resp, err := f.get(ctx, rawURL, accept)
+	b, _, err := f.getSmallConditional(ctx, rawURL, accept, "")
+	return b, err
+}
+
+func (f *Fetcher) getSmallConditional(ctx context.Context, rawURL, accept, ifNoneMatch string) ([]byte, string, error) {
+	resp, err := f.getConditional(ctx, rawURL, accept, ifNoneMatch)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(b) > maxMetadataBytes {
-		return nil, fmt.Errorf("GET %s: response too large", rawURL)
+		return nil, "", fmt.Errorf("GET %s: response too large", rawURL)
 	}
-	return b, nil
+	return b, strings.TrimSpace(resp.Header.Get("ETag")), nil
 }
 
-// FetchLatest downloads, verifies, and returns the latest published release manifest.
-func (f *Fetcher) FetchLatest(ctx context.Context) (*Latest, error) {
+// FetchLatestIfChanged downloads, verifies, and returns the latest published release manifest,
+// or returns ErrNotModified if ifNoneMatch matches the GitHub API ETag.
+func (f *Fetcher) FetchLatestIfChanged(ctx context.Context, ifNoneMatch string) (*Latest, error) {
 	repo := f.Repo
 	if repo == "" {
 		r, err := TrustedRepo()
@@ -194,7 +216,7 @@ func (f *Fetcher) FetchLatest(ctx context.Context) (*Latest, error) {
 	if base == "" {
 		base = "https://api.github.com"
 	}
-	raw, err := f.getSmall(ctx, base+"/repos/"+repo+"/releases/latest", "application/vnd.github+json")
+	raw, etag, err := f.getSmallConditional(ctx, base+"/repos/"+repo+"/releases/latest", "application/vnd.github+json", ifNoneMatch)
 	if err != nil {
 		return nil, err
 	}
@@ -242,6 +264,7 @@ func (f *Fetcher) FetchLatest(ctx context.Context) (*Latest, error) {
 	}
 	return &Latest{
 		Tag:            rel.TagName,
+		ETag:           etag,
 		Manifest:       m,
 		ManifestBytes:  mBytes,
 		Signature:      strings.TrimSpace(string(sig)),

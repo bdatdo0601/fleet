@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
@@ -16,11 +15,7 @@ func registerEdgeStateRoutes(
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	if fleet != nil && fleet.OnDeviceRevoked == nil {
-		fleet.OnDeviceRevoked = func(name string, epoch uint64) {
-			go pushAllOnlineNodesSyncNebula(fleet, "revoke:"+name, epoch)
-		}
-	}
+	registerSyncPushRoutes(mux, fleet, route)
 	mux.HandleFunc("GET /v1/edge/events", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
@@ -74,20 +69,4 @@ func registerEdgeStateRoutes(
 			}
 		}
 	}))
-}
-
-func pushAllOnlineNodesSyncNebula(fleet *core.Fleet, reason string, epoch uint64) {
-	if fleet == nil || fleet.Broker == nil {
-		return
-	}
-	frame := agents.NodeFrame{
-		Type: "sync_nebula",
-		SyncNebula: &agents.NodeSyncNebula{
-			Reason:          reason,
-			RevocationEpoch: epoch,
-		},
-	}
-	for dev := range fleet.Broker.OnlineDevices() {
-		_ = fleet.Broker.SendFrame(dev, frame)
-	}
 }

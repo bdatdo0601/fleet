@@ -295,6 +295,7 @@ type Engine struct {
 	opSecretCache map[string]opSecretCacheEntry
 	inboxReloadCh chan struct{}
 	inboxHTTP     *http.Client
+	trustedRepoFn func() (string, bool)
 	pullMu        sync.Mutex
 	pullLastRun   map[string]time.Time
 
