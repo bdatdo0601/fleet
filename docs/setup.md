@@ -31,8 +31,7 @@ See also: [Command Reference](commands.md) · [Security & FAQ](security-and-faq.
 
 ### 1. Prerequisites (lighthouse)
 
-- **An always-on Mac** with Homebrew and the GitHub CLI (`brew install gh`).
-  In Energy settings, turn on "Prevent automatic sleeping" and "Start up automatically after a power failure".
+- **An always-on Mac** (or Linux host). On macOS, turn on "Prevent automatic sleeping" and "Start up automatically after a power failure" in Energy settings. Homebrew and the GitHub CLI (`brew install gh`) are optional unless you use `awscli` or host a private OTA release repo.
 - **Ingress path (choose one):**
   - **Option A — Direct router port-forward (free):** Reserve the Mac's LAN IP and forward **UDP 443** to it. Check for CGNAT: the router's WAN IP must equal `curl ifconfig.me`. Your home IP appears in DNS and absorbs any direct traffic.
   - **Option B — AWS Lightsail UDP proxy (~$5/mo, zero router port-forwarding, DDoS-hardened):** An embedded CloudFormation stack (`infra/lightsail-proxy.yaml`) provisions a `nano_3_0` Lightsail instance with AWS Shield Standard + `nftables` per-IP/global rate limits, and your Mac connects outbound over WireGuard (`fleet proxy`). Requires an AWS account and `aws` CLI credentials during deploy/destroy ([step 3b](#3b-aws-credentials-for-lightsail-proxy-option-b)). Works behind CGNAT and keeps your home IP off public DNS.
@@ -40,17 +39,21 @@ See also: [Command Reference](commands.md) · [Security & FAQ](security-and-faq.
 
 ### 2. Install
 
-Source builds (`make build`) compile with an empty `internal/release/trust.json`, so OTA self-updates are **disabled** by default and a local build or unconfigured fork never pulls binaries from upstream. To enable signed OTA updates for your own fleet, configure [Release signing & OTA setup](#release-signing--ota-setup) first, then install your signed release binary on the lighthouse (and on any new Mac before `fleet join`):
+Install the SHA-256-verified prebuilt binary on the lighthouse and on any new Mac before `fleet join`:
 ```bash
-arch=$(uname -m | sed 's/x86_64/amd64/')
-# Use your own release repo (private or fork):
-gh release download --repo <owner>/fleet-releases --pattern "fleet-darwin-$arch" --dir /tmp
-sudo install -d -m 755 /usr/local/libexec/fleet
-sudo install -m 755 "/tmp/fleet-darwin-$arch" /usr/local/libexec/fleet/fleet
-rm "/tmp/fleet-darwin-$arch"
-ln -s /usr/local/libexec/fleet/fleet /opt/homebrew/bin/fleet
+curl -fsSL https://raw.githubusercontent.com/bdatdo0601/fleet/main/install.sh | sh
 ```
-(Or build directly from source with `make build` if you prefer manual updates without OTA.)
+Public GitHub Releases compile with an empty `internal/release/trust.json`, so OTA self-updates are **disabled** by default (`install.sh` verifies `SHA256SUMS` and installs into `/usr/local/libexec/fleet/fleet`, symlinked into `/opt/homebrew/bin/fleet` or `/usr/local/bin/fleet`).
+
+To enable signed OTA updates for your own fleet, configure [Release signing & OTA setup](#release-signing--ota-setup) first, then install from your private or forked release repository (verified against `manifest.json`):
+```bash
+curl -fsSL https://raw.githubusercontent.com/bdatdo0601/fleet/main/install.sh | sh -s -- --repo <owner>/fleet-releases
+```
+Or build directly from source if you prefer manual updates without OTA:
+```bash
+curl -fsSL https://raw.githubusercontent.com/bdatdo0601/fleet/main/install.sh | sh -s -- --from-source
+# or inside a clone: make build
+```
 
 `fleet init` / `fleet join` download the pinned Nebula release and install it root-owned. When OTA is enabled in `FLEET_RELEASE_TRUST_JSON`, `fleet sync` on the lighthouse fetches the latest GitHub release, verifies both `manifest.json.sig` (Ed25519) and `manifest.json.mldsa.sig` (ML-DSA-87) against the public keys compiled into the running binary, installs it, checks `fleet serve` health (rolling back on failure), and mirrors the release to the other Macs (`GET /v1/sync`, `GET /v1/binary`). Each Mac verifies both signatures again before it installs anything. `sudo fleet sync --force-update` re-downloads and republishes the latest release.
 
@@ -223,10 +226,28 @@ The approval travels through the mesh to the lighthouse, and the new Mac joins r
 
 ### Phones and tablets
 
-1. In **Mobile Nebula** (Defined Networking), add a site, have it generate a key, and copy the **public key**.
-2. On an admin Mac, run `fleet approve-mobile phone` and paste the key. It prints a certificate, the CA and the lighthouse address.
-3. Paste the certificate and CA into the app. Under **Hosts**, add `10.213.0.1`, marked as a **lighthouse**, with address `lighthouse.example.com:443`. Under **Relays**, also add `10.213.0.1` so Macs can initiate a fresh relay back if a mobile relay goes stale.
-4. In an SSH client (Blink, Termius), create a key and authorize it on the Macs you want to reach.
+**Option A — One-file import (fastest):**
+1. On an admin Mac, generate a single self-contained Mobile Nebula config (`0600` locally):
+   ```bash
+   fleet approve-mobile phone --generate-key
+   ```
+   This writes `phone.nebula.yml` with the signed certificate, CA, private key, lighthouse hosts (home LAN + public), relay, firewall, and mesh split-DNS (when `fleet tls` is enabled).
+2. AirDrop or send `phone.nebula.yml` to your phone, open **Mobile Nebula** → **Add a new site** → **From file**, select `phone.nebula.yml`, enter a site name, and tap **Save**.
+3. Delete `phone.nebula.yml` from both your Mac and phone once imported.
+
+**Option B — Keep the private key on your phone (template YAML + QR scan):**
+1. On an admin Mac, fetch a keyless template YAML (no CA passphrase needed):
+   ```bash
+   fleet approve-mobile --template
+   ```
+   AirDrop `fleet-mobile-template.yml` to your phone and import it via **Mobile Nebula** → **Add a new site** → **From file**. This pre-fills the CA, lighthouse hosts, relay, firewall, and mesh DNS.
+2. In the imported site, tap **Certificate**, copy/send the phone's public key to your admin Mac, and run:
+   ```bash
+   fleet approve-mobile phone --qr
+   ```
+3. Scan the printed **Certificate QR** in Mobile Nebula (**Certificate** → **QR Code**) and tap **Save**. (If you added the site from scratch instead of importing the template, scan the **CA QR** too and add `10.213.0.1` under **Hosts** as a lighthouse and under **Relays**.)
+
+Then, in an SSH client (Blink, Termius), create a key and authorize it on the Macs you want to reach.
 
 ### Making a Mac reachable
 

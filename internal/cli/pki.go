@@ -94,21 +94,6 @@ func withPassphrase(cio *IO, path string, payload map[string]any, out any) error
 	return fmt.Errorf("passphrase attempts exhausted")
 }
 
-func printMobile(cio *IO, resp core.ApproveResult) {
-	cio.printf("\n--- Certificate (paste into the app) ---\n%s\n", strings.TrimSpace(resp.Cert))
-	cio.printf("\n--- CA (paste into the app) ---\n%s\n", strings.TrimSpace(resp.CA))
-	if resp.Lighthouse != nil {
-		if resp.Lighthouse.LANAddress != "" {
-			cio.printf("\n--- Hosts ---\n  %s  lighthouse: yes  addresses: %s (home Wi-Fi), %s (public)\n",
-				resp.Lighthouse.IP, resp.Lighthouse.LANAddress, resp.Lighthouse.Address)
-		} else {
-			cio.printf("\n--- Hosts ---\n  %s  lighthouse: yes  address: %s\n", resp.Lighthouse.IP, resp.Lighthouse.Address)
-		}
-		cio.printf("\n--- Relays ---\n  %s  (add under Relays in Mobile Nebula for bidirectional relay)\n\n", resp.Lighthouse.IP)
-	}
-	cio.info(fmt.Sprintf("%s -> %s, cert expires %s", resp.Name, resp.IP, resp.NotAfter))
-}
-
 func generateTempHostKeypair() (string, string, error) {
 	tmp, err := os.MkdirTemp("", "fleet-init-*")
 	if err != nil {
@@ -612,52 +597,6 @@ func cmdApprove(args []string, cio *IO) error {
 	return nil
 }
 
-func cmdApproveMobile(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("approve-mobile", flag.ContinueOnError)
-	group := fs.String("group", "admin", "device group (admin|managed)")
-	profile := fs.String("profile", "personal", "device trust profile (personal|work)")
-	replace := fs.Bool("replace", false, "re-key existing mobile device")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet approve-mobile NAME [--group admin|managed] [--profile personal|work] [--replace]")
-	}
-	if !paths.ValidGroup(*group) {
-		return fmt.Errorf("--group must be admin or managed")
-	}
-	if !paths.ValidProfile(*profile) {
-		return fmt.Errorf("--profile must be personal or work")
-	}
-	name := pos[0]
-	pem, err := cio.paste("Paste the public key from the Mobile Nebula app:", "END NEBULA X25519 PUBLIC KEY")
-	if err != nil {
-		return err
-	}
-	pubkey, err := pki.NormalizePubkey(pem)
-	if err != nil {
-		return err
-	}
-	cio.printf("\n  device:  %s (mobile)\n  group:   %s\n  profile: %s\n  key id:  %s\n", name, *group, *profile, codes.ShortID(pubkey))
-	if err := cio.confirm("Approve?"); err != nil {
-		return err
-	}
-	var resp core.ApproveResult
-	if err := withPassphrase(cio, "/v1/approve", map[string]any{
-		"name":    name,
-		"pubkey":  pubkey,
-		"kind":    "mobile",
-		"group":   *group,
-		"profile": *profile,
-		"replace": *replace,
-	}, &resp); err != nil {
-		return err
-	}
-	printMobile(cio, resp)
-	return nil
-}
-
 func cmdLS(args []string, cio *IO) error {
 	if err := parseFlagsNoPositional("ls", args); err != nil {
 		return err
@@ -743,7 +682,7 @@ func cmdSet(args []string, cio *IO) error {
 		return err
 	}
 	if resp.Kind == "mobile" {
-		printMobile(cio, resp)
+		printMobile(cio, resp, false)
 		cio.info("replace the certificate in the app; the old one is now revoked")
 	} else {
 		cio.info(fmt.Sprintf("%s is now %s; it picks up its new certificate on its next sync (<= 5 min)", name, *group))

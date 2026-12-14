@@ -28,21 +28,26 @@ A self-hosted personal control plane and [Nebula](https://github.com/slackhq/neb
 
 ## Quick Start
 
-**Requirements:** An always-on macOS lighthouse with Homebrew and `gh`, plus either direct UDP 443 port-forwarding (with optional Route 53 DDNS) or an AWS Lightsail UDP proxy (`--ingress lightsail`).
+**Requirements:** An always-on macOS or Linux lighthouse, plus either direct UDP 443 port-forwarding (with optional Route 53 DDNS) or an AWS Lightsail UDP proxy (`--ingress lightsail`). Homebrew and `gh` are only needed on macOS if you use `awscli` or host a private OTA release repo.
 
-1. **Build or install a signed release** on the lighthouse and target Macs (see [Setup & Operations](docs/setup.md#2-install) for signed OTA setup):
+1. **Install `fleet`** on the lighthouse and target Macs (downloads the SHA-256-verified binary from public GitHub Releases with OTA disabled by default; see [Setup & Operations](docs/setup.md#2-install) for private signed OTA repos or building from source):
    ```bash
-   make build
+   curl -fsSL https://raw.githubusercontent.com/bdatdo0601/fleet/main/install.sh | sh
    ```
 2. **Initialize the lighthouse** (creates the CA, registry, and services):
    ```bash
    fleet init --host lighthouse.example.com --ingress lightsail --aws-region us-east-1
    ```
-3. **Join your devices** from another Mac (or Mobile Nebula on your phone) and approve from an admin device:
+3. **Join your devices:**
    ```bash
-   fleet join laptop          # on new Mac -> copy join request
-   fleet approve --group admin # on lighthouse/admin -> paste request, copy response back
+   # Mac
+   fleet join laptop                       # on new Mac -> copy join request
+   fleet approve --group admin             # on lighthouse/admin -> paste request, copy response back
+
+   # Phone (Mobile Nebula)
+   fleet approve-mobile phone --generate-key # creates phone.nebula.yml -> AirDrop -> Add Site -> From file
    ```
+   *(Prefer keeping the private key on your phone? Use `--template` and `--qr`; see [Phones and tablets](docs/setup.md#phones-and-tablets).)*
 4. **Open the control plane** at `http://10.213.0.1:7443/`, or run `fleet tls setup --domain fleet.example.com` for mesh HTTPS and PWA install on macOS and iOS.
 
 See [Setup & Operations](docs/setup.md) for full prerequisites, OTA release signing, Lightsail proxy, Route 53 DDNS, and phone setup.
@@ -72,5 +77,5 @@ make tla                                                # run all *_current*.cfg
 go vet ./...
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./cmd/fleet
 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build ./cmd/fleet
-shellcheck bin/ssh-harden specs/tla/run.sh specs/tla/run-per-property.sh
+shellcheck install.sh bin/ssh-harden specs/tla/run.sh specs/tla/run-per-property.sh
 ```
