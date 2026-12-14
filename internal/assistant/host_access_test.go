@@ -924,7 +924,7 @@ func TestBackgroundTurnsExcludeAndRejectHostTools(t *testing.T) {
 		}
 	}
 
-	for _, bgSrc := range []string{"heartbeat", "event_digest", "event", "event_batch", "timer"} {
+	for _, bgSrc := range []string{"event_digest", "event", "event_batch", "timer"} {
 		tctxBG := &toolExecContext{ChannelID: "briefing", Source: bgSrc, Config: eng.Config(), BypassHITL: false}
 		searchRes, sErr := eng.execToolsSearch(t.Context(), map[string]any{"query": "host"}, tctxBG)
 		if sErr != nil {

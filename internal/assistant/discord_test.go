@@ -1833,12 +1833,12 @@ func TestDiscordModelSlashCommand(t *testing.T) {
 		t.Fatalf("expected default_chat switched to sonnet, got %q", eng.Config().Models.DefaultChat)
 	}
 
-	// 3. `/model heartbeat inkling` updates heartbeat slot.
+	// 3. `/model fast inkling` updates fast slot.
 	_ = disc.SendGatewayJSON(map[string]any{
 		"op": 0, "t": "MESSAGE_CREATE", "s": 4,
 		"d": map[string]any{
 			"id": "100000000000000803", "channel_id": "555555555555555555",
-			"content": "/model heartbeat inkling", "author": map[string]any{"id": "222222222222222222", "bot": false},
+			"content": "/model fast inkling", "author": map[string]any{"id": "222222222222222222", "bot": false},
 		},
 	})
 	_ = waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
@@ -1847,10 +1847,10 @@ func TestDiscordModelSlashCommand(t *testing.T) {
 			return false
 		}
 		desc, _ := embeds[0].(map[string]any)["description"].(string)
-		return strings.Contains(desc, "`heartbeat`")
+		return strings.Contains(desc, "`fast`")
 	})
-	if eng.Config().Models.Heartbeat != "thinkingmachines/inkling-2-small" {
-		t.Fatalf("expected heartbeat switched to inkling-2-small, got %q", eng.Config().Models.Heartbeat)
+	if eng.Config().Models.Fast != "thinkingmachines/inkling-2-small" {
+		t.Fatalf("expected fast switched to inkling-2-small, got %q", eng.Config().Models.Fast)
 	}
 
 	// 4. Failed probe reports error without overwriting default_chat.
@@ -2219,17 +2219,17 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 	if shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "quiet_prep"}, "Checked logs", nil, false, daytime, false) {
 		t.Fatal("expected quiet_prep never to ping #pings")
 	}
-	if shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "heartbeat"}, "Digest: main CI passed, no action needed.", nil, false, daytime, false) {
-		t.Fatal("expected FYI-only heartbeat digest not to ping #pings")
+	if shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Digest: main CI passed, no action needed.", nil, false, daytime, false) {
+		t.Fatal("expected FYI-only event_digest not to ping #pings")
 	}
-	if !shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "heartbeat"}, "Action needed: review PR #42", nil, false, daytime, false) {
-		t.Fatal("expected affirmative 'Action needed' heartbeat digest to ping #pings")
+	if !shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Action needed: review PR #42", nil, false, daytime, false) {
+		t.Fatal("expected affirmative 'Action needed' event_digest to ping #pings")
 	}
-	if !shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "heartbeat"}, "Morning briefing\n\nNeeds your attention\n- Reply to Martin", nil, false, daytime, false) {
-		t.Fatal("expected actionable heartbeat digest to ping #pings")
+	if !shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Morning briefing\n\nNeeds your attention\n- Reply to Martin", nil, false, daytime, false) {
+		t.Fatal("expected actionable event_digest to ping #pings")
 	}
-	if shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "heartbeat"}, "Morning briefing\n\nNeeds your attention", nil, false, nighttime, false) {
-		t.Fatal("expected actionable heartbeat digest suppressed during quiet hours")
+	if shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Morning briefing\n\nNeeds your attention", nil, false, nighttime, false) {
+		t.Fatal("expected actionable event_digest suppressed during quiet hours")
 	}
 
 	disc := newMockDiscordServer(t)

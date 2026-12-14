@@ -24,7 +24,7 @@
           <input {id} type="text" bind:value={form.defaultChatModel} />
         {/snippet}
       </Field>
-      <Field label="Fast / Heartbeat Model">
+      <Field label="Fast Model">
         {#snippet children(id)}
           <input {id} type="text" bind:value={form.fastModel} />
         {/snippet}

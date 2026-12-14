@@ -192,15 +192,12 @@ func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
 	}
 }
 
-func TestEventAwareHeartbeatDigestAndActionPrompt(t *testing.T) {
+func TestEventAwareDigestAndActionPrompt(t *testing.T) {
 	t.Parallel()
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
 
-	// Default scaffold has only comments in HEARTBEAT.md and 0 events -> skips heartbeat and digest (0 tokens).
-	if _, ok := eng.buildHeartbeatChecklistPrompt(); ok {
-		t.Fatal("expected heartbeat checklist skipped when HEARTBEAT.md is comments-only")
-	}
+	// 0 unread events -> skips digest (0 tokens).
 	if _, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok {
 		t.Fatal("expected digest skipped when 0 unread events exist")
 	}
@@ -424,8 +421,8 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 		t.Fatalf("expected 17:30 slot due, got ok=%v slot=%q", ok2, slot2)
 	}
 
-	// 6. NO_REPLY is suppressed for heartbeat, event_batch, and handoff turns.
-	for _, src := range []string{"agent_watch", "agent_handoff", "event", "event_batch", "heartbeat"} {
+	// 6. NO_REPLY is suppressed for timer, event_batch, and handoff turns.
+	for _, src := range []string{"agent_watch", "agent_handoff", "event", "event_batch", "timer"} {
 		if !isSilentTurnContent(src, "NO_REPLY") {
 			t.Fatalf("expected NO_REPLY recognized for source %q", src)
 		}

@@ -500,7 +500,7 @@ func turnInferenceMeta(turnSource, triggerSource, channelID, topicID string, rou
 		module, stream = "events", "events.digest"
 	case "conversation_delegation":
 		module, stream = "events", "events.conversation_delegation"
-	case "timer", "schedule", "heartbeat":
+	case "timer", "schedule":
 		module, stream = "schedules", "schedules."+cleanTurn
 	case "inbox", "sqs":
 		module, stream = "inbox", "inbox.turn"
@@ -549,6 +549,7 @@ func (e *Engine) Start(parent context.Context) {
 	if _, err := e.store.RecoverRunningInbox(); err != nil {
 		e.log().Warn("recover running inbox failed", "err", err)
 	}
+	e.migrateLegacyHeartbeatChecklist()
 	if e.sandbox != nil {
 		e.sandbox.CleanupStaleEphemeralWorkDirs()
 	}
@@ -2152,7 +2153,6 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 
 func (e *Engine) runScheduler(ctx context.Context) {
 	defer e.wg.Done()
-	lastHeartbeat := time.Now().Add(-time.Hour)
 	lastObserverCheck := time.Now().Add(-observerCheckInterval)
 	var tickCount int
 	ticker := time.NewTicker(30 * time.Second)
@@ -2164,7 +2164,7 @@ func (e *Engine) runScheduler(ctx context.Context) {
 			return
 		case now := <-ticker.C:
 			tickCount++
-			e.runSchedulerTick(ctx, now, tickCount, &lastHeartbeat, &lastObserverCheck)
+			e.runSchedulerTick(ctx, now, tickCount, &lastObserverCheck)
 		}
 	}
 }
@@ -2185,7 +2185,7 @@ func (e *Engine) PruneSandboxWorkspaces(now time.Time) SandboxCleanupStats {
 	return stats
 }
 
-func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount int, lastHeartbeat, lastObserverCheck *time.Time) {
+func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount int, lastObserverCheck *time.Time) {
 	e.SweepExpiredWidgetActions(ctx, now)
 	cfg := e.Config()
 	if e.sandbox != nil && tickCount%120 == 2 {
@@ -2223,7 +2223,7 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	if tickCount%4 == 0 {
 		e.maybeEmitTopicLifecycleEvent(ctx, cfg, now)
 	}
-	e.maybeScheduleHeartbeatAndDigest(ctx, cfg, now, lastHeartbeat)
+	e.maybeScheduleDigest(ctx, cfg, now)
 }
 
 // UpsertTimer validates any topic binding, persists a scheduled timer, and broadcasts topic updates.
@@ -2406,31 +2406,7 @@ func (e *Engine) defaultDigestChannel(cfg Config) string {
 	return "general"
 }
 
-func (e *Engine) maybeScheduleHeartbeatAndDigest(ctx context.Context, cfg Config, now time.Time, lastHeartbeat *time.Time) {
-	digestCh := e.defaultDigestChannel(cfg)
-	if cfg.HeartbeatIntervalMinutes > 0 && now.Sub(*lastHeartbeat) >= time.Duration(cfg.HeartbeatIntervalMinutes)*time.Minute {
-		*lastHeartbeat = now
-		if prompt, ok := e.buildHeartbeatChecklistPrompt(); ok {
-			dedupe := fmt.Sprintf("hb:%s", now.UTC().Format("2006-01-02T15:04"))
-			e.emitScheduledEvent(ctx, events.Event{
-				Type:        "schedule.heartbeat_due",
-				Severity:    "info",
-				Source:      "scheduler",
-				Subject:     digestCh,
-				ChannelHint: digestCh,
-				DedupeKey:   "sched-" + dedupe,
-				Title:       "Scheduled heartbeat check",
-				Summary:     "Periodic HEARTBEAT.md checklist",
-				Payload: map[string]any{
-					"channel_id": digestCh,
-					"dedupe_key": dedupe,
-					"model":      cfg.Models.Heartbeat,
-					"prompt":     prompt,
-				},
-				CreatedAt: formatTimerUTC(now.UTC()),
-			})
-		}
-	}
+func (e *Engine) maybeScheduleDigest(ctx context.Context, cfg Config, now time.Time) {
 	if cfg.Events.Proactive.DigestEnabled == nil || *cfg.Events.Proactive.DigestEnabled {
 		lastSlot := ""
 		if e.store != nil {
@@ -5261,7 +5237,7 @@ func (e *Engine) pauseForFrontierEscalation(ctx context.Context, ch Channel, esc
 }
 
 func isSilentTurnSource(source string) bool {
-	return source == "agent_watch" || source == "agent_handoff" || source == "conversation_delegation" || source == "event" || source == "event_batch" || source == "event_digest" || source == "heartbeat" || source == "timer" || source == "notify_job"
+	return source == "agent_watch" || source == "agent_handoff" || source == "conversation_delegation" || source == "event" || source == "event_batch" || source == "event_digest" || source == "timer" || source == "notify_job"
 }
 
 func isSilentTurnContent(source, content string) bool {
@@ -5464,7 +5440,7 @@ func turnRequiresUserAttention(ch Channel, opts turnOptions, widgets []WidgetPay
 		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
 	}
 	switch opts.TriggerSource {
-	case "agent_watch", "agent_handoff", "conversation_delegation", "heartbeat", "timer":
+	case "agent_watch", "agent_handoff", "conversation_delegation", "timer":
 		return hasActionableChoiceWidgets(widgets)
 	case "event", "event_digest":
 		if opts.TriggerSource == "event" && opts.EventType == "agent.transition" {

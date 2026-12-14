@@ -1877,15 +1877,15 @@ func TestHybridAutoRoutingTopicGrantsAndModes(t *testing.T) {
 	_, _ = eng.DecideApproval(aprDaily.ID, false, "")
 	_ = waitDone()
 
-	// Background heartbeat never triggers HITL even when Decisions returns frontier.
+	// Background timer never triggers HITL even when Decisions returns frontier.
 	nextDecision.Store(mockTestDecision{NeedsFrontier: 0.99})
-	if _, _, err := eng.store.EnqueueInbox("general", "heartbeat", "hb:test-no-hitl", map[string]any{"prompt": "check fleet"}, "auto"); err != nil {
+	if _, _, err := eng.store.EnqueueInbox("general", "timer", "tmr:test-no-hitl", map[string]any{"prompt": "check fleet"}, "auto"); err != nil {
 		t.Fatal(err)
 	}
 	eng.notify()
-	mHB := waitDone()
-	if mHB.Model != DefaultFrontierModel && mHB.Model != DefaultChatModel {
-		t.Fatalf("unexpected heartbeat model %s", mHB.Model)
+	mTimer := waitDone()
+	if mTimer.Model != DefaultFastModel && mTimer.Model != DefaultChatModel {
+		t.Fatalf("unexpected timer model %s", mTimer.Model)
 	}
 }
 
@@ -2141,7 +2141,7 @@ func TestLighthouseSpawnGuardrailsPromptAndDoctor(t *testing.T) {
 		t.Fatalf("expected 400 when omitting harness on non-lighthouse device, got %v", missingHarnessErr)
 	}
 
-	// 2. Non-interactive timer/heartbeat runs are forbidden from spawning on the lighthouse.
+	// 2. Non-interactive timer runs are forbidden from spawning on the lighthouse.
 	timerCtx := &toolExecContext{ChannelID: "briefing", Source: "timer", Config: cfg, BypassHITL: true}
 	_, timerErr := eng.executeTool(t.Context(), ToolCall{ID: "lh-2", Type: "function", Function: ToolCallFunction{Name: "fleet_spawn_agent", Arguments: lhArgsDefault}}, timerCtx)
 	if ae, ok := errors.AsType[*AssistantError](timerErr); !ok || ae.HTTPStatus() != http.StatusForbidden {
