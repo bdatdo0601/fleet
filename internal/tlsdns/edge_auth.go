@@ -95,12 +95,30 @@ func isCoreMachineEndpoint(path string) bool {
 	return false
 }
 
+func isIssuerHostRequest(hostHeader, issuer string) bool {
+	issHost := ""
+	if u, err := url.Parse(strings.TrimSpace(issuer)); err == nil {
+		issHost = u.Hostname()
+	}
+	if issHost == "" {
+		return false
+	}
+	reqHost := strings.TrimSpace(hostHeader)
+	if h, _, splitErr := strings.Cut(reqHost, ":"); splitErr && !strings.HasPrefix(reqHost, "[") {
+		reqHost = h
+	}
+	return strings.EqualFold(strings.Trim(reqHost, "[]."), strings.Trim(issHost, "[]."))
+}
+
 func isMachineLaneRequest(r *http.Request, isPlugin bool, route pluginRoute) bool {
 	if r == nil {
 		return false
 	}
 	path := r.URL.Path
 	if isPlugin {
+		if strings.EqualFold(strings.TrimSpace(route.pluginName), plugins.PocketIDPluginName) {
+			return true
+		}
 		if route.authCfg != nil {
 			switch strings.ToLower(strings.TrimSpace(route.authCfg.Mode)) {
 			case plugins.EdgeAuthModeNone, plugins.EdgeAuthModeNativeOIDC:
@@ -516,7 +534,7 @@ func (l *edgeAuthLoader) authenticateAndMintJWT(w http.ResponseWriter, r *http.R
 		Device:          devClaims,
 		RevocationEpoch: snap.RevocationEpoch,
 	}
-	if st.cfg.Enabled && !isMachineLaneRequest(r, isPlugin, route) {
+	if st.cfg.Enabled && !isMachineLaneRequest(r, isPlugin, route) && !isIssuerHostRequest(r.Host, st.cfg.Issuer) {
 		var ok bool
 		claims, ok = l.authenticateBrowserSession(w, r, st, snap, devClaims, devInfo.CertID, isPlugin, route, now)
 		if !ok {

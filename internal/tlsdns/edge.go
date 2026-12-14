@@ -80,13 +80,32 @@ func newPluginRouteLoader(stateDir string) func() map[string]pluginRoute {
 				pluginName:     p.Manifest.Name,
 				upstream:       u,
 				adminOnly:      strings.EqualFold(strings.TrimSpace(p.Manifest.Edge.Exposure), plugins.EdgeExposureAdminOnly),
-				authCfg:        p.Manifest.Edge.Auth,
+				authCfg:        effectivePluginEdgeAuth(p),
 				frameAncestors: ancestors,
 			}
 		}
 		cached = next
 		return cached
 	}
+}
+
+func effectivePluginEdgeAuth(p plugins.InstalledPlugin) *plugins.EdgeAuthConfig {
+	if p.Manifest.Edge != nil && p.Manifest.Edge.Auth != nil {
+		return p.Manifest.Edge.Auth
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Manifest.Name)) {
+	case plugins.PocketIDPluginName:
+		return &plugins.EdgeAuthConfig{Mode: plugins.EdgeAuthModeNone}
+	case plugins.ObservabilityPluginName:
+		if edge := plugins.BuiltinObservabilityManifest("").Edge; edge != nil {
+			return edge.Auth
+		}
+	case plugins.SlackerPluginName:
+		if edge := plugins.BuiltinSlackerManifest("").Edge; edge != nil {
+			return edge.Auth
+		}
+	}
+	return nil
 }
 
 func resolvePluginTarget(hostHeader string, routes map[string]pluginRoute) (pluginRoute, bool) {
@@ -346,7 +365,31 @@ func setEdgeIdentityHeaders(h http.Header, id edgeIdentityResult) {
 	}
 }
 
-func newHTTPSProxyWithTracker(upstreamURL, stateDir string, tracker *edgeConnTracker, providers ...RecordProvider) (http.Handler, error) {
+func newSelfEdgeOIDCHTTPClient(httpsAddr string, provider RecordProvider) *http.Client {
+	_, localPort, err := net.SplitHostPort(strings.TrimSpace(httpsAddr))
+	if err != nil || localPort == "" || localPort == "0" {
+		localPort = fmt.Sprintf("%d", paths.HTTPSPort())
+	}
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if provider != nil {
+			if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+				if snap, sErr := provider(ctx); sErr == nil {
+					dom := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(snap.Domain)), ".")
+					lh := strings.ToLower(strings.TrimSpace(host))
+					if dom != "" && (lh == dom || strings.HasSuffix(lh, "."+dom)) {
+						addr = net.JoinHostPort("127.0.0.1", localPort)
+					}
+				}
+			}
+		}
+		return baseDialer.DialContext(ctx, network, addr)
+	}
+	return &http.Client{Timeout: 10 * time.Second, Transport: tr}
+}
+
+func newHTTPSProxyWithTracker(upstreamURL, stateDir string, tracker *edgeConnTracker, oidcHTTP *http.Client, providers ...RecordProvider) (http.Handler, error) {
 	explicitProvider := resolveExplicitEdgeRecordProvider(providers)
 	fallbackProvider := resolveEdgeRecordProvider(upstreamURL, stateDir, providers)
 	target, err := url.Parse(upstreamURL)
@@ -359,7 +402,7 @@ func newHTTPSProxyWithTracker(upstreamURL, stateDir string, tracker *edgeConnTra
 
 	loadToken := newEdgeTokenLoader(stateDir)
 	loadPlugins := newPluginRouteLoader(stateDir)
-	authLoader := newEdgeAuthLoader(stateDir, nil)
+	authLoader := newEdgeAuthLoader(stateDir, oidcHTTP)
 	proxy := buildEdgeReverseProxy(target)
 
 	rawHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -629,7 +672,8 @@ func RunEdge(ctx context.Context, opts EdgeOpts) error {
 
 	tracker := newEdgeConnTracker()
 	recProv, provider := newCachedRecordProviderWithEvents(opts.UpstreamURL, opts.StateDir, nil, tracker.ApplySnapshot)
-	proxyHandler, err := newHTTPSProxyWithTracker(opts.UpstreamURL, opts.StateDir, tracker, provider)
+	oidcClient := newSelfEdgeOIDCHTTPClient(opts.HTTPSAddr, provider)
+	proxyHandler, err := newHTTPSProxyWithTracker(opts.UpstreamURL, opts.StateDir, tracker, oidcClient, provider)
 	if err != nil {
 		return err
 	}
