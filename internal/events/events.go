@@ -395,6 +395,42 @@ func (b *Bus) ListPage(f Filter) ([]Event, bool, error) {
 	return out, hasMore, nil
 }
 
+// ListRecent returns up to limit most recent events in ascending chronological order.
+func (b *Bus) ListRecent(limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	limit = min(limit, 5000)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.db == nil {
+		return nil, errBusClosed
+	}
+	rows, err := b.db.Query(
+		`SELECT id, type, severity, source, actor, subject, channel_hint, dedupe_key, title, summary, payload_json, created_at
+		FROM fleet_events ORDER BY id DESC LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]Event, 0, min(limit, 256))
+	for rows.Next() {
+		ev, sErr := scanEvent(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.Reverse(out)
+	return out, nil
+}
+
 // ObservedEventCategories returns distinct (source, type) event categories seen in events.db, newest first.
 func (b *Bus) ObservedEventCategories(limit int) ([]ObservedEventCategory, error) {
 	if limit <= 0 {

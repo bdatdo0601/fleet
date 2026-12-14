@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -356,5 +357,204 @@ func TestPluginWebhookStreamProjectionCoalesceAndReplay(t *testing.T) {
 	}
 	if summary.Deleted != 1 || summary.Projected != 1 {
 		t.Fatalf("expected 1 deleted (bluesky) and 1 projected (PR digest), got %+v", summary)
+	}
+}
+
+func TestPluginWebhookStreamAllowsSelfEmittedEvents(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	bus, err := events.Open(filepath.Join(stateDir, "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	var mu sync.Mutex
+	var envelopes []StreamWebhookPayload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var env StreamWebhookPayload
+		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		envelopes = append(envelopes, env)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	srcDir := filepath.Join(t.TempDir(), "big-boi")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "big-boi",
+  "version": "2.0.0",
+  "events": {
+    "emits_prefix": "bigboi.",
+    "subscribes": ["*"],
+    "webhook": "` + srv.URL + `",
+    "stream": {
+      "exclude_private": true,
+      "rules": [
+        {
+          "id": "rule-portfolio",
+          "name": "Portfolio Updated",
+          "action": "allow",
+          "priority": 90,
+          "expr": "type == \"bigboi.portfolio.updated\""
+        }
+      ]
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateDir, srcDir); err != nil {
+		t.Fatalf("install plugin: %v", err)
+	}
+
+	ev, _, err := bus.Publish(events.Event{
+		Type:      "bigboi.portfolio.updated",
+		Source:    "plugin:big-boi",
+		Subject:   "portfolio/master",
+		DedupeKey: "portfolio:self-1",
+		Title:     "Updated master portfolio",
+		Payload:   map[string]any{"visibility": "public"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	disp := NewPluginWebhookDispatcher(bus, stateDir, srv.Client())
+	disp.DispatchPending(t.Context())
+
+	mu.Lock()
+	if len(envelopes) != 1 || envelopes[0].Op != "upsert" || envelopes[0].StreamItem == nil || envelopes[0].StreamItem.FleetEventID != ev.ID {
+		mu.Unlock()
+		t.Fatalf("expected self-emitted portfolio event delivered via stream, got %+v", envelopes)
+	}
+	mu.Unlock()
+
+	preview, err := disp.PreviewPluginStream("big-boi", events.PluginStreamConfig{
+		Rules: []events.PluginStreamRule{
+			{ID: "rule-portfolio", Name: "Portfolio Updated", Action: events.StreamActionAllow, Priority: 90, Expr: `type == "bigboi.portfolio.updated"`},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PreviewPluginStream: %v", err)
+	}
+	if preview.Projected != 1 || len(preview.Items) != 1 || preview.Items[0].FleetEventID != ev.ID {
+		t.Fatalf("expected preview to include self-emitted portfolio event, got %+v", preview)
+	}
+
+	replay, err := disp.ReplayPluginStream(t.Context(), "big-boi", nil)
+	if err != nil {
+		t.Fatalf("ReplayPluginStream: %v", err)
+	}
+	if replay.Projected != 1 || len(replay.Items) != 1 || replay.Items[0].FleetEventID != ev.ID {
+		t.Fatalf("expected replay to include self-emitted portfolio event, got %+v", replay)
+	}
+}
+
+func TestPluginWebhookStreamReplaysNewestEventsBeyond200(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	bus, err := events.Open(filepath.Join(stateDir, "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	srcDir := filepath.Join(t.TempDir(), "big-boi")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "name": "big-boi",
+  "version": "2.0.0",
+  "events": {
+    "emits_prefix": "bigboi.",
+    "subscribes": ["*"],
+    "webhook": "` + srv.URL + `",
+    "stream": {
+      "exclude_private": true,
+      "rules": [
+        {
+          "id": "rule-portfolio",
+          "name": "Portfolio Updated",
+          "action": "allow",
+          "priority": 90,
+          "expr": "type == \"bigboi.portfolio.updated\""
+        }
+      ]
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateDir, srcDir); err != nil {
+		t.Fatalf("install plugin: %v", err)
+	}
+
+	for i := 1; i <= 5; i++ {
+		if _, _, err := bus.Publish(events.Event{
+			Type:      "github.pr.merged",
+			Source:    "github:webhook",
+			DedupeKey: "old-pr-" + string(rune('0'+i)),
+			Title:     "Old PR",
+			Payload:   map[string]any{"repo": "bdatdo0601/big-boi", "repo_private": false},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 6; i < 250; i++ {
+		if _, _, err := bus.Publish(events.Event{
+			Type:      "agent.transition",
+			Source:    "agents",
+			DedupeKey: "filler-" + strconv.Itoa(i),
+			Title:     "Filler",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recentPortfolio, _, err := bus.Publish(events.Event{
+		Type:      "bigboi.portfolio.updated",
+		Source:    "plugin:big-boi",
+		DedupeKey: "recent-portfolio-250",
+		Title:     "Updated master portfolio",
+		Payload:   map[string]any{"visibility": "public"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	disp := NewPluginWebhookDispatcher(bus, stateDir, srv.Client())
+	preview, err := disp.PreviewPluginStream("big-boi", events.PluginStreamConfig{
+		Rules: []events.PluginStreamRule{
+			{ID: "rule-portfolio", Name: "Portfolio Updated", Action: events.StreamActionAllow, Priority: 90, Expr: `type == "bigboi.portfolio.updated"`},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PreviewPluginStream: %v", err)
+	}
+	if preview.Evaluated != 250 || preview.Projected != 1 || len(preview.Items) != 1 || preview.Items[0].FleetEventID != recentPortfolio.ID {
+		t.Fatalf("expected preview to evaluate all 250 events and project recent portfolio %d, got %+v", recentPortfolio.ID, preview)
+	}
+
+	replay, err := disp.ReplayPluginStream(t.Context(), "big-boi", nil)
+	if err != nil {
+		t.Fatalf("ReplayPluginStream: %v", err)
+	}
+	if replay.Evaluated != 250 || replay.Projected != 1 || len(replay.Items) != 1 || replay.Items[0].FleetEventID != recentPortfolio.ID {
+		t.Fatalf("expected replay to evaluate all 250 events and project recent portfolio %d, got %+v", recentPortfolio.ID, replay)
 	}
 }
