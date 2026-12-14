@@ -14,5 +14,12 @@ export interface ObservabilityStatus {
   spool_path?: string;
   spool_bytes: number;
   spool_files: number;
+  hose_ok?: boolean;
+  hose_last_status?: number;
+  hose_last_error?: string;
+  hose_last_push_at?: string;
+  hose_consecutive_failures?: number;
+  hose_replaying?: boolean;
+  hose_replayed_records?: number;
   error?: string;
 }

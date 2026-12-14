@@ -142,6 +142,22 @@
     chartBars.map((p) => `${p.cx.toFixed(1)},${p.p95Y.toFixed(1)}`).join(' ')
   );
 
+  const yMaxLabel = $derived.by(() => {
+    if (metric === 'cost') {
+      return formatUsd(maxCost);
+    }
+
+    if (metric === 'calls') {
+      return `${maxCalls} calls`;
+    }
+
+    if (metric === 'tokens') {
+      return `${formatTokens(maxTokens)} tok`;
+    }
+
+    return formatMs(maxLatency);
+  });
+
   const activeBucket = $derived(
     hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < timeline.length
       ? timeline[hoveredIdx]
@@ -217,6 +233,15 @@
           stroke-dasharray="3 3"
           stroke-width="1"
         />
+        <text
+          x={padL + 2}
+          y={padT + 10}
+          fill="var(--text-soft)"
+          font-size="10"
+          font-family="var(--font-mono)"
+        >
+          {yMaxLabel}
+        </text>
 
         {#if metric === 'cost'}
           {#each chartBars as bar (bar.idx)}

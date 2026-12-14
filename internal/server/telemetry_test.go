@@ -47,6 +47,7 @@ func TestNativeTelemetryEndpointsEndToEnd(t *testing.T) {
 	})
 
 	var signedQueries atomic.Int64
+	var sawSortedLogsQuery atomic.Bool
 	mockOBS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(auth.HeaderIdentity) == "" {
 			http.Error(w, "missing X-Fleet-Identity", http.StatusUnauthorized)
@@ -61,6 +62,9 @@ func TestNativeTelemetryEndpointsEndToEnd(t *testing.T) {
 		case "/api/v1/query_range":
 			handleMockVMRange(w, qExpr, tsUnix)
 		case "/select/logsql/query":
+			if strings.Contains(qExpr, "timeout") && strings.Contains(qExpr, "| sort by (_time desc)") {
+				sawSortedLogsQuery.Store(true)
+			}
 			handleMockVLQuery(w, qExpr, now)
 		default:
 			http.NotFound(w, r)
@@ -124,8 +128,8 @@ func TestNativeTelemetryEndpointsEndToEnd(t *testing.T) {
 
 	var logsDash logsExplorerResponse
 	getJSON("/v1/telemetry/logs?window=1h&q=timeout", &logsDash)
-	if len(logsDash.Rows) != 1 || len(logsDash.Stats) == 0 {
-		t.Fatalf("unexpected logs explorer response: rows=%d stats=%d", len(logsDash.Rows), len(logsDash.Stats))
+	if len(logsDash.Rows) != 1 || len(logsDash.Stats) == 0 || !sawSortedLogsQuery.Load() || logsDash.Limit != 500 {
+		t.Fatalf("unexpected logs explorer response: rows=%d stats=%d sorted=%v limit=%d", len(logsDash.Rows), len(logsDash.Stats), sawSortedLogsQuery.Load(), logsDash.Limit)
 	}
 
 	if signedQueries.Load() == 0 {

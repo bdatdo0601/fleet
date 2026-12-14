@@ -156,4 +156,18 @@ func TestObservabilityStatusAndVMUIProxyRoutes(t *testing.T) {
 	if recNonAdmin.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for non-admin on vmui proxy, got %d", recNonAdmin.Code)
 	}
+
+	// Admin can clear leftover spool via POST /v1/telemetry/observability/spool/clear.
+	f.IdentifyOverride = func(string) *registry.Device { return adminDev }
+	recClear := makeAdminReq(http.MethodPost, "/v1/telemetry/observability/spool/clear")
+	if recClear.Code != http.StatusOK {
+		t.Fatalf("POST /v1/telemetry/observability/spool/clear = %d: %s", recClear.Code, recClear.Body.String())
+	}
+	var clearedStatus observabilityStatusResponse
+	if err := json.Unmarshal(recClear.Body.Bytes(), &clearedStatus); err != nil {
+		t.Fatal(err)
+	}
+	if clearedStatus.SpoolFiles != 0 || clearedStatus.SpoolBytes != 0 {
+		t.Fatalf("expected spool cleared to 0, got %+v", clearedStatus)
+	}
 }

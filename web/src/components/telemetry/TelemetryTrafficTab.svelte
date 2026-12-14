@@ -198,6 +198,22 @@
     chartPoints.map((c) => `${c.cx.toFixed(1)},${c.hostTxY.toFixed(1)}`).join(' ')
   );
 
+  const yMaxLabel = $derived.by(() => {
+    if (chartMode === 'http_req') {
+      return `${maxReq.toFixed(1)} req/s · ${formatMs(maxLat)}`;
+    }
+
+    if (chartMode === 'http_bytes') {
+      return formatRateBytes(maxHttpBytes);
+    }
+
+    if (chartMode === 'mesh') {
+      return formatRateBytes(maxMeshBytes);
+    }
+
+    return formatRateBytes(maxHostBytes);
+  });
+
   const activePoint = $derived(
     hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < timeline.length
       ? timeline[hoveredIdx]
@@ -254,38 +270,38 @@
 </div>
 
 <div class="mb-4 grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3">
-  <Card>
-    <div class="text-[12px] font-medium text-text-soft">HTTP Requests ({dashboard.window})</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] text-text">
+  <Card className="border-l-[3px] border-l-info-text">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">HTTP Requests ({dashboard.window})</div>
+    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
       {totals.requests.toLocaleString()}
     </div>
-    <div class="mt-1 text-[12px] text-text-muted">
+    <div class="mt-1.5 text-[11.5px] tabular-nums text-text-muted">
       Error rate {formatPct(totals.error_rate_pct)}
     </div>
   </Card>
 
   <Card>
-    <div class="text-[12px] font-medium text-text-soft">Avg Latency</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] text-text">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Avg Latency</div>
+    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
       {formatMs(totals.avg_latency_ms)}
     </div>
-    <div class="mt-1 text-[12px] text-text-muted">Edge proxy response average</div>
+    <div class="mt-1.5 text-[11.5px] text-text-muted">Edge proxy response average</div>
   </Card>
 
   <Card>
-    <div class="text-[12px] font-medium text-text-soft">HTTP Ingress / Egress</div>
-    <div class="mt-1 font-mono text-[18px] font-bold tracking-[-0.01em] text-text">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">HTTP Ingress / Egress</div>
+    <div class="mt-1 font-mono text-[18px] font-bold tracking-[-0.01em] tabular-nums text-text">
       {formatBytes(totals.http_ingress_bytes)} / {formatBytes(totals.http_egress_bytes)}
     </div>
-    <div class="mt-1 text-[12px] text-text-muted">Inbound request vs outbound response body</div>
+    <div class="mt-1.5 text-[11.5px] text-text-muted">Inbound request vs outbound response body</div>
   </Card>
 
-  <Card>
-    <div class="text-[12px] font-medium text-text-soft">Nebula Mesh Rx / Tx</div>
-    <div class="mt-1 font-mono text-[18px] font-bold tracking-[-0.01em] text-text">
+  <Card className="border-l-[3px] border-l-ok-text">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Nebula Mesh Rx / Tx</div>
+    <div class="mt-1 font-mono text-[18px] font-bold tracking-[-0.01em] tabular-nums text-text">
       {formatRateBytes(totals.mesh_rx_bytes_per_sec)} / {formatRateBytes(totals.mesh_tx_bytes_per_sec)}
     </div>
-    <div class="mt-1 text-[12px] text-text-muted">Wire tunnel throughput across peers</div>
+    <div class="mt-1.5 text-[11.5px] text-text-muted">Wire tunnel throughput across peers</div>
   </Card>
 </div>
 
@@ -352,6 +368,15 @@
           stroke-dasharray="3 3"
           stroke-width="1"
         />
+        <text
+          x={padL + 2}
+          y={padT + 10}
+          fill="var(--text-soft)"
+          font-size="10"
+          font-family="var(--font-mono)"
+        >
+          {yMaxLabel}
+        </text>
 
         {#if chartMode === 'http_req'}
           {#each chartPoints as c (c.idx)}

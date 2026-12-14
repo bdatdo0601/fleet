@@ -19,6 +19,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const assistantSchema = `
@@ -607,9 +608,11 @@ type MCPOAuthToken struct {
 
 // Store wraps SQLite persistence in ~/.fleet/assistant.db.
 type Store struct {
-	Path string
-	mu   sync.Mutex
-	db   *sql.DB
+	Path            string
+	mu              sync.Mutex
+	db              *sql.DB
+	telemetrySinkMu sync.RWMutex
+	telemetrySink   func(telemetry.InferenceCall)
 }
 
 func randomHexID(prefix string) string {

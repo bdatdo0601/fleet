@@ -55,23 +55,23 @@
 </script>
 
 <div class="mb-4 grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3">
-  <Card>
-    <div class="text-[12px] font-medium text-text-soft">Total Spend ({dashboard.window})</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] text-text">
+  <Card className="border-l-[3px] border-l-accent">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Total Spend ({dashboard.window})</div>
+    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
       {formatUsd(t.cost_usd)}
     </div>
     <svg viewBox="0 0 100 6" class="mt-2 h-1.5 w-full rounded-full bg-warn-bg" aria-hidden="true">
       <rect x="0" y="0" width={Math.round(fgCostShare)} height="6" rx="3" fill="var(--accent)" />
     </svg>
-    <div class="mt-1.5 text-[11.5px] text-text-soft">
+    <div class="mt-1.5 font-mono text-[11.5px] tabular-nums text-text-soft">
       fg {formatUsd(fgLane?.cost_usd)} · bg {formatUsd(bgLane?.cost_usd)}
     </div>
   </Card>
 
   <Card>
-    <div class="text-[12px] font-medium text-text-soft">Inference Calls</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] text-text">{t.calls}</div>
-    <div class="mt-2 text-[11.5px] text-text-soft">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Inference Calls</div>
+    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">{t.calls.toLocaleString()}</div>
+    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
       {fgLane?.calls || 0} fg · {bgLane?.calls || 0} bg · {probeLane?.calls || 0} probe
       {#if t.local_calls > 0}
         · {t.local_calls} local
@@ -80,44 +80,44 @@
   </Card>
 
   <Card>
-    <div class="text-[12px] font-medium text-text-soft">Latency</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] text-text">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Latency</div>
+    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
       {formatMs(t.p95_ms)} <span class="text-[12px] font-normal text-text-soft">p95</span>
     </div>
-    <div class="mt-2 text-[11.5px] text-text-soft">
+    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
       p50 {formatMs(t.p50_ms)} · TTFT p95 {formatMs(t.ttft_p95_ms)}
     </div>
   </Card>
 
   <Card>
-    <div class="text-[12px] font-medium text-text-soft">Prompt Cache Hit</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] text-text">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Prompt Cache Hit</div>
+    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
       {formatPct(t.cache_hit_pct)}
     </div>
-    <div class="mt-2 text-[11.5px] text-text-soft">
+    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
       {formatTokens(t.cached_tokens)} / {formatTokens(t.prompt_tokens)} in · {formatTokens(t.completion_tokens)} out
     </div>
   </Card>
 
-  <Card>
-    <div class="text-[12px] font-medium text-text-soft">Reliability</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] text-text">
+  <Card className={t.error_rate_pct >= 10 ? 'border-l-[3px] border-l-danger-text' : t.error_rate_pct >= 2 ? 'border-l-[3px] border-l-warn-text' : 'border-l-[3px] border-l-ok-text'}>
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Reliability</div>
+    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
       {formatPct(reliability)}
     </div>
-    <div class="mt-2 text-[11.5px] text-text-soft">
+    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
       {t.error_calls} err · {t.timeout_calls} timeout · {t.fallback_calls} fallback
     </div>
   </Card>
 
   <Card>
-    <div class="text-[12px] font-medium text-text-soft">Output Throughput</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] text-text">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Output Throughput</div>
+    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
       {t.tokens_per_sec > 0 ? `${t.tokens_per_sec.toFixed(1)}` : '—'}
       {#if t.tokens_per_sec > 0}
         <span class="text-[12px] font-normal text-text-soft">tok/s</span>
       {/if}
     </div>
-    <div class="mt-2 text-[11.5px] text-text-soft">
+    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
       {formatTokens(t.reasoning_tokens)} reasoning · avg {formatUsd(t.avg_cost_usd)}
     </div>
   </Card>

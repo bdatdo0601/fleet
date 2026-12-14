@@ -178,7 +178,6 @@ func registerRPC[Req, Resp any](
 func (s *AssistantRPCServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	auth := s.rpcAuthWrapper()
-
 	mux.HandleFunc("GET /rpc/v1/health", auth(func(w http.ResponseWriter, _ *http.Request) error {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return nil
@@ -203,6 +202,7 @@ func (s *AssistantRPCServer) Handler() http.Handler {
 	s.registerHostTicketRoutes(mux, auth)
 	s.registerDepsRoutes(mux, auth)
 	s.registerEventStreamRoute(mux, auth)
+	s.registerTelemetryRoutes(mux, auth)
 	return mux
 }
 

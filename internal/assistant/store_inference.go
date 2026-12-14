@@ -9,7 +9,17 @@ import (
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
-// RecordInferenceCall normalizes one LLM/decision/embedding/TTS inference event and forwards it to the observability hose.
+// SetInferenceTelemetrySink overrides the default local observability hose for inference call telemetry.
+func (s *Store) SetInferenceTelemetrySink(fn func(telemetry.InferenceCall)) {
+	if s == nil {
+		return
+	}
+	s.telemetrySinkMu.Lock()
+	s.telemetrySink = fn
+	s.telemetrySinkMu.Unlock()
+}
+
+// RecordInferenceCall normalizes one LLM/decision/embedding/TTS inference event and forwards it to the observability hose or configured RPC sink.
 func (s *Store) RecordInferenceCall(rec telemetry.InferenceCall) error {
 	if s == nil {
 		return nil
@@ -29,7 +39,7 @@ func (s *Store) RecordInferenceCall(rec telemetry.InferenceCall) error {
 	status := cmp.Or(strings.TrimSpace(rec.Status), "ok")
 	errText := telemetry.TruncateError(rec.ErrorText, 280)
 
-	observability.DefaultHose(observability.StateDirFromDBPath(s.Path)).RecordInferenceCall(telemetry.InferenceCall{
+	normalized := telemetry.InferenceCall{
 		Source:           cmp.Or(strings.TrimSpace(rec.Source), "assistant"),
 		CreatedAt:        createdAt,
 		Lane:             lane,
@@ -55,6 +65,15 @@ func (s *Store) RecordInferenceCall(rec telemetry.InferenceCall) error {
 		CompletionTokens: max(rec.CompletionTokens, 0),
 		ReasoningTokens:  max(rec.ReasoningTokens, 0),
 		CostUSD:          max(rec.CostUSD, 0.0),
-	})
+	}
+
+	s.telemetrySinkMu.RLock()
+	sink := s.telemetrySink
+	s.telemetrySinkMu.RUnlock()
+	if sink != nil {
+		sink(normalized)
+		return nil
+	}
+	observability.DefaultHose(observability.StateDirFromDBPath(s.Path)).RecordInferenceCall(normalized)
 	return nil
 }

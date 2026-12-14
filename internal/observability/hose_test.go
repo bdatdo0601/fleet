@@ -616,3 +616,115 @@ func TestHoseSignedIdentityAndExtendedMetrics(t *testing.T) {
 		}
 	}
 }
+
+func TestHoseDeliveryDiagnosticsAutoReplayAndClearSpool(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	plugDir := filepath.Join(stateDir, "plugins", "observability")
+	if err := os.MkdirAll(plugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	rejectRequests := true
+	var replayedMetrics, replayedLogs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reject := rejectRequests
+		if !reject {
+			switch r.URL.Path {
+			case "/api/v1/import/prometheus":
+				replayedMetrics = append(replayedMetrics, string(raw))
+			case "/insert/jsonline":
+				replayedLogs = append(replayedLogs, string(raw))
+			}
+		}
+		mu.Unlock()
+		if reject {
+			http.Error(w, "invalid identity key", http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(`{"name":"observability","version":"1.0.0","service":{"upstream":"`+srv.URL+`"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 14, 3, 15, 0, 0, time.UTC)
+	h := NewHose(HoseOpts{
+		StateDir:      stateDir,
+		FlushInterval: time.Hour,
+		NowFn:         func() time.Time { return now },
+	})
+	defer h.Close()
+
+	h.RecordInferenceCall(telemetry.InferenceCall{
+		CreatedAt: now.Format(time.RFC3339Nano),
+		Lane:      "foreground",
+		Module:    "chat",
+		Stream:    "chat.web",
+		Model:     "anthropic/claude-sonnet-4",
+		Status:    "ok",
+		CostUSD:   0.042,
+	})
+	if err := h.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	ds := h.DeliveryStatus()
+	if ds.LastPushOK || ds.LastPushStatus != http.StatusUnauthorized || ds.ConsecutiveFailures == 0 || !strings.Contains(ds.LastPushError, "invalid identity key") {
+		t.Fatalf("unexpected delivery failure status: %+v", ds)
+	}
+	if sp := InspectSpool(stateDir); sp.FileCount != 1 || sp.SizeBytes == 0 {
+		t.Fatalf("expected failed push to spool locally, got %+v", sp)
+	}
+
+	// Recover upstream and push a second event -> should auto-replay and drain the spool file.
+	mu.Lock()
+	rejectRequests = false
+	mu.Unlock()
+
+	h.RecordOpsHealth(OpsHealthSample{AssistantReachable: true, DailySpendUSD: 0.042})
+	if err := h.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := h.DeliveryStatus()
+		sp := InspectSpool(stateDir)
+		if st.LastPushOK && !st.Replaying && sp.FileCount == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if sp := InspectSpool(stateDir); sp.FileCount != 0 {
+		t.Fatalf("expected spool to drain automatically on healthy push, got %+v", sp)
+	}
+	ds = h.DeliveryStatus()
+	if !ds.LastPushOK || ds.ConsecutiveFailures != 0 || ds.ReplayedRecords == 0 {
+		t.Fatalf("unexpected post-replay delivery status: %+v", ds)
+	}
+
+	mu.Lock()
+	logsJoined := strings.Join(replayedLogs, "\n")
+	metricsJoined := strings.Join(replayedMetrics, "\n")
+	mu.Unlock()
+	if !strings.Contains(logsJoined, `"cost_usd":0.042`) || !strings.Contains(metricsJoined, `fleet_inference_cost_usd_total`) {
+		t.Fatalf("expected replayed inference record in logs/metrics:\nlogs:\n%s\nmetrics:\n%s", logsJoined, metricsJoined)
+	}
+
+	// Verify ClearSpool removes explicit leftover files.
+	h.writeToSpool("log", []string{`{"_msg":"manual leftover"}`})
+	if sp := InspectSpool(stateDir); sp.FileCount != 1 {
+		t.Fatalf("expected manual spool file, got %+v", sp)
+	}
+	removed, err := ClearSpool(stateDir)
+	if err != nil || removed != 1 || InspectSpool(stateDir).FileCount != 0 {
+		t.Fatalf("expected ClearSpool to remove 1 file cleanly, removed=%d err=%v", removed, err)
+	}
+}
