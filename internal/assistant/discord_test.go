@@ -2243,7 +2243,6 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Proactive.MaxGeneralPingsHour = 1
 	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "smart"
 	cfg.Discord.Channels["work"] = "666666666666666666"
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
@@ -2320,18 +2319,19 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 		t.Fatalf("expected fleet_dismiss:%s custom_id, got %q", top.ID, dismissID)
 	}
 
-	// Second suggest turn within same hour hits MaxGeneralPingsHour=1: posts silently with flags: 4096.
+	// Turn alert override silent posts silently with flags: 4096.
 	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), *opsCh, turnOptions{
 		TopicID:           top.ID,
 		TriggerSource:     "event_batch",
 		ProactiveDecision: "suggest",
+		TurnAlert:         &TurnAlertOverride{Level: "silent", Reason: "quiet_update"},
 	}, msg.ID, "Second suggest item.", widgets)
 	silentPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
 		c, _ := p.Payload["content"].(string)
 		return p.ChannelID == "666666666666666666" && strings.Contains(c, "Second suggest item.")
 	})
 	if flags, _ := silentPost.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
-		t.Fatalf("expected second suggest silenced by hourly budget (flags: 4096), got %v", silentPost.Payload["flags"])
+		t.Fatalf("expected silent turn alert override (flags: 4096), got %v", silentPost.Payload["flags"])
 	}
 
 	// Clicking Dismiss marks topic done, clears needs_user, and updates Discord message (type 7).

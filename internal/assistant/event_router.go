@@ -9,206 +9,18 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
 )
 
-const (
-	routeEventsOnly      = "events_only"
-	routeOpsNotify       = "ops_notify"
-	routeBatch           = "batch"
-	routeTriage          = "triage"
-	routeWakeOps         = "wake_ops"
-	routeEscalateGeneral = "escalate_general"
-	routeAttachContext   = "attach_context"
-	routeResolveTopic    = "resolve_topic"
+const handoffIdleSuppressWindow = 30 * time.Second
 
-	handoffIdleSuppressWindow = 30 * time.Second
-	eventRouterQueueCapacity  = 256
-)
+func (e *Engine) handleFilterStreamIngress(ctx context.Context, ec *EventContext) error {
+	ev := ec.Event
+	now := ec.Now
+	cfg := ec.Config
 
-type eventRouterTaskKind uint8
-
-const (
-	eventRouterTaskEvent eventRouterTaskKind = iota
-	eventRouterTaskIdleTick
-	eventRouterTaskTriageTick
-)
-
-type eventRouterTask struct {
-	kind eventRouterTaskKind
-	ev   events.Event
-	now  time.Time
-}
-
-func (e *Engine) runEventRouter(ctx context.Context) {
-	defer e.wg.Done()
-	if e.deps == nil {
-		return
-	}
-	ch := e.deps.SubscribeEvents()
-	if ch == nil {
-		return
-	}
-	defer e.deps.UnsubscribeEvents(ch)
-
-	triageTicker := time.NewTicker(5 * time.Second)
-	defer triageTicker.Stop()
-	idleTicker := time.NewTicker(5 * time.Second)
-	defer idleTicker.Stop()
-
-	workCh := make(chan eventRouterTask, eventRouterQueueCapacity)
-	var workerWg sync.WaitGroup
-	workerWg.Go(func() {
-		e.runEventRouterWorker(ctx, workCh)
-	})
-	defer func() {
-		close(workCh)
-		workerWg.Wait()
-	}()
-
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-idleTicker.C:
-			select {
-			case workCh <- eventRouterTask{kind: eventRouterTaskIdleTick, now: now}:
-			default:
-			}
-		case now := <-triageTicker.C:
-			select {
-			case workCh <- eventRouterTask{kind: eventRouterTaskTriageTick, now: now}:
-			default:
-			}
-		case ev, ok := <-ch:
-			if !ok {
-				return
-			}
-			select {
-			case workCh <- eventRouterTask{kind: eventRouterTaskEvent, ev: ev}:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}
-}
-
-func (e *Engine) runEventRouterWorker(ctx context.Context, workCh <-chan eventRouterTask) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case task, ok := <-workCh:
-			if !ok || ctx.Err() != nil {
-				return
-			}
-			switch task.kind {
-			case eventRouterTaskEvent:
-				e.HandleBusEvent(ctx, task.ev)
-			case eventRouterTaskIdleTick:
-				e.FlushPendingRuleDebounces(ctx, task.now)
-				e.FlushPendingIdleChecks(ctx, task.now)
-			case eventRouterTaskTriageTick:
-				e.maybeRunTriageSweep(ctx, task.now)
-			}
-		}
-	}
-}
-
-func (e *Engine) handleIdleStreamPrecheck(ctx context.Context, ev events.Event, sid, evType, newState string, now time.Time) bool {
-	if evType == "agent.transition" && newState != "idle" && sid != "" && e.eventStream != nil {
-		e.cancelPendingIdle(sid, newState == "working" || newState == "closed")
-	}
-	if newState != "idle" || (evType != "agent.watch" && (evType != "agent.transition" || ev.Source == "assistant_sweep")) {
-		return false
-	}
-	if boolVal(ev.Payload["settled"]) {
-		evCopy := cloneStreamEvent(ev)
-		entry := &pendingIdleCheck{
-			SessionID:  sid,
-			LastSeenAt: now,
-			DueAt:      now,
-		}
-		if evType == "agent.watch" {
-			entry.WatchEvent = &evCopy
-		} else {
-			entry.TransitionEvent = &evCopy
-		}
-		snaps, _ := e.listSweepAgentSnapshots()
-		liveBySID := make(map[string]sweepAgentSnapshot, len(snaps))
-		for _, s := range snaps {
-			if k := strings.ToLower(strings.TrimSpace(s.SessionID)); k != "" {
-				liveBySID[k] = s
-			}
-		}
-		e.processSettledIdleCheck(ctx, entry, liveBySID, now)
-		return true
-	}
-	if evType == "agent.transition" {
-		_ = e.handleIncomingOpsResolutionEvent(ctx, ev, now)
-	}
-	return e.bufferIdleEvent(ev, now)
-}
-
-func (e *Engine) shouldSuppressBusEvent(ctx context.Context, cfg Config, ev events.Event, sid, newState string, now time.Time) bool {
-	if cfg.Events.Enabled != nil && !*cfg.Events.Enabled {
-		return true
-	}
-	if e.shouldSuppressIdleFlap(ev) {
-		if ev.Type == "agent.transition" {
-			e.handleAgentTransitionResolution(ctx, ev)
-		}
-		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "idle_flap", []events.Event{ev}, now)
-		e.markEventsHandled(ev.ID)
-		return true
-	}
-	if !isCriticalSystemEvent(ev) && eventMatchesMutes(ev, e.loadEventMutes(now)) {
-		if ev.Type == "agent.transition" && newState != "idle" && sid != "" && e.eventStream != nil {
-			e.cancelPendingIdle(sid, newState == "working" || newState == "closed")
-			e.handleAgentTransitionResolution(ctx, ev)
-		}
-		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "muted", []events.Event{ev}, now)
-		e.markEventsHandled(ev.ID)
-		return true
-	}
-	return false
-}
-
-func (e *Engine) resolveAndExecuteBusEvent(ctx context.Context, cfg Config, ev events.Event, action, targetChannel string, now time.Time) {
-	if action == routeBatch || action == routeTriage {
-		e.stageEventToDigestForTriage(ctx, cfg.Events, ev, targetChannel, action, now)
-		return
-	}
-	if action == routeWakeOps && ev.Type == "conversation.reconcile_ambiguous" {
-		pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
-		if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
-			_ = e.recordUnreadDigestWithPriorityAt(ctx, targetChannel, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "wake_budget_deferred", "", []events.Event{ev}, ev.Severity, now)
-			e.appendSystemChannelNotice("events", "event:stream", "Deferred ambiguous Slack update to Event Digest — hourly proactive wake budget reached.")
-			e.markEventsHandled(ev.ID)
-			return
-		}
-	}
-	e.executeRoutedEventWithTopicAt(ctx, cfg, ev, action, targetChannel, "", now)
-}
-
-// HandleBusEvent logs an authoritative bus event to #events (zero-token) and runs the Event Filter Stream.
-func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
-	e.handleBusEventAt(ctx, ev, time.Now())
-}
-
-func (e *Engine) handleBusEventAt(ctx context.Context, ev events.Event, now time.Time) {
-	if e == nil || e.store == nil {
-		return
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
 	e.appendSystemChannelNotice("events", "event:"+ev.Type, formatEventLogLine(ev))
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
 	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
@@ -219,51 +31,59 @@ func (e *Engine) handleBusEventAt(ctx context.Context, ev events.Event, now time
 		})
 	}
 
-	if e.handleScheduledBusEvent(ctx, e.Config(), ev, now) {
-		return
+	if e.handleScheduledBusEvent(ctx, cfg, ev, now) {
+		ec.SkipTrace = true
+		return nil
 	}
-
-	cfg := e.Config()
-	if e.shouldSuppressBusEvent(ctx, cfg, ev, sid, newState, now) {
-		return
-	}
-
-	evType := strings.ToLower(strings.TrimSpace(ev.Type))
-	if e.handleIdleStreamPrecheck(ctx, ev, sid, evType, newState, now) {
-		return
-	}
-	if e.evaluateAndDispatchNotifyJobsForEvent(ctx, cfg, ev, now) {
-		if newState == "idle" {
-			e.recordIdleNotified(ev, now)
-		}
-		return
+	if cfg.Events.Enabled != nil && !*cfg.Events.Enabled {
+		ec.Sink = IngressSinkNoise
+		ec.Reason = "events_disabled"
+		return nil
 	}
 	if e.handleIncomingConversationEvent(ctx, ev, now) || e.handleIncomingOpsResolutionEvent(ctx, ev, now) {
-		return
-	}
-	if rule, matched := evaluateIngressRules(cfg.Events, ev); matched {
-		e.executeIngressRuleMatch(ctx, cfg, ev, rule, now)
-		return
+		ec.Sink = IngressSinkNoise
+		ec.Reason = "ops_reconciled"
+		return nil
 	}
 
-	action, targetChannel := decideStage0Route(cfg.Events, ev)
-	if action == routeBatch && ev.Type == "agent.transition" {
-		if e.isRecentSessionHandoff(sid, now) {
-			_ = e.recordNoiseDigest(targetChannel, "recent_handoff", []events.Event{ev}, now)
-			e.markEventsHandled(ev.ID)
-			return
+	e.migrateLegacyEventMutesOnce(now)
+	ec.Sink, ec.ChannelID, ec.Priority, ec.RuleID, ec.RuleName, ec.Reason = e.decideIngressOutcome(cfg.Events, ev, now)
+
+	switch ec.Sink {
+	case IngressSinkNoise:
+		return nil
+	case IngressSinkEscalate:
+		inboxID, topicID, err := e.executeIngressEscalate(ctx, cfg, ec)
+		if err != nil {
+			return err
 		}
-		if !e.hasOngoingCandidateTopics() {
-			_ = e.recordNoiseDigest(targetChannel, "no_open_topic", []events.Event{ev}, now)
-			e.markEventsHandled(ev.ID)
-			return
+		ec.InboxID = inboxID
+		ec.TopicID = topicID
+		return nil
+	default:
+		ec.Sink = IngressSinkDigest
+		subj := cmp.Or(strings.TrimSpace(ev.Subject), ev.Type)
+		saved, err := e.recordOpenDigestWithPriorityAt(ctx, ec.ChannelID, subj, ev.Title, ev.Summary, ec.Reason, ec.Priority, []events.Event{ev}, ev.Severity, now)
+		if err != nil {
+			return err
 		}
+		ec.DigestID = saved.ID
+		if saved.EventCount > 1 {
+			ec.DigestOutcome = "coalesced"
+		} else {
+			ec.DigestOutcome = "created"
+		}
+		return nil
 	}
-	if e.shouldDebounceImmediate(cfg.Events, action, ev, now) {
-		e.stageEventToDigestForTriage(ctx, cfg.Events, ev, targetChannel, "immediate_debounced", now)
-		return
-	}
-	e.resolveAndExecuteBusEvent(ctx, cfg, ev, action, targetChannel, now)
+}
+
+// HandleBusEvent logs an authoritative bus event to #events (zero-token) and runs the Event Filter Stream.
+func (e *Engine) HandleBusEvent(ctx context.Context, ev events.Event) {
+	e.handleBusEventAt(ctx, ev, time.Now())
+}
+
+func (e *Engine) handleBusEventAt(ctx context.Context, ev events.Event, now time.Time) {
+	_ = e.processBusEvent(ctx, ev, now)
 }
 
 func formatEventLogLine(ev events.Event) string {
@@ -388,191 +208,150 @@ func resolveEventTargetChannel(cfg EventsConfig, ev events.Event) string {
 	return "general"
 }
 
-var staticStage0Routes = map[string]string{
-	"infra.nebula_restart":             routeEscalateGeneral,
-	"infra.tls_error":                  routeEscalateGeneral,
-	"infra.device_degraded":            routeOpsNotify,
-	"infra.device_recovered":           routeEventsOnly,
-	"memory.curator_failed":            routeOpsNotify,
-	"memory.proposal":                  routeEventsOnly,
-	"infra.tls_renewed":                routeEventsOnly,
-	"mcp.oauth":                        routeEventsOnly,
-	"mcp.restarted":                    routeEventsOnly,
-	"topic.binding.upserted":           routeEventsOnly,
-	"topic.binding.closed":             routeEventsOnly,
-	"conversation.reconcile_ambiguous": routeWakeOps,
+func isCriticalSystemEvent(ev events.Event) bool {
+	if ev.Severity == "critical" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(ev.Type)) {
+	case "auth.refresh_failed", "infra.nebula_down", "infra.nebula_restart", "infra.tls_error", "infra.dead_event":
+		return true
+	default:
+		return false
+	}
 }
 
-func decideAgentWatchStage0Route(cfg EventsConfig, ev events.Event, targetChannel string) (string, string) {
-	newState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["new_state"])))
-	closeReason := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["close_reason"])))
-	if newState == "note" || (newState == "closed" && closeReason == "stale_timeout") {
-		return routeEventsOnly, "events"
-	}
-	if !boolVal(ev.Payload["explicit_watch"]) && !agentNotifyStateEnabled(cfg.Proactive, newState) {
-		return routeEventsOnly, "events"
-	}
-	return routeWakeOps, targetChannel
-}
-
-func decideAgentTransitionStage0Route(cfg EventsConfig, ev events.Event, targetChannel string) (string, string) {
-	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
-	if newState != "" && !agentNotifyStateEnabled(cfg.Proactive, newState) {
-		return routeEventsOnly, "events"
-	}
-	if ev.Severity == "info" && proactiveEnabled(cfg) && isActionableAgentCompletion(cfg.Proactive, ev) {
-		return routeBatch, targetChannel
-	}
-	return routeBySeverity(ev.Severity, false, targetChannel)
-}
-
-func decideStage0Route(cfg EventsConfig, ev events.Event) (action, targetChannel string) {
-	targetChannel = resolveEventTargetChannel(cfg, ev)
-	if override, ok := cfg.Routes[strings.ToLower(strings.TrimSpace(ev.Type))]; ok && override != "" {
-		return override, targetChannel
-	}
-	if staticAction, ok := staticStage0Routes[ev.Type]; ok {
-		if staticAction == routeEscalateGeneral {
-			return staticAction, "general"
+func isStaticAgentNoise(cfg EventsConfig, evType string, payload map[string]any) (string, bool) {
+	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(payload["new_state"]), strVal(payload["state"]))))
+	closeReason := strings.ToLower(strings.TrimSpace(strVal(payload["close_reason"])))
+	switch evType {
+	case "agent.watch":
+		if newState == "note" || (newState == "closed" && closeReason == "stale_timeout") {
+			return "watch_" + newState, true
 		}
-		return staticAction, targetChannel
+		if !boolVal(payload["explicit_watch"]) && !agentNotifyStateEnabled(cfg.Proactive, newState) {
+			return "watch_disabled_state", true
+		}
+	case "agent.transition":
+		if newState == "closed" && closeReason == "stale_timeout" {
+			return "agent_stale_timeout", true
+		}
+		if newState != "" && !agentNotifyStateEnabled(cfg.Proactive, newState) {
+			return "agent_disabled_state", true
+		}
+		if newState == "waiting_permission" || newState == "waiting_question" {
+			return "agent_waiting_deferred_to_sweep", true
+		}
+	}
+	return "", false
+}
+
+func isStaticNoiseType(evType string, ev events.Event) bool {
+	switch evType {
+	case "cron.completed", "infra.device_recovered", "infra.tls_renewed", "memory.proposal",
+		"mcp.oauth", "mcp.restarted", "topic.binding.upserted", "topic.binding.closed",
+		"slack.self", "imessage.self", "signal.self":
+		return true
+	}
+	return strings.HasPrefix(evType, "hitl.") || (evType == "agent.job" && ev.Severity != "error" && strVal(ev.Payload["status"]) != "failed")
+}
+
+func isStaticGitHubNoise(evType string, ev events.Event) bool {
+	if !strings.HasPrefix(evType, "github.") {
+		return false
+	}
+	return evType == "github.push" || evType == "github.star" || evType == "github.watch" || evType == "github.ci.succeeded" || isNoisyGitHubEvent(ev)
+}
+
+func isStaticNoiseEvent(cfg EventsConfig, ev events.Event) (string, bool) {
+	evType := normalizeGitHubEventType(ev.Type)
+	if isStaticNoiseType(evType, ev) {
+		return "static_noise", true
+	}
+	if isStaticGitHubNoise(evType, ev) {
+		return "noisy_github", true
 	}
 	if conv, ok := extractConversationPayload(ev); ok {
-		if conv.IsDelegation || conv.Signal == "reconcile_ambiguous" {
-			return routeWakeOps, targetChannel
+		switch conv.Signal {
+		case "self", "reply", "reaction", "message_deleted":
+			return "conversation_" + conv.Signal, true
 		}
 	}
-	switch ev.Type {
-	case "infra.cert_expiring":
-		if ev.Severity == "critical" {
-			return routeEscalateGeneral, "general"
-		}
-		return routeOpsNotify, targetChannel
-	case "agent.watch":
-		return decideAgentWatchStage0Route(cfg, ev, targetChannel)
-	case "agent.handoff":
-		return routeWakeOps, targetChannel
-	case "usage.threshold":
-		if ev.Severity == "critical" {
-			return routeEscalateGeneral, "general"
-		}
-		return routeOpsNotify, targetChannel
-	case "agent.job":
-		if status, _ := ev.Payload["status"].(string); ev.Severity == "error" || status == "failed" {
-			return routeTriage, targetChannel
-		}
-		return routeEventsOnly, "events"
-	case "agent.transition":
-		return decideAgentTransitionStage0Route(cfg, ev, targetChannel)
-	default:
-		if ev.Severity == "critical" {
-			return routeEscalateGeneral, "general"
-		}
-		if proactiveEnabled(cfg) && isProactiveBatchCandidate(ev) {
-			return routeBatch, targetChannel
-		}
-		return routeBySeverity(ev.Severity, true, targetChannel)
-	}
+	return isStaticAgentNoise(cfg, evType, ev.Payload)
 }
 
-func isProactiveBatchCandidate(ev events.Event) bool {
-	if _, ok := extractConversationPayload(ev); ok {
-		return true
-	}
-	evType := normalizeGitHubEventType(ev.Type)
-	if strings.HasPrefix(evType, "github.") || strings.HasPrefix(evType, "external.") {
-		return true
-	}
-	return ev.Severity == "warn" || ev.Severity == "error"
-}
-
-func routeBySeverity(severity string, triageWarn bool, targetChannel string) (string, string) {
-	ch := cmp.Or(strings.TrimSpace(targetChannel), "general")
-	switch severity {
-	case "critical":
-		return routeEscalateGeneral, "general"
-	case "error":
-		return routeTriage, ch
-	case "warn":
-		if triageWarn {
-			return routeTriage, ch
+func (e *Engine) decideIngressOutcome(cfg EventsConfig, ev events.Event, now time.Time) (sink, channelID, priority, ruleID, ruleName, reason string) {
+	defaultCh := resolveEventTargetChannel(cfg, ev)
+	isCrit := isCriticalSystemEvent(ev)
+	if rule, matched := evaluateIngressRules(cfg, ev, now); matched {
+		if !isCrit || rule.Sink != IngressSinkNoise {
+			targetCh := cmp.Or(rule.ChannelID, defaultCh)
+			if rule.Sink == IngressSinkEscalate && rule.Priority == "urgent" {
+				targetCh = cmp.Or(rule.ChannelID, "general")
+			}
+			return rule.Sink, targetCh, rule.Priority, rule.ID, rule.Name, "ingress_rule:" + rule.ID
 		}
 	}
-	return routeEventsOnly, "events"
-}
-
-func isCriticalSystemEvent(ev events.Event) bool {
-	return ev.Severity == "critical" || staticStage0Routes[ev.Type] == routeEscalateGeneral
-}
-
-func (e *Engine) executeRoutedEventWithTopic(ctx context.Context, cfg Config, ev events.Event, action, targetChannel, matchedTopicID string) {
-	e.executeRoutedEventWithTopicAt(ctx, cfg, ev, action, targetChannel, matchedTopicID, time.Now())
-}
-
-func (e *Engine) executeRoutedEventWithTopicAt(ctx context.Context, cfg Config, ev events.Event, action, targetChannel, matchedTopicID string, now time.Time) {
-	if now.IsZero() {
-		now = time.Now()
+	if isCrit {
+		return IngressSinkEscalate, "general", TriageTierImmediate, "", "", "critical_system_event"
 	}
-	switch action {
-	case routeEventsOnly:
-		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "archived", []events.Event{ev}, now)
-		e.markEventsHandled(ev.ID)
-		return
-	case routeOpsNotify:
-		ch := resolveEventTargetChannel(cfg.Events, ev)
-		_ = e.recordUnreadDigestWithPriorityAt(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "ops_notify", "", []events.Event{ev}, ev.Severity, now)
-		e.markEventsHandled(ev.ID)
-	case routeAttachContext:
-		if matchedTopicID != "" {
-			if top, err := e.store.GetTopic(matchedTopicID); err == nil && top != nil && top.Status == TopicStatusOngoing {
-				e.bindBatchTopicsAndSessions(top.ID, []events.Event{ev})
-				e.appendSilentTopicNote(*top, "event_context", formatEventContextNote([]events.Event{ev}, ""))
-				_ = e.recordSilentActionDigest(top.ChannelID, top.ID, "attach_context", []events.Event{ev})
-				e.markEventsHandled(ev.ID)
-				e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: top.ChannelID, TopicID: top.ID, Data: ev})
-				return
+	if conv, ok := extractConversationPayload(ev); ok && (conv.IsDelegation || conv.Signal == "reconcile_ambiguous") {
+		if conv.Signal == "reconcile_ambiguous" {
+			tCfg := normalizeEventTriageConfig(cfg.Triage)
+			if !e.allowTriageEscalation(tCfg.MaxEscalationsPerHour, now) {
+				return IngressSinkDigest, defaultCh, TriageTierFast, "", "", "escalation_budget_deferred"
 			}
 		}
-		ch := resolveEventTargetChannel(cfg.Events, ev)
-		_ = e.recordUnreadDigestWithPriorityAt(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "attach_fallback", "", []events.Event{ev}, ev.Severity, now)
-		e.markEventsHandled(ev.ID)
-	case routeResolveTopic:
-		if matchedTopicID != "" {
-			if top, err := e.store.GetTopic(matchedTopicID); err == nil && top != nil && top.Status == TopicStatusOngoing {
-				e.bindBatchTopicsAndSessions(top.ID, []events.Event{ev})
-				e.applyEventTopicResolution(ctx, *top, formatEventResolveNote([]events.Event{ev}, ""))
-				_ = e.recordSilentActionDigest(top.ChannelID, top.ID, "resolve_topic", []events.Event{ev})
-				e.markEventsHandled(ev.ID)
-				e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: top.ChannelID, TopicID: top.ID, Data: ev})
-				return
-			}
-		}
-		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "resolve_no_topic", []events.Event{ev}, now)
-		e.markEventsHandled(ev.ID)
-	case routeBatch:
-		e.stageEventToDigestForTriage(ctx, cfg.Events, ev, targetChannel, "route_batch", now)
-	case routeWakeOps:
-		e.enqueueEventTurnWithTopic(ev, targetChannel, matchedTopicID)
-	case routeEscalateGeneral:
-		e.markEventsHandled(ev.ID)
-		if effectiveChannelAlertPolicy(cfg.Events.Alerting, "general").DiscordPing == "opt_in" && !isCriticalSystemEvent(ev) {
-			e.appendSystemChannelNotice("events", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: opt-in mode)_")
-			_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg.Events, ev), "opt_in_suppressed", []events.Event{ev}, now)
-			return
-		}
-		if reason := e.escalationSuppressionReason(cfg.Events, ev, now); reason != "" {
-			e.appendSystemChannelNotice("events", "event:"+ev.Type, formatEventLogLine(ev)+"\n_(suppressed from #general: "+reason+")_")
-			_ = e.recordUnreadDigestWithPriorityAt(ctx, resolveEventTargetChannel(cfg.Events, ev), cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, "escalation_cooldown", "", []events.Event{ev}, ev.Severity, now)
-			return
-		}
-		priority := "normal"
-		if ev.Severity == "critical" {
-			priority = "urgent"
-		}
-		cooldownKey := ev.Type + ":" + cmp.Or(ev.Subject, ev.Actor, ev.Title)
-		_, _ = e.EscalateToGeneral(ctx, cmp.Or(ev.Title, ev.Type), cmp.Or(ev.Summary, ev.Title), priority, cooldownKey)
-		_ = e.recordEscalatedDigest("general", "", 0, "critical_alert", []events.Event{ev})
+		return IngressSinkEscalate, defaultCh, TriageTierImmediate, "", "", "conversation_" + conv.Signal
 	}
+	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	if evType == "agent.handoff" || evType == "conversation.reconcile_ambiguous" {
+		return IngressSinkEscalate, defaultCh, TriageTierImmediate, "", "", evType
+	}
+	if reason, noisy := isStaticNoiseEvent(cfg, ev); noisy {
+		return IngressSinkNoise, "events", "", "", "", reason
+	}
+	if evType == "agent.watch" {
+		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+		newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
+		if newState == "idle" && e.isRecentSessionHandoff(sid, now) {
+			return IngressSinkNoise, "events", "", "", "", "recent_handoff"
+		}
+		return IngressSinkEscalate, defaultCh, TriageTierImmediate, "", "", "agent_watch"
+	}
+	if evType == "agent.transition" {
+		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+		if e.isRecentSessionHandoff(sid, now) {
+			return IngressSinkNoise, "events", "", "", "", "recent_handoff"
+		}
+	}
+	return IngressSinkDigest, defaultCh, "", "", "", "default_digest"
+}
+
+func (e *Engine) executeIngressEscalate(_ context.Context, _ Config, ec *EventContext) (int64, string, error) {
+	ev := ec.Event
+	chID := cmp.Or(strings.TrimSpace(ec.ChannelID), "general")
+	if chID == "events" {
+		chID = "general"
+	}
+	if strings.EqualFold(strings.TrimSpace(ev.Type), "agent.handoff") {
+		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+		e.recordSessionHandoff(sid, ec.Now)
+	}
+	if ec.Reason == "critical_system_event" && chID != "events" {
+		e.appendSystemChannelNotice(chID, "event:"+ev.Type, formatEventLogLine(ev))
+	}
+	actorType := ActorTypeSystem
+	if strings.HasPrefix(ec.Reason, "ingress_rule:") {
+		actorType = ActorTypeRule
+	}
+	inboxID, topicID, enqErr := e.enqueueEventTurnWithProvenance(ev, chID, "", ec.Trusted, ec.UntrustedRefs, ec.Reason, actorType)
+	if enqErr != nil {
+		return 0, "", enqErr
+	}
+	if inboxID > 0 {
+		_ = e.recordEscalatedDigest(chID, topicID, inboxID, ec.Reason, []events.Event{ev})
+	}
+	return inboxID, topicID, nil
 }
 
 func (e *Engine) resumeTopicByID(ch Channel, tid string) string {
@@ -796,21 +575,22 @@ func (e *Engine) recordEnqueuedEventTurnState(ev events.Event, chID, topicID str
 		e.routerMu.Unlock()
 	}
 	if sid != "" && (ev.Type == "agent.handoff" || (ev.Type == "agent.watch" && (watchState == "idle" || watchState == "closed"))) {
-		e.resolveUnreadDigestBySession(sid, "Agent handed off or settled", time.Now())
+		e.resolveOpenDigestBySession(sid, "Agent handed off or settled", time.Now())
 		e.recordSessionHandoff(sid, time.Now())
-		if ev.Type == "agent.watch" && watchState == "idle" {
-			e.recordIdleNotified(ev, time.Now())
-		}
 	}
-	e.markEventsHandled(ev.ID)
 	e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: ev})
 	e.notify()
 }
 
-func (e *Engine) enqueueEventTurnWithTopic(ev events.Event, targetChannel, preferredTopicID string) {
+func (e *Engine) enqueueEventTurnWithProvenance(
+	ev events.Event,
+	targetChannel, preferredTopicID string,
+	trusted bool,
+	untrustedRefs []UntrustedEventRef,
+	reason, actorType string,
+) (int64, string, error) {
 	chID, ch, topicID := e.resolveTargetChannelAndTopic(targetChannel, preferredTopicID, ev)
 	inboxSource, triggerSource := resolveEventInboxSource(ev)
-	trusted := e.isEventTrusted(ev) && !boolVal(ev.Payload["untrusted_event"])
 	if !trusted && inboxSource != "event" {
 		if triggerSource == "" {
 			triggerSource = inboxSource
@@ -823,7 +603,12 @@ func (e *Engine) enqueueEventTurnWithTopic(ev events.Event, targetChannel, prefe
 		}
 	}
 	prompt := buildEventInboxPromptWithTrust(ev, chID, topicID != "", trusted)
-	dedupe := fmt.Sprintf("ev:%s:%s:%d", ev.Type, cmp.Or(ev.DedupeKey, fmt.Sprint(ev.ID)), time.Now().UTC().UnixNano())
+	dedupe := ""
+	if ev.ID > 0 {
+		dedupe = fmt.Sprintf("ingress:%d", ev.ID)
+	} else {
+		dedupe = fmt.Sprintf("ev:%s:%s:%d", ev.Type, cmp.Or(ev.DedupeKey, fmt.Sprint(time.Now().UTC().UnixNano())), time.Now().UTC().UnixNano())
+	}
 	if ev.Type == "conversation.reconcile_ambiguous" {
 		if customPrompt := strings.TrimSpace(strVal(ev.Payload["prompt"])); customPrompt != "" {
 			prompt = customPrompt
@@ -831,22 +616,35 @@ func (e *Engine) enqueueEventTurnWithTopic(ev events.Event, targetChannel, prefe
 		dedupe = fmt.Sprintf("slackambig:%s:%s", topicID, cmp.Or(strVal(ev.Payload["latest_ts"]), fmt.Sprint(ev.ID)))
 	}
 	payload := map[string]any{
-		"event_id":      ev.ID,
-		"event_type":    ev.Type,
-		"subject":       ev.Subject,
-		"prompt":        prompt,
-		"topic_title":   buildEventTopicTitle([]events.Event{ev}),
-		"topic_summary": buildEventTopicSummary([]events.Event{ev}),
+		"event_id":       ev.ID,
+		"event_type":     ev.Type,
+		"subject":        ev.Subject,
+		"prompt":         prompt,
+		"topic_title":    buildEventTopicTitle([]events.Event{ev}),
+		"topic_summary":  buildEventTopicSummary([]events.Event{ev}),
+		"trigger_source": cmp.Or(triggerSource, reason, "event_escalate"),
+		"trigger_actor":  cmp.Or(actorType, ActorTypeSystem),
 	}
-	setPayloadEventTrust(payload, trusted, resolveEventUntrustedRefs(ev))
+	if ev.ID > 0 {
+		payload["trigger_event_ids"] = []int64{ev.ID}
+	}
+	if ev.Severity == "critical" {
+		payload["critical_system_alert"] = true
+	}
+	setPayloadEventTrust(payload, trusted, untrustedRefs)
 	if triggerSource != "" {
 		payload["source"] = triggerSource
 	}
 	e.attachEventBindings(topicID, ev, payload)
-	if inboxEv, ins, err := e.store.EnqueueInboxTopic(chID, topicID, inboxSource, dedupe, payload, ""); err == nil && ins {
-		_ = e.recordEscalatedDigest(chID, topicID, inboxEv.ID, "event:"+inboxSource, []events.Event{ev})
-		e.recordEnqueuedEventTurnState(ev, chID, topicID)
+	inboxEv, ins, err := e.store.EnqueueInboxTopic(chID, topicID, inboxSource, dedupe, payload, "")
+	if err != nil {
+		return 0, topicID, err
 	}
+	if ins {
+		e.recordEnqueuedEventTurnState(ev, chID, topicID)
+		return inboxEv.ID, topicID, nil
+	}
+	return 0, topicID, nil
 }
 
 func buildHandoffInboxPrompt(ev events.Event, channelID string, resumedTopic bool) string {
@@ -1179,24 +977,6 @@ func inQuietHours(cfg EventsConfig, now time.Time) bool {
 	return curMin >= startMin || curMin < endMin
 }
 
-func (e *Engine) escalationSuppressionReason(cfg EventsConfig, ev events.Event, now time.Time) string {
-	if ev.Severity == "critical" {
-		return ""
-	}
-	cooldown := time.Duration(cfg.EscalationCooldownMinutes) * time.Minute
-	if cooldown <= 0 {
-		return ""
-	}
-	key := ev.Type + ":" + cmp.Or(ev.Subject, ev.Actor, ev.Title)
-	e.routerMu.Lock()
-	last := e.lastEscalate[key]
-	e.routerMu.Unlock()
-	if !last.IsZero() && now.UTC().Sub(last) < cooldown {
-		return fmt.Sprintf("cooldown (%s remaining)", (cooldown - now.UTC().Sub(last)).Round(time.Second))
-	}
-	return ""
-}
-
 type sweepAgentSnapshot struct {
 	SessionID       string                 `json:"session_id"`
 	Device          string                 `json:"device"`
@@ -1238,7 +1018,7 @@ func (e *Engine) listSweepAgentSnapshots() ([]sweepAgentSnapshot, error) {
 	return snaps, nil
 }
 
-func (e *Engine) runEventSweeps(ctx context.Context, now time.Time, tickCount int) {
+func (e *Engine) runEventSweeps(_ context.Context, now time.Time, tickCount int) {
 	if e == nil || e.deps == nil {
 		return
 	}
@@ -1250,9 +1030,11 @@ func (e *Engine) runEventSweeps(ctx context.Context, now time.Time, tickCount in
 	}
 	snaps, _ := e.listSweepAgentSnapshots()
 	e.sweepWaitingAgentsFromSnapshots(cfg.Events, snaps, now)
-	e.sweepSettledIdleSessions(ctx, cfg.Events, snaps, now)
 	if tickCount%120 == 1 {
 		e.sweepExpiringCerts(now)
+	}
+	if tickCount%720 == 0 {
+		e.pruneOldDigestsAndDecisions(now)
 	}
 }
 

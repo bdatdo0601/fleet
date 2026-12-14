@@ -131,30 +131,28 @@ type AttentionTopicItem struct {
 
 // AttentionCounts holds summary counters for the unified Attention Inbox.
 type AttentionCounts struct {
-	Total           int `json:"total"`
-	UnreadDigest    int `json:"unread_digest"`
-	ReadDigest      int `json:"read_digest"`
-	EscalatedDigest int `json:"escalated_digest"`
-	HandledDigest   int `json:"handled_digest"`
-	NoiseDigest     int `json:"noise_digest"`
-	WaitingAgents   int `json:"waiting_agents"`
-	IdleAgents      int `json:"idle_agents"`
-	Topics          int `json:"topics"`
-	Approvals       int `json:"approvals"`
-	QueuedInbox     int `json:"queued_inbox"`
-	RunningInbox    int `json:"running_inbox"`
+	Total               int `json:"total"`
+	OpenDigest          int `json:"open_digest"`
+	NotifiedDigest      int `json:"notified_digest"`
+	InvestigatingDigest int `json:"investigating_digest"`
+	HandledDigest       int `json:"handled_digest"`
+	NoiseDigest         int `json:"noise_digest"`
+	WaitingAgents       int `json:"waiting_agents"`
+	IdleAgents          int `json:"idle_agents"`
+	Topics              int `json:"topics"`
+	Approvals           int `json:"approvals"`
+	QueuedInbox         int `json:"queued_inbox"`
+	RunningInbox        int `json:"running_inbox"`
 }
 
-// AttentionFeed aggregates live agent attention items, digest cards, action topics, approvals, active mutes, and notify jobs.
+// AttentionFeed aggregates live agent attention items, digest cards, action topics, approvals, and active mutes.
 type AttentionFeed struct {
-	Agents            []AttentionAgentItem `json:"agents"`
-	Digest            []DigestItem         `json:"digest"`
-	Topics            []AttentionTopicItem `json:"topics"`
-	Approvals         []Approval           `json:"approvals"`
-	Mutes             []EventMuteRule      `json:"mutes"`
-	NotifyJobs        []NotifyJob          `json:"notify_jobs"`
-	RetiredNotifyJobs []NotifyJob          `json:"retired_notify_jobs,omitempty"`
-	Counts            AttentionCounts      `json:"counts"`
+	Agents    []AttentionAgentItem `json:"agents"`
+	Digest    []DigestItem         `json:"digest"`
+	Topics    []AttentionTopicItem `json:"topics"`
+	Approvals []Approval           `json:"approvals"`
+	Mutes     []EventMuteRule      `json:"mutes"`
+	Counts    AttentionCounts      `json:"counts"`
 }
 
 func (e *Engine) loadAttentionSessionAcksLocked(now time.Time) map[string]attentionSessionAck {
@@ -440,47 +438,35 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 	if mutes == nil {
 		mutes = []EventMuteRule{}
 	}
-	allJobs, _ := e.ListNotifyJobs(true)
-	activeJobs := []NotifyJob{}
-	var retiredJobs []NotifyJob
-	for _, j := range allJobs {
-		if j.Status == NotifyJobStatusActive {
-			activeJobs = append(activeJobs, j)
-		} else if len(retiredJobs) < 10 {
-			retiredJobs = append(retiredJobs, j)
-		}
-	}
-	digestItems, _ := e.ListDigestItems(DigestStatusUnread, "", "", 40)
+	digestItems, _ := e.ListDigestItems(DigestStatusOpen, "", "", 40)
 	if digestItems == nil {
 		digestItems = []DigestItem{}
 	}
-	unreadDigest := e.store.CountUnreadDigestItems()
-	readDigest := e.store.CountReadDigestItems()
-	escalatedDigest := e.store.CountDigestItemsByStatus(DigestStatusEscalated)
+	openDigest := e.store.CountOpenDigestItems()
+	notifiedDigest := e.store.CountDigestItemsByStatus(DigestStatusNotified)
+	investigatingDigest := e.store.CountDigestItemsByStatus(DigestStatusInvestigating)
 	handledDigest := e.store.CountDigestItemsByStatus(DigestStatusHandled)
 	noiseDigest := e.store.CountDigestItemsByStatus(DigestStatusNoise)
 	inboxCounts := e.store.InboxStatusCounts()
 	return AttentionFeed{
-		Agents:            agentItems,
-		Digest:            digestItems,
-		Topics:            topicItems,
-		Approvals:         approvals,
-		Mutes:             mutes,
-		NotifyJobs:        activeJobs,
-		RetiredNotifyJobs: retiredJobs,
+		Agents:    agentItems,
+		Digest:    digestItems,
+		Topics:    topicItems,
+		Approvals: approvals,
+		Mutes:     mutes,
 		Counts: AttentionCounts{
-			Total:           waitingCount + idleCount + len(topicItems) + len(approvals) + unreadDigest,
-			UnreadDigest:    unreadDigest,
-			ReadDigest:      readDigest,
-			EscalatedDigest: escalatedDigest,
-			HandledDigest:   handledDigest,
-			NoiseDigest:     noiseDigest,
-			WaitingAgents:   waitingCount,
-			IdleAgents:      idleCount,
-			Topics:          len(topicItems),
-			Approvals:       len(approvals),
-			QueuedInbox:     inboxCounts["queued"],
-			RunningInbox:    inboxCounts["running"],
+			Total:               waitingCount + idleCount + len(topicItems) + len(approvals) + openDigest,
+			OpenDigest:          openDigest,
+			NotifiedDigest:      notifiedDigest,
+			InvestigatingDigest: investigatingDigest,
+			HandledDigest:       handledDigest,
+			NoiseDigest:         noiseDigest,
+			WaitingAgents:       waitingCount,
+			IdleAgents:          idleCount,
+			Topics:              len(topicItems),
+			Approvals:           len(approvals),
+			QueuedInbox:         inboxCounts["queued"],
+			RunningInbox:        inboxCounts["running"],
 		},
 	}, nil
 }
@@ -502,14 +488,6 @@ func (e *Engine) PublishAttentionUpdated(kind, sessionID, state string) {
 	cleanState := strings.ToLower(strings.TrimSpace(state))
 	if cleanState != "" {
 		data["state"] = cleanState
-	}
-	if cleanKind == "agent" && cleanSID != "" {
-		switch cleanState {
-		case "working", "waiting_permission", "waiting_question":
-			e.markSessionTurnActive(cleanSID)
-		case "closed":
-			e.clearIdleNotifyState(cleanSID)
-		}
 	}
 	e.publishEvent(StreamEvent{
 		Type: "attention_updated",

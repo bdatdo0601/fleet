@@ -17,7 +17,6 @@ import {
   type NormalizedScheduleItem,
   type NormalizedSchedulesResult,
   type RawBuiltinScheduleRecord,
-  type RawNotifyJobRecord,
   type RawTimerRecord,
   type RawWatchRecord,
   SCHEDULE_FILTER_CHIPS,
@@ -42,7 +41,6 @@ export {
   type NormalizedSchedulesResult,
   parseCronToPreset,
   type RawBuiltinScheduleRecord,
-  type RawNotifyJobRecord,
   type RawTimerRecord,
   type RawWatchRecord,
   SCHEDULE_FILTER_CHIPS,
@@ -53,18 +51,6 @@ export {
 
 function isArrayOf<T>(value: readonly T[] | null | undefined): value is readonly T[] {
   return Array.isArray(value);
-}
-
-function formatNotifyScheduleCadence(job: RawNotifyJobRecord) {
-  const mode = (job.mode || 'schedule').toLowerCase();
-  const sec = job.interval_seconds ?? 0;
-  const cad = sec > 0 ? `Every ${formatDuration(sec)}` : 'Scheduled';
-
-  if (mode === 'hybrid') {
-    return `Events + ${cad}`;
-  }
-
-  return job.always_notify ? `${cad} (summary)` : cad;
 }
 
 function formatTimerCadence(t: RawTimerRecord, subkind: string, serverTZAbbr: string) {
@@ -117,90 +103,6 @@ function normalizeTimerItem(t: RawTimerRecord, serverTZAbbr: string) {
     fire_at: orStr(t.fire_at),
     cadence: formatTimerCadence(t, subkind, serverTZAbbr),
     raw: t,
-  } satisfies NormalizedScheduleItem;
-}
-
-function normalizeNotifyJobItem(j: RawNotifyJobRecord) {
-  const status = orStr(j.status, 'active').toLowerCase();
-
-  return {
-    kind: 'notify_job',
-    subkind: orStr(j.mode, 'schedule').toLowerCase(),
-    id: j.id,
-    title: orStr(j.title, j.id),
-    description: orStr(j.description),
-    channel_id: orStr(j.channel_id, 'general'),
-    topic_id: orStr(j.topic_id),
-    topic_slug: '',
-    topic_title: '',
-    enabled: status === 'active',
-    status,
-    next_run_at: orStr(j.next_check_at),
-    last_run_at: orStr(j.last_checked_at, orStr(j.last_matched_at)),
-    updated_at: orStr(j.updated_at, orStr(j.created_at)),
-    run_count: orNum(j.trigger_count),
-    max_runs: 0,
-    expires_at: orStr(j.expires_at),
-    model: '',
-    cron_expr: '',
-    interval_seconds: orNum(j.interval_seconds),
-    priority: orStr(j.priority, 'normal'),
-    always_notify: Boolean(j.always_notify),
-    indefinite: Boolean(j.indefinite),
-    match_query: orStr(j.match_query),
-    evaluator: orStr(j.evaluator),
-    debounce_seconds: orNum(j.debounce_seconds),
-    auto_complete: Boolean(j.auto_complete),
-    cadence: formatNotifyScheduleCadence(j),
-    raw: j,
-  } satisfies NormalizedScheduleItem;
-}
-
-function formatEventRuleCadence(j: RawNotifyJobRecord) {
-  const cadenceParts = ['Event rule'];
-
-  if (j.evaluator) {
-    cadenceParts.push(j.evaluator);
-  }
-
-  if (orNum(j.debounce_seconds) > 0) {
-    cadenceParts.push(`debounce ${j.debounce_seconds}s`);
-  }
-
-  return cadenceParts.join(' · ');
-}
-
-function normalizeEventRuleItem(j: RawNotifyJobRecord) {
-  const status = orStr(j.status, 'active').toLowerCase();
-
-  return {
-    kind: 'event_rule',
-    subkind: orStr(j.evaluator, orStr(j.routing_action, 'event')).toLowerCase(),
-    id: j.id,
-    title: orStr(j.title, j.id),
-    description: orStr(j.description),
-    channel_id: orStr(j.channel_id, 'general'),
-    topic_id: orStr(j.topic_id),
-    topic_slug: '',
-    topic_title: '',
-    enabled: status === 'active',
-    status,
-    next_run_at: '',
-    last_run_at: orStr(j.last_matched_at),
-    updated_at: orStr(j.updated_at, orStr(j.created_at)),
-    run_count: orNum(j.trigger_count),
-    max_runs: j.auto_complete ? 1 : 0,
-    expires_at: orStr(j.expires_at),
-    model: '',
-    cron_expr: '',
-    interval_seconds: 0,
-    priority: orStr(j.priority, 'normal'),
-    match_query: orStr(j.match_query),
-    evaluator: orStr(j.evaluator),
-    debounce_seconds: orNum(j.debounce_seconds),
-    auto_complete: Boolean(j.auto_complete),
-    cadence: formatEventRuleCadence(j),
-    raw: j,
   } satisfies NormalizedScheduleItem;
 }
 
@@ -327,8 +229,6 @@ export function normalizeScheduleItems(payload: SchedulesPayload | null | undefi
   const inactive: NormalizedScheduleItem[] = [];
 
   appendNormalizedGroup(src.timers, (t) => normalizeTimerItem(t, serverTZAbbr), active, inactive);
-  appendNormalizedGroup(src.notify_jobs, normalizeNotifyJobItem, active, inactive);
-  appendNormalizedGroup(src.event_rules, normalizeEventRuleItem, active, inactive);
   appendNormalizedGroup(src.watches, normalizeWatchItem, active, inactive);
   appendNormalizedGroup(src.builtin, normalizeBuiltinItem, active, inactive);
 
@@ -339,7 +239,7 @@ export function normalizeScheduleItems(payload: SchedulesPayload | null | undefi
 }
 
 /**
- * Filter normalized schedule items by category chip ("all" | "timer" | "notify_job" | "event_rule" | "watch" | "builtin") and query string.
+ * Filter normalized schedule items by category chip ("all" | "timer" | "watch" | "builtin") and query string.
  */
 export function filterScheduleItems<T extends NormalizedScheduleItem>(
   items: readonly T[] | null | undefined,
@@ -419,9 +319,7 @@ export function toDatetimeLocalValue(isoStr: string | null | undefined) {
 /**
  * Compute concise badge label for a normalized schedule item.
  */
-export function kindBadgeLabel(
-  item: Pick<NormalizedScheduleItem, 'kind' | 'subkind' | 'evaluator'>
-) {
+export function kindBadgeLabel(item: Pick<NormalizedScheduleItem, 'kind' | 'subkind'>) {
   if (item.kind === 'timer') {
     if (item.subkind === 'cron') {
       return 'Cron';
@@ -434,14 +332,6 @@ export function kindBadgeLabel(
     return 'Interval';
   }
 
-  if (item.kind === 'notify_job') {
-    return item.subkind === 'hybrid' ? 'Hybrid Notify' : 'Notify';
-  }
-
-  if (item.kind === 'event_rule') {
-    return item.evaluator ? `Rule (${item.evaluator})` : 'Event Rule';
-  }
-
   if (item.kind === 'watch') {
     return item.subkind === 'once' ? 'Watch (1x)' : 'Watch';
   }
@@ -452,15 +342,9 @@ export function kindBadgeLabel(
 /**
  * Compute status dot CSS class for a schedule item.
  */
-export function scheduleDotClass(
-  item: Pick<NormalizedScheduleItem, 'enabled' | 'kind' | 'priority'>
-) {
+export function scheduleDotClass(item: Pick<NormalizedScheduleItem, 'enabled'>) {
   if (!item.enabled) {
     return 'topic-dot topic-dot-archived';
-  }
-
-  if (item.kind === 'notify_job' && item.priority === 'urgent') {
-    return 'topic-dot topic-dot-needs';
   }
 
   return 'topic-dot topic-dot-open';

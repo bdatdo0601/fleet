@@ -179,12 +179,6 @@ func (e *Engine) mirrorTriageBriefingToDiscord(ctx context.Context, msg Message,
 		return false, false
 	}
 	silent := dec.Silent
-	if !silent && msg.ChannelID == "general" && !hasUrgent {
-		pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
-		if !e.allowGeneralPing(pCfg.MaxGeneralPingsHour, now) {
-			silent = true
-		}
-	}
 	loud = !silent
 	if !cfg.Discord.Enabled {
 		return false, loud

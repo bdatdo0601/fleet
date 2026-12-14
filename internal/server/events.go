@@ -9,22 +9,34 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
+// EventWithDecision decorates an Event with its latest assistant filter/triage/HITL decision.
+type EventWithDecision struct {
+	events.Event
+	Decision *assistant.EventDecision `json:"decision,omitempty"`
+}
+
 func registerEventRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	bridge *AssistantBridge,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/events", route(false, handleListEvents(fleet)))
+	mux.HandleFunc("GET /v1/events", route(false, handleListEvents(fleet, bridge)))
 	mux.HandleFunc("POST /v1/events", route(false, handlePublishEvent(fleet)))
 	mux.HandleFunc("GET /v1/events/stream", route(false, handleEventSSE(fleet)))
+	mux.HandleFunc("GET /v1/events/schema", route(false, handleGetEventSchema()))
+	mux.HandleFunc("GET /v1/events/dead", route(true, handleListDeadEvents(fleet)))
+	mux.HandleFunc("POST /v1/events/dead/{id}/replay", route(true, handleReplayDeadEvent(fleet)))
+	mux.HandleFunc("POST /v1/events/dead/{id}/discard", route(true, handleDiscardDeadEvent(fleet)))
 }
 
-func handleListEvents(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+func handleListEvents(fleet *core.Fleet, bridge *AssistantBridge) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		if fleet.Events == nil {
 			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
@@ -60,8 +72,25 @@ func handleListEvents(fleet *core.Fleet) func(http.ResponseWriter, *http.Request
 		if list == nil {
 			list = []events.Event{}
 		}
+		var decisions map[int64]assistant.EventDecision
+		if core.IsAdmin(c) && bridge != nil && len(list) > 0 {
+			ids := make([]int64, len(list))
+			for i, ev := range list {
+				ids[i] = ev.ID
+			}
+			decisions = bridge.LatestEventDecisions(r.Context(), ids)
+		}
+		out := make([]EventWithDecision, len(list))
+		for i, ev := range list {
+			item := EventWithDecision{Event: ev}
+			if dec, ok := decisions[ev.ID]; ok {
+				cp := dec
+				item.Decision = &cp
+			}
+			out[i] = item
+		}
 		resp := map[string]any{
-			"events":   list,
+			"events":   out,
 			"has_more": hasMore,
 		}
 		if hasMore && afterID == 0 && len(list) > 0 {
@@ -197,5 +226,160 @@ func handleEventSSE(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, 
 		sub := fleet.Events.Subscribe()
 		defer fleet.Events.Unsubscribe(sub)
 		return serveEventSSE(w, r, c, sub, 25*time.Second)
+	}
+}
+
+func handleGetEventSchema() func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(events.EventSchemaJSON())
+		return nil
+	}
+}
+
+func handleListDeadEvents(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if fleet.Events == nil {
+			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
+		}
+		q := r.URL.Query()
+		var beforeID int64
+		if raw := strings.TrimSpace(q.Get("before_id")); raw != "" {
+			if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+				beforeID = n
+			}
+		}
+		limit := queryInt(r, "limit")
+		if limit <= 0 || limit > 200 {
+			limit = 50
+		}
+		list, err := fleet.Events.ListDeadEvents(events.DeadEventFilter{
+			Status:   strings.TrimSpace(q.Get("status")),
+			Stage:    strings.TrimSpace(q.Get("stage")),
+			Consumer: strings.TrimSpace(q.Get("consumer")),
+			BeforeID: beforeID,
+			Limit:    limit + 1,
+		})
+		if err != nil {
+			return err
+		}
+		hasMore := len(list) > limit
+		if hasMore {
+			list = list[:limit]
+		}
+		resp := map[string]any{
+			"dead_events": list,
+			"has_more":    hasMore,
+		}
+		if hasMore && len(list) > 0 {
+			resp["next_before_id"] = list[len(list)-1].ID
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return nil
+	}
+}
+
+func handleReplayDeadEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if fleet.Events == nil {
+			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
+		}
+		id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+		if err != nil || id <= 0 {
+			return &core.FleetError{Msg: "invalid dead event id", Status: http.StatusBadRequest}
+		}
+		var req struct {
+			Note string `json:"note"`
+		}
+		if r.ContentLength != 0 {
+			if err := readJSONBody(w, r, &req); err != nil {
+				return err
+			}
+		}
+		row, err := fleet.Events.GetDeadEvent(id)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			return &core.FleetError{Msg: "dead event not found", Status: http.StatusNotFound}
+		}
+		ev := events.Event{
+			Type:      cmp.Or(strings.TrimSpace(row.EventType), "external.replayed"),
+			Severity:  "info",
+			Source:    cmp.Or(strings.TrimSpace(row.Source), "dlq_replay"),
+			Subject:   fmt.Sprintf("dlq:%d", row.ID),
+			Title:     cmp.Or(strings.TrimSpace(row.EventType), "Replayed dead event"),
+			Summary:   fmt.Sprintf("Replayed dead_event #%d (%s)", row.ID, row.ErrorCode),
+			DedupeKey: fmt.Sprintf("dlq-replay:%d:%d", row.ID, time.Now().UTC().UnixNano()),
+		}
+		if row.RawEventID > 0 {
+			if found, lErr := fleet.Events.List(events.Filter{ID: row.RawEventID, Limit: 1}); lErr == nil && len(found) > 0 {
+				ev = found[0]
+				ev.ID = 0
+				ev.CreatedAt = ""
+				ev.DedupeKey = fmt.Sprintf("dlq-replay:%d:%d", row.ID, time.Now().UTC().UnixNano())
+			}
+		} else if strings.TrimSpace(row.RawPayloadJSON) != "" {
+			var parsed events.Event
+			if json.Unmarshal([]byte(row.RawPayloadJSON), &parsed) == nil && (parsed.Type != "" || parsed.Title != "" || len(parsed.Payload) > 0) {
+				ev = parsed
+				ev.ID = 0
+				ev.CreatedAt = ""
+				ev.Type = cmp.Or(ev.Type, row.EventType, "external.replayed")
+				ev.Source = cmp.Or(ev.Source, row.Source, "dlq_replay")
+				ev.Title = cmp.Or(ev.Title, row.EventType, "Replayed dead event")
+				ev.DedupeKey = fmt.Sprintf("dlq-replay:%d:%d", row.ID, time.Now().UTC().UnixNano())
+			} else {
+				var rawMap map[string]any
+				_ = json.Unmarshal([]byte(row.RawPayloadJSON), &rawMap)
+				if rawMap != nil {
+					ev.Payload = rawMap
+				}
+			}
+		}
+		if norm, nErr := events.ValidateEventNormalized(ev); nErr == nil {
+			ev = norm
+		}
+		pubEv, _, pubErr := fleet.Events.Publish(ev)
+		if pubErr != nil {
+			return pubErr
+		}
+		updated, err := fleet.Events.MarkDeadEventStatus(row.ID, events.DeadEventStatusReplayed, cmp.Or(strings.TrimSpace(req.Note), "Replayed onto event bus"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"dead_event":     updated,
+			"replayed_event": pubEv,
+		})
+		return nil
+	}
+}
+
+func handleDiscardDeadEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if fleet.Events == nil {
+			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
+		}
+		id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+		if err != nil || id <= 0 {
+			return &core.FleetError{Msg: "invalid dead event id", Status: http.StatusBadRequest}
+		}
+		var req struct {
+			Note string `json:"note"`
+		}
+		if r.ContentLength != 0 {
+			if err := readJSONBody(w, r, &req); err != nil {
+				return err
+			}
+		}
+		updated, err := fleet.Events.MarkDeadEventStatus(id, events.DeadEventStatusDiscarded, cmp.Or(strings.TrimSpace(req.Note), "Discarded"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dead_event": updated})
+		return nil
 	}
 }

@@ -127,9 +127,11 @@ export interface ReceiptAckState {
 }
 
 export interface UntrustedEventRef {
+  event_id?: number;
   source: string;
   type: string;
   actor?: string;
+  trust_source?: string;
 }
 
 export interface ApprovalRecord {
@@ -144,6 +146,13 @@ export interface ApprovalRecord {
   web_only?: boolean;
   untrusted_turn?: boolean;
   untrusted_events?: UntrustedEventRef[];
+  hitl_reason?: string;
+  hitl_rule?: string;
+  hitl_effect_class?: string;
+  trigger_source?: string;
+  trigger_actor?: string;
+  trigger_digest_id?: string;
+  trigger_event_ids?: number[];
   created_at?: string;
   mcp_server?: string;
   command?: string;
@@ -352,6 +361,9 @@ export interface DigestItem {
   trusted?: boolean;
   reviewed_event_count?: number;
   last_reviewed_at?: string;
+  revision?: number;
+  reviewed_revision?: number;
+  hold_count?: number;
   hold_until?: string;
   triage_note?: string;
   briefing_message_id?: number;
@@ -364,11 +376,11 @@ export interface DigestItem {
 
 export interface DigestPageResponse {
   items: DigestItem[];
-  unread_count: number;
-  read_count: number;
-  escalated_count?: number;
-  handled_count?: number;
-  noise_count?: number;
+  open_count: number;
+  notified_count?: number;
+  investigating_count?: number;
+  handled_count: number;
+  noise_count: number;
   has_more: boolean;
   next_cursor?: string;
 }
@@ -383,33 +395,6 @@ export interface MuteRule {
   scope?: string;
   source?: string;
   kind?: string;
-}
-
-export interface NotifyJob {
-  id: string;
-  title: string;
-  description?: string;
-  mode?: string;
-  routing_action?: string;
-  evaluator?: string;
-  match_query?: string;
-  topic_id?: string;
-  sources?: string[];
-  channel_id?: string;
-  priority?: string;
-  interval_seconds?: number;
-  debounce_seconds?: number;
-  always_notify?: boolean;
-  auto_complete?: boolean;
-  auto_expire?: boolean;
-  indefinite?: boolean;
-  expires_at?: string;
-  status?: string;
-  status_reason?: string;
-  trigger_count?: number;
-  last_matched_at?: string;
-  next_check_at?: string;
-  updated_at?: string;
 }
 
 export interface InboxQueueItem {
@@ -445,22 +430,27 @@ export interface AttentionFeed {
   approvals?: ApprovalRecord[];
   digest?: DigestItem[];
   mutes?: MuteRule[];
-  notify_jobs?: NotifyJob[];
-  retired_notify_jobs?: NotifyJob[];
   counts?: {
     total?: number;
     waiting_agents?: number;
     idle_agents?: number;
     topics?: number;
     approvals?: number;
-    unread_digest?: number;
-    read_digest?: number;
-    escalated_digest?: number;
+    open_digest?: number;
+    notified_digest?: number;
+    investigating_digest?: number;
     handled_digest?: number;
     noise_digest?: number;
     queued_inbox?: number;
     running_inbox?: number;
   };
+}
+
+export interface EventTraceReport {
+  raw_events?: import('./triageTypes').FleetEvent[];
+  digest?: DigestItem | null;
+  decisions: import('./triageTypes').EventDecision[];
+  approvals?: ApprovalRecord[];
 }
 
 export interface ChatWidget {
@@ -534,4 +524,10 @@ export interface ModalOptions {
   onClose?: () => void;
 }
 
-export type { EventsListResponse, FleetEvent } from './triageTypes';
+export type {
+  DeadEvent,
+  DeadEventsListResponse,
+  EventDecision,
+  EventsListResponse,
+  FleetEvent,
+} from './triageTypes';

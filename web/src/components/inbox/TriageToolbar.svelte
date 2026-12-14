@@ -94,8 +94,11 @@
       [status.direct_notified_count, "briefed"],
       [status.investigated_count, "investigated"],
       [status.held_count, "held"],
-      [status.pending_unread_count, "pending"],
+      [status.open_count, "open"],
+      [status.ready_count, "ready"],
       [status.settling_count, "settling"],
+      [status.stale_conflicts_count, "cas conflicts"],
+      [status.dead_events_count, "dead events"],
     ];
 
     const parts = [head];
@@ -118,11 +121,7 @@
       <strong class="text-[13px] text-text">Triage</strong>
       {#if status}
         <Badge
-          text={status.enabled
-            ? status.mode === "interval"
-              ? `Every ${status.interval_minutes}m`
-              : "Debounce"
-            : "Paused"}
+          text={status.enabled ? "EDF Debounce" : "Paused"}
           variant={status.enabled ? "ok" : "neutral"}
         />
       {/if}

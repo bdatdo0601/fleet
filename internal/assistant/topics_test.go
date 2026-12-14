@@ -1419,7 +1419,7 @@ func TestListAllTopicsAcrossChannels(t *testing.T) {
 	}
 }
 
-func TestCrossChannelMergeBatchMoveAndNotifyJobSync(t *testing.T) {
+func TestCrossChannelMergeBatchMove(t *testing.T) {
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
 	if err != nil {
@@ -1456,18 +1456,6 @@ func TestCrossChannelMergeBatchMoveAndNotifyJobSync(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	njFinite, err := eng.CreateNotifyJob(NotifyJob{
-		Title: "Finite Job", Description: "Watch CI", Mode: NotifyJobModeEvent, ChannelID: "general", TopicID: srcGen.ID,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	njIndef, err := eng.CreateNotifyJob(NotifyJob{
-		Title: "Indefinite Job", Description: "Always watch", Mode: NotifyJobModeEvent, ChannelID: "work", TopicID: dstWork.ID, Indefinite: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	_ = eng.store.UpsertAuthGrant(AuthGrant{
 		ChannelID: "general", TopicID: srcGen.ID, Domain: "vault", ContextEpoch: 1, Mode: AuthGrantModeTopic,
 	})
@@ -1496,10 +1484,6 @@ func TestCrossChannelMergeBatchMoveAndNotifyJobSync(t *testing.T) {
 	if qErr := eng.store.db.QueryRow(`SELECT channel_id, topic_id FROM assistant_runs WHERE id = ?`, run1.ID).Scan(&runCh, &runTop); qErr != nil || runTop != dstWork.ID || runCh != "work" {
 		t.Fatalf("expected run moved to work/%s, got %s/%s err=%v", dstWork.ID, runCh, runTop, qErr)
 	}
-	gotJob, _ := eng.store.GetNotifyJob(njFinite.ID)
-	if gotJob.TopicID != dstWork.ID || gotJob.ChannelID != "work" {
-		t.Fatalf("expected notify job moved to work/%s, got %+v", dstWork.ID, gotJob)
-	}
 	if activeAuth, _, _ := eng.store.GetActiveAuthGrant("work", dstWork.ID, "vault", 1, time.Now().UTC()); activeAuth != nil {
 		t.Fatalf("expected source auth grant NOT widened onto target topic, got %+v", activeAuth)
 	}
@@ -1527,20 +1511,11 @@ func TestCrossChannelMergeBatchMoveAndNotifyJobSync(t *testing.T) {
 	if moved.ChannelID != "general" {
 		t.Fatalf("expected moved channel=general, got %+v", moved)
 	}
-	gotJobAfterMove, _ := eng.store.GetNotifyJob(njFinite.ID)
-	if gotJobAfterMove.ChannelID != "general" {
-		t.Fatalf("expected notify job channel moved to general, got %+v", gotJobAfterMove)
-	}
 
-	// Closing topic retires non-indefinite notify job while preserving indefinite=true job.
+	// Closing topic works cleanly across moved topic.
 	done := TopicStatusDone
 	if _, err := eng.UpdateChannelTopic(t.Context(), dstWork.ID, TopicPatch{Status: &done}); err != nil {
 		t.Fatalf("UpdateChannelTopic(done) failed: %v", err)
-	}
-	retiredJob, _ := eng.store.GetNotifyJob(njFinite.ID)
-	keptJob, _ := eng.store.GetNotifyJob(njIndef.ID)
-	if retiredJob.Status != NotifyJobStatusCompleted || keptJob.Status != NotifyJobStatusActive {
-		t.Fatalf("expected finite job completed and indefinite job active, got finite=%s indef=%s", retiredJob.Status, keptJob.Status)
 	}
 }
 

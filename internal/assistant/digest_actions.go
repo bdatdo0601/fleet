@@ -175,7 +175,17 @@ func (e *Engine) execDigestDone(ctx context.Context, item *DigestItem, chID, cle
 	if err != nil {
 		return nil, err
 	}
-	patKey := streamPatternKey(item.Category, "", item.Repo, "", item.Subject)
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		DigestID:  updated.ID,
+		Stage:     DecisionStageUser,
+		Outcome:   "handled",
+		ActorType: ActorTypeUser,
+		ActorID:   "user",
+		Reason:    cmp.Or(cleanNote, "Marked done"),
+		ChannelID: chID,
+		CreatedAt: nowISO,
+	})
+	patKey := streamPatternKey(item.Category, "", item.Repo, item.Subject)
 	_ = e.store.RecordStreamFeedback(patKey, item.Category, "", "dismiss", chID, cleanNote, nowISO)
 	e.signalReceiptKeys(receiptKey("digest", updated.ID))
 	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "done", "", "", "", ""); updatedMsg != nil {
@@ -193,7 +203,7 @@ func (e *Engine) execDigestSnooze(ctx context.Context, item *DigestItem, snoozeH
 	snoozeHours = min(snoozeHours, 168)
 	holdUntil := formatTimerUTC(now.UTC().Add(time.Duration(snoozeHours) * time.Hour))
 	updated, err := e.store.UpdateDigestItemTriage(item.ID, TriageDigestUpdate{
-		Status:             DigestStatusUnread,
+		Status:             DigestStatusOpen,
 		TriageNote:         cmp.Or(cleanNote, fmt.Sprintf("Snoozed for %dh", snoozeHours)),
 		HoldUntil:          holdUntil,
 		ReviewedEventCount: item.EventCount,
@@ -203,6 +213,16 @@ func (e *Engine) execDigestSnooze(ctx context.Context, item *DigestItem, snoozeH
 	if err != nil {
 		return nil, err
 	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		DigestID:  updated.ID,
+		Stage:     DecisionStageUser,
+		Outcome:   "hold",
+		ActorType: ActorTypeUser,
+		ActorID:   "user",
+		Reason:    cmp.Or(cleanNote, fmt.Sprintf("Snoozed for %dh", snoozeHours)),
+		ChannelID: updated.SuggestedChannel,
+		CreatedAt: nowISO,
+	})
 	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "snoozed", "", "", "", holdUntil); updatedMsg != nil {
 		e.syncDiscordWidgetActionsAsync(ctx, []Message{*updatedMsg}, "")
 	}
@@ -234,7 +254,7 @@ func (e *Engine) execDigestOpenThread(ctx context.Context, item *DigestItem, chI
 		e.attachDigestBindings(topicID, item)
 	}
 	updated, err := e.store.UpdateDigestItemTriage(item.ID, TriageDigestUpdate{
-		Status:             DigestStatusEscalated,
+		Status:             DigestStatusInvestigating,
 		SuggestedChannel:   ch.ID,
 		EscalatedChannel:   ch.ID,
 		EscalatedTopicID:   topicID,
@@ -247,8 +267,19 @@ func (e *Engine) execDigestOpenThread(ctx context.Context, item *DigestItem, chI
 	if err != nil {
 		return nil, err
 	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		DigestID:  updated.ID,
+		TopicID:   topicID,
+		Stage:     DecisionStageUser,
+		Outcome:   "open_thread",
+		ActorType: ActorTypeUser,
+		ActorID:   "user",
+		Reason:    cmp.Or(cleanNote, "Opened dedicated thread"),
+		ChannelID: ch.ID,
+		CreatedAt: nowISO,
+	})
 	slug := e.lookupTopicSlug(topicID)
-	patKey := streamPatternKey(item.Category, "", item.Repo, "", item.Subject)
+	patKey := streamPatternKey(item.Category, "", item.Repo, item.Subject)
 	_ = e.store.RecordStreamFeedback(patKey, item.Category, "", "escalate", ch.ID, cleanNote, nowISO)
 	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "opened", ch.ID, topicID, slug, ""); updatedMsg != nil {
 		e.syncDiscordWidgetActionsAsync(ctx, []Message{*updatedMsg}, "")
@@ -381,7 +412,7 @@ func (e *Engine) MuteDigestItem(id string, hours int) (map[string]any, error) {
 		return nil, err
 	}
 	nowISO := registry.NowISO()
-	patKey := streamPatternKey(item.Category, "", item.Repo, "", item.Subject)
+	patKey := streamPatternKey(item.Category, "", item.Repo, item.Subject)
 	_ = e.store.RecordStreamFeedback(patKey, item.Category, "", "mute", item.SuggestedChannel, "", nowISO)
 	updated, err := e.store.MarkDigestItemRead(item.ID, "mute", nowISO)
 	if err != nil {
@@ -414,15 +445,15 @@ func (e *Engine) execFleetDigestListTool(args map[string]any) (any, error) {
 		return nil, err
 	}
 	return map[string]any{
-		"items":           page.Items,
-		"count":           len(page.Items),
-		"unread_count":    page.UnreadCount,
-		"read_count":      page.ReadCount,
-		"escalated_count": page.EscalatedCount,
-		"handled_count":   page.HandledCount,
-		"noise_count":     page.NoiseCount,
-		"has_more":        page.HasMore,
-		"next_cursor":     page.NextCursor,
+		"items":               page.Items,
+		"count":               len(page.Items),
+		"open_count":          page.OpenCount,
+		"notified_count":      page.NotifiedCount,
+		"investigating_count": page.InvestigatingCount,
+		"handled_count":       page.HandledCount,
+		"noise_count":         page.NoiseCount,
+		"has_more":            page.HasMore,
+		"next_cursor":         page.NextCursor,
 	}, nil
 }
 

@@ -22,7 +22,6 @@ export const SSE_EVENT_TYPES = [
   'location_updated',
   'grant_updated',
   'timers_updated',
-  'notify_jobs_updated',
   'digest_updated',
   'triage_updated',
   'outbox',

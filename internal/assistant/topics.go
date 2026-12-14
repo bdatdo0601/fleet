@@ -1101,9 +1101,6 @@ func (e *Engine) updateChannelTopicInternal(ctx context.Context, topicID string,
 				Data:      map[string]any{"action": "deleted", "topic_id": updated.ID},
 			})
 		}
-		if n, _ := e.store.RetireTopicNotifyJobs(updated.ID, "Bound topic closed"); n > 0 {
-			e.publishNotifyJobsUpdated("completed", nil)
-		}
 		if cancelled, cErr := e.store.CancelPendingTopicApprovals(updated.ChannelID, updated.ID, "topic closed"); cErr == nil {
 			e.cancelPendingApprovals(cancelled, "topic closed")
 		}

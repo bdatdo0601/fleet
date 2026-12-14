@@ -20,7 +20,6 @@
     deleteTimerItem,
     deleteWatchItem,
     extractTimerRecord,
-    removeNotifyRuleItem,
     toggleTimerEnabled,
   } from "./schedules/scheduleActions";
 
@@ -58,8 +57,6 @@
 
   let scheduleData = $state<SchedulesPayload>({
     timers: [],
-    notify_jobs: [],
-    event_rules: [],
     watches: [],
     builtin: [],
     counts: { total_active: 0 },
@@ -79,8 +76,6 @@
   const kindCounts = $derived<Record<"all" | ScheduleKind, number>>({
     all: activeItems.length,
     timer: activeItems.filter((i) => i.kind === "timer").length,
-    notify_job: activeItems.filter((i) => i.kind === "notify_job").length,
-    event_rule: activeItems.filter((i) => i.kind === "event_rule").length,
     watch: activeItems.filter((i) => i.kind === "watch").length,
     builtin: activeItems.filter((i) => i.kind === "builtin").length,
   });
@@ -113,7 +108,7 @@
   function applySchedulePayload(res: SchedulesPayload | null | undefined) {
     const nextData: SchedulesPayload = isObjectLike(res)
       ? res
-      : { timers: [], notify_jobs: [], event_rules: [], watches: [], builtin: [] };
+      : { timers: [], watches: [], builtin: [] };
 
     const changed = !(loadedOnce && deepEqual(scheduleData, nextData));
     scheduleData = reconcileValue(scheduleData, nextData);
@@ -208,7 +203,6 @@
   export function handleSSE(type: string) {
     if (
       type === "timers_updated" ||
-      type === "notify_jobs_updated" ||
       type === "watch_created" ||
       type === "watch_deleted" ||
       type === "digest_updated" ||
@@ -274,12 +268,6 @@
 
   async function handleDeleteTimer(item: NormalizedScheduleItem) {
     if (await deleteTimerItem(item)) {
-      await refresh();
-    }
-  }
-
-  async function handleRemoveNotifyRule(item: NormalizedScheduleItem) {
-    if (await removeNotifyRuleItem(item)) {
       await refresh();
     }
   }
@@ -373,7 +361,6 @@
     {onNavigate}
     {onOpenSettings}
     onDeleteTimer={() => void handleDeleteTimer(item)}
-    onRemoveNotifyRule={() => void handleRemoveNotifyRule(item)}
     onDeleteWatch={() => void handleDeleteWatch(item)}
   />
 {/snippet}

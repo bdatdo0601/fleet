@@ -160,9 +160,6 @@ func (e *Engine) closeTopicOnAutoPass(ctx context.Context, t Topic, status, nowI
 				Data:      map[string]any{"action": "deleted", "topic_id": t.ID},
 			})
 		}
-		if n, _ := e.store.RetireTopicNotifyJobs(t.ID, "Bound topic closed"); n > 0 {
-			e.publishNotifyJobsUpdated("completed", nil)
-		}
 		e.clearActiveMCPServers(t.ChannelID, t.ID)
 		reason := "Topic resolved"
 		if status == TopicStatusArchived {

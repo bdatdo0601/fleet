@@ -67,13 +67,12 @@ func (e *Engine) effectiveUntrustedAllowNetwork(cfg Config) bool {
 	return cfg.Sandbox.UntrustedAllowNetwork
 }
 
-func (e *Engine) isEventTrusted(ev events.Event) bool {
+func (e *Engine) evaluateEventTrustWithSource(ev events.Event) (bool, string) {
 	rules := e.effectiveEventTrustRules()
-	trusted, _ := EvaluateEventTrust(rules, ev, func(device string) bool {
+	return EvaluateEventTrust(rules, ev, func(device string) bool {
 		_, tr := e.isTrustedDevice(device)
 		return tr
 	})
-	return trusted
 }
 
 func (e *Engine) isBatchTrusted(batch []events.Event) bool {
@@ -84,11 +83,13 @@ func (e *Engine) isBatchTrusted(batch []events.Event) bool {
 	})
 }
 
-func untrustedEventRefsForEvent(ev events.Event) []UntrustedEventRef {
+func untrustedEventRefsForEvent(ev events.Event, trustSource string) []UntrustedEventRef {
 	return NormalizeUntrustedEventRefs([]UntrustedEventRef{{
-		Source: ev.Source,
-		Type:   ev.Type,
-		Actor:  ev.Actor,
+		EventID:     ev.ID,
+		Source:      ev.Source,
+		Type:        ev.Type,
+		Actor:       ev.Actor,
+		TrustSource: trustSource,
 	}})
 }
 
@@ -98,15 +99,60 @@ func (e *Engine) collectUntrustedEventRefs(evs []events.Event) []UntrustedEventR
 	}
 	refs := make([]UntrustedEventRef, 0, len(evs))
 	for _, ev := range evs {
-		if !e.isEventTrusted(ev) {
+		if trusted, trustSrc := e.evaluateEventTrustWithSource(ev); !trusted {
 			refs = append(refs, UntrustedEventRef{
-				Source: ev.Source,
-				Type:   ev.Type,
-				Actor:  ev.Actor,
+				EventID:     ev.ID,
+				Source:      ev.Source,
+				Type:        ev.Type,
+				Actor:       ev.Actor,
+				TrustSource: trustSrc,
 			})
 		}
 	}
 	return NormalizeUntrustedEventRefs(refs)
+}
+
+func extractTriggerEventIDsFromPayload(payload map[string]any) []int64 {
+	if len(payload) == 0 {
+		return nil
+	}
+	var out []int64
+	seen := make(map[int64]bool)
+	add := func(id int64) {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if raw := payload["trigger_event_ids"]; raw != nil {
+		switch v := raw.(type) {
+		case []int64:
+			for _, id := range v {
+				add(id)
+			}
+		case []int:
+			for _, id := range v {
+				add(int64(id))
+			}
+		case []any:
+			for _, item := range v {
+				switch n := item.(type) {
+				case float64:
+					add(int64(n))
+				case int64:
+					add(n)
+				case int:
+					add(int64(n))
+				}
+			}
+		}
+	}
+	if rawID, ok := payload["event_id"].(float64); ok && rawID > 0 {
+		add(int64(rawID))
+	} else if rawID, ok := payload["event_id"].(int64); ok && rawID > 0 {
+		add(rawID)
+	}
+	return out
 }
 
 func extractUntrustedEventRefsFromPayload(payload map[string]any) []UntrustedEventRef {
@@ -127,10 +173,16 @@ func extractUntrustedEventRefsFromPayload(payload map[string]any) []UntrustedEve
 			if !ok {
 				continue
 			}
+			var eid int64
+			if rawID, ok := m["event_id"].(float64); ok && rawID > 0 {
+				eid = int64(rawID)
+			}
 			out = append(out, UntrustedEventRef{
-				Source: strArg(m, "source"),
-				Type:   strArg(m, "type"),
-				Actor:  strArg(m, "actor"),
+				EventID:     eid,
+				Source:      strArg(m, "source"),
+				Type:        strArg(m, "type"),
+				Actor:       strArg(m, "actor"),
+				TrustSource: strArg(m, "trust_source"),
 			})
 		}
 		return NormalizeUntrustedEventRefs(out)
@@ -139,11 +191,11 @@ func extractUntrustedEventRefsFromPayload(payload map[string]any) []UntrustedEve
 	}
 }
 
-func resolveEventUntrustedRefs(ev events.Event) []UntrustedEventRef {
+func resolveEventUntrustedRefs(ev events.Event, trustSource string) []UntrustedEventRef {
 	if refs := extractUntrustedEventRefsFromPayload(ev.Payload); len(refs) > 0 {
 		return refs
 	}
-	return untrustedEventRefsForEvent(ev)
+	return untrustedEventRefsForEvent(ev, trustSource)
 }
 
 func setPayloadEventTrust(payload map[string]any, trusted bool, refs []UntrustedEventRef) {

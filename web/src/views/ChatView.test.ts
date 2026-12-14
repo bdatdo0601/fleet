@@ -504,8 +504,6 @@ describe('ChatView integration', () => {
       http.get('/v1/assistant/schedules', () =>
         HttpResponse.json({
           timers: timersList,
-          notify_jobs: [],
-          event_rules: [],
           watches: watchesList,
           builtin: [],
         })
@@ -1100,8 +1098,6 @@ describe('ChatView integration', () => {
       http.get('/v1/assistant/schedules', () =>
         HttpResponse.json({
           timers: [],
-          notify_jobs: [],
-          event_rules: [],
           watches: [],
           builtin: [
             {

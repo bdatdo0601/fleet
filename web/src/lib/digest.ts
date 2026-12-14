@@ -1,6 +1,12 @@
 import type { BadgeVariant, DigestItem } from './types';
 
-export type DigestStreamFilter = 'all' | 'unread' | 'escalated' | 'handled' | 'noise';
+export type DigestStreamFilter =
+  | 'all'
+  | 'open'
+  | 'notified'
+  | 'investigating'
+  | 'handled'
+  | 'noise';
 
 export interface DigestDispositionBadge {
   label: string;
@@ -10,16 +16,18 @@ export interface DigestDispositionBadge {
 
 export const DIGEST_STREAM_FILTERS: { id: DigestStreamFilter; label: string }[] = [
   { id: 'all', label: 'All' },
-  { id: 'unread', label: 'Unread' },
-  { id: 'escalated', label: 'Escalated' },
+  { id: 'open', label: 'Open' },
+  { id: 'notified', label: 'Notified' },
+  { id: 'investigating', label: 'Investigating' },
   { id: 'handled', label: 'Handled' },
   { id: 'noise', label: 'Noise' },
 ];
 
 export interface DigestFilterCounts {
   total: number;
-  unread: number;
-  escalated: number;
+  open: number;
+  notified: number;
+  investigating: number;
   handled: number;
   noise: number;
 }
@@ -31,8 +39,9 @@ function chipCount(n: number) {
 export function buildDigestFilterChips(counts: DigestFilterCounts) {
   return [
     { id: 'all', label: 'All', count: chipCount(counts.total) },
-    { id: 'unread', label: 'Unread', count: chipCount(counts.unread) },
-    { id: 'escalated', label: 'Escalated', count: chipCount(counts.escalated) },
+    { id: 'open', label: 'Open', count: chipCount(counts.open) },
+    { id: 'notified', label: 'Notified', count: chipCount(counts.notified) },
+    { id: 'investigating', label: 'Investigating', count: chipCount(counts.investigating) },
     { id: 'handled', label: 'Handled', count: chipCount(counts.handled) },
     { id: 'noise', label: 'Noise', count: chipCount(counts.noise) },
   ];
@@ -48,10 +57,10 @@ function formatDispositionReason(raw?: string) {
   return clean.replace(/^(batch_|notify_job_|slack_)/, '').replaceAll('_', ' ');
 }
 
-function describeEscalatedDisposition(item: DigestItem, ch: string) {
+function describeInvestigatingDisposition(item: DigestItem, ch: string) {
   if (item.escalated_topic_id) {
     return {
-      label: `Escalated → #${ch}`,
+      label: `Investigating → #${ch}`,
       variant: 'info',
       targetHash: `#chat/${encodeURIComponent(ch)}?topic=${encodeURIComponent(item.escalated_topic_id)}`,
     } satisfies DigestDispositionBadge;
@@ -59,14 +68,24 @@ function describeEscalatedDisposition(item: DigestItem, ch: string) {
 
   if ((item.escalated_inbox_id || 0) > 0) {
     return {
-      label: `Sent to Inbox → #${ch}`,
+      label: `Queued → #${ch}`,
       variant: 'info',
       targetHash: '#inbox/queue',
     } satisfies DigestDispositionBadge;
   }
 
   return {
-    label: `Escalated → #${ch}`,
+    label: `Investigating → #${ch}`,
+    variant: 'info',
+    targetHash: `#chat/${encodeURIComponent(ch)}`,
+  } satisfies DigestDispositionBadge;
+}
+
+function describeNotifiedDisposition(item: DigestItem, ch: string) {
+  const reason = formatDispositionReason(item.disposition_reason);
+
+  return {
+    label: reason ? `Notified → #${ch} · ${reason}` : `Notified → #${ch}`,
     variant: 'info',
     targetHash: `#chat/${encodeURIComponent(ch)}`,
   } satisfies DigestDispositionBadge;
@@ -105,14 +124,66 @@ function formatHeldUntilTime(raw?: string) {
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+function describeDefaultDisposition(
+  item: DigestItem,
+  isRead: boolean,
+  st: string,
+  heldUntil: string
+) {
+  const holdCount = item.hold_count ?? 0;
+
+  if (heldUntil) {
+    return {
+      label: holdCount > 0 ? `Held (x${holdCount}) until ${heldUntil}` : `Held until ${heldUntil}`,
+      variant: 'warn',
+      targetHash: undefined,
+    } satisfies DigestDispositionBadge;
+  }
+
+  if (holdCount > 0) {
+    return {
+      label: `Held (x${holdCount})`,
+      variant: 'warn',
+      targetHash: undefined,
+    } satisfies DigestDispositionBadge;
+  }
+
+  if (
+    !isRead &&
+    item.settle_until &&
+    Number.isFinite(Date.parse(item.settle_until)) &&
+    Date.parse(item.settle_until) > Date.now()
+  ) {
+    return {
+      label: 'Settling',
+      variant: 'neutral',
+      targetHash: undefined,
+    } satisfies DigestDispositionBadge;
+  }
+
+  if (!isRead && (!st || st === 'open')) {
+    return {
+      label: 'Ready',
+      variant: 'info',
+      targetHash: undefined,
+    } satisfies DigestDispositionBadge;
+  }
+
+  return isRead
+    ? ({ label: 'Handled', variant: 'neutral' } satisfies DigestDispositionBadge)
+    : null;
+}
+
 export function describeDigestDisposition(item: DigestItem, isRead: boolean) {
   const st = (item.status || '').toLowerCase();
   const ch = item.escalated_channel || item.suggested_channel || 'general';
   const heldUntil = formatHeldUntilTime(item.hold_until);
 
   switch (st) {
-    case 'escalated':
-      return describeEscalatedDisposition(item, ch);
+    case 'investigating':
+      return describeInvestigatingDisposition(item, ch);
+    case 'notified':
+      return describeNotifiedDisposition(item, ch);
     case 'handled':
       return describeHandledDisposition(item, ch);
     case 'noise': {
@@ -124,31 +195,7 @@ export function describeDigestDisposition(item: DigestItem, isRead: boolean) {
       } satisfies DigestDispositionBadge;
     }
 
-    default: {
-      if (heldUntil) {
-        return {
-          label: `Held until ${heldUntil}`,
-          variant: 'warn',
-          targetHash: undefined,
-        } satisfies DigestDispositionBadge;
-      }
-
-      if (
-        !isRead &&
-        item.settle_until &&
-        Number.isFinite(Date.parse(item.settle_until)) &&
-        Date.parse(item.settle_until) > Date.now()
-      ) {
-        return {
-          label: 'Settling',
-          variant: 'neutral',
-          targetHash: undefined,
-        } satisfies DigestDispositionBadge;
-      }
-
-      return isRead
-        ? ({ label: 'Read', variant: 'neutral' } satisfies DigestDispositionBadge)
-        : null;
-    }
+    default:
+      return describeDefaultDisposition(item, isRead, st, heldUntil);
   }
 }

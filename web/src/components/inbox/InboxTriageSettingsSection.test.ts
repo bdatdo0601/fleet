@@ -22,9 +22,9 @@ describe('InboxTriageSettingsSection', () => {
   it('loads triage config, STREAM_PREFS.md, and mutes, tests ingress rules, and saves both', async () => {
     let savedPrefs = '';
     let testedQuery = '';
-    let savedMode = '';
+    let savedMaxHolds = 0;
+    let savedMaxHoldHours = 0;
     let savedFastDebounce = 0;
-    let savedInterval = 0;
     let savedRuleCount = 0;
 
     const initialConfig = {
@@ -32,15 +32,14 @@ describe('InboxTriageSettingsSection', () => {
       events: {
         triage: {
           enabled: true,
-          mode: 'debounce' as const,
-          interval_minutes: 15,
           fast_debounce_seconds: 15,
           fast_max_wait_seconds: 45,
           bursty_debounce_seconds: 30,
           bursty_max_wait_seconds: 120,
           briefing_merge_minutes: 15,
           max_escalations_per_hour: 12,
-          min_salience_early_trigger: 8,
+          max_holds: 4,
+          max_hold_hours: 6,
           respect_quiet_hours: true,
         },
         ingress_rules: [
@@ -61,9 +60,9 @@ describe('InboxTriageSettingsSection', () => {
         const body = parseJsonObject(await request.text()) ?? {};
         const events = getObjectProp(body, 'events');
         const triage = events ? getObjectProp(events, 'triage') : null;
-        savedMode = triage ? getStringProp(triage, 'mode') : '';
         savedFastDebounce = Number(triage?.fast_debounce_seconds || 0);
-        savedInterval = Number(triage?.interval_minutes || 0);
+        savedMaxHolds = Number(triage?.max_holds || 0);
+        savedMaxHoldHours = Number(triage?.max_hold_hours || 0);
         savedRuleCount = Array.isArray(events?.ingress_rules) ? events.ingress_rules.length : 0;
 
         return HttpResponse.json({ config: { ...initialConfig, ...body } });
@@ -91,8 +90,6 @@ describe('InboxTriageSettingsSection', () => {
               reason: 'noisy webhook bots',
             },
           ],
-          notify_jobs: [],
-          retired_notify_jobs: [],
         })
       ),
       http.post('/v1/assistant/events/rules/test', async ({ request }) => {
@@ -138,21 +135,22 @@ describe('InboxTriageSettingsSection', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Save Triage Settings' }));
 
     await waitFor(() => {
-      expect(savedMode).toBe('debounce');
       expect(savedFastDebounce).toBe(20);
+      expect(savedMaxHolds).toBe(4);
+      expect(savedMaxHoldHours).toBe(6);
       expect(savedRuleCount).toBe(2);
     });
     await screen.findByText('Triage settings saved');
 
-    const modeSelect = screen.getByLabelText('Trigger Mode');
-    await fireEvent.change(modeSelect, { target: { value: 'interval' } });
-    const intervalInput = screen.getByLabelText('Sweep Interval (minutes)');
-    await fireEvent.input(intervalInput, { target: { value: '30' } });
+    const maxHoldsInput = screen.getByLabelText('Max Holds per Digest');
+    await fireEvent.input(maxHoldsInput, { target: { value: '6' } });
+    const maxHoldHoursInput = screen.getByLabelText('Max Hold Window (hours)');
+    await fireEvent.input(maxHoldHoursInput, { target: { value: '12' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Save Triage Settings' }));
 
     await waitFor(() => {
-      expect(savedMode).toBe('interval');
-      expect(savedInterval).toBe(30);
+      expect(savedMaxHolds).toBe(6);
+      expect(savedMaxHoldHours).toBe(12);
     });
 
     await fireEvent.click(screen.getByRole('tab', { name: /Preferences & Mutes/ }));

@@ -63,12 +63,14 @@ type EventTrustRule struct {
 	UpdatedAt string `json:"updated_at,omitempty"`
 }
 
-// UntrustedEventRef identifies an untrusted event source/type (and optional actor)
+// UntrustedEventRef identifies an untrusted event source/type (plus actor, event_id, and trust_source)
 // that caused an assistant turn to run in untrusted mode.
 type UntrustedEventRef struct {
-	Source string `json:"source"`
-	Type   string `json:"type"`
-	Actor  string `json:"actor,omitempty"`
+	EventID     int64  `json:"event_id,omitempty"`
+	Source      string `json:"source"`
+	Type        string `json:"type"`
+	Actor       string `json:"actor,omitempty"`
+	TrustSource string `json:"trust_source,omitempty"`
 }
 
 const maxUntrustedEventRefs = 10
@@ -78,24 +80,33 @@ func NormalizeUntrustedEventRefs(in []UntrustedEventRef) []UntrustedEventRef {
 	if len(in) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(in))
+	seen := make(map[string]int, len(in))
 	out := make([]UntrustedEventRef, 0, min(len(in), maxUntrustedEventRefs))
 	for _, r := range in {
 		src := strings.ToLower(strings.TrimSpace(r.Source))
 		typ := strings.ToLower(strings.TrimSpace(r.Type))
 		act := strings.TrimSpace(r.Actor)
+		tsrc := strings.TrimSpace(r.TrustSource)
 		if src == "" || typ == "" {
 			continue
 		}
 		key := src + "\x00" + typ + "\x00" + strings.ToLower(act)
-		if _, ok := seen[key]; ok {
+		if idx, ok := seen[key]; ok {
+			if out[idx].EventID == 0 && r.EventID > 0 {
+				out[idx].EventID = r.EventID
+			}
+			if out[idx].TrustSource == "" && tsrc != "" {
+				out[idx].TrustSource = tsrc
+			}
 			continue
 		}
-		seen[key] = struct{}{}
+		seen[key] = len(out)
 		out = append(out, UntrustedEventRef{
-			Source: src,
-			Type:   typ,
-			Actor:  act,
+			EventID:     r.EventID,
+			Source:      src,
+			Type:        typ,
+			Actor:       act,
+			TrustSource: tsrc,
 		})
 		if len(out) >= maxUntrustedEventRefs {
 			break

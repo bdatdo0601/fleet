@@ -74,8 +74,9 @@
   const grouped = $derived(groupAttentionItems(feed));
 
   const sessions = $derived([...grouped.waitingAgents, ...grouped.idleAgents]);
-  const unreadDigestCount = $derived(grouped.counts.unread_digest);
-  const escalatedDigestCount = $derived(grouped.counts.escalated_digest);
+  const openDigestCount = $derived(grouped.counts.open_digest);
+  const notifiedDigestCount = $derived(grouped.counts.notified_digest);
+  const investigatingDigestCount = $derived(grouped.counts.investigating_digest);
   const handledDigestCount = $derived(grouped.counts.handled_digest);
   const noiseDigestCount = $derived(grouped.counts.noise_digest);
 
@@ -113,15 +114,6 @@
       label: "Cadence & Rules",
       description: "Sweep schedule, budgets, and ingress rules",
       onSelect: () => openTriageSection("cadence"),
-    },
-    {
-      id: "notify",
-      label:
-        grouped.notifyJobs.length > 0
-          ? `Notify Jobs (${grouped.notifyJobs.length})`
-          : "Notify Jobs",
-      description: "Sacred event notifications",
-      onSelect: () => openTriageSection("notify"),
     },
     {
       id: "prefs",
@@ -356,7 +348,6 @@
             "digest_updated",
             "triage_updated",
             "inbox_updated",
-            "notify_jobs_updated",
             "session_progress",
             "topics_updated",
             "approval",
@@ -509,8 +500,6 @@
   {:else if triageOpen}
     <InboxTriageSettingsSection
       initialSection={triageSection}
-      activeNotifyJobs={grouped.notifyJobs}
-      retiredNotifyJobs={grouped.retiredNotifyJobs}
       mutes={grouped.mutes}
       onNavigate={doNavigate}
       onChanged={refreshAfterAction}
@@ -528,8 +517,9 @@
       {sessions}
       topics={grouped.topics}
       digest={grouped.digest}
-      {unreadDigestCount}
-      {escalatedDigestCount}
+      {openDigestCount}
+      {notifiedDigestCount}
+      {investigatingDigestCount}
       {handledDigestCount}
       {noiseDigestCount}
       {typeFilter}

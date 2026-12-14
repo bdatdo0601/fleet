@@ -7,6 +7,7 @@
   import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
   import type { DigestItem } from "../../lib/types";
   import Badge from "../Badge.svelte";
+  import EventTraceTimeline from "../events/EventTraceTimeline.svelte";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
 
   interface Props {
@@ -44,25 +45,26 @@
   }: Props = $props();
 
   const initialExpanded = untrack(
-    () => defaultExpanded ?? (!isRead && (!item.status || item.status === "unread"))
+    () => defaultExpanded ?? (!isRead && (!item.status || item.status === "open")),
   );
 
   let localExpanded = $state(initialExpanded);
   let escalateOpen = $state(false);
+  let traceOpen = $state(false);
   let escalateChannel = $state("");
   let escalateNote = $state("");
   let noteInputEl = $state<HTMLTextAreaElement | null>(null);
 
   const expanded = $derived(
-    controlledExpanded === undefined ? localExpanded : controlledExpanded
+    controlledExpanded === undefined ? localExpanded : controlledExpanded,
   );
 
-  const isUnreadStatus = $derived(!isRead && (!item.status || item.status === "unread"));
+  const isUnreadStatus = $derived(!isRead && (!item.status || item.status === "open"));
   const isHandled = $derived((item.status || "").toLowerCase() === "handled");
   const isNoiseStatus = $derived((item.status || "").toLowerCase() === "noise");
 
   const canMarkUnread = $derived(
-    isRead && (item.status === "read" || item.status === "dismissed")
+    isRead && (item.status === "handled" || item.status === "open"),
   );
 
   const disposition = $derived(describeDigestDisposition(item, isRead));
@@ -346,7 +348,21 @@
         items={resolveActionConfig.items}
         onPrimary={resolveActionConfig.onPrimary}
       />
+      <button
+        type="button"
+        class="btn btn-sm"
+        aria-expanded={traceOpen}
+        onclick={() => {
+          traceOpen = !traceOpen;
+        }}
+      >
+        {traceOpen ? "Hide Trace" : "Trace"}
+      </button>
     </div>
+
+    {#if traceOpen}
+      <EventTraceTimeline mode="digest" targetId={item.id} {onNavigate} />
+    {/if}
 
     <div
       class={`${escalateOpen ? "" : "hidden "}mt-2.5 px-3 py-2.5 border border-border-subtle rounded-[10px] bg-surface-alt flex flex-col gap-2`}

@@ -322,10 +322,13 @@ func (e *Engine) execHITLRequestGrant(args map[string]any, tctx *toolExecContext
 		argsCopy["purpose"] = purpose
 		b, _ := json.Marshal(argsCopy)
 		return nil, &approvalRequiredError{
-			ToolName:  "assistant_hitl_policy",
-			Summary:   fmt.Sprintf("Grant %s Authorization (%s) on #%s — Purpose: %s", domain, mode, chID, truncateText(purpose, 140)),
-			RiskLevel: "hitl_policy",
-			ArgsJSON:  string(b),
+			ToolName:    "assistant_hitl_policy",
+			Summary:     fmt.Sprintf("Grant %s Authorization (%s) on #%s — Purpose: %s", domain, mode, chID, truncateText(purpose, 140)),
+			RiskLevel:   "hitl_policy",
+			ArgsJSON:    string(b),
+			HITLReason:  "mandatory_policy_confirm",
+			HITLRule:    "policy:hitl_policy=once_only",
+			EffectClass: HITLClassHostPrivileged,
 		}
 	}
 	grant, err := e.GrantAuth(chID, topicID, domain, mode, purpose, "", "assistant_confirmed")
@@ -352,10 +355,13 @@ func (e *Engine) execHITLSetPolicy(ctx context.Context, action string, args map[
 	relaxed, relaxedReasons := isHITLPolicyRelaxation(cur, previewCfg, chID)
 	if relaxed && !isApprovedReplay(tctx) {
 		return nil, &approvalRequiredError{
-			ToolName:  "assistant_hitl_policy",
-			Summary:   fmt.Sprintf("Relax HITL approval policy (%s)", truncateText(strings.Join(relaxedReasons, "; "), 160)),
-			RiskLevel: "hitl_policy",
-			ArgsJSON:  cmp.Or(rawArgs, "{}"),
+			ToolName:    "assistant_hitl_policy",
+			Summary:     fmt.Sprintf("Relax HITL approval policy (%s)", truncateText(strings.Join(relaxedReasons, "; "), 160)),
+			RiskLevel:   "hitl_policy",
+			ArgsJSON:    cmp.Or(rawArgs, "{}"),
+			HITLReason:  "mandatory_policy_confirm",
+			HITLRule:    "policy:hitl_policy=once_only",
+			EffectClass: HITLClassHostPrivileged,
 		}
 	}
 	view, changes, err := e.PatchConfig(ctx, rootPatch, false)

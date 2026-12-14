@@ -307,19 +307,69 @@ func (e *Engine) sqsHTTPClient() *http.Client {
 	return defaultSQSHTTP
 }
 
-func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfig, msg sqsMessage) bool {
-	headers := extractWebhookHeaders(msg.MessageAttributes)
+func (e *Engine) recordIngestionDeadEvent(consumer, source, evType string, rawBody []byte, headers map[string]string, errorCode string, err error) {
+	if e == nil || e.deps == nil || err == nil {
+		return
+	}
+	dlq, ok := e.deps.(DeadEventAccess)
+	if !ok {
+		return
+	}
+	headersJSON := "{}"
+	if len(headers) > 0 {
+		if b, mErr := json.Marshal(headers); mErr == nil {
+			headersJSON = string(b)
+		}
+	}
+	rawStr := strings.TrimSpace(string(rawBody))
+	if rawStr == "" {
+		rawStr = "{}"
+	}
+	_, _ = dlq.RecordDeadEvent(events.DeadEvent{
+		Stage:          events.DeadEventStageIngestion,
+		Consumer:       cmp.Or(strings.ToLower(strings.TrimSpace(consumer)), "ingestion"),
+		Source:         source,
+		EventType:      evType,
+		RawPayloadJSON: rawStr,
+		HeadersJSON:    headersJSON,
+		ErrorCode:      errorCode,
+		ErrorMessage:   err.Error(),
+		Attempts:       1,
+	})
+}
+
+func normalizeSQSWebhookEvent(source string, srcCfg InboxSourceConfig, rawBody []byte, headers map[string]string) (events.Event, bool, error) {
+	if srcCfg.Kind == "plugin_webhook" {
+		return normalizePluginWebhook(source, srcCfg, rawBody, headers)
+	}
+	return normalizeInboxWebhook(source, rawBody, headers, srcCfg.DefaultChannel)
+}
+
+func resolveSQSSourceConfig(cfg EventInboxConfig, headers map[string]string) (string, InboxSourceConfig, bool) {
 	source := strings.ToLower(cmp.Or(headers["source"], "generic"))
 	srcCfg, hasSrc := cfg.Sources[source]
 	if (source == "generic" || source == "") && headers["x-fleet-source"] != "" {
 		if candidateKey := strings.ToLower(strings.TrimSpace(headers["x-fleet-source"])); candidateKey != "" {
 			if candidateCfg, ok := cfg.Sources[candidateKey]; ok {
-				source = candidateKey
-				srcCfg = candidateCfg
-				hasSrc = true
+				return candidateKey, candidateCfg, true
 			}
 		}
 	}
+	return source, srcCfg, hasSrc
+}
+
+func (e *Engine) recordSQSDeadAndDrop(dlqSource, evSource, evType string, rawBody []byte, headers map[string]string, errCode, msgPrefix string, err error) bool {
+	e.recordIngestionDeadEvent(dlqSource, evSource, evType, rawBody, headers, errCode, err)
+	e.setInboxState(func(st *InboxStatus) {
+		st.DroppedCount++
+		st.LastError = truncateText(fmt.Sprintf("%s: %v", msgPrefix, err), 240)
+	})
+	return true
+}
+
+func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfig, msg sqsMessage) bool {
+	headers := extractWebhookHeaders(msg.MessageAttributes)
+	source, srcCfg, hasSrc := resolveSQSSourceConfig(cfg, headers)
 	if hasSrc && srcCfg.Enabled != nil && !*srcCfg.Enabled {
 		e.setInboxState(func(st *InboxStatus) {
 			st.DroppedCount++
@@ -342,11 +392,7 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 
 	rawBody := []byte(msg.Body)
 	if err := verifyInboxSQSSignature(source, srcCfg, rawBody, headers, secret, time.Now()); err != nil {
-		e.setInboxState(func(st *InboxStatus) {
-			st.DroppedCount++
-			st.LastError = truncateText(fmt.Sprintf("%s webhook rejected: %v", source, err), 240)
-		})
-		return true
+		return e.recordSQSDeadAndDrop("sqs:"+source, source, headers["x-fleet-event"], rawBody, headers, events.DeadEventErrInvalidSignature, source+" webhook rejected", err)
 	}
 
 	e.maybeTriggerReleaseCheckFromWebhook(rawBody, headers)
@@ -366,22 +412,9 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 		}
 	}
 
-	var (
-		ev   events.Event
-		keep bool
-		err  error
-	)
-	if srcCfg.Kind == "plugin_webhook" {
-		ev, keep, err = normalizePluginWebhook(source, srcCfg, rawBody, headers)
-	} else {
-		ev, keep, err = normalizeInboxWebhook(source, rawBody, headers, srcCfg.DefaultChannel)
-	}
+	ev, keep, err := normalizeSQSWebhookEvent(source, srcCfg, rawBody, headers)
 	if err != nil {
-		e.setInboxState(func(st *InboxStatus) {
-			st.DroppedCount++
-			st.LastError = truncateText(fmt.Sprintf("%s normalize failed: %v", source, err), 240)
-		})
-		return true
+		return e.recordSQSDeadAndDrop("sqs:"+source, source, headers["x-fleet-event"], rawBody, headers, events.DeadEventErrNormalizer, source+" normalize failed", err)
 	}
 	if !keep {
 		return true
@@ -390,6 +423,10 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 		return false
 	}
 	if _, _, err := e.deps.PublishEvent(ev); err != nil {
+		errMsg := err.Error()
+		if strings.Contains(errMsg, events.SchemaVersionV1) || strings.Contains(errMsg, "exceeds max size") {
+			return e.recordSQSDeadAndDrop("sqs:"+source, ev.Source, ev.Type, rawBody, headers, events.DeadEventErrSchemaInvalid, "schema "+source+" event", err)
+		}
 		e.setInboxState(func(st *InboxStatus) {
 			st.LastError = truncateText(fmt.Sprintf("publish %s event: %v", source, err), 240)
 		})

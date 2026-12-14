@@ -1,42 +1,85 @@
-# Event Filter Stream & Digest-First Triage Design
+# Event Stream, Triage & Targeted HITL Architecture
 
-Fleet uses a unified **Digest-first Triage** pipeline to filter noisy event streams, batch related updates, and escalate or brief the user without per-event LLM overhead.
+Fleet routes operational, integration, and agent events through a unified, auditable pipeline built around uniform schemas, deterministic ingress filtering, a zero-LLM Digest Generator, EDF Priority Debounce Triage, and Effect-Class HITL gating.
 
-## Pipeline Stages
+## Canonical Glossary
 
-1. **Deterministic Ingress (`internal/assistant/event_router.go`)**
-   - Ordered `events.ingress_rules` evaluate first-match-wins against each event using the stream query parser (`parseStreamQuery` / `matchStreamQueryTerms`).
-   - Rule sinks:
-     - `noise`: dropped before touching the LLM or Digest.
-     - `digest`: written directly into `assistant_digest_items` (`recordUnreadDigest`) with trust propagation and subject coalescing.
-     - `immediate`: escalates immediately when no rule holds the event back.
-   - Events matching no rule fall back to static channel routes, `NotifyJobs`, mute rules, and urgent/salience fast-path checks before staging into `assistant_digest_items` (no per-event Haiku compaction or in-memory `pendingBatch`).
+- **Pipeline Stages**: `ingest` -> `ingress` -> `digest` -> `triage` -> `delivery` -> `hitl` -> `user`
+- **Event Schema**: `fleet.event.v1` ([`internal/events/fleet-event-v1.schema.json`](../internal/events/fleet-event-v1.schema.json))
+- **Event Kind**: `signal` (actionable operational/external event) | `audit` (internal diagnostic/state record)
+- **Event Visibility**: `user` | `internal`
+- **Ingress Sinks**: `noise` (dropped before Digest) | `digest` (staged in `assistant_digest_items`) | `escalate` (immediate wakeup/alert; legacy `"immediate"` normalizes to `"escalate"`)
+- **Digest Statuses**: `open` | `notified` | `investigating` | `handled` | `noise`
+- **Dead Event Statuses**: `dead` | `replayed` | `discarded`
+- **Tool Effect Classes**: `read_only` | `internal_write` | `external_effect` | `host_privileged`
 
-2. **Staging Ledger (`assistant_digest_items`)**
-   - Conversation-like sources coalesce by normalized `(category, channel, subject)` and append chronological bullets rather than spawning duplicate rows.
-   - If any coalesced event is untrusted, the digest item downgrades to `trusted = false`.
-   - Each item tracks `reviewed_event_count`, `last_reviewed_at`, `hold_until`, `triage_note`, `briefing_message_id`, `bindings_json`, `triage_tier` (`immediate` | `fast` | `bursty` | `low`), `first_unreviewed_at`, and `settle_until = min(now + tier.debounce, first_unreviewed_at + tier.max_wait)`.
+---
 
-3. **EDF Priority Debounce Triage Sweep (`internal/assistant/event_triage.go`)**
-   - A lightweight 5-second ticker triggers `RunTriageSweep` using **Earliest-Deadline-First (EDF)** priority debounce (default `events.triage.mode = "debounce"`, with legacy `"interval"` mode still supported):
-     - `immediate` (`0s` / `0s`): `error`/`critical`, `agent.watch`, `agent.handoff`, urgent ingress rules.
-     - `fast` (`15s` / `45s`): GitHub PRs/issues/reviews/CI, email/Gmail, Slack DMs/@mentions, agent completions, `warn`.
-     - `bursty` (`30s` / `120s`): Signal, iMessage, Slack channel chats.
-     - `low` (`30s` / `120s` settle): RSS/routine `info`; never triggers a sweep alone, riding along when a higher tier fires or waiting for scheduled `digest_times` in `briefing` mode.
-   - **Visibility gate (`settle_until <= now`):** Normal sweeps only inspect settled cards, so active chat bursts remain hidden from triage until quiet or capped by `max_wait`—even when an unrelated `fast`/`immediate` card triggers a sweep earlier.
-   - Evaluates due items (`status = 'unread'`, expired/empty `hold_until`, settled `event_count > reviewed_event_count`) in one batched JSON LLM call guided by `STREAM_PREFS.md` and `events.proactive.triage_notes` (with offline deterministic fallback).
-   - Dispositions:
-     - `direct_notify`: 0-turn, 0-tool post (`Source = "triage"`) to `#general` or `#work` — either directly into a matched open topic or batched per `(channel_id, trusted)` as a topicless briefing with a `triage_briefing` widget (and interactive Discord buttons). Non-forced, non-urgent sweep briefings within `briefing_merge_minutes` (default `15`) merge in place into the latest open `triage_briefing` message in the channel (and edit its Discord mirror) instead of posting stacked 1-item briefings.
-     - `investigate`: grouped by `(channel_id, trusted, matched_topic_id || group_key || item.ID)`, creating or resuming a dedicated topic with accumulated `TopicBinding`s and enqueueing an `event_batch` inbox turn (`untrusted_event: !trusted`).
-     - `hold`: keeps the item buffered until `hold_until` or a new coalesced event arrives.
-     - `handled` / `noise`: closes the item silently.
-   - Enforces quiet hours and hourly escalation budget (`max_escalations_per_hour`).
+## End-to-End Pipeline
 
-4. **Lazy Per-Item Topic Seeding**
-   - Topicless briefing items remain isolated until acted on (`Open thread`, `Investigate`, `Done`, `Snooze 4h` in Web UI/Discord via `POST /v1/assistant/digest/{id}/action`, or freeform reply in Web Chat/Discord matching the virtual `triage:<digest_id>` candidate).
-   - Spawning a topic seeds **only that item's** summary, bullets, and `TopicBinding`s into the new topic and updates its row/pill in the `triage_briefing` widget without affecting sibling briefing items.
+### 1. Uniform Ingestion & Dead-Letter Queue (`internal/events/`)
 
-5. **Unified Triage & Events UI**
-   - **Inbox → Digest** (`TriageToolbar.svelte`, `DigestCard.svelte`): live Triage status, **Run Triage now**, **Configure**, triage notes, hold badges, and quick per-item actions.
-   - **Settings → Triage & Events** (`SettingsTriageTab.svelte`, `IngressRuleEditor.svelte`): cadence/budget settings, ordered ingress rules with live **Test rule** preview (`POST /v1/assistant/events/rules/test`), `STREAM_PREFS.md` editor (`GET/PUT /v1/assistant/stream-prefs`), and active mutes.
-   - **Chat Widgets** (`ChatTriageBriefingCard.svelte`): inline interactive briefing cards with independent per-item resolution and `$slug` topic pills.
+1. Producers emit payloads matching `fleet.event.v1` (`schema_version`, `type`, `kind`, `visibility`, `severity`, `source`, `tags`, `entity`, `payload`).
+2. `ValidateEventV1` / `NormalizeEventV1` (`internal/events/schema.go`) validate and populate defaults while allowing freeform JSON inside `entity` and `payload`.
+3. Failures during webhook auth/parse, schema validation, or consumer processing record structured rows in `dead_events` (`internal/events/dlq.go`) with `stage`, `consumer`, `error_code` (`validation_failed` | `handler_error` | `max_retries` | `auth_failed`), `attempts`, and raw payload/headers.
+4. Admins inspect, replay, or discard dead events via `GET /v1/events/dead`, `POST /v1/events/dead/{id}/replay`, `POST /v1/events/dead/{id}/discard`, Assistant tools (`fleet_events_dead_list`, `fleet_events_dead_action`), or the **Dead Events** tab in the Web UI (`DeadEventsPanel.svelte`).
+
+### 2. Durable Consumer & Deterministic Ingress (`internal/assistant/event_router.go`)
+
+1. `events.RunConsumer` (`filter_stream`) advances monotonically using a SQLite-persisted cursor (`event_consumers.last_event_id`) so missed restarts resume cleanly without duplicates or skips.
+2. Each event evaluates:
+   - **Ordered `events.ingress_rules`** (first-match-wins via `parseStreamQuery`): routes to `noise`, `digest`, or `escalate`, supporting optional `reason` and RFC3339 `expires_at` auto-expiry. Critical system events override `noise` rules.
+   - **Static drops & mutes**: `.self` echoes (`slack.self`, `imessage.self`, `signal.self`), expired rules, permanent mute rules, and handoff-aware idle suppression.
+   - **Unmatched events**: enter the Digest Generator (`digest`).
+3. Every ingress outcome appends an immutable row to `assistant_event_decisions` (`stage = "ingress"`).
+
+### 3. Zero-LLM Digest Generator (`internal/assistant/event_digest.go`, `digest_triage_store.go`)
+
+1. Staging coalesces related events into `assistant_digest_items` by normalized `(category, channel, subject)` with zero LLM calls and links raw event IDs in `assistant_digest_events`.
+2. Trust propagation sets `trusted = false` whenever any coalesced raw event came from an untrusted source (`github:webhook`, plugins, webhooks).
+3. Coalescing bumps `event_count`, increments optimistic `revision`, recomputes `triage_tier` (`immediate` | `fast` | `bursty` | `low`), and updates `settle_until = min(now + tier.debounce, first_unreviewed_at + tier.max_wait)`.
+
+### 4. EDF Priority Debounce Triage (`internal/assistant/event_triage.go`, `triage_dispatch.go`)
+
+1. A lightweight sweep loop runs **Earliest-Deadline-First (EDF)** debouncing across unsettled/ready `open` cards (`settle_until <= now`, expired/empty `hold_until`, `revision > reviewed_revision`). Legacy fixed-interval mode (`mode: "interval"`, `interval_minutes`) is removed.
+2. **CAS Concurrency Safety**: Sweeps snapshot `(id, revision)` before calling the Triage model and apply results with a compare-and-swap check on `revision` (`stale_conflicts_count` increments if new events arrive concurrently so updates are never silently overwritten).
+3. **Bounded Holds**: Deferrals increment `hold_count`. Exceeding `events.triage.max_holds` (default `4`, `1..20`) or `events.triage.max_hold_hours` (default `6`, `1..72`) forces a final decision (`direct_notify`, `investigate`, `handled`, or `noise`).
+4. **Dispositions**:
+   - `direct_notify` -> `notified`: 0-turn posting to a matched open topic or a per-channel `triage_briefing` card (merged within `briefing_merge_minutes`).
+   - `investigate` -> `investigating`: opens/resumes a topic and enqueues an `event_batch` turn (`untrusted_event = !trusted`).
+   - `hold` -> keeps `open` with updated `hold_until` and `hold_count`.
+   - `handled` / `noise` -> closes silently.
+
+### 5. Targeted HITL & 4 Tool Effect Classes (`internal/assistant/hitl.go`)
+
+Every tool evaluation computes `HITLDecision` (`Action`, `Reason`, `Domain`, `Rule`, `EffectClass`):
+
+| Effect Class | Examples | Untrusted Event Behavior |
+|---|---|---|
+| `read_only` | `sandbox_exec` (offline ephemeral), read tools | Autonomous (`read_only_sandbox`) unless policy asks/denies |
+| `internal_write` | `vault_write`, `vault_delete`, agent lifecycle, `custom_tool_exec` | Asks HITL (`untrusted_internal_write`) |
+| `external_effect` | MCP external writes, credentials, `code_exec` | Asks HITL (`untrusted_external_effect`) |
+| `host_privileged` | `host_exec`, `host_write`, `host_acl_grant`, `lighthouse_spawn`, `hitl_policy` | Strictly direct-chat only (`once_only_host` / `direct_chat_only`) |
+
+Pending `Approval` records persist full provenance (`hitl_reason`, `hitl_rule`, `hitl_effect_class`, `trigger_source`, `trigger_actor`, `trigger_digest_id`, `trigger_event_ids`, `untrusted_events`) and log `hitl` / `user` rows to `assistant_event_decisions`.
+
+---
+
+## Observability, Tracing & Self-Configuration
+
+- **HTTP Endpoints**:
+  - `GET /v1/events/schema`: returns `fleet.event.v1` JSON Schema.
+  - `GET /v1/events` (admin): enriches events with their latest `decision`.
+  - `GET /v1/events/dead`, `POST /v1/events/dead/{id}/replay`, `POST /v1/events/dead/{id}/discard`: DLQ operations.
+  - `GET /v1/assistant/events/decisions`, `GET /v1/assistant/events/{id}/trace`, `GET /v1/assistant/digest/{id}/trace`, `GET /v1/assistant/approvals/{id}/trace`: full decision timeline across stages.
+- **Assistant Self-Configuration Tools**:
+  - `assistant_config_alerts`, `assistant_config_get`, `fleet_events_trace`, `fleet_events_dead_list`, `fleet_events_dead_action`, `fleet_events_mute`.
+- **Web UI**:
+  - **Events View** (`EventsView.svelte`, `EventRowCard.svelte`, `EventTraceTimeline.svelte`, `DeadEventsPanel.svelte`): inline decision badges, expandable decision traces, and DLQ replay/discard.
+  - **Inbox View** (`DigestCard.svelte`, `InboxApprovalCard.svelte`, `ApprovalProvenanceBox.svelte`, `InboxTriageSettingsSection.svelte`, `IngressRuleEditor.svelte`): canonical statuses, `max_holds`/`max_hold_hours` controls, 3-sink ingress rules with expiry/reason, and why-flagged HITL provenance cards.
+
+---
+
+## Formal Verification (`specs/tla/`)
+
+Pipeline safety and liveness (consumer cursor monotonicity, CAS race detection, bounded hold termination, critical-event bypass of `noise`, and untrusted external HITL gating) are modeled and checked in [`specs/tla/EventPipeline.tla`](../specs/tla/EventPipeline.tla) via `make tla` (see [`specs/tla/REPORT.md`](../specs/tla/REPORT.md)).

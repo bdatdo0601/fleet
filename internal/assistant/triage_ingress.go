@@ -10,10 +10,16 @@ import (
 	"github.com/bdatdo0601/fleet/internal/events"
 )
 
-func evaluateIngressRules(cfg EventsConfig, ev events.Event) (*EventIngressRule, bool) {
+func evaluateIngressRules(cfg EventsConfig, ev events.Event, now time.Time) (*EventIngressRule, bool) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	for i := range cfg.IngressRules {
 		r := cfg.IngressRules[i]
 		if r.Enabled != nil && !*r.Enabled {
+			continue
+		}
+		if isIngressRuleExpired(r, now) {
 			continue
 		}
 		if strings.TrimSpace(r.MatchQuery) == "" {
@@ -25,6 +31,7 @@ func evaluateIngressRules(cfg EventsConfig, ev events.Event) (*EventIngressRule,
 		}
 		if matchStreamQueryTerms(terms, ev) {
 			rCopy := r
+			rCopy.Sink = normalizeIngressSink(rCopy.Sink)
 			return &rCopy, true
 		}
 	}
@@ -48,20 +55,29 @@ func (e *Engine) TestIngressRule(matchQuery string, limit int) (map[string]any, 
 	if e != nil && e.deps != nil {
 		evList, _ = e.deps.ListEvents(events.Filter{Limit: limit})
 	}
+	cfg := e.Config()
+	now := time.Now().UTC()
 	samples := make([]map[string]any, 0, min(len(evList), 10))
 	matched := 0
 	for _, ev := range evList {
 		if matchStreamQueryTerms(terms, ev) {
 			matched++
 			if len(samples) < 10 {
+				trusted, trustSrc := e.evaluateEventTrustWithSource(ev)
+				sink, chID, _, _, _, reason := e.decideIngressOutcome(cfg.Events, ev, now)
 				samples = append(samples, map[string]any{
-					"id":         ev.ID,
-					"type":       ev.Type,
-					"severity":   ev.Severity,
-					"source":     ev.Source,
-					"subject":    ev.Subject,
-					"title":      ev.Title,
-					"created_at": ev.CreatedAt,
+					"id":           ev.ID,
+					"type":         ev.Type,
+					"severity":     ev.Severity,
+					"source":       ev.Source,
+					"subject":      ev.Subject,
+					"title":        ev.Title,
+					"created_at":   ev.CreatedAt,
+					"trusted":      trusted,
+					"trust_source": trustSrc,
+					"current_sink": sink,
+					"current_ch":   chID,
+					"current_why":  reason,
 				})
 			}
 		}
@@ -72,45 +88,6 @@ func (e *Engine) TestIngressRule(matchQuery string, limit int) (map[string]any, 
 		"matched_count": matched,
 		"samples":       samples,
 	}, nil
-}
-
-func (e *Engine) stageEventToDigestForTriage(ctx context.Context, cfg EventsConfig, ev events.Event, targetChannel, reason string, now time.Time) {
-	if eventMatchesMutes(ev, e.loadEventMutes(now)) {
-		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg, ev), "muted", []events.Event{ev}, now)
-		e.markEventsHandled(ev.ID)
-		return
-	}
-	weight := eventSalienceWeight(cfg.Proactive, ev)
-	if bias, _ := e.streamSalienceBias(ev); bias != 0 {
-		weight += bias
-	}
-	if weight <= 0 {
-		_ = e.recordNoiseDigest(resolveEventTargetChannel(cfg, ev), "low_salience", []events.Event{ev}, now)
-		e.markEventsHandled(ev.ID)
-		return
-	}
-	ch := cmp.Or(strings.TrimSpace(targetChannel), resolveEventTargetChannel(cfg, ev))
-	_ = e.recordUnreadDigestWithPriorityAt(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, cmp.Or(reason, "triage_staged"), "", []events.Event{ev}, ev.Severity, now)
-	e.markEventsHandled(ev.ID)
-}
-
-func (e *Engine) executeIngressRuleMatch(ctx context.Context, cfg Config, ev events.Event, rule *EventIngressRule, now time.Time) {
-	ch := cmp.Or(rule.ChannelID, resolveEventTargetChannel(cfg.Events, ev))
-	reason := "ingress_rule:" + rule.ID
-	switch rule.Sink {
-	case "noise":
-		_ = e.recordNoiseDigest(ch, reason, []events.Event{ev}, now)
-		e.markEventsHandled(ev.ID)
-	case "digest":
-		_ = e.recordUnreadDigestWithPriorityAt(ctx, ch, cmp.Or(strings.TrimSpace(ev.Subject), ev.Type), ev.Title, ev.Summary, reason, rule.Priority, []events.Event{ev}, ev.Severity, now)
-		e.markEventsHandled(ev.ID)
-	case "immediate":
-		if rule.Priority == "urgent" {
-			e.executeRoutedEventWithTopic(ctx, cfg, ev, routeEscalateGeneral, cmp.Or(rule.ChannelID, "general"), "")
-			return
-		}
-		e.executeRoutedEventWithTopic(ctx, cfg, ev, routeWakeOps, ch, "")
-	}
 }
 
 // DirectChannelNoticeInput describes a zero-turn direct notice posted into an assistant channel.
@@ -215,32 +192,4 @@ func (e *Engine) EscalateToGeneral(ctx context.Context, title, body, priority, c
 		Source:      "escalation",
 	})
 	return res, err
-}
-
-func idleEvalDigestKey(key string, hasWatch bool) string {
-	if hasWatch && key != "" {
-		return key + "|watch"
-	}
-	return key
-}
-
-func recordEvaluatedIdleDigest(m map[string]string, key, digestKey string, hasWatch bool) {
-	if m == nil || key == "" || digestKey == "" {
-		return
-	}
-	m[key] = digestKey
-	if hasWatch {
-		m[key+"|watch"] = digestKey
-	}
-}
-
-func clearEvaluatedIdleKeys(m map[string]string, key string) bool {
-	if m == nil || key == "" {
-		return false
-	}
-	_, hasBase := m[key]
-	_, hasWatch := m[key+"|watch"]
-	delete(m, key)
-	delete(m, key+"|watch")
-	return hasBase || hasWatch
 }

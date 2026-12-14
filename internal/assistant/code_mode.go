@@ -119,7 +119,7 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 	if err != nil {
 		return nil, err
 	}
-	if tctx.Source == "chat" {
+	if isDirectChatSource(tctx.Source) {
 		rule := effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "sandbox_exec")
 		if rule == hitlActionDeny || rule == hitlActionAsk {
 			if err := e.checkToolHITL(tctx, "sandbox_exec", "code_exec", fmt.Sprintf("Run %s code_exec", lang), cmp.Or(rawArgs, "{}")); err != nil {

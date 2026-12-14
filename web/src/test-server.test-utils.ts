@@ -84,17 +84,15 @@ export function createDefaultHandlers() {
         approvals: [],
         digest: [],
         mutes: [],
-        notify_jobs: [],
-        retired_notify_jobs: [],
         counts: {
           total: 0,
           waiting_agents: 0,
           idle_agents: 0,
           topics: 0,
           approvals: 0,
-          unread_digest: 0,
-          read_digest: 0,
-          escalated_digest: 0,
+          open_digest: 0,
+          notified_digest: 0,
+          investigating_digest: 0,
           handled_digest: 0,
           noise_digest: 0,
         },
@@ -103,9 +101,9 @@ export function createDefaultHandlers() {
     http.get('/v1/assistant/digest', () =>
       HttpResponse.json({
         items: [],
-        unread_count: 0,
-        read_count: 0,
-        escalated_count: 0,
+        open_count: 0,
+        notified_count: 0,
+        investigating_count: 0,
         handled_count: 0,
         noise_count: 0,
         has_more: false,
@@ -124,11 +122,12 @@ export function createDefaultHandlers() {
     http.get('/v1/assistant/triage/status', () =>
       HttpResponse.json({
         enabled: true,
-        mode: 'debounce',
-        interval_minutes: 15,
-        pending_unread_count: 0,
+        max_holds: 4,
+        max_hold_hours: 6,
+        open_count: 0,
+        ready_count: 0,
         settling_count: 0,
-        unread_salience: 0,
+        dead_events_count: 0,
       })
     ),
     http.post('/v1/assistant/triage/run', () =>
@@ -136,14 +135,22 @@ export function createDefaultHandlers() {
         ok: true,
         status: {
           enabled: true,
-          mode: 'debounce',
-          interval_minutes: 15,
+          max_holds: 4,
+          max_hold_hours: 6,
           reviewed_count: 0,
-          pending_unread_count: 0,
+          open_count: 0,
+          ready_count: 0,
           settling_count: 0,
         },
       })
     ),
+    http.get('/v1/assistant/events/decisions', () => HttpResponse.json({ decisions: {} })),
+    http.get('/v1/assistant/events/:id/trace', () => HttpResponse.json({ decisions: [] })),
+    http.get('/v1/assistant/digest/:id/trace', () => HttpResponse.json({ decisions: [] })),
+    http.get('/v1/assistant/approvals/:id/trace', () => HttpResponse.json({ decisions: [] })),
+    http.get('/v1/events/dead', () => HttpResponse.json({ dead_events: [] })),
+    http.post('/v1/events/dead/:id/replay', () => HttpResponse.json({ ok: true })),
+    http.post('/v1/events/dead/:id/discard', () => HttpResponse.json({ ok: true })),
     http.get('/v1/assistant/stream-prefs', () => HttpResponse.json({ content: '' })),
     http.put('/v1/assistant/stream-prefs', async ({ request }) => {
       const body = parseJsonObject(await request.text()) ?? {};
@@ -202,7 +209,7 @@ export function createDefaultHandlers() {
       HttpResponse.json({ enabled: true, default_model: 'google/gemini-2.5-pro', mcp_servers: [] })
     ),
     http.get('/v1/assistant/schedules', () =>
-      HttpResponse.json({ timers: [], notify_jobs: [], watches: [], builtins: [] })
+      HttpResponse.json({ timers: [], watches: [], builtins: [] })
     ),
     http.get('/v1/assistant/location', () => HttpResponse.json({ locations: [] })),
     http.get('/v1/assistant/permissions', () =>
@@ -213,9 +220,6 @@ export function createDefaultHandlers() {
     http.get('/v1/assistant/permissions/event-trust', () => HttpResponse.json({ rules: [] })),
     http.get('/v1/assistant/workspace', () => HttpResponse.json({ files: [], dirs: [] })),
     http.get('/v1/assistant/approvals', () => HttpResponse.json({ approvals: [] })),
-    http.get('/v1/assistant/notify-jobs', () =>
-      HttpResponse.json({ notify_jobs: [], retired_notify_jobs: [] })
-    ),
     http.get('/v1/assistant/timers', () => HttpResponse.json({ timers: [] })),
     http.get('/v1/assistant/skills', () => HttpResponse.json({ skills: [] })),
     http.get('/v1/assistant/vault/file', () => HttpResponse.json({ content: '', exists: false })),

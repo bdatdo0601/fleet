@@ -56,7 +56,7 @@ func TestOpsEventAutoResolutionForAgentsGitHubAndInfra(t *testing.T) {
 		Type: "github.ci.failed", Subject: "github:org/repo@main",
 		Payload: map[string]any{"repo": "org/repo"},
 	}}))
-	if err := eng.recordUnreadDigest(t.Context(), "work", "github:org/repo@main", "CI failing on main", "", "ci", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "work", "github:org/repo@main", "CI failing on main", "", "ci", []events.Event{{
 		ID: 302, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo@main", Title: "CI failed again",
 	}}, "error"); err != nil {
 		t.Fatal(err)
@@ -69,8 +69,8 @@ func TestOpsEventAutoResolutionForAgentsGitHubAndInfra(t *testing.T) {
 	if gotCI.Status != TopicStatusDone || gotCI.NeedsUser {
 		t.Fatalf("expected CI topic resolved on github.ci.succeeded, got %+v", gotCI)
 	}
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected unread CI failure digest resolved on ci.succeeded, got %d remaining", unread)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected open CI failure digest resolved on ci.succeeded, got %d remaining", openCnt)
 	}
 
 	// 3. GitHub PR topic resolves on github.pr.merged.

@@ -254,7 +254,7 @@ func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
 	// 1. DM staged in digest, then cancelled immediately by self resolution reaction.
-	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:work:D1:100.1", "DM from Alice", "", "digest", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "work", "slack:work:D1:100.1", "DM from Alice", "", "digest", []events.Event{{
 		ID: 1, Type: "slack.dm", Severity: "warn", Source: "plugin:slacker",
 		Subject: "slack:work:D1:100.1", Title: "DM from Alice",
 		Payload: makeConvPayload("slack", "work", "D1", "im", "", "100.1", "100.1", "dm", map[string]any{"is_dm": true}),
@@ -268,14 +268,14 @@ func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 	}
 	convRes, _ := extractConversationPayload(evRes)
 	if !eng.handlePendingDigestConversationUpdate(evRes, convRes, t0.Add(10*time.Second)) {
-		t.Fatal("expected self resolution reaction to resolve unread DM digest")
+		t.Fatal("expected self resolution reaction to resolve open DM digest")
 	}
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected unread digest cleared after cancel, got %d", unread)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected open digest cleared after cancel, got %d", openCnt)
 	}
 
 	// 2. DM staged in digest, then self reply attaches bullet and Triage sweep sees both and marks handled.
-	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:work:D2:200.1", "DM from Bob", "", "digest", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "work", "slack:work:D2:200.1", "DM from Bob", "", "digest", []events.Event{{
 		ID: 3, Type: "slack.dm", Severity: "warn", Source: "plugin:slacker",
 		Subject: "slack:work:D2:200.1", Title: "DM from Bob", Summary: "Can you approve?",
 		Payload: makeConvPayload("slack", "work", "D2", "im", "", "200.1", "200.1", "dm", map[string]any{"is_dm": true}),
@@ -753,7 +753,6 @@ func TestConversationDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	cfg := eng.Config()
 	cfg.AutoApprove = true
-	cfg.Events.Proactive.ImmediateDebounceSec = 60
 	cfg.Events.ChannelRoutes = []EventChannelRoute{
 		{EventPrefix: "slack.", Source: "plugin:slacker", ChannelID: "work"},
 	}
@@ -785,8 +784,8 @@ func TestConversationDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 	}
 	eng.HandleBusEvent(t.Context(), deleg1)
 
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected delegation to bypass unread digest, got %d", unread)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected delegation to bypass open digest, got %d", openCnt)
 	}
 	inbox, err := eng.store.ListInbox("queued", 10)
 	if err != nil || len(inbox) != 1 {

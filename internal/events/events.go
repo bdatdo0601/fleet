@@ -18,53 +18,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-const schema = `
-CREATE TABLE IF NOT EXISTS fleet_events (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  type         TEXT NOT NULL,
-  severity     TEXT NOT NULL DEFAULT 'info',
-  source       TEXT NOT NULL,
-  actor        TEXT NOT NULL DEFAULT '',
-  subject      TEXT NOT NULL DEFAULT '',
-  channel_hint TEXT NOT NULL DEFAULT '',
-  dedupe_key   TEXT NOT NULL UNIQUE,
-  title        TEXT NOT NULL DEFAULT '',
-  summary      TEXT NOT NULL DEFAULT '',
-  payload_json TEXT NOT NULL DEFAULT '{}',
-  created_at   TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_fleet_events_type ON fleet_events(type, id DESC);
-CREATE INDEX IF NOT EXISTS idx_fleet_events_created ON fleet_events(created_at);
-
-CREATE TABLE IF NOT EXISTS webhook_cursors (
-  plugin_name   TEXT PRIMARY KEY,
-  last_event_id INTEGER NOT NULL DEFAULT 0,
-  updated_at    TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS plugin_stream_configs (
-  plugin_name TEXT PRIMARY KEY,
-  config_json TEXT NOT NULL,
-  updated_at  TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS plugin_stream_items (
-  plugin_name TEXT NOT NULL,
-  item_id     TEXT NOT NULL,
-  item_json   TEXT NOT NULL,
-  updated_at  TEXT NOT NULL,
-  PRIMARY KEY (plugin_name, item_id)
-);
-
-CREATE TABLE IF NOT EXISTS plugin_stream_cursors (
-  plugin_name TEXT NOT NULL,
-  source_name TEXT NOT NULL,
-  cursor      TEXT NOT NULL DEFAULT '',
-  updated_at  TEXT NOT NULL,
-  PRIMARY KEY (plugin_name, source_name)
-);
-`
-
 const (
 	// RetentionDays is the age after which historical events are pruned from events.db.
 	RetentionDays = 14
@@ -76,21 +29,29 @@ var (
 	errBusClosed    = errors.New("events bus is closed")
 )
 
-// Event represents one authoritative Fleet lifecycle, ops, or external event.
+// Event represents one authoritative Fleet lifecycle, ops, or external event in fleet.event.v1 envelope format.
 type Event struct {
-	ID          int64          `json:"id"`
-	Type        string         `json:"type"`
-	Severity    string         `json:"severity"`
-	Source      string         `json:"source"`
-	Actor       string         `json:"actor,omitempty"`
-	Subject     string         `json:"subject,omitempty"`
-	ChannelHint string         `json:"channel_hint,omitempty"`
-	DedupeKey   string         `json:"dedupe_key"`
-	Title       string         `json:"title,omitempty"`
-	Summary     string         `json:"summary,omitempty"`
-	PayloadJSON string         `json:"-"`
-	Payload     map[string]any `json:"payload,omitempty"`
-	CreatedAt   string         `json:"created_at"`
+	SchemaVersion string           `json:"schema_version"`
+	ID            int64            `json:"id"`
+	Type          string           `json:"type"`
+	Kind          string           `json:"kind"`
+	Severity      string           `json:"severity"`
+	Source        string           `json:"source"`
+	Actor         string           `json:"actor,omitempty"`
+	Subject       string           `json:"subject,omitempty"`
+	ChannelHint   string           `json:"channel_hint,omitempty"`
+	DedupeKey     string           `json:"dedupe_key"`
+	Title         string           `json:"title"`
+	Summary       string           `json:"summary,omitempty"`
+	URL           string           `json:"url,omitempty"`
+	Tags          []string         `json:"tags,omitempty"`
+	Visibility    string           `json:"visibility,omitempty"`
+	OccurredAt    string           `json:"occurred_at"`
+	Trust         *EventTrustStamp `json:"trust,omitempty"`
+	Entity        *EventEntity     `json:"entity,omitempty"`
+	PayloadJSON   string           `json:"-"`
+	Payload       map[string]any   `json:"payload,omitempty"`
+	CreatedAt     string           `json:"created_at"`
 }
 
 // Filter scopes Bus.List queries.
@@ -131,6 +92,10 @@ type Bus struct {
 func Open(path string) (*Bus, error) {
 	db, err := registry.OpenSQLite(path, schema, "", nil)
 	if err != nil {
+		return nil, err
+	}
+	if err := migrateEventsSchema(db); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	if path != "" && path != ":memory:" && !strings.HasPrefix(path, "file:") {
@@ -186,15 +151,17 @@ func normalizeEvent(ev Event) (Event, error) {
 	if ev.Type == "" {
 		return Event{}, errors.New("event type is required")
 	}
+	ev.SchemaVersion = SchemaVersionV1
 	ev.Severity = NormalizeSeverity(ev.Severity)
 	ev.Source = cmp.Or(strings.TrimSpace(ev.Source), "fleet")
-	ev.Actor = strings.TrimSpace(ev.Actor)
-	ev.Subject = strings.TrimSpace(ev.Subject)
-	ev.ChannelHint = strings.TrimSpace(ev.ChannelHint)
-	ev.DedupeKey = cmp.Or(strings.TrimSpace(ev.DedupeKey), randomDedupeKey())
-	ev.Title = strings.TrimSpace(ev.Title)
-	ev.Summary = strings.TrimSpace(ev.Summary)
+	ev.Actor = truncateEventRunes(ev.Actor, 200)
+	ev.Subject = truncateEventRunes(ev.Subject, 300)
+	ev.ChannelHint = truncateEventRunes(ev.ChannelHint, 64)
+	ev.DedupeKey = truncateEventRunes(cmp.Or(strings.TrimSpace(ev.DedupeKey), randomDedupeKey()), 256)
+	ev.Title = truncateEventRunes(cmp.Or(strings.TrimSpace(ev.Title), ev.Type), 512)
+	ev.Summary = truncateEventRunes(ev.Summary, 4000)
 	ev.CreatedAt = cmp.Or(strings.TrimSpace(ev.CreatedAt), registry.NowISO())
+	ev.OccurredAt = cmp.Or(strings.TrimSpace(ev.OccurredAt), ev.CreatedAt)
 	switch {
 	case ev.Payload != nil:
 		raw, err := json.Marshal(ev.Payload)
@@ -209,6 +176,24 @@ func normalizeEvent(ev Event) (Event, error) {
 		if json.Unmarshal([]byte(ev.PayloadJSON), &m) == nil {
 			ev.Payload = m
 		}
+	}
+	ev.Kind = NormalizeEventKind(ev.Kind, ev.Type, ev.Payload)
+	ev.URL = truncateEventRunes(cmp.Or(strings.TrimSpace(ev.URL), payloadStr(ev.Payload, "url"), payloadStr(ev.Payload, "html_url")), 2048)
+	ev.Tags = normalizeEventTags(ev.Tags, ev.Payload)
+	ev.Visibility = normalizeEventVisibility(ev.Visibility, ev.Payload)
+	ev.Entity = normalizeEventEntity(&ev)
+	if ev.Trust != nil {
+		verdict := strings.ToLower(strings.TrimSpace(ev.Trust.Verdict))
+		if verdict != TrustVerdictTrusted {
+			verdict = TrustVerdictUntrusted
+		}
+		ev.Trust = &EventTrustStamp{
+			Verdict: verdict,
+			Source:  cmp.Or(strings.TrimSpace(ev.Trust.Source), "unknown"),
+		}
+	}
+	if err := ValidateEvent(ev); err != nil {
+		return Event{}, err
 	}
 	return ev, nil
 }
@@ -229,6 +214,25 @@ func (b *Bus) Publish(ev Event) (Event, bool, error) {
 		return Event{}, false, err
 	}
 
+	tagsJSON := "[]"
+	if len(norm.Tags) > 0 {
+		if raw, mErr := json.Marshal(norm.Tags); mErr == nil {
+			tagsJSON = string(raw)
+		}
+	}
+	entityJSON := "{}"
+	if norm.Entity != nil {
+		if raw, mErr := json.Marshal(norm.Entity); mErr == nil {
+			entityJSON = string(raw)
+		}
+	}
+	trustJSON := "{}"
+	if norm.Trust != nil {
+		if raw, mErr := json.Marshal(norm.Trust); mErr == nil {
+			trustJSON = string(raw)
+		}
+	}
+
 	b.mu.Lock()
 	if b.db == nil {
 		b.mu.Unlock()
@@ -237,11 +241,13 @@ func (b *Bus) Publish(ev Event) (Event, bool, error) {
 	b.pruneOldLocked(time.Now())
 	res, err := b.db.Exec(
 		`INSERT OR IGNORE INTO fleet_events(
-			type, severity, source, actor, subject, channel_hint,
-			dedupe_key, title, summary, payload_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		norm.Type, norm.Severity, norm.Source, norm.Actor, norm.Subject, norm.ChannelHint,
-		norm.DedupeKey, norm.Title, norm.Summary, norm.PayloadJSON, norm.CreatedAt,
+			schema_version, type, kind, severity, source, actor, subject, channel_hint,
+			dedupe_key, title, summary, url, tags_json, visibility, occurred_at,
+			entity_json, trust_json, payload_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		norm.SchemaVersion, norm.Type, norm.Kind, norm.Severity, norm.Source, norm.Actor, norm.Subject, norm.ChannelHint,
+		norm.DedupeKey, norm.Title, norm.Summary, norm.URL, tagsJSON, norm.Visibility, norm.OccurredAt,
+		entityJSON, trustJSON, norm.PayloadJSON, norm.CreatedAt,
 	)
 	if err != nil {
 		b.mu.Unlock()
@@ -294,19 +300,47 @@ func escapeLikePattern(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
+const eventSelectCols = `id, schema_version, type, kind, severity, source, actor, subject,
+	channel_hint, dedupe_key, title, summary, url, tags_json, visibility, occurred_at,
+	entity_json, trust_json, payload_json, created_at`
+
 func scanEvent(scanner interface{ Scan(...any) error }) (Event, error) {
 	var ev Event
+	var tagsJSON, entityJSON, trustJSON string
 	if err := scanner.Scan(
-		&ev.ID, &ev.Type, &ev.Severity, &ev.Source, &ev.Actor, &ev.Subject,
-		&ev.ChannelHint, &ev.DedupeKey, &ev.Title, &ev.Summary, &ev.PayloadJSON, &ev.CreatedAt,
+		&ev.ID, &ev.SchemaVersion, &ev.Type, &ev.Kind, &ev.Severity, &ev.Source, &ev.Actor, &ev.Subject,
+		&ev.ChannelHint, &ev.DedupeKey, &ev.Title, &ev.Summary, &ev.URL, &tagsJSON, &ev.Visibility, &ev.OccurredAt,
+		&entityJSON, &trustJSON, &ev.PayloadJSON, &ev.CreatedAt,
 	); err != nil {
 		return Event{}, err
 	}
+	ev.SchemaVersion = cmp.Or(ev.SchemaVersion, SchemaVersionV1)
 	if strings.TrimSpace(ev.PayloadJSON) != "" && ev.PayloadJSON != "{}" {
 		var m map[string]any
 		if json.Unmarshal([]byte(ev.PayloadJSON), &m) == nil && len(m) > 0 {
 			ev.Payload = m
 		}
+	}
+	if strings.TrimSpace(tagsJSON) != "" && tagsJSON != "[]" {
+		_ = json.Unmarshal([]byte(tagsJSON), &ev.Tags)
+	}
+	if strings.TrimSpace(entityJSON) != "" && entityJSON != "{}" {
+		var ent EventEntity
+		if json.Unmarshal([]byte(entityJSON), &ent) == nil && !ent.isEmpty() {
+			ev.Entity = &ent
+		}
+	}
+	if strings.TrimSpace(trustJSON) != "" && trustJSON != "{}" {
+		var tr EventTrustStamp
+		if json.Unmarshal([]byte(trustJSON), &tr) == nil && tr.Verdict != "" {
+			ev.Trust = &tr
+		}
+	}
+	if ev.OccurredAt == "" {
+		ev.OccurredAt = ev.CreatedAt
+	}
+	if ev.Kind == "" || ev.Kind == EventKindCustom {
+		ev.Kind = NormalizeEventKind(ev.Kind, ev.Type, ev.Payload)
 	}
 	return ev, nil
 }
@@ -360,7 +394,7 @@ func (b *Bus) ListPage(f Filter) ([]Event, bool, error) {
 	case f.OrderAsc:
 		order = "ASC"
 	}
-	query := `SELECT id, type, severity, source, actor, subject, channel_hint, dedupe_key, title, summary, payload_json, created_at FROM fleet_events`
+	query := `SELECT ` + eventSelectCols + ` FROM fleet_events`
 	if len(clauses) > 0 {
 		query += " WHERE " + strings.Join(clauses, " AND ")
 	}
@@ -408,8 +442,7 @@ func (b *Bus) ListRecent(limit int) ([]Event, error) {
 		return nil, errBusClosed
 	}
 	rows, err := b.db.Query(
-		`SELECT id, type, severity, source, actor, subject, channel_hint, dedupe_key, title, summary, payload_json, created_at
-		FROM fleet_events ORDER BY id DESC LIMIT ?`,
+		`SELECT `+eventSelectCols+` FROM fleet_events ORDER BY id DESC LIMIT ?`,
 		limit,
 	)
 	if err != nil {
@@ -491,24 +524,7 @@ func canonicalGitHubStreamType(evType string) string {
 
 // GetWebhookCursor returns the persisted last dispatched event ID for pluginName.
 func (b *Bus) GetWebhookCursor(pluginName string) (int64, bool, error) {
-	clean := strings.ToLower(strings.TrimSpace(pluginName))
-	if clean == "" {
-		return 0, false, errors.New("plugin name is required")
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.db == nil {
-		return 0, false, errBusClosed
-	}
-	var lastID int64
-	err := b.db.QueryRow(`SELECT last_event_id FROM webhook_cursors WHERE plugin_name = ?`, clean).Scan(&lastID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	return lastID, true, nil
+	return b.getNamedCursor(`SELECT last_event_id FROM webhook_cursors WHERE plugin_name = ?`, pluginName, "plugin name is required")
 }
 
 // SetWebhookCursor persists the last dispatched event ID for pluginName.

@@ -70,30 +70,6 @@ export async function deleteTimerItem(item: NormalizedScheduleItem) {
   }
 }
 
-export async function removeNotifyRuleItem(item: NormalizedScheduleItem) {
-  const ok = await appStore.confirmDialog(
-    'Remove Notify Rule',
-    `Remove rule "${item.title}"?`,
-    'Remove',
-    true
-  );
-
-  if (!ok) {
-    return false;
-  }
-
-  try {
-    await api('DELETE', `/v1/assistant/notify-jobs/${encodeURIComponent(item.id)}`);
-    appStore.toast(`Removed "${item.title}"`, 'ok');
-
-    return true;
-  } catch (err) {
-    appStore.toast(readErrorMessage(err, 'Failed to remove rule'), 'error');
-
-    return false;
-  }
-}
-
 export async function deleteWatchItem(item: NormalizedScheduleItem) {
   const ok = await appStore.confirmDialog(
     'Delete Watch',

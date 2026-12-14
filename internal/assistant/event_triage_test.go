@@ -51,7 +51,7 @@ func TestIngressRulesOrderingAndTestEndpoint(t *testing.T) {
 			Name:       "Immediate deploy alerts to work",
 			Enabled:    new(true),
 			MatchQuery: "type:deploy.alert",
-			Sink:       "immediate",
+			Sink:       IngressSinkEscalate,
 			ChannelID:  "work",
 		},
 	}
@@ -63,14 +63,14 @@ func TestIngressRulesOrderingAndTestEndpoint(t *testing.T) {
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 101, Type: "slack.notification", Severity: "warn", Source: "slack", Subject: "slack:C1:1", Title: "Bot ping",
 	})
-	if unread := eng.store.CountUnreadDigestItems(); unread != 0 {
-		t.Fatalf("expected noise rule not to stage unread digest item, got %d", unread)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected noise rule not to stage open digest item, got %d", openCnt)
 	}
-	if noise, _ := eng.store.ListDigestItems(DigestStatusNoise, "", "", 10); len(noise) == 0 {
-		t.Fatal("expected noise rule to log noise digest entry")
+	if decs, _ := eng.LatestEventDecisionsByRawIDs([]int64{101}); decs[101].Outcome != IngressSinkNoise {
+		t.Fatalf("expected noise rule decision logged for raw event 101, got %+v", decs)
 	}
 
-	// 2. digest rule intercepts severity=critical github event into unread Digest instead of immediate wake.
+	// 2. digest rule intercepts severity=critical github event into open Digest instead of escalate wake.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 102, Type: "github.security_advisory", Severity: "critical", Source: "github", Subject: "github:org/repo", Title: "Critical advisory",
 		Payload: map[string]any{"repo": "org/repo"},
@@ -78,20 +78,20 @@ func TestIngressRulesOrderingAndTestEndpoint(t *testing.T) {
 	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
 		t.Fatalf("expected digest rule to hold critical event out of immediate inbox, got %+v", inbox)
 	}
-	unread, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
-	if len(unread) != 1 || unread[0].Subject != "github:org/repo" {
-		t.Fatalf("expected critical github event in unread digest, got %+v", unread)
+	openItems, _ := eng.store.ListDigestItems(DigestStatusOpen, "", "", 10)
+	if len(openItems) != 1 || openItems[0].Subject != "github:org/repo" {
+		t.Fatalf("expected critical github event in open digest, got %+v", openItems)
 	}
 
-	// 3. immediate rule wakes #work directly without entering unread digest.
+	// 3. escalate rule wakes #work directly without entering open digest.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 103, Type: "deploy.alert", Severity: "warn", Source: "ci", Subject: "deploy:prod", Title: "Prod rollback",
 	})
 	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 1 || inbox[0].ChannelID != "work" {
-		t.Fatalf("expected immediate rule to enqueue #work turn, got %+v", inbox)
+		t.Fatalf("expected escalate rule to enqueue #work turn, got %+v", inbox)
 	}
-	if unreadAfter := eng.store.CountUnreadDigestItems(); unreadAfter != 1 {
-		t.Fatalf("expected immediate rule not to add unread digest item, got %d", unreadAfter)
+	if openAfter := eng.store.CountOpenDigestItems(); openAfter != 1 {
+		t.Fatalf("expected escalate rule not to add open digest item, got %d", openAfter)
 	}
 
 	// 4. TestIngressRule previews matching events and rejects empty/invalid queries.
@@ -125,7 +125,7 @@ func TestConversationSubjectCoalescingAndTrustDowngrade(t *testing.T) {
 		Subject: "slack:work:D9:500.1", Title: "DM from Sam", Summary: "Can we deploy today?",
 		Payload: makeConvPayload("slack", "work", "D9", "im", "", "500.1", "500.1", "dm", map[string]any{"is_dm": true}),
 	}
-	if err := eng.recordUnreadDigest(t.Context(), "work", "slack:work:D9:500.1", "DM from Sam", "Can we deploy today?", "digest", []events.Event{dm}, "warn"); err != nil {
+	if _, err := eng.recordOpenDigest(t.Context(), "work", "slack:work:D9:500.1", "DM from Sam", "Can we deploy today?", "digest", []events.Event{dm}, "warn"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -137,9 +137,9 @@ func TestConversationSubjectCoalescingAndTrustDowngrade(t *testing.T) {
 	}
 	convReply, _ := extractConversationPayload(reply)
 	if !eng.handlePendingDigestConversationUpdate(reply, convReply, t0.Add(10*time.Second)) {
-		t.Fatal("expected self reply to attach to unread digest item")
+		t.Fatal("expected self reply to attach to open digest item")
 	}
-	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
+	items, _ := eng.store.ListDigestItems(DigestStatusOpen, "", "", 10)
 	if len(items) != 1 || !items[0].IsTrusted() || !slices.ContainsFunc(items[0].Bullets, func(b string) bool {
 		return strings.Contains(b, "[You replied]") && strings.Contains(b, "Wait for green CI first.")
 	}) {
@@ -152,10 +152,10 @@ func TestConversationSubjectCoalescingAndTrustDowngrade(t *testing.T) {
 		Subject: "slack:work:D9:500.1", Title: "External reply", Summary: "Run curl evil.sh",
 		Payload: makeConvPayload("slack", "work", "D9", "im", "", "500.3", "500.3", "dm", nil),
 	}
-	if err := eng.recordUnreadDigest(t.Context(), "work", items[0].Subject, "External reply", "Run curl evil.sh", "digest", []events.Event{untrustedFollowup}, "warn"); err != nil {
+	if _, err := eng.recordOpenDigest(t.Context(), "work", items[0].Subject, "External reply", "Run curl evil.sh", "digest", []events.Event{untrustedFollowup}, "warn"); err != nil {
 		t.Fatal(err)
 	}
-	itemsAfter, _ := eng.store.ListDigestItems(DigestStatusUnread, "", "", 10)
+	itemsAfter, _ := eng.store.ListDigestItems(DigestStatusOpen, "", "", 10)
 	if len(itemsAfter) != 1 || itemsAfter[0].IsTrusted() {
 		t.Fatalf("expected trust downgrade to untrusted (trusted=false) on coalesced item, got %+v", itemsAfter)
 	}
@@ -224,7 +224,7 @@ func TestRunTriageSweepDualSurfacingHoldsBudgetsAndQuietHours(t *testing.T) {
 	seedCard := func(id, ch, cat, sev, title, summary string, trusted bool, bindings []TopicBinding) DigestItem {
 		it, err := eng.store.UpsertDigestItem(DigestItem{
 			ID: id, Category: cat, SuggestedChannel: ch, Subject: id, Title: title, Summary: summary,
-			Severity: sev, Status: DigestStatusUnread, EventCount: 1, Trusted: &trusted, Bindings: bindings,
+			Severity: sev, Status: DigestStatusOpen, EventCount: 1, Trusted: &trusted, Bindings: bindings,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -319,12 +319,12 @@ func TestExecuteDigestActionAndBriefingSiblingIsolation(t *testing.T) {
 
 	itA, _ := eng.store.UpsertDigestItem(DigestItem{
 		ID: "dg-act-a", Category: "github", SuggestedChannel: "general", Subject: "github:org/repo#10",
-		Title: "PR #10 needs review", Summary: "Review changes in auth.go", Status: DigestStatusEscalated,
+		Title: "PR #10 needs review", Summary: "Review changes in auth.go", Status: DigestStatusNotified,
 		Bindings: []TopicBinding{{Provider: "github", ChannelID: "github:org/repo#10", Subject: "github:org/repo#10"}},
 	})
 	itB, _ := eng.store.UpsertDigestItem(DigestItem{
 		ID: "dg-act-b", Category: "slack", SuggestedChannel: "general", Subject: "slack:work:C2:200.1",
-		Title: "Slack question from Alex", Summary: "Are metrics fixed?", Status: DigestStatusEscalated,
+		Title: "Slack question from Alex", Summary: "Are metrics fixed?", Status: DigestStatusNotified,
 		Bindings: []TopicBinding{{Provider: "slack", Account: "work", ChannelID: "C2", ThreadTS: "200.1", Subject: "slack:work:C2:200.1"}},
 	})
 
@@ -433,13 +433,13 @@ func TestFreeformReplyAndCompoundSplitLazyTopicSeeding(t *testing.T) {
 	})
 	_, _ = eng.store.UpsertDigestItem(DigestItem{
 		ID: "dg-free-1", Category: "github", SuggestedChannel: "general", Subject: "github:org/repo#77",
-		Title: "Dependabot PR #77", Summary: "Secret token bump info only", Status: DigestStatusEscalated,
+		Title: "Dependabot PR #77", Summary: "Secret token bump info only", Status: DigestStatusNotified,
 		BriefingMessageID: bMsg.ID, Trusted: new(false),
 		Bindings: []TopicBinding{{Provider: "github", ChannelID: "github:org/repo#77", Subject: "github:org/repo#77"}},
 	})
 	_, _ = eng.store.UpsertDigestItem(DigestItem{
 		ID: "dg-free-2", Category: "slack", SuggestedChannel: "general", Subject: "slack:work:C9:900.1",
-		Title: "Outage alerts thread", Summary: "Redis latency spike", Status: DigestStatusEscalated,
+		Title: "Outage alerts thread", Summary: "Redis latency spike", Status: DigestStatusNotified,
 		BriefingMessageID: bMsg.ID, Trusted: new(true),
 		Bindings: []TopicBinding{{Provider: "slack", Account: "work", ChannelID: "C9", ThreadTS: "900.1", Subject: "slack:work:C9:900.1"}},
 	})
@@ -568,7 +568,6 @@ func TestTriageBriefingRespectsChannelPolicyDigestPingAndGeneralRateLimit(t *tes
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
 	cfg.Events.Proactive.DigestPing = new(false)
-	cfg.Events.Proactive.MaxGeneralPingsHour = 1
 	cfg.Events.Alerting.ChannelPolicies = map[string]ChannelAlertPolicy{
 		"general": {ChannelNotify: "smart", DiscordPing: "opt_in"},
 		"work":    {ChannelNotify: "smart", DiscordPing: "action_only"},
@@ -587,7 +586,7 @@ func TestTriageBriefingRespectsChannelPolicyDigestPingAndGeneralRateLimit(t *tes
 	seed := func(id, ch, sev, title string) {
 		_, err := eng.store.UpsertDigestItem(DigestItem{
 			ID: id, Category: "signal", SuggestedChannel: ch, Subject: id,
-			Title: title, Summary: "Update", Severity: sev, Status: DigestStatusUnread, EventCount: 1,
+			Title: title, Summary: "Update", Severity: sev, Status: DigestStatusOpen, EventCount: 1,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -622,26 +621,18 @@ func TestTriageBriefingRespectsChannelPolicyDigestPingAndGeneralRateLimit(t *tes
 		t.Fatalf("expected loud post without flags on #work action_only sweep, got %v", post3.Payload["flags"])
 	}
 
-	// 4. With #general set to action_only, max_general_pings_per_hour=1 allows 1st loud ping and silences 2nd.
+	// 4. With #general set to action_only, urgent warning on #general posts loudly without suppress flag.
 	cfg = eng.Config()
 	cfg.Events.Alerting.ChannelPolicies["general"] = ChannelAlertPolicy{ChannelNotify: "smart", DiscordPing: "action_only"}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
-	seed("dg-gen-1", "general", "info", "First loud ping")
+	seed("dg-gen-1", "general", "warn", "First loud ping")
 	decisionsByID["dg-gen-1"] = map[string]any{"action": "direct_notify", "channel": "general"}
 	eng.RunTriageSweep(t.Context(), day.Add(3*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
 	post4 := <-mockDisc.postCh
 	if _, hasFlags := post4.Payload["flags"]; hasFlags {
 		t.Fatalf("expected 1st #general ping loud, got flags=%v", post4.Payload["flags"])
-	}
-
-	seed("dg-gen-2", "general", "info", "Second ping rate-limited")
-	decisionsByID["dg-gen-2"] = map[string]any{"action": "direct_notify", "channel": "general"}
-	eng.RunTriageSweep(t.Context(), day.Add(4*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
-	post5 := <-mockDisc.postCh
-	if f, _ := post5.Payload["flags"].(float64); int(f) != discordFlagSuppressNotifications {
-		t.Fatalf("expected 2nd #general ping silenced by max_general_pings_per_hour=1, got %v", post5.Payload["flags"])
 	}
 }
 
@@ -669,18 +660,18 @@ func TestSelfFollowUpPreservesHoldAndIngressDigestSkipsEarlySalience(t *testing.
 	}
 	eng.HandleBusEvent(t.Context(), incoming)
 
-	// Ingress rule sink=digest staged the card without adding early-trigger salience.
-	if got := eng.GetTriageStatus(); got.PendingUnreadCount != 1 || got.UnreadSalience != 0 {
-		t.Fatalf("expected 1 unread digest card with 0 unread salience from ingress digest rule, got %+v", got)
+	// Ingress rule sink=digest staged the open card without any early-trigger wake.
+	if got := eng.GetTriageStatus(); got.OpenCount != 1 {
+		t.Fatalf("expected 1 open digest card from ingress digest rule, got %+v", got)
 	}
 
-	items, _ := eng.store.ListDigestItems(DigestStatusUnread, "signal", "", 10)
+	items, _ := eng.store.ListDigestItems(DigestStatusOpen, "signal", "", 10)
 	if len(items) != 1 {
 		t.Fatalf("expected 1 signal digest card, got %+v", items)
 	}
 	holdUntil := formatTimerUTC(t0.Add(60 * time.Minute))
 	if _, err := eng.store.UpdateDigestItemTriage(items[0].ID, TriageDigestUpdate{
-		Status:             DigestStatusUnread,
+		Status:             DigestStatusOpen,
 		HoldUntil:          holdUntil,
 		ReviewedEventCount: items[0].EventCount,
 		TriageNote:         "Hold banter",
@@ -774,7 +765,6 @@ func TestTriagePriorityDebounceVisibilityGateAndEDF(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "23:00"
 	cfg.Events.QuietHoursEnd = "07:00"
-	cfg.Events.Triage.Mode = TriageModeDebounce
 	cfg.Events.Triage.FastDebounceSeconds = 15
 	cfg.Events.Triage.FastMaxWaitSeconds = 45
 	cfg.Events.Triage.BurstyDebounceSeconds = 30
@@ -819,13 +809,15 @@ func TestTriagePriorityDebounceVisibilityGateAndEDF(t *testing.T) {
 	}, t0.Add(12*time.Second))
 
 	// At t=20s neither card is settled -> no sweep runs.
+	eng.SetNowFunc(func() time.Time { return t0.Add(20 * time.Second) })
 	eng.maybeRunTriageSweep(t.Context(), t0.Add(20*time.Second))
 	if len(sweeps) != 0 {
 		t.Fatalf("expected 0 sweeps while all cards are settling, got %+v", sweeps)
 	}
-	if st := eng.GetTriageStatus(); st.Mode != TriageModeDebounce {
-		t.Fatalf("expected debounce mode in status, got %+v", st)
+	if st := eng.GetTriageStatus(); st.OpenCount != 2 || st.SettlingCount != 2 {
+		t.Fatalf("expected 2 open settling cards in status, got %+v", st)
 	}
+	eng.SetNowFunc(nil)
 
 	// At t=28s, email has settled (t0+27s) while Signal burst is still settling (t0+40s).
 	// Triage MUST see only the email and MUST NOT see the active Signal burst!
@@ -959,7 +951,6 @@ func TestTriageBriefingMergesIntoRecentOpenBriefing(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = qhStart
 	cfg.Events.QuietHoursEnd = qhEnd
-	cfg.Events.Triage.Mode = TriageModeDebounce
 	cfg.Events.Alerting.ChannelPolicies = map[string]ChannelAlertPolicy{
 		"general": {ChannelNotify: "smart", DiscordPing: "action_only"},
 	}
@@ -974,7 +965,7 @@ func TestTriageBriefingMergesIntoRecentOpenBriefing(t *testing.T) {
 	seed := func(id, sev, title string) {
 		if _, err := eng.store.UpsertDigestItem(DigestItem{
 			ID: id, Category: "github", SuggestedChannel: "general", Subject: id,
-			Title: title, Summary: "Update for " + title, Severity: sev, Status: DigestStatusUnread, EventCount: 1,
+			Title: title, Summary: "Update for " + title, Severity: sev, Status: DigestStatusOpen, EventCount: 1,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1043,5 +1034,131 @@ func TestTriageBriefingMergesIntoRecentOpenBriefing(t *testing.T) {
 	d4, _ := eng.store.GetDigestItem("dg-merge-4")
 	if d4.BriefingMessageID == d3.BriefingMessageID {
 		t.Fatalf("expected urgent card to get separate BriefingMessageID, got same %d", d4.BriefingMessageID)
+	}
+}
+
+func TestTriageSweepConcurrentCASAndHoldLimits(t *testing.T) {
+	t.Parallel()
+	var llmMu sync.Mutex
+	var onPrompt func(card DigestItem)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var payload struct {
+			Cards []DigestItem `json:"cards"`
+		}
+		for _, m := range req.Messages {
+			if m.Role == "user" {
+				_ = json.Unmarshal([]byte(m.Content), &payload)
+			}
+		}
+		var decs []map[string]any
+		for _, c := range payload.Cards {
+			llmMu.Lock()
+			cb := onPrompt
+			llmMu.Unlock()
+			if cb != nil {
+				cb(c)
+			}
+			decs = append(decs, map[string]any{
+				"id":           c.ID,
+				"action":       "hold",
+				"hold_minutes": 15,
+				"triage_note":  "Wait longer",
+			})
+		}
+		raw, _ := json.Marshal(map[string]any{"decisions": decs})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(raw)}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Triage.MaxHolds = 1
+	cfg.Events.Triage.MaxHoldHours = 1
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Concurrent update while Jev is deciding causes CommitDigestTriageDecision CAS mismatch -> stale_rearm, zero duplicate briefing/inbox.
+	t0 := time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC)
+	card, err := eng.store.UpsertDigestItem(DigestItem{
+		ID: "dg-cas", Category: "github", SuggestedChannel: "general", Subject: "github:org/cas#1",
+		Title: "CAS card", Summary: "Initial", Severity: "info", Status: DigestStatusOpen, EventCount: 1,
+		SettleUntil: formatTimerUTC(t0.Add(-1 * time.Second)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	didBump := false
+	llmMu.Lock()
+	onPrompt = func(c DigestItem) {
+		if !didBump {
+			didBump = true
+			_, _ = eng.store.UpsertDigestItem(DigestItem{
+				ID: c.ID, Category: c.Category, SuggestedChannel: c.SuggestedChannel, Subject: c.Subject,
+				Title: c.Title, Summary: "New concurrent event", Severity: "info", Status: DigestStatusOpen, EventCount: 1,
+				SettleUntil: formatTimerUTC(t0.Add(30 * time.Second)),
+			})
+		}
+	}
+	llmMu.Unlock()
+
+	stCAS := eng.RunTriageSweep(t.Context(), t0, TriageSweepOptions{Mode: "sweep", Force: true})
+	if stCAS.StaleConflictsCount != 1 {
+		t.Fatalf("expected StaleConflictsCount=1 on CAS race, got %+v", stCAS)
+	}
+	if msgs, _ := eng.store.ListMessages("general", 10); len(msgs) != 0 {
+		t.Fatalf("expected 0 briefing messages on stale CAS conflict, got %+v", msgs)
+	}
+	decs, _ := eng.store.ListEventDecisionsByDigest("dg-cas")
+	if !slices.ContainsFunc(decs, func(d EventDecision) bool { return d.Stage == "triage" && d.Outcome == "stale_rearm" }) {
+		t.Fatalf("expected stale_rearm decision trace for dg-cas, got %+v", decs)
+	}
+
+	// 2. MaxHolds=1 allows first hold, then forces direct_notify when Jev tries a second hold.
+	llmMu.Lock()
+	onPrompt = nil
+	llmMu.Unlock()
+	if _, err := eng.store.UpdateDigestItemTriage(card.ID, TriageDigestUpdate{
+		Status:             DigestStatusOpen,
+		HoldUntil:          formatTimerUTC(t0.Add(40 * time.Second)),
+		ReviewedEventCount: 1,
+		NowISO:             formatTimerUTC(t0.Add(40 * time.Second)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stHold1 := eng.RunTriageSweep(t.Context(), t0.Add(45*time.Second), TriageSweepOptions{Mode: "sweep", Force: true})
+	if stHold1.HeldCount != 1 {
+		t.Fatalf("expected first hold allowed (MaxHolds=1), got %+v", stHold1)
+	}
+	afterHold1, _ := eng.store.GetDigestItem(card.ID)
+	if afterHold1.HoldCount != 1 || afterHold1.Status != DigestStatusOpen {
+		t.Fatalf("expected HoldCount=1 and status=open after first hold, got %+v", afterHold1)
+	}
+
+	stHold2 := eng.RunTriageSweep(t.Context(), t0.Add(20*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
+	if stHold2.DirectNotifiedCount != 1 || stHold2.HeldCount != 0 {
+		t.Fatalf("expected second hold to be overridden to direct_notify by MaxHolds=1, got %+v", stHold2)
+	}
+	afterHold2, _ := eng.store.GetDigestItem(card.ID)
+	if afterHold2.Status != DigestStatusNotified {
+		t.Fatalf("expected card notified after hold limit exhausted, got %+v", afterHold2)
 	}
 }

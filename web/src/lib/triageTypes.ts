@@ -5,17 +5,18 @@ export interface EventIngressRule {
   name?: string;
   enabled: boolean;
   match_query: string;
-  sink: 'noise' | 'digest' | 'immediate';
+  sink: 'noise' | 'digest' | 'escalate';
+  expires_at?: string;
+  reason?: string;
   channel_id?: string;
   priority?: 'normal' | 'urgent' | 'immediate' | 'fast' | 'bursty' | 'low' | '';
 }
 
 export interface EventTriageConfig {
   enabled?: boolean;
-  mode?: 'debounce' | 'interval';
-  interval_minutes?: number;
   max_escalations_per_hour?: number;
-  min_salience_early_trigger?: number;
+  max_holds?: number;
+  max_hold_hours?: number;
   fast_debounce_seconds?: number;
   fast_max_wait_seconds?: number;
   bursty_debounce_seconds?: number;
@@ -27,8 +28,8 @@ export interface EventTriageConfig {
 
 export interface TriageStatus {
   enabled: boolean;
-  mode?: 'debounce' | 'interval';
-  interval_minutes: number;
+  max_holds?: number;
+  max_hold_hours?: number;
   last_run_at?: string;
   last_mode?: string;
   reviewed_count?: number;
@@ -38,10 +39,12 @@ export interface TriageStatus {
   held_count?: number;
   noise_count?: number;
   deferred_count?: number;
-  pending_unread_count?: number;
+  stale_conflicts_count?: number;
+  open_count?: number;
+  ready_count?: number;
   settling_count?: number;
+  dead_events_count?: number;
   next_due_at?: string;
-  unread_salience?: number;
   last_error?: string;
 }
 
@@ -72,9 +75,57 @@ export interface RuleTestResponse {
   samples: RuleTestSample[];
 }
 
+export interface EventDecision {
+  id: number;
+  raw_event_id?: number;
+  digest_id?: string;
+  inbox_id?: number;
+  topic_id?: string;
+  approval_id?: string;
+  stage: string;
+  outcome: string;
+  actor_type: string;
+  actor_id?: string;
+  reason?: string;
+  trust_verdict?: string;
+  trust_source?: string;
+  channel_id?: string;
+  metadata?: JsonObject;
+  created_at: string;
+}
+
+export interface DeadEvent {
+  id: number;
+  stage: string;
+  consumer: string;
+  raw_event_id?: number;
+  digest_id?: string;
+  inbox_id?: number;
+  source?: string;
+  event_type?: string;
+  raw_payload_json?: string;
+  headers_json?: string;
+  error_code: string;
+  error_message: string;
+  attempts: number;
+  status: 'dead' | 'replayed' | 'discarded';
+  note?: string;
+  created_at: string;
+  updated_at: string;
+  replayed_at?: string;
+}
+
+export interface DeadEventsListResponse {
+  dead_events: DeadEvent[];
+  has_more?: boolean;
+  next_before_id?: number;
+}
+
 export interface FleetEvent {
   id: number;
   type: string;
+  kind?: string;
+  visibility?: string;
   severity: string;
   source: string;
   actor?: string;
@@ -83,7 +134,10 @@ export interface FleetEvent {
   dedupe_key?: string;
   title?: string;
   summary?: string;
+  tags?: string[];
+  entity?: JsonObject;
   payload?: JsonObject;
+  decision?: EventDecision;
   created_at: string;
 }
 

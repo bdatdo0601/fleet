@@ -363,8 +363,15 @@ func (e *Engine) handleIncomingConversationEvent(ctx context.Context, ev events.
 			return true
 		}
 		if isFollowUp {
-			_ = e.recordNoiseDigest("general", "conversation_followup_unmatched", []events.Event{ev}, now)
-			e.markEventsHandled(ev.ID)
+			_, _ = e.store.RecordEventDecision(EventDecision{
+				RawEventID: ev.ID,
+				Stage:      DecisionStageIngress,
+				Outcome:    IngressSinkNoise,
+				ActorType:  ActorTypeSystem,
+				ActorID:    "conversation_reconcile",
+				Reason:     "conversation_followup_unmatched",
+				ChannelID:  "general",
+			})
 		}
 		return isFollowUp
 	}
@@ -394,10 +401,17 @@ func (e *Engine) handleIncomingConversationEvent(ctx context.Context, ev events.
 		if e.handlePendingDigestConversationUpdate(ev, conv, now) {
 			return true
 		}
-		_ = e.recordNoiseDigest("general", "conversation_followup_ignored", []events.Event{ev}, now)
+		_, _ = e.store.RecordEventDecision(EventDecision{
+			RawEventID: ev.ID,
+			Stage:      DecisionStageIngress,
+			Outcome:    IngressSinkNoise,
+			ActorType:  ActorTypeSystem,
+			ActorID:    "conversation_reconcile",
+			Reason:     "conversation_followup_ignored",
+			ChannelID:  "general",
+		})
 	}
 	if isFollowUp || resolvedOrActed {
-		e.markEventsHandled(ev.ID)
 		return true
 	}
 	return false
@@ -820,7 +834,7 @@ func (e *Engine) emitConversationReconcileAmbiguityEvent(
 	}
 	readTool := cmp.Or(binding.ReadTool, e.pluginConversationReadTool(binding.Provider))
 	prompt, latestTS := buildConversationAmbiguityPrompt(top, binding, ev, snap, decision, pAmbig, topProb, readTool)
-	trusted := e.isEventTrusted(ev)
+	trusted, trustSrc := e.evaluateEventTrustWithSource(ev)
 	provLabel := cmp.Or(binding.Provider, "external")
 	ambigEv := events.Event{
 		Type:        "conversation.reconcile_ambiguous",
@@ -852,7 +866,7 @@ func (e *Engine) emitConversationReconcileAmbiguityEvent(
 			},
 		},
 	}
-	setPayloadEventTrust(ambigEv.Payload, trusted, untrustedEventRefsForEvent(ev))
+	setPayloadEventTrust(ambigEv.Payload, trusted, untrustedEventRefsForEvent(ev, trustSrc))
 	e.HandleBusEvent(ctx, ambigEv)
 }
 
@@ -875,17 +889,17 @@ func (e *Engine) enqueueConversationAmbiguityEscalation(
 	if !last.IsZero() && now.Sub(last) < convAmbiguityEscalationCooldown {
 		return
 	}
-	pCfg := normalizeEventProactiveConfig(e.Config().Events.Proactive)
-	if !e.allowProactiveWake(pCfg.MaxWakesPerHour, now) {
-		_ = e.recordUnreadDigest(ctx, top.ChannelID, cmp.Or(ev.Subject, binding.Subject, ev.Type), ev.Title, ev.Summary, "wake_budget_deferred", []events.Event{ev}, ev.Severity)
-		e.appendSystemChannelNotice("events", "event:stream", "Deferred ambiguous conversation update to Event Digest — hourly proactive wake budget reached.")
+	tCfg := normalizeEventTriageConfig(e.Config().Events.Triage)
+	if !e.allowTriageEscalation(tCfg.MaxEscalationsPerHour, now) {
+		_, _ = e.recordOpenDigest(ctx, top.ChannelID, cmp.Or(ev.Subject, binding.Subject, ev.Type), ev.Title, ev.Summary, "escalation_budget_deferred", []events.Event{ev}, ev.Severity)
+		e.appendSystemChannelNotice("events", "event:stream", "Deferred ambiguous conversation update to Event Digest — hourly triage escalation budget reached.")
 		return
 	}
 	readTool := cmp.Or(binding.ReadTool, e.pluginConversationReadTool(binding.Provider))
 	prompt, latestTS := buildConversationAmbiguityPrompt(top, binding, ev, snap, decision, pAmbig, topProb, readTool)
 	dedupeKey := fmt.Sprintf("convambig:%s:%s", top.ID, cmp.Or(latestTS, fmt.Sprint(ev.ID)))
 
-	trusted := e.isEventTrusted(ev)
+	trusted, trustSrc := e.evaluateEventTrustWithSource(ev)
 	payload := map[string]any{
 		"event_id":              ev.ID,
 		"event_type":            cmp.Or(ev.Type, "conversation.ambiguous"),
@@ -893,7 +907,7 @@ func (e *Engine) enqueueConversationAmbiguityEscalation(
 		"prompt":                prompt,
 		"conversation_bindings": []TopicBinding{binding},
 	}
-	setPayloadEventTrust(payload, trusted, untrustedEventRefsForEvent(ev))
+	setPayloadEventTrust(payload, trusted, untrustedEventRefsForEvent(ev, trustSrc))
 	if inboxEv, ins, err := e.store.EnqueueInboxTopic(top.ChannelID, top.ID, "event", dedupeKey, payload, ""); err == nil && ins {
 		_ = e.recordEscalatedDigest(top.ChannelID, top.ID, inboxEv.ID, "conversation_ambiguous", []events.Event{ev})
 		e.routerMu.Lock()

@@ -390,6 +390,48 @@ func (d *AssistantDeps) UnsubscribeEvents(ch chan events.Event) {
 	}
 }
 
+func (d *AssistantDeps) RecordDeadEvent(ev events.DeadEvent) (events.DeadEvent, error) {
+	if d == nil || d.fleet == nil || d.fleet.Events == nil {
+		return events.DeadEvent{}, nil
+	}
+	return d.fleet.Events.RecordDeadEvent(ev)
+}
+
+func (d *AssistantDeps) ListDeadEvents(f events.DeadEventFilter) ([]events.DeadEvent, error) {
+	if d == nil || d.fleet == nil || d.fleet.Events == nil {
+		return nil, nil
+	}
+	return d.fleet.Events.ListDeadEvents(f)
+}
+
+func (d *AssistantDeps) GetDeadEvent(id int64) (*events.DeadEvent, error) {
+	if d == nil || d.fleet == nil || d.fleet.Events == nil {
+		return nil, nil
+	}
+	return d.fleet.Events.GetDeadEvent(id)
+}
+
+func (d *AssistantDeps) MarkDeadEventStatus(id int64, status, note string) (events.DeadEvent, error) {
+	if d == nil || d.fleet == nil || d.fleet.Events == nil {
+		return events.DeadEvent{}, newFleetErr("event bus unavailable", 503)
+	}
+	return d.fleet.Events.MarkDeadEventStatus(id, status, note)
+}
+
+func (d *AssistantDeps) GetConsumerCursor(consumerName string) (int64, bool, error) {
+	if d == nil || d.fleet == nil || d.fleet.Events == nil {
+		return 0, false, nil
+	}
+	return d.fleet.Events.GetConsumerCursor(consumerName)
+}
+
+func (d *AssistantDeps) SetConsumerCursor(consumerName string, lastEventID int64) error {
+	if d == nil || d.fleet == nil || d.fleet.Events == nil {
+		return nil
+	}
+	return d.fleet.Events.SetConsumerCursor(consumerName, lastEventID)
+}
+
 func (d *AssistantDeps) ListDeviceNames() []string {
 	devs, err := d.fleet.List()
 	if err != nil || len(devs) == 0 {

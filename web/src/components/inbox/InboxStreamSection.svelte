@@ -41,8 +41,9 @@
     sessions: AgentSession[];
     topics: ChatTopic[];
     digest: DigestItem[];
-    unreadDigestCount: number;
-    escalatedDigestCount: number;
+    openDigestCount: number;
+    notifiedDigestCount: number;
+    investigatingDigestCount: number;
     handledDigestCount: number;
     noiseDigestCount: number;
     typeFilter: InboxTypeFilter;
@@ -59,25 +60,10 @@
   }
 
   let {
-    approvals,
-    sessions,
-    topics,
-    digest,
-    unreadDigestCount,
-    escalatedDigestCount,
-    handledDigestCount,
-    noiseDigestCount,
-    typeFilter,
-    onTypeFilterChange,
-    isModal,
-    onNavigate,
-    onInspectAgent,
-    onFollowUpAgent,
-    onDismissApprovalLocally,
-    onRefresh,
-    onRefreshQuietly,
-    onReceiptsSent,
-    refreshEpoch = 0,
+    approvals, sessions, topics, digest,
+    openDigestCount, notifiedDigestCount, investigatingDigestCount, handledDigestCount, noiseDigestCount,
+    typeFilter, onTypeFilterChange, isModal, onNavigate, onInspectAgent, onFollowUpAgent,
+    onDismissApprovalLocally, onRefresh, onRefreshQuietly, onReceiptsSent, refreshEpoch = 0,
   }: Props = $props();
 
   let scope = $state<InboxScopeFilter>("attention");
@@ -91,12 +77,17 @@
   let sessionReadItems = $state<Record<string, DigestItem>>({});
   let extraUnreadItems = $state<DigestItem[]>([]);
   let loadingMoreUnread = $state(false);
-
   let historyItems = $state<DigestItem[]>([]);
   let historyLoading = $state(false);
   let historyNextCursor = $state("");
   let historyHasMore = $state(false);
-  let historyCounts = $state<{ escalated?: number; handled?: number; noise?: number }>({});
+
+  let historyCounts = $state<{
+    notified?: number;
+    investigating?: number;
+    handled?: number;
+    noise?: number;
+  }>({});
 
   let activeObserver = $state<DigestReadObserver | null>(null);
   let historySeq = 0;
@@ -130,7 +121,7 @@
   );
 
   const isDigestHistoryScope = $derived(
-    scope === "escalated" || scope === "handled" || scope === "noise"
+    scope === "notified" || scope === "investigating" || scope === "handled" || scope === "noise",
   );
 
   const scopedApprovals = $derived(isDigestHistoryScope ? [] : approvals);
@@ -149,19 +140,15 @@
   );
 
   const visibleItems = $derived(
-    filterAndSortInboxStream(allStreamItems, {
-      typeFilter,
-      query: searchQuery,
-      sort,
-    })
+    filterAndSortInboxStream(allStreamItems, { typeFilter, query: searchQuery, sort })
   );
 
   const pendingServerReadCount = $derived(
     Object.keys(sessionReadItems).filter((id) => unreadById.has(id)).length
   );
 
-  const effectiveUnreadCount = $derived(Math.max(0, unreadDigestCount - pendingServerReadCount));
-  const hasMoreUnread = $derived(unreadDigestCount > unreadById.size);
+  const effectiveUnreadCount = $derived(Math.max(0, openDigestCount - pendingServerReadCount));
+  const hasMoreUnread = $derived(openDigestCount > unreadById.size);
 
   const toolbarCounts = $derived({
     total: scopedApprovals.length + scopedSessions.length + scopedTopics.length + scopedDigest.length,
@@ -169,7 +156,8 @@
     sessions: scopedSessions.length,
     topics: scopedTopics.length,
     digest: scopedDigest.length,
-    escalated: historyCounts.escalated ?? escalatedDigestCount,
+    notified: historyCounts.notified ?? notifiedDigestCount,
+    investigating: historyCounts.investigating ?? investigatingDigestCount,
     handled: historyCounts.handled ?? handledDigestCount,
     noise: historyCounts.noise ?? noiseDigestCount,
   });
@@ -179,11 +167,7 @@
       return collapseOverrides[key];
     }
 
-    if (bulkCollapsed !== null) {
-      return !bulkCollapsed;
-    }
-
-    return defaultExpanded;
+    return bulkCollapsed !== null ? !bulkCollapsed : defaultExpanded;
   }
 
   const anyVisibleExpanded = $derived(
@@ -196,8 +180,7 @@
   }
 
   function toggleItemExpanded(key: string, defaultExpanded: boolean) {
-    const nextVal = !isItemExpanded(key, defaultExpanded);
-    collapseOverrides = { ...collapseOverrides, [key]: nextVal };
+    collapseOverrides = { ...collapseOverrides, [key]: !isItemExpanded(key, defaultExpanded) };
   }
 
   $effect(() => {
@@ -283,7 +266,8 @@
       historyNextCursor = page?.next_cursor || "";
       historyHasMore = Boolean(page?.has_more && historyNextCursor);
       historyCounts = {
-        escalated: page?.escalated_count,
+        notified: page?.notified_count,
+        investigating: page?.investigating_count,
         handled: page?.handled_count,
         noise: page?.noise_count,
       };
@@ -336,7 +320,7 @@
 
     try {
       const cursor = `${last.updated_at || last.created_at || ""}|${last.id}`;
-      const page = await fetchDigestPage("unread", cursor, 25);
+      const page = await fetchDigestPage("open", cursor, 25);
       const incoming = Array.isArray(page?.items) ? page.items : [];
       const seen = new Set(unreadById.keys());
       const added = incoming.filter((item) => !seen.has(item.id));

@@ -157,7 +157,7 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 	ctxBg := &toolExecContext{ChannelID: "general", TopicID: topA.ID, Source: "event", BypassHITL: true, Config: eng.Config()}
 
 	// 1. Explicit ask overrides global AutoApprove=true.
-	if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, "vault_write", "vault_write"); dec.Action != hitlActionAsk || dec.Reason != "policy" {
+	if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, "vault_write", "vault_write"); dec.Action != hitlActionAsk || dec.Reason != "policy_ask" || dec.EffectClass != HITLClassInternalWrite {
 		t.Fatalf("expected explicit ask to override AutoApprove, got %+v", dec)
 	}
 	// 2. Explicit deny blocks even when BypassHITL=true.
@@ -165,7 +165,7 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 		t.Fatalf("expected explicit deny to block, got %+v", dec)
 	}
 	// 3. Explicit auto on #ops works even when BypassHITL=false.
-	if dec := eng.EvaluateHITL(eng.Config(), ctxOps, "agent_spawn", "fleet_spawn_agent"); dec.Action != hitlActionAllow || dec.Reason != "policy" {
+	if dec := eng.EvaluateHITL(eng.Config(), ctxOps, "agent_spawn", "fleet_spawn_agent"); dec.Action != hitlActionAllow || dec.Reason != "policy_auto" || dec.EffectClass != HITLClassInternalWrite {
 		t.Fatalf("expected explicit channel auto policy to allow, got %+v", dec)
 	}
 	// 4. hitl_policy is never bypassed even on approval replay? Only Source=="approval" replays.
@@ -199,10 +199,10 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 		t.Fatalf("expected vault grant to cover vault_write in topA, got %+v", dec)
 	}
 	for _, tc := range []struct{ risk, tool, wantReason string }{
-		{"host_exec", "host_exec", "once_only_mandatory"},
-		{"host_acl_grant", "host_request_path_access", "once_only_mandatory"},
-		{"host_write", "host_write_file", "once_only_mandatory"},
-		{"lighthouse_spawn", "fleet_spawn_agent", "once_only_mandatory"},
+		{"host_exec", "host_exec", "once_only_host"},
+		{"host_acl_grant", "host_request_path_access", "once_only_host"},
+		{"host_write", "host_write_file", "once_only_host"},
+		{"lighthouse_spawn", "fleet_spawn_agent", "once_only_host"},
 	} {
 		if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, tc.risk, tc.tool); dec.Action != hitlActionAsk || dec.Reason != tc.wantReason {
 			t.Fatalf("expected %s/%s NOT covered by vault grant (want ask/%s), got %+v", tc.tool, tc.risk, tc.wantReason, dec)
@@ -221,9 +221,9 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 	if dec := eng.EvaluateHITL(eng.Config(), ctxTopB, "vault_write", "vault_write"); dec.Action != hitlActionAsk {
 		t.Fatalf("expected topB not to inherit topA grant, got %+v", dec)
 	}
-	// Untrusted event turns always gate sandbox_exec via HITL; trusted background turns still allow sandbox_exec in user space.
-	if dec := eng.EvaluateHITL(eng.Config(), ctxBg, "sandbox_exec", "code_exec"); dec.Action != hitlActionAsk || dec.Reason != "untrusted_turn" {
-		t.Fatalf("expected untrusted background sandbox_exec to ask/untrusted_turn, got %+v", dec)
+	// Untrusted event turns always gate code_exec via HITL; trusted background turns still allow code_exec in user space.
+	if dec := eng.EvaluateHITL(eng.Config(), ctxBg, "sandbox_exec", "code_exec"); dec.Action != hitlActionAsk || dec.Reason != "untrusted_external_effect" || dec.EffectClass != HITLClassExternalEffect {
+		t.Fatalf("expected untrusted background code_exec to ask/untrusted_external_effect, got %+v", dec)
 	}
 	ctxTrustedBg := &toolExecContext{ChannelID: "general", TopicID: topA.ID, Source: "timer", UntrustedEvent: false, UntrustedEventSet: true, BypassHITL: true, Config: eng.Config()}
 	if dec := eng.EvaluateHITL(eng.Config(), ctxTrustedBg, "sandbox_exec", "code_exec"); dec.Action != hitlActionAllow {
@@ -500,7 +500,7 @@ func TestTrustedEventAutoApproveAndGuardrails(t *testing.T) {
 		UntrustedEventSet: true,
 		Config:            cfgAsk,
 	}
-	if dec := eng.EvaluateHITL(cfgAsk, trustedAskCtx, "external", "mcp__github__get_pull_request"); dec.Action != hitlActionAsk || dec.Reason != "policy" {
+	if dec := eng.EvaluateHITL(cfgAsk, trustedAskCtx, "external", "mcp__github__get_pull_request"); dec.Action != hitlActionAsk || dec.Reason != "policy_ask" || dec.EffectClass != HITLClassExternalEffect {
 		t.Fatalf("expected explicit ask policy to override AutoApprove on trusted event, got %+v", dec)
 	}
 	if dec := eng.EvaluateHITL(cfgAsk, trustedAskCtx, "mcp_elicitation", MCPElicitationApprovalTool); dec.Action != hitlActionDeny || dec.Reason != "denied_by_policy" {
@@ -530,8 +530,8 @@ func TestTrustedEventAutoApproveAndGuardrails(t *testing.T) {
 				UntrustedEventSet: tc.untrustedEventSet,
 				Config:            eng.Config(),
 			}
-			if dec := eng.EvaluateHITL(eng.Config(), ctx, "external", "mcp__github__get_pull_request"); dec.Action != hitlActionAsk || dec.Reason != "untrusted_turn" {
-				t.Fatalf("expected ask/untrusted_turn, got %+v", dec)
+			if dec := eng.EvaluateHITL(eng.Config(), ctx, "external", "mcp__github__get_pull_request"); dec.Action != hitlActionAsk || dec.Reason != "untrusted_external_effect" || dec.EffectClass != HITLClassExternalEffect {
+				t.Fatalf("expected ask/untrusted_external_effect, got %+v", dec)
 			}
 			if eng.canAutoApprovePendingChallengeInScope(eng.Config(), &approvalRequiredError{
 				ToolName:  "mcp__github__get_pull_request",
@@ -552,7 +552,8 @@ func TestTrustedEventAutoApproveAndGuardrails(t *testing.T) {
 		})
 	}
 
-	// 5. Untrusted event turn with BypassHITL=true STILL requires HITL approval for sandbox_exec.
+	// 5. Targeted HITL: offline sandbox_exec (read_only) is autonomous even on untrusted turns,
+	// while external/code_exec effects ask with untrusted_external_effect.
 	untrustedSandboxCtx := &toolExecContext{
 		ChannelID:         "general",
 		Source:            "event",
@@ -562,8 +563,11 @@ func TestTrustedEventAutoApproveAndGuardrails(t *testing.T) {
 		UntrustedEventSet: true,
 		Config:            eng.Config(),
 	}
-	if dec := eng.EvaluateHITL(eng.Config(), untrustedSandboxCtx, "sandbox", "sandbox_exec"); dec.Action != hitlActionAsk || dec.Reason != "untrusted_turn" {
-		t.Fatalf("expected untrusted_turn HITL gate on sandbox_exec even with BypassHITL=true, got %+v", dec)
+	if dec := eng.EvaluateHITL(eng.Config(), untrustedSandboxCtx, "sandbox_exec", "sandbox_exec"); dec.Action != hitlActionAllow || dec.Reason != "read_only_sandbox" || dec.EffectClass != HITLClassReadOnly {
+		t.Fatalf("expected read_only_sandbox autonomous allow on sandbox_exec even with UntrustedEvent, got %+v", dec)
+	}
+	if dec := eng.EvaluateHITL(eng.Config(), untrustedSandboxCtx, "external", "code_exec"); dec.Action != hitlActionAsk || dec.Reason != "untrusted_external_effect" || dec.EffectClass != HITLClassExternalEffect {
+		t.Fatalf("expected untrusted_external_effect HITL gate on external/code_exec even with BypassHITL=true, got %+v", dec)
 	}
 }
 
@@ -582,7 +586,7 @@ func TestUntrustedEventsPropagateToApprovalAndTrustResume(t *testing.T) {
 		{ID: 1, Type: "usage.alert", Source: "fleet", Actor: "system", Title: "quota ok"},
 		{ID: 2, Type: "slack.message", Source: "plugin:slacker", Actor: "U_EXT", Title: "ping"},
 	}
-	if err := eng.recordUnreadDigest(t.Context(), "general", "mixed-batch", "", "", "test", batch, "error"); err != nil {
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "mixed-batch", "", "", "test", batch, "error"); err != nil {
 		t.Fatal(err)
 	}
 	eng.RunTriageSweep(t.Context(), now, TriageSweepOptions{Mode: "sweep", Force: true})
@@ -605,8 +609,14 @@ func TestUntrustedEventsPropagateToApprovalAndTrustResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng.enqueueEventTurnWithTopic(events.Event{ID: 11, Source: "github:webhook", Type: "github.pr_comment", Actor: "octocat", Title: "c1"}, "general", top.ID)
-	eng.enqueueEventTurnWithTopic(events.Event{ID: 12, Source: "plugin:slacker", Type: "slack.message", Actor: "U2", Title: "c2"}, "general", top.ID)
+	_, _, _ = eng.enqueueEventTurnWithProvenance(
+		events.Event{ID: 11, Source: "github:webhook", Type: "github.pr_comment", Actor: "octocat", Title: "c1"},
+		"general", top.ID, false, []UntrustedEventRef{{Source: "github:webhook", Type: "github.pr_comment", Actor: "octocat"}}, "test", ActorTypeSystem,
+	)
+	_, _, _ = eng.enqueueEventTurnWithProvenance(
+		events.Event{ID: 12, Source: "plugin:slacker", Type: "slack.message", Actor: "U2", Title: "c2"},
+		"general", top.ID, false, []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U2"}}, "test", ActorTypeSystem,
+	)
 	chosen, err := eng.store.ClaimNextInbox()
 	if err != nil || chosen == nil {
 		t.Fatalf("expected coalesced inbox wakeup, got %+v err=%v", chosen, err)
@@ -632,13 +642,13 @@ func TestUntrustedEventsPropagateToApprovalAndTrustResume(t *testing.T) {
 		0.5,
 		0.5,
 	)
-	eng.enqueueEventTurnWithTopic(events.Event{
+	_, _, _ = eng.enqueueEventTurnWithProvenance(events.Event{
 		ID:      14,
 		Source:  "conversation_reconcile",
 		Type:    "conversation.reconcile_ambiguous",
 		Actor:   "U_AMBIG",
 		Payload: map[string]any{"untrusted_event": true, "untrusted_events": []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U_AMBIG"}}},
-	}, "general", top.ID)
+	}, "general", top.ID, false, []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U_AMBIG"}}, "test", ActorTypeSystem)
 	inboxAmbig, err := eng.store.ListInbox("queued", 10)
 	if err != nil || len(inboxAmbig) == 0 {
 		t.Fatalf("expected queued ambiguity item, got %+v err=%v", inboxAmbig, err)

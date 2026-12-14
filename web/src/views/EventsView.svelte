@@ -1,10 +1,12 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import DeadEventsPanel from "../components/events/DeadEventsPanel.svelte";
   import type { EventEscalationResult } from "../components/events/EventRowCard.svelte";
   import EventsTable from "../components/events/EventsTable.svelte";
   import AlertBanner from "../components/ui/AlertBanner.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
   import FilterChips from "../components/ui/FilterChips.svelte";
+  import SubTabs from "../components/ui/SubTabs.svelte";
   import { openAgentInspectModal } from "../lib/agentsModals";
   import { api } from "../lib/api";
   import type { ChannelInfo } from "../lib/chat/chatHelpers";
@@ -52,6 +54,8 @@
   let expandedIds = $state<Set<number>>(new Set());
   let escalatedById = $state<Record<number, EventEscalationResult>>({});
   let tableRef = $state<EventsTable | null>(null);
+  let activeTab = $state<"live" | "dead">("live");
+  let deadCount = $state(0);
   let loadSeq = 0;
   let reconnectStreamFn: (() => void) | null = null;
 
@@ -519,9 +523,30 @@
         }}
       />
     </div>
+    {#if appStore.isAdmin}
+      <SubTabs
+        tabs={[
+          { id: "live", label: "Live Stream" },
+          { id: "dead", label: "Dead Events", count: deadCount > 0 ? deadCount : null },
+        ]}
+        active={activeTab}
+        ariaLabel="Event stream view mode"
+        onSelect={(id) => {
+          activeTab = id;
+        }}
+      />
+    {/if}
   </div>
 
-  {#if loadError}
+  {#if activeTab === "dead" && appStore.isAdmin}
+    <div class="flex-1 min-h-0 overflow-y-auto pr-1">
+      <DeadEventsPanel
+        onDeadCountChange={(c) => {
+          deadCount = c;
+        }}
+      />
+    </div>
+  {:else if loadError}
     <AlertBanner variant="danger" role="alert">Unable to load Event Stream: {loadError}</AlertBanner>
   {:else if loading && events.length === 0}
     <EmptyState description="Loading Event Stream…" />

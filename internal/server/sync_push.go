@@ -166,4 +166,41 @@ func (s *AssistantRPCServer) registerEventDepsRoutes(mux *http.ServeMux, auth fu
 		err := s.deps.TriggerReleaseCheck(req.Reason)
 		return map[string]any{"ok": err == nil}, err
 	})
+	if dlq, ok := any(s.deps).(assistant.DeadEventAccess); ok {
+		registerRPC(mux, s, auth, "/rpc/v1/deps/RecordDeadEvent", "", nil, func(_ context.Context, ev events.DeadEvent) (events.DeadEvent, error) {
+			return dlq.RecordDeadEvent(ev)
+		})
+		registerRPC(mux, s, auth, "/rpc/v1/deps/ListDeadEvents", "", nil, func(_ context.Context, f events.DeadEventFilter) ([]events.DeadEvent, error) {
+			return dlq.ListDeadEvents(f)
+		})
+		registerRPC(mux, s, auth, "/rpc/v1/deps/GetDeadEvent", "", nil, func(_ context.Context, req struct {
+			ID int64 `json:"id"`
+		},
+		) (*events.DeadEvent, error) {
+			return dlq.GetDeadEvent(req.ID)
+		})
+		registerRPC(mux, s, auth, "/rpc/v1/deps/MarkDeadEventStatus", "", nil, func(_ context.Context, req struct {
+			ID     int64  `json:"id"`
+			Status string `json:"status"`
+			Note   string `json:"note"`
+		},
+		) (events.DeadEvent, error) {
+			return dlq.MarkDeadEventStatus(req.ID, req.Status, req.Note)
+		})
+		registerRPC(mux, s, auth, "/rpc/v1/deps/GetConsumerCursor", "", nil, func(_ context.Context, req struct {
+			ConsumerName string `json:"consumer_name"`
+		},
+		) (map[string]any, error) {
+			cur, found, err := dlq.GetConsumerCursor(req.ConsumerName)
+			return map[string]any{"cursor": cur, "found": found}, err
+		})
+		registerRPC(mux, s, auth, "/rpc/v1/deps/SetConsumerCursor", "", nil, func(_ context.Context, req struct {
+			ConsumerName string `json:"consumer_name"`
+			LastEventID  int64  `json:"last_event_id"`
+		},
+		) (map[string]any, error) {
+			err := dlq.SetConsumerCursor(req.ConsumerName, req.LastEventID)
+			return map[string]any{"ok": err == nil}, err
+		})
+	}
 }

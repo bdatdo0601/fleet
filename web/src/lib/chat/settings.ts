@@ -125,10 +125,9 @@ function buildTriagePayload(
   const burstyDebounce = clampParsedInt(form.evTriageBurstyDebounceSec, 30, 1, 600);
   const burstyMaxWait = clampParsedInt(form.evTriageBurstyMaxWaitSec, 120, burstyDebounce, 3600);
   const briefingMergeMinutes = clampParsedInt(form.evTriageBriefingMergeMins, 15, 0, 120);
-  const intervalMinutes = clampParsedInt(form.evTriageIntervalMinutes, 15, 1, 1440);
   const maxEscalationsPerHour = clampParsedInt(form.evTriageMaxEscalationsPerHour, 12, 1, 200);
-  const parsedSalience = Number.parseFloat(form.evTriageMinSalience || '8');
-  const minSalienceEarlyTrigger = Math.max(0.1, Number.isNaN(parsedSalience) ? 8 : parsedSalience);
+  const maxHolds = clampParsedInt(form.evTriageMaxHolds, 4, 1, 20);
+  const maxHoldHours = clampParsedInt(form.evTriageMaxHoldHours, 6, 1, 72);
 
   return {
     ingress_rules: form.evIngressRules.map((rule) => ({
@@ -141,10 +140,9 @@ function buildTriagePayload(
     triage: {
       ...evTriageCfg,
       enabled: form.evTriageEnabled,
-      mode: form.evTriageMode === 'interval' ? 'interval' : 'debounce',
-      interval_minutes: intervalMinutes,
       max_escalations_per_hour: maxEscalationsPerHour,
-      min_salience_early_trigger: minSalienceEarlyTrigger,
+      max_holds: maxHolds,
+      max_hold_hours: maxHoldHours,
       fast_debounce_seconds: fastDebounce,
       fast_max_wait_seconds: fastMaxWait,
       bursty_debounce_seconds: burstyDebounce,

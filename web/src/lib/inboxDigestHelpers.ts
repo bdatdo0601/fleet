@@ -49,7 +49,7 @@ export function buildSessionReadSnapshots(
 
     nextSnapshots[id] = {
       ...src,
-      status: src.status === 'escalated' ? 'escalated' : 'read',
+      status: src.status === 'investigating' || src.status === 'notified' ? src.status : 'handled',
       read_at: src.read_at || nowIso,
       read_source: src.read_source || 'web',
     };

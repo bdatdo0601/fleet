@@ -10,7 +10,7 @@ export const DAY_NAMES_PLURAL: readonly string[] = [
 
 export const DAY_NAMES_SHORT: readonly string[] = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-export type ScheduleKind = 'timer' | 'notify_job' | 'event_rule' | 'watch' | 'builtin';
+export type ScheduleKind = 'timer' | 'watch' | 'builtin';
 
 export interface ScheduleFilterChip {
   readonly id: 'all' | ScheduleKind;
@@ -20,8 +20,6 @@ export interface ScheduleFilterChip {
 export const SCHEDULE_FILTER_CHIPS: readonly ScheduleFilterChip[] = [
   { id: 'all', label: 'All' },
   { id: 'timer', label: 'Timers' },
-  { id: 'notify_job', label: 'Notify' },
-  { id: 'event_rule', label: 'Rules' },
   { id: 'watch', label: 'Watches' },
   { id: 'builtin', label: 'Built-in' },
 ];
@@ -72,32 +70,6 @@ export interface RawTimerRecord {
   fire_at?: string;
 }
 
-export interface RawNotifyJobRecord {
-  id: string;
-  title?: string;
-  description?: string;
-  mode?: string;
-  status?: string;
-  channel_id?: string;
-  topic_id?: string;
-  next_check_at?: string;
-  last_checked_at?: string;
-  last_matched_at?: string;
-  updated_at?: string;
-  created_at?: string;
-  trigger_count?: number;
-  expires_at?: string;
-  interval_seconds?: number;
-  priority?: string;
-  always_notify?: boolean;
-  indefinite?: boolean;
-  match_query?: string;
-  evaluator?: string;
-  routing_action?: string;
-  debounce_seconds?: number;
-  auto_complete?: boolean;
-}
-
 export interface RawWatchRecord {
   id: string;
   events?: readonly string[];
@@ -131,8 +103,6 @@ export interface SchedulesPayload {
   server_tz_abbr?: string;
   server_tz_offset?: string;
   timers?: readonly (RawTimerRecord | null | undefined)[];
-  notify_jobs?: readonly (RawNotifyJobRecord | null | undefined)[];
-  event_rules?: readonly (RawNotifyJobRecord | null | undefined)[];
   watches?: readonly (RawWatchRecord | null | undefined)[];
   builtin?: readonly (RawBuiltinScheduleRecord | null | undefined)[];
   counts?: { total_active?: number };
@@ -170,7 +140,7 @@ export interface NormalizedScheduleItem {
   timezone?: string;
   settings_tab?: string;
   cadence: string;
-  raw: RawTimerRecord | RawNotifyJobRecord | RawWatchRecord | RawBuiltinScheduleRecord;
+  raw: RawTimerRecord | RawWatchRecord | RawBuiltinScheduleRecord;
 }
 
 export interface NormalizedSchedulesResult {

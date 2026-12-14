@@ -59,13 +59,6 @@ describe('inbox routing helpers', () => {
       triageSection: 'cadence',
     });
 
-    expect(parseInboxRouteTarget('notify')).toEqual({
-      view: 'stream',
-      typeFilter: 'all',
-      triageOpen: true,
-      triageSection: 'notify',
-    });
-
     expect(parseInboxRouteTarget('mutes')).toEqual({
       view: 'stream',
       typeFilter: 'all',

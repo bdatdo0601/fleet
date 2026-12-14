@@ -211,7 +211,6 @@ func (e *Engine) cancelStaleAgentRespondApprovals(sid, dev, name string) {
 
 func (e *Engine) applyAgentTransitionStateForOps(sid, source, newState string) bool {
 	if newState == "waiting_permission" || newState == "waiting_question" {
-		e.markSessionTurnActive(sid)
 		e.clearAttentionSessionAck(sid)
 		return false
 	}
@@ -220,16 +219,12 @@ func (e *Engine) applyAgentTransitionStateForOps(sid, source, newState string) b
 	}
 	switch newState {
 	case "working":
-		e.markSessionTurnActive(sid)
-		e.resolveUnreadDigestBySession(sid, "Agent session resumed working", time.Now())
+		e.resolveOpenDigestBySession(sid, "Agent session resumed working", time.Now())
 		return true
 	case "waiting_process":
-		e.resolveUnreadDigestBySession(sid, "Agent session waiting on background process", time.Now())
+		e.resolveOpenDigestBySession(sid, "Agent session waiting on background process", time.Now())
 		return false
-	case "idle":
-		return true
-	case "closed":
-		e.clearIdleNotifyState(sid)
+	case "idle", "closed":
 		return true
 	default:
 		return false
@@ -301,14 +296,7 @@ func (e *Engine) isCITopicMatch(top Topic) bool {
 	return hasCI || (isOpsChannel(top.ChannelID) && !hasNonCI)
 }
 
-func (e *Engine) finishOpsRecoveryBatch(ev events.Event, handledIDs []int64, maxRemovedID int64) {
-	if ev.ID > 0 {
-		handledIDs = append(handledIDs, ev.ID)
-		maxRemovedID = max(maxRemovedID, ev.ID)
-	}
-	e.advanceProactiveCursor(maxRemovedID)
-	e.markEventsHandled(handledIDs...)
-}
+func (e *Engine) finishOpsRecoveryBatch(_ events.Event, _ []int64, _ int64) {}
 
 func (e *Engine) handleBindingRecoveryEvent(ctx context.Context, ev events.Event, provider, _ string, filter func(Topic) bool, note string) bool {
 	subj := strings.TrimSpace(ev.Subject)
@@ -341,7 +329,15 @@ func (e *Engine) handleBindingRecoveryEvent(ctx context.Context, ev events.Event
 	if firstResolvedTop != nil {
 		_ = e.recordSilentActionDigest(firstResolvedTop.ChannelID, firstResolvedTop.ID, "ops_auto_resolve", []events.Event{ev})
 	} else {
-		_ = e.recordNoiseDigest("general", "ops_recovery_cancelled", []events.Event{ev}, time.Now())
+		_, _ = e.store.RecordEventDecision(EventDecision{
+			RawEventID: ev.ID,
+			Stage:      DecisionStageIngress,
+			Outcome:    IngressSinkNoise,
+			ActorType:  ActorTypeSystem,
+			ActorID:    "ops_reconcile",
+			Reason:     "ops_recovery_cancelled",
+			ChannelID:  "general",
+		})
 	}
 	e.finishOpsRecoveryBatch(ev, nil, 0)
 	return true

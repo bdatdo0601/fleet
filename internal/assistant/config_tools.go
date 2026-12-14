@@ -728,7 +728,7 @@ func configToolSpecs() []ToolSpec {
 	return []ToolSpec{
 		makeToolSpec(
 			"assistant_config_get",
-			"Inspect the assistant's current live configuration and settings from assistant.json (secret-free: models, aliases, recommended model defaults, routing, heartbeat/observer/reflector intervals, topics, events/quiet hours, local_llm, embeddings, transcribe, sandbox, host_access, vaults, notifications, discord, auto_approve, zdr, and current channel model override).",
+			"Inspect the assistant's current live configuration, settings from assistant.json (secret-free: models, aliases, routing, heartbeat/observer/reflector intervals, topics, events/quiet hours, ingress_rules, triage, local_llm, embeddings, transcribe, sandbox, host_access, vaults, notifications, discord, auto_approve, zdr, and current channel model override), plus current _agent/memory/STREAM_PREFS.md preferences.",
 			schemaObj(map[string]any{}),
 		),
 		makeToolSpec(
@@ -763,7 +763,7 @@ func configToolSpecs() []ToolSpec {
 				"git_auto_commit":            boolProp("Auto-commit Obsidian vault changes"),
 				"auto_write_dirs":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Primary vault auto-writable directories"},
 				"topics":                     map[string]any{"type": "object", "description": "Topic routing/auto-archive settings (auto_archive_minutes, auto_archive_prob, smart_continue_prob)"},
-				"events":                     map[string]any{"type": "object", "description": "Event router, quiet hours, triage sweep, ingress rules, proactive settings, and SQS/pull inbox settings (enabled, quiet_hours_start, quiet_hours_end, timezone, waiting_dwell_minutes, escalation_cooldown_minutes, routes, channel_routes, ingress_rules, triage, proactive, inbox)"},
+				"events":                     map[string]any{"type": "object", "description": "Event router, quiet hours, triage sweep, ingress rules, proactive briefings/notes, and SQS/pull inbox settings (enabled, quiet_hours_start, quiet_hours_end, timezone, waiting_dwell_minutes, escalation_cooldown_minutes, channel_routes, ingress_rules, triage, proactive). trust_rules and inbox require Settings/CLI."},
 				"local_llm":                  map[string]any{"type": "object", "description": "Local Ollama/MLX LLM settings (enabled, base_url, model, keep_alive, num_ctx)"},
 				"embeddings":                 map[string]any{"type": "object", "description": "Semantic vault embeddings settings (enabled, provider, base_url, model, keep_alive)"},
 				"transcribe":                 map[string]any{"type": "object", "description": "Local whisper audio transcription settings (enabled, command, model_path, language, auto_transcribe)"},
@@ -776,9 +776,9 @@ func configToolSpecs() []ToolSpec {
 		),
 		makeToolSpec(
 			"assistant_config_alerts",
-			"Inspect or update smart alerting, per-channel Discord ping/notification policies, quiet hours, dwell/cooldown thresholds, and event routing on the fly (applies immediately without approval in direct user chat).",
+			"Inspect or update smart alerting, per-channel Discord ping/notification policies, quiet hours, EDF triage settings (max_holds, max_hold_hours, triage_notes), incremental ingress rules (add/update/remove), and _agent/memory/STREAM_PREFS.md directly from user chat (applies immediately in trusted direct user chat).",
 			schemaObj(map[string]any{
-				"action":                      strProp("get, set_channel, remove_channel, set_global, or set_quiet_hours (default get)"),
+				"action":                      strProp("get, set_channel, remove_channel, set_global, set_quiet_hours, add_ingress_rule, update_ingress_rule, remove_ingress_rule, or set_stream_prefs (default get)"),
 				"channel_id":                  strProp("Target Fleet channel ID (e.g. general, work) or \"default\" for default_policy"),
 				"discord_ping":                strProp("Discord notification mode (controlled via flags: 4096): opt_in (default, sacred) | smart | always | action_only | urgent_only | never"),
 				"channel_notify":              strProp("Per-channel Discord notification override: smart | silent | loud | off"),
@@ -792,20 +792,28 @@ func configToolSpecs() []ToolSpec {
 				"timezone":                    strProp("IANA timezone, Local, or UTC"),
 				"waiting_dwell_minutes":       intProp("Minutes before stuck waiting_* sessions alert"),
 				"escalation_cooldown_minutes": intProp("Cooldown minutes between repeat escalations"),
-				"salience_threshold":          map[string]any{"type": "number", "description": "Proactive batch salience threshold (0.1-100)"},
-				"agent_debounce_seconds":      intProp("Debounce window (seconds) before Jev evaluates completed agent.transition updates (default 30)"),
+				"agent_debounce_seconds":      intProp("Debounce window (seconds) before agent completions trigger updates (default 30)"),
 				"triage_notes":                strProp("Natural-language guidance injected into built-in Jev event-to-topic triage"),
-				"max_general_pings_per_hour":  intProp("Max proactive loud Discord notifications per hour"),
 				"digest_ping":                 boolProp("Always ping on scheduled digest notifications"),
 				"async_ping_min_seconds":      intProp("Minimum turn seconds before web/chat async completion pings Discord"),
 				"silent_web_mirrors":          boolProp("Suppress notifications on web/chat Discord mirrors"),
-				"salience_weights":            map[string]any{"type": "object", "description": "Event type -> salience weight overrides (null removes)"},
-				"agent_notify_states":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Actionable agent.transition target states for proactive/default watch routing (working, idle, waiting_permission, waiting_question, waiting_process, closed; default [idle, waiting_permission, waiting_question])"},
-				"digest_channel":              strProp("Default channel ID for scheduled digests/heartbeats (defaults to briefing if present, else general)"),
-				"routes":                      map[string]any{"type": "object", "description": "Event type -> static stage-0 route overrides (null removes)"},
+				"agent_notify_states":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Actionable agent.transition target states for default routing (working, idle, waiting_permission, waiting_question, waiting_process, closed; default [idle, waiting_permission, waiting_question])"},
+				"max_holds":                   intProp("Max consecutive Jev hold deferrals before forcing surface/resolve (1-20, default 3)"),
+				"max_hold_hours":              intProp("Max hours a digest card can be held before forcing surface/resolve (1-168, default 24)"),
+				"rule_id":                     strProp("Ingress rule ID (for add_ingress_rule, update_ingress_rule, remove_ingress_rule)"),
+				"rule_name":                   strProp("Human-friendly label for an ingress rule"),
+				"match_query":                 strProp("Deterministic filter expression or field:value terms for an ingress rule (e.g. 'type:github.push' or 'source == \"github\" && severity == \"warn\"')"),
+				"sink":                        strProp("Ingress rule sink: noise | digest | escalate"),
+				"priority":                    strProp("Ingress rule priority: normal | urgent | immediate | fast | bursty | low"),
+				"rule_enabled":                boolProp("Enable/disable ingress rule (for add_ingress_rule / update_ingress_rule)"),
+				"expires_at":                  strProp("Optional RFC3339 expiry timestamp for temporary noise/mute ingress rule"),
+				"hours":                       intProp("Optional convenience duration in hours to compute expires_at on add_ingress_rule / update_ingress_rule"),
+				"reason":                      strProp("Reason note for an ingress rule"),
+				"stream_prefs":                strProp("Full replacement text for _agent/memory/STREAM_PREFS.md"),
+				"stream_prefs_append":         strProp("Single preference bullet/rule to append to _agent/memory/STREAM_PREFS.md (e.g. 'Prefer digest briefings once daily unless urgent')"),
 				"channel_routes":              map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Ordered channel routing rules: [{event_prefix, source, subject, repo, channel_id}]"},
-				"ingress_rules":               map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Ordered deterministic ingress rules: [{id, name, enabled, match_query, sink, channel_id, priority (normal|urgent|immediate|fast|bursty|low)}]"},
-				"triage":                      map[string]any{"type": "object", "description": "Digest-first Triage config (enabled, mode: debounce|interval, interval_minutes, fast_debounce_seconds, fast_max_wait_seconds, bursty_debounce_seconds, bursty_max_wait_seconds, briefing_merge_minutes, max_escalations_per_hour, min_salience_early_trigger, respect_quiet_hours, model)"},
+				"ingress_rules":               map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Full replacement ordered deterministic ingress rules: [{id, name, enabled, match_query, sink (noise|digest|escalate), channel_id, priority, expires_at, reason}]"},
+				"triage":                      map[string]any{"type": "object", "description": "EDF Triage config (enabled, max_escalations_per_hour, fast_debounce_seconds, fast_max_wait_seconds, bursty_debounce_seconds, bursty_max_wait_seconds, briefing_merge_minutes, max_holds, max_hold_hours, respect_quiet_hours, model)"},
 			}),
 		),
 		hitlPolicyToolSpec(),
@@ -837,7 +845,8 @@ func (e *Engine) execAssistantConfigGetTool(tctx *toolExecContext) map[string]an
 		}
 	}
 	out := map[string]any{
-		"config": view,
+		"config":       view,
+		"stream_prefs": e.loadLearnedStreamPrefs(),
 		"recommended_model_defaults": map[string]string{
 			"default_chat": defModels.DefaultChat,
 			"fast":         defModels.Fast,
@@ -862,18 +871,6 @@ func hasGlobalConfigPatch(args map[string]any) bool {
 		}
 	}
 	return false
-}
-
-func (e *Engine) applyChannelModelUpdate(ctx context.Context, channelID string, model *string) error {
-	if channelID == "" || e.store == nil {
-		return newErr("channel_model requires an active channel", http.StatusBadRequest)
-	}
-	ch, err := e.store.GetChannel(channelID)
-	if err != nil {
-		return err
-	}
-	_, err = e.UpsertChannel(ctx, ch.ID, ch.Title, ch.Description, *model)
-	return err
 }
 
 func (e *Engine) execAssistantConfigUpdateTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {

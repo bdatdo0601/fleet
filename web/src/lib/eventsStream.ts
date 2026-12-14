@@ -1,4 +1,5 @@
 import {
+  getArrayProp,
   getNumberProp,
   getStringProp,
   isJsonObject,
@@ -6,7 +7,7 @@ import {
   type JsonObject,
   parseJsonObject,
 } from './decode';
-import type { EventsListResponse, FleetEvent } from './types';
+import type { EventDecision, EventsListResponse, FleetEvent } from './triageTypes';
 
 export type EventSeverityFilter = 'all' | 'critical' | 'error' | 'warn' | 'info';
 
@@ -122,6 +123,51 @@ function tryParseEventObject(rawJson: string) {
   }
 }
 
+function decodeEventDecision(raw: JsonObject) {
+  const id = getNumberProp(raw, 'id', 0);
+  const stage = getStringProp(raw, 'stage').trim();
+  const outcome = getStringProp(raw, 'outcome').trim();
+
+  if (id <= 0 || !stage || !outcome) {
+    return undefined;
+  }
+
+  return {
+    id,
+    raw_event_id: getNumberProp(raw, 'raw_event_id', 0) || undefined,
+    digest_id: getStringProp(raw, 'digest_id') || undefined,
+    inbox_id: getNumberProp(raw, 'inbox_id', 0) || undefined,
+    topic_id: getStringProp(raw, 'topic_id') || undefined,
+    approval_id: getStringProp(raw, 'approval_id') || undefined,
+    stage,
+    outcome,
+    actor_type: getStringProp(raw, 'actor_type', 'system'),
+    actor_id: getStringProp(raw, 'actor_id') || undefined,
+    reason: getStringProp(raw, 'reason') || undefined,
+    trust_verdict: getStringProp(raw, 'trust_verdict') || undefined,
+    trust_source: getStringProp(raw, 'trust_source') || undefined,
+    channel_id: getStringProp(raw, 'channel_id') || undefined,
+    metadata: isJsonObject(raw.metadata) ? raw.metadata : undefined,
+    created_at: getStringProp(raw, 'created_at'),
+  } satisfies EventDecision;
+}
+
+function optionalStrProp(obj: JsonObject, key: string) {
+  return getStringProp(obj, key) || undefined;
+}
+
+function decodeStringTags(obj: JsonObject, key: string) {
+  const raw = getArrayProp(obj, key);
+
+  if (raw.length === 0) {
+    return undefined;
+  }
+
+  const clean = raw.filter((t): t is string => typeof t === 'string');
+
+  return clean.length > 0 ? clean : undefined;
+}
+
 export function decodeFleetEvent(rawJson: string) {
   const obj: JsonObject | null = tryParseEventObject(rawJson);
 
@@ -136,20 +182,23 @@ export function decodeFleetEvent(rawJson: string) {
     return null;
   }
 
-  const rawPayload = obj.payload;
-
   return {
     id,
     type,
+    kind: optionalStrProp(obj, 'kind'),
+    visibility: optionalStrProp(obj, 'visibility'),
     severity: getStringProp(obj, 'severity', 'info'),
     source: getStringProp(obj, 'source', 'fleet'),
-    actor: getStringProp(obj, 'actor') || undefined,
-    subject: getStringProp(obj, 'subject') || undefined,
-    channel_hint: getStringProp(obj, 'channel_hint') || undefined,
-    dedupe_key: getStringProp(obj, 'dedupe_key') || undefined,
-    title: getStringProp(obj, 'title') || undefined,
-    summary: getStringProp(obj, 'summary') || undefined,
-    payload: isJsonObject(rawPayload) ? rawPayload : undefined,
+    actor: optionalStrProp(obj, 'actor'),
+    subject: optionalStrProp(obj, 'subject'),
+    channel_hint: optionalStrProp(obj, 'channel_hint'),
+    dedupe_key: optionalStrProp(obj, 'dedupe_key'),
+    title: optionalStrProp(obj, 'title'),
+    summary: optionalStrProp(obj, 'summary'),
+    tags: decodeStringTags(obj, 'tags'),
+    entity: isJsonObject(obj.entity) ? obj.entity : undefined,
+    payload: isJsonObject(obj.payload) ? obj.payload : undefined,
+    decision: isJsonObject(obj.decision) ? decodeEventDecision(obj.decision) : undefined,
     created_at: getStringProp(obj, 'created_at'),
   } satisfies FleetEvent;
 }

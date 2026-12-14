@@ -179,12 +179,29 @@ func (e *Engine) createTopicForMatchedBriefing(
 		e.attachDigestBindings(created.ID, &matchedItem)
 		if payload != nil {
 			payload["triage_seed_digest_id"] = matchedItem.ID
+			payload["trigger_source"] = "digest_briefing_reply"
+			payload["trigger_actor"] = ActorTypeUser
+			payload["trigger_digest_id"] = matchedItem.ID
+			var evIDs []int64
+			if rawRows, rErr := e.store.ListDigestRawEvents(matchedItem.ID); rErr == nil && len(rawRows) > 0 {
+				evIDs = make([]int64, 0, len(rawRows))
+				for _, rr := range rawRows {
+					if rr.RawEventID > 0 {
+						evIDs = append(evIDs, rr.RawEventID)
+					}
+				}
+			} else if len(matchedItem.EventIDs) > 0 {
+				evIDs = matchedItem.EventIDs
+			}
+			if len(evIDs) > 0 {
+				payload["trigger_event_ids"] = evIDs
+			}
 			if !matchedItem.IsTrusted() {
 				setPayloadEventTrust(payload, false, matchedItem.EffectiveUntrustedEvents())
 			}
 		}
 		_, _ = e.store.UpdateDigestItemTriage(matchedItem.ID, TriageDigestUpdate{
-			Status:             DigestStatusEscalated,
+			Status:             DigestStatusInvestigating,
 			SuggestedChannel:   ch.ID,
 			EscalatedChannel:   ch.ID,
 			EscalatedTopicID:   created.ID,
@@ -417,7 +434,7 @@ func (e *Engine) enqueueCompoundSplitChild(
 	if rp.briefingItem != nil {
 		_ = e.seedDigestContextOnTopic(ch, rp.topic.ID, rp.briefingItem)
 		_, _ = e.store.UpdateDigestItemTriage(rp.briefingItem.ID, TriageDigestUpdate{
-			Status:             DigestStatusEscalated,
+			Status:             DigestStatusInvestigating,
 			SuggestedChannel:   ch.ID,
 			EscalatedChannel:   ch.ID,
 			EscalatedTopicID:   rp.topic.ID,

@@ -83,11 +83,8 @@ func isZeroTTSConfig(t TTSConfig) bool {
 }
 
 func isZeroEventProactiveConfig(p EventProactiveConfig) bool {
-	return p.Enabled == nil && p.BatchDebounceSeconds == 0 && p.AgentDebounceSeconds == 0 &&
-		p.BatchMaxWaitMinutes == 0 && p.SalienceThreshold == 0 && p.ImmediateDebounceSec == 0 &&
-		p.MaxWakesPerHour == 0 && p.MaxGeneralPingsHour == 0 && p.DigestEnabled == nil &&
-		p.DigestPing == nil && p.DigestTimes == nil && p.TriageNotes == "" &&
-		p.AgentNotifyStates == nil && len(p.SalienceWeights) == 0 && p.DigestChannel == ""
+	return p.Enabled == nil && p.AgentDebounceSeconds == 0 && p.DigestEnabled == nil &&
+		p.DigestPing == nil && p.DigestTimes == nil && p.TriageNotes == "" && p.AgentNotifyStates == nil
 }
 
 func isZeroEventInboxConfig(in EventInboxConfig) bool {
@@ -104,16 +101,16 @@ func isZeroAlertingConfig(a AlertingConfig) bool {
 }
 
 func isZeroEventTriageConfig(t EventTriageConfig) bool {
-	return t.Enabled == nil && t.Mode == "" && t.IntervalMinutes == 0 && t.MaxEscalationsPerHour == 0 &&
-		t.MinSalienceEarlyTrigger == 0 && t.FastDebounceSeconds == 0 && t.FastMaxWaitSeconds == 0 &&
+	return t.Enabled == nil && t.MaxEscalationsPerHour == 0 &&
+		t.FastDebounceSeconds == 0 && t.FastMaxWaitSeconds == 0 &&
 		t.BurstyDebounceSeconds == 0 && t.BurstyMaxWaitSeconds == 0 && t.BriefingMergeMinutes == nil &&
-		t.RespectQuietHours == nil && t.Model == ""
+		t.MaxHolds == 0 && t.MaxHoldHours == 0 && t.RespectQuietHours == nil && t.Model == ""
 }
 
 func isZeroEventsConfig(ev EventsConfig) bool {
 	return ev.Enabled == nil && ev.QuietHoursStart == "" && ev.QuietHoursEnd == "" &&
 		ev.Timezone == "" && ev.WaitingDwellMinutes == 0 && ev.EscalationCooldownMinutes == 0 &&
-		len(ev.Routes) == 0 && len(ev.TrustRules) == 0 && len(ev.IngressRules) == 0 && len(ev.ChannelRoutes) == 0 &&
+		len(ev.TrustRules) == 0 && len(ev.IngressRules) == 0 && len(ev.ChannelRoutes) == 0 &&
 		isZeroEventTriageConfig(ev.Triage) &&
 		isZeroEventProactiveConfig(ev.Proactive) && isZeroAlertingConfig(ev.Alerting) && isZeroEventInboxConfig(ev.Inbox)
 }

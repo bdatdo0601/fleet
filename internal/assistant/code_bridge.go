@@ -969,13 +969,7 @@ func (b *codeToolBridge) executeApprovedMCPElicitation(ctx context.Context, apr 
 			if apr.ID != "" {
 				b.eng.warnErr("set code elicitation chained result failed", b.eng.store.SetApprovalResult(apr.ID, "executed", "chained confirmation"), "approval_id", apr.ID)
 			}
-			return "", &approvalRequiredError{
-				ToolName:   MCPElicitationApprovalTool,
-				ServerName: eligErr.Challenge.ServerName,
-				Summary:    cmp.Or(eligErr.Challenge.Title, "Confirm "+eligErr.Challenge.FullToolName),
-				RiskLevel:  "mcp_elicitation",
-				ArgsJSON:   string(rawCh),
-			}, nil
+			return "", newMCPElicitationApprovalError(eligErr.Challenge, rawCh), nil
 		}
 	}
 	if err != nil {

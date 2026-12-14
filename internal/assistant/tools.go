@@ -145,6 +145,16 @@ type CatalogChangeNotifier interface {
 	NotifyCatalogChanged(ctx context.Context) error
 }
 
+// DeadEventAccess is an optional FleetDeps extension for reading/writing events.db DLQ and consumer cursors.
+type DeadEventAccess interface {
+	RecordDeadEvent(ev events.DeadEvent) (events.DeadEvent, error)
+	ListDeadEvents(f events.DeadEventFilter) ([]events.DeadEvent, error)
+	GetDeadEvent(id int64) (*events.DeadEvent, error)
+	MarkDeadEventStatus(id int64, status, note string) (events.DeadEvent, error)
+	GetConsumerCursor(consumerName string) (int64, bool, error)
+	SetConsumerCursor(consumerName string, lastEventID int64) error
+}
+
 type publishedPathTracker struct {
 	mu    sync.Mutex
 	paths map[string]bool
@@ -172,6 +182,9 @@ type toolExecContext struct {
 	TopicID           string
 	Source            string
 	TriggerSource     string
+	TriggerActor      string
+	TriggerDigestID   string
+	TriggerEventIDs   []int64
 	Model             string
 	Round             int
 	RunID             string
@@ -410,7 +423,23 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"type": strProp("Optional event type"), "severity": strProp("info|warn|error|critical"), "source": strProp("Optional source"),
 			"subject": strProp("Optional subject"), "event_id": intProp("Fetch one event with full payload by ID"), "detail": strProp("concise (default) or full"), "limit": intProp("Max events (default 20)"),
 		})),
-		makeToolSpec("fleet_events_mute", "List, snooze, mute, or unmute proactive event patterns, subjects, or actors (e.g. from 1-tap Snooze 4h / Mute similar actions).", schemaObj(map[string]any{
+		makeToolSpec("fleet_events_trace", "Inspect the end-to-end decision provenance trace for an event, digest card, or HITL approval (ingress verdict, trust source, Jev triage choice, HITL rule/effect class).", schemaObj(map[string]any{
+			"event_id":    intProp("Raw event ID to trace"),
+			"digest_id":   strProp("Digest item ID to trace"),
+			"approval_id": strProp("HITL approval ID to trace"),
+		})),
+		makeToolSpec("fleet_events_dead_list", "List quarantined dead_events (poison pills / invalid webhooks / failed deliveries) in the Dead Letter Queue.", schemaObj(map[string]any{
+			"status":   strProp("dead (default), replayed, discarded, or all"),
+			"stage":    strProp("Optional pipeline stage filter (ingestion|consumer|triage|inbox)"),
+			"consumer": strProp("Optional consumer filter (e.g. filter_stream, webhook)"),
+			"limit":    intProp("Max items (default 50)"),
+		})),
+		makeToolSpec("fleet_events_dead_action", "Replay or discard a quarantined dead_event in the DLQ (direct user chat only).", schemaObj(map[string]any{
+			"action": strProp("replay or discard"),
+			"id":     intProp("Dead event ID"),
+			"note":   strProp("Optional operator note"),
+		}, "action", "id")),
+		makeToolSpec("fleet_events_mute", "List, snooze, mute, or unmute event patterns, subjects, or actors (backed by expiring sink=noise ingress rules).", schemaObj(map[string]any{
 			"action":  strProp("list, snooze, mute, or unmute (default list)"),
 			"pattern": strProp("Event type prefix to mute/snooze (e.g. bigboi.github.push, slack.message)"),
 			"subject": strProp("Exact event subject or prefix* wildcard to mute/snooze (e.g. org/repo or slack:work:C123*)"),
@@ -418,34 +447,6 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"hours":   intProp("Snooze duration in hours (defaults to 4 for snooze; 0 means permanent mute)"),
 			"reason":  strProp("Optional note for why this was muted/snoozed"),
 			"id":      strProp("Rule ID for unmute"),
-		})),
-		makeToolSpec("fleet_notify_job", "Manage opt-in Notification Jobs & assistant-modifiable event routing rules evaluated by Tier-0 query / Jev / Haiku / LLM against inbound events and/or periodic checks. Use whenever the user asks to be notified, kept posted, watched, sent periodic summaries, or to route/attach/ignore matching events temporarily, continuously, or permanently.", schemaObj(map[string]any{
-			"action":           strProp("list, create, update, complete, or remove (default list)"),
-			"id":               strProp("Notify job ID (for update, complete, remove)"),
-			"title":            strProp("Short job title (e.g. 'Slack deploy failures', 'Shaw packets')"),
-			"description":      strProp("Natural-language criteria and monitoring instructions (optional when evaluator=deterministic and match_query is set)"),
-			"mode":             strProp("event (inbound events only), schedule (periodic check/summary), or hybrid (both)"),
-			"routing_action":   strProp("notify (default: wake + sacred Discord ping), wake (wake assistant using normal channel alert policy), attach_context (silent note in matched/target topic, 0 LLM tokens), resolve (auto-resolve matched/target topic, 0 LLM tokens), or ignore (semantic Jev mute)"),
-			"sources":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional event source filters (e.g. slack, github, agent, infra, external); empty matches all"},
-			"match_query":      strProp("Optional Tier-0 deterministic filter query (0 LLM tokens), e.g. 'type:agent.* state:idle,closed repo:fleet' or 'severity>=warn type:bigboi.github.*'"),
-			"evaluator":        strProp("Evaluation tier: deterministic (Tier 0 query only, 0 tokens), jev (default, fast classifier), haiku (fast LLM), or llm (full default model)"),
-			"debounce_seconds": intProp("Optional per-subject settle window in seconds before evaluating (0-600)"),
-			"auto_complete":    boolProp("Automatically mark rule completed once it matches/triggers (e.g. 'watch until complete')"),
-			"channel_id":       strProp("Target Fleet channel (defaults to current channel)"),
-			"topic_id":         strProp("Optional topic ID: 'auto' (Jev matches open topics across channels), 'current' (binds to active topic), or explicit topic ID"),
-			"session_id":       strProp("Optional Fleet agent session ID; auto-retires when session closes"),
-			"interval_minutes": map[string]any{"type": "number", "description": "Check cadence in minutes for schedule/hybrid jobs (minimum 1 minute)"},
-			"interval_seconds": intProp("Check cadence in seconds for schedule/hybrid jobs (minimum 60s)"),
-			"always_notify":    boolProp("True for periodic summaries on every tick; false (default) to notify only when criteria match"),
-			"priority":         strProp("normal (default) or urgent"),
-			"cooldown_seconds": intProp("Minimum seconds between repeat event pings for this job (default 60)"),
-			"duration_hours":   map[string]any{"type": "number", "description": "Optional lifetime in hours before auto-expiring (e.g. 3 for 'next 3 hours')"},
-			"duration_minutes": map[string]any{"type": "number", "description": "Optional lifetime in minutes before auto-expiring"},
-			"expires_at":       strProp("Optional RFC3339 expiration timestamp"),
-			"indefinite":       boolProp("True to keep active indefinitely without time expiry or relevance auto-retirement"),
-			"auto_expire":      boolProp("Allow Jev to auto-retire when no longer relevant (default true unless indefinite)"),
-			"reason":           strProp("Completion reason (for action=complete)"),
-			"include_inactive": boolProp("Include recently expired/completed jobs in list"),
 		})),
 		makeToolSpec("fleet_system_health", "Inspect Fleet device cert expirations, Nebula mesh health, TLS cert expiry, and harness usage.", schemaObj(map[string]any{})),
 		makeToolSpec("fleet_list_paths", "List known project directories and repositories tracked across Fleet Macs.", schemaObj(map[string]any{
@@ -867,9 +868,6 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 	case "set_turn_alert":
 		res, err := e.execSetTurnAlertTool(args, tctx)
 		return res, true, err
-	case "fleet_notify_job":
-		res, err := e.execFleetNotifyJobTool(args, tctx)
-		return res, true, err
 	case "fleet_digest_list":
 		res, err := e.execFleetDigestListTool(args)
 		return res, true, err
@@ -989,13 +987,7 @@ func (e *Engine) callExternalMCPWithElicitation(ctx context.Context, name string
 			if mErr != nil {
 				return nil, mErr
 			}
-			return nil, &approvalRequiredError{
-				ToolName:   MCPElicitationApprovalTool,
-				ServerName: ch.ServerName,
-				Summary:    cmp.Or(ch.Title, "Confirm "+ch.FullToolName),
-				RiskLevel:  "mcp_elicitation",
-				ArgsJSON:   string(rawCh),
-			}
+			return nil, newMCPElicitationApprovalError(ch, rawCh)
 		}
 		choice := PickAutoAllowElicitationChoice(ch.Options)
 		if choice == "" {
@@ -1159,10 +1151,16 @@ func (e *Engine) execFleetSessionNoteTool(args map[string]any, tctx *toolExecCon
 	return res, true, err
 }
 
-func (e *Engine) dispatchFleetAuxTool(_ context.Context, name string, args map[string]any, _ string, tctx *toolExecContext) (any, error) {
+func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map[string]any, _ string, tctx *toolExecContext) (any, error) {
 	switch name {
 	case "fleet_events_list":
 		return e.execFleetEventsListTool(args)
+	case "fleet_events_trace":
+		return e.execFleetEventsTraceTool(args)
+	case "fleet_events_dead_list":
+		return e.execFleetEventsDeadListTool(args)
+	case "fleet_events_dead_action":
+		return e.execFleetEventsDeadActionTool(ctx, args, tctx)
 	case "fleet_events_mute":
 		return e.execEventsMuteTool(args)
 	case "fleet_system_health":

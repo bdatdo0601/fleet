@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -395,40 +396,6 @@ func evaluateNotificationFlowchart(in NotificationEvalInput, authorizedUserID st
 	}
 }
 
-func matchedNotifyJobTitles(jobs []MatchedNotifyJob) string {
-	if len(jobs) == 0 {
-		return ""
-	}
-	titles := make([]string, 0, len(jobs))
-	for _, j := range jobs {
-		if t := strings.TrimSpace(j.Title); t != "" {
-			titles = append(titles, t)
-		} else if j.ID != "" {
-			titles = append(titles, j.ID)
-		}
-	}
-	return strings.Join(titles, ", ")
-}
-
-func hasPingNotifyJob(jobs []MatchedNotifyJob) bool {
-	for _, j := range jobs {
-		act := strings.ToLower(strings.TrimSpace(j.RoutingAction))
-		if act == "" || act == NotifyJobActionNotify {
-			return true
-		}
-	}
-	return false
-}
-
-func hasUrgentMatchedJob(jobs []MatchedNotifyJob) bool {
-	for _, mj := range jobs {
-		if strings.EqualFold(strings.TrimSpace(mj.Priority), "urgent") {
-			return true
-		}
-	}
-	return false
-}
-
 func mapSystem1ChoiceToTurnAlert(choice, gateReason string) *TurnAlertOverride {
 	switch strings.ToLower(strings.TrimSpace(choice)) {
 	case "silent":
@@ -492,10 +459,7 @@ func applySilentWebMirrorOverride(cfg Config, pol ChannelAlertPolicy, opts turnO
 	return turnAlert, explicitOptIn
 }
 
-func turnBaseAlertReason(opts turnOptions, hasMatchedJobs bool) string {
-	if hasMatchedJobs {
-		return "notify_job:" + matchedNotifyJobTitles(opts.MatchedNotifyJobs)
-	}
+func turnBaseAlertReason(opts turnOptions) string {
 	if opts.CriticalSystemAlert {
 		return "critical_system_alert"
 	}
@@ -518,15 +482,14 @@ func (e *Engine) resolveTurnDiscordDelivery(
 	mirrorAllowed := hasDiscordCh &&
 		(opts.TriggerSource == "discord" || cfg.Discord.MirrorWebTurns == nil || *cfg.Discord.MirrorWebTurns)
 
-	hasMatchedJobs := hasPingNotifyJob(opts.MatchedNotifyJobs)
-	explicitOptIn := hasMatchedJobs || opts.NotifyOnDone || opts.CriticalSystemAlert ||
+	explicitOptIn := opts.NotifyOnDone || opts.CriticalSystemAlert ||
 		(opts.TurnAlert != nil && opts.TurnAlert.Level != "silent")
-	urgent := opts.ProactiveDecision == "escalate" || hasUrgentMatchedJob(opts.MatchedNotifyJobs) || opts.CriticalSystemAlert ||
+	urgent := opts.ProactiveDecision == "escalate" || opts.CriticalSystemAlert ||
 		(opts.TurnAlert != nil && opts.TurnAlert.Level == "urgent")
 	staticAllow := shouldSendDiscordPingForTurnCore(cfg.Discord, cfg.Events, opts, content, widgets, webViewing, now, true)
 
 	turnAlert := opts.TurnAlert
-	if shouldRunSmartPingGate(cfg, pol, opts, hasMatchedJobs, staticAllow) {
+	if shouldRunSmartPingGate(cfg, pol, opts, false, staticAllow) {
 		if choice, gateReason := e.evaluateSmartPingWithSystem1(ctx, ch, pol, opts, content, widgets, webViewing, quietNow); choice != "" {
 			turnAlert = mapSystem1ChoiceToTurnAlert(choice, gateReason)
 		}
@@ -553,7 +516,7 @@ func (e *Engine) resolveTurnDiscordDelivery(
 		QuietHours:       quietNow,
 		ChannelPolicy:    pol,
 		Now:              now,
-		BaseReason:       turnBaseAlertReason(opts, hasMatchedJobs),
+		BaseReason:       turnBaseAlertReason(opts),
 	}, cfg.Discord.AuthorizedUserID)
 
 	return discordDeliveryDecision{
@@ -609,11 +572,13 @@ func buildChannelPolicyPatch(args map[string]any) (map[string]any, error) {
 
 func buildProactiveAlertPatch(args map[string]any) map[string]any {
 	pro := map[string]any{}
-	if thresh, ok := args["salience_threshold"].(float64); ok && thresh > 0 {
-		pro["salience_threshold"] = thresh
+	if _, has := args["digest_enabled"]; has {
+		pro["digest_enabled"] = boolArg(args, "digest_enabled")
 	}
-	if maxPings := intArg(args, "max_general_pings_per_hour", 0); maxPings > 0 {
-		pro["max_general_pings_per_hour"] = maxPings
+	if times, ok := args["digest_times"].([]any); ok {
+		pro["digest_times"] = times
+	} else if timesStr, ok := args["digest_times"].([]string); ok {
+		pro["digest_times"] = timesStr
 	}
 	if _, has := args["digest_ping"]; has {
 		pro["digest_ping"] = boolArg(args, "digest_ping")
@@ -624,14 +589,8 @@ func buildProactiveAlertPatch(args map[string]any) map[string]any {
 	if agentDeb := intArg(args, "agent_debounce_seconds", 0); agentDeb > 0 {
 		pro["agent_debounce_seconds"] = agentDeb
 	}
-	if rawWeights, ok := args["salience_weights"].(map[string]any); ok {
-		pro["salience_weights"] = rawWeights
-	}
 	if rawStates, has := args["agent_notify_states"]; has {
 		pro["agent_notify_states"] = rawStates
-	}
-	if digestCh, has := args["digest_channel"].(string); has {
-		pro["digest_channel"] = strings.TrimSpace(digestCh)
 	}
 	return pro
 }
@@ -666,17 +625,24 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	if cd := intArg(args, "escalation_cooldown_minutes", 0); cd > 0 {
 		ev["escalation_cooldown_minutes"] = cd
 	}
-	if rawRoutes, ok := args["routes"].(map[string]any); ok {
-		ev["routes"] = rawRoutes
-	}
 	if rawChannelRoutes, has := args["channel_routes"]; has {
 		ev["channel_routes"] = rawChannelRoutes
 	}
 	if rawIngressRules, has := args["ingress_rules"]; has {
 		ev["ingress_rules"] = rawIngressRules
 	}
+	triagePatch := map[string]any{}
 	if rawTriage, ok := args["triage"].(map[string]any); ok {
-		ev["triage"] = rawTriage
+		maps.Copy(triagePatch, rawTriage)
+	}
+	if mh := intArg(args, "max_holds", 0); mh > 0 {
+		triagePatch["max_holds"] = mh
+	}
+	if mhh := intArg(args, "max_hold_hours", 0); mhh > 0 {
+		triagePatch["max_hold_hours"] = mhh
+	}
+	if len(triagePatch) > 0 {
+		ev["triage"] = triagePatch
 	}
 	if pro := buildProactiveAlertPatch(args); len(pro) > 0 {
 		ev["proactive"] = pro
@@ -694,83 +660,4 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 		patch["discord"] = disc
 	}
 	return patch
-}
-
-func (e *Engine) execAssistantConfigAlertsTool(ctx context.Context, args map[string]any, tctx *toolExecContext) (any, error) {
-	action := strings.ToLower(cmp.Or(strArg(args, "action"), "get"))
-	if action == "get" {
-		cfg := e.Config()
-		out := map[string]any{
-			"alerting":                    cfg.Events.Alerting,
-			"quiet_hours_start":           cfg.Events.QuietHoursStart,
-			"quiet_hours_end":             cfg.Events.QuietHoursEnd,
-			"timezone":                    cfg.Events.Timezone,
-			"waiting_dwell_minutes":       cfg.Events.WaitingDwellMinutes,
-			"escalation_cooldown_minutes": cfg.Events.EscalationCooldownMinutes,
-			"proactive":                   cfg.Events.Proactive,
-			"triage":                      cfg.Events.Triage,
-			"ingress_rules":               cfg.Events.IngressRules,
-			"routes":                      cfg.Events.Routes,
-			"channel_routes":              cfg.Events.ChannelRoutes,
-			"discord_alerting": map[string]any{
-				"enabled":                cfg.Discord.Enabled,
-				"silent_web_mirrors":     cfg.Discord.SilentWebMirrors,
-				"async_ping_min_seconds": cfg.Discord.AsyncPingMinSeconds,
-			},
-			"mutes":       e.ListEventMutes(time.Now().UTC()),
-			"notify_jobs": e.ListActiveNotifyJobs(),
-		}
-		if chID := strings.TrimSpace(strArg(args, "channel_id")); chID != "" {
-			out["effective_policy"] = effectiveChannelAlertPolicy(cfg.Events.Alerting, chID)
-		}
-		return out, nil
-	}
-	if tctx == nil || (tctx.Source != "chat" && tctx.Source != "approval") {
-		return nil, newErr("assistant_config_alerts writes are only allowed during direct user chat", http.StatusForbidden)
-	}
-
-	var patch map[string]any
-	chID := strings.ToLower(strings.TrimSpace(strArg(args, "channel_id")))
-	switch action {
-	case "set_channel":
-		if chID == "" {
-			return nil, newErr("channel_id is required for set_channel", http.StatusBadRequest)
-		}
-		polPatch, err := buildChannelPolicyPatch(args)
-		if err != nil {
-			return nil, err
-		}
-		if chID == "default" {
-			patch = map[string]any{"events": map[string]any{"alerting": map[string]any{"default_policy": polPatch}}}
-		} else {
-			patch = map[string]any{"events": map[string]any{"alerting": map[string]any{"channel_policies": map[string]any{chID: polPatch}}}}
-		}
-	case "remove_channel":
-		if chID == "" || chID == "default" {
-			return nil, newErr("a non-default channel_id is required for remove_channel", http.StatusBadRequest)
-		}
-		patch = map[string]any{"events": map[string]any{"alerting": map[string]any{"channel_policies": map[string]any{chID: nil}}}}
-	case "set_global", "set_quiet_hours":
-		patch = buildAlertsGlobalPatch(args)
-		if len(patch) == 0 {
-			return nil, newErr("at least one alerting or quiet-hours field is required", http.StatusBadRequest)
-		}
-	default:
-		return nil, newErr(fmt.Sprintf("unsupported assistant_config_alerts action %q", action), http.StatusBadRequest)
-	}
-
-	view, changes, err := e.PatchConfig(ctx, patch, false)
-	if err != nil {
-		return nil, err
-	}
-	tctx.Config = e.Config()
-	res := map[string]any{
-		"status":   "saved",
-		"changes":  changes,
-		"alerting": view.Events.Alerting,
-	}
-	if chID != "" && chID != "default" {
-		res["effective_policy"] = effectiveChannelAlertPolicy(view.Events.Alerting, chID)
-	}
-	return res, nil
 }

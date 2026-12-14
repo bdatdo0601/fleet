@@ -1237,7 +1237,6 @@ func registerAssistantFeedRoutes(
 	}))
 	registerAssistantDigestRoutes(mux, eng, route)
 	registerAssistantTriageAndRuleRoutes(mux, eng, route)
-	registerAssistantNotifyJobRoutes(mux, eng, route)
 }
 
 func handleTriggerPullSource(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {
@@ -1335,118 +1334,6 @@ func registerAssistantDigestRoutes(
 			return err
 		}
 		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
-}
-
-func registerAssistantNotifyJobRoutes(
-	mux *http.ServeMux,
-	eng *assistant.Engine,
-	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
-) {
-	mux.HandleFunc("GET /v1/assistant/notify-jobs", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		includeInactive := queryBool(r, "include_inactive")
-		jobs, err := eng.ListNotifyJobs(includeInactive)
-		if err != nil {
-			return err
-		}
-		cfg := eng.ConfigView()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"jobs":                jobs,
-			"default_ping_policy": cfg.Events.Alerting.DefaultPolicy.DiscordPing,
-		})
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/assistant/notify-jobs", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			Title           string   `json:"title"`
-			Description     string   `json:"description"`
-			Mode            string   `json:"mode"`
-			RoutingAction   string   `json:"routing_action"`
-			Sources         []string `json:"sources"`
-			MatchQuery      string   `json:"match_query"`
-			Evaluator       string   `json:"evaluator"`
-			DebounceSeconds int      `json:"debounce_seconds"`
-			AutoComplete    bool     `json:"auto_complete"`
-			ChannelID       string   `json:"channel_id"`
-			TopicID         string   `json:"topic_id"`
-			SessionID       string   `json:"session_id"`
-			IntervalSeconds int      `json:"interval_seconds"`
-			IntervalMinutes float64  `json:"interval_minutes"`
-			AlwaysNotify    bool     `json:"always_notify"`
-			Priority        string   `json:"priority"`
-			CooldownSeconds int      `json:"cooldown_seconds"`
-			Indefinite      bool     `json:"indefinite"`
-			ExpiresAt       string   `json:"expires_at"`
-			DurationHours   float64  `json:"duration_hours"`
-			DurationMinutes float64  `json:"duration_minutes"`
-			AutoExpire      *bool    `json:"auto_expire"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		intervalSec := req.IntervalSeconds
-		if intervalSec <= 0 && req.IntervalMinutes > 0 {
-			intervalSec = int(req.IntervalMinutes * 60)
-		}
-		expiresAt := strings.TrimSpace(req.ExpiresAt)
-		if !req.Indefinite && expiresAt == "" {
-			now := time.Now().UTC()
-			if req.DurationHours > 0 {
-				expiresAt = now.Add(time.Duration(req.DurationHours * float64(time.Hour))).Truncate(time.Second).Format(time.RFC3339)
-			} else if req.DurationMinutes > 0 {
-				expiresAt = now.Add(time.Duration(req.DurationMinutes * float64(time.Minute))).Truncate(time.Second).Format(time.RFC3339)
-			}
-		}
-		autoExpire := !req.Indefinite
-		if req.AutoExpire != nil {
-			autoExpire = *req.AutoExpire
-		}
-		job, err := eng.CreateNotifyJob(assistant.NotifyJob{
-			Title:           req.Title,
-			Description:     req.Description,
-			Mode:            req.Mode,
-			RoutingAction:   req.RoutingAction,
-			Sources:         req.Sources,
-			MatchQuery:      req.MatchQuery,
-			Evaluator:       req.Evaluator,
-			DebounceSeconds: req.DebounceSeconds,
-			AutoComplete:    req.AutoComplete,
-			ChannelID:       req.ChannelID,
-			TopicID:         req.TopicID,
-			SessionID:       req.SessionID,
-			IntervalSeconds: intervalSec,
-			AlwaysNotify:    req.AlwaysNotify,
-			Priority:        req.Priority,
-			CooldownSeconds: req.CooldownSeconds,
-			Indefinite:      req.Indefinite,
-			ExpiresAt:       expiresAt,
-			AutoExpire:      autoExpire,
-			CreatedBy:       "web",
-		})
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusCreated, map[string]any{"job": job})
-		return nil
-	}))
-	mux.HandleFunc("PATCH /v1/assistant/notify-jobs/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var patch assistant.NotifyJobPatch
-		if err := readJSONBody(w, r, &patch); err != nil {
-			return err
-		}
-		job, err := eng.UpdateNotifyJob(r.PathValue("id"), patch)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"job": job})
-		return nil
-	}))
-	mux.HandleFunc("DELETE /v1/assistant/notify-jobs/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		if err := eng.DeleteNotifyJob(r.PathValue("id")); err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return nil
 	}))
 }
