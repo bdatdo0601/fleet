@@ -7,6 +7,7 @@ import {
   type ChatDrawerTab,
   clampChatDrawerWidth,
   DEFAULT_CHAT_DRAWER_WIDTH,
+  DEFAULT_MAX_ROUNDS,
   DESKTOP_DRAWER_BREAKPOINT,
   type DrawerChannelChip,
   loadChatDrawerPrefs,
@@ -42,6 +43,7 @@ export {
   type ChatDrawerTab,
   clampChatDrawerWidth,
   DEFAULT_CHAT_DRAWER_WIDTH,
+  DEFAULT_MAX_ROUNDS,
   DESKTOP_DRAWER_BREAKPOINT,
   type DrawerChannelChip,
   loadChatDrawerPrefs,
@@ -294,7 +296,7 @@ function formatRunningTopicStatus(run: TopicActiveRun) {
   }
 
   if ((run.round || 0) > 1) {
-    return `Thinking · round ${run.round}/${run.max_rounds || 60}`;
+    return `Thinking · round ${run.round}/${run.max_rounds || DEFAULT_MAX_ROUNDS}`;
   }
 
   return 'Thinking';

@@ -11,24 +11,24 @@ type SkillProvenance = vault.SkillProvenance
 // PluginSkillBundle holds a read-only skill bundle loaded from an installed plugin.
 type PluginSkillBundle = vault.PluginSkillBundle
 
-// VaultSearchHit represents one search match in the Obsidian vault.
+// VaultSearchHit represents one search match in the assistant vault.
 type VaultSearchHit = vault.VaultSearchHit
 
 // VaultSearchOptions configures vault search filtering.
 type VaultSearchOptions = vault.VaultSearchOptions
 
-// VaultFileInfo describes a file inside a mounted Obsidian vault for UI/sandbox import.
+// VaultFileInfo describes a file inside an assistant vault for UI/sandbox import.
 type VaultFileInfo = vault.VaultFileInfo
 
 // VaultTarget describes the resolved primary assistant vault and its auto-write policy.
 type VaultTarget = vault.VaultTarget
 
-// Vault manages path-jailed Markdown operations on an Obsidian vault or local assistant workspace.
+// Vault manages path-jailed Markdown operations on a local assistant vault (Obsidian-compatible).
 type Vault struct {
 	*vault.Vault
 }
 
-// VaultCommit describes one git commit inside a git-backed Obsidian vault.
+// VaultCommit describes one git commit inside a git-backed assistant vault.
 type VaultCommit = vault.VaultCommit
 
 var skillSlugRE = vault.SkillSlugRE

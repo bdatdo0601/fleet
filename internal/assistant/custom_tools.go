@@ -556,7 +556,7 @@ func customAdminToolSpecs() []ToolSpec {
 			"files":            map[string]any{"type": "object", "description": "Optional map of relative companion filenames to UTF-8 text contents"},
 			"internet":         boolProp("Allow sandbox egress proxy when running this tool (default false; prompts for approval on run if true)"),
 			"require_approval": boolProp("Require HITL approval each time this tool runs (default false)"),
-			"allow_background": boolProp("Allow background heartbeat/timer/event turns to run this tool without approval (default false)"),
+			"allow_background": boolProp("Allow background timer/event turns to run this tool without approval (default false)"),
 			"timeout_sec":      intProp("Execution timeout in seconds (default 60, max 300)"),
 		}, "name", "description", "code")),
 		makeToolSpec("custom_tool_approve", "Inspect and approve an unapproved or externally modified _tools/<name>/ bundle by recording its current SHA-256 digest (direct user chat only; approval-gated).", schemaObj(map[string]any{

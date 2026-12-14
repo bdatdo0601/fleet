@@ -243,7 +243,7 @@
     <p class="text-xs m-0">
       Share your {precDesc} location with Fleet Assistant so maps, local search, and flight tools know where you are.
       Coordinates are quantized in the browser before upload, cached on the lighthouse for reverse geocoding to
-      city/region, and never saved in chat history or Obsidian memory.
+      city/region, and never saved in chat history or vault memory.
     </p>
 
     {#if quantizationPreview}

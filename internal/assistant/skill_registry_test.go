@@ -231,7 +231,7 @@ func TestSkillToolsSearchFetchInstallRemove(t *testing.T) {
 	}
 
 	tctxChat := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config()}
-	tctxHeartbeat := &toolExecContext{ChannelID: "briefing", Source: "heartbeat", Config: eng.Config()}
+	tctxTimer := &toolExecContext{ChannelID: "briefing", Source: "timer", Config: eng.Config()}
 	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 
 	// 1. skill_search returns parsed results.
@@ -278,13 +278,13 @@ func TestSkillToolsSearchFetchInstallRemove(t *testing.T) {
 	}
 	treeStatus.Store(http.StatusOK)
 
-	// 5. skill_install is blocked in heartbeat turns.
+	// 5. skill_install is blocked in timer turns.
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID:       "s5",
 		Type:     "function",
 		Function: ToolCallFunction{Name: "skill_install", Arguments: `{"source":"anthropics/skills@pdf"}`},
-	}, tctxHeartbeat); err == nil || !strings.Contains(err.Error(), "direct user chat") {
-		t.Fatalf("expected heartbeat skill_install to be forbidden, got %v", err)
+	}, tctxTimer); err == nil || !strings.Contains(err.Error(), "direct user chat") {
+		t.Fatalf("expected timer skill_install to be forbidden, got %v", err)
 	}
 
 	// 6. skill_install in chat pauses for HITL approval with pinned commit SHA, without writing yet.
@@ -357,8 +357,8 @@ func TestSkillToolsSearchFetchInstallRemove(t *testing.T) {
 		ID:       "s11",
 		Type:     "function",
 		Function: ToolCallFunction{Name: "skill_remove", Arguments: `{"name":"pdf"}`},
-	}, tctxHeartbeat); err == nil {
-		t.Fatalf("expected heartbeat skill_remove to be forbidden")
+	}, tctxTimer); err == nil {
+		t.Fatalf("expected timer skill_remove to be forbidden")
 	}
 	_, err = eng.executeTool(t.Context(), ToolCall{
 		ID:       "s12",

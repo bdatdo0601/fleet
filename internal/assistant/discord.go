@@ -2014,7 +2014,7 @@ func shouldSendPingByTriggerSourceCore(cfg DiscordConfig, eventsCfg EventsConfig
 			return true
 		}
 		return opts.ProactiveDecision == "suggest" && !quietNow
-	case "heartbeat":
+	case "event_digest":
 		if eventsCfg.Proactive.DigestPing != nil && *eventsCfg.Proactive.DigestPing {
 			return true
 		}
@@ -2156,7 +2156,7 @@ func shouldIncludeDiscordDismiss(opts turnOptions) bool {
 	switch opts.TriggerSource {
 	case "event_batch":
 		return opts.ProactiveDecision == "suggest" || opts.ProactiveDecision == "escalate"
-	case "heartbeat", "event_digest", "agent_watch", "agent_handoff", "conversation_delegation", "timer", "notify_job":
+	case "event_digest", "agent_watch", "agent_handoff", "conversation_delegation", "timer", "notify_job":
 		return true
 	case "event":
 		return opts.EventType == "agent.transition"
@@ -2722,7 +2722,7 @@ func parseDiscordModelCmd(content string) (slot, value string, matched bool) {
 		switch slotName {
 		case "default", "chat", "default_chat":
 			return "default_chat", rest[1], true
-		case "fast", "heartbeat", "frontier", "observer", "reflector", "decision":
+		case "fast", "frontier", "observer", "reflector", "decision":
 			return slotName, rest[1], true
 		case "routing", "routing_mode":
 			return "routing_mode", rest[1], true
@@ -2737,8 +2737,6 @@ func buildModelUpdateForSlot(slot, value string) ModelUpdate {
 		return ModelUpdate{DefaultChat: &value}
 	case "fast":
 		return ModelUpdate{Fast: &value}
-	case "heartbeat":
-		return ModelUpdate{Heartbeat: &value}
 	case "frontier":
 		return ModelUpdate{Frontier: &value}
 	case "observer":
@@ -2758,11 +2756,11 @@ func buildModelDiscordPayload(chID, title, desc string, color int, view ConfigVi
 	return map[string]any{
 		"embeds": []map[string]any{{
 			"title":       title,
-			"description": desc + "\n\nCommands: `/model` (status), `/model <alias|slug>` (switch default chat model), or `/model <fast|heartbeat|frontier|observer|reflector|decision|routing> <value>`.",
+			"description": desc + "\n\nCommands: `/model` (status), `/model <alias|slug>` (switch default chat model), or `/model <fast|frontier|observer|reflector|decision|routing> <value>`.",
 			"color":       color,
 			"fields": []map[string]any{
 				{"name": "Default Chat", "value": "`" + view.Models.DefaultChat + "`", "inline": true},
-				{"name": "Fast / Heartbeat", "value": fmt.Sprintf("`%s` / `%s`", view.Models.Fast, view.Models.Heartbeat), "inline": true},
+				{"name": "Fast", "value": "`" + view.Models.Fast + "`", "inline": true},
 				{"name": "Frontier (Routing)", "value": fmt.Sprintf("`%s` (`%s`)", view.Models.Frontier, view.Routing.Mode), "inline": true},
 			},
 			"footer":    map[string]string{"text": "Fleet Assistant · #" + chID},

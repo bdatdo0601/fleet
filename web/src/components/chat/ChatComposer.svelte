@@ -347,7 +347,7 @@
       }}
       onOpenVaultPicker={() => {
         closeActionsMenu();
-        appStore.openModal('Attach from Obsidian Vault', ChatVaultPickerModal, {
+        appStore.openModal('Attach from Assistant Vault', ChatVaultPickerModal, {
           channel: activeChannel,
           topicId: focusedTopicId,
           onImported: (file: ImportedFileItem) => {

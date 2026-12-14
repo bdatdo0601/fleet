@@ -6,6 +6,7 @@ import type {
   StreamEntry,
   StreamStatusClassification,
 } from './streamTypes';
+import { DEFAULT_MAX_ROUNDS } from './topicsTone';
 
 function isArrayOf<T>(value: readonly T[] | null | undefined): value is readonly T[] {
   return Array.isArray(value);
@@ -120,7 +121,7 @@ function formatThinkingHeadline(
   const parts = [`Thinking (${modelLabel}${gt})`];
 
   if ((run.round || 0) > 1) {
-    parts.push(`round ${run.round}/${run.max_rounds || 60}`);
+    parts.push(`round ${run.round}/${run.max_rounds || DEFAULT_MAX_ROUNDS}`);
   }
 
   if (toolsSummary) {

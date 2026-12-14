@@ -30,35 +30,6 @@ export function mergeReadItems(existing: DigestItem[], incoming: DigestItem[]) {
   return merged;
 }
 
-export function buildSessionReadSnapshots(
-  existing: Record<string, DigestItem>,
-  unreadById: Map<string, DigestItem>,
-  streamItems: DigestItem[],
-  ids: string[]
-) {
-  const nowIso = new Date().toISOString();
-  const nextSnapshots = { ...existing };
-  let changed = false;
-
-  for (const id of ids) {
-    const src = unreadById.get(id) ?? streamItems.find((it) => it.id === id);
-
-    if (!src || Object.hasOwn(nextSnapshots, id)) {
-      continue;
-    }
-
-    nextSnapshots[id] = {
-      ...src,
-      status: src.status === 'escalated' ? 'escalated' : 'read',
-      read_at: src.read_at || nowIso,
-      read_source: src.read_source || 'web',
-    };
-    changed = true;
-  }
-
-  return { changed, nextSnapshots };
-}
-
 export function digestActionToastMessage(
   action: 'open_thread' | 'investigate' | 'done' | 'snooze'
 ) {
@@ -145,43 +116,23 @@ export function buildUnreadDigestMap(digest: DigestItem[], extraUnread: DigestIt
   return map;
 }
 
-export function buildMergedUnreadDigest(
-  unreadById: Map<string, DigestItem>,
-  sessionReadItems: Record<string, DigestItem>
-) {
-  const map = new Map<string, DigestItem>();
-
-  for (const [id, item] of unreadById) {
-    map.set(id, sessionReadItems[id] ?? item);
-  }
-
-  for (const item of Object.values(sessionReadItems)) {
-    if (!map.has(item.id)) {
-      map.set(item.id, item);
-    }
-  }
-
-  return sortLedgerItems([...map.values()]);
-}
-
 export function buildScopedDigestList(
   scope: string,
-  mergedUnread: DigestItem[],
-  historyItems: DigestItem[],
-  sessionReadItems: Record<string, DigestItem>
+  unreadItems: DigestItem[],
+  historyItems: DigestItem[]
 ) {
   if (scope === 'attention') {
-    return mergedUnread;
+    return unreadItems;
   }
 
   if (scope === 'all') {
     const map = new Map<string, DigestItem>();
 
     for (const item of historyItems) {
-      map.set(item.id, sessionReadItems[item.id] ?? item);
+      map.set(item.id, item);
     }
 
-    for (const item of mergedUnread) {
+    for (const item of unreadItems) {
       if (!map.has(item.id)) {
         map.set(item.id, item);
       }
@@ -190,7 +141,7 @@ export function buildScopedDigestList(
     return sortLedgerItems([...map.values()]);
   }
 
-  return sortLedgerItems(historyItems.map((item) => sessionReadItems[item.id] ?? item));
+  return sortLedgerItems(historyItems);
 }
 
 export function markAllDigestItemsRead() {

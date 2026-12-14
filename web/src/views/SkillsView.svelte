@@ -26,7 +26,7 @@
 
   const tabDefs = $derived<[string, string, string][]>([
     ["library", "Skills Library", `${hashPrefix}/library`],
-    ["agent", "SOUL & Heartbeat", `${hashPrefix}/agent`],
+    ["agent", "SOUL & Style", `${hashPrefix}/agent`],
     ["memory", "Observational Memory", `${hashPrefix}/memory`],
     ["vault", "Vault Search", `${hashPrefix}/vault`],
     ["history", "History", `${hashPrefix}/history`],
@@ -260,20 +260,12 @@
         </div>
         <div class="flex flex-col min-w-0">
           <VaultFileEditor
-            relPath="_agent/HEARTBEAT.md"
-            title="HEARTBEAT.md"
-            hint="Periodic autonomous checklist evaluated on the heartbeat timer."
+            relPath="_agent/STYLE.md"
+            title="STYLE.md"
+            hint="Fleet-wide communication style guide (installed on Macs via `fleet style install` and used by the Assistant)."
             signal={ctx?.signal}
           />
         </div>
-      </div>
-      <div class="flex flex-col min-w-0">
-        <VaultFileEditor
-          relPath="_agent/STYLE.md"
-          title="STYLE.md"
-          hint="Fleet-wide communication style guide (installed on Macs via `fleet style install` and used by the Assistant)."
-          signal={ctx?.signal}
-        />
       </div>
     {:else if tab === "memory"}
       <div class="grid grid-cols-[repeat(auto-fit,minmax(min(360px,100%),1fr))] gap-3.5 [&>*]:min-w-0">
@@ -420,7 +412,7 @@
 {:else}
   <Section
     title="Skills & Second Brain"
-    subtitle="Obsidian-backed SKILL.md library, agent directives, and Observational Memory"
+    subtitle="Markdown vault SKILL.md library, agent directives, and Observational Memory"
   >
     {#snippet actions()}
       {#if tab === "library"}
