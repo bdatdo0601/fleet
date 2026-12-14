@@ -97,7 +97,6 @@ type assistantSetupFlags struct {
 	vaultPath             string
 	model                 string
 	fastModel             string
-	heartbeatModel        string
 	frontierModel         string
 	routingMode           string
 	decisionModel         string
@@ -204,12 +203,6 @@ func applyModelSetupFlags(cfg *assistant.Config, opts assistantSetupFlags) error
 	}
 	if opts.fastModel != "" {
 		cfg.Models.Fast = opts.fastModel
-		if opts.heartbeatModel == "" {
-			cfg.Models.Heartbeat = opts.fastModel
-		}
-	}
-	if opts.heartbeatModel != "" {
-		cfg.Models.Heartbeat = opts.heartbeatModel
 	}
 	if opts.frontierModel != "" {
 		cfg.Models.Frontier = opts.frontierModel
@@ -464,8 +457,7 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 	fs.StringVar(&opts.apiKey, "api-key", "", "OpenRouter API key")
 	fs.StringVar(&opts.vaultPath, "vault", "", "Obsidian vault path on lighthouse")
 	fs.StringVar(&opts.model, "model", "", "default chat model")
-	fs.StringVar(&opts.fastModel, "fast-model", "", "fast utility model slug (also sets heartbeat unless --heartbeat-model is given)")
-	fs.StringVar(&opts.heartbeatModel, "heartbeat-model", "", "periodic heartbeat model slug")
+	fs.StringVar(&opts.fastModel, "fast-model", "", "fast utility model slug")
 	fs.StringVar(&opts.frontierModel, "frontier-model", "", "frontier escalation model slug")
 	fs.StringVar(&opts.routingMode, "routing-mode", "", "auto frontier routing mode (hybrid|gate|auto|off)")
 	fs.StringVar(&opts.decisionModel, "decision-model", "", "decision model slug")
@@ -568,31 +560,30 @@ func submitAssistantSetup(opts assistantSetupFlags, noTest bool, cio *IO) error 
 		return err
 	}
 	req := map[string]any{
-		"enabled":                    cfg.Enabled,
-		"base_url":                   cfg.BaseURL,
-		"api_key":                    cfg.APIKey,
-		"api_key_op_ref":             cfg.APIKeyOPRef,
-		"clear_api_key":              cfg.APIKey == "" && cfg.APIKeyOPRef != "",
-		"zdr":                        cfg.ZDR,
-		"auto_approve":               cfg.AutoApprove,
-		"data_collection":            cfg.DataCollection,
-		"vault_path":                 cfg.VaultPath,
-		"auto_write_dirs":            cfg.AutoWriteDirs,
-		"git_auto_commit":            cfg.GitAutoCommit,
-		"heartbeat_interval_minutes": cfg.HeartbeatIntervalMinutes,
-		"observer_threshold_tokens":  cfg.ObserverThresholdTokens,
-		"observer_idle_minutes":      cfg.ObserverIdleMinutes,
-		"reflector_threshold_bytes":  cfg.ReflectorThresholdBytes,
-		"models":                     cfg.Models,
-		"local_llm":                  cfg.LocalLLM,
-		"embeddings":                 cfg.Embeddings,
-		"transcribe":                 cfg.Transcribe,
-		"routing":                    cfg.Routing,
-		"notifications":              cfg.Notifications,
-		"discord":                    cfg.Discord,
-		"sandbox":                    cfg.Sandbox,
-		"host_access":                cfg.HostAccess,
-		"test":                       !noTest && (cfg.APIKey != "" || cfg.APIKeyOPRef != ""),
+		"enabled":                   cfg.Enabled,
+		"base_url":                  cfg.BaseURL,
+		"api_key":                   cfg.APIKey,
+		"api_key_op_ref":            cfg.APIKeyOPRef,
+		"clear_api_key":             cfg.APIKey == "" && cfg.APIKeyOPRef != "",
+		"zdr":                       cfg.ZDR,
+		"auto_approve":              cfg.AutoApprove,
+		"data_collection":           cfg.DataCollection,
+		"vault_path":                cfg.VaultPath,
+		"auto_write_dirs":           cfg.AutoWriteDirs,
+		"git_auto_commit":           cfg.GitAutoCommit,
+		"observer_threshold_tokens": cfg.ObserverThresholdTokens,
+		"observer_idle_minutes":     cfg.ObserverIdleMinutes,
+		"reflector_threshold_bytes": cfg.ReflectorThresholdBytes,
+		"models":                    cfg.Models,
+		"local_llm":                 cfg.LocalLLM,
+		"embeddings":                cfg.Embeddings,
+		"transcribe":                cfg.Transcribe,
+		"routing":                   cfg.Routing,
+		"notifications":             cfg.Notifications,
+		"discord":                   cfg.Discord,
+		"sandbox":                   cfg.Sandbox,
+		"host_access":               cfg.HostAccess,
+		"test":                      !noTest && (cfg.APIKey != "" || cfg.APIKeyOPRef != ""),
 	}
 	var out struct {
 		Config assistant.ConfigView `json:"config"`
@@ -826,7 +817,7 @@ func cmdAssistantStatus(args []string, cio *IO) error {
 	}
 	cio.printf("enabled:           %v (configured=%v, zdr=%v, auto_approve=%v, discord_auto_approve=%v)\n", res.Config.Enabled, res.Config.Configured, res.Config.ZDR, res.Config.AutoApprove, res.Config.Discord.AutoApprove)
 	cio.printf("vault:             %s\n", res.Config.EffectiveVaultPath)
-	cio.printf("default model:     %s (fast=%s, heartbeat=%s)\n", res.Config.Models.DefaultChat, res.Config.Models.Fast, res.Config.Models.Heartbeat)
+	cio.printf("default model:     %s (fast=%s)\n", res.Config.Models.DefaultChat, res.Config.Models.Fast)
 	cio.printf("routing/memory:    %s (frontier=%s, decision=%s, observer=%s, grant=%d turns / $%.2f)\n", res.Config.Routing.Mode, res.Config.Models.Frontier, res.Config.Models.Decision, res.Config.Models.Observer, res.Config.Routing.GrantMaxTurns, res.Config.Routing.GrantMaxCostUSD)
 	cio.printf("sandbox:           enabled=%v untrusted_allow_network=%v max_timeout=%ds max_file=%dMB\n", res.Config.Sandbox.Enabled, res.Config.Sandbox.UntrustedAllowNetwork, res.Config.Sandbox.MaxTimeoutSec, res.Config.Sandbox.MaxFileMB)
 	if res.Config.LocalLLM.Enabled {

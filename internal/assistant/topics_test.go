@@ -1225,7 +1225,7 @@ func TestTopicModelPersistenceMergeAndTurnRouting(t *testing.T) {
 		t.Fatalf("expected dst to keep its own model on merge, got %+v err=%v", mergedKeep, err)
 	}
 
-	// 3. resolveTurnRoute uses Topic.Model for chat/approval, overrides Channel.Model, yields to /directive and explicit override, and ignores timer/heartbeat.
+	// 3. resolveTurnRoute uses Topic.Model for chat/approval, overrides Channel.Model, yields to /directive and explicit override, and ignores timer.
 	ch := Channel{ID: "general", ContextEpoch: 1, Model: "anthropic/claude-haiku-5.5"}
 	if r := eng.resolveTurnRoute(t.Context(), cfg, ch, "chat", "continue debugging", "", nil, nil, turnOptions{TopicID: mergedKeep.ID}); r.Model != "google/gemini-4-neon" {
 		t.Fatalf("expected chat route to use Topic.Model over Channel.Model, got %q", r.Model)
@@ -1241,9 +1241,6 @@ func TestTopicModelPersistenceMergeAndTurnRouting(t *testing.T) {
 	}
 	if r := eng.resolveTurnRoute(t.Context(), cfg, ch, "timer", "check build", "", nil, nil, turnOptions{TopicID: mergedKeep.ID}); r.Model != "anthropic/claude-haiku-5.5" {
 		t.Fatalf("expected timer route NOT to use interactive Topic.Model, got %q", r.Model)
-	}
-	if r := eng.resolveTurnRoute(t.Context(), cfg, ch, "heartbeat", "tick", "", nil, nil, turnOptions{TopicID: mergedKeep.ID}); r.Model != "anthropic/claude-haiku-5.5" {
-		t.Fatalf("expected heartbeat route NOT to use interactive Topic.Model, got %q", r.Model)
 	}
 
 	// 4. Auto-created topic via ForceNewTopic inherits opts.ModelOverride.

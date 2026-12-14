@@ -46,7 +46,6 @@ function buildModelsAndRoutingPayload(cfg: AssistantConfig, form: SettingsFormSt
       ...models,
       default_chat: form.defaultChatModel.trim(),
       fast: form.fastModel.trim(),
-      heartbeat: form.fastModel.trim(),
       frontier: form.frontierModel.trim(),
       decision: form.decisionModel.trim(),
       observer: form.observerModel.trim(),
@@ -342,7 +341,6 @@ export function buildAssistantConfigPayload(
     vault_path: form.vaultPath.trim(),
     auto_write_dirs: cfg.auto_write_dirs,
     git_auto_commit: cfg.git_auto_commit !== false,
-    heartbeat_interval_minutes: Number.parseInt(form.heartbeatIntervalMinutes || '0', 10) || 0,
     observer_threshold_tokens: Math.max(
       500,
       Number.parseInt(form.observerThresholdTokens || '3000', 10) || 3000

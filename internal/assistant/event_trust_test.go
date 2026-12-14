@@ -232,9 +232,8 @@ func TestFormatEventDigestPromptAndUntrustedEventHardening(t *testing.T) {
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
-	lastHB := time.Now()
 	nowAtSlot := time.Date(2026, 12, 7, 9, 5, 0, 0, time.Local)
-	eng.maybeScheduleHeartbeatAndDigest(t.Context(), eng.Config(), nowAtSlot, &lastHB)
+	eng.maybeScheduleDigest(t.Context(), eng.Config(), nowAtSlot)
 
 	digestItems, err := eng.ListDigestItems("all", "", "", 10)
 	if err != nil || len(digestItems) < 1 {

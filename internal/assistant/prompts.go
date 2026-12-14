@@ -111,13 +111,13 @@ func isAutomatedLowCostTurnSource(source string) bool {
 
 func resolveDefaultTurnModel(cfg Config, source string, opts turnOptions) string {
 	switch {
-	case source == "heartbeat" || source == "event_digest":
-		return cmp.Or(strings.TrimSpace(cfg.Models.Heartbeat), strings.TrimSpace(cfg.Models.Fast), concreteDefaultChat(cfg))
+	case source == "event_digest":
+		return cmp.Or(strings.TrimSpace(cfg.Models.Fast), concreteDefaultChat(cfg))
 	case isAutomatedLowCostTurnSource(source):
 		if opts.ProactiveDecision == "escalate" || opts.CriticalSystemAlert {
 			return concreteDefaultChat(cfg)
 		}
-		return cmp.Or(strings.TrimSpace(cfg.Models.Fast), strings.TrimSpace(cfg.Models.Heartbeat), concreteDefaultChat(cfg))
+		return cmp.Or(strings.TrimSpace(cfg.Models.Fast), concreteDefaultChat(cfg))
 	case source == "chat" && cfg.Routing.Mode != RoutingModeOff:
 		return "auto"
 	default:
@@ -129,7 +129,7 @@ func (e *Engine) resolveAutoTurnRoute(ctx context.Context, cfg Config, ch Channe
 	if isBackgroundTurnSource(source) {
 		bgModel := concreteDefaultChat(cfg)
 		if (isAutomatedLowCostTurnSource(source) && opts.ProactiveDecision != "escalate" && !opts.CriticalSystemAlert) ||
-			source == "heartbeat" || source == "event_digest" {
+			source == "event_digest" {
 			bgModel = cmp.Or(strings.TrimSpace(cfg.Models.Fast), bgModel)
 		}
 		return turnRoute{Model: bgModel, CleanText: cleanText, BypassHITL: bypassHITL, NotifyOnDone: notifyOnDone}
@@ -395,7 +395,7 @@ func buildTurnVerbositySection(channelID, source, proactiveDecision string) stri
 		} else {
 			b.WriteString("- Reply exact `NO_REPLY` if no user awareness or action is needed.\n")
 		}
-	case source == "heartbeat" || source == "event_digest" || channelID == "briefing":
+	case source == "event_digest" || channelID == "briefing":
 		b.WriteString("- **Line 1:** One plain-text summary headline (<= 80 chars, e.g. `Morning briefing: 2 PRs need review`).\n")
 		b.WriteString("- **Body:** At most 8 single-line bullets grouped by topic; omit empty sections. Reply exact `NO_REPLY` if everything is routine.\n")
 		b.WriteString("- Use read-only snapshot/API tools (`custom.briefing_snapshot` if installed, `fleet_*`, `vault_*`); host tools (`host_*` / `host_exec`) are unavailable in background turns.\n")
@@ -723,12 +723,12 @@ func buildSelfModPromptSection(codeMode string, customTools []CustomToolSummary)
 	b.WriteString("\n## Self-Modification\n")
 	if codeMode == CodeModeOnly {
 		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`, built to `internal/server/web/dist/`), and backend ARE the `fleet` repo. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet.spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
-		b.WriteString("- Behavior: edit `_agent/SOUL.md`, `HEARTBEAT.md`, or `_skills/<name>/SKILL.md` (`vault.write`, `skill.write`).\n")
+		b.WriteString("- Behavior: edit `_agent/SOUL.md` or `_skills/<name>/SKILL.md` (`vault.write`, `skill.write`).\n")
 		b.WriteString("- Settings/MCP/Alerts: `config.get`/`config.update`, `config.alerts`, `mcp_admin.*`, `fleet.notify_job` (read `self-extension`/`credentials-and-mcp`).\n")
 		b.WriteString("- Custom tools (`_tools/`): `custom_admin.write(...)` -> hot-reloaded `custom.<name>(...)` in `code_exec` (SHA-256 verified).\n")
 	} else {
 		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`, built to `internal/server/web/dist/`), and backend ARE the `fleet` repo. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet_spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
-		b.WriteString("- Behavior: edit `_agent/SOUL.md`, `HEARTBEAT.md`, or `_skills/<name>/SKILL.md` (`vault_write`, `skill_write`).\n")
+		b.WriteString("- Behavior: edit `_agent/SOUL.md` or `_skills/<name>/SKILL.md` (`vault_write`, `skill_write`).\n")
 		b.WriteString("- Settings/MCP/Alerts: `assistant_config_get`/`assistant_config_update`, `assistant_config_alerts`, `mcp_*`, `fleet_notify_job` (read `self-extension`/`credentials-and-mcp`).\n")
 		b.WriteString("- Custom tools (`_tools/`): `custom_tool_write` -> hot-reloaded `custom.<name>` inside Seatbelt Code Mode (SHA-256 verified).\n")
 	}
@@ -823,8 +823,8 @@ func buildBiasToActionPromptSection() string {
 func buildAssistantConfigPromptSection(cfg Config) string {
 	var b strings.Builder
 	b.WriteString("\n## Assistant Configuration & Models\n")
-	fmt.Fprintf(&b, "- Models: `default_chat=%s`, `fast=%s`, `heartbeat=%s`, `frontier=%s`, `decision=%s`, `observer=%s`, `routing.mode=%s` (zdr=%v).\n",
-		cfg.Models.DefaultChat, cfg.Models.Fast, cfg.Models.Heartbeat, cfg.Models.Frontier, cfg.Models.Decision, cfg.Models.Observer, cfg.Routing.Mode, cfg.ZDR)
+	fmt.Fprintf(&b, "- Models: `default_chat=%s`, `fast=%s`, `frontier=%s`, `decision=%s`, `observer=%s`, `routing.mode=%s` (zdr=%v).\n",
+		cfg.Models.DefaultChat, cfg.Models.Fast, cfg.Models.Frontier, cfg.Models.Decision, cfg.Models.Observer, cfg.Routing.Mode, cfg.ZDR)
 	b.WriteString("- Config: `assistant_config_get`/`assistant_config_update` (`host_access`/`auto_approve` Settings/CLI-only), `assistant_config_alerts`, `assistant_hitl_policy` (`ask_form`).\n")
 	return b.String()
 }

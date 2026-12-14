@@ -1508,11 +1508,11 @@ func TestHandleScheduledBusEventRejectsSpoofedSource(t *testing.T) {
 	for _, src := range []string{"webhook", "external:hook", "github:webhook", ""} {
 		if eng.handleScheduledBusEvent(t.Context(), cfg, events.Event{
 			ID:      9001,
-			Type:    "schedule.heartbeat_due",
+			Type:    "schedule.timer_due",
 			Source:  src,
 			Payload: map[string]any{"channel_id": "general"},
 		}, now) {
-			t.Fatalf("expected spoofed schedule.heartbeat_due from source %q to be rejected", src)
+			t.Fatalf("expected spoofed schedule.timer_due from source %q to be rejected", src)
 		}
 	}
 	if !eng.handleScheduledBusEvent(t.Context(), cfg, events.Event{

@@ -1208,19 +1208,6 @@ func (e *Engine) handleScheduledBusEvent(ctx context.Context, cfg Config, ev eve
 		e.handleScheduledTimerDue(ev, now)
 	case "schedule.rule_check":
 		e.handleScheduledRuleCheck(ctx, ev, now)
-	case "schedule.heartbeat_due":
-		if eventMatchesMutes(ev, e.loadEventMutes(now)) {
-			e.markEventsHandled(ev.ID)
-			return true
-		}
-		chID := cmp.Or(strings.TrimSpace(strVal(ev.Payload["channel_id"])), "general")
-		dedupe := cmp.Or(strings.TrimSpace(strVal(ev.Payload["dedupe_key"])), fmt.Sprintf("hb:%d", now.UTC().UnixNano()))
-		model := strings.TrimSpace(strVal(ev.Payload["model"]))
-		payload := map[string]any{"prompt": strVal(ev.Payload["prompt"])}
-		if _, ins, qErr := e.store.EnqueueInbox(chID, "heartbeat", dedupe, payload, model); qErr == nil && ins {
-			e.markEventsHandled(ev.ID)
-			e.notify()
-		}
 	case "schedule.digest_flush":
 		e.flushScheduledDigestToStore(ctx, cfg, now)
 		e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: "briefing", Force: true})
