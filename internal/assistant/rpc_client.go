@@ -563,6 +563,10 @@ func (d *RemoteFleetDeps) PublishEvent(ev events.Event) (events.Event, bool, err
 	return out.Event, out.Inserted, err
 }
 
+func (d *RemoteFleetDeps) TriggerReleaseCheck(reason string) error {
+	return d.client.call(context.Background(), "/rpc/v1/deps/TriggerReleaseCheck", map[string]any{"reason": reason}, nil)
+}
+
 // NotifyCatalogChanged notifies the owner daemon that synced skills or MCP exposure changed.
 func (d *RemoteFleetDeps) NotifyCatalogChanged(ctx context.Context) error {
 	return d.client.call(ctx, "/rpc/v1/notify-catalog-changed", nil, nil)

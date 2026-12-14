@@ -53,11 +53,14 @@ func signTestRelease(t *testing.T, priv ed25519.PrivateKey, mlPriv *mldsa.Privat
 }
 
 type fakeGitHub struct {
-	srv      *httptest.Server
-	manifest []byte
-	sig      string
-	mldsaSig string
-	assets   map[string][]byte
+	srv          *httptest.Server
+	manifest     []byte
+	sig          string
+	mldsaSig     string
+	etag         string
+	latestReqs   int
+	downloadReqs int
+	assets       map[string][]byte
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
@@ -66,6 +69,14 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	g.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/repos/o/r/releases/latest":
+			g.latestReqs++
+			if g.etag != "" && r.Header.Get("If-None-Match") == g.etag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			if g.etag != "" {
+				w.Header().Set("ETag", g.etag)
+			}
 			type asset struct {
 				Name string `json:"name"`
 				URL  string `json:"browser_download_url"`
@@ -80,12 +91,16 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "main-test", "assets": assets})
 		case r.URL.Path == "/dl/"+release.ManifestFile:
+			g.downloadReqs++
 			_, _ = w.Write(g.manifest)
 		case r.URL.Path == "/dl/"+release.SignatureFile:
+			g.downloadReqs++
 			_, _ = w.Write([]byte(g.sig))
 		case r.URL.Path == "/dl/"+release.MLDSASignatureFile:
+			g.downloadReqs++
 			_, _ = w.Write([]byte(g.mldsaSig))
 		case strings.HasPrefix(r.URL.Path, "/dl/"):
+			g.downloadReqs++
 			b, ok := g.assets[strings.TrimPrefix(r.URL.Path, "/dl/")]
 			if !ok {
 				http.NotFound(w, r)
@@ -103,6 +118,7 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 func (g *fakeGitHub) publish(t *testing.T, priv ed25519.PrivateKey, mlPriv *mldsa.PrivateKey, seq int64, files map[string]string) {
 	t.Helper()
 	g.manifest, g.sig, g.mldsaSig = signTestRelease(t, priv, mlPriv, seq, files)
+	g.etag = `"seq-` + time.Unix(seq, 0).UTC().Format("20060102150405") + `"`
 	g.assets = map[string][]byte{}
 	for key, p := range files {
 		b, err := os.ReadFile(p)
@@ -265,7 +281,7 @@ func TestStageReleaseArtifactsReadableByOwnerUnderRestrictiveUmask(t *testing.T)
 	gh := newFakeGitHub(t)
 	gh.publish(t, priv, mlPriv, 300, map[string]string{release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH): bin})
 	fetcher := &release.Fetcher{APIBase: gh.srv.URL, Repo: "o/r", AllowHTTP: true, Anchor: anchor}
-	latest, err := fetcher.FetchLatest(t.Context())
+	latest, err := fetcher.FetchLatestIfChanged(t.Context(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,5 +361,79 @@ func TestReadReleaseTokenAndDisabledOTA(t *testing.T) {
 		if err != nil || updated {
 			t.Fatalf("expected disabled OTA client update to be a no-op, got updated=%v err=%v", updated, err)
 		}
+	}
+}
+
+func TestUpdateLighthouseFromReleaseETagAndFallback(t *testing.T) {
+	tmp := t.TempDir()
+	v1 := filepath.Join(tmp, "v1")
+	v2 := filepath.Join(tmp, "v2")
+	writeScript(t, v1, "echo 'fleet 0.1.0 (v1)'")
+	writeScript(t, v2, "echo 'fleet 0.1.0 (v2)'")
+
+	targetBin := filepath.Join(tmp, "libexec", "fleet")
+	symlinkPath := filepath.Join(tmp, "bin", "fleet")
+	releaseDir := filepath.Join(tmp, "libexec", "release")
+	if _, err := InstallBinaryAtomic(v1, targetBin, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	hostKey := release.FleetArtifactKey(runtime.GOOS, runtime.GOARCH)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	mlPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	anchor := &release.TrustAnchor{Ed25519: []ed25519.PublicKey{pub}, MLDSA: []*mldsa.PublicKey{mlPriv.PublicKey()}}
+	gh := newFakeGitHub(t)
+	gh.publish(t, priv, mlPriv, 400, map[string]string{hostKey: v2})
+	fetcher := &release.Fetcher{APIBase: gh.srv.URL, Repo: "o/r", AllowHTTP: true, Anchor: anchor}
+
+	// Failed health check must NOT advance ETag.
+	var savedETag string
+	failOpts := LighthouseUpdateOpts{
+		StateDir:           filepath.Join(tmp, "state"),
+		TargetBin:          targetBin,
+		SymlinkPath:        symlinkPath,
+		ReleaseDir:         releaseDir,
+		Fetcher:            fetcher,
+		HealthcheckTimeout: 20 * time.Millisecond,
+		SkipDaemonControl:  true,
+		HealthcheckFn:      func(string) bool { return false },
+		OnETag:             func(etag string) { savedETag = etag },
+	}
+	if updated, err := UpdateLighthouseFromRelease(failOpts); err == nil || updated {
+		t.Fatalf("expected failure on unhealthy restart, got updated=%v err=%v", updated, err)
+	}
+	if savedETag != "" {
+		t.Fatalf("expected OnETag not called on failed update, got %q", savedETag)
+	}
+
+	// Healthy update saves ETag.
+	okOpts := failOpts
+	okOpts.HealthcheckFn = func(string) bool { return true }
+	updated, err := UpdateLighthouseFromRelease(okOpts)
+	if err != nil || !updated {
+		t.Fatalf("expected healthy update, got updated=%v err=%v", updated, err)
+	}
+	if savedETag != gh.etag {
+		t.Fatalf("expected savedETag=%q, got %q", gh.etag, savedETag)
+	}
+
+	// Next check with matching IfNoneMatch gets 304 and skips artifact/manifest downloads.
+	dlBefore := gh.downloadReqs
+	okOpts.IfNoneMatch = savedETag
+	updated, err = UpdateLighthouseFromRelease(okOpts)
+	if err != nil || updated {
+		t.Fatalf("expected 304 no-op, got updated=%v err=%v", updated, err)
+	}
+	if gh.downloadReqs != dlBefore {
+		t.Fatalf("expected 0 extra asset downloads on 304, got %d", gh.downloadReqs-dlBefore)
+	}
+
+	// Missing local releaseDir bypasses IfNoneMatch and republishes.
+	if err := os.RemoveAll(releaseDir); err != nil {
+		t.Fatal(err)
+	}
+	updated, err = UpdateLighthouseFromRelease(okOpts)
+	if err != nil || !updated {
+		t.Fatalf("expected republish when releaseDir missing despite matching ETag, got updated=%v err=%v", updated, err)
 	}
 }

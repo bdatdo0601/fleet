@@ -744,3 +744,107 @@ func TestSanitizeExternalEventTypeReservesInternalPrefixes(t *testing.T) {
 		t.Fatalf("expected non-reserved type unchanged, got %q", got)
 	}
 }
+
+func TestSQSReleaseWebhookTriggersReleaseCheck(t *testing.T) {
+	t.Parallel()
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+	eng.trustedRepoFn = func() (string, bool) { return "alice/fleet-releases", true }
+
+	forwardSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer forwardSrv.Close()
+
+	cfg := EventInboxConfig{
+		Enabled: true,
+		Sources: map[string]InboxSourceConfig{
+			"github": {
+				Kind:               "plugin_webhook",
+				PluginName:         "github-plugin",
+				WebhookSecretOPRef: "op://vault/gh/secret",
+				ForwardURL:         forwardSrv.URL + "/hook",
+				ForwardOnly:        true,
+			},
+			"generic": {
+				Kind:          "generic",
+				AllowUnsigned: true,
+			},
+		},
+	}
+	eng.SetOPReader(func(_ context.Context, _ string) (string, error) {
+		return "gh-rel-sec", nil
+	})
+
+	// 1. Valid GitHub release.published on trusted repo triggers check (even with ForwardOnly=true).
+	pubBody := []byte(`{"action":"published","repository":{"full_name":"alice/fleet-releases"},"release":{"tag_name":"v2026.12.13"}}`)
+	pubSig := "sha256=" + hmacSHA256Hex("gh-rel-sec", pubBody)
+	ok := eng.processInboxSQSMessage(t.Context(), cfg, sqsMessage{
+		MessageID: "m1",
+		Body:      string(pubBody),
+		MessageAttributes: map[string]sqsMessageAttr{
+			"source":              {DataType: "String", StringValue: "github"},
+			"x-github-event":      {DataType: "String", StringValue: "v:release"},
+			"x-hub-signature-256": {DataType: "String", StringValue: "v:" + pubSig},
+		},
+	})
+	if !ok {
+		t.Fatal("expected valid github release webhook to process cleanly")
+	}
+
+	// 2. Non-published action does not trigger.
+	draftBody := []byte(`{"action":"created","repository":{"full_name":"alice/fleet-releases"},"release":{"tag_name":"v2026.12.14"}}`)
+	draftSig := "sha256=" + hmacSHA256Hex("gh-rel-sec", draftBody)
+	_ = eng.processInboxSQSMessage(t.Context(), cfg, sqsMessage{
+		MessageID: "m2",
+		Body:      string(draftBody),
+		MessageAttributes: map[string]sqsMessageAttr{
+			"source":              {DataType: "String", StringValue: "github"},
+			"x-github-event":      {DataType: "String", StringValue: "v:release"},
+			"x-hub-signature-256": {DataType: "String", StringValue: "v:" + draftSig},
+		},
+	})
+
+	// 3. Different repo does not trigger.
+	otherBody := []byte(`{"action":"published","repository":{"full_name":"bob/other-repo"},"release":{"tag_name":"v1.0.0"}}`)
+	otherSig := "sha256=" + hmacSHA256Hex("gh-rel-sec", otherBody)
+	_ = eng.processInboxSQSMessage(t.Context(), cfg, sqsMessage{
+		MessageID: "m3",
+		Body:      string(otherBody),
+		MessageAttributes: map[string]sqsMessageAttr{
+			"source":              {DataType: "String", StringValue: "github"},
+			"x-github-event":      {DataType: "String", StringValue: "v:release"},
+			"x-hub-signature-256": {DataType: "String", StringValue: "v:" + otherSig},
+		},
+	})
+
+	// 4. Invalid signature is rejected and does NOT trigger.
+	_ = eng.processInboxSQSMessage(t.Context(), cfg, sqsMessage{
+		MessageID: "m4",
+		Body:      string(pubBody),
+		MessageAttributes: map[string]sqsMessageAttr{
+			"source":              {DataType: "String", StringValue: "github"},
+			"x-github-event":      {DataType: "String", StringValue: "v:release"},
+			"x-hub-signature-256": {DataType: "String", StringValue: "v:sha256=deadbeef"},
+		},
+	})
+
+	// 5. Generic release.published event on trusted repo triggers check.
+	genBody := []byte(`{"repo":"alice/fleet-releases","tag":"v2026.12.15"}`)
+	_ = eng.processInboxSQSMessage(t.Context(), cfg, sqsMessage{
+		MessageID: "m5",
+		Body:      string(genBody),
+		MessageAttributes: map[string]sqsMessageAttr{
+			"source":        {DataType: "String", StringValue: "generic"},
+			"x-fleet-event": {DataType: "String", StringValue: "v:release.published"},
+		},
+	})
+
+	deps.mu.Lock()
+	got := slices.Clone(deps.releaseChecks)
+	deps.mu.Unlock()
+	want := []string{"sqs_release:v2026.12.13", "sqs_release:v2026.12.15"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("TriggerReleaseCheck calls = %v, want %v", got, want)
+	}
+}

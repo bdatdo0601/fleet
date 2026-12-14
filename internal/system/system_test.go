@@ -321,3 +321,21 @@ func TestReloadLaunchdServiceWaitsPastSlowShutdownAndRetriesBootstrap(t *testing
 		t.Fatalf("slept = %v, want %v", slept, wantSleep)
 	}
 }
+
+func TestBuildSyncDaemonOptsIntervalsAndArgs(t *testing.T) {
+	lh := buildSyncDaemonOpts("/usr/local/libexec/fleet/fleet", "/usr/local/libexec/fleet", true, false, "/var/db/sync-now.req")
+	if lh.Interval != paths.LighthouseSyncIntervalSeconds {
+		t.Fatalf("lighthouse interval = %d, want %d", lh.Interval, paths.LighthouseSyncIntervalSeconds)
+	}
+	if len(lh.Args) != 3 || lh.Args[1] != "sync" || lh.Args[2] != "--scheduled" {
+		t.Fatalf("unexpected lighthouse args: %v", lh.Args)
+	}
+
+	peer := buildSyncDaemonOpts("/usr/local/libexec/fleet/fleet", "/usr/local/libexec/fleet", false, false, "/home/u/.local/state/fleet-node/sync-now.req")
+	if peer.Interval != paths.PeerSyncIntervalSeconds {
+		t.Fatalf("peer interval = %d, want %d", peer.Interval, paths.PeerSyncIntervalSeconds)
+	}
+	if len(peer.Args) != 3 || peer.Args[1] != "sync" || peer.Args[2] != "--scheduled" {
+		t.Fatalf("unexpected peer args: %v", peer.Args)
+	}
+}

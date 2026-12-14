@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/release"
 )
 
 const (
@@ -352,6 +353,8 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 		return true
 	}
 
+	e.maybeTriggerReleaseCheckFromWebhook(rawBody, headers)
+
 	if srcCfg.Kind == "plugin_webhook" && strings.TrimSpace(srcCfg.ForwardURL) != "" {
 		if err := e.forwardPluginWebhook(ctx, srcCfg.ForwardURL, rawBody, headers); err != nil {
 			e.setInboxState(func(st *InboxStatus) {
@@ -400,6 +403,70 @@ func (e *Engine) processInboxSQSMessage(ctx context.Context, cfg EventInboxConfi
 		st.ReceivedCount++
 	})
 	return true
+}
+
+func (e *Engine) maybeTriggerReleaseCheckFromWebhook(rawBody []byte, headers map[string]string) {
+	if e == nil || e.deps == nil {
+		return
+	}
+	repoFn := e.trustedRepoFn
+	if repoFn == nil {
+		repoFn = func() (string, bool) {
+			r, err := release.TrustedRepo()
+			return r, err == nil && r != ""
+		}
+	}
+	trustedRepo, ok := repoFn()
+	trustedRepo = strings.TrimSpace(trustedRepo)
+	if !ok || trustedRepo == "" {
+		return
+	}
+
+	switch {
+	case strings.EqualFold(strings.TrimSpace(headers["x-github-event"]), "release"):
+		var payload struct {
+			Action     string `json:"action"`
+			Repository struct {
+				FullName string `json:"full_name"`
+			} `json:"repository"`
+			Release struct {
+				TagName string `json:"tag_name"`
+			} `json:"release"`
+		}
+		if json.Unmarshal(rawBody, &payload) != nil {
+			return
+		}
+		if !strings.EqualFold(strings.TrimSpace(payload.Action), "published") {
+			return
+		}
+		if !strings.EqualFold(strings.TrimSpace(payload.Repository.FullName), trustedRepo) {
+			return
+		}
+		tag := strings.TrimSpace(payload.Release.TagName)
+		reason := "sqs_release"
+		if tag != "" {
+			reason = "sqs_release:" + tag
+		}
+		_ = e.deps.TriggerReleaseCheck(reason)
+	case strings.EqualFold(strings.TrimSpace(headers["x-fleet-event"]), "release.published"):
+		var payload struct {
+			Repo string `json:"repo"`
+			Tag  string `json:"tag"`
+		}
+		if json.Unmarshal(rawBody, &payload) != nil {
+			return
+		}
+		repo := strings.TrimSpace(payload.Repo)
+		if repo != "" && !strings.EqualFold(repo, trustedRepo) {
+			return
+		}
+		tag := strings.TrimSpace(payload.Tag)
+		reason := "sqs_release"
+		if tag != "" {
+			reason = "sqs_release:" + tag
+		}
+		_ = e.deps.TriggerReleaseCheck(reason)
+	}
 }
 
 func (e *Engine) forwardPluginWebhook(ctx context.Context, forwardURL string, rawBody []byte, headers map[string]string) error {

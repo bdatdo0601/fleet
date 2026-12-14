@@ -327,23 +327,31 @@ exit 1`
 	return cmd.Start()
 }
 
-// InstallSyncDaemon installs/updates the root 5-minute sync LaunchDaemon.
-func InstallSyncDaemon(binPath, workDir string, reloadDetached bool, watchPaths ...string) error {
+func buildSyncDaemonOpts(binPath, workDir string, isLighthouse, reloadDetached bool, watchPaths ...string) DaemonOpts {
 	if binPath == "" {
 		binPath = paths.InstalledBinaryPath()
 	}
 	if workDir == "" || !RootTrustedPath(workDir) {
 		workDir = filepath.Dir(binPath)
 	}
-	return InstallDaemon(DaemonOpts{
+	interval := paths.PeerSyncIntervalSeconds
+	if isLighthouse {
+		interval = paths.LighthouseSyncIntervalSeconds
+	}
+	return DaemonOpts{
 		Label:          paths.SyncLabel,
-		Args:           []string{binPath, "sync"},
-		Interval:       paths.SyncIntervalSeconds,
+		Args:           []string{binPath, "sync", "--scheduled"},
+		Interval:       interval,
 		LogPath:        paths.SyncLogPath,
 		WorkDir:        workDir,
 		ReloadDetached: reloadDetached,
 		WatchPaths:     watchPaths,
-	})
+	}
+}
+
+// InstallSyncDaemon installs/updates the root sync LaunchDaemon / systemd unit.
+func InstallSyncDaemon(binPath, workDir string, isLighthouse, reloadDetached bool, watchPaths ...string) error {
+	return InstallDaemon(buildSyncDaemonOpts(binPath, workDir, isLighthouse, reloadDetached, watchPaths...))
 }
 
 // InstallServeDaemon installs/updates the lighthouse `fleet serve` LaunchDaemon.

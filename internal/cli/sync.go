@@ -67,9 +67,9 @@ func backfillSyncNode(node client.NodeConfig, isLighthouse bool) client.NodeConf
 	return node
 }
 
-func reexecSyncUpdated(cio *IO, stamp, syncWorkDir string, watchPaths ...string) {
+func reexecSyncUpdated(cio *IO, stamp, syncWorkDir string, isLighthouse bool, watchPaths ...string) {
 	targetBin := paths.InstalledBinaryPath()
-	_ = system.InstallSyncDaemon(targetBin, syncWorkDir, true, watchPaths...)
+	_ = system.InstallSyncDaemon(targetBin, syncWorkDir, isLighthouse, true, watchPaths...)
 	if err := syscall.Exec(targetBin, []string{targetBin, "sync", "--no-update"}, os.Environ()); err != nil {
 		cio.printf("%s re-exec warning: %v\n", stamp, err)
 	}
@@ -136,21 +136,23 @@ func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) b
 
 // ownerPhaseInput is passed on stdin from the root sync to `fleet sync-owner`.
 type ownerPhaseInput struct {
-	RestartNode bool `json:"restart_node,omitempty"`
-	NoUpdate    bool `json:"no_update,omitempty"`
+	RestartNode     bool `json:"restart_node,omitempty"`
+	NoUpdate        bool `json:"no_update,omitempty"`
+	FastRestartOnly bool `json:"fast_restart_only,omitempty"`
 }
 
 const ownerPhaseTimeout = 15 * time.Minute
 
 // runOwnerPhase hands every task that touches the owner's home directory to `fleet sync-owner`,
 // which runs as the owner. Root never reads, writes, or executes anything the owner controls.
-func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, _ core.SyncResult, restartNode, noUpdate bool) {
+func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, _ core.SyncResult, restartNode, noUpdate, fastRestartOnly bool) {
 	if node.Owner == "" || node.Owner == "root" {
 		return
 	}
 	in, err := json.Marshal(ownerPhaseInput{
-		RestartNode: restartNode,
-		NoUpdate:    noUpdate,
+		RestartNode:     restartNode,
+		NoUpdate:        noUpdate,
+		FastRestartOnly: fastRestartOnly,
 	})
 	if err != nil {
 		return
@@ -254,6 +256,11 @@ func cmdSyncOwner(args []string, cio *IO) error {
 	}
 	owner := currentUsername()
 	stamp := time.Now().Format("2006-01-02T15:04:05")
+	if in.FastRestartOnly {
+		nodeJustRestarted := restartStaleOwnerAgents(cio, stamp, owner)
+		_ = maybeRestartUpgradedNodeAgent(cio, stamp, in.RestartNode, nodeJustRestarted)
+		return nil
+	}
 	rotateOwnerLogs(cio, stamp, node)
 
 	mcpUpdated, mcpSyncErr := mcpinstall.SyncOwnerConfigs(owner)
@@ -379,13 +386,13 @@ func runOwnerHealthCheck(cio *IO, stamp string, node client.NodeConfig, nodeJust
 	}
 }
 
-func syncLighthousePhase(cio *IO, stamp string, node client.NodeConfig, noUpdate, force bool) bool {
+func syncLighthousePhase(cio *IO, stamp string, node client.NodeConfig, noUpdate, force bool, ifNoneMatch string, st *syncState) bool {
 	if handlePendingNebulaRestart(cio, stamp, node) {
 		return true
 	}
 	lhWatch := syncWatchPaths(node.Owner, node.StateDir)
 	if !noUpdate {
-		updateLighthouseRelease(cio, stamp, node, force, lhWatch)
+		updateLighthouseRelease(cio, stamp, node, force, lhWatch, ifNoneMatch, st)
 	} else {
 		ensureLighthousePublishedRelease(cio, stamp, node)
 	}
@@ -411,7 +418,7 @@ func updateClientRelease(cio *IO, stamp string, node client.NodeConfig, payload 
 	}
 	if updated {
 		cio.printf("%s updated binary to %s\n", stamp, payload.BinaryVersion)
-		reexecSyncUpdated(cio, stamp, "", syncWatchPaths(node.Owner, "")...)
+		reexecSyncUpdated(cio, stamp, "", false, syncWatchPaths(node.Owner, "")...)
 	}
 }
 
@@ -428,6 +435,8 @@ func cmdSync(args []string, cio *IO) error {
 	noUpdate := fs.Bool("no-update", false, "skip binary self-update")
 	waitSec := fs.Int("wait", 0, "retry until the lighthouse answers")
 	force := fs.Bool("force-update", false, "(lighthouse) re-download, reinstall, and republish the latest signed release")
+	scheduled := fs.Bool("scheduled", false, "run in scheduled/WatchPaths mode (fast push-sync vs periodic housekeeping)")
+	scopeFlag := fs.String("scope", "", "explicit sync scope for manual runs (full, config, release)")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -435,8 +444,15 @@ func cmdSync(args []string, cio *IO) error {
 	if len(pos) > 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
 	}
+	if rawScope := strings.TrimSpace(*scopeFlag); rawScope != "" {
+		switch strings.ToLower(rawScope) {
+		case core.SyncScopeFull, core.SyncScopeConfig, "pki", core.SyncScopeRelease:
+		default:
+			return fmt.Errorf("invalid --scope %q (expected full, config, or release)", rawScope)
+		}
+	}
 	if !system.IsRoot() {
-		return fmt.Errorf("fleet sync runs as root (launchd does this every 5 minutes; or: sudo fleet sync)")
+		return fmt.Errorf("fleet sync runs as root (launchd runs this automatically; or: sudo fleet sync)")
 	}
 	node, err := client.LoadNode()
 	if err != nil {
@@ -445,31 +461,47 @@ func cmdSync(args []string, cio *IO) error {
 	stamp := time.Now().Format("2006-01-02T15:04:05")
 	isLighthouse := strings.HasPrefix(node.API, "http://127.0.0.1")
 	node = backfillSyncNode(node, isLighthouse)
-	rotateSystemLogs(cio, stamp)
+	statePath := paths.SyncStatePath()
+	reqDirs := syncNowReqDirs(node.Owner, node.StateDir, isLighthouse)
 
-	if isLighthouse && syncLighthousePhase(cio, stamp, node, *noUpdate, *force) {
-		return nil
+	if *scheduled {
+		if isLighthouse && handlePendingNebulaRestart(cio, stamp, node) {
+			return nil
+		}
+		return executeScheduledSync(scheduledSyncDeps{
+			statePath:      statePath,
+			reqDirs:        reqDirs,
+			isLighthouse:   isLighthouse,
+			noUpdate:       *noUpdate,
+			updatesEnabled: release.UpdatesEnabled(),
+			runPass: func(scope, ifNoneMatch string, st *syncState) (bool, error) {
+				return runScopedSyncPass(cio, stamp, &node, isLighthouse, scope, *noUpdate, *force, *waitSec, ifNoneMatch, st)
+			},
+			probeRelease: func(ifNoneMatch string, st *syncState) error {
+				lhWatch := syncWatchPaths(node.Owner, node.StateDir)
+				updateLighthouseRelease(cio, stamp, node, *force, lhWatch, ifNoneMatch, st)
+				return nil
+			},
+		})
 	}
 
-	payload, ok, err := waitSyncPayload(cio, node.API, stamp, *waitSec)
-	if err != nil || !ok {
+	st := loadSyncState(statePath)
+	scope := core.SyncScopeFull
+	if strings.TrimSpace(*scopeFlag) != "" {
+		scope = core.NormalizeSyncScope(*scopeFlag)
+	}
+	if scope == core.SyncScopeFull {
+		_, _, _ = collectPendingSyncReqs(reqDirs, &st)
+		_ = saveSyncState(statePath, st)
+	}
+	earlyExit, err := runScopedSyncPass(cio, stamp, &node, isLighthouse, scope, *noUpdate, *force, *waitSec, "", &st)
+	if err != nil {
 		return err
 	}
-
-	if !*noUpdate && !isLighthouse {
-		updateClientRelease(cio, stamp, node, payload)
+	if !earlyExit && scope == core.SyncScopeFull {
+		st.LastFullSyncAt = time.Now().UTC().Format(time.RFC3339)
+		_ = saveSyncState(statePath, st)
 	}
-	if err := syncNebulaRuntime(cio, stamp); err != nil {
-		cio.printf("%s nebula warning: %v\n", stamp, err)
-	}
-	if err := applySyncedFilesWithRollback(cio, stamp, node.API, isLighthouse, payload); err != nil {
-		return err
-	}
-	syncMacResolverForPayload(cio, stamp, payload)
-	syncSSHPQCHardening(cio, stamp)
-	syncSSHUserCA(cio, stamp, payload.SSHUserCAPub)
-	upgradedAPI := upgradeMeshAPItoHTTPS(cio, stamp, &node, payload, isLighthouse)
-	runOwnerPhase(cio, stamp, node, payload, upgradedAPI, *noUpdate)
 	return nil
 }
 
@@ -509,8 +541,8 @@ func upgradeMeshAPItoHTTPS(cio *IO, stamp string, node *client.NodeConfig, paylo
 	return true
 }
 
-// updateLighthouseRelease installs and mirrors the latest signed release, then re-execs the new binary.
-func updateLighthouseRelease(cio *IO, stamp string, node client.NodeConfig, force bool, lhWatch []string) {
+// updateLighthouseRelease installs and mirrors the latest signed release, pushes peers, then re-execs the new binary.
+func updateLighthouseRelease(cio *IO, stamp string, node client.NodeConfig, force bool, lhWatch []string, ifNoneMatch string, st *syncState) {
 	updated, err := system.UpdateLighthouseFromRelease(system.LighthouseUpdateOpts{
 		StateDir:    node.StateDir,
 		Owner:       node.Owner,
@@ -518,12 +550,20 @@ func updateLighthouseRelease(cio *IO, stamp string, node client.NodeConfig, forc
 		SymlinkPath: paths.SymlinkPath(),
 		LocalAPI:    node.API,
 		Force:       force,
+		IfNoneMatch: ifNoneMatch,
+		OnETag: func(etag string) {
+			if st != nil && etag != "" && st.ReleaseETag != etag {
+				st.ReleaseETag = etag
+				_ = saveSyncState(paths.SyncStatePath(), *st)
+			}
+		},
 	})
 	if err != nil {
 		cio.printf("%s lighthouse release update warning: %v\n", stamp, err)
 	} else if updated {
 		cio.printf("%s installed and published signed release\n", stamp)
-		reexecSyncUpdated(cio, stamp, "", lhWatch...)
+		notifyLighthouseReleasePublished(cio, stamp, node.API)
+		reexecSyncUpdated(cio, stamp, "", true, lhWatch...)
 	}
 }
 

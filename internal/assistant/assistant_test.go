@@ -29,20 +29,21 @@ import (
 )
 
 type fakeDeps struct {
-	mu           sync.Mutex
-	sentMessages []map[string]any
-	spawned      []SpawnAgentRequest
-	killed       []string
-	watches      []AgentWatchInfo
-	swept        int
-	events       []events.Event
-	eventSubs    map[chan events.Event]struct{}
-	lhWorker     LighthouseWorkerStatus
-	systemHealth map[string]any
-	observedCats []events.ObservedEventCategory
-	ownerPolicy  *OwnerPolicy
-	aclGrants    []POSIXPathGrant
-	aclErr       error
+	mu            sync.Mutex
+	sentMessages  []map[string]any
+	spawned       []SpawnAgentRequest
+	killed        []string
+	watches       []AgentWatchInfo
+	swept         int
+	events        []events.Event
+	eventSubs     map[chan events.Event]struct{}
+	lhWorker      LighthouseWorkerStatus
+	systemHealth  map[string]any
+	observedCats  []events.ObservedEventCategory
+	ownerPolicy   *OwnerPolicy
+	aclGrants     []POSIXPathGrant
+	aclErr        error
+	releaseChecks []string
 }
 
 func (f *fakeDeps) LighthouseWorkerStatus() LighthouseWorkerStatus {
@@ -229,6 +230,13 @@ func (f *fakeDeps) PublishEvent(ev events.Event) (events.Event, bool, error) {
 		}
 	}
 	return ev, true, nil
+}
+
+func (f *fakeDeps) TriggerReleaseCheck(reason string) error {
+	f.mu.Lock()
+	f.releaseChecks = append(f.releaseChecks, reason)
+	f.mu.Unlock()
+	return nil
 }
 
 func (f *fakeDeps) SubscribeEvents() chan events.Event {

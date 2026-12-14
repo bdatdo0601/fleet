@@ -140,6 +140,7 @@ type Daemon struct {
 	tools             []agents.ToolCatalogEntry
 	peers             []agents.PeerSummary
 	peerInbox         map[string][]agents.PeerInboxItem
+	lastSyncEpoch     uint64
 }
 
 // New constructs a Daemon from opts.
