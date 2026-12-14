@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os/user"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -123,6 +125,75 @@ func handleAuthJWKS(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, 
 	}
 }
 
+type authPluginOverview struct {
+	Name         string   `json:"name"`
+	Subdomain    string   `json:"subdomain"`
+	Exposure     string   `json:"exposure"`
+	AuthMode     string   `json:"auth_mode"`
+	CookieScope  string   `json:"cookie_scope"`
+	Groups       []string `json:"groups,omitempty"`
+	MachinePaths []string `json:"machine_paths,omitempty"`
+	IssuerExempt bool     `json:"issuer_exempt,omitempty"`
+}
+
+func effectiveAuthConfigForOverview(p plugins.InstalledPlugin) *plugins.EdgeAuthConfig {
+	if p.Manifest.Edge != nil && p.Manifest.Edge.Auth != nil {
+		return p.Manifest.Edge.Auth
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Manifest.Name)) {
+	case plugins.PocketIDPluginName:
+		return &plugins.EdgeAuthConfig{Mode: plugins.EdgeAuthModeNone, CookieScope: plugins.EdgeCookieScopeParent}
+	case plugins.ObservabilityPluginName:
+		if edge := plugins.BuiltinObservabilityManifest("").Edge; edge != nil {
+			return edge.Auth
+		}
+	case plugins.SlackerPluginName:
+		if edge := plugins.BuiltinSlackerManifest("").Edge; edge != nil {
+			return edge.Auth
+		}
+	}
+	return &plugins.EdgeAuthConfig{Mode: plugins.EdgeAuthModeSSO, CookieScope: plugins.EdgeCookieScopeParent}
+}
+
+func buildAuthPluginOverviews(stateDir, meshDomain, issuer string) []authPluginOverview {
+	list, err := plugins.LoadAll(stateDir)
+	if err != nil {
+		return nil
+	}
+	issuerHost := ""
+	if u, uErr := url.Parse(strings.TrimSpace(issuer)); uErr == nil {
+		issuerHost = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	}
+	out := make([]authPluginOverview, 0, len(list))
+	for _, p := range list {
+		if p.Manifest.Edge == nil || strings.TrimSpace(p.Manifest.Edge.Subdomain) == "" {
+			continue
+		}
+		sub := strings.ToLower(strings.TrimSpace(p.Manifest.Edge.Subdomain))
+		exp := cmp.Or(strings.ToLower(strings.TrimSpace(p.Manifest.Edge.Exposure)), "mesh_only")
+		effAuth := effectiveAuthConfigForOverview(p)
+		mode := cmp.Or(strings.ToLower(strings.TrimSpace(effAuth.Mode)), plugins.EdgeAuthModeSSO)
+		scope := cmp.Or(strings.ToLower(strings.TrimSpace(effAuth.CookieScope)), plugins.EdgeCookieScopeParent)
+		fqdn := ""
+		if meshDomain != "" {
+			fqdn = sub + "." + strings.TrimPrefix(strings.ToLower(strings.TrimSpace(meshDomain)), ".")
+		}
+		issuerExempt := strings.EqualFold(p.Manifest.Name, plugins.PocketIDPluginName) ||
+			(issuerHost != "" && fqdn != "" && strings.EqualFold(fqdn, issuerHost))
+		out = append(out, authPluginOverview{
+			Name:         p.Manifest.Name,
+			Subdomain:    sub,
+			Exposure:     exp,
+			AuthMode:     mode,
+			CookieScope:  scope,
+			Groups:       effAuth.Groups,
+			MachinePaths: effAuth.MachinePaths,
+			IssuerExempt: issuerExempt,
+		})
+	}
+	return out
+}
+
 func handleAuthStatus(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
 		cfg, err := auth.LoadConfig(fleet.Root)
@@ -137,6 +208,21 @@ func handleAuthStatus(fleet *core.Fleet) func(http.ResponseWriter, *http.Request
 				claims = &c
 			}
 		}
+		meshDomain := detectFleetDomain(fleet)
+		callbackURL := ""
+		if meshDomain != "" {
+			callbackURL = "https://" + meshDomain + "/_fleet/auth/callback"
+		}
+		var activeDevices, revokedDevices int
+		if devs, dErr := fleet.List(); dErr == nil {
+			for _, d := range devs {
+				if d.RevokedAt != nil && strings.TrimSpace(*d.RevokedAt) != "" {
+					revokedDevices++
+				} else {
+					activeDevices++
+				}
+			}
+		}
 		sshCAPub := auth.LoadSSHCAPub(fleet.Root)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"config":           cfg.Redact(),
@@ -146,6 +232,11 @@ func handleAuthStatus(fleet *core.Fleet) func(http.ResponseWriter, *http.Request
 			"revocation_epoch": fleet.CurrentRevocationEpoch(),
 			"device":           caller.Name,
 			"identity":         claims,
+			"mesh_domain":      meshDomain,
+			"callback_url":     callbackURL,
+			"active_devices":   activeDevices,
+			"revoked_devices":  revokedDevices,
+			"plugins":          buildAuthPluginOverviews(fleet.Root, meshDomain, cfg.Issuer),
 		})
 		return nil
 	}
