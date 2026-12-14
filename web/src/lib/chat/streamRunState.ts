@@ -24,6 +24,7 @@ import type {
   StreamStep,
 } from './streamTypes';
 import type { TopicRecord } from './topics';
+import { DEFAULT_MAX_ROUNDS } from './topicsTone';
 import { decodeChatWidgets } from './widgetActionState';
 
 function isArrayOf<T>(value: readonly T[] | null | undefined): value is readonly T[] {
@@ -253,7 +254,7 @@ export function decodeActiveRunFromData(runKey: string, tid: string, sd: JsonObj
     grant_turn: getNumberProp(sd, 'grant_turn', 0),
     grant_max_turns: getNumberProp(sd, 'grant_max_turns', 5) || 5,
     round: getNumberProp(sd, 'round', 1),
-    max_rounds: getNumberProp(sd, 'max_rounds', 60) || 60,
+    max_rounds: getNumberProp(sd, 'max_rounds', DEFAULT_MAX_ROUNDS) || DEFAULT_MAX_ROUNDS,
     tool_calls: getNumberProp(sd, 'tool_calls', 0),
     inner_tool_calls: getNumberProp(sd, 'inner_tool_calls', 0),
     tool_name: getStringProp(sd, 'tool_name'),
@@ -309,7 +310,7 @@ export function applyToolStartToEntry(entry: StreamEntry, td: JsonObject | undef
     phase: 'tool',
     tool_name: tdName,
     round: tdRound || entry.run.round || 0,
-    max_rounds: tdMaxRounds || entry.run.max_rounds || 60,
+    max_rounds: tdMaxRounds || entry.run.max_rounds || DEFAULT_MAX_ROUNDS,
     tool_calls: nextToolCallCount(td?.tool_calls, entry.run.tool_calls || 0, isInner, false),
     inner_tool_calls: nextToolCallCount(
       td?.inner_tool_calls,
@@ -487,7 +488,7 @@ export function createEmptyStreamEntry(key: string) {
       model: '',
       phase: 'routing',
       round: 0,
-      max_rounds: 60,
+      max_rounds: DEFAULT_MAX_ROUNDS,
       tool_calls: 0,
       inner_tool_calls: 0,
       tool_name: '',

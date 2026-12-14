@@ -251,6 +251,19 @@ func (e *Engine) buildCodeExecResult(
 		_ = e.store.UpsertSandboxFileMeta(tctx.ChannelID, rel, tctx.TopicID, "code_exec", "", "")
 	}
 	e.recordCodeRunWidget(tctx, lang, code, res, durMs, toolsUsed, toolCalls)
+	if toolCalls > 0 {
+		e.log().Info("code_exec completed with bridged tool calls",
+			"channel_id", tctx.ChannelID,
+			"topic_id", tctx.TopicID,
+			"run_id", tctx.RunID,
+			"round", tctx.Round,
+			"lang", lang,
+			"exit_code", res.ExitCode,
+			"duration_ms", durMs,
+			"inner_tool_calls", toolCalls,
+			"tools_used", toolsUsed,
+		)
+	}
 	autoPublished := e.autoPublishSandboxImages(tctx, res.NewFiles)
 
 	out := map[string]any{
@@ -302,4 +315,21 @@ func (e *Engine) recordCodeRunWidget(
 		Title: fmt.Sprintf("%s · %dms", lang, durMs),
 		Data:  data,
 	})
+}
+
+func (e *Engine) logCodeBridgeCall(tctx *toolExecContext, runID, callID, toolName, status string, durMs int64, innerCount int) {
+	if e == nil || tctx == nil {
+		return
+	}
+	e.log().Debug("code_exec bridged tool call",
+		"channel_id", tctx.ChannelID,
+		"topic_id", tctx.TopicID,
+		"run_id", runID,
+		"round", tctx.Round,
+		"call_id", callID,
+		"tool", toolName,
+		"status", status,
+		"duration_ms", durMs,
+		"inner_tool_calls", innerCount,
+	)
 }

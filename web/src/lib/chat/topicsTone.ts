@@ -29,6 +29,7 @@ export const DEFAULT_CHAT_DRAWER_WIDTH = 360;
 export const MIN_CHAT_DRAWER_WIDTH = 280;
 export const MAX_CHAT_DRAWER_WIDTH = 720;
 export const DESKTOP_DRAWER_BREAKPOINT = 1100;
+export const DEFAULT_MAX_ROUNDS = 1000;
 
 export type ChatDrawerTab = 'topics' | 'sessions' | 'jobs';
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -423,28 +424,63 @@ print("done-from-py")
 		}
 	}
 
-	// Call budget enforcement (> 50 calls).
-	limitScript := `
-caught = ""
+	// Nested code_exec calls (> 50) must NOT hit a call limit, while still recording observability counters & logs.
+	var logBuf bytes.Buffer
+	prevLogger := eng.logger
+	eng.logger = slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	defer func() { eng.logger = prevLogger }()
+
+	stepsBefore := len(steps)
+	manyCallsScript := `
+count = 0
 for i in range(55):
-    try:
-        config.get()
-    except ToolError as exc:
-        caught = exc.code
-        break
-{"caught": caught}
+    res = config.get()
+    if "config" in res:
+        count += 1
+{"count": count}
 `
-	limitArgs, _ := json.Marshal(map[string]any{"code": limitScript, "lang": "python"})
-	limitRaw, err := eng.executeTool(t.Context(), ToolCall{
-		ID:       "cm-py-limit",
+	manyCallsArgs, _ := json.Marshal(map[string]any{"code": manyCallsScript, "lang": "python"})
+	manyCallsRaw, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "cm-py-many",
 		Type:     "function",
-		Function: ToolCallFunction{Name: "code_exec", Arguments: string(limitArgs)},
+		Function: ToolCallFunction{Name: "code_exec", Arguments: string(manyCallsArgs)},
 	}, tctx)
 	if err != nil {
-		t.Fatalf("limit test code_exec failed: %v", err)
+		t.Fatalf("many-calls code_exec failed: %v", err)
 	}
-	if !strings.Contains(limitRaw, `"caught":"call_limit_exceeded"`) {
-		t.Fatalf("expected call_limit_exceeded, got %s", limitRaw)
+	var manyOut struct {
+		ExitCode  int            `json:"exit_code"`
+		ToolCalls int            `json:"tool_calls"`
+		Result    map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(manyCallsRaw), &manyOut); err != nil {
+		t.Fatalf("decode many-calls output failed: %v (%s)", err, manyCallsRaw)
+	}
+	if manyOut.ExitCode != 0 || manyOut.Result["count"] != float64(55) || manyOut.ToolCalls != 55 {
+		t.Fatalf("expected 55 nested calls to succeed and be tracked, got %+v raw=%s", manyOut, manyCallsRaw)
+	}
+	if len(steps)-stepsBefore != 55 {
+		t.Fatalf("expected 55 inner ToolSteps appended, got %d", len(steps)-stepsBefore)
+	}
+	logOut := logBuf.String()
+	if !strings.Contains(logOut, `"code_exec completed with bridged tool calls"`) || !strings.Contains(logOut, `"inner_tool_calls":55`) {
+		t.Fatalf("expected observability summary log with inner_tool_calls=55, got %s", logOut)
+	}
+	if !strings.Contains(logOut, `"code_exec bridged tool call"`) {
+		t.Fatalf("expected per-call debug observability log, got %s", logOut)
+	}
+
+	stopSummary := buildMaxToolRoundsStopContent(1000, []ToolStep{
+		{CallID: "top_1", Name: "code_exec", Status: "ok", Round: 1},
+		{CallID: "in_1", Name: "config.get", Status: "ok", Round: 1, Inner: true},
+		{CallID: "in_2", Name: "config.get", Status: "ok", Round: 1, Inner: true},
+		{CallID: "top_2", Name: "vault_read", Status: "ok", Round: 2},
+	}, nil)
+	if !strings.Contains(stopSummary, "Stopped after reaching max tool rounds (1000; 2 tool call(s) executed; 2 inner code call(s)).") {
+		t.Fatalf("unexpected stop summary excluding inner calls from top-level count: %s", stopSummary)
+	}
+	if strings.Contains(stopSummary, "config.get") {
+		t.Fatalf("expected Last tool calls in stop summary to exclude inner calls, got: %s", stopSummary)
 	}
 }
 
