@@ -19,7 +19,6 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/core"
-	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/system"
 )
@@ -807,25 +806,6 @@ func (s *AssistantRPCServer) registerMemoryDepsRoutes(mux *http.ServeMux, auth f
 	},
 	) (any, error) {
 		return s.deps.DecideMemoryProposal(req.ID, req.Approve)
-	})
-}
-
-func (s *AssistantRPCServer) registerEventDepsRoutes(mux *http.ServeMux, auth func(func(http.ResponseWriter, *http.Request) error) http.HandlerFunc) {
-	registerRPC(mux, s, auth, "/rpc/v1/deps/ListEvents", "", nil, func(_ context.Context, f events.Filter) ([]events.Event, error) {
-		return s.deps.ListEvents(f)
-	})
-	registerRPC(mux, s, auth, "/rpc/v1/deps/ObservedEventCategories", "", nil, func(_ context.Context, req struct {
-		Limit int `json:"limit"`
-	},
-	) ([]events.ObservedEventCategory, error) {
-		return s.deps.ObservedEventCategories(req.Limit)
-	})
-	registerRPC(mux, s, auth, "/rpc/v1/deps/OwnerPolicy", "", nil, func(_ context.Context, _ struct{}) (assistant.OwnerPolicy, error) {
-		return s.loadPolicy()
-	})
-	registerRPC(mux, s, auth, "/rpc/v1/deps/PublishEvent", "", nil, func(_ context.Context, ev events.Event) (map[string]any, error) {
-		published, inserted, err := s.deps.PublishEvent(ev)
-		return map[string]any{"event": published, "inserted": inserted}, err
 	})
 }
 

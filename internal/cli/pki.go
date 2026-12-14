@@ -148,7 +148,7 @@ func activateNodeRuntime(cio *IO, owner, root, syncWorkDir string, serve bool) (
 	if !serve {
 		syncWatch = syncWatchPaths(owner, "")
 	}
-	if err := system.InstallSyncDaemon(instBin, syncWorkDir, false, syncWatch...); err != nil {
+	if err := system.InstallSyncDaemon(instBin, syncWorkDir, serve, false, syncWatch...); err != nil {
 		return "", err
 	}
 	if serve {
@@ -474,7 +474,7 @@ func finishJoin(cio *IO, keyPath, pubPath, pubkey string) error {
 	_ = os.Remove(keyPath)
 	_ = os.Remove(pubPath)
 	cio.checkLighthouse()
-	cio.printf("\nJoined. Config and revocations now sync automatically every 5 minutes.\n")
+	cio.printf("\nJoined. Config and revocations now sync automatically (push + periodic fallback).\n")
 	return nil
 }
 

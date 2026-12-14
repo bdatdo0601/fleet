@@ -135,6 +135,7 @@ type FleetDeps interface {
 	OwnerPolicy() (OwnerPolicy, error)
 	GrantHostPathACL(ctx context.Context, path, mode, reason, approvalID, ticket, argsJSON string) (POSIXPathGrant, error)
 	PublishEvent(ev events.Event) (events.Event, bool, error)
+	TriggerReleaseCheck(reason string) error
 	SubscribeEvents() chan events.Event
 	UnsubscribeEvents(ch chan events.Event)
 }

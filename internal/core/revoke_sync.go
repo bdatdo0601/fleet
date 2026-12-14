@@ -29,6 +29,7 @@ func (f *Fleet) revokeDevice(name string) error {
 
 func (f *Fleet) postRevokeOrchestrate(name string, dev *registry.Device) {
 	epoch := f.BumpRevocationEpoch()
+	syncEpoch := f.BumpSyncEpoch()
 	if f.Broker != nil {
 		f.Broker.Disconnect(name)
 	}
@@ -37,7 +38,13 @@ func (f *Fleet) postRevokeOrchestrate(name string, dev *registry.Device) {
 		_, _ = f.Agents.CancelDeviceWatches(name)
 	}
 	f.NotifyEdgeStateChanged()
-	_ = RequestSyncNow(f.Root, "revoke:"+name)
+	_ = RequestSyncNowScoped(f.Root, "revoke:"+name, SyncScopeConfig)
+	f.notifySyncNeeded(SyncPushEvent{
+		Reason:          "revoke:" + name,
+		Scope:           SyncScopeConfig,
+		SyncEpoch:       syncEpoch,
+		RevocationEpoch: epoch,
+	})
 	if f.OnDeviceRevoked != nil {
 		f.OnDeviceRevoked(name, epoch)
 	}

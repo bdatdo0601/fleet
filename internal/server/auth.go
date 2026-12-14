@@ -316,9 +316,13 @@ func handlePostSSHCert(fleet *core.Fleet) func(http.ResponseWriter, *http.Reques
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
+		hadSSHCA := auth.LoadSSHCAPub(fleet.Root) != ""
 		caSigner, _, err := auth.EnsureSSHCA(fleet.Root)
 		if err != nil {
 			return err
+		}
+		if !hadSSHCA {
+			fleet.NotifySSHCAInitialized()
 		}
 		principals := req.Principals
 		if len(principals) == 0 {

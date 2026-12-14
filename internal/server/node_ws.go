@@ -83,6 +83,16 @@ func hashToolCatalog(tools []agents.ToolCatalogEntry) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func populateWelcomeSyncMeta(fleet *core.Fleet, w *agents.NodeWelcome) {
+	if fleet == nil || w == nil {
+		return
+	}
+	w.SyncEpoch = fleet.CurrentSyncEpoch()
+	if pub, err := fleet.ReadRelease(); err == nil && pub != nil && pub.Manifest != nil {
+		w.ReleaseSeq = pub.Manifest.Seq
+	}
+}
+
 func buildNodeWelcome(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFunc, dev *registry.Device, hello agents.NodeHello) agents.NodeWelcome {
 	var devTags []string
 	prof := "work"
@@ -112,6 +122,7 @@ func buildNodeWelcome(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundl
 			if fleet != nil && fleet.Agents != nil {
 				welcome.Peers = fleet.Agents.PeerSummaries()
 			}
+			populateWelcomeSyncMeta(fleet, &welcome)
 			return welcome
 		}
 	}
@@ -136,6 +147,7 @@ func buildNodeWelcome(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundl
 	if fleet != nil && fleet.Agents != nil {
 		welcome.Peers = fleet.Agents.PeerSummaries()
 	}
+	populateWelcomeSyncMeta(fleet, &welcome)
 	return welcome
 }
 

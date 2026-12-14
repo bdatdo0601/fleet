@@ -206,6 +206,8 @@ type NodeWelcome struct {
 	CatalogChanged    bool               `json:"catalog_changed,omitempty"`
 	Tools             []ToolCatalogEntry `json:"tools,omitempty"`
 	Peers             []PeerSummary      `json:"peers,omitempty"`
+	SyncEpoch         uint64             `json:"sync_epoch,omitempty"`
+	ReleaseSeq        int64              `json:"release_seq,omitempty"`
 }
 
 // NodeSkillsDelta pushes an updated skill bundle set over `/v1/node/ws`.
@@ -227,10 +229,13 @@ type NodePeersDelta struct {
 	Peers []PeerSummary `json:"peers"`
 }
 
-// NodeSyncNebula triggers an immediate local Nebula/PKI sync on an online node.
+// NodeSyncNebula triggers an immediate local Nebula/PKI or release sync on an online node.
 type NodeSyncNebula struct {
 	Reason          string `json:"reason,omitempty"`
+	Scope           string `json:"scope,omitempty"`
+	SyncEpoch       uint64 `json:"sync_epoch,omitempty"`
 	RevocationEpoch uint64 `json:"revocation_epoch,omitempty"`
+	ReleaseSeq      int64  `json:"release_seq,omitempty"`
 }
 
 // NodeFrame is the multiplexed JSON envelope exchanged over `/v1/node/ws`.
