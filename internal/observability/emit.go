@@ -94,8 +94,15 @@ func (h *Hose) RecordMachineSample(sample telemetry.MachineSample) {
 		tsMS = parsed.UTC().UnixMilli()
 	}
 
-	lines := make([]string, 0, 48)
+	lines := make([]string, 0, 56)
 	hostLabels := []string{"device", dev, "os", osName, "arch", archName}
+	lines = appendPromInt(lines, "fleet_machine_info", 1, tsMS,
+		"device", dev,
+		"os", osName,
+		"arch", archName,
+		"model", strings.TrimSpace(sample.Model),
+		"collector", cmp.Or(strings.TrimSpace(sample.Collector), "node"),
+	)
 	lines = appendPromFloat(lines, "fleet_machine_cpu_pct", sample.HostCPUPct, tsMS, hostLabels...)
 	lines = appendPromInt(lines, "fleet_machine_cpu_cores", int64(max(sample.CPUCores, 0)), tsMS, "device", dev)
 	lines = appendPromFloat(lines, "fleet_machine_load1", sample.Load1, tsMS, "device", dev)
@@ -120,7 +127,9 @@ func (h *Hose) RecordMachineSample(sample telemetry.MachineSample) {
 	lines = appendPromFloat(lines, "fleet_machine_fleet_mem_pct", sample.FleetMemPct, tsMS, "device", dev)
 	lines = appendPromInt(lines, "fleet_machine_fleet_binary_count", int64(max(sample.FleetBinaryCount, 0)), tsMS, "device", dev)
 	lines = appendPromInt(lines, "fleet_machine_fleet_process_count", int64(max(sample.FleetProcessCount, 0)), tsMS, "device", dev)
+	browserCPUHostPct := sample.BrowserCPUPct / float64(max(sample.CPUCores, 1))
 	lines = appendPromFloat(lines, "fleet_browser_cpu_pct", sample.BrowserCPUPct, tsMS, "device", dev)
+	lines = appendPromFloat(lines, "fleet_browser_cpu_host_pct", browserCPUHostPct, tsMS, "device", dev)
 	lines = appendPromInt(lines, "fleet_browser_rss_bytes", sample.BrowserRSSBytes, tsMS, "device", dev)
 	lines = appendPromInt(lines, "fleet_machine_browser_process_count", int64(max(sample.BrowserProcessCount, 0)), tsMS, "device", dev)
 	lines = appendPromInt(lines, "fleet_machine_orphan_count", int64(max(sample.OrphanCount, 0)), tsMS, "device", dev)
@@ -133,6 +142,11 @@ func (h *Hose) RecordMachineSample(sample telemetry.MachineSample) {
 	lines = appendTopHostProcessLines(lines, dev, tsMS, sample.TopHostProcesses)
 	if sample.GoRuntime != nil {
 		daemon := cmp.Or(strings.TrimSpace(sample.GoRuntime.Daemon), "fleet")
+		lines = appendPromInt(lines, "fleet_go_runtime_info", 1, tsMS,
+			"device", dev,
+			"daemon", daemon,
+			"pid", strconv.Itoa(sample.GoRuntime.PID),
+		)
 		lines = appendPromInt(lines, "fleet_go_goroutines", int64(sample.GoRuntime.Goroutines), tsMS, "device", dev, "daemon", daemon)
 		lines = appendPromInt(lines, "fleet_go_heap_alloc_bytes", int64(sample.GoRuntime.HeapAllocBytes), tsMS, "device", dev, "daemon", daemon)
 		lines = appendPromInt(lines, "fleet_go_heap_inuse_bytes", int64(sample.GoRuntime.HeapInuseBytes), tsMS, "device", dev, "daemon", daemon)
@@ -208,23 +222,38 @@ func boolInt(b bool) int64 {
 	return 0
 }
 
+// DeviceOnlineSample captures per-device online status for observability gauges.
+type DeviceOnlineSample struct {
+	Device string
+	Kind   string
+	Online bool
+}
+
 // OpsHealthSample captures live operational readiness across assistant, curator, embedder, nodes, and agents.
 type OpsHealthSample struct {
 	AssistantReachable  bool
+	AssistantError      string
 	AssistantActiveRuns int
 	DailySpendUSD       float64
 	DailySoftCapUSD     float64
+	LocalLLMEnabled     bool
 	CuratorEnabled      bool
+	CuratorConfigured   bool
+	CuratorModel        string
 	CuratorPendingJobs  int
 	CuratorFailedJobs   int
+	CuratorLastError    string
 	EmbedderEnabled     bool
+	EmbedderModel       string
 	EmbedderEmbedded    int
 	EmbedderPending     int
 	EmbedderTotal       int
+	EmbedderLastError   string
 	NodesOnline         int
 	NodesTotal          int
 	AgentsLive          int
 	AgentsWaiting       int
+	Devices             []DeviceOnlineSample
 }
 
 // RecordOpsHealth pushes subsystem availability, queue depth, and spend cap gauges.
@@ -233,12 +262,14 @@ func (h *Hose) RecordOpsHealth(sample OpsHealthSample) {
 		return
 	}
 	tsMS := h.nowFn().UTC().UnixMilli()
-	lines := make([]string, 0, 15)
+	lines := make([]string, 0, 18+len(sample.Devices))
 	lines = appendPromInt(lines, "fleet_assistant_reachable", boolInt(sample.AssistantReachable), tsMS)
 	lines = appendPromInt(lines, "fleet_assistant_active_runs", int64(max(sample.AssistantActiveRuns, 0)), tsMS)
 	lines = appendPromFloat(lines, "fleet_assistant_daily_spend_usd", max(sample.DailySpendUSD, 0), tsMS)
 	lines = appendPromFloat(lines, "fleet_assistant_daily_cap_usd", max(sample.DailySoftCapUSD, 0), tsMS)
+	lines = appendPromInt(lines, "fleet_local_llm_enabled", boolInt(sample.LocalLLMEnabled), tsMS)
 	lines = appendPromInt(lines, "fleet_curator_enabled", boolInt(sample.CuratorEnabled), tsMS)
+	lines = appendPromInt(lines, "fleet_curator_configured", boolInt(sample.CuratorConfigured), tsMS)
 	lines = appendPromInt(lines, "fleet_curator_pending_jobs", int64(max(sample.CuratorPendingJobs, 0)), tsMS)
 	lines = appendPromInt(lines, "fleet_curator_failed_jobs", int64(max(sample.CuratorFailedJobs, 0)), tsMS)
 	lines = appendPromInt(lines, "fleet_embedder_enabled", boolInt(sample.EmbedderEnabled), tsMS)
@@ -249,7 +280,57 @@ func (h *Hose) RecordOpsHealth(sample OpsHealthSample) {
 	lines = appendPromInt(lines, "fleet_nodes_total", int64(max(sample.NodesTotal, 0)), tsMS)
 	lines = appendPromInt(lines, "fleet_agents_live", int64(max(sample.AgentsLive, 0)), tsMS)
 	lines = appendPromInt(lines, "fleet_agents_waiting", int64(max(sample.AgentsWaiting, 0)), tsMS)
+	for _, dev := range sample.Devices {
+		name := strings.TrimSpace(dev.Device)
+		if name == "" {
+			continue
+		}
+		lines = appendPromInt(lines, "fleet_machine_online", boolInt(dev.Online), tsMS,
+			"device", name,
+			"kind", cmp.Or(strings.TrimSpace(dev.Kind), "mac"),
+		)
+	}
 	h.PushMetricLine(strings.Join(lines, "\n"))
+	h.emitOpsHealthErrorLogs(tsMS, sample)
+}
+
+func (h *Hose) emitOpsHealthErrorLogs(tsMS int64, sample OpsHealthSample) {
+	ts := time.UnixMilli(tsMS).UTC().Format(time.RFC3339Nano)
+	if errMsg := strings.TrimSpace(sample.AssistantError); errMsg != "" {
+		h.EmitLog(LogEntry{
+			Time:      ts,
+			Msg:       "assistant health check failed: " + errMsg,
+			Service:   "assistant",
+			Source:    "ops_health",
+			Level:     "error",
+			Module:    "assistant",
+			ErrorText: errMsg,
+		})
+	}
+	if errMsg := strings.TrimSpace(sample.CuratorLastError); errMsg != "" {
+		h.EmitLog(LogEntry{
+			Time:      ts,
+			Msg:       "memory curator error: " + errMsg,
+			Service:   "memory",
+			Source:    "ops_health",
+			Level:     "warn",
+			Module:    "memory_curator",
+			Model:     strings.TrimSpace(sample.CuratorModel),
+			ErrorText: errMsg,
+		})
+	}
+	if errMsg := strings.TrimSpace(sample.EmbedderLastError); errMsg != "" {
+		h.EmitLog(LogEntry{
+			Time:      ts,
+			Msg:       "memory embedder error: " + errMsg,
+			Service:   "memory",
+			Source:    "ops_health",
+			Level:     "warn",
+			Module:    "memory_embeddings",
+			Model:     strings.TrimSpace(sample.EmbedderModel),
+			ErrorText: errMsg,
+		})
+	}
 }
 
 var (

@@ -440,7 +440,7 @@ func (e *Engine) StreamSpeech(ctx context.Context, req TTSRequest, dst io.Writer
 		}
 		rec := telemetry.InferenceCall{
 			Source:     "assistant",
-			CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+			CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
 			Lane:       "foreground",
 			Module:     "tts",
 			Stream:     "tts.synthesize",

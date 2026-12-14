@@ -449,6 +449,7 @@ func buildChatPayload(cfg CuratorConfig, messages []map[string]string, responseF
 		payload["response_format"] = responseFormat
 	}
 	if isOpenRouterConfig(cfg) {
+		payload["usage"] = map[string]any{"include": true}
 		prov := map[string]any{
 			"data_collection": cmp.Or(cfg.DataCollection, "deny"),
 		}
@@ -512,7 +513,7 @@ func (c *Curator) recordCuratorCall(ctx context.Context, cfg CuratorConfig, star
 	isLocal := isOllamaConfig(cfg)
 	rec := telemetry.InferenceCall{
 		Source:           "memory",
-		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
+		CreatedAt:        time.Now().UTC().Format(time.RFC3339Nano),
 		Lane:             "background",
 		Module:           "memory_curator",
 		Stream:           "memory_curator.curate",
@@ -541,7 +542,7 @@ func (c *Curator) recordCuratorCall(ctx context.Context, cfg CuratorConfig, star
 	if usage != nil {
 		rec.PromptTokens = usage.PromptTokens
 		rec.CompletionTokens = usage.CompletionTokens
-		rec.CostUSD = usage.Cost
+		rec.CostUSD = usage.effectiveCost()
 		if usage.PromptTokensDetails != nil {
 			rec.CachedTokens = usage.PromptTokensDetails.CachedTokens
 		}
@@ -554,18 +555,6 @@ func (c *Curator) recordCuratorCall(ctx context.Context, cfg CuratorConfig, star
 		rec.ErrorText = err.Error()
 	}
 	_ = c.store.RecordInferenceCall(rec)
-}
-
-type curatorUsage struct {
-	PromptTokens        int     `json:"prompt_tokens"`
-	CompletionTokens    int     `json:"completion_tokens"`
-	Cost                float64 `json:"cost"`
-	PromptTokensDetails *struct {
-		CachedTokens int `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
-	CompletionTokensDetails *struct {
-		ReasoningTokens int `json:"reasoning_tokens"`
-	} `json:"completion_tokens_details"`
 }
 
 func (c *Curator) doChatRequestOnce(ctx context.Context, cfg CuratorConfig, payload map[string]any) (chatResult, error) {

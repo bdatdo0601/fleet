@@ -253,6 +253,9 @@ func parseEmbedResponse(respBytes []byte, ollama bool, wantCount int) ([][]float
 			PromptTokens int     `json:"prompt_tokens"`
 			TotalTokens  int     `json:"total_tokens"`
 			Cost         float64 `json:"cost"`
+			CostDetails  *struct {
+				UpstreamInferenceCost float64 `json:"upstream_inference_cost"`
+			} `json:"cost_details"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
@@ -273,6 +276,9 @@ func parseEmbedResponse(respBytes []byte, ollama bool, wantCount int) ([][]float
 	if parsed.Usage != nil {
 		promptTok = cmp.Or(parsed.Usage.PromptTokens, parsed.Usage.TotalTokens)
 		costUSD = parsed.Usage.Cost
+		if costUSD <= 0 && parsed.Usage.CostDetails != nil && parsed.Usage.CostDetails.UpstreamInferenceCost > 0 {
+			costUSD = parsed.Usage.CostDetails.UpstreamInferenceCost
+		}
 	}
 	return out, promptTok, costUSD, nil
 }
@@ -570,7 +576,7 @@ func (e *Embedder) recordEmbedCall(ctx context.Context, cfg EmbedConfig, lane, s
 	}
 	_ = e.store.RecordInferenceCall(telemetry.InferenceCall{
 		Source:       "memory",
-		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+		CreatedAt:    time.Now().UTC().Format(time.RFC3339Nano),
 		Lane:         lane,
 		Module:       "memory_embeddings",
 		Stream:       stream,

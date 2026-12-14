@@ -1,7 +1,6 @@
 package obsplugin
 
 import (
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,26 +15,20 @@ import (
 
 // ProxyOpts configures the unified HTTP reverse proxy and MCP router.
 type ProxyOpts struct {
-	VMBaseURL        string
-	VLBaseURL        string
-	PersesBaseURL    string
-	Perses           *PersesManager
-	Tailer           *LogTailer
-	Scraper          *PluginScraper
-	PluginDashboards []string
+	VMBaseURL string
+	VLBaseURL string
+	Tailer    *LogTailer
+	Scraper   *PluginScraper
 }
 
 type healthSnapshot struct {
-	OK               bool            `json:"ok"`
-	VMOK             bool            `json:"vm_ok"`
-	VLOK             bool            `json:"vl_ok"`
-	PersesRunning    bool            `json:"perses_running"`
-	IdleTimeout      string          `json:"idle_timeout"`
-	LastActivity     string          `json:"last_activity,omitempty"`
-	Dashboards       []DashboardMeta `json:"dashboards"`
-	PluginDashboards []string        `json:"plugin_dashboards,omitempty"`
-	TailedLogs       []string        `json:"tailed_logs,omitempty"`
-	ScrapedPlugins   []string        `json:"scraped_plugins,omitempty"`
+	OK             bool     `json:"ok"`
+	VMOK           bool     `json:"vm_ok"`
+	VLOK           bool     `json:"vl_ok"`
+	VMUIPath       string   `json:"vmui_path"`
+	VLUIPath       string   `json:"vlui_path"`
+	TailedLogs     []string `json:"tailed_logs,omitempty"`
+	ScrapedPlugins []string `json:"scraped_plugins,omitempty"`
 }
 
 func newSimpleReverseProxy(rawBase string) (*httputil.ReverseProxy, error) {
@@ -67,10 +60,6 @@ func probeBackendOK(client *http.Client, urlStr string) bool {
 func collectHealthSnapshot(opts ProxyOpts, client *http.Client) healthSnapshot {
 	vmOK := probeBackendOK(client, strings.TrimRight(opts.VMBaseURL, "/")+"/health")
 	vlOK := probeBackendOK(client, strings.TrimRight(opts.VLBaseURL, "/")+"/health")
-	pStat := PersesStatus{IdleTimeout: defaultPersesIdleTimeout.String()}
-	if opts.Perses != nil {
-		pStat = opts.Perses.Status()
-	}
 	var tailed []string
 	if opts.Tailer != nil {
 		tailed = opts.Tailer.Targets()
@@ -80,30 +69,23 @@ func collectHealthSnapshot(opts ProxyOpts, client *http.Client) healthSnapshot {
 		scraped = opts.Scraper.ScrapedPlugins()
 	}
 	return healthSnapshot{
-		OK:               vmOK && vlOK,
-		VMOK:             vmOK,
-		VLOK:             vlOK,
-		PersesRunning:    pStat.Running,
-		IdleTimeout:      pStat.IdleTimeout,
-		LastActivity:     pStat.LastActivity,
-		Dashboards:       DefaultDashboards(),
-		PluginDashboards: opts.PluginDashboards,
-		TailedLogs:       tailed,
-		ScrapedPlugins:   scraped,
+		OK:             vmOK && vlOK,
+		VMOK:           vmOK,
+		VLOK:           vlOK,
+		VMUIPath:       "/vmui/",
+		VLUIPath:       "/select/vmui/",
+		TailedLogs:     tailed,
+		ScrapedPlugins: scraped,
 	}
 }
 
-// NewProxyHandler returns the multiplexed HTTP handler for VictoriaMetrics, VictoriaLogs, MCP, and scale-to-zero Perses.
+// NewProxyHandler returns the multiplexed HTTP handler for VictoriaMetrics, VictoriaLogs, VMUI explorers, and MCP.
 func NewProxyHandler(opts ProxyOpts) (http.Handler, error) {
 	vmProxy, err := newSimpleReverseProxy(opts.VMBaseURL)
 	if err != nil {
 		return nil, err
 	}
 	vlProxy, err := newSimpleReverseProxy(opts.VLBaseURL)
-	if err != nil {
-		return nil, err
-	}
-	persesProxy, err := newSimpleReverseProxy(opts.PersesBaseURL)
 	if err != nil {
 		return nil, err
 	}
@@ -129,37 +111,27 @@ func NewProxyHandler(opts ProxyOpts) (http.Handler, error) {
 			mcpHandler.ServeHTTP(w, r)
 			return
 
-		case path == "/api/v1/import/prometheus",
-			path == "/api/v1/query",
-			path == "/api/v1/query_range",
-			path == "/api/v1/series",
-			strings.HasPrefix(path, "/api/v1/label/"),
-			strings.HasPrefix(path, "/api/v1/labels"):
+		case path == "/":
+			http.Redirect(w, r, "/vmui/", http.StatusFound)
+			return
+
+		case path == "/vmui" || strings.HasPrefix(path, "/vmui/"),
+			strings.HasPrefix(path, "/api/v1/"),
+			strings.HasPrefix(path, "/prometheus/"),
+			strings.HasPrefix(path, "/metrics-ql/"),
+			path == "/flags":
 			vmProxy.ServeHTTP(w, r)
 			return
 
 		case path == "/insert/jsonline",
-			strings.HasPrefix(path, "/select/logsql/"):
+			path == "/select/vmui" || strings.HasPrefix(path, "/select/"):
 			vlProxy.ServeHTTP(w, r)
 			return
 
-		case path == "/internal/perses/stop" && r.Method == http.MethodPost:
-			stopped := opts.Perses != nil && opts.Perses.Stop()
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "stopped": stopped})
+		default:
+			http.NotFound(w, r)
 			return
 		}
-
-		if opts.Perses == nil {
-			http.Error(w, "perses supervisor unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if err := opts.Perses.EnsureRunning(r.Context()); err != nil {
-			http.Error(w, cmp.Or(err.Error(), "perses failed to start"), http.StatusBadGateway)
-			return
-		}
-		opts.Perses.Touch()
-		persesProxy.ServeHTTP(w, r)
 	})
 	return auth.WrapPluginAuthFromEnv(h, "/healthz", "/mcp")
 }

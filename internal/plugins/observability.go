@@ -15,7 +15,7 @@ const (
 	maxScrapeInterval     = time.Hour
 )
 
-// ObservabilityConfig declares optional Prometheus scrape, interval, and Perses dashboard assets for a plugin.
+// ObservabilityConfig declares optional Prometheus scrape, interval, and legacy dashboard assets for a plugin.
 type ObservabilityConfig struct {
 	MetricsPath    string   `json:"metrics_path,omitempty"`
 	ScrapeInterval string   `json:"scrape_interval,omitempty"`

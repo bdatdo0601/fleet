@@ -85,6 +85,9 @@ func triggerMachineSampling(
 				return
 			}
 			sample.Device = lhName
+			if fleet.MachineCache != nil {
+				fleet.MachineCache.Update(sample)
+			}
 			observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
 			sampled = append(sampled, lhName)
 		})
@@ -109,6 +112,9 @@ func triggerMachineSampling(
 					return
 				}
 				sample.Device = dev
+				if fleet.MachineCache != nil {
+					fleet.MachineCache.Update(sample)
+				}
 				observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
 				mu.Lock()
 				sampled = append(sampled, dev)
@@ -170,6 +176,9 @@ func sampleLighthouseOnce(ctx context.Context, fleet *core.Fleet, startedAt time
 		return
 	}
 	sample.Device = lhName
+	if fleet.MachineCache != nil {
+		fleet.MachineCache.Update(sample)
+	}
 	observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
 }
 
@@ -182,25 +191,36 @@ func sampleOpsHealthOnce(ctx context.Context, fleet *core.Fleet, bridge *Assista
 		sCtx, cancel := context.WithTimeout(ctx, machineProfileRPCTimeout)
 		summary, err := bridge.Summary(sCtx)
 		cancel()
-		if err == nil && summary != nil {
+		if err != nil {
+			ops.AssistantError = err.Error()
+		} else if summary != nil {
 			ops.AssistantReachable = true
 			ops.AssistantActiveRuns = summaryInt(summary, "active_runs")
 			ops.DailySpendUSD = summaryFloat(summary, "daily_spend_usd")
 			ops.DailySoftCapUSD = summaryFloat(summary, "daily_soft_cap_usd")
+			ops.LocalLLMEnabled, _ = summary["local_llm_enabled"].(bool)
 		}
+	}
+	if vlSpend := queryVLTodaySpend(ctx, fleet); vlSpend > ops.DailySpendUSD {
+		ops.DailySpendUSD = vlSpend
 	}
 	if fleet.Curator != nil {
 		st := fleet.Curator.Status()
 		ops.CuratorEnabled = st.Enabled
+		ops.CuratorConfigured = st.Configured
+		ops.CuratorModel = st.Model
 		ops.CuratorPendingJobs = st.PendingJobs
 		ops.CuratorFailedJobs = st.FailedJobs
+		ops.CuratorLastError = st.LastError
 	}
 	if fleet.Embedder != nil {
 		st := fleet.Embedder.Status()
 		ops.EmbedderEnabled = st.Enabled
+		ops.EmbedderModel = st.Model
 		ops.EmbedderEmbedded = st.EmbeddedCount
 		ops.EmbedderPending = st.PendingCount
 		ops.EmbedderTotal = st.TotalCount
+		ops.EmbedderLastError = st.LastError
 	}
 	if fleet.Agents != nil {
 		var onlineMap map[string]bool
@@ -208,11 +228,25 @@ func sampleOpsHealthOnce(ctx context.Context, fleet *core.Fleet, bridge *Assista
 			onlineMap = fleet.Broker.OnlineDevices()
 		}
 		if nodes, err := fleet.Agents.ListNodes(onlineMap); err == nil {
+			kindByDev := map[string]string{}
+			if fleet.Registry != nil {
+				if devs, dErr := fleet.List(); dErr == nil {
+					for _, d := range devs {
+						kindByDev[d.Name] = d.Kind
+					}
+				}
+			}
 			ops.NodesTotal = len(nodes)
+			ops.Devices = make([]observability.DeviceOnlineSample, 0, len(nodes))
 			for _, n := range nodes {
 				if n.Online {
 					ops.NodesOnline++
 				}
+				ops.Devices = append(ops.Devices, observability.DeviceOnlineSample{
+					Device: n.Device,
+					Kind:   kindByDev[n.Device],
+					Online: n.Online,
+				})
 			}
 		}
 		if sessions, err := fleet.Agents.ListSessions("", "", "", "", false); err == nil {

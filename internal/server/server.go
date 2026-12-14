@@ -642,7 +642,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	registerPermissionsRoutes(mux, fleet, bridge, route)
 	registerEventRoutes(mux, fleet, route)
 	registerMachineSampleRoutes(mux, fleet, startedAt, route)
-	registerObservabilityRoutes(mux, fleet, route)
+	registerObservabilityRoutes(mux, fleet, bridge, route)
 	registerAdminRoutes(mux, fleet, startedAt, watchdog, tlsMgr, bridge, route)
 	registerAuthRoutes(mux, fleet, route)
 	pluginStoreMgr := cfg.pluginStoreMgr

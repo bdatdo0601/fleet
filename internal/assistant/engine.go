@@ -2858,7 +2858,7 @@ func (e *Engine) autoTranscribeAttachments(ctx context.Context, cfg Config, ch C
 			sections = append(sections, fmt.Sprintf("[Audio transcription unavailable for %s: %v]", f.Name, acqErr))
 			continue
 		}
-		text, tErr := tr.Transcribe(ctx, tcfg, f.StoragePath)
+		text, tErr := e.transcribeWithTelemetry(ctx, tr, tcfg, f.StoragePath, "transcribe.attachment")
 		release()
 		if tErr != nil {
 			sections = append(sections, fmt.Sprintf("[Audio transcription unavailable for %s: %v]", f.Name, tErr))

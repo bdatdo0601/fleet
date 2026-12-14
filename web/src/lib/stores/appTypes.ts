@@ -128,72 +128,87 @@ export interface NormalizedRoute {
   openInboxTab: string;
 }
 
+function isSubPrefix(sub: string, name: string) {
+  return sub === name || sub.startsWith(`${name}/`);
+}
+
+function normalizeTelemetryRoute(sub: string) {
+  const mapped = sub === 'health' ? 'ops' : sub === 'profiling' ? 'inference' : sub;
+
+  return {
+    section: 'overview',
+    sub: mapped ? `observability/${mapped}` : 'observability',
+    adminOnly: true,
+    openInboxTab: '',
+  };
+}
+
+function normalizeOverviewRoute(section: string, sub: string) {
+  if (section === 'events') {
+    return {
+      section: 'overview',
+      sub: sub ? `events/${sub}` : 'events',
+      adminOnly: true,
+      openInboxTab: '',
+    };
+  }
+
+  return {
+    section: 'overview',
+    sub,
+    adminOnly: isSubPrefix(sub, 'observability') || isSubPrefix(sub, 'events'),
+    openInboxTab: '',
+  };
+}
+
+function normalizeAgentRoute(section: string, sub: string) {
+  const mappedSub = section === 'agent' ? sub : sub ? `${section}/${sub}` : section;
+  const adminOnly = section === 'skills' || (section === 'agent' && isSubPrefix(sub, 'skills'));
+
+  return { section: 'agent', sub: mappedSub, adminOnly, openInboxTab: '' };
+}
+
+function normalizeFleetRoute(section: string, sub: string) {
+  if (section === 'devices') {
+    return { section: 'fleet', sub: 'devices', adminOnly: true, openInboxTab: '' };
+  }
+
+  const adminOnly =
+    section === 'fleet' ? sub === 'devices' || sub === 'routing' : sub === 'routing';
+
+  return { section: 'fleet', sub, adminOnly, openInboxTab: '' };
+}
+
 export function normalizeRoute(rawSection: string, rawSub = '') {
   const section = (rawSection || '').trim();
   const sub = (rawSub || '').trim();
 
-  switch (section) {
-    case 'telemetry':
-      return { section: 'overview', sub: 'observability', adminOnly: true, openInboxTab: '' };
-    case 'events':
-      return {
-        section: 'overview',
-        sub: sub ? `events/${sub}` : 'events',
-        adminOnly: true,
-        openInboxTab: '',
-      };
-    case 'overview':
-      return {
-        section: 'overview',
-        sub,
-        adminOnly: sub === 'observability' || sub === 'events' || sub.startsWith('events/'),
-        openInboxTab: '',
-      };
-    case 'skills':
-      return {
-        section: 'agent',
-        sub: sub ? `skills/${sub}` : 'skills',
-        adminOnly: true,
-        openInboxTab: '',
-      };
-    case 'memory':
-      return {
-        section: 'agent',
-        sub: sub ? `memory/${sub}` : 'memory',
-        adminOnly: false,
-        openInboxTab: '',
-      };
-    case 'agent':
-      return {
-        section: 'agent',
-        sub,
-        adminOnly: sub === 'skills' || sub.startsWith('skills/'),
-        openInboxTab: '',
-      };
-    case 'devices':
-      return { section: 'fleet', sub: 'devices', adminOnly: true, openInboxTab: '' };
-    case 'agents':
-      return {
-        section: 'fleet',
-        sub,
-        adminOnly: sub === 'routing',
-        openInboxTab: '',
-      };
-    case 'fleet':
-      return {
-        section: 'fleet',
-        sub,
-        adminOnly: sub === 'devices' || sub === 'routing',
-        openInboxTab: '',
-      };
-    case 'inbox':
-      return { section: 'chat', sub: '', adminOnly: true, openInboxTab: sub || 'all' };
-    case 'chat':
-    case 'system':
-      return { section, sub, adminOnly: true, openInboxTab: '' };
-    default:
-      return { section, sub, adminOnly: false, openInboxTab: '' };
+  if (section === 'telemetry') {
+    return normalizeTelemetryRoute(sub);
   }
+
+  if (section === 'events' || section === 'overview') {
+    return normalizeOverviewRoute(section, sub);
+  }
+
+  if (section === 'skills' || section === 'memory' || section === 'agent') {
+    return normalizeAgentRoute(section, sub);
+  }
+
+  if (section === 'devices' || section === 'agents' || section === 'fleet') {
+    return normalizeFleetRoute(section, sub);
+  }
+
+  if (section === 'inbox') {
+    return { section: 'chat', sub: '', adminOnly: true, openInboxTab: sub || 'all' };
+  }
+
+  return {
+    section,
+    sub,
+    adminOnly: section === 'chat' || section === 'system',
+    openInboxTab: '',
+  };
 }
 
 export interface BeforeInstallPromptEvent extends Event {

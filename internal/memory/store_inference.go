@@ -16,9 +16,9 @@ func (s *Store) RecordInferenceCall(rec telemetry.InferenceCall) error {
 	}
 	createdAt := strings.TrimSpace(rec.CreatedAt)
 	if createdAt == "" {
-		createdAt = time.Now().UTC().Format(time.RFC3339)
+		createdAt = time.Now().UTC().Format(time.RFC3339Nano)
 	} else if parsed, err := time.Parse(time.RFC3339Nano, createdAt); err == nil {
-		createdAt = parsed.UTC().Format(time.RFC3339)
+		createdAt = parsed.UTC().Format(time.RFC3339Nano)
 	}
 	lane := cmp.Or(strings.TrimSpace(rec.Lane), "background")
 	module := cmp.Or(strings.TrimSpace(rec.Module), "memory")
@@ -57,4 +57,32 @@ func (s *Store) RecordInferenceCall(rec telemetry.InferenceCall) error {
 		CostUSD:          max(rec.CostUSD, 0.0),
 	})
 	return nil
+}
+
+type curatorUsage struct {
+	PromptTokens     int     `json:"prompt_tokens"`
+	CompletionTokens int     `json:"completion_tokens"`
+	Cost             float64 `json:"cost"`
+	CostDetails      *struct {
+		UpstreamInferenceCost float64 `json:"upstream_inference_cost"`
+	} `json:"cost_details"`
+	PromptTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails *struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+}
+
+func (u *curatorUsage) effectiveCost() float64 {
+	if u == nil {
+		return 0
+	}
+	if u.Cost > 0 {
+		return u.Cost
+	}
+	if u.CostDetails != nil && u.CostDetails.UpstreamInferenceCost > 0 {
+		return u.CostDetails.UpstreamInferenceCost
+	}
+	return 0
 }

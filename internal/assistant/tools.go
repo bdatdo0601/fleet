@@ -1558,7 +1558,7 @@ func (e *Engine) execTranscribeAudioTool(ctx context.Context, args map[string]an
 		return nil, acqErr
 	}
 	defer release()
-	text, err := e.getTranscriber().Transcribe(ctx, tcfg, absPath)
+	text, err := e.transcribeWithTelemetry(ctx, e.getTranscriber(), tcfg, absPath, "transcribe.tool")
 	if err != nil {
 		return nil, err
 	}

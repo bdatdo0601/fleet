@@ -1,7 +1,6 @@
 package server
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -11,41 +10,33 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/observability"
-	"github.com/bdatdo0601/fleet/internal/obsplugin"
 	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-type observabilityDashboardLink struct {
-	Slug  string `json:"slug"`
-	Title string `json:"title"`
-	Path  string `json:"path"`
-	URL   string `json:"url,omitempty"`
-}
-
 type observabilityStatusResponse struct {
-	Installed        bool                         `json:"installed"`
-	Running          bool                         `json:"running"`
-	URL              string                       `json:"url,omitempty"`
-	Domain           string                       `json:"domain,omitempty"`
-	VMOK             bool                         `json:"vm_ok"`
-	VLOK             bool                         `json:"vl_ok"`
-	PersesRunning    bool                         `json:"perses_running"`
-	IdleTimeout      string                       `json:"idle_timeout,omitempty"`
-	LastActivity     string                       `json:"last_activity,omitempty"`
-	Dashboards       []observabilityDashboardLink `json:"dashboards,omitempty"`
-	PluginDashboards []string                     `json:"plugin_dashboards,omitempty"`
-	TailedLogs       []string                     `json:"tailed_logs,omitempty"`
-	ScrapedPlugins   []string                     `json:"scraped_plugins,omitempty"`
-	SpoolPath        string                       `json:"spool_path,omitempty"`
-	SpoolBytes       int64                        `json:"spool_bytes"`
-	SpoolFiles       int                          `json:"spool_files"`
-	Error            string                       `json:"error,omitempty"`
+	Installed      bool     `json:"installed"`
+	Running        bool     `json:"running"`
+	URL            string   `json:"url,omitempty"`
+	Domain         string   `json:"domain,omitempty"`
+	VMOK           bool     `json:"vm_ok"`
+	VLOK           bool     `json:"vl_ok"`
+	VMUIURL        string   `json:"vmui_url,omitempty"`
+	VLUIURL        string   `json:"vlui_url,omitempty"`
+	VMUIExternal   string   `json:"vmui_external_url,omitempty"`
+	VLUIExternal   string   `json:"vlui_external_url,omitempty"`
+	TailedLogs     []string `json:"tailed_logs,omitempty"`
+	ScrapedPlugins []string `json:"scraped_plugins,omitempty"`
+	SpoolPath      string   `json:"spool_path,omitempty"`
+	SpoolBytes     int64    `json:"spool_bytes"`
+	SpoolFiles     int      `json:"spool_files"`
+	Error          string   `json:"error,omitempty"`
 }
 
 func registerObservabilityRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	bridge *AssistantBridge,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/telemetry/observability/status", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
@@ -53,32 +44,12 @@ func registerObservabilityRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("POST /v1/telemetry/observability/perses/stop", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		if fleet == nil {
-			return &core.FleetError{Msg: "fleet unavailable", Status: http.StatusServiceUnavailable}
-		}
-		upstream, ok := plugins.ResolveObservabilityEndpoints(fleet.Root)
-		if !ok {
-			return &core.FleetError{Msg: "observability plugin is not installed", Status: http.StatusNotFound}
-		}
-		reqCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, upstream+"/internal/perses/stop", nil)
-		if err != nil {
-			return err
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return &core.FleetError{Msg: "observability runtime unreachable: " + err.Error(), Status: http.StatusBadGateway}
-		}
-		defer func() { _ = resp.Body.Close() }()
-		var payload map[string]any
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
-			payload = map[string]any{"ok": resp.StatusCode < 300}
-		}
-		writeJSON(w, resp.StatusCode, payload)
-		return nil
-	}))
+	registerVMUIProxyRoutes(mux, fleet, route)
+	registerInferenceTelemetryRoutes(mux, fleet, bridge, route)
+	registerMachineTelemetryDashboardRoutes(mux, fleet, route)
+	registerOpsTelemetryRoutes(mux, fleet, bridge, route)
+	registerTrafficTelemetryRoutes(mux, fleet, route)
+	registerLogsTelemetryRoutes(mux, fleet, route)
 }
 
 func wrapServerWithObservability(fleet *core.Fleet, next http.Handler) http.Handler {
@@ -127,22 +98,25 @@ func buildObservabilityStatus(ctx context.Context, fleet *core.Fleet) observabil
 	} else {
 		resp.URL = upstream
 	}
+	resp.VMUIURL = vmuiProxyPrefix + "/vmui/"
+	resp.VLUIURL = vmuiProxyPrefix + "/select/vmui/"
+	if resp.URL != "" {
+		resp.VMUIExternal = strings.TrimRight(resp.URL, "/") + "/vmui/"
+		resp.VLUIExternal = strings.TrimRight(resp.URL, "/") + "/select/vmui/"
+	}
 
 	probeHealthz(ctx, upstream, &resp)
 	return resp
 }
 
 type pluginHealthzPayload struct {
-	OK               bool                      `json:"ok"`
-	VMOK             bool                      `json:"vm_ok"`
-	VLOK             bool                      `json:"vl_ok"`
-	PersesRunning    bool                      `json:"perses_running"`
-	IdleTimeout      string                    `json:"idle_timeout"`
-	LastActivity     string                    `json:"last_activity"`
-	Dashboards       []obsplugin.DashboardMeta `json:"dashboards"`
-	PluginDashboards []string                  `json:"plugin_dashboards"`
-	TailedLogs       []string                  `json:"tailed_logs"`
-	ScrapedPlugins   []string                  `json:"scraped_plugins"`
+	OK             bool     `json:"ok"`
+	VMOK           bool     `json:"vm_ok"`
+	VLOK           bool     `json:"vl_ok"`
+	VMUIPath       string   `json:"vmui_path"`
+	VLUIPath       string   `json:"vlui_path"`
+	TailedLogs     []string `json:"tailed_logs"`
+	ScrapedPlugins []string `json:"scraped_plugins"`
 }
 
 func probeHealthz(ctx context.Context, upstream string, out *observabilityStatusResponse) {
@@ -168,23 +142,6 @@ func probeHealthz(ctx context.Context, upstream string, out *observabilityStatus
 	out.Running = hp.OK || httpResp.StatusCode == http.StatusOK
 	out.VMOK = hp.VMOK
 	out.VLOK = hp.VLOK
-	out.PersesRunning = hp.PersesRunning
-	out.IdleTimeout = cmp.Or(hp.IdleTimeout, "10m")
-	out.LastActivity = hp.LastActivity
-	out.PluginDashboards = hp.PluginDashboards
 	out.TailedLogs = hp.TailedLogs
 	out.ScrapedPlugins = hp.ScrapedPlugins
-
-	dashes := hp.Dashboards
-	if len(dashes) == 0 {
-		dashes = obsplugin.DefaultDashboards()
-	}
-	out.Dashboards = make([]observabilityDashboardLink, 0, len(dashes))
-	for _, d := range dashes {
-		link := observabilityDashboardLink{Slug: d.Slug, Title: d.Title, Path: d.Path}
-		if out.URL != "" {
-			link.URL = strings.TrimRight(out.URL, "/") + d.Path
-		}
-		out.Dashboards = append(out.Dashboards, link)
-	}
 }
