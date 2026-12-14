@@ -196,7 +196,7 @@
   <div class="flex flex-wrap items-center gap-1.5">
     <input
       type="search"
-      placeholder="Search Obsidian Markdown notes…"
+      placeholder="Search vault Markdown notes…"
       bind:value={vaultQuery}
       onkeydown={(ev) => {
         if (ev.key === "Enter") {

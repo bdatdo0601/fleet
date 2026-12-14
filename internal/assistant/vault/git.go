@@ -26,7 +26,7 @@ func vaultGitMutex(root string) *sync.Mutex {
 	return actual.(*sync.Mutex)
 }
 
-// VaultCommit describes one git commit inside a git-backed Obsidian vault.
+// VaultCommit describes one git commit inside a git-backed assistant vault.
 type VaultCommit struct {
 	SHA      string `json:"sha"`
 	ShortSHA string `json:"short_sha"`

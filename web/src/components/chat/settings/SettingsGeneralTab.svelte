@@ -60,8 +60,8 @@
   <section
     class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
   >
-    <h4 class="m-0 text-[14px] font-semibold text-text">Primary Obsidian Vault</h4>
-    <Field label="Obsidian Vault Path on Lighthouse" hint={`Active: ${cfg.effective_vault_path || ""}`}>
+    <h4 class="m-0 text-[14px] font-semibold text-text">Assistant Vault</h4>
+    <Field label="Vault Directory Path on Lighthouse" hint={`Active: ${cfg.effective_vault_path || ""} (plain Markdown folder; optional Obsidian Sync)`}>
       {#snippet children(id)}
         <input
           {id}

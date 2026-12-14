@@ -412,7 +412,7 @@
 {:else}
   <Section
     title="Skills & Second Brain"
-    subtitle="Obsidian-backed SKILL.md library, agent directives, and Observational Memory"
+    subtitle="Markdown vault SKILL.md library, agent directives, and Observational Memory"
   >
     {#snippet actions()}
       {#if tab === "library"}

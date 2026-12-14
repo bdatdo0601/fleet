@@ -132,8 +132,8 @@
   <input
     type="search"
     bind:value={query}
-    placeholder="Filter Obsidian vault files (PDF, CSV, images, notes)…"
-    aria-label="Filter Obsidian vault files"
+    placeholder="Filter vault files (PDF, CSV, images, notes)…"
+    aria-label="Filter vault files"
     oninput={handleSearchInput}
   />
   <div class="flex flex-col gap-1.5 min-w-0 max-h-[360px] overflow-y-auto">

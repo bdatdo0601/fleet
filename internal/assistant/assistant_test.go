@@ -1036,11 +1036,11 @@ func TestPrimaryVaultToolsPolicyAndDoctor(t *testing.T) {
 		t.Fatalf("expected Notes/Project.md in agent vault: %v", err)
 	}
 
-	// System prompt announces assistant Obsidian vault.
+	// System prompt announces assistant vault.
 	msgs := eng.buildPromptMessages(t.Context(), Channel{ID: "general"}, nil, DefaultAliases())
 	rawPrompt, _ := json.Marshal(msgs[0])
-	if !strings.Contains(string(rawPrompt), "Assistant Obsidian Vault") || !strings.Contains(string(rawPrompt), "big-boi") {
-		t.Fatalf("expected Assistant Obsidian Vault section in prompt, got %s", rawPrompt)
+	if !strings.Contains(string(rawPrompt), "## Assistant Vault") || !strings.Contains(string(rawPrompt), "big-boi") {
+		t.Fatalf("expected Assistant Vault section in prompt, got %s", rawPrompt)
 	}
 
 	// Doctor checks primary vault and sync status.

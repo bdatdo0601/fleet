@@ -24,6 +24,7 @@ var (
 	installAssistantDaemon  = system.InstallAssistantDaemon
 	installObsidianDaemon   = system.InstallAssistantObsidianSyncDaemon
 	removeAssistantDaemon   = system.UninstallDaemon
+	lookPathOB              = func() string { p, _ := exec.LookPath("ob"); return p }
 )
 
 func assistantUserUsageText() string {
@@ -75,12 +76,15 @@ func cmdAssistantUserCreate(args []string, cio *IO) error {
 	userName := fs.String("user", paths.DefaultAssistantUser, "non-admin macOS username")
 	groupName := fs.String("group", paths.DefaultAssistantGroup, "shared socket group name")
 	runDir := fs.String("run-dir", paths.AssistantRunDir(), "shared Unix socket directory")
-	obsidianVault := fs.String("obsidian-vault", "", "optional Obsidian vault folder to grant POSIX ACL access")
-	obsidianMode := fs.String("obsidian-mode", system.ACLModeReadWrite, "Obsidian vault ACL mode (read_only|read_write)")
+	vaultPath := fs.String("vault", "", "optional assistant vault folder to grant POSIX ACL access")
+	vaultMode := fs.String("vault-mode", system.ACLModeReadWrite, "assistant vault ACL mode (read_only|read_write)")
+	obsidianVault := fs.String("obsidian-vault", "", "[deprecated alias for --vault] optional assistant vault folder to grant POSIX ACL access")
+	obsidianMode := fs.String("obsidian-mode", "", "[deprecated alias for --vault-mode] assistant vault ACL mode (read_only|read_write)")
 	skipVenv := fs.Bool("skip-venv", false, "skip Python uv venv package provisioning")
 	skipDaemons := fs.Bool("skip-daemons", false, "skip installing LaunchDaemons")
 	untrustedNet := fs.Bool("untrusted-network", false, "allow outbound network during untrusted event runs")
 	untrustedNetSet := false
+	vaultModeSet := false
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -89,10 +93,17 @@ func cmdAssistantUserCreate(args []string, cio *IO) error {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
 	}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "untrusted-network" {
+		switch f.Name {
+		case "untrusted-network":
 			untrustedNetSet = true
+		case "vault-mode":
+			vaultModeSet = true
 		}
 	})
+	resolvedVault, resolvedMode, err := resolveCreateVaultFlags(*vaultPath, *vaultMode, *obsidianVault, *obsidianMode, vaultModeSet)
+	if err != nil {
+		return err
+	}
 
 	owner, ownerHome, ownerStateDir := resolveOwnerIdentity()
 	pol, err := assistant.LoadOwnerPolicy(ownerStateDir)
@@ -121,25 +132,9 @@ func cmdAssistantUserCreate(args []string, cio *IO) error {
 		pol.UntrustedAllowNetwork = *untrustedNet
 	}
 
-	if vPath := strings.TrimSpace(*obsidianVault); vPath != "" {
-		acl := assistantACLMgrFactory()
-		target, gErr := acl.GrantPathACL(ctx, st.Username, ownerHome, ownerStateDir, vPath, *obsidianMode)
-		if gErr != nil {
-			return fmt.Errorf("grant obsidian vault ACL: %w", gErr)
-		}
-		pol.PathGrants = upsertUserPOSIXGrant(pol.PathGrants, assistant.POSIXPathGrant{
-			Path:      target,
-			Mode:      *obsidianMode,
-			Reason:    "obsidian vault onboarding",
-			GrantedAt: time.Now().UTC().Format(time.RFC3339),
-			GrantedBy: "cli",
-		})
-		if !*skipDaemons {
-			if obBin, oErr := exec.LookPath("ob"); oErr == nil && obBin != "" {
-				if dErr := installObsidianDaemon(obBin, "primary", target, st.Username, st.StateDir); dErr != nil {
-					cio.printf("warning: obsidian-sync LaunchDaemon install skipped: %v\n", dErr)
-				}
-			}
+	if resolvedVault != "" {
+		if err := grantOnboardingVaultACL(ctx, cio, &pol, st, ownerHome, ownerStateDir, resolvedVault, resolvedMode, *skipDaemons); err != nil {
+			return err
 		}
 	}
 	if err := assistant.SaveOwnerPolicy(ownerStateDir, pol); err != nil {
@@ -147,6 +142,49 @@ func cmdAssistantUserCreate(args []string, cio *IO) error {
 	}
 
 	cio.info(fmt.Sprintf("provisioned user=%s (uid=%d group=%s) state=%s venv=%v daemon=%v", st.Username, st.UID, st.Groupname, st.StateDir, st.VenvPythonPath != "", st.DaemonLoaded))
+	return nil
+}
+
+func resolveCreateVaultFlags(vaultPath, vaultMode, obsidianVault, obsidianMode string, vaultModeSet bool) (string, string, error) {
+	vp := strings.TrimSpace(vaultPath)
+	ovp := strings.TrimSpace(obsidianVault)
+	if vp != "" && ovp != "" && vp != ovp {
+		return "", "", errors.New("cannot pass both --vault and --obsidian-vault")
+	}
+	om := strings.TrimSpace(obsidianMode)
+	if vaultModeSet && om != "" && vaultMode != om {
+		return "", "", errors.New("cannot pass both --vault-mode and --obsidian-mode")
+	}
+	resolvedMode := vaultMode
+	if !vaultModeSet && om != "" {
+		resolvedMode = om
+	}
+	return cmp.Or(vp, ovp), resolvedMode, nil
+}
+
+func grantOnboardingVaultACL(ctx context.Context, cio *IO, pol *assistant.OwnerPolicy, st system.UserStatus, ownerHome, ownerStateDir, vaultPath, mode string, skipDaemons bool) error {
+	acl := assistantACLMgrFactory()
+	target, err := acl.GrantPathACL(ctx, st.Username, ownerHome, ownerStateDir, vaultPath, mode)
+	if err != nil {
+		return fmt.Errorf("grant vault ACL: %w", err)
+	}
+	pol.PathGrants = upsertUserPOSIXGrant(pol.PathGrants, assistant.POSIXPathGrant{
+		Path:      target,
+		Mode:      mode,
+		Reason:    "assistant vault onboarding",
+		GrantedAt: time.Now().UTC().Format(time.RFC3339),
+		GrantedBy: "cli",
+	})
+	if skipDaemons {
+		return nil
+	}
+	if _, obsErr := os.Stat(filepath.Join(target, ".obsidian")); obsErr == nil {
+		if obBin := lookPathOB(); obBin != "" {
+			if dErr := installObsidianDaemon(obBin, "primary", target, st.Username, st.StateDir); dErr != nil {
+				cio.printf("warning: obsidian-sync LaunchDaemon install skipped: %v\n", dErr)
+			}
+		}
+	}
 	return nil
 }
 

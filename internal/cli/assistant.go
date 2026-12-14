@@ -34,10 +34,10 @@ Subcommands:
   serve           (assistant user) run the assistant daemon on assistant.sock
   open            launch (or print) the authenticated local Web Console session URL
   setup           configure OpenRouter, vault path, and models (--check runs doctor)
-  doctor          verify OpenRouter, Decisions, Vault, obsidian-headless, 1Password, and MCP on lighthouse
+  doctor          verify OpenRouter, Decisions, Vault, 1Password, MCP, and optional Obsidian Sync on lighthouse
   op-setup        send a 1Password Service Account token to the lighthouse (~/.fleet/op-service-account.token)
-  sync-install    (lighthouse) install & start primary obsidian-headless LaunchAgent
-  sync-uninstall  (lighthouse) stop & remove obsidian-headless LaunchAgent ([deprecated] --name for legacy mounts)
+  sync-install    (lighthouse, optional) install & start obsidian-headless LaunchAgent for Obsidian Sync
+  sync-uninstall  (lighthouse, optional) stop & remove obsidian-headless LaunchAgent ([deprecated] --name for legacy mounts)
   status          show assistant status, models, and pending counts
   ask             send a prompt to an assistant channel
   approvals       list pending or recent tool approvals
@@ -455,7 +455,7 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 	fs.StringVar(&opts.opRef, "op-ref", "", "resolve OpenRouter API key once from local 1Password ref")
 	fs.StringVar(&opts.apiKeyOPRef, "api-key-op-ref", "", "store 1Password op:// ref on lighthouse (resolved in memory via Service Account)")
 	fs.StringVar(&opts.apiKey, "api-key", "", "OpenRouter API key")
-	fs.StringVar(&opts.vaultPath, "vault", "", "Obsidian vault path on lighthouse")
+	fs.StringVar(&opts.vaultPath, "vault", "", "assistant vault directory path on lighthouse")
 	fs.StringVar(&opts.model, "model", "", "default chat model")
 	fs.StringVar(&opts.fastModel, "fast-model", "", "fast utility model slug")
 	fs.StringVar(&opts.frontierModel, "frontier-model", "", "frontier escalation model slug")
@@ -488,8 +488,8 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 	fs.BoolVar(&opts.localLLMDisable, "local-llm-disable", false, "disable local LLM routing")
 	fs.StringVar(&opts.localLLMURL, "local-llm-url", "", "local LLM base URL (e.g. http://127.0.0.1:11434/v1)")
 	fs.StringVar(&opts.localLLMModel, "local-llm-model", "", "local LLM default model (e.g. qwen3:8b)")
-	fs.BoolVar(&opts.embedEnable, "embed", false, "enable hybrid semantic vector search for Obsidian vaults")
-	fs.BoolVar(&opts.embedDisable, "embed-disable", false, "disable hybrid semantic vector search for Obsidian vaults")
+	fs.BoolVar(&opts.embedEnable, "embed", false, "enable hybrid semantic vector search for the assistant vault")
+	fs.BoolVar(&opts.embedDisable, "embed-disable", false, "disable hybrid semantic vector search for the assistant vault")
 	fs.StringVar(&opts.embedURL, "embed-url", "", "embedding endpoint base URL (e.g. http://127.0.0.1:11434)")
 	fs.StringVar(&opts.embedModel, "embed-model", "", "embedding model (e.g. nomic-embed-text)")
 	fs.BoolVar(&opts.transcribeEnable, "transcribe", false, "enable local whisper-cli + ffmpeg voice transcription")

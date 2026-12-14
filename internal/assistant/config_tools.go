@@ -753,7 +753,7 @@ func configToolSpecs() []ToolSpec {
 				"observer_threshold_tokens": intProp("Unobserved token threshold before running Observer"),
 				"observer_idle_minutes":     intProp("Idle minutes before flushing Observer (0 disables)"),
 				"reflector_threshold_bytes": intProp("Observations size threshold before running Reflector"),
-				"git_auto_commit":           boolProp("Auto-commit Obsidian vault changes"),
+				"git_auto_commit":           boolProp("Auto-commit assistant vault changes"),
 				"auto_write_dirs":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Primary vault auto-writable directories"},
 				"topics":                    map[string]any{"type": "object", "description": "Topic routing/auto-archive settings (auto_archive_minutes, auto_archive_prob, smart_continue_prob)"},
 				"events":                    map[string]any{"type": "object", "description": "Event router, quiet hours, triage sweep, ingress rules, proactive settings, and SQS/pull inbox settings (enabled, quiet_hours_start, quiet_hours_end, timezone, waiting_dwell_minutes, escalation_cooldown_minutes, routes, channel_routes, ingress_rules, triage, proactive, inbox)"},

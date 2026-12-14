@@ -446,7 +446,7 @@ func (e *Engine) recordVaultEmbedSync(vaultName string) {
 	e.vaultSyncMu.Unlock()
 }
 
-// SyncVaultIndex incrementally updates chunked FTS5 + embedding records for one Obsidian vault.
+// SyncVaultIndex incrementally updates chunked FTS5 + embedding records for one assistant vault.
 func (e *Engine) SyncVaultIndex(ctx context.Context, vaultName, rootDir string, embedCfg memory.EmbedConfig) error {
 	if err := e.syncVaultFiles(ctx, vaultName, rootDir); err != nil {
 		return err

@@ -149,7 +149,7 @@
         <input type="checkbox" bind:checked={form.embedEnabled} />
         <div class="flex flex-col gap-[1px] min-w-0">
           <strong>Vault Semantic Search (Embeddings)</strong>
-          <div class="text-xs text-text-soft">Hybrid FTS5 + cosine vector search for Obsidian vaults</div>
+          <div class="text-xs text-text-soft">Hybrid FTS5 + cosine vector search for the assistant vault</div>
         </div>
       </label>
       <Badge text={form.embedEnabled ? "On" : "Off"} variant={form.embedEnabled ? "ok" : "neutral"} />

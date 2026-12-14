@@ -25,7 +25,7 @@ Maintain `wiki/` as a persistent, cross-linked Markdown knowledge base compiled 
   tags: [topic]
   ---
   ```
-- Link related pages using Obsidian `[[wikilinks]]` and cite the backing source file(s) for factual claims.
+- Link related pages using `[[wikilinks]]` and cite the backing source file(s) for factual claims.
 - When a new source contradicts an existing claim, keep both viewpoints attributed with dates rather than silently overwriting history.
 
 ## 3. Core Workflows

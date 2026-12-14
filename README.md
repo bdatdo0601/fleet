@@ -6,7 +6,7 @@ A self-hosted personal control plane and [Nebula](https://github.com/slackhq/neb
 
 - **Native sessions, zero wrapper lock-in:** Monitor, steer, and spawn Claude, Codex, and Antigravity sessions from your phone, embedded Web PWA, or Slack, then attach back into the native CLI or desktop app at your desk.
 - **Cross-session agent mesh:** Sessions discover, inspect, message, watch, and hand off work across providers and Macs via `fleet node` (`Codex` can talk to `Claude` or `Antigravity` natively).
-- **Always-on chief-of-staff assistant:** An OS-isolated macOS user (`fleet-assistant`) runs continuously with macOS Seatbelt Code Mode sandboxing, Obsidian vault skills, durable turns, and human approval gates.
+- **Always-on chief-of-staff assistant:** An OS-isolated macOS user (`fleet-assistant`) runs continuously with macOS Seatbelt Code Mode sandboxing, Markdown vault skills, durable turns, and human approval gates.
 - **Shared context & memory:** Preferences and repo conventions (`fleet memory`) sync across every Mac and harness with automatic `SessionStart` injection and optional async curation.
 - **Self-hosted plugins on a private mesh:** Extensible plugins (`slacker`, `pocket-id`, and custom plugins) run on an always-on home Mac as a single Go binary (`CGO_ENABLED=0`) with dual Ed25519 + ML-DSA-87 signed OTA updates.
 
@@ -64,7 +64,7 @@ See [Setup & Operations](docs/setup.md) for full prerequisites, OTA release sign
 
 ## Design Docs
 
-- [Always-On Assistant Design](docs/assistant-design.md) — OS user-space isolation (`fleet-assistant`), System 1/2 routing, Obsidian vault skills, native macOS Seatbelt Code Mode, Permissions & Event Trust UI, and proactive ingestion
+- [Always-On Assistant Design](docs/assistant-design.md) — OS user-space isolation (`fleet-assistant`), System 1/2 routing, Markdown vault skills, native macOS Seatbelt Code Mode, Permissions & Event Trust UI, and proactive ingestion
 - [Chat Sessions Drawer Design](docs/chat-sessions-drawer-design.md) — unified `Topics | Sessions` drawer in `#chat` and ACP-shaped session projection/control over `/v1/node/ws`
 - [Durable Turns Design](docs/durable-turns-design.md) — crash-recoverable assistant runs (`assistant_runs` / `assistant_run_steps`), replay policies, and Code Mode approval continuity
 - [Unified Event Filter Stream & Wakeup Queue Design](docs/event-filter-stream-design.md) — two-lane wakeup queue, 4-state digest ledger, trust-isolated batching, and inbox coalescing
