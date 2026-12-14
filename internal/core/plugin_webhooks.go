@@ -26,7 +26,7 @@ const (
 	pluginWebhookTimeout    = 5 * time.Second
 	pluginWebhookRetryTick  = 5 * time.Second
 	pluginWebhookMaxBackoff = 60 * time.Second
-	pluginStreamReplayLimit = 1000
+	pluginStreamReplayLimit = 5000
 )
 
 // StreamWebhookPayload is sent to a plugin's events.webhook when the plugin declares a filter stream.
@@ -289,10 +289,13 @@ func (d *PluginWebhookDispatcher) dispatchSinglePluginEvent(
 	ev events.Event,
 	now time.Time,
 ) (bool, []events.ProjectedStreamItem, error) {
-	if (len(subscribes) > 0 && !matchesEventPatterns(ev.Type, subscribes)) || IsSelfEchoForPlugin(pluginName, ev) {
+	if len(subscribes) > 0 && !matchesEventPatterns(ev.Type, subscribes) {
 		return false, existingItems, nil
 	}
 	if compiledStream == nil {
+		if IsSelfEchoForPlugin(pluginName, ev) {
+			return false, existingItems, nil
+		}
 		return true, existingItems, d.postWebhook(ctx, pluginName, webhookURL, ev)
 	}
 	item, keep, matchedRule := compiledStream.Evaluate(ev, now)
@@ -324,16 +327,15 @@ func (d *PluginWebhookDispatcher) dispatchSinglePluginEvent(
 }
 
 // PreviewPluginStream evaluates candidate stream configuration against stored events without dispatching webhooks.
-func (d *PluginWebhookDispatcher) PreviewPluginStream(pluginName string, cfg events.PluginStreamConfig) (PluginStreamPreviewSummary, error) {
+func (d *PluginWebhookDispatcher) PreviewPluginStream(_ string, cfg events.PluginStreamConfig) (PluginStreamPreviewSummary, error) {
 	if d == nil || d.bus == nil {
 		return PluginStreamPreviewSummary{}, errors.New("event bus unavailable")
 	}
-	clean := strings.ToLower(strings.TrimSpace(pluginName))
 	compiled, err := events.CompilePluginStream(cfg)
 	if err != nil {
 		return PluginStreamPreviewSummary{}, err
 	}
-	evts, err := d.listNonEchoEventsForStream(clean)
+	evts, err := d.listRecentEventsForStream()
 	if err != nil {
 		return PluginStreamPreviewSummary{}, err
 	}
@@ -374,7 +376,7 @@ func (d *PluginWebhookDispatcher) ReplayPluginStream(ctx context.Context, plugin
 		}
 	}
 
-	evts, err := d.listNonEchoEventsForStream(name)
+	evts, err := d.listRecentEventsForStream()
 	if err != nil {
 		return PluginStreamReplaySummary{}, err
 	}
@@ -462,22 +464,8 @@ func (d *PluginWebhookDispatcher) syncPluginStreamDiff(
 	return summary, nil
 }
 
-func (d *PluginWebhookDispatcher) listNonEchoEventsForStream(pluginName string) ([]events.Event, error) {
-	all, err := d.bus.List(events.Filter{
-		OrderAsc: true,
-		Limit:    pluginStreamReplayLimit,
-	})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]events.Event, 0, len(all))
-	for _, ev := range all {
-		if IsSelfEchoForPlugin(pluginName, ev) {
-			continue
-		}
-		out = append(out, ev)
-	}
-	return out, nil
+func (d *PluginWebhookDispatcher) listRecentEventsForStream() ([]events.Event, error) {
+	return d.bus.ListRecent(pluginStreamReplayLimit)
 }
 
 func streamItemsEqual(a, b events.ProjectedStreamItem) bool {

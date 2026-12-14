@@ -179,3 +179,66 @@ func TestCompilePluginStreamValidationErrors(t *testing.T) {
 		t.Fatal("expected invalid mute until error")
 	}
 }
+
+func TestCompiledPluginStreamExcludePrivateVisibility(t *testing.T) {
+	t.Parallel()
+
+	cfg := PluginStreamConfig{
+		Rules: []PluginStreamRule{
+			{
+				ID:       "rule-portfolio",
+				Name:     "Portfolio Updated",
+				Action:   StreamActionAllow,
+				Priority: 90,
+				Expr:     `type == "bigboi.portfolio.updated"`,
+			},
+			{
+				ID:           "rule-ref-private-ok",
+				Name:         "All References",
+				Action:       StreamActionAllow,
+				Priority:     80,
+				AllowPrivate: true,
+				Expr:         `type == "bigboi.reference.saved"`,
+			},
+		},
+	}
+	compiled, err := CompilePluginStream(cfg)
+	if err != nil {
+		t.Fatalf("CompilePluginStream failed: %v", err)
+	}
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	// Private visibility event blocked when rule does not allow_private.
+	if _, keep, _ := compiled.Evaluate(Event{
+		ID:      1,
+		Type:    "bigboi.portfolio.updated",
+		Source:  "plugin:big-boi",
+		Title:   "Updated master portfolio",
+		Payload: map[string]any{"visibility": "private"},
+	}, now); keep {
+		t.Fatal("expected visibility=private event to be excluded when exclude_private is true")
+	}
+
+	// Public visibility event allowed and formatted cleanly.
+	item, keep, _ := compiled.Evaluate(Event{
+		ID:      2,
+		Type:    "bigboi.portfolio.updated",
+		Source:  "plugin:big-boi",
+		Title:   "Updated master portfolio",
+		Payload: map[string]any{"visibility": "public"},
+	}, now)
+	if !keep || item.DisplayLabel != "Portfolio" || item.DisplaySource != "Big Boi" {
+		t.Fatalf("expected public portfolio event allowed, got keep=%v item=%+v", keep, item)
+	}
+
+	// Explicit allow_private rule still allows visibility=private.
+	if _, keepPrivAllowed, _ := compiled.Evaluate(Event{
+		ID:      3,
+		Type:    "bigboi.reference.saved",
+		Source:  "plugin:big-boi",
+		Title:   "Private bookmark",
+		Payload: map[string]any{"visibility": "private"},
+	}, now); !keepPrivAllowed {
+		t.Fatal("expected allow_private=true rule to allow visibility=private event")
+	}
+}
