@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,12 +27,13 @@ import (
 
 // DiscoveryDoc describes an OpenID Connect provider's discovery metadata.
 type DiscoveryDoc struct {
-	Issuer                string `json:"issuer"`
-	AuthorizationEndpoint string `json:"authorization_endpoint"`
-	TokenEndpoint         string `json:"token_endpoint"`
-	UserinfoEndpoint      string `json:"userinfo_endpoint"`
-	JWKSURI               string `json:"jwks_uri"`
-	EndSessionEndpoint    string `json:"end_session_endpoint"`
+	Issuer                string   `json:"issuer"`
+	AuthorizationEndpoint string   `json:"authorization_endpoint"`
+	TokenEndpoint         string   `json:"token_endpoint"`
+	UserinfoEndpoint      string   `json:"userinfo_endpoint"`
+	JWKSURI               string   `json:"jwks_uri"`
+	EndSessionEndpoint    string   `json:"end_session_endpoint"`
+	ScopesSupported       []string `json:"scopes_supported,omitempty"`
 }
 
 // OIDCState stores PKCE verifier, state, nonce, and return destination in an encrypted cookie.
@@ -200,11 +202,15 @@ func BuildAuthURL(doc DiscoveryDoc, clientID, redirectURI, state, nonce, codeCha
 	if err != nil {
 		return "", err
 	}
+	scope := "openid profile email groups"
+	if len(doc.ScopesSupported) == 0 || slices.Contains(doc.ScopesSupported, "offline_access") {
+		scope += " offline_access"
+	}
 	q := u.Query()
 	q.Set("response_type", "code")
 	q.Set("client_id", clientID)
 	q.Set("redirect_uri", redirectURI)
-	q.Set("scope", "openid profile email groups")
+	q.Set("scope", scope)
 	q.Set("state", state)
 	q.Set("nonce", nonce)
 	q.Set("code_challenge", codeChallenge)

@@ -3,9 +3,9 @@ package tlsdns
 import (
 	"cmp"
 	"crypto/ed25519"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,12 +32,18 @@ type edgeAuthLoader struct {
 	mu          sync.Mutex
 	lastChecked time.Time
 	cached      edgeAuthState
+
+	refreshMu       sync.Mutex
+	refreshInFlight map[string]*edgeRefreshCall
+	refreshRecent   map[string]edgeRefreshResult
 }
 
 func newEdgeAuthLoader(stateDir string, httpClient *http.Client) *edgeAuthLoader {
 	return &edgeAuthLoader{
-		stateDir: stateDir,
-		oidc:     auth.NewOIDCClient(httpClient),
+		stateDir:        stateDir,
+		oidc:            auth.NewOIDCClient(httpClient),
+		refreshInFlight: make(map[string]*edgeRefreshCall),
+		refreshRecent:   make(map[string]edgeRefreshResult),
 	}
 }
 
@@ -178,7 +184,7 @@ func routeUsesHostCookie(isPlugin bool, route pluginRoute) bool {
 	return isPlugin && route.authCfg != nil && strings.EqualFold(route.authCfg.CookieScope, plugins.EdgeCookieScopeHost)
 }
 
-func callbackURLForRequest(r *http.Request, snap DNSSnapshot, isPlugin bool, route pluginRoute) string {
+func canonicalAuthHost(r *http.Request, snap DNSSnapshot, isPlugin bool, route pluginRoute) string {
 	host := r.Host
 	if !routeUsesHostCookie(isPlugin, route) && strings.TrimSpace(snap.Domain) != "" {
 		host = strings.TrimSpace(snap.Domain)
@@ -186,7 +192,11 @@ func callbackURLForRequest(r *http.Request, snap DNSSnapshot, isPlugin bool, rou
 			host += ":" + port
 		}
 	}
-	return "https://" + host + "/_fleet/auth/callback"
+	return host
+}
+
+func callbackURLForRequest(r *http.Request, snap DNSSnapshot, isPlugin bool, route pluginRoute) string {
+	return "https://" + canonicalAuthHost(r, snap, isPlugin, route) + "/_fleet/auth/callback"
 }
 
 func deviceClaimsFromEdge(peerIP string, devInfo EdgeDeviceInfo, hasDev bool) auth.DeviceClaims {
@@ -315,8 +325,20 @@ func (l *edgeAuthLoader) handleEdgeAuthLogin(w http.ResponseWriter, r *http.Requ
 		writeEdgeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "core edge auth is not configured"})
 		return
 	}
+	retDomain := cmp.Or(strings.TrimSpace(snap.Domain), strings.TrimPrefix(cookieDomain, "."))
+	authHost := canonicalAuthHost(r, snap, isPlugin, route)
+	rawReturnTo := r.URL.Query().Get("return_to")
+	if rawReturnTo == "" && !strings.EqualFold(r.Host, authHost) {
+		rawReturnTo = "https://" + r.Host + "/"
+	}
+	returnTo := auth.ValidateReturnTo(rawReturnTo, retDomain)
+	if !strings.EqualFold(r.Host, authHost) {
+		http.Redirect(w, r, "https://"+authHost+"/_fleet/auth/login?return_to="+url.QueryEscape(returnTo), http.StatusFound)
+		return
+	}
 	doc, err := l.oidc.Discover(r.Context(), st.cfg.Issuer)
 	if err != nil {
+		log.Printf("edge auth: OIDC discovery failed on login: %v", err)
 		writeEdgeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "auth provider unavailable"})
 		return
 	}
@@ -327,22 +349,18 @@ func (l *edgeAuthLoader) handleEdgeAuthLogin(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	retDomain := cmp.Or(strings.TrimSpace(snap.Domain), strings.TrimPrefix(cookieDomain, "."))
-	returnTo := auth.ValidateReturnTo(r.URL.Query().Get("return_to"), retDomain)
-	sealedState, err := auth.SealJSON(st.sessionKey, auth.OIDCState{
+	now := time.Now().UTC()
+	err = appendOIDCStateCookie(w, r, st.sessionKey, auth.OIDCState{
 		State:     stateTok,
 		Nonce:     nonce,
 		Verifier:  verifier,
 		ReturnTo:  returnTo,
-		ExpiresAt: time.Now().UTC().Add(10 * time.Minute).Unix(),
-	})
+		ExpiresAt: now.Add(10 * time.Minute).Unix(),
+	}, now)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name: auth.OIDCStateCookieName, Value: sealedState, Path: "/", MaxAge: 600, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
-	})
 	cbURL := callbackURLForRequest(r, snap, isPlugin, route)
 	authURL, err := auth.BuildAuthURL(doc, st.cfg.ClientID, cbURL, stateTok, nonce, auth.PKCEChallengeS256(verifier))
 	if err != nil {
@@ -350,33 +368,6 @@ func (l *edgeAuthLoader) handleEdgeAuthLogin(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	http.Redirect(w, r, authURL, http.StatusFound)
-}
-
-func validateOIDCCallbackState(w http.ResponseWriter, r *http.Request, sessionKey []byte) (auth.OIDCState, string, bool) {
-	stateCookie, err := r.Cookie(auth.OIDCStateCookieName)
-	if err != nil {
-		http.Error(w, "missing auth state", http.StatusBadRequest)
-		return auth.OIDCState{}, "", false
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name: auth.OIDCStateCookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
-	})
-	var oState auth.OIDCState
-	if err := auth.UnsealJSON(sessionKey, stateCookie.Value, &oState); err != nil || oState.ExpiresAt < time.Now().UTC().Unix() {
-		http.Error(w, "expired or invalid auth state", http.StatusBadRequest)
-		return auth.OIDCState{}, "", false
-	}
-	gotState := strings.TrimSpace(r.URL.Query().Get("state"))
-	if len(gotState) != len(oState.State) || subtle.ConstantTimeCompare([]byte(gotState), []byte(oState.State)) != 1 {
-		http.Error(w, "invalid auth state", http.StatusBadRequest)
-		return auth.OIDCState{}, "", false
-	}
-	code := strings.TrimSpace(r.URL.Query().Get("code"))
-	if code == "" {
-		http.Error(w, "missing authorization code", http.StatusBadRequest)
-		return auth.OIDCState{}, "", false
-	}
-	return oState, code, true
 }
 
 func (l *edgeAuthLoader) handleEdgeAuthCallback(w http.ResponseWriter, r *http.Request, st edgeAuthState, snap DNSSnapshot, cookieDomain, devName, certID string, hostScoped, isPlugin bool, route pluginRoute) {
@@ -390,17 +381,20 @@ func (l *edgeAuthLoader) handleEdgeAuthCallback(w http.ResponseWriter, r *http.R
 	}
 	doc, err := l.oidc.Discover(r.Context(), st.cfg.Issuer)
 	if err != nil {
+		log.Printf("edge auth: OIDC discovery failed on callback: %v", err)
 		writeEdgeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "auth provider unavailable"})
 		return
 	}
 	cbURL := callbackURLForRequest(r, snap, isPlugin, route)
 	tokResp, err := l.oidc.ExchangeCode(r.Context(), doc, st.cfg.ClientID, st.cfg.ClientSecret, cbURL, code, oState.Verifier)
 	if err != nil {
+		log.Printf("edge auth: callback token exchange failed host=%s: %v", r.Host, err)
 		writeEdgeJSON(w, http.StatusBadGateway, map[string]string{"error": "token exchange failed"})
 		return
 	}
 	idClaims, err := l.oidc.VerifyIDToken(r.Context(), doc, st.cfg.ClientID, oState.Nonce, tokResp.IDToken)
 	if err != nil {
+		log.Printf("edge auth: callback ID token verification failed host=%s: %v", r.Host, err)
 		writeEdgeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid ID token"})
 		return
 	}
@@ -443,37 +437,7 @@ type edgeIdentityResult struct {
 	group string
 }
 
-func (l *edgeAuthLoader) maybeRefreshSession(w http.ResponseWriter, r *http.Request, st edgeAuthState, snap DNSSnapshot, hostScoped bool, sess auth.SessionData, now time.Time) (auth.SessionData, bool) {
-	if sess.AccessExpiresAt > now.Unix() || sess.RefreshToken == "" {
-		return sess, true
-	}
-	doc, err := l.oidc.Discover(r.Context(), st.cfg.Issuer)
-	if err != nil {
-		return sess, true
-	}
-	ref, err := l.oidc.RefreshTokens(r.Context(), doc, st.cfg.ClientID, st.cfg.ClientSecret, sess.RefreshToken)
-	if err != nil {
-		return sess, false
-	}
-	if ref.IDToken != "" {
-		if idClaims, vErr := l.oidc.VerifyIDToken(r.Context(), doc, st.cfg.ClientID, "", ref.IDToken); vErr == nil {
-			sess.Email = cmp.Or(idClaims.Email, sess.Email)
-			if len(idClaims.Groups) > 0 {
-				sess.Groups = idClaims.Groups
-			}
-		}
-	}
-	ttl := time.Duration(st.cfg.SessionTTLDays) * 24 * time.Hour
-	sess.RefreshToken = cmp.Or(ref.RefreshToken, sess.RefreshToken)
-	sess.AccessExpiresAt = now.Add(time.Duration(max(ref.ExpiresIn, 300)) * time.Second).Unix()
-	sess.SessionExpiresAt = now.Add(ttl).Unix()
-	if sealed, sErr := auth.SealSession(st.sessionKey, sess); sErr == nil {
-		auth.WriteSessionCookie(w, sealed, effectiveCookieDomain(st.cfg, snap), hostScoped, ttl)
-	}
-	return sess, true
-}
-
-func respondUnauthenticatedEdge(w http.ResponseWriter, r *http.Request, st edgeAuthState, snap DNSSnapshot, isPlugin bool) {
+func respondUnauthenticatedEdge(w http.ResponseWriter, r *http.Request, st edgeAuthState, snap DNSSnapshot, isPlugin bool, route pluginRoute) {
 	loginURL := "/_fleet/auth/login"
 	if wantsJSONAuthError(r, isPlugin) {
 		writeEdgeJSON(w, http.StatusUnauthorized, map[string]string{
@@ -485,7 +449,12 @@ func respondUnauthenticatedEdge(w http.ResponseWriter, r *http.Request, st edgeA
 	retDomain := cmp.Or(strings.TrimSpace(snap.Domain), strings.TrimPrefix(effectiveCookieDomain(st.cfg, snap), "."))
 	fullTarget := "https://" + r.Host + r.URL.RequestURI()
 	retTo := auth.ValidateReturnTo(fullTarget, retDomain)
-	http.Redirect(w, r, loginURL+"?return_to="+url.QueryEscape(retTo), http.StatusFound)
+	authHost := canonicalAuthHost(r, snap, isPlugin, route)
+	target := loginURL + "?return_to=" + url.QueryEscape(retTo)
+	if !strings.EqualFold(r.Host, authHost) {
+		target = "https://" + authHost + target
+	}
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
 func (l *edgeAuthLoader) authenticateBrowserSession(w http.ResponseWriter, r *http.Request, st edgeAuthState, snap DNSSnapshot, devClaims auth.DeviceClaims, certID string, isPlugin bool, route pluginRoute, now time.Time) (auth.IdentityClaims, bool) {
@@ -506,7 +475,10 @@ func (l *edgeAuthLoader) authenticateBrowserSession(w http.ResponseWriter, r *ht
 		sess, ok = l.maybeRefreshSession(w, r, st, snap, hostScoped, sess, now)
 	}
 	if !ok {
-		respondUnauthenticatedEdge(w, r, st, snap, isPlugin)
+		if hasAnySessionCookie(r) {
+			auth.ClearSessionCookies(w, effectiveCookieDomain(st.cfg, snap))
+		}
+		respondUnauthenticatedEdge(w, r, st, snap, isPlugin, route)
 		return auth.IdentityClaims{}, false
 	}
 	if isPlugin && route.authCfg != nil && !hasAnyRequiredGroup(sess.Groups, route.authCfg.Groups) {

@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -193,19 +195,19 @@ func TestEdgeOIDCSSOLanesGroupsScopesAndJWTInjection(t *testing.T) {
 		t.Fatalf("expected 401 JSON with login_url, got %d %q", xhrRec.Code, xhrRec.Body.String())
 	}
 
-	// 3. Browser HTML -> 302 to /_fleet/auth/login -> 302 to IdP -> callback sets SSO cookie.
+	// 3. Browser HTML on parent-scoped subdomain -> 302 to canonical parent /_fleet/auth/login -> 302 to IdP -> callback sets SSO cookie.
 	htmlReq := httptest.NewRequest(http.MethodGet, "https://bigboi.fleet.example.com/studio", nil)
 	htmlReq.Host = "bigboi.fleet.example.com"
 	htmlReq.RemoteAddr = "10.213.0.2:50004"
 	htmlReq.Header.Set("Accept", "text/html")
 	htmlRec := httptest.NewRecorder()
 	proxyHandler.ServeHTTP(htmlRec, htmlReq)
-	if htmlRec.Code != http.StatusFound || !strings.HasPrefix(htmlRec.Header().Get("Location"), "/_fleet/auth/login?") {
-		t.Fatalf("expected 302 to login, got %d %q", htmlRec.Code, htmlRec.Header().Get("Location"))
+	if htmlRec.Code != http.StatusFound || !strings.HasPrefix(htmlRec.Header().Get("Location"), "https://fleet.example.com/_fleet/auth/login?") {
+		t.Fatalf("expected 302 to canonical parent login, got %d %q", htmlRec.Code, htmlRec.Header().Get("Location"))
 	}
 
-	loginReq := httptest.NewRequest(http.MethodGet, "https://bigboi.fleet.example.com"+htmlRec.Header().Get("Location"), nil)
-	loginReq.Host = "bigboi.fleet.example.com"
+	loginReq := httptest.NewRequest(http.MethodGet, htmlRec.Header().Get("Location"), nil)
+	loginReq.Host = "fleet.example.com"
 	loginReq.RemoteAddr = "10.213.0.2:50005"
 	loginRec := httptest.NewRecorder()
 	proxyHandler.ServeHTTP(loginRec, loginReq)
@@ -393,7 +395,360 @@ func TestEdgeAuthExemptsLegacyPocketIDIssuerHostAndLegacyObservability(t *testin
 	obsHTML.Header.Set("Accept", "text/html")
 	obsHTMLRec := httptest.NewRecorder()
 	proxyHandler.ServeHTTP(obsHTMLRec, obsHTML)
-	if obsHTMLRec.Code != http.StatusFound || !strings.HasPrefix(obsHTMLRec.Header().Get("Location"), "/_fleet/auth/login?") {
-		t.Fatalf("expected legacy observability HTML 302 to login, got %d loc=%q", obsHTMLRec.Code, obsHTMLRec.Header().Get("Location"))
+	if obsHTMLRec.Code != http.StatusFound || !strings.HasPrefix(obsHTMLRec.Header().Get("Location"), "https://fleet.example.com/_fleet/auth/login?") {
+		t.Fatalf("expected legacy observability HTML 302 to canonical parent login, got %d loc=%q", obsHTMLRec.Code, obsHTMLRec.Header().Get("Location"))
+	}
+}
+
+func TestEdgeAuthSubdomainLoginRedirectAndMultiStateJar(t *testing.T) {
+	stateDir := t.TempDir()
+	if _, err := EnsureEdgeToken(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := auth.EnsureIdentityKey(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.EnsureSessionKey(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kid = "idp-key-jar"
+	const clientID = "fleet-edge-jar"
+	var idpURL string
+	nonces := make(map[string]string)
+	var noncesMu sync.Mutex
+
+	idpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(auth.DiscoveryDoc{
+				Issuer:                idpURL,
+				AuthorizationEndpoint: idpURL + "/authorize",
+				TokenEndpoint:         idpURL + "/token",
+				JWKSURI:               idpURL + "/jwks",
+				ScopesSupported:       []string{"openid", "profile", "email", "groups", "offline_access"},
+			})
+		case "/jwks":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA",
+					"kid": kid,
+					"use": "sig",
+					"alg": "RS256",
+					"n":   base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes()),
+					"e":   base64.RawURLEncoding.EncodeToString([]byte{1, 0, 1}),
+				}},
+			})
+		case "/token":
+			_ = r.ParseForm()
+			code := r.Form.Get("code")
+			noncesMu.Lock()
+			nonce := nonces[code]
+			noncesMu.Unlock()
+			hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT","kid":"` + kid + `"}`))
+			claims := map[string]any{
+				"iss":       idpURL,
+				"sub":       "user-jar",
+				"aud":       clientID,
+				"nonce":     nonce,
+				"email":     "dat@example.com",
+				"groups":    []string{"admin"},
+				"auth_time": time.Now().Unix(),
+				"exp":       time.Now().Add(time.Hour).Unix(),
+			}
+			cb, _ := json.Marshal(claims)
+			pay := base64.RawURLEncoding.EncodeToString(cb)
+			sum := sha256.Sum256([]byte(hdr + "." + pay))
+			sig, _ := rsa.SignPKCS1v15(rand.Reader, rsaKey, 5, sum[:])
+			_ = json.NewEncoder(w).Encode(auth.OIDCTokenResponse{
+				AccessToken:  "acc",
+				RefreshToken: "ref-1",
+				IDToken:      hdr + "." + pay + "." + base64.RawURLEncoding.EncodeToString(sig),
+				ExpiresIn:    3600,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idpSrv.Close()
+	idpURL = idpSrv.URL
+
+	if _, err := auth.SaveConfig(stateDir, auth.Config{
+		Enabled:      true,
+		Issuer:       idpURL,
+		ClientID:     clientID,
+		CookieDomain: ".fleet.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fleetUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer fleetUpstream.Close()
+
+	pluginDir := filepath.Join(t.TempDir(), "big-boi")
+	_ = os.MkdirAll(pluginDir, 0o755)
+	_ = os.WriteFile(filepath.Join(pluginDir, "manifest.json"), []byte(`{"name":"big-boi","version":"1.0.0","service":{"upstream":"`+fleetUpstream.URL+`"},"edge":{"subdomain":"bigboi","exposure":"mesh_only","auth":{"mode":"sso","cookie_scope":"parent"}}}`), 0o600)
+	if _, err := plugins.Install(stateDir, pluginDir); err != nil {
+		t.Fatal(err)
+	}
+
+	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, newEdgeConnTracker(), nil, func(context.Context) (DNSSnapshot, error) {
+		return DNSSnapshot{
+			Domain:       "fleet.example.com",
+			Enabled:      true,
+			LighthouseIP: "10.213.0.1",
+			ActiveDevices: map[string]EdgeDeviceInfo{
+				"10.213.0.2": {Name: "laptop", IP: "10.213.0.2", Group: "admin", CertID: "cert-1"},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct /_fleet/auth/login on parent-scoped subdomain redirects to canonical parent host without setting state cookie.
+	subLogin := httptest.NewRequest(http.MethodGet, "https://bigboi.fleet.example.com/_fleet/auth/login", nil)
+	subLogin.Host = "bigboi.fleet.example.com"
+	subLogin.RemoteAddr = "10.213.0.2:52001"
+	subRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(subRec, subLogin)
+	if subRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 from subdomain login, got %d", subRec.Code)
+	}
+	if len(subRec.Result().Cookies()) != 0 {
+		t.Fatalf("expected no cookies set on subdomain login bounce, got %+v", subRec.Result().Cookies())
+	}
+	wantLoc := "https://fleet.example.com/_fleet/auth/login?return_to=" + url.QueryEscape("https://bigboi.fleet.example.com/")
+	if subRec.Header().Get("Location") != wantLoc {
+		t.Fatalf("expected Location %q, got %q", wantLoc, subRec.Header().Get("Location"))
+	}
+
+	// 2. Concurrent logins on fleet.example.com append to state jar so first flow still succeeds after second starts.
+	login1 := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/_fleet/auth/login?return_to="+url.QueryEscape("https://bigboi.fleet.example.com/a"), nil)
+	login1.Host = "fleet.example.com"
+	login1.RemoteAddr = "10.213.0.2:52002"
+	rec1 := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(rec1, login1)
+	if rec1.Code != http.StatusFound {
+		t.Fatalf("expected 302 for login1, got %d", rec1.Code)
+	}
+	u1, _ := url.Parse(rec1.Header().Get("Location"))
+	state1 := u1.Query().Get("state")
+	noncesMu.Lock()
+	nonces["code1"] = u1.Query().Get("nonce")
+	noncesMu.Unlock()
+
+	login2 := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/_fleet/auth/login?return_to="+url.QueryEscape("https://fleet.example.com/#chat"), nil)
+	login2.Host = "fleet.example.com"
+	login2.RemoteAddr = "10.213.0.2:52003"
+	for _, c := range rec1.Result().Cookies() {
+		login2.AddCookie(c)
+	}
+	rec2 := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(rec2, login2)
+	if rec2.Code != http.StatusFound {
+		t.Fatalf("expected 302 for login2, got %d", rec2.Code)
+	}
+
+	// Complete login1 using the jar cookie emitted after login2 started.
+	cb1 := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/_fleet/auth/callback?code=code1&state="+url.QueryEscape(state1), nil)
+	cb1.Host = "fleet.example.com"
+	cb1.RemoteAddr = "10.213.0.2:52004"
+	for _, c := range rec2.Result().Cookies() {
+		cb1.AddCookie(c)
+	}
+	cbRec1 := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(cbRec1, cb1)
+	if cbRec1.Code != http.StatusFound || cbRec1.Header().Get("Location") != "https://bigboi.fleet.example.com/a" {
+		t.Fatalf("expected first login callback to succeed via state jar, got %d loc=%q body=%q", cbRec1.Code, cbRec1.Header().Get("Location"), cbRec1.Body.String())
+	}
+}
+
+func TestEdgeAuthRefreshSingleflightCacheAndClearCookie(t *testing.T) {
+	stateDir := t.TempDir()
+	if _, err := EnsureEdgeToken(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := auth.EnsureIdentityKey(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	sessKey, err := auth.EnsureSessionKey(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var idpURL string
+	var tokenCalls atomic.Int32
+	var rejectRefresh atomic.Bool
+	idpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(auth.DiscoveryDoc{
+				Issuer:                idpURL,
+				AuthorizationEndpoint: idpURL + "/authorize",
+				TokenEndpoint:         idpURL + "/token",
+				JWKSURI:               idpURL + "/jwks",
+			})
+		case "/token":
+			n := tokenCalls.Add(1)
+			time.Sleep(25 * time.Millisecond)
+			if rejectRefresh.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+				return
+			}
+			// Simulate strict single-use rotating refresh token: only the first call succeeds with ref-initial.
+			if err := r.ParseForm(); err != nil || r.Form.Get("refresh_token") != "ref-initial" || n > 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(auth.OIDCTokenResponse{
+				AccessToken:  "acc-new",
+				RefreshToken: "ref-rotated",
+				ExpiresIn:    3600,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idpSrv.Close()
+	idpURL = idpSrv.URL
+
+	if _, err := auth.SaveConfig(stateDir, auth.Config{
+		Enabled:      true,
+		Issuer:       idpURL,
+		ClientID:     "fleet-edge-sf",
+		CookieDomain: ".fleet.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fleetUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer fleetUpstream.Close()
+
+	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, newEdgeConnTracker(), nil, func(context.Context) (DNSSnapshot, error) {
+		return DNSSnapshot{
+			Domain:       "fleet.example.com",
+			Enabled:      true,
+			LighthouseIP: "10.213.0.1",
+			ActiveDevices: map[string]EdgeDeviceInfo{
+				"10.213.0.2": {Name: "laptop", IP: "10.213.0.2", Group: "admin", CertID: "cert-1"},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	expiredCookieVal, err := auth.SealSession(sessKey, auth.SessionData{
+		Sub:              "user-1",
+		Email:            "dat@example.com",
+		Groups:           []string{"admin"},
+		AuthTime:         now.Add(-2 * time.Hour).Unix(),
+		DeviceName:       "laptop",
+		DeviceCertID:     "cert-1",
+		RefreshToken:     "ref-initial",
+		AccessExpiresAt:  now.Add(-5 * time.Minute).Unix(),
+		SessionExpiresAt: now.Add(24 * time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fire 8 concurrent requests with the same expired-access session cookie.
+	const nConcurrent = 8
+	var wg sync.WaitGroup
+	codes := make([]int, nConcurrent)
+	hasSetCookie := make([]bool, nConcurrent)
+	for i := range nConcurrent {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/v1/overview", nil)
+			req.Host = "fleet.example.com"
+			req.RemoteAddr = "10.213.0.2:53000"
+			req.Header.Set("Sec-Fetch-Mode", "cors")
+			req.AddCookie(&http.Cookie{Name: auth.CookieNameParent, Value: expiredCookieVal})
+			rec := httptest.NewRecorder()
+			proxyHandler.ServeHTTP(rec, req)
+			codes[idx] = rec.Code
+			for _, c := range rec.Result().Cookies() {
+				if c.Name == auth.CookieNameParent && c.MaxAge > 0 {
+					hasSetCookie[idx] = true
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if got := tokenCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 token refresh call across %d concurrent requests, got %d", nConcurrent, got)
+	}
+	for i := range nConcurrent {
+		if codes[i] != http.StatusOK || !hasSetCookie[i] {
+			t.Fatalf("concurrent request %d failed: code=%d hasSetCookie=%v", i, codes[i], hasSetCookie[i])
+		}
+	}
+
+	// 2. A follow-up request arriving immediately with the old pre-refresh cookie uses the 60s cache.
+	followReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/v1/overview", nil)
+	followReq.Host = "fleet.example.com"
+	followReq.RemoteAddr = "10.213.0.2:53001"
+	followReq.Header.Set("Sec-Fetch-Mode", "cors")
+	followReq.AddCookie(&http.Cookie{Name: auth.CookieNameParent, Value: expiredCookieVal})
+	followRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(followRec, followReq)
+	if followRec.Code != http.StatusOK {
+		t.Fatalf("expected cached refresh 200, got %d", followRec.Code)
+	}
+	if got := tokenCalls.Load(); got != 1 {
+		t.Fatalf("expected cached refresh to avoid extra token call, got %d", got)
+	}
+
+	// 3. A failed refresh clears the dead SSO cookie and caches the failure briefly.
+	rejectRefresh.Store(true)
+	deadCookieVal, err := auth.SealSession(sessKey, auth.SessionData{
+		Sub:              "user-1",
+		DeviceName:       "laptop",
+		DeviceCertID:     "cert-1",
+		RefreshToken:     "ref-dead",
+		AccessExpiresAt:  now.Add(-5 * time.Minute).Unix(),
+		SessionExpiresAt: now.Add(24 * time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range 2 {
+		deadReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/v1/overview", nil)
+		deadReq.Host = "fleet.example.com"
+		deadReq.RemoteAddr = "10.213.0.2:53002"
+		deadReq.Header.Set("Sec-Fetch-Mode", "cors")
+		deadReq.AddCookie(&http.Cookie{Name: auth.CookieNameParent, Value: deadCookieVal})
+		deadRec := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(deadRec, deadReq)
+		if deadRec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401 on dead refresh, got %d", attempt, deadRec.Code)
+		}
+		clearedParent := false
+		for _, c := range deadRec.Result().Cookies() {
+			if c.Name == auth.CookieNameParent && c.MaxAge < 0 {
+				clearedParent = true
+			}
+		}
+		if !clearedParent {
+			t.Fatalf("attempt %d: expected dead %s cookie cleared (MaxAge<0), got %+v", attempt, auth.CookieNameParent, deadRec.Result().Cookies())
+		}
+	}
+	if got := tokenCalls.Load(); got != 2 {
+		t.Fatalf("expected 1 failed refresh call (2 total) with failure cache deduplicating retry, got %d", got)
 	}
 }
