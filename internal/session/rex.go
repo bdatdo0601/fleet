@@ -26,6 +26,8 @@ const (
 	rexCaptureMaxRunes       = 400
 )
 
+var rexChildKillGrace = 5 * time.Second
+
 type rexSession struct {
 	Label     string `json:"label"`
 	SessionID string `json:"session_id"`
@@ -549,14 +551,42 @@ func runRexChild(bin, pathEnv string, args []string, name string, pol Policy, st
 
 	select {
 	case sig := <-sigCh:
-		if cmd.Process != nil {
-			_ = cmd.Process.Signal(sig)
-		}
-		waitErr := <-doneCh
-		_ = waitErr
+		waitInterruptedRexChild(cmd.Process, sig, sigCh, doneCh)
 		return true, fmt.Errorf("interrupted by %s", sig)
 	case runErr := <-doneCh:
 		return false, runErr
+	}
+}
+
+func waitInterruptedRexChild(proc *os.Process, sig os.Signal, sigCh <-chan os.Signal, doneCh <-chan error) {
+	if proc != nil {
+		_ = proc.Signal(sig)
+	}
+	timer := time.NewTimer(rexChildKillGrace)
+	defer timer.Stop()
+	select {
+	case err := <-doneCh:
+		_ = err
+		return
+	case <-sigCh:
+	case <-timer.C:
+	}
+	if proc != nil {
+		_ = proc.Kill()
+	}
+	select {
+	case err := <-doneCh:
+		_ = err
+	case <-time.After(2 * time.Second):
+	}
+}
+
+func pendingSignal(sigCh <-chan os.Signal) (os.Signal, bool) {
+	select {
+	case sig := <-sigCh:
+		return sig, true
+	default:
+		return nil, false
 	}
 }
 
@@ -648,6 +678,11 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 		}
 		args = appendModelArgs(spec.Name, args, model)
 		prompt = ""
+
+		if sig, ok := pendingSignal(sigCh); ok {
+			interrupted = true
+			return signalErr(sig)
+		}
 
 		var runErr error
 		interrupted, runErr = runRexChild(bin, pathEnv, args, name, pol, stateFile, sigCh, stdout, stderr)

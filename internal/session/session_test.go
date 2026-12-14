@@ -264,27 +264,63 @@ func (se *sessionEnv) installFakeRex() string {
 	_ = os.WriteFile(filepath.Join(rexDir, "actions.json"), []byte("[]"), 0o644)
 
 	se.t.Cleanup(func() {
-		raw, err := os.ReadFile(filepath.Join(rexDir, "sessions.json"))
-		if err != nil {
+		pidSet := map[int]struct{}{}
+		if raw, err := os.ReadFile(filepath.Join(rexDir, "sessions.json")); err == nil {
+			var list []struct {
+				PID int `json:"pid"`
+			}
+			if json.Unmarshal(raw, &list) == nil {
+				for _, s := range list {
+					if s.PID > 0 {
+						pidSet[s.PID] = struct{}{}
+					}
+				}
+			}
+		}
+		if raw, err := os.ReadFile(filepath.Join(rexDir, "pids.log")); err == nil {
+			for ln := range strings.SplitSeq(string(raw), "\n") {
+				if pid, err := strconv.Atoi(strings.TrimSpace(ln)); err == nil && pid > 0 {
+					pidSet[pid] = struct{}{}
+				}
+			}
+		}
+		if len(pidSet) == 0 {
 			return
 		}
-		var list []struct {
-			PID int `json:"pid"`
+		pids := make([]int, 0, len(pidSet))
+		for pid := range pidSet {
+			pids = append(pids, pid)
+			_ = syscall.Kill(-pid, syscall.SIGTERM)
+			_ = syscall.Kill(pid, syscall.SIGTERM)
 		}
-		if json.Unmarshal(raw, &list) == nil {
-			for _, s := range list {
-				if s.PID > 0 {
-					_ = exec.Command("kill", "-TERM", fmt.Sprintf("-%d", s.PID)).Run()
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			alive := false
+			for _, pid := range pids {
+				if syscall.Kill(pid, 0) == nil {
+					alive = true
+					break
 				}
+			}
+			if !alive {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		for _, pid := range pids {
+			if syscall.Kill(pid, 0) == nil {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				_ = syscall.Kill(pid, syscall.SIGKILL)
 			}
 		}
 	})
 
 	se.writeExec("rex", fmt.Sprintf(`#!/usr/bin/env python3
-import json, os, signal, subprocess, sys, uuid
+import json, os, signal, subprocess, sys, time, uuid
 from pathlib import Path
 rex_dir = Path(%q)
 sessions_file = rex_dir / "sessions.json"
+pids_file = rex_dir / "pids.log"
 clients_file = rex_dir / "clients.json"
 actions_file = rex_dir / "actions.json"
 args = sys.argv[1:]
@@ -324,6 +360,8 @@ if args and args[0] == "new":
     env = dict(os.environ, REX_SESSION=sid, REX_BLOCK=bid)
     log = open(rex_dir / (sid + ".log"), "a")
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    with open(pids_file, "a") as pf:
+        pf.write(f"{proc.pid}\n")
     sessions = json.loads(sessions_file.read_text())
     sessions.append({"label": label, "session_id": sid, "block_id": bid, "pid": proc.pid, "cwd": cwd})
     sessions_file.write_text(json.dumps(sessions))
@@ -346,10 +384,23 @@ if args and args[0] == "kill":
     kept = []
     for s in json.loads(sessions_file.read_text()):
         if s["session_id"] == sid:
+            pid = s["pid"]
             try:
-                os.killpg(s["pid"], signal.SIGTERM)
+                os.killpg(pid, signal.SIGTERM)
             except OSError:
                 pass
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.02)
+                except OSError:
+                    break
+            else:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
         else:
             kept.append(s)
     sessions_file.write_text(json.dumps(kept))
@@ -2147,4 +2198,72 @@ func BuildHarnessArgsForDir(spec Spec, name, directory, selfBin, resumeID, promp
 		Prompt:    prompt,
 		Policy:    policy,
 	})
+}
+
+func TestRunRexChildForceKillsStubbornChild(t *testing.T) {
+	origGrace := rexChildKillGrace
+	rexChildKillGrace = 120 * time.Millisecond
+	t.Cleanup(func() { rexChildKillGrace = origGrace })
+
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "stubborn.pid")
+	script := filepath.Join(dir, "stubborn.py")
+	body := fmt.Sprintf(`#!/usr/bin/env python3
+import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(%q, "w") as f:
+    f.write(str(os.getpid()))
+while True:
+    time.sleep(0.1)
+`, pidFile)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	var out, errBuf bytes.Buffer
+	type res struct {
+		interrupted bool
+		err         error
+	}
+	resCh := make(chan res, 1)
+	go func() {
+		interrupted, err := runRexChild(script, os.Getenv("PATH"), nil, "stubborn", PolicyAuto, filepath.Join(dir, "state.json"), sigCh, &out, &errBuf)
+		resCh <- res{interrupted: interrupted, err: err}
+	}()
+
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid > 0 {
+				childPID = pid
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if childPID <= 0 {
+		t.Fatal("timed out waiting for stubborn child PID")
+	}
+
+	t.Cleanup(func() {
+		if childPID > 0 {
+			_ = syscall.Kill(childPID, syscall.SIGKILL)
+		}
+	})
+
+	sigCh <- syscall.SIGTERM
+	select {
+	case r := <-resCh:
+		if !r.interrupted || r.err == nil {
+			t.Fatalf("expected interrupted=true and error, got interrupted=%v err=%v", r.interrupted, r.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runRexChild hung instead of force-killing SIGTERM-ignoring child")
+	}
+
+	if err := syscall.Kill(childPID, 0); err == nil {
+		t.Fatalf("expected stubborn child pid %d to be dead after runRexChild returned", childPID)
+	}
 }

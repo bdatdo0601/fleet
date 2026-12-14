@@ -166,8 +166,18 @@ func runOwnerPhase(cio *IO, stamp string, node client.NodeConfig, _ core.SyncRes
 	}
 }
 
+func uninstallLegacySystemDaemons(cio *IO, stamp string) {
+	if system.DaemonInstalled(paths.SlackerLabel) || system.LaunchdLoaded(paths.SlackerLabel) {
+		if err := system.UninstallDaemon(paths.SlackerLabel); err != nil {
+			cio.printf("%s legacy %s uninstall warning: %v\n", stamp, paths.SlackerLabel, err)
+		} else {
+			cio.printf("%s uninstalled legacy %s\n", stamp, paths.SlackerLabel)
+		}
+	}
+}
+
 func uninstallLegacyOwnerAgents(cio *IO, stamp, owner string) {
-	for _, legacyLabel := range []string{paths.AgentWorkerLabel, paths.AgentRelayLabel, paths.LegacySandboxAgentLabel} {
+	for _, legacyLabel := range []string{paths.AgentWorkerLabel, paths.AgentRelayLabel, paths.LegacySandboxAgentLabel, paths.SlackerWorkerLabel} {
 		if removed, uErr := system.UninstallUserAgentForOwner(owner, legacyLabel); uErr != nil {
 			cio.printf("%s legacy %s uninstall warning: %v\n", stamp, legacyLabel, uErr)
 		} else if removed {
@@ -351,7 +361,6 @@ func restartStaleOwnerAgents(cio *IO, stamp, owner string) bool {
 		name  string
 	}{
 		{paths.NodeLabel, "fleet-node"},
-		{paths.SlackerWorkerLabel, "slacker-worker"},
 	} {
 		if restarted, rErr := system.RestartStaleUserAgent(owner, item.label, paths.InstalledBinaryPath()); rErr != nil {
 			cio.printf("%s %s restart warning: %v\n", stamp, item.name, rErr)

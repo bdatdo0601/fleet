@@ -167,6 +167,7 @@ type Hose struct {
 	httpEgress     map[string]int64
 	storeOps       map[string]int64
 	storeDurSec    map[string]float64
+	lastCounterTS  map[string]int64
 }
 
 type httpPostResult struct {
@@ -303,6 +304,7 @@ func NewHose(opts HoseOpts) *Hose {
 		httpEgress:     map[string]int64{},
 		storeOps:       map[string]int64{},
 		storeDurSec:    map[string]float64{},
+		lastCounterTS:  map[string]int64{},
 	}
 	go h.runLoop()
 	return h

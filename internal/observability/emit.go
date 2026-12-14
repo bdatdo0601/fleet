@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -46,7 +47,21 @@ func formatPromLabels(pairs ...string) string {
 }
 
 func appendPromFloat(lines []string, metric string, val float64, tsMS int64, labels ...string) []string {
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		val = 0
+	}
 	return append(lines, fmt.Sprintf("%s%s %s %d", metric, formatPromLabels(labels...), strconv.FormatFloat(val, 'f', -1, 64), tsMS))
+}
+
+func (h *Hose) nextCounterTSMS(seriesKey string, nowMS int64) int64 {
+	if h.lastCounterTS == nil {
+		h.lastCounterTS = map[string]int64{}
+	}
+	if prev := h.lastCounterTS[seriesKey]; nowMS <= prev {
+		nowMS = prev + 1
+	}
+	h.lastCounterTS[seriesKey] = nowMS
+	return nowMS
 }
 
 func appendPromInt(lines []string, metric string, val int64, tsMS int64, labels ...string) []string {
@@ -354,9 +369,9 @@ func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 	localStr := boolLabel(rec.IsLocal)
 	fallbackStr := boolLabel(rec.IsFallback)
 
-	tsMS := h.nowFn().UTC().UnixMilli()
+	logTSMS := h.nowFn().UTC().UnixMilli()
 	if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(rec.CreatedAt)); err == nil {
-		tsMS = parsed.UTC().UnixMilli()
+		logTSMS = parsed.UTC().UnixMilli()
 	}
 
 	key := strings.Join([]string{lane, module, stream, callKind, model, provider, upstreamProvider, status, localStr, fallbackStr}, "\x00")
@@ -365,6 +380,8 @@ func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 	isErr := status != "ok"
 
 	h.counterMu.Lock()
+	metricTSMS := h.nextCounterTSMS("inf\x00"+key, logTSMS)
+	histTSMS := h.nextCounterTSMS("infhist\x00"+histKey, logTSMS)
 	h.infCalls[key]++
 	callsTotal := h.infCalls[key]
 	h.infCostUSD[key] += max(rec.CostUSD, 0.0)
@@ -399,30 +416,30 @@ func (h *Hose) RecordInferenceCall(rec telemetry.InferenceCall) {
 		"is_fallback", fallbackStr,
 	}
 	lines := make([]string, 0, 32)
-	lines = appendPromInt(lines, "fleet_inference_calls_total", callsTotal, tsMS, labels...)
-	lines = appendPromFloat(lines, "fleet_inference_cost_usd_total", costTotal, tsMS, labels...)
-	lines = appendPromFloat(lines, "fleet_inference_call_cost_usd", max(rec.CostUSD, 0.0), tsMS, labels...)
-	lines = appendPromInt(lines, "fleet_inference_call_duration_ms", durMS, tsMS, labels...)
-	lines = appendPromInt(lines, "fleet_inference_last_duration_ms", durMS, tsMS, labels...)
+	lines = appendPromInt(lines, "fleet_inference_calls_total", callsTotal, metricTSMS, labels...)
+	lines = appendPromFloat(lines, "fleet_inference_cost_usd_total", costTotal, metricTSMS, labels...)
+	lines = appendPromFloat(lines, "fleet_inference_call_cost_usd", max(rec.CostUSD, 0.0), metricTSMS, labels...)
+	lines = appendPromInt(lines, "fleet_inference_call_duration_ms", durMS, metricTSMS, labels...)
+	lines = appendPromInt(lines, "fleet_inference_last_duration_ms", durMS, metricTSMS, labels...)
 	if rec.TTFTMS > 0 {
-		lines = appendPromInt(lines, "fleet_inference_last_ttft_ms", rec.TTFTMS, tsMS, labels...)
+		lines = appendPromInt(lines, "fleet_inference_last_ttft_ms", rec.TTFTMS, metricTSMS, labels...)
 	}
 	if isErr {
-		lines = appendPromInt(lines, "fleet_inference_errors_total", errTotal, tsMS, labels...)
+		lines = appendPromInt(lines, "fleet_inference_errors_total", errTotal, metricTSMS, labels...)
 	}
-	lines = appendPromInt(lines, "fleet_inference_tokens_total", promptTotal, tsMS, appendExtraLabel(labels, "token_type", "prompt")...)
-	lines = appendPromInt(lines, "fleet_inference_tokens_total", cachedTotal, tsMS, appendExtraLabel(labels, "token_type", "cached")...)
-	lines = appendPromInt(lines, "fleet_inference_tokens_total", completionTotal, tsMS, appendExtraLabel(labels, "token_type", "completion")...)
-	lines = appendPromInt(lines, "fleet_inference_tokens_total", reasoningTotal, tsMS, appendExtraLabel(labels, "token_type", "reasoning")...)
+	lines = appendPromInt(lines, "fleet_inference_tokens_total", promptTotal, metricTSMS, appendExtraLabel(labels, "token_type", "prompt")...)
+	lines = appendPromInt(lines, "fleet_inference_tokens_total", cachedTotal, metricTSMS, appendExtraLabel(labels, "token_type", "cached")...)
+	lines = appendPromInt(lines, "fleet_inference_tokens_total", completionTotal, metricTSMS, appendExtraLabel(labels, "token_type", "completion")...)
+	lines = appendPromInt(lines, "fleet_inference_tokens_total", reasoningTotal, metricTSMS, appendExtraLabel(labels, "token_type", "reasoning")...)
 
 	histLabels := []string{"lane", lane, "module", module, "stream", stream, "model", model, "provider", provider}
-	lines = appendHistogramLines(lines, "fleet_inference_duration_ms", inferenceDurBoundsMS, durBuckets, durSum, durCount, tsMS, histLabels...)
+	lines = appendHistogramLines(lines, "fleet_inference_duration_ms", inferenceDurBoundsMS, durBuckets, durSum, durCount, histTSMS, histLabels...)
 	if rec.TTFTMS > 0 {
-		lines = appendHistogramLines(lines, "fleet_inference_ttft_ms", inferenceTTFTBoundsMS, ttftBuckets, ttftSum, ttftCount, tsMS, histLabels...)
+		lines = appendHistogramLines(lines, "fleet_inference_ttft_ms", inferenceTTFTBoundsMS, ttftBuckets, ttftSum, ttftCount, histTSMS, histLabels...)
 	}
 	h.PushMetricLine(strings.Join(lines, "\n"))
 
-	h.emitInferenceCallLog(tsMS, lane, module, stream, callKind, provider, model, status, rec)
+	h.emitInferenceCallLog(logTSMS, lane, module, stream, callKind, provider, model, status, rec)
 }
 
 func observeHistogram(
@@ -536,10 +553,9 @@ func (h *Hose) RecordHTTPRequest(ev HTTPMetricEvent) {
 	subdomain := cmp.Or(strings.TrimSpace(ev.Subdomain), "root")
 	method := cmp.Or(strings.ToUpper(strings.TrimSpace(ev.Method)), "GET")
 	statusClass := fmt.Sprintf("%dxx", max(ev.StatusCode, 200)/100)
-	tsMS := h.nowFn().UTC().UnixMilli()
-
 	key := strings.Join([]string{service, subdomain, method, statusClass}, "\x00")
 	h.counterMu.Lock()
+	tsMS := h.nextCounterTSMS("http\x00"+key, h.nowFn().UTC().UnixMilli())
 	h.httpReqs[key]++
 	reqs := h.httpReqs[key]
 	h.httpDurSec[key] += max(ev.Duration.Seconds(), 0.0)
@@ -577,11 +593,13 @@ func (h *Hose) RecordPluginStoreOp(ev PluginStoreOpEvent) {
 	if errMsg != "" {
 		status = "error"
 	}
-	tsMS := h.nowFn().UTC().UnixMilli()
+	nowMS := h.nowFn().UTC().UnixMilli()
 
 	opsKey := strings.Join([]string{plugin, collection, action, changedStr, status}, "\x00")
 	durKey := strings.Join([]string{plugin, collection, action, status}, "\x00")
 	h.counterMu.Lock()
+	opsTS := h.nextCounterTSMS("store\x00"+opsKey, nowMS)
+	durTS := h.nextCounterTSMS("storedur\x00"+durKey, nowMS)
 	h.storeOps[opsKey]++
 	opsTotal := h.storeOps[opsKey]
 	h.storeDurSec[durKey] += max(ev.Duration.Seconds(), 0.0)
@@ -593,14 +611,14 @@ func (h *Hose) RecordPluginStoreOp(ev PluginStoreOpEvent) {
 		lines,
 		"fleet_plugin_store_ops_total",
 		opsTotal,
-		tsMS,
+		opsTS,
 		"plugin", plugin, "collection", collection, "action", action, "changed", changedStr, "status", status,
 	)
 	lines = appendPromFloat(
 		lines,
 		"fleet_plugin_store_op_duration_seconds_sum",
 		durSum,
-		tsMS,
+		durTS,
 		"plugin", plugin, "collection", collection, "action", action, "status", status,
 	)
 	h.PushMetricLine(strings.Join(lines, "\n"))
@@ -611,7 +629,7 @@ func (h *Hose) RecordPluginStoreOp(ev PluginStoreOpEvent) {
 	}
 	if status == "error" {
 		h.EmitLog(LogEntry{
-			Time:    time.UnixMilli(tsMS).UTC().Format(time.RFC3339Nano),
+			Time:    time.UnixMilli(nowMS).UTC().Format(time.RFC3339Nano),
 			Msg:     fmt.Sprintf("plugin store %s %s failed: %s", action, subject, errMsg),
 			Service: "plugin-store",
 			Source:  "plugin_store",
@@ -622,7 +640,7 @@ func (h *Hose) RecordPluginStoreOp(ev PluginStoreOpEvent) {
 		})
 	} else if ev.Changed {
 		h.EmitLog(LogEntry{
-			Time:    time.UnixMilli(tsMS).UTC().Format(time.RFC3339Nano),
+			Time:    time.UnixMilli(nowMS).UTC().Format(time.RFC3339Nano),
 			Msg:     fmt.Sprintf("plugin store %s %s", action, subject),
 			Service: "plugin-store",
 			Source:  "plugin_store",
