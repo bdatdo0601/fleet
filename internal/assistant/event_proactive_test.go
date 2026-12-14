@@ -2454,4 +2454,7 @@ func TestBigBoiGitHubEventsTriageAndNotifyMatching(t *testing.T) {
 	if !notifyJobMatchesSourceToken("github", "bigboi.github.pr.merged", "plugin:big-boi") {
 		t.Fatal("expected notifyJobMatchesSourceToken to match bigboi.github.pr.merged for github token")
 	}
+	if !isFastTriageCategoryOrType([]events.Event{{Type: "bigboi.github.pr.opened"}}, "other", "info") {
+		t.Fatal("expected isFastTriageCategoryOrType to match bigboi.github.pr.opened")
+	}
 }

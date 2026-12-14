@@ -210,7 +210,7 @@ func (e *Engine) buildBuiltinSchedules(cfg Config, now time.Time) []BuiltinSched
 			lastRun = formatTimerUTC(lastTime)
 			nextRun = formatTimerUTC(lastTime.Add(time.Duration(intervalSec) * time.Second))
 		}
-		target := cmp.Or(strings.TrimSpace(ps.URL), "GitHub API")
+		target := cmp.Or(strings.TrimSpace(ps.URL), strings.TrimSpace(ps.Name), ps.Kind, "pull source")
 		if ps.Kind == "assistant" {
 			target = "Assistant Prompt"
 		}

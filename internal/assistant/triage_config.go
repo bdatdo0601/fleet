@@ -203,7 +203,7 @@ func isFastTriageCategoryOrType(evs []events.Event, category, sev string) bool {
 		return true
 	}
 	for _, ev := range evs {
-		evType := strings.ToLower(strings.TrimSpace(ev.Type))
+		evType := normalizeGitHubEventType(ev.Type)
 		if strings.HasPrefix(evType, "github.") ||
 			strings.HasPrefix(evType, "agent.") ||
 			strings.Contains(evType, "email") ||

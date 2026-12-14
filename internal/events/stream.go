@@ -720,9 +720,9 @@ func streamItemID(ev Event, ts string) string {
 func defaultStreamPublicKind(evType string) string {
 	lower := canonicalGitHubStreamType(evType)
 	switch lower {
-	case "github.pr.merged", "bigboi.github.pr.merged":
+	case "github.pr.merged":
 		return "github.pr.merged"
-	case "github.release", "github.release.published", "bigboi.github.release":
+	case "github.release", "github.release.published":
 		return "github.release.published"
 	case "bigboi.post.published", "blog.published":
 		return "blog.published"
@@ -743,11 +743,11 @@ func streamTypeDisplayLabel(kind string) string {
 	raw := strings.TrimSpace(kind)
 	lower := canonicalGitHubStreamType(raw)
 	switch lower {
-	case "github.pr.merged", "bigboi.github.pr.merged":
+	case "github.pr.merged":
 		return "Shipped"
-	case "github.release", "github.release.published", "bigboi.github.release":
+	case "github.release", "github.release.published":
 		return "Release"
-	case "github.push", "bigboi.github.push":
+	case "github.push":
 		return "Code Update"
 	case "thought.posted", "bluesky.post", "x.post", "bigboi.thought.posted", "bigboi.bluesky.posted", "bigboi.x.posted":
 		return "Note"
@@ -763,11 +763,11 @@ func streamTypeDisplayLabel(kind string) string {
 		return "Update"
 	}
 	switch {
-	case strings.HasPrefix(lower, "github.pr.") || strings.HasPrefix(lower, "bigboi.github.pr."):
+	case strings.HasPrefix(lower, "github.pr."):
 		return "Pull Request"
-	case strings.HasPrefix(lower, "github.release.") || strings.HasPrefix(lower, "bigboi.github.release."):
+	case strings.HasPrefix(lower, "github.release."):
 		return "Release"
-	case strings.HasPrefix(lower, "github.issue.") || strings.HasPrefix(lower, "bigboi.github.issue."):
+	case strings.HasPrefix(lower, "github.issue."):
 		return "Issue"
 	case strings.HasPrefix(lower, "rss."):
 		return "Reading"
@@ -814,11 +814,11 @@ func formatStreamTitleAndSummary(ev Event, env StreamEventEnv, displaySource str
 	rawSummary := strings.TrimSpace(ev.Summary)
 
 	switch {
-	case strings.HasPrefix(effType, "github.pr.") || strings.HasPrefix(effType, "bigboi.github.pr."):
+	case strings.HasPrefix(effType, "github.pr."):
 		if m := streamGHPRTitleRe.FindStringSubmatch(rawTitle); len(m) == 4 {
 			num := m[1]
 			verb := strings.ToLower(m[2])
-			if effType == "github.pr.merged" || effType == "bigboi.github.pr.merged" || verb == "merged" {
+			if effType == "github.pr.merged" || verb == "merged" {
 				verb = "Merged"
 			} else {
 				verb = capitalizeStreamWord(verb)
@@ -832,7 +832,7 @@ func formatStreamTitleAndSummary(ev Event, env StreamEventEnv, displaySource str
 		title := cleanStreamHeadline(stripStreamConventionalPrefix(cmp.Or(env.PRTitle, rawTitle)))
 		return title, cleanStreamSummary(rawSummary, title)
 
-	case strings.HasPrefix(effType, "github.release") || strings.HasPrefix(effType, "bigboi.github.release"):
+	case strings.HasPrefix(effType, "github.release"):
 		title := cleanStreamHeadline(rawTitle)
 		if m := streamGHReleaseTitleRe.FindStringSubmatch(rawTitle); len(m) == 3 {
 			version := collapseStreamWhitespace(m[1])

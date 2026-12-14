@@ -27,7 +27,7 @@ const (
 // EventMuteRule suppresses or snoozes proactive batching for matching event types, subjects, or actors.
 type EventMuteRule struct {
 	ID        string `json:"id"`
-	Pattern   string `json:"pattern,omitempty"` // event type prefix, e.g. "github.push"
+	Pattern   string `json:"pattern,omitempty"` // event type prefix, e.g. "bigboi.github.push"
 	Subject   string `json:"subject,omitempty"` // exact subject or prefix*, e.g. "slack:work:C123*"
 	Actor     string `json:"actor,omitempty"`   // exact actor match (case-insensitive)
 	Until     string `json:"until,omitempty"`   // RFC3339 expiry; empty means permanent mute
@@ -171,12 +171,6 @@ func eventSalienceWeight(cfg EventProactiveConfig, ev events.Event) float64 {
 	}
 	if w, ok := defaultSalienceWeights[normalizeGitHubEventType(evType)]; ok {
 		return w
-	}
-	if strings.HasPrefix(evType, "github.notification.") {
-		if ev.Severity == "warn" || ev.Severity == "error" {
-			return 2.5
-		}
-		return 1.5
 	}
 	switch ev.Severity {
 	case "error":
