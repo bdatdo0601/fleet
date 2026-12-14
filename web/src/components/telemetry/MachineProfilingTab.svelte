@@ -116,22 +116,22 @@
 </Card>
 
 <div class="mb-4 grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3">
-  <Card>
-    <div class="text-[12px] font-medium text-text-soft">Reporting Hosts</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] text-text">
+  <Card className="border-l-[3px] border-l-info-text">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Reporting Hosts</div>
+    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
       {sum.reporting_count} / {sum.machine_count}
     </div>
-    <div class="mt-2 text-[11.5px] text-text-soft">
+    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
       {sum.online_count} online · {sum.total_fleet_binaries} binaries
     </div>
   </Card>
 
   <Card>
-    <div class="text-[12px] font-medium text-text-soft">Fleet RSS Footprint</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] text-text">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Fleet RSS Footprint</div>
+    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
       {formatBytes(sum.total_fleet_rss_bytes)}
     </div>
-    <div class="mt-2 text-[11.5px] text-text-soft">
+    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
       avg {formatCpuPct(sum.avg_fleet_cpu_host_pct)} host CPU
       {#if sum.hottest_mem_device}
         · top {sum.hottest_mem_device}
@@ -140,26 +140,26 @@
   </Card>
 
   <Card>
-    <div class="text-[12px] font-medium text-text-soft">Browser RSS Footprint</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] text-text">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Browser RSS Footprint</div>
+    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
       {formatBytes(sum.total_browser_rss_bytes)}
     </div>
-    <div class="mt-2 text-[11.5px] text-text-soft">
+    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
       {sum.total_browser_processes} browser process(es)
     </div>
   </Card>
 
-  <Card>
-    <div class="text-[12px] font-medium text-text-soft">Fleet Processes &amp; Orphans</div>
+  <Card className={sum.total_orphan_processes > 0 ? 'border-l-[3px] border-l-danger-text' : 'border-l-[3px] border-l-ok-text'}>
+    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Fleet Processes &amp; Orphans</div>
     <div class="mt-1 flex items-center gap-2">
-      <span class="font-mono text-[24px] font-bold tracking-[-0.02em] text-text">{sum.total_fleet_processes}</span>
+      <span class="font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">{sum.total_fleet_processes}</span>
       {#if sum.total_orphan_processes > 0}
         <Badge text={`${sum.total_orphan_processes} orphan`} variant="danger" />
       {:else}
         <Badge text="0 orphan" variant="ok" />
       {/if}
     </div>
-    <div class="mt-2 text-[11.5px] text-text-soft">
+    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
       {#if sum.hottest_cpu_device}
         hottest CPU {sum.hottest_cpu_device}
       {:else}

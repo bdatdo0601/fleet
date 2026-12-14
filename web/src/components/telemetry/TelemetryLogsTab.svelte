@@ -1,18 +1,14 @@
 <script lang="ts">
-  import { relTime } from '../../lib/api';
-  import { getStringProp, type JsonObject } from '../../lib/decode';
+  import { untrack } from 'svelte';
+  import { buildLogRowKey, LOG_TABLE_GRID_CLS } from '../../lib/logStream';
   import { healthBadgeVariant, type LogsExplorer, type LogsWindow } from '../../lib/telemetry';
-  import {
-    CODE_PRE_CLS,
-    INPUT_CLS,
-    SELECT_CLS,
-  } from '../../lib/uiClasses';
+  import { INPUT_CLS, SELECT_CLS } from '../../lib/uiClasses';
+  import { computeVirtualWindow } from '../../lib/virtualList';
   import Badge from '../Badge.svelte';
-  import CopyButton from '../CopyButton.svelte';
-  import Section from '../Section.svelte';
   import Card from '../ui/Card.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
   import FilterChips from '../ui/FilterChips.svelte';
+  import LogRowCard from './LogRowCard.svelte';
 
   interface Props {
     logs: LogsExplorer;
@@ -65,7 +61,15 @@
 
   let draftQuery = $state('');
   let lastSyncedQuery = $state('');
-  let expandedKey = $state<string | null>(null);
+  let expandedKeys = $state<Set<string>>(new Set());
+  let statsExpanded = $state(false);
+  let scrollEl = $state<HTMLDivElement | null>(null);
+  let scrollTop = $state(0);
+  let viewportHeight = $state(560);
+  let isMobile = $state(false);
+  let heightVersion = $state(0);
+
+  const rowHeights = new Map<string, number>();
 
   $effect(() => {
     if (queryText !== lastSyncedQuery) {
@@ -86,48 +90,162 @@
     return out;
   });
 
-  function rowTime(row: JsonObject) {
-    return (
-      getStringProp(row, '_time') ||
-      getStringProp(row, 'timestamp') ||
-      getStringProp(row, 'created_at')
-    );
+  const rowKeys = $derived.by(() => {
+    const keys = new Array<string>(logs.rows.length);
+
+    for (let i = 0; i < logs.rows.length; i += 1) {
+      keys[i] = buildLogRowKey(logs.rows[i], i);
+    }
+
+    return keys;
+  });
+
+  const collapsedEstimate = $derived(isMobile ? 56 : 34);
+  const expandedEstimate = $derived(isMobile ? 200 : 164);
+
+  const virtualWindow = $derived.by(() => {
+    void heightVersion;
+
+    return computeVirtualWindow({
+      keys: rowKeys,
+      expandedKeys,
+      heights: rowHeights,
+      scrollTop,
+      viewportHeight,
+      collapsedEstimate,
+      expandedEstimate,
+      overscan: 8,
+    });
+  });
+
+  const visibleEntries = $derived.by(() => {
+    const slice = logs.rows.slice(virtualWindow.startIndex, virtualWindow.endIndex);
+
+    return slice.map((row, offset) => {
+      const idx = virtualWindow.startIndex + offset;
+
+      return {
+        row,
+        key: rowKeys[idx] || buildLogRowKey(row, idx),
+      };
+    });
+  });
+
+  const visibleStats = $derived(statsExpanded ? logs.stats : logs.stats.slice(0, 8));
+
+  $effect(() => {
+    const activeSet = new Set(rowKeys);
+
+    untrack(() => {
+      for (const k of rowHeights.keys()) {
+        if (!activeSet.has(k)) {
+          rowHeights.delete(k);
+        }
+      }
+    });
+  });
+
+  $effect(() => {
+    if (!scrollEl) {
+      return;
+    }
+
+    const syncMetrics = () => {
+      if (!scrollEl) {
+        return;
+      }
+
+      if (scrollEl.clientHeight > 0) {
+        viewportHeight = scrollEl.clientHeight;
+      }
+
+      isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+    };
+
+    syncMetrics();
+
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+
+    const observer = new ResizeObserver(syncMetrics);
+
+    observer.observe(scrollEl);
+
+    return () => {
+      observer.disconnect();
+    };
+  });
+
+  function measureRowHeight(key: string, node: HTMLElement) {
+    const recordHeight = (height: number) => {
+      const rounded = Math.ceil(height);
+
+      if (rounded > 0 && rowHeights.get(key) !== rounded) {
+        rowHeights.set(key, rounded);
+        heightVersion += 1;
+      }
+    };
+
+    recordHeight(node.getBoundingClientRect().height || node.offsetHeight);
+
+    if (typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        recordHeight(entry.contentRect.height);
+      }
+    });
+
+    observer.observe(node);
+
+    return () => {
+      observer.disconnect();
+    };
   }
 
-  function rowLevel(row: JsonObject) {
-    return getStringProp(row, 'level') || getStringProp(row, 'status') || 'info';
+  function toggleRow(key: string) {
+    const next = new Set(expandedKeys);
+
+    if (next.has(key)) {
+      next.delete(key);
+    } else {
+      next.add(key);
+    }
+
+    expandedKeys = next;
   }
 
-  function rowService(row: JsonObject) {
-    return getStringProp(row, 'service') || getStringProp(row, 'source') || 'fleet';
-  }
+  function handleScroll() {
+    if (!scrollEl) {
+      return;
+    }
 
-  function rowMessage(row: JsonObject) {
-    return (
-      getStringProp(row, '_msg') ||
-      getStringProp(row, 'message') ||
-      getStringProp(row, 'msg') ||
-      getStringProp(row, 'error') ||
-      JSON.stringify(row)
-    );
-  }
+    scrollTop = scrollEl.scrollTop;
 
-  function rowKey(row: JsonObject, idx: number) {
-    return `${idx}-${rowTime(row)}-${rowService(row)}`;
-  }
-
-  function prettyJson(row: JsonObject) {
-    return JSON.stringify(row, null, 2);
+    if (scrollEl.clientHeight > 0 && scrollEl.clientHeight !== viewportHeight) {
+      viewportHeight = scrollEl.clientHeight;
+    }
   }
 
   function handleSubmit(ev: SubmitEvent) {
     ev.preventDefault();
     onSubmitQuery(draftQuery.trim());
   }
+
+  function appendFieldFilter(expr: string) {
+    const base = draftQuery.trim();
+    const next = base ? `${base} AND ${expr}` : expr;
+
+    draftQuery = next;
+    onSubmitQuery(next);
+  }
 </script>
 
-<Card as="section" className="mb-4">
-  <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+<Card as="section" className="mb-3.5">
+  <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
     <FilterChips
       items={windowOptions}
       active={win}
@@ -144,7 +262,7 @@
   </div>
 
   {#if sourceOptions.length > 1}
-    <div class="mb-3">
+    <div class="mb-2.5">
       <FilterChips
         items={sourceOptions}
         active={source}
@@ -209,25 +327,22 @@
     {/if}
   </form>
 
-  {#if logs.query}
-    <div class="mt-2 font-mono text-[11.5px] text-text-soft">
-      Query: {logs.query}
-    </div>
-  {/if}
-</Card>
-
-{#if logs.stats.length > 0}
-  <Section title="Log Volume Breakdown" subtitle="Top stream counts by service, plugin, and severity in this window">
-    <div class="flex flex-wrap gap-2">
-      {#each logs.stats as bucket (`${bucket.service}-${bucket.plugin || ''}-${bucket.level}`)}
+  {#if logs.stats.length > 0}
+    <div class="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-border-subtle/70 pt-2.5">
+      <span class="mr-1 text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">
+        Streams
+      </span>
+      {#each visibleStats as bucket (`${bucket.service}-${bucket.plugin || ''}-${bucket.level}`)}
         <button
           type="button"
-          class="inline-flex cursor-pointer items-center gap-2 rounded-[8px] border border-border bg-surface px-2.5 py-1.5 text-[12px] text-text transition-colors hover:border-accent"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border border-border-subtle bg-surface-alt px-2 py-0.5 text-[11.5px] text-text transition-colors hover:border-accent"
           onclick={() => {
             onSelectService(bucket.service);
+
             if (bucket.plugin) {
               onSelectPlugin(bucket.plugin);
             }
+
             if (bucket.level) {
               onSelectLevel(bucket.level);
             }
@@ -238,77 +353,95 @@
             <span class="font-mono text-text-soft">/{bucket.plugin}</span>
           {/if}
           <Badge text={bucket.level || 'info'} variant={healthBadgeVariant(bucket.level || 'info')} />
-          <span class="font-mono text-text-muted">{bucket.rows.toLocaleString()}</span>
+          <span class="font-mono tabular-nums text-text-muted">{bucket.rows.toLocaleString()}</span>
         </button>
       {/each}
-    </div>
-  </Section>
-{/if}
-
-<Section title="Log Events" subtitle={`${logs.rows.length} matching records in VictoriaLogs`}>
-  {#if logs.rows.length === 0}
-    <EmptyState description="No matching log records found for this query and time window." />
-  {:else}
-    <div class="flex flex-col gap-2">
-      {#each logs.rows as row, idx (rowKey(row, idx))}
-        {@const key = rowKey(row, idx)}
-        {@const expanded = expandedKey === key}
-        {@const ts = rowTime(row)}
-        {@const lvl = rowLevel(row)}
-        {@const svc = rowService(row)}
-        {@const plg = getStringProp(row, 'plugin')}
-        {@const src = getStringProp(row, 'source')}
-        <Card padding="compact">
-          <div class="flex flex-wrap items-start justify-between gap-2">
-            <button
-              type="button"
-              class="flex min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-2 border-0 bg-transparent p-0 text-left"
-              aria-expanded={expanded}
-              onclick={() => {
-                expandedKey = expanded ? null : key;
-              }}
-            >
-              <span class="font-mono text-[11.5px] text-text-soft whitespace-nowrap">
-                {ts ? relTime(ts) : '—'}
-              </span>
-              <Badge text={lvl} variant={healthBadgeVariant(lvl)} />
-              <span class="font-mono text-[12px] font-semibold text-text">{svc}</span>
-              {#if plg}
-                <Badge text={plg} variant="neutral" />
-              {/if}
-              {#if src}
-                <span class="font-mono text-[11.5px] text-text-soft">{src}</span>
-              {/if}
-              <span class="min-w-0 flex-1 truncate font-mono text-[12px] text-text-muted">
-                {rowMessage(row)}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              class="btn btn-sm"
-              onclick={() => {
-                expandedKey = expanded ? null : key;
-              }}
-            >
-              {expanded ? 'Hide' : 'Inspect'}
-            </button>
-          </div>
-
-          {#if expanded}
-            {@const rawJson = prettyJson(row)}
-            <div class="mt-2 border-t border-border-subtle pt-2">
-              <div class="mb-1.5 flex items-center justify-between gap-2">
-                <span class="font-mono text-[11.5px] text-text-soft">
-                  {ts || 'Timestamp unavailable'}
-                </span>
-                <CopyButton text={rawJson} label="Copy JSON" />
-              </div>
-              <pre class={`${CODE_PRE_CLS} max-h-[320px] overflow-auto`}>{rawJson}</pre>
-            </div>
-          {/if}
-        </Card>
-      {/each}
+      {#if logs.stats.length > 8}
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => {
+            statsExpanded = !statsExpanded;
+          }}
+        >
+          {statsExpanded ? 'Show fewer' : `+${logs.stats.length - 8} more`}
+        </button>
+      {/if}
     </div>
   {/if}
-</Section>
+</Card>
+
+<section
+  aria-label="VictoriaLogs event stream"
+  class="relative flex min-h-0 flex-col overflow-hidden rounded-[12px] border border-border-subtle bg-surface shadow-card"
+>
+  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-surface-alt/60 px-3 py-2 text-[11.5px]">
+    <div class="flex flex-wrap items-center gap-2 font-mono text-text-soft">
+      <span class="font-semibold text-text">Log Explorer</span>
+      <span>·</span>
+      <span class="tabular-nums">{logs.rows.length.toLocaleString()} rows</span>
+      {#if logs.query}
+        <span class="max-w-[420px] truncate text-text-soft" title={logs.query}>
+          · {logs.query}
+        </span>
+      {/if}
+    </div>
+    {#if expandedKeys.size > 0}
+      <button
+        type="button"
+        class="btn btn-sm"
+        onclick={() => {
+          expandedKeys = new Set();
+        }}
+      >
+        Collapse all ({expandedKeys.size})
+      </button>
+    {/if}
+  </div>
+
+  <div
+    bind:this={scrollEl}
+    data-logs-scroll-container
+    class="relative h-[62dvh] min-h-[380px] max-h-[760px] overflow-y-auto [overflow-anchor:none] [-webkit-overflow-scrolling:touch] overscroll-contain"
+    onscroll={handleScroll}
+  >
+    <div
+      class={`${LOG_TABLE_GRID_CLS} max-md:hidden sticky top-0 z-10 h-8 border-b border-border bg-surface-alt/95 backdrop-blur-[6px] text-[10.5px] font-semibold uppercase tracking-[0.05em] text-text-soft`}
+    >
+      <span aria-hidden="true"></span>
+      <span>Time</span>
+      <span>Level</span>
+      <span>Service</span>
+      <span>Source</span>
+      <span>Message</span>
+    </div>
+
+    {#if logs.rows.length === 0}
+      <div class="p-4">
+        <EmptyState description="No matching log records found for this query and time window." />
+      </div>
+    {:else}
+      <div class="relative w-full min-w-0" style={`height: ${virtualWindow.totalHeight}px`}>
+        <ul
+          class="m-0 w-full min-w-0 list-none p-0 will-change-transform"
+          style={`transform: translateY(${virtualWindow.offsetTop}px)`}
+        >
+          {#each visibleEntries as entry (entry.key)}
+            <LogRowCard
+              row={entry.row}
+              rowKey={entry.key}
+              expanded={expandedKeys.has(entry.key)}
+              onToggle={toggleRow}
+              onMeasure={measureRowHeight}
+              onFilterField={appendFieldFilter}
+            />
+          {/each}
+        </ul>
+      </div>
+    {/if}
+
+    <div class="flex items-center justify-center gap-2 border-t border-border-subtle/60 bg-surface-alt/35 px-3 py-2 text-[11px] font-mono text-text-soft">
+      Showing {logs.rows.length.toLocaleString()} newest records{logs.limit ? ` (limit ${logs.limit})` : ''}
+    </div>
+  </div>
+</section>

@@ -270,6 +270,7 @@ export interface LogsFilters {
 export interface LogsExplorer {
   window: LogsWindow;
   query: string;
+  limit?: number;
   generated_at: string;
   rows: JsonObject[];
   stats: LogStatBucket[];

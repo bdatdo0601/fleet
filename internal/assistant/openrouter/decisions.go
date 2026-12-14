@@ -55,6 +55,7 @@ func BuildDecisionsRequestBody(cfg Config, state map[string]any, questions []Dec
 		"questions": buildDecisionQuestionsMap(questions),
 	}
 	if strings.Contains(strings.ToLower(cfg.BaseURL), "openrouter.ai") {
+		payload["usage"] = map[string]any{"include": true}
 		prov := map[string]any{}
 		if cfg.ZDR {
 			prov["zdr"] = true

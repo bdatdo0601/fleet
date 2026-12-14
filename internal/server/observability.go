@@ -15,22 +15,29 @@ import (
 )
 
 type observabilityStatusResponse struct {
-	Installed      bool     `json:"installed"`
-	Running        bool     `json:"running"`
-	URL            string   `json:"url,omitempty"`
-	Domain         string   `json:"domain,omitempty"`
-	VMOK           bool     `json:"vm_ok"`
-	VLOK           bool     `json:"vl_ok"`
-	VMUIURL        string   `json:"vmui_url,omitempty"`
-	VLUIURL        string   `json:"vlui_url,omitempty"`
-	VMUIExternal   string   `json:"vmui_external_url,omitempty"`
-	VLUIExternal   string   `json:"vlui_external_url,omitempty"`
-	TailedLogs     []string `json:"tailed_logs,omitempty"`
-	ScrapedPlugins []string `json:"scraped_plugins,omitempty"`
-	SpoolPath      string   `json:"spool_path,omitempty"`
-	SpoolBytes     int64    `json:"spool_bytes"`
-	SpoolFiles     int      `json:"spool_files"`
-	Error          string   `json:"error,omitempty"`
+	Installed               bool     `json:"installed"`
+	Running                 bool     `json:"running"`
+	URL                     string   `json:"url,omitempty"`
+	Domain                  string   `json:"domain,omitempty"`
+	VMOK                    bool     `json:"vm_ok"`
+	VLOK                    bool     `json:"vl_ok"`
+	VMUIURL                 string   `json:"vmui_url,omitempty"`
+	VLUIURL                 string   `json:"vlui_url,omitempty"`
+	VMUIExternal            string   `json:"vmui_external_url,omitempty"`
+	VLUIExternal            string   `json:"vlui_external_url,omitempty"`
+	TailedLogs              []string `json:"tailed_logs,omitempty"`
+	ScrapedPlugins          []string `json:"scraped_plugins,omitempty"`
+	SpoolPath               string   `json:"spool_path,omitempty"`
+	SpoolBytes              int64    `json:"spool_bytes"`
+	SpoolFiles              int      `json:"spool_files"`
+	HoseOK                  bool     `json:"hose_ok"`
+	HoseLastStatus          int      `json:"hose_last_status,omitempty"`
+	HoseLastError           string   `json:"hose_last_error,omitempty"`
+	HoseLastPushAt          string   `json:"hose_last_push_at,omitempty"`
+	HoseConsecutiveFailures int      `json:"hose_consecutive_failures,omitempty"`
+	HoseReplaying           bool     `json:"hose_replaying,omitempty"`
+	HoseReplayedRecords     int64    `json:"hose_replayed_records,omitempty"`
+	Error                   string   `json:"error,omitempty"`
 }
 
 func registerObservabilityRoutes(
@@ -40,6 +47,26 @@ func registerObservabilityRoutes(
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/telemetry/observability/status", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		writeJSON(w, http.StatusOK, buildObservabilityStatus(r.Context(), fleet))
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/telemetry/observability/spool/replay", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if fleet == nil {
+			return &core.FleetError{Msg: "fleet unavailable", Status: http.StatusServiceUnavailable}
+		}
+		if _, err := observability.DefaultHose(fleet.Root).TriggerSpoolReplay(); err != nil {
+			return &core.FleetError{Msg: err.Error(), Status: http.StatusBadRequest}
+		}
+		writeJSON(w, http.StatusOK, buildObservabilityStatus(r.Context(), fleet))
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/telemetry/observability/spool/clear", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if fleet == nil {
+			return &core.FleetError{Msg: "fleet unavailable", Status: http.StatusServiceUnavailable}
+		}
+		if _, err := observability.ClearSpool(fleet.Root); err != nil {
+			return err
+		}
 		writeJSON(w, http.StatusOK, buildObservabilityStatus(r.Context(), fleet))
 		return nil
 	}))
@@ -70,11 +97,19 @@ func buildObservabilityStatus(ctx context.Context, fleet *core.Fleet) observabil
 		}
 	}
 	spool := observability.InspectSpool(stateDir)
+	delivery := observability.DefaultHose(stateDir).DeliveryStatus()
 	resp := observabilityStatusResponse{
-		Domain:     domain,
-		SpoolPath:  spool.Path,
-		SpoolBytes: spool.SizeBytes,
-		SpoolFiles: spool.FileCount,
+		Domain:                  domain,
+		SpoolPath:               spool.Path,
+		SpoolBytes:              spool.SizeBytes,
+		SpoolFiles:              spool.FileCount,
+		HoseOK:                  delivery.LastPushOK,
+		HoseLastStatus:          delivery.LastPushStatus,
+		HoseLastError:           delivery.LastPushError,
+		HoseLastPushAt:          delivery.LastPushAt,
+		HoseConsecutiveFailures: delivery.ConsecutiveFailures,
+		HoseReplaying:           delivery.Replaying,
+		HoseReplayedRecords:     delivery.ReplayedRecords,
 	}
 	if stateDir == "" {
 		return resp

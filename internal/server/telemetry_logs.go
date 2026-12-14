@@ -28,6 +28,7 @@ type logsFilters struct {
 type logsExplorerResponse struct {
 	Window      string           `json:"window"`
 	Query       string           `json:"query"`
+	Limit       int              `json:"limit"`
 	GeneratedAt string           `json:"generated_at"`
 	Rows        []map[string]any `json:"rows"`
 	Stats       []logStatBucket  `json:"stats"`
@@ -42,17 +43,22 @@ func registerLogsTelemetryRoutes(
 	mux.HandleFunc("GET /v1/telemetry/logs", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		q := r.URL.Query()
 		win := normalizeLogsWindow(q.Get("window"))
-		limit := 200
+		limit := 500
 		if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
 			if n, err := strconv.Atoi(rawLim); err == nil {
-				limit = min(max(n, 1), 500)
+				limit = min(max(n, 1), 2000)
 			}
 		}
 
 		queryExpr := buildLogsQueryExpr(q.Get("service"), q.Get("source"), q.Get("level"), q.Get("plugin"), q.Get("q"))
+		execExpr := queryExpr
+		if !strings.Contains(execExpr, "|") {
+			execExpr += " | sort by (_time desc)"
+		}
 		resp := logsExplorerResponse{
 			Window:      win,
 			Query:       queryExpr,
+			Limit:       limit,
 			GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 			Rows:        []map[string]any{},
 			Stats:       []logStatBucket{},
@@ -69,7 +75,7 @@ func registerLogsTelemetryRoutes(
 			return nil
 		}
 
-		rows, err := cli.QueryVLLogs(r.Context(), queryExpr, win, "", limit)
+		rows, err := cli.QueryVLLogs(r.Context(), execExpr, win, "", limit)
 		if err != nil {
 			return &core.FleetError{Msg: "query logs: " + err.Error(), Status: http.StatusBadGateway}
 		}

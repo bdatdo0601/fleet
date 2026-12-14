@@ -482,6 +482,7 @@ describe('TelemetryView', () => {
 
   it('renders spool warning and all seven native observability tabs cleanly', async () => {
     let sampleCalled = false;
+    let clearCalled = false;
     let lastLogsQuery = '';
 
     testServer.use(
@@ -493,6 +494,7 @@ describe('TelemetryView', () => {
           domain: 'fleet.example.com',
           vm_ok: true,
           vl_ok: true,
+          hose_ok: true,
           vmui_url: '/v1/telemetry/vmui/vmui/',
           vlui_url: '/v1/telemetry/vmui/select/vmui/',
           vmui_external_url: 'https://observability.fleet.example.com/vmui/',
@@ -504,6 +506,19 @@ describe('TelemetryView', () => {
           spool_files: 2,
         })
       ),
+      http.post('/v1/telemetry/observability/spool/clear', () => {
+        clearCalled = true;
+
+        return HttpResponse.json({
+          installed: true,
+          running: true,
+          vm_ok: true,
+          vl_ok: true,
+          hose_ok: true,
+          spool_bytes: 0,
+          spool_files: 0,
+        });
+      }),
       http.get('/v1/telemetry/inference', () => HttpResponse.json(buildSampleInference())),
       http.post('/v1/telemetry/machines/sample', () => {
         sampleCalled = true;
@@ -595,7 +610,11 @@ describe('TelemetryView', () => {
 
     render(TelemetryView);
 
+    await screen.findByText('Hose · live');
     await screen.findByText(/Telemetry fallback spool/i);
+    await fireEvent.click(screen.getByRole('button', { name: 'Clear Spool' }));
+    await waitFor(() => expect(clearCalled).toBe(true));
+
     await screen.findAllByText('$1.42');
     await screen.findByText('Assistant spend concentrated on chat_reply');
     await screen.findAllByText('chat_reply');
@@ -603,6 +622,8 @@ describe('TelemetryView', () => {
     const inspectBtn = await screen.findByRole('button', { name: 'Inspect' });
     await fireEvent.click(inspectBtn);
     await screen.findByText('Inference Call Log');
+    await fireEvent.click(screen.getByRole('button', { name: 'Details' }));
+    await screen.findByText(/tokens in=2400 cached=1200 out=420/);
 
     await fireEvent.click(screen.getByRole('tab', { name: 'Machines' }));
     await screen.findByText(/MacBookPro18,2/);
@@ -619,7 +640,13 @@ describe('TelemetryView', () => {
     await screen.findAllByText('chat.fleet.example.com');
 
     await fireEvent.click(screen.getByRole('tab', { name: 'Logs' }));
-    await screen.findByText('provider request timed out');
+    await screen.findByText('Log Explorer');
+    const logRowBtn = await screen.findByText('provider request timed out');
+    await fireEvent.click(logRowBtn);
+    const viewJsonBtn = await screen.findByRole('button', { name: 'View JSON' });
+    await fireEvent.click(viewJsonBtn);
+    await screen.findByRole('button', { name: 'Copy JSON' });
+
     const searchInput = screen.getByLabelText('LogsQL or text search');
     await fireEvent.input(searchInput, { target: { value: 'timed out' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Search' }));

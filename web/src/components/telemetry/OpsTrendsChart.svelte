@@ -157,6 +157,22 @@
     chartPoints.map((c) => `${c.cx.toFixed(1)},${c.storeLatY.toFixed(1)}`).join(' ')
   );
 
+  const yMaxLabel = $derived.by(() => {
+    if (mode === 'spend') {
+      return formatUsd(maxSpend);
+    }
+
+    if (mode === 'fleet') {
+      return `${maxFleet}`;
+    }
+
+    if (mode === 'pipelines') {
+      return `${maxPipeline} jobs`;
+    }
+
+    return `${formatPct(maxErrRate)} / ${formatMs(maxStoreLat)}`;
+  });
+
   const activePoint = $derived(
     hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < timeline.length
       ? timeline[hoveredIdx]
@@ -230,6 +246,15 @@
           stroke-dasharray="3 3"
           stroke-width="1"
         />
+        <text
+          x={padL + 2}
+          y={padT + 10}
+          fill="var(--text-soft)"
+          font-size="10"
+          font-family="var(--font-mono)"
+        >
+          {yMaxLabel}
+        </text>
 
         {#if mode === 'spend'}
           {#each chartPoints as c (c.idx)}

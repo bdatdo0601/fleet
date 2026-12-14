@@ -546,6 +546,9 @@ func ServeAssistant(ctx context.Context, opts AssistantDaemonOpts) error {
 		return fmt.Errorf("open assistant engine: %w", err)
 	}
 	defer func() { _ = eng.Close() }() //nolint:contextcheck // Close creates its own bounded shutdown context
+	telSink, stopTelSink := startAssistantRPCTelemetrySink(ctx, opts.StateRoot, rpcClient)
+	eng.Store().SetInferenceTelemetrySink(telSink)
+	defer stopTelSink()
 	eng.SetUserSpaceMode(true)
 	eng.SetHostExecRunner(assistant.NewRemoteHostExecRunner(rpcClient))
 	eng.SetOPReader(assistant.NewRemoteOPReader(rpcClient))

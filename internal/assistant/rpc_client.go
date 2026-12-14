@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const maxRPCPayloadBytes = 16 << 20
@@ -658,4 +659,12 @@ func (d *RemoteFleetDeps) readEventStreamOnce(ctx context.Context) error {
 		d.subMu.Unlock()
 	}
 	return sc.Err()
+}
+
+// RecordInferenceCall forwards one normalized assistant inference record over fleet-rpc.sock to the owner observability hose.
+func (c *FleetRPCClient) RecordInferenceCall(ctx context.Context, rec telemetry.InferenceCall) error {
+	if c == nil {
+		return errors.New("fleet-rpc client unavailable")
+	}
+	return c.call(ctx, "/rpc/v1/telemetry/inference", rec, nil)
 }

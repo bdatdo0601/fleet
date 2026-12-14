@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -139,6 +140,16 @@ type Hose struct {
 	identityCheckedAt time.Time
 	identityPriv      ed25519.PrivateKey
 
+	deliveryMu          sync.Mutex
+	lastPushOK          bool
+	lastPushAt          time.Time
+	lastPushStatus      int
+	lastPushError       string
+	consecutiveFailures int
+	replaying           bool
+	replayedRecords     int64
+	lastReplayAttempt   time.Time
+
 	counterMu      sync.Mutex
 	infCalls       map[string]int64
 	infCostUSD     map[string]float64
@@ -158,13 +169,19 @@ type Hose struct {
 	storeDurSec    map[string]float64
 }
 
+type httpPostResult struct {
+	ok         bool
+	statusCode int
+	errText    string
+}
+
 type httpPostReq struct {
 	client        *http.Client
 	endpoint      string
 	contentType   string
 	identityToken string
 	body          string
-	resultCh      chan bool
+	resultCh      chan httpPostResult
 }
 
 var (
@@ -179,19 +196,33 @@ func init() {
 		for item := range httpPostCh {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, item.endpoint, bytes.NewBufferString(item.body))
-			ok := false
-			if err == nil {
+			res := httpPostResult{}
+			if err != nil {
+				res.errText = err.Error()
+			} else {
 				req.Header.Set("Content-Type", item.contentType)
 				if item.identityToken != "" {
 					req.Header.Set(auth.HeaderIdentity, item.identityToken)
 				}
-				if resp, dErr := item.client.Do(req); dErr == nil {
+				resp, dErr := item.client.Do(req)
+				if dErr != nil {
+					res.errText = dErr.Error()
+				} else {
+					res.statusCode = resp.StatusCode
+					res.ok = resp.StatusCode >= 200 && resp.StatusCode < 300
+					if !res.ok {
+						snippet := readHTTPErrorSnippet(resp.Body)
+						if snippet != "" {
+							res.errText = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, snippet)
+						} else {
+							res.errText = fmt.Sprintf("HTTP %d", resp.StatusCode)
+						}
+					}
 					_ = resp.Body.Close()
-					ok = resp.StatusCode >= 200 && resp.StatusCode < 300
 				}
 			}
 			cancel()
-			item.resultCh <- ok
+			item.resultCh <- res
 		}
 	}()
 }
@@ -488,13 +519,21 @@ func (h *Hose) serviceIdentityToken() string {
 }
 
 func (h *Hose) postToPlugin(upstream, kind string, items []string) bool {
+	ok := h.postToPluginRaw(upstream, kind, items)
+	if ok {
+		h.maybeTriggerAutoReplay(upstream)
+	}
+	return ok
+}
+
+func (h *Hose) postToPluginRaw(upstream, kind string, items []string) bool {
 	endpoint := upstream + "/api/v1/import/prometheus"
 	contentType := "text/plain; charset=utf-8"
 	if kind == "log" {
 		endpoint = upstream + "/insert/jsonline"
 		contentType = "application/x-ndjson"
 	}
-	resCh := make(chan bool, 1)
+	resCh := make(chan httpPostResult, 1)
 	httpPostCh <- httpPostReq{
 		client:        h.httpClient,
 		endpoint:      endpoint,
@@ -503,14 +542,17 @@ func (h *Hose) postToPlugin(upstream, kind string, items []string) bool {
 		body:          strings.Join(items, "\n") + "\n",
 		resultCh:      resCh,
 	}
-	return <-resCh
+	res := <-resCh
+	h.recordPushResult(res)
+	return res.ok
 }
 
 func (h *Hose) writeToSpool(kind string, items []string) {
 	spoolDir := filepath.Join(h.stateDir, "telemetry")
-	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
+	if err := os.MkdirAll(spoolDir, 0o750); err != nil {
 		return
 	}
+	chownPathToDirOwner(h.stateDir, spoolDir)
 	now := h.nowFn().UTC()
 	pruneOldSpoolFiles(spoolDir, now)
 
@@ -520,6 +562,7 @@ func (h *Hose) writeToSpool(kind string, items []string) {
 		currentSize = info.Size()
 	}
 	if currentSize >= h.maxSpoolBytes {
+		chownPathToDirOwner(h.stateDir, spoolPath)
 		return
 	}
 
@@ -549,6 +592,7 @@ func (h *Hose) writeToSpool(kind string, items []string) {
 	}
 	_, _ = f.Write(buf.Bytes())
 	_ = f.Close()
+	chownPathToDirOwner(h.stateDir, spoolPath)
 }
 
 func pruneOldSpoolFiles(spoolDir string, now time.Time) {
@@ -564,6 +608,12 @@ func pruneOldSpoolFiles(spoolDir string, now time.Time) {
 			continue
 		}
 		name := entry.Name()
+		if strings.HasPrefix(name, spoolFilePrefix) && strings.Contains(name, spoolFileExt+spoolDrainingSuffix) {
+			if info, err := entry.Info(); err == nil && now.Sub(info.ModTime().UTC()) > staleDrainingMaxAge {
+				_ = os.Remove(filepath.Join(spoolDir, name))
+			}
+			continue
+		}
 		if !strings.HasPrefix(name, spoolFilePrefix) || !strings.HasSuffix(name, spoolFileExt) {
 			continue
 		}
