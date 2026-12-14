@@ -58,7 +58,9 @@ type Event struct {
 type Filter struct {
 	ID         int64
 	TypePrefix string
+	Kind       string
 	Severity   string
+	Visibility string
 	Source     string
 	Subject    string
 	SinceID    int64
@@ -370,9 +372,17 @@ func (b *Bus) ListPage(f Filter) ([]Event, bool, error) {
 		clauses = append(clauses, `type LIKE ? ESCAPE '\'`)
 		args = append(args, escapeLikePattern(tp)+"%")
 	}
+	if k := strings.ToLower(strings.TrimSpace(f.Kind)); k != "" {
+		clauses = append(clauses, "kind = ?")
+		args = append(args, k)
+	}
 	if sev := strings.TrimSpace(f.Severity); sev != "" {
 		clauses = append(clauses, "severity = ?")
 		args = append(args, NormalizeSeverity(sev))
+	}
+	if vis := strings.ToLower(strings.TrimSpace(f.Visibility)); vis != "" {
+		clauses = append(clauses, "visibility = ?")
+		args = append(args, vis)
 	}
 	if src := strings.TrimSpace(f.Source); src != "" {
 		clauses = append(clauses, `(source = ? OR source LIKE ? ESCAPE '\')`)

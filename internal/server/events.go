@@ -31,6 +31,8 @@ func registerEventRoutes(
 	mux.HandleFunc("POST /v1/events", route(false, handlePublishEvent(fleet)))
 	mux.HandleFunc("GET /v1/events/stream", route(false, handleEventSSE(fleet)))
 	mux.HandleFunc("GET /v1/events/schema", route(false, handleGetEventSchema()))
+	mux.HandleFunc("GET /v1/events/consumers/{name}", route(true, handleGetEventConsumerCursor(fleet)))
+	mux.HandleFunc("PUT /v1/events/consumers/{name}", route(true, handleSetEventConsumerCursor(fleet)))
 	mux.HandleFunc("GET /v1/events/dead", route(true, handleListDeadEvents(fleet)))
 	mux.HandleFunc("POST /v1/events/dead/{id}/replay", route(true, handleReplayDeadEvent(fleet)))
 	mux.HandleFunc("POST /v1/events/dead/{id}/discard", route(true, handleDiscardDeadEvent(fleet)))
@@ -59,11 +61,14 @@ func handleListEvents(fleet *core.Fleet, bridge *AssistantBridge) func(http.Resp
 		}
 		list, hasMore, err := fleet.Events.ListPage(events.Filter{
 			TypePrefix: strings.TrimSpace(q.Get("type")),
+			Kind:       strings.TrimSpace(q.Get("kind")),
 			Severity:   strings.TrimSpace(q.Get("severity")),
+			Visibility: strings.TrimSpace(q.Get("visibility")),
 			Source:     srcFilter,
 			Subject:    strings.TrimSpace(q.Get("subject")),
 			SinceID:    afterID,
 			BeforeID:   beforeID,
+			OrderAsc:   strings.EqualFold(strings.TrimSpace(q.Get("order")), "asc"),
 			Limit:      queryInt(r, "limit"),
 		})
 		if err != nil {
@@ -107,16 +112,22 @@ func handlePublishEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
 		}
 		var req struct {
-			Type        string         `json:"type"`
-			Severity    string         `json:"severity"`
-			Source      string         `json:"source"`
-			Actor       string         `json:"actor"`
-			Subject     string         `json:"subject"`
-			ChannelHint string         `json:"channel_hint"`
-			DedupeKey   string         `json:"dedupe_key"`
-			Title       string         `json:"title"`
-			Summary     string         `json:"summary"`
-			Payload     map[string]any `json:"payload"`
+			SchemaVersion string              `json:"schema_version"`
+			Type          string              `json:"type"`
+			Kind          string              `json:"kind"`
+			Severity      string              `json:"severity"`
+			Source        string              `json:"source"`
+			Actor         string              `json:"actor"`
+			Subject       string              `json:"subject"`
+			ChannelHint   string              `json:"channel_hint"`
+			DedupeKey     string              `json:"dedupe_key"`
+			Title         string              `json:"title"`
+			Summary       string              `json:"summary"`
+			Tags          []string            `json:"tags"`
+			Visibility    string              `json:"visibility"`
+			OccurredAt    string              `json:"occurred_at"`
+			Entity        *events.EventEntity `json:"entity"`
+			Payload       map[string]any      `json:"payload"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
@@ -147,16 +158,22 @@ func handlePublishEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 			}
 		}
 		ev, created, err := fleet.Events.Publish(events.Event{
-			Type:        evType,
-			Severity:    sev,
-			Source:      src,
-			Actor:       actor,
-			Subject:     strings.TrimSpace(req.Subject),
-			ChannelHint: chHint,
-			DedupeKey:   strings.TrimSpace(req.DedupeKey),
-			Title:       cmp.Or(title, summary),
-			Summary:     summary,
-			Payload:     req.Payload,
+			SchemaVersion: strings.TrimSpace(req.SchemaVersion),
+			Type:          evType,
+			Kind:          strings.TrimSpace(req.Kind),
+			Severity:      sev,
+			Source:        src,
+			Actor:         actor,
+			Subject:       strings.TrimSpace(req.Subject),
+			ChannelHint:   chHint,
+			DedupeKey:     strings.TrimSpace(req.DedupeKey),
+			Title:         cmp.Or(title, summary),
+			Summary:       summary,
+			Tags:          req.Tags,
+			Visibility:    strings.TrimSpace(req.Visibility),
+			OccurredAt:    strings.TrimSpace(req.OccurredAt),
+			Entity:        req.Entity,
+			Payload:       req.Payload,
 		})
 		if err != nil {
 			return err
@@ -209,6 +226,11 @@ func serveEventSSE(
 			b, err := json.Marshal(ev)
 			if err != nil {
 				continue
+			}
+			if ev.ID > 0 {
+				if _, err := fmt.Fprintf(w, "id: %d\n", ev.ID); err != nil {
+					return nil
+				}
 			}
 			if _, err := fmt.Fprintf(w, "event: event\ndata: %s\n\n", b); err != nil {
 				return nil
@@ -380,6 +402,59 @@ func handleDiscardDeadEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.R
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dead_event": updated})
+		return nil
+	}
+}
+
+func handleGetEventConsumerCursor(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if fleet.Events == nil {
+			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
+		}
+		name := strings.TrimSpace(r.PathValue("name"))
+		if name == "" {
+			return &core.FleetError{Msg: "consumer name is required", Status: http.StatusBadRequest}
+		}
+		cur, found, err := fleet.Events.GetConsumerCursor(name)
+		if err != nil {
+			return &core.FleetError{Msg: err.Error(), Status: http.StatusBadRequest}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"consumer":      name,
+			"last_event_id": cur,
+			"found":         found,
+		})
+		return nil
+	}
+}
+
+func handleSetEventConsumerCursor(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if fleet.Events == nil {
+			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
+		}
+		name := strings.TrimSpace(r.PathValue("name"))
+		if name == "" {
+			return &core.FleetError{Msg: "consumer name is required", Status: http.StatusBadRequest}
+		}
+		var req struct {
+			LastEventID int64 `json:"last_event_id"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		if req.LastEventID < 0 {
+			return &core.FleetError{Msg: "last_event_id must be >= 0", Status: http.StatusBadRequest}
+		}
+		if err := fleet.Events.SetConsumerCursor(name, req.LastEventID); err != nil {
+			return &core.FleetError{Msg: err.Error(), Status: http.StatusBadRequest}
+		}
+		cur, _, _ := fleet.Events.GetConsumerCursor(name)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"consumer":      name,
+			"last_event_id": cur,
+		})
 		return nil
 	}
 }
