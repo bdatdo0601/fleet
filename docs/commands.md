@@ -12,7 +12,7 @@
 | Lighthouse / Admin | `fleet tls setup\|status\|renew\|policy\|disable` | Issues Let's Encrypt cert (Route 53 DNS-01), runs mesh HTTPS (`:443`) + private split-DNS (`:53`) |
 | New Mac | `fleet join NAME` | Prints a join request, waits for you to paste the approval, then installs everything |
 | Admin device | `fleet approve [--group admin\|managed] [--replace]` | Turns a pasted join request into the response to paste back |
-| Admin device | `fleet approve-mobile NAME` | Signs a public key from the Mobile Nebula app |
+| Admin device | `fleet approve-mobile [NAME] [--generate-key \| --template \| --qr] [--out FILE]` | Issues a one-file Mobile Nebula YAML (`--generate-key`), keyless template (`--template`), or terminal QR codes (`--qr`) |
 | Admin device | `fleet ls` | Lists devices: IP, group, last check-in, cert expiry, client runtime, status |
 | Admin device | `fleet revoke NAME` | Cuts a device off everywhere within about 5 minutes |
 | Admin device | `fleet set NAME --group G` | Moves a device to another group (re-signs its cert, also used to renew one) |
