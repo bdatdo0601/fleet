@@ -205,7 +205,7 @@ func (e *Engine) execFleetRespondTool(ctx context.Context, args map[string]any, 
 	}
 	lowAutoAllowed := originTrusted && risk == "low" && dec.Rule != hitlActionAsk
 	grantOrPolicyAllowed := dec.Action == hitlActionAllow && (dec.Reason == "approval_replay" || dec.Reason == "grant" || dec.Reason == "policy" || (originTrusted && dec.Reason == "auto_approve"))
-	if tctx.Source != "approval" && !lowAutoAllowed && !grantOrPolicyAllowed {
+	if !isApprovedReplay(tctx) && !lowAutoAllowed && !grantOrPolicyAllowed {
 		label := cmp.Or(meta.Name, meta.SessionID, target)
 		toolLabel := cmp.Or(meta.PendingAction["tool"], meta.PendingAction["kind"], "action")
 		detail := truncateText(strings.TrimSpace(meta.PendingAction["detail"]), 120)

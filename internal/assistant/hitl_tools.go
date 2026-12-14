@@ -311,7 +311,7 @@ func (e *Engine) execHITLRequestGrant(args map[string]any, tctx *toolExecContext
 	if !isValidHITLGrantDuration(mode) {
 		return nil, newErr(fmt.Sprintf("invalid grant mode %q (expected ttl_15m, ttl_30m, ttl_2h, topic, or session)", mode), http.StatusBadRequest)
 	}
-	if tctx.Source != "approval" {
+	if !isApprovedReplay(tctx) {
 		argsCopy := map[string]any{}
 		maps.Copy(argsCopy, args)
 		argsCopy["action"] = "request_grant"
@@ -350,7 +350,7 @@ func (e *Engine) execHITLSetPolicy(ctx context.Context, action string, args map[
 		return nil, err
 	}
 	relaxed, relaxedReasons := isHITLPolicyRelaxation(cur, previewCfg, chID)
-	if relaxed && tctx.Source != "approval" {
+	if relaxed && !isApprovedReplay(tctx) {
 		return nil, &approvalRequiredError{
 			ToolName:  "assistant_hitl_policy",
 			Summary:   fmt.Sprintf("Relax HITL approval policy (%s)", truncateText(strings.Join(relaxedReasons, "; "), 160)),

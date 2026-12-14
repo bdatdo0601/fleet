@@ -511,6 +511,7 @@ func TestCustomToolsSecurityPoliciesAndApprovalHashPin(t *testing.T) {
 	aprReplayCtx := &toolExecContext{
 		ChannelID:        "general",
 		Source:           "approval",
+		ApprovedReplay:   true,
 		ApprovalArgsJSON: aprErr.ArgsJSON,
 		Config:           eng.Config(),
 		BypassHITL:       true,
@@ -546,7 +547,7 @@ func TestCustomToolsSecurityPoliciesAndApprovalHashPin(t *testing.T) {
 	if aprErr, ok := errors.AsType[*approvalRequiredError](netAprErr); !ok || aprErr.ToolName != "custom__net_tool" {
 		t.Fatalf("expected approvalRequiredError for internet=true custom tool, got %v", netAprErr)
 	}
-	netReplayCtx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	netReplayCtx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID: "run_net", Type: "function",
 		Function: ToolCallFunction{Name: "custom__net_tool", Arguments: `{}`},

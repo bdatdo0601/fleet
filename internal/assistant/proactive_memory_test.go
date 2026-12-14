@@ -157,7 +157,7 @@ func TestProactiveMemoryTurnInjectionAndToolHints(t *testing.T) {
 	}
 
 	// 2. fleet_spawn_agent tool result includes top relevant_memory hints with merge guidance.
-	tctx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	tctx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 	spawnOut, err := eng.executeTool(t.Context(), ToolCall{
 		ID:   "sp-mem-1",
 		Type: "function",
@@ -321,7 +321,7 @@ func TestProactiveMemoryFailureSafetyNoHitsAndBudget(t *testing.T) {
 	if got := msgsErr[1].Content.(string); got != "spawn a session to deploy" {
 		t.Fatalf("expected failure-safe user prompt on MemorySearch error, got %q", got)
 	}
-	tctx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	tctx := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 	spawnOut, err := eng.executeTool(t.Context(), ToolCall{
 		ID:       "sp-err",
 		Type:     "function",

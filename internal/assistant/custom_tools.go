@@ -716,7 +716,7 @@ func (e *Engine) execCustomToolApprove(ctx context.Context, args map[string]any,
 	if err != nil {
 		return nil, err
 	}
-	if tctx.Source == "approval" {
+	if isApprovedReplay(tctx) {
 		if err := verifyApprovedCustomToolBundleHash(bundle.SHA256, cmp.Or(tctx.ApprovalArgsJSON, rawArgs), bundle.Manifest.Name); err != nil {
 			return nil, err
 		}
@@ -878,7 +878,7 @@ func (e *Engine) checkCustomToolExecApproval(bundle *CustomToolBundle, rawArgs s
 	if rule == hitlActionDeny {
 		return newErr("action custom__"+bundle.Manifest.Name+" (custom_tool_exec) is denied by HITL policy", http.StatusForbidden)
 	}
-	if source == "approval" {
+	if isApprovedReplay(tctx) {
 		return nil
 	}
 	toolName := "custom__" + bundle.Manifest.Name
@@ -928,6 +928,10 @@ func (e *Engine) dispatchCustomToolExec(ctx context.Context, fullName string, ar
 	defer timer.Close()
 
 	childCtx := *tctx
+	childCtx.ApprovedReplay = false
+	childCtx.ApprovalID = ""
+	childCtx.ApprovalTicket = ""
+	childCtx.ApprovalArgsJSON = ""
 	childCtx.CustomToolDepth = tctx.CustomToolDepth + 1
 	childCtx.CodeTimers = slices.Clone(tctx.CodeTimers)
 

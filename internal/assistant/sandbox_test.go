@@ -283,6 +283,7 @@ func TestSandboxManagerAndAssistantTools(t *testing.T) {
 	}
 	aprEvCtx := *evCtx
 	aprEvCtx.Source = "approval"
+	aprEvCtx.ApprovedReplay = true
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID: "tc8_apr", Type: "function",
 		Function: ToolCallFunction{Name: "code_exec", Arguments: `{"code":"print(1)","lang":"python"}`},

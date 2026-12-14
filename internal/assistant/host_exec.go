@@ -608,7 +608,7 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 }
 
 func (e *Engine) authorizeHostExec(args map[string]any, rawArgs string, tctx *toolExecContext, meta hostExecApprovalMeta, readOnlyTier0Equiv bool) (bool, error) {
-	if tctx != nil && tctx.Source == "approval" {
+	if isApprovedReplay(tctx) {
 		return readOnlyTier0Equiv, nil
 	}
 	dec := e.EvaluateHITL(tctx.Config, tctx, "host_exec", "host_exec")

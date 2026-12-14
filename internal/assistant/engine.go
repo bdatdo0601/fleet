@@ -2925,10 +2925,15 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 	if apr.ToolName == MCPElicitationApprovalTool {
 		return e.handleMCPElicitationResume(ctx, cfg, ch, eventID, apr, payload, resumeAutoApprove)
 	}
-	bgOrigin := apr.RunID != "" && e.store != nil && isBackgroundTurnSource(e.store.GetRunOriginSource(apr.RunID))
+	originRunSource := ""
+	if apr.RunID != "" && e.store != nil {
+		originRunSource = e.store.GetRunOriginSource(apr.RunID)
+	}
+	bgOrigin := isBackgroundTurnSource(originRunSource)
+	resumeSource := resolveApprovalResumeSource(originRunSource)
 	approvalTicket, _ := payload["approval_ticket"].(string)
 	execArgs := cmp.Or(e.takePendingOPArgs(apr.ID), apr.ArgsJSON)
-	toolSummary, widgets, ephemeral := e.resolveStandardApprovalOutcome(ctx, cfg, ch, apr, execArgs, approvalTicket, bgOrigin)
+	toolSummary, widgets, ephemeral := e.resolveStandardApprovalOutcome(ctx, cfg, ch, apr, execArgs, approvalTicket, resumeSource, resumeAutoApprove, bgOrigin)
 	e.appendApprovalResultMessage(ch, apr, toolSummary)
 	if apr.ServerName != "" {
 		e.activateMCPServers(ch.ID, apr.TopicID, []string{apr.ServerName})
@@ -2936,7 +2941,7 @@ func (e *Engine) handleApprovalResume(ctx context.Context, cfg Config, ch Channe
 	resumeSkipCallID := e.recordCodeApprovalOutcome(apr, ephemeral, toolSummary)
 	resumeModel := e.store.GetMessageModel(apr.MessageID)
 	resumeUntrusted, resumeUntrustedEvents := approvalResumeUntrustedState(apr, payload)
-	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
+	return e.runAgentTurn(ctx, cfg, ch, resumeSource, toolSummary, resumeModel, turnOptions{
 		EventID:             eventID,
 		TopicID:             apr.TopicID,
 		ReplyToID:           apr.MessageID,
@@ -2991,8 +2996,8 @@ func (e *Engine) resolveStandardApprovalOutcome(
 	cfg Config,
 	ch Channel,
 	apr *Approval,
-	execArgs, approvalTicket string,
-	bgOrigin bool,
+	execArgs, approvalTicket, resumeSource string,
+	resumeAutoApprove, bgOrigin bool,
 ) (string, []WidgetPayload, *ephemeralToolResult) {
 	var widgets []WidgetPayload
 	switch apr.Status {
@@ -3004,9 +3009,11 @@ func (e *Engine) resolveStandardApprovalOutcome(
 		}, &toolExecContext{
 			ChannelID:        ch.ID,
 			TopicID:          apr.TopicID,
-			Source:           "approval",
+			Source:           resumeSource,
+			TriggerSource:    "approval",
 			Config:           cfg,
-			BypassHITL:       true,
+			BypassHITL:       resumeAutoApprove,
+			ApprovedReplay:   true,
 			DisableHostTools: bgOrigin,
 			ApprovalID:       apr.ID,
 			ApprovalTicket:   approvalTicket,
@@ -3062,7 +3069,12 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		}
 	}
 	resumeModel := e.store.GetMessageModel(apr.MessageID)
-	bgOrigin := apr.RunID != "" && e.store != nil && isBackgroundTurnSource(e.store.GetRunOriginSource(apr.RunID))
+	originRunSource := ""
+	if apr.RunID != "" && e.store != nil {
+		originRunSource = e.store.GetRunOriginSource(apr.RunID)
+	}
+	bgOrigin := isBackgroundTurnSource(originRunSource)
+	resumeSource := resolveApprovalResumeSource(originRunSource)
 	toolLabel := cmp.Or(challenge.FullToolName, apr.ToolName)
 	var toolSummary string
 	var ephemeral *ephemeralToolResult
@@ -3096,7 +3108,7 @@ func (e *Engine) handleMCPElicitationResume(ctx context.Context, cfg Config, ch 
 		e.activateMCPServers(ch.ID, apr.TopicID, []string{srvName})
 	}
 	resumeSkipCallID := e.recordCodeApprovalOutcome(apr, ephemeral, toolSummary)
-	return e.runAgentTurn(ctx, cfg, ch, "approval", toolSummary, resumeModel, turnOptions{
+	return e.runAgentTurn(ctx, cfg, ch, resumeSource, toolSummary, resumeModel, turnOptions{
 		EventID:             eventID,
 		TopicID:             apr.TopicID,
 		ReplyToID:           apr.MessageID,
@@ -4923,6 +4935,7 @@ func (e *Engine) executeSingleToolCall(
 	var localTurnAlert *TurnAlertOverride
 	var localReboundTopic *Topic
 	localCtx := *tctx
+	localCtx.ApprovedReplay = false
 	localCtx.Model = model
 	localCtx.Round = roundNum
 	localCtx.RunRound = roundNum
@@ -5646,7 +5659,7 @@ func (e *Engine) tryAutoApproveToolError(ctx context.Context, tc ToolCall, local
 		return "", false, nil
 	}
 	localCtx.Config = liveCfg
-	localCtx.BypassHITL = true
+	localCtx.ApprovedReplay = true
 	if aprErr.ToolName == MCPElicitationApprovalTool {
 		outStr, err := e.completeMCPElicitationChallenge(ctx, liveCfg, aprErr.ArgsJSON, true)
 		return outStr, true, err
@@ -5660,6 +5673,7 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 	extraWidgets = append(extraWidgets, widgets...)
 	var res string
 	var execErr error
+	resumeSource := resolveApprovalResumeSource(opts.TriggerSource)
 	toolName := aprErr.ToolName
 	argsJSON := cmp.Or(aprErr.ArgsJSON, "{}")
 	if aprErr.ToolName == MCPElicitationApprovalTool {
@@ -5681,10 +5695,11 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 		}, &toolExecContext{
 			ChannelID:         ch.ID,
 			TopicID:           opts.TopicID,
-			Source:            "approval",
+			Source:            resumeSource,
 			TriggerSource:     opts.TriggerSource,
 			Config:            liveCfg,
-			BypassHITL:        true,
+			BypassHITL:        opts.AutoApprove,
+			ApprovedReplay:    true,
 			UntrustedEvent:    opts.UntrustedEvent,
 			UntrustedEventSet: opts.UntrustedEventSet,
 			UntrustedEvents:   opts.UntrustedEvents,
@@ -5717,11 +5732,11 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 	if opts.ResumeRunID != "" && e.store != nil {
 		e.warnErr("resume auto-approved run state failed", e.store.FinishRun(opts.ResumeRunID, RunStatusRunning), "run_id", opts.ResumeRunID)
 	}
-	return e.runAgentTurn(ctx, liveCfg, ch, "approval", toolSummary, model, turnOptions{
+	return e.runAgentTurn(ctx, liveCfg, ch, resumeSource, toolSummary, model, turnOptions{
 		EventID:             opts.EventID,
 		TopicID:             opts.TopicID,
 		ReplyToID:           opts.ReplyToID,
-		AutoApprove:         true,
+		AutoApprove:         opts.AutoApprove,
 		TriggerSource:       "approval",
 		TriggerUserText:     toolSummary,
 		EphemeralToolResult: ephemeral,

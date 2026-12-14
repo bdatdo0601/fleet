@@ -1024,7 +1024,7 @@ func TestPrimaryVaultToolsPolicyAndDoctor(t *testing.T) {
 	if !ok || !strings.Contains(aprErr.Summary, "agent:Notes/Project.md") {
 		t.Fatalf("expected approvalRequiredError for agent:Notes/Project.md, got %v", protErr)
 	}
-	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID:       "w_prot_ok",
 		Type:     "function",
@@ -1227,7 +1227,7 @@ func TestHTTPMCPTransportAndSelfSetupTools(t *testing.T) {
 	}
 
 	// Approving saves config, defaults require_approval_tools=["*"] and tests HTTP+SSE handshake.
-	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 	outStr, err := eng.executeTool(t.Context(), ToolCall{
 		ID:       "m3-ok",
 		Type:     "function",
@@ -1317,7 +1317,7 @@ func TestCronTimersDelegationLifecycleAndVaultGit(t *testing.T) {
 	if _, isApr := errors.AsType[*approvalRequiredError](spawnErr); !isApr {
 		t.Fatalf("expected approvalRequiredError for fleet_spawn_agent, got %v", spawnErr)
 	}
-	tctxApproved := &toolExecContext{ChannelID: "fleet-ops", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	tctxApproved := &toolExecContext{ChannelID: "fleet-ops", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 	spawnOut, err := eng.executeTool(t.Context(), ToolCall{ID: "sp1-ok", Type: "function", Function: ToolCallFunction{Name: "fleet_spawn_agent", Arguments: spawnArgs}}, tctxApproved)
 	if err != nil || !strings.Contains(spawnOut, "job-spawn-1") || len(deps.watches) != 1 {
 		t.Fatalf("approved fleet_spawn_agent failed: %v (%s watches=%+v)", err, spawnOut, deps.watches)
@@ -2149,7 +2149,7 @@ func TestLighthouseSpawnGuardrailsPromptAndDoctor(t *testing.T) {
 	}
 
 	// 3. Explicit approval executes: omitted harness defaults to agy, explicit harness overrides it, empty repo_path defaults to "~".
-	aprCtx := &toolExecContext{ChannelID: "general", Source: "approval", Config: cfg, BypassHITL: true}
+	aprCtx := &toolExecContext{ChannelID: "general", Source: "approval", Config: cfg, BypassHITL: true, ApprovedReplay: true}
 	out, err := eng.executeTool(t.Context(), ToolCall{ID: "lh-3", Type: "function", Function: ToolCallFunction{Name: "fleet_spawn_agent", Arguments: lhArgsDefault}}, aprCtx)
 	if err != nil {
 		t.Fatalf("approved lighthouse spawn failed: %v", err)
@@ -4635,7 +4635,7 @@ func TestVaultDeleteTool(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(agentDir, "Projects", "Protected.md")); statErr != nil {
 		t.Fatalf("protected file should still exist before approval: %v", statErr)
 	}
-	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 	if out, dErr := eng.executeTool(t.Context(), ToolCall{
 		ID:       "del-prot-ok",
 		Type:     "function",

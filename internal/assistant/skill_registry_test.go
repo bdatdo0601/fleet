@@ -232,7 +232,7 @@ func TestSkillToolsSearchFetchInstallRemove(t *testing.T) {
 
 	tctxChat := &toolExecContext{ChannelID: "general", Source: "chat", Config: eng.Config()}
 	tctxHeartbeat := &toolExecContext{ChannelID: "briefing", Source: "heartbeat", Config: eng.Config()}
-	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true}
+	tctxApproved := &toolExecContext{ChannelID: "general", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 
 	// 1. skill_search returns parsed results.
 	searchOut, err := eng.executeTool(t.Context(), ToolCall{

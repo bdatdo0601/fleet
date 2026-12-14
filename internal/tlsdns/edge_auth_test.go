@@ -751,6 +751,28 @@ func TestEdgeAuthRefreshSingleflightCacheAndClearCookie(t *testing.T) {
 	if got := tokenCalls.Load(); got != 2 {
 		t.Fatalf("expected 1 failed refresh call (2 total) with failure cache deduplicating retry, got %d", got)
 	}
+
+	// 4. Sensitive core auth/recovery endpoints are NOT in isCoreMachineEndpoint and require browser SSO.
+	for _, p := range []string{"/v1/auth/cli-session", "/v1/auth/ssh-cert", "/v1/recover/approve"} {
+		browserReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com"+p, nil)
+		browserReq.Host = "fleet.example.com"
+		browserReq.RemoteAddr = "10.213.0.2:51005"
+		browserReq.Header.Set("Sec-Fetch-Mode", "cors")
+		rec := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(rec, browserReq)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected browser request to %s to be gated by edge SSO (401), got %d", p, rec.Code)
+		}
+	}
+	cliPageReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/auth/cli-approve?challenge=abc", nil)
+	cliPageReq.Host = "fleet.example.com"
+	cliPageReq.RemoteAddr = "10.213.0.2:51006"
+	cliPageReq.Header.Set("Accept", "text/html")
+	cliPageRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(cliPageRec, cliPageReq)
+	if cliPageRec.Code != http.StatusFound || !strings.HasPrefix(cliPageRec.Header().Get("Location"), "/_fleet/auth/login?") {
+		t.Fatalf("expected unauthenticated browser navigation to /auth/cli-approve to redirect to login, got %d loc=%q", cliPageRec.Code, cliPageRec.Header().Get("Location"))
+	}
 }
 
 func TestEdgeAuthSecurityHardening(t *testing.T) {

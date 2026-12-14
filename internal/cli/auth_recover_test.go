@@ -204,3 +204,89 @@ func TestCLIRecoverRequestApproveApplyEndToEnd(t *testing.T) {
 	}
 	_ = codes.RecoverResponse
 }
+
+func TestCLIAuthLoginLoopbackAndBrowserChallenge(t *testing.T) {
+	// 1. Loopback API URL uses direct POST /v1/auth/cli-session.
+	cacheDir := t.TempDir()
+	t.Setenv("FLEET_CACHE_DIR", cacheDir)
+	etc := t.TempDir()
+	t.Setenv("FLEET_NEBULA_ETC", etc)
+
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/auth/cli-session" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":      "local-cli-tok-1",
+			"device":     "lighthouse",
+			"subject":    "lighthouse",
+			"expires_at": "2026-12-15T00:00:00Z",
+		})
+	}))
+	defer localSrv.Close()
+	_ = os.WriteFile(filepath.Join(etc, "fleet.json"), []byte(`{"name":"lighthouse","api":"`+localSrv.URL+`"}`), 0o644)
+
+	var out bytes.Buffer
+	cio := &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &out}
+	if err := runAuthCLILogin([]string{"--ttl-minutes", "30"}, cio, time.Millisecond); err != nil {
+		t.Fatalf("loopback runAuthCLILogin: %v", err)
+	}
+	if got := auth.ReadCLISessionToken(); got != "local-cli-tok-1" {
+		t.Fatalf("expected saved local CLI token, got %q", got)
+	}
+
+	// 2. Remote challenge flow: start -> poll (pending) -> poll (approved) -> save token, plus denied path.
+	var pollCount int
+	var denyMode bool
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/auth/cli-session/start":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"challenge_id":  "chg-1",
+				"secret":        "sec-1",
+				"authorize_url": "https://fleet.example.com/auth/cli-approve?challenge=chg-1",
+				"expires_at":    time.Now().Add(time.Minute).UTC().Format(time.RFC3339),
+			})
+		case "/v1/auth/cli-session/poll":
+			pollCount++
+			if denyMode {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "denied"})
+				return
+			}
+			if pollCount == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "pending"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":     "approved",
+				"token":      "remote-cli-tok-2",
+				"device":     "laptop",
+				"subject":    "dat@example.com",
+				"expires_at": "2026-12-15T00:00:00Z",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remoteSrv.Close()
+
+	out.Reset()
+	if err := runRemoteAuthCLILogin(remoteSrv.URL, 20, true, cio, time.Millisecond); err != nil {
+		t.Fatalf("remote runRemoteAuthCLILogin: %v", err)
+	}
+	if !strings.Contains(out.String(), "https://fleet.example.com/auth/cli-approve?challenge=chg-1") {
+		t.Fatalf("expected authorize URL printed, got %q", out.String())
+	}
+	if got := auth.ReadCLISessionToken(); got != "remote-cli-tok-2" {
+		t.Fatalf("expected saved remote CLI token, got %q", got)
+	}
+
+	denyMode = true
+	if err := runRemoteAuthCLILogin(remoteSrv.URL, 20, true, cio, time.Millisecond); err == nil || !strings.Contains(err.Error(), "denied") {
+		t.Fatalf("expected denied error from runRemoteAuthCLILogin, got %v", err)
+	}
+	if !isLoopbackAPIURL("http://127.0.0.1:7443") || !isLoopbackAPIURL("http://localhost:7443") || isLoopbackAPIURL("https://fleet.example.com") || isLoopbackAPIURL("http://10.213.0.1:7443") {
+		t.Fatal("unexpected isLoopbackAPIURL classification")
+	}
+}

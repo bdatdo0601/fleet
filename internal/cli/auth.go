@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
@@ -231,9 +233,27 @@ func cmdAuthJWKS(args []string, cio *IO) error {
 	return nil
 }
 
+func isLoopbackAPIURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
 func cmdAuthCLILogin(args []string, cio *IO) error {
+	return runAuthCLILogin(args, cio, time.Second)
+}
+
+func runAuthCLILogin(args []string, cio *IO, pollInterval time.Duration) error {
 	fs := flag.NewFlagSet("auth cli-login", flag.ContinueOnError)
 	ttlMin := fs.Int("ttl-minutes", auth.DefaultCLIAdminSessionTTLMinutes, "CLI admin session lifetime in minutes")
+	noOpen := fs.Bool("no-open", false, "print the approval URL without opening a browser")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -245,22 +265,82 @@ func cmdAuthCLILogin(args []string, cio *IO) error {
 	if err != nil {
 		return err
 	}
-	var resp struct {
-		Token     string `json:"token"`
-		Device    string `json:"device"`
-		Subject   string `json:"subject"`
-		ExpiresAt string `json:"expires_at"`
+	if isLoopbackAPIURL(api) {
+		var resp struct {
+			Token     string `json:"token"`
+			Device    string `json:"device"`
+			Subject   string `json:"subject"`
+			ExpiresAt string `json:"expires_at"`
+		}
+		if err := client.Call(api, http.MethodPost, "/v1/auth/cli-session", map[string]any{
+			"ttl_minutes": *ttlMin,
+		}, 15*time.Second, nil, &resp); err != nil {
+			return err
+		}
+		if err := auth.SaveCLISessionToken(resp.Token); err != nil {
+			return err
+		}
+		cio.info(fmt.Sprintf("saved CLI admin session for %s (expires %s)", resp.Device, resp.ExpiresAt))
+		return nil
 	}
-	if err := client.Call(api, http.MethodPost, "/v1/auth/cli-session", map[string]any{
-		"ttl_minutes": *ttlMin,
-	}, 15*time.Second, nil, &resp); err != nil {
+	return runRemoteAuthCLILogin(api, *ttlMin, *noOpen, cio, pollInterval)
+}
+
+func runRemoteAuthCLILogin(api string, ttlMin int, noOpen bool, cio *IO, pollInterval time.Duration) error {
+	var startResp struct {
+		ChallengeID  string `json:"challenge_id"`
+		Secret       string `json:"secret"`
+		AuthorizeURL string `json:"authorize_url"`
+		ExpiresAt    string `json:"expires_at"`
+	}
+	if err := client.Call(api, http.MethodPost, "/v1/auth/cli-session/start", map[string]any{
+		"ttl_minutes": ttlMin,
+	}, 15*time.Second, nil, &startResp); err != nil {
 		return err
 	}
-	if err := auth.SaveCLISessionToken(resp.Token); err != nil {
-		return err
+	cleanURL, uErr := validateBrowserURL(startResp.AuthorizeURL)
+	if uErr != nil {
+		return fmt.Errorf("server returned invalid authorize_url: %w", uErr)
 	}
-	cio.info(fmt.Sprintf("saved CLI admin session for %s (expires %s)", resp.Device, resp.ExpiresAt))
-	return nil
+	cio.info("open this URL in your browser to approve CLI admin login: " + cleanURL)
+	if !noOpen {
+		openLocalBrowser(cleanURL)
+	}
+
+	deadline := time.Now().Add(5 * time.Minute)
+	if exp, pErr := time.Parse(time.RFC3339, startResp.ExpiresAt); pErr == nil {
+		deadline = exp
+	}
+	for time.Now().Before(deadline) {
+		var pollResp struct {
+			Status    string `json:"status"`
+			Token     string `json:"token"`
+			Device    string `json:"device"`
+			Subject   string `json:"subject"`
+			ExpiresAt string `json:"expires_at"`
+		}
+		if err := client.Call(api, http.MethodPost, "/v1/auth/cli-session/poll", map[string]any{
+			"challenge_id": startResp.ChallengeID,
+			"secret":       startResp.Secret,
+		}, 15*time.Second, nil, &pollResp); err != nil {
+			return err
+		}
+		switch pollResp.Status {
+		case "approved":
+			if err := auth.SaveCLISessionToken(pollResp.Token); err != nil {
+				return err
+			}
+			cio.info(fmt.Sprintf("saved CLI admin session for %s as %s (expires %s)", pollResp.Device, cmp.Or(pollResp.Subject, pollResp.Device), pollResp.ExpiresAt))
+			return nil
+		case "denied":
+			return errors.New("CLI admin login was denied")
+		case "pending":
+			time.Sleep(pollInterval)
+		default:
+			return fmt.Errorf("unexpected CLI login poll status %q", pollResp.Status)
+		}
+	}
+	return errors.New("timed out waiting for browser approval of CLI admin login")
 }
 
 // injectPluginAuthEnv sets FLEET_IDENTITY_PUBKEY and FLEET_AUTH_REQUIRED when core auth is configured.

@@ -166,13 +166,13 @@ func (e *Engine) execSandboxExecTool(ctx context.Context, args map[string]any, r
 				return nil, err
 			}
 		}
-	case tctx.Source != "approval":
+	case !isApprovedReplay(tctx):
 		if err := e.checkToolHITL(tctx, "sandbox_exec", "sandbox_exec", fmt.Sprintf("Run sandbox command during %s run", cmp.Or(tctx.Source, "background")), cmp.Or(rawArgs, "{}")); err != nil {
 			return nil, err
 		}
 	}
 	if untrusted {
-		req.Offline = !untrustedAllowNet && (tctx.Source != "approval" || !req.Internet)
+		req.Offline = !untrustedAllowNet && (!isApprovedReplay(tctx) || !req.Internet)
 		req.Ephemeral = true
 	}
 	started := time.Now()

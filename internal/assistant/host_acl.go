@@ -94,7 +94,7 @@ func (e *Engine) execHostRequestPathAccessTool(ctx context.Context, args map[str
 		return nil, newErr("fleet host RPC dependencies unavailable", http.StatusServiceUnavailable)
 	}
 
-	if tctx.Source != "approval" {
+	if !isApprovedReplay(tctx) {
 		summary := fmt.Sprintf("Grant %s POSIX ACL (%s) on %s — %s", paths.DefaultAssistantUser, mode, rawPath, truncateText(reason, 100))
 		if err := e.checkToolHITL(tctx, "host_acl_grant", "host_request_path_access", summary, cmp.Or(rawArgs, "{}")); err != nil {
 			return nil, err

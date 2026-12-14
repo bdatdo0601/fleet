@@ -48,6 +48,23 @@ func identitySubjectForLog(r *http.Request, fleet *core.Fleet) string {
 	return ""
 }
 
+func verifyHumanIdentity(r *http.Request, fleet *core.Fleet, caller *registry.Device, pub ed25519.PublicKey, now time.Time) (auth.IdentityClaims, bool) {
+	claims, present, err := auth.VerifyIdentityHeader(r, pub, now)
+	if !present || err != nil || claims.ActorType != "human" || strings.TrimSpace(claims.Sub) == "" {
+		return auth.IdentityClaims{}, false
+	}
+	if caller != nil && strings.TrimSpace(caller.Name) != "" &&
+		!strings.EqualFold(strings.TrimSpace(claims.Device.Name), strings.TrimSpace(caller.Name)) {
+		return auth.IdentityClaims{}, false
+	}
+	if fleet != nil {
+		if minEpoch := fleet.CurrentRevocationEpoch(); minEpoch > 0 && claims.RevocationEpoch < minEpoch {
+			return auth.IdentityClaims{}, false
+		}
+	}
+	return claims, true
+}
+
 func isSensitiveCLIAdminMutation(r *http.Request) bool {
 	if r == nil {
 		return false
@@ -67,7 +84,9 @@ func isSensitiveCLIAdminMutation(r *http.Request) bool {
 		p == "/v1/plugins/update" && r.Method == http.MethodPost,
 		strings.HasPrefix(p, "/v1/plugins/") && strings.HasSuffix(p, "/config") && r.Method == http.MethodPut,
 		strings.HasPrefix(p, "/v1/plugins/") && r.Method == http.MethodDelete,
-		strings.HasPrefix(p, "/v1/assistant/permissions") && r.Method != http.MethodGet:
+		strings.HasPrefix(p, "/v1/assistant/permissions") && r.Method != http.MethodGet,
+		p == "/v1/assistant/op-token" && r.Method == http.MethodPost,
+		strings.HasPrefix(p, "/v1/assistant/approvals/") && strings.HasSuffix(p, "/decide") && r.Method == http.MethodPost:
 		return true
 	}
 	return false
@@ -85,7 +104,7 @@ func checkCLIAdminSession(r *http.Request, fleet *core.Fleet, caller *registry.D
 	if kErr != nil || len(pub) != ed25519.PublicKeySize {
 		return http.StatusServiceUnavailable, "identity key unavailable for CLI admin session check", false
 	}
-	if claims, present, vErr := auth.VerifyIdentityHeader(r, pub, time.Now().UTC()); present && vErr == nil && claims.ActorType == "human" {
+	if _, ok := verifyHumanIdentity(r, fleet, caller, pub, time.Now().UTC()); ok {
 		return 0, "", true
 	}
 	tok := strings.TrimSpace(r.Header.Get(auth.HeaderCLISession))
@@ -107,10 +126,15 @@ func registerAuthRoutes(
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
+	cliLoginStore := newCLILoginChallengeStore()
 	mux.HandleFunc("GET /v1/auth/jwks", route(false, handleAuthJWKS(fleet)))
 	mux.HandleFunc("GET /v1/auth/status", route(false, handleAuthStatus(fleet)))
 	mux.HandleFunc("PUT /v1/auth/config", route(true, handlePutAuthConfig(fleet)))
 	mux.HandleFunc("POST /v1/auth/cli-session", route(true, handlePostCLISession(fleet)))
+	mux.HandleFunc("POST /v1/auth/cli-session/start", route(true, handleStartCLISession(fleet, cliLoginStore)))
+	mux.HandleFunc("POST /v1/auth/cli-session/poll", route(true, handlePollCLISession(fleet, cliLoginStore)))
+	mux.HandleFunc("GET /auth/cli-approve", route(true, handleCLIApprovePage(fleet, cliLoginStore)))
+	mux.HandleFunc("POST /auth/cli-approve", route(true, handleCLIApproveSubmit(fleet, cliLoginStore)))
 	mux.HandleFunc("POST /v1/auth/ssh-cert", route(true, handlePostSSHCert(fleet)))
 	mux.HandleFunc("POST /v1/recover/approve", route(true, handlePostRecoverApprove(fleet)))
 	registerEdgeStateRoutes(mux, fleet, route)
@@ -285,6 +309,11 @@ func handlePutAuthConfig(fleet *core.Fleet) func(http.ResponseWriter, *http.Requ
 	}
 }
 
+func clampCLISessionTTL(reqTTL, cfgTTL int) int {
+	ttl := cmp.Or(reqTTL, cfgTTL, auth.DefaultCLIAdminSessionTTLMinutes)
+	return min(max(ttl, 1), 480)
+}
+
 func handlePostCLISession(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
 		var req struct {
@@ -293,29 +322,35 @@ func handlePostCLISession(fleet *core.Fleet) func(http.ResponseWriter, *http.Req
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		cfg, _ := auth.LoadConfig(fleet.Root)
+		if req.TTLMinutes < 0 {
+			return &core.FleetError{Msg: "ttl_minutes must be non-negative", Status: http.StatusBadRequest}
+		}
 		_, isLocal, _, err := resolvePeerIP(r, fleet.EdgeToken)
 		if err != nil {
 			return err
+		}
+		cfg, _ := auth.LoadConfig(fleet.Root)
+		if !cfg.Enabled && !isLocal {
+			return &core.FleetError{Msg: "core edge auth is not enabled", Status: http.StatusBadRequest}
 		}
 		priv, pub, err := auth.EnsureIdentityKey(fleet.Root)
 		if err != nil {
 			return err
 		}
 		var sub string
-		if cfg.Enabled && !isLocal {
-			claims, present, vErr := auth.VerifyIdentityHeader(r, pub, time.Now().UTC())
-			if !present || vErr != nil || claims.ActorType != "human" {
+		if isLocal {
+			sub = cmp.Or(identitySubjectForLog(r, fleet), caller.Name)
+		} else {
+			claims, ok := verifyHumanIdentity(r, fleet, caller, pub, time.Now().UTC())
+			if !ok {
 				return &core.FleetError{
-					Msg:    "verified human OIDC identity required to mint CLI admin session",
+					Msg:    "human OIDC authentication required to issue a CLI admin session; run 'fleet auth cli-login'",
 					Status: http.StatusUnauthorized,
 				}
 			}
-			sub = cmp.Or(claims.Email, claims.Sub, caller.Name)
-		} else {
-			sub = cmp.Or(identitySubjectForLog(r, fleet), caller.Name)
+			sub = cmp.Or(claims.Email, claims.Sub)
 		}
-		ttlMin := min(cmp.Or(req.TTLMinutes, cfg.CLIAdminSessionTTLMinutes, auth.DefaultCLIAdminSessionTTLMinutes), 480)
+		ttlMin := clampCLISessionTTL(req.TTLMinutes, cfg.CLIAdminSessionTTLMinutes)
 		tok, exp, err := auth.SignCLISessionToken(priv, caller.Name, sub, fleet.CurrentRevocationEpoch(), time.Duration(ttlMin)*time.Minute, time.Now().UTC())
 		if err != nil {
 			return err
