@@ -1,0 +1,56 @@
+[← Back to README](../README.md)
+
+# Assistant & Plugins
+
+Fleet runs an always-on chief-of-staff assistant inside an isolated macOS user space and supervises self-hosted plugins on the lighthouse (such as `slacker` and `pocket-id`). See [Command Reference](commands.md) for the full `fleet assistant` and `fleet plugin` CLI commands.
+
+**Design docs:**
+- [Always-On Assistant Design](assistant-design.md) — OS user-space isolation (`fleet-assistant`), System 1/2 routing, Obsidian vault skills, native macOS Seatbelt Code Mode, Permissions & Event Trust UI, and proactive ingestion
+- [Durable Turns Design](durable-turns-design.md) — crash-recoverable assistant runs (`assistant_runs` / `assistant_run_steps`), replay policies, and Code Mode approval continuity
+- [Unified Event Filter Stream & Wakeup Queue Design](event-filter-stream-design.md) — two-lane wakeup queue, 4-state digest ledger, trust-isolated batching, and inbox coalescing
+
+## Always-On Assistant OS User Space (`fleet assistant user`)
+
+On the lighthouse, the always-on assistant runs in its own unprivileged macOS user space (`fleet-assistant`, state in `~fleet-assistant/.fleet-assistant/`) separate from the owner's `fleet serve` daemon:
+
+- **Provision & onboard on the lighthouse:**
+  ```sh
+  fleet assistant user create --obsidian-vault ~/Documents/Vault   # creates fleet-assistant user, Python venv, LaunchDaemon, and vault ACL
+  fleet assistant user status [--json]                             # inspect OS user, shared sockets, tokens, venv, and ACL grants
+  fleet assistant user grant-path ~/Projects/notes --mode read_write
+  fleet assistant user revoke-path ~/Projects/notes
+  fleet assistant user update                                      # repair permissions, Python packages, and LaunchDaemons
+  fleet assistant user remove --yes [--purge]                      # unload daemons, revoke POSIX ACLs, and delete OS user
+  ```
+- **Hardened local boundary & secrets:** `fleet serve` holds `~/.fleet/admin.token`, `op-service-account.token`, `assistant-approval.key`, and `assistant-rpc.token` (`0600`), resolves `op://` secrets strictly in memory over `fleet-rpc.sock` (`0660`), proxies assistant HTTP/SSE traffic over `assistant.sock` (`0660`), and gates loopback/`10.213.0.1` API calls behind `X-Fleet-Admin-Token` or the `fleet_admin_session` cookie (`fleet assistant open`).
+- **Native Seatbelt Code Mode & Event Trust:** Trusted turns get full assistant-workspace r/w and outbound internet by default; untrusted event turns run in ephemeral temp dirs with outbound internet blocked unless `untrusted_allow_network` is toggled on. Manage event trust rules (`Scan & Suggest (jev)`), host POSIX ACLs, active domain grants, and untrusted network access in **Permissions & Trust** (`#chat` → `•••` → **Permissions & Trust**).
+
+## Slack reaction dispatcher (`slacker` built-in plugin)
+
+Slack Socket Mode listening, reaction-triggered session dispatch, `@bot` delegation, and Slack MCP tools run through the built-in `slacker` plugin (`internal/slackerplugin/`, installed via `fleet plugin install slacker`), supervised on the lighthouse and exposed over the mesh at `https://slacker.<mesh-domain>` and in Web UI `#plugins`.
+
+### Setup
+
+1. **Install the built-in plugin and print the Slack App Manifest:**
+   ```bash
+   fleet plugin install slacker
+   ```
+   Use the `fleet-slack` skill (`mcp__slacker__get_manifest`) or the `#plugins` / `https://slacker.<mesh-domain>` UI to copy the Slack App Manifest. The manifest configures Socket Mode, a Bot User (`Fleet Assistant` with `app_mention`, `app_mentions:read`, `chat:write`, and `reactions:write`), `reaction_added`, and User OAuth scopes (`reactions:read`, `reactions:write`, `channels:history`, `groups:history`, `im:history`, `mpim:history`, `channels:read`, `groups:read`, `users:read`, `chat:write`, `search:read`).
+2. **Create the Slack app and store credentials in 1Password:**
+   - Open `https://api.slack.com/apps` -> **Create New App** -> **From a manifest** -> pick the workspace -> paste the manifest -> create.
+   - Generate an App-Level Token (`xapp-...`) with `connections:write`, install the app to obtain the User OAuth Token (`xoxp-...`) and Bot User OAuth Token (`xoxb-...`), and invite the bot into target channels (`/invite @Fleet Assistant`).
+   - Store `app_token`, `user_token`, and optional `bot_token` / `signing_secret` in the 1Password `FleetAgent` vault under `plugin-slacker` (or pass `--vault` / `--item` / `--profile`).
+3. **Configure accounts, channel mappings, and emoji rules:**
+   ```bash
+   fleet plugin setup slacker --profile personal
+   fleet plugin config get slacker
+   fleet plugin doctor slacker
+   ```
+   Configure workspace accounts, channel-to-device/repo mappings, emoji-to-harness mappings, and `allow_unmapped_send` via `fleet plugin config set slacker ...`, the Web UI (`https://slacker.<mesh-domain>` / `#plugins`), or the `mcp__slacker__*` admin tools.
+4. **React in Slack:**
+   React to a message in a mapped channel with `:claude:`, `:agy:`, or `:codex:`. The `slacker` plugin validates `authorized_user_id`, persists the job in its plugin data directory before acknowledging Socket Mode, emits `slack.*` events into the Fleet Event Bus (`plugin_streams`), and dispatches `fleet session` via Fleet's plugin `spawn` capability.
+
+### Agent Slack tools & delegation
+
+- **MCP tools (`mcp__slacker__*`, `fleet-slack` skill):** `list_accounts`, `list_channels`, `read_messages`, `send_message`, and `add_reaction` (scoped by device ACLs on managed nodes), plus admin mapping tools (`get_status`, `list_mappings`, `set_channel_mapping`, `delete_channel_mapping`, `set_emoji_mapping`, `delete_emoji_mapping`, `get_manifest`).
+- **Owner `@bot` delegation to assistant:** When an account's `authorized_user_id` `@`-mentions the bot (`@Fleet Assistant ...`) in a channel, `slacker` emits a trusted `slack.delegation` event into the Event Bus to wake the always-on Fleet assistant directly.
