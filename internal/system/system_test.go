@@ -339,3 +339,44 @@ func TestBuildSyncDaemonOptsIntervalsAndArgs(t *testing.T) {
 		t.Fatalf("unexpected peer args: %v", peer.Args)
 	}
 }
+
+func TestEnsureLaunchdDaemonCurrentOnlyReloadsOnChange(t *testing.T) {
+	tmp := t.TempDir()
+	plistPath := filepath.Join(tmp, paths.SyncLabel+".plist")
+	oldPlist := "<?xml version=\"1.0\"?><plist><dict><key>StartInterval</key><integer>300</integer></dict></plist>\n"
+	if err := os.WriteFile(plistPath, []byte(oldPlist), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFn := func(path, content string, mode os.FileMode) (bool, error) {
+		return paths.WriteFileAtomic(path, []byte(content), mode, nil, nil)
+	}
+
+	var reloads int
+	opts := buildSyncDaemonOpts("/usr/local/libexec/fleet/fleet", "/usr/local/libexec/fleet", false, true, "/Users/test/.local/state/fleet-node/sync-now.req")
+	changed, err := ensureLaunchdDaemonCurrent(opts, plistPath, writeFn, func(label, p string) error {
+		reloads++
+		if label != paths.SyncLabel || p != plistPath {
+			t.Fatalf("unexpected reload args: label=%q path=%q", label, p)
+		}
+		return nil
+	})
+	if err != nil || !changed || reloads != 1 {
+		t.Fatalf("first migration = changed=%v reloads=%d err=%v, want changed=true reloads=1", changed, reloads, err)
+	}
+	updatedBytes, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(updatedBytes), "<string>--scheduled</string>") || !strings.Contains(string(updatedBytes), "<integer>900</integer>") {
+		t.Fatalf("expected migrated plist to contain --scheduled and 900:\n%s", string(updatedBytes))
+	}
+
+	changed, err = ensureLaunchdDaemonCurrent(opts, plistPath, writeFn, func(string, string) error {
+		reloads++
+		return nil
+	})
+	if err != nil || changed || reloads != 1 {
+		t.Fatalf("idempotent check = changed=%v reloads=%d err=%v, want changed=false reloads=1", changed, reloads, err)
+	}
+}

@@ -482,6 +482,9 @@ func cmdSync(args []string, cio *IO) error {
 				updateLighthouseRelease(cio, stamp, node, *force, lhWatch, ifNoneMatch, st)
 				return nil
 			},
+			afterFullSync: func() {
+				ensureSyncDaemonSchedule(cio, stamp, node, isLighthouse)
+			},
 		})
 	}
 
@@ -501,6 +504,7 @@ func cmdSync(args []string, cio *IO) error {
 	if !earlyExit && scope == core.SyncScopeFull {
 		st.LastFullSyncAt = time.Now().UTC().Format(time.RFC3339)
 		_ = saveSyncState(statePath, st)
+		ensureSyncDaemonSchedule(cio, stamp, node, isLighthouse)
 	}
 	return nil
 }
