@@ -28,14 +28,12 @@ const (
 	PocketIDGitHubRepo = "pocket-id/pocket-id"
 	// SlackerPluginName is the built-in Fleet plugin name for Slack Socket Mode & MCP.
 	SlackerPluginName = "slacker"
-	// ObservabilityPluginName is the built-in Fleet plugin name for VictoriaMetrics, VictoriaLogs, and Perses.
+	// ObservabilityPluginName is the built-in Fleet plugin name for VictoriaMetrics and VictoriaLogs.
 	ObservabilityPluginName = "observability"
 	// VictoriaMetricsGitHubRepo is the upstream GitHub release repository for VictoriaMetrics binaries.
 	VictoriaMetricsGitHubRepo = "VictoriaMetrics/VictoriaMetrics"
 	// VictoriaLogsGitHubRepo is the upstream GitHub release repository for VictoriaLogs binaries.
 	VictoriaLogsGitHubRepo = "VictoriaMetrics/VictoriaLogs"
-	// PersesGitHubRepo is the upstream GitHub release repository for Perses binaries and UI plugins.
-	PersesGitHubRepo = "perses/perses"
 )
 
 //go:embed builtin_skills/fleet-slack/SKILL.md

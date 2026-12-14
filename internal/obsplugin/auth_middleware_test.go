@@ -27,9 +27,8 @@ func TestObsPluginProxyRejectsUnsignedLoopbackWhenAuthRequired(t *testing.T) {
 	defer vmSrv.Close()
 
 	h, err := NewProxyHandler(ProxyOpts{
-		VMBaseURL:     vmSrv.URL,
-		VLBaseURL:     vmSrv.URL,
-		PersesBaseURL: vmSrv.URL,
+		VMBaseURL: vmSrv.URL,
+		VLBaseURL: vmSrv.URL,
 	})
 	if err != nil {
 		t.Fatal(err)

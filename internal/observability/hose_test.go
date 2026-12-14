@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
@@ -505,5 +506,113 @@ func TestHoseExpandedMachineInferenceHistogramsAndOpsMetrics(t *testing.T) {
 
 	if !strings.Contains(logs, `"source":"machine_orphan"`) || !strings.Contains(logs, `"level":"warn"`) || !strings.Contains(logs, `pid=99`) {
 		t.Fatalf("expected machine_orphan warning log in:\n%s", logs)
+	}
+}
+
+func TestHoseSignedIdentityAndExtendedMetrics(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	if _, _, err := auth.EnsureIdentityKey(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	plugDir := filepath.Join(stateDir, "plugins", "observability")
+	if err := os.MkdirAll(plugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var metricBodies, logBodies []string
+	var metricAuth, logAuth int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/import/prometheus":
+			if r.Header.Get(auth.HeaderIdentity) != "" {
+				metricAuth++
+			}
+			metricBodies = append(metricBodies, string(raw))
+		case "/insert/jsonline":
+			if r.Header.Get(auth.HeaderIdentity) != "" {
+				logAuth++
+			}
+			logBodies = append(logBodies, string(raw))
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(`{"name":"observability","version":"1.0.0","service":{"upstream":"`+srv.URL+`"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 13, 14, 15, 16, 250*int(time.Millisecond), time.UTC)
+	h := NewHose(HoseOpts{
+		StateDir:      stateDir,
+		FlushInterval: time.Hour,
+		NowFn:         func() time.Time { return now },
+	})
+	defer h.Close()
+
+	h.RecordMachineSample(telemetry.MachineSample{
+		Device:        "macbook",
+		SampledAt:     now.Format(time.RFC3339Nano),
+		OS:            "darwin",
+		Arch:          "arm64",
+		Model:         "MacBookPro18,2",
+		Collector:     "darwin-sysctl",
+		CPUCores:      10,
+		BrowserCPUPct: 25.0,
+		GoRuntime: &telemetry.GoRuntimeStats{
+			Daemon: "serve",
+			PID:    7788,
+		},
+	})
+	h.RecordOpsHealth(OpsHealthSample{
+		AssistantReachable: false,
+		AssistantError:     "gateway offline",
+		LocalLLMEnabled:    true,
+		CuratorEnabled:     true,
+		CuratorConfigured:  true,
+		CuratorLastError:   "curator failed",
+		EmbedderEnabled:    true,
+		EmbedderLastError:  "embedder failed",
+		Devices: []DeviceOnlineSample{
+			{Device: "macbook", Kind: "laptop", Online: true},
+		},
+	})
+	if err := h.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	mu.Lock()
+	metrics := strings.Join(metricBodies, "\n")
+	logs := strings.Join(logBodies, "\n")
+	mAuth, lAuth := metricAuth, logAuth
+	mu.Unlock()
+
+	if mAuth == 0 || lAuth == 0 {
+		t.Fatalf("expected X-Fleet-Identity header on both metrics (%d) and logs (%d) pushes", mAuth, lAuth)
+	}
+	for _, want := range []string{
+		`fleet_machine_info{device="macbook",os="darwin",arch="arm64",model="MacBookPro18,2",collector="darwin-sysctl"} 1`,
+		`fleet_browser_cpu_host_pct{device="macbook"} 2.5`,
+		`fleet_go_runtime_info{device="macbook",daemon="serve",pid="7788"} 1`,
+		`fleet_local_llm_enabled 1`,
+		`fleet_curator_configured 1`,
+		`fleet_machine_online{device="macbook",kind="laptop"} 1`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("expected metric %q in:\n%s", want, metrics)
+		}
+	}
+	for _, wantLog := range []string{`"source":"ops_health"`, `gateway offline`, `curator failed`, `embedder failed`} {
+		if !strings.Contains(logs, wantLog) {
+			t.Fatalf("expected ops health log fragment %q in:\n%s", wantLog, logs)
+		}
 	}
 }

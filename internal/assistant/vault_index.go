@@ -468,7 +468,7 @@ func (e *Engine) recordVaultEmbedCall(ctx context.Context, embedCfg memory.Embed
 	}
 	e.recordInferenceCall(telemetry.InferenceCall{
 		Source:       "assistant",
-		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+		CreatedAt:    time.Now().UTC().Format(time.RFC3339Nano),
 		Lane:         lane,
 		Module:       "vault_embeddings",
 		Stream:       stream,

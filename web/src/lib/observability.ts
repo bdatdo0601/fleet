@@ -1,10 +1,3 @@
-export interface ObservabilityDashboardLink {
-  slug: string;
-  title: string;
-  path: string;
-  url?: string;
-}
-
 export interface ObservabilityStatus {
   installed: boolean;
   running: boolean;
@@ -12,20 +5,14 @@ export interface ObservabilityStatus {
   domain?: string;
   vm_ok: boolean;
   vl_ok: boolean;
-  perses_running: boolean;
-  idle_timeout?: string;
-  last_activity?: string;
-  dashboards?: ObservabilityDashboardLink[];
-  plugin_dashboards?: string[];
+  vmui_url?: string;
+  vlui_url?: string;
+  vmui_external_url?: string;
+  vlui_external_url?: string;
   tailed_logs?: string[];
   scraped_plugins?: string[];
   spool_path?: string;
   spool_bytes: number;
   spool_files: number;
   error?: string;
-}
-
-export interface PersesStopResponse {
-  ok: boolean;
-  stopped: boolean;
 }

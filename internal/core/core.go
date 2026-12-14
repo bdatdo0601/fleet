@@ -24,6 +24,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/release"
 	"github.com/bdatdo0601/fleet/internal/render"
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 )
 
@@ -162,6 +163,7 @@ type Fleet struct {
 	Events           *events.Bus
 	PluginWebhooks   *PluginWebhookDispatcher
 	PluginStreams    *PluginStreamIngester
+	MachineCache     *telemetry.MachineSnapshotCache
 	EdgeToken        string
 	AdminToken       string
 	OnAgentProgress  func(agents.Session)
@@ -246,6 +248,7 @@ func Open(root string) (*Fleet, error) {
 		Embedder:        embedder,
 		Events:          evBus,
 		PluginWebhooks:  NewPluginWebhookDispatcher(evBus, root, nil),
+		MachineCache:    telemetry.NewMachineSnapshotCache(),
 	}
 	f.PluginStreams = NewPluginStreamIngester(f)
 	f.wireEvents()

@@ -21,33 +21,29 @@ import (
 )
 
 const (
-	defaultHost              = "127.0.0.1"
-	defaultPort              = 18429
-	defaultVMPort            = 18428
-	defaultPersesPort        = 18430
-	defaultVLPort            = 18431
-	defaultVMMemoryLimit     = "128MB"
-	defaultVMRetention       = "90d"
-	defaultVLMemoryLimit     = "64MB"
-	defaultVLRetention       = "30d"
-	defaultPersesIdleTimeout = 10 * time.Minute
+	defaultHost          = "127.0.0.1"
+	defaultPort          = 18429
+	defaultVMPort        = 18428
+	defaultVLPort        = 18431
+	defaultVMMemoryLimit = "128MB"
+	defaultVMRetention   = "90d"
+	defaultVLMemoryLimit = "64MB"
+	defaultVLRetention   = "30d"
 )
 
-// Config holds runtime parameters for VictoriaMetrics, VictoriaLogs, Perses, and the HTTP proxy.
+// Config holds runtime parameters for VictoriaMetrics, VictoriaLogs, and the HTTP/MCP proxy.
 type Config struct {
-	Host              string
-	Port              int
-	VMPort            int
-	VLPort            int
-	PersesPort        int
-	VMMemoryLimit     string
-	VMRetention       string
-	VLMemoryLimit     string
-	VLRetention       string
-	PersesIdleTimeout time.Duration
-	DataDir           string
-	RuntimeDir        string
-	StateDir          string
+	Host          string
+	Port          int
+	VMPort        int
+	VLPort        int
+	VMMemoryLimit string
+	VMRetention   string
+	VLMemoryLimit string
+	VLRetention   string
+	DataDir       string
+	RuntimeDir    string
+	StateDir      string
 }
 
 func envPort(key string, def int) int {
@@ -60,38 +56,29 @@ func envPort(key string, def int) int {
 }
 
 // ConfigFromEnv constructs a validated Config from environment variables and defaults.
+// Legacy PERSES_* environment variables in existing plugin manifests are ignored.
 func ConfigFromEnv() (Config, error) {
 	homeDir, _ := os.UserHomeDir()
 	homeDir = cmp.Or(strings.TrimSpace(homeDir), os.Getenv("HOME"), ".")
 	defaultData := filepath.Join(homeDir, ".local", "share", "observability")
 	defaultRT := filepath.Join(paths.PluginsDir(paths.StateDir()), "observability", "runtime")
 
-	idleTimeout := defaultPersesIdleTimeout
-	if rawIdle := strings.TrimSpace(os.Getenv("PERSES_IDLE_TIMEOUT")); rawIdle != "" {
-		d, err := time.ParseDuration(rawIdle)
-		if err != nil || d <= 0 {
-			return Config{}, fmt.Errorf("invalid PERSES_IDLE_TIMEOUT %q", rawIdle)
-		}
-		idleTimeout = d
-	}
 	return Config{
-		Host:              cmp.Or(strings.TrimSpace(os.Getenv("HOST")), defaultHost),
-		Port:              envPort("PORT", defaultPort),
-		VMPort:            envPort("VM_PORT", defaultVMPort),
-		VLPort:            envPort("VL_PORT", defaultVLPort),
-		PersesPort:        envPort("PERSES_PORT", defaultPersesPort),
-		VMMemoryLimit:     cmp.Or(strings.TrimSpace(os.Getenv("VM_MEMORY_LIMIT")), defaultVMMemoryLimit),
-		VMRetention:       cmp.Or(strings.TrimSpace(os.Getenv("VM_RETENTION")), defaultVMRetention),
-		VLMemoryLimit:     cmp.Or(strings.TrimSpace(os.Getenv("VL_MEMORY_LIMIT")), defaultVLMemoryLimit),
-		VLRetention:       cmp.Or(strings.TrimSpace(os.Getenv("VL_RETENTION")), defaultVLRetention),
-		PersesIdleTimeout: idleTimeout,
-		DataDir:           cmp.Or(strings.TrimSpace(os.Getenv("DATA_DIR")), defaultData),
-		RuntimeDir:        cmp.Or(strings.TrimSpace(os.Getenv("RUNTIME_DIR")), defaultRT),
-		StateDir:          cmp.Or(strings.TrimSpace(os.Getenv("FLEET_STATE_DIR")), paths.StateDir()),
+		Host:          cmp.Or(strings.TrimSpace(os.Getenv("HOST")), defaultHost),
+		Port:          envPort("PORT", defaultPort),
+		VMPort:        envPort("VM_PORT", defaultVMPort),
+		VLPort:        envPort("VL_PORT", defaultVLPort),
+		VMMemoryLimit: cmp.Or(strings.TrimSpace(os.Getenv("VM_MEMORY_LIMIT")), defaultVMMemoryLimit),
+		VMRetention:   cmp.Or(strings.TrimSpace(os.Getenv("VM_RETENTION")), defaultVMRetention),
+		VLMemoryLimit: cmp.Or(strings.TrimSpace(os.Getenv("VL_MEMORY_LIMIT")), defaultVLMemoryLimit),
+		VLRetention:   cmp.Or(strings.TrimSpace(os.Getenv("VL_RETENTION")), defaultVLRetention),
+		DataDir:       cmp.Or(strings.TrimSpace(os.Getenv("DATA_DIR")), defaultData),
+		RuntimeDir:    cmp.Or(strings.TrimSpace(os.Getenv("RUNTIME_DIR")), defaultRT),
+		StateDir:      cmp.Or(strings.TrimSpace(os.Getenv("FLEET_STATE_DIR")), paths.StateDir()),
 	}, nil
 }
 
-// Run starts VictoriaMetrics, VictoriaLogs, log tailing, plugin scraping, scale-to-zero Perses, and HTTP/MCP proxy.
+// Run starts VictoriaMetrics, VictoriaLogs, log tailing, plugin scraping, and the HTTP/MCP proxy.
 func Run(ctx context.Context) error {
 	cfg, err := ConfigFromEnv()
 	if err != nil {
@@ -104,15 +91,8 @@ func Run(ctx context.Context) error {
 		return fmt.Errorf("prepare vl data dir: %w", err)
 	}
 
-	persesFiles, err := PreparePersesConfig(cfg)
-	if err != nil {
-		return fmt.Errorf("prepare perses provisioning: %w", err)
-	}
-	pluginDashboards := SyncPluginDashboards(cfg.StateDir, persesFiles.ProvisioningDir)
-
 	vmAddr := fmt.Sprintf("127.0.0.1:%d", cfg.VMPort)
 	vlAddr := fmt.Sprintf("127.0.0.1:%d", cfg.VLPort)
-	persesAddr := fmt.Sprintf("127.0.0.1:%d", cfg.PersesPort)
 
 	vmBin := filepath.Join(cfg.RuntimeDir, "victoria-metrics-prod")
 	vlBin := filepath.Join(cfg.RuntimeDir, "victoria-logs-prod")
@@ -138,16 +118,6 @@ func Run(ctx context.Context) error {
 		})
 	})
 
-	pm := NewPersesManager(PersesManagerOpts{
-		BinPath:     filepath.Join(cfg.RuntimeDir, "perses"),
-		ConfigPath:  persesFiles.ConfigPath,
-		ListenAddr:  persesAddr,
-		IdleTimeout: cfg.PersesIdleTimeout,
-	})
-	wg.Go(func() {
-		pm.RunReaper(runCtx)
-	})
-
 	tailer := NewLogTailer(cfg.StateDir, "http://"+vlAddr)
 	wg.Go(func() {
 		tailer.Run(runCtx)
@@ -159,13 +129,10 @@ func Run(ctx context.Context) error {
 	})
 
 	handler, err := NewProxyHandler(ProxyOpts{
-		VMBaseURL:        "http://" + vmAddr,
-		VLBaseURL:        "http://" + vlAddr,
-		PersesBaseURL:    "http://" + persesAddr,
-		Perses:           pm,
-		Tailer:           tailer,
-		Scraper:          scraper,
-		PluginDashboards: pluginDashboards,
+		VMBaseURL: "http://" + vmAddr,
+		VLBaseURL: "http://" + vlAddr,
+		Tailer:    tailer,
+		Scraper:   scraper,
 	})
 	if err != nil {
 		return err
@@ -182,7 +149,7 @@ func Run(ctx context.Context) error {
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return runCtx },
 	}
-	_, _ = fmt.Fprintf(os.Stderr, "observability plugin listening on %s (vm=%s vl=%s perses=%s idle=%s)\n", listenAddr, vmAddr, vlAddr, persesAddr, cfg.PersesIdleTimeout)
+	_, _ = fmt.Fprintf(os.Stderr, "observability plugin listening on %s (vm=%s vl=%s)\n", listenAddr, vmAddr, vlAddr)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -198,12 +165,10 @@ func Run(ctx context.Context) error {
 		shutCtx, shutCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer shutCancel()
 		_ = srv.Shutdown(shutCtx)
-		_ = pm.Stop()
 		cancel()
 		wg.Wait()
 		return nil
 	case sErr := <-errCh:
-		_ = pm.Stop()
 		cancel()
 		wg.Wait()
 		return sErr

@@ -149,9 +149,12 @@ func applyDecisionUsage(rec *telemetry.InferenceCall, respBytes []byte) {
 	var meta struct {
 		Provider string `json:"provider"`
 		Usage    *struct {
-			PromptTokens        int     `json:"prompt_tokens"`
-			CompletionTokens    int     `json:"completion_tokens"`
-			Cost                float64 `json:"cost"`
+			PromptTokens     int     `json:"prompt_tokens"`
+			CompletionTokens int     `json:"completion_tokens"`
+			Cost             float64 `json:"cost"`
+			CostDetails      *struct {
+				UpstreamInferenceCost float64 `json:"upstream_inference_cost"`
+			} `json:"cost_details"`
 			PromptTokensDetails *struct {
 				CachedTokens int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
@@ -165,6 +168,9 @@ func applyDecisionUsage(rec *telemetry.InferenceCall, respBytes []byte) {
 		rec.PromptTokens = meta.Usage.PromptTokens
 		rec.CompletionTokens = meta.Usage.CompletionTokens
 		rec.CostUSD = meta.Usage.Cost
+		if rec.CostUSD <= 0 && meta.Usage.CostDetails != nil && meta.Usage.CostDetails.UpstreamInferenceCost > 0 {
+			rec.CostUSD = meta.Usage.CostDetails.UpstreamInferenceCost
+		}
 		if meta.Usage.PromptTokensDetails != nil {
 			rec.CachedTokens = meta.Usage.PromptTokensDetails.CachedTokens
 		}

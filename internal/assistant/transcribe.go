@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const transcribeOutputCapBytes = 256 * 1024
@@ -233,4 +235,32 @@ func truncateTailText(s string, maxLen int) string {
 		return s
 	}
 	return "..." + string(runes[len(runes)-maxLen:])
+}
+
+func (e *Engine) transcribeWithTelemetry(ctx context.Context, tr AudioTranscriber, tcfg TranscribeConfig, audioPath, stream string) (string, error) {
+	started := time.Now()
+	text, err := tr.Transcribe(ctx, tcfg, audioPath)
+	modelName := cmp.Or(filepath.Base(strings.TrimSpace(tcfg.ModelPath)), "whisper")
+	if modelName == "." || modelName == string(filepath.Separator) {
+		modelName = "whisper"
+	}
+	rec := telemetry.InferenceCall{
+		Source:     "assistant",
+		CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
+		Lane:       "foreground",
+		Module:     "transcribe",
+		Stream:     cmp.Or(strings.TrimSpace(stream), "transcribe.whisper"),
+		CallKind:   "transcribe",
+		Provider:   "local",
+		Model:      modelName,
+		IsLocal:    true,
+		Status:     "ok",
+		DurationMS: time.Since(started).Milliseconds(),
+	}
+	if err != nil {
+		rec.Status = telemetry.ClassifyErrorStatus(ctx, err)
+		rec.ErrorText = err.Error()
+	}
+	e.recordInferenceCall(rec)
+	return text, err
 }

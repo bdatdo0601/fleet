@@ -145,7 +145,7 @@ func observabilityMCPTools() []mcpToolSpec {
 		},
 		{
 			Name:        "observability_status",
-			Description: "Inspect VictoriaMetrics, VictoriaLogs, Perses scale-to-zero status, tailed log files, and scraped plugins.",
+			Description: "Inspect VictoriaMetrics, VictoriaLogs, VMUI endpoints, tailed log files, and scraped plugins.",
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},

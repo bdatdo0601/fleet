@@ -56,7 +56,7 @@ func (c *Client) emitCall(rec telemetry.InferenceCall) {
 func buildCallBase(ctx context.Context, callKind, provider, model string, isLocal bool, defLane, defModule, defStream string) telemetry.InferenceCall {
 	rec := telemetry.InferenceCall{
 		Source:    "assistant",
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 		Lane:      defLane,
 		Module:    defModule,
 		Stream:    defStream,
@@ -350,6 +350,7 @@ func BuildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMe
 		return body
 	}
 	if isOpenRouterURL(targetBaseURL) {
+		body["usage"] = map[string]any{"include": true}
 		prov := map[string]any{}
 		if cfg.ZDR {
 			prov["zdr"] = true
@@ -509,9 +510,12 @@ func ParseCompleteTextResponse(respBytes []byte, effModel string, rec *telemetry
 			} `json:"message"`
 		} `json:"choices"`
 		Usage *struct {
-			PromptTokens        int     `json:"prompt_tokens"`
-			CompletionTokens    int     `json:"completion_tokens"`
-			Cost                float64 `json:"cost"`
+			PromptTokens     int     `json:"prompt_tokens"`
+			CompletionTokens int     `json:"completion_tokens"`
+			Cost             float64 `json:"cost"`
+			CostDetails      *struct {
+				UpstreamInferenceCost float64 `json:"upstream_inference_cost"`
+			} `json:"cost_details"`
 			PromptTokensDetails *struct {
 				CachedTokens int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
@@ -528,6 +532,9 @@ func ParseCompleteTextResponse(respBytes []byte, effModel string, rec *telemetry
 		rec.PromptTokens = parsed.Usage.PromptTokens
 		rec.CompletionTokens = parsed.Usage.CompletionTokens
 		rec.CostUSD = parsed.Usage.Cost
+		if rec.CostUSD <= 0 && parsed.Usage.CostDetails != nil && parsed.Usage.CostDetails.UpstreamInferenceCost > 0 {
+			rec.CostUSD = parsed.Usage.CostDetails.UpstreamInferenceCost
+		}
 		if parsed.Usage.PromptTokensDetails != nil {
 			rec.CachedTokens = parsed.Usage.PromptTokensDetails.CachedTokens
 		}

@@ -227,6 +227,9 @@ func handleNodeFrame(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundle
 		if frame.Heartbeat.Machine != nil {
 			sample := *frame.Heartbeat.Machine
 			sample.Device = device
+			if fleet.MachineCache != nil {
+				fleet.MachineCache.Update(sample)
+			}
 			observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
 		}
 	case "event":

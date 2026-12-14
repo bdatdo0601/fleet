@@ -220,3 +220,67 @@ func TestCompleteTextRetriesAndDecisions(t *testing.T) {
 		t.Fatalf("unexpected Decide answers: %+v", ans)
 	}
 }
+
+func TestCostDetailsFallbackAndUsageInclude(t *testing.T) {
+	t.Parallel()
+	orBody := BuildChatRequestBody(Config{}, "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4", []ChatMessage{{Role: "user", Content: "hi"}}, nil, false, 128, false)
+	if u, ok := orBody["usage"].(map[string]any); !ok || u["include"] != true {
+		t.Fatalf("expected OpenRouter request payload to set usage.include=true, got %#v", orBody["usage"])
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/chat/completions":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if stream, _ := body["stream"].(bool); stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, strings.Join([]string{
+					`data: {"choices":[{"delta":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"cost":0,"cost_details":{"upstream_inference_cost":0.025}}}`,
+					`data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"cost":0}}`,
+					`data: [DONE]`,
+					``,
+				}, "\n\n"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"provider":"Anthropic","choices":[{"finish_reason":"stop","message":{"content":"done"}}],"usage":{"prompt_tokens":20,"completion_tokens":5,"cost":0,"cost_details":{"upstream_inference_cost":0.0125}}}`)
+		case "/api/alpha/decisions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"provider":"Google","answers":{"ok":{"noul":0.9}},"usage":{"prompt_tokens":12,"completion_tokens":2,"cost":0,"cost_details":{"upstream_inference_cost":0.0042}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var emitted []telemetry.InferenceCall
+	cli := NewClient()
+	cli.OnCall = func(rec telemetry.InferenceCall) { emitted = append(emitted, rec) }
+	cfg := Config{APIKey: "sk-test", BaseURL: srv.URL + "/api/v1", DecisionModel: "google/gemini-2.5-flash"}
+
+	txt, err := cli.CompleteText(t.Context(), cfg, "anthropic/claude-sonnet-4", "sys", "hi", 128)
+	if err != nil || txt != "done" {
+		t.Fatalf("CompleteText: txt=%q err=%v", txt, err)
+	}
+	if len(emitted) < 1 || emitted[0].CostUSD != 0.0125 {
+		t.Fatalf("expected CompleteText upstream_inference_cost 0.0125, got %+v", emitted)
+	}
+
+	sRes, err := cli.StreamChat(t.Context(), cfg, "anthropic/claude-sonnet-4", []ChatMessage{{Role: "user", Content: "hi"}}, nil, nil)
+	if err != nil {
+		t.Fatalf("StreamChat: %v", err)
+	}
+	if sRes.Usage.CostUSD != 0.025 {
+		t.Fatalf("expected StreamChat to preserve non-zero cost 0.025 across zero trailing chunk, got %v", sRes.Usage.CostUSD)
+	}
+
+	if _, err := cli.Decide(t.Context(), cfg, "ctx", []DecisionQuestion{{ID: "ok", Type: "noul", Prompt: "ok?"}}); err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if len(emitted) < 3 || emitted[2].CostUSD != 0.0042 {
+		t.Fatalf("expected Decide upstream_inference_cost 0.0042 in emitted telemetry, got %+v", emitted)
+	}
+}

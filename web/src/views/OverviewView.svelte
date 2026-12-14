@@ -48,11 +48,17 @@ import { reconcileKeyedArray } from "../lib/reconcile";
   const tab = $derived<OverviewTab>(
     !appStore.isAdmin
       ? "summary"
-      : activeSub === "observability"
+      : activeSub === "observability" || activeSub.startsWith("observability/")
         ? "observability"
         : activeSub === "events" || activeSub.startsWith("events/")
           ? "events"
           : "summary"
+  );
+
+  const observabilitySub = $derived(
+    activeSub.startsWith("observability/")
+      ? activeSub.slice("observability/".length)
+      : ""
   );
 
   const eventsQuery = $derived(
@@ -302,7 +308,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
   {/if}
 
   {#if tab === "observability"}
-    <TelemetryView {ctx} embedded={true} />
+    <TelemetryView {ctx} subRoute={observabilitySub} embedded={true} />
   {:else if tab === "events"}
     <EventsView {ctx} sub={eventsQuery} embedded={true} />
   {:else}

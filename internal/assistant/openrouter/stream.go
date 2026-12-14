@@ -129,9 +129,12 @@ type streamChunk struct {
 		} `json:"delta"`
 	} `json:"choices"`
 	Usage *struct {
-		PromptTokens        int     `json:"prompt_tokens"`
-		CompletionTokens    int     `json:"completion_tokens"`
-		Cost                float64 `json:"cost"`
+		PromptTokens     int     `json:"prompt_tokens"`
+		CompletionTokens int     `json:"completion_tokens"`
+		Cost             float64 `json:"cost"`
+		CostDetails      *struct {
+			UpstreamInferenceCost float64 `json:"upstream_inference_cost"`
+		} `json:"cost_details"`
 		PromptTokensDetails *struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
@@ -157,7 +160,13 @@ func applySSEUsage(chunk *streamChunk, usage *StreamUsage, meta *SSEStreamMeta) 
 	}
 	usage.PromptTokens = chunk.Usage.PromptTokens
 	usage.CompletionTokens = chunk.Usage.CompletionTokens
-	usage.CostUSD = chunk.Usage.Cost
+	effCost := chunk.Usage.Cost
+	if effCost <= 0 && chunk.Usage.CostDetails != nil && chunk.Usage.CostDetails.UpstreamInferenceCost > 0 {
+		effCost = chunk.Usage.CostDetails.UpstreamInferenceCost
+	}
+	if effCost > 0 {
+		usage.CostUSD = effCost
+	}
 	if chunk.Usage.PromptTokensDetails != nil {
 		usage.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
 	}

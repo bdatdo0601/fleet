@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/auth"
 )
 
 const (
@@ -132,6 +135,10 @@ type Hose struct {
 	manifestCheckedAt time.Time
 	pluginUpstream    string
 
+	identityMu        sync.Mutex
+	identityCheckedAt time.Time
+	identityPriv      ed25519.PrivateKey
+
 	counterMu      sync.Mutex
 	infCalls       map[string]int64
 	infCostUSD     map[string]float64
@@ -152,11 +159,12 @@ type Hose struct {
 }
 
 type httpPostReq struct {
-	client      *http.Client
-	endpoint    string
-	contentType string
-	body        string
-	resultCh    chan bool
+	client        *http.Client
+	endpoint      string
+	contentType   string
+	identityToken string
+	body          string
+	resultCh      chan bool
 }
 
 var (
@@ -174,6 +182,9 @@ func init() {
 			ok := false
 			if err == nil {
 				req.Header.Set("Content-Type", item.contentType)
+				if item.identityToken != "" {
+					req.Header.Set(auth.HeaderIdentity, item.identityToken)
+				}
 				if resp, dErr := item.client.Do(req); dErr == nil {
 					_ = resp.Body.Close()
 					ok = resp.StatusCode >= 200 && resp.StatusCode < 300
@@ -438,6 +449,44 @@ func (h *Hose) shipBatch(kind string, items []string) {
 	h.writeToSpool(kind, items)
 }
 
+func (h *Hose) serviceIdentityToken() string {
+	if h == nil || strings.TrimSpace(h.stateDir) == "" {
+		return ""
+	}
+	now := h.nowFn()
+	h.identityMu.Lock()
+	priv := h.identityPriv
+	fresh := now.Sub(h.identityCheckedAt) < manifestCacheTTL
+	h.identityMu.Unlock()
+
+	if !fresh {
+		loaded, _, err := auth.LoadIdentityKey(h.stateDir)
+		if err != nil {
+			loaded = nil
+		}
+		h.identityMu.Lock()
+		h.identityCheckedAt = now
+		h.identityPriv = loaded
+		priv = loaded
+		h.identityMu.Unlock()
+	}
+	if len(priv) == 0 {
+		return ""
+	}
+	tok, err := auth.SignIdentityJWT(priv, auth.IdentityClaims{
+		ActorType: "machine",
+		Sub:       "fleet-hose",
+		Device: auth.DeviceClaims{
+			Name:  "lighthouse",
+			Group: "lighthouse",
+		},
+	}, now)
+	if err != nil {
+		return ""
+	}
+	return tok
+}
+
 func (h *Hose) postToPlugin(upstream, kind string, items []string) bool {
 	endpoint := upstream + "/api/v1/import/prometheus"
 	contentType := "text/plain; charset=utf-8"
@@ -447,11 +496,12 @@ func (h *Hose) postToPlugin(upstream, kind string, items []string) bool {
 	}
 	resCh := make(chan bool, 1)
 	httpPostCh <- httpPostReq{
-		client:      h.httpClient,
-		endpoint:    endpoint,
-		contentType: contentType,
-		body:        strings.Join(items, "\n") + "\n",
-		resultCh:    resCh,
+		client:        h.httpClient,
+		endpoint:      endpoint,
+		contentType:   contentType,
+		identityToken: h.serviceIdentityToken(),
+		body:          strings.Join(items, "\n") + "\n",
+		resultCh:      resCh,
 	}
 	return <-resCh
 }

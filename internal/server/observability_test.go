@@ -6,20 +6,26 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-func TestObservabilityStatusAndPersesStopRoutes(t *testing.T) {
+func TestObservabilityStatusAndVMUIProxyRoutes(t *testing.T) {
 	t.Parallel()
 	f, _, _, _, dir := setupTestAssistantServer(t)
 	f.AdminToken = "test-admin-secret-obs-0123456"
 	_, adminDev := approveTestDevice(t, f, dir, "adminmac", "mac", "admin")
+	_, workDev := approveTestDevice(t, f, dir, "workmac", "mac", "managed")
 	f.IdentifyOverride = func(string) *registry.Device { return adminDev }
 	if err := f.Registry.SetSetting("tls_domain", "mesh.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := auth.EnsureIdentityKey(f.Root); err != nil {
 		t.Fatal(err)
 	}
 
@@ -53,16 +59,34 @@ func TestObservabilityStatusAndPersesStopRoutes(t *testing.T) {
 		t.Fatalf("unexpected uninstalled status: %+v", st)
 	}
 
-	// 2. Install mock observability plugin manifest + healthz server.
-	var stopCalls atomic.Int32
+	// 2. Install mock observability plugin manifest + healthz/vmui server.
+	var sawIdentity atomic.Bool
 	mockPlugin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/healthz":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true,"vm_ok":true,"vl_ok":true,"perses_running":true,"idle_timeout":"10m","tailed_logs":["serve","plugin:slacker"],"scraped_plugins":["slacker"]}`))
-		case "/internal/perses/stop":
-			stopCalls.Add(1)
-			_, _ = w.Write([]byte(`{"ok":true,"stopped":true}`))
+			_, _ = w.Write([]byte(`{"ok":true,"vm_ok":true,"vl_ok":true,"vmui_path":"/vmui/","vlui_path":"/select/vmui/","tailed_logs":["serve","plugin:slacker"],"scraped_plugins":["slacker"]}`))
+		case "/vmui":
+			if r.Header.Get(auth.HeaderIdentity) != "" {
+				sawIdentity.Store(true)
+			}
+			http.Redirect(w, r, "/vmui/", http.StatusFound)
+		case "/vmui/":
+			if r.Header.Get(auth.HeaderIdentity) != "" {
+				sawIdentity.Store(true)
+			}
+			w.Header().Set("X-Frame-Options", "DENY")
+			_, _ = w.Write([]byte(`<html>vmui</html>`))
+		case "/api/v1/query":
+			if r.Header.Get(auth.HeaderIdentity) != "" {
+				sawIdentity.Store(true)
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		case "/select/logsql/query":
+			if r.Header.Get(auth.HeaderIdentity) != "" {
+				sawIdentity.Store(true)
+			}
+			_, _ = w.Write([]byte(""))
 		default:
 			http.NotFound(w, r)
 		}
@@ -90,15 +114,46 @@ func TestObservabilityStatusAndPersesStopRoutes(t *testing.T) {
 	if err := json.Unmarshal(rec2.Body.Bytes(), &st2); err != nil {
 		t.Fatal(err)
 	}
-	if !st2.Installed || !st2.Running || !st2.VMOK || !st2.VLOK || !st2.PersesRunning {
+	if !st2.Installed || !st2.Running || !st2.VMOK || !st2.VLOK {
 		t.Fatalf("unexpected installed status: %+v", st2)
 	}
-	if st2.URL != "https://observability.mesh.example.com" || len(st2.Dashboards) != 6 {
-		t.Fatalf("unexpected dashboard URLs: %+v", st2)
+	if st2.VMUIURL != "/v1/telemetry/vmui/vmui/" || st2.VLUIURL != "/v1/telemetry/vmui/select/vmui/" {
+		t.Fatalf("unexpected VMUI proxy URLs: %+v", st2)
+	}
+	if st2.VMUIExternal != "https://observability.mesh.example.com/vmui/" || st2.VLUIExternal != "https://observability.mesh.example.com/select/vmui/" {
+		t.Fatalf("unexpected external VMUI URLs: %+v", st2)
 	}
 
-	recStop := makeAdminReq(http.MethodPost, "/v1/telemetry/observability/perses/stop")
-	if recStop.Code != http.StatusOK || stopCalls.Load() != 1 {
-		t.Fatalf("POST perses/stop failed: code=%d calls=%d body=%s", recStop.Code, stopCalls.Load(), recStop.Body.String())
+	// 3. Same-origin VMUI proxy forwards with X-Fleet-Identity, rewrites Location, and sets SAMEORIGIN framing.
+	recRedir := makeAdminReq(http.MethodGet, "/v1/telemetry/vmui/vmui")
+	if recRedir.Code != http.StatusFound || recRedir.Header().Get("Location") != "/v1/telemetry/vmui/vmui/" {
+		t.Fatalf("expected rewritten Location, got code=%d loc=%q", recRedir.Code, recRedir.Header().Get("Location"))
+	}
+	recVMUI := makeAdminReq(http.MethodGet, "/v1/telemetry/vmui/vmui/")
+	if recVMUI.Code != http.StatusOK || !strings.Contains(recVMUI.Body.String(), "vmui") {
+		t.Fatalf("GET /v1/telemetry/vmui/vmui/ failed: %d %s", recVMUI.Code, recVMUI.Body.String())
+	}
+	if got := recVMUI.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
+		t.Fatalf("expected X-Frame-Options SAMEORIGIN, got %q", got)
+	}
+	if !sawIdentity.Load() {
+		t.Fatalf("expected X-Fleet-Identity forwarded to observability upstream")
+	}
+
+	// POST queries (used by VMUI/VictoriaLogs) are allowed; ingest write paths are blocked.
+	recPostQuery := makeAdminReq(http.MethodPost, "/v1/telemetry/vmui/api/v1/query")
+	if recPostQuery.Code != http.StatusOK {
+		t.Fatalf("POST /v1/telemetry/vmui/api/v1/query = %d", recPostQuery.Code)
+	}
+	recBlockedWrite := makeAdminReq(http.MethodPost, "/v1/telemetry/vmui/api/v1/import/prometheus")
+	if recBlockedWrite.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for write import path via vmui proxy, got %d", recBlockedWrite.Code)
+	}
+
+	// Non-admin device cannot access VMUI proxy.
+	f.IdentifyOverride = func(string) *registry.Device { return workDev }
+	recNonAdmin := makeAdminReq(http.MethodGet, "/v1/telemetry/vmui/vmui/")
+	if recNonAdmin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin on vmui proxy, got %d", recNonAdmin.Code)
 	}
 }

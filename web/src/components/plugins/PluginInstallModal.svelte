@@ -151,7 +151,7 @@
           <Badge text="builtin:observability" variant="info" />
         </div>
         <p class="m-0 text-xs text-text-muted">
-          VictoriaMetrics, VictoriaLogs, 10m scale-to-zero Perses &amp; MCP skill.
+          VictoriaMetrics, VictoriaLogs, embedded VMUI &amp; MCP skill.
         </p>
       </button>
 

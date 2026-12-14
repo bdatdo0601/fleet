@@ -16,9 +16,9 @@ func (s *Store) RecordInferenceCall(rec telemetry.InferenceCall) error {
 	}
 	createdAt := strings.TrimSpace(rec.CreatedAt)
 	if createdAt == "" {
-		createdAt = time.Now().UTC().Format(time.RFC3339)
+		createdAt = time.Now().UTC().Format(time.RFC3339Nano)
 	} else if parsed, err := time.Parse(time.RFC3339Nano, createdAt); err == nil {
-		createdAt = parsed.UTC().Format(time.RFC3339)
+		createdAt = parsed.UTC().Format(time.RFC3339Nano)
 	}
 	lane := cmp.Or(strings.TrimSpace(rec.Lane), "background")
 	module := cmp.Or(strings.TrimSpace(rec.Module), "assistant")
