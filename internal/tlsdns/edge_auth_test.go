@@ -752,3 +752,254 @@ func TestEdgeAuthRefreshSingleflightCacheAndClearCookie(t *testing.T) {
 		t.Fatalf("expected 1 failed refresh call (2 total) with failure cache deduplicating retry, got %d", got)
 	}
 }
+
+func TestEdgeAuthSecurityHardening(t *testing.T) {
+	stateDir := t.TempDir()
+	if _, err := EnsureEdgeToken(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := auth.EnsureIdentityKey(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	sessKey, err := auth.EnsureSessionKey(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var idpURL string
+	var failDiscover atomic.Bool
+	idpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			if failDiscover.Load() {
+				http.Error(w, "idp down", http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(auth.DiscoveryDoc{
+				Issuer:                idpURL,
+				AuthorizationEndpoint: idpURL + "/authorize",
+				TokenEndpoint:         idpURL + "/token",
+				JWKSURI:               idpURL + "/jwks",
+			})
+		case "/token":
+			_ = json.NewEncoder(w).Encode(auth.OIDCTokenResponse{
+				AccessToken:  "acc-2",
+				RefreshToken: "ref-2",
+				IDToken:      "not-a-valid-jwt",
+				ExpiresIn:    3600,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idpSrv.Close()
+	idpURL = idpSrv.URL
+
+	if _, err := auth.SaveConfig(stateDir, auth.Config{
+		Enabled:  true,
+		Issuer:   "https://external-idp.example.net",
+		ClientID: "cid-sec",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Point discovery at idpURL via a second config when testing refresh below, after checking non-plugin issuer host.
+	var gotUpstreamCallerGroup string
+	fleetUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("fleet-ok"))
+	}))
+	defer fleetUpstream.Close()
+
+	pluginUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUpstreamCallerGroup = r.Header.Get("X-Fleet-Caller-Group")
+		_, _ = w.Write([]byte("plugin-ok:" + r.URL.Path))
+	}))
+	defer pluginUpstream.Close()
+
+	installBuiltin := func(m plugins.Manifest, sub string) {
+		m.Service.Upstream = pluginUpstream.URL
+		m.Edge.Subdomain = sub
+		m.Skills = nil
+		raw, mErr := json.Marshal(m)
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		dir := filepath.Join(t.TempDir(), m.Name)
+		_ = os.MkdirAll(dir, 0o755)
+		if wErr := os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		if _, iErr := plugins.Install(stateDir, dir); iErr != nil {
+			t.Fatal(iErr)
+		}
+	}
+	installBuiltin(plugins.BuiltinObservabilityManifest("1.0.0"), "observability")
+	installBuiltin(plugins.BuiltinSlackerManifest("1.0.0"), "slacker")
+
+	var revEpoch atomic.Uint64
+	revEpoch.Store(2)
+	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, newEdgeConnTracker(), nil, func(context.Context) (DNSSnapshot, error) {
+		return DNSSnapshot{
+			Domain:          "fleet.example.com",
+			Enabled:         true,
+			LighthouseIP:    "10.213.0.1",
+			RevocationEpoch: revEpoch.Load(),
+			ActiveDevices: map[string]EdgeDeviceInfo{
+				"10.213.0.2": {Name: "laptop", IP: "10.213.0.2", Group: "admin", CertID: "cert-1"},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-plugin request forging Host == st.cfg.Issuer must NOT bypass SSO.
+	forgedIssuerReq := httptest.NewRequest(http.MethodGet, "https://external-idp.example.net/v1/overview", nil)
+	forgedIssuerReq.Host = "external-idp.example.net"
+	forgedIssuerReq.RemoteAddr = "10.213.0.2:54001"
+	forgedIssuerReq.Header.Set("Sec-Fetch-Mode", "cors")
+	forgedIssuerRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(forgedIssuerRec, forgedIssuerReq)
+	if forgedIssuerRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for non-plugin forged issuer Host, got %d", forgedIssuerRec.Code)
+	}
+
+	// 2. Wrong Host suffix for a plugin subdomain is rejected with 403.
+	wrongSuffixReq := httptest.NewRequest(http.MethodGet, "https://slacker.evil.com/", nil)
+	wrongSuffixReq.Host = "slacker.evil.com"
+	wrongSuffixReq.RemoteAddr = "10.213.0.2:54002"
+	wrongSuffixRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(wrongSuffixRec, wrongSuffixReq)
+	if wrongSuffixRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for plugin Host outside snap.Domain, got %d", wrongSuffixRec.Code)
+	}
+
+	// 3. Builtin observability /mcp and slacker /mcp, /webhooks/fleet, /events/stream require SSO.
+	for _, targetURL := range []string{
+		"https://observability.fleet.example.com/mcp",
+		"https://slacker.fleet.example.com/mcp",
+		"https://slacker.fleet.example.com/webhooks/fleet",
+		"https://slacker.fleet.example.com/events/stream",
+	} {
+		req := httptest.NewRequest(http.MethodPost, targetURL, nil)
+		req.RemoteAddr = "10.213.0.2:54003"
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		rec := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusFound || !strings.Contains(rec.Header().Get("Location"), "/_fleet/auth/login") {
+			t.Fatalf("expected 302 SSO challenge for %s, got %d loc=%q", targetURL, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+
+	// 4. Edge strips spoofed X-Fleet-Caller-Group before proxying to plugins.
+	now := time.Now().UTC()
+	validCookie, err := auth.SealSession(sessKey, auth.SessionData{
+		Sub:              "user-1",
+		Groups:           []string{"admin"},
+		AuthTime:         now.Unix(),
+		DeviceName:       "laptop",
+		DeviceCertID:     "cert-1",
+		RevocationEpoch:  2,
+		AccessExpiresAt:  now.Add(10 * time.Minute).Unix(),
+		SessionExpiresAt: now.Add(24 * time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotUpstreamCallerGroup = "uninitialized"
+	stripReq := httptest.NewRequest(http.MethodPost, "https://slacker.fleet.example.com/mcp", nil)
+	stripReq.Host = "slacker.fleet.example.com"
+	stripReq.RemoteAddr = "10.213.0.2:54004"
+	stripReq.Header.Set("X-Fleet-Caller-Group", "admin")
+	stripReq.AddCookie(&http.Cookie{Name: auth.CookieNameHost, Value: validCookie})
+	stripRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(stripRec, stripReq)
+	if stripRec.Code != http.StatusOK || gotUpstreamCallerGroup != "" {
+		t.Fatalf("expected X-Fleet-Caller-Group stripped (code=%d callerGroup=%q)", stripRec.Code, gotUpstreamCallerGroup)
+	}
+
+	// 5. Stale RevocationEpoch cookie is rejected with 401 and cleared.
+	revEpoch.Store(3)
+	revokedReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/v1/overview", nil)
+	revokedReq.Host = "fleet.example.com"
+	revokedReq.RemoteAddr = "10.213.0.2:54005"
+	revokedReq.Header.Set("Sec-Fetch-Mode", "cors")
+	revokedReq.AddCookie(&http.Cookie{Name: auth.CookieNameParent, Value: validCookie})
+	revokedRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(revokedRec, revokedReq)
+	if revokedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for stale RevocationEpoch cookie, got %d", revokedRec.Code)
+	}
+
+	// 6. Refresh fails closed on invalid refreshed ID token and on discovery failure past grace window.
+	if _, err := auth.SaveConfig(stateDir, auth.Config{
+		Enabled:  true,
+		Issuer:   idpURL,
+		ClientID: "cid-sec",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revEpoch.Store(2)
+	refreshHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, newEdgeConnTracker(), nil, func(context.Context) (DNSSnapshot, error) {
+		return DNSSnapshot{
+			Domain:          "fleet.example.com",
+			Enabled:         true,
+			LighthouseIP:    "10.213.0.1",
+			RevocationEpoch: 2,
+			ActiveDevices: map[string]EdgeDeviceInfo{
+				"10.213.0.2": {Name: "laptop", IP: "10.213.0.2", Group: "admin", CertID: "cert-1"},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	badIDTokCookie, err := auth.SealSession(sessKey, auth.SessionData{
+		Sub:              "user-1",
+		AuthTime:         now.Unix(),
+		DeviceName:       "laptop",
+		DeviceCertID:     "cert-1",
+		RevocationEpoch:  2,
+		RefreshToken:     "ref-bad-id",
+		AccessExpiresAt:  now.Add(-1 * time.Minute).Unix(),
+		SessionExpiresAt: now.Add(24 * time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badIDReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/v1/overview", nil)
+	badIDReq.Host = "fleet.example.com"
+	badIDReq.RemoteAddr = "10.213.0.2:54006"
+	badIDReq.Header.Set("Sec-Fetch-Mode", "cors")
+	badIDReq.AddCookie(&http.Cookie{Name: auth.CookieNameParent, Value: badIDTokCookie})
+	badIDRec := httptest.NewRecorder()
+	refreshHandler.ServeHTTP(badIDRec, badIDReq)
+	if badIDRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when refreshed ID token fails verification, got %d", badIDRec.Code)
+	}
+
+	failDiscover.Store(true)
+	staleAccessCookie, err := auth.SealSession(sessKey, auth.SessionData{
+		Sub:              "user-1",
+		AuthTime:         now.Add(-2 * time.Hour).Unix(),
+		DeviceName:       "laptop",
+		DeviceCertID:     "cert-1",
+		RevocationEpoch:  2,
+		RefreshToken:     "ref-disc-fail",
+		AccessExpiresAt:  now.Add(-10 * time.Minute).Unix(),
+		SessionExpiresAt: now.Add(24 * time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	discFailReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/v1/overview", nil)
+	discFailReq.Host = "fleet.example.com"
+	discFailReq.RemoteAddr = "10.213.0.2:54007"
+	discFailReq.Header.Set("Sec-Fetch-Mode", "cors")
+	discFailReq.AddCookie(&http.Cookie{Name: auth.CookieNameParent, Value: staleAccessCookie})
+	discFailRec := httptest.NewRecorder()
+	refreshHandler.ServeHTTP(discFailRec, discFailReq)
+	if discFailRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when discovery fails past 5m grace window, got %d", discFailRec.Code)
+	}
+}

@@ -47,6 +47,7 @@
   let severityFilter = $state<EventSeverityFilter>("all");
   let typePrefix = $state("");
   let query = $state(untrack(() => (sub ? decodeURIComponent(sub) : "")));
+  let lastSub = untrack(() => sub);
   let busyIds = $state<Set<number>>(new Set());
   let expandedIds = $state<Set<number>>(new Set());
   let escalatedById = $state<Record<number, EventEscalationResult>>({});
@@ -331,6 +332,15 @@
   }
 
   $effect(() => {
+    if (sub !== lastSub) {
+      lastSub = sub;
+      query = sub ? decodeURIComponent(sub) : "";
+    }
+  });
+
+  $effect(() => {
+    void appStore.routeEpoch;
+    void sub;
     const sig = ctx?.signal;
     untrack(() => {
       void loadInitial(true);

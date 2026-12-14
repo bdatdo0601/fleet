@@ -93,7 +93,6 @@ func isCoreMachineEndpoint(path string) bool {
 		"/v1/binary",
 		"/v1/auth/jwks",
 		"/v1/edge/events",
-		"/v1/auth/cli-session",
 		"/v1/auth/ssh-cert",
 		"/v1/recover/approve":
 		return true
@@ -468,7 +467,7 @@ func (l *edgeAuthLoader) authenticateBrowserSession(w http.ResponseWriter, r *ht
 	}
 	hostScoped := routeUsesHostCookie(isPlugin, route)
 	sess, ok := auth.ReadSessionCookie(r, st.sessionKey, !hostScoped)
-	if ok && !auth.ValidateSessionForDevice(sess, devClaims.Name, certID, now) {
+	if ok && !auth.ValidateSessionForDeviceAtEpoch(sess, devClaims.Name, certID, snap.RevocationEpoch, now) {
 		ok = false
 	}
 	if ok {
@@ -506,7 +505,7 @@ func (l *edgeAuthLoader) authenticateAndMintJWT(w http.ResponseWriter, r *http.R
 		Device:          devClaims,
 		RevocationEpoch: snap.RevocationEpoch,
 	}
-	if st.cfg.Enabled && !isMachineLaneRequest(r, isPlugin, route) && !isIssuerHostRequest(r.Host, st.cfg.Issuer) {
+	if st.cfg.Enabled && !isMachineLaneRequest(r, isPlugin, route) && (!isPlugin || !isIssuerHostRequest(r.Host, st.cfg.Issuer)) {
 		var ok bool
 		claims, ok = l.authenticateBrowserSession(w, r, st, snap, devClaims, devInfo.CertID, isPlugin, route, now)
 		if !ok {

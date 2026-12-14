@@ -98,6 +98,35 @@ type SignedSSHUserCert struct {
 	ValidBefore string   `json:"valid_before"`
 }
 
+// ValidateSSHPrincipal checks that an SSH user certificate principal is a safe, unprivileged POSIX username.
+func ValidateSSHPrincipal(principal string) error {
+	clean := strings.TrimSpace(principal)
+	if clean == "" {
+		return errors.New("SSH principal cannot be empty")
+	}
+	if len(clean) > 32 {
+		return fmt.Errorf("SSH principal %q exceeds 32 characters", clean)
+	}
+	switch strings.ToLower(clean) {
+	case "root", "wheel", "sudo", "admin":
+		return fmt.Errorf("SSH principal %q is privileged and forbidden", clean)
+	}
+	for i := range len(clean) {
+		c := clean[i]
+		if i == 0 {
+			if (c < 'a' || c > 'z') && c != '_' {
+				return fmt.Errorf("invalid SSH principal %q", clean)
+			}
+			continue
+		}
+		isValid := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !isValid {
+			return fmt.Errorf("invalid SSH principal %q", clean)
+		}
+	}
+	return nil
+}
+
 // SignSSHUserCert signs userAuthorizedKey as a short-lived OpenSSH user certificate.
 func SignSSHUserCert(caSigner ssh.Signer, userAuthorizedKey string, principals []string, keyID string, hours int, now time.Time) (SignedSSHUserCert, error) {
 	if caSigner == nil {
@@ -111,6 +140,9 @@ func SignSSHUserCert(caSigner ssh.Signer, userAuthorizedKey string, principals [
 	for _, p := range principals {
 		trimmed := strings.TrimSpace(p)
 		if trimmed != "" {
+			if err := ValidateSSHPrincipal(trimmed); err != nil {
+				return SignedSSHUserCert{}, err
+			}
 			cleanPrincipals = append(cleanPrincipals, trimmed)
 		}
 	}

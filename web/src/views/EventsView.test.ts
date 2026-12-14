@@ -372,9 +372,16 @@ describe('EventsView integration', () => {
     );
 
     try {
-      render(EventsView, {
+      const testCtx = {
+        navigate: () => undefined,
+        get signal() {
+          return appStore.currentSignal;
+        },
+      };
+
+      const { rerender } = render(EventsView, {
         props: {
-          ctx: { navigate: () => undefined, signal: new AbortController().signal },
+          ctx: testCtx,
         },
       });
 
@@ -392,6 +399,24 @@ describe('EventsView integration', () => {
 
       await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
       await waitFor(() => expect(streams).toHaveLength(3));
+
+      window.location.hash = '#overview/events/tls';
+      appStore.applyHashRoute();
+      await waitFor(() => expect(streams).toHaveLength(4));
+      streams[3].emitOpen();
+      await screen.findByText('Live');
+
+      await rerender({ ctx: testCtx, sub: 'tls' });
+      await waitFor(() => expect(streams.length).toBeGreaterThanOrEqual(5));
+      streams[streams.length - 1].emitOpen();
+      await screen.findByText('Live');
+      const searchInput = screen.getByLabelText('Filter events');
+
+      if (!(searchInput instanceof HTMLInputElement)) {
+        throw new Error('Filter events input missing');
+      }
+
+      expect(searchInput.value).toBe('tls');
     } finally {
       vi.useRealTimers();
       Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: origES });

@@ -73,11 +73,22 @@ func TestBuildLocalCodeBwrapArgsSecretShieldAndNet(t *testing.T) {
 	}
 	rpcTok := filepath.Join(stateRoot, "rpc.token")
 	rpcSock := filepath.Join(tmp, "fleet-rpc.sock")
-	if err := os.WriteFile(rpcTok, []byte("tok"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(rpcSock, []byte("sock"), 0o600); err != nil {
-		t.Fatal(err)
+	assistantSock := filepath.Join(tmp, "assistant.sock")
+	for _, p := range []string{
+		rpcTok,
+		filepath.Join(stateRoot, "identity.key"),
+		filepath.Join(stateRoot, "edge-session.key"),
+		filepath.Join(stateRoot, "ssh-user-ca"),
+		filepath.Join(stateRoot, "auth.json"),
+		filepath.Join(stateRoot, "proxy.json"),
+		filepath.Join(stateRoot, "ca.key"),
+		filepath.Join(stateRoot, "fleet.db"),
+		rpcSock,
+		assistantSock,
+	} {
+		if err := os.WriteFile(p, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	offlineArgs, err := BuildLocalCodeBwrapArgs(LocalExecOpts{
@@ -95,7 +106,15 @@ func TestBuildLocalCodeBwrapArgsSecretShieldAndNet(t *testing.T) {
 		"--unshare-net",
 		"--bind " + workDir + " " + workDir,
 		"--ro-bind /dev/null " + rpcTok,
+		"--ro-bind /dev/null " + filepath.Join(stateRoot, "identity.key"),
+		"--ro-bind /dev/null " + filepath.Join(stateRoot, "edge-session.key"),
+		"--ro-bind /dev/null " + filepath.Join(stateRoot, "ssh-user-ca"),
+		"--ro-bind /dev/null " + filepath.Join(stateRoot, "auth.json"),
+		"--ro-bind /dev/null " + filepath.Join(stateRoot, "proxy.json"),
+		"--ro-bind /dev/null " + filepath.Join(stateRoot, "ca.key"),
+		"--ro-bind /dev/null " + filepath.Join(stateRoot, "fleet.db"),
 		"--ro-bind /dev/null " + rpcSock,
+		"--ro-bind /dev/null " + assistantSock,
 		"-- python3 run.py",
 	} {
 		if !strings.Contains(joinedOff, want) {

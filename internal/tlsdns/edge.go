@@ -108,7 +108,7 @@ func effectivePluginEdgeAuth(p plugins.InstalledPlugin) *plugins.EdgeAuthConfig 
 	return nil
 }
 
-func resolvePluginTarget(hostHeader string, routes map[string]pluginRoute) (pluginRoute, bool) {
+func resolvePluginTarget(hostHeader, domain string, routes map[string]pluginRoute) (pluginRoute, bool) {
 	if len(routes) == 0 {
 		return pluginRoute{}, false
 	}
@@ -119,6 +119,9 @@ func resolvePluginTarget(hostHeader string, routes map[string]pluginRoute) (plug
 	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
 	sub, rest, ok := strings.Cut(host, ".")
 	if !ok || rest == "" {
+		return pluginRoute{}, false
+	}
+	if cleanDom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), ".")); cleanDom != "" && rest != cleanDom {
 		return pluginRoute{}, false
 	}
 	route, exists := routes[sub]
@@ -335,6 +338,7 @@ func buildEdgeReverseProxy(target *url.URL) *httputil.ReverseProxy {
 			pr.Out.Header.Del(HeaderClientIP)
 			pr.Out.Header.Del(HeaderEdgeToken)
 			auth.StripIdentityHeaders(pr.Out.Header)
+			auth.StripCallerHeaders(pr.Out.Header)
 			if hasAuth {
 				pr.Out.Header.Set(HeaderClientIP, edgeInfo.peerIP)
 				if !edgeInfo.isPlugin {
@@ -411,7 +415,7 @@ func newHTTPSProxyWithTracker(upstreamURL, stateDir string, tracker *edgeConnTra
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		pluginRoute, isPlugin := resolvePluginTarget(r.Host, loadPlugins())
+		pluginRoute, isPlugin := resolvePluginTarget(r.Host, "", loadPlugins())
 		tok := ""
 		if !isPlugin {
 			tok = loadToken()
@@ -428,6 +432,12 @@ func newHTTPSProxyWithTracker(upstreamURL, stateDir string, tracker *edgeConnTra
 		if !allowed {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
+		}
+		if isPlugin && snap.Domain != "" {
+			if _, domainOK := resolvePluginTarget(r.Host, snap.Domain, loadPlugins()); !domainOK {
+				http.Error(w, "forbidden: invalid plugin host", http.StatusForbidden)
+				return
+			}
 		}
 		devInfo, hasDev := snap.ActiveDevices[addr.String()]
 		if authLoader.handleAuthEndpoint(w, r, snap, peerIP, devInfo, hasDev, isPlugin, pluginRoute) {
@@ -462,7 +472,7 @@ func newHTTPSProxyWithTracker(upstreamURL, stateDir string, tracker *edgeConnTra
 	})
 	return observability.WrapHTTPHandler("edge", func(r *http.Request) (string, string) {
 		sub := observability.SubdomainFromHost(r.Host)
-		if pr, ok := resolvePluginTarget(r.Host, loadPlugins()); ok && pr.pluginName != "" {
+		if pr, ok := resolvePluginTarget(r.Host, "", loadPlugins()); ok && pr.pluginName != "" {
 			return "plugin:" + pr.pluginName, sub
 		}
 		return "edge", sub

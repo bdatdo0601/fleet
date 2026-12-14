@@ -116,7 +116,7 @@ func BuiltinSlackerManifest(ver string) Manifest {
 			Exposure:  EdgeExposureAdminOnly,
 			Auth: &EdgeAuthConfig{
 				Mode:         EdgeAuthModeSSO,
-				MachinePaths: []string{"/healthz", "/mcp", "/webhooks/", "/events/stream"},
+				MachinePaths: []string{"/healthz"},
 			},
 		},
 		MCP: &MCPConfig{

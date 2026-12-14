@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,5 +57,51 @@ func TestPluginServerRejectsUnsignedLoopbackWhenAuthRequired(t *testing.T) {
 	h.ServeHTTP(rec2, reqAuthed)
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("expected 200 with valid X-Fleet-Identity, got %d", rec2.Code)
+	}
+
+	// 4. Proxied /webhooks/fleet and /events/stream are forbidden, and proxied /mcp enforces JWT + ignores X-Fleet-Caller-Group.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/webhooks/fleet"},
+		{http.MethodGet, "/events/stream"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set(auth.HeaderIdentity, tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for proxied %s %s, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	mcpBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{}}}`
+	proxiedMCPNoAuth := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(mcpBody))
+	proxiedMCPNoAuth.Header.Set("X-Forwarded-Proto", "https")
+	proxiedMCPNoAuth.Header.Set("X-Fleet-Caller-Group", "admin")
+	recMCPNoAuth := httptest.NewRecorder()
+	h.ServeHTTP(recMCPNoAuth, proxiedMCPNoAuth)
+	if recMCPNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on proxied /mcp without JWT, got %d", recMCPNoAuth.Code)
+	}
+
+	managedTok, err := auth.SignIdentityJWT(priv, auth.IdentityClaims{
+		ActorType: "human",
+		Sub:       "u-managed",
+		Device:    auth.DeviceClaims{Name: "managed-mac", IP: "10.213.0.4", Group: "managed", Profile: "work"},
+	}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoofedMCP := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(mcpBody))
+	spoofedMCP.Header.Set("X-Forwarded-Proto", "https")
+	spoofedMCP.Header.Set(auth.HeaderIdentity, managedTok)
+	spoofedMCP.Header.Set("X-Fleet-Caller-Group", "admin")
+	recSpoofed := httptest.NewRecorder()
+	h.ServeHTTP(recSpoofed, spoofedMCP)
+	if recSpoofed.Code != http.StatusOK || !strings.Contains(recSpoofed.Body.String(), "admin role required") {
+		t.Fatalf("expected admin role denied when JWT group is managed despite spoofed header, got %d %s", recSpoofed.Code, recSpoofed.Body.String())
 	}
 }

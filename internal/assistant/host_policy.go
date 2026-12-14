@@ -53,6 +53,11 @@ func HostDeniedPaths(ownerHome, stateRoot string) []string {
 			"agents.json",
 			"slacker.json",
 			"ca.key",
+			"identity.key",
+			"edge-session.key",
+			"ssh-user-ca",
+			"ssh-user-ca.pub",
+			"auth.json",
 			"fleet.db",
 			"fleet.db-wal",
 			"fleet.db-shm",
@@ -73,6 +78,8 @@ func HostDeniedPaths(ownerHome, stateRoot string) []string {
 			"events.db-wal",
 			"events.db-shm",
 			"events.db-journal",
+			"assistant.sock",
+			"fleet-rpc.sock",
 			"sandbox.sock",
 			"plugins",
 			"tls",
@@ -84,7 +91,9 @@ func HostDeniedPaths(ownerHome, stateRoot string) []string {
 	addFleetSecrets(stateRoot)
 
 	if home := strings.TrimSpace(ownerHome); home != "" {
-		addFleetSecrets(filepath.Join(home, ".fleet"))
+		homeFleet := filepath.Join(home, ".fleet")
+		denied = append(denied, homeFleet)
+		addFleetSecrets(homeFleet)
 		for _, rel := range []string{
 			".ssh",
 			".gnupg",

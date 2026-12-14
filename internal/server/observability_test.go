@@ -136,6 +136,15 @@ func TestObservabilityStatusAndVMUIProxyRoutes(t *testing.T) {
 	if got := recVMUI.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
 		t.Fatalf("expected X-Frame-Options SAMEORIGIN, got %q", got)
 	}
+	if got := recVMUI.Header().Get("Content-Security-Policy"); got != vmuiProxyCSP {
+		t.Fatalf("expected strict vmuiProxyCSP, got %q", got)
+	}
+	if got := recVMUI.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options nosniff, got %q", got)
+	}
+	if got := recVMUI.Header().Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("expected Referrer-Policy no-referrer, got %q", got)
+	}
 	if !sawIdentity.Load() {
 		t.Fatalf("expected X-Fleet-Identity forwarded to observability upstream")
 	}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -31,6 +32,10 @@ type healthSnapshot struct {
 	ScrapedPlugins []string `json:"scraped_plugins,omitempty"`
 }
 
+func isVMUIRequestPath(p string) bool {
+	return p == "/vmui" || strings.HasPrefix(p, "/vmui/") || p == "/select/vmui" || strings.HasPrefix(p, "/select/vmui/")
+}
+
 func newSimpleReverseProxy(rawBase string) (*httputil.ReverseProxy, error) {
 	u, err := url.Parse(strings.TrimRight(rawBase, "/"))
 	if err != nil {
@@ -40,6 +45,14 @@ func newSimpleReverseProxy(rawBase string) (*httputil.ReverseProxy, error) {
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(u)
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			fleetDomain := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(os.Getenv("FLEET_DOMAIN"))), ".")
+			if fleetDomain != "" && resp.Request != nil && isVMUIRequestPath(resp.Request.URL.Path) {
+				resp.Header.Del("X-Frame-Options")
+				resp.Header.Set("Content-Security-Policy", "frame-ancestors 'self' https://"+fleetDomain)
+			}
+			return nil
 		},
 	}, nil
 }
@@ -79,6 +92,30 @@ func collectHealthSnapshot(opts ProxyOpts, client *http.Client) healthSnapshot {
 	}
 }
 
+func wrapObsMCPAuth(next http.Handler) (http.Handler, error) {
+	required, pub, err := auth.LoadPluginAuthFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	if !required {
+		return next, nil
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth.IsProxiedRequest(r) || strings.TrimSpace(r.Header.Get(auth.HeaderIdentity)) != "" {
+			claims, present, vErr := auth.VerifyIdentityHeader(r, pub, time.Now().UTC())
+			if !present || vErr != nil || claims.Device.Name == "" {
+				http.Error(w, "unauthorized: valid X-Fleet-Identity required", http.StatusUnauthorized)
+				return
+			}
+			if !strings.EqualFold(claims.Device.Group, "admin") && !strings.EqualFold(claims.Device.Profile, "personal") {
+				http.Error(w, "forbidden: personal or admin device required for observability MCP", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	}), nil
+}
+
 // NewProxyHandler returns the multiplexed HTTP handler for VictoriaMetrics, VictoriaLogs, VMUI explorers, and MCP.
 func NewProxyHandler(opts ProxyOpts) (http.Handler, error) {
 	vmProxy, err := newSimpleReverseProxy(opts.VMBaseURL)
@@ -91,7 +128,11 @@ func NewProxyHandler(opts ProxyOpts) (http.Handler, error) {
 	}
 
 	probeClient := &http.Client{Timeout: 1200 * time.Millisecond}
-	mcpHandler := NewMCPHandler(opts, probeClient)
+	mcpClient := &http.Client{Timeout: 5 * time.Second}
+	mcpHandler, err := wrapObsMCPAuth(NewMCPHandler(opts, mcpClient))
+	if err != nil {
+		return nil, err
+	}
 
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path

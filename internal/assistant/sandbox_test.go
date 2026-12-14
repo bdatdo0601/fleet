@@ -403,15 +403,21 @@ func TestLocalSeatbeltRunnerSecretShieldAndEphemeral(t *testing.T) {
 	cfg := DefaultConfig().Sandbox
 	cfg.Enabled = true
 
-	// 1. Secret shield blocks reading rpc.token even in trusted mode.
-	resSec, err := mgr.Exec(t.Context(), cfg, "ch1", SandboxExecRequest{
-		Command: "cat " + rpcTok,
-	})
-	if err != nil {
-		t.Fatalf("Exec returned error: %v", err)
-	}
-	if resSec.ExitCode == 0 || strings.Contains(resSec.Stdout, "secret-rpc-token") {
-		t.Fatalf("expected Seatbelt secret shield to block reading %s, got exit=%d stdout=%q stderr=%q", rpcTok, resSec.ExitCode, resSec.Stdout, resSec.Stderr)
+	// 1. Secret shield blocks reading rpc.token and core auth/PKI keys even in trusted mode.
+	for _, secretName := range []string{"rpc.token", "identity.key", "edge-session.key", "ssh-user-ca", "auth.json", "proxy.json", "ca.key", "fleet.db"} {
+		secretPath := filepath.Join(stateRoot, secretName)
+		if err := os.WriteFile(secretPath, []byte("secret-"+secretName+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		resSec, err := mgr.Exec(t.Context(), cfg, "ch1", SandboxExecRequest{
+			Command: "cat " + secretPath,
+		})
+		if err != nil {
+			t.Fatalf("Exec returned error for %s: %v", secretName, err)
+		}
+		if resSec.ExitCode == 0 || strings.Contains(resSec.Stdout, "secret-"+secretName) {
+			t.Fatalf("expected Seatbelt secret shield to block reading %s, got exit=%d stdout=%q stderr=%q", secretPath, resSec.ExitCode, resSec.Stdout, resSec.Stderr)
+		}
 	}
 
 	// 2. Ephemeral offline run writes inside its temp workdir, blocks writing to outsideDir, and cleans up after exit.

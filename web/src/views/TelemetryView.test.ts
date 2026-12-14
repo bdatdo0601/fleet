@@ -654,10 +654,42 @@ describe('TelemetryView', () => {
 
     await fireEvent.click(screen.getByRole('tab', { name: 'Explorer' }));
     const vmuiFrame = await screen.findByTitle('VictoriaMetrics VMUI Explorer');
-    expect(vmuiFrame.getAttribute('src')).toBe('/v1/telemetry/vmui/vmui/');
+    expect(vmuiFrame.getAttribute('src')).toBe('https://observability.fleet.example.com/vmui/');
+    expect(vmuiFrame.getAttribute('sandbox')).toBe(
+      'allow-scripts allow-same-origin allow-forms allow-downloads'
+    );
+    expect(vmuiFrame.getAttribute('referrerpolicy')).toBe('no-referrer');
 
     await fireEvent.click(screen.getByRole('button', { name: 'Logs (VMUI)' }));
     const vluiFrame = await screen.findByTitle('VictoriaLogs VMUI Explorer');
-    expect(vluiFrame.getAttribute('src')).toBe('/v1/telemetry/vmui/select/vmui/');
+    expect(vluiFrame.getAttribute('src')).toBe(
+      'https://observability.fleet.example.com/select/vmui/'
+    );
+  });
+
+  it('falls back to same-origin VMUI proxy when external URL is absent', async () => {
+    testServer.use(
+      http.get('/v1/telemetry/observability/status', () =>
+        HttpResponse.json({
+          installed: true,
+          running: true,
+          vm_ok: true,
+          vl_ok: true,
+          hose_ok: true,
+          vmui_url: '/v1/telemetry/vmui/vmui/',
+          vlui_url: '/v1/telemetry/vmui/select/vmui/',
+        })
+      ),
+      http.get('/v1/telemetry/inference', () => HttpResponse.json(buildSampleInference()))
+    );
+
+    render(TelemetryView);
+
+    await fireEvent.click(await screen.findByRole('tab', { name: 'Explorer' }));
+    const vmuiFrame = await screen.findByTitle('VictoriaMetrics VMUI Explorer');
+    expect(vmuiFrame.getAttribute('src')).toBe('/v1/telemetry/vmui/vmui/');
+    expect(vmuiFrame.getAttribute('sandbox')).toBe(
+      'allow-scripts allow-same-origin allow-forms allow-downloads'
+    );
   });
 });

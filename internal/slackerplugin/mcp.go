@@ -20,18 +20,6 @@ type mcpCaller struct {
 	IsAdmin bool
 }
 
-func parseMCPCaller(r *http.Request) mcpCaller {
-	name := strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Name"))
-	group := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Group")))
-	return mcpCaller{
-		Name:    name,
-		Group:   group,
-		Kind:    strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Kind")),
-		Profile: strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Profile")),
-		IsAdmin: group == "admin",
-	}
-}
-
 type mcpToolSpec struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
@@ -212,6 +200,9 @@ func configMCPTools() []mcpToolSpec {
 func (s *PluginServer) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireSlackerMCPAuth(w, r) {
 		return
 	}
 	caller := parseMCPCaller(r)

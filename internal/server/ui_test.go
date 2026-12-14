@@ -1039,3 +1039,34 @@ func TestWebUIPluginAllowParentDomainFraming(t *testing.T) {
 		}
 	}
 }
+
+func TestWebUIObservabilityFrameSrcCSP(t *testing.T) {
+	t.Parallel()
+	f, srv, _ := setupTestServer(t)
+
+	if err := f.Registry.SetSetting("tls_domain", "fleet.alice.dev"); err != nil {
+		t.Fatal(err)
+	}
+	obsDir := filepath.Join(f.Root, "plugins", plugins.ObservabilityPluginName)
+	if err := os.MkdirAll(obsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := plugins.BuiltinObservabilityManifest("1.0.0")
+	manifest.Skills = nil
+	rawManifest, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(obsDir, "manifest.json"), rawManifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, hdr, _ := doRawReq(t, srv.URL+"/", http.MethodGet, "", nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("GET / expected 200, got %d", st)
+	}
+	csp := hdr.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "frame-src 'self' https://observability.fleet.alice.dev") {
+		t.Fatalf("expected root CSP frame-src to allow isolated observability origin, got %q", csp)
+	}
+}

@@ -225,56 +225,6 @@ func appendLocalCodeNetworkRules(b *strings.Builder, opts LocalExecOpts) {
 	}
 }
 
-func appendLocalCodeSecretShield(b *strings.Builder, opts LocalExecOpts) {
-	// Secret Shield: always prevent scripts from reading or mutating sensitive state/tokens/sockets/ssh keys.
-	var deniedLiterals []string
-	if strings.TrimSpace(opts.StateRoot) != "" {
-		secretNames := []string{
-			"rpc.token",
-			"assistant.db",
-			"assistant.db-wal",
-			"assistant.db-shm",
-			"assistant.db-journal",
-			"assistant.json",
-			"slacker.json",
-			"op-service-account.token",
-			"admin.token",
-			"edge.token",
-			"assistant-approval.key",
-			"assistant-rpc.token",
-			"ca.key",
-			"fleet.db",
-			"fleet.db-wal",
-			"fleet.db-shm",
-			"fleet.db-journal",
-		}
-		for _, name := range secretNames {
-			deniedLiterals = appendResolvedPathVariants(deniedLiterals, filepath.Join(opts.StateRoot, name))
-		}
-	}
-	if sock := strings.TrimSpace(opts.FleetRPCSock); sock != "" {
-		deniedLiterals = appendResolvedPathVariants(deniedLiterals, sock)
-		deniedLiterals = appendResolvedPathVariants(deniedLiterals, filepath.Join(filepath.Dir(sock), "assistant.sock"))
-	}
-	var deniedSubpaths []string
-	for _, home := range []string{paths.HomeForUser(""), func() string { h, _ := os.UserHomeDir(); return h }()} {
-		if h := strings.TrimSpace(home); h != "" && h != "/" {
-			deniedSubpaths = appendResolvedPathVariants(deniedSubpaths, filepath.Join(h, ".ssh"))
-		}
-	}
-	b.WriteString("(deny file-read* file-write* (with no-report)\n")
-	for _, p := range deniedLiterals {
-		fmt.Fprintf(b, "  (literal %s)\n", sbQuote(p))
-	}
-	for _, d := range deniedSubpaths {
-		fmt.Fprintf(b, "  (subpath %s)\n", sbQuote(d))
-	}
-	b.WriteString("  (regex #\"/(assistant|fleet-rpc)\\.sock$\")\n")
-	b.WriteString("  (regex #\"/\\.ssh(/|$)\")\n")
-	b.WriteString("  (regex #\"/\\.fleet(-assistant)?/(op-service-account\\.token|admin\\.token|edge\\.token|assistant-approval\\.key|assistant-rpc\\.token|rpc\\.token|slacker\\.json|ca\\.key|fleet\\.db(-wal|-shm|-journal)?|assistant\\.db(-wal|-shm|-journal)?|assistant\\.json)$\")\n")
-	b.WriteString(")\n")
-}
-
 var strippedSubprocessEnvKeys = map[string]bool{
 	"OP_SERVICE_ACCOUNT_TOKEN": true,
 	"FLEET_ADMIN_TOKEN":        true,

@@ -80,21 +80,22 @@ func TestIdentityJWTSignVerifyAndJWKS(t *testing.T) {
 	rec := httptest.NewRecorder()
 	wrapped.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
-		// tok was issued at 1800000000; middleware checks time.Now() so expired vs real clock -> 401
-		// Now mint with real time.Now() and expect 200.
-		liveTok, err := SignIdentityJWT(priv, IdentityClaims{
-			ActorType: "machine",
-			Device:    DeviceClaims{Name: "laptop", IP: "10.213.0.2", Group: "admin"},
-		}, time.Now().UTC())
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set(HeaderIdentity, liveTok)
-		rec2 := httptest.NewRecorder()
-		wrapped.ServeHTTP(rec2, req)
-		if rec2.Code != http.StatusOK {
-			t.Fatalf("expected 200 with live JWT, got %d", rec2.Code)
-		}
+		t.Fatalf("expected 401 for non-current JWT, got %d", rec.Code)
+	}
+
+	// Now mint with real time.Now() and expect 200 unconditionally.
+	liveTok, err := SignIdentityJWT(priv, IdentityClaims{
+		ActorType: "machine",
+		Device:    DeviceClaims{Name: "laptop", IP: "10.213.0.2", Group: "admin"},
+	}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(HeaderIdentity, liveTok)
+	rec2 := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec2, req)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 with live JWT, got %d", rec2.Code)
 	}
 
 	// /healthz bypasses RequireIdentityMiddleware.
@@ -137,6 +138,42 @@ func TestSessionSealAndDeviceRevocationBinding(t *testing.T) {
 	}
 	if ValidateSessionForDevice(got, "laptop", "cert-2", now) {
 		t.Fatal("expected session rejected when device cert changed after re-approval")
+	}
+	if !ValidateSessionForDeviceAtEpoch(got, "laptop", "cert-1", 4, now) {
+		t.Fatal("expected session valid at matching revocation epoch")
+	}
+	if ValidateSessionForDeviceAtEpoch(got, "laptop", "cert-1", 5, now) {
+		t.Fatal("expected session rejected at superseded revocation epoch")
+	}
+
+	// Cookie round-trip, tamper rejection, and clearing.
+	recW := httptest.NewRecorder()
+	WriteSessionCookie(recW, val, ".fleet.example.com", false, time.Hour)
+	reqParent := httptest.NewRequest(http.MethodGet, "/", nil)
+	for _, c := range recW.Result().Cookies() {
+		reqParent.AddCookie(c)
+	}
+	if _, ok := ReadSessionCookie(reqParent, key, false); ok {
+		t.Fatal("expected parent cookie ignored when allowParent=false")
+	}
+	if s, ok := ReadSessionCookie(reqParent, key, true); !ok || s.Sub != "u1" {
+		t.Fatalf("expected parent cookie accepted when allowParent=true, got ok=%v s=%+v", ok, s)
+	}
+	reqTamper := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqTamper.AddCookie(&http.Cookie{Name: CookieNameHost, Value: val + "tampered"})
+	if _, ok := ReadSessionCookie(reqTamper, key, true); ok {
+		t.Fatal("expected tampered AES-GCM cookie rejected")
+	}
+	recClear := httptest.NewRecorder()
+	ClearSessionCookies(recClear, ".fleet.example.com")
+	cleared := 0
+	for _, c := range recClear.Result().Cookies() {
+		if (c.Name == CookieNameHost || c.Name == CookieNameParent) && c.MaxAge < 0 {
+			cleared++
+		}
+	}
+	if cleared != 2 {
+		t.Fatalf("expected both host and parent cookies cleared, got %d", cleared)
 	}
 }
 
@@ -225,6 +262,14 @@ func TestOIDCDiscoveryExchangeAndIDTokenVerification(t *testing.T) {
 
 	if got := ValidateReturnTo("https://evil.com/steal", "fleet.example.com"); got != "/" {
 		t.Fatalf("expected open redirect rejected, got %q", got)
+	}
+	for _, bad := range []string{`/\evil.com`, `\\evil.com`, `/foo\bar`, "/\tevil.com", "//evil.com"} {
+		if got := ValidateReturnTo(bad, "fleet.example.com"); got != "/" {
+			t.Fatalf("expected open redirect %q rejected, got %q", bad, got)
+		}
+	}
+	if got := ValidateReturnTo("/chat?topic=1", "fleet.example.com"); got != "/chat?topic=1" {
+		t.Fatalf("expected valid relative return_to preserved, got %q", got)
 	}
 	if got := ValidateReturnTo("https://bigboi.fleet.example.com/posts", "fleet.example.com"); got != "https://bigboi.fleet.example.com/posts" {
 		t.Fatalf("expected subdomain return_to allowed, got %q", got)
@@ -330,5 +375,34 @@ func TestSSHUserCACertSigningAndCLISessionTokens(t *testing.T) {
 	}
 	if _, err := VerifyCLISessionToken(tok, pub, "laptop", 4, now); err == nil {
 		t.Fatal("expected superseded revocation epoch rejected")
+	}
+	for _, badPrincipal := range []string{"root", "ROOT", "admin", "wheel", "sudo", "bad user", "1abc"} {
+		if _, sErr := SignSSHUserCert(caSigner, authKey, []string{badPrincipal}, "dat@example.com", 1, now); sErr == nil {
+			t.Fatalf("expected SignSSHUserCert to reject principal %q", badPrincipal)
+		}
+	}
+
+	// WrapPluginAuthFromEnv fails closed if FLEET_AUTH_REQUIRED=true without valid pubkey.
+	t.Setenv("FLEET_AUTH_REQUIRED", "true")
+	t.Setenv("FLEET_IDENTITY_PUBKEY", "not-base64")
+	if _, wErr := WrapPluginAuthFromEnv(http.NotFoundHandler()); wErr == nil {
+		t.Fatal("expected WrapPluginAuthFromEnv to reject invalid FLEET_IDENTITY_PUBKEY")
+	}
+	t.Setenv("FLEET_IDENTITY_PUBKEY", EncodePublicKeyBase64(pub))
+	wrappedPlugin, wErr := WrapPluginAuthFromEnv(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), "/healthz")
+	if wErr != nil {
+		t.Fatalf("WrapPluginAuthFromEnv: %v", wErr)
+	}
+	recSkip := httptest.NewRecorder()
+	wrappedPlugin.ServeHTTP(recSkip, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recSkip.Code != http.StatusOK {
+		t.Fatalf("expected /healthz skip 200, got %d", recSkip.Code)
+	}
+	recDeny := httptest.NewRecorder()
+	wrappedPlugin.ServeHTTP(recDeny, httptest.NewRequest(http.MethodGet, "/api/data", nil))
+	if recDeny.Code != http.StatusUnauthorized {
+		t.Fatalf("expected /api/data without JWT 401, got %d", recDeny.Code)
 	}
 }

@@ -131,4 +131,89 @@ class CharmControllerLogicTest {
         assertFalse(shouldKeepScreenOn(CharmState.IDLE))
         assertFalse(shouldKeepScreenOn(CharmState.ERROR))
     }
+
+    @Test
+    fun parseSseActionHandlesDottedAssistantProtocol() {
+        val started = CharmController.parseSseAction(
+            "run.started",
+            JSONObject()
+                .put("topic_id", "top-1")
+                .put("data", JSONObject().put("phase", "thinking")),
+        )
+        assertEquals(CharmController.SseAction.RunStarted("top-1"), started)
+
+        val toolStart = CharmController.parseSseAction(
+            "run.tool",
+            JSONObject().put("data", JSONObject().put("state", "start").put("tool", "web_search")),
+        )
+        assertEquals(CharmController.SseAction.ToolStart("web_search"), toolStart)
+        assertNull(
+            CharmController.parseSseAction(
+                "run.tool",
+                JSONObject().put("data", JSONObject().put("state", "done").put("tool", "web_search")),
+            ),
+        )
+
+        assertNull(
+            CharmController.parseSseAction(
+                "run.delta",
+                JSONObject().put("data", JSONObject().put("kind", "reasoning").put("delta", "internal")),
+            ),
+        )
+        val textDelta = CharmController.parseSseAction(
+            "run.delta",
+            JSONObject().put("data", JSONObject().put("kind", "text").put("delta", "Hello")),
+        )
+        assertEquals(CharmController.SseAction.TextDelta("Hello"), textDelta)
+
+        val msgCreated = CharmController.parseSseAction(
+            "message.created",
+            JSONObject()
+                .put("topic_id", "top-1")
+                .put(
+                    "data",
+                    JSONObject()
+                        .put("id", 77L)
+                        .put("role", "assistant")
+                        .put("content", "<speak>All good</speak>")
+                        .put("spoken_text", "All good"),
+                ),
+        )
+        assertEquals(
+            CharmController.SseAction.MessageDone(77L, "assistant", "<speak>All good</speak>", "All good", "top-1"),
+            msgCreated,
+        )
+
+        val runEndedErr = CharmController.parseSseAction(
+            "run.ended",
+            JSONObject().put("data", JSONObject().put("status", "error").put("error", "model timeout")),
+        )
+        assertEquals(CharmController.SseAction.RunEnded("error", "model timeout", null), runEndedErr)
+
+        val runEndedMsg = CharmController.parseSseAction(
+            "run.ended",
+            JSONObject()
+                .put("topic_id", "top-2")
+                .put(
+                    "data",
+                    JSONObject()
+                        .put("status", "completed")
+                        .put(
+                            "message",
+                            JSONObject()
+                                .put("id", 88L)
+                                .put("role", "assistant")
+                                .put("content", "Done"),
+                        ),
+                ),
+        )
+        assertEquals(
+            CharmController.SseAction.RunEnded(
+                "completed",
+                "",
+                CharmController.SseAction.MessageDone(88L, "assistant", "Done", "", "top-2"),
+            ),
+            runEndedMsg,
+        )
+    }
 }
