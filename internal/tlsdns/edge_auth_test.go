@@ -143,7 +143,7 @@ func TestEdgeOIDCSSOLanesGroupsScopesAndJWTInjection(t *testing.T) {
 	installTestPlugin("ops-only", "opsonly", `,"auth":{"mode":"sso","groups":["ops"]}`)
 
 	certID := "cert-aaa"
-	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, newEdgeConnTracker(), func(context.Context) (DNSSnapshot, error) {
+	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, newEdgeConnTracker(), nil, func(context.Context) (DNSSnapshot, error) {
 		return DNSSnapshot{
 			Domain:          "fleet.example.com",
 			Enabled:         true,
@@ -286,5 +286,114 @@ func TestEdgeOIDCSSOLanesGroupsScopesAndJWTInjection(t *testing.T) {
 	proxyHandler.ServeHTTP(staleRec, staleReq)
 	if staleRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when device CertID changed, got %d", staleRec.Code)
+	}
+}
+
+func TestEdgeAuthExemptsLegacyPocketIDIssuerHostAndLegacyObservability(t *testing.T) {
+	stateDir := t.TempDir()
+	if _, err := EnsureEdgeToken(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	_, idPub, err := auth.EnsureIdentityKey(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.EnsureSessionKey(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.SaveConfig(stateDir, auth.Config{
+		Enabled:      true,
+		Issuer:       "https://idp.fleet.example.com",
+		ClientID:     "fleet-edge",
+		CookieDomain: ".fleet.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fleetUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("fleet"))
+	}))
+	defer fleetUpstream.Close()
+
+	pluginUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, present, vErr := auth.VerifyIdentityHeader(r, idPub, time.Now().UTC())
+		if !present || vErr != nil {
+			http.Error(w, "invalid identity JWT", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(r.Host + ":" + c.ActorType + ":" + r.URL.Path))
+	}))
+	defer pluginUpstream.Close()
+
+	installLegacy := func(name, sub, extraJSON string) {
+		dir := filepath.Join(t.TempDir(), name)
+		_ = os.MkdirAll(dir, 0o755)
+		manifest := `{"name":"` + name + `","version":"1.0.0","service":{"upstream":"` + pluginUpstream.URL + `"},"edge":{"subdomain":"` + sub + `","exposure":"mesh_only"` + extraJSON + `}}`
+		if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plugins.Install(stateDir, dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Legacy manifests without "auth" block for pocket-id and observability, plus custom IdP set to "sso".
+	installLegacy(plugins.PocketIDPluginName, "auth", "")
+	installLegacy(plugins.ObservabilityPluginName, "observability", "")
+	installLegacy("custom-idp", "idp", `,"auth":{"mode":"sso"}`)
+
+	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, newEdgeConnTracker(), nil, func(context.Context) (DNSSnapshot, error) {
+		return DNSSnapshot{
+			Domain:       "fleet.example.com",
+			Enabled:      true,
+			LighthouseIP: "10.213.0.1",
+			ActiveDevices: map[string]EdgeDeviceInfo{
+				"10.213.0.2": {Name: "laptop", IP: "10.213.0.2", Group: "admin", CertID: "cert-1"},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Legacy pocket-id without edge.auth never redirects to /_fleet/auth/login.
+	pidReq := httptest.NewRequest(http.MethodGet, "https://auth.fleet.example.com/settings/admin/clients", nil)
+	pidReq.Host = "auth.fleet.example.com"
+	pidReq.RemoteAddr = "10.213.0.2:51001"
+	pidReq.Header.Set("Accept", "text/html")
+	pidRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(pidRec, pidReq)
+	if pidRec.Code != http.StatusOK || pidRec.Body.String() != "auth.fleet.example.com:machine:/settings/admin/clients" {
+		t.Fatalf("expected legacy pocket-id 200 bypass, got %d %q loc=%q", pidRec.Code, pidRec.Body.String(), pidRec.Header().Get("Location"))
+	}
+
+	// 2. Host matching auth.Config.Issuer bypasses SSO even with mode:"sso".
+	issReq := httptest.NewRequest(http.MethodGet, "https://idp.fleet.example.com/.well-known/openid-configuration", nil)
+	issReq.Host = "idp.fleet.example.com"
+	issReq.RemoteAddr = "10.213.0.2:51002"
+	issReq.Header.Set("Accept", "text/html")
+	issRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(issRec, issReq)
+	if issRec.Code != http.StatusOK || issRec.Body.String() != "idp.fleet.example.com:machine:/.well-known/openid-configuration" {
+		t.Fatalf("expected issuer host 200 bypass, got %d %q", issRec.Code, issRec.Body.String())
+	}
+
+	// 3. Legacy observability without edge.auth uses builtin /healthz machine_paths, while HTML / still enforces SSO.
+	obsHealth := httptest.NewRequest(http.MethodGet, "https://observability.fleet.example.com/healthz", nil)
+	obsHealth.Host = "observability.fleet.example.com"
+	obsHealth.RemoteAddr = "10.213.0.2:51003"
+	obsHealthRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(obsHealthRec, obsHealth)
+	if obsHealthRec.Code != http.StatusOK || obsHealthRec.Body.String() != "observability.fleet.example.com:machine:/healthz" {
+		t.Fatalf("expected legacy observability /healthz 200, got %d %q", obsHealthRec.Code, obsHealthRec.Body.String())
+	}
+
+	obsHTML := httptest.NewRequest(http.MethodGet, "https://observability.fleet.example.com/", nil)
+	obsHTML.Host = "observability.fleet.example.com"
+	obsHTML.RemoteAddr = "10.213.0.2:51004"
+	obsHTML.Header.Set("Accept", "text/html")
+	obsHTMLRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(obsHTMLRec, obsHTML)
+	if obsHTMLRec.Code != http.StatusFound || !strings.HasPrefix(obsHTMLRec.Header().Get("Location"), "/_fleet/auth/login?") {
+		t.Fatalf("expected legacy observability HTML 302 to login, got %d loc=%q", obsHTMLRec.Code, obsHTMLRec.Header().Get("Location"))
 	}
 }

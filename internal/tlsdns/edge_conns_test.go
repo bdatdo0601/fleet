@@ -67,7 +67,7 @@ func TestEdgeRevocationBlocksMeshOnlyPluginAndCancelsActiveStream(t *testing.T) 
 		},
 	}
 	tracker := newEdgeConnTracker()
-	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, tracker, func(context.Context) (DNSSnapshot, error) {
+	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, tracker, nil, func(context.Context) (DNSSnapshot, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return snap, nil
