@@ -388,7 +388,7 @@ type codeApprovalDecision struct {
 	TrustEventScope string
 }
 
-// Open initializes assistant.db, assistant.json, and the default Obsidian/assistant vault directory.
+// Open initializes assistant.db, assistant.json, and the default Markdown assistant vault directory.
 func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, error) {
 	store, err := OpenStore(dbPath)
 	if err != nil {

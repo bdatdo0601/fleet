@@ -27,7 +27,7 @@ type DoctorCheck struct {
 	Hint   string `json:"hint,omitempty"`
 }
 
-// DoctorReport summarizes lighthouse readiness across OpenRouter, Vault, Obsidian Sync, 1Password, and MCP.
+// DoctorReport summarizes lighthouse readiness across OpenRouter, Vault, optional Obsidian Sync, 1Password, and MCP.
 type DoctorReport struct {
 	OK        bool          `json:"ok"`
 	CheckedAt string        `json:"checked_at"`
@@ -280,21 +280,29 @@ func (e *Engine) checkObsidianSyncForDoctor(name, vaultPath string) DoctorCheck 
 			Detail: fmt.Sprintf("ob sync running (%s -> %s)", cmp.Or(obBin, "external"), vaultPath),
 		}
 	}
+	_, obsErr := os.Stat(filepath.Join(vaultPath, ".obsidian"))
+	if obsErr != nil {
+		if obBin == "" {
+			return DoctorCheck{
+				Name:   checkName,
+				Status: "skip",
+				Detail: "Optional Obsidian Sync not configured (local Markdown vault active)",
+				Hint:   "Optional: install `npm install -g obsidian-headless`, run `ob login && ob sync-setup --vault \"<Name>\"`, then `" + installCmd + "`",
+			}
+		}
+		return DoctorCheck{
+			Name:   checkName,
+			Status: "skip",
+			Detail: fmt.Sprintf("Optional Obsidian Sync not configured for %s (local Markdown vault active)", vaultPath),
+			Hint:   fmt.Sprintf("Optional: run `cd %s && ob login && ob sync-setup --vault \"<Name>\" && %s`", vaultPath, installCmd),
+		}
+	}
 	if obBin == "" {
 		return DoctorCheck{
 			Name:   checkName,
-			Status: "warn",
-			Detail: "obsidian-headless (`ob`) CLI not found on lighthouse (local vault still works)",
-			Hint:   "To sync with Obsidian Sync: `npm install -g obsidian-headless && ob login && ob sync-setup --vault \"<Name>\" && " + installCmd + "`",
-		}
-	}
-	_, obsErr := os.Stat(filepath.Join(vaultPath, ".obsidian"))
-	if obsErr != nil {
-		return DoctorCheck{
-			Name:   checkName,
-			Status: "warn",
-			Detail: fmt.Sprintf("ob installed (%s), but %s is not linked to an Obsidian vault yet", obBin, vaultPath),
-			Hint:   fmt.Sprintf("Run `cd %s && ob login && ob sync-setup --vault \"<Name>\" && %s`", vaultPath, installCmd),
+			Status: "skip",
+			Detail: fmt.Sprintf("Optional Obsidian Sync not installed (%s has .obsidian; local vault works without ob)", vaultPath),
+			Hint:   "Optional: `npm install -g obsidian-headless && ob login && ob sync-setup --vault \"<Name>\" && " + installCmd + "`",
 		}
 	}
 	return DoctorCheck{

@@ -1,5 +1,5 @@
 // Package assistant implements the lighthouse always-on personal assistant,
-// OpenRouter streaming/tool loop, Decisions API routing, Obsidian vault skills
+// OpenRouter streaming/tool loop, Decisions API routing, Markdown vault skills
 // & Observational Memory, stdio MCP client manager, and 1Password credential proxy.
 package assistant
 

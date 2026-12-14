@@ -560,7 +560,7 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"limit":       intProp("Max results"),
 			"vault":       strProp("Optional vault name (default \"agent\")"),
 		}, "query")),
-		makeToolSpec("vault_read", "Read one Markdown file from the Obsidian vault.", schemaObj(map[string]any{
+		makeToolSpec("vault_read", "Read one Markdown file from the assistant vault.", schemaObj(map[string]any{
 			"path":  strProp("Relative path inside vault"),
 			"vault": strProp("Optional vault name (default \"agent\")"),
 		}, "path")),
@@ -685,7 +685,7 @@ func uiToolSpecs() []ToolSpec {
 
 func skillToolSpecs() []ToolSpec {
 	return []ToolSpec{
-		makeToolSpec("skill_list", "List available SKILL.md playbooks in the Obsidian vault.", schemaObj(map[string]any{})),
+		makeToolSpec("skill_list", "List available SKILL.md playbooks in the assistant vault.", schemaObj(map[string]any{})),
 		makeToolSpec("skill_read", "Read the full SKILL.md instructions (or a companion file) for a named skill.", schemaObj(map[string]any{
 			"name": strProp("Skill slug"),
 			"file": strProp("Optional relative companion file inside the skill bundle (e.g. REFERENCE.md or references/guide.md); omit to read SKILL.md"),
@@ -1500,9 +1500,9 @@ func (e *Engine) execSpeechVocabularyAddTool(args map[string]any) (any, error) {
 }
 
 func transcribeToolSpec() ToolSpec {
-	return makeToolSpec("transcribe_audio", "Transcribe a local audio or voice-note file from sandbox /work or a mounted Obsidian vault using local whisper-cli.", schemaObj(map[string]any{
+	return makeToolSpec("transcribe_audio", "Transcribe a local audio or voice-note file from sandbox /work or the assistant vault using local whisper-cli.", schemaObj(map[string]any{
 		"source":   strProp("File location: sandbox (default) or vault"),
-		"path":     strProp("Relative path inside sandbox /work (e.g. in/memo.m4a) or inside the Obsidian vault"),
+		"path":     strProp("Relative path inside sandbox /work (e.g. in/memo.m4a) or inside the assistant vault"),
 		"vault":    strProp("Optional vault name when source=vault (default \"agent\")"),
 		"language": strProp("Optional language code (e.g. en, vi) or auto"),
 	}, "path"))

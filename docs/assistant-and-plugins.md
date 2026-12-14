@@ -5,7 +5,7 @@
 Fleet runs an always-on chief-of-staff assistant inside an isolated macOS user space and supervises self-hosted plugins on the lighthouse (such as `slacker` and `pocket-id`). See [Command Reference](commands.md) for the full `fleet assistant` and `fleet plugin` CLI commands.
 
 **Design docs:**
-- [Always-On Assistant Design](assistant-design.md) — OS user-space isolation (`fleet-assistant`), System 1/2 routing, Obsidian vault skills, native macOS Seatbelt Code Mode, Permissions & Event Trust UI, and proactive ingestion
+- [Always-On Assistant Design](assistant-design.md) — OS user-space isolation (`fleet-assistant`), System 1/2 routing, Markdown vault skills, native macOS Seatbelt Code Mode, Permissions & Event Trust UI, and proactive ingestion
 - [Durable Turns Design](durable-turns-design.md) — crash-recoverable assistant runs (`assistant_runs` / `assistant_run_steps`), replay policies, and Code Mode approval continuity
 - [Unified Event Filter Stream & Wakeup Queue Design](event-filter-stream-design.md) — two-lane wakeup queue, 4-state digest ledger, trust-isolated batching, and inbox coalescing
 
@@ -15,7 +15,7 @@ On the lighthouse, the always-on assistant runs in its own unprivileged macOS us
 
 - **Provision & onboard on the lighthouse:**
   ```sh
-  fleet assistant user create --obsidian-vault ~/Documents/Vault   # creates fleet-assistant user, Python venv, LaunchDaemon, and vault ACL
+  fleet assistant user create --vault ~/Documents/Vault            # creates fleet-assistant user, Python venv, LaunchDaemon, and vault ACL (any Markdown folder works, including an Obsidian vault)
   fleet assistant user status [--json]                             # inspect OS user, shared sockets, tokens, venv, and ACL grants
   fleet assistant user grant-path ~/Projects/notes --mode read_write
   fleet assistant user revoke-path ~/Projects/notes

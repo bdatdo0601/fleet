@@ -63,7 +63,7 @@
       📎 Upload file to /work/in/
     </button>
     <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={onOpenVaultPicker}>
-      🗂 Attach from Obsidian Vault…
+      🗂 Attach from Vault…
     </button>
     {#if sandboxEnabled}
       <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={onCycleSandboxMode}>

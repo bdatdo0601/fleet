@@ -712,7 +712,7 @@ func formatAttachedFilesHint(widgets []WidgetPayload) string {
 func (e *Engine) buildVaultsPromptSection() string {
 	cfg := e.Config()
 	var b strings.Builder
-	b.WriteString("\n## Assistant Obsidian Vault\n")
+	b.WriteString("\n## Assistant Vault\n")
 	fmt.Fprintf(&b, "- %s (primary): _agent/, _skills/, wiki/ (KB), raw/ (immutable), Observational Memory; auto-write: [%s]; HITL elsewhere\n", PrimaryVaultName, strings.Join(cfg.AutoWriteDirs, ", "))
 	b.WriteString("Use `vault_list`, `vault_search` (`path_prefix`), `vault_read`, `vault_write`, `vault_append`, `vault_delete`, and `skill_read(\"llm-wiki\")`. Personal vaults use plugins (`big-boi`).\n")
 	return b.String()

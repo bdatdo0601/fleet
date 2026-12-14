@@ -63,10 +63,10 @@ func sandboxToolSpecs() []ToolSpec {
 			"path":  strProp("Relative or /work-prefixed path of the generated file"),
 			"title": strProp("Optional card title"),
 		}, "path")),
-		makeToolSpec("sandbox_vault_bridge", "Copy a file between an Obsidian vault and sandbox /work (export respects vault write/approval policies).", schemaObj(map[string]any{
+		makeToolSpec("sandbox_vault_bridge", "Copy a file between the assistant vault and sandbox /work (export respects vault write/approval policies).", schemaObj(map[string]any{
 			"action":       strProp("import (vault -> /work/in) or export (/work -> vault)"),
 			"vault":        strProp("Vault name (default \"agent\")"),
-			"vault_path":   strProp("Relative path inside the Obsidian vault"),
+			"vault_path":   strProp("Relative path inside the assistant vault"),
 			"sandbox_path": strProp("Path inside sandbox /work (required for export; optional for import)"),
 		}, "action", "vault_path")),
 	}
