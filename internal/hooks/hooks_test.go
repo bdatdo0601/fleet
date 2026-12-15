@@ -52,7 +52,7 @@ func TestRunHookForwardsToLocalNodeUDSAndOutputsValidJSON(t *testing.T) {
 		t.Fatalf("invalid hook JSON output: %v (%s)", err, stdout.String())
 	}
 
-	env := <-gotCh
+	env := recvHookEnvelope(t, gotCh)
 	if env.RawID != "sess-9999" || env.State != "working" || env.ClaudeSocket != "/tmp/claude-msg.sock" || env.ClaudeToken != "secret-tok" {
 		t.Fatalf("unexpected forwarded HookEnvelope: %+v", env)
 	}
@@ -240,7 +240,7 @@ func TestRunHookAntigravityFullyIdleAndSubagentLifecycle(t *testing.T) {
 	if err != nil || rc != 0 || !strings.Contains(out.String(), `"decision":"allow"`) {
 		t.Fatalf("agy Stop fullyIdle=false failed: rc=%d err=%v out=%q", rc, err, out.String())
 	}
-	env := <-gotCh
+	env := recvHookEnvelope(t, gotCh)
 	if env.State != "waiting_process" || env.FullyIdle == nil || *env.FullyIdle || env.PendingAction["kind"] != "process" {
 		t.Fatalf("expected waiting_process HookEnvelope, got %+v", env)
 	}
@@ -251,7 +251,7 @@ func TestRunHookAntigravityFullyIdleAndSubagentLifecycle(t *testing.T) {
 	if err != nil || rc != 0 {
 		t.Fatalf("agy Stop fullyIdle=true failed: rc=%d err=%v", rc, err)
 	}
-	env = <-gotCh
+	env = recvHookEnvelope(t, gotCh)
 	if env.State != "idle" || env.FullyIdle == nil || !*env.FullyIdle {
 		t.Fatalf("expected idle HookEnvelope, got %+v", env)
 	}
@@ -264,7 +264,7 @@ func TestRunHookAntigravityFullyIdleAndSubagentLifecycle(t *testing.T) {
 		if err != nil || rc != 0 || strings.TrimSpace(out.String()) != "{}" {
 			t.Fatalf("claude %s failed: rc=%d err=%v out=%q", evName, rc, err, out.String())
 		}
-		env = <-gotCh
+		env = recvHookEnvelope(t, gotCh)
 		if env.Event != evName || env.RawID != "cl-parent-1" || env.SubagentID != "ag-42" || env.SubagentType != "code-review" {
 			t.Fatalf("unexpected %s HookEnvelope: %+v", evName, env)
 		}
@@ -276,7 +276,7 @@ func TestRunHookAntigravityFullyIdleAndSubagentLifecycle(t *testing.T) {
 	if err != nil || rc != 0 {
 		t.Fatalf("codex SubagentStart failed: rc=%d err=%v", rc, err)
 	}
-	env = <-gotCh
+	env = recvHookEnvelope(t, gotCh)
 	if env.Harness != "codex" || env.Event != "SubagentStart" || env.SubagentID != "cx-sub-1" {
 		t.Fatalf("unexpected codex SubagentStart envelope: %+v", env)
 	}
@@ -322,7 +322,7 @@ func TestRunHookClaudeLastAssistantStopFailureAndIdlePrompt(t *testing.T) {
 	if err != nil || rc != 0 {
 		t.Fatalf("claude Stop failed: rc=%d err=%v", rc, err)
 	}
-	env := <-gotCh
+	env := recvHookEnvelope(t, gotCh)
 	if env.State != "idle" || env.StopReason != "end_turn" || env.LastAssistantMessage != "Final summary complete." {
 		t.Fatalf("unexpected Stop envelope: %+v", env)
 	}
@@ -333,7 +333,7 @@ func TestRunHookClaudeLastAssistantStopFailureAndIdlePrompt(t *testing.T) {
 	if err != nil || rc != 0 {
 		t.Fatalf("claude Stop kebab failed: rc=%d err=%v", rc, err)
 	}
-	env = <-gotCh
+	env = recvHookEnvelope(t, gotCh)
 	if env.State != "idle" || env.StopReason != "max_tokens" || env.LastAssistantMessage != "Partial summary." {
 		t.Fatalf("unexpected kebab Stop envelope: %+v", env)
 	}
@@ -344,7 +344,7 @@ func TestRunHookClaudeLastAssistantStopFailureAndIdlePrompt(t *testing.T) {
 	if err != nil || rc != 0 {
 		t.Fatalf("claude StopFailure failed: rc=%d err=%v", rc, err)
 	}
-	env = <-gotCh
+	env = recvHookEnvelope(t, gotCh)
 	if env.State != "idle" || env.StopReason != "error" || !strings.Contains(env.LastAssistantMessage, "rate_limit_exceeded") {
 		t.Fatalf("unexpected StopFailure envelope: %+v", env)
 	}
@@ -355,7 +355,7 @@ func TestRunHookClaudeLastAssistantStopFailureAndIdlePrompt(t *testing.T) {
 	if err != nil || rc != 0 {
 		t.Fatalf("claude idle_prompt failed: rc=%d err=%v", rc, err)
 	}
-	env = <-gotCh
+	env = recvHookEnvelope(t, gotCh)
 	if env.State != "idle" || env.Event != "Notification" {
 		t.Fatalf("unexpected idle_prompt envelope: %+v", env)
 	}
@@ -392,7 +392,7 @@ func TestRunHookAntigravityForwardsLSEnvOnlyForAntigravity(t *testing.T) {
 	if err != nil || rc != 0 {
 		t.Fatalf("antigravity PreInvocation failed: rc=%d err=%v", rc, err)
 	}
-	env := <-gotCh
+	env := recvHookEnvelope(t, gotCh)
 	if env.AgyLSAddress != "localhost:54321" || env.AgyCSRFToken != "agy-csrf-secret" {
 		t.Fatalf("expected antigravity LS env forwarded, got addr=%q csrf=%q", env.AgyLSAddress, env.AgyCSRFToken)
 	}
@@ -402,7 +402,7 @@ func TestRunHookAntigravityForwardsLSEnvOnlyForAntigravity(t *testing.T) {
 	if err != nil || rc != 0 {
 		t.Fatalf("claude SessionStart failed: rc=%d err=%v", rc, err)
 	}
-	env = <-gotCh
+	env = recvHookEnvelope(t, gotCh)
 	if env.AgyLSAddress != "" || env.AgyCSRFToken != "" {
 		t.Fatalf("expected non-antigravity hook to omit Agy LS env, got addr=%q csrf=%q", env.AgyLSAddress, env.AgyCSRFToken)
 	}
