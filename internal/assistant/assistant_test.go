@@ -3125,7 +3125,7 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 	}
 
 	// Incoming agent.watch carrying topic_id enqueues directly into origTopic and reopens it.
-	if _, _, err := eng.enqueueEventTurnWithProvenance(events.Event{
+	if _, _, err := eng.enqueueEventTurnWithProvenance(t.Context(), events.Event{
 		ID:          42,
 		Type:        "agent.watch",
 		Subject:     "laptop:antigravity:abc123456789",
@@ -3643,7 +3643,7 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 	eng.Start(t.Context())
 	defer eng.Stop()
 
-	if _, _, err := eng.enqueueEventTurnWithProvenance(events.Event{
+	if _, _, err := eng.enqueueEventTurnWithProvenance(t.Context(), events.Event{
 		ID:          99,
 		Type:        "agent.watch",
 		Subject:     "laptop:claude:abc1",

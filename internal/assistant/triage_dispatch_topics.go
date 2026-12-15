@@ -197,6 +197,7 @@ func (e *Engine) commitDirectTopicBatchCards(top Topic, ch Channel, group []reso
 			continue
 		}
 		e.attachDigestBindings(top.ID, &updated)
+		_ = e.store.LinkBriefingTopic(updated.ID, top.ID)
 		g.Item = updated
 		committedGroup = append(committedGroup, g)
 	}

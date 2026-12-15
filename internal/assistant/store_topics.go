@@ -215,13 +215,13 @@ func migrateTopicsSchema(db *sql.DB) error {
 	if err := migrateWidgetActionColumns(db); err != nil {
 		return err
 	}
-	if _, err := db.Exec(`UPDATE assistant_digest_items SET read_at = updated_at, read_source = status WHERE read_at = '' AND status IN ('dismissed', 'escalated', 'handled', 'noise')`); err != nil {
+	return runOnceMetaMigration(db, metaKeyTopicsLegacyDigestMigrated, func() error {
+		if _, err := db.Exec(`UPDATE assistant_digest_items SET read_at = updated_at, read_source = status WHERE read_at = '' AND status IN ('dismissed', 'escalated', 'handled', 'noise')`); err != nil {
+			return err
+		}
+		_, err := db.Exec(`UPDATE assistant_digest_items SET status = 'read' WHERE status = 'dismissed'`)
 		return err
-	}
-	if _, err := db.Exec(`UPDATE assistant_digest_items SET status = 'read' WHERE status = 'dismissed'`); err != nil {
-		return err
-	}
-	return nil
+	})
 }
 
 func ensureTopicsExtraColumns(db *sql.DB) error {
@@ -985,6 +985,11 @@ func decodeReversedMessages(rev []rawScannedMessage) []Message {
 
 // ListMessagesByTopic returns chronological messages for a channel, optionally filtered to topicID.
 func (s *Store) ListMessagesByTopic(channelID, topicID string, limit int) ([]Message, error) {
+	return s.ListMessagesByTopicWithOptions(channelID, topicID, limit, false)
+}
+
+// ListMessagesByTopicWithOptions returns chronological messages for a channel, optionally filtering out done/archived topics when browsing All messages.
+func (s *Store) ListMessagesByTopicWithOptions(channelID, topicID string, limit int, excludeClosedTopics bool) ([]Message, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -995,6 +1000,9 @@ func (s *Store) ListMessagesByTopic(channelID, topicID string, limit int) ([]Mes
 		args = append(args, cleanTopic)
 	} else {
 		query += ` AND source != 'split'`
+		if excludeClosedTopics {
+			query += ` AND (topic_id = '' OR NOT EXISTS (SELECT 1 FROM assistant_topics t WHERE t.id = assistant_messages.topic_id AND t.status IN ('done', 'archived')))`
+		}
 	}
 	query += ` ORDER BY id DESC LIMIT ?`
 	args = append(args, limit)
@@ -1991,21 +1999,10 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	if err := migrateSandboxFilesTx(tx, src.ChannelID, dst.ChannelID, src.ID, dst.ID); err != nil {
 		return Topic{}, err
 	}
-	if err := mergeFrontierGrantsTx(tx, src.ChannelID, dst.ChannelID, dst.ContextEpoch, src.ID, dst.ID); err != nil {
-		return Topic{}, err
-	}
-	if _, err := tx.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, src.ChannelID, src.ID); err != nil {
-		return Topic{}, err
-	}
-	if err := mergeTopicBindingsTx(tx, src.ID, dst.ID); err != nil {
-		return Topic{}, err
-	}
-
 	now := registry.NowISO()
-	if err := migrateTopicAliasesOnMergeTx(tx, src, dst, now); err != nil {
+	if err := finalizeTopicMergeSideEffectsTx(tx, src, dst, now); err != nil {
 		return Topic{}, err
 	}
-
 	applyMergedTopicFields(src, &dst, now)
 	if _, err := tx.Exec(
 		`UPDATE assistant_topics
@@ -2015,14 +2012,6 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	); err != nil {
 		return Topic{}, err
 	}
-	if err := rewriteSplitWidgetsOnMergeTx(tx, dst.ChannelID, dst.ContextEpoch, src.ID, dst); err != nil {
-		return Topic{}, err
-	}
-	if src.ChannelID != dst.ChannelID || src.ContextEpoch != dst.ContextEpoch {
-		if err := rewriteSplitWidgetsOnMergeTx(tx, src.ChannelID, src.ContextEpoch, src.ID, dst); err != nil {
-			return Topic{}, err
-		}
-	}
 	if _, err := tx.Exec(`DELETE FROM assistant_topics WHERE id = ?`, src.ID); err != nil {
 		return Topic{}, err
 	}
@@ -2030,6 +2019,31 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 		return Topic{}, err
 	}
 	return dst, nil
+}
+
+func finalizeTopicMergeSideEffectsTx(tx *sql.Tx, src, dst Topic, now string) error {
+	if err := mergeFrontierGrantsTx(tx, src.ChannelID, dst.ChannelID, dst.ContextEpoch, src.ID, dst.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM assistant_auth_grants WHERE channel_id = ? AND topic_id = ?`, src.ChannelID, src.ID); err != nil {
+		return err
+	}
+	if err := mergeTopicBindingsTx(tx, src.ID, dst.ID); err != nil {
+		return err
+	}
+	if err := MigrateBriefingTopicsOnMergeTx(tx, src.ID, dst.ID); err != nil {
+		return err
+	}
+	if err := migrateTopicAliasesOnMergeTx(tx, src, dst, now); err != nil {
+		return err
+	}
+	if err := rewriteSplitWidgetsOnMergeTx(tx, dst.ChannelID, dst.ContextEpoch, src.ID, dst); err != nil {
+		return err
+	}
+	if src.ChannelID != dst.ChannelID || src.ContextEpoch != dst.ContextEpoch {
+		return rewriteSplitWidgetsOnMergeTx(tx, src.ChannelID, src.ContextEpoch, src.ID, dst)
+	}
+	return nil
 }
 
 func mergeFrontierGrantsTx(tx *sql.Tx, srcChannelID, dstChannelID string, dstEpoch int, srcID, dstID string) error {

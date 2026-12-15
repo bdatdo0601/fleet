@@ -381,7 +381,7 @@ func TestBriefingSlackNameFormattingAndDeterministicAutoResolve(t *testing.T) {
 		Payload: makeConvPayload("slack", "purplefish", "C0AMXGAV47L", "channel", "100.1", "100.1", "100.2", "self", map[string]any{"is_self": true}),
 	}
 	convReply, _ := extractConversationPayload(reply)
-	eng.handlePendingDigestConversationUpdate(reply, convReply, base.Add(2*time.Minute))
+	eng.handlePendingDigestConversationUpdate(t.Context(), reply, convReply, base.Add(2*time.Minute))
 
 	resolvedSlack, _ := eng.store.GetDigestItem("dg-slack-named")
 	if resolvedSlack.Status != DigestStatusHandled || resolvedSlack.ReadSource != "briefing_auto_resolved" {

@@ -228,4 +228,99 @@ describe('ChatBriefingDrawer', () => {
     );
     expect(onBadgeChange).toHaveBeenLastCalledWith({ count: 0, actionCount: 0 });
   });
+
+  it('renders ongoing linked topic chips and supports spawning a new thread', async () => {
+    const now = Date.now();
+    const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+    const actionReqs: Array<{ id: string; action: string; force_new_topic: unknown }> = [];
+
+    const board = {
+      items: [
+        {
+          digest_id: 'lb-linked-1',
+          category: 'github',
+          severity: 'warn',
+          subject: 'bdatdo0601/fleet#217',
+          title: 'PR #217 review requested',
+          brief_line: 'PR #217 needs review',
+          summary: 'Review CI & changes.',
+          channel_id: 'work',
+          group_key: 'github',
+          group_label: 'GitHub',
+          urgency: 'action',
+          status: 'investigating',
+          event_count: 1,
+          created_at: iso(-5 * 60_000),
+          updated_at: iso(-5 * 60_000),
+          linked_topics: [
+            {
+              topic_id: 'top-linked-a',
+              channel_id: 'work',
+              slug: 'pr-217-ci',
+              title: 'PR 217 CI',
+              status: 'ongoing',
+            },
+            {
+              topic_id: 'top-closed-b',
+              channel_id: 'work',
+              slug: 'pr-217-old',
+              title: 'Old closed topic',
+              status: 'done',
+            },
+          ],
+        },
+      ],
+      counts: { total: 1, action: 1, fyi: 0, deferred: 0 },
+      max_items: 12,
+      recheck_policy: 'active',
+    };
+
+    testServer.use(
+      http.get('/v1/assistant/briefing', () => HttpResponse.json(board)),
+      http.post('/v1/assistant/digest/:id/action', async ({ params, request }) => {
+        const body = parseJsonObject(await request.text()) ?? {};
+        const id = String(params.id || '');
+        const action = getStringProp(body, 'action');
+        actionReqs.push({ id, action, force_new_topic: body.force_new_topic });
+
+        return HttpResponse.json({
+          ok: true,
+          action,
+          digest_id: id,
+          channel_id: 'work',
+          topic_id: 'top-linked-new',
+        });
+      })
+    );
+
+    const onFocusTopic = vi.fn();
+
+    render(ToastContainer);
+    render(ChatBriefingDrawer, {
+      props: {
+        active: true,
+        onFocusTopic,
+      },
+    });
+
+    const chip = await screen.findByRole('button', { name: '$pr-217-ci' });
+    expect(screen.queryByRole('button', { name: '$pr-217-old' })).toBeNull();
+
+    await fireEvent.click(chip);
+    expect(onFocusTopic).toHaveBeenCalledWith('top-linked-a', 'work');
+
+    await fireEvent.click(screen.getByText('PR #217 needs review'));
+    const newThreadBtn = await screen.findByRole('button', { name: 'New thread' });
+    await fireEvent.click(newThreadBtn);
+
+    await waitFor(() => {
+      expect(actionReqs).toContainEqual({
+        id: 'lb-linked-1',
+        action: 'open_thread',
+        force_new_topic: true,
+      });
+    });
+
+    expect(await screen.findByText('PR #217 needs review')).toBeTruthy();
+  });
 });

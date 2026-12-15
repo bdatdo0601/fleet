@@ -574,7 +574,8 @@ func registerAssistantMessageRoutes(
 		ch := cmp.Or(strings.TrimSpace(r.URL.Query().Get("channel")), "general")
 		topicID := strings.TrimSpace(r.URL.Query().Get("topic_id"))
 		snapshotSeq := eng.CurrentEventSeq()
-		msgs, err := eng.Store().ListMessagesByTopic(ch, topicID, queryInt(r, "limit"))
+		excludeClosed := topicID == "" && ch != "events" && r.URL.Query().Get("include_closed") != "1"
+		msgs, err := eng.Store().ListMessagesByTopicWithOptions(ch, topicID, queryInt(r, "limit"), excludeClosed)
 		if err != nil {
 			return err
 		}

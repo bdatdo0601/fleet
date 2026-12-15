@@ -372,6 +372,22 @@ export function createChannelEventSyncCallbacks(
     }
   };
 
+  const pruneClosedTopicMessages = (topic: TopicRecord) => {
+    const isClosed = topic.status === 'done' || topic.status === 'archived';
+
+    if (!isClosed || s.focusedTopicID.trim() || s.activeChannel === 'events') {
+      return;
+    }
+
+    s.lastLoadedMsgs = s.lastLoadedMsgs.filter((m) => m.topic_id !== topic.id);
+
+    for (const [id, entry] of maps.recentMessageUpserts) {
+      if (entry.msg.topic_id === topic.id) {
+        maps.recentMessageUpserts.delete(id);
+      }
+    }
+  };
+
   const scheduleTopicsRefresh = (topicObj?: TopicRecord | null) => {
     if (topicObj?.id) {
       const next = applyPendingModelPatches([topicObj], maps.pendingTopicModelPatch)[0];
@@ -388,6 +404,8 @@ export function createChannelEventSyncCallbacks(
         const merged = mergeChannelTopicsSnapshot(s.allTopics, s.activeChannel, s.channelTopics);
         s.allTopics = reconcileKeyedArray(s.allTopics, merged, (t) => t.id);
       }
+
+      pruneClosedTopicMessages(next);
     }
 
     if (topicsRefreshTimer) {

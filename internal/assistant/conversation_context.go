@@ -354,14 +354,14 @@ func (e *Engine) handleIncomingConversationEvent(ctx context.Context, ev events.
 
 	incoming, bOK := extractConversationBindingFromEvent(ev)
 	if !bOK {
-		if e.handlePendingDigestConversationUpdate(ev, conv, now) {
+		if e.handlePendingDigestConversationUpdate(ctx, ev, conv, now) {
 			return true
 		}
 		return isFollowUp
 	}
 	matches, err := e.store.FindOngoingTopicsByConversation(incoming.Provider, incoming.Account, incoming.ChannelID, incoming.ThreadTS, incoming.LastTS)
 	if err != nil || len(matches) == 0 {
-		if e.handlePendingDigestConversationUpdate(ev, conv, now) {
+		if e.handlePendingDigestConversationUpdate(ctx, ev, conv, now) {
 			return true
 		}
 		if isFollowUp {
@@ -400,7 +400,7 @@ func (e *Engine) handleIncomingConversationEvent(ctx context.Context, ev events.
 		}
 	}
 	if isFollowUp && !recordedLedger {
-		if e.handlePendingDigestConversationUpdate(ev, conv, now) {
+		if e.handlePendingDigestConversationUpdate(ctx, ev, conv, now) {
 			return true
 		}
 		_, _ = e.store.RecordEventDecision(EventDecision{

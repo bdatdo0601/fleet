@@ -267,7 +267,7 @@ func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 		Payload: makeConvPayload("slack", "work", "D1", "im", "", "100.1", "100.1", "reaction", map[string]any{"is_self": true, "is_resolution": true, "reaction": "white_check_mark"}),
 	}
 	convRes, _ := extractConversationPayload(evRes)
-	if !eng.handlePendingDigestConversationUpdate(evRes, convRes, t0.Add(10*time.Second)) {
+	if !eng.handlePendingDigestConversationUpdate(t.Context(), evRes, convRes, t0.Add(10*time.Second)) {
 		t.Fatal("expected self resolution reaction to resolve open DM digest")
 	}
 	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
@@ -288,7 +288,7 @@ func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 		Payload: makeConvPayload("slack", "work", "D2", "im", "", "200.2", "200.2", "self", map[string]any{"is_self": true}),
 	}
 	convReply, _ := extractConversationPayload(evReply)
-	if !eng.handlePendingDigestConversationUpdate(evReply, convReply, t0.Add(20*time.Second)) {
+	if !eng.handlePendingDigestConversationUpdate(t.Context(), evReply, convReply, t0.Add(20*time.Second)) {
 		t.Fatal("expected self reply to attach to unread DM digest")
 	}
 	st := eng.RunTriageSweep(t.Context(), t0.Add(3*time.Minute), TriageSweepOptions{Force: true})

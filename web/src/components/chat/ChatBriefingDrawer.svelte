@@ -110,7 +110,13 @@
   }
 
   export function handleSSE(type: string) {
-    if (destroyed || (type !== "digest_updated" && type !== "attention_updated" && type !== "ready")) {
+    if (
+      destroyed ||
+      (type !== "digest_updated" &&
+        type !== "attention_updated" &&
+        type !== "topics_updated" &&
+        type !== "ready")
+    ) {
       return;
     }
 
@@ -127,7 +133,7 @@
   async function runItemAction(
     item: BriefingItem,
     action: DigestActionKind,
-    opts: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string } = {},
+    opts: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string; forceNewTopic?: boolean } = {},
   ) {
     const id = item.digest_id;
 
@@ -143,14 +149,17 @@
         hours: opts.hours,
         scope: opts.scope,
         onTimeout: opts.onTimeout,
+        forceNewTopic: opts.forceNewTopic,
       });
 
-      const remaining = board.items.filter((it) => it.digest_id !== id);
-      applyBoard({
-        ...board,
-        items: remaining,
-        counts: computeLiveBriefingCounts(remaining, board.counts),
-      });
+      if (action === "done" || action === "defer" || action === "ignore_events") {
+        const remaining = board.items.filter((it) => it.digest_id !== id);
+        applyBoard({
+          ...board,
+          items: remaining,
+          counts: computeLiveBriefingCounts(remaining, board.counts),
+        });
+      }
 
       const msg = digestActionToastMessage(action, opts);
 
@@ -297,6 +306,7 @@
           busy={clearing || Boolean(busyIds[item.digest_id])}
           urgent={sevLower === "critical" || sevLower === "error"}
           standalone={true}
+          {onFocusTopic}
           onAction={runItemAction}
         />
       {/each}
@@ -314,6 +324,7 @@
               busy={clearing || Boolean(busyIds[item.digest_id])}
               urgent={true}
               standalone={true}
+              {onFocusTopic}
               onAction={runItemAction}
             />
           {/each}
@@ -333,6 +344,7 @@
             expandedGroups = { ...expandedGroups, [key]: !open };
           }}
           onClearGroup={(key) => clearScope("group", key)}
+          {onFocusTopic}
           onAction={runItemAction}
         />
       {/each}

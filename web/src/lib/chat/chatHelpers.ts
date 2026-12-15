@@ -238,15 +238,39 @@ function toFallbackChatMessage(m: StreamChatMessage) {
   } satisfies ChatMessage;
 }
 
+function isTopicVisibleInAllView(
+  topicID: string | undefined,
+  topicByID: ReadonlyMap<string, TopicRecord>
+) {
+  if (!topicID) {
+    return true;
+  }
+
+  const status = topicByID.get(topicID)?.status;
+
+  return status !== 'done' && status !== 'archived';
+}
+
 export function buildMergedMessages(
   lastLoadedMsgs: readonly ChatMessage[],
   optimisticMsgs: readonly ChatMessage[],
   focusedTopicID: string,
-  activeChannel: string = ''
+  activeChannel: string = '',
+  topicByID?: ReadonlyMap<string, TopicRecord>
 ) {
+  const closedTopics = !focusedTopicID.trim() && activeChannel !== 'events' ? topicByID : undefined;
+
+  const visibleLoaded = closedTopics
+    ? lastLoadedMsgs.filter((m) => isTopicVisibleInAllView(m.topic_id, closedTopics))
+    : lastLoadedMsgs.slice();
+
+  const visibleOptimistic = closedTopics
+    ? optimisticMsgs.filter((m) => isTopicVisibleInAllView(m.topic_id, closedTopics))
+    : optimisticMsgs.slice();
+
   const rawMerged = mergeChatMessages(
-    lastLoadedMsgs.slice(),
-    optimisticMsgs.slice(),
+    visibleLoaded,
+    visibleOptimistic,
     null,
     focusedTopicID,
     activeChannel

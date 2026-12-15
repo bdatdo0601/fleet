@@ -125,14 +125,15 @@ func applyBriefingWidgetItemPatch(widgets []WidgetPayload, digestID, status, cha
 
 // DigestActionOptions configures a per-item digest/briefing action.
 type DigestActionOptions struct {
-	Action    string
-	ChannelID string
-	Note      string
-	MessageID int64
-	Hours     int
-	Scope     string // item | source | briefing_only (for ignore_events)
-	WaitFor   string
-	OnTimeout string // re_evaluate | briefing | handled
+	Action        string
+	ChannelID     string
+	Note          string
+	MessageID     int64
+	Hours         int
+	Scope         string // item | source | briefing_only (for ignore_events)
+	WaitFor       string
+	OnTimeout     string // re_evaluate | briefing | handled
+	ForceNewTopic bool
 }
 
 // ExecuteDigestAction performs a per-item briefing or ledger action (done, defer, ignore_events, open_thread, investigate) without disturbing sibling items.
@@ -184,7 +185,7 @@ func (e *Engine) ExecuteDigestActionWithOptions(ctx context.Context, id string, 
 	case "ignore_events":
 		return e.execDigestIgnoreEvents(ctx, item, opts.Hours, opts.Scope, cleanNote, messageID, nowISO)
 	case "open_thread":
-		return e.execDigestOpenThread(ctx, item, chID, cleanNote, messageID, nowISO)
+		return e.execDigestOpenThread(ctx, item, chID, cleanNote, messageID, opts.ForceNewTopic, nowISO)
 	case "investigate":
 		return e.execDigestInvestigate(ctx, item, chID, cleanNote, messageID)
 	default:
@@ -216,6 +217,7 @@ func (e *Engine) execDigestDone(ctx context.Context, item *DigestItem, chID, cle
 	})
 	patKey := streamPatternKey(item.Category, "", item.Repo, item.Subject)
 	_ = e.store.RecordStreamFeedback(patKey, item.Category, "", "dismiss", chID, cleanNote, nowISO)
+	e.closeLinkedTopicsForDigest(ctx, updated.ID)
 	e.signalReceiptKeys(receiptKey("digest", updated.ID))
 	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "done", "", "", "", ""); updatedMsg != nil {
 		e.syncDiscordWidgetActionsAsync(ctx, []Message{*updatedMsg}, "")
@@ -290,7 +292,7 @@ func (e *Engine) execDigestIgnoreEvents(ctx context.Context, item *DigestItem, h
 		hours = 720
 	}
 	normScope := normalizeDigestIgnoreScope(scope)
-	muteRes, err := e.MuteDigestItemWithScope(item.ID, hours, normScope)
+	muteRes, err := e.muteDigestItemWithScopeCtx(ctx, item.ID, hours, normScope)
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +333,7 @@ func (e *Engine) execDigestIgnoreEvents(ctx context.Context, item *DigestItem, h
 	}, nil
 }
 
-func (e *Engine) execDigestOpenThread(ctx context.Context, item *DigestItem, chID, cleanNote string, messageID int64, nowISO string) (map[string]any, error) {
+func (e *Engine) execDigestOpenThread(ctx context.Context, item *DigestItem, chID, cleanNote string, messageID int64, forceNewTopic bool, nowISO string) (map[string]any, error) {
 	ch, cErr := e.store.GetChannel(chID)
 	if cErr != nil || ch == nil {
 		ch, cErr = e.store.GetChannel("general")
@@ -340,14 +342,29 @@ func (e *Engine) execDigestOpenThread(ctx context.Context, item *DigestItem, chI
 		}
 	}
 	var topicID string
-	if item.EscalatedTopicID != "" {
+	if !forceNewTopic && item.EscalatedTopicID != "" {
 		topicID = e.resumeTopicByID(*ch, item.EscalatedTopicID)
 	}
 	if topicID == "" {
-		var tErr error
-		topicID, tErr = e.resolveOrCreateDigestTopic(*ch, item)
-		if tErr != nil {
-			return nil, tErr
+		if forceNewTopic {
+			created, tErr := e.store.CreateTopic(Topic{
+				ChannelID:    ch.ID,
+				ContextEpoch: ch.ContextEpoch,
+				Title:        truncateText(cmp.Or(item.Title, item.Subject), 80),
+				Summary:      truncateText(item.Summary, 200),
+				GroupKey:     item.BriefingGroupKey,
+				Status:       TopicStatusOngoing,
+			})
+			if tErr != nil {
+				return nil, tErr
+			}
+			topicID = created.ID
+		} else {
+			var tErr error
+			topicID, tErr = e.resolveOrCreateDigestTopic(*ch, item)
+			if tErr != nil {
+				return nil, tErr
+			}
 		}
 		_ = e.seedDigestContextOnTopic(*ch, topicID, item)
 	} else {
@@ -367,6 +384,7 @@ func (e *Engine) execDigestOpenThread(ctx context.Context, item *DigestItem, chI
 	if err != nil {
 		return nil, err
 	}
+	_ = e.store.LinkBriefingTopic(updated.ID, topicID)
 	_, _ = e.store.RecordEventDecision(EventDecision{
 		DigestID:  updated.ID,
 		TopicID:   topicID,
@@ -564,6 +582,10 @@ func (e *Engine) MuteDigestItem(id string, hours int) (map[string]any, error) {
 
 // MuteDigestItemWithScope creates a scoped mute/briefing-only rule from a digest item, records stream feedback, and marks the item read.
 func (e *Engine) MuteDigestItemWithScope(id string, hours int, scope string) (map[string]any, error) {
+	return e.muteDigestItemWithScopeCtx(context.Background(), id, hours, scope)
+}
+
+func (e *Engine) muteDigestItemWithScopeCtx(ctx context.Context, id string, hours int, scope string) (map[string]any, error) {
 	if e == nil || e.store == nil {
 		return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
 	}
@@ -594,6 +616,7 @@ func (e *Engine) MuteDigestItemWithScope(id string, hours int, scope string) (ma
 	if err != nil {
 		return nil, err
 	}
+	e.closeLinkedTopicsForDigest(ctx, updated.ID)
 	e.signalReceiptKeys(receiptKey("digest", updated.ID))
 	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "muted", "item": updated, "rule": savedRule, "scope": normScope}})
 	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "digest", "id": updated.ID, "action": "muted"}})
@@ -657,7 +680,7 @@ func (e *Engine) execFleetDigestActTool(ctx context.Context, args map[string]any
 		}
 		return map[string]any{"status": "unread", "item": item}, nil
 	case "mute":
-		return e.MuteDigestItem(id, intArg(args, "hours", 0))
+		return e.muteDigestItemWithScopeCtx(ctx, id, intArg(args, "hours", 0), "source")
 	case "escalate":
 		chID := strings.TrimSpace(strArg(args, "channel_id"))
 		if chID == "" && tctx != nil && (tctx.ChannelID == "general" || tctx.ChannelID == "work") {

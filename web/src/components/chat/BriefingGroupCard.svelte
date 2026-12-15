@@ -14,10 +14,11 @@
     nowMs: number;
     onToggleGroup: (key: string) => void;
     onClearGroup: (key: string) => Promise<void> | void;
+    onFocusTopic?: (topicID: string, channelID?: string) => Promise<void> | void;
     onAction: (
       item: BriefingItem,
       action: DigestActionKind,
-      opts?: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string },
+      opts?: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string; forceNewTopic?: boolean },
     ) => Promise<void> | void;
   }
 
@@ -30,6 +31,7 @@
     nowMs,
     onToggleGroup,
     onClearGroup,
+    onFocusTopic,
     onAction,
   }: Props = $props();
 
@@ -78,6 +80,7 @@
           busy={clearing || Boolean(busyIds[item.digest_id])}
           urgent={false}
           standalone={false}
+          {onFocusTopic}
           {onAction}
         />
       {/each}

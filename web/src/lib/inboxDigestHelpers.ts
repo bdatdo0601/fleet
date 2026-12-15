@@ -102,6 +102,7 @@ export function postDigestAction(
     scope?: DigestIgnoreScope;
     waitFor?: string;
     onTimeout?: string;
+    forceNewTopic?: boolean;
   } = {}
 ) {
   return api<DigestActionResponse>(
@@ -116,6 +117,7 @@ export function postDigestAction(
       scope: opts.scope,
       wait_for: opts.waitFor,
       on_timeout: opts.onTimeout,
+      force_new_topic: opts.forceNewTopic ? true : undefined,
     }
   );
 }
