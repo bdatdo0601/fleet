@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS assistant_inbox (
   model_override TEXT NOT NULL DEFAULT '',
   status         TEXT NOT NULL DEFAULT 'queued',
   error          TEXT NOT NULL DEFAULT '',
+  attempts       INTEGER NOT NULL DEFAULT 0,
   created_at     TEXT NOT NULL,
   updated_at     TEXT NOT NULL
 );
@@ -139,6 +140,9 @@ CREATE TABLE IF NOT EXISTS assistant_outbox (
   actionable     INTEGER NOT NULL DEFAULT 0,
   time_sensitive INTEGER NOT NULL DEFAULT 0,
   expires_at     TEXT NOT NULL DEFAULT '',
+  notify_action  TEXT NOT NULL DEFAULT '',
+  notify_actor   TEXT NOT NULL DEFAULT '',
+  notify_reason  TEXT NOT NULL DEFAULT '',
   delivered      INTEGER NOT NULL DEFAULT 0,
   created_at     TEXT NOT NULL,
   delivered_at   TEXT NOT NULL DEFAULT ''
@@ -422,6 +426,7 @@ type InboxEvent struct {
 	ModelOverride string `json:"model_override,omitempty"`
 	Status        string `json:"status"`
 	Error         string `json:"error,omitempty"`
+	Attempts      int    `json:"attempts,omitempty"`
 	CreatedAt     string `json:"created_at"`
 	UpdatedAt     string `json:"updated_at"`
 }
@@ -491,6 +496,9 @@ type OutboxItem struct {
 	Actionable    bool   `json:"actionable,omitempty"`
 	TimeSensitive bool   `json:"time_sensitive,omitempty"`
 	ExpiresAt     string `json:"expires_at,omitempty"`
+	NotifyAction  string `json:"notify_action,omitempty"`
+	NotifyActor   string `json:"notify_actor,omitempty"`
+	NotifyReason  string `json:"notify_reason,omitempty"`
 	Delivered     bool   `json:"delivered"`
 	CreatedAt     string `json:"created_at"`
 	DeliveredAt   string `json:"delivered_at,omitempty"`
@@ -505,6 +513,10 @@ type OutboxInput struct {
 	Actionable    bool
 	TimeSensitive bool
 	ExpiresAt     string
+	NotifyAction  string
+	NotifyActor   string
+	NotifyReason  string
+	Delivered     bool
 }
 
 // FrontierGrant represents a context-scoped auto-approval grant for frontier model turns on a channel topic.
@@ -639,6 +651,9 @@ func migrateOutboxSchema(db *sql.DB) error {
 		{"actionable", "INTEGER NOT NULL DEFAULT 0"},
 		{"time_sensitive", "INTEGER NOT NULL DEFAULT 0"},
 		{"expires_at", "TEXT NOT NULL DEFAULT ''"},
+		{"notify_action", "TEXT NOT NULL DEFAULT ''"},
+		{"notify_actor", "TEXT NOT NULL DEFAULT ''"},
+		{"notify_reason", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, "assistant_outbox", spec.col, spec.def); err != nil {
 			return err
@@ -1241,13 +1256,18 @@ func (s *Store) RecoverRunningInbox() (int64, error) {
 // listed in any optional busyChannels exclusion set, coalescing same-topic same-trust
 // automated wakeups when present.
 func (s *Store) ClaimNextInbox(busyChannels ...map[string]struct{}) (*InboxEvent, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var busy map[string]struct{}
 	if len(busyChannels) > 0 {
 		busy = busyChannels[0]
 	}
-	chosen, err := s.nextQueuedInboxLocked(busy)
+	return s.ClaimNextInboxWithLimits(busy, true)
+}
+
+// ClaimNextInboxWithLimits claims the next queued inbox item respecting busy run keys and allowBackground gating.
+func (s *Store) ClaimNextInboxWithLimits(busy map[string]struct{}, allowBackground bool) (*InboxEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	chosen, err := s.nextQueuedInboxLocked(busy, allowBackground)
 	if err != nil || chosen == nil {
 		return nil, err
 	}
@@ -1462,21 +1482,24 @@ func (s *Store) prepareCoalescedInboxLocked(chosen InboxEvent) (mergedIDs []int6
 	return mergedIDs, string(b), true, nil
 }
 
-func (s *Store) nextQueuedInboxLocked(busyKeys map[string]struct{}) (*InboxEvent, error) {
+func (s *Store) nextQueuedInboxLocked(busyKeys map[string]struct{}, allowBackground bool) (*InboxEvent, error) {
 	rows, err := s.db.Query(
-		`SELECT id, channel_id, topic_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at
+		`SELECT ` + inboxSelectCols + `
 		 FROM assistant_inbox
 		 WHERE status = 'queued'
-		 ORDER BY id ASC`,
+		 ORDER BY CASE WHEN source IN ('chat', 'approval') THEN 0 ELSE 1 END ASC, id ASC`,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var ev InboxEvent
-		if scanErr := rows.Scan(&ev.ID, &ev.ChannelID, &ev.TopicID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt); scanErr != nil {
+		ev, scanErr := scanInboxEvent(rows)
+		if scanErr != nil {
 			return nil, scanErr
+		}
+		if !allowBackground && !IsInteractiveInboxSource(ev.Source) {
+			continue
 		}
 		if _, busy := busyKeys[runKey(ev.ChannelID, ev.TopicID)]; busy {
 			continue
@@ -1543,12 +1566,10 @@ func (s *Store) CancelInboxItem(id int64, reason string) (InboxEvent, bool, erro
 		return InboxEvent{}, false, err
 	}
 	n, _ := res.RowsAffected()
-	var ev InboxEvent
-	rowErr := s.db.QueryRow(
-		`SELECT id, channel_id, topic_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at
-		 FROM assistant_inbox WHERE id = ?`,
+	ev, rowErr := scanInboxEvent(s.db.QueryRow(
+		`SELECT `+inboxSelectCols+` FROM assistant_inbox WHERE id = ?`,
 		id,
-	).Scan(&ev.ID, &ev.ChannelID, &ev.TopicID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt)
+	))
 	if rowErr != nil {
 		return InboxEvent{}, false, rowErr
 	}
@@ -1586,37 +1607,6 @@ func (s *Store) InboxStatusCounts() map[string]int {
 	}
 	_ = rows.Err()
 	return counts
-}
-
-// ListInbox returns queued/running/recent inbox wakeup items for diagnostics.
-func (s *Store) ListInbox(status string, limit int) ([]InboxEvent, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-	query := `SELECT id, channel_id, topic_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at FROM assistant_inbox`
-	var args []any
-	if clean := strings.TrimSpace(status); clean != "" {
-		query += ` WHERE status = ?`
-		args = append(args, clean)
-	}
-	query += ` ORDER BY id DESC LIMIT ?`
-	args = append(args, limit)
-	rows, err := s.db.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []InboxEvent
-	for rows.Next() {
-		var ev InboxEvent
-		if scanErr := rows.Scan(&ev.ID, &ev.ChannelID, &ev.TopicID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt); scanErr != nil {
-			return nil, scanErr
-		}
-		out = append(out, ev)
-	}
-	return out, rows.Err()
 }
 
 func parseCronField(field string, minVal, maxVal int, wrapSeven bool) (map[int]bool, error) {
@@ -2459,10 +2449,19 @@ func (s *Store) AddOutboxWithOptions(in OutboxInput) (OutboxItem, error) {
 		tsInt = 1
 	}
 	exp := normalizeUTCISO(in.ExpiresAt)
+	delInt := 0
+	delAt := ""
+	if in.Delivered {
+		delInt = 1
+		delAt = now
+	}
+	notifyAct := strings.TrimSpace(in.NotifyAction)
+	notifyActor := strings.TrimSpace(in.NotifyActor)
+	notifyReason := strings.TrimSpace(in.NotifyReason)
 	res, err := s.db.Exec(
-		`INSERT INTO assistant_outbox(channel_id, priority, title, body, actionable, time_sensitive, expires_at, delivered, created_at, delivered_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, '')`,
-		ch, prio, in.Title, in.Body, actInt, tsInt, exp, now,
+		`INSERT INTO assistant_outbox(channel_id, priority, title, body, actionable, time_sensitive, expires_at, notify_action, notify_actor, notify_reason, delivered, created_at, delivered_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ch, prio, in.Title, in.Body, actInt, tsInt, exp, notifyAct, notifyActor, notifyReason, delInt, now, delAt,
 	)
 	if err != nil {
 		return OutboxItem{}, err
@@ -2477,7 +2476,12 @@ func (s *Store) AddOutboxWithOptions(in OutboxInput) (OutboxItem, error) {
 		Actionable:    in.Actionable,
 		TimeSensitive: in.TimeSensitive,
 		ExpiresAt:     exp,
+		NotifyAction:  notifyAct,
+		NotifyActor:   notifyActor,
+		NotifyReason:  notifyReason,
+		Delivered:     in.Delivered,
 		CreatedAt:     now,
+		DeliveredAt:   delAt,
 	}, nil
 }
 
@@ -2488,7 +2492,7 @@ func (s *Store) ListOutbox(limit int, undeliveredOnly bool) ([]OutboxItem, error
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	query := `SELECT id, channel_id, priority, title, body, actionable, time_sensitive, expires_at, delivered, created_at, delivered_at FROM assistant_outbox`
+	query := `SELECT id, channel_id, priority, title, body, actionable, time_sensitive, expires_at, notify_action, notify_actor, notify_reason, delivered, created_at, delivered_at FROM assistant_outbox`
 	if undeliveredOnly {
 		query += ` WHERE delivered = 0`
 	}
@@ -2502,7 +2506,7 @@ func (s *Store) ListOutbox(limit int, undeliveredOnly bool) ([]OutboxItem, error
 	for rows.Next() {
 		var it OutboxItem
 		var act, ts, del int
-		if err := rows.Scan(&it.ID, &it.ChannelID, &it.Priority, &it.Title, &it.Body, &act, &ts, &it.ExpiresAt, &del, &it.CreatedAt, &it.DeliveredAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.ChannelID, &it.Priority, &it.Title, &it.Body, &act, &ts, &it.ExpiresAt, &it.NotifyAction, &it.NotifyActor, &it.NotifyReason, &del, &it.CreatedAt, &it.DeliveredAt); err != nil {
 			return nil, err
 		}
 		it.Actionable = act != 0

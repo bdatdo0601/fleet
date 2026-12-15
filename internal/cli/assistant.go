@@ -40,6 +40,7 @@ Subcommands:
   sync-uninstall  (lighthouse, optional) stop & remove obsidian-headless LaunchAgent ([deprecated] --name for legacy mounts)
   status          show assistant status, models, and pending counts
   ask             send a prompt to an assistant channel
+  inbox           inspect wakeup queue items and worker pool state
   approvals       list pending or recent tool approvals
   approve         authorize a pending tool call by ID
   deny            reject a pending tool call by ID
@@ -70,6 +71,7 @@ func cmdAssistant(args []string, cio *IO) error {
 		"sync-uninstall": cmdAssistantSyncUninstall,
 		"status":         cmdAssistantStatus,
 		"ask":            cmdAssistantAsk,
+		"inbox":          cmdAssistantInbox,
 		"approvals":      cmdAssistantApprovals,
 		"approve":        func(a []string, c *IO) error { return cmdAssistantDecide(a, true, c) },
 		"deny":           func(a []string, c *IO) error { return cmdAssistantDecide(a, false, c) },
@@ -904,6 +906,64 @@ func cmdAssistantAsk(args []string, cio *IO) error {
 		return err
 	}
 	cio.printf("queued message #%d on #%s\n", out.Message.ID, out.Message.ChannelID)
+	return nil
+}
+
+func cmdAssistantInbox(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("assistant inbox", flag.ContinueOnError)
+	status := fs.String("status", "", "filter by status (queued, running, done, failed, cancelled)")
+	limit := fs.Int("limit", 25, "maximum number of items to list")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(pos, " "))
+	}
+	api, err := client.ResolveAPI("")
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	if s := strings.TrimSpace(*status); s != "" {
+		q.Set("status", s)
+	}
+	if *limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", *limit))
+	}
+	path := "/v1/assistant/inbox"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var res struct {
+		Items   []assistant.InboxEvent       `json:"items"`
+		Counts  map[string]int               `json:"counts"`
+		Workers assistant.WorkerPoolSnapshot `json:"workers"`
+	}
+	if err := client.Call(api, http.MethodGet, path, nil, 15*time.Second, nil, &res); err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeJSONOut(cio.Stdout, res)
+	}
+	cio.printf("workers: %d/%d active (%d interactive, %d background max=%d)\n",
+		res.Workers.ActiveTotal, res.Workers.MaxWorkers, res.Workers.ActiveInteractive, res.Workers.ActiveBackground, res.Workers.MaxBackgroundWorkers)
+	cio.printf("counts:  queued=%d running=%d done=%d failed=%d cancelled=%d\n",
+		res.Counts["queued"], res.Counts["running"], res.Counts["done"], res.Counts["failed"], res.Counts["cancelled"])
+	for _, w := range res.Workers.Workers {
+		cio.printf("active:  #%d [%s] #%s topic=%s phase=%s\n", w.EventID, w.Source, w.ChannelID, cmp.Or(w.TopicID, "-"), w.Phase)
+	}
+	for _, it := range res.Items {
+		line := fmt.Sprintf("#%-5d %-9s %-14s #%s topic=%s", it.ID, it.Status, it.Source, it.ChannelID, cmp.Or(it.TopicID, "-"))
+		if it.Attempts > 0 {
+			line += fmt.Sprintf(" attempts=%d", it.Attempts)
+		}
+		if it.Error != "" {
+			line += " err=" + it.Error
+		}
+		cio.printf("%s\n", line)
+	}
 	return nil
 }
 

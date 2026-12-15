@@ -63,6 +63,14 @@ export function createDefaultHandlers() {
       HttpResponse.json({
         items: [],
         counts: { queued: 0, running: 0, done: 0, failed: 0, cancelled: 0 },
+        workers: {
+          max_workers: 8,
+          max_background_workers: 4,
+          active_total: 0,
+          active_interactive: 0,
+          active_background: 0,
+          workers: [],
+        },
       })
     ),
     http.post('/v1/assistant/inbox/:id/cancel', ({ params }) =>
@@ -77,6 +85,18 @@ export function createDefaultHandlers() {
         },
       })
     ),
+    http.post('/v1/assistant/inbox/:id/retry', ({ params }) =>
+      HttpResponse.json({
+        ok: true,
+        item: {
+          id: Number(params.id || 0),
+          channel_id: 'general',
+          source: 'event',
+          status: 'queued',
+        },
+      })
+    ),
+    http.post('/v1/assistant/inbox/:id/stop', () => HttpResponse.json({ ok: true, stopped: true })),
     http.get('/v1/assistant/attention', () =>
       HttpResponse.json({
         agents: [],
@@ -122,11 +142,11 @@ export function createDefaultHandlers() {
     http.get('/v1/assistant/triage/status', () =>
       HttpResponse.json({
         enabled: true,
-        max_holds: 4,
-        max_hold_hours: 6,
+        max_pending_digests: 10,
         open_count: 0,
         ready_count: 0,
         settling_count: 0,
+        pending_digests_count: 0,
         dead_events_count: 0,
       })
     ),
@@ -135,12 +155,12 @@ export function createDefaultHandlers() {
         ok: true,
         status: {
           enabled: true,
-          max_holds: 4,
-          max_hold_hours: 6,
+          max_pending_digests: 10,
           reviewed_count: 0,
           open_count: 0,
           ready_count: 0,
           settling_count: 0,
+          pending_digests_count: 0,
         },
       })
     ),

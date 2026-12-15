@@ -896,4 +896,35 @@ describe('ChatMessageBubble security and rendering integration', () => {
     expect(isJsonRecord(reply.error) ? reply.error.code : 0).toBe(-32_001);
     expect(actions).toEqual([]);
   });
+
+  it('suppresses duplicate prose above triage_briefing widgets on assistant messages', async () => {
+    render(ChatMessageBubble, {
+      props: {
+        message: buildAssistantMessage('Duplicate prose bullet summary above card', [
+          {
+            kind: 'triage_briefing',
+            title: 'Triage Briefing',
+            data: {
+              items: [
+                {
+                  digest_id: 'dg-w-1',
+                  category: 'github',
+                  severity: 'warn',
+                  title: 'PR #90 needs review',
+                  summary: 'Compact card body only.',
+                  status: 'open',
+                  channel_id: 'general',
+                },
+              ],
+            },
+          },
+        ]),
+        isFirst: true,
+        isTail: true,
+      },
+    });
+
+    await screen.findByText('PR #90 needs review');
+    expect(screen.queryByText('Duplicate prose bullet summary above card')).toBeNull();
+  });
 });

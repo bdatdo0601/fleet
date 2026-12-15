@@ -61,7 +61,7 @@ func (e *Engine) seedDigestContextOnTopic(ch Channel, topicID string, item *Dige
 	return err
 }
 
-func (e *Engine) updateBriefingWidgetItemState(msgID int64, digestID, status, channelID, topicID, topicSlug, holdUntil string) *Message {
+func (e *Engine) updateBriefingWidgetItemState(msgID int64, digestID, status, channelID, topicID, topicSlug string) *Message {
 	if e == nil || e.store == nil || msgID <= 0 || strings.TrimSpace(digestID) == "" {
 		return nil
 	}
@@ -71,7 +71,7 @@ func (e *Engine) updateBriefingWidgetItemState(msgID int64, digestID, status, ch
 		e.widgetActionMu.Unlock()
 		return nil
 	}
-	changed := applyBriefingWidgetItemPatch(msg.Widgets, digestID, status, channelID, topicID, topicSlug, holdUntil)
+	changed := applyBriefingWidgetItemPatch(msg.Widgets, digestID, status, channelID, topicID, topicSlug)
 	if changed {
 		if uErr := e.store.UpdateMessageWidgets(msg.ID, msg.Widgets); uErr != nil {
 			changed = false
@@ -85,7 +85,7 @@ func (e *Engine) updateBriefingWidgetItemState(msgID int64, digestID, status, ch
 	return nil
 }
 
-func applyBriefingWidgetItemPatch(widgets []WidgetPayload, digestID, status, channelID, topicID, topicSlug, holdUntil string) bool {
+func applyBriefingWidgetItemPatch(widgets []WidgetPayload, digestID, status, channelID, topicID, topicSlug string) bool {
 	changed := false
 	for wi := range widgets {
 		if widgets[wi].Kind != "triage_briefing" {
@@ -114,21 +114,18 @@ func applyBriefingWidgetItemPatch(widgets []WidgetPayload, digestID, status, cha
 			if topicSlug != "" {
 				entry["topic_slug"] = topicSlug
 			}
-			if holdUntil != "" {
-				entry["hold_until"] = holdUntil
-			}
 			changed = true
 		}
 	}
 	return changed
 }
 
-// ExecuteDigestAction performs a per-item briefing or ledger action (done, snooze, open_thread, investigate) without disturbing sibling items.
+// ExecuteDigestAction performs a per-item briefing or ledger action (done, ignore_events, open_thread, investigate) without disturbing sibling items.
 func (e *Engine) ExecuteDigestAction(
 	ctx context.Context,
 	id, action, targetChannel, note string,
 	messageID int64,
-	snoozeHours int,
+	hours int,
 ) (map[string]any, error) {
 	if e == nil || e.store == nil {
 		return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
@@ -152,14 +149,14 @@ func (e *Engine) ExecuteDigestAction(
 	switch cleanAction {
 	case "done":
 		return e.execDigestDone(ctx, item, chID, cleanNote, messageID, nowISO)
-	case "snooze":
-		return e.execDigestSnooze(ctx, item, snoozeHours, cleanNote, messageID, now, nowISO)
+	case "ignore_events":
+		return e.execDigestIgnoreEvents(ctx, item, hours, cleanNote, messageID, nowISO)
 	case "open_thread":
 		return e.execDigestOpenThread(ctx, item, chID, cleanNote, messageID, nowISO)
 	case "investigate":
 		return e.execDigestInvestigate(ctx, item, chID, cleanNote, messageID)
 	default:
-		return nil, newErr(fmt.Sprintf("unsupported digest action %q (expected done, snooze, open_thread, or investigate)", action), http.StatusBadRequest)
+		return nil, newErr(fmt.Sprintf("unsupported digest action %q (expected done, ignore_events, open_thread, or investigate)", action), http.StatusBadRequest)
 	}
 }
 
@@ -188,7 +185,7 @@ func (e *Engine) execDigestDone(ctx context.Context, item *DigestItem, chID, cle
 	patKey := streamPatternKey(item.Category, "", item.Repo, item.Subject)
 	_ = e.store.RecordStreamFeedback(patKey, item.Category, "", "dismiss", chID, cleanNote, nowISO)
 	e.signalReceiptKeys(receiptKey("digest", updated.ID))
-	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "done", "", "", "", ""); updatedMsg != nil {
+	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "done", "", "", ""); updatedMsg != nil {
 		e.syncDiscordWidgetActionsAsync(ctx, []Message{*updatedMsg}, "")
 	}
 	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "handled", "item": updated}})
@@ -196,39 +193,43 @@ func (e *Engine) execDigestDone(ctx context.Context, item *DigestItem, chID, cle
 	return map[string]any{"ok": true, "action": "done", "digest_id": updated.ID, "item": updated}, nil
 }
 
-func (e *Engine) execDigestSnooze(ctx context.Context, item *DigestItem, snoozeHours int, cleanNote string, messageID int64, now time.Time, nowISO string) (map[string]any, error) {
-	if snoozeHours <= 0 {
-		snoozeHours = 4
+func (e *Engine) execDigestIgnoreEvents(ctx context.Context, item *DigestItem, hours int, cleanNote string, messageID int64, nowISO string) (map[string]any, error) {
+	if hours < 0 {
+		hours = 0
 	}
-	snoozeHours = min(snoozeHours, 168)
-	holdUntil := formatTimerUTC(now.UTC().Add(time.Duration(snoozeHours) * time.Hour))
-	updated, err := e.store.UpdateDigestItemTriage(item.ID, TriageDigestUpdate{
-		Status:             DigestStatusOpen,
-		TriageNote:         cmp.Or(cleanNote, fmt.Sprintf("Snoozed for %dh", snoozeHours)),
-		HoldUntil:          holdUntil,
-		ReviewedEventCount: item.EventCount,
-		DispositionReason:  "user_snooze",
-		NowISO:             nowISO,
-	})
+	if hours > 720 {
+		hours = 720
+	}
+	muteRes, err := e.MuteDigestItem(item.ID, hours)
 	if err != nil {
 		return nil, err
 	}
+	durLabel := "forever"
+	if hours > 0 {
+		durLabel = fmt.Sprintf("for %dh", hours)
+	}
+	reason := cmp.Or(cleanNote, fmt.Sprintf("Ignored matching events (%s)", durLabel))
 	_, _ = e.store.RecordEventDecision(EventDecision{
-		DigestID:  updated.ID,
+		DigestID:  item.ID,
 		Stage:     DecisionStageUser,
-		Outcome:   "hold",
+		Outcome:   "ignore_events",
 		ActorType: ActorTypeUser,
 		ActorID:   "user",
-		Reason:    cmp.Or(cleanNote, fmt.Sprintf("Snoozed for %dh", snoozeHours)),
-		ChannelID: updated.SuggestedChannel,
+		Reason:    reason,
+		ChannelID: item.SuggestedChannel,
 		CreatedAt: nowISO,
 	})
-	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "snoozed", "", "", "", holdUntil); updatedMsg != nil {
+	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "ignored", "", "", ""); updatedMsg != nil {
 		e.syncDiscordWidgetActionsAsync(ctx, []Message{*updatedMsg}, "")
 	}
-	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "snoozed", "item": updated}})
-	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "digest", "id": updated.ID, "action": "snoozed"}})
-	return map[string]any{"ok": true, "action": "snooze", "digest_id": updated.ID, "hold_until": holdUntil, "item": updated}, nil
+	return map[string]any{
+		"ok":        true,
+		"action":    "ignore_events",
+		"digest_id": item.ID,
+		"hours":     hours,
+		"item":      muteRes["item"],
+		"rule":      muteRes["rule"],
+	}, nil
 }
 
 func (e *Engine) execDigestOpenThread(ctx context.Context, item *DigestItem, chID, cleanNote string, messageID int64, nowISO string) (map[string]any, error) {
@@ -281,7 +282,7 @@ func (e *Engine) execDigestOpenThread(ctx context.Context, item *DigestItem, chI
 	slug := e.lookupTopicSlug(topicID)
 	patKey := streamPatternKey(item.Category, "", item.Repo, item.Subject)
 	_ = e.store.RecordStreamFeedback(patKey, item.Category, "", "escalate", ch.ID, cleanNote, nowISO)
-	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "opened", ch.ID, topicID, slug, ""); updatedMsg != nil {
+	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "opened", ch.ID, topicID, slug); updatedMsg != nil {
 		e.syncDiscordWidgetActionsAsync(ctx, []Message{*updatedMsg}, "")
 	}
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: topicID})
@@ -306,7 +307,7 @@ func (e *Engine) execDigestInvestigate(ctx context.Context, item *DigestItem, ch
 	resCh, _ := res["channel_id"].(string)
 	resTopic, _ := res["topic_id"].(string)
 	slug := e.lookupTopicSlug(resTopic)
-	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "investigating", resCh, resTopic, slug, ""); updatedMsg != nil {
+	if updatedMsg := e.updateBriefingWidgetItemState(messageID, item.ID, "investigating", resCh, resTopic, slug); updatedMsg != nil {
 		e.syncDiscordWidgetActionsAsync(ctx, []Message{*updatedMsg}, "")
 	}
 	res["action"] = "investigate"

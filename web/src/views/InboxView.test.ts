@@ -484,11 +484,16 @@ describe('InboxView integration', () => {
 
         return HttpResponse.json({ channel_id: 'general', topic_id: 'top-escalated' });
       }),
-      http.post('/v1/assistant/digest/dig-mute/mute', async ({ request }) => {
+      http.post('/v1/assistant/digest/dig-mute/action', async ({ request }) => {
         await muteDigestSignal.record(request);
         digest = digest.filter((d) => d.id !== 'dig-mute');
 
-        return HttpResponse.json({ ok: true });
+        return HttpResponse.json({
+          ok: true,
+          action: 'ignore_events',
+          digest_id: 'dig-mute',
+          hours: 4,
+        });
       })
     );
 
@@ -577,11 +582,11 @@ describe('InboxView integration', () => {
     }
 
     expect(within(muteCard).queryByRole('button', { name: 'Dismiss' })).toBeNull();
-    await fireEvent.click(within(muteCard).getByRole('button', { name: 'More Done actions' }));
-    await fireEvent.click(within(muteCard).getByRole('menuitem', { name: 'Mute similar' }));
+    await fireEvent.click(within(muteCard).getByRole('button', { name: 'Ignore Matching Events' }));
 
-    await muteDigestSignal.promise;
-    await screen.findByText('Muted similar events');
+    const ignoreReq = await muteDigestSignal.promise;
+    expect(ignoreReq).toMatchObject({ action: 'ignore_events', hours: 4 });
+    await screen.findByText('Ignoring matching events for 4h');
     await waitFor(() => {
       expect(screen.queryByText('Cron Health Digest')).toBeNull();
     });
@@ -1012,6 +1017,22 @@ describe('InboxView integration', () => {
             failed: 0,
             cancelled: items.filter((it) => it.status === 'cancelled').length,
           },
+          workers: {
+            max_workers: 8,
+            max_background_workers: 4,
+            active_total: 1,
+            active_interactive: 0,
+            active_background: 1,
+            workers: [
+              {
+                run_id: 'ev-99',
+                event_id: 99,
+                channel_id: 'work',
+                source: 'event_batch',
+                phase: 'tooling',
+              },
+            ],
+          },
         });
       }),
       http.post('/v1/assistant/inbox/:id/cancel', ({ params }) => {
@@ -1028,6 +1049,17 @@ describe('InboxView integration', () => {
         const updated = items.find((it) => it.id === numId);
 
         return HttpResponse.json({ ok: true, cancelled: true, item: updated });
+      }),
+      http.post('/v1/assistant/inbox/:id/retry', ({ params }) => {
+        const numId = Number(params.id || 0);
+
+        items = items.map((it) =>
+          it.id === numId ? { ...it, status: 'queued', error: '', attempts: 0 } : it
+        );
+
+        const updated = items.find((it) => it.id === numId);
+
+        return HttpResponse.json({ ok: true, item: updated });
       })
     );
 
@@ -1044,6 +1076,7 @@ describe('InboxView integration', () => {
     await fireEvent.click(queueTab);
 
     expect(await screen.findByText('CI failed on PR #42')).toBeTruthy();
+    await screen.findByText('Workers 1/8');
 
     const card42 = screen.getByText('CI failed on PR #42').closest('article');
 
@@ -1056,6 +1089,9 @@ describe('InboxView integration', () => {
     expect(within(card42).getByText('Untrusted')).toBeTruthy();
     expect(within(card42).getByText('+2 merged')).toBeTruthy();
     expect(within(card42).getByText('3 events')).toBeTruthy();
+
+    await fireEvent.click(within(card42).getByRole('button', { name: 'Inspect JSON' }));
+    await screen.findByText(/"id": 42/);
 
     const card41 = screen.getByText('Earlier PR comment').closest('article');
     expect(card41).toBeInstanceOf(HTMLElement);
@@ -1083,5 +1119,21 @@ describe('InboxView integration', () => {
     });
 
     expect(await screen.findByText('No wakeups match this status filter.')).toBeTruthy();
+
+    await fireEvent.change(screen.getByLabelText('Filter queue status'), {
+      target: { value: '' },
+    });
+
+    const cancelledCard = (await screen.findByText('CI failed on PR #42')).closest('article');
+    expect(cancelledCard).toBeInstanceOf(HTMLElement);
+
+    if (cancelledCard instanceof HTMLElement) {
+      await fireEvent.click(
+        within(cancelledCard).getByRole('button', { name: /#work · top-pr-42/ })
+      );
+      await fireEvent.click(await within(cancelledCard).findByRole('button', { name: 'Retry' }));
+    }
+
+    await screen.findByText('Requeued wakeup #42');
   });
 });

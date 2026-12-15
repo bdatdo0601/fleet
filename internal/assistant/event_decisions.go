@@ -18,6 +18,7 @@ const (
 	DecisionStageTriage    = "triage"
 	DecisionStageInbox     = "inbox"
 	DecisionStageAssistant = "assistant"
+	DecisionStageNotify    = "notify"
 	DecisionStageHITL      = "hitl"
 	DecisionStageUser      = "user"
 	DecisionStageConsumer  = "consumer"

@@ -604,6 +604,18 @@ func TestStoreClaimNextInboxCoalescingAndCancel(t *testing.T) {
 		t.Fatalf("enqueue evChat failed: ins=%v err=%v", insC, err)
 	}
 
+	// Interactive chat wakeup has higher claim priority than background event wakeups.
+	claimedChat, err := st.ClaimNextInbox()
+	if err != nil || claimedChat == nil {
+		t.Fatalf("first ClaimNextInbox failed: %v", err)
+	}
+	if claimedChat.ID != evChat.ID || claimedChat.Status != "running" {
+		t.Fatalf("expected interactive evChat (%d) claimed first, got %+v", evChat.ID, claimedChat)
+	}
+	if finishErr := st.FinishInbox(evChat.ID, "done", ""); finishErr != nil {
+		t.Fatal(finishErr)
+	}
+
 	claimed, err := st.ClaimNextInbox()
 	if err != nil || claimed == nil {
 		t.Fatalf("ClaimNextInbox failed: %v", err)
@@ -629,7 +641,7 @@ func TestStoreClaimNextInboxCoalescingAndCancel(t *testing.T) {
 		t.Fatalf("expected coalesced_inbox_ids=[%d], got %+v", ev2.ID, merged["coalesced_inbox_ids"])
 	}
 
-	// Verify ev2 is marked done with coalesced note, while trusted & chat stay queued.
+	// Verify ev2 is marked done with coalesced note, while trusted stays queued.
 	doneItems, _ := st.ListInbox("done", 10)
 	if !slices.ContainsFunc(doneItems, func(it InboxEvent) bool {
 		return it.ID == ev2.ID && it.Error == fmt.Sprintf("coalesced into inbox #%d", ev1.ID)
@@ -637,8 +649,8 @@ func TestStoreClaimNextInboxCoalescingAndCancel(t *testing.T) {
 		t.Fatalf("expected ev2 marked done as coalesced into #%d, got %+v", ev1.ID, doneItems)
 	}
 	queuedItems, _ := st.ListInbox("queued", 10)
-	if len(queuedItems) != 2 {
-		t.Fatalf("expected trusted + chat rows still queued, got %+v", queuedItems)
+	if len(queuedItems) != 1 || queuedItems[0].ID != evTrusted.ID {
+		t.Fatalf("expected trusted row still queued, got %+v", queuedItems)
 	}
 
 	// 2. Engine.CancelInboxItem cancels queued row, ignores running row, and counts reflect updates.
@@ -651,8 +663,8 @@ func TestStoreClaimNextInboxCoalescingAndCancel(t *testing.T) {
 		t.Fatalf("expected cancelling running row to be a no-op (ok=false), got ok=%v err=%v", okRunning, err)
 	}
 	counts := st.InboxStatusCounts()
-	if counts["queued"] != 1 || counts["running"] != 1 || counts["done"] != 1 || counts["cancelled"] != 1 {
-		t.Fatalf("unexpected InboxStatusCounts: %+v (chatID=%d)", counts, evChat.ID)
+	if counts["queued"] != 0 || counts["running"] != 1 || counts["done"] != 2 || counts["cancelled"] != 1 {
+		t.Fatalf("unexpected InboxStatusCounts: %+v", counts)
 	}
 }
 

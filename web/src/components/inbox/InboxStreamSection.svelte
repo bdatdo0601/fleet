@@ -316,17 +316,17 @@
 
   function handleDigestAction(
     item: DigestItem,
-    action: "open_thread" | "investigate" | "done" | "snooze",
-    opts: { snoozeHours?: number } = {}
+    action: "open_thread" | "investigate" | "done" | "ignore_events",
+    opts: { hours?: number } = {}
   ) {
     return runDigestTask(item, async () => {
-      const res = await postDigestAction(item.id, action, { snoozeHours: opts.snoozeHours });
+      const res = await postDigestAction(item.id, action, { hours: opts.hours });
 
       if (action !== "open_thread") {
         dropLocalDigest(item.id);
       }
 
-      const toastMsg = digestActionToastMessage(action);
+      const toastMsg = digestActionToastMessage(action, opts.hours);
 
       if (toastMsg) {
         appStore.toast(toastMsg, "ok");

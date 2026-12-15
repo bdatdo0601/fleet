@@ -101,11 +101,11 @@ func isZeroAlertingConfig(a AlertingConfig) bool {
 }
 
 func isZeroEventTriageConfig(t EventTriageConfig) bool {
-	return t.Enabled == nil && t.MaxEscalationsPerHour == 0 && t.MaxEvents == 0 &&
+	return t.Enabled == nil && t.MaxPendingDigests == 0 &&
 		t.FastDebounceSeconds == 0 && t.FastMaxWaitSeconds == 0 &&
 		t.BurstyDebounceSeconds == 0 && t.BurstyMaxWaitSeconds == 0 &&
 		t.LowDebounceSeconds == 0 && t.LowMaxWaitSeconds == 0 && t.BriefingMergeMinutes == nil &&
-		t.MaxHolds == 0 && t.MaxHoldHours == 0 && t.RespectQuietHours == nil && t.Model == ""
+		t.RespectQuietHours == nil && t.Model == ""
 }
 
 func isZeroEventsConfig(ev EventsConfig) bool {

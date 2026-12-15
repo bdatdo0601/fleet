@@ -126,10 +126,7 @@ function buildTriagePayload(
   const lowDebounce = clampParsedInt(form.evTriageLowDebounceSec, 60, 1, 1800);
   const lowMaxWait = clampParsedInt(form.evTriageLowMaxWaitSec, 180, lowDebounce, 3600);
   const briefingMergeMinutes = clampParsedInt(form.evTriageBriefingMergeMins, 15, 0, 120);
-  const maxEscalationsPerHour = clampParsedInt(form.evTriageMaxEscalationsPerHour, 12, 1, 200);
-  const maxEvents = clampParsedInt(form.evTriageMaxEvents, 10, 1, 100);
-  const maxHolds = clampParsedInt(form.evTriageMaxHolds, 3, 1, 20);
-  const maxHoldHours = clampParsedInt(form.evTriageMaxHoldHours, 24, 1, 168);
+  const maxPendingDigests = clampParsedInt(form.evTriageMaxPendingDigests, 10, 1, 100);
 
   return {
     ingress_rules: form.evIngressRules.map((rule) => ({
@@ -142,10 +139,7 @@ function buildTriagePayload(
     triage: {
       ...evTriageCfg,
       enabled: form.evTriageEnabled,
-      max_escalations_per_hour: maxEscalationsPerHour,
-      max_events: maxEvents,
-      max_holds: maxHolds,
-      max_hold_hours: maxHoldHours,
+      max_pending_digests: maxPendingDigests,
       fast_debounce_seconds: fastDebounce,
       fast_max_wait_seconds: fastMaxWait,
       bursty_debounce_seconds: burstyDebounce,

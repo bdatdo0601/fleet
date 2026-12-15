@@ -22,12 +22,17 @@ func registerAssistantTriageAndRuleRoutes(
 			ChannelID   string `json:"channel_id"`
 			Note        string `json:"note"`
 			MessageID   int64  `json:"message_id"`
+			Hours       *int   `json:"hours"`
 			SnoozeHours int    `json:"snooze_hours"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		res, err := eng.ExecuteDigestAction(r.Context(), r.PathValue("id"), req.Action, req.ChannelID, req.Note, req.MessageID, req.SnoozeHours)
+		hours := req.SnoozeHours
+		if req.Hours != nil {
+			hours = *req.Hours
+		}
+		res, err := eng.ExecuteDigestAction(r.Context(), r.PathValue("id"), req.Action, req.ChannelID, req.Note, req.MessageID, hours)
 		if err != nil {
 			return err
 		}

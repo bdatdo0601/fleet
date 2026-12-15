@@ -140,13 +140,41 @@ func (e *Engine) syncSingleDiscordWidgetRef(ctx context.Context, cfg Config, tok
 	}
 }
 
-func (e *Engine) resolveTriageBriefingDelivery(cfg Config, channelID, mode string, hasUrgent bool, now time.Time) NotificationDecision {
+func (e *Engine) resolveTriageBriefingDeliveryWithGate(
+	ctx context.Context,
+	cfg Config,
+	channelID, mode, title, preview string,
+	hasUrgent bool,
+	now time.Time,
+) (NotificationDecision, string, string) {
 	pol := effectiveChannelAlertPolicy(cfg.Events.Alerting, channelID)
 	quietNow := inQuietHours(cfg.Events, now)
 	digestPing := cfg.Events.Proactive.DigestPing != nil && *cfg.Events.Proactive.DigestPing
 	isBriefingSilent := mode == "briefing" && !digestPing && !hasUrgent
 	viewingTarget, activeOther := e.resolveTurnPresenceState(now, channelID, "", e.IsWebUserViewing(now))
-	return evaluateNotificationFlowchart(NotificationEvalInput{
+	var turnAlert *TurnAlertOverride
+	actorType := ActorTypePolicy
+	actorID := "flowchart"
+	if !isBriefingSilent && shouldRunUnifiedNotifyGate(cfg, pol, "event_digest", "", false, hasUrgent) && (title != "" || preview != "") {
+		gate := e.evaluateNotificationGateWithJev(ctx, pol, notificationGateInput{
+			Kind:          NotifyKindTurn,
+			ChannelID:     channelID,
+			ChannelNotes:  pol.Notes,
+			TriggerSource: "event_digest",
+			Title:         title,
+			Preview:       preview,
+			Actionable:    true,
+			TimeSensitive: hasUrgent,
+			QuietHours:    quietNow,
+			WebViewing:    viewingTarget,
+		}, now)
+		if gate.Choice != "" {
+			turnAlert = mapSystem1ChoiceToTurnAlert(gate.Choice, gate.Reason)
+			actorType = gate.ActorType
+			actorID = gate.ActorID
+		}
+	}
+	dec := evaluateNotificationFlowchart(NotificationEvalInput{
 		Kind:             NotifyKindTurn,
 		ChannelID:        channelID,
 		TriggerSource:    "event_digest",
@@ -155,6 +183,7 @@ func (e *Engine) resolveTriageBriefingDelivery(cfg Config, channelID, mode strin
 		Urgent:           hasUrgent,
 		FYI:              isBriefingSilent,
 		TurnStaticAllow:  !isBriefingSilent && mode != "briefing",
+		TurnAlert:        turnAlert,
 		HasDiscordCh:     true,
 		MirrorAllowed:    true,
 		WebViewingTarget: viewingTarget,
@@ -164,17 +193,13 @@ func (e *Engine) resolveTriageBriefingDelivery(cfg Config, channelID, mode strin
 		Now:              now,
 		BaseReason:       "triage_briefing",
 	}, cfg.Discord.AuthorizedUserID)
+	return dec, actorType, actorID
 }
 
-func (e *Engine) mirrorTriageBriefingToDiscord(ctx context.Context, msg Message, mode string, hasUrgent bool, now time.Time) (mirrored bool, loud bool) {
+func (e *Engine) mirrorTriageBriefingToDiscordWithDecision(ctx context.Context, cfg Config, msg Message, dec NotificationDecision) (mirrored bool, loud bool) {
 	if e == nil || e.store == nil || msg.ID <= 0 {
 		return false, false
 	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	cfg := e.Config()
-	dec := e.resolveTriageBriefingDelivery(cfg, msg.ChannelID, mode, hasUrgent, now)
 	if dec.Action == NotifyActionDrop {
 		return false, false
 	}
@@ -203,15 +228,14 @@ func (e *Engine) mirrorTriageBriefingToDiscord(ctx context.Context, msg Message,
 	return true, loud
 }
 
-func (e *Engine) syncMergedTriageBriefingToDiscord(ctx context.Context, msg Message, mode string, hasUrgent bool, now time.Time) (mirrored bool, loud bool) {
+func (e *Engine) syncMergedTriageBriefingToDiscordWithDecision(ctx context.Context, cfg Config, msg Message, dec NotificationDecision) (mirrored bool, loud bool) {
 	if e == nil || e.store == nil || msg.ID <= 0 {
 		return false, false
 	}
 	refs, err := e.store.ListExternalMessageRefsByMessageIDs("discord", []int64{msg.ID})
 	if err != nil || len(refs) == 0 {
-		return e.mirrorTriageBriefingToDiscord(ctx, msg, mode, hasUrgent, now)
+		return e.mirrorTriageBriefingToDiscordWithDecision(ctx, cfg, msg, dec)
 	}
-	cfg := e.Config()
 	if !cfg.Discord.Enabled {
 		return false, false
 	}
@@ -242,7 +266,7 @@ func (e *Engine) syncMergedTriageBriefingToDiscord(ctx context.Context, msg Mess
 		"components": rows,
 	}); editErr != nil {
 		if isDiscordNotFoundErr(editErr) {
-			return e.mirrorTriageBriefingToDiscord(ctx, msg, mode, hasUrgent, now)
+			return e.mirrorTriageBriefingToDiscordWithDecision(ctx, cfg, msg, dec)
 		}
 		e.warnErr("discord merged triage briefing edit failed", editErr, "message_id", msg.ID, "discord_message_id", targetRef.ExternalID)
 		return false, false

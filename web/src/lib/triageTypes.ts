@@ -14,10 +14,7 @@ export interface EventIngressRule {
 
 export interface EventTriageConfig {
   enabled?: boolean;
-  max_escalations_per_hour?: number;
-  max_events?: number;
-  max_holds?: number;
-  max_hold_hours?: number;
+  max_pending_digests?: number;
   fast_debounce_seconds?: number;
   fast_max_wait_seconds?: number;
   bursty_debounce_seconds?: number;
@@ -31,9 +28,7 @@ export interface EventTriageConfig {
 
 export interface TriageStatus {
   enabled: boolean;
-  max_events?: number;
-  max_holds?: number;
-  max_hold_hours?: number;
+  max_pending_digests?: number;
   quiet_hours_active?: boolean;
   last_run_at?: string;
   last_mode?: string;
@@ -41,13 +36,12 @@ export interface TriageStatus {
   direct_notified_count?: number;
   investigated_count?: number;
   handled_count?: number;
-  held_count?: number;
   noise_count?: number;
-  deferred_count?: number;
   stale_conflicts_count?: number;
   open_count?: number;
   ready_count?: number;
   settling_count?: number;
+  pending_digests_count?: number;
   pending_events_count?: number;
   dead_events_count?: number;
   next_due_at?: string;
@@ -58,10 +52,10 @@ export interface DigestActionResponse {
   ok: boolean;
   action: string;
   digest_id: string;
+  hours?: number;
   channel_id?: string;
   topic_id?: string;
   topic_slug?: string;
-  hold_until?: string;
 }
 
 export interface RuleTestSample {
@@ -157,4 +151,42 @@ export interface EventsListResponse {
   events: FleetEvent[];
   has_more?: boolean;
   next_before_id?: number;
+}
+
+export interface WorkerActiveRun {
+  run_id: string;
+  event_id: number;
+  channel_id: string;
+  topic_id?: string;
+  topic_title?: string;
+  source: string;
+  trigger_preview?: string;
+  phase: string;
+  started_at?: string;
+}
+
+export interface WorkerPoolSnapshot {
+  max_workers: number;
+  max_background_workers: number;
+  active_total: number;
+  active_interactive: number;
+  active_background: number;
+  workers: WorkerActiveRun[];
+}
+
+export interface OutboxRecord {
+  id: number;
+  channel_id: string;
+  priority: string;
+  title?: string;
+  body: string;
+  actionable?: boolean;
+  time_sensitive?: boolean;
+  expires_at?: string;
+  notify_action?: string;
+  notify_actor?: string;
+  notify_reason?: string;
+  delivered: boolean;
+  created_at: string;
+  delivered_at?: string;
 }

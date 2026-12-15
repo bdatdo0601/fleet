@@ -295,12 +295,6 @@ func (e *Engine) decideIngressOutcome(cfg EventsConfig, ev events.Event, now tim
 		return IngressSinkEscalate, "general", TriageTierImmediate, "", "", "critical_system_event"
 	}
 	if conv, ok := extractConversationPayload(ev); ok && (conv.IsDelegation || conv.Signal == "reconcile_ambiguous") {
-		if conv.Signal == "reconcile_ambiguous" {
-			tCfg := normalizeEventTriageConfig(cfg.Triage)
-			if !e.allowTriageEscalation(tCfg.MaxEscalationsPerHour, now) {
-				return IngressSinkDigest, defaultCh, TriageTierFast, "", "", "escalation_budget_deferred"
-			}
-		}
 		return IngressSinkEscalate, defaultCh, TriageTierImmediate, "", "", "conversation_" + conv.Signal
 	}
 	evType := strings.ToLower(strings.TrimSpace(ev.Type))

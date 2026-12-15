@@ -77,7 +77,6 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	cfg.Events.QuietHoursEnd = "03:01"
 	cfg.Events.Triage.FastDebounceSeconds = 30
 	cfg.Events.Triage.FastMaxWaitSeconds = 120
-	cfg.Events.Triage.MaxEscalationsPerHour = 1
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -111,18 +110,18 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	}
 	queuedAfterFirst := len(inbox)
 
-	// Another CI failure in the same hour hits MaxEscalationsPerHour=1 and is deferred (stays open).
+	// Without hourly budget cap, another CI failure in the same hour also escalates cleanly.
 	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 12, Type: "github.ci.failed", Severity: "error", Source: "github",
 		Subject: "github:org/repo#99", Title: "CI failed #99",
 	}, t0.Add(60*time.Second))
 	st2 := eng.RunTriageSweep(t.Context(), t0.Add(5*time.Minute), TriageSweepOptions{})
-	if st2.DeferredCount == 0 {
-		t.Fatalf("expected hourly escalation cap to defer #99, got %+v", st2)
+	if st2.InvestigatedCount == 0 {
+		t.Fatalf("expected #99 to escalate without hourly budget block, got %+v", st2)
 	}
 	inboxAfter, _ := eng.store.ListInbox("queued", 10)
-	if len(inboxAfter) != queuedAfterFirst {
-		t.Fatalf("expected hourly cap to prevent extra inbox enqueue, got %d vs %d", len(inboxAfter), queuedAfterFirst)
+	if len(inboxAfter) <= queuedAfterFirst {
+		t.Fatalf("expected #99 to enqueue extra inbox wake without hourly cap, got %d vs %d", len(inboxAfter), queuedAfterFirst)
 	}
 }
 
@@ -329,8 +328,8 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 		t.Fatalf("expected noise events skipped from open digest, got %d", openCnt)
 	}
 
-	// 3. PR event enters Digest, and hold decision keeps it open without waking chat.
-	nextAction = "hold"
+	// 3. PR event enters Digest, and handled decision resolves it cleanly without waking chat.
+	nextAction = "handled"
 	t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:org/repo#3", "PR opened", "", "digest", []events.Event{
 		{ID: 3, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#3", Title: "PR opened"},
@@ -343,13 +342,16 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	if decisionCalls != 1 {
 		t.Fatalf("expected 1 Triage call, got %d", decisionCalls)
 	}
-	expiredDigest, _ := eng.store.ListDigestItems(DigestStatusOpen, "github", "", 10)
-	if len(expiredDigest) != 1 || expiredDigest[0].Subject != "github:org/repo#3" {
-		t.Fatalf("expected 1 open digest item after hold, got %+v", expiredDigest)
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected 0 open digest items after handled resolution, got %d", openCnt)
+	}
+	handledDigest, _ := eng.store.ListDigestItems(DigestStatusHandled, "github", "", 10)
+	if len(handledDigest) != 1 || handledDigest[0].Subject != "github:org/repo#3" {
+		t.Fatalf("expected 1 handled digest item after triage, got %+v", handledDigest)
 	}
 	inboxAt3, _ := eng.store.ListInbox("queued", 10)
 	if len(inboxAt3) != 0 {
-		t.Fatalf("expected 0 chat inbox wakes for hold batch, got %d", len(inboxAt3))
+		t.Fatalf("expected 0 chat inbox wakes for handled batch, got %d", len(inboxAt3))
 	}
 
 	// 4. investigate decision wakes #work once and does NOT double-escalate to #general.
@@ -1013,7 +1015,7 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 				act := "investigate"
 				ch := strVal(c["suggested_channel"])
 				if strings.Contains(strings.ToLower(subj), "c07tcn6eb6e") {
-					act = "hold"
+					act = "handled"
 				}
 				decs = append(decs, map[string]any{
 					"id":        strVal(c["id"]),
@@ -1047,7 +1049,6 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Triage.MaxEscalationsPerHour = 10
 	cfg.Events.ChannelRoutes = []EventChannelRoute{
 		{EventPrefix: "slack.", ChannelID: "work"},
 		{Repo: "iron-fillet", ChannelID: "work"},
@@ -1108,8 +1109,11 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 		t.Fatalf("expected #general batch payload isolated to GitHub event, got %s", byChannel["general"].PayloadJSON)
 	}
 
-	if pendingLen := eng.store.CountOpenDigestItems(); pendingLen != 1 {
-		t.Fatalf("expected 1 held minor note retained open, got %d", pendingLen)
+	if pendingLen := eng.store.CountOpenDigestItems(); pendingLen != 0 {
+		t.Fatalf("expected 0 open digest items after handled minor note, got %d", pendingLen)
+	}
+	if handledNotes, _ := eng.store.ListDigestItems(DigestStatusHandled, "", "", 10); len(handledNotes) != 1 {
+		t.Fatalf("expected 1 handled minor note resolved cleanly, got %+v", handledNotes)
 	}
 }
 
@@ -1260,7 +1264,6 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Triage.MaxEscalationsPerHour = 1
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1285,17 +1288,19 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 	}
 
 	inbox, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox) != 1 {
-		t.Fatalf("expected exactly 1 queued wake within 1/h cap, got %d", len(inbox))
+	if len(inbox) != 2 {
+		t.Fatalf("expected both #101 and #102 queued without hourly cap, got %d", len(inbox))
 	}
 	escalatedItems, _ := eng.store.ListDigestItems(DigestStatusInvestigating, "github", "", 10)
 	has101 := slices.ContainsFunc(escalatedItems, func(d DigestItem) bool {
 		return d.Subject == "github:bdatdo0601/fleet#101" && d.EscalatedInboxID > 0
 	})
+	has102 := slices.ContainsFunc(escalatedItems, func(d DigestItem) bool {
+		return d.Subject == "github:bdatdo0601/fleet#102" && d.EscalatedInboxID > 0
+	})
 	openItems, _ := eng.store.ListDigestItems(DigestStatusOpen, "github", "", 10)
-	has102 := slices.ContainsFunc(openItems, func(d DigestItem) bool { return d.Subject == "github:bdatdo0601/fleet#102" })
-	if !has101 || !has102 {
-		t.Fatalf("expected #101 investigating in ledger and deferred #102 open in Event Digest, investigating=%+v open=%+v", escalatedItems, openItems)
+	if !has101 || !has102 || len(openItems) != 0 {
+		t.Fatalf("expected both #101 and #102 investigating in ledger with 0 open, investigating=%+v open=%+v", escalatedItems, openItems)
 	}
 }
 
@@ -1366,7 +1371,7 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 		t.Fatalf("expected 1 investigating ledger item for #104, got %+v", items1)
 	}
 
-	nextAction = "hold"
+	nextAction = "handled"
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:       922,
 		Type:     "github.pr.merged",
@@ -1382,9 +1387,9 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 	}
 	inbox2, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox2) != 1 {
-		t.Fatalf("expected no new inbox turn for github.pr.merged with hold, got %d", len(inbox2))
+		t.Fatalf("expected no new inbox turn for github.pr.merged with handled, got %d", len(inbox2))
 	}
-	items2, _ := eng.store.ListDigestItems(DigestStatusOpen, "github", "", 10)
+	items2, _ := eng.store.ListDigestItems(DigestStatusHandled, "github", "", 10)
 	has105 := slices.ContainsFunc(items2, func(d DigestItem) bool {
 		return d.Subject == "github:bdatdo0601/fleet#105" && d.Title == "Triage PR Summary"
 	})
@@ -1393,7 +1398,7 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 	}
 }
 
-func TestBatchFYIDoesNotReopenDoneTopicAndAttachRespectsDone(t *testing.T) {
+func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 	t.Parallel()
 	nextAction := "direct_notify"
 	var doneID string
@@ -1462,29 +1467,53 @@ func TestBatchFYIDoesNotReopenDoneTopicAndAttachRespectsDone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.Status != TopicStatusDone {
-		t.Fatalf("expected direct_notify not to reopen done topic, got status=%q", reloaded.Status)
+	if reloaded.Status != TopicStatusOngoing {
+		t.Fatalf("expected direct_notify to reopen recent (<24h) done topic, got status=%q", reloaded.Status)
 	}
 	msgs, _ := eng.store.ListMessagesByTopic("general", doneTop.ID, 10)
-	if len(msgs) != 1 {
-		t.Fatalf("expected direct_notify not to append messages to done topic, got %d", len(msgs))
+	if len(msgs) != 2 {
+		t.Fatalf("expected direct_notify to append message to reopened recent done topic, got %d", len(msgs))
 	}
 
+	// Stale done topic (>24h old) must NOT be reopened or appended to.
+	staleDone, err := eng.store.CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		Title:        "Stale Done Topic",
+		Status:       TopicStatusDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldISO := formatTimerUTC(time.Now().UTC().Add(-36 * time.Hour))
+	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET status = 'done', updated_at = ? WHERE id = ?`, oldISO, staleDone.ID)
+	doneID = staleDone.ID
+	if _, err := eng.store.AppendMessage(Message{
+		ChannelID:    "general",
+		ContextEpoch: 1,
+		TopicID:      staleDone.ID,
+		Role:         "assistant",
+		Content:      "Old completed work.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET status = 'done', updated_at = ? WHERE id = ?`, oldISO, staleDone.ID)
+
 	nextAction = "investigate"
-	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:bdatdo0601/fleet#109b", "PR #109 followup", "", "github", []events.Event{{
-		ID: 1202, Type: "github.pr.comment", Subject: "github:bdatdo0601/fleet#109", Title: "PR #109 comment",
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:bdatdo0601/fleet#110", "PR #110 followup", "", "github", []events.Event{{
+		ID: 1202, Type: "github.pr.comment", Subject: "github:bdatdo0601/fleet#110", Title: "PR #110 comment",
 	}}, "warn"); err != nil {
 		t.Fatal(err)
 	}
 	eng.RunTriageSweep(t.Context(), time.Now().Add(time.Minute), TriageSweepOptions{Force: true})
 
-	reloaded, _ = eng.store.GetTopic(doneTop.ID)
-	if reloaded.Status != TopicStatusDone {
-		t.Fatalf("expected investigate not to reopen done topic, got status=%q", reloaded.Status)
+	reloadedStale, _ := eng.store.GetTopic(staleDone.ID)
+	if reloadedStale.Status != TopicStatusDone {
+		t.Fatalf("expected investigate not to reopen stale (>24h) done topic, got status=%q", reloadedStale.Status)
 	}
-	msgs, _ = eng.store.ListMessagesByTopic("general", doneTop.ID, 10)
+	msgs, _ = eng.store.ListMessagesByTopic("general", staleDone.ID, 10)
 	if len(msgs) != 1 {
-		t.Fatalf("expected investigate not to append messages to done topic, got %d", len(msgs))
+		t.Fatalf("expected investigate not to append messages to stale done topic, got %d", len(msgs))
 	}
 }
 
@@ -1627,7 +1656,6 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.WaitingDwellMinutes = 2
-	cfg.Events.Triage.MaxEscalationsPerHour = 1
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1669,7 +1697,7 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 		t.Fatal("expected waitingWatchAlerted cleared when session left waiting state")
 	}
 
-	// 2. Triage respects MaxEscalationsPerHour=1 and defers 2nd investigate turn to Event Digest.
+	// 2. Triage escalates both jobs cleanly without hourly deferral.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 1503, Type: "agent.job", Severity: "error", Source: "agents", Subject: "job-1", Title: "Job 1 failed",
 		Payload: map[string]any{"status": "failed"},
@@ -1681,12 +1709,8 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 	})
 	eng.RunTriageSweep(t.Context(), t0.Add(2*time.Minute), TriageSweepOptions{Force: true})
 	inboxAfter, _ := eng.store.ListInbox("queued", 10)
-	if len(inboxAfter) != 2 { // 1 watch + 1 first job triage
-		t.Fatalf("expected 2nd routeTriage wake capped at MaxWakesPerHour=1, got %d (%+v)", len(inboxAfter), inboxAfter)
-	}
-	dg, _ := eng.store.ListDigestItems(DigestStatusOpen, "", "", 10)
-	if !slices.ContainsFunc(dg, func(d DigestItem) bool { return d.Subject == "job-2" }) {
-		t.Fatalf("expected capped routeTriage job-2 deferred to Event Digest, got %+v", dg)
+	if len(inboxAfter) != 3 { // 1 watch + 2 job triages
+		t.Fatalf("expected both routeTriage jobs queued without hourly cap, got %d (%+v)", len(inboxAfter), inboxAfter)
 	}
 }
 
@@ -1722,7 +1746,6 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Triage.MaxEscalationsPerHour = 10
 	cfg.Events.TrustRules = []EventTrustRule{{Source: "trusted-ci", Type: "*", Trust: "trusted"}}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -1812,8 +1835,8 @@ func TestNoisyGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
 		{ID: "warn-1", Severity: "warn"},
 		{ID: "err-1", Severity: "error"},
 	})
-	if decs["info-1"].Action != "hold" {
-		t.Fatalf("expected offline fallback for info to be hold, got %q", decs["info-1"].Action)
+	if decs["info-1"].Action != "handled" {
+		t.Fatalf("expected offline fallback for info to be handled, got %q", decs["info-1"].Action)
 	}
 	if decs["warn-1"].Action != "direct_notify" {
 		t.Fatalf("expected offline fallback for warn to be direct_notify, got %q", decs["warn-1"].Action)
@@ -1858,13 +1881,12 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
-	cfg.Events.Triage.MaxEscalationsPerHour = 1
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
 	now := time.Now().UTC()
-	// First wake consumes the 1/h budget via triaged open card.
+	// First triaged idle event wakes inbox.
 	eng.handleBusEventAt(t.Context(), events.Event{
 		ID:       2201,
 		Type:     "agent.transition",
@@ -1880,7 +1902,7 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 		t.Fatalf("expected first triaged idle event to wake inbox, got %+v", inbox1)
 	}
 
-	// Second wake in the same hour (conversation reconcile_ambiguous) must hit escalation budget and defer to open digest.
+	// Conversation reconcile_ambiguous escalates deterministically at ingress; second triaged idle event also escalates without hourly cap.
 	eng.handleBusEventAt(t.Context(), events.Event{
 		ID:          2202,
 		Type:        "slack.mention",
@@ -1891,16 +1913,6 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 		Title:       "Ambiguous Slack update",
 		Payload:     makeConvPayload("slack", "work", "C10", "channel", "100.1", "100.1", "100.1", "reconcile_ambiguous", nil),
 	}, now.Add(2*time.Minute))
-	inbox2, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox2) != 1 {
-		t.Fatalf("expected escalation budget to suppress reconcile_ambiguous wake, got %+v", inbox2)
-	}
-	openItems, _ := eng.store.ListDigestItems(DigestStatusOpen, "", "", 10)
-	if !slices.ContainsFunc(openItems, func(d DigestItem) bool { return strings.Contains(strings.ToLower(d.Subject), "c10:100.1") }) {
-		t.Fatalf("expected deferred reconcile_ambiguous in open digest, got %+v", openItems)
-	}
-
-	// Second triaged idle transition within the same hour must also stay deferred in open digest.
 	eng.handleBusEventAt(t.Context(), events.Event{
 		ID:       2203,
 		Type:     "agent.transition",
@@ -1912,12 +1924,8 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 	}, now.Add(3*time.Minute))
 	eng.RunTriageSweep(t.Context(), now.Add(5*time.Minute), TriageSweepOptions{Force: true})
 	inbox3, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox3) != 1 {
-		t.Fatalf("expected escalation budget to defer second triaged idle event, got %+v", inbox3)
-	}
-	open2, _ := eng.store.ListDigestItems(DigestStatusOpen, "", "", 10)
-	if !slices.ContainsFunc(open2, func(d DigestItem) bool { return d.Subject == "mac:claude:s2" }) {
-		t.Fatalf("expected deferred triaged idle event in open digest, got %+v", open2)
+	if len(inbox3) != 3 {
+		t.Fatalf("expected all 3 escalated events queued without hourly cap, got %d (%+v)", len(inbox3), inbox3)
 	}
 }
 

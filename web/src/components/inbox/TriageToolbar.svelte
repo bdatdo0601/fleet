@@ -121,7 +121,6 @@
       [status.reviewed_count, "reviewed"],
       [status.direct_notified_count, "briefed"],
       [status.investigated_count, "investigated"],
-      [status.held_count, "held"],
       [status.open_count, "open"],
       [status.ready_count, "ready"],
       [status.settling_count, "settling"],
@@ -137,11 +136,11 @@
       }
     }
 
-    const pending = status.pending_events_count || 0;
+    const pending = status.pending_digests_count ?? status.pending_events_count ?? 0;
 
     if (pending > 0) {
-      const cap = status.max_events || 0;
-      parts.push(cap > 0 ? `${pending}/${cap} pending` : `${pending} pending`);
+      const cap = status.max_pending_digests || 0;
+      parts.push(cap > 0 ? `${pending}/${cap} pending digests` : `${pending} pending digests`);
     }
 
     const nextDueLabel = formatNextDue(status.next_due_at);

@@ -30,15 +30,19 @@ export function mergeReadItems(existing: DigestItem[], incoming: DigestItem[]) {
   return merged;
 }
 
-export function digestActionToastMessage(
-  action: 'open_thread' | 'investigate' | 'done' | 'snooze'
-) {
+export type DigestActionKind = 'open_thread' | 'investigate' | 'done' | 'ignore_events';
+
+export function digestActionToastMessage(action: DigestActionKind, hours?: number) {
   if (action === 'done') {
     return 'Marked done';
   }
 
-  if (action === 'snooze') {
-    return 'Snoozed item';
+  if (action === 'ignore_events') {
+    if (hours && hours > 0) {
+      return `Ignoring matching events for ${hours}h`;
+    }
+
+    return 'Ignoring matching events';
   }
 
   if (action === 'investigate') {
@@ -58,8 +62,8 @@ export function digestItemTopicHash(channel: string | undefined, topicId: string
 
 export function postDigestAction(
   digestId: string,
-  action: 'open_thread' | 'investigate' | 'done' | 'snooze',
-  opts: { channelId?: string; note?: string; messageId?: number; snoozeHours?: number } = {}
+  action: DigestActionKind,
+  opts: { channelId?: string; note?: string; messageId?: number; hours?: number } = {}
 ) {
   return api<DigestActionResponse>(
     'POST',
@@ -69,9 +73,17 @@ export function postDigestAction(
       channel_id: opts.channelId,
       note: opts.note,
       message_id: opts.messageId,
-      snooze_hours: opts.snoozeHours,
+      hours: opts.hours,
     }
   );
+}
+
+export function retryInboxItem(id: number) {
+  return api('POST', `/v1/assistant/inbox/${id}/retry`, {});
+}
+
+export function stopInboxItem(id: number) {
+  return api('POST', `/v1/assistant/inbox/${id}/stop`, {});
 }
 
 export function fetchDigestPage(status: DigestStreamFilter, before = '', limit = 25) {

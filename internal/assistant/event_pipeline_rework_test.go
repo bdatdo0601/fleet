@@ -144,10 +144,10 @@ func TestPipelineIngressTraceExpiredRulesAndLegacyConfig(t *testing.T) {
 		t.Fatalf("expected legacy sink=\"immediate\" normalized to %q, got %+v", IngressSinkEscalate, savedView.Events.IngressRules)
 	}
 
-	// Legacy JSON fields (mode="interval", routes, sink="immediate") load cleanly.
+	// Legacy JSON fields (mode="interval", routes, sink="immediate", deprecated hold keys) load cleanly.
 	legacyRaw := []byte(`{
 		"events": {
-			"triage": {"mode": "interval", "interval_minutes": 15, "max_holds": 5, "max_hold_hours": 12},
+			"triage": {"mode": "interval", "interval_minutes": 15, "max_pending_digests": 14, "max_holds": 5, "max_hold_hours": 12},
 			"routes": [{"event_prefix": "slack.", "channel_id": "work"}],
 			"ingress_rules": [{"id": "leg-1", "match_query": "source:ci", "sink": "immediate", "channel_id": "work"}]
 		}
@@ -157,8 +157,8 @@ func TestPipelineIngressTraceExpiredRulesAndLegacyConfig(t *testing.T) {
 		t.Fatalf("expected legacy JSON to unmarshal cleanly: %v", err)
 	}
 	normEvCfg := normalizeEventsConfig(parsedCfg.Events)
-	if normEvCfg.Triage.MaxHolds != 5 || normEvCfg.Triage.MaxHoldHours != 12 {
-		t.Fatalf("expected normalized MaxHolds=5 MaxHoldHours=12, got %+v", normEvCfg.Triage)
+	if normEvCfg.Triage.MaxPendingDigests != 14 {
+		t.Fatalf("expected normalized MaxPendingDigests=14, got %+v", normEvCfg.Triage)
 	}
 	if len(normEvCfg.IngressRules) != 1 || normEvCfg.IngressRules[0].Sink != IngressSinkEscalate {
 		t.Fatalf("expected legacy immediate rule normalized to escalate, got %+v", normEvCfg.IngressRules)
@@ -258,7 +258,7 @@ func TestDeadEventsListReplayDiscardAndSelfConfigTools(t *testing.T) {
 		t.Fatalf("expected dead #2 discarded, got %+v", dead2)
 	}
 
-	// 4. Self-configuration via assistant_config_alerts: add/update/remove ingress rule, stream_prefs_append, max_holds/max_hold_hours, and read via assistant_config_get.
+	// 4. Self-configuration via assistant_config_alerts: add/update/remove ingress rule, stream_prefs_append, max_pending_digests, and read via assistant_config_get.
 	if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
 		"action":      "add_ingress_rule",
 		"rule_id":     "quiet-briefs",
@@ -271,9 +271,8 @@ func TestDeadEventsListReplayDiscardAndSelfConfigTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
-		"action":         "set_global",
-		"max_holds":      5,
-		"max_hold_hours": 48,
+		"action":              "set_global",
+		"max_pending_digests": 18,
 	}, "", chatCtx); err != nil {
 		t.Fatal(err)
 	}
@@ -298,8 +297,8 @@ func TestDeadEventsListReplayDiscardAndSelfConfigTools(t *testing.T) {
 	}
 	cfgMap := cfgOutRaw.(map[string]any)
 	view := cfgMap["config"].(ConfigView)
-	if view.Events.Triage.MaxHolds != 5 || view.Events.Triage.MaxHoldHours != 48 {
-		t.Fatalf("expected updated MaxHolds=5 MaxHoldHours=48, got %+v", view.Events.Triage)
+	if view.Events.Triage.MaxPendingDigests != 18 {
+		t.Fatalf("expected updated MaxPendingDigests=18, got %+v", view.Events.Triage)
 	}
 	if !slices.ContainsFunc(view.Events.IngressRules, func(r EventIngressRule) bool {
 		return r.ID == "quiet-briefs" && r.Sink == IngressSinkDigest && r.Priority == "low"

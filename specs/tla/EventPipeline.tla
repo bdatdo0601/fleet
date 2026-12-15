@@ -13,7 +13,7 @@
 (*      - digest (0-LLM coalescing + monotonic trust + EDF + rev bump)     *)
 (*      - escalate (idempotent enqueue into Assistant Inbox)               *)
 (*   4. Two-phase EDF Triage (Start -> LLM -> Commit) with revision CAS    *)
-(*      and bounded holds (MaxHolds).                                      *)
+(*      and immediate resolution (MaxHolds = 0; no AI hold in current cfg).*)
 (*   5. Targeted HITL Gate over 4 Tool Effect Classes:                     *)
 (*      - read_only: autonomous even on untrusted turns                    *)
 (*      - internal_write / external_effect: ask when untrusted             *)

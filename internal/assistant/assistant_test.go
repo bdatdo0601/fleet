@@ -2585,15 +2585,30 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var triageAction atomic.Value
-	triageAction.Store("ops_turn")
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/alpha/decisions" {
+		switch {
+		case r.URL.Path == "/api/alpha/decisions":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"answers":{"action":{"type":"choice","choice":%q}}}`, triageAction.Load().(string))
-			return
+			_, _ = w.Write([]byte(`{"answers":{"action":{"type":"choice","choice":"investigate"}}}`))
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			cards, _ := extractTriageMockPayload(r)
+			decs := make([]map[string]any, 0, len(cards))
+			for _, c := range cards {
+				decs = append(decs, map[string]any{
+					"id":      strVal(c["id"]),
+					"action":  "investigate",
+					"channel": "general",
+					"title":   strVal(c["title"]),
+				})
+			}
+			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
+			})
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	}))
 	defer mockLLM.Close()
 

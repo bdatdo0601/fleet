@@ -1136,36 +1136,7 @@ func registerAssistantFeedRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"delegations": watches, "watches": watches})
 		return nil
 	}))
-	mux.HandleFunc("GET /v1/assistant/inbox", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		items, err := eng.Store().ListInbox(r.URL.Query().Get("status"), queryInt(r, "limit"))
-		if err != nil {
-			return err
-		}
-		if items == nil {
-			items = []assistant.InboxEvent{}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"items":  items,
-			"counts": eng.Store().InboxStatusCounts(),
-		})
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/assistant/inbox/{id}/cancel", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
-		if err != nil || id <= 0 {
-			return &core.FleetError{Msg: "invalid inbox id", Status: http.StatusBadRequest}
-		}
-		item, cancelled, err := eng.CancelInboxItem(id, "cancelled from Wakeup Queue")
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        true,
-			"cancelled": cancelled,
-			"item":      item,
-		})
-		return nil
-	}))
+	registerAssistantInboxRoutes(mux, eng, route)
 	mux.HandleFunc("POST /v1/assistant/pull-sources/{name}/trigger", route(true, handleTriggerPullSource(eng)))
 	mux.HandleFunc("GET /v1/assistant/attention", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		feed, err := eng.BuildAttentionFeed(r.Context())
@@ -1880,6 +1851,86 @@ func registerAssistantMCPRoutes(
 			"tool_count": res.ToolCount,
 			"test_error": res.TestError,
 		})
+		return nil
+	}))
+}
+
+func parseInboxPathID(r *http.Request) (int64, error) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, &core.FleetError{Msg: "invalid inbox id", Status: http.StatusBadRequest}
+	}
+	return id, nil
+}
+
+func registerAssistantInboxRoutes(
+	mux *http.ServeMux,
+	eng *assistant.Engine,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/assistant/inbox", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		limit := 50
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+				limit = v
+			}
+		}
+		items, err := eng.Store().ListInbox(r.URL.Query().Get("status"), limit)
+		if err != nil {
+			return err
+		}
+		if items == nil {
+			items = []assistant.InboxEvent{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":   items,
+			"counts":  eng.Store().InboxStatusCounts(),
+			"workers": eng.WorkerPoolState(),
+		})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/inbox/{id}/cancel", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		id, err := parseInboxPathID(r)
+		if err != nil {
+			return err
+		}
+		var req struct {
+			Reason string `json:"reason"`
+		}
+		if r.ContentLength != 0 {
+			if err := readJSONBody(w, r, &req); err != nil {
+				return err
+			}
+		}
+		item, cancelled, err := eng.CancelInboxItem(id, req.Reason)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"cancelled": cancelled, "item": item})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/inbox/{id}/retry", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		id, err := parseInboxPathID(r)
+		if err != nil {
+			return err
+		}
+		item, err := eng.RetryInboxItem(id)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/inbox/{id}/stop", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		id, err := parseInboxPathID(r)
+		if err != nil {
+			return err
+		}
+		run, stopped, err := eng.StopRunningInboxItem(id)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stopped": stopped, "run": run})
 		return nil
 	}))
 }

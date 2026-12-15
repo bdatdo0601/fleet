@@ -21,15 +21,30 @@
   let loadError = $state("");
   let report = $state<EventTraceReport | null>(null);
 
+  function stageVariant(stage: string) {
+    switch (stage.toLowerCase()) {
+      case "notify":
+      case "triage":
+        return "info" satisfies BadgeVariant;
+      case "hitl":
+        return "warn" satisfies BadgeVariant;
+      default:
+        return "neutral" satisfies BadgeVariant;
+    }
+  }
+
   function outcomeVariant(outcome: string) {
     switch (outcome.toLowerCase()) {
       case "escalate":
       case "investigate":
       case "direct_notify":
+      case "notify":
       case "approved":
       case "replayed":
         return "ok" satisfies BadgeVariant;
       case "hitl_ask":
+      case "urgent":
+      case "defer":
       case "hold":
       case "deferred":
         return "warn" satisfies BadgeVariant;
@@ -37,9 +52,12 @@
       case "denied":
       case "dead":
       case "discarded":
+      case "failed":
         return "danger" satisfies BadgeVariant;
       case "digest":
       case "open":
+      case "silent":
+      case "ignore_events":
         return "info" satisfies BadgeVariant;
       default:
         return "neutral" satisfies BadgeVariant;
@@ -117,9 +135,6 @@
         <div class="flex flex-wrap items-center gap-1.5 min-w-0">
           <Badge text={`Digest: ${report.digest.status || "open"}`} variant="info" />
           <span class="font-medium text-text truncate">{report.digest.title || report.digest.id}</span>
-          {#if report.digest.hold_count}
-            <Badge text={`Held x${report.digest.hold_count}`} variant="warn" />
-          {/if}
         </div>
         {#if report.digest.escalated_channel && onNavigate}
           <button
@@ -146,7 +161,7 @@
         {#each report.decisions as dec (dec.id)}
           <li class="flex flex-col gap-0.5 pl-2.5 border-l-2 border-border-strong">
             <div class="flex flex-wrap items-center gap-1.5 min-w-0">
-              <Badge text={dec.stage} variant="neutral" />
+              <Badge text={dec.stage} variant={stageVariant(dec.stage)} />
               <Badge text={dec.outcome} variant={outcomeVariant(dec.outcome)} />
               {#if dec.trust_verdict}
                 <Badge text={dec.trust_verdict} variant={trustVariant(dec.trust_verdict)} />

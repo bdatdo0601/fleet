@@ -16,6 +16,15 @@ type resolvedTriageCard struct {
 	TopicID  string
 }
 
+type triageChannelNotifySummary struct {
+	Titles          []string
+	DigestIDs       []string
+	Decision        NotificationDecision
+	ActorType       string
+	ActorID         string
+	DiscordMirrored bool
+}
+
 type triageExecutionBatches struct {
 	now                      time.Time
 	nowISO                   string
@@ -25,8 +34,11 @@ type triageExecutionBatches struct {
 	candMap                  map[string]Topic
 	directBatches            map[string][]resolvedTriageCard
 	directBatchOrder         []string
+	directTopicBatches       map[string][]resolvedTriageCard
+	directTopicOrder         []string
 	investigateBatches       map[string][]resolvedTriageCard
 	investigateOrder         []string
+	channelNotifyByChannel   map[string]*triageChannelNotifySummary
 	notifiedSummaryByChannel map[string][]string
 	discordMirroredByChannel map[string]bool
 	loudByChannel            map[string]bool
@@ -52,7 +64,9 @@ func (e *Engine) executeTriageDecisions(
 		tCfg:                     tCfg,
 		candMap:                  candMap,
 		directBatches:            make(map[string][]resolvedTriageCard),
+		directTopicBatches:       make(map[string][]resolvedTriageCard),
 		investigateBatches:       make(map[string][]resolvedTriageCard),
+		channelNotifyByChannel:   make(map[string]*triageChannelNotifySummary),
 		notifiedSummaryByChannel: make(map[string][]string),
 		discordMirroredByChannel: make(map[string]bool),
 		loudByChannel:            make(map[string]bool),
@@ -62,32 +76,53 @@ func (e *Engine) executeTriageDecisions(
 	}
 	e.flushTriageDirectBatches(ctx, &b, st)
 	e.flushTriageInvestigateBatches(ctx, &b, st)
-	e.emitRolledUpTriageNotifications(ctx, cfg, b.notifiedSummaryByChannel, b.discordMirroredByChannel, b.loudByChannel)
+	e.emitRolledUpTriageNotifications(ctx, cfg, b.channelNotifyByChannel, b.now)
 }
 
-func (e *Engine) applyTriageDecisionCard(ctx context.Context, b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, st *TriageStatus) {
+func defaultActionForDigestSeverity(it DigestItem) string {
+	switch strings.ToLower(strings.TrimSpace(it.Severity)) {
+	case "error", "critical":
+		return "investigate"
+	case "warn":
+		return "direct_notify"
+	default:
+		return "handled"
+	}
+}
+
+func (e *Engine) applyTriageDecisionCard(_ context.Context, b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, st *TriageStatus) {
 	st.ReviewedCount++
 	if dec.ID == "" {
-		dec = triageDecisionItem{ID: it.ID, Action: "hold", TriageNote: "Held pending review", ActorType: ActorTypeSystem, ActorID: "triage_default"}
+		dec = triageDecisionItem{
+			ID:         it.ID,
+			Action:     defaultActionForDigestSeverity(it),
+			TriageNote: "Resolved via severity default",
+			ActorType:  ActorTypeSystem,
+			ActorID:    "triage_default",
+		}
 	}
-	if dec.Action == "hold" && isHoldExhausted(it, b.tCfg, b.now) {
-		dec.Action = "direct_notify"
-		dec.TriageNote = cmp.Or(dec.TriageNote, "Hold limit reached — surfacing notification")
-	}
-	chID := normalizeDigestChannel(cmp.Or(dec.Channel, it.SuggestedChannel))
-	matchedTopicID := e.validateMatchedTriageTopic(dec.MatchedTopicID, b.candMap, it)
+	matchedTopicID, matchedTopicCh := e.validateMatchedTriageTopic(dec.MatchedTopicID, b.candMap, it, dec.GroupKey, b.now)
+	chID := normalizeDigestChannel(cmp.Or(matchedTopicCh, dec.Channel, it.SuggestedChannel))
 	dec.Title = cmp.Or(strings.TrimSpace(dec.Title), it.Title)
 	dec.Summary = cmp.Or(strings.TrimSpace(dec.Summary), it.Summary)
 
 	switch dec.Action {
 	case "handled", "noise":
 		e.markTriageCardResolved(it, dec, chID, b.nowISO, st)
-	case "hold":
-		e.holdTriageCard(it, dec, chID, b.now, b.nowISO, st)
 	case "direct_notify":
-		e.stageDirectTriageCard(ctx, b, it, dec, chID, matchedTopicID, st)
+		e.stageDirectTriageCard(b, it, dec, chID, matchedTopicID)
 	case "investigate":
-		e.stageInvestigateTriageCard(b, it, dec, chID, matchedTopicID, st)
+		e.stageInvestigateTriageCard(b, it, dec, chID, matchedTopicID)
+	default:
+		dec.Action = defaultActionForDigestSeverity(it)
+		switch dec.Action {
+		case "investigate":
+			e.stageInvestigateTriageCard(b, it, dec, chID, matchedTopicID)
+		case "direct_notify":
+			e.stageDirectTriageCard(b, it, dec, chID, matchedTopicID)
+		default:
+			e.markTriageCardResolved(it, dec, chID, b.nowISO, st)
+		}
 	}
 }
 
@@ -157,78 +192,19 @@ func (e *Engine) markTriageCardResolved(it DigestItem, dec triageDecisionItem, c
 	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": dec.Action, "id": it.ID, "item": updated}})
 }
 
-func (e *Engine) holdTriageCard(it DigestItem, dec triageDecisionItem, chID string, now time.Time, nowISO string, st *TriageStatus) {
-	holdMinutes := dec.HoldMinutes
-	if holdMinutes <= 0 {
-		holdMinutes = DefaultTriageHoldMinutes
-	}
-	maxHoldMinutes := max(e.Config().Events.Triage.MaxHoldHours, 1) * 60
-	holdUntil := formatTimerUTC(now.UTC().Add(time.Duration(min(holdMinutes, maxHoldMinutes)) * time.Minute))
-	updated, committed, err := e.store.CommitDigestTriageDecision(it.ID, it.Revision, TriageDigestUpdate{
-		Status:             DigestStatusOpen,
-		SuggestedChannel:   chID,
-		Title:              dec.Title,
-		Summary:            dec.Summary,
-		TriageNote:         cmp.Or(dec.TriageNote, "Held for later review"),
-		HoldUntil:          holdUntil,
-		IncrementHoldCount: true,
-		ReviewedEventCount: it.EventCount,
-		NowISO:             nowISO,
-	})
-	if err != nil {
-		return
-	}
-	if !committed {
-		st.StaleConflictsCount++
-		e.recordTriageDecisionTrace(it, triageDecisionItem{TriageNote: "Concurrent digest update invalidated triage revision"}, "stale_rearm", chID, "", 0)
-		return
-	}
-	st.HeldCount++
-	e.recordTriageDecisionTrace(updated, dec, "hold", chID, "", 0)
-}
-
-func (e *Engine) deferTriageBudgetCard(it DigestItem, chID, nowISO string, st *TriageStatus) {
-	updated, committed, err := e.store.CommitDigestTriageDecision(it.ID, it.Revision, TriageDigestUpdate{
-		Status:             DigestStatusOpen,
-		SuggestedChannel:   chID,
-		TriageNote:         "Deferred — hourly escalation budget reached",
-		ReviewedEventCount: it.EventCount,
-		NowISO:             nowISO,
-	})
-	if err != nil {
-		return
-	}
-	if !committed {
-		st.StaleConflictsCount++
-		e.recordTriageDecisionTrace(it, triageDecisionItem{TriageNote: "Concurrent digest update invalidated triage revision"}, "stale_rearm", chID, "", 0)
-		return
-	}
-	st.DeferredCount++
-	e.recordTriageDecisionTrace(updated, triageDecisionItem{TriageNote: "Hourly escalation budget reached", ActorType: ActorTypeSystem, ActorID: "budget"}, "deferred", chID, "", 0)
-}
-
-func (e *Engine) stageDirectTriageCard(ctx context.Context, b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, chID, matchedTopicID string, st *TriageStatus) {
-	if !e.allowTriageEscalation(b.tCfg.MaxEscalationsPerHour, b.now) {
-		e.deferTriageBudgetCard(it, chID, b.nowISO, st)
-		return
-	}
+func (e *Engine) stageDirectTriageCard(b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, chID, matchedTopicID string) {
 	if matchedTopicID != "" {
-		appended, stale := e.appendDirectTriageToTopic(ctx, it, dec, matchedTopicID, b.nowISO)
-		if stale {
-			st.StaleConflictsCount++
-			return
+		pk := chID + "|" + triageTrustKey(it) + "|" + matchedTopicID
+		if _, exists := b.directTopicBatches[pk]; !exists {
+			b.directTopicOrder = append(b.directTopicOrder, pk)
 		}
-		if appended {
-			st.DirectNotifiedCount++
-			b.notifiedSummaryByChannel[chID] = append(b.notifiedSummaryByChannel[chID], dec.Title)
-			sev := strings.ToLower(strings.TrimSpace(it.Severity))
-			hasUrgent := sev == "error" || sev == "critical"
-			alertDec := e.resolveTriageBriefingDelivery(e.Config(), chID, b.mode, hasUrgent, b.now)
-			if alertDec.Action != NotifyActionDrop && !alertDec.Silent {
-				b.loudByChannel[chID] = true
-			}
-			return
-		}
+		b.directTopicBatches[pk] = append(b.directTopicBatches[pk], resolvedTriageCard{
+			Item:     it,
+			Decision: dec,
+			Channel:  chID,
+			TopicID:  matchedTopicID,
+		})
+		return
 	}
 	pk := chID + "|" + triageTrustKey(it)
 	if _, exists := b.directBatches[pk]; !exists {
@@ -237,12 +213,8 @@ func (e *Engine) stageDirectTriageCard(ctx context.Context, b *triageExecutionBa
 	b.directBatches[pk] = append(b.directBatches[pk], resolvedTriageCard{Item: it, Decision: dec, Channel: chID})
 }
 
-func (e *Engine) stageInvestigateTriageCard(b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, chID, matchedTopicID string, st *TriageStatus) {
-	if !e.allowTriageEscalation(b.tCfg.MaxEscalationsPerHour, b.now) {
-		e.deferTriageBudgetCard(it, chID, b.nowISO, st)
-		return
-	}
-	gk := cmp.Or(matchedTopicID, strings.TrimSpace(dec.GroupKey), it.ID)
+func (e *Engine) stageInvestigateTriageCard(b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, chID, matchedTopicID string) {
+	gk := resolveTriageGroupKey(it, dec, matchedTopicID)
 	pk := chID + "|" + triageTrustKey(it) + "|" + gk
 	if _, exists := b.investigateBatches[pk]; !exists {
 		b.investigateOrder = append(b.investigateOrder, pk)
@@ -262,10 +234,45 @@ func triageTrustKey(it DigestItem) string {
 	return "untrusted"
 }
 
+func (e *Engine) recordChannelNotifySummary(b *triageExecutionBatches, chID string, group []resolvedTriageCard, dec NotificationDecision, actorType, actorID string, mirrored bool) {
+	sum, ok := b.channelNotifyByChannel[chID]
+	if !ok {
+		sum = &triageChannelNotifySummary{Decision: dec, ActorType: actorType, ActorID: actorID}
+		b.channelNotifyByChannel[chID] = sum
+	}
+	if mirrored {
+		sum.DiscordMirrored = true
+	}
+	if len(dec.Reason) > 0 && sum.Decision.Action == NotifyActionSilent && dec.Action != NotifyActionSilent {
+		sum.Decision = dec
+		sum.ActorType = actorType
+		sum.ActorID = actorID
+	}
+	for _, g := range group {
+		sum.Titles = append(sum.Titles, g.Decision.Title)
+		sum.DigestIDs = append(sum.DigestIDs, g.Item.ID)
+	}
+}
+
 func (e *Engine) flushTriageDirectBatches(ctx context.Context, b *triageExecutionBatches, st *TriageStatus) {
+	for _, pk := range b.directTopicOrder {
+		group := b.directTopicBatches[pk]
+		appendedCount, alertDec, actorType, actorID, titles := e.flushDirectTriageTopicBatch(ctx, group, b.mode, b.now, b.nowISO, st)
+		if appendedCount <= 0 {
+			continue
+		}
+		st.DirectNotifiedCount += appendedCount
+		chID := group[0].Channel
+		loud := alertDec.Action != NotifyActionDrop && !alertDec.Silent
+		if loud {
+			b.loudByChannel[chID] = true
+		}
+		b.notifiedSummaryByChannel[chID] = append(b.notifiedSummaryByChannel[chID], titles...)
+		e.recordChannelNotifySummary(b, chID, group[:min(appendedCount, len(group))], alertDec, actorType, actorID, false)
+	}
 	for _, pk := range b.directBatchOrder {
 		group := b.directBatches[pk]
-		postedCount, mirroredDiscord, loud := e.emitDirectTriageBriefing(ctx, group, b.mode, b.force, b.now, b.nowISO, st)
+		postedCount, mirroredDiscord, alertDec, actorType, actorID := e.emitDirectTriageBriefing(ctx, group, b.mode, b.force, b.now, b.nowISO, st)
 		if postedCount <= 0 {
 			continue
 		}
@@ -274,12 +281,14 @@ func (e *Engine) flushTriageDirectBatches(ctx context.Context, b *triageExecutio
 		if mirroredDiscord {
 			b.discordMirroredByChannel[chID] = true
 		}
+		loud := alertDec.Action != NotifyActionDrop && !alertDec.Silent
 		if loud {
 			b.loudByChannel[chID] = true
 		}
 		for _, g := range group {
 			b.notifiedSummaryByChannel[chID] = append(b.notifiedSummaryByChannel[chID], g.Decision.Title)
 		}
+		e.recordChannelNotifySummary(b, chID, group[:min(postedCount, len(group))], alertDec, actorType, actorID, mirroredDiscord)
 	}
 }
 
@@ -294,83 +303,6 @@ func (e *Engine) flushTriageInvestigateBatches(ctx context.Context, b *triageExe
 	if enqueuedAny {
 		e.notify()
 	}
-}
-
-func (e *Engine) validateMatchedTriageTopic(rawTopicID string, candMap map[string]Topic, it DigestItem) string {
-	tid := strings.TrimSpace(rawTopicID)
-	if tid != "" {
-		if top, ok := candMap[tid]; ok && top.Status == TopicStatusOngoing {
-			return top.ID
-		}
-		if top, err := e.store.GetTopic(tid); err == nil && top != nil && top.Status == TopicStatusOngoing {
-			return top.ID
-		}
-	}
-	if it.SessionID != "" {
-		if matches, err := e.store.FindOngoingTopicsBySession(it.SessionID); err == nil && len(matches) > 0 {
-			return matches[0].ID
-		}
-	}
-	for _, b := range it.Bindings {
-		if b.Provider == "" || b.ChannelID == "" {
-			continue
-		}
-		if matches, err := e.store.FindOngoingTopicsByConversation(b.Provider, b.Account, b.ChannelID, b.ThreadTS, b.LastTS); err == nil && len(matches) > 0 {
-			return matches[0].TopicID
-		}
-	}
-	return ""
-}
-
-func (e *Engine) appendDirectTriageToTopic(_ context.Context, it DigestItem, dec triageDecisionItem, topicID, nowISO string) (appended, stale bool) {
-	top, err := e.store.GetTopic(topicID)
-	if err != nil || top == nil || top.Status != TopicStatusOngoing {
-		return false, false
-	}
-	ch, err := e.store.GetChannel(top.ChannelID)
-	if err != nil || ch == nil {
-		return false, false
-	}
-	updated, committed, cErr := e.store.CommitDigestTriageDecision(it.ID, it.Revision, TriageDigestUpdate{
-		Status:             DigestStatusNotified,
-		SuggestedChannel:   ch.ID,
-		EscalatedChannel:   ch.ID,
-		EscalatedTopicID:   top.ID,
-		Title:              dec.Title,
-		Summary:            dec.Summary,
-		TriageNote:         cmp.Or(dec.TriageNote, "Posted direct update to open topic"),
-		ReviewedEventCount: it.EventCount,
-		ReadSource:         "triage",
-		DispositionReason:  "triage_direct_notify",
-		NowISO:             nowISO,
-	})
-	if cErr != nil {
-		return false, false
-	}
-	if !committed {
-		e.recordTriageDecisionTrace(it, triageDecisionItem{TriageNote: "Concurrent digest update invalidated triage revision"}, "stale_rearm", ch.ID, top.ID, 0)
-		return false, true
-	}
-	e.attachDigestBindings(top.ID, &updated)
-	body := strings.TrimSpace(dec.Summary)
-	if !updated.IsTrusted() && body != "" {
-		body = wrapUntrustedEventData(body)
-	}
-	content := fmt.Sprintf("**%s**\n%s", cmp.Or(dec.Title, updated.Title), body)
-	msg, aErr := e.store.AppendMessage(Message{
-		ChannelID:    ch.ID,
-		ContextEpoch: ch.ContextEpoch,
-		TopicID:      top.ID,
-		Role:         "assistant",
-		Content:      strings.TrimSpace(content),
-		Source:       "triage",
-	})
-	if aErr == nil {
-		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, TopicID: top.ID, Data: msg})
-	}
-	e.recordTriageDecisionTrace(updated, dec, "direct_notify", ch.ID, top.ID, 0)
-	e.publishEvent(StreamEvent{Type: "digest_updated", ChannelID: ch.ID, TopicID: top.ID, Data: map[string]any{"action": "notified", "id": updated.ID, "item": updated}})
-	return true, false
 }
 
 func triageGroupHasUrgentCard(group []resolvedTriageCard) bool {
@@ -418,9 +350,9 @@ func formatTriageBriefingText(items []map[string]any, mode string, trusted bool)
 	if !trusted {
 		body = wrapUntrustedEventData(body)
 	}
-	header = fmt.Sprintf("Triage Briefing (%d item%s)", len(items), pluralS(len(items)))
+	header = "Triage Briefing"
 	if mode == "briefing" {
-		header = fmt.Sprintf("Scheduled Triage Briefing (%d item%s)", len(items), pluralS(len(items)))
+		header = "Scheduled Triage Briefing"
 	}
 	return header, body
 }
@@ -551,9 +483,9 @@ func (e *Engine) tryMergeIntoRecentTriageBriefing(
 	return Message{}, false
 }
 
-func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedTriageCard, mode string, force bool, now time.Time, nowISO string, st *TriageStatus) (int, bool, bool) {
+func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedTriageCard, mode string, force bool, now time.Time, nowISO string, st *TriageStatus) (int, bool, NotificationDecision, string, string) {
 	if len(group) == 0 {
-		return 0, false, false
+		return 0, false, NotificationDecision{}, "", ""
 	}
 	chID := normalizeDigestChannel(group[0].Channel)
 	var committedGroup []resolvedTriageCard
@@ -582,7 +514,7 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 		committedGroup = append(committedGroup, g)
 	}
 	if len(committedGroup) == 0 {
-		return 0, false, false
+		return 0, false, NotificationDecision{}, "", ""
 	}
 	trusted := committedGroup[0].Item.IsTrusted()
 	hasUrgent := triageGroupHasUrgentCard(committedGroup)
@@ -615,10 +547,12 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 			SkipOutbox: true,
 		})
 		if err != nil {
-			return 0, false, false
+			return 0, false, NotificationDecision{}, "", ""
 		}
 	}
+	digestIDs := make([]string, 0, len(committedGroup))
 	for _, g := range committedGroup {
+		digestIDs = append(digestIDs, g.Item.ID)
 		if posted.ID > 0 {
 			_, _ = e.store.UpdateDigestItemTriage(g.Item.ID, TriageDigestUpdate{
 				Status:            DigestStatusNotified,
@@ -632,13 +566,18 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 		e.publishEvent(StreamEvent{Type: "digest_updated", ChannelID: chID, Data: map[string]any{"action": "notified", "id": g.Item.ID, "item": g.Item}})
 	}
 	e.publishEvent(StreamEvent{Type: "attention_updated", ChannelID: chID, Data: map[string]any{"kind": "triage_briefing", "count": len(committedGroup)}})
-	var mirrored, loud bool
+
+	cfg := e.Config()
+	alertDec, actorType, actorID := e.resolveTriageBriefingDeliveryWithGate(ctx, cfg, chID, mode, header, body, hasUrgent, now)
+	e.recordNotifyDecisionTrace(nil, digestIDs, "", chID, string(alertDec.Action), actorType, actorID, alertDec.Reason)
+
+	var mirrored bool
 	if mergedExisting {
-		mirrored, loud = e.syncMergedTriageBriefingToDiscord(ctx, posted, mode, hasUrgent, now)
+		mirrored, _ = e.syncMergedTriageBriefingToDiscordWithDecision(ctx, cfg, posted, alertDec)
 	} else {
-		mirrored, loud = e.mirrorTriageBriefingToDiscord(ctx, posted, mode, hasUrgent, now)
+		mirrored, _ = e.mirrorTriageBriefingToDiscordWithDecision(ctx, cfg, posted, alertDec)
 	}
-	return len(committedGroup), mirrored, loud
+	return len(committedGroup), mirrored, alertDec, actorType, actorID
 }
 
 func (e *Engine) enqueueInvestigateTriageGroup(_ context.Context, group []resolvedTriageCard, now time.Time, nowISO string, st *TriageStatus) int {

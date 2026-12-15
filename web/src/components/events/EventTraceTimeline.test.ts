@@ -19,7 +19,6 @@ describe('EventTraceTimeline', () => {
             id: 'dg-pr-42',
             title: 'PR #42 CI checks failed',
             status: 'investigating',
-            hold_count: 1,
             escalated_channel: 'work',
             escalated_topic_id: 'top-42',
           },
@@ -49,6 +48,18 @@ describe('EventTraceTimeline', () => {
               channel_id: 'work',
               created_at: '2026-12-14T10:01:00Z',
             },
+            {
+              id: 3,
+              raw_event_id: 42,
+              digest_id: 'dg-pr-42',
+              stage: 'notify',
+              outcome: 'notify',
+              actor_type: 'jev',
+              actor_id: 'notify_gate',
+              reason: 'actionability: CI regression on main',
+              channel_id: 'work',
+              created_at: '2026-12-14T10:02:00Z',
+            },
           ],
           approvals: [
             {
@@ -70,8 +81,8 @@ describe('EventTraceTimeline', () => {
 
     await screen.findByText('stayed in digest buffer for triage');
     await screen.findByText('failing test run on main PR');
+    await screen.findByText('actionability: CI regression on main');
     await screen.findByText('Digest: investigating');
-    await screen.findByText('Held x1');
     await screen.findByText('github_comment: pending');
   });
 });

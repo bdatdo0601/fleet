@@ -264,7 +264,7 @@
         <div>
           <h4 class="m-0 text-[14px] font-semibold text-text">Triage Cadence &amp; Budgets</h4>
           <div class="text-xs text-text-soft">
-            EDF Triage reviews open Digest items in priority-debounced batches and either sends a briefing, holds with bounded limits, or spawns an investigation thread.
+            EDF Triage reviews open Digest items in priority-debounced batches and either resolves them, surfaces a briefing or topic update, or spawns an investigation thread.
           </div>
         </div>
         <ActionSplitButton
@@ -295,9 +295,9 @@
       </div>
 
       <div class="grid grid-cols-[repeat(auto-fit,minmax(min(210px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0">
-        <Field label="Max Pending Events (early flush)" hint="Triggers triage early before timers expire">
+        <Field label="Max Pending Digests (early flush)" hint="Triggers triage early when open unreviewed digests reach this count">
           {#snippet children(id)}
-            <input {id} type="number" min="1" max="100" bind:value={form.evTriageMaxEvents} />
+            <input {id} type="number" min="1" max="100" bind:value={form.evTriageMaxPendingDigests} />
           {/snippet}
         </Field>
         <Field label="Fast Debounce (seconds)" hint="PRs, emails, Slack DMs/@mentions">
@@ -333,21 +333,6 @@
         <Field label="Briefing Merge Window (minutes)" hint="0 disables in-place briefing merge">
           {#snippet children(id)}
             <input {id} type="number" min="0" max="120" bind:value={form.evTriageBriefingMergeMins} />
-          {/snippet}
-        </Field>
-        <Field label="Max Escalations / Hour">
-          {#snippet children(id)}
-            <input {id} type="number" min="1" max="200" bind:value={form.evTriageMaxEscalationsPerHour} />
-          {/snippet}
-        </Field>
-        <Field label="Max Holds per Digest" hint="Forces resolution after N deferrals">
-          {#snippet children(id)}
-            <input {id} type="number" min="1" max="20" bind:value={form.evTriageMaxHolds} />
-          {/snippet}
-        </Field>
-        <Field label="Max Hold Window (hours)">
-          {#snippet children(id)}
-            <input {id} type="number" min="1" max="168" bind:value={form.evTriageMaxHoldHours} />
           {/snippet}
         </Field>
         <Field label="Triage Model Override" hint="Blank uses configured fast model">
