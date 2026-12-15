@@ -119,14 +119,17 @@ function buildTriagePayload(
   form: SettingsFormState
 ) {
   const evTriageCfg = evCfg.triage || {};
-  const fastDebounce = clampParsedInt(form.evTriageFastDebounceSec, 15, 1, 600);
-  const fastMaxWait = clampParsedInt(form.evTriageFastMaxWaitSec, 45, fastDebounce, 1800);
-  const burstyDebounce = clampParsedInt(form.evTriageBurstyDebounceSec, 30, 1, 600);
-  const burstyMaxWait = clampParsedInt(form.evTriageBurstyMaxWaitSec, 120, burstyDebounce, 3600);
+  const fastDebounce = clampParsedInt(form.evTriageFastDebounceSec, 10, 1, 600);
+  const fastMaxWait = clampParsedInt(form.evTriageFastMaxWaitSec, 30, fastDebounce, 1800);
+  const burstyDebounce = clampParsedInt(form.evTriageBurstyDebounceSec, 20, 1, 600);
+  const burstyMaxWait = clampParsedInt(form.evTriageBurstyMaxWaitSec, 60, burstyDebounce, 3600);
+  const lowDebounce = clampParsedInt(form.evTriageLowDebounceSec, 60, 1, 1800);
+  const lowMaxWait = clampParsedInt(form.evTriageLowMaxWaitSec, 180, lowDebounce, 3600);
   const briefingMergeMinutes = clampParsedInt(form.evTriageBriefingMergeMins, 15, 0, 120);
   const maxEscalationsPerHour = clampParsedInt(form.evTriageMaxEscalationsPerHour, 12, 1, 200);
-  const maxHolds = clampParsedInt(form.evTriageMaxHolds, 4, 1, 20);
-  const maxHoldHours = clampParsedInt(form.evTriageMaxHoldHours, 6, 1, 72);
+  const maxEvents = clampParsedInt(form.evTriageMaxEvents, 10, 1, 100);
+  const maxHolds = clampParsedInt(form.evTriageMaxHolds, 3, 1, 20);
+  const maxHoldHours = clampParsedInt(form.evTriageMaxHoldHours, 24, 1, 168);
 
   return {
     ingress_rules: form.evIngressRules.map((rule) => ({
@@ -140,12 +143,15 @@ function buildTriagePayload(
       ...evTriageCfg,
       enabled: form.evTriageEnabled,
       max_escalations_per_hour: maxEscalationsPerHour,
+      max_events: maxEvents,
       max_holds: maxHolds,
       max_hold_hours: maxHoldHours,
       fast_debounce_seconds: fastDebounce,
       fast_max_wait_seconds: fastMaxWait,
       bursty_debounce_seconds: burstyDebounce,
       bursty_max_wait_seconds: burstyMaxWait,
+      low_debounce_seconds: lowDebounce,
+      low_max_wait_seconds: lowMaxWait,
       briefing_merge_minutes: briefingMergeMinutes,
       respect_quiet_hours: form.evTriageRespectQuietHours,
       model: form.evTriageModel.trim(),

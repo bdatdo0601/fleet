@@ -38,11 +38,14 @@ type TriageStatus struct {
 	StaleConflictsCount int    `json:"stale_conflicts_count"`
 	OpenCount           int    `json:"open_count"`
 	SettlingCount       int    `json:"settling_count"`
+	PendingEventsCount  int    `json:"pending_events_count"`
 	ReadyCount          int    `json:"ready_count"`
 	NextDueAt           string `json:"next_due_at,omitempty"`
 	DeadEventsCount     int    `json:"dead_events_count"`
+	MaxEvents           int    `json:"max_events"`
 	MaxHolds            int    `json:"max_holds"`
 	MaxHoldHours        int    `json:"max_hold_hours"`
+	QuietHoursActive    bool   `json:"quiet_hours_active,omitempty"`
 	LastError           string `json:"last_error,omitempty"`
 }
 
@@ -77,14 +80,29 @@ func isHoldExhausted(it DigestItem, tCfg EventTriageConfig, now time.Time) bool 
 	return now.UTC().Sub(first) >= time.Duration(maxHoldHrs)*time.Hour
 }
 
-func (e *Engine) populateTriageQueueStatus(nowISO string, st *TriageStatus) {
+func (e *Engine) populateTriageQueueStatus(now time.Time, st *TriageStatus) {
 	if e == nil || st == nil {
 		return
 	}
+	if now.IsZero() {
+		now = e.nowUTC()
+	}
+	cfg := e.Config()
+	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
+	quietNow := (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now)
+	st.QuietHoursActive = quietNow
+	st.MaxEvents = tCfg.MaxEvents
+	nowISO := formatTimerUTC(now.UTC())
 	if e.store != nil {
 		st.OpenCount = e.store.CountOpenDigestItems()
-		_, st.NextDueAt, st.SettlingCount, _ = e.store.NextTriageTriggerState(nowISO, false)
-		due, _ := e.store.ListDigestItemsDueForTriageWithSettle(nowISO, false, true, triageMaxCardsPerSweep)
+		trig, _ := e.store.GetTriageTriggerState(nowISO, quietNow, tCfg.MaxEvents)
+		st.NextDueAt = trig.NextDueAt
+		st.SettlingCount = trig.SettlingCount
+		st.PendingEventsCount = trig.PendingEvents
+		due, _ := e.store.ListDigestItemsDueForTriageWithSettle(nowISO, false, !trig.MaxEventsReached, triageMaxCardsPerSweep)
+		if quietNow {
+			due = filterUrgentDigestItems(due)
+		}
 		st.ReadyCount = len(due)
 	}
 	if dead, ok := e.deps.(DeadEventAccess); ok {
@@ -107,8 +125,9 @@ func (e *Engine) GetTriageStatus() TriageStatus {
 			_ = json.Unmarshal([]byte(raw), &st)
 		}
 	}
-	e.populateTriageQueueStatus(formatTimerUTC(e.nowUTC()), &st)
+	e.populateTriageQueueStatus(e.nowUTC(), &st)
 	st.Enabled = (cfg.Events.Enabled == nil || *cfg.Events.Enabled) && triageEnabled(cfg.Events)
+	st.MaxEvents = tCfg.MaxEvents
 	st.MaxHolds = tCfg.MaxHolds
 	st.MaxHoldHours = tCfg.MaxHoldHours
 	return st
@@ -136,8 +155,8 @@ func (e *Engine) maybeRunTriageSweep(ctx context.Context, now time.Time) {
 		now = time.Now()
 	}
 	urgentOnly := (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now)
-	dueNow, _, _, err := e.store.NextTriageTriggerState(formatTimerUTC(now.UTC()), urgentOnly)
-	if err != nil || !dueNow {
+	trig, err := e.store.GetTriageTriggerState(formatTimerUTC(now.UTC()), urgentOnly, tCfg.MaxEvents)
+	if err != nil || !trig.DueNow {
 		return
 	}
 	e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: "sweep", Force: false})
@@ -174,6 +193,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 
 	st := TriageStatus{
 		Enabled:      (cfg.Events.Enabled == nil || *cfg.Events.Enabled) && triageEnabled(cfg.Events),
+		MaxEvents:    tCfg.MaxEvents,
 		MaxHolds:     tCfg.MaxHolds,
 		MaxHoldHours: tCfg.MaxHoldHours,
 		LastRunAt:    formatTimerUTC(now.UTC()),
@@ -181,7 +201,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	}
 	nowISO := formatTimerUTC(now.UTC())
 	if !opts.Force && !st.Enabled {
-		e.populateTriageQueueStatus(nowISO, &st)
+		e.populateTriageQueueStatus(now, &st)
 		return st
 	}
 
@@ -189,19 +209,21 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	e.triageLastSweepAt = now
 	e.routerMu.Unlock()
 
-	respectSettle := !opts.Force
+	quietNow := !opts.Force && (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now)
+	trig, _ := e.store.GetTriageTriggerState(nowISO, quietNow, tCfg.MaxEvents)
+	respectSettle := !opts.Force && !trig.MaxEventsReached
 	due, err := e.store.ListDigestItemsDueForTriageWithSettle(nowISO, mode == "briefing", respectSettle, triageMaxCardsPerSweep)
 	if err != nil {
 		st.LastError = err.Error()
-		e.populateTriageQueueStatus(nowISO, &st)
+		e.populateTriageQueueStatus(now, &st)
 		e.saveTriageStatus(st)
 		return st
 	}
-	if !opts.Force && (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now) {
+	if quietNow {
 		due = filterUrgentDigestItems(due)
 	}
 	if len(due) == 0 {
-		e.populateTriageQueueStatus(nowISO, &st)
+		e.populateTriageQueueStatus(now, &st)
 		e.saveTriageStatus(st)
 		return st
 	}
@@ -213,7 +235,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	}
 
 	e.executeTriageDecisions(ctx, cfg, tCfg, due, decisions, candMap, mode, opts.Force, now, &st)
-	e.populateTriageQueueStatus(nowISO, &st)
+	e.populateTriageQueueStatus(now, &st)
 	e.saveTriageStatus(st)
 	e.publishEvent(StreamEvent{Type: "triage_updated", Data: st})
 	return st
@@ -298,12 +320,12 @@ Always follow triage_notes and learned_prefs first as overriding rules.
 For EACH card ID, choose one action:
 - "direct_notify": self-explanatory update that requires user action, reply, or immediate awareness without tool investigation (e.g. direct actionable request, important PR merged/blocked). Do NOT use for casual personal-chat banter, small talk, routine status chatter, or already-answered messages.
 - "investigate": needs read-only tool inspection (CI failure, bug report, ambiguous Slack/agent blocker) before reporting.
-- "hold": non-urgent update or waiting for more context/reply; keep open until the scheduled briefing or hold_minutes expires. Only use "hold" when can_hold is true!
+- "hold": non-urgent update or waiting for more context/reply; keep open until hold_minutes (default 15 if 0) or the scheduled briefing expires. Only use "hold" when can_hold is true!
 - "handled": already answered/resolved (e.g. "[You replied]" present, self-resolved back-and-forth, or open topic already closed/handled).
 - "noise": low-signal clutter, casual banter, or routine acknowledgements to archive silently.
 
 Prefer matching an existing open topic (matched_topic_id) when relevant. For multiple related "investigate" cards, assign the same short "group_key" so they share one topic.
-Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigate|hold|handled|noise","channel":"general|work","matched_topic_id":"","group_key":"","title":"<=90 chars","summary":"1-2 crisp sentences","triage_note":"<=120 chars reason","hold_minutes":0}]}.`
+Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigate|hold|handled|noise","channel":"general|work","matched_topic_id":"","group_key":"","title":"<=90 chars","summary":"1-2 crisp sentences","triage_note":"<=120 chars reason","hold_minutes":15}]}.`
 
 	tCtx, cancel := context.WithTimeout(ctx, triageDecisionTimeout)
 	defer cancel()

@@ -24,6 +24,7 @@ describe('InboxTriageSettingsSection', () => {
     let testedQuery = '';
     let savedMaxHolds = 0;
     let savedMaxHoldHours = 0;
+    let savedMaxEvents = 0;
     let savedFastDebounce = 0;
     let savedRuleCount = 0;
 
@@ -61,6 +62,7 @@ describe('InboxTriageSettingsSection', () => {
         const events = getObjectProp(body, 'events');
         const triage = events ? getObjectProp(events, 'triage') : null;
         savedFastDebounce = Number(triage?.fast_debounce_seconds || 0);
+        savedMaxEvents = Number(triage?.max_events || 0);
         savedMaxHolds = Number(triage?.max_holds || 0);
         savedMaxHoldHours = Number(triage?.max_hold_hours || 0);
         savedRuleCount = Array.isArray(events?.ingress_rules) ? events.ingress_rules.length : 0;
@@ -130,12 +132,15 @@ describe('InboxTriageSettingsSection', () => {
     await fireEvent.click(screen.getByRole('button', { name: '+ Add rule' }));
     expect(screen.getAllByPlaceholderText('e.g. Mute noisy bots')).toHaveLength(2);
 
+    const maxEventsInput = screen.getByLabelText('Max Pending Events (early flush)');
+    await fireEvent.input(maxEventsInput, { target: { value: '8' } });
     const fastDebInput = screen.getByLabelText('Fast Debounce (seconds)');
     await fireEvent.input(fastDebInput, { target: { value: '20' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Save Triage Settings' }));
 
     await waitFor(() => {
       expect(savedFastDebounce).toBe(20);
+      expect(savedMaxEvents).toBe(8);
       expect(savedMaxHolds).toBe(4);
       expect(savedMaxHoldHours).toBe(6);
       expect(savedRuleCount).toBe(2);

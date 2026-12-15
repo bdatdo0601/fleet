@@ -295,6 +295,11 @@
       </div>
 
       <div class="grid grid-cols-[repeat(auto-fit,minmax(min(210px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0">
+        <Field label="Max Pending Events (early flush)" hint="Triggers triage early before timers expire">
+          {#snippet children(id)}
+            <input {id} type="number" min="1" max="100" bind:value={form.evTriageMaxEvents} />
+          {/snippet}
+        </Field>
         <Field label="Fast Debounce (seconds)" hint="PRs, emails, Slack DMs/@mentions">
           {#snippet children(id)}
             <input {id} type="number" min="1" max="600" bind:value={form.evTriageFastDebounceSec} />
@@ -315,6 +320,16 @@
             <input {id} type="number" min="1" max="3600" bind:value={form.evTriageBurstyMaxWaitSec} />
           {/snippet}
         </Field>
+        <Field label="Low-Tier Debounce (seconds)" hint="RSS syncs, routine status, low-priority updates">
+          {#snippet children(id)}
+            <input {id} type="number" min="1" max="1800" bind:value={form.evTriageLowDebounceSec} />
+          {/snippet}
+        </Field>
+        <Field label="Low-Tier Max Wait (seconds)">
+          {#snippet children(id)}
+            <input {id} type="number" min="1" max="3600" bind:value={form.evTriageLowMaxWaitSec} />
+          {/snippet}
+        </Field>
         <Field label="Briefing Merge Window (minutes)" hint="0 disables in-place briefing merge">
           {#snippet children(id)}
             <input {id} type="number" min="0" max="120" bind:value={form.evTriageBriefingMergeMins} />
@@ -332,7 +347,7 @@
         </Field>
         <Field label="Max Hold Window (hours)">
           {#snippet children(id)}
-            <input {id} type="number" min="1" max="72" bind:value={form.evTriageMaxHoldHours} />
+            <input {id} type="number" min="1" max="168" bind:value={form.evTriageMaxHoldHours} />
           {/snippet}
         </Field>
         <Field label="Triage Model Override" hint="Blank uses configured fast model">
