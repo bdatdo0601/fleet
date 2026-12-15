@@ -57,6 +57,7 @@ type AccountMeta struct {
 	BotUser           string `json:"bot_user,omitempty"`
 	TeamID            string `json:"team_id,omitempty"`
 	TeamName          string `json:"team_name,omitempty"`
+	TeamURL           string `json:"team_url,omitempty"`
 	AllowUnmappedSend bool   `json:"allow_unmapped_send"`
 	AllowSelfEvents   bool   `json:"allow_self_events"`
 	UpdatedAt         string `json:"updated_at,omitempty"`
@@ -101,6 +102,7 @@ type AccountView struct {
 	BotUser           string `json:"bot_user,omitempty"`
 	TeamID            string `json:"team_id,omitempty"`
 	TeamName          string `json:"team_name,omitempty"`
+	TeamURL           string `json:"team_url,omitempty"`
 	AllowUnmappedSend bool   `json:"allow_unmapped_send"`
 	AllowSelfEvents   bool   `json:"allow_self_events"`
 	UpdatedAt         string `json:"updated_at,omitempty"`
@@ -126,6 +128,7 @@ func (a AccountRuntime) View() AccountView {
 		BotUser:           a.BotUser,
 		TeamID:            a.TeamID,
 		TeamName:          a.TeamName,
+		TeamURL:           a.TeamURL,
 		AllowUnmappedSend: a.AllowUnmappedSend,
 		AllowSelfEvents:   a.AllowSelfEvents,
 		UpdatedAt:         a.UpdatedAt,
@@ -157,6 +160,7 @@ type ChannelMapping struct {
 	Account        string   `json:"account,omitempty"`
 	ChannelID      string   `json:"channel_id"`
 	ChannelName    string   `json:"channel_name,omitempty"`
+	ChannelURL     string   `json:"channel_url,omitempty"`
 	Enabled        bool     `json:"enabled"`
 	Devices        []string `json:"devices,omitempty"`
 	Device         string   `json:"device,omitempty"`
@@ -184,6 +188,33 @@ type EmojiMapping struct {
 	UpdatedAt    string `json:"updated_at,omitempty"`
 }
 
+// CachedSlackUser stores a cached Slack user identity in slacker.db.
+type CachedSlackUser struct {
+	Account     string `json:"account"`
+	UserID      string `json:"user_id"`
+	Username    string `json:"username,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	RealName    string `json:"real_name,omitempty"`
+	IsBot       bool   `json:"is_bot,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
+}
+
+// PreferredName returns the best human-readable name available for the cached Slack user.
+func (u CachedSlackUser) PreferredName() string {
+	return cmp.Or(strings.TrimSpace(u.DisplayName), strings.TrimSpace(u.RealName), strings.TrimSpace(u.Username), strings.TrimSpace(u.UserID))
+}
+
+// CachedSlackChannel stores a cached Slack channel or DM identity in slacker.db.
+type CachedSlackChannel struct {
+	Account     string `json:"account"`
+	ChannelID   string `json:"channel_id"`
+	Name        string `json:"name,omitempty"`
+	ChannelType string `json:"channel_type,omitempty"`
+	IsPrivate   bool   `json:"is_private,omitempty"`
+	DMUserID    string `json:"dm_user_id,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
+}
+
 // RuntimeStatus tracks Socket Mode listener liveness in slacker.db.
 type RuntimeStatus struct {
 	Role        string `json:"role"`
@@ -195,9 +226,10 @@ type RuntimeStatus struct {
 }
 
 var (
-	unsafeNameCharsRE = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
-	accountIDRE       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
-	slackChannelIDRE  = regexp.MustCompile(`^[CGD][A-Z0-9]{6,}$`)
+	unsafeNameCharsRE    = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+	accountIDRE          = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	slackChannelIDRE     = regexp.MustCompile(`^[CGD][A-Z0-9]{6,}$`)
+	slackPathChannelIDRE = regexp.MustCompile(`^[CGD][A-Z0-9]{2,}$`)
 )
 
 // MaskSecret redacts a token/secret for display without leaking secret material.

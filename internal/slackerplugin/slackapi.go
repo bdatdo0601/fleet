@@ -36,9 +36,10 @@ type AuthTestResult struct {
 
 // SlackReaction represents an emoji reaction summary attached to a Slack message.
 type SlackReaction struct {
-	Name  string   `json:"name"`
-	Count int      `json:"count"`
-	Users []string `json:"users,omitempty"`
+	Name      string   `json:"name"`
+	Count     int      `json:"count"`
+	Users     []string `json:"users,omitempty"`
+	UserNames []string `json:"user_names,omitempty"`
 }
 
 // SlackMessage represents one message from conversations.history or conversations.replies.
@@ -76,9 +77,10 @@ type ReactionEvent struct {
 
 // SlackChannelInfo summarizes one Slack channel returned by users.conversations.
 type SlackChannelInfo struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	IsPrivate bool   `json:"is_private"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	IsPrivate  bool   `json:"is_private"`
+	ChannelURL string `json:"channel_url,omitempty"`
 }
 
 // EnrichedMessage represents a Slack message returned to agents for context gathering.
@@ -98,6 +100,8 @@ type EnrichedMessage struct {
 
 // ReadMessagesOpts configures SlackClient.ReadMessages.
 type ReadMessagesOpts struct {
+	Account   AccountRuntime
+	Resolver  *IdentityResolver
 	ChannelID string
 	ThreadTS  string
 	Query     string
@@ -111,6 +115,8 @@ type ReadMessagesResult struct {
 	Account     string            `json:"account"`
 	ChannelID   string            `json:"channel_id,omitempty"`
 	ChannelName string            `json:"channel_name,omitempty"`
+	ChannelType string            `json:"channel_type,omitempty"`
+	ChannelURL  string            `json:"channel_url,omitempty"`
 	ThreadTS    string            `json:"thread_ts,omitempty"`
 	LastRead    string            `json:"last_read,omitempty"`
 	Mode        string            `json:"mode"`
@@ -119,12 +125,14 @@ type ReadMessagesResult struct {
 
 // PostedMessage describes the Slack message created by PostMessage.
 type PostedMessage struct {
-	OK        bool   `json:"ok"`
-	Account   string `json:"account,omitempty"`
-	Channel   string `json:"channel"`
-	TS        string `json:"ts"`
-	ThreadTS  string `json:"thread_ts,omitempty"`
-	Permalink string `json:"permalink,omitempty"`
+	OK          bool   `json:"ok"`
+	Account     string `json:"account,omitempty"`
+	Channel     string `json:"channel"`
+	ChannelName string `json:"channel_name,omitempty"`
+	ChannelURL  string `json:"channel_url,omitempty"`
+	TS          string `json:"ts"`
+	ThreadTS    string `json:"thread_ts,omitempty"`
+	Permalink   string `json:"permalink,omitempty"`
 }
 
 func (c *SlackClient) httpClient() *http.Client {
@@ -272,53 +280,64 @@ func (c *SlackClient) AddReaction(ctx context.Context, token, channelID, message
 	return c.doJSONPost(ctx, "/reactions.add", token, payload, nil)
 }
 
-// ListUserChannels returns channels accessible to userToken via `users.conversations`.
-func (c *SlackClient) ListUserChannels(ctx context.Context, userToken string, limit int) ([]SlackChannelInfo, error) {
-	if limit <= 0 {
-		limit = 100
+func (c *SlackClient) fetchReadMessagesRaw(ctx context.Context, userToken, chID, threadTS string, opts ReadMessagesOpts, limit int) (mode string, msgs []SlackMessage, err error) {
+	q := url.Values{"channel": {chID}, "limit": {strconv.Itoa(limit)}}
+	if opts.Oldest != "" {
+		q.Set("oldest", opts.Oldest)
 	}
-	limit = min(limit, 500)
-	q := url.Values{
-		"types":            {"public_channel,private_channel"},
-		"exclude_archived": {"true"},
-		"limit":            {strconv.Itoa(limit)},
+	if opts.Latest != "" {
+		q.Set("latest", opts.Latest)
 	}
-	var res struct {
-		Channels []SlackChannelInfo `json:"channels"`
+	var resp struct {
+		Messages []SlackMessage `json:"messages"`
 	}
-	if err := c.doAPI(ctx, http.MethodGet, "/users.conversations?"+q.Encode(), userToken, &res); err != nil {
-		return nil, err
+	if threadTS != "" {
+		q.Set("ts", threadTS)
+		err = c.doAPI(ctx, http.MethodGet, "/conversations.replies?"+q.Encode(), userToken, &resp)
+		return "thread", resp.Messages, err
 	}
-	return res.Channels, nil
+	err = c.doAPI(ctx, http.MethodGet, "/conversations.history?"+q.Encode(), userToken, &resp)
+	return "history", resp.Messages, err
 }
 
-// ResolveChannelID resolves a Slack channel ID or "#channel-name" to (channelID, channelName).
-func (c *SlackClient) ResolveChannelID(ctx context.Context, userToken, nameOrID string) (string, string, error) {
-	raw := strings.TrimSpace(nameOrID)
-	if raw == "" {
-		return "", "", newSlackerErr("channel is required", 400)
+func (c *SlackClient) enrichReadMessage(ctx context.Context, userToken, chID, chName string, m SlackMessage, opts ReadMessagesOpts, userCache map[string]string) EnrichedMessage {
+	author := ""
+	if opts.Resolver != nil {
+		author = opts.Resolver.ResolveUserName(ctx, opts.Account, m.User, m.Username)
+	} else {
+		author = c.cachedUserName(ctx, userToken, m.User, m.Username, userCache)
 	}
-	if slackChannelIDRE.MatchString(raw) {
-		if userToken != "" {
-			name, _ := c.fetchChannelInfo(ctx, userToken, raw)
-			return raw, name, nil
+	text := m.Text
+	if opts.Resolver != nil {
+		text = opts.Resolver.ResolveTextMentions(ctx, opts.Account, m.Text)
+	}
+	var reactions []SlackReaction
+	if len(m.Reactions) > 0 {
+		reactions = make([]SlackReaction, len(m.Reactions))
+		for i, rx := range m.Reactions {
+			reactions[i] = rx
+			if opts.Resolver != nil && len(rx.Users) > 0 {
+				names := make([]string, 0, len(rx.Users))
+				for _, uid := range rx.Users {
+					names = append(names, opts.Resolver.ResolveUserName(ctx, opts.Account, uid, ""))
+				}
+				reactions[i].UserNames = names
+			}
 		}
-		return raw, "", nil
 	}
-	target := strings.TrimPrefix(strings.ToLower(raw), "#")
-	if userToken == "" {
-		return raw, target, nil
+	return EnrichedMessage{
+		ChannelID:   chID,
+		ChannelName: chName,
+		User:        m.User,
+		AuthorName:  author,
+		TS:          m.TS,
+		ThreadTS:    m.ThreadTS,
+		Text:        text,
+		Permalink:   MessagePermalink(opts.Account.AccountMeta, chID, m.TS, m.ThreadTS),
+		Reactions:   reactions,
+		ReplyCount:  m.ReplyCount,
+		LatestReply: m.LatestReply,
 	}
-	channels, err := c.ListUserChannels(ctx, userToken, 500)
-	if err != nil {
-		return "", "", err
-	}
-	for _, ch := range channels {
-		if strings.EqualFold(strings.TrimPrefix(ch.Name, "#"), target) || strings.EqualFold(ch.ID, raw) {
-			return ch.ID, ch.Name, nil
-		}
-	}
-	return "", "", newSlackerErr(fmt.Sprintf("channel %q not found in Slack workspace", nameOrID), 404)
 }
 
 // ReadMessages reads channel history, thread replies, or search results for agent context gathering.
@@ -340,49 +359,29 @@ func (c *SlackClient) ReadMessages(ctx context.Context, userToken string, opts R
 	}
 
 	if chID == "" {
-		return c.searchMessages(ctx, userToken, query, limit)
+		return c.searchMessages(ctx, userToken, opts, limit)
 	}
 
-	chName, lastRead := c.fetchChannelInfo(ctx, userToken, chID)
+	var chName, chType, lastRead string
+	if opts.Resolver != nil {
+		chInfo := opts.Resolver.ResolveChannel(ctx, opts.Account, chID, "")
+		chName = chInfo.Name
+		chType = chInfo.ChannelType
+	} else {
+		chName, lastRead = c.fetchChannelInfo(ctx, userToken, chID)
+	}
 	res := ReadMessagesResult{
 		ChannelID:   chID,
 		ChannelName: chName,
+		ChannelType: chType,
+		ChannelURL:  ChannelURL(opts.Account.AccountMeta, chID),
 		ThreadTS:    threadTS,
 		LastRead:    lastRead,
 	}
-	var rawMsgs []SlackMessage
-	if threadTS != "" {
-		res.Mode = "thread"
-		var rep struct {
-			Messages []SlackMessage `json:"messages"`
-		}
-		rq := url.Values{"channel": {chID}, "ts": {threadTS}, "limit": {strconv.Itoa(limit)}}
-		if opts.Oldest != "" {
-			rq.Set("oldest", opts.Oldest)
-		}
-		if opts.Latest != "" {
-			rq.Set("latest", opts.Latest)
-		}
-		if err := c.doAPI(ctx, http.MethodGet, "/conversations.replies?"+rq.Encode(), userToken, &rep); err != nil {
-			return res, err
-		}
-		rawMsgs = rep.Messages
-	} else {
-		res.Mode = "history"
-		var hist struct {
-			Messages []SlackMessage `json:"messages"`
-		}
-		hq := url.Values{"channel": {chID}, "limit": {strconv.Itoa(limit)}}
-		if opts.Oldest != "" {
-			hq.Set("oldest", opts.Oldest)
-		}
-		if opts.Latest != "" {
-			hq.Set("latest", opts.Latest)
-		}
-		if err := c.doAPI(ctx, http.MethodGet, "/conversations.history?"+hq.Encode(), userToken, &hist); err != nil {
-			return res, err
-		}
-		rawMsgs = hist.Messages
+	mode, rawMsgs, err := c.fetchReadMessagesRaw(ctx, userToken, chID, threadTS, opts, limit)
+	res.Mode = mode
+	if err != nil {
+		return res, err
 	}
 
 	userCache := map[string]string{}
@@ -391,19 +390,7 @@ func (c *SlackClient) ReadMessages(ctx context.Context, userToken string, opts R
 		if queryLower != "" && !strings.Contains(strings.ToLower(m.Text), queryLower) {
 			continue
 		}
-		author := c.cachedUserName(ctx, userToken, m.User, m.Username, userCache)
-		res.Messages = append(res.Messages, EnrichedMessage{
-			ChannelID:   chID,
-			ChannelName: res.ChannelName,
-			User:        m.User,
-			AuthorName:  author,
-			TS:          m.TS,
-			ThreadTS:    m.ThreadTS,
-			Text:        m.Text,
-			Reactions:   m.Reactions,
-			ReplyCount:  m.ReplyCount,
-			LatestReply: m.LatestReply,
-		})
+		res.Messages = append(res.Messages, c.enrichReadMessage(ctx, userToken, chID, res.ChannelName, m, opts, userCache))
 	}
 	if res.Messages == nil {
 		res.Messages = []EnrichedMessage{}
@@ -411,9 +398,9 @@ func (c *SlackClient) ReadMessages(ctx context.Context, userToken string, opts R
 	return res, nil
 }
 
-func (c *SlackClient) searchMessages(ctx context.Context, userToken, query string, limit int) (ReadMessagesResult, error) {
+func (c *SlackClient) searchMessages(ctx context.Context, userToken string, opts ReadMessagesOpts, limit int) (ReadMessagesResult, error) {
 	q := url.Values{
-		"query":    {query},
+		"query":    {strings.TrimSpace(opts.Query)},
 		"count":    {strconv.Itoa(limit)},
 		"sort":     {"timestamp"},
 		"sort_dir": {"desc"},
@@ -442,15 +429,30 @@ func (c *SlackClient) searchMessages(ctx context.Context, userToken, query strin
 		Messages: make([]EnrichedMessage, 0, len(resp.Messages.Matches)),
 	}
 	for _, m := range resp.Messages.Matches {
+		if opts.Resolver != nil && opts.Resolver.store != nil && m.Channel.ID != "" && m.Channel.Name != "" {
+			_ = opts.Resolver.store.UpsertSlackChannel(CachedSlackChannel{
+				Account:   opts.Account.ID,
+				ChannelID: m.Channel.ID,
+				Name:      m.Channel.Name,
+			})
+		}
+		author := m.Username
+		if opts.Resolver != nil {
+			author = opts.Resolver.ResolveUserName(ctx, opts.Account, m.User, m.Username)
+		}
+		text := m.Text
+		if opts.Resolver != nil {
+			text = opts.Resolver.ResolveTextMentions(ctx, opts.Account, m.Text)
+		}
 		out.Messages = append(out.Messages, EnrichedMessage{
 			ChannelID:   m.Channel.ID,
 			ChannelName: m.Channel.Name,
 			User:        m.User,
-			AuthorName:  m.Username,
+			AuthorName:  author,
 			TS:          m.TS,
 			ThreadTS:    m.ThreadTS,
-			Text:        m.Text,
-			Permalink:   m.Permalink,
+			Text:        text,
+			Permalink:   cmp.Or(m.Permalink, MessagePermalink(opts.Account.AccountMeta, m.Channel.ID, m.TS, m.ThreadTS)),
 		})
 	}
 	return out, nil
@@ -566,40 +568,6 @@ func (c *SlackClient) fetchPermalink(ctx context.Context, userToken, channelID, 
 	return res.Permalink
 }
 
-func (c *SlackClient) fetchChannelInfo(ctx context.Context, userToken, channelID string) (name, lastRead string) {
-	var res struct {
-		Channel struct {
-			Name     string `json:"name"`
-			LastRead string `json:"last_read"`
-		} `json:"channel"`
-	}
-	q := url.Values{"channel": {channelID}}
-	if err := c.doAPI(ctx, http.MethodGet, "/conversations.info?"+q.Encode(), userToken, &res); err != nil {
-		return "", ""
-	}
-	return res.Channel.Name, res.Channel.LastRead
-}
-
-func (c *SlackClient) fetchUserName(ctx context.Context, userToken, userID string) string {
-	if userID == "" {
-		return ""
-	}
-	var res struct {
-		User struct {
-			Name    string `json:"name"`
-			Profile struct {
-				DisplayName string `json:"display_name"`
-				RealName    string `json:"real_name"`
-			} `json:"profile"`
-		} `json:"user"`
-	}
-	q := url.Values{"user": {userID}}
-	if err := c.doAPI(ctx, http.MethodGet, "/users.info?"+q.Encode(), userToken, &res); err != nil {
-		return ""
-	}
-	return cmp.Or(res.User.Profile.DisplayName, res.User.Profile.RealName, res.User.Name)
-}
-
 // FormatTaskPrompt builds the task prompt delivered to `plugin.action.spawn`.
 func FormatTaskPrompt(account string, ev ReactionEvent, msg FetchedMessage, ch ChannelMapping, em EmojiMapping) string {
 	var b strings.Builder
@@ -634,7 +602,11 @@ func FormatTaskPrompt(account string, ev ReactionEvent, msg FetchedMessage, ch C
 	chanName := cmp.Or(msg.ChannelName, ch.ChannelName)
 	var meta []string
 	if chanName != "" && chanName != ev.ChannelID {
-		fmt.Fprintf(&b, " in #%s", chanName)
+		if strings.HasPrefix(chanName, "@") {
+			fmt.Fprintf(&b, " in %s", chanName)
+		} else {
+			fmt.Fprintf(&b, " in #%s", strings.TrimPrefix(chanName, "#"))
+		}
 		meta = append(meta, "`"+ev.ChannelID+"`")
 	} else {
 		fmt.Fprintf(&b, " in channel `%s`", ev.ChannelID)

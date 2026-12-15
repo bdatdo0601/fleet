@@ -32,12 +32,13 @@ var uiFiles embed.FS
 
 // PluginServer hosts HTTP, SSE, MCP, webhook, and standalone Web UI routes for builtin:slacker.
 type PluginServer struct {
-	store   *Store
-	slack   *SlackClient
-	hub     *ListenerHub
-	version string
-	nowFn   func() time.Time
-	mux     *http.ServeMux
+	store    *Store
+	slack    *SlackClient
+	hub      *ListenerHub
+	resolver *IdentityResolver
+	version  string
+	nowFn    func() time.Time
+	mux      *http.ServeMux
 }
 
 // NewPluginServer builds a PluginServer wired to store, slack client, and listener hub.
@@ -48,16 +49,31 @@ func NewPluginServer(store *Store, slack *SlackClient, hub *ListenerHub, ver str
 	if hub == nil {
 		hub = NewListenerHub(store, slack, nil, nil, nil, 0)
 	}
+	res := hub.resolver
+	if res == nil {
+		res = NewIdentityResolver(store, slack)
+	}
 	ps := &PluginServer{
-		store:   store,
-		slack:   slack,
-		hub:     hub,
-		version: cmp.Or(strings.TrimSpace(ver), version.Version, "dev"),
-		nowFn:   time.Now,
-		mux:     http.NewServeMux(),
+		store:    store,
+		slack:    slack,
+		hub:      hub,
+		resolver: res,
+		version:  cmp.Or(strings.TrimSpace(ver), version.Version, "dev"),
+		nowFn:    time.Now,
+		mux:      http.NewServeMux(),
 	}
 	ps.registerRoutes()
 	return ps
+}
+
+func (s *PluginServer) identityResolver() *IdentityResolver {
+	if s.resolver != nil {
+		return s.resolver
+	}
+	if s.hub != nil && s.hub.resolver != nil {
+		return s.hub.resolver
+	}
+	return NewIdentityResolver(s.store, s.slack)
 }
 
 // Handler returns the HTTP handler for PluginServer, enforcing X-Fleet-Identity on UI/API routes when configured.
@@ -561,6 +577,9 @@ func (s *PluginServer) handleAPIVerifyAccount(w http.ResponseWriter, r *http.Req
 		meta.AuthorizedUser = cmp.Or(meta.AuthorizedUser, res.User)
 		meta.TeamID = cmp.Or(meta.TeamID, res.TeamID)
 		meta.TeamName = cmp.Or(meta.TeamName, res.Team)
+		if res.URL != "" {
+			meta.TeamURL = cmp.Or(NormalizeTeamURL(res.URL), meta.TeamURL)
+		}
 	}
 	if rt.Tokens.BotToken != "" {
 		res, bErr := s.slack.AuthTest(r.Context(), rt.Tokens.BotToken)
@@ -581,6 +600,7 @@ func (s *PluginServer) handleAPIVerifyAccount(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.identityResolver().CacheAccountIdentities(meta)
 	s.hub.TriggerReconcile()
 	rt.AccountMeta = meta
 	writeJSON(w, http.StatusOK, map[string]any{"account": rt.View()})

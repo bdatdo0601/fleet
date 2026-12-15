@@ -60,8 +60,8 @@ func messagingMCPTools() []mcpToolSpec {
 				"type": "object",
 				"properties": map[string]any{
 					"account":   map[string]any{"type": "string", "description": "Optional Slack account ID."},
-					"channel":   map[string]any{"type": "string", "description": "Channel ID (e.g. C123) or #channel-name."},
-					"thread_ts": map[string]any{"type": "string", "description": "Optional thread root timestamp."},
+					"channel":   map[string]any{"type": "string", "description": "Channel ID (e.g. C123), #channel-name, @username (DM), or Slack channel/message/thread URL."},
+					"thread_ts": map[string]any{"type": "string", "description": "Optional thread root timestamp (extracted automatically when channel is a Slack thread/message URL)."},
 					"query":     map[string]any{"type": "string", "description": "Optional search/filter text."},
 					"oldest":    map[string]any{"type": "string", "description": "Optional oldest Slack timestamp."},
 					"limit":     map[string]any{"type": "integer", "description": "Max messages to return (default 20, max 100)."},
@@ -77,9 +77,9 @@ func messagingMCPTools() []mcpToolSpec {
 				"required": []string{"channel", "text"},
 				"properties": map[string]any{
 					"account":   map[string]any{"type": "string", "description": "Optional Slack account ID."},
-					"channel":   map[string]any{"type": "string", "description": "Target channel ID or #channel-name."},
+					"channel":   map[string]any{"type": "string", "description": "Target channel ID, #channel-name, @username (DM), or Slack channel/message/thread URL."},
 					"text":      map[string]any{"type": "string", "description": "Slack message text."},
-					"thread_ts": map[string]any{"type": "string", "description": "Optional thread_ts to reply in thread."},
+					"thread_ts": map[string]any{"type": "string", "description": "Optional thread_ts to reply in thread (extracted automatically when channel is a Slack thread/message URL)."},
 				},
 			},
 		},
@@ -88,11 +88,11 @@ func messagingMCPTools() []mcpToolSpec {
 			Description: "Add an emoji reaction to a Slack message (requires reactions:write scope).",
 			InputSchema: map[string]any{
 				"type":     "object",
-				"required": []string{"channel", "timestamp", "emoji"},
+				"required": []string{"channel", "emoji"},
 				"properties": map[string]any{
 					"account":   map[string]any{"type": "string", "description": "Optional Slack account ID."},
-					"channel":   map[string]any{"type": "string", "description": "Channel ID or #channel-name."},
-					"timestamp": map[string]any{"type": "string", "description": "Target message Slack timestamp (ts)."},
+					"channel":   map[string]any{"type": "string", "description": "Channel ID, #channel-name, @username (DM), or Slack message/thread URL."},
+					"timestamp": map[string]any{"type": "string", "description": "Target message Slack timestamp (ts); optional when channel is a Slack message permalink URL."},
 					"emoji":     map[string]any{"type": "string", "description": "Emoji name (e.g. white_check_mark or eyes)."},
 				},
 			},
@@ -122,13 +122,13 @@ func configMCPTools() []mcpToolSpec {
 		},
 		{
 			Name:        "set_channel_mapping",
-			Description: "Admin only: create or update a Slack channel mapping (spawn devices, default harness, repo_path, policy, reaction emojis, and per-device ACLs). Accepts channel ID or #channel-name.",
+			Description: "Admin only: create or update a Slack channel mapping (spawn devices, default harness, repo_path, policy, reaction emojis, and per-device ACLs). Accepts channel ID, #channel-name, or Slack URL.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"channel"},
 				"properties": map[string]any{
 					"account":          map[string]any{"type": "string", "description": "Slack account ID (default resolved automatically if unambiguous)."},
-					"channel":          map[string]any{"type": "string", "description": "Channel ID (C...) or #channel-name."},
+					"channel":          map[string]any{"type": "string", "description": "Channel ID (C...), #channel-name, or Slack channel/message URL."},
 					"channel_name":     map[string]any{"type": "string", "description": "Optional display name."},
 					"enabled":          map[string]any{"type": "boolean", "description": "Enable/disable channel dispatch & ACLs (default true)."},
 					"devices":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Target Fleet devices for spawns."},
@@ -154,7 +154,7 @@ func configMCPTools() []mcpToolSpec {
 				"required": []string{"channel"},
 				"properties": map[string]any{
 					"account": map[string]any{"type": "string", "description": "Optional Slack account ID."},
-					"channel": map[string]any{"type": "string", "description": "Channel ID or #channel-name."},
+					"channel": map[string]any{"type": "string", "description": "Channel ID, #channel-name, or Slack channel URL."},
 				},
 			},
 		},
@@ -276,85 +276,6 @@ func (s *PluginServer) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *PluginServer) resolveAccount(accountHint, channelID string) (AccountRuntime, error) {
-	metas, err := s.store.ListAccounts()
-	if err != nil {
-		return AccountRuntime{}, err
-	}
-	runtimes := MergeAccountRuntimes(metas, s.hub.TokensSnapshot())
-	if len(runtimes) == 0 {
-		return AccountRuntime{}, newSlackerErr("no Slack accounts configured", 400)
-	}
-	byID := make(map[string]AccountRuntime, len(runtimes))
-	for _, rt := range runtimes {
-		byID[rt.ID] = rt
-	}
-	if strings.TrimSpace(accountHint) != "" {
-		id, err := NormalizeAccountID(accountHint)
-		if err != nil {
-			return AccountRuntime{}, err
-		}
-		rt, ok := byID[id]
-		if !ok {
-			return AccountRuntime{}, newSlackerErr(fmt.Sprintf("unknown Slack account %q", id), 404)
-		}
-		return rt, nil
-	}
-	if channelID != "" {
-		channels, _ := s.store.ListChannels("")
-		var matched []AccountRuntime
-		seen := map[string]bool{}
-		for _, ch := range channels {
-			if ch.ChannelID == channelID || strings.EqualFold(ch.ChannelName, strings.TrimPrefix(channelID, "#")) {
-				if rt, ok := byID[ch.Account]; ok && !seen[rt.ID] {
-					seen[rt.ID] = true
-					matched = append(matched, rt)
-				}
-			}
-		}
-		if len(matched) == 1 {
-			return matched[0], nil
-		}
-	}
-	if len(runtimes) == 1 {
-		return runtimes[0], nil
-	}
-	if rt, ok := byID[DefaultAccountID]; ok {
-		return rt, nil
-	}
-	return AccountRuntime{}, newSlackerErr("multiple Slack accounts configured; specify account", 400)
-}
-
-func (s *PluginServer) resolveChannelInput(ctx context.Context, rt AccountRuntime, rawChannel string) (chID string, mapped *ChannelMapping, err error) {
-	clean := strings.TrimSpace(rawChannel)
-	if clean == "" {
-		return "", nil, newSlackerErr("channel is required", 400)
-	}
-	if ch, ok, fErr := s.store.FindChannel(rt.ID, clean); fErr == nil && ok {
-		return ch.ChannelID, &ch, nil
-	}
-	targetName := strings.TrimPrefix(strings.ToLower(clean), "#")
-	if channels, lErr := s.store.ListChannels(rt.ID); lErr == nil {
-		for i := range channels {
-			if strings.EqualFold(channels[i].ChannelName, targetName) {
-				ch := channels[i]
-				return ch.ChannelID, &ch, nil
-			}
-		}
-	}
-	if rt.Tokens.UserToken != "" {
-		resolvedID, _, rErr := s.slack.ResolveChannelID(ctx, rt.Tokens.UserToken, clean)
-		if rErr != nil {
-			return "", nil, rErr
-		}
-		if ch, ok, fErr := s.store.FindChannel(rt.ID, resolvedID); fErr == nil && ok {
-			return resolvedID, &ch, nil
-		}
-		return resolvedID, nil, nil
-	}
-	return clean, nil, nil
-}
-
 func callerCanAccessChannel(caller mcpCaller, ch *ChannelMapping, needSend bool) error {
 	if caller.IsAdmin {
 		return nil
@@ -471,6 +392,7 @@ func (s *PluginServer) mcpListChannels(ctx context.Context, caller mcpCaller, ar
 		}
 		mapped = append(mapped, ch)
 	}
+	mapped = s.enrichChannelMappings(mapped)
 	resp := map[string]any{
 		"mapped_channels": mapped,
 	}
@@ -486,6 +408,10 @@ func (s *PluginServer) mcpListChannels(ctx context.Context, caller mcpCaller, ar
 		if lErr != nil {
 			return nil, lErr
 		}
+		s.identityResolver().CacheChannelList(rt.ID, live)
+		for i := range live {
+			live[i].ChannelURL = ChannelURL(rt.AccountMeta, live[i].ID)
+		}
 		resp["account"] = rt.ID
 		resp["channels"] = live
 	}
@@ -494,7 +420,7 @@ func (s *PluginServer) mcpListChannels(ctx context.Context, caller mcpCaller, ar
 
 func (s *PluginServer) mcpReadMessages(ctx context.Context, caller mcpCaller, args map[string]any) (any, error) {
 	acctArg := strArg(args, "account")
-	rawCh := strArg(args, "channel")
+	rawCh := cmp.Or(strArg(args, "channel"), strArg(args, "url"), strArg(args, "link"))
 	query := strArg(args, "query")
 	threadTS := strArg(args, "thread_ts")
 	oldest := strArg(args, "oldest")
@@ -509,13 +435,17 @@ func (s *PluginServer) mcpReadMessages(ctx context.Context, caller mcpCaller, ar
 	}
 	var chID string
 	var chMap *ChannelMapping
+	var ref SlackRef
 	if strings.TrimSpace(rawCh) != "" {
-		chID, chMap, err = s.resolveChannelInput(ctx, rt, rawCh)
+		chID, chMap, ref, err = s.resolveChannelInput(ctx, rt, rawCh)
 		if err != nil {
 			return nil, err
 		}
 		if err := callerCanAccessChannel(caller, chMap, false); err != nil {
 			return nil, err
+		}
+		if threadTS == "" {
+			threadTS = cmp.Or(ref.ThreadTS, ref.MessageTS)
 		}
 	} else if !caller.IsAdmin {
 		return nil, newSlackerErr("channel is required for managed devices", 403)
@@ -524,6 +454,8 @@ func (s *PluginServer) mcpReadMessages(ctx context.Context, caller mcpCaller, ar
 		return nil, newSlackerErr(fmt.Sprintf("account %q has no user_token configured", rt.ID), 400)
 	}
 	res, err := s.slack.ReadMessages(ctx, rt.Tokens.UserToken, ReadMessagesOpts{
+		Account:   rt,
+		Resolver:  s.identityResolver(),
 		ChannelID: chID,
 		ThreadTS:  threadTS,
 		Query:     query,
@@ -534,12 +466,15 @@ func (s *PluginServer) mcpReadMessages(ctx context.Context, caller mcpCaller, ar
 		return nil, err
 	}
 	res.Account = rt.ID
+	if chMap != nil && res.ChannelName == "" {
+		res.ChannelName = chMap.ChannelName
+	}
 	return res, nil
 }
 
 func (s *PluginServer) mcpSendMessage(ctx context.Context, caller mcpCaller, args map[string]any) (any, error) {
 	acctArg := strArg(args, "account")
-	rawCh := strArg(args, "channel")
+	rawCh := cmp.Or(strArg(args, "channel"), strArg(args, "url"), strArg(args, "link"))
 	text := strArg(args, "text")
 	threadTS := strArg(args, "thread_ts")
 	if strings.TrimSpace(rawCh) == "" || strings.TrimSpace(text) == "" {
@@ -549,7 +484,7 @@ func (s *PluginServer) mcpSendMessage(ctx context.Context, caller mcpCaller, arg
 	if err != nil {
 		return nil, err
 	}
-	chID, chMap, err := s.resolveChannelInput(ctx, rt, rawCh)
+	chID, chMap, ref, err := s.resolveChannelInput(ctx, rt, rawCh)
 	if err != nil {
 		return nil, err
 	}
@@ -558,6 +493,9 @@ func (s *PluginServer) mcpSendMessage(ctx context.Context, caller mcpCaller, arg
 	}
 	if chMap == nil && !rt.AllowUnmappedSend {
 		return nil, newSlackerErr(fmt.Sprintf("channel %q is not mapped on account %q (map it with set_channel_mapping or enable allow_unmapped_send)", chID, rt.ID), 403)
+	}
+	if threadTS == "" {
+		threadTS = cmp.Or(ref.ThreadTS, ref.MessageTS)
 	}
 	tok := cmp.Or(rt.Tokens.BotToken, rt.Tokens.UserToken)
 	if tok == "" {
@@ -568,24 +506,36 @@ func (s *PluginServer) mcpSendMessage(ctx context.Context, caller mcpCaller, arg
 		return nil, err
 	}
 	posted.Account = rt.ID
+	chInfo := s.identityResolver().ResolveChannel(ctx, rt, chID, "")
+	chName := chInfo.Name
+	if chName == "" && chMap != nil {
+		chName = chMap.ChannelName
+	}
+	posted.ChannelName = chName
+	posted.ChannelURL = ChannelURL(rt.AccountMeta, chID)
+	posted.Permalink = cmp.Or(posted.Permalink, MessagePermalink(rt.AccountMeta, chID, posted.TS, posted.ThreadTS))
 	return posted, nil
 }
 
 func (s *PluginServer) mcpAddReaction(ctx context.Context, caller mcpCaller, args map[string]any) (any, error) {
 	acctArg := strArg(args, "account")
-	rawCh := strArg(args, "channel")
+	rawCh := cmp.Or(strArg(args, "channel"), strArg(args, "url"), strArg(args, "link"))
 	ts := strArg(args, "timestamp")
 	emoji := NormalizeEmoji(strArg(args, "emoji"))
-	if strings.TrimSpace(rawCh) == "" || strings.TrimSpace(ts) == "" || emoji == "" {
-		return nil, newSlackerErr("channel, timestamp, and emoji are required", 400)
+	if strings.TrimSpace(rawCh) == "" || emoji == "" {
+		return nil, newSlackerErr("channel and emoji are required", 400)
 	}
 	rt, err := s.resolveAccount(acctArg, rawCh)
 	if err != nil {
 		return nil, err
 	}
-	chID, chMap, err := s.resolveChannelInput(ctx, rt, rawCh)
+	chID, chMap, ref, err := s.resolveChannelInput(ctx, rt, rawCh)
 	if err != nil {
 		return nil, err
+	}
+	ts = cmp.Or(ts, ref.MessageTS)
+	if strings.TrimSpace(ts) == "" {
+		return nil, newSlackerErr("timestamp is required (or pass a Slack message permalink URL in channel)", 400)
 	}
 	if err := callerCanAccessChannel(caller, chMap, true); err != nil {
 		return nil, err
@@ -600,7 +550,21 @@ func (s *PluginServer) mcpAddReaction(ctx context.Context, caller mcpCaller, arg
 	if err := s.slack.AddReaction(ctx, tok, chID, ts, emoji); err != nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true, "account": rt.ID, "channel": chID, "timestamp": ts, "emoji": emoji}, nil
+	chInfo := s.identityResolver().ResolveChannel(ctx, rt, chID, "")
+	chName := chInfo.Name
+	if chName == "" && chMap != nil {
+		chName = chMap.ChannelName
+	}
+	return map[string]any{
+		"ok":           true,
+		"account":      rt.ID,
+		"channel":      chID,
+		"channel_name": chName,
+		"channel_url":  ChannelURL(rt.AccountMeta, chID),
+		"permalink":    MessagePermalink(rt.AccountMeta, chID, ts, ref.ThreadTS),
+		"timestamp":    ts,
+		"emoji":        emoji,
+	}, nil
 }
 
 func (s *PluginServer) mcpListMappings(args map[string]any) (any, error) {
@@ -609,6 +573,7 @@ func (s *PluginServer) mcpListMappings(args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	channels = s.enrichChannelMappings(channels)
 	emojis, err := s.store.ListEmojis()
 	if err != nil {
 		return nil, err
@@ -662,7 +627,7 @@ func applyChannelMappingArgs(next *ChannelMapping, args map[string]any) {
 }
 
 func (s *PluginServer) mcpSetChannelMapping(ctx context.Context, args map[string]any) (any, error) {
-	rawCh := strArg(args, "channel")
+	rawCh := cmp.Or(strArg(args, "channel"), strArg(args, "url"), strArg(args, "link"))
 	if strings.TrimSpace(rawCh) == "" {
 		return nil, newSlackerErr("channel is required", 400)
 	}
@@ -670,7 +635,7 @@ func (s *PluginServer) mcpSetChannelMapping(ctx context.Context, args map[string
 	if err != nil {
 		return nil, err
 	}
-	chID, existing, err := s.resolveChannelInput(ctx, rt, rawCh)
+	chID, existing, ref, err := s.resolveChannelInput(ctx, rt, rawCh)
 	if err != nil {
 		return nil, err
 	}
@@ -686,29 +651,28 @@ func (s *PluginServer) mcpSetChannelMapping(ctx context.Context, args map[string
 			AllowAgentRead: true,
 			AllowAgentSend: true,
 		}
-		if !slackChannelIDRE.MatchString(rawCh) {
-			next.ChannelName = strings.TrimPrefix(strings.TrimSpace(rawCh), "#")
+		if ref.ChannelName != "" {
+			next.ChannelName = ref.ChannelName
 		}
 	}
 	if chName := strArg(args, "channel_name"); chName != "" {
 		next.ChannelName = chName
-	} else if next.ChannelName == "" && rt.Tokens.UserToken != "" {
-		if name, _ := s.slack.fetchChannelInfo(ctx, rt.Tokens.UserToken, chID); name != "" {
-			next.ChannelName = name
-		}
+	} else if next.ChannelName == "" {
+		next.ChannelName = s.identityResolver().ResolveChannel(ctx, rt, chID, "").Name
 	}
 	applyChannelMappingArgs(&next, args)
 	saved, err := s.store.UpsertChannel(next)
 	if err != nil {
 		return nil, err
 	}
+	saved.ChannelURL = ChannelURL(rt.AccountMeta, saved.ChannelID)
 	s.hub.emitTrackedPaths()
 	s.hub.TriggerReconcile()
 	return map[string]any{"channel": saved}, nil
 }
 
 func (s *PluginServer) mcpDeleteChannelMapping(ctx context.Context, args map[string]any) (any, error) {
-	rawCh := strArg(args, "channel")
+	rawCh := cmp.Or(strArg(args, "channel"), strArg(args, "url"), strArg(args, "link"))
 	if strings.TrimSpace(rawCh) == "" {
 		return nil, newSlackerErr("channel is required", 400)
 	}
@@ -716,9 +680,9 @@ func (s *PluginServer) mcpDeleteChannelMapping(ctx context.Context, args map[str
 	if err != nil {
 		return nil, err
 	}
-	chID, _, err := s.resolveChannelInput(ctx, rt, rawCh)
+	chID, _, ref, err := s.resolveChannelInput(ctx, rt, rawCh)
 	if err != nil {
-		chID = rawCh
+		chID = cmp.Or(ref.ChannelID, rawCh)
 	}
 	deleted, err := s.store.DeleteChannel(rt.ID, chID)
 	if err != nil {

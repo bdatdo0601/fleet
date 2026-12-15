@@ -21,6 +21,14 @@ func normalizeSlackerEvent(ev events.Event) events.Event {
 	if ev.Visibility == "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(ev.Type)), "slack.") {
 		ev.Visibility = "private"
 	}
+	if ev.URL == "" && ev.Payload != nil {
+		ev.URL = cmp.Or(strArg(ev.Payload, "permalink"), strArg(ev.Payload, "channel_url"))
+		if ev.URL == "" {
+			if conv, ok := ev.Payload["conversation"].(map[string]any); ok {
+				ev.URL = cmp.Or(strArg(conv, "permalink"), strArg(conv, "channel_url"))
+			}
+		}
+	}
 	if ev.Entity == nil && ev.Payload != nil {
 		acct := strArg(ev.Payload, "account")
 		chID := strArg(ev.Payload, "channel_id")

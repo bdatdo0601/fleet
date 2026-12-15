@@ -15,6 +15,8 @@ var manifestUserScopes = []string{
 	"mpim:history",
 	"channels:read",
 	"groups:read",
+	"im:read",
+	"mpim:read",
 	"users:read",
 	"chat:write",
 	"search:read",
