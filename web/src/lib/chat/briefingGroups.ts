@@ -69,6 +69,84 @@ function isSlackItem(title: string, subjectLower: string, groupKeyLower: string)
   );
 }
 
+function extractSlackChannelFromTitle(title: string) {
+  const clean = title.trim();
+  const hashIdx = clean.toLowerCase().indexOf(' in #');
+
+  if (hashIdx >= 0) {
+    const rest = clean.slice(hashIdx + 5).split(/[\s(),:]+/, 1)[0] || '';
+    const token = rest.replace(/^#+|[.,:]+$/g, '').trim();
+
+    if (token) {
+      return { key: `conv:slack:name:${token.toLowerCase()}`, label: `Slack · #${token}` };
+    }
+  }
+
+  return null;
+}
+
+function canonicalConvGroupKey(rawKey: string) {
+  const low = rawKey.trim().toLowerCase();
+
+  if (!low.startsWith('conv:')) {
+    return '';
+  }
+
+  const parts = low.split(':');
+
+  return parts.length >= 4 ? parts.slice(0, 4).join(':') : low;
+}
+
+function canonicalSlackGroupFromSubject(subjectLower: string) {
+  if (!subjectLower.startsWith('slack:')) {
+    return '';
+  }
+
+  const parts = subjectLower.split(':');
+
+  if (parts.length < 3 || !parts[2]) {
+    return '';
+  }
+
+  return `conv:slack:${parts[1] || 'default'}:${parts[2]}`;
+}
+
+function normalizeSlackGroupFields(
+  title: string,
+  subjectLower: string,
+  rawGroupKey: string,
+  rawGroupLabel: string
+) {
+  const convCanon = canonicalConvGroupKey(rawGroupKey);
+  const subjCanon = canonicalSlackGroupFromSubject(subjectLower);
+  const titleChannel = extractSlackChannelFromTitle(title);
+
+  let groupKey = rawGroupKey;
+
+  if (convCanon) {
+    groupKey = convCanon;
+  } else if (subjCanon) {
+    groupKey = subjCanon;
+  } else if (titleChannel) {
+    groupKey = titleChannel.key;
+  } else if (isGenericGroupValue(rawGroupKey)) {
+    groupKey = 'slack';
+  }
+
+  let groupLabel = rawGroupLabel;
+
+  if (
+    titleChannel &&
+    (isGenericGroupValue(rawGroupLabel) || rawGroupLabel.toLowerCase() === 'slack')
+  ) {
+    groupLabel = titleChannel.label;
+  } else if (isGenericGroupValue(rawGroupLabel)) {
+    groupLabel = 'Slack';
+  }
+
+  return { groupKey, groupLabel };
+}
+
 function normalizeGroupFields(raw: {
   category: string;
   title: string;
@@ -83,24 +161,72 @@ function normalizeGroupFields(raw: {
   let groupLabel = raw.groupLabel.trim();
 
   if (isInboxReviewItem(titleLower, category.toLowerCase(), groupKey.toLowerCase())) {
-    category = 'inbox_review';
-    groupKey = isGenericGroupValue(groupKey) ? 'inbox_review' : groupKey;
-    groupLabel = isGenericGroupValue(groupLabel) ? 'Inbox Review' : groupLabel;
-
-    return { category, groupKey, groupLabel };
+    return {
+      category: 'inbox_review',
+      groupKey: 'inbox_review',
+      groupLabel: 'Inbox Review',
+    };
   }
 
   if (isSlackItem(raw.title, subjectLower, groupKey.toLowerCase())) {
     category = 'slack';
-    groupKey = isGenericGroupValue(groupKey) ? 'slack' : groupKey;
-    groupLabel = isGenericGroupValue(groupLabel) ? 'Slack' : groupLabel;
+    const slackFields = normalizeSlackGroupFields(raw.title, subjectLower, groupKey, groupLabel);
+    groupKey = slackFields.groupKey;
+    groupLabel = slackFields.groupLabel;
   }
 
   return { category, groupKey, groupLabel };
 }
 
-export function briefLineForItem(item: Pick<BriefingItem, 'brief_line' | 'title'>) {
-  return (item.brief_line || item.title).trim() || item.title;
+function isGenericSlackTitle(text: string) {
+  return /^(Slack (message|mention|DM) in |Unmapped Slack reaction )/i.test(text.trim());
+}
+
+function cleanFirstSentence(text: string) {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+
+  if (!normalized) {
+    return '';
+  }
+
+  const match = normalized.match(/^(.{12,120}?[.!?])(?:\s|$)/);
+
+  return match ? match[1].trim() : normalized.slice(0, 120);
+}
+
+export function briefLineForItem(
+  item: Pick<BriefingItem, 'brief_line' | 'title' | 'summary' | 'group_label'>
+) {
+  const rawBrief = item.brief_line.trim();
+  const title = item.title.trim();
+  const summary = item.summary.replace(/\s+/g, ' ').trim();
+  const isInboxTitle = /^inbox item needs review:/i.test(title);
+  const effectiveRaw = rawBrief || title;
+
+  if (rawBrief && !isGenericSlackTitle(rawBrief) && !/^inbox item needs review:/i.test(rawBrief)) {
+    return rawBrief;
+  }
+
+  if (isInboxTitle) {
+    const fileName = title.replace(/^inbox item needs review:\s*/i, '').trim();
+    const hint = summary.replace(/^Reason:\s*/i, '').trim();
+
+    return hint ? `${fileName} — ${hint}` : fileName;
+  }
+
+  if (isGenericSlackTitle(effectiveRaw) && summary) {
+    return cleanFirstSentence(summary);
+  }
+
+  if (item.group_label.toLowerCase().startsWith('slack') && /^slack:\s*/i.test(effectiveRaw)) {
+    const stripped = effectiveRaw.replace(/^slack:\s*/i, '').trim();
+
+    if (stripped) {
+      return stripped;
+    }
+  }
+
+  return effectiveRaw || cleanFirstSentence(summary) || title;
 }
 
 export function decodeBriefingItem(
@@ -182,12 +308,29 @@ function fallbackGroupLabel(item: BriefingItem) {
   return (item.group_label || item.category || 'General').trim() || 'General';
 }
 
+function mergeableGroupBucketKey(item: BriefingItem) {
+  const rawKey = fallbackGroupKey(item);
+  const labelLower = fallbackGroupLabel(item).toLowerCase();
+
+  const specificLabel =
+    labelLower !== 'general' &&
+    labelLower !== 'other' &&
+    labelLower !== 'updates' &&
+    labelLower !== 'slack';
+
+  if (specificLabel && (rawKey.startsWith('conv:') || rawKey === 'slack' || rawKey === 'other')) {
+    return `label:${labelLower}`;
+  }
+
+  return `key:${rawKey}`;
+}
+
 export function partitionBriefingItems(items: BriefingItem[]) {
   const counts = new Map<string, number>();
 
   for (const item of items) {
-    const key = fallbackGroupKey(item);
-    counts.set(key, (counts.get(key) || 0) + 1);
+    const bucket = mergeableGroupBucketKey(item);
+    counts.set(bucket, (counts.get(bucket) || 0) + 1);
   }
 
   const hasMultiItemGroup = [...counts.values()].some((count) => count >= 2);
@@ -210,18 +353,19 @@ export function partitionBriefingItems(items: BriefingItem[]) {
       continue;
     }
 
-    const key = fallbackGroupKey(item);
-    let group = groupMap.get(key);
+    const bucket = mergeableGroupBucketKey(item);
+    const clearKey = fallbackGroupKey(item);
+    let group = groupMap.get(bucket);
 
     if (!group) {
       group = {
-        key,
+        key: clearKey,
         label: fallbackGroupLabel(item),
         items: [],
         openCount: 0,
         actionCount: 0,
       };
-      groupMap.set(key, group);
+      groupMap.set(bucket, group);
     }
 
     group.items.push(item);

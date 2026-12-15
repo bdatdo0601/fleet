@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -397,5 +398,120 @@ func TestBriefingSlackNameFormattingAndDeterministicAutoResolve(t *testing.T) {
 	}
 	if !slices.Contains([]string{WorkerLaneForeground, WorkerLaneBackground}, WorkerLaneForeground) {
 		t.Fatal("sanity check")
+	}
+}
+
+func TestBriefingChannelGroupingFallbackAndLegacyRecheck(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = "http://127.0.0.1:1"
+	cfg.APIKey = "sk-test"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC().Add(-5 * time.Hour)
+	baseISO := formatTimerUTC(base)
+
+	// Insert two Slack thread items in the same channel and one legacy generic-key Inbox Review item.
+	_, err := eng.store.UpsertDigestItem(DigestItem{
+		ID:               "dg-fpr-1",
+		Category:         "slack",
+		SuggestedChannel: "general",
+		Severity:         "warn",
+		Subject:          "slack:purplefish:C0FPR1:100.1",
+		Title:            "Slack message in #fillet-packet-review (purplefish)",
+		Summary:          "Completed 10% desc audit and split schedule values into Schedule 1 and Schedule 2.",
+		Status:           DigestStatusNotified,
+		ReadAt:           baseISO,
+		ReadSource:       "triage",
+		BriefingGroupKey: "conv:slack:purplefish:c0fpr1:100.1",
+		BriefingUrgency:  "action",
+		Bindings:         []TopicBinding{{Provider: "slack", Account: "purplefish", ChannelID: "C0FPR1", ChannelName: "fillet-packet-review"}},
+		CreatedAt:        baseISO,
+		UpdatedAt:        baseISO,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng.store.UpsertDigestItem(DigestItem{
+		ID:               "dg-fpr-2",
+		Category:         "slack",
+		SuggestedChannel: "general",
+		Severity:         "warn",
+		Subject:          "slack:purplefish:C0FPR1:200.1",
+		Title:            "Slack mention in #fillet-packet-review (purplefish)",
+		Summary:          "Need sign-off on updated packet mapping before release.",
+		Status:           DigestStatusNotified,
+		ReadAt:           baseISO,
+		ReadSource:       "triage",
+		BriefingGroupKey: "conv:slack:purplefish:c0fpr1:200.1",
+		BriefingUrgency:  "action",
+		Bindings:         []TopicBinding{{Provider: "slack", Account: "purplefish", ChannelID: "C0FPR1"}},
+		CreatedAt:        baseISO,
+		UpdatedAt:        baseISO,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng.store.UpsertDigestItem(DigestItem{
+		ID:               "dg-inb-1",
+		Category:         "other",
+		SuggestedChannel: "general",
+		Severity:         "warn",
+		Subject:          "inbox:taiwan",
+		Title:            "Inbox item needs review: Taiwan trip planning.md",
+		Summary:          "Reason: assistant_requested (route=todo, confidence=42%)",
+		Status:           DigestStatusNotified,
+		ReadAt:           baseISO,
+		ReadSource:       "triage",
+		BriefingGroupKey: "other",
+		BriefingUrgency:  "action",
+		CreatedAt:        baseISO,
+		UpdatedAt:        baseISO,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	board, err := eng.GetLiveBriefingBoard(time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]LiveBriefingItem, len(board.Items))
+	for _, it := range board.Items {
+		byID[it.DigestID] = it
+	}
+	if byID["dg-fpr-1"].GroupKey != "conv:slack:purplefish:c0fpr1" || byID["dg-fpr-2"].GroupKey != "conv:slack:purplefish:c0fpr1" {
+		t.Fatalf("expected thread keys normalized to channel key, got %q and %q", byID["dg-fpr-1"].GroupKey, byID["dg-fpr-2"].GroupKey)
+	}
+	if byID["dg-fpr-2"].GroupLabel != "Slack · #fillet-packet-review" {
+		t.Fatalf("expected readable Slack channel label parsed from title fallback, got %q", byID["dg-fpr-2"].GroupLabel)
+	}
+	if strings.HasPrefix(byID["dg-fpr-1"].BriefLine, "Slack message in ") || !strings.Contains(byID["dg-fpr-1"].BriefLine, "10% desc audit") {
+		t.Fatalf("expected generic Slack title replaced with concise summary, got %q", byID["dg-fpr-1"].BriefLine)
+	}
+	if strings.HasPrefix(strings.ToLower(byID["dg-inb-1"].BriefLine), "inbox item needs review") {
+		t.Fatalf("expected Inbox Review prefix stripped in brief_line, got %q", byID["dg-inb-1"].BriefLine)
+	}
+
+	// Verify due legacy rechecks (empty BriefingNextCheckAt, >2h old) enqueue a briefing_recheck inbox job.
+	eng.enqueueDueBriefingRechecks(context.Background(), formatTimerUTC(time.Now().UTC()))
+	queued, qErr := eng.store.ListInbox("", 5)
+	if qErr != nil || len(queued) == 0 {
+		t.Fatalf("expected legacy >2h items with empty next_check_at to enqueue briefing_recheck, got len=%d err=%v", len(queued), qErr)
+	}
+	if queued[0].Source != briefingRecheckSource {
+		t.Fatalf("expected source %q, got %q", briefingRecheckSource, queued[0].Source)
+	}
+
+	// Clearing by normalized channel group key clears both thread items at once.
+	cleared, afterClear, err := eng.ClearLiveBriefingBoard("group", "conv:slack:purplefish:c0fpr1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleared != 2 || afterClear.Counts.Total != 1 {
+		t.Fatalf("expected 2 channel items cleared leaving 1 item, cleared=%d counts=%+v", cleared, afterClear.Counts)
 	}
 }

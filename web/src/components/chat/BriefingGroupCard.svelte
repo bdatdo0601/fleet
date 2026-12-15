@@ -35,12 +35,12 @@
 
   let showAll = $state(false);
 
-  const visibleItems = $derived(showAll ? group.items : group.items.slice(0, 3));
+  const visibleItems = $derived(showAll ? group.items : group.items.slice(0, 4));
   const hiddenCount = $derived(Math.max(0, group.items.length - visibleItems.length));
 </script>
 
-<section class="border border-border-subtle rounded-[10px] bg-surface-2/20 p-2 flex flex-col gap-1.5 min-w-0">
-  <div class="flex items-center justify-between gap-2 min-w-0">
+<section class="rounded-[10px] border border-border-subtle bg-surface-2/20 overflow-hidden min-w-0">
+  <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-surface-alt/35 border-b border-border-subtle/60 min-w-0">
     <button
       type="button"
       class="flex items-center gap-1.5 min-w-0 flex-1 text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold text-xs"
@@ -54,13 +54,13 @@
       <span class="truncate">{group.label}</span>
       <Badge
         text={`${group.items.length}`}
-        variant={group.actionCount > 0 ? "warn" : "info"}
+        variant={group.actionCount > 0 ? "warn" : "neutral"}
       />
     </button>
 
     <button
       type="button"
-      class="btn px-2 py-[2px] text-[11px] shrink-0"
+      class="bg-transparent border-0 px-1.5 py-0.5 rounded-[5px] text-[11px] font-medium text-text-soft hover:text-text hover:bg-surface-alt cursor-pointer shrink-0"
       disabled={clearing}
       onclick={() => void onClearGroup(group.key)}
     >
@@ -69,7 +69,7 @@
   </div>
 
   {#if expanded}
-    <div class="flex flex-col gap-1.5 min-w-0">
+    <div class="flex flex-col divide-y divide-border-subtle/50 min-w-0">
       {#each visibleItems as item (item.digest_id)}
         <BriefingItemRow
           {item}
@@ -77,14 +77,15 @@
           {nowMs}
           busy={clearing || Boolean(busyIds[item.digest_id])}
           urgent={false}
+          standalone={false}
           {onAction}
         />
       {/each}
 
-      {#if hiddenCount > 0 || (showAll && group.items.length > 3)}
+      {#if hiddenCount > 0 || (showAll && group.items.length > 4)}
         <button
           type="button"
-          class="text-left px-1.5 py-0.5 rounded-[6px] bg-transparent border-0 cursor-pointer text-[11px] font-medium text-text-soft hover:text-text hover:bg-surface-alt"
+          class="text-left px-2.5 py-1.5 bg-transparent border-0 cursor-pointer text-[11px] font-medium text-text-soft hover:text-text hover:bg-surface-alt/40"
           onclick={() => {
             showAll = !showAll;
           }}
