@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { afterEach, describe, expect, it } from 'vitest';
-import { getStringProp, parseJsonObject } from '../../lib/decode';
+import { getNumberProp, getStringProp, parseJsonObject } from '../../lib/decode';
 import { appStore } from '../../lib/stores/app.svelte';
 import type { DigestItem } from '../../lib/types';
 import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
@@ -89,20 +89,21 @@ describe('InboxDigestSection mark all read', () => {
     expect(screen.queryByRole('button', { name: 'Mark all read' })).toBeNull();
   });
 
-  it('displays TriageToolbar, triage_note, held badge, and runs Triage / quick actions', async () => {
-    const futureHold = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+  it('displays TriageToolbar, triage_note, settling badge, and runs Triage / ignore_events actions', async () => {
+    const futureSettle = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
     let runCalls = 0;
     let lastAction = '';
+    let lastHours: number | undefined;
 
     const items: DigestItem[] = [
       {
         id: 'dg-tr-1',
-        title: 'Held CI warning',
+        title: 'Settling CI warning',
         summary: 'Flaky integration suite on staging',
         source: 'github',
         status: 'open',
         triage_note: 'Waiting for retry run',
-        hold_until: futureHold,
+        settle_until: futureSettle,
         updated_at: '2026-12-09T11:10:00Z',
       },
     ];
@@ -111,13 +112,13 @@ describe('InboxDigestSection mark all read', () => {
       http.get('/v1/assistant/triage/status', () =>
         HttpResponse.json({
           enabled: true,
-          max_holds: 4,
-          max_hold_hours: 6,
+          max_pending_digests: 10,
           last_run_at: '2026-12-09T11:00:00Z',
           reviewed_count: 3,
           direct_notified_count: 1,
           open_count: 1,
           settling_count: 2,
+          pending_digests_count: 2,
         })
       ),
       http.post('/v1/assistant/triage/run', () => {
@@ -127,12 +128,12 @@ describe('InboxDigestSection mark all read', () => {
           ok: true,
           status: {
             enabled: true,
-            max_holds: 4,
-            max_hold_hours: 6,
+            max_pending_digests: 10,
             last_run_at: '2026-12-09T11:15:00Z',
             reviewed_count: 1,
             open_count: 0,
             settling_count: 0,
+            pending_digests_count: 0,
           },
         });
       }),
@@ -158,10 +159,12 @@ describe('InboxDigestSection mark all read', () => {
       http.post('/v1/assistant/digest/:id/action', async ({ request }) => {
         const body = parseJsonObject(await request.text()) ?? {};
         lastAction = getStringProp(body, 'action');
+        lastHours = getNumberProp(body, 'hours', -1);
 
         return HttpResponse.json({
           ok: true,
           action: lastAction,
+          hours: lastHours,
           digest_id: 'dg-tr-1',
           channel_id: 'general',
           topic_id: 'top-new',
@@ -177,7 +180,7 @@ describe('InboxDigestSection mark all read', () => {
     render(InboxView, { props: { initialTab: 'digest' } });
 
     await screen.findByText('Triage: Waiting for retry run');
-    await screen.findByText(/Held until /);
+    await screen.findByText('Settling');
 
     await fireEvent.click(screen.getByRole('button', { name: 'More Triage actions' }));
     await fireEvent.click(screen.getByRole('menuitem', { name: /Run Triage sweep now/ }));
@@ -187,12 +190,13 @@ describe('InboxDigestSection mark all read', () => {
     });
     await screen.findByText('Triage sweep completed');
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Ignore Matching Events' }));
 
     await waitFor(() => {
-      expect(lastAction).toBe('done');
+      expect(lastAction).toBe('ignore_events');
+      expect(lastHours).toBe(4);
     });
-    await screen.findByText('Marked done');
+    await screen.findByText('Ignoring matching events for 4h');
 
     await fireEvent.click(screen.getByRole('button', { name: 'Triage' }));
     await screen.findByText('EDF Debounce');

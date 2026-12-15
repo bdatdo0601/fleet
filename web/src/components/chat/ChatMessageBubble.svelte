@@ -173,6 +173,12 @@
 
   const hasCopyText = $derived(displayContent.trim().length > 0);
 
+  const hasTriageBriefing = $derived(
+    !isUser &&
+      Array.isArray(message.widgets) &&
+      message.widgets.some((w) => w?.kind === 'triage_briefing')
+  );
+
   const widgetPartition = $derived.by(() =>
     partitionMessageWidgets(Array.isArray(message.widgets) ? message.widgets : [], isUser)
   );
@@ -392,7 +398,7 @@
     />
   {/if}
 
-  {#if isUser || displayContent.trim().length > 0}
+  {#if isUser || (!hasTriageBriefing && displayContent.trim().length > 0)}
     <ChatMarkdown content={displayContent} />
   {/if}
 

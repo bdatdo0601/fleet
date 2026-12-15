@@ -871,7 +871,7 @@ func (e *Engine) emitConversationReconcileAmbiguityEvent(
 }
 
 func (e *Engine) enqueueConversationAmbiguityEscalation(
-	ctx context.Context,
+	_ context.Context,
 	top Topic,
 	binding TopicBinding,
 	ev events.Event,
@@ -887,12 +887,6 @@ func (e *Engine) enqueueConversationAmbiguityEscalation(
 	last := e.lastConversationEscalate[top.ID]
 	e.routerMu.Unlock()
 	if !last.IsZero() && now.Sub(last) < convAmbiguityEscalationCooldown {
-		return
-	}
-	tCfg := normalizeEventTriageConfig(e.Config().Events.Triage)
-	if !e.allowTriageEscalation(tCfg.MaxEscalationsPerHour, now) {
-		_, _ = e.recordOpenDigest(ctx, top.ChannelID, cmp.Or(ev.Subject, binding.Subject, ev.Type), ev.Title, ev.Summary, "escalation_budget_deferred", []events.Event{ev}, ev.Severity)
-		e.appendSystemChannelNotice("events", "event:stream", "Deferred ambiguous conversation update to Event Digest — hourly triage escalation budget reached.")
 		return
 	}
 	readTool := cmp.Or(binding.ReadTool, e.pluginConversationReadTool(binding.Provider))

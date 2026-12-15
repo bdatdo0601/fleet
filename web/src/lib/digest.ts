@@ -75,46 +75,7 @@ function describeHandledDisposition(item: DigestItem, ch: string) {
   } satisfies DigestDispositionBadge;
 }
 
-function formatHeldUntilTime(raw?: string) {
-  if (!raw) {
-    return '';
-  }
-
-  const ts = Date.parse(raw);
-
-  if (Number.isNaN(ts) || ts <= Date.now()) {
-    return '';
-  }
-
-  const d = new Date(ts);
-
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
-
-function describeDefaultDisposition(
-  item: DigestItem,
-  isRead: boolean,
-  st: string,
-  heldUntil: string
-) {
-  const holdCount = item.hold_count ?? 0;
-
-  if (heldUntil) {
-    return {
-      label: holdCount > 0 ? `Held (x${holdCount}) until ${heldUntil}` : `Held until ${heldUntil}`,
-      variant: 'warn',
-      targetHash: undefined,
-    } satisfies DigestDispositionBadge;
-  }
-
-  if (holdCount > 0) {
-    return {
-      label: `Held (x${holdCount})`,
-      variant: 'warn',
-      targetHash: undefined,
-    } satisfies DigestDispositionBadge;
-  }
-
+function describeDefaultDisposition(item: DigestItem, isRead: boolean, st: string) {
   if (
     !isRead &&
     item.settle_until &&
@@ -144,7 +105,6 @@ function describeDefaultDisposition(
 export function describeDigestDisposition(item: DigestItem, isRead: boolean) {
   const st = (item.status || '').toLowerCase();
   const ch = item.escalated_channel || item.suggested_channel || 'general';
-  const heldUntil = formatHeldUntilTime(item.hold_until);
 
   switch (st) {
     case 'investigating':
@@ -163,6 +123,6 @@ export function describeDigestDisposition(item: DigestItem, isRead: boolean) {
     }
 
     default:
-      return describeDefaultDisposition(item, isRead, st, heldUntil);
+      return describeDefaultDisposition(item, isRead, st);
   }
 }

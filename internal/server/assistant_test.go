@@ -2506,13 +2506,23 @@ func TestAssistantInboxQueueAndCancelHTTPRoutes(t *testing.T) {
 	}
 
 	st, _, rawList := doRawReq(t, srv.URL+"/v1/assistant/inbox?status=queued&limit=10", http.MethodGet, "", nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawList), `"queued":1`) || !strings.Contains(string(rawList), "Queued item") {
+	if st != http.StatusOK || !strings.Contains(string(rawList), `"queued":1`) || !strings.Contains(string(rawList), `"workers":`) || !strings.Contains(string(rawList), "Queued item") {
 		t.Fatalf("GET /v1/assistant/inbox unexpected: %d %s", st, string(rawList))
 	}
 
 	st, _, rawCancel := doRawReq(t, fmt.Sprintf("%s/v1/assistant/inbox/%d/cancel", srv.URL, evQueued.ID), http.MethodPost, `{}`, nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawCancel), `"cancelled":true`) || !strings.Contains(string(rawCancel), `"status":"cancelled"`) {
 		t.Fatalf("POST /v1/assistant/inbox/{id}/cancel failed: %d %s", st, string(rawCancel))
+	}
+
+	st, _, rawRetry := doRawReq(t, fmt.Sprintf("%s/v1/assistant/inbox/%d/retry", srv.URL, evQueued.ID), http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawRetry), `"status":"queued"`) {
+		t.Fatalf("POST /v1/assistant/inbox/{id}/retry failed: %d %s", st, string(rawRetry))
+	}
+
+	st, _, rawStop := doRawReq(t, fmt.Sprintf("%s/v1/assistant/inbox/%d/stop", srv.URL, evQueued.ID), http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawStop), `"ok":true`) {
+		t.Fatalf("POST /v1/assistant/inbox/{id}/stop failed: %d %s", st, string(rawStop))
 	}
 
 	st, _, rawRepeat := doRawReq(t, fmt.Sprintf("%s/v1/assistant/inbox/%d/cancel", srv.URL, evQueued.ID), http.MethodPost, `{}`, nil, "")
@@ -2761,7 +2771,7 @@ func TestTriageAndEventRulesHTTPRoutes(t *testing.T) {
 
 	// 1. GET /v1/assistant/triage/status
 	st, _, rawStatus := doRawReq(t, srv.URL+"/v1/assistant/triage/status", http.MethodGet, "", nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawStatus), `"max_holds"`) {
+	if st != http.StatusOK || !strings.Contains(string(rawStatus), `"max_pending_digests"`) {
 		t.Fatalf("GET /v1/assistant/triage/status failed: %d %s", st, string(rawStatus))
 	}
 

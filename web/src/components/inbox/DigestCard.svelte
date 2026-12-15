@@ -3,11 +3,13 @@
   import { relTime } from "../../lib/api";
   import { describeDigestDisposition } from "../../lib/digest";
   import { sourceBadgeVariant } from "../../lib/inbox";
+  import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
   import type { DigestItem } from "../../lib/types";
   import Badge from "../Badge.svelte";
   import EventTraceTimeline from "../events/EventTraceTimeline.svelte";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
+  import IgnoreEventsButton from "./IgnoreEventsButton.svelte";
 
   interface Props {
     item: DigestItem;
@@ -17,12 +19,12 @@
     expanded?: boolean;
     onToggleExpanded?: () => void;
     onEscalate: (item: DigestItem, channel: string, note: string) => Promise<void>;
-    onMuteSimilar: (item: DigestItem) => Promise<void>;
+    onMuteSimilar?: (item: DigestItem) => Promise<void>;
     onMarkUnread: (item: DigestItem) => Promise<void>;
     onDigestAction?: (
       item: DigestItem,
-      action: "open_thread" | "investigate" | "done" | "snooze",
-      opts?: { snoozeHours?: number }
+      action: DigestActionKind,
+      opts?: { hours?: number }
     ) => Promise<void>;
     onNavigate: (hash: string) => void;
   }
@@ -180,25 +182,12 @@
       const items: ActionSplitItem[] = [];
 
       if (actionHandler && !isHandled) {
-        items.push(
-          {
-            id: "done",
-            label: "Done",
-            onSelect: () => actionHandler(item, "done"),
-          },
-          {
-            id: "snooze",
-            label: "Snooze 4h",
-            onSelect: () => actionHandler(item, "snooze", { snoozeHours: 4 }),
-          }
-        );
+        items.push({
+          id: "done",
+          label: "Done",
+          onSelect: () => actionHandler(item, "done"),
+        });
       }
-
-      items.push({
-        id: "mute-similar",
-        label: "Mute similar",
-        onSelect: () => onMuteSimilar(item),
-      });
 
       return {
         label: "Mark unread",
@@ -208,18 +197,7 @@
     }
 
     if (actionHandler && !isHandled) {
-      const items: ActionSplitItem[] = [
-        {
-          id: "snooze",
-          label: "Snooze 4h",
-          onSelect: () => actionHandler(item, "snooze", { snoozeHours: 4 }),
-        },
-        {
-          id: "mute-similar",
-          label: "Mute similar",
-          onSelect: () => onMuteSimilar(item),
-        },
-      ];
+      const items: ActionSplitItem[] = [];
 
       if (canMarkUnread) {
         items.push({
@@ -236,14 +214,16 @@
       };
     }
 
-    const emptyItems: ActionSplitItem[] = [];
-
-    return {
-      label: "Mute similar",
-      items: emptyItems,
-      onPrimary: () => onMuteSimilar(item),
-    };
+    return null;
   });
+
+  function handleIgnoreEvents(hours: number) {
+    if (onDigestAction) {
+      return onDigestAction(item, "ignore_events", { hours });
+    }
+
+    return onMuteSimilar?.(item);
+  }
 
 </script>
 
@@ -319,12 +299,15 @@
         items={openActionConfig.items}
         onPrimary={openActionConfig.onPrimary}
       />
-      <ActionSplitButton
-        label={resolveActionConfig.label}
-        disabled={busy}
-        items={resolveActionConfig.items}
-        onPrimary={resolveActionConfig.onPrimary}
-      />
+      {#if resolveActionConfig}
+        <ActionSplitButton
+          label={resolveActionConfig.label}
+          disabled={busy}
+          items={resolveActionConfig.items}
+          onPrimary={resolveActionConfig.onPrimary}
+        />
+      {/if}
+      <IgnoreEventsButton disabled={busy} onIgnore={handleIgnoreEvents} />
       <button
         type="button"
         class="btn btn-sm"

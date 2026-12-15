@@ -40,17 +40,33 @@ describe('ChatTriageBriefingCard', () => {
           });
         }
 
-        if (action === 'snooze') {
+        if (action === 'ignore_events') {
           return HttpResponse.json({
             ok: true,
             action,
+            hours: Number(body.hours ?? 4),
             digest_id: id,
-            hold_until: '2026-12-12T22:00:00Z',
           });
         }
 
         return HttpResponse.json({ ok: true, action, digest_id: id });
-      })
+      }),
+      http.get('/v1/assistant/digest/:id/trace', () =>
+        HttpResponse.json({
+          decisions: [
+            {
+              id: 7,
+              stage: 'notify',
+              outcome: 'notify',
+              actor_type: 'jev',
+              actor_id: 'notify_gate',
+              reason: 'actionability: user needs to reply',
+              channel_id: 'general',
+              created_at: '2026-12-12T20:00:00Z',
+            },
+          ],
+        })
+      )
     );
 
     const onFocusTopic = vi.fn();
@@ -86,8 +102,17 @@ describe('ChatTriageBriefingCard', () => {
       },
     });
 
+    await screen.findByText('Triage Briefing');
+    expect(screen.queryByText('Triage Briefing (2 items)')).toBeNull();
+    expect(screen.queryByText('info')).toBeNull();
+    await screen.findByText('warn');
     await screen.findByText('PR #77 review needed');
     await screen.findByText('Team lunch thread');
+
+    const traceBtns = screen.getAllByRole('button', { name: 'Trace' });
+    expect(traceBtns).toHaveLength(2);
+    await fireEvent.click(traceBtns[0]);
+    await screen.findByText('actionability: user needs to reply');
 
     const openBtns = screen.getAllByRole('button', { name: 'Open thread' });
     expect(openBtns).toHaveLength(2);
@@ -103,14 +128,15 @@ describe('ChatTriageBriefingCard', () => {
     await fireEvent.click(slugBtn);
     expect(onFocusTopic).toHaveBeenCalledTimes(2);
 
-    const doneBtns = screen.getAllByRole('button', { name: 'Done' });
-    expect(doneBtns).toHaveLength(1);
-    await fireEvent.click(doneBtns[0]);
+    const ignoreBtns = screen.getAllByRole('button', { name: 'Ignore Matching Events' });
+    expect(ignoreBtns).toHaveLength(1);
+    await fireEvent.click(ignoreBtns[0]);
 
     await waitFor(() => {
       expect(captured).toHaveLength(2);
     });
-    expect(captured[1]).toEqual({ id: 'dg-brief-2', action: 'done', message_id: 901 });
-    await screen.findByText('Done');
+    expect(captured[1]).toEqual({ id: 'dg-brief-2', action: 'ignore_events', message_id: 901 });
+    await screen.findByText('Ignored');
+    expect(screen.queryByText('Picking spot for Friday.')).toBeNull();
   });
 });

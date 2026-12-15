@@ -34,6 +34,8 @@ const (
 	defaultQuietPrepMaxToolRounds  = 4
 	defaultDelegatedMaxToolRounds  = 20
 	maxConcurrentWorkers           = 8
+	maxBackgroundWorkers           = 4
+	maxInboxTransientRetries       = 2
 	maxParallelToolCalls           = 12
 	maxConcurrentLocalCompute      = 2
 
@@ -290,7 +292,9 @@ type Engine struct {
 	streamLearnFailStreak    int
 	triageMu                 sync.Mutex
 	triageLastSweepAt        time.Time
-	triageEscalations        []time.Time
+	triageRetryCounts        map[string]int
+	loudPingMu               sync.Mutex
+	recentLoudPings          []time.Time
 	mutesMigrated            bool
 	eventStream              *eventStream
 
@@ -459,6 +463,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		outboxInFlight:       make(map[int64]bool),
 		outboxDeferredLogged: make(map[int64]bool),
 		outboxRetryAfter:     make(map[int64]time.Time),
+		triageRetryCounts:    make(map[string]int),
 	}
 	e.llm.acquireLocal = e.acquireLocalCompute
 	e.llm.onCall = e.recordInferenceCall
@@ -2013,28 +2018,18 @@ func (e *Engine) CancelTopicRun(channelID, topicID string, clearQueued bool) (bo
 	return ok, cancelledQueued, nil
 }
 
-func (e *Engine) busyRunKeysSnapshot() (map[string]struct{}, int) {
-	e.runMu.Lock()
-	defer e.runMu.Unlock()
-	busy := make(map[string]struct{}, len(e.activeRuns))
-	for k := range e.activeRuns {
-		busy[k] = struct{}{}
-	}
-	return busy, len(e.activeRuns)
-}
-
 func (e *Engine) runWorker(ctx context.Context) {
 	defer e.wg.Done()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		busy, activeCount := e.busyRunKeysSnapshot()
-		if activeCount >= maxConcurrentWorkers {
+		busy, pool := e.busyRunKeysAndPoolSnapshot()
+		if pool.ActiveTotal >= maxConcurrentWorkers {
 			e.waitWorkerWake(ctx)
 			continue
 		}
-		ev, err := e.store.ClaimNextInbox(busy)
+		ev, err := e.store.ClaimNextInboxWithLimits(busy, pool.ActiveBackground < maxBackgroundWorkers)
 		if err != nil || ev == nil {
 			e.waitWorkerWake(ctx)
 			continue
@@ -2146,19 +2141,7 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 			e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: finalTopic})
 			e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID, Data: map[string]any{"id": ev.ID, "status": "cancelled"}})
 		default:
-			e.warnErr("finish inbox failed", e.store.FinishInbox(ev.ID, "failed", runErr.Error()), "event_id", ev.ID)
-			e.warnErr("finish run failed", e.store.FinishRunByInboxEvent(ev.ID, RunStatusFailed), "event_id", ev.ID)
-			removedRun, _ := e.clearActiveRunByEvent(ev.ID)
-			finalTopic := cmp.Or(removedRun.TopicID, ev.TopicID)
-			e.publishEvent(StreamEvent{
-				Type:      "run.ended",
-				RunID:     cmp.Or(removedRun.RunID, runID),
-				ChannelID: ev.ChannelID,
-				TopicID:   finalTopic,
-				Data:      map[string]any{"status": "error", "error": runErr.Error(), "event_id": ev.ID},
-			})
-			e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: finalTopic})
-			e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID, Data: map[string]any{"id": ev.ID, "status": "failed"}})
+			terminalStatus = e.handleInboxTurnError(ev, runID, triggerPayload, runErr)
 		}
 	})
 }
@@ -2208,6 +2191,9 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 		runCut := formatTimerUTC(now.Add(-runRowRetention))
 		_, pruneErr := e.store.PruneOldRuns(stepCut, runCut)
 		e.warnErr("prune old runs failed", pruneErr)
+		inboxCut := formatTimerUTC(now.Add(-30 * 24 * time.Hour))
+		_, inboxPruneErr := e.store.PruneOldInboxItems(inboxCut)
+		e.warnErr("prune old inbox items failed", inboxPruneErr)
 	}
 	if tickCount%10 == 1 {
 		e.SyncAllVaultIndexes(ctx)
@@ -5905,6 +5891,32 @@ func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxIt
 	prio := strings.ToLower(cmp.Or(strings.TrimSpace(item.Priority), "normal"))
 	pol := effectiveChannelAlertPolicy(cfg.Events.Alerting, item.ChannelID)
 	viewingTarget, activeOther := e.webPresenceState(now, "outbox", item.ChannelID, "")
+	quietNow := inQuietHours(cfg.Events, now)
+
+	var turnAlert *TurnAlertOverride
+	actorType := ActorTypePolicy
+	actorID := "flowchart"
+	if item.NotifyActor == "" && shouldRunUnifiedNotifyGate(cfg, pol, "outbox", "", false, prio == "urgent") {
+		gate := e.evaluateNotificationGateWithJev(ctx, pol, notificationGateInput{
+			Kind:          NotifyKindOutbox,
+			ChannelID:     item.ChannelID,
+			ChannelNotes:  pol.Notes,
+			TriggerSource: "outbox",
+			Priority:      prio,
+			Title:         item.Title,
+			Preview:       item.Body,
+			Actionable:    item.Actionable,
+			TimeSensitive: item.TimeSensitive,
+			QuietHours:    quietNow,
+			WebViewing:    viewingTarget || activeOther,
+		}, now)
+		if gate.Choice != "" {
+			turnAlert = mapSystem1ChoiceToTurnAlert(gate.Choice, gate.Reason)
+			actorType = gate.ActorType
+			actorID = gate.ActorID
+		}
+	}
+
 	dec := evaluateNotificationFlowchart(NotificationEvalInput{
 		Kind:             NotifyKindOutbox,
 		ChannelID:        item.ChannelID,
@@ -5914,57 +5926,24 @@ func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxIt
 		TimeSensitive:    item.TimeSensitive,
 		Urgent:           prio == "urgent",
 		FYI:              prio == "low",
+		TurnAlert:        turnAlert,
 		HasDiscordCh:     resolveDiscordTargetChannelID(cfg.Discord, item.ChannelID, true) != "",
 		MirrorAllowed:    true,
 		WebViewingTarget: viewingTarget,
 		WebActiveOther:   activeOther,
-		QuietHours:       inQuietHours(cfg.Events, now),
+		QuietHours:       quietNow,
 		ChannelPolicy:    pol,
 		Now:              now,
 		ExpiresAt:        expiresAt,
 		BaseReason:       "outbox",
 	}, cfg.Discord.AuthorizedUserID)
 
-	switch dec.Action {
-	case NotifyActionDrop:
-		if dec.Expired {
-			e.expireOutboxItem(item)
-		} else {
-			e.warnErr("mark dropped outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
-			e.clearOutboxTracking(item.ID)
-		}
-		return
-	case NotifyActionDefer:
-		e.logOutboxDeferredOnce(item)
-		return
+	if item.NotifyActor == "" {
+		actorLabel := formatOutboxActorLabel(actorType, actorID)
+		_ = e.store.UpdateOutboxNotifyDecision(item.ID, string(dec.Action), actorLabel, dec.Reason)
+		e.recordNotifyDecisionTrace(nil, nil, "", item.ChannelID, string(dec.Action), actorType, actorID, dec.Reason)
 	}
-
-	if cfg.Discord.Enabled && e.sendOutboxToDiscord(reqCtx, cfg, item, dec) {
-		e.warnErr("mark outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
-		e.clearOutboxTracking(item.ID)
-		return
-	}
-	if !cfg.Notifications.Enabled {
-		if canDeliverOutboxExternally(cfg, item) {
-			e.setOutboxRetryAfter(item.ID, now.Add(5*time.Minute))
-		}
-		return
-	}
-	if err := e.dispatchNotification(reqCtx, Notification{
-		Category:  "outbox",
-		ChannelID: item.ChannelID,
-		OutboxID:  item.ID,
-		Priority:  item.Priority,
-		Title:     cmp.Or(item.Title, "Assistant Notification"),
-		Summary:   item.Body,
-		Silent:    dec.Silent,
-	}); err == nil {
-		e.warnErr("mark outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
-		e.clearOutboxTracking(item.ID)
-	} else {
-		e.log().Warn("dispatch outbox notification failed", "outbox_id", item.ID, "channel_id", item.ChannelID, "err", err)
-		e.setOutboxRetryAfter(item.ID, now.Add(5*time.Minute))
-	}
+	e.deliverEvaluatedOutboxNotification(reqCtx, cfg, item, dec, now)
 }
 
 // FlushDeferredOutboxNotifications delivers undelivered outbox notifications once quiet hours end.

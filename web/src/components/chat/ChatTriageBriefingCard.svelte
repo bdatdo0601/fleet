@@ -1,10 +1,13 @@
 <script lang="ts">
   import { getStringProp, isJsonArray, isJsonObject, type JsonObject } from "../../lib/decode";
+  import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import { postDigestAction } from "../../lib/inboxDigestHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { DigestActionResponse } from "../../lib/triageTypes";
   import type { BadgeVariant } from "../../lib/types";
   import Badge from "../Badge.svelte";
+  import EventTraceTimeline from "../events/EventTraceTimeline.svelte";
+  import IgnoreEventsButton from "../inbox/IgnoreEventsButton.svelte";
 
   interface Props {
     title?: string;
@@ -24,13 +27,14 @@
     channel_id: string;
     topic_id: string;
     topic_slug: string;
-    hold_until: string;
   }
 
   let { title, data, messageId, onFocusTopic }: Props = $props();
 
   let busyIds = $state<Record<string, boolean>>({});
   let localOverrides = $state<Record<string, Partial<BriefingItem>>>({});
+  let expandedIds = $state<Record<string, boolean>>({});
+  let traceOpenIds = $state<Record<string, boolean>>({});
 
   function decodeBriefingItem(
     raw: JsonObject,
@@ -55,9 +59,12 @@
       channel_id: override.channel_id ?? (getStringProp(raw, "channel_id") || "general"),
       topic_id: override.topic_id ?? getStringProp(raw, "topic_id"),
       topic_slug: override.topic_slug ?? getStringProp(raw, "topic_slug"),
-      hold_until: override.hold_until ?? getStringProp(raw, "hold_until"),
     };
   }
+
+  const displayTitle = $derived(
+    (title || "Triage Briefing").replace(/\s*\(\d+\s+items?\)\s*$/i, "") || "Triage Briefing",
+  );
 
   const items = $derived.by(() => {
     const rawItems = data.items;
@@ -113,13 +120,13 @@
     }
   }
 
-  function nextStatusForAction(action: "open_thread" | "investigate" | "done" | "snooze") {
+  function nextStatusForAction(action: DigestActionKind) {
     if (action === "done") {
       return "done";
     }
 
-    if (action === "snooze") {
-      return "snoozed";
+    if (action === "ignore_events") {
+      return "ignored";
     }
 
     if (action === "investigate") {
@@ -131,8 +138,9 @@
 
   function applyActionResponse(
     item: BriefingItem,
-    action: "open_thread" | "investigate" | "done" | "snooze",
+    action: DigestActionKind,
     res: DigestActionResponse | undefined,
+    hours = 0,
   ) {
     localOverrides = {
       ...localOverrides,
@@ -141,7 +149,6 @@
         channel_id: res?.channel_id || item.channel_id,
         topic_id: res?.topic_id || item.topic_id,
         topic_slug: res?.topic_slug || item.topic_slug,
-        hold_until: res?.hold_until || item.hold_until,
       },
     };
 
@@ -151,8 +158,11 @@
       return;
     }
 
-    if (action === "snooze") {
-      appStore.toast("Snoozed item for 4h", "ok");
+    if (action === "ignore_events") {
+      appStore.toast(
+        hours > 0 ? `Ignoring matching events for ${hours}h` : "Ignoring matching events",
+        "ok",
+      );
 
       return;
     }
@@ -168,8 +178,8 @@
 
   async function runAction(
     item: BriefingItem,
-    action: "open_thread" | "investigate" | "done" | "snooze",
-    snoozeHours = 0,
+    action: DigestActionKind,
+    hours = 0,
   ) {
     const id = item.digest_id;
 
@@ -183,10 +193,10 @@
       const res = await postDigestAction(id, action, {
         channelId: item.channel_id,
         messageId,
-        snoozeHours,
+        hours,
       });
 
-      applyActionResponse(item, action, res);
+      applyActionResponse(item, action, res, hours);
     } catch (err) {
       appStore.toast(err instanceof Error ? err.message : "Failed to run briefing action", "error");
     } finally {
@@ -195,6 +205,20 @@
       busyIds = copy;
     }
   }
+
+  function isItemActed(item: BriefingItem) {
+    const st = item.status.toLowerCase();
+
+    return Boolean(item.topic_id) || st !== "open";
+  }
+
+  function toggleItemTrace(digestId: string) {
+    traceOpenIds = { ...traceOpenIds, [digestId]: !traceOpenIds[digestId] };
+  }
+
+  function toggleItemExpanded(digestId: string) {
+    expandedIds = { ...expandedIds, [digestId]: !expandedIds[digestId] };
+  }
 </script>
 
 <div
@@ -202,7 +226,7 @@
 >
   <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border-subtle">
     <span class="font-semibold text-[13.5px] leading-[1.35] tracking-[-0.01em] text-text">
-      {title || "Triage Briefing"}
+      {displayTitle}
     </span>
     <Badge text={`${items.length} item${items.length === 1 ? "" : "s"}`} variant="info" />
   </div>
@@ -214,73 +238,101 @@
       {#each items as item (item.digest_id)}
         {@const busy = Boolean(busyIds[item.digest_id])}
         {@const st = item.status.toLowerCase()}
+        {@const acted = isItemActed(item)}
+        {@const showDetails = !acted || Boolean(expandedIds[item.digest_id])}
+        {@const traceOpen = Boolean(traceOpenIds[item.digest_id])}
+        {@const sevLower = item.severity.trim().toLowerCase()}
         <div
-          class="border border-border-subtle rounded-[10px] px-3 py-2.5 bg-surface-2/40 flex flex-col gap-1.5 min-w-0"
+          class="border border-border-subtle rounded-[10px] px-3 py-2 bg-surface-2/40 flex flex-col gap-1.5 min-w-0"
         >
           <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
-            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
               <Badge text={item.category} variant="info" />
-              {#if item.severity}
+              {#if item.severity && sevLower !== "info"}
                 <Badge text={item.severity} variant={severityVariant(item.severity)} />
               {/if}
               <strong class="text-[13px] text-text break-words">{item.title}</strong>
             </div>
-            {#if item.topic_id}
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              {#if item.topic_id}
+                <button
+                  type="button"
+                  class="badge badge-ok cursor-pointer border-0 font-mono text-[11px]"
+                  onclick={() => focusTopic(item)}
+                >
+                  {item.topic_slug ? `$${item.topic_slug}` : "Open topic"}
+                </button>
+              {:else if st === "done"}
+                <Badge text="Done" variant="neutral" />
+              {:else if st === "ignored"}
+                <Badge text="Ignored" variant="neutral" />
+              {:else if acted}
+                <Badge text={item.status} variant="info" />
+              {/if}
               <button
                 type="button"
-                class="badge badge-ok cursor-pointer border-0 font-mono text-[11px]"
-                onclick={() => focusTopic(item)}
+                class="btn btn-sm"
+                aria-expanded={traceOpen}
+                onclick={() => toggleItemTrace(item.digest_id)}
               >
-                {item.topic_slug ? `$${item.topic_slug}` : "Open topic"}
+                {traceOpen ? "Hide Trace" : "Trace"}
               </button>
-            {:else if st === "done"}
-              <Badge text="Done" variant="neutral" />
-            {:else if st === "snoozed"}
-              <Badge text="Snoozed" variant="warn" />
-            {/if}
+              {#if acted}
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  aria-expanded={showDetails}
+                  onclick={() => toggleItemExpanded(item.digest_id)}
+                >
+                  {showDetails ? "Less" : "Details"}
+                </button>
+              {/if}
+            </div>
           </div>
 
-          {#if item.summary}
-            <div class="text-xs text-text-muted leading-[1.45] whitespace-pre-wrap break-words">
-              {item.summary}
-            </div>
+          {#if showDetails}
+            {#if item.summary}
+              <div class="text-xs text-text-muted leading-[1.45] whitespace-pre-wrap break-words">
+                {item.summary}
+              </div>
+            {/if}
+
+            {#if !acted}
+              <div class="flex flex-wrap items-center gap-1.5 pt-1">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={busy}
+                  onclick={() => void runAction(item, "open_thread")}
+                >
+                  Open thread
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={busy}
+                  onclick={() => void runAction(item, "investigate")}
+                >
+                  Investigate
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={busy}
+                  onclick={() => void runAction(item, "done")}
+                >
+                  Done
+                </button>
+                <IgnoreEventsButton
+                  disabled={busy}
+                  onIgnore={(hours) => runAction(item, "ignore_events", hours)}
+                />
+              </div>
+            {/if}
           {/if}
 
-          {#if !item.topic_id && st !== "done" && st !== "snoozed"}
-            <div class="flex flex-wrap items-center gap-1.5 pt-1">
-              <button
-                type="button"
-                class="btn btn-sm btn-primary"
-                disabled={busy}
-                onclick={() => void runAction(item, "open_thread")}
-              >
-                Open thread
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={busy}
-                onclick={() => void runAction(item, "investigate")}
-              >
-                Investigate
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={busy}
-                onclick={() => void runAction(item, "done")}
-              >
-                Done
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={busy}
-                onclick={() => void runAction(item, "snooze", 4)}
-              >
-                Snooze 4h
-              </button>
-            </div>
+          {#if traceOpen}
+            <EventTraceTimeline mode="digest" targetId={item.digest_id} />
           {/if}
         </div>
       {/each}

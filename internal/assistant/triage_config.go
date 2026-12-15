@@ -11,11 +11,7 @@ import (
 )
 
 const (
-	DefaultTriageMaxEscalationsPerHr = 12
-	DefaultTriageMaxEvents           = 10
-	DefaultTriageMaxHolds            = 3
-	DefaultTriageMaxHoldHours        = 24
-	DefaultTriageHoldMinutes         = 15
+	DefaultTriageMaxPendingDigests = 10
 
 	IngressSinkNoise    = "noise"
 	IngressSinkDigest   = "digest"
@@ -51,8 +47,7 @@ type EventIngressRule struct {
 // EventTriageConfig configures the EDF Digest-first Triage sweep.
 type EventTriageConfig struct {
 	Enabled               *bool  `json:"enabled,omitempty"`
-	MaxEscalationsPerHour int    `json:"max_escalations_per_hour,omitempty"`
-	MaxEvents             int    `json:"max_events,omitempty"`
+	MaxPendingDigests     int    `json:"max_pending_digests,omitempty"`
 	FastDebounceSeconds   int    `json:"fast_debounce_seconds,omitempty"`
 	FastMaxWaitSeconds    int    `json:"fast_max_wait_seconds,omitempty"`
 	BurstyDebounceSeconds int    `json:"bursty_debounce_seconds,omitempty"`
@@ -60,8 +55,6 @@ type EventTriageConfig struct {
 	LowDebounceSeconds    int    `json:"low_debounce_seconds,omitempty"`
 	LowMaxWaitSeconds     int    `json:"low_max_wait_seconds,omitempty"`
 	BriefingMergeMinutes  *int   `json:"briefing_merge_minutes,omitempty"`
-	MaxHolds              int    `json:"max_holds,omitempty"`
-	MaxHoldHours          int    `json:"max_hold_hours,omitempty"`
 	RespectQuietHours     *bool  `json:"respect_quiet_hours,omitempty"`
 	Model                 string `json:"model,omitempty"`
 }
@@ -73,8 +66,7 @@ func DefaultEventTriageConfig() EventTriageConfig {
 	mergeMins := DefaultTriageBriefingMergeMins
 	return EventTriageConfig{
 		Enabled:               &on,
-		MaxEscalationsPerHour: DefaultTriageMaxEscalationsPerHr,
-		MaxEvents:             DefaultTriageMaxEvents,
+		MaxPendingDigests:     DefaultTriageMaxPendingDigests,
 		FastDebounceSeconds:   DefaultTriageFastDebounceSec,
 		FastMaxWaitSeconds:    DefaultTriageFastMaxWaitSec,
 		BurstyDebounceSeconds: DefaultTriageBurstyDebounceSec,
@@ -82,8 +74,6 @@ func DefaultEventTriageConfig() EventTriageConfig {
 		LowDebounceSeconds:    DefaultTriageLowDebounceSec,
 		LowMaxWaitSeconds:     DefaultTriageLowMaxWaitSec,
 		BriefingMergeMinutes:  &mergeMins,
-		MaxHolds:              DefaultTriageMaxHolds,
-		MaxHoldHours:          DefaultTriageMaxHoldHours,
 		RespectQuietHours:     &respectQuiet,
 	}
 }
@@ -92,11 +82,8 @@ func normalizeEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 	def := DefaultEventTriageConfig()
 	t.Enabled = cloneBoolPtr(t.Enabled, def.Enabled)
 	t.RespectQuietHours = cloneBoolPtr(t.RespectQuietHours, def.RespectQuietHours)
-	if t.MaxEscalationsPerHour <= 0 {
-		t.MaxEscalationsPerHour = def.MaxEscalationsPerHour
-	}
-	if t.MaxEvents <= 0 {
-		t.MaxEvents = def.MaxEvents
+	if t.MaxPendingDigests <= 0 {
+		t.MaxPendingDigests = def.MaxPendingDigests
 	}
 	if t.FastDebounceSeconds <= 0 {
 		t.FastDebounceSeconds = def.FastDebounceSeconds
@@ -116,12 +103,9 @@ func normalizeEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 	if t.LowMaxWaitSeconds <= 0 {
 		t.LowMaxWaitSeconds = max(def.LowMaxWaitSeconds, t.LowDebounceSeconds)
 	}
-	t.BriefingMergeMinutes = cloneIntPtr(t.BriefingMergeMinutes, def.BriefingMergeMinutes)
-	if t.MaxHolds <= 0 {
-		t.MaxHolds = def.MaxHolds
-	}
-	if t.MaxHoldHours <= 0 {
-		t.MaxHoldHours = def.MaxHoldHours
+	if t.BriefingMergeMinutes != nil && (*t.BriefingMergeMinutes < 0 || *t.BriefingMergeMinutes > 120) {
+		clamped := min(max(*t.BriefingMergeMinutes, 0), 120)
+		t.BriefingMergeMinutes = &clamped
 	}
 	t.Model = strings.TrimSpace(t.Model)
 	return t
@@ -360,16 +344,13 @@ func validateEventTriageConfig(t EventTriageConfig) error {
 		maxVal   int
 		minLabel string
 	}{
-		{"events.triage.max_escalations_per_hour", t.MaxEscalationsPerHour, 1, 200, ""},
-		{"events.triage.max_events", t.MaxEvents, 1, 100, ""},
+		{"events.triage.max_pending_digests", t.MaxPendingDigests, 1, 100, ""},
 		{"events.triage.fast_debounce_seconds", t.FastDebounceSeconds, 1, 600, ""},
 		{"events.triage.fast_max_wait_seconds", t.FastMaxWaitSeconds, t.FastDebounceSeconds, 1800, "fast_debounce_seconds"},
 		{"events.triage.bursty_debounce_seconds", t.BurstyDebounceSeconds, 1, 600, ""},
 		{"events.triage.bursty_max_wait_seconds", t.BurstyMaxWaitSeconds, t.BurstyDebounceSeconds, 3600, "bursty_debounce_seconds"},
 		{"events.triage.low_debounce_seconds", t.LowDebounceSeconds, 1, 1800, ""},
 		{"events.triage.low_max_wait_seconds", t.LowMaxWaitSeconds, t.LowDebounceSeconds, 3600, "low_debounce_seconds"},
-		{"events.triage.max_holds", t.MaxHolds, 1, 20, ""},
-		{"events.triage.max_hold_hours", t.MaxHoldHours, 1, 168, ""},
 	} {
 		if err := validateTriageIntRange(chk.field, chk.val, chk.minVal, chk.maxVal, chk.minLabel); err != nil {
 			return err

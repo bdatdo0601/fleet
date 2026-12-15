@@ -211,7 +211,7 @@ func (e *Engine) createTopicForMatchedBriefing(
 			DispositionReason:  "user_briefing_reply",
 			NowISO:             formatTimerUTC(time.Now().UTC()),
 		})
-		e.updateBriefingWidgetItemState(matchedItem.BriefingMessageID, matchedItem.ID, "opened", ch.ID, created.ID, created.Slug, "")
+		e.updateBriefingWidgetItemState(matchedItem.BriefingMessageID, matchedItem.ID, "opened", ch.ID, created.ID, created.Slug)
 		return created, true
 	}
 	return Topic{}, false
@@ -444,7 +444,7 @@ func (e *Engine) enqueueCompoundSplitChild(
 			DispositionReason:  "user_briefing_reply",
 			NowISO:             nowISO,
 		})
-		e.updateBriefingWidgetItemState(rp.briefingItem.BriefingMessageID, rp.briefingItem.ID, "opened", ch.ID, rp.topic.ID, rp.topic.Slug, "")
+		e.updateBriefingWidgetItemState(rp.briefingItem.BriefingMessageID, rp.briefingItem.ID, "opened", ch.ID, rp.topic.ID, rp.topic.Slug)
 	}
 	_ = e.store.TouchTopic(rp.topic.ID, truncateText(rp.text, 160), true)
 	childMsg, mErr := e.store.AppendMessage(Message{

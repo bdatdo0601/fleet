@@ -148,7 +148,7 @@ function buildTriageTimingFields(
   evTriageCfg: NonNullable<NonNullable<AssistantConfig['events']>['triage']>
 ) {
   return {
-    evTriageMaxEvents: String(evTriageCfg.max_events ?? 10),
+    evTriageMaxPendingDigests: String(evTriageCfg.max_pending_digests ?? 10),
     evTriageFastDebounceSec: String(evTriageCfg.fast_debounce_seconds ?? 10),
     evTriageFastMaxWaitSec: String(evTriageCfg.fast_max_wait_seconds ?? 30),
     evTriageBurstyDebounceSec: String(evTriageCfg.bursty_debounce_seconds ?? 20),
@@ -173,9 +173,6 @@ function buildTriageFormFields(evCfg: NonNullable<AssistantConfig['events']>) {
   return {
     evIngressRules,
     evTriageEnabled: evTriageCfg.enabled !== false,
-    evTriageMaxEscalationsPerHour: String(evTriageCfg.max_escalations_per_hour ?? 12),
-    evTriageMaxHolds: String(evTriageCfg.max_holds ?? 3),
-    evTriageMaxHoldHours: String(evTriageCfg.max_hold_hours ?? 24),
     ...buildTriageTimingFields(evTriageCfg),
     evTriageBriefingMergeMins: String(evTriageCfg.briefing_merge_minutes ?? 15),
     evTriageRespectQuietHours: evTriageCfg.respect_quiet_hours !== false,

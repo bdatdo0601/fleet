@@ -363,8 +363,6 @@ export interface DigestItem {
   last_reviewed_at?: string;
   revision?: number;
   reviewed_revision?: number;
-  hold_count?: number;
-  hold_until?: string;
   triage_note?: string;
   briefing_message_id?: number;
   triage_tier?: string;
@@ -407,6 +405,7 @@ export interface InboxQueueItem {
   model_override?: string;
   status: string;
   error?: string;
+  attempts?: number;
   created_at?: string;
   updated_at?: string;
 }
@@ -422,6 +421,7 @@ export interface InboxQueueCounts {
 export interface InboxQueueResponse {
   items: InboxQueueItem[];
   counts?: InboxQueueCounts;
+  workers?: import('./triageTypes').WorkerPoolSnapshot;
 }
 
 export interface AttentionFeed {

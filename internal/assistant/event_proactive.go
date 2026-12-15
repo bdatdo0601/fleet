@@ -260,55 +260,14 @@ func eventMatchesMutes(ev events.Event, rules []EventMuteRule) bool {
 	return false
 }
 
-func (e *Engine) allowHourlySlot(slots *[]time.Time, maxPerHour int, now time.Time) bool {
-	if maxPerHour <= 0 {
-		return true
-	}
-	cutoff := now.Add(-time.Hour)
-	e.routerMu.Lock()
-	defer e.routerMu.Unlock()
-	kept := make([]time.Time, 0, len(*slots)+1)
-	for _, ts := range *slots {
-		if ts.After(cutoff) {
-			kept = append(kept, ts)
-		}
-	}
-	if len(kept) >= maxPerHour {
-		*slots = kept
-		return false
-	}
-	kept = append(kept, now)
-	*slots = kept
-	return true
-}
-
-func (e *Engine) allowTriageEscalation(maxPerHour int, now time.Time) bool {
-	return e.allowHourlySlot(&e.triageEscalations, maxPerHour, now)
-}
-
-func (e *Engine) loadCandidateOpenTopics(limit int, channelFilter string) (map[string]Topic, []map[string]any) {
-	if e == nil || e.store == nil {
-		return nil, nil
-	}
-	var topics []Topic
-	var err error
-	if cleanCh := strings.TrimSpace(channelFilter); cleanCh != "" {
-		ch, cErr := e.store.GetChannel(cleanCh)
-		if cErr != nil || ch == nil {
-			return nil, nil
-		}
-		topics, err = e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
-		if limit > 0 && len(topics) > limit {
-			topics = topics[:limit]
-		}
-	} else {
-		topics, err = e.store.ListOngoingTopicsAllChannels(limit)
-	}
-	if err != nil || len(topics) == 0 {
-		return nil, nil
+func (e *Engine) buildCandidateTopicViews(topics []Topic) (map[string]Topic, []map[string]any, []string) {
+	if len(topics) == 0 {
+		return nil, nil, nil
 	}
 	candMap := make(map[string]Topic, len(topics))
 	topicList := make([]map[string]any, 0, len(topics))
+	var groupKeys []string
+	seenKeys := make(map[string]bool)
 	for _, t := range topics {
 		candMap[t.ID] = t
 		msgs, _ := e.store.ListMessagesByTopic(t.ChannelID, t.ID, 4)
@@ -331,10 +290,19 @@ func (e *Engine) loadCandidateOpenTopics(limit int, channelFilter string) (map[s
 			"id":         t.ID,
 			"channel_id": t.ChannelID,
 			"slug":       t.Slug,
+			"status":     t.Status,
 			"title":      t.Title,
 			"summary":    truncateText(cmp.Or(cleanSummary, t.Title), 180),
 			"needs_user": t.NeedsUser,
 			"updated_at": t.UpdatedAt,
+		}
+		if gk := strings.TrimSpace(t.GroupKey); gk != "" {
+			entry["group_key"] = gk
+			lowGK := strings.ToLower(gk)
+			if !seenKeys[lowGK] {
+				seenKeys[lowGK] = true
+				groupKeys = append(groupKeys, gk)
+			}
 		}
 		if len(t.ActiveSessions) > 0 {
 			entry["active_sessions"] = t.ActiveSessions
@@ -344,7 +312,18 @@ func (e *Engine) loadCandidateOpenTopics(limit int, channelFilter string) (map[s
 		}
 		topicList = append(topicList, entry)
 	}
-	return candMap, topicList
+	return candMap, topicList, groupKeys
+}
+
+func (e *Engine) loadCandidateTriageTopics(limit int, sinceISO string) (map[string]Topic, []map[string]any, []string) {
+	if e == nil || e.store == nil {
+		return nil, nil, nil
+	}
+	topics, err := e.store.ListRecentTriageCandidateTopics(sinceISO, limit)
+	if err != nil || len(topics) == 0 {
+		return nil, nil, nil
+	}
+	return e.buildCandidateTopicViews(topics)
 }
 
 func batchEventIDs(batch []events.Event) []int64 {

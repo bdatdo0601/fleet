@@ -316,22 +316,22 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 	}
 	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 
-	// 1. System-1 chooses silent -> silent channel mirror (flags: 4096).
+	// 1. Jev notification gate chooses silent -> silent channel mirror (flags: 4096).
 	nextLevel = "silent"
 	d1 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), *opsCh, turnOptions{
 		TriggerSource: "agent_watch",
 	}, "Session idle waiting on CI", nil, false, daytime)
-	if d1.Notify || !d1.SilentMirror || d1.Reason != "system1:silent" {
-		t.Fatalf("expected system1:silent delivery, got %+v", d1)
+	if d1.Notify || !d1.SilentMirror || d1.Reason != "jev:silent" {
+		t.Fatalf("expected jev:silent delivery, got %+v", d1)
 	}
 
-	// 2. System-1 chooses channel_only -> loud channel notification.
-	nextLevel = "channel_only"
+	// 2. Jev notification gate chooses notify -> loud channel notification.
+	nextLevel = "notify"
 	d2 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), *opsCh, turnOptions{
 		TriggerSource: "agent_watch",
 	}, "Minor diff ready", nil, false, daytime)
-	if !d2.Notify || d2.SilentMirror || d2.Reason != "system1:channel_only" {
-		t.Fatalf("expected system1:channel_only delivery, got %+v", d2)
+	if !d2.Notify || d2.SilentMirror || d2.Reason != "jev:notify" {
+		t.Fatalf("expected jev:notify delivery, got %+v", d2)
 	}
 
 	// 3. System-1 chooses urgent -> loud in #work with @mention.

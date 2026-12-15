@@ -273,10 +273,7 @@ export interface SettingsFormState {
   evCooldownMinutes: string;
   evIngressRules: EventIngressRule[];
   evTriageEnabled: boolean;
-  evTriageMaxEscalationsPerHour: string;
-  evTriageMaxEvents: string;
-  evTriageMaxHolds: string;
-  evTriageMaxHoldHours: string;
+  evTriageMaxPendingDigests: string;
   evTriageFastDebounceSec: string;
   evTriageFastMaxWaitSec: string;
   evTriageBurstyDebounceSec: string;

@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-
-	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 // TurnAlertOverride lets the assistant explicitly tune Discord/channel alert delivery for the current turn.
@@ -139,71 +137,6 @@ func isProactiveSmartGateSource(source string) bool {
 		return true
 	default:
 		return false
-	}
-}
-
-func (e *Engine) evaluateSmartPingWithSystem1(
-	ctx context.Context,
-	ch Channel,
-	pol ChannelAlertPolicy,
-	opts turnOptions,
-	content string,
-	widgets []WidgetPayload,
-	webViewing bool,
-	quietNow bool,
-) (string, string) {
-	if e == nil || e.llm == nil {
-		return "", ""
-	}
-	rtCfg, err := e.resolveRuntimeConfig(ctx)
-	if err != nil || (strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled) {
-		return "", ""
-	}
-	state := map[string]any{
-		"channel_id":     ch.ID,
-		"channel_notes":  pol.Notes,
-		"trigger_source": opts.TriggerSource,
-		"event_type":     opts.EventType,
-		"decision":       opts.ProactiveDecision,
-		"headline":       extractNotificationHeadline(content),
-		"preview":        truncateText(strings.TrimSpace(content), 240),
-		"has_choices":    hasActionableChoiceWidgets(widgets),
-		"in_quiet_hours": quietNow,
-		"web_viewing":    webViewing,
-	}
-	questions := []DecisionQuestion{{
-		ID:   "alert_level",
-		Type: "choice",
-		Instructions: "Choose how loudly to alert the user on Discord in this channel for this Fleet assistant turn. " +
-			"Respect channel_notes if provided. Pick one: " +
-			"silent (deliver quietly to channel with flags: 4096 and no push notification), " +
-			"channel (audible notification in this channel), " +
-			"or urgent (urgent human blocker/outage needing immediate attention + @mention).",
-		Criteria: map[string]string{
-			"silent":  "FYI, routine progress, background waiting, or user is already viewing Fleet UI and needs no push ping",
-			"channel": "Actionable user request, stuck agent needing approval/answer, or important completion",
-			"urgent":  "Critical failure, security/infra outage, or immediate blocker requiring urgent attention",
-		},
-	}}
-	dCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	dCtx = telemetry.WithInferenceMeta(dCtx, telemetry.InferenceMeta{
-		Lane:      "background",
-		Module:    "events",
-		Stream:    "events.alert_policy",
-		ChannelID: ch.ID,
-		TopicID:   opts.TopicID,
-	})
-	ans, dErr := e.llm.DecideState(dCtx, rtCfg, state, questions)
-	if dErr != nil {
-		return "", ""
-	}
-	choice := strings.ToLower(strings.TrimSpace(ans["alert_level"].Value))
-	switch choice {
-	case "silent", "channel", "channel_only", "ping", "urgent":
-		return choice, "system1:" + choice
-	default:
-		return "", ""
 	}
 }
 
@@ -400,7 +333,7 @@ func mapSystem1ChoiceToTurnAlert(choice, gateReason string) *TurnAlertOverride {
 	switch strings.ToLower(strings.TrimSpace(choice)) {
 	case "silent":
 		return &TurnAlertOverride{Level: "silent", Reason: gateReason}
-	case "channel", "channel_only", "ping":
+	case "notify", "channel", "channel_only", "ping":
 		return &TurnAlertOverride{Level: "channel", Reason: gateReason}
 	case "urgent":
 		return &TurnAlertOverride{Level: "urgent", Reason: gateReason}
@@ -429,15 +362,13 @@ func isActionableTurnInput(opts turnOptions, content string, widgets []WidgetPay
 }
 
 func shouldRunSmartPingGate(cfg Config, pol ChannelAlertPolicy, opts turnOptions, hasMatchedJobs, staticAllow bool) bool {
-	return opts.TurnAlert == nil &&
-		smartPingGateEnabled(cfg.Events.Alerting) &&
-		pol.DiscordPing == "smart" &&
-		isProactiveSmartGateSource(opts.TriggerSource) &&
-		!opts.NotifyOnDone &&
-		!hasMatchedJobs &&
-		!opts.CriticalSystemAlert &&
-		opts.ProactiveDecision != "escalate" &&
-		staticAllow
+	if opts.TurnAlert != nil || hasMatchedJobs || opts.NotifyOnDone || opts.CriticalSystemAlert || !staticAllow {
+		return false
+	}
+	if pol.DiscordPing != "smart" || !isProactiveSmartGateSource(opts.TriggerSource) {
+		return false
+	}
+	return shouldRunUnifiedNotifyGate(cfg, pol, opts.TriggerSource, opts.ProactiveDecision, false, false)
 }
 
 func (e *Engine) resolveTurnPresenceState(now time.Time, channelID, topicID string, webViewing bool) (viewingTarget, activeOther bool) {
@@ -466,6 +397,45 @@ func turnBaseAlertReason(opts turnOptions) string {
 	return "default"
 }
 
+func (e *Engine) resolveTurnNotifyGate(
+	ctx context.Context,
+	cfg Config,
+	pol ChannelAlertPolicy,
+	channelID string,
+	opts turnOptions,
+	content string,
+	widgets []WidgetPayload,
+	explicitOptIn, urgent, staticAllow, quietNow, webViewing bool,
+	now time.Time,
+) (*TurnAlertOverride, string, string) {
+	if !shouldRunSmartPingGate(cfg, pol, opts, false, staticAllow) {
+		if opts.TurnAlert != nil {
+			return opts.TurnAlert, ActorTypeLLM, "set_turn_alert"
+		}
+		return opts.TurnAlert, ActorTypePolicy, "flowchart"
+	}
+	gate := e.evaluateNotificationGateWithJev(ctx, pol, notificationGateInput{
+		Kind:              NotifyKindTurn,
+		ChannelID:         channelID,
+		TopicID:           opts.TopicID,
+		ChannelNotes:      pol.Notes,
+		TriggerSource:     opts.TriggerSource,
+		EventType:         opts.EventType,
+		ProactiveDecision: opts.ProactiveDecision,
+		Title:             extractNotificationHeadline(content),
+		Preview:           content,
+		Actionable:        isActionableTurnInput(opts, content, widgets, explicitOptIn),
+		TimeSensitive:     urgent || opts.TriggerSource == "agent_watch" || opts.TriggerSource == "timer",
+		HasChoices:        hasActionableChoiceWidgets(widgets),
+		QuietHours:        quietNow,
+		WebViewing:        webViewing,
+	}, now)
+	if gate.Choice != "" {
+		return mapSystem1ChoiceToTurnAlert(gate.Choice, gate.Reason), gate.ActorType, gate.ActorID
+	}
+	return opts.TurnAlert, ActorTypePolicy, "flowchart"
+}
+
 func (e *Engine) resolveTurnDiscordDelivery(
 	ctx context.Context,
 	cfg Config,
@@ -487,13 +457,9 @@ func (e *Engine) resolveTurnDiscordDelivery(
 	urgent := opts.ProactiveDecision == "escalate" || opts.CriticalSystemAlert ||
 		(opts.TurnAlert != nil && opts.TurnAlert.Level == "urgent")
 	staticAllow := shouldSendDiscordPingForTurnCore(cfg.Discord, cfg.Events, opts, content, widgets, webViewing, now, true)
-
-	turnAlert := opts.TurnAlert
-	if shouldRunSmartPingGate(cfg, pol, opts, false, staticAllow) {
-		if choice, gateReason := e.evaluateSmartPingWithSystem1(ctx, ch, pol, opts, content, widgets, webViewing, quietNow); choice != "" {
-			turnAlert = mapSystem1ChoiceToTurnAlert(choice, gateReason)
-		}
-	}
+	turnAlert, gateActorType, gateActorID := e.resolveTurnNotifyGate(
+		ctx, cfg, pol, ch.ID, opts, content, widgets, explicitOptIn, urgent, staticAllow, quietNow, webViewing, now,
+	)
 	viewingTarget, activeOther := e.resolveTurnPresenceState(now, ch.ID, opts.TopicID, webViewing)
 	turnAlert, explicitOptIn = applySilentWebMirrorOverride(cfg, pol, opts, turnAlert, explicitOptIn)
 
@@ -518,6 +484,17 @@ func (e *Engine) resolveTurnDiscordDelivery(
 		Now:              now,
 		BaseReason:       turnBaseAlertReason(opts),
 	}, cfg.Discord.AuthorizedUserID)
+
+	if opts.TriggerDigestID != "" || len(opts.TriggerEventIDs) > 0 || (opts.TopicID != "" && isProactiveSmartGateSource(opts.TriggerSource)) {
+		var digestIDs []string
+		if opts.TriggerDigestID != "" {
+			digestIDs = []string{opts.TriggerDigestID}
+		}
+		e.recordNotifyDecisionTrace(opts.TriggerEventIDs, digestIDs, opts.TopicID, ch.ID, string(dec.Action), gateActorType, gateActorID, dec.Reason)
+	}
+	if dec.Action == NotifyActionNotify || dec.Action == NotifyActionUrgent {
+		e.recordLoudPing(now)
+	}
 
 	return discordDeliveryDecision{
 		Mirror:               dec.PostToDiscord,
@@ -632,14 +609,8 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	if rawTriage, ok := args["triage"].(map[string]any); ok {
 		maps.Copy(triagePatch, rawTriage)
 	}
-	if me := intArg(args, "max_events", 0); me > 0 {
-		triagePatch["max_events"] = me
-	}
-	if mh := intArg(args, "max_holds", 0); mh > 0 {
-		triagePatch["max_holds"] = mh
-	}
-	if mhh := intArg(args, "max_hold_hours", 0); mhh > 0 {
-		triagePatch["max_hold_hours"] = mhh
+	if mp := intArg(args, "max_pending_digests", 0); mp > 0 {
+		triagePatch["max_pending_digests"] = mp
 	}
 	if len(triagePatch) > 0 {
 		ev["triage"] = triagePatch

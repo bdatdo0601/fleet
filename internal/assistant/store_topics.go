@@ -29,6 +29,7 @@ type Topic struct {
 	Slug               string   `json:"slug"`
 	Title              string   `json:"title"`
 	Status             string   `json:"status"`
+	GroupKey           string   `json:"group_key,omitempty"`
 	Summary            string   `json:"summary,omitempty"`
 	Model              string   `json:"model,omitempty"`
 	Pinned             bool     `json:"pinned"`
@@ -156,6 +157,8 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_topics", "model", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_topics", "active_mcp_servers", "TEXT NOT NULL DEFAULT '[]'"},
 		{"assistant_topics", "active_sessions", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_topics", "group_key", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_inbox", "attempts", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_timers", "topic_id", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_timers", "max_runs", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_timers", "run_count", "INTEGER NOT NULL DEFAULT 0"},
@@ -350,7 +353,7 @@ func migrateFrontierAndAuthTables(db *sql.DB) error {
 	return tx.Commit()
 }
 
-const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, summary, model,
+const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, group_key, summary, model,
 	pinned, title_refined, title_msg_count, title_locked, needs_user, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at`
 
 func normalizeStringSlice(items []string) []string {
@@ -427,7 +430,7 @@ func scanTopic(scanner interface{ Scan(...any) error }) (Topic, error) {
 	var pinned, refined, locked, needsUser int
 	var activeMCPJSON, activeSessionsJSON string
 	if err := scanner.Scan(
-		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.Summary, &t.Model,
+		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.GroupKey, &t.Summary, &t.Model,
 		&pinned, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &activeSessionsJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
@@ -502,14 +505,15 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	}
 	t.Slug = slug
 
+	t.GroupKey = truncateText(strings.TrimSpace(t.GroupKey), 160)
 	t.ActiveMCPServers = normalizeStringSlice(t.ActiveMCPServers)
 	t.ActiveSessions = normalizeSessionRefs(t.ActiveSessions)
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_topics(
-			id, channel_id, context_epoch, slug, title, status, summary, model,
+			id, channel_id, context_epoch, slug, title, status, group_key, summary, model,
 			pinned, title_refined, title_msg_count, title_locked, needs_user, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.ChannelID, t.ContextEpoch, t.Slug, t.Title, t.Status, t.Summary, t.Model,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.ChannelID, t.ContextEpoch, t.Slug, t.Title, t.Status, t.GroupKey, t.Summary, t.Model,
 		pinned, refined, t.TitleMsgCount, locked, needsUser, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), marshalSessionRefsJSON(t.ActiveSessions), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
@@ -1310,7 +1314,7 @@ func (s *Store) ListQueuedTopicChatInbox(channelID, topicID string) ([]InboxEven
 		return nil, nil
 	}
 	rows, err := s.db.Query(
-		`SELECT id, channel_id, topic_id, source, dedupe_key, payload_json, model_override, status, error, created_at, updated_at
+		`SELECT `+inboxSelectCols+`
 		 FROM assistant_inbox
 		 WHERE channel_id = ? AND topic_id = ? AND source = 'chat' AND status = 'queued'
 		 ORDER BY id ASC`,
@@ -1322,8 +1326,8 @@ func (s *Store) ListQueuedTopicChatInbox(channelID, topicID string) ([]InboxEven
 	defer func() { _ = rows.Close() }()
 	var out []InboxEvent
 	for rows.Next() {
-		var ev InboxEvent
-		if scanErr := rows.Scan(&ev.ID, &ev.ChannelID, &ev.TopicID, &ev.Source, &ev.DedupeKey, &ev.PayloadJSON, &ev.ModelOverride, &ev.Status, &ev.Error, &ev.CreatedAt, &ev.UpdatedAt); scanErr != nil {
+		ev, scanErr := scanInboxEvent(rows)
+		if scanErr != nil {
 			return nil, scanErr
 		}
 		out = append(out, ev)
@@ -2356,75 +2360,6 @@ func (s *Store) ListActiveBindings(provider string) ([]TopicBinding, error) {
 	return scanTopicBindings(rows)
 }
 
-func (s *Store) listConversationChannelBindingsLocked(provider, acct, cleanCh string) ([]TopicBinding, error) {
-	cleanProv := strings.ToLower(strings.TrimSpace(provider))
-	rows, err := s.db.Query(
-		`SELECT b.topic_id, b.provider, b.account, b.channel_id, b.channel_type, b.thread_ts, b.root_ts, b.last_ts, b.subject, b.read_tool, b.created_at, b.updated_at
-		 FROM assistant_topic_bindings b
-		 JOIN assistant_topics t ON t.id = b.topic_id
-		 WHERE LOWER(TRIM(b.provider)) = ?
-		   AND b.account = ?
-		   AND b.channel_id = ?
-		   AND t.status = 'ongoing'
-		   AND EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
-		 ORDER BY b.updated_at DESC`,
-		cleanProv, acct, cleanCh,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	return scanTopicBindings(rows)
-}
-
-// FindOngoingTopicsByConversation finds ongoing topic bindings matching an external conversation message/thread/DM/channel.
-func (s *Store) FindOngoingTopicsByConversation(provider, account, channelID, threadTS, msgTS string) ([]TopicBinding, error) {
-	if s == nil || s.db == nil {
-		return nil, nil
-	}
-	cleanProv := strings.ToLower(strings.TrimSpace(provider))
-	cleanCh := strings.TrimSpace(channelID)
-	if cleanProv == "" || cleanCh == "" {
-		return nil, nil
-	}
-	acct := cmp.Or(strings.ToLower(strings.TrimSpace(account)), "default")
-	cleanThread := strings.TrimSpace(threadTS)
-	cleanMsg := strings.TrimSpace(msgTS)
-
-	s.mu.Lock()
-	all, err := s.listConversationChannelBindingsLocked(cleanProv, acct, cleanCh)
-	s.mu.Unlock()
-	if err != nil || len(all) == 0 {
-		return nil, err
-	}
-
-	var exact []TopicBinding
-	var fallback []TopicBinding
-	for _, b := range all {
-		isExact := false
-		if cleanThread != "" && (b.ThreadTS == cleanThread || b.RootTS == cleanThread) {
-			isExact = true
-		}
-		if cleanMsg != "" && (b.RootTS == cleanMsg || (b.ThreadTS != "" && b.ThreadTS == cleanMsg)) {
-			isExact = true
-		}
-		if isExact {
-			exact = append(exact, b)
-			continue
-		}
-		if b.ChannelType == "im" || b.ChannelType == "mpim" || b.ThreadTS == "" {
-			fallback = append(fallback, b)
-		}
-	}
-	if len(exact) > 0 {
-		return exact, nil
-	}
-	if len(fallback) > 5 {
-		fallback = fallback[:5]
-	}
-	return fallback, nil
-}
-
 // FindOngoingTopicsByBinding returns ongoing topics in active channel epochs bound to (provider, subject).
 func (s *Store) FindOngoingTopicsByBinding(provider, subject string) ([]Topic, error) {
 	if s == nil || s.db == nil {
@@ -2466,6 +2401,15 @@ func (s *Store) FindOngoingTopicsByBinding(provider, subject string) ([]Topic, e
 // FindOngoingTopicsBySession returns ongoing topics in active channel epochs linked to sessionRef
 // via active_sessions or an agent binding.
 func (s *Store) FindOngoingTopicsBySession(sessionRef string) ([]Topic, error) {
+	return s.findTopicsBySessionSince(sessionRef, "")
+}
+
+// FindRecentTopicsBySession finds ongoing or recently done (sinceISO) topics in active epochs linked to sessionRef.
+func (s *Store) FindRecentTopicsBySession(sessionRef, sinceISO string) ([]Topic, error) {
+	return s.findTopicsBySessionSince(sessionRef, sinceISO)
+}
+
+func (s *Store) findTopicsBySessionSince(sessionRef, sinceISO string) ([]Topic, error) {
 	if s == nil || s.db == nil {
 		return nil, nil
 	}
@@ -2473,13 +2417,19 @@ func (s *Store) FindOngoingTopicsBySession(sessionRef string) ([]Topic, error) {
 	if cleanRef == "" {
 		return nil, nil
 	}
+	statusClause := `t.status = 'ongoing'`
+	args := []any{cleanRef, cleanRef, cleanRef}
+	if cleanSince := strings.TrimSpace(sinceISO); cleanSince != "" {
+		statusClause = `(t.status = 'ongoing' OR (t.status = 'done' AND t.updated_at >= ?))`
+		args = append([]any{cleanSince}, args...)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(
 		`SELECT DISTINCT t.`+strings.ReplaceAll(topicSelectCols, ", ", ", t.")+`
 		 FROM assistant_topics t
 		 LEFT JOIN assistant_topic_bindings b ON b.topic_id = t.id AND LOWER(TRIM(b.provider)) = 'agent'
-		 WHERE t.status = 'ongoing'
+		 WHERE `+statusClause+`
 		   AND EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
 		   AND (
 		     LOWER(TRIM(b.subject)) = ?
@@ -2489,8 +2439,8 @@ func (s *Store) FindOngoingTopicsBySession(sessionRef string) ([]Topic, error) {
 		       WHERE LOWER(TRIM(CAST(je.value AS TEXT))) = ?
 		     )
 		   )
-		 ORDER BY t.updated_at DESC, t.rowid DESC`,
-		cleanRef, cleanRef, cleanRef,
+		 ORDER BY CASE WHEN t.status = 'ongoing' THEN 0 ELSE 1 END, t.updated_at DESC, t.rowid DESC`,
+		args...,
 	)
 	if err != nil {
 		return nil, err

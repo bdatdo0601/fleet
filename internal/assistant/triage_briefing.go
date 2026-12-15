@@ -21,8 +21,14 @@ func (e *Engine) ensureInvestigateTarget(first resolvedTriageCard) (Channel, str
 		}
 	}
 	topicID := strings.TrimSpace(first.TopicID)
+	topicGroupKey := resolveTopicPersistGroupKey(first.Item, first.Decision)
 	if topicID != "" {
 		topicID = e.resumeTopicByID(*ch, topicID)
+		if topicID != "" && topicGroupKey != "" {
+			if existingTop, tErr := e.store.GetTopic(topicID); tErr == nil && existingTop != nil && existingTop.GroupKey == "" {
+				_ = e.store.SetTopicGroupKey(topicID, topicGroupKey)
+			}
+		}
 	}
 	firstTitle := cmp.Or(strings.TrimSpace(first.Decision.Title), first.Item.Title, "Triage Investigation")
 	if topicID == "" {
@@ -32,6 +38,7 @@ func (e *Engine) ensureInvestigateTarget(first resolvedTriageCard) (Channel, str
 			Title:        truncateText(firstTitle, 80),
 			Summary:      truncateText(cmp.Or(first.Decision.Summary, first.Item.Summary), 160),
 			Status:       TopicStatusOngoing,
+			GroupKey:     topicGroupKey,
 		})
 		if cErr != nil {
 			return Channel{}, "", "", false
@@ -98,7 +105,7 @@ func (e *Engine) recordInvestigatedGroupItems(chID, topicID string, inboxID int6
 	}
 }
 
-func (e *Engine) emitRolledUpTriageNotifications(ctx context.Context, cfg Config, byChannel map[string][]string, discordMirrored, loudByChannel map[string]bool) {
+func (e *Engine) emitRolledUpTriageNotifications(ctx context.Context, cfg Config, byChannel map[string]*triageChannelNotifySummary, now time.Time) {
 	if len(byChannel) == 0 {
 		return
 	}
@@ -108,46 +115,68 @@ func (e *Engine) emitRolledUpTriageNotifications(ctx context.Context, cfg Config
 	}
 	slices.Sort(channels)
 	for _, chID := range channels {
-		titles := byChannel[chID]
-		loud := loudByChannel[chID]
-		if len(titles) == 0 || (discordMirrored[chID] && (!cfg.Notifications.Enabled || !loud)) {
-			continue
+		if sum := byChannel[chID]; sum != nil && len(sum.Titles) > 0 {
+			e.emitChannelOutboxRollup(ctx, cfg, chID, sum, now)
 		}
-		summaryTitle := fmt.Sprintf("Triage Briefing in #%s (%d item%s)", chID, len(titles), pluralS(len(titles)))
-		body := "- " + strings.Join(titles[:min(len(titles), 5)], "\n- ")
-		prio := "normal"
-		if !loud {
-			prio = "low"
-		}
-		item, oErr := e.store.AddOutboxWithOptions(OutboxInput{
-			ChannelID:  chID,
-			Priority:   prio,
-			Title:      summaryTitle,
-			Body:       body,
-			Actionable: loud,
+	}
+}
+
+func (e *Engine) emitChannelOutboxRollup(ctx context.Context, cfg Config, chID string, sum *triageChannelNotifySummary, now time.Time) {
+	dec := sum.Decision
+	loud := dec.Action == NotifyActionNotify || dec.Action == NotifyActionUrgent
+	summaryTitle := fmt.Sprintf("Triage Briefing in #%s (%d item%s)", chID, len(sum.Titles), pluralS(len(sum.Titles)))
+	body := "- " + strings.Join(sum.Titles[:min(len(sum.Titles), 5)], "\n- ")
+	prio := "normal"
+	if dec.Action == NotifyActionUrgent {
+		prio = "urgent"
+	} else if !loud {
+		prio = "low"
+	}
+	actorLabel := cmp.Or(sum.ActorType, ActorTypePolicy)
+	if sum.ActorID != "" {
+		actorLabel += ":" + sum.ActorID
+	}
+	alreadyHandled := dec.Action == NotifyActionDrop || (sum.DiscordMirrored && (!cfg.Notifications.Enabled || dec.Action == NotifyActionSilent))
+	item, oErr := e.store.AddOutboxWithOptions(OutboxInput{
+		ChannelID:     chID,
+		Priority:      prio,
+		Title:         summaryTitle,
+		Body:          body,
+		Actionable:    loud,
+		TimeSensitive: dec.Action == NotifyActionUrgent,
+		NotifyAction:  string(dec.Action),
+		NotifyActor:   actorLabel,
+		NotifyReason:  dec.Reason,
+		Delivered:     alreadyHandled && dec.Action != NotifyActionDefer,
+	})
+	if oErr != nil {
+		return
+	}
+	e.publishEvent(StreamEvent{Type: "outbox", ChannelID: chID, Data: item})
+	if loud && (sum.DiscordMirrored || cfg.Notifications.Enabled) {
+		e.recordLoudPing(now)
+	}
+	if item.Delivered || dec.Action == NotifyActionDefer || !priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority) {
+		return
+	}
+	if !sum.DiscordMirrored && (cfg.Discord.Enabled || cfg.Notifications.Enabled) {
+		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
+			e.dispatchPreEvaluatedOutboxNotification(nCtx, cfg, item, dec)
 		})
-		if oErr != nil {
-			continue
-		}
-		e.publishEvent(StreamEvent{Type: "outbox", ChannelID: chID, Data: item})
-		if !discordMirrored[chID] && (cfg.Discord.Enabled || cfg.Notifications.Enabled) && priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority) {
-			e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
-				e.dispatchOutboxNotification(nCtx, item)
-			})
-		} else if cfg.Notifications.Enabled && priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority) {
-			e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
-				if dErr := e.dispatchNotification(nCtx, Notification{
-					Category:  "outbox",
-					ChannelID: item.ChannelID,
-					OutboxID:  item.ID,
-					Priority:  item.Priority,
-					Title:     item.Title,
-					Summary:   item.Body,
-				}); dErr == nil {
-					_ = e.store.MarkOutboxDelivered(item.ID)
-				}
-			})
-		}
+	} else if cfg.Notifications.Enabled {
+		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
+			if dErr := e.dispatchNotification(nCtx, Notification{
+				Category:  "outbox",
+				ChannelID: item.ChannelID,
+				OutboxID:  item.ID,
+				Priority:  item.Priority,
+				Title:     item.Title,
+				Summary:   item.Body,
+				Silent:    dec.Silent,
+			}); dErr == nil {
+				_ = e.store.MarkOutboxDelivered(item.ID)
+			}
+		})
 	}
 }
 

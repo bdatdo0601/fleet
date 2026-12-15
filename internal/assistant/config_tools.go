@@ -769,7 +769,7 @@ func configToolSpecs() []ToolSpec {
 		),
 		makeToolSpec(
 			"assistant_config_alerts",
-			"Inspect or update smart alerting, per-channel Discord ping/notification policies, quiet hours, EDF triage settings (max_holds, max_hold_hours, triage_notes), incremental ingress rules (add/update/remove), and _agent/memory/STREAM_PREFS.md directly from user chat (applies immediately in trusted direct user chat).",
+			"Inspect or update smart alerting, per-channel Discord ping/notification policies, quiet hours, EDF triage settings (max_pending_digests, triage_notes), incremental ingress rules (add/update/remove), and _agent/memory/STREAM_PREFS.md directly from user chat (applies immediately in trusted direct user chat).",
 			schemaObj(map[string]any{
 				"action":                      strProp("get, set_channel, remove_channel, set_global, set_quiet_hours, add_ingress_rule, update_ingress_rule, remove_ingress_rule, or set_stream_prefs (default get)"),
 				"channel_id":                  strProp("Target Fleet channel ID (e.g. general, work) or \"default\" for default_policy"),
@@ -790,9 +790,7 @@ func configToolSpecs() []ToolSpec {
 				"async_ping_min_seconds":      intProp("Minimum turn seconds before web/chat async completion pings Discord"),
 				"silent_web_mirrors":          boolProp("Suppress notifications on web/chat Discord mirrors"),
 				"agent_notify_states":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Actionable agent.transition target states for default routing (working, idle, waiting_permission, waiting_question, waiting_process, closed; default [idle, waiting_permission, waiting_question])"},
-				"max_events":                  intProp("Flush triage immediately when this many unreviewed events accumulate (1-100, default 10)"),
-				"max_holds":                   intProp("Max consecutive Jev hold deferrals before forcing surface/resolve (1-20, default 3)"),
-				"max_hold_hours":              intProp("Max hours a digest card can be held before forcing surface/resolve (1-168, default 24)"),
+				"max_pending_digests":         intProp("Flush triage immediately when this many unreviewed open digests accumulate (1-100, default 10)"),
 				"rule_id":                     strProp("Ingress rule ID (for add_ingress_rule, update_ingress_rule, remove_ingress_rule)"),
 				"rule_name":                   strProp("Human-friendly label for an ingress rule"),
 				"match_query":                 strProp("Deterministic filter expression or field:value terms for an ingress rule (e.g. 'type:github.push' or 'source == \"github\" && severity == \"warn\"')"),
@@ -806,7 +804,7 @@ func configToolSpecs() []ToolSpec {
 				"stream_prefs_append":         strProp("Single preference bullet/rule to append to _agent/memory/STREAM_PREFS.md (e.g. 'Prefer digest briefings once daily unless urgent')"),
 				"channel_routes":              map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Ordered channel routing rules: [{event_prefix, source, subject, repo, channel_id}]"},
 				"ingress_rules":               map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Full replacement ordered deterministic ingress rules: [{id, name, enabled, match_query, sink (noise|digest|escalate), channel_id, priority, expires_at, reason}]"},
-				"triage":                      map[string]any{"type": "object", "description": "EDF Triage config (enabled, max_escalations_per_hour, max_events, fast_debounce_seconds, fast_max_wait_seconds, bursty_debounce_seconds, bursty_max_wait_seconds, low_debounce_seconds, low_max_wait_seconds, briefing_merge_minutes, max_holds, max_hold_hours, respect_quiet_hours, model)"},
+				"triage":                      map[string]any{"type": "object", "description": "EDF Triage config (enabled, max_pending_digests, fast_debounce_seconds, fast_max_wait_seconds, bursty_debounce_seconds, bursty_max_wait_seconds, low_debounce_seconds, low_max_wait_seconds, briefing_merge_minutes, respect_quiet_hours, model)"},
 			}),
 		),
 		hitlPolicyToolSpec(),

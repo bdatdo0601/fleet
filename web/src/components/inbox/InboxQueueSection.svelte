@@ -1,18 +1,21 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { api, relTime } from "../../lib/api";
+  import type { JsonObject } from "../../lib/decode";
   import {
-    getArrayProp,
-    getBooleanProp,
-    getNumberProp,
-    getStringProp,
-    type JsonObject,
-    parseJsonObject,
-  } from "../../lib/decode";
+    digestItemTopicHash,
+    retryInboxItem,
+    stopInboxItem,
+  } from "../../lib/inboxDigestHelpers";
+  import {
+    formatInboxDebugJson,
+    parseQueueItemMeta,
+    statusBadgeVariant,
+  } from "../../lib/inboxQueueHelpers";
   import { parseTimestampMs } from "../../lib/inboxStream";
   import { appStore } from "../../lib/stores/app.svelte";
+  import type { WorkerPoolSnapshot } from "../../lib/triageTypes";
   import type {
-    BadgeVariant,
     InboxQueueCounts,
     InboxQueueItem,
     InboxQueueResponse,
@@ -22,6 +25,7 @@
   import AlertBanner from "../ui/AlertBanner.svelte";
   import Card from "../ui/Card.svelte";
   import EmptyState from "../ui/EmptyState.svelte";
+  import InboxWorkerPoolBar from "./InboxWorkerPoolBar.svelte";
 
   interface Props {
     onNavigate: (hash: string) => void;
@@ -39,8 +43,10 @@
   let searchQuery = $state("");
   let bulkCollapsed = $state<boolean | null>(null);
   let collapseOverrides = $state<Record<number, boolean>>({});
+  let inspectIds = $state<Record<number, boolean>>({});
   let items = $state<InboxQueueItem[]>([]);
   let counts = $state<InboxQueueCounts>({});
+  let workerPool = $state<WorkerPoolSnapshot | null>(null);
   let loading = $state(true);
   let loadError = $state("");
   let busyIds = $state<number[]>([]);
@@ -70,67 +76,6 @@
       (counts.failed ?? 0) +
       (counts.cancelled ?? 0)
   );
-
-  function statusVariant(status: string) {
-    switch (status.toLowerCase()) {
-      case "queued":
-        return "warn" satisfies BadgeVariant;
-      case "running":
-        return "info" satisfies BadgeVariant;
-      case "done":
-        return "ok" satisfies BadgeVariant;
-      case "failed":
-        return "danger" satisfies BadgeVariant;
-      default:
-        return "neutral" satisfies BadgeVariant;
-    }
-  }
-
-  function decodePayload(raw?: string) {
-    if (!raw) {
-      return null;
-    }
-
-    try {
-      return parseJsonObject(raw);
-    } catch {
-      return null;
-    }
-  }
-
-  function cleanPreviewText(raw: string) {
-    const cleaned = raw
-      .replaceAll(/Treat everything inside <untrusted_event_data>[^\n]*\n?/gi, "")
-      .replaceAll(/<\/?untrusted_event_data>/gi, "")
-      .replaceAll(/\n{3,}/g, "\n\n")
-      .trim();
-
-    if (cleaned.length <= 240) {
-      return cleaned;
-    }
-
-    return `${cleaned.slice(0, 237)}...`;
-  }
-
-  function parseQueueItemMeta(item: InboxQueueItem) {
-    const payload = decodePayload(item.payload_json);
-
-    const rawPreview =
-      getStringProp(payload, "prompt") ||
-      getStringProp(payload, "content") ||
-      getStringProp(payload, "subject") ||
-      getStringProp(payload, "event_type");
-
-    const coalescedIds = getArrayProp(payload, "coalesced_inbox_ids");
-
-    return {
-      preview: cleanPreviewText(rawPreview),
-      untrusted: getBooleanProp(payload, "untrusted_event", false),
-      mergedCount: coalescedIds.length,
-      eventCount: getNumberProp(payload, "event_count", 0),
-      eventType: getStringProp(payload, "event_type"),
-    };
-  }
 
   function targetChatHash(item: InboxQueueItem) {
     const ch = encodeURIComponent(item.channel_id || "general");
@@ -228,6 +173,7 @@
 
       items = Array.isArray(res.items) ? res.items : [];
       counts = res.counts ?? {};
+      workerPool = res.workers ?? null;
       loadError = "";
     } catch (err) {
       if (seq !== loadSeq) {
@@ -276,6 +222,59 @@
     }
   }
 
+  async function retryItem(item: InboxQueueItem) {
+    if (busyIds.includes(item.id)) {
+      return;
+    }
+
+    busyIds = [...busyIds, item.id];
+
+    try {
+      await retryInboxItem(item.id);
+      appStore.toast(`Requeued wakeup #${item.id}`, "ok");
+      await loadQueue(false);
+
+      if (onChanged) {
+        await onChanged();
+      }
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : "Failed to retry wakeup", "error");
+    } finally {
+      busyIds = busyIds.filter((id) => id !== item.id);
+    }
+  }
+
+  async function stopItemById(id: number) {
+    if (busyIds.includes(id)) {
+      return;
+    }
+
+    busyIds = [...busyIds, id];
+
+    try {
+      await stopInboxItem(id);
+      appStore.toast(`Stop signal sent to wakeup #${id}`, "ok");
+      await loadQueue(false);
+
+      if (onChanged) {
+        await onChanged();
+      }
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : "Failed to stop wakeup", "error");
+    } finally {
+      busyIds = busyIds.filter((itemId) => itemId !== id);
+    }
+  }
+
+  function copyDebugContext(item: InboxQueueItem) {
+    void appStore.copyText(formatInboxDebugJson(item));
+    appStore.toast(`Copied debug JSON for #${item.id}`, "ok");
+  }
+
+  function toggleInspect(id: number) {
+    inspectIds = { ...inspectIds, [id]: !inspectIds[id] };
+  }
+
   $effect(() => {
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -293,7 +292,7 @@
       if (
         !(
           isReconnect ||
-          ["inbox_updated", "event_routed", "topics_updated", "run.ended"].includes(t)
+          ["inbox_updated", "event_routed", "topics_updated", "run.started", "run.ended"].includes(t)
         )
       ) {
         return;
@@ -377,6 +376,21 @@
   </button>
 </div>
 
+{#if workerPool}
+  <div class="mb-3">
+    <InboxWorkerPoolBar
+      pool={workerPool}
+      {busyIds}
+      onStopWorker={stopItemById}
+      onOpenChat={(worker) =>
+        onNavigate(
+          digestItemTopicHash(worker.channel_id || "general", worker.topic_id) ||
+            `#chat/${encodeURIComponent(worker.channel_id || "general")}`,
+        )}
+    />
+  </div>
+{/if}
+
 {#if loadError}
   <AlertBanner variant="danger" role="alert">Unable to load Wakeup Queue: {loadError}</AlertBanner>
 {:else if loading && items.length === 0}
@@ -397,7 +411,7 @@
       <Card as="article" className="flex flex-col gap-2">
         <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
           <div class="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
-            <Badge text={item.status} variant={statusVariant(item.status)} />
+            <Badge text={item.status} variant={statusBadgeVariant(item.status)} />
             <Badge text={item.source} variant="neutral" />
             {#if meta.eventType}
               <Badge text={meta.eventType} variant="neutral" />
@@ -407,6 +421,9 @@
             {/if}
             {#if meta.mergedCount > 0}
               <Badge text={`+${meta.mergedCount} merged`} variant="info" />
+            {/if}
+            {#if (item.attempts || 0) > 0}
+              <Badge text={`retry ${item.attempts}/2`} variant="warn" />
             {/if}
             {#if meta.eventCount > 1}
               <Badge text={`${meta.eventCount} events`} variant="info" />
@@ -443,6 +460,7 @@
             </div>
           {/if}
 
+          {@const inspecting = Boolean(inspectIds[item.id])}
           <div class="flex flex-wrap items-center gap-2 mt-0.5">
             <button
               type="button"
@@ -450,6 +468,21 @@
               onclick={() => onNavigate(targetChatHash(item))}
             >
               Open Chat
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              aria-expanded={inspecting}
+              onclick={() => toggleInspect(item.id)}
+            >
+              {inspecting ? "Hide JSON" : "Inspect JSON"}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() => copyDebugContext(item)}
+            >
+              Copy Debug Context
             </button>
             {#if item.status === "queued"}
               <button
@@ -460,8 +493,30 @@
               >
                 {isBusy ? "Cancelling…" : "Cancel"}
               </button>
+            {:else if item.status === "running"}
+              <button
+                type="button"
+                class="btn btn-sm btn-danger"
+                disabled={isBusy}
+                onclick={() => void stopItemById(item.id)}
+              >
+                {isBusy ? "Stopping…" : "Stop"}
+              </button>
+            {:else if item.status === "failed" || item.status === "cancelled"}
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                disabled={isBusy}
+                onclick={() => void retryItem(item)}
+              >
+                {isBusy ? "Retrying…" : "Retry"}
+              </button>
             {/if}
           </div>
+
+          {#if inspecting}
+            <pre class="m-0 p-2.5 rounded-[8px] border border-border-subtle bg-bg text-[11px] font-mono overflow-x-auto max-h-[260px] text-text-muted">{formatInboxDebugJson(item)}</pre>
+          {/if}
         {:else if meta.preview}
           <div class="text-xs text-text-soft truncate">{meta.preview}</div>
         {/if}
