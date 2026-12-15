@@ -100,4 +100,26 @@ describe('ActionSplitButton', () => {
     expect(caret.disabled).toBe(true);
     expect(primary.getAttribute('aria-pressed')).toBe('true');
   });
+
+  it('renders a mobile bottom sheet with backdrop when mobileSheet is active', async () => {
+    render(ActionSplitButton, {
+      props: {
+        label: 'Done',
+        mobileSheet: true,
+        menuHeader: 'Topic actions',
+        onPrimary: vi.fn(),
+        items: [{ id: 'defer-4h', label: 'Defer 4h', onSelect: vi.fn() }],
+      },
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'More Done actions' }));
+    await screen.findByText('Topic actions');
+
+    const backdrop = screen.getByRole('button', { name: 'Close menu' });
+
+    expect(backdrop).toBeTruthy();
+
+    await fireEvent.click(backdrop);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
 });

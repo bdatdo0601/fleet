@@ -41,6 +41,7 @@ export interface TriageStatus {
   open_count?: number;
   ready_count?: number;
   settling_count?: number;
+  deferred_count?: number;
   pending_digests_count?: number;
   pending_events_count?: number;
   dead_events_count?: number;
@@ -53,9 +54,48 @@ export interface DigestActionResponse {
   action: string;
   digest_id: string;
   hours?: number;
+  scope?: string;
+  hold_until?: string;
+  on_timeout?: string;
   channel_id?: string;
   topic_id?: string;
   topic_slug?: string;
+}
+
+export interface LiveBriefingItem {
+  digest_id: string;
+  category: string;
+  severity: string;
+  subject?: string;
+  title: string;
+  summary?: string;
+  channel_id: string;
+  group_key: string;
+  group_label: string;
+  urgency: string;
+  ignore_item_target?: string;
+  ignore_source_target?: string;
+  triage_note?: string;
+  event_count: number;
+  created_at: string;
+  updated_at: string;
+  expires_at?: string;
+}
+
+export interface LiveBriefingCounts {
+  total: number;
+  action: number;
+  fyi: number;
+  deferred: number;
+}
+
+export interface LiveBriefingBoard {
+  items: LiveBriefingItem[];
+  counts: LiveBriefingCounts;
+  max_items: number;
+  fyi_ttl_hours: number;
+  action_ttl_hours: number;
+  last_sweep_at?: string;
 }
 
 export interface RuleTestSample {

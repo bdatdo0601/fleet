@@ -201,29 +201,32 @@ func buildAssistantSummary(eng *assistant.Engine) map[string]any {
 		}
 	}
 	todayStart := time.Now().UTC().Format("2006-01-02") + "T00:00:00+00:00"
+	bCounts := eng.GetLiveBriefingCounts(time.Now().UTC())
 	return map[string]any{
-		"enabled":             view.Enabled,
-		"configured":          view.Configured,
-		"default_model":       view.Models.DefaultChat,
-		"routing_mode":        view.Routing.Mode,
-		"zdr":                 view.ZDR,
-		"auto_approve":        view.AutoApprove,
-		"channels":            sc.Channels,
-		"pending_approvals":   sc.PendingApprovals,
-		"needs_user_topics":   sc.NeedsUserTopics,
-		"unread_digest":       sc.UnreadDigest,
-		"attention_count":     eng.AttentionBadgeCount(),
-		"channel_attention":   sc.ChannelAttention,
-		"enabled_timers":      sc.EnabledTimers,
-		"active_schedules":    eng.ActiveScheduleCount(),
-		"skills":              skillsCount,
-		"sandbox_enabled":     view.Sandbox.Enabled,
-		"host_access_enabled": view.HostAccess.Enabled,
-		"host_exec_enabled":   view.HostAccess.Enabled && view.HostAccess.AllowExec,
-		"daily_spend_usd":     eng.Store().DailySpendUSD(todayStart),
-		"daily_soft_cap_usd":  view.Routing.DailySoftCapUSD,
-		"active_runs":         len(eng.ActiveRuns()),
-		"local_llm_enabled":   view.LocalLLM.Enabled,
+		"enabled":               view.Enabled,
+		"configured":            view.Configured,
+		"default_model":         view.Models.DefaultChat,
+		"routing_mode":          view.Routing.Mode,
+		"zdr":                   view.ZDR,
+		"auto_approve":          view.AutoApprove,
+		"channels":              sc.Channels,
+		"pending_approvals":     sc.PendingApprovals,
+		"needs_user_topics":     sc.NeedsUserTopics,
+		"unread_digest":         sc.UnreadDigest,
+		"briefing_count":        bCounts.Total,
+		"briefing_action_count": bCounts.Action,
+		"attention_count":       eng.AttentionBadgeCount(),
+		"channel_attention":     sc.ChannelAttention,
+		"enabled_timers":        sc.EnabledTimers,
+		"active_schedules":      eng.ActiveScheduleCount(),
+		"skills":                skillsCount,
+		"sandbox_enabled":       view.Sandbox.Enabled,
+		"host_access_enabled":   view.HostAccess.Enabled,
+		"host_exec_enabled":     view.HostAccess.Enabled && view.HostAccess.AllowExec,
+		"daily_spend_usd":       eng.Store().DailySpendUSD(todayStart),
+		"daily_soft_cap_usd":    view.Routing.DailySoftCapUSD,
+		"active_runs":           len(eng.ActiveRuns()),
+		"local_llm_enabled":     view.LocalLLM.Enabled,
 	}
 }
 
@@ -1270,14 +1273,15 @@ func registerAssistantDigestRoutes(
 	}))
 	mux.HandleFunc("POST /v1/assistant/digest/{id}/mute", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
-			Hours int `json:"hours"`
+			Hours int    `json:"hours"`
+			Scope string `json:"scope"`
 		}
 		if r.ContentLength != 0 {
 			if err := readJSONBody(w, r, &req); err != nil {
 				return err
 			}
 		}
-		res, err := eng.MuteDigestItem(r.PathValue("id"), req.Hours)
+		res, err := eng.MuteDigestItemWithScope(r.PathValue("id"), req.Hours, req.Scope)
 		if err != nil {
 			return err
 		}

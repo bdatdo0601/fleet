@@ -31,7 +31,7 @@ export const MAX_CHAT_DRAWER_WIDTH = 720;
 export const DESKTOP_DRAWER_BREAKPOINT = 1100;
 export const DEFAULT_MAX_ROUNDS = 1000;
 
-export type ChatDrawerTab = 'topics' | 'sessions' | 'jobs';
+export type ChatDrawerTab = 'briefing' | 'topics' | 'sessions' | 'jobs';
 
 export interface ChatDrawerPrefs {
   open: boolean;
@@ -124,7 +124,12 @@ export function loadChatDrawerPrefs(
   if (storage) {
     const rawTab = (storage.getItem(CHAT_DRAWER_TAB_STORAGE_KEY) || '').trim().toLowerCase();
 
-    if (rawTab === 'sessions' || rawTab === 'topics' || rawTab === 'jobs') {
+    if (
+      rawTab === 'briefing' ||
+      rawTab === 'sessions' ||
+      rawTab === 'topics' ||
+      rawTab === 'jobs'
+    ) {
       tab = rawTab;
     }
 
@@ -153,14 +158,19 @@ export function saveChatDrawerOpen(
 }
 
 /**
- * Persist unified drawer active tab ("topics" | "sessions" | "jobs").
+ * Persist unified drawer active tab ("briefing" | "topics" | "sessions" | "jobs").
  */
 export function saveChatDrawerTab(
   tab: string,
   storage: StorageLike | null = defaultTopicStorage()
 ) {
   const raw = (tab || '').trim().toLowerCase();
-  const norm: ChatDrawerTab = raw === 'sessions' ? 'sessions' : raw === 'jobs' ? 'jobs' : 'topics';
+
+  let norm: ChatDrawerTab = 'topics';
+
+  if (raw === 'briefing' || raw === 'sessions' || raw === 'jobs') {
+    norm = raw;
+  }
 
   storage?.setItem?.(CHAT_DRAWER_TAB_STORAGE_KEY, norm);
 

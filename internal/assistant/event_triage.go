@@ -19,6 +19,7 @@ const (
 	triageMaxTransientRetries = 3
 	triageRetryBackoff        = 60 * time.Second
 	triageTopicReopenWindow   = 24 * time.Hour
+	maxTriageDefers           = 2
 )
 
 // TriageSweepOptions configures a single execution of the Digest-first Triage sweep.
@@ -36,6 +37,7 @@ type TriageStatus struct {
 	DirectNotifiedCount int    `json:"direct_notified_count"`
 	InvestigatedCount   int    `json:"investigated_count"`
 	HandledCount        int    `json:"handled_count"`
+	DeferredCount       int    `json:"deferred_count"`
 	NoiseCount          int    `json:"noise_count"`
 	StaleConflictsCount int    `json:"stale_conflicts_count"`
 	OpenCount           int    `json:"open_count"`
@@ -51,13 +53,18 @@ type TriageStatus struct {
 
 type triageDecisionItem struct {
 	ID             string `json:"id"`
-	Action         string `json:"action"` // direct_notify | investigate | handled | noise
+	Action         string `json:"action"` // direct_notify | investigate | defer | handled | noise
 	Channel        string `json:"channel,omitempty"`
 	MatchedTopicID string `json:"matched_topic_id,omitempty"`
 	GroupKey       string `json:"group_key,omitempty"`
 	Title          string `json:"title,omitempty"`
 	Summary        string `json:"summary,omitempty"`
 	TriageNote     string `json:"triage_note,omitempty"`
+	DeferMinutes   int    `json:"defer_minutes,omitempty"`
+	WaitFor        string `json:"wait_for,omitempty"`
+	OnTimeout      string `json:"on_timeout,omitempty"` // re_evaluate | briefing | handled
+	Urgency        string `json:"urgency,omitempty"`    // action | fyi
+	Silent         bool   `json:"silent,omitempty"`
 	ActorType      string `json:"-"`
 	ActorID        string `json:"-"`
 }
@@ -145,6 +152,7 @@ func (e *Engine) populateTriageQueueStatus(now time.Time, st *TriageStatus) {
 		st.NextDueAt = trig.NextDueAt
 		st.SettlingCount = trig.SettlingCount
 		st.PendingDigestsCount = trig.PendingDigests
+		st.DeferredCount = trig.DeferredCount
 		due, _ := e.store.ListDigestItemsDueForTriageWithSettle(nowISO, false, !trig.MaxPendingReached, triageMaxCardsPerSweep)
 		if quietNow {
 			due = filterUrgentDigestItems(due)
@@ -255,6 +263,48 @@ func (e *Engine) deferTransientTriageBatch(due []DigestItem, now time.Time, errT
 	return exhausted
 }
 
+func (e *Engine) autoResolveExpiredHandledDefers(due []DigestItem, nowISO string, st *TriageStatus) []DigestItem {
+	remaining := make([]DigestItem, 0, len(due))
+	for _, it := range due {
+		if it.HoldUntil != "" && it.HoldUntil <= nowISO && it.Revision <= it.ReviewedRevision && it.DeferOnTimeout == "handled" {
+			st.ReviewedCount++
+			chID := normalizeDigestChannel(it.SuggestedChannel)
+			dec := triageDecisionItem{
+				ID:         it.ID,
+				Action:     "handled",
+				TriageNote: cmp.Or(it.TriageNote, "Deferred wait window expired with no escalation"),
+				ActorType:  ActorTypeSystem,
+				ActorID:    "triage_defer_timeout",
+			}
+			updated, committed, err := e.store.CommitDigestTriageDecision(it.ID, it.Revision, TriageDigestUpdate{
+				Status:             DigestStatusHandled,
+				SuggestedChannel:   chID,
+				TriageNote:         dec.TriageNote,
+				ClearDefer:         true,
+				ReviewedEventCount: it.EventCount,
+				ReadSource:         "triage",
+				DispositionReason:  "triage_defer_timeout",
+				NowISO:             nowISO,
+			})
+			if err != nil {
+				remaining = append(remaining, it)
+				continue
+			}
+			if !committed {
+				st.StaleConflictsCount++
+				e.recordTriageDecisionTrace(it, triageDecisionItem{TriageNote: "Concurrent digest update invalidated triage revision"}, "stale_rearm", chID, "", 0)
+				continue
+			}
+			st.HandledCount++
+			e.recordTriageDecisionTrace(updated, dec, "handled", chID, "", 0)
+			e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "handled", "id": it.ID, "item": updated}})
+			continue
+		}
+		remaining = append(remaining, it)
+	}
+	return remaining
+}
+
 // RunTriageSweep evaluates due unread Digest cards in one batched reasoning pass and routes direct_notify vs investigate outputs.
 func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageSweepOptions) TriageStatus {
 	if e == nil || e.store == nil {
@@ -289,6 +339,10 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	e.triageLastSweepAt = now
 	e.routerMu.Unlock()
 
+	if pruned, _ := e.store.PruneLiveBriefingBoard(now); pruned > 0 {
+		e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing_pruned", "count": pruned}})
+	}
+
 	quietNow := !opts.Force && (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now)
 	trig, _ := e.store.GetTriageTriggerState(nowISO, quietNow, tCfg.MaxPendingDigests)
 	respectSettle := !opts.Force && !trig.MaxPendingReached
@@ -302,9 +356,15 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	if quietNow {
 		due = filterUrgentDigestItems(due)
 	}
+	if mode == "sweep" && len(due) > 0 {
+		due = e.autoResolveExpiredHandledDefers(due, nowISO, &st)
+	}
 	if len(due) == 0 {
 		e.populateTriageQueueStatus(now, &st)
 		e.saveTriageStatus(st)
+		if st.HandledCount > 0 {
+			e.publishEvent(StreamEvent{Type: "triage_updated", Data: st})
+		}
 		return st
 	}
 
@@ -332,27 +392,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	return st
 }
 
-func (e *Engine) decideTriageBatch(
-	ctx context.Context,
-	cfg Config,
-	tCfg EventTriageConfig,
-	due []DigestItem,
-	candidateTopics []map[string]any,
-	recentGroupKeys []string,
-	mode string,
-) (map[string]triageDecisionItem, error) {
-	if e.llm == nil {
-		return fallbackTriageDecisions(due), nil
-	}
-	rtCfg, err := e.resolveRuntimeConfig(ctx)
-	if err != nil || (strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled) {
-		return fallbackTriageDecisions(due), nil
-	}
-	model := cmp.Or(strings.TrimSpace(tCfg.Model), strings.TrimSpace(rtCfg.Models.Fast), strings.TrimSpace(rtCfg.Models.DefaultChat))
-	if model == "" {
-		return fallbackTriageDecisions(due), nil
-	}
-
+func (e *Engine) buildTriageCardViews(due []DigestItem) []map[string]any {
 	cardViews := make([]map[string]any, 0, len(due))
 	for _, it := range due {
 		entry := map[string]any{
@@ -366,6 +406,17 @@ func (e *Engine) decideTriageBatch(
 			"event_count":       it.EventCount,
 			"severity":          it.Severity,
 			"trusted":           it.IsTrusted(),
+			"hold_count":        it.HoldCount,
+			"max_defers":        maxTriageDefers,
+		}
+		if it.DeferWaitFor != "" {
+			entry["defer_wait_for"] = it.DeferWaitFor
+		}
+		if it.DeferOnTimeout != "" {
+			entry["defer_on_timeout"] = it.DeferOnTimeout
+		}
+		if it.TriageNote != "" {
+			entry["prior_triage_note"] = it.TriageNote
 		}
 		if gk := deriveDeterministicGroupKey(it); gk != "" {
 			entry["structural_group_key"] = gk
@@ -392,6 +443,31 @@ func (e *Engine) decideTriageBatch(
 		}
 		cardViews = append(cardViews, entry)
 	}
+	return cardViews
+}
+
+func (e *Engine) decideTriageBatch(
+	ctx context.Context,
+	cfg Config,
+	tCfg EventTriageConfig,
+	due []DigestItem,
+	candidateTopics []map[string]any,
+	recentGroupKeys []string,
+	mode string,
+) (map[string]triageDecisionItem, error) {
+	if e.llm == nil {
+		return fallbackTriageDecisions(due), nil
+	}
+	rtCfg, err := e.resolveRuntimeConfig(ctx)
+	if err != nil || (strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled) {
+		return fallbackTriageDecisions(due), nil
+	}
+	model := cmp.Or(strings.TrimSpace(tCfg.Model), strings.TrimSpace(rtCfg.Models.Fast), strings.TrimSpace(rtCfg.Models.DefaultChat))
+	if model == "" {
+		return fallbackTriageDecisions(due), nil
+	}
+
+	cardViews := e.buildTriageCardViews(due)
 
 	payload := map[string]any{
 		"mode":             mode,
@@ -409,15 +485,16 @@ func (e *Engine) decideTriageBatch(
 	}
 	payloadJSON, _ := json.Marshal(payload)
 
-	sysPrompt := `You are Fleet's Chief of Staff Triage engine. Resolve EVERY digest card in one pass against candidate_topics (ongoing or done within 24h), recent_group_keys, triage_notes, and learned_prefs.
+	sysPrompt := `You are Fleet's Chief of Staff Triage engine. Resolve or defer EVERY digest card against candidate_topics (ongoing or done within 24h), recent_group_keys, triage_notes, and learned_prefs.
 Always follow triage_notes and learned_prefs first as overriding rules.
-For EACH card ID, choose one decisive action:
-- "direct_notify": self-explanatory update needing user awareness/reply without tool calls (PR merged/blocked, direct question, shipment/delivery, actionable email). If matched to an ongoing or recent done topic, set matched_topic_id to stitch it into that topic.
-- "investigate": ONLY when read-only tool inspection is needed (CI failure logs, ambiguous Slack/agent blocker, bug report) before reporting. Reuse an existing topic (matched_topic_id) when relevant, or reuse a key from structural_group_key / recent_group_keys in group_key so related items share 1 topic.
+For EACH card ID, choose one action:
+- "direct_notify": self-explanatory update needing user awareness/reply without tool calls (PR merged/blocked, direct question, shipment/delivery, actionable email). If matched to an ongoing or recent done topic, set matched_topic_id to stitch it into that topic. Set "urgency": "action" (needs reply/decision) or "fyi" (informational update) and reuse structural_group_key / recent_group_keys in "group_key" so related items group cleanly.
+- "investigate": ONLY when read-only tool inspection is needed (CI failure logs, ambiguous Slack/agent blocker, bug report) before reporting. Reuse matched_topic_id when relevant, or set group_key so related items share 1 topic. Set "silent": true on uncertain non-urgent checks to inspect quietly and resolve without notifying if nothing is wrong.
+- "defer": ONLY when hold_count < max_defers and mode="sweep" and the card needs more context before interrupting the user (in-progress CI, active Slack thread still unfolding, awaiting reply/merge, or low-urgency FYI best grouped into the next scheduled briefing). Provide "wait_for" (<=120 chars), "defer_minutes" (5-240, default 30), and "on_timeout" ("re_evaluate" | "briefing" | "handled").
 - "handled": already resolved, answered ("[You replied]"), or completed routine work needing no briefing card.
 - "noise": low-signal clutter, casual chatter, routine sync counts, or acknowledgements to archive silently.
 
-Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigate|handled|noise","channel":"general|work","matched_topic_id":"","group_key":"","title":"<=90 chars","summary":"1-2 crisp sentences","triage_note":"<=120 chars reason"}]}.`
+Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigate|defer|handled|noise","channel":"general|work","matched_topic_id":"","group_key":"","urgency":"action|fyi","silent":false,"defer_minutes":0,"wait_for":"","on_timeout":"re_evaluate|briefing|handled","title":"<=90 chars","summary":"1-2 crisp sentences","triage_note":"<=120 chars reason"}]}.`
 
 	tCtx, cancel := context.WithTimeout(ctx, triageDecisionTimeout)
 	defer cancel()
@@ -476,8 +553,10 @@ func parseTriageDecisionsJSON(raw string) (map[string]triageDecisionItem, error)
 
 func normalizeTriageDecisionAction(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "direct_notify", "investigate", "handled", "noise":
+	case "direct_notify", "investigate", "defer", "handled", "noise":
 		return strings.ToLower(strings.TrimSpace(raw))
+	case "hold":
+		return "defer"
 	default:
 		return "handled"
 	}

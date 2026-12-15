@@ -103,6 +103,7 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     onToast,
     onSessionsSSE,
     onSchedulesSSE,
+    onBriefingSSE,
     onDismissPendingApproval,
     onApprovalCreated,
     onMessageCreated,
@@ -135,6 +136,7 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     }
 
     onSchedulesSSE?.('ready', d);
+    onBriefingSSE?.('ready', d);
   };
 
   const trackSSESeq = (type: string, d: SSEEventPayload) => {
@@ -586,6 +588,7 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
         onAutoApproveUpdated,
         onSessionsSSE,
         onSchedulesSSE,
+        onBriefingSSE,
       },
       refreshChannelsNow,
       scheduleAllTopicsRefresh

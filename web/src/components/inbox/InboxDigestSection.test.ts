@@ -190,13 +190,13 @@ describe('InboxDigestSection mark all read', () => {
     });
     await screen.findByText('Triage sweep completed');
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Ignore Matching Events' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Mute source' }));
 
     await waitFor(() => {
       expect(lastAction).toBe('ignore_events');
       expect(lastHours).toBe(4);
     });
-    await screen.findByText('Ignoring matching events for 4h');
+    await screen.findByText('Muted all matching events for 4h');
 
     await fireEvent.click(screen.getByRole('button', { name: 'Triage' }));
     await screen.findByText('EDF Debounce');

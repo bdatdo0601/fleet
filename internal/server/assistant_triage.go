@@ -24,6 +24,9 @@ func registerAssistantTriageAndRuleRoutes(
 			MessageID   int64  `json:"message_id"`
 			Hours       *int   `json:"hours"`
 			SnoozeHours int    `json:"snooze_hours"`
+			Scope       string `json:"scope"`
+			WaitFor     string `json:"wait_for"`
+			OnTimeout   string `json:"on_timeout"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
@@ -32,7 +35,16 @@ func registerAssistantTriageAndRuleRoutes(
 		if req.Hours != nil {
 			hours = *req.Hours
 		}
-		res, err := eng.ExecuteDigestAction(r.Context(), r.PathValue("id"), req.Action, req.ChannelID, req.Note, req.MessageID, hours)
+		res, err := eng.ExecuteDigestActionWithOptions(r.Context(), r.PathValue("id"), assistant.DigestActionOptions{
+			Action:    req.Action,
+			ChannelID: req.ChannelID,
+			Note:      req.Note,
+			MessageID: req.MessageID,
+			Hours:     hours,
+			Scope:     req.Scope,
+			WaitFor:   req.WaitFor,
+			OnTimeout: req.OnTimeout,
+		})
 		if err != nil {
 			return err
 		}
@@ -74,6 +86,7 @@ func registerAssistantTriageAndRuleRoutes(
 		writeJSON(w, http.StatusOK, eng.GetTriageStatus())
 		return nil
 	}))
+	registerAssistantBriefingRoutes(mux, eng, route)
 	mux.HandleFunc("GET /v1/assistant/stream-prefs", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		content, err := eng.GetStreamPreferences()
 		if err != nil {
@@ -97,6 +110,38 @@ func registerAssistantTriageAndRuleRoutes(
 		return nil
 	}))
 	registerAssistantEventTraceRoutes(mux, eng, route)
+}
+
+func registerAssistantBriefingRoutes(
+	mux *http.ServeMux,
+	eng *assistant.Engine,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/assistant/briefing", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		board, err := eng.GetLiveBriefingBoard(time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, board)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/briefing/clear", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Scope    string `json:"scope"`
+			GroupKey string `json:"group_key"`
+		}
+		if r.ContentLength != 0 {
+			if err := readJSONBody(w, r, &req); err != nil {
+				return err
+			}
+		}
+		cleared, board, err := eng.ClearLiveBriefingBoard(req.Scope, req.GroupKey)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": cleared, "board": board})
+		return nil
+	}))
 }
 
 func registerAssistantEventTraceRoutes(

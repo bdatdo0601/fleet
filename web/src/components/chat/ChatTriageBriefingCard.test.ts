@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getStringProp, parseJsonObject } from '../../lib/decode';
+import { getStringProp, isNumber, parseJsonObject } from '../../lib/decode';
 import { appStore } from '../../lib/stores/app.svelte';
 import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
 import ToastContainer from '../ToastContainer.svelte';
@@ -20,14 +20,26 @@ afterEach(() => {
 
 describe('ChatTriageBriefingCard', () => {
   it('resolves items independently and focuses spawned topic without affecting siblings', async () => {
-    const captured: Array<{ id: string; action: string; message_id: unknown }> = [];
+    const captured: Array<{
+      id: string;
+      action: string;
+      message_id: unknown;
+      scope?: unknown;
+      on_timeout?: unknown;
+    }> = [];
 
     testServer.use(
       http.post('/v1/assistant/digest/:id/action', async ({ params, request }) => {
         const body = parseJsonObject(await request.text()) ?? {};
         const id = String(params.id || '');
         const action = getStringProp(body, 'action');
-        captured.push({ id, action, message_id: body.message_id });
+        captured.push({
+          id,
+          action,
+          message_id: body.message_id,
+          scope: body.scope,
+          on_timeout: body.on_timeout,
+        });
 
         if (action === 'open_thread') {
           return HttpResponse.json({
@@ -121,22 +133,201 @@ describe('ChatTriageBriefingCard', () => {
     await waitFor(() => {
       expect(captured).toHaveLength(1);
     });
-    expect(captured[0]).toEqual({ id: 'dg-brief-1', action: 'open_thread', message_id: 901 });
+    expect(captured[0]).toEqual({
+      id: 'dg-brief-1',
+      action: 'open_thread',
+      message_id: 901,
+      scope: undefined,
+      on_timeout: undefined,
+    });
     expect(onFocusTopic).toHaveBeenCalledWith('top-pr-77');
 
     const slugBtn = await screen.findByRole('button', { name: '$pr-77-review' });
     await fireEvent.click(slugBtn);
     expect(onFocusTopic).toHaveBeenCalledTimes(2);
 
-    const ignoreBtns = screen.getAllByRole('button', { name: 'Ignore Matching Events' });
+    const ignoreBtns = screen.getAllByRole('button', { name: 'Mute source' });
     expect(ignoreBtns).toHaveLength(1);
     await fireEvent.click(ignoreBtns[0]);
 
     await waitFor(() => {
       expect(captured).toHaveLength(2);
     });
-    expect(captured[1]).toEqual({ id: 'dg-brief-2', action: 'ignore_events', message_id: 901 });
+    expect(captured[1]).toEqual({
+      id: 'dg-brief-2',
+      action: 'ignore_events',
+      message_id: 901,
+      scope: 'source',
+      on_timeout: undefined,
+    });
     await screen.findByText('Ignored');
     expect(screen.queryByText('Picking spot for Friday.')).toBeNull();
+  });
+
+  it('groups FYI items separately from Action needed, supports Defer, scoped Mute, Done all, and Mark all done', async () => {
+    const captured: Array<{
+      id: string;
+      action: string;
+      hours?: unknown;
+      scope?: unknown;
+      on_timeout?: unknown;
+    }> = [];
+
+    testServer.use(
+      http.post('/v1/assistant/digest/:id/action', async ({ params, request }) => {
+        const body = parseJsonObject(await request.text()) ?? {};
+        const id = String(params.id || '');
+        const action = getStringProp(body, 'action');
+        captured.push({
+          id,
+          action,
+          hours: body.hours,
+          scope: body.scope,
+          on_timeout: body.on_timeout,
+        });
+
+        return HttpResponse.json({
+          ok: true,
+          action,
+          digest_id: id,
+          hours: isNumber(body.hours) ? body.hours : 0,
+          scope: getStringProp(body, 'scope') || undefined,
+          on_timeout: getStringProp(body, 'on_timeout') || undefined,
+        });
+      })
+    );
+
+    render(ToastContainer);
+    render(ChatTriageBriefingCard, {
+      props: {
+        title: 'Triage Briefing (4 items)',
+        messageId: 902,
+        data: {
+          items: [
+            {
+              digest_id: 'dg-act-1',
+              category: 'github',
+              severity: 'error',
+              subject: 'github:org/repo#99',
+              title: 'Production build failing',
+              summary: 'Main branch CI failed',
+              status: 'open',
+              channel_id: 'general',
+              group_key: 'github:org/repo',
+              group_label: 'github · org/repo',
+              urgency: 'action',
+              ignore_item_target: 'github:org/repo#99',
+              ignore_source_target: 'github.*',
+            },
+            {
+              digest_id: 'dg-fyi-1',
+              category: 'slack',
+              severity: 'info',
+              subject: 'slack:T1:C9:t1',
+              title: 'Design sync notes',
+              summary: 'Notes posted',
+              status: 'open',
+              channel_id: 'general',
+              group_key: 'slack:T1:C9',
+              group_label: 'slack · #design',
+              urgency: 'fyi',
+              ignore_item_target: 'slack:T1:C9:t1',
+              ignore_source_target: 'slack:T1:C9*',
+            },
+            {
+              digest_id: 'dg-fyi-2',
+              category: 'slack',
+              severity: 'info',
+              subject: 'slack:T1:C9:t2',
+              title: 'Icon tweak discussion',
+              summary: 'SVG spacing updates',
+              status: 'open',
+              channel_id: 'general',
+              group_key: 'slack:T1:C9',
+              group_label: 'slack · #design',
+              urgency: 'fyi',
+              ignore_item_target: 'slack:T1:C9:t2',
+              ignore_source_target: 'slack:T1:C9*',
+            },
+            {
+              digest_id: 'dg-fyi-3',
+              category: 'slack',
+              severity: 'info',
+              subject: 'slack:T1:C9:t3',
+              title: 'Lunch poll reminder',
+              summary: 'Vote by noon',
+              status: 'open',
+              channel_id: 'general',
+              group_key: 'slack:T1:C9',
+              group_label: 'slack · #design',
+              urgency: 'fyi',
+              ignore_item_target: 'slack:T1:C9:t3',
+              ignore_source_target: 'slack:T1:C9*',
+            },
+          ],
+        },
+      },
+    });
+
+    await screen.findByText(/Action needed \(1\)/);
+    await screen.findByText('Production build failing');
+    await screen.findByText('slack · #design');
+    expect(screen.queryByText('Design sync notes')).toBeNull();
+    await screen.findByRole('button', { name: 'Mark all done' });
+
+    const deferCarets = screen.getAllByRole('button', { name: 'More Defer actions' });
+    await fireEvent.click(deferCarets[0]);
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Defer to next briefing/ }));
+    await waitFor(() => {
+      expect(captured).toContainEqual({
+        id: 'dg-act-1',
+        action: 'defer',
+        hours: undefined,
+        scope: undefined,
+        on_timeout: 'briefing',
+      });
+    });
+    await screen.findByText('Deferred');
+
+    await fireEvent.click(screen.getByRole('button', { name: /slack · #design/ }));
+    await screen.findByText('Design sync notes');
+
+    const itemMuteBtns = screen.getAllByRole('button', { name: 'Mute this item' });
+    await fireEvent.click(itemMuteBtns[0]);
+    await waitFor(() => {
+      expect(captured).toContainEqual({
+        id: 'dg-fyi-1',
+        action: 'ignore_events',
+        hours: 24,
+        scope: 'item',
+        on_timeout: undefined,
+      });
+    });
+
+    const muteCarets = screen.getAllByRole('button', { name: 'More Mute this item actions' });
+    await fireEvent.click(muteCarets[0]);
+    await fireEvent.click(
+      screen.getByRole('menuitem', { name: /Briefing only for source \(24h\)/ })
+    );
+    await waitFor(() => {
+      expect(captured).toContainEqual({
+        id: 'dg-fyi-2',
+        action: 'ignore_events',
+        hours: 24,
+        scope: 'briefing_only',
+        on_timeout: undefined,
+      });
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Done all' }));
+    await waitFor(() => {
+      expect(captured).toContainEqual({
+        id: 'dg-fyi-3',
+        action: 'done',
+        hours: undefined,
+        scope: undefined,
+        on_timeout: undefined,
+      });
+    });
   });
 });

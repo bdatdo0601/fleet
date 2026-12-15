@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { relTime } from "../../lib/api";
-  import { describeDigestDisposition } from "../../lib/digest";
+  import { type DigestIgnoreScope, describeDigestDisposition } from "../../lib/digest";
   import { sourceBadgeVariant } from "../../lib/inbox";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
@@ -24,7 +24,7 @@
     onDigestAction?: (
       item: DigestItem,
       action: DigestActionKind,
-      opts?: { hours?: number }
+      opts?: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string; waitFor?: string }
     ) => Promise<void>;
     onNavigate: (hash: string) => void;
   }
@@ -182,11 +182,25 @@
       const items: ActionSplitItem[] = [];
 
       if (actionHandler && !isHandled) {
-        items.push({
-          id: "done",
-          label: "Done",
-          onSelect: () => actionHandler(item, "done"),
-        });
+        items.push(
+          {
+            id: "done",
+            label: "Done",
+            onSelect: () => actionHandler(item, "done"),
+          },
+          {
+            id: "defer-4h",
+            label: "Defer 4h",
+            description: "Hide for 4h unless matching events arrive",
+            onSelect: () => actionHandler(item, "defer", { hours: 4 }),
+          },
+          {
+            id: "defer-briefing",
+            label: "Defer to next briefing",
+            description: "Hold until the next scheduled briefing",
+            onSelect: () => actionHandler(item, "defer", { onTimeout: "briefing" }),
+          },
+        );
       }
 
       return {
@@ -197,7 +211,20 @@
     }
 
     if (actionHandler && !isHandled) {
-      const items: ActionSplitItem[] = [];
+      const items: ActionSplitItem[] = [
+        {
+          id: "defer-4h",
+          label: "Defer 4h",
+          description: "Hide for 4h unless matching events arrive",
+          onSelect: () => actionHandler(item, "defer", { hours: 4 }),
+        },
+        {
+          id: "defer-briefing",
+          label: "Defer to next briefing",
+          description: "Hold until the next scheduled briefing",
+          onSelect: () => actionHandler(item, "defer", { onTimeout: "briefing" }),
+        },
+      ];
 
       if (canMarkUnread) {
         items.push({
@@ -217,9 +244,9 @@
     return null;
   });
 
-  function handleIgnoreEvents(hours: number) {
+  function handleIgnoreEvents(hours: number, scope?: DigestIgnoreScope) {
     if (onDigestAction) {
-      return onDigestAction(item, "ignore_events", { hours });
+      return onDigestAction(item, "ignore_events", { hours, scope });
     }
 
     return onMuteSimilar?.(item);
@@ -283,11 +310,16 @@
       </ul>
     {/if}
 
-    {#if item.triage_note}
+    {#if item.triage_note || item.defer_wait_for}
       <div
-        class="text-xs text-text-soft bg-surface-2/60 border border-border-subtle rounded-[8px] px-2.5 py-1.5"
+        class="text-xs text-text-soft bg-surface-2/60 border border-border-subtle rounded-[8px] px-2.5 py-1.5 flex flex-col gap-0.5"
       >
-        Triage: {item.triage_note}
+        {#if item.triage_note}
+          <div>Triage: {item.triage_note}</div>
+        {/if}
+        {#if item.defer_wait_for}
+          <div>Waiting for: {item.defer_wait_for}</div>
+        {/if}
       </div>
     {/if}
 
@@ -307,7 +339,12 @@
           onPrimary={resolveActionConfig.onPrimary}
         />
       {/if}
-      <IgnoreEventsButton disabled={busy} onIgnore={handleIgnoreEvents} />
+      <IgnoreEventsButton
+        disabled={busy}
+        category={item.category}
+        subject={item.subject}
+        onIgnore={handleIgnoreEvents}
+      />
       <button
         type="button"
         class="btn btn-sm"

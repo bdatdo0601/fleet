@@ -11,6 +11,7 @@
   interface Props {
     viewState: ChatViewState;
     drawerSummary: DrawerBadgeSummary;
+    briefingBadge?: { count: number; actionCount: number };
     schedulesBadgeCount: number | undefined;
     sandboxEnabled: boolean;
     isEventsFeed: boolean;
@@ -21,6 +22,7 @@
     onNavigate: (hash: string) => void;
     onNewChannel: () => void;
     onOpenInbox: () => void;
+    onToggleBriefing?: () => void;
     onToggleDrawer: () => void;
     onOpenWorkspace: () => void;
     onResetChannel: () => void;
@@ -39,6 +41,7 @@
   let {
     viewState: s,
     drawerSummary,
+    briefingBadge = { count: 0, actionCount: 0 },
     schedulesBadgeCount,
     sandboxEnabled,
     isEventsFeed,
@@ -49,6 +52,7 @@
     onNavigate,
     onNewChannel,
     onOpenInbox,
+    onToggleBriefing,
     onToggleDrawer,
     onOpenWorkspace,
     onResetChannel,
@@ -224,6 +228,30 @@
   </div>
 
   <div class="flex flex-nowrap items-center min-w-0 flex-none justify-end gap-1">
+    {#if onToggleBriefing}
+      <button
+        type="button"
+        class={`${ACTION_BTN_CLS}${s.drawerOpen && s.drawerTab === 'briefing' ? ' bg-accent-soft text-accent-text' : ''}`}
+        title="Live Briefing drawer (⌘⇧B / Ctrl+Shift+B)"
+        aria-label="Live Briefing drawer"
+        aria-expanded={s.drawerOpen && s.drawerTab === 'briefing' ? 'true' : 'false'}
+        onclick={onToggleBriefing}
+      >
+        <span
+          class={briefingBadge.actionCount > 0
+            ? 'topic-dot topic-dot-needs'
+            : briefingBadge.count > 0
+              ? 'topic-dot topic-dot-open'
+              : 'hidden'}
+        ></span>
+        <SvgIcon paths={['M4 6h16', 'M4 12h10', 'M4 18h14', 'M18 11v6']} className="w-[15px] h-[15px] flex-none" />
+        <span class="max-[640px]:hidden">Briefing</span>
+        <span class={briefingBadge.count > 0 ? COUNT_PILL_CLS : 'hidden'}>
+          {briefingBadge.count > 0 ? String(briefingBadge.count) : ''}
+        </span>
+      </button>
+    {/if}
+
     <button
       type="button"
       class={ACTION_BTN_CLS}

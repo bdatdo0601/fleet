@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { type Snippet, tick } from "svelte";
+  import { computeFloatingMenuPosition, isMobileMenuViewport } from "../../lib/floatingMenu";
 
   export interface ActionSplitItem {
     id: string;
@@ -19,7 +20,9 @@
     active?: boolean;
     disabled?: boolean;
     align?: "left" | "right";
+    mobileSheet?: boolean;
     menuLabel?: string;
+    menuHeader?: string;
     items?: ActionSplitItem[];
     onPrimary: () => void | Promise<void>;
     icon?: Snippet;
@@ -35,6 +38,8 @@
     disabled = false,
     align = "left",
     menuLabel = "",
+    mobileSheet = undefined,
+    menuHeader = "",
     items = [],
     onPrimary,
     icon,
@@ -42,6 +47,8 @@
   }: Props = $props();
 
   let open = $state(false);
+  let isMobileSheet = $state(false);
+  let menuStyle = $state("");
   let rootEl = $state<HTMLDivElement | null>(null);
   let caretEl = $state<HTMLButtonElement | null>(null);
   let menuEl = $state<HTMLDivElement | null>(null);
@@ -74,6 +81,44 @@
 
   const resolvedMenuLabel = $derived(menuLabel || `More ${label} actions`);
 
+  function resolveMobileSheet() {
+    return mobileSheet ?? isMobileMenuViewport();
+  }
+
+  function updateMenuLayout() {
+    if (!('window' in globalThis)) {
+      return;
+    }
+
+    const mobile = resolveMobileSheet();
+
+    isMobileSheet = mobile;
+
+    if (mobile || !rootEl || !menuEl) {
+      menuStyle = "";
+
+      return;
+    }
+
+    const anchorRect = rootEl.getBoundingClientRect();
+    const menuRect = menuEl.getBoundingClientRect();
+
+    const pos = computeFloatingMenuPosition(
+      anchorRect,
+      {
+        width: menuRect.width || 240,
+        height: menuRect.height || 200,
+      },
+      {
+        width: window.innerWidth,
+        height: window.innerHeight,
+      },
+      align,
+    );
+
+    menuStyle = `top:${pos.top}px;left:${pos.left}px;max-height:${pos.maxHeight}px;`;
+  }
+
   $effect(() => {
     if (disabled && open) {
       open = false;
@@ -81,16 +126,40 @@
   });
 
   $effect(() => {
-    if (!open || typeof document === "undefined") {
+    if (!(open && 'document' in globalThis)) {
+      menuStyle = "";
+
       return;
     }
+
+    isMobileSheet = resolveMobileSheet();
+
+    let rafId = 0;
+
+    const syncLayout = () => {
+      updateMenuLayout();
+    };
+
+    void tick().then(() => {
+      syncLayout();
+
+      if ('requestAnimationFrame' in globalThis) {
+        rafId = requestAnimationFrame(syncLayout);
+      }
+    });
 
     const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target;
 
-      if (rootEl && target instanceof Node && !rootEl.contains(target)) {
-        open = false;
+      if (!(target instanceof Node)) {
+        return;
       }
+
+      if (rootEl?.contains(target) || menuEl?.contains(target)) {
+        return;
+      }
+
+      open = false;
     };
 
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -103,16 +172,28 @@
 
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", syncLayout);
+    window.addEventListener("scroll", syncLayout, true);
 
     return () => {
+      if (rafId && 'cancelAnimationFrame' in globalThis) {
+        cancelAnimationFrame(rafId);
+      }
+
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", syncLayout);
+      window.removeEventListener("scroll", syncLayout, true);
     };
   });
 
   function toggleMenu() {
     if (disabled) {
       return;
+    }
+
+    if (!open) {
+      isMobileSheet = resolveMobileSheet();
     }
 
     open = !open;
@@ -170,7 +251,7 @@
 {#if items.length === 0}
   <button
     type="button"
-    class={`${baseBtnCls}${className ? ` ${className}` : ""}`}
+    class={`${baseBtnCls} max-sm:min-h-[38px] min-w-0${className ? ` ${className}` : ""}`}
     title={title || undefined}
     aria-pressed={ariaPressed}
     {disabled}
@@ -179,16 +260,16 @@
     {#if icon}
       {@render icon()}
     {/if}
-    <span>{label}</span>
+    <span class="truncate">{label}</span>
   </button>
 {:else}
   <div
     bind:this={rootEl}
-    class={`relative inline-flex items-stretch max-w-full${className ? ` ${className}` : ""}`}
+    class={`relative inline-flex items-stretch max-w-full min-w-0${className ? ` ${className}` : ""}`}
   >
     <button
       type="button"
-      class={`${baseBtnCls} rounded-r-none`}
+      class={`${baseBtnCls} rounded-r-none min-w-0 max-sm:min-h-[38px]`}
       title={title || undefined}
       aria-pressed={ariaPressed}
       {disabled}
@@ -200,12 +281,12 @@
       {#if icon}
         {@render icon()}
       {/if}
-      <span>{label}</span>
+      <span class="truncate">{label}</span>
     </button>
     <button
       bind:this={caretEl}
       type="button"
-      class={`${baseBtnCls} rounded-l-none -ml-px px-1.5 min-w-[26px]`}
+      class={`${baseBtnCls} rounded-l-none -ml-px px-1.5 min-w-[28px] max-sm:min-w-[38px] max-sm:min-h-[38px] max-sm:px-2.5 shrink-0`}
       aria-haspopup="menu"
       aria-expanded={open}
       aria-label={resolvedMenuLabel}
@@ -229,23 +310,56 @@
     </button>
 
     {#if open}
+      {#if isMobileSheet}
+        <button
+          type="button"
+          aria-label="Close menu"
+          class="fixed inset-0 z-[70] bg-black/45 border-0 p-0 cursor-default"
+          onclick={() => {
+            open = false;
+            caretEl?.focus();
+          }}
+        ></button>
+      {/if}
       <div
         bind:this={menuEl}
         role="menu"
         aria-label={resolvedMenuLabel}
         tabindex="-1"
         onkeydown={handleMenuKeydown}
-        class={`absolute top-full z-30 mt-1 min-w-[210px] max-w-[300px] rounded-[10px] border border-border bg-surface shadow-lg p-1 flex flex-col gap-0.5 ${
-          align === "right" ? "right-0" : "left-0"
-        }`}
+        style={!isMobileSheet && menuStyle ? menuStyle : undefined}
+        class={isMobileSheet
+          ? "fixed inset-x-0 bottom-0 z-[75] max-h-[75dvh] overflow-y-auto rounded-t-[16px] border-t border-border bg-surface shadow-2xl p-3 pb-[max(14px,env(safe-area-inset-bottom))] flex flex-col gap-1"
+          : "fixed z-[75] overflow-y-auto min-w-[220px] max-w-[min(320px,calc(100vw-16px))] rounded-[10px] border border-border bg-surface shadow-lg p-1 flex flex-col gap-0.5"}
       >
+        {#if isMobileSheet}
+          <div class="flex items-center justify-between gap-2 px-1 pb-2 mb-1 border-b border-border-subtle">
+            <span class="text-xs font-semibold text-text break-words min-w-0">
+              {menuHeader || resolvedMenuLabel}
+            </span>
+            <button
+              type="button"
+              class="btn btn-sm min-h-[36px] px-2.5 shrink-0"
+              onclick={() => {
+                open = false;
+                caretEl?.focus();
+              }}
+            >
+              Close
+            </button>
+          </div>
+        {:else if menuHeader}
+          <div class="px-2.5 py-1 text-[11px] font-medium text-text-soft border-b border-border-subtle mb-0.5 break-all">
+            {menuHeader}
+          </div>
+        {/if}
         {#each items as item (item.id)}
           <button
             type="button"
             role="menuitem"
             title={item.title || undefined}
             disabled={disabled || item.disabled}
-            class={`w-full text-left px-2.5 py-1.5 rounded-[7px] border-0 bg-transparent cursor-pointer flex flex-col gap-0.5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${itemToneCls(item.variant)}`}
+            class={`w-full text-left ${isMobileSheet ? "min-h-[44px] py-2.5 px-3" : "px-2.5 py-1.5"} rounded-[7px] border-0 bg-transparent cursor-pointer flex flex-col gap-0.5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${itemToneCls(item.variant)}`}
             onclick={() => handleSelectItem(item)}
           >
             <span class="text-xs font-medium leading-[1.3]">{item.label}</span>

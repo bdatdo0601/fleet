@@ -54,8 +54,23 @@ func messageHasTriageBriefingWidget(widgets []WidgetPayload) bool {
 	return false
 }
 
-func buildDiscordTriageBriefingRows(msg Message, deepLink string) []map[string]any {
+func buildDiscordTriageBriefingRowsFromMaps(items []map[string]any, deepLink string) []map[string]any {
 	var rows []map[string]any
+	for idx, entry := range items {
+		if len(rows) >= 4 {
+			break
+		}
+		if row, ok := buildDiscordTriageBriefingRow(idx, entry); ok {
+			rows = append(rows, row)
+		}
+	}
+	if deepLink != "" {
+		rows = append(rows, buildDiscordActionRow([]map[string]any{buildDiscordLinkButton(deepLink)})...)
+	}
+	return rows
+}
+
+func buildDiscordTriageBriefingRows(msg Message, deepLink string) []map[string]any {
 	for _, w := range msg.Widgets {
 		if w.Kind != "triage_briefing" {
 			continue
@@ -64,25 +79,9 @@ func buildDiscordTriageBriefingRows(msg Message, deepLink string) []map[string]a
 		if !ok {
 			continue
 		}
-		rawItems, ok := dataMap["items"].([]any)
-		if !ok {
-			continue
-		}
-		for idx, raw := range rawItems {
-			if len(rows) >= 4 {
-				break
-			}
-			row, ok := buildDiscordTriageBriefingRow(idx, raw)
-			if ok {
-				rows = append(rows, row)
-			}
-		}
-		break
+		return buildDiscordTriageBriefingRowsFromMaps(extractTriageBriefingItems(dataMap), deepLink)
 	}
-	if deepLink != "" {
-		rows = append(rows, buildDiscordActionRow([]map[string]any{buildDiscordLinkButton(deepLink)})...)
-	}
-	return rows
+	return buildDiscordTriageBriefingRowsFromMaps(nil, deepLink)
 }
 
 func buildDiscordTriageBriefingRow(idx int, raw any) (map[string]any, bool) {
@@ -196,6 +195,45 @@ func (e *Engine) resolveTriageBriefingDeliveryWithGate(
 	return dec, actorType, actorID
 }
 
+func (e *Engine) deliverTriageBriefingToDiscordDirect(
+	ctx context.Context,
+	cfg Config,
+	chID, header, body string,
+	widgetItems []map[string]any,
+	dec NotificationDecision,
+) (mirrored bool, loud bool) {
+	if e == nil || e.store == nil || dec.Action == NotifyActionDrop {
+		return false, false
+	}
+	silent := dec.Silent
+	loud = !silent
+	if !cfg.Discord.Enabled {
+		return false, loud
+	}
+	discChID := resolveDiscordTargetChannelID(cfg.Discord, chID, true)
+	if discChID == "" {
+		return false, loud
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	tok, err := e.resolveDiscordBotToken(reqCtx, cfg.Discord)
+	if err != nil || tok == "" {
+		return false, loud
+	}
+	deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, chID, "", 0)
+	rows := buildDiscordTriageBriefingRowsFromMaps(widgetItems, deepLink)
+	content := cmp.Or(strings.TrimSpace(header), "Triage Briefing")
+	if strings.TrimSpace(body) != "" {
+		content = fmt.Sprintf("**%s**\n%s", content, strings.TrimSpace(body))
+	}
+	chunks := splitDiscordContent(content, 1900)
+	if len(chunks) == 0 {
+		chunks = []string{"Triage Briefing"}
+	}
+	e.deliverDiscordMirrorChunks(reqCtx, tok, chID, "", 0, discChID, deepLink, "", chunks, nil, rows, nil, silent)
+	return true, loud
+}
+
 func (e *Engine) mirrorTriageBriefingToDiscordWithDecision(ctx context.Context, cfg Config, msg Message, dec NotificationDecision) (mirrored bool, loud bool) {
 	if e == nil || e.store == nil || msg.ID <= 0 {
 		return false, false
@@ -226,50 +264,4 @@ func (e *Engine) mirrorTriageBriefingToDiscordWithDecision(ctx context.Context, 
 	}
 	e.deliverDiscordMirrorChunks(reqCtx, tok, msg.ChannelID, "", msg.ID, discChID, deepLink, "", chunks, nil, rows, nil, silent)
 	return true, loud
-}
-
-func (e *Engine) syncMergedTriageBriefingToDiscordWithDecision(ctx context.Context, cfg Config, msg Message, dec NotificationDecision) (mirrored bool, loud bool) {
-	if e == nil || e.store == nil || msg.ID <= 0 {
-		return false, false
-	}
-	refs, err := e.store.ListExternalMessageRefsByMessageIDs("discord", []int64{msg.ID})
-	if err != nil || len(refs) == 0 {
-		return e.mirrorTriageBriefingToDiscordWithDecision(ctx, cfg, msg, dec)
-	}
-	if !cfg.Discord.Enabled {
-		return false, false
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	tok, err := e.resolveDiscordBotToken(reqCtx, cfg.Discord)
-	if err != nil || tok == "" {
-		return false, false
-	}
-	api := e.discordClient()
-	deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, msg.ChannelID, "", msg.ID)
-	rows := buildDiscordTriageBriefingRows(msg, deepLink)
-	chunks := splitDiscordContent(msg.Content, 1900)
-	if len(chunks) == 0 {
-		chunks = []string{"Triage Briefing"}
-	}
-	targetRef := refs[len(refs)-1]
-	discChID := cmp.Or(strings.TrimSpace(targetRef.ExternalChannelID), resolveDiscordTargetChannelID(cfg.Discord, msg.ChannelID, true))
-	if discChID == "" {
-		return false, false
-	}
-	bodyText := chunks[0]
-	if len(chunks) > 1 {
-		bodyText = truncateText(msg.Content, 1900)
-	}
-	if editErr := api.EditMessage(reqCtx, tok, discChID, targetRef.ExternalID, map[string]any{
-		"content":    bodyText,
-		"components": rows,
-	}); editErr != nil {
-		if isDiscordNotFoundErr(editErr) {
-			return e.mirrorTriageBriefingToDiscordWithDecision(ctx, cfg, msg, dec)
-		}
-		e.warnErr("discord merged triage briefing edit failed", editErr, "message_id", msg.ID, "discord_message_id", targetRef.ExternalID)
-		return false, false
-	}
-	return true, false
 }

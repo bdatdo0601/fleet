@@ -1,5 +1,4 @@
 import {
-  type ChatDrawerTab,
   clampChatDrawerWidth,
   collectDrawerChannelChips,
   DEFAULT_CHAT_DRAWER_WIDTH,
@@ -149,6 +148,14 @@ export function computeTopicsTabDotClass(ongoingTopics: readonly TopicRecord[]) 
   return ongoingTopics.length > 0 ? 'topic-dot topic-dot-open' : 'hidden';
 }
 
+export function computeBriefingTabDotClass(count: number, actionCount: number) {
+  if (actionCount > 0) {
+    return 'topic-dot topic-dot-needs';
+  }
+
+  return count > 0 ? 'topic-dot topic-dot-open' : 'hidden';
+}
+
 export function computeSessionsTabDotClass(tone: 'none' | 'open' | 'running' | 'needs') {
   if (tone === 'needs') {
     return 'topic-dot topic-dot-needs';
@@ -202,9 +209,22 @@ export function computeTopicsDrawerState(
   };
 }
 
+function pickHiddenTopicsTab(hasBriefing: boolean, hasSessions: boolean, hasJobs: boolean) {
+  if (hasBriefing) {
+    return 'briefing' as const;
+  }
+
+  if (hasSessions) {
+    return 'sessions' as const;
+  }
+
+  return hasJobs ? ('jobs' as const) : ('topics' as const);
+}
+
 export function resolveDrawerEffectiveTab(
-  activeTab: ChatDrawerTab,
+  activeTab: string,
   hasTabs: boolean,
+  hasBriefing: boolean,
   hasSessions: boolean,
   hasJobs: boolean,
   hideTopicsTab: boolean
@@ -213,17 +233,21 @@ export function resolveDrawerEffectiveTab(
     return 'topics' as const;
   }
 
-  if (activeTab === 'sessions' && hasSessions) {
+  const norm = activeTab.trim().toLowerCase();
+
+  if (norm === 'briefing' && hasBriefing) {
+    return 'briefing' as const;
+  }
+
+  if (norm === 'sessions' && hasSessions) {
     return 'sessions' as const;
   }
 
-  if (activeTab === 'jobs' && hasJobs) {
+  if (norm === 'jobs' && hasJobs) {
     return 'jobs' as const;
   }
 
-  if (hideTopicsTab) {
-    return hasSessions ? ('sessions' as const) : hasJobs ? ('jobs' as const) : ('topics' as const);
-  }
-
-  return 'topics' as const;
+  return hideTopicsTab
+    ? pickHiddenTopicsTab(hasBriefing, hasSessions, hasJobs)
+    : ('topics' as const);
 }

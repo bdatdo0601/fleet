@@ -164,7 +164,7 @@
             <Field label="Action (Sink)">
               {#snippet children(id)}
                 <select {id} bind:value={rule.sink}>
-                  <option value="noise">Drop (Noise)</option>
+                  <option value="noise">Drop all matching events (Noise)</option>
                   <option value="digest">Hold in Digest</option>
                   <option value="escalate">Escalate Immediately</option>
                 </select>

@@ -444,6 +444,34 @@ func (e *Engine) ListEventMutes(now time.Time) []EventMuteRule {
 	return e.loadEventMutes(now.UTC())
 }
 
+// AddIngressRule validates and stores an EventIngressRule (pruning expired rules first).
+func (e *Engine) AddIngressRule(rule EventIngressRule) (EventIngressRule, error) {
+	if e == nil || e.store == nil {
+		return EventIngressRule{}, newErr("assistant store unavailable", 503)
+	}
+	now := time.Now().UTC()
+	if rule.ID == "" {
+		rule.ID = fmt.Sprintf("r-%d", now.UnixNano())
+	}
+	if rule.Enabled == nil {
+		on := true
+		rule.Enabled = &on
+	}
+	curRules := e.Config().Events.IngressRules
+	kept := make([]EventIngressRule, 0, len(curRules)+1)
+	for _, r := range curRules {
+		if !isIngressRuleExpired(r, now) {
+			kept = append(kept, r)
+		}
+	}
+	kept = append(kept, rule)
+	if err := e.persistIngressRules(kept); err != nil {
+		return EventIngressRule{}, err
+	}
+	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "ingress_rule", "rule": rule}})
+	return rule, nil
+}
+
 // AddEventMute validates and stores a mute/snooze as an expiring sink=noise ingress rule.
 func (e *Engine) AddEventMute(rule EventMuteRule) (EventMuteRule, error) {
 	if e == nil || e.store == nil {

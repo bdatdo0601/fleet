@@ -662,6 +662,13 @@ func (e *Engine) actOnAttentionTopicWithSkip(ctx context.Context, topicID, actio
 	case "clear":
 		cleared := false
 		patch.NeedsUser = &cleared
+	case "defer":
+		if hours <= 0 {
+			hours = 4
+		}
+		hours = min(hours, 168)
+		until := formatTimerUTC(time.Now().UTC().Add(time.Duration(hours) * time.Hour))
+		patch.DeferredUntil = &until
 	case "snooze":
 		if muteTarget == "" {
 			return nil, newErr("topic has no muteable source binding", 400)

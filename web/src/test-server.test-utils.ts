@@ -2,6 +2,7 @@ import { HttpResponse, http } from 'msw';
 import { setupServer } from 'msw/node';
 import { afterAll, afterEach, beforeAll } from 'vitest';
 import { getStringProp, type JsonObject, parseJsonObject } from './lib/decode';
+import { createBriefingTestHandlers } from './test-assistant-handlers.test-utils';
 
 export function buildOverviewPayload(isAdmin = true) {
   return {
@@ -35,6 +36,8 @@ export function buildOverviewPayload(isAdmin = true) {
       needs_user_topics: 1,
       attention_count: 3,
       unread_digest: 1,
+      briefing_count: 0,
+      briefing_action_count: 0,
     },
     nodes: { online: 2, total: 2 },
     ddns: { configured: true, name: 'fleet.example.com', zone_id: 'zone-1' },
@@ -97,39 +100,7 @@ export function createDefaultHandlers() {
       })
     ),
     http.post('/v1/assistant/inbox/:id/stop', () => HttpResponse.json({ ok: true, stopped: true })),
-    http.get('/v1/assistant/attention', () =>
-      HttpResponse.json({
-        agents: [],
-        topics: [],
-        approvals: [],
-        digest: [],
-        mutes: [],
-        counts: {
-          total: 0,
-          waiting_agents: 0,
-          idle_agents: 0,
-          topics: 0,
-          approvals: 0,
-          open_digest: 0,
-          notified_digest: 0,
-          investigating_digest: 0,
-          handled_digest: 0,
-          noise_digest: 0,
-        },
-      })
-    ),
-    http.get('/v1/assistant/digest', () =>
-      HttpResponse.json({
-        items: [],
-        open_count: 0,
-        notified_count: 0,
-        investigating_count: 0,
-        handled_count: 0,
-        noise_count: 0,
-        has_more: false,
-        next_cursor: '',
-      })
-    ),
+    ...createBriefingTestHandlers(),
     http.post('/v1/assistant/digest/:id/action', async ({ params, request }) => {
       const body = parseJsonObject(await request.text()) ?? {};
 
