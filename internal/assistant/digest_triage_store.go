@@ -114,13 +114,13 @@ func (s *Store) tryCoalesceDigestItemTx(tx *sql.Tx, item DigestItem, rawEvents [
 		 SET suggested_channel = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?,
 		     event_count = ?, reviewed_event_count = ?, revision = ?, reviewed_revision = ?,
 		     session_id = ?, repo = ?, severity = ?, disposition_reason = ?, trusted = ?,
-		     bindings_json = ?, untrusted_events_json = ?, triage_tier = ?,
+		     hold_until = ?, bindings_json = ?, untrusted_events_json = ?, triage_tier = ?,
 		     first_unreviewed_at = ?, settle_until = ?, updated_at = ?
 		 WHERE id = ?`,
 		existing.SuggestedChannel, existing.Title, existing.Summary, string(bulletsB), string(idsB),
 		existing.EventCount, existing.ReviewedEventCount, existing.Revision, existing.ReviewedRevision,
 		existing.SessionID, existing.Repo, existing.Severity, existing.DispositionReason, boolToSQLInt(mergedTrusted),
-		string(bindingsB), untrustedEvJSON, existing.TriageTier,
+		existing.HoldUntil, string(bindingsB), untrustedEvJSON, existing.TriageTier,
 		existing.FirstUnreviewedAt, existing.SettleUntil, existing.UpdatedAt, existing.ID,
 	); uErr != nil {
 		return DigestItem{}, false, uErr
@@ -136,8 +136,14 @@ func migrateDigestSchema(db *sql.DB) error {
 		{"reviewed_event_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"last_reviewed_at", "TEXT NOT NULL DEFAULT ''"},
 		{"hold_until", "TEXT NOT NULL DEFAULT ''"},
+		{"defer_wait_for", "TEXT NOT NULL DEFAULT ''"},
+		{"defer_on_timeout", "TEXT NOT NULL DEFAULT ''"},
 		{"triage_note", "TEXT NOT NULL DEFAULT ''"},
 		{"briefing_message_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"briefing_group_key", "TEXT NOT NULL DEFAULT ''"},
+		{"briefing_group_label", "TEXT NOT NULL DEFAULT ''"},
+		{"briefing_urgency", "TEXT NOT NULL DEFAULT ''"},
+		{"briefing_expires_at", "TEXT NOT NULL DEFAULT ''"},
 		{"bindings_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"untrusted_events_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"triage_tier", "TEXT NOT NULL DEFAULT 'fast'"},
@@ -198,33 +204,38 @@ func (s *Store) ListDigestItemsDueForTriageWithSettle(nowISO string, includeAllO
 		if respectSettle {
 			return queryStoreRows(s, scanDigestItem,
 				`SELECT `+digestSelectCols+` FROM assistant_digest_items
-				 WHERE status = 'open' AND read_at = '' AND (settle_until = '' OR settle_until <= ?)
+				 WHERE status = 'open' AND read_at = ''
+				   AND (hold_until = '' OR hold_until <= ? OR defer_on_timeout = 'briefing')
+				   AND (settle_until = '' OR settle_until <= ?)
 				 ORDER BY updated_at ASC LIMIT ?`,
-				cleanNow, limit,
+				cleanNow, cleanNow, limit,
 			)
 		}
 		return queryStoreRows(s, scanDigestItem,
 			`SELECT `+digestSelectCols+` FROM assistant_digest_items
 			 WHERE status = 'open' AND read_at = ''
+			   AND (hold_until = '' OR hold_until <= ? OR defer_on_timeout = 'briefing')
 			 ORDER BY updated_at ASC LIMIT ?`,
-			limit,
+			cleanNow, limit,
 		)
 	}
 	if respectSettle {
 		return queryStoreRows(s, scanDigestItem,
 			`SELECT `+digestSelectCols+` FROM assistant_digest_items
 			 WHERE status = 'open' AND read_at = ''
-			   AND `+unreviewedExpr+` AND (settle_until = '' OR settle_until <= ?)
+			   AND ((`+unreviewedExpr+` AND (hold_until = '' OR hold_until <= ?) AND (settle_until = '' OR settle_until <= ?))
+			     OR (hold_until != '' AND hold_until <= ? AND defer_on_timeout != 'briefing'))
 			 ORDER BY updated_at ASC LIMIT ?`,
-			cleanNow, limit,
+			cleanNow, cleanNow, cleanNow, limit,
 		)
 	}
 	return queryStoreRows(s, scanDigestItem,
 		`SELECT `+digestSelectCols+` FROM assistant_digest_items
 		 WHERE status = 'open' AND read_at = ''
-		   AND `+unreviewedExpr+`
+		   AND ((`+unreviewedExpr+` AND (hold_until = '' OR hold_until <= ?))
+		     OR (hold_until != '' AND hold_until <= ? AND defer_on_timeout != 'briefing'))
 		 ORDER BY updated_at ASC LIMIT ?`,
-		limit,
+		cleanNow, cleanNow, limit,
 	)
 }
 
@@ -235,9 +246,10 @@ type TriageTriggerState struct {
 	NextDueAt         string
 	SettlingCount     int
 	PendingDigests    int
+	DeferredCount     int
 }
 
-// GetTriageTriggerState checks EDF settle deadlines and distinct unreviewed open digest count against maxPendingDigests.
+// GetTriageTriggerState checks EDF settle deadlines, deferred expiries, and distinct unreviewed open digest count against maxPendingDigests.
 func (s *Store) GetTriageTriggerState(nowISO string, urgentOnly bool, maxPendingDigests int) (TriageTriggerState, error) {
 	var st TriageTriggerState
 	cleanNow := cmp.Or(strings.TrimSpace(nowISO), registry.NowISO())
@@ -251,9 +263,10 @@ func (s *Store) GetTriageTriggerState(nowISO string, urgentOnly bool, maxPending
 		`SELECT EXISTS(
 			SELECT 1 FROM assistant_digest_items
 			WHERE status = 'open' AND read_at = ''`+urgentFilter+`
-			  AND `+unreviewedExpr+` AND (settle_until = '' OR settle_until <= ?)
+			  AND ((`+unreviewedExpr+` AND (hold_until = '' OR hold_until <= ?) AND (settle_until = '' OR settle_until <= ?))
+			    OR (hold_until != '' AND hold_until <= ? AND defer_on_timeout != 'briefing'))
 		)`,
-		cleanNow,
+		cleanNow, cleanNow, cleanNow,
 	).Scan(&dueFlag)
 	if err != nil {
 		return st, err
@@ -262,8 +275,9 @@ func (s *Store) GetTriageTriggerState(nowISO string, urgentOnly bool, maxPending
 
 	err = s.db.QueryRow(
 		`SELECT COUNT(*) FROM assistant_digest_items
-		 WHERE status = 'open' AND read_at = ''` + urgentFilter + `
-		   AND ` + unreviewedExpr,
+		 WHERE status = 'open' AND read_at = ''`+urgentFilter+`
+		   AND `+unreviewedExpr+` AND (hold_until = '' OR hold_until <= ?) AND defer_on_timeout != 'briefing'`,
+		cleanNow,
 	).Scan(&st.PendingDigests)
 	if err != nil {
 		return st, err
@@ -275,26 +289,49 @@ func (s *Store) GetTriageTriggerState(nowISO string, urgentOnly bool, maxPending
 
 	err = s.db.QueryRow(
 		`SELECT COUNT(*) FROM assistant_digest_items
-		 WHERE status = 'open' AND read_at = ''`+urgentFilter+`
-		   AND `+unreviewedExpr+` AND settle_until > ?`,
+		 WHERE status = 'open' AND read_at = '' AND (hold_until > ? OR defer_on_timeout = 'briefing')`,
 		cleanNow,
+	).Scan(&st.DeferredCount)
+	if err != nil {
+		return st, err
+	}
+
+	err = s.db.QueryRow(
+		`SELECT COUNT(*) FROM assistant_digest_items
+		 WHERE status = 'open' AND read_at = ''`+urgentFilter+`
+		   AND `+unreviewedExpr+` AND (hold_until = '' OR hold_until <= ?) AND settle_until > ?`,
+		cleanNow, cleanNow,
 	).Scan(&st.SettlingCount)
 	if err != nil {
 		return st, err
 	}
 
-	var nextNull sql.NullString
+	var nextSettle, nextHold sql.NullString
 	err = s.db.QueryRow(
 		`SELECT MIN(settle_until) FROM assistant_digest_items
 		 WHERE status = 'open' AND read_at = ''`+urgentFilter+`
-		   AND `+unreviewedExpr+` AND settle_until > ?`,
-		cleanNow,
-	).Scan(&nextNull)
+		   AND `+unreviewedExpr+` AND (hold_until = '' OR hold_until <= ?) AND settle_until > ?`,
+		cleanNow, cleanNow,
+	).Scan(&nextSettle)
 	if err != nil {
 		return st, err
 	}
-	if nextNull.Valid {
-		st.NextDueAt = nextNull.String
+	err = s.db.QueryRow(
+		`SELECT MIN(hold_until) FROM assistant_digest_items
+		 WHERE status = 'open' AND read_at = ''`+urgentFilter+`
+		   AND hold_until > ? AND defer_on_timeout != 'briefing'`,
+		cleanNow,
+	).Scan(&nextHold)
+	if err != nil {
+		return st, err
+	}
+	switch {
+	case nextSettle.Valid && nextHold.Valid:
+		st.NextDueAt = min(nextSettle.String, nextHold.String)
+	case nextSettle.Valid:
+		st.NextDueAt = nextSettle.String
+	case nextHold.Valid:
+		st.NextDueAt = nextHold.String
 	}
 	return st, nil
 }
@@ -344,7 +381,7 @@ func (s *Store) ListRecentBriefingDigestItems(channelID, sinceISO string, limit 
 	return queryStoreRows(s, scanDigestItem,
 		`SELECT d.id, d.category, d.suggested_channel, d.subject, d.title, d.summary, d.bullets_json, d.event_ids_json,
 		        d.event_count, d.session_id, d.repo, d.severity, d.status, d.read_at, d.read_source, d.escalated_channel, d.escalated_topic_id, d.escalated_inbox_id, d.disposition_reason,
-		        d.trusted, d.reviewed_event_count, d.last_reviewed_at, d.triage_note, d.briefing_message_id, d.bindings_json, d.untrusted_events_json,
+		        d.trusted, d.reviewed_event_count, d.last_reviewed_at, d.hold_until, d.hold_count, d.defer_wait_for, d.defer_on_timeout, d.triage_note, d.briefing_message_id, d.briefing_group_key, d.briefing_group_label, d.briefing_urgency, d.briefing_expires_at, d.bindings_json, d.untrusted_events_json,
 		        d.triage_tier, d.first_unreviewed_at, d.settle_until, d.revision, d.reviewed_revision, d.created_at, d.updated_at
 		 FROM assistant_digest_items d
 		 JOIN assistant_messages m ON m.id = d.briefing_message_id
@@ -365,8 +402,17 @@ type TriageDigestUpdate struct {
 	Title              string
 	Summary            string
 	TriageNote         string
+	HoldUntil          *string
+	DeferWaitFor       *string
+	DeferOnTimeout     *string
+	IncrementHoldCount bool
+	ClearDefer         bool
 	ReviewedEventCount int
 	BriefingMessageID  int64
+	BriefingGroupKey   string
+	BriefingGroupLabel string
+	BriefingUrgency    string
+	BriefingExpiresAt  string
 	ReadSource         string
 	DispositionReason  string
 	NowISO             string
@@ -424,14 +470,18 @@ func (s *Store) CommitDigestTriageDecision(id string, expectedRevision int, upd 
 		`UPDATE assistant_digest_items
 		 SET status = ?, suggested_channel = ?, escalated_channel = ?, escalated_topic_id = ?, escalated_inbox_id = ?,
 		     title = ?, summary = ?, triage_note = ?,
+		     hold_until = ?, hold_count = ?, defer_wait_for = ?, defer_on_timeout = ?,
 		     reviewed_event_count = ?, reviewed_revision = ?, last_reviewed_at = ?,
-		     briefing_message_id = ?, disposition_reason = ?, read_at = ?, read_source = ?,
+		     briefing_message_id = ?, briefing_group_key = ?, briefing_group_label = ?, briefing_urgency = ?, briefing_expires_at = ?,
+		     disposition_reason = ?, read_at = ?, read_source = ?,
 		     first_unreviewed_at = ?, settle_until = ?, updated_at = ?
 		 WHERE id = ?`,
 		cur.Status, cur.SuggestedChannel, cur.EscalatedChannel, cur.EscalatedTopicID, cur.EscalatedInboxID,
 		cur.Title, cur.Summary, cur.TriageNote,
+		cur.HoldUntil, cur.HoldCount, cur.DeferWaitFor, cur.DeferOnTimeout,
 		cur.ReviewedEventCount, cur.ReviewedRevision, cur.LastReviewedAt,
-		cur.BriefingMessageID, cur.DispositionReason, cur.ReadAt, cur.ReadSource,
+		cur.BriefingMessageID, cur.BriefingGroupKey, cur.BriefingGroupLabel, cur.BriefingUrgency, cur.BriefingExpiresAt,
+		cur.DispositionReason, cur.ReadAt, cur.ReadSource,
 		cur.FirstUnreviewedAt, cur.SettleUntil, cur.UpdatedAt, cur.ID,
 	); uErr != nil {
 		return DigestItem{}, false, uErr
@@ -604,6 +654,15 @@ func mergeCoalescedDigestFields(existing *DigestItem, item DigestItem, rawEvents
 }
 
 func applyCoalescedSettleWindow(existing *DigestItem, item DigestItem, nowISO string) {
+	if existing.HoldUntil != "" {
+		sev := strings.ToLower(strings.TrimSpace(item.Severity))
+		if sev == "error" || sev == "critical" {
+			existing.HoldUntil = ""
+		} else if existing.DeferOnTimeout != "briefing" && existing.DeferWaitFor != "" {
+			// Conditional defer waiting for new context wakes after settle_until debounce.
+			existing.HoldUntil = ""
+		}
+	}
 	if existing.FirstUnreviewedAt == "" {
 		existing.FirstUnreviewedAt = nowISO
 	}
@@ -616,6 +675,48 @@ func applyCoalescedSettleWindow(existing *DigestItem, item DigestItem, nowISO st
 		existing.SettleUntil = computeSettleUntilISO(existing.FirstUnreviewedAt, nowISO, debSec, maxSec)
 	} else if item.SettleUntil != "" {
 		existing.SettleUntil = item.SettleUntil
+	}
+}
+
+func applyDigestDeferFields(cur *DigestItem, upd TriageDigestUpdate) {
+	if upd.ClearDefer || cur.Status != DigestStatusOpen {
+		cur.HoldUntil = ""
+		cur.DeferWaitFor = ""
+		cur.DeferOnTimeout = ""
+	} else {
+		if upd.HoldUntil != nil {
+			cur.HoldUntil = strings.TrimSpace(*upd.HoldUntil)
+		}
+		if upd.DeferWaitFor != nil {
+			cur.DeferWaitFor = truncateText(strings.TrimSpace(*upd.DeferWaitFor), 160)
+		}
+		if upd.DeferOnTimeout != nil {
+			cur.DeferOnTimeout = strings.ToLower(strings.TrimSpace(*upd.DeferOnTimeout))
+		}
+	}
+	if upd.IncrementHoldCount {
+		cur.HoldCount++
+	}
+}
+
+func applyDigestBriefingMeta(cur *DigestItem, upd TriageDigestUpdate) {
+	if upd.BriefingMessageID > 0 {
+		cur.BriefingMessageID = upd.BriefingMessageID
+	}
+	if gk := strings.TrimSpace(upd.BriefingGroupKey); gk != "" {
+		cur.BriefingGroupKey = truncateText(gk, 100)
+	}
+	if gl := strings.TrimSpace(upd.BriefingGroupLabel); gl != "" {
+		cur.BriefingGroupLabel = truncateText(gl, 80)
+	}
+	if bu := strings.ToLower(strings.TrimSpace(upd.BriefingUrgency)); bu != "" {
+		cur.BriefingUrgency = bu
+	}
+	if bx := strings.TrimSpace(upd.BriefingExpiresAt); bx != "" {
+		cur.BriefingExpiresAt = bx
+	}
+	if r := strings.TrimSpace(upd.DispositionReason); r != "" {
+		cur.DispositionReason = truncateText(r, 120)
 	}
 }
 
@@ -644,6 +745,7 @@ func applyDigestTriageFields(cur *DigestItem, upd TriageDigestUpdate, ts string)
 	if note := strings.TrimSpace(upd.TriageNote); note != "" {
 		cur.TriageNote = truncateText(note, 200)
 	}
+	applyDigestDeferFields(cur, upd)
 	if upd.ReviewedEventCount > cur.ReviewedEventCount {
 		cur.ReviewedEventCount = upd.ReviewedEventCount
 	}
@@ -656,12 +758,7 @@ func applyDigestTriageFields(cur *DigestItem, upd TriageDigestUpdate, ts string)
 		cur.SettleUntil = ""
 	}
 	cur.LastReviewedAt = ts
-	if upd.BriefingMessageID > 0 {
-		cur.BriefingMessageID = upd.BriefingMessageID
-	}
-	if r := strings.TrimSpace(upd.DispositionReason); r != "" {
-		cur.DispositionReason = truncateText(r, 120)
-	}
+	applyDigestBriefingMeta(cur, upd)
 }
 
 func applyDigestReadTransition(cur *DigestItem, readSource, ts string) bool {

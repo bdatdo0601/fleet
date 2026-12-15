@@ -1,11 +1,12 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { isNumber } from "../../lib/decode";
-  import type { DigestStreamFilter } from "../../lib/digest";
+  import type { DigestIgnoreScope, DigestStreamFilter } from "../../lib/digest";
   import type { InboxTypeFilter } from "../../lib/inbox";
   import {
     buildScopedDigestList,
     buildUnreadDigestMap,
+    type DigestActionKind,
     digestActionToastMessage,
     digestItemTopicHash,
     escalateDigestItem,
@@ -316,17 +317,26 @@
 
   function handleDigestAction(
     item: DigestItem,
-    action: "open_thread" | "investigate" | "done" | "ignore_events",
-    opts: { hours?: number } = {}
+    action: DigestActionKind,
+    opts: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string; waitFor?: string } = {}
   ) {
     return runDigestTask(item, async () => {
-      const res = await postDigestAction(item.id, action, { hours: opts.hours });
+      const res = await postDigestAction(item.id, action, {
+        hours: opts.hours,
+        scope: opts.scope,
+        onTimeout: opts.onTimeout,
+        waitFor: opts.waitFor,
+      });
 
       if (action !== "open_thread") {
         dropLocalDigest(item.id);
       }
 
-      const toastMsg = digestActionToastMessage(action, opts.hours);
+      const toastMsg = digestActionToastMessage(action, {
+        hours: opts.hours,
+        scope: opts.scope,
+        onTimeout: opts.onTimeout,
+      });
 
       if (toastMsg) {
         appStore.toast(toastMsg, "ok");

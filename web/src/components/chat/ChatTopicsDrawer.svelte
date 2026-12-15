@@ -6,16 +6,23 @@
     DEFAULT_CHAT_DRAWER_WIDTH,
     type TopicRecord,
   } from "../../lib/chat/topics";
+  import ChatBriefingDrawer from "./ChatBriefingDrawer.svelte";
   import ChatSchedulesDrawer from "./ChatSchedulesDrawer.svelte";
   import TopicsDrawerHeader from "./topics/TopicsDrawerHeader.svelte";
   import TopicsFilterBar from "./topics/TopicsFilterBar.svelte";
   import TopicsListPane from "./topics/TopicsListPane.svelte";
   import {
+    computeBriefingTabDotClass,
     computeSessionsTabDotClass,
     computeTopicsDrawerState,
     createDrawerResizeController,
     resolveDrawerEffectiveTab,
   } from "./topics/topicsDrawerHelpers";
+
+  export interface BriefingBadgeState {
+    count: number;
+    actionCount: number;
+  }
 
   export interface SessionsBadgeState {
     count: number;
@@ -36,10 +43,14 @@
     writableChannels?: readonly { id: string; title?: string }[];
     focusedTopicId?: string;
     hideTopicsTab?: boolean;
+    showBriefingTab?: boolean;
     showSessionsTab?: boolean;
     showJobsTab?: boolean;
+    briefingBadge?: BriefingBadgeState;
     sessionsBadge?: SessionsBadgeState;
     schedulesBadge?: SchedulesBadgeState;
+    onOpenInbox?: () => void;
+    onBriefingBadgeChange?: (info: BriefingBadgeState) => void;
     sessionsSpawnOpen?: boolean;
     keyboardActive?: boolean;
     sessionsPane?: Snippet;
@@ -81,10 +92,14 @@
     writableChannels = [],
     focusedTopicId = "",
     hideTopicsTab = false,
+    showBriefingTab = true,
     showSessionsTab = undefined,
     showJobsTab = true,
+    briefingBadge = undefined,
     sessionsBadge = { count: 0, tone: "none" },
     schedulesBadge = undefined,
+    onOpenInbox,
+    onBriefingBadgeChange,
     sessionsSpawnOpen = false,
     keyboardActive = false,
     sessionsPane,
@@ -130,6 +145,7 @@
   let tidying = $state(false);
   let toneRevision = $state(0);
   let internalSchedulesCount = $state(0);
+  let internalBriefingBadge = $state<BriefingBadgeState>({ count: 0, actionCount: 0 });
   let resizing = $state(false);
 
   const resizeCtrl = createDrawerResizeController({
@@ -156,27 +172,39 @@
     handleSSE: (type: string) => void;
   } | null>(null);
 
+  let briefingDrawerRef = $state<{
+    refresh: () => Promise<void>;
+    handleSSE: (type: string) => void;
+  } | null>(null);
+
   let lastFocusedBeforeOpen: HTMLElement | null = null;
   let initializedOpenState = false;
   let prevOpen = false;
+
+  const hasBriefing = $derived(showBriefingTab);
 
   const hasSessions = $derived(
     showSessionsTab !== undefined ? showSessionsTab : Boolean(sessionsPane),
   );
 
   const hasJobs = $derived(showJobsTab || Boolean(schedulesPane));
-  const hasTabs = $derived(hasSessions || hasJobs);
+  const hasTabs = $derived(hasBriefing || hasSessions || hasJobs);
 
   const effectiveTab = $derived(
-    resolveDrawerEffectiveTab(activeTab, hasTabs, hasSessions, hasJobs, hideTopicsTab),
+    resolveDrawerEffectiveTab(activeTab, hasTabs, hasBriefing, hasSessions, hasJobs, hideTopicsTab),
   );
 
+  const onBriefing = $derived(hasBriefing && effectiveTab === "briefing");
   const onSessions = $derived(hasSessions && effectiveTab === "sessions");
   const onJobs = $derived(hasJobs && effectiveTab === "jobs");
-  const onTopics = $derived(!(onSessions || onJobs));
+  const onTopics = $derived(!(onBriefing || onSessions || onJobs));
 
   const visibleTabs = $derived.by<ChatDrawerTab[]>(() => {
     const tabs: ChatDrawerTab[] = [];
+
+    if (hasBriefing) {
+      tabs.push("briefing");
+    }
 
     if (!hideTopicsTab) {
       tabs.push("topics");
@@ -195,6 +223,12 @@
 
   const viewState = $derived(
     computeTopicsDrawerState(topics, channel, channelFilter, filterText),
+  );
+
+  const effectiveBriefing = $derived(briefingBadge ?? internalBriefingBadge);
+
+  const briefingTabDotClass = $derived(
+    computeBriefingTabDotClass(effectiveBriefing.count, effectiveBriefing.actionCount),
   );
 
   const sessionsTabDotClass = $derived(computeSessionsTabDotClass(sessionsBadge.tone));
@@ -244,24 +278,17 @@
   }
 
   export function setActiveTab(nextTab: string) {
-    if (!hasTabs) {
-      activeTab = "topics";
-
-      return "topics" satisfies ChatDrawerTab;
-    }
-
-    const norm = String(nextTab || "").toLowerCase();
-    let target: ChatDrawerTab = "topics";
-
-    if (norm === "jobs" && hasJobs) {
-      target = "jobs";
-    } else if (norm === "sessions" && hasSessions) {
-      target = "sessions";
-    } else if (hideTopicsTab) {
-      target = hasSessions ? "sessions" : hasJobs ? "jobs" : "topics";
-    }
+    const target = resolveDrawerEffectiveTab(
+      nextTab,
+      hasTabs,
+      hasBriefing,
+      hasSessions,
+      hasJobs,
+      hideTopicsTab,
+    );
 
     const changed = activeTab !== target;
+
     activeTab = target;
 
     if (changed) {
@@ -281,6 +308,14 @@
 
   export function refreshJobs() {
     schedulesDrawerRef?.onRefresh();
+  }
+
+  export function handleBriefingSSE(type: string) {
+    briefingDrawerRef?.handleSSE(type);
+  }
+
+  export function refreshBriefing() {
+    return briefingDrawerRef?.refresh();
   }
 
   function handleDrawerKeydown(ev: KeyboardEvent) {
@@ -394,17 +429,21 @@
   <TopicsDrawerHeader
     bind:this={headerRef}
     {hasTabs}
+    {hasBriefing}
     {hasSessions}
     {hasJobs}
     {hideTopicsTab}
     {visibleTabs}
     {effectiveTab}
+    {onBriefing}
     {onTopics}
     {onSessions}
     {onJobs}
     headerTitle={viewState.headerTitle}
+    {briefingTabDotClass}
     topicsTabDotClass={viewState.topicsTabDotClass}
     {sessionsTabDotClass}
+    briefingCount={effectiveBriefing.count}
     ongoingTopicsCount={viewState.ongoingTopicsCount}
     sessionsCount={sessionsBadge.count}
     {effectiveJobsCount}
@@ -418,6 +457,7 @@
       }
       setActiveTab(tab);
     }}
+    onRefreshBriefingClick={() => void briefingDrawerRef?.refresh()}
     {onCreateTopic}
     onToggleSelectMode={() => {
       selectMode = !selectMode;
@@ -506,6 +546,28 @@
     <div class={onSessions ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
       {@render sessionsPane()}
     </div>
+  {/if}
+
+  {#if hasBriefing}
+    <ChatBriefingDrawer
+      bind:this={briefingDrawerRef}
+      active={open && onBriefing}
+      {onOpenInbox}
+      onFocusTopic={(tid, ch) => {
+        if ('window' in globalThis && window.innerWidth <= 900) {
+          setOpen(false);
+        }
+        if (ch && ch !== channel && onNavigate) {
+          onNavigate(`#chat/${encodeURIComponent(ch)}?topic=${encodeURIComponent(tid)}`);
+          return;
+        }
+        onFocusTopic?.(tid, null);
+      }}
+      onBadgeChange={(info) => {
+        internalBriefingBadge = info;
+        onBriefingBadgeChange?.(info);
+      }}
+    />
   {/if}
 
   {#if hasJobs}

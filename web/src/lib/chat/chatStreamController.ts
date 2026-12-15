@@ -24,6 +24,7 @@ export function buildChannelStreamController(
     onToast: (msg: string, level?: 'ok' | 'info' | 'warn' | 'error') => void;
     onSessionsSSE: (type: string, payload: SSEEventPayload) => void;
     onSchedulesSSE: (type: string) => void;
+    onBriefingSSE?: (type: string) => void;
     onDismissPendingApproval: (id: string) => boolean;
   }
 ) {
@@ -68,6 +69,7 @@ export function buildChannelStreamController(
     onToast: (msg, level) => deps.onToast(msg, level || 'info'),
     onSessionsSSE: deps.onSessionsSSE,
     onSchedulesSSE: deps.onSchedulesSSE,
+    onBriefingSSE: deps.onBriefingSSE,
     onDismissPendingApproval: deps.onDismissPendingApproval,
     onApprovalCreated: syncCb.onApprovalCreated,
     onMessageCreated: syncCb.onMessageCreated,

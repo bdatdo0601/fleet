@@ -37,6 +37,7 @@ type Topic struct {
 	TitleMsgCount      int      `json:"title_msg_count,omitempty"`
 	TitleLocked        bool     `json:"title_locked,omitempty"`
 	NeedsUser          bool     `json:"needs_user,omitempty"`
+	DeferredUntil      string   `json:"deferred_until,omitempty"`
 	ArchiveCheckCount  int      `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt string   `json:"next_archive_check_at,omitempty"`
 	ActiveMCPServers   []string `json:"active_mcp_servers,omitempty"`
@@ -70,6 +71,7 @@ type TopicPatch struct {
 	TitleMsgCount      *int      `json:"title_msg_count,omitempty"`
 	TitleLocked        *bool     `json:"title_locked,omitempty"`
 	NeedsUser          *bool     `json:"needs_user,omitempty"`
+	DeferredUntil      *string   `json:"deferred_until,omitempty"`
 	ArchiveCheckCount  *int      `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt *string   `json:"next_archive_check_at,omitempty"`
 	ActiveMCPServers   *[]string `json:"active_mcp_servers,omitempty"`
@@ -154,6 +156,7 @@ func migrateTopicsSchema(db *sql.DB) error {
 		{"assistant_topics", "title_msg_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "title_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topics", "needs_user", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_topics", "deferred_until", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_topics", "model", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_topics", "active_mcp_servers", "TEXT NOT NULL DEFAULT '[]'"},
 		{"assistant_topics", "active_sessions", "TEXT NOT NULL DEFAULT '[]'"},
@@ -354,7 +357,7 @@ func migrateFrontierAndAuthTables(db *sql.DB) error {
 }
 
 const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, group_key, summary, model,
-	pinned, title_refined, title_msg_count, title_locked, needs_user, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at`
+	pinned, title_refined, title_msg_count, title_locked, needs_user, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at`
 
 func normalizeStringSlice(items []string) []string {
 	if len(items) == 0 {
@@ -431,7 +434,7 @@ func scanTopic(scanner interface{ Scan(...any) error }) (Topic, error) {
 	var activeMCPJSON, activeSessionsJSON string
 	if err := scanner.Scan(
 		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.GroupKey, &t.Summary, &t.Model,
-		&pinned, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &activeSessionsJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+		&pinned, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.DeferredUntil, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &activeSessionsJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
@@ -471,6 +474,7 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	t.CreatedAt = cmp.Or(normalizeUTCISO(t.CreatedAt), now)
 	t.UpdatedAt = cmp.Or(normalizeUTCISO(t.UpdatedAt), now)
 	t.NextArchiveCheckAt = normalizeUTCISO(t.NextArchiveCheckAt)
+	t.DeferredUntil = normalizeUTCISO(t.DeferredUntil)
 	pinned := 0
 	if t.Pinned {
 		pinned = 1
@@ -511,10 +515,10 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_topics(
 			id, channel_id, context_epoch, slug, title, status, group_key, summary, model,
-			pinned, title_refined, title_msg_count, title_locked, needs_user, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			pinned, title_refined, title_msg_count, title_locked, needs_user, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.ChannelID, t.ContextEpoch, t.Slug, t.Title, t.Status, t.GroupKey, t.Summary, t.Model,
-		pinned, refined, t.TitleMsgCount, locked, needsUser, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), marshalSessionRefsJSON(t.ActiveSessions), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
+		pinned, refined, t.TitleMsgCount, locked, needsUser, t.DeferredUntil, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), marshalSessionRefsJSON(t.ActiveSessions), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
@@ -662,6 +666,15 @@ func applyTopicPatchFields(cur *Topic, patch TopicPatch, now string) {
 	}
 	if patch.NeedsUser != nil {
 		cur.NeedsUser = *patch.NeedsUser && cur.Status == TopicStatusOngoing
+		if *patch.NeedsUser {
+			cur.DeferredUntil = ""
+		}
+	}
+	if patch.DeferredUntil != nil {
+		cur.DeferredUntil = normalizeUTCISO(*patch.DeferredUntil)
+	}
+	if cur.Status != TopicStatusOngoing {
+		cur.DeferredUntil = ""
 	}
 	applyTopicMetaPatchFields(cur, patch)
 	if patch.Title != nil || patch.Slug != nil || patch.Status != nil || patch.Summary != nil || patch.Pinned != nil || patch.ClosedAt != nil {
@@ -736,12 +749,12 @@ func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 	if _, err := s.db.Exec(
 		`UPDATE assistant_topics SET
 			slug = ?, title = ?, status = ?, summary = ?, model = ?,
-			pinned = ?, title_refined = ?, title_msg_count = ?, title_locked = ?, needs_user = ?,
+			pinned = ?, title_refined = ?, title_msg_count = ?, title_locked = ?, needs_user = ?, deferred_until = ?,
 			archive_check_count = ?, next_archive_check_at = ?, active_mcp_servers = ?, active_sessions = ?,
 			updated_at = ?, closed_at = ?
 		 WHERE id = ?`,
 		cur.Slug, cur.Title, cur.Status, cur.Summary, cur.Model,
-		pinned, refined, cur.TitleMsgCount, locked, needsUser,
+		pinned, refined, cur.TitleMsgCount, locked, needsUser, cur.DeferredUntil,
 		cur.ArchiveCheckCount, cur.NextArchiveCheckAt, marshalStringSliceJSON(cur.ActiveMCPServers), marshalSessionRefsJSON(cur.ActiveSessions),
 		cur.UpdatedAt, cur.ClosedAt, cur.ID,
 	); err != nil {
@@ -781,6 +794,7 @@ func (s *Store) TouchTopic(id, summary string, reopen bool) error {
 			`UPDATE assistant_topics SET
 				status = 'ongoing',
 				closed_at = '',
+				deferred_until = '',
 				archive_check_count = 0,
 				next_archive_check_at = '',
 				summary = CASE WHEN ? != '' THEN ? ELSE summary END,
@@ -792,6 +806,7 @@ func (s *Store) TouchTopic(id, summary string, reopen bool) error {
 	}
 	_, err := s.db.Exec(
 		`UPDATE assistant_topics SET
+			deferred_until = '',
 			archive_check_count = 0,
 			next_archive_check_at = '',
 			summary = CASE WHEN ? != '' THEN ? ELSE summary END,
@@ -836,20 +851,22 @@ func (s *Store) FindAutoArchiveCandidates(nowISO, idleCutoffISO string, limit in
 	return out, rows.Err()
 }
 
-// ListNeedsUserTopics returns ongoing topics marked needs_user=1 inside active channel epochs.
+// ListNeedsUserTopics returns ongoing topics marked needs_user=1 inside active channel epochs (excluding actively deferred topics).
 func (s *Store) ListNeedsUserTopics(channelID string, limit int) ([]Topic, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
+	nowISO := registry.NowISO()
 	query := `SELECT ` + topicSelectCols + `
 		 FROM assistant_topics t
 		 WHERE EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
 		   AND t.channel_id != 'events'
 		   AND t.status = 'ongoing'
-		   AND t.needs_user = 1`
-	var args []any
+		   AND t.needs_user = 1
+		   AND (t.deferred_until = '' OR t.deferred_until <= ?)`
+	args := []any{nowISO}
 	if cleanCh := strings.TrimSpace(channelID); cleanCh != "" {
 		query += ` AND t.channel_id = ?`
 		args = append(args, cleanCh)

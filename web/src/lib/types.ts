@@ -47,6 +47,8 @@ export interface OverviewAssistantSummary {
   needs_user_topics?: number;
   attention_count?: number;
   unread_digest?: number;
+  briefing_count?: number;
+  briefing_action_count?: number;
 }
 
 export interface OverviewData {
@@ -326,7 +328,9 @@ export interface ChatTopic {
   attention_state?: string;
   source?: string;
   can_mute?: boolean;
+  mute_target?: string;
   mute_label?: string;
+  deferred_until?: string;
   active_tools?: string[];
   phase?: string;
   unread_count?: number;
@@ -365,9 +369,17 @@ export interface DigestItem {
   reviewed_revision?: number;
   triage_note?: string;
   briefing_message_id?: number;
+  briefing_group_key?: string;
+  briefing_group_label?: string;
+  briefing_urgency?: string;
+  briefing_expires_at?: string;
   triage_tier?: string;
   first_unreviewed_at?: string;
   settle_until?: string;
+  hold_until?: string;
+  hold_count?: number;
+  defer_wait_for?: string;
+  defer_on_timeout?: string;
   created_at?: string;
   updated_at?: string;
 }

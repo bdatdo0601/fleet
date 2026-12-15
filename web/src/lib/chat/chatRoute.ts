@@ -54,6 +54,7 @@ export interface ChatRouteHooks {
   closePopover: () => void;
   onSessionsSSE: (type: string, payload: SSEEventPayload) => void;
   onSchedulesSSE: (type: string) => void;
+  onBriefingSSE?: (type: string) => void;
   onDismissPendingApproval: (id: string) => boolean;
 }
 
@@ -66,7 +67,7 @@ export interface ChatWindowBindDeps {
   closePopover: () => void;
   onOpenInbox: () => void;
   onToggleDrawer: () => void;
-  onToggleDrawerTab: (tab: 'sessions' | 'jobs') => void;
+  onToggleDrawerTab: (tab: 'briefing' | 'sessions' | 'jobs') => void;
   onResize: () => void;
   onUserActive: () => void;
 }
@@ -167,6 +168,9 @@ function handleChatShortcutKey(deps: ChatWindowBindDeps, ev: KeyboardEvent) {
   if (ev.shiftKey && key === 'i') {
     ev.preventDefault();
     deps.onOpenInbox();
+  } else if (ev.shiftKey && key === 'b') {
+    ev.preventDefault();
+    deps.onToggleDrawerTab('briefing');
   } else if (ev.shiftKey && (key === 's' || key === 'j')) {
     ev.preventDefault();
     deps.onToggleDrawerTab(key === 's' ? 'sessions' : 'jobs');
@@ -508,6 +512,7 @@ export function createChatRouteController(
       onToast: (msg, level) => appStore.toast(msg, level || 'info'),
       onSessionsSSE: hooks.onSessionsSSE,
       onSchedulesSSE: hooks.onSchedulesSSE,
+      onBriefingSSE: hooks.onBriefingSSE,
       onDismissPendingApproval: hooks.onDismissPendingApproval,
     });
     s.streamStatus = maps.streamCtrl.getStatus();

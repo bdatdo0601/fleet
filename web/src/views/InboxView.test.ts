@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import ModalHost from '../components/ModalHost.svelte';
 import ToastContainer from '../components/ToastContainer.svelte';
 import { markUserActivity } from '../lib/api';
-import { getArrayProp, getStringProp, parseJsonObject } from '../lib/decode';
+import { getArrayProp, getStringProp, type JsonObject, parseJsonObject } from '../lib/decode';
 import { openInboxModal } from '../lib/openInboxModal';
 import { appStore } from '../lib/stores/app.svelte';
 import type {
@@ -512,12 +512,14 @@ describe('InboxView integration', () => {
 
     await screen.findByText('Noisy Disk Alert');
     const topicCard = screen.getByText('Noisy Disk Alert').closest('article');
-    expect(topicCard).toBeInstanceOf(HTMLElement);
 
-    if (topicCard instanceof HTMLElement) {
-      await fireEvent.click(within(topicCard).getByRole('button', { name: 'More Done actions' }));
-      await fireEvent.click(within(topicCard).getByRole('menuitem', { name: 'Mute disk alerts' }));
+    if (!(topicCard instanceof HTMLElement)) {
+      throw new Error('topicCard missing');
     }
+
+    await fireEvent.click(within(topicCard).getByRole('button', { name: 'More Done actions' }));
+    expect(within(topicCard).getByRole('menuitem', { name: /Defer 4h/ })).toBeTruthy();
+    await fireEvent.click(within(topicCard).getByRole('menuitem', { name: /Mute disk alerts/ }));
 
     const muteReq = await muteTopicSignal.promise;
     expect(muteReq).toEqual({ action: 'mute', hours: 0 });
@@ -582,13 +584,85 @@ describe('InboxView integration', () => {
     }
 
     expect(within(muteCard).queryByRole('button', { name: 'Dismiss' })).toBeNull();
-    await fireEvent.click(within(muteCard).getByRole('button', { name: 'Ignore Matching Events' }));
+    await fireEvent.click(within(muteCard).getByRole('button', { name: 'Mute source' }));
 
     const ignoreReq = await muteDigestSignal.promise;
-    expect(ignoreReq).toMatchObject({ action: 'ignore_events', hours: 4 });
-    await screen.findByText('Ignoring matching events for 4h');
+    expect(ignoreReq).toMatchObject({ action: 'ignore_events', hours: 4, scope: 'source' });
+    await screen.findByText('Muted all matching events for 4h');
     await waitFor(() => {
       expect(screen.queryByText('Cron Health Digest')).toBeNull();
+    });
+  });
+
+  it('supports non-muting Topic Defer 4h without can_mute and DigestCard Defer 4h', async () => {
+    const nowIso = new Date().toISOString();
+    let topicActionBody: JsonObject | null = null;
+    let digestActionBody: JsonObject | null = null;
+
+    testServer.use(
+      http.get('/v1/assistant/attention', () =>
+        buildAttentionResponse({
+          topics: [
+            {
+              topic_id: 'top-chat-only',
+              channel_id: 'general',
+              title: 'Waiting on API credentials',
+              summary: 'User will reply tonight',
+              source: 'chat',
+              can_mute: false,
+              updated_at: nowIso,
+            },
+          ],
+          digest: [
+            {
+              id: 'dig-def-1',
+              title: 'Pending deploy check',
+              summary: 'Hold briefly before alerting',
+              source: 'github',
+              category: 'github',
+              updated_at: nowIso,
+            },
+          ],
+        })
+      ),
+      http.post('/v1/assistant/attention/topics/top-chat-only/action', async ({ request }) => {
+        topicActionBody = parseJsonObject(await request.text()) ?? {};
+
+        return HttpResponse.json({ ok: true });
+      }),
+      http.post('/v1/assistant/digest/dig-def-1/action', async ({ request }) => {
+        digestActionBody = parseJsonObject(await request.text()) ?? {};
+
+        return HttpResponse.json({ ok: true, action: 'defer', digest_id: 'dig-def-1', hours: 4 });
+      })
+    );
+
+    render(ToastContainer);
+    render(ModalHost);
+    render(InboxView, { props: { initialTab: 'all' } });
+
+    const topicCard = (await screen.findByText('Waiting on API credentials')).closest('article');
+
+    if (!(topicCard instanceof HTMLElement)) {
+      throw new Error('topicCard missing');
+    }
+
+    await fireEvent.click(within(topicCard).getByRole('button', { name: 'More Done actions' }));
+    await fireEvent.click(within(topicCard).getByRole('menuitem', { name: /Defer 4h/ }));
+    await waitFor(() => {
+      expect(topicActionBody).toEqual({ action: 'defer', hours: 4 });
+    });
+
+    const digCard = (await screen.findByText('Pending deploy check')).closest('article');
+
+    if (!(digCard instanceof HTMLElement)) {
+      throw new Error('digCard missing');
+    }
+
+    await fireEvent.click(within(digCard).getByRole('button', { name: 'More Done actions' }));
+    await fireEvent.click(within(digCard).getByRole('menuitem', { name: /Defer 4h/ }));
+    await waitFor(() => {
+      expect(digestActionBody).toMatchObject({ action: 'defer', hours: 4 });
     });
   });
 

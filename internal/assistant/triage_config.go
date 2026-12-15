@@ -111,14 +111,6 @@ func normalizeEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 	return t
 }
 
-func effectiveBriefingMergeMinutes(t EventTriageConfig) int {
-	norm := normalizeEventTriageConfig(t)
-	if norm.BriefingMergeMinutes == nil {
-		return DefaultTriageBriefingMergeMins
-	}
-	return max(*norm.BriefingMergeMinutes, 0)
-}
-
 func normalizeTriageTier(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "urgent", TriageTierImmediate:

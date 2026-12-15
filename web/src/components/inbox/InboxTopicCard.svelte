@@ -26,23 +26,49 @@
     `#chat/${encodeURIComponent(topic.channel_id || "general")}?topic=${encodeURIComponent(topicId)}`
   );
 
+  const menuHeader = $derived(
+    topic.mute_target ? `Topic actions · source: ${topic.mute_target}` : "Topic actions"
+  );
+
   const resolveMenuItems = $derived.by(() => {
-    if (!topic.can_mute) {
-      return [] satisfies ActionSplitItem[];
+    const items: ActionSplitItem[] = [
+      {
+        id: "defer-4h",
+        label: "Defer 4h",
+        description: "Hide this topic from Inbox for 4h without muting future events",
+        onSelect: () => actTopic("defer", 4),
+      },
+      {
+        id: "defer-24h",
+        label: "Defer 24h",
+        description: "Hide this topic from Inbox for 24h without muting future events",
+        onSelect: () => actTopic("defer", 24),
+      },
+    ];
+
+    if (topic.can_mute) {
+      items.push(
+        {
+          id: "snooze-4h",
+          label: "Snooze matching events (4h)",
+          description: topic.mute_target
+            ? `Global 4h mute for ${topic.mute_target} (all events)`
+            : "Global 4h mute for matching events",
+          onSelect: () => actTopic("snooze", 4),
+        },
+        {
+          id: "mute",
+          label: topic.mute_label || "Mute matching events",
+          description: topic.mute_target
+            ? `Global permanent mute for ${topic.mute_target} (all events)`
+            : "Global permanent mute for matching events",
+          variant: "danger",
+          onSelect: () => actTopic("mute"),
+        },
+      );
     }
 
-    return [
-      {
-        id: "snooze-4h",
-        label: "Snooze 4h",
-        onSelect: () => actTopic("snooze", 4),
-      },
-      {
-        id: "mute",
-        label: topic.mute_label || "Mute",
-        onSelect: () => actTopic("mute"),
-      },
-    ] satisfies ActionSplitItem[];
+    return items;
   });
 
   async function actTopic(action: string, hours = 0) {
@@ -57,6 +83,11 @@
         action,
         hours,
       });
+
+      if (action === "defer") {
+        appStore.toast(hours > 0 ? `Deferred topic for ${hours}h` : "Deferred topic", "ok");
+      }
+
       await onRefresh();
     } catch (err) {
       appStore.toast(err instanceof Error ? err.message : "Topic action failed", "error");
@@ -108,6 +139,7 @@
       <ActionSplitButton
         label="Done"
         disabled={busy}
+        {menuHeader}
         items={resolveMenuItems}
         onPrimary={() => actTopic("done")}
       />

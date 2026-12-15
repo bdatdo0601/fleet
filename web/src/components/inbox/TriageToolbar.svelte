@@ -124,6 +124,7 @@
       [status.open_count, "open"],
       [status.ready_count, "ready"],
       [status.settling_count, "settling"],
+      [status.deferred_count, "deferred"],
       [status.stale_conflicts_count, "cas conflicts"],
       [status.dead_events_count, "dead events"],
     ];

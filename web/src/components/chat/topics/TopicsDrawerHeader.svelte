@@ -4,17 +4,21 @@
 
   interface Props {
     hasTabs: boolean;
+    hasBriefing: boolean;
     hasSessions: boolean;
     hasJobs: boolean;
     hideTopicsTab: boolean;
     visibleTabs: ChatDrawerTab[];
     effectiveTab: ChatDrawerTab;
+    onBriefing: boolean;
     onTopics: boolean;
     onSessions: boolean;
     onJobs: boolean;
     headerTitle: string;
+    briefingTabDotClass: string;
     topicsTabDotClass: string;
     sessionsTabDotClass: string;
+    briefingCount: number;
     ongoingTopicsCount: number;
     sessionsCount: number;
     effectiveJobsCount: number;
@@ -22,6 +26,7 @@
     selectMode?: boolean;
     tidying?: boolean;
     onSelectTab: (tab: string) => void;
+    onRefreshBriefingClick?: () => void;
     onCreateTopic?: () => void;
     onToggleSelectMode?: () => void;
     onTidyTopics?: () => void;
@@ -34,17 +39,21 @@
 
   let {
     hasTabs,
+    hasBriefing,
     hasSessions,
     hasJobs,
     hideTopicsTab,
     visibleTabs,
     effectiveTab,
+    onBriefing,
     onTopics,
     onSessions,
     onJobs,
     headerTitle,
+    briefingTabDotClass,
     topicsTabDotClass,
     sessionsTabDotClass,
+    briefingCount,
     ongoingTopicsCount,
     sessionsCount,
     effectiveJobsCount,
@@ -52,6 +61,7 @@
     selectMode = false,
     tidying = false,
     onSelectTab,
+    onRefreshBriefingClick,
     onCreateTopic,
     onToggleSelectMode,
     onTidyTopics,
@@ -62,12 +72,17 @@
     onCloseDrawer,
   }: Props = $props();
 
+  let briefingTabBtn = $state<HTMLButtonElement | null>(null);
   let topicsTabBtn = $state<HTMLButtonElement | null>(null);
   let sessionsTabBtn = $state<HTMLButtonElement | null>(null);
   let jobsTabBtn = $state<HTMLButtonElement | null>(null);
   let closeBtnEl = $state<HTMLButtonElement | null>(null);
 
   export function pickFocusTarget() {
+    if (onBriefing && briefingTabBtn) {
+      return briefingTabBtn;
+    }
+
     if (onTopics && topicsTabBtn) {
       return topicsTabBtn;
     }
@@ -111,7 +126,9 @@
       const targetTab = visibleTabs[nextIdx];
       onSelectTab(targetTab);
       void tick().then(() => {
-        if (targetTab === "topics") {
+        if (targetTab === "briefing") {
+          briefingTabBtn?.focus();
+        } else if (targetTab === "topics") {
           topicsTabBtn?.focus();
         } else if (targetTab === "sessions") {
           sessionsTabBtn?.focus();
@@ -132,6 +149,24 @@
       tabindex={-1}
       onkeydown={handleTabKeydown}
     >
+      {#if hasBriefing}
+        <button
+          bind:this={briefingTabBtn}
+          type="button"
+          role="tab"
+          class={`inline-flex items-center gap-1 border-0 rounded-[6px] px-[7px] py-1 [font:inherit] text-xs whitespace-nowrap cursor-pointer max-[768px]:min-h-9 max-[768px]:px-[10px] ${onBriefing ? "bg-surface text-text font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-transparent text-text-muted font-medium"}`}
+          aria-selected={onBriefing ? "true" : "false"}
+          tabindex={onBriefing ? 0 : -1}
+          onclick={() => onSelectTab("briefing")}
+        >
+          <span class={briefingTabDotClass}></span>
+          <span>Briefing</span>
+          <span class={briefingCount <= 0 ? "hidden" : "text-[11px] text-text-muted"}>
+            {briefingCount > 0 ? String(briefingCount) : ""}
+          </span>
+        </button>
+      {/if}
+
       <button
         bind:this={topicsTabBtn}
         type="button"
@@ -261,6 +296,18 @@
         title="Refresh scheduled jobs"
         aria-label="Refresh scheduled jobs"
         onclick={onRefreshJobsClick}
+      >
+        ↻
+      </button>
+    {/if}
+
+    {#if hasBriefing}
+      <button
+        type="button"
+        class={onBriefing ? "btn btn-sm" : "hidden"}
+        title="Refresh live briefing"
+        aria-label="Refresh live briefing"
+        onclick={() => onRefreshBriefingClick?.()}
       >
         ↻
       </button>

@@ -202,6 +202,7 @@ export interface ChatStreamControllerDeps {
   onToast?: (message: string, level?: ToastLevel) => void;
   onSessionsSSE?: (type: string, payload: SSEEventPayload) => void;
   onSchedulesSSE?: (type: string, payload: SSEEventPayload) => void;
+  onBriefingSSE?: (type: string, payload: SSEEventPayload) => void;
   onDismissPendingApproval?: (approvalID: string) => boolean;
   onApprovalCreated?: (approval: JsonObject) => void;
   onMessageCreated?: (msg: import('../types').ChatMessage, seq: number) => void;

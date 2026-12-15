@@ -6,6 +6,7 @@
   import ChatSessionsDrawer from '../components/chat/ChatSessionsDrawer.svelte';
   import ChatTopbar from '../components/chat/ChatTopbar.svelte';
   import ChatTopicsDrawer, {
+    type BriefingBadgeState,
     type SchedulesBadgeState,
     type SessionsBadgeState,
   } from '../components/chat/ChatTopicsDrawer.svelte';
@@ -58,6 +59,7 @@
   const s = $state(chatActions.createInitialChatViewState());
   const maps = chatHelpers.createChatRuntimeMaps();
 
+  let briefingBadge = $state<BriefingBadgeState | undefined>(undefined);
   let sessionsBadge = $state<SessionsBadgeState>({ count: 0, tone: 'none' });
   let schedulesBadge = $state<SchedulesBadgeState | undefined>(undefined);
   let sessionsListCache = $state<AgentSession[] | null>(null);
@@ -146,6 +148,13 @@
     drawerTopics.some((t) => (t.status === 'ongoing' || !t.status) && t.attention_state === 'needs_user')
   );
 
+  const effectiveBriefingBadge = $derived<BriefingBadgeState>(
+    briefingBadge ?? {
+      count: Math.max(0, Number(appStore.overview?.assistant?.briefing_count || 0)),
+      actionCount: Math.max(0, Number(appStore.overview?.assistant?.briefing_action_count || 0)),
+    }
+  );
+
   const effectiveSchedulesBadge = $derived.by<SchedulesBadgeState>(() => {
     if (schedulesBadge !== undefined) {
       return schedulesBadge;
@@ -190,6 +199,7 @@
     closePopover: () => msgListRef?.closePopover(),
     onSessionsSSE: (type, payload) => sessionsRef?.handleSSE(type, payload),
     onSchedulesSSE: (type) => schedulesRef?.handleSSE(type),
+    onBriefingSSE: (type) => drawerRef?.handleBriefingSSE(type),
     onDismissPendingApproval: (id) => chatActions.dismissApprovalInState(s, maps, id, emitReceipts),
   });
 
@@ -400,13 +410,14 @@
     style={`--chat-drawer-w: ${drawerWidth}px;`}
   >
     <ChatTopbar
-      viewState={s} {drawerSummary} schedulesBadgeCount={effectiveSchedulesBadge.count}
+      viewState={s} {drawerSummary} briefingBadge={effectiveBriefingBadge} schedulesBadgeCount={effectiveSchedulesBadge.count}
       {sandboxEnabled} {isEventsFeed} {activeTopicObj}
       bind:moreWrapEl bind:moreBtnEl
       onOpenMenu={() => ctx?.openMenu?.()}
       onNavigate={doNavigate}
       onNewChannel={() => chatActions.openNewChannelModalAction(doNavigate)}
       onOpenInbox={() => openInboxModal(ctx)}
+      onToggleBriefing={() => toggleDrawerTabShortcut('briefing')}
       onToggleDrawer={handleToggleDrawer}
       onOpenWorkspace={() => chatActions.openWorkspaceModalAction(s, actionCb)}
       onResetChannel={() => void chatActions.resetChannelAction(s, actionCb)}
@@ -524,7 +535,9 @@
       channel={s.activeChannel} topics={drawerTopics}
       writableChannels={s.channels.filter((c) => c.id && c.id !== 'events')}
       focusedTopicId={s.focusedTopicID}
-      {sessionsBadge} schedulesBadge={effectiveSchedulesBadge} sessionsSpawnOpen={s.sessionsSpawnOpen} keyboardActive={s.drawerKbActive}
+      briefingBadge={effectiveBriefingBadge} {sessionsBadge} schedulesBadge={effectiveSchedulesBadge} sessionsSpawnOpen={s.sessionsSpawnOpen} keyboardActive={s.drawerKbActive}
+      onOpenInbox={() => openInboxModal(ctx)}
+      onBriefingBadgeChange={(info) => { briefingBadge = info; }}
       onFocusTopic={handleDrawerFocusTopic}
       onCreateTopic={() => chatActions.openCreateTopicModalAction(s, actionCb)}
       onToggleStatus={(t, nextStatus) => void chatActions.patchTopicAction(s, actionCb, t.id, { status: nextStatus }, t.channel_id)}

@@ -211,6 +211,7 @@ export function dispatchStreamMetadataSSE(
     | 'onAutoApproveUpdated'
     | 'onSessionsSSE'
     | 'onSchedulesSSE'
+    | 'onBriefingSSE'
   >,
   refreshChannelsNow: () => Promise<void>,
   scheduleAllTopicsRefresh: () => void
@@ -237,11 +238,16 @@ export function dispatchStreamMetadataSSE(
       scheduleAllTopicsRefresh();
 
       return;
+    case 'digest_updated':
+      deps.onBriefingSSE?.(type, d);
+
+      return;
     case 'session_progress':
     case 'attention_updated':
       deps.onSessionsSSE?.(type, d);
 
       if (type === 'attention_updated') {
+        deps.onBriefingSSE?.(type, d);
         scheduleAllTopicsRefresh();
       }
 

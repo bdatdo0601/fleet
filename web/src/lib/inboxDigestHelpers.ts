@@ -1,5 +1,5 @@
 import { api } from './api';
-import type { DigestStreamFilter } from './digest';
+import type { DigestIgnoreScope, DigestStreamFilter } from './digest';
 import type { DigestActionResponse } from './triageTypes';
 import type { DigestItem, DigestPageResponse } from './types';
 
@@ -30,19 +30,50 @@ export function mergeReadItems(existing: DigestItem[], incoming: DigestItem[]) {
   return merged;
 }
 
-export type DigestActionKind = 'open_thread' | 'investigate' | 'done' | 'ignore_events';
+export type DigestActionKind = 'open_thread' | 'investigate' | 'done' | 'defer' | 'ignore_events';
 
-export function digestActionToastMessage(action: DigestActionKind, hours?: number) {
+export interface DigestActionToastOpts {
+  hours?: number;
+  scope?: DigestIgnoreScope;
+  onTimeout?: string;
+}
+
+function ignoreEventsToastMessage(scope: DigestIgnoreScope | undefined, hours: number) {
+  if (scope === 'item') {
+    return hours > 0 ? `Muted this item for ${hours}h` : 'Muted this item forever';
+  }
+
+  if (scope === 'briefing_only') {
+    return hours > 0
+      ? `Routed matching source to briefings for ${hours}h`
+      : 'Routed matching source to briefings';
+  }
+
+  return hours > 0
+    ? `Muted all matching events for ${hours}h`
+    : 'Muted all matching events forever';
+}
+
+export function digestActionToastMessage(
+  action: DigestActionKind,
+  opts: DigestActionToastOpts = {}
+) {
+  const hours = opts.hours || 0;
+
   if (action === 'done') {
     return 'Marked done';
   }
 
-  if (action === 'ignore_events') {
-    if (hours && hours > 0) {
-      return `Ignoring matching events for ${hours}h`;
+  if (action === 'defer') {
+    if (opts.onTimeout === 'briefing') {
+      return 'Deferred until next briefing';
     }
 
-    return 'Ignoring matching events';
+    return hours > 0 ? `Deferred for ${hours}h` : 'Deferred';
+  }
+
+  if (action === 'ignore_events') {
+    return ignoreEventsToastMessage(opts.scope, hours);
   }
 
   if (action === 'investigate') {
@@ -63,7 +94,15 @@ export function digestItemTopicHash(channel: string | undefined, topicId: string
 export function postDigestAction(
   digestId: string,
   action: DigestActionKind,
-  opts: { channelId?: string; note?: string; messageId?: number; hours?: number } = {}
+  opts: {
+    channelId?: string;
+    note?: string;
+    messageId?: number;
+    hours?: number;
+    scope?: DigestIgnoreScope;
+    waitFor?: string;
+    onTimeout?: string;
+  } = {}
 ) {
   return api<DigestActionResponse>(
     'POST',
@@ -74,6 +113,9 @@ export function postDigestAction(
       note: opts.note,
       message_id: opts.messageId,
       hours: opts.hours,
+      scope: opts.scope,
+      wait_for: opts.waitFor,
+      on_timeout: opts.onTimeout,
     }
   );
 }

@@ -107,6 +107,9 @@ func (e *Engine) isTopicBlockedForArchive(t Topic) bool {
 	if timers := e.store.ActiveTimersByTopic(t.ChannelID); timers[t.ID] > 0 {
 		return true
 	}
+	if t.DeferredUntil != "" && t.DeferredUntil > formatTimerUTC(e.nowUTC()) {
+		return true
+	}
 	if t.NeedsUser {
 		maxBlock := staleNeedsUserDecayHours * time.Hour
 		if e.hasConversationBinding(t.ID) {
@@ -266,6 +269,9 @@ func (e *Engine) runTier1IdleArchive(
 	for _, t := range cands {
 		if ctx.Err() != nil {
 			return
+		}
+		if t.DeferredUntil != "" && t.DeferredUntil > nowISO {
+			continue
 		}
 		if t.NeedsUser {
 			if e.hasConversationBinding(t.ID) {
