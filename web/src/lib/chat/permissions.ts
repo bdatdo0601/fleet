@@ -53,6 +53,27 @@ export interface DomainGrantRecord {
   expires_at?: string;
 }
 
+export interface HITLScoreFactor {
+  key: string;
+  label: string;
+  delta: number;
+  reason: string;
+}
+
+export interface HITLScorecard {
+  score: number;
+  band: string;
+  auto_min: number;
+  ask_below: number;
+  factors?: HITLScoreFactor[];
+}
+
+export interface HITLScorecardConfig {
+  auto_min?: number;
+  ask_below?: number;
+  allow_scored_host_auto?: boolean;
+}
+
 export interface PermissionsData {
   assistant_user?: string;
   untrusted_allow_network?: boolean;
@@ -62,12 +83,14 @@ export interface PermissionsData {
   };
   path_statuses?: PathACLStatus[];
   active_grants?: DomainGrantRecord[];
+  hitl_scorecard?: HITLScorecardConfig;
 }
 
 export interface PermissionsHandlers {
   onClose?: () => void;
   onError?: (cause: unknown) => void;
   onToggleUntrustedNetwork?: (allow: boolean) => Promise<void> | void;
+  onUpdateScorecard?: (cfg: HITLScorecardConfig) => Promise<void> | void;
   onSuggestEventTrust?: () => Promise<{ suggestions?: EventTrustSuggestion[] }>;
   onUpsertEventTrust?: (rule: Required<EventTrustRule>) => Promise<void> | void;
   onApplyEventTrustBatch?: (rules: Required<EventTrustRule>[]) => Promise<void> | void;

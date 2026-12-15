@@ -811,6 +811,10 @@ func (b *codeToolBridge) waitForLiveApproval(ctx context.Context, aprErr *approv
 			ArgsJSON:        curApr.ArgsJSON,
 			Summary:         curApr.Summary,
 			RiskLevel:       curApr.RiskLevel,
+			HITLReason:      curApr.HITLReason,
+			HITLRule:        curApr.HITLRule,
+			HITLEffectClass: curApr.EffectClass,
+			Scorecard:       curApr.Scorecard,
 			UntrustedTurn:   isUntrustedEventTurn(localCtx),
 			UntrustedEvents: approvalUntrustedEventsForCtx(localCtx),
 		})

@@ -476,6 +476,7 @@ type HITLPolicyConfig struct {
 	DefaultGrantDuration string                      `json:"default_grant_duration,omitempty"`
 	DefaultPolicy        HITLDomainPolicy            `json:"default_policy,omitzero"`
 	ChannelPolicies      map[string]HITLDomainPolicy `json:"channel_policies,omitempty"`
+	Scorecard            HITLScorecardConfig         `json:"scorecard,omitzero"`
 }
 
 // CredentialView is the secret-free view of a CredentialPolicy returned to API callers.
@@ -1134,6 +1135,7 @@ func DefaultConfig() Config {
 func DefaultHITLPolicyConfig() HITLPolicyConfig {
 	return HITLPolicyConfig{
 		DefaultGrantDuration: "ttl_30m",
+		Scorecard:            DefaultHITLScorecardConfig(),
 	}
 }
 
@@ -1194,6 +1196,7 @@ func normalizeHITLPolicyConfig(h HITLPolicyConfig) HITLPolicyConfig {
 	dur := strings.ToLower(strings.TrimSpace(h.DefaultGrantDuration))
 	h.DefaultGrantDuration = cmp.Or(dur, "ttl_30m")
 	h.DefaultPolicy = normalizeHITLDomainPolicy(h.DefaultPolicy)
+	h.Scorecard = NormalizeHITLScorecardConfig(h.Scorecard)
 	if len(h.ChannelPolicies) > 0 {
 		clean := make(map[string]HITLDomainPolicy, len(h.ChannelPolicies))
 		for k, pol := range h.ChannelPolicies {
@@ -1230,6 +1233,7 @@ func copyHITLDomainPolicy(p HITLDomainPolicy) HITLDomainPolicy {
 func copyHITLPolicyConfig(h HITLPolicyConfig) HITLPolicyConfig {
 	out := normalizeHITLPolicyConfig(h)
 	out.DefaultPolicy = copyHITLDomainPolicy(out.DefaultPolicy)
+	out.Scorecard = CopyHITLScorecardConfig(out.Scorecard)
 	if len(out.ChannelPolicies) > 0 {
 		cp := make(map[string]HITLDomainPolicy, len(out.ChannelPolicies))
 		for k, pol := range out.ChannelPolicies {
@@ -1271,7 +1275,7 @@ func ValidateHITLPolicyConfig(h HITLPolicyConfig) error {
 			return err
 		}
 	}
-	return nil
+	return ValidateHITLScorecardConfig(h.Scorecard)
 }
 
 func normalizeAssistantEmbedConfig(e memory.EmbedConfig) memory.EmbedConfig {

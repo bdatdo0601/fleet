@@ -238,6 +238,7 @@ func ensureTopicsExtraColumns(db *sql.DB) error {
 		{"assistant_approvals", "hitl_reason", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_approvals", "hitl_rule", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_approvals", "hitl_effect_class", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "hitl_scorecard_json", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_approvals", "trigger_source", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_approvals", "trigger_actor", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_approvals", "trigger_digest_id", "TEXT NOT NULL DEFAULT ''"},
@@ -2861,7 +2862,7 @@ func (s *Store) FindStaleNeedsUserTopics(nowISO, idleCutoffISO string, limit int
 		   AND t.needs_user = 1
 		   AND t.updated_at <= ?
 		   AND (t.next_archive_check_at = '' OR t.next_archive_check_at <= ?)
-		   AND NOT EXISTS (SELECT 1 FROM assistant_approvals a WHERE a.topic_id = t.id AND a.status = 'pending')
+		 AND NOT EXISTS (SELECT 1 FROM assistant_approvals a WHERE a.topic_id = t.id AND a.status = 'pending')
 		 ORDER BY t.updated_at ASC
 		 LIMIT ?`,
 		normalizeUTCISO(idleCutoffISO), normalizeUTCISO(nowISO), limit,
@@ -2879,4 +2880,19 @@ func (s *Store) FindStaleNeedsUserTopics(nowISO, idleCutoffISO string, limit int
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// TopicHasUserMessage reports whether topicID contains at least one user-authored message.
+func (s *Store) TopicHasUserMessage(topicID string) bool {
+	if s == nil || s.db == nil || strings.TrimSpace(topicID) == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var exists int
+	err := s.db.QueryRow(
+		`SELECT 1 FROM assistant_messages WHERE topic_id = ? AND role = 'user' LIMIT 1`,
+		strings.TrimSpace(topicID),
+	).Scan(&exists)
+	return err == nil && exists == 1
 }

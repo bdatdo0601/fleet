@@ -209,6 +209,15 @@ export function createDefaultHandlers() {
     http.get('/v1/assistant/permissions/paths', () => HttpResponse.json({ entries: [] })),
     http.get('/v1/assistant/permissions/grants', () => HttpResponse.json({ grants: [] })),
     http.get('/v1/assistant/permissions/event-trust', () => HttpResponse.json({ rules: [] })),
+    http.get('/v1/assistant/hitl', () =>
+      HttpResponse.json({
+        hitl: {
+          default_grant_duration: 'ttl_30m',
+          scorecard: { auto_min: 80, ask_below: 20, allow_scored_host_auto: false },
+        },
+        auto_approve: true,
+      })
+    ),
     http.get('/v1/assistant/workspace', () => HttpResponse.json({ files: [], dirs: [] })),
     http.get('/v1/assistant/approvals', () => HttpResponse.json({ approvals: [] })),
     http.get('/v1/assistant/timers', () => HttpResponse.json({ timers: [] })),

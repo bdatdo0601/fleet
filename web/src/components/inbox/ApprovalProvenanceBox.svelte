@@ -2,6 +2,7 @@
   import type { ApprovalRecord, BadgeVariant } from "../../lib/types";
   import Badge from "../Badge.svelte";
   import EventTraceTimeline from "../events/EventTraceTimeline.svelte";
+  import HITLScorecardBadge from "./HITLScorecardBadge.svelte";
 
   interface Props {
     approval: ApprovalRecord;
@@ -47,6 +48,7 @@
         approval.trigger_source ||
         approval.trigger_actor ||
         approval.trigger_digest_id ||
+        Boolean(approval.hitl_scorecard) ||
         (approval.untrusted_events && approval.untrusted_events.length > 0),
     ),
   );
@@ -95,6 +97,10 @@
           <span>Digest: <code class="font-mono">{approval.trigger_digest_id}</code></span>
         {/if}
       </div>
+    {/if}
+
+    {#if approval.hitl_scorecard}
+      <HITLScorecardBadge scorecard={approval.hitl_scorecard} />
     {/if}
 
     {#if approval.untrusted_events && approval.untrusted_events.length > 0}

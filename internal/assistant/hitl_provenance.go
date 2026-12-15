@@ -81,12 +81,18 @@ func (e *Engine) recordHITLDecision(tctx *toolExecContext, approvalID, outcome s
 		TopicID:      topicID,
 		ChannelID:    chID,
 		TrustVerdict: trustVerdict,
-		Metadata: map[string]any{
-			"tool_name":    toolName,
-			"risk_level":   riskLevel,
-			"effect_class": dec.EffectClass,
-			"domain":       dec.Domain,
-		},
+		Metadata: func() map[string]any {
+			m := map[string]any{
+				"tool_name":    toolName,
+				"risk_level":   riskLevel,
+				"effect_class": dec.EffectClass,
+				"domain":       dec.Domain,
+			}
+			if dec.Scorecard != nil {
+				m["scorecard"] = dec.Scorecard
+			}
+			return m
+		}(),
 	})
 }
 

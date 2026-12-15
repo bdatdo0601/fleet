@@ -129,7 +129,8 @@ func isZeroLocationConfig(l LocationConfig) bool {
 func isZeroHITLPolicyConfig(h HITLPolicyConfig) bool {
 	return h.DefaultGrantDuration == "" &&
 		len(h.DefaultPolicy.Domains) == 0 && len(h.DefaultPolicy.Risks) == 0 && h.DefaultPolicy.Notes == "" &&
-		len(h.ChannelPolicies) == 0
+		len(h.ChannelPolicies) == 0 &&
+		isZeroHITLScorecardConfig(h.Scorecard)
 }
 
 func mergePreservedConfig(cur, next Config, clearAPIKey bool) Config {

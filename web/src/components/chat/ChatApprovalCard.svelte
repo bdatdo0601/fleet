@@ -25,6 +25,7 @@
   import { appStore } from '../../lib/stores/app.svelte';
   import type { ApprovalRecord } from "../../lib/types";
   import Badge from "../Badge.svelte";
+  import HITLScorecardBadge from "../inbox/HITLScorecardBadge.svelte";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
   import ChatMarkdown from "./ChatMarkdown.svelte";
 
@@ -354,6 +355,9 @@
         Why flagged: {approval.hitl_reason}{approval.hitl_rule ? ` (${approval.hitl_rule})` : ""}
       </div>
     {/if}
+    {#if approval.hitl_scorecard}
+      <HITLScorecardBadge scorecard={approval.hitl_scorecard} />
+    {/if}
     {#if elicArgs.message}
       <div class="text-xs min-w-0 wrap-anywhere break-words leading-[1.4]">
         <ChatMarkdown content={String(elicArgs.message)} />
@@ -464,6 +468,9 @@
       <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
         Why flagged: {approval.hitl_reason}{approval.hitl_rule ? ` (${approval.hitl_rule})` : ""}
       </div>
+    {/if}
+    {#if approval.hitl_scorecard}
+      <HITLScorecardBadge scorecard={approval.hitl_scorecard} />
     {/if}
     <pre
       class="font-mono text-xs leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 whitespace-pre-wrap wrap-anywhere break-words overflow-auto min-w-0 max-w-full w-full max-h-[220px] m-0 [&_code]:wrap-anywhere [&_code]:break-words"
