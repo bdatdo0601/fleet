@@ -586,9 +586,6 @@ func buildProactiveAlertPatch(args map[string]any) map[string]any {
 	if notes, has := args["triage_notes"].(string); has {
 		pro["triage_notes"] = strings.TrimSpace(notes)
 	}
-	if agentDeb := intArg(args, "agent_debounce_seconds", 0); agentDeb > 0 {
-		pro["agent_debounce_seconds"] = agentDeb
-	}
 	if rawStates, has := args["agent_notify_states"]; has {
 		pro["agent_notify_states"] = rawStates
 	}

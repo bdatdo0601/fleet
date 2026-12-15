@@ -2405,10 +2405,6 @@ func (e *Engine) dispatchDueTimers(ctx context.Context, now time.Time) {
 	}
 }
 
-func (e *Engine) defaultDigestChannel(_ Config) string {
-	return "general"
-}
-
 func (e *Engine) maybeScheduleDigest(ctx context.Context, cfg Config, now time.Time) {
 	if cfg.Events.Proactive.DigestEnabled == nil || *cfg.Events.Proactive.DigestEnabled {
 		lastSlot := ""

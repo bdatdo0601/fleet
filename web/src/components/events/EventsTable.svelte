@@ -13,6 +13,7 @@
     channels: readonly { id: string; title?: string }[];
     expandedIds: ReadonlySet<number>;
     busyIds: ReadonlySet<number>;
+    canManageTrust?: boolean;
     escalatedById: Record<number, EventEscalationResult>;
     hasMore: boolean;
     loading: boolean;
@@ -21,6 +22,11 @@
     onClearFilters: () => void;
     onLoadOlder: () => Promise<void> | void;
     onEscalate: (event: FleetEvent, channel: string, note: string) => Promise<void>;
+    onSetTrust?: (
+      event: FleetEvent,
+      trust: 'trusted' | 'untrusted',
+      scope: 'actor' | 'category'
+    ) => Promise<void>;
     onInspectSession: (sessionId: string) => void;
     onNavigate: (hash: string) => void;
   }
@@ -31,6 +37,7 @@
     channels,
     expandedIds,
     busyIds,
+    canManageTrust = false,
     escalatedById,
     hasMore,
     loading,
@@ -39,6 +46,7 @@
     onClearFilters,
     onLoadOlder,
     onEscalate,
+    onSetTrust,
     onInspectSession,
     onNavigate,
   }: Props = $props();
@@ -295,10 +303,12 @@
               expanded={expandedIds.has(ev.id)}
               {channels}
               busy={busyIds.has(ev.id)}
+              {canManageTrust}
               escalated={escalatedById[ev.id] || null}
               onToggle={onToggleRow}
               onMeasure={measureRowHeight}
               {onEscalate}
+              {onSetTrust}
               {onInspectSession}
               {onNavigate}
             />

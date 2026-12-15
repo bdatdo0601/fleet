@@ -522,7 +522,7 @@ func (e *Engine) migrateLegacyHeartbeatChecklist() {
 		intervalMins = *legacy.HeartbeatIntervalMinutes
 	}
 	cfg := e.Config()
-	chID := cmp.Or(strings.TrimSpace(legacy.Events.Proactive.DigestChannel), e.defaultDigestChannel(cfg))
+	chID := cmp.Or(strings.TrimSpace(legacy.Events.Proactive.DigestChannel), "general")
 	if e.store != nil {
 		if ch, _ := e.store.GetChannel(chID); ch == nil {
 			chID = "general"

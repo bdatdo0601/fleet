@@ -4753,24 +4753,15 @@ func TestDeleteChannelAndDigestFallback(t *testing.T) {
 		}
 	}
 
-	// Default digest channel defaults to general.
-	if got := eng.defaultDigestChannel(eng.Config()); got != "general" {
-		t.Fatalf("expected defaultDigestChannel=general by default, got %q", got)
-	}
-
-	// Custom channel creation & deletion succeeds and keeps defaultDigestChannel=general.
+	// Custom channel creation & deletion succeeds.
 	if _, err := eng.store.UpsertChannel("digest-custom", "#digest-custom", "Custom", ""); err != nil {
 		t.Fatal(err)
 	}
-	cfg := eng.Config()
 	if err := eng.DeleteChannel(t.Context(), "digest-custom"); err != nil {
 		t.Fatalf("DeleteChannel(digest-custom) failed: %v", err)
 	}
 	if _, err := eng.store.GetChannel("digest-custom"); err == nil {
 		t.Fatalf("expected digest-custom channel deleted")
-	}
-	if got := eng.defaultDigestChannel(cfg); got != "general" {
-		t.Fatalf("expected defaultDigestChannel fallback to general, got %q", got)
 	}
 
 	// Reopening store must NOT re-seed deleted custom/legacy channels.

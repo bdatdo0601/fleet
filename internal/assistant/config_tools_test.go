@@ -259,8 +259,8 @@ func TestUpdateConfigPreservesPartialEventsFields(t *testing.T) {
 			{Source: "ci", Type: "github.*", Trust: "trusted"},
 		},
 		Proactive: EventProactiveConfig{
-			AgentDebounceSeconds: 30,
-			TriageNotes:          "initial triage notes",
+			DigestTimes: []string{"08:30"},
+			TriageNotes: "initial triage notes",
 		},
 		Inbox: EventInboxConfig{
 			Enabled:           true,
@@ -274,17 +274,17 @@ func TestUpdateConfigPreservesPartialEventsFields(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Partial update setting ONLY AgentDebounceSeconds must not be overwritten by previous config.
+	// 1. Partial update setting ONLY DigestTimes must not be overwritten by previous config.
 	p1 := eng.Config()
 	p1.Events = EventsConfig{
-		Proactive: EventProactiveConfig{AgentDebounceSeconds: 12},
+		Proactive: EventProactiveConfig{DigestTimes: []string{"09:00"}},
 	}
 	if _, err := eng.UpdateConfig(p1, false); err != nil {
-		t.Fatalf("partial AgentDebounceSeconds update failed: %v", err)
+		t.Fatalf("partial DigestTimes update failed: %v", err)
 	}
 	got := eng.Config()
-	if got.Events.Proactive.AgentDebounceSeconds != 12 {
-		t.Fatalf("expected AgentDebounceSeconds=12, got %d", got.Events.Proactive.AgentDebounceSeconds)
+	if len(got.Events.Proactive.DigestTimes) != 1 || got.Events.Proactive.DigestTimes[0] != "09:00" {
+		t.Fatalf("expected DigestTimes=[09:00], got %+v", got.Events.Proactive.DigestTimes)
 	}
 	if !got.Events.Inbox.Enabled {
 		t.Fatalf("expected Inbox config preserved, got %+v", got.Events.Inbox)

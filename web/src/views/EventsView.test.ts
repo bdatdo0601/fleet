@@ -5,9 +5,9 @@ import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import ModalHost from '../components/ModalHost.svelte';
 import ToastContainer from '../components/ToastContainer.svelte';
-import { getStringProp, parseJsonObject } from '../lib/decode';
+import { getStringProp, type JsonObject, parseJsonObject } from '../lib/decode';
 import { appStore } from '../lib/stores/app.svelte';
-import type { FleetEvent } from '../lib/types';
+import type { EventTrustStamp, FleetEvent } from '../lib/triageTypes';
 import { setupFleetTestServer, testServer } from '../test-server.test-utils';
 import EventsView from './EventsView.svelte';
 
@@ -421,5 +421,97 @@ describe('EventsView integration', () => {
       vi.useRealTimers();
       Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: origES });
     }
+  });
+
+  it('allows admins to trust and untrust events inline from the event stream', async () => {
+    await appStore.refresh();
+
+    let currentTrust: EventTrustStamp = {
+      verdict: 'untrusted',
+      source: 'default:external',
+    };
+
+    const trustRequests: JsonObject[] = [];
+
+    testServer.use(
+      http.get('/v1/events', () =>
+        HttpResponse.json({
+          events: [
+            {
+              id: 501,
+              type: 'github.pr_comment',
+              severity: 'info',
+              source: 'github:webhook',
+              actor: 'octocat',
+              title: 'Comment on PR #12',
+              trust: currentTrust,
+              created_at: '2026-12-14T12:00:00Z',
+            },
+          ],
+          has_more: false,
+        })
+      ),
+      http.get('/v1/assistant/channels', () =>
+        HttpResponse.json({ channels: [{ id: 'general', title: '#general' }] })
+      ),
+      http.put('/v1/assistant/permissions/event-trust', async ({ request }) => {
+        const body = parseJsonObject(await request.text());
+
+        if (!body) {
+          return HttpResponse.json({ error: 'invalid body' }, { status: 400 });
+        }
+
+        const trust = getStringProp(body, 'trust') === 'trusted' ? 'trusted' : 'untrusted';
+
+        trustRequests.push(body);
+        currentTrust = {
+          verdict: trust,
+          source: 'rule:github:webhook/github.pr_comment/octocat',
+        };
+
+        return HttpResponse.json({ ok: true });
+      })
+    );
+
+    render(ToastContainer);
+    render(ModalHost);
+    render(EventsView, { props: { ctx: { navigate: () => undefined } } });
+
+    const rowBtn = await screen.findByRole('button', { name: /github\.pr_comment/i });
+    expect(within(rowBtn).getByText('untrusted')).toBeTruthy();
+
+    await fireEvent.click(rowBtn);
+    const details = await screen.findByRole('region', { name: 'Details for github.pr_comment' });
+    expect(within(details).getByText('Untrusted')).toBeTruthy();
+
+    await fireEvent.click(within(details).getByRole('button', { name: 'Trust' }));
+    await fireEvent.click(within(details).getByRole('button', { name: 'Trust actor (octocat)' }));
+
+    await waitFor(() => expect(trustRequests).toHaveLength(1));
+    expect(trustRequests[0]).toMatchObject({
+      source: 'github:webhook',
+      type: 'github.pr_comment',
+      actor: 'octocat',
+      trust: 'trusted',
+    });
+
+    await waitFor(() => expect(within(details).getByText('Trusted')).toBeTruthy());
+
+    await fireEvent.click(within(details).getByRole('button', { name: 'Untrust' }));
+    await fireEvent.click(
+      within(details).getByRole('button', {
+        name: 'Untrust all github:webhook · github.pr_comment',
+      })
+    );
+
+    await waitFor(() => expect(trustRequests).toHaveLength(2));
+    expect(trustRequests[1]).toMatchObject({
+      source: 'github:webhook',
+      type: 'github.pr_comment',
+      trust: 'untrusted',
+    });
+    expect(trustRequests[1].actor).toBeUndefined();
+
+    await waitFor(() => expect(within(details).getByText('Untrusted')).toBeTruthy());
   });
 });

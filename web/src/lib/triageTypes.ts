@@ -121,6 +121,11 @@ export interface DeadEventsListResponse {
   next_before_id?: number;
 }
 
+export interface EventTrustStamp {
+  verdict: 'trusted' | 'untrusted';
+  source: string;
+}
+
 export interface FleetEvent {
   id: number;
   type: string;
@@ -135,6 +140,7 @@ export interface FleetEvent {
   title?: string;
   summary?: string;
   tags?: string[];
+  trust?: EventTrustStamp;
   entity?: JsonObject;
   payload?: JsonObject;
   decision?: EventDecision;

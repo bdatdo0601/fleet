@@ -1,5 +1,5 @@
 import { api } from './api';
-import type { DeadEventsListResponse, EventDecision } from './triageTypes';
+import type { DeadEventsListResponse, EventDecision, FleetEvent } from './triageTypes';
 import type { EventTraceReport } from './types';
 
 export interface DeadEventQueryParams {
@@ -71,4 +71,20 @@ export function replayDeadEvent(id: number, note = '') {
 
 export function discardDeadEvent(id: number, note = '') {
   return api('POST', `/v1/events/dead/${id}/discard`, note.trim() ? { note: note.trim() } : {});
+}
+
+export function setEventTrustForEvent(
+  ev: FleetEvent,
+  trust: 'trusted' | 'untrusted',
+  scope: 'actor' | 'category'
+) {
+  const actor = scope === 'actor' ? (ev.actor || '').trim() : '';
+
+  return api('PUT', '/v1/assistant/permissions/event-trust', {
+    source: (ev.source || '').trim() || 'fleet',
+    type: (ev.type || '').trim() || '*',
+    actor: actor || undefined,
+    trust,
+    note: `${trust === 'trusted' ? 'Trusted' : 'Untrusted'} in Event Stream`,
+  });
 }

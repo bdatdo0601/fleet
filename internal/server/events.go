@@ -29,7 +29,7 @@ func registerEventRoutes(
 ) {
 	mux.HandleFunc("GET /v1/events", route(false, handleListEvents(fleet, bridge)))
 	mux.HandleFunc("POST /v1/events", route(false, handlePublishEvent(fleet)))
-	mux.HandleFunc("GET /v1/events/stream", route(false, handleEventSSE(fleet)))
+	mux.HandleFunc("GET /v1/events/stream", route(false, handleEventSSE(fleet, bridge)))
 	mux.HandleFunc("GET /v1/events/schema", route(false, handleGetEventSchema()))
 	mux.HandleFunc("GET /v1/events/consumers/{name}", route(true, handleGetEventConsumerCursor(fleet)))
 	mux.HandleFunc("PUT /v1/events/consumers/{name}", route(true, handleSetEventConsumerCursor(fleet)))
@@ -78,16 +78,23 @@ func handleListEvents(fleet *core.Fleet, bridge *AssistantBridge) func(http.Resp
 			list = []events.Event{}
 		}
 		var decisions map[int64]assistant.EventDecision
-		if core.IsAdmin(c) && bridge != nil && len(list) > 0 {
-			ids := make([]int64, len(list))
-			for i, ev := range list {
-				ids[i] = ev.ID
+		var evalTrust func(events.Event) *events.EventTrustStamp
+		if core.IsAdmin(c) {
+			evalTrust = newAdminEventTrustEvaluator(fleet, bridge)
+			if bridge != nil && len(list) > 0 {
+				ids := make([]int64, len(list))
+				for i, ev := range list {
+					ids[i] = ev.ID
+				}
+				decisions = bridge.LatestEventDecisions(r.Context(), ids)
 			}
-			decisions = bridge.LatestEventDecisions(r.Context(), ids)
 		}
 		out := make([]EventWithDecision, len(list))
 		for i, ev := range list {
 			item := EventWithDecision{Event: ev}
+			if evalTrust != nil {
+				item.Trust = evalTrust(ev)
+			}
 			if dec, ok := decisions[ev.ID]; ok {
 				cp := dec
 				item.Decision = &cp
@@ -183,12 +190,36 @@ func handlePublishEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 	}
 }
 
-func serveEventSSE(
+func newAdminEventTrustEvaluator(fleet *core.Fleet, bridge *AssistantBridge) func(events.Event) *events.EventTrustStamp {
+	pctx := resolvePermissionContext(fleet, bridge)
+	pol, err := readOwnerPolicy(pctx.policyDir)
+	if err != nil {
+		pol = assistant.DefaultOwnerPolicy()
+	}
+	var trustedFn func(string) bool
+	if fleet != nil {
+		trustedFn = fleet.IsTrustedAdminDevice
+	}
+	return func(ev events.Event) *events.EventTrustStamp {
+		trusted, src := assistant.EvaluateEventTrust(pol.EventTrust, ev, trustedFn)
+		verdict := events.TrustVerdictUntrusted
+		if trusted {
+			verdict = events.TrustVerdictTrusted
+		}
+		return &events.EventTrustStamp{
+			Verdict: verdict,
+			Source:  src,
+		}
+	}
+}
+
+func serveEventSSEWithTrust(
 	w http.ResponseWriter,
 	r *http.Request,
 	c *registry.Device,
 	sub <-chan events.Event,
 	keepaliveInterval time.Duration,
+	liveTrustFn func(events.Event) *events.EventTrustStamp,
 ) error {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -223,6 +254,9 @@ func serveEventSSE(
 			if !core.IsAdmin(c) && ev.Source != "device:"+c.Name {
 				continue
 			}
+			if core.IsAdmin(c) && liveTrustFn != nil {
+				ev.Trust = liveTrustFn(ev)
+			}
 			b, err := json.Marshal(ev)
 			if err != nil {
 				continue
@@ -240,14 +274,16 @@ func serveEventSSE(
 	}
 }
 
-func handleEventSSE(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+func handleEventSSE(fleet *core.Fleet, bridge *AssistantBridge) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		if fleet.Events == nil {
 			return &core.FleetError{Msg: "event bus unavailable", Status: http.StatusServiceUnavailable}
 		}
 		sub := fleet.Events.Subscribe()
 		defer fleet.Events.Unsubscribe(sub)
-		return serveEventSSE(w, r, c, sub, 25*time.Second)
+		return serveEventSSEWithTrust(w, r, c, sub, 25*time.Second, func(ev events.Event) *events.EventTrustStamp {
+			return newAdminEventTrustEvaluator(fleet, bridge)(ev)
+		})
 	}
 }
 

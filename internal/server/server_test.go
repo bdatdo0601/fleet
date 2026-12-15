@@ -787,7 +787,7 @@ func TestEventSSEExitsOnWriteErrorsAndClosedSub(t *testing.T) {
 	close(sub)
 	done := make(chan error, 1)
 	go func() {
-		done <- serveEventSSE(newFailingSSEWriter(10), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, sub, time.Hour)
+		done <- serveEventSSEWithTrust(newFailingSSEWriter(10), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, sub, time.Hour, nil)
 	}()
 	select {
 	case err := <-done:
@@ -799,14 +799,14 @@ func TestEventSSEExitsOnWriteErrorsAndClosedSub(t *testing.T) {
 	}
 
 	// Write error on initial ready exits immediately.
-	if err := serveEventSSE(newFailingSSEWriter(0), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, make(chan events.Event), time.Hour); err != nil {
+	if err := serveEventSSEWithTrust(newFailingSSEWriter(0), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, make(chan events.Event), time.Hour, nil); err != nil {
 		t.Fatalf("expected nil on initial write error, got %v", err)
 	}
 
 	// Write error on keepalive exits immediately.
 	doneKA := make(chan error, 1)
 	go func() {
-		doneKA <- serveEventSSE(newFailingSSEWriter(1), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, make(chan events.Event), 10*time.Millisecond)
+		doneKA <- serveEventSSEWithTrust(newFailingSSEWriter(1), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, make(chan events.Event), 10*time.Millisecond, nil)
 	}()
 	select {
 	case err := <-doneKA:
@@ -822,7 +822,7 @@ func TestEventSSEExitsOnWriteErrorsAndClosedSub(t *testing.T) {
 	evSub <- events.Event{ID: 1, Type: "test", Source: "device:lighthouse"}
 	doneEv := make(chan error, 1)
 	go func() {
-		doneEv <- serveEventSSE(newFailingSSEWriter(1), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, evSub, time.Hour)
+		doneEv <- serveEventSSEWithTrust(newFailingSSEWriter(1), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, evSub, time.Hour, nil)
 	}()
 	select {
 	case err := <-doneEv:

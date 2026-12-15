@@ -215,3 +215,79 @@ func TestEventsV1PublishFiltersConsumerCursorsAndSSEID(t *testing.T) {
 		t.Fatalf("expected 403 for non-admin GET consumer cursor, got %d", st)
 	}
 }
+
+func TestEventsLiveTrustEvaluationUpdatesAfterPolicyPut(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	bus, err := events.Open(filepath.Join(dir, "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	if _, _, err := bus.Publish(events.Event{
+		Type:   "github.pr_comment",
+		Source: "github:webhook",
+		Actor:  "octocat",
+		Title:  "PR comment",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fleet := &core.Fleet{Root: dir, Events: bus}
+	caller := &registry.Device{Name: "admin-cli", Kind: "mac", Grp: "admin", Profile: "personal"}
+	route := func(adminOnly bool, h func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if adminOnly && !core.IsAdmin(caller) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin required"})
+				return
+			}
+			if err := h(w, r, caller); err != nil {
+				handleError(w, r, err, true)
+			}
+		}
+	}
+	mux := http.NewServeMux()
+	registerEventRoutes(mux, fleet, nil, route)
+	registerPermissionsRoutes(mux, fleet, nil, route)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. Default external event starts untrusted with source=default:external.
+	st, _, rawInit := doRawReq(t, srv.URL+"/v1/events?limit=5", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawInit), `"verdict":"untrusted"`) || !strings.Contains(string(rawInit), `"source":"default:external"`) {
+		t.Fatalf("expected default:external untrusted verdict, got %d %s", st, string(rawInit))
+	}
+
+	// 2. Trusting actor updates GET /v1/events immediately.
+	st, _, _ = doRawReq(t, srv.URL+"/v1/assistant/permissions/event-trust", http.MethodPut, `{
+		"source":"github:webhook",
+		"type":"github.pr_comment",
+		"actor":"octocat",
+		"trust":"trusted",
+		"note":"trusted maintainer"
+	}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("PUT event-trust trusted failed: %d", st)
+	}
+	st, _, rawTrusted := doRawReq(t, srv.URL+"/v1/events?limit=5", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawTrusted), `"verdict":"trusted"`) || !strings.Contains(string(rawTrusted), `rule:github:webhook/github.pr_comment/octocat`) {
+		t.Fatalf("expected trusted rule verdict, got %d %s", st, string(rawTrusted))
+	}
+
+	// 3. Untrusting reverts verdict to untrusted.
+	st, _, _ = doRawReq(t, srv.URL+"/v1/assistant/permissions/event-trust", http.MethodPut, `{
+		"source":"github:webhook",
+		"type":"github.pr_comment",
+		"actor":"octocat",
+		"trust":"untrusted",
+		"note":"untrusted in event stream"
+	}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("PUT event-trust untrusted failed: %d", st)
+	}
+	st, _, rawUntrusted := doRawReq(t, srv.URL+"/v1/events?limit=5", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawUntrusted), `"verdict":"untrusted"`) {
+		t.Fatalf("expected untrusted verdict after untrust PUT, got %d %s", st, string(rawUntrusted))
+	}
+}
