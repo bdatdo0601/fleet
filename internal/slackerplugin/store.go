@@ -20,83 +20,6 @@ const (
 	metaEmojisSeededKey  = "emojis_seeded"
 )
 
-const slackerPluginSchema = `
-CREATE TABLE IF NOT EXISTS slacker_meta (
-  key   TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS accounts (
-  id                  TEXT PRIMARY KEY,
-  enabled             INTEGER NOT NULL DEFAULT 1,
-  authorized_user_id  TEXT NOT NULL DEFAULT '',
-  authorized_user     TEXT NOT NULL DEFAULT '',
-  bot_user_id         TEXT NOT NULL DEFAULT '',
-  bot_user            TEXT NOT NULL DEFAULT '',
-  team_id             TEXT NOT NULL DEFAULT '',
-  team_name           TEXT NOT NULL DEFAULT '',
-  allow_unmapped_send INTEGER NOT NULL DEFAULT 0,
-  allow_self_events   INTEGER NOT NULL DEFAULT 0,
-  updated_at          TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS channel_mappings (
-  channel_key         TEXT PRIMARY KEY,
-  account             TEXT NOT NULL,
-  channel_id          TEXT NOT NULL,
-  channel_name        TEXT NOT NULL DEFAULT '',
-  enabled             INTEGER NOT NULL DEFAULT 1,
-  devices_json        TEXT NOT NULL DEFAULT '[]',
-  harness             TEXT NOT NULL DEFAULT '',
-  backend             TEXT NOT NULL DEFAULT '',
-  strategy            TEXT NOT NULL DEFAULT '',
-  policy              TEXT NOT NULL DEFAULT 'auto',
-  repo_path           TEXT NOT NULL DEFAULT '',
-  use_tmux            INTEGER NOT NULL DEFAULT 0,
-  allow_agent_read    INTEGER NOT NULL DEFAULT 1,
-  allow_agent_send    INTEGER NOT NULL DEFAULT 1,
-  allowed_devices_json TEXT NOT NULL DEFAULT '[]',
-  reaction_emojis_json TEXT NOT NULL DEFAULT '[]',
-  prompt_template     TEXT NOT NULL DEFAULT '',
-  updated_at          TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS emoji_mappings (
-  emoji         TEXT PRIMARY KEY,
-  harness       TEXT NOT NULL,
-  backend       TEXT NOT NULL DEFAULT '',
-  prompt_prefix TEXT NOT NULL DEFAULT '',
-  policy        TEXT NOT NULL DEFAULT '',
-  updated_at    TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS runtime_status (
-  role          TEXT PRIMARY KEY,
-  pid           INTEGER NOT NULL DEFAULT 0,
-  connected     INTEGER NOT NULL DEFAULT 0,
-  last_event_at TEXT NOT NULL DEFAULT '',
-  last_error    TEXT NOT NULL DEFAULT '',
-  updated_at    TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS tracked_contexts (
-  context_key  TEXT PRIMARY KEY,
-  account      TEXT NOT NULL,
-  channel_id   TEXT NOT NULL,
-  channel_type TEXT NOT NULL DEFAULT '',
-  thread_ts    TEXT NOT NULL DEFAULT '',
-  root_ts      TEXT NOT NULL DEFAULT '',
-  topic_id     TEXT NOT NULL DEFAULT '',
-  updated_at   TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS event_outbox (
-  seq        INTEGER PRIMARY KEY AUTOINCREMENT,
-  event_json TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-`
-
 // OutboxEvent is a persisted event frame served by GET /events/stream.
 type OutboxEvent struct {
 	Seq       int64        `json:"seq"`
@@ -121,7 +44,9 @@ func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, err
 	}
-	db, err := registry.OpenSQLite(dbPath, slackerPluginSchema, "", nil)
+	db, err := registry.OpenSQLite(dbPath, slackerPluginSchema, "accounts", []registry.ColumnMigration{
+		{Col: "team_url", Def: "TEXT NOT NULL DEFAULT ''"},
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -219,8 +144,8 @@ func (s *Store) UpsertAccount(acct AccountMeta) error {
 	_, err = db.Exec(
 		`INSERT INTO accounts(
 			id, enabled, authorized_user_id, authorized_user, bot_user_id, bot_user,
-			team_id, team_name, allow_unmapped_send, allow_self_events, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			team_id, team_name, team_url, allow_unmapped_send, allow_self_events, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			enabled = excluded.enabled,
 			authorized_user_id = excluded.authorized_user_id,
@@ -229,6 +154,7 @@ func (s *Store) UpsertAccount(acct AccountMeta) error {
 			bot_user = excluded.bot_user,
 			team_id = excluded.team_id,
 			team_name = excluded.team_name,
+			team_url = CASE WHEN excluded.team_url != '' THEN excluded.team_url ELSE accounts.team_url END,
 			allow_unmapped_send = excluded.allow_unmapped_send,
 			allow_self_events = excluded.allow_self_events,
 			updated_at = excluded.updated_at`,
@@ -240,6 +166,7 @@ func (s *Store) UpsertAccount(acct AccountMeta) error {
 		strings.TrimSpace(acct.BotUser),
 		strings.TrimSpace(acct.TeamID),
 		strings.TrimSpace(acct.TeamName),
+		strings.TrimRight(strings.TrimSpace(acct.TeamURL), "/"),
 		boolToInt(acct.AllowUnmappedSend),
 		boolToInt(acct.AllowSelfEvents),
 		acct.UpdatedAt,
@@ -284,6 +211,8 @@ func (s *Store) DeleteAccount(id string) (bool, error) {
 	}
 	n, _ := res.RowsAffected()
 	_, _ = db.Exec(`DELETE FROM channel_mappings WHERE account = ?`, norm)
+	_, _ = db.Exec(`DELETE FROM slack_users WHERE account = ?`, norm)
+	_, _ = db.Exec(`DELETE FROM slack_channels WHERE account = ?`, norm)
 	return n > 0, nil
 }
 
@@ -303,11 +232,11 @@ func (s *Store) GetAccount(id string) (AccountMeta, bool, error) {
 	var enabled, unmapped, selfEv int
 	err = db.QueryRow(
 		`SELECT id, enabled, authorized_user_id, authorized_user, bot_user_id, bot_user,
-		        team_id, team_name, allow_unmapped_send, allow_self_events, updated_at
+		        team_id, team_name, team_url, allow_unmapped_send, allow_self_events, updated_at
 		 FROM accounts WHERE id = ?`,
 		norm,
 	).Scan(&a.ID, &enabled, &a.AuthorizedUserID, &a.AuthorizedUser, &a.BotUserID, &a.BotUser,
-		&a.TeamID, &a.TeamName, &unmapped, &selfEv, &a.UpdatedAt)
+		&a.TeamID, &a.TeamName, &a.TeamURL, &unmapped, &selfEv, &a.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AccountMeta{}, false, nil
 	}
@@ -330,7 +259,7 @@ func (s *Store) ListAccounts() ([]AccountMeta, error) {
 	}
 	rows, err := db.Query(
 		`SELECT id, enabled, authorized_user_id, authorized_user, bot_user_id, bot_user,
-		        team_id, team_name, allow_unmapped_send, allow_self_events, updated_at
+		        team_id, team_name, team_url, allow_unmapped_send, allow_self_events, updated_at
 		 FROM accounts ORDER BY id ASC`,
 	)
 	if err != nil {
@@ -342,7 +271,7 @@ func (s *Store) ListAccounts() ([]AccountMeta, error) {
 		var a AccountMeta
 		var enabled, unmapped, selfEv int
 		if err := rows.Scan(&a.ID, &enabled, &a.AuthorizedUserID, &a.AuthorizedUser, &a.BotUserID, &a.BotUser,
-			&a.TeamID, &a.TeamName, &unmapped, &selfEv, &a.UpdatedAt); err != nil {
+			&a.TeamID, &a.TeamName, &a.TeamURL, &unmapped, &selfEv, &a.UpdatedAt); err != nil {
 			return nil, err
 		}
 		a.Enabled = enabled != 0
@@ -417,6 +346,9 @@ func (s *Store) UpsertChannel(ch ChannelMapping) (ChannelMapping, error) {
 	)
 	if err != nil {
 		return ChannelMapping{}, err
+	}
+	if norm.ChannelName != "" {
+		_ = upsertSlackChannelLocked(db, CachedSlackChannel{Account: norm.Account, ChannelID: norm.ChannelID, Name: norm.ChannelName}, norm.UpdatedAt)
 	}
 	return norm, nil
 }

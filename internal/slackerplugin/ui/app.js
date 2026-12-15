@@ -164,7 +164,18 @@
     for (const ch of state.channels) {
       const tr = mk('tr');
       tr.appendChild(mk('td', '', ch.account));
-      tr.appendChild(mk('td', '', (ch.channel_name ? '#' + ch.channel_name + ' ' : '') + '(' + ch.channel_id + ')'));
+      const chTd = mk('td');
+      const chLabel = (ch.channel_name ? '#' + ch.channel_name + ' ' : '') + '(' + ch.channel_id + ')';
+      if (ch.channel_url && ch.channel_url.startsWith('https://')) {
+        const a = mk('a', '', chLabel);
+        a.href = ch.channel_url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        chTd.appendChild(a);
+      } else {
+        chTd.textContent = chLabel;
+      }
+      tr.appendChild(chTd);
       const harnessParts = [];
       if (ch.harness) harnessParts.push('default=' + ch.harness);
       if (ch.reaction_emojis && ch.reaction_emojis.length) harnessParts.push('emojis=' + ch.reaction_emojis.join(','));

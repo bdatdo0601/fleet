@@ -20,17 +20,17 @@ Slack access and dispatch configuration run through the `builtin:slacker` MCP se
 All connected Fleet devices can invoke these tools within their permitted channels (admin devices see all configured accounts/channels; managed devices are scoped by `allow_agent_read`, `allow_agent_send`, and `allowed_devices`):
 
 - **`mcp__slacker__list_accounts`**: List Slack accounts visible to the caller.
-- **`mcp__slacker__list_channels`**: `{account?, include_all?, limit?}` — List mapped channels (set `include_all: true` on admin to list all workspace channels).
-- **`mcp__slacker__read_messages`**: `{account?, channel?, thread_ts?, query?, oldest?, limit?}` — Read channel history, thread replies, or search messages. Accepts channel ID or `#channel-name`.
-- **`mcp__slacker__send_message`**: `{account?, channel, text, thread_ts?}` — Post a message or thread reply (`bot_token` when configured, else `user_token`). Requires a mapped channel or `allow_unmapped_send: true`.
-- **`mcp__slacker__add_reaction`**: `{account?, channel, timestamp, emoji}` — React to a Slack message (requires `reactions:write` scope).
+- **`mcp__slacker__list_channels`**: `{account?, include_all?, limit?}` — List mapped channels (set `include_all: true` on admin to list all workspace channels) with channel URLs.
+- **`mcp__slacker__read_messages`**: `{account?, channel?, thread_ts?, query?, oldest?, limit?}` — Read channel history, thread replies, or search messages. Accepts channel ID, `#channel-name`, `@username` (DM), or a Slack channel/message/thread URL; resolves user names, channel names, mentions, and message links using a persistent SQLite identity cache.
+- **`mcp__slacker__send_message`**: `{account?, channel, text, thread_ts?}` — Post a message or thread reply (`bot_token` when configured, else `user_token`). Accepts channel ID, `#channel-name`, `@username` (DM), or Slack URL. Requires a mapped channel or `allow_unmapped_send: true`.
+- **`mcp__slacker__add_reaction`**: `{account?, channel, timestamp?, emoji}` — React to a Slack message (requires `reactions:write` scope). Accepts channel ID, `#channel-name`, `@username`, or a Slack message permalink URL (`timestamp` is extracted from the URL when omitted).
 
 ## Configuration & Admin Tools (Admin Only)
 
 - **`mcp__slacker__get_status`**: Inspect accounts, Socket Mode listener status, and tracked binding counts.
 - **`mcp__slacker__list_mappings`**: `{account?}` — List all channel mappings and emoji-to-harness rules.
-- **`mcp__slacker__set_channel_mapping`**: `{account?, channel, channel_name?, enabled?, devices?, harness?, backend?, strategy?, policy?, repo_path?, use_tmux?, allow_agent_read?, allow_agent_send?, allowed_devices?, reaction_emojis?, prompt_template?}` — Create or update a channel mapping by ID or `#channel-name`.
-- **`mcp__slacker__delete_channel_mapping`**: `{account?, channel}` — Remove a channel mapping.
+- **`mcp__slacker__set_channel_mapping`**: `{account?, channel, channel_name?, enabled?, devices?, harness?, backend?, strategy?, policy?, repo_path?, use_tmux?, allow_agent_read?, allow_agent_send?, allowed_devices?, reaction_emojis?, prompt_template?}` — Create or update a channel mapping by ID, `#channel-name`, or Slack channel URL.
+- **`mcp__slacker__delete_channel_mapping`**: `{account?, channel}` — Remove a channel mapping by ID, `#channel-name`, or Slack channel URL.
 - **`mcp__slacker__set_emoji_mapping`**: `{emoji, harness, backend?, prompt_prefix?, policy?}` — Map a reaction emoji (e.g. `claude`, `agy`, `codex`, or custom) to an agent harness.
 - **`mcp__slacker__delete_emoji_mapping`**: `{emoji}` — Remove an emoji mapping.
 - **`mcp__slacker__get_manifest`**: `{format?}` — Get the Slack App Manifest (`yaml` or `json`) with Socket Mode and `reactions:write` scopes.

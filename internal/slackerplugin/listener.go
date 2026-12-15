@@ -165,6 +165,7 @@ type accountRunner struct {
 type ListenerHub struct {
 	store     *Store
 	slack     *SlackClient
+	resolver  *IdentityResolver
 	tlsConfig *tls.Config
 	stderr    io.Writer
 	backoff   time.Duration
@@ -199,6 +200,7 @@ func NewListenerHub(store *Store, slack *SlackClient, tokens map[string]AccountT
 	return &ListenerHub{
 		store:       store,
 		slack:       slack,
+		resolver:    NewIdentityResolver(store, slack),
 		tlsConfig:   tlsConfig,
 		stderr:      stderr,
 		backoff:     backoff,
@@ -295,6 +297,52 @@ func (h *ListenerHub) emitTrackedPaths() {
 	})
 }
 
+func (h *ListenerHub) hydrateAccountIdentity(ctx context.Context, rt AccountRuntime) {
+	updated := rt.AccountMeta
+	changed := false
+	if rt.Tokens.UserToken != "" && (updated.AuthorizedUserID == "" || updated.TeamID == "" || updated.TeamURL == "") {
+		aCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		res, err := h.slack.AuthTest(aCtx, rt.Tokens.UserToken)
+		cancel()
+		if err == nil {
+			if updated.AuthorizedUserID == "" && res.UserID != "" {
+				updated.AuthorizedUserID = res.UserID
+				changed = true
+			}
+			if updated.AuthorizedUser == "" && res.User != "" {
+				updated.AuthorizedUser = res.User
+				changed = true
+			}
+			if updated.TeamID == "" && res.TeamID != "" {
+				updated.TeamID = res.TeamID
+				changed = true
+			}
+			if updated.TeamName == "" && res.Team != "" {
+				updated.TeamName = res.Team
+				changed = true
+			}
+			if updated.TeamURL == "" && res.URL != "" {
+				updated.TeamURL = NormalizeTeamURL(res.URL)
+				changed = true
+			}
+		}
+	}
+	if rt.Tokens.BotToken != "" && updated.BotUserID == "" {
+		bCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		res, err := h.slack.AuthTest(bCtx, rt.Tokens.BotToken)
+		cancel()
+		if err == nil && res.UserID != "" {
+			updated.BotUserID = res.UserID
+			updated.BotUser = cmp.Or(updated.BotUser, res.User)
+			changed = true
+		}
+	}
+	if changed {
+		_ = h.store.UpsertAccount(updated)
+	}
+	h.resolver.CacheAccountIdentities(updated)
+}
+
 func (h *ListenerHub) hydrateAccountIdentities(ctx context.Context) {
 	metas, err := h.store.ListAccounts()
 	if err != nil {
@@ -302,46 +350,8 @@ func (h *ListenerHub) hydrateAccountIdentities(ctx context.Context) {
 	}
 	tokens := h.TokensSnapshot()
 	for _, rt := range MergeAccountRuntimes(metas, tokens) {
-		if !rt.Enabled {
-			continue
-		}
-		updated := rt.AccountMeta
-		changed := false
-		if rt.Tokens.UserToken != "" && (updated.AuthorizedUserID == "" || updated.TeamID == "") {
-			aCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			res, err := h.slack.AuthTest(aCtx, rt.Tokens.UserToken)
-			cancel()
-			if err == nil {
-				if updated.AuthorizedUserID == "" && res.UserID != "" {
-					updated.AuthorizedUserID = res.UserID
-					changed = true
-				}
-				if updated.AuthorizedUser == "" && res.User != "" {
-					updated.AuthorizedUser = res.User
-					changed = true
-				}
-				if updated.TeamID == "" && res.TeamID != "" {
-					updated.TeamID = res.TeamID
-					changed = true
-				}
-				if updated.TeamName == "" && res.Team != "" {
-					updated.TeamName = res.Team
-					changed = true
-				}
-			}
-		}
-		if rt.Tokens.BotToken != "" && updated.BotUserID == "" {
-			bCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			res, err := h.slack.AuthTest(bCtx, rt.Tokens.BotToken)
-			cancel()
-			if err == nil && res.UserID != "" {
-				updated.BotUserID = res.UserID
-				updated.BotUser = cmp.Or(updated.BotUser, res.User)
-				changed = true
-			}
-		}
-		if changed {
-			_ = h.store.UpsertAccount(updated)
+		if rt.Enabled {
+			h.hydrateAccountIdentity(ctx, rt)
 		}
 	}
 }
@@ -706,6 +716,35 @@ func (h *ListenerHub) emitReactionSpawn(
 	if err != nil {
 		return false, err
 	}
+	actorName := h.resolver.ResolveUserName(ctx, rt, p.Event.User, "")
+	if msg.ChannelName == "" {
+		chInfo := h.resolver.ResolveChannel(ctx, rt, chID, "")
+		msg.ChannelName = cmp.Or(chMap.ChannelName, chInfo.Name)
+	} else if h.store != nil {
+		_ = h.store.UpsertSlackChannel(CachedSlackChannel{
+			Account:   acctID,
+			ChannelID: chID,
+			Name:      msg.ChannelName,
+		})
+	}
+	if msg.AuthorName == "" && msg.Message.User != "" {
+		msg.AuthorName = h.resolver.ResolveUserName(ctx, rt, msg.Message.User, msg.Message.Username)
+	} else if msg.Message.User != "" && msg.AuthorName != "" && h.store != nil {
+		_ = h.store.UpsertSlackUser(CachedSlackUser{
+			Account:     acctID,
+			UserID:      msg.Message.User,
+			DisplayName: msg.AuthorName,
+		})
+	}
+	msg.Message.Text = h.resolver.ResolveTextMentions(ctx, rt, msg.Message.Text)
+	if msg.Parent != nil {
+		msg.Parent.Text = h.resolver.ResolveTextMentions(ctx, rt, msg.Parent.Text)
+	}
+	msg.Permalink = cmp.Or(msg.Permalink, MessagePermalink(rt.AccountMeta, chID, msgTS, msg.Message.ThreadTS))
+	chURL := ChannelURL(rt.AccountMeta, chID)
+	chName := cmp.Or(msg.ChannelName, chMap.ChannelName)
+	chDisplay := FormatChannelDisplay(chName, "", chID)
+
 	rawEventID := cmp.Or(p.EventID, fmt.Sprintf("%s:%s:%s:%s", p.Event.User, chID, msgTS, emoji))
 	dedupeID := rawEventID
 	if acctID != DefaultAccountID {
@@ -722,10 +761,11 @@ func (h *ListenerHub) emitReactionSpawn(
 		Type:      "plugin.action.spawn",
 		Severity:  "info",
 		Source:    "plugin:" + PluginName,
-		Actor:     p.Event.User,
+		Actor:     cmp.Or(actorName, p.Event.User),
 		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, chID, msgTS),
 		DedupeKey: dedupeID,
-		Title:     fmt.Sprintf("Slack reaction :%s: spawn in %s", emoji, cmp.Or(msg.ChannelName, chMap.ChannelName, chID)),
+		Title:     fmt.Sprintf("Slack reaction :%s: spawn in %s", emoji, chDisplay),
+		URL:       cmp.Or(msg.Permalink, chURL),
 		Payload: map[string]any{
 			"scope":       "plugin:" + PluginName,
 			"dedupe_key":  dedupeID,
@@ -742,11 +782,13 @@ func (h *ListenerHub) emitReactionSpawn(
 			"meta": map[string]string{
 				"account":      acctID,
 				"channel_id":   chID,
-				"channel_name": cmp.Or(msg.ChannelName, chMap.ChannelName),
+				"channel_name": chName,
+				"channel_url":  chURL,
 				"message_ts":   msgTS,
 				"thread_ts":    msg.Message.ThreadTS,
 				"reaction":     emoji,
 				"user_id":      p.Event.User,
+				"user_name":    actorName,
 				"permalink":    msg.Permalink,
 			},
 		},
@@ -769,27 +811,39 @@ func (h *ListenerHub) emitUnmappedReaction(
 	if hasChannel {
 		reason = "emoji_not_mapped"
 	}
+	actorName := h.resolver.ResolveUserName(ctx, rt, p.Event.User, "")
 	chName := chMap.ChannelName
-	if chName == "" && rt.Tokens.UserToken != "" {
-		chName, _ = h.slack.fetchChannelInfo(ctx, rt.Tokens.UserToken, chID)
+	chType := ""
+	if chName == "" {
+		chInfo := h.resolver.ResolveChannel(ctx, rt, chID, "")
+		chName = chInfo.Name
+		chType = chInfo.ChannelType
 	}
+	chURL := ChannelURL(rt.AccountMeta, chID)
+	permalink := MessagePermalink(rt.AccountMeta, chID, msgTS, "")
 	dedupeID := cmp.Or(p.EventID, fmt.Sprintf("%s:%s:%s:%s", p.Event.User, chID, msgTS, emoji))
-	chLabel := cmp.Or(chName, chID)
+	chDisplay := FormatChannelDisplay(chName, chType, chID)
+	actorLabel := cmp.Or(actorName, p.Event.User)
 	_, err := h.store.AppendEvent(events.Event{
 		Type:      "slack.reaction_unmapped",
 		Severity:  "info",
 		Source:    "slack:socket:" + acctID,
-		Actor:     p.Event.User,
+		Actor:     actorLabel,
 		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, chID, msgTS),
 		DedupeKey: fmt.Sprintf("slack-sm:%s:unmapped:%s", acctID, dedupeID),
-		Title:     fmt.Sprintf("Unmapped Slack reaction :%s: in %s (%s)", emoji, chLabel, acctID),
-		Summary:   fmt.Sprintf("Owner reacted with :%s: in %s (%s), which has no channel/emoji spawn rule.", emoji, chLabel, reason),
+		Title:     fmt.Sprintf("Unmapped Slack reaction :%s: from %s in %s (%s)", emoji, actorLabel, chDisplay, acctID),
+		Summary:   fmt.Sprintf("%s reacted with :%s: in %s (%s), which has no channel/emoji spawn rule.", actorLabel, emoji, chDisplay, reason),
+		URL:       cmp.Or(permalink, chURL),
 		Payload: map[string]any{
 			"account":         acctID,
 			"channel_id":      chID,
 			"channel_name":    chName,
+			"channel_url":     chURL,
+			"permalink":       permalink,
 			"ts":              msgTS,
 			"reaction":        emoji,
+			"user_id":         p.Event.User,
+			"user_name":       actorName,
 			"channel_mapped":  hasChannel,
 			"emoji_mapped":    hasEmoji,
 			"unmapped_reason": reason,
@@ -798,6 +852,10 @@ func (h *ListenerHub) emitUnmappedReaction(
 				"account":      acctID,
 				"channel_id":   chID,
 				"channel_name": chName,
+				"channel_url":  chURL,
+				"permalink":    permalink,
+				"user_id":      p.Event.User,
+				"user_name":    actorName,
 				"thread_id":    msgTS,
 				"root_id":      msgTS,
 				"message_id":   msgTS,
@@ -815,6 +873,7 @@ func (h *ListenerHub) emitUnmappedReaction(
 }
 
 func (h *ListenerHub) emitResolutionReaction(
+	ctx context.Context,
 	rt AccountRuntime,
 	p eventsAPIPayload,
 	chMap ChannelMapping,
@@ -825,26 +884,41 @@ func (h *ListenerHub) emitResolutionReaction(
 	if !isTracked && !hasChannel {
 		return nil
 	}
+	actorName := h.resolver.ResolveUserName(ctx, rt, p.Event.User, "")
+	chName := chMap.ChannelName
+	chType := ""
+	if chName == "" {
+		chInfo := h.resolver.ResolveChannel(ctx, rt, chID, "")
+		chName = chInfo.Name
+		chType = chInfo.ChannelType
+	}
+	chURL := ChannelURL(rt.AccountMeta, chID)
+	permalink := MessagePermalink(rt.AccountMeta, chID, msgTS, "")
 	dedupeID := cmp.Or(p.EventID, fmt.Sprintf("%s:%s:%s:%s", p.Event.User, chID, msgTS, emoji))
-	chLabel := cmp.Or(chMap.ChannelName, chID)
+	chDisplay := FormatChannelDisplay(chName, chType, chID)
+	actorLabel := cmp.Or(actorName, p.Event.User)
 	_, err := h.store.AppendEvent(events.Event{
 		Type:      "slack.reaction",
 		Severity:  "info",
 		Source:    "slack:socket:" + acctID,
-		Actor:     p.Event.User,
+		Actor:     actorLabel,
 		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, chID, msgTS),
 		DedupeKey: fmt.Sprintf("slack-sm:%s:react:%s", acctID, dedupeID),
-		Title:     fmt.Sprintf("Slack reaction :%s: in %s (%s)", emoji, chLabel, acctID),
-		Summary:   fmt.Sprintf("Added :%s: reaction on %s:%s", emoji, chLabel, msgTS),
+		Title:     fmt.Sprintf("Slack reaction :%s: from %s in %s (%s)", emoji, actorLabel, chDisplay, acctID),
+		Summary:   fmt.Sprintf("%s added :%s: reaction on %s:%s", actorLabel, emoji, chDisplay, msgTS),
+		URL:       cmp.Or(permalink, chURL),
 		Payload: map[string]any{
 			"account":       acctID,
 			"team_id":       rt.TeamID,
 			"team_name":     rt.TeamName,
 			"channel_id":    chID,
-			"channel_name":  chMap.ChannelName,
+			"channel_name":  chName,
+			"channel_url":   chURL,
+			"permalink":     permalink,
 			"ts":            msgTS,
 			"reaction":      emoji,
 			"user_id":       p.Event.User,
+			"user_name":     actorName,
 			"self":          isAuthorizedOwner,
 			"is_resolution": true,
 			"tracked":       isTracked,
@@ -852,7 +926,11 @@ func (h *ListenerHub) emitResolutionReaction(
 				"provider":      "slack",
 				"account":       acctID,
 				"channel_id":    chID,
-				"channel_name":  chMap.ChannelName,
+				"channel_name":  chName,
+				"channel_url":   chURL,
+				"permalink":     permalink,
+				"user_id":       p.Event.User,
+				"user_name":     actorName,
 				"thread_id":     msgTS,
 				"root_id":       msgTS,
 				"message_id":    msgTS,
@@ -905,20 +983,24 @@ func (h *ListenerHub) handleReactionAdded(ctx context.Context, rt AccountRuntime
 	}
 
 	if isResolutionEmoji(emoji) {
-		if rErr := h.emitResolutionReaction(rt, p, chMap, hasChannel, isAuthorizedOwner, acctID, chID, msgTS, emoji); rErr != nil {
+		if rErr := h.emitResolutionReaction(ctx, rt, p, chMap, hasChannel, isAuthorizedOwner, acctID, chID, msgTS, emoji); rErr != nil {
 			return false, rErr
 		}
 	}
 	return true, nil
 }
 
-func (h *ListenerHub) handleMessageEvent(_ context.Context, rt AccountRuntime, p eventsAPIPayload) (bool, error) {
+func (h *ListenerHub) handleMessageEvent(ctx context.Context, rt AccountRuntime, p eventsAPIPayload) (bool, error) {
 	acctID := cmp.Or(rt.ID, DefaultAccountID)
 	chMap, isMapped, err := h.store.FindChannel(acctID, p.Event.Channel)
 	if err != nil {
 		return false, err
 	}
-	ev, ok := buildSlackSocketEvent(rt.AccountMeta, chMap, isMapped, p, h.tracked)
+	enrich, shouldBuild := h.enrichMessageEvent(ctx, rt, chMap, isMapped, p)
+	if !shouldBuild {
+		return true, nil
+	}
+	ev, ok := buildSlackSocketEvent(rt.AccountMeta, chMap, isMapped, p, h.tracked, enrich)
 	if !ok {
 		return true, nil
 	}
@@ -1012,163 +1094,6 @@ func isIgnoredSlackSocketMessage(acct AccountMeta, p eventsAPIPayload) bool {
 		return true
 	}
 	return strings.TrimSpace(p.Event.Text) == "" || p.Event.Channel == ""
-}
-
-func buildSlackDeletedEvent(
-	acct AccountMeta,
-	chMap ChannelMapping,
-	isMapped, isDM bool,
-	p eventsAPIPayload,
-	tracked *trackedContextSet,
-) (events.Event, bool) {
-	acctID := cmp.Or(acct.ID, DefaultAccountID)
-	deletedTS := cmp.Or(strings.TrimSpace(p.Event.DeletedTS), strings.TrimSpace(p.Event.PreviousMessage.TS))
-	threadTS := strings.TrimSpace(p.Event.PreviousMessage.ThreadTS)
-	if deletedTS == "" || p.Event.Channel == "" {
-		return events.Event{}, false
-	}
-	isTracked := tracked.Matches(acctID, p.Event.Channel, threadTS, deletedTS)
-	if !isTracked && !isDM && !isMapped {
-		return events.Event{}, false
-	}
-	threadOrTS := cmp.Or(threadTS, deletedTS)
-	dedupeID := cmp.Or(p.EventID, p.Event.Channel+":"+deletedTS)
-	chLabel := cmp.Or(chMap.ChannelName, p.Event.Channel)
-	return events.Event{
-		Type:      "slack.message_deleted",
-		Severity:  "info",
-		Source:    "slack:socket:" + acctID,
-		Actor:     cmp.Or(p.Event.User, p.Event.PreviousMessage.User),
-		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, p.Event.Channel, threadOrTS),
-		DedupeKey: fmt.Sprintf("slack-sm:%s:del:%s", acctID, dedupeID),
-		Title:     fmt.Sprintf("Slack message deleted in %s (%s)", chLabel, acctID),
-		Summary:   truncateSlackSummary(p.Event.PreviousMessage.Text, 280),
-		Payload: map[string]any{
-			"account":      acctID,
-			"team_id":      acct.TeamID,
-			"team_name":    acct.TeamName,
-			"channel_id":   p.Event.Channel,
-			"channel_name": chMap.ChannelName,
-			"channel_type": p.Event.ChannelType,
-			"deleted_ts":   deletedTS,
-			"ts":           deletedTS,
-			"thread_ts":    threadTS,
-			"tracked":      isTracked,
-			"conversation": map[string]any{
-				"provider":     "slack",
-				"account":      acctID,
-				"channel_id":   p.Event.Channel,
-				"channel_name": chMap.ChannelName,
-				"channel_type": p.Event.ChannelType,
-				"thread_id":    threadTS,
-				"root_id":      threadOrTS,
-				"message_id":   deletedTS,
-				"signal":       "message_deleted",
-				"is_dm":        isDM,
-				"mute_scope":   fmt.Sprintf("slack:%s:%s:*", acctID, p.Event.Channel),
-				"read_tool":    ReadToolName,
-				"send_tool":    SendToolName,
-			},
-		},
-	}, true
-}
-
-func buildSlackSocketEvent(
-	acct AccountMeta,
-	chMap ChannelMapping,
-	isMapped bool,
-	p eventsAPIPayload,
-	tracked *trackedContextSet,
-) (events.Event, bool) {
-	if isExternalSlackTeam(acct, p) {
-		return events.Event{}, false
-	}
-	acctID := cmp.Or(acct.ID, DefaultAccountID)
-	isDM := p.Event.ChannelType == "im" || p.Event.ChannelType == "mpim"
-
-	if p.Event.Subtype == "message_deleted" {
-		return buildSlackDeletedEvent(acct, chMap, isMapped, isDM, p, tracked)
-	}
-	if isIgnoredSlackSocketMessage(acct, p) {
-		return events.Event{}, false
-	}
-
-	text := strings.TrimSpace(p.Event.Text)
-	isBotMention := p.Event.Type == "app_mention" || (acct.BotUserID != "" && strings.Contains(text, "<@"+acct.BotUserID+">"))
-	isUserMention := acct.AuthorizedUserID != "" && strings.Contains(text, "<@"+acct.AuthorizedUserID+">")
-	isMention := isBotMention || isUserMention
-
-	isTracked := tracked.Matches(acctID, p.Event.Channel, p.Event.ThreadTS, p.Event.TS)
-	isSelf := acct.AuthorizedUserID != "" && p.Event.User == acct.AuthorizedUserID
-	if isSelf && !isBotMention && !acct.AllowSelfEvents && !isTracked {
-		return events.Event{}, false
-	}
-
-	evType, signal, sev, kindLabel, ok := classifySlackSocketMessage(isSelf, isBotMention, isMention, isDM, isMapped, isTracked)
-	if !ok {
-		return events.Event{}, false
-	}
-
-	threadOrTS := cmp.Or(p.Event.ThreadTS, p.Event.TS)
-	chLabel := cmp.Or(chMap.ChannelName, p.Event.Channel)
-	isBroadcast := hasSlackBroadcastMention(text)
-	payload := map[string]any{
-		"account":         acctID,
-		"team_id":         acct.TeamID,
-		"team_name":       acct.TeamName,
-		"channel_id":      p.Event.Channel,
-		"channel_name":    chMap.ChannelName,
-		"channel_type":    p.Event.ChannelType,
-		"user_id":         p.Event.User,
-		"self":            isSelf,
-		"ts":              p.Event.TS,
-		"thread_ts":       p.Event.ThreadTS,
-		"reply_thread_ts": threadOrTS,
-		"event_type":      p.Event.Type,
-		"tracked":         isTracked,
-		"direct_mention":  isMention,
-		"bot_mention":     isBotMention,
-		"is_broadcast":    isBroadcast,
-		"conversation": map[string]any{
-			"provider":              "slack",
-			"account":               acctID,
-			"channel_id":            p.Event.Channel,
-			"channel_name":          chMap.ChannelName,
-			"channel_type":          p.Event.ChannelType,
-			"thread_id":             p.Event.ThreadTS,
-			"root_id":               threadOrTS,
-			"message_id":            p.Event.TS,
-			"signal":                signal,
-			"is_self":               isSelf,
-			"is_mention":            isMention,
-			"is_dm":                 isDM,
-			"is_delegation":         evType == "slack.delegation",
-			"authorized_delegation": isSelf && isBotMention,
-			"is_broadcast":          isBroadcast,
-			"is_bot":                p.Event.BotID != "",
-			"mute_scope":            fmt.Sprintf("slack:%s:%s:*", acctID, p.Event.Channel),
-			"read_tool":             ReadToolName,
-			"send_tool":             SendToolName,
-		},
-	}
-	if evType == "slack.delegation" {
-		payload["text"] = truncateSlackSummary(text, 4000)
-		payload["request"] = truncateSlackSummary(cmp.Or(stripSlackBotMention(text, acct.BotUserID), text), 4000)
-		if acct.BotUserID != "" {
-			payload["bot_user_id"] = acct.BotUserID
-		}
-	}
-	return events.Event{
-		Type:      evType,
-		Severity:  sev,
-		Source:    "slack:socket:" + acctID,
-		Actor:     p.Event.User,
-		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, p.Event.Channel, threadOrTS),
-		DedupeKey: slackSocketEventDedupeKey(acctID, evType, isBotMention, p),
-		Title:     fmt.Sprintf("Slack %s in %s (%s)", kindLabel, chLabel, acctID),
-		Summary:   truncateSlackSummary(text, 280),
-		Payload:   payload,
-	}, true
 }
 
 func slackSocketEventDedupeKey(acctID, evType string, isBotMention bool, p eventsAPIPayload) string {

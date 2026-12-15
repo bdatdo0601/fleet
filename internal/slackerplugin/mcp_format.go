@@ -59,11 +59,14 @@ func formatReadMessagesConcise(r ReadMessagesResult) string {
 	}
 	switch {
 	case r.ChannelName != "" && r.ChannelID != "":
-		header = append(header, fmt.Sprintf("channel=#%s (%s)", strings.TrimPrefix(r.ChannelName, "#"), r.ChannelID))
+		header = append(header, fmt.Sprintf("channel=%s (%s)", FormatChannelDisplay(r.ChannelName, r.ChannelType, r.ChannelID), r.ChannelID))
 	case r.ChannelID != "":
 		header = append(header, "channel="+r.ChannelID)
 	case r.ChannelName != "":
-		header = append(header, "channel=#"+strings.TrimPrefix(r.ChannelName, "#"))
+		header = append(header, "channel="+FormatChannelDisplay(r.ChannelName, r.ChannelType, ""))
+	}
+	if r.ChannelURL != "" {
+		header = append(header, "link="+r.ChannelURL)
 	}
 	if r.ThreadTS != "" {
 		header = append(header, "thread="+r.ThreadTS)
@@ -79,6 +82,10 @@ func formatReadMessagesConcise(r ReadMessagesResult) string {
 		author := cmp.Or(msg.AuthorName, msg.User, "unknown")
 		text := strings.Join(strings.Fields(msg.Text), " ")
 		line := fmt.Sprintf("%s | %s | %s", msg.TS, author, text)
+		if r.ChannelID == "" && (msg.ChannelName != "" || msg.ChannelID != "") {
+			chDisp := FormatChannelDisplay(msg.ChannelName, "", msg.ChannelID)
+			line = fmt.Sprintf("%s | %s | %s | %s", msg.TS, chDisp, author, text)
+		}
 		if msg.ThreadTS != "" && msg.ThreadTS != msg.TS {
 			if msg.ReplyCount > 0 {
 				line += fmt.Sprintf(" [thread=%s replies=%d]", msg.ThreadTS, msg.ReplyCount)
@@ -94,6 +101,9 @@ func formatReadMessagesConcise(r ReadMessagesResult) string {
 				rx = append(rx, fmt.Sprintf("%sx%d", r.Name, r.Count))
 			}
 			line += " [reactions: " + strings.Join(rx, ",") + "]"
+		}
+		if msg.Permalink != "" && (r.ChannelID == "" || r.Mode == "search") {
+			line += " " + msg.Permalink
 		}
 		lines = append(lines, line)
 	}
@@ -123,6 +133,9 @@ func formatListChannelsConcise(m map[string]any) string {
 		if !ch.Enabled {
 			line += " enabled=false"
 		}
+		if ch.ChannelURL != "" {
+			line += " " + ch.ChannelURL
+		}
 		lines = append(lines, line)
 	}
 	if len(workspace) > 0 {
@@ -133,7 +146,11 @@ func formatListChannelsConcise(m map[string]any) string {
 			if ch.IsPrivate {
 				vis = "private"
 			}
-			lines = append(lines, fmt.Sprintf("#%s (%s) %s", strings.TrimPrefix(ch.Name, "#"), ch.ID, vis))
+			line := fmt.Sprintf("#%s (%s) %s", strings.TrimPrefix(ch.Name, "#"), ch.ID, vis)
+			if ch.ChannelURL != "" {
+				line += " " + ch.ChannelURL
+			}
+			lines = append(lines, line)
 		}
 	}
 	return strings.Join(lines, "\n")
