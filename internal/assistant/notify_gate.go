@@ -80,6 +80,9 @@ func (e *Engine) evaluateNotificationGateWithJev(ctx context.Context, pol Channe
 		"recent_loud_pings_15m":  loudCount,
 		"last_loud_ping_ago_sec": lastAgoSec,
 	}
+	// The Decisions API only accepts typed questions (noul|choice|score|box); free-text
+	// questions are rejected with HTTP 400 and fail the whole request, so the decisive
+	// factor is summarized locally from the gate inputs instead.
 	questions := []DecisionQuestion{
 		{
 			ID:   "alert_level",
@@ -94,11 +97,6 @@ func (e *Engine) evaluateNotificationGateWithJev(ctx context.Context, pol Channe
 				"notify": "Actionable user request, meaningful completion, approval needed, or important finding",
 				"urgent": "Critical failure, security/infra outage, or immediate blocker requiring urgent attention",
 			},
-		},
-		{
-			ID:           "primary_factor",
-			Type:         "text",
-			Instructions: "Give one short phrase naming the decisive factor and why (e.g. 'time_sensitivity: CI blocked on release PR' or 'noise_fatigue: 3 pings in last 15m, FYI only').",
 		},
 	}
 	dCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -120,17 +118,49 @@ func (e *Engine) evaluateNotificationGateWithJev(ctx context.Context, pol Channe
 	default:
 		return notificationGateResult{}
 	}
-	factor := truncateText(strings.TrimSpace(ans["primary_factor"].Value), 180)
 	if choice == "channel" || choice == "channel_only" || choice == "ping" {
 		choice = "notify"
+	}
+	factor := notifyGateSignalSummary(in, loudCount)
+	reason := fmt.Sprintf("jev:%s conf=%.2f", choice, ans["alert_level"].Confidence)
+	if factor != "" {
+		reason += " signals=" + factor
 	}
 	return notificationGateResult{
 		Choice:        choice,
 		PrimaryFactor: factor,
 		ActorType:     ActorTypeJev,
 		ActorID:       "notify_gate",
-		Reason:        cmp.Or(factor, "jev:"+choice),
+		Reason:        reason,
 	}
+}
+
+// notifyGateSignalSummary lists the input signals that were present when Jev decided,
+// so persisted notify reasons stay explainable without a free-text decision question.
+func notifyGateSignalSummary(in notificationGateInput, recentLoudPings int) string {
+	var signals []string
+	if in.Actionable {
+		signals = append(signals, "actionable")
+	}
+	if in.TimeSensitive {
+		signals = append(signals, "time_sensitive")
+	}
+	if in.HasChoices {
+		signals = append(signals, "has_choices")
+	}
+	if in.QuietHours {
+		signals = append(signals, "quiet_hours")
+	}
+	if in.WebViewing {
+		signals = append(signals, "web_viewing")
+	}
+	if p := strings.TrimSpace(in.Priority); p != "" && !strings.EqualFold(p, "normal") {
+		signals = append(signals, "priority="+strings.ToLower(p))
+	}
+	if recentLoudPings > 0 {
+		signals = append(signals, fmt.Sprintf("recent_loud_pings_15m=%d", recentLoudPings))
+	}
+	return strings.Join(signals, ",")
 }
 
 func (e *Engine) recordNotifyDecisionTrace(rawIDs []int64, digestIDs []string, topicID, channelID, action, actorType, actorID, reason string) {

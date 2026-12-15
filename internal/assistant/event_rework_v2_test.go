@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -213,6 +214,18 @@ func TestUnifiedJevNotificationGateTracksLoudPingsAndTrace(t *testing.T) {
 		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
 			var req map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			if qs, ok := req["questions"].(map[string]any); ok {
+				for id, raw := range qs {
+					q, _ := raw.(map[string]any)
+					switch q["type"] {
+					case "noul", "choice", "score", "box":
+					default:
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = fmt.Fprintf(w, `{"error":{"message":"invalid_union: questions.%s.type %v"}}`, id, q["type"])
+						return
+					}
+				}
+			}
 			if st, ok := req["state"].(map[string]any); ok {
 				mu.Lock()
 				if v, ok := st["recent_loud_pings_15m"].(float64); ok {
@@ -222,8 +235,7 @@ func TestUnifiedJevNotificationGateTracksLoudPingsAndTrace(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"answers": map[string]any{
-					"alert_level":    map[string]any{"choice": "notify", "confidence": 0.9},
-					"primary_factor": map[string]any{"value": "actionability: user action needed"},
+					"alert_level": map[string]any{"choice": "notify", "confidence": 0.9},
 				},
 			})
 			return
@@ -270,7 +282,7 @@ func TestUnifiedJevNotificationGateTracksLoudPingsAndTrace(t *testing.T) {
 		t.Fatalf("expected recent_loud_pings_15m >= 1 in Jev notification gate state, got %v", gotPings)
 	}
 	outbox, _ := eng.store.ListOutbox(5, false)
-	if len(outbox) == 0 || outbox[0].NotifyAction != "notify" || outbox[0].NotifyActor != "jev:notify_gate" || !strings.Contains(outbox[0].NotifyReason, "actionability") {
+	if len(outbox) == 0 || outbox[0].NotifyAction != "notify" || outbox[0].NotifyActor != "jev:notify_gate" || !strings.Contains(outbox[0].NotifyReason, "jev:notify conf=0.90") || !strings.Contains(outbox[0].NotifyReason, "actionable") {
 		t.Fatalf("expected persisted notify decision on outbox row, got %+v", outbox)
 	}
 }

@@ -3242,9 +3242,19 @@ func TestBuildChatRequestBodyReasoningEffortForCompleteText(t *testing.T) {
 		t.Fatalf("expected no reasoning key on streaming chat, got %#v", streamBody["reasoning"])
 	}
 
-	otherBody := buildChatRequestBody(cfg, DefaultOpenRouterURL, "anthropic/claude-haiku-5.5", msgs, nil, false, 450, false)
+	haikuBody := buildChatRequestBody(cfg, DefaultOpenRouterURL, "anthropic/claude-haiku-5.5", msgs, nil, false, 500, false)
+	if r, _ := haikuBody["reasoning"].(map[string]any); r["enabled"] != false {
+		t.Fatalf("expected reasoning.enabled=false for non-streaming anthropic/claude-haiku-5.5, got %#v", haikuBody["reasoning"])
+	}
+
+	haikuStream := buildChatRequestBody(cfg, DefaultOpenRouterURL, "anthropic/claude-haiku-5.5", msgs, nil, true, 8192, false)
+	if _, hasReasoning := haikuStream["reasoning"]; hasReasoning {
+		t.Fatalf("expected streaming haiku chat to keep provider-default reasoning, got %#v", haikuStream["reasoning"])
+	}
+
+	otherBody := buildChatRequestBody(cfg, DefaultOpenRouterURL, "openai/gpt-5-mini", msgs, nil, false, 450, false)
 	if _, hasReasoning := otherBody["reasoning"]; hasReasoning {
-		t.Fatalf("expected no reasoning key on non-muse model, got %#v", otherBody["reasoning"])
+		t.Fatalf("expected no reasoning key on models without a reasoning override, got %#v", otherBody["reasoning"])
 	}
 }
 

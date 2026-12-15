@@ -23,6 +23,24 @@ func decisionsEndpoint(baseURL string) string {
 	return trimmed + "/api/alpha/decisions"
 }
 
+// supportedDecisionQuestionTypes mirrors the Decisions API "type" discriminator; any other
+// value makes the endpoint reject the whole request with HTTP 400 invalid_union.
+var supportedDecisionQuestionTypes = map[string]bool{"noul": true, "choice": true, "score": true, "box": true}
+
+// ValidateDecisionQuestions rejects question types the Decisions API cannot evaluate.
+func ValidateDecisionQuestions(questions []DecisionQuestion) error {
+	for _, q := range questions {
+		if q.ID == "" {
+			continue
+		}
+		typ := cmp.Or(q.Type, "choice")
+		if !supportedDecisionQuestionTypes[typ] {
+			return fmt.Errorf("decision question %q has unsupported type %q (expected noul, choice, score, or box)", q.ID, typ)
+		}
+	}
+	return nil
+}
+
 func buildDecisionQuestionsMap(questions []DecisionQuestion) map[string]any {
 	qMap := make(map[string]any, len(questions))
 	for _, q := range questions {
@@ -87,6 +105,13 @@ func (c *Client) DecideState(ctx context.Context, cfg Config, state map[string]a
 	dCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	rec := buildCallBase(ctx, "decision", telemetry.InferProviderName(cfg.BaseURL, false, ""), cfg.DecisionModel, false, "background", "decisions", "decisions.evaluate")
+	if err := ValidateDecisionQuestions(questions); err != nil {
+		rec.Status = "error"
+		rec.ErrorText = err.Error()
+		c.emitCall(rec)
+		return nil, err
+	}
 	payload := BuildDecisionsRequestBody(cfg, state, questions)
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
@@ -97,7 +122,6 @@ func (c *Client) DecideState(ctx context.Context, cfg Config, state map[string]a
 	if httpCli == nil {
 		httpCli = c.HTTP
 	}
-	rec := buildCallBase(ctx, "decision", telemetry.InferProviderName(cfg.BaseURL, false, ""), cfg.DecisionModel, false, "background", "decisions", "decisions.evaluate")
 	started := time.Now()
 	resp, err := c.doHTTPWithRetry(dCtx, httpCli, func() (*http.Request, error) {
 		req, reqErr := http.NewRequestWithContext(dCtx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
