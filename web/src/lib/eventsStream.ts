@@ -7,7 +7,7 @@ import {
   type JsonObject,
   parseJsonObject,
 } from './decode';
-import type { EventDecision, EventsListResponse, FleetEvent } from './triageTypes';
+import type { EventDecision, EventsListResponse, EventTrustStamp, FleetEvent } from './triageTypes';
 
 export type EventSeverityFilter = 'all' | 'critical' | 'error' | 'warn' | 'info';
 
@@ -168,6 +168,19 @@ function decodeStringTags(obj: JsonObject, key: string) {
   return clean.length > 0 ? clean : undefined;
 }
 
+function decodeEventTrustStamp(raw: JsonObject) {
+  const verdict = getStringProp(raw, 'verdict').trim().toLowerCase();
+
+  if (verdict !== 'trusted' && verdict !== 'untrusted') {
+    return undefined;
+  }
+
+  return {
+    verdict,
+    source: getStringProp(raw, 'source'),
+  } satisfies EventTrustStamp;
+}
+
 export function decodeFleetEvent(rawJson: string) {
   const obj: JsonObject | null = tryParseEventObject(rawJson);
 
@@ -196,6 +209,7 @@ export function decodeFleetEvent(rawJson: string) {
     title: optionalStrProp(obj, 'title'),
     summary: optionalStrProp(obj, 'summary'),
     tags: decodeStringTags(obj, 'tags'),
+    trust: isJsonObject(obj.trust) ? decodeEventTrustStamp(obj.trust) : undefined,
     entity: isJsonObject(obj.entity) ? obj.entity : undefined,
     payload: isJsonObject(obj.payload) ? obj.payload : undefined,
     decision: isJsonObject(obj.decision) ? decodeEventDecision(obj.decision) : undefined,

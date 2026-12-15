@@ -22,6 +22,7 @@
     mergeLiveEvents,
     resolveEventsNextBeforeID,
   } from "../lib/eventsStream";
+  import { setEventTrustForEvent } from "../lib/eventsTrace";
   import { openInboxModal } from "../lib/openInboxModal";
   import { appStore } from "../lib/stores/app.svelte";
   import { createBackoffEventSource } from "../lib/stores/appSse";
@@ -315,6 +316,24 @@
     }
   }
 
+  async function handleSetTrust(ev: FleetEvent, trust: "trusted" | "untrusted", scope: "actor" | "category") {
+    if (busyIds.has(ev.id)) {
+      return;
+    }
+
+    setBusy(ev.id, true);
+
+    try {
+      await setEventTrustForEvent(ev, trust, scope);
+      appStore.toast(`Marked ${scope === "actor" && ev.actor ? ev.actor : `${ev.source} · ${ev.type}`} as ${trust}`, "ok");
+      await loadInitial(false);
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : "Failed to update event trust", "error");
+    } finally {
+      setBusy(ev.id, false);
+    }
+  }
+
   function handleStreamMessage(msg: MessageEvent) {
     const rawData = readString(msg.data);
 
@@ -560,6 +579,7 @@
       {channels}
       {expandedIds}
       {busyIds}
+      canManageTrust={appStore.isAdmin}
       {escalatedById}
       {hasMore}
       {loading}
@@ -568,6 +588,7 @@
       onClearFilters={clearFilters}
       onLoadOlder={loadOlder}
       onEscalate={handleEscalate}
+      onSetTrust={handleSetTrust}
       onInspectSession={(sid) => openAgentInspectModal(sid, () => void loadInitial(false))}
       onNavigate={doNavigate}
     />

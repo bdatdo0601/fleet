@@ -1600,7 +1600,7 @@ func (e *Engine) resolveTimerScheduleTarget(args map[string]any, tctx *toolExecC
 		if explicitCh != "" {
 			return explicitCh, "", nil
 		}
-		return e.defaultDigestChannel(e.Config()), "", nil
+		return "general", "", nil
 	}
 	targetTopic := cmp.Or(explicitTopic, activeTopic)
 	if targetTopic == "" {

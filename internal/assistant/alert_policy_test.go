@@ -368,16 +368,16 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 	}
 }
 
-func TestAssistantConfigAlertsUpdatesTriageNotesAndAgentDebounce(t *testing.T) {
+func TestAssistantConfigAlertsUpdatesTriageNotesAndAgentStates(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat"}
 
 	res, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
-		"action":                 "set_global",
-		"triage_notes":           "Always wake on staging deploy failures.",
-		"agent_debounce_seconds": 15,
-		"agent_notify_states":    []string{"idle", "closed"},
+		"action":              "set_global",
+		"triage_notes":        "Always wake on staging deploy failures.",
+		"digest_times":        []string{"09:15"},
+		"agent_notify_states": []string{"idle", "closed"},
 	}, "", chatCtx)
 	if err != nil {
 		t.Fatalf("assistant_config_alerts set_global failed: %v", err)
@@ -387,7 +387,7 @@ func TestAssistantConfigAlertsUpdatesTriageNotesAndAgentDebounce(t *testing.T) {
 		t.Fatalf("expected status=saved, got %+v", res)
 	}
 	live := eng.Config()
-	if live.Events.Proactive.TriageNotes != "Always wake on staging deploy failures." || live.Events.Proactive.AgentDebounceSeconds != 15 {
+	if live.Events.Proactive.TriageNotes != "Always wake on staging deploy failures." || len(live.Events.Proactive.DigestTimes) != 1 || live.Events.Proactive.DigestTimes[0] != "09:15" {
 		t.Fatalf("unexpected proactive config after set_global: %+v", live.Events.Proactive)
 	}
 	if len(live.Events.Proactive.AgentNotifyStates) != 2 || live.Events.Proactive.AgentNotifyStates[0] != "idle" || live.Events.Proactive.AgentNotifyStates[1] != "closed" {

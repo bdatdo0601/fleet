@@ -28,10 +28,16 @@
     expanded?: boolean;
     channels: readonly { id: string; title?: string }[];
     busy: boolean;
+    canManageTrust?: boolean;
     escalated?: EventEscalationResult | null;
     onToggle?: (id: number) => void;
     onMeasure?: (key: string, node: HTMLElement) => (() => void) | undefined;
     onEscalate: (event: FleetEvent, channel: string, note: string) => Promise<void>;
+    onSetTrust?: (
+      event: FleetEvent,
+      trust: 'trusted' | 'untrusted',
+      scope: 'actor' | 'category'
+    ) => Promise<void>;
     onInspectSession?: (sessionId: string) => void;
     onNavigate: (hash: string) => void;
   }
@@ -41,16 +47,19 @@
     expanded = false,
     channels,
     busy,
+    canManageTrust = false,
     escalated = null,
     onToggle,
     onMeasure,
     onEscalate,
+    onSetTrust,
     onInspectSession,
     onNavigate,
   }: Props = $props();
 
   let rowEl = $state<HTMLLIElement | null>(null);
   let escalateOpen = $state(false);
+  let trustPickerOpen = $state(false);
   let traceOpen = $state(false);
   let escalateChannel = $state("");
   let escalateNote = $state("");
@@ -88,6 +97,12 @@
   const fullTime = $derived(formatEventFullTime(event.created_at));
   const levelLabel = $derived(eventSeverityShortLabel(event.severity));
   const headline = $derived(event.title || event.type);
+  const trustVerdict = $derived(event.trust?.verdict || "");
+  const isTrusted = $derived(trustVerdict === "trusted");
+  const isUntrusted = $derived(trustVerdict === "untrusted");
+  const nextTrustTarget = $derived<"trusted" | "untrusted">(isTrusted ? "untrusted" : "trusted");
+  const nextTrustLabel = $derived(isTrusted ? "Untrust" : "Trust");
+  const hasActor = $derived(Boolean((event.actor || "").trim()));
 
   const rowStripeClass = $derived.by(() => {
     if (expanded) {
@@ -139,6 +154,29 @@
     await onEscalate(event, selectedChannel, escalateNote.trim());
     escalateOpen = false;
     escalateNote = "";
+  }
+
+  function handleTrustButtonClick() {
+    if (!onSetTrust) {
+      return;
+    }
+
+    if (hasActor) {
+      trustPickerOpen = !trustPickerOpen;
+
+      return;
+    }
+
+    void onSetTrust(event, nextTrustTarget, "category");
+  }
+
+  async function submitTrust(scope: "actor" | "category") {
+    if (!onSetTrust) {
+      return;
+    }
+
+    trustPickerOpen = false;
+    await onSetTrust(event, nextTrustTarget, scope);
   }
 </script>
 
@@ -197,6 +235,21 @@
       >
         {headline}
       </span>
+      {#if !expanded && isUntrusted}
+        <span
+          class="flex-none font-mono text-[10px] text-warn-text bg-warn-soft border border-warn/25 rounded px-1 py-[1px] leading-none"
+          title={event.trust?.source || "untrusted"}
+        >
+          untrusted
+        </span>
+      {:else if !expanded && isTrusted && event.trust?.source?.startsWith("rule:")}
+        <span
+          class="flex-none font-mono text-[10px] text-ok-text bg-ok-soft border border-ok/25 rounded px-1 py-[1px] leading-none"
+          title={event.trust.source}
+        >
+          trusted
+        </span>
+      {/if}
       {#if !expanded && event.decision}
         <span
           class="flex-none font-mono text-[10px] text-text-muted bg-surface-alt border border-border-subtle rounded px-1 py-[1px] leading-none"
@@ -228,6 +281,13 @@
           {#each metaParts as part, idx (idx)}
             <span>{part}</span>
           {/each}
+          {#if event.trust}
+            <Badge
+              text={isTrusted ? "Trusted" : "Untrusted"}
+              variant={isTrusted ? "ok" : "warn"}
+              title={`Trust source: ${event.trust.source || "default"}`}
+            />
+          {/if}
         </div>
         <button
           type="button"
@@ -282,6 +342,17 @@
         >
           {traceOpen ? "Hide Trace" : "Trace Decision"}
         </button>
+        {#if canManageTrust && onSetTrust}
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={busy}
+            aria-expanded={hasActor ? trustPickerOpen : undefined}
+            onclick={handleTrustButtonClick}
+          >
+            {nextTrustLabel}
+          </button>
+        {/if}
         {#if sessionID && onInspectSession}
           <button
             type="button"
@@ -305,6 +376,38 @@
           </button>
         {/if}
       </div>
+
+      {#if canManageTrust && onSetTrust && trustPickerOpen && hasActor}
+        <div class="mt-0.5 px-3 py-2 border border-border-subtle rounded-[10px] bg-surface flex flex-wrap items-center gap-2 text-xs">
+          <span class="text-text-soft">Apply {nextTrustLabel.toLowerCase()} rule:</span>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={busy}
+            onclick={() => void submitTrust("actor")}
+          >
+            {nextTrustLabel} actor ({event.actor})
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={busy}
+            onclick={() => void submitTrust("category")}
+          >
+            {nextTrustLabel} all {event.source || "fleet"} · {event.type}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={busy}
+            onclick={() => {
+              trustPickerOpen = false;
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      {/if}
 
       {#if traceOpen}
         <EventTraceTimeline mode="event" targetId={event.id} {onNavigate} />

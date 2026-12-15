@@ -14,39 +14,6 @@ export interface DigestDispositionBadge {
   targetHash?: string;
 }
 
-export const DIGEST_STREAM_FILTERS: { id: DigestStreamFilter; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'open', label: 'Open' },
-  { id: 'notified', label: 'Notified' },
-  { id: 'investigating', label: 'Investigating' },
-  { id: 'handled', label: 'Handled' },
-  { id: 'noise', label: 'Noise' },
-];
-
-export interface DigestFilterCounts {
-  total: number;
-  open: number;
-  notified: number;
-  investigating: number;
-  handled: number;
-  noise: number;
-}
-
-function chipCount(n: number) {
-  return n > 0 ? n : null;
-}
-
-export function buildDigestFilterChips(counts: DigestFilterCounts) {
-  return [
-    { id: 'all', label: 'All', count: chipCount(counts.total) },
-    { id: 'open', label: 'Open', count: chipCount(counts.open) },
-    { id: 'notified', label: 'Notified', count: chipCount(counts.notified) },
-    { id: 'investigating', label: 'Investigating', count: chipCount(counts.investigating) },
-    { id: 'handled', label: 'Handled', count: chipCount(counts.handled) },
-    { id: 'noise', label: 'Noise', count: chipCount(counts.noise) },
-  ];
-}
-
 function formatDispositionReason(raw?: string) {
   const clean = (raw || '').trim();
 
@@ -54,7 +21,7 @@ function formatDispositionReason(raw?: string) {
     return '';
   }
 
-  return clean.replace(/^(batch_|notify_job_|slack_)/, '').replaceAll('_', ' ');
+  return clean.replace(/^(batch_|slack_)/, '').replaceAll('_', ' ');
 }
 
 function describeInvestigatingDisposition(item: DigestItem, ch: string) {

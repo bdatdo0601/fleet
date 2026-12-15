@@ -89,7 +89,6 @@ const (
 
 	DefaultEventsWaitingDwellMins    = 2
 	DefaultEventsCooldownMins        = 30
-	DefaultProactiveAgentDebounceSec = 30
 	DefaultInboxPollWaitSeconds      = 20
 	DefaultPullSourceIntervalMinutes = 15
 
@@ -193,14 +192,12 @@ type MCPServerConfig struct {
 	RequireApprovalTools []string          `json:"require_approval_tools,omitempty"`
 }
 
-// EventProactiveConfig controls scheduled briefings, agent debounce, and triage notes.
+// EventProactiveConfig controls scheduled briefings, actionable agent states, and triage notes.
 type EventProactiveConfig struct {
-	Enabled              *bool    `json:"enabled,omitempty"`
-	AgentDebounceSeconds int      `json:"agent_debounce_seconds,omitempty"`
-	DigestEnabled        *bool    `json:"digest_enabled,omitempty"`
-	DigestTimes          []string `json:"digest_times,omitempty"`
-	DigestPing           *bool    `json:"digest_ping,omitempty"`
-	TriageNotes          string   `json:"triage_notes,omitempty"`
+	DigestEnabled *bool    `json:"digest_enabled,omitempty"`
+	DigestTimes   []string `json:"digest_times,omitempty"`
+	DigestPing    *bool    `json:"digest_ping,omitempty"`
+	TriageNotes   string   `json:"triage_notes,omitempty"`
 	// AgentNotifyStates lists agent.transition target states that wake chat/triage by default
 	// (valid: working, idle, waiting_permission, waiting_question, waiting_process, closed;
 	// default: idle, waiting_permission, waiting_question).
@@ -634,16 +631,13 @@ func defaultProactiveDigestTimes() []string {
 
 // DefaultEventProactiveConfig returns default settings for briefings and triage notes.
 func DefaultEventProactiveConfig() EventProactiveConfig {
-	on := true
 	digest := true
 	digestPing := false
 	return EventProactiveConfig{
-		Enabled:              &on,
-		AgentDebounceSeconds: DefaultProactiveAgentDebounceSec,
-		DigestEnabled:        &digest,
-		DigestTimes:          defaultProactiveDigestTimes(),
-		DigestPing:           &digestPing,
-		AgentNotifyStates:    defaultAgentNotifyStates(),
+		DigestEnabled:     &digest,
+		DigestTimes:       defaultProactiveDigestTimes(),
+		DigestPing:        &digestPing,
+		AgentNotifyStates: defaultAgentNotifyStates(),
 	}
 }
 
@@ -734,10 +728,8 @@ func cloneBoolPtr(src, fallback *bool) *bool {
 }
 
 func normalizeEventProactiveConfig(p EventProactiveConfig) EventProactiveConfig {
-	def := DefaultEventProactiveConfig()
-	p.Enabled = cloneBoolPtr(p.Enabled, def.Enabled)
-	p.DigestEnabled = cloneBoolPtr(p.DigestEnabled, def.DigestEnabled)
-	p.DigestPing = cloneBoolPtr(p.DigestPing, def.DigestPing)
+	p.DigestEnabled = cloneBoolPtr(p.DigestEnabled, DefaultEventProactiveConfig().DigestEnabled)
+	p.DigestPing = cloneBoolPtr(p.DigestPing, DefaultEventProactiveConfig().DigestPing)
 	if p.DigestTimes == nil {
 		p.DigestTimes = defaultProactiveDigestTimes()
 	} else if len(p.DigestTimes) > 0 {
@@ -747,9 +739,6 @@ func normalizeEventProactiveConfig(p EventProactiveConfig) EventProactiveConfig 
 		p.AgentNotifyStates = defaultAgentNotifyStates()
 	} else {
 		p.AgentNotifyStates = normalizeAgentNotifyStates(p.AgentNotifyStates)
-	}
-	if p.AgentDebounceSeconds <= 0 {
-		p.AgentDebounceSeconds = def.AgentDebounceSeconds
 	}
 	p.TriageNotes = truncateText(strings.TrimSpace(p.TriageNotes), 1000)
 	return p
@@ -1054,9 +1043,6 @@ func validateEventProactiveConfig(p EventProactiveConfig) error {
 
 // ValidateEventsConfig validates EventsConfig fields.
 func ValidateEventsConfig(e EventsConfig) error {
-	if e.Proactive.AgentDebounceSeconds < 0 || e.Proactive.AgentDebounceSeconds > 600 {
-		return newErr("events.proactive.agent_debounce_seconds must be between 0 and 600", http.StatusBadRequest)
-	}
 	e = normalizeEventsConfig(e)
 	if _, ok := parseHHMM(e.QuietHoursStart); !ok {
 		return newErr(fmt.Sprintf("events.quiet_hours_start %q must be HH:MM (00:00-23:59)", e.QuietHoursStart), http.StatusBadRequest)

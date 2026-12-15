@@ -83,8 +83,8 @@ func isZeroTTSConfig(t TTSConfig) bool {
 }
 
 func isZeroEventProactiveConfig(p EventProactiveConfig) bool {
-	return p.Enabled == nil && p.AgentDebounceSeconds == 0 && p.DigestEnabled == nil &&
-		p.DigestPing == nil && p.DigestTimes == nil && p.TriageNotes == "" && p.AgentNotifyStates == nil
+	return p.DigestEnabled == nil && p.DigestPing == nil && p.DigestTimes == nil &&
+		p.TriageNotes == "" && p.AgentNotifyStates == nil
 }
 
 func isZeroEventInboxConfig(in EventInboxConfig) bool {

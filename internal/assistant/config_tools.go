@@ -338,7 +338,7 @@ func mergeJSONMaps(dst, src map[string]any, deleteEmptyMaps bool) {
 			if !exists || dstMap == nil {
 				dstMap = map[string]any{}
 			}
-			isStringMap := k == "aliases" || k == "routes" || k == "channels" || k == "discord_channel_op_refs" || k == "channel_policies" || k == "salience_weights" || k == "domains" || k == "risks"
+			isStringMap := k == "aliases" || k == "channels" || k == "discord_channel_op_refs" || k == "channel_policies" || k == "domains" || k == "risks"
 			mergeJSONMaps(dstMap, srcMap, isStringMap)
 			dst[k] = dstMap
 			continue
@@ -785,7 +785,6 @@ func configToolSpecs() []ToolSpec {
 				"timezone":                    strProp("IANA timezone, Local, or UTC"),
 				"waiting_dwell_minutes":       intProp("Minutes before stuck waiting_* sessions alert"),
 				"escalation_cooldown_minutes": intProp("Cooldown minutes between repeat escalations"),
-				"agent_debounce_seconds":      intProp("Debounce window (seconds) before agent completions trigger updates (default 30)"),
 				"triage_notes":                strProp("Natural-language guidance injected into built-in Jev event-to-topic triage"),
 				"digest_ping":                 boolProp("Always ping on scheduled digest notifications"),
 				"async_ping_min_seconds":      intProp("Minimum turn seconds before web/chat async completion pings Discord"),
