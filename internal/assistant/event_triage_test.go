@@ -136,7 +136,7 @@ func TestConversationSubjectCoalescingAndTrustDowngrade(t *testing.T) {
 		Payload: makeConvPayload("slack", "work", "D9", "im", "", "500.2", "500.2", "self", map[string]any{"is_self": true}),
 	}
 	convReply, _ := extractConversationPayload(reply)
-	if !eng.handlePendingDigestConversationUpdate(reply, convReply, t0.Add(10*time.Second)) {
+	if !eng.handlePendingDigestConversationUpdate(t.Context(), reply, convReply, t0.Add(10*time.Second)) {
 		t.Fatal("expected self reply to attach to open digest item")
 	}
 	items, _ := eng.store.ListDigestItems(DigestStatusOpen, "", "", 10)

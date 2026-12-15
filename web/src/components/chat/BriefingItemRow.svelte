@@ -16,10 +16,11 @@
     busy?: boolean;
     urgent?: boolean;
     standalone?: boolean;
+    onFocusTopic?: (topicID: string, channelID?: string) => Promise<void> | void;
     onAction: (
       item: BriefingItem,
       action: DigestActionKind,
-      opts?: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string },
+      opts?: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string; forceNewTopic?: boolean },
     ) => Promise<void> | void;
   }
 
@@ -30,6 +31,7 @@
     busy = false,
     urgent = false,
     standalone = false,
+    onFocusTopic,
     onAction,
   }: Props = $props();
 
@@ -46,6 +48,10 @@
   );
 
   const recheckHint = $derived(formatBriefingNextCheckHint(item.next_check_at, nowMs));
+
+  const ongoingLinkedTopics = $derived(
+    (item.linked_topics ?? []).filter((lt) => lt.status === "ongoing"),
+  );
 
   const showFullSummary = $derived(
     Boolean(item.summary && item.summary.replace(/\s+/g, " ").trim() !== line),
@@ -148,6 +154,21 @@
     </div>
   </div>
 
+  {#if ongoingLinkedTopics.length > 0}
+    <div class="flex flex-wrap items-center gap-1 pl-4">
+      {#each ongoingLinkedTopics as lt (lt.topic_id)}
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px] border border-border bg-surface-alt/70 hover:bg-surface-alt text-[10.5px] font-mono text-accent-text cursor-pointer"
+          title={lt.title || lt.slug}
+          onclick={() => void onFocusTopic?.(lt.topic_id, lt.channel_id || item.channel_id)}
+        >
+          ${lt.slug || lt.topic_id}
+        </button>
+      {/each}
+    </div>
+  {/if}
+
   {#if expanded}
     <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4]">
       {#if showFullSummary}
@@ -188,6 +209,17 @@
         >
           {urgent ? "Open Thread" : "Thread"}
         </button>
+
+        {#if ongoingLinkedTopics.length > 0}
+          <button
+            type="button"
+            class="btn px-2 py-[2px] text-[11px]"
+            disabled={busy}
+            onclick={() => void onAction(item, "open_thread", { forceNewTopic: true })}
+          >
+            New thread
+          </button>
+        {/if}
 
         {#if !urgent}
           <button

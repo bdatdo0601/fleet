@@ -1078,6 +1078,10 @@ func (e *Engine) UpdateChannelTopic(ctx context.Context, topicID string, patch T
 }
 
 func (e *Engine) updateChannelTopicInternal(ctx context.Context, topicID string, patch TopicPatch, skipDiscordExternalID string) (Topic, error) {
+	return e.updateChannelTopicWithSync(ctx, topicID, patch, skipDiscordExternalID, false)
+}
+
+func (e *Engine) updateChannelTopicWithSync(ctx context.Context, topicID string, patch TopicPatch, skipDiscordExternalID string, skipBriefingSync bool) (Topic, error) {
 	before, err := e.store.GetTopic(topicID)
 	if err != nil {
 		return Topic{}, err
@@ -1117,7 +1121,11 @@ func (e *Engine) updateChannelTopicInternal(ctx context.Context, topicID string,
 		}
 		e.ResolveOpenWidgetActionsForTopic(ctx, updated.ID, uidsl.WidgetActionStatusResolved, reason, "topic", skipDiscordExternalID)
 		e.emitTopicBindingsClosed(updated.ID)
+		if !skipBriefingSync {
+			e.syncBriefingsOnTopicClosed(ctx, updated.ID, updated.Status)
+		}
 		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: updated.ChannelID, TopicID: updated.ID})
+		e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: updated.ChannelID, TopicID: updated.ID, Data: map[string]any{"reason": "topic_closed", "topic_id": updated.ID}})
 		e.flushObserverForTopicAsync(ctx, updated.ChannelID, updated.ID)
 	} else if before.NeedsUser && !updated.NeedsUser {
 		e.ResolveOpenWidgetActionsForTopic(ctx, updated.ID, uidsl.WidgetActionStatusResolved, "Resolved", "pipeline", skipDiscordExternalID)

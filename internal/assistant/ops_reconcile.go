@@ -209,7 +209,7 @@ func (e *Engine) cancelStaleAgentRespondApprovals(sid, dev, name string) {
 	}
 }
 
-func (e *Engine) applyAgentTransitionStateForOps(sid, source, newState string) bool {
+func (e *Engine) applyAgentTransitionStateForOps(ctx context.Context, sid, source, newState string) bool {
 	if newState == "waiting_permission" || newState == "waiting_question" {
 		e.clearAttentionSessionAck(sid)
 		return false
@@ -219,10 +219,10 @@ func (e *Engine) applyAgentTransitionStateForOps(sid, source, newState string) b
 	}
 	switch newState {
 	case "working":
-		e.resolveOpenDigestBySession(sid, "Agent session resumed working", time.Now())
+		e.resolveOpenDigestBySession(ctx, sid, "Agent session resumed working", time.Now())
 		return true
 	case "waiting_process":
-		e.resolveOpenDigestBySession(sid, "Agent session waiting on background process", time.Now())
+		e.resolveOpenDigestBySession(ctx, sid, "Agent session waiting on background process", time.Now())
 		return false
 	case "idle", "closed":
 		return true
@@ -234,12 +234,17 @@ func (e *Engine) applyAgentTransitionStateForOps(sid, source, newState string) b
 func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.Event) {
 	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
-	if sid == "" || !e.applyAgentTransitionStateForOps(sid, ev.Source, newState) {
+	if sid == "" || !e.applyAgentTransitionStateForOps(ctx, sid, ev.Source, newState) {
 		return
 	}
 	e.routerMu.Lock()
+	e.ensureWaitingAlertedLoadedLocked()
+	_, hadAlert := e.waitingAlerted[sid]
 	delete(e.waitingAlerted, sid)
 	delete(e.waitingWatchAlerted, sid)
+	if hadAlert {
+		e.persistWaitingAlertedLocked(nowOrNowUTC())
+	}
 	e.routerMu.Unlock()
 
 	e.cancelStaleAgentRespondApprovals(sid, strings.TrimSpace(strVal(ev.Payload["device"])), strings.TrimSpace(strVal(ev.Payload["name"])))
@@ -303,7 +308,7 @@ func (e *Engine) handleBindingRecoveryEvent(ctx context.Context, ev events.Event
 	if subj == "" {
 		return false
 	}
-	cancelled := e.resolveUnreadDigestBySubject(subj, note, time.Now()) > 0
+	cancelled := e.resolveUnreadDigestBySubject(ctx, subj, note, time.Now()) > 0
 
 	resolved := false
 	var firstResolvedTop *Topic

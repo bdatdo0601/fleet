@@ -103,7 +103,8 @@
       s.lastLoadedMsgs,
       s.optimisticMsgs,
       s.focusedTopicID,
-      s.activeChannel
+      s.activeChannel,
+      topicByID
     )
   );
 

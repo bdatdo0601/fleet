@@ -707,6 +707,7 @@ func runV2SchemaMigrations(db *sql.DB) error {
 	for _, fn := range []func(*sql.DB) error{
 		migrateTopicsSchema,
 		migrateDigestSchema,
+		migrateBriefingLinksAndCleanup,
 		migrateOutboxSchema,
 		migrateRunsSchema,
 		migrateEventDecisionsSchema,

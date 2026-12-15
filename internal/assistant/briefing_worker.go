@@ -130,7 +130,7 @@ func (e *Engine) applyBriefingUpdateItem(
 	outcome := strings.ToLower(strings.TrimSpace(u.Outcome))
 	switch outcome {
 	case "resolved", "handled":
-		return e.commitBriefingResolvedItem(id, cur, u, tctx, nowISO)
+		return e.commitBriefingResolvedItem(ctx, id, cur, u, tctx, nowISO)
 	case "defer":
 		return e.commitBriefingDeferredItem(id, cur, u, tctx, now, nowISO)
 	default:
@@ -139,6 +139,7 @@ func (e *Engine) applyBriefingUpdateItem(
 }
 
 func (e *Engine) commitBriefingResolvedItem(
+	ctx context.Context,
 	id string,
 	cur *DigestItem,
 	u briefingToolUpdateItem,
@@ -170,6 +171,7 @@ func (e *Engine) commitBriefingResolvedItem(
 	if !committed {
 		return map[string]any{"digest_id": id, "status": "stale_cas", "revision": updated.Revision}, false
 	}
+	e.closeLinkedTopicsForDigest(ctx, id)
 	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "handled", "id": id, "item": updated}})
 	return map[string]any{"digest_id": id, "status": "resolved", "revision": updated.Revision}, true
 }

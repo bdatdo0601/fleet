@@ -294,6 +294,7 @@ type Engine struct {
 	lastConversationEscalate map[string]time.Time
 	lastOpsReconcileAt       time.Time
 	waitingAlerted           map[string]string
+	waitingAlertedLoaded     bool
 	waitingWatchAlerted      map[string]time.Time
 	certAlerted              map[string]string
 	lastHandoffAt            map[string]time.Time

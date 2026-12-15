@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"cmp"
+	"context"
 	"strings"
 	"time"
 
@@ -49,13 +50,13 @@ func (e *Engine) resolveOpenDigestsAsHandled(
 	return resolved
 }
 
-func (e *Engine) resolveOpenDigestBySession(sid, note string, now time.Time) {
+func (e *Engine) resolveOpenDigestBySession(ctx context.Context, sid, note string, now time.Time) {
 	cleanSID := strings.TrimSpace(sid)
 	if e == nil || e.store == nil || cleanSID == "" {
 		return
 	}
 	nowISO := formatTimerUTC(now.UTC())
-	resolvedBriefing, _ := e.store.AutoResolveActiveBriefingItems(
+	resolvedBriefingIDs, _ := e.store.AutoResolveActiveBriefingItemsReturningIDs(
 		func(it DigestItem) bool {
 			return strings.EqualFold(strings.TrimSpace(it.SessionID), cleanSID) ||
 				strings.EqualFold(strings.TrimSpace(it.Subject), cleanSID)
@@ -64,6 +65,10 @@ func (e *Engine) resolveOpenDigestBySession(sid, note string, now time.Time) {
 		cmp.Or(strings.TrimSpace(note), "Agent session transitioned"),
 		nowISO,
 	)
+	for _, id := range resolvedBriefingIDs {
+		e.closeLinkedTopicsForDigest(ctx, id)
+	}
+	resolvedBriefing := len(resolvedBriefingIDs)
 	items, err := e.store.ListDigestItems(DigestStatusOpen, "agent", "", 100)
 	if err != nil {
 		if resolvedBriefing > 0 {
@@ -88,13 +93,13 @@ func (e *Engine) resolveOpenDigestBySession(sid, note string, now time.Time) {
 	}
 }
 
-func (e *Engine) resolveUnreadDigestBySubject(subject, note string, now time.Time) int {
+func (e *Engine) resolveUnreadDigestBySubject(ctx context.Context, subject, note string, now time.Time) int {
 	cleanSubj := strings.TrimSpace(subject)
 	if e == nil || e.store == nil || cleanSubj == "" {
 		return 0
 	}
 	nowISO := formatTimerUTC(now.UTC())
-	resolvedBriefing, _ := e.store.AutoResolveActiveBriefingItems(
+	resolvedBriefingIDs, _ := e.store.AutoResolveActiveBriefingItemsReturningIDs(
 		func(it DigestItem) bool {
 			return strings.EqualFold(strings.TrimSpace(it.Subject), cleanSubj)
 		},
@@ -102,6 +107,10 @@ func (e *Engine) resolveUnreadDigestBySubject(subject, note string, now time.Tim
 		cmp.Or(strings.TrimSpace(note), "Resolved by incoming completion/merge"),
 		nowISO,
 	)
+	for _, id := range resolvedBriefingIDs {
+		e.closeLinkedTopicsForDigest(ctx, id)
+	}
+	resolvedBriefing := len(resolvedBriefingIDs)
 	items, err := e.store.ListDigestItems(DigestStatusOpen, "", "", 100)
 	if err != nil {
 		if resolvedBriefing > 0 {
@@ -127,6 +136,7 @@ func (e *Engine) resolveUnreadDigestBySubject(subject, note string, now time.Tim
 }
 
 func (e *Engine) handleActiveBriefingConversationEvent(
+	ctx context.Context,
 	ev events.Event,
 	conv conversationPayload,
 	isCancel, isOwnerReply bool,
@@ -140,7 +150,7 @@ func (e *Engine) handleActiveBriefingConversationEvent(
 			note = "Cancelled or resolved by self action"
 		}
 		subj := conversationDigestSubject(conv, ev)
-		if resolved, _ := e.store.AutoResolveActiveBriefingItems(
+		if resolvedIDs, _ := e.store.AutoResolveActiveBriefingItemsReturningIDs(
 			func(it DigestItem) bool {
 				if subj != "" && strings.EqualFold(strings.TrimSpace(it.Subject), subj) {
 					return true
@@ -148,8 +158,11 @@ func (e *Engine) handleActiveBriefingConversationEvent(
 				return matchActiveBriefingConversation(it, conv.Provider, conv.ChannelID, conv.ThreadID)
 			},
 			reason, note, nowISO,
-		); resolved > 0 {
-			e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "action": "auto_resolved", "count": resolved}})
+		); len(resolvedIDs) > 0 {
+			for _, id := range resolvedIDs {
+				e.closeLinkedTopicsForDigest(ctx, id)
+			}
+			e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "action": "auto_resolved", "count": len(resolvedIDs)}})
 		}
 		return
 	}

@@ -63,11 +63,24 @@ export interface DigestActionResponse {
   topic_slug?: string;
 }
 
+export interface BriefingLinkedTopic {
+  topic_id: string;
+  channel_id: string;
+  slug: string;
+  title: string;
+  status: string;
+}
+
 export interface LiveBriefingItem {
   digest_id: string;
   category: string;
   severity: string;
   subject?: string;
+  trace_key?: string;
+  status?: string;
+  topic_id?: string;
+  topic_slug?: string;
+  linked_topics?: BriefingLinkedTopic[];
   title: string;
   summary?: string;
   channel_id: string;

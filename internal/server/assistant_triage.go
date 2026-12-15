@@ -18,15 +18,16 @@ func registerAssistantTriageAndRuleRoutes(
 ) {
 	mux.HandleFunc("POST /v1/assistant/digest/{id}/action", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
-			Action      string `json:"action"`
-			ChannelID   string `json:"channel_id"`
-			Note        string `json:"note"`
-			MessageID   int64  `json:"message_id"`
-			Hours       *int   `json:"hours"`
-			SnoozeHours int    `json:"snooze_hours"`
-			Scope       string `json:"scope"`
-			WaitFor     string `json:"wait_for"`
-			OnTimeout   string `json:"on_timeout"`
+			Action        string `json:"action"`
+			ChannelID     string `json:"channel_id"`
+			Note          string `json:"note"`
+			MessageID     int64  `json:"message_id"`
+			Hours         *int   `json:"hours"`
+			SnoozeHours   int    `json:"snooze_hours"`
+			Scope         string `json:"scope"`
+			WaitFor       string `json:"wait_for"`
+			OnTimeout     string `json:"on_timeout"`
+			ForceNewTopic bool   `json:"force_new_topic"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
@@ -36,14 +37,15 @@ func registerAssistantTriageAndRuleRoutes(
 			hours = *req.Hours
 		}
 		res, err := eng.ExecuteDigestActionWithOptions(r.Context(), r.PathValue("id"), assistant.DigestActionOptions{
-			Action:    req.Action,
-			ChannelID: req.ChannelID,
-			Note:      req.Note,
-			MessageID: req.MessageID,
-			Hours:     hours,
-			Scope:     req.Scope,
-			WaitFor:   req.WaitFor,
-			OnTimeout: req.OnTimeout,
+			Action:        req.Action,
+			ChannelID:     req.ChannelID,
+			Note:          req.Note,
+			MessageID:     req.MessageID,
+			Hours:         hours,
+			Scope:         req.Scope,
+			WaitFor:       req.WaitFor,
+			OnTimeout:     req.OnTimeout,
+			ForceNewTopic: req.ForceNewTopic,
 		})
 		if err != nil {
 			return err

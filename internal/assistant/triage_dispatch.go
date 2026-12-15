@@ -112,6 +112,17 @@ func (e *Engine) applyTriageDecisionCard(_ context.Context, b *triageExecutionBa
 			ActorID:    "triage_default",
 		}
 	}
+	if mergeTarget := strings.TrimSpace(dec.MergeIntoDigestID); mergeTarget != "" && mergeTarget != it.ID {
+		mergeChID := normalizeDigestChannel(cmp.Or(dec.Channel, it.SuggestedChannel))
+		if merged, mErr := e.store.MergeDigestItems(it.ID, mergeTarget, b.nowISO); mErr == nil {
+			st.HandledCount++
+			dec.TriageNote = cmp.Or(dec.TriageNote, "Merged into "+mergeTarget)
+			e.recordTriageDecisionTrace(it, dec, "merged", mergeChID, merged.EscalatedTopicID, 0)
+			e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "merged", "id": merged.ID, "item": merged}})
+			e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "handled", "id": it.ID}})
+			return
+		}
+	}
 	matchedTopicID, matchedTopicCh := e.validateMatchedTriageTopic(dec.MatchedTopicID, b.candMap, it, dec.GroupKey, b.now)
 	chID := normalizeDigestChannel(cmp.Or(matchedTopicCh, dec.Channel, it.SuggestedChannel))
 	dec.Title = cmp.Or(strings.TrimSpace(dec.Title), it.Title)
@@ -668,6 +679,7 @@ func (e *Engine) enqueueInvestigateTriageGroup(_ context.Context, group []resolv
 			continue
 		}
 		_, _ = e.store.SupersedeBriefingBySubject(updated.Category, updated.Subject, updated.ID, nowISO)
+		_ = e.store.LinkBriefingTopic(updated.ID, topicID)
 		g.Item = updated
 		committedGroup = append(committedGroup, g)
 	}

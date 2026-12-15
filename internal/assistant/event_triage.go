@@ -52,23 +52,25 @@ type TriageStatus struct {
 }
 
 type triageDecisionItem struct {
-	ID              string `json:"id"`
-	Action          string `json:"action"` // direct_notify | investigate | defer | handled | noise
-	Channel         string `json:"channel,omitempty"`
-	MatchedTopicID  string `json:"matched_topic_id,omitempty"`
-	GroupKey        string `json:"group_key,omitempty"`
-	Title           string `json:"title,omitempty"`
-	BriefLine       string `json:"brief_line,omitempty"`
-	Summary         string `json:"summary,omitempty"`
-	SuggestedAction string `json:"suggested_action,omitempty"`
-	TriageNote      string `json:"triage_note,omitempty"`
-	DeferMinutes    int    `json:"defer_minutes,omitempty"`
-	WaitFor         string `json:"wait_for,omitempty"`
-	OnTimeout       string `json:"on_timeout,omitempty"` // re_evaluate | briefing | handled
-	Urgency         string `json:"urgency,omitempty"`    // action | fyi
-	Silent          bool   `json:"silent,omitempty"`
-	ActorType       string `json:"-"`
-	ActorID         string `json:"-"`
+	ID                string `json:"id"`
+	Action            string `json:"action"` // direct_notify | investigate | defer | handled | noise
+	MergeIntoDigestID string `json:"merge_into_digest_id,omitempty"`
+	TraceKey          string `json:"trace_key,omitempty"`
+	Channel           string `json:"channel,omitempty"`
+	MatchedTopicID    string `json:"matched_topic_id,omitempty"`
+	GroupKey          string `json:"group_key,omitempty"`
+	Title             string `json:"title,omitempty"`
+	BriefLine         string `json:"brief_line,omitempty"`
+	Summary           string `json:"summary,omitempty"`
+	SuggestedAction   string `json:"suggested_action,omitempty"`
+	TriageNote        string `json:"triage_note,omitempty"`
+	DeferMinutes      int    `json:"defer_minutes,omitempty"`
+	WaitFor           string `json:"wait_for,omitempty"`
+	OnTimeout         string `json:"on_timeout,omitempty"` // re_evaluate | briefing | handled
+	Urgency           string `json:"urgency,omitempty"`    // action | fyi
+	Silent            bool   `json:"silent,omitempty"`
+	ActorType         string `json:"-"`
+	ActorID           string `json:"-"`
 }
 
 func triageEnabled(cfg EventsConfig) bool {
@@ -446,6 +448,9 @@ func (e *Engine) buildTriageCardViews(due []DigestItem) []map[string]any {
 		if gk := deriveDeterministicGroupKey(it); gk != "" {
 			entry["structural_group_key"] = gk
 		}
+		if it.TraceKey != "" {
+			entry["trace_key"] = it.TraceKey
+		}
 		if rawEvs, rErr := e.store.ListDigestRawEvents(it.ID); rErr == nil && len(rawEvs) > 0 {
 			sample := make([]map[string]any, 0, min(len(rawEvs), 5))
 			for _, re := range rawEvs[:min(len(rawEvs), 5)] {
@@ -500,6 +505,27 @@ func (e *Engine) decideTriageBatch(
 		"cards":            cardViews,
 		"candidate_topics": candidateTopics,
 	}
+	if activeBriefings, abErr := e.store.ListLiveBriefingItems(24); abErr == nil && len(activeBriefings) > 0 {
+		briefingViews := make([]map[string]any, 0, len(activeBriefings))
+		for _, ab := range activeBriefings {
+			bv := map[string]any{
+				"id":         ab.ID,
+				"category":   ab.Category,
+				"subject":    ab.Subject,
+				"title":      cmp.Or(ab.BriefingLine, ab.Title),
+				"status":     ab.Status,
+				"updated_at": ab.UpdatedAt,
+			}
+			if ab.TraceKey != "" {
+				bv["trace_key"] = ab.TraceKey
+			}
+			if ab.BriefingGroupKey != "" {
+				bv["group_key"] = ab.BriefingGroupKey
+			}
+			briefingViews = append(briefingViews, bv)
+		}
+		payload["active_briefings"] = briefingViews
+	}
 	if len(recentGroupKeys) > 0 {
 		payload["recent_group_keys"] = recentGroupKeys
 	}
@@ -511,8 +537,9 @@ func (e *Engine) decideTriageBatch(
 	}
 	payloadJSON, _ := json.Marshal(payload)
 
-	sysPrompt := `You are Fleet's Chief of Staff Triage engine. Resolve or defer EVERY digest card against candidate_topics (ongoing or done within 24h), recent_group_keys, triage_notes, and learned_prefs.
+	sysPrompt := `You are Fleet's Chief of Staff Triage engine. Resolve or defer EVERY digest card against candidate_topics (ongoing or done within 24h), active_briefings, recent_group_keys, triage_notes, and learned_prefs.
 Always follow triage_notes and learned_prefs first as overriding rules.
+If a card is a direct continuation of an existing card in active_briefings (same email thread, PR, release commit, Slack thread, or incident trace), set "merge_into_digest_id" to that active briefing card's id so it merges into one living picture instead of creating a duplicate card.
 For EACH card ID, choose one action:
 - "direct_notify": self-explanatory update needing user awareness/reply without tool calls (PR merged/blocked, direct question, shipment/delivery, actionable email, inbox file needing review). If matched to an ongoing or recent done topic, set matched_topic_id to stitch it into that topic. Set "urgency": "action" (needs reply/decision) or "fyi" (informational update), write a single crisp plain-English sentence in "brief_line" (<=100 chars, human names, no raw Slack IDs), full context in "summary", and any proactive next step in "suggested_action". Reuse structural_group_key / recent_group_keys in "group_key" (use "inbox_review" for inbox item review cards) so related items group cleanly.
 - "investigate": ONLY when read-only tool inspection is needed (CI failure logs, ambiguous Slack/agent blocker, bug report) before reporting. Reuse matched_topic_id when relevant, or set group_key so related items share 1 topic. Set "silent": true on uncertain non-urgent checks to inspect quietly and resolve without notifying if nothing is wrong.
@@ -520,7 +547,7 @@ For EACH card ID, choose one action:
 - "handled": already resolved, answered ("[You replied]"), or completed routine work needing no briefing card.
 - "noise": low-signal clutter, casual chatter, routine sync counts, or acknowledgements to archive silently.
 
-Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigate|defer|handled|noise","channel":"general|work","matched_topic_id":"","group_key":"","urgency":"action|fyi","silent":false,"defer_minutes":0,"wait_for":"","on_timeout":"re_evaluate|briefing|handled","title":"<=90 chars","brief_line":"<=100 chars 1-line summary","summary":"1-2 crisp sentences","suggested_action":"<=160 chars optional next step","triage_note":"<=120 chars reason"}]}.`
+Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigate|defer|handled|noise","merge_into_digest_id":"","trace_key":"","channel":"general|work","matched_topic_id":"","group_key":"","urgency":"action|fyi","silent":false,"defer_minutes":0,"wait_for":"","on_timeout":"re_evaluate|briefing|handled","title":"<=90 chars","brief_line":"<=100 chars 1-line summary","summary":"1-2 crisp sentences","suggested_action":"<=160 chars optional next step","triage_note":"<=120 chars reason"}]}.`
 
 	tCtx, cancel := context.WithTimeout(ctx, triageDecisionTimeout)
 	defer cancel()
