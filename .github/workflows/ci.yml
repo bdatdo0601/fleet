@@ -714,8 +714,8 @@ jobs:
               --title "$TAG" --notes "Signed build of ${GITHUB_REPOSITORY}@${GITHUB_SHA}." --latest
           fi
           # Keep the 20 newest signed builds.
-          gh release list --repo "$RELEASE_REPO" --limit 200 --json tagName,createdAt \
-            --jq 'map(select(.tagName | startswith("main-"))) | sort_by(.createdAt) | reverse | .[20:][] | .tagName' |
+          gh release list --repo "$RELEASE_REPO" --limit 200 --json tagName,publishedAt |
+            jq -r --arg cur "$TAG" 'map(select(.tagName | startswith("main-"))) | sort_by([.publishedAt, .tagName]) | reverse | .[20:][] | select(.tagName != $cur) | .tagName' |
             while read -r old; do
               gh release delete "$old" --repo "$RELEASE_REPO" --yes --cleanup-tag
             done
@@ -816,8 +816,8 @@ jobs:
             --notes "Prebuilt Fleet binaries for ${GITHUB_REPOSITORY}@${GITHUB_SHA} (OTA auto-updates disabled by default). Verify with SHA256SUMS or install via install.sh." \
             --latest
           if [ "$IS_TAG" -eq 0 ]; then
-            gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,createdAt \
-              --jq 'map(select(.tagName | startswith("release-"))) | sort_by(.createdAt) | reverse | .[10:][] | .tagName' |
+            gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,publishedAt |
+              jq -r --arg cur "$TAG" 'map(select(.tagName | startswith("release-"))) | sort_by([.publishedAt, .tagName]) | reverse | .[10:][] | select(.tagName != $cur) | .tagName' |
               while read -r old; do
                 gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
               done
