@@ -31,7 +31,7 @@ export const MAX_CHAT_DRAWER_WIDTH = 720;
 export const DESKTOP_DRAWER_BREAKPOINT = 1100;
 export const DEFAULT_MAX_ROUNDS = 1000;
 
-export type ChatDrawerTab = 'briefing' | 'topics' | 'sessions' | 'jobs';
+export type ChatDrawerTab = 'briefing' | 'topics' | 'sessions';
 
 export interface ChatDrawerPrefs {
   open: boolean;
@@ -64,6 +64,7 @@ export interface TopicRecord {
   title?: string;
   status?: string;
   attention_state?: string;
+  approval_policy?: string;
   needs_user?: boolean;
   pending_approvals?: number;
   queued_count?: number;
@@ -118,18 +119,13 @@ export function loadChatDrawerPrefs(
   storage: StorageLike | null = defaultTopicStorage(),
   viewportWidth: number = typeof window !== 'undefined' ? window.innerWidth : 0
 ) {
-  let tab: ChatDrawerTab = 'topics';
+  let tab: ChatDrawerTab = 'briefing';
   let open = false;
 
   if (storage) {
     const rawTab = (storage.getItem(CHAT_DRAWER_TAB_STORAGE_KEY) || '').trim().toLowerCase();
 
-    if (
-      rawTab === 'briefing' ||
-      rawTab === 'sessions' ||
-      rawTab === 'topics' ||
-      rawTab === 'jobs'
-    ) {
+    if (rawTab === 'briefing' || rawTab === 'sessions' || rawTab === 'topics') {
       tab = rawTab;
     }
 
@@ -158,7 +154,7 @@ export function saveChatDrawerOpen(
 }
 
 /**
- * Persist unified drawer active tab ("briefing" | "topics" | "sessions" | "jobs").
+ * Persist unified drawer active tab ("briefing" | "topics" | "sessions").
  */
 export function saveChatDrawerTab(
   tab: string,
@@ -166,9 +162,9 @@ export function saveChatDrawerTab(
 ) {
   const raw = (tab || '').trim().toLowerCase();
 
-  let norm: ChatDrawerTab = 'topics';
+  let norm: ChatDrawerTab = 'briefing';
 
-  if (raw === 'briefing' || raw === 'sessions' || raw === 'jobs') {
+  if (raw === 'topics' || raw === 'sessions') {
     norm = raw;
   }
 

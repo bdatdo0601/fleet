@@ -7,8 +7,7 @@ export function createBriefingTestHandlers() {
         items: [],
         counts: { total: 0, action: 0, fyi: 0, deferred: 0 },
         max_items: 12,
-        fyi_ttl_hours: 4,
-        action_ttl_hours: 24,
+        recheck_policy: 'active',
       })
     ),
     http.post('/v1/assistant/briefing/clear', () =>
@@ -19,11 +18,38 @@ export function createBriefingTestHandlers() {
           items: [],
           counts: { total: 0, action: 0, fyi: 0, deferred: 0 },
           max_items: 12,
-          fyi_ttl_hours: 4,
-          action_ttl_hours: 24,
+          recheck_policy: 'active',
         },
       })
     ),
+    http.get('/v1/assistant/inbox/:id/run', ({ params }) => {
+      const id = Number(params.id || 0);
+
+      return HttpResponse.json({
+        inbox: {
+          id,
+          channel_id: 'general',
+          source: 'event_triage',
+          status: 'done',
+        },
+        spec: {
+          lane: 'background',
+          visibility: 'silent',
+          approval_policy: 'auto',
+        },
+        run: null,
+        steps: [],
+      });
+    }),
+    http.post('/v1/assistant/inbox/:id/escalate', ({ params }) =>
+      HttpResponse.json({
+        ok: true,
+        inbox_id: Number(params.id || 0),
+        channel_id: 'general',
+        topic_id: 'top-escalated',
+      })
+    ),
+    http.patch('/v1/assistant/topics/:id', () => HttpResponse.json({ ok: true })),
     http.get('/v1/assistant/attention', () =>
       HttpResponse.json({
         agents: [],

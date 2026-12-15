@@ -37,6 +37,7 @@ type Topic struct {
 	TitleMsgCount      int      `json:"title_msg_count,omitempty"`
 	TitleLocked        bool     `json:"title_locked,omitempty"`
 	NeedsUser          bool     `json:"needs_user,omitempty"`
+	ApprovalPolicy     string   `json:"approval_policy,omitempty"`
 	DeferredUntil      string   `json:"deferred_until,omitempty"`
 	ArchiveCheckCount  int      `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt string   `json:"next_archive_check_at,omitempty"`
@@ -71,6 +72,7 @@ type TopicPatch struct {
 	TitleMsgCount      *int      `json:"title_msg_count,omitempty"`
 	TitleLocked        *bool     `json:"title_locked,omitempty"`
 	NeedsUser          *bool     `json:"needs_user,omitempty"`
+	ApprovalPolicy     *string   `json:"approval_policy,omitempty"`
 	DeferredUntil      *string   `json:"deferred_until,omitempty"`
 	ArchiveCheckCount  *int      `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt *string   `json:"next_archive_check_at,omitempty"`
@@ -85,6 +87,7 @@ type TopicBinding struct {
 	Provider    string `json:"provider"`
 	Account     string `json:"account"`
 	ChannelID   string `json:"channel_id"`
+	ChannelName string `json:"channel_name,omitempty"`
 	ChannelType string `json:"channel_type,omitempty"`
 	ThreadTS    string `json:"thread_ts,omitempty"`
 	RootTS      string `json:"root_ts,omitempty"`
@@ -136,46 +139,9 @@ func ensureColumn(db *sql.DB, table, col, def string) error {
 }
 
 func migrateTopicsSchema(db *sql.DB) error {
-	for _, spec := range []struct {
-		table, col, def string
-	}{
-		{"assistant_messages", "topic_id", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_messages", "reply_to_id", "INTEGER NOT NULL DEFAULT 0"},
-		{"assistant_inbox", "topic_id", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_approvals", "topic_id", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_approvals", "domain", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_approvals", "untrusted_turn", "INTEGER NOT NULL DEFAULT 0"},
-		{"assistant_approvals", "untrusted_events_json", "TEXT NOT NULL DEFAULT '[]'"},
-		{"assistant_approvals", "hitl_reason", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_approvals", "hitl_rule", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_approvals", "hitl_effect_class", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_approvals", "trigger_source", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_approvals", "trigger_actor", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_approvals", "trigger_digest_id", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_approvals", "trigger_event_ids_json", "TEXT NOT NULL DEFAULT '[]'"},
-		{"assistant_topics", "title_msg_count", "INTEGER NOT NULL DEFAULT 0"},
-		{"assistant_topics", "title_locked", "INTEGER NOT NULL DEFAULT 0"},
-		{"assistant_topics", "needs_user", "INTEGER NOT NULL DEFAULT 0"},
-		{"assistant_topics", "deferred_until", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_topics", "model", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_topics", "active_mcp_servers", "TEXT NOT NULL DEFAULT '[]'"},
-		{"assistant_topics", "active_sessions", "TEXT NOT NULL DEFAULT '[]'"},
-		{"assistant_topics", "group_key", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_inbox", "attempts", "INTEGER NOT NULL DEFAULT 0"},
-		{"assistant_timers", "topic_id", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_timers", "max_runs", "INTEGER NOT NULL DEFAULT 0"},
-		{"assistant_timers", "run_count", "INTEGER NOT NULL DEFAULT 0"},
-		{"assistant_timers", "expires_at", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_digest_items", "read_at", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_digest_items", "read_source", "TEXT NOT NULL DEFAULT ''"},
-		{"assistant_digest_items", "escalated_inbox_id", "INTEGER NOT NULL DEFAULT 0"},
-		{"assistant_digest_items", "disposition_reason", "TEXT NOT NULL DEFAULT ''"},
-	} {
-		if err := ensureColumn(db, spec.table, spec.col, spec.def); err != nil {
-			return err
-		}
+	if err := ensureTopicsExtraColumns(db); err != nil {
+		return err
 	}
-
 	if err := migrateFrontierAndAuthTables(db); err != nil {
 		return err
 	}
@@ -258,6 +224,50 @@ func migrateTopicsSchema(db *sql.DB) error {
 	return nil
 }
 
+func ensureTopicsExtraColumns(db *sql.DB) error {
+	for _, spec := range []struct {
+		table, col, def string
+	}{
+		{"assistant_messages", "topic_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_messages", "reply_to_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_inbox", "topic_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "topic_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "domain", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "untrusted_turn", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_approvals", "untrusted_events_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_approvals", "hitl_reason", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "hitl_rule", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "hitl_effect_class", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "trigger_source", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "trigger_actor", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "trigger_digest_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_approvals", "trigger_event_ids_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_topics", "title_msg_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_topics", "title_locked", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_topics", "needs_user", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_topics", "approval_policy", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_topics", "deferred_until", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_topics", "model", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_topics", "active_mcp_servers", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_topics", "active_sessions", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_topics", "group_key", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_inbox", "attempts", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_timers", "topic_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_timers", "max_runs", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_timers", "run_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_timers", "expires_at", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digest_items", "read_at", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digest_items", "read_source", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digest_items", "escalated_inbox_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"assistant_digest_items", "disposition_reason", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := ensureColumn(db, spec.table, spec.col, spec.def); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func migrateWidgetActionColumns(db *sql.DB) error {
 	for _, spec := range []struct {
 		table, col, def string
@@ -265,6 +275,7 @@ func migrateWidgetActionColumns(db *sql.DB) error {
 		{"assistant_external_message_refs", "external_channel_id", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_external_message_refs", "has_components", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_topic_bindings", "read_tool", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_topic_bindings", "channel_name", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, spec.table, spec.col, spec.def); err != nil {
 			return err
@@ -357,7 +368,7 @@ func migrateFrontierAndAuthTables(db *sql.DB) error {
 }
 
 const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, group_key, summary, model,
-	pinned, title_refined, title_msg_count, title_locked, needs_user, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at`
+	pinned, title_refined, title_msg_count, title_locked, needs_user, approval_policy, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at`
 
 func normalizeStringSlice(items []string) []string {
 	if len(items) == 0 {
@@ -434,7 +445,7 @@ func scanTopic(scanner interface{ Scan(...any) error }) (Topic, error) {
 	var activeMCPJSON, activeSessionsJSON string
 	if err := scanner.Scan(
 		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.GroupKey, &t.Summary, &t.Model,
-		&pinned, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.DeferredUntil, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &activeSessionsJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+		&pinned, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ApprovalPolicy, &t.DeferredUntil, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &activeSessionsJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
@@ -515,10 +526,10 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_topics(
 			id, channel_id, context_epoch, slug, title, status, group_key, summary, model,
-			pinned, title_refined, title_msg_count, title_locked, needs_user, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			pinned, title_refined, title_msg_count, title_locked, needs_user, approval_policy, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.ChannelID, t.ContextEpoch, t.Slug, t.Title, t.Status, t.GroupKey, t.Summary, t.Model,
-		pinned, refined, t.TitleMsgCount, locked, needsUser, t.DeferredUntil, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), marshalSessionRefsJSON(t.ActiveSessions), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
+		pinned, refined, t.TitleMsgCount, locked, needsUser, NormalizeApprovalPolicy(t.ApprovalPolicy), t.DeferredUntil, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), marshalSessionRefsJSON(t.ActiveSessions), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
@@ -686,6 +697,9 @@ func applyTopicMetaPatchFields(cur *Topic, patch TopicPatch) {
 	if patch.Model != nil {
 		cur.Model = strings.TrimSpace(*patch.Model)
 	}
+	if patch.ApprovalPolicy != nil {
+		cur.ApprovalPolicy = NormalizeApprovalPolicy(*patch.ApprovalPolicy)
+	}
 	if patch.TitleRefined != nil {
 		cur.TitleRefined = *patch.TitleRefined
 	}
@@ -749,12 +763,12 @@ func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 	if _, err := s.db.Exec(
 		`UPDATE assistant_topics SET
 			slug = ?, title = ?, status = ?, summary = ?, model = ?,
-			pinned = ?, title_refined = ?, title_msg_count = ?, title_locked = ?, needs_user = ?, deferred_until = ?,
+			pinned = ?, title_refined = ?, title_msg_count = ?, title_locked = ?, needs_user = ?, approval_policy = ?, deferred_until = ?,
 			archive_check_count = ?, next_archive_check_at = ?, active_mcp_servers = ?, active_sessions = ?,
 			updated_at = ?, closed_at = ?
 		 WHERE id = ?`,
 		cur.Slug, cur.Title, cur.Status, cur.Summary, cur.Model,
-		pinned, refined, cur.TitleMsgCount, locked, needsUser, cur.DeferredUntil,
+		pinned, refined, cur.TitleMsgCount, locked, needsUser, cur.ApprovalPolicy, cur.DeferredUntil,
 		cur.ArchiveCheckCount, cur.NextArchiveCheckAt, marshalStringSliceJSON(cur.ActiveMCPServers), marshalSessionRefsJSON(cur.ActiveSessions),
 		cur.UpdatedAt, cur.ClosedAt, cur.ID,
 	); err != nil {
@@ -2215,13 +2229,13 @@ func upsertTopicBindingSQL(execer interface {
 	if b.TopicID == "" || b.ChannelID == "" {
 		return false, nil
 	}
-	var curType, curRoot, curLast, curSubj, curReadTool string
+	var curType, curName, curRoot, curLast, curSubj, curReadTool string
 	err := execer.QueryRow(
-		`SELECT channel_type, root_ts, last_ts, subject, read_tool
+		`SELECT channel_type, channel_name, root_ts, last_ts, subject, read_tool
 		 FROM assistant_topic_bindings
 		 WHERE topic_id = ? AND provider = ? AND account = ? AND channel_id = ? AND thread_ts = ?`,
 		b.TopicID, b.Provider, b.Account, b.ChannelID, b.ThreadTS,
-	).Scan(&curType, &curRoot, &curLast, &curSubj, &curReadTool)
+	).Scan(&curType, &curName, &curRoot, &curLast, &curSubj, &curReadTool)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
@@ -2230,13 +2244,14 @@ func upsertTopicBindingSQL(execer interface {
 		updatedAt := cmp.Or(b.UpdatedAt, now)
 		_, execErr := execer.Exec(
 			`INSERT INTO assistant_topic_bindings(
-				topic_id, provider, account, channel_id, channel_type, thread_ts, root_ts, last_ts, subject, read_tool, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			b.TopicID, b.Provider, b.Account, b.ChannelID, b.ChannelType, b.ThreadTS, b.RootTS, b.LastTS, b.Subject, b.ReadTool, createdAt, updatedAt,
+				topic_id, provider, account, channel_id, channel_name, channel_type, thread_ts, root_ts, last_ts, subject, read_tool, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			b.TopicID, b.Provider, b.Account, b.ChannelID, strings.TrimSpace(b.ChannelName), b.ChannelType, b.ThreadTS, b.RootTS, b.LastTS, b.Subject, b.ReadTool, createdAt, updatedAt,
 		)
 		return execErr == nil, execErr
 	}
 	nextType := cmp.Or(curType, b.ChannelType)
+	nextName := cmp.Or(strings.TrimSpace(b.ChannelName), curName)
 	nextRoot := cmp.Or(curRoot, b.RootTS)
 	nextLast := curLast
 	if compareConversationTS(b.LastTS, curLast) > 0 {
@@ -2246,9 +2261,9 @@ func upsertTopicBindingSQL(execer interface {
 	nextReadTool := cmp.Or(b.ReadTool, curReadTool)
 	_, execErr := execer.Exec(
 		`UPDATE assistant_topic_bindings
-		 SET channel_type = ?, root_ts = ?, last_ts = ?, subject = ?, read_tool = ?, updated_at = ?
+		 SET channel_type = ?, channel_name = ?, root_ts = ?, last_ts = ?, subject = ?, read_tool = ?, updated_at = ?
 		 WHERE topic_id = ? AND provider = ? AND account = ? AND channel_id = ? AND thread_ts = ?`,
-		nextType, nextRoot, nextLast, nextSubj, nextReadTool, now,
+		nextType, nextName, nextRoot, nextLast, nextSubj, nextReadTool, now,
 		b.TopicID, b.Provider, b.Account, b.ChannelID, b.ThreadTS,
 	)
 	return false, execErr
@@ -2256,7 +2271,7 @@ func upsertTopicBindingSQL(execer interface {
 
 func readTopicBindingsForMergeTx(tx *sql.Tx, srcID, dstID string) ([]TopicBinding, error) {
 	rows, err := tx.Query(
-		`SELECT provider, account, channel_id, channel_type, thread_ts, root_ts, last_ts, subject, read_tool, created_at, updated_at
+		`SELECT provider, account, channel_id, channel_name, channel_type, thread_ts, root_ts, last_ts, subject, read_tool, created_at, updated_at
 		 FROM assistant_topic_bindings WHERE topic_id = ?`,
 		srcID,
 	)
@@ -2268,7 +2283,7 @@ func readTopicBindingsForMergeTx(tx *sql.Tx, srcID, dstID string) ([]TopicBindin
 	for rows.Next() {
 		var b TopicBinding
 		b.TopicID = dstID
-		if sErr := rows.Scan(&b.Provider, &b.Account, &b.ChannelID, &b.ChannelType, &b.ThreadTS, &b.RootTS, &b.LastTS, &b.Subject, &b.ReadTool, &b.CreatedAt, &b.UpdatedAt); sErr != nil {
+		if sErr := rows.Scan(&b.Provider, &b.Account, &b.ChannelID, &b.ChannelName, &b.ChannelType, &b.ThreadTS, &b.RootTS, &b.LastTS, &b.Subject, &b.ReadTool, &b.CreatedAt, &b.UpdatedAt); sErr != nil {
 			return nil, sErr
 		}
 		out = append(out, b)
@@ -2296,7 +2311,7 @@ func scanTopicBindings(rows *sql.Rows) ([]TopicBinding, error) {
 	for rows.Next() {
 		var b TopicBinding
 		if err := rows.Scan(
-			&b.TopicID, &b.Provider, &b.Account, &b.ChannelID, &b.ChannelType,
+			&b.TopicID, &b.Provider, &b.Account, &b.ChannelID, &b.ChannelName, &b.ChannelType,
 			&b.ThreadTS, &b.RootTS, &b.LastTS, &b.Subject, &b.ReadTool, &b.CreatedAt, &b.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -2334,7 +2349,7 @@ func (s *Store) ListTopicBindings(topicID string) ([]TopicBinding, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(
-		`SELECT topic_id, provider, account, channel_id, channel_type, thread_ts, root_ts, last_ts, subject, read_tool, created_at, updated_at
+		`SELECT topic_id, provider, account, channel_id, channel_name, channel_type, thread_ts, root_ts, last_ts, subject, read_tool, created_at, updated_at
 		 FROM assistant_topic_bindings
 		 WHERE topic_id = ?
 		 ORDER BY updated_at DESC`,
@@ -2356,7 +2371,7 @@ func (s *Store) ListActiveBindings(provider string) ([]TopicBinding, error) {
 	cleanProv := strings.ToLower(strings.TrimSpace(provider))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	query := `SELECT b.topic_id, b.provider, b.account, b.channel_id, b.channel_type, b.thread_ts, b.root_ts, b.last_ts, b.subject, b.read_tool, b.created_at, b.updated_at
+	query := `SELECT b.topic_id, b.provider, b.account, b.channel_id, b.channel_name, b.channel_type, b.thread_ts, b.root_ts, b.last_ts, b.subject, b.read_tool, b.created_at, b.updated_at
 		 FROM assistant_topic_bindings b
 		 JOIN assistant_topics t ON t.id = b.topic_id
 		 WHERE t.status = 'ongoing'

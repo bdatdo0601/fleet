@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { INBOX_VIEW_TABS, parseInboxRouteTarget } from './inbox';
 
 describe('inbox routing helpers', () => {
-  it('defines two primary views: Inbox and Queue', () => {
+  it('defines two primary views: Inbox and Workers', () => {
     expect(INBOX_VIEW_TABS).toEqual([
       { id: 'stream', label: 'Inbox' },
-      { id: 'queue', label: 'Queue' },
+      { id: 'queue', label: 'Workers' },
     ]);
   });
 
@@ -46,6 +46,13 @@ describe('inbox routing helpers', () => {
     });
 
     expect(parseInboxRouteTarget('queue')).toEqual({
+      view: 'queue',
+      typeFilter: 'all',
+      triageOpen: false,
+      triageSection: 'cadence',
+    });
+
+    expect(parseInboxRouteTarget('workers')).toEqual({
       view: 'queue',
       typeFilter: 'all',
       triageOpen: false,

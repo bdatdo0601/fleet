@@ -25,6 +25,7 @@
 
   interface Props {
     active?: boolean;
+    standalone?: boolean;
     activeChannel?: string;
     topics?: readonly TopicRecord[];
     onNavigate?: (hash: string) => void;
@@ -36,6 +37,7 @@
 
   let {
     active = true,
+    standalone = false,
     activeChannel = "general",
     topics = [],
     onNavigate,
@@ -366,6 +368,24 @@
 {/snippet}
 
 <div class={active ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
+  {#if standalone}
+    <div class="flex items-center justify-between gap-2 px-3 py-2 border-b border-border">
+      <span class="text-xs text-text-soft">Timers, recurring monitors, and built-in cron jobs</span>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          class="btn btn-sm"
+          title="Create a new scheduled timer"
+          onclick={onOpenCreate}
+        >
+          + New
+        </button>
+        <button type="button" class="btn btn-sm" aria-label="Refresh scheduled jobs" onclick={onRefresh}>
+          ↻
+        </button>
+      </div>
+    </div>
+  {/if}
   <div class="px-3 py-2 border-b border-border flex flex-col gap-[6px]">
     <input
       type="search"

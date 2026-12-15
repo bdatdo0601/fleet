@@ -326,6 +326,7 @@ export interface ChatTopic {
   summary?: string;
   state?: string;
   attention_state?: string;
+  approval_policy?: string;
   source?: string;
   can_mute?: boolean;
   mute_target?: string;
@@ -373,6 +374,11 @@ export interface DigestItem {
   briefing_group_label?: string;
   briefing_urgency?: string;
   briefing_expires_at?: string;
+  briefing_line?: string;
+  briefing_suggested_action?: string;
+  briefing_state?: string;
+  briefing_next_check_at?: string;
+  briefing_check_count?: number;
   triage_tier?: string;
   first_unreviewed_at?: string;
   settle_until?: string;
@@ -407,34 +413,11 @@ export interface MuteRule {
   kind?: string;
 }
 
-export interface InboxQueueItem {
-  id: number;
-  channel_id: string;
-  topic_id?: string;
-  source: string;
-  dedupe_key?: string;
-  payload_json?: string;
-  model_override?: string;
-  status: string;
-  error?: string;
-  attempts?: number;
-  created_at?: string;
-  updated_at?: string;
-}
-
-export interface InboxQueueCounts {
-  queued?: number;
-  running?: number;
-  done?: number;
-  failed?: number;
-  cancelled?: number;
-}
-
-export interface InboxQueueResponse {
-  items: InboxQueueItem[];
-  counts?: InboxQueueCounts;
-  workers?: import('./triageTypes').WorkerPoolSnapshot;
-}
+export type {
+  InboxQueueCounts,
+  InboxQueueItem,
+  InboxQueueResponse,
+} from './triageTypes';
 
 export interface AttentionFeed {
   agents?: AgentSession[];

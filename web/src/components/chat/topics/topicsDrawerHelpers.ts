@@ -209,16 +209,12 @@ export function computeTopicsDrawerState(
   };
 }
 
-function pickHiddenTopicsTab(hasBriefing: boolean, hasSessions: boolean, hasJobs: boolean) {
+function pickHiddenTopicsTab(hasBriefing: boolean, hasSessions: boolean) {
   if (hasBriefing) {
     return 'briefing' as const;
   }
 
-  if (hasSessions) {
-    return 'sessions' as const;
-  }
-
-  return hasJobs ? ('jobs' as const) : ('topics' as const);
+  return hasSessions ? ('sessions' as const) : ('topics' as const);
 }
 
 export function resolveDrawerEffectiveTab(
@@ -226,7 +222,6 @@ export function resolveDrawerEffectiveTab(
   hasTabs: boolean,
   hasBriefing: boolean,
   hasSessions: boolean,
-  hasJobs: boolean,
   hideTopicsTab: boolean
 ) {
   if (!hasTabs) {
@@ -243,11 +238,13 @@ export function resolveDrawerEffectiveTab(
     return 'sessions' as const;
   }
 
-  if (norm === 'jobs' && hasJobs) {
-    return 'jobs' as const;
+  if (norm === 'topics' && !hideTopicsTab) {
+    return 'topics' as const;
   }
 
   return hideTopicsTab
-    ? pickHiddenTopicsTab(hasBriefing, hasSessions, hasJobs)
-    : ('topics' as const);
+    ? pickHiddenTopicsTab(hasBriefing, hasSessions)
+    : hasBriefing
+      ? ('briefing' as const)
+      : ('topics' as const);
 }

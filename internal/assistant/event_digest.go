@@ -43,49 +43,54 @@ func normalizeDigestStatus(raw string) string {
 
 // DigestItem represents a coalesced background digest ledger entry surfaced in the Inbox modal for user review or escalation.
 type DigestItem struct {
-	ID                    string              `json:"id"`
-	Category              string              `json:"category"`
-	SuggestedChannel      string              `json:"suggested_channel"`
-	Subject               string              `json:"subject,omitempty"`
-	Title                 string              `json:"title"`
-	Summary               string              `json:"summary,omitempty"`
-	Bullets               []string            `json:"bullets,omitempty"`
-	EventIDs              []int64             `json:"event_ids,omitempty"`
-	EventCount            int                 `json:"event_count"`
-	SessionID             string              `json:"session_id,omitempty"`
-	Repo                  string              `json:"repo,omitempty"`
-	Severity              string              `json:"severity"`
-	Status                string              `json:"status"`
-	ReadAt                string              `json:"read_at,omitempty"`
-	ReadSource            string              `json:"read_source,omitempty"`
-	EscalatedChannel      string              `json:"escalated_channel,omitempty"`
-	EscalatedTopicID      string              `json:"escalated_topic_id,omitempty"`
-	EscalatedInboxID      int64               `json:"escalated_inbox_id,omitempty"`
-	DispositionReason     string              `json:"disposition_reason,omitempty"`
-	Trusted               *bool               `json:"trusted,omitempty"`
-	ReviewedEventCount    int                 `json:"reviewed_event_count,omitempty"`
-	LastReviewedAt        string              `json:"last_reviewed_at,omitempty"`
-	HoldUntil             string              `json:"hold_until,omitempty"`
-	HoldCount             int                 `json:"hold_count,omitempty"`
-	DeferWaitFor          string              `json:"defer_wait_for,omitempty"`
-	DeferOnTimeout        string              `json:"defer_on_timeout,omitempty"`
-	TriageNote            string              `json:"triage_note,omitempty"`
-	BriefingMessageID     int64               `json:"briefing_message_id,omitempty"`
-	BriefingGroupKey      string              `json:"briefing_group_key,omitempty"`
-	BriefingGroupLabel    string              `json:"briefing_group_label,omitempty"`
-	BriefingUrgency       string              `json:"briefing_urgency,omitempty"`
-	BriefingExpiresAt     string              `json:"briefing_expires_at,omitempty"`
-	Bindings              []TopicBinding      `json:"bindings,omitempty"`
-	UntrustedEvents       []UntrustedEventRef `json:"untrusted_events,omitempty"`
-	TriageTier            string              `json:"triage_tier,omitempty"`
-	FirstUnreviewedAt     string              `json:"first_unreviewed_at,omitempty"`
-	SettleUntil           string              `json:"settle_until,omitempty"`
-	Revision              int                 `json:"revision"`
-	ReviewedRevision      int                 `json:"reviewed_revision"`
-	SettleDebounceSeconds int                 `json:"-"`
-	SettleMaxWaitSeconds  int                 `json:"-"`
-	CreatedAt             string              `json:"created_at"`
-	UpdatedAt             string              `json:"updated_at"`
+	ID                      string              `json:"id"`
+	Category                string              `json:"category"`
+	SuggestedChannel        string              `json:"suggested_channel"`
+	Subject                 string              `json:"subject,omitempty"`
+	Title                   string              `json:"title"`
+	Summary                 string              `json:"summary,omitempty"`
+	Bullets                 []string            `json:"bullets,omitempty"`
+	EventIDs                []int64             `json:"event_ids,omitempty"`
+	EventCount              int                 `json:"event_count"`
+	SessionID               string              `json:"session_id,omitempty"`
+	Repo                    string              `json:"repo,omitempty"`
+	Severity                string              `json:"severity"`
+	Status                  string              `json:"status"`
+	ReadAt                  string              `json:"read_at,omitempty"`
+	ReadSource              string              `json:"read_source,omitempty"`
+	EscalatedChannel        string              `json:"escalated_channel,omitempty"`
+	EscalatedTopicID        string              `json:"escalated_topic_id,omitempty"`
+	EscalatedInboxID        int64               `json:"escalated_inbox_id,omitempty"`
+	DispositionReason       string              `json:"disposition_reason,omitempty"`
+	Trusted                 *bool               `json:"trusted,omitempty"`
+	ReviewedEventCount      int                 `json:"reviewed_event_count,omitempty"`
+	LastReviewedAt          string              `json:"last_reviewed_at,omitempty"`
+	HoldUntil               string              `json:"hold_until,omitempty"`
+	HoldCount               int                 `json:"hold_count,omitempty"`
+	DeferWaitFor            string              `json:"defer_wait_for,omitempty"`
+	DeferOnTimeout          string              `json:"defer_on_timeout,omitempty"`
+	TriageNote              string              `json:"triage_note,omitempty"`
+	BriefingMessageID       int64               `json:"briefing_message_id,omitempty"`
+	BriefingGroupKey        string              `json:"briefing_group_key,omitempty"`
+	BriefingGroupLabel      string              `json:"briefing_group_label,omitempty"`
+	BriefingUrgency         string              `json:"briefing_urgency,omitempty"`
+	BriefingExpiresAt       string              `json:"briefing_expires_at,omitempty"`
+	BriefingLine            string              `json:"brief_line,omitempty"`
+	BriefingSuggestedAction string              `json:"suggested_action,omitempty"`
+	BriefingNextCheckAt     string              `json:"next_check_at,omitempty"`
+	BriefingCheckCount      int                 `json:"check_count,omitempty"`
+	BriefingState           string              `json:"briefing_state,omitempty"`
+	Bindings                []TopicBinding      `json:"bindings,omitempty"`
+	UntrustedEvents         []UntrustedEventRef `json:"untrusted_events,omitempty"`
+	TriageTier              string              `json:"triage_tier,omitempty"`
+	FirstUnreviewedAt       string              `json:"first_unreviewed_at,omitempty"`
+	SettleUntil             string              `json:"settle_until,omitempty"`
+	Revision                int                 `json:"revision"`
+	ReviewedRevision        int                 `json:"reviewed_revision"`
+	SettleDebounceSeconds   int                 `json:"-"`
+	SettleMaxWaitSeconds    int                 `json:"-"`
+	CreatedAt               string              `json:"created_at"`
+	UpdatedAt               string              `json:"updated_at"`
 }
 
 // IsTrusted reports whether all events coalesced into this digest item came from trusted sources.
@@ -116,7 +121,7 @@ type DigestPage struct {
 
 const digestSelectCols = `id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json,
 	event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason,
-	trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, bindings_json, untrusted_events_json,
+	trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, briefing_line, briefing_suggested_action, briefing_next_check_at, briefing_check_count, briefing_state, bindings_json, untrusted_events_json,
 	triage_tier, first_unreviewed_at, settle_until, revision, reviewed_revision, created_at, updated_at`
 
 func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error) {
@@ -128,7 +133,7 @@ func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error)
 		&bulletsJSON, &eventIDsJSON, &d.EventCount, &d.SessionID, &d.Repo, &d.Severity,
 		&d.Status, &d.ReadAt, &d.ReadSource, &d.EscalatedChannel, &d.EscalatedTopicID,
 		&d.EscalatedInboxID, &d.DispositionReason,
-		&trustedInt, &d.ReviewedEventCount, &d.LastReviewedAt, &d.HoldUntil, &d.HoldCount, &d.DeferWaitFor, &d.DeferOnTimeout, &d.TriageNote, &d.BriefingMessageID, &d.BriefingGroupKey, &d.BriefingGroupLabel, &d.BriefingUrgency, &d.BriefingExpiresAt, &bindingsJSON, &untrustedEvJSON,
+		&trustedInt, &d.ReviewedEventCount, &d.LastReviewedAt, &d.HoldUntil, &d.HoldCount, &d.DeferWaitFor, &d.DeferOnTimeout, &d.TriageNote, &d.BriefingMessageID, &d.BriefingGroupKey, &d.BriefingGroupLabel, &d.BriefingUrgency, &d.BriefingExpiresAt, &d.BriefingLine, &d.BriefingSuggestedAction, &d.BriefingNextCheckAt, &d.BriefingCheckCount, &d.BriefingState, &bindingsJSON, &untrustedEvJSON,
 		&d.TriageTier, &d.FirstUnreviewedAt, &d.SettleUntil, &d.Revision, &d.ReviewedRevision, &d.CreatedAt, &d.UpdatedAt,
 	); err != nil {
 		return DigestItem{}, err
@@ -165,6 +170,7 @@ func mergeDigestBindings(existing, added []TopicBinding) []TopicBinding {
 			}
 			k := prov + "|" + acct + "|" + strings.ToLower(ch) + "|" + th
 			if cur, ok := byKey[k]; ok {
+				cur.ChannelName = cmp.Or(b.ChannelName, cur.ChannelName)
 				cur.ChannelType = cmp.Or(b.ChannelType, cur.ChannelType)
 				cur.RootTS = cmp.Or(b.RootTS, cur.RootTS)
 				cur.LastTS = cmp.Or(b.LastTS, cur.LastTS)
@@ -318,14 +324,15 @@ func (s *Store) UpsertDigestItemWithEvents(item DigestItem, rawEvents []DigestRa
 	}
 	item.UntrustedEvents = NormalizeUntrustedEventRefs(item.UntrustedEvents)
 	if _, err := tx.Exec(
-		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, bindings_json, untrusted_events_json, triage_tier, first_unreviewed_at, settle_until, revision, reviewed_revision, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, briefing_line, briefing_suggested_action, briefing_next_check_at, briefing_check_count, briefing_state, bindings_json, untrusted_events_json, triage_tier, first_unreviewed_at, settle_until, revision, reviewed_revision, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		item.ID, item.Category, item.SuggestedChannel, item.Subject, item.Title, item.Summary,
 		string(bulletsB), string(idsB), item.EventCount, item.SessionID, item.Repo, item.Severity,
 		item.Status, item.ReadAt, item.ReadSource, item.EscalatedChannel, item.EscalatedTopicID,
 		item.EscalatedInboxID, item.DispositionReason, boolToSQLInt(itemTrusted), item.ReviewedEventCount,
 		item.LastReviewedAt, item.HoldUntil, item.HoldCount, item.DeferWaitFor, item.DeferOnTimeout, item.TriageNote, item.BriefingMessageID,
 		item.BriefingGroupKey, item.BriefingGroupLabel, item.BriefingUrgency, item.BriefingExpiresAt,
+		item.BriefingLine, item.BriefingSuggestedAction, item.BriefingNextCheckAt, item.BriefingCheckCount, item.BriefingState,
 		string(bindingsB),
 		marshalUntrustedEventsJSON(item.UntrustedEvents), item.TriageTier, item.FirstUnreviewedAt, item.SettleUntil,
 		item.Revision, item.ReviewedRevision, item.CreatedAt, item.UpdatedAt,
@@ -886,6 +893,7 @@ func (e *Engine) recordOpenDigestWithPriorityAt(
 	if err != nil {
 		return DigestItem{}, err
 	}
+	e.store.BumpActiveBriefingRecheckByMatch(saved.Category, saved.Subject, "", "", "", formatTimerUTC(ts.UTC()))
 	e.appendSystemChannelNotice("events", "event:digest",
 		fmt.Sprintf("[DIGEST] `%s` (%d event(s)) -> #%s: %s", saved.Category, saved.EventCount, saved.SuggestedChannel, saved.Title))
 	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "upserted", "item": saved}})
@@ -982,7 +990,10 @@ func (e *Engine) handlePendingDigestConversationUpdate(ev events.Event, conv con
 	}
 	isCancel := conv.Signal == "message_deleted" ||
 		(conv.Signal == "reaction" && conv.IsSelf && conv.IsResolution)
-	isAttach := conv.IsSelf || conv.Signal == "self" || conv.Signal == "reply" || conv.Signal == "reaction"
+	isOwnerReply := conv.IsSelf || conv.Signal == "self"
+	isAttach := isOwnerReply || conv.Signal == "reply" || conv.Signal == "reaction"
+	nowISO := formatTimerUTC(now.UTC())
+	e.handleActiveBriefingConversationEvent(ev, conv, isCancel, isOwnerReply, nowISO)
 	if !isCancel && !isAttach {
 		return false
 	}
@@ -990,30 +1001,8 @@ func (e *Engine) handlePendingDigestConversationUpdate(ev events.Event, conv con
 	if !ok {
 		return false
 	}
-	nowISO := formatTimerUTC(now.UTC())
 	if isCancel {
-		_, _ = e.store.UpdateDigestItemTriage(matched.ID, TriageDigestUpdate{
-			Status:             DigestStatusHandled,
-			TriageNote:         "Cancelled or resolved by self action",
-			ReviewedEventCount: matched.EventCount,
-			ReadSource:         "self_cancel",
-			DispositionReason:  "conversation_cancelled",
-			NowISO:             nowISO,
-		})
-		_, _ = e.store.RecordEventDecision(EventDecision{
-			RawEventID: ev.ID,
-			DigestID:   matched.ID,
-			Stage:      DecisionStageUser,
-			Outcome:    DigestStatusHandled,
-			ActorType:  ActorTypeUser,
-			ActorID:    "self_cancel",
-			Reason:     "Cancelled or resolved by self action",
-			ChannelID:  matched.SuggestedChannel,
-			CreatedAt:  nowISO,
-		})
-		e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "handled", "id": matched.ID}})
-		e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "digest", "id": matched.ID}})
-		return true
+		return e.cancelMatchedDigestForConversation(ev, matched, nowISO)
 	}
 	prefix := "[Reply]"
 	if conv.IsSelf || conv.Signal == "self" {

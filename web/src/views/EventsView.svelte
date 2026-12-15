@@ -23,7 +23,6 @@
     resolveEventsNextBeforeID,
   } from "../lib/eventsStream";
   import { setEventTrustForEvent } from "../lib/eventsTrace";
-  import { openInboxModal } from "../lib/openInboxModal";
   import { appStore } from "../lib/stores/app.svelte";
   import { createBackoffEventSource } from "../lib/stores/appSse";
   import type { EventsListResponse, FleetEvent, NavContext } from "../lib/types";
@@ -502,13 +501,13 @@
         >
           Refresh
         </button>
-        <button type="button" class="btn btn-sm" onclick={() => openInboxModal(ctx)}>
+        <button type="button" class="btn btn-sm" onclick={() => doNavigate("#overview/inbox")}>
           Inbox
         </button>
         <button
           type="button"
           class="btn btn-sm"
-          onclick={() => doNavigate("#inbox/triage")}
+          onclick={() => doNavigate("#overview/inbox/triage")}
         >
           Configure Triage
         </button>

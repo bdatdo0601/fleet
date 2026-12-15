@@ -1,0 +1,588 @@
+package assistant
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
+)
+
+const (
+	commitBriefingUpdatesToolName = "commit_briefing_updates"
+	briefingRecheckSource         = "briefing_recheck"
+	briefingSynthesizeSource      = "briefing_synthesize"
+	slackerResolveToolName        = "mcp__slacker__resolve_identities"
+)
+
+var (
+	slackChanIDInTextRE   = regexp.MustCompile(`\b([CGD][A-Z0-9]{7,})\b`)
+	slackUserMentionToken = regexp.MustCompile(`<@([UW][A-Z0-9]+)(?:\|([^>]+))?>`)
+)
+
+func commitBriefingToolSpec() ToolSpec {
+	return makeToolSpec(
+		commitBriefingUpdatesToolName,
+		"Commit structured briefing updates, resolution outcomes, 1-line headlines, and proactive suggestions for each target digest item.",
+		schemaObj(map[string]any{
+			"updates": map[string]any{
+				"type": "array",
+				"items": schemaObj(map[string]any{
+					"digest_id":         strProp("Target digest item ID"),
+					"expected_revision": intProp("Expected digest revision from the prompt for CAS safety"),
+					"outcome":           strProp("keep | update | resolved | defer | needs_input"),
+					"brief_line":        strProp("Single crisp sentence <=100 chars for the collapsed Briefing row"),
+					"summary":           strProp("Full plain-English summary shown when the card is expanded"),
+					"suggested_action":  strProp("Concrete proactive next step or missing question shown on expand"),
+					"group_key":         strProp("Normalized group key (e.g. slack channel/DM key or inbox_review)"),
+					"group_label":       strProp("Readable group heading (e.g. Slack · #eng, Inbox Review)"),
+					"urgency":           strProp("action | fyi"),
+					"resolution_reason": strProp("Concrete evidence explaining why outcome=resolved"),
+					"wait_for":          strProp("What event/reply to wait for when outcome=defer"),
+					"defer_minutes":     intProp("Defer duration in minutes when outcome=defer (15-1440)"),
+				}, "digest_id", "outcome"),
+			},
+		}, "updates"),
+	)
+}
+
+type briefingToolUpdateItem struct {
+	DigestID         string `json:"digest_id"`
+	ExpectedRevision int    `json:"expected_revision"`
+	Outcome          string `json:"outcome"` // keep | update | resolved | defer | needs_input
+	BriefLine        string `json:"brief_line"`
+	Summary          string `json:"summary"`
+	SuggestedAction  string `json:"suggested_action"`
+	GroupKey         string `json:"group_key"`
+	GroupLabel       string `json:"group_label"`
+	Urgency          string `json:"urgency"`
+	ResolutionReason string `json:"resolution_reason"`
+	WaitFor          string `json:"wait_for"`
+	DeferMinutes     int    `json:"defer_minutes"`
+}
+
+func (e *Engine) execCommitBriefingUpdates(ctx context.Context, args map[string]any, tctx *toolExecContext) (any, error) {
+	if e == nil || e.store == nil {
+		return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
+	}
+	updates, err := parseBriefingUpdateArgs(args)
+	if err != nil {
+		return nil, err
+	}
+
+	now := e.nowUTC()
+	nowISO := formatTimerUTC(now)
+	results := make([]map[string]any, 0, len(updates))
+	committedAny := false
+
+	for _, u := range updates {
+		res, didCommit := e.applyBriefingUpdateItem(ctx, u, tctx, now, nowISO)
+		if res != nil {
+			results = append(results, res)
+		}
+		if didCommit {
+			committedAny = true
+		}
+	}
+	if committedAny {
+		e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "action": "worker_updated"}})
+	}
+	return map[string]any{"ok": true, "results": results}, nil
+}
+
+func parseBriefingUpdateArgs(args map[string]any) ([]briefingToolUpdateItem, error) {
+	rawBytes, err := json.Marshal(args["updates"])
+	if err != nil {
+		return nil, newErr("invalid updates list", http.StatusBadRequest)
+	}
+	var updates []briefingToolUpdateItem
+	if uErr := json.Unmarshal(rawBytes, &updates); uErr != nil {
+		return nil, newErr("invalid updates payload: "+uErr.Error(), http.StatusBadRequest)
+	}
+	if len(updates) == 0 {
+		return nil, newErr("updates array must not be empty", http.StatusBadRequest)
+	}
+	return updates, nil
+}
+
+func (e *Engine) applyBriefingUpdateItem(
+	ctx context.Context,
+	u briefingToolUpdateItem,
+	tctx *toolExecContext,
+	now time.Time,
+	nowISO string,
+) (map[string]any, bool) {
+	id := strings.TrimSpace(u.DigestID)
+	if id == "" {
+		return nil, false
+	}
+	cur, gErr := e.store.GetDigestItem(id)
+	if gErr != nil || cur == nil {
+		recordCommittedDigestID(tctx, id)
+		return map[string]any{"digest_id": id, "status": "not_found"}, false
+	}
+
+	outcome := strings.ToLower(strings.TrimSpace(u.Outcome))
+	switch outcome {
+	case "resolved", "handled":
+		return e.commitBriefingResolvedItem(id, cur, u, tctx, nowISO)
+	case "defer":
+		return e.commitBriefingDeferredItem(id, cur, u, tctx, now, nowISO)
+	default:
+		return e.commitBriefingActiveItem(ctx, id, cur, outcome, u, tctx, now, nowISO)
+	}
+}
+
+func (e *Engine) commitBriefingResolvedItem(
+	id string,
+	cur *DigestItem,
+	u briefingToolUpdateItem,
+	tctx *toolExecContext,
+	nowISO string,
+) (map[string]any, bool) {
+	if strings.TrimSpace(u.ResolutionReason) == "" {
+		return map[string]any{
+			"digest_id": id,
+			"status":    "rejected",
+			"error":     "outcome=resolved requires non-empty resolution_reason citing concrete evidence",
+		}, false
+	}
+	updated, committed, cErr := e.store.CommitDigestTriageDecision(id, u.ExpectedRevision, TriageDigestUpdate{
+		Status:             DigestStatusHandled,
+		BriefingLine:       u.BriefLine,
+		Summary:            u.Summary,
+		BriefingState:      "resolved",
+		TriageNote:         u.ResolutionReason,
+		ReviewedEventCount: cur.EventCount,
+		ReadSource:         "briefing_worker_resolved",
+		DispositionReason:  cmp.Or(u.ResolutionReason, "worker_resolved"),
+		NowISO:             nowISO,
+	})
+	if cErr != nil {
+		return map[string]any{"digest_id": id, "status": "error", "error": cErr.Error()}, false
+	}
+	recordCommittedDigestID(tctx, id)
+	if !committed {
+		return map[string]any{"digest_id": id, "status": "stale_cas", "revision": updated.Revision}, false
+	}
+	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "handled", "id": id, "item": updated}})
+	return map[string]any{"digest_id": id, "status": "resolved", "revision": updated.Revision}, true
+}
+
+func (e *Engine) commitBriefingDeferredItem(
+	id string,
+	cur *DigestItem,
+	u briefingToolUpdateItem,
+	tctx *toolExecContext,
+	now time.Time,
+	nowISO string,
+) (map[string]any, bool) {
+	mins := min(max(u.DeferMinutes, 15), 24*60)
+	holdUntil := formatTimerUTC(now.Add(time.Duration(mins) * time.Minute))
+	waitFor := cmp.Or(strings.TrimSpace(u.WaitFor), "Waiting for more context")
+	onTimeout := "re_evaluate"
+	updated, committed, cErr := e.store.CommitDigestTriageDecision(id, u.ExpectedRevision, TriageDigestUpdate{
+		Status:                  DigestStatusOpen,
+		BriefingLine:            u.BriefLine,
+		Summary:                 u.Summary,
+		BriefingSuggestedAction: u.SuggestedAction,
+		BriefingState:           "active",
+		HoldUntil:               &holdUntil,
+		DeferWaitFor:            &waitFor,
+		DeferOnTimeout:          &onTimeout,
+		IncrementHoldCount:      true,
+		TriageNote:              cmp.Or(u.SuggestedAction, waitFor),
+		ReviewedEventCount:      cur.EventCount,
+		DispositionReason:       "briefing_worker_defer",
+		NowISO:                  nowISO,
+	})
+	if cErr != nil {
+		return map[string]any{"digest_id": id, "status": "error", "error": cErr.Error()}, false
+	}
+	recordCommittedDigestID(tctx, id)
+	if !committed {
+		return map[string]any{"digest_id": id, "status": "stale_cas"}, false
+	}
+	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "deferred", "id": id, "item": updated}})
+	return map[string]any{"digest_id": id, "status": "deferred", "hold_until": holdUntil}, true
+}
+
+func (e *Engine) commitBriefingActiveItem(
+	ctx context.Context,
+	id string,
+	cur *DigestItem,
+	outcome string,
+	u briefingToolUpdateItem,
+	tctx *toolExecContext,
+	now time.Time,
+	nowISO string,
+) (map[string]any, bool) {
+	state := "active"
+	if outcome == "needs_input" {
+		state = "needs_input"
+		if tctx != nil && tctx.NeedsInputBlocked != nil {
+			*tctx.NeedsInputBlocked = true
+		}
+	} else if strings.TrimSpace(u.SuggestedAction) != "" {
+		state = "proactive_ready"
+	}
+	nextCheck := computeBriefingNextCheckAt(now, cur.BriefingCheckCount+1, state)
+	upd := TriageDigestUpdate{
+		Status:                  DigestStatusNotified,
+		BriefingLine:            u.BriefLine,
+		Summary:                 u.Summary,
+		BriefingSuggestedAction: u.SuggestedAction,
+		BriefingGroupKey:        normalizeLLMGroupKey(u.GroupKey),
+		BriefingGroupLabel:      u.GroupLabel,
+		BriefingUrgency:         u.Urgency,
+		BriefingNextCheckAt:     nextCheck,
+		IncrementCheckCount:     true,
+		BriefingState:           state,
+		TriageNote:              cmp.Or(u.SuggestedAction, cur.TriageNote),
+		ReviewedEventCount:      cur.EventCount,
+		ReadSource:              cmp.Or(cur.ReadSource, "triage"),
+		DispositionReason:       "briefing_worker_" + cmp.Or(outcome, "update"),
+		NowISO:                  nowISO,
+	}
+	if upd.BriefingLine != "" || upd.Summary != "" || upd.BriefingGroupLabel != "" {
+		upd = e.enrichBriefingUpdateSlackNames(ctx, *cur, upd)
+	}
+	updated, committed, cErr := e.store.CommitDigestTriageDecision(id, u.ExpectedRevision, upd)
+	if cErr != nil {
+		return map[string]any{"digest_id": id, "status": "error", "error": cErr.Error()}, false
+	}
+	recordCommittedDigestID(tctx, id)
+	if !committed {
+		return map[string]any{"digest_id": id, "status": "stale_cas"}, false
+	}
+	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "updated", "id": id, "item": updated}})
+	return map[string]any{"digest_id": id, "status": state, "next_check_at": nextCheck}, true
+}
+
+func recordCommittedDigestID(tctx *toolExecContext, id string) {
+	if tctx == nil || tctx.CommittedDigestIDs == nil {
+		return
+	}
+	if tctx.CommittedMu != nil {
+		tctx.CommittedMu.Lock()
+		defer tctx.CommittedMu.Unlock()
+	}
+	tctx.CommittedDigestIDs[id] = struct{}{}
+}
+
+func (e *Engine) resolveSlackIdentitiesViaMCP(ctx context.Context, channelIDs, userIDs, texts []string) (channels map[string]map[string]string, users map[string]string, rewritten []string) {
+	if e == nil || e.mcp == nil || (len(channelIDs) == 0 && len(userIDs) == 0 && len(texts) == 0) {
+		return nil, nil, nil
+	}
+	if _, ok := e.mcp.FindTool(ctx, slackerResolveToolName); !ok {
+		return nil, nil, nil
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rCtx = WithFleetCaller(rCtx, FleetCaller{Name: "assistant", Group: "admin", Kind: "lighthouse"})
+	raw, err := e.mcp.CallTool(rCtx, slackerResolveToolName, map[string]any{
+		"channel_ids": channelIDs,
+		"user_ids":    userIDs,
+		"texts":       texts,
+	})
+	if err != nil {
+		return nil, nil, nil
+	}
+	payload := extractMCPStructuredMap(raw)
+	if payload == nil {
+		return nil, nil, nil
+	}
+	if rawChs, ok := payload["channels"].(map[string]any); ok {
+		channels = make(map[string]map[string]string, len(rawChs))
+		for cid, v := range rawChs {
+			if m, ok := v.(map[string]any); ok {
+				channels[cid] = map[string]string{
+					"name":         strVal(m["name"]),
+					"channel_type": strVal(m["channel_type"]),
+					"display":      strVal(m["display"]),
+				}
+			}
+		}
+	}
+	if rawUsers, ok := payload["users"].(map[string]any); ok {
+		users = make(map[string]string, len(rawUsers))
+		for uid, v := range rawUsers {
+			if s, ok := v.(string); ok && s != "" {
+				users[uid] = s
+			}
+		}
+	}
+	if rawTexts, ok := payload["texts"].([]any); ok {
+		rewritten = make([]string, len(rawTexts))
+		for i, v := range rawTexts {
+			if s, ok := v.(string); ok {
+				rewritten[i] = s
+			}
+		}
+	}
+	return channels, users, rewritten
+}
+
+func extractMCPStructuredMap(raw any) map[string]any {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if sc, ok := m["structuredContent"].(map[string]any); ok && len(sc) > 0 {
+		return sc
+	}
+	if content, ok := m["content"].([]any); ok && len(content) > 0 {
+		if first, ok := content[0].(map[string]any); ok {
+			if txt, ok := first["text"].(string); ok && strings.TrimSpace(txt) != "" {
+				var parsed map[string]any
+				if json.Unmarshal([]byte(txt), &parsed) == nil {
+					return parsed
+				}
+			}
+		}
+	}
+	return m
+}
+
+func collectSlackLookupInputsForItem(it DigestItem) (chIDs, userIDs, texts []string) {
+	seenCh := make(map[string]bool)
+	seenUser := make(map[string]bool)
+	addCh := func(cid string) {
+		clean := strings.TrimSpace(cid)
+		if clean != "" && !seenCh[clean] {
+			seenCh[clean] = true
+			chIDs = append(chIDs, clean)
+		}
+	}
+	for _, b := range it.Bindings {
+		if strings.EqualFold(strings.TrimSpace(b.Provider), "slack") && b.ChannelID != "" && b.ChannelName == "" {
+			addCh(b.ChannelID)
+		}
+	}
+	for _, txt := range []string{it.Title, it.BriefingLine, it.Summary, it.BriefingGroupLabel} {
+		if txt == "" {
+			continue
+		}
+		texts = append(texts, txt)
+		for _, m := range slackChanIDInTextRE.FindAllStringSubmatch(txt, -1) {
+			addCh(m[1])
+		}
+		for _, m := range slackUserMentionToken.FindAllStringSubmatch(txt, -1) {
+			if m[1] != "" && !seenUser[m[1]] {
+				seenUser[m[1]] = true
+				userIDs = append(userIDs, m[1])
+			}
+		}
+	}
+	return chIDs, userIDs, texts
+}
+
+func (e *Engine) enrichBriefingUpdateSlackNames(ctx context.Context, cur DigestItem, upd TriageDigestUpdate) TriageDigestUpdate {
+	var chIDs []string
+	for _, b := range cur.Bindings {
+		if strings.EqualFold(b.Provider, "slack") && b.ChannelID != "" && b.ChannelName == "" {
+			chIDs = append(chIDs, b.ChannelID)
+		}
+	}
+	for _, m := range slackChanIDInTextRE.FindAllStringSubmatch(strings.Join([]string{upd.BriefingLine, upd.Summary, upd.BriefingGroupLabel}, " "), -1) {
+		chIDs = append(chIDs, m[1])
+	}
+	if len(chIDs) == 0 && !slackUserMentionToken.MatchString(upd.BriefingLine+upd.Summary) {
+		return upd
+	}
+	chs, _, texts := e.resolveSlackIdentitiesViaMCP(ctx, chIDs, nil, []string{upd.BriefingLine, upd.Summary})
+	if len(texts) >= 2 {
+		if texts[0] != "" {
+			upd.BriefingLine = texts[0]
+		}
+		if texts[1] != "" {
+			upd.Summary = texts[1]
+		}
+	}
+	for cid, info := range chs {
+		disp := info["display"]
+		if disp == "" {
+			continue
+		}
+		upd.BriefingLine = strings.ReplaceAll(upd.BriefingLine, cid, disp)
+		upd.Summary = strings.ReplaceAll(upd.Summary, cid, disp)
+		upd.BriefingGroupLabel = strings.ReplaceAll(upd.BriefingGroupLabel, cid, disp)
+	}
+	return upd
+}
+
+func (e *Engine) enrichBriefingSlackDisplayNames(ctx context.Context, items []DigestItem) []DigestItem {
+	if len(items) == 0 || e == nil || e.mcp == nil {
+		return items
+	}
+	seenCh := make(map[string]bool)
+	seenUser := make(map[string]bool)
+	var chIDs, userIDs []string
+	for _, it := range items {
+		cids, uids, _ := collectSlackLookupInputsForItem(it)
+		for _, c := range cids {
+			if !seenCh[c] {
+				seenCh[c] = true
+				chIDs = append(chIDs, c)
+			}
+		}
+		for _, u := range uids {
+			if !seenUser[u] {
+				seenUser[u] = true
+				userIDs = append(userIDs, u)
+			}
+		}
+	}
+	if len(chIDs) == 0 && len(userIDs) == 0 {
+		return items
+	}
+	chs, users, _ := e.resolveSlackIdentitiesViaMCP(ctx, chIDs, userIDs, nil)
+	if len(chs) == 0 && len(users) == 0 {
+		return items
+	}
+	out := make([]DigestItem, len(items))
+	copy(out, items)
+	for i := range out {
+		for j := range out[i].Bindings {
+			b := &out[i].Bindings[j]
+			if info, ok := chs[b.ChannelID]; ok && b.ChannelName == "" {
+				b.ChannelName = cmp.Or(info["name"], info["display"])
+				b.ChannelType = cmp.Or(b.ChannelType, info["channel_type"])
+			}
+		}
+		for cid, info := range chs {
+			disp := info["display"]
+			if disp == "" {
+				continue
+			}
+			out[i].Title = strings.ReplaceAll(out[i].Title, cid, disp)
+			out[i].BriefingLine = strings.ReplaceAll(out[i].BriefingLine, cid, disp)
+			out[i].Summary = strings.ReplaceAll(out[i].Summary, cid, disp)
+			out[i].BriefingGroupLabel = strings.ReplaceAll(out[i].BriefingGroupLabel, cid, disp)
+		}
+		for uid, uname := range users {
+			if uname == "" {
+				continue
+			}
+			out[i].Title = strings.ReplaceAll(out[i].Title, "<@"+uid+">", "@"+uname)
+			out[i].BriefingLine = strings.ReplaceAll(out[i].BriefingLine, "<@"+uid+">", "@"+uname)
+			out[i].Summary = strings.ReplaceAll(out[i].Summary, "<@"+uid+">", "@"+uname)
+		}
+	}
+	return out
+}
+
+func (e *Engine) buildBriefingWorkerContext(ctx context.Context, items []DigestItem) string {
+	enriched := e.enrichBriefingSlackDisplayNames(ctx, items)
+	bundle := make([]map[string]any, 0, len(enriched))
+	for _, it := range enriched {
+		entry := map[string]any{
+			"digest_id":         it.ID,
+			"expected_revision": it.Revision,
+			"category":          normalizeBriefingCategory(it),
+			"severity":          it.Severity,
+			"subject":           it.Subject,
+			"title":             it.Title,
+			"brief_line":        it.BriefingLine,
+			"summary":           it.Summary,
+			"suggested_action":  it.BriefingSuggestedAction,
+			"event_count":       it.EventCount,
+			"check_count":       it.BriefingCheckCount,
+			"updated_at":        it.UpdatedAt,
+		}
+		if len(it.Bindings) > 0 {
+			entry["bindings"] = it.Bindings
+		}
+		if e.store != nil {
+			if rawEvs, err := e.store.ListDigestRawEvents(it.ID); err == nil && len(rawEvs) > 0 {
+				entry["raw_events"] = rawEvs[:min(len(rawEvs), 6)]
+			}
+		}
+		if e.deps != nil && it.Subject != "" {
+			if streamEvs, err := e.deps.ListEvents(events.Filter{Subject: it.Subject, Limit: 6}); err == nil && len(streamEvs) > 0 {
+				recent := make([]map[string]any, 0, len(streamEvs))
+				for _, se := range streamEvs {
+					recent = append(recent, map[string]any{
+						"id":         se.ID,
+						"type":       se.Type,
+						"actor":      se.Actor,
+						"title":      se.Title,
+						"summary":    truncateText(se.Summary, 220),
+						"created_at": se.CreatedAt,
+					})
+				}
+				entry["related_stream_events"] = recent
+			}
+		}
+		bundle = append(bundle, entry)
+	}
+	b, _ := json.Marshal(bundle)
+	return string(b)
+}
+
+// EnqueueBriefingWorkerJob queues a silent, request-driven background worker job for briefing synthesis or active resolution checks.
+func (e *Engine) EnqueueBriefingWorkerJob(ctx context.Context, items []DigestItem, jobKind, reason string) (int64, error) {
+	if e == nil || e.store == nil || len(items) == 0 {
+		return 0, nil
+	}
+	cfg := e.Config()
+	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
+	model := cmp.Or(strings.TrimSpace(tCfg.BriefingModel), DefaultTriageBriefingModel)
+	kind := cmp.Or(strings.TrimSpace(jobKind), briefingRecheckSource)
+
+	ids := make([]string, 0, len(items))
+	allTrusted := true
+	for _, it := range items {
+		ids = append(ids, it.ID)
+		if !it.IsTrusted() {
+			allTrusted = false
+		}
+	}
+	approvalPolicy := ApprovalPolicyAuto
+	if !allTrusted {
+		approvalPolicy = ApprovalPolicyRequireApproval
+	}
+
+	contextJSON := e.buildBriefingWorkerContext(ctx, items)
+	prompt := fmt.Sprintf(`Review these active Briefing items (%s) using surrounding event context and available tools when helpful.
+
+Rules:
+1. Write a crisp single-sentence headline ("brief_line", <=100 chars, plain readable names — never raw Slack C/U IDs) plus full detail in "summary".
+2. Only choose outcome="resolved" when concrete evidence proves the item is complete (owner replied, PR merged, inbox item filed, session finished). NEVER close items merely for age.
+3. For unresolved proactive items (e.g. trip planning, pending review, open asks), keep them active with outcome="update" or "needs_input" and provide a concrete "suggested_action".
+4. Before finishing, call %s once with one update entry per listed digest_id using its exact expected_revision.
+
+Items context JSON:
+%s`, cmp.Or(reason, kind), commitBriefingUpdatesToolName, contextJSON)
+
+	dedupeKey := fmt.Sprintf("briefing:%s:%s", kind, strings.Join(ids, ","))
+	payload := map[string]any{
+		"prompt":            prompt,
+		"lane":              WorkerLaneBackground,
+		"visibility":        WorkerVisibilitySilent,
+		"approval_policy":   approvalPolicy,
+		"required_tool":     commitBriefingUpdatesToolName,
+		"target_digest_ids": ids,
+		"title":             fmt.Sprintf("Briefing %s (%d item%s)", strings.TrimPrefix(kind, "briefing_"), len(ids), pluralS(len(ids))),
+		"reason":            reason,
+		"untrusted_event":   !allTrusted,
+	}
+	ev, inserted, err := e.store.EnqueueInbox("general", kind, dedupeKey, payload, model)
+	if err != nil {
+		return 0, err
+	}
+	if inserted {
+		e.publishEvent(StreamEvent{
+			Type:      "inbox_updated",
+			ChannelID: "general",
+			Data:      map[string]any{"action": "queued", "id": ev.ID, "source": kind, "status": "queued"},
+		})
+		e.notify()
+	}
+	return ev.ID, nil
+}

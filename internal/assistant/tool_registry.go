@@ -80,6 +80,7 @@ var builtInToolDefs = []builtInToolDef{
 	{Name: "fleet_events_mute", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet"},
 	{Name: "fleet_digest_list", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
 	{Name: "fleet_digest_act", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet"},
+	{Name: "commit_briefing_updates", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet", DirectOnly: true},
 	{Name: "fleet_system_health", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
 	{Name: "fleet_list_paths", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
 	{Name: "fleet_memory_proposals", ReplayFn: summarizeActionListReplayPolicy, CodeNamespace: "fleet"},

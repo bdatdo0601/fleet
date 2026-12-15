@@ -685,51 +685,64 @@ func registerAssistantTopicRoutes(
 		return nil
 	}))
 	mux.HandleFunc("PATCH /v1/assistant/topics/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			ChannelID *string `json:"channel_id"`
-			Title     *string `json:"title"`
-			Model     *string `json:"model"`
-			Status    *string `json:"status"`
-			Pinned    *bool   `json:"pinned"`
-			NeedsUser *bool   `json:"needs_user"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		topicID := r.PathValue("id")
-		var top assistant.Topic
-		var moved bool
-		if req.ChannelID != nil && strings.TrimSpace(*req.ChannelID) != "" {
-			var mErr error
-			top, mErr = eng.MoveTopicToChannel(r.Context(), topicID, *req.ChannelID)
-			if mErr != nil {
-				return mErr
-			}
-			moved = true
-		}
-		hasPatch := req.Title != nil || req.Model != nil || req.Status != nil || req.Pinned != nil || req.NeedsUser != nil
-		if hasPatch || !moved {
-			patch := assistant.TopicPatch{
-				Title:     req.Title,
-				Model:     req.Model,
-				Status:    req.Status,
-				Pinned:    req.Pinned,
-				NeedsUser: req.NeedsUser,
-			}
-			if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
-				locked := true
-				patch.TitleLocked = &locked
-			}
-			var uErr error
-			top, uErr = eng.UpdateChannelTopic(r.Context(), topicID, patch)
-			if uErr != nil {
-				return uErr
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"topic": top})
-		return nil
+		return handlePatchAssistantTopic(w, r, eng)
 	}))
 	registerAssistantTopicBatchRoutes(mux, eng, route)
+}
+
+func handlePatchAssistantTopic(w http.ResponseWriter, r *http.Request, eng *assistant.Engine) error {
+	var req struct {
+		ChannelID      *string `json:"channel_id"`
+		Title          *string `json:"title"`
+		Model          *string `json:"model"`
+		Status         *string `json:"status"`
+		Pinned         *bool   `json:"pinned"`
+		NeedsUser      *bool   `json:"needs_user"`
+		ApprovalPolicy *string `json:"approval_policy"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil {
+		return err
+	}
+	if req.ApprovalPolicy != nil {
+		switch strings.ToLower(strings.TrimSpace(*req.ApprovalPolicy)) {
+		case "", assistant.ApprovalPolicyAuto, assistant.ApprovalPolicyRequireApproval, "ask":
+		default:
+			return &core.FleetError{Msg: "invalid approval_policy (expected '', auto, or require_approval)", Status: http.StatusBadRequest}
+		}
+	}
+	topicID := r.PathValue("id")
+	var top assistant.Topic
+	var moved bool
+	if req.ChannelID != nil && strings.TrimSpace(*req.ChannelID) != "" {
+		var mErr error
+		top, mErr = eng.MoveTopicToChannel(r.Context(), topicID, *req.ChannelID)
+		if mErr != nil {
+			return mErr
+		}
+		moved = true
+	}
+	hasPatch := req.Title != nil || req.Model != nil || req.Status != nil || req.Pinned != nil || req.NeedsUser != nil || req.ApprovalPolicy != nil
+	if hasPatch || !moved {
+		patch := assistant.TopicPatch{
+			Title:          req.Title,
+			Model:          req.Model,
+			Status:         req.Status,
+			Pinned:         req.Pinned,
+			NeedsUser:      req.NeedsUser,
+			ApprovalPolicy: req.ApprovalPolicy,
+		}
+		if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
+			locked := true
+			patch.TitleLocked = &locked
+		}
+		var uErr error
+		top, uErr = eng.UpdateChannelTopic(r.Context(), topicID, patch)
+		if uErr != nil {
+			return uErr
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"topic": top})
+	return nil
 }
 
 func registerAssistantTopicBatchRoutes(
@@ -1883,14 +1896,44 @@ func registerAssistantInboxRoutes(
 		if err != nil {
 			return err
 		}
-		if items == nil {
-			items = []assistant.InboxEvent{}
-		}
+		views := eng.Store().BuildInboxQueueItemViews(items)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"items":   items,
+			"items":   views,
 			"counts":  eng.Store().InboxStatusCounts(),
 			"workers": eng.WorkerPoolState(),
 		})
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/inbox/{id}/run", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		id, err := parseInboxPathID(r)
+		if err != nil {
+			return err
+		}
+		detail, err := eng.InspectInboxWorkerRun(id)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, detail)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/inbox/{id}/escalate", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		id, err := parseInboxPathID(r)
+		if err != nil {
+			return err
+		}
+		var req struct {
+			ChannelID string `json:"channel_id"`
+		}
+		if r.ContentLength != 0 {
+			if err := readJSONBody(w, r, &req); err != nil {
+				return err
+			}
+		}
+		res, err := eng.EscalateInboxRunToChat(r.Context(), id, req.ChannelID)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/inbox/{id}/cancel", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {

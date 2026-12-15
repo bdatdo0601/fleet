@@ -274,7 +274,7 @@ func (s *Store) listConversationChannelBindingsLocked(provider, acct, cleanCh, s
 		args = append(args, cleanSince)
 	}
 	rows, err := s.db.Query(
-		`SELECT b.topic_id, b.provider, b.account, b.channel_id, b.channel_type, b.thread_ts, b.root_ts, b.last_ts, b.subject, b.read_tool, b.created_at, b.updated_at
+		`SELECT b.topic_id, b.provider, b.account, b.channel_id, b.channel_name, b.channel_type, b.thread_ts, b.root_ts, b.last_ts, b.subject, b.read_tool, b.created_at, b.updated_at
 		 FROM assistant_topic_bindings b
 		 JOIN assistant_topics t ON t.id = b.topic_id
 		 WHERE LOWER(TRIM(b.provider)) = ?

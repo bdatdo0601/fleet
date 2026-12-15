@@ -177,6 +177,7 @@ function buildTriageFormFields(evCfg: NonNullable<AssistantConfig['events']>) {
     evTriageBriefingMergeMins: String(evTriageCfg.briefing_merge_minutes ?? 15),
     evTriageRespectQuietHours: evTriageCfg.respect_quiet_hours !== false,
     evTriageModel: evTriageCfg.model || '',
+    evTriageBriefingModel: evTriageCfg.briefing_model || '',
     evTriageNotes: evProactiveCfg.triage_notes || '',
     evDigestTimes: digestTimes,
   };

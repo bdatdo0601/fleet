@@ -48,6 +48,21 @@
           <div class="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
             <span class="font-mono text-text-soft">#{worker.event_id}</span>
             <Badge text={worker.source} variant="neutral" />
+            {#if worker.lane}
+              <Badge
+                text={worker.lane === "background" ? "bg" : "fg"}
+                variant={worker.lane === "background" ? "neutral" : "info"}
+              />
+            {/if}
+            {#if worker.visibility === "silent"}
+              <Badge text="silent" variant="neutral" />
+            {/if}
+            {#if worker.approval_policy}
+              <Badge
+                text={worker.approval_policy}
+                variant={worker.approval_policy === "require_approval" ? "warn" : "neutral"}
+              />
+            {/if}
             <Badge text={worker.phase || "running"} variant="info" />
             <span class="font-medium text-text">#{worker.channel_id || "general"}</span>
             {#if worker.topic_title || worker.topic_id}
@@ -55,13 +70,15 @@
             {/if}
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              class="btn btn-sm"
-              onclick={() => onOpenChat(worker)}
-            >
-              Chat
-            </button>
+            {#if worker.topic_id || worker.visibility !== "silent"}
+              <button
+                type="button"
+                class="btn btn-sm"
+                onclick={() => onOpenChat(worker)}
+              >
+                Chat
+              </button>
+            {/if}
             <button
               type="button"
               class="btn btn-sm btn-danger"

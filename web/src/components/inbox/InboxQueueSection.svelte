@@ -7,11 +7,7 @@
     retryInboxItem,
     stopInboxItem,
   } from "../../lib/inboxDigestHelpers";
-  import {
-    formatInboxDebugJson,
-    parseQueueItemMeta,
-    statusBadgeVariant,
-  } from "../../lib/inboxQueueHelpers";
+  import { formatInboxDebugJson, parseQueueItemMeta, statusBadgeVariant } from "../../lib/inboxQueueHelpers";
   import { parseTimestampMs } from "../../lib/inboxStream";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { WorkerPoolSnapshot } from "../../lib/triageTypes";
@@ -26,6 +22,7 @@
   import Card from "../ui/Card.svelte";
   import EmptyState from "../ui/EmptyState.svelte";
   import InboxWorkerPoolBar from "./InboxWorkerPoolBar.svelte";
+  import WorkerRunOutputPanel from "./WorkerRunOutputPanel.svelte";
 
   interface Props {
     onNavigate: (hash: string) => void;
@@ -333,7 +330,7 @@
   <input
     type="search"
     aria-label="Search queue"
-    placeholder="Filter queue…"
+    placeholder="Filter workers…"
     class={`${INPUT_CLS} flex-[1_1_170px] py-[5px] text-xs`}
     bind:value={searchQuery}
   />
@@ -413,6 +410,21 @@
           <div class="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
             <Badge text={item.status} variant={statusBadgeVariant(item.status)} />
             <Badge text={item.source} variant="neutral" />
+            {#if item.spec?.lane}
+              <Badge
+                text={item.spec.lane === "background" ? "bg" : "fg"}
+                variant={item.spec.lane === "background" ? "neutral" : "info"}
+              />
+            {/if}
+            {#if item.spec?.visibility === "silent"}
+              <Badge text="silent" variant="neutral" />
+            {/if}
+            {#if item.spec?.approval_policy}
+              <Badge
+                text={item.spec.approval_policy}
+                variant={item.spec.approval_policy === "require_approval" ? "warn" : "neutral"}
+              />
+            {/if}
             {#if meta.eventType}
               <Badge text={meta.eventType} variant="neutral" />
             {/if}
@@ -441,7 +453,7 @@
             </button>
           </div>
           <span class="font-mono text-[11px] text-text-soft shrink-0">
-            #{item.id}{item.created_at ? ` · ${relTime(item.created_at)}` : ""}
+            #{item.id}{#if item.run?.model || item.model_override} · {item.run?.model || item.model_override}{/if}{item.created_at ? ` · ${relTime(item.created_at)}` : ""}
           </span>
         </div>
 
@@ -461,14 +473,24 @@
           {/if}
 
           {@const inspecting = Boolean(inspectIds[item.id])}
+          <WorkerRunOutputPanel {item} {inspecting} {onNavigate} {onChanged} />
+
           <div class="flex flex-wrap items-center gap-2 mt-0.5">
-            <button
-              type="button"
-              class="btn btn-sm"
-              onclick={() => onNavigate(targetChatHash(item))}
-            >
-              Open Chat
-            </button>
+            {#if item.topic_id || item.run?.escalated_topic_id}
+              <button
+                type="button"
+                class="btn btn-sm"
+                onclick={() =>
+                  onNavigate(
+                    digestItemTopicHash(
+                      item.channel_id || "general",
+                      item.topic_id || item.run?.escalated_topic_id,
+                    ) || targetChatHash(item),
+                  )}
+              >
+                Open Chat
+              </button>
+            {/if}
             <button
               type="button"
               class="btn btn-sm"
@@ -513,12 +535,10 @@
               </button>
             {/if}
           </div>
-
-          {#if inspecting}
-            <pre class="m-0 p-2.5 rounded-[8px] border border-border-subtle bg-bg text-[11px] font-mono overflow-x-auto max-h-[260px] text-text-muted">{formatInboxDebugJson(item)}</pre>
-          {/if}
-        {:else if meta.preview}
-          <div class="text-xs text-text-soft truncate">{meta.preview}</div>
+        {:else if item.run?.result_summary || meta.preview}
+          <div class="text-xs text-text-soft truncate">
+            {item.run?.result_summary || meta.preview}
+          </div>
         {/if}
       </Card>
     {/each}

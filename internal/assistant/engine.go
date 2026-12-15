@@ -134,6 +134,12 @@ type turnOptions struct {
 	FinalizeRunState        *AssistantRun
 	FinalizeRunStatus       string
 	PauseRunState           *AssistantRun
+	Lane                    string
+	Visibility              string
+	ApprovalPolicy          string
+	RequiredTool            string
+	TargetDigestIDs         []string
+	EscalateOnBlock         bool
 }
 
 type turnRoute struct {
@@ -189,6 +195,9 @@ type ActiveRun struct {
 	TopicTitle     string           `json:"topic_title,omitempty"`
 	Model          string           `json:"model,omitempty"`
 	Source         string           `json:"source,omitempty"`
+	Lane           string           `json:"lane,omitempty"`
+	Visibility     string           `json:"visibility,omitempty"`
+	ApprovalPolicy string           `json:"approval_policy,omitempty"`
 	TriggerPreview string           `json:"trigger_preview,omitempty"`
 	Phase          string           `json:"phase,omitempty"`
 	ToolName       string           `json:"tool_name,omitempty"`
@@ -2048,7 +2057,10 @@ func (e *Engine) waitWorkerWake(ctx context.Context) {
 
 func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 	turnCtx, turnCancel := context.WithCancel(parent)
-	initKey := runKey(ev.ChannelID, ev.TopicID)
+	var triggerPayload map[string]any
+	_ = json.Unmarshal([]byte(ev.PayloadJSON), &triggerPayload)
+	spec := ParseInboxWorkerSpec(ev, triggerPayload)
+	initKey := InboxEventRunKey(ev, spec)
 	runID := runIDOfEvent(ev.ID)
 	topicTitle := ""
 	if ev.TopicID != "" {
@@ -2056,9 +2068,7 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 			topicTitle = t.Title
 		}
 	}
-	var triggerPayload map[string]any
-	_ = json.Unmarshal([]byte(ev.PayloadJSON), &triggerPayload)
-	triggerPreview := truncateText(strings.TrimSpace(cmp.Or(strArg(triggerPayload, "content"), strArg(triggerPayload, "prompt"))), 90)
+	triggerPreview := truncateText(strings.TrimSpace(cmp.Or(strArg(triggerPayload, "content"), strArg(triggerPayload, "prompt"), spec.Title)), 90)
 	entry := &activeRunEntry{
 		RunID:          runID,
 		EventID:        ev.ID,
@@ -2066,6 +2076,9 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 		TopicID:        ev.TopicID,
 		TopicTitle:     topicTitle,
 		Source:         ev.Source,
+		Lane:           spec.Lane,
+		Visibility:     spec.Visibility,
+		ApprovalPolicy: spec.ApprovalPolicy,
 		TriggerPreview: triggerPreview,
 		Phase:          "routing",
 		MaxRounds:      e.effectiveMaxToolRounds(),
@@ -3138,6 +3151,9 @@ func (e *Engine) handleFrontierEscalationResume(ctx context.Context, cfg Config,
 }
 
 func (e *Engine) loadTurnTail(ch Channel, source string, opts turnOptions, excludeMsgIDs map[int64]bool) ([]Message, bool, error) {
+	if opts.Visibility == WorkerVisibilitySilent && strings.TrimSpace(opts.TopicID) == "" {
+		return nil, false, nil
+	}
 	limit := 40
 	if isBackgroundTurnSource(source) {
 		limit = 12
@@ -3422,16 +3438,32 @@ func (e *Engine) acquireTurnRun(ch Channel, opts turnOptions) (*AssistantRun, bo
 	if e == nil || e.store == nil || (opts.EventID <= 0 && opts.ResumeRunID == "") {
 		return nil, false, nil
 	}
+	var run AssistantRun
+	var resumed bool
+	var err error
 	if opts.ResumeRunID != "" {
-		run, crashRequeued, err := e.store.ReopenRunForResume(opts.ResumeRunID, opts.EventID)
-		if err != nil {
-			return nil, false, err
-		}
-		return &run, crashRequeued, nil
+		run, resumed, err = e.store.ReopenRunForResume(opts.ResumeRunID, opts.EventID)
+	} else {
+		run, resumed, err = e.store.CreateOrResumeRun(opts.EventID, ch.ID, opts.TopicID, ch.ContextEpoch, "")
 	}
-	run, resumed, err := e.store.CreateOrResumeRun(opts.EventID, ch.ID, opts.TopicID, ch.ContextEpoch, "")
 	if err != nil {
 		return nil, false, err
+	}
+	changed := false
+	if vis := cmp.Or(opts.Visibility, ""); vis != "" && run.Visibility != vis {
+		run.Visibility = vis
+		changed = true
+	}
+	if lane := cmp.Or(opts.Lane, ""); lane != "" && run.Lane != lane {
+		run.Lane = lane
+		changed = true
+	}
+	if pol := cmp.Or(opts.ApprovalPolicy, ""); pol != "" && run.ApprovalPolicy != pol {
+		run.ApprovalPolicy = pol
+		changed = true
+	}
+	if changed {
+		_ = e.store.UpdateRunState(run)
 	}
 	return &run, resumed, nil
 }
@@ -3691,7 +3723,10 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	disableHostTools := opts.DisableHostTools || isBackgroundTurnSource(source)
 	msgs := e.prepareTurnMessages(ctx, cfg, ch, tail, source, userText, opts)
 	tools := e.buildTurnToolsForDecision(ctx, ch.ID, opts, disableHostTools)
-	activeKey := runKey(ch.ID, opts.TopicID)
+	activeKey := InboxEventRunKey(
+		InboxEvent{ID: opts.EventID, ChannelID: ch.ID, TopicID: opts.TopicID, Source: source},
+		InboxWorkerSpec{Visibility: opts.Visibility},
+	)
 	toolLimit := e.effectiveMaxToolRoundsForTurn(source, opts.ProactiveDecision)
 
 	ts := &turnExecState{
@@ -3708,6 +3743,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		toolLimit:           toolLimit,
 		widgets:             append([]WidgetPayload(nil), opts.InitialWidgets...),
 		lastUIToolRoundText: "",
+		committedDigestIDs:  make(map[string]struct{}),
 	}
 	if ts.run != nil {
 		if ts.run.RestartCount >= e.effectiveMaxRunRestarts() {
@@ -3721,30 +3757,35 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	}
 
 	tctx := &toolExecContext{
-		ChannelID:         ch.ID,
-		TopicID:           opts.TopicID,
-		Source:            source,
-		TriggerSource:     opts.TriggerSource,
-		TriggerActor:      opts.TriggerActor,
-		TriggerDigestID:   opts.TriggerDigestID,
-		TriggerEventIDs:   opts.TriggerEventIDs,
-		Config:            cfg,
-		BypassHITL:        route.BypassHITL,
-		DisableHostTools:  disableHostTools,
-		UntrustedEvent:    opts.UntrustedEvent,
-		UntrustedEventSet: opts.UntrustedEventSet,
-		UntrustedEvents:   opts.UntrustedEvents,
-		SandboxMode:       opts.SandboxMode,
-		Widgets:           &ts.widgets,
-		Published:         &publishedPathTracker{},
-		ToolsDirty:        &ts.toolsDirty,
-		HasSideEffects:    &ts.hasSideEffects,
-		TopicResolved:     &ts.topicResolved,
-		TurnAlert:         &ts.turnAlert,
-		ReboundTopic:      &ts.reboundTopic,
-		UserMessageID:     opts.UserMessageID,
-		ReassignCount:     opts.ReassignCount,
-		InboxPayload:      opts.InboxPayload,
+		ChannelID:          ch.ID,
+		TopicID:            opts.TopicID,
+		Source:             source,
+		TriggerSource:      opts.TriggerSource,
+		TriggerActor:       opts.TriggerActor,
+		TriggerDigestID:    opts.TriggerDigestID,
+		TriggerEventIDs:    opts.TriggerEventIDs,
+		Config:             cfg,
+		BypassHITL:         route.BypassHITL,
+		DisableHostTools:   disableHostTools,
+		UntrustedEvent:     opts.UntrustedEvent,
+		UntrustedEventSet:  opts.UntrustedEventSet,
+		UntrustedEvents:    opts.UntrustedEvents,
+		SandboxMode:        opts.SandboxMode,
+		Widgets:            &ts.widgets,
+		Published:          &publishedPathTracker{},
+		ToolsDirty:         &ts.toolsDirty,
+		HasSideEffects:     &ts.hasSideEffects,
+		TopicResolved:      &ts.topicResolved,
+		NeedsInputBlocked:  &ts.needsInputBlocked,
+		TurnAlert:          &ts.turnAlert,
+		ReboundTopic:       &ts.reboundTopic,
+		UserMessageID:      opts.UserMessageID,
+		ReassignCount:      opts.ReassignCount,
+		InboxPayload:       opts.InboxPayload,
+		ApprovalPolicy:     opts.ApprovalPolicy,
+		RequiredTool:       opts.RequiredTool,
+		CommittedDigestIDs: ts.committedDigestIDs,
+		CommittedMu:        &ts.committedMu,
 	}
 	if ts.run != nil {
 		tctx.RunID = ts.run.ID
@@ -3824,6 +3865,11 @@ type turnExecState struct {
 	reboundTopic        *Topic
 	totalUsage          StreamUsage
 	lastUIToolRoundText string
+	committedDigestIDs  map[string]struct{}
+	committedMu         sync.Mutex
+	repairNudged        bool
+	needsInputBlocked   bool
+	resultJSON          string
 }
 
 func (e *Engine) resolveTurnRouteForRun(
@@ -4020,10 +4066,11 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 		appendBoundedReasoning(&ts.reasoning, turn.Reasoning)
 
 		if len(turn.ToolCalls) == 0 {
-			if offset+1 < ts.toolLimit && e.drainTopicSteerMessages(ctx, ts, roundNum, turn.Content) {
+			cont, err := e.handleRoundNoToolCalls(ctx, ts, roundNum, offset, turn.Content)
+			if cont {
 				continue
 			}
-			return e.finishTurnResponse(ctx, ts, turn.Content)
+			return err
 		}
 		ts.notes = e.recordTurnRoundBoundary(ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.opts.EventID, roundNum, turn.Content, ts.notes)
 		ts.lastUIToolRoundText = nextUIToolRoundText(turn, ts.lastUIToolRoundText)
@@ -4055,9 +4102,12 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 		ts.msgs = append(ts.msgs, toolMsgs...)
 		e.applyReboundTopic(ts, tctx)
 		if ts.toolsDirty.Swap(false) && ts.opts.ProactiveDecision != "fyi" {
-			ts.tools = e.buildToolSpecsForTurn(ctx, ts.ch.ID, ts.opts.TopicID, ts.opts.SandboxMode, ts.opts.DisableHostTools || isBackgroundTurnSource(ts.source))
+			ts.tools = e.buildTurnToolsForDecision(ctx, ts.ch.ID, ts.opts, ts.opts.DisableHostTools || isBackgroundTurnSource(ts.source))
 		}
 		e.drainTopicSteerMessages(ctx, ts, roundNum, "")
+	}
+	if missing := missingRequiredDigestIDs(ts); len(missing) > 0 {
+		return e.failMissingRequiredCommitTurn(ts, ts.startRound+ts.toolLimit, "", missing)
 	}
 	if isBackgroundTurnSource(ts.source) && (e == nil || e.maxToolRoundsOverride <= 0) {
 		return e.finishBackgroundTurnAtRoundLimit(ctx, ts, canBeSilent)
@@ -4227,54 +4277,10 @@ func (e *Engine) finishTurnResponse(ctx context.Context, ts *turnExecState, turn
 	if ts.route.BorderlineProb > 0 {
 		ts.widgets = append(ts.widgets, buildFrontierRetryWidget(ts.route.CleanText, ts.cfg.Models.Frontier, ts.route.BorderlineProb))
 	}
-	if err := e.finalizeAgentTurnWithRun(ctx, ts.cfg, ts.ch, ts.model, finalContent, ts.totalUsage, ts.widgets, ts.steps, ts.reasoning.String(), ts.notes, ts.route, ts.opts, ts.topicResolved, ts.turnAlert, ts.run, RunStatusCompleted); err != nil {
+	if err := e.finalizeAgentTurnWithRun(ctx, ts.cfg, ts.ch, ts.model, finalContent, ts.totalUsage, ts.widgets, ts.steps, ts.reasoning.String(), ts.notes, ts.route, ts.opts, ts.topicResolved, ts.turnAlert, ts.run, RunStatusCompleted, ts.resultJSON, ts.needsInputBlocked); err != nil {
 		return err
 	}
 	return nil
-}
-
-func syncTurnRunSnapshot(ts *turnExecState, status string, roundNum int) {
-	if ts == nil || ts.run == nil {
-		return
-	}
-	ts.run.Status = status
-	ts.run.Model = ts.model
-	ts.run.TopicID = ts.opts.TopicID
-	if roundNum > 0 {
-		ts.run.Round = roundNum
-	}
-	ts.run.Usage = ts.totalUsage
-	ts.run.Notes = append([]string(nil), ts.notes...)
-	ts.run.Reasoning = ts.reasoning.String()
-	ts.run.Widgets = append([]WidgetPayload(nil), ts.widgets...)
-	ts.run.LastUIText = ts.lastUIToolRoundText
-	ts.run.TopicResolved = ts.topicResolved
-}
-
-func (e *Engine) finishBackgroundTurnAtRoundLimit(ctx context.Context, ts *turnExecState, canBeSilent bool) error {
-	roundNum := ts.startRound + ts.toolLimit + 1
-	synthMsgs := append(slices.Clone(ts.msgs), ChatMessage{
-		Role:    "user",
-		Content: "Tool-call budget reached. Do not invoke any more tools. Provide your concise final summary now using the findings already gathered, or reply exact `NO_REPLY` if no user attention is needed.",
-	})
-	roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, roundNum))
-	turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, roundNum, synthMsgs, nil, canBeSilent)
-	if err != nil {
-		return err
-	}
-	ts.totalUsage.PromptTokens += turn.Usage.PromptTokens
-	ts.totalUsage.CachedTokens += turn.Usage.CachedTokens
-	ts.totalUsage.CompletionTokens += turn.Usage.CompletionTokens
-	ts.totalUsage.CostUSD += turn.Usage.CostUSD
-	appendBoundedReasoning(&ts.reasoning, turn.Reasoning)
-	return e.finishTurnResponse(ctx, ts, turn.Content)
-}
-
-func (e *Engine) buildTurnToolsForDecision(ctx context.Context, chID string, opts turnOptions, disableHostTools bool) []ToolSpec {
-	if opts.ProactiveDecision == "fyi" {
-		return nil
-	}
-	return e.buildToolSpecsForTurn(ctx, chID, opts.TopicID, opts.SandboxMode, disableHostTools)
 }
 
 func (e *Engine) effectiveMaxToolRounds() int {
@@ -4452,7 +4458,21 @@ func (e *Engine) finalizeAgentTurnWithRun(
 	turnAlert *TurnAlertOverride,
 	run *AssistantRun,
 	targetStatus string,
+	extra ...any,
 ) error {
+	var resultJSON string
+	var needsInputBlocked bool
+	for _, ex := range extra {
+		switch v := ex.(type) {
+		case string:
+			resultJSON = v
+		case bool:
+			needsInputBlocked = v
+		}
+	}
+	if opts.Visibility == WorkerVisibilitySilent {
+		return e.finalizeSilentWorkerTurn(ctx, ch, model, content, totalUsage, turnReasoning, turnNotes, opts, topicResolved, run, targetStatus, resultJSON, needsInputBlocked)
+	}
 	widgets = appendTurnWorkWidgets(widgets, turnSteps, turnReasoning, turnNotes)
 	e.recordTurnGrantUsage(cfg, ch.ID, opts.TopicID, totalUsage.CostUSD, route.UsedGrant != nil || opts.TrackGrant)
 	opts.TopicResolvedInTurn = topicResolved
@@ -5657,13 +5677,31 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 
 func (e *Engine) pauseForApproval(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
 	liveCfg := e.Config()
-	if e.canAutoApprovePendingChallengeInScope(liveCfg, aprErr, opts.AutoApprove, opts.TriggerSource, ch.ID, opts.TopicID, opts.UntrustedEvent, opts.UntrustedEventSet) {
+	if opts.ApprovalPolicy != ApprovalPolicyRequireApproval &&
+		e.canAutoApprovePendingChallengeInScope(liveCfg, aprErr, opts.AutoApprove, opts.TriggerSource, ch.ID, opts.TopicID, opts.UntrustedEvent, opts.UntrustedEventSet) {
 		return e.executeAutoApprovedPause(ctx, liveCfg, ch, model, widgets, aprErr, opts)
 	}
 	return e.pauseForApprovalLockedFallback(ctx, ch, model, usage, widgets, aprErr, opts)
 }
 
 func (e *Engine) pauseForApprovalLockedFallback(ctx context.Context, ch Channel, model string, usage StreamUsage, widgets []WidgetPayload, aprErr *approvalRequiredError, opts turnOptions) error {
+	if opts.Visibility == WorkerVisibilitySilent && strings.TrimSpace(opts.TopicID) == "" && e.store != nil {
+		title := cmp.Or(strings.TrimSpace(strArg(opts.InboxPayload, "title")), fmt.Sprintf("Worker #%d (%s)", opts.EventID, cmp.Or(opts.TriggerSource, "worker")))
+		if created, cErr := e.store.CreateTopic(Topic{
+			ChannelID:    ch.ID,
+			ContextEpoch: ch.ContextEpoch,
+			Title:        truncateText(title, 90),
+			Status:       TopicStatusOngoing,
+			NeedsUser:    true,
+		}); cErr == nil {
+			opts.TopicID = created.ID
+			if opts.PauseRunState != nil {
+				opts.PauseRunState.TopicID = created.ID
+				opts.PauseRunState.EscalatedTopicID = created.ID
+				_ = e.store.SetRunEscalatedTopic(opts.PauseRunState.ID, created.ID)
+			}
+		}
+	}
 	msg, apr, err := e.store.PauseRunWithApproval(opts.PauseRunState, Message{
 		ChannelID:        ch.ID,
 		ContextEpoch:     ch.ContextEpoch,

@@ -4,11 +4,14 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
@@ -24,7 +27,7 @@ func scanInboxEvent(scanner interface{ Scan(...any) error }) (InboxEvent, error)
 	return ev, err
 }
 
-// IsInteractiveInboxSource reports whether an inbox source should bypass background worker caps.
+// IsInteractiveInboxSource reports whether an inbox source defaults to the foreground lane.
 func IsInteractiveInboxSource(source string) bool {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "chat", "approval":
@@ -36,6 +39,11 @@ func IsInteractiveInboxSource(source string) bool {
 
 // RequeueInboxForRetry re-queues a failed running inbox item when attempts < maxRetries.
 func (s *Store) RequeueInboxForRetry(id int64, errMsg string, maxRetries int) (int, bool, error) {
+	return s.RequeueInboxForRetryWithPayload(id, errMsg, maxRetries, "")
+}
+
+// RequeueInboxForRetryWithPayload re-queues a running inbox item while optionally narrowing its payload JSON for partial retries.
+func (s *Store) RequeueInboxForRetryWithPayload(id int64, errMsg string, maxRetries int, nextPayloadJSON string) (int, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -49,10 +57,19 @@ func (s *Store) RequeueInboxForRetry(id int64, errMsg string, maxRetries int) (i
 		return attempts, false, nil
 	}
 	nextAttempts := attempts + 1
-	res, err := s.db.Exec(
-		`UPDATE assistant_inbox SET status = 'queued', error = ?, attempts = ?, updated_at = ? WHERE id = ? AND status = 'running'`,
-		truncateText(strings.TrimSpace(errMsg), 400), nextAttempts, registry.NowISO(), id,
-	)
+	var res sql.Result
+	var err error
+	if strings.TrimSpace(nextPayloadJSON) != "" {
+		res, err = s.db.Exec(
+			`UPDATE assistant_inbox SET status = 'queued', error = ?, attempts = ?, payload_json = ?, updated_at = ? WHERE id = ? AND status = 'running'`,
+			truncateText(strings.TrimSpace(errMsg), 400), nextAttempts, nextPayloadJSON, registry.NowISO(), id,
+		)
+	} else {
+		res, err = s.db.Exec(
+			`UPDATE assistant_inbox SET status = 'queued', error = ?, attempts = ?, updated_at = ? WHERE id = ? AND status = 'running'`,
+			truncateText(strings.TrimSpace(errMsg), 400), nextAttempts, registry.NowISO(), id,
+		)
+	}
 	if err != nil {
 		return attempts, false, err
 	}
@@ -147,7 +164,11 @@ func (e *Engine) busyRunKeysAndPoolSnapshot() (map[string]struct{}, WorkerPoolSn
 	for k, entry := range e.activeRuns {
 		busy[k] = struct{}{}
 		snap.Workers = append(snap.Workers, cloneActiveRun(entry.ActiveRun))
-		if IsInteractiveInboxSource(entry.Source) {
+		isFG := entry.Lane == WorkerLaneForeground
+		if entry.Lane == "" {
+			isFG = IsInteractiveInboxSource(entry.Source)
+		}
+		if isFG {
 			snap.ActiveInteractive++
 		} else {
 			snap.ActiveBackground++
@@ -210,8 +231,37 @@ func (e *Engine) RetryInboxItem(id int64) (InboxEvent, error) {
 	return ev, nil
 }
 
+func narrowedRetryPayloadJSON(triggerPayload map[string]any, missErr *missingCommitError) string {
+	if missErr == nil || len(missErr.MissingIDs) == 0 || len(triggerPayload) == 0 {
+		return ""
+	}
+	cloned := maps.Clone(triggerPayload)
+	cloned["target_digest_ids"] = append([]string(nil), missErr.MissingIDs...)
+	b, err := json.Marshal(cloned)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
 func (e *Engine) handleInboxTurnError(ev InboxEvent, runID string, triggerPayload map[string]any, runErr error) string {
-	if isTransientInboxError(runErr) {
+	if missErr, ok := errors.AsType[*missingCommitError](runErr); ok {
+		narrowed := narrowedRetryPayloadJSON(triggerPayload, missErr)
+		if attempts, requeued, rErr := e.store.RequeueInboxForRetryWithPayload(ev.ID, runErr.Error(), maxInboxTransientRetries, narrowed); rErr == nil && requeued {
+			e.log().Warn("requeueing dropped structured worker for remaining targets", "event_id", ev.ID, "attempts", attempts, "missing", missErr.MissingIDs)
+			e.publishEvent(StreamEvent{
+				Type:      "inbox_updated",
+				ChannelID: ev.ChannelID,
+				TopicID:   ev.TopicID,
+				Data:      map[string]any{"id": ev.ID, "status": "queued", "attempts": attempts, "missing_ids": missErr.MissingIDs},
+			})
+			return "requeued"
+		}
+		if len(missErr.MissingIDs) > 0 && e.store != nil {
+			cooldownAt := formatTimerUTC(e.nowUTC().Add(15 * time.Minute))
+			_ = e.store.SetBriefingNextCheckAt(missErr.MissingIDs, cooldownAt)
+		}
+	} else if isTransientInboxError(runErr) {
 		if attempts, requeued, rErr := e.store.RequeueInboxForRetry(ev.ID, runErr.Error(), maxInboxTransientRetries); rErr == nil && requeued {
 			e.log().Warn("requeueing transient inbox failure", "event_id", ev.ID, "attempts", attempts, "err", runErr)
 			e.publishEvent(StreamEvent{

@@ -326,9 +326,14 @@ CREATE TABLE IF NOT EXISTS assistant_digest_items (
   briefing_message_id  INTEGER NOT NULL DEFAULT 0,
   briefing_group_key   TEXT NOT NULL DEFAULT '',
   briefing_group_label TEXT NOT NULL DEFAULT '',
-  briefing_urgency     TEXT NOT NULL DEFAULT '',
-  briefing_expires_at  TEXT NOT NULL DEFAULT '',
-  bindings_json        TEXT NOT NULL DEFAULT '[]',
+  briefing_urgency         TEXT NOT NULL DEFAULT '',
+  briefing_expires_at      TEXT NOT NULL DEFAULT '',
+  briefing_line            TEXT NOT NULL DEFAULT '',
+  briefing_suggested_action TEXT NOT NULL DEFAULT '',
+  briefing_next_check_at   TEXT NOT NULL DEFAULT '',
+  briefing_check_count     INTEGER NOT NULL DEFAULT 0,
+  briefing_state           TEXT NOT NULL DEFAULT '',
+  bindings_json            TEXT NOT NULL DEFAULT '[]',
   untrusted_events_json TEXT NOT NULL DEFAULT '[]',
   triage_tier          TEXT NOT NULL DEFAULT 'fast',
   first_unreviewed_at  TEXT NOT NULL DEFAULT '',
@@ -1486,33 +1491,6 @@ func (s *Store) prepareCoalescedInboxLocked(chosen InboxEvent) (mergedIDs []int6
 		return nil, "", false, mErr
 	}
 	return mergedIDs, string(b), true, nil
-}
-
-func (s *Store) nextQueuedInboxLocked(busyKeys map[string]struct{}, allowBackground bool) (*InboxEvent, error) {
-	rows, err := s.db.Query(
-		`SELECT ` + inboxSelectCols + `
-		 FROM assistant_inbox
-		 WHERE status = 'queued'
-		 ORDER BY CASE WHEN source IN ('chat', 'approval') THEN 0 ELSE 1 END ASC, id ASC`,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		ev, scanErr := scanInboxEvent(rows)
-		if scanErr != nil {
-			return nil, scanErr
-		}
-		if !allowBackground && !IsInteractiveInboxSource(ev.Source) {
-			continue
-		}
-		if _, busy := busyKeys[runKey(ev.ChannelID, ev.TopicID)]; busy {
-			continue
-		}
-		return &ev, nil
-	}
-	return nil, rows.Err()
 }
 
 // FinishInbox marks an inbox event as done, failed, or cancelled.

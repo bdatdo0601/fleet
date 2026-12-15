@@ -232,3 +232,173 @@ func (s *PluginServer) enrichChannelMappings(channels []ChannelMapping) []Channe
 	}
 	return channels
 }
+
+func mcpResolveStringSlice(args map[string]any, key string) []string {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	var out []string
+	switch v := raw.(type) {
+	case []string:
+		out = v
+	case []any:
+		out = make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func (s *PluginServer) resolveChannelFromRuntime(ctx context.Context, rt AccountRuntime, cleanID string) (CachedSlackChannel, bool) {
+	if m := s.findMappedChannel(rt.ID, cleanID); m != nil && m.ChannelName != "" {
+		chType := ""
+		if cached, ok, _ := s.store.GetSlackChannel(rt.ID, cleanID); ok {
+			chType = cached.ChannelType
+		}
+		return CachedSlackChannel{Account: rt.ID, ChannelID: cleanID, Name: m.ChannelName, ChannelType: chType}, true
+	}
+	info := s.identityResolver().ResolveChannel(ctx, rt, cleanID, "")
+	if info.Name != "" || info.ChannelType != "" {
+		return info, true
+	}
+	return CachedSlackChannel{}, false
+}
+
+func (s *PluginServer) resolveChannelFromCachedAccounts(
+	ctx context.Context,
+	accts map[string]AccountRuntime,
+	cleanID string,
+) (CachedSlackChannel, bool) {
+	if s.store == nil {
+		return CachedSlackChannel{}, false
+	}
+	cachedList, err := s.store.FindSlackChannelsByID(cleanID)
+	if err != nil {
+		return CachedSlackChannel{}, false
+	}
+	var fallback CachedSlackChannel
+	var hasFallback bool
+	for _, c := range cachedList {
+		if rt, ok := accts[c.Account]; ok {
+			if m, ok := s.resolveChannelFromRuntime(ctx, rt, cleanID); ok && m.Name != "" {
+				return m, true
+			}
+		}
+		if c.Name != "" || c.ChannelType != "" {
+			fallback, hasFallback = c, true
+		}
+	}
+	return fallback, hasFallback
+}
+
+func (s *PluginServer) resolveChannelAcrossAccounts(ctx context.Context, rtHint *AccountRuntime, accts map[string]AccountRuntime, chID string) map[string]string {
+	cleanID := strings.TrimSpace(chID)
+	if cleanID == "" {
+		return nil
+	}
+	if rtHint != nil {
+		if matched, ok := s.resolveChannelFromRuntime(ctx, *rtHint, cleanID); ok {
+			return map[string]string{
+				"name":         matched.Name,
+				"channel_type": matched.ChannelType,
+				"display":      FormatChannelDisplay(matched.Name, matched.ChannelType, cleanID),
+			}
+		}
+	}
+	matched, found := s.resolveChannelFromCachedAccounts(ctx, accts, cleanID)
+	if !found && rtHint == nil {
+		for _, rt := range accts {
+			if m, ok := s.resolveChannelFromRuntime(ctx, rt, cleanID); ok && m.Name != "" {
+				matched, found = m, true
+				break
+			}
+		}
+	}
+	if !found {
+		return nil
+	}
+	return map[string]string{
+		"name":         matched.Name,
+		"channel_type": matched.ChannelType,
+		"display":      FormatChannelDisplay(matched.Name, matched.ChannelType, cleanID),
+	}
+}
+
+func (s *PluginServer) mcpResolveIdentities(ctx context.Context, caller mcpCaller, args map[string]any) (any, error) {
+	if !caller.IsAdmin && caller.Name == "" {
+		return nil, newSlackerErr("caller identity required", 403)
+	}
+	acctHint := strings.TrimSpace(strArg(args, "account"))
+	accts := s.accountMap()
+	var rtPtr *AccountRuntime
+	if acctHint != "" {
+		rt, err := s.resolveAccount(acctHint, "")
+		if err != nil {
+			return nil, err
+		}
+		rtPtr = &rt
+	} else if len(accts) == 1 {
+		for _, rt := range accts {
+			copyRT := rt
+			rtPtr = &copyRT
+		}
+	}
+
+	channelsOut := make(map[string]map[string]string)
+	for _, cid := range mcpResolveStringSlice(args, "channel_ids") {
+		clean := strings.TrimSpace(cid)
+		if clean == "" {
+			continue
+		}
+		if entry := s.resolveChannelAcrossAccounts(ctx, rtPtr, accts, clean); entry != nil {
+			channelsOut[clean] = entry
+		}
+	}
+
+	usersOut := make(map[string]string)
+	for _, uid := range mcpResolveStringSlice(args, "user_ids") {
+		clean := strings.TrimSpace(uid)
+		if clean == "" {
+			continue
+		}
+		var resolved string
+		if rtPtr != nil {
+			resolved = s.identityResolver().ResolveUserName(ctx, *rtPtr, clean, "")
+		} else {
+			for _, rt := range accts {
+				cand := s.identityResolver().ResolveUserName(ctx, rt, clean, "")
+				if cand != "" && cand != clean {
+					resolved = cand
+					break
+				}
+			}
+		}
+		if resolved != "" && resolved != clean {
+			usersOut[clean] = resolved
+		}
+	}
+
+	textsIn := mcpResolveStringSlice(args, "texts")
+	textsOut := make([]string, len(textsIn))
+	for i, txt := range textsIn {
+		resolved := txt
+		if rtPtr != nil {
+			resolved = s.identityResolver().ResolveTextMentions(ctx, *rtPtr, txt)
+		} else {
+			for _, rt := range accts {
+				resolved = s.identityResolver().ResolveTextMentions(ctx, rt, resolved)
+			}
+		}
+		textsOut[i] = resolved
+	}
+
+	return map[string]any{
+		"channels": channelsOut,
+		"users":    usersOut,
+		"texts":    textsOut,
+	}, nil
+}

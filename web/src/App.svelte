@@ -7,7 +7,6 @@
   import ToastContainer from "./components/ToastContainer.svelte";
   import { AUTH_REQUIRED_EVENT } from "./lib/api";
   import { getStringProp, readJsonObject } from "./lib/decode";
-  import { openInboxModal } from "./lib/openInboxModal";
   import { appStore } from "./lib/stores/app.svelte";
   import type { NavContext } from "./lib/types";
   import AgentsView from "./views/AgentsView.svelte";
@@ -58,15 +57,6 @@
       ? `${authLoginUrl}?return_to=${encodeURIComponent(window.location.href)}`
       : authLoginUrl,
   );
-
-  $effect(() => {
-    const inboxTab = appStore.pendingInboxTab;
-
-    if (inboxTab && appStore.overview && appStore.route === "chat") {
-      appStore.pendingInboxTab = null;
-      openInboxModal(navCtx, { initialTab: inboxTab });
-    }
-  });
 
   onMount(() => {
     const destroyStore = appStore.init();

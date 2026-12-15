@@ -8,7 +8,12 @@ export interface BriefingItem {
   severity: string;
   subject: string;
   title: string;
+  brief_line: string;
   summary: string;
+  suggested_action: string;
+  briefing_state: string;
+  next_check_at: string;
+  check_count: number;
   status: string;
   channel_id: string;
   topic_id: string;
@@ -26,6 +31,7 @@ export interface BriefingGroup {
   label: string;
   items: BriefingItem[];
   openCount: number;
+  actionCount: number;
 }
 
 export interface PartitionedBriefing {
@@ -41,6 +47,62 @@ export function isBriefingItemActed(item: BriefingItem) {
   return Boolean(item.topic_id) || st !== 'open';
 }
 
+function isGenericGroupValue(val: string) {
+  const lower = val.toLowerCase();
+
+  return !val || lower === 'other' || lower === 'general';
+}
+
+function isInboxReviewItem(titleLower: string, categoryLower: string, groupKeyLower: string) {
+  return (
+    titleLower.startsWith('inbox item needs review') ||
+    categoryLower === 'inbox_review' ||
+    groupKeyLower === 'inbox_review'
+  );
+}
+
+function isSlackItem(title: string, subjectLower: string, groupKeyLower: string) {
+  return (
+    subjectLower.startsWith('slack:') ||
+    groupKeyLower.startsWith('conv:slack') ||
+    /^slack\s+(mention|dm|message|reaction)\b/i.test(title)
+  );
+}
+
+function normalizeGroupFields(raw: {
+  category: string;
+  title: string;
+  subject: string;
+  groupKey: string;
+  groupLabel: string;
+}) {
+  const titleLower = raw.title.trim().toLowerCase();
+  const subjectLower = raw.subject.trim().toLowerCase();
+  let category = raw.category.trim() || 'other';
+  let groupKey = raw.groupKey.trim();
+  let groupLabel = raw.groupLabel.trim();
+
+  if (isInboxReviewItem(titleLower, category.toLowerCase(), groupKey.toLowerCase())) {
+    category = 'inbox_review';
+    groupKey = isGenericGroupValue(groupKey) ? 'inbox_review' : groupKey;
+    groupLabel = isGenericGroupValue(groupLabel) ? 'Inbox Review' : groupLabel;
+
+    return { category, groupKey, groupLabel };
+  }
+
+  if (isSlackItem(raw.title, subjectLower, groupKey.toLowerCase())) {
+    category = 'slack';
+    groupKey = isGenericGroupValue(groupKey) ? 'slack' : groupKey;
+    groupLabel = isGenericGroupValue(groupLabel) ? 'Slack' : groupLabel;
+  }
+
+  return { category, groupKey, groupLabel };
+}
+
+export function briefLineForItem(item: Pick<BriefingItem, 'brief_line' | 'title'>) {
+  return (item.brief_line || item.title).trim() || item.title;
+}
+
 export function decodeBriefingItem(
   raw: JsonObject,
   overrides: Record<string, Partial<BriefingItem> | undefined>
@@ -52,20 +114,37 @@ export function decodeBriefingItem(
   }
 
   const override = overrides[digestId];
+  const rawTitle = getStringProp(raw, 'title') || digestId;
+  const rawSubject = getStringProp(raw, 'subject');
+
+  const norm = normalizeGroupFields({
+    category: getStringProp(raw, 'category') || 'digest',
+    title: rawTitle,
+    subject: rawSubject,
+    groupKey: getStringProp(raw, 'group_key'),
+    groupLabel: getStringProp(raw, 'group_label'),
+  });
+
+  const checkRaw = Number(raw.check_count ?? 0);
 
   return {
     digest_id: digestId,
-    category: getStringProp(raw, 'category') || 'digest',
+    category: norm.category,
     severity: getStringProp(raw, 'severity'),
-    subject: getStringProp(raw, 'subject'),
-    title: getStringProp(raw, 'title') || digestId,
+    subject: rawSubject,
+    title: rawTitle,
+    brief_line: getStringProp(raw, 'brief_line'),
     summary: getStringProp(raw, 'summary'),
+    suggested_action: getStringProp(raw, 'suggested_action'),
+    briefing_state: getStringProp(raw, 'briefing_state'),
+    next_check_at: getStringProp(raw, 'next_check_at'),
+    check_count: Number.isFinite(checkRaw) ? checkRaw : 0,
     status: override?.status ?? (getStringProp(raw, 'status') || 'open'),
     channel_id: override?.channel_id ?? (getStringProp(raw, 'channel_id') || 'general'),
     topic_id: override?.topic_id ?? getStringProp(raw, 'topic_id'),
     topic_slug: override?.topic_slug ?? getStringProp(raw, 'topic_slug'),
-    group_key: getStringProp(raw, 'group_key'),
-    group_label: getStringProp(raw, 'group_label'),
+    group_key: norm.groupKey,
+    group_label: norm.groupLabel,
     urgency: getStringProp(raw, 'urgency'),
     ignore_item_target: getStringProp(raw, 'ignore_item_target'),
     ignore_source_target: getStringProp(raw, 'ignore_source_target'),
@@ -73,14 +152,26 @@ export function decodeBriefingItem(
   } satisfies BriefingItem;
 }
 
-function isActionUrgent(item: BriefingItem) {
-  if (item.urgency.trim().toLowerCase() === 'action') {
-    return true;
-  }
-
+function isPinnedUrgent(item: BriefingItem) {
   const sev = item.severity.trim().toLowerCase();
 
-  return sev === 'critical' || sev === 'error' || sev === 'high';
+  return sev === 'critical' || sev === 'error';
+}
+
+function isActionOrNeedsInput(item: BriefingItem) {
+  const urg = item.urgency.trim().toLowerCase();
+  const sev = item.severity.trim().toLowerCase();
+  const bst = item.briefing_state.trim().toLowerCase();
+
+  return (
+    urg === 'action' ||
+    sev === 'critical' ||
+    sev === 'error' ||
+    sev === 'warn' ||
+    sev === 'warning' ||
+    sev === 'high' ||
+    bst === 'needs_input'
+  );
 }
 
 function fallbackGroupKey(item: BriefingItem) {
@@ -114,7 +205,7 @@ export function partitionBriefingItems(items: BriefingItem[]) {
   const groupMap = new Map<string, BriefingGroup>();
 
   for (const item of items) {
-    if (isActionUrgent(item)) {
+    if (isPinnedUrgent(item)) {
       actionItems.push(item);
       continue;
     }
@@ -128,6 +219,7 @@ export function partitionBriefingItems(items: BriefingItem[]) {
         label: fallbackGroupLabel(item),
         items: [],
         openCount: 0,
+        actionCount: 0,
       };
       groupMap.set(key, group);
     }
@@ -137,9 +229,17 @@ export function partitionBriefingItems(items: BriefingItem[]) {
     if (!isBriefingItemActed(item)) {
       group.openCount += 1;
     }
+
+    if (isActionOrNeedsInput(item)) {
+      group.actionCount += 1;
+    }
   }
 
   const groups = [...groupMap.values()].sort((a, b) => {
+    if (b.actionCount !== a.actionCount) {
+      return b.actionCount - a.actionCount;
+    }
+
     if (b.openCount !== a.openCount) {
       return b.openCount - a.openCount;
     }
@@ -159,23 +259,40 @@ export function partitionBriefingItems(items: BriefingItem[]) {
   } satisfies PartitionedBriefing;
 }
 
+function textOrEmpty(val: string | undefined) {
+  return val ?? '';
+}
+
 export function liveItemToBriefingItem(item: LiveBriefingItem) {
+  const norm = normalizeGroupFields({
+    category: item.category || 'other',
+    title: item.title || item.digest_id,
+    subject: textOrEmpty(item.subject),
+    groupKey: item.group_key || item.category || 'other',
+    groupLabel: item.group_label || item.category || 'Updates',
+  });
+
   return {
     digest_id: item.digest_id,
-    category: item.category || 'other',
+    category: norm.category,
     severity: item.severity || 'info',
-    subject: item.subject || '',
+    subject: textOrEmpty(item.subject),
     title: item.title || item.digest_id,
-    summary: item.summary || '',
+    brief_line: textOrEmpty(item.brief_line),
+    summary: textOrEmpty(item.summary),
+    suggested_action: textOrEmpty(item.suggested_action),
+    briefing_state: textOrEmpty(item.briefing_state),
+    next_check_at: textOrEmpty(item.next_check_at),
+    check_count: item.check_count ?? 0,
     status: 'open',
     channel_id: item.channel_id || 'general',
     topic_id: '',
     topic_slug: '',
-    group_key: item.group_key || item.category || 'other',
-    group_label: item.group_label || item.category || 'Updates',
+    group_key: norm.groupKey || 'other',
+    group_label: norm.groupLabel || 'Updates',
     urgency: item.urgency || 'fyi',
-    ignore_item_target: item.ignore_item_target || '',
-    ignore_source_target: item.ignore_source_target || '',
+    ignore_item_target: textOrEmpty(item.ignore_item_target),
+    ignore_source_target: textOrEmpty(item.ignore_source_target),
     hold_until: '',
   } satisfies BriefingItem;
 }
@@ -242,6 +359,30 @@ export function formatBriefingExpiryHint(iso: string | undefined, now: number) {
   }
 
   return `exp ${Math.ceil(mins / 60)}h`;
+}
+
+export function formatBriefingNextCheckHint(iso: string | undefined, now: number) {
+  if (!iso) {
+    return '';
+  }
+
+  const ms = Date.parse(iso);
+
+  if (!Number.isFinite(ms)) {
+    return '';
+  }
+
+  const mins = Math.max(0, Math.ceil((ms - now) / 60_000));
+
+  if (mins <= 1) {
+    return 'check due';
+  }
+
+  if (mins < 60) {
+    return `recheck ${mins}m`;
+  }
+
+  return `recheck ${Math.ceil(mins / 60)}h`;
 }
 
 export function formatBriefingSummaryText(counts: LiveBriefingCounts) {

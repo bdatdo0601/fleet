@@ -385,69 +385,6 @@ func triageGroupHasUrgentCard(group []resolvedTriageCard) bool {
 	return false
 }
 
-func formatBriefingGroupLabel(groupKey string, it DigestItem) string {
-	if repo := strings.TrimSpace(it.Repo); repo != "" {
-		if _, short, ok := strings.Cut(repo, "/"); ok && short != "" {
-			return short
-		}
-		return repo
-	}
-	if strings.HasPrefix(groupKey, "conv:") {
-		parts := strings.Split(groupKey, ":")
-		if len(parts) >= 2 && parts[1] != "" {
-			switch parts[1] {
-			case "imessage":
-				return "iMessage"
-			case "slack":
-				return "Slack"
-			case "signal":
-				return "Signal"
-			case "discord":
-				return "Discord"
-			}
-		}
-	}
-	if strings.HasPrefix(groupKey, "session:") {
-		return "Agent Sessions"
-	}
-	switch strings.ToLower(strings.TrimSpace(it.Category)) {
-	case "github":
-		return "GitHub"
-	case "slack":
-		return "Slack"
-	case "signal":
-		return "Signal"
-	case "imessage":
-		return "iMessage"
-	case "email", "gmail":
-		return "Email"
-	case "agent":
-		return "Agent Sessions"
-	case "infra":
-		return "Infra"
-	case "cron", "job":
-		return "Scheduled Jobs"
-	default:
-		return "Updates"
-	}
-}
-
-func deriveBriefingGroupMeta(it DigestItem, dec triageDecisionItem) (groupKey, groupLabel, urgency string) {
-	groupKey = cmp.Or(normalizeLLMGroupKey(dec.GroupKey), deriveDeterministicGroupKey(it), strings.ToLower(strings.TrimSpace(it.Category)), "other")
-	groupLabel = formatBriefingGroupLabel(groupKey, it)
-	sev := strings.ToLower(strings.TrimSpace(it.Severity))
-	rawUrg := strings.ToLower(strings.TrimSpace(dec.Urgency))
-	switch {
-	case sev == "critical" || sev == "error" || sev == "warn" || rawUrg == "action":
-		urgency = "action"
-	case rawUrg == "fyi":
-		urgency = "fyi"
-	default:
-		urgency = "fyi"
-	}
-	return groupKey, groupLabel, urgency
-}
-
 func buildTriageBriefingItemsAndContent(group []resolvedTriageCard, chID, mode string, trusted bool) (header, body string, widgetItems []map[string]any) {
 	widgetItems = make([]map[string]any, 0, len(group))
 	for _, g := range group {
@@ -550,26 +487,31 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 	var committedGroup []resolvedTriageCard
 	for _, g := range group {
 		groupKey, groupLabel, urgency := deriveBriefingGroupMeta(g.Item, g.Decision)
-		ttl := briefingFYITTL
-		if urgency == "action" {
-			ttl = briefingActionTTL
+		briefLine := cmp.Or(strings.TrimSpace(g.Decision.BriefLine), strings.TrimSpace(g.Decision.Title), g.Item.Title)
+		suggestedAction := strings.TrimSpace(g.Decision.SuggestedAction)
+		briefState := "active"
+		if suggestedAction != "" {
+			briefState = "proactive_ready"
 		}
-		expiresAt := formatTimerUTC(now.UTC().Add(ttl))
+		nextCheckAt := computeBriefingNextCheckAt(now, 0, briefState)
 		updated, committed, cErr := e.store.CommitDigestTriageDecision(g.Item.ID, g.Item.Revision, TriageDigestUpdate{
-			Status:             DigestStatusNotified,
-			SuggestedChannel:   chID,
-			EscalatedChannel:   chID,
-			Title:              g.Decision.Title,
-			Summary:            g.Decision.Summary,
-			TriageNote:         cmp.Or(g.Decision.TriageNote, "Surfaced in Triage Briefing"),
-			BriefingGroupKey:   groupKey,
-			BriefingGroupLabel: groupLabel,
-			BriefingUrgency:    urgency,
-			BriefingExpiresAt:  expiresAt,
-			ReviewedEventCount: g.Item.EventCount,
-			ReadSource:         "triage",
-			DispositionReason:  "triage_direct_notify",
-			NowISO:             nowISO,
+			Status:                  DigestStatusNotified,
+			SuggestedChannel:        chID,
+			EscalatedChannel:        chID,
+			Title:                   g.Decision.Title,
+			Summary:                 g.Decision.Summary,
+			TriageNote:              cmp.Or(g.Decision.TriageNote, "Surfaced in Triage Briefing"),
+			BriefingGroupKey:        groupKey,
+			BriefingGroupLabel:      groupLabel,
+			BriefingUrgency:         urgency,
+			BriefingLine:            briefLine,
+			BriefingSuggestedAction: suggestedAction,
+			BriefingNextCheckAt:     nextCheckAt,
+			BriefingState:           briefState,
+			ReviewedEventCount:      g.Item.EventCount,
+			ReadSource:              "triage",
+			DispositionReason:       "triage_direct_notify",
+			NowISO:                  nowISO,
 		})
 		if cErr != nil {
 			continue

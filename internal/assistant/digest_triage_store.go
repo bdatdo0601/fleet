@@ -144,6 +144,11 @@ func migrateDigestSchema(db *sql.DB) error {
 		{"briefing_group_label", "TEXT NOT NULL DEFAULT ''"},
 		{"briefing_urgency", "TEXT NOT NULL DEFAULT ''"},
 		{"briefing_expires_at", "TEXT NOT NULL DEFAULT ''"},
+		{"briefing_line", "TEXT NOT NULL DEFAULT ''"},
+		{"briefing_suggested_action", "TEXT NOT NULL DEFAULT ''"},
+		{"briefing_next_check_at", "TEXT NOT NULL DEFAULT ''"},
+		{"briefing_check_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"briefing_state", "TEXT NOT NULL DEFAULT ''"},
 		{"bindings_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"untrusted_events_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"triage_tier", "TEXT NOT NULL DEFAULT 'fast'"},
@@ -381,7 +386,7 @@ func (s *Store) ListRecentBriefingDigestItems(channelID, sinceISO string, limit 
 	return queryStoreRows(s, scanDigestItem,
 		`SELECT d.id, d.category, d.suggested_channel, d.subject, d.title, d.summary, d.bullets_json, d.event_ids_json,
 		        d.event_count, d.session_id, d.repo, d.severity, d.status, d.read_at, d.read_source, d.escalated_channel, d.escalated_topic_id, d.escalated_inbox_id, d.disposition_reason,
-		        d.trusted, d.reviewed_event_count, d.last_reviewed_at, d.hold_until, d.hold_count, d.defer_wait_for, d.defer_on_timeout, d.triage_note, d.briefing_message_id, d.briefing_group_key, d.briefing_group_label, d.briefing_urgency, d.briefing_expires_at, d.bindings_json, d.untrusted_events_json,
+		        d.trusted, d.reviewed_event_count, d.last_reviewed_at, d.hold_until, d.hold_count, d.defer_wait_for, d.defer_on_timeout, d.triage_note, d.briefing_message_id, d.briefing_group_key, d.briefing_group_label, d.briefing_urgency, d.briefing_expires_at, d.briefing_line, d.briefing_suggested_action, d.briefing_next_check_at, d.briefing_check_count, d.briefing_state, d.bindings_json, d.untrusted_events_json,
 		        d.triage_tier, d.first_unreviewed_at, d.settle_until, d.revision, d.reviewed_revision, d.created_at, d.updated_at
 		 FROM assistant_digest_items d
 		 JOIN assistant_messages m ON m.id = d.briefing_message_id
@@ -394,28 +399,33 @@ func (s *Store) ListRecentBriefingDigestItems(channelID, sinceISO string, limit 
 
 // TriageDigestUpdate describes the outcome fields persisted for a digest item after a triage pass or user action.
 type TriageDigestUpdate struct {
-	Status             string
-	SuggestedChannel   string
-	EscalatedChannel   string
-	EscalatedTopicID   string
-	EscalatedInboxID   int64
-	Title              string
-	Summary            string
-	TriageNote         string
-	HoldUntil          *string
-	DeferWaitFor       *string
-	DeferOnTimeout     *string
-	IncrementHoldCount bool
-	ClearDefer         bool
-	ReviewedEventCount int
-	BriefingMessageID  int64
-	BriefingGroupKey   string
-	BriefingGroupLabel string
-	BriefingUrgency    string
-	BriefingExpiresAt  string
-	ReadSource         string
-	DispositionReason  string
-	NowISO             string
+	Status                  string
+	SuggestedChannel        string
+	EscalatedChannel        string
+	EscalatedTopicID        string
+	EscalatedInboxID        int64
+	Title                   string
+	Summary                 string
+	TriageNote              string
+	HoldUntil               *string
+	DeferWaitFor            *string
+	DeferOnTimeout          *string
+	IncrementHoldCount      bool
+	ClearDefer              bool
+	ReviewedEventCount      int
+	BriefingMessageID       int64
+	BriefingGroupKey        string
+	BriefingGroupLabel      string
+	BriefingUrgency         string
+	BriefingExpiresAt       string
+	BriefingLine            string
+	BriefingSuggestedAction string
+	BriefingNextCheckAt     string
+	IncrementCheckCount     bool
+	BriefingState           string
+	ReadSource              string
+	DispositionReason       string
+	NowISO                  string
 }
 
 // CommitDigestTriageDecision atomically commits a triage/user disposition guarded by expectedRevision CAS.
@@ -473,6 +483,7 @@ func (s *Store) CommitDigestTriageDecision(id string, expectedRevision int, upd 
 		     hold_until = ?, hold_count = ?, defer_wait_for = ?, defer_on_timeout = ?,
 		     reviewed_event_count = ?, reviewed_revision = ?, last_reviewed_at = ?,
 		     briefing_message_id = ?, briefing_group_key = ?, briefing_group_label = ?, briefing_urgency = ?, briefing_expires_at = ?,
+		     briefing_line = ?, briefing_suggested_action = ?, briefing_next_check_at = ?, briefing_check_count = ?, briefing_state = ?,
 		     disposition_reason = ?, read_at = ?, read_source = ?,
 		     first_unreviewed_at = ?, settle_until = ?, updated_at = ?
 		 WHERE id = ?`,
@@ -481,6 +492,7 @@ func (s *Store) CommitDigestTriageDecision(id string, expectedRevision int, upd 
 		cur.HoldUntil, cur.HoldCount, cur.DeferWaitFor, cur.DeferOnTimeout,
 		cur.ReviewedEventCount, cur.ReviewedRevision, cur.LastReviewedAt,
 		cur.BriefingMessageID, cur.BriefingGroupKey, cur.BriefingGroupLabel, cur.BriefingUrgency, cur.BriefingExpiresAt,
+		cur.BriefingLine, cur.BriefingSuggestedAction, cur.BriefingNextCheckAt, cur.BriefingCheckCount, cur.BriefingState,
 		cur.DispositionReason, cur.ReadAt, cur.ReadSource,
 		cur.FirstUnreviewedAt, cur.SettleUntil, cur.UpdatedAt, cur.ID,
 	); uErr != nil {
@@ -510,92 +522,6 @@ func (s *Store) PruneOldDigestItems(cutoffISO string) error {
 	}
 	_, err := s.db.Exec(`DELETE FROM assistant_read_receipts WHERE kind = 'digest' AND read_at < ?`, cutoffISO)
 	return err
-}
-
-func (e *Engine) resolveOpenDigestsAsHandled(
-	items []DigestItem,
-	match func(DigestItem) bool,
-	note, defaultNote, readSource, reason string,
-	now time.Time,
-) int {
-	nowISO := formatTimerUTC(now.UTC())
-	resolved := 0
-	reasonText := cmp.Or(strings.TrimSpace(note), defaultNote)
-	for _, it := range items {
-		if !match(it) {
-			continue
-		}
-		if _, uErr := e.store.UpdateDigestItemTriage(it.ID, TriageDigestUpdate{
-			Status:             DigestStatusHandled,
-			TriageNote:         reasonText,
-			ReviewedEventCount: it.EventCount,
-			ReadSource:         readSource,
-			DispositionReason:  reason,
-			NowISO:             nowISO,
-		}); uErr == nil {
-			resolved++
-			_, _ = e.store.RecordEventDecision(EventDecision{
-				DigestID:  it.ID,
-				Stage:     DecisionStageUser,
-				Outcome:   DigestStatusHandled,
-				ActorType: ActorTypeSystem,
-				ActorID:   reason,
-				Reason:    reasonText,
-				ChannelID: it.SuggestedChannel,
-				CreatedAt: nowISO,
-			})
-			e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "handled", "id": it.ID}})
-		}
-	}
-	if resolved > 0 {
-		e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "digest", "action": "handled"}})
-	}
-	return resolved
-}
-
-func (e *Engine) resolveOpenDigestBySession(sid, note string, now time.Time) {
-	cleanSID := strings.TrimSpace(sid)
-	if e == nil || e.store == nil || cleanSID == "" {
-		return
-	}
-	items, err := e.store.ListDigestItems(DigestStatusOpen, "agent", "", 100)
-	if err != nil {
-		return
-	}
-	e.resolveOpenDigestsAsHandled(
-		items,
-		func(it DigestItem) bool {
-			return strings.EqualFold(strings.TrimSpace(it.SessionID), cleanSID) ||
-				strings.EqualFold(strings.TrimSpace(it.Subject), cleanSID)
-		},
-		note,
-		"Agent session transitioned",
-		"agent_resolved",
-		"agent_transition",
-		now,
-	)
-}
-
-func (e *Engine) resolveUnreadDigestBySubject(subject, note string, now time.Time) int {
-	cleanSubj := strings.TrimSpace(subject)
-	if e == nil || e.store == nil || cleanSubj == "" {
-		return 0
-	}
-	items, err := e.store.ListDigestItems(DigestStatusOpen, "", "", 100)
-	if err != nil {
-		return 0
-	}
-	return e.resolveOpenDigestsAsHandled(
-		items,
-		func(it DigestItem) bool {
-			return strings.EqualFold(strings.TrimSpace(it.Subject), cleanSubj)
-		},
-		note,
-		"Resolved by incoming completion/merge",
-		"ops_resolved",
-		"ops_resolution",
-		now,
-	)
 }
 
 // GetLatestChannelMessage returns the newest message in (channelID, contextEpoch) across all topics, or nil if none.
@@ -714,6 +640,21 @@ func applyDigestBriefingMeta(cur *DigestItem, upd TriageDigestUpdate) {
 	}
 	if bx := strings.TrimSpace(upd.BriefingExpiresAt); bx != "" {
 		cur.BriefingExpiresAt = bx
+	}
+	if bl := strings.TrimSpace(upd.BriefingLine); bl != "" {
+		cur.BriefingLine = truncateText(bl, 140)
+	}
+	if bsa := strings.TrimSpace(upd.BriefingSuggestedAction); bsa != "" {
+		cur.BriefingSuggestedAction = truncateText(bsa, 240)
+	}
+	if bn := strings.TrimSpace(upd.BriefingNextCheckAt); bn != "" {
+		cur.BriefingNextCheckAt = bn
+	}
+	if upd.IncrementCheckCount {
+		cur.BriefingCheckCount++
+	}
+	if bs := strings.ToLower(strings.TrimSpace(upd.BriefingState)); bs != "" {
+		cur.BriefingState = bs
 	}
 	if r := strings.TrimSpace(upd.DispositionReason); r != "" {
 		cur.DispositionReason = truncateText(r, 120)

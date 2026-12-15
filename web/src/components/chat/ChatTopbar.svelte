@@ -5,7 +5,6 @@
   import { shortModelName } from '../../lib/chat/stream';
   import { resolveTopicTone, type TopicRecord, topicDotClass } from '../../lib/chat/topics';
   import { DETAIL_VISIBILITY_OPTIONS } from '../../lib/chat/work';
-  import { appStore } from '../../lib/stores/app.svelte';
   import SvgIcon from '../SvgIcon.svelte';
 
   interface Props {
@@ -36,6 +35,7 @@
     onRevokeAuthGrant: () => void;
     onClearFocusedTopic: () => void;
     onToggleFocusedTopicDone: (topicId: string, nextStatus: string) => void;
+    onToggleTopicApprovalPolicy?: (topicId: string, nextPolicy: 'auto' | 'require_approval') => void;
   }
 
   let {
@@ -66,6 +66,7 @@
     onRevokeAuthGrant,
     onClearFocusedTopic,
     onToggleFocusedTopicDone,
+    onToggleTopicApprovalPolicy,
   }: Props = $props();
 
   const MODEL_CHOICES = [
@@ -123,13 +124,11 @@
     s.channels.filter((ch) => ch.id !== 'events' && ch.id !== s.activeChannel && Number(ch.attention_count || 0) > 0)
   );
 
-  const overviewInboxCount = $derived.by(() => {
-    const asst = appStore.overview?.assistant;
-
-    return asst ? Math.max(0, Number(asst.attention_count || 0)) : 0;
-  });
-
   const effectiveJobsCount = $derived(Math.max(0, Number(schedulesBadgeCount ?? 0)));
+
+  const briefingTotalCount = $derived(
+    briefingBadge.count > 0 ? briefingBadge.count : drawerSummary.count
+  );
 
   const hostGrantLabel = $derived.by(() => {
     if (s.activeAuthGrants.length === 0) {
@@ -228,69 +227,27 @@
   </div>
 
   <div class="flex flex-nowrap items-center min-w-0 flex-none justify-end gap-1">
-    {#if onToggleBriefing}
-      <button
-        type="button"
-        class={`${ACTION_BTN_CLS}${s.drawerOpen && s.drawerTab === 'briefing' ? ' bg-accent-soft text-accent-text' : ''}`}
-        title="Live Briefing drawer (⌘⇧B / Ctrl+Shift+B)"
-        aria-label="Live Briefing drawer"
-        aria-expanded={s.drawerOpen && s.drawerTab === 'briefing' ? 'true' : 'false'}
-        onclick={onToggleBriefing}
-      >
-        <span
-          class={briefingBadge.actionCount > 0
-            ? 'topic-dot topic-dot-needs'
-            : briefingBadge.count > 0
-              ? 'topic-dot topic-dot-open'
-              : 'hidden'}
-        ></span>
-        <SvgIcon paths={['M4 6h16', 'M4 12h10', 'M4 18h14', 'M18 11v6']} className="w-[15px] h-[15px] flex-none" />
-        <span class="max-[640px]:hidden">Briefing</span>
-        <span class={briefingBadge.count > 0 ? COUNT_PILL_CLS : 'hidden'}>
-          {briefingBadge.count > 0 ? String(briefingBadge.count) : ''}
-        </span>
-      </button>
-    {/if}
-
-    <button
-      type="button"
-      class={ACTION_BTN_CLS}
-      title="Attention Inbox & Digest (⌘⇧I / Ctrl+Shift+I)"
-      aria-label="Inbox & Digest"
-      onclick={onOpenInbox}
-    >
-      <SvgIcon paths={['M4 4h16v12H5.17L4 17.17V4z', 'M8 10h8', 'M8 14h5']} className="w-[15px] h-[15px] flex-none" />
-      <span class="max-[640px]:hidden">Inbox</span>
-      <span class={overviewInboxCount > 0 ? COUNT_PILL_CLS : 'hidden'}>
-        {overviewInboxCount > 0 ? String(overviewInboxCount) : ''}
-      </span>
-    </button>
-
     <button
       type="button"
       class={`${ACTION_BTN_CLS}${s.drawerOpen ? ' bg-accent-soft text-accent-text' : ''}`}
-      title="Toggle Topics, Sessions & Scheduled Jobs drawer (⌘J / Ctrl+J)"
-      aria-label="Topics and Sessions drawer"
+      title="Live Briefing & Drawer (⌘⇧B / ⌘J)"
+      aria-label="Live Briefing drawer"
       aria-expanded={s.drawerOpen ? 'true' : 'false'}
-      onclick={onToggleDrawer}
+      onclick={() => (onToggleBriefing ? onToggleBriefing() : onToggleDrawer())}
     >
       <span
-        class={drawerSummary.tone === 'needs'
+        class={briefingBadge.actionCount > 0 || drawerSummary.tone === 'needs'
           ? 'topic-dot topic-dot-needs'
           : drawerSummary.tone === 'running'
             ? 'topic-dot topic-dot-running'
-            : drawerSummary.tone === 'open'
+            : briefingTotalCount > 0
               ? 'topic-dot topic-dot-open'
               : 'hidden'}
       ></span>
-      <SvgIcon paths={['M8 6h13', 'M8 12h13', 'M8 18h13', 'M3 6h.01', 'M3 12h.01', 'M3 18h.01']} className="w-[15px] h-[15px] flex-none" />
-      <span class="max-[640px]:hidden">Drawer</span>
-      <span
-        class={drawerSummary.count > 0
-          ? 'inline-flex items-center justify-center min-w-4 h-4 px-1 rounded-full bg-surface-alt border border-border text-text-muted text-[10px] font-semibold leading-none'
-          : 'hidden'}
-      >
-        {drawerSummary.count > 0 ? String(drawerSummary.count) : ''}
+      <SvgIcon paths={['M4 6h16', 'M4 12h10', 'M4 18h14', 'M18 11v6']} className="w-[15px] h-[15px] flex-none" />
+      <span class="max-[640px]:hidden">Briefing</span>
+      <span class={briefingTotalCount > 0 ? COUNT_PILL_CLS : 'hidden'}>
+        {briefingTotalCount > 0 ? String(briefingTotalCount) : ''}
       </span>
     </button>
 
@@ -406,7 +363,7 @@
         <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onOpenJobsTab(); }}>
           <SvgIcon paths={['M12 22c5.5 0 10-4.5 10-10S17.5 2 12 2 2 6.5 2 12s4.5 10 10 10z', 'M12 6v6l4 2']} className="w-[15px] h-[15px] flex-none" />
           <span>Scheduled Jobs</span>
-          <span class={effectiveJobsCount > 0 ? `${COUNT_PILL_CLS} ml-auto` : 'hidden'}>
+          <span class={effectiveJobsCount > 0 ? 'ml-auto text-[11px] font-mono text-text-muted' : 'hidden'}>
             {effectiveJobsCount > 0 ? String(effectiveJobsCount) : ''}
           </span>
         </button>
@@ -465,6 +422,7 @@
 
 {#if activeTopicObj}
   {@const isArchived = activeTopicObj.status === 'archived' || activeTopicObj.status === 'done'}
+  {@const requiresApproval = activeTopicObj.approval_policy === 'require_approval'}
   <div
     class={`flex-none flex flex-nowrap items-center justify-between gap-2 max-[640px]:gap-[6px] min-w-0 py-[6px] px-[14px] max-[640px]:pr-[max(8px,env(safe-area-inset-right))] max-[640px]:pl-[max(8px,env(safe-area-inset-left))] bg-accent-soft border-b border-border overflow-hidden [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_11%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_14%,var(--surface))] [&[data-topic-tone]]:border-l-4 [&[data-topic-tone]]:border-l-topic-accent [&[data-topic-tone]]:border-b-[color-mix(in_srgb,var(--topic-accent)_32%,var(--border))]${s.drawerOpen ? ' min-[1100px]:mr-[var(--chat-drawer-w,360px)]' : ''}`}
     data-topic-tone={String(resolveTopicTone(activeTopicObj.id))}
@@ -477,6 +435,22 @@
       </code>
     </div>
     <div class="flex items-center gap-[6px] flex-nowrap flex-none">
+      {#if onToggleTopicApprovalPolicy}
+        <button
+          type="button"
+          role="switch"
+          aria-checked={requiresApproval ? 'true' : 'false'}
+          class={`btn btn-sm ${requiresApproval ? 'border-warn text-warn-text bg-warn-soft' : ''}`}
+          title="Require approval before tool execution on this topic"
+          onclick={() =>
+            onToggleTopicApprovalPolicy(
+              activeTopicObj.id,
+              requiresApproval ? 'auto' : 'require_approval'
+            )}
+        >
+          {requiresApproval ? 'Approval: On' : 'Require approval'}
+        </button>
+      {/if}
       <button type="button" class="btn btn-sm" onclick={onClearFocusedTopic}>All messages</button>
       <button type="button" class="btn btn-sm" onclick={() => onToggleFocusedTopicDone(activeTopicObj.id, isArchived ? 'ongoing' : 'done')}>
         {isArchived ? 'Reopen' : '✓ Done'}

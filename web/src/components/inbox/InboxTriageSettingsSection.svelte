@@ -340,6 +340,11 @@
             <input {id} type="text" placeholder="e.g. openrouter/anthropic/claude-haiku-4.5" bind:value={form.evTriageModel} />
           {/snippet}
         </Field>
+        <Field label="Briefing Model" hint="Blank defaults to thinkingmachines/inkling-2-small">
+          {#snippet children(id)}
+            <input {id} type="text" placeholder="thinkingmachines/inkling-2-small" bind:value={form.evTriageBriefingModel} />
+          {/snippet}
+        </Field>
       </div>
 
       <Field label="Scheduled Briefing Times (comma-separated HH:MM)" hint="Triggers a full Triage briefing mode sweep at these times">

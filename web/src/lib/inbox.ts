@@ -23,7 +23,7 @@ export interface InboxViewTab {
 
 export const INBOX_VIEW_TABS: InboxViewTab[] = [
   { id: 'stream', label: 'Inbox' },
-  { id: 'queue', label: 'Queue' },
+  { id: 'queue', label: 'Workers' },
 ];
 
 export interface InboxRouteTarget {
@@ -36,6 +36,7 @@ export interface InboxRouteTarget {
 export function parseInboxRouteTarget(rawTab = '') {
   switch (rawTab.trim().toLowerCase()) {
     case 'queue':
+    case 'workers':
       return {
         view: 'queue',
         typeFilter: 'all',

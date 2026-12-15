@@ -513,7 +513,13 @@ describe('ChatView integration', () => {
     await renderChatShell();
     await screen.findByText(/Short-term thread in #general is empty/);
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Topics and Sessions drawer' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Live Briefing drawer' }));
+    expect(screen.getByRole('tab', { name: /Briefing/i })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /Topics/i })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /Sessions/i })).toBeTruthy();
+    expect(screen.queryByRole('tab', { name: /Jobs/i })).toBeNull();
+
+    await fireEvent.click(screen.getByRole('tab', { name: /Topics/i }));
     await screen.findByText('Alpha Deploy');
     await screen.findByText('Beta Billing');
 
@@ -632,7 +638,8 @@ describe('ChatView integration', () => {
     expect(spawnReq.harness).toBe('claude');
     await screen.findByText('ci-audit');
 
-    await fireEvent.click(screen.getByRole('tab', { name: /Jobs/i }));
+    await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Scheduled Jobs/ }));
     await screen.findByText('daily-standup');
 
     const scheduleFilters = screen.getByRole('group', { name: 'Filter schedules by kind' });
@@ -667,7 +674,9 @@ describe('ChatView integration', () => {
     timersList = [...timersList, newTimer];
     const createTimerPromise = mockPostJson('/v1/assistant/timers', { timer: newTimer });
 
-    await fireEvent.click(screen.getByTitle('Create a new scheduled timer'));
+    await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Scheduled Jobs/ }));
+    await fireEvent.click(await screen.findByTitle('Create a new scheduled timer'));
 
     await screen.findByText('New Scheduled Timer');
     await fireEvent.input(screen.getByPlaceholderText('e.g. weekly-brag'), {
@@ -686,6 +695,8 @@ describe('ChatView integration', () => {
     expect(createTimerReq.schedule_kind).toBe('cron');
     await screen.findByText('Scheduled timer "weekly-brag"');
 
+    await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Scheduled Jobs/ }));
     const watchTitle = await screen.findByText('Watch: demo-agent');
     const watchCard = watchTitle.closest('article');
     expect(watchCard).toBeTruthy();
@@ -703,7 +714,8 @@ describe('ChatView integration', () => {
 
     await fireEvent.click(within(watchCard).getByRole('button', { name: 'Delete' }));
     const confirmDialog = await screen.findByRole('dialog', { name: 'Delete Watch' });
-    await fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Delete' }));
+    const confirmBtns = within(confirmDialog).getAllByRole('button', { name: 'Delete' });
+    await fireEvent.click(confirmBtns[confirmBtns.length - 1]);
 
     await deleteWatchPromise;
     await screen.findByText('Deleted "Watch: demo-agent"');
@@ -1127,7 +1139,8 @@ describe('ChatView integration', () => {
     expect(screen.getByRole('option', { name: /\[#work\] Work Alert/ })).toBeTruthy();
     await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Topics and Sessions drawer' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Live Briefing drawer' }));
+    await fireEvent.click(screen.getByRole('tab', { name: /Topics/i }));
     await screen.findAllByText('General Alert');
     await screen.findByText('Work Alert');
 
@@ -1176,7 +1189,8 @@ describe('ChatView integration', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Tidy' }));
     await tidyPromise;
 
-    await fireEvent.click(screen.getByRole('tab', { name: /Jobs/i }));
+    await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Scheduled Jobs/ }));
     await screen.findByText('Topic Lifecycle');
 
     const runNowPromise = mockPostJson('/v1/assistant/topics/tidy', {
