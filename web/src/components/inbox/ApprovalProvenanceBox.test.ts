@@ -41,6 +41,21 @@ describe('ApprovalProvenanceBox', () => {
           hitl_effect_class: 'external_effect',
           hitl_reason: 'untrusted_external_effect',
           hitl_rule: 'external_mcp:external=ask',
+          hitl_scorecard: {
+            score: 15,
+            band: 'ask',
+            auto_min: 80,
+            ask_below: 20,
+            factors: [
+              { key: 'actor', label: 'Untrusted actor', delta: -30, reason: 'untrusted_actor' },
+              {
+                key: 'blast_radius',
+                label: 'External effect',
+                delta: -25,
+                reason: 'external_effect_action',
+              },
+            ],
+          },
           trigger_source: 'event_batch',
           trigger_actor: 'triage',
           trigger_digest_id: 'dg-99',
@@ -60,6 +75,9 @@ describe('ApprovalProvenanceBox', () => {
     screen.getByText('External effect');
     screen.getByText('Why flagged: untrusted_external_effect');
     screen.getByText('external_mcp:external=ask');
+    screen.getByText('Score 15/100 · ask');
+    screen.getByText('Untrusted actor -30');
+    screen.getByText('External effect -25');
     screen.getByText(/github:webhook · github.issue_comment \(octocat\) \[untrusted\]/);
 
     await fireEvent.click(screen.getByRole('button', { name: 'Trace Decision' }));

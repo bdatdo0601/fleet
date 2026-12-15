@@ -1,6 +1,7 @@
 <script lang="ts">
   import type {
     DomainGrantRecord,
+    HITLScorecardConfig,
     PathACLStatus,
     PermissionsTabId,
   } from "../../../lib/chat/permissions";
@@ -11,11 +12,13 @@
     activeTab: PermissionsTabId;
     assistantUser: string;
     untrustedAllow: boolean;
+    scorecard?: HITLScorecardConfig;
     pathStatuses: PathACLStatus[];
     activeGrants: DomainGrantRecord[];
     onGrantPathACL: (path: string, mode: string, reason: string) => Promise<boolean>;
     onRevokePathACL: (path: string) => void;
     onToggleUntrustedNetwork: (allow: boolean) => void;
+    onUpdateScorecard?: (cfg: HITLScorecardConfig) => Promise<void> | void;
     onRevokeGrant: (grant: DomainGrantRecord) => void;
   }
 
@@ -23,17 +26,47 @@
     activeTab,
     assistantUser,
     untrustedAllow,
+    scorecard = { auto_min: 80, ask_below: 20, allow_scored_host_auto: false },
     pathStatuses,
     activeGrants,
     onGrantPathACL,
     onRevokePathACL,
     onToggleUntrustedNetwork,
+    onUpdateScorecard = undefined,
     onRevokeGrant,
   }: Props = $props();
 
   let aclPath = $state("");
   let aclMode = $state("read_only");
   let aclReason = $state("");
+  let scoreAutoMin = $state(80);
+  let scoreAskBelow = $state(20);
+  let scoreHostAuto = $state(false);
+  let savingScorecard = $state(false);
+
+  $effect(() => {
+    scoreAutoMin = Number.isFinite(scorecard?.auto_min) ? Number(scorecard?.auto_min) : 80;
+    scoreAskBelow = Number.isFinite(scorecard?.ask_below) ? Number(scorecard?.ask_below) : 20;
+    scoreHostAuto = Boolean(scorecard?.allow_scored_host_auto);
+  });
+
+  async function saveScorecard() {
+    if (!onUpdateScorecard || savingScorecard) {
+      return;
+    }
+
+    savingScorecard = true;
+
+    try {
+      await onUpdateScorecard({
+        auto_min: Math.round(Number(scoreAutoMin)),
+        ask_below: Math.round(Number(scoreAskBelow)),
+        allow_scored_host_auto: Boolean(scoreHostAuto),
+      });
+    } finally {
+      savingScorecard = false;
+    }
+  }
 
   async function submitGrantPathACL() {
     const cleared = await onGrantPathACL(aclPath.trim(), aclMode, aclReason.trim());
@@ -189,6 +222,46 @@
           Run inside isolated ephemeral mktemp directories and always require once-only approval for sensitive tools.
         </div>
       </div>
+    </div>
+  </section>
+
+  <section
+    class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-2.5 min-w-0"
+  >
+    <div class="flex items-center justify-between gap-2.5">
+      <h4 class="m-0 text-[14px] font-semibold text-text">HITL Trust Scorecard</h4>
+      <Badge text={`>= ${scoreAutoMin} auto · < ${scoreAskBelow} ask`} variant="info" />
+    </div>
+    <div class="text-xs text-text-soft">
+      Scores each turn (0–100) from actor identity, topic lineage, source verification, and blast radius.
+    </div>
+    <div
+      class="grid grid-cols-[repeat(auto-fit,minmax(min(180px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
+    >
+      <Field label="Auto-approve >= (1–100)">
+        {#snippet children(id)}
+          <input {id} type="number" min="1" max="100" bind:value={scoreAutoMin} />
+        {/snippet}
+      </Field>
+      <Field label="Ask below < (0–99)">
+        {#snippet children(id)}
+          <input {id} type="number" min="0" max="99" bind:value={scoreAskBelow} />
+        {/snippet}
+      </Field>
+    </div>
+    <label class="flex items-center gap-2 text-[13px] cursor-pointer">
+      <input type="checkbox" bind:checked={scoreHostAuto} />
+      <span>Allow direct-chat host actions (host_write, host_exec, lighthouse_spawn) when score >= Auto-approve</span>
+    </label>
+    <div class="flex flex-wrap items-center gap-1.5">
+      <button
+        type="button"
+        class="btn btn-sm btn-primary"
+        disabled={savingScorecard || !onUpdateScorecard}
+        onclick={() => void saveScorecard()}
+      >
+        {savingScorecard ? "Saving…" : "Save Scorecard"}
+      </button>
     </div>
   </section>
 

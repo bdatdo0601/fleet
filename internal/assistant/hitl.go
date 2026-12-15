@@ -25,12 +25,13 @@ const (
 
 // HITLDecision describes the unified HITL gate decision for a tool invocation or pending challenge.
 type HITLDecision struct {
-	Action      string     `json:"action"`
-	Reason      string     `json:"reason"`
-	Domain      string     `json:"domain,omitempty"`
-	Rule        string     `json:"rule,omitempty"`
-	EffectClass string     `json:"effect_class,omitempty"`
-	Grant       *AuthGrant `json:"grant,omitempty"`
+	Action      string         `json:"action"`
+	Reason      string         `json:"reason"`
+	Domain      string         `json:"domain,omitempty"`
+	Rule        string         `json:"rule,omitempty"`
+	EffectClass string         `json:"effect_class,omitempty"`
+	Grant       *AuthGrant     `json:"grant,omitempty"`
+	Scorecard   *HITLScorecard `json:"scorecard,omitempty"`
 }
 
 type approvalRequiredError struct {
@@ -44,6 +45,7 @@ type approvalRequiredError struct {
 	HITLReason  string
 	HITLRule    string
 	EffectClass string
+	Scorecard   *HITLScorecard
 }
 
 func (e *approvalRequiredError) Error() string { return "approval required: " + e.Summary }
@@ -237,14 +239,15 @@ func (e *Engine) EvaluateHITL(cfg Config, tctx *toolExecContext, riskLevel, tool
 	cleanRisk := strings.ToLower(strings.TrimSpace(riskLevel))
 	dom := hitlDomainForRisk(cleanRisk)
 	eff := hitlEffectClassForRisk(cleanRisk, toolName)
+	sc := e.ComputeHITLScorecard(cfg, tctx, cleanRisk, toolName, eff)
 	if isApprovedReplay(tctx) {
-		return HITLDecision{Action: hitlActionAllow, Reason: "approval_replay", Domain: dom, EffectClass: eff}
+		return attachScorecardDecision(HITLDecision{Action: hitlActionAllow, Reason: "approval_replay", Domain: dom, EffectClass: eff}, sc)
 	}
 	if cleanRisk == "hitl_policy" {
 		if tctx == nil || !isDirectChatSource(tctx.Source) || isUntrustedEventTurn(tctx) || toolCtxDisablesHostTools(tctx) {
-			return HITLDecision{Action: hitlActionDeny, Reason: "direct_chat_only", Domain: dom, Rule: "policy:hitl_policy=direct_chat_only", EffectClass: eff}
+			return attachScorecardDecision(HITLDecision{Action: hitlActionDeny, Reason: "direct_chat_only", Domain: dom, Rule: "policy:hitl_policy=direct_chat_only", EffectClass: eff}, sc)
 		}
-		return HITLDecision{Action: hitlActionAsk, Reason: "mandatory_policy_confirm", Domain: dom, Rule: "policy:hitl_policy=once_only", EffectClass: eff}
+		return attachScorecardDecision(HITLDecision{Action: hitlActionAsk, Reason: "mandatory_policy_confirm", Domain: dom, Rule: "policy:hitl_policy=once_only", EffectClass: eff}, sc)
 	}
 	chID, topicID := "", ""
 	if tctx != nil {
@@ -254,62 +257,47 @@ func (e *Engine) EvaluateHITL(cfg Config, tctx *toolExecContext, riskLevel, tool
 	rule := effectiveHITLRule(cfg.HITL, chID, cleanRisk)
 	ruleLabel := formatHITLRuleLabel(dom, cleanRisk, rule, eff)
 	if rule == hitlActionDeny {
-		return HITLDecision{Action: hitlActionDeny, Reason: "denied_by_policy", Domain: dom, Rule: ruleLabel, EffectClass: eff}
+		return attachScorecardDecision(HITLDecision{Action: hitlActionDeny, Reason: "denied_by_policy", Domain: dom, Rule: ruleLabel, EffectClass: eff}, sc)
 	}
 	if tctx != nil && tctx.ApprovalPolicy == ApprovalPolicyRequireApproval && !isOnceOnlyRiskLevel(cleanRisk) {
-		return HITLDecision{Action: hitlActionAsk, Reason: "thread_or_worker_require_approval", Domain: dom, Rule: "policy:" + ApprovalPolicyRequireApproval, EffectClass: eff}
+		return attachScorecardDecision(HITLDecision{Action: hitlActionAsk, Reason: "thread_or_worker_require_approval", Domain: dom, Rule: "policy:" + ApprovalPolicyRequireApproval, EffectClass: eff}, sc)
 	}
-	if dec, handled := evaluateSpecialTurnHITL(tctx, cleanRisk, toolName, dom, ruleLabel, rule, eff); handled {
+	if dec, handled := evaluateSpecialTurnHITL(cfg, tctx, sc, cleanRisk, toolName, dom, ruleLabel, rule, eff); handled {
 		return dec
 	}
 	if cleanRisk == "custom_tool_exec" {
 		if e.customToolRequiresManifestHITL(toolName, tctx) {
-			return HITLDecision{Action: hitlActionAsk, Reason: "manifest_policy", Domain: dom, Rule: ruleLabel, EffectClass: eff}
+			return attachScorecardDecision(HITLDecision{Action: hitlActionAsk, Reason: "manifest_policy", Domain: dom, Rule: ruleLabel, EffectClass: eff}, sc)
 		}
 		if rule != hitlActionAsk {
-			return HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: ruleLabel, EffectClass: eff}
+			return attachScorecardDecision(HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: ruleLabel, EffectClass: eff}, sc)
 		}
 	}
-	return e.evaluateTrustedTurnHITL(cfg, tctx, chID, topicID, cleanRisk, dom, rule, ruleLabel, eff)
+	return attachScorecardDecision(e.evaluateTrustedTurnHITL(cfg, tctx, chID, topicID, cleanRisk, dom, rule, ruleLabel, eff), sc)
 }
 
-func evaluateSpecialTurnHITL(tctx *toolExecContext, cleanRisk, toolName, dom, ruleLabel, rule, eff string) (HITLDecision, bool) {
-	if isOnceOnlyRiskLevel(cleanRisk) {
-		if tctx == nil || !isDirectChatSource(tctx.Source) || isUntrustedEventTurn(tctx) || toolCtxDisablesHostTools(tctx) {
-			return HITLDecision{Action: hitlActionDeny, Reason: "direct_chat_only", Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
-		}
-		return HITLDecision{Action: hitlActionAsk, Reason: "once_only_host", Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
-	}
-	// Offline ephemeral sandbox_exec is read_only with respect to host/external blast radius:
-	// allow autonomously (even on untrusted event turns) unless explicitly configured to ask/deny.
-	// code_exec bridges to external/MCP tools, so it still requires HITL on untrusted turns.
+func evaluateSpecialTurnHITL(cfg Config, tctx *toolExecContext, sc HITLScorecard, cleanRisk, toolName, dom, ruleLabel, rule, eff string) (HITLDecision, bool) {
 	if cleanRisk == "sandbox_exec" && strings.EqualFold(strings.TrimSpace(toolName), "sandbox_exec") {
 		if rule == hitlActionAsk {
-			return HITLDecision{Action: hitlActionAsk, Reason: "policy_ask", Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
+			return attachScorecardDecision(HITLDecision{Action: hitlActionAsk, Reason: "policy_ask", Domain: dom, Rule: ruleLabel, EffectClass: eff}, sc), true
 		}
 		reason := "user_space"
 		if isUntrustedEventTurn(tctx) {
 			reason = "read_only_sandbox"
 		}
-		return HITLDecision{Action: hitlActionAllow, Reason: reason, Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
+		return attachScorecardDecision(HITLDecision{Action: hitlActionAllow, Reason: reason, Domain: dom, Rule: ruleLabel, EffectClass: eff}, sc), true
 	}
 	if tctx != nil && isReadOnlyWorkerTurn(tctx.ApprovalPolicy, tctx.Visibility, isUntrustedEventTurn(tctx)) && isReadOnlyWorkerTool(toolName, tctx.RequiredTool) {
-		return HITLDecision{Action: hitlActionAllow, Reason: "read_only_worker", Domain: dom, Rule: ruleLabel, EffectClass: HITLClassReadOnly}, true
+		return attachScorecardDecision(HITLDecision{Action: hitlActionAllow, Reason: "read_only_worker", Domain: dom, Rule: ruleLabel, EffectClass: HITLClassReadOnly}, sc), true
 	}
-	if isUntrustedEventTurn(tctx) {
-		reason := "untrusted_external_effect"
-		if eff == HITLClassInternalWrite {
-			reason = "untrusted_internal_write"
-		}
-		return HITLDecision{Action: hitlActionAsk, Reason: reason, Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
+	if dec, handled := evaluateScorecardSpecialTurn(cfg, tctx, sc, cleanRisk, toolName, dom, ruleLabel, rule, eff); handled {
+		return dec, true
 	}
-	// On trusted turns inside the assistant's own user space, code_exec (sandbox_exec risk)
-	// is allowed unless explicitly configured to ask/deny.
 	if cleanRisk == "sandbox_exec" {
 		if rule == hitlActionAsk {
-			return HITLDecision{Action: hitlActionAsk, Reason: "policy_ask", Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
+			return attachScorecardDecision(HITLDecision{Action: hitlActionAsk, Reason: "policy_ask", Domain: dom, Rule: ruleLabel, EffectClass: eff}, sc), true
 		}
-		return HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
+		return attachScorecardDecision(HITLDecision{Action: hitlActionAllow, Reason: "user_space", Domain: dom, Rule: ruleLabel, EffectClass: eff}, sc), true
 	}
 	return HITLDecision{}, false
 }
@@ -398,6 +386,7 @@ func (e *Engine) checkToolHITL(tctx *toolExecContext, riskLevel, toolName, summa
 			HITLReason:  dec.Reason,
 			HITLRule:    dec.Rule,
 			EffectClass: dec.EffectClass,
+			Scorecard:   dec.Scorecard,
 		}
 	}
 }

@@ -172,6 +172,21 @@ describe('ChatApprovalCard untrusted event trust options', () => {
       summary: 'Inspect #eng thread for audit confirmation (calls: mcp.slacker.read_messages)',
       hitl_reason: 'untrusted_external_effect',
       hitl_rule: 'sandbox:sandbox_exec=ask',
+      hitl_scorecard: {
+        score: 18,
+        band: 'ask',
+        auto_min: 80,
+        ask_below: 20,
+        factors: [
+          { key: 'actor', label: 'Untrusted actor', delta: -30, reason: 'untrusted_actor' },
+          {
+            key: 'lineage',
+            label: 'Mapped channel/topic',
+            delta: 15,
+            reason: 'mapped_channel_lineage',
+          },
+        ],
+      },
       args_json: JSON.stringify({
         lang: 'python',
         reason: 'Inspect #eng thread for audit confirmation',
@@ -185,6 +200,8 @@ describe('ChatApprovalCard untrusted event trust options', () => {
     expect(
       screen.getByText('Why flagged: untrusted_external_effect (sandbox:sandbox_exec=ask)')
     ).toBeTruthy();
+    expect(screen.getByText('Score 18/100 · ask')).toBeTruthy();
+    expect(screen.getByText('Untrusted actor -30')).toBeTruthy();
     const codeBlock = document.querySelector('pre code')?.textContent ?? '';
     expect(codeBlock).toContain('Intent: Inspect #eng thread for audit confirmation');
     expect(codeBlock).toContain('Calls: mcp.slacker.read_messages');

@@ -1,3 +1,4 @@
+import type { HITLScorecard } from './chat/permissions';
 import type { WidgetActionState } from './chat/widgetActionState';
 import type { JsonObject, JsonValue } from './decode';
 
@@ -151,6 +152,7 @@ export interface ApprovalRecord {
   hitl_reason?: string;
   hitl_rule?: string;
   hitl_effect_class?: string;
+  hitl_scorecard?: HITLScorecard;
   trigger_source?: string;
   trigger_actor?: string;
   trigger_digest_id?: string;

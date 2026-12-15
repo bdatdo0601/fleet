@@ -22,6 +22,7 @@
     type DomainGrantRecord,
     type EventTrustRule,
     type EventTrustSuggestion,
+    type HITLScorecardConfig,
     type PermissionsData,
     type PermissionsHandlers,
     type PermissionsTabId,
@@ -51,6 +52,7 @@
   }: Props = $props();
 
   let loadedData = $state<PermissionsData | null>(null);
+  let loadedScorecard = $state<HITLScorecardConfig | null>(null);
   let loading = $state(false);
   let loadError = $state("");
 
@@ -68,6 +70,11 @@
 
   const activeData = $derived(dataProp !== undefined ? dataProp : loadedData);
   const untrustedAllow = $derived(Boolean(activeData?.untrusted_allow_network));
+
+  const scorecard = $derived<HITLScorecardConfig>(
+    activeData?.hitl_scorecard ??
+      loadedScorecard ?? { auto_min: 80, ask_below: 20, allow_scored_host_auto: false },
+  );
 
   const rules = $derived(
     Array.isArray(activeData?.owner_policy?.event_trust) ? activeData.owner_policy.event_trust : [],
@@ -100,7 +107,15 @@
     loadError = "";
 
     try {
-      loadedData = await api<PermissionsData>("GET", "/v1/assistant/permissions");
+      const [permData, hitlData] = await Promise.all([
+        api<PermissionsData>("GET", "/v1/assistant/permissions"),
+        api<{ hitl?: { scorecard?: HITLScorecardConfig } }>("GET", "/v1/assistant/hitl").catch(
+          () => null,
+        ),
+      ]);
+
+      loadedData = permData;
+      loadedScorecard = hitlData?.hitl?.scorecard ?? null;
     } catch (err) {
       loadError = readErrorMessage(err, "Failed loading permissions");
     } finally {
@@ -126,6 +141,32 @@
     }
 
     appStore.toast(err.message || fallback, "error");
+  }
+
+  async function updateScorecard(cfg: HITLScorecardConfig) {
+    if (handlersProp?.onUpdateScorecard) {
+      await handlersProp.onUpdateScorecard(cfg);
+
+      return;
+    }
+
+    try {
+      const res = await api<{ hitl?: { scorecard?: HITLScorecardConfig } }>(
+        "PUT",
+        "/v1/assistant/hitl",
+        { scorecard: cfg },
+      );
+
+      if (res?.hitl?.scorecard) {
+        loadedScorecard = res.hitl.scorecard;
+      }
+
+      appStore.toast("HITL scorecard updated", "ok");
+      await reload();
+      notifyChanged();
+    } catch (err) {
+      handleError(err instanceof Error ? err : new Error(readErrorMessage(err, "Action failed")));
+    }
   }
 
   async function toggleUntrustedNetwork(allow: boolean) {
@@ -416,11 +457,13 @@
           {activeTab}
           {assistantUser}
           {untrustedAllow}
+          {scorecard}
           {pathStatuses}
           {activeGrants}
           onGrantPathACL={grantPathACL}
           onRevokePathACL={(path) => void revokePathACL(path)}
           onToggleUntrustedNetwork={(allow) => void toggleUntrustedNetwork(allow)}
+          onUpdateScorecard={updateScorecard}
           onRevokeGrant={(g) => void revokeGrant(g)}
         />
       </div>

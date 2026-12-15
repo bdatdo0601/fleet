@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS assistant_approvals (
   hitl_reason            TEXT NOT NULL DEFAULT '',
   hitl_rule              TEXT NOT NULL DEFAULT '',
   hitl_effect_class      TEXT NOT NULL DEFAULT '',
+  hitl_scorecard_json    TEXT NOT NULL DEFAULT '',
   trigger_source         TEXT NOT NULL DEFAULT '',
   trigger_actor          TEXT NOT NULL DEFAULT '',
   trigger_digest_id      TEXT NOT NULL DEFAULT '',
@@ -484,6 +485,7 @@ type Approval struct {
 	HITLReason       string              `json:"hitl_reason,omitempty"`
 	HITLRule         string              `json:"hitl_rule,omitempty"`
 	HITLEffectClass  string              `json:"hitl_effect_class,omitempty"`
+	Scorecard        *HITLScorecard      `json:"hitl_scorecard,omitempty"`
 	TriggerSource    string              `json:"trigger_source,omitempty"`
 	TriggerActor     string              `json:"trigger_actor,omitempty"`
 	TriggerDigestID  string              `json:"trigger_digest_id,omitempty"`
@@ -2062,12 +2064,12 @@ func createApprovalExec(exec sqlExecer, a Approval) (Approval, error) {
 		`INSERT INTO assistant_approvals(
 			id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
 			risk_level, domain, untrusted_turn, untrusted_events_json,
-			hitl_reason, hitl_rule, hitl_effect_class, trigger_source, trigger_actor, trigger_digest_id, trigger_event_ids_json,
+			hitl_reason, hitl_rule, hitl_effect_class, hitl_scorecard_json, trigger_source, trigger_actor, trigger_digest_id, trigger_event_ids_json,
 			status, decision_note, result_json, created_at, decided_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '')`,
 		a.ID, a.ChannelID, strings.TrimSpace(a.TopicID), a.MessageID, strings.TrimSpace(a.RunID), a.RunRound, strings.TrimSpace(a.CallID),
 		a.ToolName, a.ServerName, a.ArgsJSON, a.Summary, a.RiskLevel, a.Domain, untrustedInt, marshalUntrustedEventsJSON(a.UntrustedEvents),
-		strings.TrimSpace(a.HITLReason), strings.TrimSpace(a.HITLRule), a.HITLEffectClass,
+		strings.TrimSpace(a.HITLReason), strings.TrimSpace(a.HITLRule), a.HITLEffectClass, marshalScorecardJSON(a.Scorecard),
 		strings.TrimSpace(a.TriggerSource), strings.TrimSpace(a.TriggerActor), strings.TrimSpace(a.TriggerDigestID), triggerIDsJSON,
 		a.Status, a.CreatedAt,
 	)
@@ -2083,7 +2085,7 @@ func (s *Store) CreateApproval(a Approval) (Approval, error) {
 
 const approvalSelectCols = `id, channel_id, topic_id, message_id, run_id, run_round, call_id, tool_name, server_name, args_json, summary,
 	risk_level, domain, untrusted_turn, untrusted_events_json,
-	hitl_reason, hitl_rule, hitl_effect_class, trigger_source, trigger_actor, trigger_digest_id, trigger_event_ids_json,
+	hitl_reason, hitl_rule, hitl_effect_class, hitl_scorecard_json, trigger_source, trigger_actor, trigger_digest_id, trigger_event_ids_json,
 	status, decision_note, result_json, created_at, decided_at`
 
 const activePendingApprovalWhere = `status = 'pending' AND channel_id != 'events' AND (topic_id = '' OR EXISTS (SELECT 1 FROM assistant_topics t JOIN assistant_channels c ON c.id = t.channel_id AND c.context_epoch = t.context_epoch WHERE t.id = assistant_approvals.topic_id AND t.status = 'ongoing'))`
@@ -2091,16 +2093,17 @@ const activePendingApprovalWhere = `status = 'pending' AND channel_id != 'events
 func scanApproval(scanner interface{ Scan(...any) error }) (Approval, error) {
 	var a Approval
 	var untrustedInt int
-	var untrustedEvJSON, triggerEvIDsJSON string
+	var untrustedEvJSON, scorecardJSON, triggerEvIDsJSON string
 	err := scanner.Scan(
 		&a.ID, &a.ChannelID, &a.TopicID, &a.MessageID, &a.RunID, &a.RunRound, &a.CallID, &a.ToolName, &a.ServerName, &a.ArgsJSON, &a.Summary,
 		&a.RiskLevel, &a.Domain, &untrustedInt, &untrustedEvJSON,
-		&a.HITLReason, &a.HITLRule, &a.HITLEffectClass, &a.TriggerSource, &a.TriggerActor, &a.TriggerDigestID, &triggerEvIDsJSON,
+		&a.HITLReason, &a.HITLRule, &a.HITLEffectClass, &scorecardJSON, &a.TriggerSource, &a.TriggerActor, &a.TriggerDigestID, &triggerEvIDsJSON,
 		&a.Status, &a.DecisionNote, &a.ResultJSON, &a.CreatedAt, &a.DecidedAt,
 	)
 	if err == nil {
 		a.UntrustedTurn = untrustedInt != 0
 		a.UntrustedEvents = unmarshalUntrustedEventsJSON(untrustedEvJSON)
+		a.Scorecard = unmarshalScorecardJSON(scorecardJSON)
 		if strings.TrimSpace(triggerEvIDsJSON) != "" && triggerEvIDsJSON != "[]" {
 			_ = json.Unmarshal([]byte(triggerEvIDsJSON), &a.TriggerEventIDs)
 		}
