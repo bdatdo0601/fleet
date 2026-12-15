@@ -223,14 +223,25 @@ func (s *Store) ListDigestItemsDueForTriageWithSettle(nowISO string, includeAllO
 	return queryStoreRows(s, scanDigestItem,
 		`SELECT `+digestSelectCols+` FROM assistant_digest_items
 		 WHERE status = 'open' AND read_at = ''
-		   AND (`+unreviewedExpr+` OR (hold_until != '' AND hold_until <= ?))
+		   AND ((`+unreviewedExpr+` AND (hold_until = '' OR hold_until <= ?))
+		     OR (hold_until != '' AND hold_until <= ?))
 		 ORDER BY updated_at ASC LIMIT ?`,
-		cleanNow, limit,
+		cleanNow, cleanNow, limit,
 	)
 }
 
-// NextTriageTriggerState checks whether EDF debounce has a settled non-low trigger ready, the earliest next deadline, and settling card count.
-func (s *Store) NextTriageTriggerState(nowISO string, urgentOnly bool) (dueNow bool, nextDueAt string, settlingCount int, err error) {
+// TriageTriggerState describes whether triage should fire now and the pending queue metrics.
+type TriageTriggerState struct {
+	DueNow           bool
+	MaxEventsReached bool
+	NextDueAt        string
+	SettlingCount    int
+	PendingEvents    int
+}
+
+// GetTriageTriggerState checks EDF deadlines (including low tier), pending event count against maxEvents, and hold expirations.
+func (s *Store) GetTriageTriggerState(nowISO string, urgentOnly bool, maxEvents int) (TriageTriggerState, error) {
+	var st TriageTriggerState
 	cleanNow := cmp.Or(strings.TrimSpace(nowISO), registry.NowISO())
 	urgentFilter := ""
 	if urgentOnly {
@@ -238,45 +249,73 @@ func (s *Store) NextTriageTriggerState(nowISO string, urgentOnly bool) (dueNow b
 	}
 	unreviewedExpr := `(revision > reviewed_revision OR event_count > reviewed_event_count)`
 	var dueFlag int
-	err = s.db.QueryRow(
+	err := s.db.QueryRow(
 		`SELECT EXISTS(
 			SELECT 1 FROM assistant_digest_items
 			WHERE status = 'open' AND read_at = ''`+urgentFilter+`
 			  AND (
-				(`+unreviewedExpr+` AND triage_tier != 'low' AND (hold_until = '' OR hold_until <= ?) AND (settle_until = '' OR settle_until <= ?))
+				(`+unreviewedExpr+` AND (hold_until = '' OR hold_until <= ?) AND (settle_until = '' OR settle_until <= ?))
 				OR (hold_until != '' AND hold_until <= ?)
 			  )
 		)`,
 		cleanNow, cleanNow, cleanNow,
 	).Scan(&dueFlag)
 	if err != nil {
-		return false, "", 0, err
+		return st, err
 	}
-	dueNow = dueFlag != 0
+	st.DueNow = dueFlag != 0
+
+	err = s.db.QueryRow(
+		`SELECT COALESCE(SUM(
+			CASE
+				WHEN event_count > reviewed_event_count THEN event_count - reviewed_event_count
+				WHEN revision > reviewed_revision THEN 1
+				ELSE 0
+			END
+		), 0)
+		FROM assistant_digest_items
+		WHERE status = 'open' AND read_at = ''`+urgentFilter+`
+		  AND `+unreviewedExpr+` AND (hold_until = '' OR hold_until <= ?)`,
+		cleanNow,
+	).Scan(&st.PendingEvents)
+	if err != nil {
+		return st, err
+	}
+	if maxEvents > 0 && st.PendingEvents >= maxEvents {
+		st.MaxEventsReached = true
+		st.DueNow = true
+	}
 
 	err = s.db.QueryRow(
 		`SELECT COUNT(*) FROM assistant_digest_items
-		 WHERE status = 'open' AND read_at = '' AND `+unreviewedExpr+` AND settle_until > ?`,
-		cleanNow,
-	).Scan(&settlingCount)
+		 WHERE status = 'open' AND read_at = ''`+urgentFilter+`
+		   AND `+unreviewedExpr+` AND (hold_until = '' OR hold_until <= ?) AND settle_until > ?`,
+		cleanNow, cleanNow,
+	).Scan(&st.SettlingCount)
 	if err != nil {
-		return dueNow, "", 0, err
+		return st, err
 	}
 
 	var nextNull sql.NullString
 	err = s.db.QueryRow(
-		`SELECT MIN(settle_until) FROM assistant_digest_items
-		 WHERE status = 'open' AND read_at = ''`+urgentFilter+`
-		   AND `+unreviewedExpr+` AND triage_tier != 'low' AND settle_until > ?`,
-		cleanNow,
+		`SELECT MIN(deadline) FROM (
+			SELECT settle_until AS deadline FROM assistant_digest_items
+			WHERE status = 'open' AND read_at = ''`+urgentFilter+`
+			  AND `+unreviewedExpr+` AND (hold_until = '' OR hold_until <= ?) AND settle_until > ?
+			UNION ALL
+			SELECT hold_until AS deadline FROM assistant_digest_items
+			WHERE status = 'open' AND read_at = ''`+urgentFilter+`
+			  AND hold_until != '' AND hold_until > ?
+		)`,
+		cleanNow, cleanNow, cleanNow,
 	).Scan(&nextNull)
 	if err != nil {
-		return dueNow, "", settlingCount, err
+		return st, err
 	}
 	if nextNull.Valid {
-		nextDueAt = nextNull.String
+		st.NextDueAt = nextNull.String
 	}
-	return dueNow, nextDueAt, settlingCount, nil
+	return st, nil
 }
 
 // ListDigestItemsByBriefingMessage returns all digest items surfaced in the given topicless briefing message.

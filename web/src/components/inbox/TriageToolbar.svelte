@@ -82,6 +82,34 @@
     });
   });
 
+  function formatNextDue(iso?: string) {
+    if (!iso) {
+      return "";
+    }
+
+    const ms = Date.parse(iso);
+
+    if (!Number.isFinite(ms)) {
+      return "";
+    }
+
+    const secs = Math.ceil((ms - Date.now()) / 1000);
+
+    if (secs <= 0) {
+      return "due now";
+    }
+
+    if (secs < 60) {
+      return `next due in ${secs}s`;
+    }
+
+    if (secs < 3600) {
+      return `next due in ${Math.ceil(secs / 60)}m`;
+    }
+
+    return `next due in ${Math.ceil(secs / 3600)}h`;
+  }
+
   const lastRunSummary = $derived.by(() => {
     if (!status) {
       return loading ? "Loading triage status…" : "Triage status unavailable";
@@ -109,6 +137,19 @@
       }
     }
 
+    const pending = status.pending_events_count || 0;
+
+    if (pending > 0) {
+      const cap = status.max_events || 0;
+      parts.push(cap > 0 ? `${pending}/${cap} pending` : `${pending} pending`);
+    }
+
+    const nextDueLabel = formatNextDue(status.next_due_at);
+
+    if (nextDueLabel) {
+      parts.push(nextDueLabel);
+    }
+
     return parts.join(" · ");
   });
 </script>
@@ -124,6 +165,9 @@
           text={status.enabled ? "EDF Debounce" : "Paused"}
           variant={status.enabled ? "ok" : "neutral"}
         />
+        {#if status.quiet_hours_active}
+          <Badge text="Quiet Hours" variant="warn" />
+        {/if}
       {/if}
     </div>
     <div class="text-xs text-text-soft">

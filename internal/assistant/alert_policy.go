@@ -632,6 +632,9 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	if rawTriage, ok := args["triage"].(map[string]any); ok {
 		maps.Copy(triagePatch, rawTriage)
 	}
+	if me := intArg(args, "max_events", 0); me > 0 {
+		triagePatch["max_events"] = me
+	}
 	if mh := intArg(args, "max_holds", 0); mh > 0 {
 		triagePatch["max_holds"] = mh
 	}

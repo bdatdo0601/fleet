@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
@@ -261,58 +262,111 @@ func (s *assistantConsumerSource) Publish(ev events.Event) (events.Event, bool, 
 	return s.deps.PublishEvent(ev)
 }
 
+func (e *Engine) startTriageWakeWorker(ctx context.Context, wg *sync.WaitGroup) func() {
+	wakeCh := make(chan struct{}, 1)
+	wg.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wakeCh:
+				e.maybeRunTriageSweep(ctx, time.Now())
+			}
+		}
+	})
+	return func() {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (e *Engine) runEventRouter(ctx context.Context) {
 	defer e.wg.Done()
 	if e.deps == nil {
 		return
 	}
-	rawSub := e.deps.SubscribeEvents()
-	if rawSub == nil {
-		return
-	}
-	fwdCh := make(chan events.Event, eventRouterQueueCapacity)
-	go func() {
-		defer close(fwdCh)
-		for ev := range rawSub {
+	var wakeWG sync.WaitGroup
+	defer wakeWG.Wait()
+	triggerTriage := e.startTriageWakeWorker(ctx, &wakeWG)
+
+	for ctx.Err() == nil {
+		rawSub := e.deps.SubscribeEvents()
+		if rawSub == nil {
+			timer := time.NewTimer(2 * time.Second)
 			select {
-			case fwdCh <- ev:
 			case <-ctx.Done():
+				timer.Stop()
 				return
+			case <-timer.C:
+				continue
 			}
 		}
-	}()
-	defer e.deps.UnsubscribeEvents(rawSub)
-
-	src := &wrappedSubConsumerSource{
-		assistantConsumerSource: &assistantConsumerSource{eng: e, deps: e.deps},
-		subCh:                   fwdCh,
-	}
-	_ = events.RunConsumer(ctx, src, events.ConsumerConfig{
-		Name:        filterConsumerName,
-		MaxAttempts: filterConsumerAttempts,
-		BatchSize:   100,
-		Backoff:     250 * time.Millisecond,
-		TickEvery:   5 * time.Second,
-		OnTick: func(tCtx context.Context, now time.Time) {
-			e.maybeRunTriageSweep(tCtx, now)
-		},
-		OnDeadEvent: func(_ context.Context, dead events.DeadEvent, ev events.Event) {
-			if e.store != nil {
-				_, _ = e.store.RecordEventDecision(EventDecision{
-					RawEventID: ev.ID,
-					Stage:      DecisionStageConsumer,
-					Outcome:    "dead_letter",
-					ActorType:  ActorTypeSystem,
-					ActorID:    filterConsumerName,
-					Reason:     cmp.Or(dead.ErrorCode, "handler_error"),
-					CreatedAt:  registry.NowISO(),
-					Metadata:   map[string]any{"dead_event_id": dead.ID, "error_message": dead.ErrorMessage},
-				})
+		fwdCh := make(chan events.Event, eventRouterQueueCapacity)
+		fwdDone := make(chan struct{})
+		go func() {
+			defer close(fwdDone)
+			defer close(fwdCh)
+			for ev := range rawSub {
+				select {
+				case fwdCh <- ev:
+				case <-ctx.Done():
+					return
+				}
 			}
-		},
-	}, func(hCtx context.Context, ev events.Event) error {
-		return e.processBusEvent(hCtx, ev, time.Now())
-	})
+		}()
+
+		src := &wrappedSubConsumerSource{
+			assistantConsumerSource: &assistantConsumerSource{eng: e, deps: e.deps},
+			subCh:                   fwdCh,
+		}
+		err := events.RunConsumer(ctx, src, events.ConsumerConfig{
+			Name:        filterConsumerName,
+			MaxAttempts: filterConsumerAttempts,
+			BatchSize:   100,
+			Backoff:     250 * time.Millisecond,
+			TickEvery:   2 * time.Second,
+			OnTick: func(_ context.Context, _ time.Time) {
+				triggerTriage()
+			},
+			OnDeadEvent: func(_ context.Context, dead events.DeadEvent, ev events.Event) {
+				if e.store != nil {
+					_, _ = e.store.RecordEventDecision(EventDecision{
+						RawEventID: ev.ID,
+						Stage:      DecisionStageConsumer,
+						Outcome:    "dead_letter",
+						ActorType:  ActorTypeSystem,
+						ActorID:    filterConsumerName,
+						Reason:     cmp.Or(dead.ErrorCode, "handler_error"),
+						CreatedAt:  registry.NowISO(),
+						Metadata:   map[string]any{"dead_event_id": dead.ID, "error_message": dead.ErrorMessage},
+					})
+				}
+			},
+		}, func(hCtx context.Context, ev events.Event) error {
+			if pErr := e.processBusEvent(hCtx, ev, time.Now()); pErr != nil {
+				return pErr
+			}
+			triggerTriage()
+			return nil
+		})
+		e.deps.UnsubscribeEvents(rawSub)
+		<-fwdDone
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			e.warnErr("event router consumer exited; restarting", err)
+		}
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 type wrappedSubConsumerSource struct {

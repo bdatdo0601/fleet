@@ -144,6 +144,20 @@ function buildLocalAIAndTranscribeFormFields(cfg: AssistantConfig) {
   };
 }
 
+function buildTriageTimingFields(
+  evTriageCfg: NonNullable<NonNullable<AssistantConfig['events']>['triage']>
+) {
+  return {
+    evTriageMaxEvents: String(evTriageCfg.max_events ?? 10),
+    evTriageFastDebounceSec: String(evTriageCfg.fast_debounce_seconds ?? 10),
+    evTriageFastMaxWaitSec: String(evTriageCfg.fast_max_wait_seconds ?? 30),
+    evTriageBurstyDebounceSec: String(evTriageCfg.bursty_debounce_seconds ?? 20),
+    evTriageBurstyMaxWaitSec: String(evTriageCfg.bursty_max_wait_seconds ?? 60),
+    evTriageLowDebounceSec: String(evTriageCfg.low_debounce_seconds ?? 60),
+    evTriageLowMaxWaitSec: String(evTriageCfg.low_max_wait_seconds ?? 180),
+  };
+}
+
 function buildTriageFormFields(evCfg: NonNullable<AssistantConfig['events']>) {
   const evProactiveCfg = evCfg.proactive || {};
   const evTriageCfg = evCfg.triage || {};
@@ -160,12 +174,9 @@ function buildTriageFormFields(evCfg: NonNullable<AssistantConfig['events']>) {
     evIngressRules,
     evTriageEnabled: evTriageCfg.enabled !== false,
     evTriageMaxEscalationsPerHour: String(evTriageCfg.max_escalations_per_hour ?? 12),
-    evTriageMaxHolds: String(evTriageCfg.max_holds ?? 4),
-    evTriageMaxHoldHours: String(evTriageCfg.max_hold_hours ?? 6),
-    evTriageFastDebounceSec: String(evTriageCfg.fast_debounce_seconds ?? 15),
-    evTriageFastMaxWaitSec: String(evTriageCfg.fast_max_wait_seconds ?? 45),
-    evTriageBurstyDebounceSec: String(evTriageCfg.bursty_debounce_seconds ?? 30),
-    evTriageBurstyMaxWaitSec: String(evTriageCfg.bursty_max_wait_seconds ?? 120),
+    evTriageMaxHolds: String(evTriageCfg.max_holds ?? 3),
+    evTriageMaxHoldHours: String(evTriageCfg.max_hold_hours ?? 24),
+    ...buildTriageTimingFields(evTriageCfg),
     evTriageBriefingMergeMins: String(evTriageCfg.briefing_merge_minutes ?? 15),
     evTriageRespectQuietHours: evTriageCfg.respect_quiet_hours !== false,
     evTriageModel: evTriageCfg.model || '',

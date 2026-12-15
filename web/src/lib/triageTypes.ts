@@ -15,12 +15,15 @@ export interface EventIngressRule {
 export interface EventTriageConfig {
   enabled?: boolean;
   max_escalations_per_hour?: number;
+  max_events?: number;
   max_holds?: number;
   max_hold_hours?: number;
   fast_debounce_seconds?: number;
   fast_max_wait_seconds?: number;
   bursty_debounce_seconds?: number;
   bursty_max_wait_seconds?: number;
+  low_debounce_seconds?: number;
+  low_max_wait_seconds?: number;
   briefing_merge_minutes?: number;
   respect_quiet_hours?: boolean;
   model?: string;
@@ -28,8 +31,10 @@ export interface EventTriageConfig {
 
 export interface TriageStatus {
   enabled: boolean;
+  max_events?: number;
   max_holds?: number;
   max_hold_hours?: number;
+  quiet_hours_active?: boolean;
   last_run_at?: string;
   last_mode?: string;
   reviewed_count?: number;
@@ -43,6 +48,7 @@ export interface TriageStatus {
   open_count?: number;
   ready_count?: number;
   settling_count?: number;
+  pending_events_count?: number;
   dead_events_count?: number;
   next_due_at?: string;
   last_error?: string;

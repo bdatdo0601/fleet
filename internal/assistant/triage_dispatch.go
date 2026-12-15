@@ -158,10 +158,12 @@ func (e *Engine) markTriageCardResolved(it DigestItem, dec triageDecisionItem, c
 }
 
 func (e *Engine) holdTriageCard(it DigestItem, dec triageDecisionItem, chID string, now time.Time, nowISO string, st *TriageStatus) {
-	holdUntil := ""
-	if dec.HoldMinutes > 0 {
-		holdUntil = formatTimerUTC(now.UTC().Add(time.Duration(min(dec.HoldMinutes, max(e.Config().Events.Triage.MaxHoldHours, 1)*60)) * time.Minute))
+	holdMinutes := dec.HoldMinutes
+	if holdMinutes <= 0 {
+		holdMinutes = DefaultTriageHoldMinutes
 	}
+	maxHoldMinutes := max(e.Config().Events.Triage.MaxHoldHours, 1) * 60
+	holdUntil := formatTimerUTC(now.UTC().Add(time.Duration(min(holdMinutes, maxHoldMinutes)) * time.Minute))
 	updated, committed, err := e.store.CommitDigestTriageDecision(it.ID, it.Revision, TriageDigestUpdate{
 		Status:             DigestStatusOpen,
 		SuggestedChannel:   chID,

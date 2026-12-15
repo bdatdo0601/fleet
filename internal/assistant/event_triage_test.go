@@ -765,10 +765,13 @@ func TestTriagePriorityDebounceVisibilityGateAndEDF(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "23:00"
 	cfg.Events.QuietHoursEnd = "07:00"
+	cfg.Events.Triage.MaxEvents = 20
 	cfg.Events.Triage.FastDebounceSeconds = 15
 	cfg.Events.Triage.FastMaxWaitSeconds = 45
 	cfg.Events.Triage.BurstyDebounceSeconds = 30
 	cfg.Events.Triage.BurstyMaxWaitSeconds = 120
+	cfg.Events.Triage.LowDebounceSeconds = 60
+	cfg.Events.Triage.LowMaxWaitSeconds = 180
 	cfg.Events.IngressRules = []EventIngressRule{
 		{
 			ID:         "gsuite-digest",
@@ -850,7 +853,7 @@ func TestTriagePriorityDebounceVisibilityGateAndEDF(t *testing.T) {
 		t.Fatalf("expected 3rd sweep at +121s to flush 5-event Signal burst via max_wait, got %+v", sweeps)
 	}
 
-	// 4. Low-tier events (RSS + ingress-overridden PR label) never trigger alone, but ride along with an immediate error event.
+	// 4. Low-tier events (RSS + ingress-overridden PR label) wait during their 60s debounce while immediate errors triage right away, then low-tier cards settle and trigger at +61s.
 	t2 := t0.Add(10 * time.Minute)
 	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 820, Type: "external.rss.item", Severity: "info", Source: "plugin:big-boi",
@@ -862,7 +865,7 @@ func TestTriagePriorityDebounceVisibilityGateAndEDF(t *testing.T) {
 	}, t2)
 	eng.maybeRunTriageSweep(t.Context(), t2.Add(35*time.Second))
 	if len(sweeps) != 3 {
-		t.Fatalf("expected low-tier cards not to trigger sweep alone, got %+v", sweeps)
+		t.Fatalf("expected low-tier cards not to trigger before 60s settle, got %+v", sweeps)
 	}
 	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 822, Type: "agent.job", Severity: "error", Source: "agents",
@@ -870,8 +873,12 @@ func TestTriagePriorityDebounceVisibilityGateAndEDF(t *testing.T) {
 		Payload: map[string]any{"status": "failed"},
 	}, t2.Add(36*time.Second))
 	eng.maybeRunTriageSweep(t.Context(), t2.Add(36*time.Second))
-	if len(sweeps) != 4 || len(sweeps[3]) != 3 {
-		t.Fatalf("expected immediate error at +36s (0s debounce) plus 2 settled low cards riding along, got %+v", sweeps)
+	if len(sweeps) != 4 || len(sweeps[3]) != 1 || sweeps[3][0].Subject != "job:build-prod" {
+		t.Fatalf("expected immediate error at +36s (0s debounce) without premature unsettled low cards, got %+v", sweeps)
+	}
+	eng.maybeRunTriageSweep(t.Context(), t2.Add(61*time.Second))
+	if len(sweeps) != 5 || len(sweeps[4]) != 2 {
+		t.Fatalf("expected 2 low-tier cards to settle and trigger at +61s, got %+v", sweeps)
 	}
 
 	// 5. Quiet hours suppresses non-urgent trigger spin even after card settles.
@@ -880,12 +887,12 @@ func TestTriagePriorityDebounceVisibilityGateAndEDF(t *testing.T) {
 		ID: 830, Type: "bigboi.gsuite.email.received", Severity: "info", Source: "gsuite",
 		Subject: "email:quiet-check", Title: "Newsletter", Summary: "Weekly roundup",
 	}, tQuiet)
-	dueNow, _, _, err := eng.store.NextTriageTriggerState(formatTimerUTC(tQuiet.Add(20*time.Second)), true)
-	if err != nil || dueNow {
-		t.Fatalf("expected urgentOnly=true during quiet hours not to mark non-urgent card due, got dueNow=%v err=%v", dueNow, err)
+	trig, err := eng.store.GetTriageTriggerState(formatTimerUTC(tQuiet.Add(20*time.Second)), true, cfg.Events.Triage.MaxEvents)
+	if err != nil || trig.DueNow {
+		t.Fatalf("expected urgentOnly=true during quiet hours not to mark non-urgent card due, got trig=%+v err=%v", trig, err)
 	}
 	eng.maybeRunTriageSweep(t.Context(), tQuiet.Add(20*time.Second))
-	if len(sweeps) != 4 {
+	if len(sweeps) != 5 {
 		t.Fatalf("expected quiet hours to skip LLM sweep for non-urgent card, got %+v", sweeps)
 	}
 }
@@ -1160,5 +1167,124 @@ func TestTriageSweepConcurrentCASAndHoldLimits(t *testing.T) {
 	afterHold2, _ := eng.store.GetDigestItem(card.ID)
 	if afterHold2.Status != DigestStatusNotified {
 		t.Fatalf("expected card notified after hold limit exhausted, got %+v", afterHold2)
+	}
+}
+
+func TestTriageMaxEventsEarlyFlushAndDefaultHoldWindow(t *testing.T) {
+	t.Parallel()
+	mockDisc := newMockDiscordServer(t)
+	defer mockDisc.Close()
+
+	var (
+		mu         sync.Mutex
+		sweepSizes []int
+		holdNext   = true
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var payload struct {
+			Cards []DigestItem `json:"cards"`
+		}
+		if len(req.Messages) > 1 {
+			_ = json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload)
+		}
+		mu.Lock()
+		sweepSizes = append(sweepSizes, len(payload.Cards))
+		doHold := holdNext
+		holdNext = false
+		mu.Unlock()
+
+		var decisions []map[string]any
+		for _, c := range payload.Cards {
+			if doHold {
+				decisions = append(decisions, map[string]any{
+					"id":           c.ID,
+					"action":       "hold",
+					"triage_note":  "Waiting briefly",
+					"hold_minutes": 0,
+				})
+			} else {
+				decisions = append(decisions, map[string]any{
+					"id":          c.ID,
+					"action":      "handled",
+					"triage_note": "Resolved",
+				})
+			}
+		}
+		raw, _ := json.Marshal(map[string]any{"decisions": decisions})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(raw)}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Triage.MaxEvents = DefaultTriageMaxEvents
+	cfg.Events.Triage.LowDebounceSeconds = 60
+	cfg.Events.Triage.LowMaxWaitSeconds = 180
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+	for i := range 9 {
+		eng.handleBusEventAt(t.Context(), events.Event{
+			ID: int64(900 + i), Type: "external.rss.item", Severity: "info", Source: "plugin:big-boi",
+			Subject: fmt.Sprintf("rss:batch-%d", i), Title: fmt.Sprintf("Feed %d", i), Summary: "Item",
+		}, t0.Add(time.Duration(i)*time.Second))
+	}
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(10*time.Second))
+	mu.Lock()
+	gotBefore := len(sweepSizes)
+	mu.Unlock()
+	if gotBefore != 0 {
+		t.Fatalf("expected 9 settling events below MaxEvents=10 not to flush at +10s, got %d sweeps", gotBefore)
+	}
+
+	// 10th event hits MaxEvents=10 and flushes immediately before settle_until.
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 909, Type: "external.rss.item", Severity: "info", Source: "plugin:big-boi",
+		Subject: "rss:batch-9", Title: "Feed 9", Summary: "Item",
+	}, t0.Add(11*time.Second))
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(11*time.Second))
+
+	mu.Lock()
+	afterEarly := slices.Clone(sweepSizes)
+	mu.Unlock()
+	if len(afterEarly) != 1 || afterEarly[0] != 10 {
+		t.Fatalf("expected immediate flush of all 10 settling cards upon hitting MaxEvents=10, got %+v", afterEarly)
+	}
+
+	// Cards held with hold_minutes=0 get a bounded 15-minute hold_until and re-trigger automatically at +16m.
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(14*time.Minute))
+	mu.Lock()
+	beforeHoldExp := len(sweepSizes)
+	mu.Unlock()
+	if beforeHoldExp != 1 {
+		t.Fatalf("expected held cards not to re-trigger before 15m default hold window, got %d sweeps", beforeHoldExp)
+	}
+
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(16*time.Minute))
+	mu.Lock()
+	afterHoldExp := slices.Clone(sweepSizes)
+	mu.Unlock()
+	if len(afterHoldExp) != 2 || afterHoldExp[1] != 10 {
+		t.Fatalf("expected 10 held cards to re-trigger automatically after 15m default hold window, got %+v", afterHoldExp)
 	}
 }
