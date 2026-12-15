@@ -80,7 +80,7 @@
 
   const cardCls = $derived.by(() => {
     const base =
-      "flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle shadow-card min-w-0 transition-opacity";
+      "flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle shadow-card min-w-0 overflow-hidden transition-opacity";
 
     if (isUnreadStatus) {
       return `${base} border-l-[3px] border-l-accent bg-surface opacity-100`;
@@ -280,21 +280,21 @@
       {/if}
       <button
         type="button"
-        class="flex items-center gap-1.5 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold"
+        class="flex items-center gap-1.5 min-w-0 max-w-full text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold"
         aria-expanded={expanded}
         onclick={toggleCardExpanded}
       >
         <span class="text-[11px] text-text-soft shrink-0">{expanded ? "▾" : "▸"}</span>
-        <span class={expanded ? "break-words" : "truncate"}>{item.title || item.id}</span>
+        <span class={expanded ? "min-w-0 wrap-anywhere break-words" : "min-w-0 truncate"}>{item.title || item.id}</span>
       </button>
     </div>
-    <span class="text-xs text-text-soft shrink-0">{metaParts.join(" · ")}</span>
+    <span class="text-xs text-text-soft min-w-0 max-w-full wrap-anywhere break-words">{metaParts.join(" · ")}</span>
   </div>
 
   {#if expanded}
     {#if item.summary}
       <div
-        class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-4"
+        class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words line-clamp-4"
       >
         {item.summary}
       </div>
@@ -302,17 +302,17 @@
 
     {#if Array.isArray(item.bullets) && item.bullets.length > 0}
       <ul
-        class="mt-1.5 mr-0 mb-2 ml-[18px] p-0 list-disc text-[13px] text-text-muted [&_li]:mb-[3px]"
+        class="mt-1.5 mr-0 mb-2 ml-[18px] p-0 list-disc text-[13px] text-text-muted min-w-0 wrap-anywhere break-words [&_li]:mb-[3px]"
       >
         {#each item.bullets as bullet, idx (`${idx}:${String(bullet)}`)}
-          <li>{String(bullet)}</li>
+          <li class="min-w-0 wrap-anywhere break-words">{String(bullet)}</li>
         {/each}
       </ul>
     {/if}
 
     {#if item.triage_note || item.defer_wait_for}
       <div
-        class="text-xs text-text-soft bg-surface-2/60 border border-border-subtle rounded-[8px] px-2.5 py-1.5 flex flex-col gap-0.5"
+        class="text-xs text-text-soft bg-surface-2/60 border border-border-subtle rounded-[8px] px-2.5 py-1.5 flex flex-col gap-0.5 min-w-0 wrap-anywhere break-words"
       >
         {#if item.triage_note}
           <div>Triage: {item.triage_note}</div>
@@ -410,6 +410,6 @@
       </div>
     </div>
   {:else if item.summary}
-    <div class="text-xs text-text-soft truncate">{item.summary}</div>
+    <div class="text-xs text-text-soft min-w-0 truncate">{item.summary}</div>
   {/if}
 </article>

@@ -440,7 +440,7 @@
     {/if}
   </EmptyState>
 {:else}
-  <div class="flex flex-col gap-2.5">
+  <div class="flex flex-col gap-2.5 min-w-0">
     {#each visibleItems as entry (entry.key)}
       {@const expanded = isItemExpanded(entry.key, entry.defaultExpanded)}
       {#if entry.kind === "approval"}
