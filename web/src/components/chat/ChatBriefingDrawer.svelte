@@ -296,6 +296,7 @@
           {nowMs}
           busy={clearing || Boolean(busyIds[item.digest_id])}
           urgent={sevLower === "critical" || sevLower === "error"}
+          standalone={true}
           onAction={runItemAction}
         />
       {/each}
@@ -312,6 +313,7 @@
               {nowMs}
               busy={clearing || Boolean(busyIds[item.digest_id])}
               urgent={true}
+              standalone={true}
               onAction={runItemAction}
             />
           {/each}

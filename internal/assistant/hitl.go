@@ -293,6 +293,9 @@ func evaluateSpecialTurnHITL(tctx *toolExecContext, cleanRisk, toolName, dom, ru
 		}
 		return HITLDecision{Action: hitlActionAllow, Reason: reason, Domain: dom, Rule: ruleLabel, EffectClass: eff}, true
 	}
+	if tctx != nil && isReadOnlyWorkerTurn(tctx.ApprovalPolicy, tctx.Visibility, isUntrustedEventTurn(tctx)) && isReadOnlyWorkerTool(toolName, tctx.RequiredTool) {
+		return HITLDecision{Action: hitlActionAllow, Reason: "read_only_worker", Domain: dom, Rule: ruleLabel, EffectClass: HITLClassReadOnly}, true
+	}
 	if isUntrustedEventTurn(tctx) {
 		reason := "untrusted_external_effect"
 		if eff == HITLClassInternalWrite {

@@ -404,10 +404,11 @@ func (e *Engine) enqueueDueBriefingRechecks(ctx context.Context, nowISO string) 
 	if err != nil || len(dueRecheck) == 0 {
 		return
 	}
+	now := parseStoreTimestampUTC(nowISO, e.nowUTC())
 	var filtered []DigestItem
 	for _, it := range dueRecheck {
-		// Only auto-recheck cards whose recheck timer actually came due (or was bumped by new events).
-		if strings.TrimSpace(it.BriefingNextCheckAt) != "" && it.BriefingNextCheckAt <= nowISO {
+		// Recheck items whose active check timestamp is due (including legacy >2h items without next_check_at).
+		if resolveDigestItemNextCheckAt(it, now) <= nowISO {
 			filtered = append(filtered, it)
 		}
 	}

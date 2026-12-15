@@ -3782,6 +3782,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		UserMessageID:      opts.UserMessageID,
 		ReassignCount:      opts.ReassignCount,
 		InboxPayload:       opts.InboxPayload,
+		Visibility:         opts.Visibility,
 		ApprovalPolicy:     opts.ApprovalPolicy,
 		RequiredTool:       opts.RequiredTool,
 		CommittedDigestIDs: ts.committedDigestIDs,

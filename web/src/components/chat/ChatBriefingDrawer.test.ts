@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 describe('ChatBriefingDrawer', () => {
-  it('pins critical items, groups action and FYI items with 1-line summaries, expands details, and supports scoped actions', async () => {
+  it('merges channel groups, summarizes generic titles cleanly, expands actions on tap, and supports scoped clearing', async () => {
     const now = Date.now();
     const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
 
@@ -57,7 +57,7 @@ describe('ChatBriefingDrawer', () => {
         briefing_state: 'needs_input',
         next_check_at: iso(45 * 60_000),
         channel_id: 'general',
-        group_key: 'conv:slack:T1:C9',
+        group_key: 'conv:slack:T1:C9:t1',
         group_label: 'Slack · #eng',
         urgency: 'action',
         ignore_item_target: 'slack:T1:C9:w1',
@@ -71,11 +71,11 @@ describe('ChatBriefingDrawer', () => {
         category: 'slack',
         severity: 'info',
         subject: 'slack:T1:C9:m1',
-        title: 'Design sync notes',
-        brief_line: 'Design sync Figma notes shared',
-        summary: 'Figma link shared',
+        title: 'Slack message in #eng',
+        brief_line: '',
+        summary: 'Figma link shared for mobile spacing tweaks.',
         channel_id: 'general',
-        group_key: 'conv:slack:T1:C9',
+        group_key: 'conv:slack:T1:C9:t2',
         group_label: 'Slack · #eng',
         urgency: 'fyi',
         ignore_item_target: 'slack:T1:C9:m1',
@@ -150,7 +150,7 @@ describe('ChatBriefingDrawer', () => {
 
         if (scope === 'group') {
           boardItems = boardItems.filter(
-            (it) => it.group_key.toLowerCase() !== groupKey.toLowerCase()
+            (it) => !it.group_key.toLowerCase().startsWith(groupKey.toLowerCase())
           );
         } else if (scope === 'fyi') {
           boardItems = boardItems.filter((it) => it.urgency === 'action');
@@ -183,8 +183,10 @@ describe('ChatBriefingDrawer', () => {
     await screen.findByText('Live · 2 action · 2 FYI · 1 deferred');
     await screen.findByText('Urgent (1)');
     await screen.findByText('Main CI failed on unit tests (#88)');
-    await screen.findByText('Slack · #eng');
+    expect(screen.getAllByText('Slack · #eng')).toHaveLength(1);
     await screen.findByText('Alice asked for approval on deploy PR in #eng');
+    await screen.findByText('Figma link shared for mobile spacing tweaks.');
+    expect(screen.queryByRole('button', { name: 'Thread' })).toBeNull();
     expect(screen.queryByText('Full Slack message: Need sign-off before freeze.')).toBeNull();
     expect(onBadgeChange).toHaveBeenCalledWith({ count: 4, actionCount: 2 });
 
@@ -192,6 +194,18 @@ describe('ChatBriefingDrawer', () => {
     await screen.findByText('Full Slack message: Need sign-off before freeze.');
     await screen.findByText('Reply in thread or approve rollout');
     await screen.findByText(/recheck 45m/);
+    expect(screen.getByRole('button', { name: 'Thread' })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'More briefing actions' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Mute this item (24h)' }));
+    await waitFor(() => {
+      expect(actionReqs).toContainEqual({
+        id: 'lb-slack-warn',
+        action: 'ignore_events',
+        scope: 'item',
+        hours: 24,
+      });
+    });
 
     await fireEvent.click(screen.getByRole('button', { name: 'Investigate' }));
     await waitFor(() => {
@@ -203,17 +217,6 @@ describe('ChatBriefingDrawer', () => {
       });
     });
     expect(onFocusTopic).toHaveBeenCalledWith('top-ci-88', 'work');
-
-    await fireEvent.click(screen.getAllByRole('button', { name: 'More briefing actions' })[0]);
-    await fireEvent.click(screen.getByRole('menuitem', { name: 'Mute this item (24h)' }));
-    await waitFor(() => {
-      expect(actionReqs).toContainEqual({
-        id: 'lb-slack-warn',
-        action: 'ignore_events',
-        scope: 'item',
-        hours: 24,
-      });
-    });
 
     await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
     await waitFor(() => {

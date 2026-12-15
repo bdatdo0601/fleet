@@ -297,15 +297,8 @@ func (s *Store) ClearLiveBriefingItems(scope, groupKey, nowISO string) (int, err
 		    updated_at = ?
 		WHERE status = 'notified' AND escalated_topic_id = ''`
 	args := []any{ts, ts}
-	switch cleanScope {
-	case "fyi":
+	if cleanScope == "fyi" {
 		query += ` AND briefing_urgency != 'action' AND lower(severity) NOT IN ('critical', 'error', 'warn')`
-	case "group":
-		if cleanGroup == "" {
-			return 0, nil
-		}
-		query += ` AND (lower(briefing_group_key) = lower(?) OR (briefing_group_key = '' AND lower(category) = lower(?)))`
-		args = append(args, cleanGroup, cleanGroup)
 	}
 
 	s.mu.Lock()
@@ -313,12 +306,59 @@ func (s *Store) ClearLiveBriefingItems(scope, groupKey, nowISO string) (int, err
 	if s.db == nil {
 		return 0, errors.New("assistant store is closed")
 	}
+	if cleanScope == "group" {
+		return clearGroupLiveBriefingItemsLocked(s.db, cleanGroup, ts)
+	}
 	res, err := s.db.Exec(query, args...)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
 	return int(n), nil
+}
+
+func clearGroupLiveBriefingItemsLocked(db *sql.DB, cleanGroup, ts string) (int, error) {
+	if cleanGroup == "" {
+		return 0, nil
+	}
+	rows, qErr := db.Query(`SELECT ` + digestSelectCols + ` FROM assistant_digest_items WHERE status = 'notified' AND escalated_topic_id = ''`)
+	if qErr != nil {
+		return 0, qErr
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		it, sErr := scanDigestItem(rows)
+		if sErr != nil {
+			return 0, sErr
+		}
+		rawGK := strings.TrimSpace(it.BriefingGroupKey)
+		canonGK := normalizeBriefingBoardGroupKey(rawGK, it)
+		if strings.EqualFold(canonGK, cleanGroup) ||
+			strings.EqualFold(rawGK, cleanGroup) ||
+			(rawGK == "" && strings.EqualFold(strings.TrimSpace(it.Category), cleanGroup)) {
+			ids = append(ids, it.ID)
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return 0, rErr
+	}
+	cleared := 0
+	for _, id := range ids {
+		if _, execErr := db.Exec(
+			`UPDATE assistant_digest_items
+			 SET status = 'handled',
+			     read_at = CASE WHEN read_at = '' THEN ? ELSE read_at END,
+			     read_source = 'briefing_clear',
+			     disposition_reason = 'user_briefing_clear',
+			     updated_at = ?
+			 WHERE id = ? AND status = 'notified'`,
+			ts, ts, id,
+		); execErr == nil {
+			cleared++
+		}
+	}
+	return cleared, nil
 }
 
 func (s *Store) countActiveDeferredDigestItems(nowISO string) int {
@@ -371,14 +411,16 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 	normItem := it
 	normItem.Category = normCat
 
-	gk, gl, urg := deriveBriefingGroupMeta(normItem, triageDecisionItem{
+	gk, _, urg := deriveBriefingGroupMeta(normItem, triageDecisionItem{
 		Urgency:  normItem.BriefingUrgency,
 		GroupKey: normItem.BriefingGroupKey,
 	})
 	if existingGK := strings.TrimSpace(it.BriefingGroupKey); existingGK != "" && normCat != "inbox" && normCat == strings.ToLower(strings.TrimSpace(it.Category)) {
 		gk = existingGK
 	}
-	if existingGL := strings.TrimSpace(it.BriefingGroupLabel); existingGL != "" && !strings.EqualFold(existingGL, "Updates") && !strings.EqualFold(existingGL, "other") {
+	gk = normalizeBriefingBoardGroupKey(gk, normItem)
+	gl := formatBriefingGroupLabel(gk, normItem)
+	if existingGL := strings.TrimSpace(it.BriefingGroupLabel); existingGL != "" && !isGenericOrRawGroupLabel(existingGL) && gl == "Updates" {
 		gl = existingGL
 	}
 	if isDigestItemBriefingAction(it) {
@@ -389,10 +431,7 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 	itemTarget, sourceTarget := deriveDigestIgnorePreviewTargets(it)
 	chID := normalizeDigestChannel(cmp.Or(it.EscalatedChannel, it.SuggestedChannel))
 	title := cmp.Or(it.Title, it.ID)
-	briefLine := strings.TrimSpace(it.BriefingLine)
-	if briefLine == "" {
-		briefLine = title
-	}
+	briefLine := deriveBriefLineFallback(normItem, gl)
 	return LiveBriefingItem{
 		DigestID:           it.ID,
 		Category:           normCat,

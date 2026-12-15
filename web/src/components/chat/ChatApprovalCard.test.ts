@@ -162,4 +162,32 @@ describe('ChatApprovalCard untrusted event trust options', () => {
     await fireEvent.click(screen.getByRole('menuitem', { name: 'Allow example.com (30m)' }));
     expect(await scopePromise).toEqual({ decision: 'approve', scope: 'ttl_30m' });
   });
+
+  it('formats code_exec intent, detected tool calls, and Why flagged context', () => {
+    const approval = {
+      id: 'apr-code-exec',
+      channel_id: 'general',
+      tool_name: 'code_exec',
+      risk_level: 'sandbox_exec',
+      summary: 'Inspect #eng thread for audit confirmation (calls: mcp.slacker.read_messages)',
+      hitl_reason: 'untrusted_external_effect',
+      hitl_rule: 'sandbox:sandbox_exec=ask',
+      args_json: JSON.stringify({
+        lang: 'python',
+        reason: 'Inspect #eng thread for audit confirmation',
+        code: 'res = mcp.slacker.read_messages(channel="C123")\nRESULT = res',
+      }),
+      status: 'pending',
+    } satisfies ApprovalRecord;
+
+    render(ChatApprovalCard, { props: { approval } });
+
+    expect(
+      screen.getByText('Why flagged: untrusted_external_effect (sandbox:sandbox_exec=ask)')
+    ).toBeTruthy();
+    const codeBlock = document.querySelector('pre code')?.textContent ?? '';
+    expect(codeBlock).toContain('Intent: Inspect #eng thread for audit confirmation');
+    expect(codeBlock).toContain('Calls: mcp.slacker.read_messages');
+    expect(codeBlock).toContain('res = mcp.slacker.read_messages(channel="C123")');
+  });
 });
