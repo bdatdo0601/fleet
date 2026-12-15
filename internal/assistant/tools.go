@@ -218,6 +218,7 @@ type toolExecContext struct {
 	UserMessageID      int64
 	ReassignCount      int
 	InboxPayload       map[string]any
+	Visibility         string
 	ApprovalPolicy     string
 	RequiredTool       string
 	CommittedDigestIDs map[string]struct{}
@@ -896,14 +897,14 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 }
 
 func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
-	isReadOnly := tctx != nil && tctx.ApprovalPolicy == ApprovalPolicyReadOnly
+	isReadOnly := tctx != nil && isReadOnlyWorkerTurn(tctx.ApprovalPolicy, tctx.Visibility, isUntrustedEventTurn(tctx))
 	if name == "tools_search" || name == "tools_info" || name == "code_exec" {
 		if isReadOnly {
 			return nil, newErr(fmt.Sprintf("tool %q is disabled under read_only approval policy", name), http.StatusForbidden)
 		}
 		return e.dispatchCodeModeTool(ctx, name, args, rawArgs, tctx)
 	}
-	if isReadOnly && !isReadOnlyWorkerTool(name, tctx.RequiredTool) {
+	if isReadOnly && !e.isAllowedReadOnlyTool(ctx, name, tctx.RequiredTool) {
 		return nil, newErr(fmt.Sprintf("tool %q is disabled under read_only approval policy", name), http.StatusForbidden)
 	}
 	if name == commitBriefingUpdatesToolName {

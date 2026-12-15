@@ -536,20 +536,19 @@ func (e *Engine) EnqueueBriefingWorkerJob(ctx context.Context, items []DigestIte
 	kind := cmp.Or(strings.TrimSpace(jobKind), briefingRecheckSource)
 
 	ids := make([]string, 0, len(items))
+	untrustedRefs := make([]UntrustedEventRef, 0, len(items))
 	allTrusted := true
 	for _, it := range items {
 		ids = append(ids, it.ID)
 		if !it.IsTrusted() {
 			allTrusted = false
+			untrustedRefs = append(untrustedRefs, it.EffectiveUntrustedEvents()...)
 		}
 	}
 	approvalPolicy := ApprovalPolicyAuto
-	if !allTrusted {
-		approvalPolicy = ApprovalPolicyRequireApproval
-	}
 
 	contextJSON := e.buildBriefingWorkerContext(ctx, items)
-	prompt := fmt.Sprintf(`Review these active Briefing items (%s) using surrounding event context and available tools when helpful.
+	prompt := fmt.Sprintf(`Review these active Briefing items (%s) using surrounding event context and available inspection tools (%s, fleet_list_agents, vault_search, vault_read, mcp__slacker__read_messages) when helpful.
 
 Rules:
 1. Write a crisp single-sentence headline ("brief_line", <=100 chars, plain readable names — never raw Slack C/U IDs) plus full detail in "summary".
@@ -558,7 +557,7 @@ Rules:
 4. Before finishing, call %s once with one update entry per listed digest_id using its exact expected_revision.
 
 Items context JSON:
-%s`, cmp.Or(reason, kind), commitBriefingUpdatesToolName, contextJSON)
+%s`, cmp.Or(reason, kind), "fleet_events_list", commitBriefingUpdatesToolName, contextJSON)
 
 	dedupeKey := fmt.Sprintf("briefing:%s:%s", kind, strings.Join(ids, ","))
 	payload := map[string]any{
@@ -570,8 +569,8 @@ Items context JSON:
 		"target_digest_ids": ids,
 		"title":             fmt.Sprintf("Briefing %s (%d item%s)", strings.TrimPrefix(kind, "briefing_"), len(ids), pluralS(len(ids))),
 		"reason":            reason,
-		"untrusted_event":   !allTrusted,
 	}
+	setPayloadEventTrust(payload, allTrusted, untrustedRefs)
 	ev, inserted, err := e.store.EnqueueInbox("general", kind, dedupeKey, payload, model)
 	if err != nil {
 		return 0, err

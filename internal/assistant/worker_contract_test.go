@@ -515,3 +515,234 @@ func TestBriefingChannelGroupingFallbackAndLegacyRecheck(t *testing.T) {
 		t.Fatalf("expected 2 channel items cleared leaving 1 item, cleared=%d counts=%+v", cleared, afterClear.Counts)
 	}
 }
+
+func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "assistant.db")
+	cfgPath := filepath.Join(dir, "assistant.json")
+	vaultDir := filepath.Join(dir, "vault")
+
+	var step atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := step.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeToolCall := func(id, name, args string) {
+			chunk := map[string]any{
+				"choices": []map[string]any{{
+					"delta": map[string]any{
+						"tool_calls": []map[string]any{{
+							"index": 0,
+							"id":    id,
+							"type":  "function",
+							"function": map[string]any{
+								"name":      name,
+								"arguments": args,
+							},
+						}},
+					},
+				}},
+			}
+			b, _ := json.Marshal(chunk)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+		switch n {
+		case 1:
+			writeToolCall("c1", "fleet_events_list", `{"limit":5}`)
+		case 2:
+			writeToolCall("c2", commitBriefingUpdatesToolName, `{"updates":[{"digest_id":"dg-untrusted-ro","expected_revision":1,"outcome":"update","brief_line":"Audit review still awaiting response","summary":"Checked recent events; no owner reply yet."}]}`)
+		default:
+			chunk := map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": "Recheck completed silently without approvals."}}}}
+			b, _ := json.Marshal(chunk)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	eng, err := Open(dbPath, cfgPath, vaultDir, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.Routing.Mode = RoutingModeOff
+	cfg.Sandbox.Enabled = true
+	cfg.Sandbox.CodeMode = CodeModeOnly
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	untrusted := false
+	base := time.Now().UTC().Add(-3 * time.Hour)
+	baseISO := formatTimerUTC(base)
+	_, err = eng.store.UpsertDigestItem(DigestItem{
+		ID:               "dg-untrusted-ro",
+		Category:         "slack",
+		SuggestedChannel: "general",
+		Subject:          "slack:purplefish:C0RO1:100.1",
+		Title:            "Slack message in #eng (purplefish)",
+		Summary:          "Audit packet question still open.",
+		Severity:         "warn",
+		Status:           DigestStatusNotified,
+		Trusted:          &untrusted,
+		UntrustedEvents: []UntrustedEventRef{{
+			EventID: 99,
+			Source:  "plugin:slacker",
+			Type:    "slack.message",
+			Actor:   "U_ALICE",
+		}},
+		ReadAt:     baseISO,
+		ReadSource: "triage",
+		CreatedAt:  baseISO,
+		UpdatedAt:  baseISO,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Single auto route + populated untrusted_events refs on untrusted briefing recheck jobs.
+	items, err := eng.store.ListLiveBriefingItems(10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("expected 1 live item, got %+v err=%v", items, err)
+	}
+	id, err := eng.EnqueueBriefingWorkerJob(t.Context(), items, briefingRecheckSource, "periodic recheck")
+	if err != nil || id == 0 {
+		t.Fatalf("EnqueueBriefingWorkerJob failed: id=%d err=%v", id, err)
+	}
+	claimed, err := eng.store.ClaimNextInboxWithLimits(nil, true)
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimNextInboxWithLimits failed: %v", err)
+	}
+	var payload map[string]any
+	_ = json.Unmarshal([]byte(claimed.PayloadJSON), &payload)
+	spec := ParseInboxWorkerSpec(*claimed, payload)
+	if spec.ApprovalPolicy != ApprovalPolicyAuto {
+		t.Fatalf("expected approval_policy=%q, got %q", ApprovalPolicyAuto, spec.ApprovalPolicy)
+	}
+	if spec.Visibility != WorkerVisibilitySilent || spec.RequiredTool != commitBriefingUpdatesToolName {
+		t.Fatalf("unexpected silent contract spec: %+v", spec)
+	}
+	if u, _ := payload["untrusted_event"].(bool); !u {
+		t.Fatalf("expected untrusted_event=true in payload, got %v", payload["untrusted_event"])
+	}
+	refs := extractUntrustedEventRefsFromPayload(payload)
+	if len(refs) == 0 || refs[0].Actor != "U_ALICE" {
+		t.Fatalf("expected untrusted_events with actor U_ALICE preserved in payload, got %+v", refs)
+	}
+
+	// 2. Silent ApprovalPolicyAuto narrows to direct read-only tools when untrusted, while keeping full proactive tools when trusted.
+	untrustedSpecs := eng.buildTurnToolsForDecision(t.Context(), "general", turnOptions{
+		ApprovalPolicy:    ApprovalPolicyAuto,
+		Visibility:        WorkerVisibilitySilent,
+		UntrustedEvent:    true,
+		UntrustedEventSet: true,
+		RequiredTool:      commitBriefingUpdatesToolName,
+		SandboxMode:       "ro",
+	}, true)
+	untrustedNames := make(map[string]bool, len(untrustedSpecs))
+	for _, sp := range untrustedSpecs {
+		untrustedNames[sp.Function.Name] = true
+	}
+	for _, want := range []string{"fleet_events_list", "vault_read", commitBriefingUpdatesToolName} {
+		if !untrustedNames[want] {
+			t.Fatalf("expected untrusted silent auto toolset to include %q", want)
+		}
+	}
+	for _, forbid := range []string{"code_exec", "tools_search", "tools_info", "ask_form", "vault_write", "fleet_spawn_agent"} {
+		if untrustedNames[forbid] {
+			t.Fatalf("expected untrusted silent auto toolset to exclude %q", forbid)
+		}
+	}
+
+	trustedSpecs := eng.buildTurnToolsForDecision(t.Context(), "general", turnOptions{
+		ApprovalPolicy:    ApprovalPolicyAuto,
+		Visibility:        WorkerVisibilitySilent,
+		UntrustedEvent:    false,
+		UntrustedEventSet: true,
+		RequiredTool:      commitBriefingUpdatesToolName,
+	}, true)
+	trustedNames := make(map[string]bool, len(trustedSpecs))
+	for _, sp := range trustedSpecs {
+		trustedNames[sp.Function.Name] = true
+	}
+	if !trustedNames["code_exec"] {
+		t.Fatalf("expected trusted silent auto turn in CodeModeOnly to keep code_exec")
+	}
+
+	// 3. EvaluateHITL allows read-only MCP inspection tools on silent untrusted auto turns while blocking vault_write, host_exec, and explicit deny.
+	roCtx := &toolExecContext{
+		ChannelID:         "general",
+		Source:            briefingRecheckSource,
+		Visibility:        WorkerVisibilitySilent,
+		ApprovalPolicy:    ApprovalPolicyAuto,
+		RequiredTool:      commitBriefingUpdatesToolName,
+		UntrustedEvent:    true,
+		UntrustedEventSet: true,
+		Config:            cfg,
+	}
+	decRead := eng.EvaluateHITL(cfg, roCtx, "external", "mcp__slacker__read_messages")
+	if decRead.Action != hitlActionAllow || decRead.Reason != "read_only_worker" {
+		t.Fatalf("expected read_only_worker allow for mcp__slacker__read_messages, got %+v", decRead)
+	}
+	decWrite := eng.EvaluateHITL(cfg, roCtx, "vault_write", "vault_write")
+	if decWrite.Action != hitlActionAsk {
+		t.Fatalf("expected vault_write on untrusted auto turn to still require ask, got %+v", decWrite)
+	}
+	decHost := eng.EvaluateHITL(cfg, roCtx, "host_exec", "host_exec")
+	if decHost.Action != hitlActionDeny {
+		t.Fatalf("expected host_exec denied on silent untrusted worker, got %+v", decHost)
+	}
+	denyCfg := cfg
+	denyCfg.HITL.DefaultPolicy.Domains = map[string]string{"external_mcp": hitlActionDeny}
+	roDenyCtx := *roCtx
+	roDenyCtx.Config = denyCfg
+	decExplicitDeny := eng.EvaluateHITL(denyCfg, &roDenyCtx, "external", "mcp__slacker__read_messages")
+	if decExplicitDeny.Action != hitlActionDeny {
+		t.Fatalf("expected explicit HITL deny respected on silent untrusted worker, got %+v", decExplicitDeny)
+	}
+
+	// 4. Executing the claimed recheck job creates zero assistant_approvals rows.
+	if err := eng.processInboxEvent(t.Context(), *claimed); err != nil {
+		t.Fatalf("processInboxEvent failed: %v", err)
+	}
+	approvals, err := eng.store.ListApprovals("", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(approvals) != 0 {
+		t.Fatalf("expected zero approval rows created during read-only recheck, got %+v", approvals)
+	}
+
+	// 5. summarizeCodeExecIntent highlights plain-English reason and detected calls.
+	withReason := summarizeCodeExecIntent(
+		"python",
+		"tools.parallel([lambda: mcp.slacker.read_messages(channel='C1'), lambda: vault.read(path='note.md')])",
+		"Check recent #eng messages against the audit note",
+		"chat",
+	)
+	if !strings.Contains(withReason, "Check recent #eng messages against the audit note") ||
+		!strings.Contains(withReason, "mcp.slacker.read_messages, vault.read") {
+		t.Fatalf("unexpected summarizeCodeExecIntent with reason: %q", withReason)
+	}
+	withoutReason := summarizeCodeExecIntent(
+		"python",
+		"fleet.list_agents()\nmcp.slacker.read_messages(channel='C1')",
+		"",
+		"briefing_recheck",
+	)
+	if !strings.Contains(withoutReason, "fleet.list_agents, mcp.slacker.read_messages") ||
+		!strings.Contains(withoutReason, "briefing_recheck") {
+		t.Fatalf("unexpected summarizeCodeExecIntent without reason: %q", withoutReason)
+	}
+}

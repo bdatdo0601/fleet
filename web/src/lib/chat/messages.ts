@@ -211,7 +211,61 @@ function formatHostExecArgs(argsJSON?: string) {
   return lines.join('\n');
 }
 
+const CODE_EXEC_CALL_RE =
+  /\b(?:mcp\.[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+|(?:fleet|vault|sandbox|host|skill|custom|custom_admin|config|mcp_admin|creds|timer|ui|util|tools)\.[a-zA-Z0-9_]+)\s*\(/g;
+
+function extractCodeExecCalls(code: string) {
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  for (const match of code.matchAll(CODE_EXEC_CALL_RE)) {
+    const name = match[0].replace(/\s*\($/, '');
+
+    if (!name || name === 'tools.parallel' || name === 'tools.sleep' || seen.has(name)) {
+      continue;
+    }
+
+    seen.add(name);
+    out.push(name);
+  }
+
+  return out;
+}
+
+function formatCodeExecArgs(parsed: JsonObject) {
+  const reason = readTextValue(parsed.reason).trim();
+  const code = readTextValue(parsed.code);
+  const lang = readTextValue(parsed.lang).trim() || 'python';
+  const workdir = readTextValue(parsed.workdir).trim();
+  const calls = extractCodeExecCalls(code);
+  const lines: string[] = [];
+
+  if (reason) {
+    lines.push(`Intent: ${reason}`);
+  }
+
+  if (calls.length > 0) {
+    lines.push(`Calls: ${calls.join(', ')}`);
+  }
+
+  const meta = workdir && workdir !== '.' ? `${lang}, workdir=${workdir}` : lang;
+  lines.push(`[${meta}]`);
+
+  const preview = code.length > 1200 ? `${code.slice(0, 1200)}\n... [truncated]` : code;
+
+  if (preview.trim()) {
+    lines.push('');
+    lines.push(preview);
+  }
+
+  return lines.join('\n');
+}
+
 function formatKnownToolApprovalArgs(name: string, parsed: JsonObject, argsJSON?: string) {
+  if (name === 'code_exec') {
+    return formatCodeExecArgs(parsed);
+  }
+
   if (name === 'host_edit_file') {
     return formatHostEditFileArgs(parsed);
   }

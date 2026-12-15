@@ -349,6 +349,11 @@
         Triggered by untrusted event: {untrustedSummary}
       </div>
     {/if}
+    {#if approval.hitl_reason}
+      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
+        Why flagged: {approval.hitl_reason}{approval.hitl_rule ? ` (${approval.hitl_rule})` : ""}
+      </div>
+    {/if}
     {#if elicArgs.message}
       <div class="text-xs min-w-0 wrap-anywhere break-words leading-[1.4]">
         <ChatMarkdown content={String(elicArgs.message)} />
@@ -453,6 +458,11 @@
     {#if approval.untrusted_turn && untrustedSummary}
       <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
         Triggered by untrusted event: {untrustedSummary}
+      </div>
+    {/if}
+    {#if approval.hitl_reason}
+      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
+        Why flagged: {approval.hitl_reason}{approval.hitl_rule ? ` (${approval.hitl_rule})` : ""}
       </div>
     {/if}
     <pre

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -49,7 +50,7 @@ func codeModeToolSpecs() []ToolSpec {
 				"lang":        strProp("Execution language: python (default) or ts"),
 				"workdir":     strProp("Relative working directory inside /work (default .)"),
 				"timeout_sec": intProp("Execution timeout in seconds (default 60, max 300; paused automatically while waiting on human approvals)"),
-				"reason":      strProp("Short reason shown if approval is required"),
+				"reason":      strProp("Plain-English 1-sentence intention explaining what this script does and why (shown on approval cards)"),
 			}, "code"),
 		),
 	}
@@ -71,7 +72,7 @@ func buildCodeModePromptSectionForTurn(cfg Config, mode string, disableHostTools
 		hostNs = ""
 	}
 	fmt.Fprintf(&b, "- Namespaces: `fleet.*`, `vault.*`, %s`sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, `tools.<name>(...)`. Hot-reloads apply next line.\n", hostNs)
-	fmt.Fprintf(&b, "- Combine discovery, reads, processing, and UI in one `code_exec` (`tools.parallel` Py sync/`RESULT`; `Promise.all` TS `return`; <= 3 rounds; HITL %ds).\n",
+	fmt.Fprintf(&b, "- Combine discovery, reads, processing, and UI in one `code_exec` (`tools.parallel` Py sync/`RESULT`; `Promise.all` TS `return`; <= 3 rounds; HITL %ds; include `reason`).\n",
 		normalizeSandboxConfig(cfg.Sandbox).CodeApprovalTimeoutSec)
 	return b.String()
 }
@@ -101,6 +102,57 @@ func validateCodeExecLang(rawLang string) (string, error) {
 	}
 }
 
+var codeExecCallRe = regexp.MustCompile(`\b(?:mcp\.[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+|(?:fleet|vault|sandbox|host|skill|custom|custom_admin|config|mcp_admin|creds|timer|ui|util|tools)\.[a-zA-Z0-9_]+)\s*\(`)
+
+func extractCodeExecToolCalls(code string) []string {
+	matches := codeExecCallRe.FindAllString(code, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, raw := range matches {
+		name := strings.TrimSpace(strings.TrimSuffix(raw, "("))
+		if name == "" || name == "tools.parallel" || name == "tools.sleep" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+func summarizeCodeExecIntent(lang, code, reason, source string) string {
+	cleanReason := truncateText(strings.TrimSpace(reason), 140)
+	calls := extractCodeExecToolCalls(code)
+	callsStr := ""
+	if len(calls) > 0 {
+		shown := calls
+		suffix := ""
+		if len(calls) > 4 {
+			shown = calls[:4]
+			suffix = fmt.Sprintf(" +%d more", len(calls)-4)
+		}
+		callsStr = strings.Join(shown, ", ") + suffix
+	}
+	if cleanReason != "" {
+		if callsStr != "" {
+			return fmt.Sprintf("%s (calls: %s)", cleanReason, callsStr)
+		}
+		return cleanReason
+	}
+	if callsStr != "" {
+		if !isDirectChatSource(source) && strings.TrimSpace(source) != "" {
+			return fmt.Sprintf("Run %s script calling %s during %s", lang, callsStr, strings.TrimSpace(source))
+		}
+		return fmt.Sprintf("Run %s script calling %s", lang, callsStr)
+	}
+	if !isDirectChatSource(source) && strings.TrimSpace(source) != "" {
+		return fmt.Sprintf("Run %s code_exec during %s run", lang, strings.TrimSpace(source))
+	}
+	return fmt.Sprintf("Run %s code_exec", lang)
+}
+
 func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
 	if !tctx.Config.Sandbox.Enabled {
 		return nil, newErr("sandbox is disabled; enable it in Assistant Settings", http.StatusBadRequest)
@@ -119,15 +171,16 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 	if err != nil {
 		return nil, err
 	}
+	intentSummary := summarizeCodeExecIntent(lang, code, strArg(args, "reason"), tctx.Source)
 	if isDirectChatSource(tctx.Source) {
 		rule := effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "sandbox_exec")
 		if rule == hitlActionDeny || rule == hitlActionAsk {
-			if err := e.checkToolHITL(tctx, "sandbox_exec", "code_exec", fmt.Sprintf("Run %s code_exec", lang), cmp.Or(rawArgs, "{}")); err != nil {
+			if err := e.checkToolHITL(tctx, "sandbox_exec", "code_exec", intentSummary, cmp.Or(rawArgs, "{}")); err != nil {
 				return nil, err
 			}
 		}
 	} else if !isApprovedReplay(tctx) {
-		if err := e.checkToolHITL(tctx, "sandbox_exec", "code_exec", fmt.Sprintf("Run %s code_exec during %s run", lang, cmp.Or(tctx.Source, "background")), cmp.Or(rawArgs, "{}")); err != nil {
+		if err := e.checkToolHITL(tctx, "sandbox_exec", "code_exec", intentSummary, cmp.Or(rawArgs, "{}")); err != nil {
 			return nil, err
 		}
 	}

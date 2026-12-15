@@ -12,28 +12,62 @@ import (
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
-func isReadOnlyWorkerTool(name, requiredTool string) bool {
-	if requiredTool != "" && strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(requiredTool)) {
+func isReadOnlyWorkerTurn(policy, visibility string, untrusted bool) bool {
+	if policy == ApprovalPolicyReadOnly {
 		return true
 	}
-	if def, ok := builtInToolIndex[name]; ok {
-		return def.ReplayPolicy == ReplayPolicySafe
-	}
+	return policy == ApprovalPolicyAuto && visibility == WorkerVisibilitySilent && untrusted
+}
+
+func isReadOnlyMCPToolName(name string) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
-	if strings.HasPrefix(low, "mcp__") {
-		for _, ro := range []string{"__read_", "__list_", "__get_", "__search_", "__resolve_", "__inspect_"} {
-			if strings.Contains(low, ro) {
-				return true
-			}
+	if !strings.HasPrefix(low, "mcp__") {
+		return false
+	}
+	for _, ro := range []string{"__read_", "__list_", "__get_", "__search_", "__resolve_", "__inspect_", "__status", "__history", "__info"} {
+		if strings.Contains(low, ro) {
+			return true
 		}
 	}
 	return false
 }
 
-func filterReadOnlyToolSpecs(specs []ToolSpec, requiredTool string) []ToolSpec {
+func isReadOnlyWorkerTool(name, requiredTool string) bool {
+	clean := strings.TrimSpace(name)
+	if requiredTool != "" && strings.EqualFold(clean, strings.TrimSpace(requiredTool)) {
+		return true
+	}
+	switch strings.ToLower(clean) {
+	case "tools_search", "tools_info", "code_exec", "sandbox_exec",
+		"ask_form", "render_table", "render_dashboard", "render_ui", "render_a2ui", "render_card":
+		return false
+	}
+	if def, ok := builtInToolIndex[clean]; ok {
+		return def.ReplayPolicy == ReplayPolicySafe
+	}
+	return isReadOnlyMCPToolName(clean)
+}
+
+func (e *Engine) isAllowedReadOnlyTool(ctx context.Context, name, requiredTool string) bool {
+	clean := strings.TrimSpace(name)
+	if requiredTool != "" && strings.EqualFold(clean, strings.TrimSpace(requiredTool)) {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(clean), "mcp__") {
+		if e != nil && e.mcp != nil {
+			if ext, ok := e.mcp.FindTool(ctx, clean); ok {
+				return !ext.Destructive && !ext.RequireApproval && (ext.ReadOnly || isReadOnlyMCPToolName(clean))
+			}
+		}
+		return isReadOnlyMCPToolName(clean)
+	}
+	return isReadOnlyWorkerTool(clean, requiredTool)
+}
+
+func (e *Engine) filterReadOnlyToolSpecs(ctx context.Context, specs []ToolSpec, requiredTool string) []ToolSpec {
 	out := make([]ToolSpec, 0, len(specs))
 	for _, sp := range specs {
-		if isReadOnlyWorkerTool(sp.Function.Name, requiredTool) {
+		if e.isAllowedReadOnlyTool(ctx, sp.Function.Name, requiredTool) {
 			out = append(out, sp)
 		}
 	}
@@ -181,9 +215,12 @@ func (e *Engine) buildTurnToolsForDecision(ctx context.Context, chID string, opt
 	if opts.ProactiveDecision == "fyi" && opts.RequiredTool == "" {
 		return nil
 	}
-	specs := e.buildToolSpecsForTurn(ctx, chID, opts.TopicID, opts.SandboxMode, disableHostTools)
-	if opts.ApprovalPolicy == ApprovalPolicyReadOnly {
-		specs = filterReadOnlyToolSpecs(specs, opts.RequiredTool)
+	untrusted := isUntrustedTurn(opts.TriggerSource, opts.UntrustedEvent, opts.UntrustedEventSet)
+	var specs []ToolSpec
+	if isReadOnlyWorkerTurn(opts.ApprovalPolicy, opts.Visibility, untrusted) {
+		specs = e.filterReadOnlyToolSpecs(ctx, e.buildDirectToolSpecsForTurn(ctx, chID, opts.TopicID, opts.SandboxMode, disableHostTools), opts.RequiredTool)
+	} else {
+		specs = e.buildToolSpecsForTurn(ctx, chID, opts.TopicID, opts.SandboxMode, disableHostTools)
 	}
 	if opts.RequiredTool == commitBriefingUpdatesToolName {
 		hasCommitTool := false
