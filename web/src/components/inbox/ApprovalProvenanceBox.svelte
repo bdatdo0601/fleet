@@ -55,8 +55,8 @@
 </script>
 
 {#if hasProvenance}
-  <div class="rounded-[10px] border border-border-subtle bg-bg px-3 py-2 flex flex-col gap-1.5 text-xs min-w-0">
-    <div class="flex flex-wrap items-center justify-between gap-2">
+  <div class="rounded-[10px] border border-border-subtle bg-bg px-3 py-2 flex flex-col gap-1.5 text-xs min-w-0 overflow-hidden">
+    <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
       <div class="flex flex-wrap items-center gap-1.5 min-w-0">
         {#if approval.hitl_effect_class}
           <Badge
@@ -65,17 +65,17 @@
           />
         {/if}
         {#if approval.hitl_reason}
-          <span class="font-medium text-text">Why flagged: {approval.hitl_reason}</span>
+          <span class="font-medium text-text min-w-0 wrap-anywhere break-words">Why flagged: {approval.hitl_reason}</span>
         {/if}
         {#if approval.hitl_rule}
-          <code class="font-mono text-[11px] px-1.5 py-0.5 rounded-[5px] bg-surface-alt border border-border-subtle text-text-muted">
+          <code class="font-mono text-[11px] px-1.5 py-0.5 rounded-[5px] bg-surface-alt border border-border-subtle text-text-muted max-w-full min-w-0 wrap-anywhere break-words">
             {approval.hitl_rule}
           </code>
         {/if}
       </div>
       <button
         type="button"
-        class="btn btn-sm"
+        class="btn btn-sm shrink-0"
         aria-expanded={traceOpen}
         onclick={() => {
           traceOpen = !traceOpen;
@@ -86,7 +86,7 @@
     </div>
 
     {#if approval.trigger_source || approval.trigger_actor || approval.trigger_digest_id}
-      <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-text-soft">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-text-soft min-w-0 wrap-anywhere break-words">
         {#if approval.trigger_source}
           <span>Source: <span class="text-text-muted">{approval.trigger_source}</span></span>
         {/if}
@@ -94,7 +94,7 @@
           <span>Actor: <span class="text-text-muted">{approval.trigger_actor}</span></span>
         {/if}
         {#if approval.trigger_digest_id}
-          <span>Digest: <code class="font-mono">{approval.trigger_digest_id}</code></span>
+          <span>Digest: <code class="font-mono wrap-anywhere break-all">{approval.trigger_digest_id}</code></span>
         {/if}
       </div>
     {/if}
@@ -104,10 +104,10 @@
     {/if}
 
     {#if approval.untrusted_events && approval.untrusted_events.length > 0}
-      <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-text-soft">
+      <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-text-soft min-w-0">
         <span>Untrusted input:</span>
         {#each approval.untrusted_events as ev, i (`${ev.source}:${ev.type}:${ev.actor || ""}:${i}`)}
-          <span class="px-1.5 py-0.5 rounded-[5px] bg-surface-alt border border-border-subtle text-text-muted">
+          <span class="px-1.5 py-0.5 rounded-[5px] bg-surface-alt border border-border-subtle text-text-muted max-w-full min-w-0 wrap-anywhere break-words">
             {ev.source} · {ev.type}{ev.actor ? ` (${ev.actor})` : ""}{ev.trust_source ? ` [${ev.trust_source}]` : ""}
           </span>
         {/each}

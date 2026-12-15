@@ -154,7 +154,7 @@
 </script>
 
 <article
-  class="flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0 border-l-[3.5px] border-l-warn"
+  class="flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card min-w-0 overflow-hidden border-l-[3.5px] border-l-warn"
 >
   <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
     <div class="flex flex-wrap items-center gap-2 min-w-0 flex-1">
@@ -164,34 +164,34 @@
       {/if}
       <button
         type="button"
-        class="flex items-center gap-1.5 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold"
+        class="flex items-center gap-1.5 min-w-0 max-w-full text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold"
         aria-expanded={expanded}
         onclick={onToggleExpanded}
       >
         <span class="text-[11px] text-text-soft shrink-0">{expanded ? "▾" : "▸"}</span>
-        <span class={expanded ? "break-words" : "truncate"}>
+        <span class={expanded ? "min-w-0 wrap-anywhere break-words" : "min-w-0 truncate"}>
           {approval.tool_name || "Tool Approval"}
         </span>
       </button>
     </div>
-    <span class="text-xs text-text-soft shrink-0">
+    <span class="text-xs text-text-soft min-w-0 max-w-full wrap-anywhere break-words">
       #{approval.channel_id || "general"} · {relTime(approval.created_at)}
     </span>
   </div>
 
   {#if expanded}
     {#if approval.summary}
-      <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-4">
+      <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words line-clamp-4">
         {approval.summary}
       </div>
     {/if}
 
     {#if hostDetail}
-      <div class="text-xs text-text-soft">{hostDetail}</div>
+      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words">{hostDetail}</div>
     {/if}
 
     {#if approval.untrusted_turn && untrustedSummary}
-      <div class="text-xs text-text-soft">Triggered by untrusted event: {untrustedSummary}</div>
+      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words">Triggered by untrusted event: {untrustedSummary}</div>
     {/if}
 
     <ApprovalProvenanceBox {approval} {onNavigate} />
@@ -233,6 +233,6 @@
       </a>
     </div>
   {:else if approval.summary}
-    <div class="text-xs text-text-soft truncate">{approval.summary}</div>
+    <div class="text-xs text-text-soft min-w-0 truncate">{approval.summary}</div>
   {/if}
 </article>

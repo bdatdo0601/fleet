@@ -399,13 +399,13 @@
       : "No wakeups match this status filter."}
   />
 {:else}
-  <div class="flex flex-col gap-2.5">
+  <div class="flex flex-col gap-2.5 min-w-0">
     {#each visibleEntries as entry (entry.item.id)}
       {@const item = entry.item}
       {@const meta = entry.meta}
       {@const expanded = isExpanded(item.id, entry.defaultExpanded)}
       {@const isBusy = busyIds.includes(item.id)}
-      <Card as="article" className="flex flex-col gap-2">
+      <Card as="article" className="flex flex-col gap-2 overflow-hidden">
         <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
           <div class="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
             <Badge text={item.status} variant={statusBadgeVariant(item.status)} />
@@ -442,31 +442,31 @@
             {/if}
             <button
               type="button"
-              class="flex items-center gap-1.5 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold text-xs"
+              class="flex items-center gap-1.5 min-w-0 max-w-full text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold text-xs"
               aria-expanded={expanded}
               onclick={() => toggleCard(item.id, entry.defaultExpanded)}
             >
               <span class="text-[11px] text-text-soft shrink-0">{expanded ? "▾" : "▸"}</span>
-              <span class="truncate">
+              <span class="min-w-0 truncate">
                 #{item.channel_id || "general"}{item.topic_id ? ` · ${item.topic_id}` : ""}
               </span>
             </button>
           </div>
-          <span class="font-mono text-[11px] text-text-soft shrink-0">
+          <span class="font-mono text-[11px] text-text-soft min-w-0 max-w-full wrap-anywhere break-words">
             #{item.id}{#if item.run?.model || item.model_override} · {item.run?.model || item.model_override}{/if}{item.created_at ? ` · ${relTime(item.created_at)}` : ""}
           </span>
         </div>
 
         {#if expanded}
           {#if meta.preview}
-            <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap break-words line-clamp-3">
+            <div class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words line-clamp-3">
               {meta.preview}
             </div>
           {/if}
 
           {#if item.error}
             <div
-              class={`text-xs ${isCoalescedNote(item.error) ? "text-text-soft" : "text-danger-text"}`}
+              class={`text-xs min-w-0 wrap-anywhere break-words ${isCoalescedNote(item.error) ? "text-text-soft" : "text-danger-text"}`}
             >
               {item.error}
             </div>
@@ -536,7 +536,7 @@
             {/if}
           </div>
         {:else if item.run?.result_summary || meta.preview}
-          <div class="text-xs text-text-soft truncate">
+          <div class="text-xs text-text-soft min-w-0 truncate">
             {item.run?.result_summary || meta.preview}
           </div>
         {/if}

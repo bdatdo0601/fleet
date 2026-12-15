@@ -114,7 +114,7 @@
     >
       <span class={`w-2 h-2 rounded-full mt-[5px] shrink-0 ${dotCls}`} aria-hidden="true"></span>
       <span
-        class={`text-[12.5px] font-medium leading-[1.35] text-text break-words ${
+        class={`text-[12.5px] font-medium leading-[1.35] text-text min-w-0 wrap-anywhere break-words ${
           expanded ? "" : "line-clamp-2"
         }`}
         title={line}
@@ -170,18 +170,18 @@
   {/if}
 
   {#if expanded}
-    <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4]">
+    <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4] min-w-0">
       {#if showFullSummary}
-        <div class="text-text-muted whitespace-pre-wrap break-words">{item.summary}</div>
+        <div class="text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words">{item.summary}</div>
       {/if}
 
       {#if item.suggested_action || isNeedsInput}
-        <div class="flex flex-wrap items-center gap-1.5 rounded-[6px] bg-surface-alt/70 border border-border-subtle px-2 py-1">
+        <div class="flex flex-wrap items-center gap-1.5 rounded-[6px] bg-surface-alt/70 border border-border-subtle px-2 py-1 min-w-0">
           {#if isNeedsInput}
             <Badge text="Needs input" variant="warn" />
           {/if}
           {#if item.suggested_action}
-            <span class="text-text">{item.suggested_action}</span>
+            <span class="text-text min-w-0 wrap-anywhere break-words">{item.suggested_action}</span>
           {/if}
         </div>
       {/if}

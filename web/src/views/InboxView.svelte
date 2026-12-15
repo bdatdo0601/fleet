@@ -449,7 +449,7 @@
   </svg>
 {/snippet}
 
-<div class={isModal ? "px-0.5 py-1" : undefined}>
+<div class={isModal ? "px-0.5 py-1 min-w-0" : "min-w-0"}>
   <div class="flex flex-col gap-2.5 mb-3.5">
     <div class="flex flex-wrap items-center justify-between gap-2.5">
       {#if isModal || embedded}

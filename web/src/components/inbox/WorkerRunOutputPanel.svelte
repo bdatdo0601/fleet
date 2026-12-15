@@ -138,7 +138,7 @@
   });
 </script>
 
-<div class="flex flex-col gap-2 rounded-[8px] border border-border-subtle bg-surface-alt/50 p-2.5 text-xs min-w-0">
+<div class="flex flex-col gap-2 rounded-[8px] border border-border-subtle bg-surface-alt/50 p-2.5 text-xs min-w-0 overflow-hidden">
   {#if effectiveSpec || runModel}
     <div class="flex flex-wrap items-center gap-1.5 min-w-0">
       {#if effectiveSpec?.lane}
@@ -171,17 +171,17 @@
   {/if}
 
   {#if resultSummary}
-    <div class="text-[12.5px] leading-[1.45] text-text whitespace-pre-wrap break-words">
+    <div class="text-[12.5px] leading-[1.45] text-text whitespace-pre-wrap min-w-0 wrap-anywhere break-words">
       {resultSummary}
     </div>
   {:else if detailLoading}
     <div class="text-[11px] text-text-soft">Loading worker run output…</div>
   {:else if detailError}
-    <div class="text-[11px] text-text-soft">Run details unavailable ({detailError})</div>
+    <div class="text-[11px] text-text-soft min-w-0 wrap-anywhere break-words">Run details unavailable ({detailError})</div>
   {/if}
 
   {#if steps.length > 0}
-    <div class="flex flex-col gap-1 border-t border-border-subtle pt-1.5">
+    <div class="flex flex-col gap-1 border-t border-border-subtle pt-1.5 min-w-0">
       <div class="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text-soft">
         Steps ({steps.length})
       </div>
@@ -191,7 +191,7 @@
             <span class="font-mono text-[10.5px] text-text-soft">R{step.round}</span>
             <Badge text={step.tool_name || step.kind} variant={stepVariant(step.status)} />
             {#if step.summary || step.error}
-              <span class="text-[11.5px] text-text-muted break-words">
+              <span class="text-[11.5px] text-text-muted min-w-0 wrap-anywhere break-words">
                 {step.error || step.summary}
               </span>
             {/if}
@@ -236,10 +236,10 @@
   </div>
 
   {#if showResultJson && resultJson}
-    <pre class="m-0 p-2 rounded-[6px] border border-border-subtle bg-bg text-[11px] font-mono overflow-x-auto max-h-[220px] text-text-muted">{resultJson}</pre>
+    <pre class="m-0 p-2 rounded-[6px] border border-border-subtle bg-bg text-[11px] font-mono max-w-full min-w-0 overflow-x-auto max-h-[220px] text-text-muted">{resultJson}</pre>
   {/if}
 
   {#if inspecting}
-    <pre class="m-0 p-2 rounded-[6px] border border-border-subtle bg-bg text-[11px] font-mono overflow-x-auto max-h-[260px] text-text-muted">{formatInboxDebugJson(item)}</pre>
+    <pre class="m-0 p-2 rounded-[6px] border border-border-subtle bg-bg text-[11px] font-mono max-w-full min-w-0 overflow-x-auto max-h-[260px] text-text-muted">{formatInboxDebugJson(item)}</pre>
   {/if}
 </div>

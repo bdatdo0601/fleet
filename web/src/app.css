@@ -502,7 +502,7 @@
   }
 
   .badge {
-    @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-semibold leading-[1.4] whitespace-nowrap;
+    @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-semibold leading-[1.4] whitespace-nowrap max-w-full overflow-hidden;
     border-color: color-mix(in srgb, currentColor 22%, transparent);
   }
 
