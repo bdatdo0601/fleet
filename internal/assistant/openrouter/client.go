@@ -258,6 +258,32 @@ func isDefaultOnReasoningModel(model string) bool {
 	return strings.HasPrefix(low, "meta/muse-")
 }
 
+// isDisableableAdaptiveThinkingModel reports models that run adaptive thinking by default
+// but still accept thinking disabled. Claude Haiku 5.5 thinks unless told otherwise, and
+// its thinking tokens count against max_tokens, so short non-streaming completions can
+// spend the whole budget on reasoning and return empty content (finish_reason=length).
+func isDisableableAdaptiveThinkingModel(model string) bool {
+	low := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(low, "anthropic/claude-haiku-5.5")
+}
+
+// completeTextReasoning returns the OpenRouter reasoning setting for a non-streaming
+// completion, or nil to leave the provider default in place.
+func completeTextReasoning(model string, maxTokens int) map[string]any {
+	switch {
+	case isDefaultOnReasoningModel(model):
+		effort := "low"
+		if maxTokens > 0 && maxTokens < 1024 {
+			effort = "minimal"
+		}
+		return map[string]any{"effort": effort}
+	case isDisableableAdaptiveThinkingModel(model):
+		return map[string]any{"enabled": false}
+	default:
+		return nil
+	}
+}
+
 func hasNonEmptyReasoningDetails(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("[]")) && !bytes.Equal(trimmed, []byte("{}"))
@@ -361,12 +387,10 @@ func BuildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMe
 		if len(prov) > 0 {
 			body["provider"] = prov
 		}
-		if !stream && isDefaultOnReasoningModel(model) {
-			effort := "low"
-			if maxTokens > 0 && maxTokens < 1024 {
-				effort = "minimal"
+		if !stream {
+			if reasoning := completeTextReasoning(model, maxTokens); reasoning != nil {
+				body["reasoning"] = reasoning
 			}
-			body["reasoning"] = map[string]any{"effort": effort}
 		}
 		if stream && supportsTopLevelCacheControl(model) {
 			body["cache_control"] = map[string]any{"type": "ephemeral"}

@@ -321,7 +321,7 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 	d1 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), *opsCh, turnOptions{
 		TriggerSource: "agent_watch",
 	}, "Session idle waiting on CI", nil, false, daytime)
-	if d1.Notify || !d1.SilentMirror || d1.Reason != "jev:silent" {
+	if d1.Notify || !d1.SilentMirror || !strings.HasPrefix(d1.Reason, "jev:silent ") {
 		t.Fatalf("expected jev:silent delivery, got %+v", d1)
 	}
 
@@ -330,7 +330,7 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 	d2 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), *opsCh, turnOptions{
 		TriggerSource: "agent_watch",
 	}, "Minor diff ready", nil, false, daytime)
-	if !d2.Notify || d2.SilentMirror || d2.Reason != "jev:notify" {
+	if !d2.Notify || d2.SilentMirror || !strings.HasPrefix(d2.Reason, "jev:notify ") {
 		t.Fatalf("expected jev:notify delivery, got %+v", d2)
 	}
 

@@ -221,6 +221,39 @@ func TestCompleteTextRetriesAndDecisions(t *testing.T) {
 	}
 }
 
+func TestDecideStateRejectsUnsupportedQuestionTypeLocally(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	var recs []telemetry.InferenceCall
+	cli := NewClient()
+	cli.OnCall = func(rec telemetry.InferenceCall) { recs = append(recs, rec) }
+	cfg := Config{APIKey: "sk-test", BaseURL: srv.URL + "/api/v1", DecisionModel: "typesafe/jev-1.14", DecisionTimeout: time.Second}
+	_, err := cli.DecideState(t.Context(), cfg, map[string]any{"k": "v"}, []DecisionQuestion{
+		{ID: "alert_level", Type: "choice", Options: []string{"silent", "notify"}},
+		{ID: "primary_factor", Type: "text", Instructions: "why?"},
+	})
+	if err == nil || !strings.Contains(err.Error(), `"primary_factor" has unsupported type "text"`) {
+		t.Fatalf("expected local unsupported-type error, got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected no HTTP call for invalid questions, got %d", hits.Load())
+	}
+	if len(recs) != 1 || recs[0].Status != "error" || recs[0].CallKind != "decision" {
+		t.Fatalf("expected one error decision telemetry record, got %+v", recs)
+	}
+	for _, typ := range []string{"", "noul", "choice", "score", "box"} {
+		if vErr := ValidateDecisionQuestions([]DecisionQuestion{{ID: "q", Type: typ}}); vErr != nil {
+			t.Fatalf("expected type %q to be accepted, got %v", typ, vErr)
+		}
+	}
+}
+
 func TestCostDetailsFallbackAndUsageInclude(t *testing.T) {
 	t.Parallel()
 	orBody := BuildChatRequestBody(Config{}, "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4", []ChatMessage{{Role: "user", Content: "hi"}}, nil, false, 128, false)
