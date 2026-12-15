@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 describe('ChatBriefingDrawer', () => {
-  it('renders action and grouped FYI briefings, runs 1-tap actions, and supports scoped clearing', async () => {
+  it('pins critical items, groups action and FYI items with 1-line summaries, expands details, and supports scoped actions', async () => {
     const now = Date.now();
     const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
 
@@ -30,7 +30,11 @@ describe('ChatBriefingDrawer', () => {
         severity: 'error',
         subject: 'github:fleet/app#88',
         title: 'Main CI workflow failed',
-        summary: 'Unit test job exited 1',
+        brief_line: 'Main CI failed on unit tests (#88)',
+        summary: 'Unit test job exited 1 in CI workflow.',
+        suggested_action: 'Inspect CI logs for failing package',
+        briefing_state: 'open',
+        next_check_at: iso(120 * 60_000),
         channel_id: 'work',
         group_key: 'repo:fleet/app',
         group_label: 'app',
@@ -40,7 +44,27 @@ describe('ChatBriefingDrawer', () => {
         event_count: 1,
         created_at: iso(-15 * 60_000),
         updated_at: iso(-15 * 60_000),
-        expires_at: iso(23 * 60 * 60_000),
+      },
+      {
+        digest_id: 'lb-slack-warn',
+        category: 'slack',
+        severity: 'warn',
+        subject: 'slack:T1:C9:w1',
+        title: 'Slack mention in #eng',
+        brief_line: 'Alice asked for approval on deploy PR in #eng',
+        summary: 'Full Slack message: Need sign-off before freeze.',
+        suggested_action: 'Reply in thread or approve rollout',
+        briefing_state: 'needs_input',
+        next_check_at: iso(45 * 60_000),
+        channel_id: 'general',
+        group_key: 'conv:slack:T1:C9',
+        group_label: 'Slack · #eng',
+        urgency: 'action',
+        ignore_item_target: 'slack:T1:C9:w1',
+        ignore_source_target: 'slack:T1:C9*',
+        event_count: 1,
+        created_at: iso(-12 * 60_000),
+        updated_at: iso(-12 * 60_000),
       },
       {
         digest_id: 'lb-fyi-1',
@@ -48,17 +72,17 @@ describe('ChatBriefingDrawer', () => {
         severity: 'info',
         subject: 'slack:T1:C9:m1',
         title: 'Design sync notes',
+        brief_line: 'Design sync Figma notes shared',
         summary: 'Figma link shared',
         channel_id: 'general',
         group_key: 'conv:slack:T1:C9',
-        group_label: 'Slack',
+        group_label: 'Slack · #eng',
         urgency: 'fyi',
         ignore_item_target: 'slack:T1:C9:m1',
         ignore_source_target: 'slack:T1:C9*',
         event_count: 1,
         created_at: iso(-10 * 60_000),
         updated_at: iso(-10 * 60_000),
-        expires_at: iso(3 * 60 * 60_000),
       },
       {
         digest_id: 'lb-fyi-2',
@@ -66,35 +90,17 @@ describe('ChatBriefingDrawer', () => {
         severity: 'info',
         subject: 'slack:T1:C9:m2',
         title: 'Button spacing tweak',
+        brief_line: 'Adjusted mobile padding on buttons',
         summary: 'Adjusted mobile padding',
         channel_id: 'general',
         group_key: 'conv:slack:T1:C9',
-        group_label: 'Slack',
+        group_label: 'Slack · #eng',
         urgency: 'fyi',
         ignore_item_target: 'slack:T1:C9:m2',
         ignore_source_target: 'slack:T1:C9*',
         event_count: 1,
         created_at: iso(-8 * 60_000),
         updated_at: iso(-8 * 60_000),
-        expires_at: iso(3 * 60 * 60_000),
-      },
-      {
-        digest_id: 'lb-fyi-3',
-        category: 'slack',
-        severity: 'info',
-        subject: 'slack:T1:C9:m3',
-        title: 'Lunch poll reminder',
-        summary: 'Pick sushi or tacos',
-        channel_id: 'general',
-        group_key: 'conv:slack:T1:C9',
-        group_label: 'Slack',
-        urgency: 'fyi',
-        ignore_item_target: 'slack:T1:C9:m3',
-        ignore_source_target: 'slack:T1:C9*',
-        event_count: 1,
-        created_at: iso(-5 * 60_000),
-        updated_at: iso(-5 * 60_000),
-        expires_at: iso(45 * 60_000),
       },
     ];
 
@@ -110,8 +116,7 @@ describe('ChatBriefingDrawer', () => {
         deferred: 1,
       },
       max_items: 12,
-      fyi_ttl_hours: 4,
-      action_ttl_hours: 24,
+      recheck_policy: 'active',
     });
 
     testServer.use(
@@ -123,7 +128,7 @@ describe('ChatBriefingDrawer', () => {
         actionReqs.push({ id, action, scope: body.scope, hours: body.hours });
         boardItems = boardItems.filter((it) => it.digest_id !== id);
 
-        if (action === 'open_thread') {
+        if (action === 'open_thread' || action === 'investigate') {
           return HttpResponse.json({
             ok: true,
             action,
@@ -175,31 +180,35 @@ describe('ChatBriefingDrawer', () => {
       },
     });
 
-    await screen.findByText('Live · 1 action · 3 FYI · 1 deferred');
-    await screen.findByText('Action needed (1)');
-    await screen.findByText('Main CI workflow failed');
-    await screen.findByText('Slack');
-    expect(onBadgeChange).toHaveBeenCalledWith({ count: 4, actionCount: 1 });
+    await screen.findByText('Live · 2 action · 2 FYI · 1 deferred');
+    await screen.findByText('Urgent (1)');
+    await screen.findByText('Main CI failed on unit tests (#88)');
+    await screen.findByText('Slack · #eng');
+    await screen.findByText('Alice asked for approval on deploy PR in #eng');
+    expect(screen.queryByText('Full Slack message: Need sign-off before freeze.')).toBeNull();
+    expect(onBadgeChange).toHaveBeenCalledWith({ count: 4, actionCount: 2 });
 
-    await fireEvent.click(screen.getAllByRole('button', { name: 'Open' })[0]);
+    await fireEvent.click(screen.getByText('Alice asked for approval on deploy PR in #eng'));
+    await screen.findByText('Full Slack message: Need sign-off before freeze.');
+    await screen.findByText('Reply in thread or approve rollout');
+    await screen.findByText(/recheck 45m/);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Investigate' }));
     await waitFor(() => {
       expect(actionReqs).toContainEqual({
         id: 'lb-act-1',
-        action: 'open_thread',
+        action: 'investigate',
         scope: undefined,
         hours: undefined,
       });
     });
     expect(onFocusTopic).toHaveBeenCalledWith('top-ci-88', 'work');
 
-    await fireEvent.click(screen.getByRole('button', { name: /Slack/ }));
-    await screen.findByText('Design sync notes');
-    await screen.findByText(/exp 45m/);
-
-    await fireEvent.click(screen.getAllByRole('button', { name: 'Mute this item' })[0]);
+    await fireEvent.click(screen.getAllByRole('button', { name: 'More briefing actions' })[0]);
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Mute this item (24h)' }));
     await waitFor(() => {
       expect(actionReqs).toContainEqual({
-        id: 'lb-fyi-1',
+        id: 'lb-slack-warn',
         action: 'ignore_events',
         scope: 'item',
         hours: 24,
@@ -211,7 +220,9 @@ describe('ChatBriefingDrawer', () => {
       expect(clearReqs).toContainEqual({ scope: 'group', group_key: 'conv:slack:t1:c9' });
     });
 
-    await screen.findByText('All clear — no active briefings. FYI auto-expires after 4h (max 12).');
+    await screen.findByText(
+      'All clear — no active briefings. Active items stay live until resolved · Auto-checked by background workers.'
+    );
     expect(onBadgeChange).toHaveBeenLastCalledWith({ count: 0, actionCount: 0 });
   });
 });

@@ -1,7 +1,7 @@
 import { api } from './api';
 import type { DigestIgnoreScope, DigestStreamFilter } from './digest';
-import type { DigestActionResponse } from './triageTypes';
-import type { DigestItem, DigestPageResponse } from './types';
+import type { DigestActionResponse, WorkerRunDetailResponse } from './triageTypes';
+import type { ChatTopic, DigestItem, DigestPageResponse } from './types';
 
 export function sortLedgerItems(items: DigestItem[]) {
   return [...items].sort((a, b) => {
@@ -200,4 +200,44 @@ export function buildScopedDigestList(
 
 export function markAllDigestItemsRead() {
   return api<{ marked?: number }>('POST', '/v1/assistant/digest/read-all', {});
+}
+
+export function fetchWorkerRunDetail(inboxId: number) {
+  return api<WorkerRunDetailResponse>('GET', `/v1/assistant/inbox/${inboxId}/run`);
+}
+
+export function escalateInboxWorkerRun(inboxId: number, channelId?: string) {
+  return api<{
+    ok?: boolean;
+    inbox_id: number;
+    run_id?: string;
+    channel_id: string;
+    topic_id: string;
+    message_id?: number;
+  }>('POST', `/v1/assistant/inbox/${inboxId}/escalate`, channelId ? { channel_id: channelId } : {});
+}
+
+interface TopicApprovalPatchBody {
+  approval_policy: '' | 'auto' | 'require_approval';
+  channel_id?: string;
+}
+
+export function patchTopicApprovalPolicy(
+  topicId: string,
+  approvalPolicy: '' | 'auto' | 'require_approval',
+  channelId?: string
+) {
+  const payload: TopicApprovalPatchBody = {
+    approval_policy: approvalPolicy,
+  };
+
+  if (channelId) {
+    payload.channel_id = channelId;
+  }
+
+  return api<{ topic?: ChatTopic }>(
+    'PATCH',
+    `/v1/assistant/topics/${encodeURIComponent(topicId)}`,
+    payload
+  );
 }

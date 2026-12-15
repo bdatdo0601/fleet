@@ -1,11 +1,9 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { api, relTime } from "../../lib/api";
+  import { api } from "../../lib/api";
   import {
     type BriefingItem,
-    briefingSeverityVariant,
     computeLiveBriefingCounts,
-    formatBriefingExpiryHint,
     formatBriefingSummaryText,
     liveItemToBriefingItem,
     partitionBriefingItems,
@@ -19,10 +17,9 @@
   } from "../../lib/inboxDigestHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { LiveBriefingBoard } from "../../lib/triageTypes";
-  import Badge from "../Badge.svelte";
-  import IgnoreEventsButton from "../inbox/IgnoreEventsButton.svelte";
-  import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
   import AlertBanner from "../ui/AlertBanner.svelte";
+  import BriefingGroupCard from "./BriefingGroupCard.svelte";
+  import BriefingItemRow from "./BriefingItemRow.svelte";
 
   interface Props {
     active?: boolean;
@@ -37,8 +34,7 @@
     items: [],
     counts: { total: 0, action: 0, fyi: 0, deferred: 0 },
     max_items: 12,
-    fyi_ttl_hours: 4,
-    action_ttl_hours: 24,
+    recheck_policy: "active",
   });
 
   let loadedOnce = $state(false);
@@ -46,7 +42,6 @@
   let loadError = $state("");
   let busyIds = $state<Record<string, boolean>>({});
   let clearing = $state(false);
-  let expandedSummaries = $state<Record<string, boolean>>({});
   let expandedGroups = $state<Record<string, boolean>>({});
   let nowMs = $state(Date.now());
 
@@ -57,10 +52,6 @@
 
   let destroyed = false;
   let prevActive = false;
-
-  const expiresById = $derived(
-    Object.fromEntries(board.items.filter((i) => i.expires_at).map((i) => [i.digest_id, i.expires_at])),
-  );
 
   const timestampsById = $derived(
     Object.fromEntries(board.items.map((i) => [i.digest_id, i.updated_at || i.created_at])),
@@ -79,8 +70,7 @@
       items,
       counts,
       max_items: next?.max_items || 12,
-      fyi_ttl_hours: next?.fyi_ttl_hours || 4,
-      action_ttl_hours: next?.action_ttl_hours || 24,
+      recheck_policy: next?.recheck_policy || "active",
       last_sweep_at: next?.last_sweep_at || "",
     };
     loadedOnce = true;
@@ -214,37 +204,8 @@
     }
   }
 
-  function deferMenuItems(item: BriefingItem) {
-    return [
-      {
-        id: "defer-4h",
-        label: "Defer 4h",
-        description: "Hide for 4h unless matching events arrive",
-        onSelect: () => {
-          void runItemAction(item, "defer", { hours: 4 });
-        },
-      },
-      {
-        id: "defer-briefing",
-        label: "Defer to next briefing",
-        description: "Hold until the next scheduled briefing",
-        onSelect: () => {
-          void runItemAction(item, "defer", { onTimeout: "briefing" });
-        },
-      },
-      {
-        id: "defer-24h",
-        label: "Defer 24h",
-        description: "Hide for 24h unless matching events arrive",
-        onSelect: () => {
-          void runItemAction(item, "defer", { hours: 24 });
-        },
-      },
-    ] satisfies ActionSplitItem[];
-  }
-
-  function isGroupExpanded(key: string, count: number) {
-    return Object.hasOwn(expandedGroups, key) ? expandedGroups[key] : count <= 2;
+  function isGroupExpanded(key: string, count: number, actionCount: number) {
+    return Object.hasOwn(expandedGroups, key) ? expandedGroups[key] : actionCount > 0 || count <= 2;
   }
 
   $effect(() => {
@@ -295,76 +256,6 @@
   });
 </script>
 
-{#snippet drawerCard(item: BriefingItem)}
-  {@const busy = clearing || Boolean(busyIds[item.digest_id])}
-  {@const sevLower = item.severity.trim().toLowerCase()}
-  {@const expHint = formatBriefingExpiryHint(expiresById[item.digest_id], nowMs)}
-  {@const ts = timestampsById[item.digest_id]}
-  {@const sumExpanded = Boolean(expandedSummaries[item.digest_id])}
-  <article class="border border-border-subtle rounded-[9px] px-2.5 py-2 bg-surface-2/40 flex flex-col gap-1.5 min-w-0">
-    <div class="flex flex-wrap items-start justify-between gap-1.5 min-w-0">
-      <div class="flex flex-wrap items-center gap-1 min-w-0 flex-1">
-        <Badge text={item.category} variant="info" />
-        {#if item.severity && sevLower !== "info"}
-          <Badge text={item.severity} variant={briefingSeverityVariant(item.severity)} />
-        {/if}
-        <strong class="text-[12.5px] leading-[1.3] text-text break-words">{item.title}</strong>
-      </div>
-      <span class="text-[10.5px] text-text-soft shrink-0">
-        {[ts ? relTime(ts) : "", expHint].filter(Boolean).join(" · ")}
-      </span>
-    </div>
-
-    {#if item.summary}
-      <button
-        type="button"
-        class={`text-left bg-transparent border-0 p-0 cursor-pointer text-[11.5px] leading-[1.4] text-text-muted break-words ${
-          sumExpanded ? "whitespace-pre-wrap" : "line-clamp-2"
-        }`}
-        onclick={() => {
-          expandedSummaries = { ...expandedSummaries, [item.digest_id]: !sumExpanded };
-        }}
-      >
-        {item.summary}
-      </button>
-    {/if}
-
-    <div class="flex flex-wrap items-center gap-1 pt-0.5">
-      <button type="button" class="btn px-2 py-[3px] text-[11px] btn-primary" disabled={busy} onclick={() => void runItemAction(item, "open_thread")}>
-        Open
-      </button>
-      <button type="button" class="btn px-2 py-[3px] text-[11px]" disabled={busy} onclick={() => void runItemAction(item, "investigate")}>
-        Investigate
-      </button>
-      <button type="button" class="btn px-2 py-[3px] text-[11px]" disabled={busy} onclick={() => void runItemAction(item, "done")}>
-        Done
-      </button>
-      <ActionSplitButton
-        label="Defer"
-        size="xs"
-        disabled={busy}
-        menuHeader="Defer briefing item"
-        items={deferMenuItems(item)}
-        onPrimary={() => {
-          void runItemAction(item, "defer", { hours: 4 });
-        }}
-      />
-      <IgnoreEventsButton
-        size="xs"
-        align="right"
-        disabled={busy}
-        category={item.category}
-        subject={item.subject}
-        itemTarget={item.ignore_item_target}
-        sourceTarget={item.ignore_source_target}
-        onIgnore={(hours, scope) => {
-          void runItemAction(item, "ignore_events", { hours, scope });
-        }}
-      />
-    </div>
-  </article>
-{/snippet}
-
 <div class={active ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
   <div class="px-3 py-2 border-b border-border flex flex-wrap items-center justify-between gap-1.5">
     <span class="text-xs font-medium text-text-muted">{summaryText}</span>
@@ -394,57 +285,54 @@
       <div class="text-xs text-text-soft py-4 text-center">Loading live briefing…</div>
     {:else if board.items.length === 0}
       <div class="text-xs text-text-soft border border-dashed border-border rounded-[10px] px-3 py-4 text-center">
-        All clear — no active briefings. FYI auto-expires after {board.fyi_ttl_hours}h (max {board.max_items}).
+        All clear — no active briefings. Active items stay live until resolved · Auto-checked by background workers.
       </div>
     {:else if partition.mode === "flat"}
       {#each partition.flatItems as item (item.digest_id)}
-        {@render drawerCard(item)}
+        {@const sevLower = item.severity.trim().toLowerCase()}
+        <BriefingItemRow
+          {item}
+          timestamp={timestampsById[item.digest_id] || ""}
+          {nowMs}
+          busy={clearing || Boolean(busyIds[item.digest_id])}
+          urgent={sevLower === "critical" || sevLower === "error"}
+          onAction={runItemAction}
+        />
       {/each}
     {:else}
       {#if partition.actionItems.length > 0}
         <section class="flex flex-col gap-1.5 min-w-0">
           <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-danger-text">
-            Action needed ({partition.actionItems.length})
+            Urgent ({partition.actionItems.length})
           </div>
           {#each partition.actionItems as item (item.digest_id)}
-            {@render drawerCard(item)}
+            <BriefingItemRow
+              {item}
+              timestamp={timestampsById[item.digest_id] || ""}
+              {nowMs}
+              busy={clearing || Boolean(busyIds[item.digest_id])}
+              urgent={true}
+              onAction={runItemAction}
+            />
           {/each}
         </section>
       {/if}
 
       {#each partition.groups as group (group.key)}
-        {@const open = isGroupExpanded(group.key, group.items.length)}
-        <section class="border border-border-subtle rounded-[10px] bg-surface-2/20 p-2 flex flex-col gap-1.5 min-w-0">
-          <div class="flex items-center justify-between gap-2 min-w-0">
-            <button
-              type="button"
-              class="flex items-center gap-1.5 min-w-0 flex-1 text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold text-xs"
-              aria-expanded={open}
-              onclick={() => {
-                expandedGroups = { ...expandedGroups, [group.key]: !open };
-              }}
-            >
-              <span class="text-[11px] text-text-soft shrink-0">{open ? "▾" : "▸"}</span>
-              <span class="truncate">{group.label}</span>
-              <Badge text={`${group.items.length}`} variant="info" />
-            </button>
-            <button
-              type="button"
-              class="btn px-2 py-[2px] text-[11px] shrink-0"
-              disabled={clearing}
-              onclick={() => void clearScope("group", group.key)}
-            >
-              Clear
-            </button>
-          </div>
-          {#if open}
-            <div class="flex flex-col gap-1.5 min-w-0">
-              {#each group.items as item (item.digest_id)}
-                {@render drawerCard(item)}
-              {/each}
-            </div>
-          {/if}
-        </section>
+        {@const open = isGroupExpanded(group.key, group.items.length, group.actionCount)}
+        <BriefingGroupCard
+          {group}
+          expanded={open}
+          {clearing}
+          {busyIds}
+          {timestampsById}
+          {nowMs}
+          onToggleGroup={(key) => {
+            expandedGroups = { ...expandedGroups, [key]: !open };
+          }}
+          onClearGroup={(key) => clearScope("group", key)}
+          onAction={runItemAction}
+        />
       {/each}
     {/if}
   </div>

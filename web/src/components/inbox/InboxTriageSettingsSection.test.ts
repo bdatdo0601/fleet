@@ -24,6 +24,7 @@ describe('InboxTriageSettingsSection', () => {
     let testedQuery = '';
     let savedMaxPendingDigests = 0;
     let savedFastDebounce = 0;
+    let savedBriefingModel = '';
     let savedRuleCount = 0;
 
     const initialConfig = {
@@ -59,6 +60,7 @@ describe('InboxTriageSettingsSection', () => {
         const triage = events ? getObjectProp(events, 'triage') : null;
         savedFastDebounce = Number(triage?.fast_debounce_seconds || 0);
         savedMaxPendingDigests = Number(triage?.max_pending_digests || 0);
+        savedBriefingModel = triage ? getStringProp(triage, 'briefing_model') : '';
         savedRuleCount = Array.isArray(events?.ingress_rules) ? events.ingress_rules.length : 0;
 
         return HttpResponse.json({ config: { ...initialConfig, ...body } });
@@ -130,11 +132,16 @@ describe('InboxTriageSettingsSection', () => {
     await fireEvent.input(maxPendingInput, { target: { value: '14' } });
     const fastDebInput = screen.getByLabelText('Fast Debounce (seconds)');
     await fireEvent.input(fastDebInput, { target: { value: '20' } });
+    const briefingModelInput = screen.getByLabelText('Briefing Model');
+    await fireEvent.input(briefingModelInput, {
+      target: { value: 'thinkingmachines/inkling-2-small' },
+    });
     await fireEvent.click(screen.getByRole('button', { name: 'Save Triage Settings' }));
 
     await waitFor(() => {
       expect(savedFastDebounce).toBe(20);
       expect(savedMaxPendingDigests).toBe(14);
+      expect(savedBriefingModel).toBe('thinkingmachines/inkling-2-small');
       expect(savedRuleCount).toBe(2);
     });
     await screen.findByText('Triage settings saved');

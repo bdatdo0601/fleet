@@ -2,7 +2,6 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import ChatComposer, { type ReplyTarget } from '../components/chat/ChatComposer.svelte';
   import ChatMessageList from '../components/chat/ChatMessageList.svelte';
-  import ChatSchedulesDrawer from '../components/chat/ChatSchedulesDrawer.svelte';
   import ChatSessionsDrawer from '../components/chat/ChatSessionsDrawer.svelte';
   import ChatTopbar from '../components/chat/ChatTopbar.svelte';
   import ChatTopicsDrawer, {
@@ -28,6 +27,7 @@
     parseEmbedContextMessage,
   } from '../lib/chat/embedContext';
   import { openAssistantPermissionsModal, openAssistantSettingsModal } from '../lib/chat/modals';
+  import { openSchedulesModal } from '../lib/chat/openSchedulesModal';
   import type { NormalizedScheduleItem } from '../lib/chat/schedules';
   import { createChatScrollFollow } from '../lib/chat/scrollFollow';
   import { formatAskInChatPrompt, summarizeDrawerBadge } from '../lib/chat/sessions';
@@ -44,7 +44,6 @@
   } from '../lib/chat/topics';
   import { saveDetailVisibility } from '../lib/chat/work';
   import { getNumberProp, isJsonObject, isNumber, toJsonValue } from '../lib/decode';
-  import { openInboxModal } from '../lib/openInboxModal';
   import { appStore } from '../lib/stores/app.svelte';
   import type { AgentSession, NavContext } from '../lib/types';
   import { ALERT_DANGER_CLS } from '../lib/uiClasses';
@@ -75,7 +74,6 @@
   let composerRef = $state<ChatComposer | null>(null);
   let drawerRef = $state<ChatTopicsDrawer | null>(null);
   let sessionsRef = $state<ChatSessionsDrawer | null>(null);
-  let schedulesRef = $state<ChatSchedulesDrawer | null>(null);
   let drawerRootEl = $state<HTMLElement | null>(null);
 
   const scrollFollow = createChatScrollFollow((show) => {
@@ -198,7 +196,7 @@
     getMsgListEl: () => msgListEl,
     closePopover: () => msgListRef?.closePopover(),
     onSessionsSSE: (type, payload) => sessionsRef?.handleSSE(type, payload),
-    onSchedulesSSE: (type) => schedulesRef?.handleSSE(type),
+    onSchedulesSSE: () => undefined,
     onBriefingSSE: (type) => drawerRef?.handleBriefingSSE(type),
     onDismissPendingApproval: (id) => chatActions.dismissApprovalInState(s, maps, id, emitReceipts),
   });
@@ -241,7 +239,6 @@
   const handleRunScheduleNow = async (item: NormalizedScheduleItem) => {
     if (item.id === 'builtin:topic_lifecycle') {
       await topicActions.tidyTopicsAction(actionCb);
-      await schedulesRef?.refresh();
     }
   };
 
@@ -382,7 +379,7 @@
       closeMoreMenu: () => { s.moreMenuOpen = false; },
       hasPopover: () => msgListRef?.hasPopover() ?? false,
       closePopover: () => msgListRef?.closePopover(),
-      onOpenInbox: () => openInboxModal(ctx),
+      onOpenInbox: () => doNavigate('#overview/inbox'),
       onToggleDrawer: () => drawerRef?.toggle(),
       onToggleDrawerTab: toggleDrawerTabShortcut,
       onResize: () => {
@@ -416,7 +413,7 @@
       onOpenMenu={() => ctx?.openMenu?.()}
       onNavigate={doNavigate}
       onNewChannel={() => chatActions.openNewChannelModalAction(doNavigate)}
-      onOpenInbox={() => openInboxModal(ctx)}
+      onOpenInbox={() => doNavigate('#overview/inbox')}
       onToggleBriefing={() => toggleDrawerTabShortcut('briefing')}
       onToggleDrawer={handleToggleDrawer}
       onOpenWorkspace={() => chatActions.openWorkspaceModalAction(s, actionCb)}
@@ -425,12 +422,22 @@
       onApplyModel={(m) => void chatActions.applyModelSelectionAction(s, maps, m, syncSelectedModel, loadChannelData)}
       onChangeDetailVisibility={(v) => { s.detailVisibility = saveDetailVisibility(v); }}
       onOpenPermissions={() => openAssistantPermissionsModal(doRefresh)}
-      onOpenJobsTab={() => { drawerRef?.setActiveTab('jobs'); drawerRef?.setOpen(true); }}
+      onOpenJobsTab={() =>
+        openSchedulesModal({
+          channel: s.activeChannel,
+          topics: drawerTopics,
+          onNavigate: doNavigate,
+          onPrefillChat: handlePrefillChat,
+          onOpenSettings: (tab) => openAssistantSettingsModal(doRefresh, doNavigate, { initialTab: chatHelpers.parseSettingsTab(tab) }),
+          onBadgeChange: (info) => { schedulesBadge = { count: info.count }; },
+          onRunNow: handleRunScheduleNow,
+        })}
       onOpenSettings={() => openAssistantSettingsModal(doRefresh, doNavigate)}
       onRevokeFrontierGrant={() => void chatActions.revokeChannelGrantAction(s, actionCb, 'frontier')}
       onRevokeAuthGrant={() => void chatActions.revokeChannelGrantAction(s, actionCb, 'auth')}
       onClearFocusedTopic={() => void setFocusedTopic('')}
       onToggleFocusedTopicDone={(tid, nextStatus) => void chatActions.patchTopicAction(s, actionCb, tid, { status: nextStatus })}
+      onToggleTopicApprovalPolicy={(tid, nextPolicy) => void chatActions.patchTopicAction(s, actionCb, tid, { approval_policy: nextPolicy })}
     />
 
     <ChatMessageList
@@ -535,8 +542,8 @@
       channel={s.activeChannel} topics={drawerTopics}
       writableChannels={s.channels.filter((c) => c.id && c.id !== 'events')}
       focusedTopicId={s.focusedTopicID}
-      briefingBadge={effectiveBriefingBadge} {sessionsBadge} schedulesBadge={effectiveSchedulesBadge} sessionsSpawnOpen={s.sessionsSpawnOpen} keyboardActive={s.drawerKbActive}
-      onOpenInbox={() => openInboxModal(ctx)}
+      briefingBadge={effectiveBriefingBadge} {sessionsBadge} sessionsSpawnOpen={s.sessionsSpawnOpen} keyboardActive={s.drawerKbActive}
+      onOpenInbox={() => doNavigate('#overview/inbox')}
       onBriefingBadgeChange={(info) => { briefingBadge = info; }}
       onFocusTopic={handleDrawerFocusTopic}
       onCreateTopic={() => chatActions.openCreateTopicModalAction(s, actionCb)}
@@ -555,13 +562,7 @@
       onWidthCommit={(w) => saveChatDrawerWidth(w)}
       onToggleSpawnSession={() => sessionsRef?.onToggleSpawn()}
       onRefreshSessions={() => sessionsRef?.onRefresh()}
-      onOpenCreateSchedule={() => schedulesRef?.onOpenCreate()}
-      onRefreshSchedules={() => schedulesRef?.onRefresh()}
       onNavigate={doNavigate}
-      onPrefillChat={handlePrefillChat}
-      onOpenSettings={(tab) => openAssistantSettingsModal(doRefresh, doNavigate, { initialTab: chatHelpers.parseSettingsTab(tab) })}
-      onSchedulesBadgeChange={(info) => { schedulesBadge = { count: info.count }; }}
-      onRunScheduleNow={handleRunScheduleNow}
     >
       {#snippet sessionsPane()}
         <ChatSessionsDrawer
@@ -571,15 +572,6 @@
             await chatSend.sendChatDraft(null, formatAskInChatPrompt(ag));
           }}
           onBadgeChange={(info) => { sessionsListCache = info.sessions; sessionsBadge = { count: info.count, tone: info.tone }; }}
-        />
-      {/snippet}
-      {#snippet schedulesPane()}
-        <ChatSchedulesDrawer
-          bind:this={schedulesRef} active={s.drawerOpen && s.drawerTab === 'jobs'} activeChannel={s.activeChannel} topics={drawerTopics}
-          onNavigate={doNavigate} onPrefillChat={handlePrefillChat}
-          onOpenSettings={(tab) => openAssistantSettingsModal(doRefresh, doNavigate, { initialTab: chatHelpers.parseSettingsTab(tab) })}
-          onBadgeChange={(info) => { schedulesBadge = { count: info.count }; }}
-          onRunNow={handleRunScheduleNow}
         />
       {/snippet}
     </ChatTopicsDrawer>

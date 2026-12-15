@@ -179,44 +179,49 @@ func (p *publishedPathTracker) markPublished(rel string) bool {
 }
 
 type toolExecContext struct {
-	ChannelID         string
-	TopicID           string
-	Source            string
-	TriggerSource     string
-	TriggerActor      string
-	TriggerDigestID   string
-	TriggerEventIDs   []int64
-	Model             string
-	Round             int
-	RunID             string
-	RunRound          int
-	ParentCallID      string
-	Config            Config
-	BypassHITL        bool
-	DisableHostTools  bool
-	UntrustedEvent    bool
-	UntrustedEventSet bool
-	UntrustedEvents   []UntrustedEventRef
-	ApprovalID        string
-	ApprovalTicket    string
-	ApprovalArgsJSON  string
-	ApprovedReplay    bool
-	SandboxMode       string
-	CustomToolDepth   int
-	CodeTimers        []*pausableTimer
-	Widgets           *[]WidgetPayload
-	PendingMedia      *[]ContentPart
-	Steps             *[]ToolStep
-	StepsMu           *sync.Mutex
-	Published         *publishedPathTracker
-	ToolsDirty        *atomic.Bool
-	HasSideEffects    *atomic.Bool
-	TopicResolved     *bool
-	TurnAlert         **TurnAlertOverride
-	ReboundTopic      **Topic
-	UserMessageID     int64
-	ReassignCount     int
-	InboxPayload      map[string]any
+	ChannelID          string
+	TopicID            string
+	Source             string
+	TriggerSource      string
+	TriggerActor       string
+	TriggerDigestID    string
+	TriggerEventIDs    []int64
+	Model              string
+	Round              int
+	RunID              string
+	RunRound           int
+	ParentCallID       string
+	Config             Config
+	BypassHITL         bool
+	DisableHostTools   bool
+	UntrustedEvent     bool
+	UntrustedEventSet  bool
+	UntrustedEvents    []UntrustedEventRef
+	ApprovalID         string
+	ApprovalTicket     string
+	ApprovalArgsJSON   string
+	ApprovedReplay     bool
+	SandboxMode        string
+	CustomToolDepth    int
+	CodeTimers         []*pausableTimer
+	Widgets            *[]WidgetPayload
+	PendingMedia       *[]ContentPart
+	Steps              *[]ToolStep
+	StepsMu            *sync.Mutex
+	Published          *publishedPathTracker
+	ToolsDirty         *atomic.Bool
+	HasSideEffects     *atomic.Bool
+	TopicResolved      *bool
+	NeedsInputBlocked  *bool
+	TurnAlert          **TurnAlertOverride
+	ReboundTopic       **Topic
+	UserMessageID      int64
+	ReassignCount      int
+	InboxPayload       map[string]any
+	ApprovalPolicy     string
+	RequiredTool       string
+	CommittedDigestIDs map[string]struct{}
+	CommittedMu        *sync.Mutex
 }
 
 func (t *toolExecContext) appendStep(step ToolStep) {
@@ -891,55 +896,23 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 }
 
 func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
+	isReadOnly := tctx != nil && tctx.ApprovalPolicy == ApprovalPolicyReadOnly
 	if name == "tools_search" || name == "tools_info" || name == "code_exec" {
+		if isReadOnly {
+			return nil, newErr(fmt.Sprintf("tool %q is disabled under read_only approval policy", name), http.StatusForbidden)
+		}
 		return e.dispatchCodeModeTool(ctx, name, args, rawArgs, tctx)
+	}
+	if isReadOnly && !isReadOnlyWorkerTool(name, tctx.RequiredTool) {
+		return nil, newErr(fmt.Sprintf("tool %q is disabled under read_only approval policy", name), http.StatusForbidden)
+	}
+	if name == commitBriefingUpdatesToolName {
+		return e.execCommitBriefingUpdates(ctx, args, tctx)
 	}
 	if res, handled, err := e.dispatchStandaloneTool(ctx, name, args, tctx); handled {
 		return res, err
 	}
-	if strings.HasPrefix(name, "topic_") {
-		return e.dispatchTopicTool(ctx, name, args, tctx)
-	}
-	if strings.HasPrefix(name, "fleet_") {
-		return e.dispatchFleetTool(ctx, name, args, rawArgs, tctx)
-	}
-	if strings.HasPrefix(name, "skill_") {
-		return e.dispatchSkillTool(ctx, name, args, rawArgs, tctx)
-	}
-	if isVaultOrWikiTool(name) {
-		return e.dispatchVaultTool(ctx, name, args, rawArgs, tctx)
-	}
-	if strings.HasPrefix(name, "timer_") || name == "outbox_notify" {
-		return e.dispatchAutomationTool(ctx, name, args, tctx)
-	}
-	if isUITool(name) {
-		return e.dispatchUITool(ctx, name, args, tctx)
-	}
-	if isCredentialTool(name) {
-		return e.dispatchCredentialTool(ctx, name, args, rawArgs, tctx)
-	}
-	if isMCPManageTool(name) {
-		return e.dispatchMCPManageTool(ctx, name, args, rawArgs, tctx)
-	}
-	if strings.HasPrefix(name, "assistant_config_") || name == "assistant_hitl_policy" {
-		return e.dispatchConfigTool(ctx, name, args, rawArgs, tctx)
-	}
-	if strings.HasPrefix(name, "sandbox_") {
-		return e.dispatchSandboxTool(ctx, name, args, rawArgs, tctx)
-	}
-	if strings.HasPrefix(name, "host_") {
-		return e.dispatchHostTool(ctx, name, args, rawArgs, tctx)
-	}
-	if strings.HasPrefix(name, "custom_tool_") {
-		return e.dispatchCustomToolAdmin(ctx, name, args, rawArgs, tctx)
-	}
-	if strings.HasPrefix(name, "custom__") {
-		return e.dispatchCustomToolExec(ctx, name, args, rawArgs, tctx)
-	}
-	if strings.HasPrefix(name, "mcp__") && e.mcp != nil {
-		return e.dispatchExternalMCPTool(ctx, name, args, rawArgs, tctx)
-	}
-	return nil, newErr(fmt.Sprintf("unknown tool %q", name), http.StatusBadRequest)
+	return e.dispatchDomainTool(ctx, name, args, rawArgs, tctx)
 }
 
 func hasNonEmptyAttendeesArg(args map[string]any) bool {

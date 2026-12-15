@@ -2525,6 +2525,22 @@ func TestAssistantInboxQueueAndCancelHTTPRoutes(t *testing.T) {
 		t.Fatalf("POST /v1/assistant/inbox/{id}/stop failed: %d %s", st, string(rawStop))
 	}
 
+	st, _, rawRun := doRawReq(t, fmt.Sprintf("%s/v1/assistant/inbox/%d/run", srv.URL, evQueued.ID), http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawRun), `"inbox":`) || !strings.Contains(string(rawRun), `"steps":`) {
+		t.Fatalf("GET /v1/assistant/inbox/{id}/run failed: %d %s", st, string(rawRun))
+	}
+
+	st, _, rawEsc := doRawReq(t, fmt.Sprintf("%s/v1/assistant/inbox/%d/escalate", srv.URL, evQueued.ID), http.MethodPost, `{"channel_id":"general"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawEsc), `"topic_id":`) {
+		t.Fatalf("POST /v1/assistant/inbox/{id}/escalate failed: %d %s", st, string(rawEsc))
+	}
+
+	topPol, _ := stStore.CreateTopic(assistant.Topic{ChannelID: "general", Title: "Strict topic"})
+	st, _, rawTop := doRawReq(t, fmt.Sprintf("%s/v1/assistant/topics/%s", srv.URL, topPol.ID), http.MethodPatch, `{"approval_policy":"require_approval"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawTop), `"require_approval"`) {
+		t.Fatalf("PATCH /v1/assistant/topics/{id} approval_policy failed: %d %s", st, string(rawTop))
+	}
+
 	st, _, rawRepeat := doRawReq(t, fmt.Sprintf("%s/v1/assistant/inbox/%d/cancel", srv.URL, evQueued.ID), http.MethodPost, `{}`, nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawRepeat), `"cancelled":false`) {
 		t.Fatalf("expected repeat cancel to return cancelled=false, got %d %s", st, string(rawRepeat))

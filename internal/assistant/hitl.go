@@ -256,6 +256,9 @@ func (e *Engine) EvaluateHITL(cfg Config, tctx *toolExecContext, riskLevel, tool
 	if rule == hitlActionDeny {
 		return HITLDecision{Action: hitlActionDeny, Reason: "denied_by_policy", Domain: dom, Rule: ruleLabel, EffectClass: eff}
 	}
+	if tctx != nil && tctx.ApprovalPolicy == ApprovalPolicyRequireApproval && !isOnceOnlyRiskLevel(cleanRisk) {
+		return HITLDecision{Action: hitlActionAsk, Reason: "thread_or_worker_require_approval", Domain: dom, Rule: "policy:" + ApprovalPolicyRequireApproval, EffectClass: eff}
+	}
 	if dec, handled := evaluateSpecialTurnHITL(tctx, cleanRisk, toolName, dom, ruleLabel, rule, eff); handled {
 		return dec
 	}
@@ -341,6 +344,9 @@ func (e *Engine) evaluateTrustedTurnHITL(cfg Config, tctx *toolExecContext, chID
 	}
 	if rule == hitlActionAsk {
 		return HITLDecision{Action: hitlActionAsk, Reason: "policy_ask", Domain: dom, Rule: ruleLabel, EffectClass: eff}
+	}
+	if tctx != nil && tctx.ApprovalPolicy == ApprovalPolicyRequireApproval {
+		return HITLDecision{Action: hitlActionAsk, Reason: "thread_or_worker_require_approval", Domain: dom, Rule: "policy:" + ApprovalPolicyRequireApproval, EffectClass: eff}
 	}
 	if e.effectiveCtxAutoApprove(cfg, tctx) {
 		return HITLDecision{Action: hitlActionAllow, Reason: "auto_approve", Domain: dom, Rule: ruleLabel, EffectClass: eff}

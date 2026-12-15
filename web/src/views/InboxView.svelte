@@ -37,6 +37,7 @@
     ctx?: Partial<NavContext>;
     sub?: string;
     isModal?: boolean;
+    embedded?: boolean;
     initialTab?: string;
     onInspectAgent?: (sid: string, onChanged: () => void) => void;
     onFollowUpAgent?: (ag: AgentSession, onChanged: () => void) => void;
@@ -46,6 +47,7 @@
     ctx,
     sub = "",
     isModal = false,
+    embedded = false,
     initialTab = "",
     onInspectAgent,
     onFollowUpAgent,
@@ -450,17 +452,19 @@
 <div class={isModal ? "px-0.5 py-1" : undefined}>
   <div class="flex flex-col gap-2.5 mb-3.5">
     <div class="flex flex-wrap items-center justify-between gap-2.5">
-      {#if isModal}
+      {#if isModal || embedded}
         <span class="text-xs text-text-soft">
-          Triage approvals, idle sessions, action items, and digest summaries
+          Triage approvals, idle sessions, background workers, and digest summaries
         </span>
       {:else}
         <h2 class="fn-heading m-0 text-[20px] font-bold">Attention Inbox</h2>
       {/if}
       <div class="flex flex-wrap items-center gap-2">
-        <button type="button" class="btn btn-sm" onclick={() => doNavigate("#overview/events")}>
-          Event Stream
-        </button>
+        {#if !embedded}
+          <button type="button" class="btn btn-sm" onclick={() => doNavigate("#overview/events")}>
+            Event Stream
+          </button>
+        {/if}
         <ActionSplitButton
           label="Triage"
           title="Open Triage settings or run a sweep"

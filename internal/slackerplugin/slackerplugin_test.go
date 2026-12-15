@@ -340,11 +340,25 @@ func TestMCPCallerACLsChannelResolutionAndAdminTools(t *testing.T) {
 	}, nil, nil, 0)
 	srv := NewPluginServer(st, &SlackClient{BaseURL: slackSrv.URL}, hub, "1.0.0")
 
-	// 1. tools/list returns all 12 tools.
+	// 1. tools/list returns all 13 tools.
 	listResp := callMCPJSON(t, srv.Handler(), "mac-mini", "managed", "tools/list", map[string]any{})
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 12 {
-		t.Fatalf("expected 12 MCP tools, got %d", len(tools))
+	if len(tools) != 13 {
+		t.Fatalf("expected 13 MCP tools, got %d", len(tools))
+	}
+
+	// 1b. resolve_identities resolves cached channel IDs into readable names.
+	_ = st.UpsertSlackChannel(CachedSlackChannel{Account: "purplefish", ChannelID: "C999READ", Name: "engineering", ChannelType: "channel"})
+	resResp := callMCPJSON(t, srv.Handler(), "assistant", "admin", "tools/call", map[string]any{
+		"name":      "resolve_identities",
+		"arguments": map[string]any{"account": "purplefish", "channel_ids": []string{"C999READ"}},
+	})
+	if resResp["result"].(map[string]any)["isError"] == true {
+		t.Fatalf("resolve_identities failed: %+v", resResp)
+	}
+	resText := resResp["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(resText, "#engineering") {
+		t.Fatalf("expected resolved channel #engineering, got %s", resText)
 	}
 
 	// 2. Non-admin caller cannot run set_channel_mapping.

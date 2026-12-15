@@ -24,6 +24,7 @@ export interface EventTriageConfig {
   briefing_merge_minutes?: number;
   respect_quiet_hours?: boolean;
   model?: string;
+  briefing_model?: string;
 }
 
 export interface TriageStatus {
@@ -76,6 +77,11 @@ export interface LiveBriefingItem {
   ignore_item_target?: string;
   ignore_source_target?: string;
   triage_note?: string;
+  brief_line?: string;
+  suggested_action?: string;
+  briefing_state?: string;
+  next_check_at?: string;
+  check_count?: number;
   event_count: number;
   created_at: string;
   updated_at: string;
@@ -93,8 +99,9 @@ export interface LiveBriefingBoard {
   items: LiveBriefingItem[];
   counts: LiveBriefingCounts;
   max_items: number;
-  fyi_ttl_hours: number;
-  action_ttl_hours: number;
+  fyi_ttl_hours?: number;
+  action_ttl_hours?: number;
+  recheck_policy?: string;
   last_sweep_at?: string;
 }
 
@@ -200,9 +207,89 @@ export interface WorkerActiveRun {
   topic_id?: string;
   topic_title?: string;
   source: string;
+  lane?: string;
+  visibility?: string;
+  approval_policy?: string;
   trigger_preview?: string;
   phase: string;
   started_at?: string;
+}
+
+export interface WorkerSpec {
+  lane: string;
+  visibility: string;
+  approval_policy?: string;
+  required_tool?: string;
+  target_digest_ids?: string[];
+  escalate_on_block?: boolean;
+  title?: string;
+}
+
+export interface WorkerRunSummary {
+  run_id: string;
+  status: string;
+  model?: string;
+  lane?: string;
+  visibility?: string;
+  approval_policy?: string;
+  round: number;
+  result_summary?: string;
+  result_json?: string;
+  escalated_topic_id?: string;
+  usage?: JsonObject;
+  updated_at?: string;
+}
+
+export interface WorkerRunStepView {
+  id: number;
+  round: number;
+  kind: string;
+  call_id?: string;
+  tool_name?: string;
+  status?: string;
+  summary?: string;
+  error?: string;
+  duration_ms?: number;
+  output?: string;
+  created_at: string;
+}
+
+export interface WorkerRunDetailResponse {
+  inbox: InboxQueueItem;
+  spec: WorkerSpec;
+  run?: WorkerRunSummary | null;
+  steps: WorkerRunStepView[];
+}
+
+export interface InboxQueueItem {
+  id: number;
+  channel_id: string;
+  topic_id?: string;
+  source: string;
+  dedupe_key?: string;
+  payload_json?: string;
+  model_override?: string;
+  status: string;
+  error?: string;
+  attempts?: number;
+  created_at?: string;
+  updated_at?: string;
+  spec?: WorkerSpec;
+  run?: WorkerRunSummary;
+}
+
+export interface InboxQueueCounts {
+  queued?: number;
+  running?: number;
+  done?: number;
+  failed?: number;
+  cancelled?: number;
+}
+
+export interface InboxQueueResponse {
+  items: InboxQueueItem[];
+  counts?: InboxQueueCounts;
+  workers?: WorkerPoolSnapshot;
 }
 
 export interface WorkerPoolSnapshot {

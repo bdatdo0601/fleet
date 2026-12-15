@@ -33,11 +33,20 @@ func (e *Engine) resolveInboxPromptAndMessage(
 	payload map[string]any,
 ) (topicID, userText, ephemeralUserPrompt string, msgID int64, referencedIDs []string, precomputedFrontierProb *float64, err error) {
 	userText = cmp.Or(strArg(payload, "content"), strArg(payload, "prompt"))
+	spec := ParseInboxWorkerSpec(ev, payload)
 	if ev.Source == "chat" {
 		userText = e.autoTranscribeAttachments(ctx, cfg, ch, payload, userText)
 	}
 	msgID = int64Arg(payload, "message_id")
 	referencedIDs = extractFileIDsFromPayloadKey(payload, "referenced_topic_ids")
+
+	if spec.Visibility == WorkerVisibilitySilent {
+		topicID = strings.TrimSpace(ev.TopicID)
+		if strings.TrimSpace(userText) != "" {
+			ephemeralUserPrompt = userText
+		}
+		return topicID, userText, ephemeralUserPrompt, msgID, referencedIDs, nil, nil
+	}
 
 	var autoRefs []string
 	topicID, autoRefs, precomputedFrontierProb, err = e.resolveTurnTopicAndLock(ctx, cfg, ch, ev, payload, userText, msgID)
@@ -93,6 +102,7 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 	if ev.Source == "approval" {
 		return e.handleApprovalResume(ctx, cfg, *ch, ev.ID, payload)
 	}
+	spec := ParseInboxWorkerSpec(ev, payload)
 	topicID, userText, ephemeralUserPrompt, msgID, referencedIDs, precomputedFrontierProb, err := e.resolveInboxPromptAndMessage(ctx, cfg, *ch, ev, payload)
 	if err != nil {
 		return err
@@ -108,6 +118,17 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		clientCtx = e.enrichClientContext(ctx, clientCtx)
 	}
 	untrustedEv, untrustedEvSet := payload["untrusted_event"].(bool)
+	effectivePolicy := spec.ApprovalPolicy
+	if topicID != "" && e.store != nil {
+		if top, tErr := e.store.GetTopic(topicID); tErr == nil && top != nil && top.ApprovalPolicy != "" {
+			effectivePolicy = NormalizeApprovalPolicy(top.ApprovalPolicy)
+		}
+	}
+	if effectivePolicy == ApprovalPolicyAuto && (!untrustedEvSet || !untrustedEv) {
+		autoApprove = true
+	} else if effectivePolicy == ApprovalPolicyRequireApproval {
+		autoApprove = false
+	}
 	return e.runAgentTurn(ctx, cfg, *ch, ev.Source, userText, ev.ModelOverride, turnOptions{
 		EventID:                 ev.ID,
 		TopicID:                 topicID,
@@ -138,5 +159,11 @@ func (e *Engine) processInboxEvent(ctx context.Context, ev InboxEvent) error {
 		UntrustedEvent:          untrustedEv,
 		UntrustedEventSet:       untrustedEvSet,
 		UntrustedEvents:         extractUntrustedEventRefsFromPayload(payload),
+		Lane:                    spec.Lane,
+		Visibility:              spec.Visibility,
+		ApprovalPolicy:          effectivePolicy,
+		RequiredTool:            spec.RequiredTool,
+		TargetDigestIDs:         spec.TargetDigestIDs,
+		EscalateOnBlock:         spec.EscalateOnBlock,
 	})
 }

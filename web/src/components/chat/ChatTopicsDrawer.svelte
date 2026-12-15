@@ -1,13 +1,11 @@
 <script lang="ts">
   import { onMount, type Snippet, tick } from "svelte";
-  import type { NormalizedScheduleItem, SchedulesPayload } from "../../lib/chat/schedules";
   import {
     type ChatDrawerTab,
     DEFAULT_CHAT_DRAWER_WIDTH,
     type TopicRecord,
   } from "../../lib/chat/topics";
   import ChatBriefingDrawer from "./ChatBriefingDrawer.svelte";
-  import ChatSchedulesDrawer from "./ChatSchedulesDrawer.svelte";
   import TopicsDrawerHeader from "./topics/TopicsDrawerHeader.svelte";
   import TopicsFilterBar from "./topics/TopicsFilterBar.svelte";
   import TopicsListPane from "./topics/TopicsListPane.svelte";
@@ -45,16 +43,13 @@
     hideTopicsTab?: boolean;
     showBriefingTab?: boolean;
     showSessionsTab?: boolean;
-    showJobsTab?: boolean;
     briefingBadge?: BriefingBadgeState;
     sessionsBadge?: SessionsBadgeState;
-    schedulesBadge?: SchedulesBadgeState;
     onOpenInbox?: () => void;
     onBriefingBadgeChange?: (info: BriefingBadgeState) => void;
     sessionsSpawnOpen?: boolean;
     keyboardActive?: boolean;
     sessionsPane?: Snippet;
-    schedulesPane?: Snippet;
     onFocusTopic?: (topicId: string, topic: TopicRecord | null) => void;
     onCreateTopic?: () => void;
     onToggleStatus?: (topic: TopicRecord, nextStatus: string) => void;
@@ -73,18 +68,12 @@
     onWidthCommit?: (width: number) => void;
     onToggleSpawnSession?: () => void;
     onRefreshSessions?: () => void;
-    onOpenCreateSchedule?: () => void;
-    onRefreshSchedules?: () => void;
     onNavigate?: (hash: string) => void;
-    onPrefillChat?: (promptText: string) => void;
-    onOpenSettings?: (tab: string) => void;
-    onSchedulesBadgeChange?: (info: { count: number; data: SchedulesPayload }) => void;
-    onRunScheduleNow?: (item: NormalizedScheduleItem) => Promise<void> | void;
   }
 
   let {
     open = $bindable(false),
-    activeTab = $bindable<ChatDrawerTab>("topics"),
+    activeTab = $bindable<ChatDrawerTab>("briefing"),
     width = $bindable(DEFAULT_CHAT_DRAWER_WIDTH),
     drawerEl = $bindable<HTMLElement | null>(null),
     channel = "general",
@@ -94,16 +83,13 @@
     hideTopicsTab = false,
     showBriefingTab = true,
     showSessionsTab = undefined,
-    showJobsTab = true,
     briefingBadge = undefined,
     sessionsBadge = { count: 0, tone: "none" },
-    schedulesBadge = undefined,
     onOpenInbox,
     onBriefingBadgeChange,
     sessionsSpawnOpen = false,
     keyboardActive = false,
     sessionsPane,
-    schedulesPane,
     onFocusTopic,
     onCreateTopic,
     onToggleStatus,
@@ -122,13 +108,7 @@
     onWidthCommit,
     onToggleSpawnSession,
     onRefreshSessions,
-    onOpenCreateSchedule,
-    onRefreshSchedules,
     onNavigate,
-    onPrefillChat,
-    onOpenSettings,
-    onSchedulesBadgeChange,
-    onRunScheduleNow,
   }: Props = $props();
 
   let showArchived = $state(false);
@@ -144,7 +124,6 @@
   let selectedTopicIds = $state<string[]>([]);
   let tidying = $state(false);
   let toneRevision = $state(0);
-  let internalSchedulesCount = $state(0);
   let internalBriefingBadge = $state<BriefingBadgeState>({ count: 0, actionCount: 0 });
   let resizing = $state(false);
 
@@ -164,14 +143,6 @@
 
   let headerRef = $state<{ pickFocusTarget: () => HTMLElement | null } | null>(null);
 
-  let schedulesDrawerRef = $state<{
-    refresh: () => Promise<void>;
-    onActivate: () => void;
-    onRefresh: () => void;
-    onOpenCreate: () => void;
-    handleSSE: (type: string) => void;
-  } | null>(null);
-
   let briefingDrawerRef = $state<{
     refresh: () => Promise<void>;
     handleSSE: (type: string) => void;
@@ -187,17 +158,15 @@
     showSessionsTab !== undefined ? showSessionsTab : Boolean(sessionsPane),
   );
 
-  const hasJobs = $derived(showJobsTab || Boolean(schedulesPane));
-  const hasTabs = $derived(hasBriefing || hasSessions || hasJobs);
+  const hasTabs = $derived(hasBriefing || hasSessions);
 
   const effectiveTab = $derived(
-    resolveDrawerEffectiveTab(activeTab, hasTabs, hasBriefing, hasSessions, hasJobs, hideTopicsTab),
+    resolveDrawerEffectiveTab(activeTab, hasTabs, hasBriefing, hasSessions, hideTopicsTab),
   );
 
   const onBriefing = $derived(hasBriefing && effectiveTab === "briefing");
   const onSessions = $derived(hasSessions && effectiveTab === "sessions");
-  const onJobs = $derived(hasJobs && effectiveTab === "jobs");
-  const onTopics = $derived(!(onBriefing || onSessions || onJobs));
+  const onTopics = $derived(!(onBriefing || onSessions));
 
   const visibleTabs = $derived.by<ChatDrawerTab[]>(() => {
     const tabs: ChatDrawerTab[] = [];
@@ -214,10 +183,6 @@
       tabs.push("sessions");
     }
 
-    if (hasJobs) {
-      tabs.push("jobs");
-    }
-
     return tabs;
   });
 
@@ -232,10 +197,6 @@
   );
 
   const sessionsTabDotClass = $derived(computeSessionsTabDotClass(sessionsBadge.tone));
-
-  const effectiveJobsCount = $derived(
-    schedulesBadge !== undefined ? Number(schedulesBadge.count || 0) : internalSchedulesCount,
-  );
 
   export function setOpen(next: boolean) {
     const nextBool = Boolean(next);
@@ -283,7 +244,6 @@
       hasTabs,
       hasBriefing,
       hasSessions,
-      hasJobs,
       hideTopicsTab,
     );
 
@@ -304,10 +264,6 @@
 
   export function getChannelFilter() {
     return viewState.effectiveChannelFilter;
-  }
-
-  export function refreshJobs() {
-    schedulesDrawerRef?.onRefresh();
   }
 
   export function handleBriefingSSE(type: string) {
@@ -431,14 +387,12 @@
     {hasTabs}
     {hasBriefing}
     {hasSessions}
-    {hasJobs}
     {hideTopicsTab}
     {visibleTabs}
     {effectiveTab}
     {onBriefing}
     {onTopics}
     {onSessions}
-    {onJobs}
     headerTitle={viewState.headerTitle}
     {briefingTabDotClass}
     topicsTabDotClass={viewState.topicsTabDotClass}
@@ -446,7 +400,6 @@
     briefingCount={effectiveBriefing.count}
     ongoingTopicsCount={viewState.ongoingTopicsCount}
     sessionsCount={sessionsBadge.count}
-    {effectiveJobsCount}
     {sessionsSpawnOpen}
     {selectMode}
     {tidying}
@@ -482,8 +435,6 @@
       : undefined}
     {onToggleSpawnSession}
     {onRefreshSessions}
-    onCreateJobClick={() => (onOpenCreateSchedule ? onOpenCreateSchedule() : schedulesDrawerRef?.onOpenCreate())}
-    onRefreshJobsClick={() => (onRefreshSchedules ? onRefreshSchedules() : schedulesDrawerRef?.onRefresh())}
     onCloseDrawer={() => setOpen(false)}
   />
 
@@ -568,28 +519,5 @@
         onBriefingBadgeChange?.(info);
       }}
     />
-  {/if}
-
-  {#if hasJobs}
-    {#if schedulesPane}
-      <div class={onJobs ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
-        {@render schedulesPane()}
-      </div>
-    {:else}
-      <ChatSchedulesDrawer
-        bind:this={schedulesDrawerRef}
-        active={open && onJobs}
-        activeChannel={channel}
-        {topics}
-        {onNavigate}
-        {onPrefillChat}
-        {onOpenSettings}
-        onBadgeChange={(info) => {
-          internalSchedulesCount = info.count;
-          onSchedulesBadgeChange?.(info);
-        }}
-        onRunNow={onRunScheduleNow}
-      />
-    {/if}
   {/if}
 </div>

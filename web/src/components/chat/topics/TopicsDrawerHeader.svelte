@@ -6,14 +6,12 @@
     hasTabs: boolean;
     hasBriefing: boolean;
     hasSessions: boolean;
-    hasJobs: boolean;
     hideTopicsTab: boolean;
     visibleTabs: ChatDrawerTab[];
     effectiveTab: ChatDrawerTab;
     onBriefing: boolean;
     onTopics: boolean;
     onSessions: boolean;
-    onJobs: boolean;
     headerTitle: string;
     briefingTabDotClass: string;
     topicsTabDotClass: string;
@@ -21,7 +19,6 @@
     briefingCount: number;
     ongoingTopicsCount: number;
     sessionsCount: number;
-    effectiveJobsCount: number;
     sessionsSpawnOpen: boolean;
     selectMode?: boolean;
     tidying?: boolean;
@@ -32,8 +29,6 @@
     onTidyTopics?: () => void;
     onToggleSpawnSession?: () => void;
     onRefreshSessions?: () => void;
-    onCreateJobClick: () => void;
-    onRefreshJobsClick: () => void;
     onCloseDrawer: () => void;
   }
 
@@ -41,14 +36,12 @@
     hasTabs,
     hasBriefing,
     hasSessions,
-    hasJobs,
     hideTopicsTab,
     visibleTabs,
     effectiveTab,
     onBriefing,
     onTopics,
     onSessions,
-    onJobs,
     headerTitle,
     briefingTabDotClass,
     topicsTabDotClass,
@@ -56,7 +49,6 @@
     briefingCount,
     ongoingTopicsCount,
     sessionsCount,
-    effectiveJobsCount,
     sessionsSpawnOpen,
     selectMode = false,
     tidying = false,
@@ -67,15 +59,12 @@
     onTidyTopics,
     onToggleSpawnSession,
     onRefreshSessions,
-    onCreateJobClick,
-    onRefreshJobsClick,
     onCloseDrawer,
   }: Props = $props();
 
   let briefingTabBtn = $state<HTMLButtonElement | null>(null);
   let topicsTabBtn = $state<HTMLButtonElement | null>(null);
   let sessionsTabBtn = $state<HTMLButtonElement | null>(null);
-  let jobsTabBtn = $state<HTMLButtonElement | null>(null);
   let closeBtnEl = $state<HTMLButtonElement | null>(null);
 
   export function pickFocusTarget() {
@@ -89,10 +78,6 @@
 
     if (onSessions && sessionsTabBtn) {
       return sessionsTabBtn;
-    }
-
-    if (onJobs && jobsTabBtn) {
-      return jobsTabBtn;
     }
 
     return closeBtnEl;
@@ -132,8 +117,6 @@
           topicsTabBtn?.focus();
         } else if (targetTab === "sessions") {
           sessionsTabBtn?.focus();
-        } else if (targetTab === "jobs") {
-          jobsTabBtn?.focus();
         }
       });
     }
@@ -143,7 +126,7 @@
 <div class="flex items-center justify-between gap-2 px-[14px] py-3 border-b border-border">
   {#if hasTabs}
     <div
-      class="inline-flex items-center gap-0.5 p-0.5 rounded-[8px] bg-bg border border-border min-w-0 flex-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      class="grid grid-flow-col auto-cols-fr items-center gap-0.5 p-0.5 rounded-[8px] bg-bg border border-border min-w-0 flex-1"
       role="tablist"
       aria-label="Drawer sections"
       tabindex={-1}
@@ -154,7 +137,7 @@
           bind:this={briefingTabBtn}
           type="button"
           role="tab"
-          class={`inline-flex items-center gap-1 border-0 rounded-[6px] px-[7px] py-1 [font:inherit] text-xs whitespace-nowrap cursor-pointer max-[768px]:min-h-9 max-[768px]:px-[10px] ${onBriefing ? "bg-surface text-text font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-transparent text-text-muted font-medium"}`}
+          class={`inline-flex items-center justify-center gap-1 border-0 rounded-[6px] px-[7px] py-1 [font:inherit] text-xs whitespace-nowrap cursor-pointer max-[768px]:min-h-9 max-[768px]:px-[10px] ${onBriefing ? "bg-surface text-text font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-transparent text-text-muted font-medium"}`}
           aria-selected={onBriefing ? "true" : "false"}
           tabindex={onBriefing ? 0 : -1}
           onclick={() => onSelectTab("briefing")}
@@ -173,7 +156,7 @@
         role="tab"
         class={hideTopicsTab
           ? "hidden"
-          : `inline-flex items-center gap-1 border-0 rounded-[6px] px-[7px] py-1 [font:inherit] text-xs whitespace-nowrap cursor-pointer max-[768px]:min-h-9 max-[768px]:px-[10px] ${onTopics ? "bg-surface text-text font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-transparent text-text-muted font-medium"}`}
+          : `inline-flex items-center justify-center gap-1 border-0 rounded-[6px] px-[7px] py-1 [font:inherit] text-xs whitespace-nowrap cursor-pointer max-[768px]:min-h-9 max-[768px]:px-[10px] ${onTopics ? "bg-surface text-text font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-transparent text-text-muted font-medium"}`}
         aria-selected={onTopics ? "true" : "false"}
         tabindex={onTopics ? 0 : -1}
         onclick={() => onSelectTab("topics")}
@@ -190,7 +173,7 @@
           bind:this={sessionsTabBtn}
           type="button"
           role="tab"
-          class={`inline-flex items-center gap-1 border-0 rounded-[6px] px-[7px] py-1 [font:inherit] text-xs whitespace-nowrap cursor-pointer max-[768px]:min-h-9 max-[768px]:px-[10px] ${onSessions ? "bg-surface text-text font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-transparent text-text-muted font-medium"}`}
+          class={`inline-flex items-center justify-center gap-1 border-0 rounded-[6px] px-[7px] py-1 [font:inherit] text-xs whitespace-nowrap cursor-pointer max-[768px]:min-h-9 max-[768px]:px-[10px] ${onSessions ? "bg-surface text-text font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-transparent text-text-muted font-medium"}`}
           aria-selected={onSessions ? "true" : "false"}
           tabindex={onSessions ? 0 : -1}
           onclick={() => onSelectTab("sessions")}
@@ -199,23 +182,6 @@
           <span>Sessions</span>
           <span class={sessionsCount <= 0 ? "hidden" : "text-[11px] text-text-muted"}>
             {sessionsCount > 0 ? String(sessionsCount) : ""}
-          </span>
-        </button>
-      {/if}
-
-      {#if hasJobs}
-        <button
-          bind:this={jobsTabBtn}
-          type="button"
-          role="tab"
-          class={`inline-flex items-center gap-1 border-0 rounded-[6px] px-[7px] py-1 [font:inherit] text-xs whitespace-nowrap cursor-pointer max-[768px]:min-h-9 max-[768px]:px-[10px] ${onJobs ? "bg-surface text-text font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.12)]" : "bg-transparent text-text-muted font-medium"}`}
-          aria-selected={onJobs ? "true" : "false"}
-          tabindex={onJobs ? 0 : -1}
-          onclick={() => onSelectTab("jobs")}
-        >
-          <span>Jobs</span>
-          <span class={effectiveJobsCount <= 0 ? "hidden" : "text-[11px] text-text-muted"}>
-            {effectiveJobsCount > 0 ? String(effectiveJobsCount) : ""}
           </span>
         </button>
       {/if}
@@ -276,26 +242,6 @@
         title="Refresh agent sessions"
         aria-label="Refresh agent sessions"
         onclick={() => onRefreshSessions?.()}
-      >
-        ↻
-      </button>
-    {/if}
-
-    {#if hasJobs}
-      <button
-        type="button"
-        class={onJobs ? "btn btn-sm" : "hidden"}
-        title="Create a new scheduled timer"
-        onclick={onCreateJobClick}
-      >
-        + New
-      </button>
-      <button
-        type="button"
-        class={onJobs ? "btn btn-sm" : "hidden"}
-        title="Refresh scheduled jobs"
-        aria-label="Refresh scheduled jobs"
-        onclick={onRefreshJobsClick}
       >
         ↻
       </button>

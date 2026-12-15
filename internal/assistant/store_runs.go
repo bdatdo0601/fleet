@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS assistant_runs (
   widgets_json       TEXT NOT NULL DEFAULT '[]',
   last_ui_text       TEXT NOT NULL DEFAULT '',
   topic_resolved     INTEGER NOT NULL DEFAULT 0,
+  visibility         TEXT NOT NULL DEFAULT 'chat',
+  lane               TEXT NOT NULL DEFAULT '',
+  approval_policy    TEXT NOT NULL DEFAULT '',
+  result_summary     TEXT NOT NULL DEFAULT '',
+  result_json        TEXT NOT NULL DEFAULT '{}',
+  escalated_topic_id TEXT NOT NULL DEFAULT '',
   created_at         TEXT NOT NULL,
   updated_at         TEXT NOT NULL
 );
@@ -174,6 +180,12 @@ func missingAssistantRunColumns(cols map[string]bool) []string {
 	}{
 		{"origin_source", `ALTER TABLE assistant_runs ADD COLUMN origin_source TEXT NOT NULL DEFAULT ''`},
 		{"paused_limit_round", `ALTER TABLE assistant_runs ADD COLUMN paused_limit_round INTEGER NOT NULL DEFAULT 0`},
+		{"visibility", `ALTER TABLE assistant_runs ADD COLUMN visibility TEXT NOT NULL DEFAULT 'chat'`},
+		{"lane", `ALTER TABLE assistant_runs ADD COLUMN lane TEXT NOT NULL DEFAULT ''`},
+		{"approval_policy", `ALTER TABLE assistant_runs ADD COLUMN approval_policy TEXT NOT NULL DEFAULT ''`},
+		{"result_summary", `ALTER TABLE assistant_runs ADD COLUMN result_summary TEXT NOT NULL DEFAULT ''`},
+		{"result_json", `ALTER TABLE assistant_runs ADD COLUMN result_json TEXT NOT NULL DEFAULT '{}'`},
+		{"escalated_topic_id", `ALTER TABLE assistant_runs ADD COLUMN escalated_topic_id TEXT NOT NULL DEFAULT ''`},
 	}
 	var out []string
 	for _, s := range specs {
@@ -203,6 +215,12 @@ type AssistantRun struct {
 	Widgets          []WidgetPayload `json:"widgets,omitempty"`
 	LastUIText       string          `json:"last_ui_text,omitempty"`
 	TopicResolved    bool            `json:"topic_resolved,omitempty"`
+	Visibility       string          `json:"visibility,omitempty"`
+	Lane             string          `json:"lane,omitempty"`
+	ApprovalPolicy   string          `json:"approval_policy,omitempty"`
+	ResultSummary    string          `json:"result_summary,omitempty"`
+	ResultJSON       string          `json:"result_json,omitempty"`
+	EscalatedTopicID string          `json:"escalated_topic_id,omitempty"`
 	CreatedAt        string          `json:"created_at"`
 	UpdatedAt        string          `json:"updated_at"`
 }
@@ -224,7 +242,7 @@ type RunStep struct {
 
 const runSelectCols = `id, inbox_event_id, origin_source, channel_id, topic_id, context_epoch, status, model,
 	round, paused_limit_round, restart_count, usage_json, notes_json, reasoning, widgets_json, last_ui_text,
-	topic_resolved, created_at, updated_at`
+	topic_resolved, visibility, lane, approval_policy, result_summary, result_json, escalated_topic_id, created_at, updated_at`
 
 func scanAssistantRun(scanner interface{ Scan(...any) error }) (AssistantRun, error) {
 	var r AssistantRun
@@ -233,7 +251,7 @@ func scanAssistantRun(scanner interface{ Scan(...any) error }) (AssistantRun, er
 	if err := scanner.Scan(
 		&r.ID, &r.InboxEventID, &r.OriginSource, &r.ChannelID, &r.TopicID, &r.ContextEpoch, &r.Status, &r.Model,
 		&r.Round, &r.PausedLimitRound, &r.RestartCount, &usageRaw, &notesRaw, &r.Reasoning, &widgetsRaw, &r.LastUIText,
-		&topicRes, &r.CreatedAt, &r.UpdatedAt,
+		&topicRes, &r.Visibility, &r.Lane, &r.ApprovalPolicy, &r.ResultSummary, &r.ResultJSON, &r.EscalatedTopicID, &r.CreatedAt, &r.UpdatedAt,
 	); err != nil {
 		return AssistantRun{}, err
 	}
@@ -338,6 +356,7 @@ func (s *Store) CreateOrResumeRun(inboxEventID int64, channelID, topicID string,
 		ContextEpoch: max(epoch, 1),
 		Status:       RunStatusRunning,
 		Model:        strings.TrimSpace(model),
+		Visibility:   WorkerVisibilityChat,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
@@ -345,9 +364,9 @@ func (s *Store) CreateOrResumeRun(inboxEventID int64, channelID, topicID string,
 		`INSERT INTO assistant_runs(
 			id, inbox_event_id, origin_source, channel_id, topic_id, context_epoch, status, model,
 			round, paused_limit_round, restart_count, usage_json, notes_json, reasoning, widgets_json, last_ui_text,
-			topic_resolved, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, '{}', '[]', '', '[]', '', 0, ?, ?)`,
-		run.ID, run.InboxEventID, run.OriginSource, run.ChannelID, run.TopicID, run.ContextEpoch, run.Status, run.Model, run.CreatedAt, run.UpdatedAt,
+			topic_resolved, visibility, lane, approval_policy, result_summary, result_json, escalated_topic_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, '{}', '[]', '', '[]', '', 0, ?, '', '', '', '{}', '', ?, ?)`,
+		run.ID, run.InboxEventID, run.OriginSource, run.ChannelID, run.TopicID, run.ContextEpoch, run.Status, run.Model, run.Visibility, run.CreatedAt, run.UpdatedAt,
 	); err != nil {
 		return AssistantRun{}, false, err
 	}
@@ -573,9 +592,12 @@ func updateRunStateExec(exec sqlExecer, run AssistantRun, now string) error {
 	}
 	_, err = exec.Exec(
 		`UPDATE assistant_runs SET status = ?, model = ?, topic_id = ?, round = ?, paused_limit_round = ?, usage_json = ?, notes_json = ?,
-		 reasoning = ?, widgets_json = ?, last_ui_text = ?, topic_resolved = ?, updated_at = ? WHERE id = ?`,
+		 reasoning = ?, widgets_json = ?, last_ui_text = ?, topic_resolved = ?, visibility = ?, lane = ?, approval_policy = ?,
+		 result_summary = ?, result_json = ?, escalated_topic_id = ?, updated_at = ? WHERE id = ?`,
 		cmp.Or(run.Status, RunStatusRunning), run.Model, strings.TrimSpace(run.TopicID), run.Round, run.PausedLimitRound,
-		usageRaw, notesRaw, run.Reasoning, widgetsRaw, run.LastUIText, topicRes, now, run.ID,
+		usageRaw, notesRaw, run.Reasoning, widgetsRaw, run.LastUIText, topicRes,
+		cmp.Or(run.Visibility, WorkerVisibilityChat), run.Lane, run.ApprovalPolicy,
+		run.ResultSummary, cmp.Or(strings.TrimSpace(run.ResultJSON), "{}"), run.EscalatedTopicID, now, run.ID,
 	)
 	return err
 }
@@ -820,69 +842,4 @@ func (s *Store) PruneOldRuns(stepCutoffISO, runCutoffISO string) (int64, error) 
 	n1, _ := resSteps.RowsAffected()
 	n2, _ := resRuns.RowsAffected()
 	return n1 + n2, nil
-}
-
-// TopicSteerCommit represents one queued chat inbox event being drained into an active run.
-type TopicSteerCommit struct {
-	InboxEventID int64
-	Seq          int
-	CallID       string
-	PayloadJSON  string
-}
-
-// CommitTopicSteerInbox atomically marks queued inbox events done and records user_steer run steps.
-func (s *Store) CommitTopicSteerInbox(runID string, round int, commits []TopicSteerCommit, note string) ([]int64, error) {
-	if len(commits) == 0 {
-		return nil, nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil, errors.New("assistant store is closed")
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	now := registry.NowISO()
-	cleanRunID := strings.TrimSpace(runID)
-	claimed := make([]int64, 0, len(commits))
-	for _, c := range commits {
-		res, execErr := tx.Exec(
-			`UPDATE assistant_inbox SET status = 'done', error = ?, updated_at = ? WHERE id = ? AND status = 'queued'`,
-			note, now, c.InboxEventID,
-		)
-		if execErr != nil {
-			return nil, execErr
-		}
-		n, _ := res.RowsAffected()
-		if n != 1 {
-			continue
-		}
-		claimed = append(claimed, c.InboxEventID)
-		if cleanRunID != "" {
-			if _, stepErr := tx.Exec(
-				`INSERT OR IGNORE INTO assistant_run_steps(
-					run_id, round, seq, kind, call_id, tool_name, replay_policy, payload_json, idempotency_key, created_at
-				) VALUES (?, ?, ?, ?, ?, '', 'safe', ?, ?, ?)`,
-				cleanRunID, round, c.Seq, RunStepUserSteer, c.CallID, cmp.Or(c.PayloadJSON, "{}"), c.CallID, now,
-			); stepErr != nil {
-				return nil, stepErr
-			}
-		}
-	}
-	if len(claimed) > 0 && cleanRunID != "" {
-		if _, updErr := tx.Exec(
-			`UPDATE assistant_runs SET round = MAX(round, ?), updated_at = ? WHERE id = ?`,
-			round, now, cleanRunID,
-		); updErr != nil {
-			return nil, updErr
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return claimed, nil
 }

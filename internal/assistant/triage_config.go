@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"slices"
@@ -29,6 +30,7 @@ const (
 	DefaultTriageLowDebounceSec    = 60
 	DefaultTriageLowMaxWaitSec     = 180
 	DefaultTriageBriefingMergeMins = 15
+	DefaultTriageBriefingModel     = "thinkingmachines/inkling-2-small"
 )
 
 // EventIngressRule defines an ordered deterministic rule evaluated against inbound events before default routing.
@@ -57,6 +59,7 @@ type EventTriageConfig struct {
 	BriefingMergeMinutes  *int   `json:"briefing_merge_minutes,omitempty"`
 	RespectQuietHours     *bool  `json:"respect_quiet_hours,omitempty"`
 	Model                 string `json:"model,omitempty"`
+	BriefingModel         string `json:"briefing_model,omitempty"`
 }
 
 // DefaultEventTriageConfig returns default settings for the EDF Digest-first Triage sweep.
@@ -75,6 +78,7 @@ func DefaultEventTriageConfig() EventTriageConfig {
 		LowMaxWaitSeconds:     DefaultTriageLowMaxWaitSec,
 		BriefingMergeMinutes:  &mergeMins,
 		RespectQuietHours:     &respectQuiet,
+		BriefingModel:         DefaultTriageBriefingModel,
 	}
 }
 
@@ -108,6 +112,7 @@ func normalizeEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 		t.BriefingMergeMinutes = &clamped
 	}
 	t.Model = strings.TrimSpace(t.Model)
+	t.BriefingModel = cmp.Or(strings.TrimSpace(t.BriefingModel), DefaultTriageBriefingModel)
 	return t
 }
 

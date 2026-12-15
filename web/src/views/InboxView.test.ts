@@ -63,7 +63,7 @@ function buildAttentionResponse(feed: AttentionFeed) {
 }
 
 describe('InboxView integration', () => {
-  it('renders 2 top-level views (Inbox, Queue), unified collapsible stream with filter/sort, and Triage settings next to Refresh', async () => {
+  it('renders 2 top-level views (Inbox, Workers), unified collapsible stream with filter/sort, and Triage settings next to Refresh', async () => {
     const nowIso = new Date().toISOString();
 
     const feed: AttentionFeed = {
@@ -165,7 +165,7 @@ describe('InboxView integration', () => {
     expect(tabButtons).toHaveLength(2);
     expect(tabButtons[0].textContent).toContain('Inbox');
     expect(tabButtons[0].textContent).toContain('5');
-    expect(tabButtons[1].textContent).toContain('Queue');
+    expect(tabButtons[1].textContent).toContain('Workers');
 
     expect(screen.getByText('claude-deployer')).toBeTruthy();
     expect(screen.getByText('Bash: kubectl apply -f prod.yaml')).toBeTruthy();
@@ -713,7 +713,7 @@ describe('InboxView integration', () => {
     await within(dialog).findByText('Modal Digest Item');
     expect(
       within(dialog).getByText(
-        /Triage approvals, idle sessions, action items, and digest summaries/
+        /Triage approvals, idle sessions, background workers, and digest summaries/
       )
     ).toBeTruthy();
     expect(cleanupCalls).toBe(0);
@@ -1141,7 +1141,7 @@ describe('InboxView integration', () => {
     render(ModalHost);
     render(InboxView, { props: { initialTab: 'all' } });
 
-    const queueTab = await screen.findByRole('tab', { name: /Queue/ });
+    const queueTab = await screen.findByRole('tab', { name: /Workers/ });
 
     await waitFor(() => {
       expect(queueTab.textContent).toContain('1');
@@ -1209,5 +1209,124 @@ describe('InboxView integration', () => {
     }
 
     await screen.findByText('Requeued wakeup #42');
+  });
+
+  it('displays worker lane/visibility badges, loads run output steps, and escalates silent workers to Chat', async () => {
+    const escalatedHashes: string[] = [];
+    const escalatePosts: number[] = [];
+
+    testServer.use(
+      http.get('/v1/assistant/attention', () =>
+        buildAttentionResponse({
+          counts: {
+            total: 0,
+            waiting_agents: 0,
+            idle_agents: 0,
+            topics: 0,
+            approvals: 0,
+            open_digest: 0,
+            handled_digest: 0,
+            queued_inbox: 0,
+            running_inbox: 0,
+          },
+        })
+      ),
+      http.get('/v1/assistant/inbox', () =>
+        HttpResponse.json({
+          items: [
+            {
+              id: 77,
+              channel_id: 'general',
+              source: 'briefing_recheck',
+              status: 'failed',
+              error: 'briefing commit incomplete',
+              spec: {
+                lane: 'background',
+                visibility: 'silent',
+                approval_policy: 'auto',
+                required_tool: 'commit_briefing_updates',
+              },
+              run: {
+                run_id: 'run-bg-77',
+                status: 'failed',
+                model: 'thinkingmachines/inkling-2-small',
+                lane: 'background',
+                visibility: 'silent',
+                approval_policy: 'auto',
+                round: 1,
+                result_summary: 'Checked 2 open briefings; awaiting final tool commit',
+              },
+              created_at: new Date().toISOString(),
+            },
+          ],
+          counts: { queued: 0, running: 0, done: 0, failed: 1, cancelled: 0 },
+        })
+      ),
+      http.get('/v1/assistant/inbox/77/run', () =>
+        HttpResponse.json({
+          inbox: { id: 77, channel_id: 'general', source: 'briefing_recheck', status: 'failed' },
+          spec: {
+            lane: 'background',
+            visibility: 'silent',
+            approval_policy: 'auto',
+            required_tool: 'commit_briefing_updates',
+          },
+          run: {
+            run_id: 'run-bg-77',
+            status: 'failed',
+            model: 'thinkingmachines/inkling-2-small',
+            round: 1,
+            result_summary: 'Checked 2 open briefings; awaiting final tool commit',
+          },
+          steps: [
+            {
+              id: 1,
+              round: 1,
+              kind: 'tool',
+              tool_name: 'resolve_identities',
+              status: 'ok',
+              summary: 'Resolved #eng and @alice',
+              duration_ms: 42,
+              created_at: new Date().toISOString(),
+            },
+          ],
+        })
+      ),
+      http.post('/v1/assistant/inbox/77/escalate', () => {
+        escalatePosts.push(77);
+
+        return HttpResponse.json({
+          ok: true,
+          inbox_id: 77,
+          channel_id: 'general',
+          topic_id: 'top-bg-77',
+        });
+      })
+    );
+
+    render(ToastContainer);
+    render(InboxView, {
+      props: {
+        initialTab: 'workers',
+        ctx: {
+          navigate: (h: string) => {
+            escalatedHashes.push(h);
+          },
+        },
+      },
+    });
+
+    await screen.findByText('Checked 2 open briefings; awaiting final tool commit');
+    await screen.findByText('resolve_identities');
+    await screen.findByText('Resolved #eng and @alice');
+    expect(screen.getAllByText('bg').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('silent').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('tool: commit_briefing_updates').length).toBeGreaterThan(0);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Escalate to Chat' }));
+    await waitFor(() => {
+      expect(escalatePosts).toEqual([77]);
+      expect(escalatedHashes).toEqual(['#chat/general?topic=top-bg-77']);
+    });
   });
 });

@@ -152,6 +152,7 @@ func extractConversationBindingFromEvent(ev events.Event) (TopicBinding, bool) {
 		Provider:    conv.Provider,
 		Account:     conv.Account,
 		ChannelID:   conv.ChannelID,
+		ChannelName: conv.ChannelName,
 		ChannelType: conv.ChannelType,
 		ThreadTS:    conv.ThreadID,
 		RootTS:      conv.RootID,
@@ -171,6 +172,7 @@ func extractConversationBindingsFromEvents(evs []events.Event) []TopicBinding {
 		}
 		k := b.Provider + ":" + b.Account + ":" + b.ChannelID + ":" + b.ThreadTS
 		if cur, exists := byKey[k]; exists {
+			cur.ChannelName = cmp.Or(b.ChannelName, cur.ChannelName)
 			cur.ChannelType = cmp.Or(cur.ChannelType, b.ChannelType)
 			cur.RootTS = cmp.Or(cur.RootTS, b.RootTS)
 			cur.Subject = cmp.Or(cur.Subject, b.Subject)

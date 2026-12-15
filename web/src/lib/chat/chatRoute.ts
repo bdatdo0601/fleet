@@ -67,7 +67,7 @@ export interface ChatWindowBindDeps {
   closePopover: () => void;
   onOpenInbox: () => void;
   onToggleDrawer: () => void;
-  onToggleDrawerTab: (tab: 'briefing' | 'sessions' | 'jobs') => void;
+  onToggleDrawerTab: (tab: 'briefing' | 'sessions') => void;
   onResize: () => void;
   onUserActive: () => void;
 }
@@ -171,9 +171,9 @@ function handleChatShortcutKey(deps: ChatWindowBindDeps, ev: KeyboardEvent) {
   } else if (ev.shiftKey && key === 'b') {
     ev.preventDefault();
     deps.onToggleDrawerTab('briefing');
-  } else if (ev.shiftKey && (key === 's' || key === 'j')) {
+  } else if (ev.shiftKey && key === 's') {
     ev.preventDefault();
-    deps.onToggleDrawerTab(key === 's' ? 'sessions' : 'jobs');
+    deps.onToggleDrawerTab('sessions');
   } else if (!ev.shiftKey && key === 'j') {
     ev.preventDefault();
     deps.onToggleDrawer();

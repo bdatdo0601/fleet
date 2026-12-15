@@ -155,7 +155,8 @@ function normalizeOverviewRoute(section: string, sub: string) {
   return {
     section: 'overview',
     sub,
-    adminOnly: isSubPrefix(sub, 'observability') || isSubPrefix(sub, 'events'),
+    adminOnly:
+      isSubPrefix(sub, 'observability') || isSubPrefix(sub, 'events') || isSubPrefix(sub, 'inbox'),
     openInboxTab: '',
   };
 }
@@ -199,7 +200,12 @@ export function normalizeRoute(rawSection: string, rawSub = '') {
   }
 
   if (section === 'inbox') {
-    return { section: 'chat', sub: '', adminOnly: true, openInboxTab: sub || 'all' };
+    return {
+      section: 'overview',
+      sub: sub ? `inbox/${sub}` : 'inbox',
+      adminOnly: true,
+      openInboxTab: '',
+    };
   }
 
   return {

@@ -97,6 +97,19 @@ func messagingMCPTools() []mcpToolSpec {
 				},
 			},
 		},
+		{
+			Name:        "resolve_identities",
+			Description: "Resolve Slack channel IDs (C/G/D...), user IDs (U/W...), and inline <@U...> / <#C...> mentions into readable names from the SQLite identity cache.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"account":     map[string]any{"type": "string", "description": "Optional Slack account ID."},
+					"channel_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Slack channel or DM IDs to resolve."},
+					"user_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Slack user IDs to resolve."},
+					"texts":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Text snippets containing Slack <@U...> or <#C...> tokens."},
+				},
+			},
+		},
 	}
 }
 
@@ -308,6 +321,8 @@ func (s *PluginServer) execMCPTool(ctx context.Context, caller mcpCaller, tool s
 		return s.mcpSendMessage(ctx, caller, args)
 	case "add_reaction":
 		return s.mcpAddReaction(ctx, caller, args)
+	case "resolve_identities":
+		return s.mcpResolveIdentities(ctx, caller, args)
 	case "get_status", "list_mappings", "set_channel_mapping", "delete_channel_mapping", "set_emoji_mapping", "delete_emoji_mapping", "get_manifest":
 		if !caller.IsAdmin {
 			return nil, errors.New("permission denied: admin role required")

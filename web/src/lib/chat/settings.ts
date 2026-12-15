@@ -149,6 +149,7 @@ function buildTriagePayload(
       briefing_merge_minutes: briefingMergeMinutes,
       respect_quiet_hours: form.evTriageRespectQuietHours,
       model: form.evTriageModel.trim(),
+      briefing_model: form.evTriageBriefingModel.trim(),
     },
   };
 }

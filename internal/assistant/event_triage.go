@@ -52,21 +52,23 @@ type TriageStatus struct {
 }
 
 type triageDecisionItem struct {
-	ID             string `json:"id"`
-	Action         string `json:"action"` // direct_notify | investigate | defer | handled | noise
-	Channel        string `json:"channel,omitempty"`
-	MatchedTopicID string `json:"matched_topic_id,omitempty"`
-	GroupKey       string `json:"group_key,omitempty"`
-	Title          string `json:"title,omitempty"`
-	Summary        string `json:"summary,omitempty"`
-	TriageNote     string `json:"triage_note,omitempty"`
-	DeferMinutes   int    `json:"defer_minutes,omitempty"`
-	WaitFor        string `json:"wait_for,omitempty"`
-	OnTimeout      string `json:"on_timeout,omitempty"` // re_evaluate | briefing | handled
-	Urgency        string `json:"urgency,omitempty"`    // action | fyi
-	Silent         bool   `json:"silent,omitempty"`
-	ActorType      string `json:"-"`
-	ActorID        string `json:"-"`
+	ID              string `json:"id"`
+	Action          string `json:"action"` // direct_notify | investigate | defer | handled | noise
+	Channel         string `json:"channel,omitempty"`
+	MatchedTopicID  string `json:"matched_topic_id,omitempty"`
+	GroupKey        string `json:"group_key,omitempty"`
+	Title           string `json:"title,omitempty"`
+	BriefLine       string `json:"brief_line,omitempty"`
+	Summary         string `json:"summary,omitempty"`
+	SuggestedAction string `json:"suggested_action,omitempty"`
+	TriageNote      string `json:"triage_note,omitempty"`
+	DeferMinutes    int    `json:"defer_minutes,omitempty"`
+	WaitFor         string `json:"wait_for,omitempty"`
+	OnTimeout       string `json:"on_timeout,omitempty"` // re_evaluate | briefing | handled
+	Urgency         string `json:"urgency,omitempty"`    // action | fyi
+	Silent          bool   `json:"silent,omitempty"`
+	ActorType       string `json:"-"`
+	ActorID         string `json:"-"`
 }
 
 func triageEnabled(cfg EventsConfig) bool {
@@ -360,6 +362,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 		due = e.autoResolveExpiredHandledDefers(due, nowISO, &st)
 	}
 	if len(due) == 0 {
+		e.enqueueDueBriefingRechecks(ctx, nowISO)
 		e.populateTriageQueueStatus(now, &st)
 		e.saveTriageStatus(st)
 		if st.HandledCount > 0 {
@@ -386,10 +389,31 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	}
 
 	e.executeTriageDecisions(ctx, cfg, tCfg, due, decisions, candMap, mode, opts.Force, now, &st)
+	e.enqueueDueBriefingRechecks(ctx, nowISO)
 	e.populateTriageQueueStatus(now, &st)
 	e.saveTriageStatus(st)
 	e.publishEvent(StreamEvent{Type: "triage_updated", Data: st})
 	return st
+}
+
+func (e *Engine) enqueueDueBriefingRechecks(ctx context.Context, nowISO string) {
+	if e == nil || e.store == nil || e.llm == nil {
+		return
+	}
+	dueRecheck, err := e.store.ListDueBriefingRecheckItems(nowISO, 8)
+	if err != nil || len(dueRecheck) == 0 {
+		return
+	}
+	var filtered []DigestItem
+	for _, it := range dueRecheck {
+		// Only auto-recheck cards whose recheck timer actually came due (or was bumped by new events).
+		if strings.TrimSpace(it.BriefingNextCheckAt) != "" && it.BriefingNextCheckAt <= nowISO {
+			filtered = append(filtered, it)
+		}
+	}
+	if len(filtered) > 0 {
+		_, _ = e.EnqueueBriefingWorkerJob(ctx, filtered, briefingRecheckSource, "scheduled active resolution check")
+	}
 }
 
 func (e *Engine) buildTriageCardViews(due []DigestItem) []map[string]any {
@@ -467,7 +491,8 @@ func (e *Engine) decideTriageBatch(
 		return fallbackTriageDecisions(due), nil
 	}
 
-	cardViews := e.buildTriageCardViews(due)
+	enriched := e.enrichBriefingSlackDisplayNames(ctx, due)
+	cardViews := e.buildTriageCardViews(enriched)
 
 	payload := map[string]any{
 		"mode":             mode,
@@ -488,13 +513,13 @@ func (e *Engine) decideTriageBatch(
 	sysPrompt := `You are Fleet's Chief of Staff Triage engine. Resolve or defer EVERY digest card against candidate_topics (ongoing or done within 24h), recent_group_keys, triage_notes, and learned_prefs.
 Always follow triage_notes and learned_prefs first as overriding rules.
 For EACH card ID, choose one action:
-- "direct_notify": self-explanatory update needing user awareness/reply without tool calls (PR merged/blocked, direct question, shipment/delivery, actionable email). If matched to an ongoing or recent done topic, set matched_topic_id to stitch it into that topic. Set "urgency": "action" (needs reply/decision) or "fyi" (informational update) and reuse structural_group_key / recent_group_keys in "group_key" so related items group cleanly.
+- "direct_notify": self-explanatory update needing user awareness/reply without tool calls (PR merged/blocked, direct question, shipment/delivery, actionable email, inbox file needing review). If matched to an ongoing or recent done topic, set matched_topic_id to stitch it into that topic. Set "urgency": "action" (needs reply/decision) or "fyi" (informational update), write a single crisp plain-English sentence in "brief_line" (<=100 chars, human names, no raw Slack IDs), full context in "summary", and any proactive next step in "suggested_action". Reuse structural_group_key / recent_group_keys in "group_key" (use "inbox_review" for inbox item review cards) so related items group cleanly.
 - "investigate": ONLY when read-only tool inspection is needed (CI failure logs, ambiguous Slack/agent blocker, bug report) before reporting. Reuse matched_topic_id when relevant, or set group_key so related items share 1 topic. Set "silent": true on uncertain non-urgent checks to inspect quietly and resolve without notifying if nothing is wrong.
 - "defer": ONLY when hold_count < max_defers and mode="sweep" and the card needs more context before interrupting the user (in-progress CI, active Slack thread still unfolding, awaiting reply/merge, or low-urgency FYI best grouped into the next scheduled briefing). Provide "wait_for" (<=120 chars), "defer_minutes" (5-240, default 30), and "on_timeout" ("re_evaluate" | "briefing" | "handled").
 - "handled": already resolved, answered ("[You replied]"), or completed routine work needing no briefing card.
 - "noise": low-signal clutter, casual chatter, routine sync counts, or acknowledgements to archive silently.
 
-Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigate|defer|handled|noise","channel":"general|work","matched_topic_id":"","group_key":"","urgency":"action|fyi","silent":false,"defer_minutes":0,"wait_for":"","on_timeout":"re_evaluate|briefing|handled","title":"<=90 chars","summary":"1-2 crisp sentences","triage_note":"<=120 chars reason"}]}.`
+Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigate|defer|handled|noise","channel":"general|work","matched_topic_id":"","group_key":"","urgency":"action|fyi","silent":false,"defer_minutes":0,"wait_for":"","on_timeout":"re_evaluate|briefing|handled","title":"<=90 chars","brief_line":"<=100 chars 1-line summary","summary":"1-2 crisp sentences","suggested_action":"<=160 chars optional next step","triage_note":"<=120 chars reason"}]}.`
 
 	tCtx, cancel := context.WithTimeout(ctx, triageDecisionTimeout)
 	defer cancel()

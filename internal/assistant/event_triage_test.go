@@ -1583,81 +1583,68 @@ func TestTriageBriefingGroupingAndScopedActionsAndTopicDefer(t *testing.T) {
 	}
 }
 
-func TestLiveBriefingBoardAggressiveCleanup(t *testing.T) {
+func TestLiveBriefingBoardActivePersistenceAndScopedClear(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 
-	insertNotified := func(id, cat, subj, title, sev, urg string, updated, expires time.Time) {
+	insertNotified := func(id, cat, subj, title, sev, urg string, updated, nextCheck time.Time) {
 		t.Helper()
 		_, err := eng.store.UpsertDigestItem(DigestItem{
-			ID:                 id,
-			Category:           cat,
-			SuggestedChannel:   "general",
-			Subject:            subj,
-			Title:              title,
-			Severity:           sev,
-			Status:             DigestStatusNotified,
-			ReadAt:             formatTimerUTC(updated),
-			ReadSource:         "triage",
-			BriefingGroupKey:   cat + ":group",
-			BriefingGroupLabel: cat,
-			BriefingUrgency:    urg,
-			BriefingExpiresAt:  formatTimerUTC(expires),
-			UpdatedAt:          formatTimerUTC(updated),
-			CreatedAt:          formatTimerUTC(updated),
+			ID:                  id,
+			Category:            cat,
+			SuggestedChannel:    "general",
+			Subject:             subj,
+			Title:               title,
+			BriefingLine:        title + " one-liner",
+			Severity:            sev,
+			Status:              DigestStatusNotified,
+			ReadAt:              formatTimerUTC(updated),
+			ReadSource:          "triage",
+			BriefingGroupKey:    cat + ":group",
+			BriefingGroupLabel:  cat,
+			BriefingUrgency:     urg,
+			BriefingNextCheckAt: formatTimerUTC(nextCheck),
+			UpdatedAt:           formatTimerUTC(updated),
+			CreatedAt:           formatTimerUTC(updated),
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// 1. Seed 14 notified items: 2 action (24h TTL) and 12 FYI (4h TTL).
-	// Cap of 12 must keep both action items + the 10 newest FYI items, pruning the 2 oldest FYI items.
+	// 1. Seed 2 action items and 3 FYI items; unresolved items stay live across 5h+ without blind TTL closure.
 	for i := range 2 {
 		ts := base.Add(time.Duration(i) * time.Minute)
 		insertNotified(
 			fmt.Sprintf("lb-act-%d", i), "github", fmt.Sprintf("github:org/repo#a%d", i),
-			fmt.Sprintf("Action #%d", i), "warn", "action", ts, ts.Add(briefingActionTTL),
+			fmt.Sprintf("Action #%d", i), "warn", "action", ts, ts.Add(2*time.Hour),
 		)
 	}
-	for i := range 12 {
+	for i := range 3 {
 		ts := base.Add(time.Duration(10+i) * time.Minute)
 		insertNotified(
 			fmt.Sprintf("lb-fyi-%02d", i), "slack", fmt.Sprintf("slack:T1:C1:m%d", i),
-			fmt.Sprintf("FYI #%d", i), "info", "fyi", ts, ts.Add(briefingFYITTL),
+			fmt.Sprintf("FYI #%d", i), "info", "fyi", ts, ts.Add(2*time.Hour),
 		)
 	}
 
-	boardCap, err := eng.GetLiveBriefingBoard(base.Add(30 * time.Minute))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if boardCap.Counts.Total != 12 || boardCap.Counts.Action != 2 || boardCap.Counts.FYI != 10 {
-		t.Fatalf("expected cap=12 (2 action + 10 FYI), got %+v", boardCap.Counts)
-	}
-	prunedOldest, _ := eng.store.GetDigestItem("lb-fyi-00")
-	if prunedOldest.Status != DigestStatusHandled || prunedOldest.DispositionReason != "briefing_cap_pruned" {
-		t.Fatalf("expected lb-fyi-00 cap-pruned, got %+v", prunedOldest)
-	}
-
-	// 2. At +5h, all 4h-TTL FYI items expire while 24h-TTL action items remain.
 	board5h, err := eng.GetLiveBriefingBoard(base.Add(5 * time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if board5h.Counts.Total != 2 || board5h.Counts.Action != 2 || board5h.Counts.FYI != 0 {
-		t.Fatalf("expected FYI expired after 4h leaving only 2 action items, got %+v", board5h.Counts)
+	if board5h.Counts.Total != 5 || board5h.Counts.Action != 2 || board5h.Counts.FYI != 3 || board5h.RecheckPolicy != "active" {
+		t.Fatalf("expected all 5 unresolved items preserved at +5h with active recheck policy, got %+v", board5h)
 	}
 
-	// 3. Seed one slack group FYI + one email group FYI and test scoped ClearLiveBriefingBoard.
+	// 2. Seed one slack group FYI + one email group FYI and test scoped ClearLiveBriefingBoard.
 	t6 := base.Add(6 * time.Hour)
-	insertNotified("lb-clr-slack", "slack", "slack:T1:C2:x1", "Slack clear check", "info", "fyi", t6, t6.Add(briefingFYITTL))
-	insertNotified("lb-clr-email", "email", "email:thread1", "Email keep check", "info", "fyi", t6, t6.Add(briefingFYITTL))
+	insertNotified("lb-clr-slack", "slack", "slack:T1:C2:x1", "Slack clear check", "info", "fyi", t6, t6.Add(2*time.Hour))
+	insertNotified("lb-clr-email", "email", "email:thread1", "Email keep check", "info", "fyi", t6, t6.Add(2*time.Hour))
 
 	clearedGrp, boardAfterGrp, err := eng.ClearLiveBriefingBoard("group", "slack:group")
-	if err != nil || clearedGrp != 1 {
-		t.Fatalf("expected 1 cleared for group=slack:group, got cleared=%d err=%v", clearedGrp, err)
+	if err != nil || clearedGrp != 4 {
+		t.Fatalf("expected 4 cleared for group=slack:group, got cleared=%d err=%v", clearedGrp, err)
 	}
 	if slices.ContainsFunc(boardAfterGrp.Items, func(it LiveBriefingItem) bool { return it.DigestID == "lb-clr-slack" }) {
 		t.Fatalf("expected lb-clr-slack cleared from board")

@@ -39,6 +39,8 @@ func formatSlackerMCPResult(toolName string, args map[string]any, res any) map[s
 		if m, ok := res.(map[string]any); ok {
 			return mcpfmt.ToolResult(formatListChannelsConcise(m), m)
 		}
+	case "resolve_identities":
+		return mcpfmt.ToolResult(marshalSlackerCompact(res), res)
 	}
 	return mcpfmt.ToolResult(marshalSlackerCompact(res), nil)
 }
