@@ -124,6 +124,10 @@ func (c *openRouterClient) CompleteText(ctx context.Context, cfg Config, model, 
 	return c.client().CompleteText(ctx, toOpenRouterConfig(cfg), model, sysPrompt, userPrompt, maxTokens)
 }
 
+func (c *openRouterClient) CompleteTextStrict(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int) (string, error) {
+	return c.client().CompleteTextStrict(ctx, toOpenRouterConfig(cfg), model, sysPrompt, userPrompt, maxTokens)
+}
+
 func (c *openRouterClient) Decide(ctx context.Context, cfg Config, input string, questions []DecisionQuestion) (map[string]DecisionAnswer, error) {
 	return c.client().Decide(ctx, toOpenRouterConfig(cfg), input, questions)
 }

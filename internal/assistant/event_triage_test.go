@@ -1660,3 +1660,63 @@ func TestLiveBriefingBoardActivePersistenceAndScopedClear(t *testing.T) {
 		t.Fatalf("expected Clear all to leave 0 items, got cleared=%d board=%+v err=%v", clearedAll, boardAfterAll, err)
 	}
 }
+
+func TestTriageDecisionMaxTokensAndTruncatedStrictRejection(t *testing.T) {
+	t.Parallel()
+	if triageMaxCardsPerSweep != 20 {
+		t.Fatalf("expected triageMaxCardsPerSweep=20, got %d", triageMaxCardsPerSweep)
+	}
+	for _, tc := range []struct {
+		cards int
+		want  int
+	}{
+		{cards: 1, want: 1600},
+		{cards: 10, want: 1600},
+		{cards: 20, want: 3200},
+		{cards: 40, want: 4096},
+	} {
+		if got := triageDecisionMaxTokens(tc.cards); got != tc.want {
+			t.Fatalf("triageDecisionMaxTokens(%d) = %d, want %d", tc.cards, got, tc.want)
+		}
+	}
+
+	var (
+		mu         sync.Mutex
+		maxSeen    []int
+		httpCalled int
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		httpCalled++
+		maxSeen = append(maxSeen, body.MaxTokens)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"provider":"Amazon Bedrock","choices":[{"finish_reason":"length","message":{"content":"{\"decisions\":[{\"id\":\"dg-1\""}}],"usage":{"prompt_tokens":500,"completion_tokens":1600}}`))
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	tCfg := normalizeEventTriageConfig(eng.Config().Events.Triage)
+
+	_, err := eng.decideTriageBatch(t.Context(), eng.Config(), tCfg, []DigestItem{{ID: "dg-1", Title: "Test"}}, nil, nil, "sweep")
+	if err == nil || !strings.Contains(err.Error(), "truncated content") {
+		t.Fatalf("expected truncated content error from decideTriageBatch, got %v", err)
+	}
+	mu.Lock()
+	gotCalls := httpCalled
+	gotMax := slices.Clone(maxSeen)
+	mu.Unlock()
+	if gotCalls != 2 || len(gotMax) != 2 || gotMax[0] != 1600 || gotMax[1] != 2048 {
+		t.Fatalf("expected CompleteTextStrict retry [1600, 2048], got calls=%d max_tokens=%v", gotCalls, gotMax)
+	}
+}

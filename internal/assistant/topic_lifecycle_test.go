@@ -223,3 +223,103 @@ func TestTopicLifecycleScheduleEmitterAndThreeTiers(t *testing.T) {
 	}
 	t.Fatalf("expected periodic schedule.topic_lifecycle event to update %s", fmt.Sprint(metaKeyTopicLifecycleLastRun))
 }
+
+func TestTopicBoardHygieneErrorBackoffAndBudget(t *testing.T) {
+	t.Parallel()
+	var (
+		failMode  atomic.Bool
+		hits      atomic.Int32
+		badBudget atomic.Int32
+	)
+	failMode.Store(true)
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"should_archive":{"type":"noul","noul":0.1}}}`))
+			return
+		}
+		var req struct {
+			MaxTokens int `json:"max_tokens"`
+			Messages  []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "conservative board hygiene") {
+			hits.Add(1)
+			if req.MaxTokens != topicHygieneMaxTokens {
+				badBudget.Store(int32(req.MaxTokens))
+			}
+			if failMode.Load() {
+				_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"not valid json"}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"{\"merges\":[],\"archives\":[]}"}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"- 🟢 Ok"}}]}`))
+	}))
+	defer mockLLM.Close()
+
+	eng := openMockTopicsEngine(t, mockLLM.URL)
+	for i := range defaultTopicBoardSoftCap + 2 {
+		top, err := eng.store.CreateTopic(Topic{
+			ChannelID:    "general",
+			ContextEpoch: 1,
+			Title:        fmt.Sprintf("Open Topic %d", i),
+			Slug:         fmt.Sprintf("open-topic-%d", i),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = eng.store.AppendMessage(Message{
+			ChannelID: "general", ContextEpoch: 1, TopicID: top.ID, Role: "user", Content: "msg",
+		})
+	}
+
+	t0 := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	// 1. Failing non-manual pass records metaKeyTopicHygieneLastError and uses topicHygieneMaxTokens (1024).
+	eng.runTopicLifecyclePass(t.Context(), eng.Config(), t0, false)
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 hygiene call, got %d", hits.Load())
+	}
+	if bad := badBudget.Load(); bad != 0 {
+		t.Fatalf("expected max_tokens=%d, got %d", topicHygieneMaxTokens, bad)
+	}
+	if errAt, _, _ := eng.store.GetMeta(metaKeyTopicHygieneLastError); errAt == "" {
+		t.Fatalf("expected %s populated after hygiene failure", metaKeyTopicHygieneLastError)
+	}
+	if lastRun, _, _ := eng.store.GetMeta(metaKeyTopicHygieneLastRun); lastRun != "" {
+		t.Fatalf("expected %s unset after hygiene failure, got %q", metaKeyTopicHygieneLastRun, lastRun)
+	}
+
+	// 2. Non-manual pass 2m later is skipped during 15m error backoff.
+	eng.runTopicLifecyclePass(t.Context(), eng.Config(), t0.Add(2*time.Minute), false)
+	if hits.Load() != 1 {
+		t.Fatalf("expected hygiene skipped during 15m error backoff, got %d calls", hits.Load())
+	}
+
+	// 3. After backoff expires and LLM recovers, hygiene runs, sets LastRun, and clears LastError.
+	failMode.Store(false)
+	eng.runTopicLifecyclePass(t.Context(), eng.Config(), t0.Add(16*time.Minute), false)
+	if hits.Load() != 2 {
+		t.Fatalf("expected hygiene retry after 15m error backoff, got %d calls", hits.Load())
+	}
+	if errAt, _, _ := eng.store.GetMeta(metaKeyTopicHygieneLastError); errAt != "" {
+		t.Fatalf("expected %s cleared after success, got %q", metaKeyTopicHygieneLastError, errAt)
+	}
+	if lastRun, _, _ := eng.store.GetMeta(metaKeyTopicHygieneLastRun); lastRun == "" {
+		t.Fatalf("expected %s set after success", metaKeyTopicHygieneLastRun)
+	}
+
+	// 4. Manual trigger bypasses error backoff.
+	_ = eng.store.SetMeta(metaKeyTopicHygieneLastError, t0.Add(16*time.Minute).Format(time.RFC3339))
+	if _, err := eng.TriggerTopicLifecycleNow(t.Context()); err != nil {
+		t.Fatalf("TriggerTopicLifecycleNow failed: %v", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected manual trigger to bypass error backoff, got %d calls", hits.Load())
+	}
+}
