@@ -112,7 +112,11 @@ func (b *uiGraphBuilder) collectFields(ids []string) []string {
 				}
 			}
 		}
-		if tabs, ok := comp["tabItems"].([]any); ok {
+		key := "tabItems"
+		if comp["component"] == "Accordion" {
+			key = "sections"
+		}
+		if tabs, ok := comp[key].([]any); ok {
 			for _, item := range tabs {
 				if tabMap, ok := item.(map[string]any); ok {
 					if cid := strArg(tabMap, "child"); cid != "" {
@@ -938,7 +942,7 @@ type dslCompiler struct {
 }
 
 type dslTabSpec struct {
-	title string
+	title any
 	child string
 }
 
@@ -1062,10 +1066,12 @@ func (c *dslCompiler) buildComponent(name string, pos []any, named map[string]an
 		return c.buildContainer(name, pos, named)
 	case "card":
 		return c.buildCard(pos, named)
-	case "tab":
+	case "tab", "section":
 		return c.buildTab(pos, named)
-	case "tabs":
-		return c.buildTabs(pos, named)
+	case "tabs", "accordion":
+		return c.buildSections(name, pos, named)
+	case "chart", "progress", "callout", "codeblock", "code_block":
+		return c.buildCatalogNode(name, pos, named), nil
 	case "divider":
 		return c.b.add("Divider", map[string]any{}), nil
 	case "text":
@@ -1170,14 +1176,17 @@ func (c *dslCompiler) buildCard(pos []any, named map[string]any) (string, error)
 }
 
 func (c *dslCompiler) buildTab(pos []any, named map[string]any) (dslTabSpec, error) {
-	tabTitle := dslStr(dslPosOrNamed(pos, 0, named, "title", "label"))
+	tabTitle := dslBoundOrStr(dslPosOrNamed(pos, 0, named, "title", "label"))
 	rawChild := dslPosOrNamed(pos, 1, named, "child", "children")
 	if tabTitle == "" || rawChild == nil {
-		return dslTabSpec{}, newErr("Tab(title, child) requires a title and child")
+		return dslTabSpec{}, newErr("Tab or Section requires a title and child")
 	}
 	children, err := dslChildList(rawChild)
 	if err != nil {
 		return dslTabSpec{}, err
+	}
+	if len(children) == 0 {
+		return dslTabSpec{}, newErr("Tab or Section requires a child")
 	}
 	childID := children[0]
 	if len(children) > 1 {
@@ -1186,21 +1195,26 @@ func (c *dslCompiler) buildTab(pos []any, named map[string]any) (dslTabSpec, err
 	return dslTabSpec{title: tabTitle, child: childID}, nil
 }
 
-func (c *dslCompiler) buildTabs(pos []any, named map[string]any) (string, error) {
+func (c *dslCompiler) buildSections(name string, pos []any, named map[string]any) (string, error) {
+	kind, key, itemName := "Tabs", "tabItems", "Tab"
 	raw := dslPosOrNamed(pos, 0, named, "tabs", "tabitems")
+	if name == "accordion" {
+		kind, key, itemName = "Accordion", "sections", "Section"
+		raw = dslPosOrNamed(pos, 0, named, "sections")
+	}
 	list, ok := raw.([]any)
 	if !ok || len(list) == 0 {
-		return "", newErr("Tabs([...]) requires a non-empty list of Tab(...)")
+		return "", newErr(kind + " requires a non-empty list of " + itemName + "(...)")
 	}
-	tabItems := make([]any, 0, len(list))
+	items := make([]any, 0, len(list))
 	for _, item := range list {
 		tab, ok := item.(dslTabSpec)
 		if !ok {
-			return "", newErr("Tabs items must be created with Tab(title, child)")
+			return "", newErr(kind + " items must be created with " + itemName + "(title, child)")
 		}
-		tabItems = append(tabItems, map[string]any{"title": tab.title, "child": tab.child})
+		items = append(items, map[string]any{"title": tab.title, "child": tab.child})
 	}
-	return c.b.add("Tabs", map[string]any{"tabItems": tabItems}), nil
+	return c.b.add(kind, map[string]any{key: items}), nil
 }
 
 func (c *dslCompiler) buildKeyValue(pos []any, named map[string]any) (string, error) {

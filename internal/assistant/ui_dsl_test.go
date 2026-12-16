@@ -339,3 +339,34 @@ $/extra = "kept"
 		t.Fatalf("expected rescued <a2ui> blocks stripped from markdown, got:\n%s", cleaned)
 	}
 }
+
+func TestNativeDashboardExpress(t *testing.T) {
+	t.Parallel()
+	src := `<a2ui>
+$/times = [34, 29, 38, 23]
+root = Column([
+  Chart("Build time (s)", $/times, variant="line", labels=["Mon","Tue","Wed","Thu"]),
+  Progress("Rollout", 75, tone="ok"),
+  Callout("Pending", "One host still needs an update.", tone="warn"),
+  Accordion([Section("Check hosts", CodeBlock("fleet status", language="sh"))])
+])
+</a2ui>`
+	widget, err := compileUISubagentResponse(src, "Release", "", "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if widget.Kind != "a2ui" || !strings.Contains(widget.Summary, "Rollout: 75%") {
+		t.Fatalf("unexpected widget: %+v", widget)
+	}
+	data := widget.Data.(map[string]any)
+	var kinds []string
+	for _, comp := range uidsl.A2UIComponentList(data) {
+		kinds = append(kinds, strArg(comp, "component"))
+	}
+	if got := strings.Join(kinds, ","); got != "Chart,Progress,Callout,CodeBlock,Accordion,Column" {
+		t.Fatalf("unexpected components: %s", got)
+	}
+	if uidsl.HasA2UIInteractiveElements(data) {
+		t.Fatal("local disclosure and copy controls should not require a chat response")
+	}
+}

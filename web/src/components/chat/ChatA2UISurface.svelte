@@ -295,7 +295,7 @@
   <div class={A2UI_SURFACE_CARD_CLS}>
     {#if title}
       <div
-        class="font-semibold text-[13.5px] leading-[1.35] tracking-[-0.01em] mb-2.5 pb-2 border-b border-border-subtle text-text wrap-anywhere break-words"
+        class="flex items-center gap-2 before:h-4 before:w-1 before:shrink-0 before:rounded-full before:bg-accent font-semibold text-[15px] leading-snug tracking-tight pb-3 border-b border-border-subtle text-text wrap-anywhere break-words"
       >
         {title}
       </div>
@@ -317,7 +317,7 @@
       />
     {/if}
     {#if !actionView.interactive && actionView.badgeText}
-      <div class="flex items-center gap-1.5 mt-2.5 pt-2 border-t border-border-subtle text-[11px] text-text-muted">
+      <div class="flex items-center gap-1.5 pt-2 border-t border-border-subtle text-[11px] text-text-muted">
         <Badge text={actionView.badgeText} variant={actionView.badgeVariant} />
         {#if actionView.detailText}
           <span>{actionView.detailText}</span>

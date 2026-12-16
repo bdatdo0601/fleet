@@ -18,6 +18,12 @@ const (
 )
 
 var a2uiCanonicalComponents = map[string]string{
+	"chart":           "Chart",
+	"progress":        "Progress",
+	"callout":         "Callout",
+	"accordion":       "Accordion",
+	"codeblock":       "CodeBlock",
+	"code_block":      "CodeBlock",
 	"column":          "Column",
 	"row":             "Row",
 	"card":            "Card",
@@ -144,6 +150,9 @@ func normalizeA2UIComponents(rawComponents []any, dataModel map[string]any) ([]m
 		comp["id"] = id
 		comp["component"] = canonType
 		delete(comp, "type")
+		if err := validateCatalogComponent(comp, dataModel); err != nil {
+			return nil, nil, "", err
+		}
 		if canonType == "Image" {
 			if err := validateA2UIImageComponent(comp, dataModel); err != nil {
 				return nil, nil, "", err
@@ -512,7 +521,11 @@ func collectA2UIChildRefs(comp map[string]any) ([]string, error) {
 			return nil, newErr(fmt.Sprintf("a2ui component %q has invalid children field", id))
 		}
 	}
-	for _, key := range []string{"tabItems", "tabs"} {
+	keys := []string{"tabItems", "tabs"}
+	if comp["component"] == "Accordion" {
+		keys = append(keys, "sections")
+	}
+	for _, key := range keys {
 		if rawTabs, ok := comp[key].([]any); ok {
 			for i, item := range rawTabs {
 				tab, ok := item.(map[string]any)
@@ -585,89 +598,6 @@ func A2UIComponentList(data map[string]any) []map[string]any {
 		return out
 	default:
 		return nil
-	}
-}
-
-// SummarizeA2UISurface builds a concise plain-text summary of an A2UI surface's key components.
-func SummarizeA2UISurface(data map[string]any) string {
-	dm := A2UIDataModelMap(data)
-	comps := A2UIComponentList(data)
-	if len(comps) == 0 {
-		return ""
-	}
-	var parts []string
-	seen := make(map[string]struct{})
-	addPart := func(s string) {
-		clean := strings.Join(strings.Fields(s), " ")
-		if clean == "" {
-			return
-		}
-		if _, dup := seen[clean]; dup {
-			return
-		}
-		seen[clean] = struct{}{}
-		parts = append(parts, clean)
-	}
-	for _, c := range comps {
-		if len(parts) >= 4 {
-			break
-		}
-		kind := strArg(c, "component")
-		switch kind {
-		case "Metric":
-			lbl := resolveA2UIString(c["label"], dm)
-			val := resolveA2UIString(c["value"], dm)
-			if val != "" {
-				if lbl != "" {
-					addPart(lbl + ": " + val)
-				} else {
-					addPart(val)
-				}
-			}
-		case "Badge":
-			if txt := resolveA2UIString(cmp.Or(c["text"], c["label"]), dm); txt != "" {
-				addPart("[" + txt + "]")
-			}
-		case "Text":
-			if txt := resolveA2UIString(c["text"], dm); txt != "" {
-				addPart(truncateText(txt, 90))
-			}
-		case "KeyValue":
-			summarizeA2UIKeyValue(c["items"], dm, func(s string) {
-				if len(parts) < 4 {
-					addPart(s)
-				}
-			})
-		}
-	}
-	return truncateText(strings.Join(parts, " · "), 240)
-}
-
-func summarizeA2UIKeyValue(rawItems any, dm map[string]any, addPart func(string)) {
-	switch items := rawItems.(type) {
-	case []any:
-		for _, item := range items {
-			switch it := item.(type) {
-			case map[string]any:
-				k := resolveA2UIString(cmp.Or(it["key"], it["label"], it["name"]), dm)
-				v := resolveA2UIString(it["value"], dm)
-				if k != "" && v != "" {
-					addPart(k + ": " + v)
-				} else if txt := cmp.Or(k, v); txt != "" {
-					addPart(truncateText(txt, 90))
-				}
-			default:
-				if txt := resolveA2UIString(item, dm); txt != "" {
-					addPart(truncateText(txt, 90))
-				}
-			}
-		}
-	case map[string]any:
-		for _, k := range slices.Sorted(maps.Keys(items)) {
-			if v := resolveA2UIString(items[k], dm); v != "" {
-				addPart(k + ": " + v)
-			}
-		}
 	}
 }
 

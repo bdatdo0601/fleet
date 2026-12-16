@@ -28,6 +28,27 @@ form = Form("Triage", [
 ], submit="Execute")
 root = Column([metrics, form])
 ```
+### Native dashboard widgets
+Prefer these components for charts, rollout status, diagnostics and commands. Use `render_ui(dsl=...)` or `render_a2ui(dsl=...)`. Use `ok`, `warn`, `danger`, `info` or `neutral` for optional tones.
+
+- `Chart(title, values, variant="bar", labels=[...], tone="info")` plots one series of 1–120 numbers. Choose `bar` for comparisons, `line` for trends or `sparkline` for a compact trend. Include units in the title. Omit labels or pass one string per value.
+- `Progress(label, value, tone="ok")` shows a numeric percentage from 0 to 100.
+- `Callout(title, text, tone="warn")` displays a status icon and plain text.
+- `Accordion([Section("Title", child), Section("More", [c1, c2])])` groups collapsible details.
+- `CodeBlock(code, language="sh")` copies the literal snippet. Use `\n` for newlines. It never executes commands. Bind code with an explicit pointer.
+
+Initialize pointers before use. For example, pass this Express source to the DSL parameter.
+
+```ui
+$/times = [34, 29, 38, 23]
+root = Column([
+  Chart("Build time (s)", $/times, variant="line", labels=["Mon","Tue","Wed","Thu"]),
+  Progress("Rollout", 75, tone="ok"),
+  Callout("Pending", "One host still needs an update.", tone="warn"),
+  Accordion([Section("Check hosts", CodeBlock("fleet status", language="sh"))])
+])
+```
+
 A2UI Express example:
 ```text
 <a2ui>
@@ -48,6 +69,7 @@ When building a bespoke multi-section layout or interactive HTML visualization, 
 Use for raw A2UI v0.9 surfaces (`title`, `summary`, `root`, `data_model`, `components`) when needed.
 - **Layout:** `Column` (`children`), `Row` (`children`), `Card` (`child`, `tone`: `ok|warn|danger|info`), `List` (`children` array or `{"componentId":"row","path":"/items"}` template), `Tabs` (`tabItems:[{"title":"...","child":"..."}]`), `Divider`, `Modal` (`entryPointChild`, `contentChild`).
 - **Display:** `Text` (`text`, `variant`: `h1..h5|body|caption|code`, `markdown`), `Badge` (`text`, `tone`), `Metric` (`label`, `value`, `delta`, `tone`), `Table` (`columns`, `rows`, `rowAction`), `KeyValue` (`items:[{"key":"...","value":"..."}]`, `{"key":"..."}`, or `["label: value"]`), `Icon` (`name`), `Image` (`url` using `data:image/...` or `/v1/assistant/files/...` only).
+- The native widgets use the same field names as their DSL parameters. Use `sections:[{"title":"Logs","child":"logs"}]` for Accordion. CodeBlock accepts a literal `code` string or `{"path":"/snippet"}`.
 - **Interactive:** `Button` (`label` or `child`, `variant`: `primary|secondary|danger|ghost`, `action`: `{"event":{"name":"...","context":{"prompt":"..."}}}` or `{"prompt":"..."}`), `TextField` (`label`, `value` path, `variant`), `CheckBox` (`label`, `value` path), `ChoicePicker` (`label`, `options`, `value` path, `variant`), `Slider` (`label`, `value` path, `min`, `max`), `DateTimeInput` (`label`, `value` path).
 - **Reactive `data_model` bindings:** `{"path":"/x"}`, `"@ /x"`, or `"{{ /x }}"`.
 

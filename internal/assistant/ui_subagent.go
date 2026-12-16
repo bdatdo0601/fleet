@@ -111,7 +111,7 @@ func buildUISubagentSystemPrompt(mode string) string {
 		b.WriteString("- Mode is forced to `html`: return ONLY a self-contained inline HTML/CSS/SVG/JS widget inside a ```html ... ``` code fence (plus an optional `<summary>1-2 sentence plain-text takeaway</summary>`).\n")
 		b.WriteString("- Do NOT wrap the HTML inside JSON or add surrounding prose.\n")
 	default:
-		b.WriteString("- Choose `<a2ui>...</a2ui>` (preferred for forms, dashboards, tables, cards, tabs, triage) OR ```html ... ``` (for custom SVG/Canvas charts or bespoke interactive tools).\n")
+		b.WriteString("- Choose `<a2ui>...</a2ui>` (preferred for forms, dashboards, bar/line charts, sparklines, progress, callouts, accordions, code snippets, tables, cards, tabs, triage) OR ```html ... ``` (for custom SVG/Canvas charts or bespoke interactive tools).\n")
 		b.WriteString("- Optionally include `<summary>1-2 sentence plain-text takeaway</summary>` outside the UI block.\n")
 		b.WriteString("- Return ONLY the UI block (and optional `<summary>`) with no surrounding prose or JSON wrapper.\n")
 	}
