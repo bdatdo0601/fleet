@@ -532,6 +532,9 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 	if !tctx.Config.HostAccess.AllowExec {
 		return nil, newErr("host_exec is disabled; enable host_access.allow_exec in Assistant Settings or Permissions", http.StatusForbidden)
 	}
+	if err := e.ensureOwnerHostExecAllowed(); err != nil {
+		return nil, err
+	}
 	purpose := strings.TrimSpace(strArg(args, "purpose"))
 	if purpose == "" {
 		return nil, newErr("purpose is required for host_exec", http.StatusBadRequest)
@@ -605,6 +608,25 @@ func (e *Engine) execHostExecTool(ctx context.Context, args map[string]any, rawA
 	res.Stdout = e.scrubKnownSecrets(res.Stdout)
 	res.Stderr = e.scrubKnownSecrets(res.Stderr)
 	return res, nil
+}
+
+// ownerHostExecDisabledMsg tells the model and the owner how to re-enable host_exec when owner policy disables it.
+const ownerHostExecDisabledMsg = "host_exec is disabled by owner policy (owner_host_exec=false); do not retry. " +
+	"The owner can enable it in Assistant Permissions > Boundary & Grants (Owner Host Exec) " +
+	"or with `fleet assistant setup --owner-host-exec=true`"
+
+// ensureOwnerHostExecAllowed fails before any HITL approval card when the owner policy disables owner_host_exec.
+// In user-space mode `fleet serve` still enforces the capability on /rpc/v1/host/exec; this check only avoids asking
+// the owner to approve a call that the server would reject. When the policy cannot be read, the server decides.
+func (e *Engine) ensureOwnerHostExecAllowed() error {
+	if !e.isUserSpaceMode() {
+		return nil
+	}
+	pol, ok := e.effectiveOwnerPolicy()
+	if !ok || pol.Capabilities.OwnerHostExec {
+		return nil
+	}
+	return newErr(ownerHostExecDisabledMsg, http.StatusForbidden)
 }
 
 func (e *Engine) authorizeHostExec(args map[string]any, rawArgs string, tctx *toolExecContext, meta hostExecApprovalMeta, readOnlyTier0Equiv bool) (bool, error) {

@@ -217,9 +217,10 @@ For document reading, spreadsheets/PDF generation, audio transcription, and auto
 - **Agent-Proposed POSIX ACLs (`host_request_path_access`) & CLI (`fleet assistant user grant-path|revoke-path`):**
   - The assistant can propose `read_only` or `read_write` macOS POSIX ACL access (`chmod +a`) on an owner directory (e.g. an Obsidian vault or workspace folder). Sensitive paths (`~/.fleet`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `Keychains`, `1Password`, `/System`, etc.) are hard-denied.
   - Proposals (`host_acl_grant`) and rare owner `host_exec` calls are direct-chat-only, Web/CLI-only (never Discord-approvable), `once`-only, and gated on `fleet serve` by 60-second single-use HMAC approval tickets (`ApprovalTicketSigner`).
+  - Owner `host_exec` also requires the owner-policy capability `capabilities.owner_host_exec` (default on). `fleet serve` checks it on `/rpc/v1/host/exec` before it verifies the ticket. `fleet-assistant` reads it over `/rpc/v1/deps/OwnerPolicy` and refuses `host_exec` before it asks for approval when the capability is off. Toggle it in **Permissions & Trust** → **Boundary & Grants** → **Owner Host Exec** (`PUT /v1/assistant/permissions/owner-host-exec`) or with `fleet assistant setup --owner-host-exec=true|false`.
 - **Domain-Scoped Grants & Event Trust View (`/v1/assistant/permissions/*`):**
   - Multi-turn approvals grant only their narrow domain (`vault`, `sandbox`, `agents`, `external_mcp`, `config_tools`; never `host`), replacing legacy full-scope grants.
-  - Owner policy in `~/.fleet/assistant-policy.json` stores deterministic `(source, type, actor)` event trust rules alongside an optional `"Scan & Suggest (jev)"` advisor (`POST /v1/assistant/permissions/event-trust/suggest`), POSIX ACL grants, and `untrusted_allow_network`.
+  - Owner policy in `~/.fleet/assistant-policy.json` stores deterministic `(source, type, actor)` event trust rules alongside an optional `"Scan & Suggest (jev)"` advisor (`POST /v1/assistant/permissions/event-trust/suggest`), POSIX ACL grants, `untrusted_allow_network`, and `capabilities.owner_host_exec`.
 
 ---
 

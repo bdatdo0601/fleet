@@ -77,6 +77,7 @@ export interface HITLScorecardConfig {
 export interface PermissionsData {
   assistant_user?: string;
   untrusted_allow_network?: boolean;
+  owner_host_exec?: boolean;
   observed_events?: ObservedEventCategory[];
   owner_policy?: {
     event_trust?: EventTrustRule[];
@@ -90,6 +91,7 @@ export interface PermissionsHandlers {
   onClose?: () => void;
   onError?: (cause: unknown) => void;
   onToggleUntrustedNetwork?: (allow: boolean) => Promise<void> | void;
+  onToggleOwnerHostExec?: (allow: boolean) => Promise<void> | void;
   onUpdateScorecard?: (cfg: HITLScorecardConfig) => Promise<void> | void;
   onSuggestEventTrust?: () => Promise<{ suggestions?: EventTrustSuggestion[] }>;
   onUpsertEventTrust?: (rule: Required<EventTrustRule>) => Promise<void> | void;
