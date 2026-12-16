@@ -40,6 +40,7 @@
   const overrideTone = $derived(loadTopicToneOverride(topic.id));
   const activeTone = $derived(resolveTopicTone(topic.id));
 
+  // WARNING: `topic` can be a getter over parent popover state that `onClose()` nulls; read it before closing.
   const ITEM_BTN_CLS =
     'border-0 bg-transparent text-text text-left px-[10px] py-[6px] rounded-[6px] text-[12.5px] cursor-pointer hover:bg-accent-soft max-[768px]:min-h-10 max-[768px]:flex max-[768px]:items-center';
 </script>
@@ -52,8 +53,9 @@
     type="button"
     class={ITEM_BTN_CLS}
     onclick={() => {
+      const nextFocus = focusedTopicID === topic.id ? '' : topic.id;
       onClose();
-      onToggleFocus(focusedTopicID === topic.id ? '' : topic.id);
+      onToggleFocus(nextFocus);
     }}
   >
     {focusedTopicID === topic.id ? 'Show all messages' : 'Focus this topic'}
@@ -97,8 +99,10 @@
       class={ITEM_BTN_CLS}
       title={isClosed ? 'Mark this topic as ongoing again' : 'Mark this topic as done'}
       onclick={() => {
+        const topicId = topic.id;
+        const nextStatus = isClosed ? 'ongoing' : 'done';
         onClose();
-        onSetTopicStatus(topic.id, isClosed ? 'ongoing' : 'done');
+        onSetTopicStatus(topicId, nextStatus);
       }}
     >
       {isClosed ? 'Reopen topic' : '✓ Close topic'}
