@@ -331,6 +331,30 @@ export function formatMessageTime(isoStr?: string | null, nowMs = Date.now()) {
   return `${datePart}, ${timePart}`;
 }
 
+/** Abbreviate a token count for compact display: 950, 12.3k, 1.2M. */
+export function formatTokenCount(n: number) {
+  const v = Math.max(0, Math.round(n || 0));
+
+  if (v < 1000) {
+    return String(v);
+  }
+
+  const [div, unit] = v < 999_500 ? [1000, 'k'] : [1_000_000, 'M'];
+  const scaled = v / div;
+  const text = scaled >= 100 ? scaled.toFixed(0) : scaled.toFixed(1).replace(/\.0$/, '');
+
+  return `${text}${unit}`;
+}
+
+/** Format a USD cost with just enough precision to stay meaningful. */
+export function formatCostUsd(cost: number) {
+  if (cost >= 1) {
+    return `$${cost.toFixed(2)}`;
+  }
+
+  return cost >= 0.01 ? `$${cost.toFixed(3)}` : `$${cost.toFixed(4)}`;
+}
+
 export function formatMessageFooter(m: ChatMessage, { includeIdentity = true } = {}) {
   const parts: string[] = [];
 
@@ -355,17 +379,49 @@ export function formatMessageFooter(m: ChatMessage, { includeIdentity = true } =
   const completionTokens = m.completion_tokens ?? 0;
 
   if (promptTokens > 0) {
+    parts.push(`${formatTokenCount(promptTokens)}/${formatTokenCount(completionTokens)} tok`);
+
     const pct = Math.round((cachedTokens / promptTokens) * 100);
-    parts.push(`${promptTokens} in (${pct}% cached) · ${completionTokens} out`);
+
+    if (pct > 0) {
+      parts.push(`${pct}% cached`);
+    }
   }
 
   const costUsd = m.cost_usd ?? 0;
 
   if (costUsd > 0) {
-    parts.push(`$${costUsd.toFixed(4)}`);
+    parts.push(formatCostUsd(costUsd));
   }
 
   return parts.join(' · ');
+}
+
+/** Full-precision usage detail for the footer tooltip. */
+export function formatMessageUsageTitle(m: ChatMessage) {
+  const promptTokens = m.prompt_tokens ?? 0;
+
+  if (promptTokens <= 0 && !((m.cost_usd ?? 0) > 0)) {
+    return '';
+  }
+
+  const lines: string[] = [];
+
+  if (m.model) {
+    lines.push(m.model);
+  }
+
+  if (promptTokens > 0) {
+    lines.push(
+      `${promptTokens} in (${m.cached_tokens ?? 0} cached) / ${m.completion_tokens ?? 0} out tokens`
+    );
+  }
+
+  if ((m.cost_usd ?? 0) > 0) {
+    lines.push(`$${(m.cost_usd ?? 0).toFixed(6)}`);
+  }
+
+  return lines.join('\n');
 }
 
 export function messageDOMKey(m: ChatMessage | null | undefined, i: number) {

@@ -224,6 +224,13 @@
   --topic-text: #fed7aa;
 }
 
+/* Topic tone tokens are scoped per element via [data-topic-tone], so the
+   utilities must reference the variable inline instead of resolving at :root. */
+@theme inline {
+  --color-topic-accent: var(--topic-accent);
+  --color-topic-text: var(--topic-text);
+}
+
 @theme {
   --color-bg: var(--bg);
   --color-surface: var(--surface);
@@ -274,8 +281,6 @@
   --color-toast-warn-border: var(--toast-warn-border);
   --color-toast-error-bg: var(--toast-error-bg);
   --color-toast-error-border: var(--toast-error-border);
-  --color-topic-accent: var(--topic-accent);
-  --color-topic-text: var(--topic-text);
   --shadow-overlay: var(--shadow);
   --shadow-card: var(--shadow-sm);
   --shadow-elevated: var(--shadow-md);
