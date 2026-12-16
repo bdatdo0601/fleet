@@ -1076,7 +1076,7 @@ func TestEnsureCertGeneratesP384Keys(t *testing.T) {
 	}
 }
 
-func TestEdgeTLSConfigEnforcesPQAndTLS13(t *testing.T) {
+func TestEdgeTLSConfigPrefersPQAndEnforcesTLS13(t *testing.T) {
 	domain := "fleet.example.com"
 	caDER, certDER, keyPEM := generateTestCAAndLeafCurve(t, domain, time.Now().Add(60*24*time.Hour), elliptic.P384())
 	var chainBuf bytes.Buffer
@@ -1114,15 +1114,36 @@ func TestEdgeTLSConfigEnforcesPQAndTLS13(t *testing.T) {
 		t.Fatal("expected TLS 1.2 handshake to fail")
 	}
 
-	// Classical-only TLS 1.3 curves must be rejected.
-	if c, err := tls.Dial("tcp", addr, &tls.Config{
+	// Classical-only TLS 1.3 (X25519 + P-256) must succeed and select X25519.
+	cX25519, err := tls.Dial("tcp", addr, &tls.Config{
 		ServerName:       domain,
 		RootCAs:          roots,
 		MinVersion:       tls.VersionTLS13,
 		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
-	}); err == nil {
-		_ = c.Close()
-		t.Fatal("expected classical-only TLS 1.3 handshake to fail")
+	})
+	if err != nil {
+		t.Fatalf("expected classical X25519 TLS 1.3 handshake to succeed: %v", err)
+	}
+	stX25519 := cX25519.ConnectionState()
+	_ = cX25519.Close()
+	if stX25519.Version != tls.VersionTLS13 || stX25519.CurveID != tls.X25519 {
+		t.Fatalf("unexpected classical X25519 TLS state: version=%x curve=%v", stX25519.Version, stX25519.CurveID)
+	}
+
+	// Classical P-256-only TLS 1.3 must succeed and select P-256.
+	cP256, err := tls.Dial("tcp", addr, &tls.Config{
+		ServerName:       domain,
+		RootCAs:          roots,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.CurveP256},
+	})
+	if err != nil {
+		t.Fatalf("expected classical P-256 TLS 1.3 handshake to succeed: %v", err)
+	}
+	stP256 := cP256.ConnectionState()
+	_ = cP256.Close()
+	if stP256.Version != tls.VersionTLS13 || stP256.CurveID != tls.CurveP256 {
+		t.Fatalf("unexpected classical P-256 TLS state: version=%x curve=%v", stP256.Version, stP256.CurveID)
 	}
 
 	// Post-quantum hybrid TLS 1.3 must succeed.
@@ -1139,6 +1160,22 @@ func TestEdgeTLSConfigEnforcesPQAndTLS13(t *testing.T) {
 	_ = c.Close()
 	if st.Version != tls.VersionTLS13 || st.CurveID != tls.X25519MLKEM768 {
 		t.Fatalf("unexpected TLS state: version=%x curve=%v", st.Version, st.CurveID)
+	}
+
+	// Client offering both classical and PQ must negotiate PQ X25519MLKEM768.
+	cBoth, err := tls.Dial("tcp", addr, &tls.Config{
+		ServerName:       domain,
+		RootCAs:          roots,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519, tls.X25519MLKEM768},
+	})
+	if err != nil {
+		t.Fatalf("expected mixed classical+PQ TLS 1.3 handshake to succeed: %v", err)
+	}
+	stBoth := cBoth.ConnectionState()
+	_ = cBoth.Close()
+	if stBoth.Version != tls.VersionTLS13 || stBoth.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("expected PQ preference for mixed client, got version=%x curve=%v", stBoth.Version, stBoth.CurveID)
 	}
 }
 

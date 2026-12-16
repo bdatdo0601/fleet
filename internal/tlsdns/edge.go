@@ -648,7 +648,9 @@ type EdgeOpts struct {
 	Logf        func(string, ...any)
 }
 
-// EdgeTLSConfig returns the post-quantum TLS 1.3 configuration used by `fleet edge`.
+// EdgeTLSConfig returns the TLS 1.3 configuration used by `fleet edge`.
+// It prefers post-quantum ML-KEM key exchanges and falls back to classical
+// TLS 1.3 curves (X25519, P-256) for native mobile clients that lack ML-KEM support.
 func EdgeTLSConfig(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13,
@@ -657,6 +659,8 @@ func EdgeTLSConfig(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error))
 			tls.SecP256r1MLKEM768,
 			tls.SecP384r1MLKEM1024,
 			tls.MLKEM1024,
+			tls.X25519,
+			tls.CurveP256,
 		},
 		GetCertificate: getCert,
 	}
