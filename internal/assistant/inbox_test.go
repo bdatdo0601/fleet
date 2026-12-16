@@ -1032,3 +1032,70 @@ func TestSQSReleaseWebhookTriggersPluginUpdateCheck(t *testing.T) {
 		t.Fatalf("expected 0 Fleet release checks when trustedRepo is empty, got %v", gotRel)
 	}
 }
+
+func TestGSuitePluginWebhookForwardsAuthorizationAndGoogHeaders(t *testing.T) {
+	t.Parallel()
+	deps := &fakeDeps{}
+	eng := openInboxTestEngine(t, deps)
+
+	var (
+		mu       sync.Mutex
+		gotBody  string
+		gotAuth  string
+		gotChan  string
+		gotToken string
+	)
+	pluginSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotBody = string(b)
+		gotAuth = r.Header.Get("Authorization")
+		gotChan = r.Header.Get("X-Goog-Channel-Id")
+		gotToken = r.Header.Get("X-Goog-Channel-Token")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer pluginSrv.Close()
+
+	cfg := EventInboxConfig{
+		Sources: map[string]InboxSourceConfig{
+			"gsuite": {
+				Kind:          "plugin_webhook",
+				PluginName:    "big-boi",
+				AllowUnsigned: true,
+				ForwardURL:    pluginSrv.URL + "/internal/webhooks/gsuite",
+				ForwardOnly:   true,
+			},
+		},
+	}
+
+	rawPayload := `{"message":{"data":"eyJlbWFpbEFkZHJlc3MiOiJ1c2VyQGV4YW1wbGUuY29tIiwiaGlzdG9yeUlkIjoiMTIzNDUifQ==","messageId":"m-1"}}`
+	ok := eng.processInboxSQSMessage(t.Context(), cfg, sqsMessage{
+		MessageID: "msg-gsuite-1",
+		Body:      rawPayload,
+		MessageAttributes: map[string]sqsMessageAttr{
+			"source":               {DataType: "String", StringValue: "gsuite"},
+			"authorization":        {DataType: "String", StringValue: "v:Bearer header.payload.sig"},
+			"x-goog-channel-id":    {DataType: "String", StringValue: "v:chan-42"},
+			"x-goog-channel-token": {DataType: "String", StringValue: "v:tok-99"},
+		},
+	})
+	if !ok {
+		t.Fatal("expected gsuite plugin_webhook SQS message to forward successfully")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotBody != rawPayload {
+		t.Fatalf("unexpected forwarded body: %q", gotBody)
+	}
+	if gotAuth != "Bearer header.payload.sig" {
+		t.Fatalf("expected Authorization header forwarded, got %q", gotAuth)
+	}
+	if gotChan != "chan-42" || gotToken != "tok-99" {
+		t.Fatalf("expected X-Goog-* headers forwarded, got channel=%q token=%q", gotChan, gotToken)
+	}
+	if len(deps.events) != 0 {
+		t.Fatalf("expected 0 duplicate Fleet events when forward_only=true, got %+v", deps.events)
+	}
+}

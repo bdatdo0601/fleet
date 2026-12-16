@@ -102,16 +102,30 @@ Resources:
           import base64
           import hmac
           import os
+          import re
           import boto3
 
           sqs = boto3.client("sqs")
           QUEUE_URL = os.environ["QUEUE_URL"]
           INGEST_TOKEN = os.environ["INGEST_TOKEN"]
+          SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
           ALLOWED_HEADERS = {
               "github": ("x-github-event", "x-github-delivery", "x-hub-signature-256"),
               "slack": ("x-slack-signature", "x-slack-request-timestamp", "x-slack-retry-num"),
               "generic": ("x-fleet-source", "x-fleet-event", "x-fleet-delivery", "x-fleet-signature"),
           }
+          DEFAULT_PLUGIN_HEADERS = (
+              "authorization",
+              "x-fleet-source",
+              "x-fleet-event",
+              "x-fleet-delivery",
+              "x-fleet-signature",
+              "x-goog-channel-id",
+              "x-goog-resource-id",
+              "x-goog-resource-state",
+              "x-goog-message-number",
+              "x-goog-channel-token",
+          )
 
           def _clean_attr(val):
               filtered = []
@@ -119,7 +133,7 @@ Resources:
                   cp = ord(ch)
                   if ch == "\t" or 0x20 <= cp <= 0x7E or (cp >= 0xA0 and not 0xD800 <= cp <= 0xDFFF):
                       filtered.append(ch)
-              return "".join(filtered)[:2048].strip()
+              return "".join(filtered)[:4096].strip()
 
           def _resp(status, body):
               return {"statusCode": status, "headers": {"content-type": "application/json"}, "body": body}
@@ -130,11 +144,13 @@ Resources:
               if not INGEST_TOKEN or not hmac.compare_digest(token, INGEST_TOKEN):
                   return _resp(403, '{"error":"forbidden"}')
 
-              route_key = (event.get("routeKey") or event.get("rawPath") or "").rstrip("/")
-              source = route_key.rsplit("/", 1)[-1].lower()
-              allowed = ALLOWED_HEADERS.get(source)
-              if allowed is None:
+              source = str(params.get("source") or "").strip().lower()
+              if not source:
+                  route_key = (event.get("routeKey") or event.get("rawPath") or "").rstrip("/")
+                  source = route_key.rsplit("/", 1)[-1].lower()
+              if not SOURCE_RE.match(source):
                   return _resp(404, '{"error":"not found"}')
+              allowed = ALLOWED_HEADERS.get(source, DEFAULT_PLUGIN_HEADERS)
 
               raw_body = event.get("body") or ""
               if event.get("isBase64Encoded"):
@@ -150,6 +166,8 @@ Resources:
               headers = {str(k).lower(): v for k, v in (event.get("headers") or {}).items() if v is not None}
               attrs = {"source": {"DataType": "String", "StringValue": source}}
               for name in allowed:
+                  if len(attrs) >= 10:
+                      break
                   val = _clean_attr(headers.get(name, ""))
                   if val:
                       attrs[name] = {"DataType": "String", "StringValue": "v:" + val}
@@ -209,6 +227,13 @@ Resources:
     Properties:
       ApiId: !Ref InboxHttpApi
       RouteKey: "POST /in/{token}/generic"
+      Target: !Sub "integrations/${InboxIngestIntegration}"
+
+  PluginSourceRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref InboxHttpApi
+      RouteKey: "POST /in/{token}/{source}"
       Target: !Sub "integrations/${InboxIngestIntegration}"
 
   InboxDomainName:
