@@ -12,12 +12,14 @@
     activeTab: PermissionsTabId;
     assistantUser: string;
     untrustedAllow: boolean;
+    ownerHostExec: boolean;
     scorecard?: HITLScorecardConfig;
     pathStatuses: PathACLStatus[];
     activeGrants: DomainGrantRecord[];
     onGrantPathACL: (path: string, mode: string, reason: string) => Promise<boolean>;
     onRevokePathACL: (path: string) => void;
     onToggleUntrustedNetwork: (allow: boolean) => void;
+    onToggleOwnerHostExec: (allow: boolean) => void;
     onUpdateScorecard?: (cfg: HITLScorecardConfig) => Promise<void> | void;
     onRevokeGrant: (grant: DomainGrantRecord) => void;
   }
@@ -26,12 +28,14 @@
     activeTab,
     assistantUser,
     untrustedAllow,
+    ownerHostExec,
     scorecard = { auto_min: 80, ask_below: 20, allow_scored_host_auto: false },
     pathStatuses,
     activeGrants,
     onGrantPathACL,
     onRevokePathACL,
     onToggleUntrustedNetwork,
+    onToggleOwnerHostExec,
     onUpdateScorecard = undefined,
     onRevokeGrant,
   }: Props = $props();
@@ -197,6 +201,23 @@
         </div>
       </label>
       <Badge text={untrustedAllow ? "On" : "Off"} variant={untrustedAllow ? "warn" : "ok"} />
+    </div>
+
+    <div class="flex items-center justify-between gap-2.5">
+      <label class="flex items-center gap-2 text-[13px] flex-auto min-w-0 cursor-pointer">
+        <input
+          type="checkbox"
+          checked={ownerHostExec}
+          onchange={(ev) => onToggleOwnerHostExec(ev.currentTarget.checked)}
+        />
+        <div class="flex flex-col gap-[1px] min-w-0">
+          <strong>Owner Host Exec</strong>
+          <div class="text-xs text-text-soft">
+            Lets approved host_exec run on the lighthouse via fleet serve; each call still needs once-only approval (owner_host_exec)
+          </div>
+        </div>
+      </label>
+      <Badge text={ownerHostExec ? "On" : "Off"} variant={ownerHostExec ? "warn" : "ok"} />
     </div>
 
     <div class="grid grid-cols-2 max-md:grid-cols-1 gap-2.5">

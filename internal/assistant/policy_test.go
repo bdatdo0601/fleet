@@ -155,7 +155,7 @@ func TestOwnerPolicyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOwnerPolicy: %v", err)
 	}
-	if !loadedPol.UntrustedAllowNetwork || len(loadedPol.EventTrust) != 1 || loadedPol.Capabilities.OwnerHostExec {
+	if !loadedPol.UntrustedAllowNetwork || len(loadedPol.EventTrust) != 1 || !loadedPol.Capabilities.OwnerHostExec {
 		t.Fatalf("unexpected loaded policy: %+v", loadedPol)
 	}
 

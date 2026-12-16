@@ -216,6 +216,10 @@ func TestFleetRPCSocketAuthOPAndSingleUseHMACTickets(t *testing.T) {
 	}
 
 	// 4. OwnerHostExec=false blocks /rpc/v1/host/exec even with valid ticket; enabling it lets valid ticket succeed once and blocks replay.
+	pol.Capabilities.OwnerHostExec = false
+	if err := assistant.SaveOwnerPolicy(f.Root, pol); err != nil {
+		t.Fatal(err)
+	}
 	validTicket := signer.Sign("apr-exec-1", "host_exec", argsJSON, 60*time.Second)
 	execReq.ApprovalTicket = validTicket
 	if rec := doRPC(http.MethodPost, "/rpc/v1/host/exec", "direct-secret-token", execReq); rec.Code != http.StatusForbidden {
@@ -417,6 +421,7 @@ func TestAssistantPermissionsEndpointsCRUD(t *testing.T) {
 	}
 	var permRes struct {
 		UntrustedAllowNetwork bool `json:"untrusted_allow_network"`
+		OwnerHostExec         bool `json:"owner_host_exec"`
 		ObservedEvents        []struct {
 			Source  string `json:"source"`
 			Type    string `json:"type"`
@@ -442,6 +447,27 @@ func TestAssistantPermissionsEndpointsCRUD(t *testing.T) {
 	}
 	if len(permRes.ActiveGrants) != 1 || permRes.ActiveGrants[0].Domain != "vault" {
 		t.Fatalf("expected 1 active vault grant, got %+v", permRes.ActiveGrants)
+	}
+	if !permRes.OwnerHostExec {
+		t.Fatal("expected owner_host_exec=true by default in permissions response")
+	}
+
+	// 3b. PUT /v1/assistant/permissions/owner-host-exec toggles capabilities.owner_host_exec.
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/permissions/owner-host-exec", http.MethodPut, `{}`, map[string]string{"Content-Type": "application/json"}, "")
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for PUT owner-host-exec without allow, got %d (%s)", st, string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/permissions/owner-host-exec", http.MethodPut, `{"allow":false}`, map[string]string{"Content-Type": "application/json"}, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"owner_host_exec":false`) {
+		t.Fatalf("PUT owner-host-exec off failed: %d (%s)", st, string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/permissions", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"owner_host_exec":false`) || !strings.Contains(string(body), `"untrusted_allow_network":true`) {
+		t.Fatalf("expected owner_host_exec=false with untrusted_allow_network kept, got %d (%s)", st, string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/permissions/owner-host-exec", http.MethodPut, `{"allow":true}`, map[string]string{"Content-Type": "application/json"}, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"owner_host_exec":true`) {
+		t.Fatalf("PUT owner-host-exec on failed: %d (%s)", st, string(body))
 	}
 
 	// 4. DELETE /v1/assistant/permissions/event-trust & grants.

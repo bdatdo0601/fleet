@@ -1258,3 +1258,83 @@ func TestHostDeniedPathsIncludesFleetSecretsAndPlugins(t *testing.T) {
 		t.Fatalf("expected IsDeniedHostPath to block arbitrary files under ~/.fleet")
 	}
 }
+
+func TestHostExecOwnerPolicyFailsBeforeApproval(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	roDir := filepath.Join(tmp, "ro")
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stateRoot := filepath.Join(tmp, "state")
+	pol := DefaultOwnerPolicy()
+	pol.Capabilities.OwnerHostExec = false
+	deps := &fakeDeps{ownerPolicy: &pol}
+	eng, err := Open(filepath.Join(stateRoot, "assistant.db"), filepath.Join(stateRoot, "assistant.json"), filepath.Join(tmp, "vault"), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	execCalls := 0
+	eng.SetHostExecRunner(&mockHostExecRunner{
+		fn: func(_ HostExecRequest) (HostExecResult, error) {
+			execCalls++
+			return HostExecResult{ExitCode: 0, Stdout: "ok\n", Sandboxed: true}, nil
+		},
+	})
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.HostAccess = HostAccessConfig{
+		Enabled:   true,
+		AllowExec: true,
+		Paths:     []HostPathMount{{Name: "ro", Path: roDir, Mode: HostPathModeReadOnly}},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	top, err := eng.Store().CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Owner policy", Status: TopicStatusOngoing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := ToolCall{Function: ToolCallFunction{Name: "host_exec", Arguments: `{"argv":["sw_vers"],"mount":"ro","purpose":"check OS"}`}}
+	newCtx := func() *toolExecContext {
+		return &toolExecContext{ChannelID: "general", TopicID: top.ID, Source: "chat", Config: eng.Config()}
+	}
+
+	// 1. Outside user space, the owner capability is not consulted (no fleet-rpc gate): approval is still requested.
+	if _, err := eng.executeTool(t.Context(), call, newCtx()); !isApprovalRequired(err) {
+		t.Fatalf("expected approval request outside user space, got %v", err)
+	}
+
+	// 2. In user space with owner_host_exec=false, host_exec fails before any approval card.
+	eng.SetUserSpaceMode(true)
+	_, err = eng.executeTool(t.Context(), call, newCtx())
+	if err == nil || isApprovalRequired(err) || !strings.Contains(err.Error(), "owner_host_exec=false") || !strings.Contains(err.Error(), "--owner-host-exec") {
+		t.Fatalf("expected owner policy error before approval, got %v", err)
+	}
+
+	// 3. An approved replay is also refused while the capability is off, so the runner never runs.
+	replay := newCtx()
+	replay.ApprovedReplay = true
+	if _, err := eng.executeTool(t.Context(), call, replay); err == nil || !strings.Contains(err.Error(), "owner_host_exec=false") {
+		t.Fatalf("expected owner policy error on approved replay, got %v", err)
+	}
+	if execCalls != 0 {
+		t.Fatalf("expected host exec runner not called, got %d calls", execCalls)
+	}
+
+	// 4. With owner_host_exec=true, the normal once-only approval is requested again.
+	deps.mu.Lock()
+	pol.Capabilities.OwnerHostExec = true
+	deps.ownerPolicy = &pol
+	deps.mu.Unlock()
+	if _, err := eng.executeTool(t.Context(), call, newCtx()); !isApprovalRequired(err) {
+		t.Fatalf("expected approval request with owner_host_exec=true, got %v", err)
+	}
+}
+
+func isApprovalRequired(err error) bool {
+	_, ok := errors.AsType[*approvalRequiredError](err)
+	return ok
+}

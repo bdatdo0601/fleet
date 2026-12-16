@@ -128,6 +128,8 @@ type assistantSetupFlags struct {
 	sandboxDisable        bool
 	untrustedNetwork      bool
 	untrustedNetworkSet   bool
+	ownerHostExec         bool
+	ownerHostExecSet      bool
 	localLLMEnable        bool
 	localLLMDisable       bool
 	localLLMURL           string
@@ -486,6 +488,7 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 	fs.BoolVar(&opts.sandboxEnable, "sandbox-enable", false, "enable the Seatbelt code runtime")
 	fs.BoolVar(&opts.sandboxDisable, "sandbox-disable", false, "disable the Seatbelt code runtime")
 	fs.BoolVar(&opts.untrustedNetwork, "untrusted-network", false, "allow outbound network during untrusted event runs (default false)")
+	fs.BoolVar(&opts.ownerHostExec, "owner-host-exec", true, "owner policy: allow approved host_exec on the lighthouse (use --owner-host-exec=false to disable)")
 	fs.BoolVar(&opts.localLLMEnable, "local-llm", false, "enable local OpenAI-compatible/Ollama LLM endpoint for local/<model> routing")
 	fs.BoolVar(&opts.localLLMDisable, "local-llm-disable", false, "disable local LLM routing")
 	fs.StringVar(&opts.localLLMURL, "local-llm-url", "", "local LLM base URL (e.g. http://127.0.0.1:11434/v1)")
@@ -536,6 +539,8 @@ func cmdAssistantSetup(args []string, cio *IO) error {
 			opts.discordAutoApproveSet = true
 		case "untrusted-network":
 			opts.untrustedNetworkSet = true
+		case "owner-host-exec":
+			opts.ownerHostExecSet = true
 		case "observer-idle-minutes":
 			opts.observerIdleSet = true
 		}
@@ -594,12 +599,18 @@ func submitAssistantSetup(opts assistantSetupFlags, noTest bool, cio *IO) error 
 		return err
 	}
 	cio.info(fmt.Sprintf("assistant configured (enabled=%v model=%s vault=%s zdr=%v auto_approve=%v)", out.Config.Enabled, out.Config.Models.DefaultChat, out.Config.EffectiveVaultPath, out.Config.ZDR, out.Config.AutoApprove))
-	if opts.untrustedNetworkSet {
-		if err := client.Call(api, http.MethodPut, "/v1/assistant/permissions/untrusted-network", map[string]bool{
-			"allow": opts.untrustedNetwork,
-		}, 10*time.Second, nil, nil); err != nil {
+	for _, perm := range []struct {
+		set   bool
+		name  string
+		allow bool
+	}{{opts.untrustedNetworkSet, "untrusted-network", opts.untrustedNetwork}, {opts.ownerHostExecSet, "owner-host-exec", opts.ownerHostExec}} {
+		if !perm.set {
+			continue
+		}
+		if err := client.Call(api, http.MethodPut, "/v1/assistant/permissions/"+perm.name, map[string]bool{"allow": perm.allow}, 10*time.Second, nil, nil); err != nil {
 			return err
 		}
+		cio.info(fmt.Sprintf("owner policy %s=%v", perm.name, perm.allow))
 	}
 	if out.Config.Discord.Enabled && (out.Config.Discord.AutoSyncChannels == nil || *out.Config.Discord.AutoSyncChannels) {
 		var syncOut struct {
