@@ -255,3 +255,48 @@ func TestOpsReconcileSupportsWorkChannel(t *testing.T) {
 		t.Fatalf("expected #work CI topic resolved on github.ci.succeeded, got %+v", gotCI)
 	}
 }
+
+func TestOpsReconcileDirectFollowUpClearsNeedsUserAndDigest(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	ch, err := eng.store.GetChannel("general")
+	if err != nil || ch == nil {
+		t.Fatalf("expected #general channel: %v", err)
+	}
+
+	sid := "laptop:claude:direct-followup"
+	top, err := eng.store.CreateTopic(Topic{
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
+		Title: "Direct follow-up session", Status: TopicStatusOngoing, NeedsUser: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Include an earlier waiting binding to verify idle->working clears NeedsUser without closing the ongoing topic.
+	eng.bindTopicOpsContexts(top.ID, []TopicBinding{{
+		Provider: "agent", Account: "laptop", ChannelID: sid, ChannelType: "waiting", Subject: sid,
+	}})
+
+	if _, err := eng.recordOpenDigest(t.Context(), ch.ID, sid, "Agent finished turn", "Waiting on user", "default_digest", []events.Event{{
+		ID: 601, Type: "agent.transition", Severity: "info", Source: "agents", Subject: sid,
+		Payload: map[string]any{"session_id": sid, "old_state": "working", "new_state": "idle"},
+	}}, "info"); err != nil {
+		t.Fatal(err)
+	}
+
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 602, Type: "agent.transition", Severity: "info", Source: "agents", Subject: sid,
+		Payload: map[string]any{"session_id": sid, "name": "direct-worker", "old_state": "idle", "new_state": "working"},
+	})
+
+	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
+		t.Fatalf("expected open digest item resolved on idle->working transition, got %d", openCnt)
+	}
+	gotTop, _ := eng.store.GetTopic(top.ID)
+	if gotTop.Status != TopicStatusOngoing || gotTop.NeedsUser {
+		t.Fatalf("expected topic to stay ongoing with NeedsUser=false on idle->working, got %+v", gotTop)
+	}
+	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
+		t.Fatalf("expected 0 inbox wakeups for idle->working transition, got %+v", inbox)
+	}
+}
