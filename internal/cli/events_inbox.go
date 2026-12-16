@@ -221,6 +221,7 @@ func printInboxDeploySuccess(cio *IO, stackName, dom, reg, ingestToken string, o
 	cio.printf("  GitHub:  %s/github (forwarded to plugin push_sources such as big-boi)\n", base)
 	cio.printf("  Slack:   %s/slack\n", base)
 	cio.printf("  Generic: %s/generic\n", base)
+	cio.printf("  Plugins: %s/<source> (e.g. %s/gsuite for manifest push_sources)\n", base, base)
 	cio.printf("\nNext steps:\n")
 	cio.printf("  1. Create a least-privilege IAM reader user with policy from:\n")
 	cio.printf("     fleet events inbox-policy --queue-arn %s\n", qARN)
