@@ -18,6 +18,7 @@
     onReply: (message: ChatMessage) => void;
     onMoveTopic: (message: ChatMessage) => void;
     onSplitTopic: (messageId: number) => void;
+    onSetTopicStatus?: (topicId: string, nextStatus: 'done' | 'ongoing') => void;
     onToneChanged: () => void;
   }
 
@@ -30,8 +31,11 @@
     onReply,
     onMoveTopic,
     onSplitTopic,
+    onSetTopicStatus = undefined,
     onToneChanged,
   }: Props = $props();
+
+  const isClosed = $derived(topic.status === 'done' || topic.status === 'archived');
 
   const overrideTone = $derived(loadTopicToneOverride(topic.id));
   const activeTone = $derived(resolveTopicTone(topic.id));
@@ -87,6 +91,19 @@
   >
     Split into new topic
   </button>
+  {#if onSetTopicStatus && topic.id}
+    <button
+      type="button"
+      class={ITEM_BTN_CLS}
+      title={isClosed ? 'Mark this topic as ongoing again' : 'Mark this topic as done'}
+      onclick={() => {
+        onClose();
+        onSetTopicStatus(topic.id, isClosed ? 'ongoing' : 'done');
+      }}
+    >
+      {isClosed ? 'Reopen topic' : '✓ Close topic'}
+    </button>
+  {/if}
   <div class="border-t border-border-subtle mt-1 pt-[6px] px-[6px] pb-1 flex flex-col gap-[6px]">
     <div class="flex items-center justify-between gap-2">
       <span class="text-xs text-text-soft">Topic color</span>

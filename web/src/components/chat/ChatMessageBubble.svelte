@@ -1,9 +1,11 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import { createDoubleTapDetector, isInteractiveTapTarget } from '../../lib/chat/doubleTap';
   import {
   cleanUntrustedEventDisplay,
   formatMessageFooter,
   formatMessageTime,
+  formatMessageUsageTitle,
   isSilentActivitySource,
   silentActivityMeta,
 } from '../../lib/chat/messages';
@@ -199,6 +201,45 @@
   });
 
   const footer = $derived(formatMessageFooter(message, { includeIdentity: isUser }));
+  const usageTitle = $derived(formatMessageUsageTitle(message));
+  const showFooterModel = $derived(!(isUser || isSilentActivity) && Boolean(message.model));
+
+  const doubleTap = createDoubleTapDetector();
+
+  function triggerReplyFromGesture(target: EventTarget | null, root: Element) {
+    if (!(canReply && onSetReplyTarget) || isInteractiveTapTarget(target, root)) {
+      return false;
+    }
+
+    globalThis.getSelection?.()?.removeAllRanges();
+    onSetReplyTarget(message);
+
+    return true;
+  }
+
+  function handleDblClick(ev: MouseEvent & { currentTarget: HTMLDivElement }) {
+    if (!doubleTap.acceptDblClick(ev.timeStamp)) {
+      return;
+    }
+
+    triggerReplyFromGesture(ev.target, ev.currentTarget);
+  }
+
+  function handlePointerUp(ev: PointerEvent & { currentTarget: HTMLDivElement }) {
+    if (ev.pointerType !== 'touch' || !canReply) {
+      return;
+    }
+
+    if (isInteractiveTapTarget(ev.target, ev.currentTarget)) {
+      doubleTap.reset();
+
+      return;
+    }
+
+    if (doubleTap.tap({ x: ev.clientX, y: ev.clientY, time: ev.timeStamp })) {
+      triggerReplyFromGesture(ev.target, ev.currentTarget);
+    }
+  }
 
   const failLabel = $derived(
     message._sendError ? `Failed: ${message._sendError}` : 'Failed to send'
@@ -249,8 +290,7 @@
   }
 
   const bubbleContainerClass = $derived.by(() => {
-    const base =
-      'group/msg relative min-w-0 leading-[1.45] wrap-anywhere break-words has-[[data-topic-popover]]:z-[var(--z-nav)]';
+    const base = `group/msg relative min-w-0 leading-[1.45] wrap-anywhere break-words has-[[data-topic-popover]]:z-[var(--z-nav)]${canReply ? ' touch-manipulation' : ''}`;
 
     return isUser ? buildUserContainerClass(base) : buildAssistantContainerClass(base);
   });
@@ -288,7 +328,7 @@
     <button
       type="button"
       class="border-0 bg-transparent text-text-muted cursor-pointer px-[5px] py-[1px] rounded-[4px] text-xs opacity-70 hover:opacity-100 hover:bg-border group-data-[role=user]/msg:text-bubble-user-muted group-data-[role=user]/msg:hover:bg-white/18 group-data-[role=user]/msg:hover:text-bubble-user-text"
-      title="Reply to this message"
+      title="Reply to this message (or double-tap the message)"
       aria-label="Reply to message"
       onclick={() => onSetReplyTarget?.(message)}
     >
@@ -326,8 +366,12 @@
   </div>
 {/snippet}
 
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<!-- biome-ignore lint/a11y/noStaticElementInteractions: double-tap reply is a pointer shortcut; the header reply button is the accessible path -->
 <div
   class={highlightRingCls ? `${bubbleContainerClass} ${highlightRingCls}` : bubbleContainerClass}
+  ondblclick={canReply ? handleDblClick : undefined}
+  onpointerup={canReply ? handlePointerUp : undefined}
   data-role={isUser ? 'user' : 'assistant'}
   data-silent-activity={isSilentActivity ? (sourceStr || 'event_context') : undefined}
   data-client-msg-id={clientID || undefined}
@@ -363,9 +407,11 @@
   {:else}
     <div class="relative flex items-center justify-between gap-2 mb-2 min-w-0">
       <div class="flex items-center flex-wrap gap-[7px] min-w-0">
-        <span class="font-mono text-[11.5px] font-semibold text-text-muted px-[6px] py-[1px] rounded-[5px] bg-surface-alt border border-border">
-          {modelLabel}
-        </span>
+        {#if !message.model}
+          <span class="font-mono text-[11.5px] font-semibold text-text-muted px-[6px] py-[1px] rounded-[5px] bg-surface-alt border border-border">
+            {modelLabel}
+          </span>
+        {/if}
         {@render topicPill()}
         {#if sourceStr === 'split'}
           <span class="text-[11px] ml-auto mr-1 text-text-soft">↳ split</span>
@@ -460,9 +506,21 @@
         {@render replyButton()}
       </div>
     {/if}
-  {:else if footer}
-    <div class="flex items-center justify-between gap-[6px] mt-1 min-w-0">
-      <div class="font-mono text-[11px] text-text-soft wrap-anywhere break-words">{footer}</div>
+  {:else if footer || showFooterModel}
+    <div
+      class="flex items-center gap-[6px] mt-1 min-w-0 overflow-x-auto overscroll-x-contain whitespace-nowrap font-mono text-[11px] text-text-soft [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&>*]:shrink-0"
+      data-msg-usage
+      title={usageTitle || undefined}
+    >
+      {#if showFooterModel}
+        <span class="font-semibold text-text-muted">{modelLabel}</span>
+      {/if}
+      {#if showFooterModel && footer}
+        <span aria-hidden="true">·</span>
+      {/if}
+      {#if footer}
+        <span>{footer}</span>
+      {/if}
     </div>
   {/if}
 </div>
