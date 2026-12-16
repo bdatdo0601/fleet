@@ -1158,12 +1158,12 @@ func TestTriageSweepConcurrentCASAndHoldLimits(t *testing.T) {
 	}
 
 	stResolve := eng.RunTriageSweep(t.Context(), t0.Add(70*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
-	if stResolve.ReviewedCount != 1 || stResolve.HandledCount != 1 {
-		t.Fatalf("expected 3rd defer beyond maxTriageDefers to resolve via severity default, got %+v", stResolve)
+	if stResolve.ReviewedCount != 1 || stResolve.DirectNotifiedCount != 1 || stResolve.HandledCount != 0 {
+		t.Fatalf("expected unresolved third defer to surface for review, got %+v", stResolve)
 	}
 	afterResolve, _ := eng.store.GetDigestItem(card.ID)
-	if afterResolve.Status != DigestStatusHandled || afterResolve.HoldUntil != "" {
-		t.Fatalf("expected card handled cleanly with cleared HoldUntil, got %+v", afterResolve)
+	if afterResolve.Status != DigestStatusNotified || afterResolve.BriefingGroupKey != reviewGroup || afterResolve.HoldUntil != "" {
+		t.Fatalf("expected a review card with cleared HoldUntil, got %+v", afterResolve)
 	}
 }
 

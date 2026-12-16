@@ -444,14 +444,12 @@ func (s *Store) ListRecentBriefingDigestItems(channelID, sinceISO string, limit 
 	}
 	cleanSince := cmp.Or(strings.TrimSpace(sinceISO), time.Now().UTC().Add(-6*time.Hour).Format(time.RFC3339))
 	return queryStoreRows(s, scanDigestItem,
-		`SELECT d.id, d.category, d.suggested_channel, d.subject, d.trace_key, d.title, d.summary, d.bullets_json, d.event_ids_json,
-		        d.event_count, d.session_id, d.repo, d.severity, d.status, d.read_at, d.read_source, d.escalated_channel, d.escalated_topic_id, d.escalated_inbox_id, d.disposition_reason,
-		        d.trusted, d.reviewed_event_count, d.last_reviewed_at, d.hold_until, d.hold_count, d.defer_wait_for, d.defer_on_timeout, d.triage_note, d.briefing_message_id, d.briefing_group_key, d.briefing_group_label, d.briefing_urgency, d.briefing_expires_at, d.briefing_expiry_condition, d.briefing_line, d.briefing_suggested_action, d.briefing_next_check_at, d.briefing_check_count, d.briefing_state, d.bindings_json, d.untrusted_events_json,
-		        d.triage_tier, d.first_unreviewed_at, d.settle_until, d.revision, d.reviewed_revision, d.created_at, d.updated_at
-		 FROM assistant_digest_items d
-		 JOIN assistant_messages m ON m.id = d.briefing_message_id
-		 WHERE m.channel_id = ? AND m.topic_id = '' AND m.source = 'triage' AND m.created_at >= ?
-		 ORDER BY m.id DESC, d.created_at ASC
+		`SELECT `+digestSelectCols+` FROM assistant_digest_items
+		 WHERE briefing_message_id IN (
+		     SELECT id FROM assistant_messages
+		     WHERE channel_id = ? AND topic_id = '' AND source = 'triage' AND created_at >= ?
+		 )
+		 ORDER BY briefing_message_id DESC, created_at ASC
 		 LIMIT ?`,
 		cleanCh, cleanSince, limit,
 	)
