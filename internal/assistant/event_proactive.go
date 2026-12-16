@@ -18,13 +18,16 @@ const (
 
 // EventMuteRule suppresses or snoozes proactive batching for matching event types, subjects, or actors.
 type EventMuteRule struct {
-	ID        string `json:"id"`
-	Pattern   string `json:"pattern,omitempty"` // event type prefix, e.g. "bigboi.github.push"
-	Subject   string `json:"subject,omitempty"` // exact subject or prefix*, e.g. "slack:work:C123*"
-	Actor     string `json:"actor,omitempty"`   // exact actor match (case-insensitive)
-	Until     string `json:"until,omitempty"`   // RFC3339 expiry; empty means permanent mute
-	Reason    string `json:"reason,omitempty"`
-	CreatedAt string `json:"created_at"`
+	ConfirmedStream string `json:"confirmed_stream,omitempty"`
+	MutePattern     string `json:"mute_pattern,omitempty"`
+	MuteSenderKey   string `json:"mute_sender_key,omitempty"`
+	ID              string `json:"id"`
+	Pattern         string `json:"pattern,omitempty"` // event type prefix, e.g. "bigboi.github.push"
+	Subject         string `json:"subject,omitempty"` // exact subject or prefix*, e.g. "slack:work:C123*"
+	Actor           string `json:"actor,omitempty"`   // exact actor match (case-insensitive)
+	Until           string `json:"until,omitempty"`   // RFC3339 expiry; empty means permanent mute
+	Reason          string `json:"reason,omitempty"`
+	CreatedAt       string `json:"created_at"`
 }
 
 func normalizeGitHubEventType(raw string) string {
@@ -84,21 +87,28 @@ func muteIngressRuleFromMute(r EventMuteRule) EventIngressRule {
 	on := true
 	name := truncateText(cmp.Or(strings.TrimSpace(r.Reason), strings.TrimSpace(r.Pattern), strings.TrimSpace(r.Subject), "Mute rule"), 60)
 	return EventIngressRule{
-		ID:         r.ID,
-		Name:       name,
-		Enabled:    &on,
-		MatchQuery: buildMuteMatchQuery(r.Pattern, r.Subject, r.Actor),
-		Sink:       IngressSinkNoise,
-		ExpiresAt:  strings.TrimSpace(r.Until),
-		Reason:     strings.TrimSpace(r.Reason),
+		ID:            r.ID,
+		Name:          name,
+		Enabled:       &on,
+		MatchQuery:    buildMuteMatchQuery(r.Pattern, r.Subject, r.Actor),
+		MuteSenderKey: r.MuteSenderKey,
+		MutePattern:   r.MutePattern,
+		Sink:          IngressSinkNoise,
+		ExpiresAt:     strings.TrimSpace(r.Until),
+		Reason:        strings.TrimSpace(r.Reason),
 	}
 }
 
 func muteFromNoiseIngressRule(r EventIngressRule) EventMuteRule {
 	out := EventMuteRule{
-		ID:     r.ID,
-		Until:  r.ExpiresAt,
-		Reason: cmp.Or(r.Reason, r.Name),
+		MuteSenderKey: r.MuteSenderKey,
+		MutePattern:   r.MutePattern,
+		ID:            r.ID,
+		Until:         r.ExpiresAt,
+		Reason:        cmp.Or(r.Reason, r.Name),
+	}
+	if confirmedStream(r) {
+		out.ConfirmedStream = r.ConfirmedStream
 	}
 	tokens, err := tokenizeStreamQuery(r.MatchQuery)
 	if err == nil && len(tokens) > 0 {
@@ -128,22 +138,27 @@ func (e *Engine) persistIngressRules(nextRules []EventIngressRule) error {
 		return nil
 	}
 	e.cfgMu.Lock()
+	err := e.saveIngressRulesLocked(nextRules)
+	e.cfgMu.Unlock()
+	if err == nil {
+		e.notifyInboxReload()
+		e.notify()
+	}
+	return err
+}
+
+func (e *Engine) saveIngressRulesLocked(nextRules []EventIngressRule) error {
 	nextCfg := e.cfg
 	nextCfg.Events.IngressRules = normalizeIngressRules(nextRules)
 	if err := ValidateEventsConfig(nextCfg.Events); err != nil {
-		e.cfgMu.Unlock()
 		return err
 	}
 	if e.configPath != "" {
 		if err := SaveConfig(e.configPath, nextCfg); err != nil {
-			e.cfgMu.Unlock()
 			return err
 		}
 	}
 	e.cfg = nextCfg
-	e.cfgMu.Unlock()
-	e.notifyInboxReload()
-	e.notify()
 	return nil
 }
 
@@ -220,7 +235,11 @@ func (e *Engine) loadEventMutes(now time.Time) []EventMuteRule {
 		if normalizeIngressSink(r.Sink) != IngressSinkNoise {
 			continue
 		}
-		out = append(out, muteFromNoiseIngressRule(r))
+		m := muteFromNoiseIngressRule(r)
+		if m.MutePattern != "" {
+			m.Reason += " · Similar routine updates: " + m.MutePattern
+		}
+		out = append(out, m)
 	}
 	if expired {
 		_ = e.persistIngressRules(kept)
@@ -240,6 +259,12 @@ func eventMatchesMutes(ev events.Event, rules []EventMuteRule) bool {
 	subj := strings.ToLower(strings.TrimSpace(ev.Subject))
 	actor := strings.ToLower(strings.TrimSpace(ev.Actor))
 	for _, r := range rules {
+		if r.ConfirmedStream != "" {
+			if strings.EqualFold(r.ConfirmedStream, evType) {
+				return true
+			}
+			continue
+		}
 		p := strings.ToLower(strings.TrimSpace(r.Pattern))
 		s := strings.ToLower(strings.TrimSpace(r.Subject))
 		a := strings.ToLower(strings.TrimSpace(r.Actor))
@@ -249,7 +274,10 @@ func eventMatchesMutes(ev events.Event, rules []EventMuteRule) bool {
 		if p != "" && !strings.HasPrefix(evType, p) {
 			continue
 		}
-		if s != "" && !muteSubjectMatches(subj, s) {
+		if !allowMute(ev, []streamQueryTerm{{Field: "subject", Op: ":", Values: []string{s}}}) {
+			continue
+		}
+		if s != "" && !muteSubjectMatches(subj, s) && !matchesScopedTrace(ev, s) {
 			continue
 		}
 		if a != "" && actor != a {
@@ -483,6 +511,9 @@ func (e *Engine) AddEventMute(rule EventMuteRule) (EventMuteRule, error) {
 	rule.Subject = strings.TrimSpace(rule.Subject)
 	rule.Actor = strings.TrimSpace(rule.Actor)
 	rule.Reason = strings.TrimSpace(rule.Reason)
+	if sharedSubject(rule.Subject) {
+		return EventMuteRule{}, newErr("Cannot mute a shared subject. Select a specific thread or event.", 400)
+	}
 	if rule.Pattern == "" && rule.Subject == "" && rule.Actor == "" {
 		return EventMuteRule{}, newErr("pattern, subject, or actor is required to mute or snooze", 400)
 	}
@@ -503,8 +534,6 @@ func (e *Engine) AddEventMute(rule EventMuteRule) (EventMuteRule, error) {
 	if err := e.persistIngressRules(kept); err != nil {
 		return EventMuteRule{}, err
 	}
-	patKey := streamPatternKey("", rule.Pattern, "", cmp.Or(rule.Subject, rule.Actor))
-	_ = e.store.RecordStreamFeedback(patKey, "", rule.Pattern, "mute", "", rule.Reason, now.Format(time.RFC3339))
 	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "mute", "rule": rule}})
 	return rule, nil
 }

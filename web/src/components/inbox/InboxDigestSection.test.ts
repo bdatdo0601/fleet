@@ -99,6 +99,7 @@ describe('InboxDigestSection mark all read', () => {
       {
         id: 'dg-tr-1',
         title: 'Settling CI warning',
+        ignore_item_target: 'github:ci#1',
         summary: 'Flaky integration suite on staging',
         source: 'github',
         status: 'open',
@@ -190,13 +191,13 @@ describe('InboxDigestSection mark all read', () => {
     });
     await screen.findByText('Triage sweep completed');
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Mute source' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Mute this item' }));
 
     await waitFor(() => {
       expect(lastAction).toBe('ignore_events');
-      expect(lastHours).toBe(4);
+      expect(lastHours).toBe(24);
     });
-    await screen.findByText('Muted all matching events for 4h');
+    await screen.findByText('Muted this item for 24h');
 
     await fireEvent.click(screen.getByRole('button', { name: 'Triage' }));
     await screen.findByText('EDF Debounce');

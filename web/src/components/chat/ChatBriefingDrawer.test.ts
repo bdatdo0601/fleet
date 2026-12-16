@@ -60,8 +60,9 @@ describe('ChatBriefingDrawer', () => {
         group_key: 'conv:slack:T1:C9:t1',
         group_label: 'Slack · #eng',
         urgency: 'action',
+        ignore_stream_target: 'slack.message',
         ignore_item_target: 'slack:T1:C9:w1',
-        ignore_source_target: 'slack:T1:C9*',
+        ignore_source_target: 'slack:T1:C9:*',
         event_count: 1,
         created_at: iso(-12 * 60_000),
         updated_at: iso(-12 * 60_000),
@@ -79,7 +80,7 @@ describe('ChatBriefingDrawer', () => {
         group_label: 'Slack · #eng',
         urgency: 'fyi',
         ignore_item_target: 'slack:T1:C9:m1',
-        ignore_source_target: 'slack:T1:C9*',
+        ignore_source_target: 'slack:T1:C9:*',
         event_count: 1,
         created_at: iso(-10 * 60_000),
         updated_at: iso(-10 * 60_000),
@@ -97,7 +98,7 @@ describe('ChatBriefingDrawer', () => {
         group_label: 'Slack · #eng',
         urgency: 'fyi',
         ignore_item_target: 'slack:T1:C9:m2',
-        ignore_source_target: 'slack:T1:C9*',
+        ignore_source_target: 'slack:T1:C9:*',
         event_count: 1,
         created_at: iso(-8 * 60_000),
         updated_at: iso(-8 * 60_000),
@@ -109,6 +110,7 @@ describe('ChatBriefingDrawer', () => {
 
     const buildBoard = () => ({
       items: boardItems,
+      morning: ['lb-slack-warn'],
       counts: {
         total: boardItems.length,
         action: boardItems.filter((it) => it.urgency === 'action').length,
@@ -184,18 +186,29 @@ describe('ChatBriefingDrawer', () => {
     await screen.findByText('Urgent (1)');
     await screen.findByText('Main CI failed on unit tests (#88)');
     expect(screen.getAllByText('Slack · #eng')).toHaveLength(1);
-    await screen.findByText('Alice asked for approval on deploy PR in #eng');
+    await screen.findByText('Morning catch-up · 1 overnight');
     await screen.findByText('Figma link shared for mobile spacing tweaks.');
     expect(screen.queryByRole('button', { name: 'Thread' })).toBeNull();
     expect(screen.queryByText('Full Slack message: Need sign-off before freeze.')).toBeNull();
     expect(onBadgeChange).toHaveBeenCalledWith({ count: 4, actionCount: 2 });
 
-    await fireEvent.click(screen.getByText('Alice asked for approval on deploy PR in #eng'));
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Alice asked for approval on deploy PR in #eng' })
+    );
     await screen.findByText('Full Slack message: Need sign-off before freeze.');
     await screen.findByText('Reply in thread or approve rollout');
     await screen.findByText(/recheck 45m/);
     expect(screen.getByRole('button', { name: 'Thread' })).toBeTruthy();
 
+    await fireEvent.click(screen.getByRole('button', { name: 'More briefing actions' }));
+    expect(screen.getByText('Mute target · slack:T1:C9:w1')).toBeTruthy();
+    expect(screen.getByText('Source · slack:T1:C9:*')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Mute entire stream forever…' }));
+    expect(appStore.activeModal?.confirmMessage).toContain(
+      'slack.message event across all accounts'
+    );
+    appStore.resolveConfirm(false);
+    expect(actionReqs).toHaveLength(0);
     await fireEvent.click(screen.getByRole('button', { name: 'More briefing actions' }));
     await fireEvent.click(screen.getByRole('menuitem', { name: 'Mute this item (24h)' }));
     await waitFor(() => {

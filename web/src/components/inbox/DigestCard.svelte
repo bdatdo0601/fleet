@@ -341,8 +341,9 @@
       {/if}
       <IgnoreEventsButton
         disabled={busy}
-        category={item.category}
-        subject={item.subject}
+        itemTarget={item.ignore_item_target}
+        sourceTarget={item.ignore_source_target}
+        streamTarget={onDigestAction ? item.ignore_stream_target : undefined}
         onIgnore={handleIgnoreEvents}
       />
       <button

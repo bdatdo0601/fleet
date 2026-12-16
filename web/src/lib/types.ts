@@ -345,6 +345,9 @@ export interface ChatTopic {
 }
 
 export interface DigestItem {
+  ignore_item_target?: string;
+  ignore_stream_target?: string;
+  ignore_source_target?: string;
   id: string;
   title?: string;
   summary?: string;

@@ -86,7 +86,7 @@ func defaultActionForDigestSeverity(it DigestItem) string {
 	case "warn":
 		return "direct_notify"
 	default:
-		return "handled"
+		return "review"
 	}
 }
 
@@ -104,13 +104,11 @@ func normalizeDeferOnTimeout(raw string) string {
 func (e *Engine) applyTriageDecisionCard(_ context.Context, b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, st *TriageStatus) {
 	st.ReviewedCount++
 	if dec.ID == "" {
-		dec = triageDecisionItem{
-			ID:         it.ID,
-			Action:     defaultActionForDigestSeverity(it),
-			TriageNote: "Resolved via severity default",
-			ActorType:  ActorTypeSystem,
-			ActorID:    "triage_default",
-		}
+		dec = fallbackTriageDecisions([]DigestItem{it})[it.ID]
+	}
+	if dec.Action == "review" || (importantNotice(it) && (dec.Action == "handled" || dec.Action == "noise")) {
+		e.surfaceReviewCard(it, dec, b.now, st)
+		return
 	}
 	if mergeTarget := strings.TrimSpace(dec.MergeIntoDigestID); mergeTarget != "" && mergeTarget != it.ID {
 		mergeChID := normalizeDigestChannel(cmp.Or(dec.Channel, it.SuggestedChannel))
@@ -161,7 +159,8 @@ func (e *Engine) applyFallbackTriageAction(b *triageExecutionBatches, it DigestI
 	case "direct_notify":
 		e.stageDirectTriageCard(b, it, dec, chID, matchedTopicID)
 	default:
-		e.markTriageCardResolved(it, dec, chID, b.nowISO, st)
+		dec.TriageNote = "Triage could not resolve this update. Review it in Briefing."
+		e.surfaceReviewCard(it, dec, b.now, st)
 	}
 }
 
@@ -417,6 +416,7 @@ func buildTriageBriefingItemsAndContent(group []resolvedTriageCard, chID, mode s
 			"group_label":          groupLabel,
 			"urgency":              urgency,
 			"ignore_source_target": sourceTarget,
+			"ignore_stream_target": g.Item.IgnoreStreamTarget,
 		}
 		if itemTarget != "" {
 			entry["ignore_item_target"] = itemTarget
@@ -597,7 +597,7 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 	e.publishEvent(StreamEvent{Type: "attention_updated", ChannelID: chID, Data: map[string]any{"kind": "triage_briefing", "count": len(committedGroup)}})
 
 	cfg := e.Config()
-	alertDec, actorType, actorID := e.resolveTriageBriefingDeliveryWithGate(ctx, cfg, chID, mode, header, body, hasUrgent, now)
+	alertDec, actorType, actorID := e.resolveTriageBriefingDeliveryWithGate(ctx, cfg, chID, mode, header, body, hasUrgent, now, committedGroup)
 	e.recordNotifyDecisionTrace(nil, digestIDs, "", chID, string(alertDec.Action), actorType, actorID, alertDec.Reason)
 
 	var mirrored bool

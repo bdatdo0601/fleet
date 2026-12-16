@@ -273,7 +273,8 @@ func (e *Engine) DistillStreamPreferences(ctx context.Context, now time.Time) (b
 
 	fbJSON, _ := json.Marshal(feedback)
 	sysPrompt := `Maintain a concise, plain-Markdown list of event-filtering preferences for Fleet's Event Filter Stream (under 1400 chars).
-Merge existing STREAM_PREFS.md, user escalation/dismissal/mute counts, and any event-routing hints from REFLECTIONS.md.
+Merge existing STREAM_PREFS.md, user escalation/dismissal counts, and event-routing hints from REFLECTIONS.md.
+Omit historical mute counts and mute instructions. Active mutes are applied separately with their own scope and expiration.
 State concrete rules like:
 - Escalate vs keep in Digest
 - Preferred channel (#general vs #work)

@@ -55,6 +55,7 @@ type LiveBriefingItem struct {
 	GroupKey           string                `json:"group_key"`
 	GroupLabel         string                `json:"group_label"`
 	Urgency            string                `json:"urgency"`
+	IgnoreStreamTarget string                `json:"ignore_stream_target,omitempty"`
 	IgnoreItemTarget   string                `json:"ignore_item_target,omitempty"`
 	IgnoreSourceTarget string                `json:"ignore_source_target,omitempty"`
 	TriageNote         string                `json:"triage_note,omitempty"`
@@ -77,6 +78,7 @@ type LiveBriefingCounts struct {
 
 // LiveBriefingBoard is the snapshot returned by GET /v1/assistant/briefing.
 type LiveBriefingBoard struct {
+	Morning       []string           `json:"morning,omitempty"`
 	Items         []LiveBriefingItem `json:"items"`
 	Counts        LiveBriefingCounts `json:"counts"`
 	MaxItems      int                `json:"max_items"`
@@ -127,7 +129,9 @@ func (s *Store) SupersedeBriefingBySubject(category, subject, keepID, nowISO str
 		     updated_at = ?
 		 WHERE status = 'notified' AND escalated_topic_id = ''
 		   AND NOT EXISTS (SELECT 1 FROM assistant_briefing_topics bt WHERE bt.digest_id = assistant_digest_items.id)
-		   AND category = ? AND subject = ? AND id != ?`,
+		   AND category = ? AND subject = ? AND id != ?
+		     AND briefing_state != 'needs_input' AND briefing_urgency != 'action'
+		     AND disposition_reason NOT IN ('topic_followup','triage_review')`,
 		ts, ts, cat, subj, strings.TrimSpace(keepID),
 	)
 	if err != nil {
@@ -276,6 +280,7 @@ func (s *Store) AutoResolveActiveBriefingItemsReturningIDs(match func(DigestItem
 }
 
 const liveBriefingWhereClause = `(
+	(status = 'notified' AND disposition_reason = 'topic_followup') OR
 	(status = 'notified' AND escalated_topic_id = ''
 	 AND NOT EXISTS (SELECT 1 FROM assistant_briefing_topics bt WHERE bt.digest_id = assistant_digest_items.id))
 	OR (status IN ('notified', 'investigating')
@@ -461,6 +466,9 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 	} else if existingUrg := strings.ToLower(strings.TrimSpace(it.BriefingUrgency)); existingUrg != "" {
 		urg = existingUrg
 	}
+	if it.BriefingGroupKey == reviewGroup {
+		gk, gl = reviewGroup, "Needs review"
+	}
 	itemTarget, sourceTarget := deriveDigestIgnorePreviewTargets(it)
 	chID := normalizeDigestChannel(cmp.Or(it.EscalatedChannel, it.SuggestedChannel))
 	title := cmp.Or(it.Title, it.ID)
@@ -489,6 +497,7 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 		Urgency:            urg,
 		IgnoreItemTarget:   itemTarget,
 		IgnoreSourceTarget: sourceTarget,
+		IgnoreStreamTarget: it.IgnoreStreamTarget,
 		TriageNote:         it.TriageNote,
 		EventCount:         max(it.EventCount, 1),
 		CheckCount:         it.BriefingCheckCount,
@@ -529,7 +538,9 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	var counts LiveBriefingCounts
 	for _, it := range raw {
 		entry := buildLiveBriefingItem(it, now)
-		if linked := linkedByDigest[it.ID]; len(linked) > 0 {
+		if it.DispositionReason == "topic_followup" {
+			entry.TopicID = ""
+		} else if linked := linkedByDigest[it.ID]; len(linked) > 0 {
 			entry.LinkedTopics = linked
 			entry.TopicID = linked[0].TopicID
 			entry.TopicSlug = linked[0].Slug
@@ -546,6 +557,7 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	}
 	counts.Deferred = e.store.countActiveDeferredDigestItems(formatTimerUTC(now.UTC()))
 	board.Items = items
+	board.Morning = morningCatchUp(e.Config().Events, items, now)
 	board.Counts = counts
 	board.LastSweepAt = e.GetTriageStatus().LastRunAt
 	return board, nil

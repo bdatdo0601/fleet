@@ -39,6 +39,10 @@ export interface DigestActionToastOpts {
 }
 
 function ignoreEventsToastMessage(scope: DigestIgnoreScope | undefined, hours: number) {
+  if (scope?.startsWith('stream:')) {
+    return `Muted ${scope.slice(7)}${hours ? ` for ${hours}h` : ' until unmuted'}`;
+  }
+
   if (scope === 'item') {
     return hours > 0 ? `Muted this item for ${hours}h` : 'Muted this item forever';
   }

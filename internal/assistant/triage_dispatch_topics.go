@@ -236,7 +236,7 @@ func (e *Engine) flushDirectTriageTopicBatch(ctx context.Context, group []resolv
 		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, TopicID: top.ID, Data: msg})
 	}
 	hasUrgent := triageGroupHasUrgentCard(committedGroup)
-	alertDec, actorType, actorID := e.resolveTriageBriefingDeliveryWithGate(ctx, e.Config(), ch.ID, mode, strings.Join(titles, "; "), content, hasUrgent, now)
+	alertDec, actorType, actorID := e.resolveTriageBriefingDeliveryWithGate(ctx, e.Config(), ch.ID, mode, strings.Join(titles, "; "), content, hasUrgent, now, committedGroup)
 	for _, g := range committedGroup {
 		e.recordTriageDecisionTrace(g.Item, g.Decision, "direct_notify", ch.ID, top.ID, 0)
 		e.publishEvent(StreamEvent{Type: "digest_updated", ChannelID: ch.ID, TopicID: top.ID, Data: map[string]any{"action": "notified", "id": g.Item.ID, "item": g.Item}})
