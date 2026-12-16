@@ -25,6 +25,7 @@ type ModelUpdate struct {
 	Frontier    *string
 	Observer    *string
 	Reflector   *string
+	UI          *string
 	Decision    *string
 	RoutingMode *string
 }
@@ -323,6 +324,9 @@ func normalizeModelsPatch(cur Config, patch map[string]any, localEnabled bool) (
 		}
 		cleanPatch["decision"] = slug
 		probeDecision = slug
+	}
+	if err := normalizeOptionalUIModelSlot(mp, aliases, localEnabled, cleanPatch, &probeModels); err != nil {
+		return nil, nil, "", err
 	}
 	return cleanPatch, probeModels, probeDecision, nil
 }
@@ -703,6 +707,9 @@ func (e *Engine) UpdateModels(ctx context.Context, upd ModelUpdate, verify bool)
 	if upd.Reflector != nil {
 		models["reflector"] = *upd.Reflector
 	}
+	if upd.UI != nil {
+		models["ui"] = *upd.UI
+	}
 	if upd.Decision != nil {
 		models["decision"] = *upd.Decision
 	}
@@ -739,6 +746,7 @@ func configToolSpecs() []ToolSpec {
 						"frontier":     strProp("Frontier escalation model (alias or provider/model slug)"),
 						"observer":     strProp("Observational Memory observer model (alias or provider/model slug)"),
 						"reflector":    strProp("Observational Memory reflector model (alias or provider/model slug)"),
+						"ui":           strProp("Optional UI subagent model for render_ui (alias, provider/model, or local/<model>; empty = Fast model)"),
 						"decision":     strProp("OpenRouter Decisions API routing model slug"),
 						"aliases":      map[string]any{"type": "object", "description": "Slash alias -> model slug overrides"},
 					},

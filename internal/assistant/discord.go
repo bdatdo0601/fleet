@@ -2733,6 +2733,8 @@ func buildModelUpdateForSlot(slot, value string) ModelUpdate {
 		return ModelUpdate{Observer: &value}
 	case "reflector":
 		return ModelUpdate{Reflector: &value}
+	case "ui":
+		return ModelUpdate{UI: &value}
 	case "decision":
 		return ModelUpdate{Decision: &value}
 	case "routing_mode":

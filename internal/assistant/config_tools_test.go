@@ -234,6 +234,28 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 		t.Fatalf("expected local_llm enabled and default_chat=local/default, got %+v", got.Models)
 	}
 
+	// 8b. Setting models.ui to a local model and clearing it back to empty works without probing empty string.
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "ui-set",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "assistant_config_update", Arguments: `{"models":{"ui":"local/gemma4:e2b"}}`},
+	}, chatAutoCtx); err != nil {
+		t.Fatalf("models.ui set failed: %v", err)
+	}
+	if got := eng.Config(); got.Models.UI != "local/gemma4:e2b" {
+		t.Fatalf("expected models.ui=local/gemma4:e2b, got %q", got.Models.UI)
+	}
+	if _, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "ui-clear",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "assistant_config_update", Arguments: `{"models":{"ui":""}}`},
+	}, chatAutoCtx); err != nil {
+		t.Fatalf("models.ui clear failed: %v", err)
+	}
+	if got := eng.Config(); got.Models.UI != "" {
+		t.Fatalf("expected models.ui cleared to empty, got %q", got.Models.UI)
+	}
+
 	// 9. System prompt advertises assistant_config_get and assistant_config_update.
 	promptMsgs := eng.buildPromptMessages(t.Context(), *ch, nil, eng.Config().Models.Aliases)
 	promptBytes, _ := json.Marshal(promptMsgs[0].Content)

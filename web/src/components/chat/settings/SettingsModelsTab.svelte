@@ -44,6 +44,11 @@
           <input {id} type="text" bind:value={form.observerModel} />
         {/snippet}
       </Field>
+      <Field label="UI Subagent Model (blank = Fast)">
+        {#snippet children(id)}
+          <input {id} type="text" placeholder="e.g. local/gemma4:e2b" bind:value={form.uiModel} />
+        {/snippet}
+      </Field>
       <Field label="Observer Threshold (tokens)">
         {#snippet children(id)}
           <input {id} type="number" min="500" step="250" bind:value={form.observerThresholdTokens} />

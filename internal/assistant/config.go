@@ -132,6 +132,7 @@ type ModelConfig struct {
 	Decision    string            `json:"decision"`
 	Observer    string            `json:"observer"`
 	Reflector   string            `json:"reflector"`
+	UI          string            `json:"ui,omitempty"`
 	Aliases     map[string]string `json:"aliases,omitempty"`
 }
 
@@ -1401,6 +1402,11 @@ func NormalizeConfig(cfg Config) Config {
 	}
 	cfg.Models.Observer = upgradeLegacyModel(cfg.Models.Observer, def.Models.Observer)
 	cfg.Models.Reflector = upgradeLegacyModel(cfg.Models.Reflector, def.Models.Reflector)
+	if strings.TrimSpace(cfg.Models.UI) != "" {
+		cfg.Models.UI = upgradeLegacyModel(cfg.Models.UI, "")
+	} else {
+		cfg.Models.UI = ""
+	}
 	aliases := DefaultAliases()
 	for k, v := range cfg.Models.Aliases {
 		if upgraded, ok := legacyAliasUpgrades[v]; ok {
