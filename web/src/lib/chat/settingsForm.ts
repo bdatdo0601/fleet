@@ -34,6 +34,7 @@ function buildModelFormFields(cfg: AssistantConfig) {
     frontierModel: models.frontier || '',
     decisionModel: models.decision || '',
     observerModel: models.observer || '',
+    uiModel: models.ui || '',
     observerThresholdTokens: String(cfg.observer_threshold_tokens ?? 3000),
     observerIdleMinutes: String(cfg.observer_idle_minutes ?? 30),
   };

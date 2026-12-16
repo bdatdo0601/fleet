@@ -80,6 +80,7 @@ export interface AssistantConfig {
     decision?: string;
     observer?: string;
     reflector?: string;
+    ui?: string;
   };
   routing?: {
     mode?: string;
@@ -206,6 +207,7 @@ export interface SettingsFormState {
   frontierModel: string;
   decisionModel: string;
   observerModel: string;
+  uiModel: string;
   observerThresholdTokens: string;
   observerIdleMinutes: string;
   routingMode: string;

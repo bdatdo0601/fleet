@@ -251,3 +251,91 @@ func TestUIDSLDiamondDAGAndDepthCap(t *testing.T) {
 		t.Fatalf("expected depth > 64 field walk to stop collecting beyond cap, got %+v", deepBtns)
 	}
 }
+
+func TestA2UIExpressAndInlineExtraction(t *testing.T) {
+	t.Parallel()
+	express := `<a2ui>
+$/flight/number = "NH 105"
+$/flight/gate = "B12"
+root = Card(Column([
+  Text($/flight/number),
+  Text($/flight/gate, "caption"),
+  Button(Text("Board now"), action=Event("check_in", {flight: $/flight/number}))
+]))
+</a2ui>`
+	wp, err := uidsl.CompileUIDSL(express, "Flight Pass", "")
+	if err != nil {
+		t.Fatalf("CompileUIDSL(express) failed: %v", err)
+	}
+	if wp.Kind != "a2ui" {
+		t.Fatalf("expected a2ui widget, got %+v", wp)
+	}
+	dataMap, _ := wp.Data.(map[string]any)
+	dm := uidsl.A2UIDataModelMap(dataMap)
+	flightMap, _ := dm["flight"].(map[string]any)
+	if flightMap["number"] != "NH 105" || flightMap["gate"] != "B12" {
+		t.Fatalf("unexpected flight dataModel: %+v", dm)
+	}
+	btns, _ := uidsl.ExtractA2UIActionButtons(dataMap)
+	if len(btns) != 1 || btns[0].Label != "Board now" || btns[0].Prompt != "[A2UI: check_in] flight=NH 105" {
+		t.Fatalf("unexpected action button extraction: %+v", btns)
+	}
+	sum := uidsl.SummarizeA2UISurface(dataMap)
+	if !strings.Contains(sum, "NH 105") || !strings.Contains(sum, "B12") {
+		t.Fatalf("expected SummarizeA2UISurface to resolve bound text, got %q", sum)
+	}
+
+	// Trailing $/ assignment must not clobber root, and Express input bindings + List/Icon/Image compile.
+	richExpress := `
+$/user/email = "ada@fleet.local"
+$/items = ["a", "b"]
+row = Row([Icon("check"), Text("Item")])
+root = Column([
+  Image("/v1/assistant/files/chart.png", alt="Chart"),
+  List(row, path=$/items),
+  TextField(label="Email", value=$/user/email)
+])
+$/extra = "kept"
+`
+	wpRich, err := uidsl.CompileUIDSL(richExpress, "Rich Express", "")
+	if err != nil {
+		t.Fatalf("CompileUIDSL(richExpress) failed: %v", err)
+	}
+	richMap, _ := wpRich.Data.(map[string]any)
+	richDM := uidsl.A2UIDataModelMap(richMap)
+	userMap, _ := richDM["user"].(map[string]any)
+	if userMap["email"] != "ada@fleet.local" || richDM["extra"] != "kept" {
+		t.Fatalf("unexpected rich dataModel: %+v", richDM)
+	}
+
+	// Rescuing inline <a2ui> blocks and ```a2ui / ```a2ui-express fences while ignoring ```text blocks.
+	md := strings.Join([]string{
+		"Flight update:",
+		"<a2ui>",
+		`$/flight/number = "NH 105"`,
+		`root = Text($/flight/number)`,
+		"</a2ui>",
+		"",
+		"```a2ui",
+		`Badge("On Time", tone="ok")`,
+		"```",
+		"",
+		"```a2ui-express",
+		`Metric("Gate", "B12")`,
+		"```",
+		"",
+		"```text",
+		"<a2ui>Text(\"not extracted\")</a2ui>",
+		"```",
+	}, "\n")
+	cleaned, rescued := extractFencedUIWidgets(nil, md)
+	if len(rescued) != 3 {
+		t.Fatalf("expected 3 rescued widgets (inline + 2 fences), got %d: %+v", len(rescued), rescued)
+	}
+	if !strings.Contains(cleaned, "```text\n<a2ui>Text(\"not extracted\")</a2ui>\n```") {
+		t.Fatalf("expected <a2ui> inside ```text fence to remain intact, got:\n%s", cleaned)
+	}
+	if strings.Contains(cleaned, `$/flight/number = "NH 105"`) || strings.Contains(cleaned, "```a2ui") {
+		t.Fatalf("expected rescued <a2ui> blocks stripped from markdown, got:\n%s", cleaned)
+	}
+}
