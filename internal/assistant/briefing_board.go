@@ -61,6 +61,8 @@ type LiveBriefingItem struct {
 	EventCount         int                   `json:"event_count"`
 	CheckCount         int                   `json:"check_count,omitempty"`
 	NextCheckAt        string                `json:"next_check_at,omitempty"`
+	ExpiresAt          string                `json:"expires_at,omitempty"`
+	ExpiryCondition    string                `json:"expiry_condition,omitempty"`
 	CreatedAt          string                `json:"created_at"`
 	UpdatedAt          string                `json:"updated_at"`
 }
@@ -78,6 +80,7 @@ type LiveBriefingBoard struct {
 	Items         []LiveBriefingItem `json:"items"`
 	Counts        LiveBriefingCounts `json:"counts"`
 	MaxItems      int                `json:"max_items"`
+	FYITTLHours   int                `json:"fyi_ttl_hours,omitempty"`
 	RecheckPolicy string             `json:"recheck_policy"`
 	LastSweepAt   string             `json:"last_sweep_at,omitempty"`
 }
@@ -134,12 +137,6 @@ func (s *Store) SupersedeBriefingBySubject(category, subject, keepID, nowISO str
 	return int(n), nil
 }
 
-// PruneLiveBriefingBoard preserves unresolved active briefing items instead of auto-closing them on wall-clock TTL.
-// Resolution is driven deterministically by event-stream signals, active background rechecks, or user clear actions.
-func (s *Store) PruneLiveBriefingBoard(_ time.Time) (int, error) {
-	return 0, nil
-}
-
 // SetBriefingNextCheckAt updates briefing_next_check_at for the specified digest IDs.
 func (s *Store) SetBriefingNextCheckAt(ids []string, nextCheckAt string) error {
 	if s == nil || s.db == nil || len(ids) == 0 {
@@ -176,13 +173,14 @@ func (s *Store) ListDueBriefingRecheckItems(nowISO string, limit int) ([]DigestI
 		`SELECT `+digestSelectCols+` FROM assistant_digest_items
 		 WHERE status = 'notified' AND escalated_topic_id = ''
 		   AND NOT EXISTS (SELECT 1 FROM assistant_briefing_topics bt WHERE bt.digest_id = assistant_digest_items.id)
+		   AND (briefing_urgency = 'action' OR lower(severity) IN ('critical', 'error', 'warn') OR briefing_expires_at = '' OR briefing_expires_at > ?)
 		   AND (briefing_line = '' OR briefing_next_check_at = '' OR briefing_next_check_at <= ?)
 		 ORDER BY
 		   CASE WHEN briefing_line = '' THEN 0 ELSE 1 END ASC,
 		   CASE WHEN briefing_urgency = 'action' OR lower(severity) IN ('critical', 'error', 'warn') THEN 0 ELSE 1 END ASC,
 		   updated_at DESC
 		 LIMIT ?`,
-		cleanNow, limit,
+		cleanNow, cleanNow, limit,
 	)
 }
 
@@ -467,6 +465,11 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 	chID := normalizeDigestChannel(cmp.Or(it.EscalatedChannel, it.SuggestedChannel))
 	title := cmp.Or(it.Title, it.ID)
 	briefLine := deriveBriefLineFallback(normItem, gl)
+	var expiresAt, expiryCond string
+	if urg != "action" && strings.TrimSpace(it.EscalatedTopicID) == "" {
+		expiresAt = resolveDigestItemBriefingExpiry(it, now)
+		expiryCond = strings.TrimSpace(it.BriefingExpiryCondition)
+	}
 	return LiveBriefingItem{
 		DigestID:           it.ID,
 		Category:           normCat,
@@ -490,6 +493,8 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 		EventCount:         max(it.EventCount, 1),
 		CheckCount:         it.BriefingCheckCount,
 		NextCheckAt:        resolveDigestItemNextCheckAt(it, now),
+		ExpiresAt:          expiresAt,
+		ExpiryCondition:    expiryCond,
 		CreatedAt:          it.CreatedAt,
 		UpdatedAt:          it.UpdatedAt,
 	}
@@ -500,6 +505,7 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	board := LiveBriefingBoard{
 		Items:         []LiveBriefingItem{},
 		MaxItems:      briefingBoardMaxItems,
+		FYITTLHours:   briefingFYIDefaultTTLHours,
 		RecheckPolicy: "active",
 	}
 	if e == nil || e.store == nil {
@@ -508,6 +514,7 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	e.PruneLiveBriefingBoard(now)
 	raw, err := e.store.ListLiveBriefingItems(briefingBoardMaxItems)
 	if err != nil {
 		return board, err
@@ -526,6 +533,8 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 			entry.LinkedTopics = linked
 			entry.TopicID = linked[0].TopicID
 			entry.TopicSlug = linked[0].Slug
+			entry.ExpiresAt = ""
+			entry.ExpiryCondition = ""
 		}
 		items = append(items, entry)
 		counts.Total++

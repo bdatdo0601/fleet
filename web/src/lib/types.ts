@@ -376,6 +376,7 @@ export interface DigestItem {
   briefing_group_label?: string;
   briefing_urgency?: string;
   briefing_expires_at?: string;
+  briefing_expiry_condition?: string;
   briefing_line?: string;
   briefing_suggested_action?: string;
   briefing_state?: string;

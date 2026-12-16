@@ -3,6 +3,7 @@
   import {
     type BriefingItem,
     briefLineForItem,
+    formatBriefingExpiryHint,
     formatBriefingNextCheckHint,
   } from "../../lib/chat/briefingGroups";
   import type { DigestIgnoreScope } from "../../lib/digest";
@@ -51,6 +52,12 @@
 
   const ongoingLinkedTopics = $derived(
     (item.linked_topics ?? []).filter((lt) => lt.status === "ongoing"),
+  );
+
+  const expiryHint = $derived(
+    !isActionItem && ongoingLinkedTopics.length === 0
+      ? formatBriefingExpiryHint(item.expires_at, nowMs)
+      : "",
   );
 
   const showFullSummary = $derived(
@@ -124,6 +131,14 @@
     </button>
 
     <div class="flex items-center gap-1 shrink-0 pt-0.5">
+      {#if expiryHint}
+        <span
+          class="text-[10.5px] text-text-soft shrink-0 font-mono tabular-nums"
+          title={item.expiry_condition ? `Auto-clears: ${item.expiry_condition}` : "Auto-clears automatically"}
+        >
+          {expiryHint}
+        </span>
+      {/if}
       {#if timestamp}
         <span class="text-[10.5px] text-text-soft shrink-0 font-mono tabular-nums">
           {relTime(timestamp)}
@@ -186,10 +201,16 @@
         </div>
       {/if}
 
-      {#if recheckHint || item.check_count > 0 || item.group_label}
+      {#if recheckHint || expiryHint || item.expiry_condition || item.check_count > 0 || item.group_label}
         <div class="flex flex-wrap items-center gap-2 text-[10.5px] text-text-soft">
           {#if item.group_label}
             <span>{item.group_label}</span>
+          {/if}
+          {#if expiryHint}
+            <span>· {expiryHint}</span>
+          {/if}
+          {#if item.expiry_condition}
+            <span>· auto-clears: {item.expiry_condition}</span>
           {/if}
           {#if recheckHint}
             <span>· {recheckHint}</span>

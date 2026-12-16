@@ -99,6 +99,7 @@ export interface LiveBriefingItem {
   created_at: string;
   updated_at: string;
   expires_at?: string;
+  expiry_condition?: string;
 }
 
 export interface LiveBriefingCounts {

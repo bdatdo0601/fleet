@@ -68,6 +68,8 @@ type triageDecisionItem struct {
 	WaitFor           string `json:"wait_for,omitempty"`
 	OnTimeout         string `json:"on_timeout,omitempty"` // re_evaluate | briefing | handled
 	Urgency           string `json:"urgency,omitempty"`    // action | fyi
+	TTLHours          int    `json:"ttl_hours,omitempty"`
+	ExpiryCondition   string `json:"expiry_condition,omitempty"`
 	Silent            bool   `json:"silent,omitempty"`
 	ActorType         string `json:"-"`
 	ActorID           string `json:"-"`
@@ -365,9 +367,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	e.triageLastSweepAt = now
 	e.routerMu.Unlock()
 
-	if pruned, _ := e.store.PruneLiveBriefingBoard(now); pruned > 0 {
-		e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing_pruned", "count": pruned}})
-	}
+	e.PruneLiveBriefingBoard(now)
 
 	quietNow := !opts.Force && (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now)
 	trig, _ := e.store.GetTriageTriggerState(nowISO, quietNow, tCfg.MaxPendingDigests)
@@ -569,13 +569,13 @@ func (e *Engine) decideTriageBatch(
 Always follow triage_notes and learned_prefs first as overriding rules.
 If a card is a direct continuation of an existing card in active_briefings (same email thread, PR, release commit, Slack thread, or incident trace), set "merge_into_digest_id" to that active briefing card's id so it merges into one living picture instead of creating a duplicate card.
 For EACH card ID, choose one action:
-- "direct_notify": self-explanatory update needing user awareness/reply without tool calls (PR merged/blocked, direct question, shipment/delivery, actionable email, inbox file needing review). If matched to an ongoing or recent done topic, set matched_topic_id to stitch it into that topic. Set "urgency": "action" (needs reply/decision) or "fyi" (informational update), write a single crisp plain-English sentence in "brief_line" (<=100 chars, human names, no raw Slack IDs), full context in "summary", and any proactive next step in "suggested_action". Reuse structural_group_key / recent_group_keys in "group_key" (use "inbox_review" for inbox item review cards) so related items group cleanly.
+- "direct_notify": self-explanatory update needing user awareness/reply without tool calls (PR merged/blocked, direct question, shipment/delivery, actionable email, inbox file needing review). If matched to an ongoing or recent done topic, set matched_topic_id to stitch it into that topic. Set "urgency": "action" (needs reply/decision) or "fyi" (informational update), write a single crisp plain-English sentence in "brief_line" (<=100 chars, human names, no raw Slack IDs), full context in "summary", and any proactive next step in "suggested_action". For urgency="fyi", optionally set "ttl_hours" (1-168; default 6h for ops/agent/ci/infra, 24h for social/other) and a short "expiry_condition" (<=80 chars auto-clear trigger). Reuse structural_group_key / recent_group_keys in "group_key" (use "inbox_review" for inbox item review cards) so related items group cleanly.
 - "investigate": ONLY when read-only tool inspection is needed (CI failure logs, ambiguous Slack/agent blocker, bug report) before reporting. Reuse matched_topic_id when relevant, or set group_key so related items share 1 topic. Set "silent": true on uncertain non-urgent checks to inspect quietly and resolve without notifying if nothing is wrong.
 - "defer": ONLY when hold_count < max_defers and mode="sweep" and the card needs more context before interrupting the user (in-progress CI, active Slack thread still unfolding, awaiting reply/merge, or low-urgency FYI best grouped into the next scheduled briefing). Provide "wait_for" (<=120 chars), "defer_minutes" (5-240, default 30), and "on_timeout" ("re_evaluate" | "briefing" | "handled").
 - "handled": already resolved, answered ("[You replied]"), or completed routine work needing no briefing card.
 - "noise": low-signal clutter, casual chatter, routine sync counts, or acknowledgements to archive silently.
 
-Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigate|defer|handled|noise","merge_into_digest_id":"","trace_key":"","channel":"general|work","matched_topic_id":"","group_key":"","urgency":"action|fyi","silent":false,"defer_minutes":0,"wait_for":"","on_timeout":"re_evaluate|briefing|handled","title":"<=90 chars","brief_line":"<=100 chars 1-line summary","summary":"1-2 crisp sentences","suggested_action":"<=160 chars optional next step","triage_note":"<=120 chars reason"}]}.`
+Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigate|defer|handled|noise","merge_into_digest_id":"","trace_key":"","channel":"general|work","matched_topic_id":"","group_key":"","urgency":"action|fyi","ttl_hours":0,"expiry_condition":"","silent":false,"defer_minutes":0,"wait_for":"","on_timeout":"re_evaluate|briefing|handled","title":"<=90 chars","brief_line":"<=100 chars 1-line summary","summary":"1-2 crisp sentences","suggested_action":"<=160 chars optional next step","triage_note":"<=120 chars reason"}]}.`
 
 	tCtx, cancel := context.WithTimeout(ctx, triageDecisionTimeout)
 	defer cancel()

@@ -2197,6 +2197,7 @@ func (e *Engine) PruneSandboxWorkspaces(now time.Time) SandboxCleanupStats {
 
 func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount int, lastObserverCheck *time.Time) {
 	e.SweepExpiredWidgetActions(ctx, now)
+	e.PruneLiveBriefingBoard(now)
 	cfg := e.Config()
 	if e.sandbox != nil && tickCount%120 == 2 {
 		e.PruneSandboxWorkspaces(now)
