@@ -347,8 +347,8 @@ func (c *codexAppServerClient) handleServerRequest(msg codexRPCMsg) {
 	c.daemon.mu.Lock()
 	var persistSeq uint64
 	var persistData []byte
-	ts, ok := c.daemon.sessions[threadID]
-	if ok {
+	if ts, ok := c.daemon.sessions[threadID]; ok {
+		c.daemon.cancelPermDebounceLocked(ts)
 		prevState := ts.state
 		ts.state = state
 		ts.pendingAction = pa

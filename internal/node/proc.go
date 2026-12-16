@@ -87,14 +87,16 @@ func isIgnoredBackgroundChild(args string) bool {
 		strings.Contains(lower, "fleet session") ||
 		strings.Contains(lower, "statusline") ||
 		strings.Contains(lower, "mcp bridge") ||
-		strings.Contains(lower, "mcp serve") {
+		strings.Contains(lower, "mcp serve") ||
+		(strings.Contains(lower, "exec 3<&0;") && strings.Contains(lower, "watcher=$!")) {
 		return true
 	}
 	tokens := strings.Fields(args)
 	if len(tokens) == 0 {
 		return true
 	}
-	if strings.EqualFold(filepath.Base(tokens[0]), "caffeinate") {
+	switch strings.ToLower(filepath.Base(tokens[0])) {
+	case "caffeinate", "node_repl", "codex-code-mode-host":
 		return true
 	}
 	for _, tok := range tokens {

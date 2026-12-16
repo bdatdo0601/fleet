@@ -75,7 +75,7 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 	if f.Events == nil {
 		return
 	}
-	if ev.NewState == "working" && !agents.IsWaitingState(ev.OldState) {
+	if ev.NewState == "working" && ev.OldState == "" {
 		return
 	}
 	sev := "info"

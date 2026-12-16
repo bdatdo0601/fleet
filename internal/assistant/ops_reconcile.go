@@ -233,6 +233,7 @@ func (e *Engine) applyAgentTransitionStateForOps(ctx context.Context, sid, sourc
 
 func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.Event) {
 	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
+	oldState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["old_state"])))
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
 	if sid == "" || !e.applyAgentTransitionStateForOps(ctx, sid, ev.Source, newState) {
 		return
@@ -267,7 +268,7 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 				break
 			}
 		}
-		closeDone := hasWaitingBinding || (newState == "closed" && isOpsChannel(top.ChannelID))
+		closeDone := (hasWaitingBinding && oldState != "idle" && oldState != "waiting_process") || (newState == "closed" && isOpsChannel(top.ChannelID))
 		verb := "cleared attention"
 		if closeDone {
 			verb = "resolved"

@@ -870,7 +870,18 @@ func TestSpawnAgentPluginDefaultPolicyAuto(t *testing.T) {
 func TestPublishAgentTransitionRecoveryFromWaiting(t *testing.T) {
 	f, _, _ := newTestFleet(t)
 
-	// idle -> working is suppressed.
+	// "" -> working (initial session seed) is suppressed.
+	f.publishAgentTransition(agents.StateTransition{
+		SessionID:    "laptop:claude:s0",
+		Device:       "laptop",
+		Harness:      "claude",
+		Name:         "s0",
+		OldState:     "",
+		NewState:     "working",
+		StateChanged: true,
+		ChangedAt:    "2026-12-01T19:59:00Z",
+	})
+	// idle -> working, waiting_process -> working, and waiting_permission -> working are all published as info.
 	f.publishAgentTransition(agents.StateTransition{
 		SessionID:    "laptop:claude:s1",
 		Device:       "laptop",
@@ -881,7 +892,16 @@ func TestPublishAgentTransitionRecoveryFromWaiting(t *testing.T) {
 		StateChanged: true,
 		ChangedAt:    "2026-12-01T20:00:00Z",
 	})
-	// waiting_permission -> working is published as info.
+	f.publishAgentTransition(agents.StateTransition{
+		SessionID:    "laptop:claude:s1b",
+		Device:       "laptop",
+		Harness:      "claude",
+		Name:         "s1b",
+		OldState:     "waiting_process",
+		NewState:     "working",
+		StateChanged: true,
+		ChangedAt:    "2026-12-01T20:00:30Z",
+	})
 	f.publishAgentTransition(agents.StateTransition{
 		SessionID:    "laptop:claude:s2",
 		Device:       "laptop",
@@ -897,23 +917,21 @@ func TestPublishAgentTransitionRecoveryFromWaiting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sawS1, sawS2 bool
+	seen := map[string]string{}
 	for _, ev := range evs {
-		switch ev.Subject {
-		case "laptop:claude:s1":
-			sawS1 = true
-		case "laptop:claude:s2":
-			sawS2 = true
-			if ev.Severity != "info" {
-				t.Fatalf("expected waiting_permission->working severity=info, got %q", ev.Severity)
-			}
+		seen[ev.Subject] = ev.Severity
+	}
+	if _, ok := seen["laptop:claude:s0"]; ok {
+		t.Fatal("expected empty->working initial transition to remain suppressed")
+	}
+	for _, sid := range []string{"laptop:claude:s1", "laptop:claude:s1b", "laptop:claude:s2"} {
+		sev, ok := seen[sid]
+		if !ok {
+			t.Fatalf("expected %s working transition to be published", sid)
 		}
-	}
-	if sawS1 {
-		t.Fatal("expected idle->working transition to remain suppressed")
-	}
-	if !sawS2 {
-		t.Fatal("expected waiting_permission->working transition to be published")
+		if sev != "info" {
+			t.Fatalf("expected %s transition severity=info, got %q", sid, sev)
+		}
 	}
 
 	f.publishAgentTransition(agents.StateTransition{

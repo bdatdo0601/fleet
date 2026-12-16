@@ -41,6 +41,9 @@ type trackedSession struct {
 	remoteURL             string
 	actionSeq             uint64
 	hookSeq               uint64
+	permDebounceSeq       uint64
+	permDebounceTimer     *time.Timer
+	permDebouncePending   map[string]string
 	turnStartedAt         time.Time
 	pendingTurnCompleteAt time.Time
 	pendingFinalAssistant string
@@ -55,6 +58,8 @@ func cloneTrackedSession(ts *trackedSession) *trackedSession {
 		return nil
 	}
 	cp := *ts
+	cp.permDebounceTimer = nil
+	cp.permDebouncePending = nil
 	if ts.pid != nil {
 		pid := *ts.pid
 		cp.pid = &pid
@@ -519,6 +524,7 @@ func (d *Daemon) closeTrackedSession(rawID, reason string) {
 	snap := d.toSnapshot(ts)
 	snap.State = "closed"
 	snap.CloseReason = reason
+	d.cancelPermDebounceLocked(ts)
 	delete(d.sessions, rawID)
 	d.enqueueEventLocked(agents.NodeEventPush{
 		Session:   snap,
@@ -535,7 +541,8 @@ func (d *Daemon) removeTrackedByTarget(rawID, name string) {
 	d.mu.Lock()
 	removed := false
 	if rawID != "" {
-		if _, ok := d.sessions[rawID]; ok {
+		if ts, ok := d.sessions[rawID]; ok {
+			d.cancelPermDebounceLocked(ts)
 			delete(d.sessions, rawID)
 			removed = true
 		}
@@ -543,6 +550,7 @@ func (d *Daemon) removeTrackedByTarget(rawID, name string) {
 	if name != "" {
 		for k, ts := range d.sessions {
 			if strings.EqualFold(ts.name, name) {
+				d.cancelPermDebounceLocked(ts)
 				delete(d.sessions, k)
 				removed = true
 			}
