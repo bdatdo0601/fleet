@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -50,8 +49,10 @@ type ReleaseState struct {
 
 // ReleaseFetcher downloads plugin releases from GitHub over HTTPS.
 type ReleaseFetcher struct {
-	Client      *http.Client
-	APIBase     string
+	Client  *http.Client
+	APIBase string
+	// WebBase defaults to https://github.com when APIBase is empty or api.github.com.
+	WebBase     string
 	AllowHTTP   bool
 	GitHubToken string
 }
@@ -149,72 +150,6 @@ func SaveReleaseState(pluginDir string, st ReleaseState) error {
 	return err
 }
 
-func (f *ReleaseFetcher) httpClient() *http.Client {
-	if f != nil && f.Client != nil {
-		return f.Client
-	}
-	return &http.Client{Timeout: 2 * time.Minute}
-}
-
-func (f *ReleaseFetcher) checkURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("invalid release URL %q", raw)
-	}
-	if u.Scheme == "https" || (f != nil && f.AllowHTTP && u.Scheme == "http") {
-		return nil
-	}
-	return fmt.Errorf("release URL must use https: %q", raw)
-}
-
-func (f *ReleaseFetcher) githubToken() string {
-	if f != nil && strings.TrimSpace(f.GitHubToken) != "" {
-		return strings.TrimSpace(f.GitHubToken)
-	}
-	return cmp.Or(strings.TrimSpace(os.Getenv("GH_TOKEN")), strings.TrimSpace(os.Getenv("GITHUB_TOKEN")))
-}
-
-func (f *ReleaseFetcher) doGet(ctx context.Context, rawURL, accept, ifNoneMatch string) (*http.Response, error) {
-	if err := f.checkURL(rawURL); err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "fleet-plugin")
-	if accept != "" {
-		req.Header.Set("Accept", accept)
-	}
-	if ifNoneMatch != "" {
-		req.Header.Set("If-None-Match", ifNoneMatch)
-	}
-	if tok := f.githubToken(); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-	resp, err := f.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.Request != nil && resp.Request.URL != nil {
-		if err := f.checkURL(resp.Request.URL.String()); err != nil {
-			_ = resp.Body.Close()
-			return nil, err
-		}
-	}
-	return resp, nil
-}
-
-type ghReleaseAsset struct {
-	Name string `json:"name"`
-	URL  string `json:"browser_download_url"`
-}
-
-type ghReleasePayload struct {
-	TagName string           `json:"tag_name"`
-	Assets  []ghReleaseAsset `json:"assets"`
-}
-
 func parseSHA256Sums(raw []byte, wantName string) (string, error) {
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		fields := strings.Fields(line)
@@ -307,41 +242,6 @@ func pickReleaseAssetsForTarget(assets []ghReleaseAsset, goos, goarch string) (t
 		return ghReleaseAsset{}, ghReleaseAsset{}, errors.New("release does not contain a SHA256SUMS asset")
 	}
 	return tarAsset, sumAsset, nil
-}
-
-func (f *ReleaseFetcher) fetchReleaseMetadata(ctx context.Context, repo, tag, prevETag string) (ghReleasePayload, string, bool, error) {
-	base := "https://api.github.com"
-	if f != nil && strings.TrimSpace(f.APIBase) != "" {
-		base = strings.TrimRight(strings.TrimSpace(f.APIBase), "/")
-	}
-	endpoint := base + "/repos/" + repo + "/releases/latest"
-	if tag != "" {
-		endpoint = base + "/repos/" + repo + "/releases/tags/" + url.PathEscape(tag)
-	}
-	resp, err := f.doGet(ctx, endpoint, "application/vnd.github+json", prevETag)
-	if err != nil {
-		return ghReleasePayload{}, "", false, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotModified {
-		return ghReleasePayload{}, resp.Header.Get("ETag"), true, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return ghReleasePayload{}, "", false, fmt.Errorf("GET %s: HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(b)))
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataJSONBytes+1))
-	if err != nil {
-		return ghReleasePayload{}, "", false, err
-	}
-	if len(raw) > maxMetadataJSONBytes {
-		return ghReleasePayload{}, "", false, errors.New("release metadata JSON exceeds size limit")
-	}
-	var payload ghReleasePayload
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return ghReleasePayload{}, "", false, fmt.Errorf("decode release JSON: %w", err)
-	}
-	return payload, resp.Header.Get("ETag"), false, nil
 }
 
 func (f *ReleaseFetcher) downloadVerifiedTarball(ctx context.Context, tarAsset, sumAsset ghReleaseAsset, tmpDir string) (string, string, error) {
@@ -671,14 +571,14 @@ func UpdatePlugin(ctx context.Context, stateDir, name string, fetcher *ReleaseFe
 	}
 	prevState, _ := LoadReleaseState(inst.Dir)
 	res := UpdateResult{Name: inst.Manifest.Name, OldTag: prevState.Tag, Plugin: inst}
+	now := time.Now().UTC().Format(time.RFC3339)
 
-	payload, etag, notMod, err := fetcher.fetchReleaseMetadata(ctx, repo, "", prevState.ETag)
+	payload, etag, skippedRes, skipped, err := resolveGenericUpdateMetadata(ctx, fetcher, inst, prevState, repo, now)
 	if err != nil {
 		res.Err = err
 		return res, err
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	if skippedRes, skipped := checkReleaseUpdateSkip(inst, prevState, payload.TagName, etag, now, notMod); skipped {
+	if skipped {
 		return skippedRes, nil
 	}
 

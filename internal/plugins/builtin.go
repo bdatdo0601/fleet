@@ -341,25 +341,6 @@ func downloadVerifiedBinaryFromPayload(
 	return gotHex, nil
 }
 
-func downloadVerifiedBinaryAsset(
-	ctx context.Context,
-	fetcher *ReleaseFetcher,
-	repo, tag, prevETag, assetName, checksumsName, dstPath string,
-) (relTag, etag, hexDigest string, notMod bool, err error) {
-	payload, newETag, notModified, err := fetcher.fetchReleaseMetadata(ctx, repo, tag, prevETag)
-	if err != nil {
-		return "", "", "", false, err
-	}
-	if notModified {
-		return "", cmp.Or(newETag, prevETag), "", true, nil
-	}
-	gotHex, err := downloadVerifiedBinaryFromPayload(ctx, fetcher, payload, assetName, checksumsName, dstPath)
-	if err != nil {
-		return "", "", "", false, err
-	}
-	return payload.TagName, newETag, gotHex, false, nil
-}
-
 func stageAndInstallBuiltin(stateDir string, m Manifest, tmpStage string) (InstalledPlugin, error) {
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -450,12 +431,20 @@ func InstallBuiltin(ctx context.Context, stateDir, name, tag string, opts Builti
 	defer func() { _ = os.RemoveAll(tmpStage) }()
 
 	assetName := pocketIDAssetName(opts.GOOS, opts.GOARCH)
-	relTag, etag, hexDigest, _, err := downloadVerifiedBinaryAsset(
+	payload, etag, err := resolveBuiltinReleasePayload(
 		ctx,
 		opts.Fetcher,
 		PocketIDGitHubRepo,
 		tag,
-		"",
+		func(string) []string { return []string{assetName, "checksums.txt"} },
+	)
+	if err != nil {
+		return InstalledPlugin{}, ReleaseState{}, err
+	}
+	hexDigest, err := downloadVerifiedBinaryFromPayload(
+		ctx,
+		opts.Fetcher,
+		payload,
 		assetName,
 		"checksums.txt",
 		filepath.Join(tmpStage, runtimeSubdir, PocketIDPluginName),
@@ -463,6 +452,7 @@ func InstallBuiltin(ctx context.Context, stateDir, name, tag string, opts Builti
 	if err != nil {
 		return InstalledPlugin{}, ReleaseState{}, err
 	}
+	relTag := payload.TagName
 
 	manifest := BuiltinPocketIDManifest(strings.TrimPrefix(relTag, "v"), appURL)
 	if trimmedTag := strings.TrimSpace(tag); trimmedTag != "" {
@@ -515,15 +505,37 @@ func updateBuiltinPlugin(ctx context.Context, stateDir string, inst InstalledPlu
 	}
 	prevState, _ := LoadReleaseState(inst.Dir)
 	res := UpdateResult{Name: inst.Manifest.Name, OldTag: prevState.Tag, Plugin: inst}
-
-	payload, etag, notMod, err := fetcher.fetchReleaseMetadata(ctx, PocketIDGitHubRepo, "", prevState.ETag)
-	if err != nil {
-		res.Err = err
-		return res, err
-	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	if skippedRes, skipped := checkReleaseUpdateSkip(inst, prevState, payload.TagName, etag, now, notMod); skipped {
-		return skippedRes, nil
+	assetName := pocketIDAssetName("", "")
+
+	var (
+		payload ghReleasePayload
+		etag    string
+		notMod  bool
+		err     error
+	)
+	if webBase := fetcher.webBase(); webBase != "" {
+		latestTag, ok, wErr := fetcher.resolveLatestTagViaWeb(ctx, PocketIDGitHubRepo)
+		if wErr != nil {
+			res.Err = wErr
+			return res, wErr
+		}
+		if ok {
+			if skippedRes, skipped := checkReleaseUpdateSkip(inst, prevState, latestTag, prevState.ETag, now, false); skipped {
+				return skippedRes, nil
+			}
+			payload = directReleasePayload(webBase, PocketIDGitHubRepo, latestTag, assetName, "checksums.txt")
+		}
+	}
+	if payload.TagName == "" && !notMod {
+		payload, etag, notMod, err = fetcher.fetchReleaseMetadata(ctx, PocketIDGitHubRepo, "", prevState.ETag)
+		if err != nil {
+			res.Err = err
+			return res, err
+		}
+		if skippedRes, skipped := checkReleaseUpdateSkip(inst, prevState, payload.TagName, etag, now, notMod); skipped {
+			return skippedRes, nil
+		}
 	}
 
 	tmpStage, err := os.MkdirTemp("", "fleet-builtin-upd-*")
@@ -533,7 +545,6 @@ func updateBuiltinPlugin(ctx context.Context, stateDir string, inst InstalledPlu
 	}
 	defer func() { _ = os.RemoveAll(tmpStage) }()
 
-	assetName := pocketIDAssetName("", "")
 	hexDigest, err := downloadVerifiedBinaryFromPayload(
 		ctx,
 		fetcher,
