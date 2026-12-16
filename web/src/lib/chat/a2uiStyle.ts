@@ -1,4 +1,4 @@
-import type { A2UIComponent } from './a2ui';
+import type { A2UIComponent, A2UITone } from './a2ui';
 
 export const HEADING_TAGS = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'] as const;
 
@@ -6,31 +6,31 @@ export const A2UI_EMPTY_CLS =
   'px-3 py-[15px] rounded-[10px] border border-dashed border-border bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] text-text-soft text-[13px] text-center';
 
 export const A2UI_INPUT_CLS =
-  'w-full min-w-0 min-h-[38px] max-md:min-h-[42px] px-2.5 py-2 max-md:px-3 max-md:py-[9px] rounded-[8px] border border-[color-mix(in_srgb,var(--border-strong)_78%,transparent)] bg-surface text-text font-[inherit] text-[13.5px] max-md:text-[16px] transition-[border-color,box-shadow] duration-150 hover:border-border-strong focus:border-accent focus:shadow-[var(--focus-ring)] focus:outline-none';
+  'w-full min-w-0 min-h-[38px] max-md:min-h-[42px] px-2.5 py-2 max-md:px-3 max-md:py-[9px] rounded-[8px] border border-[color-mix(in_srgb,var(--border-strong)_78%,transparent)] bg-bg/60 placeholder:text-text-soft focus:bg-surface disabled:opacity-60 text-text text-[13.5px] max-md:text-[16px] transition-[border-color,box-shadow] duration-150 hover:border-border-strong focus:border-accent focus:shadow-[var(--focus-ring)] focus:outline-none';
 
 export const A2UI_CHECKBOX_LABEL_CLS =
-  "inline-flex items-center gap-2.5 min-h-[36px] max-md:min-h-[40px] py-[3px] pr-1.5 pl-0.5 rounded-[8px] text-[13.5px] max-md:text-[14px] cursor-pointer transition-colors duration-150 hover:bg-[color-mix(in_srgb,var(--surface)_60%,transparent)] [&_input[type='checkbox']]:w-[18px] [&_input[type='checkbox']]:h-[18px] max-md:[&_input[type='checkbox']]:w-5 max-md:[&_input[type='checkbox']]:h-5 [&_input[type='checkbox']]:flex-none [&_input[type='checkbox']]:accent-accent [&_input[type='checkbox']]:cursor-pointer";
+  "inline-flex items-center gap-2.5 min-h-[36px] max-md:min-h-[40px] py-[3px] pr-1.5 pl-0.5 rounded-[8px] text-[13.5px] max-md:text-[14px] cursor-pointer transition-colors duration-150 hover:bg-accent-soft has-checked:text-accent-text [&_input[type='checkbox']]:w-[18px] [&_input[type='checkbox']]:h-[18px] max-md:[&_input[type='checkbox']]:w-5 max-md:[&_input[type='checkbox']]:h-5 [&_input[type='checkbox']]:flex-none [&_input[type='checkbox']]:accent-accent [&_input[type='checkbox']]:cursor-pointer";
 
 export const A2UI_TABLE_CLS =
-  'w-full border-collapse text-[13px] [&_th]:text-left [&_th]:px-3 [&_th]:py-[9px] [&_th]:border-b [&_th]:border-border-subtle [&_th]:align-middle [&_th]:min-w-[72px] [&_th]:text-[11.5px] [&_th]:font-semibold [&_th]:uppercase [&_th]:tracking-[0.03em] [&_th]:text-text-muted [&_th]:bg-surface-alt [&_th]:whitespace-nowrap [&_td]:text-left [&_td]:px-3 [&_td]:py-[9px] [&_td]:border-b [&_td]:border-border-subtle [&_td]:align-middle [&_td]:min-w-[72px] [&_td]:text-text [&_td]:wrap-break-word [&_td]:break-normal [&_td]:max-w-[320px] max-[480px]:[&_td]:max-w-[220px] [&_tbody_tr:last-child_td]:border-b-0 [&_tbody_tr:hover_td]:bg-[color-mix(in_srgb,var(--surface-alt)_55%,transparent)]';
+  'w-full border-collapse text-[13px] tabular-nums [&_tbody_tr:nth-child(even)]:bg-surface-alt/30 [&_td:first-child]:font-medium [&_th]:text-left [&_th]:px-3 [&_th]:py-[9px] [&_th]:border-b [&_th]:border-border-subtle [&_th]:align-middle [&_th]:min-w-[72px] [&_th]:text-[11.5px] [&_th]:font-semibold [&_th]:uppercase [&_th]:tracking-[0.03em] [&_th]:text-text-muted [&_th]:bg-surface-alt [&_th]:whitespace-nowrap [&_td]:text-left [&_td]:px-3 [&_td]:py-[9px] [&_td]:border-b [&_td]:border-border-subtle [&_td]:align-middle [&_td]:min-w-[72px] [&_td]:text-text [&_td]:wrap-anywhere [&_td]:max-w-[320px] max-[480px]:[&_td]:max-w-[220px] [&_tbody_tr:last-child_td]:border-b-0 [&_tbody_tr:hover_td]:bg-accent-soft';
 
 export const A2UI_SLIDER_CLS =
   'appearance-none w-full min-h-[32px] max-md:min-h-[40px] bg-transparent accent-accent cursor-pointer focus-visible:outline-none [&::-webkit-slider-runnable-track]:h-1.5 [&::-webkit-slider-runnable-track]:rounded-full [&::-webkit-slider-runnable-track]:bg-border-subtle [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-[18px] [&::-webkit-slider-thumb]:h-[18px] [&::-webkit-slider-thumb]:-mt-1.5 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-accent [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-surface [&::-webkit-slider-thumb]:shadow-btn [&::-webkit-slider-thumb]:transition-[transform,box-shadow] [&::-webkit-slider-thumb]:duration-100 focus-visible:[&::-webkit-slider-thumb]:shadow-[var(--focus-ring)] [&::-moz-range-track]:h-1.5 [&::-moz-range-track]:rounded-full [&::-moz-range-track]:bg-border-subtle [&::-moz-range-thumb]:w-[18px] [&::-moz-range-thumb]:h-[18px] [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-accent [&::-moz-range-thumb]:border-2 [&::-moz-range-thumb]:border-surface [&::-moz-range-thumb]:shadow-btn';
 
 export const A2UI_SURFACE_CARD_CLS =
-  'mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words flex flex-col gap-3 [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px] [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere';
+  'mt-2.5 p-4 max-sm:p-3 rounded-[12px] border border-border bg-surface bg-linear-to-br from-accent/5 via-transparent via-40% to-transparent text-text shadow-card min-w-0 max-w-full wrap-anywhere break-words flex flex-col gap-3 [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px] [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere';
 
 export function tabButtonClassFor(selected: boolean) {
-  return `appearance-none flex-none whitespace-nowrap min-h-[34px] max-md:min-h-[40px] border rounded-[7px] px-3 py-1.5 max-md:px-3.5 max-md:py-2 font-[inherit] text-[12.5px] max-md:text-[13px] cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 ${
+  return `appearance-none flex-auto whitespace-nowrap min-h-[34px] max-md:min-h-[40px] border rounded-[8px] px-3 py-1.5 max-md:px-3.5 max-md:py-2 font-[inherit] text-[12.5px] max-md:text-[13px] cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 ${
     selected
-      ? 'bg-surface border-[color-mix(in_srgb,var(--accent)_40%,var(--border))] text-accent-text font-semibold shadow-btn'
+      ? 'bg-surface border-accent/40 text-accent-text font-semibold shadow-btn'
       : 'border-transparent bg-transparent text-text-muted font-medium hover:text-text hover:bg-[color-mix(in_srgb,var(--surface)_55%,transparent)]'
   }`;
 }
 
 export function rowBaseClassFor(rowKind: string) {
   if (rowKind === 'metrics') {
-    return 'grid grid-cols-[repeat(auto-fit,minmax(min(140px,100%),1fr))] max-sm:grid-cols-[repeat(auto-fit,minmax(min(130px,100%),1fr))] max-sm:gap-2 gap-2.5 items-stretch min-w-0 max-w-full';
+    return 'flex flex-wrap max-sm:gap-2 gap-2.5 items-stretch min-w-0 max-w-full';
   }
 
   if (rowKind === 'actions') {
@@ -112,34 +112,26 @@ export function justifyClassFor(justify: string | undefined) {
   }
 }
 
-export function cardToneClassFor(tone: string, isSurfaceRoot: boolean) {
-  switch (tone) {
-    case 'ok':
-      return 'border-l-[3.5px] border-l-ok bg-[color-mix(in_srgb,var(--ok-bg)_32%,var(--surface-alt))]';
-    case 'warn':
-      return 'border-l-[3.5px] border-l-warn bg-[color-mix(in_srgb,var(--warn-bg)_32%,var(--surface-alt))]';
-    case 'danger':
-      return 'border-l-[3.5px] border-l-danger bg-[color-mix(in_srgb,var(--danger-bg)_32%,var(--surface-alt))]';
-    case 'info':
-      return 'border-l-[3.5px] border-l-accent bg-[color-mix(in_srgb,var(--accent-soft)_32%,var(--surface-alt))]';
-    default:
-      return isSurfaceRoot ? '!p-0 !border-0 !rounded-none !bg-transparent' : '';
-  }
-}
+export const toneText: Record<A2UITone, string> = {
+  neutral: 'text-accent-text',
+  ok: 'text-ok-text',
+  warn: 'text-warn-text',
+  danger: 'text-danger-text',
+  info: 'text-info-text',
+};
 
-export function metricToneClassFor(tone: string) {
-  switch (tone) {
-    case 'ok':
-      return 'border-l-[3.5px] border-l-ok bg-[color-mix(in_srgb,var(--ok-bg)_34%,var(--surface-alt))]';
-    case 'warn':
-      return 'border-l-[3.5px] border-l-warn bg-[color-mix(in_srgb,var(--warn-bg)_34%,var(--surface-alt))]';
-    case 'danger':
-      return 'border-l-[3.5px] border-l-danger bg-[color-mix(in_srgb,var(--danger-bg)_34%,var(--surface-alt))]';
-    case 'info':
-      return 'border-l-[3.5px] border-l-accent bg-[color-mix(in_srgb,var(--accent-soft)_34%,var(--surface-alt))]';
-    default:
-      return '';
-  }
+export const tonePanel: Record<A2UITone, string> = {
+  neutral: 'border-border-subtle bg-surface-alt/50',
+  ok: 'border-ok/30 bg-ok-bg',
+  warn: 'border-warn/30 bg-warn-bg',
+  danger: 'border-danger/35 bg-danger-bg',
+  info: 'border-info/30 bg-info-bg',
+};
+
+export function cardToneClassFor(tone: A2UITone, isSurfaceRoot: boolean) {
+  return isSurfaceRoot && tone === 'neutral'
+    ? ''
+    : `rounded-[12px] border p-3.5 max-sm:p-3 ${tonePanel[tone]}`;
 }
 
 export function gridClassFor(comp: A2UIComponent) {

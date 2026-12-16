@@ -75,6 +75,11 @@ export type A2UIComponentKind =
   | 'Icon'
   | 'Image'
   | 'Badge'
+  | 'Chart'
+  | 'Progress'
+  | 'Callout'
+  | 'CodeBlock'
+  | 'Accordion'
   | 'Metric'
   | 'KeyValue'
   | 'Table'
@@ -98,6 +103,11 @@ export interface A2UIComponent {
   align?: string;
   justify?: string;
   tone?: A2UIBoundValue<string>;
+  values?: A2UIBoundValue<number[]>;
+  labels?: A2UIBoundValue<string[]>;
+  code?: A2UIBoundValue<string>;
+  language?: string;
+  sections?: A2UITabItem[];
   tabItems?: A2UITabItem[];
   tabs?: A2UITabItem[];
   title?: A2UIBoundValue<string>;

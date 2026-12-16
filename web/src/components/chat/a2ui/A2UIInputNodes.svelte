@@ -46,7 +46,7 @@
     kind === "TextArea" ? "longtext" : String(comp.variant || "shortText").toLowerCase()}
   {@const val = scalarText(readValue(comp.value, itemScope, modelRevision))}
   {@const placeholder = scalarText(readValue(comp.placeholder || "", itemScope, modelRevision))}
-  <label class="flex flex-col gap-[5px] min-w-0 max-w-full">
+  <label class="flex flex-col gap-1.5 min-w-0 max-w-full">
     {#if label}
       <span class="text-[12.5px] font-semibold text-text-muted">{label}</span>
     {/if}
@@ -90,7 +90,7 @@
   {@const label = scalarText(readValue(comp.label, itemScope, modelRevision))}
   {@const opts = Array.isArray(comp.options) ? comp.options : []}
   {@const curVal = scalarText(readValue(comp.value, itemScope, modelRevision))}
-  <label class="flex flex-col gap-[5px] min-w-0 max-w-full">
+  <label class="flex flex-col gap-1.5 min-w-0 max-w-full">
     {#if label}
       <span class="text-[12.5px] font-semibold text-text-muted">{label}</span>
     {/if}
@@ -104,7 +104,7 @@
         }
       }}
     >
-      {#each opts as opt}
+      {#each opts as opt, idx (idx)}
         {@const optVal = isString(opt) ? opt : String(opt.value ?? opt.label ?? "")}
         {@const optLbl = isString(opt)
           ? opt
@@ -142,7 +142,7 @@
     : cur !== undefined && cur !== null
       ? [String(cur)]
       : []}
-  <div class="flex flex-col gap-[5px] min-w-0 max-w-full">
+  <div class="flex flex-col gap-1.5 min-w-0 max-w-full">
     {#if label}
       <div class="text-[12.5px] font-semibold text-text-muted">{label}</div>
     {/if}
@@ -150,7 +150,7 @@
       {#if opts.length === 0}
         <div class={A2UI_EMPTY_CLS}>No options</div>
       {:else}
-        {#each opts as opt}
+        {#each opts as opt, idx (idx)}
           {@const optVal = isString(opt) ? opt : String(opt.value ?? opt.label ?? "")}
           {@const optLbl = isString(opt)
             ? opt
@@ -158,7 +158,7 @@
           {@const selected = curArr.includes(optVal)}
           <button
             type="button"
-            class={selected ? "btn btn-sm btn-primary" : "btn btn-sm"}
+            class="btn btn-sm max-md:min-h-[42px] aria-pressed:border-accent aria-pressed:bg-accent-soft aria-pressed:text-accent-text aria-pressed:font-semibold"
             aria-pressed={selected ? "true" : "false"}
             {disabled}
             onclick={() => {
@@ -187,13 +187,14 @@
   {@const max = comp.max ?? 100}
   {@const step = comp.step ?? 1}
   {@const curVal = readValue(comp.value, itemScope, modelRevision) ?? min}
-  <div class="flex flex-col gap-[5px] min-w-0 max-w-full">
+  <div class="flex flex-col gap-1.5 min-w-0 max-w-full">
     <div class="flex flex-wrap items-center gap-2.5 min-w-0 max-w-full justify-between">
       <span class="text-[12.5px] font-semibold text-text-muted">{label}</span>
-      <span class="font-mono text-xs">{String(curVal)}</span>
+      <span class="rounded-md bg-accent-soft px-2 py-0.5 font-mono text-xs text-accent-text">{String(curVal)}</span>
     </div>
     <input
       type="range"
+      aria-label={label}
       class={A2UI_SLIDER_CLS}
       min={String(min)}
       max={String(max)}
@@ -216,7 +217,7 @@
   {@const enableTime = Boolean(comp.enableTime)}
   {@const inputType = enableDate && enableTime ? "datetime-local" : enableTime ? "time" : "date"}
   {@const val = scalarText(readValue(comp.value, itemScope, modelRevision))}
-  <label class="flex flex-col gap-[5px] min-w-0 max-w-full">
+  <label class="flex flex-col gap-1.5 min-w-0 max-w-full">
     {#if label}
       <span class="text-[12.5px] font-semibold text-text-muted">{label}</span>
     {/if}
