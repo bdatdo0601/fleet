@@ -155,6 +155,15 @@ func effectiveHITLRule(h HITLPolicyConfig, channelID, riskLevel string) string {
 	return lookupHITLPolicyRule(h.DefaultPolicy, cleanRisk, dom)
 }
 
+// externalHITLPolicyAsks reports whether the configured HITL rule for external MCP tools is "ask".
+// Tools their server does not flag skip approval, so an explicit "ask" rule must still gate them.
+func externalHITLPolicyAsks(tctx *toolExecContext) bool {
+	if tctx == nil {
+		return false
+	}
+	return effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "external") == hitlActionAsk
+}
+
 func lookupHITLPolicyRule(pol HITLDomainPolicy, cleanRisk, dom string) string {
 	if cleanRisk != "" && len(pol.Risks) > 0 {
 		if m := strings.ToLower(strings.TrimSpace(pol.Risks[cleanRisk])); isValidHITLMode(m) {

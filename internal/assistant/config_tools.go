@@ -124,6 +124,10 @@ func validateTopLevelPatchKeys(patch map[string]any) error {
 			return newErr(fmt.Sprintf("duplicate config key %q (conflicts with %q)", rawKey, prev), http.StatusBadRequest)
 		}
 		seenLower[k] = rawKey
+		// json.Decoder matches field names case-insensitively, so a non-canonical key would bypass exact-key guards.
+		if rawKey != k {
+			return newErr(fmt.Sprintf("config key %q must be lowercase with no surrounding spaces; use %q", rawKey, k), http.StatusBadRequest)
+		}
 		switch k {
 		case "api_key":
 			return newErr("plaintext api_key cannot be set via assistant_config_update; store the key in 1Password and use api_key_op_ref", http.StatusForbidden)
@@ -875,8 +879,11 @@ func (e *Engine) execAssistantConfigUpdateTool(ctx context.Context, args map[str
 	if tctx.Source != "chat" && tctx.Source != "approval" {
 		return nil, newErr("assistant_config_update is only allowed during direct user chat", http.StatusForbidden)
 	}
-	if _, hasHITL := args["hitl"]; hasHITL {
-		return nil, newErr("hitl cannot be modified via assistant_config_update; use assistant_hitl_policy or Assistant Settings", http.StatusForbidden)
+	// Match case-insensitively: json.Decoder folds key case, so "HITL" would still reach Config.HITL.
+	for k := range args {
+		if strings.EqualFold(strings.TrimSpace(k), "hitl") {
+			return nil, newErr("hitl cannot be modified via assistant_config_update; use assistant_hitl_policy or Assistant Settings", http.StatusForbidden)
+		}
 	}
 	prep, err := e.prepareConfigPatch(e.Config(), args)
 	if err != nil {
