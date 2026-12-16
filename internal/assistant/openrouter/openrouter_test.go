@@ -317,3 +317,87 @@ func TestCostDetailsFallbackAndUsageInclude(t *testing.T) {
 		t.Fatalf("expected Decide upstream_inference_cost 0.0042 in emitted telemetry, got %+v", emitted)
 	}
 }
+
+func TestCompleteTextStrictRejectsLengthTruncationAndConstrainsInkling(t *testing.T) {
+	t.Parallel()
+	cfg := Config{APIKey: "sk-test", BaseURL: "https://openrouter.ai/api/v1"}
+	msgs := []ChatMessage{{Role: "user", Content: "hi"}}
+
+	inkLow := BuildChatRequestBody(cfg, cfg.BaseURL, "thinkingmachines/inkling-2-small", msgs, nil, false, 2048, false)
+	if r, _ := inkLow["reasoning"].(map[string]any); r["effort"] != "low" {
+		t.Fatalf("expected reasoning.effort=low for non-streaming inkling-2-small, got %#v", inkLow["reasoning"])
+	}
+	inkMin := BuildChatRequestBody(cfg, cfg.BaseURL, "thinkingmachines/inkling-2-small", msgs, nil, false, 256, false)
+	if r, _ := inkMin["reasoning"].(map[string]any); r["effort"] != "minimal" {
+		t.Fatalf("expected reasoning.effort=minimal for small inkling-2-small, got %#v", inkMin["reasoning"])
+	}
+	inkStream := BuildChatRequestBody(cfg, cfg.BaseURL, "thinkingmachines/inkling-2-small", msgs, nil, true, 8192, false)
+	if _, hasReasoning := inkStream["reasoning"]; hasReasoning {
+		t.Fatalf("expected no reasoning override on streaming inkling-2-small, got %#v", inkStream["reasoning"])
+	}
+
+	var mode string
+	var seenMaxTokens []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenMaxTokens = append(seenMaxTokens, body.MaxTokens)
+		w.Header().Set("Content-Type", "application/json")
+		switch mode {
+		case "retry_then_stop":
+			if len(seenMaxTokens) == 1 {
+				_, _ = io.WriteString(w, `{"provider":"Anthropic","choices":[{"finish_reason":"length","message":{"content":"{\"partial\":"}}],"usage":{"prompt_tokens":100,"completion_tokens":500}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"provider":"Anthropic","choices":[{"finish_reason":"stop","message":{"content":"{\"ok\":true}"}}],"usage":{"prompt_tokens":100,"completion_tokens":40}}`)
+		case "always_length":
+			_, _ = io.WriteString(w, `{"provider":"Anthropic","choices":[{"finish_reason":"length","message":{"content":"{\"partial\":"}}],"usage":{"prompt_tokens":100,"completion_tokens":2048}}`)
+		}
+	}))
+	defer srv.Close()
+
+	var recs []telemetry.InferenceCall
+	cli := NewClient()
+	cli.OnCall = func(rec telemetry.InferenceCall) { recs = append(recs, rec) }
+	testCfg := Config{APIKey: "sk-test", BaseURL: srv.URL + "/api/v1"}
+
+	// 1. CompleteTextStrict retries once from 500 -> 1024 on non-empty finish_reason=length and records first call as status=error.
+	mode = "retry_then_stop"
+	ctx := telemetry.WithInferenceMeta(t.Context(), telemetry.InferenceMeta{
+		Lane:   "background",
+		Module: "events",
+		Stream: "events.triage_sweep",
+	})
+	out, err := cli.CompleteTextStrict(ctx, testCfg, "anthropic/claude-haiku-5.5", "sys", "usr", 500)
+	if err != nil || out != `{"ok":true}` {
+		t.Fatalf("expected CompleteTextStrict retry to succeed, got out=%q err=%v", out, err)
+	}
+	if len(seenMaxTokens) != 2 || seenMaxTokens[0] != 500 || seenMaxTokens[1] != 1024 {
+		t.Fatalf("expected max_tokens [500, 1024], got %v", seenMaxTokens)
+	}
+	if len(recs) != 2 || recs[0].Status != "error" || recs[0].IsFallback || recs[1].Status != "ok" || !recs[1].IsFallback {
+		t.Fatalf("unexpected telemetry records on strict length retry: %+v", recs)
+	}
+
+	// 2. At cap (2048), CompleteTextStrict fails without retrying and records status=error.
+	recs = nil
+	seenMaxTokens = nil
+	mode = "always_length"
+	_, err = cli.CompleteTextStrict(ctx, testCfg, "anthropic/claude-haiku-5.5", "sys", "usr", MaxCompleteTextLengthRetryCap)
+	if err == nil || !strings.Contains(err.Error(), "truncated content") {
+		t.Fatalf("expected truncated content error at cap, got %v", err)
+	}
+	if len(seenMaxTokens) != 1 || len(recs) != 1 || recs[0].Status != "error" {
+		t.Fatalf("expected 1 error call at cap, max=%v recs=%+v", seenMaxTokens, recs)
+	}
+
+	// 3. Non-strict CompleteText keeps returning non-empty length-truncated text with status=ok.
+	recs = nil
+	seenMaxTokens = nil
+	txt, err := cli.CompleteText(ctx, testCfg, "anthropic/claude-haiku-5.5", "sys", "usr", MaxCompleteTextLengthRetryCap)
+	if err != nil || txt != `{"partial":` || len(recs) != 1 || recs[0].Status != "ok" {
+		t.Fatalf("expected non-strict CompleteText to preserve existing behavior, txt=%q err=%v recs=%+v", txt, err, recs)
+	}
+}
