@@ -160,7 +160,16 @@ func fetchAndExtractVictoriaBinary(
 }
 
 func installBuiltinObservability(ctx context.Context, stateDir, tag string, opts BuiltinInstallOpts) (InstalledPlugin, ReleaseState, error) {
-	vmPayload, etag, _, err := opts.Fetcher.fetchReleaseMetadata(ctx, VictoriaMetricsGitHubRepo, tag, "")
+	vmPayload, etag, err := resolveBuiltinReleasePayload(
+		ctx,
+		opts.Fetcher,
+		VictoriaMetricsGitHubRepo,
+		tag,
+		func(t string) []string {
+			tarName, sumName := victoriaAssetNames("victoria-metrics", t, opts.GOOS, opts.GOARCH)
+			return []string{tarName, sumName}
+		},
+	)
 	if err != nil {
 		return InstalledPlugin{}, ReleaseState{}, err
 	}
@@ -187,7 +196,16 @@ func stageObservabilityFromPayload(
 		return InstalledPlugin{}, ReleaseState{}, err
 	}
 
-	vlPayload, _, _, err := opts.Fetcher.fetchReleaseMetadata(ctx, VictoriaLogsGitHubRepo, "", "")
+	vlPayload, _, err := resolveBuiltinReleasePayload(
+		ctx,
+		opts.Fetcher,
+		VictoriaLogsGitHubRepo,
+		"",
+		func(t string) []string {
+			tarName, sumName := victoriaAssetNames("victoria-logs", t, opts.GOOS, opts.GOARCH)
+			return []string{tarName, sumName}
+		},
+	)
 	if err != nil {
 		return InstalledPlugin{}, ReleaseState{}, err
 	}
@@ -233,15 +251,37 @@ func stageObservabilityFromPayload(
 func updateBuiltinObservability(ctx context.Context, stateDir string, inst InstalledPlugin, fetcher *ReleaseFetcher) (UpdateResult, error) {
 	prevState, _ := LoadReleaseState(inst.Dir)
 	res := UpdateResult{Name: inst.Manifest.Name, OldTag: prevState.Tag, Plugin: inst}
-
-	payload, etag, notMod, err := fetcher.fetchReleaseMetadata(ctx, VictoriaMetricsGitHubRepo, "", prevState.ETag)
-	if err != nil {
-		res.Err = err
-		return res, err
-	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	if skippedRes, skipped := checkReleaseUpdateSkip(inst, prevState, payload.TagName, etag, now, notMod); skipped {
-		return skippedRes, nil
+
+	var (
+		payload ghReleasePayload
+		etag    string
+		notMod  bool
+		err     error
+	)
+	if webBase := fetcher.webBase(); webBase != "" {
+		latestTag, ok, wErr := fetcher.resolveLatestTagViaWeb(ctx, VictoriaMetricsGitHubRepo)
+		if wErr != nil {
+			res.Err = wErr
+			return res, wErr
+		}
+		if ok {
+			if skippedRes, skipped := checkReleaseUpdateSkip(inst, prevState, latestTag, prevState.ETag, now, false); skipped {
+				return skippedRes, nil
+			}
+			tarName, sumName := victoriaAssetNames("victoria-metrics", latestTag, "", "")
+			payload = directReleasePayload(webBase, VictoriaMetricsGitHubRepo, latestTag, tarName, sumName)
+		}
+	}
+	if payload.TagName == "" && !notMod {
+		payload, etag, notMod, err = fetcher.fetchReleaseMetadata(ctx, VictoriaMetricsGitHubRepo, "", prevState.ETag)
+		if err != nil {
+			res.Err = err
+			return res, err
+		}
+		if skippedRes, skipped := checkReleaseUpdateSkip(inst, prevState, payload.TagName, etag, now, notMod); skipped {
+			return skippedRes, nil
+		}
 	}
 	updatedInst, newState, err := stageObservabilityFromPayload(ctx, stateDir, "", etag, payload, BuiltinInstallOpts{Fetcher: fetcher})
 	if err != nil {

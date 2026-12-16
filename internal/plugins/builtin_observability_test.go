@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 )
 
@@ -153,5 +154,73 @@ func TestInstallBuiltinObservabilityAndEnvInjection(t *testing.T) {
 	}
 	if !slices.Contains(env, "FLEET_LOGS_PUSH_URL=http://127.0.0.1:18429/insert/jsonline") {
 		t.Fatalf("expected FLEET_LOGS_PUSH_URL in env: %v", env)
+	}
+}
+
+func TestBuiltinObservabilityUsesWebRedirectWithoutAPICalls(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	vmTar, vmHex := buildTestPluginTarGz(t, map[string]string{
+		"victoria-metrics-prod": "#!/bin/sh\necho vm\n",
+	})
+	vlTar, vlHex := buildTestPluginTarGz(t, map[string]string{
+		"victoria-logs-prod": "#!/bin/sh\necho vl\n",
+	})
+
+	vmArchive, vmSums := victoriaAssetNames("victoria-metrics", "v1.158.0", "linux", "amd64")
+	vlArchive, vlSums := victoriaAssetNames("victoria-logs", "v1.56.0", "linux", "amd64")
+
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/VictoriaMetrics/VictoriaMetrics/releases/latest":
+			w.Header().Set("Location", "/VictoriaMetrics/VictoriaMetrics/releases/tag/v1.158.0")
+			w.WriteHeader(http.StatusFound)
+		case "/VictoriaMetrics/VictoriaLogs/releases/latest":
+			w.Header().Set("Location", "/VictoriaMetrics/VictoriaLogs/releases/tag/v1.56.0")
+			w.WriteHeader(http.StatusFound)
+		case "/VictoriaMetrics/VictoriaMetrics/releases/download/v1.158.0/" + vmArchive:
+			_, _ = w.Write(vmTar)
+		case "/VictoriaMetrics/VictoriaMetrics/releases/download/v1.158.0/" + vmSums:
+			_, _ = w.Write([]byte(vmHex + "  " + vmArchive + "\n"))
+		case "/VictoriaMetrics/VictoriaLogs/releases/download/v1.56.0/" + vlArchive:
+			_, _ = w.Write(vlTar)
+		case "/VictoriaMetrics/VictoriaLogs/releases/download/v1.56.0/" + vlSums:
+			_, _ = w.Write([]byte(vlHex + "  " + vlArchive + "\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer webSrv.Close()
+
+	var apiHits atomic.Int32
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		apiHits.Add(1)
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+	}))
+	defer apiSrv.Close()
+
+	fetcher := &ReleaseFetcher{
+		Client:    webSrv.Client(),
+		APIBase:   apiSrv.URL,
+		WebBase:   webSrv.URL,
+		AllowHTTP: true,
+	}
+	inst, st, err := InstallBuiltin(context.Background(), stateDir, ObservabilityPluginName, "", BuiltinInstallOpts{
+		GOOS:    "linux",
+		GOARCH:  "amd64",
+		Fetcher: fetcher,
+	})
+	if err != nil {
+		t.Fatalf("InstallBuiltin observability failed: %v", err)
+	}
+	if st.Tag != "v1.158.0" || inst.Manifest.Name != ObservabilityPluginName || apiHits.Load() != 0 {
+		t.Fatalf("expected 0-API observability install, got st=%+v apiHits=%d", st, apiHits.Load())
+	}
+
+	results, err := UpdateAll(context.Background(), stateDir, fetcher)
+	if err != nil || len(results) != 1 || results[0].Updated || results[0].Err != nil || apiHits.Load() != 0 {
+		t.Fatalf("expected 0-API no-op update, got %+v apiHits=%d err=%v", results, apiHits.Load(), err)
 	}
 }

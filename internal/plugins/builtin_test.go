@@ -366,3 +366,108 @@ func TestInstallBuiltinSlackerPreservesProfilesAndSkill(t *testing.T) {
 		t.Fatalf("expected preserved secrets profile purplefish across reinstall, got %+v", reinstalled.Manifest.Secrets)
 	}
 }
+
+func TestBuiltinPocketIDUsesWebRedirectWithoutAPICalls(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	var currentTag atomic.Value
+	currentTag.Store("v2.19.3")
+	var currentBin, currentSums []byte
+
+	binV1 := []byte("#!/bin/sh\necho pocket-id-v2.19.3\n")
+	sumV1 := sha256.Sum256(binV1)
+	assetName := pocketIDAssetName(runtime.GOOS, runtime.GOARCH)
+	currentBin = binV1
+	currentSums = []byte(hex.EncodeToString(sumV1[:]) + "  " + assetName + "\n")
+
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tag, _ := currentTag.Load().(string)
+		switch r.URL.Path {
+		case "/pocket-id/pocket-id/releases/latest":
+			if r.Method != http.MethodHead {
+				http.Error(w, "expected HEAD", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Location", "/pocket-id/pocket-id/releases/tag/"+tag)
+			w.WriteHeader(http.StatusFound)
+		case "/pocket-id/pocket-id/releases/download/" + tag + "/" + assetName:
+			_, _ = w.Write(currentBin)
+		case "/pocket-id/pocket-id/releases/download/" + tag + "/checksums.txt":
+			_, _ = w.Write(currentSums)
+		case "/pocket-id/pocket-id/releases/download/v2.19.3/" + assetName:
+			_, _ = w.Write(binV1)
+		case "/pocket-id/pocket-id/releases/download/v2.19.3/checksums.txt":
+			_, _ = w.Write([]byte(hex.EncodeToString(sumV1[:]) + "  " + assetName + "\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer webSrv.Close()
+
+	var apiHits atomic.Int32
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		apiHits.Add(1)
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+	}))
+	defer apiSrv.Close()
+
+	fetcher := &ReleaseFetcher{
+		Client:    webSrv.Client(),
+		APIBase:   apiSrv.URL,
+		WebBase:   webSrv.URL,
+		AllowHTTP: true,
+	}
+	ctx := context.Background()
+
+	inst, st, err := InstallBuiltin(ctx, stateDir, PocketIDPluginName, "", BuiltinInstallOpts{
+		Domain:  "fleet.example.com",
+		Fetcher: fetcher,
+	})
+	if err != nil {
+		t.Fatalf("InstallBuiltin failed: %v", err)
+	}
+	if st.Tag != "v2.19.3" || apiHits.Load() != 0 {
+		t.Fatalf("expected v2.19.3 install with 0 API hits, got tag=%q apiHits=%d", st.Tag, apiHits.Load())
+	}
+
+	// No-op check succeeds without touching API.
+	results, err := UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || results[0].Updated || results[0].Err != nil || apiHits.Load() != 0 {
+		t.Fatalf("expected 0-API no-op update, got %+v apiHits=%d err=%v", results, apiHits.Load(), err)
+	}
+
+	// Minor upgrade v2.19.3 -> v2.20.0 succeeds via web redirect and direct asset URL.
+	binV2 := []byte("#!/bin/sh\necho pocket-id-v2.20.0\n")
+	sumV2 := sha256.Sum256(binV2)
+	currentBin = binV2
+	currentSums = []byte(hex.EncodeToString(sumV2[:]) + "  " + assetName + "\n")
+	currentTag.Store("v2.20.0")
+
+	results, err = UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || !results[0].Updated || results[0].NewTag != "v2.20.0" || apiHits.Load() != 0 {
+		t.Fatalf("expected v2.20.0 upgrade with 0 API hits, got %+v apiHits=%d err=%v", results, apiHits.Load(), err)
+	}
+	rawBin, err := os.ReadFile(filepath.Join(inst.Dir, "runtime", "pocket-id"))
+	if err != nil || !strings.Contains(string(rawBin), "v2.20.0") {
+		t.Fatalf("expected updated binary contents, got %q err=%v", string(rawBin), err)
+	}
+
+	// Major bump v2.20.0 -> v3.0.0 is skipped without touching API.
+	currentTag.Store("v3.0.0")
+	results, err = UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || results[0].Updated || results[0].Err != nil || !strings.Contains(results[0].SkippedReason, "major version bump") || apiHits.Load() != 0 {
+		t.Fatalf("expected major bump skip with 0 API hits, got %+v apiHits=%d err=%v", results, apiHits.Load(), err)
+	}
+
+	// Pinned install also uses direct web download without API calls.
+	pinnedDir := t.TempDir()
+	pinnedInst, pinnedSt, err := InstallBuiltin(ctx, pinnedDir, PocketIDPluginName, "v2.19.3", BuiltinInstallOpts{
+		Domain:  "fleet.example.com",
+		Fetcher: fetcher,
+	})
+	if err != nil || pinnedSt.Tag != "v2.19.3" || pinnedInst.Manifest.Source != "builtin:pocket-id@v2.19.3" || apiHits.Load() != 0 {
+		t.Fatalf("expected pinned install with 0 API hits, got inst=%+v st=%+v apiHits=%d err=%v", pinnedInst.Manifest, pinnedSt, apiHits.Load(), err)
+	}
+}
