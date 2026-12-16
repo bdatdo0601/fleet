@@ -42,6 +42,9 @@ func commitBriefingToolSpec() ToolSpec {
 					"group_key":         strProp("Normalized group key (e.g. slack channel/DM key or inbox_review)"),
 					"group_label":       strProp("Readable group heading (e.g. Slack · #eng, Inbox Review)"),
 					"urgency":           strProp("action | fyi"),
+					"ttl_hours":         intProp("Optional FYI expiry TTL in hours (1-168)"),
+					"expires_at":        strProp("Optional RFC3339 FYI expiry timestamp"),
+					"expiry_condition":  strProp("Optional short condition describing when FYI auto-clears"),
 					"resolution_reason": strProp("Concrete evidence explaining why outcome=resolved"),
 					"wait_for":          strProp("What event/reply to wait for when outcome=defer"),
 					"defer_minutes":     intProp("Defer duration in minutes when outcome=defer (15-1440)"),
@@ -61,6 +64,9 @@ type briefingToolUpdateItem struct {
 	GroupKey         string `json:"group_key"`
 	GroupLabel       string `json:"group_label"`
 	Urgency          string `json:"urgency"`
+	TTLHours         int    `json:"ttl_hours"`
+	ExpiresAt        string `json:"expires_at"`
+	ExpiryCondition  string `json:"expiry_condition"`
 	ResolutionReason string `json:"resolution_reason"`
 	WaitFor          string `json:"wait_for"`
 	DeferMinutes     int    `json:"defer_minutes"`
@@ -234,6 +240,8 @@ func (e *Engine) commitBriefingActiveItem(
 		state = "proactive_ready"
 	}
 	nextCheck := computeBriefingNextCheckAt(now, cur.BriefingCheckCount+1, state)
+	effUrg := cmp.Or(strings.ToLower(strings.TrimSpace(u.Urgency)), strings.ToLower(strings.TrimSpace(cur.BriefingUrgency)))
+	isAction := outcome == "needs_input" || isDigestItemBriefingAction(DigestItem{Severity: cur.Severity, BriefingUrgency: effUrg})
 	upd := TriageDigestUpdate{
 		Status:                  DigestStatusNotified,
 		BriefingLine:            u.BriefLine,
@@ -242,6 +250,7 @@ func (e *Engine) commitBriefingActiveItem(
 		BriefingGroupKey:        normalizeLLMGroupKey(u.GroupKey),
 		BriefingGroupLabel:      u.GroupLabel,
 		BriefingUrgency:         u.Urgency,
+		ClearBriefingExpiry:     isAction,
 		BriefingNextCheckAt:     nextCheck,
 		IncrementCheckCount:     true,
 		BriefingState:           state,
@@ -250,6 +259,16 @@ func (e *Engine) commitBriefingActiveItem(
 		ReadSource:              cmp.Or(cur.ReadSource, "triage"),
 		DispositionReason:       "briefing_worker_" + cmp.Or(outcome, "update"),
 		NowISO:                  nowISO,
+	}
+	if !isAction {
+		if strings.TrimSpace(u.ExpiresAt) != "" || u.TTLHours > 0 {
+			upd.BriefingExpiresAt = resolveNewBriefingFYIExpiry(normalizeBriefingCategory(*cur), now, u.ExpiresAt, u.TTLHours)
+		} else if strings.TrimSpace(cur.BriefingExpiresAt) == "" {
+			upd.BriefingExpiresAt = resolveNewBriefingFYIExpiry(normalizeBriefingCategory(*cur), now, "", 0)
+		}
+		if cond := strings.TrimSpace(u.ExpiryCondition); cond != "" {
+			upd.BriefingExpiryCondition = truncateText(cond, 120)
+		}
 	}
 	if upd.BriefingLine != "" || upd.Summary != "" || upd.BriefingGroupLabel != "" {
 		upd = e.enrichBriefingUpdateSlackNames(ctx, *cur, upd)
@@ -495,7 +514,14 @@ func (e *Engine) buildBriefingWorkerContext(ctx context.Context, items []DigestI
 			"suggested_action":  it.BriefingSuggestedAction,
 			"event_count":       it.EventCount,
 			"check_count":       it.BriefingCheckCount,
+			"urgency":           cmp.Or(strings.TrimSpace(it.BriefingUrgency), "fyi"),
 			"updated_at":        it.UpdatedAt,
+		}
+		if it.BriefingExpiresAt != "" {
+			entry["expires_at"] = it.BriefingExpiresAt
+		}
+		if it.BriefingExpiryCondition != "" {
+			entry["expiry_condition"] = it.BriefingExpiryCondition
 		}
 		if len(it.Bindings) > 0 {
 			entry["bindings"] = it.Bindings
@@ -554,7 +580,7 @@ func (e *Engine) EnqueueBriefingWorkerJob(ctx context.Context, items []DigestIte
 
 Rules:
 1. Write a crisp single-sentence headline ("brief_line", <=100 chars, plain readable names — never raw Slack C/U IDs) plus full detail in "summary".
-2. Only choose outcome="resolved" when concrete evidence proves the item is complete (owner replied, PR merged, inbox item filed, session finished). NEVER close items merely for age.
+2. Only choose outcome="resolved" when concrete evidence proves the item is complete (owner replied, PR merged, inbox item filed, session finished). NEVER close action items merely for age; for FYI items you may set or shorten ttl_hours / expiry_condition when time-bounded.
 3. For unresolved proactive items (e.g. trip planning, pending review, open asks), keep them active with outcome="update" or "needs_input" and provide a concrete "suggested_action".
 4. Before finishing, call %s once with one update entry per listed digest_id using its exact expected_revision.
 

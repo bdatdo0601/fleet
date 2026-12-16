@@ -33,7 +33,7 @@
   let board = $state<LiveBriefingBoard>({
     items: [],
     counts: { total: 0, action: 0, fyi: 0, deferred: 0 },
-    max_items: 12,
+    max_items: 24,
     recheck_policy: "active",
   });
 
@@ -69,7 +69,8 @@
     board = {
       items,
       counts,
-      max_items: next?.max_items || 12,
+      max_items: next?.max_items || 24,
+      fyi_ttl_hours: next?.fyi_ttl_hours,
       recheck_policy: next?.recheck_policy || "active",
       last_sweep_at: next?.last_sweep_at || "",
     };
@@ -294,7 +295,7 @@
       <div class="text-xs text-text-soft py-4 text-center">Loading live briefing…</div>
     {:else if board.items.length === 0}
       <div class="text-xs text-text-soft border border-dashed border-border rounded-[10px] px-3 py-4 text-center">
-        All clear — no active briefings. Active items stay live until resolved · Auto-checked by background workers.
+        All clear — no active briefings. Action items stay live until resolved · FYI items clear automatically.
       </div>
     {:else if partition.mode === "flat"}
       {#each partition.flatItems as item (item.digest_id)}

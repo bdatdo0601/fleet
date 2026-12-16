@@ -505,6 +505,12 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 			briefState = "proactive_ready"
 		}
 		nextCheckAt := computeBriefingNextCheckAt(now, 0, briefState)
+		isAction := urgency == "action" || isDigestItemBriefingAction(DigestItem{Severity: g.Item.Severity, BriefingUrgency: urgency})
+		var expiresAt, expiryCond string
+		if !isAction {
+			expiresAt = resolveNewBriefingFYIExpiry(normalizeBriefingCategory(g.Item), now, "", g.Decision.TTLHours)
+			expiryCond = truncateText(strings.TrimSpace(g.Decision.ExpiryCondition), 120)
+		}
 		updated, committed, cErr := e.store.CommitDigestTriageDecision(g.Item.ID, g.Item.Revision, TriageDigestUpdate{
 			Status:                  DigestStatusNotified,
 			SuggestedChannel:        chID,
@@ -515,6 +521,9 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 			BriefingGroupKey:        groupKey,
 			BriefingGroupLabel:      groupLabel,
 			BriefingUrgency:         urgency,
+			BriefingExpiresAt:       expiresAt,
+			BriefingExpiryCondition: expiryCond,
+			ClearBriefingExpiry:     isAction,
 			BriefingLine:            briefLine,
 			BriefingSuggestedAction: suggestedAction,
 			BriefingNextCheckAt:     nextCheckAt,
@@ -539,7 +548,7 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 	if len(committedGroup) == 0 {
 		return 0, false, NotificationDecision{}, "", ""
 	}
-	_, _ = e.store.PruneLiveBriefingBoard(now)
+	e.PruneLiveBriefingBoard(now)
 	trusted := committedGroup[0].Item.IsTrusted()
 	hasUrgent := triageGroupHasUrgentCard(committedGroup)
 

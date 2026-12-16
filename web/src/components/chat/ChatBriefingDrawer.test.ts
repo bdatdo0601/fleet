@@ -224,7 +224,7 @@ describe('ChatBriefingDrawer', () => {
     });
 
     await screen.findByText(
-      'All clear — no active briefings. Active items stay live until resolved · Auto-checked by background workers.'
+      'All clear — no active briefings. Action items stay live until resolved · FYI items clear automatically.'
     );
     expect(onBadgeChange).toHaveBeenLastCalledWith({ count: 0, actionCount: 0 });
   });
@@ -322,5 +322,88 @@ describe('ChatBriefingDrawer', () => {
     });
 
     expect(await screen.findByText('PR #217 needs review')).toBeTruthy();
+  });
+
+  it('displays FYI expiry hints and refreshes when SSE signals briefing pruning', async () => {
+    const now = Date.now();
+    const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    let boardItems = [
+      {
+        digest_id: 'lb-act-keep',
+        category: 'github',
+        severity: 'warn',
+        subject: 'github:fleet/app#12',
+        title: 'Action card without expiry',
+        brief_line: 'Needs review on PR #12',
+        summary: 'Review requested on PR #12.',
+        channel_id: 'work',
+        group_key: 'repo:fleet/app',
+        group_label: 'app',
+        urgency: 'action',
+        expires_at: iso(60 * 60_000),
+        event_count: 1,
+        created_at: iso(-5 * 60_000),
+        updated_at: iso(-5 * 60_000),
+      },
+      {
+        digest_id: 'lb-fyi-exp',
+        category: 'infra',
+        severity: 'info',
+        subject: 'infra:deploy-1',
+        title: 'Staging rollout started',
+        brief_line: 'Staging rollout started for v2',
+        summary: 'Rolling out v2 to staging.',
+        channel_id: 'general',
+        group_key: 'infra:deploy-1',
+        group_label: 'Infra',
+        urgency: 'fyi',
+        expires_at: iso(45 * 60_000),
+        expiry_condition: 'Deploy finishes',
+        event_count: 1,
+        created_at: iso(-2 * 60_000),
+        updated_at: iso(-2 * 60_000),
+      },
+    ];
+
+    testServer.use(
+      http.get('/v1/assistant/briefing', () =>
+        HttpResponse.json({
+          items: boardItems,
+          counts: {
+            total: boardItems.length,
+            action: boardItems.filter((it) => it.urgency === 'action').length,
+            fyi: boardItems.filter((it) => it.urgency !== 'action').length,
+            deferred: 0,
+          },
+          max_items: 24,
+          fyi_ttl_hours: 24,
+          recheck_policy: 'active',
+        })
+      )
+    );
+
+    render(ChatBriefingDrawer, {
+      props: { active: true },
+    });
+
+    await screen.findByText('Staging rollout started for v2');
+    expect(screen.getAllByText('exp 45m')).toHaveLength(1);
+    expect(screen.queryByText('exp 1h')).toBeNull();
+
+    await fireEvent.click(screen.getByText('Staging rollout started for v2'));
+    await screen.findByText(/auto-clears: Deploy finishes/);
+
+    boardItems = boardItems.filter((it) => it.digest_id !== 'lb-fyi-exp');
+    window.dispatchEvent(
+      new CustomEvent('fleet-sse', {
+        detail: { type: 'attention_updated', data: { kind: 'briefing_pruned', count: 1 } },
+      })
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByText('Staging rollout started for v2')).toBeNull();
+    });
+    expect(screen.getByText('Needs review on PR #12')).toBeTruthy();
   });
 });

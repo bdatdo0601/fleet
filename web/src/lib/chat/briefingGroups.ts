@@ -25,6 +25,8 @@ export interface BriefingItem {
   ignore_item_target: string;
   ignore_source_target: string;
   hold_until: string;
+  expires_at: string;
+  expiry_condition: string;
 }
 
 export interface BriefingGroup {
@@ -285,6 +287,8 @@ export function decodeBriefingItem(
     ignore_item_target: getStringProp(raw, 'ignore_item_target'),
     ignore_source_target: getStringProp(raw, 'ignore_source_target'),
     hold_until: override?.hold_until ?? getStringProp(raw, 'hold_until'),
+    expires_at: getStringProp(raw, 'expires_at'),
+    expiry_condition: getStringProp(raw, 'expiry_condition'),
   } satisfies BriefingItem;
 }
 
@@ -449,6 +453,8 @@ export function liveItemToBriefingItem(item: LiveBriefingItem) {
     ignore_item_target: textOrEmpty(item.ignore_item_target),
     ignore_source_target: textOrEmpty(item.ignore_source_target),
     hold_until: '',
+    expires_at: textOrEmpty(item.expires_at),
+    expiry_condition: textOrEmpty(item.expiry_condition),
   } satisfies BriefingItem;
 }
 

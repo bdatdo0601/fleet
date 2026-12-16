@@ -73,11 +73,12 @@ func (e *Engine) syncBriefingsOnTopicClosed(ctx context.Context, topicID, closed
 	if e == nil || e.store == nil || strings.TrimSpace(topicID) == "" {
 		return
 	}
+	nowISO := formatTimerUTC(time.Now().UTC())
+	defer e.autoResolveBriefingForClosedTopic(topicID, closedStatus, nowISO)
 	digestIDs, err := e.store.ListActiveBriefingIDsForTopic(topicID)
 	if err != nil || len(digestIDs) == 0 {
 		return
 	}
-	nowISO := formatTimerUTC(time.Now().UTC())
 	reason := "Linked topic closed"
 	if strings.TrimSpace(closedStatus) != "" {
 		reason = "Linked topic marked " + strings.TrimSpace(closedStatus)

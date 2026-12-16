@@ -200,3 +200,75 @@ func (e *Engine) cancelMatchedDigestForConversation(ev events.Event, matched *Di
 	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "digest", "id": matched.ID}})
 	return true
 }
+
+func briefingItemMatchesClosedTopic(it DigestItem, top *Topic, bindings []TopicBinding) bool {
+	if top == nil || strings.TrimSpace(it.EscalatedTopicID) != "" || isDigestItemBriefingAction(it) {
+		return false
+	}
+	if sid := strings.TrimSpace(it.SessionID); sid != "" {
+		for _, activeSID := range top.ActiveSessions {
+			if strings.EqualFold(strings.TrimSpace(activeSID), sid) {
+				return true
+			}
+		}
+	}
+	if gk := strings.TrimSpace(top.GroupKey); gk != "" && strings.Contains(gk, ":") {
+		if detGK := deriveDeterministicGroupKey(it); detGK != "" && strings.EqualFold(detGK, gk) {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(it.BriefingGroupKey), gk) {
+			return true
+		}
+	}
+	for _, tb := range bindings {
+		if tb.Subject != "" && strings.EqualFold(strings.TrimSpace(tb.Subject), strings.TrimSpace(it.Subject)) {
+			return true
+		}
+		hasThreadOrDM := tb.ThreadTS != "" || strings.EqualFold(strings.TrimSpace(tb.ChannelType), "im")
+		if tb.ChannelID != "" && hasThreadOrDM && matchActiveBriefingConversation(it, tb.Provider, tb.ChannelID, tb.ThreadTS) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) autoResolveBriefingForClosedTopic(topicID, closedStatus, nowISO string) {
+	cleanTopicID := strings.TrimSpace(topicID)
+	if e == nil || e.store == nil || cleanTopicID == "" {
+		return
+	}
+	top, err := e.store.GetTopic(cleanTopicID)
+	if err != nil || top == nil {
+		return
+	}
+	bindings, _ := e.store.ListTopicBindings(top.ID)
+	note := "Linked topic closed"
+	if st := strings.TrimSpace(closedStatus); st != "" {
+		note = "Linked topic marked " + st
+	}
+	resolvedIDs, rErr := e.store.AutoResolveActiveBriefingItemsReturningIDs(
+		func(it DigestItem) bool {
+			if !briefingItemMatchesClosedTopic(it, top, bindings) {
+				return false
+			}
+			ongoing, oErr := e.store.ListOngoingTopicIDsForBriefing(it.ID)
+			return oErr == nil && len(ongoing) == 0
+		},
+		"topic_closed",
+		note,
+		nowISO,
+	)
+	if rErr != nil || len(resolvedIDs) == 0 {
+		return
+	}
+	e.publishEvent(StreamEvent{
+		Type:      "digest_updated",
+		ChannelID: top.ChannelID,
+		TopicID:   top.ID,
+		Data:      map[string]any{"action": "topic_closed", "topic_id": top.ID, "count": len(resolvedIDs)},
+	})
+	e.publishEvent(StreamEvent{
+		Type: "attention_updated",
+		Data: map[string]any{"kind": "briefing", "action": "auto_resolved", "topic_id": top.ID, "count": len(resolvedIDs)},
+	})
+}
