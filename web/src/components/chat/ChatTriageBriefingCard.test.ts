@@ -105,6 +105,7 @@ describe('ChatTriageBriefingCard', () => {
               category: 'slack',
               severity: 'info',
               title: 'Team lunch thread',
+              ignore_item_target: 'slack:team:lunch:123',
               summary: 'Picking spot for Friday.',
               status: 'open',
               channel_id: 'general',
@@ -146,7 +147,7 @@ describe('ChatTriageBriefingCard', () => {
     await fireEvent.click(slugBtn);
     expect(onFocusTopic).toHaveBeenCalledTimes(2);
 
-    const ignoreBtns = screen.getAllByRole('button', { name: 'Mute source' });
+    const ignoreBtns = screen.getAllByRole('button', { name: 'Mute this item' });
     expect(ignoreBtns).toHaveLength(1);
     await fireEvent.click(ignoreBtns[0]);
 
@@ -157,7 +158,7 @@ describe('ChatTriageBriefingCard', () => {
       id: 'dg-brief-2',
       action: 'ignore_events',
       message_id: 901,
-      scope: 'source',
+      scope: 'item',
       on_timeout: undefined,
     });
     await screen.findByText('Ignored');

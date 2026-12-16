@@ -82,7 +82,7 @@ func findCoalesceTargetTx(tx *sql.Tx, item DigestItem, nowISO string) (DigestIte
 			return DigestItem{}, false, err
 		}
 	}
-	if item.Subject != "" {
+	if item.Subject != "" && !sharedSubject(item.Subject) && !isScopedTrace(item.TraceKey) {
 		existing, err := scanDigestItem(tx.QueryRow(
 			`SELECT `+digestSelectCols+` FROM assistant_digest_items
 			 WHERE read_at = '' AND status = 'open' AND category = ? AND subject = ?

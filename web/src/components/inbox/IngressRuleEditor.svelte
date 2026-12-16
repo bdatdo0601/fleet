@@ -150,6 +150,16 @@
             </div>
           </div>
 
+          {#if rule.sink === "noise" && rule.confirmed_stream && rule.match_query === `type:${rule.confirmed_stream}`}
+            <p class="text-xs text-danger-text wrap-anywhere">
+              Entire stream · {rule.confirmed_stream} across all accounts, including urgent alerts.
+            </p>
+          {:else if rule.sink === "noise" && rule.mute_pattern}
+            <p class="text-xs text-text-muted wrap-anywhere">
+              Fleet may also quiet similar updates from the same sender · {rule.mute_pattern}
+            </p>
+          {/if}
+
           <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-2 min-w-0 [&>*]:min-w-0">
             <Field label="Rule Name">
               {#snippet children(id)}

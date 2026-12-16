@@ -437,6 +437,7 @@ describe('InboxView integration', () => {
       {
         id: 'dig-mute',
         title: 'Cron Health Digest',
+        ignore_item_target: 'cron:backup',
         summary: 'All backups succeeded',
         source: 'infra',
         updated_at: nowIso,
@@ -584,11 +585,11 @@ describe('InboxView integration', () => {
     }
 
     expect(within(muteCard).queryByRole('button', { name: 'Dismiss' })).toBeNull();
-    await fireEvent.click(within(muteCard).getByRole('button', { name: 'Mute source' }));
+    await fireEvent.click(within(muteCard).getByRole('button', { name: 'Mute this item' }));
 
     const ignoreReq = await muteDigestSignal.promise;
-    expect(ignoreReq).toMatchObject({ action: 'ignore_events', hours: 4, scope: 'source' });
-    await screen.findByText('Muted all matching events for 4h');
+    expect(ignoreReq).toMatchObject({ action: 'ignore_events', hours: 24, scope: 'item' });
+    await screen.findByText('Muted this item for 24h');
     await waitFor(() => {
       expect(screen.queryByText('Cron Health Digest')).toBeNull();
     });

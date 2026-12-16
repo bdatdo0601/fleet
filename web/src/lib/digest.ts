@@ -1,3 +1,4 @@
+import { appStore } from './stores/app.svelte';
 import type { BadgeVariant, DigestItem } from './types';
 
 export type DigestStreamFilter =
@@ -8,37 +9,25 @@ export type DigestStreamFilter =
   | 'handled'
   | 'noise';
 
-export type DigestIgnoreScope = 'item' | 'source' | 'briefing_only';
+export type DigestIgnoreScope = 'item' | 'source' | 'briefing_only' | `stream:${string}`;
 
-export function describeDigestIgnoreTargets(input: {
-  category?: string;
-  subject?: string;
-  itemTarget?: string;
-  sourceTarget?: string;
-}) {
-  const cat = (input.category || '').trim().toLowerCase();
-  const subj = (input.subject || '').trim();
-  let sourceTarget = (input.sourceTarget || '').trim();
+export async function confirmStreamMute(
+  target: string,
+  hours: number,
+  apply: (scope: DigestIgnoreScope) => void | Promise<void>
+) {
+  const duration = hours ? `for ${hours} hours` : 'until you unmute it';
 
-  if (!sourceTarget) {
-    const parts = subj.split(':');
+  const confirmed = await appStore.confirmDialog(
+    'Mute entire event stream?',
+    `Fleet will hide every ${target} event across all accounts, senders and conversations ${duration}. This includes urgent alerts and new requests. Other event types stay active.`,
+    hours ? `Mute stream for ${hours}h` : 'Mute stream forever',
+    true
+  );
 
-    if (parts.length >= 3 && cat && parts[0].toLowerCase() === cat) {
-      sourceTarget = `${parts[0]}:${parts[1]}:${parts[2]}*`;
-    } else if (subj && subj.toLowerCase() !== cat) {
-      sourceTarget = subj;
-    } else {
-      sourceTarget = `${cat || 'other'}.*`;
-    }
+  if (confirmed) {
+    await apply(`stream:${target}`);
   }
-
-  let itemTarget = (input.itemTarget || '').trim();
-
-  if (!itemTarget && subj && subj.toLowerCase() !== sourceTarget.toLowerCase()) {
-    itemTarget = subj;
-  }
-
-  return { itemTarget, sourceTarget };
 }
 
 export interface DigestDispositionBadge {

@@ -23,6 +23,7 @@ export interface BriefingItem {
   group_label: string;
   urgency: string;
   ignore_item_target: string;
+  ignore_stream_target?: string;
   ignore_source_target: string;
   hold_until: string;
   expires_at: string;
@@ -163,6 +164,10 @@ function normalizeGroupFields(raw: {
   let groupKey = raw.groupKey.trim();
   let groupLabel = raw.groupLabel.trim();
 
+  if (groupKey === 'triage-review') {
+    return { category, groupKey, groupLabel: 'Needs review' };
+  }
+
   if (isInboxReviewItem(titleLower, category.toLowerCase(), groupKey.toLowerCase())) {
     return {
       category: 'inbox_review',
@@ -285,6 +290,7 @@ export function decodeBriefingItem(
     group_label: norm.groupLabel,
     urgency: getStringProp(raw, 'urgency'),
     ignore_item_target: getStringProp(raw, 'ignore_item_target'),
+    ignore_stream_target: getStringProp(raw, 'ignore_stream_target'),
     ignore_source_target: getStringProp(raw, 'ignore_source_target'),
     hold_until: override?.hold_until ?? getStringProp(raw, 'hold_until'),
     expires_at: getStringProp(raw, 'expires_at'),
@@ -451,6 +457,7 @@ export function liveItemToBriefingItem(item: LiveBriefingItem) {
     group_label: norm.groupLabel || 'Updates',
     urgency: item.urgency || 'fyi',
     ignore_item_target: textOrEmpty(item.ignore_item_target),
+    ignore_stream_target: textOrEmpty(item.ignore_stream_target),
     ignore_source_target: textOrEmpty(item.ignore_source_target),
     hold_until: '',
     expires_at: textOrEmpty(item.expires_at),

@@ -364,10 +364,9 @@
           />
           <IgnoreEventsButton
             disabled={busy}
-            category={item.category}
-            subject={item.subject}
             itemTarget={item.ignore_item_target}
             sourceTarget={item.ignore_source_target}
+            streamTarget={item.ignore_stream_target}
             onIgnore={(hours, scope) => {
               void runAction(item, "ignore_events", { hours, scope });
             }}

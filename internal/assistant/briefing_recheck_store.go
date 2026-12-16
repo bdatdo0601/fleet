@@ -22,14 +22,14 @@ func (e *Engine) resolveOpenDigestsAsHandled(
 		if !match(it) {
 			continue
 		}
-		if _, uErr := e.store.UpdateDigestItemTriage(it.ID, TriageDigestUpdate{
+		if _, committed, uErr := e.store.CommitDigestTriageDecision(it.ID, it.Revision, TriageDigestUpdate{
 			Status:             DigestStatusHandled,
 			TriageNote:         reasonText,
 			ReviewedEventCount: it.EventCount,
 			ReadSource:         readSource,
 			DispositionReason:  reason,
 			NowISO:             nowISO,
-		}); uErr == nil {
+		}); uErr == nil && committed {
 			resolved++
 			_, _ = e.store.RecordEventDecision(EventDecision{
 				DigestID:  it.ID,
@@ -58,8 +58,8 @@ func (e *Engine) resolveOpenDigestBySession(ctx context.Context, sid, note strin
 	nowISO := formatTimerUTC(now.UTC())
 	resolvedBriefingIDs, _ := e.store.AutoResolveActiveBriefingItemsReturningIDs(
 		func(it DigestItem) bool {
-			return strings.EqualFold(strings.TrimSpace(it.SessionID), cleanSID) ||
-				strings.EqualFold(strings.TrimSpace(it.Subject), cleanSID)
+			return !needsFollowUp(it) && (strings.EqualFold(strings.TrimSpace(it.SessionID), cleanSID) ||
+				strings.EqualFold(strings.TrimSpace(it.Subject), cleanSID))
 		},
 		"agent_transition",
 		cmp.Or(strings.TrimSpace(note), "Agent session transitioned"),
@@ -79,8 +79,8 @@ func (e *Engine) resolveOpenDigestBySession(ctx context.Context, sid, note strin
 	n := e.resolveOpenDigestsAsHandled(
 		items,
 		func(it DigestItem) bool {
-			return strings.EqualFold(strings.TrimSpace(it.SessionID), cleanSID) ||
-				strings.EqualFold(strings.TrimSpace(it.Subject), cleanSID)
+			return !needsFollowUp(it) && (strings.EqualFold(strings.TrimSpace(it.SessionID), cleanSID) ||
+				strings.EqualFold(strings.TrimSpace(it.Subject), cleanSID))
 		},
 		note,
 		"Agent session transitioned",
@@ -202,7 +202,7 @@ func (e *Engine) cancelMatchedDigestForConversation(ev events.Event, matched *Di
 }
 
 func briefingItemMatchesClosedTopic(it DigestItem, top *Topic, bindings []TopicBinding) bool {
-	if top == nil || strings.TrimSpace(it.EscalatedTopicID) != "" || isDigestItemBriefingAction(it) {
+	if top == nil || strings.TrimSpace(it.EscalatedTopicID) != "" || isDigestItemBriefingAction(it) || needsFollowUp(it) {
 		return false
 	}
 	if sid := strings.TrimSpace(it.SessionID); sid != "" {

@@ -354,8 +354,8 @@ func TestDigestLedgerReadReceiptsPaginationAndMute(t *testing.T) {
 		t.Fatal("expected muted digest item to be marked handled")
 	}
 	mutes := eng.ListEventMutes(time.Now().UTC())
-	if !eventMatchesMutes(events.Event{Type: "slack.message", Subject: "slack:work:C999:1700000099.2"}, mutes) {
-		t.Fatalf("expected mute rule derived from Slack subject to match subsequent channel events, rules=%+v", mutes)
+	if !eventMatchesMutes(events.Event{Type: "slack.message", Subject: "slack:work:C999:1700000000.1"}, mutes) {
+		t.Fatalf("expected mute rule derived from Slack subject to match the original thread, rules=%+v", mutes)
 	}
 
 	// 5. Cursor pagination across handled items + 90-day pruning.

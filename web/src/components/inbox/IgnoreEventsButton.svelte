@@ -1,14 +1,13 @@
 <script lang="ts">
-  import { type DigestIgnoreScope, describeDigestIgnoreTargets } from "../../lib/digest";
+  import { confirmStreamMute, type DigestIgnoreScope } from "../../lib/digest";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
 
   interface Props {
     disabled?: boolean;
     label?: string;
-    category?: string;
-    subject?: string;
     itemTarget?: string;
     sourceTarget?: string;
+    streamTarget?: string;
     size?: "sm" | "xs";
     align?: "left" | "right";
     onIgnore: (hours: number, scope?: DigestIgnoreScope) => Promise<void> | void;
@@ -17,100 +16,74 @@
   let {
     disabled = false,
     label = "",
-    category = "",
-    subject = "",
     itemTarget = "",
     sourceTarget = "",
+    streamTarget = "",
     size = "sm",
     align = "left",
     onIgnore,
   }: Props = $props();
 
-  const targets = $derived(
-    describeDigestIgnoreTargets({
-      category,
-      subject,
-      itemTarget,
-      sourceTarget,
-    }),
-  );
-
-  const primaryLabel = $derived(label || (targets.itemTarget ? "Mute this item" : "Mute source"));
-
-  const menuHeader = $derived(
-    targets.itemTarget
-      ? `Scope: ${targets.itemTarget} (source: ${targets.sourceTarget})`
-      : `Global filter: ${targets.sourceTarget}`,
-  );
-
   const items = $derived.by(() => {
-    const entries: ActionSplitItem[] = [];
+    const entries: ActionSplitItem[] = itemTarget ? [
+      {
+        id: "mute-item-24h",
+        label: "Mute this item (24h)",
+        description: `Mute ${itemTarget} for 24 hours`,
+        onSelect: () => onIgnore(24, "item"),
+      },
+      {
+        id: "mute-item-forever",
+        label: "Mute this item forever",
+        description: `Permanently mute ${itemTarget}`,
+        variant: "danger",
+        onSelect: () => onIgnore(0, "item"),
+      },
+    ] : [];
 
-    if (targets.itemTarget) {
+    if (sourceTarget && sourceTarget !== itemTarget) {
       entries.push(
         {
-          id: "mute-item-24h",
-          label: "Mute this item (24h)",
-          description: `Drop future events for ${targets.itemTarget} only`,
-          onSelect: () => onIgnore(24, "item"),
+          id: "briefing-only-24h",
+          label: "Briefing only for source (24h)",
+          description: `Keep ${sourceTarget} in scheduled briefings for 24 hours`,
+          onSelect: () => onIgnore(24, "briefing_only"),
         },
         {
-          id: "mute-item-forever",
-          label: "Mute this item forever",
-          description: `Permanently drop events for ${targets.itemTarget} only`,
-          onSelect: () => onIgnore(0, "item"),
+          id: "mute-channel-24h",
+          label: "Mute entire channel (24h)",
+          description: `Mute all threads in ${sourceTarget} for 24 hours`,
+          variant: "danger",
+          onSelect: () => onIgnore(24, "source"),
         },
       );
     }
 
-    entries.push(
-      {
-        id: "briefing-only-24h",
-        label: "Briefing only for source (24h)",
-        description: `Stop immediate alerts for ${targets.sourceTarget}; include in scheduled briefings`,
-        onSelect: () => onIgnore(24, "briefing_only"),
-      },
-      {
-        id: "mute-source-4h",
-        label: "Mute all matching events (4h)",
-        description: `Global Ingress noise rule: drop all ${targets.sourceTarget} events for 4h`,
-        onSelect: () => onIgnore(4, "source"),
-      },
-      {
-        id: "mute-source-24h",
-        label: "Mute all matching events (24h)",
-        description: `Global Ingress noise rule: drop all ${targets.sourceTarget} events for 24h`,
-        onSelect: () => onIgnore(24, "source"),
-      },
-      {
-        id: "mute-source-forever",
-        label: "Mute all matching events forever",
-        description: `Global Ingress noise rule: permanently drop all ${targets.sourceTarget} events`,
-        variant: "danger",
-        onSelect: () => onIgnore(0, "source"),
-      },
-    );
+    if (streamTarget) {
+      for (const hours of [24, 0]) {
+        entries.push({
+          id: `mute-stream-${hours}`,
+          label: hours ? "Mute entire stream (24h)…" : "Mute entire stream forever…",
+          description: `All accounts and senders · ${streamTarget}`,
+          variant: "danger",
+          onSelect: () => confirmStreamMute(streamTarget, hours, (scope) => onIgnore(hours, scope)),
+        });
+      }
+    }
 
     return entries;
   });
-
-  function handlePrimary() {
-    if (targets.itemTarget) {
-      void onIgnore(24, "item");
-
-      return;
-    }
-
-    void onIgnore(4, "source");
-  }
 </script>
 
-<ActionSplitButton
-  label={primaryLabel}
-  {size}
-  {align}
-  {disabled}
-  {menuHeader}
-  {items}
-  onPrimary={handlePrimary}
-/>
+{#if itemTarget || streamTarget}
+  <ActionSplitButton
+    label={itemTarget ? label || "Mute this item" : "Mute entire stream…"}
+    {size}
+    {align}
+    {disabled}
+    menuHeader={itemTarget ? `Mute target · ${itemTarget}` : `Event type · ${streamTarget}`}
+    title="Item mutes can also quiet similar routine updates from the same sender."
+    {items}
+    onPrimary={() => itemTarget ? onIgnore(24, "item") : confirmStreamMute(streamTarget, 24, (scope) => onIgnore(24, scope))}
+  />
+{/if}

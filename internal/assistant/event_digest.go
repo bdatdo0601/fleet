@@ -43,6 +43,9 @@ func normalizeDigestStatus(raw string) string {
 
 // DigestItem represents a coalesced background digest ledger entry surfaced in the Inbox modal for user review or escalation.
 type DigestItem struct {
+	IgnoreStreamTarget      string              `json:"ignore_stream_target,omitempty"`
+	IgnoreItemTarget        string              `json:"ignore_item_target,omitempty"`
+	IgnoreSourceTarget      string              `json:"ignore_source_target,omitempty"`
 	ID                      string              `json:"id"`
 	Category                string              `json:"category"`
 	SuggestedChannel        string              `json:"suggested_channel"`
@@ -124,11 +127,14 @@ type DigestPage struct {
 const digestSelectCols = `id, category, suggested_channel, subject, trace_key, title, summary, bullets_json, event_ids_json,
 	event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason,
 	trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, briefing_expiry_condition, briefing_line, briefing_suggested_action, briefing_next_check_at, briefing_check_count, briefing_state, bindings_json, untrusted_events_json,
-	triage_tier, first_unreviewed_at, settle_until, revision, reviewed_revision, created_at, updated_at`
+	triage_tier, first_unreviewed_at, settle_until, revision, reviewed_revision, created_at, updated_at,
+	(SELECT CASE WHEN min(event_type)=max(event_type) THEN min(event_type) ELSE '' END
+	 FROM assistant_digest_events WHERE digest_id=assistant_digest_items.id)`
 
 func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error) {
 	var d DigestItem
 	var bulletsJSON, eventIDsJSON, bindingsJSON, untrustedEvJSON string
+	var stream sql.NullString
 	var trustedInt int
 	if err := scanner.Scan(
 		&d.ID, &d.Category, &d.SuggestedChannel, &d.Subject, &d.TraceKey, &d.Title, &d.Summary,
@@ -136,7 +142,7 @@ func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error)
 		&d.Status, &d.ReadAt, &d.ReadSource, &d.EscalatedChannel, &d.EscalatedTopicID,
 		&d.EscalatedInboxID, &d.DispositionReason,
 		&trustedInt, &d.ReviewedEventCount, &d.LastReviewedAt, &d.HoldUntil, &d.HoldCount, &d.DeferWaitFor, &d.DeferOnTimeout, &d.TriageNote, &d.BriefingMessageID, &d.BriefingGroupKey, &d.BriefingGroupLabel, &d.BriefingUrgency, &d.BriefingExpiresAt, &d.BriefingExpiryCondition, &d.BriefingLine, &d.BriefingSuggestedAction, &d.BriefingNextCheckAt, &d.BriefingCheckCount, &d.BriefingState, &bindingsJSON, &untrustedEvJSON,
-		&d.TriageTier, &d.FirstUnreviewedAt, &d.SettleUntil, &d.Revision, &d.ReviewedRevision, &d.CreatedAt, &d.UpdatedAt,
+		&d.TriageTier, &d.FirstUnreviewedAt, &d.SettleUntil, &d.Revision, &d.ReviewedRevision, &d.CreatedAt, &d.UpdatedAt, &stream,
 	); err != nil {
 		return DigestItem{}, err
 	}
@@ -152,6 +158,10 @@ func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error)
 		_ = json.Unmarshal([]byte(bindingsJSON), &d.Bindings)
 	}
 	d.UntrustedEvents = unmarshalUntrustedEventsJSON(untrustedEvJSON)
+	if streamTypeName.MatchString(stream.String) {
+		d.IgnoreStreamTarget = strings.ToLower(stream.String)
+	}
+	d.IgnoreItemTarget, d.IgnoreSourceTarget = deriveDigestIgnorePreviewTargets(d)
 	return d, nil
 }
 

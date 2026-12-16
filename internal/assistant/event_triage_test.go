@@ -398,7 +398,7 @@ func TestExecuteDigestActionAndBriefingSiblingIsolation(t *testing.T) {
 	_, _ = eng.store.UpsertDigestItem(DigestItem{ID: "dg-ign", Category: "slack", SuggestedChannel: "general", Subject: "slack:work:C2:99", Title: "Ignore Bots"})
 	if resIgn, err := eng.ExecuteDigestAction(t.Context(), "dg-ign", "ignore_events", "", "", msg.ID, 4); err != nil {
 		t.Fatalf("ignore_events failed: %v", err)
-	} else if rule, ok := resIgn["rule"].(EventMuteRule); !ok || rule.Subject != "slack:work:C2*" {
+	} else if rule, ok := resIgn["rule"].(EventMuteRule); !ok || rule.Subject != "slack:work:C2:99" {
 		t.Fatalf("expected ignore_events to create ingress mute rule, got res=%+v", resIgn)
 	}
 	decsIgn, _ := eng.store.ListEventDecisionsByDigest("dg-ign")
@@ -1495,7 +1495,7 @@ func TestTriageBriefingGroupingAndScopedActionsAndTopicDefer(t *testing.T) {
 	if items[0]["urgency"] != "action" || items[0]["group_key"] != "repo:fleet/app" || items[0]["group_label"] != "app" {
 		t.Fatalf("unexpected action item metadata: %+v", items[0])
 	}
-	if items[1]["ignore_item_target"] != "slack:T1:C9:msg1" || items[1]["ignore_source_target"] != "slack:T1:C9*" {
+	if items[1]["ignore_item_target"] != "slack:T1:C9:msg1" || items[1]["ignore_source_target"] != "slack:T1:C9:*" {
 		t.Fatalf("unexpected ignore targets on fyi item: %+v", items[1])
 	}
 

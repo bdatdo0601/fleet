@@ -35,15 +35,18 @@ const (
 
 // EventIngressRule defines an ordered deterministic rule evaluated against inbound events before default routing.
 type EventIngressRule struct {
-	ID         string `json:"id"`
-	Name       string `json:"name,omitempty"`
-	Enabled    *bool  `json:"enabled,omitempty"`
-	MatchQuery string `json:"match_query"`
-	Sink       string `json:"sink"` // noise | digest | escalate
-	ChannelID  string `json:"channel_id,omitempty"`
-	Priority   string `json:"priority,omitempty"`   // normal | urgent | immediate | fast | bursty | low
-	ExpiresAt  string `json:"expires_at,omitempty"` // Optional RFC3339 expiry (used by temporary mute/snooze rules)
-	Reason     string `json:"reason,omitempty"`
+	ConfirmedStream string `json:"confirmed_stream,omitempty"`
+	MutePattern     string `json:"mute_pattern,omitempty"`
+	MuteSenderKey   string `json:"mute_sender_key,omitempty"`
+	ID              string `json:"id"`
+	Name            string `json:"name,omitempty"`
+	Enabled         *bool  `json:"enabled,omitempty"`
+	MatchQuery      string `json:"match_query"`
+	Sink            string `json:"sink"` // noise | digest | escalate
+	ChannelID       string `json:"channel_id,omitempty"`
+	Priority        string `json:"priority,omitempty"`   // normal | urgent | immediate | fast | bursty | low
+	ExpiresAt       string `json:"expires_at,omitempty"` // Optional RFC3339 expiry (used by temporary mute/snooze rules)
+	Reason          string `json:"reason,omitempty"`
 }
 
 // EventTriageConfig configures the EDF Digest-first Triage sweep.
@@ -249,6 +252,10 @@ func normalizeIngressRules(rules []EventIngressRule) []EventIngressRule {
 		r.Enabled = cloneBoolPtr(r.Enabled, nil)
 		r.MatchQuery = strings.TrimSpace(r.MatchQuery)
 		r.Sink = normalizeIngressSink(r.Sink)
+		if r.Sink == IngressSinkNoise && sharedMuteQuery(r.MatchQuery) {
+			off := false
+			r.Enabled = &off
+		}
 		r.ChannelID = normalizeChannelIDValue(r.ChannelID)
 		r.ExpiresAt = strings.TrimSpace(r.ExpiresAt)
 		r.Reason = truncateText(strings.TrimSpace(r.Reason), 240)

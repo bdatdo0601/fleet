@@ -1,6 +1,9 @@
 import type { JsonObject } from './decode';
 
 export interface EventIngressRule {
+  confirmed_stream?: string;
+  mute_sender_key?: string;
+  mute_pattern?: string;
   id?: string;
   name?: string;
   enabled: boolean;
@@ -88,6 +91,7 @@ export interface LiveBriefingItem {
   group_label: string;
   urgency: string;
   ignore_item_target?: string;
+  ignore_stream_target?: string;
   ignore_source_target?: string;
   triage_note?: string;
   brief_line?: string;
@@ -110,6 +114,7 @@ export interface LiveBriefingCounts {
 }
 
 export interface LiveBriefingBoard {
+  morning?: string[];
   items: LiveBriefingItem[];
   counts: LiveBriefingCounts;
   max_items: number;

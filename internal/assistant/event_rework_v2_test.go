@@ -101,17 +101,17 @@ func TestTriageTransientRetryBackoffAndSeverityFallback(t *testing.T) {
 		}
 	}
 
-	// Attempt 3 hits retry budget and resolves deterministically by severity: error->investigate, info->handled.
+	// Attempt 3 hits retry budget and resolves deterministically by severity: error->investigate, info->review.
 	st3 := eng.RunTriageSweep(t.Context(), t0.Add(130*time.Second), TriageSweepOptions{Mode: "sweep"})
-	if st3.ReviewedCount != 2 || st3.InvestigatedCount != 1 || st3.HandledCount != 1 {
-		t.Fatalf("attempt 3: expected severity fallback resolution (1 investigate, 1 handled), got %+v", st3)
+	if st3.ReviewedCount != 2 || st3.InvestigatedCount != 1 || st3.DirectNotifiedCount != 1 {
+		t.Fatalf("attempt 3: expected severity fallback resolution (1 investigate, 1 review), got %+v", st3)
 	}
 	if attempts < 3 {
 		t.Fatalf("expected at least 3 LLM attempts before deterministic fallback, got %d", attempts)
 	}
 	gotErrFinal, _ := eng.store.GetDigestItem("dg-retry-err")
 	gotInfoFinal, _ := eng.store.GetDigestItem("dg-retry-info")
-	if gotErrFinal.Status != DigestStatusInvestigating || gotInfoFinal.Status != DigestStatusHandled {
+	if gotErrFinal.Status != DigestStatusInvestigating || gotInfoFinal.Status != DigestStatusNotified || gotInfoFinal.BriefingGroupKey != reviewGroup {
 		t.Fatalf("unexpected final statuses: err=%s info=%s", gotErrFinal.Status, gotInfoFinal.Status)
 	}
 }

@@ -3,6 +3,7 @@
   import { api } from "../../lib/api";
   import {
     type BriefingItem,
+    briefLineForItem,
     computeLiveBriefingCounts,
     formatBriefingSummaryText,
     liveItemToBriefingItem,
@@ -58,6 +59,7 @@
   );
 
   const normalizedItems = $derived(board.items.map(liveItemToBriefingItem));
+  const morningItems = $derived(normalizedItems.filter((item) => board.morning?.includes(item.digest_id)));
   const partition = $derived(partitionBriefingItems(normalizedItems));
 
   const summaryText = $derived(formatBriefingSummaryText(board.counts));
@@ -68,6 +70,7 @@
 
     board = {
       items,
+      morning: next?.morning,
       counts,
       max_items: next?.max_items || 24,
       fyi_ttl_hours: next?.fyi_ttl_hours,
@@ -289,6 +292,20 @@
   <div class="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 flex flex-col gap-2.5">
     {#if loadError}
       <AlertBanner variant="danger">{loadError}</AlertBanner>
+    {/if}
+
+    {#if morningItems.length > 0}
+      <section class="rounded-[10px] border border-border-subtle bg-surface-alt px-3 py-2 text-xs">
+        <h3 class="font-semibold text-text">Morning catch-up · {morningItems.length} overnight</h3>
+        <ul class="mt-1 list-disc pl-4 space-y-1 text-text-muted wrap-anywhere">
+          {#each morningItems.slice(0, 3) as item (item.digest_id)}
+            <li>{briefLineForItem(item)}</li>
+          {/each}
+        </ul>
+        {#if morningItems.length > 3}
+          <p class="mt-1 text-text-soft">{morningItems.length - 3} more below</p>
+        {/if}
+      </section>
     {/if}
 
     {#if loading && board.items.length === 0}

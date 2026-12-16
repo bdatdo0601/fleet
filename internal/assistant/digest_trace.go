@@ -228,7 +228,7 @@ func resolveDigestBatchSubjectAndTrace(cleanSubj string, evs []events.Event) (st
 			cleanSubj = conversationDigestSubject(conv, last)
 		}
 	}
-	if (cleanSubj == "" || strings.EqualFold(cleanSubj, "generic:gsuite")) && traceKey != "" {
+	if (cleanSubj == "" || sharedSubject(cleanSubj)) && traceKey != "" {
 		cleanSubj = traceKey
 	}
 	return cleanSubj, traceKey
@@ -259,6 +259,9 @@ func deriveEmailTraceKey(ev events.Event) string {
 }
 
 func deriveEventTraceKey(ev events.Event) string {
+	if key := workspaceTrace(ev); key != "" {
+		return key
+	}
 	if tid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["trace_id"]), strVal(ev.Payload["correlation_id"]))); tid != "" {
 		return truncateText("trace:"+strings.ToLower(tid), 200)
 	}
@@ -294,10 +297,18 @@ func deriveEventTraceKey(ev events.Event) string {
 		}
 	}
 	subj := strings.ToLower(strings.TrimSpace(ev.Subject))
-	if subj == "" || subj == "generic:gsuite" {
+	if subj == "" || sharedSubject(subj) {
 		return ""
 	}
 	return truncateText(evType+":"+subj, 200)
+}
+
+func loadMergeDigest(tx *sql.Tx, id, label string) (DigestItem, error) {
+	item, err := scanDigestItem(tx.QueryRow(`SELECT `+digestSelectCols+` FROM assistant_digest_items WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return DigestItem{}, newErr(fmt.Sprintf("%s digest %q not found", label, id), http.StatusNotFound)
+	}
+	return item, err
 }
 
 // MergeDigestItems coalesces sourceID into targetID inside one transaction, transferring raw events and briefing links.
@@ -320,21 +331,18 @@ func (s *Store) MergeDigestItems(sourceID, targetID, nowISO string) (DigestItem,
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	src, err := scanDigestItem(tx.QueryRow(`SELECT `+digestSelectCols+` FROM assistant_digest_items WHERE id = ?`, cleanSrc))
+	src, err := loadMergeDigest(tx, cleanSrc, "source")
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return DigestItem{}, newErr(fmt.Sprintf("source digest %q not found", cleanSrc), http.StatusNotFound)
-		}
 		return DigestItem{}, err
 	}
-	dst, err := scanDigestItem(tx.QueryRow(`SELECT `+digestSelectCols+` FROM assistant_digest_items WHERE id = ?`, cleanDst))
+	dst, err := loadMergeDigest(tx, cleanDst, "target")
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return DigestItem{}, newErr(fmt.Sprintf("target digest %q not found", cleanDst), http.StatusNotFound)
-		}
 		return DigestItem{}, err
 	}
 
+	if incompatibleTraces(src.TraceKey, dst.TraceKey) {
+		return DigestItem{}, newErr("Cannot merge unrelated threads or calendar events", http.StatusBadRequest)
+	}
 	if _, err := tx.Exec(
 		`INSERT OR IGNORE INTO assistant_digest_events(
 			digest_id, raw_event_id, event_type, source, actor, title, severity, trusted, trust_source, created_at

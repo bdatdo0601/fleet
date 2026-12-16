@@ -6,7 +6,7 @@
     formatBriefingExpiryHint,
     formatBriefingNextCheckHint,
   } from "../../lib/chat/briefingGroups";
-  import type { DigestIgnoreScope } from "../../lib/digest";
+  import { confirmStreamMute, type DigestIgnoreScope } from "../../lib/digest";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import Badge from "../Badge.svelte";
 
@@ -270,7 +270,7 @@
 
         {#if menuOpen}
           <div
-            class="absolute left-0 top-[calc(100%+4px)] z-[var(--z-overlay)] w-[210px] p-1 rounded-[8px] border border-border-strong bg-surface shadow-overlay flex flex-col gap-0.5 text-xs"
+            class="basis-full min-w-0 p-1 rounded-[8px] border border-border-strong bg-surface shadow-overlay flex flex-col gap-0.5 text-xs"
             role="menu"
             aria-label="Briefing item actions"
           >
@@ -279,7 +279,7 @@
             </div>
             <button
               type="button"
-              class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
               role="menuitem"
               onclick={() => {
                 closeMenu();
@@ -290,7 +290,7 @@
             </button>
             <button
               type="button"
-              class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
               role="menuitem"
               onclick={() => {
                 closeMenu();
@@ -301,7 +301,7 @@
             </button>
             <button
               type="button"
-              class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
               role="menuitem"
               onclick={() => {
                 closeMenu();
@@ -312,24 +312,32 @@
             </button>
 
             <div class="h-px bg-border my-0.5"></div>
-            <div class="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-text-soft">
-              Mute
-            </div>
-            <button
-              type="button"
-              class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
-              role="menuitem"
-              onclick={() => {
-                closeMenu();
-                void onAction(item, "ignore_events", { hours: 24, scope: "item" });
-              }}
-            >
-              Mute this item (24h)
-            </button>
-            {#if item.ignore_source_target}
+            {#if item.ignore_item_target}
+              <div class="px-2 py-1 text-[11px] text-text-muted wrap-anywhere">
+                Mute target · {item.ignore_item_target}
+              </div>
+              <p class="px-2 text-[11px] text-text-muted">Fleet may also quiet similar routine updates from the same sender for 24 hours.</p>
               <button
                 type="button"
-                class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+                class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+                role="menuitem"
+                onclick={() => {
+                  closeMenu();
+                  void onAction(item, "ignore_events", { hours: 24, scope: "item" });
+                }}
+              >
+                Mute this item (24h)
+              </button>
+            {:else}
+              <p class="px-2 py-1 text-text-muted">No specific mute target. Use Done to clear this item.</p>
+            {/if}
+            {#if item.ignore_source_target && item.ignore_source_target !== item.ignore_item_target}
+              <div class="px-2 py-1 text-[11px] text-text-muted wrap-anywhere">
+                Source · {item.ignore_source_target}
+              </div>
+              <button
+                type="button"
+                class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
                 role="menuitem"
                 onclick={() => {
                   closeMenu();
@@ -340,15 +348,32 @@
               </button>
               <button
                 type="button"
-                class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-danger-text hover:bg-surface-alt cursor-pointer"
+                class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-danger-text hover:bg-surface-alt cursor-pointer"
                 role="menuitem"
                 onclick={() => {
                   closeMenu();
                   void onAction(item, "ignore_events", { hours: 24, scope: "source" });
                 }}
               >
-                Mute matching events (24h)
+                Mute entire channel (24h)
               </button>
+            {/if}
+            {#if item.ignore_stream_target}
+              {@const stream = item.ignore_stream_target}
+              <div class="h-px bg-border my-0.5"></div>
+              <p class="px-2 py-1 text-[11px] text-text-muted wrap-anywhere">
+                {stream} · All accounts and senders, including urgent alerts
+              </p>
+              {#each [24, 0] as hours (hours)}
+                <button type="button" role="menuitem"
+                  class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-danger-text hover:bg-surface-alt cursor-pointer"
+                  onclick={() => {
+                    closeMenu();
+                    void confirmStreamMute(stream, hours, (scope) => onAction(item, "ignore_events", {hours, scope}));
+                  }}>
+                  {hours ? "Mute entire stream (24h)…" : "Mute entire stream forever…"}
+                </button>
+              {/each}
             {/if}
           </div>
         {/if}
