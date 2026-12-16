@@ -18,6 +18,7 @@ const (
 	observerCheckInterval = 5 * time.Minute
 	observerErrorBackoff  = 15 * time.Minute
 	observerBGTimeout     = 90 * time.Second
+	reflectorMaxTokens    = 4096
 )
 
 func (e *Engine) logObserver(format string, args ...any) {
@@ -429,7 +430,7 @@ Output only the updated Markdown for REFLECTIONS.md.`
 		Module: "memory_pipeline",
 		Stream: "memory_pipeline.reflector",
 	})
-	nextRefl, err := e.completeTextWithFallback(refCtx, cfg, cfg.Models.Reflector, sys, prompt, 2500)
+	nextRefl, err := e.completeTextStrictWithFallback(refCtx, cfg, cfg.Models.Reflector, sys, prompt, reflectorMaxTokens)
 	if err != nil {
 		return "", err
 	}
@@ -450,7 +451,19 @@ Output only the updated Markdown for REFLECTIONS.md.`
 }
 
 func (e *Engine) completeTextWithFallback(ctx context.Context, cfg Config, primaryModel, sysPrompt, userPrompt string, maxTokens int) (string, error) {
-	out, err := e.llm.CompleteText(ctx, cfg, primaryModel, sysPrompt, userPrompt, maxTokens)
+	return e.completeTextWithFallbackMode(ctx, cfg, primaryModel, sysPrompt, userPrompt, maxTokens, false)
+}
+
+func (e *Engine) completeTextStrictWithFallback(ctx context.Context, cfg Config, primaryModel, sysPrompt, userPrompt string, maxTokens int) (string, error) {
+	return e.completeTextWithFallbackMode(ctx, cfg, primaryModel, sysPrompt, userPrompt, maxTokens, true)
+}
+
+func (e *Engine) completeTextWithFallbackMode(ctx context.Context, cfg Config, primaryModel, sysPrompt, userPrompt string, maxTokens int, strict bool) (string, error) {
+	call := e.llm.CompleteText
+	if strict {
+		call = e.llm.CompleteTextStrict
+	}
+	out, err := call(ctx, cfg, primaryModel, sysPrompt, userPrompt, maxTokens)
 	if err == nil && strings.TrimSpace(out) != "" {
 		return out, nil
 	}
@@ -470,7 +483,7 @@ func (e *Engine) completeTextWithFallback(ctx context.Context, cfg Config, prima
 			meta.IsFallback = true
 			fbCtx = telemetry.WithInferenceMeta(ctx, meta)
 		}
-		fbOut, fbErr := e.llm.CompleteText(fbCtx, cfg, fb, sysPrompt, userPrompt, maxTokens)
+		fbOut, fbErr := call(fbCtx, cfg, fb, sysPrompt, userPrompt, maxTokens)
 		if fbErr == nil && strings.TrimSpace(fbOut) != "" {
 			e.logObserver("fallback model %s succeeded after %s failed (%v)", fb, cmp.Or(primaryModel, "default"), primaryErr)
 			return fbOut, nil

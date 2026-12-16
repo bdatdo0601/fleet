@@ -14,7 +14,7 @@ import (
 
 const (
 	metaKeyTriageLastStatus   = "events_triage_last_status"
-	triageMaxCardsPerSweep    = 40
+	triageMaxCardsPerSweep    = 20
 	triageDecisionTimeout     = 25 * time.Second
 	triageMaxTransientRetries = 3
 	triageRetryBackoff        = 60 * time.Second
@@ -210,6 +210,9 @@ func (e *Engine) maybeRunTriageSweep(ctx context.Context, now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	if e.inTriageRetryBackoff(now) {
+		return
+	}
 	urgentOnly := (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now)
 	trig, err := e.store.GetTriageTriggerState(formatTimerUTC(now.UTC()), urgentOnly, tCfg.MaxPendingDigests)
 	if err != nil || !trig.DueNow {
@@ -237,6 +240,25 @@ func (e *Engine) bumpTriageRetryCount(id string) int {
 	}
 	e.triageRetryCounts[id]++
 	return e.triageRetryCounts[id]
+}
+
+func (e *Engine) setTriageRetryBackoff(until time.Time) {
+	e.routerMu.Lock()
+	e.triageRetryBackoffUntil = until
+	e.routerMu.Unlock()
+}
+
+func (e *Engine) clearTriageRetryBackoff() {
+	e.routerMu.Lock()
+	e.triageRetryBackoffUntil = time.Time{}
+	e.routerMu.Unlock()
+}
+
+func (e *Engine) inTriageRetryBackoff(now time.Time) bool {
+	e.routerMu.Lock()
+	until := e.triageRetryBackoffUntil
+	e.routerMu.Unlock()
+	return !until.IsZero() && now.Before(until)
 }
 
 func (e *Engine) clearTriageRetryCounts(due []DigestItem) {
@@ -378,6 +400,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	decisions, llmErr := e.decideTriageBatch(ctx, cfg, tCfg, due, candTopics, recentGroupKeys, mode)
 	if llmErr != nil {
 		st.LastError = llmErr.Error()
+		e.setTriageRetryBackoff(now.Add(triageRetryBackoff))
 		due = e.deferTransientTriageBatch(due, now, llmErr.Error())
 		if len(due) == 0 {
 			e.populateTriageQueueStatus(now, &st)
@@ -387,6 +410,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 		}
 		decisions = fallbackTriageDecisions(due)
 	} else {
+		e.clearTriageRetryBackoff()
 		e.clearTriageRetryCounts(due)
 	}
 
@@ -476,6 +500,10 @@ func (e *Engine) buildTriageCardViews(due []DigestItem) []map[string]any {
 	return cardViews
 }
 
+func triageDecisionMaxTokens(cardCount int) int {
+	return min(max(1600, cardCount*160), 4096)
+}
+
 func (e *Engine) decideTriageBatch(
 	ctx context.Context,
 	cfg Config,
@@ -556,7 +584,7 @@ Return JSON ONLY as {"decisions":[{"id":"...","action":"direct_notify|investigat
 		Module: "events",
 		Stream: "events.triage_sweep",
 	})
-	out, cErr := e.llm.CompleteText(tCtx, rtCfg, model, sysPrompt, string(payloadJSON), 1600)
+	out, cErr := e.llm.CompleteTextStrict(tCtx, rtCfg, model, sysPrompt, string(payloadJSON), triageDecisionMaxTokens(len(due)))
 	if cErr != nil {
 		return nil, cErr
 	}
