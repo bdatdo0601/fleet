@@ -38,6 +38,15 @@ func killAgyAppByRawID(rawID string, stdout io.Writer) bool {
 	return false
 }
 
+func killRexSession(spec Spec, name, rexID string, stdout io.Writer) error {
+	if _, err := runCmdCapture("rex", "kill", rexID); err != nil {
+		return err
+	}
+	removeRexStartupFiles(spec, name)
+	_, _ = fmt.Fprintf(stdout, "Killed %s\n", name)
+	return nil
+}
+
 func killRexByRawID(spec Spec, rawID string, stdout io.Writer) bool {
 	rDir := rexStateDir(spec.Name)
 	entries, err := os.ReadDir(rDir)
@@ -50,7 +59,20 @@ func killRexByRawID(spec Spec, rawID string, stdout io.Writer) bool {
 		}
 		if st, ok := readTrackedStateFile(filepath.Join(rDir, ent.Name())); ok && st.ID == rawID {
 			name := strings.TrimSuffix(ent.Name(), ".json")
-			if err := Kill(spec.Name, name, stdout); err == nil {
+			// A generic name lookup could kill a same-named tmux session.
+			if ValidateName(name) != nil {
+				continue
+			}
+			rexID := rexSessionID(spec, spec.Prefix+name)
+			if rexID == "" {
+				continue
+			}
+			if spec.Name == HarnessCodex {
+				if b, ok := LookupCodexBindingByName(name); ok && (b.RawID != rawID || b.Backend != "rex" || (b.RexSession != "" && b.RexSession != rexID)) {
+					continue
+				}
+			}
+			if killRexSession(spec, name, rexID, stdout) == nil {
 				return true
 			}
 		}

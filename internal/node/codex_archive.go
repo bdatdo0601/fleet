@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/session"
 )
 
@@ -52,5 +53,41 @@ func (c *codexAppServerClient) archiveThreads(ctx context.Context, ids []string,
 		if _, err := c.call(ctx, "thread/archive", map[string]string{"threadId": id}); err != nil {
 			_, _ = fmt.Fprintf(stderr, "fleet: cannot archive Codex thread %s: %v\n", id, err)
 		}
+	}
+}
+
+// An ordinary thread/closed can mean the app server unloaded a running terminal.
+// Only an archive authorizes closing its managed Rex or tmux session.
+func (d *Daemon) closeCodexThread(threadID string, archived bool) {
+	d.mu.Lock()
+	ts := d.sessions[threadID]
+	if ts == nil || ts.harness != session.HarnessCodex {
+		d.mu.Unlock()
+		return
+	}
+	attached := ts.pid != nil || ts.rexSession != "" || ts.rexBlock != "" || ts.tmuxPane != ""
+	if !archived && attached {
+		d.mu.Unlock()
+		return
+	}
+	reason := "codex_thread_closed"
+	if archived {
+		reason = "codex_thread_archived"
+	}
+	managed := attached && (ts.backend == agents.BackendRex || ts.backend == agents.BackendTmux)
+	ts.pendingAction = nil
+	seq, data := d.closeTrackedSessionLocked(ts, reason)
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
+
+	if archived && managed {
+		// Keep the app-server reader free. Match only persisted terminal metadata
+		// by full thread ID. Names and PIDs may be reused after the close event.
+		go func() {
+			target := session.KillTarget{Harness: session.HarnessCodex, FullRawID: threadID}
+			if err := d.killAgent(target); err != nil {
+				_, _ = fmt.Fprintf(d.opts.Stderr, "fleet: close archived Codex terminal %s: %v\n", threadID, err)
+			}
+		}()
 	}
 }

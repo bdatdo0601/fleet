@@ -25,7 +25,9 @@ See also: [Chat Sessions Drawer Design](chat-sessions-drawer-design.md) · [Comm
 
 When you close a Codex session in Fleet, the online node asks Codex to archive the matching thread. This also applies to bulk closes and local `fleet session codex kill` and `kill-all` commands. Codex keeps the conversation history. Exiting the terminal or restarting a session does not trigger archiving.
 
-Fleet needs a thread UUID and access to the local Codex app server. If the archive request fails, Fleet logs a warning and still closes the terminal. An offline node cannot archive the thread.
+Archiving a chat in Codex also closes the corresponding Fleet session and its managed Rex or tmux terminal. This stops work running in that terminal. If Fleet misses the notification, the node checks whether Codex moved the matching transcript into its archive. Closing the Codex window leaves managed terminals running.
+
+To archive a chat from Fleet, the node needs a thread UUID and access to the local Codex app server. If the archive request fails, Fleet logs a warning and still closes the terminal. An offline node cannot archive the thread.
 
 Fleet waits 25 seconds before reporting a Codex permission request. Requests that resolve during that time do not require your attention. Codex questions appear immediately.
 

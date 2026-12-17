@@ -2561,10 +2561,18 @@ while True:
 	if !ok || st.ID != rec.ID || st.PID != strconv.Itoa(rec.PID) {
 		t.Fatalf("expected Rex state synced with TUI PID %d and ID %s, got ok=%v st=%+v", rec.PID, rec.ID, ok, st)
 	}
-	if err := Kill("codex", "remote-rex", &out); err != nil {
-		t.Fatalf("Kill(codex, remote-rex) failed: %v", err)
+	// Codex archive notifications carry only the thread ID. A same-named
+	// tmux session must survive when the thread belongs to Rex.
+	if _, err := tmuxCmd("new-session", "-d", "-s", "codex-remote-rex", "sleep 60"); err != nil {
+		t.Fatal(err)
+	}
+	if err := KillAgent(KillTarget{Harness: HarnessCodex, FullRawID: rec.ID}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+	if !tmuxHasSession("=codex-remote-rex") {
+		t.Fatal("archive killed a same-named tmux session")
 	}
 	if _, statErr := os.Stat(codexBindingPath("remote-rex")); !os.IsNotExist(statErr) {
-		t.Fatalf("expected binding cleaned up on Kill, got err=%v", statErr)
+		t.Fatalf("expected binding cleaned up on archive, got err=%v", statErr)
 	}
 }

@@ -3,6 +3,7 @@ package session
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -405,4 +406,25 @@ func ResolveCodexHookContext(rawID, cwd, transcript string) (CodexManagedBinding
 		return nil
 	})
 	return matched, found
+}
+
+// CodexTranscriptArchived confirms the active rollout moved to Codex's archive.
+// An unreadable or missing transcript alone is never evidence of an archive.
+func CodexTranscriptArchived(threadID, transcript string) bool {
+	if transcript == "" || ValidateUUID(threadID) != nil {
+		return false
+	}
+	name := filepath.Base(transcript)
+	if !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, "-"+threadID+".jsonl") {
+		return false
+	}
+	home := codexHomeDir()
+	if home == "" || !strings.HasPrefix(filepath.Clean(transcript), filepath.Join(home, "sessions")+string(filepath.Separator)) {
+		return false
+	}
+	if _, err := os.Stat(transcript); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(home, "archived_sessions", name))
+	return err == nil && info.Mode().IsRegular()
 }
