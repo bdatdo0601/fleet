@@ -18,6 +18,21 @@ import (
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
+// A process-wide telemetry worker can flush after a test removes its TempDir.
+// Only the tests that inspect the spool should start one.
+func TestMain(m *testing.M) {
+	if err := os.Setenv("FLEET_OBSERVABILITY_DISABLED", "1"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+
+func enableTestSpool(t *testing.T, stateDir string) {
+	t.Helper()
+	t.Setenv("FLEET_OBSERVABILITY_DISABLED", "0")
+	t.Cleanup(observability.DefaultHose(stateDir).Close)
+}
+
 func readSpoolInferenceCalls(t *testing.T, stateDir string) []observability.LogEntry {
 	t.Helper()
 	if err := observability.DefaultHose(stateDir).Flush(t.Context()); err != nil {
@@ -50,6 +65,7 @@ func readSpoolInferenceCalls(t *testing.T, stateDir string) []observability.LogE
 
 func TestOpenRouterClientRecordsInferenceTelemetry(t *testing.T) {
 	tmp := t.TempDir()
+	enableTestSpool(t, tmp)
 	st, err := OpenStore(filepath.Join(tmp, "assistant.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -197,8 +213,8 @@ func TestOpenRouterClientRecordsInferenceTelemetry(t *testing.T) {
 }
 
 func TestCompleteTextReasoningEmptyRetryAndFloor(t *testing.T) {
-	t.Parallel()
 	tmp := t.TempDir()
+	enableTestSpool(t, tmp)
 	st, err := OpenStore(filepath.Join(tmp, "assistant.db"))
 	if err != nil {
 		t.Fatal(err)
