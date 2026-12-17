@@ -53,7 +53,7 @@
   });
 
   function onBackdropClick(ev: MouseEvent) {
-    if (ev.target === ev.currentTarget) {
+    if (ev.target === ev.currentTarget && !modal?.busy) {
       appStore.closeModal();
     }
   }
@@ -66,7 +66,10 @@
     if (ev.key === "Escape") {
       ev.preventDefault();
       ev.stopPropagation();
-      appStore.closeModal();
+
+      if (!modal?.busy) {
+        appStore.closeModal();
+      }
 
       return;
     }
@@ -102,6 +105,7 @@
         type="button"
         class="btn btn-sm btn-ghost"
         aria-label="Close modal"
+        disabled={modal?.busy}
         onclick={() => appStore.closeModal()}
       >
         Close

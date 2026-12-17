@@ -262,7 +262,7 @@
 
   const chatSend = createChatSendController(s, maps, {
     getTopicByID: () => topicByID,
-    clearComposerAfterSend: () => composerRef?.clearAfterSend(),
+    clearComposerAfterSend: (expected) => composerRef?.clearAfterSend(expected),
     clearComposerReplyAndInput: () => composerRef?.clearReplyAndInput(),
     acquireQuickLocation: () =>
       composerRef ? composerRef.acquireQuickLocationForSend() : Promise.resolve(null),
@@ -279,7 +279,7 @@
     },
     onCancelRun: () => maps.streamCtrl?.cancelStreamRun(visibleStreams[0]?.key || s.focusedTopicID, s.focusedTopicID),
     onOpenSchedules: openJobsModal,
-    onOpenSpawnModal: (prefill) => void openSpawnSessionModal(undefined, prefill),
+    onOpenSpawnModal: openSpawnSessionModal,
     onClearTopicFocus: () => setFocusedTopic(''),
     onToast: (msg, level) => appStore.toast(msg, level),
     getEmbedContext: () => activeEmbedCtx,

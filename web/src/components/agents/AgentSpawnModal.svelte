@@ -94,6 +94,9 @@
   const effectiveDevices = $derived(selectedDevices.length > 0 ? selectedDevices : defaultDevices);
   const suggestions = $derived(buildRepoSuggestions(pathsCatalog, effectiveDevices, agentCfg?.devices || {}));
 
+  const target = $derived(effectiveDevices.join(", ") || "Auto");
+  const routing = $derived(strategy ? (strategy === "least_agents" ? "Least agents" : "Round-robin") : globalStrategyLabel);
+
   function markEditing() {
     appStore.editing = Boolean(prompt.trim() || repoPath.trim() || name.trim());
   }
@@ -118,6 +121,12 @@
       return;
     }
 
+    const modal = appStore.activeModal;
+
+    if (modal) {
+      modal.busy = true;
+    }
+
     spawning = true;
     errorVal = null;
 
@@ -135,148 +144,175 @@
       });
 
       appStore.toast(`Spawned ${res.harness}:${res.backend} session ${res.session_name} on ${res.target_device}`, "ok");
-      appStore.editing = false;
-      appStore.closeModal();
+
+      if (appStore.activeModal === modal) {
+        appStore.editing = false;
+        appStore.closeModal();
+      }
+
       onDone?.(res);
     } catch (err) {
       errorVal = err;
       appStore.toast(err instanceof Error ? err.message : "Failed to spawn session", "error");
     } finally {
+      if (modal) {
+        modal.busy = false;
+      }
+
       spawning = false;
     }
   }
 </script>
 
-<form class="grid gap-3 min-w-0" onsubmit={handleSubmit}>
-  <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
-    <Field label="Provider / Harness">
-      {#snippet children(controlId)}
-        <select id={controlId} bind:value={harness}>
-          <option value="claude">claude</option>
-          <option value="agy">agy (antigravity)</option>
-          <option value="codex">codex</option>
-        </select>
-      {/snippet}
-    </Field>
+<form aria-busy={spawning} onsubmit={handleSubmit}>
+  <fieldset disabled={spawning} class="grid gap-3 min-w-0 border-0 p-0">
+    <section class="grid min-w-0 gap-1 rounded-xl bg-surface-alt px-3 py-2.5" aria-label="Session configuration">
+      <div class="text-sm font-semibold text-text wrap-anywhere">{repoPath.trim() || "New workspace"}</div>
+      <div class="text-xs text-text-muted wrap-anywhere">{harness} on {target} · Backend {backend} · Policy {policy || globalPolicyLabel} · {routing}</div>
+    </section>
 
-    <Field label="Backend">
-      {#snippet children(controlId)}
-        <select id={controlId} bind:value={backend}>
-          <option value="auto">Auto (provider default: app for agy, rex for CLI)</option>
-          <option value="rex">Rex (interactive terminal / remote control)</option>
-          <option value="tmux">tmux (detached session)</option>
-          <option value="app">Antigravity App</option>
-        </select>
-      {/snippet}
-    </Field>
-  </div>
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
+      <Field label="Provider / Harness">
+        {#snippet children(controlId)}
+          <select id={controlId} bind:value={harness}>
+            <option value="claude">claude</option>
+            <option value="agy">agy (antigravity)</option>
+            <option value="codex">codex</option>
+          </select>
+        {/snippet}
+      </Field>
 
-  <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
-    <Field label="Permission Policy">
-      {#snippet children(controlId)}
-        <select id={controlId} bind:value={policy}>
-          <option value="">{`Default (${globalPolicyLabel})`}</option>
-          <option value="auto">Auto</option>
-          <option value="bypass">Bypass (skip permissions)</option>
-          <option value="safe">Safe (manual / plan)</option>
-        </select>
-      {/snippet}
-    </Field>
+      <Field label="Backend">
+        {#snippet children(controlId)}
+          <select id={controlId} bind:value={backend}>
+            <option value="auto">Auto (provider default: app for agy, rex for CLI)</option>
+            <option value="rex">Rex (interactive terminal / remote control)</option>
+            <option value="tmux">tmux (detached session)</option>
+            <option value="app">Antigravity App</option>
+          </select>
+        {/snippet}
+      </Field>
+    </div>
 
-    <Field label="Routing Strategy">
-      {#snippet children(controlId)}
-        <select id={controlId} bind:value={strategy}>
-          <option value="">{`Default (${globalStrategyLabel})`}</option>
-          <option value="least_agents">Least agents</option>
-          <option value="round_robin">Round-robin</option>
-        </select>
-      {/snippet}
-    </Field>
-  </div>
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
+      <Field label="Permission Policy">
+        {#snippet children(controlId)}
+          <select id={controlId} bind:value={policy}>
+            <option value="">{`Default (${globalPolicyLabel})`}</option>
+            <option value="auto">Auto</option>
+            <option value="bypass">Bypass (skip permissions)</option>
+            <option value="safe">Safe (manual / plan)</option>
+          </select>
+        {/snippet}
+      </Field>
 
-  <div class="flex flex-col gap-[5px] min-w-0">
-    <span class="text-xs font-semibold text-text-muted">Target Machine(s)</span>
-    <DevicePoolPicker
-      pool={devicePool}
-      selected={selectedDevices}
-      {defaultDevices}
-      {labelForDevice}
-      onChange={(next) => {
-        selectedDevices = next;
-      }}
-    />
-  </div>
+      <Field label="Routing Strategy">
+        {#snippet children(controlId)}
+          <select id={controlId} bind:value={strategy}>
+            <option value="">{`Default (${globalStrategyLabel})`}</option>
+            <option value="least_agents">Least agents</option>
+            <option value="round_robin">Round-robin</option>
+          </select>
+        {/snippet}
+      </Field>
+    </div>
 
-  <Field label="Session Name (optional)">
-    {#snippet children(controlId)}
-      <input
-        id={controlId}
-        type="text"
-        placeholder="auto-generated if blank"
-        bind:value={name}
-        oninput={markEditing}
+    <div class="flex flex-col gap-[5px] min-w-0">
+      <span class="text-xs font-semibold text-text-muted">Target Machine(s)</span>
+      <DevicePoolPicker
+        pool={devicePool}
+        selected={selectedDevices}
+        {defaultDevices}
+        {labelForDevice}
+        onChange={(next) => {
+          selectedDevices = next;
+        }}
       />
-    {/snippet}
-  </Field>
+    </div>
 
-  <Field label="Directory / Repo">
-    {#snippet children(controlId)}
-      <input
-        id={controlId}
-        type="text"
-        list="spawn-repo-list"
-        placeholder="subpath (e.g. fleet), ~/path, or blank=~/workspace/<session>"
-        bind:value={repoPath}
-        oninput={markEditing}
-      />
-      <div>
-        <datalist id="spawn-repo-list">
-          {#each suggestions as s (s.value)}
-            <option value={s.value} label={s.label || s.detail || undefined}></option>
-          {/each}
-        </datalist>
-        <div class={suggestions.length === 0 ? "flex flex-wrap gap-1.5 items-center mt-1 hidden" : "flex flex-wrap gap-1.5 items-center mt-1"}>
-          {#each suggestions.slice(0, 12) as s (s.value)}
-            <button
-              type="button"
-              class={`px-3 py-[5px] rounded-full border text-xs font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 ${
-                repoPath.trim() === s.value
-                  ? "bg-accent border-accent text-accent-fg shadow-btn"
-                  : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"
-              }`}
-              title={s.detail}
-              onclick={() => selectRepoSuggestion(s.value)}
-            >
-              {s.label}
-            </button>
-          {/each}
+    <Field label="Session Name (optional)">
+      {#snippet children(controlId)}
+        <input
+          id={controlId}
+          type="text"
+          placeholder="auto-generated if blank"
+          bind:value={name}
+          oninput={markEditing}
+        />
+      {/snippet}
+    </Field>
+
+    <Field label="Directory / Repo">
+      {#snippet children(controlId)}
+        <input
+          id={controlId}
+          type="text"
+          list="spawn-repo-list"
+          placeholder="subpath (e.g. fleet), ~/path, or blank=~/workspace/<session>"
+          bind:value={repoPath}
+          oninput={markEditing}
+        />
+        <div>
+          <datalist id="spawn-repo-list">
+            {#each suggestions as s (s.value)}
+              <option value={s.value} label={s.label || s.detail || undefined}></option>
+            {/each}
+          </datalist>
+          {#if suggestions.length || wsHints.length}
+            <details class="mt-1 text-xs text-text-muted">
+              <summary class="cursor-pointer py-1 font-medium">Browse repositories and workspaces</summary>
+              <div class="flex flex-wrap gap-1.5 items-center mt-1">
+                {#each suggestions.slice(0, 12) as s (s.value)}
+                  <button
+                    type="button"
+                    class={`px-3 py-[5px] rounded-full border text-xs font-medium cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 ${
+                      repoPath.trim() === s.value
+                        ? "bg-accent border-accent text-accent-fg shadow-btn"
+                        : "border-border-subtle bg-surface text-text-muted hover:bg-surface-alt hover:border-[color-mix(in_srgb,var(--accent)_42%,var(--border-strong))] hover:text-text"
+                    }`}
+                    title={s.detail}
+                    onclick={() => selectRepoSuggestion(s.value)}
+                  >
+                    {s.label}
+                  </button>
+                {/each}
+              </div>
+              {#if wsHints.length > 0}
+                <div class="text-xs text-text-soft break-words font-mono mt-1">{`Workspaces: ${wsHints.join(" · ")}`}</div>
+              {/if}
+            </details>
+          {/if}
         </div>
-        {#if wsHints.length > 0}
-          <div class="text-xs text-text-soft break-words font-mono mt-1">{`Workspaces: ${wsHints.join(" · ")}`}</div>
+      {/snippet}
+    </Field>
+
+    <Field label="Initial Prompt (optional)">
+      {#snippet children(controlId)}
+        <textarea
+          id={controlId}
+          rows={4}
+          placeholder="Optional prompt (leave blank for an interactive session)"
+          bind:value={prompt}
+          oninput={markEditing}
+          onkeydown={handleFormTextareaKeydown}
+        ></textarea>
+      {/snippet}
+    </Field>
+
+    {#if errorVal}
+      <CapErrorBanner error={errorVal} />
+    {/if}
+
+    <div class="flex flex-wrap items-center justify-end gap-1.5">
+      <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
+      <button type="submit" class="btn btn-primary" disabled={spawning}>
+        {#if spawning}
+          <span aria-hidden="true" class="size-4 rounded-full border-2 border-current border-r-transparent motion-safe:animate-spin"></span>
+          Spawning…
+        {:else}
+          Spawn Session
         {/if}
-      </div>
-    {/snippet}
-  </Field>
-
-  <Field label="Initial Prompt (optional)">
-    {#snippet children(controlId)}
-      <textarea
-        id={controlId}
-        rows={4}
-        placeholder="Optional prompt (leave blank for an interactive session)"
-        bind:value={prompt}
-        oninput={markEditing}
-        onkeydown={handleFormTextareaKeydown}
-      ></textarea>
-    {/snippet}
-  </Field>
-
-  {#if errorVal}
-    <CapErrorBanner error={errorVal} />
-  {/if}
-
-  <div class="flex flex-wrap items-center justify-end gap-1.5">
-    <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
-    <button type="submit" class="btn btn-primary" disabled={spawning}>Spawn Session</button>
-  </div>
+      </button>
+    </div>
+  </fieldset>
 </form>

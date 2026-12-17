@@ -31,7 +31,7 @@ export { buildChannelStreamController } from './chatStreamController';
 
 export interface ChatSendHooks {
   getTopicByID: () => ReadonlyMap<string, TopicRecord>;
-  clearComposerAfterSend: () => void;
+  clearComposerAfterSend: (expected?: ComposerDraftState) => void;
   clearComposerReplyAndInput: () => void;
   acquireQuickLocation: () => Promise<RawClientLocation | null>;
   hasComposer: () => boolean;
@@ -48,7 +48,10 @@ export interface ChatSendHooks {
   onTidyTopics?: () => Promise<void>;
   onCancelRun?: () => Promise<void> | void;
   onOpenSchedules?: () => void;
-  onOpenSpawnModal?: (prefill?: ComposerSpawnPrefill) => void;
+  onOpenSpawnModal?: (
+    onSpawned: () => void,
+    prefill?: ComposerSpawnPrefill
+  ) => Promise<void> | void;
   onClearTopicFocus?: () => Promise<void> | void;
   onToast: (msg: string, level: 'ok' | 'info' | 'warn' | 'error') => void;
   getEmbedContext?: () => EmbedContextPayload | null;
@@ -404,15 +407,24 @@ export function createChatSendController(
     meta: ReturnType<typeof resolveSendOrigin>,
     fp: ComposerFastPathHint,
     draft: ComposerDraftState | null
-  ) =>
-    dispatchComposerFastPath(fp, {
-      channel: s.activeChannel,
+  ) => {
+    const channel = s.activeChannel;
+    const signal = maps.routeAbort?.signal;
+    const isStale = () => signal?.aborted || channel !== s.activeChannel;
+
+    return dispatchComposerFastPath(fp, {
+      channel,
+      isStale,
       focusedTopicId: s.focusedTopicID,
       isComposer: meta.isComposer,
       text: meta.text,
       replyTarget: meta.replyTarget,
       draft,
-      clearComposerAfterSend: hooks.clearComposerAfterSend,
+      clearComposerAfterSend: () => {
+        if (!isStale() && draft) {
+          hooks.clearComposerAfterSend(draft);
+        }
+      },
       tryHandleSlashCommand,
       onLoadChannelData: hooks.onLoadChannelData,
       onCancelRun: hooks.onCancelRun,
@@ -421,6 +433,7 @@ export function createChatSendController(
       onClearTopicFocus: hooks.onClearTopicFocus,
       onToast: hooks.onToast,
     });
+  };
 
   const sendChatDraft = async (
     draft: ComposerDraftState | null,
