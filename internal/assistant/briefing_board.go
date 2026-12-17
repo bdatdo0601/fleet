@@ -50,6 +50,7 @@ type LiveBriefingItem struct {
 	BriefLine          string                `json:"brief_line,omitempty"`
 	Summary            string                `json:"summary,omitempty"`
 	SuggestedAction    string                `json:"suggested_action,omitempty"`
+	Brief              *DigestBrief          `json:"brief,omitempty"`
 	BriefingState      string                `json:"briefing_state,omitempty"`
 	PriorityScore      int                   `json:"priority_score,omitempty"`
 	PriorityReason     string                `json:"priority_reason,omitempty"`
@@ -453,6 +454,27 @@ func normalizeBriefingCategory(it DigestItem) string {
 	return cmp.Or(cat, "other")
 }
 
+func deriveBriefLiveStatusFallback(b *DigestBrief) string {
+	if !b.hasContent() {
+		return ""
+	}
+	if detail := strings.TrimSpace(b.StateDetail); detail != "" {
+		return truncateText(detail, 60)
+	}
+	switch strings.ToLower(strings.TrimSpace(b.CurrentState)) {
+	case "needs_reply":
+		return "Needs reply"
+	case "action_needed":
+		return "Action needed"
+	case "blocked":
+		return "Blocked"
+	case "waiting":
+		return "Waiting"
+	default:
+		return ""
+	}
+}
+
 func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 	normCat := normalizeBriefingCategory(it)
 	normItem := it
@@ -487,6 +509,10 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 		expiresAt = resolveDigestItemBriefingExpiry(it, now)
 		expiryCond = strings.TrimSpace(it.BriefingExpiryCondition)
 	}
+	var brief *DigestBrief
+	if it.Brief.hasContent() {
+		brief = it.Brief
+	}
 	return LiveBriefingItem{
 		DigestID:           it.ID,
 		Category:           normCat,
@@ -499,10 +525,11 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 		BriefLine:          briefLine,
 		Summary:            it.Summary,
 		SuggestedAction:    strings.TrimSpace(it.BriefingSuggestedAction),
+		Brief:              brief,
 		BriefingState:      cmp.Or(strings.TrimSpace(it.BriefingState), "active"),
 		PriorityScore:      it.PriorityScore,
 		PriorityReason:     strings.TrimSpace(it.PriorityReason),
-		LiveStatus:         strings.TrimSpace(it.LiveStatus),
+		LiveStatus:         cmp.Or(strings.TrimSpace(it.LiveStatus), deriveBriefLiveStatusFallback(it.Brief)),
 		WatchCondition:     strings.TrimSpace(it.WatchCondition),
 		WatchMaxChecks:     it.WatchMaxChecks,
 		ChannelID:          chID,
