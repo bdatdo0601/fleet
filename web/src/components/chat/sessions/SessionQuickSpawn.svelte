@@ -278,6 +278,10 @@
 
 <div class={spawnOpen ? "px-3 py-[10px] border-b border-border bg-surface-alt max-h-[68%] overflow-y-auto" : "hidden"}>
   {#if spawnOpen}
+    <div class="flex items-center justify-between gap-1.5 mb-2">
+      <strong class="text-xs">Quick Spawn</strong>
+      <button type="button" class="btn btn-sm btn-ghost max-md:min-h-10" onclick={onClose}>Cancel</button>
+    </div>
     {#if spawnMetaLoading && !spawnMeta}
       <div class="text-xs text-text-soft">Loading devices and repos…</div>
     {:else if spawnMetaError && !spawnMeta}
@@ -287,11 +291,6 @@
         class="grid min-w-0 bg-surface border border-border-subtle rounded-[12px] px-3 py-[11px] gap-[10px] shadow-card"
         onsubmit={(ev) => void handleSpawnSubmit(ev)}
       >
-        <div class="flex flex-wrap items-center justify-between gap-[6px]">
-          <strong class="text-xs">Quick Spawn</strong>
-          <button type="button" class="btn btn-sm btn-ghost" onclick={onClose}>Cancel</button>
-        </div>
-
         <div class="flex flex-col gap-[5px] min-w-0">
           <div class="flex items-center justify-between gap-2">
             <span class="text-[10.5px] font-bold tracking-[0.05em] text-text-soft">MACHINE</span>

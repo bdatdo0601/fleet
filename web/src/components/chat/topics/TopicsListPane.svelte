@@ -3,6 +3,7 @@
   import Badge from "../../Badge.svelte";
   import TopicItemRow from "./TopicItemRow.svelte";
   import TopicsBulkBar from "./TopicsBulkBar.svelte";
+  import type { TopicPanel } from "./topicsDrawerHelpers";
 
   interface Props {
     visible: boolean;
@@ -18,10 +19,7 @@
     showArchived: boolean;
     selectMode?: boolean;
     selectedTopicIds?: readonly string[];
-    mergePickerTopicId: string;
-    movePickerTopicId?: string;
-    renameTopicId: string;
-    colorPopoverTopicId: string;
+    panel: TopicPanel;
     draggingTopicId: string;
     dropTargetTopicId: string;
     onToggleSelect?: (topicId: string) => void;
@@ -52,10 +50,7 @@
     showArchived = $bindable(),
     selectMode = false,
     selectedTopicIds = [],
-    mergePickerTopicId = $bindable(),
-    movePickerTopicId = $bindable(""),
-    renameTopicId = $bindable(),
-    colorPopoverTopicId = $bindable(),
+    panel = $bindable(),
     draggingTopicId = $bindable(),
     dropTargetTopicId = $bindable(),
     onToggleSelect,
@@ -87,10 +82,7 @@
     {toneRevision}
     {selectMode}
     selected={selectedSet.has(t.id)}
-    bind:mergePickerTopicId
-    bind:movePickerTopicId
-    bind:renameTopicId
-    bind:colorPopoverTopicId
+    bind:panel
     bind:draggingTopicId
     bind:dropTargetTopicId
     {onToggleSelect}

@@ -38,7 +38,6 @@
 
   interface Props {
     active?: boolean;
-    spawnOpen?: boolean;
     platform?: string;
     storage?: StorageLike | null;
     onAskInChat?: (session: AgentSession) => Promise<void> | void;
@@ -47,21 +46,19 @@
       tone: DrawerBadgeTone;
       sessions: AgentSession[] | null;
     }) => void;
-    onSpawnToggleChange?: (open: boolean) => void;
   }
 
   let {
     active = true,
-    spawnOpen = $bindable(false),
     platform = "",
     storage = undefined,
     onAskInChat = undefined,
     onBadgeChange = undefined,
-    onSpawnToggleChange = undefined,
   }: Props = $props();
 
   const resolvedPlatform = $derived(String(platform || detectClientPlatform()).trim().toLowerCase());
 
+  let spawnOpen = $state(false);
   let sessions = $state<AgentSession[]>([]);
   let closedSessions = $state<AgentSession[]>([]);
   let loadedOnce = $state(false);
@@ -135,29 +132,6 @@
     deviceIPsLoaded = true;
 
     return nextIPs;
-  }
-
-  export function isSpawnOpen() {
-    return spawnOpen;
-  }
-
-  export function setSpawnOpen(next: boolean) {
-    const nextBool = Boolean(next);
-
-    if (spawnOpen === nextBool) {
-      return;
-    }
-
-    spawnOpen = nextBool;
-    onSpawnToggleChange?.(nextBool);
-  }
-
-  export function onToggleSpawn() {
-    setSpawnOpen(!spawnOpen);
-  }
-
-  export function onRefresh() {
-    void refresh({ includeClosed: showClosed });
   }
 
   export function getSessions() {
@@ -409,7 +383,7 @@
       loadedOnce = true;
     }
 
-    setSpawnOpen(false);
+    spawnOpen = false;
     notifyBadge();
     void refresh({ includeClosed: showClosed });
   }
@@ -452,11 +426,13 @@
     {spawnOpen}
     getStorage={() => resolveSessionStorage(storage)}
     onMergeDeviceIPs={mergeDeviceIPs}
-    onClose={() => setSpawnOpen(false)}
+    onClose={() => (spawnOpen = false)}
     onSpawned={handleSpawned}
   />
 
   <SessionsListPane
+    {spawnOpen}
+    onSpawn={() => (spawnOpen = true)}
     bind:listEl
     {sessions}
     {closedSessions}

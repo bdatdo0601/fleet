@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { onMount } from "svelte";
   import {
     loadTopicToneOverride,
     resolveTopicTone,
@@ -15,10 +15,8 @@
     tone: number;
     writableChannels: readonly { id: string; title?: string }[];
     orderedMergeTargets: readonly TopicRecord[];
-    mergePickerTopicId: string;
-    movePickerTopicId: string;
-    renameTopicId: string;
-    colorPopoverTopicId: string;
+    kind: "rename" | "move" | "merge" | "color";
+    onClose: () => void;
     onMergeTopic?: (source: TopicRecord, target: TopicRecord) => void;
     onMoveTopicChannel?: (topic: TopicRecord, targetChannel: string) => void;
     onRenameTopic?: (topic: TopicRecord, nextTitle: string) => void;
@@ -31,10 +29,8 @@
     tone,
     writableChannels,
     orderedMergeTargets,
-    mergePickerTopicId = $bindable(),
-    movePickerTopicId = $bindable(),
-    renameTopicId = $bindable(),
-    colorPopoverTopicId = $bindable(),
+    kind,
+    onClose,
     onMergeTopic,
     onMoveTopicChannel,
     onRenameTopic,
@@ -44,24 +40,21 @@
   let renameValue = $state("");
   let renameInputEl = $state<HTMLInputElement | null>(null);
 
-  export function beginRename() {
-    renameTopicId = renameTopicId === t.id ? "" : t.id;
-    renameValue = t.title || "";
-    mergePickerTopicId = "";
-    movePickerTopicId = "";
-    colorPopoverTopicId = "";
-
-    if (renameTopicId) {
-      void tick().then(() => {
-        renameInputEl?.focus();
-        renameInputEl?.select();
-      });
+  onMount(() => {
+    if (kind === "rename") {
+      renameValue = t.title || "";
+      renameInputEl?.focus();
+      renameInputEl?.select();
     }
+  });
+
+  function focusFirstOption(node: HTMLElement) {
+    node.querySelector("button")?.focus();
   }
 
   function submitRename() {
     const nextTitle = renameValue.trim();
-    renameTopicId = "";
+    onClose();
 
     if (nextTitle && nextTitle !== t.title) {
       onRenameTopic?.(t, nextTitle);
@@ -70,7 +63,7 @@
 
   function applyTone(toneOrNull: number | null) {
     saveTopicToneOverride(t.id, toneOrNull);
-    colorPopoverTopicId = "";
+    onClose();
     onToneChanged(t.id, toneOrNull);
   }
 
@@ -85,9 +78,9 @@
   );
 </script>
 
-{#if colorPopoverTopicId === t.id}
+{#if kind === "color"}
   <div
-    data-topic-popover=""
+    use:focusFirstOption
     class="static mt-1 z-[var(--z-popover)] min-w-[180px] max-w-[min(256px,calc(100vw-24px))] bg-surface border border-border-strong rounded-[8px] shadow-[0_8px_24px_rgba(0,0,0,0.2)] p-1 flex flex-col"
   >
     <div class="border-t-0 mt-0 pt-[6px] px-[6px] pb-1 flex flex-col gap-[6px]">
@@ -123,7 +116,7 @@
   </div>
 {/if}
 
-{#if renameTopicId === t.id && onRenameTopic}
+{#if kind === "rename" && onRenameTopic}
   <div class="flex items-center gap-[6px] mt-1">
     <input
       bind:this={renameInputEl}
@@ -139,29 +132,29 @@
           submitRename();
         } else if (ev.key === "Escape") {
           ev.preventDefault();
-          renameTopicId = "";
+          onClose();
         }
       }}
     />
-    <button type="button" class="btn btn-sm btn-primary" onclick={submitRename}>
+    <button type="button" class="btn btn-sm btn-primary max-md:min-h-10" onclick={submitRename}>
       Save
     </button>
-    <button type="button" class="btn btn-sm" onclick={() => (renameTopicId = "")}>Cancel</button>
+    <button type="button" class="btn btn-sm max-md:min-h-10" onclick={onClose}>Cancel</button>
   </div>
 {/if}
 
-{#if mergePickerTopicId === t.id && orderedMergeTargets.length > 0 && onMergeTopic}
-  <div class="mt-1 p-[6px] border border-border rounded-[6px] bg-surface flex flex-col gap-1">
+{#if kind === "merge" && orderedMergeTargets.length > 0 && onMergeTopic}
+  <div use:focusFirstOption class="mt-1 p-[6px] border border-border rounded-[6px] bg-surface flex flex-col gap-1">
     <div class="text-xs text-text-soft">Merge "{t.title || t.slug}" into:</div>
     {#each orderedMergeTargets.slice(0, 8) as dst (dst.id)}
       {@const dstTone = resolveTopicTone(dst.id)}
       <button
         type="button"
-        class="flex items-center gap-[6px] w-full border-0 rounded-[4px] px-[6px] py-1 bg-transparent text-text [font:inherit] text-xs cursor-pointer text-left hover:bg-accent-soft [&[data-topic-tone]]:border-l-[3px] [&[data-topic-tone]]:border-l-topic-accent"
+        class="flex items-center gap-[6px] max-md:min-h-10 w-full border-0 rounded-[4px] px-[6px] py-1 bg-transparent text-text [font:inherit] text-xs cursor-pointer text-left hover:bg-accent-soft [&[data-topic-tone]]:border-l-[3px] [&[data-topic-tone]]:border-l-topic-accent"
         data-topic-tone={dstTone >= 0 ? String(dstTone) : undefined}
         onclick={(ev) => {
           ev.stopPropagation();
-          mergePickerTopicId = "";
+          onClose();
           onMergeTopic(t, dst);
         }}
       >
@@ -178,17 +171,17 @@
   </div>
 {/if}
 
-{#if movePickerTopicId === t.id && moveChannels.length > 0 && onMoveTopicChannel}
-  <div class="mt-1 p-[6px] border border-border rounded-[6px] bg-surface flex flex-col gap-1">
+{#if kind === "move" && moveChannels.length > 0 && onMoveTopicChannel}
+  <div use:focusFirstOption class="mt-1 p-[6px] border border-border rounded-[6px] bg-surface flex flex-col gap-1">
     <div class="text-xs text-text-soft">Move "{t.title || t.slug}" to channel:</div>
     <div class="flex flex-wrap items-center gap-1">
       {#each moveChannels as ch (ch.id)}
         <button
           type="button"
-          class="btn btn-sm font-mono"
+          class="btn btn-sm font-mono max-md:min-h-10"
           onclick={(ev) => {
             ev.stopPropagation();
-            movePickerTopicId = "";
+            onClose();
             onMoveTopicChannel(t, ch.id);
           }}
         >

@@ -6,6 +6,11 @@ import {
   type TopicRecord,
 } from '../../../lib/chat/topics';
 
+export type TopicPanel =
+  | { kind: 'tools' }
+  | { kind: 'actions' | 'rename' | 'move' | 'merge' | 'color'; topicId: string }
+  | null;
+
 export interface DrawerResizeControllerOptions {
   getWidth: () => number;
   onWidthChange: (width: number) => void;

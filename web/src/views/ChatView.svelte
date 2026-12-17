@@ -561,7 +561,7 @@
       channel={s.activeChannel} topics={drawerTopics}
       writableChannels={s.channels.filter((c) => c.id && c.id !== 'events')}
       focusedTopicId={s.focusedTopicID}
-      briefingBadge={effectiveBriefingBadge} {sessionsBadge} sessionsSpawnOpen={s.sessionsSpawnOpen} keyboardActive={s.drawerKbActive}
+      briefingBadge={effectiveBriefingBadge} {sessionsBadge} keyboardActive={s.drawerKbActive}
       onOpenInbox={() => doNavigate('#overview/inbox')}
       onBriefingBadgeChange={(info) => { briefingBadge = info; }}
       onFocusTopic={handleDrawerFocusTopic}
@@ -579,13 +579,11 @@
       onTabChange={(tab) => saveChatDrawerTab(tab)}
       onOpenChange={(isOpen) => saveChatDrawerOpen(isOpen)}
       onWidthCommit={(w) => saveChatDrawerWidth(w)}
-      onToggleSpawnSession={() => sessionsRef?.onToggleSpawn()}
-      onRefreshSessions={() => sessionsRef?.onRefresh()}
       onNavigate={doNavigate}
     >
       {#snippet sessionsPane()}
         <ChatSessionsDrawer
-          bind:this={sessionsRef} active={s.drawerOpen && s.drawerTab === 'sessions'} bind:spawnOpen={s.sessionsSpawnOpen}
+          bind:this={sessionsRef} active={s.drawerOpen && s.drawerTab === 'sessions'}
           onAskInChat={async (ag) => {
             if ('window' in globalThis && window.innerWidth <= 900) { drawerRef?.setOpen(false); }
             await chatSend.sendChatDraft(null, formatAskInChatPrompt(ag));

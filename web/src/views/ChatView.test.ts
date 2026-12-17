@@ -597,7 +597,7 @@ describe('ChatView integration', () => {
     await fireEvent.click(screen.getByTitle('Spawn a Fleet agent session'));
     await screen.findByText('Quick Spawn');
 
-    const quickPromptEl = screen.getByRole('textbox', { name: 'Initial prompt' });
+    const quickPromptEl = await screen.findByRole('textbox', { name: 'Initial prompt' });
     await fireEvent.input(quickPromptEl, {
       target: { value: 'Audit CI flake' },
     });
@@ -1145,7 +1145,8 @@ describe('ChatView integration', () => {
     await screen.findAllByText('General Alert');
     await screen.findByText('Work Alert');
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Topic list actions' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Select topics' }));
     await fireEvent.click(screen.getByRole('checkbox', { name: 'Select General Alert' }));
     await fireEvent.click(screen.getByRole('checkbox', { name: 'Select Work Alert' }));
 
@@ -1187,7 +1188,8 @@ describe('ChatView integration', () => {
       },
     });
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Tidy' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Topic list actions' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Tidy topics' }));
     await tidyPromise;
 
     await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
