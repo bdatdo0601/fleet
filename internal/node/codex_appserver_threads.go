@@ -1,0 +1,199 @@
+package node
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/agents"
+)
+
+func parseActiveTurnIDFromResume(raw json.RawMessage) string {
+	var resp struct {
+		Thread struct {
+			Turns []struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			} `json:"turns"`
+		} `json:"thread"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return ""
+	}
+	for _, t := range slices.Backward(resp.Thread.Turns) {
+		if t.Status == "inProgress" && t.ID != "" {
+			return t.ID
+		}
+	}
+	return ""
+}
+
+func (c *codexAppServerClient) subscribeThread(ctx context.Context, threadID string) {
+	if threadID == "" || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.connected || c.conn == nil || c.subscribedThreads[threadID] || c.subscribing[threadID] || c.ephemeralThreads[threadID] {
+		c.mu.Unlock()
+		return
+	}
+	c.subscribing[threadID] = true
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		delete(c.subscribing, threadID)
+		c.mu.Unlock()
+	}()
+
+	subCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	raw, err := c.call(subCtx, "thread/resume", map[string]any{"threadId": threadID})
+	if err != nil {
+		return
+	}
+	activeTurnID := parseActiveTurnIDFromResume(raw)
+
+	c.mu.Lock()
+	if !c.connected || c.conn == nil || c.ephemeralThreads[threadID] {
+		c.mu.Unlock()
+		return
+	}
+	c.loadedThreads[threadID] = true
+	c.subscribedThreads[threadID] = true
+	if activeTurnID != "" && c.activeTurns[threadID] == "" {
+		c.activeTurns[threadID] = activeTurnID
+	}
+	c.mu.Unlock()
+
+	c.pushCapabilitiesSnapshot(threadID)
+}
+
+func (c *codexAppServerClient) pushCapabilitiesSnapshot(threadID string) {
+	if c.daemon == nil || threadID == "" {
+		return
+	}
+	c.daemon.mu.Lock()
+	ts, ok := c.daemon.sessions[threadID]
+	if !ok {
+		c.daemon.mu.Unlock()
+		return
+	}
+	snap := c.daemon.toSnapshot(ts)
+	c.daemon.enqueueEventLocked(agents.NodeEventPush{
+		Session:   snap,
+		EventKind: agents.EventStateUpdate,
+		Summary:   "codex app-server capabilities updated",
+	})
+	c.daemon.mu.Unlock()
+}
+
+func isEphemeralCodexThread(th map[string]any) bool {
+	if th == nil {
+		return false
+	}
+	eph, ok := th["ephemeral"].(bool)
+	return ok && eph
+}
+
+func (c *codexAppServerClient) handleThreadStatusChanged(threadID string, params map[string]any) {
+	if threadID == "" {
+		return
+	}
+	statusObj, _ := params["status"].(map[string]any)
+	switch mapArgString(statusObj, "type") {
+	case "active":
+		c.mu.Lock()
+		ephemeral := c.ephemeralThreads[threadID]
+		if !ephemeral {
+			c.loadedThreads[threadID] = true
+		}
+		alreadySub := c.subscribedThreads[threadID]
+		runCtx := c.runCtx
+		c.mu.Unlock()
+		if !ephemeral && !alreadySub && runCtx != nil {
+			go c.subscribeThread(runCtx, threadID)
+		}
+	case "idle":
+		c.mu.Lock()
+		ephemeral := c.ephemeralThreads[threadID]
+		if !ephemeral {
+			c.loadedThreads[threadID] = true
+		}
+		_, hadTurn := c.activeTurns[threadID]
+		delete(c.activeTurns, threadID)
+		c.mu.Unlock()
+		if !ephemeral && hadTurn {
+			c.pushCapabilitiesSnapshot(threadID)
+		}
+	case "notLoaded":
+		c.mu.Lock()
+		wasLoaded := c.loadedThreads[threadID]
+		delete(c.loadedThreads, threadID)
+		delete(c.subscribedThreads, threadID)
+		delete(c.activeTurns, threadID)
+		delete(c.agentTextBuf, threadID)
+		c.mu.Unlock()
+		if wasLoaded {
+			c.pushCapabilitiesSnapshot(threadID)
+		}
+	}
+}
+
+func (c *codexAppServerClient) handleThreadLifecycleNotification(method, threadID string, params map[string]any) {
+	switch method {
+	case "thread/started":
+		id := threadID
+		var th map[string]any
+		if m, ok := params["thread"].(map[string]any); ok {
+			th = m
+			if tid := mapArgString(m, "id"); tid != "" {
+				id = tid
+			}
+		}
+		if id == "" {
+			return
+		}
+		if isEphemeralCodexThread(th) && (c.daemon == nil || !c.daemon.hasSession(id)) {
+			c.mu.Lock()
+			c.ephemeralThreads[id] = true
+			c.mu.Unlock()
+			return
+		}
+		c.mu.Lock()
+		c.loadedThreads[id] = true
+		c.mu.Unlock()
+	case "thread/status/changed":
+		c.handleThreadStatusChanged(threadID, params)
+	case "thread/closed", "thread/archived":
+		if threadID != "" {
+			c.mu.Lock()
+			delete(c.loadedThreads, threadID)
+			delete(c.subscribedThreads, threadID)
+			delete(c.ephemeralThreads, threadID)
+			delete(c.activeTurns, threadID)
+			delete(c.agentTextBuf, threadID)
+			c.mu.Unlock()
+			if c.daemon != nil {
+				c.daemon.mu.Lock()
+				ts, ok := c.daemon.sessions[threadID]
+				unmanaged := ok && ts.pid == nil
+				c.daemon.mu.Unlock()
+				if unmanaged {
+					c.daemon.closeTrackedSession(threadID, "codex_thread_"+strings.TrimPrefix(method, "thread/"))
+				}
+			}
+		}
+	case "serverRequest/resolved":
+		reqIDRaw, _ := json.Marshal(params["requestId"])
+		actionID := codexActionID(reqIDRaw)
+		c.mu.Lock()
+		delete(c.pending, actionID)
+		c.mu.Unlock()
+		if c.daemon != nil && threadID != "" {
+			c.daemon.clearPendingActionIfMatch(threadID, actionID)
+		}
+	}
+}

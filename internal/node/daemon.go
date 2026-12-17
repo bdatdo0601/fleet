@@ -1419,6 +1419,16 @@ func prepareSpawnDir(p agents.NodeSpawnParams) (string, error) {
 	return dir, nil
 }
 
+func (d *Daemon) hasSession(rawID string) bool {
+	if d == nil || rawID == "" {
+		return false
+	}
+	d.mu.Lock()
+	_, ok := d.sessions[rawID]
+	d.mu.Unlock()
+	return ok
+}
+
 func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agents.NodeSpawnResult, *agents.CapabilityError, error) {
 	reqBack := cmp.Or(p.Backend, d.opts.DefaultBackend, agents.BackendAuto)
 	resolvedBack, capErr := agents.ResolveSpawnBackend(d.device, p.Harness, reqBack, d.probeProviders())
@@ -1454,8 +1464,14 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 	}
 	normProv, _ := agents.NormalizeProvider(p.Harness)
 	rawID := ""
+	var codexBinding *session.CodexManagedBinding
 	if normProv == "antigravity" && launchedBack == agents.BackendApp {
 		rawID = session.AppSessionConversationID(session.HarnessAgy, p.Name)
+	} else if normProv == "codex" {
+		if b, ok := session.LookupCodexBindingByName(p.Name); ok && b.RawID != "" {
+			rawID = b.RawID
+			codexBinding = &b
+		}
 	}
 	res := agents.NodeSpawnResult{
 		Backend: cmp.Or(launchedBack, resolvedBack),
@@ -1465,27 +1481,47 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 	if rawID != "" {
 		repo, branch, status, diffStat := CollectGitInfo(ctx, dir)
 		d.mu.Lock()
-		ts := &trackedSession{
-			harness:      normProv,
-			backend:      res.Backend,
-			rawID:        rawID,
-			cwd:          dir,
-			repo:         repo,
-			branch:       branch,
-			name:         p.Name,
-			explicitName: true,
-			state:        "working",
-			gitStatus:    status,
-			gitDiffStat:  diffStat,
-			artifacts:    map[string]agents.ArtifactInfo{},
+		ts, exists := d.sessions[rawID]
+		if !exists {
+			ts = &trackedSession{
+				harness:      normProv,
+				backend:      res.Backend,
+				rawID:        rawID,
+				cwd:          dir,
+				repo:         repo,
+				branch:       branch,
+				name:         p.Name,
+				explicitName: true,
+				state:        "working",
+				gitStatus:    status,
+				gitDiffStat:  diffStat,
+				artifacts:    map[string]agents.ArtifactInfo{},
+			}
+			if codexBinding != nil {
+				if codexBinding.PID > 0 {
+					pidCopy := codexBinding.PID
+					ts.pid = &pidCopy
+				}
+				ts.rexSession = codexBinding.RexSession
+				ts.rexBlock = codexBinding.RexBlock
+				ts.tmuxPane = codexBinding.TmuxPane
+			}
+			d.sessions[rawID] = ts
+			snap := d.toSnapshot(ts)
+			d.enqueueEventLocked(agents.NodeEventPush{Session: snap, EventKind: agents.EventStateUpdate, Summary: "spawned via fleet"})
+			seq, data := d.snapshotPersistLocked()
+			d.mu.Unlock()
+			d.writePersistedSessions(seq, data)
+			res.Session = &snap
+		} else {
+			if p.Name != "" && (ts.name == "" || !ts.explicitName) {
+				ts.name = p.Name
+				ts.explicitName = true
+			}
+			snap := d.toSnapshot(ts)
+			d.mu.Unlock()
+			res.Session = &snap
 		}
-		d.sessions[rawID] = ts
-		snap := d.toSnapshot(ts)
-		d.enqueueEventLocked(agents.NodeEventPush{Session: snap, EventKind: agents.EventStateUpdate, Summary: "spawned via fleet"})
-		seq, data := d.snapshotPersistLocked()
-		d.mu.Unlock()
-		d.writePersistedSessions(seq, data)
-		res.Session = &snap
 	}
 	return res, nil, nil
 }
