@@ -114,6 +114,12 @@ function resolveApiPayload(resp: Response, text: string, bodyState: ParsedApiBod
   return bodyState.parsed;
 }
 
+let pendingWrites = 0;
+
+export function hasPendingWrites() {
+  return pendingWrites > 0;
+}
+
 export async function api<T = JsonObject>(
   method: string,
   path: string,
@@ -137,16 +143,28 @@ export async function api<T = JsonObject>(
     fetchOpts.body = JSON.stringify(body);
   }
 
-  const resp = await fetch(path, fetchOpts);
-  const text = await resp.text();
-  const bodyState = parseApiBody(resp.status, text);
+  const writing = method !== 'GET' && method !== 'HEAD';
 
-  if (!resp.ok) {
-    throw buildApiError(resp, text, bodyState);
+  if (writing) {
+    pendingWrites += 1;
   }
 
-  // WARNING: JSON payload shape is governed by the backend endpoint contract for T.
-  return resolveApiPayload(resp, text, bodyState) as T;
+  try {
+    const resp = await fetch(path, fetchOpts);
+    const text = await resp.text();
+    const bodyState = parseApiBody(resp.status, text);
+
+    if (!resp.ok) {
+      throw buildApiError(resp, text, bodyState);
+    }
+
+    // WARNING: JSON payload shape is governed by the backend endpoint contract for T.
+    return resolveApiPayload(resp, text, bodyState) as T;
+  } finally {
+    if (writing) {
+      pendingWrites -= 1;
+    }
+  }
 }
 
 export async function fetchPathsCatalog(device = '', opts: { signal?: AbortSignal } = {}) {

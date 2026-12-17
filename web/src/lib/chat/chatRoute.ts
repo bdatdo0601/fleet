@@ -2,6 +2,7 @@ import { api, syncWebPresence } from '../api';
 import { isNumber, readErrorMessage } from '../decode';
 import { reconcileKeyedArray, reconcileValue } from '../reconcile';
 import { appStore } from '../stores/app.svelte';
+import { restoreChatPosition, savedChatPosition } from '../stores/reloadPosition';
 import type { ApprovalRecord } from '../types';
 import {
   applyPendingModelPatches,
@@ -22,7 +23,7 @@ import {
   extractAuthGrants,
   extractServerRuns,
   filterLoadedApprovals,
-  scrollToMessageElement,
+  jumpToDeepLinkedMessage,
 } from './chatHelpers';
 import { buildChannelStreamController } from './chatSend';
 import { mergeLoadedMessagesWithUpserts } from './messageSync';
@@ -111,7 +112,11 @@ export function resolveInitialChatRouteState(currentSub: string, channels: reado
   const parsedSub = parseChatSub(currentSub);
   const storage = 'localStorage' in globalThis ? globalThis.localStorage : null;
   const chatChannels = channels.filter((c) => c.id && c.id !== 'events');
-  let nextChannel = parsedSub.channel || storage?.getItem('fleet_chat_channel') || 'general';
+
+  const saved = savedChatPosition();
+
+  let nextChannel =
+    saved?.channel || parsedSub.channel || storage?.getItem('fleet_chat_channel') || 'general';
 
   if (nextChannel === 'events') {
     nextChannel = 'general';
@@ -123,7 +128,7 @@ export function resolveInitialChatRouteState(currentSub: string, channels: reado
 
   storage?.setItem('fleet_chat_channel', nextChannel);
   appStore.activeChatChannel = nextChannel;
-  const savedTopic = storage?.getItem(`fleet_chat_topic:${nextChannel}`) || '';
+  const savedTopic = saved?.topic ?? storage?.getItem(`fleet_chat_topic:${nextChannel}`) ?? '';
   const initTopic = resolveInitialFocusedTopic(nextChannel === 'events', parsedSub, savedTopic);
 
   if (storage && nextChannel !== 'events') {
@@ -325,30 +330,6 @@ async function fetchChatRouteBootstrap(sig: AbortSignal, s: ChatViewState, silen
 
     return false;
   }
-}
-
-async function jumpToDeepLinkedMessage(
-  msgListEl: HTMLElement | null,
-  deepMsgId: string,
-  onHighlight: (id: string) => void,
-  onTick: () => Promise<void>,
-  onForceScrollBottom: () => void
-) {
-  if (!(deepMsgId && msgListEl)) {
-    return false;
-  }
-
-  await onTick();
-  let jumped = false;
-
-  if (scrollToMessageElement(msgListEl, deepMsgId, 'auto')) {
-    jumped = true;
-    onHighlight(deepMsgId);
-  } else {
-    onForceScrollBottom();
-  }
-
-  return jumped;
 }
 
 export function createChatRouteController(
@@ -569,6 +550,10 @@ export function createChatRouteController(
         hooks.onTick,
         () => hooks.scrollFollow.forceScrollToBottom()
       );
+
+      if (restoreChatPosition(hooks.getMsgListEl(), s.activeChannel, s.focusedTopicID)) {
+        hooks.scrollFollow.disengage();
+      }
 
       clearDeepLinkHash(s.activeChannel);
       syncViewport(jumped);

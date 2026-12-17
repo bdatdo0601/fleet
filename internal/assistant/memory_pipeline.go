@@ -18,7 +18,10 @@ const (
 	observerCheckInterval = 5 * time.Minute
 	observerErrorBackoff  = 15 * time.Minute
 	observerBGTimeout     = 90 * time.Second
-	reflectorMaxTokens    = 4096
+	// reflectorMaxTokens covers reasoning plus the full rewritten REFLECTIONS.md.
+	// Reasoning models (DeepSeek V4.1 Flash at effort=low) spend more than 4,096 tokens
+	// thinking over a ReflectorThresholdBytes-sized prompt, which left no room for content.
+	reflectorMaxTokens = 16384
 )
 
 func (e *Engine) logObserver(format string, args ...any) {
