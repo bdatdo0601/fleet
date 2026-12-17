@@ -246,6 +246,7 @@ func registerAssistantRoutes(
 	registerAssistantVaultRoutes(mux, eng, route)
 	registerAssistantSandboxRoutes(mux, eng, route)
 	registerAssistantMCPRoutes(mux, eng, route)
+	registerAssistantComposerRoutes(mux, eng, route)
 }
 
 func registerAssistantAdminRoutes(
@@ -595,18 +596,22 @@ func registerAssistantMessageRoutes(
 	}))
 	mux.HandleFunc("POST /v1/assistant/messages", route(true, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
 		var req struct {
-			Channel       string                           `json:"channel"`
-			Content       string                           `json:"content"`
-			Model         string                           `json:"model"`
-			FileIDs       []string                         `json:"file_ids"`
-			AutoApprove   bool                             `json:"auto_approve"`
-			SandboxMode   string                           `json:"sandbox_mode"`
-			DeliveryMode  string                           `json:"delivery_mode"`
-			TopicID       string                           `json:"topic_id"`
-			ReplyToID     int64                            `json:"reply_to_id"`
-			ForceNewTopic bool                             `json:"force_new_topic"`
-			ClientContext *assistant.ClientContext         `json:"client_context,omitempty"`
-			WidgetAction  *assistant.WidgetActionSelection `json:"widget_action,omitempty"`
+			Channel                 string                           `json:"channel"`
+			Content                 string                           `json:"content"`
+			Model                   string                           `json:"model"`
+			FileIDs                 []string                         `json:"file_ids"`
+			AutoApprove             bool                             `json:"auto_approve"`
+			SandboxMode             string                           `json:"sandbox_mode"`
+			DeliveryMode            string                           `json:"delivery_mode"`
+			TopicID                 string                           `json:"topic_id"`
+			ReplyToID               int64                            `json:"reply_to_id"`
+			ForceNewTopic           bool                             `json:"force_new_topic"`
+			BriefingDigestID        string                           `json:"briefing_digest_id"`
+			SplitCompound           bool                             `json:"split_compound"`
+			ReferencedTopicIDs      []string                         `json:"referenced_topic_ids"`
+			PrecomputedFrontierProb *float64                         `json:"precomputed_frontier_prob,omitempty"`
+			ClientContext           *assistant.ClientContext         `json:"client_context,omitempty"`
+			WidgetAction            *assistant.WidgetActionSelection `json:"widget_action,omitempty"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
@@ -619,17 +624,21 @@ func registerAssistantMessageRoutes(
 			}
 		}
 		msg, ev, err := eng.EnqueueUserMessageWithTopic(req.Channel, req.Content, assistant.UserMessageOptions{
-			ModelOverride: req.Model,
-			FileIDs:       req.FileIDs,
-			AutoApprove:   req.AutoApprove,
-			SandboxMode:   req.SandboxMode,
-			DeliveryMode:  req.DeliveryMode,
-			TopicID:       req.TopicID,
-			ReplyToID:     req.ReplyToID,
-			ForceNewTopic: req.ForceNewTopic,
-			Source:        "web",
-			ClientContext: req.ClientContext,
-			WidgetAction:  req.WidgetAction,
+			ModelOverride:           req.Model,
+			FileIDs:                 req.FileIDs,
+			AutoApprove:             req.AutoApprove,
+			SandboxMode:             req.SandboxMode,
+			DeliveryMode:            req.DeliveryMode,
+			TopicID:                 req.TopicID,
+			ReplyToID:               req.ReplyToID,
+			ForceNewTopic:           req.ForceNewTopic,
+			BriefingDigestID:        req.BriefingDigestID,
+			SplitCompound:           req.SplitCompound,
+			ReferencedTopicIDs:      req.ReferencedTopicIDs,
+			PrecomputedFrontierProb: req.PrecomputedFrontierProb,
+			Source:                  "web",
+			ClientContext:           req.ClientContext,
+			WidgetAction:            req.WidgetAction,
 		})
 		if err != nil {
 			return err

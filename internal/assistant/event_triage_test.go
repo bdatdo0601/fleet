@@ -459,8 +459,19 @@ func TestFreeformReplyAndCompoundSplitLazyTopicSeeding(t *testing.T) {
 	})
 
 	ch, _ := eng.store.GetChannel("general")
-	payload := map[string]any{"reply_to_id": bMsg.ID}
-	resolvedID, _, _, _, split := eng.resolveChatOrNonChatTopic(
+	assistRes, aErr := eng.ComposerAssist(t.Context(), ComposerAssistRequest{
+		Channel:   "general",
+		Draft:     "Please look closer at PR #77",
+		ReplyToID: bMsg.ID,
+	})
+	if aErr != nil {
+		t.Fatal(aErr)
+	}
+	if assistRes.Topic == nil || assistRes.Topic.Mode != "briefing" || assistRes.Topic.BriefingDigestID != "dg-free-1" {
+		t.Fatalf("expected pre-send ComposerAssist to match briefing dg-free-1, got %+v", assistRes.Topic)
+	}
+	payload := map[string]any{"reply_to_id": bMsg.ID, "briefing_digest_id": assistRes.Topic.BriefingDigestID}
+	resolvedID, _, split := eng.resolveChatOrNonChatTopic(
 		t.Context(), cfg, *ch, InboxEvent{ID: 1, ChannelID: "general", Source: "chat"}, payload, "Please look closer at PR #77", 0,
 	)
 	if split || resolvedID == "" {

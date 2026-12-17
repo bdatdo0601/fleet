@@ -1751,9 +1751,9 @@ func TestHybridAutoRoutingTopicGrantsAndModes(t *testing.T) {
 		t.Fatalf("expected Haiku drop-down while preserving grant, got model=%s grant=%+v", m5.Model, eng.ActiveFrontierGrant("general"))
 	}
 
-	// 6. Topic shift revokes active grant.
+	// 6. Topic shift revokes/bypasses active grant by routing to a new topic.
 	nextDecision.Store(mockTestDecision{NeedsFrontier: 0.20, SameTopic: 0.10, CostUSD: 0.001})
-	if _, _, err := eng.EnqueueUserMessage("general", "what is the weather in Tokyo?", ""); err != nil {
+	if _, _, err := eng.EnqueueUserMessageWithTopic("general", "what is the weather in Tokyo?", UserMessageOptions{ForceNewTopic: true}); err != nil {
 		t.Fatal(err)
 	}
 	_ = waitDone()
@@ -1899,8 +1899,17 @@ func TestHybridAutoRoutingTopicGrantsAndModes(t *testing.T) {
 
 func TestDecisionModelZDRMigrationAndDoctorHint(t *testing.T) {
 	t.Parallel()
-	if DefaultDecisionModel != "typesafe/jev-1.14" {
-		t.Fatalf("expected DefaultDecisionModel=typesafe/jev-1.14, got %q", DefaultDecisionModel)
+	if DefaultDecisionModel != "typesafe/jev-1.16" {
+		t.Fatalf("expected DefaultDecisionModel=typesafe/jev-1.16, got %q", DefaultDecisionModel)
+	}
+
+	upgradedJev14 := NormalizeConfig(Config{
+		BaseURL: DefaultOpenRouterURL,
+		ZDR:     true,
+		Models:  ModelConfig{Decision: "typesafe/jev-1.14"},
+	})
+	if upgradedJev14.Models.Decision != DefaultDecisionModel {
+		t.Fatalf("expected jev-1.14 to auto-upgrade to %q, got %q", DefaultDecisionModel, upgradedJev14.Models.Decision)
 	}
 
 	upgraded := NormalizeConfig(Config{

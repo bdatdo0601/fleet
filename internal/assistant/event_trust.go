@@ -23,7 +23,7 @@ type EventTrustCategoryView struct {
 	RuleSource  string `json:"rule_source"`
 }
 
-// EventTrustSuggestion represents an on-demand jev-1.14 trust recommendation for human review.
+// EventTrustSuggestion represents an on-demand jev-1.16 trust recommendation for human review.
 type EventTrustSuggestion struct {
 	Source         string  `json:"source"`
 	Type           string  `json:"type"`
@@ -261,7 +261,7 @@ func BuildEventTrustView(observed []events.ObservedEventCategory, rules []EventT
 	return out
 }
 
-// SuggestEventTrust runs on-demand jev-1.14 analysis over observed event categories and returns recommendations
+// SuggestEventTrust runs on-demand jev-1.16 analysis over observed event categories and returns recommendations
 // without modifying any policy.
 func (e *Engine) SuggestEventTrust(ctx context.Context, cats []events.ObservedEventCategory, rules []EventTrustRule) ([]EventTrustSuggestion, error) {
 	if e == nil || e.llm == nil {

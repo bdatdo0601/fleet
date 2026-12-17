@@ -53,26 +53,30 @@ var (
 
 // UserMessageOptions configures optional topic, reply, attachment, and directive overrides when enqueueing a user message.
 type UserMessageOptions struct {
-	ModelOverride         string
-	FileIDs               []string
-	AutoApprove           bool
-	SandboxMode           string
-	DeliveryMode          string
-	TopicID               string
-	ReplyToID             int64
-	ForceNewTopic         bool
-	Source                string
-	ExternalID            string
-	ClientContext         *ClientContext
-	WidgetAction          *WidgetActionSelection
-	SkipDiscordExternalID string
-	TriggerSource         string
-	TriggerActor          string
-	TriggerDigestID       string
-	TriggerEventIDs       []int64
-	UntrustedEvent        bool
-	UntrustedEventSet     bool
-	UntrustedEvents       []UntrustedEventRef
+	ModelOverride           string
+	FileIDs                 []string
+	AutoApprove             bool
+	SandboxMode             string
+	DeliveryMode            string
+	TopicID                 string
+	ReplyToID               int64
+	ForceNewTopic           bool
+	BriefingDigestID        string
+	SplitCompound           bool
+	ReferencedTopicIDs      []string
+	PrecomputedFrontierProb *float64
+	Source                  string
+	ExternalID              string
+	ClientContext           *ClientContext
+	WidgetAction            *WidgetActionSelection
+	SkipDiscordExternalID   string
+	TriggerSource           string
+	TriggerActor            string
+	TriggerDigestID         string
+	TriggerEventIDs         []int64
+	UntrustedEvent          bool
+	UntrustedEventSet       bool
+	UntrustedEvents         []UntrustedEventRef
 }
 
 type frontierEscalationArgs struct {
@@ -343,6 +347,8 @@ type Engine struct {
 	codeAprMu                   sync.Mutex
 	codeAprWaiters              map[string]chan codeApprovalDecision
 	codeApprovalTimeoutOverride time.Duration
+	composerWarmMu              sync.Mutex
+	composerWarmAt              map[string]time.Time
 	maxToolRoundsOverride       int
 	maxRunRestartsOverride      int
 	credHTTPClient              *http.Client
@@ -468,6 +474,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		activeRuns:           make(map[string]*activeRunEntry),
 		activeMCP:            make(map[string]map[string]bool),
 		codeAprWaiters:       make(map[string]chan codeApprovalDecision),
+		composerWarmAt:       make(map[string]time.Time),
 		receiptWaiters:       make(map[string][]chan struct{}),
 		outboxInFlight:       make(map[int64]bool),
 		outboxDeferredLogged: make(map[int64]bool),
@@ -1315,7 +1322,7 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 	slugAliases := e.store.ListTopicAliases(ch.ID, ch.ContextEpoch)
 	parsed := parseTopicInputWithAliases(content, allTopics, slugAliases, e.Config().Models.Aliases)
 	content = parsed.CleanedText
-	referencedIDs := parsed.ReferencedIDs
+	referencedIDs := mergeTopicRefIDs(parsed.ReferencedIDs, opts.ReferencedTopicIDs)
 	replyToID := opts.ReplyToID
 
 	switch {
@@ -1329,6 +1336,8 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 		}
 		e.warnErr("touch topic failed", e.store.TouchTopic(top.ID, "", true), "topic_id", top.ID)
 		return top.ID, content, referencedIDs, nil
+	case strings.TrimSpace(opts.BriefingDigestID) != "" || opts.SplitCompound:
+		return "", content, referencedIDs, nil
 	case replyToID > 0:
 		parent, err := e.store.GetMessageByID(replyToID)
 		if err != nil {
@@ -1522,6 +1531,15 @@ func (e *Engine) buildEnqueueInboxPayload(
 	}
 	if len(referencedIDs) > 0 {
 		payload["referenced_topic_ids"] = referencedIDs
+	}
+	if strings.TrimSpace(opts.BriefingDigestID) != "" {
+		payload["briefing_digest_id"] = strings.TrimSpace(opts.BriefingDigestID)
+	}
+	if opts.SplitCompound {
+		payload["split_compound"] = true
+	}
+	if opts.PrecomputedFrontierProb != nil {
+		payload["precomputed_frontier_prob"] = *opts.PrecomputedFrontierProb
 	}
 	if strings.TrimSpace(opts.TriggerSource) != "" {
 		payload["trigger_source"] = strings.TrimSpace(opts.TriggerSource)
@@ -2490,10 +2508,10 @@ func (e *Engine) resolveChatOrNonChatTopic(
 	payload map[string]any,
 	userText string,
 	msgID int64,
-) (resolvedID, resolvedTitle string, refs []string, pFrontier *float64, split bool) {
+) (resolvedID, resolvedTitle string, split bool) {
 	if ev.Source != "chat" {
 		if userText == "" {
-			return "", "", nil, nil, false
+			return "", "", false
 		}
 		rawTitle := strings.TrimSpace(strArg(payload, "topic_title"))
 		if rawTitle == "" {
@@ -2511,35 +2529,33 @@ func (e *Engine) resolveChatOrNonChatTopic(
 			Summary:      truncateText(rawSummary, 160),
 			Status:       TopicStatusOngoing,
 		}); err == nil {
-			return created.ID, created.Title, nil, nil, false
+			return created.ID, created.Title, false
 		}
-		return "", "", nil, nil, false
+		return "", "", false
 	}
 
 	ongoing, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
 	_, _, cleanText := parseTurnDirectives(userText, cfg.Models.Aliases)
-	wantsFrontier := cfg.Routing.Mode != RoutingModeOff && strings.TrimSpace(ev.ModelOverride) == "" && strings.TrimSpace(ch.Model) == ""
 	replyToID := int64Arg(payload, "reply_to_id")
-	briefingItems := e.loadBriefingDigestCandidates(ch, replyToID)
-	allowCompound := msgID > 0 && (replyToID == 0 || len(briefingItems) > 0)
-	cls := e.classifyTurnWithTopicsAndBriefings(ctx, cfg, ch, cleanText, ongoing, briefingItems, wantsFrontier, allowCompound)
-	if cls.IsCompoundSplit && allowCompound && e.dispatchCompoundSplit(ctx, cfg, ch, ev, payload, userText, msgID, ongoing, briefingItems) {
-		return "", "", nil, nil, true
-	}
-	resolvedID = cls.TopicID
-	if resolvedID != "" {
-		for _, t := range ongoing {
-			if t.ID == resolvedID {
-				resolvedTitle = t.Title
-				break
-			}
+	if splitReq, _ := payload["split_compound"].(bool); splitReq && msgID > 0 {
+		briefingItems := e.loadBriefingDigestCandidates(ch, replyToID)
+		if (replyToID == 0 || len(briefingItems) > 0) && e.dispatchCompoundSplit(ctx, cfg, ch, ev, payload, userText, msgID, ongoing, briefingItems) {
+			return "", "", true
 		}
-		e.warnErr("touch resolved topic failed", e.store.TouchTopic(resolvedID, truncateText(cleanText, 160), true), "topic_id", resolvedID)
-		return resolvedID, resolvedTitle, cls.ReferencedTopicIDs, cls.FrontierProb, false
 	}
-	if cls.MatchedBriefingDigestID != "" {
-		if created, ok := e.createTopicForMatchedBriefing(ch, cfg, ev, userText, cleanText, briefingItems, cls.MatchedBriefingDigestID, payload); ok {
-			return created.ID, created.Title, cls.ReferencedTopicIDs, cls.FrontierProb, false
+	if briefingID := strArg(payload, "briefing_digest_id"); briefingID != "" {
+		briefingItems := e.loadBriefingDigestCandidates(ch, replyToID)
+		if created, ok := e.createTopicForMatchedBriefing(ch, cfg, ev, userText, cleanText, briefingItems, briefingID, payload); ok {
+			return created.ID, created.Title, false
+		}
+	}
+	candidates := sortTopicsByUpdatedDesc(ongoing)
+	if len(candidates) > 0 {
+		if ts, ok := parseMessageTime(candidates[0].UpdatedAt); ok && time.Since(ts) <= 10*time.Minute {
+			resolvedID = candidates[0].ID
+			resolvedTitle = candidates[0].Title
+			e.warnErr("touch resolved topic failed", e.store.TouchTopic(resolvedID, truncateText(cleanText, 160), true), "topic_id", resolvedID)
+			return resolvedID, resolvedTitle, false
 		}
 	}
 	if created, err := e.store.CreateTopic(Topic{
@@ -2550,22 +2566,22 @@ func (e *Engine) resolveChatOrNonChatTopic(
 		Model:        strings.TrimSpace(ev.ModelOverride),
 		Status:       TopicStatusOngoing,
 	}); err == nil {
-		return created.ID, created.Title, cls.ReferencedTopicIDs, cls.FrontierProb, false
+		return created.ID, created.Title, false
 	}
-	return "", "", cls.ReferencedTopicIDs, cls.FrontierProb, false
+	return "", "", false
 }
 
-func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Channel, ev InboxEvent, payload map[string]any, userText string, msgID int64) (string, []string, *float64, error) {
+func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Channel, ev InboxEvent, payload map[string]any, userText string, msgID int64) (string, error) {
 	topicID := strings.TrimSpace(ev.TopicID)
 	if ch.ID == "events" || topicID != "" {
-		return topicID, nil, nil, nil
+		return topicID, nil
 	}
-	resolvedID, resolvedTitle, refs, pFrontier, split := e.resolveChatOrNonChatTopic(ctx, cfg, ch, ev, payload, userText, msgID)
+	resolvedID, resolvedTitle, split := e.resolveChatOrNonChatTopic(ctx, cfg, ch, ev, payload, userText, msgID)
 	if split {
-		return "", nil, nil, errSplitDispatched
+		return "", errSplitDispatched
 	}
 	if resolvedID == "" {
-		return "", refs, pFrontier, nil
+		return "", nil
 	}
 	if ev.Source == "chat" {
 		e.clearTopicNeedsUser(resolvedID)
@@ -2597,7 +2613,7 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 			e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: ch.ID, TopicID: resolvedID, Data: map[string]any{"id": msgID, "topic_id": resolvedID}})
 		}
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: resolvedID})
-		return "", nil, nil, errRequeuedForBusyTopic
+		return "", errRequeuedForBusyTopic
 	}
 	if cur, hasCh := e.activeRuns[ch.ID]; hasCh && cur.EventID == ev.ID {
 		delete(e.activeRuns, ch.ID)
@@ -2623,7 +2639,7 @@ func (e *Engine) resolveTurnTopicAndLock(ctx context.Context, cfg Config, ch Cha
 	}
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: resolvedID})
 	e.notify()
-	return resolvedID, refs, pFrontier, nil
+	return resolvedID, nil
 }
 
 func (e *Engine) appendNonChatInboxMessage(ch Channel, topicID, source, userText string, inboxID int64) int64 {

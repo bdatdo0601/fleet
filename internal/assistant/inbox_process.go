@@ -48,16 +48,18 @@ func (e *Engine) resolveInboxPromptAndMessage(
 		return topicID, userText, ephemeralUserPrompt, msgID, referencedIDs, nil, nil
 	}
 
-	var autoRefs []string
-	topicID, autoRefs, precomputedFrontierProb, err = e.resolveTurnTopicAndLock(ctx, cfg, ch, ev, payload, userText, msgID)
+	topicID, err = e.resolveTurnTopicAndLock(ctx, cfg, ch, ev, payload, userText, msgID)
 	if err != nil {
 		return "", "", "", 0, nil, nil, err
+	}
+	if raw, ok := payload["precomputed_frontier_prob"].(float64); ok && raw >= 0 && raw <= 1 {
+		p := raw
+		precomputedFrontierProb = &p
 	}
 	if topicID != "" {
 		e.bindTopicConversationContextsFromPayload(topicID, payload)
 		e.bindTopicOpsContextsFromPayload(topicID, payload)
 	}
-	referencedIDs = mergeTopicRefIDs(referencedIDs, autoRefs)
 	if ev.Source == "chat" && msgID > 0 && len(referencedIDs) > 0 {
 		e.attachTopicRefsWidget(ch.ID, msgID, referencedIDs)
 	}

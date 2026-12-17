@@ -13,6 +13,12 @@ import type { ChatMessage } from '../types';
 import type { ChatViewState } from './chatActions';
 import type { ChatRuntimeMaps } from './chatHelpers';
 import { isSlashRevoke, parseSlashGrant } from './composer';
+import { buildWidgetActionPayload, dispatchComposerFastPath } from './composerAssistFastPath';
+import {
+  applyAssistToPayload,
+  type ComposerFastPathHint,
+  type ComposerSpawnPrefill,
+} from './composerAssistTypes';
 import type { ComposerDraftState, ComposerReplyTarget } from './composerMedia';
 import type { EmbedContextPayload } from './embedContext';
 import { buildClientContextPayload, loadLocationOptIn, type RawClientLocation } from './location';
@@ -40,6 +46,10 @@ export interface ChatSendHooks {
   onMoveTopicChannel?: (topic: TopicRecord, targetChannel: string) => Promise<void>;
   onPatchTopicStatus?: (topic: TopicRecord, status: string) => Promise<void>;
   onTidyTopics?: () => Promise<void>;
+  onCancelRun?: () => Promise<void> | void;
+  onOpenSchedules?: () => void;
+  onOpenSpawnModal?: (prefill?: ComposerSpawnPrefill) => void;
+  onClearTopicFocus?: () => Promise<void> | void;
   onToast: (msg: string, level: 'ok' | 'info' | 'warn' | 'error') => void;
   getEmbedContext?: () => EmbedContextPayload | null;
 }
@@ -317,31 +327,6 @@ export function createChatSendController(
     return handleGrantSlash(text, isComposer, prevReply);
   };
 
-  const buildWidgetActionPayload = (widgetAction?: WidgetActionSelection) => {
-    if (!widgetAction || widgetAction.message_id <= 0) {
-      return null;
-    }
-
-    const actionMeta: JsonObject = {
-      message_id: widgetAction.message_id,
-      widget_index: widgetAction.widget_index,
-    };
-
-    if (widgetAction.label) {
-      actionMeta.label = widgetAction.label;
-    }
-
-    if (widgetAction.button_id) {
-      actionMeta.button_id = widgetAction.button_id;
-    }
-
-    if (widgetAction.choice_index !== undefined) {
-      actionMeta.choice_index = widgetAction.choice_index;
-    }
-
-    return actionMeta;
-  };
-
   const buildOptimisticMsgAndPayload = (
     text: string,
     draft: ComposerDraftState | null,
@@ -388,6 +373,7 @@ export function createChatSendController(
     };
 
     applyDraftPayloadOptions(payload, composerDraft, buildWidgetActionPayload(widgetAction));
+    applyAssistToPayload(payload, optMsg, composerDraft?.assist);
 
     return { optMsg, payload };
   };
@@ -414,6 +400,28 @@ export function createChatSendController(
     };
   };
 
+  const tryHandleFastPath = (
+    meta: ReturnType<typeof resolveSendOrigin>,
+    fp: ComposerFastPathHint,
+    draft: ComposerDraftState | null
+  ) =>
+    dispatchComposerFastPath(fp, {
+      channel: s.activeChannel,
+      focusedTopicId: s.focusedTopicID,
+      isComposer: meta.isComposer,
+      text: meta.text,
+      replyTarget: meta.replyTarget,
+      draft,
+      clearComposerAfterSend: hooks.clearComposerAfterSend,
+      tryHandleSlashCommand,
+      onLoadChannelData: hooks.onLoadChannelData,
+      onCancelRun: hooks.onCancelRun,
+      onOpenSchedules: hooks.onOpenSchedules,
+      onOpenSpawnModal: hooks.onOpenSpawnModal,
+      onClearTopicFocus: hooks.onClearTopicFocus,
+      onToast: hooks.onToast,
+    });
+
   const sendChatDraft = async (
     draft: ComposerDraftState | null,
     overrideText?: string,
@@ -426,9 +434,21 @@ export function createChatSendController(
       return;
     }
 
+    if (draft?.assist?.cancelBeforeSend && hooks.onCancelRun) {
+      await hooks.onCancelRun();
+    }
+
     if (
       !meta.isWidgetOrigin &&
       (await tryHandleSlashCommand(meta.text, meta.isComposer, meta.replyTarget))
+    ) {
+      return;
+    }
+
+    if (
+      !meta.isWidgetOrigin &&
+      draft?.assist?.fastPath?.auto_execute &&
+      (await tryHandleFastPath(meta, draft.assist.fastPath, draft))
     ) {
       return;
     }
@@ -448,6 +468,23 @@ export function createChatSendController(
     await hooks.onTick();
     hooks.onScrollToBottom();
     await dispatchOptimisticSend(optMsg, payload, true, Boolean(widgetAction));
+  };
+
+  const runComposerFastPath = async (draft: ComposerDraftState, fp: ComposerFastPathHint) => {
+    const meta = resolveSendOrigin(draft);
+
+    if (!meta.hasContent) {
+      return;
+    }
+
+    if (await tryHandleFastPath(meta, fp, draft)) {
+      return;
+    }
+
+    await sendChatDraft({
+      ...draft,
+      assist: draft.assist ? { ...draft.assist, fastPath: undefined } : undefined,
+    });
   };
 
   const retryOptimisticMessage = async (optMsg: ChatMessage) => {
@@ -484,7 +521,7 @@ export function createChatSendController(
     s.optimisticMsgs = s.optimisticMsgs.filter((m) => m._clientID !== clientId);
   };
 
-  return { sendChatDraft, retryOptimisticMessage, removeOptimisticMessage };
+  return { sendChatDraft, runComposerFastPath, retryOptimisticMessage, removeOptimisticMessage };
 }
 
 export async function retryFrontierAction(

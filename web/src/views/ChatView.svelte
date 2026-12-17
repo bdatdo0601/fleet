@@ -10,6 +10,7 @@
     type SessionsBadgeState,
   } from '../components/chat/ChatTopicsDrawer.svelte';
   import SvgIcon from '../components/SvgIcon.svelte';
+  import { openSpawnSessionModal } from '../lib/agentsModals';
   import { syncWebPresence } from '../lib/api';
   import * as chatActions from '../lib/chat/chatActions';
   import * as chatHelpers from '../lib/chat/chatHelpers';
@@ -242,6 +243,22 @@
     }
   };
 
+  const openJobsModal = () =>
+    openSchedulesModal({
+      channel: s.activeChannel,
+      topics: drawerTopics,
+      onNavigate: doNavigate,
+      onPrefillChat: handlePrefillChat,
+      onOpenSettings: (tab) =>
+        openAssistantSettingsModal(doRefresh, doNavigate, {
+          initialTab: chatHelpers.parseSettingsTab(tab),
+        }),
+      onBadgeChange: (info) => {
+        schedulesBadge = { count: info.count };
+      },
+      onRunNow: handleRunScheduleNow,
+    });
+
   const chatSend = createChatSendController(s, maps, {
     getTopicByID: () => topicByID,
     clearComposerAfterSend: () => composerRef?.clearAfterSend(),
@@ -259,6 +276,10 @@
     onTidyTopics: async () => {
       await topicActions.tidyTopicsAction(actionCb);
     },
+    onCancelRun: () => maps.streamCtrl?.cancelStreamRun(visibleStreams[0]?.key || s.focusedTopicID, s.focusedTopicID),
+    onOpenSchedules: openJobsModal,
+    onOpenSpawnModal: (prefill) => void openSpawnSessionModal(undefined, prefill),
+    onClearTopicFocus: () => setFocusedTopic(''),
     onToast: (msg, level) => appStore.toast(msg, level),
     getEmbedContext: () => activeEmbedCtx,
   });
@@ -422,16 +443,7 @@
       onApplyModel={(m) => void chatActions.applyModelSelectionAction(s, maps, m, syncSelectedModel, loadChannelData)}
       onChangeDetailVisibility={(v) => { s.detailVisibility = saveDetailVisibility(v); }}
       onOpenPermissions={() => openAssistantPermissionsModal(doRefresh)}
-      onOpenJobsTab={() =>
-        openSchedulesModal({
-          channel: s.activeChannel,
-          topics: drawerTopics,
-          onNavigate: doNavigate,
-          onPrefillChat: handlePrefillChat,
-          onOpenSettings: (tab) => openAssistantSettingsModal(doRefresh, doNavigate, { initialTab: chatHelpers.parseSettingsTab(tab) }),
-          onBadgeChange: (info) => { schedulesBadge = { count: info.count }; },
-          onRunNow: handleRunScheduleNow,
-        })}
+      onOpenJobsTab={openJobsModal}
       onOpenSettings={() => openAssistantSettingsModal(doRefresh, doNavigate)}
       onRevokeFrontierGrant={() => void chatActions.revokeChannelGrantAction(s, actionCb, 'frontier')}
       onRevokeAuthGrant={() => void chatActions.revokeChannelGrantAction(s, actionCb, 'auth')}
@@ -479,8 +491,14 @@
       {isEventsFeed} {sandboxEnabled} {transcribeEnabled}
       locationPrecision={s.cfgView.location?.precision || 'coarse'}
       {hasActiveRun} {canSteerActiveRun} cancellingRun={cancellingAny}
+      selectedModel={s.selectedModel}
+      hasVaultGrant={s.activeAuthGrants.some((g) => g.domain === 'vault')}
+      {activeRunHeadline}
       onSend={(draft) => chatSend.sendChatDraft(draft)}
       onSendPrompt={(prompt) => chatSend.sendChatDraft(null, prompt)}
+      onRunFastPath={(draft, fp) => chatSend.runComposerFastPath(draft, fp)}
+      onSwitchChannel={(targetCh) => doNavigate(`#chat/${encodeURIComponent(targetCh)}`)}
+      onQuickGrant={() => void chatSend.sendChatDraft(null, '/grant 30m')}
       onCancelRun={() => maps.streamCtrl?.cancelStreamRun(visibleStreams[0]?.key || s.focusedTopicID, s.focusedTopicID)}
       onBeforeOpenActionsMenu={() => { s.moreMenuOpen = false; }}
       onWorkspaceMutated={() => void chatActions.refreshWorkspaceCountAction(s, maps.routeAbort?.signal)}

@@ -1,0 +1,238 @@
+import { HttpResponse, http } from 'msw';
+import { describe, expect, it, vi } from 'vitest';
+import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
+import type { JsonObject } from '../decode';
+import type { ChatMessage } from '../types';
+import {
+  applyAssistToPayload,
+  type ComposerAssistScheduleInput,
+  type ComposerAssistState,
+  createComposerAssistController,
+  createInitialAssistState,
+  hasLikelySecretText,
+  resolveEffectiveDeliveryMode,
+} from './composerAssist';
+import { dispatchComposerFastPath } from './composerAssistFastPath';
+
+setupFleetTestServer();
+
+function makeScheduleInput(draft: string, overrides: Partial<ComposerAssistScheduleInput> = {}) {
+  const base: ComposerAssistScheduleInput = {
+    channel: 'general',
+    draft,
+    focusedTopicId: '',
+    replyToId: 0,
+    pendingFileCount: 0,
+    pendingFileNames: [],
+    hasActiveRun: false,
+    canSteerActiveRun: false,
+    activeRunHeadline: '',
+    selectedModel: '',
+    sandboxMode: 'auto',
+    locationActive: false,
+    hasVaultGrant: false,
+    isEventsFeed: false,
+    ...overrides,
+  };
+
+  return base;
+}
+
+describe('composerAssist controller and helpers', () => {
+  it('detects likely secret patterns synchronously', () => {
+    expect(hasLikelySecretText('hello world')).toBe(false);
+    expect(hasLikelySecretText('use key sk-proj-abcdefghijklmnopqrstuvwxyz1234')).toBe(true);
+    expect(hasLikelySecretText('token ghp_1234567890abcdefghij1234567890')).toBe(true);
+    expect(hasLikelySecretText('-----BEGIN RSA PRIVATE KEY-----\nabc')).toBe(true);
+  });
+
+  it('debounces requests, supports overrides, and resolves send payload cleanly', async () => {
+    vi.useFakeTimers();
+
+    try {
+      let assistRequests = 0;
+
+      testServer.use(
+        http.post('/v1/assistant/composer/assist', () => {
+          assistRequests += 1;
+
+          return HttpResponse.json({
+            enabled: true,
+            topic: {
+              mode: 'existing',
+              topic_id: 'top-auth',
+              topic_slug: 'auth-fix',
+              topic_title: 'Auth Fix',
+              confidence: 0.91,
+              referenced_topic_ids: ['top-ref'],
+            },
+            model_tier: {
+              frontier_prob: 0.85,
+              recommended_tier: 'frontier',
+              gate_prob: 0.8,
+              frontier_model: 'openai/gpt-6.2-sol',
+              balanced_model: 'anthropic/claude-haiku-5.5',
+            },
+            delivery: { mode: 'queue', confidence: 0.88 },
+            fast_path: {
+              kind: 'spawn_session',
+              confidence: 0.92,
+              auto_execute: true,
+              label: 'Spawn codex',
+              harness: 'codex',
+            },
+            nudges: [{ kind: 'needs_location', label: 'Share location', confidence: 0.82 }],
+          });
+        })
+      );
+
+      let latest: ComposerAssistState = createInitialAssistState();
+      let warmedLoc = 0;
+
+      const ctrl = createComposerAssistController({
+        debounceMs: 250,
+        onStateChange: (next) => {
+          latest = next;
+        },
+        onWarmLocation: () => {
+          warmedLoc += 1;
+        },
+      });
+
+      ctrl.schedule(makeScheduleInput('check weather'));
+      await vi.advanceTimersByTimeAsync(100);
+      ctrl.schedule(makeScheduleInput('check weather and spawn codex'));
+      await vi.advanceTimersByTimeAsync(260);
+
+      expect(assistRequests).toBe(1);
+      expect(warmedLoc).toBe(1);
+      expect(latest.response?.topic?.topic_slug).toBe('auth-fix');
+
+      ctrl.applySlotOption('pick_device', { label: 'laptop', value: 'laptop' });
+      ctrl.toggleModelTier();
+      ctrl.setTopicOverride({ mode: 'new' });
+
+      const overrides = ctrl.getSendOverrides('');
+      expect(overrides.forceNewTopic).toBe(true);
+      expect(overrides.topicId).toBeUndefined();
+      expect(overrides.modelOverride).toBe('anthropic/claude-haiku-5.5');
+      expect(overrides.precomputedFrontierProb).toBe(0.85);
+      expect(overrides.fastPath?.device).toBe('laptop');
+      expect(overrides.referencedTopicIds).toEqual(['top-ref']);
+
+      const optMsg: ChatMessage = { role: 'user', content: 'x', topic_id: '' };
+      const payload: JsonObject = { channel: 'general', content: 'x', topic_id: '' };
+      applyAssistToPayload(payload, optMsg, overrides);
+      expect(payload.force_new_topic).toBe(true);
+      expect(payload.model).toBe('anthropic/claude-haiku-5.5');
+      expect(payload.precomputed_frontier_prob).toBe(0.85);
+      expect(payload.referenced_topic_ids).toEqual(['top-ref']);
+
+      ctrl.dismissFastPath();
+      expect(ctrl.getSendOverrides('').fastPath).toBeUndefined();
+
+      expect(resolveEffectiveDeliveryMode(true, { mode: 'queue' })).toBe('queue');
+      expect(resolveEffectiveDeliveryMode(true, { mode: 'queue' }, 'steer')).toBe('steer');
+      expect(resolveEffectiveDeliveryMode(false, { mode: 'steer' })).toBe('queue');
+
+      ctrl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('dispatches server fast-path, modal fallback, chat fallback, and client slash fast-paths', async () => {
+    let fastMode = 'handled';
+
+    testServer.use(
+      http.post('/v1/assistant/composer/fastpath', () => {
+        if (fastMode === 'handled') {
+          return HttpResponse.json({
+            handled: true,
+            kind: 'spawn_session',
+            summary: 'Spawned codex on laptop.',
+            topic_id: 'top-spawn',
+          });
+        }
+
+        if (fastMode === 'modal') {
+          return HttpResponse.json({
+            handled: false,
+            kind: 'spawn_session',
+            fallback: 'modal',
+            modal_prefill: { device: 'mini', harness: 'agy', repo_path: '~', prompt: 'fix brew' },
+          });
+        }
+
+        return HttpResponse.json({ handled: false, kind: 'spawn_session', fallback: 'chat' });
+      })
+    );
+
+    const events: string[] = [];
+
+    const baseCtx = {
+      channel: 'general',
+      focusedTopicId: '',
+      isComposer: true,
+      text: 'spawn codex on laptop',
+      replyTarget: null,
+      draft: null,
+      clearComposerAfterSend: () => {
+        events.push('clear');
+      },
+      tryHandleSlashCommand: () => {
+        events.push('slash');
+
+        return Promise.resolve(true);
+      },
+      onLoadChannelData: () => {
+        events.push('reload');
+
+        return Promise.resolve();
+      },
+      onOpenSpawnModal: (prefill?: { device?: string }) => {
+        events.push(`modal:${prefill?.device || ''}`);
+      },
+      onToast: (msg: string) => {
+        events.push(`toast:${msg}`);
+      },
+    };
+
+    const ok1 = await dispatchComposerFastPath(
+      { kind: 'spawn_session', label: 'Spawn codex', device: 'laptop' },
+      baseCtx
+    );
+
+    expect(ok1).toBe(true);
+    expect(events).toEqual(['clear', 'toast:Spawned codex on laptop.', 'reload']);
+
+    events.length = 0;
+    fastMode = 'modal';
+
+    const ok2 = await dispatchComposerFastPath(
+      { kind: 'spawn_session', label: 'Spawn agy on mini', device: 'mini' },
+      baseCtx
+    );
+
+    expect(ok2).toBe(true);
+    expect(events).toEqual(['modal:mini']);
+
+    events.length = 0;
+    fastMode = 'chat';
+
+    const ok3 = await dispatchComposerFastPath(
+      { kind: 'spawn_session', label: 'Spawn', device: 'laptop' },
+      baseCtx
+    );
+
+    expect(ok3).toBe(false);
+
+    const okSlash = await dispatchComposerFastPath(
+      { kind: 'slash_tidy', label: 'Tidy topics', slash_command: '/tidy' },
+      baseCtx
+    );
+
+    expect(okSlash).toBe(true);
+    expect(events).toContain('slash');
+  });
+});

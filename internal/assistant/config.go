@@ -34,7 +34,7 @@ const (
 	DefaultChatModel        = "anthropic/claude-haiku-5.5"
 	DefaultFastModel        = "anthropic/claude-haiku-5.5"
 	DefaultFrontierModel    = "openai/gpt-6.2-sol"
-	DefaultDecisionModel    = "typesafe/jev-1.14"
+	DefaultDecisionModel    = "typesafe/jev-1.16"
 	DefaultObserverModel    = "meta/muse-ember"
 	DefaultObserveTokens    = 3000
 	DefaultObserverIdleMins = 30
@@ -557,6 +557,7 @@ var legacyAliasUpgrades = map[string]string{
 	"anthropic/claude-haiku-4.5":  "anthropic/claude-haiku-5.5",
 	"deepseek/deepseek-chat":      "deepseek/deepseek-v4.1-flash-1017",
 	"openai/gpt-5-nano":           DefaultFastModel,
+	"typesafe/jev-1.14":           DefaultDecisionModel,
 }
 
 // NormalizeExposure normalizes an assistant capability exposure scope ("assistant_only", "personal_devices", "all_devices", or "tagged").
@@ -1395,7 +1396,7 @@ func NormalizeConfig(cfg Config) Config {
 	cfg.Models.DefaultChat = upgradeLegacyModel(cfg.Models.DefaultChat, def.Models.DefaultChat)
 	cfg.Models.Fast = upgradeLegacyModel(cfg.Models.Fast, def.Models.Fast)
 	cfg.Models.Frontier = upgradeLegacyModel(cfg.Models.Frontier, def.Models.Frontier)
-	cfg.Models.Decision = cmp.Or(strings.TrimSpace(cfg.Models.Decision), def.Models.Decision)
+	cfg.Models.Decision = upgradeLegacyModel(cfg.Models.Decision, def.Models.Decision)
 	if cfg.ZDR && strings.Contains(strings.ToLower(cfg.BaseURL), "openrouter.ai") && cfg.Models.Decision == "google/gemini-decision-1" {
 		cfg.Models.Decision = DefaultDecisionModel
 	}

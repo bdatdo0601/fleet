@@ -604,60 +604,6 @@ func collectAutoSecondaryRefs(tt DecisionAnswer, primaryID string, candSet map[s
 	return out
 }
 
-func (e *Engine) classifyTurnWithTopicsAndBriefings(
-	ctx context.Context,
-	cfg Config,
-	ch Channel,
-	cleanText string,
-	ongoing []Topic,
-	briefingItems []DigestItem,
-	wantsFrontierCheck, allowCompoundSplit bool,
-) topicClassificationResult {
-	if len(ongoing) == 0 && len(briefingItems) == 0 {
-		return topicClassificationResult{}
-	}
-	candidates := sortTopicsByUpdatedDesc(ongoing)
-	if len(candidates) > 8 {
-		candidates = candidates[:8]
-	}
-
-	recencyFallback := func() string {
-		if len(candidates) > 0 {
-			if ts, ok := parseMessageTime(candidates[0].UpdatedAt); ok && time.Since(ts) <= 10*time.Minute {
-				return candidates[0].ID
-			}
-		}
-		return ""
-	}
-
-	if normalizeRoutingConfig(cfg.Routing).Mode == RoutingModeOff || strings.TrimSpace(cfg.APIKey) == "" || strings.TrimSpace(cfg.Models.Decision) == "" {
-		return topicClassificationResult{TopicID: recencyFallback()}
-	}
-
-	canCompound := allowCompoundSplit && len(strings.TrimSpace(cleanText)) >= 24 && canRunObserver(cfg)
-	state, questions, candSet, briefingMap, metaMap := e.buildTopicClassificationInputs(ch, cleanText, candidates, briefingItems, wantsFrontierCheck, canCompound)
-	cCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
-		Lane:      "foreground",
-		Module:    "topics",
-		Stream:    "topics.classify",
-		ChannelID: ch.ID,
-	})
-	ans, err := e.llm.DecideState(cCtx, cfg, state, questions)
-	if err != nil {
-		return topicClassificationResult{TopicID: recencyFallback()}
-	}
-
-	if res, matched := interpretTopicClassifierAnswers(ans, cleanText, candidates, candSet, briefingMap, metaMap, normalizeTopicsConfig(cfg.Topics).SmartContinueProb); matched {
-		return res
-	} else if res.FrontierProb != nil || res.IsCompoundSplit {
-		res.TopicID = recencyFallback()
-		return res
-	}
-
-	res := topicClassificationResult{TopicID: recencyFallback()}
-	return res
-}
-
 func (e *Engine) isStarted() bool {
 	e.cfgMu.RLock()
 	defer e.cfgMu.RUnlock()
