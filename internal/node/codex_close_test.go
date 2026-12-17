@@ -185,3 +185,140 @@ func TestCodexHookChecksLiveApprovalStatus(t *testing.T) {
 		t.Fatal("running command reported as an approval")
 	}
 }
+
+func TestCodexArchiveClosesManagedTerminalOnce(t *testing.T) {
+	for _, backend := range []string{agents.BackendRex, agents.BackendTmux} {
+		t.Run(backend, func(t *testing.T) {
+			d := newOutboxTestDaemon(t)
+			d.opts.CodexBin = "/bin/echo"
+			d.opts.StateDir = t.TempDir()
+			pid := 123
+			ts := &trackedSession{rawID: archiveTestID, harness: "codex", backend: backend, pid: &pid, name: "shared", state: "working"}
+			d.sessions[archiveTestID] = ts
+			d.sessions["other"] = &trackedSession{rawID: "other", harness: "codex", backend: backend, name: "shared", state: "working"}
+			d.openOutbox()
+			mt := newMockCodexTransport()
+			d.codexAS.conn = mt
+			d.codexAS.connected = true
+			d.codexAS.loadedThreads[archiveTestID] = true
+			synctest.Test(t, func(t *testing.T) {
+				var targets []session.KillTarget
+				d.opts.KillAgentFn = func(target session.KillTarget, _, _ io.Writer) error {
+					if d.hasSession(target.FullRawID) {
+						t.Error("terminal cleanup ran before closing the session")
+					}
+					targets = append(targets, target)
+					return nil
+				}
+				notify := func(method, id string) {
+					params, _ := json.Marshal(map[string]string{"threadId": id})
+					d.codexAS.handleNotification(codexRPCMsg{Method: method, Params: params})
+					synctest.Wait()
+				}
+				notify("thread/closed", archiveTestID)
+				if !d.hasSession(archiveTestID) || len(targets) != 0 {
+					t.Fatal("unload closed the terminal")
+				}
+				d.ProcessHook(t.Context(), HookEnvelope{Harness: "codex", RawID: archiveTestID, State: "waiting_permission", Event: "PermissionRequest"})
+				if backend == agents.BackendTmux {
+					params, _ := json.Marshal(map[string]string{"threadId": archiveTestID})
+					d.codexAS.handleServerRequest(codexRPCMsg{ID: json.RawMessage("42"), Method: "item/commandExecution/requestApproval", Params: params})
+					time.Sleep(d.opts.CodexPermissionGrace + time.Second)
+					synctest.Wait()
+					if ts.state != "waiting_permission" {
+						t.Fatalf("expected pending permission, got %s", ts.state)
+					}
+					d.out = nil
+				}
+				notify("thread/archived", archiveTestID)
+				notify("thread/archived", archiveTestID)
+				notify("thread/closed", archiveTestID)
+				notify("thread/archived", "unknown")
+				time.Sleep(d.opts.CodexPermissionGrace + time.Second)
+				synctest.Wait()
+				if len(targets) != 1 || targets[0] != (session.KillTarget{Harness: "codex", FullRawID: archiveTestID}) {
+					t.Fatalf("unexpected terminal targets: %+v", targets)
+				}
+				if d.hasSession(archiveTestID) || !d.hasSession("other") || len(mt.outCh) > 0 || ts.permDebounceTimer != nil {
+					t.Fatal("archive changed another session, echoed RPC or retained pending work")
+				}
+				var closed int
+				for _, frame := range d.out {
+					if frame.Event == nil {
+						continue
+					}
+					snap := frame.Event.Session
+					if snap.RawID != archiveTestID || snap.State != "closed" || snap.CloseReason != "codex_thread_archived" {
+						t.Fatalf("unexpected event: %+v", frame.Event)
+					}
+					closed++
+				}
+				if closed != 1 || d.codexAS.hasPendingAction("codex-as:42") {
+					t.Fatalf("got %d close events", closed)
+				}
+			})
+			d.sessions = map[string]*trackedSession{}
+			d.loadPersistedSessions()
+			if d.hasSession(archiveTestID) || !d.hasSession("other") {
+				t.Fatal("unexpected sessions after reload")
+			}
+		})
+	}
+}
+
+func TestCodexArchiveAppOnlyAndOtherHarness(t *testing.T) {
+	d := newOutboxTestDaemon(t)
+	d.opts.KillAgentFn = func(session.KillTarget, io.Writer, io.Writer) error {
+		t.Error("unexpected terminal cleanup")
+		return nil
+	}
+	d.sessions["app"] = &trackedSession{rawID: "app", harness: "codex", backend: agents.BackendStandalone, state: "idle"}
+	d.sessions["claude"] = &trackedSession{rawID: "claude", harness: "claude", backend: agents.BackendRex, state: "working"}
+	d.codexAS.handleThreadLifecycleNotification("thread/archived", "app", nil)
+	d.codexAS.handleThreadLifecycleNotification("thread/archived", "claude", nil)
+	if d.hasSession("app") || !d.hasSession("claude") {
+		t.Fatal("unexpected archive targets")
+	}
+}
+
+func TestCodexReconcileConfirmsArchivedTranscript(t *testing.T) {
+	d := newOutboxTestDaemon(t)
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	name := "rollout-2026-12-17T11-00-00-" + archiveTestID + ".jsonl"
+	path := filepath.Join(home, "sessions", "2026", "12", "17", name)
+	archive := filepath.Join(home, "archived_sessions", name)
+	for _, file := range []string{path, archive} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.sessions[archiveTestID] = &trackedSession{rawID: archiveTestID, harness: "codex", backend: agents.BackendRex, rexSession: "rex-a", state: "idle", transcriptPath: path}
+	killed := make(chan string, 1)
+	d.opts.KillAgentFn = func(target session.KillTarget, _, _ io.Writer) error { killed <- target.FullRawID; return nil }
+	d.reconcileOne(t.Context(), archiveTestID)
+	if !d.hasSession(archiveTestID) {
+		t.Fatal("missing transcript was treated as an archive")
+	}
+	for _, file := range []string{archive, path} {
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.reconcileOne(t.Context(), archiveTestID)
+	if !d.hasSession(archiveTestID) {
+		t.Fatal("active transcript was treated as an archive")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	d.reconcileOne(t.Context(), archiveTestID)
+	select {
+	case id := <-killed:
+		if id != archiveTestID || d.hasSession(id) {
+			t.Fatal("wrong session closed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missed archive did not close terminal")
+	}
+}

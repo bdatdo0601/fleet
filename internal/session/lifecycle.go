@@ -561,12 +561,7 @@ func Kill(harness, name string, stdout io.Writer) error {
 		return nil
 	}
 	if rexID := rexSessionID(spec, session); rexID != "" {
-		if _, err := runCmdCapture("rex", "kill", rexID); err != nil {
-			return err
-		}
-		removeRexStartupFiles(spec, name)
-		_, _ = fmt.Fprintf(stdout, "Killed %s\n", name)
-		return nil
+		return killRexSession(spec, name, rexID, stdout)
 	}
 	if spec.Name == HarnessAgy {
 		if st, ok := agyAppSessionActive(name); ok {

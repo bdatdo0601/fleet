@@ -262,11 +262,15 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 	return res, nil, nil
 }
 
-func (d *Daemon) execClose(ctx context.Context, p agents.NodeCloseParams) error {
+func (d *Daemon) killAgent(target session.KillTarget) error {
 	killFn := d.opts.KillAgentFn
 	if killFn == nil {
 		killFn = session.KillAgent
 	}
+	return killFn(target, d.opts.Stdout, d.opts.Stderr)
+}
+
+func (d *Daemon) execClose(ctx context.Context, p agents.NodeCloseParams) error {
 	sessHarness, ok := session.NormalizeHarness(p.Harness)
 	if !ok {
 		sessHarness = p.Harness
@@ -280,13 +284,13 @@ func (d *Daemon) execClose(ctx context.Context, p agents.NodeCloseParams) error 
 			}
 		}
 	}
-	err := killFn(session.KillTarget{
+	err := d.killAgent(session.KillTarget{
 		SessionID: p.SessionID,
 		Harness:   sessHarness,
 		Name:      p.Name,
 		FullRawID: p.FullRawID,
 		PID:       p.PID,
-	}, d.opts.Stdout, d.opts.Stderr)
+	})
 	d.removeTrackedByTarget(p.FullRawID, p.Name)
 	if err == nil {
 		d.codexAS.archiveThreads(ctx, ids, d.opts.Stderr)

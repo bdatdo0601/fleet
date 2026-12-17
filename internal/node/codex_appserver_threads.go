@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
@@ -171,7 +170,6 @@ func (c *codexAppServerClient) handleThreadLifecycleNotification(method, threadI
 		c.handleThreadStatusChanged(threadID, params)
 	case "thread/closed", "thread/archived":
 		if threadID != "" {
-			c.finishThreadRequests(threadID)
 			c.mu.Lock()
 			delete(c.loadedThreads, threadID)
 			delete(c.subscribedThreads, threadID)
@@ -180,14 +178,10 @@ func (c *codexAppServerClient) handleThreadLifecycleNotification(method, threadI
 			delete(c.agentTextBuf, threadID)
 			c.mu.Unlock()
 			if c.daemon != nil {
-				c.daemon.mu.Lock()
-				ts, ok := c.daemon.sessions[threadID]
-				unmanaged := ok && ts.pid == nil
-				c.daemon.mu.Unlock()
-				if unmanaged {
-					c.daemon.closeTrackedSession(threadID, "codex_thread_"+strings.TrimPrefix(method, "thread/"))
-				}
+				c.daemon.closeCodexThread(threadID, method == "thread/archived")
 			}
+			// Clear requests after closing to avoid a spurious working event.
+			c.finishThreadRequests(threadID)
 		}
 	case "serverRequest/resolved":
 		reqIDRaw, _ := json.Marshal(params["requestId"])

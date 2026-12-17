@@ -445,12 +445,18 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 		return
 	}
 	harness, backend, cwd, pid, state := ts.harness, ts.backend, ts.cwd, ts.pid, ts.state
+	transcriptPath := ts.transcriptPath
 	var claudeProbeTarget *trackedSession
 	if harness == "claude" && ts.remoteURL == "" {
 		claudeProbeTarget = cloneTrackedSession(ts)
 	}
 	d.mu.Unlock()
 
+	// A separate Codex app server or a disconnected node can miss the notification.
+	if harness == session.HarnessCodex && session.CodexTranscriptArchived(rawID, transcriptPath) {
+		d.codexAS.handleThreadLifecycleNotification("thread/archived", rawID, nil)
+		return
+	}
 	closed, agyStatus := d.reconcileSessionLiveness(rawID, harness, backend, pid)
 	if closed {
 		return
@@ -533,20 +539,24 @@ func (d *Daemon) closeTrackedSession(rawID, reason string) {
 		d.mu.Unlock()
 		return
 	}
+	seq, data := d.closeTrackedSessionLocked(ts, reason)
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
+}
+
+func (d *Daemon) closeTrackedSessionLocked(ts *trackedSession, reason string) (uint64, []byte) {
 	snap := d.toSnapshot(ts)
 	snap.State = "closed"
 	snap.CloseReason = reason
 	d.cancelPermDebounceLocked(ts)
-	delete(d.sessions, rawID)
+	delete(d.sessions, ts.rawID)
 	d.enqueueEventLocked(agents.NodeEventPush{
 		Session:   snap,
 		EventKind: agents.EventStateUpdate,
 		Summary:   "state -> closed (" + reason + ")",
 		Payload:   map[string]any{"new_state": "closed", "close_reason": reason},
 	})
-	seq, data := d.snapshotPersistLocked()
-	d.mu.Unlock()
-	d.writePersistedSessions(seq, data)
+	return d.snapshotPersistLocked()
 }
 
 func (d *Daemon) removeTrackedByTarget(rawID, name string) {
