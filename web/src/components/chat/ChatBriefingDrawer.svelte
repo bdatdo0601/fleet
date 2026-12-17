@@ -272,7 +272,7 @@
 </script>
 
 <div class={active ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
-  <div class="px-3 py-2 border-b border-border flex flex-wrap items-center justify-between gap-1.5">
+  <div class="shrink-0 px-3 py-2 border-b border-border flex flex-wrap items-center justify-between gap-1.5">
     <span class="text-xs font-medium text-text-muted">{summaryText}</span>
     <div class="flex flex-wrap items-center gap-1">
       <button
@@ -298,13 +298,13 @@
     </div>
   </div>
 
-  <div class="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 flex flex-col gap-2.5">
+  <div class="flex-1 basis-0 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden [-webkit-overflow-scrolling:touch] overscroll-contain px-3 pt-2.5 pb-[max(18px,env(safe-area-inset-bottom))] flex flex-col gap-2.5">
     {#if loadError}
-      <AlertBanner variant="danger">{loadError}</AlertBanner>
+      <AlertBanner variant="danger" className="shrink-0">{loadError}</AlertBanner>
     {/if}
 
     {#if morningItems.length > 0}
-      <section class="rounded-[10px] border border-border-subtle bg-surface-alt px-3 py-2 text-xs">
+      <section class="shrink-0 min-w-0 rounded-[10px] border border-border-subtle bg-surface-alt px-3 py-2 text-xs">
         <h3 class="font-semibold text-text">Morning catch-up · {morningItems.length} overnight</h3>
         <ul class="mt-1 list-disc pl-4 space-y-1 text-text-muted wrap-anywhere">
           {#each morningItems.slice(0, 3) as item (item.digest_id)}
@@ -318,9 +318,9 @@
     {/if}
 
     {#if loading && board.items.length === 0}
-      <div class="text-xs text-text-soft py-4 text-center">Loading live briefing…</div>
+      <div class="shrink-0 text-xs text-text-soft py-4 text-center">Loading live briefing…</div>
     {:else if board.items.length === 0}
-      <div class="text-xs text-text-soft border border-dashed border-border rounded-[10px] px-3 py-4 text-center">
+      <div class="shrink-0 text-xs text-text-soft border border-dashed border-border rounded-[10px] px-3 py-4 text-center">
         All clear — no active briefings. Action items stay live until resolved · FYI items clear automatically.
       </div>
     {:else if partition.mode === "flat"}
@@ -339,7 +339,7 @@
       {/each}
     {:else}
       {#if partition.actionItems.length > 0}
-        <section class="flex flex-col gap-1.5 min-w-0">
+        <section class="flex flex-col gap-1.5 shrink-0 min-w-0">
           <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-danger-text">
             Urgent ({partition.actionItems.length})
           </div>
@@ -379,7 +379,7 @@
 
     {#if (board.recently_cleared?.length ?? 0) > 0}
       {@const clearedList = board.recently_cleared ?? []}
-      <section class="pt-1 border-t border-border-subtle/70 min-w-0">
+      <section class="pt-1 border-t border-border-subtle/70 shrink-0 min-w-0">
         <button
           type="button"
           class="w-full flex items-center justify-between gap-2 py-1 text-left bg-transparent border-0 text-[11px] font-medium text-text-soft hover:text-text cursor-pointer"
