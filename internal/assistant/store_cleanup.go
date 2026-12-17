@@ -64,6 +64,9 @@ func migrateBriefingLinksAndCleanup(db *sql.DB) error {
 	if err := ensureColumn(db, "assistant_digest_items", "trace_key", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_digest_trace_history ON assistant_digest_items(trace_key, trusted, id)`); err != nil {
+		return err
+	}
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_assistant_digest_trace ON assistant_digest_items(status, trace_key, updated_at DESC)`); err != nil {
 		return err
 	}

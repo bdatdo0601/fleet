@@ -341,13 +341,13 @@ func (s *Store) MergeDigestItems(sourceID, targetID, nowISO string) (DigestItem,
 	}
 
 	if incompatibleTraces(src.TraceKey, dst.TraceKey) {
-		return DigestItem{}, newErr("Cannot merge unrelated threads or calendar events", http.StatusBadRequest)
+		return DigestItem{}, newErr("Cannot merge unrelated conversations or tasks", http.StatusBadRequest)
 	}
 	if _, err := tx.Exec(
 		`INSERT OR IGNORE INTO assistant_digest_events(
-			digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at
+			digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at, evidence_json
 		)
-		SELECT ?, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at
+		SELECT ?, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at, evidence_json
 		FROM assistant_digest_events WHERE digest_id = ?`,
 		dst.ID, src.ID,
 	); err != nil {

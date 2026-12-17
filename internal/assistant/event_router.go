@@ -302,6 +302,9 @@ func (e *Engine) decideIngressOutcome(cfg EventsConfig, ev events.Event, now tim
 	if evType == "agent.handoff" || evType == "conversation.reconcile_ambiguous" {
 		return IngressSinkEscalate, defaultCh, TriageTierImmediate, "", "", evType
 	}
+	if conv, ok := extractConversationPayload(ev); ok && conv.Signal == "reply" && e.store != nil && e.store.hasClosedConversation(deriveEventTraceKey(ev)) {
+		return IngressSinkDigest, defaultCh, "", "", "", "conversation_continued"
+	}
 	if reason, noisy := isStaticNoiseEvent(cfg, ev); noisy {
 		return IngressSinkNoise, "events", "", "", "", reason
 	}

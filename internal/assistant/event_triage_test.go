@@ -1118,7 +1118,7 @@ func TestTriageSweepConcurrentCASAndHoldLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Concurrent update while Jev is deciding causes CommitDigestTriageDecision CAS mismatch -> stale_rearm, zero duplicate briefing/inbox.
+	// 1. Concurrent update while triage is deciding causes CommitDigestTriageDecision CAS mismatch -> stale_rearm, zero duplicate briefing/inbox.
 	t0 := time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC)
 	card, err := eng.store.UpsertDigestItem(DigestItem{
 		ID: "dg-cas", Category: "github", SuggestedChannel: "general", Subject: "github:org/cas#1",
@@ -1740,7 +1740,7 @@ func TestTriageDecisionMaxTokensAndTruncatedStrictRejection(t *testing.T) {
 	}
 	tCfg := normalizeEventTriageConfig(eng.Config().Events.Triage)
 
-	_, err := eng.decideTriageBatchWithScores(t.Context(), eng.Config(), tCfg, []DigestItem{{ID: "dg-1", Title: "Test"}}, nil, nil, nil, nil, "sweep")
+	_, err := eng.decideTriageBatch(t.Context(), eng.Config(), tCfg, []DigestItem{{ID: "dg-1", Title: "Test"}}, nil, nil, nil, "sweep")
 	if err == nil || !strings.Contains(err.Error(), "truncated content") {
 		t.Fatalf("expected truncated content error from decideTriageBatch, got %v", err)
 	}

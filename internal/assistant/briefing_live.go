@@ -79,33 +79,6 @@ func customNextCheckAtOrDefault(now time.Time, checkCount int, briefingState str
 	return computeBriefingNextCheckAt(now, checkCount, briefingState)
 }
 
-// UpdateDigestPriority updates priority_score (and priority_reason when non-empty) without altering digest revision.
-func (s *Store) UpdateDigestPriority(id string, score int, reason string) error {
-	if s == nil || s.db == nil {
-		return nil
-	}
-	cleanID := strings.TrimSpace(id)
-	if cleanID == "" {
-		return nil
-	}
-	clamped := min(max(score, 0), 100)
-	cleanReason := truncateText(strings.TrimSpace(reason), 80)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return errors.New("assistant store is closed")
-	}
-	if cleanReason != "" {
-		_, err := s.db.Exec(
-			`UPDATE assistant_digest_items SET priority_score = ?, priority_reason = ? WHERE id = ?`,
-			clamped, cleanReason, cleanID,
-		)
-		return err
-	}
-	_, err := s.db.Exec(`UPDATE assistant_digest_items SET priority_score = ? WHERE id = ?`, clamped, cleanID)
-	return err
-}
-
 // ListRecentlyAutoClearedBriefings returns recently auto-cleared briefing cards ordered newest resolved first.
 func (s *Store) ListRecentlyAutoClearedBriefings(sinceISO string, limit int) ([]LiveBriefingClearedItem, error) {
 	if s == nil || s.db == nil {

@@ -57,20 +57,21 @@ type EventDecision struct {
 
 // DigestRawEvent represents one raw event linked to a DigestItem via assistant_digest_events.
 type DigestRawEvent struct {
-	DigestID           string `json:"digest_id"`
-	RawEventID         int64  `json:"raw_event_id"`
-	EventType          string `json:"event_type"`
-	Source             string `json:"source"`
-	Actor              string `json:"actor,omitempty"`
-	Title              string `json:"title"`
-	Summary            string `json:"summary,omitempty"`
-	URL                string `json:"url,omitempty"`
-	Severity           string `json:"severity"`
-	Trusted            bool   `json:"trusted"`
-	TrustSource        string `json:"trust_source,omitempty"`
-	CurrentRuleTrusted *bool  `json:"current_rule_trusted,omitempty"`
-	CurrentRuleSource  string `json:"current_rule_source,omitempty"`
-	CreatedAt          string `json:"created_at"`
+	Evidence           *messageEvidence `json:"evidence,omitempty"`
+	DigestID           string           `json:"digest_id"`
+	RawEventID         int64            `json:"raw_event_id"`
+	EventType          string           `json:"event_type"`
+	Source             string           `json:"source"`
+	Actor              string           `json:"actor,omitempty"`
+	Title              string           `json:"title"`
+	Summary            string           `json:"summary,omitempty"`
+	URL                string           `json:"url,omitempty"`
+	Severity           string           `json:"severity"`
+	Trusted            bool             `json:"trusted"`
+	TrustSource        string           `json:"trust_source,omitempty"`
+	CurrentRuleTrusted *bool            `json:"current_rule_trusted,omitempty"`
+	CurrentRuleSource  string           `json:"current_rule_source,omitempty"`
+	CreatedAt          string           `json:"created_at"`
 }
 
 const eventDecisionsSchema = `
@@ -97,6 +98,15 @@ CREATE INDEX IF NOT EXISTS idx_event_decisions_digest ON assistant_event_decisio
 CREATE INDEX IF NOT EXISTS idx_event_decisions_approval ON assistant_event_decisions(approval_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_event_decisions_created ON assistant_event_decisions(created_at);
 
+CREATE TABLE IF NOT EXISTS assistant_trace_state (
+ trace_key TEXT NOT NULL,
+ trusted INTEGER NOT NULL,
+ through_id INTEGER NOT NULL,
+ digest_id TEXT NOT NULL,
+ brief_json TEXT NOT NULL,
+ updated_at TEXT NOT NULL,
+ PRIMARY KEY(trace_key,trusted)
+);
 CREATE TABLE IF NOT EXISTS assistant_digest_events (
   digest_id    TEXT NOT NULL,
   raw_event_id INTEGER NOT NULL,
@@ -121,6 +131,7 @@ func migrateEventDecisionsSchema(db *sql.DB) error {
 	}
 	for _, spec := range []struct{ col, def string }{
 		{"summary", "TEXT NOT NULL DEFAULT ''"},
+		{"evidence_json", "TEXT NOT NULL DEFAULT ''"},
 		{"url", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, "assistant_digest_events", spec.col, spec.def); err != nil {
@@ -383,7 +394,7 @@ func (s *Store) ListDigestRawEvents(digestID string) ([]DigestRawEvent, error) {
 		return nil, errors.New("assistant store is closed")
 	}
 	rows, err := s.db.Query(
-		`SELECT digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at
+		`SELECT digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at, evidence_json
 		 FROM assistant_digest_events WHERE digest_id = ? ORDER BY raw_event_id ASC`,
 		cleanID,
 	)
@@ -393,13 +404,17 @@ func (s *Store) ListDigestRawEvents(digestID string) ([]DigestRawEvent, error) {
 	defer func() { _ = rows.Close() }()
 	out := []DigestRawEvent{}
 	for rows.Next() {
+		var evidenceJSON string
 		var r DigestRawEvent
 		var trustedInt int
 		if sErr := rows.Scan(
 			&r.DigestID, &r.RawEventID, &r.EventType, &r.Source, &r.Actor,
-			&r.Title, &r.Summary, &r.URL, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt,
+			&r.Title, &r.Summary, &r.URL, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt, &evidenceJSON,
 		); sErr != nil {
 			return nil, sErr
+		}
+		if evidenceJSON != "" {
+			_ = json.Unmarshal([]byte(evidenceJSON), &r.Evidence)
 		}
 		r.Trusted = trustedInt != 0
 		out = append(out, r)

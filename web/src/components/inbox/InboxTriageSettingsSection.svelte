@@ -363,11 +363,6 @@
         </Field>
       </div>
 
-      <label class="flex items-center gap-2 text-[13px] cursor-pointer">
-        <input type="checkbox" bind:checked={form.evTriageJevScoringEnabled} />
-        <span>Enable batched Jev priority scoring &amp; noise fast-drop before synthesis</span>
-      </label>
-
       <Field label="Scheduled Briefing Times (comma-separated HH:MM)" hint="Triggers a full Triage briefing mode sweep at these times">
         {#snippet children(id)}
           <input {id} type="text" placeholder="08:30, 17:30" bind:value={form.evDigestTimes} />

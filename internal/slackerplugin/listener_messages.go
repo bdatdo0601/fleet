@@ -110,7 +110,7 @@ func isIgnoredSlackSocketMessage(acct AccountMeta, p eventsAPIPayload) bool {
 	if acct.BotUserID != "" && p.Event.User == acct.BotUserID {
 		return true
 	}
-	return strings.TrimSpace(p.Event.Text) == "" || p.Event.Channel == ""
+	return (strings.TrimSpace(p.Event.Text) == "" && len(p.Event.Files) == 0) || p.Event.Channel == ""
 }
 
 func slackSocketEventDedupeKey(acctID, evType string, isBotMention bool, p eventsAPIPayload) string {

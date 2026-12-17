@@ -43,6 +43,14 @@
       rows.push({ label: "Result", value: brief.result.trim() });
     }
 
+    if (brief.addressed_to?.trim()) {
+      rows.push({ label: "Asked", value: brief.addressed_to.trim() });
+    }
+
+    if (brief.open_question?.trim()) {
+      rows.push({ label: "Unknown", value: brief.open_question.trim() });
+    }
+
     return rows;
   });
 </script>

@@ -97,6 +97,7 @@ func formatReadMessagesConcise(r ReadMessagesResult) string {
 		} else if msg.ReplyCount > 0 {
 			line += fmt.Sprintf(" [replies=%d]", msg.ReplyCount)
 		}
+		line += formatFileEvidence(msg.Files)
 		if len(msg.Reactions) > 0 {
 			rx := make([]string, 0, len(msg.Reactions))
 			for _, r := range msg.Reactions {
@@ -156,4 +157,15 @@ func formatListChannelsConcise(m map[string]any) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+func formatFileEvidence(files []fileReference) string {
+	var line strings.Builder
+	for _, file := range files {
+		fmt.Fprintf(&line, " [file=%s %s]", file.ID, file.Name)
+		if file.Text != "" {
+			line.WriteString(" [OCR: " + file.Text + "]")
+		}
+	}
+	return line.String()
 }

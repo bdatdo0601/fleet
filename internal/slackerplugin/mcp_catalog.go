@@ -5,9 +5,10 @@ import (
 )
 
 type mcpToolSpec struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Annotations map[string]bool `json:"annotations,omitempty"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema map[string]any  `json:"inputSchema"`
 }
 
 func slackerMCPTools() []mcpToolSpec {
@@ -39,17 +40,19 @@ func messagingMCPTools() []mcpToolSpec {
 		},
 		{
 			Name:        "read_messages",
+			Annotations: map[string]bool{"readOnlyHint": true},
 			Description: "Read Slack channel history, thread replies, or workspace search results (managed devices require an authorized channel).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"account":   map[string]any{"type": "string", "description": "Optional Slack account ID."},
-					"channel":   map[string]any{"type": "string", "description": "Channel ID (e.g. C123), #channel-name, @username (DM), or Slack channel/message/thread URL."},
-					"thread_ts": map[string]any{"type": "string", "description": "Optional thread root timestamp (extracted automatically when channel is a Slack thread/message URL)."},
-					"query":     map[string]any{"type": "string", "description": "Optional search/filter text."},
-					"oldest":    map[string]any{"type": "string", "description": "Optional oldest Slack timestamp."},
-					"limit":     map[string]any{"type": "integer", "description": "Max messages to return (default 20, max 100)."},
-					"detail":    map[string]any{"type": "string", "enum": []string{"concise", "full"}, "description": "Response detail: concise (default) or full."},
+					"account":    map[string]any{"type": "string", "description": "Optional Slack account ID."},
+					"channel":    map[string]any{"type": "string", "description": "Channel ID (e.g. C123), #channel-name, @username (DM), or Slack channel/message/thread URL."},
+					"thread_ts":  map[string]any{"type": "string", "description": "Optional thread root timestamp (extracted automatically when channel is a Slack thread/message URL)."},
+					"query":      map[string]any{"type": "string", "description": "Optional search/filter text."},
+					"extract_ts": map[string]any{"type": "string", "description": "Admin only. Read one exact message and extract local screenshot text, if available."},
+					"oldest":     map[string]any{"type": "string", "description": "Optional oldest Slack timestamp."},
+					"limit":      map[string]any{"type": "integer", "description": "Max messages to return (default 20, max 100)."},
+					"detail":     map[string]any{"type": "string", "enum": []string{"concise", "full"}, "description": "Response detail: concise (default) or full."},
 				},
 			},
 		},

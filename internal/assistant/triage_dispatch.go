@@ -217,7 +217,7 @@ func (e *Engine) recordTriageDecisionTrace(it DigestItem, dec triageDecisionItem
 	if !it.IsTrusted() {
 		trustVerdict = TrustVerdictUntrusted
 	}
-	actorType := cmp.Or(dec.ActorType, ActorTypeJev)
+	actorType := cmp.Or(dec.ActorType, ActorTypeLLM)
 	actorID := cmp.Or(dec.ActorID, "triage")
 	if outcome == "stale_rearm" {
 		actorType = ActorTypeSystem
@@ -736,7 +736,7 @@ func (e *Engine) enqueueInvestigateTriageGroup(_ context.Context, group []resolv
 		"decision":           decision,
 		"triage_investigate": true,
 		"trigger_source":     "digest_triage",
-		"trigger_actor":      cmp.Or(committedGroup[0].Decision.ActorType, ActorTypeJev),
+		"trigger_actor":      cmp.Or(committedGroup[0].Decision.ActorType, ActorTypeLLM),
 		"trigger_digest_id":  committedGroup[0].Item.ID,
 		"prompt":             prompt,
 		"topic_title":        truncateText(firstTitle, 64),

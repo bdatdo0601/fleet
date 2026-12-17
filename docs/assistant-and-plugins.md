@@ -35,7 +35,7 @@ Slack Socket Mode listening, reaction-triggered session dispatch, `@bot` delegat
    ```bash
    fleet plugin install slacker
    ```
-   Use the `fleet-slack` skill (`mcp__slacker__get_manifest`) or the `#plugins` / `https://slacker.<mesh-domain>` UI to copy the Slack App Manifest. The manifest configures Socket Mode, a Bot User (`Fleet Assistant` with `app_mention`, `app_mentions:read`, `chat:write`, and `reactions:write`), `reaction_added`, and User OAuth scopes (`reactions:read`, `reactions:write`, `channels:history`, `groups:history`, `im:history`, `mpim:history`, `channels:read`, `groups:read`, `users:read`, `chat:write`, `search:read`).
+   Use the `fleet-slack` skill (`mcp__slacker__get_manifest`) or the `#plugins` / `https://slacker.<mesh-domain>` UI to copy the Slack App Manifest. The manifest configures Socket Mode, a Bot User (`Fleet Assistant` with `app_mention`, `app_mentions:read`, `chat:write`, and `reactions:write`), `reaction_added`, and User OAuth scopes (`reactions:read`, `reactions:write`, `channels:history`, `groups:history`, `im:history`, `mpim:history`, `channels:read`, `groups:read`, `users:read`, `chat:write`, `search:read`, `files:read`).
 2. **Create the Slack app and store credentials in 1Password:**
    - Open `https://api.slack.com/apps` -> **Create New App** -> **From a manifest** -> pick the workspace -> paste the manifest -> create.
    - Generate an App-Level Token (`xapp-...`) with `connections:write`, install the app to obtain the User OAuth Token (`xoxp-...`) and Bot User OAuth Token (`xoxb-...`), and invite the bot into target channels (`/invite @Fleet Assistant`).
@@ -49,6 +49,14 @@ Slack Socket Mode listening, reaction-triggered session dispatch, `@bot` delegat
    Configure workspace accounts, channel-to-device/repo mappings, emoji-to-harness mappings, and `allow_unmapped_send` via `fleet plugin config set slacker ...`, the Web UI (`https://slacker.<mesh-domain>` / `#plugins`), or the `mcp__slacker__*` admin tools.
 4. **React in Slack:**
    React to a message in a mapped channel with `:claude:`, `:agy:`, or `:codex:`. The `slacker` plugin validates `authorized_user_id`, persists the job in its plugin data directory before acknowledging Socket Mode, emits `slack.*` events into the Fleet Event Bus (`plugin_streams`), and dispatches `fleet session` via Fleet's plugin `spawn` capability.
+
+### Screenshot evidence
+
+For an existing installation, add the user scope [`files:read`](https://docs.slack.dev/reference/scopes/files.read/), reinstall the Slack app and update its user token if Slack rotates it. Restart Slacker after replacing the token. Text history works without this scope.
+
+The listener records file IDs, names and media types, including file-only messages. It keeps private download URLs out of events. The assistant can request one screenshot for a short message or direct mention. Slacker checks admin access, reads the exact message, and downloads only a Slack-hosted PNG or JPEG. It rejects redirects, images over 4 MiB and images over 12 megapixels.
+
+Slacker uses Apple Vision on macOS or the `tesseract` executable on Linux. The image stays local. Fleet stores up to 800 characters of extracted text with the digest event. That text can reach configured model providers like other message content. If access or recognition fails, the reference remains available for investigation.
 
 ### Agent Slack tools & delegation
 
