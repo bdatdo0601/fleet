@@ -1,4 +1,5 @@
-import type { LiveBriefingCounts } from '../triageTypes';
+import { getNumberProp, getStringProp, isJsonObject, type JsonValue } from '../decode';
+import type { DigestBrief, LiveBriefingCounts } from '../triageTypes';
 import type { BadgeVariant } from '../types';
 
 export interface PriorityBadgeInfo {
@@ -113,4 +114,35 @@ export function formatBriefingSummaryText(counts: LiveBriefingCounts) {
   }
 
   return `Live · ${parts.join(' · ')}`;
+}
+
+export function decodeDigestBrief(raw: JsonValue | undefined) {
+  if (!isJsonObject(raw)) {
+    return undefined;
+  }
+
+  const situation = getStringProp(raw, 'situation').trim();
+  const task = getStringProp(raw, 'task').trim();
+  const action = getStringProp(raw, 'action').trim();
+  const result = getStringProp(raw, 'result').trim();
+  const currentState = getStringProp(raw, 'current_state').trim();
+  const stateDetail = getStringProp(raw, 'state_detail').trim();
+
+  if (!(situation || task || action || result || currentState || stateDetail)) {
+    return undefined;
+  }
+
+  const revision = getNumberProp(raw, 'revision', 0);
+
+  return {
+    situation: situation || undefined,
+    task: task || undefined,
+    action: action || undefined,
+    result: result || undefined,
+    current_state: currentState || undefined,
+    state_detail: stateDetail || undefined,
+    model: getStringProp(raw, 'model').trim() || undefined,
+    revision: revision > 0 ? revision : undefined,
+    synthesized_at: getStringProp(raw, 'synthesized_at').trim() || undefined,
+  } satisfies DigestBrief;
 }

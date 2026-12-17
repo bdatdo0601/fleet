@@ -127,6 +127,7 @@ export interface LiveBriefingItem {
   triage_note?: string;
   brief_line?: string;
   suggested_action?: string;
+  brief?: DigestBrief;
   briefing_state?: string;
   priority_score?: number;
   priority_reason?: string;
@@ -169,6 +170,18 @@ export interface LiveBriefingBoard {
   action_ttl_hours?: number;
   recheck_policy?: string;
   last_sweep_at?: string;
+}
+
+export interface MuteRule {
+  id: string;
+  pattern?: string;
+  subject?: string;
+  actor?: string;
+  reason?: string;
+  until?: string;
+  scope?: string;
+  source?: string;
+  kind?: string;
 }
 
 export interface RuleTestSample {

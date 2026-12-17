@@ -105,10 +105,42 @@ func computePriorityScoreFromProbs(ans DecisionAnswer) (int, string) {
 	}
 }
 
+func briefRequiresAttention(b *DigestBrief) bool {
+	if b == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(b.CurrentState)) {
+	case "needs_reply", "action_needed", "blocked":
+		return true
+	default:
+		return false
+	}
+}
+
+func attachBriefSummaryToView(view map[string]any, b *DigestBrief) {
+	if !b.hasContent() {
+		return
+	}
+	if b.CurrentState != "" {
+		view["brief_state"] = b.CurrentState
+	}
+	if b.StateDetail != "" {
+		view["brief_detail"] = truncateText(b.StateDetail, 120)
+	}
+}
+
 func fallbackPriorityScoreForItem(it DigestItem, urgency string) int {
 	sev := strings.ToLower(strings.TrimSpace(it.Severity))
 	if sev == "critical" || sev == "error" {
 		return 85
+	}
+	if it.Brief != nil {
+		switch strings.ToLower(strings.TrimSpace(it.Brief.CurrentState)) {
+		case "blocked":
+			return 80
+		case "needs_reply", "action_needed":
+			return 70
+		}
 	}
 	if sev == "warn" || sev == "warning" || strings.EqualFold(strings.TrimSpace(urgency), "action") {
 		return 65
@@ -166,14 +198,16 @@ func (e *Engine) buildJevBatchState(cfg Config, due, activeBriefings []DigestIte
 	if len(activeBriefings) > 0 {
 		briefViews := make([]map[string]any, 0, len(activeBriefings))
 		for _, ab := range activeBriefings {
-			briefViews = append(briefViews, map[string]any{
+			bv := map[string]any{
 				"id":             ab.ID,
 				"category":       ab.Category,
 				"title":          cmp.Or(ab.BriefingLine, ab.Title),
 				"urgency":        ab.BriefingUrgency,
 				"priority_score": ab.PriorityScore,
 				"live_status":    ab.LiveStatus,
-			})
+			}
+			attachBriefSummaryToView(bv, ab.Brief)
+			briefViews = append(briefViews, bv)
 		}
 		state["active_briefings"] = briefViews
 	}
@@ -321,6 +355,7 @@ func (e *Engine) applyJevFastNoiseDrop(
 			(sc.Disposition == "noise" || sc.Disposition == "handled") &&
 			sc.Confidence >= jevFastNoiseConfidence &&
 			!importantNotice(it) &&
+			!briefRequiresAttention(it.Brief) &&
 			sev != "error" && sev != "critical"
 		if !isDrop {
 			surviving = append(surviving, it)
@@ -511,6 +546,7 @@ func buildActiveBriefingPromptViews(activeBriefings []DigestItem) []map[string]a
 		if ab.BriefingGroupKey != "" {
 			bv["group_key"] = ab.BriefingGroupKey
 		}
+		attachBriefSummaryToView(bv, ab.Brief)
 		briefingViews = append(briefingViews, bv)
 	}
 	return briefingViews
