@@ -1,6 +1,7 @@
 <script lang="ts">
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
+  import ActionsView from "./ActionsView.svelte";
   import MemoryView from "./MemoryView.svelte";
   import SkillsView from "./SkillsView.svelte";
 
@@ -20,6 +21,13 @@
       return {
         section: "skills" as const,
         childSub: activeSub.slice("skills".length).replace(/^\//, ""),
+      };
+    }
+
+    if (isAdmin && (activeSub === "actions" || activeSub.startsWith("actions/"))) {
+      return {
+        section: "actions" as const,
+        childSub: activeSub.slice("actions".length).replace(/^\//, ""),
       };
     }
 
@@ -59,7 +67,7 @@
     <h1 class="fn-heading m-0 text-[20px] font-bold">Agent</h1>
     <p class="m-0 mt-0.5 text-[13px] text-text-soft">
       {#if appStore.isAdmin}
-        Skills library, directives, observational memory, and shared cross-harness memory
+        Skills library, composer actions, directives, observational memory, and shared cross-harness memory
       {:else}
         Shared cross-harness memory store &amp; curator
       {/if}
@@ -81,6 +89,14 @@
       </button>
       <button
         type="button"
+        class={`inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border-0 px-3 py-1.5 [font:inherit] text-[12.5px] transition-[background-color,color,box-shadow] duration-150 ${parsed.section === "actions" ? "bg-surface font-semibold text-text shadow-btn" : "bg-transparent font-medium text-text-muted hover:text-text"}`}
+        aria-pressed={parsed.section === "actions" ? "true" : "false"}
+        onclick={() => doNavigate("#agent/actions")}
+      >
+        Actions
+      </button>
+      <button
+        type="button"
         class={`inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border-0 px-3 py-1.5 [font:inherit] text-[12.5px] transition-[background-color,color,box-shadow] duration-150 ${parsed.section === "memory" ? "bg-surface font-semibold text-text shadow-btn" : "bg-transparent font-medium text-text-muted hover:text-text"}`}
         aria-pressed={parsed.section === "memory" ? "true" : "false"}
         onclick={() => doNavigate("#agent/memory")}
@@ -98,6 +114,8 @@
 
 {#if parsed.section === "skills" && appStore.isAdmin}
   <SkillsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/skills" />
+{:else if parsed.section === "actions" && appStore.isAdmin}
+  <ActionsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/actions" />
 {:else}
   <MemoryView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/memory" />
 {/if}

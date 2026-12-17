@@ -1,4 +1,5 @@
 import { HttpResponse, http } from 'msw';
+import { readJsonObject, toJsonValue } from './lib/decode';
 
 export function createBriefingTestHandlers() {
   return [
@@ -84,7 +85,72 @@ export function createBriefingTestHandlers() {
       })
     ),
     http.post('/v1/assistant/composer/assist', () => HttpResponse.json({ enabled: false })),
-    http.get('/v1/assistant/composer/actions', () => HttpResponse.json({ actions: [] })),
+    http.get('/v1/assistant/composer/actions', () =>
+      HttpResponse.json({
+        actions: [],
+        decision_model: 'typesafe/jev-1.16',
+        extraction_model: 'cloudflare/clairic',
+      })
+    ),
+    http.get('/v1/assistant/composer/actions/:id', ({ params }) =>
+      HttpResponse.json({
+        action: {
+          id: String(params.id || ''),
+          source: 'custom',
+          enabled: true,
+          label: String(params.id || ''),
+          trigger: 'Sample trigger',
+          target_kind: 'builtin',
+          target_ref: 'open_schedules',
+          execution_policy: 'confirm',
+          transcript_mode: 'compact_log',
+        },
+      })
+    ),
+    http.put('/v1/assistant/composer/actions/:id', async ({ params, request }) => {
+      const rec = readJsonObject(toJsonValue(await request.json())) ?? {};
+
+      return HttpResponse.json({
+        action: {
+          id: String(params.id || ''),
+          source: 'custom',
+          enabled: true,
+          label: 'Custom Action',
+          trigger: 'Sample trigger',
+          target_kind: 'mcp',
+          target_ref: 'mcp.demo.tool',
+          execution_policy: 'confirm',
+          transcript_mode: 'compact_log',
+          ...rec,
+        },
+      });
+    }),
+    http.patch('/v1/assistant/composer/actions/:id', async ({ params, request }) => {
+      const rec = readJsonObject(toJsonValue(await request.json())) ?? {};
+
+      return HttpResponse.json({
+        action: {
+          id: String(params.id || ''),
+          source: 'builtin',
+          enabled: true,
+          label: String(params.id || ''),
+          trigger: 'Sample trigger',
+          target_kind: 'builtin',
+          target_ref: 'open_schedules',
+          execution_policy: 'auto',
+          transcript_mode: 'compact_log',
+          ...rec,
+        },
+      });
+    }),
+    http.delete('/v1/assistant/composer/actions/:id', () => HttpResponse.json({ ok: true })),
+    http.post('/v1/assistant/composer/actions/:id/test', ({ params }) =>
+      HttpResponse.json({
+        action_id: String(params.id || ''),
+        all_passed: true,
+        cases: [],
+      })
+    ),
     http.post('/v1/assistant/composer/actions/prepare', () =>
       HttpResponse.json({
         action_id: '',

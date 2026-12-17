@@ -67,6 +67,16 @@ describe('App shell routing and admin console integration', () => {
     expect(screen.getByText(/Admin device required/i)).toBeTruthy();
 
     await fireEvent.keyDown(document, { key: 'Escape' });
+
+    window.location.hash = '#agent/actions';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+
+    await waitFor(() => {
+      expect(window.location.hash).toBe('#overview');
+    });
+    expect(screen.getAllByText(/Admin device required/i)).toHaveLength(2);
+
+    await fireEvent.keyDown(document, { key: 'Escape' });
   });
 
   it('navigates across Devices, Skills, Telemetry, and System routes and submits mutations', async () => {
@@ -100,6 +110,26 @@ describe('App shell routing and admin console integration', () => {
           ],
         })
       ),
+      http.get('/v1/assistant/composer/actions', () =>
+        HttpResponse.json({
+          actions: [
+            {
+              id: 'remind_me',
+              source: 'builtin',
+              enabled: true,
+              label: 'Set reminder',
+              description: 'Create a reminder',
+              trigger: 'Remind me about a task',
+              target_kind: 'builtin',
+              target_ref: 'reminder_create',
+              execution_policy: 'auto',
+              transcript_mode: 'silent_toast',
+            },
+          ],
+          decision_model: 'qwen/jev',
+          extraction_model: 'qwen/clairic',
+        })
+      ),
       http.get('/v1/ddns', () =>
         HttpResponse.json({
           configured: true,
@@ -122,6 +152,10 @@ describe('App shell routing and admin console integration', () => {
     window.location.hash = '#skills';
     window.dispatchEvent(new HashChangeEvent('hashchange'));
     await screen.findByText('fleet-deploy');
+
+    window.location.hash = '#actions';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await screen.findByText('Set reminder');
 
     window.location.hash = '#telemetry';
     window.dispatchEvent(new HashChangeEvent('hashchange'));
@@ -381,6 +415,26 @@ describe('App shell routing and admin console integration', () => {
           skills: [{ name: 'fleet-deploy', description: 'Deploy skill', sync_to_fleet: true }],
         })
       ),
+      http.get('/v1/assistant/composer/actions', () =>
+        HttpResponse.json({
+          actions: [
+            {
+              id: 'remind_me',
+              source: 'builtin',
+              enabled: true,
+              label: 'Set reminder',
+              description: 'Create a reminder',
+              trigger: 'Remind me about a task',
+              target_kind: 'builtin',
+              target_ref: 'reminder_create',
+              execution_policy: 'auto',
+              transcript_mode: 'silent_toast',
+            },
+          ],
+          decision_model: 'qwen/jev',
+          extraction_model: 'qwen/clairic',
+        })
+      ),
       http.get('/v1/memory/scopes', () => HttpResponse.json({ scopes: ['global'] })),
       http.get('/v1/memory', () =>
         HttpResponse.json({
@@ -465,6 +519,10 @@ describe('App shell routing and admin console integration', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: /Memory/i }));
     await screen.findByText('test-mem');
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Actions$/i }));
+    await screen.findByText('Set reminder');
+    expect(window.location.hash).toBe('#agent/actions');
 
     await fireEvent.click(within(mainNav).getByRole('link', { name: /^Fleet/i }));
     window.dispatchEvent(new HashChangeEvent('hashchange'));

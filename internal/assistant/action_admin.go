@@ -10,7 +10,6 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/assistant/openrouter"
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
-	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 func actionAdminToolSpecs() []ToolSpec {
@@ -279,92 +278,9 @@ func (e *Engine) execActionRemoveTool(_ context.Context, args map[string]any, ra
 }
 
 func (e *Engine) execActionTestTool(ctx context.Context, args map[string]any) (any, error) {
-	id := strings.ToLower(strings.TrimSpace(strArg(args, "id")))
-	if id == "" {
-		return nil, newErr("id is required", http.StatusBadRequest)
-	}
-	act, err := e.store.GetAction(id)
-	if err != nil {
-		return nil, err
-	}
-	utterances := strSliceArg(args, "utterances")
-	if len(utterances) == 0 {
-		return nil, newErr("utterances must contain at least one sample string", http.StatusBadRequest)
-	}
-	if len(utterances) > 10 {
-		utterances = utterances[:10]
-	}
-	channelID := cmp.Or(strings.TrimSpace(strArg(args, "channel")), "general")
-	ch, err := e.store.GetChannel(channelID)
-	if err != nil {
-		return nil, err
-	}
-	focused := strings.TrimSpace(strArg(args, "focused_topic_id"))
-	cfg, cfgErr := e.resolveRuntimeConfig(ctx)
-	if cfgErr != nil {
-		cfg = e.Config()
-	}
-
-	results := make([]ActionTestCaseResult, 0, len(utterances))
-	passedAll := true
-	for _, utt := range utterances {
-		req := ComposerAssistRequest{
-			Channel:        ch.ID,
-			Draft:          utt,
-			FocusedTopicID: focused,
-		}
-		assistCtx := e.gatherComposerAssistContext(ctx, cfg, *ch, req, utt)
-		_, retrieved := findCandidateAction(assistCtx.CandidateActions, act.ID)
-
-		res := ActionTestCaseResult{
-			Utterance:    utt,
-			RetrievedTop: retrieved,
-		}
-		if retrieved && e.llm != nil && strings.TrimSpace(cfg.APIKey) != "" && strings.TrimSpace(cfg.Models.Decision) != "" {
-			fpCriteria := map[string]string{"none": "Normal assistant prompt or question requiring an LLM reply"}
-			for _, cand := range assistCtx.CandidateActions {
-				fpCriteria[cand.ID] = cmp.Or(cand.Trigger, cand.Label)
-			}
-			dCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
-				Lane:      "foreground",
-				Module:    "composer",
-				Stream:    "composer.action_test",
-				ChannelID: ch.ID,
-			})
-			ans, dErr := e.llm.DecideState(dCtx, cfg, map[string]any{"input": utt, "focused_topic_id": focused}, []DecisionQuestion{{
-				ID:           "fast_path",
-				Type:         "choice",
-				Instructions: "Does the user message directly map to an immediate Fleet action rather than a normal assistant turn?",
-				Criteria:     fpCriteria,
-			}})
-			if dErr != nil {
-				res.Error = dErr.Error()
-			} else if fp, ok := ans["fast_path"]; ok {
-				res.MatchedActionID = fp.Value
-				res.MatchedConfidence = fp.Prob(fp.Value)
-				res.Stage1Passed = fp.Value == act.ID && res.MatchedConfidence >= 0.80
-			}
-		}
-		extCtx := e.buildActionExtractContext(cfg, *ch, focused, utt, "")
-		extArgs, missing, valErrs := e.extractActionInputs(ctx, cfg, act, extCtx, nil, false)
-		res.ExtractedArgs = extArgs
-		res.MissingFields = missing
-		res.ValidationErrors = valErrs
-
-		dynOpts := buildActionDynamicOptions(act, extCtx)
-		if _, uiErr := buildActionFormSurface(act, extArgs, missing, valErrs, dynOpts, ""); uiErr == nil {
-			res.UICompiled = true
-		} else {
-			res.Error = cmp.Or(res.Error, uiErr.Error())
-		}
-		if !res.RetrievedTop || !res.Stage1Passed || !res.UICompiled {
-			passedAll = false
-		}
-		results = append(results, res)
-	}
-	return map[string]any{
-		"action_id":  act.ID,
-		"all_passed": passedAll,
-		"cases":      results,
-	}, nil
+	return e.TestComposerAction(ctx, strArg(args, "id"), ActionTestRequest{
+		Utterances:     strSliceArg(args, "utterances"),
+		Channel:        strArg(args, "channel"),
+		FocusedTopicID: strArg(args, "focused_topic_id"),
+	})
 }
