@@ -1,5 +1,5 @@
 import { tick } from 'svelte';
-import { getBooleanProp, isNumber, isString, type JsonObject } from '../decode';
+import { isBoolean, isString, type JsonObject } from '../decode';
 import { appStore } from '../stores/app.svelte';
 import type {
   AgentRoutingConfig,
@@ -129,133 +129,16 @@ export function extractActiveDeviceNames(devRes: DevicesResponse | null | undefi
   return names;
 }
 
-function applySessionMetaFields(patch: Partial<AgentSession>, obj: JsonObject) {
-  if (isString(obj.device)) {
-    patch.device = obj.device;
-  }
-
-  if (isString(obj.harness)) {
-    patch.harness = obj.harness;
-  }
-
-  if (isString(obj.backend)) {
-    patch.backend = obj.backend;
-  }
-
-  if (isString(obj.name)) {
-    patch.name = obj.name;
-  }
-
-  if (isString(obj.title)) {
-    patch.title = obj.title;
-  }
-
-  if (isString(obj.cwd)) {
-    patch.cwd = obj.cwd;
-  }
-
-  if (isString(obj.repo)) {
-    patch.repo = obj.repo;
-  }
-
-  if (isString(obj.branch)) {
-    patch.branch = obj.branch;
-  }
-}
-
-function applySessionStatusFields(patch: Partial<AgentSession>, obj: JsonObject) {
-  if (isString(obj.state)) {
-    patch.state = obj.state;
-  }
-
-  const liveVal = obj.live;
-
-  if ('live' in obj && liveVal !== null) {
-    patch.live = getBooleanProp(obj, 'live');
-  }
-
-  if (isString(obj.summary)) {
-    patch.summary = obj.summary;
-  }
-
-  if (isString(obj.last_assistant)) {
-    patch.last_assistant = obj.last_assistant;
-  }
-
-  if (isString(obj.updated_at)) {
-    patch.updated_at = obj.updated_at;
-  }
-
-  if (isString(obj.git_diff_stat)) {
-    patch.git_diff_stat = obj.git_diff_stat;
-  }
-
-  if (isNumber(obj.waiting_seconds)) {
-    patch.waiting_seconds = obj.waiting_seconds;
-  }
-
-  if (isNumber(obj.state_age_seconds)) {
-    patch.state_age_seconds = obj.state_age_seconds;
-  }
-}
-
-export function decodeAgentSessionPatch(obj: JsonObject, sid: string) {
-  const patch: Partial<AgentSession> = { session_id: sid };
-  applySessionMetaFields(patch, obj);
-  applySessionStatusFields(patch, obj);
-
-  return patch;
-}
-
-export function upsertSessionIntoList(
-  list: AgentSession[],
-  sid: string,
-  patch: Partial<AgentSession>,
-  fullFallback: AgentSession
-) {
-  const idx = list.findIndex((s) => s.session_id === sid);
-
-  if (idx >= 0) {
-    list[idx] = { ...list[idx], ...patch };
-
-    return list;
-  }
-
-  return [fullFallback, ...list];
-}
-
-export function applySessionProgressLists(
-  baseLive: AgentSession[],
-  baseClosed: AgentSession[],
-  closedLoaded: boolean,
-  dataObj: JsonObject,
-  sid: string
-) {
-  const patch = decodeAgentSessionPatch(dataObj, sid);
-  const isClosed = !patch.live || patch.state === 'closed' || patch.state === 'exited';
-  let nextLive = baseLive.slice();
-  let nextClosed = baseClosed.slice();
-  const idx = nextLive.findIndex((s) => s.session_id === sid);
-
-  const fullFallback: AgentSession = {
-    session_id: sid,
-    state: patch.state || 'unknown',
-    ...patch,
-  };
-
-  if (isClosed) {
-    if (idx >= 0) {
-      nextLive.splice(idx, 1);
-    }
-
-    if (closedLoaded) {
-      nextClosed = upsertSessionIntoList(nextClosed, sid, patch, fullFallback);
-    }
-  } else {
-    nextLive = upsertSessionIntoList(nextLive, sid, patch, fullFallback);
-  }
-
-  return { nextLive, nextClosed };
+/** Progress events are full hub snapshots. Omitted optional fields clear prior values. */
+export function isSessionSnapshot(data?: JsonObject): data is JsonObject & AgentSession {
+  return Boolean(
+    data &&
+      isString(data.session_id) &&
+      data.session_id &&
+      isString(data.state) &&
+      data.state &&
+      isBoolean(data.live)
+  );
 }
 
 export function hostPrefixForPlatform(plat: string) {
@@ -305,18 +188,14 @@ export function resolveSessionStorage(storage: StorageLike | null | undefined) {
   }
 }
 
-export function isTypingInElement(container: HTMLElement | null) {
-  if (!container) {
-    return false;
+export function editingSessionID(container: HTMLElement | null) {
+  const field = document.activeElement;
+
+  if (!(field && container?.contains(field) && field.matches('input, textarea, select'))) {
+    return undefined;
   }
 
-  const ae = globalThis.document.activeElement;
-
-  return Boolean(
-    ae &&
-      container.contains(ae) &&
-      (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')
-  );
+  return field.closest<HTMLElement>('[data-session-id]')?.dataset.sessionId;
 }
 
 export async function preserveContainerScrollAnchor(
