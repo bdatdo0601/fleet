@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { capabilityBadgeItems, type FollowUpResponse, sessionCaps } from "../../lib/agents";
   import { api } from "../../lib/api";
   import { isString } from "../../lib/decode";
@@ -11,11 +12,12 @@
 
   interface Props {
     target: AgentSession | string;
+    initialMessage?: string;
     sessionObj?: AgentSession | null;
     onSent?: (res: FollowUpResponse) => void;
   }
 
-  let { target, sessionObj = null, onSent }: Props = $props();
+  let { target, initialMessage = "", sessionObj = null, onSent }: Props = $props();
 
   const sid = $derived(isString(target) ? target : target.session_id);
   const label = $derived(isString(target) ? target : target.name || target.session_id);
@@ -23,7 +25,9 @@
   const capBadges = $derived(caps && Object.keys(caps).length > 0 ? capabilityBadgeItems(caps) : []);
 
   let mode = $state("auto");
-  let message = $state("");
+
+  let message = $state(untrack(() => initialMessage));
+
   let sending = $state(false);
   let deliveredMsg = $state("");
   let errorVal = $state<unknown>(null);
@@ -47,6 +51,12 @@
       return;
     }
 
+    const modal = appStore.activeModal;
+
+    if (modal) {
+      modal.busy = true;
+    }
+
     sending = true;
     deliveredMsg = "";
     errorVal = null;
@@ -66,6 +76,10 @@
       errorVal = err;
       appStore.toast(err instanceof Error ? err.message : "Failed to send follow-up", "warn");
     } finally {
+      if (modal) {
+        modal.busy = false;
+      }
+
       sending = false;
     }
   }
@@ -82,7 +96,7 @@
 
   <Field label="Delivery Mode">
     {#snippet children(controlId)}
-      <select id={controlId} aria-label="Delivery mode" bind:value={mode}>
+      <select id={controlId} aria-label="Delivery mode" disabled={sending} bind:value={mode}>
         <option value="auto">Auto (best supported path)</option>
         <option value="wake_idle">wake_idle (idle prompt)</option>
         <option value="queue_next">queue_next (while busy)</option>
@@ -95,7 +109,8 @@
     {#snippet children(controlId)}
       <textarea
         id={controlId}
-        rows={3}
+        rows={initialMessage ? 6 : 3}
+        readonly={sending}
         placeholder={`Send follow-up instruction to ${label}…`}
         bind:value={message}
         oninput={handleMessageInput}
@@ -105,7 +120,7 @@
   </Field>
 
   <div class="flex flex-wrap items-center justify-end gap-1.5">
-    <button type="submit" class="btn btn-primary" disabled={sending}>Send Follow-Up</button>
+    <button type="submit" class="btn btn-primary" disabled={sending}>{sending ? "Sending…" : "Send Follow-Up"}</button>
   </div>
 
   {#if deliveredMsg}

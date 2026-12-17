@@ -166,6 +166,7 @@
 <article
   class={`border rounded-[10px] px-[11px] py-[9px] bg-bg flex flex-col gap-[5px] shrink-0 min-w-0 overflow-hidden ${isWait ? "border-warn" : "border-border-subtle"}`}
   data-session-id={sid}
+  tabindex="-1"
 >
   <div class="flex items-center gap-[6px] min-w-0">
     <span class={sessionStatusDotClass(ag)}></span>
