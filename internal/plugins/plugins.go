@@ -213,6 +213,23 @@ type WikiConfig struct {
 	IngestURL    string `json:"ingest_url,omitempty"`
 }
 
+// ActionManifest declares a composer quick action exposed by a Fleet plugin.
+type ActionManifest struct {
+	ID              string         `json:"id"`
+	Label           string         `json:"label"`
+	Description     string         `json:"description,omitempty"`
+	Trigger         string         `json:"trigger"`
+	Examples        []string       `json:"examples,omitempty"`
+	When            map[string]any `json:"when,omitempty"`
+	InputSchema     map[string]any `json:"input_schema,omitempty"`
+	ExtractFields   map[string]any `json:"extract_fields,omitempty"`
+	UIDSL           string         `json:"ui_dsl,omitempty"`
+	TargetKind      string         `json:"target_kind,omitempty"`      // mcp | http
+	TargetRef       string         `json:"target_ref"`                 // mcp.<server>.<tool> or HTTP path
+	ExecutionPolicy string         `json:"execution_policy,omitempty"` // auto | confirm | form
+	TranscriptMode  string         `json:"transcript_mode,omitempty"`  // silent_toast | compact_log
+}
+
 // Manifest describes a Fleet plugin loaded from manifest.json.
 type Manifest struct {
 	Name          string               `json:"name"`
@@ -235,6 +252,7 @@ type Manifest struct {
 	Observability *ObservabilityConfig `json:"observability,omitempty"`
 	Prerequisites []PrerequisiteSpec   `json:"prerequisites,omitempty"`
 	Skills        []string             `json:"skills,omitempty"`
+	Actions       []ActionManifest     `json:"actions,omitempty"`
 }
 
 // HasCapability reports whether m declares the given capability name.

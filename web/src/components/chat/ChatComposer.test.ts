@@ -255,4 +255,303 @@ describe('ChatComposer steering controls', () => {
     expect(sent[0]?.rawText).toBe('fast immediate send test');
     expect(assistFired).toBe(0);
   });
+
+  it('executes settled complete action directly without opening popover or waking assistant', async () => {
+    const executeReqs: unknown[] = [];
+    const sent: ComposerDraftState[] = [];
+
+    testServer.use(
+      http.post('/v1/assistant/composer/assist', () =>
+        HttpResponse.json({
+          enabled: true,
+          fast_path: {
+            kind: 'slash_done',
+            action_id: 'slash_done',
+            target_kind: 'builtin',
+            execution_policy: 'auto',
+            has_form: true,
+            auto_execute: true,
+            confidence: 0.94,
+            label: 'Close topic',
+          },
+        })
+      ),
+      http.post('/v1/assistant/composer/actions/execute', async ({ request }) => {
+        executeReqs.push(await request.json());
+
+        return HttpResponse.json({
+          handled: true,
+          status: 'executed',
+          action_id: 'slash_done',
+          toast_only: true,
+          summary: 'Closed topic `$auth-fix`.',
+        });
+      })
+    );
+
+    render(ChatComposer, {
+      props: {
+        activeChannel: 'general',
+        focusedTopicId: 'top-auth',
+        onSend: (draft: ComposerDraftState) => {
+          sent.push(draft);
+        },
+      },
+    });
+
+    const textarea = await screen.findByPlaceholderText('Message assistant…');
+    await fireEvent.input(textarea, { target: { value: 'close this topic now' } });
+    expect(await screen.findByText('Close topic')).toBeTruthy();
+
+    await fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+    await waitFor(() => expect(executeReqs).toHaveLength(1));
+
+    expect(executeReqs[0]).toMatchObject({ action_id: 'slash_done' });
+    expect(sent).toHaveLength(0);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('opens generative A2UI popover on needs_input, Form chip, and falls back on Ask assistant instead', async () => {
+    const executeReqs: unknown[] = [];
+    const prepareReqs: unknown[] = [];
+    const sent: ComposerDraftState[] = [];
+
+    const reminderSurface = {
+      kind: 'a2ui',
+      data: {
+        root: 'card',
+        dataModel: { title: 'buy eggs', preset: '' },
+        components: [
+          { id: 'card', component: 'Card', child: 'col' },
+          { id: 'col', component: 'Column', children: ['title_field', 'preset_pick', 'btn'] },
+          {
+            id: 'title_field',
+            component: 'TextField',
+            label: 'Remind me to',
+            value: { path: '/title' },
+          },
+          {
+            id: 'preset_pick',
+            component: 'ChoicePicker',
+            label: 'Quick time',
+            value: { path: '/preset' },
+            options: [
+              { label: 'In 30m', value: '30m' },
+              { label: 'In 1h', value: '1h' },
+            ],
+          },
+          {
+            id: 'btn',
+            component: 'Button',
+            label: 'Set Reminder',
+            variant: 'primary',
+            action: {
+              event: {
+                name: 'submit_action',
+                context: { title: { path: '/title' }, preset: { path: '/preset' } },
+              },
+            },
+          },
+        ],
+      },
+    };
+
+    testServer.use(
+      http.post('/v1/assistant/composer/assist', () =>
+        HttpResponse.json({
+          enabled: true,
+          fast_path: {
+            kind: 'reminder_create',
+            action_id: 'reminder_create',
+            target_kind: 'builtin',
+            execution_policy: 'auto',
+            has_form: true,
+            auto_execute: true,
+            confidence: 0.94,
+            label: 'Create reminder',
+          },
+        })
+      ),
+      http.post('/v1/assistant/composer/actions/prepare', async ({ request }) => {
+        prepareReqs.push(await request.json());
+
+        return HttpResponse.json({
+          action_id: 'reminder_create',
+          label: 'Create reminder',
+          execution_policy: 'auto',
+          target_kind: 'builtin',
+          args: { title: 'buy eggs' },
+          missing_fields: ['fire_at'],
+          ready: false,
+          requires_confirm: false,
+          ui_surface: reminderSurface,
+        });
+      }),
+      http.post('/v1/assistant/composer/actions/execute', async ({ request }) => {
+        const body = await request.json();
+        executeReqs.push(body);
+
+        if (JSON.stringify(body).includes('"confirmed":true')) {
+          return HttpResponse.json({
+            handled: true,
+            status: 'executed',
+            action_id: 'reminder_create',
+            summary: 'Reminder set: "buy eggs".',
+          });
+        }
+
+        return HttpResponse.json({
+          handled: false,
+          status: 'needs_input',
+          action_id: 'reminder_create',
+          label: 'Create reminder',
+          reason: 'Missing required input: fire_at',
+          args: { title: 'buy eggs' },
+          missing_fields: ['fire_at'],
+          ui_surface: reminderSurface,
+        });
+      })
+    );
+
+    render(ChatComposer, {
+      props: {
+        activeChannel: 'general',
+        onSend: (draft: ComposerDraftState) => {
+          sent.push(draft);
+        },
+      },
+    });
+
+    const textarea = await screen.findByPlaceholderText('Message assistant…');
+    await fireEvent.input(textarea, { target: { value: 'remind me to buy eggs' } });
+    expect(await screen.findByText('Create reminder')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Open action form' }));
+    await waitFor(() => expect(prepareReqs).toHaveLength(1));
+    expect(await screen.findByRole('dialog', { name: 'Create reminder' })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Close action form' }));
+    await fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+    await waitFor(() => expect(executeReqs).toHaveLength(1));
+    expect(await screen.findByRole('dialog', { name: 'Create reminder' })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'In 30m' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Set Reminder' }));
+    await waitFor(() => expect(executeReqs).toHaveLength(2));
+    expect(executeReqs[1]).toMatchObject({ skip_extract: true, confirmed: true });
+    expect(sent).toHaveLength(0);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    await fireEvent.input(textarea, { target: { value: 'remind me to buy eggs' } });
+    expect(await screen.findByText('Create reminder')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Open action form' }));
+    expect(await screen.findByRole('dialog', { name: 'Create reminder' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Ask assistant instead' }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]?.assist?.fastPath).toBeUndefined();
+  });
+
+  it('prevents double-submit during prepare/execute and clears stale fastPath when editing before settle', async () => {
+    let finishPrepare: () => void = () => undefined;
+    let finishExecute: () => void = () => undefined;
+    let prepareCalls = 0;
+    let executeCalls = 0;
+    let assistCalls = 0;
+    const sent: ComposerDraftState[] = [];
+
+    testServer.use(
+      http.post('/v1/assistant/composer/assist', () => {
+        assistCalls += 1;
+
+        return HttpResponse.json({
+          enabled: true,
+          fast_path: {
+            kind: 'slash_done',
+            action_id: 'slash_done',
+            target_kind: 'builtin',
+            execution_policy: 'auto',
+            has_form: true,
+            auto_execute: true,
+            confidence: 0.94,
+            label: 'Close topic',
+          },
+        });
+      }),
+      http.post('/v1/assistant/composer/actions/prepare', async () => {
+        prepareCalls += 1;
+        await new Promise<void>((resolve) => {
+          finishPrepare = resolve;
+        });
+
+        return HttpResponse.json({
+          action_id: 'slash_done',
+          label: 'Close topic',
+          execution_policy: 'auto',
+          target_kind: 'builtin',
+          args: {},
+          ready: true,
+          requires_confirm: false,
+          ui_surface: {
+            kind: 'a2ui',
+            data: { root: 'c', components: [{ id: 'c', component: 'Text', text: 'Close?' }] },
+          },
+        });
+      }),
+      http.post('/v1/assistant/composer/actions/execute', async () => {
+        executeCalls += 1;
+        await new Promise<void>((resolve) => {
+          finishExecute = resolve;
+        });
+
+        return HttpResponse.json({
+          handled: true,
+          status: 'executed',
+          action_id: 'slash_done',
+          toast_only: true,
+          summary: 'Closed topic.',
+        });
+      })
+    );
+
+    render(ChatComposer, {
+      props: {
+        activeChannel: 'general',
+        focusedTopicId: 'top-1',
+        onSend: (draft: ComposerDraftState) => {
+          sent.push(draft);
+        },
+      },
+    });
+
+    const textarea = await screen.findByPlaceholderText('Message assistant…');
+    await fireEvent.input(textarea, { target: { value: 'close this topic' } });
+    expect(await screen.findByText('Close topic')).toBeTruthy();
+
+    const formBtn = screen.getByRole('button', { name: 'Open action form' });
+    await fireEvent.click(formBtn);
+    await fireEvent.click(formBtn);
+    expect(prepareCalls).toBe(1);
+    expect(screen.getByRole('button', { name: 'Preparing…' }).matches(':disabled')).toBe(true);
+    finishPrepare();
+    expect(await screen.findByRole('dialog', { name: 'Close topic' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Close action form' }));
+
+    await fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+    await fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+    expect(executeCalls).toBe(1);
+    expect(screen.getByRole('button', { name: 'Running…' }).matches(':disabled')).toBe(true);
+    finishExecute();
+    await screen.findByRole('button', { name: 'Send message' });
+
+    await fireEvent.input(textarea, { target: { value: 'close this topic' } });
+    expect(await screen.findByText('Close topic')).toBeTruthy();
+    const callsBeforeEdit = assistCalls;
+    await fireEvent.input(textarea, {
+      target: { value: 'actually explain why this topic failed' },
+    });
+    await fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]?.assist?.fastPath).toBeUndefined();
+    expect(assistCalls).toBe(callsBeforeEdit);
+  });
 });

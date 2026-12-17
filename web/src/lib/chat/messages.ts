@@ -212,7 +212,7 @@ function formatHostExecArgs(argsJSON?: string) {
 }
 
 const CODE_EXEC_CALL_RE =
-  /\b(?:mcp\.[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+|(?:fleet|vault|sandbox|host|skill|custom|custom_admin|config|mcp_admin|creds|timer|ui|util|tools)\.[a-zA-Z0-9_]+)\s*\(/g;
+  /\b(?:mcp\.[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+|(?:fleet|vault|sandbox|host|skill|custom|custom_admin|action_admin|config|mcp_admin|creds|timer|ui|util|tools)\.[a-zA-Z0-9_]+)\s*\(/g;
 
 function extractCodeExecCalls(code: string) {
   const seen = new Set<string>();

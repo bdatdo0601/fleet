@@ -48,6 +48,7 @@ function buildModelsAndRoutingPayload(cfg: AssistantConfig, form: SettingsFormSt
       fast: form.fastModel.trim(),
       frontier: form.frontierModel.trim(),
       decision: form.decisionModel.trim(),
+      extraction: form.extractionModel.trim(),
       observer: form.observerModel.trim(),
       reflector: form.observerModel.trim(),
       ui: form.uiModel.trim(),

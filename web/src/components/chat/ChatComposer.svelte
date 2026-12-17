@@ -3,35 +3,23 @@
   import { openFollowUpModal } from '../../lib/agentsModals';
   import { COMPOSER_TOOLTIP, computeComposerHeight, nextSandboxMode, type SandboxMode } from '../../lib/chat/composer';
   import {
-    type ComposerAssistState,
-    type ComposerFastPathHint,
-    createComposerAssistController,
-    createInitialAssistState,
-    resolveEffectiveDeliveryMode,
-    resolveEffectiveFastPath,
+    type ComposerActionPopoverState, type ComposerAssistState, type ComposerFastPathHint,
+    createComposerAssistController, createInitialAssistState, type SubmitPhase,
   } from '../../lib/chat/composerAssist';
   import {
-    bindComposerWindowEvents,
-    buildComposerClientContext,
-    buildComposerReplyTarget,
-    type ComposerDraftState,
-    type ComposerReplyTarget,
-    canUseBrowserVoiceRecorder,
-    createChatLocationController,
-    createComposerUploadManager,
-    createVoiceRecorder,
-    extractClipboardFiles,
-    extractDroppedFiles,
-    loadComposerDraft,
-    type PendingAttachment,
-    routeComposerKeydown,
-    saveComposerDraft,
+    bindComposerWindowEvents, buildComposerClientContext, buildComposerReplyTarget,
+    type ComposerDraftState, type ComposerReplyTarget, canUseBrowserVoiceRecorder,
+    createChatLocationController, createComposerUploadManager, createVoiceRecorder,
+    extractClipboardFiles, extractDroppedFiles, loadComposerDraft, type PendingAttachment,
+    routeComposerKeydown, saveComposerDraft,
   } from '../../lib/chat/composerMedia';
+  import { createComposerSubmitController } from '../../lib/chat/composerSubmitHelpers';
   import type { ChatLocationState, LocationPrecision } from '../../lib/chat/location';
   import type { TopicRecord } from '../../lib/chat/topics';
-  import { readErrorMessage } from '../../lib/decode';
+  import type { JsonObject } from '../../lib/decode';
   import { appStore } from '../../lib/stores/app.svelte';
   import type { ChatMessage } from '../../lib/types';
+  import ChatComposerActionPopover from './ChatComposerActionPopover.svelte';
   import ChatComposerActionsMenu from './ChatComposerActionsMenu.svelte';
   import ChatComposerAssistBar from './ChatComposerAssistBar.svelte';
   import ChatComposerAutocomplete from './ChatComposerAutocomplete.svelte';
@@ -64,6 +52,12 @@
     onSendPrompt?: (promptText: string) => Promise<void> | void;
     onCancelRun?: () => Promise<void> | void;
     onRunFastPath?: (draft: ComposerDraftState, fp: ComposerFastPathHint) => Promise<void> | void;
+    onExecuteActionForm?: (
+      popover: ComposerActionPopoverState,
+      data: JsonObject
+    ) =>
+      | Promise<{ close: boolean; updatedPopover?: ComposerActionPopoverState }>
+      | { close: boolean; updatedPopover?: ComposerActionPopoverState };
     onSwitchChannel?: (channelId: string, draftText: string) => void;
     onQuickGrant?: () => void;
     onBeforeOpenActionsMenu?: () => void;
@@ -92,6 +86,7 @@
     onSendPrompt,
     onCancelRun,
     onRunFastPath,
+    onExecuteActionForm,
     onSwitchChannel,
     onQuickGrant,
     onBeforeOpenActionsMenu,
@@ -102,8 +97,10 @@
   let rawText = $state('');
   let sandboxMode = $state<SandboxMode>('auto');
   let pendingFiles = $state<PendingAttachment[]>([]);
-  let submitting = $state(false);
+  let submitPhase = $state<SubmitPhase>('idle');
+  let actionPopover = $state<ComposerActionPopoverState | null>(null);
   let uploading = $state(false);
+  const submitting = $derived(submitPhase !== 'idle');
   let actionsMenuOpen = $state(false);
   let recording = $state(false);
   let recSeconds = $state(0);
@@ -210,6 +207,7 @@
   function resetInputState(clearFiles: boolean) {
     rawText = '';
     replyTarget = null;
+    actionPopover = null;
 
     if (clearFiles) {
       pendingFiles = [];
@@ -252,51 +250,56 @@
     }
   }
 
-  async function submitSend(deliveryMode?: 'steer' | 'queue', cancelBeforeSend = false, fp?: ComposerFastPathHint) {
-    if (submitDisabled) {
-      return;
+  const submitCtrl = untrack(() =>
+    createComposerSubmitController({
+      getSubmitDisabled: () => submitDisabled,
+      getCanSteerActiveRun: () => canSteerActiveRun,
+      getChannel: () => activeChannel,
+      getFocusedTopicId: () => focusedTopicId,
+      getTimezone: () => locCtrl.browserTimezone(),
+      getDraftState,
+      getAssistState: () => assistState,
+      getPopover: () => actionPopover,
+      setPopover: (next) => { actionPopover = next; },
+      setSubmitPhase: (phase) => { submitPhase = phase; },
+      clearAfterSend,
+      closeMenus: () => {
+        closeActionsMenu();
+        acRef?.hide();
+      },
+      assistCtrl,
+      onToast: (msg, level) => appStore.toast(msg, level),
+      getOnSend: () => onSend,
+      getOnRunFastPath: () => onRunFastPath,
+      getOnExecuteActionForm: () => onExecuteActionForm,
+    })
+  );
+
+  export function stopVoiceRecording() { voiceRecorder.stop(); }
+
+  export function clearReplyAndInput() { resetInputState(false); }
+
+  export function closeActionsMenu() { actionsMenuOpen = false; }
+
+  export function focusInput() { inputEl?.focus(); }
+
+  export function acquireQuickLocationForSend() { return locCtrl.acquireQuickLocationForSend(); }
+
+  export function openLocationModal(followUpPrompt = '') { locCtrl.openLocationModal(followUpPrompt); }
+
+  export function openActionPopover(next: ComposerActionPopoverState) { actionPopover = next; }
+
+  export function getDraftState() { return { rawText, pendingFiles: pendingFiles.slice(), replyTarget, sandboxMode } satisfies ComposerDraftState; }
+
+  export function getClientContextPayload() { return buildComposerClientContext(locCtrl.getPrecision(), locCtrl.browserTimezone()); }
+
+  export function prefillText(text: string) { const next = String(text || ''); applyDraftText(next, next.length); }
+
+  export function clearAfterSend(expected?: ComposerDraftState) {
+    if (!expected || (expected.rawText === rawText && expected.replyTarget === replyTarget &&
+      expected.pendingFiles.length === pendingFiles.length && expected.pendingFiles.every((f, i) => f.id === pendingFiles[i].id))) {
+      resetInputState(true);
     }
-
-    submitting = true;
-    closeActionsMenu();
-    acRef?.hide();
-
-    try {
-      const assist = assistCtrl.getSendOverrides(focusedTopicId);
-
-      if (deliveryMode) {
-        assist.cancelBeforeSend = cancelBeforeSend;
-      }
-
-      if (fp) {
-        assist.fastPath = fp;
-      }
-
-      const mode = resolveEffectiveDeliveryMode(canSteerActiveRun, assistState.response?.delivery, deliveryMode);
-      const draft: ComposerDraftState = { ...getDraftState(), deliveryMode: mode, assist };
-
-      if (fp && onRunFastPath) {
-        await onRunFastPath(draft, fp);
-      } else {
-        await onSend?.(draft);
-      }
-    } catch (err) {
-      appStore.toast(readErrorMessage(err, 'Failed to send'), 'error');
-    } finally {
-      submitting = false;
-    }
-  }
-
-  function handleTabAssist() {
-    const fp = resolveEffectiveFastPath(assistState);
-
-    if (!fp || submitDisabled) {
-      return false;
-    }
-
-    void submitSend(undefined, false, fp);
-
-    return true;
   }
 
   function handleSwitchChannelChip(targetChannel: string) {
@@ -309,60 +312,12 @@
     }
   }
 
-  export function stopVoiceRecording() {
-    voiceRecorder.stop();
-  }
-
-  export function clearAfterSend(expected?: ComposerDraftState) {
-    if (!expected || (expected.rawText === rawText && expected.replyTarget === replyTarget &&
-      expected.pendingFiles.length === pendingFiles.length && expected.pendingFiles.every((f, i) => f.id === pendingFiles[i].id))) {
-      resetInputState(true);
-    }
-  }
-
-  export function clearReplyAndInput() {
-    resetInputState(false);
-  }
-
-  export function closeActionsMenu() {
-    actionsMenuOpen = false;
-  }
-
-  export function focusInput() {
-    inputEl?.focus();
-  }
-
-  export function acquireQuickLocationForSend() {
-    return locCtrl.acquireQuickLocationForSend();
-  }
-
-  export function openLocationModal(followUpPrompt = '') {
-    locCtrl.openLocationModal(followUpPrompt);
-  }
-
-  export function getDraftState() {
-    return { rawText, pendingFiles: pendingFiles.slice(), replyTarget, sandboxMode } satisfies ComposerDraftState;
-  }
-
-  export function prefillText(text: string) {
-    const next = String(text || '');
-    applyDraftText(next, next.length);
-  }
-
   export function setReplyTarget(msg: ChatMessage | null) {
-    if (submitting) {
-      return;
-    }
+    if (submitting) { return; }
 
     replyTarget = buildComposerReplyTarget(msg, topicById, channelTopics);
 
-    if (replyTarget) {
-      inputEl?.focus();
-    }
-  }
-
-  export function getClientContextPayload() {
-    return buildComposerClientContext(locCtrl.getPrecision(), locCtrl.browserTimezone());
+    if (replyTarget) { inputEl?.focus(); }
   }
 
   $effect(() => {
@@ -371,6 +326,7 @@
     if (prevChannel !== ch) {
       prevChannel = ch;
       actionsMenuOpen = false;
+      actionPopover = null;
       acRef?.hide();
       assistCtrl.reset();
       rawText = isEventsFeed ? '' : loadComposerDraft(ch);
@@ -437,6 +393,16 @@
   ondrop={handleDrop}
 >
   <div class="relative max-w-[960px] w-full mx-auto flex flex-col gap-[6px]">
+    {#if actionPopover}
+      <ChatComposerActionPopover
+        popover={actionPopover}
+        busy={submitPhase === 'executing'}
+        onSubmit={(data) => void submitCtrl.submitActionPopover(data)}
+        onClose={() => { actionPopover = null; }}
+        onAskAssistant={() => void submitCtrl.askAssistantFromPopover()}
+      />
+    {/if}
+
     <ChatComposerAutocomplete
       bind:this={acRef}
       {rawText}
@@ -455,8 +421,10 @@
         {replyTarget}
         {channelTopics}
         autocompleteOpen={acRef?.isOpen() ?? false}
+        preparingForm={submitPhase === 'preparing'}
         onSelectTopicOverride={(ov) => assistCtrl.setTopicOverride(ov)}
-        onRunFastPath={(fp) => void submitSend(undefined, false, fp)}
+        onRunFastPath={(fp) => void submitCtrl.submitSend(undefined, false, fp)}
+        onOpenForm={(fp) => void submitCtrl.openActionForm(fp)}
         onReviewOverlap={(peer, task) => {
           const draft = getDraftState();
           const channel = activeChannel;
@@ -518,6 +486,7 @@
         onStopVoiceRecording={stopVoiceRecording}
         onClearReplyTarget={() => {
           replyTarget = null;
+    actionPopover = null;
         }}
         onRemoveFile={(fileId) => {
           pendingFiles = pendingFiles.filter((it) => it.id !== fileId);
@@ -580,12 +549,13 @@
         onclick={() => !submitting && acRef?.updateFromCaret()}
         onfocus={() => onFocusInput?.()}
         onpaste={handlePaste}
-        onkeydown={(ev) => routeComposerKeydown(ev, acRef, () => void submitSend(), handleTabAssist)}
+        onkeydown={(ev) => routeComposerKeydown(ev, acRef, () => void submitCtrl.submitSend(), submitCtrl.handleTabAssist)}
       ></textarea>
 
       <ChatComposerSubmitButtons
         {isEventsFeed}
         {submitting}
+        {submitPhase}
         {submitDisabled}
         {cancellingRun}
         {showCompactCancel}
@@ -593,7 +563,7 @@
         {showSteerActions}
         {deliveryPref}
         {onCancelRun}
-        onSubmitSend={(mode, cancelFirst) => void submitSend(mode, cancelFirst)}
+        onSubmitSend={(mode, cancelFirst) => void submitCtrl.submitSend(mode, cancelFirst)}
       />
     </div>
   </div>

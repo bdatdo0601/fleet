@@ -33,6 +33,7 @@ function buildModelFormFields(cfg: AssistantConfig) {
     fastModel: models.fast || '',
     frontierModel: models.frontier || '',
     decisionModel: models.decision || '',
+    extractionModel: models.extraction || '',
     observerModel: models.observer || '',
     uiModel: models.ui || '',
     observerThresholdTokens: String(cfg.observer_threshold_tokens ?? 3000),

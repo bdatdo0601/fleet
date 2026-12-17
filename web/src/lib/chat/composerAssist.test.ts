@@ -1,7 +1,13 @@
 import { HttpResponse, http } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
-import type { JsonObject } from '../decode';
+import {
+  getObjectProp,
+  getStringProp,
+  type JsonObject,
+  readJsonObject,
+  toJsonValue,
+} from '../decode';
 import type { ChatMessage } from '../types';
 import {
   applyAssistToPayload,
@@ -9,7 +15,9 @@ import {
   type ComposerAssistState,
   createComposerAssistController,
   createInitialAssistState,
+  executeComposerAction,
   hasLikelySecretText,
+  prepareComposerAction,
   resolveEffectiveDeliveryMode,
 } from './composerAssist';
 import { dispatchComposerFastPath } from './composerAssistFastPath';
@@ -234,5 +242,137 @@ describe('composerAssist controller and helpers', () => {
 
     expect(okSlash).toBe(true);
     expect(events).toContain('slash');
+  });
+
+  it('tracks settled state, omits unsettled fastPath, and executes action library responses', async () => {
+    vi.useFakeTimers();
+
+    try {
+      let assistCount = 0;
+
+      testServer.use(
+        http.post('/v1/assistant/composer/assist', () => {
+          assistCount += 1;
+
+          return HttpResponse.json({
+            enabled: true,
+            fast_path: {
+              kind: 'reminder_create',
+              action_id: 'reminder_create',
+              target_kind: 'builtin',
+              execution_policy: 'auto',
+              has_form: true,
+              auto_execute: true,
+              confidence: 0.94,
+              label: 'Create reminder',
+            },
+          });
+        }),
+        http.post('/v1/assistant/composer/actions/prepare', () =>
+          HttpResponse.json({
+            action_id: 'reminder_create',
+            label: 'Create reminder',
+            execution_policy: 'auto',
+            target_kind: 'builtin',
+            args: { title: 'buy eggs' },
+            missing_fields: ['fire_at'],
+            ready: false,
+            requires_confirm: false,
+            ui_surface: {
+              kind: 'a2ui',
+              data: { root: 'c', components: [{ id: 'c', component: 'Text', text: 'Reminder' }] },
+            },
+          })
+        ),
+        http.post('/v1/assistant/composer/actions/execute', async ({ request }) => {
+          const body = readJsonObject(toJsonValue(await request.json()));
+          const args = getObjectProp(body, 'args');
+
+          if (getStringProp(args, 'preset') === '30m') {
+            return HttpResponse.json({
+              handled: true,
+              status: 'executed',
+              action_id: 'reminder_create',
+              summary: 'Reminder set: "buy eggs".',
+            });
+          }
+
+          return HttpResponse.json({
+            handled: false,
+            status: 'needs_input',
+            action_id: 'reminder_create',
+            label: 'Create reminder',
+            reason: 'Missing required input: fire_at',
+            args: { title: 'buy eggs' },
+            missing_fields: ['fire_at'],
+            ui_surface: {
+              kind: 'a2ui',
+              data: { root: 'c', components: [{ id: 'c', component: 'Text', text: 'Pick time' }] },
+            },
+          });
+        })
+      );
+
+      let state = createInitialAssistState();
+
+      const ctrl = createComposerAssistController({
+        debounceMs: 250,
+        onStateChange: (next) => {
+          state = next;
+        },
+      });
+
+      ctrl.schedule(makeScheduleInput('remind me to buy eggs'));
+      expect(ctrl.isSettled()).toBe(false);
+      expect(ctrl.getSendOverrides('').fastPath).toBeUndefined();
+
+      ctrl.cancelPending();
+      expect(state.loading).toBe(false);
+      expect(ctrl.isSettled()).toBe(false);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(assistCount).toBe(0);
+
+      ctrl.schedule(makeScheduleInput('remind me to buy milk'));
+      await vi.advanceTimersByTimeAsync(260);
+      expect(assistCount).toBe(1);
+      expect(ctrl.isSettled()).toBe(true);
+      expect(ctrl.getSendOverrides('').fastPath?.action_id).toBe('reminder_create');
+
+      const prepared = await prepareComposerAction({
+        action_id: 'reminder_create',
+        channel: 'general',
+        content: 'remind me to buy eggs',
+      });
+
+      expect(prepared.args.title).toBe('buy eggs');
+      expect(prepared.missing_fields).toEqual(['fire_at']);
+      expect(prepared.ui_surface?.kind).toBe('a2ui');
+
+      const needsInput = await executeComposerAction({
+        action_id: 'reminder_create',
+        channel: 'general',
+        content: 'remind me to buy eggs',
+      });
+
+      expect(needsInput.handled).toBe(false);
+      expect(needsInput.status).toBe('needs_input');
+
+      const executed = await executeComposerAction({
+        action_id: 'reminder_create',
+        channel: 'general',
+        content: 'remind me to buy eggs',
+        args: { title: 'buy eggs', preset: '30m' },
+        skip_extract: true,
+        confirmed: true,
+      });
+
+      expect(executed.handled).toBe(true);
+      expect(executed.status).toBe('executed');
+      expect(executed.summary).toBe('Reminder set: "buy eggs".');
+
+      ctrl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

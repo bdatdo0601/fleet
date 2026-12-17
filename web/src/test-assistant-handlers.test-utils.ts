@@ -84,6 +84,21 @@ export function createBriefingTestHandlers() {
       })
     ),
     http.post('/v1/assistant/composer/assist', () => HttpResponse.json({ enabled: false })),
+    http.get('/v1/assistant/composer/actions', () => HttpResponse.json({ actions: [] })),
+    http.post('/v1/assistant/composer/actions/prepare', () =>
+      HttpResponse.json({
+        action_id: '',
+        label: '',
+        execution_policy: 'confirm',
+        target_kind: 'builtin',
+        args: {},
+        ready: false,
+        requires_confirm: false,
+      })
+    ),
+    http.post('/v1/assistant/composer/actions/execute', () =>
+      HttpResponse.json({ handled: false, status: 'fallback', fallback: 'chat' })
+    ),
     http.post('/v1/assistant/composer/fastpath', () =>
       HttpResponse.json({ handled: false, fallback: 'chat' })
     ),

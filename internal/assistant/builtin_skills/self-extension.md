@@ -40,3 +40,35 @@ RESULT = {"agents": len(agents), "events": len(events)}
 )
 custom.triage_prs(limit=5)
 ```
+
+## 4. Authoring Composer Actions (`action_admin.*`)
+- Register zero-assistant-wake quick actions in SQLite so short chat inputs match via Stage 1 (Jev), extract inputs via Stage 2 (Clairic / Jev / Fast), prompt missing fields via embedded A2UI `ui_dsl`, and submit Stage 3 directly.
+- Bind existing MCP tools (`target_kind="mcp"`, `target_ref="mcp.<server>.<tool>"`) or pair `custom_admin.write` + `action_admin.write` (`target_kind="custom_tool"`, `target_ref="custom.<name>"`) inside one `code_exec` block.
+- Always dry-run new actions with `action_admin.test(id=..., utterances=[...])` to verify retrieval, Jev routing, schema extraction, and `ui_dsl` compilation.
+
+```python
+action_admin.write(
+    id="reminders.add",
+    label="Add Apple Reminder",
+    trigger="User wants to add an item to Apple Reminders",
+    examples=["add eggs to my reminders", "remind me in apple reminders to call Alex"],
+    input_schema={
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "title": "Title"},
+            "due": {"type": "string", "title": "Due date", "format": "date-time"},
+        },
+        "required": ["title"],
+    },
+    extract_fields={
+        "title": {"type": "text", "instructions": "Reminder task title"},
+        "due": {"type": "datetime", "instructions": "Optional due date/time, null if omitted"},
+    },
+    ui_dsl='Form("", [TextField("title", "Title"), DateTimeInput("due", "Due")], submit="Add Reminder", action="submit_action")',
+    target_kind="mcp",
+    target_ref="mcp.apple-reminders.create_reminder",
+    execution_policy="auto",
+    transcript_mode="compact_log",
+)
+action_admin.test(id="reminders.add", utterances=["add buy milk to apple reminders"])
+```

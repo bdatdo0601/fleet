@@ -21,10 +21,10 @@ func codeModeToolSpecs() []ToolSpec {
 	return []ToolSpec{
 		makeToolSpec(
 			"tools_search",
-			"Search available assistant tools by keyword or namespace (fleet, mcp, mcp_admin, config, skill, custom, custom_admin, vault, host, sandbox, creds, timer, ui, util) and see compact Python/TypeScript call signatures plus inactive on-demand MCP server hints. Skip if tool names and args are already known.",
+			"Search available assistant tools by keyword or namespace (fleet, mcp, mcp_admin, config, skill, custom, custom_admin, action_admin, vault, host, sandbox, creds, timer, ui, util) and see compact Python/TypeScript call signatures plus inactive on-demand MCP server hints. Skip if tool names and args are already known.",
 			schemaObj(map[string]any{
 				"query":              strProp("Optional search keywords (omit or empty to list top tools and namespace counts)"),
-				"namespace":          strProp("Optional namespace filter (e.g. fleet, mcp, mcp_admin, config, skill, custom, custom_admin, vault, host, sandbox, creds, timer, ui)"),
+				"namespace":          strProp("Optional namespace filter (e.g. fleet, mcp, mcp_admin, config, skill, custom, custom_admin, action_admin, vault, host, sandbox, creds, timer, ui)"),
 				"lang":               strProp("Signature language: python (default) or ts"),
 				"limit":              intProp("Max tools to return (default 15, max 40)"),
 				"include_interfaces": boolProp("Include full typed parameter interfaces inline (up to 10 matched tools) to avoid a follow-up tools_info round"),
@@ -71,7 +71,7 @@ func buildCodeModePromptSectionForTurn(cfg Config, mode string, disableHostTools
 	if disableHostTools {
 		hostNs = ""
 	}
-	fmt.Fprintf(&b, "- Namespaces: `fleet.*`, `vault.*`, %s`sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, `tools.<name>(...)`. Hot-reloads apply next line.\n", hostNs)
+	fmt.Fprintf(&b, "- Namespaces: `fleet.*`, `vault.*`, %s`sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `action_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, `tools.<name>(...)`. Hot-reloads apply next line.\n", hostNs)
 	fmt.Fprintf(&b, "- Combine discovery, reads, processing, and UI in one `code_exec` (`tools.parallel` Py sync/`RESULT`; `Promise.all` TS `return`; <= 3 rounds; HITL %ds; include `reason`).\n",
 		normalizeSandboxConfig(cfg.Sandbox).CodeApprovalTimeoutSec)
 	return b.String()
@@ -102,7 +102,7 @@ func validateCodeExecLang(rawLang string) (string, error) {
 	}
 }
 
-var codeExecCallRe = regexp.MustCompile(`\b(?:mcp\.[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+|(?:fleet|vault|sandbox|host|skill|custom|custom_admin|config|mcp_admin|creds|timer|ui|util|tools)\.[a-zA-Z0-9_]+)\s*\(`)
+var codeExecCallRe = regexp.MustCompile(`\b(?:mcp\.[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+|(?:fleet|vault|sandbox|host|skill|custom|custom_admin|action_admin|config|mcp_admin|creds|timer|ui|util|tools)\.[a-zA-Z0-9_]+)\s*\(`)
 
 func extractCodeExecToolCalls(code string) []string {
 	matches := codeExecCallRe.FindAllString(code, -1)

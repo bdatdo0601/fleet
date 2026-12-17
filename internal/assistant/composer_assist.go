@@ -61,6 +61,11 @@ type ComposerDeliveryHint struct {
 // ComposerFastPathHint describes a direct action or slash fast-path detected by Jev.
 type ComposerFastPathHint struct {
 	Kind               string  `json:"kind"`
+	ActionID           string  `json:"action_id,omitempty"`
+	Source             string  `json:"source,omitempty"`
+	TargetKind         string  `json:"target_kind,omitempty"`
+	ExecutionPolicy    string  `json:"execution_policy,omitempty"`
+	HasForm            bool    `json:"has_form,omitempty"`
 	Confidence         float64 `json:"confidence,omitempty"`
 	AutoExecute        bool    `json:"auto_execute,omitempty"`
 	Label              string  `json:"label"`
@@ -135,6 +140,7 @@ type composerAssistContext struct {
 	WritableChannels []Channel
 	Fleet            composerFleetSnapshot
 	ColdOnDemandMCP  []string
+	CandidateActions []ComposerAction
 }
 
 // ComposerAssist runs a single batched Jev Decisions pass over a composer draft for pre-send topic,
@@ -168,7 +174,7 @@ func (e *Engine) ComposerAssist(ctx context.Context, req ComposerAssistRequest) 
 		return ComposerAssistResponse{Enabled: true}, nil
 	}
 
-	actx := e.gatherComposerAssistContext(cfg, *ch, req, trimmed)
+	actx := e.gatherComposerAssistContext(ctx, cfg, *ch, req, trimmed)
 	state, questions, candSet, briefingMap, metaMap := e.buildComposerDecisionInputs(cfg, req, actx)
 	if len(questions) == 0 {
 		resp := ComposerAssistResponse{Enabled: true}
@@ -193,11 +199,11 @@ func (e *Engine) ComposerAssist(ctx context.Context, req ComposerAssistRequest) 
 
 	resp := e.interpretComposerAssistAnswers(cfg, req, trimmed, actx, ans, candSet, briefingMap, metaMap)
 	resp.Enabled = true
-	resp.WarmedMCPServers = e.scheduleComposerWarmup(ctx, actx, resp.Topic, ans)
+	resp.WarmedMCPServers = e.scheduleComposerWarmup(ctx, actx, resp.Topic, resp.FastPath, ans)
 	return resp, nil
 }
 
-func (e *Engine) gatherComposerAssistContext(cfg Config, ch Channel, req ComposerAssistRequest, trimmed string) composerAssistContext {
+func (e *Engine) gatherComposerAssistContext(ctx context.Context, cfg Config, ch Channel, req ComposerAssistRequest, trimmed string) composerAssistContext {
 	allTopics, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, true)
 	ongoing, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
 	slugAliases := e.store.ListTopicAliases(ch.ID, ch.ContextEpoch)
@@ -230,7 +236,7 @@ func (e *Engine) gatherComposerAssistContext(cfg Config, ch Channel, req Compose
 		}
 	}
 
-	return composerAssistContext{
+	actx := composerAssistContext{
 		Channel:          ch,
 		CleanText:        cmp.Or(strings.TrimSpace(cleanText), trimmed),
 		ParsedInput:      parsed,
@@ -242,6 +248,8 @@ func (e *Engine) gatherComposerAssistContext(cfg Config, ch Channel, req Compose
 		Fleet:            e.collectComposerFleetSnapshot(),
 		ColdOnDemandMCP:  e.listColdOnDemandMCPServers(),
 	}
+	actx.CandidateActions = e.narrowActionsForDraft(ctx, cfg, req, actx, maxComposerActionCandidates)
+	return actx
 }
 
 func (e *Engine) collectComposerFleetSnapshot() composerFleetSnapshot {
@@ -393,31 +401,23 @@ func buildComposerRoutingQuestions(cfg Config, req ComposerAssistRequest, actx c
 	var qs []DecisionQuestion
 
 	fpCriteria := map[string]string{
-		"none":           "Normal assistant prompt or question requiring an LLM reply",
-		"spawn_session":  "User wants to launch/spawn/start a new Fleet coding agent session (Claude, Codex, or Antigravity)",
-		"slash_new":      "User explicitly wants to start a fresh chat topic",
-		"slash_done":     "User wants to mark the current topic done/completed",
-		"slash_archive":  "User wants to archive the current topic",
-		"slash_tidy":     "User wants to tidy/clean up/auto-archive topics",
-		"slash_grant":    "User asks to grant full vault authorization for this topic/channel",
-		"slash_revoke":   "User asks to revoke vault authorization",
-		"open_schedules": "User asks to view/manage scheduled jobs or timers UI",
+		"none": "Normal assistant prompt or question requiring an LLM reply",
 	}
-	if len(actx.Fleet.Peers) > 0 {
-		fpCriteria["follow_up_peer"] = "User wants to send a direct instruction or follow-up to one of the active live_peers sessions"
+	for _, act := range actx.CandidateActions {
+		desc := strings.TrimSpace(act.Trigger)
+		if desc == "" {
+			desc = act.Label
+		}
+		fpCriteria[act.ID] = desc
 	}
-	if len(actx.Ongoing) >= 2 {
-		fpCriteria["slash_merge"] = "User wants to merge the current topic into another ongoing topic"
+	if len(fpCriteria) > 1 {
+		qs = append(qs, DecisionQuestion{
+			ID:           "fast_path",
+			Type:         "choice",
+			Instructions: "Does the user message directly map to an immediate Fleet UI/session/library action rather than a normal assistant turn?",
+			Criteria:     fpCriteria,
+		})
 	}
-	if req.HasActiveRun {
-		fpCriteria["cancel_run"] = "User asks to stop/cancel/abort the currently running assistant task"
-	}
-	qs = append(qs, DecisionQuestion{
-		ID:           "fast_path",
-		Type:         "choice",
-		Instructions: "Does the user message directly map to an immediate Fleet UI/session action rather than a normal assistant turn?",
-		Criteria:     fpCriteria,
-	})
 
 	if req.CanSteerActiveRun {
 		qs = append(qs, DecisionQuestion{

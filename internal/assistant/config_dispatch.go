@@ -29,6 +29,7 @@ func configToolSpecs() []ToolSpec {
 						"reflector":    strProp("Observational Memory reflector model (alias or provider/model slug)"),
 						"ui":           strProp("Optional UI subagent model for render_ui (alias, provider/model, or local/<model>; empty = Fast model)"),
 						"decision":     strProp("OpenRouter Decisions API routing model slug"),
+						"extraction":   strProp("OpenRouter Extractions API model slug (e.g. cloudflare/clairic; \"\" or \"off\" disables)"),
 						"aliases":      map[string]any{"type": "object", "description": "Slash alias -> model slug overrides"},
 					},
 				},
@@ -132,6 +133,7 @@ func (e *Engine) execAssistantConfigGetTool(tctx *toolExecContext) map[string]an
 			"fast":         defModels.Fast,
 			"frontier":     defModels.Frontier,
 			"decision":     defModels.Decision,
+			"extraction":   defModels.Extraction,
 			"observer":     defModels.Observer,
 			"reflector":    defModels.Reflector,
 		},
@@ -181,7 +183,7 @@ func (e *Engine) execAssistantConfigUpdateTool(ctx context.Context, args map[str
 		}
 	} else {
 		if verifyModels {
-			if err := e.probeCandidateModels(ctx, prep.next, prep.probeModels, prep.probeDecision); err != nil {
+			if err := e.probeCandidateModels(ctx, prep.next, prep.probeModels, prep.probeDecision, prep.probeExtraction); err != nil {
 				return nil, err
 			}
 		}

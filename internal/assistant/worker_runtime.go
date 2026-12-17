@@ -315,6 +315,8 @@ func (e *Engine) dispatchDomainTool(ctx context.Context, name string, args map[s
 		return e.dispatchHostTool(ctx, name, args, rawArgs, tctx)
 	case strings.HasPrefix(name, "custom_tool_"):
 		return e.dispatchCustomToolAdmin(ctx, name, args, rawArgs, tctx)
+	case strings.HasPrefix(name, "action_"):
+		return e.dispatchActionAdmin(ctx, name, args, rawArgs, tctx)
 	case strings.HasPrefix(name, "custom__"):
 		return e.dispatchCustomToolExec(ctx, name, args, rawArgs, tctx)
 	case strings.HasPrefix(name, "mcp__") && e.mcp != nil:

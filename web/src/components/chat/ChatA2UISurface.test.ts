@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { A2UISurface } from '../../lib/chat/a2ui';
+import type { JsonObject } from '../../lib/decode';
 import ChatA2UISurface from './ChatA2UISurface.svelte';
 
 afterEach(() => {
@@ -139,5 +140,75 @@ describe('Native A2UI widgets', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
     expect(selection.mock.contexts[0]).toMatchObject({ value: code });
     expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it('extracts edited dataModel values merged with event context via onSubmitData', async () => {
+    const submissions: { eventName: string; data: JsonObject }[] = [];
+
+    const surfaceData: A2UISurface = {
+      dataModel: { title: 'buy eggs', preset: '' },
+      components: [
+        { id: 'card', component: 'Card', child: 'col' },
+        { id: 'col', component: 'Column', children: ['title_in', 'preset_in', 'submit_btn'] },
+        {
+          id: 'title_in',
+          component: 'TextField',
+          label: 'Remind me to',
+          value: { path: '/title' },
+        },
+        {
+          id: 'preset_in',
+          component: 'ChoicePicker',
+          label: 'Quick time',
+          value: { path: '/preset' },
+          options: [
+            { label: 'In 30m', value: '30m' },
+            { label: 'In 1h', value: '1h' },
+          ],
+        },
+        {
+          id: 'submit_btn',
+          component: 'Button',
+          label: 'Set Reminder',
+          variant: 'primary',
+          action: {
+            event: {
+              name: 'submit_action',
+              context: {
+                title: { path: '/title' },
+                preset: { path: '/preset' },
+                source: 'popover',
+              },
+            },
+          },
+        },
+      ],
+    };
+
+    render(ChatA2UISurface, {
+      props: {
+        embedded: true,
+        surfaceData,
+        onSubmitData: (eventName: string, data: JsonObject) => {
+          submissions.push({ eventName, data });
+        },
+      },
+    });
+
+    const input = screen.getByLabelText('Remind me to');
+    await fireEvent.input(input, { target: { value: 'buy organic eggs' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'In 30m' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Set Reminder' }));
+
+    expect(submissions).toEqual([
+      {
+        eventName: 'submit_action',
+        data: {
+          title: 'buy organic eggs',
+          preset: '30m',
+          source: 'popover',
+        },
+      },
+    ]);
   });
 });

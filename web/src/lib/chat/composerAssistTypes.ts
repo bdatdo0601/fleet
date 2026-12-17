@@ -41,6 +41,11 @@ export interface ComposerDeliveryHint {
 
 export interface ComposerFastPathHint {
   kind: string;
+  action_id?: string;
+  source?: string;
+  target_kind?: string;
+  execution_policy?: string;
+  has_form?: boolean;
   confidence?: number;
   auto_execute?: boolean;
   label: string;
@@ -237,6 +242,29 @@ function decodeDeliveryHint(obj: JsonObject | null) {
   } satisfies ComposerDeliveryHint;
 }
 
+function decodeFastPathTargetMeta(obj: JsonObject) {
+  return {
+    action_id: getStringProp(obj, 'action_id') || undefined,
+    source: getStringProp(obj, 'source') || undefined,
+    target_kind: getStringProp(obj, 'target_kind') || undefined,
+    execution_policy: getStringProp(obj, 'execution_policy') || undefined,
+    has_form: getBooleanProp(obj, 'has_form') || undefined,
+  };
+}
+
+function decodeFastPathSlotMeta(obj: JsonObject) {
+  return {
+    device: getStringProp(obj, 'device') || undefined,
+    harness: getStringProp(obj, 'harness') || undefined,
+    repo_path: getStringProp(obj, 'repo_path') || undefined,
+    peer_session_id: getStringProp(obj, 'peer_session_id') || undefined,
+    peer_handle: getStringProp(obj, 'peer_handle') || undefined,
+    merge_target_topic_id: getStringProp(obj, 'merge_target_topic_id') || undefined,
+    merge_target_slug: getStringProp(obj, 'merge_target_slug') || undefined,
+    slash_command: getStringProp(obj, 'slash_command') || undefined,
+  };
+}
+
 function decodeFastPathHint(obj: JsonObject | null) {
   if (!obj) {
     return undefined;
@@ -250,17 +278,11 @@ function decodeFastPathHint(obj: JsonObject | null) {
 
   return {
     kind,
+    ...decodeFastPathTargetMeta(obj),
     confidence: getNumberProp(obj, 'confidence') || undefined,
     auto_execute: getBooleanProp(obj, 'auto_execute') || undefined,
     label: getStringProp(obj, 'label', kind),
-    device: getStringProp(obj, 'device') || undefined,
-    harness: getStringProp(obj, 'harness') || undefined,
-    repo_path: getStringProp(obj, 'repo_path') || undefined,
-    peer_session_id: getStringProp(obj, 'peer_session_id') || undefined,
-    peer_handle: getStringProp(obj, 'peer_handle') || undefined,
-    merge_target_topic_id: getStringProp(obj, 'merge_target_topic_id') || undefined,
-    merge_target_slug: getStringProp(obj, 'merge_target_slug') || undefined,
-    slash_command: getStringProp(obj, 'slash_command') || undefined,
+    ...decodeFastPathSlotMeta(obj),
   } satisfies ComposerFastPathHint;
 }
 
@@ -323,7 +345,7 @@ export function decodeComposerAssistResponse(raw: JsonObject) {
   } satisfies ComposerAssistResponse;
 }
 
-function decodeSpawnPrefill(obj: JsonObject | null) {
+export function decodeSpawnPrefill(obj: JsonObject | null) {
   if (!obj) {
     return undefined;
   }

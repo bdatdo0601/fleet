@@ -131,6 +131,7 @@ func NormalizeConfig(cfg Config) Config {
 	if cfg.ZDR && strings.Contains(strings.ToLower(cfg.BaseURL), "openrouter.ai") && cfg.Models.Decision == "google/gemini-decision-1" {
 		cfg.Models.Decision = DefaultDecisionModel
 	}
+	cfg.Models.Extraction = upgradeLegacyModel(cfg.Models.Extraction, def.Models.Extraction)
 	cfg.Models.Observer = upgradeLegacyModel(cfg.Models.Observer, def.Models.Observer)
 	cfg.Models.Reflector = upgradeLegacyModel(cfg.Models.Reflector, def.Models.Reflector)
 	if strings.TrimSpace(cfg.Models.UI) != "" {

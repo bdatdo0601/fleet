@@ -26,6 +26,7 @@ type ModelUpdate struct {
 	Reflector   *string
 	UI          *string
 	Decision    *string
+	Extraction  *string
 	RoutingMode *string
 }
 
@@ -52,13 +53,14 @@ var allowedConfigPatchKeys = map[string]bool{
 }
 
 type preparedConfigPatch struct {
-	next           Config
-	changes        []string
-	probeModels    []string
-	probeDecision  string
-	discordChanged bool
-	vaultChanged   bool
-	channelModel   *string
+	next            Config
+	changes         []string
+	probeModels     []string
+	probeDecision   string
+	probeExtraction string
+	discordChanged  bool
+	vaultChanged    bool
+	channelModel    *string
 }
 
 func resolveModelSlotInput(raw string, aliases map[string]string, localEnabled bool) (string, error) {
@@ -279,24 +281,25 @@ func effectiveAliasesForPatch(cur Config, modelsPatch map[string]any) (map[strin
 	return aliases, nil
 }
 
-func normalizeModelsPatch(cur Config, patch map[string]any, localEnabled bool) (map[string]any, []string, string, error) {
+func normalizeModelsPatch(cur Config, patch map[string]any, localEnabled bool) (map[string]any, []string, string, string, error) {
 	rawModels, has := patch["models"]
 	if !has {
-		return nil, nil, "", nil
+		return nil, nil, "", "", nil
 	}
 	mp, ok := rawModels.(map[string]any)
 	if !ok {
-		return nil, nil, "", newErr("models must be an object", http.StatusBadRequest)
+		return nil, nil, "", "", newErr("models must be an object", http.StatusBadRequest)
 	}
 	aliases, err := effectiveAliasesForPatch(cur, mp)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", "", err
 	}
 	cleanPatch := make(map[string]any, len(mp))
 	maps.Copy(cleanPatch, mp)
 
 	var probeModels []string
 	var probeDecision string
+	var probeExtraction string
 	chatSlots := []string{"default_chat", "fast", "frontier", "observer", "reflector"}
 	for _, slot := range chatSlots {
 		rawVal, exists := mp[slot]
@@ -305,11 +308,11 @@ func normalizeModelsPatch(cur Config, patch map[string]any, localEnabled bool) (
 		}
 		sv, ok := rawVal.(string)
 		if !ok {
-			return nil, nil, "", newErr(fmt.Sprintf("models.%s must be a string", slot), http.StatusBadRequest)
+			return nil, nil, "", "", newErr(fmt.Sprintf("models.%s must be a string", slot), http.StatusBadRequest)
 		}
 		slug, rErr := resolveModelSlotInput(sv, aliases, localEnabled)
 		if rErr != nil {
-			return nil, nil, "", newErr(fmt.Sprintf("models.%s: %v", slot, rErr), http.StatusBadRequest)
+			return nil, nil, "", "", newErr(fmt.Sprintf("models.%s: %v", slot, rErr), http.StatusBadRequest)
 		}
 		cleanPatch[slot] = slug
 		if !slices.Contains(probeModels, slug) {
@@ -319,19 +322,50 @@ func normalizeModelsPatch(cur Config, patch map[string]any, localEnabled bool) (
 	if rawDec, exists := mp["decision"]; exists {
 		sv, ok := rawDec.(string)
 		if !ok {
-			return nil, nil, "", newErr("models.decision must be a string", http.StatusBadRequest)
+			return nil, nil, "", "", newErr("models.decision must be a string", http.StatusBadRequest)
 		}
 		slug, rErr := resolveModelSlotInput(sv, aliases, localEnabled)
 		if rErr != nil {
-			return nil, nil, "", newErr(fmt.Sprintf("models.decision: %v", rErr), http.StatusBadRequest)
+			return nil, nil, "", "", newErr(fmt.Sprintf("models.decision: %v", rErr), http.StatusBadRequest)
 		}
 		cleanPatch["decision"] = slug
 		probeDecision = slug
 	}
-	if err := normalizeOptionalUIModelSlot(mp, aliases, localEnabled, cleanPatch, &probeModels); err != nil {
-		return nil, nil, "", err
+	var eErr error
+	probeExtraction, eErr = normalizeOptionalExtractionModelSlot(mp, aliases, localEnabled, cleanPatch)
+	if eErr != nil {
+		return nil, nil, "", "", eErr
 	}
-	return cleanPatch, probeModels, probeDecision, nil
+	if err := normalizeOptionalUIModelSlot(mp, aliases, localEnabled, cleanPatch, &probeModels); err != nil {
+		return nil, nil, "", "", err
+	}
+	return cleanPatch, probeModels, probeDecision, probeExtraction, nil
+}
+
+func normalizeOptionalExtractionModelSlot(mp map[string]any, aliases map[string]string, localEnabled bool, cleanPatch map[string]any) (string, error) {
+	rawExt, exists := mp["extraction"]
+	if !exists {
+		return "", nil
+	}
+	if rawExt == nil {
+		cleanPatch["extraction"] = "off"
+		return "", nil
+	}
+	sv, ok := rawExt.(string)
+	if !ok {
+		return "", newErr("models.extraction must be a string", http.StatusBadRequest)
+	}
+	clean := strings.TrimSpace(sv)
+	if clean == "" || strings.EqualFold(clean, "off") {
+		cleanPatch["extraction"] = "off"
+		return "", nil
+	}
+	slug, rErr := resolveModelSlotInput(clean, aliases, localEnabled)
+	if rErr != nil {
+		return "", newErr(fmt.Sprintf("models.extraction: %v", rErr), http.StatusBadRequest)
+	}
+	cleanPatch["extraction"] = slug
+	return slug, nil
 }
 
 func mergeJSONMaps(dst, src map[string]any, deleteEmptyMaps bool) {
@@ -529,7 +563,7 @@ func (e *Engine) prepareConfigPatch(cur Config, rawPatch map[string]any) (prepar
 		configPatch[k] = v
 	}
 
-	modelsPatch, probeModels, probeDecision, err := normalizeModelsPatch(cur, configPatch, localEnabled)
+	modelsPatch, probeModels, probeDecision, probeExtraction, err := normalizeModelsPatch(cur, configPatch, localEnabled)
 	if err != nil {
 		return preparedConfigPatch{}, err
 	}
@@ -566,18 +600,19 @@ func (e *Engine) prepareConfigPatch(cur Config, rawPatch map[string]any) (prepar
 		summaryInput["channel_model"] = *chModelPtr
 	}
 	return preparedConfigPatch{
-		next:           next,
-		changes:        summarizePatchChanges(summaryInput, ""),
-		probeModels:    probeModels,
-		probeDecision:  probeDecision,
-		discordChanged: configPatch["discord"] != nil,
-		vaultChanged:   configPatch["vault_path"] != nil,
-		channelModel:   chModelPtr,
+		next:            next,
+		changes:         summarizePatchChanges(summaryInput, ""),
+		probeModels:     probeModels,
+		probeDecision:   probeDecision,
+		probeExtraction: probeExtraction,
+		discordChanged:  configPatch["discord"] != nil,
+		vaultChanged:    configPatch["vault_path"] != nil,
+		channelModel:    chModelPtr,
 	}, nil
 }
 
-func (e *Engine) probeCandidateModels(ctx context.Context, cfgForProbe Config, probeModels []string, probeDecision string) error {
-	if e.llm == nil || (len(probeModels) == 0 && probeDecision == "") {
+func (e *Engine) probeCandidateModels(ctx context.Context, cfgForProbe Config, probeModels []string, probeDecision, probeExtraction string) error {
+	if e.llm == nil || (len(probeModels) == 0 && probeDecision == "" && probeExtraction == "") {
 		return nil
 	}
 	rtCfg, err := e.resolveRuntimeConfig(ctx)
@@ -629,6 +664,23 @@ func (e *Engine) probeCandidateModels(ctx context.Context, cfgForProbe Config, p
 			return newErr(fmt.Sprintf("decision model verification failed for %q: %v (pass verify_models=false to save without probing)", probeDecision, pErr), http.StatusBadRequest)
 		}
 	}
+	if probeExtraction != "" && strings.TrimSpace(rtCfg.APIKey) != "" {
+		probeCfg := rtCfg
+		probeCfg.Models.Extraction = probeExtraction
+		pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		pCtx = telemetry.WithInferenceMeta(pCtx, telemetry.InferenceMeta{
+			Lane:   "probe",
+			Module: "probes",
+			Stream: "probes.config_verify",
+		})
+		_, pErr := e.llm.ExtractFields(pCtx, probeCfg, "ping item", map[string]ExtractionFieldSpec{
+			"item": {Type: "text", Instructions: "Ping value"},
+		})
+		cancel()
+		if pErr != nil {
+			return newErr(fmt.Sprintf("extraction model verification failed for %q: %v (pass verify_models=false to save without probing)", probeExtraction, pErr), http.StatusBadRequest)
+		}
+	}
 	return nil
 }
 
@@ -640,7 +692,7 @@ func (e *Engine) PatchConfig(ctx context.Context, rawPatch map[string]any, verif
 		return ConfigView{}, nil, err
 	}
 	if verifyModels {
-		if err := e.probeCandidateModels(ctx, prep.next, prep.probeModels, prep.probeDecision); err != nil {
+		if err := e.probeCandidateModels(ctx, prep.next, prep.probeModels, prep.probeDecision, prep.probeExtraction); err != nil {
 			return ConfigView{}, nil, err
 		}
 	}
@@ -715,6 +767,9 @@ func (e *Engine) UpdateModels(ctx context.Context, upd ModelUpdate, verify bool)
 	}
 	if upd.Decision != nil {
 		models["decision"] = *upd.Decision
+	}
+	if upd.Extraction != nil {
+		models["extraction"] = *upd.Extraction
 	}
 	if len(models) > 0 {
 		patch["models"] = models

@@ -170,6 +170,27 @@ func interpretDeliveryAnswer(dm DecisionAnswer) *ComposerDeliveryHint {
 	return &ComposerDeliveryHint{Mode: "steer", Confidence: max(pSteer, dm.Confidence)}
 }
 
+func findCandidateAction(actions []ComposerAction, id string) (ComposerAction, bool) {
+	for _, a := range actions {
+		if a.ID == id {
+			return a, true
+		}
+	}
+	return ComposerAction{}, false
+}
+
+func decorateFastPathFromAction(hint *ComposerFastPathHint, act ComposerAction, hasAction bool) *ComposerFastPathHint {
+	if hint == nil || !hasAction {
+		return hint
+	}
+	hint.ActionID = act.ID
+	hint.Source = act.Source
+	hint.TargetKind = act.TargetKind
+	hint.ExecutionPolicy = act.ExecutionPolicy
+	hint.HasForm = actionHasForm(act)
+	return hint
+}
+
 func interpretComposerFastPath(
 	req ComposerAssistRequest,
 	trimmed string,
@@ -186,19 +207,20 @@ func interpretComposerFastPath(
 	if kind == "" || kind == "none" || prob < 0.80 {
 		return nil, nil
 	}
+	act, hasAct := findCandidateAction(actx.CandidateActions, kind)
 
 	if kind == "slash_new" {
 		if len(strings.Fields(trimmed)) > 5 && len([]rune(trimmed)) >= 24 {
 			resp.Topic = &ComposerTopicPrediction{Mode: "new", Confidence: prob}
 			return nil, nil
 		}
-		return &ComposerFastPathHint{
+		return decorateFastPathFromAction(&ComposerFastPathHint{
 			Kind:         "slash_new",
 			Confidence:   prob,
 			AutoExecute:  prob >= 0.86,
 			Label:        "Start new topic",
 			SlashCommand: "/new",
-		}, nil
+		}, act, hasAct), nil
 	}
 
 	switch kind {
@@ -207,27 +229,37 @@ func interpretComposerFastPath(
 		if match := overlappingSession(req, actx.Fleet.Peers, hint, ans); match != nil {
 			nudges = append(nudges, *match)
 		}
-		return hint, nudges
+		return decorateFastPathFromAction(hint, act, hasAct), nudges
 	case "follow_up_peer":
-		return interpretFollowUpFastPath(prob, actx, ans)
+		hint, nudges := interpretFollowUpFastPath(prob, actx, ans)
+		return decorateFastPathFromAction(hint, act, hasAct), nudges
 	case "slash_merge":
-		return interpretMergeFastPath(prob, req, actx, ans), nil
+		return decorateFastPathFromAction(interpretMergeFastPath(prob, req, actx, ans), act, hasAct), nil
 	case "slash_done":
-		return &ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Mark topic done", SlashCommand: "/done"}, nil
+		return decorateFastPathFromAction(&ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Close topic"}, act, hasAct), nil
 	case "slash_archive":
-		return &ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Archive topic", SlashCommand: "/archive"}, nil
+		return decorateFastPathFromAction(&ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Archive topic"}, act, hasAct), nil
 	case "slash_tidy":
-		return &ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Tidy topics", SlashCommand: "/tidy"}, nil
+		return decorateFastPathFromAction(&ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Tidy topics", SlashCommand: "/tidy"}, act, hasAct), nil
 	case "slash_grant":
-		return &ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Grant Vault 30m", SlashCommand: "/grant 30m"}, nil
+		return decorateFastPathFromAction(&ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Grant Vault 30m", SlashCommand: "/grant 30m"}, act, hasAct), nil
 	case "slash_revoke":
-		return &ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Revoke Vault grant", SlashCommand: "/revoke"}, nil
+		return decorateFastPathFromAction(&ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Revoke Vault grant", SlashCommand: "/revoke"}, act, hasAct), nil
 	case "cancel_run":
-		return &ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Stop active run"}, nil
+		return decorateFastPathFromAction(&ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Stop active run"}, act, hasAct), nil
 	case "open_schedules":
-		return &ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Open schedules"}, nil
+		return decorateFastPathFromAction(&ComposerFastPathHint{Kind: kind, Confidence: prob, AutoExecute: prob >= 0.86, Label: "Open schedules"}, act, hasAct), nil
 	default:
-		return nil, nil
+		if !hasAct {
+			return nil, nil
+		}
+		autoExec := prob >= 0.86 && act.ExecutionPolicy == ActionPolicyAuto
+		return decorateFastPathFromAction(&ComposerFastPathHint{
+			Kind:        act.ID,
+			Confidence:  prob,
+			AutoExecute: autoExec,
+			Label:       act.Label,
+		}, act, true), nil
 	}
 }
 
@@ -492,6 +524,7 @@ func hasLikelySecretText(text string) bool {
 func collectWarmupMCPServers(
 	actx composerAssistContext,
 	topicPred *ComposerTopicPrediction,
+	fastPath *ComposerFastPathHint,
 	ans map[string]DecisionAnswer,
 ) ([]string, string) {
 	coldSet := make(map[string]bool, len(actx.ColdOnDemandMCP))
@@ -512,6 +545,13 @@ func collectWarmupMCPServers(
 
 	if wm, ok := ans["warm_mcp_server"]; ok && wm.Value != "" && wm.Value != "none" && wm.Prob(wm.Value) >= 0.70 {
 		addServer(wm.Value)
+	}
+	if fastPath != nil && fastPath.ActionID != "" {
+		if act, ok := findCandidateAction(actx.CandidateActions, fastPath.ActionID); ok && act.TargetKind == ActionTargetMCP {
+			if srv, _, ok := parseActionMCPTarget(act.TargetRef); ok {
+				addServer(srv)
+			}
+		}
 	}
 	predictedTopicID := ""
 	if topicPred != nil && topicPred.TopicID != "" {
@@ -553,9 +593,10 @@ func (e *Engine) scheduleComposerWarmup(
 	ctx context.Context,
 	actx composerAssistContext,
 	topicPred *ComposerTopicPrediction,
+	fastPath *ComposerFastPathHint,
 	ans map[string]DecisionAnswer,
 ) []string {
-	toWarm, predictedTopicID := collectWarmupMCPServers(actx, topicPred, ans)
+	toWarm, predictedTopicID := collectWarmupMCPServers(actx, topicPred, fastPath, ans)
 	readyServers := e.claimComposerWarmupServers(toWarm)
 
 	if len(readyServers) > 0 || predictedTopicID != "" {

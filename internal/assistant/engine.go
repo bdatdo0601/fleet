@@ -185,6 +185,11 @@ type Engine struct {
 	pluginSnapHash   string
 	pluginRefreshCh  chan struct{}
 
+	actionMu       sync.RWMutex
+	actionsSeeded  bool
+	actionVecCache []actionVecRow
+	actionVecModel string
+
 	outboxMu             sync.Mutex
 	outboxInFlight       map[int64]bool
 	outboxDeferredLogged map[int64]bool
