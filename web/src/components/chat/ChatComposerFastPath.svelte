@@ -41,7 +41,7 @@
     }
   }
 
-  const segment = 'inline-flex items-center justify-center gap-1.5 px-2.5 min-h-[26px] max-md:min-h-[38px] max-md:min-w-[38px] text-xs font-semibold cursor-pointer hover:bg-accent-soft focus-visible:-outline-offset-2 disabled:cursor-default';
+  const segment = 'inline-flex items-center justify-center gap-1 px-2 min-h-[20px] max-md:min-h-[30px] max-md:relative max-md:after:absolute max-md:after:inset-x-0 max-md:after:-inset-y-[4px] max-md:min-w-[38px] text-xs font-semibold cursor-pointer hover:bg-accent-soft focus-visible:-outline-offset-2 disabled:cursor-default';
 </script>
 
 <svelte:window onpointerdown={closeOutside} onfocusin={closeOutside} onkeydown={handleEscape} />
@@ -67,10 +67,10 @@
   {/if}
 {/snippet}
 
-<div class="inline-flex min-w-0 max-w-full items-stretch rounded-full border border-accent bg-[color-mix(in_srgb,var(--accent)_10%,var(--surface))] text-accent-text divide-x divide-accent/30">
+<div class="inline-flex min-w-0 max-w-full items-stretch rounded-md border border-accent bg-[color-mix(in_srgb,var(--accent)_10%,var(--surface))] text-accent-text divide-x divide-accent/30">
   <button
     type="button"
-    class={`${segment} min-w-0 rounded-l-full`}
+    class={`${segment} min-w-0 rounded-l-[5px]`}
     title={action.repo_path ? `${action.label} · ${action.repo_path}` : label}
     {disabled}
     onclick={() => onRun(action)}
@@ -78,7 +78,7 @@
     <SvgIcon paths="M13 2 4 14h7l-1 8 10-12h-8z" className="size-3.5 shrink-0" />
     <span class="truncate max-w-[240px]">{label}</span>
     {#if !autocompleteOpen}
-      <kbd class="hidden sm:inline-block px-1 text-[10px] rounded bg-surface border border-border-strong text-text-soft">Tab</kbd>
+      <kbd class="hidden sm:inline-block px-1 text-[10px] leading-tight rounded bg-surface border border-border-strong text-text-soft">Tab</kbd>
     {/if}
   </button>
   {#if hasOptions}
@@ -115,7 +115,7 @@
   {/if}
   <button
     type="button"
-    class={`${segment} shrink-0 rounded-r-full`}
+    class={`${segment} shrink-0 rounded-r-[5px]`}
     aria-label="Use normal chat instead"
     title="Use normal chat instead"
     onclick={onDismiss}

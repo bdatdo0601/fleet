@@ -183,3 +183,46 @@ describe('Chat session cards', () => {
     await screen.findByText('Builder');
   });
 });
+
+it('summarizes matching sessions on demand and marks a snapshot stale without polling the model', async () => {
+  const requests: unknown[] = [];
+  let release: (() => void) | undefined;
+
+  testServer.use(
+    http.get('/v1/sessions', () => HttpResponse.json({ sessions: [build, review] })),
+    http.post('/v1/assistant/sessions/activity', async ({ request }) => {
+      requests.push(await request.json());
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+
+      return HttpResponse.json({
+        items: [
+          { session_id: 's1', text: 'Build passed on Linux.' },
+          { session_id: 's2', text: 'Should stay filtered.' },
+        ],
+      });
+    })
+  );
+  await openChat();
+  await openSessions();
+  await screen.findByText('Builder');
+  await fireEvent.click(screen.getByRole('button', { name: 'Working (1)' }));
+  expect(requests).toHaveLength(0);
+  await fireEvent.click(screen.getByRole('button', { name: 'Summarize activity' }));
+  expect(screen.getByRole('button', { name: /Summarizing/ }).matches(':disabled')).toBe(true);
+  await waitFor(() => expect(release).toBeDefined());
+  release?.();
+  await screen.findByText('Build passed on Linux.');
+  expect(requests).toEqual([{ session_ids: ['s1'] }]);
+  expect(screen.queryByText('Should stay filtered.')).toBeNull();
+
+  appStore.dispatchSSE('session_progress', {
+    data: { ...build, live_progress: { phase: 'Deploying' } },
+  });
+  await screen.findByText('Deploying');
+  expect(screen.getByText(/Activity changed/)).toBeTruthy();
+  expect(requests).toHaveLength(1);
+  await fireEvent.click(screen.getByRole('button', { name: 'All (2)' }));
+  expect(screen.queryByText('Build passed on Linux.')).toBeNull();
+});
