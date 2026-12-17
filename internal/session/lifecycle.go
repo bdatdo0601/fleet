@@ -14,6 +14,9 @@ import (
 	"time"
 )
 
+// ErrDirectoryNotFound indicates that Start rejected the directory before launching a session.
+var ErrDirectoryNotFound = errors.New("directory does not exist")
+
 // ErrSessionExists indicates a session with the requested harness and name is already active.
 var ErrSessionExists = errors.New("session already exists")
 
@@ -106,8 +109,11 @@ func resolveDirectory(raw string) (string, error) {
 		}
 	}
 	fi, err := os.Stat(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
 	if err != nil || !fi.IsDir() {
-		return "", fmt.Errorf("directory does not exist: %s", raw)
+		return "", fmt.Errorf("%w: %s", ErrDirectoryNotFound, raw)
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {

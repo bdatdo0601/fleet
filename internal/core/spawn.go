@@ -546,42 +546,38 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 		return *dupRes, nil
 	}
 
-	selectDevs := devs
-	if pendingDevice != "" && slices.Contains(devs, pendingDevice) {
-		selectDevs = []string{pendingDevice}
+	candidates := cfg.EffectiveDevices(devs)
+	if pendingDevice != "" && slices.Contains(candidates, pendingDevice) {
+		candidates = []string{pendingDevice}
 	}
-	targetDevice, resolvedRepo, usedScope, backend, err := f.resolveSpawnTarget(cfg, scope, selectDevs, strat, repoPath, normHarness, harness, backend)
-	if err != nil {
-		return SpawnAgentResult{}, err
-	}
-	if hasDedupKeys && f.Agents != nil {
-		_ = f.Agents.RecordPendingSpawnDedup(dedupeKey, messageKey, agents.SpawnReceipt{
-			TargetDevice:   targetDevice,
-			Harness:        harness,
-			Backend:        backend,
-			SessionName:    sessName,
-			RepoPath:       resolvedRepo,
-			AllowedDevices: allowedDevices,
-		})
-	}
-
 	rpcCtx, cancel := context.WithTimeout(ctx, f.effectiveSpawnRPCTimeout())
 	defer cancel()
-	var rpcRes agents.NodeSpawnResult
-	if err := f.Broker.Call(rpcCtx, targetDevice, agents.RPCNodeSpawn, agents.NodeSpawnParams{
-		Harness:       harness,
-		Backend:       backend,
-		Name:          sessName,
-		RepoPath:      resolvedRepo,
-		CreateRepoDir: createRepoDir,
-		Prompt:        strings.TrimSpace(req.Prompt),
-		Model:         strings.TrimSpace(req.Model),
-		Policy:        effectiveSpawnPolicy(cfg, req.Source, pol),
-	}, &rpcRes); err != nil {
-		return f.handleSpawnRPCError(ctx, caller, allowedDevices, err, dedupeKey, messageKey, usedScope, targetDevice, normHarness, harness, backend, sessName, resolvedRepo, createRepoDir)
+	var res SpawnAgentResult
+	for {
+		targetDevice, resolvedRepo, usedScope, resolvedBackend, err := f.resolveSpawnTarget(cfg, scope, candidates, strat, repoPath, normHarness, harness, backend)
+		if err != nil {
+			return SpawnAgentResult{}, err
+		}
+		launch := agents.NodeSpawnParams{
+			Harness: harness, Backend: resolvedBackend, Name: sessName,
+			RepoPath: resolvedRepo, CreateRepoDir: createRepoDir,
+			Prompt: strings.TrimSpace(req.Prompt), Model: strings.TrimSpace(req.Model),
+			Policy: effectiveSpawnPolicy(cfg, req.Source, pol),
+		}
+		rpcRes, err := f.dispatchSpawn(rpcCtx, targetDevice, launch, allowedDevices, dedupeKey, messageKey)
+		if err == nil {
+			res = f.finalizeSpawnResult(allowedDevices, dedupeKey, messageKey, usedScope, targetDevice, harness, resolvedBackend, sessName, resolvedRepo, createRepoDir, rpcRes)
+			break
+		}
+		candidates = f.remainingSpawnDevices(candidates, targetDevice, launch, err)
+		if len(candidates) > 0 {
+			if hasDedupKeys && f.Agents != nil {
+				_ = f.Agents.ClearPendingSpawnDedup(dedupeKey, messageKey)
+			}
+			continue
+		}
+		return f.handleSpawnRPCError(ctx, caller, allowedDevices, err, dedupeKey, messageKey, usedScope, targetDevice, normHarness, harness, resolvedBackend, sessName, resolvedRepo, createRepoDir)
 	}
-
-	res := f.finalizeSpawnResult(allowedDevices, dedupeKey, messageKey, usedScope, targetDevice, harness, backend, sessName, resolvedRepo, createRepoDir, rpcRes)
 	if hasDedupKeys && f.Agents != nil {
 		if live, lErr := f.Agents.FindLiveSessionsByName(normHarness, res.SessionName); lErr == nil && len(live) > 1 {
 			scoped := filterSessionsToDevices(live, allowedDevices)
