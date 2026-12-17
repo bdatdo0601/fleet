@@ -1,0 +1,312 @@
+package node
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/session"
+)
+
+// handleRPC runs one hub RPC. The response joins the ordered outbox of the connection that
+// sent the request, so frames the RPC enqueued (for example a spawn's state_update) reach
+// the hub first.
+func (d *Daemon) handleRPC(ctx context.Context, gen uint64, req agents.RPCRequest) {
+	resp := d.dispatchRPC(ctx, req)
+	d.enqueueForGen(gen, agents.NodeFrame{Type: "rpc_resp", RPCResp: &resp})
+}
+
+func (d *Daemon) dispatchRPC(ctx context.Context, req agents.RPCRequest) agents.RPCResponse {
+	resp := agents.RPCResponse{ID: req.ID}
+	switch req.Method {
+	case agents.RPCNodePing:
+		resp.Result = json.RawMessage(`{"ok":true}`)
+	case agents.RPCNodeProfile:
+		d.execRPCProfile(ctx, &resp)
+	case agents.RPCNodeSpawn:
+		d.execRPCSpawn(ctx, req.Params, &resp)
+	case agents.RPCNodeFollowUp:
+		var p agents.NodeFollowUpParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp.Error = "invalid follow_up params: " + err.Error()
+		} else {
+			setCapRPCResponse(&resp, func() (any, *agents.CapabilityError) {
+				return d.deliverFollowUp(ctx, p)
+			})
+		}
+	case agents.RPCNodeRespondPending:
+		var p agents.NodeRespondPendingParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp.Error = "invalid respond_pending params: " + err.Error()
+		} else {
+			setCapRPCResponse(&resp, func() (any, *agents.CapabilityError) {
+				return d.deliverRespondPending(ctx, p)
+			})
+		}
+	case agents.RPCNodeClose:
+		var p agents.NodeCloseParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp.Error = "invalid close params: " + err.Error()
+		} else if err := d.execClose(p); err != nil {
+			resp.Error = err.Error()
+		} else {
+			resp.Result = json.RawMessage(`{"ok":true}`)
+		}
+	case agents.RPCNodeCloseAll:
+		var p agents.NodeCloseAllParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp.Error = "invalid close_all params: " + err.Error()
+		} else if err := d.execCloseAll(p); err != nil {
+			resp.Error = err.Error()
+		} else {
+			resp.Result = json.RawMessage(`{"ok":true}`)
+		}
+	case agents.RPCNodeReadArtifact:
+		d.execRPCReadArtifact(req.Params, &resp)
+	default:
+		resp.Error = "unknown RPC method: " + req.Method
+	}
+	return resp
+}
+
+func setCapRPCResponse(resp *agents.RPCResponse, fn func() (any, *agents.CapabilityError)) {
+	res, capErr := fn()
+	if capErr != nil {
+		resp.CapError = capErr
+		return
+	}
+	resp.Result, _ = json.Marshal(res)
+}
+
+func (d *Daemon) execRPCSpawn(ctx context.Context, rawParams json.RawMessage, resp *agents.RPCResponse) {
+	var p agents.NodeSpawnParams
+	if err := json.Unmarshal(rawParams, &p); err != nil {
+		resp.Error = "invalid spawn params: " + err.Error()
+		return
+	}
+	res, capErr, err := d.execSpawn(ctx, p)
+	switch {
+	case capErr != nil:
+		resp.CapError = capErr
+	case err != nil:
+		resp.Error = err.Error()
+		switch {
+		case errors.Is(err, session.ErrSessionExists):
+			resp.ErrorStatus = http.StatusConflict
+		case errors.Is(err, session.ErrDirectoryNotFound):
+			resp.ErrorStatus = http.StatusNotFound
+		}
+	default:
+		resp.Result, _ = json.Marshal(res)
+	}
+}
+
+func (d *Daemon) execRPCReadArtifact(rawParams json.RawMessage, resp *agents.RPCResponse) {
+	var p agents.NodeReadArtifactParams
+	if err := json.Unmarshal(rawParams, &p); err != nil {
+		resp.Error = "invalid read_artifact params: " + err.Error()
+		return
+	}
+	readFn := d.opts.ReadArtifactFn
+	if readFn == nil {
+		readFn = ReadArtifact
+	}
+	res, err := readFn(p)
+	if err != nil {
+		resp.Error = err.Error()
+		return
+	}
+	resp.Result, _ = json.Marshal(res)
+}
+
+func expandHome(p string) string {
+	if p == "~" {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			return h
+		}
+	}
+	if strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			return filepath.Join(h, p[2:])
+		}
+	}
+	return p
+}
+
+func prepareSpawnDir(p agents.NodeSpawnParams) (string, error) {
+	dir := expandHome(p.RepoPath)
+	if p.CreateRepoDir && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", fmt.Errorf("create spawn workspace directory %s: %w", dir, err)
+		}
+	}
+	return dir, nil
+}
+
+func (d *Daemon) hasSession(rawID string) bool {
+	if d == nil || rawID == "" {
+		return false
+	}
+	d.mu.Lock()
+	_, ok := d.sessions[rawID]
+	d.mu.Unlock()
+	return ok
+}
+
+func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agents.NodeSpawnResult, *agents.CapabilityError, error) {
+	reqBack := cmp.Or(p.Backend, d.opts.DefaultBackend, agents.BackendAuto)
+	resolvedBack, capErr := agents.ResolveSpawnBackend(d.device, p.Harness, reqBack, d.probeProviders())
+	if capErr != nil {
+		return agents.NodeSpawnResult{}, capErr, nil
+	}
+	pol, err := session.ParsePolicy(p.Policy, cmp.Or(d.opts.DefaultPolicy, session.PolicyAuto))
+	if err != nil {
+		pol = session.PolicyAuto
+	}
+	startFn := d.opts.StartSessionFn
+	if startFn == nil {
+		startFn = session.Start
+	}
+	dir, err := prepareSpawnDir(p)
+	if err != nil {
+		return agents.NodeSpawnResult{}, nil, err
+	}
+	launchedBack, err := startFn(session.StartOpts{
+		Harness:   p.Harness,
+		Name:      p.Name,
+		Directory: dir,
+		UseRex:    resolvedBack == agents.BackendRex,
+		UseTmux:   resolvedBack == agents.BackendTmux,
+		Model:     p.Model,
+		Policy:    pol,
+		Prompt:    p.Prompt,
+		Stdout:    d.opts.Stdout,
+		Stderr:    d.opts.Stderr,
+	})
+	if err != nil {
+		return agents.NodeSpawnResult{}, nil, err
+	}
+	normProv, _ := agents.NormalizeProvider(p.Harness)
+	rawID := ""
+	var codexBinding *session.CodexManagedBinding
+	if normProv == "antigravity" && launchedBack == agents.BackendApp {
+		rawID = session.AppSessionConversationID(session.HarnessAgy, p.Name)
+	} else if normProv == "codex" {
+		if b, ok := session.LookupCodexBindingByName(p.Name); ok && b.RawID != "" {
+			rawID = b.RawID
+			codexBinding = &b
+		}
+	}
+	res := agents.NodeSpawnResult{
+		Backend: cmp.Or(launchedBack, resolvedBack),
+		RawID:   rawID,
+		Name:    p.Name,
+	}
+	if rawID != "" {
+		repo, branch, status, diffStat := CollectGitInfo(ctx, dir)
+		d.mu.Lock()
+		ts, exists := d.sessions[rawID]
+		if !exists {
+			ts = &trackedSession{
+				harness:      normProv,
+				backend:      res.Backend,
+				rawID:        rawID,
+				cwd:          dir,
+				repo:         repo,
+				branch:       branch,
+				name:         p.Name,
+				explicitName: true,
+				state:        "working",
+				gitStatus:    status,
+				gitDiffStat:  diffStat,
+				artifacts:    map[string]agents.ArtifactInfo{},
+			}
+			if codexBinding != nil {
+				if codexBinding.PID > 0 {
+					pidCopy := codexBinding.PID
+					ts.pid = &pidCopy
+				}
+				ts.rexSession = codexBinding.RexSession
+				ts.rexBlock = codexBinding.RexBlock
+				ts.tmuxPane = codexBinding.TmuxPane
+			}
+			d.sessions[rawID] = ts
+			snap := d.toSnapshot(ts)
+			d.enqueueEventLocked(agents.NodeEventPush{Session: snap, EventKind: agents.EventStateUpdate, Summary: "spawned via fleet"})
+			seq, data := d.snapshotPersistLocked()
+			d.mu.Unlock()
+			d.writePersistedSessions(seq, data)
+			res.Session = &snap
+		} else {
+			if p.Name != "" && (ts.name == "" || !ts.explicitName) {
+				ts.name = p.Name
+				ts.explicitName = true
+			}
+			snap := d.toSnapshot(ts)
+			d.mu.Unlock()
+			res.Session = &snap
+		}
+	}
+	return res, nil, nil
+}
+
+func (d *Daemon) execClose(p agents.NodeCloseParams) error {
+	killFn := d.opts.KillAgentFn
+	if killFn == nil {
+		killFn = session.KillAgent
+	}
+	sessHarness, ok := session.NormalizeHarness(p.Harness)
+	if !ok {
+		sessHarness = p.Harness
+	}
+	err := killFn(session.KillTarget{
+		SessionID: p.SessionID,
+		Harness:   sessHarness,
+		Name:      p.Name,
+		FullRawID: p.FullRawID,
+		PID:       p.PID,
+	}, d.opts.Stdout, d.opts.Stderr)
+	d.removeTrackedByTarget(p.FullRawID, p.Name)
+	return err
+}
+
+func (d *Daemon) execCloseAll(p agents.NodeCloseAllParams) error {
+	killAllFn := d.opts.KillAllAgentsFn
+	if killAllFn == nil {
+		killAllFn = session.KillAllAgents
+	}
+	targets := make([]session.KillTarget, 0, len(p.Targets))
+	for _, t := range p.Targets {
+		sh, ok := session.NormalizeHarness(t.Harness)
+		if !ok {
+			sh = t.Harness
+		}
+		targets = append(targets, session.KillTarget{
+			SessionID: t.SessionID,
+			Harness:   sh,
+			Name:      t.Name,
+			FullRawID: t.FullRawID,
+			PID:       t.PID,
+		})
+	}
+	err := killAllFn(p.Harness, targets, d.opts.Stdout, d.opts.Stderr)
+	normFilter, hasFilter := agents.NormalizeProvider(p.Harness)
+	d.mu.Lock()
+	for id, ts := range d.sessions {
+		if !hasFilter || ts.harness == normFilter {
+			d.cancelPermDebounceLocked(ts)
+			delete(d.sessions, id)
+		}
+	}
+	seq, data := d.snapshotPersistLocked()
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
+	return err
+}

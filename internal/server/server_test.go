@@ -37,6 +37,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/node"
+	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/pki"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -128,6 +129,8 @@ func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Eng
 	remoteDeps := assistant.NewRemoteFleetDeps(rpcClient)
 
 	asstRoot := filepath.Join(tmp, "assistant-state")
+	// Flush after the engine stops and before t.TempDir removes the spool.
+	t.Cleanup(observability.DefaultHose(asstRoot).Close)
 	eng, err := assistant.Open(
 		filepath.Join(asstRoot, "assistant.db"),
 		filepath.Join(asstRoot, "assistant.json"),
