@@ -9,8 +9,9 @@
     type TopicRecord,
     topicDotClass,
   } from "../../../lib/chat/topics";
-  import Badge from "../../Badge.svelte";
+  import SvgIcon from "../../SvgIcon.svelte";
   import TopicRowPickers from "./TopicRowPickers.svelte";
+  import type { TopicPanel } from "./topicsDrawerHelpers";
 
   interface Props {
     topic: TopicRecord;
@@ -22,10 +23,7 @@
     toneRevision: number;
     selectMode?: boolean;
     selected?: boolean;
-    mergePickerTopicId: string;
-    movePickerTopicId?: string;
-    renameTopicId: string;
-    colorPopoverTopicId: string;
+    panel: TopicPanel;
     draggingTopicId: string;
     dropTargetTopicId: string;
     onToggleSelect?: (topicId: string) => void;
@@ -49,10 +47,7 @@
     toneRevision,
     selectMode = false,
     selected = false,
-    mergePickerTopicId = $bindable(),
-    movePickerTopicId = $bindable(""),
-    renameTopicId = $bindable(),
-    colorPopoverTopicId = $bindable(),
+    panel = $bindable(),
     draggingTopicId = $bindable(),
     dropTargetTopicId = $bindable(),
     onToggleSelect,
@@ -66,7 +61,15 @@
     onToneChanged,
   }: Props = $props();
 
-  let pickersRef = $state<{ beginRename: () => void } | null>(null);
+  let trigger = $state<HTMLButtonElement>();
+
+  function closePanel() {
+    panel = null;
+    trigger?.focus();
+  }
+
+  const expanded = $derived(panel && panel.kind !== "tools" && panel.topicId === t.id ? panel.kind : null);
+  const actionClass = "text-xs text-text-muted hover:text-text hover:bg-surface-alt py-1.5 rounded-md cursor-pointer max-md:min-h-10";
 
   const topicChannel = $derived(String(t.channel_id || "").trim());
   const isOtherChannel = $derived(Boolean(topicChannel && channel && topicChannel !== channel));
@@ -89,7 +92,7 @@
   );
 
   const orderedMergeTargets = $derived.by(() => {
-    if (mergePickerTopicId !== t.id) {
+    if (expanded !== "merge") {
       return [];
     }
 
@@ -176,36 +179,61 @@
     }
 
     ev.preventDefault();
-    mergePickerTopicId = "";
+    panel = null;
     onMergeTopic(src, t);
   }}
 >
-  <button
-    type="button"
-    class="bg-transparent border-0 p-0 text-left w-full text-inherit [font:inherit] cursor-pointer flex flex-col gap-[3px]"
-    onclick={() => (selectMode ? onToggleSelect?.(t.id) : onFocusTopic?.(t.id, t))}
-  >
-    <div class="flex items-center gap-[6px] min-w-0">
-      {#if selectMode}
-        <input
-          type="checkbox"
-          class="flex-none w-4 h-4 accent-accent cursor-pointer"
-          checked={selected}
-          aria-label={`Select ${t.title || t.slug}`}
-          onclick={(ev) => {
-            ev.stopPropagation();
-            onToggleSelect?.(t.id);
-          }}
-        />
-      {/if}
-      <span class={topicDotClass(t.attention_state)}></span>
-      <span class="flex-1 min-w-0 font-semibold text-[13px] truncate">{t.title || t.slug}</span>
+  <div class="relative flex flex-wrap items-start gap-1">
+    {#if selectMode}
+      <input
+        type="checkbox"
+        class="relative z-[1] mt-0.5 flex-none size-4 accent-accent cursor-pointer"
+        checked={selected}
+        aria-label={`Select ${t.title || t.slug}`}
+        onchange={() => onToggleSelect?.(t.id)}
+      />
+    {/if}
+    <button
+      type="button"
+      class="flex flex-1 min-w-0 gap-1.5 items-start text-left cursor-pointer after:absolute after:inset-0"
+      aria-pressed={selectMode ? selected : isFocused}
+      title={selectMode ? undefined : isOtherChannel ? `Switch to #${topicChannel} and focus this topic` : isFocused ? "Clear topic focus" : "Focus this topic"}
+      onclick={() => {
+        panel = null;
+        if (selectMode) {
+          onToggleSelect?.(t.id);
+        } else {
+          onFocusTopic?.(isFocused ? "" : t.id, isFocused ? null : t);
+        }
+      }}
+    >
+      <span class={`${topicDotClass(t.attention_state)} mt-1.5`}></span>
+      <span class="flex-1 min-w-0 font-semibold text-[13px] line-clamp-2 wrap-anywhere">{t.title || t.slug}</span>
       {#if t.pinned}
-        <Badge text="pinned" variant="info" />
+        <span class="mt-0.5 text-accent-text">
+          <SvgIcon paths="M16 3l5 5-3 1-4 5-1 5-8-8 5-1 5-4zM9 15l-6 6" className="size-4" />
+          <span class="sr-only">Pinned</span>
+        </span>
       {/if}
-      <span class="flex-none text-[11px] text-text-soft">{relTime(t.updated_at)}</span>
-    </div>
-    <div class="text-xs text-text-soft">
+    </button>
+    <span class="text-[11px] text-text-soft leading-5">{relTime(t.updated_at)}</span>
+    {#if !selectMode}
+      {#if onStopTopic && (t.attention_state === "running" || t.attention_state === "queued")}
+        <button type="button" class="relative btn btn-sm btn-danger -my-1 max-md:min-h-10" onclick={() => onStopTopic?.(t.id, t)}>
+          Stop
+        </button>
+      {/if}
+      <button
+        type="button"
+        bind:this={trigger}
+        data-topic-trigger
+        class="relative grid place-items-center size-8 -my-1.5 -mr-1 shrink-0 rounded-lg text-text-muted hover:bg-surface-alt aria-expanded:bg-surface-alt cursor-pointer max-md:size-10"
+        aria-label={`Actions for ${t.title || t.slug}`}
+        aria-expanded={Boolean(expanded)}
+        onclick={() => (panel = expanded ? null : { kind: "actions", topicId: t.id })}
+      >{expanded ? "×" : "•••"}</button>
+    {/if}
+    <div class="basis-full min-w-0 text-xs text-text-soft wrap-anywhere">
       {#if topicChannel && (hasMultipleChannels || isOtherChannel)}
         <span
           class={`inline-flex items-center px-[6px] py-[1px] mr-[5px] rounded-full border font-mono text-[11px] leading-[1.4] ${isOtherChannel ? "border-[color-mix(in_srgb,var(--accent)_32%,var(--border))] bg-accent-soft text-accent-text" : "border-border bg-surface text-text-muted"}`}
@@ -218,139 +246,73 @@
         <span> · {statusText}</span>
       {/if}
       {#if modelText}
-        <span class="font-mono text-xs"> · {modelText}</span>
+        <span class="font-mono text-xs inline-block"> · {modelText}</span>
       {/if}
     </div>
     {#if preview}
-      <div class="truncate text-xs text-text-soft">{preview}</div>
+      <div class="w-full truncate text-xs text-text-soft">{preview}</div>
     {/if}
-  </button>
+  </div>
 
-  {#if !selectMode}
-    <div class="flex flex-wrap items-center gap-[6px]">
-      <button
-        type="button"
-        class="btn btn-sm"
-        class:btn-primary={isFocused}
-        title={isOtherChannel ? `Switch to #${topicChannel} and focus this topic` : undefined}
-        onclick={() => onFocusTopic?.(isFocused ? "" : t.id, isFocused ? null : t)}
-      >
-        {isOtherChannel ? "Open" : isFocused ? "Focused" : "Focus"}
-      </button>
-
-      {#if t.attention_state === "running" || t.attention_state === "queued"}
-        <button
-          type="button"
-          class="btn btn-sm btn-danger"
-          onclick={() => onStopTopic?.(t.id, t)}
-        >
-          Stop
-        </button>
+  {#if !selectMode && expanded}
+    <div data-topic-panel class="border-t border-border-subtle pt-1 min-w-0">
+      {#if expanded === "actions"}
+        <div class="grid grid-cols-3 gap-1">
+          {#if onTogglePin}
+            <button
+              type="button"
+              class={actionClass}
+              title={t.pinned ? "Unpin topic" : "Pin topic (prevents auto-archive)"}
+              onclick={() => {
+                closePanel();
+                onTogglePin?.(t);
+              }}
+            >{t.pinned ? "Unpin" : "Pin"}</button>
+          {/if}
+          {#if onToggleStatus}
+            <button
+              type="button"
+              class={actionClass}
+              onclick={() => {
+                closePanel();
+                onToggleStatus?.(t, isArchived ? "ongoing" : "done");
+              }}
+            >{isArchived ? "Reopen" : "Done"}</button>
+          {/if}
+          {#if onRenameTopic}
+            <button type="button" class={actionClass} title="Rename topic (locks title from auto-updates)" onclick={() => (panel = { kind: "rename", topicId: t.id })}>
+              Rename
+            </button>
+          {/if}
+          {#if onMergeTopic && mergeTargets.length > 0}
+            <button type="button" class={actionClass} onclick={() => (panel = { kind: "merge", topicId: t.id })}>
+              Merge
+            </button>
+          {/if}
+          {#if onMoveTopicChannel && moveTargetsCount > 0}
+            <button type="button" class={actionClass} onclick={() => (panel = { kind: "move", topicId: t.id })}>
+              Move
+            </button>
+          {/if}
+          <button type="button" class={actionClass} onclick={() => (panel = { kind: "color", topicId: t.id })}>
+            Color
+          </button>
+        </div>
+      {:else}
+        <TopicRowPickers
+          topic={t}
+          {toneRevision}
+          {tone}
+          {writableChannels}
+          {orderedMergeTargets}
+          kind={expanded}
+          onClose={closePanel}
+          {onMergeTopic}
+          {onMoveTopicChannel}
+          {onRenameTopic}
+          {onToneChanged}
+        />
       {/if}
-
-      <button
-        type="button"
-        class="btn btn-sm"
-        title={t.pinned ? "Unpin topic" : "Pin topic (prevents auto-archive)"}
-        onclick={() => onTogglePin?.(t)}
-      >
-        {t.pinned ? "Unpin" : "Pin"}
-      </button>
-
-      <button
-        type="button"
-        class="btn btn-sm"
-        onclick={() => onToggleStatus?.(t, isArchived ? "ongoing" : "done")}
-      >
-        {isArchived ? "Reopen" : "✓ Done"}
-      </button>
-
-      {#if onMergeTopic && mergeTargets.length > 0}
-        <button
-          type="button"
-          class="btn btn-sm"
-          class:btn-primary={mergePickerTopicId === t.id}
-          title="Merge this topic into another topic (or drag onto another card)"
-          onclick={(ev) => {
-            ev.stopPropagation();
-            mergePickerTopicId = mergePickerTopicId === t.id ? "" : t.id;
-            movePickerTopicId = "";
-            renameTopicId = "";
-            colorPopoverTopicId = "";
-          }}
-        >
-          Merge ▾
-        </button>
-      {/if}
-
-      {#if onMoveTopicChannel && moveTargetsCount > 0}
-        <button
-          type="button"
-          class="btn btn-sm"
-          class:btn-primary={movePickerTopicId === t.id}
-          title="Move topic to another channel"
-          onclick={(ev) => {
-            ev.stopPropagation();
-            movePickerTopicId = movePickerTopicId === t.id ? "" : t.id;
-            mergePickerTopicId = "";
-            renameTopicId = "";
-            colorPopoverTopicId = "";
-          }}
-        >
-          Move ▾
-        </button>
-      {/if}
-
-      {#if onRenameTopic}
-        <button
-          type="button"
-          class="btn btn-sm"
-          class:btn-primary={renameTopicId === t.id}
-          title="Rename topic (locks title from auto-updates)"
-          onclick={(ev) => {
-            ev.stopPropagation();
-            pickersRef?.beginRename();
-          }}
-        >
-          Rename
-        </button>
-      {/if}
-
-      <button
-        type="button"
-        data-topic-color-btn=""
-        class="btn btn-sm"
-        class:btn-primary={colorPopoverTopicId === t.id}
-        title="Pick topic accent color"
-        aria-label="Topic color"
-        aria-expanded={colorPopoverTopicId === t.id ? "true" : "false"}
-        onclick={(ev) => {
-          ev.stopPropagation();
-          colorPopoverTopicId = colorPopoverTopicId === t.id ? "" : t.id;
-          mergePickerTopicId = "";
-          movePickerTopicId = "";
-          renameTopicId = "";
-        }}
-      >
-        Color
-      </button>
     </div>
-
-    <TopicRowPickers
-      bind:this={pickersRef}
-      topic={t}
-      {toneRevision}
-      {tone}
-      {writableChannels}
-      {orderedMergeTargets}
-      bind:mergePickerTopicId
-      bind:movePickerTopicId
-      bind:renameTopicId
-      bind:colorPopoverTopicId
-      {onMergeTopic}
-      {onMoveTopicChannel}
-      {onRenameTopic}
-      {onToneChanged}
-    />
   {/if}
 </article>

@@ -15,6 +15,7 @@
     computeTopicsDrawerState,
     createDrawerResizeController,
     resolveDrawerEffectiveTab,
+    type TopicPanel,
   } from "./topics/topicsDrawerHelpers";
 
   export interface BriefingBadgeState {
@@ -47,7 +48,6 @@
     sessionsBadge?: SessionsBadgeState;
     onOpenInbox?: () => void;
     onBriefingBadgeChange?: (info: BriefingBadgeState) => void;
-    sessionsSpawnOpen?: boolean;
     keyboardActive?: boolean;
     sessionsPane?: Snippet;
     onFocusTopic?: (topicId: string, topic: TopicRecord | null) => void;
@@ -66,8 +66,6 @@
     onTabChange?: (tab: ChatDrawerTab) => void;
     onOpenChange?: (open: boolean) => void;
     onWidthCommit?: (width: number) => void;
-    onToggleSpawnSession?: () => void;
-    onRefreshSessions?: () => void;
     onNavigate?: (hash: string) => void;
   }
 
@@ -87,7 +85,6 @@
     sessionsBadge = { count: 0, tone: "none" },
     onOpenInbox,
     onBriefingBadgeChange,
-    sessionsSpawnOpen = false,
     keyboardActive = false,
     sessionsPane,
     onFocusTopic,
@@ -106,18 +103,13 @@
     onTabChange,
     onOpenChange,
     onWidthCommit,
-    onToggleSpawnSession,
-    onRefreshSessions,
     onNavigate,
   }: Props = $props();
 
   let showArchived = $state(false);
   let filterText = $state("");
   let channelFilter = $state("all");
-  let mergePickerTopicId = $state("");
-  let movePickerTopicId = $state("");
-  let renameTopicId = $state("");
-  let colorPopoverTopicId = $state("");
+  let panel = $state<TopicPanel>(null);
   let draggingTopicId = $state("");
   let dropTargetTopicId = $state("");
   let selectMode = $state(false);
@@ -216,10 +208,7 @@
     open = nextBool;
 
     if (!nextBool) {
-      mergePickerTopicId = "";
-      movePickerTopicId = "";
-      renameTopicId = "";
-      colorPopoverTopicId = "";
+      panel = null;
       selectMode = false;
       selectedTopicIds = [];
       onClose?.();
@@ -252,6 +241,7 @@
     activeTab = target;
 
     if (changed) {
+      panel = null;
       onTabChange?.(target);
     }
 
@@ -279,13 +269,11 @@
       return;
     }
 
-    if (colorPopoverTopicId || mergePickerTopicId || movePickerTopicId || renameTopicId) {
+    if (panel) {
       ev.preventDefault();
       ev.stopPropagation();
-      colorPopoverTopicId = "";
-      mergePickerTopicId = "";
-      movePickerTopicId = "";
-      renameTopicId = "";
+      drawerEl?.querySelector<HTMLButtonElement>("[data-topic-trigger][aria-expanded=true]")?.focus();
+      panel = null;
 
       return;
     }
@@ -319,20 +307,16 @@
   });
 
   onMount(() => {
-    const onDocClick = (ev: MouseEvent) => {
-      if (!(colorPopoverTopicId && ev.target instanceof Element)) {
-        return;
-      }
-
-      if (!(ev.target.closest("[data-topic-popover]") || ev.target.closest("[data-topic-color-btn]"))) {
-        colorPopoverTopicId = "";
+    const dismissPanel = (ev: MouseEvent) => {
+      if (panel && ev.target instanceof Element && !ev.target.closest("[data-topic-panel], [data-topic-trigger]")) {
+        panel = null;
       }
     };
 
-    document.addEventListener("click", onDocClick);
+    document.addEventListener("click", dismissPanel, true);
 
     return () => {
-      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("click", dismissPanel, true);
       resizeCtrl.destroy();
     };
   });
@@ -385,14 +369,8 @@
   <TopicsDrawerHeader
     bind:this={headerRef}
     {hasTabs}
-    {hasBriefing}
-    {hasSessions}
-    {hideTopicsTab}
     {visibleTabs}
     {effectiveTab}
-    {onBriefing}
-    {onTopics}
-    {onSessions}
     headerTitle={viewState.headerTitle}
     {briefingTabDotClass}
     topicsTabDotClass={viewState.topicsTabDotClass}
@@ -400,9 +378,6 @@
     briefingCount={effectiveBriefing.count}
     ongoingTopicsCount={viewState.ongoingTopicsCount}
     sessionsCount={sessionsBadge.count}
-    {sessionsSpawnOpen}
-    {selectMode}
-    {tidying}
     onSelectTab={(tab) => {
       if (tab !== "topics") {
         selectMode = false;
@@ -410,15 +385,19 @@
       }
       setActiveTab(tab);
     }}
-    onRefreshBriefingClick={() => void briefingDrawerRef?.refresh()}
+    onCloseDrawer={() => setOpen(false)}
+  />
+
+  <TopicsFilterBar
+    visible={onTopics}
+    {selectMode}
+    {tidying}
+    bind:panel
     {onCreateTopic}
     onToggleSelectMode={() => {
       selectMode = !selectMode;
       selectedTopicIds = [];
-      mergePickerTopicId = "";
-      movePickerTopicId = "";
-      renameTopicId = "";
-      colorPopoverTopicId = "";
+      panel = null;
     }}
     onTidyTopics={onTidyTopics
       ? async () => {
@@ -433,13 +412,6 @@
           }
         }
       : undefined}
-    {onToggleSpawnSession}
-    {onRefreshSessions}
-    onCloseDrawer={() => setOpen(false)}
-  />
-
-  <TopicsFilterBar
-    visible={onTopics}
     channelChips={viewState.channelChips}
     effectiveChannelFilter={viewState.effectiveChannelFilter}
     totalChipOngoing={viewState.totalChipOngoing}
@@ -463,10 +435,7 @@
     bind:showArchived
     {selectMode}
     {selectedTopicIds}
-    bind:mergePickerTopicId
-    bind:movePickerTopicId
-    bind:renameTopicId
-    bind:colorPopoverTopicId
+    bind:panel
     bind:draggingTopicId
     bind:dropTargetTopicId
     onToggleSelect={(tid) => {

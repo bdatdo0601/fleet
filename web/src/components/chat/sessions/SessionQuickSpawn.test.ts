@@ -101,7 +101,7 @@ describe('SessionQuickSpawn', () => {
     await view.rerender({ spawnOpen: true });
     await screen.findByText('Quick Spawn');
 
-    const promptInput = screen.getByRole<HTMLTextAreaElement>('textbox', {
+    const promptInput = await screen.findByRole<HTMLTextAreaElement>('textbox', {
       name: 'Initial prompt',
     });
 

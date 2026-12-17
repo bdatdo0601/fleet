@@ -8,6 +8,8 @@
   import SessionCard from "./SessionCard.svelte";
 
   interface Props {
+    spawnOpen: boolean;
+    onSpawn: () => void;
     listEl: HTMLDivElement | null;
     sessions: AgentSession[];
     closedSessions: AgentSession[];
@@ -45,6 +47,8 @@
   }
 
   let {
+    spawnOpen,
+    onSpawn,
     listEl = $bindable(),
     sessions,
     closedSessions,
@@ -93,8 +97,6 @@
     working: bucketsAll.working.length + bucketsAll.waitingProcess.length,
     idle: bucketsAll.idle.length,
   });
-
-  const showSearch = $derived(filterCounts.all > 4 || Boolean(filterQuery.trim()));
 
   const filteredLive = $derived.by(() => {
     const allowedIDs = new Set(
@@ -176,15 +178,27 @@
       </button>
     {/each}
   </div>
-  <input
-    type="search"
-    class={showSearch
-      ? "w-full px-[10px] py-[6px] rounded-[6px] border border-border-strong bg-bg text-text [font:inherit] text-[13px] max-[768px]:text-[16px]"
-      : "hidden"}
-    bind:value={filterQuery}
-    placeholder="Filter sessions…"
-    aria-label="Filter sessions"
-  />
+  <div class="flex items-center gap-1.5">
+    <input
+      type="search"
+      class="flex-1 min-w-0 px-2.5 py-1.5 rounded-md border border-border-strong bg-bg text-text text-[13px] max-md:text-base max-md:min-h-[42px]"
+      bind:value={filterQuery}
+      placeholder="Filter sessions…"
+      aria-label="Filter sessions"
+    />
+    {#if !spawnOpen}
+      <button type="button" class="btn btn-sm max-md:min-h-10" title="Spawn a Fleet agent session" onclick={onSpawn}>
+        + Spawn
+      </button>
+    {/if}
+    <button
+      type="button"
+      class="grid place-items-center size-8 shrink-0 rounded-lg text-text-muted hover:bg-surface-alt cursor-pointer max-md:size-10"
+      title="Refresh agent sessions"
+      aria-label="Refresh agent sessions"
+      onclick={() => void onRefresh()}
+    >↻</button>
+  </div>
 </div>
 
 <div

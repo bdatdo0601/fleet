@@ -1,7 +1,14 @@
 <script lang="ts">
   import type { DrawerChannelChip } from "../../../lib/chat/topics";
+  import type { TopicPanel } from "./topicsDrawerHelpers";
 
   interface Props {
+    panel: TopicPanel;
+    selectMode: boolean;
+    tidying: boolean;
+    onCreateTopic?: () => void;
+    onToggleSelectMode: () => void;
+    onTidyTopics?: () => void;
     visible: boolean;
     channelChips: DrawerChannelChip[];
     effectiveChannelFilter: string;
@@ -11,6 +18,12 @@
   }
 
   let {
+    panel = $bindable(),
+    selectMode,
+    tidying,
+    onCreateTopic,
+    onToggleSelectMode,
+    onTidyTopics,
     visible,
     channelChips,
     effectiveChannelFilter,
@@ -49,11 +62,54 @@
       {/each}
     </div>
   {/if}
-  <input
-    type="search"
-    class="w-full px-[10px] py-[6px] rounded-[6px] border border-border-strong bg-bg text-text [font:inherit] text-[13px] max-[768px]:text-[16px]"
-    bind:value={filterText}
-    placeholder="Filter topics…"
-    aria-label="Filter topics"
-  />
+  <div class="relative flex items-center gap-1.5">
+    <input
+      type="search"
+      class="flex-1 min-w-0 px-2.5 py-1.5 rounded-md border border-border-strong bg-bg text-text text-[13px] max-md:text-base max-md:min-h-[42px]"
+      bind:value={filterText}
+      placeholder="Filter topics…"
+      aria-label="Filter topics"
+    />
+    {#if selectMode}
+      <button type="button" class="btn btn-sm max-md:min-h-10" onclick={onToggleSelectMode}>
+        Exit selection
+      </button>
+    {:else}
+      {#if onCreateTopic}
+        <button type="button" class="btn btn-sm max-md:min-h-10" title="Create a new topic in this channel" onclick={onCreateTopic}>
+          + New
+        </button>
+      {/if}
+      <button
+        type="button"
+        data-topic-trigger
+        class="grid place-items-center size-8 shrink-0 rounded-lg text-text-muted hover:bg-surface-alt aria-expanded:bg-surface-alt cursor-pointer max-md:size-10"
+        aria-label="Topic list actions"
+        aria-expanded={panel?.kind === "tools"}
+        onclick={() => (panel = panel?.kind === "tools" ? null : { kind: "tools" })}
+      >•••</button>
+      {#if panel?.kind === "tools"}
+        <div data-topic-panel class="absolute right-0 top-full mt-1 z-[var(--z-popover)] flex flex-col gap-0.5 rounded-lg border border-border bg-surface p-1 shadow-lg">
+          <button
+            type="button"
+            class="text-left text-xs px-3 py-2 rounded-md cursor-pointer hover:bg-surface-alt max-md:min-h-10"
+            title="Select multiple topics to merge or archive"
+            onclick={onToggleSelectMode}
+          >Select topics</button>
+          {#if onTidyTopics}
+            <button
+              type="button"
+              class="text-left text-xs px-3 py-2 rounded-md cursor-pointer hover:bg-surface-alt max-md:min-h-10"
+              disabled={tidying}
+              title="Reconcile, merge duplicates, and archive stale topics"
+              onclick={() => {
+                panel = null;
+                onTidyTopics?.();
+              }}
+            >{tidying ? "Tidying…" : "Tidy topics"}</button>
+          {/if}
+        </div>
+      {/if}
+    {/if}
+  </div>
 </div>

@@ -275,6 +275,13 @@
   <div class="px-3 py-2 border-b border-border flex flex-wrap items-center justify-between gap-1.5">
     <span class="text-xs font-medium text-text-muted">{summaryText}</span>
     <div class="flex flex-wrap items-center gap-1">
+      <button
+        type="button"
+        class="grid place-items-center size-7 rounded-lg text-text-muted hover:bg-surface-alt cursor-pointer max-md:size-10"
+        title="Refresh live briefing"
+        aria-label="Refresh live briefing"
+        onclick={() => void refresh()}
+      >↻</button>
       {#if board.counts.fyi > 0}
         <button type="button" class="btn px-2 py-[3px] text-[11px]" disabled={clearing} onclick={() => void clearScope("fyi")}>
           Clear FYI
