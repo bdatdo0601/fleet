@@ -1,9 +1,12 @@
 <script lang="ts">
+  import type { SubmitPhase } from '../../lib/chat/composerActionTypes';
+  import { submitPhaseLabel } from '../../lib/chat/composerSubmitHelpers';
   import SvgIcon from '../SvgIcon.svelte';
 
   interface Props {
     isEventsFeed: boolean;
     submitting: boolean;
+    submitPhase?: SubmitPhase;
     submitDisabled: boolean;
     cancellingRun: boolean;
     showCompactCancel: boolean;
@@ -17,6 +20,7 @@
   let {
     isEventsFeed,
     submitting,
+    submitPhase = 'idle',
     submitDisabled,
     cancellingRun,
     showCompactCancel,
@@ -32,6 +36,8 @@
 
   const PILL_ACTION_CLS =
     'btn btn-sm flex-none h-[38px] min-h-[38px] px-[15px] rounded-full font-semibold whitespace-nowrap max-[768px]:h-10 max-[768px]:min-h-10 max-[480px]:w-10 max-[480px]:min-w-10 max-[480px]:p-0';
+
+  const busyLabel = $derived(submitPhaseLabel(submitPhase === 'idle' ? 'sending' : submitPhase));
 </script>
 
 {#if showCompactCancel && !submitting}
@@ -49,9 +55,9 @@
 
 {#if submitting}
   <span role="status" class="inline-flex">
-    <button type="button" class={`${PILL_ACTION_CLS} btn-primary`} disabled aria-label="Sending…">
+    <button type="button" class={`${PILL_ACTION_CLS} btn-primary`} disabled aria-label={busyLabel}>
       <span aria-hidden="true" class="size-4 rounded-full border-2 border-current border-r-transparent motion-safe:animate-spin"></span>
-      <span class="max-[480px]:sr-only">Sending…</span>
+      <span class="max-[480px]:sr-only">{busyLabel}</span>
     </button>
   </span>
 {:else if showCancelPrimary}

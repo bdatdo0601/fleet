@@ -8,12 +8,27 @@ import {
   readErrorMessage,
   toJsonValue,
 } from '../decode';
-import { appStore } from '../stores/app.svelte';
 import type { ChatMessage } from '../types';
 import type { ChatViewState } from './chatActions';
 import type { ChatRuntimeMaps } from './chatHelpers';
-import { isSlashRevoke, parseSlashGrant } from './composer';
-import { buildWidgetActionPayload, dispatchComposerFastPath } from './composerAssistFastPath';
+import {
+  applyDraftPayloadOptions,
+  callWidgetMCPToolAction,
+  maxLoadedServerID,
+  resolveActiveTopicForSlash,
+  resolveBaseClientContext,
+  retryFrontierAction,
+  runGrantSlashCommand,
+} from './chatSendHelpers';
+import {
+  actionPopoverFromExecuteResponse,
+  type ComposerActionPopoverState,
+} from './composerActionTypes';
+import {
+  buildWidgetActionPayload,
+  dispatchComposerActionFormSubmit,
+  dispatchComposerFastPath,
+} from './composerAssistFastPath';
 import {
   applyAssistToPayload,
   type ComposerFastPathHint,
@@ -21,13 +36,15 @@ import {
 } from './composerAssistTypes';
 import type { ComposerDraftState, ComposerReplyTarget } from './composerMedia';
 import type { EmbedContextPayload } from './embedContext';
-import { buildClientContextPayload, loadLocationOptIn, type RawClientLocation } from './location';
-import { maxRecentServerID, upsertLoadedMessage } from './messageSync';
+import type { RawClientLocation } from './location';
+import { upsertLoadedMessage } from './messageSync';
 import { executeTopicSlashCommand } from './topicSlash';
 import type { TopicRecord } from './topics';
 import type { WidgetActionSelection } from './widgetActionState';
 
 export { buildChannelStreamController } from './chatStreamController';
+
+export { callWidgetMCPToolAction, retryFrontierAction };
 
 export interface ChatSendHooks {
   getTopicByID: () => ReadonlyMap<string, TopicRecord>;
@@ -52,38 +69,11 @@ export interface ChatSendHooks {
     onSpawned: () => void,
     prefill?: ComposerSpawnPrefill
   ) => Promise<void> | void;
+  onOpenActionPopover?: (popover: ComposerActionPopoverState) => void;
   onClearTopicFocus?: () => Promise<void> | void;
   onToast: (msg: string, level: 'ok' | 'info' | 'warn' | 'error') => void;
   getEmbedContext?: () => EmbedContextPayload | null;
-}
-
-function applyDraftPayloadOptions(
-  payload: JsonObject,
-  composerDraft: ComposerDraftState | null,
-  widgetActionPayload: JsonObject | null
-) {
-  if (widgetActionPayload) {
-    payload.widget_action = widgetActionPayload;
-  }
-
-  if (!composerDraft) {
-    return;
-  }
-
-  if (composerDraft.sandboxMode !== 'auto') {
-    payload.sandbox_mode = composerDraft.sandboxMode;
-  }
-
-  if (composerDraft.deliveryMode === 'steer') {
-    payload.delivery_mode = 'steer';
-  }
-}
-
-export function maxLoadedServerID(
-  lastLoadedMsgs: readonly ChatMessage[],
-  recentUpserts: ReadonlyMap<number, { msg: ChatMessage; seq: number }>
-) {
-  return maxRecentServerID(lastLoadedMsgs, recentUpserts);
+  getTimezone?: () => string;
 }
 
 export function createChatSendController(
@@ -100,42 +90,24 @@ export function createChatSendController(
       return ctx ?? null;
     }
 
-    const baseVal = ctx ?? undefined;
-    const baseObj = isJsonObject(baseVal) ? { ...baseVal } : {};
+    const baseObj = ctx && isJsonObject(ctx) ? { ...ctx } : {};
 
     return { ...baseObj, embed: toJsonValue(embed) } satisfies JsonObject;
-  };
-
-  const resolveBaseClientContext = async (
-    baseContext: JsonValue | undefined,
-    needsLocation: boolean
-  ) => {
-    if (!(needsLocation && hooks.hasComposer())) {
-      return baseContext ?? null;
-    }
-
-    const tz = globalThis.Intl.DateTimeFormat().resolvedOptions().timeZone || '';
-
-    try {
-      const locFix = await hooks.acquireQuickLocation();
-
-      return toJsonValue(
-        buildClientContextPayload({
-          optIn: loadLocationOptIn(),
-          cached: locFix,
-          precision: s.cfgView.location?.precision || 'coarse',
-          timezone: tz,
-        })
-      );
-    } catch {
-      return toJsonValue(buildClientContextPayload({ optIn: false, timezone: tz }));
-    }
   };
 
   const resolveClientContextForSend = async (
     baseContext: JsonValue | undefined,
     needsLocation: boolean
-  ) => attachEmbedContext(await resolveBaseClientContext(baseContext, needsLocation));
+  ) =>
+    attachEmbedContext(
+      await resolveBaseClientContext({
+        baseContext,
+        needsLocation,
+        hasComposer: hooks.hasComposer(),
+        precision: s.cfgView.location?.precision || 'coarse',
+        acquireQuickLocation: hooks.acquireQuickLocation,
+      })
+    );
 
   const handleSendFailure = (
     optMsg: ChatMessage,
@@ -236,61 +208,8 @@ export function createChatSendController(
 
       const errMsg = readErrorMessage(err, 'Failed to send');
       const isConflict = err instanceof ApiError && err.status === 409;
-
       handleSendFailure(optMsg, msgPayload, isWidgetAction, isConflict, errMsg);
     }
-  };
-
-  const executeGrantMutation = async (
-    ch: string,
-    tid: string,
-    grantCmd: ReturnType<typeof parseSlashGrant>
-  ) => {
-    if (grantCmd) {
-      await api('POST', `/v1/assistant/channels/${ch}/auth-grant`, {
-        topic_id: tid,
-        domain: 'vault',
-        mode: grantCmd.mode,
-        purpose: grantCmd.purpose || 'manual slash grant',
-      });
-      hooks.onToast(`Domain authorization granted (vault · ${grantCmd.mode})`, 'ok');
-
-      return;
-    }
-
-    const q = tid ? `?topic_id=${encodeURIComponent(tid)}` : '';
-    await api('DELETE', `/v1/assistant/channels/${ch}/auth-grant${q}`);
-    hooks.onToast('Domain authorization grant revoked', 'info');
-  };
-
-  const handleGrantSlash = async (
-    text: string,
-    isComposer: boolean,
-    prevReply: ComposerReplyTarget | null
-  ) => {
-    const grantCmd = parseSlashGrant(text);
-    const revoke = isSlashRevoke(text);
-
-    if (!(grantCmd || revoke)) {
-      return false;
-    }
-
-    if (isComposer) {
-      hooks.clearComposerReplyAndInput();
-    }
-
-    const tid = s.focusedTopicID || prevReply?.topicId || '';
-    const ch = encodeURIComponent(s.activeChannel);
-
-    try {
-      await executeGrantMutation(ch, tid, grantCmd);
-      await hooks.onLoadChannelData();
-    } catch (err) {
-      const fallback = grantCmd ? 'Failed to activate grant' : 'Failed to revoke grant';
-      hooks.onToast(readErrorMessage(err, fallback), 'error');
-    }
-
-    return true;
   };
 
   const tryHandleSlashCommand = async (
@@ -298,8 +217,11 @@ export function createChatSendController(
     isComposer: boolean,
     prevReply: ComposerReplyTarget | null
   ) => {
-    const activeTopic =
-      hooks.getTopicByID().get(s.focusedTopicID || prevReply?.topicId || '') || null;
+    const activeTopic = resolveActiveTopicForSlash(
+      hooks.getTopicByID(),
+      s.focusedTopicID,
+      prevReply?.topicId || ''
+    );
 
     const handledTopicSlash = await executeTopicSlashCommand(text, {
       allTopics: s.allTopics,
@@ -327,7 +249,16 @@ export function createChatSendController(
       return true;
     }
 
-    return handleGrantSlash(text, isComposer, prevReply);
+    return runGrantSlashCommand({
+      text,
+      isComposer,
+      focusedTopicID: s.focusedTopicID,
+      replyTopicId: prevReply?.topicId || '',
+      activeChannel: s.activeChannel,
+      clearComposerReplyAndInput: hooks.clearComposerReplyAndInput,
+      onLoadChannelData: hooks.onLoadChannelData,
+      onToast: hooks.onToast,
+    });
   };
 
   const buildOptimisticMsgAndPayload = (
@@ -343,11 +274,7 @@ export function createChatSendController(
     const targetTopicID = s.focusedTopicID || prevReply?.topicId || '';
     const targetReplyToID = prevReply?.msgId || widgetAction?.message_id || 0;
     const clientID = `opt-${++optimisticSeq}-${Date.now()}`;
-
-    const optFiles = prevFiles.map((f) => ({
-      ...f,
-      url: f.url || `/v1/assistant/files/${f.id}`,
-    }));
+    const optFiles = prevFiles.map((f) => ({ ...f, url: f.url || `/v1/assistant/files/${f.id}` }));
 
     maps.retryInfoByClientID.set(clientID, { model: s.selectedModel, fileIDs });
 
@@ -403,23 +330,25 @@ export function createChatSendController(
     };
   };
 
-  const tryHandleFastPath = (
-    meta: ReturnType<typeof resolveSendOrigin>,
-    fp: ComposerFastPathHint,
+  const buildFastPathHooks = (
+    channel: string,
+    isComposer: boolean,
+    text: string,
+    replyTarget: ComposerReplyTarget | null,
     draft: ComposerDraftState | null
   ) => {
-    const channel = s.activeChannel;
     const signal = maps.routeAbort?.signal;
     const isStale = () => signal?.aborted || channel !== s.activeChannel;
 
-    return dispatchComposerFastPath(fp, {
+    return {
       channel,
       isStale,
       focusedTopicId: s.focusedTopicID,
-      isComposer: meta.isComposer,
-      text: meta.text,
-      replyTarget: meta.replyTarget,
+      isComposer,
+      text,
+      replyTarget,
       draft,
+      timezone: hooks.getTimezone?.(),
       clearComposerAfterSend: () => {
         if (!isStale() && draft) {
           hooks.clearComposerAfterSend(draft);
@@ -430,10 +359,27 @@ export function createChatSendController(
       onCancelRun: hooks.onCancelRun,
       onOpenSchedules: hooks.onOpenSchedules,
       onOpenSpawnModal: hooks.onOpenSpawnModal,
+      onOpenActionPopover: (res, popDraft, fp) => {
+        const popover = actionPopoverFromExecuteResponse(res, popDraft, fp);
+
+        if (popover) {
+          hooks.onOpenActionPopover?.(popover);
+        }
+      },
       onClearTopicFocus: hooks.onClearTopicFocus,
       onToast: hooks.onToast,
-    });
+    } satisfies Parameters<typeof dispatchComposerFastPath>[1];
   };
+
+  const tryHandleFastPath = (
+    meta: ReturnType<typeof resolveSendOrigin>,
+    fp: ComposerFastPathHint,
+    draft: ComposerDraftState | null
+  ) =>
+    dispatchComposerFastPath(
+      fp,
+      buildFastPathHooks(s.activeChannel, meta.isComposer, meta.text, meta.replyTarget, draft)
+    );
 
   const sendChatDraft = async (
     draft: ComposerDraftState | null,
@@ -500,6 +446,32 @@ export function createChatSendController(
     });
   };
 
+  const submitComposerActionForm = async (
+    popover: ComposerActionPopoverState,
+    submittedData: JsonObject
+  ) => {
+    const res = await dispatchComposerActionFormSubmit(
+      popover,
+      submittedData,
+      buildFastPathHooks(
+        s.activeChannel,
+        true,
+        popover.draft.rawText,
+        popover.draft.replyTarget,
+        popover.draft
+      )
+    );
+
+    if (res.fallbackToChat) {
+      await sendChatDraft({
+        ...popover.draft,
+        assist: popover.draft.assist ? { ...popover.draft.assist, fastPath: undefined } : undefined,
+      });
+    }
+
+    return { close: res.close, updatedPopover: res.updatedPopover };
+  };
+
   const retryOptimisticMessage = async (optMsg: ChatMessage) => {
     if (optMsg._sendState === 'pending') {
       return;
@@ -534,47 +506,11 @@ export function createChatSendController(
     s.optimisticMsgs = s.optimisticMsgs.filter((m) => m._clientID !== clientId);
   };
 
-  return { sendChatDraft, runComposerFastPath, retryOptimisticMessage, removeOptimisticMessage };
-}
-
-export async function retryFrontierAction(
-  activeChannel: string,
-  replaceMsgID: number | undefined,
-  prompt: string,
-  grantTopic: boolean
-) {
-  if (!prompt) {
-    return;
-  }
-
-  try {
-    await api(
-      'POST',
-      `/v1/assistant/channels/${encodeURIComponent(activeChannel)}/retry-frontier`,
-      {
-        replace_message_id: isNumber(replaceMsgID) ? replaceMsgID : 0,
-        prompt,
-        grant_topic: grantTopic,
-      }
-    );
-  } catch (err) {
-    appStore.toast(readErrorMessage(err, 'Failed retry'), 'error');
-  }
-}
-
-export async function callWidgetMCPToolAction(
-  activeChannel: string,
-  meta: { channelID?: string; msgID?: number; widgetIndex?: number },
-  toolName: string,
-  toolArgs: JsonObject
-) {
-  const resp = await api<{ result?: JsonValue }>('POST', '/v1/assistant/widget/mcp-call', {
-    channel_id: meta.channelID || activeChannel,
-    message_id: meta.msgID || 0,
-    widget_index: meta.widgetIndex || 0,
-    tool_name: toolName,
-    arguments: toJsonValue(toolArgs) ?? {},
-  });
-
-  return resp.result;
+  return {
+    sendChatDraft,
+    runComposerFastPath,
+    submitComposerActionForm,
+    retryOptimisticMessage,
+    removeOptimisticMessage,
+  };
 }

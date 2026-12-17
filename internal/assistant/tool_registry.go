@@ -151,6 +151,13 @@ var builtInToolDefs = []builtInToolDef{
 	{Name: "custom_tool_approve", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "custom_admin"},
 	{Name: "custom_tool_remove", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "custom_admin"},
 
+	// Composer action library administration
+	{Name: "action_list", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "action_admin"},
+	{Name: "action_read", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "action_admin"},
+	{Name: "action_write", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "action_admin"},
+	{Name: "action_test", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "action_admin"},
+	{Name: "action_remove", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "action_admin"},
+
 	// Host access
 	{Name: "host_exec", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "host", SummarizeArgs: summarizeExecToolArgsOpt},
 	{Name: "host_request_path_access", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "host"},
@@ -184,6 +191,7 @@ var toolNamespacePrefixes = []struct {
 }{
 	{"assistant_config_", "config"},
 	{"custom_tool_", "custom_admin"},
+	{"action_", "action_admin"},
 	{"fleet_", "fleet"},
 	{"vault_", "vault"},
 	{"host_", "host"},

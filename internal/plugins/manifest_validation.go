@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -94,6 +95,53 @@ func ValidateManifest(m Manifest) error {
 	}
 	if err := validatePrerequisites(m.Prerequisites); err != nil {
 		return err
+	}
+	if err := validateManifestActions(m.Actions); err != nil {
+		return err
+	}
+	return nil
+}
+
+var actionIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,79}$`)
+
+func validateManifestActions(actions []ActionManifest) error {
+	if len(actions) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(actions))
+	for i, a := range actions {
+		id := strings.ToLower(strings.TrimSpace(a.ID))
+		if !actionIDPattern.MatchString(id) {
+			return fmt.Errorf("invalid actions[%d].id %q (must match ^[a-z0-9][a-z0-9._-]{1,79}$)", i, a.ID)
+		}
+		if _, dup := seen[id]; dup {
+			return fmt.Errorf("duplicate actions[%d].id %q", i, id)
+		}
+		seen[id] = struct{}{}
+		if strings.TrimSpace(a.Label) == "" {
+			return fmt.Errorf("actions[%d].label is required", i)
+		}
+		if strings.TrimSpace(a.Trigger) == "" {
+			return fmt.Errorf("actions[%d].trigger is required", i)
+		}
+		if strings.TrimSpace(a.TargetRef) == "" {
+			return fmt.Errorf("actions[%d].target_ref is required", i)
+		}
+		switch cmp.Or(strings.ToLower(strings.TrimSpace(a.TargetKind)), "mcp") {
+		case "mcp", "http":
+		default:
+			return fmt.Errorf("actions[%d].target_kind %q must be mcp or http", i, a.TargetKind)
+		}
+		switch cmp.Or(strings.ToLower(strings.TrimSpace(a.ExecutionPolicy)), "confirm") {
+		case "auto", "confirm", "form":
+		default:
+			return fmt.Errorf("actions[%d].execution_policy %q must be auto, confirm, or form", i, a.ExecutionPolicy)
+		}
+		switch cmp.Or(strings.ToLower(strings.TrimSpace(a.TranscriptMode)), "compact_log") {
+		case "silent_toast", "compact_log":
+		default:
+			return fmt.Errorf("actions[%d].transcript_mode %q must be silent_toast or compact_log", i, a.TranscriptMode)
+		}
 	}
 	return nil
 }

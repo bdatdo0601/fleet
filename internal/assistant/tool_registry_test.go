@@ -26,6 +26,7 @@ func TestBuiltInToolRegistryCompleteness(t *testing.T) {
 	allSpecs = append(allSpecs, configToolSpecs()...)
 	allSpecs = append(allSpecs, skillToolSpecs()...)
 	allSpecs = append(allSpecs, customAdminToolSpecs()...)
+	allSpecs = append(allSpecs, actionAdminToolSpecs()...)
 	allSpecs = append(allSpecs, credentialAndMCPToolSpecs()...)
 	allSpecs = append(allSpecs, sandboxToolSpecs()...)
 	allSpecs = append(allSpecs, hostFileToolSpecs()...)

@@ -1,6 +1,18 @@
 import { api } from '../api';
 import { type JsonObject, toJsonValue } from '../decode';
 import {
+  actionPopoverFromExecuteResponse,
+  actionPopoverFromPrepareResponse,
+  type ComposerActionExecuteResponse,
+  type ComposerActionPopoverState,
+  type ComposerActionPrepareResponse,
+  type ComposerActionUISurface,
+  executeComposerAction,
+  prepareComposerAction,
+  type SubmitPhase,
+  slotArgsFromFastPath,
+} from './composerActionTypes';
+import {
   applyAssistToPayload,
   type ComposerAssistResponse,
   type ComposerAssistScheduleInput,
@@ -23,7 +35,13 @@ import {
 } from './composerAssistTypes';
 
 export {
+  actionPopoverFromExecuteResponse,
+  actionPopoverFromPrepareResponse,
   applyAssistToPayload,
+  type ComposerActionExecuteResponse,
+  type ComposerActionPopoverState,
+  type ComposerActionPrepareResponse,
+  type ComposerActionUISurface,
   type ComposerAssistResponse,
   type ComposerAssistScheduleInput,
   type ComposerAssistSendOverrides,
@@ -39,9 +57,13 @@ export {
   type ComposerSpawnPrefill,
   type ComposerTopicPrediction,
   decodeComposerAssistResponse,
+  executeComposerAction,
   executeComposerFastPath,
   hasLikelySecretText,
+  prepareComposerAction,
   resolveEffectiveDeliveryMode,
+  type SubmitPhase,
+  slotArgsFromFastPath,
 };
 
 export function createInitialAssistState() {
@@ -160,6 +182,7 @@ export function createComposerAssistController(opts: {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let abortCtrl: AbortController | null = null;
   let lastKey = '';
+  let settledKey = '';
   let reqSeq = 0;
 
   const emit = () => {
@@ -190,6 +213,7 @@ export function createComposerAssistController(opts: {
     if (disabled) {
       clearTimerAndAbort();
       lastKey = '';
+      settledKey = '';
 
       if (state.loading || state.response !== null) {
         state.loading = false;
@@ -219,6 +243,7 @@ export function createComposerAssistController(opts: {
     }
 
     lastKey = key;
+    settledKey = '';
     clearTimerAndAbort();
     state.loading = true;
     emit();
@@ -252,6 +277,7 @@ export function createComposerAssistController(opts: {
           }
 
           const decoded = decodeComposerAssistResponse(raw);
+          settledKey = key;
           state.response = decoded.enabled ? decoded : null;
           state.loading = false;
           emit();
@@ -266,6 +292,7 @@ export function createComposerAssistController(opts: {
         })
         .catch(() => {
           if (seq === reqSeq && !ctrl.signal.aborted) {
+            settledKey = '';
             state.response = null;
             state.loading = false;
             emit();
@@ -274,9 +301,35 @@ export function createComposerAssistController(opts: {
     }, debounceMs);
   };
 
+  const isSettled = () =>
+    !state.loading && settledKey !== '' && settledKey === lastKey && state.response !== null;
+
+  const cancelPending = () => {
+    const wasUnsettled = !isSettled();
+    clearTimerAndAbort();
+    reqSeq += 1;
+    settledKey = '';
+    let changed = false;
+
+    if (state.loading) {
+      state.loading = false;
+      changed = true;
+    }
+
+    if (wasUnsettled && state.response !== null) {
+      state.response = null;
+      changed = true;
+    }
+
+    if (changed) {
+      emit();
+    }
+  };
+
   const reset = () => {
     clearTimerAndAbort();
     lastKey = '';
+    settledKey = '';
     reqSeq += 1;
     state = createInitialAssistState();
     emit();
@@ -319,7 +372,7 @@ export function createComposerAssistController(opts: {
     applyTopicToSendOverrides(out, effTopic);
     applyTierToSendOverrides(out, state.response?.model_tier, state.modelTierOverride);
 
-    const fp = resolveEffectiveFastPath(state);
+    const fp = isSettled() ? resolveEffectiveFastPath(state) : null;
 
     if (fp) {
       out.fastPath = fp;
@@ -336,6 +389,8 @@ export function createComposerAssistController(opts: {
     schedule,
     reset,
     dispose: clearTimerAndAbort,
+    isSettled,
+    cancelPending,
     setTopicOverride,
     toggleModelTier,
     dismissFastPath,

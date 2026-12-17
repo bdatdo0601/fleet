@@ -291,6 +291,7 @@ func (e *Engine) buildDirectToolSpecsForTurn(ctx context.Context, channelID, top
 	specs = append(specs, configToolSpecs()...)
 	specs = append(specs, skillToolSpecs()...)
 	specs = append(specs, customAdminToolSpecs()...)
+	specs = append(specs, actionAdminToolSpecs()...)
 	specs = append(specs, credentialAndMCPToolSpecs()...)
 	if cfg.Sandbox.Enabled && !strings.EqualFold(strings.TrimSpace(sandboxMode), "off") {
 		specs = append(specs, sandboxToolSpecs()...)
