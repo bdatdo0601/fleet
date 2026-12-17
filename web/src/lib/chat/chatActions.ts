@@ -47,7 +47,6 @@ export interface ChatViewState {
   drawerOpen: boolean;
   drawerTab: ChatDrawerTab;
   drawerKbActive: boolean;
-  sessionsSpawnOpen: boolean;
   showJumpToLatest: boolean;
   highlightedMsgId: string;
 }
@@ -80,7 +79,6 @@ export function createInitialChatViewState() {
     drawerOpen: false,
     drawerTab: 'topics',
     drawerKbActive: false,
-    sessionsSpawnOpen: false,
     showJumpToLatest: false,
     highlightedMsgId: '',
   };
