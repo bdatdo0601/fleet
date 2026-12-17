@@ -976,16 +976,16 @@ func (e *Engine) handlePendingDigestConversationUpdate(ctx context.Context, ev e
 	if e == nil || e.store == nil {
 		return false
 	}
-	isCancel := conv.Signal == "message_deleted" ||
-		(conv.Signal == "reaction" && conv.IsSelf && conv.IsResolution)
+	isCancel := conv.Signal == "message_deleted" || (conv.Signal == "reaction" && conv.IsSelf && conv.IsResolution)
 	isOwnerReply := conv.IsSelf || conv.Signal == "self"
-	isAttach := isOwnerReply || conv.Signal == "reply" || conv.Signal == "reaction"
 	nowISO := formatTimerUTC(now.UTC())
-	e.handleActiveBriefingConversationEvent(ctx, ev, conv, isCancel, isOwnerReply, nowISO)
-	if !isCancel && !isAttach {
+	if !isOwnerReply && !isConversationFollowUpSignal(conv.Signal) {
 		return false
 	}
 	matched, ok := e.findMatchingUnreadDigestForConversation(ev, conv)
+	if !ok || isCancel || isOwnerReply {
+		e.handleActiveBriefingConversationEvent(ctx, ev, conv, isCancel, isOwnerReply, nowISO)
+	}
 	if !ok {
 		return false
 	}

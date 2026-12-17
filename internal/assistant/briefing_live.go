@@ -332,15 +332,14 @@ func (e *Engine) stageOrDispatchResearchBriefCard(ctx context.Context, b *triage
 	_, _ = e.EnqueueBriefingWorkerJob(ctx, []DigestItem{updated}, briefingSynthesizeSource, cmp.Or(dec.WatchCondition, dec.TriageNote, "proactive briefing research"))
 }
 
+// Coalescing arms the stored deadline atomically with the new revision.
+// Open items belong to triage. Never wake sibling cards on a shared subject.
 func (e *Engine) onDigestUpserted(ctx context.Context, saved DigestItem, ts time.Time) {
-	if e == nil || e.store == nil {
+	if saved.Status != DigestStatusNotified || saved.Revision <= saved.ReviewedRevision ||
+		saved.BriefingNextCheckAt != formatTimerUTC(ts) {
 		return
 	}
-	nowISO := formatTimerUTC(ts.UTC())
-	bumped := e.store.BumpActiveBriefingRecheckByMatch(saved.Category, saved.Subject, "", "", "", nowISO)
-	if saved.Status == DigestStatusNotified || bumped > 0 {
-		e.enqueueDueBriefingRechecks(ctx, nowISO)
-	}
+	e.enqueueDueBriefingRechecks(ctx, saved.BriefingNextCheckAt)
 }
 
 func (e *Engine) maybeRunDueBriefingRechecks(ctx context.Context, now time.Time) {

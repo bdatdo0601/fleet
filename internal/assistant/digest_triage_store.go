@@ -128,6 +128,10 @@ func (s *Store) tryCoalesceDigestItemTx(tx *sql.Tx, item DigestItem, rawEvents [
 		return DigestItem{}, false, err
 	}
 
+	return coalesceDigestTx(tx, existing, item, rawEvents, itemTrusted, nowISO)
+}
+
+func coalesceDigestTx(tx *sql.Tx, existing, item DigestItem, rawEvents []DigestRawEvent, itemTrusted bool, nowISO string) (DigestItem, bool, error) {
 	newlyInserted, rErr := insertDigestRawEventsTx(tx, existing.ID, rawEvents)
 	if rErr != nil {
 		return DigestItem{}, false, rErr
