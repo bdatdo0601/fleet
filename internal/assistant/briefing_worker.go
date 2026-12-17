@@ -399,7 +399,7 @@ func extractMCPStructuredMap(raw any) map[string]any {
 	return m
 }
 
-func collectSlackLookupInputsForItem(it DigestItem) (chIDs, userIDs, texts []string) {
+func collectSlackLookupInputsForItem(it DigestItem) (chIDs, userIDs []string) {
 	seenCh := make(map[string]bool)
 	seenUser := make(map[string]bool)
 	addCh := func(cid string) {
@@ -418,7 +418,6 @@ func collectSlackLookupInputsForItem(it DigestItem) (chIDs, userIDs, texts []str
 		if txt == "" {
 			return
 		}
-		texts = append(texts, txt)
 		for _, m := range slackChanIDInTextRE.FindAllStringSubmatch(txt, -1) {
 			addCh(m[1])
 		}
@@ -432,11 +431,16 @@ func collectSlackLookupInputsForItem(it DigestItem) (chIDs, userIDs, texts []str
 	for _, txt := range []string{it.Title, it.BriefingLine, it.Summary, it.BriefingGroupLabel} {
 		scanTxt(txt)
 	}
+	if it.Brief != nil {
+		for _, txt := range []string{it.Brief.Situation, it.Brief.Task, it.Brief.Action, it.Brief.Result, it.Brief.StateDetail} {
+			scanTxt(txt)
+		}
+	}
 	for _, re := range it.RawEvents {
 		scanTxt(re.Title)
 		scanTxt(re.Summary)
 	}
-	return chIDs, userIDs, texts
+	return chIDs, userIDs
 }
 
 func (e *Engine) enrichBriefingUpdateSlackNames(ctx context.Context, cur DigestItem, upd TriageDigestUpdate) TriageDigestUpdate {
@@ -477,7 +481,7 @@ func collectSlackLookupBatch(items []DigestItem) (chIDs, userIDs []string) {
 	seenCh := make(map[string]bool)
 	seenUser := make(map[string]bool)
 	for _, it := range items {
-		cids, uids, _ := collectSlackLookupInputsForItem(it)
+		cids, uids := collectSlackLookupInputsForItem(it)
 		for _, c := range cids {
 			if !seenCh[c] {
 				seenCh[c] = true
@@ -508,6 +512,19 @@ func replaceSlackDisplayTokens(s string, chs map[string]map[string]string, users
 	return s
 }
 
+func replaceBriefSlackTokens(b *DigestBrief, chs map[string]map[string]string, users map[string]string) *DigestBrief {
+	if b == nil {
+		return nil
+	}
+	clone := *b
+	clone.Situation = replaceSlackDisplayTokens(clone.Situation, chs, users)
+	clone.Task = replaceSlackDisplayTokens(clone.Task, chs, users)
+	clone.Action = replaceSlackDisplayTokens(clone.Action, chs, users)
+	clone.Result = replaceSlackDisplayTokens(clone.Result, chs, users)
+	clone.StateDetail = replaceSlackDisplayTokens(clone.StateDetail, chs, users)
+	return &clone
+}
+
 func applySlackDisplayNamesToItems(items []DigestItem, chs map[string]map[string]string, users map[string]string) []DigestItem {
 	out := make([]DigestItem, len(items))
 	copy(out, items)
@@ -523,6 +540,9 @@ func applySlackDisplayNamesToItems(items []DigestItem, chs map[string]map[string
 		out[i].BriefingLine = replaceSlackDisplayTokens(out[i].BriefingLine, chs, users)
 		out[i].Summary = replaceSlackDisplayTokens(out[i].Summary, chs, users)
 		out[i].BriefingGroupLabel = replaceSlackDisplayTokens(out[i].BriefingGroupLabel, chs, users)
+		if out[i].Brief != nil {
+			out[i].Brief = replaceBriefSlackTokens(out[i].Brief, chs, users)
+		}
 		if len(out[i].RawEvents) > 0 {
 			out[i].RawEvents = slices.Clone(out[i].RawEvents)
 			for j := range out[i].RawEvents {
@@ -585,6 +605,9 @@ func (e *Engine) buildBriefingWorkerContext(ctx context.Context, items []DigestI
 		}
 		if it.BriefingExpiryCondition != "" {
 			entry["expiry_condition"] = it.BriefingExpiryCondition
+		}
+		if it.Brief.hasContent() {
+			entry["brief"] = it.Brief
 		}
 		if len(it.Bindings) > 0 {
 			entry["bindings"] = it.Bindings

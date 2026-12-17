@@ -46,6 +46,7 @@ export interface ToastItem {
 }
 
 export interface ModalDescriptor {
+  busy?: boolean;
   id?: number;
   title: string;
   mountBody?: (target: HTMLElement) => () => void;

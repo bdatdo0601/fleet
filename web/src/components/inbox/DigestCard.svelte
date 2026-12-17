@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { relTime } from "../../lib/api";
+  import { priorityBadgeForScore } from "../../lib/chat/briefingPriority";
   import {
     type DigestIgnoreScope,
     describeBriefState,
@@ -109,6 +110,27 @@
   const isBurstSettling = $derived(isDigestBurstSettling(item, isRead, nowMs));
   const settleRemaining = $derived(isSettling ? formatSettleRemaining(item.settle_until, nowMs) : "");
   const briefStateBadge = $derived(describeBriefState(item.brief?.current_state));
+  const priorityBadge = $derived(priorityBadgeForScore(item.priority_score, item.priority_reason));
+
+  const showLiveStatusPill = $derived.by(() => {
+    const clean = (item.live_status || "").trim();
+
+    if (!clean) {
+      return "";
+    }
+
+    const low = clean.toLowerCase();
+
+    if (
+      low === (briefStateBadge?.label || "").trim().toLowerCase() ||
+      low === (item.brief?.state_detail || "").trim().toLowerCase()
+    ) {
+      return "";
+    }
+
+    return clean;
+  });
+
   const collapsedPreview = $derived(item.brief?.state_detail || item.summary);
   const isHandled = $derived((item.status || "").toLowerCase() === "handled");
   const isNoiseStatus = $derived((item.status || "").toLowerCase() === "noise");
@@ -324,6 +346,19 @@
       />
       {#if !expanded && briefStateBadge}
         <Badge text={briefStateBadge.label} variant={briefStateBadge.variant} />
+      {/if}
+      {#if priorityBadge}
+        <Badge text={priorityBadge.label} variant={priorityBadge.variant} title={priorityBadge.title} />
+      {/if}
+      {#if showLiveStatusPill}
+        <span
+          class="px-1.5 py-[1px] rounded-[5px] bg-surface-alt border border-border-subtle text-[10px] text-text-muted shrink-0 max-w-[140px] truncate"
+          title={item.watch_condition
+            ? `${showLiveStatusPill} — ${item.watch_condition}`
+            : showLiveStatusPill}
+        >
+          {showLiveStatusPill}
+        </span>
       {/if}
       {#if (item.event_count || 0) > 1}
         <Badge text={`${item.event_count} events`} variant="neutral" />

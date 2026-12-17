@@ -3,7 +3,8 @@
 
   interface Props {
     isEventsFeed: boolean;
-    hasActiveRun: boolean;
+    submitting: boolean;
+    submitDisabled: boolean;
     cancellingRun: boolean;
     showCompactCancel: boolean;
     showCancelPrimary: boolean;
@@ -15,6 +16,8 @@
 
   let {
     isEventsFeed,
+    submitting,
+    submitDisabled,
     cancellingRun,
     showCompactCancel,
     showCancelPrimary,
@@ -31,7 +34,7 @@
     'btn btn-sm flex-none h-[38px] min-h-[38px] px-[15px] rounded-full font-semibold whitespace-nowrap max-[768px]:h-10 max-[768px]:min-h-10 max-[480px]:w-10 max-[480px]:min-w-10 max-[480px]:p-0';
 </script>
 
-{#if showCompactCancel}
+{#if showCompactCancel && !submitting}
   <button
     type="button"
     class={`${CIRCLE_BTN_CLS} btn-danger px-[10px]`}
@@ -44,7 +47,14 @@
   </button>
 {/if}
 
-{#if showCancelPrimary}
+{#if submitting}
+  <span role="status" class="inline-flex">
+    <button type="button" class={`${PILL_ACTION_CLS} btn-primary`} disabled aria-label="Sending…">
+      <span aria-hidden="true" class="size-4 rounded-full border-2 border-current border-r-transparent motion-safe:animate-spin"></span>
+      <span class="max-[480px]:sr-only">Sending…</span>
+    </button>
+  </span>
+{:else if showCancelPrimary}
   <button
     type="button"
     class={`${PILL_ACTION_CLS} btn-danger`}
@@ -61,7 +71,7 @@
     <button
       type="button"
       class={`${CIRCLE_BTN_CLS} btn-ghost px-[11px] font-medium text-text-soft`}
-      disabled={isEventsFeed}
+      disabled={submitDisabled}
       title="Steer active run at next step"
       aria-label="Steer active run"
       onclick={() => onSubmitSend('steer')}
@@ -73,7 +83,7 @@
     <button
       type="button"
       class={`${CIRCLE_BTN_CLS} btn-ghost px-[11px] font-medium text-text-soft`}
-      disabled={isEventsFeed}
+      disabled={submitDisabled}
       title="Queue message after active run"
       aria-label="Queue message"
       onclick={() => onSubmitSend('queue')}
@@ -84,7 +94,7 @@
   <button
     type="button"
     class={`${PILL_ACTION_CLS} ${deliveryPref === 'cancel_replace' ? 'btn-danger' : 'btn-primary'}`}
-    disabled={isEventsFeed || (deliveryPref === 'cancel_replace' && cancellingRun)}
+    disabled={submitDisabled}
     title={deliveryPref === 'cancel_replace'
       ? 'Stop active run and send this message'
       : deliveryPref === 'queue'
@@ -106,7 +116,7 @@
   <button
     type="button"
     class={`${PILL_ACTION_CLS} btn-primary`}
-    disabled={isEventsFeed}
+    disabled={submitDisabled}
     title="Send message"
     aria-label="Send message"
     onclick={() => onSubmitSend()}

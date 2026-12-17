@@ -11,7 +11,10 @@
   import type { ComposerReplyTarget } from '../../lib/chat/composerMedia';
   import { resolveTopicTone, type TopicRecord } from '../../lib/chat/topics';
 
+  import ChatComposerFastPath from './ChatComposerFastPath.svelte';
+
   interface Props {
+    submitDisabled: boolean;
     assistState: ComposerAssistState;
     rawText: string;
     focusedTopicId: string;
@@ -31,6 +34,7 @@
   }
 
   let {
+    submitDisabled,
     assistState,
     rawText,
     focusedTopicId,
@@ -233,29 +237,15 @@
     {/if}
 
     {#if effectiveFastPath}
-      <div class="inline-flex items-center rounded-full border border-accent bg-[color-mix(in_srgb,var(--accent)_14%,var(--surface))] text-accent-text min-h-[28px] max-[768px]:min-h-[38px] overflow-hidden max-w-full min-w-0">
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 border-0 bg-transparent text-inherit px-2.5 py-0.5 text-xs font-semibold cursor-pointer hover:bg-accent-soft min-w-0"
-          title="Execute fast-path directly without waking the chat LLM"
-          onclick={() => onRunFastPath(effectiveFastPath)}
-        >
-          <span>⚡</span>
-          <span class="truncate max-w-[200px]">{effectiveFastPath.label}</span>
-          {#if !autocompleteOpen}
-            <kbd class="hidden sm:inline-block px-1 py-0 text-[10px] rounded bg-surface border border-border-strong text-text-soft">Tab</kbd>
-          {/if}
-        </button>
-        <button
-          type="button"
-          class="border-0 border-l border-accent/30 bg-transparent text-inherit px-2 py-0.5 text-xs leading-none cursor-pointer hover:bg-accent-soft"
-          aria-label="Use normal chat instead"
-          title="Dismiss fast-path and send to chat"
-          onclick={onDismissFastPath}
-        >
-          ×
-        </button>
-      </div>
+      <ChatComposerFastPath
+        action={effectiveFastPath}
+        {nudges}
+        {autocompleteOpen}
+        disabled={submitDisabled}
+        onRun={onRunFastPath}
+        onDismiss={onDismissFastPath}
+        {onPickSlotOption}
+      />
     {/if}
 
     {#if showTierPill}
@@ -315,14 +305,14 @@
           <span>⚠</span>
           <span>{nudge.label}</span>
         </span>
-      {:else if (nudge.kind === 'pick_repo' || nudge.kind === 'pick_device' || nudge.kind === 'pick_peer') && nudge.options}
+      {:else if nudge.kind === 'pick_peer' && nudge.options}
         {#each nudge.options as opt (opt.value)}
           <button
             type="button"
             class={CHIP_CLS}
             onclick={() => onPickSlotOption(nudge.kind, opt)}
           >
-            <span class="text-text-soft">{nudge.kind === 'pick_repo' ? 'Repo:' : nudge.kind === 'pick_device' ? 'Device:' : '@'}</span>
+            <span class="text-text-soft">@</span>
             <span class="truncate max-w-[140px]">{opt.label}</span>
           </button>
         {/each}
