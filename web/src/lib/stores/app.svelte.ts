@@ -53,6 +53,7 @@ import {
   type ToastItem,
   type ToastKind,
 } from './appTypes';
+import { installAppUpdates } from './appUpdates';
 
 export {
   type ModalDescriptor,
@@ -79,6 +80,9 @@ class AppStore {
   sseStatus = $state<SseStatus>('disconnected');
   editing = $state(false);
   offline = $state(false);
+  updateReady = $state(false);
+  refreshingApp = $state(false);
+  private updates: ReturnType<typeof installAppUpdates> | null = null;
   loadError = $state('');
   themeMode = $state<ThemeMode>('auto');
   resolvedTheme = $state<'light' | 'dark'>('light');
@@ -494,33 +498,35 @@ class AppStore {
     this.assistantSseClient.connect();
   }
 
-  handleOnline() {
+  handleOnline(preserveForm = false) {
     this.offline = false;
+    this.assistantSseClient?.reconnect();
 
-    if (!this.overview) {
-      void this.refresh();
+    if (
+      this.overview &&
+      (preserveForm || this.editing || this.modalOpen || this.route === 'chat')
+    ) {
+      this.scheduleOverviewBadgeRefresh();
+
+      if (this.route === 'chat') {
+        window.dispatchEvent(new CustomEvent('fleet-online'));
+      }
 
       return;
     }
 
-    const { section: hashSection, sub } = parseHash();
-    const section = resolveRouteSection(hashSection, this.route, this.isAdmin);
+    void this.refresh({ background: true });
+  }
 
-    if (section !== 'chat' && !shouldSkipAutoRefresh(section, sub)) {
-      void this.refresh({ background: true });
-
-      return;
-    }
-
-    this.ensureAssistantSSE();
-    this.scheduleOverviewBadgeRefresh();
-
-    if (section === 'chat') {
-      window.dispatchEvent(new CustomEvent('fleet-online'));
-    }
+  refreshApp() {
+    this.drawerOpen = false;
+    this.controlsOpen = false;
+    void this.updates?.refresh();
   }
 
   cleanupTimers() {
+    this.updates?.destroy();
+    this.updates = null;
     clearTimerRefs(this.refreshTimer, this.presenceHandle, null);
     this.refreshTimer = null;
     this.presenceHandle = null;
@@ -544,6 +550,8 @@ class AppStore {
   }
 
   init() {
+    this.updates = installAppUpdates(this);
+
     return installAppLifecycle(createLifecycleHost(this));
   }
 }

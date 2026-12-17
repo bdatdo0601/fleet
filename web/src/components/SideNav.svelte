@@ -268,6 +268,14 @@
         >
           {callerText}
         </div>
+        <button
+          type="button"
+          class="btn btn-sm w-full max-lg:min-h-[38px]"
+          disabled={appStore.refreshingApp}
+          onclick={() => appStore.refreshApp()}
+        >
+          {appStore.refreshingApp ? 'Refreshing…' : 'Refresh Fleet'}
+        </button>
         <label for="refresh-select" title="Auto-refresh interval">
           <span class="sr-only">Auto refresh</span>
           <select

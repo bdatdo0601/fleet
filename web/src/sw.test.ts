@@ -145,6 +145,22 @@ describe('service worker cache versioning and fetch routing', () => {
     { url: 'assets/icon-192.png', revision: 'rev-icon-1' },
   ];
 
+  it('precaches the served root once and leaves build probes to the network', () => {
+    const handlers = createSwHandlers(manifest, 'https://fleet.test');
+
+    expect(handlers.appShell.filter((url) => url === '/')).toHaveLength(1);
+    expect(handlers.appShell).not.toContain('/index.html');
+    handlers.onFetch({
+      request: new Request('https://fleet.test/', { cache: 'no-store' }),
+      waitUntil: () => {
+        throw new Error('unexpected cache write');
+      },
+      respondWith: () => {
+        throw new Error('unexpected offline fallback');
+      },
+    });
+  });
+
   it('derives deterministic cache names from __WB_MANIFEST URLs and revisions', () => {
     const c1 = deriveSwCacheName(manifest);
     const c2 = deriveSwCacheName([...manifest].reverse());

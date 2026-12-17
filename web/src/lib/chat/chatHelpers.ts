@@ -503,3 +503,27 @@ export function destroyChatRuntime(maps: ChatRuntimeMaps) {
     document.documentElement.classList.remove('kb-open');
   }
 }
+
+export async function jumpToDeepLinkedMessage(
+  msgListEl: HTMLElement | null,
+  deepMsgId: string,
+  onHighlight: (id: string) => void,
+  onTick: () => Promise<void>,
+  onForceScrollBottom: () => void
+) {
+  if (!(deepMsgId && msgListEl)) {
+    return false;
+  }
+
+  await onTick();
+  let jumped = false;
+
+  if (scrollToMessageElement(msgListEl, deepMsgId, 'auto')) {
+    jumped = true;
+    onHighlight(deepMsgId);
+  } else {
+    onForceScrollBottom();
+  }
+
+  return jumped;
+}
