@@ -97,8 +97,9 @@ func findCoalesceTargetTx(tx *sql.Tx, item DigestItem, nowISO string) (DigestIte
 			return DigestItem{}, false, err
 		}
 	}
+	// A new session result updates that session's live card in place. Error and
+	// critical events (including waiting-dwell alerts) stay separate for fresh triage.
 	if item.TraceKey != "" &&
-		!strings.EqualFold(strings.TrimSpace(item.Category), "agent") &&
 		!strings.EqualFold(strings.TrimSpace(item.Severity), "error") &&
 		!strings.EqualFold(strings.TrimSpace(item.Severity), "critical") {
 		sinceISO := livingDigestCoalesceSinceISO(nowISO)

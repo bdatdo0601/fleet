@@ -41,6 +41,8 @@ Fleet routes operational, integration, and agent events through a unified, audit
 
 After the debounce interval, Fleet combines the latest six events with up to ten earlier events and the previous factual summary. It matches exact trace keys and separates trust levels. History provides context only. It does not increase event counts or reopen cleared cards. A new reply to a cleared thread goes through ingress rules.
 
+Agent session results (`agent.transition` to `idle`) use the trace key `agent:<session_id>`. A new result coalesces into the session's live briefing card, and a silent recheck refreshes the card without a new ping. When the user resumes a session (`idle`, `waiting_question` or `waiting_permission` to `working`), Fleet closes only untriaged results and cards that only report the wait. Background work (`waiting_process`) closes nothing. Waiting states stay `noise` at ingress, and the dwell sweep reports a long wait as a separate `error` digest, so transient approvals do not notify.
+
 Digest synthesis records the objective, participants, attempts, results, recipient and open question. The same transaction saves the brief and the latest event ID in `assistant_trace_state`. Earlier completions cannot overwrite newer state. Research workers can record verified findings with their revision-checked updates. Digest retention also prunes conversation state.
 
 ### 4. EDF Priority Debounce Triage (`internal/assistant/event_triage.go`, `triage_dispatch.go`)

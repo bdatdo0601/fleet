@@ -52,7 +52,41 @@ func (e *Engine) resolveOpenDigestsAsHandled(
 	return resolved
 }
 
+func digestMatchesSession(it DigestItem, sid string) bool {
+	return strings.EqualFold(strings.TrimSpace(it.SessionID), sid) || strings.EqualFold(strings.TrimSpace(it.Subject), sid)
+}
+
+// digestOnlyWaitingAlert reports whether every agent binding on the digest is a
+// waiting alert for sid. Such a card has no meaning once the session resumes.
+func digestOnlyWaitingAlert(it DigestItem, sid string) bool {
+	found := false
+	for _, b := range it.Bindings {
+		if b.Provider != "agent" {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(cmp.Or(b.Subject, b.ChannelID)), sid) || b.ChannelType != "waiting" {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// resolveOpenDigestBySession closes the session's untriaged digests and live
+// cards after an explicit handoff or a watched settle.
 func (e *Engine) resolveOpenDigestBySession(ctx context.Context, sid, note string, now time.Time) {
+	e.resolveSessionDigests(ctx, sid, note, now, func(DigestItem) bool { return true })
+}
+
+// resolveSupersededDigestsBySession closes the session's untriaged digests when
+// the user resumes it. Live cards stay so later results can update them, except
+// cards that only report the session waiting.
+func (e *Engine) resolveSupersededDigestsBySession(ctx context.Context, sid, note string, now time.Time) {
+	clean := strings.TrimSpace(sid)
+	e.resolveSessionDigests(ctx, clean, note, now, func(it DigestItem) bool { return digestOnlyWaitingAlert(it, clean) })
+}
+
+func (e *Engine) resolveSessionDigests(ctx context.Context, sid, note string, now time.Time, resolveCard func(DigestItem) bool) {
 	cleanSID := strings.TrimSpace(sid)
 	if e == nil || e.store == nil || cleanSID == "" {
 		return
@@ -60,8 +94,7 @@ func (e *Engine) resolveOpenDigestBySession(ctx context.Context, sid, note strin
 	nowISO := formatTimerUTC(now.UTC())
 	resolvedBriefingIDs, _ := e.store.AutoResolveActiveBriefingItemsReturningIDs(
 		func(it DigestItem) bool {
-			return !needsFollowUp(it) && (strings.EqualFold(strings.TrimSpace(it.SessionID), cleanSID) ||
-				strings.EqualFold(strings.TrimSpace(it.Subject), cleanSID))
+			return !needsFollowUp(it) && digestMatchesSession(it, cleanSID) && resolveCard(it)
 		},
 		"agent_transition",
 		cmp.Or(strings.TrimSpace(note), "Agent session transitioned"),
@@ -81,8 +114,7 @@ func (e *Engine) resolveOpenDigestBySession(ctx context.Context, sid, note strin
 	n := e.resolveOpenDigestsAsHandled(
 		items,
 		func(it DigestItem) bool {
-			return !needsFollowUp(it) && (strings.EqualFold(strings.TrimSpace(it.SessionID), cleanSID) ||
-				strings.EqualFold(strings.TrimSpace(it.Subject), cleanSID))
+			return !needsFollowUp(it) && digestMatchesSession(it, cleanSID)
 		},
 		note,
 		"Agent session transitioned",

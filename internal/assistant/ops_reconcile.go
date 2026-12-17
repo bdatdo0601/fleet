@@ -209,7 +209,10 @@ func (e *Engine) cancelStaleAgentRespondApprovals(sid, dev, name string) {
 	}
 }
 
-func (e *Engine) applyAgentTransitionStateForOps(ctx context.Context, sid, source, newState string) bool {
+// A user follow-up or answer supersedes untriaged results, so they must not
+// ping. A live card is kept: the session's next result coalesces into it and a
+// silent recheck refreshes it. Background work (waiting_process) clears nothing.
+func (e *Engine) applyAgentTransitionStateForOps(ctx context.Context, sid, source, oldState, newState string) bool {
 	if newState == "waiting_permission" || newState == "waiting_question" {
 		e.clearAttentionSessionAck(sid)
 		return false
@@ -219,10 +222,11 @@ func (e *Engine) applyAgentTransitionStateForOps(ctx context.Context, sid, sourc
 	}
 	switch newState {
 	case "working":
-		e.resolveOpenDigestBySession(ctx, sid, "Agent session resumed working", time.Now())
+		if oldState == "idle" || oldState == "waiting_permission" || oldState == "waiting_question" {
+			e.resolveSupersededDigestsBySession(ctx, sid, "User resumed agent session", time.Now())
+		}
 		return true
 	case "waiting_process":
-		e.resolveOpenDigestBySession(ctx, sid, "Agent session waiting on background process", time.Now())
 		return false
 	case "idle", "closed":
 		return true
@@ -235,7 +239,7 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
 	oldState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["old_state"])))
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
-	if sid == "" || !e.applyAgentTransitionStateForOps(ctx, sid, ev.Source, newState) {
+	if sid == "" || !e.applyAgentTransitionStateForOps(ctx, sid, ev.Source, oldState, newState) {
 		return
 	}
 	e.routerMu.Lock()
