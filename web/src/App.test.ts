@@ -169,9 +169,13 @@ describe('App shell routing and admin console integration', () => {
     uptime = 3615;
     waiting = 7;
 
-    await fireEvent.click(screen.getByRole('button', { name: /Refresh now/i }));
+    await fireEvent.click(screen.getByRole('button', { name: /Refresh data/i }));
 
     await screen.findByText('7 waiting');
+
+    waiting = 8;
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    await screen.findByText('8 waiting');
     expect(screen.getByRole('heading', { name: 'Fleet Overview' })).toBe(headingBefore);
     expect(screen.getByText('AI Agents').closest('a')).toBe(cardBefore);
   });

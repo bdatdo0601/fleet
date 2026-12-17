@@ -179,8 +179,8 @@
       id="refresh-btn"
       type="button"
       class={`${FOOTER_BTN_BASE} ${expanded ? 'gap-2.5 px-2.5' : 'justify-center px-0'}`}
-      aria-label="Refresh now"
-      title="Refresh now"
+      aria-label="Refresh data"
+      title="Refresh data"
       onclick={() => appStore.refresh()}
     >
       <SvgIcon
@@ -192,7 +192,7 @@
         className="size-[17px] shrink-0"
       />
       {#if expanded}
-        <span class="truncate text-[12.5px] font-medium">Refresh</span>
+        <span class="truncate text-[12.5px] font-medium">Refresh data</span>
       {/if}
     </button>
 
