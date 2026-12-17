@@ -5,55 +5,11 @@ import {
   collectDeviceIPMap,
   type DevicesResponse,
 } from '../../../lib/chat/sessionsDrawerHelpers';
-import {
-  getObjectProp,
-  getStringProp,
-  type JsonObject,
-  readErrorMessage,
-  readJsonObject,
-} from '../../../lib/decode';
+import { readErrorMessage } from '../../../lib/decode';
 import { appStore } from '../../../lib/stores/app.svelte';
 import type { AgentSession } from '../../../lib/types';
 
 let sharedDeviceIPsPromise: Promise<Record<string, string>> | null = null;
-
-export function subscribeSessionSSE(
-  onEvent: (type: string, payload?: { data?: JsonObject }) => void
-) {
-  const onSSE = (ev: Event) => {
-    const parsed = extractSessionSSE(ev);
-
-    if (parsed) {
-      onEvent(parsed.type, parsed.payload);
-    }
-  };
-
-  window.addEventListener('fleet-sse', onSSE);
-
-  return () => {
-    window.removeEventListener('fleet-sse', onSSE);
-  };
-}
-
-export function extractSessionSSE(ev: Event) {
-  if (!(ev instanceof CustomEvent)) {
-    return null;
-  }
-
-  const detail = readJsonObject(ev.detail);
-  const sseType = getStringProp(detail, 'type');
-
-  if (!sseType) {
-    return null;
-  }
-
-  const payloadObj = getObjectProp(detail, 'payload');
-
-  return {
-    type: sseType,
-    payload: payloadObj ? { data: getObjectProp(payloadObj, 'data') ?? undefined } : undefined,
-  };
-}
 
 export function respondToSessionPendingAction(
   ag: AgentSession,
@@ -120,21 +76,31 @@ export function fetchDeviceIPsCached(fallback: Record<string, string>) {
   return sharedDeviceIPsPromise;
 }
 
-export function mergeSessionIntoList(list: AgentSession[], spawned: AgentSession | undefined) {
-  if (!spawned?.session_id) {
+export function mergeSessionIntoList(list: AgentSession[], snapshot: AgentSession | undefined) {
+  if (!snapshot?.session_id) {
     return list;
   }
 
-  const idx = list.findIndex((s) => s.session_id === spawned.session_id);
+  const idx = list.findIndex((s) => s.session_id === snapshot.session_id);
 
   if (idx >= 0) {
+    const previous = list[idx];
+
+    if (
+      previous.updated_at &&
+      snapshot.updated_at &&
+      Date.parse(previous.updated_at) > Date.parse(snapshot.updated_at)
+    ) {
+      return list;
+    }
+
     const copy = list.slice();
-    copy[idx] = spawned;
+    copy[idx] = snapshot;
 
     return copy;
   }
 
-  return [spawned, ...list];
+  return [snapshot, ...list];
 }
 
 export function partitionSessions(all: AgentSession[]) {

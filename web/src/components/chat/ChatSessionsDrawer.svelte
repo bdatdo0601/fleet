@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import {
     type DrawerBadgeTone,
     detectClientPlatform,
@@ -7,17 +7,17 @@
   } from "../../lib/chat/sessions";
   import {
     type ArtifactEntry,
-    applySessionProgressLists,
     collectDeviceIPMap,
     type DevicesResponse,
-    isTypingInElement,
+    editingSessionID,
+    isSessionSnapshot,
     openRexAppNotice,
     preserveContainerScrollAnchor,
     resolveSessionStorage,
   } from "../../lib/chat/sessionsDrawerHelpers";
   import type { SSEEventPayload } from "../../lib/chat/stream";
   import type { StorageLike } from "../../lib/chat/topics";
-  import { getStringProp, readErrorMessage, readJsonObject } from "../../lib/decode";
+  import { getStringProp, readErrorMessage } from "../../lib/decode";
   import { reconcileKeyedArray } from "../../lib/reconcile";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { AgentSession } from "../../lib/types";
@@ -33,7 +33,6 @@
     partitionSessions,
     respondToSessionPendingAction,
     sendSessionFollowUp,
-    subscribeSessionSSE,
     toSessionActionError,
   } from "./sessions/sessionsActions";
 
@@ -89,10 +88,8 @@
   let activeCtrl: AbortController | null = null;
   let sseTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
-  let prevActive = false;
-  let pendingRender = false;
-  let deferredSessions: AgentSession[] | null = null;
-  let deferredClosedSessions: AgentSession[] | null = null;
+  const progressDuringLoad = new Map<string, AgentSession>();
+  let deferred: { live: AgentSession[]; closed?: AgentSession[] } | null = null;
   let lastBadgeCount = -1;
   let lastBadgeTone: DrawerBadgeTone | "" = "";
   let lastBadgeSessions: AgentSession[] | null = null;
@@ -163,48 +160,37 @@
     void refresh({ includeClosed: showClosed });
   }
 
-  export function onActivate() {
-    if (!(loadedOnce || loading)) {
-      void refresh({ includeClosed: showClosed });
-    }
-  }
-
   export function getSessions() {
     return sessions.slice();
   }
 
-  export function applyOrDeferSessions(nextLive: AgentSession[], nextClosed?: AgentSession[]) {
-    if (isTypingInElement(listEl)) {
-      pendingRender = true;
-      deferredSessions = nextLive;
-      deferredClosedSessions = nextClosed ?? deferredClosedSessions;
-      notifyBadge(nextLive);
+  function applyOrDeferSessions(nextLive: AgentSession[], nextClosed?: AgentSession[]) {
+    const sid = editingSessionID(listEl);
+    const index = sid ? sessions.findIndex((s) => s.session_id === sid) : -1;
+    const editing = sessions[index];
+    let visibleLive = nextLive;
+    let visibleClosed = nextClosed;
+    deferred = null;
 
-      return;
+    if (editing && editing.state !== nextLive.find((s) => s.session_id === sid)?.state) {
+      deferred = { live: nextLive, closed: nextClosed };
+      visibleLive = nextLive.filter((s) => s.session_id !== sid);
+      visibleLive.splice(index, 0, editing);
+      visibleClosed = nextClosed?.filter((s) => s.session_id !== sid);
     }
 
-    pendingRender = false;
-    deferredSessions = null;
-    deferredClosedSessions = null;
-    sessions = reconcileKeyedArray(sessions, nextLive, (ag) => ag.session_id);
+    sessions = reconcileKeyedArray(sessions, visibleLive, (ag) => ag.session_id);
 
-    if (nextClosed !== undefined) {
-      closedSessions = reconcileKeyedArray(closedSessions, nextClosed, (ag) => ag.session_id);
+    if (visibleClosed) {
+      closedSessions = reconcileKeyedArray(closedSessions, visibleClosed, (ag) => ag.session_id);
     }
 
-    notifyBadge(sessions);
+    notifyBadge(deferred?.live ?? sessions);
   }
 
   function applyLoadedSessions(all: AgentSession[], includeClosed: boolean) {
-    if (!includeClosed) {
-      applyOrDeferSessions(all);
-
-      return;
-    }
-
     const { live, closed } = partitionSessions(all);
-    closedLoaded = true;
-    applyOrDeferSessions(live, closed);
+    applyOrDeferSessions(live, includeClosed ? closed : undefined);
   }
 
   function handleRefreshFailure(errMsg: string, aborted: boolean, seq: number) {
@@ -225,6 +211,7 @@
     }
 
     activeCtrl?.abort();
+    progressDuringLoad.clear();
     const ctrl = new AbortController();
     activeCtrl = ctrl;
     const seq = ++loadSeq;
@@ -237,12 +224,17 @@
     void loadDeviceIPs();
 
     try {
-      const all = await fetchSessionsList(includeClosed, ctrl.signal);
+      let all = await fetchSessionsList(includeClosed, ctrl.signal);
 
       if (destroyed || seq !== loadSeq || ctrl.signal.aborted) {
         return;
       }
 
+      for (const snapshot of progressDuringLoad.values()) {
+        all = mergeSessionIntoList(all, snapshot);
+      }
+
+      closedLoaded = includeClosed;
       loadedOnce = true;
       loadError = "";
       loading = false;
@@ -257,72 +249,60 @@
     } finally {
       if (activeCtrl === ctrl) {
         activeCtrl = null;
+        progressDuringLoad.clear();
       }
     }
   }
 
-  function handleSSERefreshSchedule(kind: string) {
-    if (kind && kind !== "agent") {
+  function scheduleRefresh() {
+    if (destroyed || sseTimer || !(loadedOnce || active)) {
       return;
-    }
-
-    if (sseTimer) {
-      clearTimeout(sseTimer);
     }
 
     sseTimer = setTimeout(() => {
       sseTimer = null;
 
-      if (!destroyed && loadedOnce) {
-        void refresh({ includeClosed: showClosed });
+      if (activeCtrl) {
+        scheduleRefresh();
+      } else {
+        void refresh();
       }
     }, 350);
   }
 
   export function handleSSE(type: string, payload?: SSEEventPayload) {
-    const dataObj = readJsonObject(payload?.data);
+    const data = payload?.data;
 
-    if (type === "session_progress" && dataObj) {
-      const sid = getStringProp(dataObj, "session_id");
-
-      if (sid) {
-        const { nextLive, nextClosed } = applySessionProgressLists(
-          deferredSessions ?? sessions,
-          deferredClosedSessions ?? closedSessions,
-          closedLoaded,
-          dataObj,
-          sid,
-        );
-
-        loadedOnce = true;
-        applyOrDeferSessions(nextLive, closedLoaded ? nextClosed : undefined);
-
-        return;
+    if (type === "session_progress" && isSessionSnapshot(data)) {
+      if (activeCtrl) {
+        progressDuringLoad.set(data.session_id, data);
       }
+
+      if (loadedOnce) {
+        const live = deferred?.live ?? sessions;
+        const all = closedLoaded ? [...live, ...(deferred?.closed ?? closedSessions)] : live;
+        applyLoadedSessions(mergeSessionIntoList(all, data), closedLoaded);
+      }
+
+      return;
     }
 
-    if (type === "session_progress" || type === "attention_updated") {
-      handleSSERefreshSchedule(getStringProp(dataObj, "kind"));
+    const kind = getStringProp(data, "kind");
+    const agentAttention = type === "attention_updated" && (!kind || kind === "agent");
+
+    if (type === "resync" || type === "session_progress" || agentAttention) {
+      scheduleRefresh();
     }
   }
 
   function handleListFocusOut() {
-    if (!pendingRender) {
-      return;
+    if (deferred) {
+      setTimeout(() => {
+        if (!destroyed && deferred) {
+          applyOrDeferSessions(deferred.live, deferred.closed);
+        }
+      }, 0);
     }
-
-    setTimeout(() => {
-      if (destroyed || !pendingRender || isTypingInElement(listEl)) {
-        return;
-      }
-
-      pendingRender = false;
-      sessions = deferredSessions ?? sessions;
-      closedSessions = deferredClosedSessions ?? closedSessions;
-      deferredSessions = null;
-      deferredClosedSessions = null;
-      notifyBadge();
-    }, 0);
   }
 
   async function toggleAttachBox(sessionID: string) {
@@ -398,7 +378,6 @@
     try {
       await sendSessionFollowUp(sid, message);
       setDraft(sid, "");
-      pendingRender = false;
       await refresh({ includeClosed: showClosed });
     } catch (err) {
       const errObj = toSessionActionError(err instanceof Error ? err : String(err), "Follow-up failed");
@@ -436,16 +415,26 @@
   }
 
   $effect(() => {
-    const isAct = active;
-
-    if (isAct && !prevActive && !(loadedOnce || loading)) {
-      void refresh({ includeClosed: showClosed });
+    if (!active) {
+      return;
     }
 
-    prevActive = isAct;
-  });
+    function refreshVisible() {
+      if (!(document.hidden || activeCtrl)) {
+        void refresh();
+      }
+    }
 
-  onMount(() => subscribeSessionSSE(handleSSE));
+    untrack(refreshVisible);
+    document.addEventListener("visibilitychange", refreshVisible);
+
+    const timer = setInterval(refreshVisible, 15_000);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshVisible);
+    };
+  });
 
   onDestroy(() => {
     destroyed = true;
@@ -491,7 +480,7 @@
     onToggleShowClosed={() => {
       showClosed = !showClosed;
 
-      if (showClosed && !closedLoaded) {
+      if (showClosed) {
         void refresh({ includeClosed: true });
       }
     }}
