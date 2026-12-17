@@ -335,6 +335,18 @@ func TestCompleteTextStrictRejectsLengthTruncationAndConstrainsInkling(t *testin
 	if _, hasReasoning := inkStream["reasoning"]; hasReasoning {
 		t.Fatalf("expected no reasoning override on streaming inkling-2-small, got %#v", inkStream["reasoning"])
 	}
+	dsLow := BuildChatRequestBody(cfg, cfg.BaseURL, "deepseek/deepseek-v4.1-flash-1214", msgs, nil, false, 2048, false)
+	if r, _ := dsLow["reasoning"].(map[string]any); r["effort"] != "low" {
+		t.Fatalf("expected reasoning.effort=low for non-streaming deepseek-v4.1-flash-1214, got %#v", dsLow["reasoning"])
+	}
+	dsMin := BuildChatRequestBody(cfg, cfg.BaseURL, "deepseek/deepseek-v4.1-flash-1214", msgs, nil, false, 512, false)
+	if r, _ := dsMin["reasoning"].(map[string]any); r["effort"] != "minimal" {
+		t.Fatalf("expected reasoning.effort=minimal for small deepseek-v4.1-flash-1214, got %#v", dsMin["reasoning"])
+	}
+	dsStream := BuildChatRequestBody(cfg, cfg.BaseURL, "deepseek/deepseek-v4.1-flash-1214", msgs, nil, true, 8192, false)
+	if _, hasReasoning := dsStream["reasoning"]; hasReasoning {
+		t.Fatalf("expected no reasoning override on streaming deepseek-v4.1-flash-1214, got %#v", dsStream["reasoning"])
+	}
 
 	var mode string
 	var seenMaxTokens []int

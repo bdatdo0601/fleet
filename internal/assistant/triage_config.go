@@ -23,14 +23,16 @@ const (
 	TriageTierBursty    = "bursty"
 	TriageTierLow       = "low"
 
-	DefaultTriageFastDebounceSec   = 10
-	DefaultTriageFastMaxWaitSec    = 30
-	DefaultTriageBurstyDebounceSec = 20
-	DefaultTriageBurstyMaxWaitSec  = 60
-	DefaultTriageLowDebounceSec    = 60
-	DefaultTriageLowMaxWaitSec     = 180
-	DefaultTriageBriefingMergeMins = 15
-	DefaultTriageBriefingModel     = "thinkingmachines/inkling-2-small"
+	DefaultTriageFastDebounceSec        = 10
+	DefaultTriageFastMaxWaitSec         = 30
+	DefaultTriageBurstyDebounceSec      = 20
+	DefaultTriageBurstyMaxWaitSec       = 60
+	DefaultTriageLowDebounceSec         = 60
+	DefaultTriageLowMaxWaitSec          = 180
+	DefaultTriageBriefingMergeMins      = 15
+	DefaultTriageModel                  = "deepseek/deepseek-v4.1-flash-1214"
+	DefaultTriageBriefingModel          = "deepseek/deepseek-v4.1-flash-1214"
+	DefaultTriageBriefingSynthesisModel = "anthropic/claude-sonnet-5.5"
 )
 
 // EventIngressRule defines an ordered deterministic rule evaluated against inbound events before default routing.
@@ -51,23 +53,26 @@ type EventIngressRule struct {
 
 // EventTriageConfig configures the EDF Digest-first Triage sweep.
 type EventTriageConfig struct {
-	Enabled               *bool  `json:"enabled,omitempty"`
-	MaxPendingDigests     int    `json:"max_pending_digests,omitempty"`
-	FastDebounceSeconds   int    `json:"fast_debounce_seconds,omitempty"`
-	FastMaxWaitSeconds    int    `json:"fast_max_wait_seconds,omitempty"`
-	BurstyDebounceSeconds int    `json:"bursty_debounce_seconds,omitempty"`
-	BurstyMaxWaitSeconds  int    `json:"bursty_max_wait_seconds,omitempty"`
-	LowDebounceSeconds    int    `json:"low_debounce_seconds,omitempty"`
-	LowMaxWaitSeconds     int    `json:"low_max_wait_seconds,omitempty"`
-	BriefingMergeMinutes  *int   `json:"briefing_merge_minutes,omitempty"`
-	RespectQuietHours     *bool  `json:"respect_quiet_hours,omitempty"`
-	Model                 string `json:"model,omitempty"`
-	BriefingModel         string `json:"briefing_model,omitempty"`
+	Enabled                *bool  `json:"enabled,omitempty"`
+	MaxPendingDigests      int    `json:"max_pending_digests,omitempty"`
+	FastDebounceSeconds    int    `json:"fast_debounce_seconds,omitempty"`
+	FastMaxWaitSeconds     int    `json:"fast_max_wait_seconds,omitempty"`
+	BurstyDebounceSeconds  int    `json:"bursty_debounce_seconds,omitempty"`
+	BurstyMaxWaitSeconds   int    `json:"bursty_max_wait_seconds,omitempty"`
+	LowDebounceSeconds     int    `json:"low_debounce_seconds,omitempty"`
+	LowMaxWaitSeconds      int    `json:"low_max_wait_seconds,omitempty"`
+	BriefingMergeMinutes   *int   `json:"briefing_merge_minutes,omitempty"`
+	RespectQuietHours      *bool  `json:"respect_quiet_hours,omitempty"`
+	Model                  string `json:"model,omitempty"`
+	BriefingModel          string `json:"briefing_model,omitempty"`
+	BriefingSynthesisModel string `json:"briefing_synthesis_model,omitempty"`
+	JevScoringEnabled      *bool  `json:"jev_scoring_enabled,omitempty"`
 }
 
 // DefaultEventTriageConfig returns default settings for the EDF Digest-first Triage sweep.
 func DefaultEventTriageConfig() EventTriageConfig {
 	on := true
+	jevOn := true
 	respectQuiet := true
 	mergeMins := DefaultTriageBriefingMergeMins
 	return EventTriageConfig{
@@ -82,6 +87,7 @@ func DefaultEventTriageConfig() EventTriageConfig {
 		BriefingMergeMinutes:  &mergeMins,
 		RespectQuietHours:     &respectQuiet,
 		BriefingModel:         DefaultTriageBriefingModel,
+		JevScoringEnabled:     &jevOn,
 	}
 }
 
@@ -116,6 +122,8 @@ func normalizeEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 	}
 	t.Model = strings.TrimSpace(t.Model)
 	t.BriefingModel = cmp.Or(strings.TrimSpace(t.BriefingModel), DefaultTriageBriefingModel)
+	t.BriefingSynthesisModel = strings.TrimSpace(t.BriefingSynthesisModel)
+	t.JevScoringEnabled = cloneBoolPtr(t.JevScoringEnabled, def.JevScoringEnabled)
 	return t
 }
 

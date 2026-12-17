@@ -140,6 +140,7 @@ func listActiveBriefingItemsTx(tx *sql.Tx) ([]DigestItem, error) {
 		 WHERE ` + liveBriefingWhereClause + `
 		 ORDER BY
 		   CASE WHEN lower(severity) IN ('critical', 'error') THEN 0 WHEN briefing_urgency = 'action' OR lower(severity) = 'warn' THEN 1 ELSE 2 END ASC,
+		   priority_score DESC,
 		   updated_at DESC,
 		   id DESC`,
 	)

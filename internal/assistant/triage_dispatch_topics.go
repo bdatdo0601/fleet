@@ -175,6 +175,10 @@ func resolveTriageGroupKey(it DigestItem, dec triageDecisionItem, matchedTopicID
 func (e *Engine) commitDirectTopicBatchCards(top Topic, ch Channel, group []resolvedTriageCard, nowISO string, st *TriageStatus) []resolvedTriageCard {
 	var committedGroup []resolvedTriageCard
 	for _, g := range group {
+		topScore := g.Decision.PriorityScore
+		if topScore <= 0 {
+			topScore = fallbackPriorityScoreForItem(g.Item, g.Decision.Urgency)
+		}
 		updated, committed, cErr := e.store.CommitDigestTriageDecision(g.Item.ID, g.Item.Revision, TriageDigestUpdate{
 			Status:             DigestStatusNotified,
 			SuggestedChannel:   ch.ID,
@@ -183,6 +187,9 @@ func (e *Engine) commitDirectTopicBatchCards(top Topic, ch Channel, group []reso
 			Title:              g.Decision.Title,
 			Summary:            g.Decision.Summary,
 			TriageNote:         cmp.Or(g.Decision.TriageNote, "Posted direct update to open topic"),
+			PriorityScore:      &topScore,
+			PriorityReason:     g.Decision.PriorityReason,
+			LiveStatus:         strings.TrimSpace(g.Decision.LiveStatus),
 			ReviewedEventCount: g.Item.EventCount,
 			ReadSource:         "triage",
 			DispositionReason:  "triage_direct_notify",

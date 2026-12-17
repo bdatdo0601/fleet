@@ -168,6 +168,7 @@ func (e *Engine) handleActiveBriefingConversationEvent(
 	}
 	if conv.ChannelID != "" || ev.Subject != "" {
 		if bumped := e.store.BumpActiveBriefingRecheckByMatch(conv.Provider, ev.Subject, conv.Provider, conv.ChannelID, conv.ThreadID, nowISO); bumped > 0 {
+			e.enqueueDueBriefingRechecks(ctx, nowISO)
 			e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "action": "recheck_due", "count": bumped}})
 		}
 	}

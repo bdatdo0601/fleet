@@ -101,7 +101,7 @@ func normalizeDeferOnTimeout(raw string) string {
 	}
 }
 
-func (e *Engine) applyTriageDecisionCard(_ context.Context, b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, st *TriageStatus) {
+func (e *Engine) applyTriageDecisionCard(ctx context.Context, b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, st *TriageStatus) {
 	st.ReviewedCount++
 	if dec.ID == "" {
 		dec = fallbackTriageDecisions([]DigestItem{it})[it.ID]
@@ -110,14 +110,12 @@ func (e *Engine) applyTriageDecisionCard(_ context.Context, b *triageExecutionBa
 		e.surfaceReviewCard(it, dec, b.now, st)
 		return
 	}
+	earlyCh := normalizeDigestChannel(cmp.Or(dec.Channel, it.SuggestedChannel))
+	if resolveID := strings.TrimSpace(dec.ResolveBriefingID); resolveID != "" {
+		e.applySemanticBriefingResolution(ctx, resolveID, cmp.Or(dec.ResolutionReason, dec.TriageNote), it, earlyCh, b.nowISO)
+	}
 	if mergeTarget := strings.TrimSpace(dec.MergeIntoDigestID); mergeTarget != "" && mergeTarget != it.ID {
-		mergeChID := normalizeDigestChannel(cmp.Or(dec.Channel, it.SuggestedChannel))
-		if merged, mErr := e.store.MergeDigestItems(it.ID, mergeTarget, b.nowISO); mErr == nil {
-			st.HandledCount++
-			dec.TriageNote = cmp.Or(dec.TriageNote, "Merged into "+mergeTarget)
-			e.recordTriageDecisionTrace(it, dec, "merged", mergeChID, merged.EscalatedTopicID, 0)
-			e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "merged", "id": merged.ID, "item": merged}})
-			e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "handled", "id": it.ID}})
+		if e.applyMergedBriefingDecision(ctx, mergeTarget, it, dec, earlyCh, b.now, b.nowISO, st) {
 			return
 		}
 	}
@@ -144,6 +142,8 @@ func (e *Engine) applyTriageDecisionCard(_ context.Context, b *triageExecutionBa
 		e.deferTriageCard(it, dec, chID, b.now, b.nowISO, st)
 	case "direct_notify":
 		e.stageDirectTriageCard(b, it, dec, chID, matchedTopicID)
+	case "research_brief":
+		e.stageOrDispatchResearchBriefCard(ctx, b, it, dec, chID, st)
 	case "investigate":
 		e.stageInvestigateTriageCard(b, it, dec, chID, matchedTopicID)
 	default:
@@ -415,6 +415,9 @@ func buildTriageBriefingItemsAndContent(group []resolvedTriageCard, chID, mode s
 			"group_key":            groupKey,
 			"group_label":          groupLabel,
 			"urgency":              urgency,
+			"priority_score":       g.Item.PriorityScore,
+			"priority_reason":      g.Item.PriorityReason,
+			"live_status":          g.Item.LiveStatus,
 			"ignore_source_target": sourceTarget,
 			"ignore_stream_target": g.Item.IgnoreStreamTarget,
 		}
@@ -490,11 +493,7 @@ func extractTriageBriefingItems(dataMap map[string]any) []map[string]any {
 	}
 }
 
-func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedTriageCard, mode string, now time.Time, nowISO string, st *TriageStatus) (int, bool, NotificationDecision, string, string) {
-	if len(group) == 0 {
-		return 0, false, NotificationDecision{}, "", ""
-	}
-	chID := normalizeDigestChannel(group[0].Channel)
+func (e *Engine) commitDirectTriageGroup(group []resolvedTriageCard, chID string, now time.Time, nowISO string, st *TriageStatus) []resolvedTriageCard {
 	var committedGroup []resolvedTriageCard
 	for _, g := range group {
 		groupKey, groupLabel, urgency := deriveBriefingGroupMeta(g.Item, g.Decision)
@@ -504,12 +503,20 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 		if suggestedAction != "" {
 			briefState = "proactive_ready"
 		}
-		nextCheckAt := computeBriefingNextCheckAt(now, 0, briefState)
+		nextCheckAt := customNextCheckAtOrDefault(now, 0, briefState, g.Decision.NextCheckMinutes)
 		isAction := urgency == "action" || isDigestItemBriefingAction(DigestItem{Severity: g.Item.Severity, BriefingUrgency: urgency})
 		var expiresAt, expiryCond string
 		if !isAction {
 			expiresAt = resolveNewBriefingFYIExpiry(normalizeBriefingCategory(g.Item), now, "", g.Decision.TTLHours)
 			expiryCond = truncateText(strings.TrimSpace(g.Decision.ExpiryCondition), 120)
+		}
+		liveStatus := strings.TrimSpace(g.Decision.LiveStatus)
+		if liveStatus == "" && isAction {
+			liveStatus = "Needs decision"
+		}
+		score := g.Decision.PriorityScore
+		if score <= 0 {
+			score = fallbackPriorityScoreForItem(g.Item, urgency)
 		}
 		updated, committed, cErr := e.store.CommitDigestTriageDecision(g.Item.ID, g.Item.Revision, TriageDigestUpdate{
 			Status:                  DigestStatusNotified,
@@ -528,6 +535,11 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 			BriefingSuggestedAction: suggestedAction,
 			BriefingNextCheckAt:     nextCheckAt,
 			BriefingState:           briefState,
+			PriorityScore:           &score,
+			PriorityReason:          g.Decision.PriorityReason,
+			LiveStatus:              liveStatus,
+			WatchCondition:          g.Decision.WatchCondition,
+			WatchMaxChecks:          g.Decision.WatchMaxChecks,
 			ReviewedEventCount:      g.Item.EventCount,
 			ReadSource:              "triage",
 			DispositionReason:       "triage_direct_notify",
@@ -545,6 +557,15 @@ func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedT
 		g.Item = updated
 		committedGroup = append(committedGroup, g)
 	}
+	return committedGroup
+}
+
+func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedTriageCard, mode string, now time.Time, nowISO string, st *TriageStatus) (int, bool, NotificationDecision, string, string) {
+	if len(group) == 0 {
+		return 0, false, NotificationDecision{}, "", ""
+	}
+	chID := normalizeDigestChannel(group[0].Channel)
+	committedGroup := e.commitDirectTriageGroup(group, chID, now, nowISO, st)
 	if len(committedGroup) == 0 {
 		return 0, false, NotificationDecision{}, "", ""
 	}
@@ -666,6 +687,10 @@ func (e *Engine) enqueueInvestigateTriageGroup(_ context.Context, group []resolv
 	}
 	var committedGroup []resolvedTriageCard
 	for _, g := range group {
+		invScore := g.Decision.PriorityScore
+		if invScore <= 0 {
+			invScore = fallbackPriorityScoreForItem(g.Item, "action")
+		}
 		updated, committed, cErr := e.store.CommitDigestTriageDecision(g.Item.ID, g.Item.Revision, TriageDigestUpdate{
 			Status:             DigestStatusInvestigating,
 			SuggestedChannel:   ch.ID,
@@ -674,6 +699,9 @@ func (e *Engine) enqueueInvestigateTriageGroup(_ context.Context, group []resolv
 			Title:              g.Decision.Title,
 			Summary:            g.Decision.Summary,
 			TriageNote:         cmp.Or(g.Decision.TriageNote, "Escalated for investigation"),
+			PriorityScore:      &invScore,
+			PriorityReason:     g.Decision.PriorityReason,
+			LiveStatus:         cmp.Or(strings.TrimSpace(g.Decision.LiveStatus), "Investigating"),
 			ReviewedEventCount: g.Item.EventCount,
 			ReadSource:         "triage",
 			DispositionReason:  "triage_investigate",

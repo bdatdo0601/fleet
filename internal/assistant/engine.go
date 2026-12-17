@@ -309,6 +309,7 @@ type Engine struct {
 	triageRetryCounts        map[string]int
 	triageRetryBackoffUntil  time.Time
 	triageRetryMode          string
+	briefingRecheckLastAt    time.Time
 	loudPingMu               sync.Mutex
 	recentLoudPings          []time.Time
 	mutesMigrated            bool
@@ -2242,6 +2243,7 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	e.runEventSweeps(ctx, now, tickCount)
 	e.runPullSources(ctx, e.EffectiveInboxConfig(), now)
 	e.maybeRunTriageSweep(ctx, now)
+	e.maybeRunDueBriefingRechecks(ctx, now)
 	e.FlushDeferredOutboxNotifications(ctx, now)
 	e.dispatchDueTimers(ctx, now)
 	e.maybeScheduleStreamLearn(ctx, now)

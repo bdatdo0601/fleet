@@ -85,6 +85,11 @@ type DigestItem struct {
 	BriefingNextCheckAt     string              `json:"next_check_at,omitempty"`
 	BriefingCheckCount      int                 `json:"check_count,omitempty"`
 	BriefingState           string              `json:"briefing_state,omitempty"`
+	PriorityScore           int                 `json:"priority_score,omitempty"`
+	PriorityReason          string              `json:"priority_reason,omitempty"`
+	LiveStatus              string              `json:"live_status,omitempty"`
+	WatchCondition          string              `json:"watch_condition,omitempty"`
+	WatchMaxChecks          int                 `json:"watch_max_checks,omitempty"`
 	Bindings                []TopicBinding      `json:"bindings,omitempty"`
 	UntrustedEvents         []UntrustedEventRef `json:"untrusted_events,omitempty"`
 	TriageTier              string              `json:"triage_tier,omitempty"`
@@ -126,7 +131,7 @@ type DigestPage struct {
 
 const digestSelectCols = `id, category, suggested_channel, subject, trace_key, title, summary, bullets_json, event_ids_json,
 	event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason,
-	trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, briefing_expiry_condition, briefing_line, briefing_suggested_action, briefing_next_check_at, briefing_check_count, briefing_state, bindings_json, untrusted_events_json,
+	trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, briefing_expiry_condition, briefing_line, briefing_suggested_action, briefing_next_check_at, briefing_check_count, briefing_state, priority_score, priority_reason, live_status, watch_condition, watch_max_checks, bindings_json, untrusted_events_json,
 	triage_tier, first_unreviewed_at, settle_until, revision, reviewed_revision, created_at, updated_at,
 	(SELECT CASE WHEN min(event_type)=max(event_type) THEN min(event_type) ELSE '' END
 	 FROM assistant_digest_events WHERE digest_id=assistant_digest_items.id)`
@@ -141,7 +146,7 @@ func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error)
 		&bulletsJSON, &eventIDsJSON, &d.EventCount, &d.SessionID, &d.Repo, &d.Severity,
 		&d.Status, &d.ReadAt, &d.ReadSource, &d.EscalatedChannel, &d.EscalatedTopicID,
 		&d.EscalatedInboxID, &d.DispositionReason,
-		&trustedInt, &d.ReviewedEventCount, &d.LastReviewedAt, &d.HoldUntil, &d.HoldCount, &d.DeferWaitFor, &d.DeferOnTimeout, &d.TriageNote, &d.BriefingMessageID, &d.BriefingGroupKey, &d.BriefingGroupLabel, &d.BriefingUrgency, &d.BriefingExpiresAt, &d.BriefingExpiryCondition, &d.BriefingLine, &d.BriefingSuggestedAction, &d.BriefingNextCheckAt, &d.BriefingCheckCount, &d.BriefingState, &bindingsJSON, &untrustedEvJSON,
+		&trustedInt, &d.ReviewedEventCount, &d.LastReviewedAt, &d.HoldUntil, &d.HoldCount, &d.DeferWaitFor, &d.DeferOnTimeout, &d.TriageNote, &d.BriefingMessageID, &d.BriefingGroupKey, &d.BriefingGroupLabel, &d.BriefingUrgency, &d.BriefingExpiresAt, &d.BriefingExpiryCondition, &d.BriefingLine, &d.BriefingSuggestedAction, &d.BriefingNextCheckAt, &d.BriefingCheckCount, &d.BriefingState, &d.PriorityScore, &d.PriorityReason, &d.LiveStatus, &d.WatchCondition, &d.WatchMaxChecks, &bindingsJSON, &untrustedEvJSON,
 		&d.TriageTier, &d.FirstUnreviewedAt, &d.SettleUntil, &d.Revision, &d.ReviewedRevision, &d.CreatedAt, &d.UpdatedAt, &stream,
 	); err != nil {
 		return DigestItem{}, err
@@ -339,8 +344,8 @@ func (s *Store) UpsertDigestItemWithEvents(item DigestItem, rawEvents []DigestRa
 	}
 	item.UntrustedEvents = NormalizeUntrustedEventRefs(item.UntrustedEvents)
 	if _, err := tx.Exec(
-		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, trace_key, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, briefing_expiry_condition, briefing_line, briefing_suggested_action, briefing_next_check_at, briefing_check_count, briefing_state, bindings_json, untrusted_events_json, triage_tier, first_unreviewed_at, settle_until, revision, reviewed_revision, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, trace_key, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, briefing_expiry_condition, briefing_line, briefing_suggested_action, briefing_next_check_at, briefing_check_count, briefing_state, priority_score, priority_reason, live_status, watch_condition, watch_max_checks, bindings_json, untrusted_events_json, triage_tier, first_unreviewed_at, settle_until, revision, reviewed_revision, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		item.ID, item.Category, item.SuggestedChannel, item.Subject, item.TraceKey, item.Title, item.Summary,
 		string(bulletsB), string(idsB), item.EventCount, item.SessionID, item.Repo, item.Severity,
 		item.Status, item.ReadAt, item.ReadSource, item.EscalatedChannel, item.EscalatedTopicID,
@@ -348,6 +353,7 @@ func (s *Store) UpsertDigestItemWithEvents(item DigestItem, rawEvents []DigestRa
 		item.LastReviewedAt, item.HoldUntil, item.HoldCount, item.DeferWaitFor, item.DeferOnTimeout, item.TriageNote, item.BriefingMessageID,
 		item.BriefingGroupKey, item.BriefingGroupLabel, item.BriefingUrgency, item.BriefingExpiresAt, item.BriefingExpiryCondition,
 		item.BriefingLine, item.BriefingSuggestedAction, item.BriefingNextCheckAt, item.BriefingCheckCount, item.BriefingState,
+		item.PriorityScore, item.PriorityReason, item.LiveStatus, item.WatchCondition, item.effectiveWatchMaxChecks(),
 		string(bindingsB),
 		marshalUntrustedEventsJSON(item.UntrustedEvents), item.TriageTier, item.FirstUnreviewedAt, item.SettleUntil,
 		item.Revision, item.ReviewedRevision, item.CreatedAt, item.UpdatedAt,
@@ -861,7 +867,7 @@ func (e *Engine) buildDigestItemBase(
 }
 
 func (e *Engine) recordOpenDigestWithPriorityAt(
-	_ context.Context,
+	ctx context.Context,
 	suggestedChannel, subject, title, summary, reason, rulePriority string,
 	evs []events.Event,
 	severity string,
@@ -892,7 +898,7 @@ func (e *Engine) recordOpenDigestWithPriorityAt(
 	if err != nil {
 		return DigestItem{}, err
 	}
-	e.store.BumpActiveBriefingRecheckByMatch(saved.Category, saved.Subject, "", "", "", formatTimerUTC(ts.UTC()))
+	e.onDigestUpserted(ctx, saved, ts)
 	e.appendSystemChannelNotice("events", "event:digest",
 		fmt.Sprintf("[DIGEST] `%s` (%d event(s)) -> #%s: %s", saved.Category, saved.EventCount, saved.SuggestedChannel, saved.Title))
 	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "upserted", "item": saved}})

@@ -255,7 +255,7 @@ func FlattenPromptParts(msgs []ChatMessage) []ChatMessage {
 
 func isDefaultOnReasoningModel(model string) bool {
 	low := strings.ToLower(strings.TrimSpace(model))
-	return strings.HasPrefix(low, "meta/muse-") || strings.HasPrefix(low, "thinkingmachines/inkling-")
+	return strings.HasPrefix(low, "meta/muse-") || strings.HasPrefix(low, "thinkingmachines/inkling-") || strings.HasPrefix(low, "deepseek/deepseek-v4")
 }
 
 // isDisableableAdaptiveThinkingModel reports models that run adaptive thinking by default

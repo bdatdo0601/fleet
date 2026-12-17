@@ -1719,7 +1719,7 @@ func TestTriageDecisionMaxTokensAndTruncatedStrictRejection(t *testing.T) {
 	}
 	tCfg := normalizeEventTriageConfig(eng.Config().Events.Triage)
 
-	_, err := eng.decideTriageBatch(t.Context(), eng.Config(), tCfg, []DigestItem{{ID: "dg-1", Title: "Test"}}, nil, nil, "sweep")
+	_, err := eng.decideTriageBatchWithScores(t.Context(), eng.Config(), tCfg, []DigestItem{{ID: "dg-1", Title: "Test"}}, nil, nil, nil, nil, "sweep")
 	if err == nil || !strings.Contains(err.Error(), "truncated content") {
 		t.Fatalf("expected truncated content error from decideTriageBatch, got %v", err)
 	}
@@ -1740,6 +1740,10 @@ func TestBriefingTransientRetryResumesBriefingHeldItemsAndClearsNote(t *testing.
 		failMode = true
 	)
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		var req struct {
 			Messages []struct {
 				Content string `json:"content"`
@@ -1782,6 +1786,8 @@ func TestBriefingTransientRetryResumesBriefingHeldItemsAndClearsNote(t *testing.
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Models.Fast = "anthropic/claude-haiku-5.5"
+	cfg.Events.Triage.Model = "anthropic/claude-haiku-5.5"
+	cfg.Events.Triage.BriefingSynthesisModel = "off"
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
@@ -1852,7 +1858,11 @@ func TestTriageDoesNotRetryNonRetryable4xx(t *testing.T) {
 		mu       sync.Mutex
 		attempts int
 	)
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		mu.Lock()
 		attempts++
 		mu.Unlock()

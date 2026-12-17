@@ -38,12 +38,17 @@ func (e *Engine) surfaceReviewCard(it DigestItem, dec triageDecisionItem, now ti
 		dec.ActorID = "notice_review"
 		dec.TriageNote = "Review this calendar or account notice."
 	}
+	score := dec.PriorityScore
+	if score <= 0 {
+		score = fallbackPriorityScoreForItem(it, urgency)
+	}
 	updated, ok, err := e.store.CommitDigestTriageDecision(it.ID, it.Revision, TriageDigestUpdate{
 		Status: DigestStatusNotified, ReadSource: "triage", ClearDefer: true,
 		BriefingGroupKey: reviewGroup, BriefingGroupLabel: "Needs review", BriefingUrgency: urgency,
 		BriefingLine: cmp.Or(it.Title, it.Summary, it.ID), BriefingSuggestedAction: dec.TriageNote,
 		BriefingNextCheckAt: computeBriefingNextCheckAt(now, 0, "active"),
-		TriageNote:          dec.TriageNote, DispositionReason: "triage_review", NowISO: formatTimerUTC(now),
+		PriorityScore:       &score, PriorityReason: dec.PriorityReason, LiveStatus: strings.TrimSpace(dec.LiveStatus),
+		TriageNote: dec.TriageNote, DispositionReason: "triage_review", NowISO: formatTimerUTC(now),
 	})
 	if err != nil {
 		st.LastError = err.Error()

@@ -1,6 +1,13 @@
-import { getStringProp, isJsonObject, type JsonObject } from '../decode';
+import { getStringProp, isJsonObject, type JsonObject, type JsonValue } from '../decode';
 import type { BriefingLinkedTopic, LiveBriefingCounts, LiveBriefingItem } from '../triageTypes';
 import type { BadgeVariant } from '../types';
+import { compareBriefingPriority, maxGroupPriority } from './briefingPriority';
+
+export {
+  formatBriefingExpiryHint,
+  formatBriefingNextCheckHint,
+  formatBriefingSummaryText,
+} from './briefingPriority';
 
 export interface BriefingItem {
   digest_id: string;
@@ -12,6 +19,11 @@ export interface BriefingItem {
   summary: string;
   suggested_action: string;
   briefing_state: string;
+  priority_score: number;
+  priority_reason: string;
+  live_status: string;
+  watch_condition: string;
+  watch_max_checks: number;
   next_check_at: string;
   check_count: number;
   status: string;
@@ -36,6 +48,7 @@ export interface BriefingGroup {
   items: BriefingItem[];
   openCount: number;
   actionCount: number;
+  maxPriority: number;
 }
 
 export interface PartitionedBriefing {
@@ -237,6 +250,26 @@ export function briefLineForItem(
   return effectiveRaw || cleanFirstSentence(summary) || title;
 }
 
+function finiteOrZero(raw: JsonValue | undefined) {
+  const num = Number(raw ?? 0);
+
+  return Number.isFinite(num) ? num : 0;
+}
+
+function decodeLinkedTopics(raw: JsonValue | undefined) {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+
+  return raw.filter(isJsonObject).map((t) => ({
+    topic_id: getStringProp(t, 'topic_id'),
+    channel_id: getStringProp(t, 'channel_id'),
+    slug: getStringProp(t, 'slug'),
+    title: getStringProp(t, 'title'),
+    status: getStringProp(t, 'status'),
+  }));
+}
+
 export function decodeBriefingItem(
   raw: JsonObject,
   overrides: Record<string, Partial<BriefingItem> | undefined>
@@ -259,8 +292,6 @@ export function decodeBriefingItem(
     groupLabel: getStringProp(raw, 'group_label'),
   });
 
-  const checkRaw = Number(raw.check_count ?? 0);
-
   return {
     digest_id: digestId,
     category: norm.category,
@@ -271,21 +302,18 @@ export function decodeBriefingItem(
     summary: getStringProp(raw, 'summary'),
     suggested_action: getStringProp(raw, 'suggested_action'),
     briefing_state: getStringProp(raw, 'briefing_state'),
+    priority_score: finiteOrZero(raw.priority_score),
+    priority_reason: getStringProp(raw, 'priority_reason'),
+    live_status: getStringProp(raw, 'live_status'),
+    watch_condition: getStringProp(raw, 'watch_condition'),
+    watch_max_checks: finiteOrZero(raw.watch_max_checks),
     next_check_at: getStringProp(raw, 'next_check_at'),
-    check_count: Number.isFinite(checkRaw) ? checkRaw : 0,
+    check_count: finiteOrZero(raw.check_count),
     status: override?.status ?? (getStringProp(raw, 'status') || 'open'),
     channel_id: override?.channel_id ?? (getStringProp(raw, 'channel_id') || 'general'),
     topic_id: override?.topic_id ?? getStringProp(raw, 'topic_id'),
     topic_slug: override?.topic_slug ?? getStringProp(raw, 'topic_slug'),
-    linked_topics: Array.isArray(raw.linked_topics)
-      ? raw.linked_topics.filter(isJsonObject).map((t) => ({
-          topic_id: getStringProp(t, 'topic_id'),
-          channel_id: getStringProp(t, 'channel_id'),
-          slug: getStringProp(t, 'slug'),
-          title: getStringProp(t, 'title'),
-          status: getStringProp(t, 'status'),
-        }))
-      : [],
+    linked_topics: decodeLinkedTopics(raw.linked_topics),
     group_key: norm.groupKey,
     group_label: norm.groupLabel,
     urgency: getStringProp(raw, 'urgency'),
@@ -384,6 +412,7 @@ export function partitionBriefingItems(items: BriefingItem[]) {
         items: [],
         openCount: 0,
         actionCount: 0,
+        maxPriority: 0,
       };
       groupMap.set(bucket, group);
     }
@@ -399,9 +428,25 @@ export function partitionBriefingItems(items: BriefingItem[]) {
     }
   }
 
-  const groups = [...groupMap.values()].sort((a, b) => {
+  actionItems.sort(compareBriefingPriority);
+
+  const groups = [...groupMap.values()].map((group) => {
+    const sortedItems = [...group.items].sort(compareBriefingPriority);
+
+    return {
+      ...group,
+      items: sortedItems,
+      maxPriority: maxGroupPriority(sortedItems),
+    };
+  });
+
+  groups.sort((a, b) => {
     if (b.actionCount !== a.actionCount) {
       return b.actionCount - a.actionCount;
+    }
+
+    if (b.maxPriority !== a.maxPriority) {
+      return b.maxPriority - a.maxPriority;
     }
 
     if (b.openCount !== a.openCount) {
@@ -417,7 +462,7 @@ export function partitionBriefingItems(items: BriefingItem[]) {
 
   return {
     mode: 'grouped',
-    flatItems: items,
+    flatItems: [...items].sort(compareBriefingPriority),
     actionItems,
     groups,
   } satisfies PartitionedBriefing;
@@ -446,6 +491,11 @@ export function liveItemToBriefingItem(item: LiveBriefingItem) {
     summary: textOrEmpty(item.summary),
     suggested_action: textOrEmpty(item.suggested_action),
     briefing_state: textOrEmpty(item.briefing_state),
+    priority_score: item.priority_score ?? 0,
+    priority_reason: textOrEmpty(item.priority_reason),
+    live_status: textOrEmpty(item.live_status),
+    watch_condition: textOrEmpty(item.watch_condition),
+    watch_max_checks: item.watch_max_checks ?? 0,
     next_check_at: textOrEmpty(item.next_check_at),
     check_count: item.check_count ?? 0,
     status: item.status || 'open',
@@ -503,74 +553,4 @@ export function briefingSeverityVariant(sev: string) {
   }
 
   return 'neutral' satisfies BadgeVariant;
-}
-
-export function formatBriefingExpiryHint(iso: string | undefined, now: number) {
-  if (!iso) {
-    return '';
-  }
-
-  const ms = Date.parse(iso);
-
-  if (!Number.isFinite(ms)) {
-    return '';
-  }
-
-  const mins = Math.max(0, Math.ceil((ms - now) / 60_000));
-
-  if (mins <= 1) {
-    return 'exp <1m';
-  }
-
-  if (mins < 60) {
-    return `exp ${mins}m`;
-  }
-
-  return `exp ${Math.ceil(mins / 60)}h`;
-}
-
-export function formatBriefingNextCheckHint(iso: string | undefined, now: number) {
-  if (!iso) {
-    return '';
-  }
-
-  const ms = Date.parse(iso);
-
-  if (!Number.isFinite(ms)) {
-    return '';
-  }
-
-  const mins = Math.max(0, Math.ceil((ms - now) / 60_000));
-
-  if (mins <= 1) {
-    return 'check due';
-  }
-
-  if (mins < 60) {
-    return `recheck ${mins}m`;
-  }
-
-  return `recheck ${Math.ceil(mins / 60)}h`;
-}
-
-export function formatBriefingSummaryText(counts: LiveBriefingCounts) {
-  if (counts.total === 0) {
-    return counts.deferred > 0 ? `All clear · ${counts.deferred} deferred` : 'All clear';
-  }
-
-  const parts: string[] = [];
-
-  if (counts.action > 0) {
-    parts.push(`${counts.action} action`);
-  }
-
-  if (counts.fyi > 0) {
-    parts.push(`${counts.fyi} FYI`);
-  }
-
-  if (counts.deferred > 0) {
-    parts.push(`${counts.deferred} deferred`);
-  }
-
-  return `Live · ${parts.join(' · ')}`;
 }
