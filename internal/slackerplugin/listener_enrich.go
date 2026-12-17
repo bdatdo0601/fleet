@@ -223,14 +223,7 @@ func buildSlackSocketEvent(
 	displayText := cmp.Or(enrich.ResolvedText, text)
 	isBroadcast := hasSlackBroadcastMention(text)
 
-	title := fmt.Sprintf("Slack %s in %s (%s)", kindLabel, chDisplay, acctID)
-	if enrich.UserName != "" {
-		if isDM {
-			title = fmt.Sprintf("Slack %s from %s (%s)", kindLabel, enrich.UserName, acctID)
-		} else {
-			title = fmt.Sprintf("Slack %s from %s in %s (%s)", kindLabel, enrich.UserName, chDisplay, acctID)
-		}
-	}
+	title := socketMessageTitle(kindLabel, chDisplay, acctID, enrich.UserName, isDM)
 
 	payload := map[string]any{
 		"account":         acctID,
@@ -278,6 +271,12 @@ func buildSlackSocketEvent(
 			"send_tool":             SendToolName,
 		},
 	}
+	if files := fileReferences(p.Event.Files); len(files) > 0 {
+		payload["attachments"] = files
+		displayText = cmp.Or(displayText, "Shared a file: "+files[0].Name)
+	} else if displayText == "" {
+		return events.Event{}, false
+	}
 	if evType == "slack.delegation" {
 		payload["text"] = truncateSlackSummary(displayText, 4000)
 		reqText := cmp.Or(enrich.ResolvedRequest, stripSlackBotMention(text, acct.BotUserID), displayText)
@@ -298,4 +297,14 @@ func buildSlackSocketEvent(
 		URL:       cmp.Or(permalink, chURL),
 		Payload:   payload,
 	}, true
+}
+
+func socketMessageTitle(kindLabel, chDisplay, acctID, user string, isDM bool) string {
+	if user == "" {
+		return fmt.Sprintf("Slack %s in %s (%s)", kindLabel, chDisplay, acctID)
+	}
+	if isDM {
+		return fmt.Sprintf("Slack %s from %s (%s)", kindLabel, user, acctID)
+	}
+	return fmt.Sprintf("Slack %s from %s in %s (%s)", kindLabel, user, chDisplay, acctID)
 }

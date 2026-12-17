@@ -34,20 +34,21 @@ type eventsAPIPayload struct {
 	EventID string `json:"event_id"`
 	TeamID  string `json:"team_id"`
 	Event   struct {
-		Type            string `json:"type"`
-		Subtype         string `json:"subtype"`
-		User            string `json:"user"`
-		BotID           string `json:"bot_id"`
-		Team            string `json:"team"`
-		SourceTeam      string `json:"source_team"`
-		UserTeam        string `json:"user_team"`
-		Channel         string `json:"channel"`
-		ChannelType     string `json:"channel_type"`
-		Text            string `json:"text"`
-		TS              string `json:"ts"`
-		ThreadTS        string `json:"thread_ts"`
-		DeletedTS       string `json:"deleted_ts"`
-		Reaction        string `json:"reaction"`
+		Type            string      `json:"type"`
+		Subtype         string      `json:"subtype"`
+		User            string      `json:"user"`
+		BotID           string      `json:"bot_id"`
+		Team            string      `json:"team"`
+		SourceTeam      string      `json:"source_team"`
+		UserTeam        string      `json:"user_team"`
+		Channel         string      `json:"channel"`
+		ChannelType     string      `json:"channel_type"`
+		Files           []slackFile `json:"files"`
+		Text            string      `json:"text"`
+		TS              string      `json:"ts"`
+		ThreadTS        string      `json:"thread_ts"`
+		DeletedTS       string      `json:"deleted_ts"`
+		Reaction        string      `json:"reaction"`
 		PreviousMessage struct {
 			TS       string `json:"ts"`
 			ThreadTS string `json:"thread_ts"`

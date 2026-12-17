@@ -569,6 +569,8 @@ describe('ChatBriefingDrawer', () => {
           urgency: 'action',
           event_count: 2,
           brief: {
+            addressed_to: 'Release lead',
+            open_question: 'When can we deploy?',
             situation: 'Release PR #77 passed CI after hotfix.',
             task: 'Approve production workflow.',
             action: 'GitHub Action built and signed release artifact.',
@@ -596,6 +598,8 @@ describe('ChatBriefingDrawer', () => {
 
     await fireEvent.click(headline);
 
+    await screen.findByText('Release lead');
+    await screen.findByText('When can we deploy?');
     await screen.findByText('Release PR #77 passed CI after hotfix.');
     await screen.findByText('Approve production workflow.');
     await screen.findByText('GitHub Action built and signed release artifact.');

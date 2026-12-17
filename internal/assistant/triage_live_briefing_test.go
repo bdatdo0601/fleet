@@ -50,7 +50,7 @@ func TestTriageDefaultModelsAndSonnetEscalation(t *testing.T) {
 	}
 }
 
-func TestBatchedJevCrossCardPrioritizationAndFastNoiseDrop(t *testing.T) {
+func TestSinglePassTriagePrioritizesAllCards(t *testing.T) {
 	t.Parallel()
 	var (
 		mu             sync.Mutex
@@ -61,64 +61,10 @@ func TestBatchedJevCrossCardPrioritizationAndFastNoiseDrop(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
-			var decReq struct {
-				Questions map[string]any `json:"questions"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&decReq)
-			if _, hasDisp := decReq.Questions["disp_dg-hi"]; hasDisp {
-				mu.Lock()
-				decisionCalls++
-				mu.Unlock()
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"disp_dg-noise": map[string]any{
-						"choice":        "noise",
-						"confidence":    0.94,
-						"probabilities": map[string]float64{"noise": 0.94, "handled": 0.03, "fyi": 0.03},
-					},
-					"pri_dg-noise": map[string]any{
-						"choice":        "ignore",
-						"confidence":    0.92,
-						"probabilities": map[string]float64{"critical": 0.0, "high": 0.0, "medium": 0.02, "low": 0.08, "ignore": 0.90},
-					},
-					"disp_dg-cal-notice": map[string]any{
-						"choice":        "noise",
-						"confidence":    0.96,
-						"probabilities": map[string]float64{"noise": 0.96, "action": 0.04},
-					},
-					"pri_dg-cal-notice": map[string]any{
-						"choice":        "medium",
-						"confidence":    0.72,
-						"probabilities": map[string]float64{"critical": 0.05, "high": 0.15, "medium": 0.60, "low": 0.20, "ignore": 0.0},
-					},
-					"disp_dg-hi": map[string]any{
-						"choice":        "action",
-						"confidence":    0.88,
-						"probabilities": map[string]float64{"action": 0.88, "fyi": 0.12},
-					},
-					"pri_dg-hi": map[string]any{
-						"choice":        "critical",
-						"confidence":    0.84,
-						"probabilities": map[string]float64{"critical": 0.60, "high": 0.30, "medium": 0.10, "low": 0.0, "ignore": 0.0},
-					},
-					"disp_dg-lo": map[string]any{
-						"choice":        "action",
-						"confidence":    0.81,
-						"probabilities": map[string]float64{"action": 0.81, "fyi": 0.19},
-					},
-					"pri_dg-lo": map[string]any{
-						"choice":        "medium",
-						"confidence":    0.75,
-						"probabilities": map[string]float64{"critical": 0.0, "high": 0.20, "medium": 0.70, "low": 0.10, "ignore": 0.0},
-					},
-					"top_card": map[string]any{
-						"choice":        "dg-hi",
-						"confidence":    0.89,
-						"probabilities": map[string]float64{"dg-hi": 0.89, "dg-lo": 0.11},
-					},
-				},
-			})
+			mu.Lock()
+			decisionCalls++
+			mu.Unlock()
+			http.Error(w, "unexpected pre-scoring", http.StatusBadRequest)
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
 			if maybeHandleMockDigestSynthesis(w, r) {
 				return
@@ -147,7 +93,16 @@ func TestBatchedJevCrossCardPrioritizationAndFastNoiseDrop(t *testing.T) {
 			decs := make([]map[string]any, 0, len(payload.Cards))
 			for _, c := range payload.Cards {
 				chatSeenCards = append(chatSeenCards, c.ID)
+				if c.ID == "dg-noise" {
+					decs = append(decs, map[string]any{"id": c.ID, "action": "noise"})
+					continue
+				}
+				score := 55
+				if c.ID == "dg-hi" {
+					score = 90
+				}
 				decs = append(decs, map[string]any{
+					"priority_score":   score,
 					"id":               c.ID,
 					"action":           "direct_notify",
 					"channel":          "work",
@@ -191,7 +146,7 @@ func TestBatchedJevCrossCardPrioritizationAndFastNoiseDrop(t *testing.T) {
 	seed := []DigestItem{
 		{ID: "dg-noise", Category: "slack", SuggestedChannel: "general", Subject: "slack:C1:noise", Title: "Bot status ping", Summary: "Routine heartbeat", Severity: "info", Status: DigestStatusOpen, EventCount: 1, SettleUntil: past, UpdatedAt: formatTimerUTC(now.Add(-4 * time.Minute))},
 		{ID: "dg-cal-notice", Category: "calendar", TraceKey: "calendar:evt-9", SuggestedChannel: "general", Subject: "calendar:evt-9", Title: "Flight departure changed", Summary: "Gate changed to B14", Severity: "info", Status: DigestStatusOpen, EventCount: 1, SettleUntil: past, UpdatedAt: formatTimerUTC(now.Add(-3 * time.Minute))},
-		{ID: "dg-hi", Category: "github", SuggestedChannel: "work", Subject: "github:org/repo#9", Title: "Production approval ask", Summary: "Need deploy approval", Severity: "warn", Status: DigestStatusOpen, EventCount: 1, SettleUntil: past, UpdatedAt: formatTimerUTC(now.Add(-5 * time.Minute))},
+		{ID: "dg-hi", Category: "github", SuggestedChannel: "work", Subject: "github:org/repo#9", Title: "Production approval ask", Summary: "Need deploy approval", Severity: "error", Status: DigestStatusOpen, EventCount: 1, SettleUntil: past, UpdatedAt: formatTimerUTC(now.Add(-5 * time.Minute))},
 		{ID: "dg-lo", Category: "github", SuggestedChannel: "work", Subject: "github:org/repo#10", Title: "Follow-up docs PR", Summary: "Review wording", Severity: "warn", Status: DigestStatusOpen, EventCount: 1, SettleUntil: past, UpdatedAt: formatTimerUTC(now.Add(-1 * time.Minute))},
 	}
 	for _, it := range seed {
@@ -202,7 +157,7 @@ func TestBatchedJevCrossCardPrioritizationAndFastNoiseDrop(t *testing.T) {
 
 	st := eng.RunTriageSweep(t.Context(), now, TriageSweepOptions{Mode: "sweep"})
 	if st.NoiseCount != 1 || st.DirectNotifiedCount != 3 {
-		t.Fatalf("expected 1 fast-dropped noise and 3 notified cards, got %+v", st)
+		t.Fatalf("expected 1 noise and 3 notified cards, got %+v", st)
 	}
 
 	mu.Lock()
@@ -211,24 +166,16 @@ func TestBatchedJevCrossCardPrioritizationAndFastNoiseDrop(t *testing.T) {
 	gotModels := append([]string(nil), chatUsedModels...)
 	mu.Unlock()
 
-	if gotDecCalls != 1 {
-		t.Fatalf("expected 1 batched Decisions call, got %d", gotDecCalls)
-	}
-	for _, id := range gotSeen {
-		if id == "dg-noise" {
-			t.Fatalf("expected dg-noise fast-dropped before Stage 2, saw %v", gotSeen)
-		}
-	}
-	if !strings.Contains(strings.Join(gotSeen, ","), "dg-cal-notice") {
-		t.Fatalf("expected protected importantNotice dg-cal-notice to survive fast-drop, saw %v", gotSeen)
+	if gotDecCalls != 0 || len(gotSeen) != 4 {
+		t.Fatalf("unexpected pre-scores=%d or missing cards: %v", gotDecCalls, gotSeen)
 	}
 	if len(gotModels) != 1 || gotModels[0] != DefaultTriageBriefingSynthesisModel {
 		t.Fatalf("expected high-priority batch (>=75) to escalate synthesis model to %q, got %v", DefaultTriageBriefingSynthesisModel, gotModels)
 	}
 
 	noiseItem, _ := eng.store.GetDigestItem("dg-noise")
-	if noiseItem.Status != DigestStatusNoise || noiseItem.ReadSource != "jev_triage" {
-		t.Fatalf("expected dg-noise archived via jev_triage, got status=%s read_source=%s", noiseItem.Status, noiseItem.ReadSource)
+	if noiseItem.Status != DigestStatusNoise || noiseItem.ReadSource != "triage" {
+		t.Fatalf("expected dg-noise archived via triage, got status=%s read_source=%s", noiseItem.Status, noiseItem.ReadSource)
 	}
 
 	// Verify ListLiveBriefingItems orders higher priority_score ahead of newer-updated lower priority_score within same urgency tier.
@@ -249,7 +196,7 @@ func TestBatchedJevCrossCardPrioritizationAndFastNoiseDrop(t *testing.T) {
 		t.Fatalf("expected older high-priority dg-hi (%d) sorted before newer lower-priority dg-lo (%d): %+v", hiIdx, loIdx, live)
 	}
 	if live[hiIdx].PriorityScore < 85 {
-		t.Fatalf("expected dg-hi priority_score boosted from Jev probs + top_card, got %d", live[hiIdx].PriorityScore)
+		t.Fatalf("expected dg-hi priority_score from triage, got %d", live[hiIdx].PriorityScore)
 	}
 }
 
@@ -310,7 +257,7 @@ func TestTriageMergeIntoActiveBriefingUpdatesFieldsAndSemanticAutoClear(t *testi
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/api/v1"
 	cfg.APIKey = "sk-test"
-	cfg.Events.Triage.JevScoringEnabled = new(false)
+
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
@@ -365,16 +312,7 @@ func TestResearchBriefActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
-			// Used for post-worker Jev re-scoring.
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"pri_card": map[string]any{
-						"choice":        "critical",
-						"confidence":    0.91,
-						"probabilities": map[string]float64{"critical": 0.70, "high": 0.25, "medium": 0.05},
-					},
-				},
-			})
+			http.Error(w, "unexpected rescore", http.StatusBadRequest)
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
 			if maybeHandleMockDigestSynthesis(w, r) {
 				return
@@ -415,7 +353,7 @@ func TestResearchBriefActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/api/v1"
 	cfg.APIKey = "sk-test"
-	cfg.Events.Triage.JevScoringEnabled = new(false)
+
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
@@ -468,11 +406,6 @@ func TestResearchBriefActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 	}
 	_ = eng.store.FinishInbox(synthEv.ID, "done", "")
 
-	// Enable Jev for post-worker re-scoring when worker commits an update with custom next_check_minutes=45.
-	cfg.Events.Triage.JevScoringEnabled = new(true)
-	if _, err := eng.UpdateConfig(cfg, false); err != nil {
-		t.Fatal(err)
-	}
 	if _, cErr := eng.execCommitBriefingUpdates(t.Context(), map[string]any{
 		"updates": []map[string]any{
 			{
@@ -485,6 +418,7 @@ func TestResearchBriefActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 				"live_status":        "CI failed · recheck 45m",
 				"watch_condition":    "Wait for hotfix CI green",
 				"next_check_minutes": 45,
+				"priority_score":     91,
 			},
 		},
 	}, nil); cErr != nil {
@@ -493,7 +427,7 @@ func TestResearchBriefActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 
 	afterWorker, _ := eng.store.GetDigestItem("dg-res-1")
 	if afterWorker.PriorityScore < 85 || afterWorker.BriefingCheckCount != 1 {
-		t.Fatalf("expected Jev re-scored priority>=85 and check_count=1, got %+v", afterWorker)
+		t.Fatalf("expected worker updated priority>=85 and check_count=1, got %+v", afterWorker)
 	}
 
 	// Scheduler tick past next_check_at (50m later) with 0 open digests triggers briefing_recheck independently.
@@ -536,7 +470,7 @@ func TestResearchBriefActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 	}
 }
 
-func TestBriefingStarIntegrationWithJevWorkerAndBoard(t *testing.T) {
+func TestBriefingStarIntegrationWithWorkerAndBoard(t *testing.T) {
 	t.Parallel()
 
 	eng := openInboxTestEngine(t, &fakeDeps{})
@@ -585,18 +519,8 @@ func TestBriefingStarIntegrationWithJevWorkerAndBoard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var st TriageStatus
-	surviving := eng.applyJevFastNoiseDrop(
-		[]DigestItem{plainItem, flaggedItem},
-		map[string]jevCardScore{
-			"dg-star-drop": {Disposition: "noise", Confidence: 0.95, PriorityScore: 5, PriorityTier: "ignore"},
-			"dg-star-keep": {Disposition: "noise", Confidence: 0.95, PriorityScore: 70, PriorityTier: "high"},
-		},
-		nowISO,
-		&st,
-	)
-	if len(surviving) != 1 || surviving[0].ID != "dg-star-keep" || st.NoiseCount != 1 {
-		t.Fatalf("expected needs_reply STAR card protected from fast noise drop, got surviving=%+v status=%+v", surviving, st)
+	if cards := eng.buildTriageCardViews([]DigestItem{plainItem, flaggedItem}); len(cards) != 2 || cards[1]["brief"] == nil {
+		t.Fatalf("missing evidence for triage: %+v", cards)
 	}
 	if score := fallbackPriorityScoreForItem(flaggedItem, "fyi"); score != 70 {
 		t.Fatalf("expected needs_reply fallback priority=70, got %d", score)
@@ -644,9 +568,9 @@ func TestBriefingStarIntegrationWithJevWorkerAndBoard(t *testing.T) {
 		t.Fatalf("expected live briefing item with STAR brief and derived LiveStatus, got %+v", board.Items)
 	}
 
-	state := eng.buildJevBatchState(eng.Config(), []DigestItem{flaggedItem}, []DigestItem{boardActive}, "sweep")
+	state := buildActiveBriefingPromptViews([]DigestItem{boardActive})
 	rawState, _ := json.Marshal(state)
 	if !strings.Contains(string(rawState), `"brief_state":"needs_reply"`) || !strings.Contains(string(rawState), `"brief_detail":"Waiting on reply in C01234567"`) {
-		t.Fatalf("expected active_briefings STAR state attached to Jev state, got %s", rawState)
+		t.Fatalf("expected active_briefings STAR state attached to triage state, got %s", rawState)
 	}
 }

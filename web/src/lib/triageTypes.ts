@@ -31,10 +31,11 @@ export interface EventTriageConfig {
   model?: string;
   briefing_model?: string;
   briefing_synthesis_model?: string;
-  jev_scoring_enabled?: boolean;
 }
 
 export interface DigestBrief {
+  addressed_to?: string;
+  open_question?: string;
   situation?: string;
   task?: string;
   action?: string;

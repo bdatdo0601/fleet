@@ -212,7 +212,7 @@ func (e *Engine) buildConversationResolutionState(top Topic, binding TopicBindin
 		extMsgs = append(extMsgs, entry)
 	}
 
-	return map[string]any{
+	state := map[string]any{
 		"topic_id":              top.ID,
 		"topic_slug":            top.Slug,
 		"topic_title":           top.Title,
@@ -238,6 +238,12 @@ func (e *Engine) buildConversationResolutionState(top Topic, binding TopicBindin
 		},
 		"conversation_messages": extMsgs,
 	}
+	if ev.ID > 0 {
+		it := DigestItem{TraceKey: deriveEventTraceKey(ev), RawEvents: []DigestRawEvent{{RawEventID: ev.ID}}, Trusted: new(e.isBatchTrusted([]events.Event{ev}))}
+		it.history = e.loadHistory(it)
+		attachHistory(state, it)
+	}
+	return state
 }
 
 func buildConversationAmbiguityPrompt(

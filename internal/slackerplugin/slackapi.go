@@ -44,6 +44,7 @@ type SlackReaction struct {
 
 // SlackMessage represents one message from conversations.history or conversations.replies.
 type SlackMessage struct {
+	Files       []slackFile     `json:"files,omitempty"`
 	Type        string          `json:"type"`
 	User        string          `json:"user"`
 	Username    string          `json:"username,omitempty"`
@@ -85,6 +86,7 @@ type SlackChannelInfo struct {
 
 // EnrichedMessage represents a Slack message returned to agents for context gathering.
 type EnrichedMessage struct {
+	Files       []fileReference `json:"attachments,omitempty"`
 	ChannelID   string          `json:"channel_id,omitempty"`
 	ChannelName string          `json:"channel_name,omitempty"`
 	User        string          `json:"user,omitempty"`
@@ -100,6 +102,7 @@ type EnrichedMessage struct {
 
 // ReadMessagesOpts configures SlackClient.ReadMessages.
 type ReadMessagesOpts struct {
+	ExtractTS string
 	Account   AccountRuntime
 	Resolver  *IdentityResolver
 	ChannelID string
@@ -285,7 +288,11 @@ func (c *SlackClient) fetchReadMessagesRaw(ctx context.Context, userToken, chID,
 	if opts.Oldest != "" {
 		q.Set("oldest", opts.Oldest)
 	}
-	if opts.Latest != "" {
+	if opts.ExtractTS != "" {
+		q.Set("inclusive", "true")
+		q.Set("oldest", opts.ExtractTS)
+		q.Set("latest", opts.ExtractTS)
+	} else if opts.Latest != "" {
 		q.Set("latest", opts.Latest)
 	}
 	var resp struct {
@@ -325,7 +332,12 @@ func (c *SlackClient) enrichReadMessage(ctx context.Context, userToken, chID, ch
 			}
 		}
 	}
+	files := fileReferences(m.Files)
+	if opts.ExtractTS != "" && opts.ExtractTS == m.TS && len(files) > 0 {
+		c.extractScreenshot(ctx, userToken, m.Files, files)
+	}
 	return EnrichedMessage{
+		Files:       files,
 		ChannelID:   chID,
 		ChannelName: chName,
 		User:        m.User,

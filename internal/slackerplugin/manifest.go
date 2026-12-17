@@ -10,6 +10,7 @@ var manifestUserScopes = []string{
 	"reactions:read",
 	"reactions:write",
 	"channels:history",
+	"files:read",
 	"groups:history",
 	"im:history",
 	"mpim:history",

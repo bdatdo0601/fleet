@@ -33,21 +33,27 @@ Fleet routes operational, integration, and agent events through a unified, audit
    - **Unmatched events**: enter the Digest Generator (`digest`).
 3. Every ingress outcome appends an immutable row to `assistant_event_decisions` (`stage = "ingress"`).
 
-### 3. Zero-LLM Digest Generator (`internal/assistant/event_digest.go`, `digest_triage_store.go`)
+### 3. Digest staging and conversation history (`internal/assistant/event_digest.go`, `digest_triage_store.go`)
 
-1. Staging coalesces related events into `assistant_digest_items` by normalized `(category, channel, subject)` with zero LLM calls and links raw event IDs in `assistant_digest_events`.
+1. Staging groups events by exact conversation, mail thread, calendar event, PR, issue or agent session. Other events can use category and subject. Staging links raw event IDs in `assistant_digest_events` without calling a model.
 2. Trust propagation sets `trusted = false` whenever any coalesced raw event came from an untrusted source (`github:webhook`, plugins, webhooks).
 3. Coalescing bumps `event_count`, increments optimistic `revision`, recomputes `triage_tier` (`immediate` | `fast` | `bursty` | `low`), and updates `settle_until = min(now + tier.debounce, first_unreviewed_at + tier.max_wait)`.
+
+After the debounce interval, Fleet combines the latest six events with up to ten earlier events and the previous factual summary. It matches exact trace keys and separates trust levels. History provides context only. It does not increase event counts or reopen cleared cards. A new reply to a cleared thread goes through ingress rules.
+
+Digest synthesis records the objective, participants, attempts, results, recipient and open question. The same transaction saves the brief and the latest event ID in `assistant_trace_state`. Earlier completions cannot overwrite newer state. Research workers can record verified findings with their revision-checked updates. Digest retention also prunes conversation state.
 
 ### 4. EDF Priority Debounce Triage (`internal/assistant/event_triage.go`, `triage_dispatch.go`)
 
 1. A lightweight sweep loop runs **Earliest-Deadline-First (EDF)** debouncing across unsettled/ready `open` cards (`settle_until <= now`, expired/empty `hold_until`, `revision > reviewed_revision`). Legacy fixed-interval mode (`mode: "interval"`, `interval_minutes`) is removed.
 2. **CAS Concurrency Safety**: Sweeps snapshot `(id, revision)` before calling the Triage model and apply results with a compare-and-swap check on `revision` (`stale_conflicts_count` increments if new events arrive concurrently so updates are never silently overwritten).
-3. **Bounded Holds**: Deferrals increment `hold_count`. Exceeding `events.triage.max_holds` (default `4`, `1..20`) or `events.triage.max_hold_hours` (default `6`, `1..72`) forces a final decision (`direct_notify`, `investigate`, `handled`, or `noise`).
-4. **Dispositions**:
+3. Triage decides ownership, disposition and priority in one batch. It can request a read-only research check for missing evidence. Fleet no longer runs a separate scoring model before triage or after worker updates. The old `jev_scoring_enabled` setting has no effect.
+4. Deferrals increment `hold_count`. A sweep permits up to two deferrals. A scheduled briefing requires a decision.
+5. **Dispositions**:
    - `direct_notify` -> `notified`: 0-turn posting to a matched open topic or a per-channel `triage_briefing` card (merged within `briefing_merge_minutes`).
    - `investigate` -> `investigating`: opens/resumes a topic and enqueues an `event_batch` turn (`untrusted_event = !trusted`).
-   - `hold` -> keeps `open` with updated `hold_until` and `hold_count`.
+   - `research_brief` queues silent research and updates the live briefing.
+   - `defer` -> keeps `open` with updated `hold_until` and `hold_count`.
    - `handled` / `noise` -> closes silently.
 
 ### 5. Targeted HITL & 4 Tool Effect Classes (`internal/assistant/hitl.go`)

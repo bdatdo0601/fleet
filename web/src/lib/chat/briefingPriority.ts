@@ -135,6 +135,8 @@ export function decodeDigestBrief(raw: JsonValue | undefined) {
   const revision = getNumberProp(raw, 'revision', 0);
 
   return {
+    addressed_to: getStringProp(raw, 'addressed_to').trim() || undefined,
+    open_question: getStringProp(raw, 'open_question').trim() || undefined,
     situation: situation || undefined,
     task: task || undefined,
     action: action || undefined,

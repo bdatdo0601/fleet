@@ -52,11 +52,11 @@ func insertDigestRawEventsTx(tx *sql.Tx, digestID string, rawEvents []DigestRawE
 		}
 		res, err := tx.Exec(
 			`INSERT OR IGNORE INTO assistant_digest_events(
-				digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at, evidence_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			digestID, re.RawEventID, re.EventType, re.Source, re.Actor,
 			truncateText(re.Title, 200), truncateText(re.Summary, 400), events.SanitizeExternalWebURL(re.URL), cmp.Or(re.Severity, "info"),
-			boolToSQLInt(re.Trusted), truncateText(re.TrustSource, 160), cmp.Or(re.CreatedAt, registry.NowISO()),
+			boolToSQLInt(re.Trusted), truncateText(re.TrustSource, 160), cmp.Or(re.CreatedAt, registry.NowISO()), encodeEvidence(re.Evidence),
 		)
 		if err != nil {
 			return inserted, err
@@ -83,7 +83,7 @@ func findCoalesceTargetTx(tx *sql.Tx, item DigestItem, nowISO string) (DigestIte
 			return DigestItem{}, false, err
 		}
 	}
-	if item.Subject != "" && !sharedSubject(item.Subject) && !isScopedTrace(item.TraceKey) {
+	if item.Subject != "" && !sharedSubject(item.Subject) && !hasHistoryKey(item.TraceKey) {
 		existing, err := scanDigestItem(tx.QueryRow(
 			`SELECT `+digestSelectCols+` FROM assistant_digest_items
 			 WHERE read_at = '' AND status = 'open' AND category = ? AND subject = ?
@@ -473,6 +473,7 @@ func (s *Store) ListRecentBriefingDigestItems(channelID, sinceISO string, limit 
 
 // TriageDigestUpdate describes the outcome fields persisted for a digest item after a triage pass or user action.
 type TriageDigestUpdate struct {
+	Finding                 string
 	Status                  string
 	SuggestedChannel        string
 	EscalatedChannel        string
@@ -545,6 +546,9 @@ func (s *Store) CommitDigestTriageDecision(id string, expectedRevision int, upd 
 	}
 
 	applyDigestTriageFields(&cur, upd, ts)
+	if err := saveWorkerFinding(tx, &cur, upd, ts); err != nil {
+		return DigestItem{}, false, err
+	}
 	isReadTransition := applyDigestReadTransition(&cur, upd.ReadSource, ts)
 	cur.UpdatedAt = ts
 
@@ -597,6 +601,9 @@ func (s *Store) UpdateDigestItemTriage(id string, upd TriageDigestUpdate) (Diges
 func (s *Store) PruneOldDigestItems(cutoffISO string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, err := s.db.Exec(`DELETE FROM assistant_trace_state WHERE updated_at < ?`, cutoffISO); err != nil {
+		return err
+	}
 	if _, err := s.db.Exec(`DELETE FROM assistant_digest_events WHERE digest_id IN (SELECT id FROM assistant_digest_items WHERE updated_at < ?)`, cutoffISO); err != nil {
 		return err
 	}

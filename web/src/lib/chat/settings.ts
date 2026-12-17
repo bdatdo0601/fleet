@@ -153,7 +153,6 @@ function buildTriagePayload(
       model: form.evTriageModel.trim(),
       briefing_model: form.evTriageBriefingModel.trim(),
       briefing_synthesis_model: form.evTriageBriefingSynthesisModel.trim(),
-      jev_scoring_enabled: form.evTriageJevScoringEnabled,
     },
   };
 }

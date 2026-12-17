@@ -71,7 +71,7 @@ func matchesScopedTrace(ev events.Event, target string) bool {
 }
 
 func incompatibleTraces(a, b string) bool {
-	return (isScopedTrace(a) || isScopedTrace(b)) && a != b
+	return a != b && (isScopedTrace(a) || isScopedTrace(b) || hasHistoryKey(a) || hasHistoryKey(b))
 }
 
 func workspaceTrace(ev events.Event) string {

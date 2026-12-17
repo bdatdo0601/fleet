@@ -67,13 +67,11 @@ type EventTriageConfig struct {
 	DigestModel            string `json:"digest_model,omitempty"`
 	BriefingModel          string `json:"briefing_model,omitempty"`
 	BriefingSynthesisModel string `json:"briefing_synthesis_model,omitempty"`
-	JevScoringEnabled      *bool  `json:"jev_scoring_enabled,omitempty"`
 }
 
 // DefaultEventTriageConfig returns default settings for the EDF Digest-first Triage sweep.
 func DefaultEventTriageConfig() EventTriageConfig {
 	on := true
-	jevOn := true
 	respectQuiet := true
 	mergeMins := DefaultTriageBriefingMergeMins
 	return EventTriageConfig{
@@ -88,7 +86,6 @@ func DefaultEventTriageConfig() EventTriageConfig {
 		BriefingMergeMinutes:  &mergeMins,
 		RespectQuietHours:     &respectQuiet,
 		BriefingModel:         DefaultTriageBriefingModel,
-		JevScoringEnabled:     &jevOn,
 	}
 }
 
@@ -125,7 +122,6 @@ func normalizeEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 	t.DigestModel = strings.TrimSpace(t.DigestModel)
 	t.BriefingModel = cmp.Or(strings.TrimSpace(t.BriefingModel), DefaultTriageBriefingModel)
 	t.BriefingSynthesisModel = strings.TrimSpace(t.BriefingSynthesisModel)
-	t.JevScoringEnabled = cloneBoolPtr(t.JevScoringEnabled, def.JevScoringEnabled)
 	return t
 }
 

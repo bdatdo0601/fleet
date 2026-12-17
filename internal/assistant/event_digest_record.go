@@ -298,6 +298,7 @@ func (e *Engine) handlePendingDigestConversationUpdate(ctx context.Context, ev e
 		Category:          matched.Category,
 		SuggestedChannel:  matched.SuggestedChannel,
 		Subject:           matched.Subject,
+		TraceKey:          matched.TraceKey,
 		Title:             matched.Title,
 		Bullets:           []string{bullet},
 		EventIDs:          batchEventIDs([]events.Event{ev}),

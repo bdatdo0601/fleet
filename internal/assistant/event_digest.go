@@ -40,6 +40,7 @@ func normalizeDigestStatus(raw string) string {
 
 // DigestItem represents a coalesced background digest ledger entry surfaced in the Inbox modal for user review or escalation.
 type DigestItem struct {
+	history                 *conversationHistory
 	IgnoreStreamTarget      string              `json:"ignore_stream_target,omitempty"`
 	IgnoreItemTarget        string              `json:"ignore_item_target,omitempty"`
 	IgnoreSourceTarget      string              `json:"ignore_source_target,omitempty"`

@@ -430,13 +430,12 @@ func (e *Engine) decideTriageBatchWithFallback(
 	candTopics []map[string]any,
 	recentGroupKeys []string,
 	activeBriefings []DigestItem,
-	jevScores map[string]jevCardScore,
 	mode string,
 	now time.Time,
 	st *TriageStatus,
 ) (map[string]triageDecisionItem, bool) {
 	due = e.limitTriageRetryBatch(due)
-	decisions, llmErr := e.decideTriageBatchWithScores(ctx, rtCfg, tCfg, due, candTopics, recentGroupKeys, activeBriefings, jevScores, mode)
+	decisions, llmErr := e.decideTriageBatch(ctx, rtCfg, tCfg, due, candTopics, recentGroupKeys, activeBriefings, mode)
 	if llmErr == nil {
 		e.clearTriageRetryBackoff()
 		e.clearTriageRetryCounts(due)
@@ -444,7 +443,7 @@ func (e *Engine) decideTriageBatchWithFallback(
 	}
 	st.LastError = llmErr.Error()
 	if isRetryableTriageError(llmErr) {
-		failedModel := resolveTriageModelForBatch(rtCfg, tCfg, mode, maxJevPriorityScore(jevScores))
+		failedModel := resolveTriageModelForBatch(rtCfg, tCfg, mode, batchPriority(due))
 		due = e.deferTransientTriageBatch(due, now, failedModel, llmErr)
 		if len(due) == 0 {
 			e.setTriageRetryBackoff(now.Add(triageRetryBackoff), mode)
@@ -456,7 +455,6 @@ func (e *Engine) decideTriageBatchWithFallback(
 	}
 	e.clearTriageRetryBackoff()
 	decisions = fallbackTriageDecisions(due)
-	mergeJevScoresIntoDecisions(due, decisions, jevScores)
 	e.clearTriageRetryCounts(due)
 	return decisions, false
 }
@@ -524,16 +522,11 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	activeBriefings, _ := e.store.ListLiveBriefingItems(24)
 	e.hydrateDigestRawEvents(due)
 	due = e.enrichBriefingSlackDisplayNames(ctx, due)
+	e.prepareDigestEvidence(ctx, due)
 	due = e.synthesizeDueDigestBriefs(ctx, rtCfg, tCfg, due, nowISO)
-	jevScores, _ := e.preScoreTriageBatchWithJev(ctx, rtCfg, tCfg, due, activeBriefings, mode)
-	due = e.applyJevFastNoiseDrop(due, jevScores, nowISO, &st)
-	if len(due) == 0 {
-		return e.finishEmptyTriageSweep(ctx, now, nowISO, &st, true)
-	}
-
 	since24h := formatTimerUTC(now.UTC().Add(-triageTopicReopenWindow))
 	candMap, candTopics, recentGroupKeys := e.loadCandidateTriageTopics(25, since24h)
-	decisions, paused := e.decideTriageBatchWithFallback(ctx, rtCfg, tCfg, due, candTopics, recentGroupKeys, activeBriefings, jevScores, mode, now, &st)
+	decisions, paused := e.decideTriageBatchWithFallback(ctx, rtCfg, tCfg, due, candTopics, recentGroupKeys, activeBriefings, mode, now, &st)
 	if paused {
 		return st
 	}
@@ -588,6 +581,7 @@ func (e *Engine) buildTriageCardViews(due []DigestItem) []map[string]any {
 		if len(rawEvs) == 0 && e.store != nil {
 			rawEvs, _ = e.store.ListDigestRawEvents(it.ID)
 		}
+		attachHistory(entry, it)
 		prefs.annotate(entry, it, rawEvs)
 		if sample := buildTriageRawEventsSample(rawEvs); len(sample) > 0 {
 			entry["raw_events_sample"] = sample
@@ -607,7 +601,7 @@ func triageDecisionMaxTokens(cardCount int) int {
 	return min(max(2400, cardCount*200), 4096)
 }
 
-func (e *Engine) decideTriageBatchWithScores(
+func (e *Engine) decideTriageBatch(
 	ctx context.Context,
 	rtCfg Config,
 	tCfg EventTriageConfig,
@@ -615,7 +609,6 @@ func (e *Engine) decideTriageBatchWithScores(
 	candidateTopics []map[string]any,
 	recentGroupKeys []string,
 	activeBriefings []DigestItem,
-	jevScores map[string]jevCardScore,
 	mode string,
 ) (map[string]triageDecisionItem, error) {
 	if e.llm == nil {
@@ -624,14 +617,13 @@ func (e *Engine) decideTriageBatchWithScores(
 	if strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled {
 		return fallbackTriageDecisions(due), nil
 	}
-	model := resolveTriageModelForBatch(rtCfg, tCfg, mode, maxJevPriorityScore(jevScores))
+	model := resolveTriageModelForBatch(rtCfg, tCfg, mode, batchPriority(due))
 	if model == "" {
 		return fallbackTriageDecisions(due), nil
 	}
 
 	enriched := e.enrichBriefingSlackDisplayNames(ctx, due)
 	cardViews := e.buildTriageCardViews(enriched)
-	attachJevScoresToCardViews(cardViews, jevScores)
 
 	payload := map[string]any{
 		"mode":             mode,
@@ -679,11 +671,10 @@ func (e *Engine) decideTriageBatchWithScores(
 		}
 	}
 	for k, d := range parsed {
-		d.ActorType = ActorTypeJev
+		d.ActorType = ActorTypeLLM
 		d.ActorID = model
 		parsed[k] = d
 	}
-	mergeJevScoresIntoDecisions(due, parsed, jevScores)
 	return parsed, nil
 }
 

@@ -248,6 +248,10 @@ func (s *PluginServer) mcpReadMessages(ctx context.Context, caller mcpCaller, ar
 	query := strArg(args, "query")
 	threadTS := strArg(args, "thread_ts")
 	oldest := strArg(args, "oldest")
+	extractTS := strArg(args, "extract_ts")
+	if extractTS != "" && (!caller.IsAdmin || rawCh == "") {
+		return nil, newSlackerErr("Attachment extraction requires an admin and a channel", 403)
+	}
 	limit := intArg(args, "limit", 20)
 
 	if !caller.IsAdmin && strings.TrimSpace(rawCh) == "" {
@@ -284,6 +288,7 @@ func (s *PluginServer) mcpReadMessages(ctx context.Context, caller mcpCaller, ar
 		ThreadTS:  threadTS,
 		Query:     query,
 		Oldest:    oldest,
+		ExtractTS: extractTS,
 		Limit:     limit,
 	})
 	if err != nil {

@@ -27,6 +27,7 @@ type conversationReadReaction struct {
 }
 
 type conversationReadMessage struct {
+	Attachments []evidenceFile             `json:"attachments,omitempty"`
 	ChannelID   string                     `json:"channel_id,omitempty"`
 	ChannelName string                     `json:"channel_name,omitempty"`
 	User        string                     `json:"user,omitempty"`
@@ -360,21 +361,7 @@ func (e *Engine) handleIncomingConversationEvent(ctx context.Context, ev events.
 	}
 	matches, err := e.store.FindOngoingTopicsByConversation(incoming.Provider, incoming.Account, incoming.ChannelID, incoming.ThreadTS, incoming.LastTS)
 	if err != nil || len(matches) == 0 {
-		if e.handlePendingDigestConversationUpdate(ctx, ev, conv, now) {
-			return true
-		}
-		if isFollowUp {
-			_, _ = e.store.RecordEventDecision(EventDecision{
-				RawEventID: ev.ID,
-				Stage:      DecisionStageIngress,
-				Outcome:    IngressSinkNoise,
-				ActorType:  ActorTypeSystem,
-				ActorID:    "conversation_reconcile",
-				Reason:     "conversation_followup_unmatched",
-				ChannelID:  "general",
-			})
-		}
-		return isFollowUp
+		return e.handleUnboundConversation(ctx, ev, conv, now)
 	}
 
 	seenTopics := make(map[string]bool, len(matches))
@@ -539,4 +526,26 @@ func latestConversationMessageTS(snap conversationReadSnapshot, seedTS string) s
 		}
 	}
 	return latest
+}
+
+func (e *Engine) handleUnboundConversation(ctx context.Context, ev events.Event, conv conversationPayload, now time.Time) bool {
+	isFollowUp := isConversationFollowUpSignal(conv.Signal)
+	if e.handlePendingDigestConversationUpdate(ctx, ev, conv, now) {
+		return true
+	}
+	if conv.Signal == "reply" && e.store.hasClosedConversation(deriveEventTraceKey(ev)) {
+		return false
+	}
+	if isFollowUp {
+		_, _ = e.store.RecordEventDecision(EventDecision{
+			RawEventID: ev.ID,
+			Stage:      DecisionStageIngress,
+			Outcome:    IngressSinkNoise,
+			ActorType:  ActorTypeSystem,
+			ActorID:    "conversation_reconcile",
+			Reason:     "conversation_followup_unmatched",
+			ChannelID:  "general",
+		})
+	}
+	return isFollowUp
 }
