@@ -132,6 +132,7 @@ func validateFastPathSpawnTarget(
 	fleet composerFleetSnapshot,
 	prefill *ComposerSpawnPrefill,
 	kind string,
+	allowLighthouse bool,
 ) (ComposerFastPathResult, bool) {
 	modal := func(reason string) ComposerFastPathResult {
 		return ComposerFastPathResult{
@@ -142,14 +143,14 @@ func validateFastPathSpawnTarget(
 			ModalPrefill: prefill,
 		}
 	}
-	if fleet.LighthouseDevice != "" && strings.EqualFold(prefill.Device, fleet.LighthouseDevice) {
+	if !allowLighthouse && fleet.LighthouseDevice != "" && strings.EqualFold(prefill.Device, fleet.LighthouseDevice) {
 		return modal("Lighthouse spawns require confirmation"), false
 	}
 	if prefill.Device != "" && !slices.Contains(fleet.OnlineDevices, prefill.Device) {
 		return modal(fmt.Sprintf("Device %q is not online", prefill.Device)), false
 	}
 	onlyLighthouse := len(fleet.OnlineDevices) == 1 && fleet.LighthouseDevice != "" && strings.EqualFold(fleet.OnlineDevices[0], fleet.LighthouseDevice)
-	if len(fleet.OnlineDevices) == 0 || onlyLighthouse {
+	if len(fleet.OnlineDevices) == 0 || (!allowLighthouse && onlyLighthouse) {
 		return modal("No online workstation device available"), false
 	}
 	return ComposerFastPathResult{}, true
@@ -179,7 +180,52 @@ func (e *Engine) executeSpawnFastPath(
 
 	fleet := e.collectComposerFleetSnapshot()
 	args, prefill := e.buildFastPathSpawnPrefill(ctx, cfg, fleet, req, content)
-	if rejected, ok := validateFastPathSpawnTarget(fleet, prefill, req.Kind); !ok {
+	return e.runSpawnWithPrefill(ctx, cfg, ch, req, fleet, prefill, args.Name, content, false)
+}
+
+func (e *Engine) executeSpawnFastPathWithArgs(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	req ComposerFastPathRequest,
+	prompt, sessionName string,
+	confirmed bool,
+) (ComposerFastPathResult, error) {
+	if e.deps == nil {
+		return ComposerFastPathResult{
+			Handled:  false,
+			Kind:     req.Kind,
+			Fallback: "modal",
+			Reason:   "Agent runtime unavailable",
+			ModalPrefill: &ComposerSpawnPrefill{
+				Device:   req.Device,
+				Harness:  cmp.Or(req.Harness, "claude"),
+				RepoPath: req.RepoPath,
+				Prompt:   cmp.Or(prompt, req.Content),
+			},
+		}, nil
+	}
+	fleet := e.collectComposerFleetSnapshot()
+	prefill := &ComposerSpawnPrefill{
+		Device:   strings.TrimSpace(req.Device),
+		Harness:  cmp.Or(normalizeFastPathHarness(req.Harness), "claude"),
+		RepoPath: strings.TrimSpace(req.RepoPath),
+		Prompt:   cmp.Or(strings.TrimSpace(prompt), req.Content),
+	}
+	return e.runSpawnWithPrefill(ctx, cfg, ch, req, fleet, prefill, sessionName, cmp.Or(req.Content, prefill.Prompt), confirmed)
+}
+
+func (e *Engine) runSpawnWithPrefill(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	req ComposerFastPathRequest,
+	fleet composerFleetSnapshot,
+	prefill *ComposerSpawnPrefill,
+	sessionName, content string,
+	confirmed bool,
+) (ComposerFastPathResult, error) {
+	if rejected, ok := validateFastPathSpawnTarget(fleet, prefill, req.Kind, confirmed); !ok {
 		return rejected, nil
 	}
 
@@ -187,7 +233,7 @@ func (e *Engine) executeSpawnFastPath(
 		Harness:  prefill.Harness,
 		Device:   prefill.Device,
 		RepoPath: prefill.RepoPath,
-		Name:     args.Name,
+		Name:     sessionName,
 		Prompt:   prefill.Prompt,
 		Policy:   "auto",
 	}

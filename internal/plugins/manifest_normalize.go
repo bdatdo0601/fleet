@@ -119,6 +119,7 @@ func normalizeManifest(m Manifest) Manifest {
 	}
 	m.Observability = normalizeObservabilityConfig(m.Observability)
 	m.Prerequisites = normalizeManifestPrerequisites(m.Prerequisites)
+	m.Actions = normalizeManifestActions(m.Name, m.Actions)
 	return m
 }
 
@@ -196,4 +197,36 @@ func normalizeManifestEvents(in *EventsConfig) *EventsConfig {
 		ev.Stream = &norm
 	}
 	return &ev
+}
+
+func normalizeManifestActions(pluginName string, in []ActionManifest) []ActionManifest {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]ActionManifest, 0, len(in))
+	for _, a := range in {
+		a.ID = strings.ToLower(strings.TrimSpace(a.ID))
+		if a.ID != "" && !strings.Contains(a.ID, ".") && pluginName != "" {
+			a.ID = pluginName + "." + a.ID
+		}
+		a.Label = strings.TrimSpace(a.Label)
+		a.Description = strings.TrimSpace(a.Description)
+		a.Trigger = strings.TrimSpace(a.Trigger)
+		a.UIDSL = strings.TrimSpace(a.UIDSL)
+		a.TargetKind = cmp.Or(strings.ToLower(strings.TrimSpace(a.TargetKind)), "mcp")
+		a.TargetRef = strings.TrimSpace(a.TargetRef)
+		a.ExecutionPolicy = cmp.Or(strings.ToLower(strings.TrimSpace(a.ExecutionPolicy)), "confirm")
+		a.TranscriptMode = cmp.Or(strings.ToLower(strings.TrimSpace(a.TranscriptMode)), "compact_log")
+		if len(a.Examples) > 0 {
+			exs := make([]string, 0, len(a.Examples))
+			for _, ex := range a.Examples {
+				if trimmed := strings.TrimSpace(ex); trimmed != "" {
+					exs = append(exs, trimmed)
+				}
+			}
+			a.Examples = exs
+		}
+		out = append(out, a)
+	}
+	return out
 }

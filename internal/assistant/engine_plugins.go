@@ -86,6 +86,7 @@ func (e *Engine) ReloadPlugins(ctx context.Context) error {
 		if e.mcp != nil {
 			e.mcp.Reload(MergePluginManifestMCPServers(e.Config().MCPServers, snap.Plugins))
 		}
+		e.syncPluginActionsFromSnapshot(ctx, snap)
 		e.notifyInboxReload()
 		e.NotifyCatalogChanged()
 	}

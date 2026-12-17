@@ -152,6 +152,7 @@ sandbox = _NamespaceProxy("sandbox")
 skill = _NamespaceProxy("skill")
 custom = _NamespaceProxy("custom")
 custom_admin = _NamespaceProxy("custom_admin")
+action_admin = _NamespaceProxy("action_admin")
 config = _NamespaceProxy("config")
 mcp_admin = _NamespaceProxy("mcp_admin")
 mcp = _MCPNamespaceProxy()
@@ -191,6 +192,7 @@ def _main():
         "skill": skill,
         "custom": custom,
         "custom_admin": custom_admin,
+        "action_admin": action_admin,
         "config": config,
         "mcp_admin": mcp_admin,
         "mcp": mcp,
@@ -344,6 +346,7 @@ export const sandbox = makeNamespace("sandbox");
 export const skill = makeNamespace("skill");
 export const custom = makeNamespace("custom");
 export const custom_admin = makeNamespace("custom_admin");
+export const action_admin = makeNamespace("action_admin");
 export const config = makeNamespace("config");
 export const mcp_admin = makeNamespace("mcp_admin");
 export const creds = makeNamespace("creds");

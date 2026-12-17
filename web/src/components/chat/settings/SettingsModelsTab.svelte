@@ -39,6 +39,11 @@
           <input {id} type="text" bind:value={form.decisionModel} />
         {/snippet}
       </Field>
+      <Field label="Extraction Model (off = Fast)">
+        {#snippet children(id)}
+          <input {id} type="text" placeholder="cloudflare/clairic" bind:value={form.extractionModel} />
+        {/snippet}
+      </Field>
       <Field label="Observer / Reflector Model">
         {#snippet children(id)}
           <input {id} type="text" bind:value={form.observerModel} />

@@ -68,7 +68,7 @@ func buildTypeScriptRunnerScript(shimRelImport, userCode string) string {
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "import { ToolError, tools, fleet, vault, host, sandbox, skill, custom, custom_admin, config, mcp_admin, mcp, creds, timer, ui, util, ARGS, __writeResult } from %q;\n", shimRelImport)
+	fmt.Fprintf(&b, "import { ToolError, tools, fleet, vault, host, sandbox, skill, custom, custom_admin, action_admin, config, mcp_admin, mcp, creds, timer, ui, util, ARGS, __writeResult } from %q;\n", shimRelImport)
 	for _, imp := range imports {
 		b.WriteString(imp)
 		b.WriteByte('\n')

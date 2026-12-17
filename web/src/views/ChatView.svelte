@@ -274,15 +274,15 @@
     onMergeTopicsBatch: (srcs, dst) => topicActions.mergeTopicsBatchAction(s, actionCb, srcs, dst),
     onMoveTopicChannel: (t, ch) => topicActions.moveTopicChannelAction(s, actionCb, t, ch),
     onPatchTopicStatus: (t, st) => chatActions.patchTopicAction(s, actionCb, t.id, { status: st }, t.channel_id),
-    onTidyTopics: async () => {
-      await topicActions.tidyTopicsAction(actionCb);
-    },
+    onTidyTopics: () => topicActions.tidyTopicsAction(actionCb).then(() => undefined),
     onCancelRun: () => maps.streamCtrl?.cancelStreamRun(visibleStreams[0]?.key || s.focusedTopicID, s.focusedTopicID),
     onOpenSchedules: openJobsModal,
     onOpenSpawnModal: openSpawnSessionModal,
+    onOpenActionPopover: (popover) => composerRef?.openActionPopover(popover),
     onClearTopicFocus: () => setFocusedTopic(''),
     onToast: (msg, level) => appStore.toast(msg, level),
     getEmbedContext: () => activeEmbedCtx,
+    getTimezone: () => Intl.DateTimeFormat().resolvedOptions().timeZone || '',
   });
 
   let prevSub = untrack(() => sub);
@@ -498,6 +498,7 @@
       onSend={(draft) => chatSend.sendChatDraft(draft)}
       onSendPrompt={(prompt) => chatSend.sendChatDraft(null, prompt)}
       onRunFastPath={(draft, fp) => chatSend.runComposerFastPath(draft, fp)}
+      onExecuteActionForm={(popover, data) => chatSend.submitComposerActionForm(popover, data)}
       onSwitchChannel={(targetCh) => doNavigate(`#chat/${encodeURIComponent(targetCh)}`)}
       onQuickGrant={() => void chatSend.sendChatDraft(null, '/grant 30m')}
       onCancelRun={() => maps.streamCtrl?.cancelStreamRun(visibleStreams[0]?.key || s.focusedTopicID, s.focusedTopicID)}

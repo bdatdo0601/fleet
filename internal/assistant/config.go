@@ -26,6 +26,7 @@ const (
 	DefaultFastModel        = "anthropic/claude-haiku-5.5"
 	DefaultFrontierModel    = "openai/gpt-6.2-sol"
 	DefaultDecisionModel    = "typesafe/jev-1.16"
+	DefaultExtractionModel  = "cloudflare/clairic"
 	DefaultObserverModel    = "meta/muse-ember"
 	DefaultObserveTokens    = 3000
 	DefaultObserverIdleMins = 30
@@ -121,6 +122,7 @@ type ModelConfig struct {
 	Fast        string            `json:"fast"`
 	Frontier    string            `json:"frontier"`
 	Decision    string            `json:"decision"`
+	Extraction  string            `json:"extraction,omitempty"`
 	Observer    string            `json:"observer"`
 	Reflector   string            `json:"reflector"`
 	UI          string            `json:"ui,omitempty"`
@@ -477,6 +479,7 @@ func DefaultConfig() Config {
 			Fast:        DefaultFastModel,
 			Frontier:    DefaultFrontierModel,
 			Decision:    DefaultDecisionModel,
+			Extraction:  DefaultExtractionModel,
 			Observer:    DefaultObserverModel,
 			Reflector:   DefaultObserverModel,
 			Aliases:     DefaultAliases(),

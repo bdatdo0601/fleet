@@ -21,8 +21,10 @@
     replyTarget: ComposerReplyTarget | null;
     channelTopics: readonly TopicRecord[];
     autocompleteOpen: boolean;
+    preparingForm?: boolean;
     onSelectTopicOverride: (override: ComposerAssistTopicOverride | null) => void;
     onRunFastPath: (fp: ComposerFastPathHint) => void;
+    onOpenForm?: (fp: ComposerFastPathHint) => void;
     onReviewOverlap: (peer: ComposerOption, task?: string) => void;
     onDismissFastPath: () => void;
     onToggleModelTier: () => void;
@@ -42,8 +44,10 @@
     replyTarget,
     channelTopics,
     autocompleteOpen,
+    preparingForm = false,
     onSelectTopicOverride,
     onRunFastPath,
+    onOpenForm = undefined,
     onReviewOverlap,
     onDismissFastPath,
     onToggleModelTier,
@@ -252,7 +256,9 @@
         {nudges}
         {autocompleteOpen}
         disabled={submitDisabled}
+        {preparingForm}
         onRun={onRunFastPath}
+        {onOpenForm}
         onDismiss={onDismissFastPath}
         {onPickSlotOption}
       />

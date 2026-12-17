@@ -8,12 +8,25 @@
     nudges: ComposerNudge[];
     autocompleteOpen: boolean;
     disabled: boolean;
+    preparingForm?: boolean;
     onRun: (action: ComposerFastPathHint) => void;
     onDismiss: () => void;
     onPickSlotOption: (kind: string, option: ComposerOption) => void;
+    onOpenForm?: (action: ComposerFastPathHint) => void;
   }
 
-  let { action, nudges, autocompleteOpen, disabled, onRun, onDismiss, onPickSlotOption }: Props = $props();
+  let {
+    action,
+    nudges,
+    autocompleteOpen,
+    disabled,
+    preparingForm = false,
+    onRun,
+    onDismiss,
+    onPickSlotOption,
+    onOpenForm = undefined,
+  }: Props = $props();
+
   let open = $state(false);
   let picker = $state<HTMLDivElement>();
   let trigger = $state<HTMLButtonElement>();
@@ -112,6 +125,27 @@
         </div>
       {/if}
     </div>
+  {/if}
+  {#if action.has_form && onOpenForm}
+    <button
+      type="button"
+      class={`${segment} shrink-0`}
+      data-action-form-trigger="true"
+      aria-label="Open action form"
+      title="Review or fill action inputs"
+      disabled={disabled || preparingForm}
+      onclick={() => onOpenForm(action)}
+    >
+      {#if preparingForm}
+        <span
+          aria-hidden="true"
+          class="size-3 rounded-full border-2 border-current border-r-transparent motion-safe:animate-spin"
+        ></span>
+        <span>Preparing…</span>
+      {:else}
+        <span>Form</span>
+      {/if}
+    </button>
   {/if}
   <button
     type="button"

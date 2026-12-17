@@ -78,6 +78,7 @@ export interface AssistantConfig {
     fast?: string;
     frontier?: string;
     decision?: string;
+    extraction?: string;
     observer?: string;
     reflector?: string;
     ui?: string;
@@ -206,6 +207,7 @@ export interface SettingsFormState {
   fastModel: string;
   frontierModel: string;
   decisionModel: string;
+  extractionModel: string;
   observerModel: string;
   uiModel: string;
   observerThresholdTokens: string;

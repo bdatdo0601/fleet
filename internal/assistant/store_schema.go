@@ -376,6 +376,63 @@ CREATE TABLE IF NOT EXISTS assistant_read_receipts (
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_read_receipts_channel
   ON assistant_read_receipts(channel_id, read_at DESC);
+
+CREATE TABLE IF NOT EXISTS assistant_actions (
+  seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  id                  TEXT NOT NULL UNIQUE,
+  source              TEXT NOT NULL DEFAULT 'custom',
+  plugin_name         TEXT NOT NULL DEFAULT '',
+  enabled             INTEGER NOT NULL DEFAULT 1,
+  label               TEXT NOT NULL,
+  description         TEXT NOT NULL DEFAULT '',
+  trigger_text        TEXT NOT NULL,
+  examples_json       TEXT NOT NULL DEFAULT '[]',
+  examples_text       TEXT NOT NULL DEFAULT '',
+  when_json           TEXT NOT NULL DEFAULT '{}',
+  input_schema_json   TEXT NOT NULL DEFAULT '{}',
+  extract_fields_json TEXT NOT NULL DEFAULT '{}',
+  ui_dsl              TEXT NOT NULL DEFAULT '',
+  target_kind         TEXT NOT NULL,
+  target_ref          TEXT NOT NULL,
+  execution_policy    TEXT NOT NULL DEFAULT 'confirm',
+  transcript_mode     TEXT NOT NULL DEFAULT 'compact_log',
+  content_sha256      TEXT NOT NULL DEFAULT '',
+  approved_by         TEXT NOT NULL DEFAULT '',
+  embedding           BLOB,
+  embedding_model     TEXT NOT NULL DEFAULT '',
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_actions_source
+  ON assistant_actions(source, plugin_name, enabled);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS assistant_actions_fts USING fts5(
+  id,
+  label,
+  description,
+  trigger_text,
+  examples_text,
+  content='assistant_actions',
+  content_rowid='seq',
+  tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS actions_ai AFTER INSERT ON assistant_actions BEGIN
+  INSERT INTO assistant_actions_fts(rowid, id, label, description, trigger_text, examples_text)
+  VALUES (new.seq, new.id, new.label, new.description, new.trigger_text, new.examples_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS actions_ad AFTER DELETE ON assistant_actions BEGIN
+  INSERT INTO assistant_actions_fts(assistant_actions_fts, rowid, id, label, description, trigger_text, examples_text)
+  VALUES ('delete', old.seq, old.id, old.label, old.description, old.trigger_text, old.examples_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS actions_au AFTER UPDATE OF id, label, description, trigger_text, examples_text ON assistant_actions BEGIN
+  INSERT INTO assistant_actions_fts(assistant_actions_fts, rowid, id, label, description, trigger_text, examples_text)
+  VALUES ('delete', old.seq, old.id, old.label, old.description, old.trigger_text, old.examples_text);
+  INSERT INTO assistant_actions_fts(rowid, id, label, description, trigger_text, examples_text)
+  VALUES (new.seq, new.id, new.label, new.description, new.trigger_text, new.examples_text);
+END;
 `
 
 func migrateOutboxSchema(db *sql.DB) error {

@@ -645,3 +645,48 @@ func TestManifestWikiValidationAndNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestActionsValidationAndNormalization(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	srcRoot := t.TempDir()
+
+	valid := `{
+  "name": "reminders-app",
+  "version": "1.0.0",
+  "actions": [
+    {
+      "id": "add_item",
+      "label": "Add Reminder",
+      "trigger": "Add a task to Apple Reminders",
+      "examples": ["remind me to buy milk"],
+      "target_ref": "mcp.reminders-app.create_reminder"
+    }
+  ]
+}`
+	inst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "reminders-app", valid, false))
+	if err != nil {
+		t.Fatalf("expected valid action manifest to install, got %v", err)
+	}
+	if len(inst.Manifest.Actions) != 1 {
+		t.Fatalf("expected 1 action, got %+v", inst.Manifest.Actions)
+	}
+	act := inst.Manifest.Actions[0]
+	if act.ID != "reminders-app.add_item" || act.TargetKind != "mcp" || act.ExecutionPolicy != "confirm" || act.TranscriptMode != "compact_log" {
+		t.Fatalf("unexpected normalized action: %+v", act)
+	}
+
+	invalid := []string{
+		`{"name":"a1","version":"1.0.0","actions":[{"id":"bad id!","label":"L","trigger":"T","target_ref":"mcp.a1.t"}]}`,
+		`{"name":"a2","version":"1.0.0","actions":[{"id":"ok","label":"L","trigger":"T","target_ref":"mcp.a2.t"},{"id":"ok","label":"L2","trigger":"T2","target_ref":"mcp.a2.t2"}]}`,
+		`{"name":"a3","version":"1.0.0","actions":[{"id":"ok","label":"L","trigger":"T","target_kind":"shell","target_ref":"x"}]}`,
+		`{"name":"a4","version":"1.0.0","actions":[{"id":"ok","label":"L","trigger":"T","execution_policy":"always","target_ref":"mcp.a4.t"}]}`,
+		`{"name":"a5","version":"1.0.0","actions":[{"id":"ok","label":"","trigger":"T","target_ref":"mcp.a5.t"}]}`,
+	}
+	for i, raw := range invalid {
+		dir := writeSamplePluginDir(t, srcRoot, "inv-act-"+string(rune('a'+i)), raw, false)
+		if _, err := Install(stateDir, dir); err == nil {
+			t.Fatalf("expected invalid actions manifest #%d to fail: %s", i, raw)
+		}
+	}
+}

@@ -45,6 +45,12 @@ type DecisionQuestion = openrouter.DecisionQuestion
 // DecisionAnswer captures the returned top choice and probabilities.
 type DecisionAnswer = openrouter.DecisionAnswer
 
+// ExtractionFieldSpec specifies one typed field for OpenRouter's Extractions API (Clairic).
+type ExtractionFieldSpec = openrouter.ExtractionFieldSpec
+
+// ExtractionAnswer captures a typed extracted field value, null probability, confidence, and source span.
+type ExtractionAnswer = openrouter.ExtractionAnswer
+
 const (
 	minCompleteTextMaxTokens      = openrouter.MinCompleteTextMaxTokens
 	maxCompleteTextLengthRetryCap = openrouter.MaxCompleteTextLengthRetryCap
@@ -54,13 +60,15 @@ func toOpenRouterConfig(cfg Config) openrouter.Config {
 	local := normalizeLocalLLMConfig(cfg.LocalLLM)
 	routing := normalizeRoutingConfig(cfg.Routing)
 	return openrouter.Config{
-		APIKey:           cfg.APIKey,
-		BaseURL:          cfg.BaseURL,
-		DefaultChatModel: concreteDefaultChat(cfg),
-		DecisionModel:    cfg.Models.Decision,
-		DecisionTimeout:  time.Duration(routing.DecisionTimeoutMS) * time.Millisecond,
-		ZDR:              cfg.ZDR,
-		DataCollection:   cfg.DataCollection,
+		APIKey:            cfg.APIKey,
+		BaseURL:           cfg.BaseURL,
+		DefaultChatModel:  concreteDefaultChat(cfg),
+		DecisionModel:     cfg.Models.Decision,
+		DecisionTimeout:   time.Duration(routing.DecisionTimeoutMS) * time.Millisecond,
+		ExtractionModel:   cfg.Models.Extraction,
+		ExtractionTimeout: time.Duration(routing.DecisionTimeoutMS) * time.Millisecond,
+		ZDR:               cfg.ZDR,
+		DataCollection:    cfg.DataCollection,
 		LocalLLM: openrouter.LocalLLMConfig{
 			Enabled:   local.Enabled,
 			BaseURL:   local.BaseURL,
@@ -134,4 +142,8 @@ func (c *openRouterClient) Decide(ctx context.Context, cfg Config, input string,
 
 func (c *openRouterClient) DecideState(ctx context.Context, cfg Config, state map[string]any, questions []DecisionQuestion) (map[string]DecisionAnswer, error) {
 	return c.client().DecideState(ctx, toOpenRouterConfig(cfg), state, questions)
+}
+
+func (c *openRouterClient) ExtractFields(ctx context.Context, cfg Config, state any, fields map[string]ExtractionFieldSpec) (map[string]ExtractionAnswer, error) {
+	return c.client().ExtractFields(ctx, toOpenRouterConfig(cfg), state, fields)
 }

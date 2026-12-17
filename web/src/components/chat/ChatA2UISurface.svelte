@@ -20,6 +20,7 @@
   import {
     getObjectProp,
     isObjectLike,
+    isString,
     type JsonObject,
     type JsonValue,
     readJsonObject,
@@ -39,6 +40,11 @@
     actionState?: WidgetActionState;
     nowMs?: number;
     onAction?: (prompt: string, meta?: { label?: string; button_id?: string }) => void;
+    onSubmitData?: (
+      eventName: string,
+      data: JsonObject,
+      meta?: { label?: string; button_id?: string }
+    ) => void;
     rootOverride?: string;
     sharedDataModel?: JsonObject;
     scopeItem?: JsonValue;
@@ -51,6 +57,7 @@
     actionState = undefined,
     nowMs = Date.now(),
     onAction = undefined,
+    onSubmitData = undefined,
     rootOverride = undefined,
     sharedDataModel = undefined,
     scopeItem = undefined,
@@ -133,45 +140,92 @@
     rootOverride ? "" : findDuplicateTitleID(byID, rootID, title),
   );
 
-  function triggerButton(id: string, comp: A2UIComponent, itemScope: JsonValue | undefined) {
-    if (!(onAction && actionView.interactive)) {
-      return;
+  function resolveEventSubmissionData(
+    compAction: A2UIComponent["action"],
+    model: JsonObject,
+    itemScope: JsonValue | undefined
+  ) {
+    const baseData = clonePlain(model);
+    const actObj = isObjectLike(compAction) ? readJsonObject(toJsonValue(compAction)) : null;
+    const evObj = actObj ? (getObjectProp(actObj, "event") ?? actObj) : null;
+    const rawName = evObj ? evObj.name : compAction;
+    const eventName = isString(rawName) ? rawName.trim() : "";
+    const ctxObj = evObj ? getObjectProp(evObj, "context") : null;
+
+    if (ctxObj) {
+      for (const [k, rawVal] of Object.entries(ctxObj)) {
+        const resolved = resolveA2UIValue(rawVal, model, itemScope);
+
+        if (resolved !== undefined) {
+          baseData[k] = resolved;
+        }
+      }
     }
 
-    const model = getDataModel();
+    return { actObj, eventName, data: baseData };
+  }
+
+  function emitButtonAction(
+    id: string,
+    comp: A2UIComponent,
+    model: JsonObject,
+    itemScope: JsonValue | undefined
+  ) {
     const labelText = scalarText(resolveA2UIValue(comp.label ?? comp.text, model, itemScope)).trim();
+    const { actObj, eventName, data } = resolveEventSubmissionData(comp.action, model, itemScope);
+
+    if (onSubmitData) {
+      onSubmitData(eventName || id, data, {
+        label: labelText || eventName || id,
+        button_id: id,
+      });
+
+      return actObj;
+    }
+
     const prompt = formatA2UIActionPrompt(comp.action, model, itemScope) || labelText;
 
-    if (!prompt) {
+    if (onAction && prompt) {
+      onAction(prompt, {
+        label: labelText || prompt,
+        button_id: id,
+      });
+    }
+
+    return actObj;
+  }
+
+  function scheduleSubmittedFlash(id: string) {
+    submittedButtons = { ...submittedButtons, [id]: true };
+    const existing = resetTimers.get(id);
+
+    if (existing) {
+      clearTimeout(existing);
+    }
+
+    const timer = setTimeout(() => {
+      resetTimers.delete(id);
+      const next = { ...submittedButtons };
+      delete next[id];
+      submittedButtons = next;
+    }, 1400);
+
+    resetTimers.set(id, timer);
+  }
+
+  function triggerButton(id: string, comp: A2UIComponent, itemScope: JsonValue | undefined) {
+    if (!((onAction || onSubmitData) && actionView.interactive)) {
       return;
     }
 
-    onAction(prompt, {
-      label: labelText || prompt,
-      button_id: id,
-    });
-    const actObj = isObjectLike(comp.action) ? readJsonObject(toJsonValue(comp.action)) : null;
+    const actObj = emitButtonAction(id, comp, getDataModel(), itemScope);
 
     const hasEventAction = Boolean(
       actObj && (getObjectProp(actObj, "event") || getObjectProp(actObj, "context") || actObj.event || actObj.context),
     );
 
     if (hasEventAction && !comp.child) {
-      submittedButtons = { ...submittedButtons, [id]: true };
-      const existing = resetTimers.get(id);
-
-      if (existing) {
-        clearTimeout(existing);
-      }
-
-      const timer = setTimeout(() => {
-        resetTimers.delete(id);
-        const next = { ...submittedButtons };
-        delete next[id];
-        submittedButtons = next;
-      }, 1400);
-
-      resetTimers.set(id, timer);
+      scheduleSubmittedFlash(id);
     }
   }
 
@@ -246,6 +300,7 @@
       actionState,
       nowMs,
       onAction,
+      onSubmitData,
       rootOverride: String(comp.contentChild),
       sharedDataModel: model,
       scopeItem: itemScope,
@@ -256,7 +311,7 @@
   const nodeCtx = $derived<A2UISurfaceContext>({
     byID,
     duplicateTitleID,
-    hasActionHandler: Boolean(onAction),
+    hasActionHandler: Boolean(onAction || onSubmitData),
     disabled: !actionView.interactive,
     actionView,
     getDataModel,

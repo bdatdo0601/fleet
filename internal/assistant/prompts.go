@@ -413,12 +413,12 @@ func buildSelfModPromptSection(codeMode string, customTools []CustomToolSummary)
 		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`), and backend ARE `fleet`. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet.spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
 		b.WriteString("- Behavior: edit `_agent/SOUL.md` or `_skills/<name>/SKILL.md` (`vault.write`, `skill.write`).\n")
 		b.WriteString("- Settings/MCP/Alerts: `config.get`/`config.update`, `config.alerts`, `mcp_admin.*`, `fleet.events_trace`, `fleet.events_mute` (read `self-extension`/`credentials-and-mcp`).\n")
-		b.WriteString("- Custom tools (`_tools/`): `custom_admin.write(...)` -> hot-reloaded `custom.<name>(...)` in `code_exec` (SHA-256 verified).\n")
+		b.WriteString("- Custom tools & actions: `custom_admin.write` (`_tools/`, SHA-256), `action_admin.write`/`test` (composer quick actions).\n")
 	} else {
 		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`), and backend ARE `fleet`. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet_spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
 		b.WriteString("- Behavior: edit `_agent/SOUL.md` or `_skills/<name>/SKILL.md` (`vault_write`, `skill_write`).\n")
 		b.WriteString("- Settings/MCP/Alerts: `assistant_config_get`/`assistant_config_update`, `assistant_config_alerts`, `mcp_*`, `fleet_events_trace`, `fleet_events_mute` (read `self-extension`/`credentials-and-mcp`).\n")
-		b.WriteString("- Custom tools (`_tools/`): `custom_tool_write` -> hot-reloaded `custom.<name>` inside Seatbelt Code Mode (SHA-256 verified).\n")
+		b.WriteString("- Custom tools & actions: `custom_tool_write` (`_tools/`, SHA-256), `action_write`/`action_test` (composer quick actions).\n")
 	}
 	var pending []string
 	for _, ct := range customTools {

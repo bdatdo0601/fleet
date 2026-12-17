@@ -46,14 +46,16 @@ type LocalLLMConfig struct {
 
 // Config holds the target endpoint, credentials, and provider routing options for OpenRouter requests.
 type Config struct {
-	APIKey           string
-	BaseURL          string
-	DefaultChatModel string
-	DecisionModel    string
-	DecisionTimeout  time.Duration
-	ZDR              bool
-	DataCollection   string
-	LocalLLM         LocalLLMConfig
+	APIKey            string
+	BaseURL           string
+	DefaultChatModel  string
+	DecisionModel     string
+	DecisionTimeout   time.Duration
+	ExtractionModel   string
+	ExtractionTimeout time.Duration
+	ZDR               bool
+	DataCollection    string
+	LocalLLM          LocalLLMConfig
 }
 
 // ToolSpec defines an OpenAI-compatible function tool schema.
@@ -165,4 +167,24 @@ func (a DecisionAnswer) Prob(key string) float64 {
 		return 1.0
 	}
 	return 0
+}
+
+// ExtractionFieldSpec specifies one typed field for OpenRouter's Extractions API (Clairic).
+type ExtractionFieldSpec struct {
+	Type          string  `json:"type"` // text|number|date|time|datetime|duration|list|estimate|forecast
+	Instructions  string  `json:"instructions,omitempty"`
+	Items         string  `json:"items,omitempty"`
+	Unit          string  `json:"unit,omitempty"`
+	Decimals      int     `json:"decimals,omitempty"`
+	NullThreshold float64 `json:"null_threshold,omitempty"`
+}
+
+// ExtractionAnswer captures a typed extracted field value, null probability, confidence, and source span.
+type ExtractionAnswer struct {
+	Field      string  `json:"field"`
+	Type       string  `json:"type,omitempty"`
+	Value      any     `json:"value,omitempty"`
+	Confidence float64 `json:"confidence,omitempty"`
+	PNull      float64 `json:"p_null,omitempty"`
+	Span       []int   `json:"span,omitempty"`
 }

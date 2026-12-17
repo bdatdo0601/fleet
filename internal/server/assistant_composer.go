@@ -48,4 +48,36 @@ func registerAssistantComposerRoutes(
 		writeJSON(w, http.StatusOK, res)
 		return nil
 	}))
+	mux.HandleFunc("GET /v1/assistant/composer/actions", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		actions, err := eng.ListComposerActions(r.Context())
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"actions": actions})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/composer/actions/prepare", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req assistant.ActionPrepareRequest
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		res, err := eng.PrepareComposerAction(r.Context(), req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/composer/actions/execute", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req assistant.ActionExecuteRequest
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		res, err := eng.ExecuteComposerAction(r.Context(), req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
 }
