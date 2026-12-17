@@ -233,7 +233,7 @@ func TestDecideStateRejectsUnsupportedQuestionTypeLocally(t *testing.T) {
 	var recs []telemetry.InferenceCall
 	cli := NewClient()
 	cli.OnCall = func(rec telemetry.InferenceCall) { recs = append(recs, rec) }
-	cfg := Config{APIKey: "sk-test", BaseURL: srv.URL + "/api/v1", DecisionModel: "typesafe/jev-1.14", DecisionTimeout: time.Second}
+	cfg := Config{APIKey: "sk-test", BaseURL: srv.URL + "/api/v1", DecisionModel: "typesafe/jev-1.16", DecisionTimeout: time.Second}
 	_, err := cli.DecideState(t.Context(), cfg, map[string]any{"k": "v"}, []DecisionQuestion{
 		{ID: "alert_level", Type: "choice", Options: []string{"silent", "notify"}},
 		{ID: "primary_factor", Type: "text", Instructions: "why?"},

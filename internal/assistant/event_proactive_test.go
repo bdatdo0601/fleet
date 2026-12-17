@@ -1609,7 +1609,7 @@ func TestAppendSilentTopicNoteDedupeAndCleanEventTopicTitles(t *testing.T) {
 		"topic_title":   buildEventTopicTitle([]events.Event{{Type: "github.pr.opened", Title: "PR #109 opened (bdatdo0601/fleet)"}}),
 		"topic_summary": buildEventTopicSummary([]events.Event{{Type: "github.pr.opened", Title: "PR #109 opened (bdatdo0601/fleet)"}}),
 	}
-	tid, title, _, _, _ := eng.resolveChatOrNonChatTopic(t.Context(), eng.Config(), *ch, InboxEvent{Source: "event_batch"}, payload, "Proactive Event Batch (1 events)", 0)
+	tid, title, _ := eng.resolveChatOrNonChatTopic(t.Context(), eng.Config(), *ch, InboxEvent{Source: "event_batch"}, payload, "Proactive Event Batch (1 events)", 0)
 	if tid == "" || strings.Contains(title, "[event_batch]") || strings.Contains(title, "Proactive Event Batch") {
 		t.Fatalf("expected clean initial topic title for event_batch, got id=%q title=%q", tid, title)
 	}

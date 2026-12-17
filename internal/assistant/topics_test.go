@@ -297,8 +297,15 @@ func TestSmartContinueCrossRefsAndConcurrentChannelTopics(t *testing.T) {
 	releaseOnce.Do(func() { close(releaseTopic1) })
 	waitMsgs(2)
 
-	// Test Smart-Continue routing onto Topic 2 ("second turn on flight").
-	if _, _, err := eng.EnqueueUserMessage("general", "second turn on flight", ""); err != nil {
+	// Test Smart-Continue routing onto Topic 2 ("second turn on flight") via pre-send ComposerAssist.
+	assistRes, aErr := eng.ComposerAssist(t.Context(), ComposerAssistRequest{Channel: "general", Draft: "second turn on flight"})
+	if aErr != nil {
+		t.Fatal(aErr)
+	}
+	if assistRes.Topic == nil || assistRes.Topic.TopicID == "" {
+		t.Fatalf("expected ComposerAssist to route second turn onto flight topic, got %+v", assistRes.Topic)
+	}
+	if _, _, err := eng.EnqueueUserMessageWithTopic("general", "second turn on flight", UserMessageOptions{TopicID: assistRes.Topic.TopicID}); err != nil {
 		t.Fatal(err)
 	}
 	waitMsgs(1)
@@ -680,12 +687,12 @@ func TestClassifyTurnRichContextSmartContinueBiasAndAutoRefs(t *testing.T) {
 	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topRecent.ID, Role: "user", Content: "Find hotels in Shibuya"})
 	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topRecent.ID, Role: "assistant", Content: "Should I pick option A or option B?"})
 
-	ch, _ := eng.store.GetChannel("general")
-	ongoing, _ := eng.store.ListTopics("general", 1, false)
-
-	res1 := eng.classifyTurnWithTopicsAndBriefings(t.Context(), eng.Config(), *ch, "option B please", ongoing, nil, false, false)
-	if res1.TopicID != topRecent.ID {
-		t.Fatalf("expected weak new_topic on short answer to stay on %s, got %q", topRecent.ID, res1.TopicID)
+	res1, err := eng.ComposerAssist(t.Context(), ComposerAssistRequest{Channel: "general", Draft: "option B please"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.Topic == nil || res1.Topic.TopicID != topRecent.ID {
+		t.Fatalf("expected weak new_topic on short answer to stay on %s, got %+v", topRecent.ID, res1.Topic)
 	}
 	stMap, _ := sawState.Load().(map[string]any)
 	rawOngoing, _ := stMap["ongoing_topics"].([]any)
@@ -702,9 +709,12 @@ func TestClassifyTurnRichContextSmartContinueBiasAndAutoRefs(t *testing.T) {
 	}
 
 	mode.Store("auto_refs")
-	res2 := eng.classifyTurnWithTopicsAndBriefings(t.Context(), eng.Config(), *ch, "check stays for those travel dates", ongoing, nil, false, false)
-	if res2.TopicID != topRecent.ID || len(res2.ReferencedTopicIDs) != 1 || res2.ReferencedTopicIDs[0] != topOld.ID {
-		t.Fatalf("expected primary=%s with auto secondary ref=%s, got %+v", topRecent.ID, topOld.ID, res2)
+	res2, err := eng.ComposerAssist(t.Context(), ComposerAssistRequest{Channel: "general", Draft: "check stays for those travel dates"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Topic == nil || res2.Topic.TopicID != topRecent.ID || len(res2.Topic.ReferencedTopicIDs) != 1 || res2.Topic.ReferencedTopicIDs[0] != topOld.ID {
+		t.Fatalf("expected primary=%s with auto secondary ref=%s, got %+v", topRecent.ID, topOld.ID, res2.Topic)
 	}
 }
 
@@ -760,7 +770,15 @@ func TestCompoundAskAutoSplitParallelAndIsolated(t *testing.T) {
 	sub := eng.Subscribe()
 	defer eng.Unsubscribe(sub)
 
-	parentMsg, _, err := eng.EnqueueUserMessage("general", "Check Tokyo flights for June and also renew the home TLS certificate", "")
+	promptText := "Check Tokyo flights for June and also renew the home TLS certificate"
+	assistRes, err := eng.ComposerAssist(t.Context(), ComposerAssistRequest{Channel: "general", Draft: promptText})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assistRes.Topic == nil || !assistRes.Topic.IsCompoundSplit {
+		t.Fatalf("expected pre-send ComposerAssist to detect compound split, got %+v", assistRes.Topic)
+	}
+	parentMsg, _, err := eng.EnqueueUserMessageWithTopic("general", promptText, UserMessageOptions{SplitCompound: true})
 	if err != nil {
 		t.Fatal(err)
 	}

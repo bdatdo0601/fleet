@@ -17,7 +17,9 @@ import type {
 
 export interface SpawnInitialOptions {
   device?: string;
+  harness?: string;
   repo_path?: string;
+  prompt?: string;
 }
 
 export async function openAgentInspectModal(

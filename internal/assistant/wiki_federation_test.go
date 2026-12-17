@@ -215,7 +215,7 @@ func TestJevWikiRouterAndMultiLabelQuerySelection(t *testing.T) {
 	cfg := eng.Config()
 	cfg.APIKey = "test-key"
 	cfg.BaseURL = openRouterSrv.URL + "/api/v1"
-	cfg.Models.Decision = "typesafe/jev-1.14"
+	cfg.Models.Decision = "typesafe/jev-1.16"
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}

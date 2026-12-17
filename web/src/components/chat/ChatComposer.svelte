@@ -7,6 +7,14 @@
     type SandboxMode,
   } from '../../lib/chat/composer';
   import {
+    type ComposerAssistState,
+    type ComposerFastPathHint,
+    createComposerAssistController,
+    createInitialAssistState,
+    resolveEffectiveDeliveryMode,
+    resolveEffectiveFastPath,
+  } from '../../lib/chat/composerAssist';
+  import {
     bindComposerWindowEvents,
     buildComposerClientContext,
     buildComposerReplyTarget,
@@ -27,9 +35,10 @@
   import type { TopicRecord } from '../../lib/chat/topics';
   import { appStore } from '../../lib/stores/app.svelte';
   import type { ChatMessage } from '../../lib/types';
-  import SvgIcon from '../SvgIcon.svelte';
   import ChatComposerActionsMenu from './ChatComposerActionsMenu.svelte';
+  import ChatComposerAssistBar from './ChatComposerAssistBar.svelte';
   import ChatComposerAutocomplete from './ChatComposerAutocomplete.svelte';
+  import ChatComposerSubmitButtons from './ChatComposerSubmitButtons.svelte';
   import ChatLocationModal from './ChatLocationModal.svelte';
   import ChatVaultPickerModal, { type ImportedFileItem } from './ChatVaultPickerModal.svelte';
 
@@ -49,11 +58,17 @@
     hasActiveRun?: boolean;
     canSteerActiveRun?: boolean;
     cancellingRun?: boolean;
+    selectedModel?: string;
+    hasVaultGrant?: boolean;
+    activeRunHeadline?: string;
     replyTarget?: ReplyTarget | null;
     activityStrip?: Snippet;
     onSend?: (draft: ComposerDraftState) => Promise<void> | void;
     onSendPrompt?: (promptText: string) => Promise<void> | void;
     onCancelRun?: () => Promise<void> | void;
+    onRunFastPath?: (draft: ComposerDraftState, fp: ComposerFastPathHint) => Promise<void> | void;
+    onSwitchChannel?: (channelId: string, draftText: string) => void;
+    onQuickGrant?: () => void;
     onBeforeOpenActionsMenu?: () => void;
     onWorkspaceMutated?: () => void;
     onFocusInput?: () => void;
@@ -71,11 +86,17 @@
     hasActiveRun = false,
     canSteerActiveRun = false,
     cancellingRun = false,
+    selectedModel = '',
+    hasVaultGrant = false,
+    activeRunHeadline = '',
     replyTarget = $bindable<ReplyTarget | null>(null),
     activityStrip,
     onSend,
     onSendPrompt,
     onCancelRun,
+    onRunFastPath,
+    onSwitchChannel,
+    onQuickGrant,
     onBeforeOpenActionsMenu,
     onWorkspaceMutated,
     onFocusInput,
@@ -103,6 +124,7 @@
   const showSteerActions = $derived(Boolean(canSteerActiveRun && hasDraftContent && !showCancelPrimary));
 
   let locState = $state<ChatLocationState | null>(null);
+  let assistState = $state<ComposerAssistState>(createInitialAssistState());
 
   const locCtrl = untrack(() =>
     createChatLocationController({
@@ -121,7 +143,19 @@
     })
   );
 
+  const assistCtrl = untrack(() =>
+    createComposerAssistController({
+      onStateChange: (next) => {
+        assistState = next;
+      },
+      onWarmLocation: () => {
+        void locCtrl.acquireQuickLocationForSend();
+      },
+    })
+  );
+
   const currentLocState = $derived(locState ?? locCtrl.getState());
+  const deliveryPref = $derived(assistState.response?.delivery?.mode ?? 'steer');
 
   const uploadMgr = createComposerUploadManager({
     getChannel: () => activeChannel,
@@ -186,6 +220,7 @@
     }
 
     acRef?.hide();
+    assistCtrl.reset();
     void tick().then(resizeComposer);
   }
 
@@ -215,10 +250,63 @@
     }
   }
 
-  async function submitSend(deliveryMode?: 'steer' | 'queue') {
+  async function submitSend(deliveryMode?: 'steer' | 'queue', cancelBeforeSend = false) {
     if (!isEventsFeed) {
-      const mode = deliveryMode ?? (canSteerActiveRun ? 'steer' : 'queue');
-      await onSend?.({ ...getDraftState(), deliveryMode: mode });
+      const assist = assistCtrl.getSendOverrides(focusedTopicId);
+
+      if (cancelBeforeSend) {
+        assist.cancelBeforeSend = true;
+      }
+
+      const mode = resolveEffectiveDeliveryMode(
+        canSteerActiveRun,
+        assistState.response?.delivery,
+        deliveryMode
+      );
+
+      const draft: ComposerDraftState = { ...getDraftState(), deliveryMode: mode, assist };
+      assistCtrl.reset();
+      await onSend?.(draft);
+    }
+  }
+
+  async function handleRunFastPath(fp: ComposerFastPathHint) {
+    if (isEventsFeed) {
+      return;
+    }
+
+    const assist = assistCtrl.getSendOverrides(focusedTopicId);
+    assist.fastPath = fp;
+    const mode = resolveEffectiveDeliveryMode(canSteerActiveRun, assistState.response?.delivery);
+    const draft: ComposerDraftState = { ...getDraftState(), deliveryMode: mode, assist };
+    assistCtrl.reset();
+
+    if (onRunFastPath) {
+      await onRunFastPath(draft, fp);
+    } else {
+      await onSend?.(draft);
+    }
+  }
+
+  function handleTabAssist() {
+    const fp = resolveEffectiveFastPath(assistState);
+
+    if (!fp) {
+      return false;
+    }
+
+    void handleRunFastPath(fp);
+
+    return true;
+  }
+
+  function handleSwitchChannelChip(targetChannel: string) {
+    const text = rawText;
+    resetInputState(false);
+
+    if (targetChannel) {
+      saveComposerDraft(targetChannel, text);
+      onSwitchChannel?.(targetChannel, text);
     }
   }
 
@@ -279,9 +367,37 @@
       prevChannel = ch;
       actionsMenuOpen = false;
       acRef?.hide();
+      assistCtrl.reset();
       rawText = feed ? '' : loadComposerDraft(ch);
       void tick().then(resizeComposer);
     }
+  });
+
+  $effect(() => {
+    const fileNames: string[] = [];
+
+    for (const f of pendingFiles) {
+      if (f.name) {
+        fileNames.push(f.name);
+      }
+    }
+
+    assistCtrl.schedule({
+      channel: activeChannel,
+      draft: rawText,
+      focusedTopicId,
+      replyToId: replyTarget?.msgId || 0,
+      pendingFileCount: pendingFiles.length,
+      pendingFileNames: fileNames,
+      hasActiveRun,
+      canSteerActiveRun,
+      activeRunHeadline,
+      selectedModel,
+      sandboxMode,
+      locationActive: currentLocState.button.active,
+      hasVaultGrant,
+      isEventsFeed,
+    });
   });
 
   $effect(() => {
@@ -305,13 +421,11 @@
   onDestroy(() => {
     stopVoiceRecording();
     uploadMgr.abort();
+    assistCtrl.dispose();
   });
 
   const CIRCLE_BTN_CLS =
     'btn btn-sm flex-none h-[38px] min-h-[38px] min-w-[38px] rounded-full whitespace-nowrap max-[768px]:h-10 max-[768px]:min-h-10';
-
-  const PILL_ACTION_CLS =
-    'btn btn-sm flex-none h-[38px] min-h-[38px] px-[15px] rounded-full font-semibold whitespace-nowrap max-[768px]:h-10 max-[768px]:min-h-10 max-[480px]:w-10 max-[480px]:min-w-10 max-[480px]:p-0';
 </script>
 
 <section
@@ -328,6 +442,27 @@
       {isEventsFeed}
       getCaretPos={() => inputEl?.selectionStart ?? rawText.length}
       onApply={applyDraftText}
+    />
+
+    <ChatComposerAssistBar
+      {assistState}
+      {rawText}
+      {focusedTopicId}
+      {replyTarget}
+      {channelTopics}
+      autocompleteOpen={acRef?.isOpen() ?? false}
+      onSelectTopicOverride={(ov) => assistCtrl.setTopicOverride(ov)}
+      onRunFastPath={(fp) => void handleRunFastPath(fp)}
+      onDismissFastPath={() => assistCtrl.dismissFastPath()}
+      onToggleModelTier={() => assistCtrl.toggleModelTier()}
+      onAttachFile={() => fileInputEl?.click()}
+      onOpenLocation={() => locCtrl.openLocationModal('')}
+      onQuickGrant={() => onQuickGrant?.()}
+      onForceSandbox={() => {
+        sandboxMode = 'force';
+      }}
+      onSwitchChannel={handleSwitchChannelChip}
+      onPickSlotOption={(kind, opt) => assistCtrl.applySlotOption(kind, opt)}
     />
 
     <ChatComposerActionsMenu
@@ -429,69 +564,20 @@
         onclick={() => acRef?.updateFromCaret()}
         onfocus={() => onFocusInput?.()}
         onpaste={handlePaste}
-        onkeydown={(ev) => routeComposerKeydown(ev, acRef, () => void submitSend())}
+        onkeydown={(ev) => routeComposerKeydown(ev, acRef, () => void submitSend(), handleTabAssist)}
       ></textarea>
 
-      {#if showCompactCancel}
-        <button
-          type="button"
-          class={`${CIRCLE_BTN_CLS} btn-danger px-[10px]`}
-          disabled={cancellingRun}
-          title="Cancel active run"
-          aria-label="Cancel active run"
-          onclick={() => void onCancelRun?.()}
-        >
-          ■
-        </button>
-      {/if}
-
-      {#if showCancelPrimary}
-        <button
-          type="button"
-          class={`${PILL_ACTION_CLS} btn-danger`}
-          disabled={cancellingRun || isEventsFeed}
-          title="Cancel active run"
-          aria-label="Cancel active run"
-          onclick={() => void onCancelRun?.()}
-        >
-          <SvgIcon paths={['M6 6h12v12H6z']} className="w-[15px] h-[15px] flex-none" />
-          <span class="max-[480px]:hidden">{cancellingRun ? 'Stopping…' : 'Stop'}</span>
-        </button>
-      {:else if showSteerActions}
-        <button
-          type="button"
-          class={`${CIRCLE_BTN_CLS} btn-ghost px-[11px] font-medium text-text-soft`}
-          disabled={isEventsFeed}
-          title="Queue message after active run"
-          aria-label="Queue message"
-          onclick={() => void submitSend('queue')}
-        >
-          Queue
-        </button>
-        <button
-          type="button"
-          class={`${PILL_ACTION_CLS} btn-primary`}
-          disabled={isEventsFeed}
-          title="Steer active run at next step"
-          aria-label="Steer active run"
-          onclick={() => void submitSend('steer')}
-        >
-          <SvgIcon paths={['M12 19V5', 'M5 12l7-7 7 7']} className="w-[15px] h-[15px] flex-none" />
-          <span class="max-[480px]:hidden">Steer</span>
-        </button>
-      {:else}
-        <button
-          type="button"
-          class={`${PILL_ACTION_CLS} btn-primary`}
-          disabled={isEventsFeed}
-          title="Send message"
-          aria-label="Send message"
-          onclick={() => void submitSend()}
-        >
-          <SvgIcon paths={['M12 19V5', 'M5 12l7-7 7 7']} className="w-[15px] h-[15px] flex-none" />
-          <span class="max-[480px]:hidden">Send</span>
-        </button>
-      {/if}
+      <ChatComposerSubmitButtons
+        {isEventsFeed}
+        {hasActiveRun}
+        {cancellingRun}
+        {showCompactCancel}
+        {showCancelPrimary}
+        {showSteerActions}
+        {deliveryPref}
+        {onCancelRun}
+        onSubmitSend={(mode, cancelFirst) => void submitSend(mode, cancelFirst)}
+      />
     </div>
   </div>
 </section>

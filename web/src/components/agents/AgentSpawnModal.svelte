@@ -62,13 +62,13 @@
       .map(([d, dc]) => `${d}:${dc.workspace_dir}`),
   );
 
-  let harness = $state("claude");
+  let harness = $state(untrack(() => initial?.harness || "claude"));
   let backend = $state("auto");
   let policy = $state("");
   let strategy = $state("");
   let repoPath = $state(untrack(() => initial?.repo_path || ""));
   let name = $state("");
-  let prompt = $state("");
+  let prompt = $state(untrack(() => initial?.prompt || ""));
   let selectedDevices = $state<string[]>([]);
   let initializedDevices = $state(false);
   let spawning = $state(false);

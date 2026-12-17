@@ -1,0 +1,526 @@
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type composerTestDeps struct {
+	*fakeDeps
+	mu          sync.Mutex
+	providers   any
+	agents      any
+	paths       any
+	inspectResp any
+	followUps   []map[string]any
+	spawnHook   func(SpawnAgentRequest) (SpawnAgentResult, error)
+}
+
+func (d *composerTestDeps) ListProviders() (any, error) {
+	if d.providers != nil {
+		return d.providers, nil
+	}
+	return d.fakeDeps.ListProviders()
+}
+
+func (d *composerTestDeps) ListAgents(device, repo, harness, state string, includeStale bool) (any, error) {
+	if d.agents != nil {
+		return d.agents, nil
+	}
+	return d.fakeDeps.ListAgents(device, repo, harness, state, includeStale)
+}
+
+func (d *composerTestDeps) ListPaths(device, query string, limit int) (any, error) {
+	if d.paths != nil {
+		return d.paths, nil
+	}
+	return d.fakeDeps.ListPaths(device, query, limit)
+}
+
+func (d *composerTestDeps) InspectAgent(target string) (any, error) {
+	if d.inspectResp != nil {
+		return d.inspectResp, nil
+	}
+	return d.fakeDeps.InspectAgent(target)
+}
+
+func (d *composerTestDeps) FollowUpAgent(ctx context.Context, fromChannel, to, message, mode string) (any, error) {
+	d.mu.Lock()
+	d.followUps = append(d.followUps, map[string]any{"from": fromChannel, "to": to, "message": message, "mode": mode})
+	d.mu.Unlock()
+	return d.fakeDeps.FollowUpAgent(ctx, fromChannel, to, message, mode)
+}
+
+func (d *composerTestDeps) SpawnAgent(ctx context.Context, req SpawnAgentRequest) (SpawnAgentResult, error) {
+	if d.spawnHook != nil {
+		return d.spawnHook(req)
+	}
+	return d.fakeDeps.SpawnAgent(ctx, req)
+}
+
+func TestDecisionModelUpgradesToJev116(t *testing.T) {
+	t.Parallel()
+	if DefaultDecisionModel != "typesafe/jev-1.16" {
+		t.Fatalf("expected DefaultDecisionModel=typesafe/jev-1.16, got %q", DefaultDecisionModel)
+	}
+	cfg := NormalizeConfig(Config{
+		BaseURL: DefaultOpenRouterURL,
+		ZDR:     true,
+		Models:  ModelConfig{Decision: "typesafe/jev-1.14"},
+	})
+	if cfg.Models.Decision != "typesafe/jev-1.16" {
+		t.Fatalf("expected jev-1.14 to auto-upgrade to typesafe/jev-1.16, got %q", cfg.Models.Decision)
+	}
+}
+
+func TestComposerAssistBatchedSingleCallAndWarmup(t *testing.T) {
+	t.Parallel()
+
+	var mcpInitHits atomic.Int32
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			mcpInitHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{}, "serverInfo": map[string]any{"name": "github-warm"}},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"tools": []any{}},
+			})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	var decideCalls atomic.Int32
+	var seenModel string
+	var sawQuestionIDs []string
+	var targetTopicID string
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/alpha/decisions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			Model     string                    `json:"model"`
+			Questions map[string]map[string]any `json:"questions"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		seenModel = body.Model
+		sawQuestionIDs = sawQuestionIDs[:0]
+		for id, q := range body.Questions {
+			typ, _ := q["type"].(string)
+			switch typ {
+			case "noul", "choice", "score", "box":
+			default:
+				http.Error(w, "invalid_union", http.StatusBadRequest)
+				return
+			}
+			sawQuestionIDs = append(sawQuestionIDs, id)
+		}
+		decideCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"target_topic":            map[string]any{"type": "choice", "choice": targetTopicID, "confidence": 0.91},
+				"needs_frontier":          map[string]any{"type": "noul", "noul": 0.87},
+				"is_compound_multi_topic": map[string]any{"type": "noul", "noul": 0.12},
+				"fast_path":               map[string]any{"type": "choice", "choice": "spawn_session", "confidence": 0.92},
+				"delivery_mode":           map[string]any{"type": "choice", "choice": "queue", "confidence": 0.88},
+				"missing_slot":            map[string]any{"type": "choice", "choice": "file_missing", "confidence": 0.84},
+				"needs_location":          map[string]any{"type": "noul", "noul": 0.81},
+				"needs_vault_grant":       map[string]any{"type": "noul", "noul": 0.83},
+				"needs_sandbox":           map[string]any{"type": "noul", "noul": 0.86},
+				"target_channel":          map[string]any{"type": "choice", "choice": "work", "confidence": 0.89},
+				"target_device":           map[string]any{"type": "choice", "choice": "laptop", "confidence": 0.93},
+				"target_harness":          map[string]any{"type": "choice", "choice": "codex", "confidence": 0.90},
+				"target_repo":             map[string]any{"type": "choice", "choice": "~/workspace/fleet", "confidence": 0.91},
+				"warm_mcp_server":         map[string]any{"type": "choice", "choice": "github_warm", "confidence": 0.85},
+			},
+		})
+	}))
+	defer llmSrv.Close()
+
+	deps := &composerTestDeps{
+		fakeDeps: &fakeDeps{lhWorker: LighthouseWorkerStatus{Device: "mini", WorkerOnline: true}},
+		providers: map[string]any{
+			"nodes": []map[string]any{
+				{"device": "laptop", "online": true},
+				{"device": "mini", "online": true},
+			},
+		},
+		agents: []map[string]any{
+			{"session_id": "laptop:codex:111", "name": "auth-worker", "device": "laptop", "repo": "fleet", "harness": "codex", "state": "working", "live": true},
+		},
+		paths: []map[string]any{
+			{"repo": "fleet", "path": "/Users/dat/workspace/fleet", "tilde_path": "~/workspace/fleet"},
+			{"repo": "docs", "path": "/Users/dat/workspace/docs", "tilde_path": "~/workspace/docs"},
+		},
+	}
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	_, _ = eng.store.UpsertChannel("work", "#work", "Work repos and builds", "")
+	top, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Auth Cleanup", Slug: "auth-cleanup"})
+	targetTopicID = top.ID
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = llmSrv.URL + "/api/v1"
+	cfg.Sandbox.Enabled = true
+	cfg.MCPServers = []MCPServerConfig{{
+		Name:     "github_warm",
+		URL:      mcpSrv.URL,
+		Enabled:  true,
+		LoadMode: MCPLoadModeOnDemand,
+	}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := eng.ComposerAssist(t.Context(), ComposerAssistRequest{
+		Channel:           "general",
+		Draft:             "Check this screenshot and spawn codex on laptop with sk-test1234567890abcdef1234",
+		PendingFileCount:  0,
+		HasActiveRun:      true,
+		CanSteerActiveRun: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Enabled {
+		t.Fatal("expected assist Enabled=true")
+	}
+	if decideCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 batched Jev call, got %d", decideCalls.Load())
+	}
+	if seenModel != "typesafe/jev-1.16" {
+		t.Fatalf("expected typesafe/jev-1.16, got %q", seenModel)
+	}
+	if res.Topic == nil || res.Topic.TopicID != top.ID || res.Topic.Mode != "existing" {
+		t.Fatalf("expected predicted topic %s, got %+v", top.ID, res.Topic)
+	}
+	if res.ModelTier == nil || res.ModelTier.RecommendedTier != "frontier" {
+		t.Fatalf("expected frontier model tier, got %+v", res.ModelTier)
+	}
+	if res.Delivery == nil || res.Delivery.Mode != "queue" {
+		t.Fatalf("expected queue delivery mode, got %+v", res.Delivery)
+	}
+	if res.FastPath == nil || res.FastPath.Kind != "spawn_session" || !res.FastPath.AutoExecute || res.FastPath.Device != "laptop" || res.FastPath.Harness != "codex" || res.FastPath.RepoPath != "~/workspace/fleet" {
+		t.Fatalf("unexpected fast_path: %+v", res.FastPath)
+	}
+	wantNudges := map[string]bool{
+		"file_missing":      false,
+		"needs_location":    false,
+		"needs_vault_grant": false,
+		"needs_sandbox":     false,
+		"wrong_channel":     false,
+		"sensitive_warning": false,
+	}
+	for _, n := range res.Nudges {
+		if _, ok := wantNudges[n.Kind]; ok {
+			wantNudges[n.Kind] = true
+		}
+	}
+	for k, seen := range wantNudges {
+		if !seen {
+			t.Fatalf("expected nudge %q in %+v", k, res.Nudges)
+		}
+	}
+	if len(res.WarmedMCPServers) != 1 || res.WarmedMCPServers[0] != "github_warm" {
+		t.Fatalf("expected github_warm warmed, got %+v", res.WarmedMCPServers)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && mcpInitHits.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if mcpInitHits.Load() == 0 {
+		t.Fatal("expected background WarmServer to initialize github_warm MCP server")
+	}
+
+	// Second call within 15s cooldown should NOT re-warm github_warm.
+	res2, err := eng.ComposerAssist(t.Context(), ComposerAssistRequest{
+		Channel: "general",
+		Draft:   "Check this screenshot again on laptop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.WarmedMCPServers) != 0 {
+		t.Fatalf("expected cooldown to suppress duplicate warm-up, got %+v", res2.WarmedMCPServers)
+	}
+}
+
+func TestPostSendTopicResolutionSkipsJev(t *testing.T) {
+	t.Parallel()
+
+	var decisionsCalls atomic.Int32
+	var sawTargetTopic atomic.Bool
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/api/alpha/decisions"):
+			decisionsCalls.Add(1)
+			var req struct {
+				Questions map[string]any `json:"questions"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if _, ok := req.Questions["target_topic"]; ok {
+				sawTargetTopic.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.15}}}`))
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			var req struct {
+				Stream bool `json:"stream"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if !req.Stream {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"KEEP"}}]}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer llmSrv.Close()
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = llmSrv.URL + "/api/v1"
+	cfg.Routing.Mode = RoutingModeAuto
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Start(t.Context())
+	defer eng.Stop()
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	recentTop, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Recent Work", Slug: "recent-work"})
+	refTop, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Old Ref", Slug: "old-ref", Status: TopicStatusDone})
+	_ = eng.store.TouchTopic(recentTop.ID, "recent", true)
+
+	// 1. Fast send without topic_id -> 10m recency fallback, zero target_topic Jev call.
+	if _, _, err := eng.EnqueueUserMessage("general", "quick follow up without waiting", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitTurnCompleted(t, sub)
+	if sawTargetTopic.Load() {
+		t.Fatal("expected post-send turn resolution to skip target_topic Jev classification")
+	}
+	msgs, _ := eng.store.ListMessagesByTopic("general", recentTop.ID, 10)
+	if len(msgs) < 2 {
+		t.Fatalf("expected recency fallback onto %s, got %+v", recentTop.ID, msgs)
+	}
+
+	// 2. Pre-send topic_id + PrecomputedFrontierProb + ReferencedTopicIDs -> zero Jev calls total!
+	before := decisionsCalls.Load()
+	p := 0.92
+	if _, _, err := eng.EnqueueUserMessageWithTopic("general", "precomputed frontier turn", UserMessageOptions{
+		TopicID:                 recentTop.ID,
+		ReferencedTopicIDs:      []string{refTop.ID},
+		PrecomputedFrontierProb: &p,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitTurnCompleted(t, sub)
+	if decisionsCalls.Load() != before {
+		t.Fatalf("expected 0 post-send Jev calls when precomputed frontier prob provided, got %d new calls", decisionsCalls.Load()-before)
+	}
+	updatedMsgs, _ := eng.store.ListMessagesByTopic("general", recentTop.ID, 10)
+	lastAsst := updatedMsgs[len(updatedMsgs)-1]
+	if lastAsst.Model != DefaultFrontierModel {
+		t.Fatalf("expected frontier model %s from PrecomputedFrontierProb, got %q", DefaultFrontierModel, lastAsst.Model)
+	}
+}
+
+func TestComposerFastPathSpawnAndFollowUp(t *testing.T) {
+	t.Parallel()
+
+	var chatCalls atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		chatCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"content": `{"device":"laptop","harness":"codex","repo_path":"~/workspace/fleet","name":"auth-fix","prompt":"fix token refresh"}`,
+				},
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	var spawnedReq SpawnAgentRequest
+	deps := &composerTestDeps{
+		fakeDeps: &fakeDeps{lhWorker: LighthouseWorkerStatus{Device: "mini", WorkerOnline: true}},
+		providers: map[string]any{
+			"nodes": []map[string]any{
+				{"device": "laptop", "online": true},
+				{"device": "mini", "online": true},
+			},
+		},
+		paths: []map[string]any{
+			{"repo": "fleet", "path": "/Users/dat/workspace/fleet", "tilde_path": "~/workspace/fleet"},
+		},
+		inspectResp: map[string]any{
+			"session_id": "laptop:codex:peer-1",
+			"name":       "auth-worker",
+			"state":      "working",
+		},
+		spawnHook: func(req SpawnAgentRequest) (SpawnAgentResult, error) {
+			spawnedReq = req
+			return SpawnAgentResult{
+				SessionID:    "laptop:codex:auth-fix",
+				TargetDevice: cmpOrTest(req.Device, "laptop"),
+				Harness:      cmpOrTest(req.Harness, "codex"),
+				SessionName:  "auth-fix",
+				RepoPath:     cmpOrTest(req.RepoPath, "~/workspace/fleet"),
+				Status:       "working",
+				WorkerOnline: true,
+			}, nil
+		},
+	}
+
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Workstation spawn executes directly, creates watch, records messages.
+	res, err := eng.ExecuteComposerFastPath(t.Context(), ComposerFastPathRequest{
+		Channel: "general",
+		Content: "spawn codex on laptop for fleet to fix token refresh",
+		Kind:    "spawn_session",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Handled || res.Spawn == nil || res.Spawn.SessionID != "laptop:codex:auth-fix" {
+		t.Fatalf("expected handled spawn fast-path, got %+v", res)
+	}
+	if spawnedReq.Policy != "auto" || spawnedReq.Device != "laptop" || spawnedReq.Harness != "codex" {
+		t.Fatalf("unexpected SpawnAgentRequest: %+v", spawnedReq)
+	}
+	if res.Message == nil || res.AssistantMessage == nil || res.AssistantMessage.Source != "fastpath" {
+		t.Fatalf("expected user + fastpath confirmation messages, got user=%+v asst=%+v", res.Message, res.AssistantMessage)
+	}
+	if len(deps.watches) != 1 {
+		t.Fatalf("expected 1 watch registered, got %+v", deps.watches)
+	}
+
+	// 2. Lighthouse device falls back safely to prefilled modal without spawning.
+	lhRes, err := eng.ExecuteComposerFastPath(t.Context(), ComposerFastPathRequest{
+		Channel: "general",
+		Content: "spawn agy on mini to restart homebrew service",
+		Kind:    "spawn_session",
+		Device:  "mini",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lhRes.Handled || lhRes.Fallback != "modal" || lhRes.ModalPrefill == nil || lhRes.ModalPrefill.Device != "mini" {
+		t.Fatalf("expected lighthouse fast-path to fall back to modal, got %+v", lhRes)
+	}
+
+	// 3. Direct peer follow-up skips main assistant loop and forwards stripped prompt.
+	chatCallsBefore := chatCalls.Load()
+	fuRes, err := eng.ExecuteComposerFastPath(t.Context(), ComposerFastPathRequest{
+		Channel:       "general",
+		TopicID:       res.TopicID,
+		Content:       "tell auth-worker to run make test",
+		Kind:          "follow_up_peer",
+		PeerSessionID: "laptop:codex:peer-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fuRes.Handled || fuRes.AssistantMessage == nil || fuRes.AssistantMessage.Source != "fastpath" {
+		t.Fatalf("expected handled follow-up fast-path, got %+v", fuRes)
+	}
+	if chatCalls.Load() != chatCallsBefore {
+		t.Fatalf("expected 0 chat completion calls for follow_up_peer, got %d", chatCalls.Load()-chatCallsBefore)
+	}
+	deps.mu.Lock()
+	defer deps.mu.Unlock()
+	if len(deps.followUps) != 1 || !strings.Contains(deps.followUps[0]["message"].(string), "run make test") {
+		t.Fatalf("expected FollowUpAgent called with stripped prompt, got %+v", deps.followUps)
+	}
+}
+
+func waitTurnCompleted(t *testing.T, sub chan StreamEvent) {
+	t.Helper()
+	dl := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-sub:
+			if ev.Type == "run.ended" {
+				if m, ok := ev.Data.(map[string]any); ok && m["status"] == "completed" {
+					return
+				}
+			}
+		case <-dl:
+			t.Fatal("timed out waiting for run.ended(completed)")
+		}
+	}
+}
+
+func cmpOrTest(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}

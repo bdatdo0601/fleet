@@ -83,5 +83,9 @@ export function createBriefingTestHandlers() {
         next_cursor: '',
       })
     ),
+    http.post('/v1/assistant/composer/assist', () => HttpResponse.json({ enabled: false })),
+    http.post('/v1/assistant/composer/fastpath', () =>
+      HttpResponse.json({ handled: false, fallback: 'chat' })
+    ),
   ];
 }

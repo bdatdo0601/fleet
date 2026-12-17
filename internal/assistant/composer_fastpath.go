@@ -1,0 +1,490 @@
+package assistant
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/telemetry"
+)
+
+var (
+	spawnPrefixRE    = regexp.MustCompile(`(?i)^(?:please\s+)?(?:spawn|start|launch|open|create)\s+(?:a\s+|an\s+)?(?:new\s+)?(?:fleet\s+)?(?:agent\s+|coding\s+)?(?:session|worker|agent)?\s*`)
+	explicitPathRE   = regexp.MustCompile(`(?:~/[^\s,;]+|/[^\s,;]+)`)
+	explicitDeviceRE = regexp.MustCompile(`(?i)\bon\s+([a-z0-9][a-z0-9._-]{1,40})\b`)
+)
+
+// ComposerFastPathRequest specifies a direct fast-path execution triggered by the chat composer.
+type ComposerFastPathRequest struct {
+	Channel       string `json:"channel"`
+	TopicID       string `json:"topic_id,omitempty"`
+	ForceNewTopic bool   `json:"force_new_topic,omitempty"`
+	Content       string `json:"content"`
+	Kind          string `json:"kind"` // "spawn_session" | "follow_up_peer"
+	Device        string `json:"device,omitempty"`
+	Harness       string `json:"harness,omitempty"`
+	RepoPath      string `json:"repo_path,omitempty"`
+	PeerSessionID string `json:"peer_session_id,omitempty"`
+}
+
+// ComposerSpawnPrefill carries pre-populated fields when spawn fast-path falls back to the Spawn modal.
+type ComposerSpawnPrefill struct {
+	Device   string `json:"device,omitempty"`
+	Harness  string `json:"harness,omitempty"`
+	RepoPath string `json:"repo_path,omitempty"`
+	Prompt   string `json:"prompt,omitempty"`
+}
+
+// ComposerFastPathResult reports the execution result or safe fallback path for a composer fast-path.
+type ComposerFastPathResult struct {
+	Handled          bool                  `json:"handled"`
+	Kind             string                `json:"kind"`
+	Fallback         string                `json:"fallback,omitempty"` // "" | "modal" | "chat"
+	Reason           string                `json:"reason,omitempty"`
+	Summary          string                `json:"summary,omitempty"`
+	TopicID          string                `json:"topic_id,omitempty"`
+	Message          *Message              `json:"message,omitempty"`
+	AssistantMessage *Message              `json:"assistant_message,omitempty"`
+	Spawn            *SpawnAgentResult     `json:"spawn,omitempty"`
+	ModalPrefill     *ComposerSpawnPrefill `json:"modal_prefill,omitempty"`
+	EventSeq         uint64                `json:"event_seq,omitempty"`
+}
+
+// ExecuteComposerFastPath executes high-confidence composer fast-paths without waking the main assistant loop.
+func (e *Engine) ExecuteComposerFastPath(ctx context.Context, req ComposerFastPathRequest) (ComposerFastPathResult, error) {
+	if e == nil || e.store == nil {
+		return ComposerFastPathResult{}, newErr("assistant engine unavailable", http.StatusServiceUnavailable)
+	}
+	channelID := cmp.Or(strings.TrimSpace(req.Channel), "general")
+	if channelID == "events" {
+		return ComposerFastPathResult{Handled: false, Kind: req.Kind, Fallback: "chat", Reason: "#events is read-only"}, nil
+	}
+	ch, err := e.store.GetChannel(channelID)
+	if err != nil {
+		return ComposerFastPathResult{}, err
+	}
+	content := strings.TrimSpace(req.Content)
+	if content == "" {
+		return ComposerFastPathResult{}, newErr("content is required", http.StatusBadRequest)
+	}
+	cfg, cfgErr := e.resolveRuntimeConfig(ctx)
+	if cfgErr != nil {
+		cfg = e.Config()
+	}
+
+	switch strings.TrimSpace(req.Kind) {
+	case "spawn_session":
+		return e.executeSpawnFastPath(ctx, cfg, *ch, req, content)
+	case "follow_up_peer":
+		return e.executeFollowUpFastPath(ctx, cfg, *ch, req, content)
+	default:
+		return ComposerFastPathResult{
+			Handled:  false,
+			Kind:     req.Kind,
+			Fallback: "chat",
+			Reason:   "unsupported fast-path kind",
+		}, nil
+	}
+}
+
+func (e *Engine) buildFastPathSpawnPrefill(
+	ctx context.Context,
+	cfg Config,
+	fleet composerFleetSnapshot,
+	req ComposerFastPathRequest,
+	content string,
+) (spawnArgExtraction, *ComposerSpawnPrefill) {
+	args := extractSpawnArgsDeterministic(content, fleet)
+	if fastArgs, ok := e.extractSpawnArgsWithFastModel(ctx, cfg, content, fleet); ok {
+		args.Device = cmp.Or(args.Device, fastArgs.Device)
+		args.Harness = cmp.Or(args.Harness, fastArgs.Harness)
+		args.RepoPath = cmp.Or(args.RepoPath, fastArgs.RepoPath)
+		args.Name = cmp.Or(fastArgs.Name, args.Name)
+		if p := strings.TrimSpace(fastArgs.Prompt); p != "" {
+			args.Prompt = p
+		}
+	}
+	if d := strings.TrimSpace(req.Device); d != "" {
+		args.Device = d
+	}
+	if h := normalizeFastPathHarness(req.Harness); h != "" {
+		args.Harness = h
+	}
+	if rp := strings.TrimSpace(req.RepoPath); rp != "" {
+		args.RepoPath = rp
+	}
+	prefill := &ComposerSpawnPrefill{
+		Device:   args.Device,
+		Harness:  cmp.Or(args.Harness, "claude"),
+		RepoPath: args.RepoPath,
+		Prompt:   cmp.Or(strings.TrimSpace(args.Prompt), content),
+	}
+	return args, prefill
+}
+
+func validateFastPathSpawnTarget(
+	fleet composerFleetSnapshot,
+	prefill *ComposerSpawnPrefill,
+	kind string,
+) (ComposerFastPathResult, bool) {
+	modal := func(reason string) ComposerFastPathResult {
+		return ComposerFastPathResult{
+			Handled:      false,
+			Kind:         kind,
+			Fallback:     "modal",
+			Reason:       reason,
+			ModalPrefill: prefill,
+		}
+	}
+	if fleet.LighthouseDevice != "" && strings.EqualFold(prefill.Device, fleet.LighthouseDevice) {
+		return modal("Lighthouse spawns require confirmation"), false
+	}
+	if prefill.Device != "" && !slices.Contains(fleet.OnlineDevices, prefill.Device) {
+		return modal(fmt.Sprintf("Device %q is not online", prefill.Device)), false
+	}
+	onlyLighthouse := len(fleet.OnlineDevices) == 1 && fleet.LighthouseDevice != "" && strings.EqualFold(fleet.OnlineDevices[0], fleet.LighthouseDevice)
+	if len(fleet.OnlineDevices) == 0 || onlyLighthouse {
+		return modal("No online workstation device available"), false
+	}
+	return ComposerFastPathResult{}, true
+}
+
+func (e *Engine) executeSpawnFastPath(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	req ComposerFastPathRequest,
+	content string,
+) (ComposerFastPathResult, error) {
+	if e.deps == nil {
+		return ComposerFastPathResult{
+			Handled:  false,
+			Kind:     req.Kind,
+			Fallback: "modal",
+			Reason:   "Agent runtime unavailable",
+			ModalPrefill: &ComposerSpawnPrefill{
+				Device:   req.Device,
+				Harness:  cmp.Or(req.Harness, "claude"),
+				RepoPath: req.RepoPath,
+				Prompt:   content,
+			},
+		}, nil
+	}
+
+	fleet := e.collectComposerFleetSnapshot()
+	args, prefill := e.buildFastPathSpawnPrefill(ctx, cfg, fleet, req, content)
+	if rejected, ok := validateFastPathSpawnTarget(fleet, prefill, req.Kind); !ok {
+		return rejected, nil
+	}
+
+	spawnReq := SpawnAgentRequest{
+		Harness:  prefill.Harness,
+		Device:   prefill.Device,
+		RepoPath: prefill.RepoPath,
+		Name:     args.Name,
+		Prompt:   prefill.Prompt,
+		Policy:   "auto",
+	}
+	res, err := e.deps.SpawnAgent(ctx, spawnReq)
+	if err != nil {
+		e.warnErr("composer spawn fast-path failed", err, "channel_id", ch.ID)
+		return ComposerFastPathResult{
+			Handled:      false,
+			Kind:         req.Kind,
+			Fallback:     "modal",
+			Reason:       err.Error(),
+			ModalPrefill: prefill,
+		}, nil
+	}
+
+	topicID, err := e.resolveFastPathTopic(ch, req, content, prefill.Harness)
+	if err != nil {
+		return ComposerFastPathResult{}, err
+	}
+
+	watchTarget := res.SessionName
+	if res.TargetDevice != "" && res.SessionName != "" {
+		watchTarget = res.TargetDevice + "/" + res.SessionName
+	}
+	notifyStates := normalizeEventProactiveConfig(cfg.Events.Proactive).AgentNotifyStates
+	watchEvents := append(slices.Clone(notifyStates), "note")
+	explicitFalse := false
+	if watch, wErr := e.deps.WatchAgent(AgentWatchRequest{
+		ChannelID:      ch.ID,
+		TopicID:        topicID,
+		Target:         watchTarget,
+		Events:         watchEvents,
+		ExplicitEvents: &explicitFalse,
+		PendingOnly:    true,
+	}); wErr == nil {
+		e.publishEvent(StreamEvent{Type: "watch_created", ChannelID: ch.ID, TopicID: topicID, Data: watch})
+	}
+	e.bindTopicSession(topicID, res.SessionID, watchTarget)
+
+	summary := fmt.Sprintf("Spawned %s session `%s` on `%s` (%s).", res.Harness, res.SessionName, cmp.Or(res.TargetDevice, "auto"), cmp.Or(res.RepoPath, "workspace"))
+	userMsg, asstMsg := e.recordFastPathMessages(ch, topicID, content, summary)
+	return ComposerFastPathResult{
+		Handled:          true,
+		Kind:             req.Kind,
+		Summary:          summary,
+		TopicID:          topicID,
+		Message:          userMsg,
+		AssistantMessage: asstMsg,
+		Spawn:            &res,
+		EventSeq:         e.CurrentEventSeq(),
+	}, nil
+}
+
+func (e *Engine) executeFollowUpFastPath(
+	ctx context.Context,
+	cfg Config,
+	ch Channel,
+	req ComposerFastPathRequest,
+	content string,
+) (ComposerFastPathResult, error) {
+	if e.deps == nil {
+		return ComposerFastPathResult{Handled: false, Kind: req.Kind, Fallback: "chat", Reason: "Agent runtime unavailable"}, nil
+	}
+	peerID := strings.TrimSpace(req.PeerSessionID)
+	if peerID == "" {
+		return ComposerFastPathResult{Handled: false, Kind: req.Kind, Fallback: "chat", Reason: "No target peer selected"}, nil
+	}
+	detail, err := e.deps.InspectAgent(peerID)
+	if err != nil || detail == nil {
+		e.warnErr("composer follow-up inspect peer failed", err, "channel_id", ch.ID, "peer_session_id", peerID)
+		return ComposerFastPathResult{Handled: false, Kind: req.Kind, Fallback: "chat", Reason: "Peer session unavailable"}, nil
+	}
+	handle := extractPeerHandleFromDetail(detail, peerID)
+	if isClosedAgentDetail(detail) {
+		return ComposerFastPathResult{Handled: false, Kind: req.Kind, Fallback: "chat", Reason: "Peer session is closed"}, nil
+	}
+
+	cleanMsg := stripPeerRoutingPrefix(content, handle)
+	if _, err := e.deps.FollowUpAgent(ctx, ch.ID, peerID, cleanMsg, "auto"); err != nil {
+		e.warnErr("composer follow-up peer failed", err, "channel_id", ch.ID, "peer_session_id", peerID)
+		return ComposerFastPathResult{Handled: false, Kind: req.Kind, Fallback: "chat", Reason: err.Error()}, nil
+	}
+
+	topicID, tErr := e.resolveFastPathTopic(ch, req, content, cfg.Models.DefaultChat)
+	if tErr != nil {
+		return ComposerFastPathResult{}, tErr
+	}
+	e.bindTopicSession(topicID, peerID, handle)
+
+	summary := fmt.Sprintf("Sent follow-up directly to `%s` (`%s`).", handle, peerID)
+	userMsg, asstMsg := e.recordFastPathMessages(ch, topicID, content, summary)
+	return ComposerFastPathResult{
+		Handled:          true,
+		Kind:             req.Kind,
+		Summary:          summary,
+		TopicID:          topicID,
+		Message:          userMsg,
+		AssistantMessage: asstMsg,
+		EventSeq:         e.CurrentEventSeq(),
+	}, nil
+}
+
+func (e *Engine) resolveFastPathTopic(ch Channel, req ComposerFastPathRequest, content, modelHint string) (string, error) {
+	if tid := strings.TrimSpace(req.TopicID); tid != "" {
+		top, err := e.store.GetTopic(tid)
+		if err != nil {
+			return "", err
+		}
+		if top.ChannelID != ch.ID {
+			return "", newErr(fmt.Sprintf("topic %q belongs to #%s", top.ID, top.ChannelID), http.StatusBadRequest)
+		}
+		_ = e.store.TouchTopic(top.ID, truncateText(content, 160), true)
+		e.clearTopicNeedsUser(top.ID)
+		return top.ID, nil
+	}
+	if !req.ForceNewTopic {
+		ongoing, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
+		candidates := sortTopicsByUpdatedDesc(ongoing)
+		if len(candidates) > 0 {
+			if ts, ok := parseMessageTime(candidates[0].UpdatedAt); ok && time.Since(ts) <= 10*time.Minute {
+				_ = e.store.TouchTopic(candidates[0].ID, truncateText(content, 160), true)
+				e.clearTopicNeedsUser(candidates[0].ID)
+				return candidates[0].ID, nil
+			}
+		}
+	}
+	created, err := e.store.CreateTopic(Topic{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		Title:        makeInitialTopicTitle(content, e.Config().Models.Aliases),
+		Summary:      truncateText(content, 160),
+		Model:        strings.TrimSpace(modelHint),
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		return "", err
+	}
+	return created.ID, nil
+}
+
+func (e *Engine) recordFastPathMessages(ch Channel, topicID, userText, assistantSummary string) (*Message, *Message) {
+	var userPtr, asstPtr *Message
+	userMsg, err := e.store.AppendMessage(Message{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		TopicID:      topicID,
+		Role:         "user",
+		Content:      userText,
+		Source:       "web",
+	})
+	if err == nil {
+		userPtr = &userMsg
+		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, TopicID: topicID, Data: userMsg})
+	}
+	asstMsg, aErr := e.store.AppendMessage(Message{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		TopicID:      topicID,
+		Role:         "assistant",
+		Content:      assistantSummary,
+		Source:       "fastpath",
+	})
+	if aErr == nil {
+		asstPtr = &asstMsg
+		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, TopicID: topicID, Data: asstMsg})
+	}
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: topicID})
+	return userPtr, asstPtr
+}
+
+type spawnArgExtraction struct {
+	Device   string `json:"device"`
+	Harness  string `json:"harness"`
+	RepoPath string `json:"repo_path"`
+	Name     string `json:"name"`
+	Prompt   string `json:"prompt"`
+}
+
+func normalizeFastPathHarness(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "claude":
+		return "claude"
+	case "codex":
+		return "codex"
+	case "agy", "antigravity":
+		return "agy"
+	default:
+		return ""
+	}
+}
+
+func extractSpawnArgsDeterministic(content string, fleet composerFleetSnapshot) spawnArgExtraction {
+	var out spawnArgExtraction
+	lower := strings.ToLower(content)
+	switch {
+	case strings.Contains(lower, "codex"):
+		out.Harness = "codex"
+	case strings.Contains(lower, "antigravity") || regexp.MustCompile(`(?i)\bagy\b`).MatchString(content):
+		out.Harness = "agy"
+	case strings.Contains(lower, "claude"):
+		out.Harness = "claude"
+	}
+
+	for _, dev := range fleet.KnownDevices {
+		if regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(dev) + `\b`).MatchString(content) {
+			out.Device = dev
+			break
+		}
+	}
+	if out.Device == "" {
+		if m := explicitDeviceRE.FindStringSubmatch(content); len(m) > 1 {
+			cand := m[1]
+			if !slices.Contains([]string{"main", "master", "this", "the", "a", "an", "my", "branch", "repo"}, strings.ToLower(cand)) {
+				out.Device = cand
+			}
+		}
+	}
+
+	if m := explicitPathRE.FindString(content); m != "" {
+		out.RepoPath = m
+	} else {
+		for _, r := range fleet.Repos {
+			if r.Repo != "" && regexp.MustCompile(`(?i)\b`+regexp.QuoteMeta(r.Repo)+`\b`).MatchString(content) {
+				out.RepoPath = r.Path
+				break
+			}
+		}
+	}
+
+	stripped := spawnPrefixRE.ReplaceAllString(strings.TrimSpace(content), "")
+	out.Prompt = cmp.Or(strings.TrimSpace(stripped), content)
+	return out
+}
+
+func (e *Engine) extractSpawnArgsWithFastModel(
+	ctx context.Context,
+	cfg Config,
+	content string,
+	fleet composerFleetSnapshot,
+) (spawnArgExtraction, bool) {
+	if e == nil || e.llm == nil || strings.TrimSpace(cfg.APIKey) == "" || strings.TrimSpace(cfg.Models.Fast) == "" {
+		return spawnArgExtraction{}, false
+	}
+	fCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	fCtx = telemetry.WithInferenceMeta(fCtx, telemetry.InferenceMeta{
+		Lane:   "foreground",
+		Module: "composer",
+		Stream: "composer.fastpath_extract",
+	})
+	sys := "Extract Fleet session spawn arguments as compact JSON: " +
+		`{"device":"","harness":"claude|codex|agy|","repo_path":"","name":"","prompt":""}. ` +
+		"Only fill fields explicitly requested or strongly implied. Preserve the exact task prompt without spawn command filler."
+	user := fmt.Sprintf("Online devices: %v\nTracked repos: %v\nRequest: %s", fleet.OnlineDevices, fleet.Repos, content)
+	raw, err := e.llm.CompleteText(fCtx, cfg, cfg.Models.Fast, sys, user, 220)
+	if err != nil {
+		return spawnArgExtraction{}, false
+	}
+	var parsed spawnArgExtraction
+	if uErr := json.Unmarshal([]byte(extractJSONObjectText(raw)), &parsed); uErr != nil {
+		return spawnArgExtraction{}, false
+	}
+	parsed.Harness = normalizeFastPathHarness(parsed.Harness)
+	return parsed, true
+}
+
+func extractPeerHandleFromDetail(detail any, fallback string) string {
+	b, err := json.Marshal(detail)
+	if err != nil {
+		return fallback
+	}
+	var m struct {
+		Name   string `json:"name"`
+		Handle string `json:"handle"`
+	}
+	if json.Unmarshal(b, &m) == nil {
+		return cmp.Or(strings.TrimSpace(m.Handle), strings.TrimSpace(m.Name), fallback)
+	}
+	return fallback
+}
+
+func isClosedAgentDetail(detail any) bool {
+	b, err := json.Marshal(detail)
+	if err != nil {
+		return false
+	}
+	var m struct {
+		State string `json:"state"`
+	}
+	if json.Unmarshal(b, &m) == nil {
+		return strings.EqualFold(strings.TrimSpace(m.State), "closed")
+	}
+	return false
+}
+
+func stripPeerRoutingPrefix(content, handle string) string {
+	re := regexp.MustCompile(`(?i)^(?:please\s+)?(?:tell|ask|message|ping|send\s+(?:to\s+)?)\s+@?` + regexp.QuoteMeta(handle) + `(?:\s+to|\s*[:,-])?\s+`)
+	stripped := strings.TrimSpace(re.ReplaceAllString(strings.TrimSpace(content), ""))
+	return cmp.Or(stripped, content)
+}

@@ -12,6 +12,7 @@ import {
 } from '../decode';
 import type { ChatMessage } from '../types';
 import { classifyChatComposerKey, type SandboxMode } from './composer';
+import type { ComposerAssistSendOverrides } from './composerAssistTypes';
 import {
   buildClientContextPayload,
   createChatLocationController,
@@ -43,6 +44,7 @@ export interface ComposerDraftState {
   replyTarget: ComposerReplyTarget | null;
   sandboxMode: SandboxMode;
   deliveryMode?: 'steer' | 'queue';
+  assist?: ComposerAssistSendOverrides;
 }
 
 const DRAFT_KEY_PREFIX = 'fleet_chat_draft:';
@@ -482,8 +484,24 @@ export function routeComposerKeydown(
     applyCurrent: () => void;
     hide: () => void;
   } | null,
-  onSend: () => void
+  onSend: () => void,
+  onTabAssist?: () => boolean
 ) {
+  if (
+    ev.key === 'Tab' &&
+    !ev.shiftKey &&
+    !ev.altKey &&
+    !ev.ctrlKey &&
+    !ev.metaKey &&
+    !ac?.isOpen()
+  ) {
+    if (onTabAssist?.()) {
+      ev.preventDefault();
+
+      return;
+    }
+  }
+
   const action = classifyChatComposerKey(ev, { autocompleteOpen: ac?.isOpen() ?? false });
 
   if (action === 'ac_next' || action === 'ac_prev') {

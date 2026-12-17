@@ -113,7 +113,7 @@ func TestAssistantRPCTelemetrySinkAndSpoolReplay(t *testing.T) {
 		Stream:           "decisions.evaluate",
 		CallKind:         "decision",
 		Provider:         "openrouter",
-		Model:            "typesafe/jev-1.14",
+		Model:            "typesafe/jev-1.16",
 		Status:           "ok",
 		DurationMS:       95,
 		PromptTokens:     400,
@@ -131,7 +131,7 @@ func TestAssistantRPCTelemetrySinkAndSpoolReplay(t *testing.T) {
 	mu.Lock()
 	logs := strings.Join(gotLogs, "\n")
 	mu.Unlock()
-	for _, want := range []string{`"cost_usd":0.0321`, `"cost_usd":0.0044`, `"model":"typesafe/jev-1.14"`} {
+	for _, want := range []string{`"cost_usd":0.0321`, `"cost_usd":0.0044`, `"model":"typesafe/jev-1.16"`} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("expected forwarded inference telemetry %s in owner observability logs:\n%s", want, logs)
 		}
