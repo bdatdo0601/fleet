@@ -82,6 +82,7 @@ describe('InboxView integration', () => {
         {
           session_id: 'sess-wait-1',
           name: 'claude-deployer',
+          git_diff_stat: 'plan.md | 1 -\n 1 file changed, 1 deletion(-)',
           harness: 'claude',
           device: 'macbook',
           repo: 'fleet',
@@ -167,7 +168,10 @@ describe('InboxView integration', () => {
     expect(tabButtons[0].textContent).toContain('5');
     expect(tabButtons[1].textContent).toContain('Workers');
 
-    expect(screen.getByText('claude-deployer')).toBeTruthy();
+    const sessionCard = screen.getByText('claude-deployer').closest('article');
+    expect(sessionCard?.textContent).not.toContain('plan.md');
+    expect(screen.getByText('1 file')).toBeTruthy();
+    expect(screen.getByText('-1').classList.contains('text-danger-text')).toBe(true);
     expect(screen.getByText('Bash: kubectl apply -f prod.yaml')).toBeTruthy();
     expect(screen.getByText('codex-reviewer')).toBeTruthy();
     expect(screen.getByText('Investigate API latency spike')).toBeTruthy();

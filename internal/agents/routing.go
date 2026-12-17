@@ -380,21 +380,12 @@ func narrowCandidatesByTrackedPath(cfg RoutingConfig, candidates []string, repoP
 		if rErr != nil {
 			continue
 		}
-		targetBase := path.Base(NormalizeTrackedPath(resolved))
-		found := false
+		// A repository name alone can refer to a different checkout or worktree.
 		for _, tp := range byDevice[dev] {
 			if trackedPathMatchesTarget(tp, resolved) {
-				found = true
+				matched = append(matched, dev)
 				break
 			}
-			// Also allow explicit repo match when subpath wasn't relative to workspace_dir.
-			if !strings.Contains(trimmed, "/") && targetBase != "" && strings.EqualFold(tp.Repo, targetBase) {
-				found = true
-				break
-			}
-		}
-		if found {
-			matched = append(matched, dev)
 		}
 	}
 	if len(matched) > 0 && len(matched) < len(candidates) {

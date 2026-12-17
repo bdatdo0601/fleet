@@ -9,6 +9,7 @@
   } from "../../lib/inbox";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { AgentSession } from "../../lib/types";
+  import SessionDiffStat from "../agents/SessionDiffStat.svelte";
   import Badge from "../Badge.svelte";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
 
@@ -54,7 +55,6 @@
     return [
       `${session.harness || "agent"} · ${session.device || "unknown"}`,
       repoLabel,
-      session.git_diff_stat || "",
       ageLabel,
     ].filter(Boolean);
   });
@@ -275,6 +275,7 @@
           {session.name || session.title || session.session_id}
         </span>
       </button>
+      <SessionDiffStat stat={session.git_diff_stat} />
     </div>
     <span class="text-xs text-text-soft min-w-0 max-w-full wrap-anywhere break-words">
       {metaParts.join(" · ")}
