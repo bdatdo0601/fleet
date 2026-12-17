@@ -4,6 +4,7 @@
   import type { ArtifactEntry } from "../../../lib/chat/sessionsDrawerHelpers";
   import type { AgentSession } from "../../../lib/types";
   import { ALERT_DANGER_CLS, chipCls } from "../../../lib/uiClasses";
+  import SessionActivitySummary from "./SessionActivitySummary.svelte";
   import SessionCard from "./SessionCard.svelte";
 
   interface Props {
@@ -196,6 +197,19 @@
   {:else}
     {#if loadError}
       <div class={ALERT_DANGER_CLS}>{loadError}</div>
+    {/if}
+
+    {#if sections.length}
+      {#key JSON.stringify([stateFilter, filterQuery])}
+        <SessionActivitySummary
+          sessions={sections.flatMap(section => section.items)}
+          onJump={(id) => {
+            const card = listEl?.querySelector<HTMLElement>(`[data-session-id="${CSS.escape(id)}"]`);
+            card?.scrollIntoView({ block: "start" });
+            card?.focus({ preventScroll: true });
+          }}
+        />
+      {/key}
     {/if}
 
     {#each sections as sec (sec.heading)}

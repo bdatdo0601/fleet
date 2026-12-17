@@ -203,7 +203,11 @@ func interpretComposerFastPath(
 
 	switch kind {
 	case "spawn_session":
-		return interpretSpawnFastPath(prob, actx, ans)
+		hint, nudges := interpretSpawnFastPath(prob, actx, ans)
+		if match := overlappingSession(req, actx.Fleet.Peers, hint, ans); match != nil {
+			nudges = append(nudges, *match)
+		}
+		return hint, nudges
 	case "follow_up_peer":
 		return interpretFollowUpFastPath(prob, actx, ans)
 	case "slash_merge":
@@ -612,38 +616,11 @@ func decodeProviderDevices(raw any) (online []string, known []string) {
 }
 
 func decodeLivePeerInfos(raw any) []composerPeerInfo {
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return nil
-	}
-	type rawAgent struct {
-		SessionID string `json:"session_id"`
-		Name      string `json:"name"`
-		Handle    string `json:"handle"`
-		Device    string `json:"device"`
-		Repo      string `json:"repo"`
-		RepoName  string `json:"repo_name"`
-		Harness   string `json:"harness"`
-		State     string `json:"state"`
-		Live      *bool  `json:"live"`
-	}
-	var list []rawAgent
-	if len(b) > 0 && b[0] == '[' {
-		_ = json.Unmarshal(b, &list)
-	} else {
-		var wrapper struct {
-			Sessions []rawAgent `json:"sessions"`
-		}
-		_ = json.Unmarshal(b, &wrapper)
-		list = wrapper.Sessions
-	}
+	list := decodeActivitySessions(raw)
 	var out []composerPeerInfo
 	for _, item := range list {
 		sid := strings.TrimSpace(item.SessionID)
-		if sid == "" || strings.EqualFold(item.State, "closed") {
-			continue
-		}
-		if item.Live != nil && !*item.Live {
+		if sid == "" || !item.isLive() {
 			continue
 		}
 		out = append(out, composerPeerInfo{
@@ -653,6 +630,7 @@ func decodeLivePeerInfos(raw any) []composerPeerInfo {
 			Repo:      cmp.Or(strings.TrimSpace(item.Repo), strings.TrimSpace(item.RepoName)),
 			Harness:   strings.TrimSpace(item.Harness),
 			State:     strings.TrimSpace(item.State),
+			Task:      item.overlapTask(),
 		})
 		if len(out) >= 8 {
 			break

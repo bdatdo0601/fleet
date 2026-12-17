@@ -1,11 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, type Snippet, tick, untrack } from 'svelte';
-  import {
-    COMPOSER_TOOLTIP,
-    computeComposerHeight,
-    nextSandboxMode,
-    type SandboxMode,
-  } from '../../lib/chat/composer';
+  import { openFollowUpModal } from '../../lib/agentsModals';
+  import { COMPOSER_TOOLTIP, computeComposerHeight, nextSandboxMode, type SandboxMode } from '../../lib/chat/composer';
   import {
     type ComposerAssistState,
     type ComposerFastPathHint,
@@ -417,9 +413,7 @@
       isMenuOpen: () => actionsMenuOpen,
       getMenuEl: () => actionsMenuEl,
       getAttachBtnEl: () => attachBtnEl,
-      closeMenu: () => {
-        actionsMenuOpen = false;
-      },
+      closeMenu: closeActionsMenu,
       onLocationUpdated: (resolved) => locCtrl.handleLocationUpdated(resolved),
     })
   );
@@ -464,6 +458,15 @@
         autocompleteOpen={acRef?.isOpen() ?? false}
         onSelectTopicOverride={(ov) => assistCtrl.setTopicOverride(ov)}
         onRunFastPath={(fp) => void submitSend(undefined, false, fp)}
+        onReviewOverlap={(peer, task) => {
+          const draft = getDraftState();
+          const channel = activeChannel;
+          openFollowUpModal(peer.value, () => {
+            if (channel === activeChannel) {
+              clearAfterSend(draft);
+            }
+          }, { label: peer.label, request: draft.rawText, task });
+        }}
         onDismissFastPath={() => assistCtrl.dismissFastPath()}
         onToggleModelTier={() => assistCtrl.toggleModelTier()}
         onAttachFile={() => fileInputEl?.click()}

@@ -58,13 +58,14 @@ export async function openAgentInspectModal(
 
 export function openFollowUpModal(
   agent: AgentSession | string,
-  onSent?: (res: FollowUpResponse) => void
+  onSent?: (res: FollowUpResponse) => void,
+  overlap?: { label: string; request: string; task?: string }
 ) {
-  const name = isString(agent) ? agent : agent.name || agent.session_id;
+  const name = overlap?.label || (isString(agent) ? agent : agent.name || agent.session_id);
   appStore.openModal(
     `Follow-Up: ${name}`,
     AgentFollowUpModal,
-    { agent, onSent },
+    { agent, onSent, request: overlap?.request, task: overlap?.task },
     {
       onClose: () => {
         appStore.editing = false;
