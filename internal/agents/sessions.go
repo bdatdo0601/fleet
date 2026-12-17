@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
@@ -40,6 +41,8 @@ type sessionRow struct {
 	lastDigestJSON    string
 	turnCount         int
 	remoteURL         string
+	gitRemoteURL      string
+	externalLinksJSON string
 	rexSession        string
 	rexBlock          string
 	tmuxPane          string
@@ -50,7 +53,7 @@ type sessionRow struct {
 const sessionCols = "session_id, device, harness, backend, raw_id, full_raw_id, pid, cwd, repo, branch, " +
 	"state, stop_reason, close_reason, state_changed_at, pending_action_json, capabilities_json, " +
 	"title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, live_progress_json, last_digest_json, " +
-	"turn_count, remote_url, rex_session, rex_block, tmux_pane, started_at, updated_at"
+	"turn_count, remote_url, git_remote_url, external_links_json, rex_session, rex_block, tmux_pane, started_at, updated_at"
 
 func scanSessionRow(scanner interface{ Scan(...any) error }) (*sessionRow, error) {
 	var r sessionRow
@@ -60,7 +63,7 @@ func scanSessionRow(scanner interface{ Scan(...any) error }) (*sessionRow, error
 		&r.stateChangedAt, &r.pendingActionJSON, &r.capabilitiesJSON,
 		&r.title, &r.name, &r.customName, &r.summary, &r.gitStatus, &r.gitDiffStat,
 		&r.transcriptPath, &r.liveProgressJSON, &r.lastDigestJSON, &r.turnCount,
-		&r.remoteURL, &r.rexSession, &r.rexBlock, &r.tmuxPane, &r.startedAt, &r.updatedAt,
+		&r.remoteURL, &r.gitRemoteURL, &r.externalLinksJSON, &r.rexSession, &r.rexBlock, &r.tmuxPane, &r.startedAt, &r.updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -206,6 +209,9 @@ func rowToSessionForDevice(r *sessionRow, now time.Time, deviceOnline bool) Sess
 		ws := stateAge
 		waitingSecs = &ws
 	}
+	digest := parseDigest(r.lastDigestJSON)
+	derivedLinks := BuildSessionDerivedLinks(r.gitRemoteURL, r.branch, digest)
+	storedLinks := unmarshalSessionExternalLinksJSON(r.externalLinksJSON)
 	return Session{
 		SessionID:       r.sessionID,
 		Device:          r.device,
@@ -233,9 +239,11 @@ func rowToSessionForDevice(r *sessionRow, now time.Time, deviceOnline bool) Sess
 		GitDiffStat:     r.gitDiffStat,
 		TranscriptPath:  r.transcriptPath,
 		LiveProgress:    parseLiveProgress(r.liveProgressJSON),
-		LastDigest:      parseDigest(r.lastDigestJSON),
+		LastDigest:      digest,
 		TurnCount:       r.turnCount,
 		RemoteURL:       r.remoteURL,
+		GitRemoteURL:    r.gitRemoteURL,
+		ExternalLinks:   events.MergeLinks(maxSessionExternalLinks, storedLinks, derivedLinks),
 		RexSession:      r.rexSession,
 		RexBlock:        r.rexBlock,
 		TmuxPane:        r.tmuxPane,

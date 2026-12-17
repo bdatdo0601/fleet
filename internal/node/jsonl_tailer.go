@@ -205,6 +205,7 @@ func (d *Daemon) reconcileTranscriptTurnComplete(ctx context.Context, rawID, pen
 		StopReason: "end_turn",
 	})
 	repo, branch, gitStatus, diffStat := CollectGitInfo(ctx, cwd)
+	gitRemoteURL := CollectGitRemoteURL(ctx, cwd)
 	digest := BuildTurnDigest(ctx, TurnDigestOpts{
 		Harness:           "claude",
 		RawID:             rawID,
@@ -236,6 +237,9 @@ func (d *Daemon) reconcileTranscriptTurnComplete(ctx context.Context, rawID, pen
 	}
 	if branch != "" {
 		cur.branch = branch
+	}
+	if gitRemoteURL != "" {
+		cur.gitRemoteURL = gitRemoteURL
 	}
 	cur.gitStatus = gitStatus
 	cur.gitDiffStat = diffStat

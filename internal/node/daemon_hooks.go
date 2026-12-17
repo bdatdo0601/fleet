@@ -250,7 +250,7 @@ func cloneOptionalIntPtr(p *int) *int {
 	return &v
 }
 
-func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhaseResult, repo, branch, gitStatus, diffStat string, digest *agents.TurnDigest, freshArts []agents.ArtifactInfo, resolvedPending map[string]string) {
+func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhaseResult, repo, branch, gitStatus, diffStat, gitRemoteURL string, digest *agents.TurnDigest, freshArts []agents.ArtifactInfo, resolvedPending map[string]string) {
 	d.mu.Lock()
 	cur, ok := d.sessions[rawID]
 	if !ok || cur.hookSeq != phase.mySeq {
@@ -274,6 +274,9 @@ func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhas
 	}
 	if branch != "" {
 		cur.branch = branch
+	}
+	if gitRemoteURL != "" {
+		cur.gitRemoteURL = gitRemoteURL
 	}
 	cur.gitStatus = gitStatus
 	cur.gitDiffStat = diffStat
@@ -339,6 +342,7 @@ func (d *Daemon) processHookResolved(ctx context.Context, normHarness, rawID str
 	}
 
 	repo, branch, gitStatus, diffStat := CollectGitInfo(ctx, phase.cwd)
+	gitRemoteURL := CollectGitRemoteURL(ctx, phase.cwd)
 	var digest *agents.TurnDigest
 	if phase.effState == "idle" || phase.effState == "waiting_process" {
 		digest = BuildTurnDigest(ctx, TurnDigestOpts{
@@ -355,5 +359,5 @@ func (d *Daemon) processHookResolved(ctx context.Context, normHarness, rawID str
 		})
 	}
 	freshArts := d.collectArtifacts(normHarness, rawID, phase.cwd)
-	d.commitHookUpdate(rawID, env, phase, repo, branch, gitStatus, diffStat, digest, freshArts, resolvedPending)
+	d.commitHookUpdate(rawID, env, phase, repo, branch, gitStatus, diffStat, gitRemoteURL, digest, freshArts, resolvedPending)
 }

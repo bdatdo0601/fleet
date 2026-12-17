@@ -188,6 +188,21 @@ func CollectGitInfo(ctx context.Context, cwd string) (repo, branch, status, diff
 	return repo, branch, status, diffStat
 }
 
+// CollectGitRemoteURL returns a normalized HTTPS repository web URL for origin in cwd, or "".
+func CollectGitRemoteURL(ctx context.Context, cwd string) string {
+	dir := strings.TrimSpace(cwd)
+	if dir == "" {
+		return ""
+	}
+	gCtx, cancel := context.WithTimeout(ctx, gitCmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(gCtx, "git", "--no-optional-locks", "-C", dir, "remote", "get-url", "origin").Output()
+	if err != nil {
+		return ""
+	}
+	return agents.NormalizeGitRemoteWebURL(string(out))
+}
+
 // ReadGitDiff returns the live working tree diff for cwd, bounded to maxChars.
 func ReadGitDiff(cwd string, maxChars int) (string, bool, error) {
 	if strings.TrimSpace(cwd) == "" {

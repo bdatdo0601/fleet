@@ -88,7 +88,12 @@ func verifyWebhookSignature(source string, rawBody []byte, headers map[string]st
 func normalizeInboxWebhook(source string, rawBody []byte, headers map[string]string, defaultChannel string) (events.Event, bool, error) {
 	switch source {
 	case "generic":
-		return normalizeGenericWebhook(rawBody, headers, defaultChannel)
+		ev, keep, err := normalizeGenericWebhook(rawBody, headers, defaultChannel)
+		if err != nil || !keep {
+			return ev, keep, err
+		}
+		ev.Links = events.StripAppURLs(ev.Links)
+		return ev, true, nil
 	default:
 		return events.Event{}, false, fmt.Errorf("unsupported webhook source %q", source)
 	}
@@ -119,6 +124,21 @@ func capExternalSeverity(raw string) string {
 		return "warn"
 	}
 	return sev
+}
+
+func parseWebhookLinks(raw any) []events.EventLink {
+	if raw == nil {
+		return nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var links []events.EventLink
+	if json.Unmarshal(b, &links) != nil || len(links) == 0 {
+		return nil
+	}
+	return links
 }
 
 func normalizeGenericWebhook(rawBody []byte, headers map[string]string, defaultChannel string) (events.Event, bool, error) {
@@ -162,6 +182,8 @@ func normalizeGenericWebhook(rawBody []byte, headers map[string]string, defaultC
 		DedupeKey:   dedupe,
 		Title:       truncateText(title, 180),
 		Summary:     truncateText(summary, 300),
+		URL:         cmp.Or(strVal(body["url"]), strVal(body["html_url"])),
+		Links:       parseWebhookLinks(body["links"]),
 		Payload:     payload,
 	}, true, nil
 }
@@ -180,6 +202,7 @@ func normalizePluginWebhook(sourceKey string, srcCfg InboxSourceConfig, rawBody 
 		ev.Payload["push_source"] = sourceKey
 	} else {
 		ev.Source = "plugin_webhook:" + strings.ToLower(strings.TrimSpace(sourceKey))
+		ev.Links = events.StripAppURLs(ev.Links)
 	}
 	return ev, true, nil
 }

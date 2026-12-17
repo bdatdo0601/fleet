@@ -63,6 +63,15 @@ describe('ChatBriefingDrawer', () => {
         ignore_stream_target: 'slack.message',
         ignore_item_target: 'slack:T1:C9:w1',
         ignore_source_target: 'slack:T1:C9:*',
+        external_links: [
+          {
+            rel: 'source',
+            provider: 'slack',
+            label: 'Slack #eng',
+            url: 'https://acme.slack.com/archives/C9/p1',
+            app_urls: { default: 'slack://channel?team=T1&id=C9' },
+          },
+        ],
         event_count: 1,
         created_at: iso(-12 * 60_000),
         updated_at: iso(-12 * 60_000),
@@ -190,6 +199,13 @@ describe('ChatBriefingDrawer', () => {
     await screen.findByText('Figma link shared for mobile spacing tweaks.');
     expect(screen.queryByRole('button', { name: 'Thread' })).toBeNull();
     expect(screen.queryByText('Full Slack message: Need sign-off before freeze.')).toBeNull();
+    const slackWebLink = screen.getByRole('link', { name: /^Slack #eng$/ });
+    expect(slackWebLink.getAttribute('href')).toBe('https://acme.slack.com/archives/C9/p1');
+    expect(slackWebLink.getAttribute('target')).toBe('_blank');
+    expect(slackWebLink.getAttribute('rel')).toBe('noopener noreferrer');
+    const slackAppLink = screen.getByRole('link', { name: 'Slack #eng (Open in app)' });
+    expect(slackAppLink.getAttribute('href')).toBe('slack://channel?team=T1&id=C9');
+    expect(slackAppLink.getAttribute('target')).toBeNull();
     expect(onBadgeChange).toHaveBeenCalledWith({ count: 4, actionCount: 2 });
 
     await fireEvent.click(

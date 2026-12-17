@@ -82,6 +82,42 @@
       "type": "string",
       "maxLength": 2048
     },
+    "links": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "rel": {
+            "type": "string",
+            "enum": ["source", "thread", "web", "related"]
+          },
+          "provider": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "app_urls": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "default": { "type": "string", "maxLength": 2048 },
+              "macos": { "type": "string", "maxLength": 2048 },
+              "ios": { "type": "string", "maxLength": 2048 },
+              "android": { "type": "string", "maxLength": 2048 }
+            }
+          }
+        }
+      }
+    },
     "tags": {
       "type": "array",
       "items": {

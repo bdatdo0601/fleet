@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/session"
 )
@@ -29,22 +30,23 @@ func (f *Fleet) effectiveSpawnRPCTimeout() time.Duration {
 
 // SpawnAgentRequest configures Fleet.SpawnAgent.
 type SpawnAgentRequest struct {
-	Source     string            `json:"source"`
-	Scope      string            `json:"scope,omitempty"`
-	DedupeKey  string            `json:"dedupe_key,omitempty"`
-	MessageKey string            `json:"message_key,omitempty"`
-	Harness    string            `json:"harness"`
-	Backend    string            `json:"backend,omitempty"`
-	Name       string            `json:"name"`
-	Device     string            `json:"device"`
-	Devices    []string          `json:"devices"`
-	Strategy   string            `json:"strategy"`
-	Policy     string            `json:"policy"`
-	Model      string            `json:"model"`
-	RepoPath   string            `json:"repo_path"`
-	Prompt     string            `json:"prompt"`
-	UseTmux    bool              `json:"use_tmux"`
-	Meta       map[string]string `json:"meta"`
+	Source     string             `json:"source"`
+	Scope      string             `json:"scope,omitempty"`
+	DedupeKey  string             `json:"dedupe_key,omitempty"`
+	MessageKey string             `json:"message_key,omitempty"`
+	Harness    string             `json:"harness"`
+	Backend    string             `json:"backend,omitempty"`
+	Name       string             `json:"name"`
+	Device     string             `json:"device"`
+	Devices    []string           `json:"devices"`
+	Strategy   string             `json:"strategy"`
+	Policy     string             `json:"policy"`
+	Model      string             `json:"model"`
+	RepoPath   string             `json:"repo_path"`
+	Prompt     string             `json:"prompt"`
+	UseTmux    bool               `json:"use_tmux"`
+	Meta       map[string]string  `json:"meta"`
+	Links      []events.EventLink `json:"links,omitempty"`
 }
 
 // SpawnAgentResult reports an immediate WS-dispatched session launch.
@@ -377,6 +379,7 @@ func (f *Fleet) finalizeSpawnResult(
 	allowedDevices []string,
 	dedupeKey, messageKey, usedScope, targetDevice, harness, backend, sessName, resolvedRepo string,
 	createRepoDir bool,
+	links []events.EventLink,
 	rpcRes agents.NodeSpawnResult,
 ) SpawnAgentResult {
 	_ = f.Agents.SetLastDevice(usedScope, targetDevice)
@@ -397,6 +400,11 @@ func (f *Fleet) finalizeSpawnResult(
 	sid := ""
 	if storedSess != nil {
 		sid = storedSess.SessionID
+		if len(links) > 0 && f.Agents != nil {
+			if updated, lErr := f.Agents.AddSessionLinks(sid, links); lErr == nil {
+				storedSess = &updated
+			}
+		}
 	}
 	finalBackend := cmp.Or(rpcRes.Backend, backend)
 	finalName := cmp.Or(rpcRes.Name, sessName)
@@ -566,7 +574,7 @@ func (f *Fleet) SpawnAgent(ctx context.Context, caller *registry.Device, req Spa
 		}
 		rpcRes, err := f.dispatchSpawn(rpcCtx, targetDevice, launch, allowedDevices, dedupeKey, messageKey)
 		if err == nil {
-			res = f.finalizeSpawnResult(allowedDevices, dedupeKey, messageKey, usedScope, targetDevice, harness, resolvedBackend, sessName, resolvedRepo, createRepoDir, rpcRes)
+			res = f.finalizeSpawnResult(allowedDevices, dedupeKey, messageKey, usedScope, targetDevice, harness, resolvedBackend, sessName, resolvedRepo, createRepoDir, req.Links, rpcRes)
 			break
 		}
 		candidates = f.remainingSpawnDevices(candidates, targetDevice, launch, err)

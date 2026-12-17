@@ -1,0 +1,100 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import ExternalLinkChips from './ExternalLinkChips.svelte';
+
+afterEach(() => {
+  cleanup();
+});
+
+describe('ExternalLinkChips', () => {
+  it('sets target=_blank and rel=noopener noreferrer on https links only and exposes secondary App/Web links', async () => {
+    const parentClick = vi.fn();
+
+    const links = [
+      {
+        rel: 'source',
+        provider: 'slack',
+        label: 'Slack #eng',
+        url: 'https://acme.slack.com/archives/C123/p1',
+        app_urls: { default: 'slack://channel?team=T123&id=C123' },
+      },
+      {
+        rel: 'related',
+        provider: 'github',
+        label: 'PR #155',
+        url: 'https://github.com/org/repo/pull/155',
+      },
+      {
+        rel: 'related',
+        provider: 'linear',
+        label: 'ENG-42',
+        url: 'https://linear.app/org/issue/ENG-42',
+      },
+      {
+        rel: 'related',
+        provider: 'web',
+        label: 'Runbook',
+        url: 'https://docs.example.com/runbook',
+      },
+    ];
+
+    const outer = document.createElement('div');
+    const host = document.createElement('div');
+    outer.appendChild(host);
+    outer.addEventListener('click', parentClick);
+    document.body.appendChild(outer);
+
+    render(ExternalLinkChips, {
+      target: host,
+      props: { links, max: 3, preferApp: false },
+    });
+
+    const slackAnchor = screen.getByRole('link', { name: /^Slack #eng$/ });
+    expect(slackAnchor.getAttribute('href')).toBe('https://acme.slack.com/archives/C123/p1');
+    expect(slackAnchor.getAttribute('target')).toBe('_blank');
+    expect(slackAnchor.getAttribute('rel')).toBe('noopener noreferrer');
+
+    const slackAppAnchor = screen.getByRole('link', { name: 'Slack #eng (Open in app)' });
+    slackAppAnchor.addEventListener('click', (ev) => ev.preventDefault());
+    expect(slackAppAnchor.getAttribute('href')).toBe('slack://channel?team=T123&id=C123');
+    expect(slackAppAnchor.getAttribute('target')).toBeNull();
+    expect(slackAppAnchor.getAttribute('rel')).toBeNull();
+
+    await fireEvent.click(slackAppAnchor);
+    expect(parentClick).not.toHaveBeenCalled();
+
+    const overflow = screen.getByRole('button', { name: '+1' });
+    await fireEvent.click(overflow);
+    expect(parentClick).not.toHaveBeenCalled();
+    expect(screen.getByRole('link', { name: /Runbook/ }).getAttribute('href')).toBe(
+      'https://docs.example.com/runbook'
+    );
+    outer.remove();
+  });
+
+  it('uses native app href as primary when preferApp is true and falls back cleanly', () => {
+    render(ExternalLinkChips, {
+      props: {
+        preferApp: true,
+        links: [
+          {
+            rel: 'source',
+            provider: 'gmail',
+            label: 'Gmail',
+            url: 'https://mail.google.com/mail/u/0/#all/t1',
+            app_urls: { default: 'message://%3Cabc%40example.com%3E' },
+          },
+        ],
+      },
+    });
+
+    const primary = screen.getByRole('link', { name: /^Gmail$/ });
+    expect(primary.getAttribute('href')).toBe('message://%3Cabc%40example.com%3E');
+    expect(primary.getAttribute('target')).toBeNull();
+
+    const secondary = screen.getByRole('link', { name: 'Gmail (Open in browser)' });
+    expect(secondary.getAttribute('href')).toBe('https://mail.google.com/mail/u/0/#all/t1');
+    expect(secondary.getAttribute('target')).toBe('_blank');
+    expect(secondary.getAttribute('rel')).toBe('noopener noreferrer');
+  });
+});

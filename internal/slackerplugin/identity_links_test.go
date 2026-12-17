@@ -680,15 +680,24 @@ func TestEnrichedSocketEventsAndMCPLinkInputs(t *testing.T) {
 				e.URL != "https://acme.slack.com/archives/C100/p1700000020000100" {
 				t.Fatalf("unexpected enriched slack.mention: %+v", e)
 			}
+			if len(e.Links) != 1 || e.Links[0].Provider != "slack" || e.Links[0].AppURLs["default"] != "slack://channel?team=T123&id=C100&message=1700000020.000100" {
+				t.Fatalf("expected slack.mention links with app_urls, got %+v", e.Links)
+			}
 		case "slack.reaction_unmapped":
 			sawUnmap = true
 			if e.Actor != "Owner" || !strings.Contains(e.Title, "#general-chat") || e.URL != "https://acme.slack.com/archives/C200/p1700000030000100" {
 				t.Fatalf("unexpected enriched slack.reaction_unmapped: %+v", e)
 			}
+			if len(e.Links) != 1 || e.Links[0].AppURLs["default"] != "slack://channel?team=T123&id=C200&message=1700000030.000100" {
+				t.Fatalf("expected slack.reaction_unmapped links with app_urls, got %+v", e.Links)
+			}
 		case "slack.message_deleted":
 			sawDel = true
 			if e.Actor != "Alice" || !strings.Contains(e.Title, "#agent-alert") || !strings.Contains(e.Summary, "@Owner") || e.URL != "https://acme.slack.com/archives/C100/p1700000020000100" {
 				t.Fatalf("unexpected enriched slack.message_deleted: %+v", e)
+			}
+			if len(e.Links) != 1 || e.Links[0].URL != "https://acme.slack.com/archives/C100/p1700000020000100" {
+				t.Fatalf("expected slack.message_deleted links, got %+v", e.Links)
 			}
 		}
 	}
@@ -703,5 +712,20 @@ func TestEnrichedSocketEventsAndMCPLinkInputs(t *testing.T) {
 	}
 	if len(addedReactions) != 1 || addedReactions[0] != "C100|1700000123.456789|white_check_mark" {
 		t.Fatalf("unexpected addedReactions: %+v", addedReactions)
+	}
+}
+
+func TestSlackAppURLAndSpawnLinks(t *testing.T) {
+	t.Parallel()
+	meta := AccountMeta{TeamID: "T123", TeamURL: "https://acme.slack.com"}
+	if got := SlackAppURL(meta, "C456", "1700000001.123456"); got != "slack://channel?team=T123&id=C456&message=1700000001.123456" {
+		t.Fatalf("unexpected SlackAppURL: %q", got)
+	}
+	if got := SlackAppURL(AccountMeta{}, "C456", ""); got != "" {
+		t.Fatalf("expected empty SlackAppURL without TeamID, got %q", got)
+	}
+	links := BuildSlackEventLinks(meta, "C456", "#eng", "1700000001.123456", "", "")
+	if len(links) != 1 || links[0].Label != "Slack #eng" || links[0].URL != "https://acme.slack.com/archives/C456/p1700000001123456" || links[0].AppURLs["default"] == "" {
+		t.Fatalf("unexpected BuildSlackEventLinks: %+v", links)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
@@ -65,8 +66,10 @@ CREATE TABLE IF NOT EXISTS sessions (
   live_progress_json  TEXT NOT NULL DEFAULT '',
   last_digest_json    TEXT NOT NULL DEFAULT '',
   turn_count          INTEGER NOT NULL DEFAULT 0,
-  remote_url          TEXT NOT NULL DEFAULT '',
-  rex_session         TEXT NOT NULL DEFAULT '',
+  remote_url           TEXT NOT NULL DEFAULT '',
+  git_remote_url       TEXT NOT NULL DEFAULT '',
+  external_links_json  TEXT NOT NULL DEFAULT '[]',
+  rex_session          TEXT NOT NULL DEFAULT '',
   rex_block           TEXT NOT NULL DEFAULT '',
   tmux_pane           TEXT NOT NULL DEFAULT '',
   started_at          TEXT NOT NULL,
@@ -248,6 +251,8 @@ type Session struct {
 	LastDigest      *TurnDigest           `json:"last_digest,omitempty"`
 	TurnCount       int                   `json:"turn_count"`
 	RemoteURL       string                `json:"remote_url,omitempty"`
+	GitRemoteURL    string                `json:"git_remote_url,omitempty"`
+	ExternalLinks   []events.EventLink    `json:"external_links,omitempty"`
 	RexSession      string                `json:"rex_session,omitempty"`
 	RexBlock        string                `json:"rex_block,omitempty"`
 	TmuxPane        string                `json:"tmux_pane,omitempty"`
@@ -373,6 +378,8 @@ func Open(path string) (*Hub, error) {
 	for _, col := range []struct{ name, def string }{
 		{"live_progress_json", "TEXT NOT NULL DEFAULT ''"},
 		{"remote_url", "TEXT NOT NULL DEFAULT ''"},
+		{"git_remote_url", "TEXT NOT NULL DEFAULT ''"},
+		{"external_links_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"rex_session", "TEXT NOT NULL DEFAULT ''"},
 		{"rex_block", "TEXT NOT NULL DEFAULT ''"},
 		{"tmux_pane", "TEXT NOT NULL DEFAULT ''"},

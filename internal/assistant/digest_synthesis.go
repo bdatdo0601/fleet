@@ -111,6 +111,7 @@ func (e *Engine) buildDigestRawEvents(evs []events.Event) []DigestRawEvent {
 			Actor:       ev.Actor,
 			Title:       ev.Title,
 			Summary:     extractRawEventSummary(ev),
+			URL:         extractRawEventURL(ev),
 			Severity:    ev.Severity,
 			Trusted:     trusted,
 			TrustSource: trustSrc,
@@ -246,7 +247,7 @@ func listDigestRawEventsChunk(db *sql.DB, out map[string][]DigestRawEvent, chunk
 		args[i] = id
 	}
 	rows, err := db.Query(
-		`SELECT digest_id, raw_event_id, event_type, source, actor, title, summary, severity, trusted, trust_source, created_at
+		`SELECT digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at
 		 FROM assistant_digest_events
 		 WHERE digest_id IN (`+placeholders+`)
 		 ORDER BY raw_event_id ASC`,
@@ -261,7 +262,7 @@ func listDigestRawEventsChunk(db *sql.DB, out map[string][]DigestRawEvent, chunk
 		var trustedInt int
 		if sErr := rows.Scan(
 			&r.DigestID, &r.RawEventID, &r.EventType, &r.Source, &r.Actor,
-			&r.Title, &r.Summary, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt,
+			&r.Title, &r.Summary, &r.URL, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt,
 		); sErr != nil {
 			return sErr
 		}
@@ -356,6 +357,9 @@ func (e *Engine) hydrateDigestRawEvents(items []DigestItem) {
 			rows[j].CurrentRuleSource = ruleSrc
 		}
 		items[i].RawEvents = rows
+		if len(items[i].ExternalLinks) == 0 {
+			items[i].ExternalLinks = fallbackDigestLinks(items[i])
+		}
 	}
 }
 

@@ -1,6 +1,7 @@
 import type { HITLScorecard } from './chat/permissions';
 import type { WidgetActionState } from './chat/widgetActionState';
 import type { JsonObject, JsonValue } from './decode';
+import type { ExternalLink } from './externalLinks';
 import type { DigestBrief, DigestRawEvent, MuteRule } from './triageTypes';
 
 export type BadgeVariant = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
@@ -252,6 +253,8 @@ export interface AgentSession {
   live?: boolean;
   git_diff_stat?: string;
   git_status?: string;
+  git_remote_url?: string;
+  external_links?: ExternalLink[];
   close_reason?: string;
   state: string;
   state_changed_at?: string;
@@ -373,6 +376,7 @@ export interface DigestItem {
   untrusted_events?: UntrustedEventRef[];
   brief?: DigestBrief;
   raw_events?: DigestRawEvent[];
+  external_links?: ExternalLink[];
   reviewed_event_count?: number;
   last_reviewed_at?: string;
   revision?: number;

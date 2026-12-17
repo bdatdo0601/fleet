@@ -130,6 +130,8 @@ func handlePublishEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 			DedupeKey     string              `json:"dedupe_key"`
 			Title         string              `json:"title"`
 			Summary       string              `json:"summary"`
+			URL           string              `json:"url"`
+			Links         []events.EventLink  `json:"links"`
 			Tags          []string            `json:"tags"`
 			Visibility    string              `json:"visibility"`
 			OccurredAt    string              `json:"occurred_at"`
@@ -160,6 +162,7 @@ func handlePublishEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 			src = "device:" + c.Name
 			actor = c.Name
 			chHint = ""
+			req.Links = events.StripAppURLs(req.Links)
 			if req.Payload != nil {
 				delete(req.Payload, "origin_plugin")
 			}
@@ -176,6 +179,8 @@ func handlePublishEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 			DedupeKey:     strings.TrimSpace(req.DedupeKey),
 			Title:         cmp.Or(title, summary),
 			Summary:       summary,
+			URL:           strings.TrimSpace(req.URL),
+			Links:         req.Links,
 			Tags:          req.Tags,
 			Visibility:    strings.TrimSpace(req.Visibility),
 			OccurredAt:    strings.TrimSpace(req.OccurredAt),

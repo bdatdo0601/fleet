@@ -56,6 +56,15 @@ describe('Chat session cards', () => {
       data: {
         ...build,
         state: 'waiting_permission',
+        git_remote_url: 'https://github.com/org/fleet',
+        external_links: [
+          {
+            rel: 'web',
+            provider: 'github',
+            label: 'org/fleet',
+            url: 'https://github.com/org/fleet',
+          },
+        ],
         git_diff_stat:
           'src/a.ts | 20 +++--\nsrc/b.ts | 4 +\n 2 files changed, 18 insertions(+), 6 deletions(-)',
         pending_action: { action_id: 'a1', tool: 'Run', detail: 'make test' },
@@ -70,6 +79,9 @@ describe('Chat session cards', () => {
     expect(screen.getByText('-6').classList.contains('text-danger-text')).toBe(true);
     expect(screen.getByText('Run: make test')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Approve' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: /^org\/fleet/ }).getAttribute('href')).toBe(
+      'https://github.com/org/fleet'
+    );
     expect(screen.getByText('Waiting (1)')).toBeTruthy();
 
     appStore.dispatchSSE('session_progress', {

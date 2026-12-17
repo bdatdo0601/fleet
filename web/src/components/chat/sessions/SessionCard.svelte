@@ -21,6 +21,7 @@
   import SessionDiffStat from "../../agents/SessionDiffStat.svelte";
   import Badge from "../../Badge.svelte";
   import CopyButton from "../../CopyButton.svelte";
+  import ExternalLinkChips from "../../ui/ExternalLinkChips.svelte";
   import ChatMarkdown from "../ChatMarkdown.svelte";
 
   interface Props {
@@ -185,6 +186,10 @@
       <span> · <Badge text={stBadge.label} variant={stBadge.variant} /></span>
     {/if}
   </div>
+
+  {#if ag.external_links && ag.external_links.length > 0}
+    <ExternalLinkChips links={ag.external_links} compact={true} max={3} />
+  {/if}
 
   {#if preview}
     <div class="text-text line-clamp-2 min-w-0 max-w-full wrap-anywhere break-words text-xs">{preview}</div>

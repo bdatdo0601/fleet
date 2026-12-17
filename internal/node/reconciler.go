@@ -39,6 +39,7 @@ type trackedSession struct {
 	rexBlock              string
 	tmuxPane              string
 	remoteURL             string
+	gitRemoteURL          string
 	actionSeq             uint64
 	hookSeq               uint64
 	permDebounceSeq       uint64
@@ -113,6 +114,7 @@ func (d *Daemon) toSnapshot(ts *trackedSession) agents.SessionSnapshot {
 		LastDigest:     cloneTurnDigest(ts.lastDigest),
 		Artifacts:      arts,
 		RemoteURL:      ts.remoteURL,
+		GitRemoteURL:   ts.gitRemoteURL,
 		RexSession:     ts.rexSession,
 		RexBlock:       ts.rexBlock,
 		TmuxPane:       ts.tmuxPane,
@@ -190,12 +192,13 @@ type agyGitCandidate struct {
 }
 
 type agyGitResult struct {
-	key      string
-	cwd      string
-	repo     string
-	branch   string
-	status   string
-	diffStat string
+	key          string
+	cwd          string
+	repo         string
+	branch       string
+	status       string
+	diffStat     string
+	gitRemoteURL string
 }
 
 func (d *Daemon) seedAgyAppSessions(ctx context.Context) {
@@ -229,13 +232,15 @@ func (d *Daemon) seedAgyAppSessions(ctx context.Context) {
 		results := make([]agyGitResult, 0, len(candidates))
 		for _, cand := range candidates {
 			repo, branch, status, diffStat := CollectGitInfo(ctx, cand.cwd)
+			gitRemote := CollectGitRemoteURL(ctx, cand.cwd)
 			results = append(results, agyGitResult{
-				key:      cand.key,
-				cwd:      cand.cwd,
-				repo:     repo,
-				branch:   branch,
-				status:   status,
-				diffStat: diffStat,
+				key:          cand.key,
+				cwd:          cand.cwd,
+				repo:         repo,
+				branch:       branch,
+				status:       status,
+				diffStat:     diffStat,
+				gitRemoteURL: gitRemote,
 			})
 		}
 		d.mu.Lock()
@@ -246,6 +251,9 @@ func (d *Daemon) seedAgyAppSessions(ctx context.Context) {
 				}
 				if res.branch != "" {
 					cur.branch = res.branch
+				}
+				if res.gitRemoteURL != "" {
+					cur.gitRemoteURL = res.gitRemoteURL
 				}
 				cur.gitStatus = res.status
 				cur.gitDiffStat = res.diffStat
@@ -452,6 +460,7 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 	// Refresh artifacts & git diff stat and emit filtered updates on changes.
 	freshArts := d.collectArtifacts(harness, rawID, cwd)
 	_, branch, status, diffStat := CollectGitInfo(ctx, cwd)
+	gitRemote := CollectGitRemoteURL(ctx, cwd)
 	probedRemoteURL := d.probeClaudeRemoteURL(ctx, claudeProbeTarget)
 
 	d.mu.Lock()
@@ -465,6 +474,9 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 	if probedRemoteURL != "" && cur.remoteURL == "" {
 		cur.remoteURL = probedRemoteURL
 		remoteURLChanged = true
+	}
+	if gitRemote != "" {
+		cur.gitRemoteURL = gitRemote
 	}
 	if branch != "" {
 		cur.branch = branch

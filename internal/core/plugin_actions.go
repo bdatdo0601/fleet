@@ -55,6 +55,17 @@ func (f *Fleet) handlePluginSpawnAction(ctx context.Context, inst plugins.Instal
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return
 	}
+	spawnLinks := append([]events.EventLink(nil), ev.Links...)
+	if u := strings.TrimSpace(spec.Meta["permalink"]); u != "" {
+		spawnLinks = append(spawnLinks, events.EventLink{Rel: "source", URL: u})
+	}
+	if u := strings.TrimSpace(spec.Meta["channel_url"]); u != "" {
+		spawnLinks = append(spawnLinks, events.EventLink{Rel: "thread", URL: u})
+	}
+	normEv := ev
+	normEv.Links = spawnLinks
+	normLinks := events.NormalizeEventLinks(&normEv)
+
 	req := SpawnAgentRequest{
 		Source:     "plugin:" + inst.Manifest.Name,
 		Scope:      strings.TrimSpace(spec.Scope),
@@ -72,6 +83,7 @@ func (f *Fleet) handlePluginSpawnAction(ctx context.Context, inst plugins.Instal
 		Prompt:     spec.Prompt,
 		UseTmux:    spec.UseTmux,
 		Meta:       spec.Meta,
+		Links:      normLinks,
 	}
 	if _, err := f.SpawnAgent(ctx, InternalAdminCaller(), req); err != nil && f.Events != nil {
 		prefix := "plugin." + inst.Manifest.Name + "."

@@ -3,6 +3,7 @@ package agents
 import (
 	"encoding/json"
 
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
@@ -295,6 +296,8 @@ type SessionSnapshot struct {
 	LastDigest     *TurnDigest           `json:"last_digest,omitempty"`
 	Artifacts      []ArtifactInfo        `json:"artifacts,omitempty"`
 	RemoteURL      string                `json:"remote_url,omitempty"`
+	GitRemoteURL   string                `json:"git_remote_url,omitempty"`
+	ExternalLinks  []events.EventLink    `json:"external_links,omitempty"`
 	RexSession     string                `json:"rex_session,omitempty"`
 	RexBlock       string                `json:"rex_block,omitempty"`
 	TmuxPane       string                `json:"tmux_pane,omitempty"`

@@ -11,6 +11,7 @@
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import Badge from "../Badge.svelte";
   import DigestStarBrief from "../inbox/DigestStarBrief.svelte";
+  import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
 
   interface Props {
     item: BriefingItem;
@@ -195,6 +196,12 @@
           ${lt.slug || lt.topic_id}
         </button>
       {/each}
+    </div>
+  {/if}
+
+  {#if item.external_links && item.external_links.length > 0}
+    <div class="pl-4">
+      <ExternalLinkChips links={item.external_links} compact={true} max={3} />
     </div>
   {/if}
 

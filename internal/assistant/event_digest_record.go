@@ -129,6 +129,7 @@ func (e *Engine) buildDigestItemBase(
 		Trusted:           &trusted,
 		Bindings:          bindings,
 		UntrustedEvents:   untrustedEvents,
+		ExternalLinks:     extractDigestLinksFromEvents(evs, trusted),
 	}
 }
 
@@ -306,6 +307,7 @@ func (e *Engine) handlePendingDigestConversationUpdate(ctx context.Context, ev e
 		DispositionReason: reason,
 		Trusted:           matched.Trusted,
 		Bindings:          extractConversationBindingsFromEvents([]events.Event{ev}),
+		ExternalLinks:     extractDigestLinksFromEvents([]events.Event{ev}, matched.IsTrusted()),
 	}
 	if saved, err := e.store.UpsertDigestItemWithEvents(upItem, e.buildDigestRawEvents([]events.Event{ev})); err == nil {
 		_, _ = e.store.RecordEventDecision(EventDecision{

@@ -450,6 +450,24 @@ describe('InboxDigestSection mark all read', () => {
         live_status: 'CI running',
         watch_condition: 'Canary checks pass',
         event_count: 1,
+        external_links: [
+          {
+            rel: 'source',
+            provider: 'github',
+            label: 'PR #88',
+            url: 'https://github.com/org/repo/pull/88',
+          },
+        ],
+        raw_events: [
+          {
+            raw_event_id: 88,
+            event_type: 'github.pull_request',
+            source: 'github:webhook',
+            title: 'PR #88 canary check queued',
+            url: 'https://github.com/org/repo/pull/88',
+            trusted: false,
+          },
+        ],
         brief: {
           situation: 'Canary workflow running on PR #88.',
           task: 'Monitor deployment health.',
@@ -494,5 +512,14 @@ describe('InboxDigestSection mark all read', () => {
     await screen.findByText('CI running');
     await screen.findByText('Canary workflow running on PR #88.');
     await screen.findByText('Canary smoke test in progress');
+    expect(screen.getByRole('link', { name: /^PR #88/ }).getAttribute('href')).toBe(
+      'https://github.com/org/repo/pull/88'
+    );
+    await fireEvent.click(screen.getByRole('button', { name: /Raw events \(1\)/i }));
+    expect(
+      screen
+        .getByRole('link', { name: /https:\/\/github\.com\/org\/repo\/pull\/88/ })
+        .getAttribute('target')
+    ).toBe('_blank');
   });
 });

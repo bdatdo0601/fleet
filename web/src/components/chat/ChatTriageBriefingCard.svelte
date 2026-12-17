@@ -20,6 +20,7 @@
   import EventTraceTimeline from "../events/EventTraceTimeline.svelte";
   import IgnoreEventsButton from "../inbox/IgnoreEventsButton.svelte";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
+  import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
 
   interface Props {
     title?: string;
@@ -319,6 +320,10 @@
         {/if}
       </div>
     </div>
+
+    {#if item.external_links && item.external_links.length > 0}
+      <ExternalLinkChips links={item.external_links} compact={true} max={3} />
+    {/if}
 
     {#if showDetails}
       {#if item.summary}

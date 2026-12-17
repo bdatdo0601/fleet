@@ -112,6 +112,7 @@ func migrateEventsSchema(db *sql.DB) error {
 		{"kind", "TEXT NOT NULL DEFAULT 'custom'"},
 		{"occurred_at", "TEXT NOT NULL DEFAULT ''"},
 		{"url", "TEXT NOT NULL DEFAULT ''"},
+		{"links_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"tags_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"visibility", "TEXT NOT NULL DEFAULT ''"},
 		{"entity_json", "TEXT NOT NULL DEFAULT '{}'"},

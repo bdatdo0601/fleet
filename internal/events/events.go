@@ -44,6 +44,7 @@ type Event struct {
 	Title         string           `json:"title"`
 	Summary       string           `json:"summary,omitempty"`
 	URL           string           `json:"url,omitempty"`
+	Links         []EventLink      `json:"links,omitempty"`
 	Tags          []string         `json:"tags,omitempty"`
 	Visibility    string           `json:"visibility,omitempty"`
 	OccurredAt    string           `json:"occurred_at"`
@@ -180,10 +181,11 @@ func normalizeEvent(ev Event) (Event, error) {
 		}
 	}
 	ev.Kind = NormalizeEventKind(ev.Kind, ev.Type, ev.Payload)
-	ev.URL = truncateEventRunes(cmp.Or(strings.TrimSpace(ev.URL), payloadStr(ev.Payload, "url"), payloadStr(ev.Payload, "html_url")), 2048)
 	ev.Tags = normalizeEventTags(ev.Tags, ev.Payload)
 	ev.Visibility = normalizeEventVisibility(ev.Visibility, ev.Payload)
 	ev.Entity = normalizeEventEntity(&ev)
+	ev.Links = NormalizeEventLinks(&ev)
+	ev.URL = cmp.Or(SanitizeExternalWebURL(ev.URL), PrimaryWebURL(ev.Links))
 	if ev.Trust != nil {
 		verdict := strings.ToLower(strings.TrimSpace(ev.Trust.Verdict))
 		if verdict != TrustVerdictTrusted {
@@ -222,6 +224,12 @@ func (b *Bus) Publish(ev Event) (Event, bool, error) {
 			tagsJSON = string(raw)
 		}
 	}
+	linksJSON := "[]"
+	if len(norm.Links) > 0 {
+		if raw, mErr := json.Marshal(norm.Links); mErr == nil {
+			linksJSON = string(raw)
+		}
+	}
 	entityJSON := "{}"
 	if norm.Entity != nil {
 		if raw, mErr := json.Marshal(norm.Entity); mErr == nil {
@@ -244,11 +252,11 @@ func (b *Bus) Publish(ev Event) (Event, bool, error) {
 	res, err := b.db.Exec(
 		`INSERT OR IGNORE INTO fleet_events(
 			schema_version, type, kind, severity, source, actor, subject, channel_hint,
-			dedupe_key, title, summary, url, tags_json, visibility, occurred_at,
+			dedupe_key, title, summary, url, links_json, tags_json, visibility, occurred_at,
 			entity_json, trust_json, payload_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		norm.SchemaVersion, norm.Type, norm.Kind, norm.Severity, norm.Source, norm.Actor, norm.Subject, norm.ChannelHint,
-		norm.DedupeKey, norm.Title, norm.Summary, norm.URL, tagsJSON, norm.Visibility, norm.OccurredAt,
+		norm.DedupeKey, norm.Title, norm.Summary, norm.URL, linksJSON, tagsJSON, norm.Visibility, norm.OccurredAt,
 		entityJSON, trustJSON, norm.PayloadJSON, norm.CreatedAt,
 	)
 	if err != nil {
@@ -303,15 +311,15 @@ func escapeLikePattern(s string) string {
 }
 
 const eventSelectCols = `id, schema_version, type, kind, severity, source, actor, subject,
-	channel_hint, dedupe_key, title, summary, url, tags_json, visibility, occurred_at,
+	channel_hint, dedupe_key, title, summary, url, links_json, tags_json, visibility, occurred_at,
 	entity_json, trust_json, payload_json, created_at`
 
 func scanEvent(scanner interface{ Scan(...any) error }) (Event, error) {
 	var ev Event
-	var tagsJSON, entityJSON, trustJSON string
+	var linksJSON, tagsJSON, entityJSON, trustJSON string
 	if err := scanner.Scan(
 		&ev.ID, &ev.SchemaVersion, &ev.Type, &ev.Kind, &ev.Severity, &ev.Source, &ev.Actor, &ev.Subject,
-		&ev.ChannelHint, &ev.DedupeKey, &ev.Title, &ev.Summary, &ev.URL, &tagsJSON, &ev.Visibility, &ev.OccurredAt,
+		&ev.ChannelHint, &ev.DedupeKey, &ev.Title, &ev.Summary, &ev.URL, &linksJSON, &tagsJSON, &ev.Visibility, &ev.OccurredAt,
 		&entityJSON, &trustJSON, &ev.PayloadJSON, &ev.CreatedAt,
 	); err != nil {
 		return Event{}, err
@@ -322,6 +330,9 @@ func scanEvent(scanner interface{ Scan(...any) error }) (Event, error) {
 		if json.Unmarshal([]byte(ev.PayloadJSON), &m) == nil && len(m) > 0 {
 			ev.Payload = m
 		}
+	}
+	if strings.TrimSpace(linksJSON) != "" && linksJSON != "[]" {
+		_ = json.Unmarshal([]byte(linksJSON), &ev.Links)
 	}
 	if strings.TrimSpace(tagsJSON) != "" && tagsJSON != "[]" {
 		_ = json.Unmarshal([]byte(tagsJSON), &ev.Tags)
