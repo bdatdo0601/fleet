@@ -9,6 +9,7 @@ COMMIT := $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo dev)
 BUILT_AT := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X github.com/bdatdo0601/fleet/internal/version.Commit=$(COMMIT) -X github.com/bdatdo0601/fleet/internal/version.BuiltAt=$(BUILT_AT)
 NPM_CI_FLAGS ?=
+GO_TEST_TIMEOUT ?= 300s
 
 .PHONY: fmt lint lint-go test test-go build-release-check build-release-check-go check build install-hooks web-install web-build web-lint web-test web-fmt tla
 
@@ -102,8 +103,8 @@ lint: web-install
 test-go:
 	@set -u; \
 	logdir=$$(mktemp -d); trap 'rm -rf "$$logdir"' EXIT; \
-	go test -race -count=1 -timeout 300s ./... >"$$logdir/go.log" 2>&1 & p1=$$!; \
-	(cd mobile/nebulanet && go test -race -count=1 -timeout 300s ./...) >"$$logdir/mobile.log" 2>&1 & p2=$$!; \
+	go test -race -count=1 -timeout "$(GO_TEST_TIMEOUT)" ./... >"$$logdir/go.log" 2>&1 & p1=$$!; \
+	(cd mobile/nebulanet && go test -race -count=1 -timeout "$(GO_TEST_TIMEOUT)" ./...) >"$$logdir/mobile.log" 2>&1 & p2=$$!; \
 	rc=0; \
 	wait "$$p1" || rc=1; cat "$$logdir/go.log"; \
 	wait "$$p2" || rc=1; cat "$$logdir/mobile.log"; \

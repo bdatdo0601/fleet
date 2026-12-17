@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
@@ -1244,24 +1245,32 @@ func TestClaudeStopLastAssistantFlushRetryIdlePromptStopFailureAndHookSeq(t *tes
 		Transcript: tp2,
 		State:      "working",
 	})
-	go func() {
-		time.Sleep(15 * time.Millisecond)
-		f, oErr := os.OpenFile(tp2, os.O_APPEND|os.O_WRONLY, 0o644)
-		if oErr == nil {
-			_, _ = f.WriteString(`{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"All 42 tests passed."}]}}` + "\n")
-			_ = f.Close()
-		}
-	}()
-	d.ProcessHook(t.Context(), HookEnvelope{
-		Harness:    "claude",
-		Backend:    agents.BackendRex,
-		Event:      "Stop",
-		RawID:      "cl-flush-2",
-		PID:        &pid,
-		CWD:        "/tmp/repo",
-		Transcript: tp2,
-		State:      "idle",
-		StopReason: "end_turn",
+	synctest.Test(t, func(t *testing.T) {
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			f, oErr := os.OpenFile(tp2, os.O_APPEND|os.O_WRONLY, 0o644)
+			if oErr != nil {
+				t.Error(oErr)
+				return
+			}
+			if _, err := f.WriteString(`{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"All 42 tests passed."}]}}` + "\n"); err != nil {
+				t.Error(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		d.ProcessHook(t.Context(), HookEnvelope{
+			Harness:    "claude",
+			Backend:    agents.BackendRex,
+			Event:      "Stop",
+			RawID:      "cl-flush-2",
+			PID:        &pid,
+			CWD:        "/tmp/repo",
+			Transcript: tp2,
+			State:      "idle",
+			StopReason: "end_turn",
+		})
 	})
 	d.mu.Lock()
 	ts2 := d.sessions["cl-flush-2"]

@@ -2,16 +2,13 @@
 package server
 
 import (
-	"bytes"
 	"cmp"
-	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -19,7 +16,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -63,102 +59,6 @@ type statusError interface {
 type payloadStatusError interface {
 	statusError
 	ErrorPayload() map[string]any
-}
-
-const gzipJSONMinBytes = 4096
-
-func acceptsGzip(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	for _, hdr := range r.Header.Values("Accept-Encoding") {
-		for part := range strings.SplitSeq(hdr, ",") {
-			name, params, _ := strings.Cut(strings.TrimSpace(part), ";")
-			if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
-				continue
-			}
-			disabled := false
-			for param := range strings.SplitSeq(params, ";") {
-				k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
-				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
-					if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
-						disabled = true
-					}
-				}
-			}
-			if !disabled {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	writeJSONForRequest(w, nil, status, payload)
-}
-
-func writeJSONForRequest(w http.ResponseWriter, r *http.Request, status int, payload any) {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		http.Error(w, `{"error":"internal encode error"}`, http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	if r != nil {
-		w.Header().Set("Vary", "Accept-Encoding")
-	}
-	if len(data) >= gzipJSONMinBytes && acceptsGzip(r) {
-		var buf bytes.Buffer
-		if gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed); err == nil {
-			if _, wErr := gz.Write(data); wErr == nil && gz.Close() == nil && buf.Len() < len(data) {
-				w.Header().Set("Content-Encoding", "gzip")
-				w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
-				w.WriteHeader(status)
-				_, _ = w.Write(buf.Bytes())
-				return
-			}
-		}
-	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	w.WriteHeader(status)
-	_, _ = w.Write(data)
-}
-
-func readJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
-	return readJSONBodyLimit(w, r, dst, MaxBody)
-}
-
-func readJSONBodyLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
-	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
-		mediaType, _, err := mime.ParseMediaType(ct)
-		if err != nil || !strings.EqualFold(mediaType, "application/json") {
-			return &core.FleetError{Msg: "Content-Type must be application/json", Status: http.StatusUnsupportedMediaType}
-		}
-	}
-	if r.ContentLength > maxBytes {
-		return &core.FleetError{Msg: "request too large", Status: http.StatusRequestEntityTooLarge}
-	}
-	var data []byte
-	if r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-		var err error
-		data, err = io.ReadAll(r.Body)
-		if err != nil {
-			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-				return &core.FleetError{Msg: "request too large", Status: http.StatusRequestEntityTooLarge}
-			}
-			return &core.FleetError{Msg: "failed to read body", Status: http.StatusBadRequest}
-		}
-	}
-	if len(strings.TrimSpace(string(data))) == 0 {
-		data = []byte("{}")
-	}
-	if err := json.Unmarshal(data, dst); err != nil {
-		return &core.FleetError{Msg: "invalid JSON", Status: http.StatusBadRequest}
-	}
-	return nil
 }
 
 func clientIP(remoteAddr string) string {
@@ -412,109 +312,6 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool, logW io.Writer) func(bool, fun
 			}
 		}
 	}
-}
-
-func registerDeviceRoutes(
-	mux *http.ServeMux,
-	fleet *core.Fleet,
-	bundleFn NodeBundleFunc,
-	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
-) {
-	mux.HandleFunc("GET /v1/devices", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
-		devs, err := fleet.List()
-		if err != nil {
-			return err
-		}
-		caID, err := fleet.CAID()
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"devices": devs, "ca_id": caID})
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/approve", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req core.ApproveOpts
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		res, err := fleet.Approve(req)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/revoke", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			Name string `json:"name"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		if err := fleet.Revoke(req.Name); err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/set-group", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			Name       string `json:"name"`
-			Group      string `json:"group"`
-			Passphrase string `json:"passphrase"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		res, err := fleet.SetGroup(req.Name, req.Group, req.Passphrase)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/set-profile", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			Name    string `json:"name"`
-			Profile string `json:"profile"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		dev, err := fleet.SetProfile(req.Name, req.Profile)
-		if err != nil {
-			return err
-		}
-		go pushNodeSync(context.Background(), fleet, bundleFn, dev.Name)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"name":    dev.Name,
-			"profile": dev.Profile,
-			"group":   dev.Grp,
-			"kind":    dev.Kind,
-			"tags":    dev.Tags,
-		})
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/set-tags", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			Name string   `json:"name"`
-			Tags []string `json:"tags"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		dev, err := fleet.SetTags(req.Name, req.Tags)
-		if err != nil {
-			return err
-		}
-		go pushNodeSync(context.Background(), fleet, bundleFn, dev.Name)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":   true,
-			"name": dev.Name,
-			"tags": dev.Tags,
-		})
-		return nil
-	}))
 }
 
 type handlerExtras struct {
