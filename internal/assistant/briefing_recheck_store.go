@@ -3,6 +3,8 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"time"
 
@@ -166,12 +168,86 @@ func (e *Engine) handleActiveBriefingConversationEvent(
 		}
 		return
 	}
-	if conv.ChannelID != "" || ev.Subject != "" {
-		if bumped := e.store.BumpActiveBriefingRecheckByMatch(conv.Provider, ev.Subject, conv.Provider, conv.ChannelID, conv.ThreadID, nowISO); bumped > 0 {
+	// Ordinary messages go through ingress filtering and digest coalescing.
+	// Replies and reactions are consumed here and would otherwise be absent
+	// from the worker's raw evidence and revision guard.
+	if ev.ID <= 0 {
+		return
+	}
+	incoming, ok := extractConversationBindingFromEvent(ev)
+	if !ok {
+		return
+	}
+	active, err := e.store.ListLiveBriefingItems(50)
+	if err != nil {
+		return
+	}
+	subject := conversationDigestSubject(conv, ev)
+	for _, it := range active {
+		if it.Status != DigestStatusNotified || !matchesBriefingFollowup(it, subject, incoming) {
+			continue
+		}
+		evs := []events.Event{ev}
+		item := e.buildDigestItemBase(it.SuggestedChannel, it.Subject, "", "", "", evs, ev.Severity)
+		item.TraceKey = "" // Preserve the card's existing trace.
+		saved, changed, err := e.store.attachBriefingFollowup(it.ID, item, e.buildDigestRawEvents(evs), nowISO)
+		if err != nil {
+			e.warnErr("attach briefing follow-up", err)
+			return
+		}
+		if changed {
 			e.enqueueDueBriefingRechecks(ctx, nowISO)
-			e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "action": "recheck_due", "count": bumped}})
+			e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "upserted", "item": saved}})
+			e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "action": "recheck_due", "id": saved.ID}})
+		}
+		return
+	}
+}
+
+func matchesBriefingFollowup(it DigestItem, subject string, incoming TopicBinding) bool {
+	if strings.EqualFold(it.Subject, subject) || strings.EqualFold(it.TraceKey, subject) {
+		return true
+	}
+	if incoming.ThreadTS == "" && incoming.ChannelType != "im" && incoming.ChannelType != "mpim" {
+		return false
+	}
+	for _, b := range it.Bindings {
+		if conversationEventsMatch(b, incoming) {
+			return true
 		}
 	}
+	return false
+}
+
+func (s *Store) attachBriefingFollowup(id string, item DigestItem, raw []DigestRawEvent, nowISO string) (DigestItem, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return DigestItem{}, false, errors.New("assistant store is closed")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return DigestItem{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	current, err := scanDigestItem(tx.QueryRow(`SELECT `+digestSelectCols+` FROM assistant_digest_items
+		WHERE id = ? AND status = 'notified' AND escalated_topic_id = ''
+		AND NOT EXISTS (SELECT 1 FROM assistant_briefing_topics WHERE digest_id = ?)`, id, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return DigestItem{}, false, nil
+	}
+	if err != nil {
+		return DigestItem{}, false, err
+	}
+	expiry := resolveDigestItemBriefingExpiry(current, parseStoreTimestampUTC(nowISO, time.Time{}))
+	if current.BriefingCheckCount >= current.effectiveWatchMaxChecks() || (expiry != "" && expiry <= nowISO) {
+		return DigestItem{}, false, nil
+	}
+	saved, _, err := coalesceDigestTx(tx, current, item, raw, item.IsTrusted(), nowISO)
+	if err != nil || saved.Revision == current.Revision {
+		return DigestItem{}, false, err
+	}
+	return saved, true, tx.Commit()
 }
 
 func (e *Engine) cancelMatchedDigestForConversation(ev events.Event, matched *DigestItem, nowISO string) bool {

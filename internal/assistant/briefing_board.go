@@ -221,38 +221,6 @@ func matchActiveBriefingConversation(it DigestItem, provider, channelID, threadT
 	return false
 }
 
-// BumpActiveBriefingRecheckByMatch marks active notified items matching category/subject/conversation due immediately.
-func (s *Store) BumpActiveBriefingRecheckByMatch(category, subject, provider, channelID, threadTS, nowISO string) int {
-	if s == nil || s.db == nil {
-		return 0
-	}
-	active, err := s.ListLiveBriefingItems(50)
-	if err != nil || len(active) == 0 {
-		return 0
-	}
-	cleanCat := strings.ToLower(strings.TrimSpace(category))
-	cleanSubj := strings.TrimSpace(subject)
-	ts := cmp.Or(strings.TrimSpace(nowISO), formatTimerUTC(time.Now().UTC()))
-	var matchIDs []string
-	for _, it := range active {
-		subjMatch := cleanSubj != "" && strings.EqualFold(strings.TrimSpace(it.Subject), cleanSubj) &&
-			(cleanCat == "" || strings.EqualFold(strings.TrimSpace(it.Category), cleanCat))
-		convMatch := matchActiveBriefingConversation(it, provider, channelID, threadTS)
-		if subjMatch || convMatch {
-			matchIDs = append(matchIDs, it.DigestIDOrID())
-		}
-	}
-	if len(matchIDs) == 0 {
-		return 0
-	}
-	_ = s.SetBriefingNextCheckAt(matchIDs, ts)
-	return len(matchIDs)
-}
-
-func (d DigestItem) DigestIDOrID() string {
-	return d.ID
-}
-
 // AutoResolveActiveBriefingItems deterministically closes active notified briefing cards matched by an incoming resolution signal.
 func (s *Store) AutoResolveActiveBriefingItems(match func(DigestItem) bool, reason, note, nowISO string) (int, error) {
 	ids, err := s.AutoResolveActiveBriefingItemsReturningIDs(match, reason, note, nowISO)

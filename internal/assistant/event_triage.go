@@ -546,27 +546,6 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	return st
 }
 
-func (e *Engine) enqueueDueBriefingRechecks(ctx context.Context, nowISO string) {
-	if e == nil || e.store == nil || e.llm == nil {
-		return
-	}
-	dueRecheck, err := e.store.ListDueBriefingRecheckItems(nowISO, 8)
-	if err != nil || len(dueRecheck) == 0 {
-		return
-	}
-	now := parseStoreTimestampUTC(nowISO, e.nowUTC())
-	var filtered []DigestItem
-	for _, it := range dueRecheck {
-		// Recheck items whose active check timestamp is due (including legacy >2h items without next_check_at).
-		if resolveDigestItemNextCheckAt(it, now) <= nowISO {
-			filtered = append(filtered, it)
-		}
-	}
-	if len(filtered) > 0 {
-		_, _ = e.EnqueueBriefingWorkerJob(ctx, filtered, briefingRecheckSource, "scheduled active resolution check")
-	}
-}
-
 func (e *Engine) buildTriageCardViews(due []DigestItem) []map[string]any {
 	cardViews := make([]map[string]any, 0, len(due))
 	prefs := e.activeMutePreferences(e.nowUTC())
