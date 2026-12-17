@@ -435,4 +435,64 @@ describe('InboxDigestSection mark all read', () => {
       trust: 'trusted',
     });
   });
+
+  it('renders P1 priority badge and live_status pill alongside STAR brief on digest cards', async () => {
+    const items: DigestItem[] = [
+      {
+        id: 'dg-star-pri-1',
+        title: 'Release PR #88 canary check',
+        category: 'github',
+        source: 'github',
+        status: 'open',
+        trusted: true,
+        priority_score: 85,
+        priority_reason: 'top priority in batch',
+        live_status: 'CI running',
+        watch_condition: 'Canary checks pass',
+        event_count: 1,
+        brief: {
+          situation: 'Canary workflow running on PR #88.',
+          task: 'Monitor deployment health.',
+          current_state: 'waiting',
+          state_detail: 'Canary smoke test in progress',
+          model: 'local/qwen3:8b',
+          revision: 1,
+        },
+        updated_at: '2026-12-17T08:00:00Z',
+      },
+    ];
+
+    testServer.use(
+      http.get('/v1/assistant/attention', () =>
+        HttpResponse.json({
+          agents: [],
+          topics: [],
+          approvals: [],
+          digest: items,
+          mutes: [],
+          counts: { total: 1, open_digest: 1 },
+        })
+      ),
+      http.get('/v1/assistant/digest', () =>
+        HttpResponse.json({
+          items,
+          open_count: 1,
+          handled_count: 0,
+          noise_count: 0,
+          has_more: false,
+        })
+      )
+    );
+
+    window.location.hash = '#inbox/digest';
+    await appStore.refresh();
+    render(ToastContainer);
+    render(InboxView, { props: { initialTab: 'digest' } });
+
+    await screen.findByText('Release PR #88 canary check');
+    await screen.findByText('P1');
+    await screen.findByText('CI running');
+    await screen.findByText('Canary workflow running on PR #88.');
+    await screen.findByText('Canary smoke test in progress');
+  });
 });

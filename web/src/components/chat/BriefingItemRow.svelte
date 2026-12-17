@@ -10,6 +10,7 @@
   import { confirmStreamMute, type DigestIgnoreScope } from "../../lib/digest";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import Badge from "../Badge.svelte";
+  import DigestStarBrief from "../inbox/DigestStarBrief.svelte";
 
   interface Props {
     item: BriefingItem;
@@ -199,7 +200,9 @@
 
   {#if expanded}
     <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4] min-w-0">
-      {#if showFullSummary}
+      {#if item.brief}
+        <DigestStarBrief brief={item.brief} summary={showFullSummary ? item.summary : ""} />
+      {:else if showFullSummary}
         <div class="text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words">{item.summary}</div>
       {/if}
 
