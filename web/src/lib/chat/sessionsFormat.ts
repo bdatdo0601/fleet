@@ -95,7 +95,6 @@ interface PooledRepoAcc {
   subpath: string;
   path: string;
   devices: Set<string>;
-  matchesTarget: boolean;
   last_seen: string;
   use_count: number;
   sampleDetail: string;
@@ -122,12 +121,7 @@ function resolvePooledEntryValue(
   return (devHasWS && p.subpath) || p.tilde_path || p.path;
 }
 
-function addPooledRepoEntry(
-  byValue: Map<string, PooledRepoAcc>,
-  p: PathCatalogEntry,
-  val: string,
-  matchesTarget: boolean
-) {
+function addPooledRepoEntry(byValue: Map<string, PooledRepoAcc>, p: PathCatalogEntry, val: string) {
   const existing = byValue.get(val);
 
   if (!existing) {
@@ -137,7 +131,6 @@ function addPooledRepoEntry(
       subpath: p.subpath || '',
       path: p.path,
       devices: new Set([p.device]),
-      matchesTarget,
       last_seen: p.last_seen || '',
       use_count: p.use_count || 1,
       sampleDetail: `${p.device}: ${p.path}`,
@@ -147,7 +140,6 @@ function addPooledRepoEntry(
   }
 
   existing.devices.add(p.device);
-  existing.matchesTarget = existing.matchesTarget || matchesTarget;
   existing.use_count += p.use_count || 1;
 
   if ((p.last_seen || '') > existing.last_seen) {
@@ -160,10 +152,6 @@ function addPooledRepoEntry(
 }
 
 function comparePooledRepos(a: PooledRepoAcc, b: PooledRepoAcc) {
-  if (a.matchesTarget !== b.matchesTarget) {
-    return a.matchesTarget ? -1 : 1;
-  }
-
   if (a.last_seen !== b.last_seen) {
     return a.last_seen > b.last_seen ? -1 : 1;
   }
@@ -189,7 +177,7 @@ function formatPooledSuggestion(item: PooledRepoAcc) {
 }
 
 /**
- * Build repo suggestions from a paths catalog, prioritizing targetDevices.
+ * Build repo suggestions from a paths catalog, restricted to targetDevices.
  */
 export function buildRepoSuggestions(
   catalog: PathsCatalog | null | undefined,
@@ -203,16 +191,14 @@ export function buildRepoSuggestions(
   const byValue = new Map<string, PooledRepoAcc>();
 
   for (const p of entries) {
-    const matchesTarget = !hasTargets || targets.includes(p.device);
-
-    if (!(matchesTarget || (allHaveWS && p.subpath))) {
+    if (hasTargets && !targets.includes(p.device)) {
       continue;
     }
 
     const val = resolvePooledEntryValue(p, hasTargets, allHaveWS, deviceConfigs);
 
     if (val) {
-      addPooledRepoEntry(byValue, p, val, matchesTarget);
+      addPooledRepoEntry(byValue, p, val);
     }
   }
 
