@@ -170,12 +170,10 @@
           id="drawer-refresh"
           type="button"
           class="btn btn-sm flex-[1_1_200px]"
-          onclick={() => {
-            appStore.drawerOpen = false;
-            void appStore.refresh();
-          }}
+          disabled={appStore.refreshingApp}
+          onclick={() => appStore.refreshApp()}
         >
-          Refresh
+          {appStore.refreshingApp ? "Refreshing…" : "Refresh Fleet"}
         </button>
         <button
           id="drawer-theme"
