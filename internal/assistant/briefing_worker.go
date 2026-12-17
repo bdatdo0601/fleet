@@ -616,7 +616,7 @@ func (e *Engine) buildBriefingWorkerContext(ctx context.Context, items []DigestI
 			rawEvs, _ := e.store.ListDigestRawEvents(it.ID)
 			prefs.annotate(entry, it, rawEvs)
 			if len(rawEvs) > 0 {
-				entry["raw_events"] = rawEvs[:min(len(rawEvs), 6)]
+				entry["raw_events"] = rawEvs[max(0, len(rawEvs)-6):]
 			}
 		}
 		if e.deps != nil && it.Subject != "" {
@@ -641,15 +641,13 @@ func (e *Engine) buildBriefingWorkerContext(ctx context.Context, items []DigestI
 	return string(b)
 }
 
-// EnqueueBriefingWorkerJob queues a silent, request-driven background worker job for briefing synthesis or active resolution checks.
-func (e *Engine) EnqueueBriefingWorkerJob(ctx context.Context, items []DigestItem, jobKind, reason string) (int64, error) {
-	if e == nil || e.store == nil || len(items) == 0 {
+func (e *Engine) queueBriefingJob(ctx context.Context, items []DigestItem, kind, reason string) (int64, error) {
+	if len(items) == 0 {
 		return 0, nil
 	}
 	cfg := e.Config()
 	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
 	model := cmp.Or(strings.TrimSpace(tCfg.BriefingModel), DefaultTriageBriefingModel)
-	kind := cmp.Or(strings.TrimSpace(jobKind), briefingRecheckSource)
 
 	ids := make([]string, 0, len(items))
 	untrustedRefs := make([]UntrustedEventRef, 0, len(items))
@@ -680,7 +678,7 @@ Rules:
 Items context JSON:
 %s`, taskHeader, cmp.Or(reason, kind), "fleet_events_list", commitBriefingUpdatesToolName, contextJSON)
 
-	dedupeKey := fmt.Sprintf("briefing:%s:%s", kind, strings.Join(ids, ","))
+	dedupeKey := briefingJobKey(kind, items)
 	payload := map[string]any{
 		"prompt":            prompt,
 		"lane":              WorkerLaneBackground,
