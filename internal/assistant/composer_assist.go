@@ -108,6 +108,7 @@ type composerPeerInfo struct {
 	Repo      string
 	Harness   string
 	State     string
+	Task      string
 }
 
 type composerRepoInfo struct {
@@ -361,14 +362,18 @@ func enrichComposerState(state map[string]any, req ComposerAssistRequest, actx c
 	if len(actx.Fleet.Peers) > 0 {
 		peerRows := make([]map[string]string, 0, len(actx.Fleet.Peers))
 		for _, p := range actx.Fleet.Peers {
-			peerRows = append(peerRows, map[string]string{
+			row := map[string]string{
 				"session_id": p.SessionID,
 				"handle":     p.Handle,
 				"device":     p.Device,
 				"repo":       p.Repo,
 				"harness":    p.Harness,
 				"state":      p.State,
-			})
+			}
+			if p.Task != "" && req.PendingFileCount == 0 {
+				row["task"] = p.Task
+			}
+			peerRows = append(peerRows, row)
 		}
 		state["live_peers"] = peerRows
 	}
@@ -486,6 +491,11 @@ func buildComposerRoutingQuestions(cfg Config, req ComposerAssistRequest, actx c
 		Criteria:     map[string]string{"true": "Contains likely secret or destructive command", "false": "Safe routine message"},
 	})
 
+	if req.PendingFileCount == 0 {
+		if question := overlapQuestion(actx.Fleet.Peers); question != nil {
+			qs = append(qs, *question)
+		}
+	}
 	qs = append(qs, buildComposerSlotQuestions(actx)...)
 	return qs
 }

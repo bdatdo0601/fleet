@@ -23,6 +23,7 @@
     autocompleteOpen: boolean;
     onSelectTopicOverride: (override: ComposerAssistTopicOverride | null) => void;
     onRunFastPath: (fp: ComposerFastPathHint) => void;
+    onReviewOverlap: (peer: ComposerOption, task?: string) => void;
     onDismissFastPath: () => void;
     onToggleModelTier: () => void;
     onAttachFile: () => void;
@@ -43,6 +44,7 @@
     autocompleteOpen,
     onSelectTopicOverride,
     onRunFastPath,
+    onReviewOverlap,
     onDismissFastPath,
     onToggleModelTier,
     onAttachFile,
@@ -83,6 +85,12 @@
   });
 
   const localSecretWarning = $derived(hasLikelySecretText(trimmed));
+
+  const canReviewOverlap = $derived(
+    effectiveFastPath?.kind === 'spawn_session' &&
+    !assistState.loading && !localSecretWarning &&
+    !assistState.slotOverrides.repoPath && !assistState.slotOverrides.device
+  );
 
   const nudges = $derived.by(() => {
     const serverNudges = assistState.response?.nudges ?? [];
@@ -264,7 +272,19 @@
     {/if}
 
     {#each nudges as nudge (nudge.kind)}
-      {#if nudge.kind === 'file_missing'}
+      {#if nudge.kind === 'overlapping_session' && canReviewOverlap && nudge.options?.[0]}
+        {@const peer = nudge.options[0]}
+        <button
+          type="button"
+          class={CHIP_CLS}
+          disabled={submitDisabled}
+          title={nudge.detail}
+          onclick={() => onReviewOverlap(peer, nudge.detail)}
+        >
+          <span class="text-text-soft shrink-0">Similar work</span>
+          <span class="truncate text-accent-text">Follow up with @{peer.label}…</span>
+        </button>
+      {:else if nudge.kind === 'file_missing'}
         <button type="button" class={CHIP_CLS} title={nudge.detail || nudge.label} onclick={onAttachFile}>
           <span>📎</span>
           <span>{nudge.label}</span>

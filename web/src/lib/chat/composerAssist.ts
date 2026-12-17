@@ -266,6 +266,7 @@ export function createComposerAssistController(opts: {
         })
         .catch(() => {
           if (seq === reqSeq && !ctrl.signal.aborted) {
+            state.response = null;
             state.loading = false;
             emit();
           }
