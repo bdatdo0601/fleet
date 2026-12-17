@@ -56,11 +56,18 @@ describe('Chat session cards', () => {
       data: {
         ...build,
         state: 'waiting_permission',
+        git_diff_stat:
+          'src/a.ts | 20 +++--\nsrc/b.ts | 4 +\n 2 files changed, 18 insertions(+), 6 deletions(-)',
         pending_action: { action_id: 'a1', tool: 'Run', detail: 'make test' },
         effective_capabilities: { remote_approve: { ok: true } },
       },
     });
     await tick();
+    const card = screen.getByText('Builder').closest('article');
+    expect(card?.textContent).not.toContain('src/a.ts');
+    expect(screen.getByText('2 files')).toBeTruthy();
+    expect(screen.getByText('+18').classList.contains('text-ok-text')).toBe(true);
+    expect(screen.getByText('-6').classList.contains('text-danger-text')).toBe(true);
     expect(screen.getByText('Run: make test')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Approve' })).toBeTruthy();
     expect(screen.getByText('Waiting (1)')).toBeTruthy();
@@ -75,6 +82,7 @@ describe('Chat session cards', () => {
     });
     await tick();
     expect(screen.queryByText('Run: make test')).toBeNull();
+    expect(screen.queryByText('2 files')).toBeNull();
     expect(screen.getByText('Tests passed')).toBeTruthy();
     await fireEvent.click(screen.getByRole('button', { name: /Details ▾/ }));
     expect(screen.getByText('Build finished')).toBeTruthy();

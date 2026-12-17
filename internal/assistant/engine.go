@@ -124,6 +124,7 @@ type Engine struct {
 	triageRetryBackoffUntil  time.Time
 	triageRetryMode          string
 	briefingRecheckLastAt    time.Time
+	briefingQueueMu          sync.Mutex
 	loudPingMu               sync.Mutex
 	recentLoudPings          []time.Time
 	mutesMigrated            bool
