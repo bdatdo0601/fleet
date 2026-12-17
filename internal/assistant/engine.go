@@ -304,6 +304,7 @@ type Engine struct {
 	triageLastSweepAt        time.Time
 	triageRetryCounts        map[string]int
 	triageRetryBackoffUntil  time.Time
+	triageRetryMode          string
 	loudPingMu               sync.Mutex
 	recentLoudPings          []time.Time
 	mutesMigrated            bool

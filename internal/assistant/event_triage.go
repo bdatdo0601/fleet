@@ -4,7 +4,10 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -212,7 +215,12 @@ func (e *Engine) maybeRunTriageSweep(ctx context.Context, now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if e.inTriageRetryBackoff(now) {
+	inBackoff, pendingMode := e.triageRetryState(now)
+	if inBackoff {
+		return
+	}
+	if pendingMode == "briefing" {
+		e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: "briefing", Force: false})
 		return
 	}
 	urgentOnly := (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now)
@@ -244,23 +252,32 @@ func (e *Engine) bumpTriageRetryCount(id string) int {
 	return e.triageRetryCounts[id]
 }
 
-func (e *Engine) setTriageRetryBackoff(until time.Time) {
+func (e *Engine) setTriageRetryBackoff(until time.Time, mode string) {
 	e.routerMu.Lock()
 	e.triageRetryBackoffUntil = until
+	e.triageRetryMode = mode
 	e.routerMu.Unlock()
 }
 
 func (e *Engine) clearTriageRetryBackoff() {
 	e.routerMu.Lock()
 	e.triageRetryBackoffUntil = time.Time{}
+	e.triageRetryMode = ""
 	e.routerMu.Unlock()
 }
 
-func (e *Engine) inTriageRetryBackoff(now time.Time) bool {
+func (e *Engine) triageRetryState(now time.Time) (inBackoff bool, pendingMode string) {
 	e.routerMu.Lock()
 	until := e.triageRetryBackoffUntil
+	mode := e.triageRetryMode
 	e.routerMu.Unlock()
-	return !until.IsZero() && now.Before(until)
+	if until.IsZero() {
+		return false, ""
+	}
+	if now.Before(until) {
+		return true, mode
+	}
+	return false, mode
 }
 
 func (e *Engine) clearTriageRetryCounts(due []DigestItem) {
@@ -271,16 +288,73 @@ func (e *Engine) clearTriageRetryCounts(due []DigestItem) {
 	}
 }
 
-func (e *Engine) deferTransientTriageBatch(due []DigestItem, now time.Time, errText string) []DigestItem {
+func resolveTriageModel(cfg Config, tCfg EventTriageConfig) string {
+	return cmp.Or(strings.TrimSpace(tCfg.Model), strings.TrimSpace(cfg.Models.Fast), strings.TrimSpace(cfg.Models.DefaultChat))
+}
+
+func extractLLMHTTPStatusCode(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	_, rest, ok := strings.Cut(err.Error(), "LLM HTTP ")
+	if !ok || len(rest) < 3 {
+		return 0, false
+	}
+	code, convErr := strconv.Atoi(rest[:3])
+	if convErr != nil {
+		return 0, false
+	}
+	return code, true
+}
+
+func isRetryableTriageError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if code, ok := extractLLMHTTPStatusCode(err); ok {
+		return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
+	}
+	return true
+}
+
+func formatTriageRetryNote(model string, err error) string {
+	modelLabel := cmp.Or(strings.TrimSpace(model), "LLM")
+	if err == nil {
+		return fmt.Sprintf("Transient LLM error (%s); retrying automatically", modelLabel)
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "truncated content"):
+		return fmt.Sprintf("Triage output truncated (%s); retrying smaller batch", modelLabel)
+	case strings.Contains(low, "empty content"):
+		return fmt.Sprintf("LLM returned empty content (%s); retrying automatically", modelLabel)
+	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(low, "deadline exceeded") || strings.Contains(low, "timed out") || strings.Contains(low, "timeout"):
+		return fmt.Sprintf("LLM timeout (%s); retrying automatically", modelLabel)
+	case strings.Contains(low, "429") || strings.Contains(low, "rate limit"):
+		return fmt.Sprintf("LLM rate limit (%s); retrying automatically", modelLabel)
+	default:
+		if code, ok := extractLLMHTTPStatusCode(err); ok {
+			return fmt.Sprintf("Transient LLM HTTP %d (%s); retrying automatically", code, modelLabel)
+		}
+		return fmt.Sprintf("Transient LLM error (%s); retrying automatically", modelLabel)
+	}
+}
+
+func (e *Engine) deferTransientTriageBatch(due []DigestItem, now time.Time, model string, llmErr error) []DigestItem {
 	nextSettleISO := formatTimerUTC(now.UTC().Add(triageRetryBackoff))
 	nowISO := formatTimerUTC(now.UTC())
+	note := formatTriageRetryNote(model, llmErr)
+	traceReason := note
+	if llmErr != nil {
+		traceReason = truncateText(llmErr.Error(), 160)
+	}
 	var exhausted []DigestItem
 	for _, it := range due {
 		attempts := e.bumpTriageRetryCount(it.ID)
 		if attempts < triageMaxTransientRetries {
-			_, _ = e.store.DeferDigestTransientRetry(it.ID, it.Revision, nextSettleISO, nowISO)
+			_, _ = e.store.DeferDigestTransientRetry(it.ID, it.Revision, nextSettleISO, nowISO, note)
 			e.recordTriageDecisionTrace(it, triageDecisionItem{
-				TriageNote: truncateText(cmp.Or(errText, "Transient LLM error; retrying"), 160),
+				TriageNote: traceReason,
 				ActorType:  ActorTypeSystem,
 				ActorID:    "triage_retry",
 			}, "retry_backoff", normalizeDigestChannel(it.SuggestedChannel), "", 0)
@@ -386,6 +460,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 		due = e.autoResolveExpiredHandledDefers(due, nowISO, &st)
 	}
 	if len(due) == 0 {
+		e.clearTriageRetryBackoff()
 		e.enqueueDueBriefingRechecks(ctx, nowISO)
 		e.populateTriageQueueStatus(now, &st)
 		e.saveTriageStatus(st)
@@ -401,14 +476,17 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	decisions, llmErr := e.decideTriageBatch(ctx, cfg, tCfg, due, candTopics, recentGroupKeys, mode)
 	if llmErr != nil {
 		st.LastError = llmErr.Error()
-		e.setTriageRetryBackoff(now.Add(triageRetryBackoff))
-		due = e.deferTransientTriageBatch(due, now, llmErr.Error())
-		if len(due) == 0 {
-			e.populateTriageQueueStatus(now, &st)
-			e.saveTriageStatus(st)
-			e.publishEvent(StreamEvent{Type: "triage_updated", Data: st})
-			return st
+		if isRetryableTriageError(llmErr) {
+			due = e.deferTransientTriageBatch(due, now, resolveTriageModel(cfg, tCfg), llmErr)
+			if len(due) == 0 {
+				e.setTriageRetryBackoff(now.Add(triageRetryBackoff), mode)
+				e.populateTriageQueueStatus(now, &st)
+				e.saveTriageStatus(st)
+				e.publishEvent(StreamEvent{Type: "triage_updated", Data: st})
+				return st
+			}
 		}
+		e.clearTriageRetryBackoff()
 		decisions = fallbackTriageDecisions(due)
 		e.clearTriageRetryCounts(due)
 	} else {
@@ -506,7 +584,7 @@ func (e *Engine) buildTriageCardViews(due []DigestItem) []map[string]any {
 }
 
 func triageDecisionMaxTokens(cardCount int) int {
-	return min(max(1600, cardCount*160), 4096)
+	return min(max(2400, cardCount*200), 4096)
 }
 
 func (e *Engine) decideTriageBatch(
@@ -525,7 +603,7 @@ func (e *Engine) decideTriageBatch(
 	if err != nil || (strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled) {
 		return fallbackTriageDecisions(due), nil
 	}
-	model := cmp.Or(strings.TrimSpace(tCfg.Model), strings.TrimSpace(rtCfg.Models.Fast), strings.TrimSpace(rtCfg.Models.DefaultChat))
+	model := resolveTriageModel(rtCfg, tCfg)
 	if model == "" {
 		return fallbackTriageDecisions(due), nil
 	}

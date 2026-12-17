@@ -402,17 +402,18 @@ func (s *Store) GetTriageTriggerState(nowISO string, urgentOnly bool, maxPending
 }
 
 // DeferDigestTransientRetry re-arms settle_until for a transient triage failure without advancing reviewed_revision.
-func (s *Store) DeferDigestTransientRetry(id string, expectedRevision int, nextSettleISO, nowISO string) (bool, error) {
+func (s *Store) DeferDigestTransientRetry(id string, expectedRevision int, nextSettleISO, nowISO, triageNote string) (bool, error) {
 	if s == nil || s.db == nil {
 		return false, errors.New("assistant store is closed")
 	}
+	note := truncateText(cmp.Or(strings.TrimSpace(triageNote), "Transient LLM error; retrying automatically"), 200)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res, err := s.db.Exec(
 		`UPDATE assistant_digest_items
-		 SET settle_until = ?, triage_note = 'Transient LLM error; retrying automatically', updated_at = ?
+		 SET settle_until = ?, triage_note = ?, updated_at = ?
 		 WHERE id = ? AND status = 'open' AND read_at = '' AND (? <= 0 OR revision = ?)`,
-		strings.TrimSpace(nextSettleISO), cmp.Or(strings.TrimSpace(nowISO), registry.NowISO()),
+		strings.TrimSpace(nextSettleISO), note, cmp.Or(strings.TrimSpace(nowISO), registry.NowISO()),
 		strings.TrimSpace(id), expectedRevision, expectedRevision,
 	)
 	if err != nil {
