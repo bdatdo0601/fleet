@@ -120,6 +120,9 @@ func TestBatchedJevCrossCardPrioritizationAndFastNoiseDrop(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			if maybeHandleMockDigestSynthesis(w, r) {
+				return
+			}
 			var req struct {
 				Model    string `json:"model"`
 				Messages []struct {
@@ -257,6 +260,9 @@ func TestTriageMergeIntoActiveBriefingUpdatesFieldsAndSemanticAutoClear(t *testi
 		case strings.HasSuffix(r.URL.Path, "/alpha/decisions"):
 			http.NotFound(w, r)
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			if maybeHandleMockDigestSynthesis(w, r) {
+				return
+			}
 			raw, _ := json.Marshal(map[string]any{
 				"decisions": []map[string]any{
 					{
@@ -370,6 +376,9 @@ func TestResearchBriefActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			if maybeHandleMockDigestSynthesis(w, r) {
+				return
+			}
 			raw, _ := json.Marshal(map[string]any{
 				"decisions": []map[string]any{
 					{

@@ -1,7 +1,10 @@
 package assistant
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,6 +16,59 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/events"
 )
+
+func maybeHandleMockDigestSynthesis(w http.ResponseWriter, r *http.Request) bool {
+	bodyBytes, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	var req struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(bodyBytes, &req); err != nil {
+		return false
+	}
+	var payload struct {
+		Task  string           `json:"task"`
+		Items []map[string]any `json:"items"`
+	}
+	for _, m := range req.Messages {
+		if m.Role != "user" {
+			continue
+		}
+		raw := m.Content
+		start := strings.IndexByte(raw, '{')
+		end := strings.LastIndexByte(raw, '}')
+		if start >= 0 && end > start {
+			if err := json.Unmarshal([]byte(raw[start:end+1]), &payload); err == nil && payload.Task == "digest_synthesis" {
+				break
+			}
+		}
+		payload.Task = ""
+	}
+	if payload.Task != "digest_synthesis" {
+		return false
+	}
+	briefs := make([]map[string]any, 0, len(payload.Items))
+	for _, it := range payload.Items {
+		title := strVal(it["title"])
+		summary := strVal(it["summary"])
+		briefs = append(briefs, map[string]any{
+			"id":            strVal(it["id"]),
+			"title":         title,
+			"summary":       summary,
+			"situation":     cmp.Or(summary, title),
+			"current_state": "fyi",
+			"state_detail":  title,
+		})
+	}
+	rawJSON, _ := json.Marshal(map[string]any{"briefs": briefs})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
+	})
+	return true
+}
 
 func extractTriageMockPayload(r *http.Request) ([]map[string]any, map[string]any) {
 	var req struct {
@@ -43,6 +99,9 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	var decisionCalls int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			if maybeHandleMockDigestSynthesis(w, r) {
+				return
+			}
 			decisionCalls++
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
@@ -213,6 +272,9 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	nextChannel := "general"
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			if maybeHandleMockDigestSynthesis(w, r) {
+				return
+			}
 			decisionCalls++
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
@@ -394,6 +456,9 @@ func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
 	var decisionCalls int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			if maybeHandleMockDigestSynthesis(w, r) {
+				return
+			}
 			decisionCalls++
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
@@ -691,6 +756,9 @@ func TestUnifiedAgentTransitionTopicMatchingAndTriage(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			if maybeHandleMockDigestSynthesis(w, r) {
+				return
+			}
 			cards, payload := extractTriageMockPayload(r)
 			mu.Lock()
 			decCalls++
@@ -1006,6 +1074,9 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			if maybeHandleMockDigestSynthesis(w, r) {
+				return
+			}
 			cards, _ := extractTriageMockPayload(r)
 			var subjs []string
 			decs := make([]map[string]any, 0, len(cards))
@@ -1631,6 +1702,9 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			if maybeHandleMockDigestSynthesis(w, r) {
+				return
+			}
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
@@ -1857,6 +1931,9 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			if maybeHandleMockDigestSynthesis(w, r) {
+				return
+			}
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {

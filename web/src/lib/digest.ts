@@ -94,6 +94,7 @@ function describeHandledDisposition(item: DigestItem, ch: string) {
   return {
     label: reason ? `Handled · ${reason}` : 'Handled',
     variant: 'neutral',
+    targetHash: undefined,
   } satisfies DigestDispositionBadge;
 }
 
@@ -140,6 +141,101 @@ function describeDeferredDisposition(item: DigestItem) {
   return null;
 }
 
+export function isDigestSettling(item: DigestItem, isRead: boolean, nowMs = Date.now()) {
+  if (isRead) {
+    return false;
+  }
+
+  const st = (item.status || '').toLowerCase();
+
+  if (st && st !== 'open') {
+    return false;
+  }
+
+  if (!item.settle_until) {
+    return false;
+  }
+
+  const ms = Date.parse(item.settle_until);
+
+  return Number.isFinite(ms) && ms > nowMs;
+}
+
+export function isDigestBurstSettling(item: DigestItem, isRead: boolean, nowMs = Date.now()) {
+  if (!isDigestSettling(item, isRead, nowMs)) {
+    return false;
+  }
+
+  const tier = (item.triage_tier || '').toLowerCase();
+
+  return tier === 'bursty' || (item.event_count || 0) > 1;
+}
+
+export function formatSettleRemaining(settleUntil?: string, nowMs = Date.now()) {
+  if (!settleUntil) {
+    return '';
+  }
+
+  const ms = Date.parse(settleUntil);
+
+  if (!Number.isFinite(ms) || ms <= nowMs) {
+    return '';
+  }
+
+  const diffSec = Math.ceil((ms - nowMs) / 1000);
+
+  if (diffSec < 10) {
+    return '<10s';
+  }
+
+  if (diffSec < 60) {
+    return `~${diffSec}s`;
+  }
+
+  return `~${Math.ceil(diffSec / 60)}m`;
+}
+
+function makeBriefStateBadge(label: string, variant: BadgeVariant) {
+  return { label, variant };
+}
+
+export function describeBriefState(state?: string) {
+  switch ((state || '').toLowerCase()) {
+    case 'needs_reply':
+      return makeBriefStateBadge('Needs reply', 'warn');
+    case 'action_needed':
+      return makeBriefStateBadge('Action needed', 'warn');
+    case 'blocked':
+      return makeBriefStateBadge('Blocked', 'danger');
+    case 'waiting':
+      return makeBriefStateBadge('Waiting', 'info');
+    case 'resolved':
+      return makeBriefStateBadge('Resolved', 'ok');
+    case 'fyi':
+      return makeBriefStateBadge('FYI', 'neutral');
+    default:
+      return null;
+  }
+}
+
+function makeDispositionBadge(label: string, variant: BadgeVariant, targetHash?: string) {
+  return { label, variant, targetHash } satisfies DigestDispositionBadge;
+}
+
+function describeSettlingDisposition(item: DigestItem) {
+  const tier = (item.triage_tier || '').toLowerCase();
+
+  if (tier === 'bursty' || (item.event_count || 0) > 1) {
+    return makeDispositionBadge('Settling · burst', 'info');
+  }
+
+  if (tier === 'low') {
+    return makeDispositionBadge('Settling · low', 'neutral');
+  }
+
+  return makeDispositionBadge('Settling', 'neutral');
+}
+
 function describeDefaultDisposition(item: DigestItem, isRead: boolean, st: string) {
   if (!isRead && (!st || st === 'open')) {
     const deferred = describeDeferredDisposition(item);
@@ -149,30 +245,15 @@ function describeDefaultDisposition(item: DigestItem, isRead: boolean, st: strin
     }
   }
 
-  if (
-    !isRead &&
-    item.settle_until &&
-    Number.isFinite(Date.parse(item.settle_until)) &&
-    Date.parse(item.settle_until) > Date.now()
-  ) {
-    return {
-      label: 'Settling',
-      variant: 'neutral',
-      targetHash: undefined,
-    } satisfies DigestDispositionBadge;
+  if (isDigestSettling(item, isRead)) {
+    return describeSettlingDisposition(item);
   }
 
   if (!isRead && (!st || st === 'open')) {
-    return {
-      label: 'Ready',
-      variant: 'info',
-      targetHash: undefined,
-    } satisfies DigestDispositionBadge;
+    return makeDispositionBadge('Ready', 'info');
   }
 
-  return isRead
-    ? ({ label: 'Handled', variant: 'neutral' } satisfies DigestDispositionBadge)
-    : null;
+  return isRead ? makeDispositionBadge('Handled', 'neutral') : null;
 }
 
 export function describeDigestDisposition(item: DigestItem, isRead: boolean) {
@@ -189,10 +270,7 @@ export function describeDigestDisposition(item: DigestItem, isRead: boolean) {
     case 'noise': {
       const reason = formatDispositionReason(item.disposition_reason);
 
-      return {
-        label: reason ? `Noise · ${reason}` : 'Noise',
-        variant: 'neutral',
-      } satisfies DigestDispositionBadge;
+      return makeDispositionBadge(reason ? `Noise · ${reason}` : 'Noise', 'neutral');
     }
 
     default:

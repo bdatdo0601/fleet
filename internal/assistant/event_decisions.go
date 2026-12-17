@@ -57,16 +57,19 @@ type EventDecision struct {
 
 // DigestRawEvent represents one raw event linked to a DigestItem via assistant_digest_events.
 type DigestRawEvent struct {
-	DigestID    string `json:"digest_id"`
-	RawEventID  int64  `json:"raw_event_id"`
-	EventType   string `json:"event_type"`
-	Source      string `json:"source"`
-	Actor       string `json:"actor,omitempty"`
-	Title       string `json:"title"`
-	Severity    string `json:"severity"`
-	Trusted     bool   `json:"trusted"`
-	TrustSource string `json:"trust_source,omitempty"`
-	CreatedAt   string `json:"created_at"`
+	DigestID           string `json:"digest_id"`
+	RawEventID         int64  `json:"raw_event_id"`
+	EventType          string `json:"event_type"`
+	Source             string `json:"source"`
+	Actor              string `json:"actor,omitempty"`
+	Title              string `json:"title"`
+	Summary            string `json:"summary,omitempty"`
+	Severity           string `json:"severity"`
+	Trusted            bool   `json:"trusted"`
+	TrustSource        string `json:"trust_source,omitempty"`
+	CurrentRuleTrusted *bool  `json:"current_rule_trusted,omitempty"`
+	CurrentRuleSource  string `json:"current_rule_source,omitempty"`
+	CreatedAt          string `json:"created_at"`
 }
 
 const eventDecisionsSchema = `
@@ -100,6 +103,7 @@ CREATE TABLE IF NOT EXISTS assistant_digest_events (
   source       TEXT NOT NULL DEFAULT '',
   actor        TEXT NOT NULL DEFAULT '',
   title        TEXT NOT NULL DEFAULT '',
+  summary      TEXT NOT NULL DEFAULT '',
   severity     TEXT NOT NULL DEFAULT 'info',
   trusted      INTEGER NOT NULL DEFAULT 1,
   trust_source TEXT NOT NULL DEFAULT '',
@@ -110,8 +114,10 @@ CREATE INDEX IF NOT EXISTS idx_digest_events_raw ON assistant_digest_events(raw_
 `
 
 func migrateEventDecisionsSchema(db *sql.DB) error {
-	_, err := db.Exec(eventDecisionsSchema)
-	return err
+	if _, err := db.Exec(eventDecisionsSchema); err != nil {
+		return err
+	}
+	return ensureColumn(db, "assistant_digest_events", "summary", "TEXT NOT NULL DEFAULT ''")
 }
 
 const eventDecisionSelectCols = `id, raw_event_id, digest_id, inbox_id, topic_id, approval_id,
@@ -367,7 +373,7 @@ func (s *Store) ListDigestRawEvents(digestID string) ([]DigestRawEvent, error) {
 		return nil, errors.New("assistant store is closed")
 	}
 	rows, err := s.db.Query(
-		`SELECT digest_id, raw_event_id, event_type, source, actor, title, severity, trusted, trust_source, created_at
+		`SELECT digest_id, raw_event_id, event_type, source, actor, title, summary, severity, trusted, trust_source, created_at
 		 FROM assistant_digest_events WHERE digest_id = ? ORDER BY raw_event_id ASC`,
 		cleanID,
 	)
@@ -381,7 +387,7 @@ func (s *Store) ListDigestRawEvents(digestID string) ([]DigestRawEvent, error) {
 		var trustedInt int
 		if sErr := rows.Scan(
 			&r.DigestID, &r.RawEventID, &r.EventType, &r.Source, &r.Actor,
-			&r.Title, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt,
+			&r.Title, &r.Summary, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt,
 		); sErr != nil {
 			return nil, sErr
 		}

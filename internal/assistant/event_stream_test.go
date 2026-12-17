@@ -189,7 +189,7 @@ func TestDigestCompactionEscalateDismissToolsAndLearning(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := listOut.(map[string]any)["items"].([]DigestItem)
-	if len(items) != 1 || len(items[0].Bullets) != 3 {
+	if len(items) != 1 || len(items[0].RawEvents) != 3 || items[0].EventCount != 3 || len(items[0].Bullets) != 0 {
 		t.Fatalf("unexpected deterministic digest item: %+v", items)
 	}
 

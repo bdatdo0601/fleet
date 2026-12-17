@@ -1,6 +1,7 @@
 import type { HITLScorecard } from './chat/permissions';
 import type { WidgetActionState } from './chat/widgetActionState';
 import type { JsonObject, JsonValue } from './decode';
+import type { DigestBrief, DigestRawEvent } from './triageTypes';
 
 export type BadgeVariant = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
 
@@ -369,6 +370,9 @@ export interface DigestItem {
   event_count?: number;
   bullets?: JsonValue[];
   trusted?: boolean;
+  untrusted_events?: UntrustedEventRef[];
+  brief?: DigestBrief;
+  raw_events?: DigestRawEvent[];
   reviewed_event_count?: number;
   last_reviewed_at?: string;
   revision?: number;
@@ -528,6 +532,8 @@ export interface ModalOptions {
 export type {
   DeadEvent,
   DeadEventsListResponse,
+  DigestBrief,
+  DigestRawEvent,
   EventDecision,
   EventsListResponse,
   FleetEvent,

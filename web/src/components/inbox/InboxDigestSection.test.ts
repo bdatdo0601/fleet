@@ -1,5 +1,5 @@
 // oxlint-disable landmines/colocated-tests -- integration test exercises InboxDigestSection via InboxView
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { afterEach, describe, expect, it } from 'vitest';
 import { getNumberProp, getStringProp, parseJsonObject } from '../../lib/decode';
@@ -260,5 +260,179 @@ describe('InboxDigestSection mark all read', () => {
     expect(bulletEl.className).toContain('wrap-anywhere');
     expect(summaryEl.className).toContain('wrap-anywhere');
     expect(triageEl?.className).toContain('wrap-anywhere');
+  });
+
+  it('renders STAR brief, collapsible raw events, burst settling indicator, and trust future controls', async () => {
+    const futureSettle = new Date(Date.now() + 90_000).toISOString();
+
+    const trustPayloads: Array<{
+      source: string;
+      type: string;
+      actor?: string;
+      trust: string;
+    }> = [];
+
+    const items: DigestItem[] = [
+      {
+        id: 'dg-star-1',
+        title: 'Deploy PR #42 ready',
+        category: 'github',
+        source: 'github',
+        status: 'open',
+        trusted: true,
+        event_count: 1,
+        brief: {
+          situation: 'PR #42 fixes token refresh.',
+          task: 'Review and merge before release.',
+          action: 'CI ran unit and lint suites.',
+          result: 'All checks passed.',
+          current_state: 'action_needed',
+          state_detail: 'Needs final review before merge',
+          model: 'local/qwen3:8b',
+          revision: 1,
+        },
+        raw_events: [
+          {
+            digest_id: 'dg-star-1',
+            raw_event_id: 901,
+            event_type: 'github.pr.review_requested',
+            source: 'github',
+            title: 'Review requested on PR #42',
+            summary: 'Alice asked for review after fixing refresh test',
+            severity: 'info',
+            trusted: true,
+            created_at: '2026-12-16T10:00:00Z',
+          },
+        ],
+        updated_at: '2026-12-16T10:01:00Z',
+      },
+      {
+        id: 'dg-burst-2',
+        title: 'Slack channel burst',
+        category: 'slack',
+        source: 'plugin:slacker',
+        status: 'open',
+        trusted: false,
+        triage_tier: 'bursty',
+        event_count: 3,
+        settle_until: futureSettle,
+        untrusted_events: [{ source: 'plugin:slacker', type: 'slack.message', actor: 'U_EXT' }],
+        raw_events: [
+          {
+            digest_id: 'dg-burst-2',
+            raw_event_id: 902,
+            event_type: 'slack.message',
+            source: 'plugin:slacker',
+            actor: 'U_EXT',
+            title: 'Check staging deploy?',
+            summary: 'Saw timeout spikes after deploy',
+            severity: 'warn',
+            trusted: false,
+            created_at: '2026-12-16T10:02:00Z',
+          },
+        ],
+        updated_at: '2026-12-16T10:02:00Z',
+      },
+    ];
+
+    testServer.use(
+      http.get('/v1/assistant/attention', () =>
+        HttpResponse.json({
+          agents: [],
+          topics: [],
+          approvals: [],
+          digest: items,
+          mutes: [],
+          counts: { total: items.length, open_digest: items.length },
+        })
+      ),
+      http.get('/v1/assistant/digest', () =>
+        HttpResponse.json({
+          items,
+          open_count: items.length,
+          handled_count: 0,
+          noise_count: 0,
+          has_more: false,
+        })
+      ),
+      http.put('/v1/assistant/permissions/event-trust', async ({ request }) => {
+        const body = parseJsonObject(await request.text()) ?? {};
+        trustPayloads.push({
+          source: getStringProp(body, 'source'),
+          type: getStringProp(body, 'type'),
+          actor: getStringProp(body, 'actor') || undefined,
+          trust: getStringProp(body, 'trust'),
+        });
+
+        return HttpResponse.json({ ok: true });
+      })
+    );
+
+    window.location.hash = '#inbox/digest';
+    await appStore.refresh();
+    render(ToastContainer);
+    render(InboxView, { props: { initialTab: 'digest' } });
+
+    await screen.findByText('Deploy PR #42 ready');
+    await screen.findByText('Action needed');
+    await screen.findByText('Needs final review before merge');
+    await screen.findByText('local/qwen3:8b');
+    await screen.findByText('PR #42 fixes token refresh.');
+    await screen.findByText('Review and merge before release.');
+    await screen.findByText('CI ran unit and lint suites.');
+    await screen.findByText('All checks passed.');
+
+    await screen.findByText('Trusted');
+    await screen.findByText('Untrusted');
+    await screen.findByText('Settling · burst');
+    await screen.findByText(/Burst settling: coalescing rapid updates/);
+
+    const starArticle = screen.getByText('Deploy PR #42 ready').closest('article');
+
+    if (!starArticle) {
+      throw new Error('Expected DigestCard article for dg-star-1');
+    }
+
+    const starWithin = within(starArticle);
+    const rawToggle = starWithin.getByRole('button', { name: /Raw events \(1\)/ });
+    expect(rawToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(starWithin.queryByText('Alice asked for review after fixing refresh test')).toBeNull();
+
+    await fireEvent.click(rawToggle);
+    expect(rawToggle.getAttribute('aria-expanded')).toBe('true');
+    await starWithin.findByText('Alice asked for review after fixing refresh test');
+    await starWithin.findByText('github.pr.review_requested');
+
+    const untrustBtn = starWithin.getAllByRole('button', { name: 'Untrust future' })[0];
+    await fireEvent.click(untrustBtn);
+    await waitFor(() => {
+      expect(trustPayloads).toHaveLength(1);
+    });
+    expect(trustPayloads[0]).toEqual({
+      source: 'github',
+      type: 'github.pr.review_requested',
+      actor: undefined,
+      trust: 'untrusted',
+    });
+
+    const burstArticle = screen.getByText('Slack channel burst').closest('article');
+
+    if (!burstArticle) {
+      throw new Error('Expected DigestCard article for dg-burst-2');
+    }
+
+    const burstWithin = within(burstArticle);
+    await fireEvent.click(burstWithin.getByRole('button', { name: 'Trust future' }));
+    await fireEvent.click(burstWithin.getByRole('button', { name: 'This actor (U_EXT)' }));
+
+    await waitFor(() => {
+      expect(trustPayloads).toHaveLength(2);
+    });
+    expect(trustPayloads[1]).toEqual({
+      source: 'plugin:slacker',
+      type: 'slack.message',
+      actor: 'U_EXT',
+      trust: 'trusted',
+    });
   });
 });

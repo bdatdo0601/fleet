@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -413,9 +414,9 @@ func collectSlackLookupInputsForItem(it DigestItem) (chIDs, userIDs, texts []str
 			addCh(b.ChannelID)
 		}
 	}
-	for _, txt := range []string{it.Title, it.BriefingLine, it.Summary, it.BriefingGroupLabel} {
+	scanTxt := func(txt string) {
 		if txt == "" {
-			continue
+			return
 		}
 		texts = append(texts, txt)
 		for _, m := range slackChanIDInTextRE.FindAllStringSubmatch(txt, -1) {
@@ -427,6 +428,13 @@ func collectSlackLookupInputsForItem(it DigestItem) (chIDs, userIDs, texts []str
 				userIDs = append(userIDs, m[1])
 			}
 		}
+	}
+	for _, txt := range []string{it.Title, it.BriefingLine, it.Summary, it.BriefingGroupLabel} {
+		scanTxt(txt)
+	}
+	for _, re := range it.RawEvents {
+		scanTxt(re.Title)
+		scanTxt(re.Summary)
 	}
 	return chIDs, userIDs, texts
 }
@@ -465,13 +473,9 @@ func (e *Engine) enrichBriefingUpdateSlackNames(ctx context.Context, cur DigestI
 	return upd
 }
 
-func (e *Engine) enrichBriefingSlackDisplayNames(ctx context.Context, items []DigestItem) []DigestItem {
-	if len(items) == 0 || e == nil || e.mcp == nil {
-		return items
-	}
+func collectSlackLookupBatch(items []DigestItem) (chIDs, userIDs []string) {
 	seenCh := make(map[string]bool)
 	seenUser := make(map[string]bool)
-	var chIDs, userIDs []string
 	for _, it := range items {
 		cids, uids, _ := collectSlackLookupInputsForItem(it)
 		for _, c := range cids {
@@ -487,13 +491,24 @@ func (e *Engine) enrichBriefingSlackDisplayNames(ctx context.Context, items []Di
 			}
 		}
 	}
-	if len(chIDs) == 0 && len(userIDs) == 0 {
-		return items
+	return chIDs, userIDs
+}
+
+func replaceSlackDisplayTokens(s string, chs map[string]map[string]string, users map[string]string) string {
+	for cid, info := range chs {
+		if disp := info["display"]; disp != "" {
+			s = strings.ReplaceAll(s, cid, disp)
+		}
 	}
-	chs, users, _ := e.resolveSlackIdentitiesViaMCP(ctx, chIDs, userIDs, nil)
-	if len(chs) == 0 && len(users) == 0 {
-		return items
+	for uid, uname := range users {
+		if uname != "" {
+			s = strings.ReplaceAll(s, "<@"+uid+">", "@"+uname)
+		}
 	}
+	return s
+}
+
+func applySlackDisplayNamesToItems(items []DigestItem, chs map[string]map[string]string, users map[string]string) []DigestItem {
 	out := make([]DigestItem, len(items))
 	copy(out, items)
 	for i := range out {
@@ -504,26 +519,34 @@ func (e *Engine) enrichBriefingSlackDisplayNames(ctx context.Context, items []Di
 				b.ChannelType = cmp.Or(b.ChannelType, info["channel_type"])
 			}
 		}
-		for cid, info := range chs {
-			disp := info["display"]
-			if disp == "" {
-				continue
+		out[i].Title = replaceSlackDisplayTokens(out[i].Title, chs, users)
+		out[i].BriefingLine = replaceSlackDisplayTokens(out[i].BriefingLine, chs, users)
+		out[i].Summary = replaceSlackDisplayTokens(out[i].Summary, chs, users)
+		out[i].BriefingGroupLabel = replaceSlackDisplayTokens(out[i].BriefingGroupLabel, chs, users)
+		if len(out[i].RawEvents) > 0 {
+			out[i].RawEvents = slices.Clone(out[i].RawEvents)
+			for j := range out[i].RawEvents {
+				out[i].RawEvents[j].Title = replaceSlackDisplayTokens(out[i].RawEvents[j].Title, chs, users)
+				out[i].RawEvents[j].Summary = replaceSlackDisplayTokens(out[i].RawEvents[j].Summary, chs, users)
 			}
-			out[i].Title = strings.ReplaceAll(out[i].Title, cid, disp)
-			out[i].BriefingLine = strings.ReplaceAll(out[i].BriefingLine, cid, disp)
-			out[i].Summary = strings.ReplaceAll(out[i].Summary, cid, disp)
-			out[i].BriefingGroupLabel = strings.ReplaceAll(out[i].BriefingGroupLabel, cid, disp)
-		}
-		for uid, uname := range users {
-			if uname == "" {
-				continue
-			}
-			out[i].Title = strings.ReplaceAll(out[i].Title, "<@"+uid+">", "@"+uname)
-			out[i].BriefingLine = strings.ReplaceAll(out[i].BriefingLine, "<@"+uid+">", "@"+uname)
-			out[i].Summary = strings.ReplaceAll(out[i].Summary, "<@"+uid+">", "@"+uname)
 		}
 	}
 	return out
+}
+
+func (e *Engine) enrichBriefingSlackDisplayNames(ctx context.Context, items []DigestItem) []DigestItem {
+	if len(items) == 0 || e == nil || e.mcp == nil {
+		return items
+	}
+	chIDs, userIDs := collectSlackLookupBatch(items)
+	if len(chIDs) == 0 && len(userIDs) == 0 {
+		return items
+	}
+	chs, users, _ := e.resolveSlackIdentitiesViaMCP(ctx, chIDs, userIDs, nil)
+	if len(chs) == 0 && len(users) == 0 {
+		return items
+	}
+	return applySlackDisplayNamesToItems(items, chs, users)
 }
 
 func (e *Engine) buildBriefingWorkerContext(ctx context.Context, items []DigestItem) string {

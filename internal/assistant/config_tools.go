@@ -816,7 +816,7 @@ func configToolSpecs() []ToolSpec {
 				"stream_prefs_append":         strProp("Single preference bullet/rule to append to _agent/memory/STREAM_PREFS.md (e.g. 'Prefer digest briefings once daily unless urgent')"),
 				"channel_routes":              map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Ordered channel routing rules: [{event_prefix, source, subject, repo, channel_id}]"},
 				"ingress_rules":               map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Full replacement ordered deterministic ingress rules: [{id, name, enabled, match_query, sink (noise|digest|escalate), channel_id, priority, expires_at, reason}]"},
-				"triage":                      map[string]any{"type": "object", "description": "EDF Triage config (enabled, max_pending_digests, fast_debounce_seconds, fast_max_wait_seconds, bursty_debounce_seconds, bursty_max_wait_seconds, low_debounce_seconds, low_max_wait_seconds, briefing_merge_minutes, respect_quiet_hours, model)"},
+				"triage":                      map[string]any{"type": "object", "description": "EDF Triage config (enabled, max_pending_digests, fast_debounce_seconds, fast_max_wait_seconds, bursty_debounce_seconds, bursty_max_wait_seconds, low_debounce_seconds, low_max_wait_seconds, briefing_merge_minutes, respect_quiet_hours, model, digest_model, briefing_model)"},
 			}),
 		),
 		hitlPolicyToolSpec(),

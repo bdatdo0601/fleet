@@ -25,15 +25,9 @@ func buildDigestSeedMessage(item *DigestItem) string {
 		meta = append(meta, "Repo: "+item.Repo)
 	}
 	b.WriteString(strings.Join(meta, " | "))
-	if sum := strings.TrimSpace(item.Summary); sum != "" {
+	if body := formatDigestBodyForAgent(item); body != "" {
 		b.WriteString("\n\n")
-		b.WriteString(sum)
-	}
-	if len(item.Bullets) > 0 {
-		b.WriteString("\n")
-		for _, bullet := range item.Bullets[:min(len(item.Bullets), 5)] {
-			b.WriteString("\n- " + bullet)
-		}
+		b.WriteString(body)
 	}
 	out := strings.TrimSpace(b.String())
 	if !item.IsTrusted() {
