@@ -285,7 +285,6 @@ func TestToolLoopRepeatBreakerAndEfficiencyNotice(t *testing.T) {
 }
 
 func TestWebChatTurnRecordsForegroundChatWebTelemetry(t *testing.T) {
-	t.Parallel()
 	eng := setupToolLoopTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/api/alpha/decisions") {
 			w.Header().Set("Content-Type", "application/json")
@@ -306,6 +305,7 @@ func TestWebChatTurnRecordsForegroundChatWebTelemetry(t *testing.T) {
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	})
 
+	enableTestSpool(t, filepath.Dir(eng.Store().Path))
 	top, err := eng.Store().CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Web Topic", Slug: "web-topic"})
 	if err != nil {
 		t.Fatal(err)

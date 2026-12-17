@@ -1,5 +1,9 @@
 version: "2"
 
+# Root and mobile lint jobs share the same machine-wide lock.
+run:
+  allow-serial-runners: true
+
 formatters:
   enable:
     - gofumpt
