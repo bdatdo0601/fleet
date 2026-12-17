@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -571,8 +572,7 @@ func TestActionAdminAndCustomToolSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	testMap, _ := testRes.(map[string]any)
-	if passed, _ := testMap["all_passed"].(bool); !passed {
+	if passedResp, ok := testRes.(ActionTestResponse); !ok || !passedResp.AllPassed {
 		t.Fatalf("expected action_test all_passed=true, got %+v", testRes)
 	}
 
@@ -629,5 +629,133 @@ func TestActionAdminAndCustomToolSecurity(t *testing.T) {
 	}
 	if _, err := eng.store.GetAction("custom.echo_note"); err == nil {
 		t.Fatal("expected custom.echo_note deleted after action_remove")
+	}
+}
+
+func TestComposerActionManagementLifecycle(t *testing.T) {
+	t.Parallel()
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/decisions":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"fast_path": map[string]any{"type": "choice", "choice": "custom.nav_docs", "confidence": 0.96},
+				},
+			})
+		case "/api/alpha/extractions":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"section": map[string]any{"value": "auth", "p_null": 0.01},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer llmSrv.Close()
+
+	eng := openActionTestEngine(t, &fakeDeps{})
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = llmSrv.URL + "/api/v1"
+	cfg.Models.Extraction = DefaultExtractionModel
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+
+	// Disabling a built-in action persists across SyncSourceActions.
+	toggled, err := eng.SetComposerActionEnabled(ctx, "spawn_session", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toggled.Enabled {
+		t.Fatal("expected spawn_session to be disabled")
+	}
+	if err := eng.store.SyncSourceActions(ActionSourceBuiltin, "", builtinComposerActions()); err != nil {
+		t.Fatal(err)
+	}
+	afterSync, err := eng.GetComposerAction(ctx, "spawn_session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterSync.Enabled {
+		t.Fatal("expected SyncSourceActions to preserve disabled state on spawn_session")
+	}
+
+	// Overwriting or deleting a built-in action must fail.
+	_, saveBuiltinErr := eng.SaveComposerAction(ctx, "spawn_session", map[string]any{
+		"label":       "Overwrite spawn",
+		"trigger":     "spawn",
+		"target_kind": ActionTargetClient,
+		"target_ref":  "navigate",
+	})
+	var aErr *AssistantError
+	if !errors.As(saveBuiltinErr, &aErr) || aErr.Status != http.StatusConflict {
+		t.Fatalf("expected 409 conflict saving built-in action, got %v", saveBuiltinErr)
+	}
+	delBuiltinErr := eng.DeleteComposerAction(ctx, "spawn_session")
+	if !errors.As(delBuiltinErr, &aErr) || aErr.Status != http.StatusBadRequest {
+		t.Fatalf("expected 400 bad request deleting built-in action, got %v", delBuiltinErr)
+	}
+
+	// Custom action save -> read -> toggle -> test -> delete lifecycle.
+	saved, err := eng.SaveComposerAction(ctx, "custom.nav_docs", map[string]any{
+		"label":            "Open docs section",
+		"description":      "Navigate directly to documentation",
+		"trigger":          "User asks to open docs or reference section",
+		"examples":         []string{"open docs for auth"},
+		"target_kind":      ActionTargetClient,
+		"target_ref":       "navigate",
+		"execution_policy": ActionPolicyAuto,
+		"transcript_mode":  ActionTranscriptSilentToast,
+		"input_schema": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"section": map[string]any{"type": "string", "title": "Section"},
+			},
+			"required": []string{"section"},
+		},
+		"extract_fields": map[string]any{
+			"section": map[string]any{"type": "text", "instructions": "Docs section name"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Source != ActionSourceCustom || saved.ApprovedBy != "ui" {
+		t.Fatalf("expected custom ui-approved action, got %+v", saved)
+	}
+
+	disabledCustom, err := eng.SetComposerActionEnabled(ctx, "custom.nav_docs", false)
+	if err != nil || disabledCustom.Enabled {
+		t.Fatalf("expected disabled custom.nav_docs, got %+v (err=%v)", disabledCustom, err)
+	}
+	reenabledCustom, err := eng.SetComposerActionEnabled(ctx, "custom.nav_docs", true)
+	if err != nil || !reenabledCustom.Enabled {
+		t.Fatalf("expected re-enabled custom.nav_docs, got %+v (err=%v)", reenabledCustom, err)
+	}
+
+	testResp, err := eng.TestComposerAction(ctx, "custom.nav_docs", ActionTestRequest{
+		Utterances: []string{"open docs for auth"},
+		Channel:    "general",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !testResp.AllPassed || len(testResp.Cases) != 1 || !testResp.Cases[0].Stage1Passed {
+		t.Fatalf("expected passing action test result, got %+v", testResp)
+	}
+
+	if err := eng.DeleteComposerAction(ctx, "custom.nav_docs"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.GetComposerAction(ctx, "custom.nav_docs"); err == nil {
+		t.Fatal("expected custom.nav_docs to be deleted")
 	}
 }

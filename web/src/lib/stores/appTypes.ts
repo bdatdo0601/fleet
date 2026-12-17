@@ -164,7 +164,11 @@ function normalizeOverviewRoute(section: string, sub: string) {
 
 function normalizeAgentRoute(section: string, sub: string) {
   const mappedSub = section === 'agent' ? sub : sub ? `${section}/${sub}` : section;
-  const adminOnly = section === 'skills' || (section === 'agent' && isSubPrefix(sub, 'skills'));
+
+  const adminOnly =
+    section === 'skills' ||
+    section === 'actions' ||
+    (section === 'agent' && (isSubPrefix(sub, 'skills') || isSubPrefix(sub, 'actions')));
 
   return { section: 'agent', sub: mappedSub, adminOnly, openInboxTab: '' };
 }
@@ -192,7 +196,12 @@ export function normalizeRoute(rawSection: string, rawSub = '') {
     return normalizeOverviewRoute(section, sub);
   }
 
-  if (section === 'skills' || section === 'memory' || section === 'agent') {
+  if (
+    section === 'skills' ||
+    section === 'memory' ||
+    section === 'actions' ||
+    section === 'agent'
+  ) {
     return normalizeAgentRoute(section, sub);
   }
 

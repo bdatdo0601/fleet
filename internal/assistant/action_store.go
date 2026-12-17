@@ -236,33 +236,56 @@ func (s *Store) DeleteAction(id string) error {
 	return nil
 }
 
-func (s *Store) listSourceActionIDsLocked(src, plug string) (map[string]bool, error) {
-	rows, err := s.db.Query(`SELECT id FROM assistant_actions WHERE source = ? AND plugin_name = ?`, src, plug)
+// SetActionEnabled updates the enabled flag for an action in assistant_actions.
+func (s *Store) SetActionEnabled(id string, enabled bool) (ComposerAction, error) {
+	clean := strings.ToLower(strings.TrimSpace(id))
+	if clean == "" {
+		return ComposerAction{}, newErr("action id is required", http.StatusBadRequest)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(
+		`UPDATE assistant_actions SET enabled = ?, updated_at = ? WHERE id = ?`,
+		boolToInt(enabled), registry.NowISO(), clean,
+	)
+	if err != nil {
+		return ComposerAction{}, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ComposerAction{}, newErr(fmt.Sprintf("action %q not found", id), http.StatusNotFound)
+	}
+	return s.getActionLocked(clean)
+}
+
+func (s *Store) listSourceActionEnabledLocked(src, plug string) (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT id, enabled FROM assistant_actions WHERE source = ? AND plugin_name = ?`, src, plug)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	ids := map[string]bool{}
+	states := map[string]bool{}
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var enabledInt int
+		if err := rows.Scan(&id, &enabledInt); err != nil {
 			return nil, err
 		}
-		ids[id] = true
+		states[id] = enabledInt != 0
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return ids, nil
+	return states, nil
 }
 
-// SyncSourceActions reconciles all actions belonging to a given source/pluginName, deleting removed IDs.
+// SyncSourceActions reconciles all actions belonging to a given source/pluginName, deleting removed IDs while preserving user enabled toggles.
 func (s *Store) SyncSourceActions(source, pluginName string, actions []ComposerAction) error {
 	src := strings.ToLower(strings.TrimSpace(source))
 	plug := strings.ToLower(strings.TrimSpace(pluginName))
 
 	s.mu.Lock()
-	existingIDs, err := s.listSourceActionIDsLocked(src, plug)
+	existingEnabled, err := s.listSourceActionEnabledLocked(src, plug)
 	s.mu.Unlock()
 	if err != nil {
 		return err
@@ -272,6 +295,9 @@ func (s *Store) SyncSourceActions(source, pluginName string, actions []ComposerA
 	for _, act := range actions {
 		act.Source = src
 		act.PluginName = plug
+		if prevEnabled, exists := existingEnabled[strings.ToLower(strings.TrimSpace(act.ID))]; exists {
+			act.Enabled = prevEnabled
+		}
 		saved, uErr := s.UpsertAction(act)
 		if uErr != nil {
 			return uErr
@@ -281,7 +307,7 @@ func (s *Store) SyncSourceActions(source, pluginName string, actions []ComposerA
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id := range existingIDs {
+	for id := range existingEnabled {
 		if !keep[id] {
 			if _, dErr := s.db.Exec(`DELETE FROM assistant_actions WHERE id = ? AND source = ? AND plugin_name = ?`, id, src, plug); dErr != nil {
 				return dErr
