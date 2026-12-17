@@ -83,7 +83,28 @@ func parseTurnDirectives(text string, aliases map[string]string) (model string, 
 	return d.Model, d.AutoApprove, d.Cleaned
 }
 
-func (e *Engine) resolveTopicModelOverride(source, topicID string) string {
+func sanitizeChatModelOverride(raw string, aliases map[string]string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return ""
+	}
+	if strings.EqualFold(clean, "auto") {
+		return "auto"
+	}
+	key := strings.ToLower(clean)
+	if mapped, ok := aliases[key]; ok && strings.TrimSpace(mapped) != "" {
+		return strings.TrimSpace(mapped)
+	}
+	if mapped, ok := DefaultAliases()[key]; ok && strings.TrimSpace(mapped) != "" {
+		return strings.TrimSpace(mapped)
+	}
+	if prov, modelPart, ok := strings.Cut(clean, "/"); ok && strings.TrimSpace(prov) != "" && strings.TrimSpace(modelPart) != "" && !strings.ContainsAny(clean, " \t\r\n") {
+		return clean
+	}
+	return ""
+}
+
+func (e *Engine) resolveTopicModelOverride(cfg Config, source, topicID string) string {
 	if (source != "chat" && source != "approval") || topicID == "" || e.store == nil {
 		return ""
 	}
@@ -91,7 +112,7 @@ func (e *Engine) resolveTopicModelOverride(source, topicID string) string {
 	if err != nil || top == nil {
 		return ""
 	}
-	return strings.TrimSpace(top.Model)
+	return sanitizeChatModelOverride(top.Model, cfg.Models.Aliases)
 }
 
 func isAutomatedLowCostTurnSource(source string) bool {
@@ -148,7 +169,7 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 	}
 	bypassHITL := !isUntrustedTurn(source, opts.UntrustedEvent, opts.UntrustedEventSet) && effectiveAutoApproveForTurn(cfg, opts.AutoApprove, slashAutoApprove, cmp.Or(opts.TriggerSource, source), opts.UntrustedEvent, opts.UntrustedEventSet)
 	notifyOnDone = opts.NotifyOnDone || notifyOnDone
-	chosen := cmp.Or(slashModel, strings.TrimSpace(explicit), e.resolveTopicModelOverride(source, opts.TopicID))
+	chosen := cmp.Or(slashModel, sanitizeChatModelOverride(explicit, cfg.Models.Aliases), e.resolveTopicModelOverride(cfg, source, opts.TopicID))
 	if chosen == "" {
 		for _, sk := range skills {
 			if sk.Model != "" && strings.Contains(strings.ToLower(cleanText), strings.ToLower(sk.Name)) {
@@ -158,7 +179,7 @@ func (e *Engine) resolveTurnRoute(ctx context.Context, cfg Config, ch Channel, s
 		}
 	}
 	if chosen == "" && (isDirectChatSource(source) || source == "agent_handoff" || source == "conversation_delegation") {
-		chosen = strings.TrimSpace(ch.Model)
+		chosen = sanitizeChatModelOverride(ch.Model, cfg.Models.Aliases)
 	}
 	if chosen == "" {
 		chosen = resolveDefaultTurnModel(cfg, source, opts)

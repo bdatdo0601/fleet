@@ -221,3 +221,25 @@ export async function tidyTopicsAction(cb: ChatActionCallbacks) {
 
   return out;
 }
+
+export async function escalateMessageAction(msgID: number, cb: ChatActionCallbacks) {
+  await withTopicToastError(async () => {
+    const res = await api<{ topic?: TopicRecord }>(
+      'POST',
+      `/v1/assistant/messages/${encodeURIComponent(String(msgID))}/topic`,
+      { topic_id: '', split: true }
+    );
+
+    appStore.toast(`Escalated to "${res.topic?.title || 'new topic'}"`, 'ok');
+
+    if (res.topic?.id) {
+      await cb.onFocusTopic(res.topic.id);
+      void cb.onLoadAllTopics();
+
+      return;
+    }
+
+    await cb.onLoadChannelData();
+    void cb.onLoadAllTopics();
+  }, 'Failed to escalate message');
+}

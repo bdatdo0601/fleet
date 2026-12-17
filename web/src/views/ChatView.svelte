@@ -472,6 +472,7 @@
         )
       }
       onSplitTopic={(msgId) => void chatActions.reassignMessageAction(msgId, '', true, loadChannelData)}
+      onEscalateMessage={(msgId) => void topicActions.escalateMessageAction(msgId, actionCb)}
       onWidgetAction={(act, meta) => chatSend.sendChatDraft(null, act, meta, { widgetOrigin: true })}
       onRetryFrontier={(id, p, g) => retryFrontierAction(s.activeChannel, id, p, g)}
       onOpenLocationModal={(followUp) => composerRef?.openLocationModal(followUp)}

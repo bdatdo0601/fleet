@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -440,7 +441,7 @@ func TestComposerFastPathSpawnAndFollowUp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Workstation spawn executes directly, creates watch, records messages.
+	// 1. Workstation spawn executes directly, stays topicless with deferred watch, and records fastpath messages.
 	res, err := eng.ExecuteComposerFastPath(t.Context(), ComposerFastPathRequest{
 		Channel: "general",
 		Content: "spawn codex on laptop for fleet to fix token refresh",
@@ -455,11 +456,21 @@ func TestComposerFastPathSpawnAndFollowUp(t *testing.T) {
 	if spawnedReq.Policy != "auto" || spawnedReq.Device != "laptop" || spawnedReq.Harness != "codex" {
 		t.Fatalf("unexpected SpawnAgentRequest: %+v", spawnedReq)
 	}
-	if res.Message == nil || res.AssistantMessage == nil || res.AssistantMessage.Source != "fastpath" {
-		t.Fatalf("expected user + fastpath confirmation messages, got user=%+v asst=%+v", res.Message, res.AssistantMessage)
+	if res.TopicID != "" {
+		t.Fatalf("expected unfocused spawn fast-path to remain topicless, got TopicID=%q", res.TopicID)
 	}
-	if len(deps.watches) != 1 {
-		t.Fatalf("expected 1 watch registered, got %+v", deps.watches)
+	if res.Message == nil || res.Message.TopicID != "" || res.AssistantMessage == nil || res.AssistantMessage.Source != "fastpath" || res.AssistantMessage.TopicID != "" || res.AssistantMessage.ReplyToID != res.Message.ID {
+		t.Fatalf("expected topicless linked user + fastpath confirmation messages, got user=%+v asst=%+v", res.Message, res.AssistantMessage)
+	}
+	meta, hasMeta := extractDirectActionMeta(res.AssistantMessage.Widgets)
+	if !hasMeta || meta.ActionID != "spawn_session" || meta.SessionID != "laptop:codex:auth-fix" || !meta.WatchOnEscalate {
+		t.Fatalf("expected direct_action metadata with deferred watch on fastpath message, got %+v (ok=%v)", meta, hasMeta)
+	}
+	if topics, tErr := eng.store.ListTopics("general", 1, true); tErr != nil || len(topics) != 0 {
+		t.Fatalf("expected 0 topics created before escalation, got %+v (err=%v)", topics, tErr)
+	}
+	if len(deps.watches) != 0 {
+		t.Fatalf("expected 0 watches registered before escalation, got %+v", deps.watches)
 	}
 
 	// 2. Lighthouse device falls back safely to prefilled modal without spawning.
@@ -476,11 +487,48 @@ func TestComposerFastPathSpawnAndFollowUp(t *testing.T) {
 		t.Fatalf("expected lighthouse fast-path to fall back to modal, got %+v", lhRes)
 	}
 
-	// 3. Direct peer follow-up skips main assistant loop and forwards stripped prompt.
+	// 3. Unfocused direct peer follow-up also stays topicless without creating a topic.
 	chatCallsBefore := chatCalls.Load()
+	fuUnfocused, err := eng.ExecuteComposerFastPath(t.Context(), ComposerFastPathRequest{
+		Channel:       "general",
+		Content:       "tell auth-worker to check status",
+		Kind:          "follow_up_peer",
+		PeerSessionID: "laptop:codex:peer-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fuUnfocused.Handled || fuUnfocused.TopicID != "" || fuUnfocused.AssistantMessage == nil || fuUnfocused.AssistantMessage.TopicID != "" || fuUnfocused.AssistantMessage.Source != "fastpath" {
+		t.Fatalf("expected topicless follow-up fast-path, got %+v", fuUnfocused)
+	}
+	if topics, tErr := eng.store.ListTopics("general", 1, true); tErr != nil || len(topics) != 0 {
+		t.Fatalf("expected still 0 topics after unfocused follow-up, got %+v (err=%v)", topics, tErr)
+	}
+
+	// 4. Escalating the direct spawn message creates one topic (with empty model), moves both messages, binds session, and registers the watch.
+	escTop, err := eng.ReassignMessageTopic(res.AssistantMessage.ID, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if escTop.ID == "" || escTop.Model != "" {
+		t.Fatalf("expected escalated topic with empty model (never harness name), got %+v", escTop)
+	}
+	movedUser, uErr := eng.store.GetMessageByID(res.Message.ID)
+	movedAsst, aErr := eng.store.GetMessageByID(res.AssistantMessage.ID)
+	if uErr != nil || aErr != nil || movedUser.TopicID != escTop.ID || movedAsst.TopicID != escTop.ID {
+		t.Fatalf("expected both spawn messages moved to %s, got user=%+v asst=%+v", escTop.ID, movedUser, movedAsst)
+	}
+	if !slices.Contains(escTop.ActiveSessions, "laptop:codex:auth-fix") {
+		t.Fatalf("expected spawned session bound to escalated topic %s (active_sessions=%v)", escTop.ID, escTop.ActiveSessions)
+	}
+	if len(deps.watches) != 1 || deps.watches[0].TopicID != escTop.ID {
+		t.Fatalf("expected 1 watch registered on escalated topic %s, got %+v", escTop.ID, deps.watches)
+	}
+
+	// 5. Focused direct peer follow-up attaches to the explicit topic without creating a second topic.
 	fuRes, err := eng.ExecuteComposerFastPath(t.Context(), ComposerFastPathRequest{
 		Channel:       "general",
-		TopicID:       res.TopicID,
+		TopicID:       escTop.ID,
 		Content:       "tell auth-worker to run make test",
 		Kind:          "follow_up_peer",
 		PeerSessionID: "laptop:codex:peer-1",
@@ -488,16 +536,47 @@ func TestComposerFastPathSpawnAndFollowUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !fuRes.Handled || fuRes.AssistantMessage == nil || fuRes.AssistantMessage.Source != "fastpath" {
-		t.Fatalf("expected handled follow-up fast-path, got %+v", fuRes)
+	if !fuRes.Handled || fuRes.TopicID != escTop.ID || fuRes.AssistantMessage == nil || fuRes.AssistantMessage.TopicID != escTop.ID || fuRes.AssistantMessage.Source != "fastpath" {
+		t.Fatalf("expected focused follow-up on topic %s, got %+v", escTop.ID, fuRes)
+	}
+	if topics, tErr := eng.store.ListTopics("general", 1, true); tErr != nil || len(topics) != 1 {
+		t.Fatalf("expected exactly 1 topic after focused follow-up, got %+v (err=%v)", topics, tErr)
 	}
 	if chatCalls.Load() != chatCallsBefore {
 		t.Fatalf("expected 0 chat completion calls for follow_up_peer, got %d", chatCalls.Load()-chatCallsBefore)
 	}
+
+	// 6. Replying directly to a topicless direct action promotes both messages into a new topic and registers its watch.
+	res2, err := eng.ExecuteComposerFastPath(t.Context(), ComposerFastPathRequest{
+		Channel: "general",
+		Content: "spawn codex on laptop for fleet to inspect CI",
+		Kind:    "spawn_session",
+	})
+	if err != nil || !res2.Handled || res2.TopicID != "" || res2.AssistantMessage == nil {
+		t.Fatalf("expected second topicless spawn fast-path, got %+v (err=%v)", res2, err)
+	}
+	replyMsg, _, err := eng.EnqueueUserMessageWithTopic("general", "check its progress", UserMessageOptions{
+		ReplyToID: res2.AssistantMessage.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replyMsg.TopicID == "" || replyMsg.TopicID == escTop.ID {
+		t.Fatalf("expected reply to create a dedicated topic, got %q", replyMsg.TopicID)
+	}
+	promoUser, _ := eng.store.GetMessageByID(res2.Message.ID)
+	promoAsst, _ := eng.store.GetMessageByID(res2.AssistantMessage.ID)
+	if promoUser == nil || promoAsst == nil || promoUser.TopicID != replyMsg.TopicID || promoAsst.TopicID != replyMsg.TopicID {
+		t.Fatalf("expected reply promotion to move both fastpath messages into %s, got user=%+v asst=%+v", replyMsg.TopicID, promoUser, promoAsst)
+	}
+	if len(deps.watches) != 2 || deps.watches[1].TopicID != replyMsg.TopicID {
+		t.Fatalf("expected 2nd watch bound to reply-promoted topic %s, got %+v", replyMsg.TopicID, deps.watches)
+	}
+
 	deps.mu.Lock()
 	defer deps.mu.Unlock()
-	if len(deps.followUps) != 1 || !strings.Contains(deps.followUps[0]["message"].(string), "run make test") {
-		t.Fatalf("expected FollowUpAgent called with stripped prompt, got %+v", deps.followUps)
+	if len(deps.followUps) != 2 || !strings.Contains(deps.followUps[1]["message"].(string), "run make test") {
+		t.Fatalf("expected FollowUpAgent called twice with stripped prompt, got %+v", deps.followUps)
 	}
 }
 

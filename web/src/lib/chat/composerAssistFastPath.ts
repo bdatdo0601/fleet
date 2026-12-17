@@ -215,9 +215,8 @@ export async function dispatchComposerFastPath(
     const res = await executeComposerAction({
       action_id: fp.action_id || fp.kind,
       channel: ctx.channel,
-      topic_id: ctx.focusedTopicId || ctx.replyTarget?.topicId || ctx.draft?.assist?.topicId || '',
+      topic_id: ctx.focusedTopicId || ctx.replyTarget?.topicId || '',
       focused_topic_id: ctx.focusedTopicId,
-      force_new_topic: Boolean(ctx.draft?.assist?.forceNewTopic),
       content: ctx.text,
       args: slotArgsFromFastPath(fp),
       timezone: ctx.timezone,
@@ -241,8 +240,7 @@ async function dispatchLegacyServerFastPath(fp: ComposerFastPathHint, ctx: FastP
   try {
     res = await executeComposerFastPath({
       channel: ctx.channel,
-      topicId: ctx.focusedTopicId || ctx.replyTarget?.topicId || ctx.draft?.assist?.topicId || '',
-      forceNewTopic: Boolean(ctx.draft?.assist?.forceNewTopic),
+      topicId: ctx.focusedTopicId || ctx.replyTarget?.topicId || '',
       content: ctx.text,
       kind: fp.kind,
       device: fp.device,
@@ -330,9 +328,8 @@ export async function dispatchComposerActionFormSubmit(
   const res = await executeComposerAction({
     action_id: popover.actionId,
     channel: ctx.channel,
-    topic_id: ctx.focusedTopicId || ctx.replyTarget?.topicId || popover.draft.assist?.topicId || '',
+    topic_id: ctx.focusedTopicId || ctx.replyTarget?.topicId || '',
     focused_topic_id: ctx.focusedTopicId,
-    force_new_topic: Boolean(popover.draft.assist?.forceNewTopic),
     content: popover.draft.rawText,
     args: { ...popover.args, ...submittedData },
     skip_extract: true,

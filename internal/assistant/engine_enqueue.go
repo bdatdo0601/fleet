@@ -132,15 +132,27 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 			e.warnErr("touch parent topic failed", e.store.TouchTopic(parent.TopicID, "", true), "topic_id", parent.TopicID)
 			return parent.TopicID, content, referencedIDs, nil
 		}
+		root, fastPathMsg := e.resolveTopiclessFastPathPair(parent)
+		aliases := e.Config().Models.Aliases
 		if created, cErr := e.store.CreateTopic(Topic{
 			ChannelID:    ch.ID,
 			ContextEpoch: ch.ContextEpoch,
-			Title:        makeInitialTopicTitle(parent.Content, e.Config().Models.Aliases),
-			Summary:      truncateText(parent.Content, 160),
-			Model:        strings.TrimSpace(opts.ModelOverride),
+			Title:        makeInitialTopicTitle(root.Content, aliases),
+			Summary:      truncateText(root.Content, 160),
+			Model:        sanitizeChatModelOverride(opts.ModelOverride, aliases),
 			Status:       TopicStatusOngoing,
 		}); cErr == nil {
-			e.warnErr("set parent message topic failed", e.store.SetMessageTopic(parent.ID, created.ID), "message_id", parent.ID, "topic_id", created.ID)
+			var fpID int64
+			if fastPathMsg != nil {
+				fpID = fastPathMsg.ID
+			}
+			for _, id := range distinctPositiveMessageIDs(parent.ID, root.ID, fpID) {
+				e.warnErr("set parent message topic failed", e.store.SetMessageTopic(id, created.ID), "message_id", id, "topic_id", created.ID)
+				e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: ch.ID, TopicID: created.ID, Data: map[string]any{"id": id, "topic_id": created.ID}})
+			}
+			if fastPathMsg != nil {
+				e.attachDirectActionToTopic(created, *fastPathMsg)
+			}
 			return created.ID, content, referencedIDs, nil
 		}
 		return "", content, referencedIDs, nil
@@ -148,12 +160,13 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 		e.warnErr("touch parsed target topic failed", e.store.TouchTopic(parsed.TargetTopic.ID, "", true), "topic_id", parsed.TargetTopic.ID)
 		return parsed.TargetTopic.ID, content, referencedIDs, nil
 	case opts.ForceNewTopic || parsed.ForceNew:
+		aliases := e.Config().Models.Aliases
 		created, err := e.store.CreateTopic(Topic{
 			ChannelID:    ch.ID,
 			ContextEpoch: ch.ContextEpoch,
-			Title:        makeInitialTopicTitle(content, e.Config().Models.Aliases),
+			Title:        makeInitialTopicTitle(content, aliases),
 			Summary:      truncateText(content, 160),
-			Model:        strings.TrimSpace(opts.ModelOverride),
+			Model:        sanitizeChatModelOverride(opts.ModelOverride, aliases),
 			Status:       TopicStatusOngoing,
 		})
 		if err != nil {

@@ -60,6 +60,7 @@
     onToggleWorkOpen: (runKey: string, isOpen: boolean) => void;
     onToggleToolOpen: (runKey: string, stepKey: string, isOpen: boolean) => void;
     onRetryLoad?: () => void;
+    onEscalateMessage?: (msgId: number) => Promise<void> | void;
   }
 
   let {
@@ -89,6 +90,7 @@
     onToggleWorkOpen,
     onToggleToolOpen,
     onRetryLoad,
+    onEscalateMessage = undefined,
   }: Props = $props();
 
   let popoverTarget = $state<{ key: string; message: ChatMessage; topic: TopicRecord } | null>(null);
@@ -214,6 +216,7 @@
             {onRetryOptimisticMessage}
             {onRemoveOptimisticMessage}
             {onCallMCPTool}
+            {onEscalateMessage}
           >
             {#snippet topicPopover()}
               {#if popoverTarget?.key === domKey}

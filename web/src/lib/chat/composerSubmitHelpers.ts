@@ -51,7 +51,7 @@ export async function prepareActionPopoverState(opts: {
   const res = await prepareComposerAction({
     action_id: opts.fp.action_id || opts.fp.kind,
     channel: opts.channel,
-    topic_id: opts.focusedTopicId || opts.draft.replyTarget?.topicId || opts.draft.assist?.topicId,
+    topic_id: opts.focusedTopicId || opts.draft.replyTarget?.topicId || '',
     focused_topic_id: opts.focusedTopicId,
     content: opts.draft.rawText,
     args: slotArgsFromFastPath(opts.fp),
@@ -73,9 +73,8 @@ export async function executeStandaloneComposerAction(opts: {
   const res = await executeComposerAction({
     action_id: opts.fp.action_id || opts.fp.kind,
     channel: opts.channel,
-    topic_id: opts.focusedTopicId || opts.draft.replyTarget?.topicId || opts.draft.assist?.topicId,
+    topic_id: opts.focusedTopicId || opts.draft.replyTarget?.topicId || '',
     focused_topic_id: opts.focusedTopicId,
-    force_new_topic: opts.draft.assist?.forceNewTopic,
     content: opts.draft.rawText,
     args: slotArgsFromFastPath(opts.fp),
     timezone: opts.timezone,
@@ -117,12 +116,8 @@ export async function submitStandalonePopoverForm(opts: {
   const res = await executeComposerAction({
     action_id: opts.popover.actionId,
     channel: opts.channel,
-    topic_id:
-      opts.focusedTopicId ||
-      opts.popover.draft.replyTarget?.topicId ||
-      opts.popover.draft.assist?.topicId,
+    topic_id: opts.focusedTopicId || opts.popover.draft.replyTarget?.topicId || '',
     focused_topic_id: opts.focusedTopicId,
-    force_new_topic: opts.popover.draft.assist?.forceNewTopic,
     content: opts.popover.draft.rawText,
     args: { ...opts.popover.args, ...opts.submittedData },
     skip_extract: true,

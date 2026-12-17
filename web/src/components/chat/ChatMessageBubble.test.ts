@@ -927,4 +927,69 @@ describe('ChatMessageBubble security and rendering integration', () => {
     await screen.findByText('PR #90 needs review');
     expect(screen.queryByText('Duplicate prose bullet summary above card')).toBeNull();
   });
+
+  it('renders topicless direct action updates with an Escalate button and hides duplicate reply parent', async () => {
+    const escalated: number[] = [];
+
+    const parentMsg = {
+      id: 201,
+      role: 'user',
+      created_at: '2026-12-09T04:00:00Z',
+      content: 'spawn codex on laptop',
+    } satisfies ChatMessage;
+
+    const fastPathTopicless = {
+      id: 202,
+      role: 'assistant',
+      source: 'fastpath',
+      reply_to_id: 201,
+      topic_id: '',
+      created_at: '2026-12-09T04:00:01Z',
+      content: 'Spawned codex session `auth-fix` on `laptop`.',
+      widgets: [
+        {
+          kind: 'direct_action',
+          data: { action_id: 'spawn_session', label: 'Spawn session', session_id: 's-1' },
+        },
+      ],
+    } satisfies ChatMessage;
+
+    const msgByID = new Map<number, ChatMessage>([
+      [201, parentMsg],
+      [202, fastPathTopicless],
+    ]);
+
+    render(ChatMessageBubble, {
+      props: {
+        message: fastPathTopicless,
+        msgByID,
+        onEscalateMessage: (msgId: number) => {
+          escalated.push(msgId);
+        },
+      },
+    });
+
+    expect(screen.getByText('Direct action')).toBeTruthy();
+    expect(screen.getByText('Spawn session')).toBeTruthy();
+    expect(screen.queryByText(/"action_id"/)).toBeNull();
+    expect(screen.queryByText(/↩ "spawn codex/)).toBeNull();
+
+    const escalateBtn = screen.getByRole('button', { name: 'Escalate' });
+    await fireEvent.click(escalateBtn);
+    expect(escalated).toEqual([202]);
+
+    cleanup();
+
+    render(ChatMessageBubble, {
+      props: {
+        message: { ...fastPathTopicless, topic_id: 'top-123' },
+        msgByID,
+        onEscalateMessage: (msgId: number) => {
+          escalated.push(msgId);
+        },
+      },
+    });
+
+    expect(screen.queryByRole('button', { name: 'Escalate' })).toBeNull();
+  });
 });

@@ -25,7 +25,7 @@ func (e *Engine) CreateChannelTopic(channelID, title, model string) (Topic, erro
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
 		Title:        cleanTitle,
-		Model:        strings.TrimSpace(model),
+		Model:        sanitizeChatModelOverride(model, e.Config().Models.Aliases),
 		Status:       TopicStatusOngoing,
 		TitleRefined: strings.TrimSpace(title) != "",
 		TitleLocked:  strings.TrimSpace(title) != "",
@@ -100,6 +100,51 @@ func (e *Engine) updateChannelTopicWithSync(ctx context.Context, topicID string,
 	return updated, nil
 }
 
+func (e *Engine) resolveTopiclessFastPathPair(msg *Message) (root, fastPathMsg *Message) {
+	if msg == nil {
+		return nil, nil
+	}
+	root = msg
+	if msg.TopicID == "" && msg.Source == "fastpath" {
+		fastPathMsg = msg
+		if msg.ReplyToID > 0 {
+			if parent, err := e.store.GetMessageByID(msg.ReplyToID); err == nil && parent != nil && parent.ChannelID == msg.ChannelID && parent.TopicID == "" {
+				root = parent
+			}
+		}
+		return root, fastPathMsg
+	}
+	if msg.TopicID == "" && msg.Role == "user" {
+		if child, err := e.store.FindFastPathChildMessage(msg.ID); err == nil && child != nil && child.ChannelID == msg.ChannelID {
+			fastPathMsg = child
+		}
+	}
+	return root, fastPathMsg
+}
+
+func (e *Engine) attachDirectActionToTopic(dest Topic, fastPathMsg Message) {
+	meta, ok := extractDirectActionMeta(fastPathMsg.Widgets)
+	if !ok {
+		return
+	}
+	e.bindTopicSession(dest.ID, meta.SessionID, meta.WatchTarget)
+	if meta.WatchOnEscalate && meta.WatchTarget != "" && e.deps != nil {
+		e.registerSpawnTopicWatch(e.Config(), dest.ChannelID, dest.ID, meta.WatchTarget)
+	}
+}
+
+func distinctPositiveMessageIDs(ids ...int64) []int64 {
+	seen := make(map[int64]bool, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // ReassignMessageTopic moves a message (and its linked reply) to targetTopicID (same or cross-channel), or splits it into a brand-new topic.
 func (e *Engine) ReassignMessageTopic(msgID int64, targetTopicID string, split bool) (Topic, error) {
 	msg, err := e.store.GetMessageByID(msgID)
@@ -110,13 +155,14 @@ func (e *Engine) ReassignMessageTopic(msgID int64, targetTopicID string, split b
 	if err != nil {
 		return Topic{}, err
 	}
+	root, fastPathMsg := e.resolveTopiclessFastPathPair(msg)
 	var dest Topic
 	if split || strings.TrimSpace(targetTopicID) == "" {
 		created, cErr := e.store.CreateTopic(Topic{
 			ChannelID:    ch.ID,
 			ContextEpoch: ch.ContextEpoch,
-			Title:        makeInitialTopicTitle(msg.Content, e.Config().Models.Aliases),
-			Summary:      truncateText(msg.Content, 160),
+			Title:        makeInitialTopicTitle(root.Content, e.Config().Models.Aliases),
+			Summary:      truncateText(root.Content, 160),
 			Status:       TopicStatusOngoing,
 		})
 		if cErr != nil {
@@ -132,10 +178,25 @@ func (e *Engine) ReassignMessageTopic(msgID int64, targetTopicID string, split b
 		got.Status = TopicStatusOngoing
 		dest = *got
 	}
-	if err := e.store.MoveMessageToTopic(msg.ID, dest.ID); err != nil {
+	if err := e.store.MoveMessageToTopic(root.ID, dest.ID); err != nil {
 		return Topic{}, err
 	}
-	e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: dest.ChannelID, TopicID: dest.ID, Data: map[string]any{"id": msg.ID, "topic_id": dest.ID}})
+	var fpID int64
+	if fastPathMsg != nil {
+		fpID = fastPathMsg.ID
+		if fastPathMsg.ID != root.ID && fastPathMsg.ReplyToID != root.ID {
+			if err := e.store.SetMessageTopic(fastPathMsg.ID, dest.ID); err != nil {
+				return Topic{}, err
+			}
+		}
+		e.attachDirectActionToTopic(dest, *fastPathMsg)
+		if refreshed, rErr := e.store.GetTopic(dest.ID); rErr == nil && refreshed != nil {
+			dest = *refreshed
+		}
+	}
+	for _, updatedID := range distinctPositiveMessageIDs(root.ID, msg.ID, fpID) {
+		e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: dest.ChannelID, TopicID: dest.ID, Data: map[string]any{"id": updatedID, "topic_id": dest.ID}})
+	}
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: dest.ChannelID, TopicID: dest.ID, Data: dest})
 	if dest.ChannelID != msg.ChannelID {
 		e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: msg.ChannelID, TopicID: msg.TopicID})
@@ -143,7 +204,7 @@ func (e *Engine) ReassignMessageTopic(msgID int64, targetTopicID string, split b
 		e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: dest.ChannelID, TopicID: dest.ID})
 	}
 	e.appendSystemChannelNotice("events", "topic_op:reassign", fmt.Sprintf("[INFO] `topic.reassigned` — msg #%d moved to #%s `$%s` (%s)", msg.ID, dest.ChannelID, dest.Slug, dest.Title))
-	e.recordTopicCurationFeedback("reassign", dest.ChannelID, dest.Title, truncateText(msg.Content, 100))
+	e.recordTopicCurationFeedback("reassign", dest.ChannelID, dest.Title, truncateText(root.Content, 100))
 	return dest, nil
 }
 

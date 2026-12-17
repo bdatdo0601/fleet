@@ -15,6 +15,7 @@ const (
 	metaKeyTopicsLegacyDigestMigrated = "topics_legacy_digest_migrated_v1"
 	metaKeyBriefingTopicsBackfilled   = "briefing_topics_backfilled_v1"
 	metaKeyCleanupStaleDeployState    = "cleanup_stale_deploy_state_v1"
+	metaKeyCleanHarnessTopicModels    = "clean_harness_topic_models_v1"
 )
 
 // BriefingLinkedTopic summarizes one topic spawned from or linked to a live briefing card.
@@ -77,6 +78,15 @@ func migrateBriefingLinksAndCleanup(db *sql.DB) error {
 			 FROM assistant_digest_items
 			 WHERE escalated_topic_id != ''`,
 		)
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := runOnceMetaMigration(db, metaKeyCleanHarnessTopicModels, func() error {
+		if _, err := db.Exec(`UPDATE assistant_topics SET model = '' WHERE LOWER(TRIM(model)) IN ('claude', 'codex', 'agy', 'antigravity')`); err != nil {
+			return err
+		}
+		_, err := db.Exec(`UPDATE assistant_inbox SET model_override = '' WHERE status = 'queued' AND LOWER(TRIM(model_override)) IN ('claude', 'codex', 'agy', 'antigravity')`)
 		return err
 	}); err != nil {
 		return err

@@ -383,14 +383,13 @@ func (e *Engine) executeBuiltinComposerAction(
 
 func (e *Engine) executeSpawnBuiltinAction(ctx context.Context, cfg Config, ch Channel, req ActionExecuteRequest, act ComposerAction, actx actionExtractContext, args map[string]any) (ActionExecuteResponse, error) {
 	fpReq := ComposerFastPathRequest{
-		Channel:       ch.ID,
-		TopicID:       cmp.Or(strings.TrimSpace(req.TopicID), actx.FocusedTopicID),
-		ForceNewTopic: req.ForceNewTopic,
-		Content:       cmp.Or(strings.TrimSpace(req.Content), strArg(args, "prompt")),
-		Kind:          "spawn_session",
-		Device:        strArg(args, "device"),
-		Harness:       strArg(args, "harness"),
-		RepoPath:      strArg(args, "repo_path"),
+		Channel:  ch.ID,
+		TopicID:  cmp.Or(strings.TrimSpace(req.TopicID), actx.FocusedTopicID),
+		Content:  cmp.Or(strings.TrimSpace(req.Content), strArg(args, "prompt")),
+		Kind:     "spawn_session",
+		Device:   strArg(args, "device"),
+		Harness:  strArg(args, "harness"),
+		RepoPath: strArg(args, "repo_path"),
 	}
 	res, err := e.executeSpawnFastPathWithArgs(ctx, cfg, ch, fpReq, strArg(args, "prompt"), strArg(args, "name"), req.Confirmed)
 	if err != nil {
@@ -425,7 +424,6 @@ func (e *Engine) executeFollowUpBuiltinAction(ctx context.Context, cfg Config, c
 	fpReq := ComposerFastPathRequest{
 		Channel:       ch.ID,
 		TopicID:       cmp.Or(strings.TrimSpace(req.TopicID), actx.FocusedTopicID),
-		ForceNewTopic: req.ForceNewTopic,
 		Content:       cmp.Or(strings.TrimSpace(req.Content), strArg(args, "message")),
 		Kind:          "follow_up_peer",
 		PeerSessionID: strArg(args, "peer_session_id"),
@@ -554,18 +552,16 @@ func (e *Engine) finalizeActionResponse(
 	}
 
 	tid := cmp.Or(resolvedTopicID, strings.TrimSpace(req.TopicID), strings.TrimSpace(req.FocusedTopicID))
-	if tid == "" {
-		var err error
-		tid, err = e.resolveFastPathTopic(ch, ComposerFastPathRequest{
-			Channel:       ch.ID,
-			ForceNewTopic: req.ForceNewTopic,
-		}, cmp.Or(strings.TrimSpace(req.Content), act.Label), "")
-		if err != nil {
-			return ActionExecuteResponse{}, err
-		}
+	var err error
+	tid, err = e.resolveExplicitFastPathTopic(ch, tid, cmp.Or(strings.TrimSpace(req.Content), act.Label))
+	if err != nil {
+		return ActionExecuteResponse{}, err
 	}
 	userText := cmp.Or(strings.TrimSpace(req.Content), act.Label)
-	userMsg, asstMsg := e.recordFastPathMessages(ch, tid, userText, summary)
+	userMsg, asstMsg := e.recordFastPathMessages(ch, tid, userText, summary, fastPathActionMeta{
+		ActionID: act.ID,
+		Label:    act.Label,
+	})
 	return ActionExecuteResponse{
 		Handled:          true,
 		Status:           "executed",

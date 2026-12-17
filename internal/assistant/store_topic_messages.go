@@ -168,6 +168,26 @@ func (s *Store) SetMessageTopic(msgID int64, topicID string) error {
 	return err
 }
 
+// FindFastPathChildMessage returns the linked topicless fast-path assistant message for parentMsgID, if any.
+func (s *Store) FindFastPathChildMessage(parentMsgID int64) (*Message, error) {
+	if parentMsgID <= 0 {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := scanMessage(s.db.QueryRow(
+		`SELECT `+messageSelectCols+` FROM assistant_messages WHERE reply_to_id = ? AND source = 'fastpath' AND topic_id = '' ORDER BY id ASC LIMIT 1`,
+		parentMsgID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
 // MoveMessageToTopic updates topic_id (and channel_id/context_epoch if cross-channel) on msgID and any directly linked assistant replies/approvals.
 func (s *Store) MoveMessageToTopic(msgID int64, newTopicID string) error {
 	if msgID <= 0 {
