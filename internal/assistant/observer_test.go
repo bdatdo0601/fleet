@@ -321,3 +321,58 @@ func TestObserverLogsErrorsAndAppliesBackoff(t *testing.T) {
 		t.Fatalf("expected backoff to prevent immediate idle-observe retry; calls %d -> %d", callsBefore, calls.Load())
 	}
 }
+
+func TestReflectorBudgetLeavesRoomForReasoning(t *testing.T) {
+	t.Parallel()
+
+	const model = "deepseek/deepseek-v4.1-flash-1214"
+	type reqRecord struct {
+		Model     string `json:"model"`
+		MaxTokens int    `json:"max_tokens"`
+	}
+	var mu sync.Mutex
+	var reqs []reqRecord
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body reqRecord
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		reqs = append(reqs, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		// Simulate a reasoning model that thinks for 4,096 tokens before it writes output.
+		if body.MaxTokens <= 4096 {
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"length","message":{"content":""}}],"usage":{"completion_tokens":4096,"completion_tokens_details":{"reasoning_tokens":4096}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"# Reflections\n- Durable preference."}}],"usage":{"completion_tokens":4200,"completion_tokens_details":{"reasoning_tokens":4096}}}`))
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL
+	cfg.APIKey = "test-key"
+	cfg.Models.Reflector = model
+	cfg.Models.Fast = model
+	cfg.Models.DefaultChat = model
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	v, err := eng.Vault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.WriteFile("_agent/memory/OBSERVATIONS.md", "# Observations\n- Prefers short replies.\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	refl, err := eng.RunReflector(t.Context())
+	if err != nil || !strings.Contains(refl, "Durable preference.") {
+		t.Fatalf("RunReflector failed: %q (%v)", refl, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqs) != 1 || reqs[0].MaxTokens != reflectorMaxTokens {
+		t.Fatalf("expected one reflector request with max_tokens=%d, got %+v", reflectorMaxTokens, reqs)
+	}
+}
