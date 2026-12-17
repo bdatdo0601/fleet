@@ -76,11 +76,11 @@ lint-go:
 	) >"$$logdir/deadcode.log" 2>&1 & p3=$$!; \
 	( \
 		if command -v shellcheck >/dev/null 2>&1; then \
-			sh_files="install.sh shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh mobile/charm/scripts/build-aar.sh scripts/check-go-file-lines.sh"; \
+			sh_files="install.sh shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh mobile/charm/scripts/build-aar.sh scripts/check-go-file-lines.sh scripts/test-go-file-lines.sh"; \
 			shellcheck $$sh_files; \
 		fi \
 	) >"$$logdir/shellcheck.log" 2>&1 & p4=$$!; \
-	./scripts/check-go-file-lines.sh >"$$logdir/lines.log" 2>&1 & p5=$$!; \
+	(sh scripts/test-go-file-lines.sh && ./scripts/check-go-file-lines.sh) >"$$logdir/lines.log" 2>&1 & p5=$$!; \
 	rc=0; \
 	wait "$$p1" || rc=1; cat "$$logdir/go.log"; \
 	wait "$$p2" || rc=1; cat "$$logdir/mobile.log"; \

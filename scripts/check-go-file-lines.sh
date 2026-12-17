@@ -68,7 +68,7 @@ if [ ! -f "$BASELINE_FILE" ]; then
 fi
 
 awk -v max="$MAX_LINES" '
-NR == FNR {
+FILENAME == ARGV[1] {
 	if ($0 ~ /^[[:space:]]*(#|$)/) next
 	limit = $1 + 0
 	sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
