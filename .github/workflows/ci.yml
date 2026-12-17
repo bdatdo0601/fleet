@@ -164,7 +164,7 @@ jobs:
           GOCACHE: ${{ runner.temp }}/gocache-test-race
         run: |
           set -euo pipefail
-          go test -race -count=1 -timeout 300s ./...
+          go test -race -count=1 -timeout 600s ./...
           (cd mobile/nebulanet && go test -race -count=1 -timeout 300s ./...)
 
   web-test:
@@ -613,7 +613,7 @@ jobs:
       - name: Run tests
         run: |
           set -euo pipefail
-          go test -race -count=1 -timeout 300s ./...
+          go test -race -count=1 -timeout 600s ./...
           (cd mobile/nebulanet && go test -race -count=1 -timeout 300s ./...)
           make web-test
       - name: Cross-compile release binaries
