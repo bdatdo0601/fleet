@@ -124,7 +124,7 @@
   });
 </script>
 
-<div class="rounded-[10px] border border-border-subtle bg-bg px-3 py-2.5 flex flex-col gap-2 text-xs min-w-0">
+<div class="rounded-[10px] border border-border-subtle bg-bg px-3 py-2.5 flex flex-col gap-2 text-xs min-w-0 overflow-hidden">
   {#if loading}
     <div class="text-text-soft">Loading decision trace…</div>
   {:else if loadError}
@@ -134,7 +134,7 @@
       <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-border-subtle">
         <div class="flex flex-wrap items-center gap-1.5 min-w-0">
           <Badge text={`Digest: ${report.digest.status || "open"}`} variant="info" />
-          <span class="font-medium text-text truncate">{report.digest.title || report.digest.id}</span>
+          <span class="font-medium text-text min-w-0 max-w-full truncate">{report.digest.title || report.digest.id}</span>
         </div>
         {#if report.digest.escalated_channel && onNavigate}
           <button
@@ -157,16 +157,16 @@
     {#if report.decisions.length === 0}
       <div class="text-text-soft">No recorded decisions yet.</div>
     {:else}
-      <ol class="m-0 p-0 list-none flex flex-col gap-1.5">
+      <ol class="m-0 p-0 list-none flex flex-col gap-1.5 min-w-0">
         {#each report.decisions as dec (dec.id)}
-          <li class="flex flex-col gap-0.5 pl-2.5 border-l-2 border-border-strong">
+          <li class="flex flex-col gap-0.5 pl-2.5 border-l-2 border-border-strong min-w-0">
             <div class="flex flex-wrap items-center gap-1.5 min-w-0">
               <Badge text={dec.stage} variant={stageVariant(dec.stage)} />
               <Badge text={dec.outcome} variant={outcomeVariant(dec.outcome)} />
               {#if dec.trust_verdict}
                 <Badge text={dec.trust_verdict} variant={trustVariant(dec.trust_verdict)} />
               {/if}
-              <span class="text-text-soft font-mono text-[11px]">
+              <span class="text-text-soft font-mono text-[11px] min-w-0 wrap-anywhere break-words">
                 {dec.actor_type}{dec.actor_id ? `:${dec.actor_id}` : ""}
               </span>
               {#if dec.channel_id}
@@ -175,10 +175,10 @@
               <span class="text-text-soft ml-auto">{relTime(dec.created_at)}</span>
             </div>
             {#if dec.reason}
-              <div class="text-text-muted break-words">{dec.reason}</div>
+              <div class="text-text-muted min-w-0 wrap-anywhere break-words">{dec.reason}</div>
             {/if}
             {#if dec.trust_source}
-              <div class="text-[11px] text-text-soft">Trust source: {dec.trust_source}</div>
+              <div class="text-[11px] text-text-soft min-w-0 wrap-anywhere break-words">Trust source: {dec.trust_source}</div>
             {/if}
           </li>
         {/each}

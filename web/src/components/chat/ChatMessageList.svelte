@@ -226,6 +226,7 @@
                   onReply={onSetReplyTarget}
                   {onMoveTopic}
                   {onSplitTopic}
+                  onSetTopicStatus={(tid, nextStatus) => void onPatchTopic(tid, { status: nextStatus })}
                   onToneChanged={() => {
                     s.toneRevision += 1;
                   }}

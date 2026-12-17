@@ -3,9 +3,10 @@
   import {
     type BriefingItem,
     briefLineForItem,
+    formatBriefingExpiryHint,
     formatBriefingNextCheckHint,
   } from "../../lib/chat/briefingGroups";
-  import type { DigestIgnoreScope } from "../../lib/digest";
+  import { confirmStreamMute, type DigestIgnoreScope } from "../../lib/digest";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import Badge from "../Badge.svelte";
 
@@ -16,10 +17,11 @@
     busy?: boolean;
     urgent?: boolean;
     standalone?: boolean;
+    onFocusTopic?: (topicID: string, channelID?: string) => Promise<void> | void;
     onAction: (
       item: BriefingItem,
       action: DigestActionKind,
-      opts?: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string },
+      opts?: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string; forceNewTopic?: boolean },
     ) => Promise<void> | void;
   }
 
@@ -30,6 +32,7 @@
     busy = false,
     urgent = false,
     standalone = false,
+    onFocusTopic,
     onAction,
   }: Props = $props();
 
@@ -46,6 +49,16 @@
   );
 
   const recheckHint = $derived(formatBriefingNextCheckHint(item.next_check_at, nowMs));
+
+  const ongoingLinkedTopics = $derived(
+    (item.linked_topics ?? []).filter((lt) => lt.status === "ongoing"),
+  );
+
+  const expiryHint = $derived(
+    !isActionItem && ongoingLinkedTopics.length === 0
+      ? formatBriefingExpiryHint(item.expires_at, nowMs)
+      : "",
+  );
 
   const showFullSummary = $derived(
     Boolean(item.summary && item.summary.replace(/\s+/g, " ").trim() !== line),
@@ -108,7 +121,7 @@
     >
       <span class={`w-2 h-2 rounded-full mt-[5px] shrink-0 ${dotCls}`} aria-hidden="true"></span>
       <span
-        class={`text-[12.5px] font-medium leading-[1.35] text-text break-words ${
+        class={`text-[12.5px] font-medium leading-[1.35] text-text min-w-0 wrap-anywhere break-words ${
           expanded ? "" : "line-clamp-2"
         }`}
         title={line}
@@ -118,6 +131,14 @@
     </button>
 
     <div class="flex items-center gap-1 shrink-0 pt-0.5">
+      {#if expiryHint}
+        <span
+          class="text-[10.5px] text-text-soft shrink-0 font-mono tabular-nums"
+          title={item.expiry_condition ? `Auto-clears: ${item.expiry_condition}` : "Auto-clears automatically"}
+        >
+          {expiryHint}
+        </span>
+      {/if}
       {#if timestamp}
         <span class="text-[10.5px] text-text-soft shrink-0 font-mono tabular-nums">
           {relTime(timestamp)}
@@ -148,27 +169,48 @@
     </div>
   </div>
 
+  {#if ongoingLinkedTopics.length > 0}
+    <div class="flex flex-wrap items-center gap-1 pl-4">
+      {#each ongoingLinkedTopics as lt (lt.topic_id)}
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px] border border-border bg-surface-alt/70 hover:bg-surface-alt text-[10.5px] font-mono text-accent-text cursor-pointer"
+          title={lt.title || lt.slug}
+          onclick={() => void onFocusTopic?.(lt.topic_id, lt.channel_id || item.channel_id)}
+        >
+          ${lt.slug || lt.topic_id}
+        </button>
+      {/each}
+    </div>
+  {/if}
+
   {#if expanded}
-    <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4]">
+    <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4] min-w-0">
       {#if showFullSummary}
-        <div class="text-text-muted whitespace-pre-wrap break-words">{item.summary}</div>
+        <div class="text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words">{item.summary}</div>
       {/if}
 
       {#if item.suggested_action || isNeedsInput}
-        <div class="flex flex-wrap items-center gap-1.5 rounded-[6px] bg-surface-alt/70 border border-border-subtle px-2 py-1">
+        <div class="flex flex-wrap items-center gap-1.5 rounded-[6px] bg-surface-alt/70 border border-border-subtle px-2 py-1 min-w-0">
           {#if isNeedsInput}
             <Badge text="Needs input" variant="warn" />
           {/if}
           {#if item.suggested_action}
-            <span class="text-text">{item.suggested_action}</span>
+            <span class="text-text min-w-0 wrap-anywhere break-words">{item.suggested_action}</span>
           {/if}
         </div>
       {/if}
 
-      {#if recheckHint || item.check_count > 0 || item.group_label}
+      {#if recheckHint || expiryHint || item.expiry_condition || item.check_count > 0 || item.group_label}
         <div class="flex flex-wrap items-center gap-2 text-[10.5px] text-text-soft">
           {#if item.group_label}
             <span>{item.group_label}</span>
+          {/if}
+          {#if expiryHint}
+            <span>· {expiryHint}</span>
+          {/if}
+          {#if item.expiry_condition}
+            <span>· auto-clears: {item.expiry_condition}</span>
           {/if}
           {#if recheckHint}
             <span>· {recheckHint}</span>
@@ -188,6 +230,17 @@
         >
           {urgent ? "Open Thread" : "Thread"}
         </button>
+
+        {#if ongoingLinkedTopics.length > 0}
+          <button
+            type="button"
+            class="btn px-2 py-[2px] text-[11px]"
+            disabled={busy}
+            onclick={() => void onAction(item, "open_thread", { forceNewTopic: true })}
+          >
+            New thread
+          </button>
+        {/if}
 
         {#if !urgent}
           <button
@@ -217,7 +270,7 @@
 
         {#if menuOpen}
           <div
-            class="absolute left-0 top-[calc(100%+4px)] z-[var(--z-overlay)] w-[210px] p-1 rounded-[8px] border border-border-strong bg-surface shadow-overlay flex flex-col gap-0.5 text-xs"
+            class="basis-full min-w-0 p-1 rounded-[8px] border border-border-strong bg-surface shadow-overlay flex flex-col gap-0.5 text-xs"
             role="menu"
             aria-label="Briefing item actions"
           >
@@ -226,7 +279,7 @@
             </div>
             <button
               type="button"
-              class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
               role="menuitem"
               onclick={() => {
                 closeMenu();
@@ -237,7 +290,7 @@
             </button>
             <button
               type="button"
-              class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
               role="menuitem"
               onclick={() => {
                 closeMenu();
@@ -248,7 +301,7 @@
             </button>
             <button
               type="button"
-              class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
               role="menuitem"
               onclick={() => {
                 closeMenu();
@@ -259,24 +312,32 @@
             </button>
 
             <div class="h-px bg-border my-0.5"></div>
-            <div class="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-text-soft">
-              Mute
-            </div>
-            <button
-              type="button"
-              class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
-              role="menuitem"
-              onclick={() => {
-                closeMenu();
-                void onAction(item, "ignore_events", { hours: 24, scope: "item" });
-              }}
-            >
-              Mute this item (24h)
-            </button>
-            {#if item.ignore_source_target}
+            {#if item.ignore_item_target}
+              <div class="px-2 py-1 text-[11px] text-text-muted wrap-anywhere">
+                Mute target · {item.ignore_item_target}
+              </div>
+              <p class="px-2 text-[11px] text-text-muted">Fleet may also quiet similar routine updates from the same sender for 24 hours.</p>
               <button
                 type="button"
-                class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+                class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+                role="menuitem"
+                onclick={() => {
+                  closeMenu();
+                  void onAction(item, "ignore_events", { hours: 24, scope: "item" });
+                }}
+              >
+                Mute this item (24h)
+              </button>
+            {:else}
+              <p class="px-2 py-1 text-text-muted">No specific mute target. Use Done to clear this item.</p>
+            {/if}
+            {#if item.ignore_source_target && item.ignore_source_target !== item.ignore_item_target}
+              <div class="px-2 py-1 text-[11px] text-text-muted wrap-anywhere">
+                Source · {item.ignore_source_target}
+              </div>
+              <button
+                type="button"
+                class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
                 role="menuitem"
                 onclick={() => {
                   closeMenu();
@@ -287,15 +348,32 @@
               </button>
               <button
                 type="button"
-                class="text-left px-2 py-1 rounded-[6px] bg-transparent border-0 text-danger-text hover:bg-surface-alt cursor-pointer"
+                class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-danger-text hover:bg-surface-alt cursor-pointer"
                 role="menuitem"
                 onclick={() => {
                   closeMenu();
                   void onAction(item, "ignore_events", { hours: 24, scope: "source" });
                 }}
               >
-                Mute matching events (24h)
+                Mute entire channel (24h)
               </button>
+            {/if}
+            {#if item.ignore_stream_target}
+              {@const stream = item.ignore_stream_target}
+              <div class="h-px bg-border my-0.5"></div>
+              <p class="px-2 py-1 text-[11px] text-text-muted wrap-anywhere">
+                {stream} · All accounts and senders, including urgent alerts
+              </p>
+              {#each [24, 0] as hours (hours)}
+                <button type="button" role="menuitem"
+                  class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-danger-text hover:bg-surface-alt cursor-pointer"
+                  onclick={() => {
+                    closeMenu();
+                    void confirmStreamMute(stream, hours, (scope) => onAction(item, "ignore_events", {hours, scope}));
+                  }}>
+                  {hours ? "Mute entire stream (24h)…" : "Mute entire stream forever…"}
+                </button>
+              {/each}
             {/if}
           </div>
         {/if}

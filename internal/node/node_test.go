@@ -804,6 +804,10 @@ func TestParseBackgroundChildren(t *testing.T) {
 		"40827 51776 51756 S+   caffeinate -i -t 300",
 		"53000 51776 53000 S    /opt/homebrew/bin/fleet agent-hook --harness claude",
 		"53001 51776 53001 Z    /bin/zsh -c sleep 10",
+		"53002 51776 53002 S    /bin/sh -c exec 3<&0; \"$@\" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh /opt/homebrew/bin/rust-analyzer",
+		"53003 51776 53003 S    /Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl --require-browser-access",
+		"53004 51776 53004 S    /Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl",
+		"53005 51776 53005 S    /Users/alice/.codex/packages/standalone/releases/0.178.0-aarch64-apple-darwin/bin/codex-code-mode-host --listen grpc+stdio://",
 		" 7497 51776  7497 Ss   /bin/zsh -c source ~/.claude/shell-snapshots/snap.sh && eval 'while pgrep -f run_packet.py; do sleep 15; done' < /dev/null && pwd -P >| /tmp/cwd",
 		" 9028 99999  9025 SN   moon run extractor-engine:run-packet",
 	}, "\n")
@@ -1453,9 +1457,9 @@ func TestDaemonHookSeqNotBumpedOnIntermediateOrSuppressedHooksAndSlowStop(t *tes
 	seqBefore := tsFast.hookSeq
 	d.mu.Unlock()
 
-	phase := d.beginHookUpdate("claude", "cl-fast", HookEnvelope{
+	phase := d.beginHookUpdateWithDebounce("claude", "cl-fast", HookEnvelope{
 		Harness: "claude", Backend: agents.BackendRex, Event: "Stop", RawID: "cl-fast", PID: &pid, Transcript: tp, State: "idle",
-	}, "idle")
+	}, "idle", 0)
 	d.ProcessHook(t.Context(), HookEnvelope{
 		Harness: "claude", Backend: agents.BackendRex, Event: "PostToolUse", RawID: "cl-fast", PID: &pid, State: "working",
 	})
@@ -1493,7 +1497,7 @@ func TestDaemonHookSeqNotBumpedOnIntermediateOrSuppressedHooksAndSlowStop(t *tes
 		Harness: "claude", Backend: agents.BackendRex, Event: "PreToolUse", RawID: "cl-perm", PID: &pid, State: "waiting_permission",
 		PendingAction: map[string]string{"kind": "permission", "tool": "Bash", "detail": "go test"},
 	}
-	permPhase := d.beginHookUpdate("claude", "cl-perm", permEnv, "waiting_permission")
+	permPhase := d.beginHookUpdateWithDebounce("claude", "cl-perm", permEnv, "waiting_permission", 0)
 	// Concurrent suppressed Notification and duplicate PermissionRequest arrive before permPhase finishes commit.
 	d.ProcessHook(t.Context(), HookEnvelope{
 		Harness: "claude", Backend: agents.BackendRex, Event: "Notification", RawID: "cl-perm", PID: &pid, State: "waiting_permission",
@@ -1603,5 +1607,186 @@ func TestDaemonWSClosesOnPongTimeout(t *testing.T) {
 	runErr := d.runWSConnection(ctx, wsURL)
 	if runErr == nil {
 		t.Fatal("expected runWSConnection to exit with error on pong timeout")
+	}
+}
+
+func TestCodexPermissionRequestDebounce(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	var screenMu sync.Mutex
+	captureScreen := ""
+
+	d, err := New(Opts{
+		Device:               "workstation",
+		APIURL:               "http://127.0.0.1:7443",
+		DisableCodexAppSrv:   true,
+		DisableStreamTailer:  true,
+		CodexPermissionGrace: 40 * time.Millisecond,
+		ProbeProvidersFn:     agents.DefaultProviderProfiles,
+		RunCaptureCmdFn: func(_ context.Context, _ []string) (string, string, int) {
+			screenMu.Lock()
+			s := captureScreen
+			screenMu.Unlock()
+			return s, "", 0
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(d.stopAllPermDebounceTimers)
+	d.openOutbox()
+
+	drainEvents := func() []agents.NodeEventPush {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		var out []agents.NodeEventPush
+		for _, f := range d.out {
+			if f.Type == "event" && f.Event != nil {
+				out = append(out, *f.Event)
+			}
+		}
+		d.out = nil
+		return out
+	}
+
+	// 1. Codex PermissionRequest followed by PostToolUse before grace expires -> stays working, no waiting_permission event.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cx-fast", CWD: t.TempDir(), State: "working",
+	})
+	_ = drainEvents()
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "PermissionRequest", RawID: "cx-fast", State: "waiting_permission",
+		PendingAction: map[string]string{"kind": "permission", "tool": "Bash", "detail": "git status"},
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "PostToolUse", RawID: "cx-fast", State: "working",
+	})
+	time.Sleep(140 * time.Millisecond)
+	d.mu.Lock()
+	fastState := d.sessions["cx-fast"].state
+	d.mu.Unlock()
+	if fastState != "working" {
+		t.Fatalf("expected cx-fast to remain working after PostToolUse cancelled debounce, got %q", fastState)
+	}
+	for _, ev := range drainEvents() {
+		if ev.Session.RawID == "cx-fast" && ev.Session.State == "waiting_permission" {
+			t.Fatalf("unexpected waiting_permission event after PostToolUse cancelled debounce: %+v", ev)
+		}
+	}
+
+	// 2. Codex PermissionRequest with no PTY target and no follow-up hook -> transitions to waiting_permission after grace.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cx-nopty", CWD: t.TempDir(), State: "working",
+	})
+	_ = drainEvents()
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "PermissionRequest", RawID: "cx-nopty", State: "waiting_permission",
+		PendingAction: map[string]string{"kind": "permission", "tool": "Bash", "detail": "rm -rf /tmp/x"},
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	sawNoPtyEvent := false
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		st := d.sessions["cx-nopty"].state
+		for _, f := range d.out {
+			if f.Type == "event" && f.Event != nil && f.Event.Session.RawID == "cx-nopty" &&
+				f.Event.EventKind == agents.EventStateUpdate && f.Event.Session.State == "waiting_permission" {
+				sawNoPtyEvent = true
+				break
+			}
+		}
+		d.mu.Unlock()
+		if st == "waiting_permission" && sawNoPtyEvent {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	d.mu.Lock()
+	noPtyTS := cloneTrackedSession(d.sessions["cx-nopty"])
+	d.mu.Unlock()
+	if noPtyTS.state != "waiting_permission" || noPtyTS.pendingAction["action_id"] == "" {
+		t.Fatalf("expected cx-nopty waiting_permission with monotonic action_id, got state=%q pending=%+v", noPtyTS.state, noPtyTS.pendingAction)
+	}
+	if !sawNoPtyEvent {
+		t.Fatal("expected EventStateUpdate waiting_permission for cx-nopty after grace")
+	}
+	_ = drainEvents()
+
+	// 3. Codex PermissionRequest with Rex PTY target whose captured screen has no approval prompt -> stays working.
+	screenMu.Lock()
+	captureScreen = "running tests...\n"
+	screenMu.Unlock()
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cx-pty-clear",
+		CWD: t.TempDir(), RexSession: "codex-clear", RexBlock: "blk-clear", State: "working",
+	})
+	_ = drainEvents()
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "PermissionRequest", RawID: "cx-pty-clear", State: "waiting_permission",
+		PendingAction: map[string]string{"kind": "permission", "tool": "Bash", "detail": "go test ./..."},
+	})
+	time.Sleep(140 * time.Millisecond)
+	d.mu.Lock()
+	ptyClearState := d.sessions["cx-pty-clear"].state
+	d.mu.Unlock()
+	if ptyClearState != "working" {
+		t.Fatalf("expected cx-pty-clear to remain working when PTY shows no prompt, got %q", ptyClearState)
+	}
+	for _, ev := range drainEvents() {
+		if ev.Session.RawID == "cx-pty-clear" && ev.Session.State == "waiting_permission" {
+			t.Fatalf("unexpected waiting_permission event when PTY shows no prompt: %+v", ev)
+		}
+	}
+
+	// 4. Codex PermissionRequest with Rex PTY target showing approval menu -> transitions to waiting_permission.
+	screenMu.Lock()
+	captureScreen = "Allow command?\n1. Yes, proceed\n2. Don't ask again"
+	screenMu.Unlock()
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cx-pty-prompt",
+		CWD: t.TempDir(), RexSession: "codex-prompt", RexBlock: "blk-prompt", State: "working",
+	})
+	_ = drainEvents()
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex", Backend: agents.BackendRex, Event: "PermissionRequest", RawID: "cx-pty-prompt", State: "waiting_permission",
+		PendingAction: map[string]string{"kind": "permission", "tool": "Bash", "detail": "git push"},
+	})
+	deadline = time.Now().Add(2 * time.Second)
+	sawPtyPromptEvent := false
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		st := d.sessions["cx-pty-prompt"].state
+		for _, f := range d.out {
+			if f.Type == "event" && f.Event != nil && f.Event.Session.RawID == "cx-pty-prompt" &&
+				f.Event.EventKind == agents.EventStateUpdate && f.Event.Session.State == "waiting_permission" {
+				sawPtyPromptEvent = true
+				break
+			}
+		}
+		d.mu.Unlock()
+		if st == "waiting_permission" && sawPtyPromptEvent {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	d.mu.Lock()
+	ptyPromptState := d.sessions["cx-pty-prompt"].state
+	d.mu.Unlock()
+	if ptyPromptState != "waiting_permission" || !sawPtyPromptEvent {
+		t.Fatalf("expected cx-pty-prompt waiting_permission event when PTY shows approval menu, got state=%q event=%v", ptyPromptState, sawPtyPromptEvent)
+	}
+
+	// 5. Claude PermissionRequest is NOT debounced -> immediately transitions to waiting_permission.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "UserPromptSubmit", RawID: "cl-imm", CWD: t.TempDir(), State: "working",
+	})
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "claude", Backend: agents.BackendRex, Event: "PermissionRequest", RawID: "cl-imm", State: "waiting_permission",
+		PendingAction: map[string]string{"kind": "permission", "tool": "Bash", "detail": "rm -rf /tmp/y"},
+	})
+	d.mu.Lock()
+	clState := d.sessions["cl-imm"].state
+	d.mu.Unlock()
+	if clState != "waiting_permission" {
+		t.Fatalf("expected Claude PermissionRequest to transition immediately, got %q", clState)
 	}
 }

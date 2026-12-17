@@ -76,6 +76,7 @@ type Opts struct {
 	StreamPollInterval   time.Duration
 	TurnCompleteGrace    time.Duration
 	DigestFlushWait      time.Duration
+	CodexPermissionGrace time.Duration
 	WSPingInterval       time.Duration
 	WSPongTimeout        time.Duration
 	AgentAPIBin          string
@@ -110,6 +111,7 @@ type Daemon struct {
 	apiURL              string
 	startedAt           time.Time
 	mu                  sync.Mutex
+	stopped             bool
 	sessions            map[string]*trackedSession
 	lastMachineSampleAt time.Time
 	connMu              sync.Mutex
@@ -143,6 +145,8 @@ type Daemon struct {
 	lastSyncEpoch     uint64
 }
 
+const defaultCodexPermissionGrace = 25 * time.Second
+
 // New constructs a Daemon from opts.
 func New(opts Opts) (*Daemon, error) {
 	opts.Stdout = cmp.Or(opts.Stdout, io.Discard)
@@ -161,6 +165,9 @@ func New(opts Opts) (*Daemon, error) {
 	}
 	if opts.DigestFlushWait == 0 {
 		opts.DigestFlushWait = 150 * time.Millisecond
+	}
+	if opts.CodexPermissionGrace == 0 {
+		opts.CodexPermissionGrace = defaultCodexPermissionGrace
 	}
 	dev := strings.TrimSpace(opts.Device)
 	apiURL := strings.TrimSpace(opts.APIURL)
@@ -269,6 +276,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	var bgWG sync.WaitGroup
 	defer bgWG.Wait()
+	defer d.stopAllPermDebounceTimers()
 	defer cancelRun()
 
 	bgWG.Go(func() { d.runReconcileLoop(runCtx) })
@@ -631,77 +639,6 @@ func cloneOptionalIntPtr(p *int) *int {
 	return &v
 }
 
-func (d *Daemon) beginHookUpdate(normHarness, rawID string, env HookEnvelope, state string) hookPhaseResult {
-	d.mu.Lock()
-	ts, exists := d.ensureHookTrackedSessionLocked(normHarness, rawID, env)
-	prevState := ts.state
-	redundantIdle := exists && prevState == "idle" && state == "idle" && env.Event == "Notification"
-	metaChanged := applyHookMetadataLocked(ts, env)
-	if !strings.HasPrefix(rawID, "pid-") {
-		if d.coalescePIDPlaceholdersLocked(ts, env.PID, env.Transcript) {
-			metaChanged = true
-		}
-	}
-	candidateState := cmp.Or(state, prevState)
-	if isIntermediateWorkingHook(env, exists, prevState, candidateState) {
-		ts.pendingTurnCompleteAt = time.Time{}
-		ts.pendingFinalAssistant = ""
-		var seq uint64
-		var persistData []byte
-		if metaChanged {
-			seq, persistData = d.snapshotPersistLocked()
-		}
-		d.mu.Unlock()
-		d.writePersistedSessions(seq, persistData)
-		return hookPhaseResult{fastDone: true}
-	}
-	effState, suppressWaiting, pendingChanged := applyHookEnvelopeLocked(ts, env, state, prevState)
-	if suppressWaiting && env.ToolError == "" {
-		var seq uint64
-		var persistData []byte
-		if metaChanged || pendingChanged {
-			seq, persistData = d.snapshotPersistLocked()
-		}
-		d.mu.Unlock()
-		d.writePersistedSessions(seq, persistData)
-		return hookPhaseResult{fastDone: true}
-	}
-	ts.hookSeq++
-	mySeq := ts.hookSeq
-	if env.Event == "UserPromptSubmit" || (normHarness == "antigravity" && env.Event == "PreInvocation") || effState == "idle" {
-		ts.resetProgressLocked()
-	}
-	resolvePID := cloneOptionalIntPtr(env.PID)
-	if resolvePID == nil {
-		resolvePID = cloneOptionalIntPtr(ts.pid)
-	}
-	var subCopy map[string]string
-	if len(ts.activeSubagents) > 0 {
-		subCopy = make(map[string]string, len(ts.activeSubagents))
-		maps.Copy(subCopy, ts.activeSubagents)
-	}
-	turnNum := ts.turnCount + 1
-	if redundantIdle {
-		turnNum = max(ts.turnCount, 1)
-	}
-	res := hookPhaseResult{
-		exists:              exists,
-		prevState:           prevState,
-		effState:            effState,
-		suppressWaiting:     suppressWaiting,
-		redundantIdleNotify: redundantIdle,
-		needIdleResolve:     state == "idle" && env.Event != "StopFailure",
-		resolvePID:          resolvePID,
-		activeSubagents:     subCopy,
-		mySeq:               mySeq,
-		turnNum:             turnNum,
-		cwd:                 ts.cwd,
-		tp:                  ts.transcriptPath,
-	}
-	d.mu.Unlock()
-	return res
-}
-
 func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhaseResult, repo, branch, gitStatus, diffStat string, digest *agents.TurnDigest, freshArts []agents.ArtifactInfo, resolvedPending map[string]string) {
 	d.mu.Lock()
 	cur, ok := d.sessions[rawID]
@@ -773,8 +710,15 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	if d.isUntrackedAgySubagent(normHarness, rawID) {
 		return
 	}
+	if normHarness == "codex" && env.Event == "PermissionRequest" && state == "waiting_permission" && d.opts.CodexPermissionGrace > 0 {
+		d.scheduleCodexPermissionDebounce(ctx, normHarness, rawID, env)
+		return
+	}
+	d.processHookResolved(ctx, normHarness, rawID, env, state, 0)
+}
 
-	phase := d.beginHookUpdate(normHarness, rawID, env, state)
+func (d *Daemon) processHookResolved(ctx context.Context, normHarness, rawID string, env HookEnvelope, state string, expectedDebounceSeq uint64) {
+	phase := d.beginHookUpdateWithDebounce(normHarness, rawID, env, state, expectedDebounceSeq)
 	if phase.fastDone {
 		return
 	}
@@ -874,6 +818,7 @@ func (d *Daemon) coalescePIDPlaceholdersLocked(ts *trackedSession, envPID *int, 
 		snap := d.toSnapshot(other)
 		snap.State = "closed"
 		snap.CloseReason = "coalesced_pid_session"
+		d.cancelPermDebounceLocked(other)
 		delete(d.sessions, pidKey)
 		d.enqueueEventLocked(agents.NodeEventPush{
 			Session:   snap,
@@ -1474,6 +1419,16 @@ func prepareSpawnDir(p agents.NodeSpawnParams) (string, error) {
 	return dir, nil
 }
 
+func (d *Daemon) hasSession(rawID string) bool {
+	if d == nil || rawID == "" {
+		return false
+	}
+	d.mu.Lock()
+	_, ok := d.sessions[rawID]
+	d.mu.Unlock()
+	return ok
+}
+
 func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agents.NodeSpawnResult, *agents.CapabilityError, error) {
 	reqBack := cmp.Or(p.Backend, d.opts.DefaultBackend, agents.BackendAuto)
 	resolvedBack, capErr := agents.ResolveSpawnBackend(d.device, p.Harness, reqBack, d.probeProviders())
@@ -1509,8 +1464,14 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 	}
 	normProv, _ := agents.NormalizeProvider(p.Harness)
 	rawID := ""
+	var codexBinding *session.CodexManagedBinding
 	if normProv == "antigravity" && launchedBack == agents.BackendApp {
 		rawID = session.AppSessionConversationID(session.HarnessAgy, p.Name)
+	} else if normProv == "codex" {
+		if b, ok := session.LookupCodexBindingByName(p.Name); ok && b.RawID != "" {
+			rawID = b.RawID
+			codexBinding = &b
+		}
 	}
 	res := agents.NodeSpawnResult{
 		Backend: cmp.Or(launchedBack, resolvedBack),
@@ -1520,27 +1481,47 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 	if rawID != "" {
 		repo, branch, status, diffStat := CollectGitInfo(ctx, dir)
 		d.mu.Lock()
-		ts := &trackedSession{
-			harness:      normProv,
-			backend:      res.Backend,
-			rawID:        rawID,
-			cwd:          dir,
-			repo:         repo,
-			branch:       branch,
-			name:         p.Name,
-			explicitName: true,
-			state:        "working",
-			gitStatus:    status,
-			gitDiffStat:  diffStat,
-			artifacts:    map[string]agents.ArtifactInfo{},
+		ts, exists := d.sessions[rawID]
+		if !exists {
+			ts = &trackedSession{
+				harness:      normProv,
+				backend:      res.Backend,
+				rawID:        rawID,
+				cwd:          dir,
+				repo:         repo,
+				branch:       branch,
+				name:         p.Name,
+				explicitName: true,
+				state:        "working",
+				gitStatus:    status,
+				gitDiffStat:  diffStat,
+				artifacts:    map[string]agents.ArtifactInfo{},
+			}
+			if codexBinding != nil {
+				if codexBinding.PID > 0 {
+					pidCopy := codexBinding.PID
+					ts.pid = &pidCopy
+				}
+				ts.rexSession = codexBinding.RexSession
+				ts.rexBlock = codexBinding.RexBlock
+				ts.tmuxPane = codexBinding.TmuxPane
+			}
+			d.sessions[rawID] = ts
+			snap := d.toSnapshot(ts)
+			d.enqueueEventLocked(agents.NodeEventPush{Session: snap, EventKind: agents.EventStateUpdate, Summary: "spawned via fleet"})
+			seq, data := d.snapshotPersistLocked()
+			d.mu.Unlock()
+			d.writePersistedSessions(seq, data)
+			res.Session = &snap
+		} else {
+			if p.Name != "" && (ts.name == "" || !ts.explicitName) {
+				ts.name = p.Name
+				ts.explicitName = true
+			}
+			snap := d.toSnapshot(ts)
+			d.mu.Unlock()
+			res.Session = &snap
 		}
-		d.sessions[rawID] = ts
-		snap := d.toSnapshot(ts)
-		d.enqueueEventLocked(agents.NodeEventPush{Session: snap, EventKind: agents.EventStateUpdate, Summary: "spawned via fleet"})
-		seq, data := d.snapshotPersistLocked()
-		d.mu.Unlock()
-		d.writePersistedSessions(seq, data)
-		res.Session = &snap
 	}
 	return res, nil, nil
 }
@@ -1589,6 +1570,7 @@ func (d *Daemon) execCloseAll(p agents.NodeCloseAllParams) error {
 	d.mu.Lock()
 	for id, ts := range d.sessions {
 		if !hasFilter || ts.harness == normFilter {
+			d.cancelPermDebounceLocked(ts)
 			delete(d.sessions, id)
 		}
 	}

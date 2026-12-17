@@ -219,8 +219,12 @@ func (s *assistantConsumerSource) Unsubscribe(ch chan events.Event) {
 }
 
 func (s *assistantConsumerSource) GetConsumerCursor(name string) (int64, bool, error) {
+	var deadErr error
 	if dead, ok := s.deps.(DeadEventAccess); ok {
-		if id, found, err := dead.GetConsumerCursor(name); err == nil && found {
+		var id int64
+		var found bool
+		id, found, deadErr = dead.GetConsumerCursor(name)
+		if deadErr == nil && found {
 			return id, true, nil
 		}
 	}
@@ -230,6 +234,27 @@ func (s *assistantConsumerSource) GetConsumerCursor(name string) (int64, bool, e
 			_, _ = fmt.Sscan(strings.TrimSpace(raw), &v)
 			if v > 0 {
 				return v, true, nil
+			}
+		}
+	}
+	if deadErr != nil {
+		return 0, false, deadErr
+	}
+	// On a fresh database without a persisted cursor, advance past events older than 1h
+	// so deploy-time replay cannot flood historical notifications or reopen closed topics.
+	if s.deps != nil {
+		if recent, err := s.deps.ListEvents(events.Filter{Limit: 100}); err == nil && len(recent) > 0 {
+			cutoff := time.Now().UTC().Add(-1 * time.Hour)
+			var maxOldID int64
+			for _, ev := range recent {
+				ts := parseStoreTimestampUTC(cmp.Or(ev.CreatedAt, ev.OccurredAt), time.Time{})
+				if !ts.IsZero() && ts.Before(cutoff) && ev.ID > maxOldID {
+					maxOldID = ev.ID
+				}
+			}
+			if maxOldID > 0 {
+				_ = s.SetConsumerCursor(name, maxOldID)
+				return maxOldID, true, nil
 			}
 		}
 	}

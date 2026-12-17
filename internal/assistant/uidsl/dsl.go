@@ -13,12 +13,14 @@ type uiGraphBuilder struct {
 	components []any
 	dataModel  map[string]any
 	nextID     int
+	ids        map[string]bool
 	compInputs map[string][]string
 }
 
 func newUIGraphBuilder() *uiGraphBuilder {
 	return &uiGraphBuilder{
 		dataModel:  map[string]any{},
+		ids:        map[string]bool{},
 		compInputs: map[string][]string{},
 	}
 }
@@ -32,10 +34,15 @@ func (b *uiGraphBuilder) add(component string, props map[string]any, fieldNames 
 	}
 	maps.Copy(comp, props)
 	b.components = append(b.components, comp)
+	b.ids[id] = true
 	if len(fieldNames) > 0 {
 		b.compInputs[id] = append([]string(nil), fieldNames...)
 	}
 	return id
+}
+
+func (b *uiGraphBuilder) hasComponent(id string) bool {
+	return b != nil && b.ids[id]
 }
 
 func (b *uiGraphBuilder) addColumn(children []string) string {
@@ -105,7 +112,11 @@ func (b *uiGraphBuilder) collectFields(ids []string) []string {
 				}
 			}
 		}
-		if tabs, ok := comp["tabItems"].([]any); ok {
+		key := "tabItems"
+		if comp["component"] == "Accordion" {
+			key = "sections"
+		}
+		if tabs, ok := comp[key].([]any); ok {
 			for _, item := range tabs {
 				if tabMap, ok := item.(map[string]any); ok {
 					if cid := strArg(tabMap, "child"); cid != "" {
@@ -518,6 +529,7 @@ const (
 	dslTokEOF dslTokKind = iota
 	dslTokNewline
 	dslTokIdent
+	dslTokPointer
 	dslTokString
 	dslTokNumber
 	dslTokLParen
@@ -581,6 +593,8 @@ func scanDSLStep(src string, i, line int) (dslToken, int, int, bool, error) {
 			i++
 		}
 		return dslToken{}, i, line, false, nil
+	case ch == '$' && i+1 < len(src) && src[i+1] == '/':
+		return scanDSLPointer(src, i, line)
 	case ch == '"' || ch == '\'':
 		str, nextI, err := scanDSLString(src, i, line)
 		if err != nil {
@@ -698,8 +712,9 @@ type dslParser struct {
 }
 
 type dslStmt struct {
-	assign string
-	expr   dslExpr
+	assign    string
+	assignPtr string
+	expr      dslExpr
 }
 
 type dslExpr interface {
@@ -709,6 +724,7 @@ type dslExpr interface {
 type (
 	dslLiteralExpr struct{ val any }
 	dslIdentExpr   struct{ name string }
+	dslPointerExpr struct{ path string }
 	dslListExpr    struct{ items []dslExpr }
 	dslMapExpr     struct{ entries []dslMapEntry }
 	dslMapEntry    struct {
@@ -725,6 +741,7 @@ type dslCallExpr struct {
 
 func (dslLiteralExpr) isDSLExpr() {}
 func (dslIdentExpr) isDSLExpr()   {}
+func (dslPointerExpr) isDSLExpr() {}
 func (dslListExpr) isDSLExpr()    {}
 func (dslMapExpr) isDSLExpr()     {}
 func (dslCallExpr) isDSLExpr()    {}
@@ -769,8 +786,11 @@ func (p *dslParser) parseProgram() ([]dslStmt, error) {
 		if p.peek().kind == dslTokEOF {
 			break
 		}
-		var assign string
-		if p.peek().kind == dslTokIdent && p.peekAt(1).kind == dslTokEqual {
+		var assign, assignPtr string
+		if p.peek().kind == dslTokPointer && p.peekAt(1).kind == dslTokEqual {
+			assignPtr = p.next().val
+			p.next()
+		} else if p.peek().kind == dslTokIdent && p.peekAt(1).kind == dslTokEqual {
 			assign = p.next().val
 			p.next()
 		}
@@ -778,7 +798,7 @@ func (p *dslParser) parseProgram() ([]dslStmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		stmts = append(stmts, dslStmt{assign: assign, expr: expr})
+		stmts = append(stmts, dslStmt{assign: assign, assignPtr: assignPtr, expr: expr})
 		if p.peek().kind != dslTokEOF && p.peek().kind != dslTokNewline && p.peek().kind != dslTokSemi {
 			return nil, newErr(fmt.Sprintf("unexpected token %q on line %d in UI DSL", p.peek().val, p.peek().line))
 		}
@@ -792,6 +812,9 @@ func (p *dslParser) parseExpr() (dslExpr, error) {
 	case dslTokString:
 		p.next()
 		return dslLiteralExpr{val: tok.val}, nil
+	case dslTokPointer:
+		p.next()
+		return dslPointerExpr{path: tok.val}, nil
 	case dslTokNumber:
 		p.next()
 		f, err := strconv.ParseFloat(tok.val, 64)
@@ -919,13 +942,13 @@ type dslCompiler struct {
 }
 
 type dslTabSpec struct {
-	title string
+	title any
 	child string
 }
 
-// CompileUIDSL parses and compiles OpenUI-style compact DSL source into a validated A2UI WidgetPayload.
+// CompileUIDSL parses and compiles OpenUI-style compact DSL or A2UI Express source into a validated A2UI WidgetPayload.
 func CompileUIDSL(dsl, title, summary string) (WidgetPayload, error) {
-	trimmed := strings.TrimSpace(dsl)
+	trimmed := unwrapA2UIExpressTag(dsl)
 	if trimmed == "" {
 		return WidgetPayload{}, newErr("UI DSL source is empty")
 	}
@@ -949,6 +972,16 @@ func CompileUIDSL(dsl, title, summary string) (WidgetPayload, error) {
 		val, eErr := c.eval(st.expr)
 		if eErr != nil {
 			return WidgetPayload{}, eErr
+		}
+		if st.assignPtr != "" {
+			if st.assignPtr == "/" {
+				if m, ok := val.(map[string]any); ok {
+					maps.Copy(c.b.dataModel, m)
+				}
+			} else {
+				setA2UIPointer(c.b.dataModel, st.assignPtr, val)
+			}
+			continue
 		}
 		if st.assign != "" {
 			c.vars[st.assign] = val
@@ -974,6 +1007,8 @@ func (c *dslCompiler) eval(expr dslExpr) (any, error) {
 			return v, nil
 		}
 		return nil, newErr(fmt.Sprintf("undefined identifier %q in UI DSL", e.name))
+	case dslPointerExpr:
+		return map[string]any{"path": e.path}, nil
 	case dslListExpr:
 		out := make([]any, 0, len(e.items))
 		for _, item := range e.items {
@@ -1023,15 +1058,20 @@ func (c *dslCompiler) evalCall(call dslCallExpr) (any, error) {
 }
 
 func (c *dslCompiler) buildComponent(name string, pos []any, named map[string]any) (any, error) {
+	if v, ok, err := c.buildExpressOrMediaComponent(name, pos, named); ok {
+		return v, err
+	}
 	switch name {
 	case "column", "row":
 		return c.buildContainer(name, pos, named)
 	case "card":
 		return c.buildCard(pos, named)
-	case "tab":
+	case "tab", "section":
 		return c.buildTab(pos, named)
-	case "tabs":
-		return c.buildTabs(pos, named)
+	case "tabs", "accordion":
+		return c.buildSections(name, pos, named)
+	case "chart", "progress", "callout", "codeblock", "code_block":
+		return c.buildCatalogNode(name, pos, named), nil
 	case "divider":
 		return c.b.add("Divider", map[string]any{}), nil
 	case "text":
@@ -1136,14 +1176,17 @@ func (c *dslCompiler) buildCard(pos []any, named map[string]any) (string, error)
 }
 
 func (c *dslCompiler) buildTab(pos []any, named map[string]any) (dslTabSpec, error) {
-	tabTitle := dslStr(dslPosOrNamed(pos, 0, named, "title", "label"))
+	tabTitle := dslBoundOrStr(dslPosOrNamed(pos, 0, named, "title", "label"))
 	rawChild := dslPosOrNamed(pos, 1, named, "child", "children")
 	if tabTitle == "" || rawChild == nil {
-		return dslTabSpec{}, newErr("Tab(title, child) requires a title and child")
+		return dslTabSpec{}, newErr("Tab or Section requires a title and child")
 	}
 	children, err := dslChildList(rawChild)
 	if err != nil {
 		return dslTabSpec{}, err
+	}
+	if len(children) == 0 {
+		return dslTabSpec{}, newErr("Tab or Section requires a child")
 	}
 	childID := children[0]
 	if len(children) > 1 {
@@ -1152,56 +1195,26 @@ func (c *dslCompiler) buildTab(pos []any, named map[string]any) (dslTabSpec, err
 	return dslTabSpec{title: tabTitle, child: childID}, nil
 }
 
-func (c *dslCompiler) buildTabs(pos []any, named map[string]any) (string, error) {
+func (c *dslCompiler) buildSections(name string, pos []any, named map[string]any) (string, error) {
+	kind, key, itemName := "Tabs", "tabItems", "Tab"
 	raw := dslPosOrNamed(pos, 0, named, "tabs", "tabitems")
+	if name == "accordion" {
+		kind, key, itemName = "Accordion", "sections", "Section"
+		raw = dslPosOrNamed(pos, 0, named, "sections")
+	}
 	list, ok := raw.([]any)
 	if !ok || len(list) == 0 {
-		return "", newErr("Tabs([...]) requires a non-empty list of Tab(...)")
+		return "", newErr(kind + " requires a non-empty list of " + itemName + "(...)")
 	}
-	tabItems := make([]any, 0, len(list))
+	items := make([]any, 0, len(list))
 	for _, item := range list {
 		tab, ok := item.(dslTabSpec)
 		if !ok {
-			return "", newErr("Tabs items must be created with Tab(title, child)")
+			return "", newErr(kind + " items must be created with " + itemName + "(title, child)")
 		}
-		tabItems = append(tabItems, map[string]any{"title": tab.title, "child": tab.child})
+		items = append(items, map[string]any{"title": tab.title, "child": tab.child})
 	}
-	return c.b.add("Tabs", map[string]any{"tabItems": tabItems}), nil
-}
-
-func (c *dslCompiler) buildText(pos []any, named map[string]any) string {
-	txt := dslStr(dslPosOrNamed(pos, 0, named, "text"))
-	props := map[string]any{"text": txt}
-	if v := dslStr(dslPosOrNamed(pos, 1, named, "variant")); v != "" {
-		props["variant"] = v
-	}
-	if md, ok := named["markdown"].(bool); ok {
-		props["markdown"] = md
-	}
-	return c.b.add("Text", props)
-}
-
-func (c *dslCompiler) buildBadge(pos []any, named map[string]any) string {
-	txt := dslStr(dslPosOrNamed(pos, 0, named, "text", "label"))
-	props := map[string]any{"text": txt}
-	if tone := dslStr(dslPosOrNamed(pos, 1, named, "tone")); tone != "" {
-		props["tone"] = tone
-	}
-	return c.b.add("Badge", props)
-}
-
-func (c *dslCompiler) buildMetric(pos []any, named map[string]any) string {
-	props := map[string]any{
-		"label": dslStr(dslPosOrNamed(pos, 0, named, "label")),
-		"value": cmp.Or(dslPosOrNamed(pos, 1, named, "value"), any("")),
-	}
-	if delta := dslStr(dslPosOrNamed(pos, 2, named, "delta")); delta != "" {
-		props["delta"] = delta
-	}
-	if tone := dslStr(dslPosOrNamed(pos, 3, named, "tone")); tone != "" {
-		props["tone"] = tone
-	}
-	return c.b.add("Metric", props)
+	return c.b.add(kind, map[string]any{key: items}), nil
 }
 
 func (c *dslCompiler) buildKeyValue(pos []any, named map[string]any) (string, error) {
@@ -1229,18 +1242,17 @@ func (c *dslCompiler) buildTable(pos []any, named map[string]any) (string, error
 }
 
 func (c *dslCompiler) buildTextField(name string, pos []any, named map[string]any) (string, error) {
-	field := normalizeFieldSlug(dslStr(dslPosOrNamed(pos, 0, named, "name", "id")))
-	if field == "" {
-		return "", newErr(name + " requires a field name")
+	field, ptr, err := c.resolveInputBinding(pos, named, "")
+	if err != nil {
+		return "", newErr(name + " requires a field name or value pointer")
 	}
 	variant := cmp.Or(dslStr(named["variant"]), "shortText")
 	if name == "textarea" || name == "text_area" {
 		variant = "longText"
 	}
-	setFieldDefault(c.b.dataModel, field, named["default"], "")
 	props := map[string]any{
 		"label":   cmp.Or(dslStr(dslPosOrNamed(pos, 1, named, "label")), field),
-		"value":   map[string]any{"path": "/" + field},
+		"value":   map[string]any{"path": ptr},
 		"variant": variant,
 	}
 	if ph := dslStr(named["placeholder"]); ph != "" {
@@ -1250,11 +1262,6 @@ func (c *dslCompiler) buildTextField(name string, pos []any, named map[string]an
 }
 
 func (c *dslCompiler) buildChoicePicker(name string, pos []any, named map[string]any) (string, error) {
-	field := normalizeFieldSlug(dslStr(dslPosOrNamed(pos, 0, named, "name", "id")))
-	opts, ok := dslPosOrNamed(pos, 1, named, "options").([]any)
-	if field == "" || !ok || len(opts) == 0 {
-		return "", newErr(name + " requires field name and non-empty options")
-	}
 	multi := name == "multiselect" || name == "multi_select" || boolArg(named, "multiple")
 	variant := "singleSelection"
 	var fallback any = ""
@@ -1262,40 +1269,42 @@ func (c *dslCompiler) buildChoicePicker(name string, pos []any, named map[string
 		variant = "multipleSelection"
 		fallback = []any{}
 	}
-	setFieldDefault(c.b.dataModel, field, named["default"], fallback)
+	field, ptr, err := c.resolveInputBinding(pos, named, fallback)
+	opts, ok := dslPosOrNamed(pos, 1, named, "options").([]any)
+	if err != nil || !ok || len(opts) == 0 {
+		return "", newErr(name + " requires field name (or value pointer) and non-empty options")
+	}
 	return c.b.add("ChoicePicker", map[string]any{
 		"label":    cmp.Or(dslStr(dslPosOrNamed(pos, 2, named, "label")), field),
 		"options":  opts,
-		"value":    map[string]any{"path": "/" + field},
+		"value":    map[string]any{"path": ptr},
 		"variant":  variant,
 		"multiple": multi,
 	}, field), nil
 }
 
 func (c *dslCompiler) buildCheckBox(pos []any, named map[string]any) (string, error) {
-	field := normalizeFieldSlug(dslStr(dslPosOrNamed(pos, 0, named, "name", "id")))
-	if field == "" {
-		return "", newErr("CheckBox requires a field name")
+	field, ptr, err := c.resolveInputBinding(pos, named, false)
+	if err != nil {
+		return "", newErr("CheckBox requires a field name or value pointer")
 	}
-	setFieldDefault(c.b.dataModel, field, named["default"], false)
 	return c.b.add("CheckBox", map[string]any{
 		"label": cmp.Or(dslStr(dslPosOrNamed(pos, 1, named, "label")), field),
-		"value": map[string]any{"path": "/" + field},
+		"value": map[string]any{"path": ptr},
 	}, field), nil
 }
 
 func (c *dslCompiler) buildSlider(pos []any, named map[string]any) (string, error) {
-	field := normalizeFieldSlug(dslStr(dslPosOrNamed(pos, 0, named, "name", "id")))
-	if field == "" {
-		return "", newErr("Slider requires a field name")
-	}
 	minVal := numOrDefault(dslPosOrNamed(pos, 1, named, "min"), 0)
 	maxVal := numOrDefault(dslPosOrNamed(pos, 2, named, "max"), 100)
 	stepVal := numOrDefault(named["step"], 1)
-	setFieldDefault(c.b.dataModel, field, named["default"], minVal)
+	field, ptr, err := c.resolveInputBinding(pos, named, minVal)
+	if err != nil {
+		return "", newErr("Slider requires a field name or value pointer")
+	}
 	return c.b.add("Slider", map[string]any{
 		"label": cmp.Or(dslStr(dslPosOrNamed(pos, 3, named, "label")), field),
-		"value": map[string]any{"path": "/" + field},
+		"value": map[string]any{"path": ptr},
 		"min":   minVal,
 		"max":   maxVal,
 		"step":  stepVal,
@@ -1303,51 +1312,17 @@ func (c *dslCompiler) buildSlider(pos []any, named map[string]any) (string, erro
 }
 
 func (c *dslCompiler) buildDateInput(name string, pos []any, named map[string]any) (string, error) {
-	field := normalizeFieldSlug(dslStr(dslPosOrNamed(pos, 0, named, "name", "id")))
-	if field == "" {
-		return "", newErr(name + " requires a field name")
+	field, ptr, err := c.resolveInputBinding(pos, named, "")
+	if err != nil {
+		return "", newErr(name + " requires a field name or value pointer")
 	}
-	setFieldDefault(c.b.dataModel, field, named["default"], "")
 	enableTime := strings.Contains(name, "datetime") || boolArg(named, "time") || boolArg(named, "enabletime")
 	return c.b.add("DateTimeInput", map[string]any{
 		"label":      cmp.Or(dslStr(dslPosOrNamed(pos, 1, named, "label")), field),
-		"value":      map[string]any{"path": "/" + field},
+		"value":      map[string]any{"path": ptr},
 		"enableDate": true,
 		"enableTime": enableTime,
 	}, field), nil
-}
-
-func (c *dslCompiler) buildButton(pos []any, named map[string]any) (string, error) {
-	label := dslStr(dslPosOrNamed(pos, 0, named, "label", "text"))
-	if label == "" {
-		return "", newErr("Button requires a label")
-	}
-	props := map[string]any{
-		"label":   label,
-		"variant": cmp.Or(dslStr(named["variant"]), "secondary"),
-	}
-	var fields []string
-	if rawFields, ok := named["fields"].([]any); ok {
-		for _, item := range rawFields {
-			if s := normalizeFieldSlug(dslStr(item)); s != "" {
-				fields = append(fields, s)
-			}
-		}
-	}
-	if len(fields) > 0 {
-		actName := cmp.Or(dslStr(named["action"]), "submit")
-		props["action"] = map[string]any{
-			"event": map[string]any{
-				"name":    actName,
-				"context": bindFieldActionContext(fields),
-			},
-		}
-	} else if act := dslStr(named["action"]); act != "" {
-		props["action"] = map[string]any{"event": map[string]any{"name": act}}
-	} else {
-		props["action"] = map[string]any{"prompt": cmp.Or(dslStr(dslPosOrNamed(pos, 1, named, "prompt")), label)}
-	}
-	return c.b.add("Button", props), nil
 }
 
 func (c *dslCompiler) buildForm(pos []any, named map[string]any) (string, error) {

@@ -17,9 +17,12 @@ import (
 const (
 	metaKeyTopicLifecycleLastRun = "topic_lifecycle_last_run_at"
 	metaKeyTopicHygieneLastRun   = "topic_hygiene_last_run_at"
+	metaKeyTopicHygieneLastError = "topic_hygiene_last_error_at"
 	defaultTopicBoardSoftCap     = 8
 	staleNeedsUserDecayHours     = 4
 	topicHygieneMinInterval      = 30 * time.Minute
+	topicHygieneErrorBackoff     = 15 * time.Minute
+	topicHygieneMaxTokens        = 1024
 	orphanTopicGraceWindow       = 5 * time.Minute
 )
 
@@ -170,6 +173,8 @@ func (e *Engine) closeTopicOnAutoPass(ctx context.Context, t Topic, status, nowI
 		}
 		e.ResolveOpenWidgetActionsForTopic(ctx, t.ID, uidsl.WidgetActionStatusResolved, reason, "lifecycle", "")
 		e.emitTopicBindingsClosed(t.ID)
+		e.syncBriefingsOnTopicClosed(ctx, t.ID, status)
+		e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: t.ChannelID, TopicID: t.ID, Data: map[string]any{"reason": "topic_closed", "topic_id": t.ID}})
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.ID})
 		e.flushObserverForTopicAsync(ctx, t.ChannelID, t.ID)
 	}
@@ -434,6 +439,12 @@ func (e *Engine) shouldRunBoardHygiene(nowUTC time.Time, manual bool, eligibleCo
 	if eligibleCount <= defaultTopicBoardSoftCap {
 		return false
 	}
+	errRaw, _, _ := e.store.GetMeta(metaKeyTopicHygieneLastError)
+	if errRaw != "" {
+		if errAt, ok := parseMessageTime(errRaw); ok && nowUTC.Sub(errAt) < topicHygieneErrorBackoff {
+			return false
+		}
+	}
 	lastRaw, _, _ := e.store.GetMeta(metaKeyTopicHygieneLastRun)
 	if lastRaw == "" {
 		return true
@@ -510,14 +521,17 @@ func (e *Engine) runTier2BoardHygiene(ctx context.Context, cfg Config, nowUTC ti
 		Module: "topics",
 		Stream: "topics.hygiene_tidy",
 	})
-	raw, err := e.llm.CompleteText(hCtx, cfg, model, sys, "Open topics:\n"+string(boardJSON), 500)
+	raw, err := e.llm.CompleteTextStrict(hCtx, cfg, model, sys, "Open topics:\n"+string(boardJSON), topicHygieneMaxTokens)
 	if err != nil {
+		_ = e.store.SetMeta(metaKeyTopicHygieneLastError, nowUTC.Format(time.RFC3339))
 		return
 	}
 	var plan boardHygienePlan
 	if json.Unmarshal([]byte(extractJSONObjectText(raw)), &plan) != nil {
+		_ = e.store.SetMeta(metaKeyTopicHygieneLastError, nowUTC.Format(time.RFC3339))
 		return
 	}
+	_ = e.store.SetMeta(metaKeyTopicHygieneLastError, "")
 	_ = e.store.SetMeta(metaKeyTopicHygieneLastRun, nowUTC.Format(time.RFC3339))
 
 	consumed := make(map[string]bool)

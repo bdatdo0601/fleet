@@ -99,6 +99,7 @@ describe('InboxDigestSection mark all read', () => {
       {
         id: 'dg-tr-1',
         title: 'Settling CI warning',
+        ignore_item_target: 'github:ci#1',
         summary: 'Flaky integration suite on staging',
         source: 'github',
         status: 'open',
@@ -190,17 +191,74 @@ describe('InboxDigestSection mark all read', () => {
     });
     await screen.findByText('Triage sweep completed');
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Mute source' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Mute this item' }));
 
     await waitFor(() => {
       expect(lastAction).toBe('ignore_events');
-      expect(lastHours).toBe(4);
+      expect(lastHours).toBe(24);
     });
-    await screen.findByText('Muted all matching events for 4h');
+    await screen.findByText('Muted this item for 24h');
 
     await fireEvent.click(screen.getByRole('button', { name: 'Triage' }));
     await screen.findByText('EDF Debounce');
     await screen.findByText(/2 settling/);
     await screen.findByText('Triage Cadence & Budgets');
+  });
+
+  it('constrains and wraps long unbroken URLs and tokens inside DigestCard boundaries', async () => {
+    const longUrl = `https://example.com/${'segment_without_spaces_'.repeat(6)}end`;
+    const longToken = `unbroken_trace_token_${'x'.repeat(120)}`;
+    const now = new Date().toISOString();
+
+    const item: DigestItem = {
+      id: 'dg-overflow-1',
+      category: 'github',
+      suggested_channel: 'general',
+      subject: 'bdatdo0601/fleet#999',
+      title: `PR_${longToken}`,
+      summary: `Summary link: ${longUrl}`,
+      bullets: [`Bullet ${longUrl}`],
+      severity: 'info',
+      status: 'open',
+      source: 'github',
+      triage_note: `Note ${longToken}`,
+      created_at: now,
+      updated_at: now,
+    };
+
+    testServer.use(
+      http.get('/v1/assistant/attention', () =>
+        HttpResponse.json({
+          items: [],
+          digest: [item],
+          mutes: [],
+          counts: { total: 1, open_digest: 1 },
+        })
+      ),
+      http.get('/v1/assistant/digest', () =>
+        HttpResponse.json({
+          items: [item],
+          total: 1,
+          unread: 1,
+          has_more: false,
+        })
+      )
+    );
+
+    window.location.hash = '#inbox/digest';
+    await appStore.refresh();
+    render(ToastContainer);
+    render(InboxView, { props: { initialTab: 'digest' } });
+
+    const bulletEl = await screen.findByText(`Bullet ${longUrl}`);
+    const cardEl = bulletEl.closest('article');
+    const summaryEl = await screen.findByText(`Summary link: ${longUrl}`);
+    const triageEl = (await screen.findByText(`Triage: Note ${longToken}`)).parentElement;
+
+    expect(cardEl?.className).toContain('overflow-hidden');
+    expect(cardEl?.className).toContain('min-w-0');
+    expect(bulletEl.className).toContain('wrap-anywhere');
+    expect(summaryEl.className).toContain('wrap-anywhere');
+    expect(triageEl?.className).toContain('wrap-anywhere');
   });
 });

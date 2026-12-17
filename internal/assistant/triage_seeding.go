@@ -211,6 +211,7 @@ func (e *Engine) createTopicForMatchedBriefing(
 			DispositionReason:  "user_briefing_reply",
 			NowISO:             formatTimerUTC(time.Now().UTC()),
 		})
+		_ = e.store.LinkBriefingTopic(matchedItem.ID, created.ID)
 		e.updateBriefingWidgetItemState(matchedItem.BriefingMessageID, matchedItem.ID, "opened", ch.ID, created.ID, created.Slug, "")
 		return created, true
 	}
@@ -444,6 +445,7 @@ func (e *Engine) enqueueCompoundSplitChild(
 			DispositionReason:  "user_briefing_reply",
 			NowISO:             nowISO,
 		})
+		_ = e.store.LinkBriefingTopic(rp.briefingItem.ID, rp.topic.ID)
 		e.updateBriefingWidgetItemState(rp.briefingItem.BriefingMessageID, rp.briefingItem.ID, "opened", ch.ID, rp.topic.ID, rp.topic.Slug, "")
 	}
 	_ = e.store.TouchTopic(rp.topic.ID, truncateText(rp.text, 160), true)

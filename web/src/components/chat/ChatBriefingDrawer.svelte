@@ -3,6 +3,7 @@
   import { api } from "../../lib/api";
   import {
     type BriefingItem,
+    briefLineForItem,
     computeLiveBriefingCounts,
     formatBriefingSummaryText,
     liveItemToBriefingItem,
@@ -33,7 +34,7 @@
   let board = $state<LiveBriefingBoard>({
     items: [],
     counts: { total: 0, action: 0, fyi: 0, deferred: 0 },
-    max_items: 12,
+    max_items: 24,
     recheck_policy: "active",
   });
 
@@ -58,6 +59,7 @@
   );
 
   const normalizedItems = $derived(board.items.map(liveItemToBriefingItem));
+  const morningItems = $derived(normalizedItems.filter((item) => board.morning?.includes(item.digest_id)));
   const partition = $derived(partitionBriefingItems(normalizedItems));
 
   const summaryText = $derived(formatBriefingSummaryText(board.counts));
@@ -68,8 +70,10 @@
 
     board = {
       items,
+      morning: next?.morning,
       counts,
-      max_items: next?.max_items || 12,
+      max_items: next?.max_items || 24,
+      fyi_ttl_hours: next?.fyi_ttl_hours,
       recheck_policy: next?.recheck_policy || "active",
       last_sweep_at: next?.last_sweep_at || "",
     };
@@ -110,7 +114,13 @@
   }
 
   export function handleSSE(type: string) {
-    if (destroyed || (type !== "digest_updated" && type !== "attention_updated" && type !== "ready")) {
+    if (
+      destroyed ||
+      (type !== "digest_updated" &&
+        type !== "attention_updated" &&
+        type !== "topics_updated" &&
+        type !== "ready")
+    ) {
       return;
     }
 
@@ -127,7 +137,7 @@
   async function runItemAction(
     item: BriefingItem,
     action: DigestActionKind,
-    opts: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string } = {},
+    opts: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string; forceNewTopic?: boolean } = {},
   ) {
     const id = item.digest_id;
 
@@ -143,14 +153,17 @@
         hours: opts.hours,
         scope: opts.scope,
         onTimeout: opts.onTimeout,
+        forceNewTopic: opts.forceNewTopic,
       });
 
-      const remaining = board.items.filter((it) => it.digest_id !== id);
-      applyBoard({
-        ...board,
-        items: remaining,
-        counts: computeLiveBriefingCounts(remaining, board.counts),
-      });
+      if (action === "done" || action === "defer" || action === "ignore_events") {
+        const remaining = board.items.filter((it) => it.digest_id !== id);
+        applyBoard({
+          ...board,
+          items: remaining,
+          counts: computeLiveBriefingCounts(remaining, board.counts),
+        });
+      }
 
       const msg = digestActionToastMessage(action, opts);
 
@@ -281,11 +294,25 @@
       <AlertBanner variant="danger">{loadError}</AlertBanner>
     {/if}
 
+    {#if morningItems.length > 0}
+      <section class="rounded-[10px] border border-border-subtle bg-surface-alt px-3 py-2 text-xs">
+        <h3 class="font-semibold text-text">Morning catch-up · {morningItems.length} overnight</h3>
+        <ul class="mt-1 list-disc pl-4 space-y-1 text-text-muted wrap-anywhere">
+          {#each morningItems.slice(0, 3) as item (item.digest_id)}
+            <li>{briefLineForItem(item)}</li>
+          {/each}
+        </ul>
+        {#if morningItems.length > 3}
+          <p class="mt-1 text-text-soft">{morningItems.length - 3} more below</p>
+        {/if}
+      </section>
+    {/if}
+
     {#if loading && board.items.length === 0}
       <div class="text-xs text-text-soft py-4 text-center">Loading live briefing…</div>
     {:else if board.items.length === 0}
       <div class="text-xs text-text-soft border border-dashed border-border rounded-[10px] px-3 py-4 text-center">
-        All clear — no active briefings. Active items stay live until resolved · Auto-checked by background workers.
+        All clear — no active briefings. Action items stay live until resolved · FYI items clear automatically.
       </div>
     {:else if partition.mode === "flat"}
       {#each partition.flatItems as item (item.digest_id)}
@@ -297,6 +324,7 @@
           busy={clearing || Boolean(busyIds[item.digest_id])}
           urgent={sevLower === "critical" || sevLower === "error"}
           standalone={true}
+          {onFocusTopic}
           onAction={runItemAction}
         />
       {/each}
@@ -314,6 +342,7 @@
               busy={clearing || Boolean(busyIds[item.digest_id])}
               urgent={true}
               standalone={true}
+              {onFocusTopic}
               onAction={runItemAction}
             />
           {/each}
@@ -333,6 +362,7 @@
             expandedGroups = { ...expandedGroups, [key]: !open };
           }}
           onClearGroup={(key) => clearScope("group", key)}
+          {onFocusTopic}
           onAction={runItemAction}
         />
       {/each}

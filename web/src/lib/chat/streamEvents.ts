@@ -524,6 +524,7 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     switch (type) {
       case 'topics_updated':
         handleTopicsUpdatedEvent(d);
+        onBriefingSSE?.(type, d);
 
         return true;
       case 'approval':

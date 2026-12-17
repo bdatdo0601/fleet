@@ -413,8 +413,12 @@ func startTmuxSession(spec Spec, opts StartOpts, directory, harnessBin, self, pa
 		}
 		return err
 	}
+	registerTmuxCodexBinding(spec, opts.Name, target+":", directory, opts.ResumeID, pol)
 	time.Sleep(150 * time.Millisecond)
 	if !tmuxHasSession(target) {
+		if spec.Name == HarnessCodex {
+			removeCodexBinding(opts.Name)
+		}
 		return fmt.Errorf("tmux session %s exited immediately after start", opts.Name)
 	}
 	_ = tmuxSetPaneOption(target+":", spec.ManagedOption, "1")
@@ -544,6 +548,9 @@ func Kill(harness, name string, stdout io.Writer) error {
 		if _, err := tmuxCmd("kill-session", "-t", target); err != nil {
 			return err
 		}
+		if spec.Name == HarnessCodex {
+			removeCodexBinding(name)
+		}
 		_, _ = fmt.Fprintf(stdout, "Killed %s\n", name)
 		return nil
 	}
@@ -665,6 +672,9 @@ func KillAll(harness string, stdout, stderr io.Writer) error {
 	if deferredRexID != "" {
 		_, _ = fmt.Fprintf(stdout, "Killing %s (rex)\n", deferredRexName)
 		_, _ = runCmdCapture("rex", "kill", deferredRexID)
+	}
+	if spec.Name == HarnessCodex {
+		clearAllCodexBindings()
 	}
 	if !found {
 		_, _ = fmt.Fprintf(stdout, "No %s sessions.\n", spec.DisplayName)

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -399,5 +400,170 @@ func TestPluginSyncPeriodicBackoffAndExplicitBypass(t *testing.T) {
 	relSt, err := plugins.LoadReleaseState(inst.Dir)
 	if err != nil || relSt.Tag != "v2" {
 		t.Fatalf("expected upgraded Tag=v2 after backoff bypass, got %+v err=%v", relSt, err)
+	}
+}
+
+func TestPluginSyncRateLimitBackoffRespectsResetAcrossPlugins(t *testing.T) {
+	origInstall := pluginInstallAgentFn
+	origFetcher := pluginReleaseFetcher
+	t.Cleanup(func() {
+		pluginInstallAgentFn = origInstall
+		pluginReleaseFetcher = origFetcher
+	})
+	pluginInstallAgentFn = func(string, plugins.InstalledPlugin) error { return nil }
+
+	tarA1, hexA1 := buildServerTestPluginTarGz(t, map[string]string{
+		"manifest.json": `{"name":"app-a","version":"1.0.0","source":"github:acme/app-a"}`,
+	})
+	tarA2, hexA2 := buildServerTestPluginTarGz(t, map[string]string{
+		"manifest.json": `{"name":"app-a","version":"1.0.1","source":"github:acme/app-a"}`,
+	})
+	tarB1, hexB1 := buildServerTestPluginTarGz(t, map[string]string{
+		"manifest.json": `{"name":"app-b","version":"1.0.0","source":"github:acme/app-b"}`,
+	})
+	tarB2, hexB2 := buildServerTestPluginTarGz(t, map[string]string{
+		"manifest.json": `{"name":"app-b","version":"1.0.1","source":"github:acme/app-b"}`,
+	})
+
+	var curNowMu sync.Mutex
+	curNow := time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC)
+	resetAt := curNow.Add(40 * time.Minute)
+	getNow := func() time.Time {
+		curNowMu.Lock()
+		defer curNowMu.Unlock()
+		return curNow
+	}
+
+	var rateLimited atomic.Bool
+	var tag atomic.Value
+	tag.Store("v1")
+	var metaHits atomic.Int32
+	var ghURL string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		curTag, _ := tag.Load().(string)
+		writeMeta := func(app string) {
+			metaHits.Add(1)
+			if rateLimited.Load() {
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+				http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": curTag,
+				"assets": []map[string]string{
+					{"name": app + "-plugin.tar.gz", "browser_download_url": ghURL + "/dl/" + app + "/" + curTag + ".tar.gz"},
+					{"name": "SHA256SUMS", "browser_download_url": ghURL + "/dl/" + app + "/" + curTag + ".sums"},
+				},
+			})
+		}
+		switch r.URL.Path {
+		case "/repos/acme/app-a/releases/latest":
+			writeMeta("app-a")
+		case "/repos/acme/app-b/releases/latest":
+			writeMeta("app-b")
+		case "/dl/app-a/v1.tar.gz":
+			_, _ = w.Write(tarA1)
+		case "/dl/app-a/v1.sums":
+			_, _ = w.Write([]byte(hexA1 + "  app-a-plugin.tar.gz\n"))
+		case "/dl/app-a/v2.tar.gz":
+			_, _ = w.Write(tarA2)
+		case "/dl/app-a/v2.sums":
+			_, _ = w.Write([]byte(hexA2 + "  app-a-plugin.tar.gz\n"))
+		case "/dl/app-b/v1.tar.gz":
+			_, _ = w.Write(tarB1)
+		case "/dl/app-b/v1.sums":
+			_, _ = w.Write([]byte(hexB1 + "  app-b-plugin.tar.gz\n"))
+		case "/dl/app-b/v2.tar.gz":
+			_, _ = w.Write(tarB2)
+		case "/dl/app-b/v2.sums":
+			_, _ = w.Write([]byte(hexB2 + "  app-b-plugin.tar.gz\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghSrv.Close()
+	ghURL = ghSrv.URL
+	pluginReleaseFetcher = &plugins.ReleaseFetcher{Client: ghSrv.Client(), APIBase: ghSrv.URL, AllowHTTP: true}
+
+	stateDir := t.TempDir()
+	if _, _, err := plugins.InstallFromRelease(context.Background(), stateDir, "github:acme/app-a", pluginReleaseFetcher); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := plugins.InstallFromRelease(context.Background(), stateDir, "github:acme/app-b", pluginReleaseFetcher); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	mgr := &pluginManager{
+		fleet: &core.Fleet{Root: stateDir},
+		logW:  &logBuf,
+		sync:  pluginSyncState{nowFn: getNow},
+	}
+	waitWorkerIdle := func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			mgr.sync.mu.Lock()
+			running := mgr.sync.workerRunning
+			mgr.sync.mu.Unlock()
+			if !running {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for plugin sync worker to go idle")
+	}
+
+	// 1. Periodic sweep hits 403 on first plugin -> enters 40m5s backoff and skips second plugin in same sweep.
+	rateLimited.Store(true)
+	tag.Store("v2")
+	metaHits.Store(0)
+	mgr.triggerCheck("", "periodic")
+	waitWorkerIdle()
+	if metaHits.Load() != 1 || !strings.Contains(logBuf.String(), "backoff 40m5s") {
+		t.Fatalf("expected 1 hit and 40m5s rate-limit backoff across plugins, hits=%d log=%q", metaHits.Load(), logBuf.String())
+	}
+
+	// 2. Subsequent periodic sweep 20m later still skips both plugins (0 additional hits).
+	curNowMu.Lock()
+	curNow = curNow.Add(20 * time.Minute)
+	curNowMu.Unlock()
+	mgr.triggerCheck("", "periodic")
+	waitWorkerIdle()
+	if metaHits.Load() != 1 {
+		t.Fatalf("expected periodic check within rate-limit window to be skipped, hits=%d", metaHits.Load())
+	}
+
+	// 3. Explicit admin check bypasses rate-limit backoff immediately even while rate limited.
+	triggered, _, err := mgr.triggerCheck("app-a", "admin_plugin_check")
+	if err != nil || !triggered {
+		t.Fatalf("expected explicit check triggered, got triggered=%v err=%v", triggered, err)
+	}
+	waitWorkerIdle()
+	if metaHits.Load() != 2 {
+		t.Fatalf("expected explicit check to hit API once, got hits=%d", metaHits.Load())
+	}
+
+	// 4. Advance past rate-limit reset window -> periodic sweep retries and upgrades both plugins.
+	rateLimited.Store(false)
+	curNowMu.Lock()
+	curNow = curNow.Add(21 * time.Minute)
+	curNowMu.Unlock()
+	mgr.triggerCheck("", "periodic")
+	waitWorkerIdle()
+	if metaHits.Load() != 4 {
+		t.Fatalf("expected periodic sweep after reset to check both plugins, got hits=%d", metaHits.Load())
+	}
+
+	for _, name := range []string{"app-a", "app-b"} {
+		inst, err := plugins.LoadOne(stateDir, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		relSt, err := plugins.LoadReleaseState(inst.Dir)
+		if err != nil || relSt.Tag != "v2" {
+			t.Fatalf("%s: expected Tag=v2, got %+v err=%v", name, relSt, err)
+		}
 	}
 }

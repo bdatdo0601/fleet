@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/session"
 	"github.com/bdatdo0601/fleet/internal/version"
 	"github.com/bdatdo0601/fleet/internal/ws"
 )
@@ -51,35 +51,38 @@ type codexAppServerClient struct {
 	sockPath string
 	dialFn   func(ctx context.Context) (codexTransport, error)
 
-	mu            sync.Mutex
-	conn          codexTransport
-	connected     bool
-	loadedThreads map[string]bool
-	activeTurns   map[string]string
-	agentTextBuf  map[string]string
-	pending       map[string]codexPendingReq
-	waiters       map[string]chan codexRPCMsg
-	nextID        atomic.Int64
+	mu                sync.Mutex
+	runCtx            context.Context
+	conn              codexTransport
+	connected         bool
+	loadedThreads     map[string]bool
+	subscribedThreads map[string]bool
+	subscribing       map[string]bool
+	ephemeralThreads  map[string]bool
+	activeTurns       map[string]string
+	agentTextBuf      map[string]string
+	pending           map[string]codexPendingReq
+	waiters           map[string]chan codexRPCMsg
+	nextID            atomic.Int64
 }
 
 func defaultCodexAppServerSock() string {
-	home, _ := os.UserHomeDir()
-	if home == "" {
-		return ""
-	}
-	return filepath.Join(home, ".codex", "app-server-control", "app-server-control.sock")
+	return session.CodexAppServerControlSock()
 }
 
 func newCodexAppServerClient(d *Daemon, sockPath string) *codexAppServerClient {
 	sp := cmp.Or(strings.TrimSpace(sockPath), defaultCodexAppServerSock())
 	c := &codexAppServerClient{
-		daemon:        d,
-		sockPath:      sp,
-		loadedThreads: map[string]bool{},
-		activeTurns:   map[string]string{},
-		agentTextBuf:  map[string]string{},
-		pending:       map[string]codexPendingReq{},
-		waiters:       map[string]chan codexRPCMsg{},
+		daemon:            d,
+		sockPath:          sp,
+		loadedThreads:     map[string]bool{},
+		subscribedThreads: map[string]bool{},
+		subscribing:       map[string]bool{},
+		ephemeralThreads:  map[string]bool{},
+		activeTurns:       map[string]string{},
+		agentTextBuf:      map[string]string{},
+		pending:           map[string]codexPendingReq{},
+		waiters:           map[string]chan codexRPCMsg{},
 	}
 	c.dialFn = func(ctx context.Context) (codexTransport, error) {
 		if c.sockPath == "" {
@@ -123,6 +126,7 @@ func (c *codexAppServerClient) runOnce(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
+	c.runCtx = ctx
 	c.conn = conn
 	c.connected = false
 	c.mu.Unlock()
@@ -130,9 +134,13 @@ func (c *codexAppServerClient) runOnce(ctx context.Context) error {
 	defer func() {
 		c.mu.Lock()
 		if c.conn == conn {
+			c.runCtx = nil
 			c.conn = nil
 			c.connected = false
 			clear(c.loadedThreads)
+			clear(c.subscribedThreads)
+			clear(c.subscribing)
+			clear(c.ephemeralThreads)
 			clear(c.activeTurns)
 			clear(c.agentTextBuf)
 			clear(c.pending)
@@ -213,6 +221,7 @@ func (c *codexAppServerClient) handshake(ctx context.Context) error {
 	var loaded struct {
 		Data []string `json:"data"`
 	}
+	var toSubscribe []string
 	if raw, err := c.call(hsCtx, "thread/loaded/list", map[string]any{}); err == nil {
 		if json.Unmarshal(raw, &loaded) == nil {
 			c.mu.Lock()
@@ -220,10 +229,14 @@ func (c *codexAppServerClient) handshake(ctx context.Context) error {
 			for _, id := range loaded.Data {
 				if id != "" {
 					c.loadedThreads[id] = true
+					toSubscribe = append(toSubscribe, id)
 				}
 			}
 			c.mu.Unlock()
 		}
+	}
+	for _, id := range toSubscribe {
+		go c.subscribeThread(ctx, id)
 	}
 	return nil
 }
@@ -347,8 +360,8 @@ func (c *codexAppServerClient) handleServerRequest(msg codexRPCMsg) {
 	c.daemon.mu.Lock()
 	var persistSeq uint64
 	var persistData []byte
-	ts, ok := c.daemon.sessions[threadID]
-	if ok {
+	if ts, ok := c.daemon.sessions[threadID]; ok {
+		c.daemon.cancelPermDebounceLocked(ts)
 		prevState := ts.state
 		ts.state = state
 		ts.pendingAction = pa
@@ -482,44 +495,10 @@ func (c *codexAppServerClient) handleNotification(msg codexRPCMsg) {
 	threadID := mapArgString(params, "threadId")
 
 	switch msg.Method {
-	case "thread/started", "thread/closed", "thread/archived", "serverRequest/resolved":
+	case "thread/started", "thread/closed", "thread/archived", "thread/status/changed", "serverRequest/resolved":
 		c.handleThreadLifecycleNotification(msg.Method, threadID, params)
 	default:
 		c.handleTurnAndDeltaNotification(msg.Method, threadID, params)
-	}
-}
-
-func (c *codexAppServerClient) handleThreadLifecycleNotification(method, threadID string, params map[string]any) {
-	switch method {
-	case "thread/started":
-		id := threadID
-		if th, ok := params["thread"].(map[string]any); ok {
-			if tid := mapArgString(th, "id"); tid != "" {
-				id = tid
-			}
-		}
-		if id != "" {
-			c.mu.Lock()
-			c.loadedThreads[id] = true
-			c.mu.Unlock()
-		}
-	case "thread/closed", "thread/archived":
-		if threadID != "" {
-			c.mu.Lock()
-			delete(c.loadedThreads, threadID)
-			delete(c.activeTurns, threadID)
-			delete(c.agentTextBuf, threadID)
-			c.mu.Unlock()
-		}
-	case "serverRequest/resolved":
-		reqIDRaw, _ := json.Marshal(params["requestId"])
-		actionID := codexActionID(reqIDRaw)
-		c.mu.Lock()
-		delete(c.pending, actionID)
-		c.mu.Unlock()
-		if c.daemon != nil && threadID != "" {
-			c.daemon.clearPendingActionIfMatch(threadID, actionID)
-		}
 	}
 }
 
@@ -537,15 +516,17 @@ func (c *codexAppServerClient) handleTurnAndDeltaNotification(method, threadID s
 		}
 		c.mu.Lock()
 		c.loadedThreads[threadID] = true
+		c.subscribedThreads[threadID] = true
 		c.activeTurns[threadID] = turnID
 		c.agentTextBuf[threadID] = ""
 		c.mu.Unlock()
-		c.applyProgressDelta(threadID, progressDelta{ResetTurn: true})
+		c.applyProgressDelta(threadID, progressDelta{ResetTurn: true, ImmediatePush: true})
 	case "turn/completed":
 		c.mu.Lock()
 		delete(c.activeTurns, threadID)
 		delete(c.agentTextBuf, threadID)
 		c.mu.Unlock()
+		c.pushCapabilitiesSnapshot(threadID)
 	case "turn/plan/updated":
 		dl := progressDelta{
 			Phase:         mapArgString(params, "explanation"),

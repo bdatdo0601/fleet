@@ -69,6 +69,7 @@ func registerPermissionsRoutes(
 	mux.HandleFunc("DELETE /v1/assistant/permissions/paths", route(true, handleDeletePathACL(fleet, bridge)))
 	mux.HandleFunc("DELETE /v1/assistant/permissions/grants", route(true, handleDeletePermissionGrant(bridge)))
 	mux.HandleFunc("PUT /v1/assistant/permissions/untrusted-network", route(true, handlePutUntrustedNetwork(fleet, bridge)))
+	mux.HandleFunc("PUT /v1/assistant/permissions/owner-host-exec", route(true, handlePutOwnerHostExec(fleet, bridge)))
 }
 
 func loadPolicyStrict(policyDir string) (assistant.OwnerPolicy, error) {
@@ -159,6 +160,7 @@ func handleGetPermissions(fleet *core.Fleet, bridge *AssistantBridge) func(http.
 			"active_grants":           activeGrants,
 			"assistant_user":          pctx.assistantUser,
 			"untrusted_allow_network": pol.UntrustedAllowNetwork,
+			"owner_host_exec":         pol.Capabilities.OwnerHostExec,
 		})
 		return nil
 	}
@@ -375,6 +377,36 @@ func handlePutUntrustedNetwork(fleet *core.Fleet, bridge *AssistantBridge) func(
 			"ok":                      true,
 			"untrusted_allow_network": pol.UntrustedAllowNetwork,
 			"owner_policy":            pol,
+		})
+		return nil
+	}
+}
+
+// handlePutOwnerHostExec toggles capabilities.owner_host_exec, which gates `fleet-assistant` host_exec over fleet-rpc.sock.
+// Each host_exec call still needs a once-only HITL approval and a signed approval ticket.
+func handlePutOwnerHostExec(fleet *core.Fleet, bridge *AssistantBridge) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		pctx := resolvePermissionContext(fleet, bridge)
+		var req struct {
+			Allow *bool `json:"allow"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		if req.Allow == nil {
+			return &core.FleetError{Msg: "allow boolean is required", Status: http.StatusBadRequest}
+		}
+		pol, err := updateOwnerPolicy(pctx.policyDir, func(pol *assistant.OwnerPolicy) error {
+			pol.Capabilities.OwnerHostExec = *req.Allow
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"owner_host_exec": pol.Capabilities.OwnerHostExec,
+			"owner_policy":    pol,
 		})
 		return nil
 	}

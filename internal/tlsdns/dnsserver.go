@@ -510,13 +510,13 @@ func ServeDNS(ctx context.Context, bindPort int, provider RecordProvider, logf f
 		closers []io.Closer
 		wg      sync.WaitGroup
 	)
-	registerAndServe := func(pc net.PacketConn, ln net.Listener) bool {
+	registerAndServe := func(pc net.PacketConn, ln net.Listener) {
 		mu.Lock()
 		if closed {
 			mu.Unlock()
 			_ = pc.Close()
 			_ = ln.Close()
-			return false
+			return
 		}
 		closers = append(closers, pc, ln)
 		wg.Add(2)
@@ -525,7 +525,6 @@ func ServeDNS(ctx context.Context, bindPort int, provider RecordProvider, logf f
 			logf("fleet dns listening on %s (udp+tcp)", ln.Addr().String())
 		}
 		serveDNSListeners(ctx, pc, ln, provider, &wg)
-		return true
 	}
 
 	pc, ln, err := bindDNSAddr("127.0.0.1", bindPort)

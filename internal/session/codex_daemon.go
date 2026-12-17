@@ -1,0 +1,394 @@
+package session
+
+import (
+	"cmp"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/paths"
+)
+
+// CodexManagedBinding records a Fleet-managed Codex TUI session so hooks emitted by
+// the shared `codex app-server` daemon correlate back to the owning Rex/tmux handle.
+type CodexManagedBinding struct {
+	Name       string  `json:"name"`
+	Backend    string  `json:"backend"`
+	Directory  string  `json:"directory"`
+	Policy     string  `json:"policy"`
+	StateFile  string  `json:"state_file,omitempty"`
+	RexSession string  `json:"rex_session,omitempty"`
+	RexBlock   string  `json:"rex_block,omitempty"`
+	TmuxPane   string  `json:"tmux_pane,omitempty"`
+	PID        int     `json:"pid"`
+	RawID      string  `json:"raw_id,omitempty"`
+	CreatedAt  float64 `json:"created_at"`
+}
+
+var lookupProcCmdFn = func(pid int) string {
+	out, err := runCmdCapture("ps", "-o", "command=", "-p", strconv.Itoa(pid))
+	if err != nil {
+		return ""
+	}
+	return out
+}
+
+var lookupProcPPIDFn = func(pid int) int {
+	out, err := runCmdCapture("ps", "-o", "ppid=", "-p", strconv.Itoa(pid))
+	if err != nil {
+		return 0
+	}
+	ppid, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || ppid <= 0 {
+		return 0
+	}
+	return ppid
+}
+
+func codexHomeDir() string {
+	if v := strings.TrimSpace(os.Getenv("CODEX_HOME")); v != "" {
+		return v
+	}
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".codex")
+}
+
+func readCodexAppServerDaemonPID() int {
+	home := codexHomeDir()
+	if home == "" {
+		return 0
+	}
+	raw, err := os.ReadFile(filepath.Join(home, "app-server-daemon", "daemon.pid"))
+	if err != nil {
+		return 0
+	}
+	var info struct {
+		PID int `json:"pid"`
+	}
+	if json.Unmarshal(raw, &info) == nil && info.PID > 0 {
+		return info.PID
+	}
+	if parsed, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && parsed > 0 {
+		return parsed
+	}
+	return 0
+}
+
+func isCodexAppServerCmd(cmdLine string) bool {
+	lower := strings.ToLower(cmdLine)
+	return strings.Contains(lower, "codex") && strings.Contains(lower, "app-server")
+}
+
+func isShellProcessCmd(cmdLine string) bool {
+	fields := strings.Fields(cmdLine)
+	if len(fields) == 0 {
+		return false
+	}
+	base := strings.ToLower(strings.TrimPrefix(filepath.Base(fields[0]), "-"))
+	switch base {
+	case "sh", "bash", "zsh", "dash", "fish":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsCodexAppServerPID reports whether pid belongs to the shared `codex app-server` daemon
+// or an intermediate shell wrapper spawned by it.
+func IsCodexAppServerPID(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	daemonPID := readCodexAppServerDaemonPID()
+	if daemonPID > 0 && pid == daemonPID {
+		return true
+	}
+	cmdLine := lookupProcCmdFn(pid)
+	if isCodexAppServerCmd(cmdLine) {
+		return true
+	}
+	if !isShellProcessCmd(cmdLine) {
+		return false
+	}
+	cur := pid
+	for range 4 {
+		ppid := lookupProcPPIDFn(cur)
+		if ppid <= 1 || ppid == cur {
+			return false
+		}
+		if daemonPID > 0 && ppid == daemonPID {
+			return true
+		}
+		parentCmd := lookupProcCmdFn(ppid)
+		if isCodexAppServerCmd(parentCmd) {
+			return true
+		}
+		if !isShellProcessCmd(parentCmd) {
+			return false
+		}
+		cur = ppid
+	}
+	return false
+}
+
+func codexBindingsDir() string {
+	return filepath.Join(stateRootFor(HarnessCodex), "bindings")
+}
+
+func codexBindingPath(name string) string {
+	return filepath.Join(codexBindingsDir(), name+".json")
+}
+
+func writeCodexBinding(b CodexManagedBinding) error {
+	if b.Name == "" {
+		return nil
+	}
+	if err := os.MkdirAll(codexBindingsDir(), 0o700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	_, err = paths.WriteFileAtomic(codexBindingPath(b.Name), append(data, '\n'), 0o600, nil, nil)
+	return err
+}
+
+func readCodexBindingFile(path string) (CodexManagedBinding, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return CodexManagedBinding{}, false
+	}
+	var b CodexManagedBinding
+	if json.Unmarshal(raw, &b) != nil || b.Name == "" {
+		return CodexManagedBinding{}, false
+	}
+	return b, true
+}
+
+func withCodexBindingsLock(fn func() error) error {
+	dir := codexBindingsDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(dir, ".lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
+func registerCodexBinding(b CodexManagedBinding) error {
+	if strings.TrimSpace(b.Name) == "" {
+		return nil
+	}
+	if b.Directory != "" {
+		b.Directory = canonicalPath(b.Directory)
+	}
+	if b.CreatedAt == 0 {
+		b.CreatedAt = float64(time.Now().UnixNano()) / 1e9
+	}
+	return withCodexBindingsLock(func() error {
+		return writeCodexBinding(b)
+	})
+}
+
+func registerTmuxCodexBinding(spec Spec, name, target, directory, resumeID string, pol Policy) {
+	if spec.Name != HarnessCodex || strings.TrimSpace(name) == "" {
+		return
+	}
+	paneID, _ := tmuxDisplay(target, "#{pane_id}")
+	panePID := 0
+	if panePIDStr, err := tmuxDisplay(target, "#{pane_pid}"); err == nil {
+		panePID, _ = strconv.Atoi(strings.TrimSpace(panePIDStr))
+	}
+	_ = registerCodexBinding(CodexManagedBinding{
+		Name:      name,
+		Backend:   "tmux",
+		Directory: directory,
+		Policy:    string(pol),
+		TmuxPane:  paneID,
+		PID:       panePID,
+		RawID:     resumeID,
+	})
+}
+
+func removeCodexBinding(name string) {
+	if strings.TrimSpace(name) == "" {
+		return
+	}
+	_ = withCodexBindingsLock(func() error {
+		_ = os.Remove(codexBindingPath(name))
+		return nil
+	})
+}
+
+func clearAllCodexBindings() {
+	_ = withCodexBindingsLock(func() error {
+		entries, _ := os.ReadDir(codexBindingsDir())
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".json") {
+				_ = os.Remove(filepath.Join(codexBindingsDir(), ent.Name()))
+			}
+		}
+		return nil
+	})
+}
+
+// LookupCodexBindingByName returns the active managed binding for a Fleet Codex session name, if alive.
+func LookupCodexBindingByName(name string) (CodexManagedBinding, bool) {
+	if strings.TrimSpace(name) == "" {
+		return CodexManagedBinding{}, false
+	}
+	var out CodexManagedBinding
+	var ok bool
+	_ = withCodexBindingsLock(func() error {
+		b, found := readCodexBindingFile(codexBindingPath(name))
+		if !found {
+			return nil
+		}
+		if b.PID > 1 && !hookPIDAlive(b.PID) {
+			_ = os.Remove(codexBindingPath(name))
+			return nil
+		}
+		out = b
+		ok = true
+		return nil
+	})
+	return out, ok
+}
+
+func syncCodexBindingState(b CodexManagedBinding, rawID, cwd, transcript string) {
+	if rawID == "" {
+		return
+	}
+	spec, err := GetSpec(HarnessCodex)
+	if err != nil {
+		return
+	}
+	pol := cmp.Or(b.Policy, string(PolicyAuto))
+	dir := cmp.Or(cwd, b.Directory)
+	switch b.Backend {
+	case "rex":
+		if b.StateFile == "" {
+			return
+		}
+		existing, hasExisting := readTrackedStateFile(b.StateFile)
+		if hasExisting && existing.ID == rawID && (transcript == "" || existing.Transcript == transcript) && existing.PID == strconv.Itoa(b.PID) {
+			return
+		}
+		started := b.CreatedAt
+		if hasExisting && existing.Started > 0 {
+			started = existing.Started
+		}
+		if started == 0 {
+			started = float64(time.Now().UnixNano()) / 1e9
+		}
+		_ = writeTrackedStateFile(b.StateFile, trackedState{
+			ID:         rawID,
+			Directory:  dir,
+			Transcript: cmp.Or(transcript, existing.Transcript),
+			PID:        strconv.Itoa(b.PID),
+			Policy:     pol,
+			Started:    started,
+		})
+	case "tmux":
+		if b.TmuxPane == "" {
+			return
+		}
+		existing, hasExisting := parseTrackedState(tmuxShowPaneOption(b.TmuxPane, spec.PaneOption))
+		if hasExisting && existing.ID == rawID && (transcript == "" || existing.Transcript == transcript) && existing.PID == strconv.Itoa(b.PID) {
+			return
+		}
+		data, mErr := json.Marshal(trackedState{
+			ID:         rawID,
+			Directory:  dir,
+			Transcript: cmp.Or(transcript, existing.Transcript),
+			PID:        strconv.Itoa(b.PID),
+			Policy:     pol,
+		})
+		if mErr == nil {
+			_ = tmuxSetPaneOption(b.TmuxPane, spec.PaneOption, string(data))
+		}
+	}
+}
+
+func loadAliveCodexBindingsLocked() []CodexManagedBinding {
+	entries, err := os.ReadDir(codexBindingsDir())
+	if err != nil {
+		return nil
+	}
+	alive := make([]CodexManagedBinding, 0, len(entries))
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		p := filepath.Join(codexBindingsDir(), ent.Name())
+		b, ok := readCodexBindingFile(p)
+		if !ok {
+			continue
+		}
+		if b.PID > 1 && !hookPIDAlive(b.PID) {
+			_ = os.Remove(p)
+			continue
+		}
+		alive = append(alive, b)
+	}
+	slices.SortFunc(alive, func(a, b CodexManagedBinding) int {
+		return cmp.Or(cmp.Compare(a.CreatedAt, b.CreatedAt), cmp.Compare(a.Name, b.Name))
+	})
+	return alive
+}
+
+// ResolveCodexHookContext matches a Codex hook payload back to its Fleet-managed session binding,
+// atomically claiming an unclaimed binding in the same working directory on first hook arrival.
+func ResolveCodexHookContext(rawID, cwd, transcript string) (CodexManagedBinding, bool) {
+	var matched CodexManagedBinding
+	var found bool
+	_ = withCodexBindingsLock(func() error {
+		alive := loadAliveCodexBindingsLocked()
+		if rawID != "" {
+			for _, b := range alive {
+				if b.RawID == rawID {
+					syncCodexBindingState(b, rawID, cwd, transcript)
+					matched = b
+					found = true
+					return nil
+				}
+			}
+		}
+		if rawID == "" || strings.HasPrefix(rawID, "pid-") || strings.TrimSpace(cwd) == "" {
+			return nil
+		}
+		wantDir := canonicalPath(cwd)
+		for _, b := range alive {
+			if b.RawID != "" || canonicalPath(b.Directory) != wantDir {
+				continue
+			}
+			b.RawID = rawID
+			if err := writeCodexBinding(b); err != nil {
+				return err
+			}
+			syncCodexBindingState(b, rawID, cwd, transcript)
+			matched = b
+			found = true
+			return nil
+		}
+		return nil
+	})
+	return matched, found
+}

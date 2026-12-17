@@ -278,6 +278,7 @@ func cmdAssistantUserStatus(args []string, cio *IO) error {
 	cio.printf("tokens/sockets:    rpc_token=%v admin_token=%v assistant.sock=%v fleet-rpc.sock=%v\n", st.RPCTokenReady, st.AdminTokenReady, st.AssistantSock, st.FleetRPCSock)
 	cio.printf("runtimes/daemon:   venv=%q bun=%q models=%d daemon=%v\n", st.VenvPythonPath, st.BunPath, st.ModelsPresent, st.DaemonLoaded)
 	cio.printf("untrusted_net:     %v | event_trust_rules=%d | path_acl_grants=%d\n", pol.UntrustedAllowNetwork, len(pol.EventTrust), len(pol.PathGrants))
+	cio.printf("owner_host_exec:   %v\n", pol.Capabilities.OwnerHostExec)
 	for _, g := range pol.PathGrants {
 		cio.printf("  - %-10s %s (%s)\n", g.Mode, g.Path, cmp.Or(g.Reason, "manual"))
 	}

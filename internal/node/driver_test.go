@@ -86,8 +86,8 @@ func TestCodexAppServerStreamApproveSteerAndResolveElsewhere(t *testing.T) {
 	defer cancel()
 	go func() { _ = d.codexAS.runOnce(ctx) }()
 
-	// Server side handles initialize & thread/loaded/list.
-	for range 3 {
+	// Server side handles initialize, thread/loaded/list, and handshake thread/resume.
+	for range 4 {
 		raw := <-mt.outCh
 		var req map[string]any
 		_ = json.Unmarshal(raw, &req)
@@ -97,6 +97,9 @@ func TestCodexAppServerStreamApproveSteerAndResolveElsewhere(t *testing.T) {
 			mt.inCh <- b
 		case "thread/loaded/list":
 			b, _ := json.Marshal(map[string]any{"id": req["id"], "result": map[string]any{"data": []string{threadID}}})
+			mt.inCh <- b
+		case "thread/resume":
+			b, _ := json.Marshal(map[string]any{"id": req["id"], "result": map[string]any{"thread": map[string]any{"id": threadID, "turns": []any{}}}})
 			mt.inCh <- b
 		}
 	}
@@ -862,6 +865,8 @@ func TestCodexDisconnectClearsStateAndTruncatesOptionsJSON(t *testing.T) {
 		}
 		client.mu.Lock()
 		client.loadedThreads["th-1"] = true
+		client.subscribedThreads["th-1"] = true
+		client.ephemeralThreads["eph-1"] = true
 		client.activeTurns["th-1"] = "turn-1"
 		client.agentTextBuf["turn-1"] = "partial"
 		client.pending["act-1"] = codexPendingReq{ActionID: "act-1"}
@@ -871,9 +876,9 @@ func TestCodexDisconnectClearsStateAndTruncatesOptionsJSON(t *testing.T) {
 
 	_ = client.runOnce(t.Context())
 	client.mu.Lock()
-	if len(client.loadedThreads) != 0 || len(client.activeTurns) != 0 || len(client.agentTextBuf) != 0 || len(client.pending) != 0 {
-		t.Fatalf("expected codex maps cleared on disconnect: threads=%d turns=%d buf=%d pending=%d",
-			len(client.loadedThreads), len(client.activeTurns), len(client.agentTextBuf), len(client.pending))
+	if len(client.loadedThreads) != 0 || len(client.subscribedThreads) != 0 || len(client.ephemeralThreads) != 0 || len(client.activeTurns) != 0 || len(client.agentTextBuf) != 0 || len(client.pending) != 0 {
+		t.Fatalf("expected codex maps cleared on disconnect: threads=%d sub=%d eph=%d turns=%d buf=%d pending=%d",
+			len(client.loadedThreads), len(client.subscribedThreads), len(client.ephemeralThreads), len(client.activeTurns), len(client.agentTextBuf), len(client.pending))
 	}
 	client.mu.Unlock()
 
@@ -925,5 +930,149 @@ func TestPTYTmuxSendKeysDashSeparatorAndWaitingPrompt(t *testing.T) {
 	}
 	if !looksLikeWaitingPrompt("Continue? [y/n]") {
 		t.Fatal("[y/n] prompt should match looksLikeWaitingPrompt")
+	}
+}
+
+func TestCodexAppServerSubscribesOnStatusActiveAndSkipsEphemeral(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	d, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		CodexBin:            "/bin/echo",
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		DisableStreamTailer: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const threadID = "th-sub-1"
+	const helperID = "th-helper-1"
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "codex",
+		Backend: "rex",
+		Event:   "SessionStart",
+		RawID:   threadID,
+		CWD:     t.TempDir(),
+		State:   "working",
+	})
+
+	mt := newMockCodexTransport()
+	d.codexAS.dialFn = func(_ context.Context) (codexTransport, error) { return mt, nil }
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = d.codexAS.runOnce(ctx) }()
+
+	// Initial handshake: initialize + initialized + thread/loaded/list (empty).
+	for range 3 {
+		raw := <-mt.outCh
+		var req map[string]any
+		_ = json.Unmarshal(raw, &req)
+		switch req["method"] {
+		case "initialize":
+			b, _ := json.Marshal(map[string]any{"id": req["id"], "result": map[string]any{"userAgent": "codex-test"}})
+			mt.inCh <- b
+		case "thread/loaded/list":
+			b, _ := json.Marshal(map[string]any{"id": req["id"], "result": map[string]any{"data": []any{}}})
+			mt.inCh <- b
+		}
+	}
+
+	// 1. Ephemeral helper thread must NOT trigger thread/resume.
+	mt.inCh <- []byte(`{"method":"thread/started","params":{"thread":{"id":"` + helperID + `","ephemeral":true}}}`)
+	mt.inCh <- []byte(`{"method":"thread/status/changed","params":{"threadId":"` + helperID + `","status":{"type":"active"}}}`)
+
+	// 2. Real non-ephemeral thread transitions active -> observer subscribes via thread/resume and learns active turnId.
+	mt.inCh <- []byte(`{"method":"thread/started","params":{"thread":{"id":"` + threadID + `","ephemeral":false}}}`)
+	mt.inCh <- []byte(`{"method":"thread/status/changed","params":{"threadId":"` + threadID + `","status":{"type":"active"}}}`)
+
+	var resumeReq map[string]any
+	select {
+	case raw := <-mt.outCh:
+		_ = json.Unmarshal(raw, &resumeReq)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for thread/resume subscription request")
+	}
+	if resumeReq["method"] != "thread/resume" {
+		t.Fatalf("expected thread/resume, got %v", resumeReq)
+	}
+	paramsMap, _ := resumeReq["params"].(map[string]any)
+	if paramsMap["threadId"] != threadID {
+		t.Fatalf("expected thread/resume for %s (not helper), got %v", threadID, paramsMap)
+	}
+	bResume, _ := json.Marshal(map[string]any{
+		"id": resumeReq["id"],
+		"result": map[string]any{
+			"thread": map[string]any{
+				"id": threadID,
+				"turns": []any{
+					map[string]any{"id": "turn-old", "status": "completed"},
+					map[string]any{"id": "turn-live", "status": "inProgress"},
+				},
+			},
+		},
+	})
+	mt.inCh <- bResume
+
+	deadline := time.Now().Add(2 * time.Second)
+	var snap agents.SessionSnapshot
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		snap = d.toSnapshot(d.sessions[threadID])
+		d.mu.Unlock()
+		if snap.Capabilities.SteerMidTurn.OK && d.codexAS.activeTurnID(threadID) == "turn-live" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !snap.Capabilities.SteerMidTurn.OK || d.codexAS.activeTurnID(threadID) != "turn-live" {
+		t.Fatalf("expected SteerMidTurn.OK and active turn-live from thread/resume, got caps=%+v turn=%q",
+			snap.Capabilities.SteerMidTurn, d.codexAS.activeTurnID(threadID))
+	}
+
+	// Verify turn/steer uses turn-live even without turn/started notification.
+	steerErrCh := make(chan *agents.CapabilityError, 1)
+	go func() {
+		_, capErr := d.deliverFollowUp(ctx, agents.NodeFollowUpParams{
+			SessionID: "laptop:codex:" + threadID,
+			Harness:   "codex",
+			Backend:   "rex",
+			FullRawID: threadID,
+			Message:   "steer now",
+			Mode:      agents.FollowUpSteer,
+		})
+		steerErrCh <- capErr
+	}()
+	steerRaw := <-mt.outCh
+	var steerReq map[string]any
+	_ = json.Unmarshal(steerRaw, &steerReq)
+	if steerReq["method"] != "turn/steer" {
+		t.Fatalf("expected turn/steer, got %s", string(steerRaw))
+	}
+	steerParams, _ := steerReq["params"].(map[string]any)
+	if steerParams["expectedTurnId"] != "turn-live" {
+		t.Fatalf("expected expectedTurnId=turn-live, got %v", steerParams)
+	}
+	bSteer, _ := json.Marshal(map[string]any{"id": steerReq["id"], "result": map[string]any{"turnId": "turn-live"}})
+	mt.inCh <- bSteer
+	if capErr := <-steerErrCh; capErr != nil {
+		t.Fatalf("unexpected steer error: %+v", capErr)
+	}
+
+	// 3. thread/status/changed -> notLoaded clears subscription & steer capability.
+	mt.inCh <- []byte(`{"method":"thread/status/changed","params":{"threadId":"` + threadID + `","status":{"type":"notLoaded"}}}`)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !d.codexAS.isThreadLoaded(threadID) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	d.mu.Lock()
+	afterSnap := d.toSnapshot(d.sessions[threadID])
+	d.mu.Unlock()
+	if afterSnap.Capabilities.SteerMidTurn.OK {
+		t.Fatalf("expected SteerMidTurn.OK=false after notLoaded, got %+v", afterSnap.Capabilities.SteerMidTurn)
 	}
 }

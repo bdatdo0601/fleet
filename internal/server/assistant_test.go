@@ -2856,3 +2856,59 @@ func TestTriageAndEventRulesHTTPRoutes(t *testing.T) {
 		t.Fatalf("GET /v1/assistant/stream-prefs failed: %d %s", st, string(rawGetPrefs))
 	}
 }
+
+func TestMessagesExcludeClosedTopicsInAllView(t *testing.T) {
+	t.Parallel()
+	_, eng, _, srv, _ := setupTestAssistantServer(t)
+	stStore := eng.Store()
+
+	openTop, err := stStore.CreateTopic(assistant.Topic{ChannelID: "general", ContextEpoch: 1, Title: "Active", Status: assistant.TopicStatusOngoing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneTop, err := stStore.CreateTopic(assistant.Topic{ChannelID: "general", ContextEpoch: 1, Title: "Done", Status: assistant.TopicStatusDone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stStore.AppendMessage(assistant.Message{ChannelID: "general", ContextEpoch: 1, TopicID: openTop.ID, Role: "user", Content: "visible-ongoing-msg"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stStore.AppendMessage(assistant.Message{ChannelID: "general", ContextEpoch: 1, TopicID: doneTop.ID, Role: "user", Content: "hidden-done-msg"}); err != nil {
+		t.Fatal(err)
+	}
+
+	decodeMsgs := func(raw []byte) []string {
+		var resp struct {
+			Messages []assistant.Message `json:"messages"`
+		}
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("decode messages failed: %v (%s)", err, string(raw))
+		}
+		contents := make([]string, 0, len(resp.Messages))
+		for _, m := range resp.Messages {
+			contents = append(contents, m.Content)
+		}
+		return contents
+	}
+
+	// Default All-messages view omits messages from done topics.
+	st, _, rawAll := doRawReq(t, srv.URL+"/v1/assistant/messages?channel=general", http.MethodGet, "", nil, "")
+	allContents := strings.Join(decodeMsgs(rawAll), ",")
+	if st != http.StatusOK || !strings.Contains(allContents, "visible-ongoing-msg") || strings.Contains(allContents, "hidden-done-msg") {
+		t.Fatalf("expected All view to include ongoing and exclude done message: status=%d msgs=%s", st, allContents)
+	}
+
+	// Focused topic view still returns the done topic's messages.
+	st, _, rawFocused := doRawReq(t, srv.URL+"/v1/assistant/messages?channel=general&topic_id="+url.QueryEscape(doneTop.ID), http.MethodGet, "", nil, "")
+	focusedContents := strings.Join(decodeMsgs(rawFocused), ",")
+	if st != http.StatusOK || !strings.Contains(focusedContents, "hidden-done-msg") {
+		t.Fatalf("expected focused view to return done topic message: status=%d msgs=%s", st, focusedContents)
+	}
+
+	// include_closed=1 opt-out returns both.
+	st, _, rawInc := doRawReq(t, srv.URL+"/v1/assistant/messages?channel=general&include_closed=1", http.MethodGet, "", nil, "")
+	incContents := strings.Join(decodeMsgs(rawInc), ",")
+	if st != http.StatusOK || !strings.Contains(incContents, "hidden-done-msg") {
+		t.Fatalf("expected include_closed=1 to include done topic message: status=%d msgs=%s", st, incContents)
+	}
+}

@@ -20,6 +20,8 @@ func TestInboxCloudFormationYAML(t *testing.T) {
 		"POST /in/{token}/github",
 		"POST /in/{token}/slack",
 		"POST /in/{token}/generic",
+		"POST /in/{token}/{source}",
+		"authorization",
 		"hmac.compare_digest",
 		"sqs.send_message",
 		"x-hub-signature-256",
@@ -100,6 +102,52 @@ attrs = sent[0]["MessageAttributes"]
 assert attrs["source"]["StringValue"] == "generic", attrs
 assert "\r" not in attrs["x-fleet-event"]["StringValue"] and "\n" not in attrs["x-fleet-event"]["StringValue"], attrs
 assert attrs["x-fleet-signature"]["StringValue"] == "v:sha256=deadbeef", attrs
+
+# Dynamic plugin push source (gsuite) preserves Authorization and X-Goog-* headers.
+r3 = h({
+    "pathParameters": {"token": "secret-token-123456", "source": "gsuite"},
+    "routeKey": "POST /in/{token}/{source}",
+    "body": '{"message":{"data":"eyJoaXN0b3J5SWQiOiIxMjMifQ=="}}',
+    "headers": {
+        "authorization": "Bearer header.payload.sig",
+        "x-goog-channel-id": "ch-1",
+    },
+}, None)
+assert r3["statusCode"] == 200 and len(sent) == 2, r3
+gattrs = sent[1]["MessageAttributes"]
+assert gattrs["source"]["StringValue"] == "gsuite", gattrs
+assert gattrs["authorization"]["StringValue"] == "v:Bearer header.payload.sig", gattrs
+assert gattrs["x-goog-channel-id"]["StringValue"] == "v:ch-1", gattrs
+
+# Invalid source rejected with 404.
+r4 = h({
+    "pathParameters": {"token": "secret-token-123456", "source": "../bad"},
+    "routeKey": "POST /in/{token}/{source}",
+    "body": "{}",
+}, None)
+assert r4["statusCode"] == 404 and len(sent) == 2, r4
+
+# SQS 10-attribute cap enforced when all 10 DEFAULT_PLUGIN_HEADERS are sent.
+all_headers = {
+    "authorization": "Bearer tok",
+    "x-fleet-source": "gsuite",
+    "x-fleet-event": "email",
+    "x-fleet-delivery": "d1",
+    "x-fleet-signature": "sig1",
+    "x-goog-channel-id": "cid",
+    "x-goog-resource-id": "rid",
+    "x-goog-resource-state": "exists",
+    "x-goog-message-number": "1",
+    "x-goog-channel-token": "ctok",
+}
+r5 = h({
+    "pathParameters": {"token": "secret-token-123456", "source": "gsuite"},
+    "routeKey": "POST /in/{token}/{source}",
+    "body": '{"ok":1}',
+    "headers": all_headers,
+}, None)
+assert r5["statusCode"] == 200 and len(sent) == 3, r5
+assert len(sent[2]["MessageAttributes"]) <= 10, sent[2]["MessageAttributes"]
 `
 	cmd := exec.Command(py, "-c", driver)
 	cmd.Stdin = strings.NewReader(src.String())

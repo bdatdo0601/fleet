@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -157,7 +158,7 @@ func (s Spec) MatchesProcess(cmdLine string) bool {
 	case HarnessAgy:
 		return agyRE.MatchString(trimmed) && !strings.Contains(trimmed, "agy-session")
 	case HarnessCodex:
-		return cdxRE.MatchString(trimmed) && !strings.Contains(trimmed, "codex-session")
+		return cdxRE.MatchString(trimmed) && !strings.Contains(trimmed, "codex-session") && !strings.Contains(trimmed, "app-server")
 	default:
 		return false
 	}
@@ -361,13 +362,28 @@ func buildAgyArgs(resumeID, prompt string, pol Policy) []string {
 }
 
 const (
-	codexHookTrustFlag = "--dangerously-bypass-hook-trust"
-	codexProbeTimeout  = 3 * time.Second
+	codexHookTrustFlag  = "--dangerously-bypass-hook-trust"
+	codexRemoteFlag     = "--remote"
+	codexRemoteUnixAddr = "unix://"
+	codexProbeTimeout   = 3 * time.Second
 )
 
-func codexSupportsBypassHookTrust(codexBin, pathEnv string) bool {
+// CodexAppServerControlSock returns the path to the local Codex app-server control socket.
+func CodexAppServerControlSock() string {
+	codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+	if codexHome == "" {
+		home, _ := os.UserHomeDir()
+		if home == "" {
+			return ""
+		}
+		codexHome = filepath.Join(home, ".codex")
+	}
+	return filepath.Join(codexHome, "app-server-control", "app-server-control.sock")
+}
+
+func codexHelpOutput(codexBin, pathEnv string) string {
 	if strings.TrimSpace(codexBin) == "" {
-		return false
+		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), codexProbeTimeout)
 	defer cancel()
@@ -377,22 +393,45 @@ func codexSupportsBypassHookTrust(codexBin, pathEnv string) bool {
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return false
+		return ""
 	}
-	return strings.Contains(string(out), codexHookTrustFlag)
+	return string(out)
 }
 
-func codexShouldBypassHookTrust(codexBin, pathEnv string) bool {
+func codexBypassHookTrustFromHelp(helpOut string) bool {
 	if os.Getenv("FLEET_SKIP_AUTO_TRUST") == "1" {
 		return false
 	}
-	return codexSupportsBypassHookTrust(codexBin, pathEnv)
+	return strings.Contains(helpOut, codexHookTrustFlag)
 }
 
-func buildCodexArgs(resumeID, prompt string, pol Policy, bypassHookTrust bool) []string {
+func codexAppServerSocketListening(sock string) bool {
+	conn, err := net.DialTimeout("unix", sock, 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func codexShouldUseRemoteDaemonFromHelp(helpOut string) bool {
+	if os.Getenv("FLEET_CODEX_SKIP_REMOTE_CONTROL") == "1" || os.Getenv("FLEET_CODEX_NO_DAEMON") == "1" {
+		return false
+	}
+	sock := CodexAppServerControlSock()
+	if sock == "" || !codexAppServerSocketListening(sock) {
+		return false
+	}
+	return strings.Contains(helpOut, codexRemoteFlag)
+}
+
+func buildCodexArgs(resumeID, prompt string, pol Policy, bypassHookTrust, useRemoteDaemon bool) []string {
 	var args []string
 	if resumeID != "" {
 		args = append(args, "resume")
+	}
+	if useRemoteDaemon {
+		args = append(args, codexRemoteFlag, codexRemoteUnixAddr)
 	}
 	if bypassHookTrust {
 		args = append(args, codexHookTrustFlag)
@@ -456,7 +495,10 @@ func buildHarnessArgs(spec Spec, opts harnessLaunchOpts) ([]string, error) {
 	case HarnessAgy:
 		return buildAgyArgs(opts.ResumeID, opts.Prompt, pol), nil
 	case HarnessCodex:
-		return buildCodexArgs(opts.ResumeID, opts.Prompt, pol, codexShouldBypassHookTrust(opts.HarnessBin, opts.PathEnv)), nil
+		helpOut := codexHelpOutput(opts.HarnessBin, opts.PathEnv)
+		bypass := codexBypassHookTrustFromHelp(helpOut)
+		useRemote := codexShouldUseRemoteDaemonFromHelp(helpOut)
+		return buildCodexArgs(opts.ResumeID, opts.Prompt, pol, bypass, useRemote), nil
 	default:
 		return nil, fmt.Errorf("unsupported harness %q", spec.Name)
 	}

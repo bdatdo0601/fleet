@@ -493,6 +493,21 @@ func hookAgyLSEnv(harness string) (string, string) {
 	return strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS")), strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN"))
 }
 
+func resolveCodexDaemonHook(harness, event, rawID, cwd, transcriptPath string, pidVal int, pidPtr *int) (int, *int, session.CodexManagedBinding, bool) {
+	if harness != "codex" || !session.IsCodexAppServerPID(pidVal) {
+		return pidVal, pidPtr, session.CodexManagedBinding{}, false
+	}
+	if isSubagentLifecycleEvent(harness, event) {
+		return 0, nil, session.CodexManagedBinding{}, false
+	}
+	binding, ok := session.ResolveCodexHookContext(rawID, cwd, transcriptPath)
+	if ok && binding.PID > 0 {
+		resolvedPID := binding.PID
+		return resolvedPID, &resolvedPID, binding, true
+	}
+	return 0, nil, binding, ok
+}
+
 // RunHook processes a single lifecycle hook payload from stdin, forwards it to local `fleet node`, and writes harness JSON to stdout.
 func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (int, error) {
 	if !paths.ValidHarness(harness) {
@@ -507,6 +522,7 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 	in, event, rawID, cwd, transcriptPath := parseHookInput(harness, stdin)
 	pidVal, pidPtr := resolveHookPID(harness)
 	subagentLifecycle := isSubagentLifecycleEvent(harness, event)
+	pidVal, pidPtr, codexBinding, hasCodexBinding := resolveCodexDaemonHook(harness, event, rawID, cwd, transcriptPath, pidVal, pidPtr)
 	suppressed := session.IsNestedSessionChild(harness, rawID, pidVal)
 	if !subagentLifecycle {
 		suppressed = suppressed || isSuppressedHookSession(harness, rawID, pidVal, &in)
@@ -517,7 +533,7 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		_, _ = stdout.Write(append(b, '\n'))
 		return 0, nil
 	}
-	if os.Getenv("FLEET_SESSION_TARGET") != "" && rawID != "" && rawID != "agy" && !strings.HasPrefix(rawID, "pid-") {
+	if !hasCodexBinding && os.Getenv("FLEET_SESSION_TARGET") != "" && rawID != "" && rawID != "agy" && !strings.HasPrefix(rawID, "pid-") {
 		session.RecordHookStateWithPID(harness, rawID, cwd, transcriptPath, pidVal)
 	}
 	if subagentLifecycle {
@@ -541,23 +557,10 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		return 0, nil
 	}
 
-	sessName := EnvSessionName(harness)
-	if sessName == "" && harness == "antigravity" && rawID != "" {
-		sessName = session.LookupAppSessionName(harness, rawID)
-	}
-	title, _ := ReadSessionTitle(harness, rawID, transcriptPath, "", "")
-
-	lastAssistantMsg := agents.TruncateRunes(
-		strings.TrimSpace(cmp.Or(in.LastAssistantMessage, in.LastAssistantMessageKebab, in.LastAssistantMessageCamel)),
-		transcript.MaxLastAssistantRunes,
+	sessName, backend, rexSess, rexBlk, tmuxPane, lastAssistantMsg := resolveHookSessionMeta(
+		harness, event, rawID, &in, codexBinding, hasCodexBinding,
 	)
-	if event == "StopFailure" && lastAssistantMsg == "" {
-		if errDetail := strings.TrimSpace(cmp.Or(in.Error, in.ErrorDetails, in.Message)); errDetail != "" {
-			lastAssistantMsg = "Turn stopped with error: " + agents.TruncateRunes(errDetail, 1000)
-		}
-	}
-
-	backend, rexSess, rexBlk, tmuxPane := detectHookBackend(harness)
+	title, _ := ReadSessionTitle(harness, rawID, transcriptPath, "", "")
 	agyLSAddr, agyCSRFToken := hookAgyLSEnv(harness)
 	hookResp := pushToLocalNode("", node.HookEnvelope{
 		Harness:              harness,
@@ -589,6 +592,33 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		devName = strings.TrimSpace(n.Name)
 	}
 	return emitFormattedHookOutput(stdout, harness, event, devName, rawID, cwd, sessName, apiURL, hookResp)
+}
+
+func resolveHookSessionMeta(harness, event, rawID string, in *hookInput, codexBinding session.CodexManagedBinding, hasCodexBinding bool) (sessName, backend, rexSess, rexBlk, tmuxPane, lastAssistantMsg string) {
+	sessName = EnvSessionName(harness)
+	if hasCodexBinding && codexBinding.Name != "" {
+		sessName = cmp.Or(sessName, codexBinding.Name)
+	}
+	if sessName == "" && harness == "antigravity" && rawID != "" {
+		sessName = session.LookupAppSessionName(harness, rawID)
+	}
+	lastAssistantMsg = agents.TruncateRunes(
+		strings.TrimSpace(cmp.Or(in.LastAssistantMessage, in.LastAssistantMessageKebab, in.LastAssistantMessageCamel)),
+		transcript.MaxLastAssistantRunes,
+	)
+	if event == "StopFailure" && lastAssistantMsg == "" {
+		if errDetail := strings.TrimSpace(cmp.Or(in.Error, in.ErrorDetails, in.Message)); errDetail != "" {
+			lastAssistantMsg = "Turn stopped with error: " + agents.TruncateRunes(errDetail, 1000)
+		}
+	}
+	backend, rexSess, rexBlk, tmuxPane = detectHookBackend(harness)
+	if hasCodexBinding {
+		backend = cmp.Or(codexBinding.Backend, backend)
+		rexSess = cmp.Or(codexBinding.RexSession, rexSess)
+		rexBlk = cmp.Or(codexBinding.RexBlock, rexBlk)
+		tmuxPane = cmp.Or(codexBinding.TmuxPane, tmuxPane)
+	}
+	return sessName, backend, rexSess, rexBlk, tmuxPane, lastAssistantMsg
 }
 
 func emitFormattedHookOutput(stdout io.Writer, harness, event, devName, rawID, cwd, sessName, apiURL string, hookResp node.HookResponse) (int, error) {

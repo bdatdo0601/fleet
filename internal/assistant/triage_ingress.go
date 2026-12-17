@@ -29,6 +29,9 @@ func evaluateIngressRules(cfg EventsConfig, ev events.Event, now time.Time) (*Ev
 		if err != nil || len(terms) == 0 {
 			continue
 		}
+		if normalizeIngressSink(r.Sink) == IngressSinkNoise && !confirmedStream(r) && !allowMute(ev, terms) {
+			continue
+		}
 		if matchStreamQueryTerms(terms, ev) {
 			rCopy := r
 			rCopy.Sink = normalizeIngressSink(rCopy.Sink)

@@ -1,5 +1,5 @@
-import { getStringProp, type JsonObject } from '../decode';
-import type { LiveBriefingCounts, LiveBriefingItem } from '../triageTypes';
+import { getStringProp, isJsonObject, type JsonObject } from '../decode';
+import type { BriefingLinkedTopic, LiveBriefingCounts, LiveBriefingItem } from '../triageTypes';
 import type { BadgeVariant } from '../types';
 
 export interface BriefingItem {
@@ -18,12 +18,16 @@ export interface BriefingItem {
   channel_id: string;
   topic_id: string;
   topic_slug: string;
+  linked_topics: BriefingLinkedTopic[];
   group_key: string;
   group_label: string;
   urgency: string;
   ignore_item_target: string;
+  ignore_stream_target?: string;
   ignore_source_target: string;
   hold_until: string;
+  expires_at: string;
+  expiry_condition: string;
 }
 
 export interface BriefingGroup {
@@ -160,6 +164,10 @@ function normalizeGroupFields(raw: {
   let groupKey = raw.groupKey.trim();
   let groupLabel = raw.groupLabel.trim();
 
+  if (groupKey === 'triage-review') {
+    return { category, groupKey, groupLabel: 'Needs review' };
+  }
+
   if (isInboxReviewItem(titleLower, category.toLowerCase(), groupKey.toLowerCase())) {
     return {
       category: 'inbox_review',
@@ -269,12 +277,24 @@ export function decodeBriefingItem(
     channel_id: override?.channel_id ?? (getStringProp(raw, 'channel_id') || 'general'),
     topic_id: override?.topic_id ?? getStringProp(raw, 'topic_id'),
     topic_slug: override?.topic_slug ?? getStringProp(raw, 'topic_slug'),
+    linked_topics: Array.isArray(raw.linked_topics)
+      ? raw.linked_topics.filter(isJsonObject).map((t) => ({
+          topic_id: getStringProp(t, 'topic_id'),
+          channel_id: getStringProp(t, 'channel_id'),
+          slug: getStringProp(t, 'slug'),
+          title: getStringProp(t, 'title'),
+          status: getStringProp(t, 'status'),
+        }))
+      : [],
     group_key: norm.groupKey,
     group_label: norm.groupLabel,
     urgency: getStringProp(raw, 'urgency'),
     ignore_item_target: getStringProp(raw, 'ignore_item_target'),
+    ignore_stream_target: getStringProp(raw, 'ignore_stream_target'),
     ignore_source_target: getStringProp(raw, 'ignore_source_target'),
     hold_until: override?.hold_until ?? getStringProp(raw, 'hold_until'),
+    expires_at: getStringProp(raw, 'expires_at'),
+    expiry_condition: getStringProp(raw, 'expiry_condition'),
   } satisfies BriefingItem;
 }
 
@@ -428,16 +448,20 @@ export function liveItemToBriefingItem(item: LiveBriefingItem) {
     briefing_state: textOrEmpty(item.briefing_state),
     next_check_at: textOrEmpty(item.next_check_at),
     check_count: item.check_count ?? 0,
-    status: 'open',
+    status: item.status || 'open',
     channel_id: item.channel_id || 'general',
-    topic_id: '',
-    topic_slug: '',
+    topic_id: textOrEmpty(item.topic_id),
+    topic_slug: textOrEmpty(item.topic_slug),
+    linked_topics: item.linked_topics ?? [],
     group_key: norm.groupKey || 'other',
     group_label: norm.groupLabel || 'Updates',
     urgency: item.urgency || 'fyi',
     ignore_item_target: textOrEmpty(item.ignore_item_target),
+    ignore_stream_target: textOrEmpty(item.ignore_stream_target),
     ignore_source_target: textOrEmpty(item.ignore_source_target),
     hold_until: '',
+    expires_at: textOrEmpty(item.expires_at),
+    expiry_condition: textOrEmpty(item.expiry_condition),
   } satisfies BriefingItem;
 }
 

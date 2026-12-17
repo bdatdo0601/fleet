@@ -24,6 +24,7 @@ const (
 	defaultPluginCheckCooldown = 15 * time.Second
 	pluginErrorBackoffBase     = 2 * time.Minute
 	pluginErrorBackoffMax      = 15 * time.Minute
+	pluginRateLimitBackoffMax  = 65 * time.Minute
 )
 
 type pendingPluginCheck struct {
@@ -36,6 +37,7 @@ type pluginSyncState struct {
 	lastCheckAt      map[string]time.Time
 	errStreak        map[string]int
 	backoffUntil     map[string]time.Time
+	rateLimitUntil   time.Time
 	pendingAll       bool
 	pendingAllReason string
 	pendingAllBypass bool
@@ -177,14 +179,16 @@ func (m *pluginManager) checkAndUpdateWithBackoff(name, reason string, bypassBac
 	if !bypassBackoff {
 		m.sync.mu.Lock()
 		until, hasBackoff := m.sync.backoffUntil[name]
+		rlUntil := m.sync.rateLimitUntil
 		now := m.now()
 		m.sync.mu.Unlock()
-		if hasBackoff && now.Before(until) {
+		if (hasBackoff && now.Before(until)) || (!rlUntil.IsZero() && now.Before(rlUntil)) {
 			return
 		}
 	}
 
 	res, err := m.checkAndUpdateOneAuto(name)
+	now := m.now()
 	m.sync.mu.Lock()
 	if err != nil {
 		if m.sync.errStreak == nil {
@@ -197,13 +201,25 @@ func (m *pluginManager) checkAndUpdateWithBackoff(name, reason string, bypassBac
 		m.sync.errStreak[name] = streak
 		shift := min(streak-1, 4)
 		delay := min(pluginErrorBackoffBase<<shift, pluginErrorBackoffMax)
-		m.sync.backoffUntil[name] = m.now().Add(delay)
+		if rlErr, isRL := errors.AsType[*plugins.RateLimitError](err); isRL {
+			rlDelay := rlErr.RetryDelay(now)
+			if rlDelay <= 0 {
+				rlDelay = max(delay, pluginErrorBackoffMax)
+			}
+			delay = min(max(rlDelay, pluginErrorBackoffBase), pluginRateLimitBackoffMax)
+			until := now.Add(delay)
+			if until.After(m.sync.rateLimitUntil) {
+				m.sync.rateLimitUntil = until
+			}
+		}
+		m.sync.backoffUntil[name] = now.Add(delay)
 		m.sync.mu.Unlock()
 		_, _ = fmt.Fprintf(m.logWriter(), "plugin auto-update: %s check warning (%s): %v (backoff %s)\n", name, reason, err, delay)
 		return
 	}
 	delete(m.sync.errStreak, name)
 	delete(m.sync.backoffUntil, name)
+	m.sync.rateLimitUntil = time.Time{}
 	m.sync.mu.Unlock()
 
 	if res.Updated {

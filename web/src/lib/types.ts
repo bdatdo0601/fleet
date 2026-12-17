@@ -345,6 +345,9 @@ export interface ChatTopic {
 }
 
 export interface DigestItem {
+  ignore_item_target?: string;
+  ignore_stream_target?: string;
+  ignore_source_target?: string;
   id: string;
   title?: string;
   summary?: string;
@@ -376,6 +379,7 @@ export interface DigestItem {
   briefing_group_label?: string;
   briefing_urgency?: string;
   briefing_expires_at?: string;
+  briefing_expiry_condition?: string;
   briefing_line?: string;
   briefing_suggested_action?: string;
   briefing_state?: string;

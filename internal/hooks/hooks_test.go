@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/bdatdo0601/fleet/internal/node"
+	"github.com/bdatdo0601/fleet/internal/paths"
+	"github.com/bdatdo0601/fleet/internal/session"
 	_ "modernc.org/sqlite"
 )
 
@@ -533,5 +535,100 @@ func TestReadAntigravityTitleBoundsAncestorWalk(t *testing.T) {
 	// 4. Restricted walk root /tmp is never searched even without .git or $HOME.
 	if isRestrictedWalkRoot("/") != true || isRestrictedWalkRoot("/tmp") != true {
 		t.Fatal("expected / and /tmp to be restricted walk roots")
+	}
+}
+
+func TestRunHookCodexAppServerDaemonCorrelationAndUnmanagedPIDScrub(t *testing.T) {
+	sockPath := filepath.Join(os.TempDir(), "fh-cdx-daemon.sock")
+	_ = os.Remove(sockPath)
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+	t.Setenv("FLEET_NODE_SOCK", sockPath)
+
+	stateRoot := t.TempDir()
+	codexHome := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateRoot)
+	t.Setenv("FLEET_SESSION_LEGACY_STATE", "")
+	t.Setenv("CODEX_HOME", codexHome)
+	t.Setenv("FLEET_SESSION_TARGET", "")
+	t.Setenv("FLEET_SESSION_NAME", "")
+	t.Setenv("FLEET_SESSION_STATE_FILE", "")
+	t.Setenv("REX_SESSION", "")
+	t.Setenv("REX_BLOCK", "")
+	t.Setenv("TMUX_PANE", "")
+
+	daemonDir := filepath.Join(codexHome, "app-server-daemon")
+	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(daemonDir, "daemon.pid"), fmt.Appendf(nil, `{"pid":%d}`, os.Getppid()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gotCh := make(chan node.HookEnvelope, 4)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		var env node.HookEnvelope
+		if json.NewDecoder(r.Body).Decode(&env) == nil {
+			gotCh <- env
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	// 1. Unmanaged app-server thread (no binding in cwd) scrubs app-server-daemon PID to nil.
+	var unmanagedOut bytes.Buffer
+	rc, err := RunHook("codex", strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"unmanaged-1","cwd":"/tmp/unmanaged"}`), &unmanagedOut, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("unmanaged codex RunHook failed: rc=%d err=%v", rc, err)
+	}
+	unmanagedEnv := recvHookEnvelope(t, gotCh)
+	if unmanagedEnv.PID != nil || unmanagedEnv.Backend != "standalone" {
+		t.Fatalf("expected unmanaged app-server hook to scrub PID and report standalone backend, got %+v", unmanagedEnv)
+	}
+
+	// 2. Managed binding in cwd resolves Name, RexSession, RexBlock, Backend, and TUI PID.
+	repo := t.TempDir()
+	tuiCmd := exec.Command("sleep", "30")
+	if err := tuiCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tuiCmd.Process.Kill(); _, _ = tuiCmd.Process.Wait() })
+
+	bindingsDir := filepath.Join(paths.SessionStateDir("codex"), "bindings")
+	if err := os.MkdirAll(bindingsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bBytes, _ := json.Marshal(session.CodexManagedBinding{
+		Name:       "codex-rex-1",
+		Backend:    "rex",
+		Directory:  repo,
+		Policy:     "auto",
+		RexSession: "rex-sess-9",
+		RexBlock:   "rex-blk-9",
+		PID:        tuiCmd.Process.Pid,
+		CreatedAt:  100,
+	})
+	if err := os.WriteFile(filepath.Join(bindingsDir, "codex-rex-1.json"), bBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var managedOut bytes.Buffer
+	payload := fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"managed-th-1","cwd":%q}`, repo)
+	rc, err = RunHook("codex", strings.NewReader(payload), &managedOut, "")
+	if err != nil || rc != 0 {
+		t.Fatalf("managed codex RunHook failed: rc=%d err=%v", rc, err)
+	}
+	managedEnv := recvHookEnvelope(t, gotCh)
+	if managedEnv.Name != "codex-rex-1" || managedEnv.Backend != "rex" || managedEnv.RexSession != "rex-sess-9" || managedEnv.RexBlock != "rex-blk-9" {
+		t.Fatalf("expected managed binding metadata on HookEnvelope, got %+v", managedEnv)
+	}
+	if managedEnv.PID == nil || *managedEnv.PID != tuiCmd.Process.Pid {
+		t.Fatalf("expected TUI PID %d on HookEnvelope, got %+v", tuiCmd.Process.Pid, managedEnv.PID)
 	}
 }

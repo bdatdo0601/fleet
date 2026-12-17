@@ -8,14 +8,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func buildTestPluginTarGz(t *testing.T, files map[string]string) ([]byte, string) {
@@ -409,5 +412,245 @@ func TestAutoUpdateGitHubReposAndMatching(t *testing.T) {
 	}
 	if MatchesAutoUpdateRepo(Manifest{Name: "big-boi", Source: "github:bdatdo0601/big-boi"}, " ") {
 		t.Fatal("expected empty repo not to match")
+	}
+}
+
+func TestGenericPluginUpdateUsesWebRedirectAndFallsBack(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	tarV1, hexV1 := buildTestPluginTarGz(t, map[string]string{
+		"manifest.json": `{"name":"demo","version":"1.0.0","source":"github:acme/demo"}`,
+	})
+	tarV11, hexV11 := buildTestPluginTarGz(t, map[string]string{
+		"manifest.json": `{"name":"demo","version":"1.1.0","source":"github:acme/demo"}`,
+	})
+	tarV12, hexV12 := buildTestPluginTarGz(t, map[string]string{
+		"manifest.json": `{"name":"demo","version":"1.2.0","source":"github:acme/demo"}`,
+	})
+
+	var dlAuthHeader atomic.Value
+	dlAuthHeader.Store("")
+	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			dlAuthHeader.Store(auth)
+		}
+		switch r.URL.Path {
+		case "/v1.0.0.tar.gz":
+			_, _ = w.Write(tarV1)
+		case "/v1.0.0.sums":
+			_, _ = w.Write([]byte(hexV1 + "  demo-plugin.tar.gz\n"))
+		case "/v1.1.0.tar.gz":
+			_, _ = w.Write(tarV11)
+		case "/v1.1.0.sums":
+			_, _ = w.Write([]byte(hexV11 + "  demo-plugin.tar.gz\n"))
+		case "/v1.2.0.tar.gz":
+			_, _ = w.Write(tarV12)
+		case "/v1.2.0.sums":
+			_, _ = w.Write([]byte(hexV12 + "  demo-plugin.tar.gz\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer dlSrv.Close()
+
+	var currentTag atomic.Value
+	currentTag.Store("v1.0.0")
+	var webPrivateMode atomic.Bool
+	var headHits atomic.Int32
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/acme/demo/releases/latest" {
+			headHits.Add(1)
+			if webPrivateMode.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			tag, _ := currentTag.Load().(string)
+			w.Header().Set("Location", "/acme/demo/releases/tag/"+tag)
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer webSrv.Close()
+
+	var latestAPIHits, tagAPIHits atomic.Int32
+	var apiAuthHeader atomic.Value
+	apiAuthHeader.Store("")
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiAuthHeader.Store(r.Header.Get("Authorization"))
+		tag, _ := currentTag.Load().(string)
+		writeRelease := func(relTag string) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": relTag,
+				"assets": []map[string]string{
+					{"name": "demo-plugin.tar.gz", "browser_download_url": dlSrv.URL + "/" + relTag + ".tar.gz"},
+					{"name": "SHA256SUMS", "browser_download_url": dlSrv.URL + "/" + relTag + ".sums"},
+				},
+			})
+		}
+		switch r.URL.Path {
+		case "/repos/acme/demo/releases/latest":
+			latestAPIHits.Add(1)
+			writeRelease(tag)
+		case "/repos/acme/demo/releases/tags/" + tag:
+			tagAPIHits.Add(1)
+			writeRelease(tag)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	fetcher := &ReleaseFetcher{
+		APIBase:   apiSrv.URL,
+		WebBase:   webSrv.URL,
+		AllowHTTP: true,
+	}
+	ctx := context.Background()
+
+	if _, _, err := InstallFromRelease(ctx, stateDir, "github:acme/demo", fetcher); err != nil {
+		t.Fatalf("InstallFromRelease failed: %v", err)
+	}
+	latestAPIHits.Store(0)
+	tagAPIHits.Store(0)
+	headHits.Store(0)
+
+	// 1. No-op update checks WebBase HEAD only -> 0 API hits.
+	results, err := UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || results[0].Updated || results[0].Err != nil {
+		t.Fatalf("expected no-op update, got %+v err=%v", results, err)
+	}
+	if headHits.Load() != 1 || latestAPIHits.Load() != 0 || tagAPIHits.Load() != 0 {
+		t.Fatalf("expected 1 HEAD and 0 API calls on no-op, got head=%d latestAPI=%d tagAPI=%d", headHits.Load(), latestAPIHits.Load(), tagAPIHits.Load())
+	}
+
+	// 2. Major bump v2.0.0 is skipped via WebBase HEAD -> 0 API hits.
+	currentTag.Store("v2.0.0")
+	results, err = UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || results[0].Updated || results[0].Err != nil || !strings.Contains(results[0].SkippedReason, "major version bump") {
+		t.Fatalf("expected skipped major bump, got %+v err=%v", results, err)
+	}
+	if headHits.Load() != 2 || latestAPIHits.Load() != 0 || tagAPIHits.Load() != 0 {
+		t.Fatalf("expected 0 API calls on major bump skip, got head=%d latestAPI=%d tagAPI=%d", headHits.Load(), latestAPIHits.Load(), tagAPIHits.Load())
+	}
+
+	// 3. Minor bump v1.1.0 hits tags endpoint once to list assets, never /releases/latest.
+	currentTag.Store("v1.1.0")
+	results, err = UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || !results[0].Updated || results[0].NewTag != "v1.1.0" {
+		t.Fatalf("expected v1.1.0 upgrade, got %+v err=%v", results, err)
+	}
+	if headHits.Load() != 3 || latestAPIHits.Load() != 0 || tagAPIHits.Load() != 1 {
+		t.Fatalf("expected 1 tag API hit and 0 latest API hits, got head=%d latestAPI=%d tagAPI=%d", headHits.Load(), latestAPIHits.Load(), tagAPIHits.Load())
+	}
+
+	// 4. WebBase 404 (private repo) falls back to APIBase /releases/latest.
+	webPrivateMode.Store(true)
+	currentTag.Store("v1.2.0")
+	results, err = UpdateAll(ctx, stateDir, fetcher)
+	if err != nil || len(results) != 1 || !results[0].Updated || results[0].NewTag != "v1.2.0" {
+		t.Fatalf("expected fallback upgrade to v1.2.0, got %+v err=%v", results, err)
+	}
+	if latestAPIHits.Load() != 1 {
+		t.Fatalf("expected 1 /releases/latest fallback hit, got %d", latestAPIHits.Load())
+	}
+
+	// 5. Authenticated fetcher skips WebBase HEAD, sends Bearer token only to APIBase, never to dlSrv.
+	headBefore := headHits.Load()
+	latestBefore := latestAPIHits.Load()
+	dlAuthHeader.Store("")
+	authFetcher := &ReleaseFetcher{
+		APIBase:     apiSrv.URL,
+		WebBase:     webSrv.URL,
+		AllowHTTP:   true,
+		GitHubToken: "ghp_secret",
+	}
+	webPrivateMode.Store(false)
+	currentTag.Store("v1.1.0")
+	// Reset release state tag to v1.0.0 so UpdatePlugin downloads v1.1.0 from dlSrv.
+	inst, err := LoadOne(stateDir, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveReleaseState(inst.Dir, ReleaseState{Source: "github:acme/demo", Tag: "v1.0.0"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := UpdatePlugin(ctx, stateDir, "demo", authFetcher)
+	if err != nil || !res.Updated || res.NewTag != "v1.1.0" {
+		t.Fatalf("expected authenticated update to v1.1.0, got %+v err=%v", res, err)
+	}
+	if headHits.Load() != headBefore || latestAPIHits.Load() != latestBefore+1 {
+		t.Fatalf("expected authenticated update to query APIBase directly, headDelta=%d latestDelta=%d", headHits.Load()-headBefore, latestAPIHits.Load()-latestBefore)
+	}
+	if got := apiAuthHeader.Load().(string); got != "Bearer ghp_secret" {
+		t.Fatalf("expected Bearer token on APIBase, got %q", got)
+	}
+	if got := dlAuthHeader.Load().(string); got != "" {
+		t.Fatalf("expected no Authorization header leaked to asset host, got %q", got)
+	}
+}
+
+func TestParseRateLimitError(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC)
+	resetAt := now.Add(35 * time.Minute)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/a/reset/releases/latest":
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+			http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+		case "/repos/a/retry-after/releases/latest":
+			w.Header().Set("Retry-After", "120")
+			http.Error(w, "too many requests", http.StatusTooManyRequests)
+		case "/repos/a/body-only/releases/latest":
+			http.Error(w, `{"message":"API rate limit exceeded for 1.2.3.4"}`, http.StatusForbidden)
+		case "/repos/a/plain-403/releases/latest":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	fetcher := &ReleaseFetcher{Client: srv.Client(), APIBase: srv.URL, AllowHTTP: true}
+	ctx := context.Background()
+
+	_, _, _, err := fetcher.fetchReleaseMetadata(ctx, "a/reset", "", "")
+	rlErr, ok := errors.AsType[*RateLimitError](err)
+	if !ok {
+		t.Fatalf("expected *RateLimitError for 403 reset, got %T: %v", err, err)
+	}
+	if got := rlErr.RetryDelay(now); got != 35*time.Minute+5*time.Second {
+		t.Fatalf("RetryDelay(reset) = %s, want 35m5s", got)
+	}
+
+	_, _, _, err = fetcher.fetchReleaseMetadata(ctx, "a/retry-after", "", "")
+	rlErr, ok = errors.AsType[*RateLimitError](err)
+	if !ok {
+		t.Fatalf("expected *RateLimitError for 429 retry-after, got %T: %v", err, err)
+	}
+	if got := rlErr.RetryDelay(now); got != 120*time.Second {
+		t.Fatalf("RetryDelay(retry-after) = %s, want 2m0s", got)
+	}
+
+	_, _, _, err = fetcher.fetchReleaseMetadata(ctx, "a/body-only", "", "")
+	rlErr, ok = errors.AsType[*RateLimitError](err)
+	if !ok {
+		t.Fatalf("expected *RateLimitError for 403 body message, got %T: %v", err, err)
+	}
+	if got := rlErr.RetryDelay(now); got != 0 {
+		t.Fatalf("RetryDelay(body-only) = %s, want 0", got)
+	}
+
+	_, _, _, err = fetcher.fetchReleaseMetadata(ctx, "a/plain-403", "", "")
+	if err == nil {
+		t.Fatal("expected error for plain 403")
+	}
+	if _, isRL := errors.AsType[*RateLimitError](err); isRL {
+		t.Fatalf("expected plain 403 not to be classified as RateLimitError: %v", err)
 	}
 }

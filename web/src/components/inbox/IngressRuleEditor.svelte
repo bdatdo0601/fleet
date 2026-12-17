@@ -150,6 +150,16 @@
             </div>
           </div>
 
+          {#if rule.sink === "noise" && rule.confirmed_stream && rule.match_query === `type:${rule.confirmed_stream}`}
+            <p class="text-xs text-danger-text wrap-anywhere">
+              Entire stream · {rule.confirmed_stream} across all accounts, including urgent alerts.
+            </p>
+          {:else if rule.sink === "noise" && rule.mute_pattern}
+            <p class="text-xs text-text-muted wrap-anywhere">
+              Fleet may also quiet similar updates from the same sender · {rule.mute_pattern}
+            </p>
+          {/if}
+
           <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-2 min-w-0 [&>*]:min-w-0">
             <Field label="Rule Name">
               {#snippet children(id)}
@@ -212,14 +222,14 @@
           {#if testState?.error}
             <div class="text-xs text-danger">{testState.error}</div>
           {:else if testState?.result}
-            <div class="text-xs bg-surface border border-border-subtle rounded-[8px] px-2.5 py-2 flex flex-col gap-1">
+            <div class="text-xs bg-surface border border-border-subtle rounded-[8px] px-2.5 py-2 flex flex-col gap-1 min-w-0 overflow-hidden wrap-anywhere break-words">
               <div class="font-medium text-text">
                 Matched {testState.result.matched_count} of {testState.result.total_checked} recent events
               </div>
               {#if testState.result.samples.length > 0}
-                <ul class="m-0 pl-4 flex flex-col gap-0.5 text-text-soft">
+                <ul class="m-0 pl-4 flex flex-col gap-0.5 text-text-soft min-w-0">
                   {#each testState.result.samples as sample (sample.id)}
-                    <li>
+                    <li class="min-w-0 wrap-anywhere break-words">
                       <span class="font-mono">{sample.type}</span>
                       {#if sample.source}· {sample.source}{/if}
                       {#if sample.subject || sample.title}— {sample.title || sample.subject}{/if}

@@ -424,9 +424,9 @@
       {#if effectiveMutes.length === 0}
         <div class="text-xs text-text-soft">No active mute rules.</div>
       {:else}
-        <ul class="m-0 p-0 list-none flex flex-col gap-1.5">
+        <ul class="m-0 p-0 list-none flex flex-col gap-1.5 min-w-0">
           {#each effectiveMutes as rule (rule.id)}
-            <li class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-border-subtle bg-bg px-2.5 py-2 text-xs">
+            <li class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-border-subtle bg-bg px-2.5 py-2 text-xs min-w-0 overflow-hidden">
               <div class="min-w-0 flex-1 flex flex-col gap-0.5">
                 <span class="font-mono text-text truncate">
                   {rule.pattern
@@ -436,7 +436,7 @@
                       : rule.actor || rule.source || rule.id}
                 </span>
                 {#if rule.reason || rule.until}
-                  <span class="text-text-soft">
+                  <span class="text-text-soft min-w-0 wrap-anywhere break-words">
                     {[rule.reason, rule.until ? `until ${rule.until}` : ""].filter(Boolean).join(" · ")}
                   </span>
                 {/if}

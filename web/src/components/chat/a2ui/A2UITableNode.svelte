@@ -38,7 +38,7 @@
 </script>
 
 <div
-  class="w-full max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] border border-border-subtle rounded-[11px] bg-surface shadow-card"
+  class="w-full max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] border border-border rounded-[12px] bg-surface [scrollbar-width:thin]"
 >
   <table class={A2UI_TABLE_CLS}>
     {#if cols.length > 0}
@@ -61,12 +61,12 @@
           </td>
         </tr>
       {:else}
-        {#each rows as row}
+        {#each rows as row, idx (idx)}
           {@const clickable = Boolean(comp.rowAction && hasActionHandler)}
           {#if clickable}
             <!-- biome-ignore lint/a11y/useSemanticElements: tr cannot be replaced with button inside tbody -->
             <tr
-              class="cursor-pointer transition-colors duration-100 hover:bg-surface-alt focus-visible:bg-surface-alt focus-visible:outline-none max-md:[&_td]:py-[11px]"
+              class="cursor-pointer transition-colors duration-100 focus-visible:bg-accent-soft focus-visible:-outline-offset-2 max-md:[&_td]:py-[11px]"
               tabindex="0"
               role="button"
               onclick={() => {

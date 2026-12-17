@@ -1,6 +1,9 @@
 import type { JsonObject } from './decode';
 
 export interface EventIngressRule {
+  confirmed_stream?: string;
+  mute_sender_key?: string;
+  mute_pattern?: string;
   id?: string;
   name?: string;
   enabled: boolean;
@@ -63,11 +66,24 @@ export interface DigestActionResponse {
   topic_slug?: string;
 }
 
+export interface BriefingLinkedTopic {
+  topic_id: string;
+  channel_id: string;
+  slug: string;
+  title: string;
+  status: string;
+}
+
 export interface LiveBriefingItem {
   digest_id: string;
   category: string;
   severity: string;
   subject?: string;
+  trace_key?: string;
+  status?: string;
+  topic_id?: string;
+  topic_slug?: string;
+  linked_topics?: BriefingLinkedTopic[];
   title: string;
   summary?: string;
   channel_id: string;
@@ -75,6 +91,7 @@ export interface LiveBriefingItem {
   group_label: string;
   urgency: string;
   ignore_item_target?: string;
+  ignore_stream_target?: string;
   ignore_source_target?: string;
   triage_note?: string;
   brief_line?: string;
@@ -86,6 +103,7 @@ export interface LiveBriefingItem {
   created_at: string;
   updated_at: string;
   expires_at?: string;
+  expiry_condition?: string;
 }
 
 export interface LiveBriefingCounts {
@@ -96,6 +114,7 @@ export interface LiveBriefingCounts {
 }
 
 export interface LiveBriefingBoard {
+  morning?: string[];
   items: LiveBriefingItem[];
   counts: LiveBriefingCounts;
   max_items: number;

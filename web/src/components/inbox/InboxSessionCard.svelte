@@ -257,7 +257,7 @@
 </script>
 
 <article
-  class={`flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card shrink-0 min-w-0 border-l-[3.5px] ${
+  class={`flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle bg-surface shadow-card shrink-0 min-w-0 overflow-hidden border-l-[3.5px] ${
     isWaiting ? "border-l-warn" : "border-l-secondary"
   }`}
 >
@@ -266,17 +266,17 @@
       <Badge text={stBadge.label} variant={stBadge.variant} />
       <button
         type="button"
-        class="flex items-center gap-1.5 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold"
+        class="flex items-center gap-1.5 min-w-0 max-w-full text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold"
         aria-expanded={expanded}
         onclick={onToggleExpanded}
       >
         <span class="text-[11px] text-text-soft shrink-0">{expanded ? "▾" : "▸"}</span>
-        <span class={expanded ? "wrap-anywhere break-words" : "truncate"}>
+        <span class={expanded ? "min-w-0 wrap-anywhere break-words" : "min-w-0 truncate"}>
           {session.name || session.title || session.session_id}
         </span>
       </button>
     </div>
-    <span class="text-xs text-text-soft min-w-0 wrap-anywhere break-words shrink-0">
+    <span class="text-xs text-text-soft min-w-0 max-w-full wrap-anywhere break-words">
       {metaParts.join(" · ")}
     </span>
   </div>
@@ -366,6 +366,6 @@
       </button>
     </div>
   {:else if latestText}
-    <div class="text-xs text-text-soft truncate">{latestText}</div>
+    <div class="text-xs text-text-soft min-w-0 truncate">{latestText}</div>
   {/if}
 </article>

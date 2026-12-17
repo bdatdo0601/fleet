@@ -298,6 +298,7 @@ type Engine struct {
 	lastConversationEscalate map[string]time.Time
 	lastOpsReconcileAt       time.Time
 	waitingAlerted           map[string]string
+	waitingAlertedLoaded     bool
 	waitingWatchAlerted      map[string]time.Time
 	certAlerted              map[string]string
 	lastHandoffAt            map[string]time.Time
@@ -306,6 +307,8 @@ type Engine struct {
 	triageMu                 sync.Mutex
 	triageLastSweepAt        time.Time
 	triageRetryCounts        map[string]int
+	triageRetryBackoffUntil  time.Time
+	triageRetryMode          string
 	loudPingMu               sync.Mutex
 	recentLoudPings          []time.Time
 	mutesMigrated            bool
@@ -2213,6 +2216,7 @@ func (e *Engine) PruneSandboxWorkspaces(now time.Time) SandboxCleanupStats {
 
 func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount int, lastObserverCheck *time.Time) {
 	e.SweepExpiredWidgetActions(ctx, now)
+	e.PruneLiveBriefingBoard(now)
 	cfg := e.Config()
 	if e.sandbox != nil && tickCount%120 == 2 {
 		e.PruneSandboxWorkspaces(now)

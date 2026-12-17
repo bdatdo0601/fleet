@@ -255,7 +255,7 @@ func FlattenPromptParts(msgs []ChatMessage) []ChatMessage {
 
 func isDefaultOnReasoningModel(model string) bool {
 	low := strings.ToLower(strings.TrimSpace(model))
-	return strings.HasPrefix(low, "meta/muse-")
+	return strings.HasPrefix(low, "meta/muse-") || strings.HasPrefix(low, "thinkingmachines/inkling-")
 }
 
 // isDisableableAdaptiveThinkingModel reports models that run adaptive thinking by default
@@ -414,8 +414,43 @@ func (e *emptyContentError) Error() string {
 	)
 }
 
+type truncatedContentError struct {
+	model            string
+	finishReason     string
+	completionTokens int
+	reasoningTokens  int
+}
+
+func (e *truncatedContentError) Error() string {
+	return fmt.Sprintf(
+		"LLM %s returned truncated content (finish_reason=%q, reasoning_tokens=%d, completion_tokens=%d)",
+		e.model, e.finishReason, e.reasoningTokens, e.completionTokens,
+	)
+}
+
+func shouldRetryLengthTruncation(ctx context.Context, err error, maxTokens int) bool {
+	if err == nil || maxTokens <= 0 || maxTokens >= MaxCompleteTextLengthRetryCap || ctx.Err() != nil {
+		return false
+	}
+	var emptyErr *emptyContentError
+	if errors.As(err, &emptyErr) && emptyErr.finishReason == "length" {
+		return true
+	}
+	var truncErr *truncatedContentError
+	return errors.As(err, &truncErr) && truncErr.finishReason == "length"
+}
+
 // CompleteText performs a non-streaming completion for Observer, Reflector, or connectivity checks.
 func (c *Client) CompleteText(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int) (string, error) {
+	return c.completeText(ctx, cfg, model, sysPrompt, userPrompt, maxTokens, false)
+}
+
+// CompleteTextStrict performs a non-streaming completion and rejects length-truncated outputs as errors.
+func (c *Client) CompleteTextStrict(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int) (string, error) {
+	return c.completeText(ctx, cfg, model, sysPrompt, userPrompt, maxTokens, true)
+}
+
+func (c *Client) completeText(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int, rejectTruncated bool) (string, error) {
 	if maxTokens > 0 && maxTokens < MinCompleteTextMaxTokens {
 		maxTokens = MinCompleteTextMaxTokens
 	}
@@ -435,7 +470,7 @@ func (c *Client) CompleteText(ctx context.Context, cfg Config, model, sysPrompt,
 		{Role: "user", Content: userPrompt},
 	}
 	payload := BuildChatRequestBody(cfg, baseURL, effModel, msgs, nil, false, maxTokens, isLocal)
-	content, httpStatus, rawErrBody, err := c.completeTextOnce(ctx, baseURL, apiKey, effModel, isLocal, payload)
+	content, httpStatus, rawErrBody, err := c.completeTextOnce(ctx, baseURL, apiKey, effModel, isLocal, payload, rejectTruncated)
 	if err != nil && httpStatus == http.StatusBadRequest && payload["reasoning"] != nil && strings.Contains(strings.ToLower(rawErrBody), "reasoning") {
 		retryPayload := maps.Clone(payload)
 		delete(retryPayload, "reasoning")
@@ -445,10 +480,9 @@ func (c *Client) CompleteText(ctx context.Context, cfg Config, model, sysPrompt,
 			meta.IsFallback = true
 			retryCtx = telemetry.WithInferenceMeta(ctx, meta)
 		}
-		content, _, _, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload)
+		content, _, _, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload, rejectTruncated)
 	}
-	var emptyErr *emptyContentError
-	if err != nil && errors.As(err, &emptyErr) && emptyErr.finishReason == "length" && maxTokens > 0 && maxTokens < MaxCompleteTextLengthRetryCap && ctx.Err() == nil {
+	if shouldRetryLengthTruncation(ctx, err, maxTokens) {
 		retryPayload := maps.Clone(payload)
 		retryPayload["max_tokens"] = min(max(maxTokens*2, 1024), MaxCompleteTextLengthRetryCap)
 		retryCtx := ctx
@@ -456,12 +490,12 @@ func (c *Client) CompleteText(ctx context.Context, cfg Config, model, sysPrompt,
 			meta.IsFallback = true
 			retryCtx = telemetry.WithInferenceMeta(ctx, meta)
 		}
-		content, _, _, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload)
+		content, _, _, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload, rejectTruncated)
 	}
 	return content, err
 }
 
-func (c *Client) completeTextOnce(ctx context.Context, baseURL, apiKey, effModel string, isLocal bool, payload map[string]any) (string, int, string, error) {
+func (c *Client) completeTextOnce(ctx context.Context, baseURL, apiKey, effModel string, isLocal bool, payload map[string]any, rejectTruncated bool) (string, int, string, error) {
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
 		return "", 0, "", err
@@ -509,7 +543,12 @@ func (c *Client) completeTextOnce(ctx context.Context, baseURL, apiKey, effModel
 		return "", resp.StatusCode, rawErr, callErr
 	}
 	rec.DurationMS = time.Since(started).Milliseconds()
-	content, err := ParseCompleteTextResponse(respBytes, effModel, &rec)
+	var content string
+	if rejectTruncated {
+		content, err = parseCompleteTextResponse(respBytes, effModel, &rec, true)
+	} else {
+		content, err = ParseCompleteTextResponse(respBytes, effModel, &rec)
+	}
 	if err != nil {
 		rec.Status = "error"
 		rec.ErrorText = err.Error()
@@ -522,6 +561,10 @@ func (c *Client) completeTextOnce(ctx context.Context, baseURL, apiKey, effModel
 
 // ParseCompleteTextResponse extracts text content and usage/provider telemetry from a non-streaming response.
 func ParseCompleteTextResponse(respBytes []byte, effModel string, rec *telemetry.InferenceCall) (string, error) {
+	return parseCompleteTextResponse(respBytes, effModel, rec, false)
+}
+
+func parseCompleteTextResponse(respBytes []byte, effModel string, rec *telemetry.InferenceCall, rejectTruncated bool) (string, error) {
 	var parsed struct {
 		Provider string `json:"provider"`
 		Choices  []struct {
@@ -580,6 +623,14 @@ func ParseCompleteTextResponse(respBytes []byte, effModel string, rec *telemetry
 			model:            effModel,
 			finishReason:     choice.FinishReason,
 			hasReasoning:     hasReasoning,
+			completionTokens: rec.CompletionTokens,
+			reasoningTokens:  rec.ReasoningTokens,
+		}
+	}
+	if rejectTruncated && choice.FinishReason == "length" {
+		return "", &truncatedContentError{
+			model:            effModel,
+			finishReason:     choice.FinishReason,
 			completionTokens: rec.CompletionTokens,
 			reasoningTokens:  rec.ReasoningTokens,
 		}

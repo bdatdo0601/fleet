@@ -67,20 +67,64 @@ func insertDigestRawEventsTx(tx *sql.Tx, digestID string, rawEvents []DigestRawE
 	return inserted, nil
 }
 
+func findCoalesceTargetTx(tx *sql.Tx, item DigestItem, nowISO string) (DigestItem, bool, error) {
+	if item.TraceKey != "" {
+		existing, err := scanDigestItem(tx.QueryRow(
+			`SELECT `+digestSelectCols+` FROM assistant_digest_items
+			 WHERE read_at = '' AND status = 'open' AND trace_key = ?
+			 ORDER BY updated_at DESC LIMIT 1`,
+			item.TraceKey,
+		))
+		if err == nil {
+			return existing, true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return DigestItem{}, false, err
+		}
+	}
+	if item.Subject != "" && !sharedSubject(item.Subject) && !isScopedTrace(item.TraceKey) {
+		existing, err := scanDigestItem(tx.QueryRow(
+			`SELECT `+digestSelectCols+` FROM assistant_digest_items
+			 WHERE read_at = '' AND status = 'open' AND category = ? AND subject = ?
+			 ORDER BY updated_at DESC LIMIT 1`,
+			item.Category, item.Subject,
+		))
+		if err == nil {
+			return existing, true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return DigestItem{}, false, err
+		}
+	}
+	if item.TraceKey != "" &&
+		!strings.EqualFold(strings.TrimSpace(item.Category), "agent") &&
+		!strings.EqualFold(strings.TrimSpace(item.Severity), "error") &&
+		!strings.EqualFold(strings.TrimSpace(item.Severity), "critical") {
+		sinceISO := livingDigestCoalesceSinceISO(nowISO)
+		existing, err := scanDigestItem(tx.QueryRow(
+			`SELECT `+digestSelectCols+` FROM assistant_digest_items
+			 WHERE trace_key = ? AND updated_at >= ?
+			   AND status = 'notified' AND escalated_topic_id = ''
+			   AND NOT EXISTS (SELECT 1 FROM assistant_briefing_topics bt WHERE bt.digest_id = assistant_digest_items.id)
+			 ORDER BY updated_at DESC LIMIT 1`,
+			item.TraceKey, sinceISO,
+		))
+		if err == nil {
+			return existing, true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return DigestItem{}, false, err
+		}
+	}
+	return DigestItem{}, false, nil
+}
+
 func (s *Store) tryCoalesceDigestItemTx(tx *sql.Tx, item DigestItem, rawEvents []DigestRawEvent, itemTrusted bool, nowISO string) (DigestItem, bool, error) {
-	if item.Subject == "" || item.Status != DigestStatusOpen || item.ReadAt != "" {
+	if (item.Subject == "" && item.TraceKey == "") || item.Status != DigestStatusOpen || item.ReadAt != "" {
 		return DigestItem{}, false, nil
 	}
-	existing, err := scanDigestItem(tx.QueryRow(
-		`SELECT `+digestSelectCols+` FROM assistant_digest_items
-		 WHERE read_at = '' AND status = 'open' AND category = ? AND subject = ?
-		 ORDER BY updated_at DESC LIMIT 1`,
-		item.Category, item.Subject,
-	))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return DigestItem{}, false, nil
-		}
+	existing, found, err := findCoalesceTargetTx(tx, item, nowISO)
+	if err != nil || !found {
 		return DigestItem{}, false, err
 	}
 
@@ -101,6 +145,7 @@ func (s *Store) tryCoalesceDigestItemTx(tx *sql.Tx, item DigestItem, rawEvents [
 		existing.EventCount += max(item.EventCount, 1)
 	}
 	mergedTrusted := mergeCoalescedDigestFields(&existing, item, rawEvents, itemTrusted, nowISO)
+	applyCoalescedBriefingExpiry(&existing, nowISO)
 	existing.UpdatedAt = nowISO
 	bulletsB, _ := json.Marshal(existing.Bullets)
 	idsB, _ := json.Marshal(existing.EventIDs)
@@ -111,17 +156,19 @@ func (s *Store) tryCoalesceDigestItemTx(tx *sql.Tx, item DigestItem, rawEvents [
 	untrustedEvJSON := marshalUntrustedEventsJSON(existing.UntrustedEvents)
 	if _, uErr := tx.Exec(
 		`UPDATE assistant_digest_items
-		 SET suggested_channel = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?,
+		 SET suggested_channel = ?, trace_key = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?,
 		     event_count = ?, reviewed_event_count = ?, revision = ?, reviewed_revision = ?,
 		     session_id = ?, repo = ?, severity = ?, disposition_reason = ?, trusted = ?,
 		     hold_until = ?, bindings_json = ?, untrusted_events_json = ?, triage_tier = ?,
-		     first_unreviewed_at = ?, settle_until = ?, updated_at = ?
+		     first_unreviewed_at = ?, settle_until = ?, briefing_expires_at = ?, briefing_expiry_condition = ?,
+		     briefing_next_check_at = ?, updated_at = ?
 		 WHERE id = ?`,
-		existing.SuggestedChannel, existing.Title, existing.Summary, string(bulletsB), string(idsB),
+		existing.SuggestedChannel, existing.TraceKey, existing.Title, existing.Summary, string(bulletsB), string(idsB),
 		existing.EventCount, existing.ReviewedEventCount, existing.Revision, existing.ReviewedRevision,
 		existing.SessionID, existing.Repo, existing.Severity, existing.DispositionReason, boolToSQLInt(mergedTrusted),
 		existing.HoldUntil, string(bindingsB), untrustedEvJSON, existing.TriageTier,
-		existing.FirstUnreviewedAt, existing.SettleUntil, existing.UpdatedAt, existing.ID,
+		existing.FirstUnreviewedAt, existing.SettleUntil, existing.BriefingExpiresAt, existing.BriefingExpiryCondition,
+		existing.BriefingNextCheckAt, existing.UpdatedAt, existing.ID,
 	); uErr != nil {
 		return DigestItem{}, false, uErr
 	}
@@ -144,6 +191,7 @@ func migrateDigestSchema(db *sql.DB) error {
 		{"briefing_group_label", "TEXT NOT NULL DEFAULT ''"},
 		{"briefing_urgency", "TEXT NOT NULL DEFAULT ''"},
 		{"briefing_expires_at", "TEXT NOT NULL DEFAULT ''"},
+		{"briefing_expiry_condition", "TEXT NOT NULL DEFAULT ''"},
 		{"briefing_line", "TEXT NOT NULL DEFAULT ''"},
 		{"briefing_suggested_action", "TEXT NOT NULL DEFAULT ''"},
 		{"briefing_next_check_at", "TEXT NOT NULL DEFAULT ''"},
@@ -162,14 +210,26 @@ func migrateDigestSchema(db *sql.DB) error {
 			return err
 		}
 	}
-	// Migrate legacy digest statuses into the canonical 5-status model.
+	// Migrate legacy digest statuses into the canonical 5-status model once per database.
+	if err := runOnceMetaMigration(db, metaKeyDigestLegacyStatusMigrated, func() error {
+		for _, q := range []string{
+			`UPDATE assistant_digest_items SET status = 'open' WHERE status = 'unread'`,
+			`UPDATE assistant_digest_items SET status = 'handled' WHERE status IN ('read', 'dismissed')`,
+			`UPDATE assistant_digest_items SET status = CASE WHEN escalated_inbox_id > 0 THEN 'investigating' ELSE 'notified' END WHERE status = 'escalated'`,
+			`UPDATE assistant_digest_items SET revision = MAX(event_count, 1), reviewed_revision = CASE WHEN reviewed_event_count >= event_count THEN MAX(event_count, 1) ELSE reviewed_revision END WHERE revision <= 1 AND event_count > 1`,
+		} {
+			if _, err := db.Exec(q); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	for _, q := range []string{
-		`UPDATE assistant_digest_items SET status = 'open' WHERE status = 'unread'`,
-		`UPDATE assistant_digest_items SET status = 'handled' WHERE status IN ('read', 'dismissed')`,
-		`UPDATE assistant_digest_items SET status = CASE WHEN escalated_inbox_id > 0 THEN 'investigating' ELSE 'notified' END WHERE status = 'escalated'`,
-		`UPDATE assistant_digest_items SET revision = MAX(event_count, 1), reviewed_revision = CASE WHEN reviewed_event_count >= event_count THEN MAX(event_count, 1) ELSE reviewed_revision END WHERE revision <= 1 AND event_count > 1`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_digest_briefing ON assistant_digest_items(briefing_message_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_digest_settle ON assistant_digest_items(status, read_at, triage_tier, settle_until)`,
+		`CREATE INDEX IF NOT EXISTS idx_assistant_digest_briefing_live ON assistant_digest_items(status, escalated_topic_id, briefing_expires_at)`,
 	} {
 		if _, err := db.Exec(q); err != nil {
 			return err
@@ -342,17 +402,18 @@ func (s *Store) GetTriageTriggerState(nowISO string, urgentOnly bool, maxPending
 }
 
 // DeferDigestTransientRetry re-arms settle_until for a transient triage failure without advancing reviewed_revision.
-func (s *Store) DeferDigestTransientRetry(id string, expectedRevision int, nextSettleISO, nowISO string) (bool, error) {
+func (s *Store) DeferDigestTransientRetry(id string, expectedRevision int, nextSettleISO, nowISO, triageNote string) (bool, error) {
 	if s == nil || s.db == nil {
 		return false, errors.New("assistant store is closed")
 	}
+	note := truncateText(cmp.Or(strings.TrimSpace(triageNote), "Transient LLM error; retrying automatically"), 200)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res, err := s.db.Exec(
 		`UPDATE assistant_digest_items
-		 SET settle_until = ?, triage_note = 'Transient LLM error; retrying automatically', updated_at = ?
+		 SET settle_until = ?, triage_note = ?, updated_at = ?
 		 WHERE id = ? AND status = 'open' AND read_at = '' AND (? <= 0 OR revision = ?)`,
-		strings.TrimSpace(nextSettleISO), cmp.Or(strings.TrimSpace(nowISO), registry.NowISO()),
+		strings.TrimSpace(nextSettleISO), note, cmp.Or(strings.TrimSpace(nowISO), registry.NowISO()),
 		strings.TrimSpace(id), expectedRevision, expectedRevision,
 	)
 	if err != nil {
@@ -384,14 +445,12 @@ func (s *Store) ListRecentBriefingDigestItems(channelID, sinceISO string, limit 
 	}
 	cleanSince := cmp.Or(strings.TrimSpace(sinceISO), time.Now().UTC().Add(-6*time.Hour).Format(time.RFC3339))
 	return queryStoreRows(s, scanDigestItem,
-		`SELECT d.id, d.category, d.suggested_channel, d.subject, d.title, d.summary, d.bullets_json, d.event_ids_json,
-		        d.event_count, d.session_id, d.repo, d.severity, d.status, d.read_at, d.read_source, d.escalated_channel, d.escalated_topic_id, d.escalated_inbox_id, d.disposition_reason,
-		        d.trusted, d.reviewed_event_count, d.last_reviewed_at, d.hold_until, d.hold_count, d.defer_wait_for, d.defer_on_timeout, d.triage_note, d.briefing_message_id, d.briefing_group_key, d.briefing_group_label, d.briefing_urgency, d.briefing_expires_at, d.briefing_line, d.briefing_suggested_action, d.briefing_next_check_at, d.briefing_check_count, d.briefing_state, d.bindings_json, d.untrusted_events_json,
-		        d.triage_tier, d.first_unreviewed_at, d.settle_until, d.revision, d.reviewed_revision, d.created_at, d.updated_at
-		 FROM assistant_digest_items d
-		 JOIN assistant_messages m ON m.id = d.briefing_message_id
-		 WHERE m.channel_id = ? AND m.topic_id = '' AND m.source = 'triage' AND m.created_at >= ?
-		 ORDER BY m.id DESC, d.created_at ASC
+		`SELECT `+digestSelectCols+` FROM assistant_digest_items
+		 WHERE briefing_message_id IN (
+		     SELECT id FROM assistant_messages
+		     WHERE channel_id = ? AND topic_id = '' AND source = 'triage' AND created_at >= ?
+		 )
+		 ORDER BY briefing_message_id DESC, created_at ASC
 		 LIMIT ?`,
 		cleanCh, cleanSince, limit,
 	)
@@ -418,6 +477,8 @@ type TriageDigestUpdate struct {
 	BriefingGroupLabel      string
 	BriefingUrgency         string
 	BriefingExpiresAt       string
+	BriefingExpiryCondition string
+	ClearBriefingExpiry     bool
 	BriefingLine            string
 	BriefingSuggestedAction string
 	BriefingNextCheckAt     string
@@ -482,7 +543,7 @@ func (s *Store) CommitDigestTriageDecision(id string, expectedRevision int, upd 
 		     title = ?, summary = ?, triage_note = ?,
 		     hold_until = ?, hold_count = ?, defer_wait_for = ?, defer_on_timeout = ?,
 		     reviewed_event_count = ?, reviewed_revision = ?, last_reviewed_at = ?,
-		     briefing_message_id = ?, briefing_group_key = ?, briefing_group_label = ?, briefing_urgency = ?, briefing_expires_at = ?,
+		     briefing_message_id = ?, briefing_group_key = ?, briefing_group_label = ?, briefing_urgency = ?, briefing_expires_at = ?, briefing_expiry_condition = ?,
 		     briefing_line = ?, briefing_suggested_action = ?, briefing_next_check_at = ?, briefing_check_count = ?, briefing_state = ?,
 		     disposition_reason = ?, read_at = ?, read_source = ?,
 		     first_unreviewed_at = ?, settle_until = ?, updated_at = ?
@@ -491,7 +552,7 @@ func (s *Store) CommitDigestTriageDecision(id string, expectedRevision int, upd 
 		cur.Title, cur.Summary, cur.TriageNote,
 		cur.HoldUntil, cur.HoldCount, cur.DeferWaitFor, cur.DeferOnTimeout,
 		cur.ReviewedEventCount, cur.ReviewedRevision, cur.LastReviewedAt,
-		cur.BriefingMessageID, cur.BriefingGroupKey, cur.BriefingGroupLabel, cur.BriefingUrgency, cur.BriefingExpiresAt,
+		cur.BriefingMessageID, cur.BriefingGroupKey, cur.BriefingGroupLabel, cur.BriefingUrgency, cur.BriefingExpiresAt, cur.BriefingExpiryCondition,
 		cur.BriefingLine, cur.BriefingSuggestedAction, cur.BriefingNextCheckAt, cur.BriefingCheckCount, cur.BriefingState,
 		cur.DispositionReason, cur.ReadAt, cur.ReadSource,
 		cur.FirstUnreviewedAt, cur.SettleUntil, cur.UpdatedAt, cur.ID,
@@ -547,6 +608,7 @@ func (s *Store) GetLatestChannelMessage(channelID string, contextEpoch int) (*Me
 func mergeCoalescedDigestFields(existing *DigestItem, item DigestItem, rawEvents []DigestRawEvent, itemTrusted bool, nowISO string) bool {
 	existing.Title = cmp.Or(item.Title, existing.Title)
 	existing.Summary = cmp.Or(item.Summary, existing.Summary)
+	existing.TraceKey = cmp.Or(item.TraceKey, existing.TraceKey)
 	existing.SuggestedChannel = cmp.Or(item.SuggestedChannel, existing.SuggestedChannel)
 	existing.Bullets = mergeDigestBullets(existing.Bullets, item.Bullets)
 	existing.EventIDs = mergeDigestEventIDs(existing.EventIDs, item.EventIDs)
@@ -638,9 +700,7 @@ func applyDigestBriefingMeta(cur *DigestItem, upd TriageDigestUpdate) {
 	if bu := strings.ToLower(strings.TrimSpace(upd.BriefingUrgency)); bu != "" {
 		cur.BriefingUrgency = bu
 	}
-	if bx := strings.TrimSpace(upd.BriefingExpiresAt); bx != "" {
-		cur.BriefingExpiresAt = bx
-	}
+	applyDigestBriefingExpiry(cur, upd)
 	if bl := strings.TrimSpace(upd.BriefingLine); bl != "" {
 		cur.BriefingLine = truncateText(bl, 140)
 	}

@@ -282,7 +282,7 @@ func extractStreamQueryFieldValues(field string, ev events.Event) []string {
 
 func matchStreamQueryTerm(term streamQueryTerm, ev events.Event) bool {
 	fieldVals := extractStreamQueryFieldValues(term.Field, ev)
-	matched := false
+	matched := matchesSubjectAlias(term, ev)
 	switch term.Op {
 	case ">=", ">", "<=", "<":
 		evRank := severityRank(cmp.Or(ev.Severity, "info"))

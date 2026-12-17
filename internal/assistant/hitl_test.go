@@ -610,10 +610,12 @@ func TestUntrustedEventsPropagateToApprovalAndTrustResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, _ = eng.enqueueEventTurnWithProvenance(
+		t.Context(),
 		events.Event{ID: 11, Source: "github:webhook", Type: "github.pr_comment", Actor: "octocat", Title: "c1"},
 		"general", top.ID, false, []UntrustedEventRef{{Source: "github:webhook", Type: "github.pr_comment", Actor: "octocat"}}, "test", ActorTypeSystem,
 	)
 	_, _, _ = eng.enqueueEventTurnWithProvenance(
+		t.Context(),
 		events.Event{ID: 12, Source: "plugin:slacker", Type: "slack.message", Actor: "U2", Title: "c2"},
 		"general", top.ID, false, []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U2"}}, "test", ActorTypeSystem,
 	)
@@ -642,7 +644,7 @@ func TestUntrustedEventsPropagateToApprovalAndTrustResume(t *testing.T) {
 		0.5,
 		0.5,
 	)
-	_, _, _ = eng.enqueueEventTurnWithProvenance(events.Event{
+	_, _, _ = eng.enqueueEventTurnWithProvenance(t.Context(), events.Event{
 		ID:      14,
 		Source:  "conversation_reconcile",
 		Type:    "conversation.reconcile_ambiguous",

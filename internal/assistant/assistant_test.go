@@ -3134,7 +3134,7 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 	}
 
 	// Incoming agent.watch carrying topic_id enqueues directly into origTopic and reopens it.
-	if _, _, err := eng.enqueueEventTurnWithProvenance(events.Event{
+	if _, _, err := eng.enqueueEventTurnWithProvenance(t.Context(), events.Event{
 		ID:          42,
 		Type:        "agent.watch",
 		Subject:     "laptop:antigravity:abc123456789",
@@ -3259,6 +3259,16 @@ func TestBuildChatRequestBodyReasoningEffortForCompleteText(t *testing.T) {
 	haikuStream := buildChatRequestBody(cfg, DefaultOpenRouterURL, "anthropic/claude-haiku-5.5", msgs, nil, true, 8192, false)
 	if _, hasReasoning := haikuStream["reasoning"]; hasReasoning {
 		t.Fatalf("expected streaming haiku chat to keep provider-default reasoning, got %#v", haikuStream["reasoning"])
+	}
+
+	inklingBody := buildChatRequestBody(cfg, DefaultOpenRouterURL, "thinkingmachines/inkling-2-small", msgs, nil, false, 2048, false)
+	if r, _ := inklingBody["reasoning"].(map[string]any); r["effort"] != "low" {
+		t.Fatalf("expected reasoning.effort=low for non-streaming thinkingmachines/inkling-2-small, got %#v", inklingBody["reasoning"])
+	}
+
+	inklingStream := buildChatRequestBody(cfg, DefaultOpenRouterURL, "thinkingmachines/inkling-2-small", msgs, nil, true, 8192, false)
+	if _, hasReasoning := inklingStream["reasoning"]; hasReasoning {
+		t.Fatalf("expected streaming inkling chat to omit reasoning override, got %#v", inklingStream["reasoning"])
 	}
 
 	otherBody := buildChatRequestBody(cfg, DefaultOpenRouterURL, "openai/gpt-5-mini", msgs, nil, false, 450, false)
@@ -3652,7 +3662,7 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 	eng.Start(t.Context())
 	defer eng.Stop()
 
-	if _, _, err := eng.enqueueEventTurnWithProvenance(events.Event{
+	if _, _, err := eng.enqueueEventTurnWithProvenance(t.Context(), events.Event{
 		ID:          99,
 		Type:        "agent.watch",
 		Subject:     "laptop:claude:abc1",

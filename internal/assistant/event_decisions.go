@@ -417,6 +417,15 @@ func (s *Store) ListApprovalsByTrace(digestID string, rawEventID int64) ([]Appro
 	if s.db == nil {
 		return nil, errors.New("assistant store is closed")
 	}
+	// The store has one connection, so the decision links must be loaded before the main query opens its rows.
+	filterByEvent := rawEventID > 0 && cleanDigest == ""
+	var linked map[string]bool
+	if filterByEvent {
+		var err error
+		if linked, err = s.decisionLinkedApprovalIDsLocked(rawEventID); err != nil {
+			return nil, err
+		}
+	}
 	rows, err := s.db.Query(
 		`SELECT `+approvalSelectCols+` FROM assistant_approvals
 		 WHERE (? != '' AND trigger_digest_id = ?)
@@ -438,22 +447,32 @@ func (s *Store) ListApprovalsByTrace(digestID string, rawEventID int64) ([]Appro
 		if sErr != nil {
 			return nil, sErr
 		}
-		// Filter substring false positives like "12" matching "123".
-		if rawEventID > 0 && cleanDigest == "" {
-			matched := slicesContainsInt64(a.TriggerEventIDs, rawEventID)
-			if !matched {
-				// Keep if decision linked it.
-				var cnt int
-				_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_event_decisions WHERE raw_event_id = ? AND approval_id = ?`, rawEventID, a.ID).Scan(&cnt)
-				matched = cnt > 0
-			}
-			if !matched {
-				continue
-			}
+		// Filter substring false positives like "12" matching "123", but keep approvals a decision linked.
+		if filterByEvent && !slicesContainsInt64(a.TriggerEventIDs, rawEventID) && !linked[a.ID] {
+			continue
 		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// decisionLinkedApprovalIDsLocked returns the approval IDs that event decisions link to rawEventID.
+// The caller must hold s.mu.
+func (s *Store) decisionLinkedApprovalIDsLocked(rawEventID int64) (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT approval_id FROM assistant_event_decisions WHERE raw_event_id = ? AND approval_id != ''`, rawEventID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	ids := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids[id] = true
+	}
+	return ids, rows.Err()
 }
 
 // PruneOldEventDecisions removes event decision rows older than cutoffISO.

@@ -50,6 +50,7 @@ function buildModelsAndRoutingPayload(cfg: AssistantConfig, form: SettingsFormSt
       decision: form.decisionModel.trim(),
       observer: form.observerModel.trim(),
       reflector: form.observerModel.trim(),
+      ui: form.uiModel.trim(),
     },
     routing: {
       ...routing,

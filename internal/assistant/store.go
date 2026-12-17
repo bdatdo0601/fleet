@@ -329,6 +329,7 @@ CREATE TABLE IF NOT EXISTS assistant_digest_items (
   briefing_group_label TEXT NOT NULL DEFAULT '',
   briefing_urgency         TEXT NOT NULL DEFAULT '',
   briefing_expires_at      TEXT NOT NULL DEFAULT '',
+  briefing_expiry_condition TEXT NOT NULL DEFAULT '',
   briefing_line            TEXT NOT NULL DEFAULT '',
   briefing_suggested_action TEXT NOT NULL DEFAULT '',
   briefing_next_check_at   TEXT NOT NULL DEFAULT '',
@@ -707,6 +708,7 @@ func runV2SchemaMigrations(db *sql.DB) error {
 	for _, fn := range []func(*sql.DB) error{
 		migrateTopicsSchema,
 		migrateDigestSchema,
+		migrateBriefingLinksAndCleanup,
 		migrateOutboxSchema,
 		migrateRunsSchema,
 		migrateEventDecisionsSchema,

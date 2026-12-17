@@ -992,7 +992,7 @@ func (e *Engine) dispatchExternalMCPTool(ctx context.Context, name string, args 
 		if err := e.checkToolHITL(tctx, "external", name, fmt.Sprintf("Execute external MCP tool %s", name), cmp.Or(rawArgs, "{}")); err != nil {
 			return nil, err
 		}
-	} else if dec := e.EvaluateHITL(tctx.Config, tctx, "external", name); dec.Action == hitlActionDeny || dec.Rule == hitlActionAsk {
+	} else if dec := e.EvaluateHITL(tctx.Config, tctx, "external", name); dec.Action == hitlActionDeny || externalHITLPolicyAsks(tctx) {
 		if err := e.checkToolHITL(tctx, "external", name, fmt.Sprintf("Execute external MCP tool %s", name), cmp.Or(rawArgs, "{}")); err != nil {
 			return nil, err
 		}

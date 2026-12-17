@@ -1835,8 +1835,8 @@ func TestNoisyGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
 		{ID: "warn-1", Severity: "warn"},
 		{ID: "err-1", Severity: "error"},
 	})
-	if decs["info-1"].Action != "handled" {
-		t.Fatalf("expected offline fallback for info to be handled, got %q", decs["info-1"].Action)
+	if decs["info-1"].Action != "review" {
+		t.Fatalf("expected offline fallback for info to request review, got %q", decs["info-1"].Action)
 	}
 	if decs["warn-1"].Action != "direct_notify" {
 		t.Fatalf("expected offline fallback for warn to be direct_notify, got %q", decs["warn-1"].Action)

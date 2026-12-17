@@ -101,17 +101,17 @@ func TestTriageTransientRetryBackoffAndSeverityFallback(t *testing.T) {
 		}
 	}
 
-	// Attempt 3 hits retry budget and resolves deterministically by severity: error->investigate, info->handled.
+	// Attempt 3 hits retry budget and resolves deterministically by severity: error->investigate, info->review.
 	st3 := eng.RunTriageSweep(t.Context(), t0.Add(130*time.Second), TriageSweepOptions{Mode: "sweep"})
-	if st3.ReviewedCount != 2 || st3.InvestigatedCount != 1 || st3.HandledCount != 1 {
-		t.Fatalf("attempt 3: expected severity fallback resolution (1 investigate, 1 handled), got %+v", st3)
+	if st3.ReviewedCount != 2 || st3.InvestigatedCount != 1 || st3.DirectNotifiedCount != 1 {
+		t.Fatalf("attempt 3: expected severity fallback resolution (1 investigate, 1 review), got %+v", st3)
 	}
 	if attempts < 3 {
 		t.Fatalf("expected at least 3 LLM attempts before deterministic fallback, got %d", attempts)
 	}
 	gotErrFinal, _ := eng.store.GetDigestItem("dg-retry-err")
 	gotInfoFinal, _ := eng.store.GetDigestItem("dg-retry-info")
-	if gotErrFinal.Status != DigestStatusInvestigating || gotInfoFinal.Status != DigestStatusHandled {
+	if gotErrFinal.Status != DigestStatusInvestigating || gotInfoFinal.Status != DigestStatusNotified || gotInfoFinal.BriefingGroupKey != reviewGroup {
 		t.Fatalf("unexpected final statuses: err=%s info=%s", gotErrFinal.Status, gotInfoFinal.Status)
 	}
 }
@@ -345,5 +345,73 @@ func TestInboxPriorityPoolRetriesAndPruning(t *testing.T) {
 	pruned, pErr := eng.store.PruneOldInboxItems("2025-01-01T00:00:00Z")
 	if pErr != nil || pruned != 1 {
 		t.Fatalf("expected 1 old terminal inbox row pruned, got pruned=%d err=%v", pruned, pErr)
+	}
+}
+
+func TestTriageMaxPendingDigestsRespectsRetryBackoff(t *testing.T) {
+	t.Parallel()
+	var (
+		mu       sync.Mutex
+		attempts int
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		attempts++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"not json"}}]}`))
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Triage.MaxPendingDigests = DefaultTriageMaxPendingDigests
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	for i := range 12 {
+		if _, err := eng.store.UpsertDigestItem(DigestItem{
+			ID:               fmt.Sprintf("dg-storm-%02d", i),
+			Category:         "github",
+			SuggestedChannel: "work",
+			Subject:          fmt.Sprintf("github:org/repo#%d", i),
+			Title:            fmt.Sprintf("Item %d", i),
+			Summary:          "Update",
+			Severity:         "info",
+			Status:           DigestStatusOpen,
+			EventCount:       1,
+			SettleUntil:      formatTimerUTC(t0.Add(-5 * time.Second)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// First sweep hits MaxPendingReached and fails -> arms 60s retry backoff.
+	eng.maybeRunTriageSweep(t.Context(), t0)
+	// Subsequent ticks within 60s must be skipped despite MaxPendingReached=true.
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(2*time.Second))
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(30*time.Second))
+
+	mu.Lock()
+	duringBackoff := attempts
+	mu.Unlock()
+	if duringBackoff != 1 {
+		t.Fatalf("expected 1 LLM attempt during 60s backoff, got %d", duringBackoff)
+	}
+
+	// Once past 60s backoff, maybeRunTriageSweep resumes.
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(61*time.Second))
+	mu.Lock()
+	afterBackoff := attempts
+	mu.Unlock()
+	if afterBackoff != 2 {
+		t.Fatalf("expected 2nd LLM attempt after 60s backoff expired, got %d", afterBackoff)
 	}
 }

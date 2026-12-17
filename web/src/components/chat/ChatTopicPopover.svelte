@@ -18,6 +18,7 @@
     onReply: (message: ChatMessage) => void;
     onMoveTopic: (message: ChatMessage) => void;
     onSplitTopic: (messageId: number) => void;
+    onSetTopicStatus?: (topicId: string, nextStatus: 'done' | 'ongoing') => void;
     onToneChanged: () => void;
   }
 
@@ -30,12 +31,16 @@
     onReply,
     onMoveTopic,
     onSplitTopic,
+    onSetTopicStatus = undefined,
     onToneChanged,
   }: Props = $props();
+
+  const isClosed = $derived(topic.status === 'done' || topic.status === 'archived');
 
   const overrideTone = $derived(loadTopicToneOverride(topic.id));
   const activeTone = $derived(resolveTopicTone(topic.id));
 
+  // WARNING: `topic` can be a getter over parent popover state that `onClose()` nulls; read it before closing.
   const ITEM_BTN_CLS =
     'border-0 bg-transparent text-text text-left px-[10px] py-[6px] rounded-[6px] text-[12.5px] cursor-pointer hover:bg-accent-soft max-[768px]:min-h-10 max-[768px]:flex max-[768px]:items-center';
 </script>
@@ -48,8 +53,9 @@
     type="button"
     class={ITEM_BTN_CLS}
     onclick={() => {
+      const nextFocus = focusedTopicID === topic.id ? '' : topic.id;
       onClose();
-      onToggleFocus(focusedTopicID === topic.id ? '' : topic.id);
+      onToggleFocus(nextFocus);
     }}
   >
     {focusedTopicID === topic.id ? 'Show all messages' : 'Focus this topic'}
@@ -87,6 +93,21 @@
   >
     Split into new topic
   </button>
+  {#if onSetTopicStatus && topic.id}
+    <button
+      type="button"
+      class={ITEM_BTN_CLS}
+      title={isClosed ? 'Mark this topic as ongoing again' : 'Mark this topic as done'}
+      onclick={() => {
+        const topicId = topic.id;
+        const nextStatus = isClosed ? 'ongoing' : 'done';
+        onClose();
+        onSetTopicStatus(topicId, nextStatus);
+      }}
+    >
+      {isClosed ? 'Reopen topic' : '✓ Close topic'}
+    </button>
+  {/if}
   <div class="border-t border-border-subtle mt-1 pt-[6px] px-[6px] pb-1 flex flex-col gap-[6px]">
     <div class="flex items-center justify-between gap-2">
       <span class="text-xs text-text-soft">Topic color</span>

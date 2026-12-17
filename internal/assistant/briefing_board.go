@@ -37,27 +37,35 @@ func computeBriefingNextCheckAt(now time.Time, checkCount int, briefingState str
 
 // LiveBriefingItem represents one active card on the real-time Briefing drawer board.
 type LiveBriefingItem struct {
-	DigestID           string `json:"digest_id"`
-	Category           string `json:"category"`
-	Severity           string `json:"severity"`
-	Subject            string `json:"subject,omitempty"`
-	Title              string `json:"title"`
-	BriefLine          string `json:"brief_line,omitempty"`
-	Summary            string `json:"summary,omitempty"`
-	SuggestedAction    string `json:"suggested_action,omitempty"`
-	BriefingState      string `json:"briefing_state,omitempty"`
-	ChannelID          string `json:"channel_id"`
-	GroupKey           string `json:"group_key"`
-	GroupLabel         string `json:"group_label"`
-	Urgency            string `json:"urgency"`
-	IgnoreItemTarget   string `json:"ignore_item_target,omitempty"`
-	IgnoreSourceTarget string `json:"ignore_source_target,omitempty"`
-	TriageNote         string `json:"triage_note,omitempty"`
-	EventCount         int    `json:"event_count"`
-	CheckCount         int    `json:"check_count,omitempty"`
-	NextCheckAt        string `json:"next_check_at,omitempty"`
-	CreatedAt          string `json:"created_at"`
-	UpdatedAt          string `json:"updated_at"`
+	DigestID           string                `json:"digest_id"`
+	Category           string                `json:"category"`
+	Severity           string                `json:"severity"`
+	Subject            string                `json:"subject,omitempty"`
+	TraceKey           string                `json:"trace_key,omitempty"`
+	Status             string                `json:"status,omitempty"`
+	TopicID            string                `json:"topic_id,omitempty"`
+	TopicSlug          string                `json:"topic_slug,omitempty"`
+	LinkedTopics       []BriefingLinkedTopic `json:"linked_topics,omitempty"`
+	Title              string                `json:"title"`
+	BriefLine          string                `json:"brief_line,omitempty"`
+	Summary            string                `json:"summary,omitempty"`
+	SuggestedAction    string                `json:"suggested_action,omitempty"`
+	BriefingState      string                `json:"briefing_state,omitempty"`
+	ChannelID          string                `json:"channel_id"`
+	GroupKey           string                `json:"group_key"`
+	GroupLabel         string                `json:"group_label"`
+	Urgency            string                `json:"urgency"`
+	IgnoreStreamTarget string                `json:"ignore_stream_target,omitempty"`
+	IgnoreItemTarget   string                `json:"ignore_item_target,omitempty"`
+	IgnoreSourceTarget string                `json:"ignore_source_target,omitempty"`
+	TriageNote         string                `json:"triage_note,omitempty"`
+	EventCount         int                   `json:"event_count"`
+	CheckCount         int                   `json:"check_count,omitempty"`
+	NextCheckAt        string                `json:"next_check_at,omitempty"`
+	ExpiresAt          string                `json:"expires_at,omitempty"`
+	ExpiryCondition    string                `json:"expiry_condition,omitempty"`
+	CreatedAt          string                `json:"created_at"`
+	UpdatedAt          string                `json:"updated_at"`
 }
 
 // LiveBriefingCounts summarizes the active Live Briefing drawer and deferred backlog.
@@ -70,9 +78,11 @@ type LiveBriefingCounts struct {
 
 // LiveBriefingBoard is the snapshot returned by GET /v1/assistant/briefing.
 type LiveBriefingBoard struct {
+	Morning       []string           `json:"morning,omitempty"`
 	Items         []LiveBriefingItem `json:"items"`
 	Counts        LiveBriefingCounts `json:"counts"`
 	MaxItems      int                `json:"max_items"`
+	FYITTLHours   int                `json:"fyi_ttl_hours,omitempty"`
 	RecheckPolicy string             `json:"recheck_policy"`
 	LastSweepAt   string             `json:"last_sweep_at,omitempty"`
 }
@@ -117,7 +127,11 @@ func (s *Store) SupersedeBriefingBySubject(category, subject, keepID, nowISO str
 		     read_source = 'briefing_superseded',
 		     disposition_reason = 'briefing_superseded',
 		     updated_at = ?
-		 WHERE status = 'notified' AND escalated_topic_id = '' AND category = ? AND subject = ? AND id != ?`,
+		 WHERE status = 'notified' AND escalated_topic_id = ''
+		   AND NOT EXISTS (SELECT 1 FROM assistant_briefing_topics bt WHERE bt.digest_id = assistant_digest_items.id)
+		   AND category = ? AND subject = ? AND id != ?
+		     AND briefing_state != 'needs_input' AND briefing_urgency != 'action'
+		     AND disposition_reason NOT IN ('topic_followup','triage_review')`,
 		ts, ts, cat, subj, strings.TrimSpace(keepID),
 	)
 	if err != nil {
@@ -125,12 +139,6 @@ func (s *Store) SupersedeBriefingBySubject(category, subject, keepID, nowISO str
 	}
 	n, _ := res.RowsAffected()
 	return int(n), nil
-}
-
-// PruneLiveBriefingBoard preserves unresolved active briefing items instead of auto-closing them on wall-clock TTL.
-// Resolution is driven deterministically by event-stream signals, active background rechecks, or user clear actions.
-func (s *Store) PruneLiveBriefingBoard(_ time.Time) (int, error) {
-	return 0, nil
 }
 
 // SetBriefingNextCheckAt updates briefing_next_check_at for the specified digest IDs.
@@ -168,13 +176,15 @@ func (s *Store) ListDueBriefingRecheckItems(nowISO string, limit int) ([]DigestI
 	return queryStoreRows(s, scanDigestItem,
 		`SELECT `+digestSelectCols+` FROM assistant_digest_items
 		 WHERE status = 'notified' AND escalated_topic_id = ''
+		   AND NOT EXISTS (SELECT 1 FROM assistant_briefing_topics bt WHERE bt.digest_id = assistant_digest_items.id)
+		   AND (briefing_urgency = 'action' OR lower(severity) IN ('critical', 'error', 'warn') OR briefing_expires_at = '' OR briefing_expires_at > ?)
 		   AND (briefing_line = '' OR briefing_next_check_at = '' OR briefing_next_check_at <= ?)
 		 ORDER BY
 		   CASE WHEN briefing_line = '' THEN 0 ELSE 1 END ASC,
 		   CASE WHEN briefing_urgency = 'action' OR lower(severity) IN ('critical', 'error', 'warn') THEN 0 ELSE 1 END ASC,
 		   updated_at DESC
 		 LIMIT ?`,
-		cleanNow, limit,
+		cleanNow, cleanNow, limit,
 	)
 }
 
@@ -236,15 +246,21 @@ func (d DigestItem) DigestIDOrID() string {
 
 // AutoResolveActiveBriefingItems deterministically closes active notified briefing cards matched by an incoming resolution signal.
 func (s *Store) AutoResolveActiveBriefingItems(match func(DigestItem) bool, reason, note, nowISO string) (int, error) {
+	ids, err := s.AutoResolveActiveBriefingItemsReturningIDs(match, reason, note, nowISO)
+	return len(ids), err
+}
+
+// AutoResolveActiveBriefingItemsReturningIDs closes matched active briefing cards and returns their digest IDs.
+func (s *Store) AutoResolveActiveBriefingItemsReturningIDs(match func(DigestItem) bool, reason, note, nowISO string) ([]string, error) {
 	if s == nil || s.db == nil || match == nil {
-		return 0, nil
+		return nil, nil
 	}
 	active, err := s.ListLiveBriefingItems(50)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	ts := cmp.Or(strings.TrimSpace(nowISO), formatTimerUTC(time.Now().UTC()))
-	resolved := 0
+	var resolved []string
 	for _, it := range active {
 		if !match(it) {
 			continue
@@ -257,20 +273,39 @@ func (s *Store) AutoResolveActiveBriefingItems(match func(DigestItem) bool, reas
 			DispositionReason:  cmp.Or(strings.TrimSpace(reason), "briefing_auto_resolved"),
 			NowISO:             ts,
 		}); cErr == nil && committed {
-			resolved++
+			resolved = append(resolved, it.ID)
 		}
 	}
 	return resolved, nil
 }
 
-// ListLiveBriefingItems returns active notified digest items ordered action-first, then newest updated.
+const liveBriefingWhereClause = `(
+	(status = 'notified' AND disposition_reason = 'topic_followup') OR
+	(status = 'notified' AND escalated_topic_id = ''
+	 AND NOT EXISTS (SELECT 1 FROM assistant_briefing_topics bt WHERE bt.digest_id = assistant_digest_items.id))
+	OR (status IN ('notified', 'investigating')
+	 AND (briefing_line != ''
+	      OR read_source IN ('open_thread', 'briefing_reply', 'reply_split', 'escalate')
+	      OR disposition_reason IN ('user_open_thread', 'user_briefing_reply'))
+	 AND (EXISTS (
+	        SELECT 1 FROM assistant_briefing_topics bt
+	        JOIN assistant_topics t ON t.id = bt.topic_id
+	        WHERE bt.digest_id = assistant_digest_items.id AND t.status = 'ongoing'
+	      )
+	      OR (escalated_topic_id != '' AND EXISTS (
+	        SELECT 1 FROM assistant_topics t
+	        WHERE t.id = assistant_digest_items.escalated_topic_id AND t.status = 'ongoing'
+	      ))))
+)`
+
+// ListLiveBriefingItems returns active notified digest items (and investigating items with ongoing linked topics) ordered action-first, then newest updated.
 func (s *Store) ListLiveBriefingItems(limit int) ([]DigestItem, error) {
 	if limit <= 0 || limit > 50 {
 		limit = briefingBoardMaxItems
 	}
 	return queryStoreRows(s, scanDigestItem,
 		`SELECT `+digestSelectCols+` FROM assistant_digest_items
-		 WHERE status = 'notified' AND escalated_topic_id = ''
+		 WHERE `+liveBriefingWhereClause+`
 		 ORDER BY
 		   CASE WHEN lower(severity) IN ('critical', 'error') THEN 0 WHEN briefing_urgency = 'action' OR lower(severity) = 'warn' THEN 1 ELSE 2 END ASC,
 		   updated_at DESC,
@@ -282,80 +317,83 @@ func (s *Store) ListLiveBriefingItems(limit int) ([]DigestItem, error) {
 
 // ClearLiveBriefingItems clears active briefing items for scope ("fyi", "group", or "all").
 func (s *Store) ClearLiveBriefingItems(scope, groupKey, nowISO string) (int, error) {
+	ids, err := s.ClearLiveBriefingItemsReturningIDs(scope, groupKey, nowISO)
+	return len(ids), err
+}
+
+func listClearableLiveBriefingItemsLocked(db *sql.DB) ([]DigestItem, error) {
+	rows, qErr := db.Query(`SELECT ` + digestSelectCols + ` FROM assistant_digest_items WHERE ` + liveBriefingWhereClause)
+	if qErr != nil {
+		return nil, qErr
+	}
+	defer func() { _ = rows.Close() }()
+	var items []DigestItem
+	for rows.Next() {
+		it, sErr := scanDigestItem(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
+// ClearLiveBriefingItemsReturningIDs clears active briefing items matching scope and returns cleared digest IDs.
+func (s *Store) ClearLiveBriefingItemsReturningIDs(scope, groupKey, nowISO string) ([]string, error) {
 	if s == nil {
-		return 0, nil
+		return nil, nil
 	}
 	ts := cmp.Or(strings.TrimSpace(nowISO), formatTimerUTC(time.Now().UTC()))
 	cleanScope := strings.ToLower(strings.TrimSpace(scope))
 	cleanGroup := strings.TrimSpace(groupKey)
 
-	query := `UPDATE assistant_digest_items
-		SET status = 'handled',
-		    read_at = CASE WHEN read_at = '' THEN ? ELSE read_at END,
-		    read_source = 'briefing_clear',
-		    disposition_reason = 'user_briefing_clear',
-		    updated_at = ?
-		WHERE status = 'notified' AND escalated_topic_id = ''`
-	args := []any{ts, ts}
-	if cleanScope == "fyi" {
-		query += ` AND briefing_urgency != 'action' AND lower(severity) NOT IN ('critical', 'error', 'warn')`
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
-		return 0, errors.New("assistant store is closed")
+		return nil, errors.New("assistant store is closed")
 	}
-	if cleanScope == "group" {
-		return clearGroupLiveBriefingItemsLocked(s.db, cleanGroup, ts)
+	liveItems, lErr := listClearableLiveBriefingItemsLocked(s.db)
+	if lErr != nil {
+		return nil, lErr
 	}
-	res, err := s.db.Exec(query, args...)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return int(n), nil
-}
-
-func clearGroupLiveBriefingItemsLocked(db *sql.DB, cleanGroup, ts string) (int, error) {
-	if cleanGroup == "" {
-		return 0, nil
-	}
-	rows, qErr := db.Query(`SELECT ` + digestSelectCols + ` FROM assistant_digest_items WHERE status = 'notified' AND escalated_topic_id = ''`)
-	if qErr != nil {
-		return 0, qErr
-	}
-	defer func() { _ = rows.Close() }()
 	var ids []string
-	for rows.Next() {
-		it, sErr := scanDigestItem(rows)
-		if sErr != nil {
-			return 0, sErr
+	for _, it := range liveItems {
+		switch cleanScope {
+		case "fyi":
+			if isDigestItemBriefingAction(it) || strings.EqualFold(strings.TrimSpace(it.BriefingUrgency), "action") {
+				continue
+			}
+		case "group":
+			if cleanGroup == "" {
+				continue
+			}
+			rawGK := strings.TrimSpace(it.BriefingGroupKey)
+			canonGK := normalizeBriefingBoardGroupKey(rawGK, it)
+			if !strings.EqualFold(canonGK, cleanGroup) &&
+				!strings.EqualFold(rawGK, cleanGroup) &&
+				(rawGK != "" || !strings.EqualFold(strings.TrimSpace(it.Category), cleanGroup)) {
+				continue
+			}
 		}
-		rawGK := strings.TrimSpace(it.BriefingGroupKey)
-		canonGK := normalizeBriefingBoardGroupKey(rawGK, it)
-		if strings.EqualFold(canonGK, cleanGroup) ||
-			strings.EqualFold(rawGK, cleanGroup) ||
-			(rawGK == "" && strings.EqualFold(strings.TrimSpace(it.Category), cleanGroup)) {
-			ids = append(ids, it.ID)
-		}
+		ids = append(ids, it.ID)
 	}
-	if rErr := rows.Err(); rErr != nil {
-		return 0, rErr
-	}
-	cleared := 0
+
+	var cleared []string
 	for _, id := range ids {
-		if _, execErr := db.Exec(
+		res, execErr := s.db.Exec(
 			`UPDATE assistant_digest_items
 			 SET status = 'handled',
 			     read_at = CASE WHEN read_at = '' THEN ? ELSE read_at END,
 			     read_source = 'briefing_clear',
 			     disposition_reason = 'user_briefing_clear',
 			     updated_at = ?
-			 WHERE id = ? AND status = 'notified'`,
+			 WHERE id = ? AND status IN ('notified', 'investigating')`,
 			ts, ts, id,
-		); execErr == nil {
-			cleared++
+		)
+		if execErr == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				cleared = append(cleared, id)
+			}
 		}
 	}
 	return cleared, nil
@@ -428,15 +466,26 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 	} else if existingUrg := strings.ToLower(strings.TrimSpace(it.BriefingUrgency)); existingUrg != "" {
 		urg = existingUrg
 	}
+	if it.BriefingGroupKey == reviewGroup {
+		gk, gl = reviewGroup, "Needs review"
+	}
 	itemTarget, sourceTarget := deriveDigestIgnorePreviewTargets(it)
 	chID := normalizeDigestChannel(cmp.Or(it.EscalatedChannel, it.SuggestedChannel))
 	title := cmp.Or(it.Title, it.ID)
 	briefLine := deriveBriefLineFallback(normItem, gl)
+	var expiresAt, expiryCond string
+	if urg != "action" && strings.TrimSpace(it.EscalatedTopicID) == "" {
+		expiresAt = resolveDigestItemBriefingExpiry(it, now)
+		expiryCond = strings.TrimSpace(it.BriefingExpiryCondition)
+	}
 	return LiveBriefingItem{
 		DigestID:           it.ID,
 		Category:           normCat,
 		Severity:           cmp.Or(it.Severity, "info"),
 		Subject:            it.Subject,
+		TraceKey:           it.TraceKey,
+		Status:             it.Status,
+		TopicID:            it.EscalatedTopicID,
 		Title:              title,
 		BriefLine:          briefLine,
 		Summary:            it.Summary,
@@ -448,10 +497,13 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 		Urgency:            urg,
 		IgnoreItemTarget:   itemTarget,
 		IgnoreSourceTarget: sourceTarget,
+		IgnoreStreamTarget: it.IgnoreStreamTarget,
 		TriageNote:         it.TriageNote,
 		EventCount:         max(it.EventCount, 1),
 		CheckCount:         it.BriefingCheckCount,
 		NextCheckAt:        resolveDigestItemNextCheckAt(it, now),
+		ExpiresAt:          expiresAt,
+		ExpiryCondition:    expiryCond,
 		CreatedAt:          it.CreatedAt,
 		UpdatedAt:          it.UpdatedAt,
 	}
@@ -462,6 +514,7 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	board := LiveBriefingBoard{
 		Items:         []LiveBriefingItem{},
 		MaxItems:      briefingBoardMaxItems,
+		FYITTLHours:   briefingFYIDefaultTTLHours,
 		RecheckPolicy: "active",
 	}
 	if e == nil || e.store == nil {
@@ -470,15 +523,30 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	e.PruneLiveBriefingBoard(now)
 	raw, err := e.store.ListLiveBriefingItems(briefingBoardMaxItems)
 	if err != nil {
 		return board, err
 	}
 	raw = e.enrichBriefingSlackDisplayNames(context.Background(), raw)
+	rawIDs := make([]string, 0, len(raw))
+	for _, it := range raw {
+		rawIDs = append(rawIDs, it.ID)
+	}
+	linkedByDigest, _ := e.store.ListLinkedTopicsForBriefings(rawIDs)
 	items := make([]LiveBriefingItem, 0, len(raw))
 	var counts LiveBriefingCounts
 	for _, it := range raw {
 		entry := buildLiveBriefingItem(it, now)
+		if it.DispositionReason == "topic_followup" {
+			entry.TopicID = ""
+		} else if linked := linkedByDigest[it.ID]; len(linked) > 0 {
+			entry.LinkedTopics = linked
+			entry.TopicID = linked[0].TopicID
+			entry.TopicSlug = linked[0].Slug
+			entry.ExpiresAt = ""
+			entry.ExpiryCondition = ""
+		}
 		items = append(items, entry)
 		counts.Total++
 		if entry.Urgency == "action" {
@@ -489,6 +557,7 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	}
 	counts.Deferred = e.store.countActiveDeferredDigestItems(formatTimerUTC(now.UTC()))
 	board.Items = items
+	board.Morning = morningCatchUp(e.Config().Events, items, now)
 	board.Counts = counts
 	board.LastSweepAt = e.GetTriageStatus().LastRunAt
 	return board, nil
@@ -509,10 +578,14 @@ func (e *Engine) ClearLiveBriefingBoard(scope, groupKey string) (int, LiveBriefi
 		return 0, LiveBriefingBoard{}, errors.New("assistant store unavailable")
 	}
 	now := time.Now().UTC()
-	cleared, err := e.store.ClearLiveBriefingItems(scope, groupKey, formatTimerUTC(now))
+	clearedIDs, err := e.store.ClearLiveBriefingItemsReturningIDs(scope, groupKey, formatTimerUTC(now))
 	if err != nil {
 		return 0, LiveBriefingBoard{}, err
 	}
+	for _, id := range clearedIDs {
+		e.closeLinkedTopicsForDigest(context.Background(), id)
+	}
+	cleared := len(clearedIDs)
 	if cleared > 0 {
 		e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "briefing_clear", "scope": scope, "count": cleared}})
 		e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing_cleared", "scope": scope, "count": cleared}})

@@ -280,4 +280,84 @@ describe('cross-channel optimistic send & confirmed message filtering', () => {
     const renderedB = buildMergedMessages([], [optA, optB], '', 'ch-b');
     expect(renderedB.map((m) => m._clientID)).toEqual(['opt-b']);
   });
+
+  it('hides done and archived topic messages from All messages view while keeping them focused or in #events', () => {
+    const ongoingMsg: ChatMessage = {
+      id: 1,
+      channel_id: 'general',
+      topic_id: 'top-ongoing',
+      role: 'user',
+      content: 'Ongoing message',
+      created_at: '2026-12-11T10:00:00Z',
+    };
+
+    const doneMsg: ChatMessage = {
+      id: 2,
+      channel_id: 'general',
+      topic_id: 'top-done',
+      role: 'user',
+      content: 'Done message',
+      created_at: '2026-12-11T10:01:00Z',
+    };
+
+    const archivedMsg: ChatMessage = {
+      id: 3,
+      channel_id: 'general',
+      topic_id: 'top-archived',
+      role: 'user',
+      content: 'Archived message',
+      created_at: '2026-12-11T10:02:00Z',
+    };
+
+    const topicMap = new Map([
+      [
+        'top-ongoing',
+        {
+          id: 'top-ongoing',
+          channel_id: 'general',
+          slug: 'open',
+          title: 'Open',
+          status: 'ongoing',
+        },
+      ],
+      [
+        'top-done',
+        { id: 'top-done', channel_id: 'general', slug: 'done', title: 'Done', status: 'done' },
+      ],
+      [
+        'top-archived',
+        {
+          id: 'top-archived',
+          channel_id: 'general',
+          slug: 'arch',
+          title: 'Arch',
+          status: 'archived',
+        },
+      ],
+    ]);
+
+    const allView = buildMergedMessages(
+      [ongoingMsg, doneMsg, archivedMsg],
+      [],
+      '',
+      'general',
+      topicMap
+    );
+
+    expect(allView.map((m) => m.id)).toEqual([1]);
+
+    const focusedDone = buildMergedMessages(
+      [ongoingMsg, doneMsg],
+      [],
+      'top-done',
+      'general',
+      topicMap
+    );
+
+    expect(focusedDone.map((m) => m.id)).toContain(2);
+
+    const eventsView = buildMergedMessages([ongoingMsg, doneMsg], [], '', 'events', topicMap);
+
+    expect(eventsView.map((m) => m.id)).toEqual([1, 2]);
+  });
 });

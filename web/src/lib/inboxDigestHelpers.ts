@@ -39,6 +39,10 @@ export interface DigestActionToastOpts {
 }
 
 function ignoreEventsToastMessage(scope: DigestIgnoreScope | undefined, hours: number) {
+  if (scope?.startsWith('stream:')) {
+    return `Muted ${scope.slice(7)}${hours ? ` for ${hours}h` : ' until unmuted'}`;
+  }
+
   if (scope === 'item') {
     return hours > 0 ? `Muted this item for ${hours}h` : 'Muted this item forever';
   }
@@ -102,6 +106,7 @@ export function postDigestAction(
     scope?: DigestIgnoreScope;
     waitFor?: string;
     onTimeout?: string;
+    forceNewTopic?: boolean;
   } = {}
 ) {
   return api<DigestActionResponse>(
@@ -116,6 +121,7 @@ export function postDigestAction(
       scope: opts.scope,
       wait_for: opts.waitFor,
       on_timeout: opts.onTimeout,
+      force_new_topic: opts.forceNewTopic ? true : undefined,
     }
   );
 }

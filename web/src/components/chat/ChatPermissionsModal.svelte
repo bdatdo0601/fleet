@@ -70,6 +70,7 @@
 
   const activeData = $derived(dataProp !== undefined ? dataProp : loadedData);
   const untrustedAllow = $derived(Boolean(activeData?.untrusted_allow_network));
+  const ownerHostExec = $derived(Boolean(activeData?.owner_host_exec));
 
   const scorecard = $derived<HITLScorecardConfig>(
     activeData?.hitl_scorecard ??
@@ -179,6 +180,23 @@
     try {
       await api("PUT", "/v1/assistant/permissions/untrusted-network", { allow });
       appStore.toast(`Untrusted event network ${allow ? "enabled" : "disabled"}`, "ok");
+      await reload();
+      notifyChanged();
+    } catch (err) {
+      handleError(err instanceof Error ? err : new Error(readErrorMessage(err, "Action failed")));
+    }
+  }
+
+  async function toggleOwnerHostExec(allow: boolean) {
+    if (handlersProp?.onToggleOwnerHostExec) {
+      await handlersProp.onToggleOwnerHostExec(allow);
+
+      return;
+    }
+
+    try {
+      await api("PUT", "/v1/assistant/permissions/owner-host-exec", { allow });
+      appStore.toast(`Owner host exec ${allow ? "enabled" : "disabled"}`, "ok");
       await reload();
       notifyChanged();
     } catch (err) {
@@ -457,12 +475,14 @@
           {activeTab}
           {assistantUser}
           {untrustedAllow}
+          {ownerHostExec}
           {scorecard}
           {pathStatuses}
           {activeGrants}
           onGrantPathACL={grantPathACL}
           onRevokePathACL={(path) => void revokePathACL(path)}
           onToggleUntrustedNetwork={(allow) => void toggleUntrustedNetwork(allow)}
+          onToggleOwnerHostExec={(allow) => void toggleOwnerHostExec(allow)}
           onUpdateScorecard={updateScorecard}
           onRevokeGrant={(g) => void revokeGrant(g)}
         />

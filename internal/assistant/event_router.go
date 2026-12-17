@@ -14,7 +14,10 @@ import (
 	"github.com/bdatdo0601/fleet/internal/events"
 )
 
-const handoffIdleSuppressWindow = 30 * time.Second
+const (
+	handoffIdleSuppressWindow  = 30 * time.Second
+	metaKeyWaitingAgentAlerted = "waiting_agent_alerted_v1"
+)
 
 func (e *Engine) handleFilterStreamIngress(ctx context.Context, ec *EventContext) error {
 	ev := ec.Event
@@ -321,7 +324,7 @@ func (e *Engine) decideIngressOutcome(cfg EventsConfig, ev events.Event, now tim
 	return IngressSinkDigest, defaultCh, "", "", "", "default_digest"
 }
 
-func (e *Engine) executeIngressEscalate(_ context.Context, _ Config, ec *EventContext) (int64, string, error) {
+func (e *Engine) executeIngressEscalate(ctx context.Context, _ Config, ec *EventContext) (int64, string, error) {
 	ev := ec.Event
 	chID := cmp.Or(strings.TrimSpace(ec.ChannelID), "general")
 	if chID == "events" {
@@ -338,7 +341,7 @@ func (e *Engine) executeIngressEscalate(_ context.Context, _ Config, ec *EventCo
 	if strings.HasPrefix(ec.Reason, "ingress_rule:") {
 		actorType = ActorTypeRule
 	}
-	inboxID, topicID, enqErr := e.enqueueEventTurnWithProvenance(ev, chID, "", ec.Trusted, ec.UntrustedRefs, ec.Reason, actorType)
+	inboxID, topicID, enqErr := e.enqueueEventTurnWithProvenance(ctx, ev, chID, "", ec.Trusted, ec.UntrustedRefs, ec.Reason, actorType)
 	if enqErr != nil {
 		return 0, "", enqErr
 	}
@@ -411,6 +414,7 @@ func (e *Engine) findTopicBySessionRef(ch Channel, refs ...string) string {
 		return ""
 	}
 	var doneFallback string
+	reopenSince := formatTimerUTC(time.Now().UTC().Add(-triageTopicReopenWindow))
 	for _, t := range topics {
 		if t.Status == TopicStatusArchived {
 			continue
@@ -428,12 +432,31 @@ func (e *Engine) findTopicBySessionRef(ch Channel, refs ...string) string {
 		if t.Status == TopicStatusOngoing {
 			return t.ID
 		}
-		if doneFallback == "" {
+		if doneFallback == "" && t.UpdatedAt >= reopenSince {
 			doneFallback = t.ID
 		}
 	}
 	if doneFallback != "" {
 		return e.resumeTopicByID(ch, doneFallback)
+	}
+	return ""
+}
+
+func (e *Engine) resumeRecentOrOngoingTopicByID(ch Channel, topicID string, now time.Time) string {
+	cleanID := strings.TrimSpace(topicID)
+	if cleanID == "" || e.store == nil {
+		return ""
+	}
+	t, err := e.store.GetTopic(cleanID)
+	if err != nil || t == nil || t.ChannelID != ch.ID || t.ContextEpoch != ch.ContextEpoch || t.Status == TopicStatusArchived {
+		return ""
+	}
+	if t.Status == TopicStatusOngoing {
+		return t.ID
+	}
+	reopenSince := formatTimerUTC(now.UTC().Add(-triageTopicReopenWindow))
+	if t.UpdatedAt >= reopenSince {
+		return e.resumeTopicByID(ch, cleanID)
 	}
 	return ""
 }
@@ -472,7 +495,7 @@ func (e *Engine) resolveEventTopicID(ch Channel, ev events.Event) string {
 			return tid
 		}
 		if sid != "" {
-			if tid := e.resumeTopicByID(ch, e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, sid)); tid != "" {
+			if tid := e.resumeRecentOrOngoingTopicByID(ch, e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, sid), time.Now()); tid != "" {
 				return tid
 			}
 		}
@@ -487,7 +510,7 @@ func (e *Engine) resolveEventTopicID(ch Channel, ev events.Event) string {
 			}
 		}
 		if isSpecificTopicSubject(subj) {
-			return e.resumeTopicByID(ch, e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, subj))
+			return e.resumeRecentOrOngoingTopicByID(ch, e.store.FindTopicByMessageSubstring(ch.ID, ch.ContextEpoch, subj), time.Now())
 		}
 		return ""
 	}
@@ -549,7 +572,7 @@ func resolveEventInboxSource(ev events.Event) (inboxSource, triggerSource string
 	return inboxSource, ""
 }
 
-func (e *Engine) recordEnqueuedEventTurnState(ev events.Event, chID, topicID string) {
+func (e *Engine) recordEnqueuedEventTurnState(ctx context.Context, ev events.Event, chID, topicID string) {
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
 	watchState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
 	if ev.Type == "agent.watch" && sid != "" && (watchState == "waiting_permission" || watchState == "waiting_question") {
@@ -569,7 +592,7 @@ func (e *Engine) recordEnqueuedEventTurnState(ev events.Event, chID, topicID str
 		e.routerMu.Unlock()
 	}
 	if sid != "" && (ev.Type == "agent.handoff" || (ev.Type == "agent.watch" && (watchState == "idle" || watchState == "closed"))) {
-		e.resolveOpenDigestBySession(sid, "Agent handed off or settled", time.Now())
+		e.resolveOpenDigestBySession(ctx, sid, "Agent handed off or settled", time.Now())
 		e.recordSessionHandoff(sid, time.Now())
 	}
 	e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: chID, TopicID: topicID, Data: ev})
@@ -577,6 +600,7 @@ func (e *Engine) recordEnqueuedEventTurnState(ev events.Event, chID, topicID str
 }
 
 func (e *Engine) enqueueEventTurnWithProvenance(
+	ctx context.Context,
 	ev events.Event,
 	targetChannel, preferredTopicID string,
 	trusted bool,
@@ -635,7 +659,7 @@ func (e *Engine) enqueueEventTurnWithProvenance(
 		return 0, topicID, err
 	}
 	if ins {
-		e.recordEnqueuedEventTurnState(ev, chID, topicID)
+		e.recordEnqueuedEventTurnState(ctx, ev, chID, topicID)
 		return inboxEv.ID, topicID, nil
 	}
 	return 0, topicID, nil
@@ -1032,6 +1056,57 @@ func (e *Engine) runEventSweeps(_ context.Context, now time.Time, tickCount int)
 	}
 }
 
+func nowOrNowUTC() time.Time {
+	return time.Now().UTC()
+}
+
+func (e *Engine) ensureWaitingAlertedLoadedLocked() {
+	if e.waitingAlertedLoaded {
+		return
+	}
+	e.waitingAlertedLoaded = true
+	if e.waitingAlerted == nil {
+		e.waitingAlerted = make(map[string]string)
+	}
+	if e.store == nil {
+		return
+	}
+	raw, ok, err := e.store.GetMeta(metaKeyWaitingAgentAlerted)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return
+	}
+	var saved map[string]string
+	if json.Unmarshal([]byte(raw), &saved) == nil {
+		for k, v := range saved {
+			if _, exists := e.waitingAlerted[k]; !exists && v != "" {
+				e.waitingAlerted[k] = v
+			}
+		}
+	}
+}
+
+func (e *Engine) persistWaitingAlertedLocked(now time.Time) {
+	if e.store == nil {
+		return
+	}
+	cutoff := now.UTC().Add(-7 * 24 * time.Hour)
+	pruned := make(map[string]string, len(e.waitingAlerted))
+	for sid, stamp := range e.waitingAlerted {
+		if stamp == "" {
+			continue
+		}
+		if ts := parseStoreTimestampUTC(stamp, time.Time{}); !ts.IsZero() && ts.Before(cutoff) {
+			delete(e.waitingAlerted, sid)
+			continue
+		}
+		pruned[sid] = stamp
+	}
+	raw, err := json.Marshal(pruned)
+	if err == nil {
+		_ = e.store.SetMeta(metaKeyWaitingAgentAlerted, string(raw))
+	}
+}
+
 func (e *Engine) sweepWaitingAgentsFromSnapshots(cfg EventsConfig, snaps []sweepAgentSnapshot, now time.Time) {
 	dwell := time.Duration(max(cfg.WaitingDwellMinutes, 1)) * time.Minute
 	for _, s := range snaps {
@@ -1045,14 +1120,19 @@ func (e *Engine) sweepWaitingAgentsFromSnapshots(cfg EventsConfig, snaps []sweep
 		}
 		stamp := refTimeStr
 		e.routerMu.Lock()
+		e.ensureWaitingAlertedLoadedLocked()
 		prevStamp := e.waitingAlerted[s.SessionID]
 		watchAlertedAt := e.waitingWatchAlerted[s.SessionID]
 		if prevStamp == stamp || (!watchAlertedAt.IsZero() && !watchAlertedAt.Before(refTime.Add(-5*time.Second))) {
-			e.waitingAlerted[s.SessionID] = stamp
+			if e.waitingAlerted[s.SessionID] != stamp {
+				e.waitingAlerted[s.SessionID] = stamp
+				e.persistWaitingAlertedLocked(now)
+			}
 			e.routerMu.Unlock()
 			continue
 		}
 		e.waitingAlerted[s.SessionID] = stamp
+		e.persistWaitingAlertedLocked(now)
 		e.routerMu.Unlock()
 
 		lastAsst := ""

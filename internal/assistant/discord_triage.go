@@ -145,6 +145,7 @@ func (e *Engine) resolveTriageBriefingDeliveryWithGate(
 	channelID, mode, title, preview string,
 	hasUrgent bool,
 	now time.Time,
+	group []resolvedTriageCard,
 ) (NotificationDecision, string, string) {
 	pol := effectiveChannelAlertPolicy(cfg.Events.Alerting, channelID)
 	quietNow := inQuietHours(cfg.Events, now)
@@ -156,16 +157,17 @@ func (e *Engine) resolveTriageBriefingDeliveryWithGate(
 	actorID := "flowchart"
 	if !isBriefingSilent && shouldRunUnifiedNotifyGate(cfg, pol, "event_digest", "", false, hasUrgent) && (title != "" || preview != "") {
 		gate := e.evaluateNotificationGateWithJev(ctx, pol, notificationGateInput{
-			Kind:          NotifyKindTurn,
-			ChannelID:     channelID,
-			ChannelNotes:  pol.Notes,
-			TriggerSource: "event_digest",
-			Title:         title,
-			Preview:       preview,
-			Actionable:    true,
-			TimeSensitive: hasUrgent,
-			QuietHours:    quietNow,
-			WebViewing:    viewingTarget,
+			MutePreference: e.groupMutePreference(group, now),
+			Kind:           NotifyKindTurn,
+			ChannelID:      channelID,
+			ChannelNotes:   pol.Notes,
+			TriggerSource:  "event_digest",
+			Title:          title,
+			Preview:        preview,
+			Actionable:     true,
+			TimeSensitive:  hasUrgent,
+			QuietHours:     quietNow,
+			WebViewing:     viewingTarget,
 		}, now)
 		if gate.Choice != "" {
 			turnAlert = mapSystem1ChoiceToTurnAlert(gate.Choice, gate.Reason)

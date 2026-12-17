@@ -561,6 +561,7 @@ func (e *Engine) forwardPluginWebhook(ctx context.Context, forwardURL string, ra
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for _, h := range []string{
+		"authorization",
 		"x-fleet-source",
 		"x-fleet-event",
 		"x-fleet-delivery",
@@ -568,6 +569,11 @@ func (e *Engine) forwardPluginWebhook(ctx context.Context, forwardURL string, ra
 		"x-github-event",
 		"x-github-delivery",
 		"x-hub-signature-256",
+		"x-goog-channel-id",
+		"x-goog-resource-id",
+		"x-goog-resource-state",
+		"x-goog-message-number",
+		"x-goog-channel-token",
 	} {
 		if v := strings.TrimSpace(headers[h]); v != "" {
 			req.Header.Set(h, v)
