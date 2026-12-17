@@ -1586,7 +1586,7 @@ func TestTriageBriefingGroupingAndScopedActionsAndTopicDefer(t *testing.T) {
 func TestLiveBriefingBoardActivePersistenceAndScopedClear(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	base := time.Now().UTC().Add(-8 * time.Hour).Truncate(time.Minute)
 
 	insertNotified := func(id, cat, subj, title, sev, urg string, updated, nextCheck time.Time) {
 		t.Helper()
@@ -1670,9 +1670,9 @@ func TestTriageDecisionMaxTokensAndTruncatedStrictRejection(t *testing.T) {
 		cards int
 		want  int
 	}{
-		{cards: 1, want: 1600},
-		{cards: 10, want: 1600},
-		{cards: 20, want: 3200},
+		{cards: 1, want: 2400},
+		{cards: 10, want: 2400},
+		{cards: 20, want: 4000},
 		{cards: 40, want: 4096},
 	} {
 		if got := triageDecisionMaxTokens(tc.cards); got != tc.want {
@@ -1716,7 +1716,181 @@ func TestTriageDecisionMaxTokensAndTruncatedStrictRejection(t *testing.T) {
 	gotCalls := httpCalled
 	gotMax := slices.Clone(maxSeen)
 	mu.Unlock()
-	if gotCalls != 2 || len(gotMax) != 2 || gotMax[0] != 1600 || gotMax[1] != 2048 {
-		t.Fatalf("expected CompleteTextStrict retry [1600, 2048], got calls=%d max_tokens=%v", gotCalls, gotMax)
+	if gotCalls != 1 || len(gotMax) != 1 || gotMax[0] != 2400 {
+		t.Fatalf("expected single CompleteTextStrict call at 2400, got calls=%d max_tokens=%v", gotCalls, gotMax)
+	}
+}
+
+func TestBriefingTransientRetryResumesBriefingHeldItemsAndClearsNote(t *testing.T) {
+	t.Parallel()
+	var (
+		mu       sync.Mutex
+		attempts int
+		failMode = true
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		attempts++
+		shouldFail := failMode
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if shouldFail {
+			_, _ = w.Write([]byte(`{"provider":"Amazon Bedrock","choices":[{"finish_reason":"length","message":{"content":"{\"decisions\":[{\"id\":\"dg-brief-held\""}}],"usage":{"prompt_tokens":500,"completion_tokens":3200}}`))
+			return
+		}
+		var decisions []map[string]any
+		if len(req.Messages) > 1 {
+			var payload struct {
+				Cards []struct {
+					ID string `json:"id"`
+				} `json:"cards"`
+			}
+			if json.Unmarshal([]byte(req.Messages[1].Content), &payload) == nil {
+				for _, c := range payload.Cards {
+					decisions = append(decisions, map[string]any{
+						"id":          c.ID,
+						"action":      "handled",
+						"triage_note": "Resolved cleanly on briefing retry",
+					})
+				}
+			}
+		}
+		b, _ := json.Marshal(map[string]any{"decisions": decisions})
+		_, _ = fmt.Fprintf(w, `{"provider":"Amazon Bedrock","choices":[{"finish_reason":"stop","message":{"content":%q}}],"usage":{"prompt_tokens":500,"completion_tokens":120}}`, string(b))
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Models.Fast = "anthropic/claude-haiku-5.5"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 16, 22, 30, 0, 0, time.UTC)
+	holdUntil := formatTimerUTC(t0.Add(20 * time.Hour))
+	if _, err := eng.store.UpsertDigestItem(DigestItem{
+		ID:               "dg-brief-held",
+		Category:         "slack",
+		SuggestedChannel: "work",
+		Subject:          "slack:C1",
+		Title:            "Deferred briefing item",
+		Summary:          "Waiting for scheduled briefing",
+		Severity:         "info",
+		Status:           DigestStatusOpen,
+		EventCount:       1,
+		HoldUntil:        holdUntil,
+		HoldCount:        1,
+		DeferOnTimeout:   "briefing",
+		ReviewedRevision: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Scheduled briefing sweep fails with truncated content -> sets model-specific retry note and arms briefing retry.
+	st1 := eng.RunTriageSweep(t.Context(), t0, TriageSweepOptions{Mode: "briefing", Force: true})
+	if st1.ReviewedCount != 0 || !strings.Contains(st1.LastError, "truncated content") {
+		t.Fatalf("expected deferred briefing failure, got %+v", st1)
+	}
+	heldAfterFail, err := eng.store.GetDigestItem("dg-brief-held")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(heldAfterFail.TriageNote, "anthropic/claude-haiku-5.5") || !strings.Contains(heldAfterFail.TriageNote, "truncated") {
+		t.Fatalf("expected retry note with model and truncation cause, got %q", heldAfterFail.TriageNote)
+	}
+
+	// 2. Within 60s backoff, maybeRunTriageSweep skips retry.
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(30*time.Second))
+	mu.Lock()
+	duringBackoff := attempts
+	mu.Unlock()
+	if duringBackoff != 1 {
+		t.Fatalf("expected 1 HTTP call during backoff, got %d", duringBackoff)
+	}
+
+	// 3. Past 60s backoff, maybeRunTriageSweep retries in briefing mode even though hold_until is still in the future, and clears the retry note.
+	mu.Lock()
+	failMode = false
+	mu.Unlock()
+	eng.maybeRunTriageSweep(t.Context(), t0.Add(61*time.Second))
+
+	gotFinal, err := eng.store.GetDigestItem("dg-brief-held")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotFinal.Status != DigestStatusHandled || gotFinal.TriageNote != "Resolved cleanly on briefing retry" {
+		t.Fatalf("expected held briefing item resolved with cleared retry note, got status=%s note=%q", gotFinal.Status, gotFinal.TriageNote)
+	}
+}
+
+func TestTriageDoesNotRetryNonRetryable4xx(t *testing.T) {
+	t.Parallel()
+	var (
+		mu       sync.Mutex
+		attempts int
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		attempts++
+		mu.Unlock()
+		http.Error(w, `{"error":{"message":"No endpoints found matching your data policy (Zero data retention)"}}`, http.StatusNotFound)
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "03:00"
+	cfg.Events.QuietHoursEnd = "03:01"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	if _, err := eng.store.UpsertDigestItem(DigestItem{
+		ID:               "dg-nonretry-404",
+		Category:         "other",
+		SuggestedChannel: "general",
+		Subject:          "other:zdr",
+		Title:            "ZDR mismatch",
+		Summary:          "Policy mismatch",
+		Severity:         "info",
+		Status:           DigestStatusOpen,
+		EventCount:       1,
+		SettleUntil:      formatTimerUTC(t0.Add(-5 * time.Second)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st := eng.RunTriageSweep(t.Context(), t0, TriageSweepOptions{Mode: "sweep"})
+	mu.Lock()
+	gotAttempts := attempts
+	mu.Unlock()
+	if gotAttempts != 1 {
+		t.Fatalf("expected 1 LLM attempt for non-retryable 404, got %d", gotAttempts)
+	}
+	if st.ReviewedCount != 1 || st.DirectNotifiedCount != 1 {
+		t.Fatalf("expected immediate severity fallback on non-retryable 404, got %+v", st)
+	}
+	got, err := eng.store.GetDigestItem("dg-nonretry-404")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != DigestStatusNotified || strings.Contains(strings.ToLower(got.TriageNote), "retrying") {
+		t.Fatalf("expected non-retryable 404 not to leave retry banner, got status=%s note=%q", got.Status, got.TriageNote)
 	}
 }

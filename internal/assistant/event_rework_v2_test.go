@@ -358,7 +358,8 @@ func TestTriageMaxPendingDigestsRespectsRetryBackoff(t *testing.T) {
 		mu.Lock()
 		attempts++
 		mu.Unlock()
-		http.Error(w, "bad request", http.StatusBadRequest)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"not json"}}]}`))
 	}))
 	defer llmSrv.Close()
 
