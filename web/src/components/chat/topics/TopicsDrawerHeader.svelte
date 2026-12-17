@@ -75,7 +75,7 @@
   }
 </script>
 
-<div class="flex items-center justify-between gap-1 px-2 py-2 border-b border-border">
+<div class="shrink-0 flex items-center justify-between gap-1 px-2 py-2 border-b border-border">
   {#if hasTabs}
     <div
       bind:this={tabList}

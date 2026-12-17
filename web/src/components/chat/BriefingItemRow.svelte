@@ -77,8 +77,8 @@
 
   const containerCls = $derived(
     standalone
-      ? "rounded-[8px] border border-border-subtle bg-surface-2/40 px-2.5 py-2 flex flex-col gap-1.5 min-w-0"
-      : "px-2.5 py-2 flex flex-col gap-1.5 min-w-0 hover:bg-surface-alt/35 transition-colors",
+      ? "rounded-[8px] border border-border-subtle bg-surface-2/40 px-2.5 py-2 flex flex-col gap-1.5 shrink-0 min-w-0"
+      : "px-2.5 py-2 flex flex-col gap-1.5 shrink-0 min-w-0 hover:bg-surface-alt/35 transition-colors",
   );
 
   function closeMenu() {

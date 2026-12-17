@@ -586,4 +586,175 @@ describe('ChatBriefingDrawer', () => {
     await screen.findByText('Artifact ready for rollout.');
     await screen.findByText('Needs manual deploy approval');
   });
+
+  it('keeps briefing cards non-shrinking inside a min-h-0 vertical scroll container', async () => {
+    const now = Date.now();
+    const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    const groupedBoard = {
+      items: [
+        {
+          digest_id: 'lb-scroll-urgent',
+          category: 'github',
+          severity: 'error',
+          subject: 'github:fleet/app#101',
+          title: 'Urgent CI failure on main',
+          brief_line: 'Urgent CI failure on main (#101)',
+          summary: 'Build failed on main.',
+          channel_id: 'work',
+          group_key: 'repo:fleet/app',
+          group_label: 'App',
+          urgency: 'action',
+          event_count: 1,
+          created_at: iso(-20 * 60_000),
+          updated_at: iso(-20 * 60_000),
+        },
+        {
+          digest_id: 'lb-scroll-g1-a',
+          category: 'github',
+          severity: 'warn',
+          subject: 'github:fleet/core#201',
+          title: 'Core PR #201 needs review',
+          brief_line: 'Review Core PR #201',
+          summary: 'Review pending.',
+          channel_id: 'work',
+          group_key: 'repo:fleet/core',
+          group_label: 'Core',
+          urgency: 'action',
+          event_count: 1,
+          created_at: iso(-15 * 60_000),
+          updated_at: iso(-15 * 60_000),
+        },
+        {
+          digest_id: 'lb-scroll-g1-b',
+          category: 'github',
+          severity: 'info',
+          subject: 'github:fleet/core#202',
+          title: 'Core PR #202 merged',
+          brief_line: 'Core PR #202 merged',
+          summary: 'Merged cleanly.',
+          channel_id: 'work',
+          group_key: 'repo:fleet/core',
+          group_label: 'Core',
+          urgency: 'fyi',
+          event_count: 1,
+          created_at: iso(-12 * 60_000),
+          updated_at: iso(-12 * 60_000),
+        },
+        {
+          digest_id: 'lb-scroll-g2-a',
+          category: 'slack',
+          severity: 'info',
+          subject: 'slack:T1:C9:s1',
+          title: 'Slack message in #ops',
+          brief_line: 'Deploy window confirmed in #ops',
+          summary: 'Window starts at 18:00 UTC.',
+          channel_id: 'general',
+          group_key: 'conv:slack:T1:C9',
+          group_label: 'Slack · #ops',
+          urgency: 'fyi',
+          event_count: 1,
+          created_at: iso(-10 * 60_000),
+          updated_at: iso(-10 * 60_000),
+        },
+        {
+          digest_id: 'lb-scroll-g2-b',
+          category: 'slack',
+          severity: 'info',
+          subject: 'slack:T1:C9:s2',
+          title: 'Slack message in #ops',
+          brief_line: 'Canary metrics green in #ops',
+          summary: 'Zero errors observed.',
+          channel_id: 'general',
+          group_key: 'conv:slack:T1:C9',
+          group_label: 'Slack · #ops',
+          urgency: 'fyi',
+          event_count: 1,
+          created_at: iso(-8 * 60_000),
+          updated_at: iso(-8 * 60_000),
+        },
+      ],
+      morning: ['lb-scroll-g1-a'],
+      recently_cleared: [
+        {
+          digest_id: 'dg-scroll-clr-1',
+          category: 'ci',
+          channel_id: 'work',
+          title: 'Nightly build #90',
+          brief_line: 'Nightly build #90 green',
+          resolution_reason: 'All checks passed',
+          resolved_at: iso(-3 * 60_000),
+        },
+      ],
+      counts: { total: 5, action: 2, fyi: 3, deferred: 0 },
+      max_items: 24,
+      recheck_policy: 'active',
+    };
+
+    testServer.use(http.get('/v1/assistant/briefing', () => HttpResponse.json(groupedBoard)));
+
+    const { container } = render(ChatBriefingDrawer, { props: { active: true } });
+
+    await screen.findByText('Urgent CI failure on main (#101)');
+    await screen.findByText('Morning catch-up · 1 overnight');
+    await screen.findByText('Canary metrics green in #ops');
+    await screen.findByRole('button', { name: /Recently auto-cleared \(1\)/ });
+
+    const scrollPane = container.querySelector('div.overflow-y-auto');
+    expect(scrollPane).toBeTruthy();
+
+    for (const cls of [
+      'flex-1',
+      'basis-0',
+      'min-h-0',
+      'min-w-0',
+      'overflow-y-auto',
+      'overflow-x-hidden',
+      'overscroll-contain',
+    ]) {
+      expect(scrollPane?.classList.contains(cls)).toBe(true);
+    }
+
+    const toolbar = scrollPane?.previousElementSibling;
+    expect(toolbar?.classList.contains('shrink-0')).toBe(true);
+
+    const directSections = Array.from(scrollPane?.children ?? []).filter(
+      (el) => el.tagName === 'SECTION'
+    );
+
+    expect(directSections).toHaveLength(5);
+
+    for (const section of directSections) {
+      expect(section.classList.contains('shrink-0')).toBe(true);
+    }
+
+    const groupCards = directSections.filter((el) => el.classList.contains('overflow-hidden'));
+    expect(groupCards).toHaveLength(2);
+
+    const articles = Array.from(container.querySelectorAll('article'));
+    expect(articles).toHaveLength(5);
+
+    for (const article of articles) {
+      expect(article.classList.contains('shrink-0')).toBe(true);
+    }
+
+    cleanup();
+
+    const flatBoard = {
+      items: [groupedBoard.items[3]],
+      counts: { total: 1, action: 0, fyi: 1, deferred: 0 },
+      max_items: 24,
+      recheck_policy: 'active',
+    };
+
+    testServer.use(http.get('/v1/assistant/briefing', () => HttpResponse.json(flatBoard)));
+
+    const { container: flatContainer } = render(ChatBriefingDrawer, { props: { active: true } });
+
+    await screen.findByText('Deploy window confirmed in #ops');
+
+    const flatArticles = Array.from(flatContainer.querySelectorAll('article'));
+    expect(flatArticles).toHaveLength(1);
+    expect(flatArticles[0]?.classList.contains('shrink-0')).toBe(true);
+  });
 });

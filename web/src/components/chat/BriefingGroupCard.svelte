@@ -41,7 +41,7 @@
   const hiddenCount = $derived(Math.max(0, group.items.length - visibleItems.length));
 </script>
 
-<section class="rounded-[10px] border border-border-subtle bg-surface-2/20 overflow-hidden min-w-0">
+<section class="rounded-[10px] border border-border-subtle bg-surface-2/20 overflow-hidden shrink-0 min-w-0">
   <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-surface-alt/35 border-b border-border-subtle/60 min-w-0">
     <button
       type="button"
