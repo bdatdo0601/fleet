@@ -12,6 +12,53 @@ afterEach(() => {
 });
 
 describe('SessionQuickSpawn', () => {
+  it.each([
+    { defaults: [], expected: ['workstation', 'other'] },
+    { defaults: ['laptop', 'workstation'], expected: ['workstation'] },
+  ])(
+    'limits Auto to the machines tracking the selected directory with defaults $defaults',
+    async ({ defaults, expected }) => {
+      const names = ['laptop', 'workstation', 'other'];
+      testServer.use(
+        http.get('/v1/providers', () =>
+          HttpResponse.json({
+            config: { default_devices: defaults },
+            nodes: names.map((device) => ({ device, online: true })),
+          })
+        ),
+        http.get('/v1/devices', () =>
+          HttpResponse.json({ devices: names.map((name) => ({ name })) })
+        ),
+        http.get('/v1/agents/paths', () =>
+          HttpResponse.json({
+            paths: ['workstation', 'other'].map((device) => ({
+              device,
+              path: '/home/user/projects/api',
+              tilde_path: '~/projects/api',
+              repo: 'api',
+            })),
+          })
+        )
+      );
+      render(SessionQuickSpawn, {
+        props: {
+          spawnOpen: true,
+          getStorage: () => localStorage,
+          onMergeDeviceIPs: () => undefined,
+          onClose: () => undefined,
+          onSpawned: () => undefined,
+        },
+      });
+      await fireEvent.click(await screen.findByRole('button', { name: /api.*workstation/ }));
+      const request = mockPostJson('/v1/sessions/spawn', { target_device: 'workstation' });
+      await fireEvent.click(screen.getByRole('button', { name: 'Spawn' }));
+      expect(await request).toMatchObject({
+        repo_path: '~/projects/api',
+        devices: expected,
+      });
+    }
+  );
+
   it('clears prompt and session name after a succeeded spawn while preserving input on failure', async () => {
     let spawnedCount = 0;
 

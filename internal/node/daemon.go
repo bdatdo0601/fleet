@@ -1369,8 +1369,11 @@ func (d *Daemon) execRPCSpawn(ctx context.Context, rawParams json.RawMessage, re
 		resp.CapError = capErr
 	case err != nil:
 		resp.Error = err.Error()
-		if errors.Is(err, session.ErrSessionExists) {
+		switch {
+		case errors.Is(err, session.ErrSessionExists):
 			resp.ErrorStatus = http.StatusConflict
+		case errors.Is(err, session.ErrDirectoryNotFound):
+			resp.ErrorStatus = http.StatusNotFound
 		}
 	default:
 		resp.Result, _ = json.Marshal(res)

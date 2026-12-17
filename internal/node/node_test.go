@@ -1790,3 +1790,21 @@ func TestCodexPermissionRequestDebounce(t *testing.T) {
 		t.Fatalf("expected Claude PermissionRequest to transition immediately, got %q", clState)
 	}
 }
+
+func TestSpawnMissingDirectoryReturnsNotFound(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	d, err := New(Opts{Device: "laptop", APIURL: "http://127.0.0.1:0", ProbeProvidersFn: agents.DefaultProviderProfiles})
+	if err != nil {
+		t.Fatal(err)
+	}
+	params, err := json.Marshal(agents.NodeSpawnParams{
+		Harness: "codex", Backend: agents.BackendRex, Name: "missing-repo", RepoPath: filepath.Join(t.TempDir(), "absent"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := d.dispatchRPC(t.Context(), agents.RPCRequest{Method: agents.RPCNodeSpawn, Params: params})
+	if resp.ErrorStatus != http.StatusNotFound || !strings.Contains(resp.Error, "directory does not exist") {
+		t.Fatalf("expected pre-launch directory failure, got %+v", resp)
+	}
+}

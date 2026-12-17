@@ -68,6 +68,8 @@
 
   const spawnAutoAllowed = $derived(spawnDefaultDevices.length > 0 || spawnDevices.length > 1);
 
+  const autoPool = $derived(spawnDefaultDevices.length ? spawnDefaultDevices : spawnDevices);
+
   const spawnOnlineCount = $derived(
     spawnDevices.filter((dev) => Boolean(spawnNodes.find((n) => n.device === dev && n.online))).length,
   );
@@ -76,7 +78,7 @@
     spawnMeta
       ? buildQuickSpawnRepos(spawnMeta.pathsCatalog, {
           device: selectedDevice,
-          defaultDevices: spawnDefaultDevices,
+          defaultDevices: autoPool,
           deviceConfigs: spawnCfg.devices || {},
         })
       : [],
@@ -111,7 +113,7 @@
       loadedRepoMap,
       legacySavedRepo,
       nextDevice,
-      defaultDevices,
+      autoPool,
     );
     spawnSubmitError = null;
   }
@@ -170,11 +172,10 @@
     getStorage()?.setItem?.(QUICK_SPAWN_DEVICE_STORAGE_KEY, selectedDevice);
 
     const cfg = spawnMeta.provRes.config || {};
-    const defaultDevices = Array.isArray(cfg.default_devices) ? cfg.default_devices : [];
 
     const nextRepos = buildQuickSpawnRepos(spawnMeta.pathsCatalog, {
       device: selectedDevice,
-      defaultDevices,
+      defaultDevices: autoPool,
       deviceConfigs: cfg.devices || {},
     });
 
@@ -211,6 +212,14 @@
     spawnSubmitting = true;
     spawnSubmitError = null;
     const repoPath = repoValue.trim();
+    const repo = spawnRepoSuggestions.find((item) => item.value === repoPath);
+
+    const devices = selectedDevice
+      ? [selectedDevice]
+      : repo
+        ? autoPool.filter((device) => repo.devices.includes(device))
+        : autoPool;
+
     const nextMap = { ...savedRepoMap, [deviceRepoKey(selectedDevice)]: repoPath };
     savedRepoMap = nextMap;
     const store = getStorage();
@@ -228,7 +237,7 @@
           harness: selectedHarness,
           backend: backendValue,
           name: nameValue.trim(),
-          devices: selectedDevice ? [selectedDevice] : [],
+          devices,
           strategy: strategyValue,
           policy: policyValue,
           repo_path: repoPath,
@@ -292,7 +301,7 @@
           </div>
           <div class="flex flex-nowrap gap-[6px] overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden pb-px">
             {#if spawnAutoAllowed}
-              {@const poolCount = spawnDefaultDevices.length || spawnDevices.length}
+              {@const poolCount = autoPool.length}
               <button
                 type="button"
                 class={`inline-flex items-center gap-[6px] flex-none whitespace-nowrap px-[10px] py-[5px] rounded-[8px] border [font:inherit] text-xs cursor-pointer transition-[background-color,border-color,color] duration-140 max-[768px]:min-h-9 ${selectedDevice === "" ? "bg-accent-soft border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] text-text font-semibold" : "border-border-subtle bg-bg text-text-muted font-medium hover:bg-surface-alt hover:border-border-strong hover:text-text"}`}

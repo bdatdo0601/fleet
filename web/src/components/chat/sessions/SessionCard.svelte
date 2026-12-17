@@ -18,6 +18,7 @@
   import type { AgentSession } from "../../../lib/types";
   import { openAgentInspectModal } from "../../agents/AgentInspectModal.svelte";
   import CapErrorBanner from "../../agents/CapErrorBanner.svelte";
+  import SessionDiffStat from "../../agents/SessionDiffStat.svelte";
   import Badge from "../../Badge.svelte";
   import CopyButton from "../../CopyButton.svelte";
   import ChatMarkdown from "../ChatMarkdown.svelte";
@@ -167,15 +168,18 @@
   class={`border rounded-[10px] px-[11px] py-[9px] bg-bg flex flex-col gap-[5px] shrink-0 min-w-0 overflow-hidden ${isWait ? "border-warn" : "border-border-subtle"}`}
   data-session-id={sid}
 >
-  <div class="flex items-center gap-[6px] min-w-0">
-    <span class={sessionStatusDotClass(ag)}></span>
-    <strong class="flex-1 min-w-0 font-semibold text-[13px] truncate">{ag.name || ag.title || sid}</strong>
-    <Badge text={`${ag.harness}:${ag.backend || "rex"}`} variant="neutral" className="flex-none" />
+  <div class="flex flex-wrap items-center gap-[6px] min-w-0">
+    <div class="flex flex-[1_1_8rem] items-center gap-[6px] min-w-0">
+      <span class={sessionStatusDotClass(ag)}></span>
+      <strong class="min-w-0 font-semibold text-[13px] truncate">{ag.name || ag.title || sid}</strong>
+    </div>
+    <SessionDiffStat stat={ag.git_diff_stat} />
     <span class="flex-none text-[11px] text-text-soft">{sessionMetaAgeText(ag)}</span>
   </div>
 
   <div class="text-xs text-text-soft font-mono min-w-0 max-w-full wrap-anywhere break-words">
-    <span>{[ag.device, repoLabel, ag.git_diff_stat].filter(Boolean).join(" · ")}</span>
+    <Badge text={`${ag.harness}:${ag.backend || "rex"}`} variant="neutral" className="flex-none" />
+    <span>{[ag.device, repoLabel].filter(Boolean).join(" · ")}</span>
     {#if isWait}
       <span> · <Badge text={stBadge.label} variant={stBadge.variant} /></span>
     {/if}
