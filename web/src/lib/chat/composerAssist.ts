@@ -301,9 +301,9 @@ export function createComposerAssistController(opts: {
 
   const applySlotOption = (kind: string, option: ComposerOption) => {
     if (kind === 'pick_device') {
-      state.slotOverrides.device = option.value;
+      state.slotOverrides.device = option.value || undefined;
     } else if (kind === 'pick_repo') {
-      state.slotOverrides.repoPath = option.value;
+      state.slotOverrides.repoPath = option.value || undefined;
     } else if (kind === 'pick_peer') {
       state.slotOverrides.peerSessionId = option.value;
       state.slotOverrides.peerHandle = option.label;

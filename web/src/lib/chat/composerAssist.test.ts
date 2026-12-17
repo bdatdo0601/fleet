@@ -190,7 +190,7 @@ describe('composerAssist controller and helpers', () => {
 
         return Promise.resolve();
       },
-      onOpenSpawnModal: (prefill?: { device?: string }) => {
+      onOpenSpawnModal: (_onSpawned: () => void, prefill?: { device?: string }) => {
         events.push(`modal:${prefill?.device || ''}`);
       },
       onToast: (msg: string) => {

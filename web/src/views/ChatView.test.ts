@@ -135,7 +135,8 @@ describe('ChatView integration', () => {
     await fireEvent.input(composerInput, { target: { value: 'Deploy release v2' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
 
-    await screen.findByText('Sending…');
+    await screen.findByRole('button', { name: 'Sending…' });
+    await screen.findByText('Deploy release v2');
     expect(screen.getAllByText('Deploy release v2')).toHaveLength(1);
 
     const userBubble = document.querySelector('[data-role="user"]');

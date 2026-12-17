@@ -1,6 +1,7 @@
 import { type JsonObject, readErrorMessage } from '../decode';
 import {
   type ComposerFastPathHint,
+  type ComposerFastPathResult,
   type ComposerSpawnPrefill,
   executeComposerFastPath,
 } from './composerAssistTypes';
@@ -33,6 +34,7 @@ export function buildWidgetActionPayload(widgetAction?: WidgetActionSelection) {
 }
 
 export interface FastPathDispatchHooks {
+  isStale?: () => boolean;
   channel: string;
   focusedTopicId: string;
   isComposer: boolean;
@@ -51,7 +53,10 @@ export interface FastPathDispatchHooks {
   }) => Promise<void>;
   onCancelRun?: () => Promise<void> | void;
   onOpenSchedules?: () => void;
-  onOpenSpawnModal?: (prefill?: ComposerSpawnPrefill) => void;
+  onOpenSpawnModal?: (
+    onSpawned: () => void,
+    prefill?: ComposerSpawnPrefill
+  ) => Promise<void> | void;
   onClearTopicFocus?: () => Promise<void> | void;
   onToast: (msg: string, level: 'ok' | 'info' | 'warn' | 'error') => void;
 }
@@ -106,8 +111,10 @@ export async function dispatchComposerFastPath(
     return false;
   }
 
+  let res: ComposerFastPathResult;
+
   try {
-    const res = await executeComposerFastPath({
+    res = await executeComposerFastPath({
       channel: ctx.channel,
       topicId: ctx.focusedTopicId || ctx.replyTarget?.topicId || ctx.draft?.assist?.topicId || '',
       forceNewTopic: Boolean(ctx.draft?.assist?.forceNewTopic),
@@ -118,28 +125,38 @@ export async function dispatchComposerFastPath(
       repoPath: fp.repo_path,
       peerSessionId: fp.peer_session_id,
     });
-
-    if (res.handled) {
-      if (ctx.isComposer) {
-        ctx.clearComposerAfterSend();
-      }
-
-      if (res.summary) {
-        ctx.onToast(res.summary, 'ok');
-      }
-
-      await ctx.onLoadChannelData({ forceScrollBottom: true });
-
-      return true;
-    }
-
-    if (res.fallback === 'modal') {
-      ctx.onOpenSpawnModal?.(res.modal_prefill);
-
-      return true;
-    }
   } catch (err) {
+    if (ctx.isStale?.()) {
+      return true;
+    }
+
     ctx.onToast(readErrorMessage(err, 'Fast-path failed; sending to chat'), 'warn');
+
+    return false;
+  }
+
+  if (ctx.isStale?.()) {
+    return true;
+  }
+
+  if (res.handled) {
+    if (ctx.isComposer) {
+      ctx.clearComposerAfterSend();
+    }
+
+    if (res.summary) {
+      ctx.onToast(res.summary, 'ok');
+    }
+
+    await ctx.onLoadChannelData({ forceScrollBottom: true });
+
+    return true;
+  }
+
+  if (res.fallback === 'modal') {
+    await ctx.onOpenSpawnModal?.(ctx.clearComposerAfterSend, res.modal_prefill);
+
+    return true;
   }
 
   return false;
