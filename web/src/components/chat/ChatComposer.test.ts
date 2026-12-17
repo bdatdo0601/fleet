@@ -36,9 +36,9 @@ describe('ChatComposer steering controls', () => {
     await fireEvent.input(textarea, { target: { value: 'check errors only' } });
 
     const steerBtn = await screen.findByRole('button', { name: 'Steer active run' });
-    const queueBtn = await screen.findByRole('button', { name: 'Queue message' });
-
     await fireEvent.click(steerBtn);
+
+    const queueBtn = await screen.findByRole('button', { name: 'Queue message' });
     await fireEvent.click(queueBtn);
 
     expect(sent).toHaveLength(2);
@@ -176,11 +176,53 @@ describe('ChatComposer steering controls', () => {
     await fireEvent.click(screen.getByText('$auth-cleanup'));
     await fireEvent.click(await screen.findByText('+ New topic'));
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Stop active run and send' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Queue message' }));
+    expect(sent.pop()?.assist?.cancelBeforeSend).toBe(false);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Stop active run and send' }));
     expect(sent).toHaveLength(1);
     expect(sent[0]?.assist?.fastPath).toBeUndefined();
     expect(sent[0]?.assist?.cancelBeforeSend).toBe(true);
     expect(sent[0]?.assist?.forceNewTopic).toBe(true);
+  });
+
+  it('locks the draft and rejects repeated shortcuts until a pending send settles', async () => {
+    let finish: () => void = () => undefined;
+
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+
+    let sends = 0;
+
+    render(ChatComposer, {
+      props: {
+        hasActiveRun: true,
+        canSteerActiveRun: true,
+        onCancelRun: () => undefined,
+        onSend: () => {
+          sends += 1;
+
+          return pending;
+        },
+      },
+    });
+
+    const textarea = screen.getByRole('textbox');
+    await fireEvent.input(textarea, { target: { value: 'test' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Steer active run' }));
+    expect(textarea.hasAttribute('readonly')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Sending…' }).matches(':disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Attachments and tools' }).matches(':disabled')).toBe(
+      true
+    );
+    expect(screen.queryByRole('button', { name: 'Queue message' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Cancel active run' })).toBeNull();
+    await fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+    expect(sends).toBe(1);
+
+    finish();
+    await screen.findByRole('button', { name: 'Queue message' });
+    expect(textarea.hasAttribute('readonly')).toBe(false);
   });
 
   it('sends immediately without blocking before debounced assist completes', async () => {

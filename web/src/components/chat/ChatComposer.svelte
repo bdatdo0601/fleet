@@ -33,6 +33,7 @@
   } from '../../lib/chat/composerMedia';
   import type { ChatLocationState, LocationPrecision } from '../../lib/chat/location';
   import type { TopicRecord } from '../../lib/chat/topics';
+  import { readErrorMessage } from '../../lib/decode';
   import { appStore } from '../../lib/stores/app.svelte';
   import type { ChatMessage } from '../../lib/types';
   import ChatComposerActionsMenu from './ChatComposerActionsMenu.svelte';
@@ -105,6 +106,7 @@
   let rawText = $state('');
   let sandboxMode = $state<SandboxMode>('auto');
   let pendingFiles = $state<PendingAttachment[]>([]);
+  let submitting = $state(false);
   let uploading = $state(false);
   let actionsMenuOpen = $state(false);
   let recording = $state(false);
@@ -119,6 +121,8 @@
 
   const canRecordVoice = $derived(transcribeEnabled && canUseBrowserVoiceRecorder());
   const hasDraftContent = $derived(rawText.trim().length > 0 || pendingFiles.length > 0);
+  const attachDisabled = $derived(isEventsFeed || submitting || uploading);
+  const submitDisabled = $derived(attachDisabled || recording || cancellingRun || !hasDraftContent);
   const showCancelPrimary = $derived(Boolean(hasActiveRun && onCancelRun && !hasDraftContent));
   const showCompactCancel = $derived(Boolean(hasActiveRun && onCancelRun && hasDraftContent));
   const showSteerActions = $derived(Boolean(canSteerActiveRun && hasDraftContent && !showCancelPrimary));
@@ -224,7 +228,9 @@
     void tick().then(resizeComposer);
   }
 
-  function handleInput() {
+  function handleInput(ev: Event & { currentTarget: HTMLTextAreaElement }) {
+    rawText = ev.currentTarget.value;
+
     if (!isEventsFeed) {
       saveComposerDraft(activeChannel, rawText);
     }
@@ -236,7 +242,7 @@
   function handlePaste(ev: ClipboardEvent) {
     const files = extractClipboardFiles(ev);
 
-    if (files.length > 0) {
+    if (!attachDisabled && files.length > 0) {
       ev.preventDefault();
       void uploadMgr.upload(files);
     }
@@ -245,57 +251,54 @@
   function handleDrop(ev: DragEvent) {
     ev.preventDefault();
 
-    if (!isEventsFeed) {
+    if (!attachDisabled) {
       void uploadMgr.upload(extractDroppedFiles(ev));
     }
   }
 
-  async function submitSend(deliveryMode?: 'steer' | 'queue', cancelBeforeSend = false) {
-    if (!isEventsFeed) {
-      const assist = assistCtrl.getSendOverrides(focusedTopicId);
-
-      if (cancelBeforeSend) {
-        assist.cancelBeforeSend = true;
-      }
-
-      const mode = resolveEffectiveDeliveryMode(
-        canSteerActiveRun,
-        assistState.response?.delivery,
-        deliveryMode
-      );
-
-      const draft: ComposerDraftState = { ...getDraftState(), deliveryMode: mode, assist };
-      assistCtrl.reset();
-      await onSend?.(draft);
-    }
-  }
-
-  async function handleRunFastPath(fp: ComposerFastPathHint) {
-    if (isEventsFeed) {
+  async function submitSend(deliveryMode?: 'steer' | 'queue', cancelBeforeSend = false, fp?: ComposerFastPathHint) {
+    if (submitDisabled) {
       return;
     }
 
-    const assist = assistCtrl.getSendOverrides(focusedTopicId);
-    assist.fastPath = fp;
-    const mode = resolveEffectiveDeliveryMode(canSteerActiveRun, assistState.response?.delivery);
-    const draft: ComposerDraftState = { ...getDraftState(), deliveryMode: mode, assist };
-    assistCtrl.reset();
+    submitting = true;
+    closeActionsMenu();
+    acRef?.hide();
 
-    if (onRunFastPath) {
-      await onRunFastPath(draft, fp);
-    } else {
-      await onSend?.(draft);
+    try {
+      const assist = assistCtrl.getSendOverrides(focusedTopicId);
+
+      if (deliveryMode) {
+        assist.cancelBeforeSend = cancelBeforeSend;
+      }
+
+      if (fp) {
+        assist.fastPath = fp;
+      }
+
+      const mode = resolveEffectiveDeliveryMode(canSteerActiveRun, assistState.response?.delivery, deliveryMode);
+      const draft: ComposerDraftState = { ...getDraftState(), deliveryMode: mode, assist };
+
+      if (fp && onRunFastPath) {
+        await onRunFastPath(draft, fp);
+      } else {
+        await onSend?.(draft);
+      }
+    } catch (err) {
+      appStore.toast(readErrorMessage(err, 'Failed to send'), 'error');
+    } finally {
+      submitting = false;
     }
   }
 
   function handleTabAssist() {
     const fp = resolveEffectiveFastPath(assistState);
 
-    if (!fp) {
+    if (!fp || submitDisabled) {
       return false;
     }
 
-    void handleRunFastPath(fp);
+    void submitSend(undefined, false, fp);
 
     return true;
   }
@@ -314,8 +317,11 @@
     voiceRecorder.stop();
   }
 
-  export function clearAfterSend() {
-    resetInputState(true);
+  export function clearAfterSend(expected?: ComposerDraftState) {
+    if (!expected || (expected.rawText === rawText && expected.replyTarget === replyTarget &&
+      expected.pendingFiles.length === pendingFiles.length && expected.pendingFiles.every((f, i) => f.id === pendingFiles[i].id))) {
+      resetInputState(true);
+    }
   }
 
   export function clearReplyAndInput() {
@@ -348,6 +354,10 @@
   }
 
   export function setReplyTarget(msg: ChatMessage | null) {
+    if (submitting) {
+      return;
+    }
+
     replyTarget = buildComposerReplyTarget(msg, topicById, channelTopics);
 
     if (replyTarget) {
@@ -374,12 +384,8 @@
   });
 
   $effect(() => {
-    const fileNames: string[] = [];
-
-    for (const f of pendingFiles) {
-      if (f.name) {
-        fileNames.push(f.name);
-      }
+    if (submitting) {
+      return;
     }
 
     assistCtrl.schedule({
@@ -388,7 +394,7 @@
       focusedTopicId,
       replyToId: replyTarget?.msgId || 0,
       pendingFileCount: pendingFiles.length,
-      pendingFileNames: fileNames,
+      pendingFileNames: pendingFiles.map(f => f.name).filter(Boolean),
       hasActiveRun,
       canSteerActiveRun,
       activeRunHeadline,
@@ -428,9 +434,12 @@
     'btn btn-sm flex-none h-[38px] min-h-[38px] min-w-[38px] rounded-full whitespace-nowrap max-[768px]:h-10 max-[768px]:min-h-10';
 </script>
 
+<svelte:window onresize={resizeComposer} />
+
 <section
   class="flex-none bg-surface-glass backdrop-blur-[10px] border-t border-border-subtle pt-[6px] pr-[max(12px,env(safe-area-inset-right))] pb-[max(8px,env(safe-area-inset-bottom))] pl-[max(12px,env(safe-area-inset-left))] kb-open:pb-[6px] in-data-[drawer-open]:min-[1100px]:mr-[var(--chat-drawer-w,360px)]"
   aria-label="Message composer"
+  aria-busy={submitting}
   ondragover={(ev) => ev.preventDefault()}
   ondrop={handleDrop}
 >
@@ -444,87 +453,90 @@
       onApply={applyDraftText}
     />
 
-    <ChatComposerAssistBar
-      {assistState}
-      {rawText}
-      {focusedTopicId}
-      {replyTarget}
-      {channelTopics}
-      autocompleteOpen={acRef?.isOpen() ?? false}
-      onSelectTopicOverride={(ov) => assistCtrl.setTopicOverride(ov)}
-      onRunFastPath={(fp) => void handleRunFastPath(fp)}
-      onDismissFastPath={() => assistCtrl.dismissFastPath()}
-      onToggleModelTier={() => assistCtrl.toggleModelTier()}
-      onAttachFile={() => fileInputEl?.click()}
-      onOpenLocation={() => locCtrl.openLocationModal('')}
-      onQuickGrant={() => onQuickGrant?.()}
-      onForceSandbox={() => {
-        sandboxMode = 'force';
-      }}
-      onSwitchChannel={handleSwitchChannelChip}
-      onPickSlotOption={(kind, opt) => assistCtrl.applySlotOption(kind, opt)}
-    />
+    <fieldset disabled={submitting} class="contents disabled:[&_button]:cursor-default disabled:[&_button]:opacity-60">
+      <ChatComposerAssistBar
+        {submitDisabled}
+        {assistState}
+        {rawText}
+        {focusedTopicId}
+        {replyTarget}
+        {channelTopics}
+        autocompleteOpen={acRef?.isOpen() ?? false}
+        onSelectTopicOverride={(ov) => assistCtrl.setTopicOverride(ov)}
+        onRunFastPath={(fp) => void submitSend(undefined, false, fp)}
+        onDismissFastPath={() => assistCtrl.dismissFastPath()}
+        onToggleModelTier={() => assistCtrl.toggleModelTier()}
+        onAttachFile={() => fileInputEl?.click()}
+        onOpenLocation={() => locCtrl.openLocationModal('')}
+        onQuickGrant={() => onQuickGrant?.()}
+        onForceSandbox={() => {
+          sandboxMode = 'force';
+        }}
+        onSwitchChannel={handleSwitchChannelChip}
+        onPickSlotOption={(kind, opt) => assistCtrl.applySlotOption(kind, opt)}
+      />
 
-    <ChatComposerActionsMenu
-      open={actionsMenuOpen}
-      bind:menuEl={actionsMenuEl}
-      {sandboxEnabled}
-      {sandboxMode}
-      {canRecordVoice}
-      {recording}
-      {recSeconds}
-      {replyTarget}
-      {pendingFiles}
-      {activityStrip}
-      onUploadFile={() => {
-        closeActionsMenu();
-        fileInputEl?.click();
-      }}
-      onOpenVaultPicker={() => {
-        closeActionsMenu();
-        appStore.openModal('Attach from Assistant Vault', ChatVaultPickerModal, {
-          channel: activeChannel,
-          topicId: focusedTopicId,
-          onImported: (file: ImportedFileItem) => {
-            pendingFiles = [...pendingFiles, file];
-            onWorkspaceMutated?.();
-          },
-        });
-      }}
-      onCycleSandboxMode={() => {
-        sandboxMode = nextSandboxMode(sandboxMode);
-        closeActionsMenu();
-      }}
-      onToggleVoiceRecording={() => {
-        closeActionsMenu();
-        void voiceRecorder.toggle();
-      }}
-      onResetSandboxMode={() => {
-        sandboxMode = 'auto';
-      }}
-      onStopVoiceRecording={stopVoiceRecording}
-      onClearReplyTarget={() => {
-        replyTarget = null;
-      }}
-      onRemoveFile={(fileId) => {
-        pendingFiles = pendingFiles.filter((it) => it.id !== fileId);
-      }}
-    />
+      <ChatComposerActionsMenu
+        open={actionsMenuOpen}
+        bind:menuEl={actionsMenuEl}
+        {sandboxEnabled}
+        {sandboxMode}
+        {canRecordVoice}
+        {recording}
+        {recSeconds}
+        {replyTarget}
+        {pendingFiles}
+        {activityStrip}
+        onUploadFile={() => {
+          closeActionsMenu();
+          fileInputEl?.click();
+        }}
+        onOpenVaultPicker={() => {
+          closeActionsMenu();
+          appStore.openModal('Attach from Assistant Vault', ChatVaultPickerModal, {
+            channel: activeChannel,
+            topicId: focusedTopicId,
+            onImported: (file: ImportedFileItem) => {
+              pendingFiles = [...pendingFiles, file];
+              onWorkspaceMutated?.();
+            },
+          });
+        }}
+        onCycleSandboxMode={() => {
+          sandboxMode = nextSandboxMode(sandboxMode);
+          closeActionsMenu();
+        }}
+        onToggleVoiceRecording={() => {
+          closeActionsMenu();
+          void voiceRecorder.toggle();
+        }}
+        onResetSandboxMode={() => {
+          sandboxMode = 'auto';
+        }}
+        onStopVoiceRecording={stopVoiceRecording}
+        onClearReplyTarget={() => {
+          replyTarget = null;
+        }}
+        onRemoveFile={(fileId) => {
+          pendingFiles = pendingFiles.filter((it) => it.id !== fileId);
+        }}
+      />
 
-    <input
-      bind:this={fileInputEl}
-      type="file"
-      multiple
-      class="hidden"
-      onchange={(ev) => void uploadMgr.upload(Array.from(ev.currentTarget.files || []))}
-    />
+      <input
+        bind:this={fileInputEl}
+        type="file"
+        multiple
+        class="hidden"
+        onchange={(ev) => void uploadMgr.upload(Array.from(ev.currentTarget.files || []))}
+      />
+    </fieldset>
 
     <div class="flex flex-nowrap items-end gap-[6px] min-w-0">
       <button
         bind:this={attachBtnEl}
         type="button"
         class={`${CIRCLE_BTN_CLS} w-[38px] p-0`}
-        disabled={isEventsFeed || uploading}
+        disabled={attachDisabled}
         title="Attach files, Vault notes, Sandbox mode, or Voice"
         aria-label="Attachments and tools"
         aria-expanded={actionsMenuOpen ? 'true' : 'false'}
@@ -540,7 +552,7 @@
       <button
         type="button"
         class={`${CIRCLE_BTN_CLS} px-[10px] max-w-[140px] overflow-hidden text-ellipsis max-[640px]:w-[38px] max-[640px]:min-w-[38px] max-[640px]:p-0${currentLocState.button.active ? ' border-accent text-accent-text bg-accent-soft' : ''}`}
-        disabled={isEventsFeed}
+        disabled={isEventsFeed || submitting}
         title={currentLocState.button.title}
         aria-label="Location sharing"
         aria-pressed={currentLocState.button.active ? 'true' : 'false'}
@@ -554,14 +566,15 @@
 
       <textarea
         bind:this={inputEl}
-        bind:value={rawText}
+        value={rawText}
         class="flex-1 min-w-0 resize-none h-[38px] min-h-[38px] max-h-[128px] px-[14px] py-2 rounded-[20px] border border-[color-mix(in_srgb,var(--border-strong)_78%,transparent)] bg-bg text-text font-sans text-[14px] leading-[1.35] overflow-y-hidden transition-[border-color,box-shadow] duration-140 placeholder:text-text-soft placeholder:opacity-85 placeholder:whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis max-[768px]:text-[16px] max-[768px]:h-10 max-[768px]:min-h-10"
         rows={1}
+        readonly={submitting}
         disabled={isEventsFeed}
         title={isEventsFeed ? '#events is a live zero-token Fleet event feed (read-only)' : COMPOSER_TOOLTIP}
         placeholder={isEventsFeed ? '#events is read-only' : canSteerActiveRun ? 'Steer active run…' : 'Message assistant…'}
         oninput={handleInput}
-        onclick={() => acRef?.updateFromCaret()}
+        onclick={() => !submitting && acRef?.updateFromCaret()}
         onfocus={() => onFocusInput?.()}
         onpaste={handlePaste}
         onkeydown={(ev) => routeComposerKeydown(ev, acRef, () => void submitSend(), handleTabAssist)}
@@ -569,7 +582,8 @@
 
       <ChatComposerSubmitButtons
         {isEventsFeed}
-        {hasActiveRun}
+        {submitting}
+        {submitDisabled}
         {cancellingRun}
         {showCompactCancel}
         {showCancelPrimary}
