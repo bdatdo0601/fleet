@@ -51,6 +51,11 @@ type LiveBriefingItem struct {
 	Summary            string                `json:"summary,omitempty"`
 	SuggestedAction    string                `json:"suggested_action,omitempty"`
 	BriefingState      string                `json:"briefing_state,omitempty"`
+	PriorityScore      int                   `json:"priority_score,omitempty"`
+	PriorityReason     string                `json:"priority_reason,omitempty"`
+	LiveStatus         string                `json:"live_status,omitempty"`
+	WatchCondition     string                `json:"watch_condition,omitempty"`
+	WatchMaxChecks     int                   `json:"watch_max_checks,omitempty"`
 	ChannelID          string                `json:"channel_id"`
 	GroupKey           string                `json:"group_key"`
 	GroupLabel         string                `json:"group_label"`
@@ -78,13 +83,14 @@ type LiveBriefingCounts struct {
 
 // LiveBriefingBoard is the snapshot returned by GET /v1/assistant/briefing.
 type LiveBriefingBoard struct {
-	Morning       []string           `json:"morning,omitempty"`
-	Items         []LiveBriefingItem `json:"items"`
-	Counts        LiveBriefingCounts `json:"counts"`
-	MaxItems      int                `json:"max_items"`
-	FYITTLHours   int                `json:"fyi_ttl_hours,omitempty"`
-	RecheckPolicy string             `json:"recheck_policy"`
-	LastSweepAt   string             `json:"last_sweep_at,omitempty"`
+	Morning         []string                  `json:"morning,omitempty"`
+	Items           []LiveBriefingItem        `json:"items"`
+	RecentlyCleared []LiveBriefingClearedItem `json:"recently_cleared,omitempty"`
+	Counts          LiveBriefingCounts        `json:"counts"`
+	MaxItems        int                       `json:"max_items"`
+	FYITTLHours     int                       `json:"fyi_ttl_hours,omitempty"`
+	RecheckPolicy   string                    `json:"recheck_policy"`
+	LastSweepAt     string                    `json:"last_sweep_at,omitempty"`
 }
 
 func isDigestItemBriefingAction(it DigestItem) bool {
@@ -179,9 +185,11 @@ func (s *Store) ListDueBriefingRecheckItems(nowISO string, limit int) ([]DigestI
 		   AND NOT EXISTS (SELECT 1 FROM assistant_briefing_topics bt WHERE bt.digest_id = assistant_digest_items.id)
 		   AND (briefing_urgency = 'action' OR lower(severity) IN ('critical', 'error', 'warn') OR briefing_expires_at = '' OR briefing_expires_at > ?)
 		   AND (briefing_line = '' OR briefing_next_check_at = '' OR briefing_next_check_at <= ?)
+		   AND briefing_check_count < CASE WHEN watch_max_checks > 0 THEN watch_max_checks ELSE 6 END
 		 ORDER BY
 		   CASE WHEN briefing_line = '' THEN 0 ELSE 1 END ASC,
 		   CASE WHEN briefing_urgency = 'action' OR lower(severity) IN ('critical', 'error', 'warn') THEN 0 ELSE 1 END ASC,
+		   priority_score DESC,
 		   updated_at DESC
 		 LIMIT ?`,
 		cleanNow, cleanNow, limit,
@@ -308,6 +316,7 @@ func (s *Store) ListLiveBriefingItems(limit int) ([]DigestItem, error) {
 		 WHERE `+liveBriefingWhereClause+`
 		 ORDER BY
 		   CASE WHEN lower(severity) IN ('critical', 'error') THEN 0 WHEN briefing_urgency = 'action' OR lower(severity) = 'warn' THEN 1 ELSE 2 END ASC,
+		   priority_score DESC,
 		   updated_at DESC,
 		   id DESC
 		 LIMIT ?`,
@@ -491,6 +500,11 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 		Summary:            it.Summary,
 		SuggestedAction:    strings.TrimSpace(it.BriefingSuggestedAction),
 		BriefingState:      cmp.Or(strings.TrimSpace(it.BriefingState), "active"),
+		PriorityScore:      it.PriorityScore,
+		PriorityReason:     strings.TrimSpace(it.PriorityReason),
+		LiveStatus:         strings.TrimSpace(it.LiveStatus),
+		WatchCondition:     strings.TrimSpace(it.WatchCondition),
+		WatchMaxChecks:     it.WatchMaxChecks,
 		ChannelID:          chID,
 		GroupKey:           gk,
 		GroupLabel:         gl,
@@ -557,6 +571,9 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	}
 	counts.Deferred = e.store.countActiveDeferredDigestItems(formatTimerUTC(now.UTC()))
 	board.Items = items
+	if clearedRecent, cErr := e.store.ListRecentlyAutoClearedBriefings(formatTimerUTC(now.UTC().Add(-24*time.Hour)), 8); cErr == nil && len(clearedRecent) > 0 {
+		board.RecentlyCleared = clearedRecent
+	}
 	board.Morning = morningCatchUp(e.Config().Events, items, now)
 	board.Counts = counts
 	board.LastSweepAt = e.GetTriageStatus().LastRunAt

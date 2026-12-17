@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { afterEach, describe, expect, it } from 'vitest';
-import { getObjectProp, getStringProp, parseJsonObject } from '../../lib/decode';
+import { getBooleanProp, getObjectProp, getStringProp, parseJsonObject } from '../../lib/decode';
 import { appStore } from '../../lib/stores/app.svelte';
 import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
 import ToastContainer from '../ToastContainer.svelte';
@@ -25,6 +25,8 @@ describe('InboxTriageSettingsSection', () => {
     let savedMaxPendingDigests = 0;
     let savedFastDebounce = 0;
     let savedBriefingModel = '';
+    let savedBriefingSynthesisModel = '';
+    let savedJevScoringEnabled: boolean | undefined;
     let savedRuleCount = 0;
 
     const initialConfig = {
@@ -60,7 +62,9 @@ describe('InboxTriageSettingsSection', () => {
         const triage = events ? getObjectProp(events, 'triage') : null;
         savedFastDebounce = Number(triage?.fast_debounce_seconds || 0);
         savedMaxPendingDigests = Number(triage?.max_pending_digests || 0);
-        savedBriefingModel = triage ? getStringProp(triage, 'briefing_model') : '';
+        savedBriefingModel = getStringProp(triage, 'briefing_model');
+        savedBriefingSynthesisModel = getStringProp(triage, 'briefing_synthesis_model');
+        savedJevScoringEnabled = getBooleanProp(triage, 'jev_scoring_enabled', true);
         savedRuleCount = Array.isArray(events?.ingress_rules) ? events.ingress_rules.length : 0;
 
         return HttpResponse.json({ config: { ...initialConfig, ...body } });
@@ -136,12 +140,28 @@ describe('InboxTriageSettingsSection', () => {
     await fireEvent.input(briefingModelInput, {
       target: { value: 'thinkingmachines/inkling-2-small' },
     });
+    const synthModelInput = screen.getByLabelText('Briefing Synthesis Model');
+    await fireEvent.input(synthModelInput, {
+      target: { value: 'anthropic/claude-sonnet-5.5' },
+    });
+
+    const jevToggle = screen.getByLabelText(/Enable batched Jev priority scoring/i);
+
+    if (!(jevToggle instanceof HTMLInputElement)) {
+      throw new Error('expected Jev scoring toggle input');
+    }
+
+    expect(jevToggle.checked).toBe(true);
+    await fireEvent.click(jevToggle);
+
     await fireEvent.click(screen.getByRole('button', { name: 'Save Triage Settings' }));
 
     await waitFor(() => {
       expect(savedFastDebounce).toBe(20);
       expect(savedMaxPendingDigests).toBe(14);
       expect(savedBriefingModel).toBe('thinkingmachines/inkling-2-small');
+      expect(savedBriefingSynthesisModel).toBe('anthropic/claude-sonnet-5.5');
+      expect(savedJevScoringEnabled).toBe(false);
       expect(savedRuleCount).toBe(2);
     });
     await screen.findByText('Triage settings saved');

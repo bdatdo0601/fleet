@@ -335,17 +335,30 @@
             <input {id} type="number" min="0" max="120" bind:value={form.evTriageBriefingMergeMins} />
           {/snippet}
         </Field>
-        <Field label="Triage Model Override" hint="Blank uses configured fast model">
+        <Field label="Triage Model Override" hint="Blank defaults to deepseek/deepseek-v4.1-flash-1214">
           {#snippet children(id)}
-            <input {id} type="text" placeholder="e.g. openrouter/anthropic/claude-haiku-4.5" bind:value={form.evTriageModel} />
+            <input {id} type="text" placeholder="e.g. deepseek/deepseek-v4.1-flash-1214" bind:value={form.evTriageModel} />
           {/snippet}
         </Field>
-        <Field label="Briefing Model" hint="Blank defaults to thinkingmachines/inkling-2-small">
+        <Field label="Briefing Model" hint="Blank defaults to deepseek/deepseek-v4.1-flash-1214">
           {#snippet children(id)}
-            <input {id} type="text" placeholder="thinkingmachines/inkling-2-small" bind:value={form.evTriageBriefingModel} />
+            <input {id} type="text" placeholder="deepseek/deepseek-v4.1-flash-1214" bind:value={form.evTriageBriefingModel} />
+          {/snippet}
+        </Field>
+        <Field
+          label="Briefing Synthesis Model"
+          hint="Optional override for scheduled or high-priority briefings; blank defaults to anthropic/claude-sonnet-5.5, or 'off'"
+        >
+          {#snippet children(id)}
+            <input {id} type="text" placeholder="anthropic/claude-sonnet-5.5" bind:value={form.evTriageBriefingSynthesisModel} />
           {/snippet}
         </Field>
       </div>
+
+      <label class="flex items-center gap-2 text-[13px] cursor-pointer">
+        <input type="checkbox" bind:checked={form.evTriageJevScoringEnabled} />
+        <span>Enable batched Jev priority scoring &amp; noise fast-drop before synthesis</span>
+      </label>
 
       <Field label="Scheduled Briefing Times (comma-separated HH:MM)" hint="Triggers a full Triage briefing mode sweep at these times">
         {#snippet children(id)}

@@ -28,6 +28,8 @@ export interface EventTriageConfig {
   respect_quiet_hours?: boolean;
   model?: string;
   briefing_model?: string;
+  briefing_synthesis_model?: string;
+  jev_scoring_enabled?: boolean;
 }
 
 export interface TriageStatus {
@@ -97,6 +99,11 @@ export interface LiveBriefingItem {
   brief_line?: string;
   suggested_action?: string;
   briefing_state?: string;
+  priority_score?: number;
+  priority_reason?: string;
+  live_status?: string;
+  watch_condition?: string;
+  watch_max_checks?: number;
   next_check_at?: string;
   check_count?: number;
   event_count: number;
@@ -113,9 +120,20 @@ export interface LiveBriefingCounts {
   deferred: number;
 }
 
+export interface LiveBriefingClearedItem {
+  digest_id: string;
+  category: string;
+  channel_id: string;
+  title: string;
+  brief_line?: string;
+  resolution_reason?: string;
+  resolved_at: string;
+}
+
 export interface LiveBriefingBoard {
   morning?: string[];
   items: LiveBriefingItem[];
+  recently_cleared?: LiveBriefingClearedItem[];
   counts: LiveBriefingCounts;
   max_items: number;
   fyi_ttl_hours?: number;

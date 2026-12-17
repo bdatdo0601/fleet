@@ -419,4 +419,114 @@ describe('ChatBriefingDrawer', () => {
     });
     expect(screen.getByText('Needs review on PR #12')).toBeTruthy();
   });
+
+  it('sorts groups and items by priority_score, renders P1/P2 + live_status badges, and toggles recently auto-cleared items', async () => {
+    const now = Date.now();
+    const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    const board = {
+      items: [
+        {
+          digest_id: 'lb-low-newest',
+          category: 'github',
+          severity: 'info',
+          subject: 'github:fleet/docs#1',
+          title: 'Docs typo fix merged',
+          brief_line: 'Docs PR merged cleanly',
+          summary: 'Fixed README link.',
+          live_status: 'Idle',
+          priority_score: 42,
+          channel_id: 'general',
+          group_key: 'repo:fleet/docs',
+          group_label: 'Docs',
+          urgency: 'fyi',
+          event_count: 1,
+          created_at: iso(-1 * 60_000),
+          updated_at: iso(-1 * 60_000),
+        },
+        {
+          digest_id: 'lb-p1-act',
+          category: 'github',
+          severity: 'warn',
+          subject: 'github:fleet/core#99',
+          title: 'Release PR #99 deploy approval',
+          brief_line: 'Approve release PR #99 deploy',
+          summary: 'Production deploy window closes at 17:00 UTC.',
+          suggested_action: 'Approve release workflow run',
+          live_status: 'Needs approval',
+          priority_score: 88,
+          priority_reason: 'jev:critical · deadline today',
+          watch_condition: 'PR #99 merged or deploy completed',
+          channel_id: 'work',
+          group_key: 'repo:fleet/core',
+          group_label: 'Core',
+          urgency: 'action',
+          event_count: 2,
+          created_at: iso(-20 * 60_000),
+          updated_at: iso(-20 * 60_000),
+        },
+        {
+          digest_id: 'lb-p2-act',
+          category: 'slack',
+          severity: 'warn',
+          subject: 'slack:T1:C2:m1',
+          title: 'Follow-up in #ops',
+          brief_line: 'Bob asked about canary rollback window',
+          summary: 'Need confirmation on rollback threshold.',
+          suggested_action: 'Reply in #ops thread',
+          live_status: 'Checking Slack',
+          priority_score: 64,
+          priority_reason: 'jev:high · slack',
+          channel_id: 'work',
+          group_key: 'conv:slack:T1:C2',
+          group_label: 'Ops',
+          urgency: 'action',
+          event_count: 1,
+          created_at: iso(-5 * 60_000),
+          updated_at: iso(-5 * 60_000),
+        },
+      ],
+      recently_cleared: [
+        {
+          digest_id: 'dg-clr-1',
+          category: 'ci',
+          channel_id: 'work',
+          title: 'Staging deploy #412',
+          brief_line: 'Staging deploy #412 verified',
+          resolution_reason: 'Follow-up smoke suite passed',
+          resolved_at: iso(-3 * 60_000),
+        },
+      ],
+      counts: { total: 3, action: 2, fyi: 1, deferred: 0 },
+      max_items: 24,
+      recheck_policy: 'active',
+    };
+
+    testServer.use(http.get('/v1/assistant/briefing', () => HttpResponse.json(board)));
+
+    render(ChatBriefingDrawer, { props: { active: true } });
+
+    const p1Line = await screen.findByText('Approve release PR #99 deploy');
+    const p2Line = await screen.findByText('Bob asked about canary rollback window');
+    expect(p1Line.compareDocumentPosition(p2Line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await screen.findByText('P1');
+    await screen.findByText('P2');
+    await screen.findByText('Needs approval');
+    await screen.findByText('Checking Slack');
+
+    await fireEvent.click(p1Line);
+    await screen.findByText(/P88/);
+    await screen.findByText(/jev:critical · deadline today/);
+    await screen.findByText(/watching: PR #99 merged or deploy completed/);
+
+    const clearedToggle = await screen.findByRole('button', {
+      name: /Recently auto-cleared \(1\)/,
+    });
+
+    expect(screen.queryByText('Staging deploy #412 verified')).toBeNull();
+    await fireEvent.click(clearedToggle);
+    await screen.findByText('Staging deploy #412 verified');
+    await screen.findByText('Follow-up smoke suite passed');
+  });
 });

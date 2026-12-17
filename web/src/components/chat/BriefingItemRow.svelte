@@ -6,6 +6,7 @@
     formatBriefingExpiryHint,
     formatBriefingNextCheckHint,
   } from "../../lib/chat/briefingGroups";
+  import { priorityBadgeForScore } from "../../lib/chat/briefingPriority";
   import { confirmStreamMute, type DigestIgnoreScope } from "../../lib/digest";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import Badge from "../Badge.svelte";
@@ -49,6 +50,7 @@
   );
 
   const recheckHint = $derived(formatBriefingNextCheckHint(item.next_check_at, nowMs));
+  const priorityBadge = $derived(priorityBadgeForScore(item.priority_score, item.priority_reason));
 
   const ongoingLinkedTopics = $derived(
     (item.linked_topics ?? []).filter((lt) => lt.status === "ongoing"),
@@ -131,6 +133,17 @@
     </button>
 
     <div class="flex items-center gap-1 shrink-0 pt-0.5">
+      {#if priorityBadge}
+        <Badge text={priorityBadge.label} variant={priorityBadge.variant} title={priorityBadge.title} />
+      {/if}
+      {#if item.live_status}
+        <span
+          class="px-1.5 py-[1px] rounded-[5px] bg-surface-alt border border-border-subtle text-[10px] text-text-muted shrink-0 max-w-[120px] truncate"
+          title={item.watch_condition ? `${item.live_status} — ${item.watch_condition}` : item.live_status}
+        >
+          {item.live_status}
+        </span>
+      {/if}
       {#if expiryHint}
         <span
           class="text-[10.5px] text-text-soft shrink-0 font-mono tabular-nums"
@@ -201,10 +214,16 @@
         </div>
       {/if}
 
-      {#if recheckHint || expiryHint || item.expiry_condition || item.check_count > 0 || item.group_label}
+      {#if recheckHint || expiryHint || item.expiry_condition || item.check_count > 0 || item.group_label || item.priority_score > 0 || item.priority_reason || item.watch_condition}
         <div class="flex flex-wrap items-center gap-2 text-[10.5px] text-text-soft">
           {#if item.group_label}
             <span>{item.group_label}</span>
+          {/if}
+          {#if item.priority_score > 0}
+            <span class="font-mono tabular-nums">· P{Math.round(item.priority_score)}</span>
+          {/if}
+          {#if item.priority_reason}
+            <span>· {item.priority_reason}</span>
           {/if}
           {#if expiryHint}
             <span>· {expiryHint}</span>
@@ -214,6 +233,9 @@
           {/if}
           {#if recheckHint}
             <span>· {recheckHint}</span>
+          {/if}
+          {#if item.watch_condition}
+            <span>· watching: {item.watch_condition}</span>
           {/if}
           {#if item.check_count > 0}
             <span>· checked {item.check_count}x</span>

@@ -53,7 +53,11 @@ func (e *Engine) loadCandidateOpenTopics(limit int, channelFilter string) (map[s
 func TestTriageTransientRetryBackoffAndSeverityFallback(t *testing.T) {
 	t.Parallel()
 	var attempts int
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		attempts++
 		http.Error(w, "upstream 503", http.StatusServiceUnavailable)
 	}))
@@ -354,7 +358,11 @@ func TestTriageMaxPendingDigestsRespectsRetryBackoff(t *testing.T) {
 		mu       sync.Mutex
 		attempts int
 	)
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		mu.Lock()
 		attempts++
 		mu.Unlock()

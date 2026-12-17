@@ -146,6 +146,7 @@ func (s *Store) tryCoalesceDigestItemTx(tx *sql.Tx, item DigestItem, rawEvents [
 	}
 	mergedTrusted := mergeCoalescedDigestFields(&existing, item, rawEvents, itemTrusted, nowISO)
 	applyCoalescedBriefingExpiry(&existing, nowISO)
+	bumpCoalescedWatchBudget(&existing)
 	existing.UpdatedAt = nowISO
 	bulletsB, _ := json.Marshal(existing.Bullets)
 	idsB, _ := json.Marshal(existing.EventIDs)
@@ -161,14 +162,14 @@ func (s *Store) tryCoalesceDigestItemTx(tx *sql.Tx, item DigestItem, rawEvents [
 		     session_id = ?, repo = ?, severity = ?, disposition_reason = ?, trusted = ?,
 		     hold_until = ?, bindings_json = ?, untrusted_events_json = ?, triage_tier = ?,
 		     first_unreviewed_at = ?, settle_until = ?, briefing_expires_at = ?, briefing_expiry_condition = ?,
-		     briefing_next_check_at = ?, updated_at = ?
+		     briefing_next_check_at = ?, watch_max_checks = ?, updated_at = ?
 		 WHERE id = ?`,
 		existing.SuggestedChannel, existing.TraceKey, existing.Title, existing.Summary, string(bulletsB), string(idsB),
 		existing.EventCount, existing.ReviewedEventCount, existing.Revision, existing.ReviewedRevision,
 		existing.SessionID, existing.Repo, existing.Severity, existing.DispositionReason, boolToSQLInt(mergedTrusted),
 		existing.HoldUntil, string(bindingsB), untrustedEvJSON, existing.TriageTier,
 		existing.FirstUnreviewedAt, existing.SettleUntil, existing.BriefingExpiresAt, existing.BriefingExpiryCondition,
-		existing.BriefingNextCheckAt, existing.UpdatedAt, existing.ID,
+		existing.BriefingNextCheckAt, existing.WatchMaxChecks, existing.UpdatedAt, existing.ID,
 	); uErr != nil {
 		return DigestItem{}, false, uErr
 	}
@@ -197,6 +198,11 @@ func migrateDigestSchema(db *sql.DB) error {
 		{"briefing_next_check_at", "TEXT NOT NULL DEFAULT ''"},
 		{"briefing_check_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"briefing_state", "TEXT NOT NULL DEFAULT ''"},
+		{"priority_score", "INTEGER NOT NULL DEFAULT 0"},
+		{"priority_reason", "TEXT NOT NULL DEFAULT ''"},
+		{"live_status", "TEXT NOT NULL DEFAULT ''"},
+		{"watch_condition", "TEXT NOT NULL DEFAULT ''"},
+		{"watch_max_checks", "INTEGER NOT NULL DEFAULT 6"},
 		{"bindings_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"untrusted_events_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"triage_tier", "TEXT NOT NULL DEFAULT 'fast'"},
@@ -484,6 +490,11 @@ type TriageDigestUpdate struct {
 	BriefingNextCheckAt     string
 	IncrementCheckCount     bool
 	BriefingState           string
+	PriorityScore           *int
+	PriorityReason          string
+	LiveStatus              string
+	WatchCondition          string
+	WatchMaxChecks          int
 	ReadSource              string
 	DispositionReason       string
 	NowISO                  string
@@ -545,6 +556,7 @@ func (s *Store) CommitDigestTriageDecision(id string, expectedRevision int, upd 
 		     reviewed_event_count = ?, reviewed_revision = ?, last_reviewed_at = ?,
 		     briefing_message_id = ?, briefing_group_key = ?, briefing_group_label = ?, briefing_urgency = ?, briefing_expires_at = ?, briefing_expiry_condition = ?,
 		     briefing_line = ?, briefing_suggested_action = ?, briefing_next_check_at = ?, briefing_check_count = ?, briefing_state = ?,
+		     priority_score = ?, priority_reason = ?, live_status = ?, watch_condition = ?, watch_max_checks = ?,
 		     disposition_reason = ?, read_at = ?, read_source = ?,
 		     first_unreviewed_at = ?, settle_until = ?, updated_at = ?
 		 WHERE id = ?`,
@@ -554,6 +566,7 @@ func (s *Store) CommitDigestTriageDecision(id string, expectedRevision int, upd 
 		cur.ReviewedEventCount, cur.ReviewedRevision, cur.LastReviewedAt,
 		cur.BriefingMessageID, cur.BriefingGroupKey, cur.BriefingGroupLabel, cur.BriefingUrgency, cur.BriefingExpiresAt, cur.BriefingExpiryCondition,
 		cur.BriefingLine, cur.BriefingSuggestedAction, cur.BriefingNextCheckAt, cur.BriefingCheckCount, cur.BriefingState,
+		cur.PriorityScore, cur.PriorityReason, cur.LiveStatus, cur.WatchCondition, cur.WatchMaxChecks,
 		cur.DispositionReason, cur.ReadAt, cur.ReadSource,
 		cur.FirstUnreviewedAt, cur.SettleUntil, cur.UpdatedAt, cur.ID,
 	); uErr != nil {
@@ -716,6 +729,7 @@ func applyDigestBriefingMeta(cur *DigestItem, upd TriageDigestUpdate) {
 	if bs := strings.ToLower(strings.TrimSpace(upd.BriefingState)); bs != "" {
 		cur.BriefingState = bs
 	}
+	applyDigestBriefingPriorityMeta(cur, upd)
 	if r := strings.TrimSpace(upd.DispositionReason); r != "" {
 		cur.DispositionReason = truncateText(r, 120)
 	}

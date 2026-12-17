@@ -179,6 +179,8 @@ function buildTriageFormFields(evCfg: NonNullable<AssistantConfig['events']>) {
     evTriageRespectQuietHours: evTriageCfg.respect_quiet_hours !== false,
     evTriageModel: evTriageCfg.model || '',
     evTriageBriefingModel: evTriageCfg.briefing_model || '',
+    evTriageBriefingSynthesisModel: evTriageCfg.briefing_synthesis_model || '',
+    evTriageJevScoringEnabled: evTriageCfg.jev_scoring_enabled !== false,
     evTriageNotes: evProactiveCfg.triage_notes || '',
     evDigestTimes: digestTimes,
   };

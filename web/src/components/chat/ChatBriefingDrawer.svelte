@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { api } from "../../lib/api";
+  import { api, relTime } from "../../lib/api";
   import {
     type BriefingItem,
     briefLineForItem,
@@ -44,6 +44,7 @@
   let busyIds = $state<Record<string, boolean>>({});
   let clearing = $state(false);
   let expandedGroups = $state<Record<string, boolean>>({});
+  let showCleared = $state(false);
   let nowMs = $state(Date.now());
 
   let activeCtrl: AbortController | null = null;
@@ -71,6 +72,7 @@
     board = {
       items,
       morning: next?.morning,
+      recently_cleared: Array.isArray(next?.recently_cleared) ? next.recently_cleared : [],
       counts,
       max_items: next?.max_items || 24,
       fyi_ttl_hours: next?.fyi_ttl_hours,
@@ -366,6 +368,39 @@
           onAction={runItemAction}
         />
       {/each}
+    {/if}
+
+    {#if (board.recently_cleared?.length ?? 0) > 0}
+      {@const clearedList = board.recently_cleared ?? []}
+      <section class="pt-1 border-t border-border-subtle/70 min-w-0">
+        <button
+          type="button"
+          class="w-full flex items-center justify-between gap-2 py-1 text-left bg-transparent border-0 text-[11px] font-medium text-text-soft hover:text-text cursor-pointer"
+          aria-expanded={showCleared ? "true" : "false"}
+          onclick={() => {
+            showCleared = !showCleared;
+          }}
+        >
+          <span>{showCleared ? "▾" : "▸"} Recently auto-cleared ({clearedList.length})</span>
+        </button>
+        {#if showCleared}
+          <ul class="mt-1 flex flex-col gap-1 text-[11px] text-text-soft min-w-0">
+            {#each clearedList as cleared (cleared.digest_id)}
+              <li class="rounded-[6px] bg-surface-alt/40 px-2 py-1 flex items-start justify-between gap-2 min-w-0">
+                <div class="min-w-0 flex-1">
+                  <div class="text-text-muted truncate">{cleared.brief_line || cleared.title}</div>
+                  {#if cleared.resolution_reason}
+                    <div class="text-[10.5px] text-text-soft truncate">{cleared.resolution_reason}</div>
+                  {/if}
+                </div>
+                {#if cleared.resolved_at}
+                  <span class="text-[10px] font-mono tabular-nums shrink-0">{relTime(cleared.resolved_at)}</span>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
     {/if}
   </div>
 </div>

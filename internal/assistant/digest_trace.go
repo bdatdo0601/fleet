@@ -386,6 +386,7 @@ func (s *Store) MergeDigestItems(sourceID, targetID, nowISO string) (DigestItem,
 	}
 	if dst.Status == DigestStatusNotified {
 		dst.BriefingNextCheckAt = ts
+		bumpCoalescedWatchBudget(&dst)
 	}
 	dst.UpdatedAt = ts
 
@@ -399,11 +400,11 @@ func (s *Store) MergeDigestItems(sourceID, targetID, nowISO string) (DigestItem,
 		`UPDATE assistant_digest_items
 		 SET bullets_json = ?, event_ids_json = ?, event_count = ?, revision = ?,
 		     severity = ?, session_id = ?, repo = ?, trace_key = ?, trusted = ?,
-		     bindings_json = ?, untrusted_events_json = ?, briefing_next_check_at = ?, updated_at = ?
+		     bindings_json = ?, untrusted_events_json = ?, briefing_next_check_at = ?, watch_max_checks = ?, updated_at = ?
 		 WHERE id = ?`,
 		string(bulletsB), string(idsB), dst.EventCount, dst.Revision,
 		dst.Severity, dst.SessionID, dst.Repo, dst.TraceKey, boolToSQLInt(mergedTrusted),
-		string(bindingsB), marshalUntrustedEventsJSON(dst.UntrustedEvents), dst.BriefingNextCheckAt, dst.UpdatedAt, dst.ID,
+		string(bindingsB), marshalUntrustedEventsJSON(dst.UntrustedEvents), dst.BriefingNextCheckAt, dst.WatchMaxChecks, dst.UpdatedAt, dst.ID,
 	); err != nil {
 		return DigestItem{}, err
 	}

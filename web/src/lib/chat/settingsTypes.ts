@@ -286,6 +286,8 @@ export interface SettingsFormState {
   evTriageRespectQuietHours: boolean;
   evTriageModel: string;
   evTriageBriefingModel: string;
+  evTriageBriefingSynthesisModel: string;
+  evTriageJevScoringEnabled: boolean;
   evTriageNotes: string;
   evDigestTimes: string;
   transEnabled: boolean;
