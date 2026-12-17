@@ -476,6 +476,7 @@ func restoreOneTmuxTarget(spec Spec, self, pathEnv string, t *tmuxUpgradeTarget,
 			_, _ = fmt.Fprintf(stderr, "fleet session %s: could not resume %s; fix the installation and rerun upgrade.\n", spec.Name, t.name)
 			return rErr
 		}
+		registerTmuxCodexBinding(spec, t.name, t.pane, t.directory, t.id, t.policy)
 		if !waitTmuxResumed(spec, t.pane) {
 			_, _ = fmt.Fprintf(stderr, "fleet session %s: %s did not finish resuming; its pane is preserved. Attach to inspect startup prompts or errors, then rerun upgrade.\n", spec.Name, t.name)
 			return fmt.Errorf("%s did not finish resuming", t.name)

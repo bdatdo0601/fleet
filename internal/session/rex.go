@@ -212,6 +212,9 @@ func removeRexStartupFiles(spec Spec, name string) {
 	} {
 		_ = os.Remove(p)
 	}
+	if spec.Name == HarnessCodex {
+		removeCodexBinding(name)
+	}
 }
 
 func rexStartTimeout() time.Duration {
@@ -529,7 +532,7 @@ func prepareRexEnvAndHook(spec Spec, self string, stderr io.Writer) (string, str
 	return bin, pathEnv, nil
 }
 
-func runRexChild(bin, pathEnv string, args []string, name string, pol Policy, stateFile string, sigCh <-chan os.Signal, stdout, stderr io.Writer) (bool, error) {
+func runRexChild(spec Spec, bin, pathEnv string, args []string, name, curResume string, pol Policy, stateFile string, sigCh <-chan os.Signal, stdout, stderr io.Writer) (bool, error) {
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = stdout
@@ -545,6 +548,19 @@ func runRexChild(bin, pathEnv string, args []string, name string, pol Policy, st
 	)
 	if err := cmd.Start(); err != nil {
 		return false, err
+	}
+	if spec.Name == HarnessCodex && cmd.Process != nil {
+		_ = registerCodexBinding(CodexManagedBinding{
+			Name:       name,
+			Backend:    "rex",
+			Directory:  currentWorkingDir(),
+			Policy:     string(pol),
+			StateFile:  stateFile,
+			RexSession: os.Getenv("REX_SESSION"),
+			RexBlock:   os.Getenv("REX_BLOCK"),
+			PID:        cmd.Process.Pid,
+			RawID:      curResume,
+		})
 	}
 	doneCh := make(chan error, 1)
 	go func() { doneCh <- cmd.Wait() }()
@@ -598,6 +614,19 @@ func isRexWrapperOwner(pidFile, expectedOwner string) bool {
 	return strings.TrimSpace(string(raw)) == strings.TrimSpace(expectedOwner)
 }
 
+func cleanupRexWrapperOwner(spec Spec, name, pidFile, pidOwner, stateFile, marker, exitFile, readyFile string, interrupted bool, retErr error) {
+	if !isRexWrapperOwner(pidFile, pidOwner) {
+		return
+	}
+	recordRexEarlyExit(stateFile, readyFile, exitFile, interrupted, retErr)
+	for _, p := range []string{pidFile, stateFile, stateFile + ".tmp", marker, readyFile} {
+		_ = os.Remove(p)
+	}
+	if spec.Name == HarnessCodex {
+		removeCodexBinding(name)
+	}
+}
+
 // RunRexWrapper executes the internal `__rex-run` supervision loop inside a Rex block.
 func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, selfBin string, stdout, stderr io.Writer) (retErr error) {
 	stdout = cmp.Or(stdout, io.Discard)
@@ -625,13 +654,7 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 	}
 	interrupted := false
 	defer func() {
-		if !isRexWrapperOwner(pidFile, pidOwner) {
-			return
-		}
-		recordRexEarlyExit(stateFile, readyFile, exitFile, interrupted, retErr)
-		for _, p := range []string{pidFile, stateFile, stateFile + ".tmp", marker, readyFile} {
-			_ = os.Remove(p)
-		}
+		cleanupRexWrapperOwner(spec, name, pidFile, pidOwner, stateFile, marker, exitFile, readyFile, interrupted, retErr)
 	}()
 
 	sigCh := make(chan os.Signal, 2)
@@ -685,7 +708,7 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 		}
 
 		var runErr error
-		interrupted, runErr = runRexChild(bin, pathEnv, args, name, pol, stateFile, sigCh, stdout, stderr)
+		interrupted, runErr = runRexChild(spec, bin, pathEnv, args, name, curResume, pol, stateFile, sigCh, stdout, stderr)
 		if interrupted {
 			return runErr
 		}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -80,6 +81,7 @@ func newSessionEnv(t *testing.T) *sessionEnv {
 		filteredPath = append(filteredPath, p)
 	}
 	t.Setenv("HOME", base)
+	t.Setenv("CODEX_HOME", "")
 	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
 	t.Setenv("FLEET_AGY_APP_DATA_DIR", filepath.Join(base, ".gemini", "antigravity"))
 	t.Setenv("FLEET_SESSION_NO_OPEN", "1")
@@ -1924,20 +1926,28 @@ exit 1
 }
 
 func TestCodexBypassHookTrustFlag(t *testing.T) {
-	// 1. Unit checks for buildCodexArgs across policies, resumeID, prompt, and bypassHookTrust.
+	// 1. Unit checks for buildCodexArgs across policies, resumeID, prompt, bypassHookTrust, and useRemoteDaemon.
 	cases := []struct {
-		name     string
-		resumeID string
-		prompt   string
-		pol      Policy
-		bypass   bool
-		want     []string
+		name      string
+		resumeID  string
+		prompt    string
+		pol       Policy
+		bypass    bool
+		useRemote bool
+		want      []string
 	}{
 		{
-			name:   "auto with bypass",
+			name:   "auto with bypass without remote",
 			pol:    PolicyAuto,
 			bypass: true,
 			want:   []string{"--dangerously-bypass-hook-trust", "--approve-for-me"},
+		},
+		{
+			name:      "auto with bypass and remote",
+			pol:       PolicyAuto,
+			bypass:    true,
+			useRemote: true,
+			want:      []string{"--remote", "unix://", "--dangerously-bypass-hook-trust", "--approve-for-me"},
 		},
 		{
 			name:   "auto without bypass",
@@ -1946,17 +1956,19 @@ func TestCodexBypassHookTrustFlag(t *testing.T) {
 			want:   []string{"--approve-for-me"},
 		},
 		{
-			name:   "bypass policy with hook bypass",
-			pol:    PolicyBypass,
-			bypass: true,
-			want:   []string{"--dangerously-bypass-hook-trust", "--dangerously-bypass-approvals-and-sandbox"},
+			name:      "bypass policy with hook bypass and remote",
+			pol:       PolicyBypass,
+			bypass:    true,
+			useRemote: true,
+			want:      []string{"--remote", "unix://", "--dangerously-bypass-hook-trust", "--dangerously-bypass-approvals-and-sandbox"},
 		},
 		{
-			name:   "safe policy with hook bypass and prompt",
-			prompt: "check code",
-			pol:    PolicySafe,
-			bypass: true,
-			want:   []string{"--dangerously-bypass-hook-trust", "-s", "workspace-write", "-a", "on-request", "--", "check code"},
+			name:      "safe policy with hook bypass, remote, and prompt",
+			prompt:    "check code",
+			pol:       PolicySafe,
+			bypass:    true,
+			useRemote: true,
+			want:      []string{"--remote", "unix://", "--dangerously-bypass-hook-trust", "-s", "workspace-write", "-a", "on-request", "--", "check code"},
 		},
 		{
 			name:     "resume auto with hook bypass keeps resume at index 0",
@@ -1964,6 +1976,14 @@ func TestCodexBypassHookTrustFlag(t *testing.T) {
 			pol:      PolicyAuto,
 			bypass:   true,
 			want:     []string{"resume", "--dangerously-bypass-hook-trust", "--approve-for-me", "--", "01a23351-22a6-7a43-9ad0-69a519c9ece0"},
+		},
+		{
+			name:      "resume auto with hook bypass and remote keeps resume at index 0",
+			resumeID:  "01a23351-22a6-7a43-9ad0-69a519c9ece0",
+			pol:       PolicyAuto,
+			bypass:    true,
+			useRemote: true,
+			want:      []string{"resume", "--remote", "unix://", "--dangerously-bypass-hook-trust", "--approve-for-me", "--", "01a23351-22a6-7a43-9ad0-69a519c9ece0"},
 		},
 		{
 			name:     "resume safe with prompt and without hook bypass",
@@ -1975,29 +1995,85 @@ func TestCodexBypassHookTrustFlag(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
-		got := buildCodexArgs(tc.resumeID, tc.prompt, tc.pol, tc.bypass)
+		got := buildCodexArgs(tc.resumeID, tc.prompt, tc.pol, tc.bypass, tc.useRemote)
 		if !slices.Equal(got, tc.want) {
 			t.Fatalf("%s: buildCodexArgs=%v, want %v", tc.name, got, tc.want)
 		}
 	}
 
-	// 2. Unit checks for codexSupportsBypassHookTrust probe.
+	// 2. Unit checks for codexBypassHookTrustFromHelp and codexShouldUseRemoteDaemonFromHelp probes.
 	se := newSessionEnv(t)
-	supportedBin := se.writeExec("codex-supported", "#!/bin/sh\necho 'Options:\n  --dangerously-bypass-hook-trust'\n")
-	if !codexSupportsBypassHookTrust(supportedBin, "") {
-		t.Fatal("expected codexSupportsBypassHookTrust=true when --help lists --dangerously-bypass-hook-trust")
+	t.Setenv("FLEET_SKIP_AUTO_TRUST", "")
+	supportedBin := se.writeExec("codex-supported", "#!/bin/sh\necho 'Options:\n  --remote <ADDR>\n  --dangerously-bypass-hook-trust'\n")
+	supportedHelp := codexHelpOutput(supportedBin, "")
+	if !codexBypassHookTrustFromHelp(supportedHelp) {
+		t.Fatal("expected codexBypassHookTrustFromHelp=true when --help lists --dangerously-bypass-hook-trust")
 	}
+	t.Setenv("FLEET_SKIP_AUTO_TRUST", "1")
+	if codexBypassHookTrustFromHelp(supportedHelp) {
+		t.Fatal("expected codexBypassHookTrustFromHelp=false when FLEET_SKIP_AUTO_TRUST=1")
+	}
+	t.Setenv("FLEET_SKIP_AUTO_TRUST", "")
 	unsupportedBin := se.writeExec("codex-unsupported", "#!/bin/sh\necho 'Options:\n  --approve-for-me'\n")
-	if codexSupportsBypassHookTrust(unsupportedBin, "") {
-		t.Fatal("expected codexSupportsBypassHookTrust=false when --help omits --dangerously-bypass-hook-trust")
+	unsupportedHelp := codexHelpOutput(unsupportedBin, "")
+	if codexBypassHookTrustFromHelp(unsupportedHelp) {
+		t.Fatal("expected codexBypassHookTrustFromHelp=false when --help omits --dangerously-bypass-hook-trust")
 	}
 	failingBin := se.writeExec("codex-failing", "#!/bin/sh\necho '--dangerously-bypass-hook-trust' >&2\nexit 1\n")
-	if codexSupportsBypassHookTrust(failingBin, "") {
-		t.Fatal("expected codexSupportsBypassHookTrust=false when --help exits non-zero")
+	if codexBypassHookTrustFromHelp(codexHelpOutput(failingBin, "")) {
+		t.Fatal("expected codexBypassHookTrustFromHelp=false when --help exits non-zero")
 	}
-	if codexSupportsBypassHookTrust("", "") {
-		t.Fatal("expected codexSupportsBypassHookTrust=false for empty binary path")
+	if codexBypassHookTrustFromHelp(codexHelpOutput("", "")) {
+		t.Fatal("expected codexBypassHookTrustFromHelp=false for empty binary path")
 	}
+
+	sockBase, err := os.MkdirTemp("/tmp", "cas-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockBase) })
+	codexHome := filepath.Join(sockBase, "ch")
+	t.Setenv("CODEX_HOME", codexHome)
+	if codexShouldUseRemoteDaemonFromHelp(supportedHelp) {
+		t.Fatal("expected codexShouldUseRemoteDaemonFromHelp=false when control socket does not exist")
+	}
+	sockPath := CodexAppServerControlSock()
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if codexShouldUseRemoteDaemonFromHelp(supportedHelp) {
+		t.Fatal("expected codexShouldUseRemoteDaemonFromHelp=false for stale non-listening socket file")
+	}
+	if err := os.Remove(sockPath); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	t.Setenv("FLEET_CODEX_SKIP_REMOTE_CONTROL", "")
+	t.Setenv("FLEET_CODEX_NO_DAEMON", "")
+	if !codexShouldUseRemoteDaemonFromHelp(supportedHelp) {
+		t.Fatal("expected codexShouldUseRemoteDaemonFromHelp=true when --help lists --remote and socket is listening")
+	}
+	if codexShouldUseRemoteDaemonFromHelp(unsupportedHelp) {
+		t.Fatal("expected codexShouldUseRemoteDaemonFromHelp=false when --help omits --remote")
+	}
+	t.Setenv("FLEET_CODEX_NO_DAEMON", "1")
+	if codexShouldUseRemoteDaemonFromHelp(supportedHelp) {
+		t.Fatal("expected codexShouldUseRemoteDaemonFromHelp=false when FLEET_CODEX_NO_DAEMON=1")
+	}
+	t.Setenv("FLEET_CODEX_NO_DAEMON", "")
+	t.Setenv("FLEET_CODEX_SKIP_REMOTE_CONTROL", "1")
+	if codexShouldUseRemoteDaemonFromHelp(supportedHelp) {
+		t.Fatal("expected codexShouldUseRemoteDaemonFromHelp=false when FLEET_CODEX_SKIP_REMOTE_CONTROL=1")
+	}
+	t.Setenv("FLEET_CODEX_SKIP_REMOTE_CONTROL", "")
+	t.Setenv("CODEX_HOME", "")
 
 	// 3. End-to-end Start across Rex and tmux.
 	se.installFakeRex()
@@ -2228,7 +2304,7 @@ while True:
 	}
 	resCh := make(chan res, 1)
 	go func() {
-		interrupted, err := runRexChild(script, os.Getenv("PATH"), nil, "stubborn", PolicyAuto, filepath.Join(dir, "state.json"), sigCh, &out, &errBuf)
+		interrupted, err := runRexChild(Spec{Name: HarnessClaude}, script, os.Getenv("PATH"), nil, "stubborn", "", PolicyAuto, filepath.Join(dir, "state.json"), sigCh, &out, &errBuf)
 		resCh <- res{interrupted: interrupted, err: err}
 	}()
 
@@ -2265,5 +2341,230 @@ while True:
 
 	if err := syscall.Kill(childPID, 0); err == nil {
 		t.Fatalf("expected stubborn child pid %d to be dead after runRexChild returned", childPID)
+	}
+}
+
+func TestCodexMatchesProcessExcludesAppServer(t *testing.T) {
+	spec, err := GetSpec(HarnessCodex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !spec.MatchesProcess("/Users/datdo/.local/bin/codex --remote unix:// --approve-for-me") {
+		t.Fatal("expected codex TUI command to match Spec.MatchesProcess")
+	}
+	if spec.MatchesProcess("/Users/datdo/.codex/packages/app-server-daemon/bin/codex app-server --remote-control --listen unix:// --managed-daemon") {
+		t.Fatal("expected codex app-server daemon command NOT to match Spec.MatchesProcess")
+	}
+}
+
+func TestCodexManagedBindingAndDaemonResolution(t *testing.T) {
+	se := newSessionEnv(t)
+	codexHome := filepath.Join(se.base, "codex-home")
+	t.Setenv("CODEX_HOME", codexHome)
+	daemonDir := filepath.Join(codexHome, "app-server-daemon")
+	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(daemonDir, "daemon.pid"), []byte(`{"pid":54321}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origLookup := lookupProcCmdFn
+	lookupProcCmdFn = func(pid int) string {
+		switch pid {
+		case 65432:
+			return "/usr/local/bin/codex app-server --listen unix://"
+		case 70001, 70002:
+			return "/bin/bash -lc 'fleet agent-hook --harness codex'"
+		case 70003:
+			return "/usr/local/bin/codex --remote unix://"
+		default:
+			return "/usr/local/bin/codex --remote unix://"
+		}
+	}
+	t.Cleanup(func() { lookupProcCmdFn = origLookup })
+	origPPID := lookupProcPPIDFn
+	lookupProcPPIDFn = func(pid int) int {
+		switch pid {
+		case 70001:
+			return 65432
+		case 70002:
+			return 12345
+		case 70003:
+			return 65432
+		default:
+			return 1
+		}
+	}
+	t.Cleanup(func() { lookupProcPPIDFn = origPPID })
+
+	if !IsCodexAppServerPID(54321) {
+		t.Fatal("expected daemon.pid match to identify app-server PID")
+	}
+	if !IsCodexAppServerPID(65432) {
+		t.Fatal("expected ps fallback to identify app-server PID")
+	}
+	if IsCodexAppServerPID(12345) {
+		t.Fatal("expected plain codex TUI PID not to be classified as app-server PID")
+	}
+	if !IsCodexAppServerPID(70001) {
+		t.Fatal("expected shell wrapper under codex app-server to be classified as app-server PID")
+	}
+	if IsCodexAppServerPID(70002) {
+		t.Fatal("expected shell wrapper under codex TUI NOT to be classified as app-server PID")
+	}
+	if IsCodexAppServerPID(70003) {
+		t.Fatal("expected codex TUI child under app-server NOT to be classified as app-server PID")
+	}
+
+	repo := filepath.Join(se.base, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p1 := exec.Command("sleep", "30")
+	p2 := exec.Command("sleep", "30")
+	if err := p1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p1.Process.Kill(); _, _ = p1.Process.Wait() })
+	if err := p2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p2.Process.Kill(); _, _ = p2.Process.Wait() })
+
+	state1 := filepath.Join(se.base, "rex1.json")
+	state2 := filepath.Join(se.base, "rex2.json")
+	if err := registerCodexBinding(CodexManagedBinding{
+		Name: "dead-old", Backend: "rex", Directory: repo, Policy: "auto", PID: 999999, CreatedAt: 50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := registerCodexBinding(CodexManagedBinding{
+		Name: "sess-1", Backend: "rex", Directory: repo, Policy: "auto",
+		StateFile: state1, RexSession: "rs-1", RexBlock: "rb-1", PID: p1.Process.Pid, CreatedAt: 100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := registerCodexBinding(CodexManagedBinding{
+		Name: "sess-2", Backend: "rex", Directory: repo, Policy: "safe",
+		StateFile: state2, RexSession: "rs-2", RexBlock: "rb-2", PID: p2.Process.Pid, CreatedAt: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b1, ok := ResolveCodexHookContext("thread-1", repo, "/tmp/t1.jsonl")
+	if !ok || b1.Name != "sess-1" || b1.PID != p1.Process.Pid || b1.RexSession != "rs-1" {
+		t.Fatalf("expected oldest live binding sess-1 claimed, got ok=%v b=%+v", ok, b1)
+	}
+	if st, sOK := readTrackedStateFile(state1); !sOK || st.ID != "thread-1" || st.PID != strconv.Itoa(p1.Process.Pid) {
+		t.Fatalf("expected state1 synced on claim, got ok=%v st=%+v", sOK, st)
+	}
+	// Repeat hook for thread-1 matches exact RawID without stealing sess-2.
+	b1Again, ok := ResolveCodexHookContext("thread-1", repo, "/tmp/t1.jsonl")
+	if !ok || b1Again.Name != "sess-1" {
+		t.Fatalf("expected exact match for thread-1, got ok=%v b=%+v", ok, b1Again)
+	}
+	b2, ok := ResolveCodexHookContext("thread-2", repo, "/tmp/t2.jsonl")
+	if !ok || b2.Name != "sess-2" || b2.PID != p2.Process.Pid {
+		t.Fatalf("expected second live binding sess-2 claimed, got ok=%v b=%+v", ok, b2)
+	}
+	if _, err := os.Stat(codexBindingPath("dead-old")); !os.IsNotExist(err) {
+		t.Fatalf("expected dead binding pruned, got err=%v", err)
+	}
+}
+
+func TestStartCodexRexWithRemoteDaemonCorrelatesAppServerHook(t *testing.T) {
+	se := newSessionEnv(t)
+	_ = se.installFakeRex()
+	t.Setenv("FLEET_CODEX_SKIP_REMOTE_CONTROL", "")
+	t.Setenv("FLEET_CODEX_NO_DAEMON", "")
+
+	sockBase, err := os.MkdirTemp("/tmp", "cas-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockBase) })
+	codexHome := filepath.Join(sockBase, "ch")
+	t.Setenv("CODEX_HOME", codexHome)
+	sockPath := CodexAppServerControlSock()
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	// Fake codex verifies --remote unix:// is passed, strips FLEET_SESSION_*/REX_* env vars
+	// and runs `fleet agent-hook --harness codex` from a subprocess whose ppid is recorded in daemon.pid
+	// to mimic app-server-daemon spawning hooks outside Rex's environment.
+	se.writeExec("codex", fmt.Sprintf(`#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, uuid
+from pathlib import Path
+args = sys.argv[1:]
+base = Path(%q)
+codex_home = Path(%q)
+if args == ["--help"]:
+    print("Usage: codex [OPTIONS]\n  --remote <ADDR>\n  --dangerously-bypass-hook-trust")
+    sys.exit(0)
+if args[:2] == ["remote-control", "start"]:
+    sys.exit(0)
+assert "--remote" in args and "unix://" in args, f"expected --remote unix:// in {args}"
+name = os.environ.get("FLEET_SESSION_NAME") or "unnamed"
+daemon_dir = codex_home / "app-server-daemon"
+daemon_dir.mkdir(parents=True, exist_ok=True)
+session_id = str(uuid.uuid4())
+transcript = base / (session_id + ".jsonl")
+transcript.touch()
+
+# Spawn an intermediate process (mimicking app-server-daemon) with clean env.
+clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_SESSION_", "REX_", "TMUX"))}
+helper = subprocess.Popen(["python3", "-c", f"""
+import json, os, subprocess, sys
+from pathlib import Path
+Path({str(daemon_dir)!r}, "daemon.pid").write_text(json.dumps({{"pid": os.getpid()}}))
+p = subprocess.run([%q, "agent-hook", "--harness", "codex"], text=True, input=json.dumps({{
+    "hook_event_name": "SessionStart",
+    "session_id": {session_id!r},
+    "cwd": os.getcwd(),
+    "transcript_path": {str(transcript)!r},
+}}), capture_output=True)
+sys.exit(p.returncode)
+"""], env=clean_env)
+assert helper.wait() == 0
+record = {"cwd": os.getcwd(), "args": args, "id": session_id, "pid": os.getpid(), "daemon_pid": helper.pid}
+(base / f"codex-{name}.json").write_text(json.dumps(record))
+(base / ("rex-ready-codex-" + name)).write_text(str(os.getpid()))
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True:
+    signal.pause()
+`, se.base, codexHome, testFleetBin))
+
+	repo := filepath.Join(se.base, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	backend, err := Start(StartOpts{
+		Harness: "codex", Name: "remote-rex", Directory: repo, UseRex: true,
+		Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
+	})
+	if err != nil || backend != "rex" {
+		t.Fatalf("codex Rex Start with --remote failed: backend=%q err=%v stderr=%s", backend, err, errBuf.String())
+	}
+	_ = se.waitRexReady("codex", "remote-rex", 0)
+	rec := se.readRecord("codex", "remote-rex")
+	if !slices.Contains(rec.Args, "--remote") || !slices.Contains(rec.Args, "unix://") {
+		t.Fatalf("expected --remote unix:// in codex args, got %v", rec.Args)
+	}
+	st, ok := readTrackedStateFile(filepath.Join(rexStateDir(HarnessCodex), "remote-rex.json"))
+	if !ok || st.ID != rec.ID || st.PID != strconv.Itoa(rec.PID) {
+		t.Fatalf("expected Rex state synced with TUI PID %d and ID %s, got ok=%v st=%+v", rec.PID, rec.ID, ok, st)
+	}
+	if err := Kill("codex", "remote-rex", &out); err != nil {
+		t.Fatalf("Kill(codex, remote-rex) failed: %v", err)
+	}
+	if _, statErr := os.Stat(codexBindingPath("remote-rex")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected binding cleaned up on Kill, got err=%v", statErr)
 	}
 }
