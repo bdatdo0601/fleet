@@ -529,4 +529,61 @@ describe('ChatBriefingDrawer', () => {
     await screen.findByText('Staging deploy #412 verified');
     await screen.findByText('Follow-up smoke suite passed');
   });
+
+  it('renders DigestStarBrief fields when expanding a live briefing item', async () => {
+    const now = Date.now();
+    const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    const board = {
+      items: [
+        {
+          digest_id: 'lb-star-1',
+          category: 'github',
+          severity: 'warn',
+          subject: 'github:fleet/app#77',
+          title: 'Deploy PR #77 ready',
+          brief_line: 'Approve PR #77 deploy',
+          summary: 'PR #77 needs final deploy sign-off.',
+          live_status: 'Waiting on review in #ops',
+          priority_score: 84,
+          priority_reason: 'jev:high · github',
+          channel_id: 'work',
+          group_key: 'repo:fleet/app',
+          group_label: 'app',
+          urgency: 'action',
+          event_count: 2,
+          brief: {
+            situation: 'Release PR #77 passed CI after hotfix.',
+            task: 'Approve production workflow.',
+            action: 'GitHub Action built and signed release artifact.',
+            result: 'Artifact ready for rollout.',
+            current_state: 'action_needed',
+            state_detail: 'Needs manual deploy approval',
+            model: 'local/qwen3:8b',
+            revision: 2,
+          },
+          created_at: iso(-5 * 60_000),
+          updated_at: iso(-5 * 60_000),
+        },
+      ],
+      counts: { total: 1, action: 1, fyi: 0, deferred: 0 },
+      max_items: 24,
+      recheck_policy: 'active',
+    };
+
+    testServer.use(http.get('/v1/assistant/briefing', () => HttpResponse.json(board)));
+
+    render(ChatBriefingDrawer, { props: { active: true } });
+
+    const headline = await screen.findByText('Approve PR #77 deploy');
+    await screen.findByText('Waiting on review in #ops');
+
+    await fireEvent.click(headline);
+
+    await screen.findByText('Release PR #77 passed CI after hotfix.');
+    await screen.findByText('Approve production workflow.');
+    await screen.findByText('GitHub Action built and signed release artifact.');
+    await screen.findByText('Artifact ready for rollout.');
+    await screen.findByText('Needs manual deploy approval');
+  });
 });

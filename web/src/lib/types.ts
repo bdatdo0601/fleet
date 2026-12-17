@@ -1,7 +1,7 @@
 import type { HITLScorecard } from './chat/permissions';
 import type { WidgetActionState } from './chat/widgetActionState';
 import type { JsonObject, JsonValue } from './decode';
-import type { DigestBrief, DigestRawEvent } from './triageTypes';
+import type { DigestBrief, DigestRawEvent, MuteRule } from './triageTypes';
 
 export type BadgeVariant = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
 
@@ -387,6 +387,11 @@ export interface DigestItem {
   briefing_line?: string;
   briefing_suggested_action?: string;
   briefing_state?: string;
+  priority_score?: number;
+  priority_reason?: string;
+  live_status?: string;
+  watch_condition?: string;
+  watch_max_checks?: number;
   briefing_next_check_at?: string;
   briefing_check_count?: number;
   triage_tier?: string;
@@ -410,24 +415,6 @@ export interface DigestPageResponse {
   has_more: boolean;
   next_cursor?: string;
 }
-
-export interface MuteRule {
-  id: string;
-  pattern?: string;
-  subject?: string;
-  actor?: string;
-  reason?: string;
-  until?: string;
-  scope?: string;
-  source?: string;
-  kind?: string;
-}
-
-export type {
-  InboxQueueCounts,
-  InboxQueueItem,
-  InboxQueueResponse,
-} from './triageTypes';
 
 export interface AttentionFeed {
   agents?: AgentSession[];
@@ -537,4 +524,8 @@ export type {
   EventDecision,
   EventsListResponse,
   FleetEvent,
+  InboxQueueCounts,
+  InboxQueueItem,
+  InboxQueueResponse,
+  MuteRule,
 } from './triageTypes';

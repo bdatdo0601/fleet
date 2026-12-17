@@ -1,7 +1,12 @@
 import { getStringProp, isJsonObject, type JsonObject, type JsonValue } from '../decode';
-import type { BriefingLinkedTopic, LiveBriefingCounts, LiveBriefingItem } from '../triageTypes';
+import type {
+  BriefingLinkedTopic,
+  DigestBrief,
+  LiveBriefingCounts,
+  LiveBriefingItem,
+} from '../triageTypes';
 import type { BadgeVariant } from '../types';
-import { compareBriefingPriority, maxGroupPriority } from './briefingPriority';
+import { compareBriefingPriority, decodeDigestBrief, maxGroupPriority } from './briefingPriority';
 
 export {
   formatBriefingExpiryHint,
@@ -18,6 +23,7 @@ export interface BriefingItem {
   brief_line: string;
   summary: string;
   suggested_action: string;
+  brief?: DigestBrief;
   briefing_state: string;
   priority_score: number;
   priority_reason: string;
@@ -301,6 +307,7 @@ export function decodeBriefingItem(
     brief_line: getStringProp(raw, 'brief_line'),
     summary: getStringProp(raw, 'summary'),
     suggested_action: getStringProp(raw, 'suggested_action'),
+    brief: decodeDigestBrief(raw.brief),
     briefing_state: getStringProp(raw, 'briefing_state'),
     priority_score: finiteOrZero(raw.priority_score),
     priority_reason: getStringProp(raw, 'priority_reason'),
@@ -490,6 +497,7 @@ export function liveItemToBriefingItem(item: LiveBriefingItem) {
     brief_line: textOrEmpty(item.brief_line),
     summary: textOrEmpty(item.summary),
     suggested_action: textOrEmpty(item.suggested_action),
+    brief: item.brief,
     briefing_state: textOrEmpty(item.briefing_state),
     priority_score: item.priority_score ?? 0,
     priority_reason: textOrEmpty(item.priority_reason),

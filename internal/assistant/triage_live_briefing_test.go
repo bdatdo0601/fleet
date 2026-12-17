@@ -535,3 +535,118 @@ func TestResearchBriefActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 		}
 	}
 }
+
+func TestBriefingStarIntegrationWithJevWorkerAndBoard(t *testing.T) {
+	t.Parallel()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	now := time.Now().UTC().Truncate(time.Second)
+	nowISO := formatTimerUTC(now)
+
+	flaggedBrief := &DigestBrief{
+		Situation:    "Alice asked <@U01234567> in C01234567 about prod cutover.",
+		Task:         "Confirm cutover window in C01234567.",
+		CurrentState: "needs_reply",
+		StateDetail:  "Waiting on reply in C01234567",
+		Revision:     1,
+	}
+	plainItem := DigestItem{
+		ID:               "dg-star-drop",
+		Category:         "slack",
+		SuggestedChannel: "general",
+		Subject:          "slack:C999:noise",
+		Title:            "Routine status heartbeat",
+		Summary:          "All green",
+		Severity:         "info",
+		Status:           DigestStatusOpen,
+		EventCount:       1,
+		CreatedAt:        nowISO,
+		UpdatedAt:        nowISO,
+	}
+	flaggedItem := DigestItem{
+		ID:               "dg-star-keep",
+		Category:         "slack",
+		SuggestedChannel: "work",
+		Subject:          "slack:T1:C01234567:ts1",
+		Title:            "Cutover question",
+		Summary:          "Alice asked about prod cutover.",
+		Severity:         "info",
+		Status:           DigestStatusOpen,
+		EventCount:       1,
+		Brief:            flaggedBrief,
+		CreatedAt:        nowISO,
+		UpdatedAt:        nowISO,
+	}
+	var err error
+	if plainItem, err = eng.store.UpsertDigestItem(plainItem); err != nil {
+		t.Fatal(err)
+	}
+	if flaggedItem, err = eng.store.UpsertDigestItem(flaggedItem); err != nil {
+		t.Fatal(err)
+	}
+
+	var st TriageStatus
+	surviving := eng.applyJevFastNoiseDrop(
+		[]DigestItem{plainItem, flaggedItem},
+		map[string]jevCardScore{
+			"dg-star-drop": {Disposition: "noise", Confidence: 0.95, PriorityScore: 5, PriorityTier: "ignore"},
+			"dg-star-keep": {Disposition: "noise", Confidence: 0.95, PriorityScore: 70, PriorityTier: "high"},
+		},
+		nowISO,
+		&st,
+	)
+	if len(surviving) != 1 || surviving[0].ID != "dg-star-keep" || st.NoiseCount != 1 {
+		t.Fatalf("expected needs_reply STAR card protected from fast noise drop, got surviving=%+v status=%+v", surviving, st)
+	}
+	if score := fallbackPriorityScoreForItem(flaggedItem, "fyi"); score != 70 {
+		t.Fatalf("expected needs_reply fallback priority=70, got %d", score)
+	}
+
+	chs, uids := collectSlackLookupInputsForItem(flaggedItem)
+	if len(chs) != 1 || chs[0] != "C01234567" || len(uids) != 1 || uids[0] != "U01234567" {
+		t.Fatalf("expected Slack IDs extracted from STAR brief, got chs=%v uids=%v", chs, uids)
+	}
+	resolved := applySlackDisplayNamesToItems(
+		[]DigestItem{flaggedItem},
+		map[string]map[string]string{"C01234567": {"display": "#prod-ops"}},
+		map[string]string{"U01234567": "alice"},
+	)
+	ctxJSON := eng.buildBriefingWorkerContext(t.Context(), resolved)
+	if !strings.Contains(ctxJSON, "#prod-ops") || !strings.Contains(ctxJSON, "@alice") || !strings.Contains(ctxJSON, `"brief":`) {
+		t.Fatalf("expected worker context to contain STAR brief with resolved Slack tokens, got %s", ctxJSON)
+	}
+
+	boardActive := DigestItem{
+		ID:               "dg-star-board",
+		Category:         "slack",
+		SuggestedChannel: "work",
+		Subject:          "slack:T1:C09876543:ts2",
+		Title:            "Rollout approval needed",
+		Summary:          "Confirm rollback threshold before deploy.",
+		Severity:         "info",
+		Status:           DigestStatusNotified,
+		BriefingUrgency:  "action",
+		BriefingLine:     "Confirm rollback threshold",
+		PriorityScore:    82,
+		EventCount:       1,
+		Brief:            flaggedBrief,
+		CreatedAt:        nowISO,
+		UpdatedAt:        nowISO,
+	}
+	if _, err := eng.store.UpsertDigestItem(boardActive); err != nil {
+		t.Fatal(err)
+	}
+	board, err := eng.GetLiveBriefingBoard(now)
+	if err != nil {
+		t.Fatalf("GetLiveBriefingBoard failed: %v", err)
+	}
+	if len(board.Items) != 1 || board.Items[0].Brief == nil || board.Items[0].LiveStatus != "Waiting on reply in C01234567" {
+		t.Fatalf("expected live briefing item with STAR brief and derived LiveStatus, got %+v", board.Items)
+	}
+
+	state := eng.buildJevBatchState(eng.Config(), []DigestItem{flaggedItem}, []DigestItem{boardActive}, "sweep")
+	rawState, _ := json.Marshal(state)
+	if !strings.Contains(string(rawState), `"brief_state":"needs_reply"`) || !strings.Contains(string(rawState), `"brief_detail":"Waiting on reply in C01234567"`) {
+		t.Fatalf("expected active_briefings STAR state attached to Jev state, got %s", rawState)
+	}
+}
