@@ -3,7 +3,9 @@ package node
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 )
@@ -50,6 +52,14 @@ func (d *Daemon) scheduleCodexPermissionDebounce(ctx context.Context, normHarnes
 	if ts.state == "" {
 		ts.state = "working"
 		metaChanged = true
+	}
+	// A hook for the same approval can arrive after the app-server request.
+	// Keep the authoritative request even when the hook uses a different tool name.
+	if ts.permDebouncePending["source"] == "app_server" || ts.pendingAction["source"] == "app_server" {
+		seq, data := d.persistIfHookMetaChangedLocked(metaChanged)
+		d.mu.Unlock()
+		d.writePersistedSessions(seq, data)
+		return
 	}
 	if ts.state == "waiting_permission" && isSameWaitingPrompt(ts.pendingAction, env.PendingAction) {
 		pendingChanged := mergePendingActionMissing(ts.pendingAction, env.PendingAction)
@@ -98,12 +108,37 @@ func (d *Daemon) fireCodexPermissionDebounce(parentCtx context.Context, rawID st
 
 	ctx, cancel := context.WithTimeout(parentCtx, 6*time.Second)
 	defer cancel()
+	if d.codexAS != nil && d.codexAS.isThreadLoaded(rawID) && d.codexAS.confirmNoApproval(ctx, rawID) {
+		return
+	}
 	if tgt, ok := resolvePTYTarget(snapTS); ok {
 		if screen, err := d.capturePTYTail(ctx, tgt); err == nil && !looksLikeWaitingPrompt(screen) {
 			return
 		}
 	}
 	d.processHookResolved(ctx, "codex", rawID, env, "waiting_permission", seq)
+}
+
+// PermissionRequest can precede automatic review. A long-running command can
+// still be executing when the grace period ends, before PostToolUse arrives.
+func (c *codexAppServerClient) confirmNoApproval(ctx context.Context, threadID string) bool {
+	raw, err := c.call(ctx, "thread/read", map[string]any{"threadId": threadID, "includeTurns": false})
+	if err != nil {
+		return false
+	}
+	var resp struct {
+		Thread struct {
+			Status struct {
+				Type  string   `json:"type"`
+				Flags []string `json:"activeFlags"`
+			} `json:"status"`
+		} `json:"thread"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return false
+	}
+	status := resp.Thread.Status
+	return status.Type == "idle" || (status.Type == "active" && status.Flags != nil && !slices.Contains(status.Flags, "waitingOnApproval"))
 }
 
 func (d *Daemon) resolveHookTargetSessionLocked(normHarness, rawID string, env HookEnvelope, expectedDebounceSeq uint64) (*trackedSession, bool, bool) {
@@ -116,6 +151,13 @@ func (d *Daemon) resolveHookTargetSessionLocked(normHarness, rawID string, env H
 		return ts, true, true
 	}
 	ts, exists := d.ensureHookTrackedSessionLocked(normHarness, rawID, env)
+	// A parallel tool can finish while the app server is waiting on a different command.
+	if normHarness == "codex" && (env.Event == "PostToolUse" || env.Event == "PreToolUse") && env.State == "working" {
+		id := cmp.Or(ts.permDebouncePending["action_id"], ts.pendingAction["action_id"])
+		if strings.HasPrefix(id, "codex-as:") && d.codexAS.hasPendingAction(id) {
+			return ts, exists, false
+		}
+	}
 	d.cancelPermDebounceLocked(ts)
 	return ts, exists, true
 }

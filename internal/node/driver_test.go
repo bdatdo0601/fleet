@@ -59,11 +59,12 @@ func (m *mockCodexTransport) Close() error {
 func TestCodexAppServerStreamApproveSteerAndResolveElsewhere(t *testing.T) {
 	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	d, err := New(Opts{
-		Device:              "laptop",
-		APIURL:              "http://127.0.0.1:7443",
-		CodexBin:            "/bin/echo",
-		ProbeProvidersFn:    agents.DefaultProviderProfiles,
-		DisableStreamTailer: true,
+		Device:               "laptop",
+		CodexPermissionGrace: 20 * time.Millisecond,
+		APIURL:               "http://127.0.0.1:7443",
+		CodexBin:             "/bin/echo",
+		ProbeProvidersFn:     agents.DefaultProviderProfiles,
+		DisableStreamTailer:  true,
 	})
 	if err != nil {
 		t.Fatal(err)

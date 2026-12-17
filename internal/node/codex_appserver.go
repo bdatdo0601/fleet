@@ -27,11 +27,12 @@ type codexTransport interface {
 }
 
 type codexPendingReq struct {
-	ActionID string
-	RawID    json.RawMessage
-	Method   string
-	ThreadID string
-	Params   map[string]any
+	ApprovalDue time.Time
+	ActionID    string
+	RawID       json.RawMessage
+	Method      string
+	ThreadID    string
+	Params      map[string]any
 }
 
 type codexRPCMsg struct {
@@ -131,6 +132,7 @@ func (c *codexAppServerClient) runOnce(ctx context.Context) error {
 	c.mu.Unlock()
 
 	defer func() {
+		var disconnected map[string]codexPendingReq
 		c.mu.Lock()
 		if c.conn == conn {
 			c.runCtx = nil
@@ -142,7 +144,8 @@ func (c *codexAppServerClient) runOnce(ctx context.Context) error {
 			clear(c.ephemeralThreads)
 			clear(c.activeTurns)
 			clear(c.agentTextBuf)
-			clear(c.pending)
+			disconnected = c.pending
+			c.pending = make(map[string]codexPendingReq)
 		}
 		for id, ch := range c.waiters {
 			close(ch)
@@ -150,6 +153,11 @@ func (c *codexAppServerClient) runOnce(ctx context.Context) error {
 		}
 		c.mu.Unlock()
 		_ = conn.Close()
+		if c.daemon != nil {
+			for id, req := range disconnected {
+				c.daemon.clearPendingActionIfMatch(req.ThreadID, id)
+			}
+		}
 	}()
 
 	errCh := make(chan error, 1)
@@ -199,10 +207,8 @@ func (c *codexAppServerClient) readLoop(ctx context.Context, conn codexTransport
 	}
 }
 
-func (c *codexAppServerClient) handshake(ctx context.Context) error {
-	hsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if _, err := c.call(hsCtx, "initialize", map[string]any{
+func (c *codexAppServerClient) initialize(ctx context.Context) error {
+	if _, err := c.call(ctx, "initialize", map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "fleet-node",
 			"version": cmp.Or(version.Version, "dev"),
@@ -210,7 +216,13 @@ func (c *codexAppServerClient) handshake(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	if err := c.notify("initialized", map[string]any{}); err != nil {
+	return c.notify("initialized", map[string]any{})
+}
+
+func (c *codexAppServerClient) handshake(ctx context.Context) error {
+	hsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := c.initialize(hsCtx); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -357,6 +369,7 @@ func (c *codexAppServerClient) handleTurnAndDeltaNotification(method, threadID s
 		c.mu.Unlock()
 		c.applyProgressDelta(threadID, progressDelta{ResetTurn: true, ImmediatePush: true})
 	case "turn/completed":
+		c.finishThreadRequests(threadID)
 		c.mu.Lock()
 		delete(c.activeTurns, threadID)
 		delete(c.agentTextBuf, threadID)

@@ -393,11 +393,12 @@ type NodeRespondPendingResult struct {
 
 // NodeCloseParams is the RPC payload for `node.close`.
 type NodeCloseParams struct {
-	SessionID string `json:"session_id"`
-	Harness   string `json:"harness"`
-	Name      string `json:"name,omitempty"`
-	FullRawID string `json:"full_raw_id,omitempty"`
-	PID       *int   `json:"pid,omitempty"`
+	DuplicateSpawn bool   `json:"duplicate_spawn,omitempty"`
+	SessionID      string `json:"session_id"`
+	Harness        string `json:"harness"`
+	Name           string `json:"name,omitempty"`
+	FullRawID      string `json:"full_raw_id,omitempty"`
+	PID            *int   `json:"pid,omitempty"`
 }
 
 // NodeCloseAllParams is the RPC payload for `node.close_all`.

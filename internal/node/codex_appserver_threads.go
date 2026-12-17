@@ -117,6 +117,7 @@ func (c *codexAppServerClient) handleThreadStatusChanged(threadID string, params
 			go c.subscribeThread(runCtx, threadID)
 		}
 	case "idle":
+		c.finishThreadRequests(threadID)
 		c.mu.Lock()
 		ephemeral := c.ephemeralThreads[threadID]
 		if !ephemeral {
@@ -129,6 +130,7 @@ func (c *codexAppServerClient) handleThreadStatusChanged(threadID string, params
 			c.pushCapabilitiesSnapshot(threadID)
 		}
 	case "notLoaded":
+		c.finishThreadRequests(threadID)
 		c.mu.Lock()
 		wasLoaded := c.loadedThreads[threadID]
 		delete(c.loadedThreads, threadID)
@@ -169,6 +171,7 @@ func (c *codexAppServerClient) handleThreadLifecycleNotification(method, threadI
 		c.handleThreadStatusChanged(threadID, params)
 	case "thread/closed", "thread/archived":
 		if threadID != "" {
+			c.finishThreadRequests(threadID)
 			c.mu.Lock()
 			delete(c.loadedThreads, threadID)
 			delete(c.subscribedThreads, threadID)
@@ -194,6 +197,24 @@ func (c *codexAppServerClient) handleThreadLifecycleNotification(method, threadI
 		c.mu.Unlock()
 		if c.daemon != nil && threadID != "" {
 			c.daemon.clearPendingActionIfMatch(threadID, actionID)
+		}
+	}
+}
+
+// A turn may end without a separate serverRequest/resolved notification.
+func (c *codexAppServerClient) finishThreadRequests(threadID string) {
+	var ids []string
+	c.mu.Lock()
+	for id, req := range c.pending {
+		if req.ThreadID == threadID {
+			ids = append(ids, id)
+			delete(c.pending, id)
+		}
+	}
+	c.mu.Unlock()
+	if c.daemon != nil {
+		for _, id := range ids {
+			c.daemon.clearPendingActionIfMatch(threadID, id)
 		}
 	}
 }
