@@ -24,6 +24,7 @@ describe('InboxTriageSettingsSection', () => {
     let testedQuery = '';
     let savedMaxPendingDigests = 0;
     let savedFastDebounce = 0;
+    let savedDigestModel = '';
     let savedBriefingModel = '';
     let savedBriefingSynthesisModel = '';
     let savedJevScoringEnabled: boolean | undefined;
@@ -41,6 +42,7 @@ describe('InboxTriageSettingsSection', () => {
           bursty_max_wait_seconds: 120,
           briefing_merge_minutes: 15,
           respect_quiet_hours: true,
+          digest_model: 'local/default',
         },
         ingress_rules: [
           {
@@ -62,6 +64,7 @@ describe('InboxTriageSettingsSection', () => {
         const triage = events ? getObjectProp(events, 'triage') : null;
         savedFastDebounce = Number(triage?.fast_debounce_seconds || 0);
         savedMaxPendingDigests = Number(triage?.max_pending_digests || 0);
+        savedDigestModel = getStringProp(triage, 'digest_model');
         savedBriefingModel = getStringProp(triage, 'briefing_model');
         savedBriefingSynthesisModel = getStringProp(triage, 'briefing_synthesis_model');
         savedJevScoringEnabled = getBooleanProp(triage, 'jev_scoring_enabled', true);
@@ -136,6 +139,11 @@ describe('InboxTriageSettingsSection', () => {
     await fireEvent.input(maxPendingInput, { target: { value: '14' } });
     const fastDebInput = screen.getByLabelText('Fast Debounce (seconds)');
     await fireEvent.input(fastDebInput, { target: { value: '20' } });
+    const digestModelInput = screen.getByLabelText('Digest Synthesizer Model');
+    await screen.findByDisplayValue('local/default');
+    await fireEvent.input(digestModelInput, {
+      target: { value: 'local/qwen3:8b' },
+    });
     const briefingModelInput = screen.getByLabelText('Briefing Model');
     await fireEvent.input(briefingModelInput, {
       target: { value: 'thinkingmachines/inkling-2-small' },
@@ -159,6 +167,7 @@ describe('InboxTriageSettingsSection', () => {
     await waitFor(() => {
       expect(savedFastDebounce).toBe(20);
       expect(savedMaxPendingDigests).toBe(14);
+      expect(savedDigestModel).toBe('local/qwen3:8b');
       expect(savedBriefingModel).toBe('thinkingmachines/inkling-2-small');
       expect(savedBriefingSynthesisModel).toBe('anthropic/claude-sonnet-5.5');
       expect(savedJevScoringEnabled).toBe(false);

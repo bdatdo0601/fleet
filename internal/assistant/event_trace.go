@@ -116,6 +116,7 @@ func (e *Engine) TraceDigest(digestID string) (EventTraceReport, error) {
 					Source:    rr.Source,
 					Actor:     rr.Actor,
 					Title:     rr.Title,
+					Summary:   rr.Summary,
 					Severity:  rr.Severity,
 					CreatedAt: rr.CreatedAt,
 				})

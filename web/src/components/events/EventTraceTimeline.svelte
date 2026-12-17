@@ -154,6 +154,33 @@
       </div>
     {/if}
 
+    {#if report.raw_events && report.raw_events.length > 0}
+      <div class="flex flex-col gap-1 pb-1.5 border-b border-border-subtle">
+        <span class="text-[11px] font-medium text-text-soft">Raw events ({report.raw_events.length})</span>
+        <ul class="m-0 p-0 list-none flex flex-col gap-1">
+          {#each report.raw_events as ev, idx (`${ev.id}:${idx}`)}
+            <li class="rounded-[6px] border border-border-subtle bg-surface px-2 py-1 flex flex-col gap-0.5">
+              <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                <span class="font-mono text-[11px] text-text-muted">{ev.type}</span>
+                {#if ev.source}
+                  <span class="text-[11px] text-text-soft">{ev.source}</span>
+                {/if}
+                {#if ev.actor}
+                  <span class="text-[11px] text-text-soft">actor: {ev.actor}</span>
+                {/if}
+              </div>
+              {#if ev.title}
+                <div class="font-medium text-text break-words">{ev.title}</div>
+              {/if}
+              {#if ev.summary && ev.summary !== ev.title}
+                <div class="text-text-muted break-words">{ev.summary}</div>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
+
     {#if report.decisions.length === 0}
       <div class="text-text-soft">No recorded decisions yet.</div>
     {:else}

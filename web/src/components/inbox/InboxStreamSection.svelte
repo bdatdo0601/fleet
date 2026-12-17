@@ -476,8 +476,10 @@
           item={entry.digest}
           isRead={Boolean(entry.digest.read_at)}
           busy={Boolean(busyMap[`dig:${entry.digest.id}`])}
+          canManageTrust={appStore.isAdmin}
           {expanded}
           onToggleExpanded={() => toggleItemExpanded(entry.key, entry.defaultExpanded)}
+          onTrustUpdated={onRefresh}
           onEscalate={escalateDigest}
           onMuteSimilar={muteDigestSimilar}
           onMarkUnread={markDigestUnread}

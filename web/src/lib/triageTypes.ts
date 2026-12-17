@@ -26,10 +26,39 @@ export interface EventTriageConfig {
   low_max_wait_seconds?: number;
   briefing_merge_minutes?: number;
   respect_quiet_hours?: boolean;
+  digest_model?: string;
   model?: string;
   briefing_model?: string;
   briefing_synthesis_model?: string;
   jev_scoring_enabled?: boolean;
+}
+
+export interface DigestBrief {
+  situation?: string;
+  task?: string;
+  action?: string;
+  result?: string;
+  current_state?: string;
+  state_detail?: string;
+  model?: string;
+  revision?: number;
+  synthesized_at?: string;
+}
+
+export interface DigestRawEvent {
+  digest_id?: string;
+  raw_event_id: number;
+  event_type: string;
+  source: string;
+  actor?: string;
+  title?: string;
+  summary?: string;
+  severity?: string;
+  trusted: boolean;
+  trust_source?: string;
+  current_rule_trusted?: boolean;
+  current_rule_source?: string;
+  created_at?: string;
 }
 
 export interface TriageStatus {

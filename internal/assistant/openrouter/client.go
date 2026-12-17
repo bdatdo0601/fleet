@@ -253,6 +253,10 @@ func FlattenPromptParts(msgs []ChatMessage) []ChatMessage {
 	return out
 }
 
+func isLocalQwen3Model(model string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "qwen3")
+}
+
 func isDefaultOnReasoningModel(model string) bool {
 	low := strings.ToLower(strings.TrimSpace(model))
 	return strings.HasPrefix(low, "meta/muse-") || strings.HasPrefix(low, "thinkingmachines/inkling-") || strings.HasPrefix(low, "deepseek/deepseek-v4")
@@ -364,6 +368,9 @@ func BuildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMe
 		body["stream_options"] = map[string]any{"include_usage": true}
 	}
 	if isLocal {
+		if !stream && isLocalQwen3Model(model) {
+			body["think"] = false
+		}
 		if strings.Contains(strings.ToLower(targetBaseURL), ":11434") {
 			localCfg := normalizeLocalConfig(cfg.LocalLLM)
 			if localCfg.KeepAlive != "" {
@@ -471,16 +478,18 @@ func (c *Client) completeText(ctx context.Context, cfg Config, model, sysPrompt,
 	}
 	payload := BuildChatRequestBody(cfg, baseURL, effModel, msgs, nil, false, maxTokens, isLocal)
 	content, httpStatus, rawErrBody, err := c.completeTextOnce(ctx, baseURL, apiKey, effModel, isLocal, payload, rejectTruncated)
-	if err != nil && httpStatus == http.StatusBadRequest && payload["reasoning"] != nil && strings.Contains(strings.ToLower(rawErrBody), "reasoning") {
-		retryPayload := maps.Clone(payload)
-		delete(retryPayload, "reasoning")
-		payload = retryPayload
-		retryCtx := ctx
-		if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
-			meta.IsFallback = true
-			retryCtx = telemetry.WithInferenceMeta(ctx, meta)
+	for _, rejectKey := range []string{"reasoning", "think"} {
+		if err != nil && httpStatus == http.StatusBadRequest && payload[rejectKey] != nil && strings.Contains(strings.ToLower(rawErrBody), rejectKey) {
+			retryPayload := maps.Clone(payload)
+			delete(retryPayload, rejectKey)
+			payload = retryPayload
+			retryCtx := ctx
+			if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
+				meta.IsFallback = true
+				retryCtx = telemetry.WithInferenceMeta(ctx, meta)
+			}
+			content, httpStatus, rawErrBody, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload, rejectTruncated)
 		}
-		content, _, _, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload, rejectTruncated)
 	}
 	if shouldRetryLengthTruncation(ctx, err, maxTokens) {
 		retryPayload := maps.Clone(payload)

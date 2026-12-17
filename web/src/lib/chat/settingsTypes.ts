@@ -284,6 +284,7 @@ export interface SettingsFormState {
   evTriageLowMaxWaitSec: string;
   evTriageBriefingMergeMins: string;
   evTriageRespectQuietHours: boolean;
+  evTriageDigestModel: string;
   evTriageModel: string;
   evTriageBriefingModel: string;
   evTriageBriefingSynthesisModel: string;

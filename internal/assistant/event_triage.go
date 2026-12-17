@@ -522,7 +522,9 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 		rtCfg = resolved
 	}
 	activeBriefings, _ := e.store.ListLiveBriefingItems(24)
+	e.hydrateDigestRawEvents(due)
 	due = e.enrichBriefingSlackDisplayNames(ctx, due)
+	due = e.synthesizeDueDigestBriefs(ctx, rtCfg, tCfg, due, nowISO)
 	jevScores, _ := e.preScoreTriageBatchWithJev(ctx, rtCfg, tCfg, due, activeBriefings, mode)
 	due = e.applyJevFastNoiseDrop(due, jevScores, nowISO, &st)
 	if len(due) == 0 {
@@ -576,12 +578,17 @@ func (e *Engine) buildTriageCardViews(due []DigestItem) []map[string]any {
 			"subject":           it.Subject,
 			"title":             it.Title,
 			"summary":           truncateText(it.Summary, 700),
-			"bullets":           it.Bullets,
 			"event_count":       it.EventCount,
 			"severity":          it.Severity,
 			"trusted":           it.IsTrusted(),
 			"hold_count":        it.HoldCount,
 			"max_defers":        maxTriageDefers,
+		}
+		if it.Brief != nil {
+			entry["brief"] = it.Brief
+		}
+		if len(it.Bullets) > 0 {
+			entry["bullets"] = it.Bullets
 		}
 		if it.DeferWaitFor != "" {
 			entry["defer_wait_for"] = it.DeferWaitFor
@@ -598,20 +605,12 @@ func (e *Engine) buildTriageCardViews(due []DigestItem) []map[string]any {
 		if it.TraceKey != "" {
 			entry["trace_key"] = it.TraceKey
 		}
-		rawEvs, _ := e.store.ListDigestRawEvents(it.ID)
+		rawEvs := it.RawEvents
+		if len(rawEvs) == 0 && e.store != nil {
+			rawEvs, _ = e.store.ListDigestRawEvents(it.ID)
+		}
 		prefs.annotate(entry, it, rawEvs)
-		if len(rawEvs) > 0 {
-			sample := make([]map[string]any, 0, min(len(rawEvs), 5))
-			for _, re := range rawEvs[:min(len(rawEvs), 5)] {
-				sample = append(sample, map[string]any{
-					"raw_event_id": re.RawEventID,
-					"type":         re.EventType,
-					"source":       re.Source,
-					"actor":        re.Actor,
-					"trusted":      re.Trusted,
-					"title":        re.Title,
-				})
-			}
+		if sample := buildTriageRawEventsSample(rawEvs); len(sample) > 0 {
 			entry["raw_events_sample"] = sample
 		}
 		if it.Repo != "" {

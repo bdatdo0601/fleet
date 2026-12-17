@@ -105,7 +105,7 @@ func isZeroEventTriageConfig(t EventTriageConfig) bool {
 		t.FastDebounceSeconds == 0 && t.FastMaxWaitSeconds == 0 &&
 		t.BurstyDebounceSeconds == 0 && t.BurstyMaxWaitSeconds == 0 &&
 		t.LowDebounceSeconds == 0 && t.LowMaxWaitSeconds == 0 && t.BriefingMergeMinutes == nil &&
-		t.RespectQuietHours == nil && t.Model == ""
+		t.RespectQuietHours == nil && t.Model == "" && t.DigestModel == "" && t.BriefingModel == ""
 }
 
 func isZeroEventsConfig(ev EventsConfig) bool {

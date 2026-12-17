@@ -169,6 +169,9 @@ func TestRunTriageSweepDualSurfacingHoldsBudgetsAndQuietHours(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		if maybeHandleMockDigestSynthesis(w, r) {
+			return
+		}
 		var req struct {
 			Messages []struct {
 				Role    string `json:"role"`
@@ -543,6 +546,9 @@ func TestTriageBriefingRespectsChannelPolicyDigestPingAndGeneralRateLimit(t *tes
 			http.NotFound(w, r)
 			return
 		}
+		if maybeHandleMockDigestSynthesis(w, r) {
+			return
+		}
 		var req struct {
 			Messages []struct {
 				Role    string `json:"role"`
@@ -746,6 +752,9 @@ func TestTriagePriorityDebounceVisibilityGateAndEDF(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		if maybeHandleMockDigestSynthesis(w, r) {
+			return
+		}
 		var req struct {
 			Messages []struct {
 				Role    string `json:"role"`
@@ -931,6 +940,9 @@ func TestTriageLiveBriefingBoardRoutingAndDiscordDelivery(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		if maybeHandleMockDigestSynthesis(w, r) {
+			return
+		}
 		var req struct {
 			Messages []struct {
 				Role    string `json:"role"`
@@ -1053,6 +1065,9 @@ func TestTriageSweepConcurrentCASAndHoldLimits(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			http.NotFound(w, r)
+			return
+		}
+		if maybeHandleMockDigestSynthesis(w, r) {
 			return
 		}
 		var req struct {
@@ -1192,6 +1207,9 @@ func TestTriageMaxPendingDigestsEarlyFlushAndCoalescedCap(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		if maybeHandleMockDigestSynthesis(w, r) {
+			return
+		}
 		var req struct {
 			Messages []struct {
 				Role    string `json:"role"`
@@ -1285,6 +1303,9 @@ func TestTriageDeferModesAndQuietPrepInvestigate(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			http.NotFound(w, r)
+			return
+		}
+		if maybeHandleMockDigestSynthesis(w, r) {
 			return
 		}
 		var req struct {
@@ -1744,6 +1765,9 @@ func TestBriefingTransientRetryResumesBriefingHeldItemsAndClearsNote(t *testing.
 			http.NotFound(w, r)
 			return
 		}
+		if maybeHandleMockDigestSynthesis(w, r) {
+			return
+		}
 		var req struct {
 			Messages []struct {
 				Content string `json:"content"`
@@ -1861,6 +1885,9 @@ func TestTriageDoesNotRetryNonRetryable4xx(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			http.NotFound(w, r)
+			return
+		}
+		if maybeHandleMockDigestSynthesis(w, r) {
 			return
 		}
 		mu.Lock()

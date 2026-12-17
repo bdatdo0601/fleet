@@ -7,8 +7,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 func (e *Engine) ensureInvestigateTarget(first resolvedTriageCard) (Channel, string, string, bool) {
@@ -64,7 +62,11 @@ func (e *Engine) collectInvestigateGroupPrompt(topicID string, group []resolvedT
 		e.attachDigestBindings(topicID, &g.Item)
 		allBindings = append(allBindings, g.Item.Bindings...)
 		line := fmt.Sprintf("- [%s/%s] %s: %s", g.Item.Category, cmp.Or(sev, "info"), cmp.Or(g.Decision.Title, g.Item.Title), cmp.Or(g.Decision.Summary, g.Item.Summary))
-		if len(g.Item.Bullets) > 0 {
+		if g.Item.Brief.hasContent() {
+			if body := formatDigestBodyForAgent(&g.Item); body != "" {
+				line += "\n  " + strings.ReplaceAll(body, "\n", "\n  ")
+			}
+		} else if len(g.Item.Bullets) > 0 {
 			line += "\n  " + strings.Join(g.Item.Bullets[:min(len(g.Item.Bullets), 3)], " | ")
 		}
 		promptLines = append(promptLines, line)
@@ -185,38 +187,4 @@ func pluralS(n int) string {
 		return ""
 	}
 	return "s"
-}
-
-func formatSingleEventContextLine(ev events.Event) string {
-	evType := strings.ToLower(strings.TrimSpace(ev.Type))
-	if strings.HasPrefix(evType, "agent.") {
-		label := cmp.Or(strVal(ev.Payload["name"]), strVal(ev.Payload["session_id"]), ev.Subject, "session")
-		if !eventOriginTrusted(ev) {
-			label = cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject, "session")
-		}
-		state := cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]), "updated")
-		loc := ""
-		if repo := strings.TrimSpace(strVal(ev.Payload["repo"])); repo != "" {
-			loc = " [" + repo
-			if branch := strings.TrimSpace(strVal(ev.Payload["branch"])); branch != "" {
-				loc += "@" + branch
-			}
-			loc += "]"
-		}
-		excerpt := truncateText(strings.Join(strings.Fields(cmp.Or(strVal(ev.Payload["last_assistant"]), strVal(ev.Payload["summary"]), ev.Summary)), " "), 220)
-		line := fmt.Sprintf("- `%s` -> `%s`%s", label, state, loc)
-		if diff := strings.TrimSpace(strVal(ev.Payload["git_diff_stat"])); diff != "" {
-			line += fmt.Sprintf(" (`%s`)", truncateText(diff, 80))
-		}
-		if excerpt != "" {
-			line += ": " + excerpt
-		}
-		return line
-	}
-	headline := truncateText(cmp.Or(ev.Title, ev.Type), 120)
-	summary := truncateText(strings.Join(strings.Fields(ev.Summary), " "), 180)
-	if summary != "" && summary != headline {
-		return fmt.Sprintf("- `%s` (%s): %s — %s", ev.Type, cmp.Or(ev.Subject, ev.Source), headline, summary)
-	}
-	return fmt.Sprintf("- `%s` (%s): %s", ev.Type, cmp.Or(ev.Subject, ev.Source), headline)
 }

@@ -103,6 +103,60 @@ func TestResolveTargetFlattenAndRequestBody(t *testing.T) {
 	if localBody["keep_alive"] != "3m" {
 		t.Fatalf("expected keep_alive=3m, got %#v", localBody)
 	}
+	if _, hasThink := localBody["think"]; hasThink {
+		t.Fatalf("expected streaming local qwen3 request to omit think, got %#v", localBody)
+	}
+	localNonStreamQwen := BuildChatRequestBody(cfg, "http://127.0.0.1:11434/v1", "qwen3:8b", msgs, nil, false, 1024, true)
+	if localNonStreamQwen["think"] != false {
+		t.Fatalf("expected non-streaming local qwen3 request to set think=false, got %#v", localNonStreamQwen)
+	}
+	localNonStreamOther := BuildChatRequestBody(cfg, "http://127.0.0.1:11434/v1", "llama3.1:8b", msgs, nil, false, 1024, true)
+	if _, hasThink := localNonStreamOther["think"]; hasThink {
+		t.Fatalf("expected non-qwen3 local model to omit think, got %#v", localNonStreamOther)
+	}
+}
+
+func TestLocalQwen3CompleteTextThinkFallback(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	var seenThink []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		val, ok := body["think"]
+		if !ok {
+			seenThink = append(seenThink, nil)
+		} else {
+			seenThink = append(seenThink, val)
+		}
+		if attempts.Add(1) == 1 {
+			http.Error(w, `{"error":"unknown field think"}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+
+	cli := NewClient()
+	cfg := Config{
+		LocalLLM: LocalLLMConfig{
+			Enabled: true,
+			BaseURL: srv.URL + "/v1",
+			Model:   "qwen3:8b",
+		},
+	}
+	txt, err := cli.CompleteText(t.Context(), cfg, "local/default", "sys", "usr", 256)
+	if err != nil || txt != "ok" || attempts.Load() != 2 {
+		t.Fatalf("expected CompleteText think retry to succeed, txt=%q attempts=%d err=%v", txt, attempts.Load(), err)
+	}
+	if len(seenThink) != 2 || seenThink[0] != false || seenThink[1] != nil {
+		t.Fatalf("expected first attempt think=false and second attempt omitted, got %#v", seenThink)
+	}
 }
 
 func TestStreamChatRetrySSEAndIdleTimeout(t *testing.T) {

@@ -73,18 +73,38 @@ export function discardDeadEvent(id: number, note = '') {
   return api('POST', `/v1/events/dead/${id}/discard`, note.trim() ? { note: note.trim() } : {});
 }
 
+export interface EventTrustRuleInput {
+  source?: string;
+  type?: string;
+  actor?: string;
+  trust: 'trusted' | 'untrusted';
+  scope: 'actor' | 'category';
+  note?: string;
+}
+
+export function setEventTrustRule(input: EventTrustRuleInput) {
+  const actor = input.scope === 'actor' ? (input.actor || '').trim() : '';
+
+  return api('PUT', '/v1/assistant/permissions/event-trust', {
+    source: (input.source || '').trim() || 'fleet',
+    type: (input.type || '').trim() || '*',
+    actor: actor || undefined,
+    trust: input.trust,
+    note: input.note || `${input.trust === 'trusted' ? 'Trusted' : 'Untrusted'} in Inbox Digest`,
+  });
+}
+
 export function setEventTrustForEvent(
   ev: FleetEvent,
   trust: 'trusted' | 'untrusted',
   scope: 'actor' | 'category'
 ) {
-  const actor = scope === 'actor' ? (ev.actor || '').trim() : '';
-
-  return api('PUT', '/v1/assistant/permissions/event-trust', {
-    source: (ev.source || '').trim() || 'fleet',
-    type: (ev.type || '').trim() || '*',
-    actor: actor || undefined,
+  return setEventTrustRule({
+    source: ev.source,
+    type: ev.type,
+    actor: ev.actor,
     trust,
+    scope,
     note: `${trust === 'trusted' ? 'Trusted' : 'Untrusted'} in Event Stream`,
   });
 }

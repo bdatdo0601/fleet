@@ -51,10 +51,10 @@ func insertDigestRawEventsTx(tx *sql.Tx, digestID string, rawEvents []DigestRawE
 		}
 		res, err := tx.Exec(
 			`INSERT OR IGNORE INTO assistant_digest_events(
-				digest_id, raw_event_id, event_type, source, actor, title, severity, trusted, trust_source, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				digest_id, raw_event_id, event_type, source, actor, title, summary, severity, trusted, trust_source, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			digestID, re.RawEventID, re.EventType, re.Source, re.Actor,
-			truncateText(re.Title, 200), cmp.Or(re.Severity, "info"),
+			truncateText(re.Title, 200), truncateText(re.Summary, 400), cmp.Or(re.Severity, "info"),
 			boolToSQLInt(re.Trusted), truncateText(re.TrustSource, 160), cmp.Or(re.CreatedAt, registry.NowISO()),
 		)
 		if err != nil {
@@ -211,6 +211,8 @@ func migrateDigestSchema(db *sql.DB) error {
 		{"revision", "INTEGER NOT NULL DEFAULT 1"},
 		{"reviewed_revision", "INTEGER NOT NULL DEFAULT 0"},
 		{"hold_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"brief_json", "TEXT NOT NULL DEFAULT ''"},
+		{"brief_revision", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(db, "assistant_digest_items", spec.col, spec.def); err != nil {
 			return err

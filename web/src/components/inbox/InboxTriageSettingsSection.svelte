@@ -335,6 +335,14 @@
             <input {id} type="number" min="0" max="120" bind:value={form.evTriageBriefingMergeMins} />
           {/snippet}
         </Field>
+        <Field
+          label="Digest Synthesizer Model"
+          hint="Blank auto-uses local/default when Local LLM is enabled, else observer; use local/qwen3:8b or off"
+        >
+          {#snippet children(id)}
+            <input {id} type="text" placeholder="auto (local/default if enabled, else observer)" bind:value={form.evTriageDigestModel} />
+          {/snippet}
+        </Field>
         <Field label="Triage Model Override" hint="Blank defaults to deepseek/deepseek-v4.1-flash-1214">
           {#snippet children(id)}
             <input {id} type="text" placeholder="e.g. deepseek/deepseek-v4.1-flash-1214" bind:value={form.evTriageModel} />

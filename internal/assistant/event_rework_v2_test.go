@@ -58,6 +58,9 @@ func TestTriageTransientRetryBackoffAndSeverityFallback(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		if maybeHandleMockDigestSynthesis(w, r) {
+			return
+		}
 		attempts++
 		http.Error(w, "upstream 503", http.StatusServiceUnavailable)
 	}))
@@ -361,6 +364,9 @@ func TestTriageMaxPendingDigestsRespectsRetryBackoff(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			http.NotFound(w, r)
+			return
+		}
+		if maybeHandleMockDigestSynthesis(w, r) {
 			return
 		}
 		mu.Lock()

@@ -1,7 +1,14 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { relTime } from "../../lib/api";
-  import { type DigestIgnoreScope, describeDigestDisposition } from "../../lib/digest";
+  import {
+    type DigestIgnoreScope,
+    describeBriefState,
+    describeDigestDisposition,
+    formatSettleRemaining,
+    isDigestBurstSettling,
+    isDigestSettling,
+  } from "../../lib/digest";
   import { sourceBadgeVariant } from "../../lib/inbox";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
@@ -9,15 +16,20 @@
   import Badge from "../Badge.svelte";
   import EventTraceTimeline from "../events/EventTraceTimeline.svelte";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
+  import DigestRawEventsPanel from "./DigestRawEventsPanel.svelte";
+  import DigestStarBrief from "./DigestStarBrief.svelte";
+  import DigestTrustStrip from "./DigestTrustStrip.svelte";
   import IgnoreEventsButton from "./IgnoreEventsButton.svelte";
 
   interface Props {
     item: DigestItem;
     isRead: boolean;
     busy: boolean;
+    canManageTrust?: boolean;
     defaultExpanded?: boolean;
     expanded?: boolean;
     onToggleExpanded?: () => void;
+    onTrustUpdated?: () => Promise<void> | void;
     onEscalate: (item: DigestItem, channel: string, note: string) => Promise<void>;
     onMuteSimilar?: (item: DigestItem) => Promise<void>;
     onMarkUnread: (item: DigestItem) => Promise<void>;
@@ -33,9 +45,11 @@
     item,
     isRead,
     busy,
+    canManageTrust = false,
     defaultExpanded,
     expanded: controlledExpanded = undefined,
     onToggleExpanded = undefined,
+    onTrustUpdated = undefined,
     onEscalate,
     onMuteSimilar,
     onMarkUnread,
@@ -53,12 +67,49 @@
   let escalateChannel = $state("");
   let escalateNote = $state("");
   let noteInputEl = $state<HTMLTextAreaElement | null>(null);
+  let nowMs = $state(Date.now());
+
+  $effect(() => {
+    const settleUntil = item.settle_until;
+    const status = (item.status || "").toLowerCase();
+
+    if (isRead || (status && status !== "open") || !settleUntil) {
+      return;
+    }
+
+    const targetMs = Date.parse(settleUntil);
+
+    if (!Number.isFinite(targetMs) || targetMs <= Date.now()) {
+      return;
+    }
+
+    nowMs = Date.now();
+
+    const timer = setInterval(() => {
+      const current = Date.now();
+      nowMs = current;
+
+      if (current >= targetMs) {
+        clearInterval(timer);
+      }
+    }, 5000);
+
+    return () => {
+      clearInterval(timer);
+    };
+  });
 
   const expanded = $derived(
     controlledExpanded === undefined ? localExpanded : controlledExpanded,
   );
 
   const isUnreadStatus = $derived(!isRead && (!item.status || item.status === "open"));
+  const isTrustedDigest = $derived(item.trusted !== false);
+  const isSettling = $derived(isDigestSettling(item, isRead, nowMs));
+  const isBurstSettling = $derived(isDigestBurstSettling(item, isRead, nowMs));
+  const settleRemaining = $derived(isSettling ? formatSettleRemaining(item.settle_until, nowMs) : "");
+  const briefStateBadge = $derived(describeBriefState(item.brief?.current_state));
+  const collapsedPreview = $derived(item.brief?.state_detail || item.summary);
   const isHandled = $derived((item.status || "").toLowerCase() === "handled");
   const isNoiseStatus = $derived((item.status || "").toLowerCase() === "noise");
 
@@ -83,7 +134,13 @@
       "flex flex-col gap-2 px-[15px] py-[13px] rounded-[12px] border border-border-subtle shadow-card min-w-0 overflow-hidden transition-opacity";
 
     if (isUnreadStatus) {
-      return `${base} border-l-[3px] border-l-accent bg-surface opacity-100`;
+      const borderTone = !isTrustedDigest
+        ? "border-l-warn"
+        : isBurstSettling
+          ? "border-l-info"
+          : "border-l-accent";
+
+      return `${base} border-l-[3px] ${borderTone} bg-surface opacity-100`;
     }
 
     if (expanded) {
@@ -261,6 +318,13 @@
         text={item.category || item.source || "digest"}
         variant={sourceBadgeVariant(item.source || item.category)}
       />
+      <Badge
+        text={isTrustedDigest ? "Trusted" : "Untrusted"}
+        variant={isTrustedDigest ? "ok" : "warn"}
+      />
+      {#if !expanded && briefStateBadge}
+        <Badge text={briefStateBadge.label} variant={briefStateBadge.variant} />
+      {/if}
       {#if (item.event_count || 0) > 1}
         <Badge text={`${item.event_count} events`} variant="neutral" />
       {/if}
@@ -278,6 +342,9 @@
           <Badge text={disposition.label} variant={disposition.variant} />
         {/if}
       {/if}
+      {#if settleRemaining}
+        <span class="font-mono text-[11px] text-text-soft shrink-0">settles in {settleRemaining}</span>
+      {/if}
       <button
         type="button"
         class="flex items-center gap-1.5 min-w-0 max-w-full text-left bg-transparent border-0 p-0 cursor-pointer text-text font-semibold"
@@ -292,7 +359,24 @@
   </div>
 
   {#if expanded}
-    {#if item.summary}
+    {#if isSettling}
+      <div class="rounded-[8px] border border-info/35 bg-info/10 px-2.5 py-1.5 text-xs text-text-muted flex flex-wrap items-center justify-between gap-2">
+        <span>
+          {#if isBurstSettling}
+            Burst settling: coalescing rapid updates into one digest before STAR synthesis and Triage.
+          {:else}
+            Settling: waiting briefly for follow-up events before STAR synthesis and Triage.
+          {/if}
+        </span>
+        {#if settleRemaining}
+          <span class="font-mono text-[11px] text-text-soft shrink-0">settles in {settleRemaining}</span>
+        {/if}
+      </div>
+    {/if}
+
+    {#if item.brief}
+      <DigestStarBrief brief={item.brief} summary={item.summary} />
+    {:else if item.summary}
       <div
         class="text-[13px] leading-[1.45] text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words line-clamp-4"
       >
@@ -300,7 +384,7 @@
       </div>
     {/if}
 
-    {#if Array.isArray(item.bullets) && item.bullets.length > 0}
+    {#if !item.brief && (!item.raw_events || item.raw_events.length === 0) && Array.isArray(item.bullets) && item.bullets.length > 0}
       <ul
         class="mt-1.5 mr-0 mb-2 ml-[18px] p-0 list-disc text-[13px] text-text-muted min-w-0 wrap-anywhere break-words [&_li]:mb-[3px]"
       >
@@ -308,6 +392,12 @@
           <li class="min-w-0 wrap-anywhere break-words">{String(bullet)}</li>
         {/each}
       </ul>
+    {/if}
+
+    <DigestTrustStrip {item} {canManageTrust} {onTrustUpdated} />
+
+    {#if Array.isArray(item.raw_events) && item.raw_events.length > 0}
+      <DigestRawEventsPanel events={item.raw_events} {canManageTrust} {onTrustUpdated} />
     {/if}
 
     {#if item.triage_note || item.defer_wait_for}
@@ -410,7 +500,7 @@
         </button>
       </div>
     </div>
-  {:else if item.summary}
-    <div class="text-xs text-text-soft min-w-0 truncate">{item.summary}</div>
+  {:else if collapsedPreview}
+    <div class="text-xs text-text-soft min-w-0 truncate">{collapsedPreview}</div>
   {/if}
 </article>

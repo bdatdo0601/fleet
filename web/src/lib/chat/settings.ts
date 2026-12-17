@@ -149,6 +149,7 @@ function buildTriagePayload(
       low_max_wait_seconds: lowMaxWait,
       briefing_merge_minutes: briefingMergeMinutes,
       respect_quiet_hours: form.evTriageRespectQuietHours,
+      digest_model: form.evTriageDigestModel.trim(),
       model: form.evTriageModel.trim(),
       briefing_model: form.evTriageBriefingModel.trim(),
       briefing_synthesis_model: form.evTriageBriefingSynthesisModel.trim(),
