@@ -27,6 +27,10 @@ function isStringEntry(entry: ManifestEntry): entry is string {
 export function readManifestEntryUrl(entry: ManifestEntry) {
   const url = isStringEntry(entry) ? entry : entry.url;
 
+  if (url === 'index.html' || url === '/index.html') {
+    return '/';
+  }
+
   return url.startsWith('/') ? url : `/${url}`;
 }
 
@@ -221,6 +225,18 @@ export async function handleAppShellFetch(
   }
 }
 
+function useNetworkOnly(req: Request, url: URL, origin: string) {
+  return (
+    url.origin !== origin ||
+    (url.pathname === '/' && req.cache === 'no-store') ||
+    url.pathname.startsWith('/_fleet/') ||
+    url.pathname === '/assistant-widget' ||
+    url.pathname.startsWith('/assistant-widget/') ||
+    url.pathname === '/v1/assistant/stream' ||
+    (req.headers.get('accept') || '').includes('text/event-stream')
+  );
+}
+
 export function createSwHandlers(entries: readonly ManifestEntry[], origin: string) {
   const cacheName = deriveSwCacheName(entries);
   const appShell = buildAppShellUrls(entries);
@@ -261,22 +277,7 @@ export function createSwHandlers(entries: readonly ManifestEntry[], origin: stri
 
       const url = new URL(req.url);
 
-      if (url.origin !== origin) {
-        return;
-      }
-
-      if (
-        url.pathname.startsWith('/_fleet/') ||
-        url.pathname === '/assistant-widget' ||
-        url.pathname.startsWith('/assistant-widget/')
-      ) {
-        return;
-      }
-
-      if (
-        url.pathname === '/v1/assistant/stream' ||
-        (req.headers.get('accept') || '').includes('text/event-stream')
-      ) {
+      if (useNetworkOnly(req, url, origin)) {
         return;
       }
 

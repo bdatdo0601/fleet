@@ -132,6 +132,20 @@
       Offline — unable to reach lighthouse. Reconnect to load live fleet state.
     </div>
 
+    {#if (appStore.updateReady || appStore.refreshingApp) && !appStore.offline}
+      <div class="flex shrink-0 items-center justify-center gap-3 border-b border-border bg-accent-soft px-3 py-1 view-chat:pt-[max(4px,env(safe-area-inset-top))] text-xs text-accent-text" role="status">
+        <span>{appStore.updateReady ? "Fleet update ready" : "Checking for updates…"}</span>
+        <button
+          type="button"
+          class="btn btn-sm max-md:min-h-[38px]"
+          disabled={appStore.refreshingApp}
+          onclick={() => appStore.refreshApp()}
+        >
+          {appStore.refreshingApp ? "Refreshing…" : "Refresh now"}
+        </button>
+      </div>
+    {/if}
+
     {#if authLoginUrl}
       <div
         id="auth-required-banner"

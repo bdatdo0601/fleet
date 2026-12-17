@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
@@ -34,6 +35,18 @@ export default defineConfig({
         globPatterns: ['**/*.{js,css,html,svg,png,woff2,webmanifest}'],
       },
     }),
+    {
+      name: 'fleet-build-id',
+      apply: 'build',
+      transformIndexHtml: {
+        order: 'post',
+        handler(html) {
+          const content = createHash('sha256').update(html).digest('hex').slice(0, 20);
+
+          return [{ tag: 'meta', attrs: { name: 'fleet-build', content }, injectTo: 'head' }];
+        },
+      },
+    },
     keepDistGitkeep(),
   ],
   build: {

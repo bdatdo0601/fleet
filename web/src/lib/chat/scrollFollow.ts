@@ -171,6 +171,7 @@ export function createChatScrollFollow(onJumpChange?: (show: boolean) => void) {
 
   return {
     attach,
+    disengage,
     shouldFollow,
     followIfSticky,
     forceScrollToBottom,

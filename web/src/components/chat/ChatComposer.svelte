@@ -367,14 +367,13 @@
 
   $effect(() => {
     const ch = activeChannel;
-    const feed = isEventsFeed;
 
     if (prevChannel !== ch) {
       prevChannel = ch;
       actionsMenuOpen = false;
       acRef?.hide();
       assistCtrl.reset();
-      rawText = feed ? '' : loadComposerDraft(ch);
+      rawText = isEventsFeed ? '' : loadComposerDraft(ch);
       void tick().then(resizeComposer);
     }
   });
@@ -424,8 +423,7 @@
     assistCtrl.dispose();
   });
 
-  const CIRCLE_BTN_CLS =
-    'btn btn-sm flex-none h-[38px] min-h-[38px] min-w-[38px] rounded-full whitespace-nowrap max-[768px]:h-10 max-[768px]:min-h-10';
+  const CIRCLE_BTN_CLS = 'btn btn-sm flex-none h-[38px] min-h-[38px] min-w-[38px] rounded-full whitespace-nowrap max-[768px]:h-10 max-[768px]:min-h-10';
 </script>
 
 <svelte:window onresize={resizeComposer} />
@@ -434,6 +432,7 @@
   class="flex-none bg-surface-glass backdrop-blur-[10px] border-t border-border-subtle pt-[6px] pr-[max(12px,env(safe-area-inset-right))] pb-[max(8px,env(safe-area-inset-bottom))] pl-[max(12px,env(safe-area-inset-left))] kb-open:pb-[6px] in-data-[drawer-open]:min-[1100px]:mr-[var(--chat-drawer-w,360px)]"
   aria-label="Message composer"
   aria-busy={submitting}
+  data-update-busy={uploading || recording || cancellingRun || pendingFiles.length > 0 || Boolean(replyTarget) || sandboxMode !== 'auto'}
   ondragover={(ev) => ev.preventDefault()}
   ondrop={handleDrop}
 >
@@ -569,6 +568,7 @@
 
       <textarea
         bind:this={inputEl}
+        data-chat-draft={activeChannel}
         value={rawText}
         class="flex-1 min-w-0 resize-none h-[38px] min-h-[38px] max-h-[128px] px-[14px] py-2 rounded-[20px] border border-[color-mix(in_srgb,var(--border-strong)_78%,transparent)] bg-bg text-text font-sans text-[14px] leading-[1.35] overflow-y-hidden transition-[border-color,box-shadow] duration-140 placeholder:text-text-soft placeholder:opacity-85 placeholder:whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis max-[768px]:text-[16px] max-[768px]:h-10 max-[768px]:min-h-10"
         rows={1}
