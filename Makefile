@@ -76,11 +76,11 @@ lint-go:
 	) >"$$logdir/deadcode.log" 2>&1 & p3=$$!; \
 	( \
 		if command -v shellcheck >/dev/null 2>&1; then \
-			sh_files="install.sh shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh mobile/charm/scripts/build-aar.sh scripts/check-go-file-lines.sh"; \
+			sh_files="install.sh shell/gauth.zsh bin/ssh-harden .githooks/pre-commit .githooks/pre-push .githooks/_common.sh specs/tla/run.sh specs/tla/run-per-property.sh mobile/charm/scripts/build-aar.sh scripts/check-go-file-lines.sh scripts/test-go-file-lines.sh"; \
 			shellcheck $$sh_files; \
 		fi \
 	) >"$$logdir/shellcheck.log" 2>&1 & p4=$$!; \
-	./scripts/check-go-file-lines.sh >"$$logdir/lines.log" 2>&1 & p5=$$!; \
+	(sh scripts/test-go-file-lines.sh && ./scripts/check-go-file-lines.sh) >"$$logdir/lines.log" 2>&1 & p5=$$!; \
 	rc=0; \
 	wait "$$p1" || rc=1; cat "$$logdir/go.log"; \
 	wait "$$p2" || rc=1; cat "$$logdir/mobile.log"; \
@@ -99,19 +99,17 @@ lint: web-install
 	wait "$$p2" || rc=1; cat "$$logdir/web-lint.log"; \
 	exit "$$rc"
 
-test-go: web-install
+test-go:
 	@set -u; \
 	logdir=$$(mktemp -d); trap 'rm -rf "$$logdir"' EXIT; \
 	go test -race -count=1 -timeout 300s ./... >"$$logdir/go.log" 2>&1 & p1=$$!; \
 	(cd mobile/nebulanet && go test -race -count=1 -timeout 300s ./...) >"$$logdir/mobile.log" 2>&1 & p2=$$!; \
-	npm --prefix web run test >"$$logdir/web.log" 2>&1 & p3=$$!; \
 	rc=0; \
 	wait "$$p1" || rc=1; cat "$$logdir/go.log"; \
 	wait "$$p2" || rc=1; cat "$$logdir/mobile.log"; \
-	wait "$$p3" || rc=1; cat "$$logdir/web.log"; \
 	exit "$$rc"
 
-test: web-build test-go
+test: web-build web-test test-go
 
 build-release-check-go:
 	@set -u; \
@@ -201,7 +199,8 @@ tla:
 	done; \
 	exit "$$rc"
 
-check: web-build
+# Run browser tests before CPU-heavy race builds and cross-compilation.
+check: web-build web-test
 	@set -u; \
 	logdir=$$(mktemp -d); trap 'rm -rf "$$logdir"' EXIT; \
 	$(MAKE) --no-print-directory lint-go >"$$logdir/lint-go.log" 2>&1 & p1=$$!; \
