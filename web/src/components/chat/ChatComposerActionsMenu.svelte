@@ -112,7 +112,7 @@
     {#each pendingFiles as f (f.id)}
       {@const isImg = Boolean(f.is_image || (f.mime_type && String(f.mime_type).startsWith('image/')))}
       {@const previewURL = `${f.url || `/v1/assistant/files/${f.id}`}?inline=1`}
-      <span class="inline-flex items-center gap-[6px] px-2 py-[3px] rounded-full border border-border-strong bg-bg max-w-full min-w-0 font-mono text-xs">
+      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border-strong bg-bg max-w-full min-w-0 font-mono text-xs">
         {#if isImg}
           <img class="w-5 h-5 object-cover rounded-[4px] border border-border flex-none" src={previewURL} alt={f.name || 'image'} />
         {/if}

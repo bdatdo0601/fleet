@@ -23,6 +23,7 @@
     autocompleteOpen: boolean;
     onSelectTopicOverride: (override: ComposerAssistTopicOverride | null) => void;
     onRunFastPath: (fp: ComposerFastPathHint) => void;
+    onReviewOverlap: (peer: ComposerOption, task?: string) => void;
     onDismissFastPath: () => void;
     onToggleModelTier: () => void;
     onAttachFile: () => void;
@@ -43,6 +44,7 @@
     autocompleteOpen,
     onSelectTopicOverride,
     onRunFastPath,
+    onReviewOverlap,
     onDismissFastPath,
     onToggleModelTier,
     onAttachFile,
@@ -83,6 +85,12 @@
   });
 
   const localSecretWarning = $derived(hasLikelySecretText(trimmed));
+
+  const canReviewOverlap = $derived(
+    effectiveFastPath?.kind === 'spawn_session' &&
+    !assistState.loading && !localSecretWarning &&
+    !assistState.slotOverrides.repoPath && !assistState.slotOverrides.device
+  );
 
   const nudges = $derived.by(() => {
     const serverNudges = assistState.response?.nudges ?? [];
@@ -135,12 +143,12 @@
     onSelectTopicOverride(override);
   }
 
-  const CHIP_CLS =
-    'inline-flex items-center gap-1.5 min-h-[28px] max-[768px]:min-h-[38px] px-2.5 py-0.5 rounded-full border border-border-strong bg-surface text-text text-xs font-medium cursor-pointer transition-colors hover:border-accent hover:bg-accent-soft max-w-full min-w-0';
+  const CHIP_BASE = 'inline-flex items-center gap-1 min-h-[22px] max-md:min-h-[32px] px-2 rounded-md border text-xs font-medium max-w-full min-w-0';
+  const CHIP_CLS = `${CHIP_BASE} border-border-strong bg-surface text-text cursor-pointer transition-colors hover:border-accent hover:bg-accent-soft max-md:relative max-md:after:absolute max-md:after:inset-x-0 max-md:after:-inset-y-[4px]`;
 </script>
 
 {#if showAny}
-  <section class="relative flex flex-wrap items-center gap-1.5 min-w-0" aria-label="Composer suggestions">
+  <section class="relative flex flex-wrap items-center gap-1 max-md:gap-y-[6px] min-w-0" aria-label="Composer suggestions">
     {#if showTopicPill}
       {@const tone = effectiveTopic?.topic_id ? resolveTopicTone(effectiveTopic.topic_id) : -1}
       <div class="relative">
@@ -152,7 +160,9 @@
           aria-expanded={topicMenuOpen ? 'true' : 'false'}
           onclick={handleTopicButtonClick}
         >
-          <span class="text-text-soft">→</span>
+          {#if effectiveTopic?.mode !== 'new'}
+            <span class="text-text-soft">→</span>
+          {/if}
           <span class="truncate max-w-[180px]">{topicLabel()}</span>
           {#if assistState.topicOverride}
             <span class="text-[10px] text-accent-text font-semibold">pinned</span>
@@ -264,7 +274,19 @@
     {/if}
 
     {#each nudges as nudge (nudge.kind)}
-      {#if nudge.kind === 'file_missing'}
+      {#if nudge.kind === 'overlapping_session' && canReviewOverlap && nudge.options?.[0]}
+        {@const peer = nudge.options[0]}
+        <button
+          type="button"
+          class={CHIP_CLS}
+          disabled={submitDisabled}
+          title={nudge.detail}
+          onclick={() => onReviewOverlap(peer, nudge.detail)}
+        >
+          <span class="text-text-soft shrink-0">Similar work</span>
+          <span class="truncate text-accent-text">Follow up with @{peer.label}…</span>
+        </button>
+      {:else if nudge.kind === 'file_missing'}
         <button type="button" class={CHIP_CLS} title={nudge.detail || nudge.label} onclick={onAttachFile}>
           <span>📎</span>
           <span>{nudge.label}</span>
@@ -299,7 +321,7 @@
         </button>
       {:else if nudge.kind === 'sensitive_warning'}
         <span
-          class="inline-flex items-center gap-1 min-h-[28px] max-[768px]:min-h-[38px] px-2.5 py-0.5 rounded-full border border-warn bg-[var(--warn-bg)] text-[var(--warn-text)] text-xs font-medium"
+          class={`${CHIP_BASE} border-warn bg-[var(--warn-bg)] text-[var(--warn-text)]`}
           title={nudge.detail || nudge.label}
         >
           <span>⚠</span>

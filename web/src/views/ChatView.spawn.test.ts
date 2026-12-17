@@ -121,3 +121,60 @@ it('groups spawn targets and clears the draft only after a successful modal subm
   expect(screen.queryByDisplayValue(prompt)).toBeNull();
   expect(localStorage.getItem('fleet_chat_draft:general')).toBeNull();
 });
+
+it('lets the user review a similar session and explicitly send an edited follow-up', async () => {
+  const requests: unknown[] = [];
+  const prompt = 'Spawn codex to repair chat search';
+
+  testServer.use(
+    http.post('/v1/assistant/composer/assist', () =>
+      HttpResponse.json({
+        enabled: true,
+        fast_path: { kind: 'spawn_session', harness: 'codex', auto_execute: true },
+        nudges: [
+          {
+            kind: 'overlapping_session',
+            label: 'Similar work',
+            detail: 'Repair chat search',
+            options: [{ label: 'builder', value: 's1' }],
+          },
+        ],
+      })
+    ),
+    http.post('/v1/sessions/s1/follow-up', async ({ request }) => {
+      requests.push(await request.json());
+
+      return HttpResponse.json({ session_id: 's1', via: 'queue', mode: 'queue_next' });
+    })
+  );
+
+  await appStore.refresh();
+  render(ChatView, { props: { sub: '' } });
+  render(ModalHost);
+
+  const input = await screen.findByPlaceholderText('Message assistant…');
+  await fireEvent.input(input, { target: { value: prompt } });
+  const match = await screen.findByRole('button', { name: /Follow up with @builder/ });
+  expect(screen.getByText('Spawn codex')).toBeTruthy();
+  await fireEvent.click(match);
+  await screen.findByText('Follow-Up: builder');
+  expect(screen.getByText('Repair chat search')).toBeTruthy();
+  expect(requests).toHaveLength(0);
+  await fireEvent.click(screen.getByRole('button', { name: 'Close modal' }));
+  expect(screen.getByDisplayValue(prompt)).toBe(input);
+
+  await fireEvent.click(match);
+  const field = await screen.findByLabelText('Follow-Up Prompt');
+  expect(field instanceof HTMLTextAreaElement && field.value).toContain(prompt);
+  await fireEvent.input(field, { target: { value: 'Include archived topics.' } });
+  await fireEvent.click(screen.getByRole('button', { name: 'Send Follow-Up' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(requests).toEqual([{ message: 'Include archived topics.', mode: 'auto' }]);
+  expect(screen.queryByDisplayValue(prompt)).toBeNull();
+  expect(localStorage.getItem('fleet_chat_draft:general')).toBeNull();
+
+  await fireEvent.input(input, { target: { value: prompt } });
+  await screen.findByText('Similar work');
+  await fireEvent.click(screen.getByRole('button', { name: 'Use normal chat instead' }));
+  expect(screen.queryByText('Similar work')).toBeNull();
+});
