@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 var (
@@ -67,6 +69,48 @@ func MessagePermalink(meta AccountMeta, channelID, msgTS, threadTS string) strin
 		return p
 	}
 	return ChannelURL(meta, cid)
+}
+
+// SlackAppURL builds a native slack://channel deep link for channelID (and optional msgTS) when TeamID is known.
+func SlackAppURL(meta AccountMeta, channelID, msgTS string) string {
+	tid := strings.TrimSpace(meta.TeamID)
+	cid := strings.TrimSpace(channelID)
+	if tid == "" || cid == "" {
+		return ""
+	}
+	res := "slack://channel?team=" + url.QueryEscape(tid) + "&id=" + url.QueryEscape(cid)
+	if ts := strings.TrimSpace(msgTS); slackTSRE.MatchString(ts) {
+		res += "&message=" + url.QueryEscape(ts)
+	}
+	return res
+}
+
+// BuildSlackEventLinks returns standardized web and native slack:// EventLink metadata for a Slack channel/message.
+func BuildSlackEventLinks(meta AccountMeta, channelID, channelDisplay, msgTS, threadTS, permalink string) []events.EventLink {
+	webURL := events.SanitizeExternalWebURL(cmp.Or(strings.TrimSpace(permalink), MessagePermalink(meta, channelID, msgTS, threadTS)))
+	appURL := events.SanitizeExternalAppURL(SlackAppURL(meta, channelID, msgTS))
+	if webURL == "" && appURL == "" {
+		return nil
+	}
+	label := "Slack"
+	if disp := strings.TrimSpace(channelDisplay); disp != "" && !strings.EqualFold(disp, "slack") {
+		if strings.HasPrefix(strings.ToLower(disp), "slack") {
+			label = disp
+		} else {
+			label = "Slack " + disp
+		}
+	}
+	var appURLs map[string]string
+	if appURL != "" {
+		appURLs = map[string]string{"default": appURL}
+	}
+	return []events.EventLink{{
+		Rel:      "source",
+		Provider: "slack",
+		Label:    label,
+		URL:      webURL,
+		AppURLs:  appURLs,
+	}}
 }
 
 // FormatChannelDisplay renders a human-friendly Slack channel or DM label.

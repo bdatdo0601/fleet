@@ -1,0 +1,185 @@
+package events
+
+import (
+	"path/filepath"
+	"testing"
+)
+
+func TestSanitizeExternalLinksSecurityAllowlist(t *testing.T) {
+	t.Parallel()
+
+	for _, badWeb := range []string{
+		"",
+		"http://example.com/a",
+		"javascript:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"file:///etc/passwd",
+		"https:///missing-host",
+		"https://example.com/has space",
+		"https://example.com/\nnewline",
+	} {
+		if got := SanitizeExternalWebURL(badWeb); got != "" {
+			t.Fatalf("SanitizeExternalWebURL(%q) = %q, want empty", badWeb, got)
+		}
+	}
+	if got := SanitizeExternalWebURL("https://github.com/org/repo/pull/155"); got != "https://github.com/org/repo/pull/155" {
+		t.Fatalf("valid https url rejected: %q", got)
+	}
+
+	for _, badApp := range []string{
+		"",
+		"javascript:alert(1)",
+		"http://example.com",
+		"https://example.com",
+		"slack://evil-action?foo=bar",
+		"obsidian://settings",
+		"rexpocket://exec?cmd=rm",
+		"sms:+15550100100?body=evil",
+		"imessage://user@example.com?BODY=evil",
+		"sms:",
+		"imessage:",
+		"sgnl://",
+		"googlegmail://",
+		"message://",
+		"slack://channel?team=T1\n",
+	} {
+		if got := SanitizeExternalAppURL(badApp); got != "" {
+			t.Fatalf("SanitizeExternalAppURL(%q) = %q, want empty", badApp, got)
+		}
+	}
+
+	for _, goodApp := range []string{
+		"slack://channel?team=T123&id=C456&message=1700000001.123456",
+		"slack://open",
+		"slack://user?team=T123&id=U456",
+		"message://%3CCABx123%40mail.example.com%3E",
+		"imessage://user@example.com",
+		"sms:+15550100100",
+		"sgnl://signal.me/#p/%2B15550100100",
+		"obsidian://open?vault=notes&file=inbox",
+		"googlegmail:///co?to=user@example.com",
+		"rex://",
+		"rexpocket://open?host=10.0.0.2&session=dev",
+	} {
+		if got := SanitizeExternalAppURL(goodApp); got == "" {
+			t.Fatalf("SanitizeExternalAppURL(%q) = empty, want preserved", goodApp)
+		}
+	}
+}
+
+func TestNormalizeAndMergeEventLinksAndSQLiteRoundTrip(t *testing.T) {
+	t.Parallel()
+	bus, err := Open(filepath.Join(t.TempDir(), "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	ev, created, err := bus.Publish(Event{
+		Type:   "github.ci.failed",
+		Source: "github:webhook",
+		Actor:  "ci-bot",
+		Title:  "CI failed on PR #155",
+		URL:    "https://github.com/org/repo/actions/runs/999",
+		Links: []EventLink{
+			{
+				Rel:      "source",
+				Provider: "github",
+				Label:    "CI Run",
+				URL:      "https://github.com/org/repo/actions/runs/999",
+			},
+			{
+				Rel:      "related",
+				Provider: "slack",
+				Label:    "Slack #eng",
+				URL:      "https://acme.slack.com/archives/C123/p1700000001000100",
+				AppURLs: map[string]string{
+					"default": "slack://channel?team=T123&id=C123&message=1700000001.000100",
+					"macos":   "slack://badhost",
+					"bogus":   "slack://channel?team=T123&id=C123",
+				},
+			},
+			{
+				Rel:   "related",
+				Label: "Bad JS",
+				URL:   "javascript:alert(1)",
+			},
+		},
+		Entity: &EventEntity{
+			Provider: "github",
+			Repo:     "org/repo",
+			PRNumber: "155",
+		},
+	})
+	if err != nil || !created {
+		t.Fatalf("Publish failed: created=%v err=%v", created, err)
+	}
+	if len(ev.Links) != 3 {
+		t.Fatalf("expected 3 normalized links (CI, Slack, synthesized PR), got %+v", ev.Links)
+	}
+	if ev.Links[0].URL != "https://github.com/org/repo/actions/runs/999" || ev.Links[0].Label != "CI Run" {
+		t.Fatalf("unexpected primary link: %+v", ev.Links[0])
+	}
+	if ev.Links[1].AppURLs["default"] == "" || ev.Links[1].AppURLs["macos"] != "" || ev.Links[1].AppURLs["bogus"] != "" {
+		t.Fatalf("unexpected sanitized app_urls: %+v", ev.Links[1].AppURLs)
+	}
+	if ev.Links[2].URL != "https://github.com/org/repo/pull/155" || ev.Links[2].Label != "PR #155" {
+		t.Fatalf("unexpected synthesized PR link: %+v", ev.Links[2])
+	}
+
+	listed, err := bus.List(Filter{ID: ev.ID, Limit: 1})
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(listed[0].Links) != 3 || listed[0].Links[1].AppURLs["default"] != ev.Links[1].AppURLs["default"] {
+		t.Fatalf("SQLite round-trip mismatch: %+v", listed[0].Links)
+	}
+
+	stripped := StripAppURLs(listed[0].Links)
+	for _, l := range stripped {
+		if len(l.AppURLs) > 0 {
+			t.Fatalf("expected StripAppURLs to clear app_urls, got %+v", l)
+		}
+	}
+
+	// Native-only link (e.g. iMessage) should survive without https url, and be dropped by StripAppURLs.
+	nativeOnly := MergeLinks(5, []EventLink{{
+		Rel:      "source",
+		Provider: "imessage",
+		Label:    "iMessage",
+		AppURLs:  map[string]string{"macos": "imessage://user@example.com"},
+	}})
+	if len(nativeOnly) != 1 || nativeOnly[0].AppURLs["macos"] != "imessage://user@example.com" {
+		t.Fatalf("expected native-only link preserved, got %+v", nativeOnly)
+	}
+	if got := StripAppURLs(nativeOnly); len(got) != 0 {
+		t.Fatalf("expected native-only link dropped by StripAppURLs, got %+v", got)
+	}
+
+	// Apple Mail app-only link should infer provider "mail".
+	mailOnly := MergeLinks(5, []EventLink{{
+		AppURLs: map[string]string{"macos": "message://%3CCABx123%40mail.example.com%3E"},
+	}})
+	if len(mailOnly) != 1 || mailOnly[0].Provider != "mail" || mailOnly[0].Label != "Mail" {
+		t.Fatalf("expected inferred mail provider/label, got %+v", mailOnly)
+	}
+
+	// Backfill top-level URL when event sets links[] without url.
+	evLinkOnly, _, err := bus.Publish(Event{
+		Type:   "custom.mail",
+		Source: "plugin:big-boi",
+		Title:  "Email received",
+		Links: []EventLink{{
+			Rel:      "source",
+			Provider: "gmail",
+			Label:    "Gmail",
+			URL:      "https://mail.google.com/mail/u/user@example.com/#all/18f3a9c",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Publish link-only failed: %v", err)
+	}
+	if evLinkOnly.URL != "https://mail.google.com/mail/u/user@example.com/#all/18f3a9c" {
+		t.Fatalf("expected top-level URL backfilled from links[0], got %q", evLinkOnly.URL)
+	}
+}

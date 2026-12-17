@@ -28,6 +28,7 @@
   } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
   import CopyButton from "../CopyButton.svelte";
+  import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
   import AgentTranscriptPanel, { type InspectTab } from "./AgentTranscriptPanel.svelte";
 
   interface Props {
@@ -320,6 +321,10 @@
         {#if detail.close_reason}
           <dt class={KV_DT_CLS}>Close Reason</dt>
           <dd class={`${KV_DD_CLS} font-mono text-xs`}>{detail.close_reason}</dd>
+        {/if}
+        {#if detail.external_links && detail.external_links.length > 0}
+          <dt class={KV_DT_CLS}>Links</dt>
+          <dd class={KV_DD_CLS}><ExternalLinkChips links={detail.external_links} max={5} /></dd>
         {/if}
         <dt class={KV_DT_CLS}>Updated</dt>
         <dd class={KV_DD_CLS}>

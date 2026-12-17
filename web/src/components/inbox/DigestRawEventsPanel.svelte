@@ -1,6 +1,7 @@
 <script lang="ts">
   import { relTime } from "../../lib/api";
   import { setEventTrustRule } from "../../lib/eventsTrace";
+  import { sanitizeExternalWebUrl } from "../../lib/externalLinks";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { BadgeVariant, DigestRawEvent } from "../../lib/types";
   import Badge from "../Badge.svelte";
@@ -83,6 +84,7 @@
     <ul class="m-0 p-0 list-none flex flex-col gap-1.5 min-w-0">
       {#each events as ev, idx (`${ev.raw_event_id}:${idx}`)}
         {@const rowKey = `${ev.raw_event_id}:${idx}`}
+        {@const safeUrl = sanitizeExternalWebUrl(ev.url)}
         {@const rowTrustAction = nextTrustForRow(ev) === "trusted" ? "Trust future" : "Untrust future"}
         {@const hasSummary = Boolean(ev.summary?.trim()) && ev.summary?.trim() !== (ev.title || "").trim()}
         <li class="rounded-[8px] border border-border-subtle bg-surface px-2.5 py-2 flex flex-col gap-1 text-xs min-w-0">
@@ -163,6 +165,19 @@
           {/if}
           {#if hasSummary}
             <div class="text-text-muted whitespace-pre-wrap break-words">{ev.summary}</div>
+          {/if}
+          {#if safeUrl}
+            <div class="flex items-center">
+              <a
+                href={safeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1 text-[11px] font-medium text-accent-text hover:underline break-all"
+              >
+                {safeUrl}
+                <span aria-hidden="true">↗</span>
+              </a>
+            </div>
           {/if}
         </li>
       {/each}

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 const (
@@ -64,6 +66,7 @@ type LiveBriefingItem struct {
 	IgnoreStreamTarget string                `json:"ignore_stream_target,omitempty"`
 	IgnoreItemTarget   string                `json:"ignore_item_target,omitempty"`
 	IgnoreSourceTarget string                `json:"ignore_source_target,omitempty"`
+	ExternalLinks      []events.EventLink    `json:"external_links,omitempty"`
 	TriageNote         string                `json:"triage_note,omitempty"`
 	EventCount         int                   `json:"event_count"`
 	CheckCount         int                   `json:"check_count,omitempty"`
@@ -507,6 +510,7 @@ func buildLiveBriefingItem(it DigestItem, now time.Time) LiveBriefingItem {
 		IgnoreItemTarget:   itemTarget,
 		IgnoreSourceTarget: sourceTarget,
 		IgnoreStreamTarget: it.IgnoreStreamTarget,
+		ExternalLinks:      fallbackDigestLinks(it),
 		TriageNote:         it.TriageNote,
 		EventCount:         max(it.EventCount, 1),
 		CheckCount:         it.BriefingCheckCount,

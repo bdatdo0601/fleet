@@ -326,6 +326,7 @@ CREATE TABLE IF NOT EXISTS assistant_digest_items (
   watch_max_checks         INTEGER NOT NULL DEFAULT 6,
   bindings_json            TEXT NOT NULL DEFAULT '[]',
   untrusted_events_json TEXT NOT NULL DEFAULT '[]',
+  external_links_json   TEXT NOT NULL DEFAULT '[]',
   brief_json           TEXT NOT NULL DEFAULT '',
   brief_revision       INTEGER NOT NULL DEFAULT 0,
   triage_tier          TEXT NOT NULL DEFAULT 'fast',

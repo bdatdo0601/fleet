@@ -1,4 +1,5 @@
 import type { JsonObject } from './decode';
+import type { ExternalLink } from './externalLinks';
 
 export interface EventIngressRule {
   confirmed_stream?: string;
@@ -53,6 +54,7 @@ export interface DigestRawEvent {
   actor?: string;
   title?: string;
   summary?: string;
+  url?: string;
   severity?: string;
   trusted: boolean;
   trust_source?: string;
@@ -128,6 +130,7 @@ export interface LiveBriefingItem {
   brief_line?: string;
   suggested_action?: string;
   brief?: DigestBrief;
+  external_links?: ExternalLink[];
   briefing_state?: string;
   priority_score?: number;
   priority_reason?: string;

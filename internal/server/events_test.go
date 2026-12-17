@@ -291,3 +291,48 @@ func TestEventsLiveTrustEvaluationUpdatesAfterPolicyPut(t *testing.T) {
 		t.Fatalf("expected untrusted verdict after untrust PUT, got %d %s", st, string(rawUntrusted))
 	}
 }
+
+func TestPublishEventForwardsLinksAndStripsAppURLsForNonAdmin(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	bus, err := events.Open(filepath.Join(dir, "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	fleet := &core.Fleet{Root: dir, Events: bus}
+	caller := &registry.Device{Name: "admin-cli", Kind: "mac", Grp: "admin", Profile: "personal"}
+	route := func(_ bool, h func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if err := h(w, r, caller); err != nil {
+				handleError(w, r, err, true)
+			}
+		}
+	}
+	mux := http.NewServeMux()
+	registerEventRoutes(mux, fleet, nil, route)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	st, _, rawAdmin := doRawReq(t, srv.URL+"/v1/events", http.MethodPost, `{
+		"type":"bigboi.gsuite.email.received",
+		"source":"plugin:big-boi",
+		"title":"Invoice ready",
+		"url":"https://mail.google.com/mail/u/user@example.com/#all/t1",
+		"links":[{"rel":"source","provider":"gmail","label":"Gmail","url":"https://mail.google.com/mail/u/user@example.com/#all/t1","app_urls":{"macos":"message://%3Cm1%40example.com%3E"}}]
+	}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawAdmin), `"message://%3Cm1%40example.com%3E"`) {
+		t.Fatalf("expected admin POST /v1/events to preserve url and app_urls, got %d %s", st, string(rawAdmin))
+	}
+
+	caller = &registry.Device{Name: "phone", Kind: "ios", Grp: "managed", Profile: "personal"}
+	st, _, rawManaged := doRawReq(t, srv.URL+"/v1/events", http.MethodPost, `{
+		"type":"external.ping",
+		"title":"External ping",
+		"links":[{"rel":"source","label":"Web","url":"https://example.com/item","app_urls":{"default":"slack://channel?team=T1&id=C1"}}]
+	}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawManaged), `"https://example.com/item"`) || strings.Contains(string(rawManaged), `slack://`) {
+		t.Fatalf("expected managed device POST /v1/events to keep https url and strip app_urls, got %d %s", st, string(rawManaged))
+	}
+}

@@ -345,9 +345,9 @@ func (s *Store) MergeDigestItems(sourceID, targetID, nowISO string) (DigestItem,
 	}
 	if _, err := tx.Exec(
 		`INSERT OR IGNORE INTO assistant_digest_events(
-			digest_id, raw_event_id, event_type, source, actor, title, severity, trusted, trust_source, created_at
+			digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at
 		)
-		SELECT ?, raw_event_id, event_type, source, actor, title, severity, trusted, trust_source, created_at
+		SELECT ?, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at
 		FROM assistant_digest_events WHERE digest_id = ?`,
 		dst.ID, src.ID,
 	); err != nil {
@@ -377,6 +377,7 @@ func (s *Store) MergeDigestItems(sourceID, targetID, nowISO string) (DigestItem,
 	dst.TraceKey = cmp.Or(dst.TraceKey, src.TraceKey)
 	mergedTrusted := dst.IsTrusted() && src.IsTrusted()
 	dst.Trusted = &mergedTrusted
+	dst.ExternalLinks = mergeDigestExternalLinks(dst.ExternalLinks, src.ExternalLinks, mergedTrusted)
 	dst.Revision++
 	var joinCount int
 	if qErr := tx.QueryRow(`SELECT COUNT(*) FROM assistant_digest_events WHERE digest_id = ?`, dst.ID).Scan(&joinCount); qErr == nil && joinCount > 0 {
@@ -400,11 +401,11 @@ func (s *Store) MergeDigestItems(sourceID, targetID, nowISO string) (DigestItem,
 		`UPDATE assistant_digest_items
 		 SET bullets_json = ?, event_ids_json = ?, event_count = ?, revision = ?,
 		     severity = ?, session_id = ?, repo = ?, trace_key = ?, trusted = ?,
-		     bindings_json = ?, untrusted_events_json = ?, briefing_next_check_at = ?, watch_max_checks = ?, updated_at = ?
+		     bindings_json = ?, untrusted_events_json = ?, external_links_json = ?, briefing_next_check_at = ?, watch_max_checks = ?, updated_at = ?
 		 WHERE id = ?`,
 		string(bulletsB), string(idsB), dst.EventCount, dst.Revision,
 		dst.Severity, dst.SessionID, dst.Repo, dst.TraceKey, boolToSQLInt(mergedTrusted),
-		string(bindingsB), marshalUntrustedEventsJSON(dst.UntrustedEvents), dst.BriefingNextCheckAt, dst.WatchMaxChecks, dst.UpdatedAt, dst.ID,
+		string(bindingsB), marshalUntrustedEventsJSON(dst.UntrustedEvents), marshalExternalLinksJSON(dst.ExternalLinks), dst.BriefingNextCheckAt, dst.WatchMaxChecks, dst.UpdatedAt, dst.ID,
 	); err != nil {
 		return DigestItem{}, err
 	}

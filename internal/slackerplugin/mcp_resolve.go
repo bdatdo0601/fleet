@@ -295,6 +295,23 @@ func (s *PluginServer) resolveChannelFromCachedAccounts(
 	return fallback, hasFallback
 }
 
+func formatResolvedChannelEntry(matched CachedSlackChannel, rt *AccountRuntime, cleanID string) map[string]string {
+	entry := map[string]string{
+		"name":         matched.Name,
+		"channel_type": matched.ChannelType,
+		"display":      FormatChannelDisplay(matched.Name, matched.ChannelType, cleanID),
+	}
+	if rt != nil {
+		if tid := strings.TrimSpace(rt.TeamID); tid != "" {
+			entry["team_id"] = tid
+		}
+		if turl := NormalizeTeamURL(rt.TeamURL); turl != "" {
+			entry["team_url"] = turl
+		}
+	}
+	return entry
+}
+
 func (s *PluginServer) resolveChannelAcrossAccounts(ctx context.Context, rtHint *AccountRuntime, accts map[string]AccountRuntime, chID string) map[string]string {
 	cleanID := strings.TrimSpace(chID)
 	if cleanID == "" {
@@ -302,11 +319,7 @@ func (s *PluginServer) resolveChannelAcrossAccounts(ctx context.Context, rtHint 
 	}
 	if rtHint != nil {
 		if matched, ok := s.resolveChannelFromRuntime(ctx, *rtHint, cleanID); ok {
-			return map[string]string{
-				"name":         matched.Name,
-				"channel_type": matched.ChannelType,
-				"display":      FormatChannelDisplay(matched.Name, matched.ChannelType, cleanID),
-			}
+			return formatResolvedChannelEntry(matched, rtHint, cleanID)
 		}
 	}
 	matched, found := s.resolveChannelFromCachedAccounts(ctx, accts, cleanID)
@@ -321,11 +334,12 @@ func (s *PluginServer) resolveChannelAcrossAccounts(ctx context.Context, rtHint 
 	if !found {
 		return nil
 	}
-	return map[string]string{
-		"name":         matched.Name,
-		"channel_type": matched.ChannelType,
-		"display":      FormatChannelDisplay(matched.Name, matched.ChannelType, cleanID),
+	var rtMatch *AccountRuntime
+	if rt, ok := accts[matched.Account]; ok {
+		rtCopy := rt
+		rtMatch = &rtCopy
 	}
+	return formatResolvedChannelEntry(matched, rtMatch, cleanID)
 }
 
 func (s *PluginServer) mcpResolveIdentities(ctx context.Context, caller mcpCaller, args map[string]any) (any, error) {

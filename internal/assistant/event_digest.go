@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -88,6 +89,7 @@ type DigestItem struct {
 	WatchMaxChecks          int                 `json:"watch_max_checks,omitempty"`
 	Bindings                []TopicBinding      `json:"bindings,omitempty"`
 	UntrustedEvents         []UntrustedEventRef `json:"untrusted_events,omitempty"`
+	ExternalLinks           []events.EventLink  `json:"external_links,omitempty"`
 	Brief                   *DigestBrief        `json:"brief,omitempty"`
 	RawEvents               []DigestRawEvent    `json:"raw_events,omitempty"`
 	TriageTier              string              `json:"triage_tier,omitempty"`
@@ -129,14 +131,14 @@ type DigestPage struct {
 
 const digestSelectCols = `id, category, suggested_channel, subject, trace_key, title, summary, bullets_json, event_ids_json,
 	event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason,
-	trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, briefing_expiry_condition, briefing_line, briefing_suggested_action, briefing_next_check_at, briefing_check_count, briefing_state, priority_score, priority_reason, live_status, watch_condition, watch_max_checks, bindings_json, untrusted_events_json,
+	trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, briefing_expiry_condition, briefing_line, briefing_suggested_action, briefing_next_check_at, briefing_check_count, briefing_state, priority_score, priority_reason, live_status, watch_condition, watch_max_checks, bindings_json, untrusted_events_json, external_links_json,
 	triage_tier, first_unreviewed_at, settle_until, revision, reviewed_revision, brief_json, brief_revision, created_at, updated_at,
 	(SELECT CASE WHEN min(event_type)=max(event_type) THEN min(event_type) ELSE '' END
 	 FROM assistant_digest_events WHERE digest_id=assistant_digest_items.id)`
 
 func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error) {
 	var d DigestItem
-	var bulletsJSON, eventIDsJSON, bindingsJSON, untrustedEvJSON, briefJSON string
+	var bulletsJSON, eventIDsJSON, bindingsJSON, untrustedEvJSON, externalLinksJSON, briefJSON string
 	var stream sql.NullString
 	var trustedInt, briefRev int
 	if err := scanner.Scan(
@@ -144,7 +146,7 @@ func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error)
 		&bulletsJSON, &eventIDsJSON, &d.EventCount, &d.SessionID, &d.Repo, &d.Severity,
 		&d.Status, &d.ReadAt, &d.ReadSource, &d.EscalatedChannel, &d.EscalatedTopicID,
 		&d.EscalatedInboxID, &d.DispositionReason,
-		&trustedInt, &d.ReviewedEventCount, &d.LastReviewedAt, &d.HoldUntil, &d.HoldCount, &d.DeferWaitFor, &d.DeferOnTimeout, &d.TriageNote, &d.BriefingMessageID, &d.BriefingGroupKey, &d.BriefingGroupLabel, &d.BriefingUrgency, &d.BriefingExpiresAt, &d.BriefingExpiryCondition, &d.BriefingLine, &d.BriefingSuggestedAction, &d.BriefingNextCheckAt, &d.BriefingCheckCount, &d.BriefingState, &d.PriorityScore, &d.PriorityReason, &d.LiveStatus, &d.WatchCondition, &d.WatchMaxChecks, &bindingsJSON, &untrustedEvJSON,
+		&trustedInt, &d.ReviewedEventCount, &d.LastReviewedAt, &d.HoldUntil, &d.HoldCount, &d.DeferWaitFor, &d.DeferOnTimeout, &d.TriageNote, &d.BriefingMessageID, &d.BriefingGroupKey, &d.BriefingGroupLabel, &d.BriefingUrgency, &d.BriefingExpiresAt, &d.BriefingExpiryCondition, &d.BriefingLine, &d.BriefingSuggestedAction, &d.BriefingNextCheckAt, &d.BriefingCheckCount, &d.BriefingState, &d.PriorityScore, &d.PriorityReason, &d.LiveStatus, &d.WatchCondition, &d.WatchMaxChecks, &bindingsJSON, &untrustedEvJSON, &externalLinksJSON,
 		&d.TriageTier, &d.FirstUnreviewedAt, &d.SettleUntil, &d.Revision, &d.ReviewedRevision, &briefJSON, &briefRev, &d.CreatedAt, &d.UpdatedAt, &stream,
 	); err != nil {
 		return DigestItem{}, err
@@ -161,6 +163,10 @@ func scanDigestItem(scanner interface{ Scan(...any) error }) (DigestItem, error)
 		_ = json.Unmarshal([]byte(bindingsJSON), &d.Bindings)
 	}
 	d.UntrustedEvents = unmarshalUntrustedEventsJSON(untrustedEvJSON)
+	d.ExternalLinks = unmarshalExternalLinksJSON(externalLinksJSON)
+	if !trusted {
+		d.ExternalLinks = events.StripAppURLs(d.ExternalLinks)
+	}
 	if streamTypeName.MatchString(stream.String) {
 		d.IgnoreStreamTarget = strings.ToLower(stream.String)
 	}
@@ -342,10 +348,11 @@ func (s *Store) UpsertDigestItemWithEvents(item DigestItem, rawEvents []DigestRa
 		bindingsB = []byte("[]")
 	}
 	item.UntrustedEvents = NormalizeUntrustedEventRefs(item.UntrustedEvents)
+	item.ExternalLinks = mergeDigestExternalLinks(nil, item.ExternalLinks, itemTrusted)
 	briefJSON, briefRev := marshalDigestBriefJSON(item.Brief)
 	if _, err := tx.Exec(
-		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, trace_key, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, briefing_expiry_condition, briefing_line, briefing_suggested_action, briefing_next_check_at, briefing_check_count, briefing_state, priority_score, priority_reason, live_status, watch_condition, watch_max_checks, bindings_json, untrusted_events_json, triage_tier, first_unreviewed_at, settle_until, revision, reviewed_revision, brief_json, brief_revision, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO assistant_digest_items(id, category, suggested_channel, subject, trace_key, title, summary, bullets_json, event_ids_json, event_count, session_id, repo, severity, status, read_at, read_source, escalated_channel, escalated_topic_id, escalated_inbox_id, disposition_reason, trusted, reviewed_event_count, last_reviewed_at, hold_until, hold_count, defer_wait_for, defer_on_timeout, triage_note, briefing_message_id, briefing_group_key, briefing_group_label, briefing_urgency, briefing_expires_at, briefing_expiry_condition, briefing_line, briefing_suggested_action, briefing_next_check_at, briefing_check_count, briefing_state, priority_score, priority_reason, live_status, watch_condition, watch_max_checks, bindings_json, untrusted_events_json, external_links_json, triage_tier, first_unreviewed_at, settle_until, revision, reviewed_revision, brief_json, brief_revision, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		item.ID, item.Category, item.SuggestedChannel, item.Subject, item.TraceKey, item.Title, item.Summary,
 		string(bulletsB), string(idsB), item.EventCount, item.SessionID, item.Repo, item.Severity,
 		item.Status, item.ReadAt, item.ReadSource, item.EscalatedChannel, item.EscalatedTopicID,
@@ -355,7 +362,7 @@ func (s *Store) UpsertDigestItemWithEvents(item DigestItem, rawEvents []DigestRa
 		item.BriefingLine, item.BriefingSuggestedAction, item.BriefingNextCheckAt, item.BriefingCheckCount, item.BriefingState,
 		item.PriorityScore, item.PriorityReason, item.LiveStatus, item.WatchCondition, item.effectiveWatchMaxChecks(),
 		string(bindingsB),
-		marshalUntrustedEventsJSON(item.UntrustedEvents), item.TriageTier, item.FirstUnreviewedAt, item.SettleUntil,
+		marshalUntrustedEventsJSON(item.UntrustedEvents), marshalExternalLinksJSON(item.ExternalLinks), item.TriageTier, item.FirstUnreviewedAt, item.SettleUntil,
 		item.Revision, item.ReviewedRevision, briefJSON, briefRev, item.CreatedAt, item.UpdatedAt,
 	); err != nil {
 		return DigestItem{}, err

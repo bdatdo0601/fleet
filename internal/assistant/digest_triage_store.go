@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -51,10 +52,10 @@ func insertDigestRawEventsTx(tx *sql.Tx, digestID string, rawEvents []DigestRawE
 		}
 		res, err := tx.Exec(
 			`INSERT OR IGNORE INTO assistant_digest_events(
-				digest_id, raw_event_id, event_type, source, actor, title, summary, severity, trusted, trust_source, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			digestID, re.RawEventID, re.EventType, re.Source, re.Actor,
-			truncateText(re.Title, 200), truncateText(re.Summary, 400), cmp.Or(re.Severity, "info"),
+			truncateText(re.Title, 200), truncateText(re.Summary, 400), events.SanitizeExternalWebURL(re.URL), cmp.Or(re.Severity, "info"),
 			boolToSQLInt(re.Trusted), truncateText(re.TrustSource, 160), cmp.Or(re.CreatedAt, registry.NowISO()),
 		)
 		if err != nil {
@@ -159,19 +160,20 @@ func coalesceDigestTx(tx *sql.Tx, existing, item DigestItem, rawEvents []DigestR
 		bindingsB = []byte("[]")
 	}
 	untrustedEvJSON := marshalUntrustedEventsJSON(existing.UntrustedEvents)
+	extLinksJSON := marshalExternalLinksJSON(existing.ExternalLinks)
 	if _, uErr := tx.Exec(
 		`UPDATE assistant_digest_items
 		 SET suggested_channel = ?, trace_key = ?, title = ?, summary = ?, bullets_json = ?, event_ids_json = ?,
 		     event_count = ?, reviewed_event_count = ?, revision = ?, reviewed_revision = ?,
 		     session_id = ?, repo = ?, severity = ?, disposition_reason = ?, trusted = ?,
-		     hold_until = ?, bindings_json = ?, untrusted_events_json = ?, triage_tier = ?,
+		     hold_until = ?, bindings_json = ?, untrusted_events_json = ?, external_links_json = ?, triage_tier = ?,
 		     first_unreviewed_at = ?, settle_until = ?, briefing_expires_at = ?, briefing_expiry_condition = ?,
 		     briefing_next_check_at = ?, watch_max_checks = ?, updated_at = ?
 		 WHERE id = ?`,
 		existing.SuggestedChannel, existing.TraceKey, existing.Title, existing.Summary, string(bulletsB), string(idsB),
 		existing.EventCount, existing.ReviewedEventCount, existing.Revision, existing.ReviewedRevision,
 		existing.SessionID, existing.Repo, existing.Severity, existing.DispositionReason, boolToSQLInt(mergedTrusted),
-		existing.HoldUntil, string(bindingsB), untrustedEvJSON, existing.TriageTier,
+		existing.HoldUntil, string(bindingsB), untrustedEvJSON, extLinksJSON, existing.TriageTier,
 		existing.FirstUnreviewedAt, existing.SettleUntil, existing.BriefingExpiresAt, existing.BriefingExpiryCondition,
 		existing.BriefingNextCheckAt, existing.WatchMaxChecks, existing.UpdatedAt, existing.ID,
 	); uErr != nil {
@@ -209,6 +211,7 @@ func migrateDigestSchema(db *sql.DB) error {
 		{"watch_max_checks", "INTEGER NOT NULL DEFAULT 6"},
 		{"bindings_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"untrusted_events_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"external_links_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"triage_tier", "TEXT NOT NULL DEFAULT 'fast'"},
 		{"first_unreviewed_at", "TEXT NOT NULL DEFAULT ''"},
 		{"settle_until", "TEXT NOT NULL DEFAULT ''"},
@@ -653,6 +656,7 @@ func mergeCoalescedDigestFields(existing *DigestItem, item DigestItem, rawEvents
 	existing.Trusted = &mergedTrusted
 	existing.Bindings = mergeDigestBindings(existing.Bindings, item.Bindings)
 	existing.UntrustedEvents = NormalizeUntrustedEventRefs(append(existing.UntrustedEvents, item.UntrustedEvents...))
+	existing.ExternalLinks = mergeDigestExternalLinks(existing.ExternalLinks, item.ExternalLinks, mergedTrusted)
 
 	if existing.Status == DigestStatusOpen && !isSelfFollowUp {
 		applyCoalescedSettleWindow(existing, item, nowISO)

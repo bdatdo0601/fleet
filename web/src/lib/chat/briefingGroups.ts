@@ -1,4 +1,5 @@
 import { getStringProp, isJsonObject, type JsonObject, type JsonValue } from '../decode';
+import { type ExternalLink, readExternalLinksProp } from '../externalLinks';
 import type {
   BriefingLinkedTopic,
   DigestBrief,
@@ -24,6 +25,7 @@ export interface BriefingItem {
   summary: string;
   suggested_action: string;
   brief?: DigestBrief;
+  external_links?: ExternalLink[];
   briefing_state: string;
   priority_score: number;
   priority_reason: string;
@@ -308,6 +310,7 @@ export function decodeBriefingItem(
     summary: getStringProp(raw, 'summary'),
     suggested_action: getStringProp(raw, 'suggested_action'),
     brief: decodeDigestBrief(raw.brief),
+    external_links: readExternalLinksProp(raw, 'external_links'),
     briefing_state: getStringProp(raw, 'briefing_state'),
     priority_score: finiteOrZero(raw.priority_score),
     priority_reason: getStringProp(raw, 'priority_reason'),
@@ -498,6 +501,7 @@ export function liveItemToBriefingItem(item: LiveBriefingItem) {
     summary: textOrEmpty(item.summary),
     suggested_action: textOrEmpty(item.suggested_action),
     brief: item.brief,
+    external_links: item.external_links,
     briefing_state: textOrEmpty(item.briefing_state),
     priority_score: item.priority_score ?? 0,
     priority_reason: textOrEmpty(item.priority_reason),

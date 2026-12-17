@@ -12,6 +12,7 @@
   import SessionDiffStat from "../agents/SessionDiffStat.svelte";
   import Badge from "../Badge.svelte";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
+  import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
 
   interface Props {
     session: AgentSession;
@@ -281,6 +282,10 @@
       {metaParts.join(" · ")}
     </span>
   </div>
+
+  {#if session.external_links && session.external_links.length > 0}
+    <ExternalLinkChips links={session.external_links} compact={true} max={3} />
+  {/if}
 
   {#if expanded}
     {#if latestText}

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -88,6 +89,7 @@ func (h *ListenerHub) emitReactionSpawn(
 		DedupeKey: dedupeID,
 		Title:     fmt.Sprintf("Slack reaction :%s: spawn in %s", emoji, chDisplay),
 		URL:       cmp.Or(msg.Permalink, chURL),
+		Links:     BuildSlackEventLinks(rt.AccountMeta, chID, chDisplay, msgTS, msg.Message.ThreadTS, msg.Permalink),
 		Payload: map[string]any{
 			"scope":       "plugin:" + PluginName,
 			"dedupe_key":  dedupeID,
@@ -103,6 +105,7 @@ func (h *ListenerHub) emitReactionSpawn(
 			"prompt":      FormatTaskPrompt(acctID, rev, msg, chMap, emMap),
 			"meta": map[string]string{
 				"account":      acctID,
+				"team_id":      rt.TeamID,
 				"channel_id":   chID,
 				"channel_name": chName,
 				"channel_url":  chURL,
@@ -119,6 +122,66 @@ func (h *ListenerHub) emitReactionSpawn(
 		return false, err
 	}
 	return true, nil
+}
+
+func (h *ListenerHub) appendSlackReactionEvent(
+	rt AccountRuntime,
+	p eventsAPIPayload,
+	evType, signalName, dedupeKind, acctID, chID, chName, msgTS, emoji, actorName, title, summary string,
+	extraPayload, extraConv map[string]any,
+) error {
+	chURL := ChannelURL(rt.AccountMeta, chID)
+	permalink := MessagePermalink(rt.AccountMeta, chID, msgTS, "")
+	dedupeID := cmp.Or(p.EventID, fmt.Sprintf("%s:%s:%s:%s", p.Event.User, chID, msgTS, emoji))
+	actorLabel := cmp.Or(actorName, p.Event.User)
+	conv := map[string]any{
+		"provider":     "slack",
+		"account":      acctID,
+		"channel_id":   chID,
+		"channel_name": chName,
+		"channel_url":  chURL,
+		"permalink":    permalink,
+		"user_id":      p.Event.User,
+		"user_name":    actorName,
+		"thread_id":    msgTS,
+		"root_id":      msgTS,
+		"message_id":   msgTS,
+		"signal":       signalName,
+		"is_self":      extraConv["is_self"],
+		"reaction":     emoji,
+		"mute_scope":   fmt.Sprintf("slack:%s:%s:*", acctID, chID),
+		"read_tool":    ReadToolName,
+		"send_tool":    SendToolName,
+	}
+	maps.Copy(conv, extraConv)
+	payload := map[string]any{
+		"account":      acctID,
+		"team_id":      rt.TeamID,
+		"team_name":    rt.TeamName,
+		"channel_id":   chID,
+		"channel_name": chName,
+		"channel_url":  chURL,
+		"permalink":    permalink,
+		"ts":           msgTS,
+		"reaction":     emoji,
+		"user_id":      p.Event.User,
+		"user_name":    actorName,
+		"conversation": conv,
+	}
+	maps.Copy(payload, extraPayload)
+	_, err := h.store.AppendEvent(events.Event{
+		Type:      evType,
+		Severity:  "info",
+		Source:    "slack:socket:" + acctID,
+		Actor:     actorLabel,
+		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, chID, msgTS),
+		DedupeKey: fmt.Sprintf("slack-sm:%s:%s:%s", acctID, dedupeKind, dedupeID),
+		Title:     title,
+		Summary:   summary,
+		URL:       cmp.Or(permalink, chURL),
+		Payload:   payload,
+	})
+	return err
 }
 
 func (h *ListenerHub) emitUnmappedReaction(
@@ -141,57 +204,24 @@ func (h *ListenerHub) emitUnmappedReaction(
 		chName = chInfo.Name
 		chType = chInfo.ChannelType
 	}
-	chURL := ChannelURL(rt.AccountMeta, chID)
-	permalink := MessagePermalink(rt.AccountMeta, chID, msgTS, "")
-	dedupeID := cmp.Or(p.EventID, fmt.Sprintf("%s:%s:%s:%s", p.Event.User, chID, msgTS, emoji))
 	chDisplay := FormatChannelDisplay(chName, chType, chID)
 	actorLabel := cmp.Or(actorName, p.Event.User)
-	_, err := h.store.AppendEvent(events.Event{
-		Type:      "slack.reaction_unmapped",
-		Severity:  "info",
-		Source:    "slack:socket:" + acctID,
-		Actor:     actorLabel,
-		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, chID, msgTS),
-		DedupeKey: fmt.Sprintf("slack-sm:%s:unmapped:%s", acctID, dedupeID),
-		Title:     fmt.Sprintf("Unmapped Slack reaction :%s: from %s in %s (%s)", emoji, actorLabel, chDisplay, acctID),
-		Summary:   fmt.Sprintf("%s reacted with :%s: in %s (%s), which has no channel/emoji spawn rule.", actorLabel, emoji, chDisplay, reason),
-		URL:       cmp.Or(permalink, chURL),
-		Payload: map[string]any{
-			"account":         acctID,
-			"channel_id":      chID,
-			"channel_name":    chName,
-			"channel_url":     chURL,
-			"permalink":       permalink,
-			"ts":              msgTS,
-			"reaction":        emoji,
-			"user_id":         p.Event.User,
-			"user_name":       actorName,
+	return h.appendSlackReactionEvent(
+		rt, p,
+		"slack.reaction_unmapped", "reaction_unmapped", "unmapped",
+		acctID, chID, chName, msgTS, emoji, actorName,
+		fmt.Sprintf("Unmapped Slack reaction :%s: from %s in %s (%s)", emoji, actorLabel, chDisplay, acctID),
+		fmt.Sprintf("%s reacted with :%s: in %s (%s), which has no channel/emoji spawn rule.", actorLabel, emoji, chDisplay, reason),
+		map[string]any{
 			"channel_mapped":  hasChannel,
 			"emoji_mapped":    hasEmoji,
 			"unmapped_reason": reason,
-			"conversation": map[string]any{
-				"provider":     "slack",
-				"account":      acctID,
-				"channel_id":   chID,
-				"channel_name": chName,
-				"channel_url":  chURL,
-				"permalink":    permalink,
-				"user_id":      p.Event.User,
-				"user_name":    actorName,
-				"thread_id":    msgTS,
-				"root_id":      msgTS,
-				"message_id":   msgTS,
-				"signal":       "reaction_unmapped",
-				"is_self":      true,
-				"reaction":     emoji,
-				"unmapped":     true,
-				"mute_scope":   fmt.Sprintf("slack:%s:%s:*", acctID, chID),
-				"read_tool":    ReadToolName,
-				"send_tool":    SendToolName,
-			},
 		},
-	})
-	return err
+		map[string]any{
+			"is_self":  true,
+			"unmapped": true,
+		},
+	)
 }
 
 func (h *ListenerHub) emitResolutionReaction(
@@ -214,59 +244,24 @@ func (h *ListenerHub) emitResolutionReaction(
 		chName = chInfo.Name
 		chType = chInfo.ChannelType
 	}
-	chURL := ChannelURL(rt.AccountMeta, chID)
-	permalink := MessagePermalink(rt.AccountMeta, chID, msgTS, "")
-	dedupeID := cmp.Or(p.EventID, fmt.Sprintf("%s:%s:%s:%s", p.Event.User, chID, msgTS, emoji))
 	chDisplay := FormatChannelDisplay(chName, chType, chID)
 	actorLabel := cmp.Or(actorName, p.Event.User)
-	_, err := h.store.AppendEvent(events.Event{
-		Type:      "slack.reaction",
-		Severity:  "info",
-		Source:    "slack:socket:" + acctID,
-		Actor:     actorLabel,
-		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, chID, msgTS),
-		DedupeKey: fmt.Sprintf("slack-sm:%s:react:%s", acctID, dedupeID),
-		Title:     fmt.Sprintf("Slack reaction :%s: from %s in %s (%s)", emoji, actorLabel, chDisplay, acctID),
-		Summary:   fmt.Sprintf("%s added :%s: reaction on %s:%s", actorLabel, emoji, chDisplay, msgTS),
-		URL:       cmp.Or(permalink, chURL),
-		Payload: map[string]any{
-			"account":       acctID,
-			"team_id":       rt.TeamID,
-			"team_name":     rt.TeamName,
-			"channel_id":    chID,
-			"channel_name":  chName,
-			"channel_url":   chURL,
-			"permalink":     permalink,
-			"ts":            msgTS,
-			"reaction":      emoji,
-			"user_id":       p.Event.User,
-			"user_name":     actorName,
+	return h.appendSlackReactionEvent(
+		rt, p,
+		"slack.reaction", "reaction", "react",
+		acctID, chID, chName, msgTS, emoji, actorName,
+		fmt.Sprintf("Slack reaction :%s: from %s in %s (%s)", emoji, actorLabel, chDisplay, acctID),
+		fmt.Sprintf("%s added :%s: reaction on %s:%s", actorLabel, emoji, chDisplay, msgTS),
+		map[string]any{
 			"self":          isAuthorizedOwner,
 			"is_resolution": true,
 			"tracked":       isTracked,
-			"conversation": map[string]any{
-				"provider":      "slack",
-				"account":       acctID,
-				"channel_id":    chID,
-				"channel_name":  chName,
-				"channel_url":   chURL,
-				"permalink":     permalink,
-				"user_id":       p.Event.User,
-				"user_name":     actorName,
-				"thread_id":     msgTS,
-				"root_id":       msgTS,
-				"message_id":    msgTS,
-				"signal":        "reaction",
-				"is_self":       isAuthorizedOwner,
-				"is_resolution": true,
-				"reaction":      emoji,
-				"mute_scope":    fmt.Sprintf("slack:%s:%s:*", acctID, chID),
-				"read_tool":     ReadToolName,
-				"send_tool":     SendToolName,
-			},
 		},
-	})
-	return err
+		map[string]any{
+			"is_self":       isAuthorizedOwner,
+			"is_resolution": true,
+		},
+	)
 }
 
 func (h *ListenerHub) handleReactionAdded(ctx context.Context, rt AccountRuntime, p eventsAPIPayload) (bool, error) {

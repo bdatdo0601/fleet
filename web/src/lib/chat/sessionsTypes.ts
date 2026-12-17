@@ -1,4 +1,5 @@
 import type { JsonObject } from '../decode';
+import type { ExternalLink } from '../externalLinks';
 
 export const QUICK_SPAWN_HARNESS_STORAGE_KEY = 'fleet_quick_spawn_harness';
 export const QUICK_SPAWN_REPO_STORAGE_KEY = 'fleet_quick_spawn_repo';
@@ -101,6 +102,8 @@ export interface AgentSessionRecord {
   state_age_seconds?: number;
   git_diff_stat?: string;
   remote_url?: string;
+  git_remote_url?: string;
+  external_links?: ExternalLink[];
   rex_session?: string;
   rex_block?: string;
   pending_action?: SessionPendingAction | null;

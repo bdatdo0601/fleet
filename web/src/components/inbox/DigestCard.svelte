@@ -17,6 +17,7 @@
   import Badge from "../Badge.svelte";
   import EventTraceTimeline from "../events/EventTraceTimeline.svelte";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
+  import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
   import DigestRawEventsPanel from "./DigestRawEventsPanel.svelte";
   import DigestStarBrief from "./DigestStarBrief.svelte";
   import DigestTrustStrip from "./DigestTrustStrip.svelte";
@@ -427,6 +428,10 @@
           <li class="min-w-0 wrap-anywhere break-words">{String(bullet)}</li>
         {/each}
       </ul>
+    {/if}
+
+    {#if item.external_links && item.external_links.length > 0}
+      <ExternalLinkChips links={item.external_links} max={5} />
     {/if}
 
     <DigestTrustStrip {item} {canManageTrust} {onTrustUpdated} />

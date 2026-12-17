@@ -318,6 +318,8 @@ func (e *Engine) pollPluginPull(ctx context.Context, ps PullSourceConfig, token 
 			}
 			ev.Payload["pull_plugin"] = cleanPlugin
 			ev.Payload["pull_source"] = ps.Name
+		} else {
+			ev.Links = events.StripAppURLs(ev.Links)
 		}
 		if _, _, pErr := e.deps.PublishEvent(ev); pErr != nil {
 			e.recordIngestionDeadEvent("pull:"+ps.Name, ev.Source, ev.Type, raw, headers, events.DeadEventErrSchemaInvalid, pErr)
@@ -587,6 +589,7 @@ func (e *Engine) pollHTTPJSON(ctx context.Context, ps PullSourceConfig, token st
 			}
 			if keep {
 				ev.Source = pullSource
+				ev.Links = events.StripAppURLs(ev.Links)
 				if _, _, pErr := e.deps.PublishEvent(ev); pErr != nil {
 					e.recordIngestionDeadEvent("pull:"+ps.Name, ev.Source, ev.Type, raw, headers, events.DeadEventErrSchemaInvalid, pErr)
 				}
@@ -598,6 +601,7 @@ func (e *Engine) pollHTTPJSON(ctx context.Context, ps PullSourceConfig, token st
 			e.recordIngestionDeadEvent("pull:"+ps.Name, pullSource, "", []byte(trimmed), headers, events.DeadEventErrNormalizer, nErr)
 		} else if keep {
 			ev.Source = pullSource
+			ev.Links = events.StripAppURLs(ev.Links)
 			if _, _, pErr := e.deps.PublishEvent(ev); pErr != nil {
 				e.recordIngestionDeadEvent("pull:"+ps.Name, ev.Source, ev.Type, []byte(trimmed), headers, events.DeadEventErrSchemaInvalid, pErr)
 			}

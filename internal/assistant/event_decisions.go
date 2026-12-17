@@ -64,6 +64,7 @@ type DigestRawEvent struct {
 	Actor              string `json:"actor,omitempty"`
 	Title              string `json:"title"`
 	Summary            string `json:"summary,omitempty"`
+	URL                string `json:"url,omitempty"`
 	Severity           string `json:"severity"`
 	Trusted            bool   `json:"trusted"`
 	TrustSource        string `json:"trust_source,omitempty"`
@@ -104,6 +105,7 @@ CREATE TABLE IF NOT EXISTS assistant_digest_events (
   actor        TEXT NOT NULL DEFAULT '',
   title        TEXT NOT NULL DEFAULT '',
   summary      TEXT NOT NULL DEFAULT '',
+  url          TEXT NOT NULL DEFAULT '',
   severity     TEXT NOT NULL DEFAULT 'info',
   trusted      INTEGER NOT NULL DEFAULT 1,
   trust_source TEXT NOT NULL DEFAULT '',
@@ -117,7 +119,15 @@ func migrateEventDecisionsSchema(db *sql.DB) error {
 	if _, err := db.Exec(eventDecisionsSchema); err != nil {
 		return err
 	}
-	return ensureColumn(db, "assistant_digest_events", "summary", "TEXT NOT NULL DEFAULT ''")
+	for _, spec := range []struct{ col, def string }{
+		{"summary", "TEXT NOT NULL DEFAULT ''"},
+		{"url", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := ensureColumn(db, "assistant_digest_events", spec.col, spec.def); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const eventDecisionSelectCols = `id, raw_event_id, digest_id, inbox_id, topic_id, approval_id,
@@ -373,7 +383,7 @@ func (s *Store) ListDigestRawEvents(digestID string) ([]DigestRawEvent, error) {
 		return nil, errors.New("assistant store is closed")
 	}
 	rows, err := s.db.Query(
-		`SELECT digest_id, raw_event_id, event_type, source, actor, title, summary, severity, trusted, trust_source, created_at
+		`SELECT digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at
 		 FROM assistant_digest_events WHERE digest_id = ? ORDER BY raw_event_id ASC`,
 		cleanID,
 	)
@@ -387,7 +397,7 @@ func (s *Store) ListDigestRawEvents(digestID string) ([]DigestRawEvent, error) {
 		var trustedInt int
 		if sErr := rows.Scan(
 			&r.DigestID, &r.RawEventID, &r.EventType, &r.Source, &r.Actor,
-			&r.Title, &r.Summary, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt,
+			&r.Title, &r.Summary, &r.URL, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt,
 		); sErr != nil {
 			return nil, sErr
 		}

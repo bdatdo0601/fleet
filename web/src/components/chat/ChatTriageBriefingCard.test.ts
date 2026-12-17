@@ -97,6 +97,14 @@ describe('ChatTriageBriefingCard', () => {
               severity: 'warn',
               title: 'PR #77 review needed',
               summary: 'Check API contract changes.',
+              external_links: [
+                {
+                  rel: 'source',
+                  provider: 'github',
+                  label: 'PR #77',
+                  url: 'https://github.com/org/repo/pull/77',
+                },
+              ],
               status: 'open',
               channel_id: 'general',
             },
@@ -107,6 +115,15 @@ describe('ChatTriageBriefingCard', () => {
               title: 'Team lunch thread',
               ignore_item_target: 'slack:team:lunch:123',
               summary: 'Picking spot for Friday.',
+              external_links: [
+                {
+                  rel: 'source',
+                  provider: 'slack',
+                  label: 'Slack #lunch',
+                  url: 'https://acme.slack.com/archives/C2/p1',
+                  app_urls: { default: 'slack://channel?team=T1&id=C2' },
+                },
+              ],
               status: 'open',
               channel_id: 'general',
             },
@@ -121,6 +138,12 @@ describe('ChatTriageBriefingCard', () => {
     await screen.findByText('warn');
     await screen.findByText('PR #77 review needed');
     await screen.findByText('Team lunch thread');
+    expect(screen.getByRole('link', { name: /^PR #77/ }).getAttribute('href')).toBe(
+      'https://github.com/org/repo/pull/77'
+    );
+    const slackApp = screen.getByRole('link', { name: 'Slack #lunch (Open in app)' });
+    expect(slackApp.getAttribute('href')).toBe('slack://channel?team=T1&id=C2');
+    expect(slackApp.getAttribute('target')).toBeNull();
 
     const traceBtns = screen.getAllByRole('button', { name: 'Trace' });
     expect(traceBtns).toHaveLength(2);

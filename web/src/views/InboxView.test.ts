@@ -87,6 +87,15 @@ describe('InboxView integration', () => {
           device: 'macbook',
           repo: 'fleet',
           branch: 'main',
+          git_remote_url: 'https://github.com/org/fleet',
+          external_links: [
+            {
+              rel: 'web',
+              provider: 'github',
+              label: 'org/fleet',
+              url: 'https://github.com/org/fleet',
+            },
+          ],
           state: 'waiting_permission',
           waiting_seconds: 95,
           pending_action: {
@@ -131,6 +140,14 @@ describe('InboxView integration', () => {
           target_channel: 'work',
           event_count: 3,
           bullets: ['unit-tests passed', 'e2e-suite retried once'],
+          external_links: [
+            {
+              rel: 'source',
+              provider: 'github',
+              label: 'CI Run #42',
+              url: 'https://github.com/org/fleet/actions/runs/42',
+            },
+          ],
           updated_at: nowIso,
         },
       ],
@@ -176,6 +193,12 @@ describe('InboxView integration', () => {
     expect(screen.getByText('codex-reviewer')).toBeTruthy();
     expect(screen.getByText('Investigate API latency spike')).toBeTruthy();
     expect(screen.getByText('Nightly CI Summary')).toBeTruthy();
+    expect(screen.getByRole('link', { name: /^CI Run #42/ }).getAttribute('href')).toBe(
+      'https://github.com/org/fleet/actions/runs/42'
+    );
+    expect(screen.getByRole('link', { name: /^org\/fleet/ }).getAttribute('href')).toBe(
+      'https://github.com/org/fleet'
+    );
     expect(screen.getByText('e2e-suite retried once')).toBeTruthy();
 
     await fireEvent.click(screen.getByRole('button', { name: 'Collapse all' }));

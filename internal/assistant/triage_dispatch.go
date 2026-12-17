@@ -424,6 +424,9 @@ func buildTriageBriefingItemsAndContent(group []resolvedTriageCard, chID, mode s
 		if itemTarget != "" {
 			entry["ignore_item_target"] = itemTarget
 		}
+		if extLinks := fallbackDigestLinks(g.Item); len(extLinks) > 0 {
+			entry["external_links"] = extLinks
+		}
 		widgetItems = append(widgetItems, entry)
 	}
 	header, body = formatTriageBriefingText(widgetItems, mode, trusted)

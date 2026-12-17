@@ -211,6 +211,7 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 	}
 	if rawID != "" {
 		repo, branch, status, diffStat := CollectGitInfo(ctx, dir)
+		gitRemoteURL := CollectGitRemoteURL(ctx, dir)
 		d.mu.Lock()
 		ts, exists := d.sessions[rawID]
 		if !exists {
@@ -221,6 +222,7 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 				cwd:          dir,
 				repo:         repo,
 				branch:       branch,
+				gitRemoteURL: gitRemoteURL,
 				name:         p.Name,
 				explicitName: true,
 				state:        "working",
@@ -248,6 +250,9 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 			if p.Name != "" && (ts.name == "" || !ts.explicitName) {
 				ts.name = p.Name
 				ts.explicitName = true
+			}
+			if gitRemoteURL != "" {
+				ts.gitRemoteURL = gitRemoteURL
 			}
 			snap := d.toSnapshot(ts)
 			d.mu.Unlock()

@@ -1099,3 +1099,28 @@ func TestGSuitePluginWebhookForwardsAuthorizationAndGoogHeaders(t *testing.T) {
 		t.Fatalf("expected 0 duplicate Fleet events when forward_only=true, got %+v", deps.events)
 	}
 }
+
+func TestWebhookAndPluginLinksAppURLPolicy(t *testing.T) {
+	t.Parallel()
+	body := []byte(`{
+		"type":"mail.received",
+		"title":"Receipt",
+		"url":"https://mail.example.com/msg/1",
+		"links":[{"rel":"source","provider":"gmail","label":"Gmail","url":"https://mail.example.com/msg/1","app_urls":{"macos":"message://%3Cr1%40example.com%3E"}}]
+	}`)
+	evGeneric, keep, err := normalizeInboxWebhook("generic", body, map[string]string{"x-fleet-source": "ext"}, "general")
+	if err != nil || !keep {
+		t.Fatalf("normalizeInboxWebhook failed: keep=%v err=%v", keep, err)
+	}
+	if evGeneric.URL != "https://mail.example.com/msg/1" || len(evGeneric.Links) != 1 || len(evGeneric.Links[0].AppURLs) != 0 {
+		t.Fatalf("expected generic webhook to preserve url and strip app_urls, got url=%q links=%+v", evGeneric.URL, evGeneric.Links)
+	}
+
+	evPlugin, keep, err := normalizePluginWebhook("mail", InboxSourceConfig{PluginName: "big-boi", DefaultChannel: "general"}, body, nil)
+	if err != nil || !keep {
+		t.Fatalf("normalizePluginWebhook failed: keep=%v err=%v", keep, err)
+	}
+	if len(evPlugin.Links) != 1 || evPlugin.Links[0].AppURLs["macos"] != "message://%3Cr1%40example.com%3E" {
+		t.Fatalf("expected plugin webhook to preserve app_urls, got %+v", evPlugin.Links)
+	}
+}
