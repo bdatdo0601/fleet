@@ -169,11 +169,12 @@ func (f *Fleet) killDuplicateSession(ctx context.Context, winner, dup agents.Ses
 		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeRPCTimeout)
 		defer cancel()
 		_ = f.Broker.Call(rpcCtx, dup.Device, agents.RPCNodeClose, agents.NodeCloseParams{
-			SessionID: dup.SessionID,
-			Harness:   dup.Harness,
-			Name:      dup.Name,
-			FullRawID: dup.FullRawID,
-			PID:       dup.PID,
+			DuplicateSpawn: true,
+			SessionID:      dup.SessionID,
+			Harness:        dup.Harness,
+			Name:           dup.Name,
+			FullRawID:      dup.FullRawID,
+			PID:            dup.PID,
 		}, nil)
 	}
 	if f.Agents != nil {

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bdatdo0601/fleet/internal/node"
 	"github.com/bdatdo0601/fleet/internal/session"
 )
 
@@ -256,12 +257,30 @@ func dispatchSessionAction(harness, action string, pos []string, parsed parsedSe
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: fleet session %s kill NAME", harness)
 		}
-		return session.Kill(harness, pos[0], cio.Stdout)
+		var ids []string
+		if harness == session.HarnessCodex && session.ValidateName(pos[0]) == nil {
+			if b, ok := session.LookupCodexBindingByName(pos[0]); ok {
+				ids = []string{b.RawID}
+			}
+		}
+		if err := session.Kill(harness, pos[0], cio.Stdout); err != nil {
+			return err
+		}
+		node.ArchiveLocalCodexThreads(ids, cio.Stderr)
+		return nil
 	case "kill-all":
 		if len(pos) != 0 {
 			return fmt.Errorf("usage: fleet session %s kill-all", harness)
 		}
-		return session.KillAll(harness, cio.Stdout, cio.Stderr)
+		var ids []string
+		if harness == session.HarnessCodex {
+			ids = session.ManagedCodexThreadIDs()
+		}
+		if err := session.KillAll(harness, cio.Stdout, cio.Stderr); err != nil {
+			return err
+		}
+		node.ArchiveLocalCodexThreads(ids, cio.Stderr)
+		return nil
 	case "upgrade":
 		if len(pos) != 0 {
 			return fmt.Errorf("usage: fleet session %s upgrade", harness)

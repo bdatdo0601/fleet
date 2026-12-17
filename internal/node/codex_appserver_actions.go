@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
@@ -20,50 +21,99 @@ func (c *codexAppServerClient) handleServerRequest(msg codexRPCMsg) {
 	_ = json.Unmarshal(msg.Params, &params)
 	threadID := mapArgString(params, "threadId")
 	actionID := codexActionID(msg.ID)
+	state, pa := classifyCodexServerRequest(msg.Method, params, actionID)
+	var due time.Time
+	if state == "waiting_permission" && c.daemon != nil {
+		due = time.Now().Add(c.daemon.opts.CodexPermissionGrace)
+	}
 
 	c.mu.Lock()
 	if threadID != "" {
 		c.loadedThreads[threadID] = true
 	}
 	c.pending[actionID] = codexPendingReq{
-		ActionID: actionID,
-		RawID:    msg.ID,
-		Method:   msg.Method,
-		ThreadID: threadID,
-		Params:   params,
+		ApprovalDue: due,
+		ActionID:    actionID,
+		RawID:       msg.ID,
+		Method:      msg.Method,
+		ThreadID:    threadID,
+		Params:      params,
 	}
 	c.mu.Unlock()
 
-	if c.daemon == nil || threadID == "" {
-		return
-	}
-	state, pa := classifyCodexServerRequest(msg.Method, params, actionID)
-	if state == "" {
+	if c.daemon == nil || threadID == "" || state == "" {
 		return
 	}
 
-	c.daemon.mu.Lock()
-	var persistSeq uint64
-	var persistData []byte
-	if ts, ok := c.daemon.sessions[threadID]; ok {
-		c.daemon.cancelPermDebounceLocked(ts)
-		prevState := ts.state
-		ts.state = state
-		ts.pendingAction = pa
-		snap := c.daemon.toSnapshot(ts)
-		c.daemon.enqueueEventLocked(agents.NodeEventPush{
-			Session:   snap,
-			EventKind: agents.EventStateUpdate,
-			Summary:   fmt.Sprintf("state -> %s", state),
-			Payload: map[string]any{
-				"old_state": prevState,
-				"new_state": state,
-			},
-		})
-		persistSeq, persistData = c.daemon.snapshotPersistLocked()
+	d := c.daemon
+	d.mu.Lock()
+	ts := d.sessions[threadID]
+	if d.stopped || ts == nil {
+		d.mu.Unlock()
+		return
 	}
-	c.daemon.mu.Unlock()
-	c.daemon.writePersistedSessions(persistSeq, persistData)
+	if state == "waiting_permission" {
+		c.scheduleNextApprovalLocked(ts)
+		d.mu.Unlock()
+		return
+	}
+	d.cancelPermDebounceLocked(ts)
+	seq, data := d.publishCodexRequestLocked(ts, state, pa)
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
+}
+
+// Fleet displays one prompt per thread. Keep parallel requests in the app-server
+// pending map and use each request's original deadline when it becomes next.
+func (c *codexAppServerClient) scheduleNextApprovalLocked(ts *trackedSession) {
+	d := c.daemon
+	if d.stopped || ts.state == "waiting_question" || ts.permDebouncePending["source"] == "app_server" || ts.pendingAction["source"] == "app_server" {
+		return
+	}
+	c.mu.Lock()
+	var next codexPendingReq
+	for _, req := range c.pending {
+		if req.ThreadID == ts.rawID && !req.ApprovalDue.IsZero() && (next.ApprovalDue.IsZero() || req.ApprovalDue.Before(next.ApprovalDue)) {
+			next = req
+		}
+	}
+	c.mu.Unlock()
+	if next.ApprovalDue.IsZero() {
+		return
+	}
+	d.cancelPermDebounceLocked(ts)
+	seq := ts.permDebounceSeq
+	state, pa := classifyCodexServerRequest(next.Method, next.Params, next.ActionID)
+	ts.permDebouncePending = pa
+	ts.permDebounceTimer = time.AfterFunc(time.Until(next.ApprovalDue), func() {
+		d.mu.Lock()
+		if d.stopped || d.sessions[next.ThreadID] != ts || ts.permDebounceSeq != seq {
+			d.mu.Unlock()
+			return
+		}
+		d.cancelPermDebounceLocked(ts)
+		if !c.hasPendingAction(next.ActionID) || ts.state == "waiting_question" {
+			d.mu.Unlock()
+			return
+		}
+		n, data := d.publishCodexRequestLocked(ts, state, pa)
+		d.mu.Unlock()
+		d.writePersistedSessions(n, data)
+	})
+}
+
+func (d *Daemon) publishCodexRequestLocked(ts *trackedSession, state string, pa map[string]string) (uint64, []byte) {
+	ts.hookSeq++
+	prevState := ts.state
+	ts.state = state
+	ts.pendingAction = pa
+	d.enqueueEventLocked(agents.NodeEventPush{
+		Session:   d.toSnapshot(ts),
+		EventKind: agents.EventStateUpdate,
+		Summary:   fmt.Sprintf("state -> %s", state),
+		Payload:   map[string]any{"old_state": prevState, "new_state": state},
+	})
+	return d.snapshotPersistLocked()
 }
 
 func classifyCodexServerRequest(method string, params map[string]any, actionID string) (string, map[string]string) {
@@ -238,7 +288,7 @@ func (c *codexAppServerClient) respondPending(p agents.NodeRespondPendingParams)
 		}
 	}
 	if c.daemon != nil && req.ThreadID != "" {
-		c.daemon.clearPendingActionOptimistic(req.ThreadID)
+		c.daemon.clearPendingActionIfMatch(req.ThreadID, req.ActionID)
 	}
 	return agents.NodeRespondPendingResult{
 		Accepted: true,
@@ -391,8 +441,11 @@ func (d *Daemon) clearPendingActionIfMatch(rawID, actionID string) {
 	d.mu.Lock()
 	var persistSeq uint64
 	var persistData []byte
-	if ts, ok := d.sessions[rawID]; ok && agents.IsWaitingState(ts.state) {
-		if ts.pendingAction["action_id"] == actionID {
+	if ts, ok := d.sessions[rawID]; ok {
+		if ts.permDebouncePending["action_id"] == actionID {
+			d.cancelPermDebounceLocked(ts)
+		}
+		if agents.IsWaitingState(ts.state) && ts.pendingAction["action_id"] == actionID {
 			prev := ts.state
 			ts.state = "working"
 			ts.pendingAction = nil
@@ -404,6 +457,9 @@ func (d *Daemon) clearPendingActionIfMatch(rawID, actionID string) {
 				Payload:   map[string]any{"old_state": prev, "new_state": "working"},
 			})
 			persistSeq, persistData = d.snapshotPersistLocked()
+		}
+		if ts.harness == "codex" && strings.HasPrefix(actionID, "codex-as:") && d.codexAS != nil {
+			d.codexAS.scheduleNextApprovalLocked(ts)
 		}
 	}
 	d.mu.Unlock()

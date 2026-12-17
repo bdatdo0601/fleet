@@ -354,6 +354,20 @@ func loadAliveCodexBindingsLocked() []CodexManagedBinding {
 	return alive
 }
 
+// ManagedCodexThreadIDs snapshots live Rex and tmux bindings before kill-all removes them.
+func ManagedCodexThreadIDs() []string {
+	var ids []string
+	_ = withCodexBindingsLock(func() error {
+		for _, b := range loadAliveCodexBindingsLocked() {
+			if b.RawID != "" {
+				ids = append(ids, b.RawID)
+			}
+		}
+		return nil
+	})
+	return ids
+}
+
 // ResolveCodexHookContext matches a Codex hook payload back to its Fleet-managed session binding,
 // atomically claiming an unclaimed binding in the same working directory on first hook arrival.
 func ResolveCodexHookContext(rawID, cwd, transcript string) (CodexManagedBinding, bool) {

@@ -21,6 +21,14 @@ See also: [Chat Sessions Drawer Design](chat-sessions-drawer-design.md) · [Comm
   - **Shared agent browser (`fleet browser`):** Run `fleet browser setup` to have `fleet node` supervise a single prompt-free Chrome instance on CDP `127.0.0.1:9222` (non-default `--user-data-dir`) shared by Claude Code, Codex CLI, Antigravity, and Playwright MCP (`fleet browser status|ensure|open|restart|stop`).
 - **CLI inspection & control:** Run `fleet agents providers` to check node/backend capabilities, `fleet agents ls [--waiting] [--state ...]` to list sessions, `fleet agents inspect TARGET` / `fleet agents events TARGET` / `fleet agents artifacts TARGET` to inspect state and transcripts, `fleet agents follow-up TARGET "..."` or `fleet agents handoff "..."` to send follow-ups or hand off back to `assistant`, `fleet agents ask TARGET "..."` to wait on a `TurnDigest` reply, `fleet agents rename [TARGET] NAME` to rename a session, or `fleet agents watch TARGET [--wait]` to subscribe or block on lifecycle transitions.
 
+### Closing Codex sessions and handling approvals
+
+When you close a Codex session in Fleet, the online node asks Codex to archive the matching thread. This also applies to bulk closes and local `fleet session codex kill` and `kill-all` commands. Codex keeps the conversation history. Exiting the terminal or restarting a session does not trigger archiving.
+
+Fleet needs a thread UUID and access to the local Codex app server. If the archive request fails, Fleet logs a warning and still closes the terminal. An offline node cannot archive the thread.
+
+Fleet waits 25 seconds before reporting a Codex permission request. Requests that resolve during that time do not require your attention. Codex questions appear immediately.
+
 ## Shared agent memory
 
 `fleet serve` stores a shared, cross-harness agent memory space in `~/.fleet/memory.db` (SQLite + FTS5 + revision history) on the lighthouse, scoped by `global`, `repo:<name>` (resolved from `git origin` so checkouts and worktrees share one scope), and `device:<name>`.

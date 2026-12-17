@@ -54,7 +54,7 @@ func (d *Daemon) dispatchRPC(ctx context.Context, req agents.RPCRequest) agents.
 		var p agents.NodeCloseParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			resp.Error = "invalid close params: " + err.Error()
-		} else if err := d.execClose(p); err != nil {
+		} else if err := d.execClose(ctx, p); err != nil {
 			resp.Error = err.Error()
 		} else {
 			resp.Result = json.RawMessage(`{"ok":true}`)
@@ -63,7 +63,7 @@ func (d *Daemon) dispatchRPC(ctx context.Context, req agents.RPCRequest) agents.
 		var p agents.NodeCloseAllParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			resp.Error = "invalid close_all params: " + err.Error()
-		} else if err := d.execCloseAll(p); err != nil {
+		} else if err := d.execCloseAll(ctx, p); err != nil {
 			resp.Error = err.Error()
 		} else {
 			resp.Result = json.RawMessage(`{"ok":true}`)
@@ -257,7 +257,7 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 	return res, nil, nil
 }
 
-func (d *Daemon) execClose(p agents.NodeCloseParams) error {
+func (d *Daemon) execClose(ctx context.Context, p agents.NodeCloseParams) error {
 	killFn := d.opts.KillAgentFn
 	if killFn == nil {
 		killFn = session.KillAgent
@@ -265,6 +265,15 @@ func (d *Daemon) execClose(p agents.NodeCloseParams) error {
 	sessHarness, ok := session.NormalizeHarness(p.Harness)
 	if !ok {
 		sessHarness = p.Harness
+	}
+	var ids []string
+	if sessHarness == session.HarnessCodex && !p.DuplicateSpawn {
+		ids = []string{p.FullRawID}
+		if (p.FullRawID == "" || strings.HasPrefix(p.FullRawID, "pid-")) && session.ValidateName(p.Name) == nil {
+			if b, ok := session.LookupCodexBindingByName(p.Name); ok && p.PID != nil && *p.PID == b.PID {
+				ids = []string{b.RawID}
+			}
+		}
 	}
 	err := killFn(session.KillTarget{
 		SessionID: p.SessionID,
@@ -274,10 +283,13 @@ func (d *Daemon) execClose(p agents.NodeCloseParams) error {
 		PID:       p.PID,
 	}, d.opts.Stdout, d.opts.Stderr)
 	d.removeTrackedByTarget(p.FullRawID, p.Name)
+	if err == nil {
+		d.codexAS.archiveThreads(ctx, ids, d.opts.Stderr)
+	}
 	return err
 }
 
-func (d *Daemon) execCloseAll(p agents.NodeCloseAllParams) error {
+func (d *Daemon) execCloseAll(ctx context.Context, p agents.NodeCloseAllParams) error {
 	killAllFn := d.opts.KillAllAgentsFn
 	if killAllFn == nil {
 		killAllFn = session.KillAllAgents
@@ -296,6 +308,15 @@ func (d *Daemon) execCloseAll(p agents.NodeCloseAllParams) error {
 			PID:       t.PID,
 		})
 	}
+	var ids []string
+	if p.Harness == "" || p.Harness == "all" || p.Harness == session.HarnessCodex {
+		ids = session.ManagedCodexThreadIDs()
+		for _, t := range targets {
+			if t.Harness == session.HarnessCodex {
+				ids = append(ids, t.FullRawID)
+			}
+		}
+	}
 	err := killAllFn(p.Harness, targets, d.opts.Stdout, d.opts.Stderr)
 	normFilter, hasFilter := agents.NormalizeProvider(p.Harness)
 	d.mu.Lock()
@@ -308,5 +329,8 @@ func (d *Daemon) execCloseAll(p agents.NodeCloseAllParams) error {
 	seq, data := d.snapshotPersistLocked()
 	d.mu.Unlock()
 	d.writePersistedSessions(seq, data)
+	if err == nil {
+		d.codexAS.archiveThreads(ctx, ids, d.opts.Stderr)
+	}
 	return err
 }
