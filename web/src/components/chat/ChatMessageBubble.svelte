@@ -56,6 +56,7 @@
     onRetryOptimisticMessage?: (message: ChatMessage) => Promise<void> | void;
     onRemoveOptimisticMessage?: (clientId: string) => void;
     onCallMCPTool?: WidgetBridgeDeps['callWidgetMCPTool'];
+    onEscalateMessage?: (messageId: number) => Promise<void> | void;
   }
 
   let {
@@ -84,7 +85,10 @@
     onRetryOptimisticMessage = undefined,
     onRemoveOptimisticMessage = undefined,
     onCallMCPTool = undefined,
+    onEscalateMessage = undefined,
   }: Props = $props();
+
+  let escalating = $state(false);
 
   function resolveToneAttr(topicId: string | undefined, _rev: number) {
     const id = String(topicId || '').trim();
@@ -184,6 +188,37 @@
   const widgetPartition = $derived.by(() =>
     partitionMessageWidgets(Array.isArray(message.widgets) ? message.widgets : [], isUser)
   );
+
+  const isDirectAction = $derived(!isUser && sourceStr.trim().toLowerCase() === 'fastpath');
+  const activityHint = $derived(widgetPartition.directActionMeta?.label || activityMeta?.hint || '');
+
+  const canEscalateDirectAction = $derived(
+    Boolean(
+      isDirectAction &&
+        !isEventsFeed &&
+        !msgTopicID &&
+        !sendState &&
+        isNumber(message.id) &&
+        message.id > 0 &&
+        onEscalateMessage
+    )
+  );
+
+  const showReplyParent = $derived(Boolean(replyParent && !isDirectAction));
+
+  async function handleEscalate() {
+    if (!onEscalateMessage || escalating || !isNumber(message.id) || message.id <= 0) {
+      return;
+    }
+
+    escalating = true;
+
+    try {
+      await onEscalateMessage(message.id);
+    } finally {
+      escalating = false;
+    }
+  }
 
   const canDismissTopic = $derived.by(() => {
     if (!message.topic_id) {
@@ -397,10 +432,21 @@
         <span class="font-mono text-[11px] font-medium text-text-soft px-[6px] py-[1px] rounded-[5px] bg-surface border border-border-subtle">
           {activityMeta.label}
         </span>
-        {#if activityMeta.hint}
-          <span class="text-[11px] text-text-soft">{activityMeta.hint}</span>
+        {#if activityHint}
+          <span class="text-[11px] text-text-soft">{activityHint}</span>
         {/if}
         {@render topicPill()}
+        {#if canEscalateDirectAction}
+          <button
+            type="button"
+            class="btn btn-sm px-2 py-0.5 min-h-[22px] text-[11px] max-md:min-h-8"
+            disabled={escalating}
+            title="Create a topic from this direct action"
+            onclick={() => void handleEscalate()}
+          >
+            {escalating ? 'Escalating…' : 'Escalate'}
+          </button>
+        {/if}
       </div>
       {@render headerActions()}
     </div>
@@ -421,7 +467,7 @@
     </div>
   {/if}
 
-  {#if replyParent}
+  {#if showReplyParent}
     <button
       type="button"
       class="block w-full text-left border-0 border-l-2 border-l-accent bg-[#7f7f7f]/8 text-text-muted text-[11.5px] px-2 py-[3px] mb-[6px] rounded-r-[4px] cursor-pointer truncate group-data-[role=user]/msg:bg-black/18 group-data-[role=user]/msg:border-l-white/78 group-data-[role=user]/msg:text-bubble-user-muted"

@@ -249,7 +249,7 @@ func (e *Engine) runSpawnWithPrefill(
 		}, nil
 	}
 
-	topicID, err := e.resolveFastPathTopic(ch, req, content, prefill.Harness)
+	topicID, err := e.resolveExplicitFastPathTopic(ch, req.TopicID, content)
 	if err != nil {
 		return ComposerFastPathResult{}, err
 	}
@@ -258,23 +258,20 @@ func (e *Engine) runSpawnWithPrefill(
 	if res.TargetDevice != "" && res.SessionName != "" {
 		watchTarget = res.TargetDevice + "/" + res.SessionName
 	}
-	notifyStates := normalizeEventProactiveConfig(cfg.Events.Proactive).AgentNotifyStates
-	watchEvents := append(slices.Clone(notifyStates), "note")
-	explicitFalse := false
-	if watch, wErr := e.deps.WatchAgent(AgentWatchRequest{
-		ChannelID:      ch.ID,
-		TopicID:        topicID,
-		Target:         watchTarget,
-		Events:         watchEvents,
-		ExplicitEvents: &explicitFalse,
-		PendingOnly:    true,
-	}); wErr == nil {
-		e.publishEvent(StreamEvent{Type: "watch_created", ChannelID: ch.ID, TopicID: topicID, Data: watch})
+	meta := fastPathActionMeta{
+		ActionID:        "spawn_session",
+		Label:           "Spawn session",
+		SessionID:       res.SessionID,
+		WatchTarget:     watchTarget,
+		WatchOnEscalate: topicID == "",
 	}
-	e.bindTopicSession(topicID, res.SessionID, watchTarget)
+	if topicID != "" {
+		e.registerSpawnTopicWatch(cfg, ch.ID, topicID, watchTarget)
+		e.bindTopicSession(topicID, res.SessionID, watchTarget)
+	}
 
 	summary := fmt.Sprintf("Spawned %s session `%s` on `%s` (%s).", res.Harness, res.SessionName, cmp.Or(res.TargetDevice, "auto"), cmp.Or(res.RepoPath, "workspace"))
-	userMsg, asstMsg := e.recordFastPathMessages(ch, topicID, content, summary)
+	userMsg, asstMsg := e.recordFastPathMessages(ch, topicID, content, summary, meta)
 	return ComposerFastPathResult{
 		Handled:          true,
 		Kind:             req.Kind,
@@ -289,7 +286,7 @@ func (e *Engine) runSpawnWithPrefill(
 
 func (e *Engine) executeFollowUpFastPath(
 	ctx context.Context,
-	cfg Config,
+	_ Config,
 	ch Channel,
 	req ComposerFastPathRequest,
 	content string,
@@ -317,14 +314,22 @@ func (e *Engine) executeFollowUpFastPath(
 		return ComposerFastPathResult{Handled: false, Kind: req.Kind, Fallback: "chat", Reason: err.Error()}, nil
 	}
 
-	topicID, tErr := e.resolveFastPathTopic(ch, req, content, cfg.Models.DefaultChat)
+	topicID, tErr := e.resolveExplicitFastPathTopic(ch, req.TopicID, content)
 	if tErr != nil {
 		return ComposerFastPathResult{}, tErr
 	}
-	e.bindTopicSession(topicID, peerID, handle)
+	if topicID != "" {
+		e.bindTopicSession(topicID, peerID, handle)
+	}
 
 	summary := fmt.Sprintf("Sent follow-up directly to `%s` (`%s`).", handle, peerID)
-	userMsg, asstMsg := e.recordFastPathMessages(ch, topicID, content, summary)
+	meta := fastPathActionMeta{
+		ActionID:    "follow_up_peer",
+		Label:       "Follow up peer",
+		SessionID:   peerID,
+		WatchTarget: handle,
+	}
+	userMsg, asstMsg := e.recordFastPathMessages(ch, topicID, content, summary, meta)
 	return ComposerFastPathResult{
 		Handled:          true,
 		Kind:             req.Kind,
@@ -336,46 +341,96 @@ func (e *Engine) executeFollowUpFastPath(
 	}, nil
 }
 
-func (e *Engine) resolveFastPathTopic(ch Channel, req ComposerFastPathRequest, content, modelHint string) (string, error) {
-	if tid := strings.TrimSpace(req.TopicID); tid != "" {
-		top, err := e.store.GetTopic(tid)
+type fastPathActionMeta struct {
+	ActionID        string `json:"action_id,omitempty"`
+	Label           string `json:"label,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
+	WatchTarget     string `json:"watch_target,omitempty"`
+	WatchOnEscalate bool   `json:"watch_on_escalate,omitempty"`
+}
+
+func (m fastPathActionMeta) toWidgets() []WidgetPayload {
+	data := map[string]any{}
+	if s := strings.TrimSpace(m.ActionID); s != "" {
+		data["action_id"] = s
+	}
+	if s := strings.TrimSpace(m.Label); s != "" {
+		data["label"] = s
+	}
+	if s := strings.TrimSpace(m.SessionID); s != "" {
+		data["session_id"] = s
+	}
+	if s := strings.TrimSpace(m.WatchTarget); s != "" {
+		data["watch_target"] = s
+	}
+	if m.WatchOnEscalate {
+		data["watch_on_escalate"] = true
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	return []WidgetPayload{{
+		Kind: "direct_action",
+		Data: data,
+	}}
+}
+
+func extractDirectActionMeta(widgets []WidgetPayload) (fastPathActionMeta, bool) {
+	for _, w := range widgets {
+		if !strings.EqualFold(strings.TrimSpace(w.Kind), "direct_action") || w.Data == nil {
+			continue
+		}
+		raw, err := json.Marshal(w.Data)
 		if err != nil {
-			return "", err
+			continue
 		}
-		if top.ChannelID != ch.ID {
-			return "", newErr(fmt.Sprintf("topic %q belongs to #%s", top.ID, top.ChannelID), http.StatusBadRequest)
-		}
-		_ = e.store.TouchTopic(top.ID, truncateText(content, 160), true)
-		e.clearTopicNeedsUser(top.ID)
-		return top.ID, nil
-	}
-	if !req.ForceNewTopic {
-		ongoing, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
-		candidates := sortTopicsByUpdatedDesc(ongoing)
-		if len(candidates) > 0 {
-			if ts, ok := parseMessageTime(candidates[0].UpdatedAt); ok && time.Since(ts) <= 10*time.Minute {
-				_ = e.store.TouchTopic(candidates[0].ID, truncateText(content, 160), true)
-				e.clearTopicNeedsUser(candidates[0].ID)
-				return candidates[0].ID, nil
-			}
+		var meta fastPathActionMeta
+		if json.Unmarshal(raw, &meta) == nil {
+			return meta, true
 		}
 	}
-	created, err := e.store.CreateTopic(Topic{
-		ChannelID:    ch.ID,
-		ContextEpoch: ch.ContextEpoch,
-		Title:        makeInitialTopicTitle(content, e.Config().Models.Aliases),
-		Summary:      truncateText(content, 160),
-		Model:        strings.TrimSpace(modelHint),
-		Status:       TopicStatusOngoing,
-	})
+	return fastPathActionMeta{}, false
+}
+
+func (e *Engine) registerSpawnTopicWatch(cfg Config, channelID, topicID, watchTarget string) {
+	if e == nil || e.deps == nil || strings.TrimSpace(topicID) == "" || strings.TrimSpace(watchTarget) == "" {
+		return
+	}
+	notifyStates := normalizeEventProactiveConfig(cfg.Events.Proactive).AgentNotifyStates
+	watchEvents := append(slices.Clone(notifyStates), "note")
+	explicitFalse := false
+	if watch, wErr := e.deps.WatchAgent(AgentWatchRequest{
+		ChannelID:      channelID,
+		TopicID:        topicID,
+		Target:         watchTarget,
+		Events:         watchEvents,
+		ExplicitEvents: &explicitFalse,
+		PendingOnly:    true,
+	}); wErr == nil {
+		e.publishEvent(StreamEvent{Type: "watch_created", ChannelID: channelID, TopicID: topicID, Data: watch})
+	}
+}
+
+func (e *Engine) resolveExplicitFastPathTopic(ch Channel, topicID, content string) (string, error) {
+	tid := strings.TrimSpace(topicID)
+	if tid == "" {
+		return "", nil
+	}
+	top, err := e.store.GetTopic(tid)
 	if err != nil {
 		return "", err
 	}
-	return created.ID, nil
+	if top.ChannelID != ch.ID {
+		return "", newErr(fmt.Sprintf("topic %q belongs to #%s", top.ID, top.ChannelID), http.StatusBadRequest)
+	}
+	_ = e.store.TouchTopic(top.ID, truncateText(content, 160), true)
+	e.clearTopicNeedsUser(top.ID)
+	return top.ID, nil
 }
 
-func (e *Engine) recordFastPathMessages(ch Channel, topicID, userText, assistantSummary string) (*Message, *Message) {
+func (e *Engine) recordFastPathMessages(ch Channel, topicID, userText, assistantSummary string, meta fastPathActionMeta) (*Message, *Message) {
 	var userPtr, asstPtr *Message
+	var replyToID int64
 	userMsg, err := e.store.AppendMessage(Message{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
@@ -386,21 +441,26 @@ func (e *Engine) recordFastPathMessages(ch Channel, topicID, userText, assistant
 	})
 	if err == nil {
 		userPtr = &userMsg
+		replyToID = userMsg.ID
 		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, TopicID: topicID, Data: userMsg})
 	}
 	asstMsg, aErr := e.store.AppendMessage(Message{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
 		TopicID:      topicID,
+		ReplyToID:    replyToID,
 		Role:         "assistant",
 		Content:      assistantSummary,
+		Widgets:      meta.toWidgets(),
 		Source:       "fastpath",
 	})
 	if aErr == nil {
 		asstPtr = &asstMsg
 		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, TopicID: topicID, Data: asstMsg})
 	}
-	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: topicID})
+	if topicID != "" {
+		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: topicID})
+	}
 	return userPtr, asstPtr
 }
 

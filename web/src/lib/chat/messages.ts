@@ -17,6 +17,7 @@ const SILENT_ACTIVITY_SOURCES = new Set([
   'event_resolution',
   'slack_resolution',
   'ops_resolution',
+  'fastpath',
 ]);
 
 export function isSilentActivitySource(source?: string | null) {
@@ -32,6 +33,8 @@ export function silentActivityMeta(source?: string | null) {
       return { label: 'Auto-resolved', hint: '' };
     case 'slack_resolution':
       return { label: 'Slack update', hint: '' };
+    case 'fastpath':
+      return { label: 'Direct action', hint: '' };
     default:
       return { label: 'Activity', hint: '' };
   }

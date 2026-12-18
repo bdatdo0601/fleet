@@ -20,7 +20,10 @@ import {
   prepareComposerAction,
   resolveEffectiveDeliveryMode,
 } from './composerAssist';
-import { dispatchComposerFastPath } from './composerAssistFastPath';
+import {
+  dispatchComposerActionFormSubmit,
+  dispatchComposerFastPath,
+} from './composerAssistFastPath';
 
 setupFleetTestServer();
 
@@ -374,5 +377,83 @@ describe('composerAssist controller and helpers', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('omits Jev topic predictions from direct action requests while keeping explicit focusedTopicId', async () => {
+    const executeBodies: JsonObject[] = [];
+
+    testServer.use(
+      http.post('/v1/assistant/composer/actions/execute', async ({ request }) => {
+        const body = readJsonObject(toJsonValue(await request.json()));
+
+        if (body) {
+          executeBodies.push(body);
+        }
+
+        return HttpResponse.json({
+          handled: true,
+          status: 'executed',
+          action_id: 'spawn_session',
+          summary: 'Spawned codex session.',
+        });
+      })
+    );
+
+    const noopAsync = () => Promise.resolve();
+
+    const baseCtx = {
+      channel: 'general',
+      focusedTopicId: '',
+      isComposer: true,
+      text: 'spawn codex on laptop',
+      replyTarget: null,
+      draft: {
+        rawText: 'spawn codex on laptop',
+        pendingFiles: [],
+        replyTarget: null,
+        sandboxMode: 'auto' as const,
+        assist: {
+          topicId: 'jev-predicted-topic',
+          forceNewTopic: true,
+        },
+      },
+      clearComposerAfterSend: () => undefined,
+      tryHandleSlashCommand: () => Promise.resolve(false),
+      onLoadChannelData: noopAsync,
+      onToast: () => undefined,
+    };
+
+    const ok1 = await dispatchComposerFastPath(
+      {
+        kind: 'spawn_session',
+        action_id: 'spawn_session',
+        label: 'Spawn session',
+        device: 'laptop',
+      },
+      baseCtx
+    );
+
+    expect(ok1).toBe(true);
+    expect(executeBodies[0]?.topic_id).toBeUndefined();
+    expect(executeBodies[0]?.focused_topic_id).toBeUndefined();
+    expect(executeBodies[0]?.force_new_topic).toBeUndefined();
+
+    const okForm = await dispatchComposerActionFormSubmit(
+      {
+        actionId: 'reminder_create',
+        label: 'Create reminder',
+        mode: 'input',
+        args: {},
+        uiSurface: { kind: 'a2ui', data: { root: 'c', components: [] } },
+        draft: baseCtx.draft,
+      },
+      { title: 'buy eggs', preset: '30m' },
+      { ...baseCtx, focusedTopicId: 'explicit-top-1' }
+    );
+
+    expect(okForm.close).toBe(true);
+    expect(executeBodies[1]?.topic_id).toBe('explicit-top-1');
+    expect(executeBodies[1]?.focused_topic_id).toBe('explicit-top-1');
+    expect(executeBodies[1]?.force_new_topic).toBeUndefined();
   });
 });

@@ -100,7 +100,7 @@ func (e *Engine) resolveChatOrNonChatTopic(
 		ContextEpoch: ch.ContextEpoch,
 		Title:        makeInitialTopicTitle(userText, cfg.Models.Aliases),
 		Summary:      truncateText(cleanText, 160),
-		Model:        strings.TrimSpace(ev.ModelOverride),
+		Model:        sanitizeChatModelOverride(ev.ModelOverride, cfg.Models.Aliases),
 		Status:       TopicStatusOngoing,
 	}); err == nil {
 		return created.ID, created.Title, false

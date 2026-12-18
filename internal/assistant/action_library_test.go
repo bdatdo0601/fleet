@@ -427,6 +427,9 @@ func TestComposerActionCloseTopicAndReminderClairic(t *testing.T) {
 	if !remSubmit.Handled || remSubmit.Status != "executed" {
 		t.Fatalf("expected executed status after preset submission, got %+v", remSubmit)
 	}
+	if remSubmit.TopicID != "" || remSubmit.Message == nil || remSubmit.Message.TopicID != "" || remSubmit.AssistantMessage == nil || remSubmit.AssistantMessage.TopicID != "" {
+		t.Fatalf("expected unfocused reminder submit to stay topicless, got %+v", remSubmit)
+	}
 
 	// 3. "remind me in 30 minutes to buy eggs" completes without popup.
 	extractMode.Store("with_delay")
@@ -441,6 +444,12 @@ func TestComposerActionCloseTopicAndReminderClairic(t *testing.T) {
 	}
 	if !remDirect.Handled || remDirect.Status != "executed" {
 		t.Fatalf("expected direct executed status for complete reminder, got %+v", remDirect)
+	}
+	if remDirect.TopicID != "" || remDirect.Message == nil || remDirect.Message.TopicID != "" || remDirect.AssistantMessage == nil || remDirect.AssistantMessage.TopicID != "" {
+		t.Fatalf("expected unfocused reminder direct execution to stay topicless, got %+v", remDirect)
+	}
+	if topics, tErr := eng.store.ListTopics("general", 1, true); tErr != nil || len(topics) != 3 {
+		t.Fatalf("expected only the 3 seeded topics (no topic created by reminders), got %d (err=%v)", len(topics), tErr)
 	}
 
 	timers, err := eng.store.ListTimers()
@@ -604,6 +613,12 @@ func TestActionAdminAndCustomToolSecurity(t *testing.T) {
 	if !execResp.Handled || execResp.Status != "executed" || !strings.Contains(execResp.Summary, "deploy checklist") {
 		t.Fatalf("expected executed custom tool summary with 'deploy checklist', got %+v", execResp)
 	}
+	if execResp.TopicID != "" || execResp.Message == nil || execResp.Message.TopicID != "" || execResp.AssistantMessage == nil || execResp.AssistantMessage.TopicID != "" {
+		t.Fatalf("expected unfocused custom tool action to stay topicless, got %+v", execResp)
+	}
+	if topics, tErr := eng.store.ListTopics("general", 1, true); tErr != nil || len(topics) != 0 {
+		t.Fatalf("expected 0 topics created by unfocused custom tool action, got %+v (err=%v)", topics, tErr)
+	}
 
 	// Tampering with custom tool entrypoint on disk must fail closed (SHA-256 mismatch).
 	_, runPyPath, err := v.ResolveRel("_tools/echo_note/run.py")
@@ -757,5 +772,94 @@ func TestComposerActionManagementLifecycle(t *testing.T) {
 	}
 	if _, err := eng.GetComposerAction(ctx, "custom.nav_docs"); err == nil {
 		t.Fatal("expected custom.nav_docs to be deleted")
+	}
+}
+
+func TestSanitizeHarnessModelOverridesAndMigration(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "assistant.db")
+	cfgPath := filepath.Join(tmp, "assistant.json")
+	vaultPath := filepath.Join(tmp, "vault")
+
+	eng1, err := Open(dbPath, cfgPath, vaultPath, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.Routing.Mode = RoutingModeOff
+	ch := Channel{ID: "general", ContextEpoch: 1}
+
+	claudeTop, err := eng1.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Spawn claude", Model: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexTop, err := eng1.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Spawn codex", Model: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	validTop, err := eng1.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Valid model", Model: "anthropic/claude-sonnet-5.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queuedEv, _, err := eng1.store.EnqueueInboxTopic("general", claudeTop.ID, "chat", "", map[string]any{"content": "hello"}, "agy")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		explicit string
+		topicID  string
+		want     string
+	}{
+		{name: "topic claude ignored", topicID: claudeTop.ID, want: cfg.Models.DefaultChat},
+		{name: "topic codex ignored", topicID: codexTop.ID, want: cfg.Models.DefaultChat},
+		{name: "explicit claude ignored", explicit: "claude", topicID: claudeTop.ID, want: cfg.Models.DefaultChat},
+		{name: "explicit agy ignored", explicit: "agy", want: cfg.Models.DefaultChat},
+		{name: "valid topic model kept", topicID: validTop.ID, want: "anthropic/claude-sonnet-5.5"},
+		{name: "alias resolved", explicit: "haiku", want: cfg.Models.Aliases["haiku"]},
+	} {
+		route := eng1.resolveTurnRoute(t.Context(), cfg, ch, "chat", "hello there", tc.explicit, nil, nil, turnOptions{TopicID: tc.topicID})
+		if route.Model != tc.want {
+			t.Fatalf("%s: expected routed model %q, got %q", tc.name, tc.want, route.Model)
+		}
+	}
+
+	// Simulate an existing DB that predates clean_harness_topic_models_v1, reopen, and verify cleanup migration.
+	if _, err := eng1.store.db.Exec(`DELETE FROM assistant_meta WHERE key = ?`, metaKeyCleanHarnessTopicModels); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	eng2, err := Open(dbPath, cfgPath, vaultPath, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng2.Close() }()
+
+	for _, tid := range []string{claudeTop.ID, codexTop.ID} {
+		got, gErr := eng2.store.GetTopic(tid)
+		if gErr != nil {
+			t.Fatal(gErr)
+		}
+		if got.Model != "" {
+			t.Fatalf("expected migration to clear harness model on topic %s, got %q", tid, got.Model)
+		}
+	}
+	gotValid, err := eng2.store.GetTopic(validTop.ID)
+	if err != nil || gotValid.Model != "anthropic/claude-sonnet-5.5" {
+		t.Fatalf("expected valid topic model preserved after migration, got %+v (err=%v)", gotValid, err)
+	}
+	var inboxModel string
+	if err := eng2.store.db.QueryRow(`SELECT model_override FROM assistant_inbox WHERE id = ?`, queuedEv.ID).Scan(&inboxModel); err != nil {
+		t.Fatal(err)
+	}
+	if inboxModel != "" {
+		t.Fatalf("expected migration to clear queued inbox model_override 'agy', got %q", inboxModel)
 	}
 }

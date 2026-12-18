@@ -26,6 +26,12 @@ export interface SandboxRunPayload extends SandboxRunData {
   internet?: boolean;
 }
 
+export interface DirectActionMeta {
+  action_id?: string;
+  label?: string;
+  session_id?: string;
+}
+
 export interface WidgetEntry {
   widget: ChatWidget;
   index: number;
@@ -42,6 +48,7 @@ export interface WorkAccumulator {
   workSandboxRuns: SandboxRunEntry[];
   workReasoning: string;
   workNotes: string[];
+  directActionMeta?: DirectActionMeta;
   otherWidgets: WidgetEntry[];
 }
 
@@ -53,6 +60,7 @@ export interface WorkAggregation {
   workReasoning: string;
   workNotes: string[];
   hasWork: boolean;
+  directActionMeta?: DirectActionMeta;
   otherWidgets: WidgetEntry[];
 }
 
@@ -288,6 +296,18 @@ function processWidgetItem(acc: WorkAccumulator, w: ChatWidget, wi: number, user
     return;
   }
 
+  if (!userMsg && wKind === 'direct_action') {
+    if (isJsonObject(wData)) {
+      acc.directActionMeta = {
+        action_id: getStringProp(wData, 'action_id') || undefined,
+        label: getStringProp(wData, 'label') || undefined,
+        session_id: getStringProp(wData, 'session_id') || undefined,
+      };
+    }
+
+    return;
+  }
+
   acc.otherWidgets.push({
     widget: w,
     index: wi,
@@ -328,6 +348,7 @@ export function partitionMessageWidgets(widgetsList: ChatWidget[], userMsg: bool
     workReasoning: acc.workReasoning,
     workNotes: acc.workNotes,
     hasWork,
+    directActionMeta: acc.directActionMeta,
     otherWidgets: acc.otherWidgets,
   } satisfies WorkAggregation;
 }
