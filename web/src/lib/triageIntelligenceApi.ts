@@ -30,6 +30,7 @@ export interface SourceSignalStats {
   done: number;
   snoozed: number;
   rule_created: number;
+  user_noise?: number;
   engagement_rate: number;
   dismiss_rate: number;
   signal_label: string;

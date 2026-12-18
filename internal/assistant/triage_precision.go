@@ -25,6 +25,7 @@ type SourceSignalStats struct {
 	Done           int     `json:"done"`
 	Snoozed        int     `json:"snoozed"`
 	RuleCreated    int     `json:"rule_created"`
+	UserNoise      int     `json:"user_noise"`
 	EngagementRate float64 `json:"engagement_rate"`
 	DismissRate    float64 `json:"dismiss_rate"`
 	SignalLabel    string  `json:"signal_label"`
@@ -226,6 +227,8 @@ func (s *Store) accumulateDecisionPrecision(
 			entry.Snoozed++
 		case "rule_created":
 			entry.RuleCreated++
+		case "user_noise", "item_dropped":
+			entry.UserNoise++
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -239,7 +242,7 @@ func finalizeSourceSignalStats(entry *SourceSignalStats) {
 		return
 	}
 	positive := entry.Opened + entry.Investigated
-	dismissed := entry.Snoozed + entry.RuleCreated + entry.Done
+	dismissed := entry.Snoozed + entry.RuleCreated + entry.Done + entry.UserNoise
 	if entry.Surfaced > 0 {
 		entry.EngagementRate = float64(positive) / float64(entry.Surfaced)
 		entry.DismissRate = float64(dismissed) / float64(entry.Surfaced)
@@ -251,7 +254,7 @@ func finalizeSourceSignalStats(entry *SourceSignalStats) {
 		entry.SignalLabel = "new"
 	case positive > 0 && entry.EngagementRate >= 0.35:
 		entry.SignalLabel = "high_signal"
-	case entry.Surfaced >= 3 && positive == 0 && (entry.RuleCreated > 0 || entry.Snoozed > 0 || entry.Done >= 2):
+	case entry.Surfaced >= 2 && positive == 0 && (entry.UserNoise > 0 || entry.RuleCreated > 0 || entry.Snoozed > 0 || entry.Done >= 2):
 		entry.SignalLabel = "low_signal"
 	default:
 		entry.SignalLabel = "neutral"

@@ -446,6 +446,9 @@
           {showPrompt ? "Hide Full System Prompt" : "Inspect Full System Prompt"}
         </button>
       </div>
+      <p class="m-0 text-xs text-text-muted">
+        Primary editorial rules live in <code>_agent/memory/TRIAGE_POLICY.md</code> under <strong>Streams &amp; Learning</strong>. Keep extra prompt overrides here only as fallback context.
+      </p>
 
       <textarea
         class={`${TEXTAREA_CLS} min-h-[92px] text-xs`}

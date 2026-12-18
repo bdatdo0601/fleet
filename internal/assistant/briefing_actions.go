@@ -23,6 +23,12 @@ type DigestActionOptions struct {
 	MatchExpr     string
 	RuleName      string
 	RuleAction    string
+	NoiseCategory string
+	PolicyRule    string
+	MuteSource    bool
+	ItemText      string
+	ItemURL       string
+	ItemTitle     string
 }
 
 func buildBriefingSeedMessage(item *BriefingItem) string {
@@ -149,6 +155,10 @@ func (e *Engine) ExecuteDigestActionWithOptions(ctx context.Context, id string, 
 		res, actErr = e.execBriefingOpenThread(item, chID, cleanNote, opts.ForceNewTopic, nowISO)
 	case "investigate":
 		res, actErr = e.execBriefingInvestigate(ctx, item, chID, cleanNote, nowISO)
+	case "mark_noise", "noise":
+		res, actErr = e.execBriefingMarkNoise(ctx, item, opts, chID, cleanNote, now, nowISO)
+	case "drop_item":
+		res, actErr = e.execBriefingDropItem(item, opts, chID, cleanNote, nowISO)
 	default:
 		return nil, newErr(fmt.Sprintf("unsupported briefing action %q", opts.Action), http.StatusBadRequest)
 	}

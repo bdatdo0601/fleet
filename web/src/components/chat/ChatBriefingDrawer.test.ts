@@ -5,12 +5,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getStringProp, parseJsonObject } from '../../lib/decode';
 import { appStore } from '../../lib/stores/app.svelte';
 import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
+import ModalHost from '../ModalHost.svelte';
 import ToastContainer from '../ToastContainer.svelte';
 import ChatBriefingDrawer from './ChatBriefingDrawer.svelte';
 
 setupFleetTestServer();
 
 afterEach(() => {
+  appStore.closeModal();
   cleanup();
 
   while (appStore.toasts.length > 0) {
@@ -891,5 +893,176 @@ describe('ChatBriefingDrawer', () => {
     expect(screen.getAllByText('RSS').length).toBeGreaterThanOrEqual(1);
     await screen.findByText('Rolling digest');
     await screen.findByText(/Why: Matches systems programming focus/);
+  });
+
+  it('opens BriefingNoiseModal from Noise button and posts mark_noise with category, rule, and mute_source', async () => {
+    const nowMs = Date.now();
+    const iso = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
+
+    let boardItems = [
+      {
+        digest_id: 'lb-promo-1',
+        category: 'mail',
+        severity: 'info',
+        subject: 'mail:promo-sender',
+        title: '50% off summer sale!',
+        brief_line: 'Flash sale newsletter promo',
+        summary: 'Limited time discount on tools.',
+        channel_id: 'general',
+        group_key: 'mail:promo-sender',
+        group_label: 'Mail',
+        urgency: 'fyi',
+        ignore_source_target: 'mail:promo-sender',
+        event_count: 1,
+        created_at: iso(-5 * 60_000),
+        updated_at: iso(-5 * 60_000),
+      },
+    ];
+
+    const postedBodies: {
+      id: string;
+      action: string;
+      noise_category: string;
+      policy_rule: string;
+      mute_source: boolean;
+    }[] = [];
+
+    testServer.use(
+      http.get('/v1/assistant/briefing', () =>
+        HttpResponse.json({
+          items: boardItems,
+          counts: { total: boardItems.length, action: 0, fyi: boardItems.length, deferred: 0 },
+          max_items: 24,
+          recheck_policy: 'active',
+        })
+      ),
+      http.post('/v1/assistant/briefing/:id/action', async ({ params, request }) => {
+        const body = parseJsonObject(await request.text()) ?? {};
+        postedBodies.push({
+          id: String(params.id || ''),
+          action: getStringProp(body, 'action'),
+          noise_category: getStringProp(body, 'noise_category'),
+          policy_rule: getStringProp(body, 'policy_rule'),
+          mute_source: body.mute_source === true,
+        });
+        boardItems = boardItems.filter((it) => it.digest_id !== String(params.id || ''));
+
+        return HttpResponse.json({ ok: true, action: getStringProp(body, 'action') });
+      })
+    );
+
+    render(ModalHost);
+    render(ToastContainer);
+    render(ChatBriefingDrawer, { props: { active: true } });
+
+    const card = await screen.findByRole('button', { name: 'Flash sale newsletter promo' });
+    await fireEvent.click(card);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Noise' }));
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Promo / Ad' }));
+    await fireEvent.click(screen.getByLabelText('Also mute this sender/source (Stage 0 rule)'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Mark Noise & Save' }));
+
+    await waitFor(() => {
+      expect(postedBodies).toHaveLength(1);
+    });
+    expect(postedBodies[0]).toMatchObject({
+      id: 'lb-promo-1',
+      action: 'mark_noise',
+      noise_category: 'promo',
+      policy_rule: 'Never surface promotions, deals, or advertisements.',
+      mute_source: true,
+    });
+  });
+
+  it('prunes a single rolling digest fact via drop_item without closing the briefing card', async () => {
+    const nowMs = Date.now();
+    const iso = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
+
+    let boardItem = {
+      digest_id: 'lb-roll-drop-1',
+      category: 'rss',
+      archetype: 'rolling_digest',
+      rolling_key: 'rss:2026-12-18',
+      severity: 'info',
+      subject: 'interest:rss',
+      title: 'Daily RSS digest',
+      brief_line: 'Systems posts and one sponsored link',
+      summary: 'Mixed feed digest.',
+      facts: ['Great SQLite WAL internals post', 'Sponsored webinar announcement'],
+      external_links: [
+        {
+          rel: 'source',
+          provider: 'rss',
+          label: 'SQLite WAL post',
+          url: 'https://example.com/sqlite-wal',
+        },
+        {
+          rel: 'source',
+          provider: 'rss',
+          label: 'Sponsored webinar',
+          url: 'https://ads.example.com/webinar',
+        },
+      ],
+      channel_id: 'general',
+      group_key: 'interest:rss',
+      group_label: 'RSS',
+      urgency: 'fyi',
+      event_count: 2,
+      created_at: iso(-10 * 60_000),
+      updated_at: iso(-10 * 60_000),
+    };
+
+    const postedBodies: { id: string; action: string; item_text: string }[] = [];
+
+    testServer.use(
+      http.get('/v1/assistant/briefing', () =>
+        HttpResponse.json({
+          items: [boardItem],
+          counts: { total: 1, action: 0, fyi: 1, deferred: 0 },
+          max_items: 24,
+          recheck_policy: 'active',
+        })
+      ),
+      http.post('/v1/assistant/briefing/:id/action', async ({ params, request }) => {
+        const body = parseJsonObject(await request.text()) ?? {};
+        const itemText = getStringProp(body, 'item_text');
+        postedBodies.push({
+          id: String(params.id || ''),
+          action: getStringProp(body, 'action'),
+          item_text: itemText,
+        });
+        boardItem = {
+          ...boardItem,
+          facts: boardItem.facts.filter((f) => f !== itemText),
+        };
+
+        return HttpResponse.json({ ok: true, action: getStringProp(body, 'action') });
+      })
+    );
+
+    render(ToastContainer);
+    render(ChatBriefingDrawer, { props: { active: true } });
+
+    const card = await screen.findByRole('button', {
+      name: 'Systems posts and one sponsored link',
+    });
+
+    await fireEvent.click(card);
+
+    const dropButtons = await screen.findAllByRole('button', { name: 'Less like this' });
+    expect(dropButtons).toHaveLength(2);
+    await fireEvent.click(dropButtons[1]);
+
+    await waitFor(() => {
+      expect(postedBodies).toHaveLength(1);
+    });
+    expect(postedBodies[0]).toMatchObject({
+      id: 'lb-roll-drop-1',
+      action: 'drop_item',
+      item_text: 'Sponsored webinar announcement',
+    });
+    await screen.findByText('Systems posts and one sponsored link');
+    await screen.findByText(/Great SQLite WAL internals post/);
   });
 });

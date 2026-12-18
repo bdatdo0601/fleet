@@ -278,7 +278,13 @@ _Append-only dated observation log maintained by the background Observer._
 _Learned routing, escalation, and mute preferences distilled from your Digest actions and chat instructions._
 `,
 		"_agent/memory/TRIAGE_POLICY.md": `# Triage Editorial Policy
-_Auto-distilled and user-editable editorial rules governing signal filtering, summary style, and priority overrides._
+_Single editorial policy for triage. Rules under "Always Follow" are pinned by you and preserved during auto-distillation._
+
+## Always Follow
+_No pinned rules yet._
+
+## Learned from Feedback
+_Auto-distilled patterns will appear here._
 `,
 		"wiki/index.md": `# Wiki Index
 _Content catalog of compiled knowledge pages in wiki/. Maintained on every ingest, filed query, and lint pass._

@@ -101,6 +101,7 @@ func (e *Engine) readSlackImageText(ctx context.Context, b TopicBinding, ts, id 
 func serializePacketRawEventsForPrompt(pkt DigestPacket) ([]map[string]any, string) {
 	rows := make([]map[string]any, 0, len(pkt.RawEvents))
 	start := max(0, len(pkt.RawEvents)-30)
+	nextItemIdx := 0
 	for _, re := range pkt.RawEvents[start:] {
 		title := cleanEventText(re.Title)
 		summary := cleanEventText(re.Summary)
@@ -125,7 +126,7 @@ func serializePacketRawEventsForPrompt(pkt DigestPacket) ([]map[string]any, stri
 		if re.Evidence != nil && len(re.Evidence.Files) > 0 {
 			entry["attachments"] = re.Evidence.Files
 		}
-		if details := extractPromptPayloadHighlights(pkt, re); len(details) > 0 {
+		if details := extractPromptPayloadHighlightsIndexed(pkt, re, &nextItemIdx); len(details) > 0 {
 			entry["details"] = details
 		}
 		rows = append(rows, entry)

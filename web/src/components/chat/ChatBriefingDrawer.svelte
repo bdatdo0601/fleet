@@ -150,7 +150,15 @@
   async function runItemAction(
     item: BriefingItem,
     action: DigestActionKind,
-    opts: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string; forceNewTopic?: boolean } = {},
+    opts: {
+      hours?: number;
+      scope?: DigestIgnoreScope;
+      onTimeout?: string;
+      forceNewTopic?: boolean;
+      itemText?: string;
+      itemUrl?: string;
+      itemTitle?: string;
+    } = {},
   ) {
     const id = item.digest_id;
 
@@ -167,9 +175,17 @@
         scope: opts.scope,
         onTimeout: opts.onTimeout,
         forceNewTopic: opts.forceNewTopic,
+        itemText: opts.itemText,
+        itemUrl: opts.itemUrl,
+        itemTitle: opts.itemTitle,
       });
 
-      if (action === "done" || action === "defer" || action === "ignore_events") {
+      if (
+        action === "done" ||
+        action === "defer" ||
+        action === "ignore_events" ||
+        action === "mark_noise"
+      ) {
         const remaining = board.items.filter((it) => it.digest_id !== id);
         applyBoard({
           ...board,

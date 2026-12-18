@@ -36,7 +36,9 @@ export type DigestActionKind =
   | 'done'
   | 'defer'
   | 'ignore_events'
-  | 'add_rule';
+  | 'add_rule'
+  | 'mark_noise'
+  | 'drop_item';
 
 export interface DigestActionToastOpts {
   hours?: number;
@@ -94,6 +96,14 @@ export function digestActionToastMessage(
     return 'Triage rule added';
   }
 
+  if (action === 'mark_noise') {
+    return 'Marked noise & taught triage';
+  }
+
+  if (action === 'drop_item') {
+    return 'Removed item from digest';
+  }
+
   return '';
 }
 
@@ -120,6 +130,12 @@ export function postDigestAction(
     matchExpr?: string;
     ruleName?: string;
     ruleAction?: string;
+    noiseCategory?: string;
+    policyRule?: string;
+    muteSource?: boolean;
+    itemText?: string;
+    itemUrl?: string;
+    itemTitle?: string;
   } = {}
 ) {
   return api<DigestActionResponse>(
@@ -138,6 +154,12 @@ export function postDigestAction(
       match_expr: opts.matchExpr,
       rule_name: opts.ruleName,
       rule_action: opts.ruleAction,
+      noise_category: opts.noiseCategory,
+      policy_rule: opts.policyRule,
+      mute_source: opts.muteSource ? true : undefined,
+      item_text: opts.itemText,
+      item_url: opts.itemUrl,
+      item_title: opts.itemTitle,
     }
   );
 }

@@ -193,6 +193,7 @@ TRUE EXECUTIVE SUMMARIZATION (NO VERBATIM COPY-PASTE):
 - headline (<=100 chars): crisp takeaway of what matters (e.g. "Reading: AI benchmark flaws, Go Skydive alt, Signal verification & 3 more").
 - summary: 2-4 concise sentences synthesizing themes, context, and why it matters. It MUST differ from headline, omit raw URLs, and on "update_briefing" MUST synthesize the combined rolling state (prior Briefing + new packet).
 - facts[]: up to 6 crisp, scannable takeaways (never raw logs or URL lists). On "update_briefing" or rolling rollups, set "replace_facts": true to curate and deduplicate facts[].
+- Mixed digests: when a packet contains numbered items[] ("index": 0, 1, ...) and only a subset are relevant (e.g. dropping ads/promos or off-topic posts), emit "keep_item_indices" with ONLY the 0-based indices of kept items so dropped URLs are stripped from Briefing links. Omit "keep_item_indices" to keep all links.
 
 NOTIFICATION DELIVERY ("notify_mode"):
 - "silent" — Record on Briefing board only; do not push Discord or bell ping.
@@ -211,6 +212,7 @@ Return ONLY strict JSON matching:
       "absorb_briefing_ids": ["optional br-... IDs to merge into target"],
       "bundle_key": "optional shared key (e.g. rollup:rss-reading) to merge related packets in this sweep",
       "replace_facts": false,
+      "keep_item_indices": [0, 2],
       "link_decision": "optional attach|suggest|new",
       "suggest_briefing_id": "optional br-... when link_decision=suggest",
       "suggest_reason": "optional short reason for link suggestion",

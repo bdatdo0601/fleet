@@ -19,7 +19,13 @@ const (
 	triagePolicyFeedbackDelta   = 5
 	triagePolicyDistillGap      = 30 * time.Minute
 	defaultTriagePolicyScaffold = `# Triage Editorial Policy
-_Auto-distilled and user-editable editorial rules governing signal filtering, summary style, and priority overrides._
+_Single editorial policy for triage. Rules under "Always Follow" are pinned by you and preserved during auto-distillation._
+
+## Always Follow
+_No pinned rules yet._
+
+## Learned from Feedback
+_Auto-distilled patterns will appear here._
 `
 )
 
@@ -211,10 +217,7 @@ func (e *Engine) DistillTriagePolicy(ctx context.Context, trigger string) (Triag
 	model := resolveTriageModel(cfg, tCfg)
 	meta := e.readTriagePolicyMeta()
 
-	existingPolicy := ""
-	if cur := e.readTriagePolicyMarkdownLocked(); !isScaffoldOnlyMemory(cur) {
-		existingPolicy = strings.TrimSpace(cur)
-	}
+	pinned, existingLearned := ParseTriagePolicySections(e.readTriagePolicyMarkdownLocked())
 	streamPrefs := ""
 	if rawPrefs, pErr := v.ReadFile("_agent/memory/STREAM_PREFS.md"); pErr == nil && !isScaffoldOnlyMemory(rawPrefs) {
 		streamPrefs = strings.TrimSpace(rawPrefs)
@@ -227,21 +230,20 @@ func (e *Engine) DistillTriagePolicy(ctx context.Context, trigger string) (Triag
 	feedbackCount, _ := e.store.CountRecentUserDecisions(defaultPrecisionWindowDays)
 
 	reqBody := map[string]any{
-		"existing_policy": existingPolicy,
-		"stream_prefs":    streamPrefs,
-		"recent_feedback": feedback,
-		"source_signals":  signals,
-		"stream_profiles": e.ResolveStreamProfiles(),
+		"pinned_rules":        pinned,
+		"existing_learned":    existingLearned,
+		"triage_instructions": tCfg.TriageInstructions,
+		"stream_prefs":        streamPrefs,
+		"recent_feedback":     feedback,
+		"source_signals":      signals,
+		"stream_profiles":     e.ResolveStreamProfiles(),
 	}
 	reqBytes, _ := json.Marshal(reqBody)
 
-	const distillSysPrompt = `You distill Fleet's Triage Editorial Policy (_agent/memory/TRIAGE_POLICY.md) from historical user feedback and quantitative source precision metrics.
-Return ONLY clean Markdown (no code fences) starting with "# Triage Editorial Policy".
-Preserve valid existing rules and incorporate clear new preferences using concise bullets under sections:
-## Signal Boosts
-## Noise & Mute Guidance
-## Grouping & Summary Style
-Keep total output under 1400 characters. Be concrete and cite source keys or categories observed in input; never invent rules not supported by the data.`
+	const distillSysPrompt = `You distill ONLY the "## Learned from Feedback" section of Fleet's Triage Editorial Policy from user feedback, source signal metrics, and legacy preferences.
+Do NOT repeat, contradict, or modify "pinned_rules" (those are already kept verbatim in "## Always Follow").
+Return ONLY concise Markdown bullets (no code fences, no top-level "# Triage Editorial Policy" header, no "## Always Follow" header).
+Keep total output under 1200 characters. Be concrete and cite source keys or categories observed in input; never invent rules not supported by the data.`
 
 	callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
@@ -258,8 +260,9 @@ Keep total output under 1400 characters. Be concrete and cite source keys or cat
 		return TriagePolicySummary{}, err
 	}
 
-	cleaned := cleanDistilledPolicyMarkdown(respText)
-	if _, wErr := v.WriteFile(triagePolicyVaultPath, cleaned); wErr != nil {
+	cleanedLearned := cleanDistilledLearnedBody(respText)
+	rendered := RenderTriagePolicyMarkdown(pinned, cleanedLearned)
+	if _, wErr := v.WriteFile(triagePolicyVaultPath, rendered); wErr != nil {
 		return TriagePolicySummary{}, wErr
 	}
 
@@ -278,7 +281,7 @@ Keep total output under 1400 characters. Be concrete and cite source keys or cat
 	return summary, nil
 }
 
-func cleanDistilledPolicyMarkdown(raw string) string {
+func cleanDistilledLearnedBody(raw string) string {
 	s := strings.TrimSpace(raw)
 	if strings.HasPrefix(s, "```") {
 		if idx := strings.Index(s, "\n"); idx >= 0 {
@@ -288,16 +291,32 @@ func cleanDistilledPolicyMarkdown(raw string) string {
 			s = strings.TrimSpace(s[:end])
 		}
 	}
-	if s == "" {
-		return defaultTriagePolicyScaffold
+	var out []string
+	skipPinned := false
+	for line := range strings.SplitSeq(s, "\n") {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		switch {
+		case strings.HasPrefix(lower, "# triage editorial policy"):
+			continue
+		case lower == strings.ToLower(triagePolicyAlwaysFollowHeader):
+			skipPinned = true
+			continue
+		case lower == strings.ToLower(triagePolicyLearnedHeader):
+			skipPinned = false
+			continue
+		case isItalicPlaceholderLine(strings.TrimSpace(line)):
+			continue
+		}
+		if skipPinned {
+			if strings.HasPrefix(lower, "## ") {
+				skipPinned = false
+				out = append(out, line)
+			}
+			continue
+		}
+		out = append(out, line)
 	}
-	if !strings.HasPrefix(s, "#") {
-		s = "# Triage Editorial Policy\n\n" + s
-	}
-	if !strings.HasSuffix(s, "\n") {
-		s += "\n"
-	}
-	return s
+	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
 func (e *Engine) maybeDistillTriagePolicyAsync(ctx context.Context) {
