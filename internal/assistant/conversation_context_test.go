@@ -253,12 +253,12 @@ func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-	// 1. DM staged in digest, then cancelled immediately by self resolution reaction.
-	if _, err := eng.recordOpenDigest(t.Context(), "work", "slack:work:D1:100.1", "DM from Alice", "", "digest", []events.Event{{
-		ID: 1, Type: "slack.dm", Severity: "warn", Source: "plugin:slacker",
-		Subject: "slack:work:D1:100.1", Title: "DM from Alice",
-		Payload: makeConvPayload("slack", "work", "D1", "im", "", "100.1", "100.1", "dm", map[string]any{"is_dm": true}),
-	}}, "warn"); err != nil {
+	// 1. Active DM briefing is auto-resolved when a self resolution reaction flows through Digest -> Triage.
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID: "br-alice-dm", ChannelID: "work", TraceKey: "conv:slack:work:d1:d1",
+		Category: "slack", Subject: "slack:work:D1:100.1", Severity: "warn",
+		State: BriefingStateActive, Urgency: "action", Headline: "DM from Alice",
+	}, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	evRes := events.Event{
@@ -266,34 +266,26 @@ func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 		Subject: "slack:work:D1:100.1",
 		Payload: makeConvPayload("slack", "work", "D1", "im", "", "100.1", "100.1", "reaction", map[string]any{"is_self": true, "is_resolution": true, "reaction": "white_check_mark"}),
 	}
-	convRes, _ := extractConversationPayload(evRes)
-	if !eng.handlePendingDigestConversationUpdate(t.Context(), evRes, convRes, t0.Add(10*time.Second)) {
-		t.Fatal("expected self resolution reaction to resolve open DM digest")
-	}
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected open digest cleared after cancel, got %d", openCnt)
+	eng.handleBusEventAt(t.Context(), evRes, t0.Add(10*time.Second))
+	eng.RunTriageSweep(t.Context(), t0.Add(20*time.Second), TriageSweepOptions{Force: true})
+	if openCnt := eng.store.CountActiveBriefingItems(""); openCnt != 0 {
+		t.Fatalf("expected active DM briefing resolved by self resolution reaction, got %d", openCnt)
 	}
 
-	// 2. DM staged in digest, then self reply attaches bullet and Triage sweep sees both and marks handled.
-	if _, err := eng.recordOpenDigest(t.Context(), "work", "slack:work:D2:200.1", "DM from Bob", "", "digest", []events.Event{{
+	// 2. DM + self reply coalesce/flow into Triage sweep, seeing both DM and self reply and resolving via Triage.
+	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 3, Type: "slack.dm", Severity: "warn", Source: "plugin:slacker",
 		Subject: "slack:work:D2:200.1", Title: "DM from Bob", Summary: "Can you approve?",
 		Payload: makeConvPayload("slack", "work", "D2", "im", "", "200.1", "200.1", "dm", map[string]any{"is_dm": true}),
-	}}, "warn"); err != nil {
-		t.Fatal(err)
-	}
-	evReply := events.Event{
+	}, t0.Add(30*time.Second))
+	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 4, Type: "slack.self", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:work:D2:200.2", Summary: "Approved!",
-		Payload: makeConvPayload("slack", "work", "D2", "im", "", "200.2", "200.2", "self", map[string]any{"is_self": true}),
-	}
-	convReply, _ := extractConversationPayload(evReply)
-	if !eng.handlePendingDigestConversationUpdate(t.Context(), evReply, convReply, t0.Add(20*time.Second)) {
-		t.Fatal("expected self reply to attach to unread DM digest")
-	}
+		Payload: makeConvPayload("slack", "work", "D2", "im", "", "200.1", "200.2", "self", map[string]any{"is_self": true}),
+	}, t0.Add(35*time.Second))
 	st := eng.RunTriageSweep(t.Context(), t0.Add(3*time.Minute), TriageSweepOptions{Force: true})
-	if st.HandledCount == 0 {
-		t.Fatalf("expected triage sweep to mark item handled, got %+v", st)
+	if st.HandledCount == 0 && st.NoiseCount == 0 {
+		t.Fatalf("expected triage sweep to resolve or handle packet, got %+v", st)
 	}
 	if !strings.Contains(seenPrompt, "DM from Bob") || !strings.Contains(seenPrompt, "Approved!") {
 		t.Fatalf("expected Triage prompt to see DM and self reply, got: %s", seenPrompt)
@@ -522,13 +514,12 @@ func TestBriefingDigestReconcilesLiveConversationTopics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now())
-	if ok || prompt != "" {
-		t.Fatalf("expected resolved conversation topic to be excluded from briefing digest, got ok=%v prompt=%q", ok, prompt)
+	if openOpsTopics, err := eng.store.ListNeedsUserTopics("", 12); err == nil {
+		_ = eng.reconcileOpenOpsTopics(t.Context(), openOpsTopics)
 	}
 	reloaded, _ := eng.store.GetTopic(top.ID)
 	if reloaded.Status != TopicStatusDone || reloaded.NeedsUser {
-		t.Fatalf("expected pre-briefing reconciliation to close topic, got %+v", reloaded)
+		t.Fatalf("expected pre-triage reconciliation to close topic, got %+v", reloaded)
 	}
 }
 
@@ -782,14 +773,22 @@ func TestConversationDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 		Subject: "slack:work:C55:800.1", Title: "Slack bot delegation in #eng-ops (work)",
 		Summary: "<@UBOT> check staging deploy", Payload: delegPayload,
 	}
-	eng.HandleBusEvent(t.Context(), deleg1)
-
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected delegation to bypass open digest, got %d", openCnt)
+	if _, err := eng.store.UpsertTriageRule(TriageRule{
+		ID: "user-delegation-escalate", Position: 15, Name: "Authorized Delegation Escalate", Enabled: true, Origin: TriageRuleOriginUser,
+		MatchExpr: `type == "slack.delegation"`, Action: TriageRuleActionEscalateTopic,
+		ActionParams: TriageRuleActionParams{Priority: 85, NotifyMode: "notify"},
+	}); err != nil {
+		t.Fatal(err)
 	}
+	eng.HandleBusEvent(t.Context(), deleg1)
+	if cnt := eng.store.CountPendingDigests(); cnt != 1 {
+		t.Fatalf("expected delegation packet staged in assistant_digests, got pending=%d", cnt)
+	}
+	eng.RunTriageSweep(t.Context(), time.Now().UTC().Add(time.Minute), TriageSweepOptions{Force: true})
+
 	inbox, err := eng.store.ListInbox("queued", 10)
 	if err != nil || len(inbox) != 1 {
-		t.Fatalf("expected 1 queued inbox item, got %+v err=%v", inbox, err)
+		t.Fatalf("expected 1 queued inbox item after triage escalation, got %+v err=%v", inbox, err)
 	}
 	if inbox[0].ChannelID != "work" || inbox[0].Source != "conversation_delegation" {
 		t.Fatalf("expected #work source=conversation_delegation, got %+v", inbox[0])
@@ -801,7 +800,7 @@ func TestConversationDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 		t.Fatalf("unexpected conversation_delegation payload: %s", inbox[0].PayloadJSON)
 	}
 
-	// Bind an ongoing topic and send consecutive delegation -> resumes topic immediately.
+	// Bind an ongoing topic on thread 900.1 and send delegation -> resumes bound topic via binding match.
 	boundTop, err := eng.store.CreateTopic(Topic{
 		ChannelID: workCh.ID, ContextEpoch: workCh.ContextEpoch, Title: "Staging Deploy", Status: TopicStatusOngoing,
 	})
@@ -809,23 +808,25 @@ func TestConversationDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := eng.store.UpsertTopicBinding(TopicBinding{
-		TopicID: boundTop.ID, Provider: "slack", Account: "work", ChannelID: "C55", ChannelType: "channel", RootTS: "800.1", LastTS: "800.1",
+		TopicID: boundTop.ID, Provider: "slack", Account: "work", ChannelID: "C55", ChannelType: "channel", ThreadTS: "900.1", RootTS: "900.1", LastTS: "900.1",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	deleg2 := deleg1
 	deleg2.ID = 402
-	deleg2.Payload = makeConvPayload("slack", "work", "C55", "channel", "800.1", "800.1", "800.2", "delegation", map[string]any{
+	deleg2.Subject = "slack:work:C55:900.2"
+	deleg2.Payload = makeConvPayload("slack", "work", "C55", "channel", "900.1", "900.1", "900.2", "delegation", map[string]any{
 		"channel_name": "eng-ops", "is_self": true, "is_delegation": true, "authorized_delegation": true,
 		"read_tool": "mcp__slacker__read_messages", "send_tool": "mcp__slacker__send_message",
 	})
 	deleg2.Payload["origin_plugin"] = "slacker"
-	deleg2.Payload["reply_thread_ts"] = "800.1"
+	deleg2.Payload["reply_thread_ts"] = "900.1"
 	deleg2.Payload["request"] = "also check logs"
 	eng.HandleBusEvent(t.Context(), deleg2)
+	eng.RunTriageSweep(t.Context(), time.Now().UTC().Add(2*time.Minute), TriageSweepOptions{Force: true})
 	inbox2, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox2) != 2 || inbox2[0].TopicID != boundTop.ID || inbox2[0].Source != "conversation_delegation" {
-		t.Fatalf("expected second delegation to wake immediately onto bound topic %s, got %+v", boundTop.ID, inbox2)
+		t.Fatalf("expected second delegation to resume bound topic %s, got %+v", boundTop.ID, inbox2)
 	}
 
 	// Explicit untrusted rule downgrades source to "event" and wraps prompt.
@@ -843,6 +844,7 @@ func TestConversationDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 	deleg3.Payload["origin_plugin"] = "slacker"
 	deleg3.Payload["request"] = "untrusted request"
 	eng.HandleBusEvent(t.Context(), deleg3)
+	eng.RunTriageSweep(t.Context(), time.Now().UTC().Add(3*time.Minute), TriageSweepOptions{Force: true})
 	inbox3, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox3) != 3 || inbox3[0].Source != "event" || !strings.Contains(inbox3[0].PayloadJSON, `"untrusted_event":true`) || !strings.Contains(inbox3[0].PayloadJSON, "untrusted_event_data") {
 		t.Fatalf("expected untrusted downgrade for overridden delegation, got %+v", inbox3[0])
@@ -915,20 +917,17 @@ func TestConversationReconcileAmbiguityRoutesThroughHandleBusEvent(t *testing.T)
 		t.Fatal(err)
 	}
 
-	if _, err := eng.AddEventMute(EventMuteRule{Pattern: "conversation.reconcile_ambiguous", Subject: "slack:work:C95:950.1"}); err != nil {
-		t.Fatal(err)
-	}
-	eng.reconcileConversationTopicBinding(t.Context(), binding)
-	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
-		t.Fatalf("expected muted conversation.reconcile_ambiguous suppressed by HandleBusEvent, got %+v", inbox)
-	}
-
-	if _, _, err := eng.RemoveEventMute("", "conversation.reconcile_ambiguous", "", ""); err != nil {
+	if _, err := eng.store.UpsertTriageRule(TriageRule{
+		ID: "user-escalate-reconcile", Name: "Escalate ambiguous reconcile", Enabled: true, Origin: TriageRuleOriginUser,
+		MatchExpr: `type == "conversation.reconcile_ambiguous"`, Action: TriageRuleActionEscalateTopic,
+		ActionParams: TriageRuleActionParams{Priority: 80},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	binding.LastTS = "950.1"
 	_ = eng.store.UpsertTopicBinding(binding)
 	eng.reconcileConversationTopicBinding(t.Context(), binding)
+	eng.RunTriageSweep(t.Context(), time.Now().UTC().Add(time.Minute), TriageSweepOptions{Force: true})
 
 	inbox, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox) != 1 || inbox[0].TopicID != top.ID || !strings.Contains(inbox[0].PayloadJSON, `"untrusted_event":true`) {

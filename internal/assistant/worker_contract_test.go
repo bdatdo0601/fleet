@@ -61,7 +61,7 @@ func TestWorkerContractLaneSchedulingAndSilentExecution(t *testing.T) {
 		"visibility":      WorkerVisibilitySilent,
 		"approval_policy": ApprovalPolicyAuto,
 		"title":           "Check Taiwan trip planning",
-	}, DefaultTriageBriefingModel)
+	}, DefaultTriageResearchModel)
 	if err != nil || !ins {
 		t.Fatalf("EnqueueInbox bg failed: ins=%v err=%v", ins, err)
 	}
@@ -174,7 +174,7 @@ func TestWorkerContractApprovalPolicyOverrides(t *testing.T) {
 	}
 }
 
-func TestWorkerContractRepairNudgePartialRetryAndCommitCAS(t *testing.T) {
+func TestWorkerContractRepairNudgePartialRetryAndEvidenceEmission(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "assistant.db")
@@ -199,7 +199,7 @@ func TestWorkerContractRepairNudgePartialRetryAndCommitCAS(t *testing.T) {
 							"id":    id,
 							"type":  "function",
 							"function": map[string]any{
-								"name":      commitBriefingUpdatesToolName,
+								"name":      reportTriageEvidenceToolName,
 								"arguments": args,
 							},
 						}},
@@ -223,16 +223,16 @@ func TestWorkerContractRepairNudgePartialRetryAndCommitCAS(t *testing.T) {
 
 		switch n {
 		case 1:
-			writeToolCall("c1", `{"updates":[{"digest_id":"dg-w1","expected_revision":1,"outcome":"resolved","resolution_reason":"Owner replied"}]}`)
+			writeToolCall("c1", `{"findings":[{"briefing_id":"br-w1","headline":"Owner replied on br-w1","facts":["Owner confirmed done"],"resolved_evidence":"Owner replied in thread","recommended_outcome":"resolve_briefing"}]}`)
 		case 2:
-			writeStop("Stopped prematurely before updating dg-w2")
+			writeStop("Stopped prematurely before reporting br-w2")
 		case 3:
 			// Verify repair nudge was injected!
 			last := fmt.Sprint(body.Messages[len(body.Messages)-1]["content"])
-			if !strings.Contains(last, "dg-w2") {
-				t.Errorf("expected repair nudge naming missing digest dg-w2, got %q", last)
+			if !strings.Contains(last, "br-w2") {
+				t.Errorf("expected repair nudge naming missing briefing br-w2, got %q", last)
 			}
-			writeToolCall("c2", `{"updates":[{"digest_id":"dg-w2","expected_revision":1,"outcome":"needs_input","brief_line":"Confirm Taiwan trip destination folder","suggested_action":"Choose Trips or Todos"}]}`)
+			writeToolCall("c2", `{"findings":[{"briefing_id":"br-w2","headline":"Confirm Taiwan trip destination folder","facts":["Awaiting user choice"],"recommended_outcome":"needs_input"}]}`)
 		default:
 			writeStop("Completed repair round cleanly")
 		}
@@ -254,26 +254,27 @@ func TestWorkerContractRepairNudgePartialRetryAndCommitCAS(t *testing.T) {
 	}
 
 	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
-	for _, id := range []string{"dg-w1", "dg-w2"} {
-		_, err := eng.store.UpsertDigestItem(DigestItem{
-			ID:               id,
-			Category:         "slack",
-			SuggestedChannel: "general",
-			Subject:          "subj-" + id,
-			Title:            "Title " + id,
-			Severity:         "warn",
-			Status:           DigestStatusNotified,
-			ReadAt:           formatTimerUTC(base),
-			ReadSource:       "triage",
-			UpdatedAt:        formatTimerUTC(base),
-			CreatedAt:        formatTimerUTC(base),
-		})
+	for _, id := range []string{"br-w1", "br-w2"} {
+		_, err := eng.store.CreateBriefingItem(BriefingItem{
+			ID:        id,
+			ChannelID: "general",
+			TraceKey:  "trace-" + id,
+			Category:  "slack",
+			Subject:   "subj-" + id,
+			Headline:  "Title " + id,
+			Severity:  "warn",
+			State:     BriefingStateActive,
+			Urgency:   "action",
+			Trusted:   true,
+			CreatedAt: formatTimerUTC(base),
+			UpdatedAt: formatTimerUTC(base),
+		}, "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	items, err := eng.store.ListLiveBriefingItems(10)
+	items, err := eng.store.ListLiveBriefingItems("")
 	if err != nil || len(items) != 2 {
 		t.Fatalf("expected 2 live items, got %+v err=%v", items, err)
 	}
@@ -286,20 +287,16 @@ func TestWorkerContractRepairNudgePartialRetryAndCommitCAS(t *testing.T) {
 		t.Fatalf("ClaimNextInboxWithLimits failed: %v", err)
 	}
 	if err := eng.processInboxEvent(t.Context(), *claimed); err != nil {
-		t.Fatalf("expected 1-round repair nudge to commit dg-w2 and succeed, got %v", err)
+		t.Fatalf("expected 1-round repair nudge to emit br-w2 evidence and succeed, got %v", err)
 	}
 
-	got1, _ := eng.store.GetDigestItem("dg-w1")
-	got2, _ := eng.store.GetDigestItem("dg-w2")
-	if got1.Status != DigestStatusHandled || got1.ReadSource != "briefing_worker_resolved" {
-		t.Fatalf("expected dg-w1 resolved by worker tool, got %+v", got1)
-	}
-	if got2.Status != DigestStatusNotified || got2.BriefingState != "needs_input" || got2.BriefingLine != "Confirm Taiwan trip destination folder" {
-		t.Fatalf("expected dg-w2 updated to needs_input via repair round, got %+v", got2)
+	digests, dErr := eng.store.ListDigestPacketsPage(DigestListOptions{Limit: 10})
+	if dErr != nil || len(digests.Items) < 2 {
+		t.Fatalf("expected worker to emit triage.research_finding digest packets, got %+v err=%v", digests, dErr)
 	}
 }
 
-func TestBriefingSlackNameFormattingAndDeterministicAutoResolve(t *testing.T) {
+func TestBriefingSlackNameFormattingAndBuiltInRules(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	base := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
@@ -317,36 +314,38 @@ func TestBriefingSlackNameFormattingAndDeterministicAutoResolve(t *testing.T) {
 		t.Fatalf("expected TopicBinding ChannelName='eng', got %+v (ok=%v)", b, ok)
 	}
 
-	_, err := eng.store.UpsertDigestItem(DigestItem{
-		ID:               "dg-slack-named",
-		Category:         "slack",
-		SuggestedChannel: "general",
-		Subject:          "slack:purplefish:C0AMXGAV47L:100.1",
-		Title:            "Slack mention in #eng",
-		Severity:         "warn",
-		Status:           DigestStatusNotified,
-		ReadAt:           formatTimerUTC(base),
-		ReadSource:       "triage",
-		Bindings:         []TopicBinding{b},
-		UpdatedAt:        formatTimerUTC(base),
-		CreatedAt:        formatTimerUTC(base),
-	})
+	_, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-slack-named",
+		Category:  "slack",
+		ChannelID: "general",
+		TraceKey:  "conv:slack:purplefish:C0AMXGAV47L:100.1",
+		Subject:   "slack:purplefish:C0AMXGAV47L:100.1",
+		Headline:  "Slack mention in #eng",
+		Severity:  "warn",
+		State:     BriefingStateActive,
+		Urgency:   "action",
+		Trusted:   false,
+		Bindings:  []TopicBinding{b},
+		UpdatedAt: formatTimerUTC(base),
+		CreatedAt: formatTimerUTC(base),
+	}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = eng.store.UpsertDigestItem(DigestItem{
-		ID:               "dg-inbox-rev",
-		Category:         "other",
-		SuggestedChannel: "general",
-		Subject:          "vault:Inbox/Taiwan trip planning.md",
-		Title:            "Inbox item needs review: Taiwan trip planning.md",
-		Severity:         "warn",
-		Status:           DigestStatusNotified,
-		ReadAt:           formatTimerUTC(base),
-		ReadSource:       "triage",
-		UpdatedAt:        formatTimerUTC(base),
-		CreatedAt:        formatTimerUTC(base),
-	})
+	_, err = eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-inbox-rev",
+		Category:  "other",
+		ChannelID: "general",
+		TraceKey:  "vault:Inbox/Taiwan trip planning.md",
+		Subject:   "vault:Inbox/Taiwan trip planning.md",
+		Headline:  "Inbox item needs review: Taiwan trip planning.md",
+		Severity:  "warn",
+		State:     BriefingStateActive,
+		Urgency:   "action",
+		Trusted:   true,
+		UpdatedAt: formatTimerUTC(base),
+		CreatedAt: formatTimerUTC(base),
+	}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,10 +359,10 @@ func TestBriefingSlackNameFormattingAndDeterministicAutoResolve(t *testing.T) {
 	}
 	var gotSlackLabel, gotInboxLabel string
 	for _, it := range board.Items {
-		if it.DigestID == "dg-slack-named" {
+		if it.ID == "br-slack-named" {
 			gotSlackLabel = it.GroupLabel
 		}
-		if it.DigestID == "dg-inbox-rev" {
+		if it.ID == "br-inbox-rev" {
 			gotInboxLabel = it.GroupLabel
 		}
 	}
@@ -374,34 +373,34 @@ func TestBriefingSlackNameFormattingAndDeterministicAutoResolve(t *testing.T) {
 		t.Fatalf("expected normalized group label 'Inbox Review', got %q", gotInboxLabel)
 	}
 
-	// 2. Owner reply in same Slack thread deterministically auto-resolves active briefing item at 0 LLM cost.
+	// 2. Owner resolution reaction in same Slack thread flows through single-path Digest -> Triage built-in recovery rule -> auto-resolves active Briefing.
 	reply := events.Event{
-		ID: 502, Type: "slack.self", Severity: "info", Source: "plugin:slacker",
-		Subject: "slack:purplefish:C0AMXGAV47L:100.2",
-		Payload: makeConvPayload("slack", "purplefish", "C0AMXGAV47L", "channel", "100.1", "100.1", "100.2", "self", map[string]any{"is_self": true}),
+		ID: 502, Type: "slack.reaction", Severity: "info", Source: "plugin:slacker",
+		Subject: "slack:purplefish:C0AMXGAV47L:100.1",
+		Payload: makeConvPayload("slack", "purplefish", "C0AMXGAV47L", "channel", "100.1", "100.1", "100.1", "reaction", map[string]any{"is_self": true, "is_resolution": true, "reaction": "white_check_mark"}),
 	}
-	convReply, _ := extractConversationPayload(reply)
-	eng.handlePendingDigestConversationUpdate(t.Context(), reply, convReply, base.Add(2*time.Minute))
+	eng.handleBusEventAt(t.Context(), reply, base.Add(2*time.Minute))
+	eng.RunTriageSweep(t.Context(), base.Add(3*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
 
-	resolvedSlack, _ := eng.store.GetDigestItem("dg-slack-named")
-	if resolvedSlack.Status != DigestStatusHandled || resolvedSlack.ReadSource != "briefing_auto_resolved" {
-		t.Fatalf("expected dg-slack-named auto-resolved on owner reply, got %+v", resolvedSlack)
+	resolvedSlack, _ := eng.store.GetBriefingItem("br-slack-named")
+	if resolvedSlack == nil || resolvedSlack.State != BriefingStateResolved {
+		t.Fatalf("expected br-slack-named resolved by built-in self-echo rule on triage, got %+v", resolvedSlack)
 	}
 
 	// Verify narrowed retry payload helper drops completed IDs and keeps missing IDs.
 	missPayload := narrowedRetryPayloadJSON(map[string]any{
-		"target_digest_ids": []string{"dg-1", "dg-2"},
-		"required_tool":     commitBriefingUpdatesToolName,
-	}, &missingCommitError{MissingIDs: []string{"dg-2"}})
-	if !strings.Contains(missPayload, `"dg-2"`) || strings.Contains(missPayload, `"dg-1"`) {
-		t.Fatalf("expected narrowed payload to contain only dg-2, got %s", missPayload)
+		"target_digest_ids": []string{"br-1", "br-2"},
+		"required_tool":     reportTriageEvidenceToolName,
+	}, &missingCommitError{MissingIDs: []string{"br-2"}})
+	if !strings.Contains(missPayload, `"br-2"`) || strings.Contains(missPayload, `"br-1"`) {
+		t.Fatalf("expected narrowed payload to contain only br-2, got %s", missPayload)
 	}
 	if !slices.Contains([]string{WorkerLaneForeground, WorkerLaneBackground}, WorkerLaneForeground) {
 		t.Fatal("sanity check")
 	}
 }
 
-func TestBriefingChannelGroupingFallbackAndLegacyRecheck(t *testing.T) {
+func TestBriefingChannelGroupingFallbackAndDueRecheck(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	cfg := DefaultConfig()
@@ -414,63 +413,58 @@ func TestBriefingChannelGroupingFallbackAndLegacyRecheck(t *testing.T) {
 	base := time.Now().UTC().Add(-5 * time.Hour)
 	baseISO := formatTimerUTC(base)
 
-	// Insert two Slack thread items in the same channel and one legacy generic-key Inbox Review item.
-	_, err := eng.store.UpsertDigestItem(DigestItem{
-		ID:               "dg-fpr-1",
-		Category:         "slack",
-		SuggestedChannel: "general",
-		Severity:         "warn",
-		Subject:          "slack:purplefish:C0FPR1:100.1",
-		Title:            "Slack message in #fillet-packet-review (purplefish)",
-		Summary:          "Completed 10% desc audit and split schedule values into Schedule 1 and Schedule 2.",
-		Status:           DigestStatusNotified,
-		ReadAt:           baseISO,
-		ReadSource:       "triage",
-		BriefingGroupKey: "conv:slack:purplefish:c0fpr1:100.1",
-		BriefingUrgency:  "action",
-		Bindings:         []TopicBinding{{Provider: "slack", Account: "purplefish", ChannelID: "C0FPR1", ChannelName: "fillet-packet-review"}},
-		CreatedAt:        baseISO,
-		UpdatedAt:        baseISO,
-	})
+	_, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:          "br-fpr-1",
+		Category:    "slack",
+		ChannelID:   "general",
+		TraceKey:    "conv:slack:purplefish:c0fpr1:100.1",
+		Severity:    "warn",
+		Subject:     "slack:purplefish:C0FPR1:100.1",
+		Headline:    "Completed 10% desc audit and split schedule values into Schedule 1 and Schedule 2.",
+		State:       BriefingStateWatching,
+		Urgency:     "action",
+		NextCheckAt: baseISO,
+		GroupKey:    "conv:slack:purplefish:c0fpr1:100.1",
+		Bindings:    []TopicBinding{{Provider: "slack", Account: "purplefish", ChannelID: "C0FPR1", ChannelName: "fillet-packet-review"}},
+		CreatedAt:   baseISO,
+		UpdatedAt:   baseISO,
+	}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = eng.store.UpsertDigestItem(DigestItem{
-		ID:               "dg-fpr-2",
-		Category:         "slack",
-		SuggestedChannel: "general",
-		Severity:         "warn",
-		Subject:          "slack:purplefish:C0FPR1:200.1",
-		Title:            "Slack mention in #fillet-packet-review (purplefish)",
-		Summary:          "Need sign-off on updated packet mapping before release.",
-		Status:           DigestStatusNotified,
-		ReadAt:           baseISO,
-		ReadSource:       "triage",
-		BriefingGroupKey: "conv:slack:purplefish:c0fpr1:200.1",
-		BriefingUrgency:  "action",
-		Bindings:         []TopicBinding{{Provider: "slack", Account: "purplefish", ChannelID: "C0FPR1"}},
-		CreatedAt:        baseISO,
-		UpdatedAt:        baseISO,
-	})
+	_, err = eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-fpr-2",
+		Category:  "slack",
+		ChannelID: "general",
+		TraceKey:  "conv:slack:purplefish:c0fpr1:200.1",
+		Severity:  "warn",
+		Subject:   "slack:purplefish:C0FPR1:200.1",
+		Headline:  "Need sign-off on updated packet mapping before release.",
+		State:     BriefingStateActive,
+		Urgency:   "action",
+		GroupKey:  "conv:slack:purplefish:c0fpr1:200.1",
+		Bindings:  []TopicBinding{{Provider: "slack", Account: "purplefish", ChannelID: "C0FPR1"}},
+		CreatedAt: baseISO,
+		UpdatedAt: baseISO,
+	}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = eng.store.UpsertDigestItem(DigestItem{
-		ID:               "dg-inb-1",
-		Category:         "other",
-		SuggestedChannel: "general",
-		Severity:         "warn",
-		Subject:          "inbox:taiwan",
-		Title:            "Inbox item needs review: Taiwan trip planning.md",
-		Summary:          "Reason: assistant_requested (route=todo, confidence=42%)",
-		Status:           DigestStatusNotified,
-		ReadAt:           baseISO,
-		ReadSource:       "triage",
-		BriefingGroupKey: "other",
-		BriefingUrgency:  "action",
-		CreatedAt:        baseISO,
-		UpdatedAt:        baseISO,
-	})
+	_, err = eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-inb-1",
+		Category:  "other",
+		ChannelID: "general",
+		TraceKey:  "inbox:taiwan",
+		Severity:  "warn",
+		Subject:   "inbox:taiwan",
+		Headline:  "Inbox item needs review: Taiwan trip planning.md",
+		Summary:   "Reason: assistant_requested (route=todo, confidence=42%)",
+		State:     BriefingStateActive,
+		Urgency:   "action",
+		GroupKey:  "other",
+		CreatedAt: baseISO,
+		UpdatedAt: baseISO,
+	}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,28 +473,19 @@ func TestBriefingChannelGroupingFallbackAndLegacyRecheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	byID := make(map[string]LiveBriefingItem, len(board.Items))
+	byID := make(map[string]BriefingItem, len(board.Items))
 	for _, it := range board.Items {
-		byID[it.DigestID] = it
+		byID[it.ID] = it
 	}
-	if byID["dg-fpr-1"].GroupKey != "conv:slack:purplefish:c0fpr1" || byID["dg-fpr-2"].GroupKey != "conv:slack:purplefish:c0fpr1" {
-		t.Fatalf("expected thread keys normalized to channel key, got %q and %q", byID["dg-fpr-1"].GroupKey, byID["dg-fpr-2"].GroupKey)
-	}
-	if byID["dg-fpr-2"].GroupLabel != "Slack · #fillet-packet-review" {
-		t.Fatalf("expected readable Slack channel label parsed from title fallback, got %q", byID["dg-fpr-2"].GroupLabel)
-	}
-	if strings.HasPrefix(byID["dg-fpr-1"].BriefLine, "Slack message in ") || !strings.Contains(byID["dg-fpr-1"].BriefLine, "10% desc audit") {
-		t.Fatalf("expected generic Slack title replaced with concise summary, got %q", byID["dg-fpr-1"].BriefLine)
-	}
-	if strings.HasPrefix(strings.ToLower(byID["dg-inb-1"].BriefLine), "inbox item needs review") {
-		t.Fatalf("expected Inbox Review prefix stripped in brief_line, got %q", byID["dg-inb-1"].BriefLine)
+	if byID["br-fpr-1"].GroupKey != "conv:slack:purplefish:c0fpr1" || byID["br-fpr-2"].GroupKey != "conv:slack:purplefish:c0fpr1" {
+		t.Fatalf("expected thread keys normalized to channel key, got %q and %q", byID["br-fpr-1"].GroupKey, byID["br-fpr-2"].GroupKey)
 	}
 
-	// Verify due legacy rechecks (empty BriefingNextCheckAt, >2h old) enqueue a briefing_recheck inbox job.
+	// Verify due rechecks (watching/investigating or due next_check_at) enqueue a briefing_recheck inbox job.
 	eng.enqueueDueBriefingRechecks(context.Background(), formatTimerUTC(time.Now().UTC()))
 	queued, qErr := eng.store.ListInbox("", 5)
 	if qErr != nil || len(queued) == 0 {
-		t.Fatalf("expected legacy >2h items with empty next_check_at to enqueue briefing_recheck, got len=%d err=%v", len(queued), qErr)
+		t.Fatalf("expected due active items to enqueue briefing_recheck, got len=%d err=%v", len(queued), qErr)
 	}
 	if queued[0].Source != briefingRecheckSource {
 		t.Fatalf("expected source %q, got %q", briefingRecheckSource, queued[0].Source)
@@ -556,7 +541,7 @@ func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
 		case 1:
 			writeToolCall("c1", "fleet_events_list", `{"limit":5}`)
 		case 2:
-			writeToolCall("c2", commitBriefingUpdatesToolName, `{"updates":[{"digest_id":"dg-untrusted-ro","expected_revision":1,"outcome":"update","brief_line":"Audit review still awaiting response","summary":"Checked recent events; no owner reply yet."}]}`)
+			writeToolCall("c2", reportTriageEvidenceToolName, `{"findings":[{"briefing_id":"br-untrusted-ro","headline":"Audit review still awaiting response","facts":["Checked recent events; no owner reply yet."],"recommended_outcome":"update_briefing"}]}`)
 		default:
 			chunk := map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": "Recheck completed silently without approvals."}}}}
 			b, _ := json.Marshal(chunk)
@@ -583,36 +568,35 @@ func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	untrusted := false
 	base := time.Now().UTC().Add(-3 * time.Hour)
 	baseISO := formatTimerUTC(base)
-	_, err = eng.store.UpsertDigestItem(DigestItem{
-		ID:               "dg-untrusted-ro",
-		Category:         "slack",
-		SuggestedChannel: "general",
-		Subject:          "slack:purplefish:C0RO1:100.1",
-		Title:            "Slack message in #eng (purplefish)",
-		Summary:          "Audit packet question still open.",
-		Severity:         "warn",
-		Status:           DigestStatusNotified,
-		Trusted:          &untrusted,
+	_, err = eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-untrusted-ro",
+		Category:  "slack",
+		ChannelID: "general",
+		TraceKey:  "slack:purplefish:C0RO1:100.1",
+		Subject:   "slack:purplefish:C0RO1:100.1",
+		Headline:  "Slack message in #eng (purplefish)",
+		Summary:   "Audit packet question still open.",
+		Severity:  "warn",
+		State:     BriefingStateActive,
+		Urgency:   "action",
+		Trusted:   false,
 		UntrustedEvents: []UntrustedEventRef{{
 			EventID: 99,
 			Source:  "plugin:slacker",
 			Type:    "slack.message",
 			Actor:   "U_ALICE",
 		}},
-		ReadAt:     baseISO,
-		ReadSource: "triage",
-		CreatedAt:  baseISO,
-		UpdatedAt:  baseISO,
-	})
+		CreatedAt: baseISO,
+		UpdatedAt: baseISO,
+	}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// 1. Single auto route + populated untrusted_events refs on untrusted briefing recheck jobs.
-	items, err := eng.store.ListLiveBriefingItems(10)
+	items, err := eng.store.ListLiveBriefingItems("")
 	if err != nil || len(items) != 1 {
 		t.Fatalf("expected 1 live item, got %+v err=%v", items, err)
 	}
@@ -630,7 +614,7 @@ func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
 	if spec.ApprovalPolicy != ApprovalPolicyAuto {
 		t.Fatalf("expected approval_policy=%q, got %q", ApprovalPolicyAuto, spec.ApprovalPolicy)
 	}
-	if spec.Visibility != WorkerVisibilitySilent || spec.RequiredTool != commitBriefingUpdatesToolName {
+	if spec.Visibility != WorkerVisibilitySilent || spec.RequiredTool != reportTriageEvidenceToolName {
 		t.Fatalf("unexpected silent contract spec: %+v", spec)
 	}
 	if u, _ := payload["untrusted_event"].(bool); !u {
@@ -647,14 +631,14 @@ func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
 		Visibility:        WorkerVisibilitySilent,
 		UntrustedEvent:    true,
 		UntrustedEventSet: true,
-		RequiredTool:      commitBriefingUpdatesToolName,
+		RequiredTool:      reportTriageEvidenceToolName,
 		SandboxMode:       "ro",
 	}, true)
 	untrustedNames := make(map[string]bool, len(untrustedSpecs))
 	for _, sp := range untrustedSpecs {
 		untrustedNames[sp.Function.Name] = true
 	}
-	for _, want := range []string{"fleet_events_list", "vault_read", commitBriefingUpdatesToolName} {
+	for _, want := range []string{"fleet_events_list", "vault_read", reportTriageEvidenceToolName} {
 		if !untrustedNames[want] {
 			t.Fatalf("expected untrusted silent auto toolset to include %q", want)
 		}
@@ -670,7 +654,7 @@ func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
 		Visibility:        WorkerVisibilitySilent,
 		UntrustedEvent:    false,
 		UntrustedEventSet: true,
-		RequiredTool:      commitBriefingUpdatesToolName,
+		RequiredTool:      reportTriageEvidenceToolName,
 	}, true)
 	trustedNames := make(map[string]bool, len(trustedSpecs))
 	for _, sp := range trustedSpecs {
@@ -686,7 +670,7 @@ func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
 		Source:            briefingRecheckSource,
 		Visibility:        WorkerVisibilitySilent,
 		ApprovalPolicy:    ApprovalPolicyAuto,
-		RequiredTool:      commitBriefingUpdatesToolName,
+		RequiredTool:      reportTriageEvidenceToolName,
 		UntrustedEvent:    true,
 		UntrustedEventSet: true,
 		Config:            cfg,

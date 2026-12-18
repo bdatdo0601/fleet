@@ -136,21 +136,33 @@
           <Badge text={`Digest: ${report.digest.status || "open"}`} variant="info" />
           <span class="font-medium text-text min-w-0 max-w-full truncate">{report.digest.title || report.digest.id}</span>
         </div>
-        {#if report.digest.escalated_channel && onNavigate}
-          <button
-            type="button"
-            class="btn btn-sm"
-            onclick={() => {
-              const ch = report?.digest?.escalated_channel || "general";
-              const top = report?.digest?.escalated_topic_id;
-              onNavigate(
-                top ? `#chat/${encodeURIComponent(ch)}?topic=${encodeURIComponent(top)}` : `#chat/${encodeURIComponent(ch)}`,
-              );
-            }}
-          >
-            Open #{report.digest.escalated_channel}
-          </button>
-        {/if}
+        <div class="flex flex-wrap items-center gap-1.5">
+          {#if report.digest.id && onNavigate}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() =>
+                onNavigate(`#agent/triage/digests/${encodeURIComponent(report?.digest?.id || "")}`)}
+            >
+              View in Triage
+            </button>
+          {/if}
+          {#if report.digest.escalated_channel && onNavigate}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() => {
+                const ch = report?.digest?.escalated_channel || "general";
+                const top = report?.digest?.escalated_topic_id;
+                onNavigate(
+                  top ? `#chat/${encodeURIComponent(ch)}?topic=${encodeURIComponent(top)}` : `#chat/${encodeURIComponent(ch)}`,
+                );
+              }}
+            >
+              Open #{report.digest.escalated_channel}
+            </button>
+          {/if}
+        </div>
       </div>
     {/if}
 

@@ -258,8 +258,11 @@ func (e *Engine) handleInboxTurnError(ev InboxEvent, runID string, triggerPayloa
 			return "requeued"
 		}
 		if len(missErr.MissingIDs) > 0 && e.store != nil {
+			nowISO := formatTimerUTC(e.nowUTC())
 			cooldownAt := formatTimerUTC(e.nowUTC().Add(15 * time.Minute))
-			_ = e.store.SetBriefingNextCheckAt(missErr.MissingIDs, cooldownAt)
+			for _, bid := range missErr.MissingIDs {
+				_ = e.store.AdvanceBriefingWatchCheck(bid, cooldownAt, nowISO, false)
+			}
 		}
 	} else if isTransientInboxError(runErr) {
 		if attempts, requeued, rErr := e.store.RequeueInboxForRetry(ev.ID, runErr.Error(), maxInboxTransientRetries); rErr == nil && requeued {

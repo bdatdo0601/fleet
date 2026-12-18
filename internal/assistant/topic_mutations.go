@@ -204,7 +204,6 @@ func (e *Engine) ReassignMessageTopic(msgID int64, targetTopicID string, split b
 		e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: dest.ChannelID, TopicID: dest.ID})
 	}
 	e.appendSystemChannelNotice("events", "topic_op:reassign", fmt.Sprintf("[INFO] `topic.reassigned` — msg #%d moved to #%s `$%s` (%s)", msg.ID, dest.ChannelID, dest.Slug, dest.Title))
-	e.recordTopicCurationFeedback("reassign", dest.ChannelID, dest.Title, truncateText(root.Content, 100))
 	return dest, nil
 }
 
@@ -345,7 +344,6 @@ func (e *Engine) MergeTopicsBatch(ctx context.Context, sourceIDs []string, targe
 	}
 	srcSummary := summarizeMergedTopicSlugs(mergedSources)
 	e.appendSystemChannelNotice("events", "topic_op:merge", fmt.Sprintf("[INFO] `topic.merged` — merged %s into #%s `$%s` (%s)", srcSummary, curDst.ChannelID, curDst.Slug, curDst.Title))
-	e.recordTopicCurationFeedback("merge", curDst.ChannelID, curDst.Title, srcSummary)
 	if cleanTitle == "" {
 		e.maybeRefineTopicTitle(ctx, e.Config(), Channel{ID: curDst.ChannelID, ContextEpoch: curDst.ContextEpoch}, curDst.ID, true)
 	}

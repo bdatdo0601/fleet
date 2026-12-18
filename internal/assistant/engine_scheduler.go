@@ -76,7 +76,6 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	e.maybeRunDueBriefingRechecks(ctx, now)
 	e.FlushDeferredOutboxNotifications(ctx, now)
 	e.dispatchDueTimers(ctx, now)
-	e.maybeScheduleStreamLearn(ctx, now)
 	if cfg.ObserverIdleMinutes > 0 && now.Sub(*lastObserverCheck) >= observerCheckInterval {
 		*lastObserverCheck = now
 		e.maybeScheduleIdleObserve(ctx, cfg, now)
@@ -259,7 +258,7 @@ func (e *Engine) dispatchDueTimers(ctx context.Context, now time.Time) {
 }
 
 func (e *Engine) maybeScheduleDigest(ctx context.Context, cfg Config, now time.Time) {
-	if cfg.Events.Proactive.DigestEnabled == nil || *cfg.Events.Proactive.DigestEnabled {
+	if cfg.Events.Triage.ScheduledFlushEnabled == nil || *cfg.Events.Triage.ScheduledFlushEnabled {
 		lastSlot := ""
 		if e.store != nil {
 			lastSlot, _, _ = e.store.GetMeta(metaKeyDigestLastSlot)
@@ -273,37 +272,10 @@ func (e *Engine) maybeScheduleDigest(ctx context.Context, cfg Config, now time.T
 				Subject:   "digest",
 				DedupeKey: "sched-digest:" + slotKey,
 				Title:     "Scheduled Event Digest flush",
-				Summary:   "Compact unhandled events into Event Digest store",
+				Summary:   "Run Triage sweep on settled packets",
 				Payload:   map[string]any{"slot": slotKey},
 				CreatedAt: formatTimerUTC(now.UTC()),
 			})
 		}
 	}
-}
-
-func (e *Engine) maybeScheduleStreamLearn(ctx context.Context, now time.Time) {
-	if e == nil || e.store == nil {
-		return
-	}
-	if e.store.CountUndistilledFeedback() < streamFeedbackLearnMinCount {
-		return
-	}
-	e.routerMu.Lock()
-	cooldown := streamLearnCooldown(e.streamLearnFailStreak)
-	if !e.lastStreamLearnAt.IsZero() && now.Sub(e.lastStreamLearnAt) < cooldown {
-		e.routerMu.Unlock()
-		return
-	}
-	e.lastStreamLearnAt = now
-	e.routerMu.Unlock()
-	e.emitScheduledEvent(ctx, events.Event{
-		Type:      "schedule.stream_learn",
-		Severity:  "info",
-		Source:    "scheduler",
-		Subject:   "stream_prefs",
-		DedupeKey: fmt.Sprintf("sched-learn:%d", now.UTC().Unix()),
-		Title:     "Distill stream filter preferences",
-		Summary:   "Distill accumulated user escalation/dismissal feedback into STREAM_PREFS.md",
-		CreatedAt: formatTimerUTC(now.UTC()),
-	})
 }

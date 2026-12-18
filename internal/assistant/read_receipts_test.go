@@ -559,7 +559,7 @@ func TestReadReceiptGraceConfigAndTool(t *testing.T) {
 		t.Fatalf("failed updating alerting config: %v", err)
 	}
 	cfg := eng.Config()
-	if smartPingGateEnabled(cfg.Events.Alerting) || eng.readReceiptGraceDuration(cfg) != 7*time.Second {
+	if boolPtrVal(cfg.Events.Alerting.SmartPingGate, true) || eng.readReceiptGraceDuration(cfg) != 7*time.Second {
 		t.Fatalf("unexpected alerting config: %+v", cfg.Events.Alerting)
 	}
 

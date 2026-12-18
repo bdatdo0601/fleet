@@ -222,16 +222,16 @@ func (e *Engine) buildTurnToolsForDecision(ctx context.Context, chID string, opt
 	} else {
 		specs = e.buildToolSpecsForTurn(ctx, chID, opts.TopicID, opts.SandboxMode, disableHostTools)
 	}
-	if opts.RequiredTool == commitBriefingUpdatesToolName {
+	if opts.RequiredTool == reportTriageEvidenceToolName {
 		hasCommitTool := false
 		for _, sp := range specs {
-			if sp.Function.Name == commitBriefingUpdatesToolName {
+			if sp.Function.Name == reportTriageEvidenceToolName {
 				hasCommitTool = true
 				break
 			}
 		}
 		if !hasCommitTool {
-			specs = append(specs, commitBriefingToolSpec())
+			specs = append(specs, reportTriageEvidenceToolSpec())
 		}
 	}
 	return specs

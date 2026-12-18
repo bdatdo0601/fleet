@@ -45,6 +45,7 @@
         "infra",
         "schedule",
         "alert",
+        "audit",
         "custom"
       ]
     },

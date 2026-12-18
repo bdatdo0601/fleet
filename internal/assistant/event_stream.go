@@ -5,33 +5,23 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
 	"github.com/bdatdo0601/fleet/internal/events"
-	"github.com/expr-lang/expr/vm"
 )
 
-const streamFeedbackLearnMinCount = 5
-
-type eventStream struct {
-	prefsMu       sync.Mutex
-	prefsText     string
-	prefsLoadedAt time.Time
-	prefsModTime  time.Time
-}
+type eventStream struct{}
 
 func newEventStream() *eventStream {
 	return &eventStream{}
 }
 
 type streamQueryTerm struct {
-	Field    string
-	Op       string // ":" | "!=" | ">=" | ">" | "<=" | "<" | "expr"
-	Values   []string
-	Negate   bool
-	ExprProg *vm.Program
+	Field  string
+	Op     string // ":" | "!=" | ">=" | ">" | "<=" | "<"
+	Values []string
+	Negate bool
 }
 
 var validStreamQueryFields = map[string]bool{
@@ -79,40 +69,6 @@ func tokenizeStreamQuery(raw string) ([]string, error) {
 		tokens = append(tokens, cur.String())
 	}
 	return tokens, nil
-}
-
-func isExplicitExprStreamQuery(clean string) bool {
-	if strings.ContainsAny(clean, "()") ||
-		strings.Contains(clean, "==") ||
-		strings.Contains(clean, "&&") ||
-		strings.Contains(clean, "||") {
-		return true
-	}
-	lower := " " + strings.ToLower(clean) + " "
-	for _, kw := range []string{" matches ", " contains ", " startswith ", " endswith ", " in "} {
-		if strings.Contains(lower, kw) {
-			return true
-		}
-	}
-	return false
-}
-
-func parseStreamQuery(raw string) ([]streamQueryTerm, error) {
-	clean := strings.TrimSpace(raw)
-	if clean == "" {
-		return nil, nil
-	}
-	if isExplicitExprStreamQuery(clean) {
-		prog, err := events.CompileEventExpr(clean)
-		if err != nil {
-			return nil, err
-		}
-		return []streamQueryTerm{{Op: "expr", ExprProg: prog}}, nil
-	}
-	if prog, err := events.CompileEventExpr(clean); err == nil {
-		return []streamQueryTerm{{Op: "expr", ExprProg: prog}}, nil
-	}
-	return parseLegacyStreamTokens(clean)
 }
 
 func parseLegacyStreamTokens(clean string) ([]streamQueryTerm, error) {
@@ -323,13 +279,6 @@ func matchStreamQueryTerm(term streamQueryTerm, ev events.Event) bool {
 
 func matchStreamQueryTerms(terms []streamQueryTerm, ev events.Event) bool {
 	for _, term := range terms {
-		if term.Op == "expr" && term.ExprProg != nil {
-			ok, evalErr := events.EvalEventExpr(term.ExprProg, ev)
-			if evalErr != nil || !ok {
-				return false
-			}
-			continue
-		}
 		if !matchStreamQueryTerm(term, ev) {
 			return false
 		}
@@ -351,9 +300,6 @@ func (e *Engine) emitScheduledEvent(ctx context.Context, ev events.Event) {
 }
 
 func (e *Engine) handleScheduledTimerDue(ev events.Event, now time.Time) {
-	if eventMatchesMutes(ev, e.loadEventMutes(now)) {
-		return
-	}
 	chID := cmp.Or(strings.TrimSpace(strVal(ev.Payload["channel_id"])), strings.TrimSpace(ev.ChannelHint), "general")
 	if chID == "events" {
 		chID = "general"
@@ -384,22 +330,12 @@ func (e *Engine) handleScheduledBusEvent(ctx context.Context, cfg Config, ev eve
 		e.handleScheduledTimerDue(ev, now)
 	case "schedule.digest_flush":
 		e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: "briefing", Force: true})
-	case "schedule.stream_learn":
-		e.handleScheduledStreamLearn(ctx, ev, now)
 	case "schedule.topic_lifecycle":
 		e.handleScheduledTopicLifecycle(ctx, cfg, ev, now)
 	default:
 		return false
 	}
 	return true
-}
-
-func (e *Engine) handleScheduledStreamLearn(ctx context.Context, _ events.Event, now time.Time) {
-	e.spawnBG(ctx, streamLearnRequestTimeout, func(tCtx context.Context) {
-		if _, err := e.DistillStreamPreferences(tCtx, now); err != nil {
-			e.logObserver("stream preference distillation failed: %v", err)
-		}
-	})
 }
 
 func (e *Engine) handleScheduledTopicLifecycle(ctx context.Context, cfg Config, _ events.Event, now time.Time) {

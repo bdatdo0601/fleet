@@ -146,44 +146,12 @@ function buildLocalAIAndTranscribeFormFields(cfg: AssistantConfig) {
   };
 }
 
-function buildTriageTimingFields(
-  evTriageCfg: NonNullable<NonNullable<AssistantConfig['events']>['triage']>
-) {
-  return {
-    evTriageMaxPendingDigests: String(evTriageCfg.max_pending_digests ?? 10),
-    evTriageFastDebounceSec: String(evTriageCfg.fast_debounce_seconds ?? 10),
-    evTriageFastMaxWaitSec: String(evTriageCfg.fast_max_wait_seconds ?? 30),
-    evTriageBurstyDebounceSec: String(evTriageCfg.bursty_debounce_seconds ?? 20),
-    evTriageBurstyMaxWaitSec: String(evTriageCfg.bursty_max_wait_seconds ?? 60),
-    evTriageLowDebounceSec: String(evTriageCfg.low_debounce_seconds ?? 60),
-    evTriageLowMaxWaitSec: String(evTriageCfg.low_max_wait_seconds ?? 180),
-  };
-}
-
 function buildTriageFormFields(evCfg: NonNullable<AssistantConfig['events']>) {
-  const evProactiveCfg = evCfg.proactive || {};
   const evTriageCfg = evCfg.triage || {};
 
-  const evIngressRules = Array.isArray(evCfg.ingress_rules)
-    ? evCfg.ingress_rules.map((r) => ({ ...r }))
-    : [];
-
-  const digestTimes = Array.isArray(evProactiveCfg.digest_times)
-    ? evProactiveCfg.digest_times.join(', ')
-    : '';
-
   return {
-    evIngressRules,
     evTriageEnabled: evTriageCfg.enabled !== false,
-    ...buildTriageTimingFields(evTriageCfg),
-    evTriageBriefingMergeMins: String(evTriageCfg.briefing_merge_minutes ?? 15),
     evTriageRespectQuietHours: evTriageCfg.respect_quiet_hours !== false,
-    evTriageDigestModel: evTriageCfg.digest_model || '',
-    evTriageModel: evTriageCfg.model || '',
-    evTriageBriefingModel: evTriageCfg.briefing_model || '',
-    evTriageBriefingSynthesisModel: evTriageCfg.briefing_synthesis_model || '',
-    evTriageNotes: evProactiveCfg.triage_notes || '',
-    evDigestTimes: digestTimes,
   };
 }
 

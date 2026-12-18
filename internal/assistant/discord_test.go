@@ -2485,8 +2485,15 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 		t.Fatal("timed out waiting for snooze callback")
 	}
 	gotTop, _ := eng.store.GetTopic(top.ID)
-	if gotTop.NeedsUser || len(eng.ListEventMutes(time.Now().UTC())) != 1 {
-		t.Fatalf("expected snooze to clear NeedsUser and add mute rule, got topic=%+v mutes=%+v", gotTop, eng.ListEventMutes(time.Now().UTC()))
+	allRules, _ := eng.store.ListTriageRules()
+	var userRules []TriageRule
+	for _, r := range allRules {
+		if r.Origin == TriageRuleOriginUser {
+			userRules = append(userRules, r)
+		}
+	}
+	if gotTop.NeedsUser || len(userRules) != 1 {
+		t.Fatalf("expected snooze to clear NeedsUser and add user triage rule, got topic=%+v rules=%+v", gotTop, userRules)
 	}
 }
 

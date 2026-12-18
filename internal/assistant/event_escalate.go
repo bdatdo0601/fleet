@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -156,8 +157,8 @@ func (e *Engine) EscalateBusEvent(ctx context.Context, eventID int64, targetChan
 		ChannelID:    ch.ID,
 		CreatedAt:    nowISO,
 	})
-	patKey := streamPatternKey(category, ev.Type, repo, ev.Subject)
-	_ = e.store.RecordStreamFeedback(patKey, category, ev.Type, "escalate", ch.ID, cleanNote, nowISO)
+	patKey := ""
+	_ = patKey
 	e.publishEvent(StreamEvent{
 		Type:      "attention_updated",
 		ChannelID: ch.ID,
@@ -172,4 +173,108 @@ func (e *Engine) EscalateBusEvent(ctx context.Context, eventID int64, targetChan
 		"topic_id":   topicID,
 		"message_id": msg.ID,
 	}, nil
+}
+
+// DirectChannelNoticeInput describes a zero-turn direct notice posted into an assistant channel.
+type DirectChannelNoticeInput struct {
+	ChannelID   string
+	Title       string
+	Body        string
+	Priority    string
+	CooldownKey string
+	Source      string
+	Widgets     []WidgetPayload
+	SkipOutbox  bool
+}
+
+// PostDirectChannelNotice posts a direct topicless notice in ChannelID (#general or #work), optionally recording outbox/Discord delivery.
+func (e *Engine) PostDirectChannelNotice(ctx context.Context, in DirectChannelNoticeInput) (Message, map[string]any, error) {
+	if e == nil || e.store == nil {
+		return Message{}, nil, newErr("assistant store unavailable", 503)
+	}
+	cfg := e.Config()
+	cleanPriority := strings.ToLower(cmp.Or(strings.TrimSpace(in.Priority), "normal"))
+	if cleanPriority != "low" && cleanPriority != "urgent" {
+		cleanPriority = "normal"
+	}
+	cleanKey := strings.TrimSpace(in.CooldownKey)
+	if cleanKey != "" && cleanPriority != "urgent" {
+		cooldown := time.Duration(cfg.Events.EscalationCooldownMinutes) * time.Minute
+		e.routerMu.Lock()
+		last := e.lastEscalate[cleanKey]
+		if !last.IsZero() && time.Now().UTC().Sub(last) < cooldown {
+			e.routerMu.Unlock()
+			return Message{}, map[string]any{"escalated": false, "suppressed": "cooldown", "cooldown_key": cleanKey}, nil
+		}
+		e.lastEscalate[cleanKey] = time.Now().UTC()
+		e.routerMu.Unlock()
+	} else if cleanKey != "" {
+		e.routerMu.Lock()
+		e.lastEscalate[cleanKey] = time.Now().UTC()
+		e.routerMu.Unlock()
+	}
+
+	chID := normalizeDigestChannel(in.ChannelID)
+	title := cmp.Or(strings.TrimSpace(in.Title), "Fleet Alert")
+	body := strings.TrimSpace(in.Body)
+	content := title
+	if body != "" {
+		content = fmt.Sprintf("**%s**\n%s", title, body)
+	}
+	source := cmp.Or(strings.TrimSpace(in.Source), "escalation")
+
+	var posted Message
+	ch, err := e.store.GetChannel(chID)
+	if err != nil || ch == nil {
+		chID = "general"
+		ch, err = e.store.GetChannel(chID)
+	}
+	if err == nil && ch != nil {
+		msg, aErr := e.store.AppendMessage(Message{
+			ChannelID:    ch.ID,
+			ContextEpoch: ch.ContextEpoch,
+			Role:         "assistant",
+			Content:      content,
+			Widgets:      in.Widgets,
+			Source:       source,
+		})
+		if aErr == nil {
+			posted = msg
+			e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, Data: msg})
+		}
+	}
+	if in.SkipOutbox {
+		return posted, map[string]any{"escalated": true, "channel_id": chID, "priority": cleanPriority, "message_id": posted.ID}, nil
+	}
+	item, oErr := e.store.AddOutboxWithOptions(OutboxInput{
+		ChannelID:     chID,
+		Priority:      cleanPriority,
+		Title:         title,
+		Body:          body,
+		Actionable:    true,
+		TimeSensitive: cleanPriority == "urgent",
+	})
+	if oErr != nil {
+		return posted, nil, oErr
+	}
+	e.publishEvent(StreamEvent{Type: "outbox", ChannelID: chID, Data: item})
+	if (cfg.Discord.Enabled || cfg.Notifications.Enabled) && priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority) {
+		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
+			e.dispatchOutboxNotification(nCtx, item)
+		})
+	}
+	return posted, map[string]any{"escalated": true, "outbox_id": item.ID, "channel_id": chID, "priority": cleanPriority, "message_id": posted.ID}, nil
+}
+
+// EscalateToGeneral posts a high-signal alert in #general, records outbox delivery, and dispatches external notifications.
+func (e *Engine) EscalateToGeneral(ctx context.Context, title, body, priority, cooldownKey string) (map[string]any, error) {
+	_, res, err := e.PostDirectChannelNotice(ctx, DirectChannelNoticeInput{
+		ChannelID:   "general",
+		Title:       title,
+		Body:        body,
+		Priority:    priority,
+		CooldownKey: cooldownKey,
+		Source:      "escalation",
+	})
+	return res, err
 }

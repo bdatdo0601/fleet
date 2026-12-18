@@ -501,15 +501,15 @@
         >
           Refresh
         </button>
-        <button type="button" class="btn btn-sm" onclick={() => doNavigate("#overview/inbox")}>
-          Inbox
+        <button type="button" class="btn btn-sm" onclick={() => doNavigate("#agent/triage/digests")}>
+          Digests
         </button>
         <button
           type="button"
           class="btn btn-sm"
-          onclick={() => doNavigate("#overview/inbox/triage")}
+          onclick={() => doNavigate("#agent/triage/rules")}
         >
-          Configure Triage
+          Triage Rules
         </button>
       </div>
     </div>

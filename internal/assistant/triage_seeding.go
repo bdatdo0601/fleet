@@ -11,49 +11,45 @@ import (
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
-func (e *Engine) loadBriefingDigestCandidates(ch Channel, replyToID int64) []DigestItem {
+func (e *Engine) loadBriefingDigestCandidates(ch Channel, _ int64) []BriefingItem {
 	if e == nil || e.store == nil || ch.ID == "events" {
 		return nil
 	}
-	var raw []DigestItem
-	if replyToID > 0 {
-		if msg, err := e.store.GetMessageByID(replyToID); err == nil && msg != nil && msg.Source == "triage" && msg.TopicID == "" {
-			raw, _ = e.store.ListDigestItemsByBriefingMessage(replyToID)
-		}
-	}
-	if len(raw) == 0 && replyToID == 0 {
-		since := time.Now().UTC().Add(-6 * time.Hour).Format(time.RFC3339)
-		raw, _ = e.store.ListRecentBriefingDigestItems(ch.ID, since, 12)
+	raw, _ := e.store.ListLiveBriefingItems(ch.ID)
+	if len(raw) == 0 {
+		raw, _ = e.store.ListLiveBriefingItems("")
 	}
 	if len(raw) == 0 {
 		return nil
 	}
-	var out []DigestItem
+	var out []BriefingItem
 	for _, it := range raw {
-		if it.Status == DigestStatusHandled || it.Status == DigestStatusNoise {
-			continue
-		}
-		if it.EscalatedTopicID != "" {
-			if top, err := e.store.GetTopic(it.EscalatedTopicID); err == nil && top != nil && top.Status == TopicStatusOngoing {
-				continue
+		hasOngoing := false
+		for _, lt := range it.LinkedTopics {
+			if lt.Status == TopicStatusOngoing {
+				hasOngoing = true
+				break
 			}
+		}
+		if hasOngoing {
+			continue
 		}
 		out = append(out, it)
 	}
 	return out
 }
 
-func buildBriefingClassificationEntries(briefingItems []DigestItem, criteria map[string]string) (map[string]DigestItem, []map[string]any) {
-	briefingMap := make(map[string]DigestItem, len(briefingItems))
+func buildBriefingClassificationEntries(briefingItems []BriefingItem, criteria map[string]string) (map[string]BriefingItem, []map[string]any) {
+	briefingMap := make(map[string]BriefingItem, len(briefingItems))
 	briefingSummaryList := make([]map[string]any, 0, len(briefingItems))
 	for _, it := range briefingItems {
 		vKey := "triage:" + it.ID
 		briefingMap[vKey] = it
-		criteria[vKey] = fmt.Sprintf("[Briefing item] %s (%s): %s", it.Title, it.Category, truncateText(cmp.Or(it.Summary, it.Title), 180))
+		criteria[vKey] = fmt.Sprintf("[Briefing item] %s (%s): %s", it.Headline, it.Category, truncateText(cmp.Or(it.Summary, it.Headline), 180))
 		briefingSummaryList = append(briefingSummaryList, map[string]any{
 			"id":       vKey,
 			"category": it.Category,
-			"title":    it.Title,
+			"title":    it.Headline,
 			"summary":  truncateText(it.Summary, 180),
 			"subject":  it.Subject,
 		})
@@ -61,7 +57,7 @@ func buildBriefingClassificationEntries(briefingItems []DigestItem, criteria map
 	return briefingMap, briefingSummaryList
 }
 
-func resolveDirectBriefingChoice(tt DecisionAnswer, briefingMap map[string]DigestItem) string {
+func resolveDirectBriefingChoice(tt DecisionAnswer, briefingMap map[string]BriefingItem) string {
 	chosen := strings.TrimSpace(tt.Value)
 	if it, isBriefing := briefingMap[chosen]; isBriefing {
 		if tt.Prob(chosen) >= 0.35 || tt.Prob(chosen) >= tt.Prob("new_topic") {
@@ -71,7 +67,7 @@ func resolveDirectBriefingChoice(tt DecisionAnswer, briefingMap map[string]Diges
 	return ""
 }
 
-func bestBriefingCandidateID(tt DecisionAnswer, briefingMap map[string]DigestItem) string {
+func bestBriefingCandidateID(tt DecisionAnswer, briefingMap map[string]BriefingItem) string {
 	bestKey := ""
 	bestProb := 0.0
 	for k := range briefingMap {
@@ -91,7 +87,7 @@ func interpretTopicClassifierAnswers(
 	cleanText string,
 	candidates []Topic,
 	candSet map[string]Topic,
-	briefingMap map[string]DigestItem,
+	briefingMap map[string]BriefingItem,
 	metaMap map[string]topicCandidateMeta,
 	smartContinueProb float64,
 ) (topicClassificationResult, bool) {
@@ -124,7 +120,7 @@ func interpretTargetTopicAnswer(
 	cleanText string,
 	candidates []Topic,
 	candSet map[string]Topic,
-	briefingMap map[string]DigestItem,
+	briefingMap map[string]BriefingItem,
 	metaMap map[string]topicCandidateMeta,
 	smartContinueProb float64,
 ) (topicClassificationResult, bool) {
@@ -156,19 +152,19 @@ func (e *Engine) createTopicForMatchedBriefing(
 	cfg Config,
 	ev InboxEvent,
 	userText, cleanText string,
-	briefingItems []DigestItem,
-	digestID string,
+	briefingItems []BriefingItem,
+	briefingID string,
 	payload map[string]any,
 ) (Topic, bool) {
 	for i := range briefingItems {
-		if briefingItems[i].ID != digestID {
+		if briefingItems[i].ID != briefingID {
 			continue
 		}
 		matchedItem := briefingItems[i]
 		created, err := e.store.CreateTopic(Topic{
 			ChannelID:    ch.ID,
 			ContextEpoch: ch.ContextEpoch,
-			Title:        makeInitialTopicTitle(cmp.Or(matchedItem.Title, userText), cfg.Models.Aliases),
+			Title:        makeInitialTopicTitle(cmp.Or(matchedItem.Headline, userText), cfg.Models.Aliases),
 			Summary:      truncateText(cmp.Or(matchedItem.Summary, cleanText), 160),
 			Model:        strings.TrimSpace(ev.ModelOverride),
 			Status:       TopicStatusOngoing,
@@ -176,43 +172,21 @@ func (e *Engine) createTopicForMatchedBriefing(
 		if err != nil {
 			return Topic{}, false
 		}
-		e.attachDigestBindings(created.ID, &matchedItem)
+		_ = e.seedBriefingContextOnTopic(ch, created.ID, &matchedItem)
 		if payload != nil {
 			payload["triage_seed_digest_id"] = matchedItem.ID
-			payload["trigger_source"] = "digest_briefing_reply"
+			payload["trigger_source"] = "briefing_reply"
 			payload["trigger_actor"] = ActorTypeUser
-			payload["trigger_digest_id"] = matchedItem.ID
-			var evIDs []int64
-			if rawRows, rErr := e.store.ListDigestRawEvents(matchedItem.ID); rErr == nil && len(rawRows) > 0 {
-				evIDs = make([]int64, 0, len(rawRows))
-				for _, rr := range rawRows {
-					if rr.RawEventID > 0 {
-						evIDs = append(evIDs, rr.RawEventID)
-					}
-				}
-			} else if len(matchedItem.EventIDs) > 0 {
-				evIDs = matchedItem.EventIDs
-			}
-			if len(evIDs) > 0 {
-				payload["trigger_event_ids"] = evIDs
-			}
-			if !matchedItem.IsTrusted() {
+			if !matchedItem.Trusted {
 				setPayloadEventTrust(payload, false, matchedItem.EffectiveUntrustedEvents())
 			}
 		}
-		_, _ = e.store.UpdateDigestItemTriage(matchedItem.ID, TriageDigestUpdate{
-			Status:             DigestStatusInvestigating,
-			SuggestedChannel:   ch.ID,
-			EscalatedChannel:   ch.ID,
-			EscalatedTopicID:   created.ID,
-			TriageNote:         "Opened from briefing reply",
-			ReviewedEventCount: matchedItem.EventCount,
-			ReadSource:         "briefing_reply",
-			DispositionReason:  "user_briefing_reply",
-			NowISO:             formatTimerUTC(time.Now().UTC()),
-		})
+		_, _ = e.store.UpdateBriefingFromTriage(matchedItem.ID, BriefingUpdatePatch{
+			ChannelID:  ch.ID,
+			State:      BriefingStateInvestigating,
+			LiveStatus: "Opened from chat",
+		}, "", "")
 		_ = e.store.LinkBriefingTopic(matchedItem.ID, created.ID)
-		e.updateBriefingWidgetItemState(matchedItem.BriefingMessageID, matchedItem.ID, "opened", ch.ID, created.ID, created.Slug, "")
 		return created, true
 	}
 	return Topic{}, false
@@ -223,18 +197,18 @@ func appendBriefingSeedRefContext(refContext string, store *Store, payload map[s
 	if seedID == "" || store == nil {
 		return refContext
 	}
-	seedItem, err := store.GetDigestItem(seedID)
+	seedItem, err := store.GetBriefingItem(seedID)
 	if err != nil || seedItem == nil {
 		return refContext
 	}
-	seedBlock := "### Matched Briefing Item Context\n" + buildDigestSeedMessage(seedItem)
-	if refContext != "" {
-		return refContext + "\n\n" + seedBlock
+	seedBlock := "### Matched Briefing Item Context\n" + buildBriefingSeedMessage(seedItem)
+	if refContext == "" {
+		return seedBlock
 	}
-	return seedBlock
+	return refContext + "\n\n" + seedBlock
 }
 
-func (e *Engine) splitCompoundPrompt(ctx context.Context, cfg Config, userText string, ongoing []Topic, briefingItems []DigestItem) ([]compoundSplitPart, error) {
+func (e *Engine) splitCompoundPrompt(ctx context.Context, cfg Config, userText string, ongoing []Topic, briefingItems []BriefingItem) ([]compoundSplitPart, error) {
 	model := cmp.Or(cfg.Models.Fast, concreteDefaultChat(cfg))
 	if strings.TrimSpace(model) == "" {
 		return nil, errSplitDispatched
@@ -258,8 +232,8 @@ func (e *Engine) splitCompoundPrompt(ctx context.Context, cfg Config, userText s
 		validIDs[vKey] = true
 		candRows = append(candRows, map[string]string{
 			"id":      vKey,
-			"title":   it.Title,
-			"summary": truncateText(cmp.Or(it.Summary, it.Title), 140),
+			"title":   it.Headline,
+			"summary": truncateText(cmp.Or(it.Summary, it.Headline), 140),
 		})
 	}
 	candJSON, _ := json.Marshal(candRows)
@@ -310,7 +284,7 @@ func (e *Engine) splitCompoundPrompt(ctx context.Context, cfg Config, userText s
 type compoundResolvedPart struct {
 	topic        Topic
 	text         string
-	briefingItem *DigestItem
+	briefingItem *BriefingItem
 }
 
 func (e *Engine) resolveCompoundSplitParts(
@@ -319,13 +293,13 @@ func (e *Engine) resolveCompoundSplitParts(
 	ev InboxEvent,
 	parts []compoundSplitPart,
 	ongoing []Topic,
-	briefingItems []DigestItem,
+	briefingItems []BriefingItem,
 ) []compoundResolvedPart {
 	candByID := make(map[string]Topic, len(ongoing))
 	for _, t := range ongoing {
 		candByID[t.ID] = t
 	}
-	briefingByKey := make(map[string]DigestItem, len(briefingItems))
+	briefingByKey := make(map[string]BriefingItem, len(briefingItems))
 	for _, it := range briefingItems {
 		briefingByKey["triage:"+it.ID] = it
 	}
@@ -343,7 +317,7 @@ func (e *Engine) resolveCompoundSplitParts(
 				continue
 			}
 			if it, ok := briefingByKey[p.TopicID]; ok {
-				if created, err := e.createCompoundTopic(ch, ev, cmp.Or(p.Title, makeInitialTopicTitle(it.Title, cfg.Models.Aliases)), cmp.Or(it.Summary, p.Text), p.Title != ""); err == nil {
+				if created, err := e.createCompoundTopic(ch, ev, cmp.Or(p.Title, makeInitialTopicTitle(it.Headline, cfg.Models.Aliases)), cmp.Or(it.Summary, p.Text), p.Title != ""); err == nil {
 					itCopy := it
 					seenExisting[p.TopicID] = len(resolved)
 					resolved = append(resolved, compoundResolvedPart{topic: created, text: p.Text, briefingItem: &itCopy})
@@ -381,7 +355,7 @@ func (e *Engine) dispatchCompoundSplit(
 	userText string,
 	msgID int64,
 	ongoing []Topic,
-	briefingItems []DigestItem,
+	briefingItems []BriefingItem,
 ) bool {
 	parts, err := e.splitCompoundPrompt(ctx, cfg, userText, ongoing, briefingItems)
 	if err != nil || len(parts) < 2 {
@@ -429,24 +403,17 @@ func (e *Engine) enqueueCompoundSplitChild(
 	trigSource, extID string,
 	fileIDs []string,
 	autoApprove bool,
-	nowISO string,
+	_ string,
 	rp compoundResolvedPart,
 ) (map[string]any, bool) {
 	if rp.briefingItem != nil {
-		_ = e.seedDigestContextOnTopic(ch, rp.topic.ID, rp.briefingItem)
-		_, _ = e.store.UpdateDigestItemTriage(rp.briefingItem.ID, TriageDigestUpdate{
-			Status:             DigestStatusInvestigating,
-			SuggestedChannel:   ch.ID,
-			EscalatedChannel:   ch.ID,
-			EscalatedTopicID:   rp.topic.ID,
-			TriageNote:         "Opened from briefing reply",
-			ReviewedEventCount: rp.briefingItem.EventCount,
-			ReadSource:         "reply_split",
-			DispositionReason:  "user_briefing_reply",
-			NowISO:             nowISO,
-		})
+		_ = e.seedBriefingContextOnTopic(ch, rp.topic.ID, rp.briefingItem)
+		_, _ = e.store.UpdateBriefingFromTriage(rp.briefingItem.ID, BriefingUpdatePatch{
+			ChannelID:  ch.ID,
+			State:      BriefingStateInvestigating,
+			LiveStatus: "Opened from chat",
+		}, "", "")
 		_ = e.store.LinkBriefingTopic(rp.briefingItem.ID, rp.topic.ID)
-		e.updateBriefingWidgetItemState(rp.briefingItem.BriefingMessageID, rp.briefingItem.ID, "opened", ch.ID, rp.topic.ID, rp.topic.Slug, "")
 	}
 	_ = e.store.TouchTopic(rp.topic.ID, truncateText(rp.text, 160), true)
 	childMsg, mErr := e.store.AppendMessage(Message{
@@ -467,7 +434,7 @@ func (e *Engine) enqueueCompoundSplitChild(
 		"content":     rp.text,
 		"source":      trigSource,
 	}
-	if rp.briefingItem != nil && !rp.briefingItem.IsTrusted() {
+	if rp.briefingItem != nil && !rp.briefingItem.Trusted {
 		setPayloadEventTrust(childPayload, false, rp.briefingItem.EffectiveUntrustedEvents())
 	}
 	if extID != "" {

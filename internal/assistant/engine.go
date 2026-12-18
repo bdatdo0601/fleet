@@ -116,8 +116,6 @@ type Engine struct {
 	waitingWatchAlerted      map[string]time.Time
 	certAlerted              map[string]string
 	lastHandoffAt            map[string]time.Time
-	lastStreamLearnAt        time.Time
-	streamLearnFailStreak    int
 	triageMu                 sync.Mutex
 	triageLastSweepAt        time.Time
 	triageRetryCounts        map[string]int
@@ -127,7 +125,6 @@ type Engine struct {
 	briefingQueueMu          sync.Mutex
 	loudPingMu               sync.Mutex
 	recentLoudPings          []time.Time
-	mutesMigrated            bool
 	eventStream              *eventStream
 
 	inboxMu       sync.RWMutex

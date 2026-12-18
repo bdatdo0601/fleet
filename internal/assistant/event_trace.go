@@ -16,7 +16,8 @@ import (
 // EventTraceReport aggregates full provenance for a raw event, digest card, or HITL approval.
 type EventTraceReport struct {
 	RawEvents []events.Event  `json:"raw_events,omitempty"`
-	Digest    *DigestItem     `json:"digest,omitempty"`
+	Digest    *DigestPacket   `json:"digest,omitempty"`
+	Briefing  *BriefingItem   `json:"briefing,omitempty"`
 	Decisions []EventDecision `json:"decisions"`
 	Approvals []Approval      `json:"approvals,omitempty"`
 }
@@ -60,8 +61,13 @@ func (e *Engine) TraceRawEvent(rawEventID int64) (EventTraceReport, error) {
 		}
 	}
 	if digestID != "" {
-		if item, gErr := e.store.GetDigestItem(digestID); gErr == nil && item != nil {
-			rep.Digest = item
+		if pkt, gErr := e.store.GetDigestPacket(digestID); gErr == nil && pkt != nil {
+			rep.Digest = pkt
+			if pkt.BriefingID != "" {
+				if br, bErr := e.store.GetBriefingItem(pkt.BriefingID); bErr == nil && br != nil {
+					rep.Briefing = br
+				}
+			}
 		}
 	}
 	if aprs, aErr := e.store.ListApprovalsByTrace(digestID, rawEventID); aErr == nil && len(aprs) > 0 {
@@ -79,13 +85,18 @@ func (e *Engine) TraceDigest(digestID string) (EventTraceReport, error) {
 	if cleanID == "" {
 		return EventTraceReport{}, newErr("digest_id is required", http.StatusBadRequest)
 	}
-	item, err := e.store.GetDigestItem(cleanID)
+	item, err := e.store.GetDigestPacket(cleanID)
 	if err != nil {
 		return EventTraceReport{}, err
 	}
 	rep := EventTraceReport{
 		Digest:    item,
 		Decisions: []EventDecision{},
+	}
+	if item != nil && item.BriefingID != "" {
+		if br, bErr := e.store.GetBriefingItem(item.BriefingID); bErr == nil && br != nil {
+			rep.Briefing = br
+		}
 	}
 	decisions, dErr := e.store.ListEventDecisionsByDigest(cleanID)
 	if dErr != nil {
@@ -156,6 +167,7 @@ func (e *Engine) TraceApproval(approvalID string) (EventTraceReport, error) {
 	if apr.TriggerDigestID != "" {
 		if digRep, tErr := e.TraceDigest(apr.TriggerDigestID); tErr == nil {
 			rep.Digest = digRep.Digest
+			rep.Briefing = digRep.Briefing
 			rep.RawEvents = digRep.RawEvents
 			rep.Decisions = mergeEventDecisionsOrdered(digRep.Decisions, rep.Decisions)
 		}

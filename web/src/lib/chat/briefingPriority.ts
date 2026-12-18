@@ -1,5 +1,5 @@
-import { getNumberProp, getStringProp, isJsonObject, type JsonValue } from '../decode';
-import type { DigestBrief, LiveBriefingCounts } from '../triageTypes';
+import { getStringProp, isJsonArray, isJsonObject, isString, type JsonValue } from '../decode';
+import type { LiveBriefingCounts, LiveBriefingItem, PacketOpenLoop } from '../triageTypes';
 import type { BadgeVariant } from '../types';
 
 export interface PriorityBadgeInfo {
@@ -116,35 +116,78 @@ export function formatBriefingSummaryText(counts: LiveBriefingCounts) {
   return `Live · ${parts.join(' · ')}`;
 }
 
-export function decodeDigestBrief(raw: JsonValue | undefined) {
-  if (!isJsonObject(raw)) {
-    return undefined;
+export function decodeStringArray(raw: JsonValue | undefined) {
+  if (!isJsonArray(raw)) {
+    return [];
   }
 
-  const situation = getStringProp(raw, 'situation').trim();
-  const task = getStringProp(raw, 'task').trim();
-  const action = getStringProp(raw, 'action').trim();
-  const result = getStringProp(raw, 'result').trim();
-  const currentState = getStringProp(raw, 'current_state').trim();
-  const stateDetail = getStringProp(raw, 'state_detail').trim();
+  return raw.map((v) => (isString(v) ? v.trim() : '')).filter(Boolean);
+}
 
-  if (!(situation || task || action || result || currentState || stateDetail)) {
-    return undefined;
+export function decodeOpenLoops(raw: JsonValue | undefined) {
+  if (!isJsonArray(raw)) {
+    return [];
   }
 
-  const revision = getNumberProp(raw, 'revision', 0);
+  const out: PacketOpenLoop[] = [];
+
+  for (const item of raw) {
+    if (!isJsonObject(item)) {
+      continue;
+    }
+
+    const ask = getStringProp(item, 'ask').trim();
+
+    if (!ask) {
+      continue;
+    }
+
+    out.push({
+      ask,
+      owner: getStringProp(item, 'owner').trim() || 'unclear',
+      by: getStringProp(item, 'by').trim() || undefined,
+    });
+  }
+
+  return out;
+}
+
+export function computeLiveBriefingCounts(
+  items: LiveBriefingItem[],
+  prevCounts?: Partial<LiveBriefingCounts>
+) {
+  let action = 0;
+  let fyi = 0;
+
+  for (const it of items) {
+    const urg = (it.urgency || '').trim().toLowerCase();
+    const sev = (it.severity || '').trim().toLowerCase();
+
+    if (urg === 'action' || sev === 'critical' || sev === 'error' || sev === 'warn') {
+      action += 1;
+    } else {
+      fyi += 1;
+    }
+  }
 
   return {
-    addressed_to: getStringProp(raw, 'addressed_to').trim() || undefined,
-    open_question: getStringProp(raw, 'open_question').trim() || undefined,
-    situation: situation || undefined,
-    task: task || undefined,
-    action: action || undefined,
-    result: result || undefined,
-    current_state: currentState || undefined,
-    state_detail: stateDetail || undefined,
-    model: getStringProp(raw, 'model').trim() || undefined,
-    revision: revision > 0 ? revision : undefined,
-    synthesized_at: getStringProp(raw, 'synthesized_at').trim() || undefined,
-  } satisfies DigestBrief;
+    deferred: prevCounts?.deferred || 0,
+    total: items.length,
+    action,
+    fyi,
+  } satisfies LiveBriefingCounts;
+}
+
+export function briefingSeverityVariant(sev: string) {
+  const clean = sev.trim().toLowerCase();
+
+  if (clean === 'critical' || clean === 'error' || clean === 'high') {
+    return 'danger' satisfies BadgeVariant;
+  }
+
+  if (clean === 'warn' || clean === 'warning' || clean === 'medium') {
+    return 'warn' satisfies BadgeVariant;
+  }
+
+  return 'neutral' satisfies BadgeVariant;
 }

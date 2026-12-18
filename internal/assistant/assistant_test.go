@@ -2697,21 +2697,22 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 		t.Fatalf("expected queued inbox wakeup on general from Triage sweep, got %+v", inbox)
 	}
 
-	// 3. Critical outage escalates to #general, and non-critical repeat respects cooldown.
+	// 3. Infra error enters single-path Digest and escalates on Triage sweep.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		Type: "infra.tls_error", Severity: "error", Source: "tls", Subject: "renew", Title: "TLS renewal failed", Summary: "dns error",
 	})
-	genMsgs, _ := eng.store.ListMessages("general", 10)
-	if len(genMsgs) != 1 || !strings.Contains(genMsgs[0].Content, "TLS renewal failed") {
-		t.Fatalf("expected escalated alert in #general, got %+v", genMsgs)
-	}
-	// Critical TLS error event escalates directly to inbox; repeat with same dedupe is idempotent.
-	eng.HandleBusEvent(t.Context(), events.Event{
-		Type: "infra.tls_error", Severity: "error", Source: "tls", Subject: "renew", Title: "TLS renewal failed", Summary: "dns error",
-	})
+	eng.RunTriageSweep(t.Context(), time.Now(), TriageSweepOptions{Force: true})
 	inboxTLS, _ := eng.store.ListInbox("", 10)
-	if len(inboxTLS) == 0 {
-		t.Fatalf("expected critical infra.tls_error to escalate to inbox")
+	if !slices.ContainsFunc(inboxTLS, func(it InboxEvent) bool {
+		return strings.Contains(it.PayloadJSON, "TLS renewal failed")
+	}) {
+		t.Fatalf("expected infra.tls_error to escalate to inbox via Triage, got %+v", inboxTLS)
+	}
+	topicsGen, _ := eng.store.ListTopics("general", 1, true)
+	if !slices.ContainsFunc(topicsGen, func(tp Topic) bool {
+		return strings.Contains(tp.Title, "TLS renewal failed")
+	}) {
+		t.Fatalf("expected escalated topic in #general, got %+v", topicsGen)
 	}
 
 	// 4. Fleet MCP exposure checks: personal_srv tools listed for personal nodes, secret_srv excluded, vault assistant_only rejected.
@@ -3133,10 +3134,12 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 		t.Fatalf("expected explicit fleet_watch_agent to preserve events with ExplicitEvents=true, got %+v", wExp)
 	}
 
-	// Incoming agent.watch carrying topic_id enqueues directly into origTopic and reopens it.
-	if _, _, err := eng.enqueueEventTurnWithProvenance(t.Context(), events.Event{
+	// Incoming agent.watch carrying topic_id routes through Digest -> Stage 0 Triage into origTopic and reopens it.
+	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:          42,
 		Type:        "agent.watch",
+		Source:      "agents",
+		Actor:       "laptop:antigravity:abc123456789",
 		Subject:     "laptop:antigravity:abc123456789",
 		ChannelHint: "general",
 		Payload: map[string]any{
@@ -3148,9 +3151,7 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 			"name":           "weekly-brag-scan",
 			"new_state":      "idle",
 		},
-	}, "general", "", true, nil, "agent_watch", ActorTypeSystem); err != nil {
-		t.Fatalf("enqueueEventTurnWithProvenance failed: %v", err)
-	}
+	})
 
 	inbox, err := eng.Store().ListInbox("queued", 10)
 	if err != nil || len(inbox) == 0 {
@@ -3662,9 +3663,11 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 	eng.Start(t.Context())
 	defer eng.Stop()
 
-	if _, _, err := eng.enqueueEventTurnWithProvenance(t.Context(), events.Event{
+	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:          99,
 		Type:        "agent.watch",
+		Source:      "agents",
+		Actor:       "laptop:claude:abc1",
 		Subject:     "laptop:claude:abc1",
 		ChannelHint: "general",
 		Payload: map[string]any{
@@ -3677,9 +3680,7 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 			"new_state":      "idle",
 			"last_assistant": "All 8 triage agents are running in the background.",
 		},
-	}, "general", "", true, nil, "agent_watch", ActorTypeSystem); err != nil {
-		t.Fatalf("enqueueEventTurnWithProvenance failed: %v", err)
-	}
+	})
 
 	var gotSilent, gotDelta, gotMsgDone bool
 	deadline := time.After(4 * time.Second)
@@ -3783,7 +3784,7 @@ func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
 		t.Fatalf("expected next_step in handoff prompt, got %s", inbox[0].PayloadJSON)
 	}
 
-	// 2. Immediate follow-on agent.watch idle for the same session is suppressed to avoid double wakeup.
+	// 2. Follow-on agent.watch idle enters single-path Digest -> Triage without legacy ingress suppression (untrusted when origin_trusted omitted).
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:          102,
 		Type:        "agent.watch",
@@ -3798,11 +3799,11 @@ func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
 		},
 	})
 	inbox, _ = eng.Store().ListInbox("queued", 20)
-	if len(inbox) != 1 {
-		t.Fatalf("expected redundant idle watch suppressed after handoff, got %d items: %+v", len(inbox), inbox)
+	if len(inbox) != 2 || inbox[0].Source != "event" {
+		t.Fatalf("expected single-path untrusted agent.watch to route via Triage without ingress drop, got %d items: %+v", len(inbox), inbox)
 	}
 
-	// 3. waiting_question is NOT suppressed even right after handoff.
+	// 3. Trusted waiting_question routes as trusted agent_watch into same topic.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:          103,
 		Type:        "agent.watch",
@@ -3818,8 +3819,8 @@ func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
 		},
 	})
 	inbox, _ = eng.Store().ListInbox("queued", 20)
-	if len(inbox) != 2 || inbox[0].Source != "agent_watch" || inbox[1].Source != "agent_handoff" {
-		t.Fatalf("expected waiting_question NOT suppressed, got %+v", inbox)
+	if len(inbox) != 3 || inbox[0].Source != "agent_watch" || inbox[2].Source != "agent_handoff" {
+		t.Fatalf("expected trusted waiting_question agent_watch turn, got %+v", inbox)
 	}
 }
 

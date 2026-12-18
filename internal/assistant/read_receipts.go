@@ -184,15 +184,6 @@ func (s *Store) RecordReadReceipts(in ReadReceiptInput) (int, []string, error) {
 		); err != nil {
 			return 0, nil, err
 		}
-		// Preserve updated_at so chronological ledger ordering and cursor pagination remain stable.
-		if _, err := tx.Exec(
-			`UPDATE assistant_digest_items
-			 SET read_at = ?, read_source = ?, status = CASE WHEN status = 'open' THEN 'handled' ELSE status END
-			 WHERE id = ? AND read_at = ''`,
-			now, source, id,
-		); err != nil {
-			return 0, nil, err
-		}
 		keys = append(keys, receiptKey("digest", id))
 		recorded++
 	}
@@ -276,11 +267,8 @@ func (s *Store) IsDigestRead(digestID string) bool {
 	defer s.mu.Unlock()
 	var found int
 	err := s.db.QueryRow(
-		`SELECT 1 FROM assistant_read_receipts WHERE kind = 'digest' AND item_id = ?
-		 UNION ALL
-		 SELECT 1 FROM assistant_digest_items WHERE id = ? AND read_at != ''
-		 LIMIT 1`,
-		cleanID, cleanID,
+		`SELECT 1 FROM assistant_read_receipts WHERE kind IN ('digest', 'briefing') AND item_id = ? LIMIT 1`,
+		cleanID,
 	).Scan(&found)
 	return err == nil && found == 1
 }
@@ -346,14 +334,14 @@ func (e *Engine) RecordReadReceipt(in ReadReceiptInput) (int, error) {
 	}
 	e.signalReceiptKeys(keys...)
 	if digestIDs := dedupeNonEmptyStrings(in.DigestIDs); len(digestIDs) > 0 && recorded > 0 {
-		openCount := e.store.CountOpenDigestItems()
+		activeCount := e.store.CountActiveBriefingItems("")
 		e.publishEvent(StreamEvent{
-			Type: "digest_updated",
-			Data: map[string]any{"action": "read", "ids": digestIDs, "open_count": openCount},
+			Type: "briefing_updated",
+			Data: map[string]any{"action": "read", "ids": digestIDs, "active_count": activeCount},
 		})
 		e.publishEvent(StreamEvent{
 			Type: "attention_updated",
-			Data: map[string]any{"kind": "digest", "action": "read", "open_count": openCount},
+			Data: map[string]any{"kind": "briefing", "action": "read", "active_count": activeCount},
 		})
 	}
 	return recorded, nil

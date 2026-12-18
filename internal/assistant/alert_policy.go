@@ -92,10 +92,6 @@ func boolPtrVal(p *bool, fallback bool) bool {
 	return *p
 }
 
-func smartPingGateEnabled(cfg AlertingConfig) bool {
-	return boolPtrVal(cfg.SmartPingGate, true)
-}
-
 func effectiveChannelAlertPolicy(cfg AlertingConfig, channelID string) ChannelAlertPolicy {
 	def := DefaultAlertingConfig().DefaultPolicy
 	out := ChannelAlertPolicy{
@@ -329,19 +325,6 @@ func evaluateNotificationFlowchart(in NotificationEvalInput, authorizedUserID st
 	}
 }
 
-func mapSystem1ChoiceToTurnAlert(choice, gateReason string) *TurnAlertOverride {
-	switch strings.ToLower(strings.TrimSpace(choice)) {
-	case "silent":
-		return &TurnAlertOverride{Level: "silent", Reason: gateReason}
-	case "notify", "channel", "channel_only", "ping":
-		return &TurnAlertOverride{Level: "channel", Reason: gateReason}
-	case "urgent":
-		return &TurnAlertOverride{Level: "urgent", Reason: gateReason}
-	default:
-		return nil
-	}
-}
-
 func isActionableTurnInput(opts turnOptions, content string, widgets []WidgetPayload, explicitOptIn bool) bool {
 	if explicitOptIn ||
 		opts.ProactiveDecision == "suggest" ||
@@ -361,77 +344,12 @@ func isActionableTurnInput(opts turnOptions, content string, widgets []WidgetPay
 	}
 }
 
-func shouldRunSmartPingGate(cfg Config, pol ChannelAlertPolicy, opts turnOptions, hasMatchedJobs, staticAllow bool) bool {
-	if opts.TurnAlert != nil || hasMatchedJobs || opts.NotifyOnDone || opts.CriticalSystemAlert || !staticAllow {
-		return false
-	}
-	if pol.DiscordPing != "smart" || !isProactiveSmartGateSource(opts.TriggerSource) {
-		return false
-	}
-	return shouldRunUnifiedNotifyGate(cfg, pol, opts.TriggerSource, opts.ProactiveDecision, false, false)
-}
-
-func (e *Engine) resolveTurnPresenceState(now time.Time, channelID, topicID string, webViewing bool) (viewingTarget, activeOther bool) {
-	if e != nil && e.hasSubscribers() {
-		viewingTarget, activeOther = e.webPresenceState(now, "message", channelID, topicID)
-	}
-	if webViewing && !viewingTarget && !activeOther {
-		viewingTarget = true
-	}
-	return viewingTarget, activeOther
-}
-
-func applySilentWebMirrorOverride(cfg Config, pol ChannelAlertPolicy, opts turnOptions, turnAlert *TurnAlertOverride, explicitOptIn bool) (*TurnAlertOverride, bool) {
-	isWebTurn := opts.TriggerSource == "web" || opts.TriggerSource == "chat" || opts.TriggerSource == ""
-	if isWebTurn && cfg.Discord.SilentWebMirrors != nil && !*cfg.Discord.SilentWebMirrors &&
-		turnAlert == nil && pol.ChannelNotify == "smart" && pol.DiscordPing != "never" {
-		return &TurnAlertOverride{Level: "channel", Reason: "silent_web_mirrors_off"}, true
-	}
-	return turnAlert, explicitOptIn
-}
-
-func turnBaseAlertReason(opts turnOptions) string {
-	if opts.CriticalSystemAlert {
-		return "critical_system_alert"
-	}
-	return "default"
-}
-
 func (e *Engine) resolveTurnNotifyGate(
-	ctx context.Context,
-	cfg Config,
-	pol ChannelAlertPolicy,
-	channelID string,
+	_ context.Context,
 	opts turnOptions,
-	content string,
-	widgets []WidgetPayload,
-	explicitOptIn, urgent, staticAllow, quietNow, webViewing bool,
-	now time.Time,
 ) (*TurnAlertOverride, string, string) {
-	if !shouldRunSmartPingGate(cfg, pol, opts, false, staticAllow) {
-		if opts.TurnAlert != nil {
-			return opts.TurnAlert, ActorTypeLLM, "set_turn_alert"
-		}
-		return opts.TurnAlert, ActorTypePolicy, "flowchart"
-	}
-	gate := e.evaluateNotificationGateWithJev(ctx, pol, notificationGateInput{
-		Kind:              NotifyKindTurn,
-		ChannelID:         channelID,
-		TopicID:           opts.TopicID,
-		ChannelNotes:      pol.Notes,
-		TriggerSource:     opts.TriggerSource,
-		EventType:         opts.EventType,
-		ProactiveDecision: opts.ProactiveDecision,
-		Title:             extractNotificationHeadline(content),
-		Preview:           content,
-		Actionable:        isActionableTurnInput(opts, content, widgets, explicitOptIn),
-		TimeSensitive:     urgent || opts.TriggerSource == "agent_watch" || opts.TriggerSource == "timer",
-		HasChoices:        hasActionableChoiceWidgets(widgets),
-		QuietHours:        quietNow,
-		WebViewing:        webViewing,
-	}, now)
-	if gate.Choice != "" {
-		return mapSystem1ChoiceToTurnAlert(gate.Choice, gate.Reason), gate.ActorType, gate.ActorID
+	if opts.TurnAlert != nil {
+		return opts.TurnAlert, ActorTypeLLM, "set_turn_alert"
 	}
 	return opts.TurnAlert, ActorTypePolicy, "flowchart"
 }
@@ -457,9 +375,7 @@ func (e *Engine) resolveTurnDiscordDelivery(
 	urgent := opts.ProactiveDecision == "escalate" || opts.CriticalSystemAlert ||
 		(opts.TurnAlert != nil && opts.TurnAlert.Level == "urgent")
 	staticAllow := shouldSendDiscordPingForTurnCore(cfg.Discord, cfg.Events, opts, content, widgets, webViewing, now, true)
-	turnAlert, gateActorType, gateActorID := e.resolveTurnNotifyGate(
-		ctx, cfg, pol, ch.ID, opts, content, widgets, explicitOptIn, urgent, staticAllow, quietNow, webViewing, now,
-	)
+	turnAlert, gateActorType, gateActorID := e.resolveTurnNotifyGate(ctx, opts)
 	viewingTarget, activeOther := e.resolveTurnPresenceState(now, ch.ID, opts.TopicID, webViewing)
 	turnAlert, explicitOptIn = applySilentWebMirrorOverride(cfg, pol, opts, turnAlert, explicitOptIn)
 
@@ -547,22 +463,34 @@ func buildChannelPolicyPatch(args map[string]any) (map[string]any, error) {
 	return pol, nil
 }
 
+func (e *Engine) resolveTurnPresenceState(now time.Time, channelID, topicID string, webViewing bool) (viewingTarget, activeOther bool) {
+	if e != nil && e.hasSubscribers() {
+		viewingTarget, activeOther = e.webPresenceState(now, "message", channelID, topicID)
+	}
+	if webViewing && !viewingTarget && !activeOther {
+		viewingTarget = true
+	}
+	return viewingTarget, activeOther
+}
+
+func applySilentWebMirrorOverride(cfg Config, pol ChannelAlertPolicy, opts turnOptions, turnAlert *TurnAlertOverride, explicitOptIn bool) (*TurnAlertOverride, bool) {
+	isWebTurn := opts.TriggerSource == "web" || opts.TriggerSource == "chat" || opts.TriggerSource == ""
+	if isWebTurn && cfg.Discord.SilentWebMirrors != nil && !*cfg.Discord.SilentWebMirrors &&
+		turnAlert == nil && pol.ChannelNotify == "smart" && pol.DiscordPing != "never" {
+		return &TurnAlertOverride{Level: "channel", Reason: "silent_web_mirrors_off"}, true
+	}
+	return turnAlert, explicitOptIn
+}
+
+func turnBaseAlertReason(opts turnOptions) string {
+	if opts.CriticalSystemAlert {
+		return "critical_system_alert"
+	}
+	return "default"
+}
+
 func buildProactiveAlertPatch(args map[string]any) map[string]any {
 	pro := map[string]any{}
-	if _, has := args["digest_enabled"]; has {
-		pro["digest_enabled"] = boolArg(args, "digest_enabled")
-	}
-	if times, ok := args["digest_times"].([]any); ok {
-		pro["digest_times"] = times
-	} else if timesStr, ok := args["digest_times"].([]string); ok {
-		pro["digest_times"] = timesStr
-	}
-	if _, has := args["digest_ping"]; has {
-		pro["digest_ping"] = boolArg(args, "digest_ping")
-	}
-	if notes, has := args["triage_notes"].(string); has {
-		pro["triage_notes"] = strings.TrimSpace(notes)
-	}
 	if rawStates, has := args["agent_notify_states"]; has {
 		pro["agent_notify_states"] = rawStates
 	}
@@ -602,15 +530,15 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	if rawChannelRoutes, has := args["channel_routes"]; has {
 		ev["channel_routes"] = rawChannelRoutes
 	}
-	if rawIngressRules, has := args["ingress_rules"]; has {
-		ev["ingress_rules"] = rawIngressRules
-	}
 	triagePatch := map[string]any{}
 	if rawTriage, ok := args["triage"].(map[string]any); ok {
 		maps.Copy(triagePatch, rawTriage)
 	}
-	if mp := intArg(args, "max_pending_digests", 0); mp > 0 {
-		triagePatch["max_pending_digests"] = mp
+	if mp := intArg(args, "max_pending_packets", 0); mp > 0 {
+		triagePatch["max_pending_packets"] = mp
+	}
+	if inst, has := args["triage_instructions"].(string); has {
+		triagePatch["triage_instructions"] = strings.TrimSpace(inst)
 	}
 	if len(triagePatch) > 0 {
 		ev["triage"] = triagePatch

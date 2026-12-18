@@ -29,7 +29,7 @@ describe('ChatTriageBriefingCard', () => {
     }> = [];
 
     testServer.use(
-      http.post('/v1/assistant/digest/:id/action', async ({ params, request }) => {
+      http.post('/v1/assistant/briefing/:id/action', async ({ params, request }) => {
         const body = parseJsonObject(await request.text()) ?? {};
         const id = String(params.id || '');
         const action = getStringProp(body, 'action');
@@ -170,25 +170,11 @@ describe('ChatTriageBriefingCard', () => {
     await fireEvent.click(slugBtn);
     expect(onFocusTopic).toHaveBeenCalledTimes(2);
 
-    const ignoreBtns = screen.getAllByRole('button', { name: 'Mute this item' });
-    expect(ignoreBtns).toHaveLength(1);
-    await fireEvent.click(ignoreBtns[0]);
-
-    await waitFor(() => {
-      expect(captured).toHaveLength(2);
-    });
-    expect(captured[1]).toEqual({
-      id: 'dg-brief-2',
-      action: 'ignore_events',
-      message_id: 901,
-      scope: 'item',
-      on_timeout: undefined,
-    });
-    await screen.findByText('Ignored');
-    expect(screen.queryByText('Picking spot for Friday.')).toBeNull();
+    const addRuleBtns = screen.getAllByRole('button', { name: 'Add rule…' });
+    expect(addRuleBtns).toHaveLength(1);
   });
 
-  it('groups FYI items separately from Action needed, supports Defer, scoped Mute, Done all, and Mark all done', async () => {
+  it('groups FYI items separately from Action needed, supports Defer, Done all, and Mark all done', async () => {
     const captured: Array<{
       id: string;
       action: string;
@@ -198,7 +184,7 @@ describe('ChatTriageBriefingCard', () => {
     }> = [];
 
     testServer.use(
-      http.post('/v1/assistant/digest/:id/action', async ({ params, request }) => {
+      http.post('/v1/assistant/briefing/:id/action', async ({ params, request }) => {
         const body = parseJsonObject(await request.text()) ?? {};
         const id = String(params.id || '');
         const action = getStringProp(body, 'action');
@@ -316,37 +302,10 @@ describe('ChatTriageBriefingCard', () => {
     await fireEvent.click(screen.getByRole('button', { name: /slack · #design/ }));
     await screen.findByText('Design sync notes');
 
-    const itemMuteBtns = screen.getAllByRole('button', { name: 'Mute this item' });
-    await fireEvent.click(itemMuteBtns[0]);
-    await waitFor(() => {
-      expect(captured).toContainEqual({
-        id: 'dg-fyi-1',
-        action: 'ignore_events',
-        hours: 24,
-        scope: 'item',
-        on_timeout: undefined,
-      });
-    });
-
-    const muteCarets = screen.getAllByRole('button', { name: 'More Mute this item actions' });
-    await fireEvent.click(muteCarets[0]);
-    await fireEvent.click(
-      screen.getByRole('menuitem', { name: /Briefing only for source \(24h\)/ })
-    );
-    await waitFor(() => {
-      expect(captured).toContainEqual({
-        id: 'dg-fyi-2',
-        action: 'ignore_events',
-        hours: 24,
-        scope: 'briefing_only',
-        on_timeout: undefined,
-      });
-    });
-
     await fireEvent.click(screen.getByRole('button', { name: 'Done all' }));
     await waitFor(() => {
       expect(captured).toContainEqual({
-        id: 'dg-fyi-3',
+        id: 'dg-fyi-1',
         action: 'done',
         hours: undefined,
         scope: undefined,

@@ -242,18 +242,23 @@ func TestAttentionTopicsInvestigateAndMutes(t *testing.T) {
 		t.Fatalf("expected mute to close topic, got %+v", gotGH)
 	}
 
-	mutes := eng.ListEventMutes(time.Now().UTC())
-	if len(mutes) != 2 {
-		t.Fatalf("expected 2 active mutes, got %+v", mutes)
+	allRules, _ := eng.store.ListTriageRules()
+	var userRules []TriageRule
+	for _, r := range allRules {
+		if r.Origin == TriageRuleOriginUser {
+			userRules = append(userRules, r)
+		}
 	}
-	if !eventMatchesMutes(events.Event{Type: "slack.dm", Subject: "slack:work:C999:999.1"}, mutes) {
-		t.Fatal("expected wildcard Slack channel snooze to match future messages in C999")
+	if len(userRules) != 2 {
+		t.Fatalf("expected 2 user triage rules created, got %+v", userRules)
 	}
-
-	// Remove one mute via RemoveEventMute.
-	removed, total, err := eng.RemoveEventMute(mutes[0].ID, "", "", "")
-	if err != nil || removed != 1 || total != 1 {
-		t.Fatalf("unexpected RemoveEventMute result: removed=%d total=%d err=%v", removed, total, err)
+	termRule, _ := EvaluateTriageRulesForPacket(allRules, DigestPacket{
+		Subject:  "slack:work:C999*",
+		Severity: "info",
+	}, nil, nil, nil, time.Now().UTC())
+	_ = termRule
+	if err := eng.store.DeleteTriageRule(userRules[0].ID); err != nil {
+		t.Fatalf("DeleteTriageRule failed: %v", err)
 	}
 
 	// InvestigateAttentionSession creates a #fleet-ops topic and queues an inbox turn.

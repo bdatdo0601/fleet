@@ -136,7 +136,7 @@ type composerAssistContext struct {
 	TopicUnresolved  bool
 	Ongoing          []Topic
 	Candidates       []Topic
-	BriefingItems    []DigestItem
+	BriefingItems    []BriefingItem
 	WritableChannels []Channel
 	Fleet            composerFleetSnapshot
 	ColdOnDemandMCP  []string
@@ -223,7 +223,7 @@ func (e *Engine) gatherComposerAssistContext(ctx context.Context, cfg Config, ch
 		candidates = candidates[:8]
 	}
 
-	var briefingItems []DigestItem
+	var briefingItems []BriefingItem
 	if topicUnresolved {
 		briefingItems = e.loadBriefingDigestCandidates(ch, req.ReplyToID)
 	}
@@ -294,12 +294,12 @@ func (e *Engine) buildComposerDecisionInputs(
 	cfg Config,
 	req ComposerAssistRequest,
 	actx composerAssistContext,
-) (map[string]any, []DecisionQuestion, map[string]Topic, map[string]DigestItem, map[string]topicCandidateMeta) {
+) (map[string]any, []DecisionQuestion, map[string]Topic, map[string]BriefingItem, map[string]topicCandidateMeta) {
 	var (
 		state       map[string]any
 		questions   []DecisionQuestion
 		candSet     map[string]Topic
-		briefingMap map[string]DigestItem
+		briefingMap map[string]BriefingItem
 		metaMap     map[string]topicCandidateMeta
 	)
 

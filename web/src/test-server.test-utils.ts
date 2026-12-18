@@ -1,7 +1,7 @@
 import { HttpResponse, http } from 'msw';
 import { setupServer } from 'msw/node';
 import { afterAll, afterEach, beforeAll } from 'vitest';
-import { getStringProp, type JsonObject, parseJsonObject } from './lib/decode';
+import { type JsonObject, parseJsonObject } from './lib/decode';
 import { createBriefingTestHandlers } from './test-assistant-handlers.test-utils';
 
 export function buildOverviewPayload(isAdmin = true) {
@@ -101,15 +101,6 @@ export function createDefaultHandlers() {
     ),
     http.post('/v1/assistant/inbox/:id/stop', () => HttpResponse.json({ ok: true, stopped: true })),
     ...createBriefingTestHandlers(),
-    http.post('/v1/assistant/digest/:id/action', async ({ params, request }) => {
-      const body = parseJsonObject(await request.text()) ?? {};
-
-      return HttpResponse.json({
-        ok: true,
-        action: getStringProp(body, 'action') || 'done',
-        digest_id: String(params.id || ''),
-      });
-    }),
     http.get('/v1/assistant/triage/status', () =>
       HttpResponse.json({
         enabled: true,
@@ -142,23 +133,7 @@ export function createDefaultHandlers() {
     http.get('/v1/events/dead', () => HttpResponse.json({ dead_events: [] })),
     http.post('/v1/events/dead/:id/replay', () => HttpResponse.json({ ok: true })),
     http.post('/v1/events/dead/:id/discard', () => HttpResponse.json({ ok: true })),
-    http.get('/v1/assistant/stream-prefs', () => HttpResponse.json({ content: '' })),
-    http.put('/v1/assistant/stream-prefs', async ({ request }) => {
-      const body = parseJsonObject(await request.text()) ?? {};
-
-      return HttpResponse.json({
-        ok: true,
-        content: getStringProp(body, 'content'),
-      });
-    }),
-    http.post('/v1/assistant/events/rules/test', () =>
-      HttpResponse.json({
-        ok: true,
-        total_checked: 0,
-        matched_count: 0,
-        samples: [],
-      })
-    ),
+    http.get('/v1/events', () => HttpResponse.json({ events: [] })),
     http.get('/v1/assistant/channels', () =>
       HttpResponse.json({
         channels: [

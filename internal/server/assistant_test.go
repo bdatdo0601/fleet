@@ -902,9 +902,13 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 			t.Fatalf("ApplyNodeEvent flap %s failed: %v", st, err)
 		}
 	}
-	time.Sleep(200 * time.Millisecond)
-	if got := idleWakeups.Load(); got != 1 {
-		t.Fatalf("expected flap idle -> waiting_process -> idle not to re-wake assistant, got %d", got)
+	// Wait briefly for the follow-up flap transition to enter single-path Digest/Triage (no hidden ingress suppression).
+	dlFlap := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dlFlap) && idleWakeups.Load() < 2 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := idleWakeups.Load(); got != 2 {
+		t.Fatalf("expected single-path agent.watch idle flap to route through triage without hidden ingress drops, got %d", got)
 	}
 }
 
@@ -1580,18 +1584,18 @@ func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
 		t.Fatalf("POST topic snooze unexpected: %d %s", st, string(body))
 	}
 	var actRes struct {
-		Rule assistant.EventMuteRule `json:"rule"`
+		Rule assistant.TriageRule `json:"rule"`
 	}
 	_ = json.Unmarshal(body, &actRes)
 	if actRes.Rule.ID == "" {
-		t.Fatalf("expected created mute rule ID, got %s", string(body))
+		t.Fatalf("expected created triage rule ID, got %s", string(body))
 	}
-	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/mutes/"+actRes.Rule.ID, http.MethodDelete, "", nil, "")
-	if st != http.StatusOK || !strings.Contains(string(body), `"removed":1`) {
-		t.Fatalf("DELETE /v1/assistant/mutes/{id} unexpected: %d %s", st, string(body))
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/triage/rules/"+actRes.Rule.ID, http.MethodDelete, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(body), `"ok":true`) {
+		t.Fatalf("DELETE /v1/assistant/triage/rules/{id} unexpected: %d %s", st, string(body))
 	}
 
-	// 5. Managed device gets 403 on all new endpoints.
+	// 5. Managed device gets 403 on all protected endpoints.
 	f.IdentifyOverride = func(string) *registry.Device { return office }
 	for _, tc := range []struct {
 		method string
@@ -1601,7 +1605,9 @@ func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
 		{http.MethodPost, "/v1/assistant/attention/sessions/s1/ack"},
 		{http.MethodPost, "/v1/assistant/attention/sessions/s1/investigate"},
 		{http.MethodPost, "/v1/assistant/attention/topics/t1/action"},
-		{http.MethodDelete, "/v1/assistant/mutes/m1"},
+		{http.MethodGet, "/v1/assistant/triage/rules"},
+		{http.MethodPost, "/v1/assistant/triage/digests/dg1/triage"},
+		{http.MethodDelete, "/v1/assistant/triage/rules/r1"},
 	} {
 		st, _, _ := doRawReq(t, srv.URL+tc.path, tc.method, `{}`, nil, "")
 		if st != http.StatusForbidden {
@@ -2292,139 +2298,80 @@ func TestAssistantAuthGrantsAndHITLPolicyAPI(t *testing.T) {
 	}
 }
 
-func TestDigestLedgerHTTPRoutes(t *testing.T) {
+func TestDigestPacketsAndBriefingHTTPRoutes(t *testing.T) {
 	t.Parallel()
 	_, eng, _, srv, _ := setupTestAssistantServer(t)
 	stStore := eng.Store()
 
-	for _, item := range []assistant.DigestItem{
-		{ID: "dg-http-1", Category: "github", SuggestedChannel: "work", Subject: "github:org/repo#10", Title: "PR #10 opened", Repo: "org/repo", Severity: "info"},
-		{ID: "dg-http-2", Category: "infra", SuggestedChannel: "general", Subject: "host:web-1", Title: "High CPU on web-1", Severity: "warn"},
-		{ID: "dg-http-3", Category: "slack", SuggestedChannel: "work", Subject: "slack:work:C555:1700.1", Title: "Slack thread noise", Severity: "info"},
+	now := time.Now().UTC()
+	var pktIDs []string
+	for idx, spec := range []struct {
+		cat, ch, subj, title, sev string
+	}{
+		{"github", "work", "github:org/repo#10", "PR #10 opened", "info"},
+		{"infra", "general", "host:web-1", "High CPU on web-1", "warn"},
+		{"slack", "work", "slack:work:C555:1700.1", "Slack thread noise", "info"},
 	} {
-		if _, err := stStore.UpsertDigestItem(item); err != nil {
+		pkt, _, err := stStore.AppendEventToDigestPacket(assistant.AppendDigestEventInput{
+			TraceKey: spec.subj, Category: spec.cat, Subject: spec.subj, SuggestedChannel: spec.ch,
+			Title: spec.title, Severity: spec.sev, Trusted: true,
+			SettleTier: assistant.SettleTierConfig{ID: "fast", MaxEventsPerPacket: 10},
+			RawEvent: assistant.DigestRawEvent{
+				RawEventID: int64(200 + idx), EventType: spec.cat + ".event", Source: spec.cat, Title: spec.title, Severity: spec.sev, Trusted: true,
+			},
+			Now: now.Add(-time.Duration(idx) * time.Second),
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
+		pktIDs = append(pktIDs, pkt.ID)
 	}
 
-	// 1. POST /v1/assistant/receipts with digest_ids marks dg-http-1 read.
-	st, _, rawRec := doRawReq(t, srv.URL+"/v1/assistant/receipts", http.MethodPost, `{"source":"web","digest_ids":["dg-http-1"]}`, nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawRec), `"recorded":1`) {
-		t.Fatalf("POST /v1/assistant/receipts digest_ids failed: %d %s", st, string(rawRec))
-	}
-
-	// 2. POST /v1/assistant/digest/{id}/read marks dg-http-2 handled.
-	st, _, rawRead := doRawReq(t, srv.URL+"/v1/assistant/digest/dg-http-2/read", http.MethodPost, `{}`, nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawRead), `"status":"handled"`) {
-		t.Fatalf("POST /v1/assistant/digest/dg-http-2/read failed: %d %s", st, string(rawRead))
-	}
-
-	// 3. GET /v1/assistant/digest?status=handled&limit=1 paginates via next_cursor.
-	st, _, rawPage1 := doRawReq(t, srv.URL+"/v1/assistant/digest?status=handled&limit=1", http.MethodGet, "", nil, "")
+	// 1. GET /v1/assistant/triage/digests paginates collecting packets.
+	st, _, rawPage1 := doRawReq(t, srv.URL+"/v1/assistant/triage/digests?packet_state=collecting&limit=2", http.MethodGet, "", nil, "")
 	if st != http.StatusOK {
-		t.Fatalf("GET /v1/assistant/digest handled page 1 failed: %d %s", st, string(rawPage1))
+		t.Fatalf("GET /v1/assistant/triage/digests page 1 failed: %d %s", st, string(rawPage1))
 	}
 	var page1 assistant.DigestPage
 	if err := json.Unmarshal(rawPage1, &page1); err != nil {
 		t.Fatal(err)
 	}
-	if len(page1.Items) != 1 || !page1.HasMore || page1.NextCursor == "" || page1.HandledCount != 2 || page1.OpenCount != 1 {
-		t.Fatalf("unexpected page1 response: %+v", page1)
+	if len(page1.Items) != 2 || !page1.HasMore || page1.NextCursor == "" || page1.CollectingCount != 3 {
+		t.Fatalf("unexpected digest packet page1: %+v", page1)
 	}
-	st, _, rawPage2 := doRawReq(t, srv.URL+"/v1/assistant/digest?status=handled&limit=1&before="+url.QueryEscape(page1.NextCursor), http.MethodGet, "", nil, "")
+	st, _, rawPage2 := doRawReq(t, srv.URL+"/v1/assistant/triage/digests?packet_state=collecting&limit=2&before="+url.QueryEscape(page1.NextCursor), http.MethodGet, "", nil, "")
 	if st != http.StatusOK {
-		t.Fatalf("GET /v1/assistant/digest handled page 2 failed: %d %s", st, string(rawPage2))
+		t.Fatalf("GET /v1/assistant/triage/digests page 2 failed: %d %s", st, string(rawPage2))
 	}
 	var page2 assistant.DigestPage
-	if err := json.Unmarshal(rawPage2, &page2); err != nil {
-		t.Fatal(err)
-	}
-	if len(page2.Items) != 1 || page2.HasMore || page2.Items[0].ID == page1.Items[0].ID {
-		t.Fatalf("unexpected page2 response: %+v", page2)
+	_ = json.Unmarshal(rawPage2, &page2)
+	if len(page2.Items) != 1 || page2.HasMore {
+		t.Fatalf("unexpected digest packet page2: %+v", page2)
 	}
 
-	// 4. POST /v1/assistant/digest/{id}/unread restores dg-http-1 to open.
-	st, _, rawUnread := doRawReq(t, srv.URL+"/v1/assistant/digest/dg-http-1/unread", http.MethodPost, `{}`, nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawUnread), `"status":"open"`) {
-		t.Fatalf("POST /v1/assistant/digest/dg-http-1/unread failed: %d %s", st, string(rawUnread))
-	}
-	if stStore.CountOpenDigestItems() != 2 {
-		t.Fatalf("expected 2 open items after unread action, got %d", stStore.CountOpenDigestItems())
+	// 2. GET /v1/assistant/triage/digests/{id} returns raw_events.
+	st, _, rawSingle := doRawReq(t, srv.URL+"/v1/assistant/triage/digests/"+pktIDs[0], http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawSingle), pktIDs[0]) {
+		t.Fatalf("GET /v1/assistant/triage/digests/{id} failed: %d %s", st, string(rawSingle))
 	}
 
-	// 5. POST /v1/assistant/digest/{id}/mute with empty body creates mute rule and marks dg-http-3 handled.
-	st, _, rawMute := doRawReq(t, srv.URL+"/v1/assistant/digest/dg-http-3/mute", http.MethodPost, "", nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawMute), `"ok":true`) || !strings.Contains(string(rawMute), `"rule"`) {
-		t.Fatalf("POST /v1/assistant/digest/dg-http-3/mute failed: %d %s", st, string(rawMute))
+	// 3. POST /v1/assistant/triage/digests/{id}/triage seals and triages one packet -> GET /v1/assistant/briefing + /digests.
+	st, _, rawForce := doRawReq(t, srv.URL+"/v1/assistant/triage/digests/"+pktIDs[1]+"/triage", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawForce), `"packet_state":"triaged"`) {
+		t.Fatalf("POST /v1/assistant/triage/digests/{id}/triage failed: %d %s", st, string(rawForce))
 	}
-	if !stStore.IsDigestRead("dg-http-3") {
-		t.Fatal("expected dg-http-3 marked handled after mute")
+	st, _, rawBoard := doRawReq(t, srv.URL+"/v1/assistant/briefing", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawBoard), "High CPU on web-1") {
+		t.Fatalf("GET /v1/assistant/briefing missing triaged item: %d %s", st, string(rawBoard))
 	}
-
-	// 6. POST /v1/assistant/digest/read-all marks remaining open digest items handled.
-	if _, err := stStore.UpsertDigestItem(assistant.DigestItem{
-		ID: "dg-http-4", Category: "github", SuggestedChannel: "general", Subject: "github:org/repo#11", Title: "PR #11 opened", Severity: "info",
-	}); err != nil {
-		t.Fatal(err)
+	var board assistant.LiveBriefingBoard
+	_ = json.Unmarshal(rawBoard, &board)
+	if len(board.Items) != 1 {
+		t.Fatalf("expected 1 briefing item on board, got %+v", board.Items)
 	}
-	st, _, rawReadAll := doRawReq(t, srv.URL+"/v1/assistant/digest/read-all", http.MethodPost, `{}`, nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawReadAll), `"ok":true`) || !strings.Contains(string(rawReadAll), `"marked":2`) {
-		t.Fatalf("POST /v1/assistant/digest/read-all failed: %d %s", st, string(rawReadAll))
-	}
-	if stStore.CountOpenDigestItems() != 0 {
-		t.Fatalf("expected 0 open digest items after read-all, got %d", stStore.CountOpenDigestItems())
-	}
-
-	// 7. Status filters (investigating, handled, noise, all) and /v1/assistant/attention counts reflect canonical ledger.
-	for _, item := range []assistant.DigestItem{
-		{ID: "dg-http-inv", Category: "github", SuggestedChannel: "work", Title: "PR investigating", Status: assistant.DigestStatusInvestigating, ReadSource: "auto_escalate", EscalatedChannel: "work", EscalatedInboxID: 42, DispositionReason: "batch_suggest"},
-		{ID: "dg-http-nse", Category: "github", SuggestedChannel: "general", Subject: "noise:ci:2026-12-09", Title: "CI noise", Status: assistant.DigestStatusNoise, ReadSource: "noise", DispositionReason: "low_salience"},
-	} {
-		if _, err := stStore.UpsertDigestItem(item); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, tc := range []struct {
-		status string
-		wantID string
-	}{
-		{status: "investigating", wantID: "dg-http-inv"},
-		{status: "noise", wantID: "dg-http-nse"},
-	} {
-		st, _, raw := doRawReq(t, srv.URL+"/v1/assistant/digest?status="+tc.status, http.MethodGet, "", nil, "")
-		if st != http.StatusOK {
-			t.Fatalf("GET /v1/assistant/digest?status=%s failed: %d %s", tc.status, st, string(raw))
-		}
-		var page assistant.DigestPage
-		if err := json.Unmarshal(raw, &page); err != nil {
-			t.Fatal(err)
-		}
-		if len(page.Items) != 1 || page.Items[0].ID != tc.wantID || page.InvestigatingCount != 1 || page.HandledCount != 4 || page.NoiseCount != 1 {
-			t.Fatalf("unexpected %s digest page: %+v", tc.status, page)
-		}
-	}
-	st, _, rawAll := doRawReq(t, srv.URL+"/v1/assistant/digest?status=all&limit=20", http.MethodGet, "", nil, "")
-	if st != http.StatusOK {
-		t.Fatalf("GET /v1/assistant/digest?status=all failed: %d %s", st, string(rawAll))
-	}
-	var allPage assistant.DigestPage
-	if err := json.Unmarshal(rawAll, &allPage); err != nil {
-		t.Fatal(err)
-	}
-	if len(allPage.Items) != 6 || allPage.OpenCount != 0 {
-		t.Fatalf("expected 6 total items and 0 open in status=all page, got %+v", allPage)
-	}
-
-	st, _, rawAttn := doRawReq(t, srv.URL+"/v1/assistant/attention", http.MethodGet, "", nil, "")
-	if st != http.StatusOK {
-		t.Fatalf("GET /v1/assistant/attention failed: %d %s", st, string(rawAttn))
-	}
-	var attn assistant.AttentionFeed
-	if err := json.Unmarshal(rawAttn, &attn); err != nil {
-		t.Fatal(err)
-	}
-	if attn.Counts.OpenDigest != 0 || attn.Counts.InvestigatingDigest != 1 || attn.Counts.HandledDigest != 4 || attn.Counts.NoiseDigest != 1 || attn.Counts.Total != 0 {
-		t.Fatalf("unexpected AttentionCounts for canonical ledger: %+v", attn.Counts)
+	st, _, rawLinks := doRawReq(t, srv.URL+"/v1/assistant/briefing/"+board.Items[0].ID+"/digests", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawLinks), pktIDs[1]) {
+		t.Fatalf("GET /v1/assistant/briefing/{id}/digests failed: %d %s", st, string(rawLinks))
 	}
 }
 
@@ -2774,21 +2721,38 @@ func TestTriageAndEventRulesHTTPRoutes(t *testing.T) {
 	f, eng, _, srv, _ := setupTestAssistantServer(t)
 	stStore := eng.Store()
 
-	// Seed an event for rule testing and an open digest item for action/run/trace endpoints.
 	pubEv, _, _ := f.Events.Publish(events.Event{
 		Type: "github.pr.opened", Severity: "info", Source: "github", Subject: "github:org/repo#42", Title: "Open PR #42",
 	})
-	if _, err := stStore.UpsertDigestItem(assistant.DigestItem{
-		ID: "dg-triage-1", Category: "github", SuggestedChannel: "general", Subject: "github:org/repo#42",
-		Title: "PR #42 needs look", Summary: "Check CI", Severity: "info", Status: assistant.DigestStatusOpen,
-	}); err != nil {
+	pkt, _, err := stStore.AppendEventToDigestPacket(assistant.AppendDigestEventInput{
+		TraceKey: "github:org/repo#42", Category: "github", Subject: "github:org/repo#42", SuggestedChannel: "general",
+		Title: "PR #42 needs look", Summary: "Check CI", Severity: "info", Trusted: false,
+		SettleTier: assistant.SettleTierConfig{ID: "immediate", MaxEventsPerPacket: 10},
+		RawEvent: assistant.DigestRawEvent{
+			RawEventID: pubEv.ID, EventType: pubEv.Type, Source: pubEv.Source, Title: pubEv.Title, Severity: pubEv.Severity,
+		},
+		Now: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	br, err := stStore.CreateBriefingItem(assistant.BriefingItem{
+		ID: "br-triage-1", ChannelID: "general", TraceKey: "github:org/repo#42", Category: "github",
+		Subject: "github:org/repo#42", Headline: "PR #42 needs look", Summary: "Check CI",
+		State: assistant.BriefingStateActive, Urgency: "action",
+	}, pkt.ID, assistant.BriefingDigestRoleCreated)
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. GET /v1/assistant/triage/status
+	// 1. GET /v1/assistant/triage/status & /prompt-preview
 	st, _, rawStatus := doRawReq(t, srv.URL+"/v1/assistant/triage/status", http.MethodGet, "", nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawStatus), `"max_pending_digests"`) {
 		t.Fatalf("GET /v1/assistant/triage/status failed: %d %s", st, string(rawStatus))
+	}
+	st, _, rawPrompt := doRawReq(t, srv.URL+"/v1/assistant/triage/prompt-preview", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawPrompt), `"system_prompt"`) {
+		t.Fatalf("GET /v1/assistant/triage/prompt-preview failed: %d %s", st, string(rawPrompt))
 	}
 
 	// 2. GET /v1/assistant/events/decisions and trace endpoints
@@ -2797,11 +2761,15 @@ func TestTriageAndEventRulesHTTPRoutes(t *testing.T) {
 	if st != http.StatusOK || !strings.Contains(string(rawDecs), `"decisions"`) {
 		t.Fatalf("GET /v1/assistant/events/decisions failed: %d %s", st, string(rawDecs))
 	}
+	st, _, rawAllDecs := doRawReq(t, srv.URL+"/v1/assistant/triage/decisions?limit=10", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawAllDecs), `"decisions"`) {
+		t.Fatalf("GET /v1/assistant/triage/decisions failed: %d %s", st, string(rawAllDecs))
+	}
 	st, _, rawEvTrace := doRawReq(t, srv.URL+fmt.Sprintf("/v1/assistant/events/%d/trace", pubEv.ID), http.MethodGet, "", nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawEvTrace), `"decisions"`) {
 		t.Fatalf("GET /v1/assistant/events/{id}/trace failed: %d %s", st, string(rawEvTrace))
 	}
-	st, _, rawDgTrace := doRawReq(t, srv.URL+"/v1/assistant/digest/dg-triage-1/trace", http.MethodGet, "", nil, "")
+	st, _, rawDgTrace := doRawReq(t, srv.URL+"/v1/assistant/digest/"+pkt.ID+"/trace", http.MethodGet, "", nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawDgTrace), `"digest"`) {
 		t.Fatalf("GET /v1/assistant/digest/{id}/trace failed: %d %s", st, string(rawDgTrace))
 	}
@@ -2813,7 +2781,7 @@ func TestTriageAndEventRulesHTTPRoutes(t *testing.T) {
 		HITLReason:      "untrusted_external_effect",
 		HITLRule:        "external_mcp:external=ask",
 		HITLEffectClass: assistant.HITLClassExternalEffect,
-		TriggerDigestID: "dg-triage-1",
+		TriggerDigestID: pkt.ID,
 		TriggerEventIDs: []int64{pubEv.ID},
 	})
 	if err != nil {
@@ -2824,36 +2792,48 @@ func TestTriageAndEventRulesHTTPRoutes(t *testing.T) {
 		t.Fatalf("GET /v1/assistant/approvals/{id}/trace failed: %d %s", st, string(rawAprTrace))
 	}
 
-	// 2. POST /v1/assistant/triage/run
+	// 3. POST /v1/assistant/triage/run & POST /v1/assistant/briefing/{id}/action (open_thread, done)
 	st, _, rawRun := doRawReq(t, srv.URL+"/v1/assistant/triage/run", http.MethodPost, `{"mode":"sweep"}`, nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawRun), `"ok":true`) {
 		t.Fatalf("POST /v1/assistant/triage/run failed: %d %s", st, string(rawRun))
 	}
-
-	// 3. POST /v1/assistant/digest/{id}/action (open_thread, snooze, done)
-	st, _, rawOpen := doRawReq(t, srv.URL+"/v1/assistant/digest/dg-triage-1/action", http.MethodPost, `{"action":"open_thread","channel_id":"general"}`, nil, "")
+	st, _, rawOpen := doRawReq(t, srv.URL+"/v1/assistant/briefing/"+br.ID+"/action", http.MethodPost, `{"action":"open_thread","channel_id":"general"}`, nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawOpen), `"topic_id"`) {
-		t.Fatalf("POST /v1/assistant/digest/dg-triage-1/action failed: %d %s", st, string(rawOpen))
+		t.Fatalf("POST /v1/assistant/briefing/{id}/action failed: %d %s", st, string(rawOpen))
 	}
-	st, _, rawDone := doRawReq(t, srv.URL+"/v1/assistant/digest/dg-triage-1/action", http.MethodPost, `{"action":"done"}`, nil, "")
+	st, _, rawDone := doRawReq(t, srv.URL+"/v1/assistant/digest/"+br.ID+"/action", http.MethodPost, `{"action":"done"}`, nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawDone), `"action":"done"`) {
 		t.Fatalf("POST done action failed: %d %s", st, string(rawDone))
 	}
 
-	// 4. POST /v1/assistant/events/rules/test
-	st, _, rawRuleTest := doRawReq(t, srv.URL+"/v1/assistant/events/rules/test", http.MethodPost, `{"match_query":"source:github","limit":10}`, nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawRuleTest), `"matched_count":1`) {
-		t.Fatalf("POST /v1/assistant/events/rules/test failed: %d %s", st, string(rawRuleTest))
+	// 4. Triage rules CRUD, reorder, reset-builtins, simulate & rule suggestions
+	st, _, rawListRules := doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawListRules), "builtin-critical-system") {
+		t.Fatalf("GET /v1/assistant/triage/rules failed: %d %s", st, string(rawListRules))
 	}
-
-	// 5. GET & PUT /v1/assistant/stream-prefs
-	st, _, rawPutPrefs := doRawReq(t, srv.URL+"/v1/assistant/stream-prefs", http.MethodPut, `{"content":"- Keep CI failures high priority.\n"}`, nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawPutPrefs), `"ok":true`) {
-		t.Fatalf("PUT /v1/assistant/stream-prefs failed: %d %s", st, string(rawPutPrefs))
+	st, _, rawCreateRule := doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodPost, `{"name":"Custom GH","match_expr":"source == \"github\"","action":"noise"}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawCreateRule), `"ok":true`) {
+		t.Fatalf("POST /v1/assistant/triage/rules failed: %d %s", st, string(rawCreateRule))
 	}
-	st, _, rawGetPrefs := doRawReq(t, srv.URL+"/v1/assistant/stream-prefs", http.MethodGet, "", nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawGetPrefs), "Keep CI failures high priority") {
-		t.Fatalf("GET /v1/assistant/stream-prefs failed: %d %s", st, string(rawGetPrefs))
+	st, _, rawRuleSim := doRawReq(t, srv.URL+"/v1/assistant/triage/rules/simulate", http.MethodPost, `{"match_expr":"source == \"github\"","limit":10}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/triage/rules/simulate failed: %d %s", st, string(rawRuleSim))
+	}
+	var simRes struct {
+		MatchCount     int `json:"match_count"`
+		MatchedDigests int `json:"matched_digests"`
+		MatchedEvents  int `json:"matched_events"`
+	}
+	if err := json.Unmarshal(rawRuleSim, &simRes); err != nil || simRes.MatchCount != 3 || simRes.MatchedDigests != 2 || simRes.MatchedEvents != 1 {
+		t.Fatalf("unexpected rule simulate result: %+v raw=%s", simRes, string(rawRuleSim))
+	}
+	st, _, rawReset := doRawReq(t, srv.URL+"/v1/assistant/triage/rules/reset-builtins", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawReset), "builtin-critical-system") {
+		t.Fatalf("POST /v1/assistant/triage/rules/reset-builtins failed: %d %s", st, string(rawReset))
+	}
+	st, _, rawSugs := doRawReq(t, srv.URL+"/v1/assistant/triage/suggestions?status=pending", http.MethodGet, "", nil, "")
+	if st != http.StatusOK || !strings.Contains(string(rawSugs), `"suggestions"`) {
+		t.Fatalf("GET /v1/assistant/triage/suggestions failed: %d %s", st, string(rawSugs))
 	}
 }
 

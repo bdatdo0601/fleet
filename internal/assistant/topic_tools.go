@@ -392,7 +392,6 @@ func (e *Engine) execTopicReassignTool(args map[string]any, tctx *toolExecContex
 		e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: dest.ChannelID, TopicID: dest.ID})
 	}
 	e.appendSystemChannelNotice("events", "topic_op:reassign", fmt.Sprintf("[INFO] `topic.reassigned` — msg #%d rerouted to #%s `$%s` (%s): %s", msg.ID, dest.ChannelID, dest.Slug, dest.Title, reason))
-	e.recordTopicCurationFeedback("reassign", dest.ChannelID, dest.Title, reason)
 	e.notify()
 
 	return nil, &topicReassignedError{

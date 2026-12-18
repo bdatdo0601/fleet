@@ -278,81 +278,6 @@ CREATE TRIGGER IF NOT EXISTS vault_chunks_au AFTER UPDATE OF vault_name, rel_pat
   VALUES (new.id, new.vault_name, new.rel_path, new.heading, new.text);
 END;
 
-CREATE TABLE IF NOT EXISTS assistant_digest_items (
-  id                 TEXT PRIMARY KEY,
-  category           TEXT NOT NULL DEFAULT 'other',
-  suggested_channel  TEXT NOT NULL DEFAULT 'general',
-  subject            TEXT NOT NULL DEFAULT '',
-  title              TEXT NOT NULL,
-  summary            TEXT NOT NULL DEFAULT '',
-  bullets_json       TEXT NOT NULL DEFAULT '[]',
-  event_ids_json     TEXT NOT NULL DEFAULT '[]',
-  event_count        INTEGER NOT NULL DEFAULT 1,
-  session_id         TEXT NOT NULL DEFAULT '',
-  repo               TEXT NOT NULL DEFAULT '',
-  severity               TEXT NOT NULL DEFAULT 'info',
-  status                 TEXT NOT NULL DEFAULT 'open',
-  revision               INTEGER NOT NULL DEFAULT 1,
-  reviewed_revision      INTEGER NOT NULL DEFAULT 0,
-  hold_count             INTEGER NOT NULL DEFAULT 0,
-  read_at                TEXT NOT NULL DEFAULT '',
-  read_source        TEXT NOT NULL DEFAULT '',
-  escalated_channel  TEXT NOT NULL DEFAULT '',
-  escalated_topic_id TEXT NOT NULL DEFAULT '',
-  escalated_inbox_id INTEGER NOT NULL DEFAULT 0,
-  disposition_reason   TEXT NOT NULL DEFAULT '',
-  trusted              INTEGER NOT NULL DEFAULT 1,
-  reviewed_event_count INTEGER NOT NULL DEFAULT 0,
-  last_reviewed_at     TEXT NOT NULL DEFAULT '',
-  hold_until           TEXT NOT NULL DEFAULT '',
-  defer_wait_for       TEXT NOT NULL DEFAULT '',
-  defer_on_timeout     TEXT NOT NULL DEFAULT '',
-  triage_note          TEXT NOT NULL DEFAULT '',
-  briefing_message_id  INTEGER NOT NULL DEFAULT 0,
-  briefing_group_key   TEXT NOT NULL DEFAULT '',
-  briefing_group_label TEXT NOT NULL DEFAULT '',
-  briefing_urgency         TEXT NOT NULL DEFAULT '',
-  briefing_expires_at      TEXT NOT NULL DEFAULT '',
-  briefing_expiry_condition TEXT NOT NULL DEFAULT '',
-  briefing_line            TEXT NOT NULL DEFAULT '',
-  briefing_suggested_action TEXT NOT NULL DEFAULT '',
-  briefing_next_check_at   TEXT NOT NULL DEFAULT '',
-  briefing_check_count     INTEGER NOT NULL DEFAULT 0,
-  briefing_state           TEXT NOT NULL DEFAULT '',
-  priority_score           INTEGER NOT NULL DEFAULT 0,
-  priority_reason          TEXT NOT NULL DEFAULT '',
-  live_status              TEXT NOT NULL DEFAULT '',
-  watch_condition          TEXT NOT NULL DEFAULT '',
-  watch_max_checks         INTEGER NOT NULL DEFAULT 6,
-  bindings_json            TEXT NOT NULL DEFAULT '[]',
-  untrusted_events_json TEXT NOT NULL DEFAULT '[]',
-  external_links_json   TEXT NOT NULL DEFAULT '[]',
-  brief_json           TEXT NOT NULL DEFAULT '',
-  brief_revision       INTEGER NOT NULL DEFAULT 0,
-  triage_tier          TEXT NOT NULL DEFAULT 'fast',
-  first_unreviewed_at  TEXT NOT NULL DEFAULT '',
-  settle_until         TEXT NOT NULL DEFAULT '',
-  created_at           TEXT NOT NULL,
-  updated_at           TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_assistant_digest_status
-  ON assistant_digest_items(status, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_assistant_digest_subject
-  ON assistant_digest_items(status, category, subject);
-
-CREATE TABLE IF NOT EXISTS assistant_stream_feedback (
-  pattern_key         TEXT PRIMARY KEY,
-  category            TEXT NOT NULL DEFAULT '',
-  event_type          TEXT NOT NULL DEFAULT '',
-  escalated_count     INTEGER NOT NULL DEFAULT 0,
-  dismissed_count     INTEGER NOT NULL DEFAULT 0,
-  muted_count         INTEGER NOT NULL DEFAULT 0,
-  preferred_channel   TEXT NOT NULL DEFAULT '',
-  sample_prompts_json TEXT NOT NULL DEFAULT '[]',
-  last_action_at      TEXT NOT NULL,
-  distilled_at        TEXT NOT NULL DEFAULT ''
-);
-
 CREATE TABLE IF NOT EXISTS assistant_custom_tools (
   name             TEXT PRIMARY KEY,
   content_sha256   TEXT NOT NULL,
@@ -484,11 +409,10 @@ func isMissingMetaForReset(err error) bool {
 func runV2SchemaMigrations(db *sql.DB) error {
 	for _, fn := range []func(*sql.DB) error{
 		migrateTopicsSchema,
-		migrateDigestSchema,
-		migrateBriefingLinksAndCleanup,
 		migrateOutboxSchema,
 		migrateRunsSchema,
 		migrateEventDecisionsSchema,
+		migrateV3TriageBriefingReset,
 		migrateVaultChunksTrigger,
 	} {
 		if err := fn(db); err != nil {

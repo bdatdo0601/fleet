@@ -1,10 +1,9 @@
 package assistant
 
 import (
-	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -17,57 +16,93 @@ import (
 	"github.com/bdatdo0601/fleet/internal/events"
 )
 
-func maybeHandleMockDigestSynthesis(w http.ResponseWriter, r *http.Request) bool {
-	bodyBytes, _ := io.ReadAll(r.Body)
-	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-	var req struct {
-		Messages []struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
-		} `json:"messages"`
+func (e *Engine) recordOpenDigest(
+	ctx context.Context,
+	suggestedChannel, subject, title, summary, reason string,
+	evs []events.Event,
+	severity string,
+) (DigestPacket, error) {
+	_ = ctx
+	_ = reason
+	now := time.Now().UTC()
+	cat, repo, sessID, sev := inferDigestCategoryAndMeta(evs)
+	if severity != "" {
+		sev = severity
 	}
-	if err := json.Unmarshal(bodyBytes, &req); err != nil {
-		return false
+	subj, traceKey := resolveDigestBatchSubjectAndTrace(subject, evs)
+	var pkt DigestPacket
+	var err error
+	tier := SettleTierConfig{
+		ID:                 "immediate",
+		Label:              "Test",
+		DebounceSeconds:    0,
+		MaxWaitSeconds:     0,
+		MaxEventsPerPacket: 20,
 	}
-	var payload struct {
-		Task  string           `json:"task"`
-		Items []map[string]any `json:"items"`
-	}
-	for _, m := range req.Messages {
-		if m.Role != "user" {
-			continue
-		}
-		raw := m.Content
-		start := strings.IndexByte(raw, '{')
-		end := strings.LastIndexByte(raw, '}')
-		if start >= 0 && end > start {
-			if err := json.Unmarshal([]byte(raw[start:end+1]), &payload); err == nil && payload.Task == "digest_synthesis" {
-				break
-			}
-		}
-		payload.Task = ""
-	}
-	if payload.Task != "digest_synthesis" {
-		return false
-	}
-	briefs := make([]map[string]any, 0, len(payload.Items))
-	for _, it := range payload.Items {
-		title := strVal(it["title"])
-		summary := strVal(it["summary"])
-		briefs = append(briefs, map[string]any{
-			"id":            strVal(it["id"]),
-			"title":         title,
-			"summary":       summary,
-			"situation":     cmp.Or(summary, title),
-			"current_state": "fyi",
-			"state_detail":  title,
+	if len(evs) == 0 {
+		pkt, _, err = e.store.AppendEventToDigestPacket(AppendDigestEventInput{
+			TraceKey:         traceKey,
+			Category:         cat,
+			Subject:          subj,
+			SuggestedChannel: suggestedChannel,
+			Title:            cmp.Or(title, subject),
+			Summary:          summary,
+			Severity:         sev,
+			Repo:             repo,
+			SessionID:        sessID,
+			Trusted:          true,
+			SettleTier:       tier,
+			Now:              now,
 		})
+		return pkt, err
 	}
-	rawJSON, _ := json.Marshal(map[string]any{"briefs": briefs})
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
-	})
-	return true
+	for i, ev := range evs {
+		t, src := e.evaluateEventTrustWithSource(ev)
+		var untrusted []UntrustedEventRef
+		if !t {
+			untrusted = resolveEventUntrustedRefs(ev, src)
+		}
+		evSev := strings.ToLower(strings.TrimSpace(ev.Severity))
+		if evSev == "" {
+			evSev = sev
+		}
+		rawEv := DigestRawEvent{
+			RawEventID:  ev.ID,
+			EventType:   ev.Type,
+			Source:      ev.Source,
+			Actor:       ev.Actor,
+			Title:       ev.Title,
+			Summary:     ev.Summary,
+			Severity:    evSev,
+			Trusted:     t,
+			TrustSource: src,
+			CreatedAt:   cmp.Or(ev.CreatedAt, formatTimerUTC(now)),
+		}
+		pkt, _, err = e.store.AppendEventToDigestPacket(AppendDigestEventInput{
+			TraceKey:         traceKey,
+			Category:         cat,
+			Subject:          subj,
+			SuggestedChannel: suggestedChannel,
+			Title:            cmp.Or(title, subject, ev.Title),
+			Summary:          cmp.Or(summary, ev.Summary),
+			Severity:         cmp.Or(severity, evSev, sev),
+			Repo:             repo,
+			SessionID:        sessID,
+			Trusted:          t,
+			UntrustedEvents:  untrusted,
+			Bindings: mergeDigestBindings(
+				extractConversationBindingsFromEvents([]events.Event{ev}),
+				extractOpsBindingsFromEvents([]events.Event{ev}),
+			),
+			SettleTier: tier,
+			RawEvent:   rawEv,
+			Now:        now.Add(time.Duration(i) * time.Millisecond),
+		})
+		if err != nil {
+			return pkt, err
+		}
+	}
+	return pkt, nil
 }
 
 func extractTriageMockPayload(r *http.Request) ([]map[string]any, map[string]any) {
@@ -84,14 +119,14 @@ func extractTriageMockPayload(r *http.Request) ([]map[string]any, map[string]any
 			_ = json.Unmarshal([]byte(m.Content), &payload)
 		}
 	}
-	rawCards, _ := payload["cards"].([]any)
-	cards := make([]map[string]any, 0, len(rawCards))
-	for _, rc := range rawCards {
-		if m, ok := rc.(map[string]any); ok {
-			cards = append(cards, m)
+	rawPackets, _ := payload["packets"].([]any)
+	packets := make([]map[string]any, 0, len(rawPackets))
+	for _, rp := range rawPackets {
+		if m, ok := rp.(map[string]any); ok {
+			packets = append(packets, m)
 		}
 	}
-	return cards, payload
+	return packets, payload
 }
 
 func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
@@ -99,21 +134,17 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	var decisionCalls int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-			if maybeHandleMockDigestSynthesis(w, r) {
-				return
-			}
 			decisionCalls++
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
-					"id":          strVal(c["id"]),
-					"action":      "investigate",
-					"channel":     "general",
-					"group_key":   strVal(c["subject"]),
-					"title":       strVal(c["title"]),
-					"summary":     strVal(c["summary"]),
-					"triage_note": "Investigate CI/PR alert",
+					"digest_id": strVal(c["digest_id"]),
+					"action":    "escalate_topic",
+					"channel":   "general",
+					"group_key": strVal(c["subject"]),
+					"headline":  "Investigate CI/PR alert",
+					"summary":   strVal(c["subject"]),
 				})
 			}
 			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -134,15 +165,17 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Triage.FastDebounceSeconds = 30
-	cfg.Events.Triage.FastMaxWaitSeconds = 120
+	cfg.Events.Triage.CompactionMode = CompactionModeOff
+	cfg.Events.Triage.SettleTiers = []SettleTierConfig{{
+		ID: "fast", Label: "Fast", MatchExpr: "true", DebounceSeconds: 30, MaxWaitSeconds: 120, MaxEventsPerPacket: 25,
+	}}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-	// Two GitHub events coalesce deterministically into one Digest card with 0 LLM calls.
+	// Two GitHub events coalesce deterministically into one Digest packet with 0 LLM calls.
 	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 10, Type: "github.pr.review_requested", Severity: "warn", Source: "github",
 		Subject: "github:org/repo#42", Title: "Review requested on PR #42", Summary: "Add event inbox",
@@ -152,20 +185,20 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 		Subject: "github:org/repo#42", Title: "Comment on PR #42", Summary: "Please check TestRouter",
 	}, t0.Add(5*time.Second))
 
-	// Before EDF settle expires, maybeRunTriageSweep waits without calling the LLM.
+	// Before settle expires, maybeRunTriageSweep waits without calling the LLM.
 	eng.maybeRunTriageSweep(t.Context(), t0.Add(10*time.Second))
 	if decisionCalls != 0 {
 		t.Fatalf("expected triage sweep to wait for settle window, got calls=%d", decisionCalls)
 	}
 
-	// After settle window, sweep fires one batched Triage LLM call and enqueues #general investigation turn(s).
+	// After settle window, sweep fires one batched Triage LLM call and enqueues #general turn(s).
 	eng.maybeRunTriageSweep(t.Context(), t0.Add(40*time.Second))
 	if decisionCalls != 1 {
 		t.Fatalf("expected 1 Triage LLM call after settle window, got %d", decisionCalls)
 	}
 	inbox, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox) == 0 || inbox[0].ChannelID != "general" || inbox[0].Source != "event_batch" {
-		t.Fatalf("expected event_batch inbox item in #general, got %+v", inbox)
+	if len(inbox) == 0 || inbox[0].ChannelID != "general" || inbox[0].Source != "event" {
+		t.Fatalf("expected event inbox item in #general, got %+v", inbox)
 	}
 	queuedAfterFirst := len(inbox)
 
@@ -200,6 +233,7 @@ func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
 		Title:        "PR 42 Investigation",
 		Summary:      "Checking github:org/repo#42",
 		Status:       TopicStatusOngoing,
+		GroupKey:     "github:org/repo#42",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -212,37 +246,28 @@ func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
 		Content:      "Investigating github:org/repo#42 CI logs.",
 	})
 
-	if gotTID := eng.resolveEventTopicID(*ch, events.Event{Type: "github.ci.failed", Subject: "github:org/repo#42"}); gotTID != topic.ID {
-		t.Fatalf("expected subject-matched topic %q, got %q", topic.ID, gotTID)
+	if gotTID, _ := eng.validateMatchedTriageTopic("", nil, DigestPacket{TraceKey: "github:org/repo#42", Subject: "github:org/repo#42"}, "", time.Now().UTC()); gotTID != topic.ID {
+		t.Fatalf("expected trace_key/group_key-matched topic %q, got %q", topic.ID, gotTID)
 	}
 
-	// Mute github.push via fleet_events_mute tool and verify matching events are suppressed from pendingBatch.
-	res, err := eng.execEventsMuteTool(map[string]any{
-		"action":  "snooze",
-		"pattern": "github.push",
-		"hours":   4,
-		"reason":  "noisy branch",
-	})
-	if err != nil {
+	// Add temporary noise Triage rule for github.push and verify single-path Digest drops it in Stage 0.
+	if _, err := eng.store.UpsertTriageRule(TriageRule{
+		ID: "user-temp-push-noise", Name: "Mute github.push", Enabled: true, Origin: TriageRuleOriginUser,
+		MatchExpr: `type == "github.push"`, Action: TriageRuleActionNoise,
+		ExpiresAt: time.Now().UTC().Add(4 * time.Hour).Format(time.RFC3339),
+		Reason:    "noisy branch",
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if m, _ := res.(map[string]any); m["status"] != "snoozed" {
-		t.Fatalf("unexpected mute result: %+v", res)
-	}
-
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 50, Type: "github.push", Severity: "info", Subject: "github:org/repo@main",
 	})
-	if pendingLen := eng.store.CountOpenDigestItems(); pendingLen != 0 {
-		t.Fatalf("expected snoozed github.push excluded from open digest, got len=%d", pendingLen)
+	st := eng.RunTriageSweep(t.Context(), time.Now().UTC().Add(time.Minute), TriageSweepOptions{Force: true})
+	if st.NoiseCount < 1 || eng.store.CountPendingDigests() != 0 {
+		t.Fatalf("expected github.push filtered as noise by Stage 0 triage rule, got st=%+v", st)
 	}
-
-	unmuteRes, err := eng.execEventsMuteTool(map[string]any{"action": "unmute", "pattern": "github.push"})
-	if err != nil {
+	if err := eng.store.DeleteTriageRule("user-temp-push-noise"); err != nil {
 		t.Fatal(err)
-	}
-	if m, _ := unmuteRes.(map[string]any); m["removed"] != 1 {
-		t.Fatalf("expected 1 unmuted rule, got %+v", unmuteRes)
 	}
 }
 
@@ -251,9 +276,9 @@ func TestEventAwareDigestAndActionPrompt(t *testing.T) {
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
 
-	// 0 unread events -> skips digest (0 tokens).
-	if _, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now()); ok {
-		t.Fatal("expected digest skipped when 0 unread events exist")
+	sys := BuildTriageSystemPrompt(eng.Config(), eng.Config().Events.Triage)
+	if !strings.Contains(sys, "AVAILABLE ACTIONS PER DIGEST PACKET") || !strings.Contains(sys, "TRUST BOUNDARY") {
+		t.Fatalf("expected structured triage sections in BuildTriageSystemPrompt")
 	}
 
 	// Verify action-biased instructions and output clarity contract are included in system prompt.
@@ -265,26 +290,19 @@ func TestEventAwareDigestAndActionPrompt(t *testing.T) {
 	}
 }
 
-func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
+func TestSinglePathRoutingBuiltinRulesAndFlushSlots(t *testing.T) {
 	t.Parallel()
 	var decisionCalls int
-	nextAction := "hold"
-	nextChannel := "general"
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-			if maybeHandleMockDigestSynthesis(w, r) {
-				return
-			}
 			decisionCalls++
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
-					"id":      strVal(c["id"]),
-					"action":  nextAction,
-					"channel": nextChannel,
-					"title":   strVal(c["title"]),
-					"summary": strVal(c["summary"]),
+					"digest_id": strVal(c["digest_id"]),
+					"action":    "noise",
+					"channel":   "general",
 				})
 			}
 			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -297,153 +315,62 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	}))
 	defer llmSrv.Close()
 
-	deps := &fakeDeps{}
-	eng := openInboxTestEngine(t, deps)
+	eng := openInboxTestEngine(t, &fakeDeps{})
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Proactive.DigestTimes = []string{"08:30", "17:30"}
+	cfg.Events.Triage.CompactionMode = CompactionModeOff
+	on := true
+	cfg.Events.Triage.ScheduledFlushEnabled = &on
+	cfg.Events.Triage.ScheduledFlushTimes = []string{"08:30", "17:30"}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. agent.watch note, waiting_process & default closed go to #events only (no LLM wake);
-	// explicit agent.watch closed (non-stale_timeout) wakes ops; agent.transition closed never wakes chat by default.
-	// 1. agent.watch non-idle & default closed go to noise;
-	// agent.watch idle wakes general/channel; agent.transition closed never wakes chat by default.
+	rules, err := eng.store.ListTriageRules()
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().UTC()
-	for _, tc := range []map[string]any{
-		{"session_id": "s1", "new_state": "note", "summary": "Working"},
-		{"session_id": "s1b", "new_state": "waiting_process", "summary": "Waiting on background task"},
-		{"session_id": "s2", "new_state": "closed", "close_reason": "stale_timeout"},
-		{"session_id": "s2a", "new_state": "closed", "close_reason": "session_end_hook"},
-		{"session_id": "s2s", "new_state": "closed", "close_reason": "stale_timeout", "explicit_watch": true},
-	} {
-		sink, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "agent.watch", Payload: tc}, now)
-		if sink != IngressSinkNoise {
-			t.Fatalf("expected agent.watch %+v -> noise, got %s", tc, sink)
-		}
+
+	// 1. Built-in Stage 0 rules classify agent.handoff/watch -> escalate_topic, closed/routine github/self echoes -> noise.
+	decHandoff, _ := EvaluateTriageRulesForPacket(rules, DigestPacket{ID: "p1", Subject: "s4"}, []DigestRawEvent{{EventType: "agent.handoff"}}, nil, nil, now)
+	if decHandoff == nil || decHandoff.Action != "escalate_topic" {
+		t.Fatalf("expected agent.handoff built-in rule -> escalate_topic, got %+v", decHandoff)
 	}
-	sinkWatchClose, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s2b", "new_state": "closed", "close_reason": "session_end_hook", "explicit_watch": true}}, now)
-	if sinkWatchClose != IngressSinkEscalate {
-		t.Fatalf("expected explicit agent.watch closed -> escalate, got %s", sinkWatchClose)
+	decGHNoise, _ := EvaluateTriageRulesForPacket(rules, DigestPacket{ID: "p2", Category: "github", Subject: "github:org/repo@main"}, []DigestRawEvent{{EventType: "github.push", Source: "github"}}, nil, nil, now)
+	if decGHNoise == nil || decGHNoise.Action != "noise" {
+		t.Fatalf("expected github.push built-in rule -> noise, got %+v", decGHNoise)
 	}
-	sinkDone, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s3", "new_state": "idle"}}, now)
-	if sinkDone != IngressSinkEscalate {
-		t.Fatalf("expected agent.watch idle -> escalate, got %s", sinkDone)
-	}
-	for idx, tc := range []map[string]any{
-		{"session_id": "s-tr-close", "old_state": "idle", "new_state": "closed", "close_reason": "session_end_hook", "last_assistant": "Done"},
-		{"session_id": "s-tr-close2", "old_state": "working", "new_state": "closed", "close_reason": "closed_by_fleet", "summary": "Stopped"},
-		{"session_id": "s-tr-stale", "old_state": "idle", "new_state": "closed", "close_reason": "stale_timeout", "last_assistant": "Old output"},
-	} {
-		ev := events.Event{ID: int64(100 + idx), Type: "agent.transition", Severity: "info", Source: "agents", Subject: strVal(tc["session_id"]), Title: "Agent closed", Payload: tc}
-		if sink, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, ev, now); sink != IngressSinkNoise {
-			t.Fatalf("expected closed agent.transition -> noise, got %s for %+v", sink, tc)
-		}
-		eng.HandleBusEvent(t.Context(), ev)
-	}
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected closed agent.transition events excluded from open digest, got %d", openCnt)
-	}
-	if evMsgs, _ := eng.store.ListMessages("events", 20); len(evMsgs) < 3 {
-		t.Fatalf("expected closed agent.transition events logged to #events, got %d", len(evMsgs))
-	}
-	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
-		t.Fatalf("expected 0 chat inbox wakes for closed agent.transition, got %+v", inbox)
-	}
-	for _, oldSt := range []string{"working", "waiting_permission", "waiting_question"} {
-		evIdle := events.Event{
-			Type:     "agent.transition",
-			Severity: "info",
-			Source:   "agents",
-			Subject:  "s-tr-idle-" + oldSt,
-			Payload:  map[string]any{"session_id": "s-tr-idle-" + oldSt, "old_state": oldSt, "new_state": "idle", "last_assistant": "Finished turn"},
-		}
-		if sink, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, evIdle, now); sink != IngressSinkDigest {
-			t.Fatalf("expected %s -> idle agent.transition -> digest, got %s", oldSt, sink)
-		}
-	}
-	sinkHandoff, chHandoff, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "agent.handoff", ChannelHint: "general", Payload: map[string]any{"session_id": "s4"}}, now)
-	if sinkHandoff != IngressSinkEscalate || chHandoff != "general" {
-		t.Fatalf("expected agent.handoff -> escalate/general, got %s/%s", sinkHandoff, chHandoff)
-	}
-	sinkDeg, chDeg, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "infra.device_degraded", Severity: "warn"}, now)
-	if sinkDeg != IngressSinkDigest || chDeg != "general" {
-		t.Fatalf("expected infra.device_degraded -> digest/general, got %s/%s", sinkDeg, chDeg)
-	}
-	sinkRec, _, _, _, _, _ := eng.decideIngressOutcome(cfg.Events, events.Event{Type: "infra.device_recovered", Severity: "info"}, now)
-	if sinkRec != IngressSinkNoise {
-		t.Fatalf("expected infra.device_recovered -> noise, got %s", sinkRec)
+	decSelfNoise, _ := EvaluateTriageRulesForPacket(rules, DigestPacket{ID: "p3", Category: "slack", Subject: "slack:C1"}, []DigestRawEvent{{EventType: "slack.self", Source: "plugin:slacker"}}, nil, nil, now)
+	if decSelfNoise == nil || decSelfNoise.Action != "noise" {
+		t.Fatalf("expected slack.self built-in rule -> noise, got %+v", decSelfNoise)
 	}
 	if !shouldSendDiscordPingForTurnCore(DiscordConfig{}, EventsConfig{}, turnOptions{TriggerSource: "agent_handoff"}, "", nil, false, time.Now(), false) {
 		t.Fatal("expected shouldSendDiscordPingForTurnCore true for agent_handoff")
 	}
 
-	// 2. slack.self and github.push are static noise -> never enter open digest.
-	eng.HandleBusEvent(t.Context(), events.Event{ID: 1, Type: "slack.self", Severity: "info", Subject: "slack:C1"})
-	eng.HandleBusEvent(t.Context(), events.Event{ID: 2, Type: "github.push", Severity: "info", Subject: "github:org/repo@main"})
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected noise events skipped from open digest, got %d", openCnt)
-	}
-
-	// 3. PR event enters Digest, and handled decision resolves it cleanly without waking chat.
-	nextAction = "handled"
+	// 2. Single-path Event -> Digest collects PR event, and Stage 2 noise decision clears pending packets at 0 wakes.
 	t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:org/repo#3", "PR opened", "", "digest", []events.Event{
 		{ID: 3, Type: "github.pr.opened", Severity: "info", Subject: "github:org/repo#3", Title: "PR opened"},
 	}, "info"); err != nil {
 		t.Fatal(err)
 	}
-	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(15*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
-		t.Fatal("expected forced triage sweep to review open digest item")
+	if st := eng.RunTriageSweep(t.Context(), t0.Add(15*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}); st.NoiseCount == 0 {
+		t.Fatalf("expected triage sweep to close noise packet, got %+v", st)
 	}
 	if decisionCalls != 1 {
-		t.Fatalf("expected 1 Triage call, got %d", decisionCalls)
+		t.Fatalf("expected 1 Stage 2 Triage call, got %d", decisionCalls)
 	}
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected 0 open digest items after handled resolution, got %d", openCnt)
-	}
-	handledDigest, _ := eng.store.ListDigestItems(DigestStatusHandled, "github", "", 10)
-	if len(handledDigest) != 1 || handledDigest[0].Subject != "github:org/repo#3" {
-		t.Fatalf("expected 1 handled digest item after triage, got %+v", handledDigest)
-	}
-	inboxAt3, _ := eng.store.ListInbox("queued", 10)
-	if len(inboxAt3) != 0 {
-		t.Fatalf("expected 0 chat inbox wakes for handled batch, got %d", len(inboxAt3))
+	if eng.store.CountPendingDigests() != 0 {
+		t.Fatalf("expected 0 pending digests after triage noise outcome")
 	}
 
-	// 4. investigate decision wakes #work once and does NOT double-escalate to #general.
-	nextAction = "investigate"
-	nextChannel = "work"
-	if _, err := eng.recordOpenDigest(t.Context(), "work", "github:org/repo#4", "CI failed", "", "digest", []events.Event{
-		{ID: 4, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo#4", Title: "CI failed"},
-	}, "error"); err != nil {
-		t.Fatal(err)
-	}
-	eng.RunTriageSweep(t.Context(), t0.Add(35*time.Minute), TriageSweepOptions{Force: true})
-	genMsgs, _ := eng.store.ListMessages("general", 10)
-	if len(genMsgs) != 0 {
-		t.Fatalf("expected no duplicate #general message on #work investigate, got %+v", genMsgs)
-	}
-
-	// 5. Fixed digest_times slot triggers once per slot.
-	slot1, ok1 := dueDigestSlot(cfg.Events, time.Date(2026, 11, 30, 8, 35, 0, 0, time.UTC), "")
-	if !ok1 || slot1 != "2026-11-30@08:30" {
-		t.Fatalf("expected 08:30 slot due, got ok=%v slot=%q", ok1, slot1)
-	}
-	if _, okRepeat := dueDigestSlot(cfg.Events, time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC), slot1); okRepeat {
-		t.Fatal("expected same digest slot not to repeat")
-	}
-	slot2, ok2 := dueDigestSlot(cfg.Events, time.Date(2026, 11, 30, 17, 30, 0, 0, time.UTC), slot1)
-	if !ok2 || slot2 != "2026-11-30@17:30" {
-		t.Fatalf("expected 17:30 slot due, got ok=%v slot=%q", ok2, slot2)
-	}
-
-	// 6. NO_REPLY is suppressed for timer, event_batch, and handoff turns.
+	// 3. NO_REPLY is suppressed for timer, event_batch, and handoff turns.
 	for _, src := range []string{"agent_watch", "agent_handoff", "event", "event_batch", "timer"} {
 		if !isSilentTurnContent(src, "NO_REPLY") {
 			t.Fatalf("expected NO_REPLY recognized for source %q", src)
@@ -451,23 +378,20 @@ func TestSingleOwnerRoutingNoisyEventsAndDigestSlots(t *testing.T) {
 	}
 }
 
-func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
+func TestSinglePathSettleDelayAndSoloActionableTriage(t *testing.T) {
 	t.Parallel()
 	var decisionCalls int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-			if maybeHandleMockDigestSynthesis(w, r) {
-				return
-			}
 			decisionCalls++
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
-					"id":      strVal(c["id"]),
-					"action":  "investigate",
-					"channel": "general",
-					"title":   strVal(c["title"]),
+					"digest_id": strVal(c["digest_id"]),
+					"action":    "escalate_topic",
+					"channel":   "general",
+					"headline":  "Actionable alert",
 				})
 			}
 			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -487,59 +411,37 @@ func TestNoisyGitHubEventsAndSoloActionableThresholds(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Triage.FastDebounceSeconds = 30
+	cfg.Events.Triage.CompactionMode = CompactionModeOff
+	cfg.Events.Triage.SettleTiers = []SettleTierConfig{{
+		ID: "fast", Label: "Fast", MatchExpr: "true", DebounceSeconds: 30, MaxWaitSeconds: 60, MaxEventsPerPacket: 25,
+	}}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
-	// Non-terminal GitHub CI events and repo-less advisories are noisy -> 0 open digest items.
-	noisy := []events.Event{
-		{Type: "github.workflow_job", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Job queued"},
-		{Type: "github.workflow_run.in_progress", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Run in progress"},
-		{Type: "github.check_run.created", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Check created"},
-		{Type: "github.check_suite.requested", Severity: "info", Source: "github:webhook", Subject: "github:org/repo@main", Title: "Suite requested"},
-		{Type: "github.security_advisory", Severity: "warn", Source: "github:webhook", Title: "Advisory missing repo", Payload: map[string]any{"repo": ""}},
-	}
-	for _, ev := range noisy {
-		stored, _, _ := deps.PublishEvent(ev)
-		eng.HandleBusEvent(t.Context(), stored)
-	}
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected noisy GitHub events skipped from open digest, got %d", openCnt)
-	}
-
-	// Repo-bearing security advisory IS staged in open digest.
-	advStored, _, _ := deps.PublishEvent(events.Event{
-		Type: "github.security_advisory", Severity: "warn", Source: "github:webhook",
-		Subject: "github:org/repo", Title: "Advisory for org/repo", Payload: map[string]any{"repo": "org/repo"},
-	})
-	eng.HandleBusEvent(t.Context(), advStored)
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 1 {
-		t.Fatalf("expected repo-bearing advisory staged in open digest, got %d", openCnt)
-	}
-
-	// Solo slack.dm settles after FastDebounceSeconds and triggers triage sweep.
+	// Single-path ingestion accepts github.workflow_job into collecting packet and Stage 0 filters routine chatter with 0 LLM tokens.
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	eng.handleBusEventAt(t.Context(), events.Event{
+		ID: 80, Type: "github.workflow_job.queued", Severity: "info", Source: "github", Subject: "github:org/repo@main", Title: "Job queued",
+	}, t0)
+	if cnt := eng.store.CountPendingDigests(); cnt != 1 {
+		t.Fatalf("expected single-path event ingress to stage 1 collecting packet with 0 ingress bypasses, got %d", cnt)
+	}
+	stNoise := eng.RunTriageSweep(t.Context(), t0.Add(time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
+	if stNoise.NoiseCount != 1 || decisionCalls != 0 {
+		t.Fatalf("expected built-in GitHub noise rule to drop routine job at 0 LLM calls, st=%+v calls=%d", stNoise, decisionCalls)
+	}
+
+	// Solo slack.dm settles after SettleTier debounce and triggers Stage 2 Triage LLM.
 	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 91, Type: "slack.dm", Severity: "warn", Subject: "slack:D1:1", Title: "Slack DM from teammate",
 		Payload: makeConvPayload("slack", "work", "D1", "im", "", "1", "1", "dm", map[string]any{"is_dm": true}),
-	}, t0)
-	if eng.RunTriageSweep(t.Context(), t0.Add(45*time.Second), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount == 0 {
-		t.Fatal("expected settled solo slack.dm to trigger triage sweep")
+	}, t0.Add(2*time.Minute))
+	if stDM := eng.RunTriageSweep(t.Context(), t0.Add(3*time.Minute), TriageSweepOptions{Mode: "sweep", Force: false}); stDM.InvestigatedCount == 0 {
+		t.Fatalf("expected settled solo slack.dm to trigger Stage 2 triage escalation, got %+v", stDM)
 	}
 	if decisionCalls != 1 {
-		t.Fatalf("expected 1 Triage call for solo slack.dm, got %d", decisionCalls)
-	}
-
-	// Solo github.ci.failed settles and triggers triage sweep as well.
-	eng.handleBusEventAt(t.Context(), events.Event{
-		ID: 92, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo@main", Title: "CI failed on main",
-	}, t0.Add(60*time.Second))
-	if eng.RunTriageSweep(t.Context(), t0.Add(2*time.Minute), TriageSweepOptions{Mode: "sweep", Force: false}).ReviewedCount == 0 {
-		t.Fatal("expected settled solo github.ci.failed to trigger triage sweep")
-	}
-	if decisionCalls != 2 {
-		t.Fatalf("expected 2nd Triage call for solo github.ci.failed, got %d", decisionCalls)
+		t.Fatalf("expected 1 Stage 2 Triage call for solo slack.dm, got %d", decisionCalls)
 	}
 }
 
@@ -633,12 +535,6 @@ func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
 		t.Fatal("expected >24h needs_user topic not blocked from auto-archive")
 	}
 
-	// Digest rollup includes open unacted topics even when 0 unhandled events exist.
-	prompt, _, ok := eng.buildBriefingDigestPrompt(eng.Config(), time.Now())
-	if !ok || !strings.Contains(prompt, "Open Unacted Items") || !strings.Contains(prompt, "Martin Kess DM") {
-		t.Fatalf("expected open topic rollup in digest prompt, got ok=%v prompt=%q", ok, prompt)
-	}
-
 	// User reply clears needs_user=false.
 	if _, _, err := eng.EnqueueUserMessageWithTopic("work", "Handle this now", UserMessageOptions{TopicID: suggestTop.ID}); err != nil {
 		t.Fatal(err)
@@ -681,19 +577,10 @@ func TestEventLogLastAssistantSweepDwellFYISalienceAndMutes(t *testing.T) {
 		t.Fatalf("expected last_assistant excerpt in #events line, got %q", line)
 	}
 
-	// 2. Wildcard subject and actor mute rules.
-	rules := []EventMuteRule{
-		{ID: "m1", Subject: "slack:work:C42*"},
-		{ID: "m2", Pattern: "slack.", Actor: "U_NOISY"},
-	}
-	if !eventMatchesMutes(events.Event{Type: "slack.dm", Subject: "slack:work:C42:100.1"}, rules) {
-		t.Fatal("expected wildcard subject mute to match")
-	}
-	if !eventMatchesMutes(events.Event{Type: "slack.message", Subject: "slack:work:C99:1.1", Actor: "u_noisy"}, rules) {
-		t.Fatal("expected pattern+actor mute to match case-insensitively")
-	}
-	if eventMatchesMutes(events.Event{Type: "github.pr.opened", Subject: "github:org/repo#1", Actor: "u_noisy"}, rules) {
-		t.Fatal("did not expect slack.+actor rule to match github event")
+	// 2. Compiled Triage rule expr evaluation over event packets.
+	dmRule := TriageRule{ID: "r1", Enabled: true, Origin: TriageRuleOriginUser, MatchExpr: `subject startsWith "slack:work:C42"`, Action: TriageRuleActionNoise}
+	if prog, err := CompileTriageRuleExpr(dmRule.MatchExpr); err != nil || !prog.Match(TriageRuleEnv{Type: "slack.dm", Subject: "slack:work:C42:100.1"}, nil) {
+		t.Fatalf("expected compiled triage rule to match wildcard subject prefix (err=%v)", err)
 	}
 
 	// 4. Default dwell is 2m and sweepWaitingAgents includes last_assistant & pending_action.
@@ -749,33 +636,47 @@ func TestUnifiedAgentTransitionTopicMatchingAndTriage(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
 	var decCalls int
-	var lastPayload map[string]any
-	nextAction := "direct_notify"
+	var lastSysPrompt string
+	nextAction := "create_briefing"
 	nextTopicID := ""
 
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
-			if maybeHandleMockDigestSynthesis(w, r) {
-				return
+			var req struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
 			}
-			cards, payload := extractTriageMockPayload(r)
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var sysTxt string
+			var payload map[string]any
+			for _, m := range req.Messages {
+				switch m.Role {
+				case "system":
+					sysTxt = m.Content
+				case "user":
+					_ = json.Unmarshal([]byte(m.Content), &payload)
+				}
+			}
+			rawPkts, _ := payload["packets"].([]any)
 			mu.Lock()
 			decCalls++
-			lastPayload = payload
+			lastSysPrompt = sysTxt
 			act := nextAction
 			tid := nextTopicID
 			mu.Unlock()
-			decs := make([]map[string]any, 0, len(cards))
-			for _, c := range cards {
+			decs := make([]map[string]any, 0, len(rawPkts))
+			for _, rp := range rawPkts {
+				c, _ := rp.(map[string]any)
 				decs = append(decs, map[string]any{
-					"id":               strVal(c["id"]),
+					"digest_id":        strVal(c["digest_id"]),
 					"action":           act,
 					"channel":          "general",
 					"matched_topic_id": tid,
-					"title":            strVal(c["title"]),
-					"summary":          strVal(c["summary"]),
-					"triage_note":      "Agent completion update",
+					"headline":         "Agent completion update",
+					"summary":          strVal(c["subject"]),
 				})
 			}
 			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -794,8 +695,8 @@ func TestUnifiedAgentTransitionTopicMatchingAndTriage(t *testing.T) {
 	cfg.APIKey = "test-key"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Triage.FastDebounceSeconds = 30
-	cfg.Events.Proactive.TriageNotes = "Treat auth-api PR updates as urgent."
+	cfg.Events.Triage.CompactionMode = CompactionModeOff
+	cfg.Events.Triage.TriageInstructions = "Treat auth-api PR updates as urgent."
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -825,73 +726,61 @@ func TestUnifiedAgentTransitionTopicMatchingAndTriage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Completed agent.transition stages directly into open Digest and Triage direct_notify posts to matched open topic authTop.
+	// 1. agent.transition (non-idle or idle) flows through Digest -> Stage 2 Triage with TriageInstructions in system prompt.
 	mu.Lock()
-	nextAction = "direct_notify"
+	nextAction = "create_briefing"
 	nextTopicID = authTop.ID
 	mu.Unlock()
 
 	t0 := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
 	eng.handleBusEventAt(t.Context(), events.Event{
-		ID: 701, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:auth-1",
-		Title: "Agent auth-fix: idle", Summary: "auth-fix (codex on laptop) -> idle",
-		Payload: map[string]any{
-			"origin_trusted": true, "session_id": "laptop:codex:auth-1", "repo": "auth-api",
-			"old_state": "working", "new_state": "idle", "last_assistant": "Implemented refresh token rotation and unit tests pass.",
-		},
+		ID: 701, Type: "agent.idle_notice", Severity: "info", Source: "agents", Subject: "laptop:codex:auth-1",
+		Title: "Agent auth-fix finished", Summary: "Implemented refresh token rotation and unit tests pass.",
+		Payload: map[string]any{"origin_trusted": true, "session_id": "laptop:codex:auth-1", "repo": "auth-api"},
 	}, t0)
 	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(70*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
 		t.Fatal("expected agent completion digest to flush on triage sweep")
 	}
 	mu.Lock()
 	calls1 := decCalls
-	payload1 := lastPayload
+	sys1 := lastSysPrompt
 	mu.Unlock()
-	if calls1 != 1 {
-		t.Fatalf("expected 1 Triage sweep call, got %d", calls1)
-	}
-	if payload1["triage_notes"] != "Treat auth-api PR updates as urgent." {
-		t.Fatalf("expected triage_notes passed to Triage payload, got %+v", payload1["triage_notes"])
+	if calls1 != 1 || !strings.Contains(sys1, "Treat auth-api PR updates as urgent.") {
+		t.Fatalf("expected 1 Triage call with TriageInstructions in system prompt, calls=%d sys=%q", calls1, sys1)
 	}
 
-	// 2. investigate decision escalates to matched open topic authTop.
+	// 2. escalate_topic decision wakes matched open topic authTop.
 	mu.Lock()
-	nextAction = "investigate"
+	nextAction = "escalate_topic"
 	nextTopicID = authTop.ID
 	mu.Unlock()
 	eng.handleBusEventAt(t.Context(), events.Event{
-		ID: 702, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:codex:auth-1",
-		Payload: map[string]any{
-			"origin_trusted": true, "session_id": "laptop:codex:auth-1",
-			"old_state": "working", "new_state": "idle", "last_assistant": "CI failed on lint check.",
-		},
+		ID: 702, Type: "agent.idle_notice", Severity: "warn", Source: "agents", Subject: "laptop:codex:auth-2",
+		Title:   "CI failed on lint check",
+		Payload: map[string]any{"origin_trusted": true, "session_id": "laptop:codex:auth-1"},
 	}, t0.Add(80*time.Second))
-	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(150*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
-		t.Fatal("expected second completion to flush on triage sweep")
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(150*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).InvestigatedCount > 0; !flushed {
+		t.Fatal("expected second event to escalate")
 	}
 	inbox, _ := eng.store.ListInbox("queued", 10)
-	if len(inbox) != 1 || inbox[0].ChannelID != "general" || inbox[0].TopicID != authTop.ID || inbox[0].Source != "event_batch" {
-		t.Fatalf("expected investigate decision to wake #general authTop, got %+v", inbox)
+	if len(inbox) != 1 || inbox[0].ChannelID != "general" || inbox[0].TopicID != authTop.ID {
+		t.Fatalf("expected escalate_topic to wake #general authTop, got %+v", inbox)
 	}
 
-	// 3. handled decision closes digest card silently without waking System-2.
+	// 3. noise decision closes packet silently without waking System-2.
 	mu.Lock()
-	nextAction = "handled"
+	nextAction = "noise"
 	nextTopicID = opsTop.ID
 	mu.Unlock()
 	eng.handleBusEventAt(t.Context(), events.Event{
-		ID: 703, Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:billing-1",
-		Title: "Agent billing: idle",
-		Payload: map[string]any{
-			"origin_trusted": true, "session_id": "laptop:claude:billing-1",
-			"old_state": "working", "new_state": "idle", "summary": "Migration finished cleanly.",
-		},
+		ID: 703, Type: "agent.idle_notice", Severity: "info", Source: "agents", Subject: "laptop:claude:billing-1",
+		Title: "Migration finished cleanly.",
 	}, t0.Add(160*time.Second))
-	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(220*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).ReviewedCount > 0; !flushed {
-		t.Fatal("expected handled batch to flush")
+	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(220*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).NoiseCount > 0; !flushed {
+		t.Fatal("expected noise packet handled")
 	}
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected handled decision to leave 0 open digest items, got %d", openCnt)
+	if eng.store.CountPendingDigests() != 0 {
+		t.Fatalf("expected 0 pending digests remaining")
 	}
 }
 
@@ -920,57 +809,12 @@ func TestAgentNotifyStatesConfigAndRouting(t *testing.T) {
 		t.Fatal("expected invalid agent_notify_states value to fail validation")
 	}
 
-	// 3. Enabling closed/working/waiting_process enables batch + default watch routing,
-	// while stale_timeout stays excluded.
+	// 3. Single-path routing maps target channel via ChannelRoutes + reloads AgentNotifyStates [].
 	cfg := eng.Config()
 	cfg.Events.Proactive.AgentNotifyStates = []string{"idle", "closed", "working", "waiting_process"}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatalf("UpdateConfig custom agent_notify_states failed: %v", err)
 	}
-	live := eng.Config()
-
-	now := time.Now().UTC()
-	closeEv := events.Event{
-		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:c1",
-		Payload: map[string]any{"session_id": "laptop:claude:c1", "old_state": "idle", "new_state": "closed", "close_reason": "session_end_hook", "last_assistant": "Wrapped up."},
-	}
-	if sink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, closeEv, now); sink != IngressSinkDigest {
-		t.Fatalf("expected closed transition -> digest when enabled, got %s", sink)
-	}
-	staleEv := events.Event{
-		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:c2",
-		Payload: map[string]any{"session_id": "laptop:claude:c2", "old_state": "idle", "new_state": "closed", "close_reason": "stale_timeout", "last_assistant": "Old."},
-	}
-	if sink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, staleEv, now); sink != IngressSinkNoise {
-		t.Fatalf("expected stale_timeout transition -> noise, got %s", sink)
-	}
-	for _, st := range []string{"working", "waiting_process"} {
-		ev := events.Event{
-			Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:claude:" + st,
-			Payload: map[string]any{"session_id": "laptop:claude:" + st, "old_state": "idle", "new_state": st, "title": "State " + st},
-		}
-		if sink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, ev, now); sink != IngressSinkDigest {
-			t.Fatalf("expected %s transition -> digest when enabled, got %s", st, sink)
-		}
-		if wSink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": st}}, now); wSink != IngressSinkEscalate {
-			t.Fatalf("expected default agent.watch %s -> escalate when enabled, got %s", st, wSink)
-		}
-	}
-	// waiting_permission was dropped -> dwell error and default watch go to noise; explicit watch still escalates.
-	if sink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, events.Event{
-		Type: "agent.transition", Severity: "error", Source: "assistant_sweep",
-		Payload: map[string]any{"session_id": "s", "new_state": "waiting_permission"},
-	}, now); sink != IngressSinkNoise {
-		t.Fatalf("expected disabled waiting_permission dwell -> noise, got %s", sink)
-	}
-	if wSink, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": "waiting_permission"}}, now); wSink != IngressSinkNoise {
-		t.Fatalf("expected disabled default agent.watch waiting_permission -> noise, got %s", wSink)
-	}
-	if wExp, _, _, _, _, _ := eng.decideIngressOutcome(live.Events, events.Event{Type: "agent.watch", Payload: map[string]any{"session_id": "s", "new_state": "waiting_permission", "explicit_watch": true}}, now); wExp != IngressSinkEscalate {
-		t.Fatalf("expected explicit agent.watch waiting_permission -> escalate even when disabled globally, got %s", wExp)
-	}
-
-	// 4. Empty slice [] persists across assistant.json reload (not reset to defaults).
 	emptyCfg := eng.Config()
 	emptyCfg.Events.Proactive.AgentNotifyStates = []string{}
 	if _, err := eng.UpdateConfig(emptyCfg, false); err != nil {
@@ -988,17 +832,10 @@ func TestAgentNotifyStatesConfigAndRouting(t *testing.T) {
 	if reloaded == nil || len(reloaded) != 0 {
 		t.Fatalf("expected empty agent_notify_states [] to persist across reload, got %#v", reloaded)
 	}
-	if sink, _, _, _, _, _ := eng2.decideIngressOutcome(eng2.Config().Events, events.Event{
-		Type: "agent.transition", Severity: "info", Source: "agents",
-		Payload: map[string]any{"session_id": "s", "old_state": "working", "new_state": "idle", "last_assistant": "Done"},
-	}, now); sink != IngressSinkNoise {
-		t.Fatalf("expected idle transition -> noise when agent_notify_states=[], got %s", sink)
-	}
 }
 
-func TestChannelRoutesValidationAndIngressTarget(t *testing.T) {
+func TestChannelRoutesValidationAndTargetResolution(t *testing.T) {
 	t.Parallel()
-	eng := openInboxTestEngine(t, &fakeDeps{})
 	cfg := DefaultEventsConfig()
 	cfg.ChannelRoutes = []EventChannelRoute{
 		{EventPrefix: "slack.", ChannelID: "work"},
@@ -1009,36 +846,35 @@ func TestChannelRoutesValidationAndIngressTarget(t *testing.T) {
 		t.Fatalf("expected valid config, got %v", err)
 	}
 	norm := normalizeEventsConfig(cfg)
-	now := time.Now().UTC()
 
 	slackEv := events.Event{Type: "slack.mention", Severity: "warn", Source: "slack:socket:purplefish", Subject: "slack:purplefish:C123:1700.1"}
-	if sink, ch, _, _, _, _ := eng.decideIngressOutcome(norm, slackEv, now); sink != IngressSinkDigest || ch != "work" {
-		t.Fatalf("expected slack.mention -> digest/work, got %s/%s", sink, ch)
+	if ch := resolveEventTargetChannel(norm, slackEv); ch != "work" {
+		t.Fatalf("expected slack.mention -> work, got %s", ch)
 	}
 
 	workPR := events.Event{Type: "github.ci.failed", Severity: "error", Source: "github", Subject: "github:purplefish-ai/iron-fillet#15801"}
-	if sink, ch, _, _, _, _ := eng.decideIngressOutcome(norm, workPR, now); sink != IngressSinkDigest || ch != "work" {
-		t.Fatalf("expected iron-fillet PR -> digest/work, got %s/%s", sink, ch)
+	if ch := resolveEventTargetChannel(norm, workPR); ch != "work" {
+		t.Fatalf("expected iron-fillet PR -> work, got %s", ch)
 	}
 
 	workAgent := events.Event{
 		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "mbpppf2:codex:1",
 		Payload: map[string]any{"session_id": "mbpppf2:codex:1", "old_state": "working", "new_state": "idle", "repo": "iron-fillet", "last_assistant": "Done"},
 	}
-	if sink, ch, _, _, _, _ := eng.decideIngressOutcome(norm, workAgent, now); sink != IngressSinkDigest || ch != "work" {
-		t.Fatalf("expected iron-fillet agent -> digest/work, got %s/%s", sink, ch)
+	if ch := resolveEventTargetChannel(norm, workAgent); ch != "work" {
+		t.Fatalf("expected iron-fillet agent -> work, got %s", ch)
 	}
 
 	fleetAgent := events.Event{
 		Type: "agent.transition", Severity: "info", Source: "agents", Subject: "laptop:agy:2",
 		Payload: map[string]any{"session_id": "laptop:agy:2", "old_state": "working", "new_state": "idle", "repo": "fleet", "last_assistant": "Done"},
 	}
-	if sink, ch, _, _, _, _ := eng.decideIngressOutcome(norm, fleetAgent, now); sink != IngressSinkDigest || ch != "fleet-ops" {
-		t.Fatalf("expected fleet agent -> digest/fleet-ops, got %s/%s", sink, ch)
+	if ch := resolveEventTargetChannel(norm, fleetAgent); ch != "fleet-ops" {
+		t.Fatalf("expected fleet agent -> fleet-ops, got %s", ch)
 	}
 
 	hinted := events.Event{Type: "slack.mention", Severity: "warn", ChannelHint: "general", Subject: "slack:purplefish:C123:1700.2"}
-	if _, ch, _, _, _, _ := eng.decideIngressOutcome(norm, hinted, now); ch != "general" {
+	if ch := resolveEventTargetChannel(norm, hinted); ch != "general" {
 		t.Fatalf("expected ChannelHint to override ChannelRoutes, got %q", ch)
 	}
 
@@ -1074,27 +910,24 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
-			if maybeHandleMockDigestSynthesis(w, r) {
-				return
-			}
 			cards, _ := extractTriageMockPayload(r)
 			var subjs []string
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				subj := strVal(c["subject"])
 				subjs = append(subjs, subj)
-				act := "investigate"
-				ch := strVal(c["suggested_channel"])
+				act := "escalate_topic"
+				ch := strVal(c["default_channel"])
 				if strings.Contains(strings.ToLower(subj), "c07tcn6eb6e") {
-					act = "handled"
+					act = "noise"
 				}
 				decs = append(decs, map[string]any{
-					"id":        strVal(c["id"]),
+					"digest_id": strVal(c["digest_id"]),
 					"action":    act,
 					"channel":   ch,
 					"group_key": subj,
-					"title":     strVal(c["title"]),
-					"summary":   strVal(c["summary"]),
+					"headline":  subj,
+					"summary":   subj,
 				})
 			}
 			mu.Lock()
@@ -1180,27 +1013,16 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 		t.Fatalf("expected #general batch payload isolated to GitHub event, got %s", byChannel["general"].PayloadJSON)
 	}
 
-	if pendingLen := eng.store.CountOpenDigestItems(); pendingLen != 0 {
-		t.Fatalf("expected 0 open digest items after handled minor note, got %d", pendingLen)
+	if pendingLen := eng.store.CountPendingDigests(); pendingLen != 0 {
+		t.Fatalf("expected 0 pending digests after triage, got %d", pendingLen)
 	}
-	if handledNotes, _ := eng.store.ListDigestItems(DigestStatusHandled, "", "", 10); len(handledNotes) != 1 {
-		t.Fatalf("expected 1 handled minor note resolved cleanly, got %+v", handledNotes)
+	if handledPage, _ := eng.store.ListDigestPacketsPage(DigestListOptions{Outcome: TriageOutcomeNoise, Limit: 10}); len(handledPage.Items) != 1 {
+		t.Fatalf("expected 1 noise minor note resolved cleanly, got %+v", handledPage.Items)
 	}
 }
 
 func TestIsSpecificTopicSubjectSubstringSafety(t *testing.T) {
 	t.Parallel()
-	for _, reject := range []string{"fleet", "bdatdo0601/fleet", "github:bdatdo0601/fleet", "github:bdatdo0601/fleet@main", "slack:purplefish:C123"} {
-		if isSpecificTopicSubject(reject) {
-			t.Fatalf("expected %q NOT to be treated as specific substring-matchable subject", reject)
-		}
-	}
-	for _, allow := range []string{"github:bdatdo0601/fleet#88", "slack:purplefish:C123:1700.1", "laptop:antigravity:1a1ca166-ec8"} {
-		if !isSpecificTopicSubject(allow) {
-			t.Fatalf("expected %q to be allowed for specific topic matching", allow)
-		}
-	}
-
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	ch, err := eng.store.GetChannel("general")
 	if err != nil || ch == nil {
@@ -1208,30 +1030,21 @@ func TestIsSpecificTopicSubjectSubstringSafety(t *testing.T) {
 	}
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
-		Title: "Unrelated Fleet Release Topic", Status: TopicStatusOngoing,
+		Title: "PR #88 CI Investigation", Status: TopicStatusOngoing,
+		GroupKey: "github:bdatdo0601/fleet#88",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = eng.store.AppendMessage(Message{
-		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, TopicID: top.ID,
-		Role: "assistant", Content: "Checked github:bdatdo0601/fleet release notes.",
-	})
 
-	// Bare repo subject must NOT hijack unrelated topic via substring match.
-	bareEv := events.Event{Type: "github.release", Subject: "github:bdatdo0601/fleet"}
-	if got := eng.resolveEventTopicID(*ch, bareEv); got != "" {
-		t.Fatalf("expected bare repo subject not to hijack topic %q, got %q", top.ID, got)
+	// Bare repo trace/subject must NOT hijack topic bound to github:bdatdo0601/fleet#88.
+	if gotID, _ := eng.validateMatchedTriageTopic("", nil, DigestPacket{TraceKey: "github:bdatdo0601/fleet", Subject: "github:bdatdo0601/fleet"}, "", time.Now().UTC()); gotID != "" {
+		t.Fatalf("expected bare repo trace_key not to match PR #88 topic %q, got %q", top.ID, gotID)
 	}
 
-	// Specific PR subject mentioning #88 DOES match a topic containing github:bdatdo0601/fleet#88.
-	_, _ = eng.store.AppendMessage(Message{
-		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, TopicID: top.ID,
-		Role: "assistant", Content: "Investigating github:bdatdo0601/fleet#88 CI failure.",
-	})
-	prEv := events.Event{Type: "github.ci.failed", Subject: "github:bdatdo0601/fleet#88"}
-	if got := eng.resolveEventTopicID(*ch, prEv); got != top.ID {
-		t.Fatalf("expected specific PR subject to match topic %q, got %q", top.ID, got)
+	// Exact trace key for PR #88 DOES match topic bound to github:bdatdo0601/fleet#88.
+	if gotID, _ := eng.validateMatchedTriageTopic("", nil, DigestPacket{TraceKey: "github:bdatdo0601/fleet#88", Subject: "github:bdatdo0601/fleet#88"}, "", time.Now().UTC()); gotID != top.ID {
+		t.Fatalf("expected exact PR trace_key to match topic %q, got %q", top.ID, gotID)
 	}
 }
 
@@ -1243,12 +1056,11 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
-					"id":          strVal(c["id"]),
-					"action":      "investigate",
-					"channel":     "general",
-					"title":       strVal(c["title"]),
-					"summary":     strVal(c["summary"]),
-					"triage_note": "Critical error escalated",
+					"digest_id": strVal(c["digest_id"]),
+					"action":    "escalate_topic",
+					"channel":   "general",
+					"headline":  strVal(c["subject"]),
+					"summary":   "Critical error escalated",
 				})
 			}
 			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -1295,12 +1107,12 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 	if len(inbox) != 1 {
 		t.Fatalf("expected 1 queued inbox turn preserving priority during quiet hours, got %d (%+v)", len(inbox), inbox)
 	}
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected 0 open digest items when escalated to inbox, got %d", openCnt)
+	if pending := eng.store.CountPendingDigests(); pending != 0 {
+		t.Fatalf("expected 0 pending digests after triage, got %d", pending)
 	}
-	items, _ := eng.store.ListDigestItems(DigestStatusInvestigating, "github", "", 10)
-	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#99" || items[0].EscalatedInboxID <= 0 {
-		t.Fatalf("expected investigating Digest ledger card with inbox ID, got %+v", items)
+	items, _ := eng.store.ListLiveBriefingItems("")
+	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#99" || items[0].State != BriefingStateInvestigating {
+		t.Fatalf("expected investigating Briefing item for PR #99, got %+v", items)
 	}
 }
 
@@ -1312,10 +1124,10 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
-					"id":      strVal(c["id"]),
-					"action":  "investigate",
-					"channel": "general",
-					"title":   strVal(c["title"]),
+					"digest_id": strVal(c["digest_id"]),
+					"action":    "escalate_topic",
+					"channel":   "general",
+					"headline":  strVal(c["subject"]),
 				})
 			}
 			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -1362,37 +1174,32 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 	if len(inbox) != 2 {
 		t.Fatalf("expected both #101 and #102 queued without hourly cap, got %d", len(inbox))
 	}
-	escalatedItems, _ := eng.store.ListDigestItems(DigestStatusInvestigating, "github", "", 10)
-	has101 := slices.ContainsFunc(escalatedItems, func(d DigestItem) bool {
-		return d.Subject == "github:bdatdo0601/fleet#101" && d.EscalatedInboxID > 0
+	escalatedItems, _ := eng.store.ListLiveBriefingItems("")
+	has101 := slices.ContainsFunc(escalatedItems, func(d BriefingItem) bool {
+		return d.Subject == "github:bdatdo0601/fleet#101" && d.State == BriefingStateInvestigating
 	})
-	has102 := slices.ContainsFunc(escalatedItems, func(d DigestItem) bool {
-		return d.Subject == "github:bdatdo0601/fleet#102" && d.EscalatedInboxID > 0
+	has102 := slices.ContainsFunc(escalatedItems, func(d BriefingItem) bool {
+		return d.Subject == "github:bdatdo0601/fleet#102" && d.State == BriefingStateInvestigating
 	})
-	openItems, _ := eng.store.ListDigestItems(DigestStatusOpen, "github", "", 10)
-	if !has101 || !has102 || len(openItems) != 0 {
-		t.Fatalf("expected both #101 and #102 investigating in ledger with 0 open, investigating=%+v open=%+v", escalatedItems, openItems)
+	if !has101 || !has102 || eng.store.CountPendingDigests() != 0 {
+		t.Fatalf("expected both #101 and #102 investigating in briefing board with 0 pending digests, got %+v", escalatedItems)
 	}
 }
 
 func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing.T) {
 	t.Parallel()
-	nextAction := "investigate"
+	nextAction := "escalate_topic"
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
-				title := "Triage PR Summary"
-				if nextAction == "investigate" {
-					title = strVal(c["title"])
-				}
 				decs = append(decs, map[string]any{
-					"id":      strVal(c["id"]),
-					"action":  nextAction,
-					"channel": "general",
-					"title":   title,
-					"summary": "Compact triage summary.",
+					"digest_id": strVal(c["digest_id"]),
+					"action":    nextAction,
+					"channel":   "general",
+					"headline":  "Triage PR Summary",
+					"summary":   "Compact triage summary.",
 				})
 			}
 			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -1434,15 +1241,15 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 	if len(inbox1) != 1 {
 		t.Fatalf("expected 1 queued inbox turn when Triage flagged investigate, got %d", len(inbox1))
 	}
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected 0 open digest items when #104 escalated to inbox, got %d", openCnt)
+	if eng.store.CountPendingDigests() != 0 {
+		t.Fatalf("expected 0 pending digests when #104 escalated to inbox")
 	}
-	items1, _ := eng.store.ListDigestItems(DigestStatusInvestigating, "github", "", 10)
-	if len(items1) != 1 || items1[0].Subject != "github:bdatdo0601/fleet#104" || items1[0].EscalatedInboxID <= 0 {
-		t.Fatalf("expected 1 investigating ledger item for #104, got %+v", items1)
+	items1, _ := eng.store.ListLiveBriefingItems("")
+	if len(items1) != 1 || items1[0].Subject != "github:bdatdo0601/fleet#104" || items1[0].State != BriefingStateInvestigating {
+		t.Fatalf("expected 1 investigating briefing item for #104, got %+v", items1)
 	}
 
-	nextAction = "handled"
+	nextAction = "create_briefing"
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:       922,
 		Type:     "github.pr.merged",
@@ -1458,20 +1265,20 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 	}
 	inbox2, _ := eng.store.ListInbox("queued", 10)
 	if len(inbox2) != 1 {
-		t.Fatalf("expected no new inbox turn for github.pr.merged with handled, got %d", len(inbox2))
+		t.Fatalf("expected no new inbox turn for github.pr.merged create_briefing, got %d", len(inbox2))
 	}
-	items2, _ := eng.store.ListDigestItems(DigestStatusHandled, "github", "", 10)
-	has105 := slices.ContainsFunc(items2, func(d DigestItem) bool {
-		return d.Subject == "github:bdatdo0601/fleet#105" && d.Title == "Triage PR Summary"
+	items2, _ := eng.store.ListLiveBriefingItems("")
+	has105 := slices.ContainsFunc(items2, func(d BriefingItem) bool {
+		return d.Subject == "github:bdatdo0601/fleet#105" && d.Headline == "Triage PR Summary"
 	})
 	if !has105 {
-		t.Fatalf("expected Triage-summarized Digest item for #105 merged PR, got %+v", items2)
+		t.Fatalf("expected Triage-summarized Briefing item for #105 merged PR, got %+v", items2)
 	}
 }
 
 func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 	t.Parallel()
-	nextAction := "direct_notify"
+	nextAction := "escalate_topic"
 	var doneID string
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
@@ -1479,12 +1286,11 @@ func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
-					"id":               strVal(c["id"]),
+					"digest_id":        strVal(c["digest_id"]),
 					"action":           nextAction,
 					"channel":          "general",
 					"matched_topic_id": doneID,
-					"title":            strVal(c["title"]),
-					"summary":          strVal(c["summary"]),
+					"headline":         strVal(c["subject"]),
 				})
 			}
 			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -1539,11 +1345,11 @@ func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 		t.Fatal(err)
 	}
 	if reloaded.Status != TopicStatusOngoing {
-		t.Fatalf("expected direct_notify to reopen recent (<24h) done topic, got status=%q", reloaded.Status)
+		t.Fatalf("expected escalate_topic to reopen recent (<24h) done topic, got status=%q", reloaded.Status)
 	}
-	msgs, _ := eng.store.ListMessagesByTopic("general", doneTop.ID, 10)
-	if len(msgs) != 2 {
-		t.Fatalf("expected direct_notify to append message to reopened recent done topic, got %d", len(msgs))
+	inboxItems, _ := eng.store.ListInbox("", 20)
+	if !slices.ContainsFunc(inboxItems, func(it InboxEvent) bool { return it.TopicID == doneTop.ID }) {
+		t.Fatalf("expected escalate_topic to enqueue turn on reopened recent done topic %s, got %+v", doneTop.ID, inboxItems)
 	}
 
 	// Stale done topic (>24h old) must NOT be reopened or appended to.
@@ -1570,7 +1376,7 @@ func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 	}
 	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET status = 'done', updated_at = ? WHERE id = ?`, oldISO, staleDone.ID)
 
-	nextAction = "investigate"
+	nextAction = "escalate_topic"
 	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:bdatdo0601/fleet#110", "PR #110 followup", "", "github", []events.Event{{
 		ID: 1202, Type: "github.pr.comment", Subject: "github:bdatdo0601/fleet#110", Title: "PR #110 comment",
 	}}, "warn"); err != nil {
@@ -1580,11 +1386,11 @@ func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 
 	reloadedStale, _ := eng.store.GetTopic(staleDone.ID)
 	if reloadedStale.Status != TopicStatusDone {
-		t.Fatalf("expected investigate not to reopen stale (>24h) done topic, got status=%q", reloadedStale.Status)
+		t.Fatalf("expected escalate_topic not to reopen stale (>24h) done topic, got status=%q", reloadedStale.Status)
 	}
-	msgs, _ = eng.store.ListMessagesByTopic("general", staleDone.ID, 10)
+	msgs, _ := eng.store.ListMessagesByTopic("general", staleDone.ID, 10)
 	if len(msgs) != 1 {
-		t.Fatalf("expected investigate not to append messages to stale done topic, got %d", len(msgs))
+		t.Fatalf("expected escalate_topic not to append messages to stale done topic, got %d", len(msgs))
 	}
 }
 
@@ -1614,21 +1420,13 @@ func TestExplicitChannelRouteIsolatesFuzzyTopicCandidatesAndPreservesBindings(t 
 		Title:   "Slack message in C0AMXGAV47L",
 		Payload: makeConvPayload("slack", "purplefish", "C0AMXGAV47L", "channel", "", "1796825614.346509", "1796825614.346509", "message", nil),
 	}}
-	candMap, _ := eng.loadCandidateOpenTopics(10, explicitEventTargetChannel(eng.Config().Events, slackBatch[0]))
-	if len(candMap) != 0 {
-		t.Fatalf("expected slack.* routed to #work not to see #general fuzzy candidates, got candMap=%+v", candMap)
+	if ch := explicitEventTargetChannel(eng.Config().Events, slackBatch[0]); ch != "work" {
+		t.Fatalf("expected slack.* routed to #work, got %q", ch)
 	}
-
-	// Unrouted event still sees cross-channel fuzzy candidates.
-	unrouted := []events.Event{{
-		ID:      1302,
-		Type:    "agent.transition",
-		Subject: "laptop:antigravity:abc",
-		Title:   "Agent abc idle",
-	}}
-	candUnrouted, _ := eng.loadCandidateOpenTopics(10, explicitEventTargetChannel(eng.Config().Events, unrouted[0]))
-	if _, ok := candUnrouted[genTop.ID]; !ok {
-		t.Fatalf("expected unrouted event to see #general ongoing candidate, got %+v", candUnrouted)
+	if ch := explicitEventTargetChannel(eng.Config().Events, events.Event{
+		Type: "agent.transition", Subject: "laptop:antigravity:abc", Title: "Agent abc idle",
+	}); ch != "" {
+		t.Fatalf("expected unrouted event to return empty explicit channel, got %q", ch)
 	}
 
 	// Deterministic bound Slack thread still resolves cross-channel.
@@ -1676,9 +1474,10 @@ func TestAppendSilentTopicNoteDedupeAndCleanEventTopicTitles(t *testing.T) {
 		t.Fatal("expected forced 1-message autonomous topic to qualify for title refinement")
 	}
 	ch, _ := eng.store.GetChannel("general")
+	topTitle, topSummary := buildDeterministicDigestSummary([]events.Event{{Type: "github.pr.opened", Title: "PR #109 opened (bdatdo0601/fleet)"}}, "PR #109 opened (bdatdo0601/fleet)", "")
 	payload := map[string]any{
-		"topic_title":   buildEventTopicTitle([]events.Event{{Type: "github.pr.opened", Title: "PR #109 opened (bdatdo0601/fleet)"}}),
-		"topic_summary": buildEventTopicSummary([]events.Event{{Type: "github.pr.opened", Title: "PR #109 opened (bdatdo0601/fleet)"}}),
+		"topic_title":   topTitle,
+		"topic_summary": topSummary,
 	}
 	tid, title, _ := eng.resolveChatOrNonChatTopic(t.Context(), eng.Config(), *ch, InboxEvent{Source: "event_batch"}, payload, "Proactive Event Batch (1 events)", 0)
 	if tid == "" || strings.Contains(title, "[event_batch]") || strings.Contains(title, "Proactive Event Batch") {
@@ -1702,17 +1501,14 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
-			if maybeHandleMockDigestSynthesis(w, r) {
-				return
-			}
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
-					"id":      strVal(c["id"]),
-					"action":  "investigate",
-					"channel": "general",
-					"title":   strVal(c["title"]),
+					"digest_id": strVal(c["digest_id"]),
+					"action":    "escalate_topic",
+					"channel":   "general",
+					"headline":  strVal(c["subject"]),
 				})
 			}
 			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -1797,11 +1593,11 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
-					"id":               strVal(c["id"]),
-					"action":           "investigate",
+					"digest_id":        strVal(c["digest_id"]),
+					"action":           "escalate_topic",
 					"channel":          "work",
 					"matched_topic_id": topID,
-					"title":            strVal(c["title"]),
+					"headline":         strVal(c["subject"]),
 				})
 			}
 			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -1873,51 +1669,26 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 		}
 	}
 	if !hasTrusted || !hasUntrusted {
-		t.Fatalf("expected separate trusted and untrusted turns, got %+v", inbox)
+		t.Fatalf("expected strict trust isolation across inbox turns, got %+v", inbox)
 	}
 }
 
-func TestNoisyGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
+func TestGitHubReleasesAndFallbackDecisionDefaults(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	for _, action := range []string{"created", "edited", "released", "deleted", "published"} {
-		ev := events.Event{
-			ID:       int64(2100 + len(action)),
-			Type:     "github.release",
-			Severity: "info",
-			Source:   "github:webhook",
-			Subject:  "github:bdatdo0601/fleet",
-			Title:    "GitHub release " + action,
-			Payload:  map[string]any{"action": action, "repo": "bdatdo0601/fleet"},
-		}
-		if action != "published" && !isNoisyGitHubEvent(ev) {
-			t.Fatalf("expected github.release (%s) flagged as noisy", action)
-		}
-		if action == "published" && isNoisyGitHubEvent(ev) {
-			t.Fatalf("expected github.release (published) not flagged as noisy")
-		}
-		if action != "published" {
-			eng.HandleBusEvent(t.Context(), ev)
-		}
+	decInfo := buildDeterministicFallbackDecision(stage2LLMRequestPacket{Packet: DigestPacket{ID: "info-1", Severity: "info"}}, DefaultEventTriageConfig())
+	decWarn := buildDeterministicFallbackDecision(stage2LLMRequestPacket{Packet: DigestPacket{ID: "warn-1", Severity: "warn"}}, DefaultEventTriageConfig())
+	decErr := buildDeterministicFallbackDecision(stage2LLMRequestPacket{Packet: DigestPacket{ID: "err-1", Severity: "error"}}, DefaultEventTriageConfig())
+	if decInfo.Decision.Action != "create_briefing" || decInfo.Decision.Urgency != "fyi" {
+		t.Fatalf("expected offline fallback for info to create FYI briefing, got %+v", decInfo.Decision)
 	}
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected github.release burst not to enter open digest, got %d", openCnt)
+	if decWarn.Decision.Action != "create_briefing" || decWarn.Decision.Urgency != "action" {
+		t.Fatalf("expected offline fallback for warn to create action briefing, got %+v", decWarn.Decision)
 	}
-
-	decs := fallbackTriageDecisions([]DigestItem{
-		{ID: "info-1", Severity: "info"},
-		{ID: "warn-1", Severity: "warn"},
-		{ID: "err-1", Severity: "error"},
-	})
-	if decs["info-1"].Action != "review" {
-		t.Fatalf("expected offline fallback for info to request review, got %q", decs["info-1"].Action)
+	if decErr.Decision.Action != "escalate_topic" {
+		t.Fatalf("expected offline fallback for error to escalate_topic, got %+v", decErr.Decision)
 	}
-	if decs["warn-1"].Action != "direct_notify" {
-		t.Fatalf("expected offline fallback for warn to be direct_notify, got %q", decs["warn-1"].Action)
-	}
-	if decs["err-1"].Action != "investigate" {
-		t.Fatalf("expected offline fallback for error to be investigate, got %q", decs["err-1"].Action)
-	}
+	_ = eng
 }
 
 func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
@@ -1931,17 +1702,14 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
-			if maybeHandleMockDigestSynthesis(w, r) {
-				return
-			}
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
-					"id":      strVal(c["id"]),
-					"action":  "investigate",
-					"channel": "general",
-					"title":   strVal(c["title"]),
+					"digest_id": strVal(c["digest_id"]),
+					"action":    "escalate_topic",
+					"channel":   "general",
+					"headline":  strVal(c["subject"]),
 				})
 			}
 			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -2006,24 +1774,17 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 	}
 }
 
-func TestBigBoiGitHubEventsTriageAndNotifyMatching(t *testing.T) {
+func TestBigBoiGitHubEventsCategoryAndSettleTier(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	wfEv := events.Event{Type: "bigboi.github.workflow_job", Severity: "info", Source: "github"}
-	if !isNoisyGitHubEvent(wfEv) {
-		t.Fatal("expected bigboi.github.workflow_job to be treated as noisy GitHub event")
-	}
-
 	prEv := events.Event{Type: "bigboi.github.pr.merged", Severity: "info", Source: "plugin:big-boi"}
-	sink, _, _, _, _, _ := eng.decideIngressOutcome(eng.Config().Events, prEv, time.Now().UTC())
-	if sink != IngressSinkDigest {
-		t.Fatalf("expected bigboi.github.pr.merged -> digest, got %s", sink)
-	}
 	cat, _, _, _ := inferDigestCategoryAndMeta([]events.Event{prEv})
 	if cat != "github" {
 		t.Fatalf("expected bigboi.github.pr.merged digest category \"github\", got %q", cat)
 	}
-	if !isFastTriageCategoryOrType([]events.Event{{Type: "bigboi.github.pr.opened"}}, "other", "info") {
-		t.Fatal("expected isFastTriageCategoryOrType to match bigboi.github.pr.opened")
+	tier := resolveSettleTierForEvent(DefaultEventTriageConfig(), prEv, DigestPacket{Category: cat}, nil)
+	if tier.ID != "fast" {
+		t.Fatalf("expected github category to match fast settle tier, got %+v", tier)
 	}
+	_ = eng
 }

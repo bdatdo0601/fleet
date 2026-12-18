@@ -109,8 +109,6 @@ func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map
 		return e.execFleetEventsDeadListTool(args)
 	case "fleet_events_dead_action":
 		return e.execFleetEventsDeadActionTool(ctx, args, tctx)
-	case "fleet_events_mute":
-		return e.execEventsMuteTool(args)
 	case "fleet_system_health":
 		return e.deps.SystemHealth()
 	case "fleet_memory_proposals":

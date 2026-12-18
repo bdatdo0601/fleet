@@ -609,16 +609,16 @@ func TestUntrustedEventsPropagateToApprovalAndTrustResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _ = eng.enqueueEventTurnWithProvenance(
-		t.Context(),
-		events.Event{ID: 11, Source: "github:webhook", Type: "github.pr_comment", Actor: "octocat", Title: "c1"},
-		"general", top.ID, false, []UntrustedEventRef{{Source: "github:webhook", Type: "github.pr_comment", Actor: "octocat"}}, "test", ActorTypeSystem,
-	)
-	_, _, _ = eng.enqueueEventTurnWithProvenance(
-		t.Context(),
-		events.Event{ID: 12, Source: "plugin:slacker", Type: "slack.message", Actor: "U2", Title: "c2"},
-		"general", top.ID, false, []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U2"}}, "test", ActorTypeSystem,
-	)
+	_, _, _ = eng.store.EnqueueInboxTopic("general", top.ID, "event", "ev:11", map[string]any{
+		"prompt":           "c1",
+		"untrusted_event":  true,
+		"untrusted_events": []UntrustedEventRef{{Source: "github:webhook", Type: "github.pr_comment", Actor: "octocat"}},
+	}, "")
+	_, _, _ = eng.store.EnqueueInboxTopic("general", top.ID, "event", "ev:12", map[string]any{
+		"prompt":           "c2",
+		"untrusted_event":  true,
+		"untrusted_events": []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U2"}},
+	}, "")
 	chosen, err := eng.store.ClaimNextInbox()
 	if err != nil || chosen == nil {
 		t.Fatalf("expected coalesced inbox wakeup, got %+v err=%v", chosen, err)
@@ -644,13 +644,21 @@ func TestUntrustedEventsPropagateToApprovalAndTrustResume(t *testing.T) {
 		0.5,
 		0.5,
 	)
-	_, _, _ = eng.enqueueEventTurnWithProvenance(t.Context(), events.Event{
-		ID:      14,
-		Source:  "conversation_reconcile",
-		Type:    "conversation.reconcile_ambiguous",
-		Actor:   "U_AMBIG",
-		Payload: map[string]any{"untrusted_event": true, "untrusted_events": []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U_AMBIG"}}},
-	}, "general", top.ID, false, []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U_AMBIG"}}, "test", ActorTypeSystem)
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:          14,
+		Source:      "conversation_reconcile",
+		Type:        "conversation.reconcile_ambiguous",
+		Severity:    "error",
+		Actor:       "U_AMBIG",
+		Subject:     "slack:C123",
+		ChannelHint: "general",
+		Payload: map[string]any{
+			"topic_id":         top.ID,
+			"untrusted_event":  true,
+			"untrusted_events": []UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U_AMBIG"}},
+		},
+	})
+	eng.RunTriageSweep(t.Context(), time.Now().UTC().Add(time.Minute), TriageSweepOptions{Force: true})
 	inboxAmbig, err := eng.store.ListInbox("queued", 10)
 	if err != nil || len(inboxAmbig) == 0 {
 		t.Fatalf("expected queued ambiguity item, got %+v err=%v", inboxAmbig, err)

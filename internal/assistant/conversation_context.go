@@ -124,15 +124,6 @@ func extractConversationPayload(ev events.Event) (conversationPayload, bool) {
 	}, true
 }
 
-func isConversationFollowUpSignal(signal string) bool {
-	switch strings.ToLower(strings.TrimSpace(signal)) {
-	case "self", "reply", "reaction", "message_deleted":
-		return true
-	default:
-		return false
-	}
-}
-
 func isResolutionEmojiName(raw string) bool {
 	clean := strings.Trim(strings.ToLower(strings.TrimSpace(raw)), ":")
 	switch clean {
@@ -294,117 +285,6 @@ func (e *Engine) bindTopicConversationContextsFromPayload(topicID string, payloa
 	}
 }
 
-func (e *Engine) resolveConversationEventTopicID(ch Channel, ev events.Event) string {
-	if e == nil || e.store == nil || ch.ID == "events" {
-		return ""
-	}
-	b, ok := extractConversationBindingFromEvent(ev)
-	if !ok {
-		return ""
-	}
-	conv, _ := extractConversationPayload(ev)
-	matches, err := e.store.FindOngoingTopicsByConversation(b.Provider, b.Account, b.ChannelID, b.ThreadTS, b.LastTS)
-	if err != nil || len(matches) == 0 {
-		return ""
-	}
-	for _, m := range matches {
-		isExact := (b.ThreadTS != "" && (m.ThreadTS == b.ThreadTS || m.RootTS == b.ThreadTS)) ||
-			(b.LastTS != "" && (m.RootTS == b.LastTS || (m.ThreadTS != "" && m.ThreadTS == b.LastTS)))
-		if isExact {
-			if tid := e.resumeTopicByID(ch, m.TopicID); tid != "" {
-				return tid
-			}
-		}
-	}
-	if conv.IsDM || b.ChannelType == "im" || b.ChannelType == "mpim" {
-		return e.resumeTopicByID(ch, matches[0].TopicID)
-	}
-	return ""
-}
-
-func conversationEventsMatch(buffered, incoming TopicBinding) bool {
-	if buffered.Provider != incoming.Provider || buffered.Account != incoming.Account || buffered.ChannelID != incoming.ChannelID {
-		return false
-	}
-	if incoming.ThreadTS != "" && (buffered.ThreadTS == incoming.ThreadTS || buffered.RootTS == incoming.ThreadTS) {
-		return true
-	}
-	if incoming.LastTS != "" && (buffered.RootTS == incoming.LastTS || (buffered.ThreadTS != "" && buffered.ThreadTS == incoming.LastTS)) {
-		return true
-	}
-	if buffered.ChannelType == "im" || buffered.ChannelType == "mpim" || incoming.ChannelType == "im" || incoming.ChannelType == "mpim" {
-		return true
-	}
-	return buffered.ThreadTS == "" && incoming.ThreadTS == ""
-}
-
-func (e *Engine) handleIncomingConversationEvent(ctx context.Context, ev events.Event, now time.Time) (consumed bool) {
-	if e == nil || e.store == nil {
-		return false
-	}
-	conv, ok := extractConversationPayload(ev)
-	if !ok {
-		return false
-	}
-
-	isFollowUp := isConversationFollowUpSignal(conv.Signal)
-	if !isFollowUp && conv.Signal != "message" {
-		return false
-	}
-
-	incoming, bOK := extractConversationBindingFromEvent(ev)
-	if !bOK {
-		if e.handlePendingDigestConversationUpdate(ctx, ev, conv, now) {
-			return true
-		}
-		return isFollowUp
-	}
-	matches, err := e.store.FindOngoingTopicsByConversation(incoming.Provider, incoming.Account, incoming.ChannelID, incoming.ThreadTS, incoming.LastTS)
-	if err != nil || len(matches) == 0 {
-		return e.handleUnboundConversation(ctx, ev, conv, now)
-	}
-
-	seenTopics := make(map[string]bool, len(matches))
-	resolvedOrActed := false
-	recordedLedger := false
-	for _, binding := range matches {
-		if seenTopics[binding.TopicID] {
-			continue
-		}
-		seenTopics[binding.TopicID] = true
-		outcome := e.evaluateConversationTopicResolution(ctx, binding, ev, conversationReadSnapshot{})
-		switch outcome {
-		case "resolved", "waiting_other":
-			resolvedOrActed = true
-			if !recordedLedger {
-				_ = e.recordSilentActionDigest(binding.ChannelID, binding.TopicID, conv.Provider+"_"+outcome, []events.Event{ev})
-				recordedLedger = true
-			}
-		case "escalated":
-			resolvedOrActed = true
-			recordedLedger = true
-		}
-	}
-	if isFollowUp && !recordedLedger {
-		if e.handlePendingDigestConversationUpdate(ctx, ev, conv, now) {
-			return true
-		}
-		_, _ = e.store.RecordEventDecision(EventDecision{
-			RawEventID: ev.ID,
-			Stage:      DecisionStageIngress,
-			Outcome:    IngressSinkNoise,
-			ActorType:  ActorTypeSystem,
-			ActorID:    "conversation_reconcile",
-			Reason:     "conversation_followup_ignored",
-			ChannelID:  "general",
-		})
-	}
-	if isFollowUp || resolvedOrActed {
-		return true
-	}
-	return false
-}
-
 func decodeConversationReadSnapshot(raw any) conversationReadSnapshot {
 	if raw == nil {
 		return conversationReadSnapshot{}
@@ -526,26 +406,4 @@ func latestConversationMessageTS(snap conversationReadSnapshot, seedTS string) s
 		}
 	}
 	return latest
-}
-
-func (e *Engine) handleUnboundConversation(ctx context.Context, ev events.Event, conv conversationPayload, now time.Time) bool {
-	isFollowUp := isConversationFollowUpSignal(conv.Signal)
-	if e.handlePendingDigestConversationUpdate(ctx, ev, conv, now) {
-		return true
-	}
-	if conv.Signal == "reply" && e.store.hasClosedConversation(deriveEventTraceKey(ev)) {
-		return false
-	}
-	if isFollowUp {
-		_, _ = e.store.RecordEventDecision(EventDecision{
-			RawEventID: ev.ID,
-			Stage:      DecisionStageIngress,
-			Outcome:    IngressSinkNoise,
-			ActorType:  ActorTypeSystem,
-			ActorID:    "conversation_reconcile",
-			Reason:     "conversation_followup_unmatched",
-			ChannelID:  "general",
-		})
-	}
-	return isFollowUp
 }

@@ -92,19 +92,20 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"priority":     strProp("low, normal, or urgent"),
 			"cooldown_key": strProp("Optional deduplication/cooldown key"),
 		}, "title", "body")),
-		makeToolSpec("fleet_digest_list", "List Event Digest ledger entries filtered by status (unread by default, read, escalated, or all).", schemaObj(map[string]any{
-			"status":   strProp("unread (default, no read receipt), read, escalated, or all"),
-			"category": strProp("Optional category filter (agent, github, slack, infra, other)"),
-			"channel":  strProp("Optional suggested channel filter (general or work)"),
-			"before":   strProp("Optional pagination cursor (<updated_at>|<id>) from next_cursor"),
-			"limit":    intProp("Max items to return (default 25)"),
+		makeToolSpec("fleet_digest_list", "List sealed and collecting Digest packets filtered by packet_state or outcome.", schemaObj(map[string]any{
+			"packet_state": strProp("collecting | triaging | deferred | triaged | all"),
+			"outcome":      strProp("noise | surfaced | updated_briefing | resolved_briefing | escalated | deferred"),
+			"category":     strProp("Optional category filter (agent, github, slack, mail, calendar, infra, other)"),
+			"channel":      strProp("Optional suggested channel filter (general or work)"),
+			"before":       strProp("Optional pagination cursor (<updated_at>|<id>) from next_cursor"),
+			"limit":        intProp("Max items to return (default 25)"),
 		})),
-		makeToolSpec("fleet_digest_act", "Escalate, mark read/unread, or mute similar events for a Digest ledger item.", schemaObj(map[string]any{
-			"action":     strProp("escalate (default), mark_read, mark_unread, or mute"),
-			"id":         strProp("Digest item ID (from fleet_digest_list)"),
-			"channel_id": strProp("Target channel for escalate: general or work (defaults to current or suggested channel)"),
-			"note":       strProp("Optional focus prompt or note passed to the escalated topic"),
-			"hours":      intProp("Optional snooze duration in hours for action=mute (0 means permanent mute)"),
+		makeToolSpec("fleet_digest_act", "Act on a Briefing item (`done`, `snooze`, `open_thread`, `investigate`, `add_rule`) or trigger `re_triage` on a Digest packet.", schemaObj(map[string]any{
+			"action":     strProp("done | snooze | open_thread | investigate | add_rule | re_triage"),
+			"id":         strProp("Briefing ID (or Digest ID for re_triage)"),
+			"channel_id": strProp("Target channel for thread actions: general or work"),
+			"note":       strProp("Optional note"),
+			"hours":      intProp("Optional snooze/rule expiry duration in hours"),
 		}, "id")),
 		makeToolSpec("fleet_events_list", "Query the authoritative Fleet event bus (agent transitions, infra alerts, usage thresholds, plugin/Slack events, memory events).", schemaObj(map[string]any{
 			"type": strProp("Optional event type"), "severity": strProp("info|warn|error|critical"), "source": strProp("Optional source"),
@@ -126,15 +127,6 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"id":     intProp("Dead event ID"),
 			"note":   strProp("Optional operator note"),
 		}, "action", "id")),
-		makeToolSpec("fleet_events_mute", "List, snooze, mute, or unmute event patterns, subjects, or actors (backed by expiring sink=noise ingress rules).", schemaObj(map[string]any{
-			"action":  strProp("list, snooze, mute, or unmute (default list)"),
-			"pattern": strProp("Event type prefix to mute/snooze (e.g. bigboi.github.push, slack.message)"),
-			"subject": strProp("Exact event subject or prefix* wildcard to mute/snooze (e.g. org/repo or slack:work:C123*)"),
-			"actor":   strProp("Exact actor/sender ID to mute/snooze"),
-			"hours":   intProp("Snooze duration in hours (defaults to 4 for snooze; 0 means permanent mute)"),
-			"reason":  strProp("Optional note for why this was muted/snoozed"),
-			"id":      strProp("Rule ID for unmute"),
-		})),
 		makeToolSpec("fleet_system_health", "Inspect Fleet device cert expirations, Nebula mesh health, TLS cert expiry, and harness usage.", schemaObj(map[string]any{})),
 		makeToolSpec("fleet_list_paths", "List known project directories and repositories tracked across Fleet Macs.", schemaObj(map[string]any{
 			"device": strProp("Optional device filter"), "query": strProp("Optional path/repo substring"), "limit": intProp("Max results"),

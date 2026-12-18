@@ -9,73 +9,69 @@ import (
 	"time"
 )
 
-func (e *Engine) ensureInvestigateTarget(first resolvedTriageCard) (Channel, string, string, bool) {
-	chID := normalizeDigestChannel(first.Channel)
+func (e *Engine) resolveOrCreateTriageTopic(
+	chID string,
+	pkt DigestPacket,
+	dec triageDecisionItem,
+	matchedTopicID string,
+) (Channel, Topic, error) {
 	ch, err := e.store.GetChannel(chID)
 	if err != nil || ch == nil {
-		ch, err = e.store.GetChannel("general")
+		chID = "general"
+		ch, err = e.store.GetChannel(chID)
 		if err != nil || ch == nil {
-			return Channel{}, "", "", false
+			return Channel{}, Topic{}, fmt.Errorf("target channel unavailable")
 		}
 	}
-	topicID := strings.TrimSpace(first.TopicID)
-	topicGroupKey := resolveTopicPersistGroupKey(first.Item, first.Decision)
-	if topicID != "" {
-		topicID = e.resumeTopicByID(*ch, topicID)
-		if topicID != "" && topicGroupKey != "" {
-			if existingTop, tErr := e.store.GetTopic(topicID); tErr == nil && existingTop != nil && existingTop.GroupKey == "" {
-				_ = e.store.SetTopicGroupKey(topicID, topicGroupKey)
+	topicGroupKey := resolveTopicPersistGroupKey(pkt, dec)
+	if matchedTopicID != "" {
+		tid := e.resumeTopicByID(*ch, matchedTopicID)
+		if tid != "" {
+			if top, tErr := e.store.GetTopic(tid); tErr == nil && top != nil {
+				if top.GroupKey == "" && topicGroupKey != "" {
+					_ = e.store.SetTopicGroupKey(top.ID, topicGroupKey)
+					top.GroupKey = topicGroupKey
+				}
+				return *ch, *top, nil
 			}
 		}
 	}
-	firstTitle := cmp.Or(strings.TrimSpace(first.Decision.Title), first.Item.Title, "Triage Investigation")
-	if topicID == "" {
-		created, cErr := e.store.CreateTopic(Topic{
-			ChannelID:    ch.ID,
-			ContextEpoch: ch.ContextEpoch,
-			Title:        truncateText(firstTitle, 80),
-			Summary:      truncateText(cmp.Or(first.Decision.Summary, first.Item.Summary), 160),
-			Status:       TopicStatusOngoing,
-			GroupKey:     topicGroupKey,
-		})
-		if cErr != nil {
-			return Channel{}, "", "", false
-		}
-		topicID = created.ID
+	title := cmp.Or(strings.TrimSpace(dec.Headline), pkt.Title, "Event Escalation")
+	summary := cmp.Or(strings.TrimSpace(dec.Summary), pkt.Summary, pkt.Title)
+	top, cErr := e.store.CreateTopic(Topic{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		Title:        truncateText(title, 80),
+		Summary:      truncateText(summary, 160),
+		Status:       TopicStatusOngoing,
+		GroupKey:     topicGroupKey,
+	})
+	if cErr != nil {
+		return Channel{}, Topic{}, cErr
 	}
-	return *ch, topicID, firstTitle, true
+	return *ch, top, nil
 }
 
-func (e *Engine) collectInvestigateGroupPrompt(topicID string, group []resolvedTriageCard) (bool, string, string, []TopicBinding) {
-	trusted := true
-	decision := "suggest"
-	promptLines := make([]string, 0, len(group))
-	var allBindings []TopicBinding
-	for _, g := range group {
-		if !g.Item.IsTrusted() {
-			trusted = false
-		}
-		sev := strings.ToLower(strings.TrimSpace(g.Item.Severity))
-		if sev == "error" || sev == "critical" {
-			decision = "escalate"
-		}
-		e.attachDigestBindings(topicID, &g.Item)
-		allBindings = append(allBindings, g.Item.Bindings...)
-		line := fmt.Sprintf("- [%s/%s] %s: %s", g.Item.Category, cmp.Or(sev, "info"), cmp.Or(g.Decision.Title, g.Item.Title), cmp.Or(g.Decision.Summary, g.Item.Summary))
-		if g.Item.Brief.hasContent() {
-			if body := formatDigestBodyForAgent(&g.Item); body != "" {
-				line += "\n  " + strings.ReplaceAll(body, "\n", "\n  ")
-			}
-		} else if len(g.Item.Bullets) > 0 {
-			line += "\n  " + strings.Join(g.Item.Bullets[:min(len(g.Item.Bullets), 3)], " | ")
-		}
-		promptLines = append(promptLines, line)
+func (e *Engine) attachPacketBindingsToTopic(topicID string, pkt DigestPacket) {
+	if e == nil || e.store == nil || topicID == "" {
+		return
 	}
-	details := strings.Join(promptLines, "\n")
-	if !trusted {
-		details = wrapUntrustedEventData(details)
+	var convBindings, opsBindings []TopicBinding
+	for _, b := range pkt.Bindings {
+		b.TopicID = topicID
+		switch strings.ToLower(strings.TrimSpace(b.Provider)) {
+		case "github", "agent", "infra", "ops":
+			opsBindings = append(opsBindings, b)
+		default:
+			convBindings = append(convBindings, b)
+		}
 	}
-	return trusted, decision, details, allBindings
+	if len(convBindings) > 0 {
+		e.bindTopicConversationContexts(topicID, convBindings)
+	}
+	if len(opsBindings) > 0 {
+		e.bindTopicOpsContexts(topicID, opsBindings)
+	}
 }
 
 func attachSplitBindingsToPayload(payload map[string]any, allBindings []TopicBinding) {
@@ -93,17 +89,6 @@ func attachSplitBindingsToPayload(payload map[string]any, allBindings []TopicBin
 	}
 	if len(opsBindings) > 0 {
 		payload["ops_bindings"] = opsBindings
-	}
-}
-
-func (e *Engine) recordInvestigatedGroupItems(chID, topicID string, inboxID int64, group []resolvedTriageCard) {
-	for _, g := range group {
-		if inboxID > 0 {
-			_ = e.store.SetDigestEscalatedInbox(g.Item.ID, inboxID)
-			g.Item.EscalatedInboxID = inboxID
-		}
-		e.recordTriageDecisionTrace(g.Item, g.Decision, "investigate", chID, topicID, inboxID)
-		e.publishEvent(StreamEvent{Type: "digest_updated", ChannelID: chID, TopicID: topicID, Data: map[string]any{"action": "investigating", "id": g.Item.ID, "item": g.Item}})
 	}
 }
 
@@ -125,6 +110,9 @@ func (e *Engine) emitRolledUpTriageNotifications(ctx context.Context, cfg Config
 
 func (e *Engine) emitChannelOutboxRollup(ctx context.Context, cfg Config, chID string, sum *triageChannelNotifySummary, now time.Time) {
 	dec := sum.Decision
+	if dec.Action == NotifyActionDrop {
+		return
+	}
 	loud := dec.Action == NotifyActionNotify || dec.Action == NotifyActionUrgent
 	summaryTitle := fmt.Sprintf("Triage Briefing in #%s (%d item%s)", chID, len(sum.Titles), pluralS(len(sum.Titles)))
 	body := "- " + strings.Join(sum.Titles[:min(len(sum.Titles), 5)], "\n- ")
@@ -138,7 +126,6 @@ func (e *Engine) emitChannelOutboxRollup(ctx context.Context, cfg Config, chID s
 	if sum.ActorID != "" {
 		actorLabel += ":" + sum.ActorID
 	}
-	alreadyHandled := dec.Action == NotifyActionDrop || (sum.DiscordMirrored && (!cfg.Notifications.Enabled || dec.Action == NotifyActionSilent))
 	item, oErr := e.store.AddOutboxWithOptions(OutboxInput{
 		ChannelID:     chID,
 		Priority:      prio,
@@ -149,7 +136,7 @@ func (e *Engine) emitChannelOutboxRollup(ctx context.Context, cfg Config, chID s
 		NotifyAction:  string(dec.Action),
 		NotifyActor:   actorLabel,
 		NotifyReason:  dec.Reason,
-		Delivered:     alreadyHandled && dec.Action != NotifyActionDefer,
+		Delivered:     dec.Action == NotifyActionSilent && !cfg.Discord.Enabled,
 	})
 	if oErr != nil {
 		return
@@ -161,23 +148,9 @@ func (e *Engine) emitChannelOutboxRollup(ctx context.Context, cfg Config, chID s
 	if item.Delivered || dec.Action == NotifyActionDefer || !priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority) {
 		return
 	}
-	if !sum.DiscordMirrored && (cfg.Discord.Enabled || cfg.Notifications.Enabled) {
+	if cfg.Discord.Enabled || cfg.Notifications.Enabled {
 		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
 			e.dispatchPreEvaluatedOutboxNotification(nCtx, cfg, item, dec)
-		})
-	} else if cfg.Notifications.Enabled {
-		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
-			if dErr := e.dispatchNotification(nCtx, Notification{
-				Category:  "outbox",
-				ChannelID: item.ChannelID,
-				OutboxID:  item.ID,
-				Priority:  item.Priority,
-				Title:     item.Title,
-				Summary:   item.Body,
-				Silent:    dec.Silent,
-			}); dErr == nil {
-				_ = e.store.MarkOutboxDelivered(item.ID)
-			}
 		})
 	}
 }

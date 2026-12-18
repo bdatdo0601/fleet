@@ -7,10 +7,14 @@
     formatBriefingNextCheckHint,
   } from "../../lib/chat/briefingGroups";
   import { priorityBadgeForScore } from "../../lib/chat/briefingPriority";
-  import { confirmStreamMute, type DigestIgnoreScope } from "../../lib/digest";
+  import { readErrorMessage } from "../../lib/decode";
+  import type { DigestIgnoreScope } from "../../lib/digest";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
+  import { appStore } from "../../lib/stores/app.svelte";
+  import { fetchBriefingDigests } from "../../lib/triageRulesApi";
+  import type { BriefingDigestLink } from "../../lib/triageTypes";
   import Badge from "../Badge.svelte";
-  import DigestStarBrief from "../inbox/DigestStarBrief.svelte";
+  import CreateTriageRuleModal from "../triage/CreateTriageRuleModal.svelte";
   import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
 
   interface Props {
@@ -40,8 +44,48 @@
   }: Props = $props();
 
   let expanded = $state(false);
+  let timelineOpen = $state(false);
+  let timelineLoading = $state(false);
+  let timelineError = $state("");
+  let timelineDigests = $state<BriefingDigestLink[]>([]);
+  let timelineLoaded = $state(false);
   let menuOpen = $state(false);
   let wrapEl = $state<HTMLDivElement | null>(null);
+
+  async function toggleTimeline() {
+    timelineOpen = !timelineOpen;
+
+    if (timelineOpen && !timelineLoaded && !timelineLoading) {
+      timelineLoading = true;
+      timelineError = "";
+
+      try {
+        const res = await fetchBriefingDigests(item.digest_id);
+        timelineDigests = Array.isArray(res?.digests) ? res.digests : [];
+        timelineLoaded = true;
+      } catch (err) {
+        timelineError = readErrorMessage(err);
+      } finally {
+        timelineLoading = false;
+      }
+    }
+  }
+
+  function openRuleModal() {
+    closeMenu();
+    appStore.openModal(
+      "Create Triage Rule",
+      CreateTriageRuleModal,
+      {
+        briefingId: item.digest_id,
+        category: item.category,
+        subject: item.subject,
+        traceKey: item.trace_key,
+        initialName: `Filter ${item.group_label || item.category || item.subject}`,
+      },
+      { wide: true },
+    );
+  }
 
   const line = $derived(briefLineForItem(item));
   const sevLower = $derived(item.severity.trim().toLowerCase());
@@ -207,10 +251,70 @@
 
   {#if expanded}
     <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4] min-w-0">
-      {#if item.brief}
-        <DigestStarBrief brief={item.brief} summary={showFullSummary ? item.summary : ""} />
-      {:else if showFullSummary}
+      {#if showFullSummary}
         <div class="text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words">{item.summary}</div>
+      {/if}
+
+      {#if item.facts && item.facts.length > 0}
+        <ul class="m-0 pl-4 list-disc flex flex-col gap-0.5 text-text-muted wrap-anywhere">
+          {#each item.facts as fact, idx (`${idx}:${fact}`)}
+            <li>{fact}</li>
+          {/each}
+        </ul>
+      {/if}
+
+      {#if item.open_loops && item.open_loops.length > 0}
+        <div class="flex flex-col gap-1">
+          {#each item.open_loops as loop, idx (`${idx}:${loop.ask}`)}
+            <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <Badge
+                text={loop.owner || "unclear"}
+                variant={loop.owner === "user" ? "warn" : loop.owner === "other" ? "info" : "neutral"}
+              />
+              <span class="text-text wrap-anywhere">{loop.ask}</span>
+              {#if loop.by}
+                <span class="text-text-soft">· {loop.by}</span>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      {#if (item.digest_count ?? 0) > 0}
+        <div class="flex flex-col gap-1">
+          <button
+            type="button"
+            class="self-start bg-transparent border-0 p-0 text-[11px] font-medium text-accent-text hover:underline cursor-pointer"
+            onclick={() => void toggleTimeline()}
+          >
+            {timelineOpen ? "▾" : "▸"} Timeline ({item.digest_count} Digest{item.digest_count === 1 ? "" : "s"})
+          </button>
+
+          {#if timelineOpen}
+            <div class="rounded-[6px] border border-border-subtle bg-surface-alt/50 px-2 py-1.5 flex flex-col gap-1 text-[11px]">
+              {#if timelineLoading}
+                <span class="text-text-soft">Loading linked Digests…</span>
+              {:else if timelineError}
+                <span class="text-danger-text">{timelineError}</span>
+              {:else if timelineDigests.length === 0}
+                <span class="text-text-soft">No linked Digest packets recorded.</span>
+              {:else}
+                {#each timelineDigests as link (`${link.digest_id}:${link.linked_at}`)}
+                  <div class="flex flex-wrap items-center justify-between gap-1.5">
+                    <div class="flex flex-wrap items-center gap-1 min-w-0">
+                      <Badge text={link.role} variant="neutral" />
+                      <span class="text-text truncate max-w-[200px]">{link.digest?.title || link.digest_id}</span>
+                      {#if link.digest?.triage_outcome}
+                        <span class="text-text-soft">({link.digest.triage_outcome})</span>
+                      {/if}
+                    </div>
+                    <span class="font-mono text-[10.5px] text-text-soft">{relTime(link.linked_at)}</span>
+                  </div>
+                {/each}
+              {/if}
+            </div>
+          {/if}
+        </div>
       {/if}
 
       {#if item.suggested_action || isNeedsInput}
@@ -344,69 +448,25 @@
             </button>
 
             <div class="h-px bg-border my-0.5"></div>
-            {#if item.ignore_item_target}
-              <div class="px-2 py-1 text-[11px] text-text-muted wrap-anywhere">
-                Mute target · {item.ignore_item_target}
-              </div>
-              <p class="px-2 text-[11px] text-text-muted">Fleet may also quiet similar routine updates from the same sender for 24 hours.</p>
-              <button
-                type="button"
-                class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
-                role="menuitem"
-                onclick={() => {
-                  closeMenu();
-                  void onAction(item, "ignore_events", { hours: 24, scope: "item" });
-                }}
-              >
-                Mute this item (24h)
-              </button>
-            {:else}
-              <p class="px-2 py-1 text-text-muted">No specific mute target. Use Done to clear this item.</p>
-            {/if}
-            {#if item.ignore_source_target && item.ignore_source_target !== item.ignore_item_target}
-              <div class="px-2 py-1 text-[11px] text-text-muted wrap-anywhere">
-                Source · {item.ignore_source_target}
-              </div>
-              <button
-                type="button"
-                class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
-                role="menuitem"
-                onclick={() => {
-                  closeMenu();
-                  void onAction(item, "ignore_events", { hours: 24, scope: "briefing_only" });
-                }}
-              >
-                Keep source in briefings only
-              </button>
-              <button
-                type="button"
-                class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-danger-text hover:bg-surface-alt cursor-pointer"
-                role="menuitem"
-                onclick={() => {
-                  closeMenu();
-                  void onAction(item, "ignore_events", { hours: 24, scope: "source" });
-                }}
-              >
-                Mute entire channel (24h)
-              </button>
-            {/if}
-            {#if item.ignore_stream_target}
-              {@const stream = item.ignore_stream_target}
-              <div class="h-px bg-border my-0.5"></div>
-              <p class="px-2 py-1 text-[11px] text-text-muted wrap-anywhere">
-                {stream} · All accounts and senders, including urgent alerts
-              </p>
-              {#each [24, 0] as hours (hours)}
-                <button type="button" role="menuitem"
-                  class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-danger-text hover:bg-surface-alt cursor-pointer"
-                  onclick={() => {
-                    closeMenu();
-                    void confirmStreamMute(stream, hours, (scope) => onAction(item, "ignore_events", {hours, scope}));
-                  }}>
-                  {hours ? "Mute entire stream (24h)…" : "Mute entire stream forever…"}
-                </button>
-              {/each}
-            {/if}
+            <button
+              type="button"
+              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+              role="menuitem"
+              onclick={openRuleModal}
+            >
+              Control / Add Rule…
+            </button>
+            <button
+              type="button"
+              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text-muted hover:bg-surface-alt cursor-pointer"
+              role="menuitem"
+              onclick={() => {
+                closeMenu();
+                appStore.navigate("#agent/triage/rules");
+              }}
+            >
+              Manage Triage Rules →
+            </button>
           </div>
         {/if}
       </div>

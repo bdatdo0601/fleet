@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 )
 
 func (e *Engine) handleDiscordTriageInteraction(ctx context.Context, tok string, cfg DiscordConfig, api *discordAPI, inter discordInteraction, rest string) {
@@ -27,7 +26,7 @@ func (e *Engine) handleDiscordTriageInteraction(ctx context.Context, tok string,
 		return
 	}
 	var updatedMsg *Message
-	if item, ok := res["item"].(DigestItem); ok && item.BriefingMessageID > 0 {
+	if item, ok := res["item"].(BriefingItem); ok && item.BriefingMessageID > 0 {
 		updatedMsg, _ = e.store.GetMessageByID(item.BriefingMessageID)
 	}
 	if updatedMsg != nil {
@@ -139,131 +138,16 @@ func (e *Engine) syncSingleDiscordWidgetRef(ctx context.Context, cfg Config, tok
 	}
 }
 
-func (e *Engine) resolveTriageBriefingDeliveryWithGate(
-	ctx context.Context,
-	cfg Config,
-	channelID, mode, title, preview string,
-	hasUrgent bool,
-	now time.Time,
-	group []resolvedTriageCard,
-) (NotificationDecision, string, string) {
-	pol := effectiveChannelAlertPolicy(cfg.Events.Alerting, channelID)
-	quietNow := inQuietHours(cfg.Events, now)
-	digestPing := cfg.Events.Proactive.DigestPing != nil && *cfg.Events.Proactive.DigestPing
-	isBriefingSilent := mode == "briefing" && !digestPing && !hasUrgent
-	viewingTarget, activeOther := e.resolveTurnPresenceState(now, channelID, "", e.IsWebUserViewing(now))
-	var turnAlert *TurnAlertOverride
-	actorType := ActorTypePolicy
-	actorID := "flowchart"
-	if !isBriefingSilent && shouldRunUnifiedNotifyGate(cfg, pol, "event_digest", "", false, hasUrgent) && (title != "" || preview != "") {
-		gate := e.evaluateNotificationGateWithJev(ctx, pol, notificationGateInput{
-			MutePreference: e.groupMutePreference(group, now),
-			Kind:           NotifyKindTurn,
-			ChannelID:      channelID,
-			ChannelNotes:   pol.Notes,
-			TriggerSource:  "event_digest",
-			Title:          title,
-			Preview:        preview,
-			Actionable:     true,
-			TimeSensitive:  hasUrgent,
-			QuietHours:     quietNow,
-			WebViewing:     viewingTarget,
-		}, now)
-		if gate.Choice != "" {
-			turnAlert = mapSystem1ChoiceToTurnAlert(gate.Choice, gate.Reason)
-			actorType = gate.ActorType
-			actorID = gate.ActorID
+func extractTriageBriefingItems(dataMap map[string]any) []map[string]any {
+	rawItems, ok := dataMap["items"].([]any)
+	if !ok || len(rawItems) == 0 {
+		return nil
+	}
+	items := make([]map[string]any, 0, len(rawItems))
+	for _, entry := range rawItems {
+		if m, ok := entry.(map[string]any); ok {
+			items = append(items, m)
 		}
 	}
-	dec := evaluateNotificationFlowchart(NotificationEvalInput{
-		Kind:             NotifyKindTurn,
-		ChannelID:        channelID,
-		TriggerSource:    "event_digest",
-		Actionable:       !isBriefingSilent,
-		TimeSensitive:    hasUrgent,
-		Urgent:           hasUrgent,
-		FYI:              isBriefingSilent,
-		TurnStaticAllow:  !isBriefingSilent && mode != "briefing",
-		TurnAlert:        turnAlert,
-		HasDiscordCh:     true,
-		MirrorAllowed:    true,
-		WebViewingTarget: viewingTarget,
-		WebActiveOther:   activeOther,
-		QuietHours:       quietNow,
-		ChannelPolicy:    pol,
-		Now:              now,
-		BaseReason:       "triage_briefing",
-	}, cfg.Discord.AuthorizedUserID)
-	return dec, actorType, actorID
-}
-
-func (e *Engine) deliverTriageBriefingToDiscordDirect(
-	ctx context.Context,
-	cfg Config,
-	chID, header, body string,
-	widgetItems []map[string]any,
-	dec NotificationDecision,
-) (mirrored bool, loud bool) {
-	if e == nil || e.store == nil || dec.Action == NotifyActionDrop {
-		return false, false
-	}
-	silent := dec.Silent
-	loud = !silent
-	if !cfg.Discord.Enabled {
-		return false, loud
-	}
-	discChID := resolveDiscordTargetChannelID(cfg.Discord, chID, true)
-	if discChID == "" {
-		return false, loud
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	tok, err := e.resolveDiscordBotToken(reqCtx, cfg.Discord)
-	if err != nil || tok == "" {
-		return false, loud
-	}
-	deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, chID, "", 0)
-	rows := buildDiscordTriageBriefingRowsFromMaps(widgetItems, deepLink)
-	content := cmp.Or(strings.TrimSpace(header), "Triage Briefing")
-	if strings.TrimSpace(body) != "" {
-		content = fmt.Sprintf("**%s**\n%s", content, strings.TrimSpace(body))
-	}
-	chunks := splitDiscordContent(content, 1900)
-	if len(chunks) == 0 {
-		chunks = []string{"Triage Briefing"}
-	}
-	e.deliverDiscordMirrorChunks(reqCtx, tok, chID, "", 0, discChID, deepLink, "", chunks, nil, rows, nil, silent)
-	return true, loud
-}
-
-func (e *Engine) mirrorTriageBriefingToDiscordWithDecision(ctx context.Context, cfg Config, msg Message, dec NotificationDecision) (mirrored bool, loud bool) {
-	if e == nil || e.store == nil || msg.ID <= 0 {
-		return false, false
-	}
-	if dec.Action == NotifyActionDrop {
-		return false, false
-	}
-	silent := dec.Silent
-	loud = !silent
-	if !cfg.Discord.Enabled {
-		return false, loud
-	}
-	discChID := resolveDiscordTargetChannelID(cfg.Discord, msg.ChannelID, true)
-	if discChID == "" {
-		return false, loud
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	tok, err := e.resolveDiscordBotToken(reqCtx, cfg.Discord)
-	if err != nil || tok == "" {
-		return false, loud
-	}
-	deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, msg.ChannelID, "", msg.ID)
-	rows := buildDiscordTriageBriefingRows(msg, deepLink)
-	chunks := splitDiscordContent(msg.Content, 1900)
-	if len(chunks) == 0 {
-		chunks = []string{"Triage Briefing"}
-	}
-	e.deliverDiscordMirrorChunks(reqCtx, tok, msg.ChannelID, "", msg.ID, discChID, deepLink, "", chunks, nil, rows, nil, silent)
-	return true, loud
+	return items
 }

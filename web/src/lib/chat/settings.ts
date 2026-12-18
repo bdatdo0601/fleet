@@ -94,66 +94,17 @@ function buildLocationPayload(cfg: AssistantConfig, form: SettingsFormState) {
   };
 }
 
-const VALID_INGRESS_PRIORITIES = new Set([
-  'normal',
-  'urgent',
-  'immediate',
-  'fast',
-  'bursty',
-  'low',
-]);
-
-function normalizeRulePriority(raw?: string) {
-  const clean = (raw || '').trim().toLowerCase();
-
-  return VALID_INGRESS_PRIORITIES.has(clean) ? clean : '';
-}
-
-function clampParsedInt(raw: string, fallback: number, minVal: number, maxVal: number) {
-  const parsed = Number.parseInt(raw, 10);
-  const val = Number.isNaN(parsed) ? fallback : parsed;
-
-  return Math.min(maxVal, Math.max(minVal, val));
-}
-
 function buildTriagePayload(
   evCfg: NonNullable<AssistantConfig['events']>,
   form: SettingsFormState
 ) {
   const evTriageCfg = evCfg.triage || {};
-  const fastDebounce = clampParsedInt(form.evTriageFastDebounceSec, 10, 1, 600);
-  const fastMaxWait = clampParsedInt(form.evTriageFastMaxWaitSec, 30, fastDebounce, 1800);
-  const burstyDebounce = clampParsedInt(form.evTriageBurstyDebounceSec, 20, 1, 600);
-  const burstyMaxWait = clampParsedInt(form.evTriageBurstyMaxWaitSec, 60, burstyDebounce, 3600);
-  const lowDebounce = clampParsedInt(form.evTriageLowDebounceSec, 60, 1, 1800);
-  const lowMaxWait = clampParsedInt(form.evTriageLowMaxWaitSec, 180, lowDebounce, 3600);
-  const briefingMergeMinutes = clampParsedInt(form.evTriageBriefingMergeMins, 15, 0, 120);
-  const maxPendingDigests = clampParsedInt(form.evTriageMaxPendingDigests, 10, 1, 100);
 
   return {
-    ingress_rules: form.evIngressRules.map((rule) => ({
-      ...rule,
-      name: (rule.name || '').trim(),
-      match_query: (rule.match_query || '').trim(),
-      channel_id: (rule.channel_id || '').trim(),
-      priority: normalizeRulePriority(rule.priority),
-    })),
     triage: {
       ...evTriageCfg,
       enabled: form.evTriageEnabled,
-      max_pending_digests: maxPendingDigests,
-      fast_debounce_seconds: fastDebounce,
-      fast_max_wait_seconds: fastMaxWait,
-      bursty_debounce_seconds: burstyDebounce,
-      bursty_max_wait_seconds: burstyMaxWait,
-      low_debounce_seconds: lowDebounce,
-      low_max_wait_seconds: lowMaxWait,
-      briefing_merge_minutes: briefingMergeMinutes,
       respect_quiet_hours: form.evTriageRespectQuietHours,
-      digest_model: form.evTriageDigestModel.trim(),
-      model: form.evTriageModel.trim(),
-      briefing_model: form.evTriageBriefingModel.trim(),
-      briefing_synthesis_model: form.evTriageBriefingSynthesisModel.trim(),
     },
   };
 }
@@ -163,11 +114,6 @@ function buildEventsPayload(cfg: AssistantConfig, form: SettingsFormState) {
   const evProactiveCfg = evCfg.proactive || {};
   const evAlertCfg = evCfg.alerting || {};
   const evDefaultPolicy = evAlertCfg.default_policy || {};
-
-  const digestTimes = form.evDigestTimes
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
 
   return {
     ...evCfg,
@@ -186,8 +132,6 @@ function buildEventsPayload(cfg: AssistantConfig, form: SettingsFormState) {
       agent_notify_states: AGENT_NOTIFY_OPTIONS.flatMap((opt) =>
         form.evAgentNotifyStates[opt.value] ? [opt.value] : []
       ),
-      triage_notes: form.evTriageNotes.trim(),
-      digest_times: digestTimes,
     },
     alerting: {
       ...evAlertCfg,

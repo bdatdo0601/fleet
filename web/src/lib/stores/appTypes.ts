@@ -143,6 +143,21 @@ function normalizeTelemetryRoute(sub: string) {
   };
 }
 
+const LEGACY_INBOX_SUB_MAP = new Map<string, string>([
+  ['triage', 'triage/policy'],
+  ['policy', 'triage/policy'],
+  ['decisions', 'triage/decisions'],
+  ['rules', 'triage/rules'],
+  ['digest', 'triage/digests'],
+  ['digests', 'triage/digests'],
+  ['queue', 'triage/digests'],
+  ['notify', 'triage/digests'],
+]);
+
+function mapLegacyInboxSubToTriage(sub: string) {
+  return LEGACY_INBOX_SUB_MAP.get(sub.trim().toLowerCase()) ?? 'triage';
+}
+
 function normalizeOverviewRoute(section: string, sub: string) {
   if (section === 'events') {
     return {
@@ -153,11 +168,21 @@ function normalizeOverviewRoute(section: string, sub: string) {
     };
   }
 
+  if (isSubPrefix(sub, 'inbox')) {
+    const rest = sub.slice('inbox'.length).replace(/^\//, '');
+
+    return {
+      section: 'agent',
+      sub: mapLegacyInboxSubToTriage(rest),
+      adminOnly: true,
+      openInboxTab: '',
+    };
+  }
+
   return {
     section: 'overview',
     sub,
-    adminOnly:
-      isSubPrefix(sub, 'observability') || isSubPrefix(sub, 'events') || isSubPrefix(sub, 'inbox'),
+    adminOnly: isSubPrefix(sub, 'observability') || isSubPrefix(sub, 'events'),
     openInboxTab: '',
   };
 }
@@ -168,7 +193,8 @@ function normalizeAgentRoute(section: string, sub: string) {
   const adminOnly =
     section === 'skills' ||
     section === 'actions' ||
-    (section === 'agent' && (isSubPrefix(sub, 'skills') || isSubPrefix(sub, 'actions')));
+    (section === 'agent' &&
+      (isSubPrefix(sub, 'skills') || isSubPrefix(sub, 'actions') || isSubPrefix(sub, 'triage')));
 
   return { section: 'agent', sub: mappedSub, adminOnly, openInboxTab: '' };
 }
@@ -211,8 +237,8 @@ export function normalizeRoute(rawSection: string, rawSub = '') {
 
   if (section === 'inbox') {
     return {
-      section: 'overview',
-      sub: sub ? `inbox/${sub}` : 'inbox',
+      section: 'agent',
+      sub: mapLegacyInboxSubToTriage(sub),
       adminOnly: true,
       openInboxTab: '',
     };

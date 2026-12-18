@@ -1,5 +1,5 @@
 import { HttpResponse, http } from 'msw';
-import { readJsonObject, toJsonValue } from './lib/decode';
+import { getStringProp, parseJsonObject, readJsonObject, toJsonValue } from './lib/decode';
 
 export function createBriefingTestHandlers() {
   return [
@@ -11,6 +11,81 @@ export function createBriefingTestHandlers() {
         recheck_policy: 'active',
       })
     ),
+    http.get('/v1/assistant/briefing/:id/digests', () => HttpResponse.json({ digests: [] })),
+    http.post('/v1/assistant/briefing/:id/action', async ({ params, request }) => {
+      const body = parseJsonObject(await request.text()) ?? {};
+
+      return HttpResponse.json({
+        ok: true,
+        action: getStringProp(body, 'action') || 'done',
+        digest_id: String(params.id || ''),
+      });
+    }),
+    http.post('/v1/assistant/digest/:id/action', async ({ params, request }) => {
+      const body = parseJsonObject(await request.text()) ?? {};
+
+      return HttpResponse.json({
+        ok: true,
+        action: getStringProp(body, 'action') || 'done',
+        digest_id: String(params.id || ''),
+      });
+    }),
+    http.get('/v1/assistant/triage/rules', () => HttpResponse.json({ rules: [] })),
+    http.post('/v1/assistant/triage/rules', async ({ request }) => {
+      const body = parseJsonObject(await request.text()) ?? {};
+
+      return HttpResponse.json({
+        ok: true,
+        rule: {
+          id: getStringProp(body, 'id') || 'rule-test-1',
+          position: 10,
+          name: getStringProp(body, 'name') || 'Rule',
+          enabled: true,
+          origin: 'user',
+          match_expr: getStringProp(body, 'match_expr') || 'true',
+          action: getStringProp(body, 'action') || 'noise',
+        },
+      });
+    }),
+    http.put('/v1/assistant/triage/rules/reorder', () =>
+      HttpResponse.json({ ok: true, rules: [] })
+    ),
+    http.post('/v1/assistant/triage/rules/reset-builtins', () =>
+      HttpResponse.json({ ok: true, rules: [] })
+    ),
+    http.put('/v1/assistant/triage/rules/:id', async ({ params, request }) => {
+      const body = parseJsonObject(await request.text()) ?? {};
+
+      return HttpResponse.json({
+        ok: true,
+        rule: {
+          id: String(params.id || 'rule-1'),
+          position: 10,
+          name: getStringProp(body, 'name') || 'Rule',
+          enabled: Boolean(body.enabled ?? true),
+          origin: getStringProp(body, 'origin') || 'user',
+          match_expr: getStringProp(body, 'match_expr') || 'true',
+          action: getStringProp(body, 'action') || 'noise',
+        },
+      });
+    }),
+    http.delete('/v1/assistant/triage/rules/:id', () => HttpResponse.json({ ok: true })),
+    http.post('/v1/assistant/triage/rules/simulate', () =>
+      HttpResponse.json({ ok: true, total_checked: 0, matched_count: 0, samples: [] })
+    ),
+    http.get('/v1/assistant/triage/suggestions', () => HttpResponse.json({ suggestions: [] })),
+    http.get('/v1/assistant/triage/digests', () => HttpResponse.json({ items: [] })),
+    http.get('/v1/assistant/triage/prompt-preview', () =>
+      HttpResponse.json({
+        system_prompt: 'Default Triage System Prompt',
+        triage_instructions: '',
+        model: 'deepseek/deepseek-v4.1-flash-1214',
+        compaction_model: 'google/gemini-2.5-flash',
+        research_model: 'anthropic/claude-sonnet-5.5',
+        suggest_rules: false,
+      })
+    ),
+    http.get('/v1/assistant/triage/decisions', () => HttpResponse.json({ decisions: [] })),
     http.post('/v1/assistant/briefing/clear', () =>
       HttpResponse.json({
         ok: true,

@@ -12,13 +12,9 @@ import (
 	"time"
 )
 
-// EventProactiveConfig controls scheduled briefings, actionable agent states, and triage notes.
+// EventProactiveConfig configures default agent transition states monitored by Fleet watches.
 type EventProactiveConfig struct {
-	DigestEnabled *bool    `json:"digest_enabled,omitempty"`
-	DigestTimes   []string `json:"digest_times,omitempty"`
-	DigestPing    *bool    `json:"digest_ping,omitempty"`
-	TriageNotes   string   `json:"triage_notes,omitempty"`
-	// AgentNotifyStates lists agent.transition target states that wake chat/triage by default
+	// AgentNotifyStates lists default agent.transition states monitored when creating agent watches
 	// (valid: working, idle, waiting_permission, waiting_question, waiting_process, closed;
 	// default: idle, waiting_permission, waiting_question).
 	AgentNotifyStates []string `json:"agent_notify_states"`
@@ -94,7 +90,7 @@ type EventChannelRoute struct {
 	ChannelID   string `json:"channel_id"`
 }
 
-// EventsConfig controls the unified assistant event router, smart System-1 triage, quiet hours, proactive batching, and SQS inbox.
+// EventsConfig controls the unified single-path assistant event router, Digest settling, Triage Policy, and Delivery mechanics.
 type EventsConfig struct {
 	Enabled                   *bool                `json:"enabled,omitempty"`
 	QuietHoursStart           string               `json:"quiet_hours_start,omitempty"`
@@ -103,7 +99,6 @@ type EventsConfig struct {
 	WaitingDwellMinutes       int                  `json:"waiting_dwell_minutes,omitempty"`
 	EscalationCooldownMinutes int                  `json:"escalation_cooldown_minutes,omitempty"`
 	TrustRules                []EventTrustRule     `json:"trust_rules,omitempty"`
-	IngressRules              []EventIngressRule   `json:"ingress_rules,omitempty"`
 	Triage                    EventTriageConfig    `json:"triage,omitzero"`
 	Proactive                 EventProactiveConfig `json:"proactive,omitzero"`
 	Alerting                  AlertingConfig       `json:"alerting,omitzero"`
@@ -138,35 +133,9 @@ func normalizeAgentNotifyStates(raw []string) []string {
 	return out
 }
 
-func agentNotifyStateEnabled(p EventProactiveConfig, state string) bool {
-	clean := strings.ToLower(strings.TrimSpace(state))
-	if clean == "" {
-		return false
-	}
-	states := p.AgentNotifyStates
-	if states == nil {
-		states = defaultAgentNotifyStates()
-	}
-	for _, st := range states {
-		if strings.EqualFold(strings.TrimSpace(st), clean) {
-			return true
-		}
-	}
-	return false
-}
-
-func defaultProactiveDigestTimes() []string {
-	return []string{"08:30", "17:30"}
-}
-
-// DefaultEventProactiveConfig returns default settings for briefings and triage notes.
+// DefaultEventProactiveConfig returns default settings for agent transition watches.
 func DefaultEventProactiveConfig() EventProactiveConfig {
-	digest := true
-	digestPing := false
 	return EventProactiveConfig{
-		DigestEnabled:     &digest,
-		DigestTimes:       defaultProactiveDigestTimes(),
-		DigestPing:        &digestPing,
 		AgentNotifyStates: defaultAgentNotifyStates(),
 	}
 }
@@ -258,19 +227,11 @@ func cloneBoolPtr(src, fallback *bool) *bool {
 }
 
 func normalizeEventProactiveConfig(p EventProactiveConfig) EventProactiveConfig {
-	p.DigestEnabled = cloneBoolPtr(p.DigestEnabled, DefaultEventProactiveConfig().DigestEnabled)
-	p.DigestPing = cloneBoolPtr(p.DigestPing, DefaultEventProactiveConfig().DigestPing)
-	if p.DigestTimes == nil {
-		p.DigestTimes = defaultProactiveDigestTimes()
-	} else if len(p.DigestTimes) > 0 {
-		p.DigestTimes = normalizeStringList(p.DigestTimes)
-	}
 	if p.AgentNotifyStates == nil {
 		p.AgentNotifyStates = defaultAgentNotifyStates()
 	} else {
 		p.AgentNotifyStates = normalizeAgentNotifyStates(p.AgentNotifyStates)
 	}
-	p.TriageNotes = truncateText(strings.TrimSpace(p.TriageNotes), 1000)
 	return p
 }
 
@@ -392,7 +353,6 @@ func normalizeEventsConfig(e EventsConfig) EventsConfig {
 		e.EscalationCooldownMinutes = def.EscalationCooldownMinutes
 	}
 	e.Triage = normalizeEventTriageConfig(e.Triage)
-	e.IngressRules = normalizeIngressRules(e.IngressRules)
 	e.Proactive = normalizeEventProactiveConfig(e.Proactive)
 	e.Alerting = normalizeAlertingConfig(e.Alerting)
 	e.Inbox = normalizeEventInboxConfig(e.Inbox)
@@ -413,9 +373,7 @@ func normalizeEventsConfig(e EventsConfig) EventsConfig {
 
 func copyEventsConfig(e EventsConfig) EventsConfig {
 	cp := normalizeEventsConfig(e)
-	if cp.Proactive.DigestTimes != nil {
-		cp.Proactive.DigestTimes = slices.Clone(cp.Proactive.DigestTimes)
-	}
+	cp.Triage = cloneEventTriageConfig(cp.Triage)
 	if cp.Proactive.AgentNotifyStates != nil {
 		cp.Proactive.AgentNotifyStates = slices.Clone(cp.Proactive.AgentNotifyStates)
 	}
@@ -431,7 +389,6 @@ func copyEventsConfig(e EventsConfig) EventsConfig {
 	if len(cp.ChannelRoutes) > 0 {
 		cp.ChannelRoutes = slices.Clone(cp.ChannelRoutes)
 	}
-	cp.IngressRules = cloneIngressRules(cp.IngressRules)
 	return cp
 }
 
@@ -558,11 +515,6 @@ func validateInboxPullSource(i int, ps PullSourceConfig, seenPull map[string]str
 }
 
 func validateEventProactiveConfig(p EventProactiveConfig) error {
-	for _, slot := range p.DigestTimes {
-		if _, ok := parseHHMM(slot); !ok {
-			return newErr(fmt.Sprintf("events.proactive.digest_times entry %q must be HH:MM (00:00-23:59)", slot), http.StatusBadRequest)
-		}
-	}
 	for _, st := range p.AgentNotifyStates {
 		if !slices.Contains(validAgentNotifyStates, st) {
 			return newErr(fmt.Sprintf("events.proactive.agent_notify_states invalid state %q (expected %s)", st, strings.Join(validAgentNotifyStates, ", ")), http.StatusBadRequest)
@@ -585,7 +537,7 @@ func ValidateEventsConfig(e EventsConfig) error {
 			return newErr(fmt.Sprintf("invalid events.timezone %q: %v", e.Timezone, err), http.StatusBadRequest)
 		}
 	}
-	if err := validateIngressRulesAndTriage(e); err != nil {
+	if err := validateEventsRoutesAndTriage(e); err != nil {
 		return err
 	}
 	if err := validateEventProactiveConfig(e.Proactive); err != nil {

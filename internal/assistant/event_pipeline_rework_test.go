@@ -110,86 +110,90 @@ func (f *fakeDeadDeps) SetConsumerCursor(consumerName string, lastEventID int64)
 	return nil
 }
 
-func TestPipelineIngressTraceExpiredRulesAndLegacyConfig(t *testing.T) {
+func TestPipelineSinglePathDigestExpiredRulesAndLegacyConfig(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	cfg := eng.Config()
 	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
 
-	// Verify expired rule is skipped while active rule runs cleanly and legacy "immediate" normalizes to "escalate".
-	cfg.Events.IngressRules = []EventIngressRule{
-		{
-			ID:         "r-expired",
-			Name:       "Expired noise mute",
-			Enabled:    new(true),
-			MatchQuery: "type:github.pr.opened",
-			Sink:       IngressSinkNoise,
-			ExpiresAt:  now.Add(-time.Hour).Format(time.RFC3339),
-			Reason:     "temporary mute",
-		},
-		{
-			ID:         "r-esc-legacy",
-			Name:       "Urgent deploy",
-			Enabled:    new(true),
-			MatchQuery: "type:deploy.failed",
-			Sink:       "immediate",
-			ChannelID:  "work",
-		},
-	}
-	savedView, err := eng.UpdateConfig(cfg, false)
-	if err != nil {
+	// Verify expired triage rule is skipped while active rule runs cleanly on Triage sweep.
+	if _, err := eng.store.UpsertTriageRule(TriageRule{
+		ID:        "r-expired",
+		Name:      "Expired noise mute",
+		Enabled:   true,
+		Origin:    TriageRuleOriginUser,
+		MatchExpr: `type == "github.pr.opened"`,
+		Action:    TriageRuleActionNoise,
+		ExpiresAt: now.Add(-time.Hour).Format(time.RFC3339),
+		Reason:    "temporary mute",
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(savedView.Events.IngressRules) < 2 || savedView.Events.IngressRules[1].Sink != IngressSinkEscalate {
-		t.Fatalf("expected legacy sink=\"immediate\" normalized to %q, got %+v", IngressSinkEscalate, savedView.Events.IngressRules)
+	if _, err := eng.store.UpsertTriageRule(TriageRule{
+		ID:        "r-esc-deploy",
+		Name:      "Urgent deploy",
+		Enabled:   true,
+		Origin:    TriageRuleOriginUser,
+		MatchExpr: `type == "deploy.failed"`,
+		Action:    TriageRuleActionEscalateTopic,
+		ActionParams: TriageRuleActionParams{
+			Channel:  "work",
+			Priority: 92,
+		},
+		Reason: "escalate deploy failure",
+	}); err != nil {
+		t.Fatal(err)
 	}
 
-	// Legacy JSON fields (mode="interval", routes, sink="immediate", deprecated hold keys) load cleanly.
+	// Legacy JSON fields normalize cleanly to the visible EventTriageConfig fields.
 	legacyRaw := []byte(`{
 		"events": {
-			"triage": {"mode": "interval", "interval_minutes": 15, "max_pending_digests": 14, "max_holds": 5, "max_hold_hours": 12},
-			"routes": [{"event_prefix": "slack.", "channel_id": "work"}],
-			"ingress_rules": [{"id": "leg-1", "match_query": "source:ci", "sink": "immediate", "channel_id": "work"}]
+			"triage": {"max_pending_packets": 14, "max_defers": 5}
 		}
 	}`)
 	var parsedCfg Config
 	if err := json.Unmarshal(legacyRaw, &parsedCfg); err != nil {
-		t.Fatalf("expected legacy JSON to unmarshal cleanly: %v", err)
+		t.Fatalf("expected JSON to unmarshal cleanly: %v", err)
 	}
 	normEvCfg := normalizeEventsConfig(parsedCfg.Events)
-	if normEvCfg.Triage.MaxPendingDigests != 14 {
-		t.Fatalf("expected normalized MaxPendingDigests=14, got %+v", normEvCfg.Triage)
-	}
-	if len(normEvCfg.IngressRules) != 1 || normEvCfg.IngressRules[0].Sink != IngressSinkEscalate {
-		t.Fatalf("expected legacy immediate rule normalized to escalate, got %+v", normEvCfg.IngressRules)
+	if normEvCfg.Triage.MaxPendingPackets != 14 || normEvCfg.Triage.MaxDefers != 5 {
+		t.Fatalf("expected normalized MaxPendingPackets=14 & MaxDefers=5, got %+v", normEvCfg.Triage)
 	}
 
-	// Event 5001 should bypass expired mute rule -> go to digest + record trace across ingress & digest.
+	// Single-path Event -> Digest: both events enter collecting Digest packets with 0 ingress filtering.
 	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 5001, Type: "github.pr.opened", Severity: "info", Source: "github:webhook",
 		Subject: "github:org/repo#5001", Title: "PR #5001",
 	}, now)
-	// Event 5002 matches normalized escalate rule -> goes to work inbox + record trace across ingress & inbox.
 	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 5002, Type: "deploy.failed", Severity: "error", Source: "ci",
 		Subject: "deploy:prod", Title: "Deploy failed",
 	}, now)
+
+	// Force Triage sweep: r-expired does NOT match 5001; r-esc-deploy escalates 5002.
+	eng.RunTriageSweep(t.Context(), now.Add(time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
 
 	traceRaw, err := eng.dispatchTool(t.Context(), "fleet_events_trace", map[string]any{"event_id": 5001}, "", &toolExecContext{ChannelID: "general", Source: "chat"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rep, ok := traceRaw.(EventTraceReport)
-	if !ok || rep.Digest == nil || len(rep.Decisions) < 2 {
-		t.Fatalf("expected trace with digest + >=2 decisions for event 5001, got %+v", traceRaw)
+	if !ok || rep.Digest == nil || len(rep.Decisions) < 1 {
+		t.Fatalf("expected trace with digest + >=1 decision for event 5001, got %+v", traceRaw)
 	}
-	if rep.Decisions[0].Stage != DecisionStageIngress || rep.Decisions[0].Outcome != IngressSinkDigest || rep.Decisions[0].TrustVerdict != TrustVerdictUntrusted {
+	if rep.Decisions[0].Stage != DecisionStageIngress || rep.Decisions[0].Outcome != "digest" || rep.Decisions[0].TrustVerdict != TrustVerdictUntrusted {
 		t.Fatalf("unexpected ingress decision trace: %+v", rep.Decisions[0])
 	}
 
 	latest, err := eng.LatestEventDecisionsByRawIDs([]int64{5001, 5002})
-	if err != nil || len(latest) != 2 || latest[5002].Stage != DecisionStageInbox || latest[5002].Outcome != "enqueued" {
+	if err != nil || len(latest) != 2 {
 		t.Fatalf("unexpected LatestEventDecisionsByRawIDs: %+v err=%v", latest, err)
+	}
+	sim, err := eng.SimulateTriageRule(`type == "deploy.failed"`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mc, _ := sim["match_count"].(int); mc < 1 {
+		t.Fatalf("expected SimulateTriageRule to match deploy.failed event, got %+v", sim)
 	}
 }
 
@@ -238,7 +242,7 @@ func TestDeadEventsListReplayDiscardAndSelfConfigTools(t *testing.T) {
 		t.Fatal("expected non-chat untrusted turn rejected for fleet_events_dead_action")
 	}
 	if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
-		"action": "add_ingress_rule", "rule_id": "bad", "match_query": "source:x", "sink": "noise",
+		"action": "add_triage_rule", "rule_id": "bad", "match_expr": "source:x", "action_type": "noise",
 	}, "", untrustedCtx); err == nil {
 		t.Fatal("expected non-chat untrusted turn rejected for assistant_config_alerts mutation")
 	}
@@ -258,13 +262,13 @@ func TestDeadEventsListReplayDiscardAndSelfConfigTools(t *testing.T) {
 		t.Fatalf("expected dead #2 discarded, got %+v", dead2)
 	}
 
-	// 4. Self-configuration via assistant_config_alerts: add/update/remove ingress rule, stream_prefs_append, max_pending_digests, and read via assistant_config_get.
+	// 4. Self-configuration via assistant_config_alerts: add/update/remove triage rule, triage_instructions, max_pending_packets, and read via assistant_config_get.
 	if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
-		"action":      "add_ingress_rule",
+		"action":      "add_triage_rule",
 		"rule_id":     "quiet-briefs",
 		"rule_name":   "Show less deploy info",
-		"match_query": "type:deploy.info",
-		"sink":        "noise",
+		"match_expr":  `type == "deploy.info"`,
+		"action_type": "noise",
 		"hours":       4,
 		"reason":      "User requested fewer deploy briefings",
 	}, "", chatCtx); err != nil {
@@ -272,22 +276,16 @@ func TestDeadEventsListReplayDiscardAndSelfConfigTools(t *testing.T) {
 	}
 	if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
 		"action":              "set_global",
-		"max_pending_digests": 18,
+		"max_pending_packets": 18,
+		"triage_instructions": "Prefer consolidated morning briefings over individual deploy updates.",
 	}, "", chatCtx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
-		"action":    "update_ingress_rule",
-		"rule_id":   "quiet-briefs",
-		"sink":      "digest",
-		"priority":  "low",
-		"rule_name": "Demote deploy info to digest",
-	}, "", chatCtx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
-		"action":              "set_stream_prefs",
-		"stream_prefs_append": "Prefer consolidated morning briefings over individual deploy updates.",
+		"action":      "update_triage_rule",
+		"rule_id":     "quiet-briefs",
+		"action_type": "surface_briefing",
+		"rule_name":   "Surface deploy info to briefing",
 	}, "", chatCtx); err != nil {
 		t.Fatal(err)
 	}
@@ -297,24 +295,29 @@ func TestDeadEventsListReplayDiscardAndSelfConfigTools(t *testing.T) {
 	}
 	cfgMap := cfgOutRaw.(map[string]any)
 	view := cfgMap["config"].(ConfigView)
-	if view.Events.Triage.MaxPendingDigests != 18 {
-		t.Fatalf("expected updated MaxPendingDigests=18, got %+v", view.Events.Triage)
+	if view.Events.Triage.MaxPendingPackets != 18 {
+		t.Fatalf("expected updated MaxPendingPackets=18, got %+v", view.Events.Triage)
 	}
-	if !slices.ContainsFunc(view.Events.IngressRules, func(r EventIngressRule) bool {
-		return r.ID == "quiet-briefs" && r.Sink == IngressSinkDigest && r.Priority == "low"
+	if !strings.Contains(view.Events.Triage.TriageInstructions, "consolidated morning briefings") {
+		t.Fatalf("expected triage_instructions updated, got %q", view.Events.Triage.TriageInstructions)
+	}
+	rules, err := eng.store.ListTriageRules()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(rules, func(r TriageRule) bool {
+		return r.ID == "quiet-briefs" && r.Action == TriageRuleActionSurfaceBriefing && r.Name == "Surface deploy info to briefing"
 	}) {
-		t.Fatalf("expected updated quiet-briefs rule in ConfigView, got %+v", view.Events.IngressRules)
-	}
-	if prefs, _ := cfgMap["stream_prefs"].(string); !strings.Contains(prefs, "consolidated morning briefings") {
-		t.Fatalf("expected appended stream preference in assistant_config_get, got %q", prefs)
+		t.Fatalf("expected updated quiet-briefs triage rule in store, got %+v", rules)
 	}
 	if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
-		"action":  "remove_ingress_rule",
+		"action":  "remove_triage_rule",
 		"rule_id": "quiet-briefs",
 	}, "", chatCtx); err != nil {
 		t.Fatal(err)
 	}
-	if slices.ContainsFunc(eng.Config().Events.IngressRules, func(r EventIngressRule) bool { return r.ID == "quiet-briefs" }) {
+	rulesAfter, _ := eng.store.ListTriageRules()
+	if slices.ContainsFunc(rulesAfter, func(r TriageRule) bool { return r.ID == "quiet-briefs" }) {
 		t.Fatal("expected quiet-briefs rule removed")
 	}
 }

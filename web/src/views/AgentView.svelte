@@ -4,6 +4,7 @@
   import ActionsView from "./ActionsView.svelte";
   import MemoryView from "./MemoryView.svelte";
   import SkillsView from "./SkillsView.svelte";
+  import TriageView from "./TriageView.svelte";
 
   interface Props {
     ctx?: NavContext;
@@ -28,6 +29,13 @@
       return {
         section: "actions" as const,
         childSub: activeSub.slice("actions".length).replace(/^\//, ""),
+      };
+    }
+
+    if (isAdmin && (activeSub === "triage" || activeSub.startsWith("triage/"))) {
+      return {
+        section: "triage" as const,
+        childSub: activeSub.slice("triage".length).replace(/^\//, ""),
       };
     }
 
@@ -97,6 +105,14 @@
       </button>
       <button
         type="button"
+        class={`inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border-0 px-3 py-1.5 [font:inherit] text-[12.5px] transition-[background-color,color,box-shadow] duration-150 ${parsed.section === "triage" ? "bg-surface font-semibold text-text shadow-btn" : "bg-transparent font-medium text-text-muted hover:text-text"}`}
+        aria-pressed={parsed.section === "triage" ? "true" : "false"}
+        onclick={() => doNavigate("#agent/triage")}
+      >
+        Triage
+      </button>
+      <button
+        type="button"
         class={`inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border-0 px-3 py-1.5 [font:inherit] text-[12.5px] transition-[background-color,color,box-shadow] duration-150 ${parsed.section === "memory" ? "bg-surface font-semibold text-text shadow-btn" : "bg-transparent font-medium text-text-muted hover:text-text"}`}
         aria-pressed={parsed.section === "memory" ? "true" : "false"}
         onclick={() => doNavigate("#agent/memory")}
@@ -116,6 +132,8 @@
   <SkillsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/skills" />
 {:else if parsed.section === "actions" && appStore.isAdmin}
   <ActionsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/actions" />
+{:else if parsed.section === "triage" && appStore.isAdmin}
+  <TriageView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/triage" />
 {:else}
   <MemoryView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/memory" />
 {/if}

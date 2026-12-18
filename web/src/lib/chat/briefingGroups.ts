@@ -1,15 +1,16 @@
 import { getStringProp, isJsonObject, type JsonObject, type JsonValue } from '../decode';
 import { type ExternalLink, readExternalLinksProp } from '../externalLinks';
-import type {
-  BriefingLinkedTopic,
-  DigestBrief,
-  LiveBriefingCounts,
-  LiveBriefingItem,
-} from '../triageTypes';
-import type { BadgeVariant } from '../types';
-import { compareBriefingPriority, decodeDigestBrief, maxGroupPriority } from './briefingPriority';
+import type { BriefingLinkedTopic, LiveBriefingItem, PacketOpenLoop } from '../triageTypes';
+import {
+  compareBriefingPriority,
+  decodeOpenLoops,
+  decodeStringArray,
+  maxGroupPriority,
+} from './briefingPriority';
 
 export {
+  briefingSeverityVariant,
+  computeLiveBriefingCounts,
   formatBriefingExpiryHint,
   formatBriefingNextCheckHint,
   formatBriefingSummaryText,
@@ -24,7 +25,10 @@ export interface BriefingItem {
   brief_line: string;
   summary: string;
   suggested_action: string;
-  brief?: DigestBrief;
+  facts?: string[];
+  open_loops?: PacketOpenLoop[];
+  digest_count?: number;
+  trace_key?: string;
   external_links?: ExternalLink[];
   briefing_state: string;
   priority_score: number;
@@ -282,14 +286,14 @@ export function decodeBriefingItem(
   raw: JsonObject,
   overrides: Record<string, Partial<BriefingItem> | undefined>
 ) {
-  const digestId = getStringProp(raw, 'digest_id');
+  const digestId = getStringProp(raw, 'digest_id') || getStringProp(raw, 'id');
 
   if (!digestId) {
     return null;
   }
 
   const override = overrides[digestId];
-  const rawTitle = getStringProp(raw, 'title') || digestId;
+  const rawTitle = getStringProp(raw, 'headline') || getStringProp(raw, 'title') || digestId;
   const rawSubject = getStringProp(raw, 'subject');
 
   const norm = normalizeGroupFields({
@@ -300,18 +304,24 @@ export function decodeBriefingItem(
     groupLabel: getStringProp(raw, 'group_label'),
   });
 
+  const facts = decodeStringArray(raw.facts);
+  const openLoops = decodeOpenLoops(raw.open_loops);
+
   return {
     digest_id: digestId,
     category: norm.category,
     severity: getStringProp(raw, 'severity'),
     subject: rawSubject,
     title: rawTitle,
-    brief_line: getStringProp(raw, 'brief_line'),
+    brief_line: getStringProp(raw, 'brief_line') || rawTitle,
     summary: getStringProp(raw, 'summary'),
     suggested_action: getStringProp(raw, 'suggested_action'),
-    brief: decodeDigestBrief(raw.brief),
+    facts: facts.length > 0 ? facts : undefined,
+    open_loops: openLoops.length > 0 ? openLoops : undefined,
+    digest_count: finiteOrZero(raw.digest_count),
+    trace_key: getStringProp(raw, 'trace_key'),
     external_links: readExternalLinksProp(raw, 'external_links'),
-    briefing_state: getStringProp(raw, 'briefing_state'),
+    briefing_state: getStringProp(raw, 'briefing_state') || getStringProp(raw, 'state'),
     priority_score: finiteOrZero(raw.priority_score),
     priority_reason: getStringProp(raw, 'priority_reason'),
     live_status: getStringProp(raw, 'live_status'),
@@ -482,27 +492,50 @@ function textOrEmpty(val: string | undefined) {
   return val ?? '';
 }
 
-export function liveItemToBriefingItem(item: LiveBriefingItem) {
-  const norm = normalizeGroupFields({
+function resolveLiveOptionalArrays(item: LiveBriefingItem) {
+  return {
+    facts: Array.isArray(item.facts) && item.facts.length > 0 ? item.facts : undefined,
+    open_loops:
+      Array.isArray(item.open_loops) && item.open_loops.length > 0 ? item.open_loops : undefined,
+    digest_count: item.digest_count ?? 0,
+    trace_key: textOrEmpty(item.trace_key),
+    briefing_state: textOrEmpty(item.briefing_state ?? item.state),
+    linked_topics: item.linked_topics ?? [],
+  };
+}
+
+function resolveLiveItemTitle(item: LiveBriefingItem) {
+  const resolvedId = item.id ?? item.digest_id;
+  const resolvedTitle = item.headline ?? item.title;
+
+  return resolvedTitle || resolvedId;
+}
+
+function normalizeLiveItemGroup(item: LiveBriefingItem, resolvedTitle: string) {
+  return normalizeGroupFields({
     category: item.category || 'other',
-    title: item.title || item.digest_id,
+    title: resolvedTitle,
     subject: textOrEmpty(item.subject),
     groupKey: item.group_key || item.category || 'other',
     groupLabel: item.group_label || item.category || 'Updates',
   });
+}
+
+export function liveItemToBriefingItem(item: LiveBriefingItem) {
+  const resolvedId = item.id ?? item.digest_id;
+  const resolvedTitle = resolveLiveItemTitle(item);
+  const norm = normalizeLiveItemGroup(item, resolvedTitle);
 
   return {
-    digest_id: item.digest_id,
+    digest_id: resolvedId,
     category: norm.category,
     severity: item.severity || 'info',
     subject: textOrEmpty(item.subject),
-    title: item.title || item.digest_id,
-    brief_line: textOrEmpty(item.brief_line),
+    title: resolvedTitle,
+    brief_line: textOrEmpty(item.brief_line) || resolvedTitle,
     summary: textOrEmpty(item.summary),
     suggested_action: textOrEmpty(item.suggested_action),
-    brief: item.brief,
     external_links: item.external_links,
-    briefing_state: textOrEmpty(item.briefing_state),
     priority_score: item.priority_score ?? 0,
     priority_reason: textOrEmpty(item.priority_reason),
     live_status: textOrEmpty(item.live_status),
@@ -514,7 +547,6 @@ export function liveItemToBriefingItem(item: LiveBriefingItem) {
     channel_id: item.channel_id || 'general',
     topic_id: textOrEmpty(item.topic_id),
     topic_slug: textOrEmpty(item.topic_slug),
-    linked_topics: item.linked_topics ?? [],
     group_key: norm.groupKey || 'other',
     group_label: norm.groupLabel || 'Updates',
     urgency: item.urgency || 'fyi',
@@ -524,45 +556,6 @@ export function liveItemToBriefingItem(item: LiveBriefingItem) {
     hold_until: '',
     expires_at: textOrEmpty(item.expires_at),
     expiry_condition: textOrEmpty(item.expiry_condition),
+    ...resolveLiveOptionalArrays(item),
   } satisfies BriefingItem;
-}
-
-export function computeLiveBriefingCounts(
-  items: LiveBriefingItem[],
-  prevCounts?: Partial<LiveBriefingCounts>
-) {
-  let action = 0;
-  let fyi = 0;
-
-  for (const it of items) {
-    const urg = (it.urgency || '').trim().toLowerCase();
-    const sev = (it.severity || '').trim().toLowerCase();
-
-    if (urg === 'action' || sev === 'critical' || sev === 'error' || sev === 'warn') {
-      action += 1;
-    } else {
-      fyi += 1;
-    }
-  }
-
-  return {
-    deferred: prevCounts?.deferred || 0,
-    total: items.length,
-    action,
-    fyi,
-  } satisfies LiveBriefingCounts;
-}
-
-export function briefingSeverityVariant(sev: string) {
-  const clean = sev.trim().toLowerCase();
-
-  if (clean === 'critical' || clean === 'error' || clean === 'high') {
-    return 'danger' satisfies BadgeVariant;
-  }
-
-  if (clean === 'warn' || clean === 'warning' || clean === 'medium') {
-    return 'warn' satisfies BadgeVariant;
-  }
-
-  return 'neutral' satisfies BadgeVariant;
 }

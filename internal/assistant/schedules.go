@@ -111,19 +111,19 @@ func formatIntervalLabel(seconds int) string {
 
 func nextDigestRunAt(cfg EventsConfig, now time.Time, lastSlot string) (nextRunUTC, lastRunUTC string) {
 	loc := resolveEventsTimezone(cfg.Timezone)
-	pCfg := normalizeEventProactiveConfig(cfg.Proactive)
+	tCfg := normalizeEventTriageConfig(cfg.Triage)
 	if lastSlot != "" {
 		if parsed, err := time.ParseInLocation("2006-01-02@15:04", lastSlot, loc); err == nil {
 			lastRunUTC = formatTimerUTC(parsed)
 		}
 	}
-	if len(pCfg.DigestTimes) == 0 {
+	if len(tCfg.ScheduledFlushTimes) == 0 {
 		return "", lastRunUTC
 	}
 	localNow := now.In(loc)
 	var best time.Time
 	for dayOffset := range 2 {
-		for _, raw := range pCfg.DigestTimes {
+		for _, raw := range tCfg.ScheduledFlushTimes {
 			m, ok := parseHHMM(raw)
 			if !ok {
 				continue
@@ -151,9 +151,9 @@ func (e *Engine) buildBuiltinSchedules(cfg Config, now time.Time) []BuiltinSched
 	out := make([]BuiltinSchedule, 0, 2+len(cfg.Events.Inbox.PullSources))
 
 	eventsEnabled := cfg.Events.Enabled == nil || *cfg.Events.Enabled
-	digestEnabled := cfg.Events.Proactive.DigestEnabled == nil || *cfg.Events.Proactive.DigestEnabled
-	pCfg := normalizeEventProactiveConfig(cfg.Events.Proactive)
-	if eventsEnabled && digestEnabled && len(pCfg.DigestTimes) > 0 {
+	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
+	flushEnabled := tCfg.ScheduledFlushEnabled == nil || *tCfg.ScheduledFlushEnabled
+	if eventsEnabled && flushEnabled && len(tCfg.ScheduledFlushTimes) > 0 {
 		lastSlot := ""
 		if e.store != nil {
 			lastSlot, _, _ = e.store.GetMeta(metaKeyDigestLastSlot)
@@ -164,15 +164,15 @@ func (e *Engine) buildBuiltinSchedules(cfg Config, now time.Time) []BuiltinSched
 		out = append(out, BuiltinSchedule{
 			ID:            "builtin:digest",
 			Kind:          "digest",
-			Name:          "Event Digest",
-			Description:   "Compacts unhandled Fleet, Slack, and GitHub events into the Inbox Digest store for review or escalation.",
-			ScheduleLabel: fmt.Sprintf("Daily at %s (%s)", strings.Join(pCfg.DigestTimes, ", "), tzAbbr),
+			Name:          "Scheduled Triage Flush",
+			Description:   "Flushes pending Digest packets and refreshes the Live Briefing.",
+			ScheduleLabel: fmt.Sprintf("Daily at %s (%s)", strings.Join(tCfg.ScheduledFlushTimes, ", "), tzAbbr),
 			Timezone:      loc.String(),
 			ChannelID:     "digest",
 			Enabled:       true,
 			LastRunAt:     lastRun,
 			NextRunAt:     nextRun,
-			SettingsTab:   "alerts",
+			SettingsTab:   "triage",
 		})
 	}
 
