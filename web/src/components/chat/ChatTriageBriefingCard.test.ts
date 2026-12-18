@@ -141,9 +141,14 @@ describe('ChatTriageBriefingCard', () => {
     expect(screen.getByRole('link', { name: /^PR #77/ }).getAttribute('href')).toBe(
       'https://github.com/org/repo/pull/77'
     );
-    const slackApp = screen.getByRole('link', { name: 'Slack #lunch (Open in app)' });
+    const slackApp = screen.getByRole('link', { name: /^Slack #lunch$/ });
     expect(slackApp.getAttribute('href')).toBe('slack://channel?team=T1&id=C2');
     expect(slackApp.getAttribute('target')).toBeNull();
+    expect(slackApp.getAttribute('rel')).toBeNull();
+    const slackWeb = screen.getByRole('link', { name: 'Slack #lunch (Open in browser)' });
+    expect(slackWeb.getAttribute('href')).toBe('https://acme.slack.com/archives/C2/p1');
+    expect(slackWeb.getAttribute('target')).toBe('_blank');
+    expect(slackWeb.getAttribute('rel')).toBe('noopener noreferrer');
 
     const traceBtns = screen.getAllByRole('button', { name: 'Trace' });
     expect(traceBtns).toHaveLength(2);

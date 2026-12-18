@@ -161,12 +161,33 @@
   function renderChannels() {
     const tbody = document.getElementById('channels-tbody');
     clearEl(tbody);
+    const teamByAccount = new Map();
+    const accounts = (state.status && state.status.accounts) || [];
+    for (const a of accounts) {
+      if (a && a.id && a.team_id) {
+        teamByAccount.set(a.id, a.team_id);
+      }
+    }
     for (const ch of state.channels) {
       const tr = mk('tr');
       tr.appendChild(mk('td', '', ch.account));
       const chTd = mk('td');
       const chLabel = (ch.channel_name ? '#' + ch.channel_name + ' ' : '') + '(' + ch.channel_id + ')';
-      if (ch.channel_url && ch.channel_url.startsWith('https://')) {
+      const teamID = teamByAccount.get(ch.account);
+      const hasWebURL = Boolean(ch.channel_url && ch.channel_url.startsWith('https://'));
+      if (teamID && ch.channel_id) {
+        const appLink = mk('a', '', chLabel);
+        appLink.href = 'slack://channel?team=' + encodeURIComponent(teamID) + '&id=' + encodeURIComponent(ch.channel_id);
+        chTd.appendChild(appLink);
+        if (hasWebURL) {
+          chTd.appendChild(document.createTextNode(' '));
+          const webLink = mk('a', '', '(web)');
+          webLink.href = ch.channel_url;
+          webLink.target = '_blank';
+          webLink.rel = 'noopener noreferrer';
+          chTd.appendChild(webLink);
+        }
+      } else if (hasWebURL) {
         const a = mk('a', '', chLabel);
         a.href = ch.channel_url;
         a.target = '_blank';
