@@ -23,6 +23,7 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	if items == nil {
 		items = []BriefingItem{}
 	}
+	e.hydrateBriefingAttachedSessions(items)
 	var counts LiveBriefingCounts
 	counts.Total = len(items)
 	for _, it := range items {
@@ -80,6 +81,9 @@ func (e *Engine) ClearLiveBriefingBoard(scope, groupKey string) (int, LiveBriefi
 			cleared++
 			e.closeLinkedTopicsForBriefing(context.Background(), it.ID)
 		}
+	}
+	if cleared > 0 {
+		e.publishEvent(StreamEvent{Type: "session_owners_updated", Data: map[string]any{"action": "briefing_cleared", "count": cleared}})
 	}
 	e.publishEvent(StreamEvent{
 		Type: "attention_updated",

@@ -252,10 +252,10 @@ func TestAttentionTopicsInvestigateAndMutes(t *testing.T) {
 	if len(userRules) != 2 {
 		t.Fatalf("expected 2 user triage rules created, got %+v", userRules)
 	}
-	termRule, _ := EvaluateTriageRulesForPacket(allRules, DigestPacket{
+	termRule, _ := EvaluateTriageRulesForPacketWithContext(allRules, DigestPacket{
 		Subject:  "slack:work:C999*",
 		Severity: "info",
-	}, nil, nil, nil, time.Now().UTC())
+	}, nil, nil, nil, TriageRuleEvalContext{}, time.Now().UTC())
 	_ = termRule
 	if err := eng.store.DeleteTriageRule(userRules[0].ID); err != nil {
 		t.Fatalf("DeleteTriageRule failed: %v", err)

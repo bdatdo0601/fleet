@@ -1,6 +1,7 @@
 <script lang="ts">
   import { relTime } from "../../../lib/chat/format";
   import { cleanUntrustedEventDisplay } from "../../../lib/chat/messages";
+  import { detachSessionFromTopic, formatShortSessionId } from "../../../lib/chat/sessionOwnerApi";
   import {
     canMergeTopics,
     formatTopicStatusText,
@@ -219,8 +220,16 @@
     <span class="text-[11px] text-text-soft leading-5">{relTime(t.updated_at)}</span>
     {#if !selectMode}
       {#if onStopTopic && (t.attention_state === "running" || t.attention_state === "queued")}
-        <button type="button" class="relative btn btn-sm btn-danger -my-1 max-md:min-h-10" onclick={() => onStopTopic?.(t.id, t)}>
+        <button type="button" class="relative z-[1] btn btn-sm btn-danger -my-1 max-md:min-h-10" onclick={() => onStopTopic?.(t.id, t)}>
           Stop
+        </button>
+      {:else if isArchived && onToggleStatus}
+        <button
+          type="button"
+          class="relative z-[1] btn btn-sm -my-1 max-md:min-h-10"
+          onclick={() => onToggleStatus?.(t, "ongoing")}
+        >
+          Reopen
         </button>
       {/if}
       <button
@@ -242,6 +251,11 @@
         </span>
       {/if}
       <code class="inline-code">${t.slug}</code>
+      {#if t.continued_from_topic_id}
+        <span class="inline-flex items-center px-1 py-[0.5px] ml-1 rounded border border-border-subtle bg-surface-alt/60 text-[10px] text-text-soft">
+          Continued
+        </span>
+      {/if}
       {#if statusText}
         <span> · {statusText}</span>
       {/if}
@@ -251,6 +265,34 @@
     </div>
     {#if preview}
       <div class="w-full truncate text-xs text-text-soft">{preview}</div>
+    {/if}
+    {#if (t.linked_briefings?.length ?? 0) > 0 || (t.attached_sessions?.length ?? 0) > 0}
+      <div class="relative z-[1] flex flex-wrap items-center gap-1 basis-full pt-0.5">
+        {#each t.linked_briefings ?? [] as lb (lb.briefing_id)}
+          <span
+            class="inline-flex items-center px-1.5 py-[1px] rounded-[5px] border border-warn-border/70 bg-warn-soft/35 text-[10px] text-text-muted max-w-[160px] truncate"
+            title={`Briefing: ${lb.headline} (${lb.state})`}
+          >
+            {lb.headline}
+          </span>
+        {/each}
+        {#each t.attached_sessions ?? [] as sess (sess.session_id)}
+          <span
+            class="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px] border border-border-subtle bg-surface-alt/60 font-mono text-[10px] text-text-muted"
+            title={sess.session_id}
+          >
+            <span>{formatShortSessionId(sess.session_id)}</span>
+            <button
+              type="button"
+              class="border-0 bg-transparent p-0 text-[10px] text-text-soft hover:text-danger-text cursor-pointer"
+              aria-label={`Detach ${sess.session_id}`}
+              onclick={() => void detachSessionFromTopic(t.id, sess.session_id)}
+            >
+              ×
+            </button>
+          </span>
+        {/each}
+      </div>
     {/if}
   </div>
 

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
+  import { fetchSessionOwners } from "../../lib/chat/sessionOwnerApi";
   import {
     type DrawerBadgeTone,
     detectClientPlatform,
@@ -20,6 +21,7 @@
   import { getStringProp, readErrorMessage } from "../../lib/decode";
   import { reconcileKeyedArray } from "../../lib/reconcile";
   import { appStore } from "../../lib/stores/app.svelte";
+  import type { SessionOwnerSummary } from "../../lib/triageTypes";
   import type { AgentSession } from "../../lib/types";
   import SessionQuickSpawn from "./sessions/SessionQuickSpawn.svelte";
   import SessionsListPane from "./sessions/SessionsListPane.svelte";
@@ -61,6 +63,7 @@
   let spawnOpen = $state(false);
   let sessions = $state<AgentSession[]>([]);
   let closedSessions = $state<AgentSession[]>([]);
+  let sessionOwners = $state<Record<string, SessionOwnerSummary>>({});
   let loadedOnce = $state(false);
   let loading = $state(false);
   let loadError = $state("");
@@ -198,7 +201,13 @@
     void loadDeviceIPs();
 
     try {
-      let all = await fetchSessionsList(includeClosed, ctrl.signal);
+      const [loadedAll, nextOwners] = await Promise.all([
+        fetchSessionsList(includeClosed, ctrl.signal),
+        fetchSessionOwners(ctrl.signal).catch(() => sessionOwners),
+      ]);
+
+      let all = loadedAll;
+      sessionOwners = nextOwners;
 
       if (destroyed || seq !== loadSeq || ctrl.signal.aborted) {
         return;
@@ -264,7 +273,14 @@
     const kind = getStringProp(data, "kind");
     const agentAttention = type === "attention_updated" && (!kind || kind === "agent");
 
-    if (type === "resync" || type === "session_progress" || agentAttention) {
+    if (
+      type === "resync" ||
+      type === "session_progress" ||
+      type === "session_owners_updated" ||
+      type === "briefing_updated" ||
+      type === "topics_updated" ||
+      agentAttention
+    ) {
       scheduleRefresh();
     }
   }
@@ -436,6 +452,7 @@
     bind:listEl
     {sessions}
     {closedSessions}
+    {sessionOwners}
     {loading}
     {loadedOnce}
     {loadError}

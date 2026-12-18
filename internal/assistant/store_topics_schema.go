@@ -4,7 +4,96 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+
+	"github.com/bdatdo0601/fleet/internal/registry"
 )
+
+const metaKeySchemaV4TopicRearch = "schema_v4_topic_rearch"
+
+const v4TopicTablesSchema = `
+CREATE TABLE IF NOT EXISTS assistant_topics (
+  id                       TEXT PRIMARY KEY,
+  channel_id               TEXT NOT NULL,
+  context_epoch            INTEGER NOT NULL DEFAULT 1,
+  slug                     TEXT NOT NULL,
+  title                    TEXT NOT NULL,
+  status                   TEXT NOT NULL DEFAULT 'ongoing',
+  origin                   TEXT NOT NULL DEFAULT 'user',
+  continued_from_topic_id  TEXT NOT NULL DEFAULT '',
+  closing_summary          TEXT NOT NULL DEFAULT '',
+  summary                  TEXT NOT NULL DEFAULT '',
+  model                    TEXT NOT NULL DEFAULT '',
+  pinned                   INTEGER NOT NULL DEFAULT 0,
+  title_refined            INTEGER NOT NULL DEFAULT 0,
+  title_msg_count          INTEGER NOT NULL DEFAULT 0,
+  title_locked             INTEGER NOT NULL DEFAULT 0,
+  needs_user               INTEGER NOT NULL DEFAULT 0,
+  approval_policy          TEXT NOT NULL DEFAULT '',
+  deferred_until           TEXT NOT NULL DEFAULT '',
+  archive_check_count      INTEGER NOT NULL DEFAULT 0,
+  next_archive_check_at    TEXT NOT NULL DEFAULT '',
+  active_mcp_servers       TEXT NOT NULL DEFAULT '[]',
+  created_at               TEXT NOT NULL,
+  updated_at               TEXT NOT NULL,
+  closed_at                TEXT NOT NULL DEFAULT '',
+  UNIQUE(channel_id, context_epoch, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_topics_lookup
+  ON assistant_topics(channel_id, context_epoch, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS assistant_topic_aliases (
+  channel_id    TEXT NOT NULL,
+  context_epoch INTEGER NOT NULL,
+  alias_slug    TEXT NOT NULL,
+  topic_id      TEXT NOT NULL,
+  created_at    TEXT NOT NULL,
+  PRIMARY KEY (channel_id, context_epoch, alias_slug)
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_topic_aliases_topic
+  ON assistant_topic_aliases(topic_id);
+
+CREATE TABLE IF NOT EXISTS assistant_topic_bindings (
+  topic_id     TEXT NOT NULL,
+  provider     TEXT NOT NULL,
+  account      TEXT NOT NULL,
+  channel_id   TEXT NOT NULL,
+  channel_name TEXT NOT NULL DEFAULT '',
+  channel_type TEXT NOT NULL DEFAULT '',
+  thread_ts    TEXT NOT NULL DEFAULT '',
+  root_ts      TEXT NOT NULL DEFAULT '',
+  last_ts      TEXT NOT NULL DEFAULT '',
+  subject      TEXT NOT NULL DEFAULT '',
+  read_tool    TEXT NOT NULL DEFAULT '',
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  PRIMARY KEY (topic_id, provider, account, channel_id, thread_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_topic_bindings_lookup
+  ON assistant_topic_bindings(provider, account, channel_id, thread_ts);
+
+CREATE TABLE IF NOT EXISTS assistant_topic_keys (
+  topic_id    TEXT NOT NULL,
+  entity_key  TEXT NOT NULL,
+  kind        TEXT NOT NULL DEFAULT '',
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (topic_id, entity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_topic_keys_entity
+  ON assistant_topic_keys(entity_key, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS assistant_session_owners (
+  session_id     TEXT PRIMARY KEY,
+  owner_kind     TEXT NOT NULL CHECK(owner_kind IN ('topic','briefing')),
+  owner_id       TEXT NOT NULL,
+  explicit_watch INTEGER NOT NULL DEFAULT 0,
+  attached_by    TEXT NOT NULL DEFAULT '',
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_session_owners_owner
+  ON assistant_session_owners(owner_kind, owner_id);
+`
 
 func hasTableColumn(db *sql.DB, table, col string) (bool, error) {
 	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
@@ -93,11 +182,30 @@ func migrateTopicsSchema(db *sql.DB) error {
 			resolved_at    TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (message_id, widget_index)
 		)`,
+		`CREATE TABLE IF NOT EXISTS assistant_topic_keys (
+			topic_id    TEXT NOT NULL,
+			entity_key  TEXT NOT NULL,
+			kind        TEXT NOT NULL DEFAULT '',
+			created_at  TEXT NOT NULL,
+			updated_at  TEXT NOT NULL,
+			PRIMARY KEY (topic_id, entity_key)
+		)`,
+		`CREATE TABLE IF NOT EXISTS assistant_session_owners (
+			session_id     TEXT PRIMARY KEY,
+			owner_kind     TEXT NOT NULL CHECK(owner_kind IN ('topic','briefing')),
+			owner_id       TEXT NOT NULL,
+			explicit_watch INTEGER NOT NULL DEFAULT 0,
+			attached_by    TEXT NOT NULL DEFAULT '',
+			created_at     TEXT NOT NULL,
+			updated_at     TEXT NOT NULL
+		)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_messages_topic ON assistant_messages(channel_id, context_epoch, topic_id, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_inbox_topic ON assistant_inbox(channel_id, topic_id, status, id ASC)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_approvals_topic ON assistant_approvals(channel_id, topic_id, status)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_topic_aliases_topic ON assistant_topic_aliases(topic_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_topic_bindings_lookup ON assistant_topic_bindings(provider, account, channel_id, thread_ts)`,
+		`CREATE INDEX IF NOT EXISTS idx_assistant_topic_keys_entity ON assistant_topic_keys(entity_key, updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_assistant_session_owners_owner ON assistant_session_owners(owner_kind, owner_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_assistant_timers_topic ON assistant_timers(topic_id, enabled)`,
 		`CREATE INDEX IF NOT EXISTS idx_ext_msg_refs_msg ON assistant_external_message_refs(source, message_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_widget_actions_open_exp ON assistant_widget_actions(status, expires_at)`,
@@ -138,8 +246,9 @@ func ensureTopicsExtraColumns(db *sql.DB) error {
 		{"assistant_topics", "deferred_until", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_topics", "model", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_topics", "active_mcp_servers", "TEXT NOT NULL DEFAULT '[]'"},
-		{"assistant_topics", "active_sessions", "TEXT NOT NULL DEFAULT '[]'"},
-		{"assistant_topics", "group_key", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_topics", "origin", "TEXT NOT NULL DEFAULT 'user'"},
+		{"assistant_topics", "continued_from_topic_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_topics", "closing_summary", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_inbox", "attempts", "INTEGER NOT NULL DEFAULT 0"},
 		{"assistant_timers", "topic_id", "TEXT NOT NULL DEFAULT ''"},
 		{"assistant_timers", "max_runs", "INTEGER NOT NULL DEFAULT 0"},
@@ -250,4 +359,53 @@ func migrateFrontierAndAuthTables(db *sql.DB) error {
 		}
 	}
 	return tx.Commit()
+}
+
+func migrateV4TopicRearchReset(db *sql.DB) error {
+	if err := runOnceMetaMigration(db, metaKeySchemaV4TopicRearch, func() error {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		stmts := []string{
+			`DROP TABLE IF EXISTS assistant_topic_keys`,
+			`DROP TABLE IF EXISTS assistant_session_owners`,
+			`DROP TABLE IF EXISTS assistant_topic_bindings`,
+			`DROP TABLE IF EXISTS assistant_topic_aliases`,
+			`DROP TABLE IF EXISTS assistant_topics`,
+			`DELETE FROM assistant_briefing_topics`,
+			`DELETE FROM assistant_run_steps WHERE run_id IN (SELECT id FROM assistant_runs WHERE topic_id != '')`,
+			`DELETE FROM assistant_runs WHERE topic_id != ''`,
+			`DELETE FROM assistant_messages WHERE topic_id != ''`,
+			`DELETE FROM assistant_inbox WHERE topic_id != ''`,
+			`DELETE FROM assistant_approvals WHERE topic_id != ''`,
+			`DELETE FROM assistant_timers WHERE topic_id != ''`,
+			`DELETE FROM assistant_external_message_refs WHERE topic_id != ''`,
+			`DELETE FROM assistant_widget_actions WHERE topic_id != ''`,
+			`DELETE FROM assistant_frontier_grants WHERE topic_id != ''`,
+			`DELETE FROM assistant_auth_grants WHERE topic_id != ''`,
+			`DELETE FROM assistant_sandbox_files WHERE topic_id != ''`,
+			`UPDATE assistant_event_decisions SET topic_id = '' WHERE topic_id != ''`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(v4TopicTablesSchema); err != nil {
+			return err
+		}
+		if err := syncBuiltinTriageRulesTx(tx, registry.NowISO()); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}); err != nil {
+		return err
+	}
+	if _, err := db.Exec(v4TopicTablesSchema); err != nil {
+		return err
+	}
+	return nil
 }

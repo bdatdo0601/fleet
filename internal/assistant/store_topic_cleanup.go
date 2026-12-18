@@ -61,6 +61,7 @@ func (s *Store) FindTopicByRefAnyChannel(ref string) (*Topic, error) {
 	defer s.mu.Unlock()
 
 	if top, err := scanTopic(s.db.QueryRow(`SELECT `+topicSelectCols+` FROM assistant_topics WHERE id = ?`, clean)); err == nil {
+		s.hydrateTopicSessionsLocked(&top)
 		return &top, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -110,6 +111,7 @@ func (s *Store) listTopicsForAnyChannelLookup() ([]Topic, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	s.hydrateTopicsSessionsLocked(all)
 	return all, nil
 }
 
@@ -176,7 +178,11 @@ func (s *Store) FindEmptyOrphanTopics(olderThanISO string, limit int) ([]Topic, 
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.hydrateTopicsSessionsLocked(out)
+	return out, nil
 }
 
 // FindStaleNeedsUserTopics returns unpinned ongoing topics with needs_user=1 idle since idleCutoffISO whose next check is due and without pending approvals.
@@ -216,7 +222,11 @@ func (s *Store) FindStaleNeedsUserTopics(nowISO, idleCutoffISO string, limit int
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.hydrateTopicsSessionsLocked(out)
+	return out, nil
 }
 
 // TopicHasUserMessage reports whether topicID contains at least one user-authored message.

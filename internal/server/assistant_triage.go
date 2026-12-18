@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -296,6 +297,18 @@ func registerAssistantBriefingRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": cleared, "board": board})
 		return nil
 	}))
+	registerAssistantSessionAttachmentRoutes(mux, route, eng, "/v1/assistant/briefing/{id}/sessions", assistant.SessionOwnerKindBriefing, "briefing_id")
+}
+
+func decodedAssistantPathParam(r *http.Request, name string) string {
+	raw := strings.TrimSpace(r.PathValue(name))
+	if raw == "" {
+		return ""
+	}
+	if unesc, err := url.PathUnescape(raw); err == nil {
+		return strings.TrimSpace(unesc)
+	}
+	return raw
 }
 
 func registerAssistantEventTraceRoutes(

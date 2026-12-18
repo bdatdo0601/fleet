@@ -303,27 +303,20 @@ func (e *Engine) buildReferencedTopicsContext(ch Channel, refIDs []string) strin
 
 func (e *Engine) bindTopicSession(topicID string, refs ...string) {
 	cleanTopic := strings.TrimSpace(topicID)
-	if cleanTopic == "" || e.store == nil {
+	if cleanTopic == "" || e == nil || e.store == nil {
 		return
 	}
-	var add []string
+	chosen := ""
 	for _, r := range refs {
 		if c := strings.TrimSpace(r); c != "" {
-			add = append(add, c)
+			chosen = c
+			break
 		}
 	}
-	if len(add) == 0 {
+	if chosen == "" {
 		return
 	}
-	top, err := e.store.GetTopic(cleanTopic)
-	if err != nil {
-		return
-	}
-	merged := normalizeSessionRefs(append(append([]string(nil), top.ActiveSessions...), add...))
-	if slices.Equal(merged, top.ActiveSessions) {
-		return
-	}
-	_, _ = e.store.UpdateTopic(cleanTopic, TopicPatch{ActiveSessions: &merged})
+	_ = e.AttachSessionToTopic(chosen, cleanTopic, "bind", false)
 }
 
 func topicMatchesWatch(t Topic, preview string, w AgentWatchInfo) bool {
@@ -419,6 +412,24 @@ func (e *Engine) listTopicsForChannel(ch Channel, includeArchived bool) ([]Topic
 	if e.deps != nil {
 		watches, _ = e.deps.ListWatches(ch.ID)
 	}
+	topicIDs := make([]string, 0, len(topics))
+	for _, t := range topics {
+		topicIDs = append(topicIDs, t.ID)
+	}
+	briefingsByTopic, _ := e.store.ListLinkedBriefingsForTopics(topicIDs)
+	ownersList, _ := e.store.ListSessionOwnersByIDs(SessionOwnerKindTopic, topicIDs)
+	sessionsByTopic := make(map[string][]AttachedSessionSummary)
+	for _, o := range ownersList {
+		sessionsByTopic[o.OwnerID] = append(sessionsByTopic[o.OwnerID], AttachedSessionSummary{
+			SessionID:     o.SessionID,
+			OwnerKind:     o.OwnerKind,
+			OwnerID:       o.OwnerID,
+			Source:        "direct",
+			ExplicitWatch: o.ExplicitWatch,
+			AttachedBy:    o.AttachedBy,
+			UpdatedAt:     o.UpdatedAt,
+		})
+	}
 
 	out := make([]TopicView, 0, len(topics))
 	for _, t := range topics {
@@ -434,6 +445,8 @@ func (e *Engine) listTopicsForChannel(ch Channel, includeArchived bool) ([]Topic
 			ActiveRun:        runByTopic[t.ID],
 			MessageCount:     msgCounts[t.ID],
 			LastPreview:      prev,
+			LinkedBriefings:  briefingsByTopic[t.ID],
+			AttachedSessions: sessionsByTopic[t.ID],
 		}
 		switch {
 		case t.Status == TopicStatusArchived || t.Status == TopicStatusDone:

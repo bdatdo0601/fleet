@@ -415,7 +415,7 @@ func (e *Engine) enqueueCompoundSplitChild(
 		}, "", "")
 		_ = e.store.LinkBriefingTopic(rp.briefingItem.ID, rp.topic.ID)
 	}
-	_ = e.store.TouchTopic(rp.topic.ID, truncateText(rp.text, 160), true)
+	_ = e.store.TouchTopic(rp.topic.ID, truncateText(rp.text, 160))
 	childMsg, mErr := e.store.AppendMessage(Message{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,

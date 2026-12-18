@@ -21,41 +21,45 @@ const (
 
 // Topic represents one lightweight conversation thread/topic inside a channel.
 type Topic struct {
-	ID                 string   `json:"id"`
-	ChannelID          string   `json:"channel_id"`
-	ContextEpoch       int      `json:"context_epoch"`
-	Slug               string   `json:"slug"`
-	Title              string   `json:"title"`
-	Status             string   `json:"status"`
-	GroupKey           string   `json:"group_key,omitempty"`
-	Summary            string   `json:"summary,omitempty"`
-	Model              string   `json:"model,omitempty"`
-	Pinned             bool     `json:"pinned"`
-	TitleRefined       bool     `json:"title_refined,omitempty"`
-	TitleMsgCount      int      `json:"title_msg_count,omitempty"`
-	TitleLocked        bool     `json:"title_locked,omitempty"`
-	NeedsUser          bool     `json:"needs_user,omitempty"`
-	ApprovalPolicy     string   `json:"approval_policy,omitempty"`
-	DeferredUntil      string   `json:"deferred_until,omitempty"`
-	ArchiveCheckCount  int      `json:"archive_check_count,omitempty"`
-	NextArchiveCheckAt string   `json:"next_archive_check_at,omitempty"`
-	ActiveMCPServers   []string `json:"active_mcp_servers,omitempty"`
-	ActiveSessions     []string `json:"active_sessions,omitempty"`
-	CreatedAt          string   `json:"created_at"`
-	UpdatedAt          string   `json:"updated_at"`
-	ClosedAt           string   `json:"closed_at,omitempty"`
+	ID                   string   `json:"id"`
+	ChannelID            string   `json:"channel_id"`
+	ContextEpoch         int      `json:"context_epoch"`
+	Slug                 string   `json:"slug"`
+	Title                string   `json:"title"`
+	Status               string   `json:"status"`
+	Origin               string   `json:"origin,omitempty"`
+	ContinuedFromTopicID string   `json:"continued_from_topic_id,omitempty"`
+	ClosingSummary       string   `json:"closing_summary,omitempty"`
+	Summary              string   `json:"summary,omitempty"`
+	Model                string   `json:"model,omitempty"`
+	Pinned               bool     `json:"pinned"`
+	TitleRefined         bool     `json:"title_refined,omitempty"`
+	TitleMsgCount        int      `json:"title_msg_count,omitempty"`
+	TitleLocked          bool     `json:"title_locked,omitempty"`
+	NeedsUser            bool     `json:"needs_user,omitempty"`
+	ApprovalPolicy       string   `json:"approval_policy,omitempty"`
+	DeferredUntil        string   `json:"deferred_until,omitempty"`
+	ArchiveCheckCount    int      `json:"archive_check_count,omitempty"`
+	NextArchiveCheckAt   string   `json:"next_archive_check_at,omitempty"`
+	ActiveMCPServers     []string `json:"active_mcp_servers,omitempty"`
+	ActiveSessions       []string `json:"active_sessions,omitempty"`
+	CreatedAt            string   `json:"created_at"`
+	UpdatedAt            string   `json:"updated_at"`
+	ClosedAt             string   `json:"closed_at,omitempty"`
 }
 
 // TopicView enriches Topic with live attention state, counts, and running status for the UI.
 type TopicView struct {
 	Topic
-	AttentionState   string     `json:"attention_state"`
-	PendingApprovals int        `json:"pending_approvals,omitempty"`
-	QueuedCount      int        `json:"queued_count,omitempty"`
-	ActiveTimers     int        `json:"active_timers,omitempty"`
-	ActiveRun        *ActiveRun `json:"active_run,omitempty"`
-	MessageCount     int        `json:"message_count,omitempty"`
-	LastPreview      string     `json:"last_preview,omitempty"`
+	AttentionState   string                   `json:"attention_state"`
+	PendingApprovals int                      `json:"pending_approvals,omitempty"`
+	QueuedCount      int                      `json:"queued_count,omitempty"`
+	ActiveTimers     int                      `json:"active_timers,omitempty"`
+	ActiveRun        *ActiveRun               `json:"active_run,omitempty"`
+	MessageCount     int                      `json:"message_count,omitempty"`
+	LastPreview      string                   `json:"last_preview,omitempty"`
+	LinkedBriefings  []TopicLinkedBriefing    `json:"linked_briefings,omitempty"`
+	AttachedSessions []AttachedSessionSummary `json:"attached_sessions,omitempty"`
 }
 
 // TopicPatch holds optional updates to a stored Topic.
@@ -63,6 +67,7 @@ type TopicPatch struct {
 	Title              *string   `json:"title,omitempty"`
 	Slug               *string   `json:"slug,omitempty"`
 	Status             *string   `json:"status,omitempty"`
+	ClosingSummary     *string   `json:"closing_summary,omitempty"`
 	Summary            *string   `json:"summary,omitempty"`
 	Model              *string   `json:"model,omitempty"`
 	Pinned             *bool     `json:"pinned,omitempty"`
@@ -75,7 +80,6 @@ type TopicPatch struct {
 	ArchiveCheckCount  *int      `json:"archive_check_count,omitempty"`
 	NextArchiveCheckAt *string   `json:"next_archive_check_at,omitempty"`
 	ActiveMCPServers   *[]string `json:"active_mcp_servers,omitempty"`
-	ActiveSessions     *[]string `json:"active_sessions,omitempty"`
 	ClosedAt           *string   `json:"closed_at,omitempty"`
 }
 
@@ -105,8 +109,8 @@ func runKey(channelID, topicID string) string {
 	return ch
 }
 
-const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, group_key, summary, model,
-	pinned, title_refined, title_msg_count, title_locked, needs_user, approval_policy, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at`
+const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, origin, continued_from_topic_id, closing_summary, summary, model,
+	pinned, title_refined, title_msg_count, title_locked, needs_user, approval_policy, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, created_at, updated_at, closed_at`
 
 func normalizeStringSlice(items []string) []string {
 	if len(items) == 0 {
@@ -141,52 +145,7 @@ func marshalStringSliceJSON(items []string) string {
 	return string(b)
 }
 
-func normalizeSessionRefs(items []string) []string {
-	if len(items) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(items))
-	out := make([]string, 0, len(items))
-	for _, raw := range items {
-		clean := strings.TrimSpace(raw)
-		key := strings.ToLower(clean)
-		if clean == "" || seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, clean)
-	}
-	if len(out) > 8 {
-		out = out[len(out)-8:]
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-func marshalSessionRefsJSON(items []string) string {
-	norm := normalizeSessionRefs(items)
-	if len(norm) == 0 {
-		return "[]"
-	}
-	b, err := json.Marshal(norm)
-	if err != nil {
-		return "[]"
-	}
-	return string(b)
-}
-
-func scanTopic(scanner interface{ Scan(...any) error }) (Topic, error) {
-	var t Topic
-	var pinned, refined, locked, needsUser int
-	var activeMCPJSON, activeSessionsJSON string
-	if err := scanner.Scan(
-		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.GroupKey, &t.Summary, &t.Model,
-		&pinned, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ApprovalPolicy, &t.DeferredUntil, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &activeSessionsJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
-	); err != nil {
-		return Topic{}, err
-	}
+func hydrateScannedTopicFlags(t *Topic, pinned, refined, locked, needsUser int, activeMCPJSON string) {
 	t.Pinned = pinned != 0
 	t.TitleRefined = refined != 0
 	t.TitleLocked = locked != 0
@@ -197,12 +156,19 @@ func scanTopic(scanner interface{ Scan(...any) error }) (Topic, error) {
 			t.ActiveMCPServers = normalizeStringSlice(list)
 		}
 	}
-	if strings.TrimSpace(activeSessionsJSON) != "" && activeSessionsJSON != "[]" {
-		var list []string
-		if json.Unmarshal([]byte(activeSessionsJSON), &list) == nil {
-			t.ActiveSessions = normalizeSessionRefs(list)
-		}
+}
+
+func scanTopic(scanner interface{ Scan(...any) error }) (Topic, error) {
+	var t Topic
+	var pinned, refined, locked, needsUser int
+	var activeMCPJSON string
+	if err := scanner.Scan(
+		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.Origin, &t.ContinuedFromTopicID, &t.ClosingSummary, &t.Summary, &t.Model,
+		&pinned, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ApprovalPolicy, &t.DeferredUntil, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+	); err != nil {
+		return Topic{}, err
 	}
+	hydrateScannedTopicFlags(&t, pinned, refined, locked, needsUser, activeMCPJSON)
 	return t, nil
 }
 
@@ -258,20 +224,57 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	}
 	t.Slug = slug
 
-	t.GroupKey = truncateText(strings.TrimSpace(t.GroupKey), 160)
+	t.Origin = normalizeTopicOrigin(t.Origin)
+	t.ContinuedFromTopicID = strings.TrimSpace(t.ContinuedFromTopicID)
+	t.ClosingSummary = truncateText(strings.TrimSpace(t.ClosingSummary), 240)
 	t.ActiveMCPServers = normalizeStringSlice(t.ActiveMCPServers)
-	t.ActiveSessions = normalizeSessionRefs(t.ActiveSessions)
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_topics(
-			id, channel_id, context_epoch, slug, title, status, group_key, summary, model,
-			pinned, title_refined, title_msg_count, title_locked, needs_user, approval_policy, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, active_sessions, created_at, updated_at, closed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.ChannelID, t.ContextEpoch, t.Slug, t.Title, t.Status, t.GroupKey, t.Summary, t.Model,
-		pinned, refined, t.TitleMsgCount, locked, needsUser, NormalizeApprovalPolicy(t.ApprovalPolicy), t.DeferredUntil, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), marshalSessionRefsJSON(t.ActiveSessions), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
+			id, channel_id, context_epoch, slug, title, status, origin, continued_from_topic_id, closing_summary, summary, model,
+			pinned, title_refined, title_msg_count, title_locked, needs_user, approval_policy, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, created_at, updated_at, closed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.ChannelID, t.ContextEpoch, t.Slug, t.Title, t.Status, t.Origin, t.ContinuedFromTopicID, t.ClosingSummary, t.Summary, t.Model,
+		pinned, refined, t.TitleMsgCount, locked, needsUser, NormalizeApprovalPolicy(t.ApprovalPolicy), t.DeferredUntil, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
+	if len(t.ActiveSessions) > 0 && t.Status == TopicStatusOngoing {
+		var bound []string
+		for _, rawRef := range t.ActiveSessions {
+			sid := strings.TrimSpace(rawRef)
+			if sid == "" {
+				continue
+			}
+			_, _ = s.db.Exec(
+				`INSERT INTO assistant_session_owners(session_id, owner_kind, owner_id, explicit_watch, attached_by, created_at, updated_at)
+				 VALUES (?, 'topic', ?, 0, 'topic_create', ?, ?)
+				 ON CONFLICT(session_id) DO UPDATE SET owner_kind = 'topic', owner_id = excluded.owner_id, updated_at = excluded.updated_at`,
+				sid, t.ID, now, now,
+			)
+			if normKey, kind, ok := normalizeNarrowTopicKey("agent:" + sid); ok {
+				_, _ = s.db.Exec(
+					`INSERT INTO assistant_topic_keys(topic_id, entity_key, kind, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT(topic_id, entity_key) DO UPDATE SET updated_at = excluded.updated_at`,
+					t.ID, normKey, kind, now, now,
+				)
+			}
+			bound = append(bound, sid)
+		}
+		t.ActiveSessions = bound
+	} else {
+		t.ActiveSessions = nil
+	}
 	return t, nil
+}
+
+func normalizeTopicOrigin(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "event", "briefing", "system":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "user"
+	}
 }
 
 func normalizeTopicStatus(raw string) string {
@@ -298,6 +301,7 @@ func (s *Store) GetTopic(id string) (*Topic, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.hydrateTopicSessionsLocked(&t)
 	return &t, nil
 }
 
@@ -315,6 +319,7 @@ func (s *Store) GetTopicBySlug(channelID string, epoch int, slug string) (*Topic
 	if err != nil {
 		return nil, err
 	}
+	s.hydrateTopicSessionsLocked(&t)
 	return &t, nil
 }
 
@@ -341,7 +346,11 @@ func (s *Store) ListTopics(channelID string, epoch int, includeArchived bool) ([
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.hydrateTopicsSessionsLocked(out)
+	return out, nil
 }
 
 func (s *Store) applyTopicSlugPatchLocked(cur *Topic, requestedSlug, now string) {
@@ -387,28 +396,44 @@ func boolToInt(v bool) int {
 	return 0
 }
 
+func applyTopicStatusPatch(cur *Topic, patch TopicPatch, now string) {
+	if patch.Status == nil {
+		return
+	}
+	prevStatus := cur.Status
+	nextStatus := normalizeTopicStatus(*patch.Status)
+	cur.Status = nextStatus
+	if nextStatus == TopicStatusOngoing {
+		cur.ClosedAt = ""
+		cur.ArchiveCheckCount = 0
+		cur.NextArchiveCheckAt = ""
+		return
+	}
+	cur.NeedsUser = false
+	if cur.ClosedAt == "" {
+		cur.ClosedAt = now
+	}
+	if prevStatus == TopicStatusOngoing && patch.ClosingSummary == nil && cur.ClosingSummary == "" {
+		sumSrc := cur.Summary
+		if patch.Summary != nil && strings.TrimSpace(*patch.Summary) != "" {
+			sumSrc = strings.TrimSpace(*patch.Summary)
+		}
+		cur.ClosingSummary = truncateText(cmp.Or(strings.TrimSpace(sumSrc), strings.TrimSpace(cur.Title)), 240)
+	}
+}
+
 func applyTopicPatchFields(cur *Topic, patch TopicPatch, now string) {
 	if patch.Title != nil {
 		if clean := strings.TrimSpace(*patch.Title); clean != "" {
 			cur.Title = clean
 		}
 	}
-	if patch.Status != nil {
-		nextStatus := normalizeTopicStatus(*patch.Status)
-		cur.Status = nextStatus
-		if nextStatus == TopicStatusOngoing {
-			cur.ClosedAt = ""
-			cur.ArchiveCheckCount = 0
-			cur.NextArchiveCheckAt = ""
-		} else {
-			cur.NeedsUser = false
-			if cur.ClosedAt == "" {
-				cur.ClosedAt = now
-			}
-		}
-	}
+	applyTopicStatusPatch(cur, patch, now)
 	if patch.Summary != nil {
 		cur.Summary = strings.TrimSpace(*patch.Summary)
+	}
+	if patch.ClosingSummary != nil {
+		cur.ClosingSummary = truncateText(strings.TrimSpace(*patch.ClosingSummary), 240)
 	}
 	if patch.Pinned != nil {
 		cur.Pinned = *patch.Pinned
@@ -456,15 +481,13 @@ func applyTopicMetaPatchFields(cur *Topic, patch TopicPatch) {
 	if patch.ActiveMCPServers != nil {
 		cur.ActiveMCPServers = normalizeStringSlice(*patch.ActiveMCPServers)
 	}
-	if patch.ActiveSessions != nil {
-		cur.ActiveSessions = normalizeSessionRefs(*patch.ActiveSessions)
-	}
 	if patch.ClosedAt != nil {
 		cur.ClosedAt = strings.TrimSpace(*patch.ClosedAt)
 	}
 }
 
 // UpdateTopic applies partial updates to a topic row, automatically aliasing replaced slugs.
+// Transitioning a closed topic back to ongoing is forbidden here and requires explicit ReopenTopic.
 func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -476,6 +499,9 @@ func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 	}
 	if err != nil {
 		return Topic{}, err
+	}
+	if cur.Status != TopicStatusOngoing && patch.Status != nil && normalizeTopicStatus(*patch.Status) == TopicStatusOngoing {
+		return Topic{}, newErr("closed topics cannot be reopened via update; use explicit reopen", http.StatusConflict)
 	}
 	now := registry.NowISO()
 	if patch.Slug != nil {
@@ -500,18 +526,19 @@ func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 	}
 	if _, err := s.db.Exec(
 		`UPDATE assistant_topics SET
-			slug = ?, title = ?, status = ?, summary = ?, model = ?,
+			slug = ?, title = ?, status = ?, closing_summary = ?, summary = ?, model = ?,
 			pinned = ?, title_refined = ?, title_msg_count = ?, title_locked = ?, needs_user = ?, approval_policy = ?, deferred_until = ?,
-			archive_check_count = ?, next_archive_check_at = ?, active_mcp_servers = ?, active_sessions = ?,
+			archive_check_count = ?, next_archive_check_at = ?, active_mcp_servers = ?,
 			updated_at = ?, closed_at = ?
 		 WHERE id = ?`,
-		cur.Slug, cur.Title, cur.Status, cur.Summary, cur.Model,
+		cur.Slug, cur.Title, cur.Status, cur.ClosingSummary, cur.Summary, cur.Model,
 		pinned, refined, cur.TitleMsgCount, locked, needsUser, cur.ApprovalPolicy, cur.DeferredUntil,
-		cur.ArchiveCheckCount, cur.NextArchiveCheckAt, marshalStringSliceJSON(cur.ActiveMCPServers), marshalSessionRefsJSON(cur.ActiveSessions),
+		cur.ArchiveCheckCount, cur.NextArchiveCheckAt, marshalStringSliceJSON(cur.ActiveMCPServers),
 		cur.UpdatedAt, cur.ClosedAt, cur.ID,
 	); err != nil {
 		return Topic{}, err
 	}
+	s.hydrateTopicSessionsLocked(&cur)
 	return cur, nil
 }
 
@@ -531,8 +558,9 @@ func (s *Store) CountTopicDialogMessages(channelID, topicID string) (int, error)
 	return cnt, err
 }
 
-// TouchTopic bumps updated_at, resets archive backoff, optionally updates summary, and reopens archived/done topics when reopen is true.
-func (s *Store) TouchTopic(id, summary string, reopen bool) error {
+// TouchTopic bumps updated_at, resets archive backoff, and optionally updates summary for an ongoing topic.
+// It never transitions or reopens closed (done/archived) topics.
+func (s *Store) TouchTopic(id, summary string) error {
 	cleanID := strings.TrimSpace(id)
 	if cleanID == "" {
 		return nil
@@ -541,21 +569,6 @@ func (s *Store) TouchTopic(id, summary string, reopen bool) error {
 	defer s.mu.Unlock()
 	now := registry.NowISO()
 	cleanSummary := strings.TrimSpace(summary)
-	if reopen {
-		_, err := s.db.Exec(
-			`UPDATE assistant_topics SET
-				status = 'ongoing',
-				closed_at = '',
-				deferred_until = '',
-				archive_check_count = 0,
-				next_archive_check_at = '',
-				summary = CASE WHEN ? != '' THEN ? ELSE summary END,
-				updated_at = ?
-			 WHERE id = ?`,
-			cleanSummary, cleanSummary, now, cleanID,
-		)
-		return err
-	}
 	_, err := s.db.Exec(
 		`UPDATE assistant_topics SET
 			deferred_until = '',
@@ -563,10 +576,52 @@ func (s *Store) TouchTopic(id, summary string, reopen bool) error {
 			next_archive_check_at = '',
 			summary = CASE WHEN ? != '' THEN ? ELSE summary END,
 			updated_at = ?
-		 WHERE id = ?`,
+		 WHERE id = ? AND status = 'ongoing'`,
 		cleanSummary, cleanSummary, now, cleanID,
 	)
 	return err
+}
+
+// ReopenTopic is the sole store transition allowed to move a closed (done/archived) topic back to ongoing.
+func (s *Store) ReopenTopic(id string) (Topic, error) {
+	cleanID := strings.TrimSpace(id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, err := scanTopic(s.db.QueryRow(
+		`SELECT `+topicSelectCols+` FROM assistant_topics WHERE id = ?`, cleanID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Topic{}, newErr(fmt.Sprintf("topic %q not found", id), http.StatusNotFound)
+	}
+	if err != nil {
+		return Topic{}, err
+	}
+	if cur.Status == TopicStatusOngoing {
+		s.hydrateTopicSessionsLocked(&cur)
+		return cur, nil
+	}
+	now := registry.NowISO()
+	if _, err := s.db.Exec(
+		`UPDATE assistant_topics SET
+			status = 'ongoing',
+			closed_at = '',
+			deferred_until = '',
+			archive_check_count = 0,
+			next_archive_check_at = '',
+			updated_at = ?
+		 WHERE id = ?`,
+		now, cur.ID,
+	); err != nil {
+		return Topic{}, err
+	}
+	cur.Status = TopicStatusOngoing
+	cur.ClosedAt = ""
+	cur.DeferredUntil = ""
+	cur.ArchiveCheckCount = 0
+	cur.NextArchiveCheckAt = ""
+	cur.UpdatedAt = now
+	s.hydrateTopicSessionsLocked(&cur)
+	return cur, nil
 }
 
 // FindAutoArchiveCandidates returns unpinned ongoing topics idle since idleCutoffISO whose next_archive_check_at is due.
@@ -600,7 +655,11 @@ func (s *Store) FindAutoArchiveCandidates(nowISO, idleCutoffISO string, limit in
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.hydrateTopicsSessionsLocked(out)
+	return out, nil
 }
 
 // ListNeedsUserTopics returns ongoing topics marked needs_user=1 inside active channel epochs (excluding actively deferred topics).
@@ -638,7 +697,11 @@ func (s *Store) ListNeedsUserTopics(channelID string, limit int) ([]Topic, error
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.hydrateTopicsSessionsLocked(out)
+	return out, nil
 }
 
 // ChannelAttentionCounts returns pending approvals plus ongoing needs_user topics per channel.

@@ -86,13 +86,13 @@ func TestWaitingDwellAlertCreatesFreshDigestPacket(t *testing.T) {
 	card := seedLiveAgentBriefing(t, eng, "br-agent-dwell", sid, nil)
 
 	eng.HandleBusEvent(t.Context(), events.Event{
-		ID: 731, Type: "agent.transition", Severity: "error", Source: "assistant_sweep", Subject: sid,
+		ID: 731, Type: "agent.waiting_dwell", Severity: "warn", Source: "assistant_sweep", Subject: sid,
 		Title:   "Agent waiting 7m+: dwell-1",
 		Payload: map[string]any{"session_id": sid, "state": "waiting_permission"},
 	})
-	page, err := eng.store.ListDigestPacketsPage(DigestListOptions{PacketState: PacketStateCollecting, Limit: 10})
+	page, err := eng.store.ListDigestPacketsPage(DigestListOptions{Limit: 10})
 	if err != nil || len(page.Items) == 0 {
-		t.Fatalf("expected collecting digest packet for dwell alert, got %+v err=%v", page.Items, err)
+		t.Fatalf("expected fresh digest packet for dwell alert, got %+v err=%v", page.Items, err)
 	}
 	if page.Items[0].ID == card.ID {
 		t.Fatal("waiting dwell alert must create a distinct Digest packet rather than mutating the live Briefing row")

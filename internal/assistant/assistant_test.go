@@ -1314,8 +1314,20 @@ func TestCronTimersDelegationLifecycleAndVaultGit(t *testing.T) {
 		t.Fatalf("UpsertTimer cron failed: %v", err)
 	}
 
+	// Fleet ops channel with an ongoing topic so agent.watch routes back into an active topic.
+	opsCh, err := eng.Store().UpsertChannel("fleet-ops", "#fleet-ops", "Fleet Ops", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opsTopic, err := eng.Store().CreateTopic(Topic{
+		ChannelID: opsCh.ID, ContextEpoch: opsCh.ContextEpoch, Title: "Fix Auth Spawn", Status: TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	// Phase 3: fleet_list_paths, fleet_spawn_agent (approval -> watch), agent.watch event wakeup, fleet_kill_agent.
-	tctx := &toolExecContext{ChannelID: "fleet-ops", Source: "chat", Config: eng.Config()}
+	tctx := &toolExecContext{ChannelID: "fleet-ops", TopicID: opsTopic.ID, Source: "chat", Config: eng.Config()}
 	pathsOut, err := eng.executeTool(t.Context(), ToolCall{ID: "p1", Type: "function", Function: ToolCallFunction{Name: "fleet_list_paths", Arguments: `{"device":"laptop"}`}}, tctx)
 	if err != nil || !strings.Contains(pathsOut, "/Users/alice/workspace/fleet") {
 		t.Fatalf("fleet_list_paths failed: %v (%s)", err, pathsOut)
@@ -1325,10 +1337,13 @@ func TestCronTimersDelegationLifecycleAndVaultGit(t *testing.T) {
 	if _, isApr := errors.AsType[*approvalRequiredError](spawnErr); !isApr {
 		t.Fatalf("expected approvalRequiredError for fleet_spawn_agent, got %v", spawnErr)
 	}
-	tctxApproved := &toolExecContext{ChannelID: "fleet-ops", Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
+	tctxApproved := &toolExecContext{ChannelID: "fleet-ops", TopicID: opsTopic.ID, Source: "approval", Config: eng.Config(), BypassHITL: true, ApprovedReplay: true}
 	spawnOut, err := eng.executeTool(t.Context(), ToolCall{ID: "sp1-ok", Type: "function", Function: ToolCallFunction{Name: "fleet_spawn_agent", Arguments: spawnArgs}}, tctxApproved)
 	if err != nil || !strings.Contains(spawnOut, "job-spawn-1") || len(deps.watches) != 1 {
 		t.Fatalf("approved fleet_spawn_agent failed: %v (%s watches=%+v)", err, spawnOut, deps.watches)
+	}
+	if err := eng.AttachSessionToTopic("laptop:claude:abc1", opsTopic.ID, "test", true); err != nil {
+		t.Fatal(err)
 	}
 
 	eng.HandleBusEvent(t.Context(), events.Event{
@@ -1342,6 +1357,7 @@ func TestCronTimersDelegationLifecycleAndVaultGit(t *testing.T) {
 		Summary:     "Watched claude session fix-auth transitioned to waiting_permission.",
 		Payload: map[string]any{
 			"origin_trusted": true,
+			"topic_id":       opsTopic.ID,
 			"watch_id":       deps.watches[0].ID,
 			"session_id":     "laptop:claude:abc1",
 			"device":         "laptop",
@@ -3077,7 +3093,7 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 		ChannelID:    "general",
 		ContextEpoch: ch.ContextEpoch,
 		Title:        "Try to run the brag weekly brief job",
-		Status:       TopicStatusDone, // even if auto-archived, watch wakeup should reopen it!
+		Status:       TopicStatusOngoing,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -3134,7 +3150,7 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 		t.Fatalf("expected explicit fleet_watch_agent to preserve events with ExplicitEvents=true, got %+v", wExp)
 	}
 
-	// Incoming agent.watch carrying topic_id routes through Digest -> Stage 0 Triage into origTopic and reopens it.
+	// Incoming agent.watch on ongoing origTopic routes through Digest -> Stage 0 Triage into origTopic.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:          42,
 		Type:        "agent.watch",
@@ -3160,9 +3176,36 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 	if inbox[0].TopicID != origTopic.ID {
 		t.Fatalf("expected agent_watch routed to originating topic %s, got %q", origTopic.ID, inbox[0].TopicID)
 	}
-	reopened, err := eng.Store().GetTopic(origTopic.ID)
-	if err != nil || reopened.Status != TopicStatusOngoing {
-		t.Fatalf("expected originating topic reopened to ongoing, got %+v err=%v", reopened, err)
+
+	// Mark origTopic done: subsequent agent.watch must NOT reopen done origTopic, and instead routes to Briefing.
+	doneStatus := TopicStatusDone
+	if _, err := eng.UpdateChannelTopic(t.Context(), origTopic.ID, TopicPatch{Status: &doneStatus}); err != nil {
+		t.Fatal(err)
+	}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID:          43,
+		Type:        "agent.watch",
+		Source:      "agents",
+		Actor:       "laptop:antigravity:abc123456789",
+		Subject:     "laptop:antigravity:abc123456789",
+		ChannelHint: "general",
+		Payload: map[string]any{
+			"origin_trusted": true,
+			"topic_id":       origTopic.ID,
+			"session_id":     "laptop:antigravity:abc123456789",
+			"device":         "laptop",
+			"harness":        "antigravity",
+			"name":           "weekly-brag-scan",
+			"new_state":      "waiting_question",
+		},
+	})
+	stillDone, err := eng.Store().GetTopic(origTopic.ID)
+	if err != nil || stillDone.Status != TopicStatusDone {
+		t.Fatalf("expected closed topic to remain done on agent.watch, got %+v err=%v", stillDone, err)
+	}
+	brief, bErr := eng.Store().FindMatchingActiveBriefing("agent:laptop:antigravity:abc123456789", "agent", "laptop:antigravity:abc123456789")
+	if bErr != nil || brief == nil {
+		t.Fatalf("expected unowned/demoted agent.watch to surface on Briefing, got brief=%+v err=%v", brief, bErr)
 	}
 
 	// Verify fleet_agent_transcript executes read-only without approval.

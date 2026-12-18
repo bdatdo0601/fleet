@@ -336,7 +336,7 @@ func isActionableTurnInput(opts turnOptions, content string, widgets []WidgetPay
 	case "agent_watch", "agent_handoff", "conversation_delegation", "timer":
 		return true
 	case "event":
-		return opts.EventType == "agent.transition"
+		return opts.EventType == "agent.transition" || opts.EventType == "agent.waiting_dwell"
 	case "event_digest":
 		return isBriefingTurnActionable(content, widgets)
 	default:

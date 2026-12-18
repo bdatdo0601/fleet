@@ -13,8 +13,17 @@ func (e *Engine) resolveOrCreateTriageTopic(
 	chID string,
 	pkt DigestPacket,
 	dec triageDecisionItem,
-	matchedTopicID string,
+	explicitTopicID string,
 ) (Channel, Topic, error) {
+	routeRes := e.RouteDigestPacketToOngoingTopic(pkt, explicitTopicID)
+	if routeRes.Topic != nil {
+		if ch, cErr := e.store.GetChannel(routeRes.Topic.ChannelID); cErr == nil && ch != nil {
+			_ = e.store.TouchTopic(routeRes.Topic.ID, "")
+			e.bindNarrowKeysToTopic(routeRes.Topic.ID, []string{pkt.TraceKey, pkt.Subject}, pkt.Bindings)
+			return *ch, *routeRes.Topic, nil
+		}
+	}
+
 	ch, err := e.store.GetChannel(chID)
 	if err != nil || ch == nil {
 		chID = "general"
@@ -23,32 +32,25 @@ func (e *Engine) resolveOrCreateTriageTopic(
 			return Channel{}, Topic{}, fmt.Errorf("target channel unavailable")
 		}
 	}
-	topicGroupKey := resolveTopicPersistGroupKey(pkt, dec)
-	if matchedTopicID != "" {
-		tid := e.resumeTopicByID(*ch, matchedTopicID)
-		if tid != "" {
-			if top, tErr := e.store.GetTopic(tid); tErr == nil && top != nil {
-				if top.GroupKey == "" && topicGroupKey != "" {
-					_ = e.store.SetTopicGroupKey(top.ID, topicGroupKey)
-					top.GroupKey = topicGroupKey
-				}
-				return *ch, *top, nil
-			}
-		}
-	}
 	title := cmp.Or(strings.TrimSpace(dec.Headline), pkt.Title, "Event Escalation")
 	summary := cmp.Or(strings.TrimSpace(dec.Summary), pkt.Summary, pkt.Title)
+	predID := ""
+	if routeRes.Predecessor != nil {
+		predID = routeRes.Predecessor.ID
+	}
 	top, cErr := e.store.CreateTopic(Topic{
-		ChannelID:    ch.ID,
-		ContextEpoch: ch.ContextEpoch,
-		Title:        truncateText(title, 80),
-		Summary:      truncateText(summary, 160),
-		Status:       TopicStatusOngoing,
-		GroupKey:     topicGroupKey,
+		ChannelID:            ch.ID,
+		ContextEpoch:         ch.ContextEpoch,
+		Title:                truncateText(title, 80),
+		Summary:              truncateText(summary, 160),
+		Origin:               "event",
+		ContinuedFromTopicID: predID,
+		Status:               TopicStatusOngoing,
 	})
 	if cErr != nil {
 		return Channel{}, Topic{}, cErr
 	}
+	e.bindNarrowKeysToTopic(top.ID, []string{pkt.TraceKey, pkt.Subject}, pkt.Bindings)
 	return *ch, top, nil
 }
 

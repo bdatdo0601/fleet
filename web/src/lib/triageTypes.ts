@@ -228,6 +228,42 @@ export interface BriefingLinkedTopic {
   slug: string;
   title: string;
   status: string;
+  needs_user?: boolean;
+}
+
+export interface AttachedSessionSummary {
+  session_id: string;
+  owner_kind: string;
+  owner_id: string;
+  source?: string;
+  topic_id?: string;
+  topic_slug?: string;
+  explicit_watch?: boolean;
+  attached_by?: string;
+  updated_at?: string;
+}
+
+export interface TopicLinkedBriefing {
+  briefing_id: string;
+  headline: string;
+  state: string;
+  urgency: string;
+  live_status?: string;
+  channel_id?: string;
+  created_at?: string;
+}
+
+export interface SessionOwnerSummary {
+  session_id: string;
+  owner_kind: string;
+  owner_id: string;
+  channel_id?: string;
+  topic_slug?: string;
+  topic_title?: string;
+  briefing_headline?: string;
+  explicit_watch?: boolean;
+  attached_by?: string;
+  updated_at?: string;
 }
 
 export interface LiveBriefingItem {
@@ -242,6 +278,7 @@ export interface LiveBriefingItem {
   topic_id?: string;
   topic_slug?: string;
   linked_topics?: BriefingLinkedTopic[];
+  attached_sessions?: AttachedSessionSummary[];
   title: string;
   headline?: string;
   summary?: string;

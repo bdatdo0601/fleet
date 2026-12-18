@@ -16,6 +16,7 @@
   import Badge from "../Badge.svelte";
   import CreateTriageRuleModal from "../triage/CreateTriageRuleModal.svelte";
   import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
+  import BriefingLinkedChips from "./BriefingLinkedChips.svelte";
 
   interface Props {
     item: BriefingItem;
@@ -25,6 +26,7 @@
     urgent?: boolean;
     standalone?: boolean;
     onFocusTopic?: (topicID: string, channelID?: string) => Promise<void> | void;
+    onRefreshBoard?: () => Promise<void> | void;
     onAction: (
       item: BriefingItem,
       action: DigestActionKind,
@@ -40,6 +42,7 @@
     urgent = false,
     standalone = false,
     onFocusTopic,
+    onRefreshBoard,
     onAction,
   }: Props = $props();
 
@@ -228,20 +231,7 @@
     </div>
   </div>
 
-  {#if ongoingLinkedTopics.length > 0}
-    <div class="flex flex-wrap items-center gap-1 pl-4">
-      {#each ongoingLinkedTopics as lt (lt.topic_id)}
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px] border border-border bg-surface-alt/70 hover:bg-surface-alt text-[10.5px] font-mono text-accent-text cursor-pointer"
-          title={lt.title || lt.slug}
-          onclick={() => void onFocusTopic?.(lt.topic_id, lt.channel_id || item.channel_id)}
-        >
-          ${lt.slug || lt.topic_id}
-        </button>
-      {/each}
-    </div>
-  {/if}
+  <BriefingLinkedChips {item} {busy} {onFocusTopic} onChanged={onRefreshBoard} />
 
   {#if item.external_links && item.external_links.length > 0}
     <div class="pl-4">

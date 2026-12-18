@@ -233,9 +233,11 @@ func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
 		Title:        "PR 42 Investigation",
 		Summary:      "Checking github:org/repo#42",
 		Status:       TopicStatusOngoing,
-		GroupKey:     "github:org/repo#42",
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.store.UpsertTopicKey(topic.ID, "github:org/repo#42"); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = eng.store.AppendMessage(Message{
@@ -246,8 +248,8 @@ func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
 		Content:      "Investigating github:org/repo#42 CI logs.",
 	})
 
-	if gotTID, _ := eng.validateMatchedTriageTopic("", nil, DigestPacket{TraceKey: "github:org/repo#42", Subject: "github:org/repo#42"}, "", time.Now().UTC()); gotTID != topic.ID {
-		t.Fatalf("expected trace_key/group_key-matched topic %q, got %q", topic.ID, gotTID)
+	if res := eng.RouteDigestPacketToOngoingTopic(DigestPacket{TraceKey: "github:org/repo#42", Subject: "github:org/repo#42"}, ""); res.Topic == nil || res.Topic.ID != topic.ID {
+		t.Fatalf("expected narrow key matched topic %q, got %+v", topic.ID, res.Topic)
 	}
 
 	// Add temporary noise Triage rule for github.push and verify single-path Digest drops it in Stage 0.
@@ -336,16 +338,28 @@ func TestSinglePathRoutingBuiltinRulesAndFlushSlots(t *testing.T) {
 	}
 	now := time.Now().UTC()
 
-	// 1. Built-in Stage 0 rules classify agent.handoff/watch -> escalate_topic, closed/routine github/self echoes -> noise.
-	decHandoff, _ := EvaluateTriageRulesForPacket(rules, DigestPacket{ID: "p1", Subject: "s4"}, []DigestRawEvent{{EventType: "agent.handoff"}}, nil, nil, now)
-	if decHandoff == nil || decHandoff.Action != "escalate_topic" {
-		t.Fatalf("expected agent.handoff built-in rule -> escalate_topic, got %+v", decHandoff)
+	// 1. Built-in Stage 0 rules: unowned agent.handoff -> surface_briefing; owned/active-topic agent.handoff -> escalate_topic; closed/routine echoes -> noise.
+	decHandoffUnowned, _ := EvaluateTriageRulesForPacketWithContext(rules, DigestPacket{ID: "p1", Subject: "s4"}, []DigestRawEvent{{EventType: "agent.handoff"}}, nil, nil, TriageRuleEvalContext{}, now)
+	if decHandoffUnowned == nil || decHandoffUnowned.Action != TriageRuleActionSurfaceBriefing {
+		t.Fatalf("expected unowned agent.handoff built-in rule -> surface_briefing, got %+v", decHandoffUnowned)
 	}
-	decGHNoise, _ := EvaluateTriageRulesForPacket(rules, DigestPacket{ID: "p2", Category: "github", Subject: "github:org/repo@main"}, []DigestRawEvent{{EventType: "github.push", Source: "github"}}, nil, nil, now)
+	decHandoffOwned, _ := EvaluateTriageRulesForPacketWithContext(
+		rules,
+		DigestPacket{ID: "p1b", Subject: "s4", SessionID: "s4"},
+		[]DigestRawEvent{{EventType: "agent.handoff"}},
+		nil,
+		nil,
+		TriageRuleEvalContext{Route: TopicRouteResult{Topic: &Topic{ID: "top-active", Status: TopicStatusOngoing}}},
+		now,
+	)
+	if decHandoffOwned == nil || decHandoffOwned.Action != TriageRuleActionEscalateTopic {
+		t.Fatalf("expected active-topic agent.handoff built-in rule -> escalate_topic, got %+v", decHandoffOwned)
+	}
+	decGHNoise, _ := EvaluateTriageRulesForPacketWithContext(rules, DigestPacket{ID: "p2", Category: "github", Subject: "github:org/repo@main"}, []DigestRawEvent{{EventType: "github.push", Source: "github"}}, nil, nil, TriageRuleEvalContext{}, now)
 	if decGHNoise == nil || decGHNoise.Action != "noise" {
 		t.Fatalf("expected github.push built-in rule -> noise, got %+v", decGHNoise)
 	}
-	decSelfNoise, _ := EvaluateTriageRulesForPacket(rules, DigestPacket{ID: "p3", Category: "slack", Subject: "slack:C1"}, []DigestRawEvent{{EventType: "slack.self", Source: "plugin:slacker"}}, nil, nil, now)
+	decSelfNoise, _ := EvaluateTriageRulesForPacketWithContext(rules, DigestPacket{ID: "p3", Category: "slack", Subject: "slack:C1"}, []DigestRawEvent{{EventType: "slack.self", Source: "plugin:slacker"}}, nil, nil, TriageRuleEvalContext{}, now)
 	if decSelfNoise == nil || decSelfNoise.Action != "noise" {
 		t.Fatalf("expected slack.self built-in rule -> noise, got %+v", decSelfNoise)
 	}
@@ -1031,20 +1045,22 @@ func TestIsSpecificTopicSubjectSubstringSafety(t *testing.T) {
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
 		Title: "PR #88 CI Investigation", Status: TopicStatusOngoing,
-		GroupKey: "github:bdatdo0601/fleet#88",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := eng.store.UpsertTopicKey(top.ID, "github:bdatdo0601/fleet#88"); err != nil {
+		t.Fatal(err)
+	}
 
 	// Bare repo trace/subject must NOT hijack topic bound to github:bdatdo0601/fleet#88.
-	if gotID, _ := eng.validateMatchedTriageTopic("", nil, DigestPacket{TraceKey: "github:bdatdo0601/fleet", Subject: "github:bdatdo0601/fleet"}, "", time.Now().UTC()); gotID != "" {
-		t.Fatalf("expected bare repo trace_key not to match PR #88 topic %q, got %q", top.ID, gotID)
+	if res := eng.RouteDigestPacketToOngoingTopic(DigestPacket{TraceKey: "github:bdatdo0601/fleet", Subject: "github:bdatdo0601/fleet"}, ""); res.Topic != nil {
+		t.Fatalf("expected bare repo trace_key not to match PR #88 topic %q, got %+v", top.ID, res.Topic)
 	}
 
 	// Exact trace key for PR #88 DOES match topic bound to github:bdatdo0601/fleet#88.
-	if gotID, _ := eng.validateMatchedTriageTopic("", nil, DigestPacket{TraceKey: "github:bdatdo0601/fleet#88", Subject: "github:bdatdo0601/fleet#88"}, "", time.Now().UTC()); gotID != top.ID {
-		t.Fatalf("expected exact PR trace_key to match topic %q, got %q", top.ID, gotID)
+	if res := eng.RouteDigestPacketToOngoingTopic(DigestPacket{TraceKey: "github:bdatdo0601/fleet#88", Subject: "github:bdatdo0601/fleet#88"}, ""); res.Topic == nil || res.Topic.ID != top.ID {
+		t.Fatalf("expected exact PR trace_key to match topic %q, got %+v", top.ID, res.Topic)
 	}
 }
 
@@ -1344,15 +1360,26 @@ func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.Status != TopicStatusOngoing {
-		t.Fatalf("expected escalate_topic to reopen recent (<24h) done topic, got status=%q", reloaded.Status)
+	if reloaded.Status != TopicStatusDone {
+		t.Fatalf("expected escalate_topic never to reopen done topic, got status=%q", reloaded.Status)
+	}
+	ongoingTopics, _ := eng.store.ListTopics("general", 1, false)
+	var contTop *Topic
+	for i := range ongoingTopics {
+		if ongoingTopics[i].ContinuedFromTopicID == doneTop.ID {
+			contTop = &ongoingTopics[i]
+			break
+		}
+	}
+	if contTop == nil || contTop.Status != TopicStatusOngoing {
+		t.Fatalf("expected escalate_topic to create ongoing continuation topic from %s, got %+v", doneTop.ID, ongoingTopics)
 	}
 	inboxItems, _ := eng.store.ListInbox("", 20)
-	if !slices.ContainsFunc(inboxItems, func(it InboxEvent) bool { return it.TopicID == doneTop.ID }) {
-		t.Fatalf("expected escalate_topic to enqueue turn on reopened recent done topic %s, got %+v", doneTop.ID, inboxItems)
+	if !slices.ContainsFunc(inboxItems, func(it InboxEvent) bool { return it.TopicID == contTop.ID }) {
+		t.Fatalf("expected escalate_topic to enqueue turn on continuation topic %s, got %+v", contTop.ID, inboxItems)
 	}
 
-	// Stale done topic (>24h old) must NOT be reopened or appended to.
+	// Stale done topic (>7d old) matched by narrow key must NOT be reopened or linked as predecessor.
 	staleDone, err := eng.store.CreateTopic(Topic{
 		ChannelID:    "general",
 		ContextEpoch: 1,
@@ -1362,9 +1389,10 @@ func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldISO := formatTimerUTC(time.Now().UTC().Add(-36 * time.Hour))
+	_ = eng.store.UpsertTopicKey(staleDone.ID, "github:bdatdo0601/fleet#110")
+	oldISO := formatTimerUTC(time.Now().UTC().Add(-8 * 24 * time.Hour))
 	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET status = 'done', updated_at = ? WHERE id = ?`, oldISO, staleDone.ID)
-	doneID = staleDone.ID
+	doneID = ""
 	if _, err := eng.store.AppendMessage(Message{
 		ChannelID:    "general",
 		ContextEpoch: 1,
@@ -1386,11 +1414,17 @@ func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 
 	reloadedStale, _ := eng.store.GetTopic(staleDone.ID)
 	if reloadedStale.Status != TopicStatusDone {
-		t.Fatalf("expected escalate_topic not to reopen stale (>24h) done topic, got status=%q", reloadedStale.Status)
+		t.Fatalf("expected escalate_topic not to reopen stale (>7d) done topic, got status=%q", reloadedStale.Status)
 	}
 	msgs, _ := eng.store.ListMessagesByTopic("general", staleDone.ID, 10)
 	if len(msgs) != 1 {
 		t.Fatalf("expected escalate_topic not to append messages to stale done topic, got %d", len(msgs))
+	}
+	ongoingAfterStale, _ := eng.store.ListTopics("general", 1, false)
+	for _, ot := range ongoingAfterStale {
+		if ot.ContinuedFromTopicID == staleDone.ID {
+			t.Fatalf("expected stale (>7d) done topic %s not linked as predecessor, got %+v", staleDone.ID, ot)
+		}
 	}
 }
 
@@ -1530,7 +1564,20 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. agent.watch waiting_permission records watch alert and suppresses 2m dwell sweep.
+	// 1. agent.watch waiting_permission on a topic-owned session records watch alert and suppresses 2m dwell sweep.
+	workCh, err := eng.store.UpsertChannel("work", "#work", "Work", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeTop, err := eng.store.CreateTopic(Topic{
+		ChannelID: workCh.ID, ContextEpoch: workCh.ContextEpoch, Title: "Wait Worker Task", Status: TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.AttachSessionToTopic("laptop:claude:wait-1", activeTop.ID, "test", true); err != nil {
+		t.Fatal(err)
+	}
 	t0 := time.Now().UTC()
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 1501, Type: "agent.watch", Severity: "info", Source: "agents", Subject: "laptop:claude:wait-1", ChannelHint: "work",

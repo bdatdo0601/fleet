@@ -344,14 +344,25 @@ func TestSmartContinueCrossRefsAndConcurrentChannelTopics(t *testing.T) {
 		t.Fatalf("expected cross-topic $slug context injected in prompt, got: %q", lastPrompt)
 	}
 
-	// Leading $slug reopens archived flight topic.
+	// Leading $slug never reopens archived flight topic; it creates an ongoing continuation topic.
 	if _, _, err := eng.EnqueueUserMessage("general", fmt.Sprintf("$%s book cheapest option", flightTopic.Slug), ""); err != nil {
 		t.Fatal(err)
 	}
 	waitMsgs(1)
-	reopened, _ := eng.store.GetTopic(flightTopic.ID)
-	if reopened == nil || reopened.Status != TopicStatusOngoing {
-		t.Fatalf("expected leading $slug to reopen archived topic, got %+v", reopened)
+	stillArchived, _ := eng.store.GetTopic(flightTopic.ID)
+	if stillArchived == nil || stillArchived.Status != TopicStatusArchived {
+		t.Fatalf("expected leading $slug to keep archived topic archived, got %+v", stillArchived)
+	}
+	ongoingNow, _ := eng.store.ListTopics("general", 1, false)
+	var contTopic *Topic
+	for i := range ongoingNow {
+		if ongoingNow[i].ContinuedFromTopicID == flightTopic.ID {
+			contTopic = &ongoingNow[i]
+			break
+		}
+	}
+	if contTopic == nil || contTopic.Status != TopicStatusOngoing {
+		t.Fatalf("expected ongoing continuation topic from %s, got %+v", flightTopic.ID, ongoingNow)
 	}
 	_ = m2
 }
@@ -614,8 +625,8 @@ func TestDiscordTopicCommandsAndMessageReferenceReply(t *testing.T) {
 		t.Fatalf("expected reply to mirrored Discord bot chunk 2 to inherit top2 (%s) and reply_to_id=%d, got %+v", top2.ID, botMsg.ID, top2Msgs)
 	}
 
-	// 5. /merge $src $dst merges two Discord-visible topics.
-	if err := eng.store.TouchTopic(top1.ID, "", true); err != nil {
+	// 5. /merge $src $dst merges two Discord-visible topics (reopen target explicitly first).
+	if _, err := eng.store.ReopenTopic(top1.ID); err != nil {
 		t.Fatal(err)
 	}
 	eng.handleDiscordMessageCreate(t.Context(), "tok", dCfg, discordMessage{

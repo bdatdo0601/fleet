@@ -33,6 +33,11 @@ func (e *Engine) handleFilterStreamIngress(ctx context.Context, ec *EventContext
 	e.reconcileOpsTopicOnResolutionEvent(ctx, ev)
 	e.reconcileConversationTopicOnEvent(ctx, ev)
 
+	if strings.EqualFold(strings.TrimSpace(ev.Type), "agent.handoff") && strings.EqualFold(strings.TrimSpace(strVal(ev.Payload["status"])), "progress") {
+		e.handleAgentProgressHandoff(ev, ec)
+		return nil
+	}
+
 	if e.handleScheduledBusEvent(ctx, cfg, ev, now) {
 		ec.SkipTrace = true
 		return nil
@@ -282,22 +287,88 @@ func resolveEventTargetChannel(cfg EventsConfig, ev events.Event) string {
 	return "general"
 }
 
-func (e *Engine) resumeTopicByID(ch Channel, tid string) string {
-	clean := strings.TrimSpace(tid)
-	if clean == "" {
-		return ""
+func (e *Engine) updateBriefingProgressStatus(briefID, msgText string, ec *EventContext) bool {
+	if briefID == "" {
+		return false
 	}
-	t, err := e.store.GetTopic(clean)
-	if err != nil || t == nil || t.ChannelID != ch.ID || t.ContextEpoch != ch.ContextEpoch {
-		return ""
+	b, err := e.store.GetBriefingItem(briefID)
+	if err != nil || b == nil || !isLiveBriefingState(b.State) {
+		return false
 	}
-	if t.Status == TopicStatusArchived {
-		return ""
+	updated, uErr := e.store.UpdateBriefingFromTriage(b.ID, BriefingUpdatePatch{
+		ChannelID:  b.ChannelID,
+		LiveStatus: truncateText(msgText, 160),
+	}, "", "")
+	if uErr == nil {
+		e.publishEvent(StreamEvent{
+			Type: "briefing_updated",
+			Data: map[string]any{"action": "progress", "id": updated.ID, "item": updated},
+		})
 	}
-	if t.Status != TopicStatusOngoing {
-		_ = e.store.TouchTopic(t.ID, "", true)
+	ec.Sink = "briefing"
+	ec.ChannelID = b.ChannelID
+	ec.Reason = "agent_progress"
+	return true
+}
+
+func (e *Engine) handleAgentProgressHandoff(ev events.Event, ec *EventContext) {
+	sid := extractEventSessionID(ev)
+	explicitTID := strings.TrimSpace(strVal(ev.Payload["topic_id"]))
+	explicitBID := strings.TrimSpace(strVal(ev.Payload["briefing_id"]))
+	msgText := cmp.Or(strings.TrimSpace(strVal(ev.Payload["message"])), strings.TrimSpace(ev.Summary), strings.TrimSpace(ev.Title))
+	if msgText == "" {
+		msgText = "Progress update"
 	}
-	return t.ID
+
+	var targetTopic *Topic
+	if explicitTID != "" {
+		if top, err := e.store.GetTopic(explicitTID); err == nil && top != nil && top.Status == TopicStatusOngoing && e.topicInActiveEpoch(top) {
+			targetTopic = top
+		}
+	}
+	var owner *SessionOwner
+	if targetTopic == nil && sid != "" {
+		owner, _ = e.store.GetSessionOwner(sid)
+		if owner != nil && owner.OwnerKind == SessionOwnerKindTopic {
+			if top, err := e.store.GetTopic(owner.OwnerID); err == nil && top != nil && top.Status == TopicStatusOngoing && e.topicInActiveEpoch(top) {
+				targetTopic = top
+			}
+		}
+	}
+
+	if targetTopic != nil {
+		label := cmp.Or(strVal(ev.Payload["name"]), sid, "session")
+		if msg, mErr := e.store.AppendMessage(Message{
+			ChannelID:    targetTopic.ChannelID,
+			ContextEpoch: targetTopic.ContextEpoch,
+			TopicID:      targetTopic.ID,
+			Role:         "assistant",
+			Content:      fmt.Sprintf("[%s] %s", label, msgText),
+			Source:       "agent_progress",
+			Observed:     true,
+		}); mErr == nil {
+			_ = e.store.TouchTopic(targetTopic.ID, "")
+			e.publishEvent(StreamEvent{Type: "message.created", ChannelID: targetTopic.ChannelID, TopicID: targetTopic.ID, Data: msg})
+			e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: targetTopic.ChannelID, TopicID: targetTopic.ID})
+		}
+		ec.Sink = "topic"
+		ec.ChannelID = targetTopic.ChannelID
+		ec.TopicID = targetTopic.ID
+		ec.Reason = "agent_progress"
+		return
+	}
+
+	if owner != nil && owner.OwnerKind == SessionOwnerKindBriefing {
+		if e.updateBriefingProgressStatus(owner.OwnerID, msgText, ec) {
+			return
+		}
+	}
+	if explicitBID != "" && e.updateBriefingProgressStatus(explicitBID, msgText, ec) {
+		return
+	}
+
+	ec.Sink = "noise"
+	ec.Reason = "agent_progress_unowned"
 }
 
 func strVal(v any) string {

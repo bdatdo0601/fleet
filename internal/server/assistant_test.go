@@ -781,9 +781,19 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyNodeEvent explicit working failed: %v", err)
 	}
+	explicitTop, tErr := eng.Store().CreateTopic(assistant.Topic{
+		ChannelID: "general", ContextEpoch: 1, Title: "Explicit Closed Watch", Status: assistant.TopicStatusOngoing,
+	})
+	if tErr != nil {
+		t.Fatalf("CreateTopic explicit failed: %v", tErr)
+	}
+	if err := eng.AttachSessionToTopic(explicitSess.SessionID, explicitTop.ID, "test", true); err != nil {
+		t.Fatalf("AttachSessionToTopic explicit failed: %v", err)
+	}
 	if _, err := f.Agents.CreateWatch(agents.CreateWatchParams{
 		WatcherDevice:  agents.AssistantDevice,
 		WatcherSession: agents.AssistantSessionID("general"),
+		TopicID:        explicitTop.ID,
 		Target:         explicitSess.SessionID,
 		Events:         []string{"closed"},
 	}); err != nil {
@@ -837,9 +847,19 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		t.Fatalf("POST /v1/assistant/config failed: %d (%s)", st, string(b))
 	}
 
+	idleTop, tErr := eng.Store().CreateTopic(assistant.Topic{
+		ChannelID: "general", ContextEpoch: 1, Title: "Idle Worker Watch", Status: assistant.TopicStatusOngoing,
+	})
+	if tErr != nil {
+		t.Fatalf("CreateTopic idle failed: %v", tErr)
+	}
+	if err := eng.AttachSessionToTopic("office:claude:idle-srv-1", idleTop.ID, "test", true); err != nil {
+		t.Fatalf("AttachSessionToTopic idle failed: %v", err)
+	}
 	if _, err := f.Agents.CreateWatch(agents.CreateWatchParams{
 		WatcherDevice:  agents.AssistantDevice,
 		WatcherSession: agents.AssistantSessionID("general"),
+		TopicID:        idleTop.ID,
 		Target:         "office/idle-worker",
 		Events:         []string{"idle", "closed"},
 		AllowPending:   true,
@@ -2890,5 +2910,139 @@ func TestMessagesExcludeClosedTopicsInAllView(t *testing.T) {
 	incContents := strings.Join(decodeMsgs(rawInc), ",")
 	if st != http.StatusOK || !strings.Contains(incContents, "hidden-done-msg") {
 		t.Fatalf("expected include_closed=1 to include done topic message: status=%d msgs=%s", st, incContents)
+	}
+}
+
+func TestTopicReopenAndSessionOwnershipHTTPRoutes(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	eng, err := assistant.Open(
+		filepath.Join(tmp, "assistant.db"),
+		filepath.Join(tmp, "assistant.json"),
+		filepath.Join(tmp, "vault"),
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	mux := http.NewServeMux()
+	routeFn := func(_ bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			dev := &registry.Device{Name: "laptop", Grp: "admin"}
+			if err := fn(w, r, dev); err != nil {
+				status := http.StatusInternalServerError
+				var se interface{ HTTPStatus() int }
+				if errors.As(err, &se) {
+					status = se.HTTPStatus()
+				}
+				writeJSON(w, status, map[string]string{"error": err.Error()})
+			}
+		}
+	}
+	registerAssistantRoutes(mux, eng, routeFn)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	stStore := eng.Store()
+
+	closedTop, err := stStore.CreateTopic(assistant.Topic{
+		ChannelID: "general", ContextEpoch: 1, Title: "Done HTTP Top", Status: assistant.TopicStatusDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	liveBrief, err := stStore.CreateBriefingItem(assistant.BriefingItem{
+		ID: "br-http-1", Category: "agent", ChannelID: "general", Subject: "mac:claude:http-1",
+		Headline: "HTTP Briefing", Severity: "info", State: assistant.BriefingStateWatching, Urgency: "fyi",
+		CreatedAt: nowISO, UpdatedAt: nowISO,
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedBrief, err := stStore.CreateBriefingItem(assistant.BriefingItem{
+		ID: "br-http-closed", Category: "agent", ChannelID: "general", Subject: "mac:claude:http-2",
+		Headline: "Resolved HTTP Briefing", Severity: "info", State: assistant.BriefingStateResolved, Urgency: "fyi",
+		CreatedAt: nowISO, UpdatedAt: nowISO,
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Attaching session to closed topic or closed briefing returns 409.
+	stCode, _, _ := doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(closedTop.ID)+"/sessions",
+		http.MethodPost, `{"session_id":"mac:claude:http-1"}`, nil, "")
+	if stCode != http.StatusConflict {
+		t.Fatalf("expected 409 attaching to closed topic, got %d", stCode)
+	}
+	stCode, _, _ = doRawReq(t, srv.URL+"/v1/assistant/briefing/"+url.PathEscape(closedBrief.ID)+"/sessions",
+		http.MethodPost, `{"session_id":"mac:claude:http-1"}`, nil, "")
+	if stCode != http.StatusConflict {
+		t.Fatalf("expected 409 attaching to resolved briefing, got %d", stCode)
+	}
+
+	// Reopen topic via HTTP -> status becomes ongoing and accept session attach.
+	stCode, _, rawReopen := doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(closedTop.ID)+"/reopen",
+		http.MethodPost, `{}`, nil, "")
+	if stCode != http.StatusOK || !strings.Contains(string(rawReopen), `"ongoing"`) {
+		t.Fatalf("POST /reopen failed: %d %s", stCode, string(rawReopen))
+	}
+
+	stCode, _, _ = doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(closedTop.ID)+"/sessions",
+		http.MethodPost, `{"session_id":"mac:claude:http-1","explicit_watch":true}`, nil, "")
+	if stCode != http.StatusOK {
+		t.Fatalf("POST /topics/{id}/sessions failed: %d", stCode)
+	}
+
+	// GET /v1/assistant/session-owners reports topic ownership + channel_id.
+	stCode, _, rawOwners := doRawReq(t, srv.URL+"/v1/assistant/session-owners", http.MethodGet, "", nil, "")
+	var ownersResp struct {
+		Owners map[string]assistant.SessionOwnerSummary `json:"owners"`
+	}
+	if stCode != http.StatusOK || json.Unmarshal(rawOwners, &ownersResp) != nil {
+		t.Fatalf("GET /session-owners failed: %d %s", stCode, string(rawOwners))
+	}
+	if own := ownersResp.Owners["mac:claude:http-1"]; own.OwnerKind != assistant.SessionOwnerKindTopic || own.OwnerID != closedTop.ID || own.ChannelID != "general" {
+		t.Fatalf("unexpected topic owner summary: %+v", own)
+	}
+
+	// Detach from topic, attach to briefing, verify owner summary, then detach from briefing.
+	stCode, _, _ = doRawReq(t, srv.URL+"/v1/assistant/topics/"+url.PathEscape(closedTop.ID)+"/sessions/"+url.PathEscape("mac:claude:http-1"),
+		http.MethodDelete, "", nil, "")
+	if stCode != http.StatusOK {
+		t.Fatalf("DELETE /topics/{id}/sessions/{sid} failed: %d", stCode)
+	}
+	stCode, _, _ = doRawReq(t, srv.URL+"/v1/assistant/briefing/"+url.PathEscape(liveBrief.ID)+"/sessions",
+		http.MethodPost, `{"session_id":"mac:claude:http-1"}`, nil, "")
+	if stCode != http.StatusOK {
+		t.Fatalf("POST /briefing/{id}/sessions failed: %d", stCode)
+	}
+	stCode, _, rawOwners2 := doRawReq(t, srv.URL+"/v1/assistant/session-owners", http.MethodGet, "", nil, "")
+	if stCode != http.StatusOK || !strings.Contains(string(rawOwners2), liveBrief.ID) {
+		t.Fatalf("expected briefing owner in GET /session-owners: %d %s", stCode, string(rawOwners2))
+	}
+	stCode, _, _ = doRawReq(t, srv.URL+"/v1/assistant/briefing/"+url.PathEscape(liveBrief.ID)+"/sessions/"+url.PathEscape("mac:claude:http-1"),
+		http.MethodDelete, "", nil, "")
+	if stCode != http.StatusOK {
+		t.Fatalf("DELETE /briefing/{id}/sessions/{sid} failed: %d", stCode)
+	}
+
+	// POST /v1/assistant/topics with session_id + briefing_id attaches session and links briefing.
+	stCode, _, rawCreated := doRawReq(t, srv.URL+"/v1/assistant/topics",
+		http.MethodPost, `{"channel":"general","title":"Session Thread","session_id":"mac:claude:http-2","briefing_id":"`+liveBrief.ID+`"}`, nil, "")
+	var createdResp struct {
+		Topic assistant.Topic `json:"topic"`
+	}
+	if stCode != http.StatusCreated || json.Unmarshal(rawCreated, &createdResp) != nil || createdResp.Topic.ID == "" {
+		t.Fatalf("POST /topics with session_id+briefing_id failed: %d %s", stCode, string(rawCreated))
+	}
+	stCode, _, rawOwners3 := doRawReq(t, srv.URL+"/v1/assistant/session-owners", http.MethodGet, "", nil, "")
+	if stCode != http.StatusOK || !strings.Contains(string(rawOwners3), createdResp.Topic.ID) {
+		t.Fatalf("expected newly created topic owner in /session-owners: %d %s", stCode, string(rawOwners3))
+	}
+	gotBrief, _ := stStore.GetBriefingItem(liveBrief.ID)
+	if gotBrief == nil || len(gotBrief.LinkedTopics) == 0 || gotBrief.LinkedTopics[0].TopicID != createdResp.Topic.ID {
+		t.Fatalf("expected created topic linked to briefing %s, got %+v", liveBrief.ID, gotBrief)
 	}
 }

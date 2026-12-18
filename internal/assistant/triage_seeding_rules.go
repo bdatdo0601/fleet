@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 
@@ -34,14 +35,27 @@ var builtinTriageRuleSeeds = []builtinTriageRuleSeed{
 	{
 		ID:        "builtin-agent-handoff-watch",
 		Position:  20,
-		Name:      "Agent Handoff & Watch",
-		MatchExpr: `type in ["agent.handoff", "agent.watch"]`,
+		Name:      "Agent Handoff & Watch (Active Topic)",
+		MatchExpr: `type in ["agent.handoff", "agent.watch", "agent.waiting_dwell"] && has_active_topic`,
 		Action:    TriageRuleActionEscalateTopic,
 		ActionParams: TriageRuleActionParams{
 			Priority:   90,
 			NotifyMode: "urgent",
 		},
-		Reason: "Explicit agent handoff or watch alert escalates directly into a session topic.",
+		Reason: "Route agent handoff, watch, or waiting dwell directly into its active owning topic.",
+	},
+	{
+		ID:        "builtin-agent-unowned-briefing",
+		Position:  25,
+		Name:      "Agent Alert -> Briefing",
+		MatchExpr: `type in ["agent.handoff", "agent.watch", "agent.waiting_dwell"] && !has_active_topic`,
+		Action:    TriageRuleActionSurfaceBriefing,
+		ActionParams: TriageRuleActionParams{
+			Urgency:    "action",
+			Priority:   85,
+			NotifyMode: "notify",
+		},
+		Reason: "Surface unowned or briefing-owned agent handoff, watch, or dwell alert on Briefing without opening or reviving a topic.",
 	},
 	{
 		ID:        "builtin-recovery-resolves-briefing",
@@ -104,29 +118,48 @@ var builtinTriageRuleSeeds = []builtinTriageRuleSeed{
 	},
 }
 
-func seedBuiltinTriageRulesDB(db *sql.DB, now string) error {
-	if db == nil {
-		return nil
-	}
-	ts := now
-	if ts == "" {
-		ts = registry.NowISO()
-	}
+const insertIgnoreBuiltinRuleSQL = `INSERT OR IGNORE INTO assistant_triage_rules(
+	id, position, name, enabled, origin, match_expr, action, action_params_json, reason, expires_at, hit_count, last_hit_at, created_at, updated_at
+) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, '', 0, '', ?, ?)`
+
+const upsertBuiltinRuleSQL = `INSERT INTO assistant_triage_rules(
+	id, position, name, enabled, origin, match_expr, action, action_params_json, reason, expires_at, hit_count, last_hit_at, created_at, updated_at
+) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, '', 0, '', ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	position = excluded.position,
+	name = excluded.name,
+	origin = excluded.origin,
+	match_expr = excluded.match_expr,
+	action = excluded.action,
+	action_params_json = excluded.action_params_json,
+	reason = excluded.reason,
+	updated_at = excluded.updated_at`
+
+func execBuiltinTriageRuleSeeds(execer interface {
+	Exec(string, ...any) (sql.Result, error)
+}, stmt, now string,
+) error {
+	ts := cmp.Or(now, registry.NowISO())
 	for _, seed := range builtinTriageRuleSeeds {
 		paramsRaw, err := json.Marshal(seed.ActionParams)
 		if err != nil {
 			return err
 		}
-		if _, err := db.Exec(
-			`INSERT OR IGNORE INTO assistant_triage_rules(
-				id, position, name, enabled, origin, match_expr, action, action_params_json, reason, expires_at, hit_count, last_hit_at, created_at, updated_at
-			) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, '', 0, '', ?, ?)`,
+		if _, err := execer.Exec(
+			stmt,
 			seed.ID, seed.Position, seed.Name, TriageRuleOriginBuiltin, seed.MatchExpr, seed.Action, string(paramsRaw), seed.Reason, ts, ts,
 		); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func seedBuiltinTriageRulesDB(db *sql.DB, now string) error {
+	if db == nil {
+		return nil
+	}
+	return execBuiltinTriageRuleSeeds(db, insertIgnoreBuiltinRuleSQL, now)
 }
 
 func ensureBuiltinTriageRulesSeededDB(db *sql.DB) error {
@@ -141,4 +174,13 @@ func ensureBuiltinTriageRulesSeededDB(db *sql.DB) error {
 		return nil
 	}
 	return seedBuiltinTriageRulesDB(db, registry.NowISO())
+}
+
+// syncBuiltinTriageRulesTx upserts builtin triage rules by ID inside an active transaction,
+// leaving user-created rules intact.
+func syncBuiltinTriageRulesTx(tx *sql.Tx, now string) error {
+	if tx == nil {
+		return nil
+	}
+	return execBuiltinTriageRuleSeeds(tx, upsertBuiltinRuleSQL, now)
 }

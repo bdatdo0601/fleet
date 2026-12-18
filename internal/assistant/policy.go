@@ -387,7 +387,7 @@ func defaultEventTrust(ev events.Event, evType string, trustedDeviceFn func(stri
 			return true, "default:internal"
 		}
 		return false, "default:untrusted_internal_spoof"
-	case evType == "agent.watch", evType == "agent.handoff", evType == "agent.transition":
+	case evType == "agent.watch", evType == "agent.handoff", evType == "agent.transition", evType == "agent.waiting_dwell":
 		if v, ok := ev.Payload["origin_trusted"].(bool); ok {
 			if v {
 				return true, "default:trusted_device"

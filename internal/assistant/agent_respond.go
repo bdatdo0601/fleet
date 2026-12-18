@@ -234,6 +234,9 @@ func (e *Engine) execFleetRespondTool(ctx context.Context, args map[string]any, 
 	if err != nil {
 		return nil, err
 	}
+	if tctx != nil && tctx.TopicID != "" {
+		_ = e.AttachSessionIfUnowned(cmp.Or(meta.SessionID, target), SessionOwnerKindTopic, tctx.TopicID, "respond")
+	}
 	noteBody := fmt.Sprintf("assistant:%s %s (%s): %s", cmp.Or(tctx.ChannelID, "ops"), decision, risk, cmp.Or(strArg(args, "reason"), riskWhy))
 	_, _ = e.deps.AddSessionNote(cmp.Or(meta.SessionID, target), "assistant:"+cmp.Or(tctx.ChannelID, "general"), noteBody)
 	return map[string]any{

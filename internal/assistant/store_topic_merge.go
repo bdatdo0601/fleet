@@ -58,10 +58,6 @@ func loadMergeTopicPairTx(tx *sql.Tx, srcID, dstID string) (src, dst Topic, err 
 
 func applyMergedTopicFields(src Topic, dst *Topic, now string) {
 	dst.Pinned = dst.Pinned || src.Pinned
-	if dst.Status != TopicStatusOngoing && src.Status == TopicStatusOngoing {
-		dst.Status = TopicStatusOngoing
-		dst.ClosedAt = ""
-	}
 	dst.NeedsUser = (dst.NeedsUser || src.NeedsUser) && dst.Status == TopicStatusOngoing
 	if dst.Model == "" && src.Model != "" {
 		dst.Model = src.Model
@@ -70,7 +66,6 @@ func applyMergedTopicFields(src Topic, dst *Topic, now string) {
 	dst.ArchiveCheckCount = 0
 	dst.NextArchiveCheckAt = ""
 	dst.ActiveMCPServers = normalizeStringSlice(append(append([]string(nil), dst.ActiveMCPServers...), src.ActiveMCPServers...))
-	dst.ActiveSessions = normalizeSessionRefs(append(append([]string(nil), dst.ActiveSessions...), src.ActiveSessions...))
 }
 
 func migrateSandboxFilesTx(tx *sql.Tx, srcChannelID, dstChannelID, srcTopicID, dstTopicID string) error {
@@ -165,6 +160,9 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	if err != nil {
 		return Topic{}, err
 	}
+	if dst.Status != TopicStatusOngoing {
+		return Topic{}, newErr("cannot merge into a closed target topic; reopen it first", http.StatusConflict)
+	}
 
 	if _, err := tx.Exec(
 		`UPDATE assistant_messages SET topic_id = ?, channel_id = ?, context_epoch = ? WHERE topic_id = ?`,
@@ -199,9 +197,9 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	applyMergedTopicFields(src, &dst, now)
 	if _, err := tx.Exec(
 		`UPDATE assistant_topics
-		 SET status = ?, model = ?, pinned = ?, needs_user = ?, archive_check_count = 0, next_archive_check_at = '', active_mcp_servers = ?, active_sessions = ?, updated_at = ?, closed_at = ?
+		 SET status = ?, model = ?, pinned = ?, needs_user = ?, archive_check_count = 0, next_archive_check_at = '', active_mcp_servers = ?, updated_at = ?, closed_at = ?
 		 WHERE id = ?`,
-		dst.Status, dst.Model, boolToInt(dst.Pinned), boolToInt(dst.NeedsUser), marshalStringSliceJSON(dst.ActiveMCPServers), marshalSessionRefsJSON(dst.ActiveSessions), dst.UpdatedAt, dst.ClosedAt, dst.ID,
+		dst.Status, dst.Model, boolToInt(dst.Pinned), boolToInt(dst.NeedsUser), marshalStringSliceJSON(dst.ActiveMCPServers), dst.UpdatedAt, dst.ClosedAt, dst.ID,
 	); err != nil {
 		return Topic{}, err
 	}
@@ -211,6 +209,7 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	if err := tx.Commit(); err != nil {
 		return Topic{}, err
 	}
+	s.hydrateTopicSessionsLocked(&dst)
 	return dst, nil
 }
 
@@ -222,6 +221,9 @@ func finalizeTopicMergeSideEffectsTx(tx *sql.Tx, src, dst Topic, now string) err
 		return err
 	}
 	if err := mergeTopicBindingsTx(tx, src.ID, dst.ID); err != nil {
+		return err
+	}
+	if err := MergeTopicKeysAndSessionOwnersTx(tx, src.ID, dst.ID); err != nil {
 		return err
 	}
 	if err := MigrateBriefingTopicsOnMergeTx(tx, src.ID, dst.ID); err != nil {

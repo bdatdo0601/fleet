@@ -123,6 +123,7 @@ func (s *Store) MoveTopicChannel(topicID, targetChannelID string) (Topic, error)
 	if err := tx.Commit(); err != nil {
 		return Topic{}, err
 	}
+	s.hydrateTopicSessionsLocked(&cur)
 	return cur, nil
 }
 

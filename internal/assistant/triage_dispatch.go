@@ -127,10 +127,31 @@ func (e *Engine) applySingleTriageCard(
 	}
 }
 
+func (e *Engine) getLiveBriefingByID(id string) *BriefingItem {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return nil
+	}
+	if b, err := e.store.GetBriefingItem(cleanID); err == nil && b != nil && isLiveBriefingState(b.State) {
+		return b
+	}
+	return nil
+}
+
 func (e *Engine) findBriefingTargetForCard(card resolvedTriageCard) *BriefingItem {
-	if tid := strings.TrimSpace(card.Decision.TargetBriefingID); tid != "" {
-		if b, err := e.store.GetBriefingItem(tid); err == nil && b != nil && isLiveBriefingState(b.State) {
+	if b := e.getLiveBriefingByID(card.Decision.TargetBriefingID); b != nil {
+		return b
+	}
+	if _, lastPayload, _ := extractEscalationRawMeta(card.Packet); lastPayload != nil {
+		if b := e.getLiveBriefingByID(strVal(lastPayload["briefing_id"])); b != nil {
 			return b
+		}
+	}
+	if card.Packet.SessionID != "" {
+		if owner, err := e.store.GetSessionOwner(card.Packet.SessionID); err == nil && owner != nil && owner.OwnerKind == SessionOwnerKindBriefing {
+			if b := e.getLiveBriefingByID(owner.OwnerID); b != nil {
+				return b
+			}
 		}
 	}
 	if card.ActiveBrief != nil && isLiveBriefingState(card.ActiveBrief.State) {
@@ -232,6 +253,94 @@ func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg Even
 	}
 }
 
+func applyAgentBriefingOverrides(pkt DigestPacket, targetState, urgency *string) {
+	lastRaw, lastPayload, _ := extractEscalationRawMeta(pkt)
+	switch lastRaw.EventType {
+	case "agent.waiting_dwell":
+		*targetState = BriefingStateNeedsInput
+		*urgency = "action"
+	case "agent.handoff":
+		hs := strings.ToLower(strings.TrimSpace(strVal(lastPayload["status"])))
+		if hs == "blocked" || hs == "needs_input" {
+			*targetState = BriefingStateNeedsInput
+			*urgency = "action"
+		}
+	}
+}
+
+func (e *Engine) persistBriefingMutation(
+	tCfg EventTriageConfig,
+	target *BriefingItem,
+	pkt DigestPacket,
+	dec triageDecisionItem,
+	prep preparedBriefingMutation,
+	chID, nowISO string,
+) (BriefingItem, string, error) {
+	if target != nil {
+		role := BriefingDigestRoleUpdated
+		outcome := TriageOutcomeUpdatedBriefing
+		if prep.isResearch {
+			role = BriefingDigestRoleResearch
+		}
+		trusted := target.Trusted && pkt.Trusted
+		saved, err := e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
+			ChannelID:       chID,
+			Urgency:         prep.urgency,
+			State:           prep.targetState,
+			PriorityScore:   prep.score,
+			PriorityReason:  dec.PriorityReason,
+			Headline:        prep.headline,
+			Summary:         cmp.Or(dec.Summary, pkt.Summary),
+			LiveStatus:      dec.LiveStatus,
+			SuggestedAction: dec.SuggestedAction,
+			Facts:           prep.facts,
+			OpenLoops:       prep.loops,
+			WatchCondition:  dec.WatchCondition,
+			NextCheckAt:     prep.nextCheckAt,
+			WatchMaxChecks:  tCfg.WatchMaxChecks,
+			ExpiresAt:       resolveBriefingTTLHours(tCfg, pkt.Category, prep.urgency),
+			ExternalLinks:   pkt.ExternalLinks,
+			Bindings:        pkt.Bindings,
+			Trusted:         &trusted,
+			UntrustedEvents: pkt.UntrustedEvents,
+			Severity:        pkt.Severity,
+			GroupKey:        cmp.Or(dec.GroupKey, target.GroupKey, pkt.TraceKey, pkt.Subject, pkt.Category),
+			GroupLabel:      cmp.Or(dec.GroupLabel, target.GroupLabel, derivePacketGroupLabel(pkt)),
+		}, pkt.ID, role)
+		return saved, outcome, err
+	}
+	saved, err := e.store.CreateBriefingItem(BriefingItem{
+		ChannelID:       chID,
+		TraceKey:        pkt.TraceKey,
+		Category:        pkt.Category,
+		Subject:         pkt.Subject,
+		Severity:        pkt.Severity,
+		Trusted:         pkt.Trusted,
+		GroupKey:        cmp.Or(dec.GroupKey, pkt.TraceKey, pkt.Subject, pkt.Category),
+		GroupLabel:      cmp.Or(dec.GroupLabel, derivePacketGroupLabel(pkt)),
+		State:           prep.targetState,
+		Urgency:         prep.urgency,
+		PriorityScore:   prep.score,
+		PriorityReason:  dec.PriorityReason,
+		Headline:        prep.headline,
+		Summary:         cmp.Or(dec.Summary, pkt.Summary),
+		LiveStatus:      dec.LiveStatus,
+		SuggestedAction: dec.SuggestedAction,
+		Facts:           prep.facts,
+		OpenLoops:       prep.loops,
+		ExternalLinks:   pkt.ExternalLinks,
+		Bindings:        pkt.Bindings,
+		UntrustedEvents: pkt.UntrustedEvents,
+		WatchCondition:  dec.WatchCondition,
+		NextCheckAt:     prep.nextCheckAt,
+		WatchMaxChecks:  tCfg.WatchMaxChecks,
+		ExpiresAt:       resolveBriefingTTLHours(tCfg, pkt.Category, prep.urgency),
+		CreatedAt:       nowISO,
+		UpdatedAt:       nowISO,
+	}, pkt.ID, BriefingDigestRoleCreated)
+	return saved, TriageOutcomeSurfaced, err
+}
+
 func (e *Engine) executeBriefingMutationCard(
 	ctx context.Context,
 	cfg Config,
@@ -247,92 +356,18 @@ func (e *Engine) executeBriefingMutationCard(
 	dec := card.Decision
 	target := e.findBriefingTargetForCard(*card)
 	prep := prepareBriefingMutation(pkt, dec, tCfg, now)
-	isResearch := prep.isResearch
-	urgency := prep.urgency
-	score := prep.score
-	headline := prep.headline
-	facts := prep.facts
-	loops := prep.loops
-	targetState := prep.targetState
-	nextCheckAt := prep.nextCheckAt
+	applyAgentBriefingOverrides(pkt, &prep.targetState, &prep.urgency)
 
-	var savedBrief BriefingItem
-	var err error
-	var outcome string
-
-	if target != nil {
-		role := BriefingDigestRoleUpdated
-		outcome = TriageOutcomeUpdatedBriefing
-		if isResearch {
-			role = BriefingDigestRoleResearch
-		}
-		gk := cmp.Or(dec.GroupKey, target.GroupKey, pkt.TraceKey, pkt.Subject, pkt.Category)
-		gl := cmp.Or(dec.GroupLabel, target.GroupLabel, derivePacketGroupLabel(pkt))
-		trusted := target.Trusted && pkt.Trusted
-		savedBrief, err = e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
-			ChannelID:       chID,
-			Urgency:         urgency,
-			State:           targetState,
-			PriorityScore:   score,
-			PriorityReason:  dec.PriorityReason,
-			Headline:        headline,
-			Summary:         cmp.Or(dec.Summary, pkt.Summary),
-			LiveStatus:      dec.LiveStatus,
-			SuggestedAction: dec.SuggestedAction,
-			Facts:           facts,
-			OpenLoops:       loops,
-			WatchCondition:  dec.WatchCondition,
-			NextCheckAt:     nextCheckAt,
-			WatchMaxChecks:  tCfg.WatchMaxChecks,
-			ExpiresAt:       resolveBriefingTTLHours(tCfg, pkt.Category, urgency),
-			ExternalLinks:   pkt.ExternalLinks,
-			Bindings:        pkt.Bindings,
-			Trusted:         &trusted,
-			UntrustedEvents: pkt.UntrustedEvents,
-			Severity:        pkt.Severity,
-			GroupKey:        gk,
-			GroupLabel:      gl,
-		}, pkt.ID, role)
-	} else {
-		outcome = TriageOutcomeSurfaced
-		gk := cmp.Or(dec.GroupKey, pkt.TraceKey, pkt.Subject, pkt.Category)
-		gl := cmp.Or(dec.GroupLabel, derivePacketGroupLabel(pkt))
-		savedBrief, err = e.store.CreateBriefingItem(BriefingItem{
-			ChannelID:       chID,
-			TraceKey:        pkt.TraceKey,
-			Category:        pkt.Category,
-			Subject:         pkt.Subject,
-			Severity:        pkt.Severity,
-			Trusted:         pkt.Trusted,
-			GroupKey:        gk,
-			GroupLabel:      gl,
-			State:           targetState,
-			Urgency:         urgency,
-			PriorityScore:   score,
-			PriorityReason:  dec.PriorityReason,
-			Headline:        headline,
-			Summary:         cmp.Or(dec.Summary, pkt.Summary),
-			LiveStatus:      dec.LiveStatus,
-			SuggestedAction: dec.SuggestedAction,
-			Facts:           facts,
-			OpenLoops:       loops,
-			ExternalLinks:   pkt.ExternalLinks,
-			Bindings:        pkt.Bindings,
-			UntrustedEvents: pkt.UntrustedEvents,
-			WatchCondition:  dec.WatchCondition,
-			NextCheckAt:     nextCheckAt,
-			WatchMaxChecks:  tCfg.WatchMaxChecks,
-			ExpiresAt:       resolveBriefingTTLHours(tCfg, pkt.Category, urgency),
-			CreatedAt:       nowISO,
-			UpdatedAt:       nowISO,
-		}, pkt.ID, BriefingDigestRoleCreated)
-	}
+	savedBrief, outcome, err := e.persistBriefingMutation(tCfg, target, pkt, dec, prep, chID, nowISO)
 	if err != nil {
 		return
 	}
+	if pkt.SessionID != "" && savedBrief.ID != "" {
+		_ = e.AttachSessionIfUnowned(pkt.SessionID, SessionOwnerKindBriefing, savedBrief.ID, "triage")
+	}
 
 	actorLabel := cmp.Or(dec.ActorType, ActorTypeSystem) + ":" + cmp.Or(dec.ActorID, "triage")
-	_ = e.store.CommitDigestTriageOutcome(pkt.ID, outcome, dec.RuleID, actorLabel, cmp.Or(dec.Reason, headline), nowISO)
+	_ = e.store.CommitDigestTriageOutcome(pkt.ID, outcome, dec.RuleID, actorLabel, cmp.Or(dec.Reason, prep.headline), nowISO)
 	e.recordTriageDecisionTrace(pkt, dec, outcome, savedBrief.ChannelID, savedBrief.ID, "", 0, nowISO)
 	st.DirectNotifiedCount++
 	st.HandledCount++
@@ -342,7 +377,7 @@ func (e *Engine) executeBriefingMutationCard(
 		Data: map[string]any{"action": outcome, "id": savedBrief.ID, "item": savedBrief},
 	})
 
-	if isResearch {
+	if prep.isResearch {
 		_, _ = e.EnqueueBriefingWorkerJob(ctx, []BriefingItem{savedBrief}, briefingSynthesizeSource, cmp.Or(dec.WatchCondition, "triage_research"))
 	}
 	e.stageBriefingDelivery(cfg, tCfg, chID, savedBrief, pkt.ID, dec, notifyByChannel, now)
@@ -380,7 +415,7 @@ func buildEscalationInboxDetails(pkt DigestPacket, dec triageDecisionItem, lastR
 			}
 		}
 		switch {
-		case lastRaw.EventType == "agent.handoff" || lastRaw.EventType == "agent.watch" || lastRaw.EventType == "agent.transition" || strings.HasSuffix(lastRaw.EventType, ".delegation"):
+		case lastRaw.EventType == "agent.handoff" || lastRaw.EventType == "agent.watch" || lastRaw.EventType == "agent.transition" || lastRaw.EventType == "agent.waiting_dwell" || strings.HasSuffix(lastRaw.EventType, ".delegation"):
 			synEv := events.Event{
 				ID:       lastRaw.RawEventID,
 				Type:     lastRaw.EventType,
@@ -426,7 +461,7 @@ func (e *Engine) executeEscalateTopicCard(
 	cfg Config,
 	tCfg EventTriageConfig,
 	card *resolvedTriageCard,
-	candMap map[string]Topic,
+	_ map[string]Topic,
 	chID string,
 	now time.Time,
 	nowISO string,
@@ -437,17 +472,17 @@ func (e *Engine) executeEscalateTopicCard(
 	dec := card.Decision
 	lastRaw, lastPayload, fallbackTopicID := extractEscalationRawMeta(pkt)
 	rawTopicID := cmp.Or(dec.MatchedTopicID, fallbackTopicID)
-	matchedTopicID, matchedChID := e.validateMatchedTriageTopic(rawTopicID, candMap, pkt, dec.GroupKey, now)
-	if matchedChID != "" {
-		chID = matchedChID
+	routeRes := e.RouteDigestPacketToOngoingTopic(pkt, rawTopicID)
+	if routeRes.Topic != nil {
+		chID = routeRes.Topic.ChannelID
 	}
-	ch, top, err := e.resolveOrCreateTriageTopic(chID, pkt, dec, matchedTopicID)
+	ch, top, err := e.resolveOrCreateTriageTopic(chID, pkt, dec, rawTopicID)
 	if err != nil {
 		return
 	}
 	e.attachPacketBindingsToTopic(top.ID, pkt)
 	if pkt.SessionID != "" {
-		e.bindTopicSession(top.ID, pkt.SessionID)
+		_ = e.AttachSessionToTopic(pkt.SessionID, top.ID, "triage_escalate", false)
 	}
 	promptBody, inboxSource, origSource := buildEscalationInboxDetails(pkt, dec, lastRaw, lastPayload, ch.ID, top.ID != "")
 	triggerIDs := collectPacketRawEventIDs(pkt)

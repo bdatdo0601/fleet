@@ -64,6 +64,10 @@ describe('topicSlash and cross-channel topic helpers', () => {
       targetSlug: 'api-alert',
     });
     expect(parseSlashTopicStatus('/archive')).toEqual({ status: 'archived', targetSlug: '' });
+    expect(parseSlashTopicStatus('/reopen $api-alert')).toEqual({
+      status: 'ongoing',
+      targetSlug: 'api-alert',
+    });
     expect(isSlashTidy('/tidy')).toBe(true);
   });
 
@@ -125,11 +129,15 @@ describe('topicSlash and cross-channel topic helpers', () => {
     expect(moveCalls).toEqual([{ topicId: 'top-gen', ch: 'work' }]);
 
     expect(await executeTopicSlashCommand('/done $api-alert', ctx)).toBe(true);
-    expect(statusCalls).toEqual([{ topicId: 'top-work-a', status: 'done' }]);
+    expect(await executeTopicSlashCommand('/reopen $api-alert', ctx)).toBe(true);
+    expect(statusCalls).toEqual([
+      { topicId: 'top-work-a', status: 'done' },
+      { topicId: 'top-work-a', status: 'ongoing' },
+    ]);
 
     expect(await executeTopicSlashCommand('/tidy', ctx)).toBe(true);
     expect(tidyCalls).toBe(1);
-    expect(cleared).toBe(4);
+    expect(cleared).toBe(5);
     expect(toasts).toEqual([]);
   });
 });

@@ -31,25 +31,38 @@ func (e *Engine) resolveEscalationTargetChannel(ev events.Event, requested strin
 }
 
 func (e *Engine) resolveOrCreateEventTopic(ch Channel, ev events.Event, sessionID string) (string, error) {
+	routeRes := e.RouteEventToOngoingTopic(ev)
+	if routeRes.Topic != nil && routeRes.Topic.ChannelID == ch.ID && routeRes.Topic.ContextEpoch == ch.ContextEpoch {
+		e.bindNarrowKeysToTopic(routeRes.Topic.ID, extractNarrowEntityKeysFromEvent(ev), nil)
+		return routeRes.Topic.ID, nil
+	}
 	if sessionID != "" {
 		if matches, err := e.store.FindOngoingTopicsBySession(sessionID); err == nil {
 			for _, m := range matches {
 				if m.ChannelID == ch.ID && m.ContextEpoch == ch.ContextEpoch {
+					e.bindNarrowKeysToTopic(m.ID, extractNarrowEntityKeysFromEvent(ev), nil)
 					return m.ID, nil
 				}
 			}
 		}
 	}
 	title := truncateText(cmp.Or(strings.TrimSpace(ev.Title), strings.TrimSpace(ev.Type), fmt.Sprintf("Event #%d", ev.ID)), 80)
+	predID := ""
+	if routeRes.Predecessor != nil {
+		predID = routeRes.Predecessor.ID
+	}
 	created, err := e.store.CreateTopic(Topic{
-		ChannelID:    ch.ID,
-		ContextEpoch: ch.ContextEpoch,
-		Title:        title,
-		Status:       TopicStatusOngoing,
+		ChannelID:            ch.ID,
+		ContextEpoch:         ch.ContextEpoch,
+		Title:                title,
+		Origin:               "event",
+		ContinuedFromTopicID: predID,
+		Status:               TopicStatusOngoing,
 	})
 	if err != nil {
 		return "", err
 	}
+	e.bindNarrowKeysToTopic(created.ID, extractNarrowEntityKeysFromEvent(ev), nil)
 	return created.ID, nil
 }
 
@@ -119,7 +132,7 @@ func (e *Engine) EscalateBusEvent(ctx context.Context, eventID int64, targetChan
 		return nil, err
 	}
 	if sessionID != "" {
-		e.bindTopicSession(topicID, sessionID)
+		_ = e.AttachSessionToTopic(sessionID, topicID, "escalate_event", false)
 	}
 
 	cleanNote := strings.TrimSpace(userNote)

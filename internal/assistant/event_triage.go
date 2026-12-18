@@ -21,7 +21,6 @@ const (
 	triageDecisionTimeout     = 25 * time.Second
 	triageMaxTransientRetries = 2
 	triageRetryBackoff        = 60 * time.Second
-	triageTopicReopenWindow   = 24 * time.Hour
 )
 
 // TriageSweepOptions configures one execution of the single-path Digest Triage sweep.
@@ -172,6 +171,14 @@ func (e *Engine) maybeRunTriageSweep(ctx context.Context, now time.Time) {
 	e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: mode, Force: pending >= tCfg.MaxPendingPackets})
 }
 
+func (e *Engine) findActiveBriefingForPacket(pkt DigestPacket) *BriefingItem {
+	if pkt.TraceKey != "" || (pkt.Subject != "" && !sharedSubject(pkt.Subject)) {
+		activeBrief, _ := e.store.FindMatchingActiveBriefing(pkt.TraceKey, pkt.Category, pkt.Subject)
+		return activeBrief
+	}
+	return nil
+}
+
 // tryImmediateStage0Triage evaluates immediate-tier packets against Stage 0 terminal rules synchronously.
 func (e *Engine) tryImmediateStage0Triage(ctx context.Context, pkt DigestPacket, now time.Time) {
 	if e == nil || e.store == nil || pkt.ID == "" {
@@ -189,12 +196,9 @@ func (e *Engine) tryImmediateStage0Triage(ctx context.Context, pkt DigestPacket,
 	if len(pkt.RawEvents) == 0 {
 		pkt.RawEvents, _ = e.store.ListDigestRawEvents(pkt.ID)
 	}
-	var activeBrief *BriefingItem
-	if pkt.TraceKey != "" || (pkt.Subject != "" && !sharedSubject(pkt.Subject)) {
-		activeBrief, _ = e.store.FindMatchingActiveBriefing(pkt.TraceKey, pkt.Category, pkt.Subject)
-	}
-	busMap := e.loadBusEventsForRaw(pkt.RawEvents)
-	termRule, _ := EvaluateTriageRulesForPacket(rules, pkt, pkt.RawEvents, busMap, activeBrief, now)
+	activeBrief := e.findActiveBriefingForPacket(pkt)
+	evalCtx := e.buildTriageEvalContext(pkt)
+	termRule, _ := EvaluateTriageRulesForPacketWithContext(rules, pkt, pkt.RawEvents, e.loadBusEventsForRaw(pkt.RawEvents), activeBrief, evalCtx, now)
 	if termRule == nil {
 		return
 	}
@@ -202,11 +206,21 @@ func (e *Engine) tryImmediateStage0Triage(ctx context.Context, pkt DigestPacket,
 	if cErr != nil || !ok {
 		return
 	}
-	if claimed.TraceKey != "" || (claimed.Subject != "" && !sharedSubject(claimed.Subject)) {
-		activeBrief, _ = e.store.FindMatchingActiveBriefing(claimed.TraceKey, claimed.Category, claimed.Subject)
-	}
-	busMap = e.loadBusEventsForRaw(claimed.RawEvents)
-	termRule, constraints := EvaluateTriageRulesForPacket(rules, claimed, claimed.RawEvents, busMap, activeBrief, now)
+	e.dispatchImmediateStage0Claimed(ctx, cfg, tCfg, rules, claimed, now)
+}
+
+func (e *Engine) dispatchImmediateStage0Claimed(
+	ctx context.Context,
+	cfg Config,
+	tCfg EventTriageConfig,
+	rules []TriageRule,
+	claimed DigestPacket,
+	now time.Time,
+) {
+	activeBrief := e.findActiveBriefingForPacket(claimed)
+	busMap := e.loadBusEventsForRaw(claimed.RawEvents)
+	evalCtx := e.buildTriageEvalContext(claimed)
+	termRule, constraints := EvaluateTriageRulesForPacketWithContext(rules, claimed, claimed.RawEvents, busMap, activeBrief, evalCtx, now)
 	nowISO := formatTimerUTC(now.UTC())
 	for _, rid := range constraints.MatchedRuleIDs {
 		_ = e.store.RecordTriageRuleHit(rid, nowISO)
@@ -216,6 +230,10 @@ func (e *Engine) tryImmediateStage0Triage(ctx context.Context, pkt DigestPacket,
 		return
 	}
 	dec := buildDecisionFromTerminalRule(*termRule, claimed, activeBrief, tCfg)
+	if dec.Action == "escalate_topic" && evalCtx.Route.Topic != nil {
+		dec.MatchedTopicID = evalCtx.Route.Topic.ID
+		dec.Channel = evalCtx.Route.Topic.ChannelID
+	}
 	card := resolvedTriageCard{
 		Packet:       claimed,
 		Decision:     dec,
@@ -223,8 +241,7 @@ func (e *Engine) tryImmediateStage0Triage(ctx context.Context, pkt DigestPacket,
 		Channel:      cmp.Or(dec.Channel, claimed.SuggestedChannel, "general"),
 		MatchedTopic: dec.MatchedTopicID,
 	}
-	sinceISO := formatTimerUTC(now.UTC().Add(-triageTopicReopenWindow))
-	candMap, _ := e.loadCandidateTriageTopics(12, sinceISO)
+	candMap, _ := e.loadCandidateTriageTopics(12)
 	st := e.GetTriageStatus()
 	e.executeTriageDecisions(ctx, cfg, tCfg, []resolvedTriageCard{card}, candMap, "sweep", true, now, &st)
 	st.ReviewedCount = 1
@@ -298,9 +315,8 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	var stage2Decisions []resolvedTriageCard
 	var llmErr error
 	if len(stage2Queue) > 0 {
-		sinceISO := formatTimerUTC(now.UTC().Add(-triageTopicReopenWindow))
 		var candTopics []map[string]any
-		candMap, candTopics = e.loadCandidateTriageTopics(12, sinceISO)
+		candMap, candTopics = e.loadCandidateTriageTopics(12)
 		activeBoard, _ := e.store.ListLiveBriefingItems("")
 		stage2Decisions, llmErr = e.evaluateStage2TriageLLM(ctx, cfg, tCfg, stage2Queue, candTopics, activeBoard, now)
 		if llmErr != nil {
@@ -527,12 +543,17 @@ func (e *Engine) evaluateStage0TriageQueue(
 			activeBrief, _ = e.store.FindMatchingActiveBriefing(pkt.TraceKey, pkt.Category, pkt.Subject)
 		}
 		busMap := e.loadBusEventsForRaw(pkt.RawEvents)
-		termRule, constraints := EvaluateTriageRulesForPacket(rules, pkt, pkt.RawEvents, busMap, activeBrief, now)
+		evalCtx := e.buildTriageEvalContext(pkt)
+		termRule, constraints := EvaluateTriageRulesForPacketWithContext(rules, pkt, pkt.RawEvents, busMap, activeBrief, evalCtx, now)
 		for _, rid := range constraints.MatchedRuleIDs {
 			_ = e.store.RecordTriageRuleHit(rid, nowISO)
 		}
 		if termRule != nil {
 			dec := buildDecisionFromTerminalRule(*termRule, pkt, activeBrief, tCfg)
+			if dec.Action == "escalate_topic" && evalCtx.Route.Topic != nil {
+				dec.MatchedTopicID = evalCtx.Route.Topic.ID
+				dec.Channel = evalCtx.Route.Topic.ChannelID
+			}
 			stage0Decisions = append(stage0Decisions, resolvedTriageCard{
 				Packet:       pkt,
 				Decision:     dec,

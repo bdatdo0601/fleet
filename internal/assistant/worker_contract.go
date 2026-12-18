@@ -254,7 +254,7 @@ func (e *Engine) EscalateInboxRunToChat(_ context.Context, inboxEventID int64, c
 	if msgErr != nil {
 		return EscalatedWorkerResult{}, msgErr
 	}
-	_ = e.store.TouchTopic(created.ID, truncateText(seedText, 160), true)
+	_ = e.store.TouchTopic(created.ID, truncateText(seedText, 160))
 	if run != nil {
 		_ = e.store.SetRunEscalatedTopic(run.ID, created.ID)
 	}

@@ -291,6 +291,11 @@ func (e *Engine) execFleetWatchTool(args map[string]any, tctx *toolExecContext) 
 		if err != nil {
 			return nil, err
 		}
+		if tctx.TopicID != "" {
+			if sid := cmp.Or(strings.TrimSpace(watch.TargetSession), target); sid != "" {
+				_ = e.AttachSessionToTopic(sid, tctx.TopicID, "watch", true)
+			}
+		}
 		e.publishEvent(StreamEvent{
 			Type:      "watch_created",
 			ChannelID: chID,

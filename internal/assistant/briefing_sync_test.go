@@ -113,13 +113,13 @@ func TestBriefingTopicBidirectionalSyncAndMultiTopicSpawning(t *testing.T) {
 		t.Fatalf("expected briefing to remain live while second topic ongoing, got state=%q err=%v", brAfterOne.State, err)
 	}
 
-	// 4. Closing the remaining ongoing linked topic auto-resolves the briefing card.
+	// 4. Closing the remaining ongoing linked topic keeps the briefing live (does not auto-resolve).
 	if _, err := eng.UpdateChannelTopic(t.Context(), top2, TopicPatch{Status: &doneStatus, ClosedAt: &closedAt}); err != nil {
 		t.Fatal(err)
 	}
 	brAfterTwo, err := eng.store.GetBriefingItem("br-sync-1")
-	if err != nil || brAfterTwo.State != BriefingStateResolved {
-		t.Fatalf("expected briefing auto-resolved when last linked topic closed, got state=%q err=%v", brAfterTwo.State, err)
+	if err != nil || brAfterTwo.State == BriefingStateResolved {
+		t.Fatalf("expected briefing to remain live when last linked topic closed, got state=%q err=%v", brAfterTwo.State, err)
 	}
 
 	// 5. Reverse direction: ClearLiveBriefingBoard closes all linked ongoing topics.
@@ -186,7 +186,7 @@ func TestDeployCursorSafetyReopenWindowAndClosedMessageFilter(t *testing.T) {
 		t.Fatalf("expected cursor initialized past old event 10 (leaving fresh 20), got id=%d found=%v err=%v", id, found, err)
 	}
 
-	// 3. Reopen guard: validateMatchedTriageTopic skips done topics >24h old by session and topic ID.
+	// 3. Reopen guard: RouteDigestPacketToOngoingTopic never matches or reopens closed (done/archived) topics.
 	ch, err := eng.store.GetChannel("general")
 	if err != nil || ch == nil {
 		t.Fatal("missing general channel")
@@ -202,11 +202,11 @@ func TestDeployCursorSafetyReopenWindowAndClosedMessageFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, oldDone.ID)
-	if gotID, _ := eng.validateMatchedTriageTopic("", nil, DigestPacket{SessionID: "laptop:codex:old-sess"}, "", time.Now().UTC()); gotID != "" {
-		t.Fatalf("expected stale >24h done topic NOT to reopen by session, got %q", gotID)
+	if res := eng.RouteDigestPacketToOngoingTopic(DigestPacket{SessionID: "laptop:codex:old-sess"}, ""); res.Topic != nil {
+		t.Fatalf("expected done topic NOT to match by session, got %+v", res.Topic)
 	}
-	if gotID, _ := eng.validateMatchedTriageTopic(oldDone.ID, nil, DigestPacket{}, "", time.Now().UTC()); gotID != "" {
-		t.Fatalf("expected validateMatchedTriageTopic not to reopen stale >24h topic, got %q", gotID)
+	if res := eng.RouteDigestPacketToOngoingTopic(DigestPacket{}, oldDone.ID); res.Topic != nil {
+		t.Fatalf("expected RouteDigestPacketToOngoingTopic not to match closed topic, got %+v", res.Topic)
 	}
 
 	// 4. ListMessagesByTopicWithOptions filters closed topics in All-messages view.

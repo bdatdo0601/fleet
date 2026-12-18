@@ -290,6 +290,22 @@ describe('ChatBriefingDrawer', () => {
               status: 'done',
             },
           ],
+          attached_sessions: [
+            {
+              session_id: 'laptop:codex:ci-runner',
+              owner_kind: 'briefing',
+              owner_id: 'lb-linked-1',
+              source: 'direct',
+            },
+            {
+              session_id: 'laptop:claude:pr-helper',
+              owner_kind: 'topic',
+              owner_id: 'top-linked-a',
+              source: 'topic',
+              topic_id: 'top-linked-a',
+              topic_slug: 'pr-217-ci',
+            },
+          ],
         },
       ],
       counts: { total: 1, action: 1, fyi: 0, deferred: 0 },
@@ -325,8 +341,14 @@ describe('ChatBriefingDrawer', () => {
       },
     });
 
-    const chip = await screen.findByRole('button', { name: '$pr-217-ci' });
-    expect(screen.queryByRole('button', { name: '$pr-217-old' })).toBeNull();
+    const chip = await screen.findByRole('button', { name: /\$pr-217-ci/ });
+    const closedChip = screen.getByRole('button', { name: /\$pr-217-old/ });
+    expect(closedChip.textContent).toContain('done');
+    expect(screen.getByText('ci-runner')).toBeTruthy();
+    expect(screen.getByText('pr-helper')).toBeTruthy();
+    expect(screen.getByText('(via $pr-217-ci)')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Detach laptop:codex:ci-runner' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Detach laptop:claude:pr-helper' })).toBeNull();
 
     await fireEvent.click(chip);
     expect(onFocusTopic).toHaveBeenCalledWith('top-linked-a', 'work');

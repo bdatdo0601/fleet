@@ -43,11 +43,35 @@ func (e *Engine) UpdateChannelTopic(ctx context.Context, topicID string, patch T
 	return e.updateChannelTopicInternal(ctx, topicID, patch, "")
 }
 
-func (e *Engine) updateChannelTopicInternal(ctx context.Context, topicID string, patch TopicPatch, skipDiscordExternalID string) (Topic, error) {
-	return e.updateChannelTopicWithSync(ctx, topicID, patch, skipDiscordExternalID, false)
+// ReopenChannelTopic explicitly transitions a closed (done/archived) topic back to ongoing.
+func (e *Engine) ReopenChannelTopic(_ context.Context, topicID string) (Topic, error) {
+	if e == nil || e.store == nil {
+		return Topic{}, newErr("assistant store unavailable", http.StatusServiceUnavailable)
+	}
+	reopened, err := e.store.ReopenTopic(topicID)
+	if err != nil {
+		return Topic{}, err
+	}
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: reopened.ChannelID, TopicID: reopened.ID, Data: reopened})
+	if activeBriefIDs, bErr := e.store.ListActiveBriefingIDsForTopic(reopened.ID); bErr == nil && len(activeBriefIDs) > 0 {
+		for _, bid := range activeBriefIDs {
+			_, _ = e.store.UpdateBriefingFromTriage(bid, BriefingUpdatePatch{
+				ChannelID:  reopened.ChannelID,
+				State:      BriefingStateInvestigating,
+				LiveStatus: fmt.Sprintf("Reopened thread $%s", reopened.Slug),
+			}, "", "")
+		}
+		e.publishEvent(StreamEvent{Type: "briefing_updated", ChannelID: reopened.ChannelID, TopicID: reopened.ID, Data: map[string]any{"action": "topic_reopened", "topic_id": reopened.ID}})
+	}
+	e.appendSystemChannelNotice("events", "topic_op:reopen", fmt.Sprintf("[INFO] `topic.reopened` — #%s `$%s` (%s)", reopened.ChannelID, reopened.Slug, reopened.Title))
+	return reopened, nil
 }
 
-func (e *Engine) updateChannelTopicWithSync(ctx context.Context, topicID string, patch TopicPatch, skipDiscordExternalID string, skipBriefingSync bool) (Topic, error) {
+func (e *Engine) updateChannelTopicInternal(ctx context.Context, topicID string, patch TopicPatch, skipDiscordExternalID string) (Topic, error) {
+	return e.updateChannelTopicWithSync(ctx, topicID, patch, skipDiscordExternalID, false, true)
+}
+
+func (e *Engine) updateChannelTopicWithSync(ctx context.Context, topicID string, patch TopicPatch, skipDiscordExternalID string, skipBriefingSync, allowCreateBriefing bool) (Topic, error) {
 	before, err := e.store.GetTopic(topicID)
 	if err != nil {
 		return Topic{}, err
@@ -87,6 +111,7 @@ func (e *Engine) updateChannelTopicWithSync(ctx context.Context, topicID string,
 		}
 		e.ResolveOpenWidgetActionsForTopic(ctx, updated.ID, uidsl.WidgetActionStatusResolved, reason, "topic", skipDiscordExternalID)
 		e.emitTopicBindingsClosed(updated.ID)
+		e.DemoteTopicSessionsOnClose(ctx, updated.ID, allowCreateBriefing)
 		if !skipBriefingSync {
 			e.syncBriefingsOnTopicClosed(ctx, updated.ID, updated.Status)
 		}
@@ -174,8 +199,10 @@ func (e *Engine) ReassignMessageTopic(msgID int64, targetTopicID string, split b
 		if gErr != nil {
 			return Topic{}, gErr
 		}
-		_ = e.store.TouchTopic(got.ID, "", true)
-		got.Status = TopicStatusOngoing
+		if got.Status != TopicStatusOngoing {
+			return Topic{}, newErr(fmt.Sprintf("target topic %q is %s; reopen it or create a new topic", got.ID, got.Status), http.StatusConflict)
+		}
+		_ = e.store.TouchTopic(got.ID, "")
 		dest = *got
 	}
 	if err := e.store.MoveMessageToTopic(root.ID, dest.ID); err != nil {

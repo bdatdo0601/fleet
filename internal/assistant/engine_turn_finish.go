@@ -298,7 +298,7 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 		e.registerMessageWidgetActions(ctx, msg, actionableIdxs)
 	}
 	if opts.TopicID != "" {
-		e.warnErr("touch topic failed after turn", e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160), false), "topic_id", opts.TopicID)
+		e.warnErr("touch topic failed after turn", e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160)), "topic_id", opts.TopicID)
 		top, topErr := e.store.GetTopic(opts.TopicID)
 		isClosed := topErr == nil && top != nil && top.Status != TopicStatusOngoing
 		if !opts.TopicResolvedInTurn && !isClosed && turnRequiresUserAttention(ch, opts, widgets) {
