@@ -58,6 +58,16 @@ type TriageRuleEnv struct {
 	ActiveBriefingID    string         `expr:"active_briefing_id"`
 	ActiveBriefingState string         `expr:"active_briefing_state"`
 	ActiveBriefingUrg   string         `expr:"active_briefing_urgency"`
+	SessionOwnerKind    string         `expr:"session_owner_kind"`
+	SessionOwnerID      string         `expr:"session_owner_id"`
+	HasActiveTopic      bool           `expr:"has_active_topic"`
+	ActiveTopicID       string         `expr:"active_topic_id"`
+}
+
+// TriageRuleEvalContext supplies live session ownership and Topic routing context during Stage 0 evaluation.
+type TriageRuleEvalContext struct {
+	Owner *SessionOwner
+	Route TopicRouteResult
 }
 
 type compiledTriageMatcher struct {
@@ -161,6 +171,43 @@ func buildTriageRuleEnv(ev events.Event, pkt DigestPacket, activeBriefing *Brief
 	return out
 }
 
+func buildTriageRuleEnvWithContext(ev events.Event, pkt DigestPacket, activeBriefing *BriefingItem, evalCtx TriageRuleEvalContext) TriageRuleEnv {
+	out := buildTriageRuleEnv(ev, pkt, activeBriefing)
+	if evalCtx.Owner != nil {
+		out.SessionOwnerKind = evalCtx.Owner.OwnerKind
+		out.SessionOwnerID = evalCtx.Owner.OwnerID
+	}
+	if evalCtx.Route.Topic != nil && evalCtx.Route.Topic.Status == TopicStatusOngoing {
+		out.HasActiveTopic = true
+		out.ActiveTopicID = evalCtx.Route.Topic.ID
+	}
+	return out
+}
+
+func (e *Engine) buildTriageEvalContext(pkt DigestPacket) TriageRuleEvalContext {
+	if e == nil || e.store == nil {
+		return TriageRuleEvalContext{}
+	}
+	var evalCtx TriageRuleEvalContext
+	if pkt.SessionID != "" {
+		if owner, oErr := e.store.GetSessionOwner(pkt.SessionID); oErr == nil && owner != nil {
+			switch owner.OwnerKind {
+			case SessionOwnerKindTopic:
+				if top, tErr := e.store.GetTopic(owner.OwnerID); tErr == nil && top != nil && top.Status == TopicStatusOngoing {
+					evalCtx.Owner = owner
+				}
+			case SessionOwnerKindBriefing:
+				if brief, bErr := e.store.GetBriefingItem(owner.OwnerID); bErr == nil && brief != nil && isLiveBriefingState(brief.State) {
+					evalCtx.Owner = owner
+				}
+			}
+		}
+	}
+	_, _, explicitTID := extractEscalationRawMeta(pkt)
+	evalCtx.Route = e.RouteDigestPacketToOngoingTopic(pkt, explicitTID)
+	return evalCtx
+}
+
 func busEventFromDigestRaw(pkt DigestPacket, raw DigestRawEvent) events.Event {
 	var payload map[string]any
 	if strings.TrimSpace(raw.PayloadExcerpt) != "" {
@@ -228,14 +275,14 @@ func mergeTriageConstraint(c *TriageRuleConstraints, r TriageRule) {
 	}
 }
 
-// EvaluateTriageRulesForPacket evaluates ordered enabled rules against one sealed Digest packet.
-// Noise rules only win when every raw event in the packet matches; non-noise rules match if any event matches.
-func EvaluateTriageRulesForPacket(
+// EvaluateTriageRulesForPacketWithContext evaluates ordered enabled rules with live session owner and Topic routing context.
+func EvaluateTriageRulesForPacketWithContext(
 	rules []TriageRule,
 	pkt DigestPacket,
 	rawEvents []DigestRawEvent,
 	busEvents map[int64]events.Event,
 	activeBriefing *BriefingItem,
+	evalCtx TriageRuleEvalContext,
 	now time.Time,
 ) (terminalRule *TriageRule, constraints TriageRuleConstraints) {
 	envs := make([]TriageRuleEnv, 0, max(len(rawEvents), 1))
@@ -254,7 +301,7 @@ func EvaluateTriageRulesForPacket(
 			CreatedAt:   pkt.FirstEventAt,
 		}
 		evs = append(evs, fallbackEv)
-		envs = append(envs, buildTriageRuleEnv(fallbackEv, pkt, activeBriefing))
+		envs = append(envs, buildTriageRuleEnvWithContext(fallbackEv, pkt, activeBriefing, evalCtx))
 	} else {
 		for _, re := range rawEvents {
 			ev, ok := busEvents[re.RawEventID]
@@ -262,7 +309,7 @@ func EvaluateTriageRulesForPacket(
 				ev = busEventFromDigestRaw(pkt, re)
 			}
 			evs = append(evs, ev)
-			envs = append(envs, buildTriageRuleEnv(ev, pkt, activeBriefing))
+			envs = append(envs, buildTriageRuleEnvWithContext(ev, pkt, activeBriefing, evalCtx))
 		}
 	}
 
@@ -335,17 +382,18 @@ func (e *Engine) SimulateTriageRule(matchExpr string, limit int) (map[string]any
 		if pkt.TraceKey != "" {
 			active, _ = e.store.FindMatchingActiveBriefing(pkt.TraceKey, "", "")
 		}
+		evalCtx := e.buildTriageEvalContext(pkt)
 		matched := false
 		if len(raws) == 0 {
 			ev := busEventFromDigestRaw(pkt, DigestRawEvent{Title: pkt.Title, Summary: pkt.Summary, Severity: pkt.Severity})
-			matched = matcher.Match(buildTriageRuleEnv(ev, pkt, active), &ev)
+			matched = matcher.Match(buildTriageRuleEnvWithContext(ev, pkt, active, evalCtx), &ev)
 		} else {
 			for _, re := range raws {
 				ev, ok := busMap[re.RawEventID]
 				if !ok {
 					ev = busEventFromDigestRaw(pkt, re)
 				}
-				if matcher.Match(buildTriageRuleEnv(ev, pkt, active), &ev) {
+				if matcher.Match(buildTriageRuleEnvWithContext(ev, pkt, active, evalCtx), &ev) {
 					matched = true
 					break
 				}

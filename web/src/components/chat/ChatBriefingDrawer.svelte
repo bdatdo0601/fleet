@@ -119,6 +119,8 @@
     if (
       destroyed ||
       (type !== "digest_updated" &&
+        type !== "briefing_updated" &&
+        type !== "session_owners_updated" &&
         type !== "attention_updated" &&
         type !== "topics_updated" &&
         type !== "ready")
@@ -334,6 +336,7 @@
           urgent={sevLower === "critical" || sevLower === "error"}
           standalone={true}
           {onFocusTopic}
+          onRefreshBoard={refresh}
           onAction={runItemAction}
         />
       {/each}
@@ -352,6 +355,7 @@
               urgent={true}
               standalone={true}
               {onFocusTopic}
+              onRefreshBoard={refresh}
               onAction={runItemAction}
             />
           {/each}
@@ -372,6 +376,7 @@
           }}
           onClearGroup={(key) => clearScope("group", key)}
           {onFocusTopic}
+          onRefreshBoard={refresh}
           onAction={runItemAction}
         />
       {/each}

@@ -36,8 +36,8 @@ func TestOpsEventAutoResolutionForAgentsGitHubAndInfra(t *testing.T) {
 		Payload: map[string]any{"session_id": sid, "name": "ag-grid", "old_state": "waiting_question", "new_state": "working"},
 	})
 	gotAgent, _ := eng.store.GetTopic(topAgent.ID)
-	if gotAgent.Status != TopicStatusDone || gotAgent.NeedsUser {
-		t.Fatalf("expected waiting agent topic resolved to done on working transition, got %+v", gotAgent)
+	if gotAgent.Status != TopicStatusOngoing || gotAgent.NeedsUser {
+		t.Fatalf("expected waiting agent topic to clear needs_user while staying ongoing on working transition, got %+v", gotAgent)
 	}
 	eng.routerMu.Lock()
 	_, stillAlerted := eng.waitingAlerted[sid]

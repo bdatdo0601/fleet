@@ -342,9 +342,9 @@ func TestPostSendTopicResolutionSkipsJev(t *testing.T) {
 
 	recentTop, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Recent Work", Slug: "recent-work"})
 	refTop, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Old Ref", Slug: "old-ref", Status: TopicStatusDone})
-	_ = eng.store.TouchTopic(recentTop.ID, "recent", true)
+	_ = eng.store.TouchTopic(recentTop.ID, "recent")
 
-	// 1. Fast send without topic_id -> 10m recency fallback, zero target_topic Jev call.
+	// 1. Fast send without topic_id -> 10m ongoing-only recency fallback, zero target_topic Jev call.
 	if _, _, err := eng.EnqueueUserMessage("general", "quick follow up without waiting", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,10 @@ func TestPostSendTopicResolutionSkipsJev(t *testing.T) {
 	}
 	msgs, _ := eng.store.ListMessagesByTopic("general", recentTop.ID, 10)
 	if len(msgs) < 2 {
-		t.Fatalf("expected recency fallback onto %s, got %+v", recentTop.ID, msgs)
+		t.Fatalf("expected ongoing-only 10m recency fallback onto %s, got %+v", recentTop.ID, msgs)
+	}
+	if gotRef, err := eng.store.GetTopic(refTop.ID); err != nil || gotRef.Status != TopicStatusDone {
+		t.Fatalf("expected done topic %s to remain closed, got %+v err=%v", refTop.ID, gotRef, err)
 	}
 
 	// 2. Pre-send topic_id + PrecomputedFrontierProb + ReferencedTopicIDs -> zero Jev calls total!

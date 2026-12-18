@@ -132,7 +132,7 @@ func buildEventInboxPromptWithTrust(ev events.Event, channelID string, resumedTo
 		return buildHandoffInboxPrompt(ev, channelID, resumedTopic)
 	case "agent.watch":
 		return buildWatchInboxPrompt(ev, channelID, resumedTopic)
-	case "agent.transition":
+	case "agent.transition", "agent.waiting_dwell":
 		return buildAgentTransitionInboxPrompt(ev, channelID, resumedTopic)
 	default:
 		if conv, ok := extractConversationPayload(ev); ok && conv.IsDelegation {

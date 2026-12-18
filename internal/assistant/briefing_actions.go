@@ -157,6 +157,7 @@ func (e *Engine) execBriefingDone(ctx context.Context, item *BriefingItem, chID,
 		CreatedAt:  nowISO,
 	})
 	e.closeLinkedTopicsForBriefing(ctx, updated.ID)
+	e.publishEvent(StreamEvent{Type: "session_owners_updated", Data: map[string]any{"action": "briefing_closed", "briefing_id": updated.ID}})
 	e.signalReceiptKeys(receiptKey("briefing", updated.ID))
 	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "resolved", "item": updated}})
 	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "id": updated.ID, "action": "done"}})
@@ -234,6 +235,7 @@ func (e *Engine) execBriefingAddRule(ctx context.Context, item *BriefingItem, op
 		CreatedAt:  nowISO,
 	})
 	e.closeLinkedTopicsForBriefing(ctx, updated.ID)
+	e.publishEvent(StreamEvent{Type: "session_owners_updated", Data: map[string]any{"action": "briefing_closed", "briefing_id": updated.ID}})
 	e.publishEvent(StreamEvent{Type: "triage_rules_updated", Data: map[string]any{"action": "created", "rule": rule}})
 	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "dismissed", "item": updated}})
 	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "id": updated.ID, "action": "add_rule"}})
@@ -264,7 +266,7 @@ func (e *Engine) execBriefingOpenThread(item *BriefingItem, chID, cleanNote stri
 			ContextEpoch: ch.ContextEpoch,
 			Title:        truncateText(cmp.Or(item.Headline, item.Subject), 80),
 			Summary:      truncateText(item.Summary, 200),
-			GroupKey:     item.GroupKey,
+			Origin:       "briefing",
 			Status:       TopicStatusOngoing,
 		})
 		if cErr != nil {
@@ -273,6 +275,8 @@ func (e *Engine) execBriefingOpenThread(item *BriefingItem, chID, cleanNote stri
 		topicID = created.ID
 		_ = e.seedBriefingContextOnTopic(*ch, topicID, item)
 	}
+	e.bindNarrowKeysToTopic(topicID, []string{item.TraceKey, item.Subject}, item.Bindings)
+	_ = e.PromoteBriefingSessionsToTopic(item.ID, topicID, "open_thread")
 	_ = e.store.LinkBriefingTopic(item.ID, topicID)
 	updated, uErr := e.store.UpdateBriefingFromTriage(item.ID, BriefingUpdatePatch{
 		ChannelID:  ch.ID,

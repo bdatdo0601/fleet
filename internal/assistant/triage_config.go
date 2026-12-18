@@ -78,7 +78,7 @@ func DefaultSettleTiers() []SettleTierConfig {
 		{
 			ID:                 "immediate",
 			Label:              "Immediate",
-			MatchExpr:          `severity in ["error", "critical"] || type in ["agent.handoff", "agent.watch"]`,
+			MatchExpr:          `severity in ["error", "critical"] || type in ["agent.handoff", "agent.watch", "agent.waiting_dwell"]`,
 			DebounceSeconds:    0,
 			MaxWaitSeconds:     0,
 			MaxEventsPerPacket: 20,

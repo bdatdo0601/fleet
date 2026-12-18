@@ -331,6 +331,9 @@ func (e *Engine) resolveReassignDestination(args map[string]any, tctx *toolExecC
 	if err != nil {
 		return Topic{}, err
 	}
+	if got.Status != TopicStatusOngoing {
+		return Topic{}, newErr(fmt.Sprintf("target topic %q is %s; cannot reassign into a closed topic", got.ID, got.Status), 409)
+	}
 	return *got, nil
 }
 
@@ -372,7 +375,7 @@ func (e *Engine) execTopicReassignTool(args map[string]any, tctx *toolExecContex
 	if tctx.TopicID != "" {
 		_, _ = e.store.DeleteEmptyTopic(tctx.TopicID)
 	}
-	_ = e.store.TouchTopic(dest.ID, "", true)
+	_ = e.store.TouchTopic(dest.ID, "")
 
 	srcPayload := maps.Clone(tctx.InboxPayload)
 	if srcPayload == nil {

@@ -1,8 +1,9 @@
+import type { AttachedSessionSummary, TopicLinkedBriefing } from '../triageTypes';
+
 /**
  * Pure topic helpers: tone palette & overrides, drawer preferences, autocomplete triggers/filtering,
  * sorting, status formatting, merge validation, and cross-channel aggregation.
  */
-
 export interface TopicPaletteEntry {
   readonly id: number;
   readonly label: string;
@@ -63,6 +64,9 @@ export interface TopicRecord {
   slug?: string;
   title?: string;
   status?: string;
+  origin?: string;
+  continued_from_topic_id?: string;
+  closing_summary?: string;
   attention_state?: string;
   approval_policy?: string;
   needs_user?: boolean;
@@ -74,6 +78,9 @@ export interface TopicRecord {
   updated_at?: string;
   last_preview?: string;
   model?: string;
+  active_sessions?: string[];
+  linked_briefings?: TopicLinkedBriefing[];
+  attached_sessions?: AttachedSessionSummary[];
 }
 
 export interface TopicTrigger {

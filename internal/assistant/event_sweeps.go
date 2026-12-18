@@ -220,8 +220,8 @@ func (e *Engine) sweepWaitingAgentsFromSnapshots(cfg EventsConfig, snaps []sweep
 			payload["pending_action"] = s.PendingAction
 		}
 		_, _, _ = e.deps.PublishEvent(events.Event{
-			Type:      "agent.transition",
-			Severity:  "error",
+			Type:      "agent.waiting_dwell",
+			Severity:  "warn",
 			Source:    "assistant_sweep",
 			Actor:     s.SessionID,
 			Subject:   s.SessionID,

@@ -157,6 +157,8 @@ export function handleSSEFrame(host: SseHostCallbacks, evType: string, payload: 
     evType === 'topics_updated' ||
     evType === 'attention_updated' ||
     evType === 'digest_updated' ||
+    evType === 'briefing_updated' ||
+    evType === 'session_owners_updated' ||
     evType === 'inbox_updated' ||
     evType === 'channel_reset' ||
     evType === 'timers_updated'

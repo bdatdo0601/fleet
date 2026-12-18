@@ -91,7 +91,7 @@ func (e *Engine) resolveChatOrNonChatTopic(
 		if ts, ok := parseMessageTime(candidates[0].UpdatedAt); ok && time.Since(ts) <= 10*time.Minute {
 			resolvedID = candidates[0].ID
 			resolvedTitle = candidates[0].Title
-			e.warnErr("touch resolved topic failed", e.store.TouchTopic(resolvedID, truncateText(cleanText, 160), true), "topic_id", resolvedID)
+			e.warnErr("touch resolved topic failed", e.store.TouchTopic(resolvedID, truncateText(cleanText, 160)), "topic_id", resolvedID)
 			return resolvedID, resolvedTitle, false
 		}
 	}
@@ -417,8 +417,19 @@ func (e *Engine) buildTurnContextBlock(ch Channel, source string, opts turnOptio
 		e.buildTurnTopicContextLine(ch, opts.TopicID),
 	)
 	if opts.TopicID != "" && e.store != nil {
-		if top, tErr := e.store.GetTopic(opts.TopicID); tErr == nil && len(top.ActiveSessions) > 0 {
-			clientCtxLine = appendContextLine(clientCtxLine, "[Active Fleet sessions bound to this topic: "+strings.Join(top.ActiveSessions, ", ")+"]")
+		if top, tErr := e.store.GetTopic(opts.TopicID); tErr == nil && top != nil {
+			if top.ContinuedFromTopicID != "" {
+				if pred, pErr := e.store.GetTopic(top.ContinuedFromTopicID); pErr == nil && pred != nil {
+					predSummary := cmp.Or(strings.TrimSpace(pred.ClosingSummary), strings.TrimSpace(pred.Summary), pred.Title)
+					clientCtxLine = appendContextLine(clientCtxLine, fmt.Sprintf(
+						`[Continued from closed topic %q ($%s, closed %s): %s]`,
+						pred.Title, pred.Slug, cmp.Or(pred.ClosedAt, pred.UpdatedAt), predSummary,
+					))
+				}
+			}
+			if len(top.ActiveSessions) > 0 {
+				clientCtxLine = appendContextLine(clientCtxLine, "[Active Fleet sessions bound to this topic: "+strings.Join(top.ActiveSessions, ", ")+"]")
+			}
 		}
 	}
 	if opts.SandboxMode == "force" {

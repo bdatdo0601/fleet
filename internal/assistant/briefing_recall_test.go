@@ -44,7 +44,7 @@ func TestTriageRulesBuiltinSeedResetAndPassToLLMConstraints(t *testing.T) {
 		SuggestedChannel: "general", Title: "Security alert: New sign-in detected",
 		Summary: "A new sign-in occurred", Severity: "info", EventCount: 1, Trusted: false,
 	}
-	dec, constraints := EvaluateTriageRulesForPacket(afterReset, pkt, nil, nil, nil, now)
+	dec, constraints := EvaluateTriageRulesForPacketWithContext(afterReset, pkt, nil, nil, nil, TriageRuleEvalContext{}, now)
 	if dec != nil {
 		t.Fatalf("expected pass_to_llm rule to defer terminal decision to Stage 2 LLM, got %+v", dec)
 	}

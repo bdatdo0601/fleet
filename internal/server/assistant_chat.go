@@ -260,25 +260,125 @@ func registerAssistantTopicRoutes(
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/topics", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			Channel string `json:"channel"`
-			Title   string `json:"title"`
-			Model   string `json:"model"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		top, err := eng.CreateChannelTopic(req.Channel, req.Title, req.Model)
+		return handleCreateAssistantTopic(w, r, eng)
+	}))
+	mux.HandleFunc("POST /v1/assistant/topics/{id}/reopen", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		top, err := eng.ReopenChannelTopic(r.Context(), r.PathValue("id"))
 		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"topic": top})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "topic": top})
+		return nil
+	}))
+	registerAssistantSessionAttachmentRoutes(mux, route, eng, "/v1/assistant/topics/{id}/sessions", assistant.SessionOwnerKindTopic, "topic_id")
+	mux.HandleFunc("GET /v1/assistant/session-owners", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		writeJSON(w, http.StatusOK, map[string]any{"owners": eng.ListSessionOwnerSummaries()})
 		return nil
 	}))
 	mux.HandleFunc("PATCH /v1/assistant/topics/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		return handlePatchAssistantTopic(w, r, eng)
 	}))
 	registerAssistantTopicBatchRoutes(mux, eng, route)
+}
+
+func handleCreateAssistantTopic(w http.ResponseWriter, r *http.Request, eng *assistant.Engine) error {
+	var req struct {
+		Channel    string `json:"channel"`
+		Title      string `json:"title"`
+		Model      string `json:"model"`
+		SessionID  string `json:"session_id"`
+		BriefingID string `json:"briefing_id"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil {
+		return err
+	}
+	chID := strings.TrimSpace(req.Channel)
+	briefID := strings.TrimSpace(req.BriefingID)
+	if briefID != "" {
+		b, err := eng.Store().GetBriefingItem(briefID)
+		if err != nil {
+			return err
+		}
+		if b == nil {
+			return &core.FleetError{Msg: "briefing not found", Status: http.StatusNotFound}
+		}
+		if chID == "" {
+			chID = b.ChannelID
+		}
+	}
+	top, err := eng.CreateChannelTopic(chID, req.Title, req.Model)
+	if err != nil {
+		return err
+	}
+	if briefID != "" {
+		if err := eng.Store().LinkBriefingTopic(briefID, top.ID); err != nil {
+			return err
+		}
+		if err := eng.PromoteBriefingSessionsToTopic(briefID, top.ID, "topic_create"); err != nil {
+			return err
+		}
+	}
+	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+		if err := eng.AttachSessionToTopic(sid, top.ID, "user", false); err != nil {
+			return err
+		}
+	}
+	if reloaded, rErr := eng.Store().GetTopic(top.ID); rErr == nil && reloaded != nil {
+		top = *reloaded
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"topic": top})
+	return nil
+}
+
+func registerAssistantSessionAttachmentRoutes(
+	mux *http.ServeMux,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+	eng *assistant.Engine,
+	basePath, ownerKind, idField string,
+) {
+	mux.HandleFunc("POST "+basePath, route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			SessionID     string `json:"session_id"`
+			ExplicitWatch bool   `json:"explicit_watch"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		targetID := strings.TrimSpace(r.PathValue("id"))
+		var attachErr error
+		if ownerKind == assistant.SessionOwnerKindTopic {
+			attachErr = eng.AttachSessionToTopic(req.SessionID, targetID, "user", req.ExplicitWatch)
+		} else {
+			attachErr = eng.AttachSessionToBriefing(req.SessionID, targetID, "user", req.ExplicitWatch)
+		}
+		if attachErr != nil {
+			return attachErr
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, idField: targetID, "session_id": strings.TrimSpace(req.SessionID)})
+		return nil
+	}))
+	mux.HandleFunc("DELETE "+basePath+"/{session_id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		targetID := strings.TrimSpace(r.PathValue("id"))
+		sid := decodedAssistantPathParam(r, "session_id")
+		if sid == "" {
+			return &core.FleetError{Msg: "session_id is required", Status: http.StatusBadRequest}
+		}
+		owner, err := eng.Store().GetSessionOwner(sid)
+		if err != nil {
+			return err
+		}
+		if owner == nil {
+			return &core.FleetError{Msg: "session attachment not found", Status: http.StatusNotFound}
+		}
+		if owner.OwnerKind != ownerKind || owner.OwnerID != targetID {
+			return &core.FleetError{Msg: fmt.Sprintf("session is not attached to this %s", ownerKind), Status: http.StatusConflict}
+		}
+		if err := eng.DetachSessionOwner(sid); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, idField: targetID, "session_id": sid})
+		return nil
+	}))
 }
 
 func handlePatchAssistantTopic(w http.ResponseWriter, r *http.Request, eng *assistant.Engine) error {

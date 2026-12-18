@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -25,7 +26,7 @@ func (e *Engine) closeLinkedTopicsForBriefing(ctx context.Context, briefingID st
 		if _, err := e.updateChannelTopicWithSync(ctx, top.ID, TopicPatch{
 			Status:   &doneStatus,
 			ClosedAt: &closedAt,
-		}, "", true); err != nil {
+		}, "", true, false); err != nil {
 			e.warnErr("close topic linked to resolved briefing", err, "briefing_id", briefingID, "topic_id", tid)
 		}
 	}
@@ -39,21 +40,50 @@ func (e *Engine) syncBriefingsOnTopicClosed(_ context.Context, topicID, closedSt
 	if err != nil || len(bids) == 0 {
 		return
 	}
-	resolved := false
+	top, _ := e.store.GetTopic(topicID)
+	slugLabel := topicID
+	if top != nil && top.Slug != "" {
+		slugLabel = "$" + top.Slug
+	}
+	updatedAny := false
 	for _, bid := range bids {
-		ongoing, oErr := e.store.ListOngoingTopicIDsForBriefing(bid)
-		if oErr != nil || len(ongoing) > 0 {
+		brief, bErr := e.store.GetBriefingItem(bid)
+		if bErr != nil || brief == nil || !isLiveBriefingState(brief.State) {
 			continue
 		}
-		reason := fmt.Sprintf("Linked topic %s marked %s.", topicID, closedStatus)
-		if _, rErr := e.store.ResolveBriefingItem(bid, BriefingStateResolved, "topic_sync", reason, ""); rErr == nil {
-			resolved = true
+		ongoing, _ := e.store.ListOngoingTopicIDsForBriefing(bid)
+		directSessions, _ := e.store.ListSessionsOwnedBy(SessionOwnerKindBriefing, bid)
+
+		patch := BriefingUpdatePatch{
+			ChannelID: brief.ChannelID,
+		}
+		switch {
+		case len(ongoing) > 0:
+			patch.LiveStatus = fmt.Sprintf("Topic %s %s (%d active topic(s))", slugLabel, closedStatus, len(ongoing))
+		case len(directSessions) > 0:
+			if brief.State == BriefingStateInvestigating || brief.State == BriefingStateActive {
+				patch.State = BriefingStateWatching
+			}
+			patch.LiveStatus = fmt.Sprintf("Watching %d attached session(s) after %s closed", len(directSessions), slugLabel)
+		default:
+			if brief.State == BriefingStateInvestigating {
+				patch.State = BriefingStateActive
+			}
+			patch.LiveStatus = fmt.Sprintf("Topic %s %s", slugLabel, closedStatus)
+		}
+		if updated, uErr := e.store.UpdateBriefingFromTriage(bid, patch, "", ""); uErr == nil {
+			updatedAny = true
+			e.publishEvent(StreamEvent{
+				Type: "briefing_updated",
+				Data: map[string]any{"action": "topic_closed", "id": updated.ID, "item": updated, "topic_id": topicID},
+			})
 		}
 	}
-	if resolved {
+	if updatedAny {
 		e.publishEvent(StreamEvent{
 			Type: "attention_updated",
-			Data: map[string]any{"kind": "briefing", "action": "topic_closed"},
+			Data: map[string]any{"kind": "briefing", "action": "topic_closed", "topic_id": topicID},
 		})
 	}
+	_ = cmp.Or(slugLabel, closedStatus)
 }

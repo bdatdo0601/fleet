@@ -10,7 +10,7 @@ export interface SlashMoveResult {
 }
 
 export interface SlashTopicStatusResult {
-  status: 'done' | 'archived';
+  status: 'done' | 'archived' | 'ongoing';
   targetSlug: string;
 }
 
@@ -106,7 +106,7 @@ export function parseSlashMove(text: string | null | undefined) {
 }
 
 /**
- * Parse `/done [$slug]` or `/archive [$slug]`.
+ * Parse `/done [$slug]`, `/archive [$slug]`, or `/reopen [$slug]`.
  */
 export function parseSlashTopicStatus(text: string | null | undefined) {
   const parts = (text || '').trim().split(/\s+/).filter(Boolean);
@@ -117,14 +117,16 @@ export function parseSlashTopicStatus(text: string | null | undefined) {
 
   const cmd = parts[0].toLowerCase();
 
-  if (cmd !== '/done' && cmd !== '/archive') {
+  if (cmd !== '/done' && cmd !== '/archive' && cmd !== '/reopen') {
     return null;
   }
 
   const targetSlug = parts[1] ? parts[1].replace(/^\$/, '').trim().toLowerCase() : '';
 
+  const status = cmd === '/done' ? 'done' : cmd === '/archive' ? 'archived' : 'ongoing';
+
   return {
-    status: cmd === '/done' ? 'done' : 'archived',
+    status,
     targetSlug,
   } satisfies SlashTopicStatusResult;
 }
@@ -237,7 +239,7 @@ async function runSlashStatus(ctx: TopicSlashContext, statusCmd: SlashTopicStatu
 }
 
 /**
- * Execute `/merge`, `/move`, `/done`, `/archive`, or `/tidy` slash commands; returns true when handled.
+ * Execute `/merge`, `/move`, `/done`, `/archive`, `/reopen`, or `/tidy` slash commands; returns true when handled.
  */
 export async function executeTopicSlashCommand(text: string, ctx: TopicSlashContext) {
   const mergeCmd = parseSlashMergeMulti(text);

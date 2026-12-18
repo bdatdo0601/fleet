@@ -418,23 +418,11 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 		ts.msgs = append(ts.msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
 		toolMsgs, batchSteps, aprErr, batchErr := e.executeToolBatch(ctx, ts.ch.ID, ts.opts.TopicID, ts.model, roundNum, turn.ToolCalls, tctx)
 		ts.steps = append(ts.steps, batchSteps...)
-		if _, reassigned := errors.AsType[*topicReassignedError](batchErr); reassigned {
-			if ts.run != nil && e.store != nil {
-				e.warnErr("finish reassigned run completed failed", e.store.FinishRun(ts.run.ID, RunStatusCompleted), "run_id", ts.run.ID)
-			}
-			e.finishSilentTurn(ts.cfg, ts.ch.ID, ts.totalUsage, ts.route, ts.opts)
-			return nil
-		}
-		if batchErr != nil {
-			return batchErr
+		if done, hErr := e.handleTurnBatchError(ts, batchErr); done {
+			return hErr
 		}
 		if aprErr != nil {
-			ts.widgets = appendTurnWorkWidgets(ts.widgets, ts.steps, ts.reasoning.String(), ts.notes)
-			ts.opts.ResumeRunRound = roundNum
-			syncTurnRunSnapshot(ts, RunStatusWaitingApproval, roundNum)
-			ts.opts.PauseRunState = ts.run
-			e.saveRunState(ts.run, RunStatusWaitingApproval, ts.model, ts.opts.TopicID, roundNum, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
-			return e.pauseForApproval(ctx, ts.ch, ts.model, ts.totalUsage, ts.widgets, aprErr, ts.opts)
+			return e.pauseTurnForApproval(ctx, ts, roundNum, aprErr)
 		}
 		if loopTracker.observe(turn.ToolCalls, toolMsgs, batchSteps, roundNum, offset) {
 			return e.finishLoopGuardTurn(ctx, ts, roundNum, toolMsgs, canBeSilent)
@@ -456,6 +444,34 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 	ts.widgets = append(ts.widgets, buildMaxToolRoundsChoiceWidget())
 	syncTurnRunSnapshot(ts, RunStatusPausedLimit, ts.startRound+ts.toolLimit)
 	return e.finalizeAgentTurnWithRun(ctx, ts.cfg, ts.ch, ts.model, stopMsg, ts.totalUsage, ts.widgets, ts.steps, ts.reasoning.String(), ts.notes, ts.route, ts.opts, ts.topicResolved, ts.turnAlert, ts.run, RunStatusPausedLimit)
+}
+
+func (e *Engine) handleTurnBatchError(ts *turnExecState, batchErr error) (bool, error) {
+	if reasErr, reassigned := errors.AsType[*topicReassignedError](batchErr); reassigned {
+		if ts.run != nil && e.store != nil {
+			e.warnErr("finish reassigned run completed failed", e.store.FinishRun(ts.run.ID, RunStatusCompleted), "run_id", ts.run.ID)
+		}
+		if reasErr != nil && reasErr.FromTopicID != "" && e.store != nil {
+			if deleted, _ := e.store.DeleteEmptyTopic(reasErr.FromTopicID); deleted {
+				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ts.ch.ID, TopicID: reasErr.FromTopicID})
+			}
+		}
+		e.finishSilentTurn(ts.cfg, ts.ch.ID, ts.totalUsage, ts.route, ts.opts)
+		return true, nil
+	}
+	if batchErr != nil {
+		return true, batchErr
+	}
+	return false, nil
+}
+
+func (e *Engine) pauseTurnForApproval(ctx context.Context, ts *turnExecState, roundNum int, aprErr *approvalRequiredError) error {
+	ts.widgets = appendTurnWorkWidgets(ts.widgets, ts.steps, ts.reasoning.String(), ts.notes)
+	ts.opts.ResumeRunRound = roundNum
+	syncTurnRunSnapshot(ts, RunStatusWaitingApproval, roundNum)
+	ts.opts.PauseRunState = ts.run
+	e.saveRunState(ts.run, RunStatusWaitingApproval, ts.model, ts.opts.TopicID, roundNum, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
+	return e.pauseForApproval(ctx, ts.ch, ts.model, ts.totalUsage, ts.widgets, aprErr, ts.opts)
 }
 
 func (e *Engine) applyReboundTopic(ts *turnExecState, tctx *toolExecContext) {

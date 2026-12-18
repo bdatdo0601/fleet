@@ -387,14 +387,15 @@ func registerSessionHandoffRoutes(
 ) {
 	mux.HandleFunc("POST /v1/sessions/handoff", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req struct {
-			SessionID string `json:"session_id"`
-			Harness   string `json:"harness"`
-			CWD       string `json:"cwd"`
-			Message   string `json:"message"`
-			NextStep  string `json:"next_step"`
-			Status    string `json:"status"`
-			Channel   string `json:"channel"`
-			TopicID   string `json:"topic_id"`
+			SessionID  string `json:"session_id"`
+			Harness    string `json:"harness"`
+			CWD        string `json:"cwd"`
+			Message    string `json:"message"`
+			NextStep   string `json:"next_step"`
+			Status     string `json:"status"`
+			Channel    string `json:"channel"`
+			TopicID    string `json:"topic_id"`
+			BriefingID string `json:"briefing_id"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
@@ -408,11 +409,12 @@ func registerSessionHandoffRoutes(
 			target = resolved
 		}
 		res, err := fleet.HandoffSession(r.Context(), c, target, core.HandoffRequest{
-			Message:  req.Message,
-			NextStep: req.NextStep,
-			Status:   req.Status,
-			Channel:  req.Channel,
-			TopicID:  req.TopicID,
+			Message:    req.Message,
+			NextStep:   req.NextStep,
+			Status:     req.Status,
+			Channel:    req.Channel,
+			TopicID:    req.TopicID,
+			BriefingID: req.BriefingID,
 		})
 		if err != nil {
 			return err

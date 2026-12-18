@@ -190,7 +190,8 @@ func TestUnixTCPBridgeAndRelayListenerEndToEnd(t *testing.T) {
 	}
 	defer stopRelay()
 
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/ping", relayPort))
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/ping", relayPort))
 	if err != nil {
 		t.Fatalf("GET via relay failed: %v", err)
 	}

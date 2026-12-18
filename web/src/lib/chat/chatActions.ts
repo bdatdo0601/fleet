@@ -317,7 +317,13 @@ export async function patchTopicAction(
   topicChannel = s.activeChannel
 ) {
   await withToastError(async () => {
-    await api('PATCH', `/v1/assistant/topics/${encodeURIComponent(topicID)}`, patch);
+    const keys = Object.keys(patch);
+
+    if (patch.status === 'ongoing' && keys.length === 1) {
+      await api('POST', `/v1/assistant/topics/${encodeURIComponent(topicID)}/reopen`, {});
+    } else {
+      await api('PATCH', `/v1/assistant/topics/${encodeURIComponent(topicID)}`, patch);
+    }
 
     if (topicChannel && topicChannel !== s.activeChannel) {
       await cb.onLoadAllTopics();

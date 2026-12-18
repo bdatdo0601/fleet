@@ -173,6 +173,7 @@ func (e *Engine) closeTopicOnAutoPass(ctx context.Context, t Topic, status, nowI
 		}
 		e.ResolveOpenWidgetActionsForTopic(ctx, t.ID, uidsl.WidgetActionStatusResolved, reason, "lifecycle", "")
 		e.emitTopicBindingsClosed(t.ID)
+		e.DemoteTopicSessionsOnClose(ctx, t.ID, true)
 		e.syncBriefingsOnTopicClosed(ctx, t.ID, status)
 		e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: t.ChannelID, TopicID: t.ID, Data: map[string]any{"reason": "topic_closed", "topic_id": t.ID}})
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: t.ChannelID, TopicID: t.ID})

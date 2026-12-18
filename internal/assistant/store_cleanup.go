@@ -18,6 +18,7 @@ type BriefingLinkedTopic struct {
 	Slug      string `json:"slug"`
 	Title     string `json:"title"`
 	Status    string `json:"status"`
+	NeedsUser bool   `json:"needs_user,omitempty"`
 }
 
 // LinkBriefingTopic records a 1:N link between a briefing item and a spawned/associated topic.
@@ -125,7 +126,7 @@ func (s *Store) ListLinkedTopicsForBriefings(briefingIDs []string) (map[string][
 		return out, errors.New("assistant store is closed")
 	}
 	rows, err := s.db.Query(
-		`SELECT bt.briefing_id, t.id, t.channel_id, t.slug, t.title, t.status, t.updated_at
+		`SELECT bt.briefing_id, t.id, t.channel_id, t.slug, t.title, t.status, t.needs_user, t.updated_at
 		 FROM assistant_briefing_topics bt
 		 JOIN assistant_topics t ON t.id = bt.topic_id
 		 WHERE bt.briefing_id IN (`+placeholders+`)
@@ -139,8 +140,9 @@ func (s *Store) ListLinkedTopicsForBriefings(briefingIDs []string) (map[string][
 	seenPair := make(map[string]bool)
 	for rows.Next() {
 		var bid, updatedAt string
+		var needsUser int
 		var lt BriefingLinkedTopic
-		if sErr := rows.Scan(&bid, &lt.TopicID, &lt.ChannelID, &lt.Slug, &lt.Title, &lt.Status, &updatedAt); sErr != nil {
+		if sErr := rows.Scan(&bid, &lt.TopicID, &lt.ChannelID, &lt.Slug, &lt.Title, &lt.Status, &needsUser, &updatedAt); sErr != nil {
 			return out, sErr
 		}
 		k := bid + "|" + lt.TopicID
@@ -148,8 +150,67 @@ func (s *Store) ListLinkedTopicsForBriefings(briefingIDs []string) (map[string][
 			continue
 		}
 		seenPair[k] = true
+		lt.NeedsUser = needsUser != 0 && lt.Status == TopicStatusOngoing
 		lt.Title = cmp.Or(lt.Title, lt.Slug, lt.TopicID)
 		out[bid] = append(out[bid], lt)
+	}
+	return out, rows.Err()
+}
+
+// ListLinkedBriefingsForTopics loads linked briefing summaries for a batch of topic IDs.
+func (s *Store) ListLinkedBriefingsForTopics(topicIDs []string) (map[string][]TopicLinkedBriefing, error) {
+	out := make(map[string][]TopicLinkedBriefing)
+	if s == nil || len(topicIDs) == 0 {
+		return out, nil
+	}
+	clean := make([]string, 0, len(topicIDs))
+	seenArg := make(map[string]bool, len(topicIDs))
+	for _, id := range topicIDs {
+		cid := strings.TrimSpace(id)
+		if cid != "" && !seenArg[cid] {
+			seenArg[cid] = true
+			clean = append(clean, cid)
+		}
+	}
+	if len(clean) == 0 {
+		return out, nil
+	}
+	placeholders := strings.Repeat(",?", len(clean))[1:]
+	args := make([]any, 0, len(clean))
+	for _, id := range clean {
+		args = append(args, id)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return out, errors.New("assistant store is closed")
+	}
+	rows, err := s.db.Query(
+		`SELECT bt.topic_id, b.id, b.headline, b.state, b.urgency, b.live_status, b.channel_id, b.created_at
+		 FROM assistant_briefing_topics bt
+		 JOIN assistant_briefing_items b ON b.id = bt.briefing_id
+		 WHERE bt.topic_id IN (`+placeholders+`)
+		 ORDER BY CASE WHEN b.state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed') THEN 0 ELSE 1 END ASC, b.updated_at DESC, b.id ASC`,
+		args...,
+	)
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = rows.Close() }()
+	seenPair := make(map[string]bool)
+	for rows.Next() {
+		var tid string
+		var lb TopicLinkedBriefing
+		if sErr := rows.Scan(&tid, &lb.BriefingID, &lb.Headline, &lb.State, &lb.Urgency, &lb.LiveStatus, &lb.ChannelID, &lb.CreatedAt); sErr != nil {
+			return out, sErr
+		}
+		k := tid + "|" + lb.BriefingID
+		if seenPair[k] {
+			continue
+		}
+		seenPair[k] = true
+		out[tid] = append(out[tid], lb)
 	}
 	return out, rows.Err()
 }

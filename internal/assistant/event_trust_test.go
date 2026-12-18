@@ -138,6 +138,22 @@ func TestUntrustedOriginHandoffAndWatchRunAsUntrustedEventTurn(t *testing.T) {
 	}
 
 	sid := "office:claude:ho-9"
+	ch, err := eng.Store().GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeTop, err := eng.Store().CreateTopic(Topic{
+		ChannelID:    "general",
+		ContextEpoch: ch.ContextEpoch,
+		Title:        "Agent Session Tracking",
+		Status:       TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.AttachSessionToTopic(sid, activeTop.ID, "test", true); err != nil {
+		t.Fatal(err)
+	}
 	handoffPayload := func(extra map[string]any) map[string]any {
 		p := map[string]any{
 			"session_id": sid, "device": "office", "harness": "claude",

@@ -58,9 +58,6 @@ func (e *Engine) buildCandidateTopicViews(topics []Topic) (map[string]Topic, []m
 			"needs_user": t.NeedsUser,
 			"updated_at": t.UpdatedAt,
 		}
-		if gk := strings.TrimSpace(t.GroupKey); gk != "" {
-			entry["group_key"] = gk
-		}
 		if len(t.ActiveSessions) > 0 {
 			entry["active_sessions"] = t.ActiveSessions
 		}
@@ -72,11 +69,11 @@ func (e *Engine) buildCandidateTopicViews(topics []Topic) (map[string]Topic, []m
 	return candMap, topicList
 }
 
-func (e *Engine) loadCandidateTriageTopics(limit int, sinceISO string) (map[string]Topic, []map[string]any) {
+func (e *Engine) loadCandidateTriageTopics(limit int) (map[string]Topic, []map[string]any) {
 	if e == nil || e.store == nil {
 		return nil, nil
 	}
-	topics, err := e.store.ListRecentTriageCandidateTopics(sinceISO, limit)
+	topics, err := e.store.ListOngoingTriageCandidateTopics(limit)
 	if err != nil || len(topics) == 0 {
 		return nil, nil
 	}

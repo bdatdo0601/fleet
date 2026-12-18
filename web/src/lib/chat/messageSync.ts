@@ -239,14 +239,17 @@ export function dispatchStreamMetadataSSE(
 
       return;
     case 'digest_updated':
+    case 'briefing_updated':
       deps.onBriefingSSE?.(type, d);
+      deps.onSessionsSSE?.(type, d);
 
       return;
     case 'session_progress':
+    case 'session_owners_updated':
     case 'attention_updated':
       deps.onSessionsSSE?.(type, d);
 
-      if (type === 'attention_updated') {
+      if (type === 'attention_updated' || type === 'session_owners_updated') {
         deps.onBriefingSSE?.(type, d);
         scheduleAllTopicsRefresh();
       }

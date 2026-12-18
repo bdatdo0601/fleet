@@ -197,8 +197,9 @@ type BriefingItem struct {
 	CreatedAt         string              `json:"created_at"`
 	UpdatedAt         string              `json:"updated_at"`
 
-	DigestCount  int                   `json:"digest_count,omitempty"`
-	LinkedTopics []BriefingLinkedTopic `json:"linked_topics,omitempty"`
+	DigestCount      int                      `json:"digest_count,omitempty"`
+	LinkedTopics     []BriefingLinkedTopic    `json:"linked_topics,omitempty"`
+	AttachedSessions []AttachedSessionSummary `json:"attached_sessions,omitempty"`
 }
 
 // EffectiveUntrustedEvents returns stored untrusted refs or synthesizes one when trusted=false.

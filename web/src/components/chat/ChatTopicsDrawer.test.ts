@@ -108,4 +108,56 @@ describe('ChatTopicsDrawer', () => {
     await click('Done');
     expect(onToggleStatus).toHaveBeenCalledWith(first, 'done');
   });
+
+  it('shows Reopen button, Continued badge, linked briefings, and attached sessions on closed topics', async () => {
+    const onToggleStatus = vi.fn();
+
+    render(ChatTopicsDrawer, {
+      props: {
+        open: true,
+        activeTab: 'topics',
+        showSessionsTab: true,
+        focusedTopicId: '',
+        topics: [
+          {
+            id: 'top-closed-1',
+            title: 'Done Follow-up',
+            slug: 'done-follow-up',
+            channel_id: 'general',
+            status: 'done',
+            attention_state: 'done',
+            continued_from_topic_id: 'top-prev',
+            linked_briefings: [
+              {
+                briefing_id: 'br-1',
+                headline: 'CI failure check',
+                state: 'watching',
+                urgency: 'action',
+              },
+            ],
+            attached_sessions: [
+              {
+                session_id: 'laptop:codex:worker-1',
+                owner_kind: 'topic',
+                owner_id: 'top-closed-1',
+                source: 'direct',
+              },
+            ],
+          },
+        ],
+        writableChannels: [{ id: 'general' }],
+        onToggleStatus,
+      },
+    });
+
+    await click(/Done/i);
+    await screen.findByText('Continued');
+    await screen.findByText('CI failure check');
+    await screen.findByText('worker-1');
+    await click('Reopen');
+    expect(onToggleStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'top-closed-1' }),
+      'ongoing'
+    );
+  });
 });

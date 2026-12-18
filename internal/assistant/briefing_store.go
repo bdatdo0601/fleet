@@ -310,6 +310,9 @@ func (s *Store) ResolveBriefingItem(id, newState, resolvedBy, reason, digestID s
 	if n, _ := res.RowsAffected(); n == 0 {
 		return BriefingItem{}, newErr(fmt.Sprintf("briefing %q not found", cleanID), http.StatusNotFound)
 	}
+	if _, err := tx.Exec(`DELETE FROM assistant_session_owners WHERE owner_kind = ? AND owner_id = ?`, SessionOwnerKindBriefing, cleanID); err != nil {
+		return BriefingItem{}, err
+	}
 	if cleanDigest := strings.TrimSpace(digestID); cleanDigest != "" {
 		if _, err := tx.Exec(
 			`INSERT OR IGNORE INTO assistant_briefing_digests(briefing_id, digest_id, role, linked_at) VALUES (?, ?, ?, ?)`,
@@ -656,6 +659,10 @@ func (s *Store) AdvanceBriefingWatchCheck(id, nextCheckAtISO, nowISO string, exp
 			 WHERE id = ?`,
 			BriefingStateExpired, ts, ts, cleanID,
 		)
+		if err != nil {
+			return err
+		}
+		_, err = s.db.Exec(`DELETE FROM assistant_session_owners WHERE owner_kind = ? AND owner_id = ?`, SessionOwnerKindBriefing, cleanID)
 		return err
 	}
 	_, err := s.db.Exec(
@@ -741,6 +748,12 @@ func (s *Store) ExpireAndCapBriefingBoard(now time.Time, maxItems int, overflowM
 			}
 		}
 	}
+	_, _ = s.db.Exec(
+		`DELETE FROM assistant_session_owners
+		 WHERE owner_kind = ?
+		   AND owner_id IN (SELECT id FROM assistant_briefing_items WHERE state = ?)`,
+		SessionOwnerKindBriefing, BriefingStateExpired,
+	)
 	return int(expCnt), overflowCnt, nil
 }
 

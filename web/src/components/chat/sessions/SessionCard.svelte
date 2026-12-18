@@ -15,6 +15,7 @@
   import { canRemoteApproveAgent, formatAttentionStateBadge, formatSessionLatestText } from "../../../lib/inbox";
   import { appStore } from "../../../lib/stores/app.svelte";
   import { handleTextareaSubmitKeydown } from "../../../lib/textareaSubmit";
+  import type { SessionOwnerSummary } from "../../../lib/triageTypes";
   import type { AgentSession } from "../../../lib/types";
   import { openAgentInspectModal } from "../../agents/AgentInspectModal.svelte";
   import CapErrorBanner from "../../agents/CapErrorBanner.svelte";
@@ -23,9 +24,11 @@
   import CopyButton from "../../CopyButton.svelte";
   import ExternalLinkChips from "../../ui/ExternalLinkChips.svelte";
   import ChatMarkdown from "../ChatMarkdown.svelte";
+  import SessionOwnershipBar from "./SessionOwnershipBar.svelte";
 
   interface Props {
     ag: AgentSession;
+    owner?: SessionOwnerSummary;
     deviceIPMap: Record<string, string>;
     resolvedPlatform: string;
     attachOpen: boolean;
@@ -55,6 +58,7 @@
 
   let {
     ag,
+    owner,
     deviceIPMap,
     resolvedPlatform,
     attachOpen,
@@ -190,6 +194,14 @@
   {#if ag.external_links && ag.external_links.length > 0}
     <ExternalLinkChips links={ag.external_links} compact={true} max={3} />
   {/if}
+
+  <SessionOwnershipBar
+    sessionId={sid}
+    sessionName={ag.name || ag.title || ""}
+    {owner}
+    {isClosed}
+    onOwnerChanged={onRefresh}
+  />
 
   {#if preview}
     <div class="text-text line-clamp-2 min-w-0 max-w-full wrap-anywhere break-words text-xs">{preview}</div>

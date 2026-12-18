@@ -15,6 +15,7 @@
     onToggleGroup: (key: string) => void;
     onClearGroup: (key: string) => Promise<void> | void;
     onFocusTopic?: (topicID: string, channelID?: string) => Promise<void> | void;
+    onRefreshBoard?: () => Promise<void> | void;
     onAction: (
       item: BriefingItem,
       action: DigestActionKind,
@@ -32,6 +33,7 @@
     onToggleGroup,
     onClearGroup,
     onFocusTopic,
+    onRefreshBoard,
     onAction,
   }: Props = $props();
 
@@ -81,6 +83,7 @@
           urgent={false}
           standalone={false}
           {onFocusTopic}
+          {onRefreshBoard}
           {onAction}
         />
       {/each}

@@ -1,12 +1,18 @@
 import { getStringProp, isJsonObject, type JsonObject, type JsonValue } from '../decode';
 import { type ExternalLink, readExternalLinksProp } from '../externalLinks';
-import type { BriefingLinkedTopic, LiveBriefingItem, PacketOpenLoop } from '../triageTypes';
+import type {
+  AttachedSessionSummary,
+  BriefingLinkedTopic,
+  LiveBriefingItem,
+  PacketOpenLoop,
+} from '../triageTypes';
 import {
   compareBriefingPriority,
   decodeOpenLoops,
   decodeStringArray,
   maxGroupPriority,
 } from './briefingPriority';
+import { decodeAttachedSessions } from './sessionOwnerApi';
 
 export {
   briefingSeverityVariant,
@@ -43,6 +49,7 @@ export interface BriefingItem {
   topic_id: string;
   topic_slug: string;
   linked_topics: BriefingLinkedTopic[];
+  attached_sessions?: AttachedSessionSummary[];
   group_key: string;
   group_label: string;
   urgency: string;
@@ -279,6 +286,7 @@ function decodeLinkedTopics(raw: JsonValue | undefined) {
     slug: getStringProp(t, 'slug'),
     title: getStringProp(t, 'title'),
     status: getStringProp(t, 'status'),
+    needs_user: Boolean(t.needs_user),
   }));
 }
 
@@ -334,6 +342,7 @@ export function decodeBriefingItem(
     topic_id: override?.topic_id ?? getStringProp(raw, 'topic_id'),
     topic_slug: override?.topic_slug ?? getStringProp(raw, 'topic_slug'),
     linked_topics: decodeLinkedTopics(raw.linked_topics),
+    attached_sessions: decodeAttachedSessions(raw.attached_sessions),
     group_key: norm.groupKey,
     group_label: norm.groupLabel,
     urgency: getStringProp(raw, 'urgency'),
@@ -501,6 +510,7 @@ function resolveLiveOptionalArrays(item: LiveBriefingItem) {
     trace_key: textOrEmpty(item.trace_key),
     briefing_state: textOrEmpty(item.briefing_state ?? item.state),
     linked_topics: item.linked_topics ?? [],
+    attached_sessions: item.attached_sessions ?? [],
   };
 }
 

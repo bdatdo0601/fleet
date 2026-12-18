@@ -2,6 +2,7 @@
   import { bucketAgentSessions } from "../../../lib/agents";
   import { filterDrawerSessions, type ResolvedSessionDeepLink } from "../../../lib/chat/sessions";
   import type { ArtifactEntry } from "../../../lib/chat/sessionsDrawerHelpers";
+  import type { SessionOwnerSummary } from "../../../lib/triageTypes";
   import type { AgentSession } from "../../../lib/types";
   import { ALERT_DANGER_CLS, chipCls } from "../../../lib/uiClasses";
   import SessionActivitySummary from "./SessionActivitySummary.svelte";
@@ -13,6 +14,7 @@
     listEl: HTMLDivElement | null;
     sessions: AgentSession[];
     closedSessions: AgentSession[];
+    sessionOwners: Record<string, SessionOwnerSummary>;
     loading: boolean;
     loadedOnce: boolean;
     loadError: string;
@@ -52,6 +54,7 @@
     listEl = $bindable(),
     sessions,
     closedSessions,
+    sessionOwners = {},
     loading,
     loadedOnce,
     loadError,
@@ -135,6 +138,7 @@
   {@const sid = ag.session_id}
   <SessionCard
     {ag}
+    owner={sessionOwners[sid]}
     {deviceIPMap}
     {resolvedPlatform}
     attachOpen={activeAttachID === sid}

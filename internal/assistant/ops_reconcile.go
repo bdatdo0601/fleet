@@ -29,7 +29,7 @@ func extractOpsBindingFromEvent(ev events.Event) (TopicBinding, bool) {
 	evType := normalizeGitHubEventType(ev.Type)
 	subj := strings.TrimSpace(ev.Subject)
 	switch {
-	case evType == "agent.transition" || evType == "agent.watch" || evType == "agent.handoff":
+	case evType == "agent.transition" || evType == "agent.watch" || evType == "agent.handoff" || evType == "agent.waiting_dwell":
 		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), subj))
 		if sid == "" {
 			return TopicBinding{}, false
@@ -264,31 +264,23 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 	e.routerMu.Unlock()
 
 	e.cancelStaleAgentRespondApprovals(sid, strings.TrimSpace(strVal(ev.Payload["device"])), strings.TrimSpace(strVal(ev.Payload["name"])))
+	label := cmp.Or(strVal(ev.Payload["name"]), sid)
+
+	// Policy & #257: waiting-only agent Briefings resolve ONLY when leaving permission/question into working, or on closed.
+	if (newState == "working" && (oldState == "waiting_permission" || oldState == "waiting_question")) || newState == "closed" {
+		e.resolveWaitingAgentBriefings(sid, label, newState)
+	}
 
 	topics, err := e.store.FindOngoingTopicsBySession(sid)
 	if err != nil || len(topics) == 0 {
 		return
 	}
-	label := cmp.Or(strVal(ev.Payload["name"]), sid)
 	changed := false
 	for _, top := range topics {
 		if !top.NeedsUser {
 			continue
 		}
-		bindings, _ := e.store.ListTopicBindings(top.ID)
-		hasWaitingBinding := false
-		for _, b := range bindings {
-			if b.Provider == "agent" && b.ChannelType == "waiting" {
-				hasWaitingBinding = true
-				break
-			}
-		}
-		closeDone := (hasWaitingBinding && oldState != "idle" && oldState != "waiting_process") || (newState == "closed" && isOpsChannel(top.ChannelID))
-		verb := "cleared attention"
-		if closeDone {
-			verb = "resolved"
-		}
-		if e.resolveOpsTopic(ctx, top, closeDone, fmt.Sprintf("Auto-%s: agent `%s` transitioned to `%s`.", verb, label, newState)) {
+		if e.resolveOpsTopic(ctx, top, false, fmt.Sprintf("Auto-cleared attention: agent `%s` transitioned to `%s`.", label, newState)) {
 			changed = true
 		}
 	}
@@ -297,6 +289,40 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 			Type: "attention_updated",
 			Data: map[string]any{"kind": "agent", "session_id": sid, "state": newState},
 		})
+	}
+}
+
+func (e *Engine) resolveWaitingAgentBriefings(sid, label, newState string) {
+	if e == nil || e.store == nil || sid == "" {
+		return
+	}
+	var candidateIDs []string
+	if owner, err := e.store.GetSessionOwner(sid); err == nil && owner != nil && owner.OwnerKind == SessionOwnerKindBriefing {
+		candidateIDs = appendUniqueString(candidateIDs, owner.OwnerID)
+	}
+	if b, err := e.store.FindMatchingActiveBriefing("agent:"+strings.ToLower(sid), "agent", sid); err == nil && b != nil {
+		candidateIDs = appendUniqueString(candidateIDs, b.ID)
+	}
+	resolvedBy := "agent_" + newState
+	reason := fmt.Sprintf("Agent %s transitioned to %s.", label, newState)
+	for _, bid := range candidateIDs {
+		b, err := e.store.GetBriefingItem(bid)
+		if err != nil || b == nil || b.Category != "agent" || b.State != BriefingStateNeedsInput {
+			continue
+		}
+		if resolved, rErr := e.store.ResolveBriefingItem(b.ID, BriefingStateResolved, resolvedBy, reason, ""); rErr == nil {
+			if newState == "closed" {
+				_ = e.DetachSessionOwner(sid)
+			}
+			e.publishEvent(StreamEvent{
+				Type: "briefing_updated",
+				Data: map[string]any{"action": "resolved", "id": resolved.ID, "item": resolved},
+			})
+			e.publishEvent(StreamEvent{
+				Type: "attention_updated",
+				Data: map[string]any{"kind": "briefing", "id": resolved.ID, "action": resolvedBy},
+			})
+		}
 	}
 }
 

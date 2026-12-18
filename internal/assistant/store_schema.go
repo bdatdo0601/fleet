@@ -165,23 +165,26 @@ CREATE TABLE IF NOT EXISTS assistant_auth_grants (
 );
 
 CREATE TABLE IF NOT EXISTS assistant_topics (
-  id                    TEXT PRIMARY KEY,
-  channel_id            TEXT NOT NULL,
-  context_epoch         INTEGER NOT NULL DEFAULT 1,
-  slug                  TEXT NOT NULL,
-  title                 TEXT NOT NULL,
-  status                TEXT NOT NULL DEFAULT 'ongoing',
-  summary               TEXT NOT NULL DEFAULT '',
-  model                 TEXT NOT NULL DEFAULT '',
-  pinned                INTEGER NOT NULL DEFAULT 0,
-  title_refined         INTEGER NOT NULL DEFAULT 0,
-  needs_user            INTEGER NOT NULL DEFAULT 0,
-  archive_check_count   INTEGER NOT NULL DEFAULT 0,
-  next_archive_check_at TEXT NOT NULL DEFAULT '',
-  active_mcp_servers    TEXT NOT NULL DEFAULT '[]',
-  created_at            TEXT NOT NULL,
-  updated_at            TEXT NOT NULL,
-  closed_at             TEXT NOT NULL DEFAULT '',
+  id                       TEXT PRIMARY KEY,
+  channel_id               TEXT NOT NULL,
+  context_epoch            INTEGER NOT NULL DEFAULT 1,
+  slug                     TEXT NOT NULL,
+  title                    TEXT NOT NULL,
+  status                   TEXT NOT NULL DEFAULT 'ongoing',
+  origin                   TEXT NOT NULL DEFAULT 'user',
+  continued_from_topic_id  TEXT NOT NULL DEFAULT '',
+  closing_summary          TEXT NOT NULL DEFAULT '',
+  summary                  TEXT NOT NULL DEFAULT '',
+  model                    TEXT NOT NULL DEFAULT '',
+  pinned                   INTEGER NOT NULL DEFAULT 0,
+  title_refined            INTEGER NOT NULL DEFAULT 0,
+  needs_user               INTEGER NOT NULL DEFAULT 0,
+  archive_check_count      INTEGER NOT NULL DEFAULT 0,
+  next_archive_check_at    TEXT NOT NULL DEFAULT '',
+  active_mcp_servers       TEXT NOT NULL DEFAULT '[]',
+  created_at               TEXT NOT NULL,
+  updated_at               TEXT NOT NULL,
+  closed_at                TEXT NOT NULL DEFAULT '',
   UNIQUE(channel_id, context_epoch, slug)
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_topics_lookup
@@ -413,6 +416,7 @@ func runV2SchemaMigrations(db *sql.DB) error {
 		migrateRunsSchema,
 		migrateEventDecisionsSchema,
 		migrateV3TriageBriefingReset,
+		migrateV4TopicRearchReset,
 		migrateVaultChunksTrigger,
 	} {
 		if err := fn(db); err != nil {

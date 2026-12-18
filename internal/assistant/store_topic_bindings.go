@@ -83,7 +83,13 @@ func upsertTopicBindingSQL(execer interface {
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			b.TopicID, b.Provider, b.Account, b.ChannelID, strings.TrimSpace(b.ChannelName), b.ChannelType, b.ThreadTS, b.RootTS, b.LastTS, b.Subject, b.ReadTool, createdAt, updatedAt,
 		)
-		return execErr == nil, execErr
+		if execErr != nil {
+			return false, execErr
+		}
+		if kErr := mirrorBindingNarrowKeySQL(execer, b, now); kErr != nil {
+			return false, kErr
+		}
+		return true, nil
 	}
 	nextType := cmp.Or(curType, b.ChannelType)
 	nextName := cmp.Or(strings.TrimSpace(b.ChannelName), curName)
@@ -101,7 +107,30 @@ func upsertTopicBindingSQL(execer interface {
 		nextType, nextName, nextRoot, nextLast, nextSubj, nextReadTool, now,
 		b.TopicID, b.Provider, b.Account, b.ChannelID, b.ThreadTS,
 	)
-	return false, execErr
+	if execErr != nil {
+		return false, execErr
+	}
+	if kErr := mirrorBindingNarrowKeySQL(execer, b, now); kErr != nil {
+		return false, kErr
+	}
+	return false, nil
+}
+
+func mirrorBindingNarrowKeySQL(execer interface {
+	Exec(string, ...any) (sql.Result, error)
+}, b TopicBinding, now string,
+) error {
+	ek, kind, ok := topicBindingToNarrowKey(b)
+	if !ok || b.TopicID == "" {
+		return nil
+	}
+	_, err := execer.Exec(
+		`INSERT INTO assistant_topic_keys(topic_id, entity_key, kind, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(topic_id, entity_key) DO UPDATE SET updated_at = excluded.updated_at`,
+		b.TopicID, ek, kind, now, now,
+	)
+	return err
 }
 
 func readTopicBindingsForMergeTx(tx *sql.Tx, srcID, dstID string) ([]TopicBinding, error) {
@@ -262,21 +291,16 @@ func (s *Store) FindOngoingTopicsByBinding(provider, subject string) ([]Topic, e
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.hydrateTopicsSessionsLocked(out)
+	return out, nil
 }
 
-// FindOngoingTopicsBySession returns ongoing topics in active channel epochs linked to sessionRef
-// via active_sessions or an agent binding.
+// FindOngoingTopicsBySession returns ongoing topics in active channel epochs owning sessionRef
+// via assistant_session_owners, assistant_topic_keys, or an agent binding.
 func (s *Store) FindOngoingTopicsBySession(sessionRef string) ([]Topic, error) {
-	return s.findTopicsBySessionSince(sessionRef, "")
-}
-
-// FindRecentTopicsBySession finds ongoing or recently done (sinceISO) topics in active epochs linked to sessionRef.
-func (s *Store) FindRecentTopicsBySession(sessionRef, sinceISO string) ([]Topic, error) {
-	return s.findTopicsBySessionSince(sessionRef, sinceISO)
-}
-
-func (s *Store) findTopicsBySessionSince(sessionRef, sinceISO string) ([]Topic, error) {
 	if s == nil || s.db == nil {
 		return nil, nil
 	}
@@ -284,30 +308,25 @@ func (s *Store) findTopicsBySessionSince(sessionRef, sinceISO string) ([]Topic, 
 	if cleanRef == "" {
 		return nil, nil
 	}
-	statusClause := `t.status = 'ongoing'`
-	args := []any{cleanRef, cleanRef, cleanRef}
-	if cleanSince := strings.TrimSpace(sinceISO); cleanSince != "" {
-		statusClause = `(t.status = 'ongoing' OR (t.status = 'done' AND t.updated_at >= ?))`
-		args = append([]any{cleanSince}, args...)
-	}
+	agentKey := "agent:" + cleanRef
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(
 		`SELECT DISTINCT t.`+strings.ReplaceAll(topicSelectCols, ", ", ", t.")+`
 		 FROM assistant_topics t
 		 LEFT JOIN assistant_topic_bindings b ON b.topic_id = t.id AND LOWER(TRIM(b.provider)) = 'agent'
-		 WHERE `+statusClause+`
+		 LEFT JOIN assistant_session_owners so ON so.owner_kind = 'topic' AND so.owner_id = t.id
+		 LEFT JOIN assistant_topic_keys tk ON tk.topic_id = t.id AND tk.kind = 'agent'
+		 WHERE t.status = 'ongoing'
 		   AND EXISTS (SELECT 1 FROM assistant_channels c WHERE c.id = t.channel_id AND c.context_epoch = t.context_epoch)
 		   AND (
-		     LOWER(TRIM(b.subject)) = ?
+		     LOWER(TRIM(so.session_id)) = ?
+		     OR LOWER(TRIM(tk.entity_key)) = ?
+		     OR LOWER(TRIM(b.subject)) = ?
 		     OR LOWER(TRIM(b.channel_id)) = ?
-		     OR EXISTS (
-		       SELECT 1 FROM json_each(t.active_sessions) je
-		       WHERE LOWER(TRIM(CAST(je.value AS TEXT))) = ?
-		     )
 		   )
-		 ORDER BY CASE WHEN t.status = 'ongoing' THEN 0 ELSE 1 END, t.updated_at DESC, t.rowid DESC`,
-		args...,
+		 ORDER BY CASE WHEN LOWER(TRIM(so.session_id)) = ? THEN 0 ELSE 1 END, t.updated_at DESC, t.rowid DESC`,
+		cleanRef, agentKey, cleanRef, cleanRef, cleanRef,
 	)
 	if err != nil {
 		return nil, err
@@ -321,7 +340,11 @@ func (s *Store) findTopicsBySessionSince(sessionRef, sinceISO string) ([]Topic, 
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.hydrateTopicsSessionsLocked(out)
+	return out, nil
 }
 
 // ListOngoingTopicsAllChannels returns ongoing topics in active channel epochs across channels
@@ -357,5 +380,9 @@ func (s *Store) ListOngoingTopicsAllChannels(limit int) ([]Topic, error) {
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.hydrateTopicsSessionsLocked(out)
+	return out, nil
 }

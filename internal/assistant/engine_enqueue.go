@@ -96,6 +96,33 @@ func (e *Engine) buildAttachmentWidgets(channelID string, cleanIDs []string, con
 	return widgets, content, nil
 }
 
+func (e *Engine) createContinuationTopic(ch Channel, pred Topic, content, modelOverride string) (Topic, error) {
+	aliases := e.Config().Models.Aliases
+	titleSrc := cmp.Or(strings.TrimSpace(content), pred.Title)
+	summarySrc := cmp.Or(strings.TrimSpace(content), pred.ClosingSummary, pred.Summary, pred.Title)
+	created, err := e.store.CreateTopic(Topic{
+		ChannelID:            ch.ID,
+		ContextEpoch:         ch.ContextEpoch,
+		Title:                makeInitialTopicTitle(titleSrc, aliases),
+		Summary:              truncateText(summarySrc, 160),
+		Model:                sanitizeChatModelOverride(modelOverride, aliases),
+		Origin:               "user",
+		ContinuedFromTopicID: pred.ID,
+		Status:               TopicStatusOngoing,
+	})
+	if err != nil {
+		return Topic{}, err
+	}
+	if activeBriefIDs, bErr := e.store.ListActiveBriefingIDsForTopic(pred.ID); bErr == nil && len(activeBriefIDs) > 0 {
+		for _, bid := range activeBriefIDs {
+			_ = e.store.LinkBriefingTopic(bid, created.ID)
+		}
+		e.publishEvent(StreamEvent{Type: "briefing_updated", ChannelID: ch.ID, TopicID: created.ID, Data: map[string]any{"action": "topic_continued", "topic_id": created.ID}})
+	}
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: created.ID, Data: created})
+	return created, nil
+}
+
 func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessageOptions) (string, string, []string, error) {
 	if ch.ID == "events" {
 		return "", content, nil, nil
@@ -116,48 +143,29 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 		if top.ChannelID != ch.ID {
 			return "", content, referencedIDs, newErr(fmt.Sprintf("topic %q belongs to #%s", top.ID, top.ChannelID), http.StatusBadRequest)
 		}
-		e.warnErr("touch topic failed", e.store.TouchTopic(top.ID, "", true), "topic_id", top.ID)
+		if top.Status != TopicStatusOngoing {
+			cont, cErr := e.createContinuationTopic(*ch, *top, content, opts.ModelOverride)
+			if cErr != nil {
+				return "", content, referencedIDs, cErr
+			}
+			return cont.ID, content, referencedIDs, nil
+		}
+		e.warnErr("touch topic failed", e.store.TouchTopic(top.ID, ""), "topic_id", top.ID)
 		return top.ID, content, referencedIDs, nil
 	case strings.TrimSpace(opts.BriefingDigestID) != "" || opts.SplitCompound:
 		return "", content, referencedIDs, nil
 	case replyToID > 0:
-		parent, err := e.store.GetMessageByID(replyToID)
-		if err != nil {
-			return "", content, referencedIDs, err
-		}
-		if parent.ChannelID != ch.ID {
-			return "", content, referencedIDs, newErr(fmt.Sprintf("reply target message %d belongs to #%s", replyToID, parent.ChannelID), http.StatusBadRequest)
-		}
-		if parent.TopicID != "" {
-			e.warnErr("touch parent topic failed", e.store.TouchTopic(parent.TopicID, "", true), "topic_id", parent.TopicID)
-			return parent.TopicID, content, referencedIDs, nil
-		}
-		root, fastPathMsg := e.resolveTopiclessFastPathPair(parent)
-		aliases := e.Config().Models.Aliases
-		if created, cErr := e.store.CreateTopic(Topic{
-			ChannelID:    ch.ID,
-			ContextEpoch: ch.ContextEpoch,
-			Title:        makeInitialTopicTitle(root.Content, aliases),
-			Summary:      truncateText(root.Content, 160),
-			Model:        sanitizeChatModelOverride(opts.ModelOverride, aliases),
-			Status:       TopicStatusOngoing,
-		}); cErr == nil {
-			var fpID int64
-			if fastPathMsg != nil {
-				fpID = fastPathMsg.ID
-			}
-			for _, id := range distinctPositiveMessageIDs(parent.ID, root.ID, fpID) {
-				e.warnErr("set parent message topic failed", e.store.SetMessageTopic(id, created.ID), "message_id", id, "topic_id", created.ID)
-				e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: ch.ID, TopicID: created.ID, Data: map[string]any{"id": id, "topic_id": created.ID}})
-			}
-			if fastPathMsg != nil {
-				e.attachDirectActionToTopic(created, *fastPathMsg)
-			}
-			return created.ID, content, referencedIDs, nil
-		}
-		return "", content, referencedIDs, nil
+		tid, rErr := e.resolveReplyEnqueueTopic(ch, content, replyToID, opts)
+		return tid, content, referencedIDs, rErr
 	case parsed.TargetTopic != nil:
-		e.warnErr("touch parsed target topic failed", e.store.TouchTopic(parsed.TargetTopic.ID, "", true), "topic_id", parsed.TargetTopic.ID)
+		if parsed.TargetTopic.Status != TopicStatusOngoing {
+			cont, cErr := e.createContinuationTopic(*ch, *parsed.TargetTopic, content, opts.ModelOverride)
+			if cErr != nil {
+				return "", content, referencedIDs, cErr
+			}
+			return cont.ID, content, referencedIDs, nil
+		}
+		e.warnErr("touch parsed target topic failed", e.store.TouchTopic(parsed.TargetTopic.ID, ""), "topic_id", parsed.TargetTopic.ID)
 		return parsed.TargetTopic.ID, content, referencedIDs, nil
 	case opts.ForceNewTopic || parsed.ForceNew:
 		aliases := e.Config().Models.Aliases
@@ -176,6 +184,52 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 	default:
 		return "", content, referencedIDs, nil
 	}
+}
+
+func (e *Engine) resolveReplyEnqueueTopic(ch *Channel, content string, replyToID int64, opts UserMessageOptions) (string, error) {
+	parent, err := e.store.GetMessageByID(replyToID)
+	if err != nil {
+		return "", err
+	}
+	if parent.ChannelID != ch.ID {
+		return "", newErr(fmt.Sprintf("reply target message %d belongs to #%s", replyToID, parent.ChannelID), http.StatusBadRequest)
+	}
+	if parent.TopicID != "" {
+		if pTop, pErr := e.store.GetTopic(parent.TopicID); pErr == nil && pTop != nil && pTop.Status != TopicStatusOngoing {
+			cont, cErr := e.createContinuationTopic(*ch, *pTop, content, opts.ModelOverride)
+			if cErr != nil {
+				return "", cErr
+			}
+			return cont.ID, nil
+		}
+		e.warnErr("touch parent topic failed", e.store.TouchTopic(parent.TopicID, ""), "topic_id", parent.TopicID)
+		return parent.TopicID, nil
+	}
+	root, fastPathMsg := e.resolveTopiclessFastPathPair(parent)
+	aliases := e.Config().Models.Aliases
+	created, cErr := e.store.CreateTopic(Topic{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		Title:        makeInitialTopicTitle(root.Content, aliases),
+		Summary:      truncateText(root.Content, 160),
+		Model:        sanitizeChatModelOverride(opts.ModelOverride, aliases),
+		Status:       TopicStatusOngoing,
+	})
+	if cErr != nil {
+		return "", cErr
+	}
+	var fpID int64
+	if fastPathMsg != nil {
+		fpID = fastPathMsg.ID
+	}
+	for _, id := range distinctPositiveMessageIDs(parent.ID, root.ID, fpID) {
+		e.warnErr("set parent message topic failed", e.store.SetMessageTopic(id, created.ID), "message_id", id, "topic_id", created.ID)
+		e.publishEvent(StreamEvent{Type: "message.updated", ChannelID: ch.ID, TopicID: created.ID, Data: map[string]any{"id": id, "topic_id": created.ID}})
+	}
+	if fastPathMsg != nil {
+		e.attachDirectActionToTopic(created, *fastPathMsg)
+	}
+	return created.ID, nil
 }
 
 func normalizeSandboxMode(raw string) (string, error) {
@@ -269,7 +323,7 @@ func (e *Engine) enqueueMessageWithContext(ctx context.Context, channelID, conte
 		return Message{}, InboxEvent{}, false, err
 	}
 	if topicID != "" {
-		e.warnErr("touch topic failed on enqueue", e.store.TouchTopic(topicID, truncateText(content, 160), true), "topic_id", topicID)
+		e.warnErr("touch topic failed on enqueue", e.store.TouchTopic(topicID, truncateText(content, 160)), "topic_id", topicID)
 		e.clearTopicNeedsUser(topicID)
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: channelID, TopicID: topicID})
 	}

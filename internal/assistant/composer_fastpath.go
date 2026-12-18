@@ -423,7 +423,14 @@ func (e *Engine) resolveExplicitFastPathTopic(ch Channel, topicID, content strin
 	if top.ChannelID != ch.ID {
 		return "", newErr(fmt.Sprintf("topic %q belongs to #%s", top.ID, top.ChannelID), http.StatusBadRequest)
 	}
-	_ = e.store.TouchTopic(top.ID, truncateText(content, 160), true)
+	if top.Status != TopicStatusOngoing {
+		cont, cErr := e.createContinuationTopic(ch, *top, content, "")
+		if cErr != nil {
+			return "", cErr
+		}
+		return cont.ID, nil
+	}
+	_ = e.store.TouchTopic(top.ID, truncateText(content, 160))
 	e.clearTopicNeedsUser(top.ID)
 	return top.ID, nil
 }

@@ -100,9 +100,9 @@ func TestTriageTransientRetryBackoffAndSeverityFallback(t *testing.T) {
 	}
 }
 
-func TestTriageReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
+func TestTriageNeverReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
 	t.Parallel()
-	var seenCandidateTopics bool
+	var seenClosedTopic bool
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			http.NotFound(w, r)
@@ -115,31 +115,24 @@ func TestTriageReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		rawBody := req.Messages[len(req.Messages)-1].Content
-		if strings.Contains(rawBody, "candidate_topics") && strings.Contains(rawBody, "repo:org/app") {
-			seenCandidateTopics = true
+		if strings.Contains(rawBody, "org/app CI tracking") {
+			seenClosedTopic = true
 		}
 		var payload struct {
 			Packets         []map[string]any `json:"packets"`
 			CandidateTopics []map[string]any `json:"candidate_topics"`
 		}
 		_ = json.Unmarshal([]byte(rawBody), &payload)
-		var matchedID string
-		for _, ct := range payload.CandidateTopics {
-			if gk, _ := ct["group_key"].(string); gk == "repo:org/app" {
-				matchedID, _ = ct["id"].(string)
-			}
-		}
 		decs := make([]map[string]any, 0, len(payload.Packets))
 		for _, p := range payload.Packets {
 			decs = append(decs, map[string]any{
-				"digest_id":        p["digest_id"],
-				"action":           "escalate_topic",
-				"notify_mode":      "notify",
-				"channel":          "work",
-				"matched_topic_id": matchedID,
-				"headline":         fmt.Sprintf("Build update %v", p["digest_id"]),
-				"summary":          "Status changed",
-				"urgency":          "action",
+				"digest_id":   p["digest_id"],
+				"action":      "escalate_topic",
+				"notify_mode": "notify",
+				"channel":     "work",
+				"headline":    fmt.Sprintf("Build update %v", p["digest_id"]),
+				"summary":     "Status changed",
+				"urgency":     "action",
 			})
 		}
 		rawResp, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -167,7 +160,6 @@ func TestTriageReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
 		ContextEpoch: workCh.ContextEpoch,
 		Title:        "org/app CI tracking",
 		Status:       TopicStatusDone,
-		GroupKey:     "repo:org/app",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -179,14 +171,14 @@ func TestTriageReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
 
 	st := eng.RunTriageSweep(t.Context(), t0, TriageSweepOptions{Mode: "sweep", Force: true})
 	if st.InvestigatedCount != 2 {
-		t.Fatalf("expected 2 escalated packets reopening done topic, got %+v", st)
+		t.Fatalf("expected 2 escalated packets into new topics, got %+v", st)
 	}
-	if !seenCandidateTopics {
-		t.Fatal("expected LLM triage payload to include candidate_topics with repo:org/app")
+	if seenClosedTopic {
+		t.Fatal("expected LLM candidate_topics NOT to include closed done topic")
 	}
-	reopened, err := eng.store.GetTopic(doneTop.ID)
-	if err != nil || reopened == nil || reopened.Status != TopicStatusOngoing {
-		t.Fatalf("expected <24h done topic reopened to ongoing, got %+v (err=%v)", reopened, err)
+	stillClosed, err := eng.store.GetTopic(doneTop.ID)
+	if err != nil || stillClosed == nil || stillClosed.Status != TopicStatusDone {
+		t.Fatalf("expected done topic to remain closed (no automatic revival), got %+v (err=%v)", stillClosed, err)
 	}
 	outbox, _ := eng.store.ListOutbox(5, false)
 	if len(outbox) == 0 {
