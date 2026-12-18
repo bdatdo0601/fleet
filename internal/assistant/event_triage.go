@@ -53,33 +53,40 @@ type TriageStatus struct {
 }
 
 type triageDecisionItem struct {
-	DigestID         string           `json:"digest_id"`
-	Action           string           `json:"action"`      // noise | defer | create_briefing | update_briefing | resolve_briefing | research_briefing | escalate_topic
-	NotifyMode       string           `json:"notify_mode"` // silent | notify | urgent
-	TargetBriefingID string           `json:"target_briefing_id,omitempty"`
-	Channel          string           `json:"channel,omitempty"`
-	MatchedTopicID   string           `json:"matched_topic_id,omitempty"`
-	GroupKey         string           `json:"group_key,omitempty"`
-	GroupLabel       string           `json:"group_label,omitempty"`
-	Headline         string           `json:"headline,omitempty"`
-	Summary          string           `json:"summary,omitempty"`
-	LiveStatus       string           `json:"live_status,omitempty"`
-	SuggestedAction  string           `json:"suggested_action,omitempty"`
-	Urgency          string           `json:"urgency,omitempty"` // action | fyi
-	PriorityScore    int              `json:"priority_score,omitempty"`
-	PriorityReason   string           `json:"priority_reason,omitempty"`
-	Facts            []string         `json:"facts,omitempty"`
-	OpenLoops        []PacketOpenLoop `json:"open_loops,omitempty"`
-	WatchCondition   string           `json:"watch_condition,omitempty"`
-	NextCheckMinutes int              `json:"next_check_minutes,omitempty"`
-	ResolutionReason string           `json:"resolution_reason,omitempty"`
-	DeferMinutes     int              `json:"defer_minutes,omitempty"`
-	WaitFor          string           `json:"wait_for,omitempty"`
-	OnTimeout        string           `json:"on_timeout,omitempty"` // re_evaluate | surface | noise
-	Reason           string           `json:"reason,omitempty"`
-	RuleID           string           `json:"-"`
-	ActorType        string           `json:"-"`
-	ActorID          string           `json:"-"`
+	DigestID          string           `json:"digest_id"`
+	Action            string           `json:"action"`      // noise | defer | create_briefing | update_briefing | resolve_briefing | research_briefing | escalate_topic
+	NotifyMode        string           `json:"notify_mode"` // silent | notify | urgent
+	TargetBriefingID  string           `json:"target_briefing_id,omitempty"`
+	AbsorbBriefingIDs []string         `json:"absorb_briefing_ids,omitempty"`
+	LinkDecision      string           `json:"link_decision,omitempty"` // attach | suggest | new
+	SuggestBriefingID string           `json:"suggest_briefing_id,omitempty"`
+	SuggestReason     string           `json:"suggest_reason,omitempty"`
+	TrackStatus       string           `json:"track_status,omitempty"`
+	TrackStatusLine   string           `json:"track_status_line,omitempty"`
+	TrackLabel        string           `json:"track_label,omitempty"`
+	Channel           string           `json:"channel,omitempty"`
+	MatchedTopicID    string           `json:"matched_topic_id,omitempty"`
+	GroupKey          string           `json:"group_key,omitempty"`
+	GroupLabel        string           `json:"group_label,omitempty"`
+	Headline          string           `json:"headline,omitempty"`
+	Summary           string           `json:"summary,omitempty"`
+	LiveStatus        string           `json:"live_status,omitempty"`
+	SuggestedAction   string           `json:"suggested_action,omitempty"`
+	Urgency           string           `json:"urgency,omitempty"` // action | fyi
+	PriorityScore     int              `json:"priority_score,omitempty"`
+	PriorityReason    string           `json:"priority_reason,omitempty"`
+	Facts             []string         `json:"facts,omitempty"`
+	OpenLoops         []PacketOpenLoop `json:"open_loops,omitempty"`
+	WatchCondition    string           `json:"watch_condition,omitempty"`
+	NextCheckMinutes  int              `json:"next_check_minutes,omitempty"`
+	ResolutionReason  string           `json:"resolution_reason,omitempty"`
+	DeferMinutes      int              `json:"defer_minutes,omitempty"`
+	WaitFor           string           `json:"wait_for,omitempty"`
+	OnTimeout         string           `json:"on_timeout,omitempty"` // re_evaluate | surface | noise
+	Reason            string           `json:"reason,omitempty"`
+	RuleID            string           `json:"-"`
+	ActorType         string           `json:"-"`
+	ActorID           string           `json:"-"`
 }
 
 type stage2LLMRequestPacket struct {
@@ -87,6 +94,7 @@ type stage2LLMRequestPacket struct {
 	Constraints TriageRuleConstraints
 	ActiveBrief *BriefingItem
 	EvalCtx     TriageRuleEvalContext
+	Correlation CorrelationResult
 }
 
 func triageEnabled(cfg EventsConfig) bool {
@@ -199,6 +207,9 @@ func (e *Engine) tryImmediateStage0Triage(ctx context.Context, pkt DigestPacket,
 	}
 	activeBrief := e.findActiveBriefingForPacket(pkt)
 	evalCtx := e.buildTriageEvalContext(pkt)
+	if activeBrief == nil {
+		activeBrief = evalCtx.Correlation.TargetBriefing
+	}
 	termRule, _ := EvaluateTriageRulesForPacketWithContext(rules, pkt, pkt.RawEvents, e.loadBusEventsForRaw(pkt.RawEvents), activeBrief, evalCtx, now)
 	if termRule == nil {
 		return false
@@ -221,6 +232,9 @@ func (e *Engine) dispatchImmediateStage0Claimed(
 	activeBrief := e.findActiveBriefingForPacket(claimed)
 	busMap := e.loadBusEventsForRaw(claimed.RawEvents)
 	evalCtx := e.buildTriageEvalContext(claimed)
+	if activeBrief == nil {
+		activeBrief = evalCtx.Correlation.TargetBriefing
+	}
 	termRule, constraints := EvaluateTriageRulesForPacketWithContext(rules, claimed, claimed.RawEvents, busMap, activeBrief, evalCtx, now)
 	nowISO := formatTimerUTC(now.UTC())
 	for _, rid := range constraints.MatchedRuleIDs {
@@ -239,6 +253,7 @@ func (e *Engine) dispatchImmediateStage0Claimed(
 		Packet:       claimed,
 		Decision:     dec,
 		ActiveBrief:  activeBrief,
+		Correlation:  evalCtx.Correlation,
 		Channel:      cmp.Or(dec.Channel, claimed.SuggestedChannel, "general"),
 		MatchedTopic: dec.MatchedTopicID,
 	}
@@ -320,7 +335,11 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 		var candTopics []map[string]any
 		candMap, candTopics = e.loadCandidateTriageTopics(12)
 		activeBoard, _ := e.store.ListLiveBriefingItems("")
-		stage2Decisions, llmErr = e.evaluateStage2TriageLLM(ctx, cfg, tCfg, stage2Queue, candTopics, activeBoard, now)
+		e.hydrateBriefingAttachedSessions(activeBoard)
+		corrRules, _ := e.store.ListCorrelationRules()
+		lessons, _ := e.store.ListRecentGroupingLessons(6)
+		e.enrichStage2QueueWithCorrelation(ctx, cfg, tCfg, stage2Queue, activeBoard, corrRules, lessons)
+		stage2Decisions, llmErr = e.evaluateStage2TriageLLM(ctx, cfg, tCfg, stage2Queue, candTopics, activeBoard, lessons, now)
 		if llmErr != nil {
 			st.LastError = llmErr.Error()
 			// Requeue sealed packets back to collecting unless permanent failure so nothing is dropped.
@@ -428,6 +447,26 @@ func buildDecisionFromTerminalRule(r TriageRule, pkt DigestPacket, active *Brief
 	return dec
 }
 
+func (e *Engine) enrichStage2QueueWithCorrelation(
+	ctx context.Context,
+	cfg Config,
+	tCfg EventTriageConfig,
+	queue []stage2LLMRequestPacket,
+	activeBoard []BriefingItem,
+	corrRules []CorrelationRule,
+	lessons []string,
+) {
+	for i := range queue {
+		busMap := e.loadBusEventsForRaw(queue[i].Packet.RawEvents)
+		corr := e.resolveBriefingCorrelation(ctx, cfg, tCfg, queue[i].Packet, queue[i].Packet.RawEvents, busMap, activeBoard, corrRules, lessons)
+		queue[i].Correlation = corr
+		if queue[i].ActiveBrief == nil && corr.TargetBriefing != nil &&
+			(corr.Verdict == "exact_track" || corr.Verdict == "deterministic" || corr.Verdict == "jev_attach") {
+			queue[i].ActiveBrief = corr.TargetBriefing
+		}
+	}
+}
+
 func (e *Engine) evaluateStage2TriageLLM(
 	ctx context.Context,
 	cfg Config,
@@ -435,6 +474,7 @@ func (e *Engine) evaluateStage2TriageLLM(
 	queue []stage2LLMRequestPacket,
 	candTopics []map[string]any,
 	activeBoard []BriefingItem,
+	lessons []string,
 	now time.Time,
 ) ([]resolvedTriageCard, error) {
 	if e.llm == nil || (strings.TrimSpace(cfg.APIKey) == "" && !cfg.LocalLLM.Enabled) {
@@ -460,6 +500,9 @@ func (e *Engine) evaluateStage2TriageLLM(
 		"packets":            packetViews,
 		"active_briefings":   buildActiveBriefingPromptViews(activeBoard),
 		"candidate_topics":   candTopics,
+	}
+	if len(lessons) > 0 {
+		reqBody["grouping_lessons"] = lessons
 	}
 	userBytes, _ := json.Marshal(reqBody)
 	sysPrompt := BuildTriageSystemPrompt(cfg, tCfg)
@@ -519,6 +562,7 @@ func (e *Engine) evaluateStage2TriageLLM(
 			Packet:       item.Packet,
 			Decision:     dec,
 			ActiveBrief:  item.ActiveBrief,
+			Correlation:  item.Correlation,
 			Channel:      cmp.Or(item.Constraints.ForceChannel, dec.Channel, item.Packet.SuggestedChannel, "general"),
 			MatchedTopic: dec.MatchedTopicID,
 		})
@@ -546,6 +590,9 @@ func (e *Engine) evaluateStage0TriageQueue(
 		}
 		busMap := e.loadBusEventsForRaw(pkt.RawEvents)
 		evalCtx := e.buildTriageEvalContext(pkt)
+		if activeBrief == nil {
+			activeBrief = evalCtx.Correlation.TargetBriefing
+		}
 		termRule, constraints := EvaluateTriageRulesForPacketWithContext(rules, pkt, pkt.RawEvents, busMap, activeBrief, evalCtx, now)
 		for _, rid := range constraints.MatchedRuleIDs {
 			_ = e.store.RecordTriageRuleHit(rid, nowISO)
@@ -560,6 +607,7 @@ func (e *Engine) evaluateStage0TriageQueue(
 				Packet:       pkt,
 				Decision:     dec,
 				ActiveBrief:  activeBrief,
+				Correlation:  evalCtx.Correlation,
 				Channel:      cmp.Or(dec.Channel, pkt.SuggestedChannel, "general"),
 				MatchedTopic: dec.MatchedTopicID,
 			})
@@ -570,6 +618,7 @@ func (e *Engine) evaluateStage0TriageQueue(
 			Constraints: constraints,
 			ActiveBrief: activeBrief,
 			EvalCtx:     evalCtx,
+			Correlation: evalCtx.Correlation,
 		})
 	}
 	return stage0Decisions, stage2Queue
@@ -623,6 +672,26 @@ func (e *Engine) buildStage2PacketView(
 	if hasActiveTopic {
 		view["active_topic_id"] = item.EvalCtx.Route.Topic.ID
 	}
+	if item.Correlation.TrackKind != "" {
+		view["track_kind"] = item.Correlation.TrackKind
+	}
+	if len(item.Correlation.EntityKeys) > 0 {
+		view["entity_keys"] = keyStringSet(item.Correlation.EntityKeys)
+	}
+	if item.Correlation.RelatedSessionID != "" {
+		view["related_session_id"] = item.Correlation.RelatedSessionID
+	}
+	if item.Correlation.TargetBriefing != nil && (item.Correlation.Verdict == "exact_track" || item.Correlation.Verdict == "deterministic" || item.Correlation.Verdict == "jev_attach") {
+		view["correlated_briefing_id"] = item.Correlation.TargetBriefing.ID
+		view["correlation_source"] = item.Correlation.LinkSource
+		view["correlation_confidence"] = item.Correlation.Confidence
+	}
+	if len(item.Correlation.CandidateBriefings) > 0 {
+		view["correlation_candidates"] = item.Correlation.CandidateBriefings
+	}
+	if len(item.Correlation.MergeCandidates) > 0 {
+		view["merge_candidates"] = item.Correlation.MergeCandidates
+	}
 	return item, view
 }
 
@@ -666,7 +735,31 @@ func enforceStage2Constraints(dec *triageDecisionItem, item stage2LLMRequestPack
 	if c.ForceChannel != "" {
 		dec.Channel = c.ForceChannel
 	}
+	enforceUntrustedSemanticAndAbsorb(dec, item, tCfg)
 	normalizeStage2NotifyMode(dec, pkt)
+}
+
+func enforceUntrustedSemanticAndAbsorb(dec *triageDecisionItem, item stage2LLMRequestPacket, tCfg EventTriageConfig) {
+	pkt := item.Packet
+	gCfg := normalizeBriefingGroupingConfig(tCfg.Grouping)
+	if !pkt.Trusted && dec.TargetBriefingID != "" && item.Correlation.LinkSource == LinkSourceJev &&
+		item.ActiveBrief != nil && item.ActiveBrief.ID == dec.TargetBriefingID && item.ActiveBrief.Trusted &&
+		gCfg.UntrustedSemanticMode == UntrustedSemanticSuggestOnly {
+		dec.LinkDecision = "suggest"
+		dec.SuggestBriefingID = dec.TargetBriefingID
+		dec.SuggestReason = cmp.Or(dec.SuggestReason, dec.Reason, "Suggested semantic link (untrusted source)")
+		dec.TargetBriefingID = ""
+		if dec.Action == "update_briefing" {
+			dec.Action = "create_briefing"
+		}
+	}
+	if dec.Action == "update_briefing" || dec.Action == "create_briefing" || dec.Action == "escalate_topic" {
+		for _, mc := range item.Correlation.MergeCandidates {
+			if mc.Source == LinkSourceDeterministic && mc.BriefingID != "" && mc.BriefingID != dec.TargetBriefingID {
+				dec.AbsorbBriefingIDs = appendUniqueString(dec.AbsorbBriefingIDs, mc.BriefingID)
+			}
+		}
+	}
 }
 
 func normalizeStage2NotifyMode(dec *triageDecisionItem, pkt DigestPacket) {
@@ -744,10 +837,21 @@ func buildDeterministicFallbackDecision(item stage2LLMRequestPacket, _ EventTria
 	if item.ActiveBrief != nil {
 		dec.TargetBriefingID = item.ActiveBrief.ID
 	}
+	for _, mc := range item.Correlation.MergeCandidates {
+		if mc.Source == LinkSourceDeterministic && mc.BriefingID != "" && mc.BriefingID != dec.TargetBriefingID {
+			dec.AbsorbBriefingIDs = appendUniqueString(dec.AbsorbBriefingIDs, mc.BriefingID)
+		}
+	}
+	if dec.TargetBriefingID == "" && item.Correlation.Verdict == "jev_medium" && len(item.Correlation.CandidateBriefings) > 0 {
+		dec.LinkDecision = "suggest"
+		dec.SuggestBriefingID = item.Correlation.CandidateBriefings[0].BriefingID
+		dec.SuggestReason = item.Correlation.CandidateBriefings[0].Reason
+	}
 	return resolvedTriageCard{
 		Packet:       pkt,
 		Decision:     dec,
 		ActiveBrief:  item.ActiveBrief,
+		Correlation:  item.Correlation,
 		Channel:      dec.Channel,
 		MatchedTopic: dec.MatchedTopicID,
 	}

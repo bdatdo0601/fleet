@@ -17,8 +17,11 @@ var (
 	ghIssueURLRE      = regexp.MustCompile(`/issues/(\d+)\b`)
 	ghPRTitleRE       = regexp.MustCompile(`(?i)\bPR\b[^#]*#(\d+)\b`)
 	ghIssueTitleRE    = regexp.MustCompile(`(?i)\bissue\b[^#]*#(\d+)\b`)
+	ghMergeParenPRRE  = regexp.MustCompile(`\(\s*#(\d+)\s*\)`)
+	ghRepoPathURLRE   = regexp.MustCompile(`^/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$)`)
 	ghSubjectNumRE    = regexp.MustCompile(`#(\d+)\b`)
 	ghReleaseTagSHARe = regexp.MustCompile(`(?i)\b(?:release|main)-\d{14}-([0-9a-f]{7,40})\b`)
+	ghReleaseTagURLRE = regexp.MustCompile(`(?i)/releases/tag/([^/?#\s]+)`)
 	ghHexSHARe        = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 	vaultTrailingIDRE = regexp.MustCompile(`\|\d+$`)
 )
@@ -204,6 +207,153 @@ func firstNonEmptyPayloadIntStr(payload map[string]any, keys ...string) string {
 	return ""
 }
 
+func isDefaultGitBranch(branch string) bool {
+	switch strings.ToLower(strings.TrimSpace(branch)) {
+	case "", "main", "master", "head":
+		return true
+	default:
+		return false
+	}
+}
+
+func cleanGitBranchName(raw string) string {
+	b := strings.TrimSpace(raw)
+	b = strings.TrimPrefix(b, "refs/heads/")
+	b = strings.TrimPrefix(b, "refs/tags/")
+	return strings.TrimSpace(b)
+}
+
+func extractEventBranch(ev events.Event) string {
+	if b := cleanGitBranchName(eventEntityString(ev, "branch")); b != "" {
+		return b
+	}
+	for _, k := range []string{"head_branch", "branch", "head_ref"} {
+		if b := cleanGitBranchName(strVal(ev.Payload[k])); b != "" {
+			return b
+		}
+	}
+	if ref := strVal(ev.Payload["ref"]); strings.HasPrefix(ref, "refs/heads/") {
+		return cleanGitBranchName(ref)
+	}
+	for _, nested := range []string{"workflow_job", "workflow_run", "check_run", "pull_request"} {
+		sub, ok := ev.Payload[nested].(map[string]any)
+		if !ok {
+			continue
+		}
+		if b := cleanGitBranchName(strVal(sub["head_branch"])); b != "" {
+			return b
+		}
+		if head, ok := sub["head"].(map[string]any); ok {
+			if b := cleanGitBranchName(strVal(head["ref"])); b != "" {
+				return b
+			}
+		}
+		if cs, ok := sub["check_suite"].(map[string]any); ok {
+			if b := cleanGitBranchName(strVal(cs["head_branch"])); b != "" {
+				return b
+			}
+		}
+	}
+	return ""
+}
+
+func extractCanonicalRepoFromGitHubURL(rawURL string) string {
+	clean := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(strings.ToLower(clean), "https://github.com/") {
+		return ""
+	}
+	rest := strings.TrimPrefix(clean, "https://github.com")
+	if m := ghRepoPathURLRE.FindStringSubmatch("/" + strings.TrimPrefix(rest, "/")); len(m) == 2 {
+		return strings.ToLower(m[1])
+	}
+	return ""
+}
+
+func normalizeRepoCandidate(raw string) string {
+	if canon := events.CanonicalRepoFromRemoteURL(raw); canon != "" {
+		return canon
+	}
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	clean = strings.TrimSuffix(strings.Trim(clean, "/"), ".git")
+	if before, _, ok := strings.Cut(clean, ":"); ok {
+		clean = before
+	}
+	parts := strings.Split(clean, "/")
+	if len(parts) == 2 && parts[0] != "" && parts[1] != "" && !strings.ContainsAny(clean, " \t#@") {
+		return clean
+	}
+	return ""
+}
+
+func extractCanonicalEventRepo(ev events.Event) string {
+	for _, cand := range []string{
+		eventEntityString(ev, "repo"),
+		strVal(ev.Payload["repo"]),
+		extractGitHubRepo(ev),
+	} {
+		if norm := normalizeRepoCandidate(cand); norm != "" {
+			return norm
+		}
+	}
+	if remote := strVal(ev.Payload["git_remote_url"]); remote != "" {
+		if canon := events.CanonicalRepoFromRemoteURL(remote); canon != "" {
+			return canon
+		}
+	}
+	for _, u := range []string{ev.URL, strVal(ev.Payload["url"])} {
+		if canon := extractCanonicalRepoFromGitHubURL(u); canon != "" {
+			return canon
+		}
+	}
+	for _, l := range ev.Links {
+		if canon := extractCanonicalRepoFromGitHubURL(l.URL); canon != "" {
+			return canon
+		}
+	}
+	return ""
+}
+
+func isReleaseGitHubEvent(evType string, ev events.Event) bool {
+	if strings.HasPrefix(evType, "github.release") {
+		return true
+	}
+	if strings.HasPrefix(evType, "github.workflow_") {
+		lowTitle := strings.ToLower(strings.TrimSpace(ev.Title))
+		wfName := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["workflow_name"])))
+		return strings.Contains(lowTitle, "release") || strings.Contains(wfName, "release")
+	}
+	return false
+}
+
+func isCIGitHubEvent(evType string) bool {
+	return strings.HasPrefix(evType, "github.ci.") ||
+		strings.HasPrefix(evType, "github.workflow_") ||
+		strings.HasPrefix(evType, "github.check_")
+}
+
+func extractReleaseIDOrTag(ev events.Event, evURL string) string {
+	for _, k := range []string{"tag_name", "release_tag", "tag"} {
+		if v := strings.TrimSpace(strVal(ev.Payload[k])); v != "" {
+			return strings.ToLower(v)
+		}
+	}
+	for _, txt := range []string{ev.Title, evURL} {
+		if m := ghReleaseTagSHARe.FindStringSubmatch(txt); len(m) == 2 {
+			return strings.ToLower(m[0])
+		}
+		if m := ghReleaseTagURLRE.FindStringSubmatch(txt); len(m) == 2 {
+			return strings.ToLower(m[1])
+		}
+	}
+	if sha := extractGitHubCommitSHA(ev, evURL); sha != "" {
+		return sha
+	}
+	if runID := firstNonEmptyPayloadIntStr(ev.Payload, "run_id", "workflow_run_id"); runID != "" {
+		return "run-" + runID
+	}
+	return ""
+}
+
 func extractGitHubRepo(ev events.Event) string {
 	repo := strings.ToLower(strings.TrimSpace(cmp.Or(
 		strVal(ev.Payload["repo"]),
@@ -281,16 +431,29 @@ func extractGitHubCommitSHA(ev events.Event, evURL string) string {
 }
 
 func deriveGitHubTraceKey(ev events.Event) string {
-	repo := extractGitHubRepo(ev)
+	repo := cmp.Or(extractCanonicalEventRepo(ev), extractGitHubRepo(ev))
 	evURL := cmp.Or(strings.TrimSpace(ev.URL), strings.TrimSpace(strVal(ev.Payload["url"])))
 	evType := normalizeGitHubEventType(ev.Type)
-	if prNum := extractGitHubPRNumber(ev, evURL, evType); prNum != "" && repo != "" {
+	if isReleaseGitHubEvent(evType, ev) && repo != "" {
+		if relID := extractReleaseIDOrTag(ev, evURL); relID != "" {
+			return truncateText("gh:release:"+repo+":"+relID, 200)
+		}
+	}
+	if prNum := cmp.Or(eventEntityString(ev, "pr_number"), extractGitHubPRNumber(ev, evURL, evType)); prNum != "" && repo != "" {
 		return truncateText("gh:pr:"+repo+"#"+prNum, 200)
 	}
 	if issueNum := extractGitHubIssueNumber(ev, evURL, evType); issueNum != "" && repo != "" {
 		return truncateText("gh:issue:"+repo+"#"+issueNum, 200)
 	}
+	if isCIGitHubEvent(evType) && repo != "" {
+		if branch := extractEventBranch(ev); !isDefaultGitBranch(branch) {
+			return truncateText("gh:branch:"+repo+":"+strings.ToLower(branch), 200)
+		}
+	}
 	if sha := extractGitHubCommitSHA(ev, evURL); sha != "" {
+		if repo != "" {
+			return truncateText("gh:commit:"+repo+"@"+sha, 200)
+		}
 		return "gh:commit:" + sha
 	}
 	if m := ghSubjectNumRE.FindStringSubmatch(ev.Subject); len(m) == 2 && repo != "" {

@@ -1,10 +1,13 @@
 package assistant
 
 import (
+	"cmp"
 	"database/sql"
 	"errors"
+	"strings"
 
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/google/uuid"
 )
 
 func runOnceMetaMigration(db *sql.DB, metaKey string, fn func() error) error {
@@ -29,6 +32,7 @@ func runOnceMetaMigration(db *sql.DB, metaKey string, fn func() error) error {
 const (
 	metaKeySchemaV3TriageSplit     = "schema_v3_triage_briefing_split"
 	metaKeyClearBuiltinTriageRules = "clear_builtin_triage_rules_v1"
+	metaKeySchemaV5BriefingTracks  = "schema_v5_briefing_tracks"
 )
 
 const triageAndBriefingSchema = `
@@ -145,6 +149,7 @@ CREATE TABLE IF NOT EXISTS assistant_briefing_digests (
   digest_id   TEXT NOT NULL,
   role        TEXT NOT NULL,
   linked_at   TEXT NOT NULL,
+  track_id    TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (briefing_id, digest_id, role)
 );
 CREATE INDEX IF NOT EXISTS idx_briefing_digests_digest
@@ -192,6 +197,105 @@ CREATE TABLE IF NOT EXISTS assistant_triage_suggestions (
 );
 CREATE INDEX IF NOT EXISTS idx_triage_suggestions_status
   ON assistant_triage_suggestions(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS assistant_briefing_tracks (
+  id                  TEXT PRIMARY KEY,
+  briefing_id         TEXT NOT NULL,
+  trace_key           TEXT NOT NULL DEFAULT '',
+  kind                TEXT NOT NULL DEFAULT 'other',
+  label               TEXT NOT NULL DEFAULT '',
+  status              TEXT NOT NULL DEFAULT 'active',
+  status_line         TEXT NOT NULL DEFAULT '',
+  session_id          TEXT NOT NULL DEFAULT '',
+  repo                TEXT NOT NULL DEFAULT '',
+  branch              TEXT NOT NULL DEFAULT '',
+  trusted             INTEGER NOT NULL DEFAULT 1,
+  link_source         TEXT NOT NULL DEFAULT 'deterministic',
+  link_confidence     REAL NOT NULL DEFAULT 1.0,
+  external_links_json TEXT NOT NULL DEFAULT '[]',
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_briefing_tracks_briefing
+  ON assistant_briefing_tracks(briefing_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_briefing_tracks_trace
+  ON assistant_briefing_tracks(trace_key, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS assistant_briefing_keys (
+  briefing_id TEXT NOT NULL,
+  track_id    TEXT NOT NULL DEFAULT '',
+  entity_key  TEXT NOT NULL,
+  kind        TEXT NOT NULL DEFAULT 'custom',
+  source      TEXT NOT NULL DEFAULT 'deterministic',
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (briefing_id, entity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_briefing_keys_lookup
+  ON assistant_briefing_keys(entity_key, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS assistant_briefing_exclusions (
+  key_a      TEXT NOT NULL,
+  key_b      TEXT NOT NULL,
+  reason     TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (key_a, key_b)
+);
+
+CREATE TABLE IF NOT EXISTS assistant_briefing_link_suggestions (
+  id                 TEXT PRIMARY KEY,
+  source_briefing_id TEXT NOT NULL,
+  target_briefing_id TEXT NOT NULL,
+  source_track_id    TEXT NOT NULL DEFAULT '',
+  confidence         REAL NOT NULL DEFAULT 0.0,
+  reason             TEXT NOT NULL DEFAULT '',
+  status             TEXT NOT NULL DEFAULT 'pending',
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_briefing_link_suggestions_src
+  ON assistant_briefing_link_suggestions(source_briefing_id, status);
+
+CREATE TABLE IF NOT EXISTS assistant_briefing_link_events (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_kind         TEXT NOT NULL,
+  briefing_id        TEXT NOT NULL,
+  target_briefing_id TEXT NOT NULL DEFAULT '',
+  track_id           TEXT NOT NULL DEFAULT '',
+  digest_id          TEXT NOT NULL DEFAULT '',
+  track_kind         TEXT NOT NULL DEFAULT '',
+  peer_track_kinds   TEXT NOT NULL DEFAULT '[]',
+  link_source        TEXT NOT NULL DEFAULT '',
+  jev_prob           REAL NOT NULL DEFAULT 0.0,
+  jev_margin         REAL NOT NULL DEFAULT 0.0,
+  matched_keys_json  TEXT NOT NULL DEFAULT '[]',
+  repo               TEXT NOT NULL DEFAULT '',
+  channel_id         TEXT NOT NULL DEFAULT '',
+  reason             TEXT NOT NULL DEFAULT '',
+  created_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_briefing_link_events_created
+  ON assistant_briefing_link_events(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS assistant_correlation_rules (
+  id            TEXT PRIMARY KEY,
+  position      INTEGER NOT NULL,
+  name          TEXT NOT NULL,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  origin        TEXT NOT NULL DEFAULT 'user',
+  match_expr    TEXT NOT NULL,
+  action        TEXT NOT NULL,
+  key_prefix    TEXT NOT NULL DEFAULT '',
+  extract_regex TEXT NOT NULL DEFAULT '',
+  target_kind   TEXT NOT NULL DEFAULT '',
+  reason        TEXT NOT NULL DEFAULT '',
+  hit_count     INTEGER NOT NULL DEFAULT 0,
+  last_hit_at   TEXT NOT NULL DEFAULT '',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_correlation_rules_pos
+  ON assistant_correlation_rules(position ASC, id ASC);
 `
 
 func migrateV3TriageBriefingReset(db *sql.DB) error {
@@ -231,6 +335,11 @@ func migrateV3TriageBriefingReset(db *sql.DB) error {
 	}); err != nil {
 		return err
 	}
+	if err := runOnceMetaMigration(db, metaKeySchemaV5BriefingTracks, func() error {
+		return migrateV5BriefingTracksTx(db)
+	}); err != nil {
+		return err
+	}
 	return runOnceMetaMigration(db, metaKeyCleanHarnessTopicModels, func() error {
 		if _, err := db.Exec(`UPDATE assistant_topics SET model = '' WHERE LOWER(TRIM(model)) IN ('claude', 'codex', 'agy', 'antigravity')`); err != nil {
 			return err
@@ -238,4 +347,148 @@ func migrateV3TriageBriefingReset(db *sql.DB) error {
 		_, err := db.Exec(`UPDATE assistant_inbox SET model_override = '' WHERE status = 'queued' AND LOWER(TRIM(model_override)) IN ('claude', 'codex', 'agy', 'antigravity')`)
 		return err
 	})
+}
+
+func columnExistsInTable(db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(strings.TrimSpace(name), column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func inferBackfillTrackKind(cat, traceKey string) string {
+	lowCat := strings.ToLower(strings.TrimSpace(cat))
+	lowTrace := strings.ToLower(strings.TrimSpace(traceKey))
+	switch {
+	case strings.HasPrefix(lowTrace, "gh:pr:"):
+		return "pr"
+	case strings.HasPrefix(lowTrace, "gh:release:"):
+		return "release"
+	case strings.HasPrefix(lowTrace, "gh:"):
+		return "ci"
+	case lowCat == "agent" || strings.HasPrefix(lowTrace, "agent:"):
+		return "agent"
+	case lowCat == "slack" || lowCat == "mail" || lowCat == "calendar":
+		return lowCat
+	case lowCat == "infra":
+		return "incident"
+	default:
+		return "other"
+	}
+}
+
+func inferBackfillTrackStatus(state string) string {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case BriefingStateResolved, BriefingStateDismissed, BriefingStateExpired:
+		return TrackStatusDone
+	case BriefingStateNeedsInput:
+		return TrackStatusWaiting
+	default:
+		return TrackStatusActive
+	}
+}
+
+type v5BackfillRow struct {
+	id         string
+	traceKey   string
+	cat        string
+	subj       string
+	state      string
+	headline   string
+	liveStatus string
+	trusted    int
+	linksJSON  string
+	createdAt  string
+	updatedAt  string
+}
+
+func queryV5BackfillRows(db *sql.DB) ([]v5BackfillRow, error) {
+	rows, err := db.Query(
+		`SELECT b.id, b.trace_key, b.category, b.subject, b.state, b.headline, b.live_status, b.trusted, b.external_links_json, b.created_at, b.updated_at
+		 FROM assistant_briefing_items b
+		 WHERE NOT EXISTS (SELECT 1 FROM assistant_briefing_tracks t WHERE t.briefing_id = b.id)`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var list []v5BackfillRow
+	for rows.Next() {
+		var r v5BackfillRow
+		if sErr := rows.Scan(&r.id, &r.traceKey, &r.cat, &r.subj, &r.state, &r.headline, &r.liveStatus, &r.trusted, &r.linksJSON, &r.createdAt, &r.updatedAt); sErr != nil {
+			return nil, sErr
+		}
+		list = append(list, r)
+	}
+	return list, rows.Err()
+}
+
+func migrateV5BriefingTracksTx(db *sql.DB) error {
+	hasCol, err := columnExistsInTable(db, "assistant_briefing_digests", "track_id")
+	if err != nil {
+		return err
+	}
+	if !hasCol {
+		if _, err := db.Exec(`ALTER TABLE assistant_briefing_digests ADD COLUMN track_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_briefing_digests_track ON assistant_briefing_digests(track_id)`); err != nil {
+		return err
+	}
+	list, err := queryV5BackfillRows(db)
+	if err != nil {
+		return err
+	}
+	for _, r := range list {
+		trackID := "trk-" + uuid.NewString()[:8]
+		traceKey := cmp.Or(strings.TrimSpace(r.traceKey), strings.TrimSpace(r.subj), "brief:"+r.id)
+		kind := inferBackfillTrackKind(r.cat, traceKey)
+		status := inferBackfillTrackStatus(r.state)
+		label := truncateText(cmp.Or(strings.TrimSpace(r.headline), traceKey), 80)
+		sessionID := ""
+		if rest, ok := strings.CutPrefix(strings.ToLower(traceKey), "agent:"); ok {
+			sessionID = strings.TrimSpace(rest)
+		}
+		if _, err := db.Exec(
+			`INSERT INTO assistant_briefing_tracks(
+				id, briefing_id, trace_key, kind, label, status, status_line, session_id,
+				repo, branch, trusted, link_source, link_confidence, external_links_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, 'deterministic', 1.0, ?, ?, ?)`,
+			trackID, r.id, traceKey, kind, label, status, truncateText(r.liveStatus, 140),
+			sessionID, r.trusted, cmp.Or(r.linksJSON, "[]"), r.createdAt, r.updatedAt,
+		); err != nil {
+			return err
+		}
+		if _, err := db.Exec(
+			`UPDATE assistant_briefing_digests SET track_id = ? WHERE briefing_id = ? AND track_id = ''`,
+			trackID, r.id,
+		); err != nil {
+			return err
+		}
+		if strings.TrimSpace(r.traceKey) != "" {
+			if ek, eKind, ok := normalizeBriefingEntityKey(r.traceKey, ""); ok {
+				_, _ = db.Exec(
+					`INSERT OR IGNORE INTO assistant_briefing_keys(briefing_id, track_id, entity_key, kind, source, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, 'deterministic', ?, ?)`,
+					r.id, trackID, ek, eKind, r.createdAt, r.updatedAt,
+				)
+			}
+		}
+	}
+	return nil
 }

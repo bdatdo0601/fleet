@@ -497,6 +497,37 @@ func buildProactiveAlertPatch(args map[string]any) map[string]any {
 	return pro
 }
 
+func buildGroupingAlertPatch(args map[string]any) map[string]any {
+	out := map[string]any{}
+	if raw, ok := args["grouping"].(map[string]any); ok {
+		maps.Copy(out, raw)
+	}
+	if _, has := args["grouping_enabled"]; has {
+		out["enabled"] = boolArg(args, "grouping_enabled")
+	}
+	if _, has := args["jev_grouping_enabled"]; has {
+		out["jev_enabled"] = boolArg(args, "jev_grouping_enabled")
+	}
+	for _, key := range []string{"jev_auto_attach_threshold", "jev_auto_attach_margin", "jev_suggest_threshold"} {
+		switch v := args[key].(type) {
+		case float64:
+			out[key] = v
+		case int:
+			out[key] = float64(v)
+		}
+	}
+	if mode := strings.TrimSpace(strArg(args, "untrusted_semantic_mode")); mode != "" {
+		out["untrusted_semantic_mode"] = mode
+	}
+	if maxTr := intArg(args, "max_tracks_per_briefing", 0); maxTr > 0 {
+		out["max_tracks_per_briefing"] = maxTr
+	}
+	if inst, has := args["grouping_instructions"].(string); has {
+		out["grouping_instructions"] = strings.TrimSpace(inst)
+	}
+	return out
+}
+
 func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	patch := map[string]any{}
 	ev := map[string]any{}
@@ -530,6 +561,7 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	if rawChannelRoutes, has := args["channel_routes"]; has {
 		ev["channel_routes"] = rawChannelRoutes
 	}
+
 	triagePatch := map[string]any{}
 	if rawTriage, ok := args["triage"].(map[string]any); ok {
 		maps.Copy(triagePatch, rawTriage)
@@ -539,6 +571,9 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	}
 	if inst, has := args["triage_instructions"].(string); has {
 		triagePatch["triage_instructions"] = strings.TrimSpace(inst)
+	}
+	if groupingPatch := buildGroupingAlertPatch(args); len(groupingPatch) > 0 {
+		triagePatch["grouping"] = groupingPatch
 	}
 	if len(triagePatch) > 0 {
 		ev["triage"] = triagePatch

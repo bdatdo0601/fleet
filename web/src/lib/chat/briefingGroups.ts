@@ -3,6 +3,8 @@ import { type ExternalLink, readExternalLinksProp } from '../externalLinks';
 import type {
   AttachedSessionSummary,
   BriefingLinkedTopic,
+  BriefingLinkSuggestion,
+  BriefingTrack,
   LiveBriefingItem,
   PacketOpenLoop,
 } from '../triageTypes';
@@ -12,6 +14,7 @@ import {
   decodeStringArray,
   maxGroupPriority,
 } from './briefingPriority';
+import { decodeBriefingTrackExtras } from './briefingTracks';
 import { decodeAttachedSessions } from './sessionOwnerApi';
 
 export {
@@ -34,6 +37,9 @@ export interface BriefingItem {
   facts?: string[];
   open_loops?: PacketOpenLoop[];
   digest_count?: number;
+  tracks?: BriefingTrack[];
+  suggested_links?: BriefingLinkSuggestion[];
+  entity_keys?: string[];
   trace_key?: string;
   external_links?: ExternalLink[];
   briefing_state: string;
@@ -327,6 +333,7 @@ export function decodeBriefingItem(
     facts: facts.length > 0 ? facts : undefined,
     open_loops: openLoops.length > 0 ? openLoops : undefined,
     digest_count: finiteOrZero(raw.digest_count),
+    ...decodeBriefingTrackExtras(raw),
     trace_key: getStringProp(raw, 'trace_key'),
     external_links: readExternalLinksProp(raw, 'external_links'),
     briefing_state: getStringProp(raw, 'briefing_state') || getStringProp(raw, 'state'),
@@ -507,6 +514,13 @@ function resolveLiveOptionalArrays(item: LiveBriefingItem) {
     open_loops:
       Array.isArray(item.open_loops) && item.open_loops.length > 0 ? item.open_loops : undefined,
     digest_count: item.digest_count ?? 0,
+    tracks: Array.isArray(item.tracks) && item.tracks.length > 0 ? item.tracks : undefined,
+    suggested_links:
+      Array.isArray(item.suggested_links) && item.suggested_links.length > 0
+        ? item.suggested_links
+        : undefined,
+    entity_keys:
+      Array.isArray(item.entity_keys) && item.entity_keys.length > 0 ? item.entity_keys : undefined,
     trace_key: textOrEmpty(item.trace_key),
     briefing_state: textOrEmpty(item.briefing_state ?? item.state),
     linked_topics: item.linked_topics ?? [],

@@ -60,6 +60,15 @@
   );
 
   const normalizedItems = $derived(board.items.map(liveItemToBriefingItem));
+
+  const mergeTargets = $derived(
+    normalizedItems.map((it) => ({
+      id: it.digest_id,
+      title: it.title || it.brief_line || it.digest_id,
+      groupLabel: it.group_label || it.category,
+    })),
+  );
+
   const morningItems = $derived(normalizedItems.filter((item) => board.morning?.includes(item.digest_id)));
   const partition = $derived(partitionBriefingItems(normalizedItems));
 
@@ -335,6 +344,7 @@
           busy={clearing || Boolean(busyIds[item.digest_id])}
           urgent={sevLower === "critical" || sevLower === "error"}
           standalone={true}
+          mergeTargets={mergeTargets.filter((target) => target.id !== item.digest_id)}
           {onFocusTopic}
           onRefreshBoard={refresh}
           onAction={runItemAction}
@@ -354,6 +364,7 @@
               busy={clearing || Boolean(busyIds[item.digest_id])}
               urgent={true}
               standalone={true}
+              mergeTargets={mergeTargets.filter((target) => target.id !== item.digest_id)}
               {onFocusTopic}
               onRefreshBoard={refresh}
               onAction={runItemAction}
@@ -371,6 +382,7 @@
           {busyIds}
           {timestampsById}
           {nowMs}
+          {mergeTargets}
           onToggleGroup={(key) => {
             expandedGroups = { ...expandedGroups, [key]: !open };
           }}

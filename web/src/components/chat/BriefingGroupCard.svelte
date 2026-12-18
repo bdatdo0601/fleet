@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { BriefingGroup, BriefingItem } from "../../lib/chat/briefingGroups";
+  import type { MergeTargetOption } from "../../lib/chat/briefingTracks";
   import type { DigestIgnoreScope } from "../../lib/digest";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import Badge from "../Badge.svelte";
@@ -12,6 +13,7 @@
     busyIds: Record<string, boolean>;
     timestampsById: Record<string, string>;
     nowMs: number;
+    mergeTargets?: MergeTargetOption[];
     onToggleGroup: (key: string) => void;
     onClearGroup: (key: string) => Promise<void> | void;
     onFocusTopic?: (topicID: string, channelID?: string) => Promise<void> | void;
@@ -30,6 +32,7 @@
     busyIds,
     timestampsById,
     nowMs,
+    mergeTargets = [],
     onToggleGroup,
     onClearGroup,
     onFocusTopic,
@@ -82,6 +85,7 @@
           busy={clearing || Boolean(busyIds[item.digest_id])}
           urgent={false}
           standalone={false}
+          mergeTargets={mergeTargets.filter((target) => target.id !== item.digest_id)}
           {onFocusTopic}
           {onRefreshBoard}
           {onAction}

@@ -35,6 +35,16 @@ func buildBriefingSeedMessage(item *BriefingItem) string {
 	if item.Summary != "" {
 		fmt.Fprintf(&b, "\n%s\n", item.Summary)
 	}
+	if len(item.Tracks) > 0 {
+		b.WriteString("\n**Tracks:**\n")
+		for _, tr := range item.Tracks {
+			line := fmt.Sprintf("- [%s] %s — %s", tr.Kind, cmp.Or(tr.Label, tr.TraceKey), tr.Status)
+			if tr.StatusLine != "" {
+				line += " (" + tr.StatusLine + ")"
+			}
+			b.WriteString(line + "\n")
+		}
+	}
 	if len(item.Facts) > 0 {
 		b.WriteString("\n**Verified facts:**\n")
 		for _, f := range item.Facts {
@@ -275,7 +285,14 @@ func (e *Engine) execBriefingOpenThread(item *BriefingItem, chID, cleanNote stri
 		topicID = created.ID
 		_ = e.seedBriefingContextOnTopic(*ch, topicID, item)
 	}
-	e.bindNarrowKeysToTopic(topicID, []string{item.TraceKey, item.Subject}, item.Bindings)
+	extraKeys := append([]string{item.TraceKey, item.Subject}, item.EntityKeys...)
+	for _, tr := range item.Tracks {
+		if tr.TraceKey != "" {
+			extraKeys = appendUniqueString(extraKeys, tr.TraceKey)
+		}
+		extraKeys = append(extraKeys, tr.EntityKeys...)
+	}
+	e.bindNarrowKeysToTopic(topicID, extraKeys, item.Bindings)
 	_ = e.PromoteBriefingSessionsToTopic(item.ID, topicID, "open_thread")
 	_ = e.store.LinkBriefingTopic(item.ID, topicID)
 	updated, uErr := e.store.UpdateBriefingFromTriage(item.ID, BriefingUpdatePatch{

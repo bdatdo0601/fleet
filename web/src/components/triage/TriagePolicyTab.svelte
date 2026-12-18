@@ -6,6 +6,7 @@
   import { appStore } from "../../lib/stores/app.svelte";
   import { fetchTriagePromptPreview } from "../../lib/triageRulesApi";
   import type {
+    BriefingGroupingConfig,
     EventTriageConfig,
     SettleTierConfig,
     TriageSystemPromptPreview,
@@ -14,6 +15,7 @@
   import AlertBanner from "../ui/AlertBanner.svelte";
   import Card from "../ui/Card.svelte";
   import EmptyState from "../ui/EmptyState.svelte";
+  import TriageGroupingSection from "./TriageGroupingSection.svelte";
 
   interface Props {
     refreshNonce?: number;
@@ -60,6 +62,7 @@
   let ttlAgent = $state(12);
   let ttlOther = $state(24);
   let settleTiers = $state<SettleTierConfig[]>([]);
+  let grouping = $state<BriefingGroupingConfig>({});
   let initialized = false;
 
   function normalizeCompactionMode(v?: string) {
@@ -95,6 +98,7 @@
     ttlAgent = ttls.agent ?? 12;
     ttlOther = ttls.other ?? 24;
     settleTiers = Array.isArray(t.settle_tiers) ? t.settle_tiers.map((s) => ({ ...s })) : [];
+    grouping = t.grouping ? { ...t.grouping } : {};
   }
 
   function applyConfig(cfg: AssistantConfig) {
@@ -181,6 +185,10 @@
       digest_retention_days: clampInt(digestRetention, 1, 30),
       briefing_retention_days: clampInt(briefingRetention, 1, 30),
       triage_instructions: triageInstructions,
+      grouping: {
+        ...grouping,
+        grouping_instructions: (grouping.grouping_instructions ?? "").trim(),
+      },
     };
   }
 
@@ -426,6 +434,14 @@
         <pre class="m-0 p-3 rounded-[8px] border border-border-subtle bg-code-bg font-mono text-[11px] leading-[1.45] whitespace-pre-wrap overflow-x-auto max-h-[340px] overflow-y-auto">{promptPreview.system_prompt}</pre>
       {/if}
     </Card>
+
+    <TriageGroupingSection
+      {grouping}
+      {refreshNonce}
+      onChange={(next) => {
+        grouping = next;
+      }}
+    />
 
     <div class="flex justify-end">
       <button type="submit" class="btn btn-primary" disabled={saving}>

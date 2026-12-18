@@ -333,7 +333,9 @@ func (h *Hub) recordSessionEventAndWatchesLocked(
 		OldState: prevState, NewState: row.state,
 		CloseReason: row.closeReason, StateChanged: true, PendingAction: sess.PendingAction,
 		Summary: sess.Summary, GitStatus: sess.GitStatus, GitDiffStat: sess.GitDiffStat,
-		LastAssistant: lastAsst, LiveProgress: sess.LiveProgress, ChangedAt: row.stateChangedAt, EventID: eventID,
+		LastAssistant: lastAsst, LiveProgress: sess.LiveProgress,
+		GitRemoteURL: row.gitRemoteURL, ExternalLinks: sess.ExternalLinks,
+		ChangedAt: row.stateChangedAt, EventID: eventID,
 	}
 	triggers, err := h.dispatchWatchesLocked(tx, tr, nowISO)
 	if err != nil {

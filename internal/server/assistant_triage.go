@@ -66,6 +66,7 @@ func registerAssistantTriageAndRuleRoutes(
 	registerTriageRulesRoutes(mux, eng, route)
 	registerTriageDigestsAndLogRoutes(mux, eng, route)
 	registerAssistantBriefingRoutes(mux, eng, route)
+	registerAssistantBriefingTrackRoutes(mux, eng, route)
 	registerAssistantEventTraceRoutes(mux, eng, route)
 }
 

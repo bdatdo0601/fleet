@@ -467,7 +467,9 @@ func (s *Store) GetBriefingItem(id string) (*BriefingItem, error) {
 	if links, lErr := s.ListLinkedTopicsForBriefings([]string{it.ID}); lErr == nil {
 		it.LinkedTopics = links[it.ID]
 	}
-	return &it, nil
+	hydrated := []BriefingItem{it}
+	s.hydrateBriefingTrackFields(hydrated)
+	return &hydrated[0], nil
 }
 
 // ListBriefingDigests returns the chronological Digest timeline linked to one BriefingItem.
@@ -479,7 +481,8 @@ func (s *Store) ListBriefingDigests(briefingID string) ([]BriefingDigestLink, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(
-		`SELECT bd.briefing_id, bd.digest_id, bd.role, bd.linked_at,
+		`SELECT bd.briefing_id, COALESCE(bd.track_id, ''), bd.digest_id, bd.role, bd.linked_at,
+		        COALESCE(d.category, ''), COALESCE(d.trusted, 1),
 		        COALESCE(d.title, ''), COALESCE(d.summary, ''), COALESCE(d.event_count, 0),
 		        COALESCE(d.triage_outcome, ''), COALESCE(d.triage_actor, ''), COALESCE(d.triage_reason, ''),
 		        COALESCE(d.packet_summary_json, ''), COALESCE(d.created_at, '')
@@ -496,15 +499,18 @@ func (s *Store) ListBriefingDigests(briefingID string) ([]BriefingDigestLink, er
 	out := make([]BriefingDigestLink, 0)
 	for rows.Next() {
 		var link BriefingDigestLink
+		var trustedInt int
 		var summaryJSON string
 		if err := rows.Scan(
-			&link.BriefingID, &link.DigestID, &link.Role, &link.LinkedAt,
+			&link.BriefingID, &link.TrackID, &link.DigestID, &link.Role, &link.LinkedAt,
+			&link.Category, &trustedInt,
 			&link.Title, &link.Summary, &link.EventCount,
 			&link.TriageOutcome, &link.TriageActor, &link.TriageReason,
 			&summaryJSON, &link.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
+		link.Trusted = trustedInt != 0
 		if strings.TrimSpace(summaryJSON) != "" {
 			var ps PacketSummary
 			if json.Unmarshal([]byte(summaryJSON), &ps) == nil && ps.Headline != "" {
@@ -575,6 +581,7 @@ func (s *Store) ListLiveBriefingItems(channelID string) ([]BriefingItem, error) 
 				items[i].LinkedTopics = links[items[i].ID]
 			}
 		}
+		s.hydrateBriefingTrackFields(items)
 	}
 	return items, nil
 }
@@ -593,6 +600,7 @@ func (s *Store) ListRecentlyClearedBriefings(limit int) ([]LiveBriefingClearedIt
 		`SELECT id, category, channel_id, state, headline, resolution_reason, resolved_by, resolved_at
 		 FROM assistant_briefing_items
 		 WHERE state IN ('resolved', 'dismissed', 'expired') AND resolved_at != ''
+		   AND resolution_reason NOT LIKE 'merged_into:%'
 		 ORDER BY resolved_at DESC, id DESC LIMIT ?`,
 		limit,
 	)
@@ -775,6 +783,9 @@ func (s *Store) PruneOldBriefings(now time.Time, retainDays int) (int64, error) 
 	deleted, _ := res.RowsAffected()
 	_, _ = s.db.Exec(`DELETE FROM assistant_briefing_digests WHERE briefing_id NOT IN (SELECT id FROM assistant_briefing_items)`)
 	_, _ = s.db.Exec(`DELETE FROM assistant_briefing_topics WHERE briefing_id NOT IN (SELECT id FROM assistant_briefing_items)`)
+	_, _ = s.db.Exec(`DELETE FROM assistant_briefing_tracks WHERE briefing_id NOT IN (SELECT id FROM assistant_briefing_items)`)
+	_, _ = s.db.Exec(`DELETE FROM assistant_briefing_keys WHERE briefing_id NOT IN (SELECT id FROM assistant_briefing_items)`)
+	_, _ = s.db.Exec(`DELETE FROM assistant_briefing_link_suggestions WHERE source_briefing_id NOT IN (SELECT id FROM assistant_briefing_items) OR target_briefing_id NOT IN (SELECT id FROM assistant_briefing_items)`)
 	return deleted, nil
 }
 

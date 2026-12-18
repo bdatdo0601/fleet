@@ -37,7 +37,7 @@ func (f *Fleet) publishAgentProgress(sess agents.Session) {
 }
 
 func transitionEventPayload(trusted bool, ev agents.StateTransition) map[string]any {
-	return map[string]any{
+	payload := map[string]any{
 		"origin_trusted": trusted,
 		"session_id":     ev.SessionID,
 		"device":         ev.Device,
@@ -57,6 +57,62 @@ func transitionEventPayload(trusted bool, ev agents.StateTransition) map[string]
 		"last_assistant": ev.LastAssistant,
 		"live_progress":  ev.LiveProgress,
 	}
+	if strings.TrimSpace(ev.GitRemoteURL) != "" {
+		payload["git_remote_url"] = ev.GitRemoteURL
+	}
+	return payload
+}
+
+func extractSinglePRFromLinks(links []events.EventLink) (prRepo, prNum string) {
+	seen := ""
+	for _, l := range links {
+		idx := strings.Index(l.URL, "/pull/")
+		if idx < 0 {
+			continue
+		}
+		rest := l.URL[idx+len("/pull/"):]
+		var digits strings.Builder
+		for i := 0; i < len(rest); i++ {
+			if rest[i] < '0' || rest[i] > '9' {
+				break
+			}
+			digits.WriteByte(rest[i])
+		}
+		num := digits.String()
+		if num == "" {
+			continue
+		}
+		if seen == "" {
+			seen = num
+			if prRepo == "" {
+				prRepo = agents.CanonicalRepoFromRemoteURL(l.URL[:idx])
+			}
+		} else if seen != num {
+			return "", ""
+		}
+	}
+	return prRepo, seen
+}
+
+func buildAgentEventEntityAndLinks(
+	sessionID, rawRepo, gitRemoteURL, branch, device, harness, state, oldState string,
+	existingLinks []events.EventLink,
+	extraText string,
+) (*events.EventEntity, []events.EventLink) {
+	links := events.MergeLinks(5, existingLinks, agents.ExtractPRLinksFromText(extraText))
+	prRepo, prNum := extractSinglePRFromLinks(links)
+	canonRepo := cmp.Or(agents.CanonicalRepoFromRemoteURL(gitRemoteURL), prRepo, strings.TrimSpace(rawRepo))
+	ent := &events.EventEntity{
+		SessionID: strings.TrimSpace(sessionID),
+		Repo:      canonRepo,
+		Branch:    strings.TrimSpace(branch),
+		PRNumber:  prNum,
+		Device:    strings.TrimSpace(device),
+		Harness:   strings.TrimSpace(harness),
+		State:     strings.TrimSpace(state),
+		OldState:  strings.TrimSpace(oldState),
+	}
+	return ent, links
 }
 
 func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
@@ -90,6 +146,10 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 	payload := transitionEventPayload(isTrustedAdminDevice(f.Registry, ev.Device), ev)
 	payload["title"] = ev.Title
 	payload["changed_at"] = ev.ChangedAt
+	entity, links := buildAgentEventEntityAndLinks(
+		ev.SessionID, ev.Repo, ev.GitRemoteURL, ev.Branch, ev.Device, ev.Harness, ev.NewState, ev.OldState,
+		ev.ExternalLinks, ev.Summary+"\n"+ev.LastAssistant,
+	)
 	_, _, _ = f.Events.Publish(events.Event{
 		Type:      "agent.transition",
 		Severity:  sev,
@@ -99,6 +159,8 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 		DedupeKey: fmt.Sprintf("tr:%s:%s:%s:%d", ev.SessionID, ev.NewState, ev.ChangedAt, time.Now().UTC().UnixNano()),
 		Title:     fmt.Sprintf("Agent %s: %s", label, ev.NewState),
 		Summary:   summary,
+		Links:     links,
+		Entity:    entity,
 		Payload:   payload,
 	})
 }
@@ -160,6 +222,10 @@ func (f *Fleet) publishAssistantWatch(w agents.Watch, ev agents.StateTransition)
 	if w.TopicID != "" {
 		payload["topic_id"] = w.TopicID
 	}
+	entity, links := buildAgentEventEntityAndLinks(
+		ev.SessionID, ev.Repo, ev.GitRemoteURL, ev.Branch, ev.Device, ev.Harness, ev.NewState, ev.OldState,
+		ev.ExternalLinks, ev.Summary+"\n"+ev.LastAssistant,
+	)
 	_, _, _ = f.Events.Publish(events.Event{
 		Type:        "agent.watch",
 		Severity:    sev,
@@ -170,6 +236,8 @@ func (f *Fleet) publishAssistantWatch(w agents.Watch, ev agents.StateTransition)
 		DedupeKey:   fmt.Sprintf("watch:%s:%s:%d", w.ID, ev.NewState, time.Now().UTC().UnixNano()),
 		Title:       fmt.Sprintf("Watched agent %s: %s", label, ev.NewState),
 		Summary:     fmt.Sprintf("Watched %s session %s (%s on %s) transitioned to %s.", ev.Harness, label, ev.SessionID, ev.Device, ev.NewState),
+		Links:       links,
+		Entity:      entity,
 		Payload:     payload,
 	})
 }
