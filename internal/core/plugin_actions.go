@@ -56,11 +56,8 @@ func (f *Fleet) handlePluginSpawnAction(ctx context.Context, inst plugins.Instal
 		return
 	}
 	spawnLinks := append([]events.EventLink(nil), ev.Links...)
-	if u := strings.TrimSpace(spec.Meta["permalink"]); u != "" {
+	if u := cmp.Or(strings.TrimSpace(spec.Meta["permalink"]), strings.TrimSpace(spec.Meta["channel_url"])); u != "" {
 		spawnLinks = append(spawnLinks, events.EventLink{Rel: "source", URL: u})
-	}
-	if u := strings.TrimSpace(spec.Meta["channel_url"]); u != "" {
-		spawnLinks = append(spawnLinks, events.EventLink{Rel: "thread", URL: u})
 	}
 	normEv := ev
 	normEv.Links = spawnLinks

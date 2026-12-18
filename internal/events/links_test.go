@@ -182,4 +182,40 @@ func TestNormalizeAndMergeEventLinksAndSQLiteRoundTrip(t *testing.T) {
 	if evLinkOnly.URL != "https://mail.google.com/mail/u/user@example.com/#all/18f3a9c" {
 		t.Fatalf("expected top-level URL backfilled from links[0], got %q", evLinkOnly.URL)
 	}
+
+	slackWithPermalink := NormalizeEventLinks(&Event{
+		Type:   "slack.message",
+		Source: "slack:socket:work",
+		URL:    "https://acme.slack.com/archives/C123/p1700000001000100",
+		Links: []EventLink{{
+			Rel:      "source",
+			Provider: "slack",
+			Label:    "Slack #eng",
+			URL:      "https://acme.slack.com/archives/C123/p1700000001000100",
+			AppURLs:  map[string]string{"default": "slack://channel?team=T123&id=C123&message=1700000001.000100"},
+		}},
+		Payload: map[string]any{
+			"permalink": "https://acme.slack.com/archives/C123/p1700000001000100",
+			"conversation": map[string]any{
+				"permalink":   "https://acme.slack.com/archives/C123/p1700000001000100",
+				"channel_url": "https://acme.slack.com/archives/C123",
+			},
+		},
+	})
+	if len(slackWithPermalink) != 1 || slackWithPermalink[0].AppURLs["default"] == "" {
+		t.Fatalf("expected single Slack link preserving app_urls without bare channel duplicate, got %+v", slackWithPermalink)
+	}
+
+	slackChannelOnly := NormalizeEventLinks(&Event{
+		Type:   "slack.message",
+		Source: "slack:socket:work",
+		Payload: map[string]any{
+			"conversation": map[string]any{
+				"channel_url": "https://acme.slack.com/archives/C123",
+			},
+		},
+	})
+	if len(slackChannelOnly) != 1 || slackChannelOnly[0].URL != "https://acme.slack.com/archives/C123" {
+		t.Fatalf("expected channel_url fallback when no url or permalink exists, got %+v", slackChannelOnly)
+	}
 }

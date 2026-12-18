@@ -25,22 +25,23 @@ const digestPacketSelectCols = `
 
 // AppendDigestEventInput holds normalized event attributes appended to a collecting Digest packet.
 type AppendDigestEventInput struct {
-	TraceKey         string
-	Category         string
-	Subject          string
-	SuggestedChannel string
-	Title            string
-	Summary          string
-	Severity         string
-	SessionID        string
-	Repo             string
-	Trusted          bool
-	UntrustedEvents  []UntrustedEventRef
-	Bindings         []TopicBinding
-	ExternalLinks    []events.EventLink
-	SettleTier       SettleTierConfig
-	RawEvent         DigestRawEvent
-	Now              time.Time
+	TraceKey                     string
+	Category                     string
+	Subject                      string
+	SuggestedChannel             string
+	Title                        string
+	Summary                      string
+	Severity                     string
+	SessionID                    string
+	Repo                         string
+	Trusted                      bool
+	PreserveVerifiedSlackAppURLs bool
+	UntrustedEvents              []UntrustedEventRef
+	Bindings                     []TopicBinding
+	ExternalLinks                []events.EventLink
+	SettleTier                   SettleTierConfig
+	RawEvent                     DigestRawEvent
+	Now                          time.Time
 }
 
 func scanDigestPacket(scanner rowScanner) (DigestPacket, error) {
@@ -253,7 +254,7 @@ func appendToExistingDigestPacketTx(tx *sql.Tx, existing DigestPacket, in Append
 	existing.Bindings = mergeDigestBindings(existing.Bindings, in.Bindings)
 	existing.ExternalLinks = events.MergeLinks(maxDigestExternalLinks, append(existing.ExternalLinks, in.ExternalLinks...))
 	if !existing.Trusted {
-		existing.ExternalLinks = events.StripAppURLs(existing.ExternalLinks)
+		existing.ExternalLinks = stripUntrustedAppURLs(existing.ExternalLinks, in.PreserveVerifiedSlackAppURLs)
 	}
 	existing.Severity = higherSeverity(existing.Severity, sev)
 	existing.SessionID = cmp.Or(existing.SessionID, strings.TrimSpace(in.SessionID))

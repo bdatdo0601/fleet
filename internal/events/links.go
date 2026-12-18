@@ -482,7 +482,11 @@ func NormalizeEventLinks(ev *Event) []EventLink {
 			payloadStr(ev.Payload, "permalink"),
 		)
 		if conv, ok := ev.Payload["conversation"].(map[string]any); ok {
-			fallbacks = append(fallbacks, payloadStr(conv, "permalink"), payloadStr(conv, "channel_url"))
+			convPermalink := payloadStr(conv, "permalink")
+			fallbacks = append(fallbacks, convPermalink)
+			if convPermalink == "" && payloadStr(ev.Payload, "permalink") == "" && strings.TrimSpace(ev.URL) == "" {
+				fallbacks = append(fallbacks, payloadStr(conv, "channel_url"))
+			}
 		}
 	}
 	raw = appendFallbackWebLinks(raw, fallbacks, "source")

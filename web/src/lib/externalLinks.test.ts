@@ -1,10 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   decodeExternalLinks,
+  PREFER_NATIVE_APP_KEY,
+  readPreferNativeAppLinks,
   resolveExternalLink,
+  resolveExternalLinks,
   sanitizeExternalAppUrl,
   sanitizeExternalWebUrl,
+  writePreferNativeAppLinks,
 } from './externalLinks';
+
+afterEach(() => {
+  localStorage.removeItem(PREFER_NATIVE_APP_KEY);
+});
 
 describe('externalLinks sanitization', () => {
   it('accepts valid https URLs and rejects unsafe or whitespace URLs', () => {
@@ -94,10 +102,30 @@ describe('externalLinks decoding and platform resolution', () => {
     expect(webFirst?.isNativeApp).toBe(false);
     expect(webFirst?.appHref).toBe('slack://channel?team=T123&id=C123');
 
+    const defaultSlack = resolveExternalLink(slackLink, { platform: 'macos' });
+    expect(defaultSlack?.primaryHref).toBe('slack://channel?team=T123&id=C123');
+    expect(defaultSlack?.isNativeApp).toBe(true);
+    expect(defaultSlack?.webHref).toBe('https://acme.slack.com/archives/C123/p1');
+
     const appFirst = resolveExternalLink(slackLink, { platform: 'macos', preferApp: true });
     expect(appFirst?.primaryHref).toBe('slack://channel?team=T123&id=C123');
     expect(appFirst?.isNativeApp).toBe(true);
     expect(appFirst?.webHref).toBe('https://acme.slack.com/archives/C123/p1');
+
+    const gmailLink = {
+      rel: 'source',
+      provider: 'gmail',
+      label: 'Gmail',
+      url: 'https://mail.google.com/mail/u/0/#all/t1',
+      app_urls: {
+        macos: 'message://%3Cabc%40example.com%3E',
+      },
+    };
+
+    const defaultGmail = resolveExternalLink(gmailLink, { platform: 'macos' });
+    expect(defaultGmail?.primaryHref).toBe('https://mail.google.com/mail/u/0/#all/t1');
+    expect(defaultGmail?.isNativeApp).toBe(false);
+    expect(defaultGmail?.appHref).toBe('message://%3Cabc%40example.com%3E');
 
     const msgLink = {
       rel: 'source',
@@ -116,5 +144,58 @@ describe('externalLinks decoding and platform resolution', () => {
       'sms://+15550100100'
     );
     expect(resolveExternalLink(msgLink, { platform: 'other' })).toBeNull();
+  });
+
+  it('reads and writes tri-state native app link preference', () => {
+    expect(readPreferNativeAppLinks()).toBeUndefined();
+
+    writePreferNativeAppLinks(true);
+    expect(readPreferNativeAppLinks()).toBe(true);
+
+    writePreferNativeAppLinks(false);
+    expect(readPreferNativeAppLinks()).toBe(false);
+
+    writePreferNativeAppLinks(undefined);
+    expect(readPreferNativeAppLinks()).toBeUndefined();
+  });
+
+  it('suppresses duplicate bare Slack channel fallback links when channel is already covered', () => {
+    const resolved = resolveExternalLinks([
+      {
+        rel: 'source',
+        provider: 'slack',
+        label: 'Slack #eng',
+        url: 'https://acme.slack.com/archives/C123/p1',
+        app_urls: { default: 'slack://channel?team=T123&id=C123&message=1700000001.1' },
+      },
+      {
+        rel: 'source',
+        provider: 'slack',
+        label: 'Slack',
+        url: 'https://acme.slack.com/archives/C123',
+      },
+      {
+        rel: 'related',
+        provider: 'slack',
+        label: 'Slack #ops',
+        url: 'https://acme.slack.com/archives/C999',
+      },
+    ]);
+
+    expect(resolved).toHaveLength(2);
+    expect(resolved[0].primaryHref).toBe('slack://channel?team=T123&id=C123&message=1700000001.1');
+    expect(resolved[1].primaryHref).toBe('https://acme.slack.com/archives/C999');
+
+    const standaloneOnly = resolveExternalLinks([
+      {
+        rel: 'source',
+        provider: 'slack',
+        label: 'Slack',
+        url: 'https://acme.slack.com/archives/C123',
+      },
+    ]);
+
+    expect(standaloneOnly).toHaveLength(1);
+    expect(standaloneOnly[0].primaryHref).toBe('https://acme.slack.com/archives/C123');
   });
 });

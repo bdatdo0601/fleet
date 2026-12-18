@@ -23,7 +23,7 @@
   }: Props = $props();
 
   let expanded = $state(false);
-  let storedPreferApp = $state(readPreferNativeAppLinks());
+  let storedPreferApp = $state<boolean | undefined>(readPreferNativeAppLinks());
 
   $effect(() => {
     const onStorage = (ev: StorageEvent) => {

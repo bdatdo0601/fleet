@@ -97,4 +97,47 @@ describe('ExternalLinkChips', () => {
     expect(secondary.getAttribute('target')).toBe('_blank');
     expect(secondary.getAttribute('rel')).toBe('noopener noreferrer');
   });
+
+  it('defaults Slack links to native slack:// app href while keeping Gmail web-first', () => {
+    render(ExternalLinkChips, {
+      props: {
+        links: [
+          {
+            rel: 'source',
+            provider: 'slack',
+            label: 'Slack #eng',
+            url: 'https://acme.slack.com/archives/C123/p1',
+            app_urls: { default: 'slack://channel?team=T123&id=C123&message=1700000001.1' },
+          },
+          {
+            rel: 'source',
+            provider: 'gmail',
+            label: 'Gmail',
+            url: 'https://mail.google.com/mail/u/0/#all/t1',
+            app_urls: { default: 'message://%3Cabc%40example.com%3E' },
+          },
+        ],
+      },
+    });
+
+    const slackPrimary = screen.getByRole('link', { name: /^Slack #eng$/ });
+    expect(slackPrimary.getAttribute('href')).toBe(
+      'slack://channel?team=T123&id=C123&message=1700000001.1'
+    );
+    expect(slackPrimary.getAttribute('target')).toBeNull();
+    expect(slackPrimary.getAttribute('rel')).toBeNull();
+
+    const slackWeb = screen.getByRole('link', { name: 'Slack #eng (Open in browser)' });
+    expect(slackWeb.getAttribute('href')).toBe('https://acme.slack.com/archives/C123/p1');
+    expect(slackWeb.getAttribute('target')).toBe('_blank');
+    expect(slackWeb.getAttribute('rel')).toBe('noopener noreferrer');
+
+    const gmailPrimary = screen.getByRole('link', { name: /^Gmail$/ });
+    expect(gmailPrimary.getAttribute('href')).toBe('https://mail.google.com/mail/u/0/#all/t1');
+    expect(gmailPrimary.getAttribute('target')).toBe('_blank');
+
+    const gmailApp = screen.getByRole('link', { name: 'Gmail (Open in app)' });
+    expect(gmailApp.getAttribute('href')).toBe('message://%3Cabc%40example.com%3E');
+    expect(gmailApp.getAttribute('target')).toBeNull();
+  });
 });
