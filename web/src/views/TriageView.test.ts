@@ -233,4 +233,26 @@ describe('TriageView integration', () => {
     await screen.findByText('PR #99 requires author review');
     await screen.findByText('br-99');
   });
+
+  it('displays visible error banner when triage status reports last_error', async () => {
+    testServer.use(
+      http.get('/v1/assistant/triage/status', () =>
+        HttpResponse.json({
+          enabled: true,
+          ready_count: 2,
+          settling_count: 1,
+          deferred_count: 0,
+          open_count: 0,
+          last_run_at: '2026-12-18T14:00:00Z',
+          last_error: 'assistant API key is not configured',
+        })
+      ),
+      http.get('/v1/assistant/triage/rules', () => HttpResponse.json({ rules: [] })),
+      http.get('/v1/assistant/triage/suggestions', () => HttpResponse.json({ suggestions: [] }))
+    );
+
+    render(TriageView, { props: { subRoute: 'rules' } });
+
+    await screen.findByText(/Last triage sweep error: assistant API key is not configured/);
+  });
 });

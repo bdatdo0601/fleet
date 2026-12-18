@@ -201,6 +201,8 @@
 
   {#if statusError}
     <AlertBanner variant="danger">{statusError}</AlertBanner>
+  {:else if status?.last_error}
+    <AlertBanner variant="danger">Last triage sweep error: {status.last_error}</AlertBanner>
   {/if}
 
   <SubTabs

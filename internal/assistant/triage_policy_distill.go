@@ -188,7 +188,14 @@ func (e *Engine) DistillTriagePolicy(ctx context.Context, trigger string) (Triag
 	if e == nil || e.store == nil {
 		return TriagePolicySummary{}, newErr("assistant store unavailable", http.StatusServiceUnavailable)
 	}
-	cfg := e.Config()
+	cfg, cfgErr := e.resolveRuntimeConfig(ctx)
+	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
+	if cfgErr != nil && strings.TrimSpace(cfg.APIKey) == "" && triageModelNeedsAPIKey(cfg, tCfg) {
+		meta := e.readTriagePolicyMeta()
+		meta.LastError = cfgErr.Error()
+		e.writeTriagePolicyMeta(meta)
+		return TriagePolicySummary{}, cfgErr
+	}
 	if e.llm == nil || (strings.TrimSpace(cfg.APIKey) == "" && !cfg.LocalLLM.Enabled) {
 		return TriagePolicySummary{}, newErr("LLM provider not configured for policy distillation", http.StatusBadRequest)
 	}
@@ -200,7 +207,6 @@ func (e *Engine) DistillTriagePolicy(ctx context.Context, trigger string) (Triag
 		return TriagePolicySummary{}, newErr("assistant vault unavailable", http.StatusServiceUnavailable)
 	}
 
-	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
 	distillEnabled := tCfg.DistillPolicyEnabled == nil || *tCfg.DistillPolicyEnabled
 	model := resolveTriageModel(cfg, tCfg)
 	meta := e.readTriagePolicyMeta()
@@ -303,7 +309,7 @@ func (e *Engine) maybeDistillTriagePolicyAsync(ctx context.Context) {
 	if tCfg.DistillPolicyEnabled != nil && !*tCfg.DistillPolicyEnabled {
 		return
 	}
-	if strings.TrimSpace(cfg.APIKey) == "" && !cfg.LocalLLM.Enabled {
+	if strings.TrimSpace(cfg.APIKey) == "" && strings.TrimSpace(cfg.APIKeyOPRef) == "" && !cfg.LocalLLM.Enabled {
 		return
 	}
 	meta := e.readTriagePolicyMeta()

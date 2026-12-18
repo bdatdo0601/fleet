@@ -439,13 +439,20 @@ func (s *Store) BuildGroupingCalibrationSummary(limit int) (GroupingCalibrationS
 	}
 	rules, _ := s.ListCorrelationRules()
 	lessons, _ := s.ListRecentGroupingLessons(6)
+	if lessons == nil {
+		lessons = []string{}
+	}
+	recentEvs := evs[:min(len(evs), 25)]
+	if recentEvs == nil {
+		recentEvs = []BriefingLinkEvent{}
+	}
 
 	sum := GroupingCalibrationSummary{
 		TotalEvents:      len(evs),
 		BySource:         map[string]int{},
 		Recommendations:  []string{},
 		RecentLessons:    lessons,
-		RecentEvents:     evs[:min(len(evs), 25)],
+		RecentEvents:     recentEvs,
 		ActiveRulesCount: len(rules),
 		ExclusionsCount:  s.CountBriefingExclusions(),
 	}
