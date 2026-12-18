@@ -48,7 +48,7 @@ func (e *Engine) PrepareComposerAction(ctx context.Context, req ActionPrepareReq
 	}
 
 	focused := cmp.Or(strings.TrimSpace(req.FocusedTopicID), strings.TrimSpace(req.TopicID))
-	actx := e.buildActionExtractContext(cfg, *ch, focused, req.Content, req.Timezone)
+	actx := e.buildActionExtractContext(cfg, *ch, focused, req.ReplyToID, req.Content, req.Timezone)
 	args, missing, valErrs := e.extractActionInputs(ctx, cfg, act, actx, req.Args, false)
 	dynOpts := buildActionDynamicOptions(act, actx)
 
@@ -112,7 +112,7 @@ func (e *Engine) ExecuteComposerAction(ctx context.Context, req ActionExecuteReq
 	}
 
 	focused := cmp.Or(strings.TrimSpace(req.FocusedTopicID), strings.TrimSpace(req.TopicID))
-	actx := e.buildActionExtractContext(cfg, *ch, focused, req.Content, req.Timezone)
+	actx := e.buildActionExtractContext(cfg, *ch, focused, req.ReplyToID, req.Content, req.Timezone)
 	args, missing, valErrs := e.extractActionInputs(ctx, cfg, act, actx, req.Args, req.SkipExtract)
 	dynOpts := buildActionDynamicOptions(act, actx)
 

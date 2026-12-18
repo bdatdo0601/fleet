@@ -15,6 +15,7 @@ type ActionTestRequest struct {
 	Utterances     []string `json:"utterances"`
 	Channel        string   `json:"channel,omitempty"`
 	FocusedTopicID string   `json:"focused_topic_id,omitempty"`
+	ReplyToID      int64    `json:"reply_to_id,omitempty"`
 }
 
 // ActionTestResponse summarizes Stage 1 and Stage 2 dry-run results across sample utterances.
@@ -134,7 +135,7 @@ func (e *Engine) TestComposerAction(ctx context.Context, id string, req ActionTe
 	results := make([]ActionTestCaseResult, 0, len(utterances))
 	passedAll := true
 	for _, utt := range utterances {
-		tc := e.evalActionTestCase(ctx, cfg, *ch, act, focused, utt)
+		tc := e.evalActionTestCase(ctx, cfg, *ch, act, focused, req.ReplyToID, utt)
 		if !tc.RetrievedTop || !tc.Stage1Passed || !tc.UICompiled {
 			passedAll = false
 		}
@@ -160,11 +161,12 @@ func sanitizeTestUtterances(raw []string) []string {
 	return out
 }
 
-func (e *Engine) evalActionTestCase(ctx context.Context, cfg Config, ch Channel, act ComposerAction, focused, utt string) ActionTestCaseResult {
+func (e *Engine) evalActionTestCase(ctx context.Context, cfg Config, ch Channel, act ComposerAction, focused string, replyToID int64, utt string) ActionTestCaseResult {
 	assistCtx := e.gatherComposerAssistContext(ctx, cfg, ch, ComposerAssistRequest{
 		Channel:        ch.ID,
 		Draft:          utt,
 		FocusedTopicID: focused,
+		ReplyToID:      replyToID,
 	}, utt)
 	_, retrieved := findCandidateAction(assistCtx.CandidateActions, act.ID)
 	res := ActionTestCaseResult{
@@ -174,7 +176,7 @@ func (e *Engine) evalActionTestCase(ctx context.Context, cfg Config, ch Channel,
 	if retrieved {
 		e.evalActionStage1Decision(ctx, cfg, ch.ID, focused, utt, act.ID, assistCtx.CandidateActions, &res)
 	}
-	extCtx := e.buildActionExtractContext(cfg, ch, focused, utt, "")
+	extCtx := e.buildActionExtractContext(cfg, ch, focused, replyToID, utt, "")
 	extArgs, missing, valErrs := e.extractActionInputs(ctx, cfg, act, extCtx, nil, false)
 	res.ExtractedArgs = extArgs
 	res.MissingFields = missing
