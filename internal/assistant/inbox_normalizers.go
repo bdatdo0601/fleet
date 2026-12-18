@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -168,7 +169,10 @@ func normalizeGenericWebhook(rawBody []byte, headers map[string]string, defaultC
 
 	var payload map[string]any
 	if p, ok := body["payload"].(map[string]any); ok {
-		payload = p
+		payload = maps.Clone(p)
+		delete(payload, "origin_plugin")
+		delete(payload, "stream_source")
+		delete(payload, "pull_plugin")
 	} else {
 		payload = compactGenericPayload(body)
 	}

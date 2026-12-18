@@ -17,20 +17,64 @@ func extractRawEventURL(ev events.Event) string {
 	)
 }
 
+func isBuiltInSlackerStreamEvent(ev events.Event) bool {
+	if ev.Payload == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(strVal(ev.Payload["origin_plugin"])), "slacker") &&
+		strings.TrimSpace(strVal(ev.Payload["stream_source"])) != ""
+}
+
+func stripUntrustedAppURLs(links []events.EventLink, keepSlackerNative bool) []events.EventLink {
+	if !keepSlackerNative {
+		return events.StripAppURLs(links)
+	}
+	if len(links) == 0 {
+		return nil
+	}
+	out := make([]events.EventLink, 0, len(links))
+	for _, l := range links {
+		webURL := events.SanitizeExternalWebURL(l.URL)
+		var keptApp map[string]string
+		if strings.EqualFold(strings.TrimSpace(l.Provider), "slack") && len(l.AppURLs) > 0 {
+			for plat, rawApp := range l.AppURLs {
+				cleanApp := events.SanitizeExternalAppURL(rawApp)
+				if strings.HasPrefix(strings.ToLower(cleanApp), "slack://") {
+					if keptApp == nil {
+						keptApp = make(map[string]string)
+					}
+					keptApp[plat] = cleanApp
+				}
+			}
+		}
+		if webURL == "" && len(keptApp) == 0 {
+			continue
+		}
+		cp := l
+		cp.URL = webURL
+		cp.AppURLs = keptApp
+		out = append(out, cp)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func extractDigestLinksFromEvents(evs []events.Event, trusted bool) []events.EventLink {
 	var collected []events.EventLink
 	for _, ev := range evs {
 		norm := events.NormalizeEventLinks(&ev)
-		if len(norm) > 0 {
-			collected = append(collected, norm...)
+		norm = append(norm, extractPayloadItemLinks(ev.Payload)...)
+		if len(norm) == 0 {
+			continue
 		}
-		collected = append(collected, extractPayloadItemLinks(ev.Payload)...)
+		if !trusted {
+			norm = stripUntrustedAppURLs(norm, isBuiltInSlackerStreamEvent(ev))
+		}
+		collected = append(collected, norm...)
 	}
-	merged := events.MergeLinks(maxDigestExternalLinks, collected)
-	if !trusted {
-		merged = events.StripAppURLs(merged)
-	}
-	return merged
+	return events.MergeLinks(maxDigestExternalLinks, collected)
 }
 
 func extractPayloadItemLinks(payload map[string]any) []events.EventLink {

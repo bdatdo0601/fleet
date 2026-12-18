@@ -165,6 +165,8 @@ func handlePublishEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 			req.Links = events.StripAppURLs(req.Links)
 			if req.Payload != nil {
 				delete(req.Payload, "origin_plugin")
+				delete(req.Payload, "stream_source")
+				delete(req.Payload, "pull_plugin")
 			}
 		}
 		ev, created, err := fleet.Events.Publish(events.Event{

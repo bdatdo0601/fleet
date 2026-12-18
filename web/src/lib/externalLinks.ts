@@ -15,6 +15,7 @@ const MAX_EXTERNAL_LINK_RUNES = 2048;
 const ALLOWED_REL = new Set(['source', 'thread', 'web', 'related']);
 const ALLOWED_PLATFORMS = new Set(['default', 'macos', 'ios', 'android']);
 const SLACK_ALLOWED_HOSTS = new Set(['channel', 'open', 'user']);
+const DEFAULT_PREFER_APP_PROVIDERS = new Set(['slack']);
 
 export interface ExternalLink {
   rel?: string;
@@ -255,22 +256,36 @@ export function readExternalLinksProp(obj: JsonValue | undefined, key = 'externa
 
 export function readPreferNativeAppLinks() {
   try {
-    return (
-      typeof localStorage !== 'undefined' && localStorage.getItem(PREFER_NATIVE_APP_KEY) === '1'
-    );
+    if (typeof localStorage === 'undefined') {
+      return undefined;
+    }
+
+    const raw = localStorage.getItem(PREFER_NATIVE_APP_KEY);
+
+    if (raw === '1') {
+      return true;
+    }
+
+    if (raw === '0') {
+      return false;
+    }
+
+    return undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-export function writePreferNativeAppLinks(prefer: boolean) {
+export function writePreferNativeAppLinks(prefer: boolean | undefined) {
   try {
     if (typeof localStorage === 'undefined') {
       return;
     }
 
-    if (prefer) {
+    if (prefer === true) {
       localStorage.setItem(PREFER_NATIVE_APP_KEY, '1');
+    } else if (prefer === false) {
+      localStorage.setItem(PREFER_NATIVE_APP_KEY, '0');
     } else {
       localStorage.removeItem(PREFER_NATIVE_APP_KEY);
     }
@@ -306,7 +321,6 @@ export function resolveExternalLink(
   opts: { preferApp?: boolean; platform?: ClientPlatform } = {}
 ) {
   const platform = opts.platform ?? detectClientPlatform();
-  const preferApp = opts.preferApp ?? false;
   const webHref = sanitizeExternalWebUrl(link.url);
   const appHref = pickPlatformAppHref(link.app_urls, platform);
 
@@ -315,6 +329,7 @@ export function resolveExternalLink(
   }
 
   const provider = (link.provider || '').trim().toLowerCase() || 'web';
+  const preferApp = opts.preferApp ?? DEFAULT_PREFER_APP_PROVIDERS.has(provider);
   const rel = (link.rel || '').trim().toLowerCase() || 'related';
   const label = (link.label || '').trim().slice(0, 40) || providerShortLabel(provider);
   const useAppPrimary = Boolean(appHref && (preferApp || !webHref));
@@ -330,6 +345,34 @@ export function resolveExternalLink(
     appHref,
     title: useAppPrimary ? `Open in ${providerShortLabel(provider)} app` : webHref,
   } satisfies ResolvedExternalLink;
+}
+
+function parseSlackArchiveUrl(raw: string) {
+  if (!raw) {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+
+    if (host !== 'slack.com' && !host.endsWith('.slack.com')) {
+      return null;
+    }
+
+    const segs = parsed.pathname.split('/').filter(Boolean);
+
+    if (segs.length < 2 || segs[0] !== 'archives') {
+      return null;
+    }
+
+    return {
+      channelKey: `${host}/${segs[1]}`,
+      hasMessage: Boolean(segs[2]),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function resolveExternalLinks(
@@ -350,5 +393,31 @@ export function resolveExternalLinks(
     }
   }
 
-  return out;
+  const coveredSlackChannels = new Set<string>();
+
+  for (const item of out) {
+    if (item.provider !== 'slack') {
+      continue;
+    }
+
+    const parsed = parseSlackArchiveUrl(item.webHref);
+
+    if (parsed && (parsed.hasMessage || Boolean(item.appHref))) {
+      coveredSlackChannels.add(parsed.channelKey);
+    }
+  }
+
+  if (coveredSlackChannels.size === 0) {
+    return out;
+  }
+
+  return out.filter((item) => {
+    if (item.provider !== 'slack' || item.appHref) {
+      return true;
+    }
+
+    const parsed = parseSlackArchiveUrl(item.webHref);
+
+    return !(parsed && !parsed.hasMessage && coveredSlackChannels.has(parsed.channelKey));
+  });
 }
