@@ -433,7 +433,7 @@ func trackKindToCategory(kind, fallback string) string {
 		return "github"
 	case "agent":
 		return "agent"
-	case "slack", "mail", "calendar":
+	case "slack", "mail", "calendar", "rss", "vault":
 		return kind
 	case "incident":
 		return "infra"

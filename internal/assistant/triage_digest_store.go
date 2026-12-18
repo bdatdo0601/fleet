@@ -85,7 +85,7 @@ func insertPacketRawEventTx(tx *sql.Tx, digestID string, re DigestRawEvent) (int
 			severity, trusted, trust_source, evidence_json, payload_excerpt, created_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		digestID, re.RawEventID, re.EventType, re.Source, re.Actor,
-		truncateText(re.Title, 200), truncateText(re.Summary, 400),
+		truncateText(re.Title, 200), truncateText(re.Summary, 1600),
 		events.SanitizeExternalWebURL(re.URL), cmp.Or(re.Severity, "info"),
 		boolToSQLInt(re.Trusted), truncateText(re.TrustSource, 160),
 		encodeEvidence(re.Evidence), re.PayloadExcerpt,
@@ -189,7 +189,7 @@ func createNewDigestPacketTx(tx *sql.Tx, in AppendDigestEventInput, traceKey, ca
 		Subject:          subject,
 		SuggestedChannel: suggestedCh,
 		Title:            truncateText(cmp.Or(strings.TrimSpace(in.Title), in.RawEvent.Title, "Event Packet"), 160),
-		Summary:          truncateText(cmp.Or(strings.TrimSpace(in.Summary), in.RawEvent.Summary), 600),
+		Summary:          truncateText(cmp.Or(strings.TrimSpace(in.Summary), in.RawEvent.Summary), 1200),
 		Severity:         sev,
 		SessionID:        strings.TrimSpace(in.SessionID),
 		Repo:             strings.TrimSpace(in.Repo),
@@ -263,7 +263,7 @@ func appendToExistingDigestPacketTx(tx *sql.Tx, existing DigestPacket, in Append
 		existing.Title = truncateText(strings.TrimSpace(in.Title), 160)
 	}
 	if in.Summary != "" {
-		existing.Summary = truncateText(strings.TrimSpace(in.Summary), 600)
+		existing.Summary = truncateText(strings.TrimSpace(in.Summary), 1200)
 	}
 	if in.SettleTier.DebounceSeconds == 0 || tierID == "immediate" {
 		existing.SettleTier = tierID

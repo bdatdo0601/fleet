@@ -382,7 +382,7 @@ func inferBackfillTrackKind(cat, traceKey string) string {
 		return "ci"
 	case lowCat == "agent" || strings.HasPrefix(lowTrace, "agent:"):
 		return "agent"
-	case lowCat == "slack" || lowCat == "mail" || lowCat == "calendar":
+	case lowCat == "slack" || lowCat == "mail" || lowCat == "calendar" || lowCat == "rss" || lowCat == "vault":
 		return lowCat
 	case lowCat == "infra":
 		return "incident"

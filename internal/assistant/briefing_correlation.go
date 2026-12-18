@@ -234,7 +234,7 @@ func inferTrackKind(pkt DigestPacket, rawEvs []DigestRawEvent, keys []EntityKeyE
 		return "ci"
 	}
 	switch cat {
-	case "slack", "mail", "calendar":
+	case "slack", "mail", "calendar", "rss", "vault":
 		return cat
 	case "infra":
 		return "incident"
@@ -283,6 +283,8 @@ func defaultTrackLabel(pkt DigestPacket, kind, repo, branch string) string {
 			}
 		}
 		return truncateText(cmp.Or(pkt.Title, "Slack"), 80)
+	case "rss":
+		return truncateText(cmp.Or(extractRSSFeedSources(pkt), pkt.Title, "RSS"), 80)
 	default:
 		_ = repo
 		return truncateText(cmp.Or(pkt.Title, pkt.Subject, kind), 80)
@@ -349,6 +351,10 @@ func computePrimaryDomainGroup(tracks []BriefingTrack, fallbackCat, fallbackRepo
 			return cmp.Or(fallbackGroupKey, "slack"), cmp.Or(tr.Label, fallbackGroupLabel, "Slack")
 		case "mail":
 			return "mail", "Mail"
+		case "rss":
+			return cmp.Or(normalizeExplicitGroupKey(fallbackGroupKey), "rss"), cmp.Or(nonGenericGroupLabel(fallbackGroupLabel), "Reading & RSS")
+		case "vault":
+			return "vault", "Vault"
 		case "calendar":
 			return "calendar", "Calendar"
 		case "incident":
@@ -357,7 +363,8 @@ func computePrimaryDomainGroup(tracks []BriefingTrack, fallbackCat, fallbackRepo
 			return "agent", "Agent Sessions"
 		}
 	}
-	return cmp.Or(fallbackGroupKey, fallbackCat, "other"), cmp.Or(fallbackGroupLabel, fallbackSubj, fallbackCat, "Updates")
+	_ = fallbackSubj
+	return cmp.Or(normalizeExplicitGroupKey(fallbackGroupKey), fallbackCat, "other"), cmp.Or(nonGenericGroupLabel(fallbackGroupLabel), deriveCategoryGroupLabel(fallbackCat))
 }
 
 func keyStringSet(keys []EntityKeyEntry) []string {
@@ -750,7 +757,7 @@ func (e *Engine) runJevCorrelationClassifier(
 	if len(byID) == 0 {
 		return "none", nil, 0, 0, nil
 	}
-	instructions := "Select the target briefing ONLY if this event clearly belongs to the exact same deliverable, PR, user request, or incident. Different PRs or unrelated bugs in the same repo must choose new_briefing."
+	instructions := "Select the target briefing ONLY if this event clearly belongs to the exact same deliverable, PR, user request, or incident. Different PRs or unrelated bugs in the same repo must choose new_briefing. Also match an existing rolling digest/feed briefing (e.g. RSS/reading/newsletters) when the incoming event is another update to the same digest stream."
 	if gCfg.GroupingInstructions != "" {
 		instructions += "\nUser instructions: " + gCfg.GroupingInstructions
 	}

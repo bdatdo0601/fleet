@@ -67,6 +67,81 @@ func (e *Engine) applyIntraSweepCorrelation(card *resolvedTriageCard, sweepKeyTo
 	}
 }
 
+func (e *Engine) applyIntraSweepBundle(card *resolvedTriageCard, sweepBundleToBriefing map[string]string, tCfg EventTriageConfig) {
+	if card == nil || card.Decision.TargetBriefingID != "" || len(sweepBundleToBriefing) == 0 {
+		return
+	}
+	bundleKey := strings.ToLower(strings.TrimSpace(card.Decision.BundleKey))
+	if bundleKey == "" {
+		return
+	}
+	act := strings.ToLower(strings.TrimSpace(card.Decision.Action))
+	if act != "create_briefing" && act != "update_briefing" && act != "research_briefing" {
+		return
+	}
+	bid, ok := sweepBundleToBriefing[bundleKey]
+	if !ok || bid == "" {
+		return
+	}
+	brief := e.getLiveBriefingByID(bid)
+	if brief == nil {
+		return
+	}
+	if isBriefingExcludedForPacket(e.store, *brief, keyStringSet(card.Correlation.EntityKeys), card.Packet.TraceKey, card.Correlation.NeverGroupKinds, 0) {
+		return
+	}
+	gCfg := normalizeBriefingGroupingConfig(tCfg.Grouping)
+	if !card.Packet.Trusted && brief.Trusted && gCfg.UntrustedSemanticMode == UntrustedSemanticSuggestOnly {
+		card.Decision.LinkDecision = "suggest"
+		card.Decision.SuggestBriefingID = brief.ID
+		card.Decision.SuggestReason = cmp.Or(card.Decision.SuggestReason, card.Decision.Reason, "Suggested bundle link (untrusted source)")
+		return
+	}
+	card.Decision.TargetBriefingID = brief.ID
+	card.ActiveBrief = brief
+	if act == "create_briefing" {
+		card.Decision.Action = "update_briefing"
+	}
+	card.Correlation.LinkSource = LinkSourceLLM
+	card.Correlation.Confidence = 0.85
+}
+
+func (e *Engine) executeTriageCardsBatch(
+	ctx context.Context,
+	cfg Config,
+	tCfg EventTriageConfig,
+	cards []resolvedTriageCard,
+	candMap map[string]Topic,
+	mode string,
+	force bool,
+	now time.Time,
+	notifyByChannel map[string]*triageChannelNotifySummary,
+	sweepKeyToBriefing map[string]string,
+	sweepBundleToBriefing map[string]string,
+	st *TriageStatus,
+) {
+	_ = mode
+	_ = force
+	nowISO := formatTimerUTC(now.UTC())
+	for i := range cards {
+		card := cards[i]
+		e.applyIntraSweepCorrelation(&card, sweepKeyToBriefing)
+		e.applyIntraSweepBundle(&card, sweepBundleToBriefing, tCfg)
+		e.applySingleTriageCard(ctx, cfg, tCfg, &card, candMap, now, nowISO, notifyByChannel, st)
+		if card.ResultBriefingID != "" {
+			for _, ek := range card.Correlation.EntityKeys {
+				sweepKeyToBriefing[strings.ToLower(ek.Key)] = card.ResultBriefingID
+			}
+			if card.Packet.TraceKey != "" {
+				sweepKeyToBriefing[strings.ToLower(card.Packet.TraceKey)] = card.ResultBriefingID
+			}
+			if bk := strings.ToLower(strings.TrimSpace(card.Decision.BundleKey)); bk != "" && sweepBundleToBriefing != nil && sweepBundleToBriefing[bk] == "" {
+				sweepBundleToBriefing[bk] = card.ResultBriefingID
+			}
+		}
+	}
+}
+
 func (e *Engine) executeTriageDecisions(
 	ctx context.Context,
 	cfg Config,
@@ -78,25 +153,10 @@ func (e *Engine) executeTriageDecisions(
 	now time.Time,
 	st *TriageStatus,
 ) {
-	_ = mode
-	_ = force
-	nowISO := formatTimerUTC(now.UTC())
 	notifyByChannel := make(map[string]*triageChannelNotifySummary)
 	sweepKeyToBriefing := make(map[string]string)
-
-	for i := range cards {
-		card := cards[i]
-		e.applyIntraSweepCorrelation(&card, sweepKeyToBriefing)
-		e.applySingleTriageCard(ctx, cfg, tCfg, &card, candMap, now, nowISO, notifyByChannel, st)
-		if card.ResultBriefingID != "" {
-			for _, ek := range card.Correlation.EntityKeys {
-				sweepKeyToBriefing[strings.ToLower(ek.Key)] = card.ResultBriefingID
-			}
-			if card.Packet.TraceKey != "" {
-				sweepKeyToBriefing[strings.ToLower(card.Packet.TraceKey)] = card.ResultBriefingID
-			}
-		}
-	}
+	sweepBundleToBriefing := make(map[string]string)
+	e.executeTriageCardsBatch(ctx, cfg, tCfg, cards, candMap, mode, force, now, notifyByChannel, sweepKeyToBriefing, sweepBundleToBriefing, st)
 	e.emitRolledUpTriageNotifications(ctx, cfg, notifyByChannel, now)
 	e.PruneLiveBriefingBoard(now)
 }
@@ -330,17 +390,26 @@ func (e *Engine) persistBriefingMutation(
 			role = BriefingDigestRoleResearch
 		}
 		trusted := target.Trusted && pkt.Trusted
+		headlinePatch := strings.TrimSpace(dec.Headline)
+		if headlinePatch == "" && strings.TrimSpace(target.Headline) == "" {
+			headlinePatch = prep.headline
+		}
+		summaryPatch := strings.TrimSpace(dec.Summary)
+		if summaryPatch == "" && strings.TrimSpace(target.Summary) == "" {
+			summaryPatch = cleanEventText(pkt.Summary)
+		}
 		saved, err := e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
 			ChannelID:       chID,
 			Urgency:         prep.urgency,
 			State:           prep.targetState,
 			PriorityScore:   prep.score,
 			PriorityReason:  dec.PriorityReason,
-			Headline:        prep.headline,
-			Summary:         cmp.Or(dec.Summary, pkt.Summary),
+			Headline:        headlinePatch,
+			Summary:         summaryPatch,
 			LiveStatus:      dec.LiveStatus,
 			SuggestedAction: dec.SuggestedAction,
 			Facts:           prep.facts,
+			ReplaceFacts:    dec.ReplaceFacts,
 			OpenLoops:       prep.loops,
 			WatchCondition:  dec.WatchCondition,
 			NextCheckAt:     prep.nextCheckAt,
@@ -351,7 +420,7 @@ func (e *Engine) persistBriefingMutation(
 			Trusted:         &trusted,
 			UntrustedEvents: pkt.UntrustedEvents,
 			Severity:        pkt.Severity,
-			GroupKey:        cmp.Or(dec.GroupKey, target.GroupKey, pkt.TraceKey, pkt.Subject, pkt.Category),
+			GroupKey:        cmp.Or(normalizeExplicitGroupKey(dec.GroupKey), target.GroupKey, derivePacketGroupKey(pkt)),
 			GroupLabel:      cmp.Or(dec.GroupLabel, target.GroupLabel, derivePacketGroupLabel(pkt)),
 		}, pkt.ID, role)
 		return saved, outcome, err
@@ -363,14 +432,14 @@ func (e *Engine) persistBriefingMutation(
 		Subject:         pkt.Subject,
 		Severity:        pkt.Severity,
 		Trusted:         pkt.Trusted,
-		GroupKey:        cmp.Or(dec.GroupKey, pkt.TraceKey, pkt.Subject, pkt.Category),
+		GroupKey:        cmp.Or(normalizeExplicitGroupKey(dec.GroupKey), derivePacketGroupKey(pkt)),
 		GroupLabel:      cmp.Or(dec.GroupLabel, derivePacketGroupLabel(pkt)),
 		State:           prep.targetState,
 		Urgency:         prep.urgency,
 		PriorityScore:   prep.score,
 		PriorityReason:  dec.PriorityReason,
 		Headline:        prep.headline,
-		Summary:         cmp.Or(dec.Summary, pkt.Summary),
+		Summary:         cmp.Or(strings.TrimSpace(dec.Summary), cleanEventText(pkt.Summary)),
 		LiveStatus:      dec.LiveStatus,
 		SuggestedAction: dec.SuggestedAction,
 		Facts:           prep.facts,
@@ -402,6 +471,26 @@ func (e *Engine) executeBriefingMutationCard(
 	pkt := card.Packet
 	dec := card.Decision
 	target := e.findBriefingTargetForCard(*card)
+	if target != nil && card.Correlation.LinkSource != LinkSourceDeterministic && !strings.EqualFold(target.TraceKey, pkt.TraceKey) {
+		if isBriefingExcludedForPacket(e.store, *target, keyStringSet(card.Correlation.EntityKeys), pkt.TraceKey, card.Correlation.NeverGroupKinds, 0) {
+			dec.TargetBriefingID = ""
+			if dec.Action == "update_briefing" {
+				dec.Action = "create_briefing"
+			}
+			target = nil
+			card.Decision = dec
+		} else if gCfg := normalizeBriefingGroupingConfig(tCfg.Grouping); !pkt.Trusted && target.Trusted && gCfg.UntrustedSemanticMode == UntrustedSemanticSuggestOnly {
+			dec.LinkDecision = "suggest"
+			dec.SuggestBriefingID = target.ID
+			dec.SuggestReason = cmp.Or(dec.SuggestReason, dec.Reason, "Suggested semantic link (untrusted source)")
+			dec.TargetBriefingID = ""
+			if dec.Action == "update_briefing" {
+				dec.Action = "create_briefing"
+			}
+			target = nil
+			card.Decision = dec
+		}
+	}
 	prep := prepareBriefingMutation(pkt, dec, tCfg, now)
 	applyAgentBriefingOverrides(pkt, &prep.targetState, &prep.urgency)
 
@@ -416,7 +505,7 @@ func (e *Engine) executeBriefingMutationCard(
 			role = BriefingDigestRoleResearch
 		}
 	}
-	savedBrief = e.syncBriefingTrackAndConsolidation(savedBrief, target, pkt, dec, card.Correlation, role, nowISO)
+	savedBrief = e.syncBriefingTrackAndConsolidation(tCfg, savedBrief, target, pkt, dec, card.Correlation, role, nowISO)
 	card.ResultBriefingID = savedBrief.ID
 	if pkt.SessionID != "" && savedBrief.ID != "" {
 		_ = e.AttachSessionIfUnowned(pkt.SessionID, SessionOwnerKindBriefing, savedBrief.ID, "triage")
@@ -619,7 +708,7 @@ func (e *Engine) executeEscalateTopicCard(
 		if target != nil {
 			role = BriefingDigestRoleUpdated
 		}
-		brief = e.syncBriefingTrackAndConsolidation(brief, target, pkt, dec, card.Correlation, role, nowISO)
+		brief = e.syncBriefingTrackAndConsolidation(tCfg, brief, target, pkt, dec, card.Correlation, role, nowISO)
 		card.ResultBriefingID = brief.ID
 	}
 	if len(card.Correlation.EntityKeys) > 0 {
@@ -785,6 +874,10 @@ func derivePacketGroupLabel(pkt DigestPacket) string {
 			}
 		}
 		return "Slack"
+	case "rss":
+		return "Reading & RSS"
+	case "vault":
+		return "Vault"
 	case "mail":
 		return "Mail"
 	case "calendar":
