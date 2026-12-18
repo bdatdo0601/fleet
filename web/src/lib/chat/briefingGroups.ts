@@ -29,6 +29,8 @@ export {
 export interface BriefingItem {
   digest_id: string;
   category: string;
+  archetype?: string;
+  rolling_key?: string;
   severity: string;
   subject: string;
   title: string;
@@ -162,6 +164,13 @@ function decodeLinkedTopics(raw: JsonValue | undefined) {
   }));
 }
 
+function decodeBriefingStreamMeta(raw: JsonObject) {
+  return {
+    archetype: getStringProp(raw, 'archetype') || undefined,
+    rolling_key: getStringProp(raw, 'rolling_key') || undefined,
+  };
+}
+
 export function decodeBriefingItem(
   raw: JsonObject,
   overrides: Record<string, Partial<BriefingItem> | undefined>
@@ -190,6 +199,7 @@ export function decodeBriefingItem(
   return {
     digest_id: digestId,
     category: norm.category,
+    ...decodeBriefingStreamMeta(raw),
     severity: getStringProp(raw, 'severity'),
     subject: rawSubject,
     title: rawTitle,
@@ -419,6 +429,8 @@ export function liveItemToBriefingItem(item: LiveBriefingItem) {
   return {
     digest_id: resolvedId,
     category: norm.category,
+    archetype: item.archetype || undefined,
+    rolling_key: item.rolling_key || undefined,
     severity: item.severity || 'info',
     subject: textOrEmpty(item.subject),
     title: resolvedTitle,

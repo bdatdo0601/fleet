@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -59,22 +60,24 @@ type EventDecision struct {
 
 // DigestRawEvent represents one raw event linked to a DigestPacket via assistant_digest_events.
 type DigestRawEvent struct {
-	Evidence           *messageEvidence `json:"evidence,omitempty"`
-	DigestID           string           `json:"digest_id"`
-	RawEventID         int64            `json:"raw_event_id"`
-	EventType          string           `json:"event_type"`
-	Source             string           `json:"source"`
-	Actor              string           `json:"actor,omitempty"`
-	Title              string           `json:"title"`
-	Summary            string           `json:"summary,omitempty"`
-	URL                string           `json:"url,omitempty"`
-	Severity           string           `json:"severity"`
-	Trusted            bool             `json:"trusted"`
-	TrustSource        string           `json:"trust_source,omitempty"`
-	PayloadExcerpt     string           `json:"payload_excerpt,omitempty"`
-	CurrentRuleTrusted *bool            `json:"current_rule_trusted,omitempty"`
-	CurrentRuleSource  string           `json:"current_rule_source,omitempty"`
-	CreatedAt          string           `json:"created_at"`
+	Evidence           *messageEvidence         `json:"evidence,omitempty"`
+	Items              []events.EventItem       `json:"items,omitempty"`
+	TriageHints        *events.EventTriageHints `json:"triage_hints,omitempty"`
+	DigestID           string                   `json:"digest_id"`
+	RawEventID         int64                    `json:"raw_event_id"`
+	EventType          string                   `json:"event_type"`
+	Source             string                   `json:"source"`
+	Actor              string                   `json:"actor,omitempty"`
+	Title              string                   `json:"title"`
+	Summary            string                   `json:"summary,omitempty"`
+	URL                string                   `json:"url,omitempty"`
+	Severity           string                   `json:"severity"`
+	Trusted            bool                     `json:"trusted"`
+	TrustSource        string                   `json:"trust_source,omitempty"`
+	PayloadExcerpt     string                   `json:"payload_excerpt,omitempty"`
+	CurrentRuleTrusted *bool                    `json:"current_rule_trusted,omitempty"`
+	CurrentRuleSource  string                   `json:"current_rule_source,omitempty"`
+	CreatedAt          string                   `json:"created_at"`
 }
 
 const eventDecisionsSchema = `
@@ -420,7 +423,7 @@ func (s *Store) ListDigestRawEvents(digestID string) ([]DigestRawEvent, error) {
 		return nil, errors.New("assistant store is closed")
 	}
 	rows, err := s.db.Query(
-		`SELECT digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at, evidence_json, payload_excerpt
+		`SELECT digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at, evidence_json, payload_excerpt, items_json, triage_hints_json
 		 FROM assistant_digest_events WHERE digest_id = ? ORDER BY raw_event_id ASC`,
 		cleanID,
 	)
@@ -430,17 +433,26 @@ func (s *Store) ListDigestRawEvents(digestID string) ([]DigestRawEvent, error) {
 	defer func() { _ = rows.Close() }()
 	out := []DigestRawEvent{}
 	for rows.Next() {
-		var evidenceJSON string
+		var evidenceJSON, itemsJSON, hintsJSON string
 		var r DigestRawEvent
 		var trustedInt int
 		if sErr := rows.Scan(
 			&r.DigestID, &r.RawEventID, &r.EventType, &r.Source, &r.Actor,
-			&r.Title, &r.Summary, &r.URL, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt, &evidenceJSON, &r.PayloadExcerpt,
+			&r.Title, &r.Summary, &r.URL, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt, &evidenceJSON, &r.PayloadExcerpt, &itemsJSON, &hintsJSON,
 		); sErr != nil {
 			return nil, sErr
 		}
 		if evidenceJSON != "" {
 			_ = json.Unmarshal([]byte(evidenceJSON), &r.Evidence)
+		}
+		if itemsJSON != "" && itemsJSON != "[]" {
+			_ = json.Unmarshal([]byte(itemsJSON), &r.Items)
+		}
+		if hintsJSON != "" && hintsJSON != "{}" {
+			var h events.EventTriageHints
+			if json.Unmarshal([]byte(hintsJSON), &h) == nil {
+				r.TriageHints = events.NormalizeEventTriageHints(&h)
+			}
 		}
 		r.Trusted = trustedInt != 0
 		out = append(out, r)

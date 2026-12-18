@@ -267,6 +267,11 @@
             >
               <span class="text-xs text-text-soft">{isExpanded ? "▾" : "▸"}</span>
               <Badge text={det.packet_state} variant={packetBadgeVariant(det)} />
+              {#if det.archetype === "rolling_digest"}
+                <Badge text="Rolling digest" variant="info" />
+              {:else if det.archetype === "ephemeral_alert"}
+                <Badge text="Ephemeral" variant="warn" />
+              {/if}
               {#if det.triage_outcome}
                 <Badge text={det.triage_outcome} variant="info" />
               {/if}
@@ -302,10 +307,19 @@
               <div class="flex flex-wrap gap-3 text-[11px] font-mono text-text-soft">
                 <span>id: {det.id}</span>
                 <span>cat: {det.category}</span>
+                {#if det.archetype}<span>archetype: {det.archetype}</span>{/if}
+                {#if det.rolling_key}<span>rolling: {det.rolling_key}</span>{/if}
                 {#if det.trace_key}<span>trace: {det.trace_key}</span>{/if}
                 {#if det.triage_actor}<span>actor: {det.triage_actor}</span>{/if}
                 {#if det.briefing_id}<span>briefing: {det.briefing_id}</span>{/if}
               </div>
+
+              {#if det.source_signal}
+                <div class="rounded-[6px] border border-border-subtle bg-surface-alt/50 px-2.5 py-1.5 text-[11px] text-text-muted">
+                  <strong class="text-text">Source signal ({det.source_signal.signal_label}):</strong>
+                  {det.source_signal.surfaced} surfaced · {Math.round((det.source_signal.engagement_rate || 0) * 100)}% opened · {det.source_signal.digests_dropped} noise
+                </div>
+              {/if}
 
               {#if det.summary}
                 <p class="m-0 text-text-muted whitespace-pre-wrap break-words">{det.summary}</p>
@@ -328,7 +342,9 @@
               {/if}
 
               {#if det.triage_reason}
-                <div class="text-[11px] text-text-muted">Reason: {det.triage_reason}</div>
+                <div class="rounded-[6px] border border-border-subtle bg-surface-alt/40 px-2.5 py-1.5 text-[11px] text-text-muted">
+                  <strong class="text-text">Triage reasoning:</strong> {det.triage_reason}
+                </div>
               {/if}
 
               {#if det.raw_events && det.raw_events.length > 0}

@@ -549,6 +549,9 @@ func conversationDigestSubject(conv conversationPayload, ev events.Event) string
 }
 
 func inferDigestCategoryFromEvent(evType, current string, ev events.Event) string {
+	if ev.TriageHints != nil && strings.TrimSpace(ev.TriageHints.Category) != "" {
+		return strings.ToLower(strings.TrimSpace(ev.TriageHints.Category))
+	}
 	switch {
 	case strings.HasPrefix(evType, "agent."):
 		return "agent"

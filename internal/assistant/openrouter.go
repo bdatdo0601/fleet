@@ -136,6 +136,10 @@ func (c *openRouterClient) CompleteTextStrict(ctx context.Context, cfg Config, m
 	return c.client().CompleteTextStrict(ctx, toOpenRouterConfig(cfg), model, sysPrompt, userPrompt, maxTokens)
 }
 
+func (c *openRouterClient) CompleteTextJSONSchema(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int, schemaName string, jsonSchema map[string]any) (string, error) {
+	return c.client().CompleteTextJSONSchema(ctx, toOpenRouterConfig(cfg), model, sysPrompt, userPrompt, maxTokens, schemaName, jsonSchema)
+}
+
 func (c *openRouterClient) Decide(ctx context.Context, cfg Config, input string, questions []DecisionQuestion) (map[string]DecisionAnswer, error) {
 	return c.client().Decide(ctx, toOpenRouterConfig(cfg), input, questions)
 }

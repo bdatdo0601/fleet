@@ -226,6 +226,7 @@ func registerTriageDigestsAndLogRoutes(
 		if pkt == nil {
 			return &core.FleetError{Msg: "digest packet not found", Status: http.StatusNotFound}
 		}
+		pkt.SourceSignal = eng.LookupDigestSourceSignal(*pkt)
 		writeJSON(w, http.StatusOK, map[string]any{"digest": pkt})
 		return nil
 	}))
@@ -248,6 +249,36 @@ func registerTriageDigestsAndLogRoutes(
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"decisions": items})
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/triage/intelligence", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		overview, err := eng.GetTriageIntelligenceOverview(queryInt(r, "window_days"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, overview)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/triage/policy/distill", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		summary, err := eng.DistillTriagePolicy(r.Context(), "manual")
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "policy": summary})
+		return nil
+	}))
+	mux.HandleFunc("PUT /v1/assistant/triage/policy/memory", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Markdown string `json:"markdown"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		summary, err := eng.SaveTriagePolicyMarkdown(req.Markdown)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "policy": summary})
 		return nil
 	}))
 }

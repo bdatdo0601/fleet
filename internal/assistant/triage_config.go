@@ -61,6 +61,9 @@ type EventTriageConfig struct {
 	RespectQuietHours     *bool                   `json:"respect_quiet_hours,omitempty"`
 	TriageInstructions    string                  `json:"triage_instructions,omitempty"`
 	SuggestRules          *bool                   `json:"suggest_rules,omitempty"`
+	StructuredOutput      *bool                   `json:"structured_output,omitempty"`
+	DistillPolicyEnabled  *bool                   `json:"distill_policy_enabled,omitempty"`
+	StreamProfiles        []events.StreamProfile  `json:"stream_profiles,omitempty"`
 	FYIttlHoursByCategory map[string]int          `json:"fyi_ttl_hours_by_category,omitempty"`
 	BoardMaxItems         int                     `json:"board_max_items,omitempty"`
 	OverflowMode          string                  `json:"overflow_mode,omitempty"` // collapse_fyi | drop_oldest_fyi
@@ -191,6 +194,8 @@ func DefaultEventTriageConfig() EventTriageConfig {
 		MaxDefers:             DefaultTriageMaxDefers,
 		RespectQuietHours:     &on,
 		SuggestRules:          &off,
+		StructuredOutput:      &on,
+		DistillPolicyEnabled:  &on,
 		FYIttlHoursByCategory: DefaultFYIttlHoursByCategory(),
 		BoardMaxItems:         DefaultTriageBoardMaxItems,
 		OverflowMode:          BoardOverflowCollapseFYI,
@@ -241,13 +246,33 @@ func normalizeFYIttlMap(raw map[string]int) map[string]int {
 	return merged
 }
 
+func normalizeStreamProfilesConfig(raw []events.StreamProfile) []events.StreamProfile {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]events.StreamProfile, 0, len(raw))
+	for _, p := range raw {
+		if strings.TrimSpace(p.Category) == "" && strings.TrimSpace(p.ID) == "" {
+			continue
+		}
+		out = append(out, events.NormalizeStreamProfile(p))
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func normalizeEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 	def := DefaultEventTriageConfig()
 	t.Enabled = cloneBoolPtr(t.Enabled, def.Enabled)
 	t.IngestAuditEvents = cloneBoolPtr(t.IngestAuditEvents, def.IngestAuditEvents)
 	t.RespectQuietHours = cloneBoolPtr(t.RespectQuietHours, def.RespectQuietHours)
 	t.SuggestRules = cloneBoolPtr(t.SuggestRules, def.SuggestRules)
+	t.StructuredOutput = cloneBoolPtr(t.StructuredOutput, def.StructuredOutput)
+	t.DistillPolicyEnabled = cloneBoolPtr(t.DistillPolicyEnabled, def.DistillPolicyEnabled)
 	t.ScheduledFlushEnabled = cloneBoolPtr(t.ScheduledFlushEnabled, def.ScheduledFlushEnabled)
+	t.StreamProfiles = normalizeStreamProfilesConfig(t.StreamProfiles)
 
 	t.SettleTiers = normalizeSettleTiers(t.SettleTiers)
 	if t.MaxPendingPackets <= 0 {
@@ -313,8 +338,11 @@ func normalizeEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 
 func cloneEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 	cp := normalizeEventTriageConfig(t)
-	if len(cp.SettleTiers) > 0 {
+	if cp.SettleTiers != nil {
 		cp.SettleTiers = slices.Clone(cp.SettleTiers)
+	}
+	if len(cp.StreamProfiles) > 0 {
+		cp.StreamProfiles = slices.Clone(cp.StreamProfiles)
 	}
 	if len(cp.FYIttlHoursByCategory) > 0 {
 		cp.FYIttlHoursByCategory = maps.Clone(cp.FYIttlHoursByCategory)

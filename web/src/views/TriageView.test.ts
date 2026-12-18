@@ -150,6 +150,7 @@ describe('TriageView integration', () => {
             {
               id: 42,
               digest_id: 'dg-pkt-1',
+              briefing_id: 'br-99',
               stage: 'triage',
               outcome: 'surfaced',
               actor_type: 'llm',
@@ -158,6 +159,34 @@ describe('TriageView integration', () => {
               created_at: '2026-12-17T12:00:00Z',
             },
           ],
+        })
+      ),
+      http.get('/v1/assistant/triage/intelligence', () =>
+        HttpResponse.json({
+          window_days: 30,
+          distill_enabled: true,
+          structured_output: true,
+          stream_profiles: [
+            {
+              id: 'github',
+              category: 'github',
+              label: 'GitHub',
+              archetype: 'work_item',
+              group_key: 'github',
+              group_label: 'GitHub',
+              track_kind: 'pr',
+              track_badge: 'PR',
+              source: 'builtin',
+            },
+          ],
+          source_signals: [],
+          policy: {
+            path: '_agent/memory/TRIAGE_POLICY.md',
+            markdown: '# Triage Editorial Policy\n',
+            is_scaffold: true,
+            feedback_count: 0,
+            needs_distill: false,
+          },
         })
       )
     );
@@ -196,7 +225,12 @@ describe('TriageView integration', () => {
     await screen.findByText(/VERBATIM PROMPT PREVIEW/);
     cleanup();
 
+    render(TriageView, { props: { subRoute: 'intelligence' } });
+    await screen.findByText('Registered Stream Profiles (1)');
+    cleanup();
+
     render(TriageView, { props: { subRoute: 'decisions' } });
     await screen.findByText('PR #99 requires author review');
+    await screen.findByText('br-99');
   });
 });

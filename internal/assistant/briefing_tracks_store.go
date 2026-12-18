@@ -497,7 +497,13 @@ func (s *Store) hydrateBriefingTrackFields(items []BriefingItem) {
 	sugMap, _ := s.ListPendingSuggestionsForBriefings(ids)
 	for i := range items {
 		id := items[i].ID
-		items[i].Tracks = tracksMap[id]
+		tracks := tracksMap[id]
+		for j := range tracks {
+			if strings.TrimSpace(tracks[j].KindLabel) == "" {
+				tracks[j].KindLabel = TrackKindBadgeLabel(tracks[j].Kind, nil)
+			}
+		}
+		items[i].Tracks = tracks
 		items[i].EntityKeys = keysMap[id]
 		items[i].SuggestedLinks = sugMap[id]
 	}

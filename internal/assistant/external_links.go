@@ -61,11 +61,47 @@ func stripUntrustedAppURLs(links []events.EventLink, keepSlackerNative bool) []e
 	return out
 }
 
+func extractEnvelopeItemLinks(ev events.Event) []events.EventLink {
+	if len(ev.Items) == 0 {
+		return nil
+	}
+	prov := "item"
+	if ev.TriageHints != nil && strings.TrimSpace(ev.TriageHints.Category) != "" {
+		prov = strings.ToLower(strings.TrimSpace(ev.TriageHints.Category))
+	} else if strings.Contains(strings.ToLower(ev.Type), "interest.") || strings.HasPrefix(strings.ToLower(ev.Type), "rss.") {
+		prov = "rss"
+	}
+	var out []events.EventLink
+	for _, it := range ev.Items {
+		rawURL := events.SanitizeExternalWebURL(it.URL)
+		if rawURL == "" {
+			continue
+		}
+		title := cleanEventText(it.Title)
+		src := cleanEventText(it.Source)
+		label := title
+		if src != "" && title != "" {
+			label = src + ": " + title
+		}
+		out = append(out, events.EventLink{
+			Rel:      "article",
+			Provider: prov,
+			Label:    truncateText(cmp.Or(label, src, rawURL), 64),
+			URL:      rawURL,
+		})
+	}
+	return out
+}
+
 func extractDigestLinksFromEvents(evs []events.Event, trusted bool) []events.EventLink {
 	var collected []events.EventLink
 	for _, ev := range evs {
 		norm := events.NormalizeEventLinks(&ev)
-		norm = append(norm, extractPayloadItemLinks(ev.Payload)...)
+		if len(ev.Items) > 0 {
+			norm = append(norm, extractEnvelopeItemLinks(ev)...)
+		} else {
+			norm = append(norm, extractPayloadItemLinks(ev.Payload)...)
+		}
 		if len(norm) == 0 {
 			continue
 		}

@@ -64,24 +64,113 @@ func wrapPromptStr(raw string, untrusted bool) string {
 	return clean
 }
 
+func extractStructuredEventItems(items []events.EventItem, untrusted, fenceContent bool, details map[string]any) {
+	if len(items) == 0 {
+		return
+	}
+	rows := make([]map[string]any, 0, min(len(items), 8))
+	for _, it := range items {
+		row := make(map[string]any)
+		if src := wrapPromptStr(it.Source, untrusted); src != "" {
+			row["source"] = src
+		}
+		if title := cleanEventText(it.Title); title != "" {
+			if fenceContent {
+				row["title"] = fenceUntrustedPromptField(title)
+			} else {
+				row["title"] = title
+			}
+		}
+		if sum := truncateText(cleanEventText(it.Summary), 220); sum != "" {
+			if fenceContent {
+				row["summary"] = fenceUntrustedPromptField(sum)
+			} else {
+				row["summary"] = sum
+			}
+		}
+		if author := wrapPromptStr(it.Author, untrusted); author != "" {
+			row["author"] = author
+		}
+		if len(it.Tags) > 0 {
+			tags := make([]string, 0, min(len(it.Tags), 4))
+			for _, t := range it.Tags {
+				if ct := wrapPromptStr(t, untrusted); ct != "" {
+					tags = appendUniqueString(tags, ct)
+				}
+				if len(tags) >= 4 {
+					break
+				}
+			}
+			if len(tags) > 0 {
+				row["tags"] = tags
+			}
+		}
+		if u := events.SanitizeExternalWebURL(it.URL); u != "" {
+			row["url"] = u
+		}
+		if len(row) > 0 {
+			rows = append(rows, row)
+			if len(rows) >= 8 {
+				break
+			}
+		}
+	}
+	if len(rows) > 0 {
+		details["items"] = rows
+	}
+}
+
+func appendHintsSummaryToDetails(h *events.EventTriageHints, details map[string]any) {
+	if h == nil {
+		return
+	}
+	hintsMap := make(map[string]string)
+	if h.Archetype != "" {
+		hintsMap["archetype"] = h.Archetype
+	}
+	if h.BucketKey != "" {
+		hintsMap["bucket_key"] = h.BucketKey
+	}
+	if h.RollingKey != "" {
+		hintsMap["rolling_key"] = h.RollingKey
+	}
+	if len(hintsMap) > 0 {
+		details["triage_hints"] = hintsMap
+	}
+}
+
 func extractPromptPayloadHighlights(pkt DigestPacket, re DigestRawEvent) map[string]any {
-	if strings.TrimSpace(re.PayloadExcerpt) == "" {
-		return nil
-	}
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(re.PayloadExcerpt), &payload); err != nil || len(payload) == 0 {
-		return nil
-	}
 	untrusted := !re.Trusted
+	forceFenceItems := untrusted || pkt.Archetype == events.ArchetypeRollingDigest || pkt.Category == "rss" || (re.TriageHints != nil && re.TriageHints.ContentTrust == "untrusted")
 	details := make(map[string]any)
 
-	extractRSSPayloadDetails(payload, untrusted, details)
-	extractEmailPayloadDetails(payload, untrusted, details)
-	extractAgentPayloadDetails(payload, untrusted, details)
-	extractGitHubPayloadDetails(payload, untrusted, details)
-	extractConvPayloadDetails(payload, untrusted, details)
+	if len(re.Items) > 0 {
+		extractStructuredEventItems(re.Items, untrusted, forceFenceItems, details)
+	}
+	appendHintsSummaryToDetails(re.TriageHints, details)
 
-	_ = pkt
+	if strings.TrimSpace(re.PayloadExcerpt) != "" {
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(re.PayloadExcerpt), &payload); err == nil && len(payload) > 0 {
+			if len(re.Items) == 0 {
+				extractRSSPayloadDetails(payload, untrusted, details)
+			} else {
+				if rawSources, ok := payload["sources"].([]any); ok && len(rawSources) > 0 {
+					if srcs := extractRSSPayloadSources(rawSources, untrusted); len(srcs) > 0 {
+						details["sources"] = srcs
+					}
+				}
+				if n, ok := payload["newCount"].(float64); ok && n > 0 {
+					details["new_count"] = int(n)
+				}
+			}
+			extractEmailPayloadDetails(payload, untrusted, details)
+			extractAgentPayloadDetails(payload, untrusted, details)
+			extractGitHubPayloadDetails(payload, untrusted, details)
+			extractConvPayloadDetails(payload, untrusted, details)
+		}
+	}
+
 	if len(details) == 0 {
 		return nil
 	}
@@ -318,6 +407,9 @@ func (e *Engine) buildTriageUserContext() map[string]any {
 		if prefs, pErr := v.ReadFile("_agent/memory/STREAM_PREFS.md"); pErr == nil && !isScaffoldOnlyMemory(prefs) {
 			ctxMap["stream_preferences"] = truncateText(strings.TrimSpace(prefs), 1200)
 		}
+		if pol, polErr := v.ReadFile(triagePolicyVaultPath); polErr == nil && !isScaffoldOnlyMemory(pol) {
+			ctxMap["distilled_policy"] = truncateText(strings.TrimSpace(pol), 1600)
+		}
 	}
 	if e.store != nil {
 		if feedback, fErr := e.store.ListRecentBriefingUserFeedback(12); fErr == nil && len(feedback) > 0 {
@@ -546,47 +638,52 @@ func derivePacketGroupKey(pkt DigestPacket) string {
 		}
 		return "github"
 	case "slack":
-		for _, b := range pkt.Bindings {
-			if strings.EqualFold(b.Provider, "slack") && strings.TrimSpace(b.ChannelID) != "" {
-				acct := cmp.Or(strings.ToLower(strings.TrimSpace(b.Account)), "default")
-				return "conv:slack:" + acct + ":" + strings.ToLower(strings.TrimSpace(b.ChannelID))
-			}
-		}
-		if lowT := strings.ToLower(strings.TrimSpace(pkt.TraceKey)); strings.HasPrefix(lowT, "conv:slack:") {
-			parts := strings.Split(lowT, ":")
-			if len(parts) >= 4 {
-				return strings.Join(parts[:4], ":")
-			}
-		}
-		return "slack"
-	case "rss", "mail", "calendar", "vault", "agent", "infra":
-		return cat
+		return slackGroupKeyFromPacket(pkt)
 	default:
-		return cmp.Or(cat, "other")
+		return deriveProfileGroupKey(cat)
 	}
 }
 
-func deriveCategoryGroupLabel(cat string) string {
-	switch strings.ToLower(strings.TrimSpace(cat)) {
-	case "rss":
-		return "Reading & RSS"
-	case "mail":
-		return "Mail"
-	case "calendar":
-		return "Calendar"
-	case "vault":
-		return "Vault"
-	case "agent":
-		return "Agent Sessions"
-	case "infra":
-		return "Infra"
-	case "github":
-		return "GitHub"
-	case "slack":
-		return "Slack"
-	default:
-		return cmp.Or(strings.TrimSpace(cat), "Updates")
+func slackGroupKeyFromPacket(pkt DigestPacket) string {
+	for _, b := range pkt.Bindings {
+		if strings.EqualFold(b.Provider, "slack") && strings.TrimSpace(b.ChannelID) != "" {
+			acct := cmp.Or(strings.ToLower(strings.TrimSpace(b.Account)), "default")
+			return "conv:slack:" + acct + ":" + strings.ToLower(strings.TrimSpace(b.ChannelID))
+		}
 	}
+	if lowT := strings.ToLower(strings.TrimSpace(pkt.TraceKey)); strings.HasPrefix(lowT, "conv:slack:") {
+		parts := strings.Split(lowT, ":")
+		if len(parts) >= 4 {
+			return strings.Join(parts[:4], ":")
+		}
+	}
+	return "slack"
+}
+
+func deriveProfileGroupKey(cat string) string {
+	if clean := strings.ToLower(strings.TrimSpace(cat)); clean != "" {
+		return clean
+	}
+	return "other"
+}
+
+func deriveCategoryGroupLabelWithProfiles(cat string, profiles []events.StreamProfile) string {
+	clean := strings.ToLower(strings.TrimSpace(cat))
+	for _, p := range profiles {
+		if p.Category == clean && strings.TrimSpace(p.GroupLabel) != "" {
+			return p.GroupLabel
+		}
+	}
+	for _, p := range BuiltinStreamProfiles() {
+		if p.Category == clean && strings.TrimSpace(p.GroupLabel) != "" {
+			return p.GroupLabel
+		}
+	}
+	return cmp.Or(strings.TrimSpace(cat), "Updates")
+}
+
+func deriveCategoryGroupLabel(cat string) string {
+	return deriveCategoryGroupLabelWithProfiles(cat, nil)
 }
 
 func nonGenericGroupLabel(raw string) string {

@@ -4,8 +4,8 @@
     dismissBriefingLinkSuggestion,
     formatCollapsedTrackPill,
     formatTrackProvenance,
+    resolveTrackBadgeLabel,
     splitBriefingTrack,
-    trackKindBadgeLabel,
     trackStatusDotClass,
     trackStatusVariant,
   } from "../../lib/chat/briefingTracks";
@@ -100,7 +100,7 @@
 
     try {
       await splitBriefingTrack(briefingId, track.id);
-      appStore.toast(`Split track "${track.label || trackKindBadgeLabel(track.kind)}"`, "ok");
+      appStore.toast(`Split track "${track.label || resolveTrackBadgeLabel(track)}"`, "ok");
       await onChanged?.();
     } catch (err) {
       appStore.toast(readErrorMessage(err), "error");
@@ -118,7 +118,7 @@
         {@const provenance = formatTrackProvenance(track)}
         <span
           class="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full border border-border-subtle bg-surface-alt/70 text-[10.5px] text-text-muted max-w-[190px]"
-          title={`${trackKindBadgeLabel(track.kind)}: ${track.label} (${track.status})${track.status_line ? ` — ${track.status_line}` : ""} [${provenance}]`}
+          title={`${resolveTrackBadgeLabel(track)}: ${track.label} (${track.status})${track.status_line ? ` — ${track.status_line}` : ""} [${provenance}]`}
         >
           <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} aria-hidden="true"></span>
           <span class="truncate">{formatCollapsedTrackPill(track)}</span>
@@ -167,7 +167,7 @@
         <div class="px-2 py-1.5 flex flex-col gap-1 min-w-0">
           <div class="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
             <div class="flex flex-wrap items-center gap-1 min-w-0">
-              <Badge text={trackKindBadgeLabel(track.kind)} variant="neutral" />
+              <Badge text={resolveTrackBadgeLabel(track)} variant="neutral" />
               <span
                 class="font-medium text-text truncate max-w-[240px]"
                 title={`${track.label} · linked via ${provenance}`}

@@ -527,6 +527,7 @@ func (e *Engine) buildStage2PacketView(
 	tCfg EventTriageConfig,
 	item stage2LLMRequestPacket,
 	now time.Time,
+	sourceStats []SourceSignalStats,
 ) (stage2LLMRequestPacket, map[string]any) {
 	pkt := item.Packet
 	rawRows, summary, compacted := e.compactDigestPacketOnDemand(ctx, cfg, tCfg, &pkt)
@@ -542,6 +543,15 @@ func (e *Engine) buildStage2PacketView(
 		"default_channel": pkt.SuggestedChannel,
 		"defer_count":     pkt.DeferCount,
 		"max_defers":      tCfg.MaxDefers,
+	}
+	if pkt.Archetype != "" {
+		view["archetype"] = pkt.Archetype
+	}
+	if pkt.RollingKey != "" {
+		view["rolling_key"] = pkt.RollingKey
+	}
+	if sig := lookupPacketSourceSignal(pkt, sourceStats); sig != nil {
+		view["source_signal"] = sig
 	}
 	if compacted && summary != nil {
 		view["packet_summary"] = summary
@@ -569,6 +579,11 @@ func (e *Engine) buildStage2PacketView(
 	if hasActiveTopic {
 		view["active_topic_id"] = item.EvalCtx.Route.Topic.ID
 	}
+	populateStage2CorrelationFields(view, item)
+	return item, view
+}
+
+func populateStage2CorrelationFields(view map[string]any, item stage2LLMRequestPacket) {
 	if item.Correlation.TrackKind != "" {
 		view["track_kind"] = item.Correlation.TrackKind
 	}
@@ -589,7 +604,6 @@ func (e *Engine) buildStage2PacketView(
 	if len(item.Correlation.MergeCandidates) > 0 {
 		view["merge_candidates"] = item.Correlation.MergeCandidates
 	}
-	return item, view
 }
 
 func resolveStage2NonNoiseAction(dec *triageDecisionItem, item stage2LLMRequestPacket) {

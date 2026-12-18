@@ -33,6 +33,7 @@ const (
 	metaKeySchemaV3TriageSplit     = "schema_v3_triage_briefing_split"
 	metaKeyClearBuiltinTriageRules = "clear_builtin_triage_rules_v1"
 	metaKeySchemaV5BriefingTracks  = "schema_v5_briefing_tracks"
+	metaKeySchemaV6StreamProfiles  = "schema_v6_stream_profiles"
 )
 
 const triageAndBriefingSchema = `
@@ -40,6 +41,8 @@ CREATE TABLE IF NOT EXISTS assistant_digests (
   id                  TEXT PRIMARY KEY,
   trace_key           TEXT NOT NULL DEFAULT '',
   category            TEXT NOT NULL DEFAULT 'other',
+  archetype           TEXT NOT NULL DEFAULT '',
+  rolling_key         TEXT NOT NULL DEFAULT '',
   subject             TEXT NOT NULL DEFAULT '',
   suggested_channel   TEXT NOT NULL DEFAULT 'general',
   title               TEXT NOT NULL DEFAULT '',
@@ -92,9 +95,11 @@ CREATE TABLE IF NOT EXISTS assistant_digest_events (
   severity        TEXT NOT NULL DEFAULT 'info',
   trusted         INTEGER NOT NULL DEFAULT 1,
   trust_source    TEXT NOT NULL DEFAULT '',
-  evidence_json   TEXT NOT NULL DEFAULT '',
-  payload_excerpt TEXT NOT NULL DEFAULT '',
-  created_at      TEXT NOT NULL,
+  evidence_json     TEXT NOT NULL DEFAULT '',
+  payload_excerpt   TEXT NOT NULL DEFAULT '',
+  items_json        TEXT NOT NULL DEFAULT '[]',
+  triage_hints_json TEXT NOT NULL DEFAULT '{}',
+  created_at        TEXT NOT NULL,
   PRIMARY KEY (digest_id, raw_event_id)
 );
 CREATE INDEX IF NOT EXISTS idx_digest_events_raw
@@ -105,6 +110,8 @@ CREATE TABLE IF NOT EXISTS assistant_briefing_items (
   channel_id          TEXT NOT NULL DEFAULT 'general',
   trace_key           TEXT NOT NULL DEFAULT '',
   category            TEXT NOT NULL DEFAULT 'other',
+  archetype           TEXT NOT NULL DEFAULT '',
+  rolling_key         TEXT NOT NULL DEFAULT '',
   subject             TEXT NOT NULL DEFAULT '',
   severity            TEXT NOT NULL DEFAULT 'info',
   trusted             INTEGER NOT NULL DEFAULT 1,
@@ -340,6 +347,11 @@ func migrateV3TriageBriefingReset(db *sql.DB) error {
 	}); err != nil {
 		return err
 	}
+	if err := runOnceMetaMigration(db, metaKeySchemaV6StreamProfiles, func() error {
+		return migrateV6StreamProfilesTx(db)
+	}); err != nil {
+		return err
+	}
 	return runOnceMetaMigration(db, metaKeyCleanHarnessTopicModels, func() error {
 		if _, err := db.Exec(`UPDATE assistant_topics SET model = '' WHERE LOWER(TRIM(model)) IN ('claude', 'codex', 'agy', 'antigravity')`); err != nil {
 			return err
@@ -368,6 +380,29 @@ func columnExistsInTable(db *sql.DB, table, column string) (bool, error) {
 		}
 	}
 	return false, rows.Err()
+}
+
+func migrateV6StreamProfilesTx(db *sql.DB) error {
+	for _, spec := range []struct{ table, col, def string }{
+		{"assistant_digests", "archetype", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digests", "rolling_key", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digest_events", "items_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_digest_events", "triage_hints_json", "TEXT NOT NULL DEFAULT '{}'"},
+		{"assistant_briefing_items", "archetype", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "rolling_key", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		hasCol, err := columnExistsInTable(db, spec.table, spec.col)
+		if err != nil {
+			return err
+		}
+		if hasCol {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + spec.table + ` ADD COLUMN ` + spec.col + ` ` + spec.def); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func inferBackfillTrackKind(cat, traceKey string) string {

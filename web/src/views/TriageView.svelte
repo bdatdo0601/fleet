@@ -3,6 +3,7 @@
   import Badge from "../components/Badge.svelte";
   import TriageDecisionsTab from "../components/triage/TriageDecisionsTab.svelte";
   import TriageDigestsTab from "../components/triage/TriageDigestsTab.svelte";
+  import TriageIntelligenceTab from "../components/triage/TriageIntelligenceTab.svelte";
   import TriagePolicyTab from "../components/triage/TriagePolicyTab.svelte";
   import TriageRulesTab from "../components/triage/TriageRulesTab.svelte";
   import AlertBanner from "../components/ui/AlertBanner.svelte";
@@ -29,7 +30,7 @@
     hashPrefix = "#agent/triage",
   }: Props = $props();
 
-  type TriageTabId = "rules" | "digests" | "policy" | "decisions";
+  type TriageTabId = "rules" | "digests" | "policy" | "intelligence" | "decisions";
 
   const activeSub = $derived((subRoute || "").trim());
 
@@ -48,6 +49,10 @@
       return makeParsedTab("policy");
     }
 
+    if (clean === "intelligence" || clean.startsWith("intelligence/")) {
+      return makeParsedTab("intelligence");
+    }
+
     if (clean === "decisions" || clean.startsWith("decisions/")) {
       return makeParsedTab("decisions");
     }
@@ -59,6 +64,7 @@
     { id: "rules", label: "Rules" },
     { id: "digests", label: "Digests & Queue" },
     { id: "policy", label: "Policy & Prompt" },
+    { id: "intelligence", label: "Streams & Learning" },
     { id: "decisions", label: "Decision Log" },
   ];
 
@@ -216,6 +222,15 @@
     />
   {:else if parsed.tab === "policy"}
     <TriagePolicyTab {refreshNonce} onSaved={() => void loadStatus()} />
+  {:else if parsed.tab === "intelligence"}
+    <TriageIntelligenceTab
+      {refreshNonce}
+      onNavigate={doNavigate}
+      onChanged={() => {
+        void loadStatus();
+        refreshNonce += 1;
+      }}
+    />
   {:else if parsed.tab === "decisions"}
     <TriageDecisionsTab {refreshNonce} onNavigate={doNavigate} />
   {:else}

@@ -124,6 +124,20 @@ function normalizeRssGroupFields(
   };
 }
 
+function hasCanonicalBackendGroup(category: string, groupKey: string, groupLabel: string) {
+  if (isGenericGroupValue(groupKey) || isGenericGroupValue(groupLabel)) {
+    return false;
+  }
+
+  const kLow = groupKey.toLowerCase();
+
+  if (kLow.startsWith('bigboi.') || kLow.startsWith('interest:') || kLow.startsWith('conv:')) {
+    return false;
+  }
+
+  return groupLabel.toLowerCase() !== category.toLowerCase();
+}
+
 export function normalizeGroupFields(raw: {
   category: string;
   title: string;
@@ -147,6 +161,10 @@ export function normalizeGroupFields(raw: {
       groupKey: 'inbox_review',
       groupLabel: 'Inbox Review',
     };
+  }
+
+  if (hasCanonicalBackendGroup(category, groupKey, groupLabel)) {
+    return { category, groupKey, groupLabel };
   }
 
   if (isSlackItem(raw.title, subjectLower, groupKey.toLowerCase())) {

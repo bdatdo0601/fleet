@@ -82,6 +82,8 @@ type DigestPacket struct {
 	ID               string              `json:"id"`
 	TraceKey         string              `json:"trace_key,omitempty"`
 	Category         string              `json:"category"`
+	Archetype        string              `json:"archetype,omitempty"`
+	RollingKey       string              `json:"rolling_key,omitempty"`
 	Subject          string              `json:"subject,omitempty"`
 	SuggestedChannel string              `json:"suggested_channel"`
 	Title            string              `json:"title"`
@@ -113,8 +115,9 @@ type DigestPacket struct {
 	CreatedAt        string              `json:"created_at"`
 	UpdatedAt        string              `json:"updated_at"`
 
-	RawEvents  []DigestRawEvent `json:"raw_events,omitempty"`
-	BriefingID string           `json:"briefing_id,omitempty"`
+	RawEvents    []DigestRawEvent   `json:"raw_events,omitempty"`
+	BriefingID   string             `json:"briefing_id,omitempty"`
+	SourceSignal *SourceSignalStats `json:"source_signal,omitempty"`
 }
 
 // IsTrusted reports whether all events in this packet came from trusted sources.
@@ -165,6 +168,8 @@ type BriefingItem struct {
 	ChannelID         string              `json:"channel_id"`
 	TraceKey          string              `json:"trace_key,omitempty"`
 	Category          string              `json:"category"`
+	Archetype         string              `json:"archetype,omitempty"`
+	RollingKey        string              `json:"rolling_key,omitempty"`
 	Subject           string              `json:"subject,omitempty"`
 	Severity          string              `json:"severity"`
 	Trusted           bool                `json:"trusted"`
