@@ -48,8 +48,8 @@ const (
 
 // Triage rule origins and supported actions.
 const (
-	TriageRuleOriginBuiltin = "builtin"
-	TriageRuleOriginUser    = "user"
+	TriageRuleOriginUser  = "user"
+	TriageRuleOriginAgent = "agent"
 
 	TriageRuleActionNoise           = "noise"
 	TriageRuleActionResolveBriefing = "resolve_briefing"
@@ -283,7 +283,7 @@ type TriageRule struct {
 	Position     int                    `json:"position"`
 	Name         string                 `json:"name"`
 	Enabled      bool                   `json:"enabled"`
-	Origin       string                 `json:"origin"` // builtin | user
+	Origin       string                 `json:"origin"` // user | agent
 	MatchExpr    string                 `json:"match_expr"`
 	Action       string                 `json:"action"` // noise | resolve_briefing | surface_briefing | escalate_topic | defer_to_schedule | pass_to_llm
 	ActionParams TriageRuleActionParams `json:"action_params"`

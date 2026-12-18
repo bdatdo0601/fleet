@@ -27,6 +27,20 @@ func (e *Engine) applyTriageRuleToolAction(action string, args map[string]any) (
 		return map[string]any{"status": "deleted", "rule_id": targetID, "rules": rules}, nil
 	case "add_triage_rule", "update_triage_rule":
 		return e.upsertTriageRuleFromToolArgs(action == "update_triage_rule", targetID, args)
+	case "reorder_triage_rules":
+		ids := strSliceArg(args, "rule_ids")
+		if len(ids) == 0 {
+			ids = strSliceArg(args, "ids")
+		}
+		if len(ids) == 0 {
+			return nil, newErr("rule_ids is required for reorder_triage_rules", http.StatusBadRequest)
+		}
+		if err := e.store.ReorderTriageRules(ids); err != nil {
+			return nil, err
+		}
+		rules, _ := e.store.ListTriageRules()
+		e.publishEvent(StreamEvent{Type: "triage_rules_updated", Data: map[string]any{"action": "reordered"}})
+		return map[string]any{"status": "reordered", "rules": rules}, nil
 	default:
 		return nil, newErr("unsupported triage rule action", http.StatusBadRequest)
 	}
@@ -51,7 +65,7 @@ func (e *Engine) upsertTriageRuleFromToolArgs(isUpdate bool, targetID string, ar
 			rule.ID = targetID
 		}
 		rule.Enabled = true
-		rule.Origin = TriageRuleOriginUser
+		rule.Origin = TriageRuleOriginAgent
 	}
 	applyTriageRuleArgFields(&rule, args, time.Now().UTC())
 	saved, err := e.store.UpsertTriageRule(rule)
@@ -80,16 +94,55 @@ func applyTriageRuleArgFields(rule *TriageRule, args map[string]any, now time.Ti
 	} else if _, has := args["enabled"]; has {
 		rule.Enabled = boolArg(args, "enabled")
 	}
+	if _, has := args["position"]; has {
+		if pos := intArg(args, "position", 0); pos > 0 {
+			rule.Position = pos
+		}
+	}
 	if v := strings.TrimSpace(strArg(args, "reason")); v != "" {
 		rule.Reason = v
 	}
-	if ch := normalizeChannelIDValue(strArg(args, "channel_id")); ch != "" {
-		rule.ActionParams.Channel = ch
-	}
+	applyTriageRuleActionParamArgs(&rule.ActionParams, args)
 	if exp := strings.TrimSpace(strArg(args, "expires_at")); exp != "" {
 		rule.ExpiresAt = exp
 	} else if hours := intArg(args, "hours", 0); hours > 0 {
 		rule.ExpiresAt = now.Add(time.Duration(hours) * time.Hour).Format(time.RFC3339)
+	}
+}
+
+func applyTriageRuleActionParamArgs(params *TriageRuleActionParams, args map[string]any) {
+	if params == nil {
+		return
+	}
+	if ch := normalizeChannelIDValue(cmp.Or(strArg(args, "channel_id"), strArg(args, "channel"))); ch != "" {
+		params.Channel = ch
+	}
+	if _, has := args["priority"]; has {
+		params.Priority = intArg(args, "priority", 0)
+	}
+	if v := strings.TrimSpace(strArg(args, "notify_mode")); v != "" {
+		params.NotifyMode = v
+	}
+	if v := strings.TrimSpace(strArg(args, "urgency")); v != "" {
+		params.Urgency = v
+	}
+	if _, has := args["defer_minutes"]; has {
+		params.DeferMinutes = intArg(args, "defer_minutes", 0)
+	}
+	if _, has := args["cannot_mark_noise"]; has {
+		params.CannotMarkNoise = boolArg(args, "cannot_mark_noise")
+	}
+	if v := strings.TrimSpace(strArg(args, "min_urgency")); v != "" {
+		params.MinUrgency = v
+	}
+	if v := strings.TrimSpace(strArg(args, "resolution_reason")); v != "" {
+		params.ResolutionReason = v
+	}
+	if v := strings.TrimSpace(strArg(args, "note")); v != "" {
+		params.Note = v
+	}
+	if v := strings.TrimSpace(strArg(args, "headline")); v != "" {
+		params.Headline = v
 	}
 }
 
@@ -149,11 +202,18 @@ func (e *Engine) execAssistantConfigAlertsTool(ctx context.Context, args map[str
 	if action == "get" {
 		return e.buildAlertsSnapshotResponse(strArg(args, "channel_id")), nil
 	}
+	if action == "simulate_triage_rule" {
+		expr := strings.TrimSpace(cmp.Or(strArg(args, "match_expr"), strArg(args, "match_query")))
+		if expr == "" {
+			return nil, newErr("match_expr is required for simulate_triage_rule", http.StatusBadRequest)
+		}
+		return e.SimulateTriageRule(expr, intArg(args, "limit", 50))
+	}
 	if tctx == nil || !isDirectChatSource(tctx.Source) || isUntrustedEventTurn(tctx) {
 		return nil, newErr("assistant_config_alerts writes are only allowed during trusted direct user chat", http.StatusForbidden)
 	}
 	switch action {
-	case "add_triage_rule", "update_triage_rule", "remove_triage_rule":
+	case "add_triage_rule", "update_triage_rule", "remove_triage_rule", "reorder_triage_rules":
 		return e.applyTriageRuleToolAction(action, args)
 	}
 

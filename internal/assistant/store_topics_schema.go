@@ -4,8 +4,6 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
-
-	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
 const metaKeySchemaV4TopicRearch = "schema_v4_topic_rearch"
@@ -395,9 +393,6 @@ func migrateV4TopicRearchReset(db *sql.DB) error {
 			}
 		}
 		if _, err := tx.Exec(v4TopicTablesSchema); err != nil {
-			return err
-		}
-		if err := syncBuiltinTriageRulesTx(tx, registry.NowISO()); err != nil {
 			return err
 		}
 		return tx.Commit()

@@ -100,11 +100,17 @@ func TestSchemaV4TopicRearchResetMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Remove builtin rule & v4 meta marker to simulate pre-cutover DB upgrade.
-	if _, err := st.db.Exec(`DELETE FROM assistant_triage_rules WHERE id = ?`, "builtin-agent-unowned-briefing"); err != nil {
+	// Seed a legacy builtin rule & delete v4 meta marker to simulate pre-cutover DB upgrade.
+	if _, err := st.db.Exec(
+		`INSERT INTO assistant_triage_rules(id, position, name, enabled, origin, match_expr, action, action_params_json, reason, expires_at, hit_count, last_hit_at, created_at, updated_at)
+		 VALUES ('builtin-agent-unowned-briefing', 25, 'Legacy Builtin', 1, 'builtin', 'type == "agent.watch"', 'surface_briefing', '{}', 'legacy', '', 0, '', '2026-12-16T00:00:00Z', '2026-12-16T00:00:00Z')`,
+	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.db.Exec(`DELETE FROM assistant_meta WHERE key = ?`, metaKeySchemaV4TopicRearch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`DELETE FROM assistant_meta WHERE key = ?`, metaKeyClearBuiltinTriageRules); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -165,8 +171,8 @@ func TestSchemaV4TopicRearchResetMigration(t *testing.T) {
 			sawBuiltin = true
 		}
 	}
-	if !sawUser || !sawBuiltin {
-		t.Fatalf("expected user rule (%v) preserved and builtin rule (%v) synced", sawUser, sawBuiltin)
+	if !sawUser || sawBuiltin {
+		t.Fatalf("expected user rule (%v) preserved and zero builtin rules (%v)", sawUser, sawBuiltin)
 	}
 }
 

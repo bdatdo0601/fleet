@@ -86,6 +86,7 @@ type stage2LLMRequestPacket struct {
 	Packet      DigestPacket
 	Constraints TriageRuleConstraints
 	ActiveBrief *BriefingItem
+	EvalCtx     TriageRuleEvalContext
 }
 
 func triageEnabled(cfg EventsConfig) bool {
@@ -180,18 +181,18 @@ func (e *Engine) findActiveBriefingForPacket(pkt DigestPacket) *BriefingItem {
 }
 
 // tryImmediateStage0Triage evaluates immediate-tier packets against Stage 0 terminal rules synchronously.
-func (e *Engine) tryImmediateStage0Triage(ctx context.Context, pkt DigestPacket, now time.Time) {
+func (e *Engine) tryImmediateStage0Triage(ctx context.Context, pkt DigestPacket, now time.Time) bool {
 	if e == nil || e.store == nil || pkt.ID == "" {
-		return
+		return false
 	}
 	cfg := e.Config()
 	if (cfg.Events.Enabled != nil && !*cfg.Events.Enabled) || !triageEnabled(cfg.Events) {
-		return
+		return false
 	}
 	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
 	rules, err := e.store.ListTriageRules()
 	if err != nil || len(rules) == 0 {
-		return
+		return false
 	}
 	if len(pkt.RawEvents) == 0 {
 		pkt.RawEvents, _ = e.store.ListDigestRawEvents(pkt.ID)
@@ -200,13 +201,13 @@ func (e *Engine) tryImmediateStage0Triage(ctx context.Context, pkt DigestPacket,
 	evalCtx := e.buildTriageEvalContext(pkt)
 	termRule, _ := EvaluateTriageRulesForPacketWithContext(rules, pkt, pkt.RawEvents, e.loadBusEventsForRaw(pkt.RawEvents), activeBrief, evalCtx, now)
 	if termRule == nil {
-		return
+		return false
 	}
 	claimed, ok, cErr := e.store.ClaimSingleDigestPacket(pkt.ID, now)
 	if cErr != nil || !ok {
-		return
+		return false
 	}
-	e.dispatchImmediateStage0Claimed(ctx, cfg, tCfg, rules, claimed, now)
+	return e.dispatchImmediateStage0Claimed(ctx, cfg, tCfg, rules, claimed, now)
 }
 
 func (e *Engine) dispatchImmediateStage0Claimed(
@@ -216,7 +217,7 @@ func (e *Engine) dispatchImmediateStage0Claimed(
 	rules []TriageRule,
 	claimed DigestPacket,
 	now time.Time,
-) {
+) bool {
 	activeBrief := e.findActiveBriefingForPacket(claimed)
 	busMap := e.loadBusEventsForRaw(claimed.RawEvents)
 	evalCtx := e.buildTriageEvalContext(claimed)
@@ -227,7 +228,7 @@ func (e *Engine) dispatchImmediateStage0Claimed(
 	}
 	if termRule == nil {
 		_, _ = e.store.ResetDigestForRetriage(claimed.ID)
-		return
+		return false
 	}
 	dec := buildDecisionFromTerminalRule(*termRule, claimed, activeBrief, tCfg)
 	if dec.Action == "escalate_topic" && evalCtx.Route.Topic != nil {
@@ -248,6 +249,7 @@ func (e *Engine) dispatchImmediateStage0Claimed(
 	st.PendingDigestsCount = e.store.CountPendingDigests()
 	st.OpenCount = e.store.CountActiveBriefingItems("")
 	e.saveTriageStatus(st)
+	return true
 }
 
 // RunTriageSweep claims due Digest packets, executes Stage 0 rules -> Stage 1 compaction -> Stage 2 LLM reasoning, and mutates Briefing & notifications.
@@ -567,6 +569,7 @@ func (e *Engine) evaluateStage0TriageQueue(
 			Packet:      pkt,
 			Constraints: constraints,
 			ActiveBrief: activeBrief,
+			EvalCtx:     evalCtx,
 		})
 	}
 	return stage0Decisions, stage2Queue
@@ -608,6 +611,17 @@ func (e *Engine) buildStage2PacketView(
 	}
 	if len(item.Constraints.MatchedRuleIDs) > 0 {
 		view["constraints"] = item.Constraints
+	}
+	if item.EvalCtx.Owner != nil {
+		view["session_owner_kind"] = item.EvalCtx.Owner.OwnerKind
+		view["session_owner_id"] = item.EvalCtx.Owner.OwnerID
+	}
+	hasActiveTopic := item.EvalCtx.Route.Topic != nil && item.EvalCtx.Route.Topic.Status == TopicStatusOngoing
+	if pkt.SessionID != "" || hasActiveTopic {
+		view["has_active_topic"] = hasActiveTopic
+	}
+	if hasActiveTopic {
+		view["active_topic_id"] = item.EvalCtx.Route.Topic.ID
 	}
 	return item, view
 }
@@ -687,14 +701,25 @@ func buildDeterministicFallbackDecision(item stage2LLMRequestPacket, _ EventTria
 	if item.ActiveBrief != nil {
 		act = "update_briefing"
 	}
-	if sev == "critical" || sev == "error" {
+	lastRaw, _, _ := extractEscalationRawMeta(pkt)
+	switch {
+	case isAgentAlertEventType(lastRaw.EventType):
+		if item.EvalCtx.Route.Topic != nil && item.EvalCtx.Route.Topic.Status == TopicStatusOngoing {
+			act = "escalate_topic"
+			urgency = "action"
+			notify = "urgent"
+		} else {
+			urgency = "action"
+			notify = "notify"
+		}
+	case sev == "critical" || sev == "error":
 		act = "escalate_topic"
 		urgency = "action"
 		notify = "urgent"
 		if sev == "error" {
 			notify = "notify"
 		}
-	} else if sev == "warn" || item.Constraints.MinUrgency == "action" {
+	case sev == "warn" || item.Constraints.MinUrgency == "action":
 		urgency = "action"
 		notify = "notify"
 	}
@@ -712,14 +737,28 @@ func buildDeterministicFallbackDecision(item stage2LLMRequestPacket, _ EventTria
 		ActorType:       ActorTypeSystem,
 		ActorID:         "triage_fallback",
 	}
+	if act == "escalate_topic" && item.EvalCtx.Route.Topic != nil {
+		dec.MatchedTopicID = item.EvalCtx.Route.Topic.ID
+		dec.Channel = item.EvalCtx.Route.Topic.ChannelID
+	}
 	if item.ActiveBrief != nil {
 		dec.TargetBriefingID = item.ActiveBrief.ID
 	}
 	return resolvedTriageCard{
-		Packet:      pkt,
-		Decision:    dec,
-		ActiveBrief: item.ActiveBrief,
-		Channel:     dec.Channel,
+		Packet:       pkt,
+		Decision:     dec,
+		ActiveBrief:  item.ActiveBrief,
+		Channel:      dec.Channel,
+		MatchedTopic: dec.MatchedTopicID,
+	}
+}
+
+func isAgentAlertEventType(eventType string) bool {
+	switch strings.TrimSpace(eventType) {
+	case "agent.handoff", "agent.watch", "agent.waiting_dwell":
+		return true
+	default:
+		return false
 	}
 }
 

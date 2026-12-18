@@ -648,6 +648,50 @@ func (c *fakeServerNodeConn) WriteText(data []byte) error {
 
 func (c *fakeServerNodeConn) Close() error { return nil }
 
+func tryServeMockTriageEscalation(w http.ResponseWriter, bodyBytes []byte) bool {
+	var req struct {
+		Stream   bool `json:"stream"`
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(bodyBytes, &req) != nil || req.Stream {
+		return false
+	}
+	var payload struct {
+		Packets []map[string]any `json:"packets"`
+	}
+	for _, m := range req.Messages {
+		if m.Role == "user" {
+			_ = json.Unmarshal([]byte(m.Content), &payload)
+		}
+	}
+	if len(payload.Packets) == 0 {
+		return false
+	}
+	decs := make([]map[string]any, 0, len(payload.Packets))
+	for _, p := range payload.Packets {
+		did, _ := p["digest_id"].(string)
+		topID, _ := p["active_topic_id"].(string)
+		subj, _ := p["subject"].(string)
+		decs = append(decs, map[string]any{
+			"digest_id":        did,
+			"action":           "escalate_topic",
+			"notify_mode":      "urgent",
+			"channel":          "general",
+			"matched_topic_id": topID,
+			"headline":         subj,
+		})
+	}
+	rawDecs, _ := json.Marshal(map[string]any{"decisions": decs})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"choices": []map[string]any{{"message": map[string]any{"content": string(rawDecs)}}},
+	})
+	return true
+}
+
 func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 	t.Parallel()
 	var step atomic.Int32
@@ -659,6 +703,9 @@ func TestWatchReceiptAndDeregisterWakeup(t *testing.T) {
 			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.1},"idle_status":{"choice":"terminal_complete","probabilities":{"terminal_complete":0.95}}}}`))
 		case "/chat/completions":
 			bodyBytes, _ := io.ReadAll(r.Body)
+			if tryServeMockTriageEscalation(w, bodyBytes) {
+				return
+			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			switch step.Add(1) {
 			case 1:
@@ -827,6 +874,9 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.1},"idle_status":{"choice":"terminal_complete","probabilities":{"terminal_complete":0.95}}}}`))
 		case "/chat/completions":
 			bodyBytes, _ := io.ReadAll(r.Body)
+			if tryServeMockTriageEscalation(w, bodyBytes) {
+				return
+			}
 			if strings.Contains(string(bodyBytes), "office:claude:idle-srv-1") && strings.Contains(string(bodyBytes), "idle") {
 				idleWakeups.Add(1)
 			}
@@ -2826,10 +2876,10 @@ func TestTriageAndEventRulesHTTPRoutes(t *testing.T) {
 		t.Fatalf("POST done action failed: %d %s", st, string(rawDone))
 	}
 
-	// 4. Triage rules CRUD, reorder, reset-builtins, simulate & rule suggestions
+	// 4. Triage rules opt-in start (empty), CRUD, simulate & rule suggestions
 	st, _, rawListRules := doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodGet, "", nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawListRules), "builtin-critical-system") {
-		t.Fatalf("GET /v1/assistant/triage/rules failed: %d %s", st, string(rawListRules))
+	if st != http.StatusOK || strings.Contains(string(rawListRules), "builtin-") || !strings.Contains(string(rawListRules), `"rules":[]`) {
+		t.Fatalf("GET /v1/assistant/triage/rules expected empty opt-in list: %d %s", st, string(rawListRules))
 	}
 	st, _, rawCreateRule := doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodPost, `{"name":"Custom GH","match_expr":"source == \"github\"","action":"noise"}`, nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawCreateRule), `"ok":true`) {
@@ -2841,15 +2891,17 @@ func TestTriageAndEventRulesHTTPRoutes(t *testing.T) {
 	}
 	var simRes struct {
 		MatchCount     int `json:"match_count"`
+		MatchedCount   int `json:"matched_count"`
+		TotalChecked   int `json:"total_checked"`
 		MatchedDigests int `json:"matched_digests"`
 		MatchedEvents  int `json:"matched_events"`
 	}
-	if err := json.Unmarshal(rawRuleSim, &simRes); err != nil || simRes.MatchCount != 3 || simRes.MatchedDigests != 2 || simRes.MatchedEvents != 1 {
+	if err := json.Unmarshal(rawRuleSim, &simRes); err != nil || simRes.MatchCount != 3 || simRes.MatchedCount != 3 || simRes.TotalChecked < 3 || simRes.MatchedDigests != 2 || simRes.MatchedEvents != 1 {
 		t.Fatalf("unexpected rule simulate result: %+v raw=%s", simRes, string(rawRuleSim))
 	}
-	st, _, rawReset := doRawReq(t, srv.URL+"/v1/assistant/triage/rules/reset-builtins", http.MethodPost, `{}`, nil, "")
-	if st != http.StatusOK || !strings.Contains(string(rawReset), "builtin-critical-system") {
-		t.Fatalf("POST /v1/assistant/triage/rules/reset-builtins failed: %d %s", st, string(rawReset))
+	st, _, _ = doRawReq(t, srv.URL+"/v1/assistant/triage/rules/reset-builtins", http.MethodPost, `{}`, nil, "")
+	if st != http.StatusNotFound && st != http.StatusMethodNotAllowed {
+		t.Fatalf("expected removed /v1/assistant/triage/rules/reset-builtins route to fail, got %d", st)
 	}
 	st, _, rawSugs := doRawReq(t, srv.URL+"/v1/assistant/triage/suggestions?status=pending", http.MethodGet, "", nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawSugs), `"suggestions"`) {

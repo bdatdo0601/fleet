@@ -50,9 +50,6 @@ export function createBriefingTestHandlers() {
     http.put('/v1/assistant/triage/rules/reorder', () =>
       HttpResponse.json({ ok: true, rules: [] })
     ),
-    http.post('/v1/assistant/triage/rules/reset-builtins', () =>
-      HttpResponse.json({ ok: true, rules: [] })
-    ),
     http.put('/v1/assistant/triage/rules/:id', async ({ params, request }) => {
       const body = parseJsonObject(await request.text()) ?? {};
 

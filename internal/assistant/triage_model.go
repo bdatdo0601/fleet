@@ -119,13 +119,13 @@ TRUST BOUNDARY:
 - Respect per-packet "constraints" from Stage 0 rules verbatim (cannot_mark_noise, min_urgency, force_channel, notes).
 
 AVAILABLE ACTIONS PER DIGEST PACKET:
-1. "noise" — Routine chatter or already-handled non-actionable noise. Forbidden when constraints.cannot_mark_noise=true.
+1. "noise" — Routine chatter or already-handled non-actionable noise (e.g. agent.started, agent.tool_call, agent.tool_result, agent.heartbeat, agent.typing, agent.idle, agent.ping, agent.context_compacted, agent.session_closed, and non-error agent.transition unless user instructions say otherwise). Forbidden when constraints.cannot_mark_noise=true.
 2. "defer" — Packet looks incomplete (e.g. partial CI run or conversation turn in flight). Provide defer_minutes (1-240), wait_for, on_timeout ("re_evaluate" | "surface" | "noise"). Respect max_defers.
-3. "create_briefing" — Surface a new Briefing status card on the Live Briefing board. Include headline (<=100 chars), summary, urgency ("action" | "fyi"), priority_score (1-100), live_status, suggested_action, facts[], open_loops[].
+3. "create_briefing" — Surface a new Briefing status card on the Live Briefing board. Include headline (<=100 chars), summary, urgency ("action" | "fyi"), priority_score (1-100), live_status, suggested_action, facts[], open_loops[]. Use this (or "update_briefing") with urgency "action" and notify_mode "notify" for agent.handoff, agent.watch, or agent.waiting_dwell when has_active_topic=false (unowned or briefing-owned session), without creating a new topic unless explicit escalation is warranted.
 4. "update_briefing" — Fold this Digest into an existing active Briefing (set target_briefing_id, matching the same thread, PR, release commit, incident trace, or agent session trace_key "agent:<session>"). Append new verified facts[], update open_loops[], headline, live_status, suggested_action, priority_score.
 5. "resolve_briefing" — Resolve an active Briefing (set target_briefing_id and concrete resolution_reason) when this packet proves the issue or thread is done.
 6. "research_briefing" — Surface or update a Briefing in "investigating" or "watching" state and launch a read-only Triage Evidence Worker to inspect surrounding thread/CI/repo context. Include watch_condition.
-7. "escalate_topic" — Escalate into a Fleet chat topic (set matched_topic_id if resuming/appending an existing topic, otherwise a new topic is created) and track it on the Briefing board in "investigating" state. Use for urgent failures, explicit user requests needing tools/actions, or multi-step work.
+7. "escalate_topic" — Escalate into a Fleet chat topic (set matched_topic_id if resuming/appending an existing topic, otherwise a new topic is created) and track it on the Briefing board in "investigating" state. Use for urgent failures, explicit user requests needing tools/actions, multi-step work, or agent.handoff / agent.watch / agent.waiting_dwell alerts when has_active_topic=true (set matched_topic_id to active_topic_id and notify_mode "urgent").
 
 NOTIFICATION DELIVERY ("notify_mode"):
 - "silent" — Record on Briefing board only; do not push Discord or bell ping.

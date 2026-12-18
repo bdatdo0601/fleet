@@ -464,6 +464,8 @@ func (e *Engine) SimulateTriageRule(matchExpr string, limit int) (map[string]any
 		"total_events":    totalEvents,
 		"matched_events":  matchedEvents,
 		"match_count":     matchedDigests + matchedEvents,
+		"matched_count":   matchedDigests + matchedEvents,
+		"total_checked":   len(page.Items) + totalEvents,
 		"samples":         samples,
 	}, nil
 }
