@@ -157,13 +157,14 @@ type PluginStreamSourceConfig struct {
 
 // EventsConfig declares plugin event prefixes, subscriptions, webhook target, and plugin-owned inbox/stream sources.
 type EventsConfig struct {
-	EmitsPrefix   string                     `json:"emits_prefix,omitempty"`
-	Subscribes    []string                   `json:"subscribes,omitempty"`
-	Webhook       string                     `json:"webhook,omitempty"`
-	PushSources   []PluginPushSourceConfig   `json:"push_sources,omitempty"`
-	PullSources   []PluginPullSourceConfig   `json:"pull_sources,omitempty"`
-	StreamSources []PluginStreamSourceConfig `json:"stream_sources,omitempty"`
-	Stream        *events.PluginStreamConfig `json:"stream,omitempty"`
+	EmitsPrefix    string                     `json:"emits_prefix,omitempty"`
+	Subscribes     []string                   `json:"subscribes,omitempty"`
+	Webhook        string                     `json:"webhook,omitempty"`
+	PushSources    []PluginPushSourceConfig   `json:"push_sources,omitempty"`
+	PullSources    []PluginPullSourceConfig   `json:"pull_sources,omitempty"`
+	StreamSources  []PluginStreamSourceConfig `json:"stream_sources,omitempty"`
+	Stream         *events.PluginStreamConfig `json:"stream,omitempty"`
+	StreamProfiles []events.StreamProfile     `json:"stream_profiles,omitempty"`
 }
 
 // PluginPushSourceConfig declares a plugin-owned push webhook source merged into Fleet's inbox.

@@ -1,5 +1,6 @@
 import type { JsonObject } from './decode';
 import type { ExternalLink } from './externalLinks';
+import type { SourceSignalStats, StreamProfile } from './triageIntelligenceApi';
 
 export interface SettleTierConfig {
   id: string;
@@ -26,6 +27,9 @@ export interface EventTriageConfig {
   respect_quiet_hours?: boolean;
   triage_instructions?: string;
   suggest_rules?: boolean;
+  structured_output?: boolean;
+  distill_policy_enabled?: boolean;
+  stream_profiles?: StreamProfile[];
   fyi_ttl_hours_by_category?: Record<string, number>;
   board_max_items?: number;
   overflow_mode?: 'collapse_fyi' | 'drop_oldest_fyi' | '';
@@ -54,6 +58,7 @@ export interface BriefingTrack {
   briefing_id: string;
   trace_key: string;
   kind: string;
+  kind_label?: string;
   label: string;
   status: string;
   status_line?: string;
@@ -191,6 +196,17 @@ export interface DigestRawEvent {
   current_rule_trusted?: boolean;
   current_rule_source?: string;
   evidence?: JsonObject[];
+  items?: Array<{ title?: string; url?: string; source?: string; summary?: string }>;
+  triage_hints?: {
+    category?: string;
+    archetype?: string;
+    bucket_key?: string;
+    bucket_label?: string;
+    rolling_key?: string;
+    track_kind?: string;
+    track_label?: string;
+    content_trust?: string;
+  };
   payload_excerpt?: string;
   created_at?: string;
 }
@@ -199,6 +215,9 @@ export interface DigestPacket {
   id: string;
   trace_key?: string;
   category: string;
+  archetype?: string;
+  rolling_key?: string;
+  source_signal?: SourceSignalStats;
   subject?: string;
   suggested_channel?: string;
   title: string;
@@ -398,6 +417,8 @@ export interface LiveBriefingItem {
   id?: string;
   digest_id: string;
   category: string;
+  archetype?: string;
+  rolling_key?: string;
   severity: string;
   subject?: string;
   trace_key?: string;

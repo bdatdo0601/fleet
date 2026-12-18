@@ -117,6 +117,8 @@ func migrateEventsSchema(db *sql.DB) error {
 		{"visibility", "TEXT NOT NULL DEFAULT ''"},
 		{"entity_json", "TEXT NOT NULL DEFAULT '{}'"},
 		{"trust_json", "TEXT NOT NULL DEFAULT '{}'"},
+		{"items_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"triage_hints_json", "TEXT NOT NULL DEFAULT '{}'"},
 	} {
 		if existing[spec.col] {
 			continue

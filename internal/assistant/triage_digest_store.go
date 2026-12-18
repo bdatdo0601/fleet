@@ -16,7 +16,7 @@ import (
 )
 
 const digestPacketSelectCols = `
-	id, trace_key, category, subject, suggested_channel, title, summary, severity,
+	id, trace_key, category, archetype, rolling_key, subject, suggested_channel, title, summary, severity,
 	session_id, repo, event_count, latest_event_id, trusted, untrusted_events_json,
 	bindings_json, external_links_json, settle_tier, first_event_at, settle_until,
 	packet_state, sealed_at, packet_summary_json, triage_outcome, triage_rule_id,
@@ -27,6 +27,8 @@ const digestPacketSelectCols = `
 type AppendDigestEventInput struct {
 	TraceKey                     string
 	Category                     string
+	Archetype                    string
+	RollingKey                   string
 	Subject                      string
 	SuggestedChannel             string
 	Title                        string
@@ -49,7 +51,7 @@ func scanDigestPacket(scanner rowScanner) (DigestPacket, error) {
 	var trustedInt int
 	var untrustedJSON, bindingsJSON, linksJSON, summaryJSON string
 	err := scanner.Scan(
-		&p.ID, &p.TraceKey, &p.Category, &p.Subject, &p.SuggestedChannel,
+		&p.ID, &p.TraceKey, &p.Category, &p.Archetype, &p.RollingKey, &p.Subject, &p.SuggestedChannel,
 		&p.Title, &p.Summary, &p.Severity, &p.SessionID, &p.Repo,
 		&p.EventCount, &p.LatestEventID, &trustedInt, &untrustedJSON,
 		&bindingsJSON, &linksJSON, &p.SettleTier, &p.FirstEventAt, &p.SettleUntil,
@@ -79,16 +81,21 @@ func insertPacketRawEventTx(tx *sql.Tx, digestID string, re DigestRawEvent) (int
 	if re.RawEventID == 0 {
 		return 0, nil
 	}
+	itemsJSON := marshalDigestJSON(re.Items, "[]")
+	hintsJSON := "{}"
+	if re.TriageHints != nil {
+		hintsJSON = marshalDigestJSON(re.TriageHints, "{}")
+	}
 	res, err := tx.Exec(
 		`INSERT OR IGNORE INTO assistant_digest_events(
 			digest_id, raw_event_id, event_type, source, actor, title, summary, url,
-			severity, trusted, trust_source, evidence_json, payload_excerpt, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			severity, trusted, trust_source, evidence_json, payload_excerpt, items_json, triage_hints_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		digestID, re.RawEventID, re.EventType, re.Source, re.Actor,
 		truncateText(re.Title, 200), truncateText(re.Summary, 1600),
 		events.SanitizeExternalWebURL(re.URL), cmp.Or(re.Severity, "info"),
 		boolToSQLInt(re.Trusted), truncateText(re.TrustSource, 160),
-		encodeEvidence(re.Evidence), re.PayloadExcerpt,
+		encodeEvidence(re.Evidence), re.PayloadExcerpt, itemsJSON, hintsJSON,
 		cmp.Or(re.CreatedAt, registry.NowISO()),
 	)
 	if err != nil {
@@ -186,6 +193,8 @@ func createNewDigestPacketTx(tx *sql.Tx, in AppendDigestEventInput, traceKey, ca
 		ID:               "dg-" + uuid.NewString()[:8],
 		TraceKey:         traceKey,
 		Category:         category,
+		Archetype:        cmp.Or(events.NormalizeArchetype(in.Archetype), MatchStreamProfileByCategory(category, nil).Archetype),
+		RollingKey:       strings.ToLower(strings.TrimSpace(in.RollingKey)),
 		Subject:          subject,
 		SuggestedChannel: suggestedCh,
 		Title:            truncateText(cmp.Or(strings.TrimSpace(in.Title), in.RawEvent.Title, "Event Packet"), 160),
@@ -208,12 +217,12 @@ func createNewDigestPacketTx(tx *sql.Tx, in AppendDigestEventInput, traceKey, ca
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO assistant_digests(
-			id, trace_key, category, subject, suggested_channel, title, summary, severity,
+			id, trace_key, category, archetype, rolling_key, subject, suggested_channel, title, summary, severity,
 			session_id, repo, event_count, latest_event_id, trusted, untrusted_events_json,
 			bindings_json, external_links_json, settle_tier, first_event_at, settle_until,
 			packet_state, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		pkt.ID, pkt.TraceKey, pkt.Category, pkt.Subject, pkt.SuggestedChannel,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		pkt.ID, pkt.TraceKey, pkt.Category, pkt.Archetype, pkt.RollingKey, pkt.Subject, pkt.SuggestedChannel,
 		pkt.Title, pkt.Summary, pkt.Severity, pkt.SessionID, pkt.Repo,
 		pkt.EventCount, pkt.LatestEventID, boolToSQLInt(pkt.Trusted),
 		marshalUntrustedEventsJSON(pkt.UntrustedEvents),
@@ -259,37 +268,29 @@ func appendToExistingDigestPacketTx(tx *sql.Tx, existing DigestPacket, in Append
 	existing.Severity = higherSeverity(existing.Severity, sev)
 	existing.SessionID = cmp.Or(existing.SessionID, strings.TrimSpace(in.SessionID))
 	existing.Repo = cmp.Or(existing.Repo, strings.TrimSpace(in.Repo))
+	if arch := events.NormalizeArchetype(in.Archetype); arch != "" && existing.Archetype == "" {
+		existing.Archetype = arch
+	}
+	if rk := strings.ToLower(strings.TrimSpace(in.RollingKey)); rk != "" && existing.RollingKey == "" {
+		existing.RollingKey = rk
+	}
 	if in.Title != "" && len(in.Title) >= len(existing.Title) {
 		existing.Title = truncateText(strings.TrimSpace(in.Title), 160)
 	}
 	if in.Summary != "" {
 		existing.Summary = truncateText(strings.TrimSpace(in.Summary), 1200)
 	}
-	if in.SettleTier.DebounceSeconds == 0 || tierID == "immediate" {
-		existing.SettleTier = tierID
-		existing.SettleUntil = nowISO
-	} else {
-		candSettle := computeSettleUntilISO(existing.FirstEventAt, nowISO, in.SettleTier.DebounceSeconds, in.SettleTier.MaxWaitSeconds)
-		if existing.EventCount >= maxEvents {
-			candSettle = nowISO
-		}
-		if existing.SettleUntil == "" || candSettle < existing.SettleUntil || existing.SettleTier != "immediate" {
-			existing.SettleUntil = candSettle
-		}
-		if existing.SettleTier == "default" && tierID != "default" {
-			existing.SettleTier = tierID
-		}
-	}
+	updateDigestSettleWindow(&existing, in, maxEvents, tierID, nowISO)
 	existing.UpdatedAt = nowISO
 
 	if _, err := tx.Exec(
 		`UPDATE assistant_digests
-		 SET title = ?, summary = ?, severity = ?, session_id = ?, repo = ?,
+		 SET archetype = ?, rolling_key = ?, title = ?, summary = ?, severity = ?, session_id = ?, repo = ?,
 		     event_count = ?, latest_event_id = ?, trusted = ?, untrusted_events_json = ?,
 		     bindings_json = ?, external_links_json = ?, settle_tier = ?, settle_until = ?,
 		     updated_at = ?
 		 WHERE id = ?`,
-		existing.Title, existing.Summary, existing.Severity, existing.SessionID, existing.Repo,
+		existing.Archetype, existing.RollingKey, existing.Title, existing.Summary, existing.Severity, existing.SessionID, existing.Repo,
 		existing.EventCount, existing.LatestEventID, boolToSQLInt(existing.Trusted),
 		marshalUntrustedEventsJSON(existing.UntrustedEvents),
 		marshalDigestJSON(existing.Bindings, "[]"),
@@ -302,6 +303,24 @@ func appendToExistingDigestPacketTx(tx *sql.Tx, existing DigestPacket, in Append
 		return DigestPacket{}, false, err
 	}
 	return existing, false, nil
+}
+
+func updateDigestSettleWindow(existing *DigestPacket, in AppendDigestEventInput, maxEvents int, tierID, nowISO string) {
+	if in.SettleTier.DebounceSeconds == 0 || tierID == "immediate" {
+		existing.SettleTier = tierID
+		existing.SettleUntil = nowISO
+		return
+	}
+	candSettle := computeSettleUntilISO(existing.FirstEventAt, nowISO, in.SettleTier.DebounceSeconds, in.SettleTier.MaxWaitSeconds)
+	if existing.EventCount >= maxEvents {
+		candSettle = nowISO
+	}
+	if existing.SettleUntil == "" || candSettle < existing.SettleUntil || existing.SettleTier != "immediate" {
+		existing.SettleUntil = candSettle
+	}
+	if existing.SettleTier == "default" && tierID != "default" {
+		existing.SettleTier = tierID
+	}
 }
 
 // ReclaimStuckTriagingDigests returns packets stuck in 'triaging' past maxAge back to 'collecting'.

@@ -134,20 +134,29 @@ func (e *Engine) ExecuteDigestActionWithOptions(ctx context.Context, id string, 
 	cleanNote := strings.TrimSpace(opts.Note)
 	chID := normalizeDigestChannel(cmp.Or(strings.TrimSpace(opts.ChannelID), item.ChannelID))
 
+	var (
+		res    map[string]any
+		actErr error
+	)
 	switch cleanAction {
 	case "done":
-		return e.execBriefingDone(ctx, item, chID, cleanNote, nowISO)
+		res, actErr = e.execBriefingDone(ctx, item, chID, cleanNote, nowISO)
 	case "snooze":
-		return e.execBriefingSnooze(item, opts, now)
+		res, actErr = e.execBriefingSnooze(item, opts, now)
 	case "add_rule":
-		return e.execBriefingAddRule(ctx, item, opts, cleanNote, now, nowISO)
+		res, actErr = e.execBriefingAddRule(ctx, item, opts, cleanNote, now, nowISO)
 	case "open_thread":
-		return e.execBriefingOpenThread(item, chID, cleanNote, opts.ForceNewTopic, nowISO)
+		res, actErr = e.execBriefingOpenThread(item, chID, cleanNote, opts.ForceNewTopic, nowISO)
 	case "investigate":
-		return e.execBriefingInvestigate(ctx, item, chID, cleanNote, nowISO)
+		res, actErr = e.execBriefingInvestigate(ctx, item, chID, cleanNote, nowISO)
 	default:
 		return nil, newErr(fmt.Sprintf("unsupported briefing action %q", opts.Action), http.StatusBadRequest)
 	}
+	if actErr != nil {
+		return nil, actErr
+	}
+	e.maybeDistillTriagePolicyAsync(ctx)
+	return res, nil
 }
 
 func (e *Engine) execBriefingDone(ctx context.Context, item *BriefingItem, chID, cleanNote, nowISO string) (map[string]any, error) {

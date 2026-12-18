@@ -23,6 +23,7 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	if items == nil {
 		items = []BriefingItem{}
 	}
+	hydrateBriefingCanonicalFields(items, e.ResolveStreamProfiles())
 	e.hydrateBriefingAttachedSessions(items)
 	var counts LiveBriefingCounts
 	counts.Total = len(items)

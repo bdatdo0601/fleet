@@ -119,6 +119,46 @@
         }
       }
     },
+    "items": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": { "type": "string", "maxLength": 240 },
+          "summary": { "type": "string", "maxLength": 600 },
+          "url": { "type": "string", "maxLength": 2048 },
+          "source": { "type": "string", "maxLength": 120 },
+          "author": { "type": "string", "maxLength": 120 },
+          "tags": {
+            "type": "array",
+            "maxItems": 8,
+            "items": { "type": "string", "maxLength": 64 }
+          }
+        }
+      }
+    },
+    "triage_hints": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "category": { "type": "string", "maxLength": 64 },
+        "archetype": {
+          "type": "string",
+          "enum": ["work_item", "rolling_digest", "ephemeral_alert"]
+        },
+        "bucket_key": { "type": "string", "maxLength": 120 },
+        "bucket_label": { "type": "string", "maxLength": 80 },
+        "rolling_key": { "type": "string", "maxLength": 160 },
+        "track_kind": { "type": "string", "maxLength": 48 },
+        "track_label": { "type": "string", "maxLength": 80 },
+        "content_trust": {
+          "type": "string",
+          "enum": ["untrusted", "inherit"]
+        }
+      }
+    },
     "tags": {
       "type": "array",
       "items": {

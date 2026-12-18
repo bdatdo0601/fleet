@@ -38,6 +38,7 @@ export function decodeBriefingTracks(raw: JsonValue | undefined) {
         briefing_id: getStringProp(t, 'briefing_id'),
         trace_key: getStringProp(t, 'trace_key'),
         kind: getStringProp(t, 'kind', 'other'),
+        kind_label: getStringProp(t, 'kind_label') || undefined,
         label: getStringProp(t, 'label'),
         status: getStringProp(t, 'status', 'active'),
         status_line: getStringProp(t, 'status_line') || undefined,
@@ -91,6 +92,12 @@ export function decodeBriefingTrackExtras(raw: JsonObject) {
     suggested_links: suggestedLinks.length > 0 ? suggestedLinks : undefined,
     entity_keys: entityKeys.length > 0 ? entityKeys : undefined,
   };
+}
+
+export function resolveTrackBadgeLabel(track: Pick<BriefingTrack, 'kind' | 'kind_label'>) {
+  const custom = track.kind_label?.trim();
+
+  return custom || trackKindBadgeLabel(track.kind);
 }
 
 export function trackKindBadgeLabel(kind: string) {
@@ -153,7 +160,7 @@ export function trackStatusDotClass(status: string) {
 }
 
 export function formatCollapsedTrackPill(track: BriefingTrack) {
-  const kindLabel = trackKindBadgeLabel(track.kind);
+  const kindLabel = resolveTrackBadgeLabel(track);
   const rawLabel = (track.label || kindLabel).trim();
   const shortLabel = rawLabel.length > 26 ? `${rawLabel.slice(0, 25)}…` : rawLabel;
   const st = track.status.trim().toLowerCase();

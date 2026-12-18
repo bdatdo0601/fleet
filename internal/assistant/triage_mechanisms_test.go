@@ -1,0 +1,408 @@
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/plugins"
+)
+
+func TestStreamProfilePrecedenceMatchingAndRollingKeys(t *testing.T) {
+	t.Parallel()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	eng.SetPluginLoader(func(_ context.Context) (PluginSnapshot, error) {
+		return PluginSnapshot{
+			Plugins: []plugins.Manifest{
+				{
+					Name:    "hackernews",
+					Version: "1.0.0",
+					Events: &plugins.EventsConfig{
+						StreamProfiles: []events.StreamProfile{
+							{
+								ID:                 "hackernews",
+								Category:           "hackernews",
+								Label:              "Hacker News",
+								Archetype:          events.ArchetypeRollingDigest,
+								GroupKey:           "hackernews",
+								GroupLabel:         "Hacker News",
+								TrackKind:          "hn",
+								TrackBadge:         "HN",
+								RollingKeyTemplate: "hn:{date}",
+								MatchTypePrefixes:  []string{"hn."},
+								SkipJevCorrelation: true,
+							},
+						},
+					},
+				},
+			},
+		}, nil
+	})
+	if err := eng.ReloadPlugins(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := eng.Config()
+	cfg.Events.Triage.StreamProfiles = []events.StreamProfile{
+		{
+			ID:                 "hackernews",
+			Category:           "hackernews",
+			Label:              "HN Top Stories",
+			Archetype:          events.ArchetypeRollingDigest,
+			GroupKey:           "hn-custom",
+			GroupLabel:         "HN Custom",
+			TrackKind:          "hn",
+			TrackBadge:         "HN+",
+			RollingKeyTemplate: "hn-custom:{date}",
+			FYITTLHours:        48,
+			MatchTypePrefixes:  []string{"hn."},
+			SkipJevCorrelation: true,
+		},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	profiles := eng.ResolveStreamProfiles()
+	hnProf := MatchStreamProfileByCategory("hackernews", profiles)
+	if hnProf.Label != "HN Top Stories" || hnProf.TrackBadge != "HN+" || hnProf.Source != "user" {
+		t.Fatalf("expected user override precedence over plugin profile, got %+v", hnProf)
+	}
+
+	matched := MatchStreamProfileForEvent(events.Event{Type: "hn.story"}, profiles)
+	if matched.Category != "hackernews" {
+		t.Fatalf("expected hn.story to match hackernews profile, got %+v", matched)
+	}
+
+	fixedTime := time.Date(2026, 12, 18, 9, 30, 0, 0, time.UTC)
+	rk := ResolveRollingKey(matched, nil, DigestPacket{Category: "hackernews"}, fixedTime)
+	if rk != "hn-custom:2026-12-18" {
+		t.Fatalf("unexpected rolling key: %q", rk)
+	}
+	if gotBadge := TrackKindBadgeLabel("hn", profiles); gotBadge != "HN+" {
+		t.Fatalf("expected plugin/user TrackKindBadgeLabel 'HN+', got %q", gotBadge)
+	}
+}
+
+func TestSourcePrecisionStatsAndLookup(t *testing.T) {
+	t.Parallel()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	now := time.Now().UTC()
+
+	// 1. High-signal feed: 2 surfaced, 1 opened -> 50% engagement -> high_signal.
+	for i := range 2 {
+		tk := "rss:goodblog.dev:post-" + string(rune('1'+i))
+		pkt, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
+			TraceKey:   tk,
+			Category:   "rss",
+			Subject:    "rss:goodblog",
+			Title:      "Good technical essay",
+			SettleTier: SettleTierConfig{ID: "fast", Label: "Fast", MaxEventsPerPacket: 5},
+			Now:        now,
+			RawEvent: DigestRawEvent{
+				RawEventID: int64(100 + i),
+				EventType:  "rss.synced",
+				Source:     "rss",
+				Title:      "Good technical essay",
+				CreatedAt:  now.Format(time.RFC3339),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		br, err := eng.store.CreateBriefingItem(BriefingItem{
+			ID:        "br-good-" + string(rune('1'+i)),
+			ChannelID: "general",
+			TraceKey:  tk,
+			Category:  "rss",
+			State:     BriefingStateActive,
+			Urgency:   "fyi",
+			Headline:  "Good technical essay",
+		}, pkt.ID, BriefingDigestRoleCreated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if _, err := eng.store.RecordEventDecision(EventDecision{
+				BriefingID: br.ID,
+				DigestID:   pkt.ID,
+				Stage:      DecisionStageUser,
+				Outcome:    "open_thread",
+				ActorType:  ActorTypeUser,
+				ActorID:    "user",
+				CreatedAt:  now.Format(time.RFC3339),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// 2. Low-signal noisy feed: 3 surfaced, 1 dropped as noise, 0 opened, 1 snoozed + 1 resolved -> low_signal.
+	for i := range 4 {
+		tk := "rss:noisefeed.io:item-" + string(rune('1'+i))
+		pkt, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
+			TraceKey:   tk,
+			Category:   "rss",
+			Subject:    "rss:noisefeed",
+			Title:      "Marketing promo",
+			SettleTier: SettleTierConfig{ID: "fast", Label: "Fast", MaxEventsPerPacket: 5},
+			Now:        now,
+			RawEvent: DigestRawEvent{
+				RawEventID: int64(200 + i),
+				EventType:  "rss.synced",
+				Source:     "rss",
+				Title:      "Marketing promo",
+				CreatedAt:  now.Format(time.RFC3339),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 3 {
+			if err := eng.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeNoise, "", "llm:test", "marketing noise", now.Format(time.RFC3339)); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		br, err := eng.store.CreateBriefingItem(BriefingItem{
+			ID:        "br-noise-" + string(rune('1'+i)),
+			ChannelID: "general",
+			TraceKey:  tk,
+			Category:  "rss",
+			State:     BriefingStateActive,
+			Urgency:   "fyi",
+			Headline:  "Marketing promo",
+		}, pkt.ID, BriefingDigestRoleCreated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outcome := "resolved"
+		if i == 0 {
+			outcome = "snoozed"
+		}
+		if _, err := eng.store.RecordEventDecision(EventDecision{
+			BriefingID: br.ID,
+			DigestID:   pkt.ID,
+			Stage:      DecisionStageUser,
+			Outcome:    outcome,
+			ActorType:  ActorTypeUser,
+			ActorID:    "user",
+			CreatedAt:  now.Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stats, err := eng.store.ComputeSourceSignalStats(30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodSig := lookupPacketSourceSignal(DigestPacket{Category: "rss", TraceKey: "rss:goodblog.dev:post-9"}, stats)
+	if goodSig == nil || goodSig.Surfaced != 2 || goodSig.Opened != 1 || goodSig.SignalLabel != "high_signal" {
+		t.Fatalf("unexpected high_signal stats: %+v", goodSig)
+	}
+	noiseSig := lookupPacketSourceSignal(DigestPacket{Category: "rss", TraceKey: "rss:noisefeed.io:item-9"}, stats)
+	if noiseSig == nil || noiseSig.Surfaced != 3 || noiseSig.DigestsDropped != 1 || noiseSig.Snoozed != 1 || noiseSig.Done != 2 || noiseSig.SignalLabel != "low_signal" {
+		t.Fatalf("unexpected low_signal stats: %+v", noiseSig)
+	}
+}
+
+func TestTriagePolicyDistillSaveOverviewAndPromptInjection(t *testing.T) {
+	t.Parallel()
+
+	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		writeOpenRouterCompletionJSON(w, "```markdown\n# Triage Editorial Policy\n\n## Noise & Mute Guidance\n- Demote rss:noisefeed.io alerts.\n```", "stop")
+	})
+
+	saved, err := eng.SaveTriagePolicyMarkdown("# Triage Editorial Policy\n- Keep manual deploy approvals urgent.\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.IsScaffold || !strings.Contains(saved.Markdown, "Keep manual deploy approvals urgent") {
+		t.Fatalf("unexpected saved policy summary: %+v", saved)
+	}
+
+	distilled, err := eng.DistillTriagePolicy(t.Context(), "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(distilled.Markdown, "```") || !strings.Contains(distilled.Markdown, "Demote rss:noisefeed.io alerts") {
+		t.Fatalf("expected stripped clean markdown from distillation, got %+v", distilled)
+	}
+
+	overview, err := eng.GetTriageIntelligenceOverview(30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overview.Policy.Model == "" || len(overview.StreamProfiles) == 0 {
+		t.Fatalf("unexpected overview: %+v", overview)
+	}
+
+	uCtx := eng.buildTriageUserContext()
+	if gotPol, _ := uCtx["distilled_policy"].(string); !strings.Contains(gotPol, "Demote rss:noisefeed.io alerts") {
+		t.Fatalf("expected buildTriageUserContext to inject distilled_policy, got %#v", uCtx)
+	}
+}
+
+func TestCompleteTextJSONSchemaStripsRejectedResponseFormat(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		attempts int
+		sawRF    []bool
+	)
+	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		attempts++
+		curAttempt := attempts
+		_, hasRF := body["response_format"]
+		sawRF = append(sawRF, hasRF)
+		mu.Unlock()
+
+		if curAttempt == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"provider does not support response_format json_schema"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		writeOpenRouterCompletionJSON(w, `{"decisions":[{"digest_id":"dg-1","action":"noise"}]}`, "stop")
+	})
+
+	resp, err := eng.llm.CompleteTextJSONSchema(
+		t.Context(),
+		eng.Config(),
+		"test/model",
+		"system",
+		"user",
+		1024,
+		"fleet_triage_decisions",
+		Stage2TriageJSONSchema(false),
+	)
+	if err != nil {
+		t.Fatalf("expected 400 response_format fallback to succeed, got %v", err)
+	}
+	if attempts != 2 || len(sawRF) != 2 || !sawRF[0] || sawRF[1] {
+		t.Fatalf("expected attempt 1 with response_format and attempt 2 without, got attempts=%d sawRF=%v resp=%q", attempts, sawRF, resp)
+	}
+}
+
+func TestRollingDigestSkipsJevAndConsolidatesByRollingKey(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var sawPaths []string
+	var sawStage2RollingKey bool
+
+	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sawPaths = append(sawPaths, r.URL.Path)
+		mu.Unlock()
+
+		if strings.Contains(r.URL.Path, "decisions") {
+			t.Fatalf("expected JEV correlation skipped for rolling_digest, hit %s", r.URL.Path)
+		}
+
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		var userMsg string
+		for _, m := range msgs {
+			if mm, ok := m.(map[string]any); ok && mm["role"] == "user" {
+				userMsg, _ = mm["content"].(string)
+			}
+		}
+		var reqPayload struct {
+			Packets []struct {
+				DigestID   string `json:"digest_id"`
+				Archetype  string `json:"archetype"`
+				RollingKey string `json:"rolling_key"`
+			} `json:"packets"`
+		}
+		_ = json.Unmarshal([]byte(userMsg), &reqPayload)
+
+		decisions := make([]map[string]any, 0, len(reqPayload.Packets))
+		for i, pkt := range reqPayload.Packets {
+			if pkt.Archetype == events.ArchetypeRollingDigest && pkt.RollingKey != "" {
+				mu.Lock()
+				sawStage2RollingKey = true
+				mu.Unlock()
+			}
+			// Simulate LLM emitting separate create_briefing decisions with NO bundle_key/target_briefing_id;
+			// backend rolling_key consolidation must merge them into ONE live Briefing.
+			decisions = append(decisions, map[string]any{
+				"digest_id":       pkt.DigestID,
+				"action":          "create_briefing",
+				"notify_mode":     "silent",
+				"urgency":         "fyi",
+				"priority_score":  55,
+				"priority_reason": "Daily reading digest consolidation",
+				"headline":        "Today's Systems Reading (" + string(rune('A'+i)) + ")",
+				"summary":         "Synthesized reading highlights across systems engineering feeds.",
+				"facts":           []string{"LSM compaction tuning walkthrough"},
+			})
+		}
+		outBytes, _ := json.Marshal(map[string]any{"decisions": decisions})
+		w.Header().Set("Content-Type", "application/json")
+		writeOpenRouterCompletionJSON(w, string(outBytes), "stop")
+	})
+
+	now := time.Now().UTC()
+	rk := "rss:" + now.Format("2006-01-02")
+	for i := range 2 {
+		if err := eng.routeEventIntoDigestPacket(t.Context(), eng.Config().Events, &EventContext{
+			Event: events.Event{
+				ID:       int64(500 + i),
+				Type:     "rss.synced",
+				Source:   "rss-sync",
+				Subject:  "rss:feed:" + string(rune('a'+i)),
+				Title:    "Reading item",
+				Summary:  "Detailed post",
+				Severity: "info",
+				Items: []events.EventItem{
+					{Title: "Essay " + string(rune('A'+i)), URL: "https://example.org/essay", Source: "Systems"},
+				},
+				TriageHints: &events.EventTriageHints{
+					Category:   "rss",
+					Archetype:  events.ArchetypeRollingDigest,
+					RollingKey: rk,
+				},
+			},
+			Now: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	eng.RunTriageSweep(t.Context(), now.Add(5*time.Second), TriageSweepOptions{Mode: "sweep", Force: true})
+
+	if !sawStage2RollingKey {
+		t.Fatalf("expected Stage 2 packet view to include archetype & rolling_key; paths=%v", sawPaths)
+	}
+	board, err := eng.store.ListLiveBriefingItems("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rollingCount int
+	for _, b := range board {
+		if b.Archetype == events.ArchetypeRollingDigest && b.RollingKey == rk {
+			rollingCount++
+			if b.DigestCount != 2 {
+				t.Fatalf("expected consolidated DigestCount=2 on rolling briefing, got %d (%+v)", b.DigestCount, b)
+			}
+		}
+	}
+	if rollingCount != 1 {
+		t.Fatalf("expected exactly 1 consolidated rolling briefing for rolling_key=%s, got %d (board=%+v)", rk, rollingCount, board)
+	}
+}

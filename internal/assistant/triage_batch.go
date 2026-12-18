@@ -49,6 +49,7 @@ func (e *Engine) evaluateStage2TriageBatch(
 	activeBoard []BriefingItem,
 	lessons []string,
 	userCtx map[string]any,
+	sourceStats []SourceSignalStats,
 	now time.Time,
 ) ([]resolvedTriageCard, error) {
 	if e.llm == nil || (strings.TrimSpace(cfg.APIKey) == "" && !cfg.LocalLLM.Enabled) {
@@ -63,7 +64,7 @@ func (e *Engine) evaluateStage2TriageBatch(
 	packetViews := make([]map[string]any, 0, len(queue))
 	byID := make(map[string]stage2LLMRequestPacket, len(queue))
 	for _, item := range queue {
-		updatedItem, view := e.buildStage2PacketView(ctx, cfg, tCfg, item, now)
+		updatedItem, view := e.buildStage2PacketView(ctx, cfg, tCfg, item, now, sourceStats)
 		byID[updatedItem.Packet.ID] = updatedItem
 		packetViews = append(packetViews, view)
 	}
@@ -93,7 +94,7 @@ func (e *Engine) evaluateStage2TriageBatch(
 		Module: "triage",
 		Stream: "triage.decision",
 	})
-	respText, err := e.llm.CompleteTextStrict(sCtx, cfg, model, sysPrompt, string(userBytes), maxTokens)
+	respText, err := e.invokeStage2BatchLLM(sCtx, cfg, tCfg, model, sysPrompt, string(userBytes), maxTokens)
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +153,14 @@ func (e *Engine) evaluateStage2TriageBatch(
 	return out, nil
 }
 
+func (e *Engine) invokeStage2BatchLLM(sCtx context.Context, cfg Config, tCfg EventTriageConfig, model, sysPrompt, userPrompt string, maxTokens int) (string, error) {
+	if tCfg.StructuredOutput == nil || *tCfg.StructuredOutput {
+		schema := Stage2TriageJSONSchema(tCfg.SuggestRules != nil && *tCfg.SuggestRules)
+		return e.llm.CompleteTextJSONSchema(sCtx, cfg, model, sysPrompt, userPrompt, maxTokens, "fleet_triage_decisions", schema)
+	}
+	return e.llm.CompleteTextStrict(sCtx, cfg, model, sysPrompt, userPrompt, maxTokens)
+}
+
 func (e *Engine) evaluateStage2WithSplitRetry(
 	ctx context.Context,
 	cfg Config,
@@ -161,10 +170,11 @@ func (e *Engine) evaluateStage2WithSplitRetry(
 	activeBoard []BriefingItem,
 	lessons []string,
 	userCtx map[string]any,
+	sourceStats []SourceSignalStats,
 	now time.Time,
 	depth int,
 ) ([]resolvedTriageCard, error) {
-	cards, err := e.evaluateStage2TriageBatch(ctx, cfg, tCfg, batch, candTopics, activeBoard, lessons, userCtx, now)
+	cards, err := e.evaluateStage2TriageBatch(ctx, cfg, tCfg, batch, candTopics, activeBoard, lessons, userCtx, sourceStats, now)
 	if err == nil {
 		return cards, nil
 	}
@@ -172,11 +182,11 @@ func (e *Engine) evaluateStage2WithSplitRetry(
 		return nil, err
 	}
 	mid := len(batch) / 2
-	leftCards, leftErr := e.evaluateStage2WithSplitRetry(ctx, cfg, tCfg, batch[:mid], candTopics, activeBoard, lessons, userCtx, now, depth+1)
+	leftCards, leftErr := e.evaluateStage2WithSplitRetry(ctx, cfg, tCfg, batch[:mid], candTopics, activeBoard, lessons, userCtx, sourceStats, now, depth+1)
 	if leftErr != nil {
 		return nil, leftErr
 	}
-	rightCards, rightErr := e.evaluateStage2WithSplitRetry(ctx, cfg, tCfg, batch[mid:], candTopics, activeBoard, lessons, userCtx, now, depth+1)
+	rightCards, rightErr := e.evaluateStage2WithSplitRetry(ctx, cfg, tCfg, batch[mid:], candTopics, activeBoard, lessons, userCtx, sourceStats, now, depth+1)
 	if rightErr != nil {
 		return nil, rightErr
 	}
@@ -212,9 +222,13 @@ func (e *Engine) runStage2TriageBatches(
 		corrRules, _ := e.store.ListCorrelationRules()
 		lessons, _ := e.store.ListRecentGroupingLessons(6)
 		userCtx := e.buildTriageUserContext()
+		var sourceStats []SourceSignalStats
+		if e.store != nil {
+			sourceStats, _ = e.store.ComputeSourceSignalStats(defaultPrecisionWindowDays)
+		}
 
 		e.enrichStage2QueueWithCorrelation(ctx, cfg, tCfg, chunk, activeBoard, corrRules, lessons)
-		cards, err := e.evaluateStage2WithSplitRetry(ctx, cfg, tCfg, chunk, candTopics, activeBoard, lessons, userCtx, now, 0)
+		cards, err := e.evaluateStage2WithSplitRetry(ctx, cfg, tCfg, chunk, candTopics, activeBoard, lessons, userCtx, sourceStats, now, 0)
 		if err != nil {
 			lastErr = err
 			st.LastError = err.Error()

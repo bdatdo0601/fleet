@@ -4,6 +4,7 @@ export interface EventDecision {
   id: number;
   raw_event_id?: number;
   digest_id?: string;
+  briefing_id?: string;
   inbox_id?: number;
   topic_id?: string;
   approval_id?: string;

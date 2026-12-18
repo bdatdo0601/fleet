@@ -31,28 +31,30 @@ var (
 
 // Event represents one authoritative Fleet lifecycle, ops, or external event in fleet.event.v1 envelope format.
 type Event struct {
-	SchemaVersion string           `json:"schema_version"`
-	ID            int64            `json:"id"`
-	Type          string           `json:"type"`
-	Kind          string           `json:"kind"`
-	Severity      string           `json:"severity"`
-	Source        string           `json:"source"`
-	Actor         string           `json:"actor,omitempty"`
-	Subject       string           `json:"subject,omitempty"`
-	ChannelHint   string           `json:"channel_hint,omitempty"`
-	DedupeKey     string           `json:"dedupe_key"`
-	Title         string           `json:"title"`
-	Summary       string           `json:"summary,omitempty"`
-	URL           string           `json:"url,omitempty"`
-	Links         []EventLink      `json:"links,omitempty"`
-	Tags          []string         `json:"tags,omitempty"`
-	Visibility    string           `json:"visibility,omitempty"`
-	OccurredAt    string           `json:"occurred_at"`
-	Trust         *EventTrustStamp `json:"trust,omitempty"`
-	Entity        *EventEntity     `json:"entity,omitempty"`
-	PayloadJSON   string           `json:"-"`
-	Payload       map[string]any   `json:"payload,omitempty"`
-	CreatedAt     string           `json:"created_at"`
+	SchemaVersion string            `json:"schema_version"`
+	ID            int64             `json:"id"`
+	Type          string            `json:"type"`
+	Kind          string            `json:"kind"`
+	Severity      string            `json:"severity"`
+	Source        string            `json:"source"`
+	Actor         string            `json:"actor,omitempty"`
+	Subject       string            `json:"subject,omitempty"`
+	ChannelHint   string            `json:"channel_hint,omitempty"`
+	DedupeKey     string            `json:"dedupe_key"`
+	Title         string            `json:"title"`
+	Summary       string            `json:"summary,omitempty"`
+	URL           string            `json:"url,omitempty"`
+	Links         []EventLink       `json:"links,omitempty"`
+	Items         []EventItem       `json:"items,omitempty"`
+	TriageHints   *EventTriageHints `json:"triage_hints,omitempty"`
+	Tags          []string          `json:"tags,omitempty"`
+	Visibility    string            `json:"visibility,omitempty"`
+	OccurredAt    string            `json:"occurred_at"`
+	Trust         *EventTrustStamp  `json:"trust,omitempty"`
+	Entity        *EventEntity      `json:"entity,omitempty"`
+	PayloadJSON   string            `json:"-"`
+	Payload       map[string]any    `json:"payload,omitempty"`
+	CreatedAt     string            `json:"created_at"`
 }
 
 // Filter scopes Bus.List queries.
@@ -185,6 +187,8 @@ func normalizeEvent(ev Event) (Event, error) {
 	ev.Visibility = normalizeEventVisibility(ev.Visibility, ev.Payload)
 	ev.Entity = normalizeEventEntity(&ev)
 	ev.Links = NormalizeEventLinks(&ev)
+	ev.Items = NormalizeEventItems(ev.Items, ev.Payload)
+	ev.TriageHints = NormalizeEventTriageHints(ev.TriageHints)
 	ev.URL = cmp.Or(SanitizeExternalWebURL(ev.URL), PrimaryWebURL(ev.Links))
 	if ev.Trust != nil {
 		verdict := strings.ToLower(strings.TrimSpace(ev.Trust.Verdict))
@@ -242,6 +246,18 @@ func (b *Bus) Publish(ev Event) (Event, bool, error) {
 			trustJSON = string(raw)
 		}
 	}
+	itemsJSON := "[]"
+	if len(norm.Items) > 0 {
+		if raw, mErr := json.Marshal(norm.Items); mErr == nil {
+			itemsJSON = string(raw)
+		}
+	}
+	hintsJSON := "{}"
+	if norm.TriageHints != nil {
+		if raw, mErr := json.Marshal(norm.TriageHints); mErr == nil {
+			hintsJSON = string(raw)
+		}
+	}
 
 	b.mu.Lock()
 	if b.db == nil {
@@ -252,11 +268,11 @@ func (b *Bus) Publish(ev Event) (Event, bool, error) {
 	res, err := b.db.Exec(
 		`INSERT OR IGNORE INTO fleet_events(
 			schema_version, type, kind, severity, source, actor, subject, channel_hint,
-			dedupe_key, title, summary, url, links_json, tags_json, visibility, occurred_at,
+			dedupe_key, title, summary, url, links_json, items_json, triage_hints_json, tags_json, visibility, occurred_at,
 			entity_json, trust_json, payload_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		norm.SchemaVersion, norm.Type, norm.Kind, norm.Severity, norm.Source, norm.Actor, norm.Subject, norm.ChannelHint,
-		norm.DedupeKey, norm.Title, norm.Summary, norm.URL, linksJSON, tagsJSON, norm.Visibility, norm.OccurredAt,
+		norm.DedupeKey, norm.Title, norm.Summary, norm.URL, linksJSON, itemsJSON, hintsJSON, tagsJSON, norm.Visibility, norm.OccurredAt,
 		entityJSON, trustJSON, norm.PayloadJSON, norm.CreatedAt,
 	)
 	if err != nil {
@@ -311,44 +327,21 @@ func escapeLikePattern(s string) string {
 }
 
 const eventSelectCols = `id, schema_version, type, kind, severity, source, actor, subject,
-	channel_hint, dedupe_key, title, summary, url, links_json, tags_json, visibility, occurred_at,
+	channel_hint, dedupe_key, title, summary, url, links_json, items_json, triage_hints_json, tags_json, visibility, occurred_at,
 	entity_json, trust_json, payload_json, created_at`
 
 func scanEvent(scanner interface{ Scan(...any) error }) (Event, error) {
 	var ev Event
-	var linksJSON, tagsJSON, entityJSON, trustJSON string
+	var linksJSON, itemsJSON, hintsJSON, tagsJSON, entityJSON, trustJSON string
 	if err := scanner.Scan(
 		&ev.ID, &ev.SchemaVersion, &ev.Type, &ev.Kind, &ev.Severity, &ev.Source, &ev.Actor, &ev.Subject,
-		&ev.ChannelHint, &ev.DedupeKey, &ev.Title, &ev.Summary, &ev.URL, &linksJSON, &tagsJSON, &ev.Visibility, &ev.OccurredAt,
+		&ev.ChannelHint, &ev.DedupeKey, &ev.Title, &ev.Summary, &ev.URL, &linksJSON, &itemsJSON, &hintsJSON, &tagsJSON, &ev.Visibility, &ev.OccurredAt,
 		&entityJSON, &trustJSON, &ev.PayloadJSON, &ev.CreatedAt,
 	); err != nil {
 		return Event{}, err
 	}
 	ev.SchemaVersion = cmp.Or(ev.SchemaVersion, SchemaVersionV1)
-	if strings.TrimSpace(ev.PayloadJSON) != "" && ev.PayloadJSON != "{}" {
-		var m map[string]any
-		if json.Unmarshal([]byte(ev.PayloadJSON), &m) == nil && len(m) > 0 {
-			ev.Payload = m
-		}
-	}
-	if strings.TrimSpace(linksJSON) != "" && linksJSON != "[]" {
-		_ = json.Unmarshal([]byte(linksJSON), &ev.Links)
-	}
-	if strings.TrimSpace(tagsJSON) != "" && tagsJSON != "[]" {
-		_ = json.Unmarshal([]byte(tagsJSON), &ev.Tags)
-	}
-	if strings.TrimSpace(entityJSON) != "" && entityJSON != "{}" {
-		var ent EventEntity
-		if json.Unmarshal([]byte(entityJSON), &ent) == nil && !ent.isEmpty() {
-			ev.Entity = &ent
-		}
-	}
-	if strings.TrimSpace(trustJSON) != "" && trustJSON != "{}" {
-		var tr EventTrustStamp
-		if json.Unmarshal([]byte(trustJSON), &tr) == nil && tr.Verdict != "" {
-			ev.Trust = &tr
-		}
-	}
+	decodeEventJSONFields(&ev, linksJSON, itemsJSON, hintsJSON, tagsJSON, entityJSON, trustJSON)
 	if ev.OccurredAt == "" {
 		ev.OccurredAt = ev.CreatedAt
 	}
@@ -356,6 +349,35 @@ func scanEvent(scanner interface{ Scan(...any) error }) (Event, error) {
 		ev.Kind = NormalizeEventKind(ev.Kind, ev.Type, ev.Payload)
 	}
 	return ev, nil
+}
+
+func unmarshalNonEmptyJSON(raw, empty string, dst any) bool {
+	if strings.TrimSpace(raw) == "" || raw == empty {
+		return false
+	}
+	return json.Unmarshal([]byte(raw), dst) == nil
+}
+
+func decodeEventJSONFields(ev *Event, linksJSON, itemsJSON, hintsJSON, tagsJSON, entityJSON, trustJSON string) {
+	var m map[string]any
+	if unmarshalNonEmptyJSON(ev.PayloadJSON, "{}", &m) && len(m) > 0 {
+		ev.Payload = m
+	}
+	_ = unmarshalNonEmptyJSON(linksJSON, "[]", &ev.Links)
+	_ = unmarshalNonEmptyJSON(itemsJSON, "[]", &ev.Items)
+	var h EventTriageHints
+	if unmarshalNonEmptyJSON(hintsJSON, "{}", &h) && !h.isEmpty() {
+		ev.TriageHints = &h
+	}
+	_ = unmarshalNonEmptyJSON(tagsJSON, "[]", &ev.Tags)
+	var ent EventEntity
+	if unmarshalNonEmptyJSON(entityJSON, "{}", &ent) && !ent.isEmpty() {
+		ev.Entity = &ent
+	}
+	var tr EventTrustStamp
+	if unmarshalNonEmptyJSON(trustJSON, "{}", &tr) && tr.Verdict != "" {
+		ev.Trust = &tr
+	}
 }
 
 // List returns stored events matching f. When SinceID > 0, events are returned oldest-first; otherwise newest-first.

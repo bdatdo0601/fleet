@@ -45,6 +45,7 @@ type BriefingTrack struct {
 	BriefingID     string             `json:"briefing_id"`
 	TraceKey       string             `json:"trace_key"`
 	Kind           string             `json:"kind"` // slack | mail | calendar | agent | pr | ci | release | incident | other
+	KindLabel      string             `json:"kind_label,omitempty"`
 	Label          string             `json:"label"`
 	Status         string             `json:"status"` // active | waiting | blocked | done | failed
 	StatusLine     string             `json:"status_line,omitempty"`

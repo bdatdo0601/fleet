@@ -16,7 +16,7 @@ import (
 )
 
 const briefingItemSelectCols = `
-	id, channel_id, trace_key, category, subject, severity, trusted,
+	id, channel_id, trace_key, category, archetype, rolling_key, subject, severity, trusted,
 	group_key, group_label, state, urgency, priority_score, priority_reason,
 	headline, summary, live_status, suggested_action, facts_json, open_loops_json,
 	external_links_json, bindings_json, untrusted_events_json, watch_condition,
@@ -27,6 +27,8 @@ const briefingItemSelectCols = `
 // BriefingUpdatePatch specifies explicit rolling state updates applied by Triage onto an existing BriefingItem.
 type BriefingUpdatePatch struct {
 	ChannelID       string
+	Archetype       string
+	RollingKey      string
 	Urgency         string
 	State           string
 	PriorityScore   int
@@ -66,7 +68,7 @@ func scanBriefingItem(scanner rowScanner) (BriefingItem, error) {
 	var trustedInt int
 	var factsJSON, loopsJSON, linksJSON, bindingsJSON, untrustedJSON string
 	err := scanner.Scan(
-		&b.ID, &b.ChannelID, &b.TraceKey, &b.Category, &b.Subject, &b.Severity, &trustedInt,
+		&b.ID, &b.ChannelID, &b.TraceKey, &b.Category, &b.Archetype, &b.RollingKey, &b.Subject, &b.Severity, &trustedInt,
 		&b.GroupKey, &b.GroupLabel, &b.State, &b.Urgency, &b.PriorityScore, &b.PriorityReason,
 		&b.Headline, &b.Summary, &b.LiveStatus, &b.SuggestedAction, &factsJSON, &loopsJSON,
 		&linksJSON, &bindingsJSON, &untrustedJSON, &b.WatchCondition,
@@ -104,42 +106,52 @@ func extractSlackHeadlineChannel(headline string) string {
 	return rest
 }
 
-func deriveNormalizedBriefingGroupLabel(item *BriefingItem, gk string) string {
+func deriveNormalizedBriefingGroupLabelWithProfiles(item *BriefingItem, gk string, profiles []events.StreamProfile) string {
 	gl := strings.TrimSpace(item.GroupLabel)
 	if isPerItemTraceGroupKey(gl, item.TraceKey) {
 		gl = ""
 	}
 	subjL := strings.ToLower(strings.TrimSpace(item.Subject))
 	headL := strings.ToLower(strings.TrimSpace(item.Headline))
-	if gl == "" || strings.EqualFold(gl, item.Category) {
+	if gl == "" || strings.EqualFold(gl, item.Category) || strings.EqualFold(gl, "general") || strings.EqualFold(gl, "other") {
 		switch {
 		case strings.HasPrefix(subjL, "vault:inbox/") || strings.HasPrefix(subjL, "inbox:") || strings.HasPrefix(headL, "inbox item needs review"):
 			gl = "Inbox Review"
 		case item.Category == "slack":
-			for _, b := range item.Bindings {
-				if b.Provider == "slack" && b.ChannelName != "" {
-					gl = "Slack · #" + strings.TrimPrefix(b.ChannelName, "#")
-					break
-				}
-			}
-			if gl == "" || strings.EqualFold(gl, item.Category) {
-				if ch := extractSlackHeadlineChannel(item.Headline); ch != "" {
-					gl = "Slack · #" + ch
-				}
-			}
+			gl = cmp.Or(resolveSlackBriefingLabel(item, gl), gl)
 		}
 	}
-	labelCat := item.Category
-	if strings.TrimSpace(labelCat) == "" || strings.EqualFold(strings.TrimSpace(labelCat), "other") {
-		switch gk {
-		case "rss", "mail", "calendar", "vault", "agent", "infra", "github", "slack":
-			labelCat = gk
+	if gl == "" || strings.EqualFold(gl, item.Category) {
+		prof := MatchStreamProfileByCategory(cmp.Or(nonOtherCat(item.Category), gk, item.Category), profiles)
+		if prof.Category != "other" && strings.TrimSpace(prof.GroupLabel) != "" {
+			return prof.GroupLabel
 		}
+		return deriveCategoryGroupLabelWithProfiles(cmp.Or(nonOtherCat(item.Category), gk, item.Category), profiles)
 	}
-	return cmp.Or(gl, deriveCategoryGroupLabel(labelCat))
+	return gl
 }
 
-func normalizeBriefingGroupKeyAndLabel(item *BriefingItem) {
+func resolveSlackBriefingLabel(item *BriefingItem, gl string) string {
+	for _, b := range item.Bindings {
+		if b.Provider == "slack" && b.ChannelName != "" {
+			return "Slack · #" + strings.TrimPrefix(b.ChannelName, "#")
+		}
+	}
+	if ch := extractSlackHeadlineChannel(item.Headline); ch != "" {
+		return "Slack · #" + ch
+	}
+	return gl
+}
+
+func nonOtherCat(cat string) string {
+	c := strings.TrimSpace(cat)
+	if c == "" || strings.EqualFold(c, "other") {
+		return ""
+	}
+	return c
+}
+
+func normalizeBriefingGroupKeyAndLabelWithProfiles(item *BriefingItem, profiles []events.StreamProfile) {
 	if item == nil {
 		return
 	}
@@ -156,7 +168,11 @@ func normalizeBriefingGroupKeyAndLabel(item *BriefingItem) {
 		}
 	}
 	item.GroupKey = gk
-	item.GroupLabel = deriveNormalizedBriefingGroupLabel(item, gk)
+	item.GroupLabel = deriveNormalizedBriefingGroupLabelWithProfiles(item, gk, profiles)
+}
+
+func normalizeBriefingGroupKeyAndLabel(item *BriefingItem) {
+	normalizeBriefingGroupKeyAndLabelWithProfiles(item, nil)
 }
 
 // CreateBriefingItem inserts a durable Briefing status record and links its source Digest packet.
@@ -170,6 +186,12 @@ func (s *Store) CreateBriefingItem(item BriefingItem, digestID, role string) (Br
 	}
 	item.ChannelID = normalizeDigestChannel(item.ChannelID)
 	item.Category = cmp.Or(strings.ToLower(strings.TrimSpace(item.Category)), "other")
+	if arch := events.NormalizeArchetype(item.Archetype); arch != "" {
+		item.Archetype = arch
+	} else {
+		item.Archetype = MatchStreamProfileByCategory(item.Category, nil).Archetype
+	}
+	item.RollingKey = strings.ToLower(strings.TrimSpace(item.RollingKey))
 	item.Severity = cmp.Or(strings.ToLower(strings.TrimSpace(item.Severity)), "info")
 	item.State = cmp.Or(strings.ToLower(strings.TrimSpace(item.State)), BriefingStateActive)
 	if strings.EqualFold(strings.TrimSpace(item.Urgency), "action") {
@@ -198,15 +220,15 @@ func (s *Store) CreateBriefingItem(item BriefingItem, digestID, role string) (Br
 
 	if _, err := tx.Exec(
 		`INSERT INTO assistant_briefing_items(
-			id, channel_id, trace_key, category, subject, severity, trusted,
+			id, channel_id, trace_key, category, archetype, rolling_key, subject, severity, trusted,
 			group_key, group_label, state, urgency, priority_score, priority_reason,
 			headline, summary, live_status, suggested_action, facts_json, open_loops_json,
 			external_links_json, bindings_json, untrusted_events_json, watch_condition,
 			next_check_at, check_count, watch_max_checks, snoozed_until, expires_at,
 			expiry_reason, resolved_by, resolution_reason, resolved_at, briefing_message_id,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		item.ID, item.ChannelID, item.TraceKey, item.Category, item.Subject, item.Severity, boolToSQLInt(item.Trusted),
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		item.ID, item.ChannelID, item.TraceKey, item.Category, item.Archetype, item.RollingKey, item.Subject, item.Severity, boolToSQLInt(item.Trusted),
 		item.GroupKey, item.GroupLabel, item.State, item.Urgency, item.PriorityScore, item.PriorityReason,
 		item.Headline, item.Summary, item.LiveStatus, item.SuggestedAction,
 		marshalDigestJSON(item.Facts, "[]"), marshalDigestJSON(item.OpenLoops, "[]"),
@@ -268,14 +290,14 @@ func (s *Store) UpdateBriefingFromTriage(id string, patch BriefingUpdatePatch, d
 
 	if _, err := tx.Exec(
 		`UPDATE assistant_briefing_items
-		 SET channel_id = ?, severity = ?, trusted = ?, group_key = ?, group_label = ?,
+		 SET channel_id = ?, archetype = ?, rolling_key = ?, severity = ?, trusted = ?, group_key = ?, group_label = ?,
 		     state = ?, urgency = ?, priority_score = ?, priority_reason = ?,
 		     headline = ?, summary = ?, live_status = ?, suggested_action = ?,
 		     facts_json = ?, open_loops_json = ?, external_links_json = ?, bindings_json = ?,
 		     untrusted_events_json = ?, watch_condition = ?, next_check_at = ?,
 		     watch_max_checks = ?, expires_at = ?, updated_at = ?
 		 WHERE id = ?`,
-		cur.ChannelID, cur.Severity, boolToSQLInt(cur.Trusted), cur.GroupKey, cur.GroupLabel,
+		cur.ChannelID, cur.Archetype, cur.RollingKey, cur.Severity, boolToSQLInt(cur.Trusted), cur.GroupKey, cur.GroupLabel,
 		cur.State, cur.Urgency, cur.PriorityScore, cur.PriorityReason,
 		cur.Headline, cur.Summary, cur.LiveStatus, cur.SuggestedAction,
 		marshalDigestJSON(cur.Facts, "[]"), marshalDigestJSON(cur.OpenLoops, "[]"),
@@ -842,6 +864,12 @@ func mergeOpenLoops(existing, added []PacketOpenLoop) []PacketOpenLoop {
 func applyBriefingTextAndPriorityPatch(cur *BriefingItem, patch BriefingUpdatePatch) {
 	if patch.ChannelID != "" {
 		cur.ChannelID = normalizeDigestChannel(patch.ChannelID)
+	}
+	if arch := events.NormalizeArchetype(patch.Archetype); arch != "" {
+		cur.Archetype = arch
+	}
+	if rk := strings.ToLower(strings.TrimSpace(patch.RollingKey)); rk != "" {
+		cur.RollingKey = rk
 	}
 	if patch.Urgency != "" {
 		if strings.EqualFold(patch.Urgency, "action") {

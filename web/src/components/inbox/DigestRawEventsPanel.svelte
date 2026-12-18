@@ -166,6 +166,22 @@
           {#if hasSummary}
             <div class="text-text-muted whitespace-pre-wrap break-words">{ev.summary}</div>
           {/if}
+          {#if ev.items && ev.items.length > 0}
+            <ul class="m-0 pl-4 list-disc flex flex-col gap-0.5 text-[11px] text-text-muted">
+              {#each ev.items as entry, itemIdx (`${itemIdx}:${entry.title || entry.url || ""}`)}
+                {@const itemUrl = sanitizeExternalWebUrl(entry.url)}
+                <li>
+                  {#if entry.source}<span class="font-mono text-text-soft">[{entry.source}]</span> {/if}
+                  {#if itemUrl}
+                    <a href={itemUrl} target="_blank" rel="noopener noreferrer" class="text-accent-text hover:underline">{entry.title || itemUrl}</a>
+                  {:else}
+                    <span class="text-text">{entry.title}</span>
+                  {/if}
+                  {#if entry.summary} — <span>{entry.summary}</span>{/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
           {#if safeUrl}
             <div class="flex items-center">
               <a

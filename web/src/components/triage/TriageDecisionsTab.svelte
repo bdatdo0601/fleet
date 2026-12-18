@@ -107,6 +107,7 @@
       <option value="digest">Digest</option>
       <option value="triage">Triage</option>
       <option value="notify">Notify</option>
+      <option value="user">User feedback</option>
     </select>
     <select class={SELECT_CLS} bind:value={outcome} aria-label="Filter outcome">
       <option value="all">All outcomes</option>
@@ -116,6 +117,10 @@
       <option value="resolved_briefing">Resolved Briefing</option>
       <option value="escalated">Escalated</option>
       <option value="deferred">Deferred</option>
+      <option value="open_thread">Opened Thread</option>
+      <option value="resolved">Resolved</option>
+      <option value="snoozed">Snoozed</option>
+      <option value="rule_created">Rule Created</option>
     </select>
     <button type="submit" class="btn btn-sm">Search</button>
   </form>
@@ -147,6 +152,9 @@
                 <div class="flex flex-wrap items-center gap-1">
                   <Badge text={dec.stage} variant="neutral" />
                   <Badge text={dec.outcome} variant={dec.outcome === "escalated" ? "danger" : dec.outcome === "noise" ? "neutral" : "info"} />
+                  {#if dec.trust_verdict}
+                    <Badge text={dec.trust_verdict} variant={dec.trust_verdict === "untrusted" ? "warn" : "ok"} />
+                  {/if}
                 </div>
               </td>
               <td class={TABLE_TD_CLS} data-label="Actor">
@@ -162,6 +170,11 @@
                     >
                       {dec.digest_id}
                     </button>
+                  {/if}
+                  {#if dec.briefing_id}
+                    <span class="px-1.5 py-[1px] rounded border border-border-subtle bg-surface-alt/60 text-text-muted">
+                      {dec.briefing_id}
+                    </span>
                   {/if}
                   {#if dec.topic_id}
                     <button

@@ -825,11 +825,14 @@ describe('ChatBriefingDrawer', () => {
         {
           digest_id: 'lb-rss-1',
           category: 'other',
+          archetype: 'rolling_digest',
+          rolling_key: 'rss:2026-12-18',
           severity: 'info',
           subject: 'interest:rss',
           title: 'Daily RSS digest',
           brief_line: 'Compiler and database performance deep dives',
           summary: 'Two engineering posts worth reading.',
+          priority_reason: 'Matches systems programming focus',
           channel_id: 'general',
           group_key: 'bigboi.interest.synced:src-1',
           group_label: 'General',
@@ -883,7 +886,10 @@ describe('ChatBriefingDrawer', () => {
     await screen.findByText('Reading & RSS');
     const firstItem = await screen.findByText('Compiler and database performance deep dives');
     await screen.findByText('Distributed consensus notes and storage benchmarks');
+    expect(screen.queryByText(/Why:/)).toBeNull();
     await fireEvent.click(firstItem);
     expect(screen.getAllByText('RSS').length).toBeGreaterThanOrEqual(1);
+    await screen.findByText('Rolling digest');
+    await screen.findByText(/Why: Matches systems programming focus/);
   });
 });

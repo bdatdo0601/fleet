@@ -449,15 +449,31 @@ func shouldRetryLengthTruncation(ctx context.Context, err error, maxTokens int) 
 
 // CompleteText performs a non-streaming completion for Observer, Reflector, or connectivity checks.
 func (c *Client) CompleteText(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int) (string, error) {
-	return c.completeText(ctx, cfg, model, sysPrompt, userPrompt, maxTokens, false)
+	return c.completeText(ctx, cfg, model, sysPrompt, userPrompt, maxTokens, false, nil)
 }
 
 // CompleteTextStrict performs a non-streaming completion and rejects length-truncated outputs as errors.
 func (c *Client) CompleteTextStrict(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int) (string, error) {
-	return c.completeText(ctx, cfg, model, sysPrompt, userPrompt, maxTokens, true)
+	return c.completeText(ctx, cfg, model, sysPrompt, userPrompt, maxTokens, true, nil)
 }
 
-func (c *Client) completeText(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int, rejectTruncated bool) (string, error) {
+// CompleteTextJSONSchema performs a non-streaming strict completion using OpenAI/OpenRouter json_schema response_format, stripping and retrying on 400 rejection.
+func (c *Client) CompleteTextJSONSchema(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int, schemaName string, jsonSchema map[string]any) (string, error) {
+	var rf map[string]any
+	if len(jsonSchema) > 0 {
+		rf = map[string]any{
+			"type": "json_schema",
+			"json_schema": map[string]any{
+				"name":   strings.TrimSpace(schemaName),
+				"strict": false,
+				"schema": jsonSchema,
+			},
+		}
+	}
+	return c.completeText(ctx, cfg, model, sysPrompt, userPrompt, maxTokens, true, rf)
+}
+
+func (c *Client) completeText(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int, rejectTruncated bool, responseFormat map[string]any) (string, error) {
 	if maxTokens > 0 && maxTokens < MinCompleteTextMaxTokens {
 		maxTokens = MinCompleteTextMaxTokens
 	}
@@ -477,7 +493,49 @@ func (c *Client) completeText(ctx context.Context, cfg Config, model, sysPrompt,
 		{Role: "user", Content: userPrompt},
 	}
 	payload := BuildChatRequestBody(cfg, baseURL, effModel, msgs, nil, false, maxTokens, isLocal)
+	if len(responseFormat) > 0 {
+		payload["response_format"] = responseFormat
+	}
 	content, httpStatus, rawErrBody, err := c.completeTextOnce(ctx, baseURL, apiKey, effModel, isLocal, payload, rejectTruncated)
+	content, payload, err = c.retryCompleteText4xx(ctx, baseURL, apiKey, effModel, isLocal, payload, rejectTruncated, content, httpStatus, rawErrBody, err)
+	if shouldRetryLengthTruncation(ctx, err, maxTokens) {
+		retryPayload := maps.Clone(payload)
+		retryPayload["max_tokens"] = min(max(maxTokens*2, 1024), MaxCompleteTextLengthRetryCap)
+		retryCtx := ctx
+		if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
+			meta.IsFallback = true
+			retryCtx = telemetry.WithInferenceMeta(ctx, meta)
+		}
+		content, _, _, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload, rejectTruncated)
+	}
+	return content, err
+}
+
+func (c *Client) retryCompleteText4xx(
+	ctx context.Context,
+	baseURL, apiKey, effModel string,
+	isLocal bool,
+	payload map[string]any,
+	rejectTruncated bool,
+	content string,
+	httpStatus int,
+	rawErrBody string,
+	err error,
+) (string, map[string]any, error) {
+	if err != nil && (httpStatus == http.StatusBadRequest || httpStatus == http.StatusUnprocessableEntity) && payload["response_format"] != nil {
+		lowerErr := strings.ToLower(rawErrBody)
+		if strings.Contains(lowerErr, "response_format") || strings.Contains(lowerErr, "json_schema") || strings.Contains(lowerErr, "structured") || strings.Contains(lowerErr, "unsupported") {
+			retryPayload := maps.Clone(payload)
+			delete(retryPayload, "response_format")
+			payload = retryPayload
+			retryCtx := ctx
+			if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
+				meta.IsFallback = true
+				retryCtx = telemetry.WithInferenceMeta(ctx, meta)
+			}
+			content, httpStatus, rawErrBody, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload, rejectTruncated)
+		}
+	}
 	for _, rejectKey := range []string{"reasoning", "think"} {
 		if err != nil && httpStatus == http.StatusBadRequest && payload[rejectKey] != nil && strings.Contains(strings.ToLower(rawErrBody), rejectKey) {
 			retryPayload := maps.Clone(payload)
@@ -491,17 +549,7 @@ func (c *Client) completeText(ctx context.Context, cfg Config, model, sysPrompt,
 			content, httpStatus, rawErrBody, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload, rejectTruncated)
 		}
 	}
-	if shouldRetryLengthTruncation(ctx, err, maxTokens) {
-		retryPayload := maps.Clone(payload)
-		retryPayload["max_tokens"] = min(max(maxTokens*2, 1024), MaxCompleteTextLengthRetryCap)
-		retryCtx := ctx
-		if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
-			meta.IsFallback = true
-			retryCtx = telemetry.WithInferenceMeta(ctx, meta)
-		}
-		content, _, _, err = c.completeTextOnce(retryCtx, baseURL, apiKey, effModel, isLocal, retryPayload, rejectTruncated)
-	}
-	return content, err
+	return content, payload, err
 }
 
 func (c *Client) completeTextOnce(ctx context.Context, baseURL, apiKey, effModel string, isLocal bool, payload map[string]any, rejectTruncated bool) (string, int, string, error) {

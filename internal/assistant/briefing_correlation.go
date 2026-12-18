@@ -908,6 +908,9 @@ func (e *Engine) resolveBriefingCorrelation(
 	if e.tryDeterministicBriefingMatch(pkt, trackKind, keys, liveBoard, neverKinds, excludedIDs, gCfg.MaxTracksPerBriefing, &res) {
 		return res
 	}
+	if matched, skipJev := tryRollingDigestBriefingMatch(pkt, e.ResolveStreamProfiles(), liveBoard, &res); matched || skipJev {
+		return res
+	}
 	if gCfg.JevEnabled == nil || *gCfg.JevEnabled {
 		verdict, win, p, m, cands := e.runJevCorrelationClassifier(ctx, cfg, gCfg, pkt, trackKind, keys, liveBoard, neverKinds, lessons)
 		res.Verdict = verdict

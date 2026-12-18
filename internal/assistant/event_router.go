@@ -85,6 +85,11 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 		now = time.Now().UTC()
 	}
 	cat, repo, sessionID, sev := inferDigestCategoryAndMeta([]events.Event{ev})
+	profiles := e.ResolveStreamProfiles()
+	profile := MatchStreamProfileForEvent(ev, profiles)
+	if profile.Category != "" && (cat == "other" || profile.Source != "builtin") {
+		cat = profile.Category
+	}
 	cleanSubj := truncateText(strings.TrimSpace(cmp.Or(ev.Subject, ev.Type)), 240)
 	subj, traceKey := resolveDigestBatchSubjectAndTrace(cleanSubj, []events.Event{ev})
 	targetCh := normalizeDigestChannel(resolveEventTargetChannel(cfg, ev))
@@ -106,6 +111,8 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 		Trusted:        ec.Trusted,
 		TrustSource:    ec.TrustSource,
 		Evidence:       evidenceForEvent(ev),
+		Items:          ev.Items,
+		TriageHints:    ev.TriageHints,
 		PayloadExcerpt: marshalEventPayloadAndEntityExcerpt(ev),
 		CreatedAt:      cmp.Or(ev.CreatedAt, formatTimerUTC(now.UTC())),
 	}
@@ -114,9 +121,14 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 	if e.store != nil {
 		activeBriefing, _ = e.store.FindMatchingActiveBriefing(traceKey, cat, subj)
 	}
+	archetype := profile.Archetype
+	if ev.TriageHints != nil && ev.TriageHints.Archetype != "" {
+		archetype = ev.TriageHints.Archetype
+	}
 	candidatePkt := DigestPacket{
 		TraceKey:         traceKey,
 		Category:         cat,
+		Archetype:        archetype,
 		Subject:          subj,
 		SuggestedChannel: targetCh,
 		Title:            title,
@@ -126,11 +138,14 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 		Repo:             repo,
 		Trusted:          ec.Trusted,
 	}
+	rollingKey := ResolveRollingKey(profile, ev.TriageHints, candidatePkt, now)
 	tier := resolveSettleTierForEvent(cfg.Triage, ev, candidatePkt, activeBriefing)
 
 	pkt, created, err := e.store.AppendEventToDigestPacket(AppendDigestEventInput{
 		TraceKey:                     traceKey,
 		Category:                     cat,
+		Archetype:                    archetype,
+		RollingKey:                   rollingKey,
 		Subject:                      subj,
 		SuggestedChannel:             targetCh,
 		Title:                        title,

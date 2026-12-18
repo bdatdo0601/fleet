@@ -358,8 +358,11 @@
         </div>
       {/if}
 
-      {#if recheckHint || expiryHint || item.expiry_condition || item.check_count > 0 || item.group_label || item.priority_score > 0 || item.priority_reason || item.watch_condition}
+      {#if recheckHint || expiryHint || item.expiry_condition || item.check_count > 0 || item.group_label || item.priority_score > 0 || item.priority_reason || item.watch_condition || item.archetype === "rolling_digest"}
         <div class="flex flex-wrap items-center gap-2 text-[10.5px] text-text-soft">
+          {#if item.archetype === "rolling_digest"}
+            <Badge text="Rolling digest" variant="info" />
+          {/if}
           {#if item.group_label}
             <span>{item.group_label}</span>
           {/if}
@@ -367,7 +370,7 @@
             <span class="font-mono tabular-nums">· P{Math.round(item.priority_score)}</span>
           {/if}
           {#if item.priority_reason}
-            <span>· {item.priority_reason}</span>
+            <span>· Why: {item.priority_reason}</span>
           {/if}
           {#if expiryHint}
             <span>· {expiryHint}</span>

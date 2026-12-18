@@ -43,6 +43,8 @@
   let priorContextDays = $state(7);
   let maxDefers = $state(4);
   let suggestRules = $state(false);
+  let structuredOutput = $state(true);
+  let distillPolicyEnabled = $state(true);
   let respectQuietHours = $state(true);
   let quietStart = $state("23:00");
   let quietEnd = $state("07:00");
@@ -60,6 +62,7 @@
   let ttlSlack = $state(24);
   let ttlMail = $state(48);
   let ttlAgent = $state(12);
+  let ttlRss = $state(24);
   let ttlOther = $state(24);
   let settleTiers = $state<SettleTierConfig[]>([]);
   let grouping = $state<BriefingGroupingConfig>({});
@@ -81,6 +84,17 @@
     return v === "drop_oldest_fyi" ? ("drop_oldest_fyi" as const) : ("collapse_fyi" as const);
   }
 
+  function applyCategoryTTLs(ttls: Record<string, number> | undefined) {
+    const map = ttls ?? {};
+
+    ttlGithub = map.github ?? 24;
+    ttlSlack = map.slack ?? 24;
+    ttlMail = map.mail ?? 48;
+    ttlAgent = map.agent ?? 12;
+    ttlRss = map.rss ?? 24;
+    ttlOther = map.other ?? 24;
+  }
+
   function applyTriageLifecycle(t: EventTriageConfig) {
     boardMaxItems = t.board_max_items ?? 15;
     overflowMode = normalizeOverflowMode(t.overflow_mode);
@@ -91,12 +105,7 @@
     digestRetention = t.digest_retention_days ?? 30;
     briefingRetention = t.briefing_retention_days ?? 30;
     triageInstructions = t.triage_instructions ?? "";
-    const ttls = t.fyi_ttl_hours_by_category ?? {};
-    ttlGithub = ttls.github ?? 24;
-    ttlSlack = ttls.slack ?? 24;
-    ttlMail = ttls.mail ?? 48;
-    ttlAgent = ttls.agent ?? 12;
-    ttlOther = ttls.other ?? 24;
+    applyCategoryTTLs(t.fyi_ttl_hours_by_category);
     settleTiers = Array.isArray(t.settle_tiers) ? t.settle_tiers.map((s) => ({ ...s })) : [];
     grouping = t.grouping ? { ...t.grouping } : {};
   }
@@ -117,6 +126,8 @@
     priorContextDays = t.prior_context_days ?? 7;
     maxDefers = t.max_defers ?? 4;
     suggestRules = t.suggest_rules === true;
+    structuredOutput = t.structured_output !== false;
+    distillPolicyEnabled = t.distill_policy_enabled !== false;
     respectQuietHours = t.respect_quiet_hours !== false;
     quietStart = ev.quiet_hours_start ?? "23:00";
     quietEnd = ev.quiet_hours_end ?? "07:00";
@@ -168,12 +179,15 @@
       prior_context_days: clampInt(priorContextDays, 1, 7),
       max_defers: clampInt(maxDefers, 1, 4),
       suggest_rules: suggestRules,
+      structured_output: structuredOutput,
+      distill_policy_enabled: distillPolicyEnabled,
       respect_quiet_hours: respectQuietHours,
       fyi_ttl_hours_by_category: {
         github: clampInt(ttlGithub, 1, 24),
         slack: clampInt(ttlSlack, 1, 24),
         mail: clampInt(ttlMail, 1, 48),
         agent: clampInt(ttlAgent, 1, 12),
+        rss: clampInt(ttlRss, 1, 24),
         other: clampInt(ttlOther, 1, 24),
       },
       board_max_items: clampInt(boardMaxItems, 1, 15),
@@ -365,12 +379,13 @@
         </select>
       </label>
       <label class="flex flex-col gap-1">
-        <span class="text-xs font-medium text-text-muted">FYI TTL (GH / Slack / Mail / Agent / Other h)</span>
-        <div class="grid grid-cols-5 gap-1">
+        <span class="text-xs font-medium text-text-muted">FYI TTL (GH / Slack / Mail / Agent / RSS / Other h)</span>
+        <div class="grid grid-cols-6 gap-1">
           <input class={INPUT_CLS} type="number" min="1" bind:value={ttlGithub} title="GitHub TTL hours" />
           <input class={INPUT_CLS} type="number" min="1" bind:value={ttlSlack} title="Slack TTL hours" />
           <input class={INPUT_CLS} type="number" min="1" bind:value={ttlMail} title="Mail TTL hours" />
           <input class={INPUT_CLS} type="number" min="1" bind:value={ttlAgent} title="Agent TTL hours" />
+          <input class={INPUT_CLS} type="number" min="1" bind:value={ttlRss} title="RSS TTL hours" />
           <input class={INPUT_CLS} type="number" min="1" bind:value={ttlOther} title="Other TTL hours" />
         </div>
       </label>
@@ -412,6 +427,14 @@
         <label class="flex items-center gap-1.5 cursor-pointer">
           <input type="checkbox" bind:checked={suggestRules} />
           <span>Allow Opt-in Rule Suggestions</span>
+        </label>
+        <label class="flex items-center gap-1.5 cursor-pointer">
+          <input type="checkbox" bind:checked={structuredOutput} />
+          <span>Structured JSON Schema Output</span>
+        </label>
+        <label class="flex items-center gap-1.5 cursor-pointer">
+          <input type="checkbox" bind:checked={distillPolicyEnabled} />
+          <span>Auto-Distill Editorial Policy</span>
         </label>
       </div>
     </Card>

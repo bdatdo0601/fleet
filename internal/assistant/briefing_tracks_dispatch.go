@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 func inferAgentTrackStatus(lastRaw DigestRawEvent, lastPayload map[string]any) string {
@@ -143,14 +145,14 @@ func matchReusableFYITrack(targetBefore *BriefingItem, trackKind, desiredLabel s
 	if targetBefore == nil {
 		return ""
 	}
-	if trackKind != "rss" && (targetBefore.Urgency != "fyi" || (trackKind != "mail" && trackKind != "other")) {
+	if trackKind != "rss" && targetBefore.Archetype != events.ArchetypeRollingDigest && (targetBefore.Urgency != "fyi" || (trackKind != "mail" && trackKind != "other")) {
 		return ""
 	}
 	for _, existing := range targetBefore.Tracks {
 		if existing.Kind != trackKind {
 			continue
 		}
-		if strings.EqualFold(existing.Label, desiredLabel) || (trackKind == "rss" && isGenericRSSLabel(existing.Label) && isGenericRSSLabel(desiredLabel)) {
+		if strings.EqualFold(existing.Label, desiredLabel) || ((trackKind == "rss" || targetBefore.Archetype == events.ArchetypeRollingDigest) && isGenericRSSLabel(existing.Label) && isGenericRSSLabel(desiredLabel)) {
 			return existing.ID
 		}
 	}
