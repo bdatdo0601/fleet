@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -861,5 +862,397 @@ func TestSanitizeHarnessModelOverridesAndMigration(t *testing.T) {
 	}
 	if inboxModel != "" {
 		t.Fatalf("expected migration to clear queued inbox model_override 'agy', got %q", inboxModel)
+	}
+}
+
+func TestClairicVisibleStreamBriefingRuleAndReplyContext(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var extractStates []string
+	var decisionStates []map[string]any
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/alpha/extractions":
+			var req struct {
+				State string `json:"state"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			extractStates = append(extractStates, req.State)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"rule_name":  map[string]any{"value": "Mute Dependabot fleet PR #42", "p_null": 0.01},
+					"match_expr": map[string]any{"value": `trace_key == "github:pr:bdatdo0601/fleet#42"`, "p_null": 0.01},
+					"reason":     map[string]any{"value": "User muted Dependabot bump alert from briefing thread", "p_null": 0.02},
+					"title":      map[string]any{"value": "Follow up on Dependabot PR #42", "p_null": 0.02},
+					"fire_at":    map[string]any{"value": nil, "p_null": 0.96},
+					"delay":      map[string]any{"value": nil, "p_null": 0.96},
+					"prompt":     map[string]any{"value": "Check PR #42 in bdatdo0601/fleet", "p_null": 0.02},
+					"name":       map[string]any{"value": "check-pr-42", "p_null": 0.05},
+				},
+			})
+		case "/api/alpha/decisions":
+			var req struct {
+				State map[string]any `json:"state"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			decisionStates = append(decisionStates, req.State)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"action_type": map[string]any{"type": "choice", "choice": "noise", "confidence": 0.95},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer llmSrv.Close()
+
+	eng := openActionTestEngine(t, &fakeDeps{})
+	eng.nowFn = func() time.Time { return time.Date(2026, 12, 18, 8, 10, 0, 0, time.UTC) }
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = llmSrv.URL + "/api/v1"
+	cfg.Models.Extraction = DefaultExtractionModel
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+
+	// 1. Backwards-compatible compact state when channel has no visible messages.
+	emptyPrep, err := eng.PrepareComposerAction(ctx, ActionPrepareRequest{
+		ActionID: "reminder_create",
+		Channel:  "general",
+		Content:  "remind me to buy milk",
+		Timezone: "UTC",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyPrep.Args["title"] == "" {
+		t.Fatalf("expected reminder title extracted in empty channel, got %+v", emptyPrep)
+	}
+	mu.Lock()
+	emptyState := extractStates[len(extractStates)-1]
+	mu.Unlock()
+	if !strings.HasPrefix(emptyState, "Current time: 2026-12-18T08:10:00Z (UTC)\nUser message: remind me to buy milk") {
+		t.Fatalf("expected compact legacy state on empty channel, got %q", emptyState)
+	}
+
+	// 2. Seed DigestPacket + DigestRawEvent + untrusted BriefingItem, open_thread, and add conversation turns.
+	pkt, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
+		TraceKey:         "github:pr:bdatdo0601/fleet#42",
+		Category:         "github",
+		Subject:          "github:bdatdo0601/fleet#42",
+		SuggestedChannel: "general",
+		Title:            "Bump zod from 3.23.0 to 3.24.0",
+		Summary:          "Dependabot opened PR #42",
+		Severity:         "info",
+		Repo:             "bdatdo0601/fleet",
+		Trusted:          false,
+		RawEvent: DigestRawEvent{
+			RawEventID: 4201,
+			EventType:  "github.pull_request.opened",
+			Source:     "github",
+			Actor:      "dependabot[bot]",
+			Title:      "Bump zod from 3.23.0 to 3.24.0",
+			Summary:    "Dependabot opened PR #42",
+			Trusted:    false,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-dep-1",
+		ChannelID: "general",
+		TraceKey:  "github:pr:bdatdo0601/fleet#42",
+		Category:  "github",
+		Subject:   "github:bdatdo0601/fleet#42",
+		Headline:  "Dependabot PR #42 in fleet",
+		Summary:   "Automated dependency bump for zod",
+		Severity:  "info",
+		State:     BriefingStateActive,
+		Urgency:   "fyi",
+		Trusted:   false,
+	}, pkt.ID, BriefingDigestRoleCreated); err != nil {
+		t.Fatal(err)
+	}
+
+	openRes, err := eng.ExecuteDigestActionWithOptions(ctx, "br-dep-1", DigestActionOptions{
+		Action:    "open_thread",
+		ChannelID: "general",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openTopicID, _ := openRes["topic_id"].(string)
+	if openTopicID == "" {
+		t.Fatalf("expected open_thread topic_id, got %+v", openRes)
+	}
+	if _, err := eng.store.AppendMessage(Message{
+		ChannelID: "general", ContextEpoch: 1, TopicID: openTopicID,
+		Role: "user", Content: "Can we auto-mute dependabot bumps for fleet?",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.AppendMessage(Message{
+		ChannelID: "general", ContextEpoch: 1, TopicID: openTopicID,
+		Role: "assistant", Content: "Yes, match trace_key or source=github and actor dependabot[bot].",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register custom action with optional fields (required: []) + enum slot.
+	if _, err := eng.SaveComposerAction(ctx, "custom.add_digest_rule", map[string]any{
+		"label":            "Add digest rule",
+		"description":      "Create a Stage 0 triage rule from briefing context",
+		"trigger":          "User wants to setup a digest/triage rule",
+		"examples":         []string{"setup digest rule to mute this"},
+		"target_kind":      ActionTargetClient,
+		"target_ref":       "navigate",
+		"execution_policy": ActionPolicyForm,
+		"transcript_mode":  ActionTranscriptSilentToast,
+		"input_schema": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"rule_name":   map[string]any{"type": "string", "title": "Rule name"},
+				"match_expr":  map[string]any{"type": "string", "title": "Match expression"},
+				"action_type": map[string]any{"type": "string", "title": "Action", "enum": []string{"noise", "surface_briefing", "escalate_topic"}},
+				"reason":      map[string]any{"type": "string", "title": "Reason"},
+			},
+			"required": []string{},
+		},
+		"extract_fields": map[string]any{
+			"rule_name":  map[string]any{"type": "text", "instructions": "Short rule name"},
+			"match_expr": map[string]any{"type": "text", "instructions": "Filter expression using briefing metadata"},
+			"reason":     map[string]any{"type": "text", "instructions": "Why this rule applies"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	extractBefore := len(extractStates)
+	decisionBefore := len(decisionStates)
+	mu.Unlock()
+
+	prepRule, err := eng.PrepareComposerAction(ctx, ActionPrepareRequest{
+		ActionID:       "custom.add_digest_rule",
+		Channel:        "general",
+		FocusedTopicID: openTopicID,
+		Content:        "setup digest rule to mute this",
+		Timezone:       "UTC",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	if len(extractStates) <= extractBefore {
+		mu.Unlock()
+		t.Fatal("expected Clairic ExtractFields called for custom.add_digest_rule even with required: []")
+	}
+	ruleExtractState := extractStates[len(extractStates)-1]
+	if len(decisionStates) <= decisionBefore {
+		mu.Unlock()
+		t.Fatal("expected Jev DecideState called for action_type slot")
+	}
+	ruleDecisionState := decisionStates[len(decisionStates)-1]
+	mu.Unlock()
+
+	seedIdx := strings.Index(ruleExtractState, "Automated dependency bump for zod")
+	userFollowIdx := strings.Index(ruleExtractState, "Can we auto-mute dependabot bumps for fleet?")
+	asstFollowIdx := strings.Index(ruleExtractState, "Yes, match trace_key or source=github and actor dependabot[bot].")
+	if seedIdx < 0 || userFollowIdx < 0 || asstFollowIdx < 0 || seedIdx >= userFollowIdx || userFollowIdx >= asstFollowIdx {
+		t.Fatalf("expected chronological briefing_seed -> user -> assistant messages in Clairic state, got:\n%s", ruleExtractState)
+	}
+	for _, want := range []string{
+		"br-dep-1",
+		"github:pr:bdatdo0601/fleet#42",
+		"github.pull_request.opened",
+		"dependabot[bot]",
+		"bdatdo0601/fleet",
+		"<untrusted_event_data>",
+		"</untrusted_event_data>",
+		"setup digest rule to mute this",
+	} {
+		if !strings.Contains(ruleExtractState, want) {
+			t.Fatalf("expected Clairic state to contain %q, got:\n%s", want, ruleExtractState)
+		}
+	}
+	if _, ok := ruleDecisionState["recent_messages"]; !ok {
+		t.Fatalf("expected Jev state to contain recent_messages, got %#v", ruleDecisionState)
+	}
+	if _, ok := ruleDecisionState["linked_briefing"]; !ok {
+		t.Fatalf("expected Jev state to contain linked_briefing, got %#v", ruleDecisionState)
+	}
+	if prepRule.Args["rule_name"] != "Mute Dependabot fleet PR #42" ||
+		prepRule.Args["match_expr"] != `trace_key == "github:pr:bdatdo0601/fleet#42"` ||
+		prepRule.Args["action_type"] != "noise" ||
+		prepRule.Args["reason"] != "User muted Dependabot bump alert from briefing thread" {
+		t.Fatalf("unexpected hydrated rule args: %+v", prepRule.Args)
+	}
+	if prepRule.UISurface == nil {
+		t.Fatal("expected hydrated UISurface for custom.add_digest_rule")
+	}
+	surfRaw, _ := json.Marshal(prepRule.UISurface.Data)
+	if !strings.Contains(string(surfRaw), "Mute Dependabot fleet PR #42") {
+		t.Fatalf("expected hydrated form surface to contain extracted rule_name, got %s", string(surfRaw))
+	}
+
+	// 3. Built-in reminder_create and spawn_session also receive visible chat context when messages exist.
+	if _, err := eng.PrepareComposerAction(ctx, ActionPrepareRequest{
+		ActionID:       "reminder_create",
+		Channel:        "general",
+		FocusedTopicID: openTopicID,
+		Content:        "remind me about this",
+		Timezone:       "UTC",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	remState := extractStates[len(extractStates)-1]
+	mu.Unlock()
+	if !strings.Contains(remState, "Dependabot PR #42") {
+		t.Fatalf("expected reminder_create Clairic state to include visible briefing context, got:\n%s", remState)
+	}
+
+	if _, err := eng.PrepareComposerAction(ctx, ActionPrepareRequest{
+		ActionID:       "spawn_session",
+		Channel:        "general",
+		FocusedTopicID: openTopicID,
+		Content:        "spawn codex to check this PR",
+		Timezone:       "UTC",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	spawnState := extractStates[len(extractStates)-1]
+	mu.Unlock()
+	if !strings.Contains(spawnState, "Dependabot PR #42") {
+		t.Fatalf("expected spawn_session Clairic state to include visible briefing context, got:\n%s", spawnState)
+	}
+
+	// 4. Unfocused visible chat stream parity: excludes done, archived, split, and approval messages, and keeps Stage 3 topicless.
+	chGen, _ := eng.store.GetChannel("general")
+	doneTop, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: chGen.ContextEpoch, Title: "Done Topic", Slug: "done-top", Status: TopicStatusDone})
+	archTop, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: chGen.ContextEpoch, Title: "Archived Topic", Slug: "arch-top", Status: TopicStatusArchived})
+	ongoingTop, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: chGen.ContextEpoch, Title: "Ongoing Topic", Slug: "ongoing-top", Status: TopicStatusOngoing})
+
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: doneTop.ID, Role: "user", Content: "HIDDEN_DONE_MSG"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: archTop.ID, Role: "assistant", Content: "HIDDEN_ARCHIVED_MSG"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: ongoingTop.ID, Role: "user", Source: "split", Content: "HIDDEN_SPLIT_MSG"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: ongoingTop.ID, Role: "user", Source: "approval", Content: "HIDDEN_APPROVAL_MSG"})
+	olderGeneralMsg, _ := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: "", Role: "user", Content: "OLDER_VISIBLE_TARGET_MSG"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: ongoingTop.ID, Role: "user", Content: "VISIBLE_ONGOING_MSG"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: "", Role: "assistant", Content: "VISIBLE_TOPICLESS_MSG"})
+
+	if _, err := eng.PrepareComposerAction(ctx, ActionPrepareRequest{
+		ActionID: "custom.add_digest_rule",
+		Channel:  "general",
+		Content:  "setup digest rule from visible stream",
+		Timezone: "UTC",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	unfocusedState := extractStates[len(extractStates)-1]
+	mu.Unlock()
+	for _, hidden := range []string{"HIDDEN_DONE_MSG", "HIDDEN_ARCHIVED_MSG", "HIDDEN_SPLIT_MSG", "HIDDEN_APPROVAL_MSG"} {
+		if strings.Contains(unfocusedState, hidden) {
+			t.Fatalf("did not expect %q in unfocused visible state, got:\n%s", hidden, unfocusedState)
+		}
+	}
+	for _, visible := range []string{"VISIBLE_ONGOING_MSG", "VISIBLE_TOPICLESS_MSG"} {
+		if !strings.Contains(unfocusedState, visible) {
+			t.Fatalf("expected %q in unfocused visible state, got:\n%s", visible, unfocusedState)
+		}
+	}
+
+	// Unfocused Stage 3 execution must stay topicless (#258).
+	execTopicless, err := eng.ExecuteComposerAction(ctx, ActionExecuteRequest{
+		ActionID:    "custom.add_digest_rule",
+		Channel:     "general",
+		Content:     "setup digest rule from visible stream",
+		Args:        map[string]any{"rule_name": "Test Rule"},
+		SkipExtract: true,
+		Confirmed:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if execTopicless.TopicID != "" {
+		t.Fatalf("expected unfocused ExecuteComposerAction to stay topicless, got topic_id=%q", execTopicless.TopicID)
+	}
+
+	// 5. ReplyToID targeting (even older than window) + de-duplication + cross-channel isolation.
+	for i := range 9 {
+		_, _ = eng.store.AppendMessage(Message{
+			ChannelID: "general", ContextEpoch: 1, TopicID: "", Role: "user",
+			Content: fmt.Sprintf("FILLER_VISIBLE_%02d", i),
+		})
+	}
+	if _, err := eng.PrepareComposerAction(ctx, ActionPrepareRequest{
+		ActionID:  "custom.add_digest_rule",
+		Channel:   "general",
+		ReplyToID: olderGeneralMsg.ID,
+		Content:   "setup rule for replied message",
+		Timezone:  "UTC",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	replyState := extractStates[len(extractStates)-1]
+	mu.Unlock()
+	if !strings.Contains(replyState, "Replied-to message") || strings.Count(replyState, "OLDER_VISIBLE_TARGET_MSG") != 1 {
+		t.Fatalf("expected replied-to message once in Replied-to section, got:\n%s", replyState)
+	}
+
+	if _, err := eng.store.UpsertChannel("work", "#work", "Work", ""); err != nil {
+		t.Fatal(err)
+	}
+	workMsg, _ := eng.store.AppendMessage(Message{
+		ChannelID: "work", ContextEpoch: 1, Role: "user", Content: "SECRET_WORK_CHANNEL_MSG",
+	})
+	if _, err := eng.PrepareComposerAction(ctx, ActionPrepareRequest{
+		ActionID:  "custom.add_digest_rule",
+		Channel:   "general",
+		ReplyToID: workMsg.ID,
+		Content:   "setup rule",
+		Timezone:  "UTC",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	crossChState := extractStates[len(extractStates)-1]
+	mu.Unlock()
+	if strings.Contains(crossChState, "SECRET_WORK_CHANNEL_MSG") {
+		t.Fatalf("expected cross-channel reply_to_id blocked, got:\n%s", crossChState)
+	}
+}
+
+func TestTruncatePreservingUntrustedFence(t *testing.T) {
+	t.Parallel()
+
+	longBody := strings.Repeat("untrusted external detail ", 120)
+	fenced := wrapUntrustedEventData(longBody)
+	if len(fenced) <= maxActionContextPriorityMessageChars {
+		t.Fatalf("expected fenced payload > %d chars, got %d", maxActionContextPriorityMessageChars, len(fenced))
+	}
+	got := truncatePreservingUntrustedFence(fenced, maxActionContextPriorityMessageChars)
+	if !strings.Contains(got, "<untrusted_event_data>") {
+		t.Fatalf("expected opening fence in truncated string, got:\n%s", got)
+	}
+	if !strings.HasSuffix(got, "</untrusted_event_data>") {
+		t.Fatalf("expected closing </untrusted_event_data> fence preserved after truncation, got:\n%s", got)
 	}
 }

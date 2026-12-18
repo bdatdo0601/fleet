@@ -24,6 +24,7 @@ import {
   dispatchComposerActionFormSubmit,
   dispatchComposerFastPath,
 } from './composerAssistFastPath';
+import { prepareActionPopoverState } from './composerSubmitHelpers';
 
 setupFleetTestServer();
 
@@ -455,5 +456,132 @@ describe('composerAssist controller and helpers', () => {
     expect(executeBodies[1]?.topic_id).toBe('explicit-top-1');
     expect(executeBodies[1]?.focused_topic_id).toBe('explicit-top-1');
     expect(executeBodies[1]?.force_new_topic).toBeUndefined();
+  });
+
+  it('forwards reply_to_id when replyTarget.msgId is positive and omits it when absent', async () => {
+    const prepareBodies: JsonObject[] = [];
+    const executeBodies: JsonObject[] = [];
+
+    testServer.use(
+      http.post('/v1/assistant/composer/actions/prepare', async ({ request }) => {
+        const body = readJsonObject(toJsonValue(await request.json()));
+
+        if (body) {
+          prepareBodies.push(body);
+        }
+
+        return HttpResponse.json({
+          action_id: 'custom.add_digest_rule',
+          label: 'Add digest rule',
+          execution_policy: 'form',
+          target_kind: 'client',
+          args: { rule_name: 'Mute PR alert' },
+          ready: true,
+          requires_confirm: true,
+          ui_surface: {
+            kind: 'a2ui',
+            data: { root: 'c', components: [{ id: 'c', component: 'Text', text: 'Rule' }] },
+          },
+        });
+      }),
+      http.post('/v1/assistant/composer/actions/execute', async ({ request }) => {
+        const body = readJsonObject(toJsonValue(await request.json()));
+
+        if (body) {
+          executeBodies.push(body);
+        }
+
+        return HttpResponse.json({
+          handled: true,
+          status: 'executed',
+          action_id: 'custom.add_digest_rule',
+          summary: 'Rule added.',
+        });
+      })
+    );
+
+    await prepareComposerAction({
+      action_id: 'custom.add_digest_rule',
+      channel: 'general',
+      content: 'setup digest rule',
+    });
+    await prepareComposerAction({
+      action_id: 'custom.add_digest_rule',
+      channel: 'general',
+      reply_to_id: 42,
+      content: 'setup digest rule',
+    });
+
+    expect(prepareBodies[0]?.reply_to_id).toBeUndefined();
+    expect(prepareBodies[1]?.reply_to_id).toBe(42);
+
+    const draftWithReply = {
+      rawText: 'setup digest rule',
+      pendingFiles: [],
+      replyTarget: {
+        msgId: 77,
+        label: 'Assistant',
+        topicId: 'top-brief',
+        preview: 'Briefing item',
+      },
+      sandboxMode: 'auto' as const,
+    };
+
+    const pop = await prepareActionPopoverState({
+      fp: {
+        kind: 'custom.add_digest_rule',
+        action_id: 'custom.add_digest_rule',
+        label: 'Add digest rule',
+      },
+      channel: 'general',
+      focusedTopicId: 'top-brief',
+      draft: draftWithReply,
+      timezone: 'UTC',
+    });
+
+    expect(pop).not.toBeNull();
+    expect(prepareBodies[2]?.reply_to_id).toBe(77);
+
+    const noopAsync = () => Promise.resolve();
+
+    const fastCtx = {
+      channel: 'general',
+      focusedTopicId: 'top-brief',
+      isComposer: true,
+      text: 'setup digest rule',
+      replyTarget: draftWithReply.replyTarget,
+      draft: draftWithReply,
+      clearComposerAfterSend: () => undefined,
+      tryHandleSlashCommand: () => Promise.resolve(false),
+      onLoadChannelData: noopAsync,
+      onToast: () => undefined,
+    };
+
+    await dispatchComposerFastPath(
+      {
+        kind: 'custom.add_digest_rule',
+        action_id: 'custom.add_digest_rule',
+        label: 'Add digest rule',
+      },
+      fastCtx
+    );
+    expect(executeBodies[0]?.reply_to_id).toBe(77);
+
+    await dispatchComposerFastPath(
+      {
+        kind: 'custom.add_digest_rule',
+        action_id: 'custom.add_digest_rule',
+        label: 'Add digest rule',
+      },
+      { ...fastCtx, replyTarget: null, draft: { ...draftWithReply, replyTarget: null } }
+    );
+    expect(executeBodies[1]?.reply_to_id).toBeUndefined();
+
+    if (!pop) {
+      throw new Error('expected prepared popover');
+    }
+
+    await dispatchComposerActionFormSubmit(pop, { rule_name: 'Mute PR alert' }, fastCtx);
+    expect(executeBodies[2]?.reply_to_id).toBe(77);
   });
 });
