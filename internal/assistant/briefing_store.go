@@ -92,23 +92,23 @@ func scanBriefingItem(scanner rowScanner) (BriefingItem, error) {
 	return b, nil
 }
 
-func normalizeBriefingGroupKeyAndLabel(item *BriefingItem) {
-	if item == nil {
-		return
+func extractSlackHeadlineChannel(headline string) string {
+	_, after, ok := strings.Cut(headline, "#")
+	if !ok {
+		return ""
 	}
-	gk := strings.TrimSpace(item.GroupKey)
-	if gk == "" {
-		gk = cmp.Or(item.TraceKey, item.Subject, item.Category)
+	rest := after
+	if sp := strings.IndexAny(rest, " \t("); sp > 0 {
+		rest = rest[:sp]
 	}
-	lowerGK := strings.ToLower(gk)
-	if strings.HasPrefix(lowerGK, "conv:slack:") {
-		if parts := strings.Split(lowerGK, ":"); len(parts) >= 5 {
-			gk = strings.Join(parts[:4], ":")
-		}
-	}
-	item.GroupKey = gk
+	return rest
+}
 
+func deriveNormalizedBriefingGroupLabel(item *BriefingItem, gk string) string {
 	gl := strings.TrimSpace(item.GroupLabel)
+	if isPerItemTraceGroupKey(gl, item.TraceKey) {
+		gl = ""
+	}
 	subjL := strings.ToLower(strings.TrimSpace(item.Subject))
 	headL := strings.ToLower(strings.TrimSpace(item.Headline))
 	if gl == "" || strings.EqualFold(gl, item.Category) {
@@ -122,20 +122,41 @@ func normalizeBriefingGroupKeyAndLabel(item *BriefingItem) {
 					break
 				}
 			}
-			if (gl == "" || strings.EqualFold(gl, item.Category)) && strings.Contains(item.Headline, "#") {
-				if idx := strings.Index(item.Headline, "#"); idx >= 0 {
-					rest := item.Headline[idx+1:]
-					if sp := strings.IndexAny(rest, " \t("); sp > 0 {
-						rest = rest[:sp]
-					}
-					if rest != "" {
-						gl = "Slack · #" + rest
-					}
+			if gl == "" || strings.EqualFold(gl, item.Category) {
+				if ch := extractSlackHeadlineChannel(item.Headline); ch != "" {
+					gl = "Slack · #" + ch
 				}
 			}
 		}
 	}
-	item.GroupLabel = cmp.Or(gl, item.Category)
+	labelCat := item.Category
+	if strings.TrimSpace(labelCat) == "" || strings.EqualFold(strings.TrimSpace(labelCat), "other") {
+		switch gk {
+		case "rss", "mail", "calendar", "vault", "agent", "infra", "github", "slack":
+			labelCat = gk
+		}
+	}
+	return cmp.Or(gl, deriveCategoryGroupLabel(labelCat))
+}
+
+func normalizeBriefingGroupKeyAndLabel(item *BriefingItem) {
+	if item == nil {
+		return
+	}
+	gk := strings.TrimSpace(item.GroupKey)
+	if gk == "" {
+		gk = cmp.Or(item.TraceKey, item.Subject, item.Category)
+	}
+	lowerGK := strings.ToLower(gk)
+	if isPerItemTraceGroupKey(gk, item.TraceKey) {
+		gk = sectionBucketForLegacyTraceGroup(lowerGK, strings.ToLower(strings.TrimSpace(item.Category)))
+	} else if strings.HasPrefix(lowerGK, "conv:slack:") {
+		if parts := strings.Split(lowerGK, ":"); len(parts) >= 5 {
+			gk = strings.Join(parts[:4], ":")
+		}
+	}
+	item.GroupKey = gk
+	item.GroupLabel = deriveNormalizedBriefingGroupLabel(item, gk)
 }
 
 // CreateBriefingItem inserts a durable Briefing status record and links its source Digest packet.
@@ -158,7 +179,7 @@ func (s *Store) CreateBriefingItem(item BriefingItem, digestID, role string) (Br
 	}
 	normalizeBriefingGroupKeyAndLabel(&item)
 	item.Headline = truncateText(cmp.Or(strings.TrimSpace(item.Headline), "Briefing Item"), 200)
-	item.Summary = truncateText(strings.TrimSpace(item.Summary), 800)
+	item.Summary = truncateText(strings.TrimSpace(item.Summary), 1600)
 	item.LiveStatus = truncateText(strings.TrimSpace(item.LiveStatus), 200)
 	item.SuggestedAction = truncateText(strings.TrimSpace(item.SuggestedAction), 240)
 	if item.WatchMaxChecks <= 0 {
@@ -242,6 +263,7 @@ func (s *Store) UpdateBriefingFromTriage(id string, patch BriefingUpdatePatch, d
 
 	applyBriefingTextAndPriorityPatch(&cur, patch)
 	applyBriefingRollingContextPatch(&cur, patch)
+	normalizeBriefingGroupKeyAndLabel(&cur)
 	cur.UpdatedAt = nowISO
 
 	if _, err := tx.Exec(
@@ -841,7 +863,7 @@ func applyBriefingTextAndPriorityPatch(cur *BriefingItem, patch BriefingUpdatePa
 		cur.Headline = truncateText(strings.TrimSpace(patch.Headline), 200)
 	}
 	if patch.Summary != "" {
-		cur.Summary = truncateText(strings.TrimSpace(patch.Summary), 800)
+		cur.Summary = truncateText(strings.TrimSpace(patch.Summary), 1600)
 	}
 	if patch.LiveStatus != "" {
 		cur.LiveStatus = truncateText(strings.TrimSpace(patch.LiveStatus), 200)

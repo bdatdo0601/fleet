@@ -814,4 +814,75 @@ describe('ChatBriefingDrawer', () => {
     expect(flatArticles).toHaveLength(1);
     expect(flatArticles[0]?.classList.contains('shrink-0')).toBe(true);
   });
+
+  it('groups legacy and normalized RSS briefings under Reading & RSS and renders RSS track badges', async () => {
+    const nowMs = Date.now();
+    const iso = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
+
+    const rssBoard = {
+      items: [
+        {
+          digest_id: 'lb-rss-1',
+          category: 'other',
+          severity: 'info',
+          subject: 'interest:rss',
+          title: 'Daily RSS digest',
+          brief_line: 'Compiler and database performance deep dives',
+          summary: 'Two engineering posts worth reading.',
+          channel_id: 'general',
+          group_key: 'bigboi.interest.synced:src-1',
+          group_label: 'General',
+          urgency: 'fyi',
+          priority_score: 62,
+          event_count: 1,
+          tracks: [
+            {
+              id: 'trk-rss-1',
+              briefing_id: 'lb-rss-1',
+              trace_key: 'interest:rss',
+              kind: 'rss',
+              label: 'Lobsters & Pragmatic',
+              status: 'active',
+              trusted: false,
+              link_source: 'triage_llm',
+              created_at: iso(-20 * 60_000),
+              updated_at: iso(-20 * 60_000),
+            },
+          ],
+          created_at: iso(-20 * 60_000),
+          updated_at: iso(-20 * 60_000),
+        },
+        {
+          digest_id: 'lb-rss-2',
+          category: 'rss',
+          severity: 'info',
+          subject: 'interest:source:src-2',
+          title: 'Weekly systems feed',
+          brief_line: 'Distributed consensus notes and storage benchmarks',
+          summary: 'New benchmark walkthroughs.',
+          channel_id: 'general',
+          group_key: 'interest:source:src-2',
+          group_label: 'RSS',
+          urgency: 'fyi',
+          priority_score: 58,
+          event_count: 1,
+          created_at: iso(-10 * 60_000),
+          updated_at: iso(-10 * 60_000),
+        },
+      ],
+      counts: { total: 2, action: 0, fyi: 2, deferred: 0 },
+      max_items: 24,
+      recheck_policy: 'active',
+    };
+
+    testServer.use(http.get('/v1/assistant/briefing', () => HttpResponse.json(rssBoard)));
+
+    render(ChatBriefingDrawer, { props: { active: true } });
+
+    await screen.findByText('Reading & RSS');
+    const firstItem = await screen.findByText('Compiler and database performance deep dives');
+    await screen.findByText('Distributed consensus notes and storage benchmarks');
+    await fireEvent.click(firstItem);
+    expect(screen.getAllByText('RSS').length).toBeGreaterThanOrEqual(1);
+  });
 });

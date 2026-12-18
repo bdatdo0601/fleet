@@ -564,6 +564,10 @@ func inferDigestCategoryFromEvent(evType, current string, ev events.Event) strin
 		return "calendar"
 	case strings.HasPrefix(evType, "bigboi.vault.") || strings.HasPrefix(evType, "vault."):
 		return "vault"
+	case strings.HasPrefix(evType, "rss.") || strings.Contains(evType, "interest.") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(ev.Subject)), "interest:") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(ev.Subject)), "rss:"):
+		return "rss"
 	default:
 		if conv, ok := extractConversationPayload(ev); ok && conv.Provider != "" {
 			return conv.Provider
@@ -658,15 +662,15 @@ func mergeDigestBindings(existing, added []TopicBinding) []TopicBinding {
 }
 
 func buildDeterministicDigestSummary(evs []events.Event, fallbackTitle, fallbackSummary string) (title, summary string) {
-	title = strings.TrimSpace(fallbackTitle)
-	summary = strings.TrimSpace(fallbackSummary)
+	title = cleanEventText(fallbackTitle)
+	summary = cleanEventText(fallbackSummary)
 	if title == "" && len(evs) > 0 {
-		title = cmp.Or(evs[len(evs)-1].Title, evs[len(evs)-1].Type)
+		title = cleanEventText(cmp.Or(evs[len(evs)-1].Title, evs[len(evs)-1].Type))
 	}
 	if summary == "" && len(evs) > 0 {
-		summary = cmp.Or(evs[len(evs)-1].Summary, evs[len(evs)-1].Title)
+		summary = cleanEventText(cmp.Or(evs[len(evs)-1].Summary, evs[len(evs)-1].Title))
 	}
-	return truncateText(title, 160), truncateText(summary, 600)
+	return truncateText(title, 160), truncateText(summary, 1200)
 }
 
 func marshalPayloadExcerpt(payload map[string]any) string {

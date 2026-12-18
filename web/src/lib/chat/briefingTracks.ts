@@ -109,6 +109,10 @@ export function trackKindBadgeLabel(kind: string) {
       return 'Mail';
     case 'calendar':
       return 'Cal';
+    case 'rss':
+      return 'RSS';
+    case 'vault':
+      return 'Vault';
     case 'incident':
       return 'Incident';
     default:

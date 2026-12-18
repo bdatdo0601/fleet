@@ -12,13 +12,12 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
-	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
 	metaKeyTriageLastStatus   = "events_triage_last_status"
 	triageMaxCardsPerSweep    = 20
-	triageDecisionTimeout     = 25 * time.Second
+	triageDecisionTimeout     = 60 * time.Second
 	triageMaxTransientRetries = 2
 	triageRetryBackoff        = 60 * time.Second
 )
@@ -58,6 +57,8 @@ type triageDecisionItem struct {
 	NotifyMode        string           `json:"notify_mode"` // silent | notify | urgent
 	TargetBriefingID  string           `json:"target_briefing_id,omitempty"`
 	AbsorbBriefingIDs []string         `json:"absorb_briefing_ids,omitempty"`
+	BundleKey         string           `json:"bundle_key,omitempty"`
+	ReplaceFacts      bool             `json:"replace_facts,omitempty"`
 	LinkDecision      string           `json:"link_decision,omitempty"` // attach | suggest | new
 	SuggestBriefingID string           `json:"suggest_briefing_id,omitempty"`
 	SuggestReason     string           `json:"suggest_reason,omitempty"`
@@ -329,40 +330,39 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	stage0Decisions, stage2Queue := e.evaluateStage0TriageQueue(due, rules, tCfg, now, nowISO)
 
 	var candMap map[string]Topic
-	var stage2Decisions []resolvedTriageCard
-	var llmErr error
-	if len(stage2Queue) > 0 {
-		var candTopics []map[string]any
+	var candTopics []map[string]any
+	if len(stage0Decisions) > 0 || len(stage2Queue) > 0 {
 		candMap, candTopics = e.loadCandidateTriageTopics(12)
-		activeBoard, _ := e.store.ListLiveBriefingItems("")
-		e.hydrateBriefingAttachedSessions(activeBoard)
-		corrRules, _ := e.store.ListCorrelationRules()
-		lessons, _ := e.store.ListRecentGroupingLessons(6)
-		e.enrichStage2QueueWithCorrelation(ctx, cfg, tCfg, stage2Queue, activeBoard, corrRules, lessons)
-		stage2Decisions, llmErr = e.evaluateStage2TriageLLM(ctx, cfg, tCfg, stage2Queue, candTopics, activeBoard, lessons, now)
-		if llmErr != nil {
-			st.LastError = llmErr.Error()
-			// Requeue sealed packets back to collecting unless permanent failure so nothing is dropped.
-			e.handleStage2TriageFailure(ctx, stage2Queue, mode, llmErr, now)
-		}
+	}
+	notifyByChannel := make(map[string]*triageChannelNotifySummary)
+	sweepKeyToBriefing := make(map[string]string)
+	sweepBundleToBriefing := make(map[string]string)
+
+	reviewedCount := 0
+	if len(stage0Decisions) > 0 {
+		e.executeTriageCardsBatch(ctx, cfg, tCfg, stage0Decisions, candMap, mode, opts.Force, now, notifyByChannel, sweepKeyToBriefing, sweepBundleToBriefing, &st)
+		reviewedCount += len(stage0Decisions)
+	}
+	if len(stage2Queue) > 0 {
+		stage2Reviewed, _ := e.runStage2TriageBatches(ctx, cfg, tCfg, stage2Queue, candMap, candTopics, mode, opts.Force, now, notifyByChannel, sweepKeyToBriefing, sweepBundleToBriefing, &st)
+		reviewedCount += stage2Reviewed
+	}
+	if len(notifyByChannel) > 0 {
+		e.emitRolledUpTriageNotifications(ctx, cfg, notifyByChannel, now)
+	}
+	if reviewedCount > 0 {
+		e.PruneLiveBriefingBoard(now)
 	}
 
-	allCards := make([]resolvedTriageCard, 0, len(stage0Decisions)+len(stage2Decisions))
-	allCards = append(allCards, stage0Decisions...)
-	allCards = append(allCards, stage2Decisions...)
-	if len(allCards) > 0 {
-		e.executeTriageDecisions(ctx, cfg, tCfg, allCards, candMap, mode, opts.Force, now, &st)
-	}
-
-	st.ReviewedCount = len(allCards)
+	st.ReviewedCount = reviewedCount
 	st.PendingDigestsCount = e.store.CountPendingDigests()
 	st.OpenCount = e.store.CountActiveBriefingItems("")
 	e.saveTriageStatus(st)
 
-	if len(allCards) > 0 {
+	if reviewedCount > 0 {
 		e.publishEvent(StreamEvent{
 			Type: "digest_updated",
-			Data: map[string]any{"action": "triage_sweep", "reviewed": len(allCards), "mode": mode},
+			Data: map[string]any{"action": "triage_sweep", "reviewed": reviewedCount, "mode": mode},
 		})
 		e.publishEvent(StreamEvent{
 			Type: "attention_updated",
@@ -465,109 +465,6 @@ func (e *Engine) enrichStage2QueueWithCorrelation(
 			queue[i].ActiveBrief = corr.TargetBriefing
 		}
 	}
-}
-
-func (e *Engine) evaluateStage2TriageLLM(
-	ctx context.Context,
-	cfg Config,
-	tCfg EventTriageConfig,
-	queue []stage2LLMRequestPacket,
-	candTopics []map[string]any,
-	activeBoard []BriefingItem,
-	lessons []string,
-	now time.Time,
-) ([]resolvedTriageCard, error) {
-	if e.llm == nil || (strings.TrimSpace(cfg.APIKey) == "" && !cfg.LocalLLM.Enabled) {
-		// Deterministic safe fallback when LLM is not configured (e.g. unit tests without fake/live LLM).
-		out := make([]resolvedTriageCard, 0, len(queue))
-		for _, item := range queue {
-			out = append(out, buildDeterministicFallbackDecision(item, tCfg))
-		}
-		return out, nil
-	}
-
-	packetViews := make([]map[string]any, 0, len(queue))
-	byID := make(map[string]stage2LLMRequestPacket, len(queue))
-	for _, item := range queue {
-		updatedItem, view := e.buildStage2PacketView(ctx, cfg, tCfg, item, now)
-		byID[updatedItem.Packet.ID] = updatedItem
-		packetViews = append(packetViews, view)
-	}
-
-	reqBody := map[string]any{
-		"now":                formatTimerUTC(now.UTC()),
-		"quiet_hours_active": inQuietHours(cfg.Events, now),
-		"packets":            packetViews,
-		"active_briefings":   buildActiveBriefingPromptViews(activeBoard),
-		"candidate_topics":   candTopics,
-	}
-	if len(lessons) > 0 {
-		reqBody["grouping_lessons"] = lessons
-	}
-	userBytes, _ := json.Marshal(reqBody)
-	sysPrompt := BuildTriageSystemPrompt(cfg, tCfg)
-	model := resolveTriageModel(cfg, tCfg)
-
-	callCtx, cancel := context.WithTimeout(ctx, triageDecisionTimeout)
-	defer cancel()
-	sCtx := telemetry.WithInferenceMeta(callCtx, telemetry.InferenceMeta{
-		Lane:   "background",
-		Module: "triage",
-		Stream: "triage.decision",
-	})
-	respText, err := e.llm.CompleteText(sCtx, cfg, model, sysPrompt, string(userBytes), 2200)
-	if err != nil {
-		return nil, err
-	}
-
-	rawJSON := extractJSONObject(respText)
-	if rawJSON == "" {
-		return nil, errors.New("triage LLM returned non-JSON response")
-	}
-	var parsed struct {
-		Decisions       []triageDecisionItem   `json:"decisions"`
-		RuleSuggestions []TriageRuleSuggestion `json:"rule_suggestions"`
-	}
-	if uErr := json.Unmarshal([]byte(rawJSON), &parsed); uErr != nil {
-		return nil, fmt.Errorf("triage LLM returned invalid JSON: %w", uErr)
-	}
-
-	if tCfg.SuggestRules != nil && *tCfg.SuggestRules && e.store != nil {
-		for _, sug := range parsed.RuleSuggestions {
-			_, _ = e.store.CreateTriageRuleSuggestion(sug)
-		}
-	}
-
-	decByID := make(map[string]triageDecisionItem, len(parsed.Decisions))
-	for _, d := range parsed.Decisions {
-		did := strings.TrimSpace(d.DigestID)
-		if did == "" {
-			continue
-		}
-		d.ActorType = ActorTypeLLM
-		d.ActorID = model
-		decByID[did] = d
-	}
-
-	out := make([]resolvedTriageCard, 0, len(queue))
-	for _, item := range queue {
-		dec, ok := decByID[item.Packet.ID]
-		if !ok {
-			card := buildDeterministicFallbackDecision(item, tCfg)
-			out = append(out, card)
-			continue
-		}
-		enforceStage2Constraints(&dec, item, tCfg)
-		out = append(out, resolvedTriageCard{
-			Packet:       item.Packet,
-			Decision:     dec,
-			ActiveBrief:  item.ActiveBrief,
-			Correlation:  item.Correlation,
-			Channel:      cmp.Or(item.Constraints.ForceChannel, dec.Channel, item.Packet.SuggestedChannel, "general"),
-			MatchedTopic: dec.MatchedTopicID,
-		})
-	}
-	return out, nil
 }
 
 func (e *Engine) evaluateStage0TriageQueue(
@@ -821,8 +718,8 @@ func buildDeterministicFallbackDecision(item stage2LLMRequestPacket, _ EventTria
 		Action:          act,
 		NotifyMode:      notify,
 		Channel:         cmp.Or(item.Constraints.ForceChannel, pkt.SuggestedChannel, "general"),
-		Headline:        cmp.Or(pkt.Title, "Event Update"),
-		Summary:         pkt.Summary,
+		Headline:        cmp.Or(cleanEventText(pkt.Title), "Event Update"),
+		Summary:         cleanEventText(pkt.Summary),
 		Urgency:         urgency,
 		PriorityScore:   fallbackPriorityScoreForPacket(pkt, urgency),
 		SuggestedAction: "",
@@ -836,6 +733,12 @@ func buildDeterministicFallbackDecision(item stage2LLMRequestPacket, _ EventTria
 	}
 	if item.ActiveBrief != nil {
 		dec.TargetBriefingID = item.ActiveBrief.ID
+		if strings.TrimSpace(item.ActiveBrief.Headline) != "" {
+			dec.Headline = ""
+		}
+		if strings.TrimSpace(item.ActiveBrief.Summary) != "" {
+			dec.Summary = ""
+		}
 	}
 	for _, mc := range item.Correlation.MergeCandidates {
 		if mc.Source == LinkSourceDeterministic && mc.BriefingID != "" && mc.BriefingID != dec.TargetBriefingID {

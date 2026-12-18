@@ -118,11 +118,51 @@ func extractPacketCanonicalRepoAndBranch(pkt DigestPacket, keys []EntityKeyEntry
 	return repo, branch
 }
 
+func isGenericRSSLabel(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "rss", "rss feed", "reading", "reading & rss", "other":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchExistingTrackByTrace(targetBefore *BriefingItem, trackTrace string) string {
+	if targetBefore == nil {
+		return ""
+	}
+	for _, existing := range targetBefore.Tracks {
+		if strings.EqualFold(existing.TraceKey, trackTrace) {
+			return existing.ID
+		}
+	}
+	return ""
+}
+
+func matchReusableFYITrack(targetBefore *BriefingItem, trackKind, desiredLabel string) string {
+	if targetBefore == nil {
+		return ""
+	}
+	if trackKind != "rss" && (targetBefore.Urgency != "fyi" || (trackKind != "mail" && trackKind != "other")) {
+		return ""
+	}
+	for _, existing := range targetBefore.Tracks {
+		if existing.Kind != trackKind {
+			continue
+		}
+		if strings.EqualFold(existing.Label, desiredLabel) || (trackKind == "rss" && isGenericRSSLabel(existing.Label) && isGenericRSSLabel(desiredLabel)) {
+			return existing.ID
+		}
+	}
+	return ""
+}
+
 func resolveTargetTrackIDAndKind(
 	savedID string,
 	targetBefore *BriefingItem,
 	pkt DigestPacket,
 	corr CorrelationResult,
+	desiredLabel string,
 ) (trackID, trackTrace, trackKind string) {
 	trackTrace = cmp.Or(pkt.TraceKey, pkt.Subject, "digest:"+pkt.ID)
 	trackKind = cmp.Or(corr.TrackKind, "other")
@@ -139,13 +179,11 @@ func resolveTargetTrackIDAndKind(
 			trackID = corr.MatchedTrack.ID
 		}
 	}
-	if trackID == "" && targetBefore != nil {
-		for _, existing := range targetBefore.Tracks {
-			if strings.EqualFold(existing.TraceKey, trackTrace) {
-				trackID = existing.ID
-				break
-			}
-		}
+	if trackID == "" {
+		trackID = matchExistingTrackByTrace(targetBefore, trackTrace)
+	}
+	if trackID == "" {
+		trackID = matchReusableFYITrack(targetBefore, trackKind, desiredLabel)
 	}
 	return trackID, trackTrace, trackKind
 }
@@ -163,17 +201,55 @@ func collectPeerTrackKinds(targetBefore *BriefingItem, currentTrackID string) []
 	return peerKinds
 }
 
+func collectExclusionSourceKeys(entityKeys []EntityKeyEntry, savedBrief BriefingItem, targetBefore *BriefingItem) []string {
+	keys := keyStringSet(entityKeys)
+	appendBriefKeys := func(b BriefingItem) {
+		if b.TraceKey != "" {
+			keys = appendUniqueString(keys, b.TraceKey)
+		}
+		for _, k := range b.EntityKeys {
+			keys = appendUniqueString(keys, k)
+		}
+		for _, tr := range b.Tracks {
+			if tr.TraceKey != "" {
+				keys = appendUniqueString(keys, tr.TraceKey)
+			}
+		}
+	}
+	appendBriefKeys(savedBrief)
+	if targetBefore != nil {
+		appendBriefKeys(*targetBefore)
+	}
+	return keys
+}
+
 func (e *Engine) absorbBriefingsForSync(
+	untrustedSuggestOnly bool,
 	savedBrief BriefingItem,
+	targetBefore *BriefingItem,
 	trID, trKind, repo, linkSrc, nowISO string,
+	pkt DigestPacket,
 	dec triageDecisionItem,
 	corr CorrelationResult,
-	pktID string,
 	peerKinds []string,
 ) BriefingItem {
+	srcKeys := collectExclusionSourceKeys(corr.EntityKeys, savedBrief, targetBefore)
 	for _, absorbID := range dec.AbsorbBriefingIDs {
 		cleanAbsorb := strings.TrimSpace(absorbID)
 		if cleanAbsorb == "" || cleanAbsorb == savedBrief.ID {
+			continue
+		}
+		absorbBrief := e.getLiveBriefingByID(cleanAbsorb)
+		if absorbBrief == nil {
+			continue
+		}
+		if isBriefingExcludedForPacket(e.store, *absorbBrief, srcKeys, pkt.TraceKey, corr.NeverGroupKinds, 0) {
+			continue
+		}
+		if untrustedSuggestOnly && ((!pkt.Trusted && absorbBrief.Trusted) || (!savedBrief.Trusted && absorbBrief.Trusted) || (savedBrief.Trusted && !absorbBrief.Trusted && linkSrc != LinkSourceDeterministic)) {
+			continue
+		}
+		if linkSrc != LinkSourceDeterministic && e.hasCompetingPRKey(*absorbBrief, trKind, corr.EntityKeys) {
 			continue
 		}
 		merged, mErr := e.store.MergeBriefings(cleanAbsorb, savedBrief.ID, linkSrc, cmp.Or(dec.Reason, "triage consolidation"))
@@ -186,7 +262,7 @@ func (e *Engine) absorbBriefingsForSync(
 			BriefingID:       savedBrief.ID,
 			TargetBriefingID: cleanAbsorb,
 			TrackID:          trID,
-			DigestID:         pktID,
+			DigestID:         pkt.ID,
 			TrackKind:        trKind,
 			PeerTrackKinds:   peerKinds,
 			LinkSource:       linkSrc,
@@ -265,6 +341,7 @@ func (e *Engine) refreshBriefingDomainGroupAfterSync(savedBrief BriefingItem, re
 }
 
 func (e *Engine) syncBriefingTrackAndConsolidation(
+	tCfg EventTriageConfig,
 	savedBrief BriefingItem,
 	targetBefore *BriefingItem,
 	pkt DigestPacket,
@@ -275,17 +352,20 @@ func (e *Engine) syncBriefingTrackAndConsolidation(
 	if e == nil || e.store == nil || savedBrief.ID == "" {
 		return savedBrief
 	}
+	gCfg := normalizeBriefingGroupingConfig(tCfg.Grouping)
+	untrustedSuggestOnly := gCfg.UntrustedSemanticMode == UntrustedSemanticSuggestOnly
 	repo, branch := extractPacketCanonicalRepoAndBranch(pkt, corr.EntityKeys)
 	trackStatus, statusLine := deriveTrackStatusAndLine(pkt, dec, corr.TrackKind)
 	linkSrc, linkConf := resolveTrackLinkProvenance(corr, dec, targetBefore)
-	trackID, trackTrace, trackKind := resolveTargetTrackIDAndKind(savedBrief.ID, targetBefore, pkt, corr)
+	desiredLabel := cmp.Or(strings.TrimSpace(dec.TrackLabel), corr.TrackLabel, savedBrief.Headline)
+	trackID, trackTrace, trackKind := resolveTargetTrackIDAndKind(savedBrief.ID, targetBefore, pkt, corr, desiredLabel)
 
 	tr, err := e.store.UpsertBriefingTrack(BriefingTrack{
 		ID:             trackID,
 		BriefingID:     savedBrief.ID,
 		TraceKey:       trackTrace,
 		Kind:           trackKind,
-		Label:          cmp.Or(strings.TrimSpace(dec.TrackLabel), corr.TrackLabel, savedBrief.Headline),
+		Label:          desiredLabel,
 		Status:         trackStatus,
 		StatusLine:     statusLine,
 		SessionID:      cmp.Or(pkt.SessionID, corr.RelatedSessionID),
@@ -303,7 +383,7 @@ func (e *Engine) syncBriefingTrackAndConsolidation(
 	}
 
 	peerKinds := collectPeerTrackKinds(targetBefore, tr.ID)
-	savedBrief = e.absorbBriefingsForSync(savedBrief, tr.ID, tr.Kind, repo, linkSrc, nowISO, dec, corr, pkt.ID, peerKinds)
+	savedBrief = e.absorbBriefingsForSync(untrustedSuggestOnly, savedBrief, targetBefore, tr.ID, tr.Kind, repo, linkSrc, nowISO, pkt, dec, corr, peerKinds)
 	e.recordSuggestedLinkForSync(savedBrief, tr.ID, tr.Kind, repo, nowISO, dec, corr, pkt.ID)
 	savedBrief = e.refreshBriefingDomainGroupAfterSync(savedBrief, repo)
 

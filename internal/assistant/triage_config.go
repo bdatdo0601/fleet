@@ -166,6 +166,7 @@ func DefaultFYIttlHoursByCategory() map[string]int {
 		"slack":    12,
 		"calendar": 24,
 		"agent":    24,
+		"rss":      24,
 		"other":    24,
 	}
 }
