@@ -36,6 +36,7 @@ export interface ComposerActionPrepareRequest {
   channel: string;
   topic_id?: string;
   focused_topic_id?: string;
+  reply_to_id?: number;
   content: string;
   args?: JsonObject;
   timezone?: string;
@@ -60,6 +61,7 @@ export interface ComposerActionExecuteRequest {
   channel: string;
   topic_id?: string;
   focused_topic_id?: string;
+  reply_to_id?: number;
   force_new_topic?: boolean;
   content: string;
   args?: JsonObject;
@@ -181,6 +183,10 @@ function buildActionRequestBody(req: ComposerActionPrepareRequest | ComposerActi
 
   if (req.focused_topic_id) {
     body.focused_topic_id = req.focused_topic_id;
+  }
+
+  if (req.reply_to_id && req.reply_to_id > 0) {
+    body.reply_to_id = req.reply_to_id;
   }
 
   if (req.args) {

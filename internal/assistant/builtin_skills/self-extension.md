@@ -42,7 +42,7 @@ custom.triage_prs(limit=5)
 ```
 
 ## 4. Authoring Composer Actions (`action_admin.*`)
-- Register zero-assistant-wake quick actions in SQLite so short chat inputs match via Stage 1 (Jev), extract inputs via Stage 2 (Clairic / Jev / Fast), prompt missing fields via embedded A2UI `ui_dsl`, and submit Stage 3 directly.
+- Register zero-assistant-wake quick actions in SQLite so short chat inputs match via Stage 1 (Jev), extract inputs via Stage 2 (Clairic / Jev / Fast — which automatically receives recent visible chat stream messages, reply target, and linked briefing metadata), prompt missing fields via embedded A2UI `ui_dsl`, and submit Stage 3 directly.
 - Bind existing MCP tools (`target_kind="mcp"`, `target_ref="mcp.<server>.<tool>"`) or pair `custom_admin.write` + `action_admin.write` (`target_kind="custom_tool"`, `target_ref="custom.<name>"`) inside one `code_exec` block.
 - Always dry-run new actions with `action_admin.test(id=..., utterances=[...])` to verify retrieval, Jev routing, schema extraction, and `ui_dsl` compilation.
 

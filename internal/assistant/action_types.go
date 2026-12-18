@@ -72,6 +72,7 @@ type ActionPrepareRequest struct {
 	Channel        string         `json:"channel"`
 	TopicID        string         `json:"topic_id,omitempty"`
 	FocusedTopicID string         `json:"focused_topic_id,omitempty"`
+	ReplyToID      int64          `json:"reply_to_id,omitempty"`
 	Content        string         `json:"content"`
 	Args           map[string]any `json:"args,omitempty"`
 	Timezone       string         `json:"timezone,omitempty"`
@@ -98,6 +99,7 @@ type ActionExecuteRequest struct {
 	Channel        string         `json:"channel"`
 	TopicID        string         `json:"topic_id,omitempty"`
 	FocusedTopicID string         `json:"focused_topic_id,omitempty"`
+	ReplyToID      int64          `json:"reply_to_id,omitempty"`
 	ForceNewTopic  bool           `json:"force_new_topic,omitempty"`
 	Content        string         `json:"content"`
 	Args           map[string]any `json:"args,omitempty"`
