@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -142,23 +141,6 @@ func (e *Engine) bindTopicOpsContextsFromPayload(topicID string, payload map[str
 	}
 }
 
-func (e *Engine) attachEventBindings(topicID string, ev events.Event, payload map[string]any) {
-	bindings := extractConversationBindingsFromEvents([]events.Event{ev})
-	opsBindings := extractOpsBindingsFromEvents([]events.Event{ev})
-	if topicID != "" && len(bindings) > 0 {
-		e.bindTopicConversationContexts(topicID, bindings)
-	}
-	if topicID != "" && len(opsBindings) > 0 {
-		e.bindTopicOpsContexts(topicID, opsBindings)
-	}
-	if len(bindings) > 0 {
-		payload["conversation_bindings"] = bindings
-	}
-	if len(opsBindings) > 0 {
-		payload["ops_bindings"] = opsBindings
-	}
-}
-
 func (e *Engine) resolveOpsTopic(ctx context.Context, top Topic, closeDone bool, note string) bool {
 	if closeDone {
 		done := TopicStatusDone
@@ -209,10 +191,7 @@ func (e *Engine) cancelStaleAgentRespondApprovals(sid, dev, name string) {
 	}
 }
 
-// A user follow-up or answer supersedes untriaged results, so they must not
-// ping. A live card is kept: the session's next result coalesces into it and a
-// silent recheck refreshes it. Background work (waiting_process) clears nothing.
-func (e *Engine) applyAgentTransitionStateForOps(ctx context.Context, sid, source, oldState, newState string) bool {
+func (e *Engine) applyAgentTransitionStateForOps(_ context.Context, sid, source, newState string) bool {
 	if newState == "waiting_permission" || newState == "waiting_question" {
 		e.clearAttentionSessionAck(sid)
 		return false
@@ -221,17 +200,49 @@ func (e *Engine) applyAgentTransitionStateForOps(ctx context.Context, sid, sourc
 		return false
 	}
 	switch newState {
-	case "working":
-		if oldState == "idle" || oldState == "waiting_permission" || oldState == "waiting_question" {
-			e.resolveSupersededDigestsBySession(ctx, sid, "User resumed agent session", time.Now())
-		}
-		return true
 	case "waiting_process":
 		return false
-	case "idle", "closed":
+	case "working", "idle", "closed":
 		return true
 	default:
 		return false
+	}
+}
+
+func (e *Engine) reconcileOpsTopicOnResolutionEvent(ctx context.Context, ev events.Event) {
+	if e == nil || e.store == nil {
+		return
+	}
+	evType := normalizeGitHubEventType(ev.Type)
+	subj := strings.TrimSpace(ev.Subject)
+	if subj == "" {
+		return
+	}
+	var provider, note string
+	switch evType {
+	case "github.ci.succeeded":
+		provider = "github"
+		note = fmt.Sprintf("Auto-resolved: CI passed for `%s`.", subj)
+	case "github.pr.merged", "github.pr.closed":
+		provider = "github"
+		note = fmt.Sprintf("Auto-resolved: `%s` (%s).", subj, evType)
+	case "github.issue.closed":
+		provider = "github"
+		note = fmt.Sprintf("Auto-resolved: issue `%s` closed.", subj)
+	case "infra.device_recovered":
+		provider = "infra"
+		note = fmt.Sprintf("Auto-resolved: `%s` recovered.", subj)
+	default:
+		return
+	}
+	matches, err := e.store.FindOngoingTopicsByBinding(provider, subj)
+	if err != nil || len(matches) == 0 {
+		return
+	}
+	for _, top := range matches {
+		if top.Status == TopicStatusOngoing {
+			e.resolveOpsTopic(ctx, top, true, note)
+		}
 	}
 }
 
@@ -239,7 +250,7 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
 	oldState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["old_state"])))
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
-	if sid == "" || !e.applyAgentTransitionStateForOps(ctx, sid, ev.Source, oldState, newState) {
+	if sid == "" || !e.applyAgentTransitionStateForOps(ctx, sid, ev.Source, newState) {
 		return
 	}
 	e.routerMu.Lock()
@@ -286,95 +297,6 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 			Type: "attention_updated",
 			Data: map[string]any{"kind": "agent", "session_id": sid, "state": newState},
 		})
-	}
-}
-
-func (e *Engine) isCITopicMatch(top Topic) bool {
-	bindings, _ := e.store.ListTopicBindings(top.ID)
-	hasCI := false
-	hasNonCI := false
-	for _, b := range bindings {
-		if b.Provider != "github" {
-			continue
-		}
-		if b.ChannelType == "ci" {
-			hasCI = true
-		} else {
-			hasNonCI = true
-		}
-	}
-	return hasCI || (isOpsChannel(top.ChannelID) && !hasNonCI)
-}
-
-func (e *Engine) finishOpsRecoveryBatch(_ events.Event, _ []int64, _ int64) {}
-
-func (e *Engine) handleBindingRecoveryEvent(ctx context.Context, ev events.Event, provider, _ string, filter func(Topic) bool, note string) bool {
-	subj := strings.TrimSpace(ev.Subject)
-	if subj == "" {
-		return false
-	}
-	cancelled := e.resolveUnreadDigestBySubject(ctx, subj, note, time.Now()) > 0
-
-	resolved := false
-	var firstResolvedTop *Topic
-	topics, _ := e.store.FindOngoingTopicsByBinding(provider, subj)
-	for _, top := range topics {
-		if !top.NeedsUser {
-			continue
-		}
-		if filter != nil && !filter(top) {
-			continue
-		}
-		if e.resolveOpsTopic(ctx, top, true, note) {
-			resolved = true
-			if firstResolvedTop == nil {
-				tCopy := top
-				firstResolvedTop = &tCopy
-			}
-		}
-	}
-	if !cancelled && !resolved {
-		return false
-	}
-	if firstResolvedTop != nil {
-		_ = e.recordSilentActionDigest(firstResolvedTop.ChannelID, firstResolvedTop.ID, "ops_auto_resolve", []events.Event{ev})
-	} else {
-		_, _ = e.store.RecordEventDecision(EventDecision{
-			RawEventID: ev.ID,
-			Stage:      DecisionStageIngress,
-			Outcome:    IngressSinkNoise,
-			ActorType:  ActorTypeSystem,
-			ActorID:    "ops_reconcile",
-			Reason:     "ops_recovery_cancelled",
-			ChannelID:  "general",
-		})
-	}
-	e.finishOpsRecoveryBatch(ev, nil, 0)
-	return true
-}
-
-func (e *Engine) handleIncomingOpsResolutionEvent(ctx context.Context, ev events.Event, now time.Time) bool {
-	if e == nil || e.store == nil {
-		return false
-	}
-	_ = now
-	evType := normalizeGitHubEventType(ev.Type)
-	subj := strings.TrimSpace(ev.Subject)
-	switch evType {
-	case "agent.transition":
-		e.handleAgentTransitionResolution(ctx, ev)
-		return false
-	case "github.ci.succeeded":
-		note := fmt.Sprintf("Auto-resolved: CI succeeded on `%s` (%s).", subj, cmp.Or(ev.Title, "CI passed"))
-		return e.handleBindingRecoveryEvent(ctx, ev, "github", "github.ci.failed", e.isCITopicMatch, note)
-	case "github.pr.merged", "github.pr.closed", "github.issue.closed":
-		note := fmt.Sprintf("Auto-resolved: %s.", cmp.Or(ev.Title, evType))
-		return e.handleBindingRecoveryEvent(ctx, ev, "github", "github.", nil, note)
-	case "infra.device_recovered":
-		note := fmt.Sprintf("Auto-resolved: %s.", cmp.Or(ev.Title, subj+" recovered"))
-		return e.handleBindingRecoveryEvent(ctx, ev, "infra", "infra.device_degraded", nil, note)
-	default:
-		return false
 	}
 }
 
@@ -514,44 +436,4 @@ func (e *Engine) reconcileOpenOpsTopicsForLifecycle(ctx context.Context, now tim
 	}
 	kept := e.reconcileOpenOpsTopics(ctx, openOps)
 	return max(len(openOps)-len(kept), 0)
-}
-
-func (e *Engine) findOngoingTopicByOpsSubject(ch Channel, ev events.Event) string {
-	subj := strings.TrimSpace(ev.Subject)
-	if subj == "" {
-		return ""
-	}
-	var provider string
-	evType := normalizeGitHubEventType(ev.Type)
-	switch {
-	case strings.HasPrefix(evType, "github."):
-		provider = "github"
-	case evType == "agent.transition" || evType == "agent.watch" || evType == "agent.handoff":
-		provider = "agent"
-	case strings.HasPrefix(evType, "infra."):
-		provider = "infra"
-	default:
-		return ""
-	}
-	var matches []Topic
-	var err error
-	if provider == "agent" {
-		sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), subj))
-		matches, err = e.store.FindOngoingTopicsBySession(sid)
-	} else {
-		matches, err = e.store.FindOngoingTopicsByBinding(provider, subj)
-	}
-	if err != nil {
-		return ""
-	}
-	for _, m := range matches {
-		if m.ChannelID == ch.ID && m.ContextEpoch == ch.ContextEpoch {
-			return e.resumeTopicByID(ch, m.ID)
-		}
-	}
-	return ""
-}
-
-func shouldReuseOpsTopic(ev events.Event) bool {
-	return !slices.Contains([]string{"github.push", "github.ping"}, normalizeGitHubEventType(ev.Type))
 }

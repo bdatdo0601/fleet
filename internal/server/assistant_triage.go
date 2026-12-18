@@ -16,7 +16,7 @@ func registerAssistantTriageAndRuleRoutes(
 	eng *assistant.Engine,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("POST /v1/assistant/digest/{id}/action", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	handleBriefingAction := route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			Action        string `json:"action"`
 			ChannelID     string `json:"channel_id"`
@@ -28,6 +28,9 @@ func registerAssistantTriageAndRuleRoutes(
 			WaitFor       string `json:"wait_for"`
 			OnTimeout     string `json:"on_timeout"`
 			ForceNewTopic bool   `json:"force_new_topic"`
+			MatchExpr     string `json:"match_expr"`
+			RuleName      string `json:"rule_name"`
+			RuleAction    string `json:"rule_action"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
@@ -46,28 +49,145 @@ func registerAssistantTriageAndRuleRoutes(
 			WaitFor:       req.WaitFor,
 			OnTimeout:     req.OnTimeout,
 			ForceNewTopic: req.ForceNewTopic,
+			MatchExpr:     req.MatchExpr,
+			RuleName:      req.RuleName,
+			RuleAction:    req.RuleAction,
 		})
 		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, res)
 		return nil
+	})
+	mux.HandleFunc("POST /v1/assistant/digest/{id}/action", handleBriefingAction)
+	mux.HandleFunc("POST /v1/assistant/briefing/{id}/action", handleBriefingAction)
+
+	registerTriageRulesRoutes(mux, eng, route)
+	registerTriageDigestsAndLogRoutes(mux, eng, route)
+	registerAssistantBriefingRoutes(mux, eng, route)
+	registerAssistantEventTraceRoutes(mux, eng, route)
+}
+
+func registerTriageRulesRoutes(
+	mux *http.ServeMux,
+	eng *assistant.Engine,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("GET /v1/assistant/triage/rules", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		rules, err := eng.Store().ListTriageRules()
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+		return nil
 	}))
-	mux.HandleFunc("POST /v1/assistant/events/rules/test", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("POST /v1/assistant/triage/rules", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var rule assistant.TriageRule
+		if err := readJSONBody(w, r, &rule); err != nil {
+			return err
+		}
+		if rule.Origin == "" {
+			rule.Origin = assistant.TriageRuleOriginUser
+		}
+		saved, err := eng.Store().UpsertTriageRule(rule)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule": saved})
+		return nil
+	}))
+	mux.HandleFunc("PUT /v1/assistant/triage/rules/reorder", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
-			MatchQuery string `json:"match_query"`
-			Limit      int    `json:"limit"`
+			IDs []string `json:"ids"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		res, err := eng.TestIngressRule(req.MatchQuery, req.Limit)
+		if err := eng.Store().ReorderTriageRules(req.IDs); err != nil {
+			return err
+		}
+		rules, err := eng.Store().ListTriageRules()
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rules": rules})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/triage/rules/reset-builtins", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		rules, err := eng.Store().ResetBuiltinTriageRules()
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rules": rules})
+		return nil
+	}))
+	mux.HandleFunc("PUT /v1/assistant/triage/rules/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var rule assistant.TriageRule
+		if err := readJSONBody(w, r, &rule); err != nil {
+			return err
+		}
+		rule.ID = r.PathValue("id")
+		saved, err := eng.Store().UpsertTriageRule(rule)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule": saved})
+		return nil
+	}))
+	mux.HandleFunc("DELETE /v1/assistant/triage/rules/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		if err := eng.Store().DeleteTriageRule(r.PathValue("id")); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/triage/rules/simulate", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			MatchExpr string `json:"match_expr"`
+			Limit     int    `json:"limit"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		res, err := eng.SimulateTriageRule(req.MatchExpr, req.Limit)
 		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, res)
 		return nil
 	}))
+	mux.HandleFunc("GET /v1/assistant/triage/suggestions", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		q := r.URL.Query()
+		items, err := eng.Store().ListTriageRuleSuggestions(q.Get("status"), queryInt(r, "limit"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"suggestions": items})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/triage/suggestions/{id}/accept", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		rule, sug, err := eng.Store().AcceptTriageRuleSuggestion(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule": rule, "suggestion": sug})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/triage/suggestions/{id}/dismiss", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		sug, err := eng.Store().DismissTriageRuleSuggestion(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "suggestion": sug})
+		return nil
+	}))
+}
+
+func registerTriageDigestsAndLogRoutes(
+	mux *http.ServeMux,
+	eng *assistant.Engine,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
 	mux.HandleFunc("POST /v1/assistant/triage/run", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			Mode string `json:"mode"`
@@ -88,30 +208,54 @@ func registerAssistantTriageAndRuleRoutes(
 		writeJSON(w, http.StatusOK, eng.GetTriageStatus())
 		return nil
 	}))
-	registerAssistantBriefingRoutes(mux, eng, route)
-	mux.HandleFunc("GET /v1/assistant/stream-prefs", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
-		content, err := eng.GetStreamPreferences()
+	mux.HandleFunc("GET /v1/assistant/triage/digests", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		q := r.URL.Query()
+		page, err := eng.Store().ListDigestPacketsPage(assistant.DigestListOptions{
+			PacketState: q.Get("packet_state"),
+			Outcome:     q.Get("outcome"),
+			Category:    q.Get("category"),
+			Channel:     q.Get("channel"),
+			Before:      q.Get("before"),
+			Limit:       queryInt(r, "limit"),
+		})
 		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"content": content})
+		writeJSON(w, http.StatusOK, page)
 		return nil
 	}))
-	mux.HandleFunc("PUT /v1/assistant/stream-prefs", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			Content string `json:"content"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		saved, err := eng.SaveStreamPreferences(req.Content)
+	mux.HandleFunc("GET /v1/assistant/triage/digests/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		pkt, err := eng.Store().GetDigestPacket(r.PathValue("id"))
 		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "content": saved})
+		if pkt == nil {
+			return &core.FleetError{Msg: "digest packet not found", Status: http.StatusNotFound}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"digest": pkt})
 		return nil
 	}))
-	registerAssistantEventTraceRoutes(mux, eng, route)
+	mux.HandleFunc("POST /v1/assistant/triage/digests/{id}/triage", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		pkt, err := eng.ForceTriageDigestPacket(r.Context(), r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "digest": pkt})
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/triage/prompt-preview", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		writeJSON(w, http.StatusOK, eng.GetTriageSystemPromptPreview())
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/triage/decisions", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		q := r.URL.Query()
+		items, err := eng.Store().ListRecentEventDecisions(q.Get("stage"), q.Get("outcome"), q.Get("search"), queryInt(r, "limit"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"decisions": items})
+		return nil
+	}))
 }
 
 func registerAssistantBriefingRoutes(
@@ -125,6 +269,14 @@ func registerAssistantBriefingRoutes(
 			return err
 		}
 		writeJSON(w, http.StatusOK, board)
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/briefing/{id}/digests", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		links, err := eng.Store().ListBriefingDigests(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"digests": links})
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/briefing/clear", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {

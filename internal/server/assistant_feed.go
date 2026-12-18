@@ -156,14 +156,6 @@ func registerAssistantFeedRoutes(
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/attention/topics/{id}/action", route(true, handleAttentionTopicAction(eng)))
-	mux.HandleFunc("DELETE /v1/assistant/mutes/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		removed, total, err := eng.RemoveEventMute(r.PathValue("id"), "", "", "")
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed, "total": total})
-		return nil
-	}))
 	mux.HandleFunc("POST /v1/assistant/notifications/test", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		if err := eng.TestNotification(r.Context()); err != nil {
 			return err
@@ -192,7 +184,6 @@ func registerAssistantFeedRoutes(
 		writeJSON(w, http.StatusOK, res)
 		return nil
 	}))
-	registerAssistantDigestRoutes(mux, eng, route)
 	registerAssistantTriageAndRuleRoutes(mux, eng, route)
 }
 
@@ -208,92 +199,6 @@ func handleTriggerPullSource(eng *assistant.Engine) func(http.ResponseWriter, *h
 		})
 		return nil
 	}
-}
-
-func registerAssistantDigestRoutes(
-	mux *http.ServeMux,
-	eng *assistant.Engine,
-	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
-) {
-	mux.HandleFunc("GET /v1/assistant/digest", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		q := r.URL.Query()
-		page, err := eng.ListDigestItemsPage(assistant.DigestListOptions{
-			Status:   q.Get("status"),
-			Category: q.Get("category"),
-			Channel:  q.Get("channel"),
-			Before:   q.Get("before"),
-			Limit:    queryInt(r, "limit"),
-		})
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, page)
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/assistant/digest/read-all", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
-		marked, err := eng.MarkAllDigestItemsRead("web")
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "marked": marked})
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/assistant/digest/{id}/read", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		item, err := eng.MarkDigestItemRead(r.PathValue("id"), "web")
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item})
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/assistant/digest/{id}/unread", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		item, err := eng.MarkDigestItemUnread(r.PathValue("id"))
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item})
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/assistant/digest/{id}/mute", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			Hours int    `json:"hours"`
-			Scope string `json:"scope"`
-		}
-		if r.ContentLength != 0 {
-			if err := readJSONBody(w, r, &req); err != nil {
-				return err
-			}
-		}
-		res, err := eng.MuteDigestItemWithScope(r.PathValue("id"), req.Hours, req.Scope)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/assistant/digest/{id}/dismiss", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		item, err := eng.DismissDigestItem(r.PathValue("id"))
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item})
-		return nil
-	}))
-	mux.HandleFunc("POST /v1/assistant/digest/{id}/escalate", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			ChannelID string `json:"channel_id"`
-			Note      string `json:"note"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		res, err := eng.EscalateDigestItem(r.Context(), r.PathValue("id"), req.ChannelID, req.Note)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
 }
 
 func handleAttentionTopicAction(eng *assistant.Engine) func(http.ResponseWriter, *http.Request, *registry.Device) error {

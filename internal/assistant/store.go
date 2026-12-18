@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"fmt"
-	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -85,23 +83,6 @@ type sqlExecer interface {
 	Exec(query string, args ...any) (sql.Result, error)
 }
 
-func getStoreRowByID[T any](s *Store, id, label, query string, scan func(interface{ Scan(...any) error }) (T, error)) (*T, error) {
-	cleanID := strings.TrimSpace(id)
-	if cleanID == "" {
-		return nil, newErr(label+" id is required", http.StatusBadRequest)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	item, err := scan(s.db.QueryRow(query, cleanID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, newErr(fmt.Sprintf("%s %q not found", label, cleanID), http.StatusNotFound)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &item, nil
-}
-
 func queryStoreRows[T any](s *Store, scan func(interface{ Scan(...any) error }) (T, error), query string, args ...any) ([]T, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -131,7 +112,7 @@ func (s *Store) Summary() SummaryCounts {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_timers WHERE enabled = 1`).Scan(&sc.EnabledTimers)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_inbox WHERE status = 'queued'`).Scan(&sc.QueuedInbox)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_outbox WHERE delivered = 0`).Scan(&sc.OutboxPending)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digest_items WHERE read_at = '' AND status = 'open'`).Scan(&sc.UnreadDigest)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE packet_state IN ('collecting', 'deferred')`).Scan(&sc.UnreadDigest)
 	needsCount, byChannel := s.channelAttentionCountsLocked()
 	sc.NeedsUserTopics = needsCount
 	if len(byChannel) > 0 {

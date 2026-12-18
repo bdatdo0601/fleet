@@ -342,6 +342,16 @@
         >
           {traceOpen ? "Hide Trace" : "Trace Decision"}
         </button>
+        {#if event.decision?.digest_id}
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() =>
+              onNavigate(`#agent/triage/digests/${encodeURIComponent(event.decision?.digest_id || "")}`)}
+          >
+            Digest ↗
+          </button>
+        {/if}
         {#if canManageTrust && onSetTrust}
           <button
             type="button"

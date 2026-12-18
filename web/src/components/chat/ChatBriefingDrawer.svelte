@@ -293,7 +293,7 @@
         </button>
       {/if}
       {#if onOpenInbox}
-        <button type="button" class="btn px-2 py-[3px] text-[11px]" onclick={onOpenInbox}>Inbox ↗</button>
+        <button type="button" class="btn px-2 py-[3px] text-[11px]" onclick={onOpenInbox}>Triage ↗</button>
       {/if}
     </div>
   </div>

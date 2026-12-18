@@ -1,0 +1,388 @@
+package assistant
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// DigestActionOptions configures a per-card Briefing action (done, snooze, open_thread, investigate, add_rule).
+type DigestActionOptions struct {
+	Action        string
+	ChannelID     string
+	Note          string
+	MessageID     int64
+	Hours         int
+	Scope         string // item | source
+	WaitFor       string
+	OnTimeout     string // re_evaluate | surface | noise
+	ForceNewTopic bool
+	MatchExpr     string
+	RuleName      string
+	RuleAction    string
+}
+
+func buildBriefingSeedMessage(item *BriefingItem) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "### Briefing Item: %s\n", cmp.Or(item.Headline, item.Subject, item.ID))
+	fmt.Fprintf(&b, "- **Category:** %s | **Severity:** %s | **State:** %s\n", item.Category, item.Severity, item.State)
+	if item.Subject != "" {
+		fmt.Fprintf(&b, "- **Subject:** `%s`\n", item.Subject)
+	}
+	if item.Summary != "" {
+		fmt.Fprintf(&b, "\n%s\n", item.Summary)
+	}
+	if len(item.Facts) > 0 {
+		b.WriteString("\n**Verified facts:**\n")
+		for _, f := range item.Facts {
+			fmt.Fprintf(&b, "- %s\n", f)
+		}
+	}
+	if len(item.OpenLoops) > 0 {
+		b.WriteString("\n**Open loops:**\n")
+		for _, ol := range item.OpenLoops {
+			fmt.Fprintf(&b, "- [%s] %s\n", ol.Owner, ol.Ask)
+		}
+	}
+	if item.SuggestedAction != "" {
+		fmt.Fprintf(&b, "\n**Suggested action:** %s\n", item.SuggestedAction)
+	}
+	if !item.Trusted {
+		return wrapUntrustedEventData(b.String())
+	}
+	return b.String()
+}
+
+func (e *Engine) seedBriefingContextOnTopic(ch Channel, topicID string, item *BriefingItem) error {
+	if e == nil || e.store == nil || item == nil || topicID == "" {
+		return nil
+	}
+	for _, b := range item.Bindings {
+		b.TopicID = topicID
+		switch strings.ToLower(strings.TrimSpace(b.Provider)) {
+		case "github", "agent", "infra", "ops":
+			e.bindTopicOpsContexts(topicID, []TopicBinding{b})
+		default:
+			e.bindTopicConversationContexts(topicID, []TopicBinding{b})
+		}
+	}
+	_, err := e.store.AppendMessage(Message{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		TopicID:      topicID,
+		Role:         "assistant",
+		Content:      buildBriefingSeedMessage(item),
+		Source:       "briefing_seed",
+		Observed:     false,
+	})
+	return err
+}
+
+// ExecuteDigestAction dispatches a Briefing user action via Triage/Rule mutations.
+func (e *Engine) ExecuteDigestAction(
+	ctx context.Context,
+	id, action, targetChannel, note string,
+	messageID int64,
+	hours int,
+) (map[string]any, error) {
+	return e.ExecuteDigestActionWithOptions(ctx, id, DigestActionOptions{
+		Action:    action,
+		ChannelID: targetChannel,
+		Note:      note,
+		MessageID: messageID,
+		Hours:     hours,
+	})
+}
+
+// ExecuteDigestActionWithOptions dispatches one Briefing action (`done`, `snooze`/`defer`, `add_rule`/`ignore_events`, `open_thread`, `investigate`).
+func (e *Engine) ExecuteDigestActionWithOptions(ctx context.Context, id string, opts DigestActionOptions) (map[string]any, error) {
+	if e == nil || e.store == nil {
+		return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
+	}
+	item, err := e.store.GetBriefingItem(id)
+	if err != nil {
+		return nil, err
+	}
+	if item == nil {
+		return nil, newErr(fmt.Sprintf("briefing %q not found", id), http.StatusNotFound)
+	}
+	cleanAction := strings.ToLower(strings.TrimSpace(opts.Action))
+	switch cleanAction {
+	case "dismiss":
+		cleanAction = "done"
+	case "defer":
+		cleanAction = "snooze"
+	case "ignore_events":
+		cleanAction = "add_rule"
+	}
+
+	now := e.nowUTC()
+	nowISO := formatTimerUTC(now.UTC())
+	cleanNote := strings.TrimSpace(opts.Note)
+	chID := normalizeDigestChannel(cmp.Or(strings.TrimSpace(opts.ChannelID), item.ChannelID))
+
+	switch cleanAction {
+	case "done":
+		return e.execBriefingDone(ctx, item, chID, cleanNote, nowISO)
+	case "snooze":
+		return e.execBriefingSnooze(item, opts, now)
+	case "add_rule":
+		return e.execBriefingAddRule(ctx, item, opts, cleanNote, now, nowISO)
+	case "open_thread":
+		return e.execBriefingOpenThread(item, chID, cleanNote, opts.ForceNewTopic, nowISO)
+	case "investigate":
+		return e.execBriefingInvestigate(ctx, item, chID, cleanNote, nowISO)
+	default:
+		return nil, newErr(fmt.Sprintf("unsupported briefing action %q", opts.Action), http.StatusBadRequest)
+	}
+}
+
+func (e *Engine) execBriefingDone(ctx context.Context, item *BriefingItem, chID, cleanNote, nowISO string) (map[string]any, error) {
+	reason := cmp.Or(cleanNote, "Marked done by user")
+	updated, err := e.store.ResolveBriefingItem(item.ID, BriefingStateResolved, "user", reason, "")
+	if err != nil {
+		return nil, err
+	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		BriefingID: updated.ID,
+		Stage:      DecisionStageUser,
+		Outcome:    "resolved",
+		ActorType:  ActorTypeUser,
+		ActorID:    "user",
+		Reason:     reason,
+		ChannelID:  chID,
+		CreatedAt:  nowISO,
+	})
+	e.closeLinkedTopicsForBriefing(ctx, updated.ID)
+	e.signalReceiptKeys(receiptKey("briefing", updated.ID))
+	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "resolved", "item": updated}})
+	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "id": updated.ID, "action": "done"}})
+	return map[string]any{"ok": true, "action": "done", "briefing_id": updated.ID, "item": updated}, nil
+}
+
+func (e *Engine) execBriefingSnooze(item *BriefingItem, opts DigestActionOptions, now time.Time) (map[string]any, error) {
+	hours := opts.Hours
+	if hours <= 0 {
+		hours = 4
+	}
+	hours = min(hours, 168)
+	snoozedUntil := formatTimerUTC(now.UTC().Add(time.Duration(hours) * time.Hour))
+	updated, err := e.store.SnoozeBriefingItem(item.ID, snoozedUntil)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		BriefingID: updated.ID,
+		Stage:      DecisionStageUser,
+		Outcome:    "snoozed",
+		ActorType:  ActorTypeUser,
+		ActorID:    "user",
+		Reason:     cmp.Or(opts.Note, fmt.Sprintf("Snoozed %dh", hours)),
+		ChannelID:  updated.ChannelID,
+		CreatedAt:  formatTimerUTC(now.UTC()),
+	})
+	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "snoozed", "item": updated}})
+	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "id": updated.ID, "action": "snooze"}})
+	return map[string]any{"ok": true, "action": "snooze", "briefing_id": updated.ID, "item": updated}, nil
+}
+
+func (e *Engine) execBriefingAddRule(ctx context.Context, item *BriefingItem, opts DigestActionOptions, cleanNote string, now time.Time, nowISO string) (map[string]any, error) {
+	matchExpr := strings.TrimSpace(opts.MatchExpr)
+	if matchExpr == "" {
+		switch {
+		case item.TraceKey != "" && !strings.EqualFold(opts.Scope, "source"):
+			matchExpr = fmt.Sprintf(`trace_key == %q`, item.TraceKey)
+		case item.Subject != "" && !sharedSubject(item.Subject) && !strings.EqualFold(opts.Scope, "source"):
+			matchExpr = fmt.Sprintf(`subject == %q`, item.Subject)
+		default:
+			matchExpr = fmt.Sprintf(`category == %q`, cmp.Or(item.Category, "other"))
+		}
+	}
+	ruleAction := cmp.Or(strings.TrimSpace(opts.RuleAction), TriageRuleActionNoise)
+	var expAt string
+	if opts.Hours > 0 {
+		expAt = formatTimerUTC(now.UTC().Add(time.Duration(opts.Hours) * time.Hour))
+	}
+	rule, err := e.store.UpsertTriageRule(TriageRule{
+		Name:      cmp.Or(strings.TrimSpace(opts.RuleName), "Mute "+truncateText(cmp.Or(item.Headline, item.Subject, item.Category), 48)),
+		Enabled:   true,
+		Origin:    TriageRuleOriginUser,
+		MatchExpr: matchExpr,
+		Action:    ruleAction,
+		Reason:    cmp.Or(cleanNote, "Created from Briefing control"),
+		ExpiresAt: expAt,
+	})
+	if err != nil {
+		return nil, err
+	}
+	updated, rErr := e.store.ResolveBriefingItem(item.ID, BriefingStateDismissed, "rule:"+rule.ID, "Dismissed by rule "+rule.Name, "")
+	if rErr != nil {
+		return nil, rErr
+	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		BriefingID: updated.ID,
+		RuleID:     rule.ID,
+		Stage:      DecisionStageUser,
+		Outcome:    "rule_created",
+		ActorType:  ActorTypeUser,
+		ActorID:    "user",
+		Reason:     cmp.Or(cleanNote, rule.Name),
+		ChannelID:  updated.ChannelID,
+		CreatedAt:  nowISO,
+	})
+	e.closeLinkedTopicsForBriefing(ctx, updated.ID)
+	e.publishEvent(StreamEvent{Type: "triage_rules_updated", Data: map[string]any{"action": "created", "rule": rule}})
+	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "dismissed", "item": updated}})
+	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "id": updated.ID, "action": "add_rule"}})
+	return map[string]any{"ok": true, "action": "add_rule", "briefing_id": updated.ID, "item": updated, "rule": rule}, nil
+}
+
+func (e *Engine) execBriefingOpenThread(item *BriefingItem, chID, cleanNote string, forceNew bool, nowISO string) (map[string]any, error) {
+	ch, err := e.store.GetChannel(chID)
+	if err != nil || ch == nil {
+		chID = "general"
+		ch, err = e.store.GetChannel(chID)
+		if err != nil || ch == nil {
+			return nil, newErr("channel not found", http.StatusNotFound)
+		}
+	}
+	var topicID string
+	if !forceNew && len(item.LinkedTopics) > 0 {
+		for _, lt := range item.LinkedTopics {
+			if lt.Status == TopicStatusOngoing {
+				topicID = lt.TopicID
+				break
+			}
+		}
+	}
+	if topicID == "" {
+		created, cErr := e.store.CreateTopic(Topic{
+			ChannelID:    ch.ID,
+			ContextEpoch: ch.ContextEpoch,
+			Title:        truncateText(cmp.Or(item.Headline, item.Subject), 80),
+			Summary:      truncateText(item.Summary, 200),
+			GroupKey:     item.GroupKey,
+			Status:       TopicStatusOngoing,
+		})
+		if cErr != nil {
+			return nil, cErr
+		}
+		topicID = created.ID
+		_ = e.seedBriefingContextOnTopic(*ch, topicID, item)
+	}
+	_ = e.store.LinkBriefingTopic(item.ID, topicID)
+	updated, uErr := e.store.UpdateBriefingFromTriage(item.ID, BriefingUpdatePatch{
+		ChannelID:  ch.ID,
+		State:      BriefingStateInvestigating,
+		LiveStatus: cmp.Or(cleanNote, "Opened thread"),
+	}, "", "")
+	if uErr != nil {
+		return nil, uErr
+	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		BriefingID: updated.ID,
+		TopicID:    topicID,
+		Stage:      DecisionStageUser,
+		Outcome:    "open_thread",
+		ActorType:  ActorTypeUser,
+		ActorID:    "user",
+		Reason:     cmp.Or(cleanNote, "Opened thread from Briefing"),
+		ChannelID:  ch.ID,
+		CreatedAt:  nowISO,
+	})
+	slug := e.lookupTopicSlug(topicID)
+	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: topicID})
+	e.publishEvent(StreamEvent{Type: "briefing_updated", ChannelID: ch.ID, TopicID: topicID, Data: map[string]any{"action": "investigating", "item": updated}})
+	return map[string]any{
+		"ok":          true,
+		"action":      "open_thread",
+		"briefing_id": updated.ID,
+		"channel_id":  ch.ID,
+		"topic_id":    topicID,
+		"topic_slug":  slug,
+		"item":        updated,
+	}, nil
+}
+
+func (e *Engine) execBriefingInvestigate(ctx context.Context, item *BriefingItem, chID, cleanNote, nowISO string) (map[string]any, error) {
+	res, err := e.execBriefingOpenThread(item, chID, cmp.Or(cleanNote, "Investigating"), false, nowISO)
+	if err != nil {
+		return nil, err
+	}
+	topicID, _ := res["topic_id"].(string)
+	prompt := buildBriefingSeedMessage(item)
+	if cleanNote != "" {
+		prompt += "\nUser note: " + cleanNote
+	}
+	payload := map[string]any{
+		"trigger_briefing_id": item.ID,
+		"trigger_source":      "user_investigate_briefing",
+		"trigger_actor":       ActorTypeUser,
+		"prompt":              prompt,
+	}
+	if !item.Trusted {
+		setPayloadEventTrust(payload, false, item.EffectiveUntrustedEvents())
+	}
+	attachSplitBindingsToPayload(payload, item.Bindings)
+	_, _, _ = e.store.EnqueueInboxTopic(chID, topicID, "chat", fmt.Sprintf("br-inv:%s:%d", item.ID, e.nowUTC().UnixNano()), payload, "")
+	_ = ctx
+	e.notify()
+	res["action"] = "investigate"
+	return res, nil
+}
+
+func (e *Engine) lookupTopicSlug(topicID string) string {
+	if topicID == "" || e == nil || e.store == nil {
+		return ""
+	}
+	if top, err := e.store.GetTopic(topicID); err == nil && top != nil {
+		return top.Slug
+	}
+	return ""
+}
+
+func (e *Engine) execFleetDigestListTool(args map[string]any) (any, error) {
+	page, err := e.store.ListDigestPacketsPage(DigestListOptions{
+		PacketState: strArg(args, "packet_state"),
+		Outcome:     strArg(args, "outcome"),
+		Category:    strArg(args, "category"),
+		Channel:     strArg(args, "channel"),
+		Before:      strArg(args, "before"),
+		Limit:       intArg(args, "limit", 25),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return page, nil
+}
+
+func (e *Engine) execFleetDigestActTool(ctx context.Context, args map[string]any, tctx *toolExecContext) (any, error) {
+	if isUntrustedEventTurn(tctx) {
+		return nil, newErr("fleet_digest_act is forbidden during untrusted event turns", http.StatusForbidden)
+	}
+	action := strings.ToLower(cmp.Or(strArg(args, "action"), "done"))
+	id := strings.TrimSpace(strArg(args, "id"))
+	if id == "" {
+		return nil, newErr("id is required", http.StatusBadRequest)
+	}
+	if action == "re_triage" || action == "force_triage" {
+		pkt, err := e.ForceTriageDigestPacket(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "packet": pkt}, nil
+	}
+	chID := strings.TrimSpace(strArg(args, "channel_id"))
+	if chID == "" && tctx != nil && (tctx.ChannelID == "general" || tctx.ChannelID == "work") {
+		chID = tctx.ChannelID
+	}
+	return e.ExecuteDigestActionWithOptions(ctx, id, DigestActionOptions{
+		Action:    action,
+		ChannelID: chID,
+		Note:      strArg(args, "note"),
+		Hours:     intArg(args, "hours", 0),
+	})
+}

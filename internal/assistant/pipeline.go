@@ -111,11 +111,8 @@ func decisionTraceMiddleware(e *Engine) EventMiddleware {
 				trustVerdict = TrustVerdictUntrusted
 			}
 			actorType := ActorTypeSystem
-			actorID := cmp.Or(ec.RuleID, "fallback")
-			if strings.HasPrefix(ec.Reason, "ingress_rule:") {
-				actorType = ActorTypeRule
-				actorID = strings.TrimPrefix(ec.Reason, "ingress_rule:")
-			} else if ec.RuleID != "" {
+			actorID := cmp.Or(ec.RuleID, "single_path")
+			if ec.RuleID != "" {
 				actorType = ActorTypeRule
 			}
 			_, _ = e.store.RecordEventDecision(EventDecision{
@@ -124,7 +121,7 @@ func decisionTraceMiddleware(e *Engine) EventMiddleware {
 				InboxID:      ec.InboxID,
 				TopicID:      ec.TopicID,
 				Stage:        DecisionStageIngress,
-				Outcome:      cmp.Or(ec.Sink, IngressSinkNoise),
+				Outcome:      cmp.Or(ec.Sink, "digest"),
 				ActorType:    actorType,
 				ActorID:      actorID,
 				Reason:       cmp.Or(ec.Reason, ec.Sink),

@@ -94,6 +94,16 @@ func (e *Engine) runEventSweeps(_ context.Context, now time.Time, tickCount int)
 	}
 }
 
+func (e *Engine) pruneOldDigestsAndDecisions(now time.Time) {
+	if e == nil || e.store == nil {
+		return
+	}
+	tCfg := normalizeEventTriageConfig(e.Config().Events.Triage)
+	_, _ = e.store.PruneOldDigests(now, tCfg.DigestRetentionDays)
+	_, _ = e.store.PruneOldBriefings(now, tCfg.BriefingRetentionDays)
+	_, _ = e.store.PruneExpiredTriageRules(now)
+}
+
 func nowOrNowUTC() time.Time {
 	return time.Now().UTC()
 }

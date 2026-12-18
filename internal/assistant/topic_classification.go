@@ -139,9 +139,9 @@ func (e *Engine) buildTopicClassificationInputs(
 	ch Channel,
 	cleanText string,
 	candidates []Topic,
-	briefingItems []DigestItem,
+	briefingItems []BriefingItem,
 	wantsFrontier, allowCompound bool,
-) (map[string]any, []DecisionQuestion, map[string]Topic, map[string]DigestItem, map[string]topicCandidateMeta) {
+) (map[string]any, []DecisionQuestion, map[string]Topic, map[string]BriefingItem, map[string]topicCandidateMeta) {
 	now := time.Now().UTC()
 	pendingByTopic := e.store.PendingApprovalsByTopic(ch.ID)
 	criteria := make(map[string]string, len(candidates)+len(briefingItems)+1)

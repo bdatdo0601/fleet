@@ -158,22 +158,6 @@ func CompileEventExpr(raw string) (*vm.Program, error) {
 	return expr.Compile(trimmed, expr.Env(StreamEventEnv{}), expr.AsBool())
 }
 
-// EvalEventExpr evaluates a compiled boolean expr program against a Fleet bus Event.
-func EvalEventExpr(prog *vm.Program, ev Event) (bool, error) {
-	if prog == nil {
-		return false, errors.New("compiled expression is nil")
-	}
-	out, err := expr.Run(prog, BuildStreamEventEnv(ev))
-	if err != nil {
-		return false, err
-	}
-	ok, isBool := out.(bool)
-	if !isBool {
-		return false, fmt.Errorf("expression returned %T instead of bool", out)
-	}
-	return ok, nil
-}
-
 // PluginStreamConfig configures deterministic filtering, muting, burst aggregation, and formatting for a plugin.
 type PluginStreamConfig struct {
 	ExcludePrivate *bool                  `json:"exclude_private,omitempty"`

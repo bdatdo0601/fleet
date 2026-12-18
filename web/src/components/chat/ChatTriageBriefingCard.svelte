@@ -18,7 +18,7 @@
   import type { BadgeVariant } from "../../lib/types";
   import Badge from "../Badge.svelte";
   import EventTraceTimeline from "../events/EventTraceTimeline.svelte";
-  import IgnoreEventsButton from "../inbox/IgnoreEventsButton.svelte";
+  import CreateTriageRuleModal from "../triage/CreateTriageRuleModal.svelte";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
   import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
 
@@ -367,15 +367,26 @@
               void runAction(item, "defer", { hours: 4 });
             }}
           />
-          <IgnoreEventsButton
+          <button
+            type="button"
+            class="btn btn-sm"
             disabled={busy}
-            itemTarget={item.ignore_item_target}
-            sourceTarget={item.ignore_source_target}
-            streamTarget={item.ignore_stream_target}
-            onIgnore={(hours, scope) => {
-              void runAction(item, "ignore_events", { hours, scope });
+            onclick={() => {
+              appStore.openModal(
+                "Create Triage Rule",
+                CreateTriageRuleModal,
+                {
+                  briefingId: item.digest_id,
+                  category: item.category,
+                  subject: item.subject,
+                  traceKey: item.trace_key,
+                },
+                { wide: true },
+              );
             }}
-          />
+          >
+            Add rule…
+          </button>
         </div>
       {/if}
     {/if}

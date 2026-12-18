@@ -91,8 +91,11 @@ func (e *Engine) buildRuntimeHeader(nowUTC time.Time, channelID, source, proacti
 	header := "Current UTC time: " + nowUTC.Format(time.RFC3339) + "\n"
 	header += "Active channel: #" + channelID + "\n"
 	if e != nil && e.store != nil {
-		if openCnt := e.store.CountOpenDigestItems(); openCnt > 0 {
-			header += fmt.Sprintf("Open event digest items (awaiting review): %d (call `fleet_digest_list` if asked about digest/pending flags).\n", openCnt)
+		if pendingCnt := e.store.CountPendingDigests(); pendingCnt > 0 {
+			header += fmt.Sprintf("Pending Digest packets (collecting/deferred): %d (call `fleet_digest_list` if asked).\n", pendingCnt)
+		}
+		if briefCnt := e.store.CountActiveBriefingItems(""); briefCnt > 0 {
+			header += fmt.Sprintf("Active Live Briefing items: %d.\n", briefCnt)
 		}
 	}
 	header += buildTurnVerbositySection(channelID, source, proactiveDecision)
@@ -125,7 +128,7 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 	}
 	sysStatic.WriteString("\n## Channel & Alerting\n")
 	sysStatic.WriteString(e.formatChannelsPromptLine())
-	sysStatic.WriteString("- Alerts `opt_in`: use `assistant_config_alerts`/`fleet_events_mute` for rules/briefings, `fleet_events_trace` for provenance, `fleet_digest_list`/`fleet_digest_act` for digest; load `skill_read(\"fleet-ops-routing\")` for ops.\n")
+	sysStatic.WriteString("- Alerts `opt_in`: use `assistant_config_alerts` for Triage rules/policy, `fleet_events_trace` for provenance, `fleet_digest_list`/`fleet_digest_act` for digests/briefings; load `skill_read(\"fleet-ops-routing\")` for ops.\n")
 	sysStatic.WriteString("- Coordinator: use `fleet_agent_transcript(final_only=true)` on `[agent_watch]` idle, `topic_resolve(status=\"done\", reason=\"...\")` when done, and `skill_read(\"fleet-session-supervisor\")` for active work.\n" +
 		buildBiasToActionPromptSection())
 	writeSkillsCatalogSection(&sysStatic, cfg, skills)
@@ -412,12 +415,12 @@ func buildSelfModPromptSection(codeMode string, customTools []CustomToolSummary)
 	if codeMode == CodeModeOnly {
 		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`), and backend ARE `fleet`. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet.spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
 		b.WriteString("- Behavior: edit `_agent/SOUL.md` or `_skills/<name>/SKILL.md` (`vault.write`, `skill.write`).\n")
-		b.WriteString("- Settings/MCP/Alerts: `config.get`/`config.update`, `config.alerts`, `mcp_admin.*`, `fleet.events_trace`, `fleet.events_mute` (read `self-extension`/`credentials-and-mcp`).\n")
+		b.WriteString("- Settings/MCP/Alerts: `config.get`/`config.update`, `config.alerts`, `mcp_admin.*`, `fleet.events_trace` (read `self-extension`/`credentials-and-mcp`).\n")
 		b.WriteString("- Custom tools & actions: `custom_admin.write` (`_tools/`, SHA-256), `action_admin.write`/`test` (composer quick actions).\n")
 	} else {
 		b.WriteString("- **You own Fleet:** this chat app, web UI (`web/`), and backend ARE `fleet`. NEVER say \"the app controls that\" or \"check app settings\" — use config/skills/`_tools/` or spawn `fleet_spawn_agent` on an awake Mac to patch `fleet` and open a PR.\n")
 		b.WriteString("- Behavior: edit `_agent/SOUL.md` or `_skills/<name>/SKILL.md` (`vault_write`, `skill_write`).\n")
-		b.WriteString("- Settings/MCP/Alerts: `assistant_config_get`/`assistant_config_update`, `assistant_config_alerts`, `mcp_*`, `fleet_events_trace`, `fleet_events_mute` (read `self-extension`/`credentials-and-mcp`).\n")
+		b.WriteString("- Settings/MCP/Alerts: `assistant_config_get`/`assistant_config_update`, `assistant_config_alerts`, `mcp_*`, `fleet_events_trace` (read `self-extension`/`credentials-and-mcp`).\n")
 		b.WriteString("- Custom tools & actions: `custom_tool_write` (`_tools/`, SHA-256), `action_write`/`action_test` (composer quick actions).\n")
 	}
 	var pending []string

@@ -39,7 +39,7 @@ func (e *Engine) interpretComposerAssistAnswers(
 	actx composerAssistContext,
 	ans map[string]DecisionAnswer,
 	candSet map[string]Topic,
-	briefingMap map[string]DigestItem,
+	briefingMap map[string]BriefingItem,
 	metaMap map[string]topicCandidateMeta,
 ) ComposerAssistResponse {
 	var resp ComposerAssistResponse
@@ -106,7 +106,7 @@ func interpretComposerTopicPrediction(
 	actx composerAssistContext,
 	ans map[string]DecisionAnswer,
 	candSet map[string]Topic,
-	briefingMap map[string]DigestItem,
+	briefingMap map[string]BriefingItem,
 	metaMap map[string]topicCandidateMeta,
 ) *ComposerTopicPrediction {
 	if len(actx.Candidates) == 0 && len(actx.BriefingItems) == 0 {
@@ -129,7 +129,7 @@ func interpretComposerTopicPrediction(
 		bTitle := cls.MatchedBriefingDigestID
 		for _, it := range actx.BriefingItems {
 			if it.ID == cls.MatchedBriefingDigestID {
-				bTitle = it.Title
+				bTitle = it.Headline
 				break
 			}
 		}

@@ -1,50 +1,54 @@
 import type { JsonObject } from './decode';
 import type { ExternalLink } from './externalLinks';
 
-export interface EventIngressRule {
-  confirmed_stream?: string;
-  mute_sender_key?: string;
-  mute_pattern?: string;
-  id?: string;
-  name?: string;
-  enabled: boolean;
-  match_query: string;
-  sink: 'noise' | 'digest' | 'escalate';
-  expires_at?: string;
-  reason?: string;
-  channel_id?: string;
-  priority?: 'normal' | 'urgent' | 'immediate' | 'fast' | 'bursty' | 'low' | '';
+export interface SettleTierConfig {
+  id: string;
+  label: string;
+  match_expr: string;
+  debounce_seconds: number;
+  max_wait_seconds: number;
+  max_events_per_packet: number;
 }
 
 export interface EventTriageConfig {
   enabled?: boolean;
-  max_pending_digests?: number;
-  fast_debounce_seconds?: number;
-  fast_max_wait_seconds?: number;
-  bursty_debounce_seconds?: number;
-  bursty_max_wait_seconds?: number;
-  low_debounce_seconds?: number;
-  low_max_wait_seconds?: number;
-  briefing_merge_minutes?: number;
-  respect_quiet_hours?: boolean;
-  digest_model?: string;
+  ingest_audit_events?: boolean;
+  settle_tiers?: SettleTierConfig[];
+  max_pending_packets?: number;
+  compaction_mode?: 'auto' | 'always' | 'off' | '';
+  compact_min_events?: number;
+  compact_max_chars?: number;
+  compaction_model?: string;
   model?: string;
-  briefing_model?: string;
-  briefing_synthesis_model?: string;
+  research_model?: string;
+  prior_context_days?: number;
+  max_defers?: number;
+  respect_quiet_hours?: boolean;
+  triage_instructions?: string;
+  suggest_rules?: boolean;
+  fyi_ttl_hours_by_category?: Record<string, number>;
+  board_max_items?: number;
+  overflow_mode?: 'collapse_fyi' | 'drop_oldest_fyi' | '';
+  scheduled_flush_enabled?: boolean;
+  scheduled_flush_times?: string[];
+  watch_backoff_minutes?: number[];
+  watch_max_checks?: number;
+  digest_retention_days?: number;
+  briefing_retention_days?: number;
 }
 
-export interface DigestBrief {
-  addressed_to?: string;
-  open_question?: string;
-  situation?: string;
-  task?: string;
-  action?: string;
-  result?: string;
-  current_state?: string;
-  state_detail?: string;
-  model?: string;
-  revision?: number;
-  synthesized_at?: string;
+export interface PacketOpenLoop {
+  ask: string;
+  owner: string;
+  by?: string;
+}
+
+export interface PacketSummary {
+  headline: string;
+  facts?: string[];
+  open_loops?: PacketOpenLoop[];
+  actors?: string[];
+  signal_hint?: string;
 }
 
 export interface DigestRawEvent {
@@ -61,7 +65,123 @@ export interface DigestRawEvent {
   trust_source?: string;
   current_rule_trusted?: boolean;
   current_rule_source?: string;
+  evidence?: JsonObject[];
+  payload_excerpt?: string;
   created_at?: string;
+}
+
+export interface DigestPacket {
+  id: string;
+  trace_key?: string;
+  category: string;
+  subject?: string;
+  suggested_channel?: string;
+  title: string;
+  summary?: string;
+  severity: string;
+  session_id?: string;
+  repo?: string;
+  event_count: number;
+  latest_event_id?: number;
+  trusted: boolean;
+  untrusted_events?: {
+    event_id?: number;
+    source?: string;
+    type?: string;
+    actor?: string;
+    trust_source?: string;
+  }[];
+  external_links?: ExternalLink[];
+  settle_tier: string;
+  first_event_at?: string;
+  settle_until?: string;
+  packet_state: string;
+  sealed_at?: string;
+  packet_summary?: PacketSummary | null;
+  triage_outcome?: string;
+  triage_rule_id?: string;
+  triage_actor?: string;
+  triage_reason?: string;
+  defer_until?: string;
+  defer_count?: number;
+  defer_wait_for?: string;
+  defer_on_timeout?: string;
+  triaged_at?: string;
+  created_at: string;
+  updated_at: string;
+  raw_events?: DigestRawEvent[];
+  briefing_id?: string;
+}
+
+export interface DigestPacketsPageResponse {
+  items: DigestPacket[];
+  next_cursor?: string;
+  has_more?: boolean;
+  collecting_count?: number;
+  triaging_count?: number;
+  deferred_count?: number;
+  triaged_count?: number;
+  noise_count?: number;
+}
+
+export interface TriageRuleActionParams {
+  channel?: string;
+  priority?: number;
+  notify_mode?: string;
+  urgency?: string;
+  headline?: string;
+  resolution_reason?: string;
+  defer_minutes?: number;
+  cannot_mark_noise?: boolean;
+  min_urgency?: string;
+  note?: string;
+}
+
+export interface TriageRule {
+  id: string;
+  position: number;
+  name: string;
+  enabled: boolean;
+  origin: string;
+  match_expr: string;
+  action: string;
+  action_params?: TriageRuleActionParams;
+  reason?: string;
+  expires_at?: string;
+  hit_count?: number;
+  last_hit_at?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TriageRuleSuggestion {
+  id: string;
+  name: string;
+  match_expr: string;
+  action: string;
+  action_params?: TriageRuleActionParams;
+  reason?: string;
+  sample_digest_id?: string;
+  status: string;
+  created_at: string;
+  reviewed_at?: string;
+}
+
+export interface TriageSystemPromptPreview {
+  system_prompt: string;
+  triage_instructions: string;
+  model: string;
+  compaction_model: string;
+  research_model: string;
+  suggest_rules: boolean;
+}
+
+export interface BriefingDigestLink {
+  briefing_id: string;
+  digest_id: string;
+  role: string;
+  linked_at: string;
+  digest?: DigestPacket;
 }
 
 export interface TriageStatus {
@@ -98,6 +218,8 @@ export interface DigestActionResponse {
   channel_id?: string;
   topic_id?: string;
   topic_slug?: string;
+  rule_id?: string;
+  briefing?: LiveBriefingItem;
 }
 
 export interface BriefingLinkedTopic {
@@ -109,16 +231,19 @@ export interface BriefingLinkedTopic {
 }
 
 export interface LiveBriefingItem {
+  id?: string;
   digest_id: string;
   category: string;
   severity: string;
   subject?: string;
   trace_key?: string;
   status?: string;
+  state?: string;
   topic_id?: string;
   topic_slug?: string;
   linked_topics?: BriefingLinkedTopic[];
   title: string;
+  headline?: string;
   summary?: string;
   channel_id: string;
   group_key: string;
@@ -130,7 +255,9 @@ export interface LiveBriefingItem {
   triage_note?: string;
   brief_line?: string;
   suggested_action?: string;
-  brief?: DigestBrief;
+  facts?: string[];
+  open_loops?: PacketOpenLoop[];
+  digest_count?: number;
   external_links?: ExternalLink[];
   briefing_state?: string;
   priority_score?: number;
@@ -145,6 +272,7 @@ export interface LiveBriefingItem {
   updated_at: string;
   expires_at?: string;
   expiry_condition?: string;
+  expiry_reason?: string;
 }
 
 export interface LiveBriefingCounts {
@@ -155,12 +283,16 @@ export interface LiveBriefingCounts {
 }
 
 export interface LiveBriefingClearedItem {
+  id?: string;
   digest_id: string;
   category: string;
   channel_id: string;
+  state?: string;
   title: string;
+  headline?: string;
   brief_line?: string;
   resolution_reason?: string;
+  resolved_by?: string;
   resolved_at: string;
 }
 
@@ -189,8 +321,10 @@ export interface MuteRule {
 }
 
 export interface RuleTestSample {
-  id: string;
-  type: string;
+  digest_id?: string;
+  id?: string;
+  type?: string;
+  event_type?: string;
   severity?: string;
   source?: string;
   subject?: string;
@@ -199,204 +333,10 @@ export interface RuleTestSample {
 }
 
 export interface RuleTestResponse {
-  ok: boolean;
+  ok?: boolean;
   total_checked: number;
   matched_count: number;
   samples: RuleTestSample[];
 }
 
-export interface EventDecision {
-  id: number;
-  raw_event_id?: number;
-  digest_id?: string;
-  inbox_id?: number;
-  topic_id?: string;
-  approval_id?: string;
-  stage: string;
-  outcome: string;
-  actor_type: string;
-  actor_id?: string;
-  reason?: string;
-  trust_verdict?: string;
-  trust_source?: string;
-  channel_id?: string;
-  metadata?: JsonObject;
-  created_at: string;
-}
-
-export interface DeadEvent {
-  id: number;
-  stage: string;
-  consumer: string;
-  raw_event_id?: number;
-  digest_id?: string;
-  inbox_id?: number;
-  source?: string;
-  event_type?: string;
-  raw_payload_json?: string;
-  headers_json?: string;
-  error_code: string;
-  error_message: string;
-  attempts: number;
-  status: 'dead' | 'replayed' | 'discarded';
-  note?: string;
-  created_at: string;
-  updated_at: string;
-  replayed_at?: string;
-}
-
-export interface DeadEventsListResponse {
-  dead_events: DeadEvent[];
-  has_more?: boolean;
-  next_before_id?: number;
-}
-
-export interface EventTrustStamp {
-  verdict: 'trusted' | 'untrusted';
-  source: string;
-}
-
-export interface FleetEvent {
-  id: number;
-  type: string;
-  kind?: string;
-  visibility?: string;
-  severity: string;
-  source: string;
-  actor?: string;
-  subject?: string;
-  channel_hint?: string;
-  dedupe_key?: string;
-  title?: string;
-  summary?: string;
-  tags?: string[];
-  trust?: EventTrustStamp;
-  entity?: JsonObject;
-  payload?: JsonObject;
-  decision?: EventDecision;
-  created_at: string;
-}
-
-export interface EventsListResponse {
-  events: FleetEvent[];
-  has_more?: boolean;
-  next_before_id?: number;
-}
-
-export interface WorkerActiveRun {
-  run_id: string;
-  event_id: number;
-  channel_id: string;
-  topic_id?: string;
-  topic_title?: string;
-  source: string;
-  lane?: string;
-  visibility?: string;
-  approval_policy?: string;
-  trigger_preview?: string;
-  phase: string;
-  started_at?: string;
-}
-
-export interface WorkerSpec {
-  lane: string;
-  visibility: string;
-  approval_policy?: string;
-  required_tool?: string;
-  target_digest_ids?: string[];
-  escalate_on_block?: boolean;
-  title?: string;
-}
-
-export interface WorkerRunSummary {
-  run_id: string;
-  status: string;
-  model?: string;
-  lane?: string;
-  visibility?: string;
-  approval_policy?: string;
-  round: number;
-  result_summary?: string;
-  result_json?: string;
-  escalated_topic_id?: string;
-  usage?: JsonObject;
-  updated_at?: string;
-}
-
-export interface WorkerRunStepView {
-  id: number;
-  round: number;
-  kind: string;
-  call_id?: string;
-  tool_name?: string;
-  status?: string;
-  summary?: string;
-  error?: string;
-  duration_ms?: number;
-  output?: string;
-  created_at: string;
-}
-
-export interface WorkerRunDetailResponse {
-  inbox: InboxQueueItem;
-  spec: WorkerSpec;
-  run?: WorkerRunSummary | null;
-  steps: WorkerRunStepView[];
-}
-
-export interface InboxQueueItem {
-  id: number;
-  channel_id: string;
-  topic_id?: string;
-  source: string;
-  dedupe_key?: string;
-  payload_json?: string;
-  model_override?: string;
-  status: string;
-  error?: string;
-  attempts?: number;
-  created_at?: string;
-  updated_at?: string;
-  spec?: WorkerSpec;
-  run?: WorkerRunSummary;
-}
-
-export interface InboxQueueCounts {
-  queued?: number;
-  running?: number;
-  done?: number;
-  failed?: number;
-  cancelled?: number;
-}
-
-export interface InboxQueueResponse {
-  items: InboxQueueItem[];
-  counts?: InboxQueueCounts;
-  workers?: WorkerPoolSnapshot;
-}
-
-export interface WorkerPoolSnapshot {
-  max_workers: number;
-  max_background_workers: number;
-  active_total: number;
-  active_interactive: number;
-  active_background: number;
-  workers: WorkerActiveRun[];
-}
-
-export interface OutboxRecord {
-  id: number;
-  channel_id: string;
-  priority: string;
-  title?: string;
-  body: string;
-  actionable?: boolean;
-  time_sensitive?: boolean;
-  expires_at?: string;
-  notify_action?: string;
-  notify_actor?: string;
-  notify_reason?: string;
-  delivered: boolean;
-  created_at: string;
-  delivered_at?: string;
-}
+export * from './eventWorkerTypes';

@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,42 +11,39 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/bdatdo0601/fleet/internal/events"
 )
 
-func (e *Engine) recordOpenDigest(
-	ctx context.Context,
-	suggestedChannel, subject, title, summary, reason string,
-	evs []events.Event,
-	severity string,
-) (DigestItem, error) {
-	return e.recordOpenDigestWithPriorityAt(ctx, suggestedChannel, subject, title, summary, reason, "", evs, severity, time.Time{})
-}
-
-func (e *Engine) loadCandidateOpenTopics(limit int, channelFilter string) (map[string]Topic, []map[string]any) {
-	if e == nil || e.store == nil {
-		return nil, nil
+func seedCollectingDigestPacket(t *testing.T, eng *Engine, subj, chID, cat, sev, title, summary string, evID int64, now time.Time) DigestPacket {
+	t.Helper()
+	pkt, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
+		TraceKey:         subj,
+		Category:         cat,
+		Subject:          subj,
+		SuggestedChannel: chID,
+		Title:            title,
+		Summary:          summary,
+		Severity:         sev,
+		Repo:             "org/app",
+		Trusted:          true,
+		SettleTier: SettleTierConfig{
+			ID: "fast", Label: "Fast", DebounceSeconds: 0, MaxWaitSeconds: 0, MaxEventsPerPacket: 20,
+		},
+		RawEvent: DigestRawEvent{
+			RawEventID: evID,
+			EventType:  cat + ".event",
+			Source:     cat,
+			Title:      title,
+			Summary:    summary,
+			Severity:   sev,
+			Trusted:    true,
+			CreatedAt:  formatTimerUTC(now.UTC()),
+		},
+		Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	var topics []Topic
-	var err error
-	if cleanCh := strings.TrimSpace(channelFilter); cleanCh != "" {
-		ch, cErr := e.store.GetChannel(cleanCh)
-		if cErr != nil || ch == nil {
-			return nil, nil
-		}
-		topics, err = e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
-		if limit > 0 && len(topics) > limit {
-			topics = topics[:limit]
-		}
-	} else {
-		topics, err = e.store.ListOngoingTopicsAllChannels(limit)
-	}
-	if err != nil || len(topics) == 0 {
-		return nil, nil
-	}
-	candMap, topicList, _ := e.buildCandidateTopicViews(topics)
-	return candMap, topicList
+	return pkt
 }
 
 func TestTriageTransientRetryBackoffAndSeverityFallback(t *testing.T) {
@@ -56,9 +52,6 @@ func TestTriageTransientRetryBackoffAndSeverityFallback(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			http.NotFound(w, r)
-			return
-		}
-		if maybeHandleMockDigestSynthesis(w, r) {
 			return
 		}
 		attempts++
@@ -73,59 +66,43 @@ func TestTriageTransientRetryBackoffAndSeverityFallback(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
 	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	_, err := eng.store.UpsertDigestItem(DigestItem{
-		ID: "dg-retry-err", Category: "github", SuggestedChannel: "work", Subject: "github:org/repo#1",
-		Title: "Prod error", Summary: "Boom", Severity: "error", Status: DigestStatusOpen, EventCount: 1,
-		SettleUntil: formatTimerUTC(t0.Add(-5 * time.Second)),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = eng.store.UpsertDigestItem(DigestItem{
-		ID: "dg-retry-info", Category: "other", SuggestedChannel: "general", Subject: "other:info",
-		Title: "Routine info", Summary: "Ok", Severity: "info", Status: DigestStatusOpen, EventCount: 1,
-		SettleUntil: formatTimerUTC(t0.Add(-5 * time.Second)),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pktErr := seedCollectingDigestPacket(t, eng, "github:org/repo#1", "work", "github", "error", "Prod error", "Boom", 101, t0.Add(-10*time.Second))
+	pktInfo := seedCollectingDigestPacket(t, eng, "other:info", "general", "other", "info", "Routine info", "Ok", 102, t0.Add(-10*time.Second))
 
-	// Attempts 1 & 2 defer settle_until +60s and stay open without failing into wrong bucket.
+	// Attempts 1 & 2 defer packet with defer_until +60s without permanent failure.
 	for i := range 2 {
 		curT := t0.Add(time.Duration(i*65) * time.Second)
-		st := eng.RunTriageSweep(t.Context(), curT, TriageSweepOptions{Mode: "sweep"})
-		if st.ReviewedCount != 0 {
-			t.Fatalf("attempt %d: expected transient retry deferral without resolution, got %+v", i+1, st)
-		}
-		gotErr, _ := eng.store.GetDigestItem("dg-retry-err")
-		if gotErr.Status != DigestStatusOpen || gotErr.SettleUntil == "" {
-			t.Fatalf("attempt %d: expected open card with re-armed settle_until, got %+v", i+1, gotErr)
+		_ = eng.RunTriageSweep(t.Context(), curT, TriageSweepOptions{Mode: "sweep"})
+		gotErr, _ := eng.store.GetDigestPacket(pktErr.ID)
+		if gotErr.PacketState != PacketStateDeferred || gotErr.DeferUntil == "" {
+			t.Fatalf("attempt %d: expected deferred packet with defer_until set, got %+v", i+1, gotErr)
 		}
 	}
 
-	// Attempt 3 hits retry budget and resolves deterministically by severity: error->investigate, info->review.
-	st3 := eng.RunTriageSweep(t.Context(), t0.Add(130*time.Second), TriageSweepOptions{Mode: "sweep"})
-	if st3.ReviewedCount != 2 || st3.InvestigatedCount != 1 || st3.DirectNotifiedCount != 1 {
-		t.Fatalf("attempt 3: expected severity fallback resolution (1 investigate, 1 review), got %+v", st3)
-	}
+	// Attempt 3 hits retry budget and falls back deterministically: error->escalate_topic, info->create_briefing.
+	_ = eng.RunTriageSweep(t.Context(), t0.Add(130*time.Second), TriageSweepOptions{Mode: "sweep"})
 	if attempts < 3 {
 		t.Fatalf("expected at least 3 LLM attempts before deterministic fallback, got %d", attempts)
 	}
-	gotErrFinal, _ := eng.store.GetDigestItem("dg-retry-err")
-	gotInfoFinal, _ := eng.store.GetDigestItem("dg-retry-info")
-	if gotErrFinal.Status != DigestStatusInvestigating || gotInfoFinal.Status != DigestStatusNotified || gotInfoFinal.BriefingGroupKey != reviewGroup {
-		t.Fatalf("unexpected final statuses: err=%s info=%s", gotErrFinal.Status, gotInfoFinal.Status)
+	gotErrFinal, _ := eng.store.GetDigestPacket(pktErr.ID)
+	gotInfoFinal, _ := eng.store.GetDigestPacket(pktInfo.ID)
+	if gotErrFinal.PacketState != PacketStateTriaged || gotInfoFinal.PacketState != PacketStateTriaged {
+		t.Fatalf("expected both packets triaged after fallback: err=%s info=%s", gotErrFinal.PacketState, gotInfoFinal.PacketState)
+	}
+	if gotErrFinal.TriageOutcome != TriageOutcomeEscalated || gotInfoFinal.TriageOutcome != TriageOutcomeSurfaced {
+		t.Fatalf("unexpected fallback outcomes: err=%s info=%s", gotErrFinal.TriageOutcome, gotInfoFinal.TriageOutcome)
 	}
 }
 
 func TestTriageReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
 	t.Parallel()
-	var seenCandidateKeys bool
+	var seenCandidateTopics bool
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			http.NotFound(w, r)
@@ -138,21 +115,31 @@ func TestTriageReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		rawBody := req.Messages[len(req.Messages)-1].Content
-		if strings.Contains(rawBody, "recent_group_keys") && strings.Contains(rawBody, "repo:org/app") {
-			seenCandidateKeys = true
+		if strings.Contains(rawBody, "candidate_topics") && strings.Contains(rawBody, "repo:org/app") {
+			seenCandidateTopics = true
 		}
 		var payload struct {
-			Cards []DigestItem `json:"cards"`
+			Packets         []map[string]any `json:"packets"`
+			CandidateTopics []map[string]any `json:"candidate_topics"`
 		}
 		_ = json.Unmarshal([]byte(rawBody), &payload)
-		decs := make([]map[string]any, 0, len(payload.Cards))
-		for _, c := range payload.Cards {
+		var matchedID string
+		for _, ct := range payload.CandidateTopics {
+			if gk, _ := ct["group_key"].(string); gk == "repo:org/app" {
+				matchedID, _ = ct["id"].(string)
+			}
+		}
+		decs := make([]map[string]any, 0, len(payload.Packets))
+		for _, p := range payload.Packets {
 			decs = append(decs, map[string]any{
-				"id":      c.ID,
-				"action":  "direct_notify",
-				"channel": "work",
-				"title":   c.Title,
-				"summary": c.Summary,
+				"digest_id":        p["digest_id"],
+				"action":           "escalate_topic",
+				"notify_mode":      "notify",
+				"channel":          "work",
+				"matched_topic_id": matchedID,
+				"headline":         fmt.Sprintf("Build update %v", p["digest_id"]),
+				"summary":          "Status changed",
+				"urgency":          "action",
 			})
 		}
 		rawResp, _ := json.Marshal(map[string]any{"decisions": decs})
@@ -169,6 +156,7 @@ func TestTriageReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -186,75 +174,30 @@ func TestTriageReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
 	}
 
 	t0 := time.Now().UTC()
-	for _, id := range []string{"dg-reopen-1", "dg-reopen-2"} {
-		if _, err := eng.store.UpsertDigestItem(DigestItem{
-			ID: id, Category: "github", SuggestedChannel: "general", Subject: "github:org/app#" + id,
-			Repo: "org/app", Title: "Build update " + id, Summary: "Status changed", Severity: "info",
-			Status: DigestStatusOpen, EventCount: 1, SettleUntil: formatTimerUTC(t0.Add(-time.Second)),
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	p1 := seedCollectingDigestPacket(t, eng, "github:org/app#1", "general", "github", "info", "Build update 1", "Status changed", 201, t0.Add(-5*time.Second))
+	p2 := seedCollectingDigestPacket(t, eng, "github:org/app#2", "general", "github", "info", "Build update 2", "Status changed", 202, t0.Add(-5*time.Second))
 
 	st := eng.RunTriageSweep(t.Context(), t0, TriageSweepOptions{Mode: "sweep", Force: true})
-	if st.DirectNotifiedCount != 2 {
-		t.Fatalf("expected 2 direct_notify cards batched into reopened topic, got %+v", st)
+	if st.InvestigatedCount != 2 {
+		t.Fatalf("expected 2 escalated packets reopening done topic, got %+v", st)
 	}
-	if !seenCandidateKeys {
-		t.Fatal("expected LLM triage payload to include recent_group_keys for org/app")
+	if !seenCandidateTopics {
+		t.Fatal("expected LLM triage payload to include candidate_topics with repo:org/app")
 	}
 	reopened, err := eng.store.GetTopic(doneTop.ID)
 	if err != nil || reopened == nil || reopened.Status != TopicStatusOngoing {
 		t.Fatalf("expected <24h done topic reopened to ongoing, got %+v (err=%v)", reopened, err)
 	}
-	msgs, _ := eng.store.ListMessagesByTopic(workCh.ID, doneTop.ID, 10)
-	if len(msgs) != 1 || !strings.Contains(msgs[0].Content, "dg-reopen-1") || !strings.Contains(msgs[0].Content, "dg-reopen-2") {
-		t.Fatalf("expected 1 combined triage message posted to reopened topic, got %+v", msgs)
+	outbox, _ := eng.store.ListOutbox(5, false)
+	if len(outbox) == 0 {
+		t.Fatalf("expected rolled-up outbox delivery notification, got none (p1=%s p2=%s)", p1.ID, p2.ID)
 	}
 }
 
-func TestUnifiedJevNotificationGateTracksLoudPingsAndTrace(t *testing.T) {
+func TestDeliveryPolicyAppliesTriageNotifyModeAndLoudTracking(t *testing.T) {
 	t.Parallel()
-	var mu sync.Mutex
-	var sawRecentPings float64
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
-			var req map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			if qs, ok := req["questions"].(map[string]any); ok {
-				for id, raw := range qs {
-					q, _ := raw.(map[string]any)
-					switch q["type"] {
-					case "noul", "choice", "score", "box":
-					default:
-						w.WriteHeader(http.StatusBadRequest)
-						_, _ = fmt.Fprintf(w, `{"error":{"message":"invalid_union: questions.%s.type %v"}}`, id, q["type"])
-						return
-					}
-				}
-			}
-			if st, ok := req["state"].(map[string]any); ok {
-				mu.Lock()
-				if v, ok := st["recent_loud_pings_15m"].(float64); ok {
-					sawRecentPings = v
-				}
-				mu.Unlock()
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"alert_level": map[string]any{"choice": "notify", "confidence": 0.9},
-				},
-			})
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer llmSrv.Close()
-
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	cfg := eng.Config()
-	cfg.BaseURL = llmSrv.URL + "/v1"
-	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
@@ -268,6 +211,9 @@ func TestUnifiedJevNotificationGateTracksLoudPingsAndTrace(t *testing.T) {
 
 	t0 := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
 	eng.recordLoudPing(t0.Add(-2 * time.Minute))
+	if len(eng.recentLoudPings) < 1 {
+		t.Fatalf("expected recorded loud ping, got %d", len(eng.recentLoudPings))
+	}
 
 	item, err := eng.store.AddOutboxWithOptions(OutboxInput{
 		ChannelID:     "work",
@@ -282,15 +228,9 @@ func TestUnifiedJevNotificationGateTracksLoudPingsAndTrace(t *testing.T) {
 	}
 	eng.dispatchOutboxNotificationAt(t.Context(), item, t0)
 
-	mu.Lock()
-	gotPings := sawRecentPings
-	mu.Unlock()
-	if gotPings < 1 {
-		t.Fatalf("expected recent_loud_pings_15m >= 1 in Jev notification gate state, got %v", gotPings)
-	}
 	outbox, _ := eng.store.ListOutbox(5, false)
-	if len(outbox) == 0 || outbox[0].NotifyAction != "notify" || outbox[0].NotifyActor != "jev:notify_gate" || !strings.Contains(outbox[0].NotifyReason, "jev:notify conf=0.90") || !strings.Contains(outbox[0].NotifyReason, "actionable") {
-		t.Fatalf("expected persisted notify decision on outbox row, got %+v", outbox)
+	if len(outbox) == 0 || outbox[0].NotifyAction != string(NotifyActionNotify) {
+		t.Fatalf("expected persisted notify decision without Jev gate override, got %+v", outbox)
 	}
 }
 
@@ -306,12 +246,10 @@ func TestInboxPriorityPoolRetriesAndPruning(t *testing.T) {
 	if err != nil || ev1 == nil || ev1.Source != "chat" {
 		t.Fatalf("expected interactive chat item prioritized & allowed when bg full, got %+v (err=%v)", ev1, err)
 	}
-	// With only bg remaining and allowBackground=false, nothing claims.
 	evBlocked, err := eng.store.ClaimNextInboxWithLimits(nil, false)
 	if err != nil || evBlocked != nil {
 		t.Fatalf("expected background item withheld when allowBackground=false, got %+v (err=%v)", evBlocked, err)
 	}
-	// With allowBackground=true, bg item claims.
 	evBg, err := eng.store.ClaimNextInboxWithLimits(nil, true)
 	if err != nil || evBg == nil || evBg.Source != "event_batch" {
 		t.Fatalf("expected background item claimed when allowBackground=true, got %+v (err=%v)", evBg, err)
@@ -355,7 +293,7 @@ func TestInboxPriorityPoolRetriesAndPruning(t *testing.T) {
 	}
 }
 
-func TestTriageMaxPendingDigestsRespectsRetryBackoff(t *testing.T) {
+func TestTriageMaxPendingPacketsRespectsRetryBackoff(t *testing.T) {
 	t.Parallel()
 	var (
 		mu       sync.Mutex
@@ -364,9 +302,6 @@ func TestTriageMaxPendingDigestsRespectsRetryBackoff(t *testing.T) {
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			http.NotFound(w, r)
-			return
-		}
-		if maybeHandleMockDigestSynthesis(w, r) {
 			return
 		}
 		mu.Lock()
@@ -384,27 +319,15 @@ func TestTriageMaxPendingDigestsRespectsRetryBackoff(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
-	cfg.Events.Triage.MaxPendingDigests = DefaultTriageMaxPendingDigests
+	cfg.Events.Triage.MaxPendingPackets = DefaultTriageMaxPendingPackets
+	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
 
 	t0 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	for i := range 12 {
-		if _, err := eng.store.UpsertDigestItem(DigestItem{
-			ID:               fmt.Sprintf("dg-storm-%02d", i),
-			Category:         "github",
-			SuggestedChannel: "work",
-			Subject:          fmt.Sprintf("github:org/repo#%d", i),
-			Title:            fmt.Sprintf("Item %d", i),
-			Summary:          "Update",
-			Severity:         "info",
-			Status:           DigestStatusOpen,
-			EventCount:       1,
-			SettleUntil:      formatTimerUTC(t0.Add(-5 * time.Second)),
-		}); err != nil {
-			t.Fatal(err)
-		}
+		seedCollectingDigestPacket(t, eng, fmt.Sprintf("github:org/repo#%d", i), "work", "github", "info", fmt.Sprintf("Item %d", i), "Update", int64(300+i), t0.Add(-5*time.Second))
 	}
 
 	// First sweep hits MaxPendingReached and fails -> arms 60s retry backoff.

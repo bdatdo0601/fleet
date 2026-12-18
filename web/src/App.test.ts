@@ -404,7 +404,7 @@ describe('App shell routing and admin console integration', () => {
     }
   });
 
-  it('renders consolidated 6-item sidebar, switches tabs in Overview/Agent/Fleet, and routes #inbox/queue into Overview Inbox Workers', async () => {
+  it('renders consolidated 6-item sidebar, switches tabs in Overview/Agent/Fleet, and redirects #inbox/queue into Agent Triage', async () => {
     testServer.use(
       http.get('/v1/events', () => HttpResponse.json({ events: [], has_more: false })),
       http.get('/v1/assistant/channels', () =>
@@ -535,10 +535,8 @@ describe('App shell routing and admin console integration', () => {
     window.location.hash = '#inbox/queue';
     window.dispatchEvent(new HashChangeEvent('hashchange'));
 
-    const overviewTabs = await screen.findByRole('tablist', { name: 'Overview views' });
-    const inboxOverviewTab = within(overviewTabs).getByRole('tab', { name: 'Inbox' });
-    expect(inboxOverviewTab.getAttribute('aria-selected')).toBe('true');
-    const workersTab = await screen.findByRole('tab', { name: /Workers/ });
-    expect(workersTab.getAttribute('aria-selected')).toBe('true');
+    const triageTabs = await screen.findByRole('tablist', { name: 'Triage console sections' });
+    const digestsTab = within(triageTabs).getByRole('tab', { name: /Digests/ });
+    expect(digestsTab.getAttribute('aria-selected')).toBe('true');
   });
 });

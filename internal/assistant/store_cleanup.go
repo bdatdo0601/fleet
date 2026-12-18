@@ -5,18 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
-	"time"
 
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-const (
-	metaKeyDigestLegacyStatusMigrated = "digest_legacy_status_migrated_v1"
-	metaKeyTopicsLegacyDigestMigrated = "topics_legacy_digest_migrated_v1"
-	metaKeyBriefingTopicsBackfilled   = "briefing_topics_backfilled_v1"
-	metaKeyCleanupStaleDeployState    = "cleanup_stale_deploy_state_v1"
-	metaKeyCleanHarnessTopicModels    = "clean_harness_topic_models_v1"
-)
+const metaKeyCleanHarnessTopicModels = "clean_harness_topic_models_v1"
 
 // BriefingLinkedTopic summarizes one topic spawned from or linked to a live briefing card.
 type BriefingLinkedTopic struct {
@@ -27,134 +20,11 @@ type BriefingLinkedTopic struct {
 	Status    string `json:"status"`
 }
 
-func runOnceMetaMigration(db *sql.DB, metaKey string, fn func() error) error {
-	var existing string
-	err := db.QueryRow(`SELECT value FROM assistant_meta WHERE key = ?`, metaKey).Scan(&existing)
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if err := fn(); err != nil {
-		return err
-	}
-	_, err = db.Exec(
-		`INSERT OR REPLACE INTO assistant_meta(key, value) VALUES (?, ?)`,
-		metaKey, registry.NowISO(),
-	)
-	return err
-}
-
-func migrateBriefingLinksAndCleanup(db *sql.DB) error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS assistant_briefing_topics (
-			digest_id  TEXT NOT NULL,
-			topic_id   TEXT NOT NULL,
-			created_at TEXT NOT NULL,
-			PRIMARY KEY (digest_id, topic_id)
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_assistant_briefing_topics_topic
-			ON assistant_briefing_topics(topic_id)`,
-	}
-	for _, stmt := range stmts {
-		if _, err := db.Exec(stmt); err != nil {
-			return err
-		}
-	}
-	if err := ensureColumn(db, "assistant_digest_items", "trace_key", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_digest_trace_history ON assistant_digest_items(trace_key, trusted, id)`); err != nil {
-		return err
-	}
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_assistant_digest_trace ON assistant_digest_items(status, trace_key, updated_at DESC)`); err != nil {
-		return err
-	}
-	if err := runOnceMetaMigration(db, metaKeyBriefingTopicsBackfilled, func() error {
-		_, err := db.Exec(
-			`INSERT OR IGNORE INTO assistant_briefing_topics(digest_id, topic_id, created_at)
-			 SELECT id, escalated_topic_id, COALESCE(NULLIF(updated_at, ''), created_at)
-			 FROM assistant_digest_items
-			 WHERE escalated_topic_id != ''`,
-		)
-		return err
-	}); err != nil {
-		return err
-	}
-	if err := runOnceMetaMigration(db, metaKeyCleanHarnessTopicModels, func() error {
-		if _, err := db.Exec(`UPDATE assistant_topics SET model = '' WHERE LOWER(TRIM(model)) IN ('claude', 'codex', 'agy', 'antigravity')`); err != nil {
-			return err
-		}
-		_, err := db.Exec(`UPDATE assistant_inbox SET model_override = '' WHERE status = 'queued' AND LOWER(TRIM(model_override)) IN ('claude', 'codex', 'agy', 'antigravity')`)
-		return err
-	}); err != nil {
-		return err
-	}
-	return runOnceMetaMigration(db, metaKeyCleanupStaleDeployState, func() error {
-		now := time.Now().UTC()
-		nowISO := formatTimerUTC(now)
-		cutoff24h := formatTimerUTC(now.Add(-24 * time.Hour))
-		cutoff48h := formatTimerUTC(now.Add(-48 * time.Hour))
-		if _, err := db.Exec(
-			`UPDATE assistant_digest_items
-			 SET status = 'handled',
-			     read_at = CASE WHEN read_at = '' THEN ? ELSE read_at END,
-			     read_source = 'deploy_cleanup',
-			     disposition_reason = 'legacy_briefing_cleanup',
-			     updated_at = ?
-			 WHERE status = 'notified'
-			   AND ((briefing_expires_at != '' AND briefing_expires_at < ?)
-			     OR (briefing_line = '' AND briefing_next_check_at = '' AND updated_at < ?))
-			   AND NOT EXISTS (
-			     SELECT 1 FROM assistant_briefing_topics bt
-			     JOIN assistant_topics t ON t.id = bt.topic_id
-			     WHERE bt.digest_id = assistant_digest_items.id AND t.status = 'ongoing'
-			   )`,
-			nowISO, nowISO, nowISO, cutoff24h,
-		); err != nil {
-			return err
-		}
-		if _, err := db.Exec(
-			`UPDATE assistant_digest_items
-			 SET status = 'handled',
-			     read_at = CASE WHEN read_at = '' THEN ? ELSE read_at END,
-			     read_source = 'deploy_cleanup',
-			     disposition_reason = 'linked_topic_closed',
-			     updated_at = ?
-			 WHERE status = 'investigating'
-			   AND NOT EXISTS (
-			     SELECT 1 FROM assistant_briefing_topics bt
-			     JOIN assistant_topics t ON t.id = bt.topic_id
-			     WHERE bt.digest_id = assistant_digest_items.id AND t.status = 'ongoing'
-			   )
-			   AND (escalated_topic_id = '' OR NOT EXISTS (
-			     SELECT 1 FROM assistant_topics t
-			     WHERE t.id = assistant_digest_items.escalated_topic_id AND t.status = 'ongoing'
-			   ))`,
-			nowISO, nowISO,
-		); err != nil {
-			return err
-		}
-		_, err := db.Exec(
-			`UPDATE assistant_digest_items
-			 SET status = 'handled',
-			     read_at = ?,
-			     read_source = 'deploy_cleanup',
-			     disposition_reason = 'stale_open_cleanup',
-			     updated_at = ?
-			 WHERE status = 'open' AND read_at = '' AND hold_until = '' AND updated_at < ?`,
-			nowISO, nowISO, cutoff48h,
-		)
-		return err
-	})
-}
-
-// LinkBriefingTopic records a 1:N link between a digest briefing item and a spawned/associated topic.
-func (s *Store) LinkBriefingTopic(digestID, topicID string) error {
-	cleanDigest := strings.TrimSpace(digestID)
+// LinkBriefingTopic records a 1:N link between a briefing item and a spawned/associated topic.
+func (s *Store) LinkBriefingTopic(briefingID, topicID string) error {
+	cleanBriefing := strings.TrimSpace(briefingID)
 	cleanTopic := strings.TrimSpace(topicID)
-	if s == nil || cleanDigest == "" || cleanTopic == "" {
+	if s == nil || cleanBriefing == "" || cleanTopic == "" {
 		return nil
 	}
 	s.mu.Lock()
@@ -163,8 +33,8 @@ func (s *Store) LinkBriefingTopic(digestID, topicID string) error {
 		return errors.New("assistant store is closed")
 	}
 	_, err := s.db.Exec(
-		`INSERT OR IGNORE INTO assistant_briefing_topics(digest_id, topic_id, created_at) VALUES (?, ?, ?)`,
-		cleanDigest, cleanTopic, registry.NowISO(),
+		`INSERT OR IGNORE INTO assistant_briefing_topics(briefing_id, topic_id, created_at) VALUES (?, ?, ?)`,
+		cleanBriefing, cleanTopic, registry.NowISO(),
 	)
 	return err
 }
@@ -193,52 +63,47 @@ func (s *Store) queryIDList(query string, args ...any) ([]string, error) {
 	return ids, rows.Err()
 }
 
-// ListOngoingTopicIDsForBriefing returns all ongoing topic IDs linked to digestID.
-func (s *Store) ListOngoingTopicIDsForBriefing(digestID string) ([]string, error) {
-	cleanDigest := strings.TrimSpace(digestID)
-	if cleanDigest == "" {
+// ListOngoingTopicIDsForBriefing returns all ongoing topic IDs linked to briefingID.
+func (s *Store) ListOngoingTopicIDsForBriefing(briefingID string) ([]string, error) {
+	cleanBriefing := strings.TrimSpace(briefingID)
+	if cleanBriefing == "" {
 		return nil, nil
 	}
 	return s.queryIDList(
 		`SELECT DISTINCT t.id
 		 FROM assistant_topics t
 		 WHERE t.status = 'ongoing'
-		   AND (
-		     EXISTS (SELECT 1 FROM assistant_briefing_topics bt WHERE bt.digest_id = ? AND bt.topic_id = t.id)
-		     OR EXISTS (SELECT 1 FROM assistant_digest_items d WHERE d.id = ? AND d.escalated_topic_id = t.id)
-		   )
+		   AND EXISTS (SELECT 1 FROM assistant_briefing_topics bt WHERE bt.briefing_id = ? AND bt.topic_id = t.id)
 		 ORDER BY t.updated_at DESC, t.id ASC`,
-		cleanDigest, cleanDigest,
+		cleanBriefing,
 	)
 }
 
-// ListActiveBriefingIDsForTopic returns digest IDs linked to topicID that are still active (open/notified/investigating).
+// ListActiveBriefingIDsForTopic returns briefing IDs linked to topicID that are still live.
 func (s *Store) ListActiveBriefingIDsForTopic(topicID string) ([]string, error) {
 	cleanTopic := strings.TrimSpace(topicID)
 	if cleanTopic == "" {
 		return nil, nil
 	}
 	return s.queryIDList(
-		`SELECT DISTINCT d.id
-		 FROM assistant_digest_items d
-		 WHERE d.status IN ('open', 'notified', 'investigating')
-		   AND (
-		     d.escalated_topic_id = ?
-		     OR EXISTS (SELECT 1 FROM assistant_briefing_topics bt WHERE bt.digest_id = d.id AND bt.topic_id = ?)
-		   )`,
-		cleanTopic, cleanTopic,
+		`SELECT DISTINCT b.id
+		 FROM assistant_briefing_items b
+		 JOIN assistant_briefing_topics bt ON bt.briefing_id = b.id
+		 WHERE bt.topic_id = ?
+		   AND b.state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed')`,
+		cleanTopic,
 	)
 }
 
-// ListLinkedTopicsForBriefings loads linked topic metadata for a batch of digest IDs.
-func (s *Store) ListLinkedTopicsForBriefings(digestIDs []string) (map[string][]BriefingLinkedTopic, error) {
+// ListLinkedTopicsForBriefings loads linked topic metadata for a batch of briefing IDs.
+func (s *Store) ListLinkedTopicsForBriefings(briefingIDs []string) (map[string][]BriefingLinkedTopic, error) {
 	out := make(map[string][]BriefingLinkedTopic)
-	if s == nil || len(digestIDs) == 0 {
+	if s == nil || len(briefingIDs) == 0 {
 		return out, nil
 	}
-	clean := make([]string, 0, len(digestIDs))
-	seenArg := make(map[string]bool, len(digestIDs))
-	for _, id := range digestIDs {
+	clean := make([]string, 0, len(briefingIDs))
+	seenArg := make(map[string]bool, len(briefingIDs))
+	for _, id := range briefingIDs {
 		cid := strings.TrimSpace(id)
 		if cid != "" && !seenArg[cid] {
 			seenArg[cid] = true
@@ -249,10 +114,7 @@ func (s *Store) ListLinkedTopicsForBriefings(digestIDs []string) (map[string][]B
 		return out, nil
 	}
 	placeholders := strings.Repeat(",?", len(clean))[1:]
-	args := make([]any, 0, len(clean)*2)
-	for _, id := range clean {
-		args = append(args, id)
-	}
+	args := make([]any, 0, len(clean))
 	for _, id := range clean {
 		args = append(args, id)
 	}
@@ -263,17 +125,10 @@ func (s *Store) ListLinkedTopicsForBriefings(digestIDs []string) (map[string][]B
 		return out, errors.New("assistant store is closed")
 	}
 	rows, err := s.db.Query(
-		`SELECT link_id, t.id, t.channel_id, t.slug, t.title, t.status, t.updated_at
-		 FROM (
-		   SELECT bt.digest_id AS link_id, bt.topic_id AS topic_id
-		   FROM assistant_briefing_topics bt
-		   WHERE bt.digest_id IN (`+placeholders+`)
-		   UNION
-		   SELECT d.id AS link_id, d.escalated_topic_id AS topic_id
-		   FROM assistant_digest_items d
-		   WHERE d.id IN (`+placeholders+`) AND d.escalated_topic_id != ''
-		 ) links
-		 JOIN assistant_topics t ON t.id = links.topic_id
+		`SELECT bt.briefing_id, t.id, t.channel_id, t.slug, t.title, t.status, t.updated_at
+		 FROM assistant_briefing_topics bt
+		 JOIN assistant_topics t ON t.id = bt.topic_id
+		 WHERE bt.briefing_id IN (`+placeholders+`)
 		 ORDER BY CASE WHEN t.status = 'ongoing' THEN 0 ELSE 1 END ASC, t.updated_at DESC, t.id ASC`,
 		args...,
 	)
@@ -283,18 +138,18 @@ func (s *Store) ListLinkedTopicsForBriefings(digestIDs []string) (map[string][]B
 	defer func() { _ = rows.Close() }()
 	seenPair := make(map[string]bool)
 	for rows.Next() {
-		var did, updatedAt string
+		var bid, updatedAt string
 		var lt BriefingLinkedTopic
-		if sErr := rows.Scan(&did, &lt.TopicID, &lt.ChannelID, &lt.Slug, &lt.Title, &lt.Status, &updatedAt); sErr != nil {
+		if sErr := rows.Scan(&bid, &lt.TopicID, &lt.ChannelID, &lt.Slug, &lt.Title, &lt.Status, &updatedAt); sErr != nil {
 			return out, sErr
 		}
-		k := did + "|" + lt.TopicID
+		k := bid + "|" + lt.TopicID
 		if seenPair[k] {
 			continue
 		}
 		seenPair[k] = true
 		lt.Title = cmp.Or(lt.Title, lt.Slug, lt.TopicID)
-		out[did] = append(out[did], lt)
+		out[bid] = append(out[bid], lt)
 	}
 	return out, rows.Err()
 }
@@ -307,15 +162,12 @@ func MigrateBriefingTopicsOnMergeTx(tx *sql.Tx, srcTopicID, dstTopicID string) e
 		return nil
 	}
 	if _, err := tx.Exec(
-		`INSERT OR IGNORE INTO assistant_briefing_topics(digest_id, topic_id, created_at)
-		 SELECT digest_id, ?, created_at FROM assistant_briefing_topics WHERE topic_id = ?`,
+		`INSERT OR IGNORE INTO assistant_briefing_topics(briefing_id, topic_id, created_at)
+		 SELECT briefing_id, ?, created_at FROM assistant_briefing_topics WHERE topic_id = ?`,
 		cleanDst, cleanSrc,
 	); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM assistant_briefing_topics WHERE topic_id = ?`, cleanSrc); err != nil {
-		return err
-	}
-	_, err := tx.Exec(`UPDATE assistant_digest_items SET escalated_topic_id = ? WHERE escalated_topic_id = ?`, cleanDst, cleanSrc)
+	_, err := tx.Exec(`DELETE FROM assistant_briefing_topics WHERE topic_id = ?`, cleanSrc)
 	return err
 }

@@ -91,20 +91,6 @@ func (s *Store) ClaimNextInboxWithLimits(busy map[string]struct{}, allowBackgrou
 			); err != nil {
 				return nil, err
 			}
-			if _, err := tx.Exec(
-				`UPDATE assistant_digest_items SET escalated_inbox_id = ? WHERE escalated_inbox_id = ?`,
-				chosen.ID, secID,
-			); err != nil {
-				return nil, err
-			}
-		}
-		if strings.TrimSpace(chosen.TopicID) != "" {
-			if _, err := tx.Exec(
-				`UPDATE assistant_digest_items SET escalated_topic_id = ? WHERE escalated_inbox_id = ? AND escalated_topic_id = ''`,
-				strings.TrimSpace(chosen.TopicID), chosen.ID,
-			); err != nil {
-				return nil, err
-			}
 		}
 		if err := tx.Commit(); err != nil {
 			return nil, err

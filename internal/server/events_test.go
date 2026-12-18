@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -74,8 +73,8 @@ func TestEventSchemaDLQAndDecisionEnrichmentHTTPRoutes(t *testing.T) {
 	if err := json.Unmarshal(rawEvents, &evResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(evResp.Events) == 0 || evResp.Events[0].Decision == nil || evResp.Events[0].Decision.Outcome != assistant.IngressSinkNoise {
-		t.Fatalf("expected GET /v1/events to attach noise decision via bridge, got %+v", evResp.Events)
+	if len(evResp.Events) == 0 || evResp.Events[0].Decision == nil || (evResp.Events[0].Decision.Outcome != "digest" && evResp.Events[0].Decision.Outcome != "created") {
+		t.Fatalf("expected GET /v1/events to attach digest decision via bridge, got %+v", evResp.Events)
 	}
 
 	// 3. Record two dead events, list via GET /v1/events/dead, replay #1, discard #2.

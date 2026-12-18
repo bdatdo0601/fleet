@@ -34,11 +34,13 @@ const (
 	TrustVerdictUntrusted = "untrusted"
 )
 
-// EventDecision records one append-only provenance entry in the Event Filter Stream & HITL lifecycle.
+// EventDecision records one append-only provenance entry in the Event -> Digest -> Triage -> Briefing -> Delivery -> HITL lifecycle.
 type EventDecision struct {
 	ID           int64          `json:"id"`
 	RawEventID   int64          `json:"raw_event_id,omitempty"`
 	DigestID     string         `json:"digest_id,omitempty"`
+	BriefingID   string         `json:"briefing_id,omitempty"`
+	RuleID       string         `json:"rule_id,omitempty"`
 	InboxID      int64          `json:"inbox_id,omitempty"`
 	TopicID      string         `json:"topic_id,omitempty"`
 	ApprovalID   string         `json:"approval_id,omitempty"`
@@ -55,7 +57,7 @@ type EventDecision struct {
 	CreatedAt    string         `json:"created_at"`
 }
 
-// DigestRawEvent represents one raw event linked to a DigestItem via assistant_digest_events.
+// DigestRawEvent represents one raw event linked to a DigestPacket via assistant_digest_events.
 type DigestRawEvent struct {
 	Evidence           *messageEvidence `json:"evidence,omitempty"`
 	DigestID           string           `json:"digest_id"`
@@ -69,6 +71,7 @@ type DigestRawEvent struct {
 	Severity           string           `json:"severity"`
 	Trusted            bool             `json:"trusted"`
 	TrustSource        string           `json:"trust_source,omitempty"`
+	PayloadExcerpt     string           `json:"payload_excerpt,omitempty"`
 	CurrentRuleTrusted *bool            `json:"current_rule_trusted,omitempty"`
 	CurrentRuleSource  string           `json:"current_rule_source,omitempty"`
 	CreatedAt          string           `json:"created_at"`
@@ -79,6 +82,8 @@ CREATE TABLE IF NOT EXISTS assistant_event_decisions (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   raw_event_id  INTEGER NOT NULL DEFAULT 0,
   digest_id     TEXT NOT NULL DEFAULT '',
+  briefing_id   TEXT NOT NULL DEFAULT '',
+  rule_id       TEXT NOT NULL DEFAULT '',
   inbox_id      INTEGER NOT NULL DEFAULT 0,
   topic_id      TEXT NOT NULL DEFAULT '',
   approval_id   TEXT NOT NULL DEFAULT '',
@@ -97,32 +102,6 @@ CREATE INDEX IF NOT EXISTS idx_event_decisions_raw ON assistant_event_decisions(
 CREATE INDEX IF NOT EXISTS idx_event_decisions_digest ON assistant_event_decisions(digest_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_event_decisions_approval ON assistant_event_decisions(approval_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_event_decisions_created ON assistant_event_decisions(created_at);
-
-CREATE TABLE IF NOT EXISTS assistant_trace_state (
- trace_key TEXT NOT NULL,
- trusted INTEGER NOT NULL,
- through_id INTEGER NOT NULL,
- digest_id TEXT NOT NULL,
- brief_json TEXT NOT NULL,
- updated_at TEXT NOT NULL,
- PRIMARY KEY(trace_key,trusted)
-);
-CREATE TABLE IF NOT EXISTS assistant_digest_events (
-  digest_id    TEXT NOT NULL,
-  raw_event_id INTEGER NOT NULL,
-  event_type   TEXT NOT NULL DEFAULT '',
-  source       TEXT NOT NULL DEFAULT '',
-  actor        TEXT NOT NULL DEFAULT '',
-  title        TEXT NOT NULL DEFAULT '',
-  summary      TEXT NOT NULL DEFAULT '',
-  url          TEXT NOT NULL DEFAULT '',
-  severity     TEXT NOT NULL DEFAULT 'info',
-  trusted      INTEGER NOT NULL DEFAULT 1,
-  trust_source TEXT NOT NULL DEFAULT '',
-  created_at   TEXT NOT NULL,
-  PRIMARY KEY (digest_id, raw_event_id)
-);
-CREATE INDEX IF NOT EXISTS idx_digest_events_raw ON assistant_digest_events(raw_event_id);
 `
 
 func migrateEventDecisionsSchema(db *sql.DB) error {
@@ -130,24 +109,24 @@ func migrateEventDecisionsSchema(db *sql.DB) error {
 		return err
 	}
 	for _, spec := range []struct{ col, def string }{
-		{"summary", "TEXT NOT NULL DEFAULT ''"},
-		{"evidence_json", "TEXT NOT NULL DEFAULT ''"},
-		{"url", "TEXT NOT NULL DEFAULT ''"},
+		{"briefing_id", "TEXT NOT NULL DEFAULT ''"},
+		{"rule_id", "TEXT NOT NULL DEFAULT ''"},
 	} {
-		if err := ensureColumn(db, "assistant_digest_events", spec.col, spec.def); err != nil {
+		if err := ensureColumn(db, "assistant_event_decisions", spec.col, spec.def); err != nil {
 			return err
 		}
 	}
-	return nil
+	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_event_decisions_briefing ON assistant_event_decisions(briefing_id, id ASC)`)
+	return err
 }
 
-const eventDecisionSelectCols = `id, raw_event_id, digest_id, inbox_id, topic_id, approval_id,
+const eventDecisionSelectCols = `id, raw_event_id, digest_id, briefing_id, rule_id, inbox_id, topic_id, approval_id,
 	stage, outcome, actor_type, actor_id, reason, trust_verdict, trust_source, channel_id, metadata_json, created_at`
 
 func scanEventDecision(scanner interface{ Scan(...any) error }) (EventDecision, error) {
 	var d EventDecision
 	if err := scanner.Scan(
-		&d.ID, &d.RawEventID, &d.DigestID, &d.InboxID, &d.TopicID, &d.ApprovalID,
+		&d.ID, &d.RawEventID, &d.DigestID, &d.BriefingID, &d.RuleID, &d.InboxID, &d.TopicID, &d.ApprovalID,
 		&d.Stage, &d.Outcome, &d.ActorType, &d.ActorID, &d.Reason,
 		&d.TrustVerdict, &d.TrustSource, &d.ChannelID, &d.MetadataJSON, &d.CreatedAt,
 	); err != nil {
@@ -173,6 +152,8 @@ func recordEventDecisionExec(exec sqlExecutor, d EventDecision) (EventDecision, 
 	d.ActorID = truncateText(strings.TrimSpace(d.ActorID), 120)
 	d.Reason = truncateText(strings.TrimSpace(d.Reason), 300)
 	d.DigestID = strings.TrimSpace(d.DigestID)
+	d.BriefingID = strings.TrimSpace(d.BriefingID)
+	d.RuleID = strings.TrimSpace(d.RuleID)
 	d.TopicID = strings.TrimSpace(d.TopicID)
 	d.ApprovalID = strings.TrimSpace(d.ApprovalID)
 	d.TrustVerdict = strings.ToLower(strings.TrimSpace(d.TrustVerdict))
@@ -189,11 +170,11 @@ func recordEventDecisionExec(exec sqlExecutor, d EventDecision) (EventDecision, 
 	}
 	res, err := exec.Exec(
 		`INSERT INTO assistant_event_decisions(
-			raw_event_id, digest_id, inbox_id, topic_id, approval_id,
+			raw_event_id, digest_id, briefing_id, rule_id, inbox_id, topic_id, approval_id,
 			stage, outcome, actor_type, actor_id, reason,
 			trust_verdict, trust_source, channel_id, metadata_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.RawEventID, d.DigestID, d.InboxID, d.TopicID, d.ApprovalID,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.RawEventID, d.DigestID, d.BriefingID, d.RuleID, d.InboxID, d.TopicID, d.ApprovalID,
 		d.Stage, d.Outcome, d.ActorType, d.ActorID, d.Reason,
 		d.TrustVerdict, d.TrustSource, d.ChannelID, d.MetadataJSON, d.CreatedAt,
 	)
@@ -312,7 +293,7 @@ func (s *Store) loadDirectDecisionsLocked(placeholders string, args []any, out m
 
 func (s *Store) overlayDigestDecisionsLocked(placeholders string, args []any, out map[int64]EventDecision) error {
 	dRows, err := s.db.Query(
-		`SELECT de.raw_event_id, d.id, d.raw_event_id, d.digest_id, d.inbox_id, d.topic_id, d.approval_id,
+		`SELECT de.raw_event_id, d.id, d.raw_event_id, d.digest_id, d.briefing_id, d.rule_id, d.inbox_id, d.topic_id, d.approval_id,
 		        d.stage, d.outcome, d.actor_type, d.actor_id, d.reason, d.trust_verdict, d.trust_source, d.channel_id, d.metadata_json, d.created_at
 		 FROM assistant_digest_events de
 		 JOIN assistant_event_decisions d ON d.digest_id = de.digest_id
@@ -328,7 +309,7 @@ func (s *Store) overlayDigestDecisionsLocked(placeholders string, args []any, ou
 		var rawID int64
 		var dec EventDecision
 		if sErr := dRows.Scan(
-			&rawID, &dec.ID, &dec.RawEventID, &dec.DigestID, &dec.InboxID, &dec.TopicID, &dec.ApprovalID,
+			&rawID, &dec.ID, &dec.RawEventID, &dec.DigestID, &dec.BriefingID, &dec.RuleID, &dec.InboxID, &dec.TopicID, &dec.ApprovalID,
 			&dec.Stage, &dec.Outcome, &dec.ActorType, &dec.ActorID, &dec.Reason,
 			&dec.TrustVerdict, &dec.TrustSource, &dec.ChannelID, &dec.MetadataJSON, &dec.CreatedAt,
 		); sErr == nil && rawID > 0 {
@@ -382,6 +363,51 @@ func (s *Store) ListEventDecisionsByApproval(approvalID string) ([]EventDecision
 	return s.listEventDecisionsByField("approval_id", approvalID)
 }
 
+// ListRecentEventDecisions returns newest decisions optionally filtered by stage, outcome, or substring search.
+func (s *Store) ListRecentEventDecisions(stage, outcome, search string, limit int) ([]EventDecision, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("assistant store is closed")
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	clauses := []string{"1=1"}
+	var args []any
+	if cs := strings.TrimSpace(stage); cs != "" && cs != "all" {
+		clauses = append(clauses, "stage = ?")
+		args = append(args, cs)
+	}
+	if co := strings.TrimSpace(outcome); co != "" && co != "all" {
+		clauses = append(clauses, "outcome = ?")
+		args = append(args, co)
+	}
+	if q := strings.ToLower(strings.TrimSpace(search)); q != "" {
+		like := "%" + q + "%"
+		clauses = append(clauses, "(LOWER(digest_id) LIKE ? OR LOWER(briefing_id) LIKE ? OR LOWER(rule_id) LIKE ? OR LOWER(reason) LIKE ? OR LOWER(actor_id) LIKE ?)")
+		args = append(args, like, like, like, like, like)
+	}
+	args = append(args, limit)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(
+		`SELECT `+eventDecisionSelectCols+` FROM assistant_event_decisions WHERE `+strings.Join(clauses, " AND ")+` ORDER BY id DESC LIMIT ?`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]EventDecision, 0)
+	for rows.Next() {
+		d, sErr := scanEventDecision(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
 // ListDigestRawEvents returns all raw events linked to digestID in chronological order.
 func (s *Store) ListDigestRawEvents(digestID string) ([]DigestRawEvent, error) {
 	cleanID := strings.TrimSpace(digestID)
@@ -394,7 +420,7 @@ func (s *Store) ListDigestRawEvents(digestID string) ([]DigestRawEvent, error) {
 		return nil, errors.New("assistant store is closed")
 	}
 	rows, err := s.db.Query(
-		`SELECT digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at, evidence_json
+		`SELECT digest_id, raw_event_id, event_type, source, actor, title, summary, url, severity, trusted, trust_source, created_at, evidence_json, payload_excerpt
 		 FROM assistant_digest_events WHERE digest_id = ? ORDER BY raw_event_id ASC`,
 		cleanID,
 	)
@@ -409,7 +435,7 @@ func (s *Store) ListDigestRawEvents(digestID string) ([]DigestRawEvent, error) {
 		var trustedInt int
 		if sErr := rows.Scan(
 			&r.DigestID, &r.RawEventID, &r.EventType, &r.Source, &r.Actor,
-			&r.Title, &r.Summary, &r.URL, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt, &evidenceJSON,
+			&r.Title, &r.Summary, &r.URL, &r.Severity, &trustedInt, &r.TrustSource, &r.CreatedAt, &evidenceJSON, &r.PayloadExcerpt,
 		); sErr != nil {
 			return nil, sErr
 		}

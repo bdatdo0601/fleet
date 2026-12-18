@@ -27,8 +27,8 @@ func TestListSchedulesAggregationAndBuiltinNextRuns(t *testing.T) {
 	cfg := eng.Config()
 	cfg.Events.Enabled = new(true)
 	cfg.Events.Timezone = "America/New_York"
-	cfg.Events.Proactive.DigestEnabled = new(true)
-	cfg.Events.Proactive.DigestTimes = []string{"08:30", "17:30"}
+	cfg.Events.Triage.ScheduledFlushEnabled = new(true)
+	cfg.Events.Triage.ScheduledFlushTimes = []string{"08:30", "17:30"}
 	cfg.Events.Inbox.PullSources = []PullSourceConfig{
 		{Name: "gh-notifs", Kind: "http_json", URL: "https://example.com/feed.json", Enabled: new(true), IntervalMinutes: 15, DefaultChannel: "general"},
 		{Name: "disabled-src", Kind: "http_json", URL: "https://example.com/disabled.json", Enabled: new(false), IntervalMinutes: 10},

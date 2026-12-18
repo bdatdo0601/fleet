@@ -132,7 +132,7 @@ describe('ChatBriefingDrawer', () => {
 
     testServer.use(
       http.get('/v1/assistant/briefing', () => HttpResponse.json(buildBoard())),
-      http.post('/v1/assistant/digest/:id/action', async ({ params, request }) => {
+      http.post('/v1/assistant/briefing/:id/action', async ({ params, request }) => {
         const body = parseJsonObject(await request.text()) ?? {};
         const id = String(params.id || '');
         const action = getStringProp(body, 'action');
@@ -217,22 +217,15 @@ describe('ChatBriefingDrawer', () => {
     expect(screen.getByRole('button', { name: 'Thread' })).toBeTruthy();
 
     await fireEvent.click(screen.getByRole('button', { name: 'More briefing actions' }));
-    expect(screen.getByText('Mute target · slack:T1:C9:w1')).toBeTruthy();
-    expect(screen.getByText('Source · slack:T1:C9:*')).toBeTruthy();
-    await fireEvent.click(screen.getByRole('menuitem', { name: 'Mute entire stream forever…' }));
-    expect(appStore.activeModal?.confirmMessage).toContain(
-      'slack.message event across all accounts'
-    );
-    appStore.resolveConfirm(false);
-    expect(actionReqs).toHaveLength(0);
-    await fireEvent.click(screen.getByRole('button', { name: 'More briefing actions' }));
-    await fireEvent.click(screen.getByRole('menuitem', { name: 'Mute this item (24h)' }));
+    expect(screen.getByRole('menuitem', { name: 'Control / Add Rule…' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Manage Triage Rules →' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Defer 4h' }));
     await waitFor(() => {
       expect(actionReqs).toContainEqual({
         id: 'lb-slack-warn',
-        action: 'ignore_events',
-        scope: 'item',
-        hours: 24,
+        action: 'defer',
+        scope: undefined,
+        hours: 4,
       });
     });
 
@@ -306,7 +299,7 @@ describe('ChatBriefingDrawer', () => {
 
     testServer.use(
       http.get('/v1/assistant/briefing', () => HttpResponse.json(board)),
-      http.post('/v1/assistant/digest/:id/action', async ({ params, request }) => {
+      http.post('/v1/assistant/briefing/:id/action', async ({ params, request }) => {
         const body = parseJsonObject(await request.text()) ?? {};
         const id = String(params.id || '');
         const action = getStringProp(body, 'action');
@@ -546,40 +539,34 @@ describe('ChatBriefingDrawer', () => {
     await screen.findByText('Follow-up smoke suite passed');
   });
 
-  it('renders DigestStarBrief fields when expanding a live briefing item', async () => {
+  it('renders facts, open_loops, and lazily loaded Digest timeline when expanding a live briefing item', async () => {
     const now = Date.now();
     const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
 
     const board = {
       items: [
         {
-          digest_id: 'lb-star-1',
+          id: 'br-split-1',
+          digest_id: 'br-split-1',
           category: 'github',
           severity: 'warn',
           subject: 'github:fleet/app#77',
+          trace_key: 'gh:pr:fleet/app#77',
+          headline: 'Approve PR #77 deploy',
           title: 'Deploy PR #77 ready',
           brief_line: 'Approve PR #77 deploy',
           summary: 'PR #77 needs final deploy sign-off.',
           live_status: 'Waiting on review in #ops',
           priority_score: 84,
-          priority_reason: 'jev:high · github',
+          priority_reason: 'triage · github',
           channel_id: 'work',
           group_key: 'repo:fleet/app',
           group_label: 'app',
           urgency: 'action',
+          digest_count: 2,
+          facts: ['CI passed on commit abc123', 'Artifact signed for rollout'],
+          open_loops: [{ ask: 'Approve production deploy workflow', owner: 'user' }],
           event_count: 2,
-          brief: {
-            addressed_to: 'Release lead',
-            open_question: 'When can we deploy?',
-            situation: 'Release PR #77 passed CI after hotfix.',
-            task: 'Approve production workflow.',
-            action: 'GitHub Action built and signed release artifact.',
-            result: 'Artifact ready for rollout.',
-            current_state: 'action_needed',
-            state_detail: 'Needs manual deploy approval',
-            model: 'local/qwen3:8b',
-            revision: 2,
-          },
           created_at: iso(-5 * 60_000),
           updated_at: iso(-5 * 60_000),
         },
@@ -589,7 +576,33 @@ describe('ChatBriefingDrawer', () => {
       recheck_policy: 'active',
     };
 
-    testServer.use(http.get('/v1/assistant/briefing', () => HttpResponse.json(board)));
+    testServer.use(
+      http.get('/v1/assistant/briefing', () => HttpResponse.json(board)),
+      http.get('/v1/assistant/briefing/br-split-1/digests', () =>
+        HttpResponse.json({
+          digests: [
+            {
+              briefing_id: 'br-split-1',
+              digest_id: 'dg-init-1',
+              role: 'created',
+              linked_at: iso(-10 * 60_000),
+              digest: { id: 'dg-init-1', title: 'PR #77 opened', triage_outcome: 'surfaced' },
+            },
+            {
+              briefing_id: 'br-split-1',
+              digest_id: 'dg-upd-2',
+              role: 'updated',
+              linked_at: iso(-5 * 60_000),
+              digest: {
+                id: 'dg-upd-2',
+                title: 'CI succeeded on PR #77',
+                triage_outcome: 'updated_briefing',
+              },
+            },
+          ],
+        })
+      )
+    );
 
     render(ChatBriefingDrawer, { props: { active: true } });
 
@@ -598,13 +611,15 @@ describe('ChatBriefingDrawer', () => {
 
     await fireEvent.click(headline);
 
-    await screen.findByText('Release lead');
-    await screen.findByText('When can we deploy?');
-    await screen.findByText('Release PR #77 passed CI after hotfix.');
-    await screen.findByText('Approve production workflow.');
-    await screen.findByText('GitHub Action built and signed release artifact.');
-    await screen.findByText('Artifact ready for rollout.');
-    await screen.findByText('Needs manual deploy approval');
+    await screen.findByText('CI passed on commit abc123');
+    await screen.findByText('Artifact signed for rollout');
+    await screen.findByText('Approve production deploy workflow');
+
+    const timelineBtn = await screen.findByRole('button', { name: /Timeline \(2 Digests\)/ });
+    await fireEvent.click(timelineBtn);
+
+    await screen.findByText('PR #77 opened');
+    await screen.findByText('CI succeeded on PR #77');
   });
 
   it('keeps briefing cards non-shrinking inside a min-h-0 vertical scroll container', async () => {

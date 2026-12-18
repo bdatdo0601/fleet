@@ -410,20 +410,6 @@ func defaultEventTrust(ev events.Event, evType string, trustedDeviceFn func(stri
 	}
 }
 
-// EvaluateBatchTrust returns true only when batch is non-empty and every event in batch is trusted.
-func EvaluateBatchTrust(rules []EventTrustRule, batch []events.Event, trustedDeviceFn func(string) bool) bool {
-	if len(batch) == 0 {
-		return false
-	}
-	for _, ev := range batch {
-		trusted, _ := EvaluateEventTrust(rules, ev, trustedDeviceFn)
-		if !trusted {
-			return false
-		}
-	}
-	return true
-}
-
 // ApprovalTicketSigner mints and verifies single-use, short-lived HMAC approval tickets on `fleet serve`.
 type ApprovalTicketSigner struct {
 	secret []byte

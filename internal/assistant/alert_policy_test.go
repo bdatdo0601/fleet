@@ -61,7 +61,7 @@ func TestAssistantConfigAlertsInstantAndValidated(t *testing.T) {
 		t.Fatalf("set_quiet_hours failed: %v", err)
 	}
 	cfg := eng.Config()
-	if cfg.Events.QuietHoursStart != "22:30" || cfg.Events.WaitingDwellMinutes != 3 || smartPingGateEnabled(cfg.Events.Alerting) {
+	if cfg.Events.QuietHoursStart != "22:30" || cfg.Events.WaitingDwellMinutes != 3 || boolPtrVal(cfg.Events.Alerting.SmartPingGate, true) {
 		t.Fatalf("unexpected global alerting config after set_quiet_hours: %+v", cfg.Events)
 	}
 
@@ -264,25 +264,6 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 
 func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 	t.Parallel()
-	var nextLevel string
-	var statusCode int
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/alpha/decisions") {
-			if statusCode >= 400 {
-				w.WriteHeader(statusCode)
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"alert_level": map[string]any{"value": nextLevel, "prob": 0.9},
-				},
-			})
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer llmSrv.Close()
-
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
@@ -290,8 +271,6 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 		http.NotFound(w, r)
 	}, disc)
 	cfg := eng.Config()
-	cfg.BaseURL = llmSrv.URL
-	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "03:00"
 	cfg.Events.QuietHoursEnd = "03:01"
@@ -316,26 +295,25 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 	}
 	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 
-	// 1. Jev notification gate chooses silent -> silent channel mirror (flags: 4096).
-	nextLevel = "silent"
+	// 1. Explicit TurnAlert=silent -> silent channel mirror (flags: 4096).
 	d1 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), *opsCh, turnOptions{
 		TriggerSource: "agent_watch",
+		TurnAlert:     &TurnAlertOverride{Level: "silent", Reason: "triage_silent"},
 	}, "Session idle waiting on CI", nil, false, daytime)
-	if d1.Notify || !d1.SilentMirror || !strings.HasPrefix(d1.Reason, "jev:silent ") {
-		t.Fatalf("expected jev:silent delivery, got %+v", d1)
+	if d1.Notify || !d1.SilentMirror {
+		t.Fatalf("expected silent mirror delivery, got %+v", d1)
 	}
 
-	// 2. Jev notification gate chooses notify -> loud channel notification.
-	nextLevel = "notify"
+	// 2. Explicit TurnAlert=ping -> loud channel notification.
 	d2 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), *opsCh, turnOptions{
 		TriggerSource: "agent_watch",
+		TurnAlert:     &TurnAlertOverride{Level: "ping", Reason: "triage_notify"},
 	}, "Minor diff ready", nil, false, daytime)
-	if !d2.Notify || d2.SilentMirror || !strings.HasPrefix(d2.Reason, "jev:notify ") {
-		t.Fatalf("expected jev:notify delivery, got %+v", d2)
+	if !d2.Notify || d2.SilentMirror {
+		t.Fatalf("expected loud channel delivery, got %+v", d2)
 	}
 
-	// 3. System-1 chooses urgent -> loud in #work with @mention.
-	nextLevel = "urgent"
+	// 3. Urgent turn override -> loud in #work with @mention.
 	top, _ := eng.store.CreateTopic(Topic{ChannelID: opsCh.ID, ContextEpoch: opsCh.ContextEpoch, Title: "Urgent watch"})
 	msg, _ := eng.store.AppendMessage(Message{
 		ChannelID: opsCh.ID, ContextEpoch: opsCh.ContextEpoch, TopicID: top.ID,
@@ -344,6 +322,7 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), *opsCh, turnOptions{
 		TopicID:       top.ID,
 		TriggerSource: "agent_watch",
+		TurnAlert:     &TurnAlertOverride{Level: "urgent", Reason: "triage_urgent"},
 		TurnStartedAt: daytime,
 	}, msg.ID, "Prod deploy blocked on migration lock.", nil)
 
@@ -357,26 +336,16 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 	if !strings.HasPrefix(contentStr, "<@222222222222222222> ") {
 		t.Fatalf("expected @mention prefix on urgent notification, got %q", contentStr)
 	}
-
-	// 4. LLM error falls back gracefully to staticAllow=true.
-	statusCode = http.StatusInternalServerError
-	dFallback := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), *opsCh, turnOptions{
-		TriggerSource: "agent_watch",
-	}, "Agent blocked", nil, false, daytime)
-	if !dFallback.Notify || dFallback.Reason != "default" {
-		t.Fatalf("expected fallback to default loud notification on LLM error, got %+v", dFallback)
-	}
 }
 
-func TestAssistantConfigAlertsUpdatesTriageNotesAndAgentStates(t *testing.T) {
+func TestAssistantConfigAlertsUpdatesTriageInstructionsAndAgentStates(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat"}
 
 	res, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
 		"action":              "set_global",
-		"triage_notes":        "Always wake on staging deploy failures.",
-		"digest_times":        []string{"09:15"},
+		"triage_instructions": "Always wake on staging deploy failures.",
 		"agent_notify_states": []string{"idle", "closed"},
 	}, "", chatCtx)
 	if err != nil {
@@ -387,8 +356,8 @@ func TestAssistantConfigAlertsUpdatesTriageNotesAndAgentStates(t *testing.T) {
 		t.Fatalf("expected status=saved, got %+v", res)
 	}
 	live := eng.Config()
-	if live.Events.Proactive.TriageNotes != "Always wake on staging deploy failures." || len(live.Events.Proactive.DigestTimes) != 1 || live.Events.Proactive.DigestTimes[0] != "09:15" {
-		t.Fatalf("unexpected proactive config after set_global: %+v", live.Events.Proactive)
+	if live.Events.Triage.TriageInstructions != "Always wake on staging deploy failures." {
+		t.Fatalf("unexpected triage config after set_global: %+v", live.Events.Triage)
 	}
 	if len(live.Events.Proactive.AgentNotifyStates) != 2 || live.Events.Proactive.AgentNotifyStates[0] != "idle" || live.Events.Proactive.AgentNotifyStates[1] != "closed" {
 		t.Fatalf("unexpected agent_notify_states after set_global: %+v", live.Events.Proactive.AgentNotifyStates)

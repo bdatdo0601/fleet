@@ -30,7 +30,6 @@ import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { AgentSession, BadgeVariant, NavContext } from "../lib/types";
   import EventsView from "./EventsView.svelte";
-  import InboxView from "./InboxView.svelte";
   import TelemetryView from "./TelemetryView.svelte";
 
   interface Props {
@@ -42,7 +41,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
 
   let { ctx, subRoute = "", onInspectAgent, onFollowUpAgent }: Props = $props();
 
-  type OverviewTab = "summary" | "observability" | "events" | "inbox";
+  type OverviewTab = "summary" | "observability" | "events";
 
   const activeSub = $derived((subRoute || appStore.subRoute || "").trim());
 
@@ -53,9 +52,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
         ? "observability"
         : activeSub === "events" || activeSub.startsWith("events/")
           ? "events"
-          : activeSub === "inbox" || activeSub.startsWith("inbox/")
-            ? "inbox"
-            : "summary"
+          : "summary"
   );
 
   const observabilitySub = $derived(
@@ -68,22 +65,16 @@ import { reconcileKeyedArray } from "../lib/reconcile";
     activeSub.startsWith("events/") ? activeSub.slice("events/".length) : ""
   );
 
-  const inboxSub = $derived(
-    activeSub.startsWith("inbox/") ? activeSub.slice("inbox/".length) : ""
-  );
-
   const overviewTabs: readonly { id: OverviewTab; label: string }[] = [
     { id: "summary", label: "Overview" },
     { id: "observability", label: "Observability" },
     { id: "events", label: "Event Stream" },
-    { id: "inbox", label: "Inbox" },
   ];
 
   const overviewTabHash: Record<OverviewTab, string> = {
     summary: "#overview",
     observability: "#overview/observability",
     events: "#overview/events",
-    inbox: "#overview/inbox",
   };
 
   let recentSessions = $state<AgentSession[]>([]);
@@ -320,8 +311,6 @@ import { reconcileKeyedArray } from "../lib/reconcile";
     <TelemetryView {ctx} subRoute={observabilitySub} embedded={true} />
   {:else if tab === "events"}
     <EventsView {ctx} sub={eventsQuery} embedded={true} />
-  {:else if tab === "inbox"}
-    <InboxView {ctx} sub={inboxSub} embedded={true} {onInspectAgent} {onFollowUpAgent} />
   {:else}
     {#if alerts.length > 0}
     <section

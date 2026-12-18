@@ -56,14 +56,11 @@ func TestEvaluateEventTrustPrecedenceAndBatch(t *testing.T) {
 		t.Fatalf("expected origin_trusted=false agent.watch to be untrusted")
 	}
 
-	if EvaluateBatchTrust(rules, []events.Event{dmOwner, ghPush}, nil) != true {
-		t.Fatalf("expected batch of all-trusted events to be trusted")
-	}
-	if EvaluateBatchTrust(rules, []events.Event{dmOwner, dmOther}, nil) != false {
-		t.Fatalf("expected mixed batch containing one untrusted event to fail closed")
-	}
-	if EvaluateBatchTrust(rules, nil, nil) != false {
-		t.Fatalf("expected empty batch to fail closed")
+	trDM, _ := EvaluateEventTrust(rules, dmOwner, nil)
+	trGH, _ := EvaluateEventTrust(rules, ghPush, nil)
+	trOther, _ := EvaluateEventTrust(rules, dmOther, nil)
+	if !trDM || !trGH || trOther {
+		t.Fatalf("expected monotonic trust propagation to pass only when all events are trusted (dm=%v gh=%v other=%v)", trDM, trGH, trOther)
 	}
 
 	// Owner delegation from a conversation-capable plugin is trusted by default; missing origin_plugin, self, or authorization stays untrusted.

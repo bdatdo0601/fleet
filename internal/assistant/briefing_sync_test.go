@@ -49,24 +49,25 @@ func TestBriefingTopicBidirectionalSyncAndMultiTopicSpawning(t *testing.T) {
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	nowISO := formatTimerUTC(time.Now().UTC())
 
-	if _, err := eng.store.UpsertDigestItem(DigestItem{
-		ID:               "dg-sync-1",
-		Category:         "github",
-		SuggestedChannel: "general",
-		Subject:          "bdatdo0601/fleet#217",
-		Title:            "PR #217 CI failed",
-		BriefingLine:     "PR #217 CI failed on lint",
-		Summary:          "Review lint logs",
-		Severity:         "warn",
-		Status:           DigestStatusNotified,
-		CreatedAt:        nowISO,
-		UpdatedAt:        nowISO,
-	}); err != nil {
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-sync-1",
+		Category:  "github",
+		ChannelID: "general",
+		Subject:   "bdatdo0601/fleet#217",
+		Headline:  "PR #217 CI failed on lint",
+		Summary:   "Review lint logs",
+		Severity:  "warn",
+		State:     BriefingStateActive,
+		Urgency:   "action",
+		Trusted:   true,
+		CreatedAt: nowISO,
+		UpdatedAt: nowISO,
+	}, "", ""); err != nil {
 		t.Fatal(err)
 	}
 
 	// 1. Spawn first topic from briefing card.
-	res1, err := eng.ExecuteDigestActionWithOptions(t.Context(), "dg-sync-1", DigestActionOptions{
+	res1, err := eng.ExecuteDigestActionWithOptions(t.Context(), "br-sync-1", DigestActionOptions{
 		Action:    "open_thread",
 		ChannelID: "general",
 	})
@@ -79,7 +80,7 @@ func TestBriefingTopicBidirectionalSyncAndMultiTopicSpawning(t *testing.T) {
 	}
 
 	// 2. Spawn a second independent topic with ForceNewTopic: true (1:N).
-	res2, err := eng.ExecuteDigestActionWithOptions(t.Context(), "dg-sync-1", DigestActionOptions{
+	res2, err := eng.ExecuteDigestActionWithOptions(t.Context(), "br-sync-1", DigestActionOptions{
 		Action:        "open_thread",
 		ChannelID:     "general",
 		ForceNewTopic: true,
@@ -107,40 +108,41 @@ func TestBriefingTopicBidirectionalSyncAndMultiTopicSpawning(t *testing.T) {
 	if _, err := eng.UpdateChannelTopic(t.Context(), top1, TopicPatch{Status: &doneStatus, ClosedAt: &closedAt}); err != nil {
 		t.Fatal(err)
 	}
-	dgAfterOne, err := eng.store.GetDigestItem("dg-sync-1")
-	if err != nil || dgAfterOne.Status == DigestStatusHandled {
-		t.Fatalf("expected briefing to remain open while second topic ongoing, got status=%q err=%v", dgAfterOne.Status, err)
+	brAfterOne, err := eng.store.GetBriefingItem("br-sync-1")
+	if err != nil || brAfterOne.State == BriefingStateResolved {
+		t.Fatalf("expected briefing to remain live while second topic ongoing, got state=%q err=%v", brAfterOne.State, err)
 	}
 
-	// 4. Closing the remaining ongoing linked topic auto-closes the briefing card.
+	// 4. Closing the remaining ongoing linked topic auto-resolves the briefing card.
 	if _, err := eng.UpdateChannelTopic(t.Context(), top2, TopicPatch{Status: &doneStatus, ClosedAt: &closedAt}); err != nil {
 		t.Fatal(err)
 	}
-	dgAfterTwo, err := eng.store.GetDigestItem("dg-sync-1")
-	if err != nil || dgAfterTwo.Status != DigestStatusHandled {
-		t.Fatalf("expected briefing auto-closed when last linked topic closed, got status=%q err=%v", dgAfterTwo.Status, err)
+	brAfterTwo, err := eng.store.GetBriefingItem("br-sync-1")
+	if err != nil || brAfterTwo.State != BriefingStateResolved {
+		t.Fatalf("expected briefing auto-resolved when last linked topic closed, got state=%q err=%v", brAfterTwo.State, err)
 	}
 
 	// 5. Reverse direction: ClearLiveBriefingBoard closes all linked ongoing topics.
-	if _, err := eng.store.UpsertDigestItem(DigestItem{
-		ID:               "dg-sync-clear",
-		Category:         "slack",
-		SuggestedChannel: "general",
-		Subject:          "slack:T1:C1:t1",
-		Title:            "Slack deploy check",
-		BriefingLine:     "Alice asked about deploy",
-		Severity:         "info",
-		Status:           DigestStatusNotified,
-		CreatedAt:        nowISO,
-		UpdatedAt:        nowISO,
-	}); err != nil {
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-sync-clear",
+		Category:  "slack",
+		ChannelID: "general",
+		Subject:   "slack:T1:C1:t1",
+		Headline:  "Alice asked about deploy",
+		Severity:  "info",
+		State:     BriefingStateActive,
+		Urgency:   "fyi",
+		Trusted:   true,
+		CreatedAt: nowISO,
+		UpdatedAt: nowISO,
+	}, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	rA, err := eng.ExecuteDigestActionWithOptions(t.Context(), "dg-sync-clear", DigestActionOptions{Action: "open_thread", ChannelID: "general"})
+	rA, err := eng.ExecuteDigestActionWithOptions(t.Context(), "br-sync-clear", DigestActionOptions{Action: "open_thread", ChannelID: "general"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rB, err := eng.ExecuteDigestActionWithOptions(t.Context(), "dg-sync-clear", DigestActionOptions{Action: "open_thread", ChannelID: "general", ForceNewTopic: true})
+	rB, err := eng.ExecuteDigestActionWithOptions(t.Context(), "br-sync-clear", DigestActionOptions{Action: "open_thread", ChannelID: "general", ForceNewTopic: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +186,7 @@ func TestDeployCursorSafetyReopenWindowAndClosedMessageFilter(t *testing.T) {
 		t.Fatalf("expected cursor initialized past old event 10 (leaving fresh 20), got id=%d found=%v err=%v", id, found, err)
 	}
 
-	// 3. Reopen guard: findTopicBySessionRef & resumeRecentOrOngoingTopicByID skip done topics >24h old.
+	// 3. Reopen guard: validateMatchedTriageTopic skips done topics >24h old by session and topic ID.
 	ch, err := eng.store.GetChannel("general")
 	if err != nil || ch == nil {
 		t.Fatal("missing general channel")
@@ -200,11 +202,11 @@ func TestDeployCursorSafetyReopenWindowAndClosedMessageFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, oldDone.ID)
-	if got := eng.findTopicBySessionRef(*ch, "laptop:codex:old-sess"); got != "" {
-		t.Fatalf("expected stale >24h done topic NOT to reopen, got %q", got)
+	if gotID, _ := eng.validateMatchedTriageTopic("", nil, DigestPacket{SessionID: "laptop:codex:old-sess"}, "", time.Now().UTC()); gotID != "" {
+		t.Fatalf("expected stale >24h done topic NOT to reopen by session, got %q", gotID)
 	}
-	if got := eng.resumeRecentOrOngoingTopicByID(*ch, oldDone.ID, time.Now().UTC()); got != "" {
-		t.Fatalf("expected resumeRecentOrOngoingTopicByID not to reopen stale >24h topic, got %q", got)
+	if gotID, _ := eng.validateMatchedTriageTopic(oldDone.ID, nil, DigestPacket{}, "", time.Now().UTC()); gotID != "" {
+		t.Fatalf("expected validateMatchedTriageTopic not to reopen stale >24h topic, got %q", gotID)
 	}
 
 	// 4. ListMessagesByTopicWithOptions filters closed topics in All-messages view.

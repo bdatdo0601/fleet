@@ -29,6 +29,7 @@ const (
 	EventKindInfra        = "infra"
 	EventKindSchedule     = "schedule"
 	EventKindAlert        = "alert"
+	EventKindAudit        = "audit"
 	EventKindCustom       = "custom"
 )
 
@@ -141,7 +142,7 @@ func inferConversationKindFromPayload(payload map[string]any) bool {
 func NormalizeEventKind(rawKind, evType string, payload map[string]any) string {
 	switch strings.ToLower(strings.TrimSpace(rawKind)) {
 	case EventKindAgent, EventKindConversation, EventKindVCS, EventKindCI,
-		EventKindInfra, EventKindSchedule, EventKindAlert, EventKindCustom:
+		EventKindInfra, EventKindSchedule, EventKindAlert, EventKindAudit, EventKindCustom:
 		return strings.ToLower(strings.TrimSpace(rawKind))
 	}
 	lower := canonicalGitHubStreamType(evType)

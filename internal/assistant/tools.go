@@ -415,8 +415,8 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	if isReadOnly && !e.isAllowedReadOnlyTool(ctx, name, tctx.RequiredTool) {
 		return nil, newErr(fmt.Sprintf("tool %q is disabled under read_only approval policy", name), http.StatusForbidden)
 	}
-	if name == commitBriefingUpdatesToolName {
-		return e.execCommitBriefingUpdates(ctx, args, tctx)
+	if name == reportTriageEvidenceToolName {
+		return e.execReportTriageEvidence(ctx, args, tctx)
 	}
 	if res, handled, err := e.dispatchStandaloneTool(ctx, name, args, tctx); handled {
 		return res, err

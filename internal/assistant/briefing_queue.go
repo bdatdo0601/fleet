@@ -9,29 +9,27 @@ import (
 	"strings"
 )
 
-// Inbox dedupe keys survive completion. Identify a particular check, including
-// its deadline, so a new revision or a later watch can reuse the same batch.
-func briefingJobKey(kind string, items []DigestItem) string {
+func briefingJobKey(kind string, items []BriefingItem) string {
 	keys := make([]string, 0, len(items))
 	for _, it := range items {
-		keys = append(keys, fmt.Sprintf("%s:%d:%d:%s", it.ID, it.Revision, it.BriefingCheckCount, it.BriefingNextCheckAt))
+		keys = append(keys, fmt.Sprintf("%s:%d:%s", it.ID, it.CheckCount, it.NextCheckAt))
 	}
 	slices.Sort(keys)
 	return "briefing:" + kind + ":" + strings.Join(keys, ",")
 }
 
-// The inbox also covers jobs recovered across a restart. Read it before
-// selecting due items so a finishing worker cannot leave us with a stale batch.
 func (s *Store) busyBriefingTargets() (map[string]bool, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return nil, false, errors.New("assistant store is closed")
 	}
-	rows, err := s.db.Query(`SELECT i.source, t.value
-		FROM assistant_inbox i, json_each(i.payload_json, '$.target_digest_ids') t
-		WHERE i.status IN ('queued','running') AND i.source IN (?, ?)`,
-		briefingRecheckSource, briefingSynthesizeSource)
+	rows, err := s.db.Query(
+		`SELECT i.source, t.value
+		 FROM assistant_inbox i, json_each(i.payload_json, '$.target_digest_ids') t
+		 WHERE i.status IN ('queued','running') AND i.source IN (?, ?)`,
+		briefingRecheckSource, briefingSynthesizeSource,
+	)
 	if err != nil {
 		return nil, false, err
 	}
@@ -49,8 +47,8 @@ func (s *Store) busyBriefingTargets() (map[string]bool, bool, error) {
 	return busy, rechecking, rows.Err()
 }
 
-// EnqueueBriefingWorkerJob queues a silent background synthesis or resolution check.
-func (e *Engine) EnqueueBriefingWorkerJob(ctx context.Context, items []DigestItem, jobKind, reason string) (int64, error) {
+// EnqueueBriefingWorkerJob queues a read-only Triage Evidence Worker job for the given Briefing items.
+func (e *Engine) EnqueueBriefingWorkerJob(ctx context.Context, items []BriefingItem, jobKind, reason string) (int64, error) {
 	if e == nil || e.store == nil || len(items) == 0 {
 		return 0, nil
 	}
@@ -61,7 +59,7 @@ func (e *Engine) EnqueueBriefingWorkerJob(ctx context.Context, items []DigestIte
 	if err != nil || (kind == briefingRecheckSource && rechecking) {
 		return 0, err
 	}
-	var available []DigestItem
+	var available []BriefingItem
 	for _, it := range items {
 		if !busy[it.ID] {
 			available = append(available, it)
@@ -78,7 +76,6 @@ func (e *Engine) enqueueDueBriefingRechecks(ctx context.Context, nowISO string) 
 	if (cfg.Events.Enabled != nil && !*cfg.Events.Enabled) || !triageEnabled(cfg.Events) {
 		return
 	}
-	// A concurrent enqueue leaves new revisions due for the scheduler.
 	if !e.briefingQueueMu.TryLock() {
 		return
 	}
@@ -88,25 +85,39 @@ func (e *Engine) enqueueDueBriefingRechecks(ctx context.Context, nowISO string) 
 	if err != nil || rechecking {
 		return
 	}
-	due, err := e.store.ListDueBriefingRecheckItems(nowISO, 50)
+	now := parseStoreTimestampUTC(nowISO, e.nowUTC())
+	due, err := e.store.ListDueWatchingBriefings(now, 20)
 	if err != nil {
 		return
 	}
-	now := parseStoreTimestampUTC(nowISO, e.nowUTC())
-	var batch []DigestItem
-	reason := "scheduled active resolution check"
+	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
+	var batch []BriefingItem
 	for _, it := range due {
-		if busy[it.ID] || resolveDigestItemNextCheckAt(it, now) > nowISO {
+		if busy[it.ID] {
 			continue
 		}
-		if it.Revision > it.ReviewedRevision && it.ReviewedRevision > 0 {
-			reason = "new activity on active briefing"
+		maxChecks := it.WatchMaxChecks
+		if maxChecks <= 0 {
+			maxChecks = tCfg.WatchMaxChecks
 		}
+		if it.CheckCount >= maxChecks {
+			_ = e.store.AdvanceBriefingWatchCheck(it.ID, "", nowISO, true)
+			continue
+		}
+		backoffMins := 60
+		if len(tCfg.WatchBackoffMinutes) > 0 {
+			idx := min(it.CheckCount, len(tCfg.WatchBackoffMinutes)-1)
+			backoffMins = tCfg.WatchBackoffMinutes[idx]
+		}
+		nextAt := formatTimerUTC(now.UTC().Add(parseMinutesDuration(backoffMins)))
+		_ = e.store.AdvanceBriefingWatchCheck(it.ID, nextAt, nowISO, false)
 		batch = append(batch, it)
 		if len(batch) == 8 {
 			break
 		}
 	}
-	_, err = e.queueBriefingJob(ctx, batch, briefingRecheckSource, reason)
-	e.warnErr("queue briefing recheck", err)
+	if len(batch) > 0 {
+		_, err = e.queueBriefingJob(ctx, batch, briefingRecheckSource, "scheduled watch verification")
+		e.warnErr("queue briefing recheck", err)
+	}
 }

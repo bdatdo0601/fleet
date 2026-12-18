@@ -83,8 +83,7 @@ func isZeroTTSConfig(t TTSConfig) bool {
 }
 
 func isZeroEventProactiveConfig(p EventProactiveConfig) bool {
-	return p.DigestEnabled == nil && p.DigestPing == nil && p.DigestTimes == nil &&
-		p.TriageNotes == "" && p.AgentNotifyStates == nil
+	return p.AgentNotifyStates == nil
 }
 
 func isZeroEventInboxConfig(in EventInboxConfig) bool {
@@ -100,18 +99,29 @@ func isZeroAlertingConfig(a AlertingConfig) bool {
 		a.DefaultPolicy.Notes == ""
 }
 
+func isZeroTriageSettleAndModelConfig(t EventTriageConfig) bool {
+	return t.Enabled == nil && t.IngestAuditEvents == nil && len(t.SettleTiers) == 0 &&
+		t.MaxPendingPackets == 0 && t.CompactionMode == "" && t.CompactMinEvents == 0 &&
+		t.CompactMaxChars == 0 && t.CompactionModel == "" && t.Model == "" &&
+		t.ResearchModel == "" && t.PriorContextDays == 0 && t.MaxDefers == 0
+}
+
+func isZeroTriageLifecycleConfig(t EventTriageConfig) bool {
+	return t.RespectQuietHours == nil && t.TriageInstructions == "" && t.SuggestRules == nil &&
+		len(t.FYIttlHoursByCategory) == 0 && t.BoardMaxItems == 0 && t.OverflowMode == "" &&
+		t.ScheduledFlushEnabled == nil && t.ScheduledFlushTimes == nil &&
+		len(t.WatchBackoffMinutes) == 0 && t.WatchMaxChecks == 0 &&
+		t.DigestRetentionDays == 0 && t.BriefingRetentionDays == 0
+}
+
 func isZeroEventTriageConfig(t EventTriageConfig) bool {
-	return t.Enabled == nil && t.MaxPendingDigests == 0 &&
-		t.FastDebounceSeconds == 0 && t.FastMaxWaitSeconds == 0 &&
-		t.BurstyDebounceSeconds == 0 && t.BurstyMaxWaitSeconds == 0 &&
-		t.LowDebounceSeconds == 0 && t.LowMaxWaitSeconds == 0 && t.BriefingMergeMinutes == nil &&
-		t.RespectQuietHours == nil && t.Model == "" && t.DigestModel == "" && t.BriefingModel == ""
+	return isZeroTriageSettleAndModelConfig(t) && isZeroTriageLifecycleConfig(t)
 }
 
 func isZeroEventsConfig(ev EventsConfig) bool {
 	return ev.Enabled == nil && ev.QuietHoursStart == "" && ev.QuietHoursEnd == "" &&
 		ev.Timezone == "" && ev.WaitingDwellMinutes == 0 && ev.EscalationCooldownMinutes == 0 &&
-		len(ev.TrustRules) == 0 && len(ev.IngressRules) == 0 && len(ev.ChannelRoutes) == 0 &&
+		len(ev.TrustRules) == 0 && len(ev.ChannelRoutes) == 0 &&
 		isZeroEventTriageConfig(ev.Triage) &&
 		isZeroEventProactiveConfig(ev.Proactive) && isZeroAlertingConfig(ev.Alerting) && isZeroEventInboxConfig(ev.Inbox)
 }

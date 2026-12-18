@@ -148,10 +148,10 @@ type AttentionCounts struct {
 // AttentionFeed aggregates live agent attention items, digest cards, action topics, approvals, and active mutes.
 type AttentionFeed struct {
 	Agents    []AttentionAgentItem `json:"agents"`
-	Digest    []DigestItem         `json:"digest"`
+	Digest    []DigestPacket       `json:"digest"`
 	Topics    []AttentionTopicItem `json:"topics"`
 	Approvals []Approval           `json:"approvals"`
-	Mutes     []EventMuteRule      `json:"mutes"`
+	Rules     []TriageRule         `json:"rules"`
 	Counts    AttentionCounts      `json:"counts"`
 }
 
@@ -434,33 +434,30 @@ func (e *Engine) BuildAttentionFeed(_ context.Context) (AttentionFeed, error) {
 	if err != nil || approvals == nil {
 		approvals = []Approval{}
 	}
-	mutes := e.ListEventMutes(now)
-	if mutes == nil {
-		mutes = []EventMuteRule{}
+	rules, _ := e.store.ListTriageRules()
+	if rules == nil {
+		rules = []TriageRule{}
 	}
-	digestItems, _ := e.ListDigestItems(DigestStatusOpen, "", "", 40)
+	page, _ := e.store.ListDigestPacketsPage(DigestListOptions{Limit: 40})
+	digestItems := page.Items
 	if digestItems == nil {
-		digestItems = []DigestItem{}
+		digestItems = []DigestPacket{}
 	}
-	openDigest := e.store.CountOpenDigestItems()
-	notifiedDigest := e.store.CountDigestItemsByStatus(DigestStatusNotified)
-	investigatingDigest := e.store.CountDigestItemsByStatus(DigestStatusInvestigating)
-	handledDigest := e.store.CountDigestItemsByStatus(DigestStatusHandled)
-	noiseDigest := e.store.CountDigestItemsByStatus(DigestStatusNoise)
+	pendingDigest := e.store.CountPendingDigests()
 	inboxCounts := e.store.InboxStatusCounts()
 	return AttentionFeed{
 		Agents:    agentItems,
 		Digest:    digestItems,
 		Topics:    topicItems,
 		Approvals: approvals,
-		Mutes:     mutes,
+		Rules:     rules,
 		Counts: AttentionCounts{
-			Total:               waitingCount + idleCount + len(topicItems) + len(approvals) + openDigest,
-			OpenDigest:          openDigest,
-			NotifiedDigest:      notifiedDigest,
-			InvestigatingDigest: investigatingDigest,
-			HandledDigest:       handledDigest,
-			NoiseDigest:         noiseDigest,
+			Total:               waitingCount + idleCount + len(topicItems) + len(approvals) + pendingDigest,
+			OpenDigest:          pendingDigest,
+			NotifiedDigest:      page.TriagedCount,
+			InvestigatingDigest: page.TriagingCount,
+			HandledDigest:       page.TriagedCount,
+			NoiseDigest:         page.NoiseCount,
 			WaitingAgents:       waitingCount,
 			IdleAgents:          idleCount,
 			Topics:              len(topicItems),
@@ -654,7 +651,7 @@ func (e *Engine) actOnAttentionTopicWithSkip(ctx context.Context, topicID, actio
 
 	act := strings.ToLower(strings.TrimSpace(action))
 	var patch TopicPatch
-	var rule *EventMuteRule
+	var rule *TriageRule
 	switch act {
 	case "done":
 		done := TopicStatusDone
@@ -671,16 +668,20 @@ func (e *Engine) actOnAttentionTopicWithSkip(ctx context.Context, topicID, actio
 		patch.DeferredUntil = &until
 	case "snooze":
 		if muteTarget == "" {
-			return nil, newErr("topic has no muteable source binding", 400)
+			return nil, newErr("topic has no rule target binding", 400)
 		}
 		if hours <= 0 {
 			hours = 4
 		}
-		until := formatTimerUTC(time.Now().Add(time.Duration(hours) * time.Hour))
-		added, mErr := e.AddEventMute(EventMuteRule{
-			Subject: muteTarget,
-			Until:   until,
-			Reason:  fmt.Sprintf("Snoozed %dh from %s", hours, cmp.Or(top.Title, top.Slug, top.ID)),
+		until := formatTimerUTC(time.Now().UTC().Add(time.Duration(hours) * time.Hour))
+		added, mErr := e.store.UpsertTriageRule(TriageRule{
+			Name:      fmt.Sprintf("Snooze %s (%dh)", cmp.Or(top.Title, muteTarget), hours),
+			Enabled:   true,
+			Origin:    TriageRuleOriginUser,
+			MatchExpr: fmt.Sprintf(`subject == %q`, muteTarget),
+			Action:    TriageRuleActionNoise,
+			ExpiresAt: until,
+			Reason:    fmt.Sprintf("Snoozed %dh from %s", hours, cmp.Or(top.Title, top.Slug, top.ID)),
 		})
 		if mErr != nil {
 			return nil, mErr
@@ -690,11 +691,15 @@ func (e *Engine) actOnAttentionTopicWithSkip(ctx context.Context, topicID, actio
 		patch.NeedsUser = &cleared
 	case "mute":
 		if muteTarget == "" {
-			return nil, newErr("topic has no muteable source binding", 400)
+			return nil, newErr("topic has no rule target binding", 400)
 		}
-		added, mErr := e.AddEventMute(EventMuteRule{
-			Subject: muteTarget,
-			Reason:  fmt.Sprintf("Muted from %s", cmp.Or(top.Title, top.Slug, top.ID)),
+		added, mErr := e.store.UpsertTriageRule(TriageRule{
+			Name:      fmt.Sprintf("Mute %s", cmp.Or(top.Title, muteTarget)),
+			Enabled:   true,
+			Origin:    TriageRuleOriginUser,
+			MatchExpr: fmt.Sprintf(`subject == %q`, muteTarget),
+			Action:    TriageRuleActionNoise,
+			Reason:    fmt.Sprintf("Muted from %s", cmp.Or(top.Title, top.Slug, top.ID)),
 		})
 		if mErr != nil {
 			return nil, mErr

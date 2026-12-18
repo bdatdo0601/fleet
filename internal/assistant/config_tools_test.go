@@ -280,9 +280,9 @@ func TestUpdateConfigPreservesPartialEventsFields(t *testing.T) {
 		TrustRules: []EventTrustRule{
 			{Source: "ci", Type: "github.*", Trust: "trusted"},
 		},
-		Proactive: EventProactiveConfig{
-			DigestTimes: []string{"08:30"},
-			TriageNotes: "initial triage notes",
+		Triage: EventTriageConfig{
+			ScheduledFlushTimes: []string{"08:30"},
+			TriageInstructions:  "initial triage notes",
 		},
 		Inbox: EventInboxConfig{
 			Enabled:           true,
@@ -296,33 +296,33 @@ func TestUpdateConfigPreservesPartialEventsFields(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Partial update setting ONLY DigestTimes must not be overwritten by previous config.
+	// 1. Partial update setting ONLY ScheduledFlushTimes must not be overwritten by previous config.
 	p1 := eng.Config()
 	p1.Events = EventsConfig{
-		Proactive: EventProactiveConfig{DigestTimes: []string{"09:00"}},
+		Triage: EventTriageConfig{ScheduledFlushTimes: []string{"09:00"}},
 	}
 	if _, err := eng.UpdateConfig(p1, false); err != nil {
-		t.Fatalf("partial DigestTimes update failed: %v", err)
+		t.Fatalf("partial ScheduledFlushTimes update failed: %v", err)
 	}
 	got := eng.Config()
-	if len(got.Events.Proactive.DigestTimes) != 1 || got.Events.Proactive.DigestTimes[0] != "09:00" {
-		t.Fatalf("expected DigestTimes=[09:00], got %+v", got.Events.Proactive.DigestTimes)
+	if len(got.Events.Triage.ScheduledFlushTimes) != 1 || got.Events.Triage.ScheduledFlushTimes[0] != "09:00" {
+		t.Fatalf("expected ScheduledFlushTimes=[09:00], got %+v", got.Events.Triage.ScheduledFlushTimes)
 	}
 	if !got.Events.Inbox.Enabled {
 		t.Fatalf("expected Inbox config preserved, got %+v", got.Events.Inbox)
 	}
 
-	// 2. Partial update setting ONLY TriageNotes must not be overwritten by previous config.
+	// 2. Partial update setting ONLY TriageInstructions must not be overwritten by previous config.
 	p2 := eng.Config()
 	p2.Events = EventsConfig{
-		Proactive: EventProactiveConfig{TriageNotes: "only triage notes"},
+		Triage: EventTriageConfig{TriageInstructions: "only triage notes"},
 	}
 	if _, err := eng.UpdateConfig(p2, false); err != nil {
-		t.Fatalf("partial TriageNotes update failed: %v", err)
+		t.Fatalf("partial TriageInstructions update failed: %v", err)
 	}
 	got = eng.Config()
-	if got.Events.Proactive.TriageNotes != "only triage notes" {
-		t.Fatalf("expected TriageNotes=%q, got %q", "only triage notes", got.Events.Proactive.TriageNotes)
+	if got.Events.Triage.TriageInstructions != "only triage notes" {
+		t.Fatalf("expected TriageInstructions=%q, got %q", "only triage notes", got.Events.Triage.TriageInstructions)
 	}
 	if !got.Events.Inbox.Enabled {
 		t.Fatalf("expected Inbox config preserved, got %+v", got.Events.Inbox)
@@ -342,7 +342,7 @@ func TestUpdateConfigPreservesPartialEventsFields(t *testing.T) {
 	if len(got.Events.TrustRules) != 1 || got.Events.TrustRules[0].Source != "plugin:slacker" {
 		t.Fatalf("expected TrustRules preserved with plugin:slacker, got %+v", got.Events.TrustRules)
 	}
-	if got.Events.Proactive.TriageNotes != "only triage notes" || !got.Events.Inbox.Enabled {
-		t.Fatalf("expected Proactive and Inbox preserved across TrustRules update, got %+v", got.Events)
+	if got.Events.Triage.TriageInstructions != "only triage notes" || !got.Events.Inbox.Enabled {
+		t.Fatalf("expected Triage and Inbox preserved across TrustRules update, got %+v", got.Events)
 	}
 }

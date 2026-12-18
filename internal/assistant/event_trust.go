@@ -75,14 +75,6 @@ func (e *Engine) evaluateEventTrustWithSource(ev events.Event) (bool, string) {
 	})
 }
 
-func (e *Engine) isBatchTrusted(batch []events.Event) bool {
-	rules := e.effectiveEventTrustRules()
-	return EvaluateBatchTrust(rules, batch, func(device string) bool {
-		_, tr := e.isTrustedDevice(device)
-		return tr
-	})
-}
-
 func untrustedEventRefsForEvent(ev events.Event, trustSource string) []UntrustedEventRef {
 	return NormalizeUntrustedEventRefs([]UntrustedEventRef{{
 		EventID:     ev.ID,
@@ -91,25 +83,6 @@ func untrustedEventRefsForEvent(ev events.Event, trustSource string) []Untrusted
 		Actor:       ev.Actor,
 		TrustSource: trustSource,
 	}})
-}
-
-func (e *Engine) collectUntrustedEventRefs(evs []events.Event) []UntrustedEventRef {
-	if len(evs) == 0 {
-		return nil
-	}
-	refs := make([]UntrustedEventRef, 0, len(evs))
-	for _, ev := range evs {
-		if trusted, trustSrc := e.evaluateEventTrustWithSource(ev); !trusted {
-			refs = append(refs, UntrustedEventRef{
-				EventID:     ev.ID,
-				Source:      ev.Source,
-				Type:        ev.Type,
-				Actor:       ev.Actor,
-				TrustSource: trustSrc,
-			})
-		}
-	}
-	return NormalizeUntrustedEventRefs(refs)
 }
 
 func extractTriggerEventIDsFromPayload(payload map[string]any) []int64 {

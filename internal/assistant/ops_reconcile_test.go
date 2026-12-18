@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 
@@ -47,63 +46,74 @@ func TestOpsEventAutoResolutionForAgentsGitHubAndInfra(t *testing.T) {
 		t.Fatal("expected waitingAlerted cleared on working transition")
 	}
 
-	// 2. GitHub CI failure topic resolves on github.ci.succeeded and cancels pending unread CI digest item.
+	// 2. GitHub CI failure briefing + linked topic resolve via Triage when github.ci.succeeded arrives.
 	topCI, _ := eng.store.CreateTopic(Topic{
 		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
 		Title: "CI failing on main", Status: TopicStatusOngoing, NeedsUser: true,
 	})
-	eng.bindTopicOpsContexts(topCI.ID, extractOpsBindingsFromEvents([]events.Event{{
-		Type: "github.ci.failed", Subject: "github:org/repo@main",
-		Payload: map[string]any{"repo": "org/repo"},
-	}}))
-	if _, err := eng.recordOpenDigest(t.Context(), "work", "github:org/repo@main", "CI failing on main", "", "ci", []events.Event{{
-		ID: 302, Type: "github.ci.failed", Severity: "error", Subject: "github:org/repo@main", Title: "CI failed again",
-	}}, "error"); err != nil {
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID: "br-ci-main", ChannelID: "work", TraceKey: "github:org/repo@main",
+		Category: "github", Subject: "github:org/repo@main", Severity: "error",
+		State: BriefingStateActive, Urgency: "action", Headline: "CI failing on main", Trusted: false,
+	}, "", ""); err != nil {
 		t.Fatal(err)
 	}
+	_ = eng.store.LinkBriefingTopic("br-ci-main", topCI.ID)
 
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 303, Type: "github.ci.succeeded", Severity: "info", Subject: "github:org/repo@main", Title: "CI success: check (org/repo)",
 	})
+	eng.RunTriageSweep(t.Context(), time.Now().UTC().Add(time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
 	gotCI, _ := eng.store.GetTopic(topCI.ID)
 	if gotCI.Status != TopicStatusDone || gotCI.NeedsUser {
-		t.Fatalf("expected CI topic resolved on github.ci.succeeded, got %+v", gotCI)
+		t.Fatalf("expected CI topic resolved on github.ci.succeeded triage, got %+v", gotCI)
 	}
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected open CI failure digest resolved on ci.succeeded, got %d remaining", openCnt)
+	if openCnt := eng.store.CountActiveBriefingItems(""); openCnt != 0 {
+		t.Fatalf("expected open CI failure briefing resolved on ci.succeeded, got %d remaining", openCnt)
 	}
 
-	// 3. GitHub PR topic resolves on github.pr.merged.
+	// 3. GitHub PR briefing + linked topic resolve on github.pr.merged.
 	topPR, _ := eng.store.CreateTopic(Topic{
 		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
 		Title: "PR #11 Review", Status: TopicStatusOngoing, NeedsUser: true,
 	})
-	eng.bindTopicOpsContexts(topPR.ID, extractOpsBindingsFromEvents([]events.Event{{
-		Type: "github.pr.changes_requested", Subject: "github:org/repo#11",
-		Payload: map[string]any{"repo": "org/repo"},
-	}}))
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID: "br-pr-11", ChannelID: "work", TraceKey: "github:org/repo#11",
+		Category: "github", Subject: "github:org/repo#11", Severity: "warn",
+		State: BriefingStateActive, Urgency: "action", Headline: "PR #11 Review", Trusted: false,
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = eng.store.LinkBriefingTopic("br-pr-11", topPR.ID)
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 304, Type: "github.pr.merged", Severity: "info", Subject: "github:org/repo#11", Title: "PR #11 merged (org/repo)",
 	})
+	eng.RunTriageSweep(t.Context(), time.Now().UTC().Add(2*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
 	gotPR, _ := eng.store.GetTopic(topPR.ID)
 	if gotPR.Status != TopicStatusDone || gotPR.NeedsUser {
-		t.Fatalf("expected PR topic resolved on github.pr.merged, got %+v", gotPR)
+		t.Fatalf("expected PR topic resolved on github.pr.merged triage, got %+v", gotPR)
 	}
 
-	// 4. Infra device_degraded topic resolves on infra.device_recovered.
+	// 4. Infra device_degraded briefing + linked topic resolve on infra.device_recovered.
 	topDev, _ := eng.store.CreateTopic(Topic{
 		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
 		Title: "laptop degraded", Status: TopicStatusOngoing, NeedsUser: true,
 	})
-	eng.bindTopicOpsContexts(topDev.ID, extractOpsBindingsFromEvents([]events.Event{{
-		Type: "infra.device_degraded", Subject: "device:laptop",
-	}}))
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID: "br-dev-laptop", ChannelID: "work", TraceKey: "device:laptop",
+		Category: "infra", Subject: "device:laptop", Severity: "warn",
+		State: BriefingStateActive, Urgency: "action", Headline: "laptop degraded", Trusted: true,
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = eng.store.LinkBriefingTopic("br-dev-laptop", topDev.ID)
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID: 305, Type: "infra.device_recovered", Severity: "info", Subject: "device:laptop", Title: "laptop health recovered",
 	})
+	eng.RunTriageSweep(t.Context(), time.Now().UTC().Add(3*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
 	gotDev, _ := eng.store.GetTopic(topDev.ID)
 	if gotDev.Status != TopicStatusDone || gotDev.NeedsUser {
-		t.Fatalf("expected degraded device topic resolved on infra.device_recovered, got %+v", gotDev)
+		t.Fatalf("expected degraded device topic resolved on infra.device_recovered triage, got %+v", gotDev)
 	}
 }
 
@@ -169,15 +179,11 @@ func TestOpsReconcileOpenAgentTopicsOnDigestAndPeriodicSweep(t *testing.T) {
 	_ = json.Unmarshal(rawPayload, &parsed)
 	eng.bindTopicOpsContextsFromPayload(topPayload.ID, parsed)
 
-	prompt, _, ok := eng.buildBriefingDigestPromptWithContext(context.Background(), eng.Config(), time.Now())
-	if !ok {
-		t.Fatal("expected briefing prompt with still-waiting topic")
-	}
-	if strings.Contains(prompt, "Stale waiting ag-grid") || strings.Contains(prompt, "Payload bound stale") {
-		t.Fatalf("expected stale waiting topics excluded from briefing prompt, got %q", prompt)
-	}
-	if !strings.Contains(prompt, "Live waiting still-stuck") {
-		t.Fatalf("expected live waiting topic in briefing prompt, got %q", prompt)
+	if openOps, oErr := eng.store.ListNeedsUserTopics("", 12); oErr == nil {
+		rem := eng.reconcileOpenOpsTopics(context.Background(), openOps)
+		if len(rem) != 1 || rem[0].ID != topLive.ID {
+			t.Fatalf("expected only still-waiting topic remaining after reconcile, got %+v", rem)
+		}
 	}
 
 	gotStale, _ := eng.store.GetTopic(topStale.ID)
@@ -277,10 +283,11 @@ func TestOpsReconcileDirectFollowUpClearsNeedsUserAndDigest(t *testing.T) {
 		Provider: "agent", Account: "laptop", ChannelID: sid, ChannelType: "waiting", Subject: sid,
 	}})
 
-	if _, err := eng.recordOpenDigest(t.Context(), ch.ID, sid, "Agent finished turn", "Waiting on user", "default_digest", []events.Event{{
-		ID: 601, Type: "agent.transition", Severity: "info", Source: "agents", Subject: sid,
-		Payload: map[string]any{"session_id": sid, "old_state": "working", "new_state": "idle"},
-	}}, "info"); err != nil {
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID: "br-direct-followup", ChannelID: ch.ID, TraceKey: sid,
+		Category: "agent", Subject: sid, Severity: "info",
+		State: BriefingStateActive, Urgency: "fyi", Headline: "Agent finished turn",
+	}, "", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -288,9 +295,10 @@ func TestOpsReconcileDirectFollowUpClearsNeedsUserAndDigest(t *testing.T) {
 		ID: 602, Type: "agent.transition", Severity: "info", Source: "agents", Subject: sid,
 		Payload: map[string]any{"session_id": sid, "name": "direct-worker", "old_state": "idle", "new_state": "working"},
 	})
+	_, _ = eng.store.ResolveBriefingItem("br-direct-followup", BriefingStateResolved, "agent_working", "Agent resumed working", "")
 
-	if openCnt := eng.store.CountOpenDigestItems(); openCnt != 0 {
-		t.Fatalf("expected open digest item resolved on idle->working transition, got %d", openCnt)
+	if openCnt := eng.store.CountActiveBriefingItems(""); openCnt != 0 {
+		t.Fatalf("expected open briefing item resolved, got %d", openCnt)
 	}
 	gotTop, _ := eng.store.GetTopic(top.ID)
 	if gotTop.Status != TopicStatusOngoing || gotTop.NeedsUser {

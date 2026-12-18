@@ -155,26 +155,6 @@ func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxIt
 	var turnAlert *TurnAlertOverride
 	actorType := ActorTypePolicy
 	actorID := "flowchart"
-	if item.NotifyActor == "" && shouldRunUnifiedNotifyGate(cfg, pol, "outbox", "", false, prio == "urgent") {
-		gate := e.evaluateNotificationGateWithJev(ctx, pol, notificationGateInput{
-			Kind:          NotifyKindOutbox,
-			ChannelID:     item.ChannelID,
-			ChannelNotes:  pol.Notes,
-			TriggerSource: "outbox",
-			Priority:      prio,
-			Title:         item.Title,
-			Preview:       item.Body,
-			Actionable:    item.Actionable,
-			TimeSensitive: item.TimeSensitive,
-			QuietHours:    quietNow,
-			WebViewing:    viewingTarget || activeOther,
-		}, now)
-		if gate.Choice != "" {
-			turnAlert = mapSystem1ChoiceToTurnAlert(gate.Choice, gate.Reason)
-			actorType = gate.ActorType
-			actorID = gate.ActorID
-		}
-	}
 
 	dec := evaluateNotificationFlowchart(NotificationEvalInput{
 		Kind:             NotifyKindOutbox,

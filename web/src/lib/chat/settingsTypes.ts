@@ -1,5 +1,5 @@
 import type { JsonObject, JsonValue } from '../decode';
-import type { EventIngressRule, EventTriageConfig } from '../triageTypes';
+import type { EventTriageConfig } from '../triageTypes';
 import type { RawTimerRecord } from './schedules';
 
 export type SettingsTabId = 'general' | 'models' | 'integrations' | 'sandbox' | 'alerts' | 'timers';
@@ -166,7 +166,6 @@ export interface AssistantConfig {
       digest_times?: string[];
       triage_notes?: string;
     };
-    ingress_rules?: EventIngressRule[];
     triage?: EventTriageConfig;
     alerting?: {
       smart_ping_gate?: boolean;
@@ -275,23 +274,8 @@ export interface SettingsFormState {
   evTimezone: string;
   evDwellMinutes: string;
   evCooldownMinutes: string;
-  evIngressRules: EventIngressRule[];
   evTriageEnabled: boolean;
-  evTriageMaxPendingDigests: string;
-  evTriageFastDebounceSec: string;
-  evTriageFastMaxWaitSec: string;
-  evTriageBurstyDebounceSec: string;
-  evTriageBurstyMaxWaitSec: string;
-  evTriageLowDebounceSec: string;
-  evTriageLowMaxWaitSec: string;
-  evTriageBriefingMergeMins: string;
   evTriageRespectQuietHours: boolean;
-  evTriageDigestModel: string;
-  evTriageModel: string;
-  evTriageBriefingModel: string;
-  evTriageBriefingSynthesisModel: string;
-  evTriageNotes: string;
-  evDigestTimes: string;
   transEnabled: boolean;
   transAutoTranscribe: boolean;
   transModelPath: string;

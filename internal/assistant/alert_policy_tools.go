@@ -9,173 +9,93 @@ import (
 	"time"
 )
 
-func (e *Engine) applyStreamPrefsAlertArgs(args map[string]any) (bool, string, error) {
-	if raw, has := args["stream_prefs"].(string); has {
-		saved, err := e.SaveStreamPreferences(raw)
-		return true, saved, err
+func (e *Engine) applyTriageRuleToolAction(action string, args map[string]any) (any, error) {
+	if e == nil || e.store == nil {
+		return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
 	}
-	if app := strings.TrimSpace(strArg(args, "stream_prefs_append")); app != "" {
-		cur, _ := e.GetStreamPreferences()
-		cur = strings.TrimSpace(cur)
-		if cur == "" {
-			cur = "# Stream Preferences\n"
-		}
-		line := app
-		if !strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "*") {
-			line = "- " + line
-		}
-		saved, err := e.SaveStreamPreferences(cur + "\n" + line + "\n")
-		return true, saved, err
-	}
-	return false, "", nil
-}
-
-func buildIncrementalIngressRule(args map[string]any, now time.Time) (EventIngressRule, error) {
-	id := strings.TrimSpace(cmp.Or(strArg(args, "rule_id"), strArg(args, "id")))
-	if id == "" {
-		id = fmt.Sprintf("rule-%d", now.UTC().UnixNano())
-	}
-	matchQuery := strings.TrimSpace(strArg(args, "match_query"))
-	if matchQuery == "" {
-		return EventIngressRule{}, newErr("match_query is required for add_ingress_rule", http.StatusBadRequest)
-	}
-	sink := normalizeIngressSink(cmp.Or(strArg(args, "sink"), IngressSinkDigest))
-	en := true
-	if _, has := args["rule_enabled"]; has {
-		en = boolArg(args, "rule_enabled")
-	} else if _, has := args["enabled"]; has {
-		en = boolArg(args, "enabled")
-	}
-	expiresAt := strings.TrimSpace(strArg(args, "expires_at"))
-	if hours := intArg(args, "hours", 0); hours > 0 && expiresAt == "" {
-		expiresAt = now.UTC().Add(time.Duration(hours) * time.Hour).Format(time.RFC3339)
-	}
-	return EventIngressRule{
-		ID:         id,
-		Name:       strings.TrimSpace(cmp.Or(strArg(args, "rule_name"), strArg(args, "name"))),
-		Enabled:    &en,
-		MatchQuery: matchQuery,
-		Sink:       sink,
-		ChannelID:  normalizeChannelIDValue(strArg(args, "channel_id")),
-		Priority:   strings.TrimSpace(strArg(args, "priority")),
-		ExpiresAt:  expiresAt,
-		Reason:     strings.TrimSpace(strArg(args, "reason")),
-	}, nil
-}
-
-func patchIngressRuleFields(r *EventIngressRule, args map[string]any, now time.Time) {
-	if mq := strings.TrimSpace(strArg(args, "match_query")); mq != "" {
-		r.MatchQuery = mq
-	}
-	if s := strings.TrimSpace(strArg(args, "sink")); s != "" {
-		r.Sink = normalizeIngressSink(s)
-	}
-	if name, has := args["rule_name"].(string); has {
-		r.Name = strings.TrimSpace(name)
-	} else if name, has := args["name"].(string); has {
-		r.Name = strings.TrimSpace(name)
-	}
-	if _, has := args["channel_id"]; has {
-		r.ChannelID = normalizeChannelIDValue(strArg(args, "channel_id"))
-	}
-	if p := strings.TrimSpace(strArg(args, "priority")); p != "" {
-		r.Priority = p
-	}
-	applyRuleEnabledAndExpiryPatch(r, args, now)
-	if reason, has := args["reason"].(string); has {
-		r.Reason = strings.TrimSpace(reason)
-	}
-}
-
-func applyRuleEnabledAndExpiryPatch(r *EventIngressRule, args map[string]any, now time.Time) {
-	if _, has := args["rule_enabled"]; has {
-		v := boolArg(args, "rule_enabled")
-		r.Enabled = &v
-	} else if _, has := args["enabled"]; has {
-		v := boolArg(args, "enabled")
-		r.Enabled = &v
-	}
-	if _, has := args["expires_at"]; has {
-		r.ExpiresAt = strings.TrimSpace(strArg(args, "expires_at"))
-	} else if hours := intArg(args, "hours", 0); hours > 0 {
-		r.ExpiresAt = now.Add(time.Duration(hours) * time.Hour).Format(time.RFC3339)
-	}
-}
-
-func removeMatchingIngressRules(cur []EventIngressRule, targetID, mq string) ([]EventIngressRule, error) {
-	if targetID == "" && mq == "" {
-		return nil, newErr("rule_id (or match_query) is required for remove_ingress_rule", http.StatusBadRequest)
-	}
-	kept := make([]EventIngressRule, 0, len(cur))
-	removed := 0
-	for _, r := range cur {
-		if (targetID != "" && r.ID == targetID) || (targetID == "" && mq != "" && r.MatchQuery == mq) {
-			removed++
-			continue
-		}
-		kept = append(kept, r)
-	}
-	if removed == 0 {
-		return nil, newErr("matching ingress rule not found", http.StatusNotFound)
-	}
-	return kept, nil
-}
-
-func updateMatchingIngressRule(cur []EventIngressRule, targetID string, args map[string]any, now time.Time) error {
-	if targetID == "" {
-		return newErr("rule_id (or id) is required for update_ingress_rule", http.StatusBadRequest)
-	}
-	found := false
-	for i := range cur {
-		if cur[i].ID == targetID {
-			found = true
-			patchIngressRuleFields(&cur[i], args, now)
-		}
-	}
-	if !found {
-		return newErr(fmt.Sprintf("ingress rule %q not found", targetID), http.StatusNotFound)
-	}
-	return nil
-}
-
-func (e *Engine) applyIncrementalIngressRuleAction(ctx context.Context, action string, args map[string]any, tctx *toolExecContext) (any, error) {
-	now := time.Now().UTC()
-	cur := cloneIngressRules(e.Config().Events.IngressRules)
 	targetID := strings.TrimSpace(cmp.Or(strArg(args, "rule_id"), strArg(args, "id")))
 	switch action {
-	case "add_ingress_rule":
-		rule, err := buildIncrementalIngressRule(args, now)
-		if err != nil {
+	case "remove_triage_rule":
+		if targetID == "" {
+			return nil, newErr("rule_id is required for remove_triage_rule", http.StatusBadRequest)
+		}
+		if err := e.store.DeleteTriageRule(targetID); err != nil {
 			return nil, err
 		}
-		cur = append(cur, rule)
-	case "update_ingress_rule":
-		if err := updateMatchingIngressRule(cur, targetID, args, now); err != nil {
-			return nil, err
-		}
-	case "remove_ingress_rule":
-		var err error
-		cur, err = removeMatchingIngressRules(cur, targetID, strings.TrimSpace(strArg(args, "match_query")))
-		if err != nil {
-			return nil, err
-		}
+		rules, _ := e.store.ListTriageRules()
+		e.publishEvent(StreamEvent{Type: "triage_rules_updated", Data: map[string]any{"action": "deleted", "id": targetID}})
+		return map[string]any{"status": "deleted", "rule_id": targetID, "rules": rules}, nil
+	case "add_triage_rule", "update_triage_rule":
+		return e.upsertTriageRuleFromToolArgs(action == "update_triage_rule", targetID, args)
+	default:
+		return nil, newErr("unsupported triage rule action", http.StatusBadRequest)
 	}
-	view, changes, err := e.PatchConfig(ctx, map[string]any{"events": map[string]any{"ingress_rules": cur}}, false)
+}
+
+func (e *Engine) upsertTriageRuleFromToolArgs(isUpdate bool, targetID string, args map[string]any) (any, error) {
+	var rule TriageRule
+	if isUpdate {
+		if targetID == "" {
+			return nil, newErr("rule_id is required for update_triage_rule", http.StatusBadRequest)
+		}
+		existing, err := e.store.GetTriageRule(targetID)
+		if err != nil {
+			return nil, err
+		}
+		if existing == nil {
+			return nil, newErr(fmt.Sprintf("triage rule %q not found", targetID), http.StatusNotFound)
+		}
+		rule = *existing
+	} else {
+		if targetID != "" {
+			rule.ID = targetID
+		}
+		rule.Enabled = true
+		rule.Origin = TriageRuleOriginUser
+	}
+	applyTriageRuleArgFields(&rule, args, time.Now().UTC())
+	saved, err := e.store.UpsertTriageRule(rule)
 	if err != nil {
 		return nil, err
 	}
-	if tctx != nil {
-		tctx.Config = e.Config()
+	e.publishEvent(StreamEvent{Type: "triage_rules_updated", Data: map[string]any{"action": "saved", "rule": saved}})
+	return map[string]any{"status": "saved", "rule": saved}, nil
+}
+
+func applyTriageRuleArgFields(rule *TriageRule, args map[string]any, now time.Time) {
+	if v := strings.TrimSpace(cmp.Or(strArg(args, "rule_name"), strArg(args, "name"))); v != "" {
+		rule.Name = v
 	}
-	return map[string]any{
-		"status":        "saved",
-		"changes":       changes,
-		"ingress_rules": view.Events.IngressRules,
-	}, nil
+	if v := strings.TrimSpace(cmp.Or(strArg(args, "match_expr"), strArg(args, "match_query"))); v != "" {
+		rule.MatchExpr = v
+	}
+	if v := strings.TrimSpace(strArg(args, "action_type")); v != "" {
+		rule.Action = v
+	}
+	if rule.Action == "" {
+		rule.Action = TriageRuleActionNoise
+	}
+	if _, has := args["rule_enabled"]; has {
+		rule.Enabled = boolArg(args, "rule_enabled")
+	} else if _, has := args["enabled"]; has {
+		rule.Enabled = boolArg(args, "enabled")
+	}
+	if v := strings.TrimSpace(strArg(args, "reason")); v != "" {
+		rule.Reason = v
+	}
+	if ch := normalizeChannelIDValue(strArg(args, "channel_id")); ch != "" {
+		rule.ActionParams.Channel = ch
+	}
+	if exp := strings.TrimSpace(strArg(args, "expires_at")); exp != "" {
+		rule.ExpiresAt = exp
+	} else if hours := intArg(args, "hours", 0); hours > 0 {
+		rule.ExpiresAt = now.Add(time.Duration(hours) * time.Hour).Format(time.RFC3339)
+	}
 }
 
 func (e *Engine) buildAlertsSnapshotResponse(chID string) map[string]any {
 	cfg := e.Config()
+	rules, _ := e.store.ListTriageRules()
 	out := map[string]any{
 		"alerting":                    cfg.Events.Alerting,
 		"quiet_hours_start":           cfg.Events.QuietHoursStart,
@@ -183,17 +103,14 @@ func (e *Engine) buildAlertsSnapshotResponse(chID string) map[string]any {
 		"timezone":                    cfg.Events.Timezone,
 		"waiting_dwell_minutes":       cfg.Events.WaitingDwellMinutes,
 		"escalation_cooldown_minutes": cfg.Events.EscalationCooldownMinutes,
-		"proactive":                   cfg.Events.Proactive,
 		"triage":                      cfg.Events.Triage,
-		"ingress_rules":               cfg.Events.IngressRules,
+		"triage_rules":                rules,
 		"channel_routes":              cfg.Events.ChannelRoutes,
-		"stream_prefs":                e.loadLearnedStreamPrefs(),
 		"discord_alerting": map[string]any{
 			"enabled":                cfg.Discord.Enabled,
 			"silent_web_mirrors":     cfg.Discord.SilentWebMirrors,
 			"async_ping_min_seconds": cfg.Discord.AsyncPingMinSeconds,
 		},
-		"mutes": e.ListEventMutes(time.Now().UTC()),
 	}
 	if cleanCh := strings.TrimSpace(chID); cleanCh != "" {
 		out["effective_policy"] = effectiveChannelAlertPolicy(cfg.Events.Alerting, cleanCh)
@@ -236,47 +153,31 @@ func (e *Engine) execAssistantConfigAlertsTool(ctx context.Context, args map[str
 		return nil, newErr("assistant_config_alerts writes are only allowed during trusted direct user chat", http.StatusForbidden)
 	}
 	switch action {
-	case "add_ingress_rule", "update_ingress_rule", "remove_ingress_rule":
-		return e.applyIncrementalIngressRuleAction(ctx, action, args, tctx)
-	case "set_stream_prefs":
-		changed, saved, err := e.applyStreamPrefsAlertArgs(args)
-		if err != nil {
-			return nil, err
-		}
-		if !changed {
-			return nil, newErr("stream_prefs or stream_prefs_append is required", http.StatusBadRequest)
-		}
-		return map[string]any{"status": "saved", "stream_prefs": saved}, nil
+	case "add_triage_rule", "update_triage_rule", "remove_triage_rule":
+		return e.applyTriageRuleToolAction(action, args)
 	}
 
-	prefsUpdated, prefsText, pErr := e.applyStreamPrefsAlertArgs(args)
-	if pErr != nil {
-		return nil, pErr
-	}
 	chID := strings.ToLower(strings.TrimSpace(strArg(args, "channel_id")))
 	patch, err := buildAlertsConfigPatchForAction(action, chID, args)
 	if err != nil {
 		return nil, err
 	}
 	if len(patch) == 0 {
-		if prefsUpdated {
-			return map[string]any{"status": "saved", "stream_prefs": prefsText}, nil
-		}
-		return nil, newErr("at least one alerting or quiet-hours field is required", http.StatusBadRequest)
+		return nil, newErr("no alert settings provided to update", http.StatusBadRequest)
 	}
 	view, changes, err := e.PatchConfig(ctx, patch, false)
 	if err != nil {
 		return nil, err
 	}
 	tctx.Config = e.Config()
-	res := map[string]any{"status": "saved", "changes": changes, "alerting": view.Events.Alerting}
-	if prefsUpdated {
-		res["stream_prefs"] = prefsText
-	}
-	if chID != "" && chID != "default" {
-		res["effective_policy"] = effectiveChannelAlertPolicy(view.Events.Alerting, chID)
-	}
-	return res, nil
+	return map[string]any{
+		"status":         "saved",
+		"changes":        changes,
+		"alerting":       view.Events.Alerting,
+		"triage":         view.Events.Triage,
+		"quiet_hours":    map[string]string{"start": view.Events.QuietHoursStart, "end": view.Events.QuietHoursEnd, "timezone": view.Events.Timezone},
+		"channel_routes": view.Events.ChannelRoutes,
+	}, nil
 }
 
 func (e *Engine) applyChannelModelUpdate(ctx context.Context, channelID string, model *string) error {

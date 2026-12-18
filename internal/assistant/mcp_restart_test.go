@@ -15,8 +15,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 func TestHelperDynamicMCPProcess(t *testing.T) {
@@ -302,7 +300,7 @@ func TestEngineRestartHTTPServerMidTurnAndEventRouting(t *testing.T) {
 		t.Fatalf("expected at least 2 MCP initialize handshakes across restart, got %d", initCount.Load())
 	}
 
-	// Verify mcp.restarted audit event was published and routes to events_only.
+	// Verify mcp.restarted audit event was published cleanly.
 	deps.mu.Lock()
 	var sawRestartEv bool
 	for _, pe := range deps.events {
@@ -313,10 +311,6 @@ func TestEngineRestartHTTPServerMidTurnAndEventRouting(t *testing.T) {
 	deps.mu.Unlock()
 	if !sawRestartEv {
 		t.Fatalf("expected mcp.restarted event to be published")
-	}
-	sink, _, _, _, _, _ := eng.decideIngressOutcome(EventsConfig{}, events.Event{Type: "mcp.restarted", Severity: "info"}, time.Now().UTC())
-	if sink != IngressSinkNoise {
-		t.Fatalf("expected mcp.restarted sink %q, got %q", IngressSinkNoise, sink)
 	}
 }
 

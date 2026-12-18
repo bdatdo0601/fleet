@@ -2,7 +2,7 @@ import type { HITLScorecard } from './chat/permissions';
 import type { WidgetActionState } from './chat/widgetActionState';
 import type { JsonObject, JsonValue } from './decode';
 import type { ExternalLink } from './externalLinks';
-import type { DigestBrief, DigestRawEvent, MuteRule } from './triageTypes';
+import type { DigestRawEvent, MuteRule, PacketSummary } from './triageTypes';
 
 export type BadgeVariant = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
 
@@ -374,7 +374,7 @@ export interface DigestItem {
   bullets?: JsonValue[];
   trusted?: boolean;
   untrusted_events?: UntrustedEventRef[];
-  brief?: DigestBrief;
+  packet_summary?: PacketSummary | null;
   raw_events?: DigestRawEvent[];
   external_links?: ExternalLink[];
   reviewed_event_count?: number;
@@ -521,9 +521,10 @@ export interface ModalOptions {
 }
 
 export type {
+  BriefingDigestLink,
   DeadEvent,
   DeadEventsListResponse,
-  DigestBrief,
+  DigestPacket,
   DigestRawEvent,
   EventDecision,
   EventsListResponse,
@@ -532,4 +533,7 @@ export type {
   InboxQueueItem,
   InboxQueueResponse,
   MuteRule,
+  PacketOpenLoop,
+  PacketSummary,
+  TriageRule,
 } from './triageTypes';

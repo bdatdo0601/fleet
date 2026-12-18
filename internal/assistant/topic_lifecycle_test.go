@@ -185,17 +185,7 @@ func TestTopicLifecycleScheduleEmitterAndThreeTiers(t *testing.T) {
 		t.Fatalf("expected pinned topic preserved, got %+v", gotPin)
 	}
 
-	// Verify curation feedback recorded and SchedulesView surfaces builtin:topic_lifecycle with LastRunAt.
-	fb, _ := eng.store.ListStreamFeedback(20)
-	foundDecay := false
-	for _, item := range fb {
-		if strings.HasPrefix(item.PatternKey, "topic_curation|archive_unused|") {
-			foundDecay = true
-		}
-	}
-	if !foundDecay {
-		t.Fatalf("expected archive_unused curation feedback recorded, got %+v", fb)
-	}
+	// Verify SchedulesView surfaces builtin:topic_lifecycle with LastRunAt.
 	sv, err := eng.ListSchedules(false)
 	if err != nil {
 		t.Fatalf("ListSchedules failed: %v", err)

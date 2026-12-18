@@ -42,7 +42,6 @@ func TestDigestAndLiveBriefingExternalLinksPropagation(t *testing.T) {
 		CreatedAt: "2026-12-17T10:00:00Z",
 	}
 
-	// Untrusted PR event should strip app_urls while preserving https url.
 	ev2 := events.Event{
 		ID:        102,
 		Type:      "github.pr.opened",
@@ -50,6 +49,7 @@ func TestDigestAndLiveBriefingExternalLinksPropagation(t *testing.T) {
 		Actor:     "external-bot",
 		Subject:   "slack:work:C123:1700000001.1",
 		Title:     "PR #155 opened",
+		Severity:  "warn",
 		URL:       "https://github.com/org/repo/pull/155",
 		DedupeKey: "gh-102",
 		Payload:   map[string]any{"trace_id": "thread-155"},
@@ -63,23 +63,28 @@ func TestDigestAndLiveBriefingExternalLinksPropagation(t *testing.T) {
 		CreatedAt: "2026-12-17T10:01:00Z",
 	}
 
-	d1, err := eng.recordOpenDigestWithPriorityAt(t.Context(), "work", ev1.Subject, "", "", "slack_mention", "fast", []events.Event{ev1}, "warn", time.Now().UTC())
-	if err != nil {
-		t.Fatalf("recordOpenDigest #1 failed: %v", err)
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	eng.handleBusEventAt(t.Context(), ev1, now)
+	page1, err := eng.store.ListDigestPacketsPage(DigestListOptions{Limit: 10})
+	if err != nil || len(page1.Items) != 1 {
+		t.Fatalf("expected 1 collecting digest packet, got %d err=%v", len(page1.Items), err)
 	}
-	if len(d1.ExternalLinks) != 1 || d1.ExternalLinks[0].AppURLs["default"] == "" {
+	d1 := page1.Items[0]
+	if !d1.Trusted || len(d1.ExternalLinks) != 1 || d1.ExternalLinks[0].AppURLs["default"] == "" {
 		t.Fatalf("expected trusted digest to preserve slack app_urls, got %+v", d1.ExternalLinks)
 	}
 
-	// Coalesce an untrusted event onto the same digest: links merge and app_urls are stripped.
-	d2, err := eng.recordOpenDigestWithPriorityAt(t.Context(), "work", ev2.Subject, "", "", "pr_ref", "fast", []events.Event{ev2}, "warn", time.Now().UTC().Add(time.Second))
-	if err != nil {
-		t.Fatalf("recordOpenDigest #2 failed: %v", err)
+	// Coalesce an untrusted event onto the same trace_key packet: links merge and app_urls are stripped.
+	eng.handleBusEventAt(t.Context(), ev2, now.Add(time.Second))
+	page2, err := eng.store.ListDigestPacketsPage(DigestListOptions{Limit: 10})
+	if err != nil || len(page2.Items) != 1 {
+		t.Fatalf("expected 1 coalesced digest packet, got %d err=%v", len(page2.Items), err)
 	}
+	d2 := page2.Items[0]
 	if d2.ID != d1.ID {
 		t.Fatalf("expected coalesced digest ID %s, got %s", d1.ID, d2.ID)
 	}
-	if d2.IsTrusted() {
+	if d2.Trusted {
 		t.Fatalf("expected coalesced digest to become untrusted")
 	}
 	if len(d2.ExternalLinks) != 2 {
@@ -90,34 +95,21 @@ func TestDigestAndLiveBriefingExternalLinksPropagation(t *testing.T) {
 			t.Fatalf("expected untrusted coalesced digest to strip app_urls, got %+v", l)
 		}
 	}
-
-	// Verify DigestRawEvents carry persisted URLs.
-	page, err := eng.ListDigestItemsPage(DigestListOptions{Status: "all", Limit: 10})
-	if err != nil || len(page.Items) != 1 {
-		t.Fatalf("ListDigestItemsPage failed: %v items=%d", err, len(page.Items))
-	}
-	if len(page.Items[0].RawEvents) != 2 ||
-		page.Items[0].RawEvents[0].URL != "https://acme.slack.com/archives/C123/p1700000001100000" ||
-		page.Items[0].RawEvents[1].URL != "https://github.com/org/repo/pull/155" {
-		t.Fatalf("expected persisted raw event URLs, got %+v", page.Items[0].RawEvents)
+	if len(d2.RawEvents) != 2 ||
+		d2.RawEvents[0].URL != "https://acme.slack.com/archives/C123/p1700000001100000" ||
+		d2.RawEvents[1].URL != "https://github.com/org/repo/pull/155" {
+		t.Fatalf("expected persisted raw event URLs, got %+v", d2.RawEvents)
 	}
 
-	// Promote to notified and verify LiveBriefingBoard surfaces external_links.
-	if _, _, err := eng.store.CommitDigestTriageDecision(d2.ID, d2.Revision, TriageDigestUpdate{
-		Status:             DigestStatusNotified,
-		BriefingLine:       "Slack mention and PR #155",
-		BriefingUrgency:    "action",
-		ReviewedEventCount: d2.EventCount,
-		ReadSource:         "triage",
-	}); err != nil {
-		t.Fatalf("CommitDigestTriageDecision failed: %v", err)
+	st := eng.RunTriageSweep(t.Context(), now.Add(time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
+	if st.ReviewedCount != 1 {
+		t.Fatalf("expected 1 reviewed packet, got %+v", st)
 	}
-
-	board, err := eng.GetLiveBriefingBoard(time.Now().UTC())
+	board, err := eng.GetLiveBriefingBoard(now.Add(time.Minute))
 	if err != nil || len(board.Items) != 1 {
 		t.Fatalf("GetLiveBriefingBoard failed: %v items=%+v", err, board.Items)
 	}
 	if len(board.Items[0].ExternalLinks) != 2 {
-		t.Fatalf("expected 2 external_links on LiveBriefingItem, got %+v", board.Items[0].ExternalLinks)
+		t.Fatalf("expected 2 external_links on BriefingItem, got %+v", board.Items[0].ExternalLinks)
 	}
 }

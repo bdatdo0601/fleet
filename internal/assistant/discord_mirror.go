@@ -43,9 +43,6 @@ func shouldSendPingByTriggerSourceCore(cfg DiscordConfig, eventsCfg EventsConfig
 		}
 		return opts.ProactiveDecision == "suggest" && !quietNow
 	case "event_digest":
-		if eventsCfg.Proactive.DigestPing != nil && *eventsCfg.Proactive.DigestPing {
-			return true
-		}
 		return isBriefingTurnActionable(content, widgets) && !quietNow
 	default:
 		return false

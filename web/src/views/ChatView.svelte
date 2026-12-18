@@ -401,7 +401,7 @@
       closeMoreMenu: () => { s.moreMenuOpen = false; },
       hasPopover: () => msgListRef?.hasPopover() ?? false,
       closePopover: () => msgListRef?.closePopover(),
-      onOpenInbox: () => doNavigate('#overview/inbox'),
+      onOpenInbox: () => doNavigate('#agent/triage'),
       onToggleDrawer: () => drawerRef?.toggle(),
       onToggleDrawerTab: toggleDrawerTabShortcut,
       onResize: () => {
@@ -435,7 +435,7 @@
       onOpenMenu={() => ctx?.openMenu?.()}
       onNavigate={doNavigate}
       onNewChannel={() => chatActions.openNewChannelModalAction(doNavigate)}
-      onOpenInbox={() => doNavigate('#overview/inbox')}
+      onOpenInbox={() => doNavigate('#agent/triage')}
       onToggleBriefing={() => toggleDrawerTabShortcut('briefing')}
       onToggleDrawer={handleToggleDrawer}
       onOpenWorkspace={() => chatActions.openWorkspaceModalAction(s, actionCb)}
@@ -564,7 +564,7 @@
       writableChannels={s.channels.filter((c) => c.id && c.id !== 'events')}
       focusedTopicId={s.focusedTopicID}
       briefingBadge={effectiveBriefingBadge} {sessionsBadge} keyboardActive={s.drawerKbActive}
-      onOpenInbox={() => doNavigate('#overview/inbox')}
+      onOpenInbox={() => doNavigate('#agent/triage')}
       onBriefingBadgeChange={(info) => { briefingBadge = info; }}
       onFocusTopic={handleDrawerFocusTopic}
       onCreateTopic={() => chatActions.openCreateTopicModalAction(s, actionCb)}

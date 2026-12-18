@@ -19,19 +19,19 @@ const (
 	metaKeyTriageLastStatus   = "events_triage_last_status"
 	triageMaxCardsPerSweep    = 20
 	triageDecisionTimeout     = 25 * time.Second
-	triageMaxTransientRetries = 3
+	triageMaxTransientRetries = 2
 	triageRetryBackoff        = 60 * time.Second
 	triageTopicReopenWindow   = 24 * time.Hour
-	maxTriageDefers           = 2
 )
 
-// TriageSweepOptions configures a single execution of the Digest-first Triage sweep.
+// TriageSweepOptions configures one execution of the single-path Digest Triage sweep.
 type TriageSweepOptions struct {
-	Mode  string `json:"mode,omitempty"` // sweep | briefing
-	Force bool   `json:"force,omitempty"`
+	Mode     string `json:"mode,omitempty"` // sweep | briefing
+	Force    bool   `json:"force,omitempty"`
+	DigestID string `json:"digest_id,omitempty"`
 }
 
-// TriageStatus summarizes the latest EDF Digest-first Triage sweep and open backlog.
+// TriageStatus summarizes the latest single-path Digest -> Triage sweep and packet backlog.
 type TriageStatus struct {
 	Enabled             bool   `json:"enabled"`
 	LastRunAt           string `json:"last_run_at,omitempty"`
@@ -42,7 +42,6 @@ type TriageStatus struct {
 	HandledCount        int    `json:"handled_count"`
 	DeferredCount       int    `json:"deferred_count"`
 	NoiseCount          int    `json:"noise_count"`
-	StaleConflictsCount int    `json:"stale_conflicts_count"`
 	OpenCount           int    `json:"open_count"`
 	SettlingCount       int    `json:"settling_count"`
 	PendingDigestsCount int    `json:"pending_digests_count"`
@@ -55,150 +54,82 @@ type TriageStatus struct {
 }
 
 type triageDecisionItem struct {
-	ID                string `json:"id"`
-	Action            string `json:"action"` // direct_notify | research_brief | investigate | defer | handled | noise
-	MergeIntoDigestID string `json:"merge_into_digest_id,omitempty"`
-	ResolveBriefingID string `json:"resolve_briefing_id,omitempty"`
-	ResolutionReason  string `json:"resolution_reason,omitempty"`
-	TraceKey          string `json:"trace_key,omitempty"`
-	Channel           string `json:"channel,omitempty"`
-	MatchedTopicID    string `json:"matched_topic_id,omitempty"`
-	GroupKey          string `json:"group_key,omitempty"`
-	Title             string `json:"title,omitempty"`
-	BriefLine         string `json:"brief_line,omitempty"`
-	Summary           string `json:"summary,omitempty"`
-	SuggestedAction   string `json:"suggested_action,omitempty"`
-	TriageNote        string `json:"triage_note,omitempty"`
-	DeferMinutes      int    `json:"defer_minutes,omitempty"`
-	WaitFor           string `json:"wait_for,omitempty"`
-	OnTimeout         string `json:"on_timeout,omitempty"` // re_evaluate | briefing | handled
-	Urgency           string `json:"urgency,omitempty"`    // action | fyi
-	TTLHours          int    `json:"ttl_hours,omitempty"`
-	ExpiryCondition   string `json:"expiry_condition,omitempty"`
-	PriorityScore     int    `json:"priority_score,omitempty"`
-	PriorityReason    string `json:"priority_reason,omitempty"`
-	LiveStatus        string `json:"live_status,omitempty"`
-	NextCheckMinutes  int    `json:"next_check_minutes,omitempty"`
-	WatchCondition    string `json:"watch_condition,omitempty"`
-	WatchMaxChecks    int    `json:"watch_max_checks,omitempty"`
-	Silent            bool   `json:"silent,omitempty"`
-	ActorType         string `json:"-"`
-	ActorID           string `json:"-"`
+	DigestID         string           `json:"digest_id"`
+	Action           string           `json:"action"`      // noise | defer | create_briefing | update_briefing | resolve_briefing | research_briefing | escalate_topic
+	NotifyMode       string           `json:"notify_mode"` // silent | notify | urgent
+	TargetBriefingID string           `json:"target_briefing_id,omitempty"`
+	Channel          string           `json:"channel,omitempty"`
+	MatchedTopicID   string           `json:"matched_topic_id,omitempty"`
+	GroupKey         string           `json:"group_key,omitempty"`
+	GroupLabel       string           `json:"group_label,omitempty"`
+	Headline         string           `json:"headline,omitempty"`
+	Summary          string           `json:"summary,omitempty"`
+	LiveStatus       string           `json:"live_status,omitempty"`
+	SuggestedAction  string           `json:"suggested_action,omitempty"`
+	Urgency          string           `json:"urgency,omitempty"` // action | fyi
+	PriorityScore    int              `json:"priority_score,omitempty"`
+	PriorityReason   string           `json:"priority_reason,omitempty"`
+	Facts            []string         `json:"facts,omitempty"`
+	OpenLoops        []PacketOpenLoop `json:"open_loops,omitempty"`
+	WatchCondition   string           `json:"watch_condition,omitempty"`
+	NextCheckMinutes int              `json:"next_check_minutes,omitempty"`
+	ResolutionReason string           `json:"resolution_reason,omitempty"`
+	DeferMinutes     int              `json:"defer_minutes,omitempty"`
+	WaitFor          string           `json:"wait_for,omitempty"`
+	OnTimeout        string           `json:"on_timeout,omitempty"` // re_evaluate | surface | noise
+	Reason           string           `json:"reason,omitempty"`
+	RuleID           string           `json:"-"`
+	ActorType        string           `json:"-"`
+	ActorID          string           `json:"-"`
+}
+
+type stage2LLMRequestPacket struct {
+	Packet      DigestPacket
+	Constraints TriageRuleConstraints
+	ActiveBrief *BriefingItem
 }
 
 func triageEnabled(cfg EventsConfig) bool {
-	if cfg.Triage.Enabled == nil {
-		return true
-	}
-	return *cfg.Triage.Enabled
+	return cfg.Triage.Enabled == nil || *cfg.Triage.Enabled
 }
 
-func normalizeLLMGroupKey(raw string) string {
-	clean := strings.ToLower(strings.TrimSpace(raw))
-	if clean == "" {
-		return ""
-	}
-	var b strings.Builder
-	prevDash := false
-	for _, r := range clean {
-		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == ':' || r == '/' || r == '.' || r == '_' || r == '-':
-			b.WriteRune(r)
-			prevDash = false
-		default:
-			if !prevDash && b.Len() > 0 {
-				b.WriteByte('-')
-				prevDash = true
-			}
-		}
-		if b.Len() >= 80 {
-			break
-		}
-	}
-	return strings.Trim(b.String(), "-")
-}
-
-func deriveDeterministicGroupKey(it DigestItem) string {
-	if repo := strings.ToLower(strings.TrimSpace(it.Repo)); repo != "" {
-		return "repo:" + truncateText(repo, 120)
-	}
-	for _, b := range it.Bindings {
-		prov := strings.ToLower(strings.TrimSpace(b.Provider))
-		ch := strings.TrimSpace(b.ChannelID)
-		if ch == "" {
-			continue
-		}
-		switch prov {
-		case "slack", "signal", "imessage", "discord":
-			acct := cmp.Or(strings.ToLower(strings.TrimSpace(b.Account)), "default")
-			thread := strings.TrimSpace(cmp.Or(b.ThreadTS, b.RootTS))
-			if thread != "" {
-				return truncateText("conv:"+prov+":"+acct+":"+strings.ToLower(ch)+":"+strings.ToLower(thread), 150)
-			}
-			return truncateText("conv:"+prov+":"+acct+":"+strings.ToLower(ch), 150)
-		}
-	}
-	if sid := strings.ToLower(strings.TrimSpace(it.SessionID)); sid != "" {
-		return "session:" + truncateText(sid, 120)
-	}
-	subj := strings.ToLower(strings.TrimSpace(it.Subject))
-	for _, prefix := range []string{"infra:", "job:", "cron:", "device:"} {
-		if strings.HasPrefix(subj, prefix) {
-			return truncateText(subj, 120)
-		}
-	}
-	return ""
-}
-
-func (e *Engine) populateTriageQueueStatus(now time.Time, st *TriageStatus) {
-	if e == nil || st == nil {
-		return
-	}
-	if now.IsZero() {
-		now = e.nowUTC()
-	}
-	cfg := e.Config()
-	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
-	quietNow := (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now)
-	st.QuietHoursActive = quietNow
-	st.MaxPendingDigests = tCfg.MaxPendingDigests
-	nowISO := formatTimerUTC(now.UTC())
-	if e.store != nil {
-		st.OpenCount = e.store.CountOpenDigestItems()
-		trig, _ := e.store.GetTriageTriggerState(nowISO, quietNow, tCfg.MaxPendingDigests)
-		st.NextDueAt = trig.NextDueAt
-		st.SettlingCount = trig.SettlingCount
-		st.PendingDigestsCount = trig.PendingDigests
-		st.DeferredCount = trig.DeferredCount
-		due, _ := e.store.ListDigestItemsDueForTriageWithSettle(nowISO, false, !trig.MaxPendingReached, triageMaxCardsPerSweep)
-		if quietNow {
-			due = filterUrgentDigestItems(due)
-		}
-		st.ReadyCount = len(due)
-	}
-	if dead, ok := e.deps.(DeadEventAccess); ok {
-		if rows, err := dead.ListDeadEvents(events.DeadEventFilter{Status: events.DeadEventStatusDead, Limit: 200}); err == nil {
-			st.DeadEventsCount = len(rows)
-		}
-	}
-}
-
-// GetTriageStatus returns the current EDF Triage configuration summary and last sweep telemetry.
+// GetTriageStatus returns the current Triage queue and latest sweep status.
 func (e *Engine) GetTriageStatus() TriageStatus {
-	var st TriageStatus
-	if e == nil {
-		return st
+	if e == nil || e.store == nil {
+		return TriageStatus{}
 	}
 	cfg := e.Config()
 	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
-	if e.store != nil {
-		if raw, ok, err := e.store.GetMeta(metaKeyTriageLastStatus); err == nil && ok && strings.TrimSpace(raw) != "" {
-			_ = json.Unmarshal([]byte(raw), &st)
+	var st TriageStatus
+	if raw, _, err := e.store.GetMeta(metaKeyTriageLastStatus); err == nil && strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &st)
+	}
+	st.Enabled = triageEnabled(cfg.Events)
+	st.MaxPendingDigests = tCfg.MaxPendingPackets
+	st.QuietHoursActive = inQuietHours(cfg.Events, e.nowUTC())
+	if st.Enabled && cfg.Events.Enabled != nil && !*cfg.Events.Enabled {
+		st.Enabled = false
+	}
+	if dead, ok := e.deps.(DeadEventAccess); ok && dead != nil {
+		if deadList, dErr := dead.ListDeadEvents(events.DeadEventFilter{Status: events.DeadEventStatusDead, Limit: 200}); dErr == nil {
+			st.DeadEventsCount = len(deadList)
 		}
 	}
-	e.populateTriageQueueStatus(e.nowUTC(), &st)
-	st.Enabled = (cfg.Events.Enabled == nil || *cfg.Events.Enabled) && triageEnabled(cfg.Events)
-	st.MaxPendingDigests = tCfg.MaxPendingDigests
+	st.PendingDigestsCount = e.store.CountPendingDigests()
+	st.OpenCount = e.store.CountActiveBriefingItems("")
+	if page, pErr := e.store.ListDigestPacketsPage(DigestListOptions{PacketState: PacketStateCollecting, Limit: 200}); pErr == nil {
+		nowISO := formatTimerUTC(e.nowUTC())
+		for _, pkt := range page.Items {
+			if pkt.SettleUntil == "" || pkt.SettleUntil <= nowISO {
+				st.ReadyCount++
+			} else {
+				st.SettlingCount++
+				if st.NextDueAt == "" || pkt.SettleUntil < st.NextDueAt {
+					st.NextDueAt = pkt.SettleUntil
+				}
+			}
+		}
+	}
 	return st
 }
 
@@ -206,7 +137,8 @@ func (e *Engine) saveTriageStatus(st TriageStatus) {
 	if e == nil || e.store == nil {
 		return
 	}
-	if b, err := json.Marshal(st); err == nil {
+	b, err := json.Marshal(st)
+	if err == nil {
 		_ = e.store.SetMeta(metaKeyTriageLastStatus, string(b))
 	}
 }
@@ -220,528 +152,604 @@ func (e *Engine) maybeRunTriageSweep(ctx context.Context, now time.Time) {
 		return
 	}
 	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
-	if now.IsZero() {
-		now = time.Now()
-	}
-	inBackoff, pendingMode := e.triageRetryState(now)
-	if inBackoff {
+	pending := e.store.CountPendingDigests()
+	if pending == 0 {
 		return
 	}
-	if pendingMode == "briefing" {
-		e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: "briefing", Force: false})
+	e.triageMu.Lock()
+	lastSweep := e.triageLastSweepAt
+	backoffUntil := e.triageRetryBackoffUntil
+	retryMode := e.triageRetryMode
+	e.triageMu.Unlock()
+
+	if !backoffUntil.IsZero() && now.Before(backoffUntil) {
 		return
 	}
-	urgentOnly := (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now)
-	trig, err := e.store.GetTriageTriggerState(formatTimerUTC(now.UTC()), urgentOnly, tCfg.MaxPendingDigests)
-	if err != nil || !trig.DueNow {
+	mode := cmp.Or(retryMode, "sweep")
+	if pending < tCfg.MaxPendingPackets && !lastSweep.IsZero() && now.Sub(lastSweep) < 2*time.Second {
 		return
 	}
-	e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: "sweep", Force: false})
+	e.RunTriageSweep(ctx, now, TriageSweepOptions{Mode: mode, Force: pending >= tCfg.MaxPendingPackets})
 }
 
-func filterUrgentDigestItems(items []DigestItem) []DigestItem {
-	var out []DigestItem
-	for _, it := range items {
-		sev := strings.ToLower(strings.TrimSpace(it.Severity))
-		if sev == "error" || sev == "critical" {
-			out = append(out, it)
-		}
+// tryImmediateStage0Triage evaluates immediate-tier packets against Stage 0 terminal rules synchronously.
+func (e *Engine) tryImmediateStage0Triage(ctx context.Context, pkt DigestPacket, now time.Time) {
+	if e == nil || e.store == nil || pkt.ID == "" {
+		return
 	}
-	return out
-}
-
-func (e *Engine) bumpTriageRetryCount(id string) int {
-	e.routerMu.Lock()
-	defer e.routerMu.Unlock()
-	if e.triageRetryCounts == nil {
-		e.triageRetryCounts = make(map[string]int)
+	cfg := e.Config()
+	if (cfg.Events.Enabled != nil && !*cfg.Events.Enabled) || !triageEnabled(cfg.Events) {
+		return
 	}
-	e.triageRetryCounts[id]++
-	return e.triageRetryCounts[id]
-}
-
-func (e *Engine) setTriageRetryBackoff(until time.Time, mode string) {
-	e.routerMu.Lock()
-	e.triageRetryBackoffUntil = until
-	e.triageRetryMode = mode
-	e.routerMu.Unlock()
-}
-
-func (e *Engine) clearTriageRetryBackoff() {
-	e.routerMu.Lock()
-	e.triageRetryBackoffUntil = time.Time{}
-	e.triageRetryMode = ""
-	e.routerMu.Unlock()
-}
-
-func (e *Engine) triageRetryState(now time.Time) (inBackoff bool, pendingMode string) {
-	e.routerMu.Lock()
-	until := e.triageRetryBackoffUntil
-	mode := e.triageRetryMode
-	e.routerMu.Unlock()
-	if until.IsZero() {
-		return false, ""
+	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
+	rules, err := e.store.ListTriageRules()
+	if err != nil || len(rules) == 0 {
+		return
 	}
-	if now.Before(until) {
-		return true, mode
+	if len(pkt.RawEvents) == 0 {
+		pkt.RawEvents, _ = e.store.ListDigestRawEvents(pkt.ID)
 	}
-	return false, mode
-}
-
-func (e *Engine) clearTriageRetryCounts(due []DigestItem) {
-	e.routerMu.Lock()
-	defer e.routerMu.Unlock()
-	for _, it := range due {
-		delete(e.triageRetryCounts, it.ID)
+	var activeBrief *BriefingItem
+	if pkt.TraceKey != "" || (pkt.Subject != "" && !sharedSubject(pkt.Subject)) {
+		activeBrief, _ = e.store.FindMatchingActiveBriefing(pkt.TraceKey, pkt.Category, pkt.Subject)
 	}
-}
-
-func extractLLMHTTPStatusCode(err error) (int, bool) {
-	if err == nil {
-		return 0, false
+	busMap := e.loadBusEventsForRaw(pkt.RawEvents)
+	termRule, _ := EvaluateTriageRulesForPacket(rules, pkt, pkt.RawEvents, busMap, activeBrief, now)
+	if termRule == nil {
+		return
 	}
-	_, rest, ok := strings.Cut(err.Error(), "LLM HTTP ")
-	if !ok || len(rest) < 3 {
-		return 0, false
+	claimed, ok, cErr := e.store.ClaimSingleDigestPacket(pkt.ID, now)
+	if cErr != nil || !ok {
+		return
 	}
-	code, convErr := strconv.Atoi(rest[:3])
-	if convErr != nil {
-		return 0, false
+	if claimed.TraceKey != "" || (claimed.Subject != "" && !sharedSubject(claimed.Subject)) {
+		activeBrief, _ = e.store.FindMatchingActiveBriefing(claimed.TraceKey, claimed.Category, claimed.Subject)
 	}
-	return code, true
-}
-
-func isRetryableTriageError(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
-		return false
-	}
-	if code, ok := extractLLMHTTPStatusCode(err); ok {
-		return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
-	}
-	return true
-}
-
-func formatTriageRetryNote(model string, err error) string {
-	modelLabel := cmp.Or(strings.TrimSpace(model), "LLM")
-	if err == nil {
-		return fmt.Sprintf("Transient LLM error (%s); retrying automatically", modelLabel)
-	}
-	low := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(low, "truncated content"):
-		return fmt.Sprintf("Triage output truncated (%s); retrying smaller batch", modelLabel)
-	case strings.Contains(low, "empty content"):
-		return fmt.Sprintf("LLM returned empty content (%s); retrying automatically", modelLabel)
-	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(low, "deadline exceeded") || strings.Contains(low, "timed out") || strings.Contains(low, "timeout"):
-		return fmt.Sprintf("LLM timeout (%s); retrying automatically", modelLabel)
-	case strings.Contains(low, "429") || strings.Contains(low, "rate limit"):
-		return fmt.Sprintf("LLM rate limit (%s); retrying automatically", modelLabel)
-	default:
-		if code, ok := extractLLMHTTPStatusCode(err); ok {
-			return fmt.Sprintf("Transient LLM HTTP %d (%s); retrying automatically", code, modelLabel)
-		}
-		return fmt.Sprintf("Transient LLM error (%s); retrying automatically", modelLabel)
-	}
-}
-
-func (e *Engine) deferTransientTriageBatch(due []DigestItem, now time.Time, model string, llmErr error) []DigestItem {
-	nextSettleISO := formatTimerUTC(now.UTC().Add(triageRetryBackoff))
+	busMap = e.loadBusEventsForRaw(claimed.RawEvents)
+	termRule, constraints := EvaluateTriageRulesForPacket(rules, claimed, claimed.RawEvents, busMap, activeBrief, now)
 	nowISO := formatTimerUTC(now.UTC())
-	note := formatTriageRetryNote(model, llmErr)
-	traceReason := note
-	if llmErr != nil {
-		traceReason = truncateText(llmErr.Error(), 160)
+	for _, rid := range constraints.MatchedRuleIDs {
+		_ = e.store.RecordTriageRuleHit(rid, nowISO)
 	}
-	var exhausted []DigestItem
-	for _, it := range due {
-		attempts := e.bumpTriageRetryCount(it.ID)
-		if attempts < triageMaxTransientRetries {
-			_, _ = e.store.DeferDigestTransientRetry(it.ID, it.Revision, nextSettleISO, nowISO, note)
-			e.recordTriageDecisionTrace(it, triageDecisionItem{
-				TriageNote: traceReason,
-				ActorType:  ActorTypeSystem,
-				ActorID:    "triage_retry",
-			}, "retry_backoff", normalizeDigestChannel(it.SuggestedChannel), "", 0)
-			continue
-		}
-		exhausted = append(exhausted, it)
+	if termRule == nil {
+		_, _ = e.store.ResetDigestForRetriage(claimed.ID)
+		return
 	}
-	return exhausted
+	dec := buildDecisionFromTerminalRule(*termRule, claimed, activeBrief, tCfg)
+	card := resolvedTriageCard{
+		Packet:       claimed,
+		Decision:     dec,
+		ActiveBrief:  activeBrief,
+		Channel:      cmp.Or(dec.Channel, claimed.SuggestedChannel, "general"),
+		MatchedTopic: dec.MatchedTopicID,
+	}
+	sinceISO := formatTimerUTC(now.UTC().Add(-triageTopicReopenWindow))
+	candMap, _ := e.loadCandidateTriageTopics(12, sinceISO)
+	st := e.GetTriageStatus()
+	e.executeTriageDecisions(ctx, cfg, tCfg, []resolvedTriageCard{card}, candMap, "sweep", true, now, &st)
+	st.ReviewedCount = 1
+	st.PendingDigestsCount = e.store.CountPendingDigests()
+	st.OpenCount = e.store.CountActiveBriefingItems("")
+	e.saveTriageStatus(st)
 }
 
-func (e *Engine) autoResolveExpiredHandledDefers(due []DigestItem, nowISO string, st *TriageStatus) []DigestItem {
-	remaining := make([]DigestItem, 0, len(due))
-	for _, it := range due {
-		if it.HoldUntil != "" && it.HoldUntil <= nowISO && it.Revision <= it.ReviewedRevision && it.DeferOnTimeout == "handled" && !importantNotice(it) {
-			st.ReviewedCount++
-			chID := normalizeDigestChannel(it.SuggestedChannel)
-			dec := triageDecisionItem{
-				ID:         it.ID,
-				Action:     "handled",
-				TriageNote: cmp.Or(it.TriageNote, "Deferred wait window expired with no escalation"),
-				ActorType:  ActorTypeSystem,
-				ActorID:    "triage_defer_timeout",
-			}
-			updated, committed, err := e.store.CommitDigestTriageDecision(it.ID, it.Revision, TriageDigestUpdate{
-				Status:             DigestStatusHandled,
-				SuggestedChannel:   chID,
-				TriageNote:         dec.TriageNote,
-				ClearDefer:         true,
-				ReviewedEventCount: it.EventCount,
-				ReadSource:         "triage",
-				DispositionReason:  "triage_defer_timeout",
-				NowISO:             nowISO,
-			})
-			if err != nil {
-				remaining = append(remaining, it)
-				continue
-			}
-			if !committed {
-				st.StaleConflictsCount++
-				e.recordTriageDecisionTrace(it, triageDecisionItem{TriageNote: "Concurrent digest update invalidated triage revision"}, "stale_rearm", chID, "", 0)
-				continue
-			}
-			st.HandledCount++
-			e.recordTriageDecisionTrace(updated, dec, "handled", chID, "", 0)
-			e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "handled", "id": it.ID, "item": updated}})
-			continue
-		}
-		remaining = append(remaining, it)
-	}
-	return remaining
-}
-
-func (e *Engine) finishEmptyTriageSweep(ctx context.Context, now time.Time, nowISO string, st *TriageStatus, publish bool) TriageStatus {
-	e.clearTriageRetryBackoff()
-	e.enqueueDueBriefingRechecks(ctx, nowISO)
-	e.populateTriageQueueStatus(now, st)
-	e.saveTriageStatus(*st)
-	if publish {
-		e.publishEvent(StreamEvent{Type: "triage_updated", Data: *st})
-	}
-	return *st
-}
-
-func (e *Engine) decideTriageBatchWithFallback(
-	ctx context.Context,
-	rtCfg Config,
-	tCfg EventTriageConfig,
-	due []DigestItem,
-	candTopics []map[string]any,
-	recentGroupKeys []string,
-	activeBriefings []DigestItem,
-	mode string,
-	now time.Time,
-	st *TriageStatus,
-) (map[string]triageDecisionItem, bool) {
-	due = e.limitTriageRetryBatch(due)
-	decisions, llmErr := e.decideTriageBatch(ctx, rtCfg, tCfg, due, candTopics, recentGroupKeys, activeBriefings, mode)
-	if llmErr == nil {
-		e.clearTriageRetryBackoff()
-		e.clearTriageRetryCounts(due)
-		return decisions, false
-	}
-	st.LastError = llmErr.Error()
-	if isRetryableTriageError(llmErr) {
-		failedModel := resolveTriageModelForBatch(rtCfg, tCfg, mode, batchPriority(due))
-		due = e.deferTransientTriageBatch(due, now, failedModel, llmErr)
-		if len(due) == 0 {
-			e.setTriageRetryBackoff(now.Add(triageRetryBackoff), mode)
-			e.populateTriageQueueStatus(now, st)
-			e.saveTriageStatus(*st)
-			e.publishEvent(StreamEvent{Type: "triage_updated", Data: *st})
-			return nil, true
-		}
-	}
-	e.clearTriageRetryBackoff()
-	decisions = fallbackTriageDecisions(due)
-	e.clearTriageRetryCounts(due)
-	return decisions, false
-}
-
-// RunTriageSweep evaluates due unread Digest cards in one batched reasoning pass and routes direct_notify vs investigate outputs.
+// RunTriageSweep claims due Digest packets, executes Stage 0 rules -> Stage 1 compaction -> Stage 2 LLM reasoning, and mutates Briefing & notifications.
 func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageSweepOptions) TriageStatus {
 	if e == nil || e.store == nil {
 		return TriageStatus{}
 	}
 	if now.IsZero() {
-		now = time.Now()
+		now = time.Now().UTC()
 	}
-	e.triageMu.Lock()
-	defer e.triageMu.Unlock()
-
-	cfg := e.Config()
-	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
-	mode := strings.ToLower(cmp.Or(strings.TrimSpace(opts.Mode), "sweep"))
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
 	if mode != "briefing" {
 		mode = "sweep"
 	}
+	cfg := e.Config()
+	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
 
-	st := TriageStatus{
-		Enabled:           (cfg.Events.Enabled == nil || *cfg.Events.Enabled) && triageEnabled(cfg.Events),
-		MaxPendingDigests: tCfg.MaxPendingDigests,
-		LastRunAt:         formatTimerUTC(now.UTC()),
-		LastMode:          mode,
-	}
-	nowISO := formatTimerUTC(now.UTC())
-	if !opts.Force && !st.Enabled {
-		e.populateTriageQueueStatus(now, &st)
-		return st
-	}
-
-	e.routerMu.Lock()
+	e.triageMu.Lock()
 	e.triageLastSweepAt = now
-	e.routerMu.Unlock()
+	e.triageMu.Unlock()
 
-	e.PruneLiveBriefingBoard(now)
+	_, _ = e.store.PruneExpiredTriageRules(now)
+	_, _ = e.store.ReclaimStuckTriagingDigests(now, 5*time.Minute)
+	_, _ = e.store.UnsnoozeDueBriefingItems(now)
 
-	quietNow := !opts.Force && (tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours) && inQuietHours(cfg.Events, now)
-	trig, _ := e.store.GetTriageTriggerState(nowISO, quietNow, tCfg.MaxPendingDigests)
-	respectSettle := !opts.Force && !trig.MaxPendingReached
-	due, err := e.store.ListDigestItemsDueForTriageWithSettle(nowISO, mode == "briefing", respectSettle, triageMaxCardsPerSweep)
+	st := e.GetTriageStatus()
+	st.LastRunAt = formatTimerUTC(now.UTC())
+	st.LastMode = mode
+	st.ReviewedCount = 0
+	st.DirectNotifiedCount = 0
+	st.InvestigatedCount = 0
+	st.HandledCount = 0
+	st.DeferredCount = 0
+	st.NoiseCount = 0
+	st.LastError = ""
+
+	var (
+		due []DigestPacket
+		err error
+	)
+	if cleanID := strings.TrimSpace(opts.DigestID); cleanID != "" {
+		pkt, ok, cErr := e.store.ClaimSingleDigestPacket(cleanID, now)
+		err = cErr
+		if ok {
+			due = []DigestPacket{pkt}
+		}
+	} else {
+		due, err = e.store.ClaimDueDigestPackets(now, tCfg.MaxPendingPackets, triageMaxCardsPerSweep, opts.Force)
+	}
 	if err != nil {
 		st.LastError = err.Error()
-		e.populateTriageQueueStatus(now, &st)
 		e.saveTriageStatus(st)
 		return st
 	}
-	if quietNow {
-		due = filterUrgentDigestItems(due)
-	}
-	if mode == "sweep" && len(due) > 0 {
-		due = e.autoResolveExpiredHandledDefers(due, nowISO, &st)
-	}
 	if len(due) == 0 {
-		return e.finishEmptyTriageSweep(ctx, now, nowISO, &st, st.HandledCount > 0)
-	}
-
-	rtCfg := cfg
-	if resolved, rErr := e.resolveRuntimeConfig(ctx); rErr == nil {
-		rtCfg = resolved
-	}
-	activeBriefings, _ := e.store.ListLiveBriefingItems(24)
-	e.hydrateDigestRawEvents(due)
-	due = e.enrichBriefingSlackDisplayNames(ctx, due)
-	e.prepareDigestEvidence(ctx, due)
-	due = e.synthesizeDueDigestBriefs(ctx, rtCfg, tCfg, due, nowISO)
-	since24h := formatTimerUTC(now.UTC().Add(-triageTopicReopenWindow))
-	candMap, candTopics, recentGroupKeys := e.loadCandidateTriageTopics(25, since24h)
-	decisions, paused := e.decideTriageBatchWithFallback(ctx, rtCfg, tCfg, due, candTopics, recentGroupKeys, activeBriefings, mode, now, &st)
-	if paused {
+		e.saveTriageStatus(st)
 		return st
 	}
 
-	e.executeTriageDecisions(ctx, cfg, tCfg, due, decisions, candMap, mode, opts.Force, now, &st)
-	e.enqueueDueBriefingRechecks(ctx, nowISO)
-	e.populateTriageQueueStatus(now, &st)
+	rules, _ := e.store.ListTriageRules()
+	nowISO := formatTimerUTC(now.UTC())
+	stage0Decisions, stage2Queue := e.evaluateStage0TriageQueue(due, rules, tCfg, now, nowISO)
+
+	var candMap map[string]Topic
+	var stage2Decisions []resolvedTriageCard
+	var llmErr error
+	if len(stage2Queue) > 0 {
+		sinceISO := formatTimerUTC(now.UTC().Add(-triageTopicReopenWindow))
+		var candTopics []map[string]any
+		candMap, candTopics = e.loadCandidateTriageTopics(12, sinceISO)
+		activeBoard, _ := e.store.ListLiveBriefingItems("")
+		stage2Decisions, llmErr = e.evaluateStage2TriageLLM(ctx, cfg, tCfg, stage2Queue, candTopics, activeBoard, now)
+		if llmErr != nil {
+			st.LastError = llmErr.Error()
+			// Requeue sealed packets back to collecting unless permanent failure so nothing is dropped.
+			e.handleStage2TriageFailure(ctx, stage2Queue, mode, llmErr, now)
+		}
+	}
+
+	allCards := make([]resolvedTriageCard, 0, len(stage0Decisions)+len(stage2Decisions))
+	allCards = append(allCards, stage0Decisions...)
+	allCards = append(allCards, stage2Decisions...)
+	if len(allCards) > 0 {
+		e.executeTriageDecisions(ctx, cfg, tCfg, allCards, candMap, mode, opts.Force, now, &st)
+	}
+
+	st.ReviewedCount = len(allCards)
+	st.PendingDigestsCount = e.store.CountPendingDigests()
+	st.OpenCount = e.store.CountActiveBriefingItems("")
 	e.saveTriageStatus(st)
-	e.publishEvent(StreamEvent{Type: "triage_updated", Data: st})
+
+	if len(allCards) > 0 {
+		e.publishEvent(StreamEvent{
+			Type: "digest_updated",
+			Data: map[string]any{"action": "triage_sweep", "reviewed": len(allCards), "mode": mode},
+		})
+		e.publishEvent(StreamEvent{
+			Type: "attention_updated",
+			Data: map[string]any{"kind": "briefing", "action": "triage_sweep", "active_count": st.OpenCount},
+		})
+	}
 	return st
 }
 
-func (e *Engine) buildTriageCardViews(due []DigestItem) []map[string]any {
-	cardViews := make([]map[string]any, 0, len(due))
-	prefs := e.activeMutePreferences(e.nowUTC())
-	for _, it := range due {
-		entry := map[string]any{
-			"id":                it.ID,
-			"category":          it.Category,
-			"suggested_channel": it.SuggestedChannel,
-			"subject":           it.Subject,
-			"title":             it.Title,
-			"summary":           truncateText(it.Summary, 700),
-			"event_count":       it.EventCount,
-			"severity":          it.Severity,
-			"trusted":           it.IsTrusted(),
-			"hold_count":        it.HoldCount,
-			"max_defers":        maxTriageDefers,
-		}
-		if it.Brief != nil {
-			entry["brief"] = it.Brief
-		}
-		if len(it.Bullets) > 0 {
-			entry["bullets"] = it.Bullets
-		}
-		if it.DeferWaitFor != "" {
-			entry["defer_wait_for"] = it.DeferWaitFor
-		}
-		if it.DeferOnTimeout != "" {
-			entry["defer_on_timeout"] = it.DeferOnTimeout
-		}
-		if it.TriageNote != "" {
-			entry["prior_triage_note"] = it.TriageNote
-		}
-		if gk := deriveDeterministicGroupKey(it); gk != "" {
-			entry["structural_group_key"] = gk
-		}
-		if it.TraceKey != "" {
-			entry["trace_key"] = it.TraceKey
-		}
-		rawEvs := it.RawEvents
-		if len(rawEvs) == 0 && e.store != nil {
-			rawEvs, _ = e.store.ListDigestRawEvents(it.ID)
-		}
-		attachHistory(entry, it)
-		prefs.annotate(entry, it, rawEvs)
-		if sample := buildTriageRawEventsSample(rawEvs); len(sample) > 0 {
-			entry["raw_events_sample"] = sample
-		}
-		if it.Repo != "" {
-			entry["repo"] = it.Repo
-		}
-		if it.SessionID != "" {
-			entry["session_id"] = it.SessionID
-		}
-		cardViews = append(cardViews, entry)
+// ForceTriageDigestPacket seals and immediately triages one Digest packet on user command.
+func (e *Engine) ForceTriageDigestPacket(ctx context.Context, digestID string) (DigestPacket, error) {
+	if e == nil || e.store == nil {
+		return DigestPacket{}, newErr("assistant store unavailable", http.StatusServiceUnavailable)
 	}
-	return cardViews
+	if _, err := e.store.ResetDigestForRetriage(digestID); err != nil {
+		return DigestPacket{}, err
+	}
+	e.RunTriageSweep(ctx, e.nowUTC(), TriageSweepOptions{Mode: "sweep", Force: true, DigestID: digestID})
+	pkt, err := e.store.GetDigestPacket(digestID)
+	if err != nil || pkt == nil {
+		return DigestPacket{}, newErr(fmt.Sprintf("digest %q not found", digestID), http.StatusNotFound)
+	}
+	return *pkt, nil
 }
 
-func triageDecisionMaxTokens(cardCount int) int {
-	return min(max(2400, cardCount*200), 4096)
+func buildDecisionFromTerminalRule(r TriageRule, pkt DigestPacket, active *BriefingItem, tCfg EventTriageConfig) triageDecisionItem {
+	dec := triageDecisionItem{
+		DigestID:      pkt.ID,
+		Channel:       cmp.Or(r.ActionParams.Channel, pkt.SuggestedChannel, "general"),
+		Headline:      cmp.Or(r.ActionParams.Headline, pkt.Title),
+		Summary:       pkt.Summary,
+		Urgency:       cmp.Or(r.ActionParams.Urgency, "action"),
+		NotifyMode:    cmp.Or(r.ActionParams.NotifyMode, "notify"),
+		PriorityScore: r.ActionParams.Priority,
+		Reason:        cmp.Or(r.Reason, r.Name),
+		RuleID:        r.ID,
+		ActorType:     ActorTypeRule,
+		ActorID:       r.ID,
+	}
+	if active != nil {
+		dec.TargetBriefingID = active.ID
+	}
+	switch r.Action {
+	case TriageRuleActionNoise:
+		dec.Action = "noise"
+		dec.NotifyMode = "silent"
+	case TriageRuleActionResolveBriefing:
+		dec.Action = "resolve_briefing"
+		dec.NotifyMode = cmp.Or(r.ActionParams.NotifyMode, "silent")
+		dec.ResolutionReason = cmp.Or(r.ActionParams.ResolutionReason, r.Reason, "Resolved by rule "+r.Name)
+		if active == nil {
+			// Nothing live to resolve -> mark packet noise cleanly rather than inventing a Briefing item.
+			dec.Action = "noise"
+		}
+	case TriageRuleActionSurfaceBriefing:
+		if active != nil {
+			dec.Action = "update_briefing"
+		} else {
+			dec.Action = "create_briefing"
+		}
+	case TriageRuleActionEscalateTopic:
+		dec.Action = "escalate_topic"
+		dec.Urgency = "action"
+		if dec.PriorityScore <= 0 {
+			dec.PriorityScore = 90
+		}
+	case TriageRuleActionDeferToSchedule:
+		dec.Action = "defer"
+		dec.NotifyMode = "silent"
+		mins := r.ActionParams.DeferMinutes
+		if mins <= 0 {
+			mins = 60
+		}
+		dec.DeferMinutes = mins
+		dec.WaitFor = cmp.Or(r.Reason, "rule:"+r.Name)
+		dec.OnTimeout = "surface"
+		if pkt.DeferCount >= tCfg.MaxDefers {
+			dec.Action = "create_briefing"
+			dec.NotifyMode = "notify"
+		}
+	}
+	return dec
 }
 
-func (e *Engine) decideTriageBatch(
+func (e *Engine) evaluateStage2TriageLLM(
 	ctx context.Context,
-	rtCfg Config,
+	cfg Config,
 	tCfg EventTriageConfig,
-	due []DigestItem,
-	candidateTopics []map[string]any,
-	recentGroupKeys []string,
-	activeBriefings []DigestItem,
-	mode string,
-) (map[string]triageDecisionItem, error) {
-	if e.llm == nil {
-		return fallbackTriageDecisions(due), nil
-	}
-	if strings.TrimSpace(rtCfg.APIKey) == "" && !rtCfg.LocalLLM.Enabled {
-		return fallbackTriageDecisions(due), nil
-	}
-	model := resolveTriageModelForBatch(rtCfg, tCfg, mode, batchPriority(due))
-	if model == "" {
-		return fallbackTriageDecisions(due), nil
+	queue []stage2LLMRequestPacket,
+	candTopics []map[string]any,
+	activeBoard []BriefingItem,
+	now time.Time,
+) ([]resolvedTriageCard, error) {
+	if e.llm == nil || (strings.TrimSpace(cfg.APIKey) == "" && !cfg.LocalLLM.Enabled) {
+		// Deterministic safe fallback when LLM is not configured (e.g. unit tests without fake/live LLM).
+		out := make([]resolvedTriageCard, 0, len(queue))
+		for _, item := range queue {
+			out = append(out, buildDeterministicFallbackDecision(item, tCfg))
+		}
+		return out, nil
 	}
 
-	enriched := e.enrichBriefingSlackDisplayNames(ctx, due)
-	cardViews := e.buildTriageCardViews(enriched)
+	packetViews := make([]map[string]any, 0, len(queue))
+	byID := make(map[string]stage2LLMRequestPacket, len(queue))
+	for _, item := range queue {
+		updatedItem, view := e.buildStage2PacketView(ctx, cfg, tCfg, item, now)
+		byID[updatedItem.Packet.ID] = updatedItem
+		packetViews = append(packetViews, view)
+	}
 
-	payload := map[string]any{
-		"mode":             mode,
-		"cards":            cardViews,
-		"candidate_topics": candidateTopics,
+	reqBody := map[string]any{
+		"now":                formatTimerUTC(now.UTC()),
+		"quiet_hours_active": inQuietHours(cfg.Events, now),
+		"packets":            packetViews,
+		"active_briefings":   buildActiveBriefingPromptViews(activeBoard),
+		"candidate_topics":   candTopics,
 	}
-	if len(activeBriefings) == 0 && e.store != nil {
-		activeBriefings, _ = e.store.ListLiveBriefingItems(24)
-	}
-	if briefViews := buildActiveBriefingPromptViews(activeBriefings); len(briefViews) > 0 {
-		payload["active_briefings"] = briefViews
-	}
-	if len(recentGroupKeys) > 0 {
-		payload["recent_group_keys"] = recentGroupKeys
-	}
-	if notes := strings.TrimSpace(rtCfg.Events.Proactive.TriageNotes); notes != "" {
-		payload["triage_notes"] = notes
-	}
-	if prefs := e.loadLearnedStreamPrefs(); prefs != "" {
-		payload["learned_prefs"] = prefs
-	}
-	payloadJSON, _ := json.Marshal(payload)
+	userBytes, _ := json.Marshal(reqBody)
+	sysPrompt := BuildTriageSystemPrompt(cfg, tCfg)
+	model := resolveTriageModel(cfg, tCfg)
 
-	tCtx, cancel := context.WithTimeout(ctx, triageDecisionTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, triageDecisionTimeout)
 	defer cancel()
-	tCtx = telemetry.WithInferenceMeta(tCtx, telemetry.InferenceMeta{
+	sCtx := telemetry.WithInferenceMeta(callCtx, telemetry.InferenceMeta{
 		Lane:   "background",
-		Module: "events",
-		Stream: "events.triage_sweep",
+		Module: "triage",
+		Stream: "triage.decision",
 	})
-	out, cErr := e.llm.CompleteTextStrict(tCtx, rtCfg, model, triageDecisionSysPrompt, string(payloadJSON), triageDecisionMaxTokens(len(due)))
-	if cErr != nil {
-		return nil, cErr
-	}
-	parsed, pErr := parseTriageDecisionsJSON(out)
-	if pErr != nil {
-		return nil, pErr
-	}
-	if len(parsed) == 0 {
-		return nil, newErr("empty triage response", http.StatusBadGateway)
-	}
-	for _, it := range due {
-		if parsed[it.ID].Action == "" {
-			return nil, newErr("incomplete triage decisions", http.StatusBadGateway)
-		}
-	}
-	for k, d := range parsed {
-		d.ActorType = ActorTypeLLM
-		d.ActorID = model
-		parsed[k] = d
-	}
-	return parsed, nil
-}
-
-func parseTriageDecisionsJSON(raw string) (map[string]triageDecisionItem, error) {
-	clean := strings.TrimSpace(raw)
-	if start := strings.IndexByte(clean, '{'); start >= 0 {
-		if end := strings.LastIndexByte(clean, '}'); end > start {
-			clean = clean[start : end+1]
-		}
-	}
-	var env struct {
-		Decisions []triageDecisionItem `json:"decisions"`
-	}
-	if err := json.Unmarshal([]byte(clean), &env); err != nil {
+	respText, err := e.llm.CompleteText(sCtx, cfg, model, sysPrompt, string(userBytes), 2200)
+	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]triageDecisionItem, len(env.Decisions))
-	for _, d := range env.Decisions {
-		id := strings.TrimSpace(d.ID)
-		if id == "" {
+
+	rawJSON := extractJSONObject(respText)
+	if rawJSON == "" {
+		return nil, errors.New("triage LLM returned non-JSON response")
+	}
+	var parsed struct {
+		Decisions       []triageDecisionItem   `json:"decisions"`
+		RuleSuggestions []TriageRuleSuggestion `json:"rule_suggestions"`
+	}
+	if uErr := json.Unmarshal([]byte(rawJSON), &parsed); uErr != nil {
+		return nil, fmt.Errorf("triage LLM returned invalid JSON: %w", uErr)
+	}
+
+	if tCfg.SuggestRules != nil && *tCfg.SuggestRules && e.store != nil {
+		for _, sug := range parsed.RuleSuggestions {
+			_, _ = e.store.CreateTriageRuleSuggestion(sug)
+		}
+	}
+
+	decByID := make(map[string]triageDecisionItem, len(parsed.Decisions))
+	for _, d := range parsed.Decisions {
+		did := strings.TrimSpace(d.DigestID)
+		if did == "" {
 			continue
 		}
-		d.ID = id
-		d.Action = normalizeTriageDecisionAction(d.Action)
-		if ch := strings.TrimSpace(d.Channel); ch != "" {
-			d.Channel = normalizeDigestChannel(ch)
+		d.ActorType = ActorTypeLLM
+		d.ActorID = model
+		decByID[did] = d
+	}
+
+	out := make([]resolvedTriageCard, 0, len(queue))
+	for _, item := range queue {
+		dec, ok := decByID[item.Packet.ID]
+		if !ok {
+			card := buildDeterministicFallbackDecision(item, tCfg)
+			out = append(out, card)
+			continue
 		}
-		out[id] = d
+		enforceStage2Constraints(&dec, item, tCfg)
+		out = append(out, resolvedTriageCard{
+			Packet:       item.Packet,
+			Decision:     dec,
+			ActiveBrief:  item.ActiveBrief,
+			Channel:      cmp.Or(item.Constraints.ForceChannel, dec.Channel, item.Packet.SuggestedChannel, "general"),
+			MatchedTopic: dec.MatchedTopicID,
+		})
 	}
 	return out, nil
 }
 
-func normalizeTriageDecisionAction(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "direct_notify", "research_brief", "investigate", "defer", "handled", "noise":
-		return strings.ToLower(strings.TrimSpace(raw))
-	case "hold":
-		return "defer"
-	default:
-		return ""
+func (e *Engine) evaluateStage0TriageQueue(
+	due []DigestPacket,
+	rules []TriageRule,
+	tCfg EventTriageConfig,
+	now time.Time,
+	nowISO string,
+) ([]resolvedTriageCard, []stage2LLMRequestPacket) {
+	var stage2Queue []stage2LLMRequestPacket
+	stage0Decisions := make([]resolvedTriageCard, 0, len(due))
+	for i := range due {
+		pkt := due[i]
+		if len(pkt.RawEvents) == 0 {
+			pkt.RawEvents, _ = e.store.ListDigestRawEvents(pkt.ID)
+		}
+		var activeBrief *BriefingItem
+		if pkt.TraceKey != "" || (pkt.Subject != "" && !sharedSubject(pkt.Subject)) {
+			activeBrief, _ = e.store.FindMatchingActiveBriefing(pkt.TraceKey, pkt.Category, pkt.Subject)
+		}
+		busMap := e.loadBusEventsForRaw(pkt.RawEvents)
+		termRule, constraints := EvaluateTriageRulesForPacket(rules, pkt, pkt.RawEvents, busMap, activeBrief, now)
+		for _, rid := range constraints.MatchedRuleIDs {
+			_ = e.store.RecordTriageRuleHit(rid, nowISO)
+		}
+		if termRule != nil {
+			dec := buildDecisionFromTerminalRule(*termRule, pkt, activeBrief, tCfg)
+			stage0Decisions = append(stage0Decisions, resolvedTriageCard{
+				Packet:       pkt,
+				Decision:     dec,
+				ActiveBrief:  activeBrief,
+				Channel:      cmp.Or(dec.Channel, pkt.SuggestedChannel, "general"),
+				MatchedTopic: dec.MatchedTopicID,
+			})
+			continue
+		}
+		stage2Queue = append(stage2Queue, stage2LLMRequestPacket{
+			Packet:      pkt,
+			Constraints: constraints,
+			ActiveBrief: activeBrief,
+		})
+	}
+	return stage0Decisions, stage2Queue
+}
+
+func (e *Engine) buildStage2PacketView(
+	ctx context.Context,
+	cfg Config,
+	tCfg EventTriageConfig,
+	item stage2LLMRequestPacket,
+	now time.Time,
+) (stage2LLMRequestPacket, map[string]any) {
+	pkt := item.Packet
+	rawRows, summary, compacted := e.compactDigestPacketOnDemand(ctx, cfg, tCfg, &pkt)
+	item.Packet = pkt
+	view := map[string]any{
+		"digest_id":       pkt.ID,
+		"trace_key":       pkt.TraceKey,
+		"category":        pkt.Category,
+		"subject":         pkt.Subject,
+		"severity":        pkt.Severity,
+		"trusted":         pkt.Trusted,
+		"event_count":     pkt.EventCount,
+		"default_channel": pkt.SuggestedChannel,
+		"defer_count":     pkt.DeferCount,
+		"max_defers":      tCfg.MaxDefers,
+	}
+	if compacted && summary != nil {
+		view["packet_summary"] = summary
+	} else {
+		view["events"] = rawRows
+	}
+	if item.ActiveBrief != nil {
+		view["active_briefing"] = buildActiveBriefingPromptViews([]BriefingItem{*item.ActiveBrief})[0]
+	} else if pkt.TraceKey != "" && e.store != nil {
+		if prior, _ := e.store.FindRecentClosedBriefing(pkt.TraceKey, tCfg.PriorContextDays, now); prior != nil {
+			view["prior_closed_briefing"] = buildPriorClosedBriefingView(prior)
+		}
+	}
+	if len(item.Constraints.MatchedRuleIDs) > 0 {
+		view["constraints"] = item.Constraints
+	}
+	return item, view
+}
+
+func resolveStage2NonNoiseAction(dec *triageDecisionItem, item stage2LLMRequestPacket) {
+	if item.ActiveBrief != nil {
+		dec.Action = "update_briefing"
+		dec.TargetBriefingID = item.ActiveBrief.ID
+		return
+	}
+	dec.Action = "create_briefing"
+}
+
+func enforceStage2Constraints(dec *triageDecisionItem, item stage2LLMRequestPacket, tCfg EventTriageConfig) {
+	pkt := item.Packet
+	c := item.Constraints
+	dec.Action = strings.ToLower(strings.TrimSpace(dec.Action))
+	if dec.Action == "" {
+		dec.Action = "create_briefing"
+	}
+	if c.CannotMarkNoise && dec.Action == "noise" {
+		resolveStage2NonNoiseAction(dec, item)
+	}
+	if dec.Action == "defer" && pkt.DeferCount >= tCfg.MaxDefers {
+		switch {
+		case strings.EqualFold(dec.OnTimeout, "noise") && !c.CannotMarkNoise:
+			dec.Action = "noise"
+		default:
+			resolveStage2NonNoiseAction(dec, item)
+		}
+	}
+	if c.MinUrgency == "action" {
+		dec.Urgency = "action"
+	}
+	if dec.Urgency == "" {
+		if pkt.Severity == "error" || pkt.Severity == "critical" || dec.Action == "escalate_topic" {
+			dec.Urgency = "action"
+		} else {
+			dec.Urgency = "fyi"
+		}
+	}
+	if c.ForceChannel != "" {
+		dec.Channel = c.ForceChannel
+	}
+	normalizeStage2NotifyMode(dec, pkt)
+}
+
+func normalizeStage2NotifyMode(dec *triageDecisionItem, pkt DigestPacket) {
+	if dec.NotifyMode == "" {
+		switch dec.Action {
+		case "escalate_topic":
+			dec.NotifyMode = "notify"
+			if pkt.Severity == "critical" {
+				dec.NotifyMode = "urgent"
+			}
+		case "create_briefing", "update_briefing", "research_briefing":
+			if dec.Urgency == "action" {
+				dec.NotifyMode = "notify"
+			} else {
+				dec.NotifyMode = "silent"
+			}
+		default:
+			dec.NotifyMode = "silent"
+		}
+	}
+	if !pkt.Trusted && dec.Action == "escalate_topic" && dec.Channel == "" {
+		dec.Channel = "general"
 	}
 }
 
-func fallbackTriageDecisions(due []DigestItem) map[string]triageDecisionItem {
-	out := make(map[string]triageDecisionItem, len(due))
-	for _, it := range due {
-		sev := strings.ToLower(strings.TrimSpace(it.Severity))
-		action := "review"
-		note := "Automatic triage unavailable. Review this update."
-		switch sev {
-		case "error", "critical":
-			action = "investigate"
-			note = "Escalated for investigation due to " + sev + " severity"
-		case "warn":
-			action = "direct_notify"
-			note = "Surfaced warning update"
+func buildDeterministicFallbackDecision(item stage2LLMRequestPacket, _ EventTriageConfig) resolvedTriageCard {
+	pkt := item.Packet
+	sev := strings.ToLower(strings.TrimSpace(pkt.Severity))
+	act := "create_briefing"
+	urgency := "fyi"
+	notify := "silent"
+	if item.ActiveBrief != nil {
+		act = "update_briefing"
+	}
+	if sev == "critical" || sev == "error" {
+		act = "escalate_topic"
+		urgency = "action"
+		notify = "urgent"
+		if sev == "error" {
+			notify = "notify"
 		}
-		out[it.ID] = triageDecisionItem{
-			ID:         it.ID,
-			Action:     action,
-			Channel:    normalizeDigestChannel(it.SuggestedChannel),
-			Title:      it.Title,
-			Summary:    it.Summary,
-			TriageNote: note,
-			ActorType:  ActorTypeSystem,
-			ActorID:    "triage_fallback",
+	} else if sev == "warn" || item.Constraints.MinUrgency == "action" {
+		urgency = "action"
+		notify = "notify"
+	}
+	dec := triageDecisionItem{
+		DigestID:        pkt.ID,
+		Action:          act,
+		NotifyMode:      notify,
+		Channel:         cmp.Or(item.Constraints.ForceChannel, pkt.SuggestedChannel, "general"),
+		Headline:        cmp.Or(pkt.Title, "Event Update"),
+		Summary:         pkt.Summary,
+		Urgency:         urgency,
+		PriorityScore:   fallbackPriorityScoreForPacket(pkt, urgency),
+		SuggestedAction: "",
+		Reason:          "deterministic_fallback",
+		ActorType:       ActorTypeSystem,
+		ActorID:         "triage_fallback",
+	}
+	if item.ActiveBrief != nil {
+		dec.TargetBriefingID = item.ActiveBrief.ID
+	}
+	return resolvedTriageCard{
+		Packet:      pkt,
+		Decision:    dec,
+		ActiveBrief: item.ActiveBrief,
+		Channel:     dec.Channel,
+	}
+}
+
+func (e *Engine) handleStage2TriageFailure(ctx context.Context, queue []stage2LLMRequestPacket, mode string, err error, now time.Time) {
+	if e == nil || e.store == nil {
+		return
+	}
+	statusCode := statusCodeFromError(err)
+	retryable := statusCode == 0 || statusCode == 429 || statusCode >= 500
+	e.triageMu.Lock()
+	if e.triageRetryCounts == nil {
+		e.triageRetryCounts = make(map[string]int)
+	}
+	e.triageRetryBackoffUntil = now.Add(triageRetryBackoff)
+	e.triageRetryMode = mode
+	e.triageMu.Unlock()
+
+	nowISO := formatTimerUTC(now.UTC())
+	for _, item := range queue {
+		pkt := item.Packet
+		e.triageMu.Lock()
+		attempts := e.triageRetryCounts[pkt.ID] + 1
+		e.triageRetryCounts[pkt.ID] = attempts
+		e.triageMu.Unlock()
+		if retryable && attempts <= triageMaxTransientRetries {
+			deferAt := formatTimerUTC(now.UTC().Add(triageRetryBackoff))
+			_ = e.store.MarkDigestDeferred(pkt.ID, deferAt, "triage_llm_retry", "surface", ActorTypeSystem, err.Error(), nowISO)
+			continue
+		}
+		// Permanent or exhausted retries: surface safely as fallback Briefing item so nothing is lost.
+		fallback := buildDeterministicFallbackDecision(item, normalizeEventTriageConfig(e.Config().Events.Triage))
+		e.executeTriageDecisions(ctx, e.Config(), normalizeEventTriageConfig(e.Config().Events.Triage), []resolvedTriageCard{fallback}, nil, mode, true, now, &TriageStatus{})
+	}
+}
+
+func statusCodeFromError(err error) int {
+	if err == nil {
+		return 0
+	}
+	var coded *AssistantError
+	if errors.As(err, &coded) && coded.Status > 0 {
+		return coded.Status
+	}
+	msg := err.Error()
+	for _, code := range []int{400, 401, 403, 404, 429, 500, 502, 503} {
+		if strings.Contains(msg, strconv.Itoa(code)) {
+			return code
 		}
 	}
-	return out
+	if errors.Is(err, context.DeadlineExceeded) {
+		return 504
+	}
+	return 0
 }

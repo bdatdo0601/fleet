@@ -106,7 +106,7 @@ func (e *Engine) reconcileConversationTopicBinding(ctx context.Context, b TopicB
 			},
 		},
 	}
-	_ = e.evaluateConversationTopicResolution(ctx, b, synth, snap)
+	e.evaluateConversationTopicResolution(ctx, b, synth, snap)
 }
 
 func (e *Engine) reconcileOpenConversationTopics(ctx context.Context, topics []Topic) []Topic {

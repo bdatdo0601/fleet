@@ -350,7 +350,6 @@ func (e *Engine) runTier1StaleNeedsUserDecay(
 		if e.evaluateTopicArchiveCandidate(ctx, cfg, nowUTC, nowISO, minProb, staleNeedsUserDecayHours*60, t, boardHints) {
 			report.Decayed++
 			report.ArchivedSlugs = append(report.ArchivedSlugs, t.Slug)
-			e.recordTopicCurationFeedback("archive_unused", t.ChannelID, t.Title, "stale needs_user decayed")
 		}
 	}
 }

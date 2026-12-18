@@ -42,11 +42,11 @@ Measured with Java TLC (`tla2tools.jar` v1.8.0 via `run-per-property.sh`):
 | NodePidLock_prefix | both | **FAIL** (F6) | 399 / 179; 730 / 326 |
 | TurnWait_current | NoLostWakeup, ReturnsOnlyWhenReady | pass | 843 / 267 |
 | TurnWait_mutant | NoLostWakeup | FAIL (expected) | 1,204 / 397 |
-| EventPipeline_current | TypeOK, NoSilentEventLoss, MonotonicTrustTaint, NoAutonomousSideEffectWhenUntrusted, NoLostUpdateOnTriageCommit, DecisionTraceComplete, EventuallyResolved, PluginConsumerIndependence, NoHeadOfLinePoisonBlock | pass | 705,874 / 231,516 |
-| EventPipeline_mutant_no_cas | NoLostUpdateOnTriageCommit | FAIL (expected) | 15,761 / 8,035 |
-| EventPipeline_mutant_trust_leak | MonotonicTrustTaint | FAIL (expected) | 261 / 261 |
-| EventPipeline_mutant_unbounded_hold | EventuallyResolved | FAIL (expected) | 1,003 / 607 |
-| EventPipeline_mutant_no_dlq | NoHeadOfLinePoisonBlock | FAIL (expected) | 763 / 437 |
+| EventPipeline_current | TypeOK, NoSilentEventLoss, MonotonicTrustTaint, NoAutonomousSideEffectWhenUntrusted, NoLostUpdateOnTriageCommit, SplitBriefingLinked, DecisionTraceComplete, EventuallyResolved, PluginConsumerIndependence, NoHeadOfLinePoisonBlock | pass | 1,084,894 / 381,000 |
+| EventPipeline_mutant_no_cas | NoLostUpdateOnTriageCommit | FAIL (expected) | 2,192 / 1,185 |
+| EventPipeline_mutant_trust_leak | MonotonicTrustTaint | FAIL (expected) | 31 / 31 |
+| EventPipeline_mutant_unbounded_hold | EventuallyResolved | FAIL (expected) | 739 / 443 |
+| EventPipeline_mutant_no_dlq | NoHeadOfLinePoisonBlock | FAIL (expected) | 267 / 153 |
 
 The table summarizes `results/per-property.txt`, which also lists the individual properties that pass inside the failing configs. For a failing property, the state count is the count at the point TLC stopped.
 
@@ -147,6 +147,17 @@ lock when the process exits (gracefully or via `Crash(p)`). The file is never un
 
 Model knob: `Atomic` (plus `Crash(p)` action). Test: `TestAcquirePIDLockIsExclusive`.
 
+### F7. Unified Single-Path Event -> Digest -> Triage -> Split Briefing (`EventPipeline.tla`)
+
+`EventPipeline.tla` verifies the seal-on-consume Digest packet and split Briefing model:
+
+- Every non-audit event enters one path from `filter_stream` into a collecting `packets[idx]` row (`collecting -> triaging -> deferred -> triaged`) with monotonic trust (`trusted = @ /\ evTrusted`).
+- Triage claim seals the packet atomically (`state = "triaging"`, `GuardedCommit = TRUE`). Subsequent arrivals for the same trace key open a fresh collecting packet so raw events never mutate a sealed packet (`NoLostUpdateOnTriageCommit`).
+- Triage owns all state mutations on `briefing` (`SplitBriefingLinked`), linking each Briefing item monotonically back to sealed Digest packet IDs while propagating trust into downstream inbox turns (`NoAutonomousSideEffectWhenUntrusted`).
+- Crash recovery (`Restart`) reclaims stuck `"triaging"` packets back to `"collecting"` so liveness (`EventuallyResolved`) holds under `BoundHolds = TRUE`.
+
+Model knobs: `GuardedCommit`, `StampTrustAtIngress`, `BoundHolds`, `EnableDLQ`.
+
 ## Deploy and behavior notes
 
 1. **Upgrade the hub and every node.** `fleet sync` does both once this is on `main`. The
@@ -180,7 +191,7 @@ Model knob: `Atomic` (plus `Crash(p)` action). Test: `TestAcquirePIDLockIsExclus
   goroutines running at the same time for one device.
 - Hub callbacks (`onTransition`/`onWatchTriggered`) run outside `h.mu`. Concurrent goroutines
   can publish bus events in a different order than their commits. This is not modeled.
-- Not modeled: the assistant inbox claim and recovery, and node reconnect backoff.
+- Not modeled: assistant inbox recovery and node reconnect backoff.
 
 ## Evidence files
 

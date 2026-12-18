@@ -30,7 +30,13 @@ export function mergeReadItems(existing: DigestItem[], incoming: DigestItem[]) {
   return merged;
 }
 
-export type DigestActionKind = 'open_thread' | 'investigate' | 'done' | 'defer' | 'ignore_events';
+export type DigestActionKind =
+  | 'open_thread'
+  | 'investigate'
+  | 'done'
+  | 'defer'
+  | 'ignore_events'
+  | 'add_rule';
 
 export interface DigestActionToastOpts {
   hours?: number;
@@ -84,6 +90,10 @@ export function digestActionToastMessage(
     return 'Investigation queued';
   }
 
+  if (action === 'add_rule') {
+    return 'Triage rule added';
+  }
+
   return '';
 }
 
@@ -107,11 +117,14 @@ export function postDigestAction(
     waitFor?: string;
     onTimeout?: string;
     forceNewTopic?: boolean;
+    matchExpr?: string;
+    ruleName?: string;
+    ruleAction?: string;
   } = {}
 ) {
   return api<DigestActionResponse>(
     'POST',
-    `/v1/assistant/digest/${encodeURIComponent(digestId)}/action`,
+    `/v1/assistant/briefing/${encodeURIComponent(digestId)}/action`,
     {
       action,
       channel_id: opts.channelId,
@@ -122,6 +135,9 @@ export function postDigestAction(
       wait_for: opts.waitFor,
       on_timeout: opts.onTimeout,
       force_new_topic: opts.forceNewTopic ? true : undefined,
+      match_expr: opts.matchExpr,
+      rule_name: opts.ruleName,
+      rule_action: opts.ruleAction,
     }
   );
 }

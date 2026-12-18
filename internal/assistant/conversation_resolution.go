@@ -107,13 +107,30 @@ func (e *Engine) applyConversationSystem1Decision(
 	}
 }
 
-func (e *Engine) evaluateConversationTopicResolution(ctx context.Context, binding TopicBinding, ev events.Event, snap conversationReadSnapshot) string {
+func (e *Engine) reconcileConversationTopicOnEvent(ctx context.Context, ev events.Event) {
+	if e == nil || e.store == nil || ev.Type == "conversation.reconcile_ambiguous" {
+		return
+	}
+	conv, ok := extractConversationPayload(ev)
+	if !ok || conv.ChannelID == "" || conv.IsDelegation || conv.Unmapped || conv.Signal == "reconcile_ambiguous" {
+		return
+	}
+	matches, err := e.store.FindOngoingTopicsByConversation(conv.Provider, conv.Account, conv.ChannelID, conv.ThreadID, conv.RootID)
+	if err != nil || len(matches) == 0 {
+		return
+	}
+	for _, b := range matches {
+		e.evaluateConversationTopicResolution(ctx, b, ev, conversationReadSnapshot{})
+	}
+}
+
+func (e *Engine) evaluateConversationTopicResolution(ctx context.Context, binding TopicBinding, ev events.Event, snap conversationReadSnapshot) {
 	if e == nil || e.store == nil || strings.TrimSpace(binding.TopicID) == "" {
-		return "ignored"
+		return
 	}
 	top, err := e.store.GetTopic(binding.TopicID)
 	if err != nil || top == nil || top.Status != TopicStatusOngoing {
-		return "ignored"
+		return
 	}
 
 	conv, _ := extractConversationPayload(ev)
@@ -122,7 +139,7 @@ func (e *Engine) evaluateConversationTopicResolution(ctx context.Context, bindin
 	if e.tryDeterministicConversationClose(ctx, *top, binding, ev, conv, evTS) {
 		e.updateConversationBindingLastTS(binding, latestTS)
 		e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "topic", "topic_id": top.ID}})
-		return "resolved"
+		return
 	}
 
 	if len(snap.Messages) == 0 {
@@ -137,9 +154,8 @@ func (e *Engine) evaluateConversationTopicResolution(ctx context.Context, bindin
 		e.updateConversationBindingLastTS(binding, latestTS)
 		if isSelf {
 			e.clearConversationSelfAttention(ctx, *top, fmt.Sprintf("Auto-cleared attention after your reply in %s.", provLabel))
-			return "waiting_other"
 		}
-		return "skipped"
+		return
 	}
 
 	state := e.buildConversationResolutionState(*top, binding, ev, conv, snap)
@@ -172,14 +188,12 @@ func (e *Engine) evaluateConversationTopicResolution(ctx context.Context, bindin
 		e.updateConversationBindingLastTS(binding, latestTS)
 		if isSelf {
 			e.clearConversationSelfAttention(ctx, *top, fmt.Sprintf("Auto-cleared attention after your reply in %s.", provLabel))
-			return "waiting_other"
 		}
-		return "skipped"
+		return
 	}
 
-	outcome := e.applyConversationSystem1Decision(ctx, *top, binding, ev, conv, snap, ansMap["resolution"])
+	_ = e.applyConversationSystem1Decision(ctx, *top, binding, ev, conv, snap, ansMap["resolution"])
 	e.updateConversationBindingLastTS(binding, latestTS)
-	return outcome
 }
 
 func (e *Engine) buildConversationResolutionState(top Topic, binding TopicBinding, ev events.Event, conv conversationPayload, snap conversationReadSnapshot) map[string]any {
@@ -237,11 +251,6 @@ func (e *Engine) buildConversationResolutionState(top Topic, binding TopicBindin
 			"summary":  truncateText(ev.Summary, 240),
 		},
 		"conversation_messages": extMsgs,
-	}
-	if ev.ID > 0 {
-		it := DigestItem{TraceKey: deriveEventTraceKey(ev), RawEvents: []DigestRawEvent{{RawEventID: ev.ID}}, Trusted: new(e.isBatchTrusted([]events.Event{ev}))}
-		it.history = e.loadHistory(it)
-		attachHistory(state, it)
 	}
 	return state
 }
@@ -379,8 +388,7 @@ func (e *Engine) enqueueConversationAmbiguityEscalation(
 		"conversation_bindings": []TopicBinding{binding},
 	}
 	setPayloadEventTrust(payload, trusted, untrustedEventRefsForEvent(ev, trustSrc))
-	if inboxEv, ins, err := e.store.EnqueueInboxTopic(top.ChannelID, top.ID, "event", dedupeKey, payload, ""); err == nil && ins {
-		_ = e.recordEscalatedDigest(top.ChannelID, top.ID, inboxEv.ID, "conversation_ambiguous", []events.Event{ev})
+	if _, ins, err := e.store.EnqueueInboxTopic(top.ChannelID, top.ID, "event", dedupeKey, payload, ""); err == nil && ins {
 		e.routerMu.Lock()
 		if e.lastConversationEscalate == nil {
 			e.lastConversationEscalate = make(map[string]time.Time)

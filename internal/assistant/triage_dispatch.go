@@ -3,762 +3,695 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 type resolvedTriageCard struct {
-	Item     DigestItem
-	Decision triageDecisionItem
-	Channel  string
-	TopicID  string
+	Packet       DigestPacket
+	Decision     triageDecisionItem
+	ActiveBrief  *BriefingItem
+	Channel      string
+	MatchedTopic string
 }
 
 type triageChannelNotifySummary struct {
 	Titles          []string
 	DigestIDs       []string
+	BriefingIDs     []string
 	Decision        NotificationDecision
 	ActorType       string
 	ActorID         string
 	DiscordMirrored bool
 }
 
-type triageExecutionBatches struct {
-	now                      time.Time
-	nowISO                   string
-	mode                     string
-	force                    bool
-	tCfg                     EventTriageConfig
-	candMap                  map[string]Topic
-	directBatches            map[string][]resolvedTriageCard
-	directBatchOrder         []string
-	directTopicBatches       map[string][]resolvedTriageCard
-	directTopicOrder         []string
-	investigateBatches       map[string][]resolvedTriageCard
-	investigateOrder         []string
-	channelNotifyByChannel   map[string]*triageChannelNotifySummary
-	notifiedSummaryByChannel map[string][]string
-	discordMirroredByChannel map[string]bool
-	loudByChannel            map[string]bool
-}
-
 func (e *Engine) executeTriageDecisions(
 	ctx context.Context,
 	cfg Config,
 	tCfg EventTriageConfig,
-	due []DigestItem,
-	decisions map[string]triageDecisionItem,
+	cards []resolvedTriageCard,
 	candMap map[string]Topic,
 	mode string,
 	force bool,
 	now time.Time,
 	st *TriageStatus,
 ) {
-	b := triageExecutionBatches{
-		now:                      now,
-		nowISO:                   formatTimerUTC(now.UTC()),
-		mode:                     mode,
-		force:                    force,
-		tCfg:                     tCfg,
-		candMap:                  candMap,
-		directBatches:            make(map[string][]resolvedTriageCard),
-		directTopicBatches:       make(map[string][]resolvedTriageCard),
-		investigateBatches:       make(map[string][]resolvedTriageCard),
-		channelNotifyByChannel:   make(map[string]*triageChannelNotifySummary),
-		notifiedSummaryByChannel: make(map[string][]string),
-		discordMirroredByChannel: make(map[string]bool),
-		loudByChannel:            make(map[string]bool),
+	_ = mode
+	_ = force
+	nowISO := formatTimerUTC(now.UTC())
+	notifyByChannel := make(map[string]*triageChannelNotifySummary)
+
+	for i := range cards {
+		card := cards[i]
+		e.applySingleTriageCard(ctx, cfg, tCfg, &card, candMap, now, nowISO, notifyByChannel, st)
 	}
-	for _, it := range due {
-		e.applyTriageDecisionCard(ctx, &b, it, decisions[it.ID], st)
-	}
-	e.flushTriageDirectBatches(ctx, &b, st)
-	e.flushTriageInvestigateBatches(ctx, &b, st)
-	e.emitRolledUpTriageNotifications(ctx, cfg, b.channelNotifyByChannel, b.now)
+	e.emitRolledUpTriageNotifications(ctx, cfg, notifyByChannel, now)
+	e.PruneLiveBriefingBoard(now)
 }
 
-func defaultActionForDigestSeverity(it DigestItem) string {
-	switch strings.ToLower(strings.TrimSpace(it.Severity)) {
-	case "error", "critical":
-		return "investigate"
-	case "warn":
-		return "direct_notify"
-	default:
-		return "review"
-	}
-}
+func (e *Engine) applySingleTriageCard(
+	ctx context.Context,
+	cfg Config,
+	tCfg EventTriageConfig,
+	card *resolvedTriageCard,
+	candMap map[string]Topic,
+	now time.Time,
+	nowISO string,
+	notifyByChannel map[string]*triageChannelNotifySummary,
+	st *TriageStatus,
+) {
+	pkt := card.Packet
+	dec := card.Decision
+	chID := normalizeDigestChannel(cmp.Or(card.Channel, dec.Channel, pkt.SuggestedChannel, "general"))
+	actorType := cmp.Or(dec.ActorType, ActorTypeSystem)
+	actorID := cmp.Or(dec.ActorID, "triage")
 
-func normalizeDeferOnTimeout(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "briefing":
-		return "briefing"
-	case "handled":
-		return "handled"
-	default:
-		return "re_evaluate"
-	}
-}
-
-func (e *Engine) applyTriageDecisionCard(ctx context.Context, b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, st *TriageStatus) {
-	st.ReviewedCount++
-	if dec.ID == "" {
-		dec = fallbackTriageDecisions([]DigestItem{it})[it.ID]
-	}
-	if dec.Action == "review" || (importantNotice(it) && (dec.Action == "handled" || dec.Action == "noise")) {
-		e.surfaceReviewCard(it, dec, b.now, st)
+	switch strings.ToLower(strings.TrimSpace(dec.Action)) {
+	case "noise":
+		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeNoise, dec.RuleID, actorType+":"+actorID, cmp.Or(dec.Reason, "noise"), nowISO)
+		st.NoiseCount++
+		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeNoise, chID, "", "", 0, nowISO)
 		return
-	}
-	earlyCh := normalizeDigestChannel(cmp.Or(dec.Channel, it.SuggestedChannel))
-	if resolveID := strings.TrimSpace(dec.ResolveBriefingID); resolveID != "" {
-		e.applySemanticBriefingResolution(ctx, resolveID, cmp.Or(dec.ResolutionReason, dec.TriageNote), it, earlyCh, b.nowISO)
-	}
-	if mergeTarget := strings.TrimSpace(dec.MergeIntoDigestID); mergeTarget != "" && mergeTarget != it.ID {
-		if e.applyMergedBriefingDecision(ctx, mergeTarget, it, dec, earlyCh, b.now, b.nowISO, st) {
-			return
-		}
-	}
-	matchedTopicID, matchedTopicCh := e.validateMatchedTriageTopic(dec.MatchedTopicID, b.candMap, it, dec.GroupKey, b.now)
-	chID := normalizeDigestChannel(cmp.Or(matchedTopicCh, dec.Channel, it.SuggestedChannel))
-	dec.Title = cmp.Or(strings.TrimSpace(dec.Title), it.Title)
-	dec.Summary = cmp.Or(strings.TrimSpace(dec.Summary), it.Summary)
 
-	switch dec.Action {
-	case "handled", "noise":
-		e.markTriageCardResolved(it, dec, chID, b.nowISO, st)
 	case "defer":
-		if b.mode == "briefing" || it.HoldCount >= maxTriageDefers {
-			if b.mode == "briefing" && it.DeferOnTimeout == "briefing" {
-				dec.Action = "direct_notify"
-				dec.Urgency = cmp.Or(dec.Urgency, "fyi")
-				e.stageDirectTriageCard(b, it, dec, chID, matchedTopicID)
+		mins := dec.DeferMinutes
+		if mins <= 0 {
+			mins = 15
+		}
+		if mins > 240 {
+			mins = 240
+		}
+		deferUntil := formatTimerUTC(now.UTC().Add(time.Duration(mins) * time.Minute))
+		onTimeout := cmp.Or(dec.OnTimeout, "re_evaluate")
+		_ = e.store.MarkDigestDeferred(pkt.ID, deferUntil, dec.WaitFor, onTimeout, actorType+":"+actorID, cmp.Or(dec.Reason, "deferred"), nowISO)
+		st.DeferredCount++
+		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeDeferred, chID, "", "", 0, nowISO)
+		return
+
+	case "resolve_briefing":
+		target := e.findBriefingTargetForCard(*card)
+		if target != nil {
+			reason := cmp.Or(dec.ResolutionReason, dec.Reason, "Resolved from Digest "+pkt.ID)
+			resolved, rErr := e.store.ResolveBriefingItem(target.ID, BriefingStateResolved, actorType+":"+actorID, reason, pkt.ID)
+			if rErr == nil {
+				e.closeLinkedTopicsForBriefing(ctx, resolved.ID)
+				_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeResolvedBriefing, dec.RuleID, actorType+":"+actorID, reason, nowISO)
+				st.HandledCount++
+				e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeResolvedBriefing, resolved.ChannelID, resolved.ID, "", 0, nowISO)
+				e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "resolved", "id": resolved.ID, "item": resolved}})
 				return
 			}
-			dec.Action = defaultActionForDigestSeverity(it)
-			e.applyFallbackTriageAction(b, it, dec, chID, matchedTopicID, st)
-			return
 		}
-		e.deferTriageCard(it, dec, chID, b.now, b.nowISO, st)
-	case "direct_notify":
-		e.stageDirectTriageCard(b, it, dec, chID, matchedTopicID)
-	case "research_brief":
-		e.stageOrDispatchResearchBriefCard(ctx, b, it, dec, chID, st)
-	case "investigate":
-		e.stageInvestigateTriageCard(b, it, dec, chID, matchedTopicID)
+		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeNoise, dec.RuleID, actorType+":"+actorID, "no_active_briefing_to_resolve", nowISO)
+		st.NoiseCount++
+		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeNoise, chID, "", "", 0, nowISO)
+		return
+
+	case "escalate_topic":
+		e.executeEscalateTopicCard(ctx, cfg, tCfg, card, candMap, chID, now, nowISO, notifyByChannel, st)
+		return
+
+	case "research_briefing", "update_briefing", "create_briefing":
+		e.executeBriefingMutationCard(ctx, cfg, tCfg, card, chID, now, nowISO, notifyByChannel, st)
+		return
+
 	default:
-		dec.Action = defaultActionForDigestSeverity(it)
-		e.applyFallbackTriageAction(b, it, dec, chID, matchedTopicID, st)
+		dec.Action = "create_briefing"
+		card.Decision = dec
+		e.executeBriefingMutationCard(ctx, cfg, tCfg, card, chID, now, nowISO, notifyByChannel, st)
 	}
 }
 
-func (e *Engine) applyFallbackTriageAction(b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, chID, matchedTopicID string, st *TriageStatus) {
-	switch dec.Action {
-	case "investigate":
-		e.stageInvestigateTriageCard(b, it, dec, chID, matchedTopicID)
-	case "direct_notify":
-		e.stageDirectTriageCard(b, it, dec, chID, matchedTopicID)
-	default:
-		dec.TriageNote = "Triage could not resolve this update. Review it in Briefing."
-		e.surfaceReviewCard(it, dec, b.now, st)
+func (e *Engine) findBriefingTargetForCard(card resolvedTriageCard) *BriefingItem {
+	if tid := strings.TrimSpace(card.Decision.TargetBriefingID); tid != "" {
+		if b, err := e.store.GetBriefingItem(tid); err == nil && b != nil && isLiveBriefingState(b.State) {
+			return b
+		}
+	}
+	if card.ActiveBrief != nil && isLiveBriefingState(card.ActiveBrief.State) {
+		return card.ActiveBrief
+	}
+	if card.Packet.TraceKey != "" || (card.Packet.Subject != "" && !sharedSubject(card.Packet.Subject)) {
+		if b, err := e.store.FindMatchingActiveBriefing(card.Packet.TraceKey, card.Packet.Category, card.Packet.Subject); err == nil && b != nil {
+			return b
+		}
+	}
+	return nil
+}
+
+func resolveBriefingTTLHours(tCfg EventTriageConfig, category, urgency string) string {
+	if strings.EqualFold(urgency, "action") {
+		return ""
+	}
+	cat := strings.ToLower(strings.TrimSpace(category))
+	hrs := tCfg.FYIttlHoursByCategory[cat]
+	if hrs <= 0 {
+		hrs = tCfg.FYIttlHoursByCategory["other"]
+	}
+	if hrs <= 0 {
+		hrs = 24
+	}
+	return formatTimerUTC(time.Now().UTC().Add(time.Duration(hrs) * time.Hour))
+}
+
+type preparedBriefingMutation struct {
+	urgency     string
+	score       int
+	headline    string
+	facts       []string
+	loops       []PacketOpenLoop
+	targetState string
+	nextCheckAt string
+	isResearch  bool
+}
+
+func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg EventTriageConfig, now time.Time) preparedBriefingMutation {
+	isResearch := dec.Action == "research_briefing"
+	urgency := cmp.Or(strings.ToLower(strings.TrimSpace(dec.Urgency)), "fyi")
+	if urgency != "action" {
+		urgency = "fyi"
+	}
+	score := dec.PriorityScore
+	if score <= 0 {
+		score = fallbackPriorityScoreForPacket(pkt, urgency)
+	}
+	headline := cmp.Or(strings.TrimSpace(dec.Headline), pkt.Title)
+	if pkt.PacketSummary != nil && strings.TrimSpace(dec.Headline) == "" {
+		headline = cmp.Or(pkt.PacketSummary.Headline, headline)
+	}
+	facts := append([]string(nil), dec.Facts...)
+	loops := append([]PacketOpenLoop(nil), dec.OpenLoops...)
+	if pkt.PacketSummary != nil {
+		if len(facts) == 0 {
+			facts = pkt.PacketSummary.Facts
+		}
+		if len(loops) == 0 {
+			loops = pkt.PacketSummary.OpenLoops
+		}
+	}
+
+	targetState := BriefingStateActive
+	if isResearch {
+		targetState = BriefingStateInvestigating
+	} else if len(loops) > 0 && urgency == "action" {
+		for _, l := range loops {
+			if strings.EqualFold(l.Owner, "user") {
+				targetState = BriefingStateNeedsInput
+				break
+			}
+		}
+	}
+
+	nextCheckAt := ""
+	if isResearch || dec.WatchCondition != "" || dec.NextCheckMinutes > 0 {
+		mins := dec.NextCheckMinutes
+		if mins <= 0 && len(tCfg.WatchBackoffMinutes) > 0 {
+			mins = tCfg.WatchBackoffMinutes[0]
+		}
+		if mins > 0 {
+			nextCheckAt = formatTimerUTC(now.UTC().Add(time.Duration(mins) * time.Minute))
+		}
+		if !isResearch && dec.WatchCondition != "" {
+			targetState = BriefingStateWatching
+		}
+	}
+	return preparedBriefingMutation{
+		urgency:     urgency,
+		score:       score,
+		headline:    headline,
+		facts:       facts,
+		loops:       loops,
+		targetState: targetState,
+		nextCheckAt: nextCheckAt,
+		isResearch:  isResearch,
 	}
 }
 
-func (e *Engine) deferTriageCard(it DigestItem, dec triageDecisionItem, chID string, now time.Time, nowISO string, st *TriageStatus) {
-	deferMins := dec.DeferMinutes
-	if deferMins <= 0 {
-		deferMins = 30
+func (e *Engine) executeBriefingMutationCard(
+	ctx context.Context,
+	cfg Config,
+	tCfg EventTriageConfig,
+	card *resolvedTriageCard,
+	chID string,
+	now time.Time,
+	nowISO string,
+	notifyByChannel map[string]*triageChannelNotifySummary,
+	st *TriageStatus,
+) {
+	pkt := card.Packet
+	dec := card.Decision
+	target := e.findBriefingTargetForCard(*card)
+	prep := prepareBriefingMutation(pkt, dec, tCfg, now)
+	isResearch := prep.isResearch
+	urgency := prep.urgency
+	score := prep.score
+	headline := prep.headline
+	facts := prep.facts
+	loops := prep.loops
+	targetState := prep.targetState
+	nextCheckAt := prep.nextCheckAt
+
+	var savedBrief BriefingItem
+	var err error
+	var outcome string
+
+	if target != nil {
+		role := BriefingDigestRoleUpdated
+		outcome = TriageOutcomeUpdatedBriefing
+		if isResearch {
+			role = BriefingDigestRoleResearch
+		}
+		gk := cmp.Or(dec.GroupKey, target.GroupKey, pkt.TraceKey, pkt.Subject, pkt.Category)
+		gl := cmp.Or(dec.GroupLabel, target.GroupLabel, derivePacketGroupLabel(pkt))
+		trusted := target.Trusted && pkt.Trusted
+		savedBrief, err = e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
+			ChannelID:       chID,
+			Urgency:         urgency,
+			State:           targetState,
+			PriorityScore:   score,
+			PriorityReason:  dec.PriorityReason,
+			Headline:        headline,
+			Summary:         cmp.Or(dec.Summary, pkt.Summary),
+			LiveStatus:      dec.LiveStatus,
+			SuggestedAction: dec.SuggestedAction,
+			Facts:           facts,
+			OpenLoops:       loops,
+			WatchCondition:  dec.WatchCondition,
+			NextCheckAt:     nextCheckAt,
+			WatchMaxChecks:  tCfg.WatchMaxChecks,
+			ExpiresAt:       resolveBriefingTTLHours(tCfg, pkt.Category, urgency),
+			ExternalLinks:   pkt.ExternalLinks,
+			Bindings:        pkt.Bindings,
+			Trusted:         &trusted,
+			UntrustedEvents: pkt.UntrustedEvents,
+			Severity:        pkt.Severity,
+			GroupKey:        gk,
+			GroupLabel:      gl,
+		}, pkt.ID, role)
+	} else {
+		outcome = TriageOutcomeSurfaced
+		gk := cmp.Or(dec.GroupKey, pkt.TraceKey, pkt.Subject, pkt.Category)
+		gl := cmp.Or(dec.GroupLabel, derivePacketGroupLabel(pkt))
+		savedBrief, err = e.store.CreateBriefingItem(BriefingItem{
+			ChannelID:       chID,
+			TraceKey:        pkt.TraceKey,
+			Category:        pkt.Category,
+			Subject:         pkt.Subject,
+			Severity:        pkt.Severity,
+			Trusted:         pkt.Trusted,
+			GroupKey:        gk,
+			GroupLabel:      gl,
+			State:           targetState,
+			Urgency:         urgency,
+			PriorityScore:   score,
+			PriorityReason:  dec.PriorityReason,
+			Headline:        headline,
+			Summary:         cmp.Or(dec.Summary, pkt.Summary),
+			LiveStatus:      dec.LiveStatus,
+			SuggestedAction: dec.SuggestedAction,
+			Facts:           facts,
+			OpenLoops:       loops,
+			ExternalLinks:   pkt.ExternalLinks,
+			Bindings:        pkt.Bindings,
+			UntrustedEvents: pkt.UntrustedEvents,
+			WatchCondition:  dec.WatchCondition,
+			NextCheckAt:     nextCheckAt,
+			WatchMaxChecks:  tCfg.WatchMaxChecks,
+			ExpiresAt:       resolveBriefingTTLHours(tCfg, pkt.Category, urgency),
+			CreatedAt:       nowISO,
+			UpdatedAt:       nowISO,
+		}, pkt.ID, BriefingDigestRoleCreated)
 	}
-	deferMins = min(max(deferMins, 5), 240)
-	onTimeout := normalizeDeferOnTimeout(dec.OnTimeout)
-	holdUntil := formatTimerUTC(now.UTC().Add(time.Duration(deferMins) * time.Minute))
-	if onTimeout == "briefing" {
-		holdUntil = formatTimerUTC(now.UTC().Add(24 * time.Hour))
-	}
-	waitFor := strings.TrimSpace(dec.WaitFor)
-	note := cmp.Or(strings.TrimSpace(dec.TriageNote), waitFor, fmt.Sprintf("Deferred %dm pending more context", deferMins))
-	updated, committed, err := e.store.CommitDigestTriageDecision(it.ID, it.Revision, TriageDigestUpdate{
-		Status:             DigestStatusOpen,
-		SuggestedChannel:   chID,
-		Title:              dec.Title,
-		Summary:            dec.Summary,
-		TriageNote:         note,
-		HoldUntil:          &holdUntil,
-		DeferWaitFor:       &waitFor,
-		DeferOnTimeout:     &onTimeout,
-		IncrementHoldCount: true,
-		ReviewedEventCount: it.EventCount,
-		DispositionReason:  "triage_defer",
-		NowISO:             nowISO,
-	})
 	if err != nil {
 		return
 	}
-	if !committed {
-		st.StaleConflictsCount++
-		e.recordTriageDecisionTrace(it, triageDecisionItem{TriageNote: "Concurrent digest update invalidated triage revision"}, "stale_rearm", chID, "", 0)
-		return
+
+	actorLabel := cmp.Or(dec.ActorType, ActorTypeSystem) + ":" + cmp.Or(dec.ActorID, "triage")
+	_ = e.store.CommitDigestTriageOutcome(pkt.ID, outcome, dec.RuleID, actorLabel, cmp.Or(dec.Reason, headline), nowISO)
+	e.recordTriageDecisionTrace(pkt, dec, outcome, savedBrief.ChannelID, savedBrief.ID, "", 0, nowISO)
+	st.DirectNotifiedCount++
+	st.HandledCount++
+
+	e.publishEvent(StreamEvent{
+		Type: "briefing_updated",
+		Data: map[string]any{"action": outcome, "id": savedBrief.ID, "item": savedBrief},
+	})
+
+	if isResearch {
+		_, _ = e.EnqueueBriefingWorkerJob(ctx, []BriefingItem{savedBrief}, briefingSynthesizeSource, cmp.Or(dec.WatchCondition, "triage_research"))
 	}
-	st.DeferredCount++
-	dec.TriageNote = note
-	e.recordTriageDecisionTrace(updated, dec, "defer", chID, "", 0)
-	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "deferred", "id": it.ID, "item": updated}})
+	e.stageBriefingDelivery(cfg, tCfg, chID, savedBrief, pkt.ID, dec, notifyByChannel, now)
 }
 
-func (e *Engine) recordTriageDecisionTrace(it DigestItem, dec triageDecisionItem, outcome, chID, topicID string, inboxID int64) {
+func extractEscalationRawMeta(pkt DigestPacket) (DigestRawEvent, map[string]any, string) {
+	if len(pkt.RawEvents) == 0 {
+		return DigestRawEvent{}, nil, ""
+	}
+	lastRaw := pkt.RawEvents[len(pkt.RawEvents)-1]
+	var lastPayload map[string]any
+	if lastRaw.PayloadExcerpt != "" {
+		_ = json.Unmarshal([]byte(lastRaw.PayloadExcerpt), &lastPayload)
+	}
+	rawTopicID := ""
+	if lastPayload != nil {
+		rawTopicID = strings.TrimSpace(strVal(lastPayload["topic_id"]))
+	}
+	return lastRaw, lastPayload, rawTopicID
+}
+
+func buildEscalationInboxDetails(pkt DigestPacket, dec triageDecisionItem, lastRaw DigestRawEvent, lastPayload map[string]any, chID string, resumed bool) (promptBody, inboxSource, origSource string) {
+	promptBody = fmt.Sprintf("Triage escalated event packet `%s` (%s):\n**%s**\n%s",
+		pkt.ID, pkt.Category, cmp.Or(dec.Headline, pkt.Title), cmp.Or(dec.Summary, pkt.Summary))
+	inboxSource, origSource = "triage_escalate", "event"
+	if lastRaw.EventType != "" {
+		switch lastRaw.EventType {
+		case "agent.handoff":
+			inboxSource, origSource = "agent_handoff", "agent_handoff"
+		case "agent.watch":
+			inboxSource, origSource = "agent_watch", "agent_watch"
+		default:
+			if strings.HasSuffix(lastRaw.EventType, ".delegation") {
+				inboxSource, origSource = "conversation_delegation", "conversation_delegation"
+			}
+		}
+		switch {
+		case lastRaw.EventType == "agent.handoff" || lastRaw.EventType == "agent.watch" || lastRaw.EventType == "agent.transition" || strings.HasSuffix(lastRaw.EventType, ".delegation"):
+			synEv := events.Event{
+				ID:       lastRaw.RawEventID,
+				Type:     lastRaw.EventType,
+				Source:   lastRaw.Source,
+				Actor:    lastRaw.Actor,
+				Subject:  pkt.Subject,
+				Title:    lastRaw.Title,
+				Summary:  lastRaw.Summary,
+				Severity: lastRaw.Severity,
+				Payload:  lastPayload,
+			}
+			promptBody = buildEventInboxPromptWithTrust(synEv, chID, resumed, pkt.Trusted)
+		case len(lastPayload) > 0:
+			var extras []string
+			for _, k := range []string{"last_assistant", "next_step", "message", "request", "reply_thread_ts", "send_tool"} {
+				if v := strings.TrimSpace(strVal(lastPayload[k])); v != "" {
+					extras = append(extras, k+": "+v)
+				}
+			}
+			if conv, ok := lastPayload["conversation"].(map[string]any); ok {
+				for _, k := range []string{"send_tool", "read_tool"} {
+					if v := strings.TrimSpace(strVal(conv[k])); v != "" {
+						extras = append(extras, k+": "+v)
+					}
+				}
+			}
+			if len(extras) > 0 {
+				promptBody += "\n" + strings.Join(extras, "\n")
+			}
+		}
+	}
+	if !pkt.Trusted && !strings.Contains(promptBody, "<untrusted_event_data>") {
+		promptBody = wrapUntrustedEventData(promptBody)
+	}
+	if !pkt.Trusted {
+		inboxSource = "event"
+	}
+	return promptBody, inboxSource, origSource
+}
+
+func (e *Engine) executeEscalateTopicCard(
+	_ context.Context,
+	cfg Config,
+	tCfg EventTriageConfig,
+	card *resolvedTriageCard,
+	candMap map[string]Topic,
+	chID string,
+	now time.Time,
+	nowISO string,
+	notifyByChannel map[string]*triageChannelNotifySummary,
+	st *TriageStatus,
+) {
+	pkt := card.Packet
+	dec := card.Decision
+	lastRaw, lastPayload, fallbackTopicID := extractEscalationRawMeta(pkt)
+	rawTopicID := cmp.Or(dec.MatchedTopicID, fallbackTopicID)
+	matchedTopicID, matchedChID := e.validateMatchedTriageTopic(rawTopicID, candMap, pkt, dec.GroupKey, now)
+	if matchedChID != "" {
+		chID = matchedChID
+	}
+	ch, top, err := e.resolveOrCreateTriageTopic(chID, pkt, dec, matchedTopicID)
+	if err != nil {
+		return
+	}
+	e.attachPacketBindingsToTopic(top.ID, pkt)
+	if pkt.SessionID != "" {
+		e.bindTopicSession(top.ID, pkt.SessionID)
+	}
+	promptBody, inboxSource, origSource := buildEscalationInboxDetails(pkt, dec, lastRaw, lastPayload, ch.ID, top.ID != "")
+	triggerIDs := collectPacketRawEventIDs(pkt)
+	payload := map[string]any{
+		"trigger_digest_id":  pkt.ID,
+		"trigger_source":     origSource,
+		"source":             origSource,
+		"trigger_actor":      cmp.Or(dec.ActorType, ActorTypeSystem),
+		"prompt":             promptBody,
+		"topic_title":        top.Title,
+		"topic_summary":      cmp.Or(dec.Summary, pkt.Summary, pkt.Title),
+		"proactive_decision": "escalate",
+	}
+	if len(triggerIDs) > 0 {
+		payload["trigger_event_ids"] = triggerIDs
+	}
+	if pkt.Severity == "critical" {
+		payload["critical_system_alert"] = true
+	}
+	setPayloadEventTrust(payload, pkt.Trusted, pkt.EffectiveUntrustedEvents())
+	attachSplitBindingsToPayload(payload, pkt.Bindings)
+
+	inboxEv, _, qErr := e.store.EnqueueInboxTopic(ch.ID, top.ID, inboxSource, "triage:"+pkt.ID, payload, "")
+	if qErr != nil {
+		return
+	}
+	if origSource == "agent_watch" && pkt.SessionID != "" {
+		e.routerMu.Lock()
+		if e.waitingWatchAlerted == nil {
+			e.waitingWatchAlerted = make(map[string]time.Time)
+		}
+		e.waitingWatchAlerted[pkt.SessionID] = now
+		e.routerMu.Unlock()
+	}
+
+	target := e.findBriefingTargetForCard(*card)
+	var brief BriefingItem
+	if target != nil {
+		brief, _ = e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
+			ChannelID:      ch.ID,
+			Urgency:        "action",
+			State:          BriefingStateInvestigating,
+			PriorityScore:  max(dec.PriorityScore, 80),
+			PriorityReason: dec.PriorityReason,
+			Headline:       cmp.Or(dec.Headline, pkt.Title),
+			Summary:        cmp.Or(dec.Summary, pkt.Summary),
+			LiveStatus:     cmp.Or(dec.LiveStatus, "Investigating in topic"),
+			Bindings:       pkt.Bindings,
+			ExternalLinks:  pkt.ExternalLinks,
+		}, pkt.ID, BriefingDigestRoleUpdated)
+	} else {
+		brief, _ = e.store.CreateBriefingItem(BriefingItem{
+			ChannelID:       ch.ID,
+			TraceKey:        pkt.TraceKey,
+			Category:        pkt.Category,
+			Subject:         pkt.Subject,
+			Severity:        pkt.Severity,
+			Trusted:         pkt.Trusted,
+			GroupKey:        cmp.Or(dec.GroupKey, "topic:"+top.ID),
+			GroupLabel:      cmp.Or(dec.GroupLabel, derivePacketGroupLabel(pkt)),
+			State:           BriefingStateInvestigating,
+			Urgency:         "action",
+			PriorityScore:   max(dec.PriorityScore, 80),
+			PriorityReason:  dec.PriorityReason,
+			Headline:        cmp.Or(dec.Headline, pkt.Title),
+			Summary:         cmp.Or(dec.Summary, pkt.Summary),
+			LiveStatus:      cmp.Or(dec.LiveStatus, "Investigating in topic"),
+			ExternalLinks:   pkt.ExternalLinks,
+			Bindings:        pkt.Bindings,
+			UntrustedEvents: pkt.EffectiveUntrustedEvents(),
+			CreatedAt:       nowISO,
+			UpdatedAt:       nowISO,
+		}, pkt.ID, BriefingDigestRoleCreated)
+	}
+	if brief.ID != "" {
+		_ = e.store.LinkBriefingTopic(brief.ID, top.ID)
+	}
+	actorLabel := cmp.Or(dec.ActorType, ActorTypeSystem) + ":" + cmp.Or(dec.ActorID, "triage")
+	_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeEscalated, dec.RuleID, actorLabel, cmp.Or(dec.Reason, "escalated to topic "+top.ID), nowISO)
+	e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeEscalated, ch.ID, brief.ID, top.ID, inboxEv.ID, nowISO)
+	st.InvestigatedCount++
+
+	e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: ch.ID, TopicID: top.ID, Data: map[string]any{"digest_id": pkt.ID, "briefing_id": brief.ID}})
+	e.notify()
+	e.stageBriefingDelivery(cfg, tCfg, ch.ID, brief, pkt.ID, dec, notifyByChannel, now)
+}
+
+func (e *Engine) stageBriefingDelivery(
+	cfg Config,
+	tCfg EventTriageConfig,
+	chID string,
+	brief BriefingItem,
+	digestID string,
+	dec triageDecisionItem,
+	notifyByChannel map[string]*triageChannelNotifySummary,
+	now time.Time,
+) {
+	notifyMode := strings.ToLower(strings.TrimSpace(dec.NotifyMode))
+	if notifyMode == "" || notifyMode == "silent" {
+		return
+	}
+	respectQuiet := tCfg.RespectQuietHours == nil || *tCfg.RespectQuietHours
+	quietNow := respectQuiet && inQuietHours(cfg.Events, now)
+	pol := effectiveChannelAlertPolicy(cfg.Events.Alerting, chID)
+	viewingTarget, activeOther := e.resolveTurnPresenceState(now, chID, "", e.IsWebUserViewing(now))
+	isUrgent := notifyMode == "urgent"
+	var override *TurnAlertOverride
+	if isUrgent {
+		override = &TurnAlertOverride{Level: "urgent", Reason: "triage_urgent"}
+	} else {
+		override = &TurnAlertOverride{Level: "ping", Reason: "triage_notify"}
+	}
+
+	nd := evaluateNotificationFlowchart(NotificationEvalInput{
+		Kind:             NotifyKindTurn,
+		ChannelID:        chID,
+		TriggerSource:    "event_digest",
+		Actionable:       true,
+		TimeSensitive:    isUrgent,
+		Urgent:           isUrgent,
+		FYI:              false,
+		TurnStaticAllow:  true,
+		TurnAlert:        override,
+		HasDiscordCh:     true,
+		MirrorAllowed:    true,
+		WebViewingTarget: viewingTarget,
+		WebActiveOther:   activeOther,
+		QuietHours:       quietNow,
+		ChannelPolicy:    pol,
+		Now:              now,
+		BaseReason:       "triage_" + notifyMode,
+	}, cfg.Discord.AuthorizedUserID)
+
+	sum := notifyByChannel[chID]
+	if sum == nil {
+		sum = &triageChannelNotifySummary{
+			Decision:  nd,
+			ActorType: cmp.Or(dec.ActorType, ActorTypeSystem),
+			ActorID:   cmp.Or(dec.ActorID, "triage"),
+		}
+		notifyByChannel[chID] = sum
+	}
+	sum.Titles = append(sum.Titles, brief.Headline)
+	if digestID != "" {
+		sum.DigestIDs = append(sum.DigestIDs, digestID)
+	}
+	if brief.ID != "" {
+		sum.BriefingIDs = append(sum.BriefingIDs, brief.ID)
+	}
+	if nd.Action == NotifyActionUrgent {
+		sum.Decision = nd
+	}
+}
+
+func (e *Engine) recordTriageDecisionTrace(
+	pkt DigestPacket,
+	dec triageDecisionItem,
+	outcome, chID, briefingID, topicID string,
+	inboxID int64,
+	nowISO string,
+) {
 	if e == nil || e.store == nil {
 		return
 	}
-	rawID := firstPositiveInt64(it.EventIDs)
-	if rawEvs, err := e.store.ListDigestRawEvents(it.ID); err == nil && len(rawEvs) > 0 {
-		rawID = rawEvs[0].RawEventID
-	}
+	rawIDs := collectPacketRawEventIDs(pkt)
 	trustVerdict := TrustVerdictTrusted
-	if !it.IsTrusted() {
+	if !pkt.Trusted {
 		trustVerdict = TrustVerdictUntrusted
 	}
-	actorType := cmp.Or(dec.ActorType, ActorTypeLLM)
-	actorID := cmp.Or(dec.ActorID, "triage")
-	if outcome == "stale_rearm" {
-		actorType = ActorTypeSystem
-		actorID = "revision_cas"
-	}
-	_, _ = e.store.RecordEventDecision(EventDecision{
-		RawEventID:   rawID,
-		DigestID:     it.ID,
-		InboxID:      inboxID,
-		TopicID:      topicID,
-		Stage:        DecisionStageTriage,
-		Outcome:      outcome,
-		ActorType:    actorType,
-		ActorID:      actorID,
-		Reason:       dec.TriageNote,
-		TrustVerdict: trustVerdict,
-		ChannelID:    chID,
-	})
-}
-
-func (e *Engine) markTriageCardResolved(it DigestItem, dec triageDecisionItem, chID, nowISO string, st *TriageStatus) {
-	targetStatus := DigestStatusHandled
-	if dec.Action == "noise" {
-		targetStatus = DigestStatusNoise
-	}
-	updated, committed, err := e.store.CommitDigestTriageDecision(it.ID, it.Revision, TriageDigestUpdate{
-		Status:             targetStatus,
-		SuggestedChannel:   chID,
-		Title:              dec.Title,
-		Summary:            dec.Summary,
-		TriageNote:         cmp.Or(dec.TriageNote, "Resolved during triage"),
-		ReviewedEventCount: it.EventCount,
-		ReadSource:         "triage",
-		DispositionReason:  "triage_" + dec.Action,
-		NowISO:             nowISO,
-	})
-	if err != nil {
-		return
-	}
-	if !committed {
-		st.StaleConflictsCount++
-		e.recordTriageDecisionTrace(it, triageDecisionItem{TriageNote: "Concurrent digest update invalidated triage revision"}, "stale_rearm", chID, "", 0)
-		return
-	}
-	_, _ = e.store.SupersedeBriefingBySubject(updated.Category, updated.Subject, updated.ID, nowISO)
-	if dec.Action == "noise" {
-		st.NoiseCount++
-	} else {
-		st.HandledCount++
-	}
-	e.recordTriageDecisionTrace(updated, dec, dec.Action, chID, "", 0)
-	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": dec.Action, "id": it.ID, "item": updated}})
-}
-
-func (e *Engine) stageDirectTriageCard(b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, chID, matchedTopicID string) {
-	if matchedTopicID != "" {
-		pk := chID + "|" + triageTrustKey(it) + "|" + matchedTopicID
-		if _, exists := b.directTopicBatches[pk]; !exists {
-			b.directTopicOrder = append(b.directTopicOrder, pk)
-		}
-		b.directTopicBatches[pk] = append(b.directTopicBatches[pk], resolvedTriageCard{
-			Item:     it,
-			Decision: dec,
-			Channel:  chID,
-			TopicID:  matchedTopicID,
+	if len(rawIDs) == 0 {
+		_, _ = e.store.RecordEventDecision(EventDecision{
+			DigestID:     pkt.ID,
+			BriefingID:   briefingID,
+			TopicID:      topicID,
+			InboxID:      inboxID,
+			RuleID:       dec.RuleID,
+			Stage:        DecisionStageTriage,
+			Outcome:      outcome,
+			ActorType:    cmp.Or(dec.ActorType, ActorTypeSystem),
+			ActorID:      cmp.Or(dec.ActorID, "triage"),
+			Reason:       cmp.Or(dec.Reason, outcome),
+			TrustVerdict: trustVerdict,
+			ChannelID:    chID,
+			CreatedAt:    nowISO,
 		})
 		return
 	}
-	pk := chID + "|" + triageTrustKey(it)
-	if _, exists := b.directBatches[pk]; !exists {
-		b.directBatchOrder = append(b.directBatchOrder, pk)
-	}
-	b.directBatches[pk] = append(b.directBatches[pk], resolvedTriageCard{Item: it, Decision: dec, Channel: chID})
-}
-
-func (e *Engine) stageInvestigateTriageCard(b *triageExecutionBatches, it DigestItem, dec triageDecisionItem, chID, matchedTopicID string) {
-	gk := resolveTriageGroupKey(it, dec, matchedTopicID)
-	pk := chID + "|" + triageTrustKey(it) + "|" + gk
-	if _, exists := b.investigateBatches[pk]; !exists {
-		b.investigateOrder = append(b.investigateOrder, pk)
-	}
-	b.investigateBatches[pk] = append(b.investigateBatches[pk], resolvedTriageCard{
-		Item:     it,
-		Decision: dec,
-		Channel:  chID,
-		TopicID:  matchedTopicID,
-	})
-}
-
-func triageTrustKey(it DigestItem) string {
-	if it.IsTrusted() {
-		return "trusted"
-	}
-	return "untrusted"
-}
-
-func (e *Engine) recordChannelNotifySummary(b *triageExecutionBatches, chID string, group []resolvedTriageCard, dec NotificationDecision, actorType, actorID string, mirrored bool) {
-	sum, ok := b.channelNotifyByChannel[chID]
-	if !ok {
-		sum = &triageChannelNotifySummary{Decision: dec, ActorType: actorType, ActorID: actorID}
-		b.channelNotifyByChannel[chID] = sum
-	}
-	if mirrored {
-		sum.DiscordMirrored = true
-	}
-	if len(dec.Reason) > 0 && sum.Decision.Action == NotifyActionSilent && dec.Action != NotifyActionSilent {
-		sum.Decision = dec
-		sum.ActorType = actorType
-		sum.ActorID = actorID
-	}
-	for _, g := range group {
-		sum.Titles = append(sum.Titles, g.Decision.Title)
-		sum.DigestIDs = append(sum.DigestIDs, g.Item.ID)
+	for _, eid := range rawIDs {
+		_, _ = e.store.RecordEventDecision(EventDecision{
+			RawEventID:   eid,
+			DigestID:     pkt.ID,
+			BriefingID:   briefingID,
+			TopicID:      topicID,
+			InboxID:      inboxID,
+			RuleID:       dec.RuleID,
+			Stage:        DecisionStageTriage,
+			Outcome:      outcome,
+			ActorType:    cmp.Or(dec.ActorType, ActorTypeSystem),
+			ActorID:      cmp.Or(dec.ActorID, "triage"),
+			Reason:       cmp.Or(dec.Reason, outcome),
+			TrustVerdict: trustVerdict,
+			ChannelID:    chID,
+			CreatedAt:    nowISO,
+		})
 	}
 }
 
-func (e *Engine) flushTriageDirectBatches(ctx context.Context, b *triageExecutionBatches, st *TriageStatus) {
-	for _, pk := range b.directTopicOrder {
-		group := b.directTopicBatches[pk]
-		appendedCount, alertDec, actorType, actorID, titles := e.flushDirectTriageTopicBatch(ctx, group, b.mode, b.now, b.nowISO, st)
-		if appendedCount <= 0 {
-			continue
+func collectPacketRawEventIDs(pkt DigestPacket) []int64 {
+	var out []int64
+	seen := make(map[int64]bool, len(pkt.RawEvents))
+	for _, re := range pkt.RawEvents {
+		if re.RawEventID > 0 && !seen[re.RawEventID] {
+			seen[re.RawEventID] = true
+			out = append(out, re.RawEventID)
 		}
-		st.DirectNotifiedCount += appendedCount
-		chID := group[0].Channel
-		loud := alertDec.Action != NotifyActionDrop && !alertDec.Silent
-		if loud {
-			b.loudByChannel[chID] = true
-		}
-		b.notifiedSummaryByChannel[chID] = append(b.notifiedSummaryByChannel[chID], titles...)
-		e.recordChannelNotifySummary(b, chID, group[:min(appendedCount, len(group))], alertDec, actorType, actorID, false)
 	}
-	for _, pk := range b.directBatchOrder {
-		group := b.directBatches[pk]
-		postedCount, mirroredDiscord, alertDec, actorType, actorID := e.emitDirectTriageBriefing(ctx, group, b.mode, b.now, b.nowISO, st)
-		if postedCount <= 0 {
-			continue
-		}
-		st.DirectNotifiedCount += postedCount
-		chID := group[0].Channel
-		if mirroredDiscord {
-			b.discordMirroredByChannel[chID] = true
-		}
-		loud := alertDec.Action != NotifyActionDrop && !alertDec.Silent
-		if loud {
-			b.loudByChannel[chID] = true
-		}
-		for _, g := range group {
-			b.notifiedSummaryByChannel[chID] = append(b.notifiedSummaryByChannel[chID], g.Decision.Title)
-		}
-		e.recordChannelNotifySummary(b, chID, group[:min(postedCount, len(group))], alertDec, actorType, actorID, mirroredDiscord)
+	if pkt.LatestEventID > 0 && !seen[pkt.LatestEventID] {
+		out = append(out, pkt.LatestEventID)
 	}
+	slices.Sort(out)
+	return out
 }
 
-func (e *Engine) flushTriageInvestigateBatches(ctx context.Context, b *triageExecutionBatches, st *TriageStatus) {
-	enqueuedAny := false
-	for _, pk := range b.investigateOrder {
-		if invCount := e.enqueueInvestigateTriageGroup(ctx, b.investigateBatches[pk], b.now, b.nowISO, st); invCount > 0 {
-			st.InvestigatedCount += invCount
-			enqueuedAny = true
+func derivePacketGroupLabel(pkt DigestPacket) string {
+	switch strings.ToLower(strings.TrimSpace(pkt.Category)) {
+	case "github":
+		if pkt.Repo != "" {
+			return "GitHub · " + pkt.Repo
 		}
-	}
-	if enqueuedAny {
-		e.notify()
-	}
-}
-
-func triageGroupHasUrgentCard(group []resolvedTriageCard) bool {
-	for _, g := range group {
-		sev := strings.ToLower(strings.TrimSpace(g.Item.Severity))
-		if sev == "error" || sev == "critical" {
-			return true
-		}
-	}
-	return false
-}
-
-func buildTriageBriefingItemsAndContent(group []resolvedTriageCard, chID, mode string, trusted bool) (header, body string, widgetItems []map[string]any) {
-	widgetItems = make([]map[string]any, 0, len(group))
-	for _, g := range group {
-		title := cmp.Or(strings.TrimSpace(g.Decision.Title), g.Item.Title)
-		summary := cmp.Or(strings.TrimSpace(g.Decision.Summary), g.Item.Summary)
-		groupKey, groupLabel, urgency := deriveBriefingGroupMeta(g.Item, g.Decision)
-		itemTarget, sourceTarget := deriveDigestIgnorePreviewTargets(g.Item)
-		entry := map[string]any{
-			"digest_id":            g.Item.ID,
-			"category":             g.Item.Category,
-			"severity":             g.Item.Severity,
-			"subject":              g.Item.Subject,
-			"title":                title,
-			"summary":              summary,
-			"status":               "open",
-			"channel_id":           chID,
-			"topic_id":             "",
-			"group_key":            groupKey,
-			"group_label":          groupLabel,
-			"urgency":              urgency,
-			"priority_score":       g.Item.PriorityScore,
-			"priority_reason":      g.Item.PriorityReason,
-			"live_status":          g.Item.LiveStatus,
-			"ignore_source_target": sourceTarget,
-			"ignore_stream_target": g.Item.IgnoreStreamTarget,
-		}
-		if itemTarget != "" {
-			entry["ignore_item_target"] = itemTarget
-		}
-		if extLinks := fallbackDigestLinks(g.Item); len(extLinks) > 0 {
-			entry["external_links"] = extLinks
-		}
-		widgetItems = append(widgetItems, entry)
-	}
-	header, body = formatTriageBriefingText(widgetItems, mode, trusted)
-	return header, body, widgetItems
-}
-
-func formatTriageBriefingText(items []map[string]any, mode string, trusted bool) (header, body string) {
-	var actionLines []string
-	groupOrder := make([]string, 0, len(items))
-	groupLabels := make(map[string]string)
-	groupLines := make(map[string][]string)
-	for _, entry := range items {
-		cat := cmp.Or(strings.TrimSpace(strVal(entry["category"])), "other")
-		title := cmp.Or(strings.TrimSpace(strVal(entry["title"])), "Event Update")
-		summary := strings.TrimSpace(strVal(entry["summary"]))
-		line := fmt.Sprintf("- **[%s]** %s — %s", cat, title, truncateText(summary, 180))
-		urgency := strings.ToLower(strings.TrimSpace(strVal(entry["urgency"])))
-		sev := strings.ToLower(strings.TrimSpace(strVal(entry["severity"])))
-		if len(items) <= 2 || urgency == "action" || sev == "warn" || sev == "error" || sev == "critical" {
-			actionLines = append(actionLines, line)
-			continue
-		}
-		gk := cmp.Or(strings.TrimSpace(strVal(entry["group_key"])), cat)
-		gl := cmp.Or(strings.TrimSpace(strVal(entry["group_label"])), cat)
-		if _, ok := groupLines[gk]; !ok {
-			groupOrder = append(groupOrder, gk)
-			groupLabels[gk] = gl
-		}
-		groupLines[gk] = append(groupLines[gk], line)
-	}
-	var sections []string
-	if len(actionLines) > 0 {
-		if len(groupOrder) > 0 {
-			sections = append(sections, "**Action Needed**\n"+strings.Join(actionLines, "\n"))
-		} else {
-			sections = append(sections, strings.Join(actionLines, "\n"))
-		}
-	}
-	for _, gk := range groupOrder {
-		sections = append(sections, fmt.Sprintf("**%s (%d)**\n%s", groupLabels[gk], len(groupLines[gk]), strings.Join(groupLines[gk], "\n")))
-	}
-	body = strings.Join(sections, "\n\n")
-	if !trusted {
-		body = wrapUntrustedEventData(body)
-	}
-	header = "Triage Briefing"
-	if mode == "briefing" {
-		header = "Scheduled Triage Briefing"
-	}
-	return header, body
-}
-
-func extractTriageBriefingItems(dataMap map[string]any) []map[string]any {
-	switch raw := dataMap["items"].(type) {
-	case []map[string]any:
-		return slices.Clone(raw)
-	case []any:
-		out := make([]map[string]any, 0, len(raw))
-		for _, el := range raw {
-			if m, ok := el.(map[string]any); ok {
-				out = append(out, m)
+		return "GitHub"
+	case "slack":
+		for _, b := range pkt.Bindings {
+			if b.Provider == "slack" && b.ChannelName != "" {
+				return "Slack · #" + strings.TrimPrefix(b.ChannelName, "#")
 			}
 		}
-		return out
+		return "Slack"
+	case "mail":
+		return "Mail"
+	case "calendar":
+		return "Calendar"
+	case "agent":
+		return "Agent Sessions"
 	default:
-		return nil
+		return cmp.Or(pkt.Category, "Other")
 	}
-}
-
-func (e *Engine) commitDirectTriageGroup(group []resolvedTriageCard, chID string, now time.Time, nowISO string, st *TriageStatus) []resolvedTriageCard {
-	var committedGroup []resolvedTriageCard
-	for _, g := range group {
-		groupKey, groupLabel, urgency := deriveBriefingGroupMeta(g.Item, g.Decision)
-		briefLine := cmp.Or(strings.TrimSpace(g.Decision.BriefLine), strings.TrimSpace(g.Decision.Title), g.Item.Title)
-		suggestedAction := strings.TrimSpace(g.Decision.SuggestedAction)
-		briefState := "active"
-		if suggestedAction != "" {
-			briefState = "proactive_ready"
-		}
-		nextCheckAt := customNextCheckAtOrDefault(now, 0, briefState, g.Decision.NextCheckMinutes)
-		isAction := urgency == "action" || isDigestItemBriefingAction(DigestItem{Severity: g.Item.Severity, BriefingUrgency: urgency})
-		var expiresAt, expiryCond string
-		if !isAction {
-			expiresAt = resolveNewBriefingFYIExpiry(normalizeBriefingCategory(g.Item), now, "", g.Decision.TTLHours)
-			expiryCond = truncateText(strings.TrimSpace(g.Decision.ExpiryCondition), 120)
-		}
-		liveStatus := strings.TrimSpace(g.Decision.LiveStatus)
-		if liveStatus == "" && isAction {
-			liveStatus = "Needs decision"
-		}
-		score := g.Decision.PriorityScore
-		if score <= 0 {
-			score = fallbackPriorityScoreForItem(g.Item, urgency)
-		}
-		updated, committed, cErr := e.store.CommitDigestTriageDecision(g.Item.ID, g.Item.Revision, TriageDigestUpdate{
-			Status:                  DigestStatusNotified,
-			SuggestedChannel:        chID,
-			EscalatedChannel:        chID,
-			Title:                   g.Decision.Title,
-			Summary:                 g.Decision.Summary,
-			TriageNote:              cmp.Or(g.Decision.TriageNote, "Surfaced in Triage Briefing"),
-			BriefingGroupKey:        groupKey,
-			BriefingGroupLabel:      groupLabel,
-			BriefingUrgency:         urgency,
-			BriefingExpiresAt:       expiresAt,
-			BriefingExpiryCondition: expiryCond,
-			ClearBriefingExpiry:     isAction,
-			BriefingLine:            briefLine,
-			BriefingSuggestedAction: suggestedAction,
-			BriefingNextCheckAt:     nextCheckAt,
-			BriefingState:           briefState,
-			PriorityScore:           &score,
-			PriorityReason:          g.Decision.PriorityReason,
-			LiveStatus:              liveStatus,
-			WatchCondition:          g.Decision.WatchCondition,
-			WatchMaxChecks:          g.Decision.WatchMaxChecks,
-			ReviewedEventCount:      g.Item.EventCount,
-			ReadSource:              "triage",
-			DispositionReason:       "triage_direct_notify",
-			NowISO:                  nowISO,
-		})
-		if cErr != nil {
-			continue
-		}
-		if !committed {
-			st.StaleConflictsCount++
-			e.recordTriageDecisionTrace(g.Item, triageDecisionItem{TriageNote: "Concurrent digest update invalidated triage revision"}, "stale_rearm", chID, "", 0)
-			continue
-		}
-		_, _ = e.store.SupersedeBriefingBySubject(updated.Category, updated.Subject, updated.ID, nowISO)
-		g.Item = updated
-		committedGroup = append(committedGroup, g)
-	}
-	return committedGroup
-}
-
-func (e *Engine) emitDirectTriageBriefing(ctx context.Context, group []resolvedTriageCard, mode string, now time.Time, nowISO string, st *TriageStatus) (int, bool, NotificationDecision, string, string) {
-	if len(group) == 0 {
-		return 0, false, NotificationDecision{}, "", ""
-	}
-	chID := normalizeDigestChannel(group[0].Channel)
-	committedGroup := e.commitDirectTriageGroup(group, chID, now, nowISO, st)
-	if len(committedGroup) == 0 {
-		return 0, false, NotificationDecision{}, "", ""
-	}
-	e.PruneLiveBriefingBoard(now)
-	trusted := committedGroup[0].Item.IsTrusted()
-	hasUrgent := triageGroupHasUrgentCard(committedGroup)
-
-	header, body, widgetItems := buildTriageBriefingItemsAndContent(committedGroup, chID, mode, trusted)
-
-	var posted Message
-	if hasUrgent {
-		widget := WidgetPayload{
-			Kind:  "triage_briefing",
-			Title: header,
-			Data: map[string]any{
-				"trusted":    trusted,
-				"mode":       mode,
-				"channel_id": chID,
-				"items":      widgetItems,
-			},
-		}
-		var err error
-		posted, _, err = e.PostDirectChannelNotice(ctx, DirectChannelNoticeInput{
-			ChannelID:  chID,
-			Title:      header,
-			Body:       body,
-			Source:     "triage",
-			Widgets:    []WidgetPayload{widget},
-			SkipOutbox: true,
-		})
-		if err != nil {
-			return 0, false, NotificationDecision{}, "", ""
-		}
-	}
-	digestIDs := make([]string, 0, len(committedGroup))
-	for _, g := range committedGroup {
-		digestIDs = append(digestIDs, g.Item.ID)
-		if posted.ID > 0 {
-			_, _ = e.store.UpdateDigestItemTriage(g.Item.ID, TriageDigestUpdate{
-				Status:            DigestStatusNotified,
-				SuggestedChannel:  chID,
-				EscalatedChannel:  chID,
-				BriefingMessageID: posted.ID,
-				NowISO:            nowISO,
-			})
-		}
-		e.recordTriageDecisionTrace(g.Item, g.Decision, "direct_notify", chID, "", 0)
-		e.publishEvent(StreamEvent{Type: "digest_updated", ChannelID: chID, Data: map[string]any{"action": "notified", "id": g.Item.ID, "item": g.Item}})
-	}
-	e.publishEvent(StreamEvent{Type: "attention_updated", ChannelID: chID, Data: map[string]any{"kind": "triage_briefing", "count": len(committedGroup)}})
-
-	cfg := e.Config()
-	alertDec, actorType, actorID := e.resolveTriageBriefingDeliveryWithGate(ctx, cfg, chID, mode, header, body, hasUrgent, now, committedGroup)
-	e.recordNotifyDecisionTrace(nil, digestIDs, "", chID, string(alertDec.Action), actorType, actorID, alertDec.Reason)
-
-	var mirrored bool
-	if posted.ID > 0 {
-		mirrored, _ = e.mirrorTriageBriefingToDiscordWithDecision(ctx, cfg, posted, alertDec)
-	} else {
-		mirrored, _ = e.deliverTriageBriefingToDiscordDirect(ctx, cfg, chID, header, body, widgetItems, alertDec)
-	}
-	return len(committedGroup), mirrored, alertDec, actorType, actorID
-}
-
-func (e *Engine) collectGroupTriggerEventIDs(group []resolvedTriageCard) []int64 {
-	var triggerEventIDs []int64
-	seenEvIDs := make(map[int64]bool)
-	for _, g := range group {
-		if rawEvs, rErr := e.store.ListDigestRawEvents(g.Item.ID); rErr == nil && len(rawEvs) > 0 {
-			for _, re := range rawEvs {
-				if re.RawEventID > 0 && !seenEvIDs[re.RawEventID] {
-					seenEvIDs[re.RawEventID] = true
-					triggerEventIDs = append(triggerEventIDs, re.RawEventID)
-				}
-			}
-		} else {
-			for _, id := range g.Item.EventIDs {
-				if id > 0 && !seenEvIDs[id] {
-					seenEvIDs[id] = true
-					triggerEventIDs = append(triggerEventIDs, id)
-				}
-			}
-		}
-	}
-	return triggerEventIDs
-}
-
-func resolveInvestigateDecisionAndPrompt(group []resolvedTriageCard, baseDecision, details, chID string) (string, string) {
-	allSilent := baseDecision != "escalate"
-	for _, g := range group {
-		if !g.Decision.Silent {
-			allSilent = false
-			break
-		}
-	}
-	if allSilent {
-		prompt := fmt.Sprintf(
-			"Silent Triage Pre-Check (%d item%s):\n%s\n\nComplete 1-2 read-only checks silently. "+
-				"If nothing requires user awareness or action, call `topic_resolve(status=\"done\", reason=\"...\")` and reply exact `NO_REPLY`. Otherwise summarize findings in #%s (1-line headline <=80 chars + <=3 short bullets) and offer 1-tap next actions via `render_card` (`choices`) or `render_a2ui`.",
-			len(group), pluralS(len(group)), details, chID,
-		)
-		return "quiet_prep", prompt
-	}
-	prompt := fmt.Sprintf(
-		"Triage Investigation (%d item%s):\n%s\n\nComplete brief read-only checks (1-2 targeted calls max; use conversation read tools for messaging events) to verify current status and root cause. "+
-			"If already resolved or answered, call `topic_resolve(status=\"done\", reason=\"...\")` and give a 1-line summary. Otherwise summarize findings in #%s (1-line headline <=80 chars + <=3 short bullets) and offer 1-tap next actions via `render_card` (`choices`) or `render_a2ui`.",
-		len(group), pluralS(len(group)), details, chID,
-	)
-	return baseDecision, prompt
-}
-
-func (e *Engine) enqueueInvestigateTriageGroup(_ context.Context, group []resolvedTriageCard, now time.Time, nowISO string, st *TriageStatus) int {
-	if len(group) == 0 {
-		return 0
-	}
-	ch, topicID, firstTitle, ok := e.ensureInvestigateTarget(group[0])
-	if !ok {
-		return 0
-	}
-	var committedGroup []resolvedTriageCard
-	for _, g := range group {
-		invScore := g.Decision.PriorityScore
-		if invScore <= 0 {
-			invScore = fallbackPriorityScoreForItem(g.Item, "action")
-		}
-		updated, committed, cErr := e.store.CommitDigestTriageDecision(g.Item.ID, g.Item.Revision, TriageDigestUpdate{
-			Status:             DigestStatusInvestigating,
-			SuggestedChannel:   ch.ID,
-			EscalatedChannel:   ch.ID,
-			EscalatedTopicID:   topicID,
-			Title:              g.Decision.Title,
-			Summary:            g.Decision.Summary,
-			TriageNote:         cmp.Or(g.Decision.TriageNote, "Escalated for investigation"),
-			PriorityScore:      &invScore,
-			PriorityReason:     g.Decision.PriorityReason,
-			LiveStatus:         cmp.Or(strings.TrimSpace(g.Decision.LiveStatus), "Investigating"),
-			ReviewedEventCount: g.Item.EventCount,
-			ReadSource:         "triage",
-			DispositionReason:  "triage_investigate",
-			NowISO:             nowISO,
-		})
-		if cErr != nil {
-			continue
-		}
-		if !committed {
-			st.StaleConflictsCount++
-			e.recordTriageDecisionTrace(g.Item, triageDecisionItem{TriageNote: "Concurrent digest update invalidated triage revision"}, "stale_rearm", ch.ID, topicID, 0)
-			continue
-		}
-		_, _ = e.store.SupersedeBriefingBySubject(updated.Category, updated.Subject, updated.ID, nowISO)
-		_ = e.store.LinkBriefingTopic(updated.ID, topicID)
-		g.Item = updated
-		committedGroup = append(committedGroup, g)
-	}
-	if len(committedGroup) == 0 {
-		return 0
-	}
-	trusted, baseDecision, details, allBindings := e.collectInvestigateGroupPrompt(topicID, committedGroup)
-	decision, prompt := resolveInvestigateDecisionAndPrompt(committedGroup, baseDecision, details, ch.ID)
-	triggerEventIDs := e.collectGroupTriggerEventIDs(committedGroup)
-
-	dedupe := fmt.Sprintf("triage:%s:%d", committedGroup[0].Item.ID, now.UTC().UnixNano())
-	payload := map[string]any{
-		"event_count":        len(committedGroup),
-		"decision":           decision,
-		"triage_investigate": true,
-		"trigger_source":     "digest_triage",
-		"trigger_actor":      cmp.Or(committedGroup[0].Decision.ActorType, ActorTypeLLM),
-		"trigger_digest_id":  committedGroup[0].Item.ID,
-		"prompt":             prompt,
-		"topic_title":        truncateText(firstTitle, 64),
-		"topic_summary":      truncateText(cmp.Or(committedGroup[0].Decision.Summary, committedGroup[0].Item.Summary), 160),
-	}
-	if len(triggerEventIDs) > 0 {
-		payload["trigger_event_ids"] = triggerEventIDs
-	}
-	var untrustedRefs []UntrustedEventRef
-	if !trusted {
-		for _, g := range committedGroup {
-			if !g.Item.IsTrusted() {
-				untrustedRefs = append(untrustedRefs, g.Item.EffectiveUntrustedEvents()...)
-			}
-		}
-	}
-	setPayloadEventTrust(payload, trusted, untrustedRefs)
-	attachSplitBindingsToPayload(payload, allBindings)
-	inboxEv, ins, qErr := e.store.EnqueueInboxTopic(ch.ID, topicID, "event_batch", dedupe, payload, "")
-	if qErr != nil || !ins {
-		return 0
-	}
-	e.recordInvestigatedGroupItems(ch.ID, topicID, inboxEv.ID, committedGroup)
-	return len(committedGroup)
 }
