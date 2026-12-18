@@ -71,14 +71,6 @@ export function reorderTriageRules(ids: string[]) {
   });
 }
 
-export function resetBuiltinTriageRules() {
-  return api<{ ok?: boolean; rules: TriageRule[] }>(
-    'POST',
-    '/v1/assistant/triage/rules/reset-builtins',
-    {}
-  );
-}
-
 export function deleteTriageRule(id: string) {
   return api<{ ok?: boolean }>('DELETE', `/v1/assistant/triage/rules/${encodeURIComponent(id)}`);
 }

@@ -1367,6 +1367,7 @@ func TestCronTimersDelegationLifecycleAndVaultGit(t *testing.T) {
 			"last_assistant": "Ready to run tests",
 		},
 	})
+	eng.RunTriageSweep(t.Context(), time.Now().UTC(), TriageSweepOptions{Mode: "sweep", Force: true})
 
 	var foundWatchEvent bool
 	for range 10 {
@@ -3150,7 +3151,7 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 		t.Fatalf("expected explicit fleet_watch_agent to preserve events with ExplicitEvents=true, got %+v", wExp)
 	}
 
-	// Incoming agent.watch on ongoing origTopic routes through Digest -> Stage 0 Triage into origTopic.
+	// Incoming agent.watch on ongoing origTopic routes through Digest -> Triage into origTopic.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		ID:          42,
 		Type:        "agent.watch",
@@ -3168,6 +3169,7 @@ func TestAgentWatchRoutesBackToOriginatingTopic(t *testing.T) {
 			"new_state":      "idle",
 		},
 	})
+	eng.RunTriageSweep(t.Context(), time.Now().UTC(), TriageSweepOptions{Mode: "sweep", Force: true})
 
 	inbox, err := eng.Store().ListInbox("queued", 10)
 	if err != nil || len(inbox) == 0 {
@@ -3642,6 +3644,43 @@ func TestAgentWatchEphemeralAndSilentNoReply(t *testing.T) {
 			_, _ = w.Write([]byte(`{"answers":{"needs_frontier":{"type":"noul","noul":0.1}}}`))
 		case "/chat/completions":
 			bodyBytes, _ := io.ReadAll(r.Body)
+			var req struct {
+				Stream   bool `json:"stream"`
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.Unmarshal(bodyBytes, &req)
+			if !req.Stream {
+				var payload struct {
+					Packets []map[string]any `json:"packets"`
+				}
+				for _, m := range req.Messages {
+					if m.Role == "user" {
+						_ = json.Unmarshal([]byte(m.Content), &payload)
+					}
+				}
+				if len(payload.Packets) > 0 {
+					decs := make([]map[string]any, 0, len(payload.Packets))
+					for _, p := range payload.Packets {
+						decs = append(decs, map[string]any{
+							"digest_id":        strVal(p["digest_id"]),
+							"action":           "escalate_topic",
+							"notify_mode":      "urgent",
+							"channel":          "general",
+							"matched_topic_id": strVal(p["active_topic_id"]),
+							"headline":         strVal(p["subject"]),
+						})
+					}
+					rawDecs, _ := json.Marshal(map[string]any{"decisions": decs})
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []map[string]any{{"message": map[string]any{"content": string(rawDecs)}}},
+					})
+					return
+				}
+			}
 			sawPrompt.Store(string(bodyBytes))
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"NO\"}}]}\n\n"))
@@ -3815,6 +3854,7 @@ func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
 			"next_step":      "Deploy to staging.",
 		},
 	})
+	eng.RunTriageSweep(t.Context(), time.Now().UTC(), TriageSweepOptions{Mode: "sweep", Force: true})
 
 	inbox, err := eng.Store().ListInbox("queued", 20)
 	if err != nil || len(inbox) != 1 {
@@ -3841,6 +3881,7 @@ func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
 			"new_state":  "idle",
 		},
 	})
+	eng.RunTriageSweep(t.Context(), time.Now().UTC(), TriageSweepOptions{Mode: "sweep", Force: true})
 	inbox, _ = eng.Store().ListInbox("queued", 20)
 	if len(inbox) != 2 || inbox[0].Source != "event" {
 		t.Fatalf("expected single-path untrusted agent.watch to route via Triage without ingress drop, got %d items: %+v", len(inbox), inbox)
@@ -3861,6 +3902,7 @@ func TestHandleBusEventHandoffRoutingAndIdleSuppression(t *testing.T) {
 			"new_state":      "waiting_question",
 		},
 	})
+	eng.RunTriageSweep(t.Context(), time.Now().UTC(), TriageSweepOptions{Mode: "sweep", Force: true})
 	inbox, _ = eng.Store().ListInbox("queued", 20)
 	if len(inbox) != 3 || inbox[0].Source != "agent_watch" || inbox[2].Source != "agent_handoff" {
 		t.Fatalf("expected trusted waiting_question agent_watch turn, got %+v", inbox)

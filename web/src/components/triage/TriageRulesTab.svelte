@@ -10,7 +10,6 @@
     fetchTriageRules,
     fetchTriageSuggestions,
     reorderTriageRules,
-    resetBuiltinTriageRules,
     simulateTriageRule,
     upsertTriageRule,
   } from "../../lib/triageRulesApi";
@@ -39,7 +38,7 @@
 
   let { refreshNonce = 0, onNavigate }: Props = $props();
 
-  type RuleFilter = "all" | "builtin" | "user" | "temporary";
+  type RuleFilter = "all" | "user" | "agent" | "temporary";
 
   let rules = $state<TriageRule[]>([]);
   let suggestions = $state<TriageRuleSuggestion[]>([]);
@@ -54,12 +53,12 @@
   let initialized = false;
 
   const filteredRules = $derived.by(() => {
-    if (filter === "builtin") {
-      return rules.filter((r) => r.origin === "builtin");
+    if (filter === "agent") {
+      return rules.filter((r) => r.origin === "agent");
     }
 
     if (filter === "user") {
-      return rules.filter((r) => r.origin !== "builtin");
+      return rules.filter((r) => r.origin !== "agent");
     }
 
     if (filter === "temporary") {
@@ -71,8 +70,8 @@
 
   const filterItems = $derived([
     { id: "all" as const, label: "All", count: rules.length },
-    { id: "builtin" as const, label: "Built-in", count: rules.filter((r) => r.origin === "builtin").length },
-    { id: "user" as const, label: "User", count: rules.filter((r) => r.origin !== "builtin").length },
+    { id: "user" as const, label: "User", count: rules.filter((r) => r.origin !== "agent").length },
+    { id: "agent" as const, label: "Agent", count: rules.filter((r) => r.origin === "agent").length },
     { id: "temporary" as const, label: "Temporary", count: rules.filter((r) => Boolean(r.expires_at)).length },
   ]);
 
@@ -154,7 +153,7 @@
   async function removeRule(rule: TriageRule) {
     const ok = await appStore.confirmDialog(
       "Delete Triage Rule",
-      `Delete "${rule.name}"? Built-in rules can be restored later with Reset Built-ins.`,
+      `Delete "${rule.name}"?`,
       "Delete Rule",
       true,
     );
@@ -169,31 +168,6 @@
       await deleteTriageRule(rule.id);
       await loadAll();
       appStore.toast("Rule deleted", "ok");
-    } catch (err) {
-      appStore.toast(readErrorMessage(err), "error");
-    } finally {
-      busyId = "";
-    }
-  }
-
-  async function resetBuiltins() {
-    const ok = await appStore.confirmDialog(
-      "Reset Built-in Rules",
-      "Restore default built-in rules? Custom user rules remain unchanged.",
-      "Reset Built-ins",
-      false,
-    );
-
-    if (!ok) {
-      return;
-    }
-
-    busyId = "__reset";
-
-    try {
-      const res = await resetBuiltinTriageRules();
-      rules = res.rules;
-      appStore.toast("Built-in triage rules restored", "ok");
     } catch (err) {
       appStore.toast(readErrorMessage(err), "error");
     } finally {
@@ -322,9 +296,6 @@
     />
 
     <div class="flex flex-wrap items-center gap-1.5">
-      <button type="button" class="btn btn-sm" disabled={busyId === "__reset"} onclick={() => void resetBuiltins()}>
-        Reset Built-ins
-      </button>
       <button type="button" class="btn btn-sm btn-primary" onclick={() => openNewRule()}>
         + New Rule
       </button>
@@ -334,7 +305,12 @@
   {#if loading}
     <EmptyState title="Loading triage rules…" />
   {:else if filteredRules.length === 0}
-    <EmptyState title="No triage rules match this filter." description="Built-in and user rules run deterministically (0 LLM tokens) before Stage 2 LLM reasoning." />
+    <EmptyState
+      title={rules.length === 0 ? "No triage rules configured." : "No triage rules match this filter."}
+      description={rules.length === 0
+        ? "All packets flow through Stage 2 Triage unless you or your assistant add an opt-in Stage 0 rule."
+        : "Opt-in user and agent rules run deterministically (0 LLM tokens) before Stage 2 Triage."}
+    />
   {:else}
     <div class={TABLE_WRAP_CLS}>
       <table class={TABLE_CLS}>
@@ -373,7 +349,7 @@
                 <div class="flex flex-col gap-1 min-w-0">
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="font-semibold text-text">{rule.name}</span>
-                    <Badge text={rule.origin === "builtin" ? "built-in" : "user"} variant={rule.origin === "builtin" ? "info" : "neutral"} />
+                    <Badge text={rule.origin === "agent" ? "agent" : "user"} variant={rule.origin === "agent" ? "info" : "neutral"} />
                     {#if rule.expires_at}
                       <Badge text={`expires ${relTime(rule.expires_at)}`} variant="warn" />
                     {/if}

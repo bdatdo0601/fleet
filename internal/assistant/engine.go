@@ -465,6 +465,15 @@ func (e *Engine) Close() error {
 	return nil
 }
 
+func (e *Engine) isRunning() bool {
+	if e == nil {
+		return false
+	}
+	e.cfgMu.RLock()
+	defer e.cfgMu.RUnlock()
+	return e.cancel != nil && !e.stopped
+}
+
 func (e *Engine) isStopping() bool {
 	if e == nil {
 		return false

@@ -167,6 +167,7 @@ func TestUntrustedOriginHandoffAndWatchRunAsUntrustedEventTurn(t *testing.T) {
 			ID: id, Type: "agent.handoff", Severity: "info", Source: "agents",
 			Actor: sid, Subject: sid, ChannelHint: "general", Payload: handoffPayload(extra),
 		})
+		eng.RunTriageSweep(t.Context(), time.Now().UTC(), TriageSweepOptions{Mode: "sweep", Force: true})
 	}
 	handoff(201, nil)                                     // missing field -> untrusted
 	handoff(202, map[string]any{"origin_trusted": false}) // explicit untrusted
@@ -176,6 +177,7 @@ func TestUntrustedOriginHandoffAndWatchRunAsUntrustedEventTurn(t *testing.T) {
 		Actor: sid, Subject: sid, ChannelHint: "general",
 		Payload: map[string]any{"session_id": sid, "new_state": "waiting_question", "origin_trusted": false},
 	})
+	eng.RunTriageSweep(t.Context(), time.Now().UTC(), TriageSweepOptions{Mode: "sweep", Force: true})
 
 	inbox, err := eng.Store().ListInbox("queued", 20)
 	if err != nil || len(inbox) != 4 {

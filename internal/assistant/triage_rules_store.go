@@ -115,7 +115,7 @@ func (s *Store) UpsertTriageRule(rule TriageRule) (TriageRule, error) {
 	if !validTriageRuleAction(rule.Action) {
 		return TriageRule{}, newErr(fmt.Sprintf("unsupported triage action %q", rule.Action), http.StatusBadRequest)
 	}
-	if rule.Origin != TriageRuleOriginBuiltin {
+	if rule.Origin != TriageRuleOriginAgent {
 		rule.Origin = TriageRuleOriginUser
 	}
 	if rule.ID == "" {
@@ -224,47 +224,6 @@ func (s *Store) ReorderTriageRules(orderedIDs []string) error {
 		pos += 10
 	}
 	return tx.Commit()
-}
-
-// ResetBuiltinTriageRules restores all built-in rules to their defaults while keeping user rules.
-func (s *Store) ResetBuiltinTriageRules() ([]TriageRule, error) {
-	if s == nil || s.db == nil {
-		return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := registry.NowISO()
-	if _, err := s.db.Exec(`DELETE FROM assistant_triage_rules WHERE origin = ?`, TriageRuleOriginBuiltin); err != nil {
-		return nil, err
-	}
-	for _, seed := range builtinTriageRuleSeeds {
-		paramsRaw, err := json.Marshal(seed.ActionParams)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := s.db.Exec(
-			`INSERT OR REPLACE INTO assistant_triage_rules(
-				id, position, name, enabled, origin, match_expr, action, action_params_json, reason, expires_at, hit_count, last_hit_at, created_at, updated_at
-			) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, '', 0, '', ?, ?)`,
-			seed.ID, seed.Position, seed.Name, TriageRuleOriginBuiltin, seed.MatchExpr, seed.Action, string(paramsRaw), seed.Reason, now, now,
-		); err != nil {
-			return nil, err
-		}
-	}
-	rows, err := s.db.Query(`SELECT ` + triageRuleSelectCols + ` FROM assistant_triage_rules ORDER BY position ASC, id ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	out := make([]TriageRule, 0)
-	for rows.Next() {
-		r, err := scanTriageRule(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
 }
 
 // RecordTriageRuleHit increments hit_count and stamps last_hit_at for matched rules.

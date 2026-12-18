@@ -46,6 +46,22 @@ func TestOpsEventAutoResolutionForAgentsGitHubAndInfra(t *testing.T) {
 		t.Fatal("expected waitingAlerted cleared on working transition")
 	}
 
+	// Opt-in Stage 0 recovery rule resolves matching active briefings and linked topics.
+	if _, err := eng.store.UpsertTriageRule(TriageRule{
+		ID:        "optin-recovery-resolves",
+		Position:  10,
+		Name:      "Recovery Auto-Resolves Briefing",
+		Enabled:   true,
+		Origin:    TriageRuleOriginUser,
+		MatchExpr: `has_active_briefing && type in ["github.ci.succeeded", "github.pr.merged", "infra.device_recovered"]`,
+		Action:    TriageRuleActionResolveBriefing,
+		ActionParams: TriageRuleActionParams{
+			ResolutionReason: "Recovered upstream.",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// 2. GitHub CI failure briefing + linked topic resolve via Triage when github.ci.succeeded arrives.
 	topCI, _ := eng.store.CreateTopic(Topic{
 		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch,
@@ -68,8 +84,12 @@ func TestOpsEventAutoResolutionForAgentsGitHubAndInfra(t *testing.T) {
 	if gotCI.Status != TopicStatusDone || gotCI.NeedsUser {
 		t.Fatalf("expected CI topic resolved on github.ci.succeeded triage, got %+v", gotCI)
 	}
-	if openCnt := eng.store.CountActiveBriefingItems(""); openCnt != 0 {
-		t.Fatalf("expected open CI failure briefing resolved on ci.succeeded, got %d remaining", openCnt)
+	gotBrCI, _ := eng.store.GetBriefingItem("br-ci-main")
+	if gotBrCI == nil || gotBrCI.State != BriefingStateResolved {
+		t.Fatalf("expected CI briefing br-ci-main resolved on ci.succeeded, got %+v", gotBrCI)
+	}
+	if openCnt := eng.store.CountActiveBriefingItems("work"); openCnt != 0 {
+		t.Fatalf("expected open #work CI failure briefing resolved on ci.succeeded, got %d remaining", openCnt)
 	}
 
 	// 3. GitHub PR briefing + linked topic resolve on github.pr.merged.

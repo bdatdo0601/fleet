@@ -26,7 +26,10 @@ func runOnceMetaMigration(db *sql.DB, metaKey string, fn func() error) error {
 	return err
 }
 
-const metaKeySchemaV3TriageSplit = "schema_v3_triage_briefing_split"
+const (
+	metaKeySchemaV3TriageSplit     = "schema_v3_triage_briefing_split"
+	metaKeyClearBuiltinTriageRules = "clear_builtin_triage_rules_v1"
+)
 
 const triageAndBriefingSchema = `
 CREATE TABLE IF NOT EXISTS assistant_digests (
@@ -215,14 +218,17 @@ func migrateV3TriageBriefingReset(db *sql.DB) error {
 		if _, err := db.Exec(triageAndBriefingSchema); err != nil {
 			return err
 		}
-		return seedBuiltinTriageRulesDB(db, registry.NowISO())
+		return nil
 	}); err != nil {
 		return err
 	}
 	if _, err := db.Exec(triageAndBriefingSchema); err != nil {
 		return err
 	}
-	if err := ensureBuiltinTriageRulesSeededDB(db); err != nil {
+	if err := runOnceMetaMigration(db, metaKeyClearBuiltinTriageRules, func() error {
+		_, err := db.Exec(`DELETE FROM assistant_triage_rules WHERE origin = 'builtin' OR id LIKE 'builtin-%'`)
+		return err
+	}); err != nil {
 		return err
 	}
 	return runOnceMetaMigration(db, metaKeyCleanHarnessTopicModels, func() error {

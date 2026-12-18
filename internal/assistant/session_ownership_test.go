@@ -274,6 +274,7 @@ func TestPolicy2SessionEventRoutingAndRegressions(t *testing.T) {
 			ID: int64(2100 + i), Type: evType, Severity: "warn", Source: "agents", Subject: sid, ChannelHint: ch.ID,
 			Title: evType + " for " + sid, Summary: "Needs attention", Payload: payload,
 		})
+		eng.RunTriageSweep(t.Context(), time.Now().UTC(), TriageSweepOptions{Mode: "sweep", Force: true})
 		owner, _ := eng.store.GetSessionOwner(sid)
 		if owner == nil || owner.OwnerKind != SessionOwnerKindBriefing {
 			t.Fatalf("%s on unowned session expected briefing owner, got %+v", evType, owner)
@@ -297,6 +298,7 @@ func TestPolicy2SessionEventRoutingAndRegressions(t *testing.T) {
 		ID: 2201, Type: "agent.handoff", Severity: "info", Source: "agents", Subject: "mac:claude:owned-1", ChannelHint: ch.ID,
 		Payload: map[string]any{"origin_trusted": true, "session_id": "mac:claude:owned-1", "status": "ready", "message": "PR ready"},
 	})
+	eng.RunTriageSweep(t.Context(), time.Now().UTC(), TriageSweepOptions{Mode: "sweep", Force: true})
 	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 1 || inbox[0].TopicID != ownedTop.ID {
 		t.Fatalf("expected active-topic handoff routed to %s, got %+v", ownedTop.ID, inbox)
 	}

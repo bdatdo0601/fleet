@@ -296,7 +296,7 @@ func TestWorkerContractRepairNudgePartialRetryAndEvidenceEmission(t *testing.T) 
 	}
 }
 
-func TestBriefingSlackNameFormattingAndBuiltInRules(t *testing.T) {
+func TestBriefingSlackNameFormattingAndOptInRecoveryRule(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	base := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
@@ -373,7 +373,18 @@ func TestBriefingSlackNameFormattingAndBuiltInRules(t *testing.T) {
 		t.Fatalf("expected normalized group label 'Inbox Review', got %q", gotInboxLabel)
 	}
 
-	// 2. Owner resolution reaction in same Slack thread flows through single-path Digest -> Triage built-in recovery rule -> auto-resolves active Briefing.
+	// 2. Opt-in Stage 0 recovery rule auto-resolves active Briefing when owner resolution reaction arrives in same thread.
+	if _, err := eng.store.UpsertTriageRule(TriageRule{
+		ID:        "optin-conv-recovery",
+		Position:  10,
+		Name:      "Opt-in Conversation Recovery",
+		Enabled:   true,
+		Origin:    TriageRuleOriginUser,
+		MatchExpr: `has_active_briefing && conv_signal in ["resolved", "completed"]`,
+		Action:    TriageRuleActionResolveBriefing,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	reply := events.Event{
 		ID: 502, Type: "slack.reaction", Severity: "info", Source: "plugin:slacker",
 		Subject: "slack:purplefish:C0AMXGAV47L:100.1",
@@ -384,7 +395,7 @@ func TestBriefingSlackNameFormattingAndBuiltInRules(t *testing.T) {
 
 	resolvedSlack, _ := eng.store.GetBriefingItem("br-slack-named")
 	if resolvedSlack == nil || resolvedSlack.State != BriefingStateResolved {
-		t.Fatalf("expected br-slack-named resolved by built-in self-echo rule on triage, got %+v", resolvedSlack)
+		t.Fatalf("expected br-slack-named resolved by opt-in recovery rule on triage, got %+v", resolvedSlack)
 	}
 
 	// Verify narrowed retry payload helper drops completed IDs and keeps missing IDs.

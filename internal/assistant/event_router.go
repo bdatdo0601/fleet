@@ -151,7 +151,12 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 		},
 	})
 	if tier.ID == "immediate" && e.testOnEventProcess == nil {
-		e.tryImmediateStage0Triage(ctx, pkt, now)
+		if !e.tryImmediateStage0Triage(ctx, pkt, now) && e.isRunning() {
+			pktID := pkt.ID
+			e.spawnBG(ctx, triageDecisionTimeout+10*time.Second, func(bgCtx context.Context) {
+				e.RunTriageSweep(bgCtx, now, TriageSweepOptions{Mode: "sweep", Force: true, DigestID: pktID})
+			})
+		}
 	}
 	return nil
 }

@@ -31,11 +31,11 @@ describe('TriageView integration', () => {
         HttpResponse.json({
           rules: [
             {
-              id: 'builtin-github-routine-noise',
+              id: 'rule-github-noise',
               position: 40,
               name: 'GitHub Routine Chatter',
               enabled: true,
-              origin: 'builtin',
+              origin: 'agent',
               match_expr: 'source == "github" && type == "github.push"',
               action: 'noise',
               hit_count: 7,
@@ -165,6 +165,9 @@ describe('TriageView integration', () => {
     render(TriageView, { props: { subRoute: 'rules' } });
 
     await screen.findByText('GitHub Routine Chatter');
+    expect(screen.queryByRole('button', { name: 'Reset Built-ins' })).toBeNull();
+    expect(screen.getByRole('button', { name: /Agent/i })).toBeTruthy();
+    await screen.findByText('agent');
     const simInput = screen.getByPlaceholderText(/source == "github"/);
     await fireEvent.input(simInput, { target: { value: 'type == "github.push"' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Simulate Against Recent Packets' }));

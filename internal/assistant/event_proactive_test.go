@@ -333,15 +333,41 @@ func TestSinglePathRoutingBuiltinRulesAndFlushSlots(t *testing.T) {
 	}
 
 	rules, err := eng.store.ListTriageRules()
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(rules) != 0 {
+		t.Fatalf("expected fresh DB to start with 0 triage rules (opt-in), got %+v (err=%v)", rules, err)
 	}
 	now := time.Now().UTC()
 
-	// 1. Built-in Stage 0 rules: unowned agent.handoff -> surface_briefing; owned/active-topic agent.handoff -> escalate_topic; closed/routine echoes -> noise.
+	// 1. Opt-in Stage 0 rules: unowned agent.handoff -> surface_briefing; owned/active-topic agent.handoff -> escalate_topic; routine echoes -> noise.
+	for _, r := range []TriageRule{
+		{
+			ID: "optin-agent-owned", Position: 10, Name: "Agent Handoff & Watch (Active Topic)", Enabled: true, Origin: TriageRuleOriginAgent,
+			MatchExpr: `type in ["agent.handoff", "agent.watch"] && has_active_topic`, Action: TriageRuleActionEscalateTopic,
+		},
+		{
+			ID: "optin-agent-unowned", Position: 20, Name: "Agent Alert -> Briefing", Enabled: true, Origin: TriageRuleOriginAgent,
+			MatchExpr: `type in ["agent.handoff", "agent.watch"] && !has_active_topic`, Action: TriageRuleActionSurfaceBriefing,
+		},
+		{
+			ID: "optin-gh-noise", Position: 30, Name: "GitHub Push Noise", Enabled: true, Origin: TriageRuleOriginUser,
+			MatchExpr: `source == "github" && type == "github.push"`, Action: TriageRuleActionNoise,
+		},
+		{
+			ID: "optin-self-echo", Position: 40, Name: "Self Echo Noise", Enabled: true, Origin: TriageRuleOriginUser,
+			MatchExpr: `conv_is_self`, Action: TriageRuleActionNoise,
+		},
+	} {
+		if _, uErr := eng.store.UpsertTriageRule(r); uErr != nil {
+			t.Fatal(uErr)
+		}
+	}
+	rules, err = eng.store.ListTriageRules()
+	if err != nil {
+		t.Fatal(err)
+	}
 	decHandoffUnowned, _ := EvaluateTriageRulesForPacketWithContext(rules, DigestPacket{ID: "p1", Subject: "s4"}, []DigestRawEvent{{EventType: "agent.handoff"}}, nil, nil, TriageRuleEvalContext{}, now)
 	if decHandoffUnowned == nil || decHandoffUnowned.Action != TriageRuleActionSurfaceBriefing {
-		t.Fatalf("expected unowned agent.handoff built-in rule -> surface_briefing, got %+v", decHandoffUnowned)
+		t.Fatalf("expected unowned agent.handoff opt-in rule -> surface_briefing, got %+v", decHandoffUnowned)
 	}
 	decHandoffOwned, _ := EvaluateTriageRulesForPacketWithContext(
 		rules,
@@ -353,15 +379,18 @@ func TestSinglePathRoutingBuiltinRulesAndFlushSlots(t *testing.T) {
 		now,
 	)
 	if decHandoffOwned == nil || decHandoffOwned.Action != TriageRuleActionEscalateTopic {
-		t.Fatalf("expected active-topic agent.handoff built-in rule -> escalate_topic, got %+v", decHandoffOwned)
+		t.Fatalf("expected active-topic agent.handoff opt-in rule -> escalate_topic, got %+v", decHandoffOwned)
 	}
 	decGHNoise, _ := EvaluateTriageRulesForPacketWithContext(rules, DigestPacket{ID: "p2", Category: "github", Subject: "github:org/repo@main"}, []DigestRawEvent{{EventType: "github.push", Source: "github"}}, nil, nil, TriageRuleEvalContext{}, now)
 	if decGHNoise == nil || decGHNoise.Action != "noise" {
-		t.Fatalf("expected github.push built-in rule -> noise, got %+v", decGHNoise)
+		t.Fatalf("expected github.push opt-in rule -> noise, got %+v", decGHNoise)
 	}
 	decSelfNoise, _ := EvaluateTriageRulesForPacketWithContext(rules, DigestPacket{ID: "p3", Category: "slack", Subject: "slack:C1"}, []DigestRawEvent{{EventType: "slack.self", Source: "plugin:slacker"}}, nil, nil, TriageRuleEvalContext{}, now)
 	if decSelfNoise == nil || decSelfNoise.Action != "noise" {
-		t.Fatalf("expected slack.self built-in rule -> noise, got %+v", decSelfNoise)
+		t.Fatalf("expected slack.self opt-in rule -> noise, got %+v", decSelfNoise)
+	}
+	for _, r := range rules {
+		_ = eng.store.DeleteTriageRule(r.ID)
 	}
 	if !shouldSendDiscordPingForTurnCore(DiscordConfig{}, EventsConfig{}, turnOptions{TriggerSource: "agent_handoff"}, "", nil, false, time.Now(), false) {
 		t.Fatal("expected shouldSendDiscordPingForTurnCore true for agent_handoff")
@@ -433,7 +462,13 @@ func TestSinglePathSettleDelayAndSoloActionableTriage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Single-path ingestion accepts github.workflow_job into collecting packet and Stage 0 filters routine chatter with 0 LLM tokens.
+	// Single-path ingestion accepts github.workflow_job into collecting packet and opt-in Stage 0 rule filters routine chatter with 0 LLM tokens.
+	if _, err := eng.store.UpsertTriageRule(TriageRule{
+		ID: "optin-gh-job-noise", Position: 10, Name: "GitHub Job Noise", Enabled: true, Origin: TriageRuleOriginUser,
+		MatchExpr: `source == "github" && type == "github.workflow_job.queued"`, Action: TriageRuleActionNoise,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	eng.handleBusEventAt(t.Context(), events.Event{
 		ID: 80, Type: "github.workflow_job.queued", Severity: "info", Source: "github", Subject: "github:org/repo@main", Title: "Job queued",
@@ -443,7 +478,7 @@ func TestSinglePathSettleDelayAndSoloActionableTriage(t *testing.T) {
 	}
 	stNoise := eng.RunTriageSweep(t.Context(), t0.Add(time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
 	if stNoise.NoiseCount != 1 || decisionCalls != 0 {
-		t.Fatalf("expected built-in GitHub noise rule to drop routine job at 0 LLM calls, st=%+v calls=%d", stNoise, decisionCalls)
+		t.Fatalf("expected opt-in GitHub noise rule to drop routine job at 0 LLM calls, st=%+v calls=%d", stNoise, decisionCalls)
 	}
 
 	// Solo slack.dm settles after SettleTier debounce and triggers Stage 2 Triage LLM.
@@ -1538,9 +1573,16 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
+				act := "escalate_topic"
+				sev := strVal(c["severity"])
+				if rawEvs, ok := c["events"].([]any); ok && len(rawEvs) > 0 {
+					if first, ok := rawEvs[0].(map[string]any); ok && strVal(first["type"]) == "agent.transition" && sev != "error" && sev != "critical" {
+						act = "noise"
+					}
+				}
 				decs = append(decs, map[string]any{
 					"digest_id": strVal(c["digest_id"]),
-					"action":    "escalate_topic",
+					"action":    act,
 					"channel":   "general",
 					"headline":  strVal(c["subject"]),
 				})
@@ -1588,6 +1630,7 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 			"new_state":      "waiting_permission",
 		},
 	})
+	eng.RunTriageSweep(t.Context(), t0, TriageSweepOptions{Mode: "sweep", Force: true})
 	snaps := []sweepAgentSnapshot{{
 		SessionID:      "laptop:claude:wait-1",
 		Device:         "laptop",
@@ -1752,9 +1795,16 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 			cards, _ := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
+				act := "escalate_topic"
+				sev := strVal(c["severity"])
+				if rawEvs, ok := c["events"].([]any); ok && len(rawEvs) > 0 {
+					if first, ok := rawEvs[0].(map[string]any); ok && strVal(first["type"]) == "agent.transition" && sev != "error" && sev != "critical" {
+						act = "noise"
+					}
+				}
 				decs = append(decs, map[string]any{
 					"digest_id": strVal(c["digest_id"]),
-					"action":    "escalate_topic",
+					"action":    act,
 					"channel":   "general",
 					"headline":  strVal(c["subject"]),
 				})

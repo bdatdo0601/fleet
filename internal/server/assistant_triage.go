@@ -114,14 +114,6 @@ func registerTriageRulesRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rules": rules})
 		return nil
 	}))
-	mux.HandleFunc("POST /v1/assistant/triage/rules/reset-builtins", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
-		rules, err := eng.Store().ResetBuiltinTriageRules()
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rules": rules})
-		return nil
-	}))
 	mux.HandleFunc("PUT /v1/assistant/triage/rules/{id}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var rule assistant.TriageRule
 		if err := readJSONBody(w, r, &rule); err != nil {

@@ -20,10 +20,11 @@ tags: [routing, digest, triage, briefing, notifications, timers, topics, alertin
 ## 3. Visible Triage Rules, Provenance Traces & Self-Configuration
 - **Why was an event surfaced, silenced, or approval-gated?** Call `fleet_events_trace(event_id=..., digest_id=..., approval_id=...)` to inspect the full `assistant_event_decisions` timeline (`ingestion -> digest -> triage -> hitl -> notify`), rule ID, trust verdict, and HITL effect class.
 - **DLQ Inspection:** Call `fleet_events_dead_list` / `fleet_events_dead_action`.
-- **Self-Configuration on user request:** Use `assistant_config_alerts` (in trusted direct user chat):
-  - `add_triage_rule` / `update_triage_rule` / `remove_triage_rule` with `match_expr` (`expr-lang` syntax) and `action_type="noise"|"resolve_briefing"|"surface_briefing"|"escalate_topic"|"defer_to_schedule"|"pass_to_llm"`.
+- **Self-Configuration on user request:** Stage 0 Triage Rules (`assistant_triage_rules`) start completely empty (pure opt-in, zero built-in rules) so all non-audit events flow to Stage 2 Triage unless you or the user create rules. Use `assistant_config_alerts`:
+  - `action="get"` to list active `triage_rules` and policy config; `action="simulate_triage_rule"` with `match_expr` to dry-run safely before creating a rule.
+  - In trusted direct user chat, use `add_triage_rule` / `update_triage_rule` / `reorder_triage_rules` / `remove_triage_rule` with `match_expr` (`expr-lang` syntax), `action_type` (`noise | resolve_briefing | surface_briefing | escalate_topic | defer_to_schedule | pass_to_llm`), and optional params (`position`, `priority`, `notify_mode`, `urgency`, `defer_minutes`, `cannot_mark_noise`, `min_urgency`, `resolution_reason`, `note`, `headline`, `channel_id`, `hours` / `expires_at`).
   - `set_global` with `triage_instructions`, `max_pending_packets`, `quiet_hours_start`, `quiet_hours_end`, or `set_channel` for channel Delivery settings.
-  - **Immutable security boundaries:** `events.trust_rules`, `events.inbox`, `host_access`, and `auto_approve` cannot be altered from chat tools.
+  - **Immutable security boundaries:** `events.trust_rules`, `events.inbox`, `host_access`, and `auto_approve` cannot be altered from chat tools, and write actions on `assistant_config_alerts` only succeed during trusted direct user chat.
 
 ## 4. Watches, Timers & Topic Completion
 - **Watching a Fleet session:** Prefer `fleet_watch_agent(target=...)` inside an active chat topic.

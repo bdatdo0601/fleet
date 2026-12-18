@@ -212,6 +212,9 @@ func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			var payload struct {
+				Packets []struct {
+					DigestID string `json:"digest_id"`
+				} `json:"packets"`
 				Cards []struct {
 					ID string `json:"id"`
 				} `json:"cards"`
@@ -222,7 +225,14 @@ func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 					_ = json.Unmarshal([]byte(m.Content), &payload)
 				}
 			}
-			decs := make([]map[string]any, 0, len(payload.Cards))
+			decs := make([]map[string]any, 0, len(payload.Packets)+len(payload.Cards))
+			for _, p := range payload.Packets {
+				decs = append(decs, map[string]any{
+					"digest_id": p.DigestID,
+					"action":    "noise",
+					"reason":    "Resolved by self reply",
+				})
+			}
 			for _, c := range payload.Cards {
 				decs = append(decs, map[string]any{
 					"id":          c.ID,
@@ -253,7 +263,13 @@ func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-	// 1. Active DM briefing is auto-resolved when a self resolution reaction flows through Digest -> Triage.
+	// 1. Active DM briefing is auto-resolved when an opt-in recovery rule matches a self resolution reaction.
+	if _, err := eng.store.UpsertTriageRule(TriageRule{
+		ID: "optin-dm-recovery", Position: 10, Name: "Resolve DM on Self Reaction", Enabled: true, Origin: TriageRuleOriginUser,
+		MatchExpr: `has_active_briefing && conv_signal in ["resolved", "completed"]`, Action: TriageRuleActionResolveBriefing,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := eng.store.CreateBriefingItem(BriefingItem{
 		ID: "br-alice-dm", ChannelID: "work", TraceKey: "conv:slack:work:d1:d1",
 		Category: "slack", Subject: "slack:work:D1:100.1", Severity: "warn",
