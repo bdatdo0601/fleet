@@ -13,11 +13,13 @@ import (
 )
 
 type resolvedTriageCard struct {
-	Packet       DigestPacket
-	Decision     triageDecisionItem
-	ActiveBrief  *BriefingItem
-	Channel      string
-	MatchedTopic string
+	Packet           DigestPacket
+	Decision         triageDecisionItem
+	ActiveBrief      *BriefingItem
+	Correlation      CorrelationResult
+	Channel          string
+	MatchedTopic     string
+	ResultBriefingID string
 }
 
 type triageChannelNotifySummary struct {
@@ -28,6 +30,41 @@ type triageChannelNotifySummary struct {
 	ActorType       string
 	ActorID         string
 	DiscordMirrored bool
+}
+
+func (e *Engine) applyIntraSweepCorrelation(card *resolvedTriageCard, sweepKeyToBriefing map[string]string) {
+	if card == nil || card.Decision.TargetBriefingID != "" || len(card.Correlation.EntityKeys) == 0 || len(sweepKeyToBriefing) == 0 {
+		return
+	}
+	act := strings.ToLower(strings.TrimSpace(card.Decision.Action))
+	if act == "noise" || act == "defer" || act == "resolve_briefing" {
+		return
+	}
+	for _, ek := range card.Correlation.EntityKeys {
+		bid, ok := sweepKeyToBriefing[strings.ToLower(ek.Key)]
+		if !ok || bid == "" {
+			continue
+		}
+		brief, err := e.store.GetBriefingItem(bid)
+		if err != nil || brief == nil || !isLiveBriefingState(brief.State) {
+			continue
+		}
+		if isBriefingExcludedForPacket(e.store, *brief, keyStringSet(card.Correlation.EntityKeys), card.Packet.TraceKey, card.Correlation.NeverGroupKinds, 0) {
+			continue
+		}
+		if !card.Packet.Trusted && brief.Trusted && ek.Kind != "gh_pr" && ek.Kind != "gh_branch" && ek.Kind != "gh_commit" && ek.Kind != "custom" {
+			continue
+		}
+		card.Decision.TargetBriefingID = brief.ID
+		card.ActiveBrief = brief
+		if act == "create_briefing" {
+			card.Decision.Action = "update_briefing"
+		}
+		card.Correlation.LinkSource = LinkSourceDeterministic
+		card.Correlation.Confidence = 1.0
+		card.Correlation.MatchedKeys = appendUniqueString(card.Correlation.MatchedKeys, ek.Key)
+		return
+	}
 }
 
 func (e *Engine) executeTriageDecisions(
@@ -45,10 +82,20 @@ func (e *Engine) executeTriageDecisions(
 	_ = force
 	nowISO := formatTimerUTC(now.UTC())
 	notifyByChannel := make(map[string]*triageChannelNotifySummary)
+	sweepKeyToBriefing := make(map[string]string)
 
 	for i := range cards {
 		card := cards[i]
+		e.applyIntraSweepCorrelation(&card, sweepKeyToBriefing)
 		e.applySingleTriageCard(ctx, cfg, tCfg, &card, candMap, now, nowISO, notifyByChannel, st)
+		if card.ResultBriefingID != "" {
+			for _, ek := range card.Correlation.EntityKeys {
+				sweepKeyToBriefing[strings.ToLower(ek.Key)] = card.ResultBriefingID
+			}
+			if card.Packet.TraceKey != "" {
+				sweepKeyToBriefing[strings.ToLower(card.Packet.TraceKey)] = card.ResultBriefingID
+			}
+		}
 	}
 	e.emitRolledUpTriageNotifications(ctx, cfg, notifyByChannel, now)
 	e.PruneLiveBriefingBoard(now)
@@ -362,6 +409,15 @@ func (e *Engine) executeBriefingMutationCard(
 	if err != nil {
 		return
 	}
+	role := BriefingDigestRoleCreated
+	if target != nil {
+		role = BriefingDigestRoleUpdated
+		if prep.isResearch {
+			role = BriefingDigestRoleResearch
+		}
+	}
+	savedBrief = e.syncBriefingTrackAndConsolidation(savedBrief, target, pkt, dec, card.Correlation, role, nowISO)
+	card.ResultBriefingID = savedBrief.ID
 	if pkt.SessionID != "" && savedBrief.ID != "" {
 		_ = e.AttachSessionIfUnowned(pkt.SessionID, SessionOwnerKindBriefing, savedBrief.ID, "triage")
 	}
@@ -559,6 +615,15 @@ func (e *Engine) executeEscalateTopicCard(
 	}
 	if brief.ID != "" {
 		_ = e.store.LinkBriefingTopic(brief.ID, top.ID)
+		role := BriefingDigestRoleCreated
+		if target != nil {
+			role = BriefingDigestRoleUpdated
+		}
+		brief = e.syncBriefingTrackAndConsolidation(brief, target, pkt, dec, card.Correlation, role, nowISO)
+		card.ResultBriefingID = brief.ID
+	}
+	if len(card.Correlation.EntityKeys) > 0 {
+		e.bindNarrowKeysToTopic(top.ID, keyStringSet(card.Correlation.EntityKeys), pkt.Bindings)
 	}
 	actorLabel := cmp.Or(dec.ActorType, ActorTypeSystem) + ":" + cmp.Or(dec.ActorID, "triage")
 	_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeEscalated, dec.RuleID, actorLabel, cmp.Or(dec.Reason, "escalated to topic "+top.ID), nowISO)

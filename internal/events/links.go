@@ -502,3 +502,75 @@ func NormalizeEventLinks(ev *Event) []EventLink {
 
 	return MergeLinks(MaxEventLinks, raw)
 }
+
+// NormalizeGitRemoteWebURL converts SSH or HTTPS git remote URLs (without leaking credentials)
+// into a canonical https://<host>/<owner>/<repo> URL, or returns "" if unsupported.
+func NormalizeGitRemoteWebURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 512 {
+		return ""
+	}
+	var host, cleanPath string
+	if !strings.Contains(trimmed, "://") {
+		atIdx := strings.Index(trimmed, "@")
+		colonIdx := strings.Index(trimmed, ":")
+		if atIdx <= 0 || colonIdx <= atIdx+1 {
+			return ""
+		}
+		if slashIdx := strings.Index(trimmed, "/"); slashIdx >= 0 && slashIdx < colonIdx {
+			return ""
+		}
+		host = strings.TrimSpace(trimmed[atIdx+1 : colonIdx])
+		cleanPath = trimmed[colonIdx+1:]
+	} else {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return ""
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			host = u.Host
+		case "ssh":
+			host = u.Hostname()
+			if port := u.Port(); port != "" && port != "22" {
+				host = host + ":" + port
+			}
+		default:
+			return ""
+		}
+		cleanPath = u.Path
+	}
+
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return ""
+	}
+	cleanPath = strings.Trim(cleanPath, "/")
+	cleanPath = strings.TrimSuffix(cleanPath, ".git")
+	cleanPath = strings.Trim(cleanPath, "/")
+	if cleanPath == "" || !strings.Contains(cleanPath, "/") {
+		return ""
+	}
+	return SanitizeExternalWebURL("https://" + host + "/" + cleanPath)
+}
+
+// CanonicalRepoFromRemoteURL extracts lowercase "owner/repo" from a git remote URL, or returns "".
+func CanonicalRepoFromRemoteURL(raw string) string {
+	webURL := NormalizeGitRemoteWebURL(raw)
+	if webURL == "" {
+		return ""
+	}
+	u, err := url.Parse(webURL)
+	if err != nil {
+		return ""
+	}
+	cleanPath := strings.ToLower(strings.Trim(u.Path, "/"))
+	parts := strings.Split(cleanPath, "/")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	if len(parts) == 2 {
+		return parts[0] + "/" + parts[1]
+	}
+	return strings.Join(parts, "/")
+}

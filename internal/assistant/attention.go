@@ -80,6 +80,8 @@ type attentionAgentSnapshot struct {
 	GitDiffStat     string                 `json:"git_diff_stat"`
 	TurnCount       int                    `json:"turn_count"`
 	UpdatedAt       string                 `json:"updated_at"`
+	GitRemoteURL    string                 `json:"git_remote_url,omitempty"`
+	ExternalLinks   []events.EventLink     `json:"external_links,omitempty"`
 	LastDigest      *struct {
 		FinalAssistant string `json:"final_assistant"`
 	} `json:"last_digest,omitempty"`

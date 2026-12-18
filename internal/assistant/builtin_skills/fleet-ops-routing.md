@@ -26,7 +26,15 @@ tags: [routing, digest, triage, briefing, notifications, timers, topics, alertin
   - `set_global` with `triage_instructions`, `max_pending_packets`, `quiet_hours_start`, `quiet_hours_end`, or `set_channel` for channel Delivery settings.
   - **Immutable security boundaries:** `events.trust_rules`, `events.inbox`, `host_access`, and `auto_approve` cannot be altered from chat tools, and write actions on `assistant_config_alerts` only succeed during trusted direct user chat.
 
-## 4. Watches, Timers & Topic Completion
+## 4. Multi-Track Briefings & Cross-Stream Grouping Self-Config
+- **Two-Level Model:** Each `assistant_briefing_items` card represents one closable goal (primary domain group = canonical `owner/repo` once code/PR/repo-session attaches, otherwise source channel) backed by 1..N live `assistant_briefing_tracks` (`slack`, `mail`, `calendar`, `agent`, `pr`, `ci`, `release`, `incident`, `other`).
+- **Three-Tier Correlation:** Stage 0 deterministic narrow keys (`session:`, `gh_pr:`, `gh_branch:`, `gh_commit:`, custom correlation keys; excluding negative pairs) -> Jev System-1 classifier (`>= jev_auto_attach_threshold` + margin auto-attaches; `>= jev_suggest_threshold` emits a 1-click **Link to …** suggestion chip; untrusted streams stay `suggest_only` by default) -> Stage 2 Triage LLM merge/attach/suggest decisions.
+- **Inspect Calibration & Self-Configure:**
+  - Use `assistant_config_alerts(action="get_grouping_feedback")` to review `auto_attached`, `suggested`, `user_merged`, `user_split`, `user_accepted`, `user_rejected`, Jev probability buckets, and calibration recommendations.
+  - Use `assistant_config_alerts(action="simulate_correlation_rule", match_expr=..., correlation_action="extract_key"|"group_by_key"|"never_group", key_prefix=..., extract_regex=..., target_kind=...)` before writing rules.
+  - In trusted direct user chat, tune grouping with `add_correlation_rule` / `update_correlation_rule` / `remove_correlation_rule` or `set_global` (`grouping_instructions`, `grouping_enabled`, `jev_grouping_enabled`, `jev_auto_attach_threshold`, `jev_auto_attach_margin`, `jev_suggest_threshold`, `untrusted_semantic_mode`, `max_tracks_per_briefing`).
+
+## 5. Watches, Timers & Topic Completion
 - **Watching a Fleet session:** Prefer `fleet_watch_agent(target=...)` inside an active chat topic.
 - **Cross-channel Topic Board (`topic_*`):** `topic_list`, `topic_read`, `topic_reassign`, `topic_merge`, `topic_update`, `topic_resolve`.
 - **Timers (`timer_schedule` / `timer_list` / `timer_cancel`):** Use for timed reminders or non-Fleet polling.

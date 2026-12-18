@@ -84,6 +84,43 @@ func buildActiveBriefingPromptViews(activeBriefings []BriefingItem) []map[string
 		if b.WatchCondition != "" {
 			bv["watch_condition"] = b.WatchCondition
 		}
+		if b.GroupLabel != "" {
+			bv["group_label"] = b.GroupLabel
+		}
+		if len(b.Tracks) > 0 {
+			trackViews := make([]map[string]any, 0, len(b.Tracks))
+			for _, tr := range b.Tracks {
+				tv := map[string]any{
+					"id":     tr.ID,
+					"kind":   tr.Kind,
+					"label":  tr.Label,
+					"status": tr.Status,
+				}
+				if tr.StatusLine != "" {
+					tv["status_line"] = tr.StatusLine
+				}
+				if tr.SessionID != "" {
+					tv["session_id"] = tr.SessionID
+				}
+				if tr.Repo != "" {
+					tv["repo"] = tr.Repo
+				}
+				if tr.Branch != "" {
+					tv["branch"] = tr.Branch
+				}
+				trackViews = append(trackViews, tv)
+			}
+			bv["tracks"] = trackViews
+		}
+		if len(b.AttachedSessions) > 0 {
+			bv["attached_sessions"] = b.AttachedSessions
+		}
+		if len(b.ExternalLinks) > 0 {
+			bv["external_links"] = b.ExternalLinks
+		}
+		if len(b.EntityKeys) > 0 {
+			bv["entity_keys"] = b.EntityKeys
+		}
 		out = append(out, bv)
 	}
 	return out
@@ -122,10 +159,14 @@ AVAILABLE ACTIONS PER DIGEST PACKET:
 1. "noise" — Routine chatter or already-handled non-actionable noise (e.g. agent.started, agent.tool_call, agent.tool_result, agent.heartbeat, agent.typing, agent.idle, agent.ping, agent.context_compacted, agent.session_closed, and non-error agent.transition unless user instructions say otherwise). Forbidden when constraints.cannot_mark_noise=true.
 2. "defer" — Packet looks incomplete (e.g. partial CI run or conversation turn in flight). Provide defer_minutes (1-240), wait_for, on_timeout ("re_evaluate" | "surface" | "noise"). Respect max_defers.
 3. "create_briefing" — Surface a new Briefing status card on the Live Briefing board. Include headline (<=100 chars), summary, urgency ("action" | "fyi"), priority_score (1-100), live_status, suggested_action, facts[], open_loops[]. Use this (or "update_briefing") with urgency "action" and notify_mode "notify" for agent.handoff, agent.watch, or agent.waiting_dwell when has_active_topic=false (unowned or briefing-owned session), without creating a new topic unless explicit escalation is warranted.
-4. "update_briefing" — Fold this Digest into an existing active Briefing (set target_briefing_id, matching the same thread, PR, release commit, incident trace, or agent session trace_key "agent:<session>"). Append new verified facts[], update open_loops[], headline, live_status, suggested_action, priority_score.
-5. "resolve_briefing" — Resolve an active Briefing (set target_briefing_id and concrete resolution_reason) when this packet proves the issue or thread is done.
+4. "update_briefing" — Fold this Digest into an existing active Briefing (set target_briefing_id, matching the same thread, PR, release commit, incident trace, or agent session trace_key "agent:<session>"). A Briefing represents one closable user goal composed of 1..N independent Tracks (e.g. Slack request + Fleet session + PR/CI + Release). Append new verified facts[], update open_loops[], headline, live_status, suggested_action, priority_score, plus track_status / track_status_line / track_label. Use absorb_briefing_ids when consolidating split Briefings listed in merge_candidates. Do NOT resolve a multi-track Briefing while another Track or open_loop remains open.
+5. "resolve_briefing" — Resolve an active Briefing (set target_briefing_id and concrete resolution_reason) when this packet proves all Tracks and open loops on the Briefing are complete.
 6. "research_briefing" — Surface or update a Briefing in "investigating" or "watching" state and launch a read-only Triage Evidence Worker to inspect surrounding thread/CI/repo context. Include watch_condition.
 7. "escalate_topic" — Escalate into a Fleet chat topic (set matched_topic_id if resuming/appending an existing topic, otherwise a new topic is created) and track it on the Briefing board in "investigating" state. Use for urgent failures, explicit user requests needing tools/actions, multi-step work, or agent.handoff / agent.watch / agent.waiting_dwell alerts when has_active_topic=true (set matched_topic_id to active_topic_id and notify_mode "urgent").
+
+CORRELATION GUIDANCE:
+- When correlated_briefing_id is provided on a packet (deterministic or Jev high-confidence), prefer "update_briefing" on that target_briefing_id unless there is an explicit contradiction.
+- When correlation_candidates shows medium-confidence matches (0.55-0.85), choose "update_briefing" (link_decision="attach") if evidence clearly matches the same deliverable, OR choose "create_briefing" with link_decision="suggest" and suggest_briefing_id set to offer a 1-click Link chip.
 
 NOTIFICATION DELIVERY ("notify_mode"):
 - "silent" — Record on Briefing board only; do not push Discord or bell ping.
@@ -141,6 +182,13 @@ Return ONLY strict JSON matching:
       "action": "noise|defer|create_briefing|update_briefing|resolve_briefing|research_briefing|escalate_topic",
       "notify_mode": "silent|notify|urgent",
       "target_briefing_id": "br-... (when updating or resolving)",
+      "absorb_briefing_ids": ["optional br-... IDs to merge into target"],
+      "link_decision": "optional attach|suggest|new",
+      "suggest_briefing_id": "optional br-... when link_decision=suggest",
+      "suggest_reason": "optional short reason for link suggestion",
+      "track_status": "optional active|waiting|blocked|done|failed",
+      "track_status_line": "optional concise status line for this stream <=140 chars",
+      "track_label": "optional short label for this stream",
       "channel": "general|work",
       "matched_topic_id": "optional candidate topic id",
       "group_key": "optional normalized group key",
@@ -176,6 +224,9 @@ Only suggest high-confidence, specific rules.`
 
 	if norm.TriageInstructions != "" {
 		prompt += "\n\nUSER TRIAGE INSTRUCTIONS:\n" + norm.TriageInstructions
+	}
+	if norm.Grouping != nil && norm.Grouping.GroupingInstructions != "" {
+		prompt += "\n\nUSER GROUPING INSTRUCTIONS:\n" + norm.Grouping.GroupingInstructions
 	}
 	return prompt
 }

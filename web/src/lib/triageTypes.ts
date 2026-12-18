@@ -35,6 +35,131 @@ export interface EventTriageConfig {
   watch_max_checks?: number;
   digest_retention_days?: number;
   briefing_retention_days?: number;
+  grouping?: BriefingGroupingConfig;
+}
+
+export interface BriefingGroupingConfig {
+  enabled?: boolean;
+  jev_enabled?: boolean;
+  jev_auto_attach_threshold?: number;
+  jev_auto_attach_margin?: number;
+  jev_suggest_threshold?: number;
+  untrusted_semantic_mode?: 'suggest_only' | 'high_jev' | '';
+  max_tracks_per_briefing?: number;
+  grouping_instructions?: string;
+}
+
+export interface BriefingTrack {
+  id: string;
+  briefing_id: string;
+  trace_key: string;
+  kind: string;
+  label: string;
+  status: string;
+  status_line?: string;
+  session_id?: string;
+  repo?: string;
+  branch?: string;
+  trusted?: boolean;
+  link_source: string;
+  link_confidence?: number;
+  external_links?: ExternalLink[];
+  digest_count?: number;
+  entity_keys?: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BriefingLinkSuggestion {
+  id: string;
+  source_briefing_id: string;
+  target_briefing_id: string;
+  source_track_id?: string;
+  confidence: number;
+  reason?: string;
+  status: string;
+  target_headline?: string;
+  target_group_label?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BriefingLinkEvent {
+  id: number;
+  event_kind: string;
+  briefing_id: string;
+  target_briefing_id?: string;
+  track_id?: string;
+  digest_id?: string;
+  track_kind?: string;
+  peer_track_kinds?: string[];
+  link_source?: string;
+  jev_prob?: number;
+  jev_margin?: number;
+  matched_keys?: string[];
+  repo?: string;
+  channel_id?: string;
+  reason?: string;
+  created_at: string;
+}
+
+export interface CorrelationRule {
+  id: string;
+  position: number;
+  name: string;
+  enabled: boolean;
+  origin: string;
+  match_expr: string;
+  action: string;
+  key_prefix?: string;
+  extract_regex?: string;
+  target_kind?: string;
+  reason?: string;
+  hit_count: number;
+  last_hit_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CorrelationRuleSample {
+  digest_id: string;
+  category: string;
+  title: string;
+  extracted_keys?: string[];
+  target_kind?: string;
+  created_at: string;
+}
+
+export interface CorrelationRuleTestResponse {
+  ok?: boolean;
+  total_checked: number;
+  matched_count: number;
+  samples: CorrelationRuleSample[];
+}
+
+export interface GroupingBucketStats {
+  bucket: string;
+  total: number;
+  splits: number;
+  accepted: number;
+  rejected: number;
+}
+
+export interface GroupingCalibrationSummary {
+  total_events: number;
+  auto_attached: number;
+  suggested: number;
+  user_merged: number;
+  user_split: number;
+  user_accepted: number;
+  user_rejected: number;
+  by_source?: Record<string, number>;
+  jev_buckets: GroupingBucketStats[];
+  recommendations: string[];
+  recent_lessons: string[];
+  recent_events: BriefingLinkEvent[];
+  active_rules_count: number;
+  exclusions_count: number;
 }
 
 export interface PacketOpenLoop {
@@ -180,6 +305,9 @@ export interface BriefingDigestLink {
   briefing_id: string;
   digest_id: string;
   role: string;
+  track_id?: string;
+  category?: string;
+  trusted?: boolean;
   linked_at: string;
   digest?: DigestPacket;
 }
@@ -295,6 +423,9 @@ export interface LiveBriefingItem {
   facts?: string[];
   open_loops?: PacketOpenLoop[];
   digest_count?: number;
+  tracks?: BriefingTrack[];
+  suggested_links?: BriefingLinkSuggestion[];
+  entity_keys?: string[];
   external_links?: ExternalLink[];
   briefing_state?: string;
   priority_score?: number;

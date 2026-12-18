@@ -111,7 +111,7 @@ func isZeroTriageLifecycleConfig(t EventTriageConfig) bool {
 		len(t.FYIttlHoursByCategory) == 0 && t.BoardMaxItems == 0 && t.OverflowMode == "" &&
 		t.ScheduledFlushEnabled == nil && t.ScheduledFlushTimes == nil &&
 		len(t.WatchBackoffMinutes) == 0 && t.WatchMaxChecks == 0 &&
-		t.DigestRetentionDays == 0 && t.BriefingRetentionDays == 0
+		t.DigestRetentionDays == 0 && t.BriefingRetentionDays == 0 && t.Grouping == nil
 }
 
 func isZeroEventTriageConfig(t EventTriageConfig) bool {

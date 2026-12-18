@@ -146,9 +146,104 @@ func applyTriageRuleActionParamArgs(params *TriageRuleActionParams, args map[str
 	}
 }
 
+func buildCorrelationRuleFromToolArgs(args map[string]any, defaultEnabled bool) CorrelationRule {
+	enabled := defaultEnabled
+	if _, has := args["rule_enabled"]; has {
+		enabled = boolArg(args, "rule_enabled")
+	} else if _, has := args["enabled"]; has {
+		enabled = boolArg(args, "enabled")
+	}
+	return CorrelationRule{
+		ID:           strings.TrimSpace(cmp.Or(strArg(args, "correlation_rule_id"), strArg(args, "rule_id"))),
+		Position:     intArg(args, "position", 0),
+		Name:         strings.TrimSpace(cmp.Or(strArg(args, "rule_name"), strArg(args, "name"))),
+		Enabled:      enabled,
+		Origin:       TriageRuleOriginAgent,
+		MatchExpr:    strings.TrimSpace(cmp.Or(strArg(args, "match_expr"), strArg(args, "match_query"))),
+		Action:       strings.ToLower(strings.TrimSpace(cmp.Or(strArg(args, "correlation_action"), strArg(args, "action_type")))),
+		KeyPrefix:    strArg(args, "key_prefix"),
+		ExtractRegex: strArg(args, "extract_regex"),
+		TargetKind:   strArg(args, "target_kind"),
+		Reason:       strArg(args, "reason"),
+	}
+}
+
+func (e *Engine) applyCorrelationRuleToolAction(action string, args map[string]any) (any, error) {
+	if e.store == nil {
+		return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
+	}
+	id := strings.TrimSpace(cmp.Or(strArg(args, "correlation_rule_id"), strArg(args, "rule_id")))
+	switch action {
+	case "add_correlation_rule":
+		rule := buildCorrelationRuleFromToolArgs(args, true)
+		rule.Origin = TriageRuleOriginAgent
+		saved, err := e.store.UpsertCorrelationRule(rule)
+		if err != nil {
+			return nil, err
+		}
+		rules, _ := e.store.ListCorrelationRules()
+		return map[string]any{"ok": true, "correlation_rule": saved, "correlation_rules": rules}, nil
+	case "update_correlation_rule":
+		if id == "" {
+			return nil, newErr("correlation_rule_id is required", http.StatusBadRequest)
+		}
+		existing, err := e.store.GetCorrelationRule(id)
+		if err != nil {
+			return nil, err
+		}
+		if existing == nil {
+			return nil, newErr("correlation rule not found", http.StatusNotFound)
+		}
+		patch := buildCorrelationRuleFromToolArgs(args, existing.Enabled)
+		updated := *existing
+		if patch.Name != "" {
+			updated.Name = patch.Name
+		}
+		if patch.MatchExpr != "" {
+			updated.MatchExpr = patch.MatchExpr
+		}
+		if patch.Action != "" {
+			updated.Action = patch.Action
+		}
+		if _, has := args["key_prefix"]; has {
+			updated.KeyPrefix = patch.KeyPrefix
+		}
+		if _, has := args["extract_regex"]; has {
+			updated.ExtractRegex = patch.ExtractRegex
+		}
+		if _, has := args["target_kind"]; has {
+			updated.TargetKind = patch.TargetKind
+		}
+		if _, has := args["reason"]; has {
+			updated.Reason = patch.Reason
+		}
+		if patch.Position > 0 {
+			updated.Position = patch.Position
+		}
+		updated.Enabled = patch.Enabled
+		saved, err := e.store.UpsertCorrelationRule(updated)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "correlation_rule": saved}, nil
+	case "remove_correlation_rule":
+		if id == "" {
+			return nil, newErr("correlation_rule_id is required", http.StatusBadRequest)
+		}
+		if err := e.store.DeleteCorrelationRule(id); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "removed_id": id}, nil
+	default:
+		return nil, newErr("unsupported correlation rule action "+action, http.StatusBadRequest)
+	}
+}
+
 func (e *Engine) buildAlertsSnapshotResponse(chID string) map[string]any {
 	cfg := e.Config()
 	rules, _ := e.store.ListTriageRules()
+	corrRules, _ := e.store.ListCorrelationRules()
+	cal, _ := e.store.BuildGroupingCalibrationSummary(50)
 	out := map[string]any{
 		"alerting":                    cfg.Events.Alerting,
 		"quiet_hours_start":           cfg.Events.QuietHoursStart,
@@ -158,6 +253,8 @@ func (e *Engine) buildAlertsSnapshotResponse(chID string) map[string]any {
 		"escalation_cooldown_minutes": cfg.Events.EscalationCooldownMinutes,
 		"triage":                      cfg.Events.Triage,
 		"triage_rules":                rules,
+		"correlation_rules":           corrRules,
+		"grouping_calibration":        cal,
 		"channel_routes":              cfg.Events.ChannelRoutes,
 		"discord_alerting": map[string]any{
 			"enabled":                cfg.Discord.Enabled,
@@ -209,12 +306,27 @@ func (e *Engine) execAssistantConfigAlertsTool(ctx context.Context, args map[str
 		}
 		return e.SimulateTriageRule(expr, intArg(args, "limit", 50))
 	}
+	if action == "get_grouping_feedback" {
+		if e.store == nil {
+			return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
+		}
+		return e.store.BuildGroupingCalibrationSummary(intArg(args, "limit", 100))
+	}
+	if action == "simulate_correlation_rule" {
+		rule := buildCorrelationRuleFromToolArgs(args, true)
+		if rule.Name == "" {
+			rule.Name = "simulation"
+		}
+		return e.SimulateCorrelationRule(rule, intArg(args, "limit", 50))
+	}
 	if tctx == nil || !isDirectChatSource(tctx.Source) || isUntrustedEventTurn(tctx) {
 		return nil, newErr("assistant_config_alerts writes are only allowed during trusted direct user chat", http.StatusForbidden)
 	}
 	switch action {
 	case "add_triage_rule", "update_triage_rule", "remove_triage_rule", "reorder_triage_rules":
 		return e.applyTriageRuleToolAction(action, args)
+	case "add_correlation_rule", "update_correlation_rule", "remove_correlation_rule":
+		return e.applyCorrelationRuleToolAction(action, args)
 	}
 
 	chID := strings.ToLower(strings.TrimSpace(strArg(args, "channel_id")))

@@ -62,12 +62,17 @@ type TriageRuleEnv struct {
 	SessionOwnerID      string         `expr:"session_owner_id"`
 	HasActiveTopic      bool           `expr:"has_active_topic"`
 	ActiveTopicID       string         `expr:"active_topic_id"`
+	EntityKeys          []string       `expr:"entity_keys"`
+	RelatedSessionID    string         `expr:"related_session_id"`
+	HasRelatedBriefing  bool           `expr:"has_related_briefing"`
+	RelatedBriefingID   string         `expr:"related_briefing_id"`
 }
 
-// TriageRuleEvalContext supplies live session ownership and Topic routing context during Stage 0 evaluation.
+// TriageRuleEvalContext supplies live session ownership, Topic routing, and Briefing correlation context during Stage 0 evaluation.
 type TriageRuleEvalContext struct {
-	Owner *SessionOwner
-	Route TopicRouteResult
+	Owner       *SessionOwner
+	Route       TopicRouteResult
+	Correlation CorrelationResult
 }
 
 type compiledTriageMatcher struct {
@@ -181,6 +186,14 @@ func buildTriageRuleEnvWithContext(ev events.Event, pkt DigestPacket, activeBrie
 		out.HasActiveTopic = true
 		out.ActiveTopicID = evalCtx.Route.Topic.ID
 	}
+	if len(evalCtx.Correlation.EntityKeys) > 0 {
+		out.EntityKeys = keyStringSet(evalCtx.Correlation.EntityKeys)
+	}
+	out.RelatedSessionID = evalCtx.Correlation.RelatedSessionID
+	if evalCtx.Correlation.TargetBriefing != nil {
+		out.HasRelatedBriefing = true
+		out.RelatedBriefingID = evalCtx.Correlation.TargetBriefing.ID
+	}
 	return out
 }
 
@@ -205,7 +218,47 @@ func (e *Engine) buildTriageEvalContext(pkt DigestPacket) TriageRuleEvalContext 
 	}
 	_, _, explicitTID := extractEscalationRawMeta(pkt)
 	evalCtx.Route = e.RouteDigestPacketToOngoingTopic(pkt, explicitTID)
+	evalCtx.Correlation = e.resolveEvalCorrelation(pkt)
 	return evalCtx
+}
+
+func (e *Engine) resolveEvalCorrelation(pkt DigestPacket) CorrelationResult {
+	rawEvs := pkt.RawEvents
+	if len(rawEvs) == 0 && pkt.ID != "" {
+		rawEvs, _ = e.store.ListDigestRawEvents(pkt.ID)
+	}
+	busMap := e.loadBusEventsForRaw(rawEvs)
+	corrRules, _ := e.store.ListCorrelationRules()
+	keys, neverKinds, _ := ExtractPacketNarrowKeys(pkt, rawEvs, busMap, corrRules)
+	corr := CorrelationResult{
+		Verdict:         "none",
+		TrackKind:       inferTrackKind(pkt, rawEvs, keys),
+		EntityKeys:      keys,
+		NeverGroupKinds: neverKinds,
+	}
+	if pkt.TraceKey != "" {
+		if brief, tr, err := e.store.FindLiveBriefingTrackByTraceKey(pkt.TraceKey); err == nil && brief != nil {
+			corr.Verdict = "exact_track"
+			corr.TargetBriefing = brief
+			corr.MatchedTrack = tr
+			corr.LinkSource = LinkSourceDeterministic
+			corr.Confidence = 1.0
+			return corr
+		}
+	}
+	if len(keys) > 0 {
+		if brief, tr, matchedKey, err := e.store.FindLiveBriefingByEntityKeys(keys, pkt.TraceKey, nil); err == nil && brief != nil {
+			corr.Verdict = "deterministic"
+			corr.TargetBriefing = brief
+			corr.MatchedTrack = tr
+			corr.LinkSource = LinkSourceDeterministic
+			corr.Confidence = 1.0
+			corr.MatchedKeys = []string{matchedKey}
+			return corr
+		}
+	}
+	corr.RelatedSessionID = e.findUniqueLiveSessionForGitHubPacket(keys, pkt.Repo)
+	return corr
 }
 
 func busEventFromDigestRaw(pkt DigestPacket, raw DigestRawEvent) events.Event {
@@ -215,6 +268,19 @@ func busEventFromDigestRaw(pkt DigestPacket, raw DigestRawEvent) events.Event {
 	}
 	if payload == nil {
 		payload = map[string]any{}
+	}
+	var ent *events.EventEntity
+	r, br, pr := strVal(payload["repo"]), strVal(payload["branch"]), strVal(payload["pr_number"])
+	sid, dev, har := strVal(payload["session_id"]), strVal(payload["device"]), strVal(payload["harness"])
+	if r != "" || br != "" || pr != "" || sid != "" || dev != "" || har != "" {
+		ent = &events.EventEntity{
+			Repo:      r,
+			Branch:    br,
+			PRNumber:  pr,
+			SessionID: sid,
+			Device:    dev,
+			Harness:   har,
+		}
 	}
 	return events.Event{
 		ID:          raw.RawEventID,
@@ -228,6 +294,7 @@ func busEventFromDigestRaw(pkt DigestPacket, raw DigestRawEvent) events.Event {
 		Title:       cmp.Or(raw.Title, pkt.Title),
 		Summary:     cmp.Or(raw.Summary, pkt.Summary),
 		URL:         raw.URL,
+		Entity:      ent,
 		Payload:     payload,
 		CreatedAt:   raw.CreatedAt,
 	}

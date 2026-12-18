@@ -200,6 +200,9 @@ type BriefingItem struct {
 	DigestCount      int                      `json:"digest_count,omitempty"`
 	LinkedTopics     []BriefingLinkedTopic    `json:"linked_topics,omitempty"`
 	AttachedSessions []AttachedSessionSummary `json:"attached_sessions,omitempty"`
+	Tracks           []BriefingTrack          `json:"tracks,omitempty"`
+	SuggestedLinks   []BriefingLinkSuggestion `json:"suggested_links,omitempty"`
+	EntityKeys       []string                 `json:"entity_keys,omitempty"`
 }
 
 // EffectiveUntrustedEvents returns stored untrusted refs or synthesizes one when trusted=false.
@@ -220,9 +223,12 @@ func (b BriefingItem) EffectiveUntrustedEvents() []UntrustedEventRef {
 // BriefingDigestLink summarizes one Digest linked to a BriefingItem in timeline order.
 type BriefingDigestLink struct {
 	BriefingID    string         `json:"briefing_id"`
+	TrackID       string         `json:"track_id,omitempty"`
 	DigestID      string         `json:"digest_id"`
 	Role          string         `json:"role"`
 	LinkedAt      string         `json:"linked_at"`
+	Category      string         `json:"category,omitempty"`
+	Trusted       bool           `json:"trusted"`
 	Title         string         `json:"title,omitempty"`
 	Summary       string         `json:"summary,omitempty"`
 	EventCount    int            `json:"event_count,omitempty"`

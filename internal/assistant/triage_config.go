@@ -46,30 +46,78 @@ type SettleTierConfig struct {
 
 // EventTriageConfig holds the visible Policy & Prompt configuration for single-path Digest -> Triage -> Briefing.
 type EventTriageConfig struct {
-	Enabled               *bool              `json:"enabled,omitempty"`
-	IngestAuditEvents     *bool              `json:"ingest_audit_events,omitempty"`
-	SettleTiers           []SettleTierConfig `json:"settle_tiers,omitempty"`
-	MaxPendingPackets     int                `json:"max_pending_packets,omitempty"`
-	CompactionMode        string             `json:"compaction_mode,omitempty"` // auto | always | off
-	CompactMinEvents      int                `json:"compact_min_events,omitempty"`
-	CompactMaxChars       int                `json:"compact_max_chars,omitempty"`
-	CompactionModel       string             `json:"compaction_model,omitempty"`
-	Model                 string             `json:"model,omitempty"`
-	ResearchModel         string             `json:"research_model,omitempty"`
-	PriorContextDays      int                `json:"prior_context_days,omitempty"`
-	MaxDefers             int                `json:"max_defers,omitempty"`
-	RespectQuietHours     *bool              `json:"respect_quiet_hours,omitempty"`
-	TriageInstructions    string             `json:"triage_instructions,omitempty"`
-	SuggestRules          *bool              `json:"suggest_rules,omitempty"`
-	FYIttlHoursByCategory map[string]int     `json:"fyi_ttl_hours_by_category,omitempty"`
-	BoardMaxItems         int                `json:"board_max_items,omitempty"`
-	OverflowMode          string             `json:"overflow_mode,omitempty"` // collapse_fyi | drop_oldest_fyi
-	ScheduledFlushEnabled *bool              `json:"scheduled_flush_enabled,omitempty"`
-	ScheduledFlushTimes   []string           `json:"scheduled_flush_times,omitempty"`
-	WatchBackoffMinutes   []int              `json:"watch_backoff_minutes,omitempty"`
-	WatchMaxChecks        int                `json:"watch_max_checks,omitempty"`
-	DigestRetentionDays   int                `json:"digest_retention_days,omitempty"`
-	BriefingRetentionDays int                `json:"briefing_retention_days,omitempty"`
+	Enabled               *bool                   `json:"enabled,omitempty"`
+	IngestAuditEvents     *bool                   `json:"ingest_audit_events,omitempty"`
+	SettleTiers           []SettleTierConfig      `json:"settle_tiers,omitempty"`
+	MaxPendingPackets     int                     `json:"max_pending_packets,omitempty"`
+	CompactionMode        string                  `json:"compaction_mode,omitempty"` // auto | always | off
+	CompactMinEvents      int                     `json:"compact_min_events,omitempty"`
+	CompactMaxChars       int                     `json:"compact_max_chars,omitempty"`
+	CompactionModel       string                  `json:"compaction_model,omitempty"`
+	Model                 string                  `json:"model,omitempty"`
+	ResearchModel         string                  `json:"research_model,omitempty"`
+	PriorContextDays      int                     `json:"prior_context_days,omitempty"`
+	MaxDefers             int                     `json:"max_defers,omitempty"`
+	RespectQuietHours     *bool                   `json:"respect_quiet_hours,omitempty"`
+	TriageInstructions    string                  `json:"triage_instructions,omitempty"`
+	SuggestRules          *bool                   `json:"suggest_rules,omitempty"`
+	FYIttlHoursByCategory map[string]int          `json:"fyi_ttl_hours_by_category,omitempty"`
+	BoardMaxItems         int                     `json:"board_max_items,omitempty"`
+	OverflowMode          string                  `json:"overflow_mode,omitempty"` // collapse_fyi | drop_oldest_fyi
+	ScheduledFlushEnabled *bool                   `json:"scheduled_flush_enabled,omitempty"`
+	ScheduledFlushTimes   []string                `json:"scheduled_flush_times,omitempty"`
+	WatchBackoffMinutes   []int                   `json:"watch_backoff_minutes,omitempty"`
+	WatchMaxChecks        int                     `json:"watch_max_checks,omitempty"`
+	DigestRetentionDays   int                     `json:"digest_retention_days,omitempty"`
+	BriefingRetentionDays int                     `json:"briefing_retention_days,omitempty"`
+	Grouping              *BriefingGroupingConfig `json:"grouping,omitempty"`
+}
+
+// DefaultBriefingGroupingConfig returns default Multi-Track Briefing correlation settings.
+func DefaultBriefingGroupingConfig() BriefingGroupingConfig {
+	on := true
+	return BriefingGroupingConfig{
+		Enabled:                &on,
+		JevEnabled:             &on,
+		JevAutoAttachThreshold: 0.85,
+		JevAutoAttachMargin:    0.25,
+		JevSuggestThreshold:    0.55,
+		UntrustedSemanticMode:  UntrustedSemanticSuggestOnly,
+		MaxTracksPerBriefing:   6,
+		GroupingInstructions:   "",
+	}
+}
+
+func normalizeBriefingGroupingConfig(raw *BriefingGroupingConfig) *BriefingGroupingConfig {
+	def := DefaultBriefingGroupingConfig()
+	var g BriefingGroupingConfig
+	if raw != nil {
+		g = *raw
+	}
+	g.Enabled = cloneBoolPtr(g.Enabled, def.Enabled)
+	g.JevEnabled = cloneBoolPtr(g.JevEnabled, def.JevEnabled)
+	if g.JevAutoAttachThreshold <= 0 {
+		g.JevAutoAttachThreshold = def.JevAutoAttachThreshold
+	}
+	if g.JevAutoAttachMargin <= 0 && raw == nil {
+		g.JevAutoAttachMargin = def.JevAutoAttachMargin
+	} else if raw != nil && raw.JevAutoAttachMargin == 0 {
+		g.JevAutoAttachMargin = def.JevAutoAttachMargin
+	}
+	if g.JevSuggestThreshold <= 0 {
+		g.JevSuggestThreshold = def.JevSuggestThreshold
+	}
+	switch strings.ToLower(strings.TrimSpace(g.UntrustedSemanticMode)) {
+	case UntrustedSemanticHighJev:
+		g.UntrustedSemanticMode = UntrustedSemanticHighJev
+	default:
+		g.UntrustedSemanticMode = UntrustedSemanticSuggestOnly
+	}
+	if g.MaxTracksPerBriefing <= 0 {
+		g.MaxTracksPerBriefing = def.MaxTracksPerBriefing
+	}
+	g.GroupingInstructions = truncateText(strings.TrimSpace(g.GroupingInstructions), 2000)
+	return &g
 }
 
 // DefaultSettleTiers returns the built-in visible Settle Tier table evaluated in order.
@@ -126,6 +174,7 @@ func DefaultFYIttlHoursByCategory() map[string]int {
 func DefaultEventTriageConfig() EventTriageConfig {
 	on := true
 	off := false
+	defGrp := DefaultBriefingGroupingConfig()
 	return EventTriageConfig{
 		Enabled:               &on,
 		IngestAuditEvents:     &off,
@@ -150,6 +199,7 @@ func DefaultEventTriageConfig() EventTriageConfig {
 		WatchMaxChecks:        DefaultTriageWatchMaxChecks,
 		DigestRetentionDays:   DefaultTriageDigestRetentionDays,
 		BriefingRetentionDays: DefaultTriageBriefingRetainDays,
+		Grouping:              &defGrp,
 	}
 }
 
@@ -256,6 +306,7 @@ func normalizeEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 	if t.BriefingRetentionDays <= 0 {
 		t.BriefingRetentionDays = def.BriefingRetentionDays
 	}
+	t.Grouping = normalizeBriefingGroupingConfig(t.Grouping)
 	return t
 }
 
@@ -272,6 +323,9 @@ func cloneEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 	}
 	if cp.WatchBackoffMinutes != nil {
 		cp.WatchBackoffMinutes = slices.Clone(cp.WatchBackoffMinutes)
+	}
+	if cp.Grouping != nil {
+		cp.Grouping = normalizeBriefingGroupingConfig(cp.Grouping)
 	}
 	return cp
 }
@@ -337,6 +391,30 @@ func validateEventTriageConfig(t EventTriageConfig) error {
 	for cat, hrs := range t.FYIttlHoursByCategory {
 		if hrs < 1 || hrs > 720 {
 			return newErr(fmt.Sprintf("events.triage.fyi_ttl_hours_by_category[%q] must be between 1 and 720", cat), http.StatusBadRequest)
+		}
+	}
+	return validateBriefingGroupingConfig(t.Grouping)
+}
+
+func validateBriefingGroupingConfig(g *BriefingGroupingConfig) error {
+	if g == nil {
+		return nil
+	}
+	if g.JevSuggestThreshold != 0 && (g.JevSuggestThreshold < 0.1 || g.JevSuggestThreshold > 0.99) {
+		return newErr("events.triage.grouping.jev_suggest_threshold must be between 0.1 and 0.99", http.StatusBadRequest)
+	}
+	if g.JevAutoAttachThreshold != 0 && (g.JevAutoAttachThreshold < 0.1 || g.JevAutoAttachThreshold > 0.99) {
+		return newErr("events.triage.grouping.jev_auto_attach_threshold must be between 0.1 and 0.99", http.StatusBadRequest)
+	}
+	if g.JevSuggestThreshold != 0 && g.JevAutoAttachThreshold != 0 && g.JevSuggestThreshold > g.JevAutoAttachThreshold {
+		return newErr("events.triage.grouping.jev_suggest_threshold cannot exceed jev_auto_attach_threshold", http.StatusBadRequest)
+	}
+	if g.JevAutoAttachMargin < 0 || g.JevAutoAttachMargin > 0.5 {
+		return newErr("events.triage.grouping.jev_auto_attach_margin must be between 0 and 0.5", http.StatusBadRequest)
+	}
+	if g.MaxTracksPerBriefing != 0 {
+		if err := validateTriageIntRange("events.triage.grouping.max_tracks_per_briefing", g.MaxTracksPerBriefing, 1, 20, ""); err != nil {
+			return err
 		}
 	}
 	return nil

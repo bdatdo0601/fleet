@@ -7,6 +7,7 @@
     formatBriefingNextCheckHint,
   } from "../../lib/chat/briefingGroups";
   import { priorityBadgeForScore } from "../../lib/chat/briefingPriority";
+  import { type MergeTargetOption, mergeBriefings } from "../../lib/chat/briefingTracks";
   import { readErrorMessage } from "../../lib/decode";
   import type { DigestIgnoreScope } from "../../lib/digest";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
@@ -17,6 +18,7 @@
   import CreateTriageRuleModal from "../triage/CreateTriageRuleModal.svelte";
   import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
   import BriefingLinkedChips from "./BriefingLinkedChips.svelte";
+  import BriefingTracksSection from "./BriefingTracksSection.svelte";
 
   interface Props {
     item: BriefingItem;
@@ -25,6 +27,7 @@
     busy?: boolean;
     urgent?: boolean;
     standalone?: boolean;
+    mergeTargets?: MergeTargetOption[];
     onFocusTopic?: (topicID: string, channelID?: string) => Promise<void> | void;
     onRefreshBoard?: () => Promise<void> | void;
     onAction: (
@@ -41,6 +44,7 @@
     busy = false,
     urgent = false,
     standalone = false,
+    mergeTargets = [],
     onFocusTopic,
     onRefreshBoard,
     onAction,
@@ -131,6 +135,18 @@
 
   function closeMenu() {
     menuOpen = false;
+  }
+
+  async function handleMergeInto(target: MergeTargetOption) {
+    closeMenu();
+
+    try {
+      await mergeBriefings(target.id, item.digest_id, "Merged from briefing card menu");
+      appStore.toast(`Merged into "${target.title}"`, "ok");
+      await onRefreshBoard?.();
+    } catch (err) {
+      appStore.toast(readErrorMessage(err), "error");
+    }
   }
 
   $effect(() => {
@@ -233,6 +249,15 @@
 
   <BriefingLinkedChips {item} {busy} {onFocusTopic} onChanged={onRefreshBoard} />
 
+  <BriefingTracksSection
+    briefingId={item.digest_id}
+    tracks={item.tracks ?? []}
+    suggestedLinks={item.suggested_links ?? []}
+    mode="collapsed"
+    {busy}
+    onChanged={onRefreshBoard}
+  />
+
   {#if item.external_links && item.external_links.length > 0}
     <div class="pl-4">
       <ExternalLinkChips links={item.external_links} compact={true} max={3} />
@@ -241,6 +266,15 @@
 
   {#if expanded}
     <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4] min-w-0">
+      <BriefingTracksSection
+        briefingId={item.digest_id}
+        tracks={item.tracks ?? []}
+        suggestedLinks={[]}
+        mode="expanded"
+        {busy}
+        onChanged={onRefreshBoard}
+      />
+
       {#if showFullSummary}
         <div class="text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words">{item.summary}</div>
       {/if}
@@ -293,6 +327,12 @@
                   <div class="flex flex-wrap items-center justify-between gap-1.5">
                     <div class="flex flex-wrap items-center gap-1 min-w-0">
                       <Badge text={link.role} variant="neutral" />
+                      {#if link.category}
+                        <Badge text={link.category} variant="neutral" />
+                      {/if}
+                      {#if link.trusted === false}
+                        <Badge text="untrusted" variant="warn" />
+                      {/if}
                       <span class="text-text truncate max-w-[200px]">{link.digest?.title || link.digest_id}</span>
                       {#if link.digest?.triage_outcome}
                         <span class="text-text-soft">({link.digest.triage_outcome})</span>
@@ -436,6 +476,24 @@
             >
               Defer 24h
             </button>
+
+            {#if mergeTargets.length > 0}
+              <div class="h-px bg-border my-0.5"></div>
+              <div class="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-text-soft">
+                Merge into Briefing
+              </div>
+              {#each mergeTargets.slice(0, 6) as target (target.id)}
+                <button
+                  type="button"
+                  class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer truncate"
+                  role="menuitem"
+                  title={`${target.title} (${target.groupLabel})`}
+                  onclick={() => void handleMergeInto(target)}
+                >
+                  {target.title}
+                </button>
+              {/each}
+            {/if}
 
             <div class="h-px bg-border my-0.5"></div>
             <button

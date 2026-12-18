@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"strings"
 	"time"
@@ -57,6 +58,26 @@ func (e *Engine) handleFilterStreamIngress(ctx context.Context, ec *EventContext
 	return e.routeEventIntoDigestPacket(ctx, cfg.Events, ec)
 }
 
+func marshalEventPayloadAndEntityExcerpt(ev events.Event) string {
+	if ev.Entity == nil {
+		return marshalPayloadExcerpt(ev.Payload)
+	}
+	merged := make(map[string]any, len(ev.Payload)+6)
+	maps.Copy(merged, ev.Payload)
+	setIfEmpty := func(k, v string) {
+		if strings.TrimSpace(v) != "" && strings.TrimSpace(strVal(merged[k])) == "" {
+			merged[k] = v
+		}
+	}
+	setIfEmpty("repo", ev.Entity.Repo)
+	setIfEmpty("branch", ev.Entity.Branch)
+	setIfEmpty("pr_number", ev.Entity.PRNumber)
+	setIfEmpty("session_id", ev.Entity.SessionID)
+	setIfEmpty("device", ev.Entity.Device)
+	setIfEmpty("harness", ev.Entity.Harness)
+	return marshalPayloadExcerpt(merged)
+}
+
 func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfig, ec *EventContext) error {
 	ev := ec.Event
 	now := ec.Now
@@ -85,7 +106,7 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 		Trusted:        ec.Trusted,
 		TrustSource:    ec.TrustSource,
 		Evidence:       evidenceForEvent(ev),
-		PayloadExcerpt: marshalPayloadExcerpt(ev.Payload),
+		PayloadExcerpt: marshalEventPayloadAndEntityExcerpt(ev),
 		CreatedAt:      cmp.Or(ev.CreatedAt, formatTimerUTC(now.UTC())),
 	}
 

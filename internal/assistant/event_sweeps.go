@@ -47,6 +47,8 @@ type sweepAgentSnapshot struct {
 	UpdatedAt       string                 `json:"updated_at"`
 	Summary         string                 `json:"summary"`
 	GitDiffStat     string                 `json:"git_diff_stat"`
+	GitRemoteURL    string                 `json:"git_remote_url,omitempty"`
+	ExternalLinks   []events.EventLink     `json:"external_links,omitempty"`
 	TurnCount       int                    `json:"turn_count"`
 	PendingAction   map[string]string      `json:"pending_action,omitempty"`
 	LiveProgress    *attentionLiveProgress `json:"live_progress,omitempty"`
@@ -219,6 +221,10 @@ func (e *Engine) sweepWaitingAgentsFromSnapshots(cfg EventsConfig, snaps []sweep
 		if len(s.PendingAction) > 0 {
 			payload["pending_action"] = s.PendingAction
 		}
+		if s.GitRemoteURL != "" {
+			payload["git_remote_url"] = s.GitRemoteURL
+		}
+		canonRepo := cmp.Or(events.CanonicalRepoFromRemoteURL(s.GitRemoteURL), s.Repo)
 		_, _, _ = e.deps.PublishEvent(events.Event{
 			Type:      "agent.waiting_dwell",
 			Severity:  "warn",
@@ -228,7 +234,16 @@ func (e *Engine) sweepWaitingAgentsFromSnapshots(cfg EventsConfig, snaps []sweep
 			DedupeKey: fmt.Sprintf("dwell:%s:%s", s.SessionID, stamp),
 			Title:     fmt.Sprintf("Agent waiting %dm+: %s", int(now.Sub(refTime).Minutes()), label),
 			Summary:   strings.TrimSpace(fmt.Sprintf("%s (%s on %s) has been stuck in %s since %s. %s", label, s.Harness, s.Device, s.State, refTimeStr, detail)),
-			Payload:   payload,
+			Links:     s.ExternalLinks,
+			Entity: &events.EventEntity{
+				SessionID: s.SessionID,
+				Repo:      canonRepo,
+				Branch:    s.Branch,
+				Device:    s.Device,
+				Harness:   s.Harness,
+				State:     s.State,
+			},
+			Payload: payload,
 		})
 	}
 }

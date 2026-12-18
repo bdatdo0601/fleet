@@ -127,6 +127,8 @@ func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watc
 			StateChanged:  false,
 			Summary:       cleanAuthor + ": " + TruncateRunes(text, 200),
 			LastAssistant: text,
+			GitRemoteURL:  row.gitRemoteURL,
+			ExternalLinks: unmarshalSessionExternalLinksJSON(row.externalLinksJSON),
 			ChangedAt:     nowISO,
 			EventID:       noteEventID,
 		}

@@ -108,6 +108,9 @@ func buildHandoffEventPayload(sess agents.Session, status, msg, nextStep, channe
 	if watchID != "" {
 		payload["watch_id"] = watchID
 	}
+	if strings.TrimSpace(sess.GitRemoteURL) != "" {
+		payload["git_remote_url"] = sess.GitRemoteURL
+	}
 	return payload
 }
 
@@ -157,6 +160,10 @@ func (f *Fleet) HandoffSession(_ context.Context, caller *registry.Device, targe
 	// The handoff text and session metadata come from the session's device. Only content that an
 	// admin caller wrote about an admin-device session wakes the assistant as trusted.
 	originTrusted := IsAdmin(caller) && isTrustedAdminDevice(f.Registry, sess.Device)
+	entity, links := buildAgentEventEntityAndLinks(
+		sess.SessionID, sess.Repo, sess.GitRemoteURL, sess.Branch, sess.Device, sess.Harness, sess.State, "",
+		sess.ExternalLinks, msg+"\n"+nextStep,
+	)
 	ev, _, err := f.Events.Publish(events.Event{
 		Type:        "agent.handoff",
 		Severity:    sev,
@@ -167,6 +174,8 @@ func (f *Fleet) HandoffSession(_ context.Context, caller *registry.Device, targe
 		DedupeKey:   fmt.Sprintf("handoff:%s:%d", sess.SessionID, time.Now().UTC().UnixNano()),
 		Title:       fmt.Sprintf("Handoff from %s (%s)", label, status),
 		Summary:     agents.TruncateRunes(msg, 400),
+		Links:       links,
+		Entity:      entity,
 		Payload:     buildHandoffEventPayload(sess, status, msg, nextStep, channelID, topicID, req.BriefingID, watchID, note.ID, originTrusted),
 	})
 	if err != nil {

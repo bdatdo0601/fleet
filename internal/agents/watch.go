@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -20,27 +21,29 @@ var defaultWatchEvents = []string{"idle", "waiting_permission", "waiting_questio
 
 // StateTransition describes a lifecycle state change observed for a session.
 type StateTransition struct {
-	SessionID     string            `json:"session_id"`
-	Device        string            `json:"device"`
-	Harness       string            `json:"harness"`
-	Backend       string            `json:"backend,omitempty"`
-	Name          string            `json:"name"`
-	Title         string            `json:"title"`
-	Repo          string            `json:"repo,omitempty"`
-	Branch        string            `json:"branch,omitempty"`
-	CWD           string            `json:"cwd,omitempty"`
-	OldState      string            `json:"old_state"`
-	NewState      string            `json:"new_state"`
-	CloseReason   string            `json:"close_reason,omitempty"`
-	StateChanged  bool              `json:"state_changed"`
-	PendingAction map[string]string `json:"pending_action,omitempty"`
-	Summary       string            `json:"summary,omitempty"`
-	GitStatus     string            `json:"git_status,omitempty"`
-	GitDiffStat   string            `json:"git_diff_stat,omitempty"`
-	LastAssistant string            `json:"last_assistant,omitempty"`
-	LiveProgress  *LiveProgress     `json:"live_progress,omitempty"`
-	ChangedAt     string            `json:"changed_at"`
-	StaleSweep    bool              `json:"-"`
+	SessionID     string             `json:"session_id"`
+	Device        string             `json:"device"`
+	Harness       string             `json:"harness"`
+	Backend       string             `json:"backend,omitempty"`
+	Name          string             `json:"name"`
+	Title         string             `json:"title"`
+	Repo          string             `json:"repo,omitempty"`
+	Branch        string             `json:"branch,omitempty"`
+	CWD           string             `json:"cwd,omitempty"`
+	OldState      string             `json:"old_state"`
+	NewState      string             `json:"new_state"`
+	CloseReason   string             `json:"close_reason,omitempty"`
+	StateChanged  bool               `json:"state_changed"`
+	PendingAction map[string]string  `json:"pending_action,omitempty"`
+	Summary       string             `json:"summary,omitempty"`
+	GitStatus     string             `json:"git_status,omitempty"`
+	GitDiffStat   string             `json:"git_diff_stat,omitempty"`
+	LastAssistant string             `json:"last_assistant,omitempty"`
+	LiveProgress  *LiveProgress      `json:"live_progress,omitempty"`
+	GitRemoteURL  string             `json:"git_remote_url,omitempty"`
+	ExternalLinks []events.EventLink `json:"external_links,omitempty"`
+	ChangedAt     string             `json:"changed_at"`
+	StaleSweep    bool               `json:"-"`
 	// EventID is the session_events row written in the same transaction; it identifies
 	// this transition uniquely, unlike ChangedAt, which has 1-second resolution.
 	EventID int64 `json:"-"`
@@ -207,6 +210,8 @@ func buildCloseTransition(row *sessionRow, reason, nowISO string) StateTransitio
 		GitStatus:     row.gitStatus,
 		GitDiffStat:   row.gitDiffStat,
 		LastAssistant: lastAsst,
+		GitRemoteURL:  row.gitRemoteURL,
+		ExternalLinks: unmarshalSessionExternalLinksJSON(row.externalLinksJSON),
 		ChangedAt:     nowISO,
 	}
 }
@@ -707,21 +712,23 @@ func (h *Hub) WaitForSessionEvent(ctx context.Context, p WatchWaitParams) (Watch
 			targetName = row.name
 			if p.IncludeCurrent && slices.Contains(events, row.state) {
 				tr := StateTransition{
-					SessionID:   row.sessionID,
-					Device:      row.device,
-					Harness:     row.harness,
-					Backend:     row.backend,
-					Name:        row.name,
-					Title:       row.title,
-					Repo:        row.repo,
-					Branch:      row.branch,
-					CWD:         row.cwd,
-					OldState:    row.state,
-					NewState:    row.state,
-					CloseReason: row.closeReason,
-					Summary:     row.summary,
-					GitDiffStat: row.gitDiffStat,
-					ChangedAt:   row.stateChangedAt,
+					SessionID:     row.sessionID,
+					Device:        row.device,
+					Harness:       row.harness,
+					Backend:       row.backend,
+					Name:          row.name,
+					Title:         row.title,
+					Repo:          row.repo,
+					Branch:        row.branch,
+					CWD:           row.cwd,
+					OldState:      row.state,
+					NewState:      row.state,
+					CloseReason:   row.closeReason,
+					Summary:       row.summary,
+					GitDiffStat:   row.gitDiffStat,
+					GitRemoteURL:  row.gitRemoteURL,
+					ExternalLinks: unmarshalSessionExternalLinksJSON(row.externalLinksJSON),
+					ChangedAt:     row.stateChangedAt,
 				}
 				h.mu.Unlock()
 				return WatchWaitResult{Matched: true, Event: &tr}, nil
