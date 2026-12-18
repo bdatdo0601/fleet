@@ -10,6 +10,7 @@ func Stage2TriageJSONSchema(suggestRules bool) map[string]any {
 		"absorb_briefing_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 		"bundle_key":          map[string]any{"type": "string"},
 		"replace_facts":       map[string]any{"type": "boolean"},
+		"keep_item_indices":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
 		"link_decision":       map[string]any{"type": "string", "enum": []string{"attach", "suggest", "new"}},
 		"suggest_briefing_id": map[string]any{"type": "string"},
 		"suggest_reason":      map[string]any{"type": "string"},

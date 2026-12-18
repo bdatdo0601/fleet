@@ -121,6 +121,8 @@
       <option value="resolved">Resolved</option>
       <option value="snoozed">Snoozed</option>
       <option value="rule_created">Rule Created</option>
+      <option value="user_noise">Marked Noise</option>
+      <option value="item_dropped">Dropped Item</option>
     </select>
     <button type="submit" class="btn btn-sm">Search</button>
   </form>

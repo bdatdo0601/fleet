@@ -386,6 +386,7 @@ func (e *Engine) persistBriefingMutation(
 	prep preparedBriefingMutation,
 	chID, nowISO string,
 ) (BriefingItem, string, error) {
+	keptLinks := filterPacketExternalLinksByKeptItems(pkt, dec.KeepItemIndices)
 	if target != nil {
 		role := BriefingDigestRoleUpdated
 		outcome := TriageOutcomeUpdatedBriefing
@@ -420,7 +421,7 @@ func (e *Engine) persistBriefingMutation(
 			NextCheckAt:     prep.nextCheckAt,
 			WatchMaxChecks:  tCfg.WatchMaxChecks,
 			ExpiresAt:       resolveBriefingTTLHours(tCfg, pkt.Category, prep.urgency),
-			ExternalLinks:   pkt.ExternalLinks,
+			ExternalLinks:   keptLinks,
 			Bindings:        pkt.Bindings,
 			Trusted:         &trusted,
 			UntrustedEvents: pkt.UntrustedEvents,
@@ -451,7 +452,7 @@ func (e *Engine) persistBriefingMutation(
 		SuggestedAction: dec.SuggestedAction,
 		Facts:           prep.facts,
 		OpenLoops:       prep.loops,
-		ExternalLinks:   pkt.ExternalLinks,
+		ExternalLinks:   keptLinks,
 		Bindings:        pkt.Bindings,
 		UntrustedEvents: pkt.UntrustedEvents,
 		WatchCondition:  dec.WatchCondition,

@@ -348,7 +348,7 @@
                   </td>
                   <td class={TABLE_TD_CLS} data-label="Feedback">
                     <span class="font-mono text-[11px] text-text-muted tabular-nums">
-                      {sig.done} done · {sig.snoozed} snooze · {sig.rule_created} rules
+                      {sig.done} done · {sig.user_noise ?? 0} noise · {sig.snoozed} snooze · {sig.rule_created} rules
                     </span>
                   </td>
                   <td class={TABLE_TD_CLS} data-label="Action">
@@ -385,7 +385,7 @@
             </span>
           </div>
           <p class="m-0 text-xs text-text-muted">
-            Synthesized from recent user actions and source signal rates; injected directly into Stage 2 user context.
+            Primary editorial policy injected into Stage 2 user context. Rules under <code>## Always Follow</code> stay pinned across auto-distillation while <code>## Learned from Feedback</code> updates automatically.
           </p>
         </div>
 

@@ -59,6 +59,7 @@ type triageDecisionItem struct {
 	AbsorbBriefingIDs []string         `json:"absorb_briefing_ids,omitempty"`
 	BundleKey         string           `json:"bundle_key,omitempty"`
 	ReplaceFacts      bool             `json:"replace_facts,omitempty"`
+	KeepItemIndices   *[]int           `json:"keep_item_indices,omitempty"`
 	LinkDecision      string           `json:"link_decision,omitempty"` // attach | suggest | new
 	SuggestBriefingID string           `json:"suggest_briefing_id,omitempty"`
 	SuggestReason     string           `json:"suggest_reason,omitempty"`

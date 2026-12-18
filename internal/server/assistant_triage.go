@@ -32,6 +32,12 @@ func registerAssistantTriageAndRuleRoutes(
 			MatchExpr     string `json:"match_expr"`
 			RuleName      string `json:"rule_name"`
 			RuleAction    string `json:"rule_action"`
+			NoiseCategory string `json:"noise_category"`
+			PolicyRule    string `json:"policy_rule"`
+			MuteSource    bool   `json:"mute_source"`
+			ItemText      string `json:"item_text"`
+			ItemURL       string `json:"item_url"`
+			ItemTitle     string `json:"item_title"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
@@ -53,6 +59,12 @@ func registerAssistantTriageAndRuleRoutes(
 			MatchExpr:     req.MatchExpr,
 			RuleName:      req.RuleName,
 			RuleAction:    req.RuleAction,
+			NoiseCategory: req.NoiseCategory,
+			PolicyRule:    req.PolicyRule,
+			MuteSource:    req.MuteSource,
+			ItemText:      req.ItemText,
+			ItemURL:       req.ItemURL,
+			ItemTitle:     req.ItemTitle,
 		})
 		if err != nil {
 			return err

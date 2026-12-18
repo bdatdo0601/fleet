@@ -18,6 +18,8 @@
   import CreateTriageRuleModal from "../triage/CreateTriageRuleModal.svelte";
   import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
   import BriefingLinkedChips from "./BriefingLinkedChips.svelte";
+  import BriefingNoiseModal from "./BriefingNoiseModal.svelte";
+  import BriefingRollingItems from "./BriefingRollingItems.svelte";
   import BriefingTracksSection from "./BriefingTracksSection.svelte";
 
   interface Props {
@@ -33,7 +35,15 @@
     onAction: (
       item: BriefingItem,
       action: DigestActionKind,
-      opts?: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string; forceNewTopic?: boolean },
+      opts?: {
+        hours?: number;
+        scope?: DigestIgnoreScope;
+        onTimeout?: string;
+        forceNewTopic?: boolean;
+        itemText?: string;
+        itemUrl?: string;
+        itemTitle?: string;
+      },
     ) => Promise<void> | void;
   }
 
@@ -135,6 +145,14 @@
 
   function closeMenu() {
     menuOpen = false;
+  }
+
+  function openNoiseModal() {
+    closeMenu();
+    appStore.openModal("Mark Noise & Teach Triage", BriefingNoiseModal, {
+      item,
+      onDone: onRefreshBoard,
+    });
   }
 
   async function handleMergeInto(target: MergeTargetOption) {
@@ -258,7 +276,7 @@
     onChanged={onRefreshBoard}
   />
 
-  {#if item.external_links && item.external_links.length > 0}
+  {#if item.external_links && item.external_links.length > 0 && !(expanded && item.archetype === "rolling_digest")}
     <div class="pl-4">
       <ExternalLinkChips links={item.external_links} compact={true} max={3} />
     </div>
@@ -279,7 +297,13 @@
         <div class="text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words">{item.summary}</div>
       {/if}
 
-      {#if item.facts && item.facts.length > 0}
+      {#if item.archetype === "rolling_digest"}
+        <BriefingRollingItems
+          {item}
+          {busy}
+          onDropItem={(opts) => void onAction(item, "drop_item", opts)}
+        />
+      {:else if item.facts && item.facts.length > 0}
         <ul class="m-0 pl-4 list-disc flex flex-col gap-0.5 text-text-muted wrap-anywhere">
           {#each item.facts as fact, idx (`${idx}:${fact}`)}
             <li>{fact}</li>
@@ -424,6 +448,15 @@
 
         <button
           type="button"
+          class="btn px-2 py-[2px] text-[11px]"
+          disabled={busy}
+          onclick={openNoiseModal}
+        >
+          Noise
+        </button>
+
+        <button
+          type="button"
           class={`btn px-1.5 py-[2px] text-[11px]${menuOpen ? " bg-accent-soft text-accent-text" : ""}`}
           aria-label="More briefing actions"
           aria-haspopup="menu"
@@ -499,6 +532,14 @@
             {/if}
 
             <div class="h-px bg-border my-0.5"></div>
+            <button
+              type="button"
+              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
+              role="menuitem"
+              onclick={openNoiseModal}
+            >
+              Noise / Teach…
+            </button>
             <button
               type="button"
               class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"

@@ -64,7 +64,7 @@ func wrapPromptStr(raw string, untrusted bool) string {
 	return clean
 }
 
-func extractStructuredEventItems(items []events.EventItem, untrusted, fenceContent bool, details map[string]any) {
+func extractStructuredEventItems(items []events.EventItem, untrusted, fenceContent bool, details map[string]any, nextIdx *int) {
 	if len(items) == 0 {
 		return
 	}
@@ -109,6 +109,10 @@ func extractStructuredEventItems(items []events.EventItem, untrusted, fenceConte
 			row["url"] = u
 		}
 		if len(row) > 0 {
+			if nextIdx != nil {
+				row["index"] = *nextIdx
+				*nextIdx++
+			}
 			rows = append(rows, row)
 			if len(rows) >= 8 {
 				break
@@ -139,13 +143,13 @@ func appendHintsSummaryToDetails(h *events.EventTriageHints, details map[string]
 	}
 }
 
-func extractPromptPayloadHighlights(pkt DigestPacket, re DigestRawEvent) map[string]any {
+func extractPromptPayloadHighlightsIndexed(pkt DigestPacket, re DigestRawEvent, nextIdx *int) map[string]any {
 	untrusted := !re.Trusted
 	forceFenceItems := untrusted || pkt.Archetype == events.ArchetypeRollingDigest || pkt.Category == "rss" || (re.TriageHints != nil && re.TriageHints.ContentTrust == "untrusted")
 	details := make(map[string]any)
 
 	if len(re.Items) > 0 {
-		extractStructuredEventItems(re.Items, untrusted, forceFenceItems, details)
+		extractStructuredEventItems(re.Items, untrusted, forceFenceItems, details, nextIdx)
 	}
 	appendHintsSummaryToDetails(re.TriageHints, details)
 
@@ -153,7 +157,7 @@ func extractPromptPayloadHighlights(pkt DigestPacket, re DigestRawEvent) map[str
 		var payload map[string]any
 		if err := json.Unmarshal([]byte(re.PayloadExcerpt), &payload); err == nil && len(payload) > 0 {
 			if len(re.Items) == 0 {
-				extractRSSPayloadDetails(payload, untrusted, details)
+				extractRSSPayloadDetails(payload, untrusted, details, nextIdx)
 			} else {
 				if rawSources, ok := payload["sources"].([]any); ok && len(rawSources) > 0 {
 					if srcs := extractRSSPayloadSources(rawSources, untrusted); len(srcs) > 0 {
@@ -201,7 +205,7 @@ func extractSingleRSSItem(m map[string]any, untrusted bool) map[string]any {
 	return item
 }
 
-func extractRSSPayloadItems(rawItems []any, untrusted bool) []map[string]any {
+func extractRSSPayloadItems(rawItems []any, untrusted bool, nextIdx *int) []map[string]any {
 	items := make([]map[string]any, 0, min(len(rawItems), 8))
 	for _, elem := range rawItems {
 		m, ok := elem.(map[string]any)
@@ -210,6 +214,10 @@ func extractRSSPayloadItems(rawItems []any, untrusted bool) []map[string]any {
 		}
 		item := extractSingleRSSItem(m, untrusted)
 		if len(item) > 0 {
+			if nextIdx != nil {
+				item["index"] = *nextIdx
+				*nextIdx++
+			}
 			items = append(items, item)
 			if len(items) >= 8 {
 				break
@@ -239,9 +247,9 @@ func extractRSSPayloadSources(rawSources []any, untrusted bool) []string {
 	return srcs
 }
 
-func extractRSSPayloadDetails(payload map[string]any, untrusted bool, details map[string]any) {
+func extractRSSPayloadDetails(payload map[string]any, untrusted bool, details map[string]any, nextIdx *int) {
 	if rawItems, ok := payload["items"].([]any); ok && len(rawItems) > 0 {
-		if items := extractRSSPayloadItems(rawItems, untrusted); len(items) > 0 {
+		if items := extractRSSPayloadItems(rawItems, untrusted, nextIdx); len(items) > 0 {
 			details["items"] = items
 		}
 	}
@@ -408,7 +416,7 @@ func (e *Engine) buildTriageUserContext() map[string]any {
 			ctxMap["stream_preferences"] = truncateText(strings.TrimSpace(prefs), 1200)
 		}
 		if pol, polErr := v.ReadFile(triagePolicyVaultPath); polErr == nil && !isScaffoldOnlyMemory(pol) {
-			ctxMap["distilled_policy"] = truncateText(strings.TrimSpace(pol), 1600)
+			ctxMap["distilled_policy"] = truncateText(strings.TrimSpace(pol), 2000)
 		}
 	}
 	if e.store != nil {
@@ -483,7 +491,7 @@ func (s *Store) queryUserActionFeedbackLocked(cutoffISO string, queryLimit int) 
 		 LEFT JOIN assistant_briefing_items b ON b.id = d.briefing_id
 		 WHERE d.stage = 'user'
 		   AND d.created_at >= ?
-		   AND d.outcome IN ('open_thread', 'snoozed', 'rule_created', 'resolved')
+		   AND d.outcome IN ('open_thread', 'snoozed', 'rule_created', 'resolved', 'user_noise', 'item_dropped')
 		 ORDER BY d.id DESC LIMIT ?`,
 		cutoffISO, queryLimit,
 	)
@@ -497,8 +505,13 @@ func (s *Store) queryUserActionFeedbackLocked(cutoffISO string, queryLimit int) 
 		var urg, cat, head, outcome, reason, createdAt string
 		if sErr := rows.Scan(&urg, &cat, &head, &outcome, &reason, &createdAt); sErr == nil {
 			verb := outcome
-			if outcome == "open_thread" {
+			switch outcome {
+			case "open_thread":
 				verb = "opened_thread"
+			case "user_noise":
+				verb = "marked_noise"
+			case "item_dropped":
+				verb = "dropped_item"
 			}
 			if line := formatUserFeedbackLine(verb, urg, cat, head, reason); line != "" {
 				out = append(out, triageFeedbackRow{ts: createdAt, line: line})
