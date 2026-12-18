@@ -130,4 +130,49 @@ describe('TriageGroupingSection', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Add Rule' }));
     await waitFor(() => expect(createdName).toBe('Billing ticket matcher'));
   });
+
+  it('handles null calibration slices gracefully without getting stuck refreshing', async () => {
+    testServer.use(
+      http.get('*/v1/assistant/triage/correlation-rules', () => HttpResponse.json({ rules: [] })),
+      http.get('*/v1/assistant/triage/grouping/feedback*', () =>
+        HttpResponse.json({
+          total_events: 0,
+          auto_attached: 0,
+          suggested: 0,
+          user_merged: 0,
+          user_split: 0,
+          user_accepted: 0,
+          user_rejected: 0,
+          jev_buckets: null,
+          recommendations: null,
+          recent_lessons: null,
+          recent_events: null,
+          active_rules_count: 0,
+          exclusions_count: 0,
+        })
+      )
+    );
+
+    render(TriageGroupingSection, {
+      props: {
+        grouping: {
+          enabled: true,
+          jev_enabled: true,
+          jev_auto_attach_threshold: 0.85,
+          jev_auto_attach_margin: 0.15,
+          jev_suggest_threshold: 0.55,
+          untrusted_semantic_mode: 'suggest_only',
+          max_tracks_per_briefing: 8,
+          grouping_instructions: '',
+        },
+        onChange: vi.fn(),
+      },
+    });
+
+    await waitFor(() => expect(screen.getByText('Auto-attached: 0')).toBeTruthy());
+    const refreshBtn = screen.getByRole('button', { name: 'Refresh Calibration' });
+
+    expect(refreshBtn).toBeTruthy();
+    expect(refreshBtn.hasAttribute('disabled')).toBe(false);
+  });
 });

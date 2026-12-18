@@ -383,6 +383,9 @@
   </div>
 
   {#if calibration}
+    {@const buckets = calibration.jev_buckets ?? []}
+    {@const recs = calibration.recommendations ?? []}
+    {@const lessons = calibration.recent_lessons ?? []}
     <div class="flex flex-wrap items-center gap-2 text-xs">
       <Badge text={`Auto-attached: ${calibration.auto_attached}`} variant="info" />
       <Badge text={`Suggested: ${calibration.suggested}`} variant="neutral" />
@@ -393,9 +396,9 @@
       <Badge text={`Exclusions: ${calibration.exclusions_count}`} variant="neutral" />
     </div>
 
-    {#if calibration.jev_buckets.length > 0}
+    {#if buckets.length > 0}
       <div class="flex flex-wrap gap-2 text-[11px] text-text-muted">
-        {#each calibration.jev_buckets as bucket (bucket.bucket)}
+        {#each buckets as bucket (bucket.bucket)}
           <span class="px-2 py-1 rounded-[6px] border border-border-subtle bg-surface-alt/40 font-mono">
             Jev {bucket.bucket}: {bucket.total} total · {bucket.splits} split · {bucket.accepted}/{bucket.rejected} link
           </span>
@@ -403,18 +406,18 @@
       </div>
     {/if}
 
-    {#if calibration.recommendations.length > 0}
+    {#if recs.length > 0}
       <ul class="m-0 pl-4 list-disc flex flex-col gap-1 text-xs text-text-muted">
-        {#each calibration.recommendations as rec, idx (`${idx}:${rec}`)}
+        {#each recs as rec, idx (`${idx}:${rec}`)}
           <li>{rec}</li>
         {/each}
       </ul>
     {/if}
 
-    {#if calibration.recent_lessons.length > 0}
+    {#if lessons.length > 0}
       <div class="flex flex-col gap-1 text-[11px] text-text-soft">
         <span class="font-medium text-text-muted">Recent User Split / Merge Lessons</span>
-        {#each calibration.recent_lessons.slice(0, 5) as lesson, idx (`${idx}:${lesson}`)}
+        {#each lessons.slice(0, 5) as lesson, idx (`${idx}:${lesson}`)}
           <div>· {lesson}</div>
         {/each}
       </div>

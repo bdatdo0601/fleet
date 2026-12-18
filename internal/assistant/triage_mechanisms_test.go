@@ -406,3 +406,165 @@ func TestRollingDigestSkipsJevAndConsolidatesByRollingKey(t *testing.T) {
 		t.Fatalf("expected exactly 1 consolidated rolling briefing for rolling_key=%s, got %d (board=%+v)", rk, rollingCount, board)
 	}
 }
+
+func TestRunTriageSweepAndDistillResolveAPIKeyOPRef(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		authHeaders []string
+	)
+	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		mu.Unlock()
+
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		var sysMsg, userMsg string
+		for _, m := range msgs {
+			if mm, ok := m.(map[string]any); ok {
+				switch mm["role"] {
+				case "system":
+					sysMsg, _ = mm["content"].(string)
+				case "user":
+					userMsg, _ = mm["content"].(string)
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(sysMsg, "Triage Editorial Policy") {
+			writeOpenRouterCompletionJSON(w, "# Triage Editorial Policy\n\n## Signal Boosts\n- Keep CI alerts actionable.\n", "stop")
+			return
+		}
+		var reqPayload struct {
+			Packets []struct {
+				DigestID string `json:"digest_id"`
+			} `json:"packets"`
+		}
+		_ = json.Unmarshal([]byte(userMsg), &reqPayload)
+		decisions := make([]map[string]any, 0, len(reqPayload.Packets))
+		for _, pkt := range reqPayload.Packets {
+			decisions = append(decisions, map[string]any{
+				"digest_id":   pkt.DigestID,
+				"action":      "noise",
+				"notify_mode": "silent",
+				"reason":      "resolved op key worked",
+			})
+		}
+		outBytes, _ := json.Marshal(map[string]any{"decisions": decisions})
+		writeOpenRouterCompletionJSON(w, string(outBytes), "stop")
+	})
+
+	eng.SetOPReader(func(_ context.Context, ref string) (string, error) {
+		if ref == "op://FleetAgent/OpenRouterAPI/credential" {
+			return "sk-or-from-1password", nil
+		}
+		return "", context.DeadlineExceeded
+	})
+
+	cfg := eng.Config()
+	cfg.APIKey = ""
+	cfg.APIKeyOPRef = "op://FleetAgent/OpenRouterAPI/credential"
+	cfg.LocalLLM.Enabled = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	_, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
+		TraceKey:         "op-ref-test-1",
+		Category:         "github",
+		Subject:          "github:fleet/app#1",
+		SuggestedChannel: "general",
+		Title:            "OP ref test packet",
+		Severity:         "info",
+		SettleTier:       SettleTierConfig{ID: "fast", Label: "Fast", MaxEventsPerPacket: 5},
+		Now:              now,
+		RawEvent: DigestRawEvent{
+			RawEventID: 910,
+			EventType:  "github.push",
+			Source:     "github",
+			Title:      "Push",
+			CreatedAt:  now.Format(time.RFC3339),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := eng.RunTriageSweep(t.Context(), now.Add(5*time.Second), TriageSweepOptions{Mode: "sweep", Force: true})
+	if st.LastError != "" || st.ReviewedCount != 1 {
+		t.Fatalf("expected clean triage sweep using resolved 1Password key, got status=%+v", st)
+	}
+
+	distilled, err := eng.DistillTriagePolicy(t.Context(), "manual")
+	if err != nil || !strings.Contains(distilled.Markdown, "Keep CI alerts actionable") {
+		t.Fatalf("expected DistillTriagePolicy using 1Password key to succeed, got %+v err=%v", distilled, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(authHeaders) < 2 {
+		t.Fatalf("expected both triage sweep and policy distill LLM calls, got %d (%v)", len(authHeaders), authHeaders)
+	}
+	for _, h := range authHeaders {
+		if h != "Bearer sk-or-from-1password" {
+			t.Fatalf("expected Authorization 'Bearer sk-or-from-1password', got %q", h)
+		}
+	}
+}
+
+func TestGetTriageStatusDoesNotInflateCountsAcrossSweeps(t *testing.T) {
+	t.Parallel()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	now := time.Now().UTC()
+	for i := range 2 {
+		if _, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
+			TraceKey:         "status-count-" + string(rune('a'+i)),
+			Category:         "other",
+			Subject:          "subj-" + string(rune('a'+i)),
+			SuggestedChannel: "general",
+			Title:            "Settling item",
+			Severity:         "info",
+			SettleTier:       SettleTierConfig{ID: "hold", Label: "Hold", DebounceSeconds: 600, MaxWaitSeconds: 600, MaxEventsPerPacket: 10},
+			Now:              now,
+			RawEvent: DigestRawEvent{
+				RawEventID: int64(920 + i),
+				EventType:  "custom.note",
+				Source:     "test",
+				Title:      "Note",
+				CreatedAt:  now.Format(time.RFC3339),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st1 := eng.RunTriageSweep(t.Context(), now, TriageSweepOptions{Mode: "sweep"})
+	st2 := eng.RunTriageSweep(t.Context(), now, TriageSweepOptions{Mode: "sweep"})
+	stLive := eng.GetTriageStatus()
+	if st1.SettlingCount != 2 || st2.SettlingCount != 2 || stLive.SettlingCount != 2 {
+		t.Fatalf("expected SettlingCount to remain 2 across sweeps without accumulating, got st1=%d st2=%d live=%d", st1.SettlingCount, st2.SettlingCount, stLive.SettlingCount)
+	}
+}
+
+func TestBuildGroupingCalibrationSummaryEmptySlicesNotNull(t *testing.T) {
+	t.Parallel()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	sum, err := eng.store.BuildGroupingCalibrationSummary(50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txt := string(raw)
+	if !strings.Contains(txt, `"recent_lessons":[]`) || !strings.Contains(txt, `"recent_events":[]`) {
+		t.Fatalf("expected empty non-null recent_lessons and recent_events arrays, got %s", txt)
+	}
+}

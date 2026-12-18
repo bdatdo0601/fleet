@@ -126,7 +126,12 @@ func (e *Engine) GetTriageStatus() TriageStatus {
 	}
 	st.PendingDigestsCount = e.store.CountPendingDigests()
 	st.OpenCount = e.store.CountActiveBriefingItems("")
+	st.ReadyCount = 0
+	st.SettlingCount = 0
+	st.DeferredCount = 0
+	st.NextDueAt = ""
 	if page, pErr := e.store.ListDigestPacketsPage(DigestListOptions{PacketState: PacketStateCollecting, Limit: 200}); pErr == nil {
+		st.DeferredCount = page.DeferredCount
 		nowISO := formatTimerUTC(e.nowUTC())
 		for _, pkt := range page.Items {
 			if pkt.SettleUntil == "" || pkt.SettleUntil <= nowISO {
@@ -280,7 +285,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 	if mode != "briefing" {
 		mode = "sweep"
 	}
-	cfg := e.Config()
+	cfg, cfgResolveErr := e.resolveSweepRuntimeConfig(ctx)
 	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
 
 	e.triageMu.Lock()
@@ -344,8 +349,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 		reviewedCount += len(stage0Decisions)
 	}
 	if len(stage2Queue) > 0 {
-		stage2Reviewed, _ := e.runStage2TriageBatches(ctx, cfg, tCfg, stage2Queue, candMap, candTopics, mode, opts.Force, now, notifyByChannel, sweepKeyToBriefing, sweepBundleToBriefing, &st)
-		reviewedCount += stage2Reviewed
+		reviewedCount += e.runOrFailStage2Sweep(ctx, cfg, cfgResolveErr, tCfg, stage2Queue, candMap, candTopics, mode, opts.Force, now, notifyByChannel, sweepKeyToBriefing, sweepBundleToBriefing, &st)
 	}
 	if len(notifyByChannel) > 0 {
 		e.emitRolledUpTriageNotifications(ctx, cfg, notifyByChannel, now)
@@ -370,6 +374,47 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 		})
 	}
 	return st
+}
+
+func (e *Engine) resolveSweepRuntimeConfig(ctx context.Context) (Config, error) {
+	rtCfg, err := e.resolveRuntimeConfig(ctx)
+	if err != nil {
+		return e.Config(), err
+	}
+	return rtCfg, nil
+}
+
+func (e *Engine) runOrFailStage2Sweep(
+	ctx context.Context,
+	cfg Config,
+	cfgResolveErr error,
+	tCfg EventTriageConfig,
+	stage2Queue []stage2LLMRequestPacket,
+	candMap map[string]Topic,
+	candTopics []map[string]any,
+	mode string,
+	force bool,
+	now time.Time,
+	notifyByChannel map[string]*triageChannelNotifySummary,
+	sweepKeyToBriefing map[string]string,
+	sweepBundleToBriefing map[string]string,
+	st *TriageStatus,
+) int {
+	if cfgResolveErr != nil && strings.TrimSpace(cfg.APIKey) == "" && triageModelNeedsAPIKey(cfg, tCfg) {
+		err := fmt.Errorf("resolve assistant API key: %w", cfgResolveErr)
+		st.LastError = err.Error()
+		e.handleStage2TriageFailure(ctx, stage2Queue, mode, err, now)
+		return 0
+	}
+	reviewed, _ := e.runStage2TriageBatches(ctx, cfg, tCfg, stage2Queue, candMap, candTopics, mode, force, now, notifyByChannel, sweepKeyToBriefing, sweepBundleToBriefing, st)
+	return reviewed
+}
+
+func triageModelNeedsAPIKey(cfg Config, tCfg EventTriageConfig) bool {
+	if !cfg.LocalLLM.Enabled {
+		return true
+	}
+	return !strings.HasPrefix(strings.ToLower(strings.TrimSpace(resolveTriageModel(cfg, tCfg))), "local/")
 }
 
 // ForceTriageDigestPacket seals and immediately triages one Digest packet on user command.
