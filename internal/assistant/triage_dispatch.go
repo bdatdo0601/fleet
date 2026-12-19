@@ -311,20 +311,22 @@ func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg Even
 	if score <= 0 {
 		score = fallbackPriorityScoreForPacket(pkt, urgency)
 	}
-	headline := cmp.Or(strings.TrimSpace(dec.Headline), pkt.Title)
-	if pkt.PacketSummary != nil && strings.TrimSpace(dec.Headline) == "" {
-		headline = cmp.Or(pkt.PacketSummary.Headline, headline)
+	headline := polishBriefingHeadline(dec.Headline)
+	if headline == "" && pkt.PacketSummary != nil {
+		headline = polishBriefingHeadline(pkt.PacketSummary.Headline)
 	}
-	facts := append([]string(nil), dec.Facts...)
+	headline = cmp.Or(headline, polishBriefingHeadline(pkt.Title), strings.TrimSpace(pkt.Title))
+	rawFacts := dec.Facts
 	loops := append([]PacketOpenLoop(nil), dec.OpenLoops...)
 	if pkt.PacketSummary != nil {
-		if len(facts) == 0 {
-			facts = pkt.PacketSummary.Facts
+		if len(rawFacts) == 0 {
+			rawFacts = pkt.PacketSummary.Facts
 		}
 		if len(loops) == 0 {
 			loops = pkt.PacketSummary.OpenLoops
 		}
 	}
+	facts := polishBriefingFacts(rawFacts, headline, maxBriefingNewFacts)
 
 	targetState := BriefingStateActive
 	if isResearch {
@@ -394,13 +396,14 @@ func (e *Engine) persistBriefingMutation(
 			role = BriefingDigestRoleResearch
 		}
 		trusted := target.Trusted && pkt.Trusted
-		headlinePatch := strings.TrimSpace(dec.Headline)
+		headlinePatch := polishBriefingHeadline(dec.Headline)
 		if headlinePatch == "" && strings.TrimSpace(target.Headline) == "" {
 			headlinePatch = prep.headline
 		}
-		summaryPatch := strings.TrimSpace(dec.Summary)
+		effectiveHeadline := cmp.Or(headlinePatch, target.Headline)
+		summaryPatch := polishBriefingSummary(dec.Summary, effectiveHeadline)
 		if summaryPatch == "" && strings.TrimSpace(target.Summary) == "" {
-			summaryPatch = cleanEventText(pkt.Summary)
+			summaryPatch = polishBriefingSummary(pkt.Summary, effectiveHeadline)
 		}
 		saved, err := e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
 			ChannelID:       chID,
@@ -447,7 +450,7 @@ func (e *Engine) persistBriefingMutation(
 		PriorityScore:   prep.score,
 		PriorityReason:  dec.PriorityReason,
 		Headline:        prep.headline,
-		Summary:         cmp.Or(strings.TrimSpace(dec.Summary), cleanEventText(pkt.Summary)),
+		Summary:         cmp.Or(polishBriefingSummary(dec.Summary, prep.headline), polishBriefingSummary(pkt.Summary, prep.headline)),
 		LiveStatus:      dec.LiveStatus,
 		SuggestedAction: dec.SuggestedAction,
 		Facts:           prep.facts,

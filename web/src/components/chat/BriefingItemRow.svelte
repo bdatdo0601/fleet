@@ -7,19 +7,23 @@
     formatBriefingNextCheckHint,
   } from "../../lib/chat/briefingGroups";
   import { priorityBadgeForScore } from "../../lib/chat/briefingPriority";
+  import { briefingSummaryAddsDetail, distinctBriefingFacts } from "../../lib/chat/briefingText";
   import { type MergeTargetOption, mergeBriefings } from "../../lib/chat/briefingTracks";
   import { readErrorMessage } from "../../lib/decode";
   import type { DigestIgnoreScope } from "../../lib/digest";
+  import type { ExternalLink } from "../../lib/externalLinks";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
-  import { fetchBriefingDigests } from "../../lib/triageRulesApi";
-  import type { BriefingDigestLink } from "../../lib/triageTypes";
   import Badge from "../Badge.svelte";
   import CreateTriageRuleModal from "../triage/CreateTriageRuleModal.svelte";
   import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
+  import BriefingFullTextModal from "./BriefingFullTextModal.svelte";
+  import BriefingItemMenu from "./BriefingItemMenu.svelte";
   import BriefingLinkedChips from "./BriefingLinkedChips.svelte";
+  import BriefingLinkGroups from "./BriefingLinkGroups.svelte";
   import BriefingNoiseModal from "./BriefingNoiseModal.svelte";
   import BriefingRollingItems from "./BriefingRollingItems.svelte";
+  import BriefingTimeline from "./BriefingTimeline.svelte";
   import BriefingTracksSection from "./BriefingTracksSection.svelte";
 
   interface Props {
@@ -61,32 +65,8 @@
   }: Props = $props();
 
   let expanded = $state(false);
-  let timelineOpen = $state(false);
-  let timelineLoading = $state(false);
-  let timelineError = $state("");
-  let timelineDigests = $state<BriefingDigestLink[]>([]);
-  let timelineLoaded = $state(false);
   let menuOpen = $state(false);
   let wrapEl = $state<HTMLDivElement | null>(null);
-
-  async function toggleTimeline() {
-    timelineOpen = !timelineOpen;
-
-    if (timelineOpen && !timelineLoaded && !timelineLoading) {
-      timelineLoading = true;
-      timelineError = "";
-
-      try {
-        const res = await fetchBriefingDigests(item.digest_id);
-        timelineDigests = Array.isArray(res?.digests) ? res.digests : [];
-        timelineLoaded = true;
-      } catch (err) {
-        timelineError = readErrorMessage(err);
-      } finally {
-        timelineLoading = false;
-      }
-    }
-  }
 
   function openRuleModal() {
     closeMenu();
@@ -125,9 +105,10 @@
       : "",
   );
 
-  const showFullSummary = $derived(
-    Boolean(item.summary && item.summary.replace(/\s+/g, " ").trim() !== line),
-  );
+  const isRolling = $derived(item.archetype === "rolling_digest");
+  const showFullSummary = $derived(briefingSummaryAddsDetail(item.summary, line));
+  const facts = $derived(distinctBriefingFacts(item.facts, line));
+  const hasLinks = $derived((item.external_links?.length ?? 0) > 0);
 
   const dotCls = $derived(
     sevLower === "critical" || sevLower === "error"
@@ -145,6 +126,15 @@
 
   function closeMenu() {
     menuOpen = false;
+  }
+
+  function openFullText() {
+    closeMenu();
+    appStore.openModal("Briefing", BriefingFullTextModal, { item, timestamp }, { wide: true });
+  }
+
+  function dropLink(link: ExternalLink, fullLabel: string) {
+    return onAction(item, "drop_item", { itemUrl: link.url, itemTitle: fullLabel });
   }
 
   function openNoiseModal() {
@@ -276,7 +266,7 @@
     onChanged={onRefreshBoard}
   />
 
-  {#if item.external_links && item.external_links.length > 0 && !(expanded && item.archetype === "rolling_digest")}
+  {#if hasLinks && !expanded}
     <div class="pl-4">
       <ExternalLinkChips links={item.external_links} compact={true} max={3} />
     </div>
@@ -297,18 +287,22 @@
         <div class="text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words">{item.summary}</div>
       {/if}
 
-      {#if item.archetype === "rolling_digest"}
+      {#if isRolling}
         <BriefingRollingItems
           {item}
           {busy}
           onDropItem={(opts) => void onAction(item, "drop_item", opts)}
         />
-      {:else if item.facts && item.facts.length > 0}
+      {:else if facts.length > 0}
         <ul class="m-0 pl-4 list-disc flex flex-col gap-0.5 text-text-muted wrap-anywhere">
-          {#each item.facts as fact, idx (`${idx}:${fact}`)}
+          {#each facts as fact, idx (`${idx}:${fact}`)}
             <li>{fact}</li>
           {/each}
         </ul>
+      {/if}
+
+      {#if hasLinks}
+        <BriefingLinkGroups links={item.external_links} {busy} onDropLink={isRolling ? dropLink : undefined} />
       {/if}
 
       {#if item.open_loops && item.open_loops.length > 0}
@@ -329,46 +323,7 @@
       {/if}
 
       {#if (item.digest_count ?? 0) > 0}
-        <div class="flex flex-col gap-1">
-          <button
-            type="button"
-            class="self-start bg-transparent border-0 p-0 text-[11px] font-medium text-accent-text hover:underline cursor-pointer"
-            onclick={() => void toggleTimeline()}
-          >
-            {timelineOpen ? "▾" : "▸"} Timeline ({item.digest_count} Digest{item.digest_count === 1 ? "" : "s"})
-          </button>
-
-          {#if timelineOpen}
-            <div class="rounded-[6px] border border-border-subtle bg-surface-alt/50 px-2 py-1.5 flex flex-col gap-1 text-[11px]">
-              {#if timelineLoading}
-                <span class="text-text-soft">Loading linked Digests…</span>
-              {:else if timelineError}
-                <span class="text-danger-text">{timelineError}</span>
-              {:else if timelineDigests.length === 0}
-                <span class="text-text-soft">No linked Digest packets recorded.</span>
-              {:else}
-                {#each timelineDigests as link (`${link.digest_id}:${link.linked_at}`)}
-                  <div class="flex flex-wrap items-center justify-between gap-1.5">
-                    <div class="flex flex-wrap items-center gap-1 min-w-0">
-                      <Badge text={link.role} variant="neutral" />
-                      {#if link.category}
-                        <Badge text={link.category} variant="neutral" />
-                      {/if}
-                      {#if link.trusted === false}
-                        <Badge text="untrusted" variant="warn" />
-                      {/if}
-                      <span class="text-text truncate max-w-[200px]">{link.digest?.title || link.digest_id}</span>
-                      {#if link.digest?.triage_outcome}
-                        <span class="text-text-soft">({link.digest.triage_outcome})</span>
-                      {/if}
-                    </div>
-                    <span class="font-mono text-[10.5px] text-text-soft">{relTime(link.linked_at)}</span>
-                  </div>
-                {/each}
-              {/if}
-            </div>
-          {/if}
-        </div>
+        <BriefingTimeline briefingId={item.digest_id} count={item.digest_count ?? 0} />
       {/if}
 
       {#if item.suggested_action || isNeedsInput}
@@ -446,6 +401,10 @@
           </button>
         {/if}
 
+        <button type="button" class="btn px-2 py-[2px] text-[11px]" onclick={openFullText}>
+          Full text
+        </button>
+
         <button
           type="button"
           class="btn px-2 py-[2px] text-[11px]"
@@ -471,95 +430,15 @@
         </button>
 
         {#if menuOpen}
-          <div
-            class="basis-full min-w-0 p-1 rounded-[8px] border border-border-strong bg-surface shadow-overlay flex flex-col gap-0.5 text-xs"
-            role="menu"
-            aria-label="Briefing item actions"
-          >
-            <div class="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-text-soft">
-              Defer
-            </div>
-            <button
-              type="button"
-              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
-              role="menuitem"
-              onclick={() => {
-                closeMenu();
-                void onAction(item, "defer", { hours: 4 });
-              }}
-            >
-              Defer 4h
-            </button>
-            <button
-              type="button"
-              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
-              role="menuitem"
-              onclick={() => {
-                closeMenu();
-                void onAction(item, "defer", { onTimeout: "briefing" });
-              }}
-            >
-              Defer to next briefing
-            </button>
-            <button
-              type="button"
-              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
-              role="menuitem"
-              onclick={() => {
-                closeMenu();
-                void onAction(item, "defer", { hours: 24 });
-              }}
-            >
-              Defer 24h
-            </button>
-
-            {#if mergeTargets.length > 0}
-              <div class="h-px bg-border my-0.5"></div>
-              <div class="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.04em] text-text-soft">
-                Merge into Briefing
-              </div>
-              {#each mergeTargets.slice(0, 6) as target (target.id)}
-                <button
-                  type="button"
-                  class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer truncate"
-                  role="menuitem"
-                  title={`${target.title} (${target.groupLabel})`}
-                  onclick={() => void handleMergeInto(target)}
-                >
-                  {target.title}
-                </button>
-              {/each}
-            {/if}
-
-            <div class="h-px bg-border my-0.5"></div>
-            <button
-              type="button"
-              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
-              role="menuitem"
-              onclick={openNoiseModal}
-            >
-              Noise / Teach…
-            </button>
-            <button
-              type="button"
-              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text hover:bg-surface-alt cursor-pointer"
-              role="menuitem"
-              onclick={openRuleModal}
-            >
-              Control / Add Rule…
-            </button>
-            <button
-              type="button"
-              class="text-left max-md:min-h-10 px-2 py-1 rounded-[6px] bg-transparent border-0 text-text-muted hover:bg-surface-alt cursor-pointer"
-              role="menuitem"
-              onclick={() => {
-                closeMenu();
-                appStore.navigate("#agent/triage/rules");
-              }}
-            >
-              Manage Triage Rules →
-            </button>
-          </div>
+          <BriefingItemMenu
+            {item}
+            {mergeTargets}
+            onClose={closeMenu}
+            {onAction}
+            onMergeInto={handleMergeInto}
+            onOpenNoise={openNoiseModal}
+            onOpenRule={openRuleModal}
+          />
         {/if}
       </div>
     </div>

@@ -189,10 +189,10 @@ INTELLIGENT GROUPING & ROLLING DIGESTS:
 - Always emit clean section-level group_key and group_label (e.g. "rss" / "Reading & RSS", "mail" / "Mail", "repo:owner/repo" / "owner/repo"), never per-item trace keys or URLs.
 
 TRUE EXECUTIVE SUMMARIZATION (NO VERBATIM COPY-PASTE):
-- NEVER copy raw event titles, raw URL bullet lists ("- [Source] Title (https://...)"), raw email preheaders, or boilerplate prefixes ("RSS: N new items...", "RSS [Source]: ...", "Slack message in #...") into headline or summary.
-- headline (<=100 chars): crisp takeaway of what matters (e.g. "Reading: AI benchmark flaws, Go Skydive alt, Signal verification & 3 more").
-- summary: 2-4 concise sentences synthesizing themes, context, and why it matters. It MUST differ from headline, omit raw URLs, and on "update_briefing" MUST synthesize the combined rolling state (prior Briefing + new packet).
-- facts[]: up to 6 crisp, scannable takeaways (never raw logs or URL lists). On "update_briefing" or rolling rollups, set "replace_facts": true to curate and deduplicate facts[].
+- NEVER copy raw event titles, raw URL bullet lists ("- [Source] Title (https://...)"), raw email preheaders, or boilerplate prefixes ("RSS: N new items...", "RSS [Source]: ...", "Slack message in #...", "Re:", "Fwd:") into headline, summary, or facts. Links are shown separately; never put URLs in text fields.
+- headline (<=100 chars, no trailing period): lead with the subject and the current state or takeaway, not the source or event type. Good: "Release v2.3 blocked on failing e2e suite", "Reading: AI benchmark flaws, Go Skydive alt, Signal verification & 3 more". Bad: "GitHub notification", "New messages in #eng", "RSS digest update".
+- summary: 2-4 short sentences. Sentence 1 states what happened or changed and who is involved. Sentence 2 states why it matters to the user (tie to user_context / active projects when relevant). Add what is pending or next only when it is real. It MUST NOT restate the headline, and on "update_briefing" MUST describe the combined current state (prior Briefing + new packet), not only the newest event.
+- facts[]: up to 6 scannable bullets, each <=140 chars, one concrete fact per bullet (who/what/when/number/state), no duplicates of the headline, summary, or each other, never raw logs or URL lists. For rolling digests, write one bullet per kept item in the same order as the kept items, naming the item ("SQLite WAL internals: how checkpoints avoid writer stalls"). On "update_briefing" or rolling rollups, set "replace_facts": true and return the full curated, deduplicated list.
 - Mixed digests: when a packet contains numbered items[] ("index": 0, 1, ...) and only a subset are relevant (e.g. dropping ads/promos or off-topic posts), emit "keep_item_indices" with ONLY the 0-based indices of kept items so dropped URLs are stripped from Briefing links. Omit "keep_item_indices" to keep all links.
 
 NOTIFICATION DELIVERY ("notify_mode"):

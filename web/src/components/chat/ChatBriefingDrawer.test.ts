@@ -1,5 +1,5 @@
 // oxlint-disable landmines/colocated-tests -- component integration test exercises ChatBriefingDrawer
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getStringProp, parseJsonObject } from '../../lib/decode';
@@ -611,24 +611,24 @@ describe('ChatBriefingDrawer', () => {
               digest_id: 'dg-init-1',
               role: 'created',
               linked_at: iso(-10 * 60_000),
-              digest: { id: 'dg-init-1', title: 'PR #77 opened', triage_outcome: 'surfaced' },
+              title: 'PR #77 opened',
+              summary: 'Opened by alice with the deploy manifest change.',
+              triage_outcome: 'surfaced',
             },
             {
               briefing_id: 'br-split-1',
               digest_id: 'dg-upd-2',
               role: 'updated',
               linked_at: iso(-5 * 60_000),
-              digest: {
-                id: 'dg-upd-2',
-                title: 'CI succeeded on PR #77',
-                triage_outcome: 'updated_briefing',
-              },
+              title: 'CI succeeded on PR #77',
+              triage_outcome: 'updated_briefing',
             },
           ],
         })
       )
     );
 
+    render(ModalHost);
     render(ChatBriefingDrawer, { props: { active: true } });
 
     const headline = await screen.findByText('Approve PR #77 deploy');
@@ -645,6 +645,107 @@ describe('ChatBriefingDrawer', () => {
 
     await screen.findByText('PR #77 opened');
     await screen.findByText('CI succeeded on PR #77');
+
+    expect(screen.queryByText('Opened by alice with the deploy manifest change.')).toBeNull();
+    const sourceToggles = screen.getAllByRole('button', { name: 'Show source text' });
+    expect(sourceToggles).toHaveLength(1);
+    await fireEvent.click(sourceToggles[0]);
+    await screen.findByText('Opened by alice with the deploy manifest change.');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Full text' }));
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByRole('heading', { name: 'Approve PR #77 deploy' });
+    within(dialog).getByText('PR #77 needs final deploy sign-off.');
+    within(dialog).getByText('Approve production deploy workflow');
+    await within(dialog).findByText('Opened by alice with the deploy manifest change.');
+    within(dialog).getByRole('button', { name: 'Copy text' });
+  });
+
+  it('groups expanded briefing links by provider and site, and drops a rolling digest link', async () => {
+    const now = Date.now();
+    const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+    const longLabel = 'Checkpoint starvation in SQLite WAL mode and how to avoid writer stalls';
+    const postedBodies: { action: string; item_url: string }[] = [];
+
+    let boardItem = {
+      digest_id: 'lb-links-1',
+      category: 'rss',
+      archetype: 'rolling_digest',
+      severity: 'info',
+      subject: 'interest:rss',
+      title: 'Daily reading',
+      brief_line: 'Reading: SQLite WAL, Go GC, and a related PR',
+      summary: 'Storage and runtime posts tied to the fleet store work.',
+      external_links: [
+        { rel: 'source', provider: 'rss', label: longLabel, url: 'https://example.com/wal' },
+        {
+          rel: 'source',
+          provider: 'github',
+          label: 'fleet PR #12',
+          url: 'https://github.com/o/fleet/pull/12',
+        },
+        { rel: 'source', provider: 'rss', label: 'GC pacing notes', url: 'https://example.com/gc' },
+        { rel: 'source', provider: 'rss', label: 'Ad: webinar', url: 'https://ads.example.net/w' },
+      ],
+      channel_id: 'general',
+      group_key: 'rss',
+      group_label: 'Reading & RSS',
+      urgency: 'fyi',
+      event_count: 1,
+      created_at: iso(-10 * 60_000),
+      updated_at: iso(-10 * 60_000),
+    };
+
+    testServer.use(
+      http.get('/v1/assistant/briefing', () =>
+        HttpResponse.json({
+          items: [boardItem],
+          counts: { total: 1, action: 0, fyi: 1, deferred: 0 },
+          max_items: 24,
+          recheck_policy: 'active',
+        })
+      ),
+      http.post('/v1/assistant/briefing/:id/action', async ({ request }) => {
+        const body = parseJsonObject(await request.text()) ?? {};
+        const itemUrl = getStringProp(body, 'item_url');
+        postedBodies.push({ action: getStringProp(body, 'action'), item_url: itemUrl });
+        boardItem = {
+          ...boardItem,
+          external_links: boardItem.external_links.filter((l) => l.url !== itemUrl),
+        };
+
+        return HttpResponse.json({ ok: true });
+      })
+    );
+
+    render(ChatBriefingDrawer, { props: { active: true } });
+
+    await fireEvent.click(
+      await screen.findByRole('button', { name: 'Reading: SQLite WAL, Go GC, and a related PR' })
+    );
+
+    const linkList = await screen.findByLabelText('Briefing links');
+
+    const headings = within(linkList)
+      .getAllByRole('heading')
+      .map((h) => h.textContent.trim());
+
+    expect(headings).toEqual(['example.com · 2', 'GitHub', 'ads.example.net']);
+
+    within(linkList).getByRole('link', { name: new RegExp(longLabel) });
+
+    await fireEvent.click(
+      within(linkList).getByRole('button', { name: 'Remove link Ad: webinar' })
+    );
+
+    await waitFor(() => {
+      expect(postedBodies).toEqual([
+        { action: 'drop_item', item_url: 'https://ads.example.net/w' },
+      ]);
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('link', { name: /Ad: webinar/ })).toBeNull();
+    });
   });
 
   it('keeps briefing cards non-shrinking inside a min-h-0 vertical scroll container', async () => {
