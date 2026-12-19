@@ -81,6 +81,7 @@ type Opts struct {
 	CodexAppServerSock   string
 	DisableCodexAppSrv   bool
 	DisableStreamTailer  bool
+	AutoRexCodexApp      bool
 	Stdout               io.Writer
 	Stderr               io.Writer
 	StartSessionFn       func(session.StartOpts) (string, error)

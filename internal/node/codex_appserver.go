@@ -61,6 +61,7 @@ type codexAppServerClient struct {
 	ephemeralThreads  map[string]bool
 	activeTurns       map[string]string
 	agentTextBuf      map[string]string
+	autoRexSpawned    map[string]bool
 	pending           map[string]codexPendingReq
 	waiters           map[string]chan codexRPCMsg
 	nextID            atomic.Int64
@@ -81,6 +82,7 @@ func newCodexAppServerClient(d *Daemon, sockPath string) *codexAppServerClient {
 		ephemeralThreads:  map[string]bool{},
 		activeTurns:       map[string]string{},
 		agentTextBuf:      map[string]string{},
+		autoRexSpawned:    map[string]bool{},
 		pending:           map[string]codexPendingReq{},
 		waiters:           map[string]chan codexRPCMsg{},
 	}
@@ -342,7 +344,7 @@ func (c *codexAppServerClient) handleNotification(msg codexRPCMsg) {
 	threadID := mapArgString(params, "threadId")
 
 	switch msg.Method {
-	case "thread/started", "thread/closed", "thread/archived", "thread/status/changed", "serverRequest/resolved":
+	case "thread/started", "thread/closed", "thread/archived", "thread/deleted", "thread/unarchived", "thread/name/updated", "thread/status/changed", "serverRequest/resolved":
 		c.handleThreadLifecycleNotification(msg.Method, threadID, params)
 	default:
 		c.handleTurnAndDeltaNotification(msg.Method, threadID, params)

@@ -52,6 +52,14 @@ func (c *claudeDriver) Capabilities(ts *trackedSession) agents.EffectiveCapabili
 			Via:    "claude_uds",
 			Reason: "Claude UDS messaging socket is not active; queue_while_busy disabled to avoid terminal injection mid-turn",
 		}
+	case ts.backend == agents.BackendApp:
+		caps.FollowUpIdle = agents.CapabilityStatus{
+			OK:     false,
+			Code:   agents.ErrCodeCapabilityUnavailable,
+			Via:    "claude_uds",
+			Reason: "Claude app session has no active messaging socket; reply in Claude app",
+		}
+		caps.QueueWhileBusy = caps.FollowUpIdle
 	default:
 		caps.FollowUpIdle = agents.CapabilityStatus{
 			OK:     false,
@@ -61,9 +69,17 @@ func (c *claudeDriver) Capabilities(ts *trackedSession) agents.EffectiveCapabili
 		}
 		caps.QueueWhileBusy = caps.FollowUpIdle
 	}
-	if ptyOK {
+	switch {
+	case ts.backend == agents.BackendApp:
+		caps.RemoteApprove = agents.CapabilityStatus{
+			OK:     false,
+			Code:   agents.ErrCodeCapabilityUnsupported,
+			Via:    "claude_app",
+			Reason: "Claude app does not expose a terminal PTY; approve in Claude app",
+		}
+	case ptyOK:
 		caps.RemoteApprove = agents.CapabilityStatus{OK: true, Via: tgt.via(), ParallelSafe: true}
-	} else {
+	default:
 		caps.RemoteApprove = agents.CapabilityStatus{
 			OK:     false,
 			Code:   agents.ErrCodeCapabilityUnavailable,
@@ -108,6 +124,19 @@ func (c *claudeDriver) FollowUp(ctx context.Context, ts *trackedSession, p agent
 func (c *claudeDriver) RespondPending(ctx context.Context, ts *trackedSession, p agents.NodeRespondPendingParams) (agents.NodeRespondPendingResult, *agents.CapabilityError) {
 	if ts.backend == agents.BackendStandalone || p.Backend == agents.BackendStandalone {
 		return agents.NodeRespondPendingResult{}, c.standaloneDisabled(ts, p.SessionID, "remote_approve")
+	}
+	if ts.backend == agents.BackendApp {
+		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
+			Code:                  agents.ErrCodeCapabilityUnsupported,
+			Provider:              "claude",
+			Backend:               ts.backend,
+			Device:                c.daemon.device,
+			SessionID:             p.SessionID,
+			Capability:            "remote_approve",
+			SessionState:          ts.state,
+			Reason:                "Claude app does not expose a terminal PTY; approve in Claude app",
+			SupportedAlternatives: []string{"respond_in_claude_app"},
+		}
 	}
 	tgt, ok := resolvePTYTarget(ts)
 	if !ok {

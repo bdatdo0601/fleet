@@ -39,7 +39,11 @@ func rexInstalled(pathEnv string) bool {
 }
 
 func rexSessionsFor(spec Spec) []rexSession {
-	out, err := runCmdCapture("rex", "ls", "--json")
+	return rexSessionsForCtx(context.Background(), spec)
+}
+
+func rexSessionsForCtx(ctx context.Context, spec Spec) []rexSession {
+	out, err := runCmdCaptureCtx(ctx, "rex", "ls", "--json")
 	if err != nil {
 		return nil
 	}
@@ -59,7 +63,11 @@ func rexSessionsFor(spec Spec) []rexSession {
 }
 
 func rexSessionID(spec Spec, label string) string {
-	for _, s := range rexSessionsFor(spec) {
+	return rexSessionIDCtx(context.Background(), spec, label)
+}
+
+func rexSessionIDCtx(ctx context.Context, spec Spec, label string) string {
+	for _, s := range rexSessionsForCtx(ctx, spec) {
 		if s.Label == label {
 			return s.SessionID
 		}
@@ -134,7 +142,11 @@ func rexIdleReadyGrace(timeout time.Duration) time.Duration {
 }
 
 func rexSessionReady(spec Spec, name string) bool {
-	if _, ok := rexChildPID(spec, name); !ok {
+	return rexSessionReadyCtx(context.Background(), spec, name)
+}
+
+func rexSessionReadyCtx(ctx context.Context, spec Spec, name string) bool {
+	if _, ok := rexChildPIDCtx(ctx, spec, name); !ok {
 		return false
 	}
 	stateFile := filepath.Join(rexStateDir(spec.Name), name+".json")
@@ -142,6 +154,19 @@ func rexSessionReady(spec Spec, name string) bool {
 		return true
 	}
 	return rexSupportsIdleStart(spec) && hasRexReadyFile(rexReadyFilePath(spec, name))
+}
+
+// CodexSessionExistsContext reports whether a named Codex session exists in tmux or Rex.
+func CodexSessionExistsContext(ctx context.Context, name string) bool {
+	spec, err := GetSpec(HarnessCodex)
+	if err != nil {
+		return false
+	}
+	sess := spec.Prefix + name
+	if tmuxHasSessionCtx(ctx, "="+sess) {
+		return true
+	}
+	return rexSessionIDCtx(ctx, spec, sess) != "" && rexSessionReadyCtx(ctx, spec, name)
 }
 
 func seedIdleRexResumeState(spec Spec, name, resumeID, directory string, pol Policy) {
@@ -399,6 +424,10 @@ func recordRexEarlyExit(stateFile, readyFile, exitFile string, interrupted bool,
 }
 
 func rexWrapperPID(spec Spec, name string) (int, string, bool) {
+	return rexWrapperPIDCtx(context.Background(), spec, name)
+}
+
+func rexWrapperPIDCtx(ctx context.Context, spec Spec, name string) (int, string, bool) {
 	pidPath := filepath.Join(rexStateDir(spec.Name), name+".pid")
 	raw, err := os.ReadFile(pidPath)
 	if err != nil {
@@ -416,7 +445,7 @@ func rexWrapperPID(spec Spec, name string) (int, string, bool) {
 	if len(fields) > 1 {
 		block = fields[1]
 	}
-	cmdLine, err := runCmdCapture("ps", "-o", "command=", "-p", strconv.Itoa(pid))
+	cmdLine, err := runCmdCaptureCtx(ctx, "ps", "-o", "command=", "-p", strconv.Itoa(pid))
 	if err != nil {
 		return 0, "", false
 	}
@@ -428,11 +457,15 @@ func rexWrapperPID(spec Spec, name string) (int, string, bool) {
 }
 
 func rexChildPID(spec Spec, name string) (int, bool) {
-	wrapperPID, _, ok := rexWrapperPID(spec, name)
+	return rexChildPIDCtx(context.Background(), spec, name)
+}
+
+func rexChildPIDCtx(ctx context.Context, spec Spec, name string) (int, bool) {
+	wrapperPID, _, ok := rexWrapperPIDCtx(ctx, spec, name)
 	if !ok {
 		return 0, false
 	}
-	out, err := runCmdCapture("pgrep", "-P", strconv.Itoa(wrapperPID))
+	out, err := runCmdCaptureCtx(ctx, "pgrep", "-P", strconv.Itoa(wrapperPID))
 	if err != nil {
 		return 0, false
 	}
@@ -445,7 +478,7 @@ func rexChildPID(spec Spec, name string) (int, bool) {
 		if err != nil || pid <= 0 {
 			continue
 		}
-		cmdLine, err := runCmdCapture("ps", "-o", "command=", "-p", pidStr)
+		cmdLine, err := runCmdCaptureCtx(ctx, "ps", "-o", "command=", "-p", pidStr)
 		if err != nil {
 			continue
 		}

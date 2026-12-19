@@ -270,6 +270,54 @@ func (d *Daemon) killAgent(target session.KillTarget) error {
 	return killFn(target, d.opts.Stdout, d.opts.Stderr)
 }
 
+func (d *Daemon) snapshotClaudeCloseTargets(ctx context.Context, p agents.NodeCloseParams) []claudeArchiveTarget {
+	if p.DuplicateSpawn {
+		return nil
+	}
+	var out []claudeArchiveTarget
+	seen := map[string]bool{}
+	add := func(id, tp string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] || session.ValidateUUID(id) != nil {
+			return
+		}
+		seen[id] = true
+		out = append(out, claudeArchiveTarget{id: id, transcriptPath: tp})
+	}
+	d.mu.Lock()
+	if ts := d.sessions[p.FullRawID]; ts != nil && ts.harness == session.HarnessClaude {
+		add(p.FullRawID, ts.transcriptPath)
+	}
+	if p.Name != "" {
+		for _, ts := range d.sessions {
+			if ts.harness == session.HarnessClaude && strings.EqualFold(ts.name, p.Name) {
+				add(ts.rawID, ts.transcriptPath)
+			}
+		}
+	}
+	d.mu.Unlock()
+	add(p.FullRawID, "")
+	if p.Name != "" {
+		for _, id := range session.ManagedClaudeSessionIDsContext(ctx, p.Name) {
+			add(id, "")
+		}
+	}
+	return out
+}
+
+type claudeArchiveTarget struct {
+	id             string
+	transcriptPath string
+}
+
+func (d *Daemon) archiveClaudeTargets(targets []claudeArchiveTarget) {
+	for _, tgt := range targets {
+		if err := session.ArchiveClaudeTranscript(tgt.id, tgt.transcriptPath); err != nil {
+			_, _ = fmt.Fprintf(d.opts.Stderr, "fleet: cannot archive Claude session %s: %v\n", tgt.id, err)
+		}
+	}
+}
+
 func (d *Daemon) execClose(ctx context.Context, p agents.NodeCloseParams) error {
 	sessHarness, ok := session.NormalizeHarness(p.Harness)
 	if !ok {
@@ -284,6 +332,10 @@ func (d *Daemon) execClose(ctx context.Context, p agents.NodeCloseParams) error 
 			}
 		}
 	}
+	var claudeTargets []claudeArchiveTarget
+	if sessHarness == session.HarnessClaude {
+		claudeTargets = d.snapshotClaudeCloseTargets(ctx, p)
+	}
 	err := d.killAgent(session.KillTarget{
 		SessionID: p.SessionID,
 		Harness:   sessHarness,
@@ -294,8 +346,38 @@ func (d *Daemon) execClose(ctx context.Context, p agents.NodeCloseParams) error 
 	d.removeTrackedByTarget(p.FullRawID, p.Name)
 	if err == nil {
 		d.codexAS.archiveThreads(ctx, ids, d.opts.Stderr)
+		d.archiveClaudeTargets(claudeTargets)
 	}
 	return err
+}
+
+func (d *Daemon) collectClaudeCloseAllTargets(ctx context.Context, targets []session.KillTarget) []claudeArchiveTarget {
+	var claudeTargets []claudeArchiveTarget
+	seen := map[string]bool{}
+	add := func(id, tp string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] || session.ValidateUUID(id) != nil {
+			return
+		}
+		seen[id] = true
+		claudeTargets = append(claudeTargets, claudeArchiveTarget{id: id, transcriptPath: tp})
+	}
+	d.mu.Lock()
+	for id, ts := range d.sessions {
+		if ts.harness == session.HarnessClaude {
+			add(id, ts.transcriptPath)
+		}
+	}
+	d.mu.Unlock()
+	for _, id := range session.ManagedClaudeSessionIDsContext(ctx, "") {
+		add(id, "")
+	}
+	for _, t := range targets {
+		if t.Harness == session.HarnessClaude {
+			add(t.FullRawID, "")
+		}
+	}
+	return claudeTargets
 }
 
 func (d *Daemon) execCloseAll(ctx context.Context, p agents.NodeCloseAllParams) error {
@@ -326,6 +408,10 @@ func (d *Daemon) execCloseAll(ctx context.Context, p agents.NodeCloseAllParams) 
 			}
 		}
 	}
+	var claudeTargets []claudeArchiveTarget
+	if p.Harness == "" || p.Harness == "all" || p.Harness == session.HarnessClaude {
+		claudeTargets = d.collectClaudeCloseAllTargets(ctx, targets)
+	}
 	err := killAllFn(p.Harness, targets, d.opts.Stdout, d.opts.Stderr)
 	normFilter, hasFilter := agents.NormalizeProvider(p.Harness)
 	d.mu.Lock()
@@ -340,6 +426,7 @@ func (d *Daemon) execCloseAll(ctx context.Context, p agents.NodeCloseAllParams) 
 	d.writePersistedSessions(seq, data)
 	if err == nil {
 		d.codexAS.archiveThreads(ctx, ids, d.opts.Stderr)
+		d.archiveClaudeTargets(claudeTargets)
 	}
 	return err
 }

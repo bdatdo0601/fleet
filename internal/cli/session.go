@@ -254,33 +254,9 @@ func dispatchSessionAction(harness, action string, pos []string, parsed parsedSe
 		}
 		return session.List(harness, cio.Stdout)
 	case "kill":
-		if len(pos) != 1 {
-			return fmt.Errorf("usage: fleet session %s kill NAME", harness)
-		}
-		var ids []string
-		if harness == session.HarnessCodex && session.ValidateName(pos[0]) == nil {
-			if b, ok := session.LookupCodexBindingByName(pos[0]); ok {
-				ids = []string{b.RawID}
-			}
-		}
-		if err := session.Kill(harness, pos[0], cio.Stdout); err != nil {
-			return err
-		}
-		node.ArchiveLocalCodexThreads(ids, cio.Stderr)
-		return nil
+		return runSessionKill(harness, pos, cio)
 	case "kill-all":
-		if len(pos) != 0 {
-			return fmt.Errorf("usage: fleet session %s kill-all", harness)
-		}
-		var ids []string
-		if harness == session.HarnessCodex {
-			ids = session.ManagedCodexThreadIDs()
-		}
-		if err := session.KillAll(harness, cio.Stdout, cio.Stderr); err != nil {
-			return err
-		}
-		node.ArchiveLocalCodexThreads(ids, cio.Stderr)
-		return nil
+		return runSessionKillAll(harness, pos, cio)
 	case "upgrade":
 		if len(pos) != 0 {
 			return fmt.Errorf("usage: fleet session %s upgrade", harness)
@@ -295,6 +271,56 @@ func dispatchSessionAction(harness, action string, pos []string, parsed parsedSe
 		return session.HandleHook(harness, cio.Stdin, cio.Stdout)
 	default:
 		return fmt.Errorf("unknown session action %q\n\n%s", action, sessionUsageText())
+	}
+}
+
+func runSessionKill(harness string, pos []string, cio *IO) error {
+	if len(pos) != 1 {
+		return fmt.Errorf("usage: fleet session %s kill NAME", harness)
+	}
+	var ids []string
+	if harness == session.HarnessCodex && session.ValidateName(pos[0]) == nil {
+		if b, ok := session.LookupCodexBindingByName(pos[0]); ok {
+			ids = []string{b.RawID}
+		}
+	}
+	var claudeIDs []string
+	if harness == session.HarnessClaude {
+		claudeIDs = session.ManagedClaudeSessionIDs(pos[0])
+	}
+	if err := session.Kill(harness, pos[0], cio.Stdout); err != nil {
+		return err
+	}
+	node.ArchiveLocalCodexThreads(ids, cio.Stderr)
+	archiveCLIClaudeSessions(claudeIDs, cio.Stderr)
+	return nil
+}
+
+func runSessionKillAll(harness string, pos []string, cio *IO) error {
+	if len(pos) != 0 {
+		return fmt.Errorf("usage: fleet session %s kill-all", harness)
+	}
+	var ids []string
+	if harness == session.HarnessCodex {
+		ids = session.ManagedCodexThreadIDs()
+	}
+	var claudeIDs []string
+	if harness == session.HarnessClaude {
+		claudeIDs = session.ManagedClaudeSessionIDs("")
+	}
+	if err := session.KillAll(harness, cio.Stdout, cio.Stderr); err != nil {
+		return err
+	}
+	node.ArchiveLocalCodexThreads(ids, cio.Stderr)
+	archiveCLIClaudeSessions(claudeIDs, cio.Stderr)
+	return nil
+}
+
+func archiveCLIClaudeSessions(ids []string, stderr io.Writer) {
+	for _, id := range ids {
+		if err := session.ArchiveClaudeTranscript(id, ""); err != nil {
+			_, _ = fmt.Fprintf(stderr, "fleet: cannot archive Claude session %s: %v\n", id, err)
+		}
 	}
 }
 

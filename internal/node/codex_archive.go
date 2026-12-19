@@ -56,12 +56,28 @@ func (c *codexAppServerClient) archiveThreads(ctx context.Context, ids []string,
 	}
 }
 
+func (d *Daemon) closeCodexThreadWithReason(threadID, method string) {
+	archived := method == "thread/archived" || method == "thread/deleted"
+	reason := "codex_thread_closed"
+	switch method {
+	case "thread/archived":
+		reason = "codex_thread_archived"
+	case "thread/deleted":
+		reason = "codex_thread_deleted"
+	}
+	d.closeAppArchivedSession(threadID, session.HarnessCodex, reason, archived)
+}
+
+func (d *Daemon) closeClaudeArchivedSession(rawID, reason string) {
+	d.closeAppArchivedSession(rawID, session.HarnessClaude, reason, true)
+}
+
 // An ordinary thread/closed can mean the app server unloaded a running terminal.
-// Only an archive authorizes closing its managed Rex or tmux session.
-func (d *Daemon) closeCodexThread(threadID string, archived bool) {
+// Only an archive/delete authorizes closing its managed Rex or tmux session.
+func (d *Daemon) closeAppArchivedSession(rawID, harness, reason string, archived bool) {
 	d.mu.Lock()
-	ts := d.sessions[threadID]
-	if ts == nil || ts.harness != session.HarnessCodex {
+	ts := d.sessions[rawID]
+	if ts == nil || ts.harness != harness {
 		d.mu.Unlock()
 		return
 	}
@@ -70,10 +86,6 @@ func (d *Daemon) closeCodexThread(threadID string, archived bool) {
 		d.mu.Unlock()
 		return
 	}
-	reason := "codex_thread_closed"
-	if archived {
-		reason = "codex_thread_archived"
-	}
 	managed := attached && (ts.backend == agents.BackendRex || ts.backend == agents.BackendTmux)
 	ts.pendingAction = nil
 	seq, data := d.closeTrackedSessionLocked(ts, reason)
@@ -81,12 +93,12 @@ func (d *Daemon) closeCodexThread(threadID string, archived bool) {
 	d.writePersistedSessions(seq, data)
 
 	if archived && managed {
-		// Keep the app-server reader free. Match only persisted terminal metadata
-		// by full thread ID. Names and PIDs may be reused after the close event.
+		// Keep the caller free. Match only persisted terminal metadata by full ID.
+		// Names and PIDs may be reused after the close event.
 		go func() {
-			target := session.KillTarget{Harness: session.HarnessCodex, FullRawID: threadID}
+			target := session.KillTarget{Harness: harness, FullRawID: rawID}
 			if err := d.killAgent(target); err != nil {
-				_, _ = fmt.Fprintf(d.opts.Stderr, "fleet: close archived Codex terminal %s: %v\n", threadID, err)
+				_, _ = fmt.Fprintf(d.opts.Stderr, "fleet: close archived %s terminal %s: %v\n", harness, rawID, err)
 			}
 		}()
 	}

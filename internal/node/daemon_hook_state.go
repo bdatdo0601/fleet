@@ -104,6 +104,8 @@ func (d *Daemon) ensureHookTrackedSessionLocked(normHarness, rawID string, env H
 			if normHarness == "antigravity" {
 				backend = agents.BackendApp
 			}
+		} else if normHarness == "codex" && backend == agents.BackendStandalone && env.PID == nil {
+			backend = agents.BackendApp
 		}
 		ts = &trackedSession{
 			harness:   normHarness,
@@ -113,7 +115,9 @@ func (d *Daemon) ensureHookTrackedSessionLocked(normHarness, rawID string, env H
 		}
 		d.sessions[rawID] = ts
 	} else if b := strings.TrimSpace(env.Backend); b != "" {
-		ts.backend = b
+		if b != agents.BackendStandalone || ts.backend == "" {
+			ts.backend = b
+		}
 	}
 	return ts, exists
 }
