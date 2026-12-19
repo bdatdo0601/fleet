@@ -915,7 +915,7 @@ func applyBriefingRollingContextPatch(cur *BriefingItem, patch BriefingUpdatePat
 		cur.Facts = append([]string(nil), patch.Facts...)
 	} else if len(patch.Facts) > 0 {
 		for _, f := range patch.Facts {
-			cur.Facts = appendUniqueString(cur.Facts, f)
+			cur.Facts = appendUniqueBriefingFact(cur.Facts, f)
 		}
 		if len(cur.Facts) > 12 {
 			cur.Facts = cur.Facts[len(cur.Facts)-12:]

@@ -428,9 +428,13 @@
             {#each clearedList as cleared (cleared.digest_id)}
               <li class="rounded-[6px] bg-surface-alt/40 px-2 py-1 flex items-start justify-between gap-2 min-w-0">
                 <div class="min-w-0 flex-1">
-                  <div class="text-text-muted truncate">{cleared.brief_line || cleared.title}</div>
+                  <div class="text-text-muted truncate" title={cleared.brief_line || cleared.title}>
+                    {cleared.brief_line || cleared.title}
+                  </div>
                   {#if cleared.resolution_reason}
-                    <div class="text-[10.5px] text-text-soft truncate">{cleared.resolution_reason}</div>
+                    <div class="text-[10.5px] text-text-soft truncate" title={cleared.resolution_reason}>
+                      {cleared.resolution_reason}
+                    </div>
                   {/if}
                 </div>
                 {#if cleared.resolved_at}

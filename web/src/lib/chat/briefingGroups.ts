@@ -26,6 +26,8 @@ export {
   formatBriefingSummaryText,
 } from './briefingPriority';
 
+export { briefLineForItem } from './briefingText';
+
 export interface BriefingItem {
   digest_id: string;
   category: string;
@@ -90,57 +92,6 @@ export function isBriefingItemActed(item: BriefingItem) {
   const st = item.status.toLowerCase();
 
   return Boolean(item.topic_id) || st !== 'open';
-}
-
-function isGenericSlackTitle(text: string) {
-  return /^(Slack (message|mention|DM) in |Unmapped Slack reaction )/i.test(text.trim());
-}
-
-function cleanFirstSentence(text: string) {
-  const normalized = text.replace(/\s+/g, ' ').trim();
-
-  if (!normalized) {
-    return '';
-  }
-
-  const match = normalized.match(/^(.{12,120}?[.!?])(?:\s|$)/);
-
-  return match ? match[1].trim() : normalized.slice(0, 120);
-}
-
-export function briefLineForItem(
-  item: Pick<BriefingItem, 'brief_line' | 'title' | 'summary' | 'group_label'>
-) {
-  const rawBrief = item.brief_line.trim();
-  const title = item.title.trim();
-  const summary = item.summary.replace(/\s+/g, ' ').trim();
-  const isInboxTitle = /^inbox item needs review:/i.test(title);
-  const effectiveRaw = rawBrief || title;
-
-  if (rawBrief && !isGenericSlackTitle(rawBrief) && !/^inbox item needs review:/i.test(rawBrief)) {
-    return rawBrief;
-  }
-
-  if (isInboxTitle) {
-    const fileName = title.replace(/^inbox item needs review:\s*/i, '').trim();
-    const hint = summary.replace(/^Reason:\s*/i, '').trim();
-
-    return hint ? `${fileName} — ${hint}` : fileName;
-  }
-
-  if (isGenericSlackTitle(effectiveRaw) && summary) {
-    return cleanFirstSentence(summary);
-  }
-
-  if (item.group_label.toLowerCase().startsWith('slack') && /^slack:\s*/i.test(effectiveRaw)) {
-    const stripped = effectiveRaw.replace(/^slack:\s*/i, '').trim();
-
-    if (stripped) {
-      return stripped;
-    }
-  }
-
-  return effectiveRaw || cleanFirstSentence(summary) || title;
 }
 
 function finiteOrZero(raw: JsonValue | undefined) {

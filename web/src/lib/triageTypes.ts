@@ -328,7 +328,10 @@ export interface BriefingDigestLink {
   category?: string;
   trusted?: boolean;
   linked_at: string;
-  digest?: DigestPacket;
+  title?: string;
+  summary?: string;
+  triage_outcome?: string;
+  packet_summary?: PacketSummary | null;
 }
 
 export interface TriageStatus {
