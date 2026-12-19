@@ -2,8 +2,10 @@ package session
 
 import (
 	"cmp"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -408,6 +410,30 @@ func ResolveCodexHookContext(rawID, cwd, transcript string) (CodexManagedBinding
 	return matched, found
 }
 
+// HasCodexBindingForThreadOrUnclaimedDir reports whether a live Fleet-managed Rex/tmux
+// Codex binding already owns threadID or is waiting unclaimed for cwd.
+func HasCodexBindingForThreadOrUnclaimedDir(threadID, cwd string) bool {
+	wantDir := ""
+	if strings.TrimSpace(cwd) != "" {
+		wantDir = canonicalPath(cwd)
+	}
+	found := false
+	_ = withCodexBindingsLock(func() error {
+		for _, b := range loadAliveCodexBindingsLocked() {
+			if threadID != "" && b.RawID == threadID {
+				found = true
+				return nil
+			}
+			if wantDir != "" && b.RawID == "" && canonicalPath(b.Directory) == wantDir {
+				found = true
+				return nil
+			}
+		}
+		return nil
+	})
+	return found
+}
+
 // CodexTranscriptArchived confirms the active rollout moved to Codex's archive.
 // An unreadable or missing transcript alone is never evidence of an archive.
 func CodexTranscriptArchived(threadID, transcript string) bool {
@@ -427,4 +453,67 @@ func CodexTranscriptArchived(threadID, transcript string) bool {
 	}
 	info, err := os.Stat(filepath.Join(home, "archived_sessions", name))
 	return err == nil && info.Mode().IsRegular()
+}
+
+func codexStateDBArchived(threadID string) bool {
+	if ValidateUUID(threadID) != nil {
+		return false
+	}
+	home := codexHomeDir()
+	if home == "" {
+		return false
+	}
+	dbPath := filepath.Join(home, "state_5.sqlite")
+	if _, err := os.Stat(dbPath); err != nil {
+		return false
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: "mode=ro&_pragma=busy_timeout(1000)",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = db.Close() }()
+	var archived int
+	if err := db.QueryRow(`SELECT archived FROM threads WHERE id = ? LIMIT 1`, threadID).Scan(&archived); err != nil {
+		return false
+	}
+	return archived != 0
+}
+
+// CodexThreadArchivedOnDisk confirms a Codex thread was archived, checking the rollout file
+// move, Codex's state DB, and (when transcript is unknown) archived_sessions vs sessions.
+func CodexThreadArchivedOnDisk(threadID, transcript string) bool {
+	if ValidateUUID(threadID) != nil {
+		return false
+	}
+	if transcript != "" {
+		if CodexTranscriptArchived(threadID, transcript) {
+			return true
+		}
+		return codexStateDBArchived(threadID)
+	}
+	if codexStateDBArchived(threadID) {
+		return true
+	}
+	home := codexHomeDir()
+	if home == "" {
+		return false
+	}
+	archMatches, _ := filepath.Glob(filepath.Join(home, "archived_sessions", "rollout-*-"+threadID+".jsonl"))
+	hasArchived := false
+	for _, p := range archMatches {
+		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+			hasArchived = true
+			break
+		}
+	}
+	if !hasArchived {
+		return false
+	}
+	activeMatches, _ := filepath.Glob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*-"+threadID+".jsonl"))
+	return len(activeMatches) == 0
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/node"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/session"
@@ -630,5 +631,60 @@ func TestRunHookCodexAppServerDaemonCorrelationAndUnmanagedPIDScrub(t *testing.T
 	}
 	if managedEnv.PID == nil || *managedEnv.PID != tuiCmd.Process.Pid {
 		t.Fatalf("expected TUI PID %d on HookEnvelope, got %+v", tuiCmd.Process.Pid, managedEnv.PID)
+	}
+}
+
+func TestDetectClaudeAppBackend(t *testing.T) {
+	t.Setenv("REX_SESSION", "")
+	t.Setenv("REX_BLOCK", "")
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("FLEET_SESSION_TARGET", "")
+	t.Setenv("AGY_SESSION_TARGET", "")
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "")
+	t.Setenv("CLAUDE_CODE_REMOTE", "")
+	t.Setenv("CLAUDE_CODE_REMOTE_SESSION_ID", "")
+	t.Setenv("CLAUDE_CODE_MESSAGING_SOCKET", "")
+
+	origLookup := lookupClaudeProcInfoFn
+	t.Cleanup(func() { lookupClaudeProcInfoFn = origLookup })
+	lookupClaudeProcInfoFn = func(int) (int, string) { return 1, "/bin/zsh" }
+
+	if back, _, _, _ := detectHookBackend("claude"); back != agents.BackendStandalone {
+		t.Fatalf("expected standalone without app env/ancestry, got %q", back)
+	}
+
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+	if back, _, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
+		t.Fatalf("expected BackendApp for CLAUDE_CODE_ENTRYPOINT=claude-desktop, got %q", back)
+	}
+	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "")
+
+	t.Setenv("CLAUDE_CODE_REMOTE", "1")
+	if back, _, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
+		t.Fatalf("expected BackendApp for CLAUDE_CODE_REMOTE=1, got %q", back)
+	}
+	t.Setenv("CLAUDE_CODE_REMOTE", "")
+
+	lookupClaudeProcInfoFn = func(pid int) (int, string) {
+		switch pid {
+		case 100:
+			return 50, "/Applications/Claude.app/Contents/MacOS/Claude"
+		default:
+			return 100, "claude --output-format stream-json"
+		}
+	}
+	t.Setenv("CLAUDE_PID", "200")
+	if back, _, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
+		t.Fatalf("expected BackendApp for Claude.app ancestor, got %q", back)
+	}
+
+	lookupClaudeProcInfoFn = func(pid int) (int, string) {
+		if pid == 200 {
+			return 1, "claude remote-control --spawn=worktree"
+		}
+		return 0, ""
+	}
+	if back, _, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
+		t.Fatalf("expected BackendApp for claude remote-control ancestor, got %q", back)
 	}
 }

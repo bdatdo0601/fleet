@@ -24,7 +24,11 @@ type trackedState struct {
 }
 
 func runCmdCapture(name string, args ...string) (string, error) {
-	return runCmdCaptureWithEnv(context.Background(), AugmentedPath(os.Getenv("PATH"), os.Getenv("HOME")), name, args...)
+	return runCmdCaptureCtx(context.Background(), name, args...)
+}
+
+func runCmdCaptureCtx(ctx context.Context, name string, args ...string) (string, error) {
+	return runCmdCaptureWithEnv(ctx, AugmentedPath(os.Getenv("PATH"), os.Getenv("HOME")), name, args...)
 }
 
 func runCmdCaptureWithEnv(parentCtx context.Context, pathEnv, name string, args ...string) (string, error) {
@@ -59,12 +63,16 @@ func tmuxCmdCtx(ctx context.Context, args ...string) (string, error) {
 }
 
 func tmuxHasSession(target string) bool {
+	return tmuxHasSessionCtx(context.Background(), target)
+}
+
+func tmuxHasSessionCtx(parentCtx context.Context, target string) bool {
 	pathEnv := AugmentedPath(os.Getenv("PATH"), os.Getenv("HOME"))
 	bin := "tmux"
 	if resolved, err := lookPathWithEnv("tmux", pathEnv); err == nil && resolved != "" {
 		bin = resolved
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	ctx, cancel := context.WithTimeout(parentCtx, cmdTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "has-session", "-t", target)
 	cmd.Env = withEnvPath(os.Environ(), pathEnv)
@@ -97,7 +105,11 @@ func tmuxSessionEnvArgs(spec Spec, name, pathEnv string, pol Policy) []string {
 }
 
 func tmuxListSessions() []string {
-	out, err := tmuxCmd("list-sessions", "-F", "#{session_name}")
+	return tmuxListSessionsCtx(context.Background())
+}
+
+func tmuxListSessionsCtx(ctx context.Context) []string {
+	out, err := tmuxCmdCtx(ctx, "list-sessions", "-F", "#{session_name}")
 	if err != nil {
 		return nil
 	}
@@ -117,7 +129,11 @@ type tmuxPaneInfo struct {
 }
 
 func tmuxListPanes(target string) ([]tmuxPaneInfo, error) {
-	out, err := tmuxCmd("list-panes", "-s", "-t", target, "-F", "#{pane_id}\t#{pane_dead}\t#{pane_pid}")
+	return tmuxListPanesCtx(context.Background(), target)
+}
+
+func tmuxListPanesCtx(ctx context.Context, target string) ([]tmuxPaneInfo, error) {
+	out, err := tmuxCmdCtx(ctx, "list-panes", "-s", "-t", target, "-F", "#{pane_id}\t#{pane_dead}\t#{pane_pid}")
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +185,11 @@ func tmuxDisplayCtx(ctx context.Context, target, format string) (string, error) 
 }
 
 func tmuxShowPaneOption(pane, opt string) string {
-	out, err := tmuxCmd("show-options", "-pqv", "-t", pane, opt)
+	return tmuxShowPaneOptionCtx(context.Background(), pane, opt)
+}
+
+func tmuxShowPaneOptionCtx(ctx context.Context, pane, opt string) string {
+	out, err := tmuxCmdCtx(ctx, "show-options", "-pqv", "-t", pane, opt)
 	if err != nil {
 		return ""
 	}

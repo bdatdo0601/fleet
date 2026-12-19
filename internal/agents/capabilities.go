@@ -337,6 +337,28 @@ func ProfileFor(provider, backend string) ProviderProfile {
 			Notes:            "Standalone Claude sessions without Rex or tmux have streaming, follow-up, and remote approval disabled.",
 		}
 	}
+	if normProv == "claude" && normBack == BackendApp {
+		return ProviderProfile{
+			Provider:         normProv,
+			Backend:          BackendApp,
+			Available:        true,
+			RemoteUI:         "claude_app",
+			FollowUpIdle:     CapabilityRule{Supported: true, Mechanism: "claude_uds", RequiresRuntimeCheck: true, ParallelSafe: true},
+			QueueWhileBusy:   CapabilityRule{Supported: true, Mechanism: "claude_uds", RequiresRuntimeCheck: true, ParallelSafe: true},
+			SteerMidTurn:     CapabilityRule{Supported: false},
+			LiveStream:       CapabilityRule{Supported: true, Mechanism: "jsonl_tail", ParallelSafe: true},
+			RemoteApprove:    CapabilityRule{Supported: false, Mechanism: "claude_app"},
+			TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
+			ArchiveReconcile: CapabilityRule{Supported: true, Mechanism: "claude_archived_json"},
+			Artifacts:        []string{"claude_plans", "transcript", "git_diff"},
+			Notes:            "Claude Desktop / Remote Control session with live transcript streaming and archive sync.",
+		}
+	}
+	if normProv == "codex" && normBack == BackendApp {
+		p := codexProfile(BackendApp, "ChatGPT / Codex app-server session; supports streaming, follow-up, steer, and remote approvals.")
+		p.ArchiveReconcile = CapabilityRule{Supported: true, Mechanism: "codex_app_server"}
+		return p
+	}
 	for _, p := range DefaultProviderProfiles() {
 		if p.Provider == normProv && p.Backend == normBack {
 			return p

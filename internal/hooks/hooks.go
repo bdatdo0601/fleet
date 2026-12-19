@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -162,6 +163,63 @@ func pendingActionMap(kind, tool, detail, event, options string) map[string]stri
 	return m
 }
 
+var lookupClaudeProcInfoFn = func(pid int) (ppid int, cmdLine string) {
+	if pid <= 1 {
+		return 0, ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-o", "ppid=,command=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0, ""
+	}
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) == 0 {
+		return 0, ""
+	}
+	ppid, _ = strconv.Atoi(fields[0])
+	if len(fields) == 1 {
+		return ppid, ""
+	}
+	_, rest, _ := strings.Cut(strings.TrimSpace(string(out)), fields[0])
+	return ppid, strings.TrimSpace(rest)
+}
+
+func isClaudeAppCommand(cmdLine string) bool {
+	lower := strings.ToLower(cmdLine)
+	if strings.Contains(lower, "claude.app/") {
+		return true
+	}
+	return strings.Contains(lower, "claude") && strings.Contains(lower, " remote-control")
+}
+
+func isClaudeAppSession() bool {
+	entrypoint := strings.ToLower(strings.TrimSpace(os.Getenv("CLAUDE_CODE_ENTRYPOINT")))
+	if strings.Contains(entrypoint, "desktop") || entrypoint == "local-agent" {
+		return true
+	}
+	if strings.TrimSpace(os.Getenv("CLAUDE_CODE_REMOTE")) != "" ||
+		strings.TrimSpace(os.Getenv("CLAUDE_CODE_REMOTE_SESSION_ID")) != "" ||
+		strings.TrimSpace(os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")) != "" {
+		return true
+	}
+	cur := ClaudeProcessPID()
+	for range 4 {
+		if cur <= 1 {
+			break
+		}
+		ppid, cmdLine := lookupClaudeProcInfoFn(cur)
+		if isClaudeAppCommand(cmdLine) {
+			return true
+		}
+		if ppid <= 1 || ppid == cur {
+			break
+		}
+		cur = ppid
+	}
+	return false
+}
+
 func detectHookBackend(harness string) (backend, rexSession, rexBlock, tmuxPane string) {
 	rexSession = strings.TrimSpace(os.Getenv("REX_SESSION"))
 	rexBlock = strings.TrimSpace(os.Getenv("REX_BLOCK"))
@@ -173,6 +231,8 @@ func detectHookBackend(harness string) (backend, rexSession, rexBlock, tmuxPane 
 	case target == "tmux" || tmuxPane != "":
 		backend = agents.BackendTmux
 	case harness == "antigravity":
+		backend = agents.BackendApp
+	case harness == "claude" && isClaudeAppSession():
 		backend = agents.BackendApp
 	default:
 		backend = agents.BackendStandalone

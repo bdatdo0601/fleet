@@ -453,8 +453,12 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 	d.mu.Unlock()
 
 	// A separate Codex app server or a disconnected node can miss the notification.
-	if harness == session.HarnessCodex && session.CodexTranscriptArchived(rawID, transcriptPath) {
-		d.codexAS.handleThreadLifecycleNotification("thread/archived", rawID, nil)
+	if harness == session.HarnessCodex && session.CodexThreadArchivedOnDisk(rawID, transcriptPath) {
+		d.codexAS.handleCodexThreadClosedOrArchived("thread/archived", rawID)
+		return
+	}
+	if harness == session.HarnessClaude && session.ClaudeTranscriptArchived(rawID, transcriptPath) {
+		d.closeClaudeArchivedSession(rawID, "claude_archived_in_app")
 		return
 	}
 	closed, agyStatus := d.reconcileSessionLiveness(rawID, harness, backend, pid)

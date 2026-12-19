@@ -130,6 +130,7 @@ func cmdNodeRun(args []string, cio *IO) error {
 		EnableSkillSync: true,
 		DefaultBackend:  backend,
 		DefaultPolicy:   pol,
+		AutoRexCodexApp: true,
 		Stdout:          cio.Stdout,
 		Stderr:          cio.Stderr,
 	})
