@@ -175,6 +175,38 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-ctx-done",
+		Category:  "slack",
+		ChannelID: "general",
+		Subject:   "slack:T1:C1:done",
+		TraceKey:  "slack:T1:C1:done",
+		Headline:  "Deploy window reminder",
+		Severity:  "info",
+		State:     BriefingStateActive,
+		Urgency:   "fyi",
+		Trusted:   true,
+		CreatedAt: nowISO,
+		UpdatedAt: nowISO,
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-ctx-noise",
+		Category:  "mail",
+		ChannelID: "general",
+		Subject:   "promo:flash-sale",
+		TraceKey:  "email:flash-sale",
+		Headline:  "Flash sale 50% off",
+		Severity:  "info",
+		State:     BriefingStateActive,
+		Urgency:   "fyi",
+		Trusted:   false,
+		CreatedAt: nowISO,
+		UpdatedAt: nowISO,
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
 		ID:        "br-ctx-open",
 		Category:  "github",
 		ChannelID: "general",
@@ -191,6 +223,19 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := eng.ExecuteDigestActionWithOptions(t.Context(), "br-ctx-done", DigestActionOptions{
+		Action:    "done",
+		ChannelID: "general",
+	}); err != nil {
+		t.Fatalf("done failed: %v", err)
+	}
+	if _, err := eng.ExecuteDigestActionWithOptions(t.Context(), "br-ctx-noise", DigestActionOptions{
+		Action:        "mark_noise",
+		ChannelID:     "general",
+		NoiseCategory: "promo",
+	}); err != nil {
+		t.Fatalf("mark_noise failed: %v", err)
+	}
 	if _, _, err := eng.ClearLiveBriefingBoard("fyi", ""); err != nil {
 		t.Fatalf("ClearLiveBriefingBoard failed: %v", err)
 	}
@@ -223,8 +268,11 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 	}
 	fbRaw, _ := json.Marshal(req.UserContext["recent_user_feedback"])
 	fbStr := string(fbRaw)
-	if !strings.Contains(fbStr, "dismissed [fyi/mail]") || !strings.Contains(fbStr, "opened_thread [action/github]") {
-		t.Fatalf("expected both dismissed and opened_thread feedback lines, got %s", fbStr)
+	if !strings.Contains(fbStr, "marked_noise [fyi/mail]") || !strings.Contains(fbStr, "opened_thread [action/github]") {
+		t.Fatalf("expected both marked_noise and opened_thread feedback lines, got %s", fbStr)
+	}
+	if strings.Contains(fbStr, "Deploy window reminder") || strings.Contains(fbStr, "Weekly SaaS promotional digest") || strings.Contains(fbStr, "cleared_from_board") {
+		t.Fatalf("expected done and cleared_from_board items excluded from recent_user_feedback, got %s", fbStr)
 	}
 
 	// Fresh engine with only scaffold memory and no user feedback omits user_context.

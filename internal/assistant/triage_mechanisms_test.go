@@ -200,6 +200,52 @@ func TestSourcePrecisionStatsAndLookup(t *testing.T) {
 		}
 	}
 
+	// 3. Read-acknowledged feed: 3 surfaced, 3 user resolved (Done) -> neutral with DismissRate 0.
+	for i := range 3 {
+		tk := "rss:ackfeed.dev:post-" + string(rune('1'+i))
+		pkt, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
+			TraceKey:   tk,
+			Category:   "rss",
+			Subject:    "rss:ackfeed",
+			Title:      "Weekly notes",
+			SettleTier: SettleTierConfig{ID: "fast", Label: "Fast", MaxEventsPerPacket: 5},
+			Now:        now,
+			RawEvent: DigestRawEvent{
+				RawEventID: int64(300 + i),
+				EventType:  "rss.synced",
+				Source:     "rss",
+				Title:      "Weekly notes",
+				CreatedAt:  now.Format(time.RFC3339),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		br, err := eng.store.CreateBriefingItem(BriefingItem{
+			ID:        "br-ack-" + string(rune('1'+i)),
+			ChannelID: "general",
+			TraceKey:  tk,
+			Category:  "rss",
+			State:     BriefingStateActive,
+			Urgency:   "fyi",
+			Headline:  "Weekly notes",
+		}, pkt.ID, BriefingDigestRoleCreated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.store.RecordEventDecision(EventDecision{
+			BriefingID: br.ID,
+			DigestID:   pkt.ID,
+			Stage:      DecisionStageUser,
+			Outcome:    "resolved",
+			ActorType:  ActorTypeUser,
+			ActorID:    "user",
+			CreatedAt:  now.Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	stats, err := eng.store.ComputeSourceSignalStats(30)
 	if err != nil {
 		t.Fatal(err)
@@ -211,6 +257,18 @@ func TestSourcePrecisionStatsAndLookup(t *testing.T) {
 	noiseSig := lookupPacketSourceSignal(DigestPacket{Category: "rss", TraceKey: "rss:noisefeed.io:item-9"}, stats)
 	if noiseSig == nil || noiseSig.Surfaced != 3 || noiseSig.DigestsDropped != 1 || noiseSig.Snoozed != 1 || noiseSig.Done != 2 || noiseSig.SignalLabel != "low_signal" {
 		t.Fatalf("unexpected low_signal stats: %+v", noiseSig)
+	}
+	wantNoiseDismiss := 1.0 / 3.0
+	if noiseSig.DismissRate < wantNoiseDismiss-0.01 || noiseSig.DismissRate > wantNoiseDismiss+0.01 {
+		t.Fatalf("expected noiseSig.DismissRate ≈ %.3f (excluding Done), got %.3f (%+v)", wantNoiseDismiss, noiseSig.DismissRate, noiseSig)
+	}
+	ackSig := lookupPacketSourceSignal(DigestPacket{Category: "rss", TraceKey: "rss:ackfeed.dev:post-9"}, stats)
+	if ackSig == nil || ackSig.Surfaced != 3 || ackSig.Done != 3 || ackSig.DismissRate != 0 || ackSig.SignalLabel != "neutral" {
+		t.Fatalf("expected done-only source to stay neutral with DismissRate=0, got %+v", ackSig)
+	}
+	cnt, err := eng.store.CountRecentUserDecisions(30)
+	if err != nil || cnt != 2 {
+		t.Fatalf("expected CountRecentUserDecisions=2 (excluding resolved Done decisions), got %d err=%v", cnt, err)
 	}
 }
 

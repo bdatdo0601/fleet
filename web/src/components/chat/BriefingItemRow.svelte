@@ -246,7 +246,7 @@
         type="button"
         class="inline-flex items-center justify-center w-6 h-6 rounded-[6px] border-0 bg-transparent text-[11.5px] text-text-soft hover:text-text hover:bg-surface-alt cursor-pointer"
         aria-label="Done"
-        title="Mark done"
+        title="Mark done (acknowledge read; future updates will resurface)"
         disabled={busy}
         onclick={() => void onAction(item, "done")}
       >

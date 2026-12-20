@@ -299,7 +299,7 @@
       <div>
         <strong class="text-sm">Source Signal Precision ({overview.window_days}d)</strong>
         <p class="m-0 text-xs text-text-muted">
-          Surfaced volume versus thread opens, investigations, snoozes, and noise rules injected into Stage 2 prompt evaluation.
+          Surfaced volume versus thread opens, investigations, snoozes, and noise rules injected into Stage 2 prompt evaluation. Marking items done is tracked as a neutral read acknowledgment, not a noise dismissal.
         </p>
       </div>
 

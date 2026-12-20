@@ -242,7 +242,7 @@ func finalizeSourceSignalStats(entry *SourceSignalStats) {
 		return
 	}
 	positive := entry.Opened + entry.Investigated
-	dismissed := entry.Snoozed + entry.RuleCreated + entry.Done + entry.UserNoise
+	dismissed := entry.Snoozed + entry.RuleCreated + entry.UserNoise
 	if entry.Surfaced > 0 {
 		entry.EngagementRate = float64(positive) / float64(entry.Surfaced)
 		entry.DismissRate = float64(dismissed) / float64(entry.Surfaced)
@@ -254,7 +254,7 @@ func finalizeSourceSignalStats(entry *SourceSignalStats) {
 		entry.SignalLabel = "new"
 	case positive > 0 && entry.EngagementRate >= 0.35:
 		entry.SignalLabel = "high_signal"
-	case entry.Surfaced >= 2 && positive == 0 && (entry.UserNoise > 0 || entry.RuleCreated > 0 || entry.Snoozed > 0 || entry.Done >= 2):
+	case entry.Surfaced >= 2 && positive == 0 && (entry.UserNoise > 0 || entry.RuleCreated > 0 || entry.Snoozed > 0):
 		entry.SignalLabel = "low_signal"
 	default:
 		entry.SignalLabel = "neutral"
@@ -342,7 +342,10 @@ func (s *Store) CountRecentUserDecisions(windowDays int) (int, error) {
 	defer s.mu.Unlock()
 	var cnt int
 	if err := s.db.QueryRow(
-		`SELECT COUNT(*) FROM assistant_event_decisions WHERE stage = 'user' AND created_at >= ?`,
+		`SELECT COUNT(*) FROM assistant_event_decisions
+		 WHERE stage = 'user'
+		   AND outcome NOT IN ('done', 'resolved')
+		   AND created_at >= ?`,
 		cutoff,
 	).Scan(&cnt); err != nil {
 		return 0, fmt.Errorf("assistant store: count recent user decisions: %w", err)

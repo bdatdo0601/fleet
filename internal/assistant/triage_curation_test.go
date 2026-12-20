@@ -2,8 +2,10 @@ package assistant
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -257,5 +259,225 @@ func TestMixedDigestKeepItemIndicesFiltersExternalLinks(t *testing.T) {
 	}
 	if !urls["https://example.org/compiler"] || !urls["https://example.org/storage"] || urls["https://ads.example.org/vpn"] {
 		t.Fatalf("expected kept item URLs only without dropped ad URL, got %+v", board[0].ExternalLinks)
+	}
+}
+
+func TestBriefingDoneIsReadAckAndFutureEventResurfaces(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		capturedSys string
+		capturedReq capturedStage2Request
+		sawReq      bool
+	)
+	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var sysMsg, userRaw string
+		for _, m := range body.Messages {
+			switch m.Role {
+			case "system":
+				sysMsg = m.Content
+			case "user":
+				userRaw = m.Content
+			}
+		}
+		var parsed struct {
+			Packets []map[string]any `json:"packets"`
+		}
+		_ = json.Unmarshal([]byte(userRaw), &parsed)
+		if len(parsed.Packets) == 0 {
+			writeOpenRouterCompletionJSON(w, `{"verdict":"none"}`, "stop")
+			return
+		}
+		mu.Lock()
+		capturedSys = sysMsg
+		capturedReq = capturedStage2Request{UserRaw: userRaw, Packets: parsed.Packets}
+		sawReq = true
+		mu.Unlock()
+
+		decs := make([]map[string]any, 0, len(parsed.Packets))
+		for _, p := range parsed.Packets {
+			decs = append(decs, map[string]any{
+				"digest_id":      p["digest_id"],
+				"action":         "create_briefing",
+				"notify_mode":    "notify",
+				"urgency":        "action",
+				"priority_score": 78,
+				"headline":       "Alice replied in #eng with follow-up",
+				"summary":        "A new reply arrived after you acknowledged the earlier card.",
+			})
+		}
+		outBytes, _ := json.Marshal(map[string]any{"decisions": decs})
+		w.Header().Set("Content-Type", "application/json")
+		writeOpenRouterCompletionJSON(w, string(outBytes), "stop")
+	})
+
+	now := time.Now().UTC()
+	var lastTraceKey string
+	for i := range 6 {
+		tk := fmt.Sprintf("slack:team1:c_eng:%d", i+1)
+		lastTraceKey = tk
+		br, err := eng.store.CreateBriefingItem(BriefingItem{
+			ID:        fmt.Sprintf("br-ack-%d", i+1),
+			ChannelID: "general",
+			TraceKey:  tk,
+			Category:  "slack",
+			Subject:   "slack:team1:c_eng",
+			State:     BriefingStateActive,
+			Urgency:   "fyi",
+			Headline:  fmt.Sprintf("Thread update %d", i+1),
+			CreatedAt: formatTimerUTC(now),
+			UpdatedAt: formatTimerUTC(now),
+		}, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.ExecuteDigestActionWithOptions(t.Context(), br.ID, DigestActionOptions{
+			Action: "done",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stats, err := eng.store.ComputeSourceSignalStats(30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := lookupPacketSourceSignal(DigestPacket{Category: "slack", TraceKey: lastTraceKey}, stats)
+	if sig == nil || sig.Done != 6 || sig.DismissRate != 0 || sig.SignalLabel != "neutral" {
+		t.Fatalf("expected Done=6 with DismissRate=0 and neutral signal, got %+v", sig)
+	}
+	fb, err := eng.store.ListRecentBriefingUserFeedback(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(fb, "\n"), "Thread update") {
+		t.Fatalf("expected done items excluded from ListRecentBriefingUserFeedback, got %v", fb)
+	}
+	cnt, err := eng.store.CountRecentUserDecisions(30)
+	if err != nil || cnt != 0 {
+		t.Fatalf("expected CountRecentUserDecisions=0 after 6 Done clicks, got %d err=%v", cnt, err)
+	}
+	overview, err := eng.GetTriageIntelligenceOverview(30)
+	if err != nil || overview.Policy.NeedsDistill {
+		t.Fatalf("expected NeedsDistill=false after 6 Done clicks, got %+v err=%v", overview.Policy, err)
+	}
+
+	// ClearLiveBriefingBoard transitions items to BriefingStateResolved (read ack) and excludes from feedback.
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-clear-ack",
+		ChannelID: "general",
+		TraceKey:  "slack:team1:c_clear",
+		Category:  "slack",
+		State:     BriefingStateActive,
+		Urgency:   "fyi",
+		Headline:  "Board clear item",
+		CreatedAt: formatTimerUTC(now),
+		UpdatedAt: formatTimerUTC(now),
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.ClearLiveBriefingBoard("fyi", ""); err != nil {
+		t.Fatal(err)
+	}
+	clearedBr, err := eng.store.GetBriefingItem("br-clear-ack")
+	if err != nil || clearedBr == nil || clearedBr.State != BriefingStateResolved {
+		t.Fatalf("expected ClearLiveBriefingBoard to resolve as read-ack, got %+v err=%v", clearedBr, err)
+	}
+	if got := buildPriorClosedBriefingView(clearedBr)["closure_kind"]; got != "user_acknowledged" {
+		t.Fatalf("expected closure_kind=user_acknowledged for board clear, got %v", got)
+	}
+	fbAfterClear, _ := eng.store.ListRecentBriefingUserFeedback(20)
+	if strings.Contains(strings.Join(fbAfterClear, "\n"), "Board clear item") {
+		t.Fatalf("expected cleared item excluded from feedback, got %v", fbAfterClear)
+	}
+
+	// Legacy dismissed row with resolved_by="user" & reason="cleared_from_board" stays user_acknowledged and excluded.
+	legacyBr, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-legacy-clear",
+		ChannelID: "general",
+		TraceKey:  "slack:team1:c_legacy",
+		Category:  "slack",
+		State:     BriefingStateActive,
+		Urgency:   "fyi",
+		Headline:  "Legacy cleared card",
+		CreatedAt: formatTimerUTC(now),
+		UpdatedAt: formatTimerUTC(now),
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyClosed, err := eng.store.ResolveBriefingItem(legacyBr.ID, BriefingStateDismissed, "user", "cleared_from_board", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := buildPriorClosedBriefingView(&legacyClosed)["closure_kind"]; got != "user_acknowledged" {
+		t.Fatalf("expected legacy cleared_from_board classified as user_acknowledged, got %v", got)
+	}
+	fbAfterLegacy, _ := eng.store.ListRecentBriefingUserFeedback(20)
+	if strings.Contains(strings.Join(fbAfterLegacy, "\n"), "Legacy cleared card") {
+		t.Fatalf("expected legacy cleared_from_board excluded from feedback, got %v", fbAfterLegacy)
+	}
+
+	// Explicit mark_noise still marks BriefingStateDismissed and closure_kind="user_noise".
+	noiseBr, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-noise-explicit",
+		ChannelID: "general",
+		TraceKey:  "mail:ads:1",
+		Category:  "mail",
+		State:     BriefingStateActive,
+		Urgency:   "fyi",
+		Headline:  "Newsletter promo",
+		CreatedAt: formatTimerUTC(now),
+		UpdatedAt: formatTimerUTC(now),
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.ExecuteDigestActionWithOptions(t.Context(), noiseBr.ID, DigestActionOptions{
+		Action:        "mark_noise",
+		NoiseCategory: "promo",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closedNoise, _ := eng.store.GetBriefingItem(noiseBr.ID)
+	if closedNoise == nil || closedNoise.State != BriefingStateDismissed {
+		t.Fatalf("expected mark_noise briefing dismissed, got %+v", closedNoise)
+	}
+	if got := buildPriorClosedBriefingView(closedNoise)["closure_kind"]; got != "user_noise" {
+		t.Fatalf("expected mark_noise closure_kind=user_noise, got %v", got)
+	}
+
+	// New event on the same trace_key as a Done briefing resurfaces cleanly with user_acknowledged context.
+	seedCollectingDigestPacket(t, eng, lastTraceKey, "general", "slack", "warn", "Alice follow-up", "Can you take a look again?", 999, now.Add(time.Minute))
+	eng.RunTriageSweep(t.Context(), now.Add(2*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawReq {
+		t.Fatal("expected Stage 2 request for follow-up event after Done")
+	}
+	if !strings.Contains(capturedSys, `closure_kind="user_acknowledged"`) || !strings.Contains(capturedSys, "read acknowledgment") {
+		t.Fatalf("expected system prompt to document user_acknowledged read acknowledgment, got %s", capturedSys)
+	}
+	pkt0 := capturedReq.Packets[0]
+	priorView, _ := pkt0["prior_closed_briefing"].(map[string]any)
+	if priorView["closure_kind"] != "user_acknowledged" {
+		t.Fatalf("expected prior_closed_briefing.closure_kind=user_acknowledged, got %+v", priorView)
+	}
+	sigView, _ := pkt0["source_signal"].(map[string]any)
+	if sigView["signal_label"] != "neutral" || sigView["dismiss_rate"] != float64(0) {
+		t.Fatalf("expected neutral source_signal with dismiss_rate=0, got %+v", sigView)
+	}
+	live, err := eng.store.ListLiveBriefingItems("")
+	if err != nil || len(live) != 1 || live[0].TraceKey != lastTraceKey {
+		t.Fatalf("expected new event to resurface as live briefing, got %+v err=%v", live, err)
 	}
 }

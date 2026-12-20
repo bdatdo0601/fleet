@@ -458,9 +458,9 @@ func (s *Store) queryResolvedBriefingFeedbackLocked(cutoffISO string, queryLimit
 	rows, err := s.db.Query(
 		`SELECT urgency, category, headline, state, resolved_by, resolution_reason, resolved_at
 		 FROM assistant_briefing_items
-		 WHERE state IN ('resolved', 'dismissed')
+		 WHERE state = 'dismissed'
 		   AND resolved_at >= ?
-		   AND (resolved_by = 'user' OR resolved_by LIKE 'rule:%')
+		   AND (resolved_by = 'user_noise' OR resolved_by LIKE 'rule:%')
 		 ORDER BY resolved_at DESC LIMIT ?`,
 		cutoffISO, queryLimit,
 	)
@@ -473,9 +473,9 @@ func (s *Store) queryResolvedBriefingFeedbackLocked(cutoffISO string, queryLimit
 	for rows.Next() {
 		var urg, cat, head, st, by, reason, resolvedAt string
 		if sErr := rows.Scan(&urg, &cat, &head, &st, &by, &reason, &resolvedAt); sErr == nil {
-			verb := "resolved"
-			if st == BriefingStateDismissed || reason == "cleared_from_board" || strings.HasPrefix(by, "rule:") {
-				verb = "dismissed"
+			verb := "dismissed"
+			if by == "user_noise" {
+				verb = "marked_noise"
 			}
 			if line := formatUserFeedbackLine(verb, urg, cat, head, reason); line != "" {
 				out = append(out, triageFeedbackRow{ts: resolvedAt, line: line})
@@ -496,7 +496,7 @@ func (s *Store) queryUserActionFeedbackLocked(cutoffISO string, queryLimit int) 
 		 LEFT JOIN assistant_briefing_items b ON b.id = d.briefing_id
 		 WHERE d.stage = 'user'
 		   AND d.created_at >= ?
-		   AND d.outcome IN ('open_thread', 'snoozed', 'rule_created', 'resolved', 'user_noise', 'item_dropped')
+		   AND d.outcome IN ('open_thread', 'investigate', 'snoozed', 'rule_created', 'user_noise', 'item_dropped')
 		 ORDER BY d.id DESC LIMIT ?`,
 		cutoffISO, queryLimit,
 	)
@@ -513,6 +513,8 @@ func (s *Store) queryUserActionFeedbackLocked(cutoffISO string, queryLimit int) 
 			switch outcome {
 			case "open_thread":
 				verb = "opened_thread"
+			case "investigate":
+				verb = "investigated"
 			case "user_noise":
 				verb = "marked_noise"
 			case "item_dropped":
@@ -529,7 +531,7 @@ func (s *Store) queryUserActionFeedbackLocked(cutoffISO string, queryLimit int) 
 	return out, nil
 }
 
-// ListRecentBriefingUserFeedback summarizes recent user dismissals, thread opens, snoozes, and rules for Stage 2 Triage context.
+// ListRecentBriefingUserFeedback summarizes explicit user triage feedback (thread opens, investigations, snoozes, noise markings, dropped items, and rules), excluding routine read acknowledgments (done / board clears).
 func (s *Store) ListRecentBriefingUserFeedback(limit int) ([]string, error) {
 	if s == nil || s.db == nil {
 		return nil, nil
