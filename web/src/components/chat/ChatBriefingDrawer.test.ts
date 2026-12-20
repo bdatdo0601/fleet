@@ -544,13 +544,14 @@ describe('ChatBriefingDrawer', () => {
     const p2Line = await screen.findByText('Bob asked about canary rollback window');
     expect(p1Line.compareDocumentPosition(p2Line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    await screen.findByText('P1');
+    const p1Badge = await screen.findByText('P1');
+    expect(p1Badge.getAttribute('title')).toContain('P1 (88)');
     await screen.findByText('P2');
     await screen.findByText('Needs approval');
     await screen.findByText('Checking Slack');
 
     await fireEvent.click(p1Line);
-    await screen.findByText(/P88/);
+    expect(screen.queryByText(/P88/)).toBeNull();
     await screen.findByText(/jev:critical · deadline today/);
     await screen.findByText(/watching: PR #99 merged or deploy completed/);
 
@@ -991,7 +992,7 @@ describe('ChatBriefingDrawer', () => {
     await screen.findByText('Distributed consensus notes and storage benchmarks');
     expect(screen.queryByText(/Why:/)).toBeNull();
     await fireEvent.click(firstItem);
-    expect(screen.getAllByText('RSS').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/Tracks \(/)).toBeNull();
     await screen.findByText('Rolling digest');
     await screen.findByText(/Why: Matches systems programming focus/);
   });
@@ -1165,5 +1166,159 @@ describe('ChatBriefingDrawer', () => {
     });
     await screen.findByText('Systems posts and one sponsored link');
     await screen.findByText(/Great SQLite WAL internals post/);
+  });
+
+  it('simplifies expanded multi-track CI briefings by hiding duplicate pills, collapsing CI links, and deduplicating facts and open loops', async () => {
+    const now = Date.now();
+    const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    const board = {
+      items: [
+        {
+          digest_id: 'lb-ci-multi',
+          category: 'github',
+          severity: 'info',
+          subject: 'bdatdo0601/fleet#274',
+          title: 'PR #274 CI running',
+          brief_line: 'fleet PR #274 CI: web-test green, test-go/lint-go running',
+          summary:
+            'Run 50635657983 on PR #274 finished release-build and lint-web while test-go and lint-go are still running.',
+          suggested_action: 'No action needed; wait for remaining CI jobs and squash merge to land',
+          channel_id: 'general',
+          group_key: 'repo:bdatdo0601/fleet',
+          group_label: 'bdatdo0601/fleet',
+          urgency: 'fyi',
+          event_count: 8,
+          created_at: iso(-10 * 60_000),
+          updated_at: iso(-2 * 60_000),
+          facts: [
+            'release-build and lint-web completed for run 50635657983',
+            'test-go, lint-go and build still in progress',
+            'Squash merge of PR #274 to main not yet landed',
+          ],
+          open_loops: [
+            { ask: 'Confirm remaining jobs in run 50635657983 pass', owner: 'other' },
+            { ask: 'Complete squash merge of PR #274 to main', owner: 'other' },
+            { ask: 'Approve release tag publication', owner: 'user' },
+            {
+              ask: 'Confirm remaining jobs (test-go, lint-go, build) pass in run 50635657983',
+              owner: 'other',
+            },
+            { ask: 'Complete squash merge to main', owner: 'other' },
+            { ask: 'Wait for remaining CI jobs and squash merge to land', owner: 'other' },
+          ],
+          external_links: [
+            {
+              provider: 'github',
+              label: 'CI',
+              url: 'https://github.com/bdatdo0601/fleet/actions/runs/50635657983/job/1',
+            },
+            {
+              provider: 'github',
+              label: 'CI',
+              url: 'https://github.com/bdatdo0601/fleet/actions/runs/50635657983/job/2',
+            },
+            {
+              provider: 'github',
+              label: 'CI',
+              url: 'https://github.com/bdatdo0601/fleet/actions/runs/50635657983/job/3',
+            },
+            {
+              provider: 'github',
+              label: 'CI',
+              url: 'https://github.com/bdatdo0601/fleet/actions/runs/50635657983/job/4',
+            },
+            {
+              provider: 'github',
+              label: 'CI',
+              url: 'https://github.com/bdatdo0601/fleet/actions/runs/50635657983/job/5',
+            },
+            {
+              provider: 'github',
+              label: 'CI',
+              url: 'https://github.com/bdatdo0601/fleet/actions/runs/50635657983/job/6',
+            },
+            {
+              provider: 'github',
+              label: 'CI',
+              url: 'https://github.com/bdatdo0601/fleet/actions/runs/50635657983/job/7',
+            },
+            {
+              provider: 'github',
+              label: 'bdatdo0601/fleet',
+              url: 'https://github.com/bdatdo0601/fleet',
+            },
+          ],
+          tracks: [
+            {
+              id: 'trk-pr',
+              briefing_id: 'lb-ci-multi',
+              trace_key: 'gh:pr:bdatdo0601/fleet#274',
+              kind: 'pr',
+              label: 'PR #274',
+              status: 'waiting',
+              status_line: 'PR #274 synced; squash merge pending',
+              trusted: false,
+              link_source: 'deterministic',
+              link_confidence: 1,
+              created_at: iso(-10 * 60_000),
+              updated_at: iso(-2 * 60_000),
+            },
+            {
+              id: 'trk-ci',
+              briefing_id: 'lb-ci-multi',
+              trace_key: 'gh:ci:bdatdo0601/fleet#50635657983',
+              kind: 'ci',
+              label: 'Workflow job build',
+              status: 'waiting',
+              status_line: 'test-go and lint-go still running',
+              trusted: false,
+              link_source: 'deterministic',
+              link_confidence: 1,
+              external_links: [
+                {
+                  provider: 'github',
+                  label: 'PR #274',
+                  url: 'https://github.com/bdatdo0601/fleet/pull/274',
+                },
+              ],
+              created_at: iso(-9 * 60_000),
+              updated_at: iso(-2 * 60_000),
+            },
+          ],
+        },
+      ],
+      counts: { total: 1, action: 0, fyi: 1, deferred: 0 },
+      max_items: 24,
+      recheck_policy: 'active',
+    };
+
+    testServer.use(http.get('/v1/assistant/briefing', () => HttpResponse.json(board)));
+
+    render(ChatBriefingDrawer, { props: { active: true } });
+
+    await screen.findByText('PR #274 · waiting');
+    expect(screen.queryByRole('button', { name: '+ Session' })).toBeNull();
+
+    await fireEvent.click(
+      screen.getByRole('button', {
+        name: 'fleet PR #274 CI: web-test green, test-go/lint-go running',
+      })
+    );
+
+    expect(screen.queryByText('PR #274 · waiting')).toBeNull();
+    expect(screen.queryByText('deterministic (100%)')).toBeNull();
+    expect(screen.queryByText('test-go, lint-go and build still in progress')).toBeNull();
+    await screen.findByText('Squash merge of PR #274 to main not yet landed');
+    expect(screen.getByRole('button', { name: '+ Session' })).toBeTruthy();
+
+    const linkBar = await screen.findByLabelText('Briefing links');
+    expect(within(linkBar).getAllByRole('link', { name: /CI Run/ })).toHaveLength(1);
+    within(linkBar).getByRole('link', { name: /bdatdo0601\/fleet/ });
+    within(linkBar).getByRole('link', { name: /PR #274/ });
+
+    await screen.findByText('Approve release tag publication');
+    expect(screen.queryByText('Wait for remaining CI jobs and squash merge to land')).toBeNull();
+    expect(screen.queryAllByText(/Complete squash merge/)).toHaveLength(1);
   });
 });

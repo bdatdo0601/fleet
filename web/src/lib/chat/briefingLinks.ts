@@ -20,6 +20,9 @@ export interface BriefingLinkGroup {
 }
 
 const HOST_GROUPED_PROVIDERS = new Set(['', 'web', 'rss', 'related']);
+const GH_ACTIONS_RUN_RE = /^\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)(?:\/job\/\d+)?\/?$/;
+const GH_PR_RE = /^\/[^/]+\/[^/]+\/pull\/(\d+)(?:\/.*)?$/;
+const GH_ISSUE_RE = /^\/[^/]+\/[^/]+\/issues\/(\d+)(?:\/.*)?$/;
 
 function hostOf(rawUrl: string) {
   try {
@@ -43,7 +46,100 @@ function pathHint(rawUrl: string) {
 function isGenericLabel(label: string, provider: string) {
   const lower = label.trim().toLowerCase();
 
-  return !lower || lower === 'open' || lower === 'link' || lower === provider || lower === 'web';
+  return (
+    !lower ||
+    lower === 'open' ||
+    lower === 'link' ||
+    lower === 'ci' ||
+    lower === 'ci run' ||
+    lower === 'github' ||
+    lower === provider ||
+    lower === 'web'
+  );
+}
+
+interface CanonicalGitHubInfo {
+  resolved: ResolvedExternalLink;
+  fullLabel: string;
+  runId?: string;
+}
+
+function canonicalizeGitHubLink(rawLabel: string, resolved: ResolvedExternalLink) {
+  if (!resolved.webHref) {
+    return null;
+  }
+
+  let parsed: URL;
+
+  try {
+    parsed = new URL(resolved.webHref);
+  } catch {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+
+  if (resolved.provider !== 'github' && host !== 'github.com') {
+    return null;
+  }
+
+  if (!isGenericLabel(rawLabel, resolved.provider)) {
+    return null;
+  }
+
+  const runMatch = parsed.pathname.match(GH_ACTIONS_RUN_RE);
+
+  if (runMatch) {
+    const [, ownerRepo, runId] = runMatch;
+    const runUrl = `https://github.com/${ownerRepo}/actions/runs/${runId}`;
+
+    const nextResolved: ResolvedExternalLink = {
+      ...resolved,
+      primaryHref: resolved.isNativeApp ? resolved.primaryHref : runUrl,
+      webHref: runUrl,
+      title: resolved.isNativeApp ? resolved.title : runUrl,
+    };
+
+    return { resolved: nextResolved, fullLabel: 'CI Run', runId } satisfies CanonicalGitHubInfo;
+  }
+
+  const prMatch = parsed.pathname.match(GH_PR_RE);
+
+  if (prMatch) {
+    return { resolved, fullLabel: `PR #${prMatch[1]}` } satisfies CanonicalGitHubInfo;
+  }
+
+  const issueMatch = parsed.pathname.match(GH_ISSUE_RE);
+
+  if (issueMatch) {
+    return { resolved, fullLabel: `Issue #${issueMatch[1]}` } satisfies CanonicalGitHubInfo;
+  }
+
+  return null;
+}
+
+function resolveBriefingLinkEntry(link: ExternalLink, preferApp: boolean | undefined) {
+  const baseResolved = resolveExternalLink(link, { preferApp });
+
+  if (!baseResolved) {
+    return null;
+  }
+
+  const rawLabel = (link.label || '').trim();
+  const ghCanon = canonicalizeGitHubLink(rawLabel, baseResolved);
+  const resolved = ghCanon ? ghCanon.resolved : baseResolved;
+
+  const fullLabel = ghCanon
+    ? ghCanon.fullLabel
+    : isGenericLabel(rawLabel, resolved.provider)
+      ? pathHint(resolved.webHref) || rawLabel || resolved.label
+      : rawLabel;
+
+  return {
+    dedupKey: resolved.webHref || resolved.appHref,
+    entry: { link, resolved, fullLabel } satisfies BriefingLinkEntry,
+    runId: ghCanon?.runId,
+  };
 }
 
 export function briefingLinkGroupFor(link: Pick<ExternalLink, 'provider' | 'url'>) {
@@ -72,27 +168,22 @@ export function groupBriefingLinks(
 ) {
   const groups = new Map<string, BriefingLinkGroup>();
   const seen = new Set<string>();
+  const runEntries: Array<{ entry: BriefingLinkEntry; runId: string }> = [];
+  const runIds = new Set<string>();
 
   for (const link of links ?? []) {
-    const resolved = resolveExternalLink(link, { preferApp: opts.preferApp });
+    const item = resolveBriefingLinkEntry(link, opts.preferApp);
 
-    if (!resolved) {
+    if (!item || seen.has(item.dedupKey)) {
       continue;
     }
 
-    const dedupKey = resolved.webHref || resolved.appHref;
+    seen.add(item.dedupKey);
 
-    if (seen.has(dedupKey)) {
-      continue;
+    if (item.runId) {
+      runIds.add(item.runId);
+      runEntries.push({ entry: item.entry, runId: item.runId });
     }
-
-    seen.add(dedupKey);
-
-    const rawLabel = (link.label || '').trim();
-
-    const fullLabel = isGenericLabel(rawLabel, resolved.provider)
-      ? pathHint(resolved.webHref) || rawLabel || resolved.label
-      : rawLabel;
 
     const { key, label } = briefingLinkGroupFor(link);
     let group = groups.get(key);
@@ -102,7 +193,13 @@ export function groupBriefingLinks(
       groups.set(key, group);
     }
 
-    group.entries.push({ link, resolved, fullLabel });
+    group.entries.push(item.entry);
+  }
+
+  if (runIds.size > 1) {
+    for (const item of runEntries) {
+      item.entry.fullLabel = `CI run #${item.runId}`;
+    }
   }
 
   return [...groups.values()];

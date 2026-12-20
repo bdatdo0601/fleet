@@ -14,11 +14,12 @@
   interface Props {
     item: BriefingItem;
     busy?: boolean;
+    showAttach?: boolean;
     onFocusTopic?: (topicID: string, channelID?: string) => Promise<void> | void;
     onChanged?: () => Promise<void> | void;
   }
 
-  let { item, busy = false, onFocusTopic, onChanged }: Props = $props();
+  let { item, busy = false, showAttach = true, onFocusTopic, onChanged }: Props = $props();
 
   let attachOpen = $state(false);
   let sessions = $state<AgentSession[]>([]);
@@ -154,7 +155,7 @@
       </span>
     {/each}
 
-    {#if !attachOpen}
+    {#if showAttach && !attachOpen}
       <button
         type="button"
         class="inline-flex items-center px-1.5 py-[1px] rounded-[5px] border border-dashed border-border-subtle bg-transparent hover:bg-surface-alt text-[10px] text-text-soft cursor-pointer"
@@ -165,7 +166,7 @@
       </button>
     {/if}
   </div>
-{:else}
+{:else if showAttach}
   <div class="flex items-center pl-4">
     <button
       type="button"
