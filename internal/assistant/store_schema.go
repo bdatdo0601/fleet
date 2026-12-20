@@ -418,6 +418,10 @@ func runV2SchemaMigrations(db *sql.DB) error {
 		migrateV3TriageBriefingReset,
 		migrateV4TopicRearchReset,
 		migrateVaultChunksTrigger,
+		migrateMemoryV5Schema,
+		migrateCodeSessionDataSchema,
+		migrateGoalsSchema,
+		migrateDiscoverySchema,
 	} {
 		if err := fn(db); err != nil {
 			return err

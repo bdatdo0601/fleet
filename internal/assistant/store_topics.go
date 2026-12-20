@@ -33,6 +33,7 @@ type Topic struct {
 	Summary              string   `json:"summary,omitempty"`
 	Model                string   `json:"model,omitempty"`
 	Pinned               bool     `json:"pinned"`
+	Incognito            bool     `json:"incognito,omitempty"`
 	TitleRefined         bool     `json:"title_refined,omitempty"`
 	TitleMsgCount        int      `json:"title_msg_count,omitempty"`
 	TitleLocked          bool     `json:"title_locked,omitempty"`
@@ -71,6 +72,7 @@ type TopicPatch struct {
 	Summary            *string   `json:"summary,omitempty"`
 	Model              *string   `json:"model,omitempty"`
 	Pinned             *bool     `json:"pinned,omitempty"`
+	Incognito          *bool     `json:"incognito,omitempty"`
 	TitleRefined       *bool     `json:"title_refined,omitempty"`
 	TitleMsgCount      *int      `json:"title_msg_count,omitempty"`
 	TitleLocked        *bool     `json:"title_locked,omitempty"`
@@ -109,8 +111,7 @@ func runKey(channelID, topicID string) string {
 	return ch
 }
 
-const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, origin, continued_from_topic_id, closing_summary, summary, model,
-	pinned, title_refined, title_msg_count, title_locked, needs_user, approval_policy, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, created_at, updated_at, closed_at`
+const topicSelectCols = `id, channel_id, context_epoch, slug, title, status, origin, continued_from_topic_id, closing_summary, summary, model, pinned, incognito, title_refined, title_msg_count, title_locked, needs_user, approval_policy, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, created_at, updated_at, closed_at`
 
 func normalizeStringSlice(items []string) []string {
 	if len(items) == 0 {
@@ -160,14 +161,15 @@ func hydrateScannedTopicFlags(t *Topic, pinned, refined, locked, needsUser int, 
 
 func scanTopic(scanner interface{ Scan(...any) error }) (Topic, error) {
 	var t Topic
-	var pinned, refined, locked, needsUser int
+	var pinned, incog, refined, locked, needsUser int
 	var activeMCPJSON string
 	if err := scanner.Scan(
 		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.Origin, &t.ContinuedFromTopicID, &t.ClosingSummary, &t.Summary, &t.Model,
-		&pinned, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ApprovalPolicy, &t.DeferredUntil, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+		&pinned, &incog, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ApprovalPolicy, &t.DeferredUntil, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
+	t.Incognito = incog != 0
 	hydrateScannedTopicFlags(&t, pinned, refined, locked, needsUser, activeMCPJSON)
 	return t, nil
 }
@@ -231,10 +233,10 @@ func (s *Store) CreateTopic(t Topic) (Topic, error) {
 	if _, err := s.db.Exec(
 		`INSERT INTO assistant_topics(
 			id, channel_id, context_epoch, slug, title, status, origin, continued_from_topic_id, closing_summary, summary, model,
-			pinned, title_refined, title_msg_count, title_locked, needs_user, approval_policy, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, created_at, updated_at, closed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			pinned, incognito, title_refined, title_msg_count, title_locked, needs_user, approval_policy, deferred_until, archive_check_count, next_archive_check_at, active_mcp_servers, created_at, updated_at, closed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.ChannelID, t.ContextEpoch, t.Slug, t.Title, t.Status, t.Origin, t.ContinuedFromTopicID, t.ClosingSummary, t.Summary, t.Model,
-		pinned, refined, t.TitleMsgCount, locked, needsUser, NormalizeApprovalPolicy(t.ApprovalPolicy), t.DeferredUntil, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
+		pinned, boolToInt(t.Incognito), refined, t.TitleMsgCount, locked, needsUser, NormalizeApprovalPolicy(t.ApprovalPolicy), t.DeferredUntil, t.ArchiveCheckCount, t.NextArchiveCheckAt, marshalStringSliceJSON(t.ActiveMCPServers), t.CreatedAt, t.UpdatedAt, t.ClosedAt,
 	); err != nil {
 		return Topic{}, err
 	}
@@ -503,6 +505,12 @@ func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 	if cur.Status != TopicStatusOngoing && patch.Status != nil && normalizeTopicStatus(*patch.Status) == TopicStatusOngoing {
 		return Topic{}, newErr("closed topics cannot be reopened via update; use explicit reopen", http.StatusConflict)
 	}
+	if cur.Incognito && patch.Incognito != nil && !*patch.Incognito {
+		return Topic{}, newErr("incognito mode is immutable and cannot be disabled on a topic", http.StatusBadRequest)
+	}
+	if !cur.Incognito && patch.Incognito != nil && *patch.Incognito {
+		cur.Incognito = true
+	}
 	now := registry.NowISO()
 	if patch.Slug != nil {
 		s.applyTopicSlugPatchLocked(&cur, *patch.Slug, now)
@@ -527,12 +535,12 @@ func (s *Store) UpdateTopic(id string, patch TopicPatch) (Topic, error) {
 	if _, err := s.db.Exec(
 		`UPDATE assistant_topics SET
 			slug = ?, title = ?, status = ?, closing_summary = ?, summary = ?, model = ?,
-			pinned = ?, title_refined = ?, title_msg_count = ?, title_locked = ?, needs_user = ?, approval_policy = ?, deferred_until = ?,
+			pinned = ?, incognito = ?, title_refined = ?, title_msg_count = ?, title_locked = ?, needs_user = ?, approval_policy = ?, deferred_until = ?,
 			archive_check_count = ?, next_archive_check_at = ?, active_mcp_servers = ?,
 			updated_at = ?, closed_at = ?
 		 WHERE id = ?`,
 		cur.Slug, cur.Title, cur.Status, cur.ClosingSummary, cur.Summary, cur.Model,
-		pinned, refined, cur.TitleMsgCount, locked, needsUser, cur.ApprovalPolicy, cur.DeferredUntil,
+		pinned, boolToInt(cur.Incognito), refined, cur.TitleMsgCount, locked, needsUser, cur.ApprovalPolicy, cur.DeferredUntil,
 		cur.ArchiveCheckCount, cur.NextArchiveCheckAt, marshalStringSliceJSON(cur.ActiveMCPServers),
 		cur.UpdatedAt, cur.ClosedAt, cur.ID,
 	); err != nil {

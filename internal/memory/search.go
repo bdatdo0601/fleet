@@ -69,15 +69,18 @@ func buildFilterWhere(f SearchFilter) (string, []any, error) {
 		clauses = append(clauses, "m.tier = ?")
 		args = append(args, nt)
 	}
-	if f.Status != "" {
+	switch {
+	case f.Status != "":
 		ns, err := NormalizeStatus(f.Status)
 		if err != nil {
 			return "", nil, err
 		}
 		clauses = append(clauses, "m.status = ?")
 		args = append(args, ns)
-	} else if !f.IncludeArchived {
+	case !f.IncludeArchived && !f.IncludeSuppressed:
 		clauses = append(clauses, "m.status = 'active'")
+	case f.IncludeArchived && !f.IncludeSuppressed:
+		clauses = append(clauses, "m.status != 'suppressed'")
 	}
 	if len(clauses) == 0 {
 		return "1=1", args, nil

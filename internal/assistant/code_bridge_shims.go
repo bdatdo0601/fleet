@@ -144,7 +144,28 @@ class _ToolsAPI:
         return _ToolCallable(name)
 
 
+class _SessionAPI:
+    def get(self, key, default=None):
+        resp = _bridge_post("/v1/session", {"action": "get", "key": str(key)})
+        if isinstance(resp, dict) and resp.get("found"):
+            return resp.get("value")
+        return default
+
+    def set(self, key, value):
+        return _bridge_post("/v1/session", {"action": "set", "key": str(key), "value": value})
+
+    def delete(self, key):
+        return _bridge_post("/v1/session", {"action": "delete", "key": str(key)})
+
+    def keys(self):
+        resp = _bridge_post("/v1/session", {"action": "keys"})
+        if isinstance(resp, dict):
+            return resp.get("keys") or []
+        return []
+
+
 tools = _ToolsAPI()
+session = _SessionAPI()
 fleet = _NamespaceProxy("fleet")
 vault = _NamespaceProxy("vault")
 host = _NamespaceProxy("host")
@@ -183,6 +204,7 @@ def _main():
     ns = {
         "__name__": "__main__",
         "tools": tools,
+        "session": session,
         "ToolError": ToolError,
         "ARGS": args_val,
         "fleet": fleet,
@@ -338,6 +360,26 @@ export const tools: any = new Proxy(toolsTarget, {
       bridgePost("/v1/call", { tool: prop, args: args || {} });
   },
 });
+
+export const session = {
+  async get(key: string, fallback: unknown = undefined): Promise<any> {
+    const resp = await bridgePost("/v1/session", { action: "get", key: String(key) });
+    if (resp && typeof resp === "object" && resp.found) {
+      return resp.value;
+    }
+    return fallback;
+  },
+  set(key: string, value: unknown) {
+    return bridgePost("/v1/session", { action: "set", key: String(key), value });
+  },
+  delete(key: string) {
+    return bridgePost("/v1/session", { action: "delete", key: String(key) });
+  },
+  async keys(): Promise<string[]> {
+    const resp = await bridgePost("/v1/session", { action: "keys" });
+    return Array.isArray(resp?.keys) ? resp.keys : [];
+  },
+};
 
 export const fleet = makeNamespace("fleet");
 export const vault = makeNamespace("vault");

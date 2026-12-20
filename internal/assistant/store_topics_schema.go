@@ -81,13 +81,14 @@ CREATE INDEX IF NOT EXISTS idx_assistant_topic_keys_entity
   ON assistant_topic_keys(entity_key, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS assistant_session_owners (
-  session_id     TEXT PRIMARY KEY,
-  owner_kind     TEXT NOT NULL CHECK(owner_kind IN ('topic','briefing')),
-  owner_id       TEXT NOT NULL,
-  explicit_watch INTEGER NOT NULL DEFAULT 0,
-  attached_by    TEXT NOT NULL DEFAULT '',
-  created_at     TEXT NOT NULL,
-  updated_at     TEXT NOT NULL
+  session_id        TEXT PRIMARY KEY,
+  owner_kind        TEXT NOT NULL CHECK(owner_kind IN ('topic','briefing')),
+  owner_id          TEXT NOT NULL,
+  explicit_watch    INTEGER NOT NULL DEFAULT 0,
+  attached_by       TEXT NOT NULL DEFAULT '',
+  applied_role_json TEXT NOT NULL DEFAULT '',
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_session_owners_owner
   ON assistant_session_owners(owner_kind, owner_id);
@@ -402,5 +403,5 @@ func migrateV4TopicRearchReset(db *sql.DB) error {
 	if _, err := db.Exec(v4TopicTablesSchema); err != nil {
 		return err
 	}
-	return nil
+	return ensureColumn(db, "assistant_session_owners", "applied_role_json", "TEXT NOT NULL DEFAULT ''")
 }

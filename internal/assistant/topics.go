@@ -203,13 +203,40 @@ type parsedTopicInput struct {
 	TargetTopic   *Topic
 	ReferencedIDs []string
 	ForceNew      bool
+	Incognito     bool
 	CleanedText   string
+}
+
+func parseIncognitoCommand(text string) (bool, string) {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) < 11 {
+		return false, text
+	}
+	first, rest, hasRest := strings.Cut(trimmed, " ")
+	if !hasRest || !strings.EqualFold(first, "/incognito") {
+		return false, text
+	}
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return false, text
+	}
+	return true, rest
 }
 
 func parseTopicInputWithAliases(text string, topics []Topic, slugAliases, aliases map[string]string) parsedTopicInput {
 	res := parsedTopicInput{CleanedText: strings.TrimSpace(text)}
-	// Strip /new <prompt> if present after leading model/auto-approve directives.
+	// Strip /new <prompt> or /incognito <prompt> if present after leading model/auto-approve directives.
 	_, _, afterDir := parseTurnDirectives(res.CleanedText, aliases)
+	if incog, incogRest := parseIncognitoCommand(afterDir); incog {
+		res.ForceNew = true
+		res.Incognito = true
+		if idx := strings.Index(strings.ToLower(res.CleanedText), "/incognito "); idx >= 0 {
+			res.CleanedText = strings.TrimSpace(strings.TrimRight(res.CleanedText[:idx], " \t") + " " + strings.TrimLeft(res.CleanedText[idx+len("/incognito "):], " \t"))
+		} else {
+			res.CleanedText = incogRest
+		}
+		afterDir = incogRest
+	}
 	if forceNew, newRest := parseNewTopicCommand(afterDir); forceNew {
 		res.ForceNew = true
 		// Preserve leading /directives if any, replacing `/new ` before newRest.

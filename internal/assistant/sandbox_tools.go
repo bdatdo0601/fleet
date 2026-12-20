@@ -175,6 +175,7 @@ func (e *Engine) execSandboxExecTool(ctx context.Context, args map[string]any, r
 		req.Offline = !untrustedAllowNet && (!isApprovedReplay(tctx) || !req.Internet)
 		req.Ephemeral = true
 	}
+	req.OnStart = e.stepCleanupStartHook(tctx)
 	started := time.Now()
 	res, err := e.sandbox.Exec(ctx, tctx.Config.Sandbox, tctx.ChannelID, req)
 	if err != nil {

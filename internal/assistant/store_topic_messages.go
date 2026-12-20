@@ -72,13 +72,31 @@ func (s *Store) ListMessagesByTopicWithOptions(channelID, topicID string, limit 
 	return decodeReversedMessages(rev), nil
 }
 
-// ListTopicContextMessages returns unobserved messages for (channel_id, context_epoch), optionally scoped to topicID.
+// ListTopicContextMessages returns verbatim messages for (channel_id, context_epoch) after the latest adopted compaction cut.
 func (s *Store) ListTopicContextMessages(channelID string, epoch int, topicID string, limit int) ([]Message, error) {
 	if limit <= 0 {
-		limit = 40
+		limit = 200
 	}
-	query := `SELECT ` + messageSelectCols + ` FROM assistant_messages WHERE channel_id = ? AND context_epoch = ? AND observed = 0`
+	var afterID int64
+	if cleanTopic := strings.TrimSpace(topicID); cleanTopic != "" {
+		if comp, err := s.LatestAdoptedCompaction(cleanTopic, max(epoch, 1)); err == nil && comp != nil {
+			afterID = comp.ThroughMsgID
+		}
+	}
+	return s.ListTopicMessagesAfterID(channelID, epoch, topicID, afterID, limit)
+}
+
+// ListTopicMessagesAfterID returns chronological messages for (channel_id, context_epoch, topicID) strictly after afterID.
+func (s *Store) ListTopicMessagesAfterID(channelID string, epoch int, topicID string, afterID int64, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	query := `SELECT ` + messageSelectCols + ` FROM assistant_messages WHERE channel_id = ? AND context_epoch = ?`
 	args := []any{channelID, max(epoch, 1)}
+	if afterID > 0 {
+		query += ` AND id > ?`
+		args = append(args, afterID)
+	}
 	if cleanTopic := strings.TrimSpace(topicID); cleanTopic != "" {
 		query += ` AND topic_id = ?`
 		args = append(args, cleanTopic)
@@ -257,70 +275,6 @@ func (s *Store) MoveMessageToTopic(msgID int64, newTopicID string) error {
 		dst.ID, dst.ChannelID, msgID, msgID,
 	); err != nil {
 		return err
-	}
-	return tx.Commit()
-}
-
-// ListUnobservedTopicMessages returns unobserved user/assistant messages for a specific topic.
-func (s *Store) ListUnobservedTopicMessages(channelID, topicID string, limit int) ([]Message, error) {
-	return s.listUnobservedWhere(strings.TrimSpace(channelID), strings.TrimSpace(topicID), limit)
-}
-
-func (s *Store) listUnobservedWhere(channelID, topicID string, limit int) ([]Message, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if limit <= 0 {
-		limit = 200
-	}
-	query := `SELECT ` + messageSelectCols + `
-	 FROM assistant_messages
-	 WHERE observed = 0 AND role IN ('user', 'assistant')`
-	var args []any
-	if channelID != "" {
-		query += " AND channel_id = ?"
-		args = append(args, channelID)
-	}
-	if topicID != "" {
-		query += " AND topic_id = ?"
-		args = append(args, topicID)
-	}
-	query += " ORDER BY id ASC LIMIT ?"
-	args = append(args, limit)
-	rows, err := s.db.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []Message
-	for rows.Next() {
-		m, err := scanMessage(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
-// MarkMessageIDsObserved marks an explicit set of message IDs as observed.
-func (s *Store) MarkMessageIDsObserved(ids []int64) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	for _, id := range ids {
-		if id <= 0 {
-			continue
-		}
-		if _, err := tx.Exec(`UPDATE assistant_messages SET observed = 1 WHERE id = ?`, id); err != nil {
-			return err
-		}
 	}
 	return tx.Commit()
 }

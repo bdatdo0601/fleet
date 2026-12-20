@@ -1,6 +1,7 @@
 <script lang="ts">
   import Badge from "../components/Badge.svelte";
   import Section from "../components/Section.svelte";
+  import AgentRolesSection from "../components/skills/AgentRolesSection.svelte";
   import SkillEditorModal from "../components/skills/SkillEditorModal.svelte";
   import SkillRegistryModal from "../components/skills/SkillRegistryModal.svelte";
   import SkillsHealthSection from "../components/skills/SkillsHealthSection.svelte";
@@ -26,8 +27,9 @@
 
   const tabDefs = $derived<[string, string, string][]>([
     ["library", "Skills Library", `${hashPrefix}/library`],
+    ["roles", "Agent Roles", `${hashPrefix}/roles`],
     ["agent", "SOUL & Style", `${hashPrefix}/agent`],
-    ["memory", "Observational Memory", `${hashPrefix}/memory`],
+    ["memory", "Memory", `${hashPrefix}/memory`],
     ["vault", "Vault Search", `${hashPrefix}/vault`],
     ["history", "History", `${hashPrefix}/history`],
   ]);
@@ -188,29 +190,6 @@
       appStore.toast(err instanceof Error ? err.message : String(err), "error");
     }
   }
-
-  async function runObserver() {
-    try {
-      const res = await api<{ observed?: number }>("POST", "/v1/assistant/memory/observe", {
-        reflect: false,
-      });
-
-      appStore.toast(`Observed ${res.observed || 0} messages`, "ok");
-      doRefresh();
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : String(err), "error");
-    }
-  }
-
-  async function runReflector() {
-    try {
-      await api("POST", "/v1/assistant/memory/observe", { reflect: true });
-      appStore.toast("Reflector compaction complete", "ok");
-      doRefresh();
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : String(err), "error");
-    }
-  }
 </script>
 
 {#snippet skillsBody()}
@@ -267,36 +246,20 @@
           />
         </div>
       </div>
+    {:else if tab === "roles"}
+      <AgentRolesSection />
     {:else if tab === "memory"}
-      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(360px,100%),1fr))] gap-3.5 [&>*]:min-w-0">
-        <div class="flex flex-col min-w-0">
-          <VaultFileEditor
-            relPath="_agent/memory/REFLECTIONS.md"
-            title="REFLECTIONS.md"
-            hint="Condensed long-term context kept in the cached prompt prefix."
-            signal={ctx?.signal}
-          >
-            {#snippet extraActions()}
-              <div class="flex flex-wrap items-center gap-1.5">
-                <button type="button" class="btn btn-sm" onclick={() => void runObserver()}>
-                  Run Observer Now
-                </button>
-                <button type="button" class="btn btn-sm" onclick={() => void runReflector()}>
-                  Run Reflector Now
-                </button>
-              </div>
-            {/snippet}
-          </VaultFileEditor>
+      <Card className="grid gap-2">
+        <h3 class="m-0 text-[14px] font-semibold">Moved to Unified Memory</h3>
+        <p class="m-0 text-xs text-text-soft">
+          Legacy flat-file REFLECTIONS.md and OBSERVATIONS.md have been retired and migrated into Fleet's unified memory database with compaction, recall FTS, and evidence tracking.
+        </p>
+        <div>
+          <a href="#memory" class="btn btn-sm btn-primary" onclick={(ev) => { ev.preventDefault(); doNavigate("#memory"); }}>
+            Open Unified Memory
+          </a>
         </div>
-        <div class="flex flex-col min-w-0">
-          <VaultFileEditor
-            relPath="_agent/memory/OBSERVATIONS.md"
-            title="OBSERVATIONS.md"
-            hint="Append-only dated observations distilled by the background Observer."
-            signal={ctx?.signal}
-          />
-        </div>
-      </div>
+      </Card>
     {:else if tab === "vault" || tab === "history"}
       <SkillsHealthSection tab={tab} signal={ctx?.signal} onRefresh={doRefresh} />
     {:else if skillsError && !skillsLoadedOnce}
@@ -412,7 +375,7 @@
 {:else}
   <Section
     title="Skills & Second Brain"
-    subtitle="Markdown vault SKILL.md library, agent directives, and Observational Memory"
+    subtitle="Markdown vault SKILL.md library, frozen agent roles, and directives"
   >
     {#snippet actions()}
       {#if tab === "library"}

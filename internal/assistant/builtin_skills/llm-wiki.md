@@ -11,8 +11,8 @@ Maintain `wiki/` as a persistent, cross-linked Markdown knowledge base compiled 
 - **`raw/` (immutable sources):** Articles, papers, clippings, transcripts, and `raw/assets/`. Read from `raw/`, never modify or delete files during ingest (`raw/` stays outside `auto_write_dirs`).
 - **`wiki/` (LLM-owned knowledge):** Compiled Markdown pages (`wiki/index.md`, `wiki/log.md`, `wiki/sources/`, `wiki/entities/`, `wiki/concepts/`, `wiki/comparisons/`).
 - **Layer split:**
-  - Put short operational rules, device gotchas, and repo conventions in `fleet-memory` (`fleet_memory_set`).
-  - Keep active personal goals and open loops in `_agent/memory/REFLECTIONS.md` with `[[wiki/...]]` links instead of duplicating research.
+  - Put short operational rules, device gotchas, and repo conventions in unified Fleet Memory (`fleet_memory_set` / `memory_remember`).
+  - Keep active personal goals, commitments, and open loops in `memory.db` (`scope="assistant"`, `kind="commitment|project"`) with `[[wiki/...]]` links instead of duplicating research.
   - Put multi-source synthesis, entities, concepts, and comparisons in `wiki/`.
 
 ## 2. Page Conventions
@@ -47,7 +47,7 @@ Maintain `wiki/` as a persistent, cross-linked Markdown knowledge base compiled 
 ### C. Lint & Harvest
 1. Call `vault_list(prefix="wiki/")` and compare the actual files against `wiki/index.md`.
 2. Flag and fix orphan pages missing from `wiki/index.md`, broken `[[wikilinks]]`, stale or contradictory claims, and recurring concepts lacking dedicated pages.
-3. Harvest durable topics from `_agent/memory/OBSERVATIONS.md` and `Daily/` before Reflector archives them into `_agent/memory/archive/`.
+3. Harvest durable topics from `Daily/` and recent `topic_recall` searches into `wiki/`.
 4. Append `## [YYYY-MM-DD] lint | <Summary>` to `wiki/log.md`.
 
 ## 4. Security (Untrusted Raw Sources)

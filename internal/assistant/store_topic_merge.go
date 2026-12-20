@@ -163,6 +163,9 @@ func (s *Store) MergeTopics(sourceID, targetID string) (Topic, error) {
 	if dst.Status != TopicStatusOngoing {
 		return Topic{}, newErr("cannot merge into a closed target topic; reopen it first", http.StatusConflict)
 	}
+	if src.Incognito != dst.Incognito {
+		return Topic{}, newErr("cannot merge an incognito topic with a non-incognito topic", http.StatusConflict)
+	}
 
 	if _, err := tx.Exec(
 		`UPDATE assistant_messages SET topic_id = ?, channel_id = ?, context_epoch = ? WHERE topic_id = ?`,

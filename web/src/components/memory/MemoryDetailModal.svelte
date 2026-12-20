@@ -4,13 +4,23 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, relTime } from "../../lib/api";
+  import { ApiError, api, relTime } from "../../lib/api";
   import type { MemoryEntry, MemoryRevision } from "../../lib/memory";
   import type { MemoryDetailResponse } from "../../lib/memoryModals";
+  import {
+    extractRevisionConflict,
+    fetchMemoryEvidence,
+    MEMORY_KINDS,
+    type MemoryEvidence,
+    suppressMemory,
+    unsuppressMemory,
+  } from "../../lib/memoryV2";
   import { appStore } from "../../lib/stores/app.svelte";
   import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
   import Badge from "../Badge.svelte";
   import Field from "../Field.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import MemoryEvidenceList from "./MemoryEvidenceList.svelte";
 
   interface Props {
     scope: string;
@@ -42,6 +52,9 @@
   let toTier = $state("always");
   let toLock = $state(false);
   let promoting = $state(false);
+  let evidence = $state<MemoryEvidence[]>([]);
+  let evidenceLoading = $state(false);
+  let conflictMsg = $state("");
 
   function syncFormFromEntry(it: MemoryEntry) {
     kind = it.kind;
@@ -73,11 +86,37 @@
     }
   }
 
+  async function loadEvidenceList() {
+    evidenceLoading = true;
+
+    try {
+      evidence = await fetchMemoryEvidence(scope, key);
+    } catch {
+      evidence = [];
+    } finally {
+      evidenceLoading = false;
+    }
+  }
+
   $effect(() => {
     if (!initialDetail) {
       void reloadDetail();
     }
+
+    void loadEvidenceList();
   });
+
+  function reportWriteError(err: Error | null, fallback: string) {
+    const conflict = err instanceof ApiError ? extractRevisionConflict(err) : null;
+
+    if (conflict) {
+      conflictMsg = `${conflict.message}${conflict.currentRevision ? ` (server rev ${conflict.currentRevision})` : ""} Reload to merge changes.`;
+
+      return;
+    }
+
+    appStore.toast(err ? err.message : fallback, "error");
+  }
 
   async function handleSave(ev: SubmitEvent) {
     ev.preventDefault();
@@ -87,6 +126,7 @@
     }
 
     saving = true;
+    conflictMsg = "";
 
     try {
       const res = await api<{ action: string; memory: MemoryEntry }>("POST", "/v1/memory", {
@@ -99,6 +139,7 @@
         body,
         source: "human",
         locked,
+        expected_revision: entry.revision,
         reason: reason.trim() || "web_edit",
         enqueue_curate: enqueueCurate,
       });
@@ -107,7 +148,33 @@
       await onDone?.();
       await reloadDetail();
     } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to save changes", "error");
+      reportWriteError(err instanceof Error ? err : null, "Failed to save changes");
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function handleToggleSuppress() {
+    if (!entry || saving) {
+      return;
+    }
+
+    saving = true;
+    conflictMsg = "";
+
+    try {
+      if (entry.status === "suppressed") {
+        await unsuppressMemory(entry.scope, entry.key, entry.revision);
+        appStore.toast(`Restored ${entry.scope}/${entry.key}`, "ok");
+      } else {
+        await suppressMemory(entry.scope, entry.key, entry.revision);
+        appStore.toast(`Suppressed ${entry.scope}/${entry.key}`, "ok");
+      }
+
+      await onDone?.();
+      await reloadDetail();
+    } catch (err) {
+      reportWriteError(err instanceof Error ? err : null, "Action failed");
     } finally {
       saving = false;
     }
@@ -245,6 +312,16 @@
 {:else if entry}
   <div class="grid gap-3 min-w-0">
     <form class="grid gap-3 min-w-0" onsubmit={handleSave}>
+      {#if conflictMsg}
+        <AlertBanner variant="warn" role="alert">
+          <div class="flex flex-wrap items-center justify-between gap-2 w-full">
+            <span>{conflictMsg}</span>
+            <button type="button" class="btn btn-sm" onclick={() => { conflictMsg = ""; void reloadDetail(); }}>
+              Reload Latest
+            </button>
+          </div>
+        </AlertBanner>
+      {/if}
       <div class="flex flex-wrap items-center justify-between gap-1.5">
         <div class="flex flex-wrap items-center gap-1.5">
           <Badge text={`rev ${entry.revision}`} variant="info" />
@@ -260,7 +337,7 @@
         <Field label="Kind">
           {#snippet children(controlId)}
             <select id={controlId} bind:value={kind}>
-              {#each ["preference", "feedback", "project", "reference"] as k (k)}
+              {#each MEMORY_KINDS as k (k)}
                 <option value={k}>{k}</option>
               {/each}
             </select>
@@ -282,7 +359,7 @@
         <Field label="Status">
           {#snippet children(controlId)}
             <select id={controlId} bind:value={status}>
-              {#each ["active", "archived", "superseded"] as s (s)}
+              {#each ["active", "suppressed", "archived", "superseded"] as s (s)}
                 <option value={s}>{s}</option>
               {/each}
             </select>
@@ -336,6 +413,12 @@
         <div class="flex flex-wrap items-center gap-1.5">
           <button type="button" class="btn btn-sm" onclick={() => (showPromote = !showPromote)}>
             Promote…
+          </button>
+          <button type="button" class="btn btn-sm" disabled={saving} onclick={() => void handleToggleSuppress()}>
+            {entry.status === "suppressed" ? "Restore" : "Suppress"}
+          </button>
+          <button type="button" class="btn btn-sm" onclick={() => (locked = !locked)}>
+            {locked ? "Unlock" : "Lock"}
           </button>
           {#if entry.status !== "archived"}
             <button type="button" class="btn btn-sm" onclick={handleArchive}>
@@ -394,6 +477,8 @@
         </div>
       </div>
     </div>
+
+    <MemoryEvidenceList {evidence} loading={evidenceLoading} />
 
     <div class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 mt-3">
       <h3 class="mt-0 mb-2 text-[14px] font-semibold text-text">{`Revision History (${history.length})`}</h3>

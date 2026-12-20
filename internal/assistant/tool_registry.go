@@ -52,6 +52,10 @@ var builtInToolDefs = []builtInToolDef{
 	{Name: "outbox_notify", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "util"},
 	{Name: "topic_list", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "util"},
 	{Name: "topic_read", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "util"},
+	{Name: "topic_recall", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "util"},
+	{Name: "memory_remember", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet"},
+	{Name: "memory_suppress", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet"},
+	{Name: "memory_evidence", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
 	{Name: "topic_merge", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "util"},
 	{Name: "topic_reassign", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "util"},
 	{Name: "topic_update", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "util"},
@@ -91,6 +95,20 @@ var builtInToolDefs = []builtInToolDef{
 	{Name: "timer_schedule", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "timer"},
 	{Name: "timer_list", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "timer"},
 	{Name: "timer_cancel", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "timer"},
+
+	// Goals, Discovery, Roles
+	{Name: "goal_create", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "timer"},
+	{Name: "goal_list", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "timer"},
+	{Name: "goal_control", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "timer"},
+	{Name: "goal_report", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "timer"},
+	{Name: "discovery_propose", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "timer"},
+	{Name: "discovery_list", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "timer"},
+	{Name: "discovery_control", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "timer"},
+	{Name: "discovery_complete", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "timer"},
+	{Name: "role_list", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
+	{Name: "role_read", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
+	{Name: "role_save", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet"},
+	{Name: "role_delete", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet"},
 
 	// Vault
 	{Name: "vault_list", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "vault"},

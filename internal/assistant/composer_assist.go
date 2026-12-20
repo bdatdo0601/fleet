@@ -330,7 +330,7 @@ func (e *Engine) buildComposerDecisionInputs(
 		})
 	}
 
-	if actx.TopicUnresolved && len([]rune(strings.TrimSpace(actx.CleanText))) >= 24 && canRunObserver(cfg) &&
+	if actx.TopicUnresolved && len([]rune(strings.TrimSpace(actx.CleanText))) >= 24 && canRunBackgroundLLM(cfg) &&
 		(len(actx.Candidates) > 0 || len(actx.BriefingItems) > 0) {
 		questions = append(questions, DecisionQuestion{
 			ID:   "is_compound_multi_topic",

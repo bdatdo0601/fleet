@@ -63,16 +63,13 @@ type Engine struct {
 	opClient      OPClient
 	pendingOPArgs map[string]string
 
-	configWriteMu sync.Mutex
-	memoryMu      sync.Mutex
-	memorySlotCh  chan struct{}
-	observedMaxID map[string]int64
-	observerMu    sync.Mutex
-	observerRun   bool
-	observerErrAt time.Time
-	observerLogW  io.Writer
-	vaultSyncMu   sync.Mutex
-	lastEmbedSync map[string]time.Time
+	configWriteMu     sync.Mutex
+	memoryMu          sync.Mutex
+	extractorNotifyCh chan struct{}
+	observerMu        sync.Mutex
+	observerLogW      io.Writer
+	vaultSyncMu       sync.Mutex
+	lastEmbedSync     map[string]time.Time
 
 	cfgMu      sync.RWMutex
 	cfg        Config
@@ -236,7 +233,7 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		synthesizer:          NewDefaultAudioSynthesizer(),
 		opReader:             opReader,
 		cfg:                  cfg,
-		observedMaxID:        make(map[string]int64),
+		extractorNotifyCh:    make(chan struct{}, 1),
 		subscribers:          make(map[chan StreamEvent]struct{}),
 		lastEscalate:         make(map[string]time.Time),
 		waitingAlerted:       make(map[string]string),
@@ -352,8 +349,13 @@ func (e *Engine) Start(parent context.Context) {
 	}
 	e.migrateLegacyHeartbeatChecklist()
 	if e.sandbox != nil {
-		e.sandbox.CleanupStaleEphemeralWorkDirs()
+		var pinned map[string]bool
+		if e.store != nil {
+			pinned = e.store.PinnedEphemeralDirs()
+		}
+		e.sandbox.CleanupStaleEphemeralWorkDirsExcept(pinned)
 	}
+	e.ReconcilePendingCleanups(parent, time.Now().UTC())
 
 	e.cfgMu.Lock()
 	e.starting = false
@@ -365,7 +367,7 @@ func (e *Engine) Start(parent context.Context) {
 	e.cancel = cancel
 	e.stopCh = make(chan struct{})
 	e.stopped = false
-	e.wg.Add(7)
+	e.wg.Add(8)
 	e.cfgMu.Unlock()
 
 	go e.runWorker(ctx)
@@ -375,6 +377,10 @@ func (e *Engine) Start(parent context.Context) {
 	go e.runInboxPoller(ctx)
 	go e.runCatalogNotifier(ctx)
 	go e.runPluginRefresher(ctx)
+	go e.runMemoryExtractorLoop(ctx)
+	e.spawnBG(ctx, observerBGTimeout, func(cutCtx context.Context) {
+		_, _ = e.RunLegacyMemoryCutover(cutCtx)
+	})
 }
 
 func (e *Engine) trackWG(fn func()) {

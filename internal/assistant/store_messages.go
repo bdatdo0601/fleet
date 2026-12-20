@@ -166,26 +166,9 @@ func (s *Store) GetMessageWidgets(channelID string, msgID int64) ([]WidgetPayloa
 	return widgets, nil
 }
 
-// ListContextMessages returns unobserved messages for the active (channel_id, context_epoch).
+// ListContextMessages returns verbatim messages for the active (channel_id, context_epoch).
 func (s *Store) ListContextMessages(channelID string, epoch, limit int) ([]Message, error) {
 	return s.ListTopicContextMessages(channelID, epoch, "", limit)
-}
-
-// ListUnobservedMessages returns unobserved user/assistant messages across channels for Observational Memory.
-func (s *Store) ListUnobservedMessages(channelID string, limit int) ([]Message, error) {
-	return s.listUnobservedWhere(channelID, "", limit)
-}
-
-// MarkMessagesObserved marks message IDs <= maxID as observed.
-func (s *Store) MarkMessagesObserved(channelID string, maxID int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if channelID != "" {
-		_, err := s.db.Exec(`UPDATE assistant_messages SET observed = 1 WHERE channel_id = ? AND id <= ? AND observed = 0`, channelID, maxID)
-		return err
-	}
-	_, err := s.db.Exec(`UPDATE assistant_messages SET observed = 1 WHERE id <= ? AND observed = 0`, maxID)
-	return err
 }
 
 // GetMessageModel returns the recorded model slug for a stored message ID.

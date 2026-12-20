@@ -433,6 +433,11 @@
       <code class="inline-code text-xs flex-[0_1_auto] max-w-[40%] truncate max-[640px]:hidden in-data-[topic-tone]:text-topic-text in-data-[topic-tone]:border-[color-mix(in_srgb,var(--topic-accent)_34%,var(--border))] in-data-[topic-tone]:bg-[color-mix(in_srgb,var(--topic-accent)_10%,var(--surface))]">
         ${activeTopicObj.slug}
       </code>
+      {#if activeTopicObj.incognito}
+        <span class="badge badge-info text-[10px] shrink-0" title="Incognito topic — excluded from memory extraction & recall">
+          Incognito
+        </span>
+      {/if}
     </div>
     <div class="flex items-center gap-[6px] flex-nowrap flex-none">
       {#if onToggleTopicApprovalPolicy}

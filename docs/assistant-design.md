@@ -280,3 +280,14 @@ For document reading, spreadsheets/PDF generation, audio transcription, and auto
    - `fleet events inbox-configure --queue-url ... --aws-access-key-op-ref ... --aws-secret-key-op-ref ... --enable`
    - `fleet events inbox-status` (inspects live SQS consumer state and counters)
 
+---
+
+## Unified Memory v2 & Runtime Upgrades
+
+- **Full cutover from flat-file observational memory:** `_agent/memory/OBSERVATIONS.md`, `_agent/memory/REFLECTIONS.md`, and `assistant_messages.observed = 0` tail eviction are retired. On first startup, `RunLegacyMemoryCutover` archives legacy notes losslessly to `_agent/memory/archive/legacy-pre-v2-cutover.md` and runs one idempotent extraction into `memory.db` (`scope="assistant"`, `source="legacy_cutover"`).
+- **What stays in the Agent Vault:** `_agent/SOUL.md`, `_agent/STYLE.md`, `_agent/memory/TRIAGE_POLICY.md`, `_agent/memory/STREAM_PREFS.md`, `_agent/memory/archive/`, `_skills/`, `_agents/` (role definitions), `_tools/`, `wiki/`, `raw/`, `Daily/`, `Inbox/`, `Projects/`, and `People/`.
+- **Unified Memory scopes & evidence:** All authenticated Fleet devices share `global`, `assistant`, `channel:*`, `project:*`, and `repo:*` (no work-profile separation); `device:<other>` remains isolated. Supports `commitment` and `person` kinds, `suppressed` status, CAS `expected_revision` (HTTP 409), evidence spans (`memory_evidence`), bulk actions, and global policy toggles (`enabled`, `agent_read_enabled`).
+- **Compaction, Handoff, Recall FTS & Incognito:** Topics use `Prepare -> Candidate -> Adopt` compaction boundaries (`assistant_topic_compactions`) with route-calibrated token estimates (`soft_compact_ratio=0.65`, `hard_compact_ratio=0.82`, `min_verbatim_tail_msgs=8`), model-switch handoff blocks, watermarked FTS5 `topic_recall`, and immutable `incognito` topics excluded from extraction and cross-topic recall.
+- **Code Mode 2.0:** `code_exec` pauses its script timer during bridged `/v1/call` execution (15m hard wall-clock ceiling) and exposes copy-on-write `session.get/set/delete/keys` backed by `assistant_code_session_data` (committed atomically on exit 0; ephemeral on untrusted turns).
+- **Goals, Proactive Discovery & Frozen Agent Roles:** Token/cost-budgeted `assistant_goals` park in `budget_limited` with `#chat` action cards. Bounded `assistant_discovery_plans` default to `read_only`, enforce a global single-slot lock until step cleanup confirms, require HITL listing exact widened tools, and hand off findings into Briefing. Agent roles resolve `.fleet/agents` -> `.agents/agents` -> Vault `_agents`, intersect caller permission ceilings, and freeze immutable `applied_role_json` (`role_sha256`) on session owners.
+

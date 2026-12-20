@@ -586,6 +586,7 @@ describe('MemoryView integration', () => {
       body: 'Keep responses under 20 words per sentence.',
       source: 'human',
       locked: false,
+      expected_revision: 1,
       reason: 'clarified rule',
       enqueue_curate: false,
     });

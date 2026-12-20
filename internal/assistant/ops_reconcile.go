@@ -250,6 +250,9 @@ func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.
 	newState := strings.ToLower(strings.TrimSpace(cmp.Or(strVal(ev.Payload["new_state"]), strVal(ev.Payload["state"]))))
 	oldState := strings.ToLower(strings.TrimSpace(strVal(ev.Payload["old_state"])))
 	sid := strings.TrimSpace(cmp.Or(strVal(ev.Payload["session_id"]), ev.Subject))
+	if sid != "" && e.store != nil {
+		e.store.ObserveStepOutcomeBySession(sid, "agent.transition", fmt.Sprintf("agent transitioned to %s", cmp.Or(newState, "unknown")))
+	}
 	if sid == "" || !e.applyAgentTransitionStateForOps(ctx, sid, ev.Source, newState) {
 		return
 	}

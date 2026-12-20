@@ -5,7 +5,64 @@ import (
 )
 
 func fleetToolSpecs() []ToolSpec {
-	return slices.Concat(fleetAgentToolSpecs(), fleetOpsToolSpecs(), fleetKnowledgeAndUIToolSpecs())
+	return slices.Concat(fleetAgentToolSpecs(), fleetOpsToolSpecs(), fleetKnowledgeAndUIToolSpecs(), runtimeV2ToolSpecs())
+}
+
+func memoryRecallToolSpecs() []ToolSpec {
+	return []ToolSpec{
+		makeToolSpec("fleet_memory_proposals", "List, approve, or reject curated Fleet shared memory proposals.", schemaObj(map[string]any{
+			"action":      strProp("list, approve, or reject (default list)"),
+			"status":      strProp("Optional status filter for list (pending, approved, rejected)"),
+			"limit":       intProp("Max items to return"),
+			"proposal_id": intProp("Proposal ID for approve/reject"),
+		})),
+		makeToolSpec("fleet_memory_search", "Search shared cross-device Fleet memories.", schemaObj(map[string]any{
+			"query": strProp("Search keywords"), "scope": strProp("global, repo:<name>, device:<name>, or all"),
+			"kind": strProp("preference|feedback|project|reference"), "tier": strProp("always|searchable"), "limit": intProp("Max results"),
+		})),
+		makeToolSpec("fleet_memory_get", "Read full body of one shared Fleet memory.", schemaObj(map[string]any{
+			"scope": strProp("Memory scope"), "key": strProp("Memory key"),
+		}, "scope", "key")),
+		makeToolSpec("fleet_memory_set", "Save or update a shared cross-device Fleet memory.", schemaObj(map[string]any{
+			"scope": strProp("Target scope (global, assistant, channel:<name>, project:<name>, repo:<name>, device:<name>)"), "key": strProp("Slug key"),
+			"kind": strProp("preference|feedback|project|reference|commitment|person"), "tier": strProp("always|searchable"),
+			"summary": strProp("Concise 1-line summary"), "body": strProp("Full markdown body"),
+		}, "scope", "key", "body")),
+		makeToolSpec("topic_recall", "Search or expand verbatim transcript history across topics (excluding incognito topics) with monotonic watermarks.", schemaObj(map[string]any{
+			"mode":             strProp("search (default) or context"),
+			"query":            strProp("FTS5 search query (required for search mode)"),
+			"channel_id":       strProp("Optional channel filter for search mode"),
+			"topic_id":         strProp("Topic ID filter (required for context mode)"),
+			"anchor_msg_id":    intProp("Anchor message ID for context expansion"),
+			"through_msg_id":   intProp("Monotonic watermark message ID"),
+			"include_archived": boolProp("Include archived topics in search (default true)"),
+			"before":           intProp("Messages before anchor (default 4, max 20)"),
+			"after":            intProp("Messages after anchor (default 4, max 20)"),
+			"limit":            intProp("Max search hits (default 12, max 40)"),
+		})),
+		makeToolSpec("memory_remember", "Enqueue an explicit durable memory extraction pass for the active non-incognito topic.", schemaObj(map[string]any{
+			"instruction": strProp("What durable fact, preference, or commitment to extract"),
+		}, "instruction")),
+		makeToolSpec("memory_suppress", "Suppress a stale or incorrect memory record while preserving its audit trail.", schemaObj(map[string]any{
+			"scope":             strProp("Memory scope"),
+			"key":               strProp("Memory key"),
+			"expected_revision": intProp("Optional expected revision for CAS check"),
+			"reason":            strProp("Why the memory is being suppressed"),
+		}, "scope", "key")),
+		makeToolSpec("memory_evidence", "List or attach verified transcript/source evidence spans for a memory record.", schemaObj(map[string]any{
+			"mode":        strProp("list (default) or add"),
+			"scope":       strProp("Memory scope"),
+			"key":         strProp("Memory key"),
+			"source_kind": strProp("assistant_topic | agent_session | vault_file | manual"),
+			"channel_id":  strProp("Source channel ID"),
+			"topic_id":    strProp("Source topic ID"),
+			"session_id":  strProp("Source session ID"),
+			"after_seq":   intProp("Start message/sequence ID"),
+			"through_seq": intProp("End message/sequence ID"),
+			"excerpt":     strProp("Short verified excerpt"),
+			"limit":       intProp("Max evidence items to list"),
+		}, "scope", "key")),
+	}
 }
 
 func fleetAgentToolSpecs() []ToolSpec {
@@ -77,6 +134,7 @@ func fleetAgentToolSpecs() []ToolSpec {
 			"repo_path": strProp("Optional path (~/path, absolute path, or workspace subpath) for an existing repo; omit for standalone/new tasks unrelated to an existing repo so Fleet creates a dedicated folder ~/workspace/<session_name> on the target Mac (or uses ~ on the lighthouse) — never reuse an unrelated repo path"), "prompt": strProp("Task prompt for the spawned coding agent"),
 			"name": strProp("Optional friendly session name (also used as the folder name under ~/workspace when repo_path is omitted)"), "model": strProp("Optional model"),
 			"policy": strProp("Optional policy (auto|bypass|safe)"), "use_tmux": boolProp("Alias for backend=tmux"),
+			"role": strProp("Optional agent role slug resolved from <repo>/.fleet/agents -> <repo>/.agents/agents -> Vault _agents"),
 		}, "prompt")),
 		makeToolSpec("fleet_kill_agent", "Terminate a Fleet coding agent session (approval-gated).", schemaObj(map[string]any{
 			"session_id": strProp("Session ID or target session"),
@@ -164,25 +222,8 @@ func fleetOpsToolSpecs() []ToolSpec {
 }
 
 func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
-	specs := []ToolSpec{
-		makeToolSpec("fleet_memory_proposals", "List, approve, or reject curated Fleet shared memory proposals.", schemaObj(map[string]any{
-			"action":      strProp("list, approve, or reject (default list)"),
-			"status":      strProp("Optional status filter for list (pending, approved, rejected)"),
-			"limit":       intProp("Max items to return"),
-			"proposal_id": intProp("Proposal ID for approve/reject"),
-		})),
-		makeToolSpec("fleet_memory_search", "Search shared cross-device Fleet memories.", schemaObj(map[string]any{
-			"query": strProp("Search keywords"), "scope": strProp("global, repo:<name>, device:<name>, or all"),
-			"kind": strProp("preference|feedback|project|reference"), "tier": strProp("always|searchable"), "limit": intProp("Max results"),
-		})),
-		makeToolSpec("fleet_memory_get", "Read full body of one shared Fleet memory.", schemaObj(map[string]any{
-			"scope": strProp("Memory scope"), "key": strProp("Memory key"),
-		}, "scope", "key")),
-		makeToolSpec("fleet_memory_set", "Save or update a shared cross-device Fleet memory.", schemaObj(map[string]any{
-			"scope": strProp("Target scope (global, repo:<name>, device:<name>)"), "key": strProp("Slug key"),
-			"kind": strProp("preference|feedback|project|reference"), "tier": strProp("always|searchable"),
-			"summary": strProp("Concise 1-line summary"), "body": strProp("Full markdown body"),
-		}, "scope", "key", "body")),
+	specs := append([]ToolSpec{}, memoryRecallToolSpecs()...)
+	specs = append(specs,
 		makeToolSpec("topic_list", "List ongoing or archived conversation topics across all channels (or a specific channel) with attention state, summaries, and bound sessions.", schemaObj(map[string]any{
 			"channel":    strProp("Optional channel filter or 'all' (default 'all')"),
 			"status":     strProp("ongoing (default), done, archived, or all"),
@@ -261,7 +302,7 @@ func fleetKnowledgeAndUIToolSpecs() []ToolSpec {
 			"offset":    intProp("Starting byte offset (default 0)"),
 			"max_bytes": intProp("Max bytes to return (default 16384, max 32768)"),
 		}, "output_id")),
-	}
+	)
 	specs = append(specs, wikiToolSpecs()...)
 	return append(specs, uiToolSpecs()...)
 }
@@ -480,5 +521,56 @@ func credentialAndMCPToolSpecs() []ToolSpec {
 		makeToolSpec("mcp_oauth_connect", "Attach an interactive OAuth sign-in card in #chat for a configured OAuth HTTP MCP server (e.g. Google Workspace) so the user can connect or re-authorize directly from chat.", schemaObj(map[string]any{
 			"name": strProp("Configured OAuth MCP server name"),
 		}, "name")),
+	}
+}
+
+func runtimeV2ToolSpecs() []ToolSpec {
+	return []ToolSpec{
+		makeToolSpec("goal_create", "Create a recurring token/cost-budgeted assistant goal (approval-gated).", schemaObj(map[string]any{
+			"title": strProp("Short goal title"), "objective": strProp("Goal objective"),
+			"success_criteria": strProp("Optional done criteria"), "channel_id": strProp("Optional target channel"),
+			"cadence_seconds": intProp("Seconds between runs (default 3600)"), "token_budget": intProp("Total token cap (default 100000)"),
+			"cost_budget_usd": map[string]any{"type": "number", "description": "Total USD cost cap (default 1.0)"}, "max_runs": intProp("Max runs (default 20)"),
+		}, "title", "objective")),
+		makeToolSpec("goal_list", "List assistant goals and budget usage.", schemaObj(map[string]any{
+			"state": strProp("Optional state filter"), "limit": intProp("Max results"),
+		})),
+		makeToolSpec("goal_control", "Activate, pause, resume, add budget to, or cancel a goal.", schemaObj(map[string]any{
+			"goal_id": strProp("Goal ID"), "action": strProp("activate | pause | resume | add_budget | cancel"),
+			"add_tokens": intProp("Tokens to add when action=add_budget"), "add_cost_usd": map[string]any{"type": "number", "description": "USD to add when action=add_budget"}, "add_runs": intProp("Runs to add when action=add_budget"),
+		}, "goal_id", "action")),
+		makeToolSpec("goal_report", "Report progress, blocked state, or achievement for the active goal run.", schemaObj(map[string]any{
+			"goal_id": strProp("Goal ID"), "status": strProp("progress | blocked | achieved"),
+			"summary": strProp("Concise report summary"), "reason": strProp("Optional blocker reason"),
+		}, "status", "summary")),
+		makeToolSpec("discovery_propose", "Create a bounded proactive discovery sweep (read_only default; approval-gated).", schemaObj(map[string]any{
+			"title": strProp("Short plan title"), "query_prompt": strProp("Read-only discovery question"),
+			"schedule_seconds": intProp("Interval seconds (default 21600)"), "mode": strProp("read_only (default)"),
+			"allowed_tools": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Explicitly allowed tools"},
+		}, "title", "query_prompt")),
+		makeToolSpec("discovery_list", "List proactive discovery plans and recent runs.", schemaObj(map[string]any{
+			"plan_id": strProp("Optional plan ID filter"), "limit": intProp("Max runs"),
+		})),
+		makeToolSpec("discovery_control", "Enable, disable, run immediately, or update tools (HITL when widening) on a discovery plan.", schemaObj(map[string]any{
+			"plan_id": strProp("Plan ID"), "action": strProp("enable | disable | run_now | update_tools"),
+			"allowed_tools": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Updated allowlist for action=update_tools"},
+		}, "plan_id", "action")),
+		makeToolSpec("discovery_complete", "Finish a proactive discovery sweep with verdict quiet or handoff.", schemaObj(map[string]any{
+			"discovery_run_id": strProp("Run ID"), "verdict": strProp("quiet | handoff"),
+			"summary":  strProp("Concise outcome summary"),
+			"findings": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Concise finding bullets"},
+		}, "verdict", "summary")),
+		makeToolSpec("role_list", "List resolved agent roles across optional repo_path and Vault _agents/.", schemaObj(map[string]any{
+			"repo_path": strProp("Optional repository path for .fleet/agents and .agents/agents precedence"),
+		})),
+		makeToolSpec("role_read", "Read a resolved agent role definition and its role_sha256.", schemaObj(map[string]any{
+			"slug": strProp("Role slug"), "repo_path": strProp("Optional repository path"),
+		}, "slug")),
+		makeToolSpec("role_save", "Save a reusable agent role Markdown file in Vault _agents/<slug>.md (approval-gated).", schemaObj(map[string]any{
+			"slug": strProp("Role slug"), "content": strProp("YAML frontmatter + Markdown body"),
+		}, "slug", "content")),
+		makeToolSpec("role_delete", "Delete a Vault agent role _agents/<slug>.md (approval-gated).", schemaObj(map[string]any{
+			"slug": strProp("Role slug"),
+		}, "slug")),
 	}
 }

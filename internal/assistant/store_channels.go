@@ -316,6 +316,18 @@ func (s *Store) ResetChannelContext(id string, clearHistory bool) (Channel, erro
 		if _, err := tx.Exec(`DELETE FROM assistant_runs WHERE channel_id = ?`, cleanID); err != nil {
 			return Channel{}, err
 		}
+		if _, err := tx.Exec(
+			`DELETE FROM assistant_code_session_data WHERE scope_key = ? OR scope_key IN (SELECT 'topic:' || id FROM assistant_topics WHERE channel_id = ?)`,
+			"channel:"+cleanID, cleanID,
+		); err != nil {
+			return Channel{}, err
+		}
+		if _, err := tx.Exec(`DELETE FROM assistant_topic_compactions WHERE channel_id = ?`, cleanID); err != nil {
+			return Channel{}, err
+		}
+		if _, err := tx.Exec(`DELETE FROM assistant_memory_extractions WHERE channel_id = ?`, cleanID); err != nil {
+			return Channel{}, err
+		}
 		if _, err := tx.Exec(`DELETE FROM assistant_topics WHERE channel_id = ?`, cleanID); err != nil {
 			return Channel{}, err
 		}

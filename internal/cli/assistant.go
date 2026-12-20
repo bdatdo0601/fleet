@@ -52,6 +52,7 @@ Subcommands:
   node-uninstall  (lighthouse) stop & remove the lighthouse host fleet-node LaunchAgent
   mcp-auth        authorize or revoke OAuth 2.0/2.1 for an HTTP MCP server (e.g. Google Workspace)
   mcp-restart     restart a configured MCP server and re-discover its tools
+  memory          manage assistant memory extraction and legacy cutover
 `
 }
 
@@ -83,6 +84,7 @@ func cmdAssistant(args []string, cio *IO) error {
 		"node-uninstall": cmdAssistantNodeUninstall,
 		"mcp-auth":       cmdAssistantMCPAuth,
 		"mcp-restart":    cmdAssistantMCPRestart,
+		"memory":         cmdAssistantMemory,
 	}
 	sub, rest := args[0], args[1:]
 	fn, ok := handlers[sub]

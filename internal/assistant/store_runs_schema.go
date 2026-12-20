@@ -47,9 +47,14 @@ CREATE TABLE IF NOT EXISTS assistant_run_steps (
   call_id         TEXT NOT NULL DEFAULT '',
   tool_name       TEXT NOT NULL DEFAULT '',
   replay_policy   TEXT NOT NULL DEFAULT 'unsafe',
-  payload_json    TEXT NOT NULL DEFAULT '{}',
-  idempotency_key TEXT NOT NULL DEFAULT '',
-  created_at      TEXT NOT NULL,
+  payload_json       TEXT NOT NULL DEFAULT '{}',
+  idempotency_key    TEXT NOT NULL DEFAULT '',
+  outcome            TEXT NOT NULL DEFAULT '',
+  cleanup_status     TEXT NOT NULL DEFAULT 'confirmed',
+  cleanup_ref_json   TEXT NOT NULL DEFAULT '{}',
+  cleanup_not_before TEXT NOT NULL DEFAULT '',
+  evidence_pinned    INTEGER NOT NULL DEFAULT 0,
+  created_at         TEXT NOT NULL,
   UNIQUE(run_id, round, kind, call_id)
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_run_steps_run
@@ -74,6 +79,11 @@ func migrateRunsSchema(db *sql.DB) error {
 			return err
 		}
 		missingCols = append(missingCols, missingAssistantRunColumns(runCols)...)
+		stepCols, err := listTableColumns(db, "assistant_run_steps")
+		if err != nil {
+			return err
+		}
+		missingCols = append(missingCols, missingRunStepColumns(stepCols)...)
 	}
 
 	tx, err := db.Begin()
@@ -153,6 +163,27 @@ func missingAssistantRunColumns(cols map[string]bool) []string {
 		{"result_summary", `ALTER TABLE assistant_runs ADD COLUMN result_summary TEXT NOT NULL DEFAULT ''`},
 		{"result_json", `ALTER TABLE assistant_runs ADD COLUMN result_json TEXT NOT NULL DEFAULT '{}'`},
 		{"escalated_topic_id", `ALTER TABLE assistant_runs ADD COLUMN escalated_topic_id TEXT NOT NULL DEFAULT ''`},
+		{"applied_role_json", `ALTER TABLE assistant_runs ADD COLUMN applied_role_json TEXT NOT NULL DEFAULT ''`},
+	}
+	var out []string
+	for _, s := range specs {
+		if !cols[s.col] {
+			out = append(out, s.alter)
+		}
+	}
+	return out
+}
+
+func missingRunStepColumns(cols map[string]bool) []string {
+	specs := []struct {
+		col   string
+		alter string
+	}{
+		{"outcome", `ALTER TABLE assistant_run_steps ADD COLUMN outcome TEXT NOT NULL DEFAULT ''`},
+		{"cleanup_status", `ALTER TABLE assistant_run_steps ADD COLUMN cleanup_status TEXT NOT NULL DEFAULT 'confirmed'`},
+		{"cleanup_ref_json", `ALTER TABLE assistant_run_steps ADD COLUMN cleanup_ref_json TEXT NOT NULL DEFAULT '{}'`},
+		{"cleanup_not_before", `ALTER TABLE assistant_run_steps ADD COLUMN cleanup_not_before TEXT NOT NULL DEFAULT ''`},
+		{"evidence_pinned", `ALTER TABLE assistant_run_steps ADD COLUMN evidence_pinned INTEGER NOT NULL DEFAULT 0`},
 	}
 	var out []string
 	for _, s := range specs {

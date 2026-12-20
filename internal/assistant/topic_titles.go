@@ -139,7 +139,7 @@ func (e *Engine) finishTitleRefine(topicID string, failed bool) {
 }
 
 func (e *Engine) maybeRefineTopicTitle(ctx context.Context, cfg Config, ch Channel, topicID string, force bool) {
-	if !e.isStarted() || strings.TrimSpace(topicID) == "" || !canRunObserver(cfg) {
+	if !e.isStarted() || strings.TrimSpace(topicID) == "" || !canRunBackgroundLLM(cfg) {
 		return
 	}
 	top, err := e.store.GetTopic(topicID)

@@ -8,6 +8,7 @@ import {
   readErrorMessage,
   toJsonValue,
 } from '../decode';
+import { compactTopicNow } from '../memoryV2';
 import type { ChatMessage } from '../types';
 import type { ChatViewState } from './chatActions';
 import type { ChatRuntimeMaps } from './chatHelpers';
@@ -242,6 +243,15 @@ export function createChatSendController(
       onMoveChannel: hooks.onMoveTopicChannel,
       onPatchStatus: hooks.onPatchTopicStatus,
       onTidy: hooks.onTidyTopics,
+      onCompact: async (top) => {
+        try {
+          await compactTopicNow(top.id);
+          hooks.onToast(`Compacted topic ${top.title || top.slug}`, 'ok');
+          await hooks.onLoadChannelData();
+        } catch (err) {
+          hooks.onToast(err instanceof Error ? err.message : 'Compaction failed', 'error');
+        }
+      },
       onToast: hooks.onToast,
     });
 

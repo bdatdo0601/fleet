@@ -162,12 +162,17 @@ func registerAssistantMessageRoutes(
 			return err
 		}
 		topics, _ := eng.ListChannelTopics(ch, true)
+		var compactions []assistant.TopicCompaction
+		if topicID != "" {
+			compactions, _ = eng.Store().ListCompactions(topicID, 50)
+		}
 		writeJSONForRequest(w, r, http.StatusOK, map[string]any{
 			"channel":      ch,
 			"topic_id":     topicID,
 			"snapshot_seq": snapshotSeq,
 			"messages":     msgs,
 			"topics":       topics,
+			"compactions":  compactions,
 			"grant":        eng.ActiveTopicFrontierGrant(ch, topicID),
 			"auth_grants":  eng.ListActiveAuthGrants(ch),
 			"active_run":   eng.ActiveRun(ch),
@@ -188,6 +193,7 @@ func registerAssistantMessageRoutes(
 			TopicID                 string                           `json:"topic_id"`
 			ReplyToID               int64                            `json:"reply_to_id"`
 			ForceNewTopic           bool                             `json:"force_new_topic"`
+			Incognito               bool                             `json:"incognito"`
 			BriefingDigestID        string                           `json:"briefing_digest_id"`
 			SplitCompound           bool                             `json:"split_compound"`
 			ReferencedTopicIDs      []string                         `json:"referenced_topic_ids"`
@@ -205,6 +211,15 @@ func registerAssistantMessageRoutes(
 				req.ClientContext.Device = caller.Name
 			}
 		}
+		if strings.EqualFold(strings.TrimSpace(req.Content), "/compact") && strings.TrimSpace(req.TopicID) != "" {
+			comp, cErr := eng.CompactTopicNow(r.Context(), req.TopicID, assistant.CompactionOriginManual)
+			if cErr != nil {
+				return cErr
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"compaction": comp, "event_seq": eng.CurrentEventSeq()})
+			return nil
+		}
+		//nolint:contextcheck // EnqueueUserMessageWithTopic manages detached background enqueue without request ctx.
 		msg, ev, err := eng.EnqueueUserMessageWithTopic(req.Channel, req.Content, assistant.UserMessageOptions{
 			ModelOverride:           req.Model,
 			FileIDs:                 req.FileIDs,
@@ -214,6 +229,7 @@ func registerAssistantMessageRoutes(
 			TopicID:                 req.TopicID,
 			ReplyToID:               req.ReplyToID,
 			ForceNewTopic:           req.ForceNewTopic,
+			Incognito:               req.Incognito,
 			BriefingDigestID:        req.BriefingDigestID,
 			SplitCompound:           req.SplitCompound,
 			ReferencedTopicIDs:      req.ReferencedTopicIDs,
@@ -286,6 +302,7 @@ func handleCreateAssistantTopic(w http.ResponseWriter, r *http.Request, eng *ass
 		Channel    string `json:"channel"`
 		Title      string `json:"title"`
 		Model      string `json:"model"`
+		Incognito  bool   `json:"incognito"`
 		SessionID  string `json:"session_id"`
 		BriefingID string `json:"briefing_id"`
 	}
@@ -306,7 +323,7 @@ func handleCreateAssistantTopic(w http.ResponseWriter, r *http.Request, eng *ass
 			chID = b.ChannelID
 		}
 	}
-	top, err := eng.CreateChannelTopic(chID, req.Title, req.Model)
+	top, err := eng.CreateChannelTopicWithOptions(chID, req.Title, req.Model, req.Incognito)
 	if err != nil {
 		return err
 	}

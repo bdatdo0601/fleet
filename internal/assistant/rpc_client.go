@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
@@ -515,6 +516,56 @@ func (d *RemoteFleetDeps) MemoryContext(repo, device string) (string, error) {
 	}
 	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryContext", map[string]any{"repo": repo, "device": device}, &out)
 	return out.Rendered, err
+}
+
+func (d *RemoteFleetDeps) MemoryAssistantContext(channelID string) (string, error) {
+	var out struct {
+		Rendered string `json:"rendered"`
+	}
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryAssistantContext", map[string]any{"channel_id": channelID}, &out)
+	return out.Rendered, err
+}
+
+func (d *RemoteFleetDeps) MemoryTriageContext() (map[string]any, error) {
+	var out map[string]any
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryTriageContext", nil, &out)
+	return out, err
+}
+
+func (d *RemoteFleetDeps) MemoryReconcile(writes []memory.ReconcileWrite) ([]memory.ReconcileItemResult, error) {
+	var out []memory.ReconcileItemResult
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryReconcile", map[string]any{"writes": writes}, &out)
+	return out, err
+}
+
+func (d *RemoteFleetDeps) MemorySuppress(scope, key string, expectedRev *int, reason string) (any, error) {
+	var out any
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemorySuppress", map[string]any{
+		"scope": scope, "key": key, "expected_revision": expectedRev, "reason": reason,
+	}, &out)
+	return out, err
+}
+
+func (d *RemoteFleetDeps) MemoryListEvidence(scope, key string, limit int) (any, error) {
+	var out any
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryListEvidence", map[string]any{
+		"scope": scope, "key": key, "limit": limit,
+	}, &out)
+	return out, err
+}
+
+func (d *RemoteFleetDeps) MemoryAddEvidence(scope, key string, p memory.AddEvidenceParams) (any, error) {
+	var out any
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryAddEvidence", map[string]any{
+		"scope": scope, "key": key, "evidence": p,
+	}, &out)
+	return out, err
+}
+
+func (d *RemoteFleetDeps) MemoryPolicy() (memory.Policy, error) {
+	var out memory.Policy
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryPolicy", nil, &out)
+	return out, err
 }
 
 func (d *RemoteFleetDeps) ListMemoryProposals(status string, limit int) (any, error) {

@@ -150,6 +150,14 @@ export function createDefaultHandlers() {
       HttpResponse.json({ messages: [], topics: [], has_more: false })
     ),
     http.get('/v1/assistant/topics', () => HttpResponse.json({ topics: [] })),
+    http.get('/v1/assistant/roles', () => HttpResponse.json({ roles: [] })),
+    http.get('/v1/assistant/compactions', () => HttpResponse.json({ compactions: [] })),
+    http.get('/v1/assistant/memory/extractions', () =>
+      HttpResponse.json({ extractions: [], pending: 0 })
+    ),
+    http.get('/v1/memory/policy', () =>
+      HttpResponse.json({ enabled: true, agent_read_enabled: true })
+    ),
     http.post('/v1/assistant/topics/merge', () =>
       HttpResponse.json({
         topic: { id: 'top-merged', title: 'Merged', slug: 'merged' },
