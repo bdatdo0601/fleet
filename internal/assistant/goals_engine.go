@@ -176,7 +176,6 @@ func (e *Engine) postGoalBudgetCard(ctx context.Context, ch Channel, topicID str
 		Content:      content,
 		Widgets:      widgets,
 		Source:       "goal_budget",
-		Observed:     true,
 	})
 	if err == nil {
 		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, TopicID: topicID, Data: msg})

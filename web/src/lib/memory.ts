@@ -3,18 +3,6 @@ import type { BadgeVariant } from './types';
 
 export type MemoryTab = 'entries' | 'shortterm' | 'proposals' | 'context' | 'history' | 'curator';
 
-export type MemoryKind =
-  | 'preference'
-  | 'feedback'
-  | 'project'
-  | 'reference'
-  | 'commitment'
-  | 'person';
-
-export type MemoryTier = 'always' | 'searchable';
-
-export type MemoryStatus = 'active' | 'archived' | 'superseded' | 'suppressed';
-
 export interface MemoryEntry {
   scope: string;
   key: string;
@@ -120,7 +108,7 @@ export function bucketProposals(proposals?: MemoryProposal[] | null) {
   return { pending, approved, rejected };
 }
 
-export interface MemoryEntryFilter {
+interface MemoryEntryFilter {
   q: string;
   scope: string;
   kind: string;
@@ -129,7 +117,7 @@ export interface MemoryEntryFilter {
   limit: number;
 }
 
-export function buildMemoryQuery(filter: MemoryEntryFilter) {
+function buildMemoryQuery(filter: MemoryEntryFilter) {
   const q = new URLSearchParams();
 
   if (filter.q.trim()) {
@@ -163,7 +151,7 @@ export function buildMemoryQuery(filter: MemoryEntryFilter) {
   return q.toString();
 }
 
-export function mergeMemoryScopes(apiScopes: string[] = [], catalogRepos: string[] = []) {
+function mergeMemoryScopes(apiScopes: string[] = [], catalogRepos: string[] = []) {
   const set = new Set<string>();
 
   for (const scope of apiScopes) {
@@ -204,7 +192,7 @@ export function proposalStatusVariant(status?: string) {
   return 'warn' satisfies BadgeVariant;
 }
 
-export interface CuratorStateBadge {
+interface CuratorStateBadge {
   label: string;
   variant: BadgeVariant;
 }
@@ -263,7 +251,7 @@ export async function fetchMemoryProposals(
   return res.proposals || [];
 }
 
-export interface PersistedMemState {
+interface PersistedMemState {
   tab: MemoryTab;
   propViewMode: 'board' | 'list';
   q: string;

@@ -455,7 +455,6 @@ func (e *Engine) appendMergeReceiptMessage(dst Topic, sources []Topic) {
 		Role:         "assistant",
 		Content:      fmt.Sprintf("Merged %d topic(s): %s", len(sources), strings.Join(labels, ", ")),
 		Source:       "topic_merge",
-		Observed:     true,
 		Widgets: []WidgetPayload{{
 			Kind: "topic_merge",
 			Data: map[string]any{"sources": srcWidgets},

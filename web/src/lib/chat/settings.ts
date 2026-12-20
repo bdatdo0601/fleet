@@ -50,7 +50,6 @@ function buildModelsAndRoutingPayload(cfg: AssistantConfig, form: SettingsFormSt
       decision: form.decisionModel.trim(),
       extraction: form.extractionModel.trim(),
       observer: form.observerModel.trim(),
-      reflector: form.observerModel.trim(),
       ui: form.uiModel.trim(),
     },
     routing: {
@@ -288,12 +287,7 @@ export function buildAssistantConfigPayload(
     vault_path: form.vaultPath.trim(),
     auto_write_dirs: cfg.auto_write_dirs,
     git_auto_commit: cfg.git_auto_commit !== false,
-    observer_threshold_tokens: Math.max(
-      500,
-      Number.parseInt(form.observerThresholdTokens || '3000', 10) || 3000
-    ),
     observer_idle_minutes: Math.max(0, Number.parseInt(form.observerIdleMinutes || '0', 10) || 0),
-    reflector_threshold_bytes: cfg.reflector_threshold_bytes || 24_000,
     ...buildModelsAndRoutingPayload(cfg, form),
     ...buildLocationAndEventsPayload(cfg, form),
     mcp_servers: parsed.mcpServers,

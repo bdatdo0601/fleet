@@ -15,7 +15,7 @@
   <section
     class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
   >
-    <h4 class="m-0 text-[14px] font-semibold text-text">Cloud Models &amp; Observer</h4>
+    <h4 class="m-0 text-[14px] font-semibold text-text">Cloud Models &amp; Memory</h4>
     <div
       class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
     >
@@ -44,7 +44,7 @@
           <input {id} type="text" placeholder="cloudflare/clairic" bind:value={form.extractionModel} />
         {/snippet}
       </Field>
-      <Field label="Observer / Reflector Model">
+      <Field label="Memory &amp; Compaction Model">
         {#snippet children(id)}
           <input {id} type="text" bind:value={form.observerModel} />
         {/snippet}
@@ -54,12 +54,7 @@
           <input {id} type="text" placeholder="e.g. local/gemma4:e2b" bind:value={form.uiModel} />
         {/snippet}
       </Field>
-      <Field label="Observer Threshold (tokens)">
-        {#snippet children(id)}
-          <input {id} type="number" min="500" step="250" bind:value={form.observerThresholdTokens} />
-        {/snippet}
-      </Field>
-      <Field label="Observer Idle Flush (mins, 0=off)">
+      <Field label="Idle Extraction Flush (mins, 0=off)">
         {#snippet children(id)}
           <input {id} type="number" min="0" bind:value={form.observerIdleMinutes} />
         {/snippet}
@@ -119,7 +114,7 @@
         <div class="flex flex-col gap-[1px] min-w-0">
           <strong>Local LLM (Ollama / MLX)</strong>
           <div class="text-xs text-text-soft">
-            Routing for local/&lt;model&gt; alias &amp; private Observer/Reflector
+            Routing for local/&lt;model&gt; alias &amp; private Memory/Compaction
           </div>
         </div>
       </label>

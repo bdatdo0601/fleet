@@ -1,15 +1,15 @@
 import type { TopicRecord } from './topicsTone';
 
-export interface MultiSlashMergeResult {
+interface MultiSlashMergeResult {
   sourceSlugs: string[];
   targetSlug: string;
 }
 
-export interface SlashMoveResult {
+interface SlashMoveResult {
   targetChannel: string;
 }
 
-export interface SlashTopicStatusResult {
+interface SlashTopicStatusResult {
   status: 'done' | 'archived' | 'ongoing';
   targetSlug: string;
 }
@@ -138,11 +138,11 @@ export function isSlashTidy(text: string | null | undefined) {
   return (text || '').trim().toLowerCase() === '/tidy';
 }
 
-export function isSlashCompact(text: string | null | undefined) {
+function isSlashCompact(text: string | null | undefined) {
   return (text || '').trim().toLowerCase() === '/compact';
 }
 
-export interface TopicSlashContext {
+interface TopicSlashContext {
   allTopics: readonly TopicRecord[];
   channelTopics: readonly TopicRecord[];
   activeTopic: TopicRecord | null;

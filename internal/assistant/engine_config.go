@@ -156,12 +156,6 @@ func mergePreservedConfig(cur, next Config, clearAPIKey bool) Config {
 	} else {
 		next.MCPServers = preserveMaskedMCPEnv(cur.MCPServers, next.MCPServers)
 	}
-	if next.ObserverThresholdTokens <= 0 && cur.ObserverThresholdTokens > 0 {
-		next.ObserverThresholdTokens = cur.ObserverThresholdTokens
-	}
-	if next.ReflectorThresholdBytes <= 0 && cur.ReflectorThresholdBytes > 0 {
-		next.ReflectorThresholdBytes = cur.ReflectorThresholdBytes
-	}
 	mergeOptionalSubconfigs(cur, &next)
 	return NormalizeConfig(next)
 }

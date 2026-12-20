@@ -92,7 +92,6 @@ func (e *Engine) seedBriefingContextOnTopic(ch Channel, topicID string, item *Br
 		Role:         "assistant",
 		Content:      buildBriefingSeedMessage(item),
 		Source:       "briefing_seed",
-		Observed:     false,
 	})
 	return err
 }

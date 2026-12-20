@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"path/filepath"
@@ -64,10 +63,7 @@ type Engine struct {
 	pendingOPArgs map[string]string
 
 	configWriteMu     sync.Mutex
-	memoryMu          sync.Mutex
 	extractorNotifyCh chan struct{}
-	observerMu        sync.Mutex
-	observerLogW      io.Writer
 	vaultSyncMu       sync.Mutex
 	lastEmbedSync     map[string]time.Time
 
@@ -112,7 +108,6 @@ type Engine struct {
 	waitingAlertedLoaded     bool
 	waitingWatchAlerted      map[string]time.Time
 	certAlerted              map[string]string
-	lastHandoffAt            map[string]time.Time
 	triageMu                 sync.Mutex
 	triageLastSweepAt        time.Time
 	triageRetryCounts        map[string]int
@@ -239,7 +234,6 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		waitingAlerted:       make(map[string]string),
 		waitingWatchAlerted:  make(map[string]time.Time),
 		certAlerted:          make(map[string]string),
-		lastHandoffAt:        make(map[string]time.Time),
 		eventStream:          newEventStream(),
 		opSecretCache:        make(map[string]opSecretCacheEntry),
 		inboxReloadCh:        make(chan struct{}, 1),

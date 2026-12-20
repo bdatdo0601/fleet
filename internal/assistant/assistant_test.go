@@ -2685,13 +2685,13 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. memory.proposal -> logged to #events with Observed=true (0-token), nothing in #general or #fleet-ops.
+	// 1. memory.proposal -> logged to #events (0-token), nothing in #general or #fleet-ops.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		Type: "memory.proposal", Severity: "info", Source: "memory", Subject: "global/k", Title: "Proposal k", Summary: "body",
 	})
 	evMsgs, _ := eng.store.ListMessages("events", 10)
-	if len(evMsgs) != 1 || !evMsgs[0].Observed {
-		t.Fatalf("expected 1 observed message in #events, got %+v", evMsgs)
+	if len(evMsgs) != 1 {
+		t.Fatalf("expected 1 message in #events, got %+v", evMsgs)
 	}
 
 	// 2. agent.job failure stages in Digest, and Triage sweep escalates it to #general.
@@ -3547,7 +3547,6 @@ func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
 	cfg.APIKey = "sk-test"
 	cfg.AutoApprove = true
 	cfg.Routing.Mode = RoutingModeOff
-	cfg.ObserverThresholdTokens = 1
 	cfg.MCPServers = []MCPServerConfig{{Name: "lookup", Transport: "http", URL: mcpSrv.URL, Enabled: true, ApprovalPolicy: MCPApprovalPolicyNone}}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -3560,11 +3559,8 @@ func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
 	defer eng.Stop()
 
 	for range 6 {
-		_, _ = eng.Store().AppendMessage(Message{ChannelID: "general", Role: "user", Content: "prior message content to trigger observer"})
+		_, _ = eng.Store().AppendMessage(Message{ChannelID: "general", Role: "user", Content: "prior message content"})
 	}
-
-	eng.memoryMu.Lock()
-	defer eng.memoryMu.Unlock()
 
 	if _, _, err := eng.EnqueueUserMessage("general", "search shoo loong kan", ""); err != nil {
 		t.Fatal(err)
@@ -3599,7 +3595,7 @@ func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
 				}
 			}
 		case <-deadline:
-			t.Fatal("timed out waiting for run.ended while memoryMu was held")
+			t.Fatal("timed out waiting for run.ended")
 		}
 	}
 	if len(activeRunsAtDone) != 0 {

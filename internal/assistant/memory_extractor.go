@@ -30,7 +30,6 @@ const (
 	ExtractionStatusSkipped = "skipped"
 
 	observerCheckInterval = 5 * time.Minute
-	observerErrorBackoff  = 15 * time.Minute
 	observerBGTimeout     = 90 * time.Second
 )
 
@@ -95,27 +94,15 @@ func parseMessageTime(raw string) (time.Time, bool) {
 }
 
 func (e *Engine) logExtractor(format string, args ...any) {
-	e.observerMu.Lock()
-	w := e.observerLogW
-	e.observerMu.Unlock()
-	if w == nil {
-		w = os.Stderr
-	}
-	_, _ = fmt.Fprintf(w, "%s assistant memory-extractor: "+format+"\n", append([]any{time.Now().UTC().Format(time.RFC3339)}, args...)...)
+	_, _ = fmt.Fprintf(os.Stderr, "%s assistant memory-extractor: "+format+"\n", append([]any{time.Now().UTC().Format(time.RFC3339)}, args...)...)
 }
 
 func (e *Engine) notifyExtractor() {
-	if e == nil {
-		return
-	}
-	e.memoryMu.Lock()
-	ch := e.extractorNotifyCh
-	e.memoryMu.Unlock()
-	if ch == nil {
+	if e == nil || e.extractorNotifyCh == nil {
 		return
 	}
 	select {
-	case ch <- struct{}{}:
+	case e.extractorNotifyCh <- struct{}{}:
 	default:
 	}
 }

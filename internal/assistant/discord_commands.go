@@ -343,7 +343,7 @@ func parseDiscordModelCmd(content string) (slot, value string, matched bool) {
 		switch slotName {
 		case "default", "chat", "default_chat":
 			return "default_chat", rest[1], true
-		case "fast", "frontier", "observer", "reflector", "decision":
+		case "fast", "frontier", "observer", "decision":
 			return slotName, rest[1], true
 		case "routing", "routing_mode":
 			return "routing_mode", rest[1], true
@@ -362,8 +362,6 @@ func buildModelUpdateForSlot(slot, value string) ModelUpdate {
 		return ModelUpdate{Frontier: &value}
 	case "observer":
 		return ModelUpdate{Observer: &value}
-	case "reflector":
-		return ModelUpdate{Reflector: &value}
 	case "ui":
 		return ModelUpdate{UI: &value}
 	case "decision":
@@ -379,7 +377,7 @@ func buildModelDiscordPayload(chID, title, desc string, color int, view ConfigVi
 	return map[string]any{
 		"embeds": []map[string]any{{
 			"title":       title,
-			"description": desc + "\n\nCommands: `/model` (status), `/model <alias|slug>` (switch default chat model), or `/model <fast|frontier|observer|reflector|decision|routing> <value>`.",
+			"description": desc + "\n\nCommands: `/model` (status), `/model <alias|slug>` (switch default chat model), or `/model <fast|frontier|observer|decision|routing> <value>`.",
 			"color":       color,
 			"fields": []map[string]any{
 				{"name": "Default Chat", "value": "`" + view.Models.DefaultChat + "`", "inline": true},

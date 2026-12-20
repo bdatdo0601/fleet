@@ -241,7 +241,6 @@ func (e *Engine) appendSystemChannelNotice(channelID, source, content string) {
 		Role:         "assistant",
 		Content:      content,
 		Source:       source,
-		Observed:     true,
 	})
 	if err == nil {
 		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, Data: msg})
@@ -387,7 +386,6 @@ func (e *Engine) handleAgentProgressHandoff(ev events.Event, ec *EventContext) {
 			Role:         "assistant",
 			Content:      fmt.Sprintf("[%s] %s", label, msgText),
 			Source:       "agent_progress",
-			Observed:     true,
 		}); mErr == nil {
 			_ = e.store.TouchTopic(targetTopic.ID, "")
 			e.publishEvent(StreamEvent{Type: "message.created", ChannelID: targetTopic.ChannelID, TopicID: targetTopic.ID, Data: msg})

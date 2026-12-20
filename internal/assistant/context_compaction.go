@@ -22,7 +22,6 @@ const (
 
 	CompactionOriginProactiveBG = "proactive_bg"
 	CompactionOriginMidTurn     = "mid_turn_budget"
-	CompactionOriginHandoff     = "model_handoff"
 	CompactionOriginManual      = "manual"
 )
 
@@ -214,8 +213,8 @@ func (s *Store) AdoptCompaction(id string) (TopicCompaction, error) {
 			if _, err := tx.Exec(
 				`INSERT OR IGNORE INTO assistant_memory_extractions
 				 (channel_id, topic_id, after_msg_id, through_msg_id, trigger_kind, intent, status, created_at, updated_at)
-				 VALUES (?, ?, ?, ?, 'compaction', 'extract', 'queued', ?, ?)`,
-				c.ChannelID, c.TopicID, c.FromMsgID, c.ThroughMsgID, now, now,
+				 VALUES (?, ?, ?, ?, ?, 'extract', ?, ?, ?)`,
+				c.ChannelID, c.TopicID, c.FromMsgID, c.ThroughMsgID, ExtractionTriggerCompaction, ExtractionStatusQueued, now, now,
 			); err != nil {
 				return TopicCompaction{}, err
 			}
