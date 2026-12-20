@@ -144,7 +144,9 @@ func (e *Engine) dispatchCustomToolExec(ctx context.Context, fullName string, ar
 		runnerScript = buildTypeScriptRunnerScript("./.fleet_code_shim_"+tag+".ts", bundle.EntrypointCode)
 	}
 
-	timerCtx, timer := newPausableTimer(ctx, time.Duration(timeoutSec)*time.Second)
+	wallCtx, wallCancel := context.WithTimeout(ctx, maxCodeExecWallClock)
+	defer wallCancel()
+	timerCtx, timer := newPausableTimer(wallCtx, time.Duration(timeoutSec)*time.Second)
 	defer timer.Close()
 
 	childCtx := *tctx
@@ -175,6 +177,7 @@ func (e *Engine) dispatchCustomToolExec(ctx context.Context, fullName string, ar
 		Ephemeral:       untrusted,
 		Reason:          "custom tool " + bundle.Manifest.Name,
 		ExternalTimeout: true,
+		OnStart:         e.stepCleanupStartHook(tctx),
 	}
 	res, err := e.sandbox.ExecWithBridge(timerCtx, tctx.Config.Sandbox, tctx.ChannelID, req, func(bridgeCtx context.Context, gatewayIP, workDir string) ([]string, func(), error) {
 		b, bErr := startCodeToolBridge(bridgeCtx, e, gatewayIP, timer, &childCtx)

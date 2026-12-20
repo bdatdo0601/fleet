@@ -14,19 +14,22 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
+	"github.com/bdatdo0601/fleet/internal/memory"
 )
 
 // SpawnAgentRequest describes an assistant-initiated remote coding session launch.
 type SpawnAgentRequest struct {
-	Harness  string `json:"harness"`
-	Backend  string `json:"backend,omitempty"`
-	Name     string `json:"name,omitempty"`
-	Device   string `json:"device,omitempty"`
-	RepoPath string `json:"repo_path,omitempty"`
-	Prompt   string `json:"prompt,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Policy   string `json:"policy,omitempty"`
-	UseTmux  bool   `json:"use_tmux,omitempty"`
+	Harness      string `json:"harness"`
+	Backend      string `json:"backend,omitempty"`
+	Name         string `json:"name,omitempty"`
+	Device       string `json:"device,omitempty"`
+	RepoPath     string `json:"repo_path,omitempty"`
+	Prompt       string `json:"prompt,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Policy       string `json:"policy,omitempty"`
+	UseTmux      bool   `json:"use_tmux,omitempty"`
+	Role         string `json:"role,omitempty"`
+	RoleSnapshot string `json:"role_snapshot,omitempty"`
 }
 
 // SpawnAgentResult reports the launched session on the target Mac node.
@@ -148,6 +151,17 @@ type DeadEventAccess interface {
 	MarkDeadEventStatus(id int64, status, note string) (events.DeadEvent, error)
 	GetConsumerCursor(consumerName string) (int64, bool, error)
 	SetConsumerCursor(consumerName string, lastEventID int64) error
+}
+
+// MemoryV2Deps is an optional FleetDeps extension for unified v2 long-term memory operations.
+type MemoryV2Deps interface {
+	MemoryAssistantContext(channelID string) (string, error)
+	MemoryTriageContext() (map[string]any, error)
+	MemoryReconcile(writes []memory.ReconcileWrite) ([]memory.ReconcileItemResult, error)
+	MemorySuppress(scope, key string, expectedRev *int, reason string) (any, error)
+	MemoryListEvidence(scope, key string, limit int) (any, error)
+	MemoryAddEvidence(scope, key string, p memory.AddEvidenceParams) (any, error)
+	MemoryPolicy() (memory.Policy, error)
 }
 
 type publishedPathTracker struct {
@@ -399,6 +413,18 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 	case "speech_vocabulary_add":
 		res, err := e.execSpeechVocabularyAddTool(args)
 		return res, true, err
+	case "topic_recall":
+		res, err := e.execTopicRecallTool(args, tctx)
+		return res, true, err
+	case "memory_remember":
+		res, err := e.execMemoryRememberTool(ctx, args, tctx)
+		return res, true, err
+	case "memory_suppress":
+		res, err := e.execMemorySuppressTool(args)
+		return res, true, err
+	case "memory_evidence":
+		res, err := e.execMemoryEvidenceTool(args)
+		return res, true, err
 	default:
 		return nil, false, nil
 	}
@@ -418,10 +444,56 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	if name == reportTriageEvidenceToolName {
 		return e.execReportTriageEvidence(ctx, args, tctx)
 	}
+	if res, handled, err := e.dispatchRuntimeV2Tool(ctx, name, args, rawArgs, tctx); handled {
+		return res, err
+	}
 	if res, handled, err := e.dispatchStandaloneTool(ctx, name, args, tctx); handled {
 		return res, err
 	}
 	return e.dispatchDomainTool(ctx, name, args, rawArgs, tctx)
+}
+
+func (e *Engine) dispatchRuntimeV2Tool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, bool, error) {
+	switch name {
+	case "goal_create":
+		res, err := e.execGoalCreateTool(args, rawArgs, tctx)
+		return res, true, err
+	case "goal_list":
+		res, err := e.execGoalListTool(args)
+		return res, true, err
+	case "goal_control":
+		res, err := e.execGoalControlTool(ctx, args, tctx)
+		return res, true, err
+	case "goal_report":
+		res, err := e.execGoalReportTool(args, tctx)
+		return res, true, err
+	case "discovery_propose":
+		res, err := e.execDiscoveryProposeTool(args, rawArgs, tctx)
+		return res, true, err
+	case "discovery_list":
+		res, err := e.execDiscoveryListTool(args)
+		return res, true, err
+	case "discovery_control":
+		res, err := e.execDiscoveryControlTool(args, rawArgs, tctx)
+		return res, true, err
+	case "discovery_complete":
+		res, err := e.execDiscoveryCompleteTool(args, tctx)
+		return res, true, err
+	case "role_list":
+		res, err := e.execRoleListTool(args)
+		return res, true, err
+	case "role_read":
+		res, err := e.execRoleReadTool(args)
+		return res, true, err
+	case "role_save":
+		res, err := e.execRoleSaveTool(ctx, args, rawArgs, tctx)
+		return res, true, err
+	case "role_delete":
+		res, err := e.execRoleDeleteTool(ctx, args, rawArgs, tctx)
+		return res, true, err
+	default:
+		return nil, false, nil
+	}
 }
 
 func hasNonEmptyAttendeesArg(args map[string]any) bool {

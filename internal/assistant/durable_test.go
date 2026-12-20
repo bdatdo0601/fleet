@@ -1292,7 +1292,7 @@ func TestMemorySlotUnlocksMemoryMuDuringLLMAndPauseAtomic(t *testing.T) {
 	if _, err := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "user", Content: "important note"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.RunObserver(t.Context(), "general"); err != nil {
+	if _, err := eng.completeTextWithFallback(t.Context(), cfg, cfg.Models.Observer, "sys", "important note", 256); err != nil {
 		t.Fatal(err)
 	}
 	<-llmStarted

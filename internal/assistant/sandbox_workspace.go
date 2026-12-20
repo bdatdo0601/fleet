@@ -71,6 +71,11 @@ func (m *SandboxManager) WorkDir(channelID string) (string, error) {
 
 // CleanupStaleEphemeralWorkDirs sweeps leftover untrusted ephemeral directories after an unclean shutdown.
 func (m *SandboxManager) CleanupStaleEphemeralWorkDirs() {
+	m.CleanupStaleEphemeralWorkDirsExcept(nil)
+}
+
+// CleanupStaleEphemeralWorkDirsExcept sweeps leftover ephemeral directories except those pinned by unsettled run steps.
+func (m *SandboxManager) CleanupStaleEphemeralWorkDirsExcept(pinned map[string]bool) {
 	if m == nil || m.rootDir == "" {
 		return
 	}
@@ -80,7 +85,11 @@ func (m *SandboxManager) CleanupStaleEphemeralWorkDirs() {
 		return
 	}
 	for _, ent := range entries {
-		_ = os.RemoveAll(filepath.Join(ephemBase, ent.Name()))
+		full := filepath.Join(ephemBase, ent.Name())
+		if pinned != nil && (pinned[full] || pinned[filepath.Clean(full)]) {
+			continue
+		}
+		_ = os.RemoveAll(full)
 	}
 }
 

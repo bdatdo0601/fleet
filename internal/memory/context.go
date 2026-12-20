@@ -80,6 +80,11 @@ func (s *Store) RenderContext(repo, device string) (ContextResult, error) {
 		s.mu.Unlock()
 		return ContextResult{}, err
 	}
+	pol := getPolicyLocked(db)
+	if !pol.Enabled || !pol.AgentReadEnabled {
+		s.mu.Unlock()
+		return ContextResult{Scopes: scopes, ReadDisabled: true}, nil
+	}
 	always, err := s.queryAlwaysForContext(db, scopes)
 	if err != nil {
 		s.mu.Unlock()
@@ -147,4 +152,152 @@ func (s *Store) RenderContext(repo, device string) (ContextResult, error) {
 		TotalCount:      len(always) + len(searchable),
 		Rendered:        rendered,
 	}, nil
+}
+
+// RenderAssistantContext renders the deterministic prompt-cache-stable assistant memory prefix
+// (global always + assistant always/commitments/projects + channel:<id> always), capped at MaxAssistantContextBytes.
+func (s *Store) RenderAssistantContext(channelID string) (ContextResult, error) {
+	scopes := []string{"global", "assistant"}
+	chScope := ""
+	if chSlug := NormalizeSlug(channelID, 80); chSlug != "" {
+		if ns, err := NormalizeScope("channel:" + chSlug); err == nil {
+			scopes = append(scopes, ns)
+			chScope = ns
+		}
+	}
+
+	s.mu.Lock()
+	db, err := s.dbLocked()
+	if err != nil {
+		s.mu.Unlock()
+		return ContextResult{}, err
+	}
+	pol := getPolicyLocked(db)
+	if !pol.Enabled || !pol.AgentReadEnabled {
+		s.mu.Unlock()
+		return ContextResult{Scopes: scopes, ReadDisabled: true}, nil
+	}
+	always, err := queryDeterministicAlways(db, scopes)
+	if err != nil {
+		s.mu.Unlock()
+		return ContextResult{}, err
+	}
+	activeProjects, err := queryAssistantTopItems(db, chScope, 12)
+	s.mu.Unlock()
+	if err != nil {
+		return ContextResult{}, err
+	}
+
+	var b strings.Builder
+	b.WriteString("[Unified Fleet Memory] (scopes: " + strings.Join(scopes, ", ") + ")")
+	truncated := false
+	appendLine := func(ln string) bool {
+		if b.Len()+len(ln)+1 > MaxAssistantContextBytes-64 {
+			truncated = true
+			return false
+		}
+		b.WriteByte('\n')
+		b.WriteString(ln)
+		return true
+	}
+	if len(always) > 0 && appendLine("Standing rules & preferences:") {
+		for _, it := range always {
+			if !appendLine(formatAlwaysLine(it)) {
+				break
+			}
+		}
+	}
+	if len(activeProjects) > 0 && appendLine("Active commitments & projects:") {
+		for _, it := range activeProjects {
+			if !appendLine(formatIndexLine(it)) {
+				break
+			}
+		}
+	}
+	if truncated {
+		b.WriteString("\n... (truncated; use fleet_memory_search)")
+	}
+	if len(always) == 0 && len(activeProjects) == 0 {
+		return ContextResult{Scopes: scopes}, nil
+	}
+	rendered := b.String()
+	if len(rendered) > MaxAssistantContextBytes {
+		const ellipsis = "…"
+		rendered = truncateUTF8Bytes(rendered, MaxAssistantContextBytes-len(ellipsis)) + ellipsis
+	}
+	return ContextResult{
+		Scopes:          scopes,
+		AlwaysCount:     len(always),
+		SearchableCount: len(activeProjects),
+		TotalCount:      len(always) + len(activeProjects),
+		Rendered:        rendered,
+	}, nil
+}
+
+func queryDeterministicAlways(db *sql.DB, scopes []string) ([]Item, error) {
+	ph := strings.Repeat(",?", len(scopes))[1:]
+	args := make([]any, 0, len(scopes))
+	for _, sc := range scopes {
+		args = append(args, sc)
+	}
+	q := "SELECT " + itemSelectCols + ` FROM memories m
+		WHERE m.status = 'active' AND m.tier = 'always' AND m.scope IN (` + ph + `)
+		ORDER BY m.scope ASC, m.kind ASC, m.key ASC`
+	return queryItems(db, q, args, false)
+}
+
+func queryAssistantTopItems(db *sql.DB, chScope string, limit int) ([]Item, error) {
+	scopes := []string{"assistant"}
+	if chScope != "" {
+		scopes = append(scopes, chScope)
+	}
+	ph := strings.Repeat(",?", len(scopes))[1:]
+	args := make([]any, 0, len(scopes)+1)
+	for _, sc := range scopes {
+		args = append(args, sc)
+	}
+	args = append(args, limit)
+	q := "SELECT " + itemSelectCols + ` FROM memories m
+		WHERE m.status = 'active' AND m.tier = 'searchable'
+		  AND m.kind IN ('commitment', 'project', 'preference', 'feedback')
+		  AND m.scope IN (` + ph + `)
+		ORDER BY m.scope ASC, m.kind ASC, m.key ASC
+		LIMIT ?`
+	return queryItems(db, q, args, false)
+}
+
+// RenderTriageContext returns concise active assistant preferences/commitments and channel:fleet-ops items for event triage.
+func (s *Store) RenderTriageContext() (map[string]any, error) {
+	s.mu.Lock()
+	db, err := s.dbLocked()
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	pol := getPolicyLocked(db)
+	if !pol.Enabled || !pol.AgentReadEnabled {
+		s.mu.Unlock()
+		return map[string]any{"read_disabled": true}, nil
+	}
+	items, err := queryItems(db, "SELECT "+itemSelectCols+` FROM memories m
+		WHERE m.status = 'active'
+		  AND (m.scope = 'assistant' OR m.scope = 'channel:fleet-ops' OR (m.scope = 'global' AND m.tier = 'always'))
+		ORDER BY m.scope ASC, m.kind ASC, m.key ASC
+		LIMIT 24`, nil, false)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	lines := make([]string, 0, len(items))
+	for _, it := range items {
+		lines = append(lines, formatAlwaysLine(it))
+	}
+	joined := strings.Join(lines, "\n")
+	if len(joined) > 2200 {
+		joined = truncateUTF8Bytes(joined, 2200)
+	}
+	return map[string]any{"memories": joined}, nil
 }

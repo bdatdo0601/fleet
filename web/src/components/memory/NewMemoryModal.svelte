@@ -6,6 +6,7 @@
   import { untrack } from "svelte";
   import { api } from "../../lib/api";
   import type { MemoryEntry } from "../../lib/memory";
+  import { MEMORY_KINDS, MEMORY_SCOPE_SUGGESTIONS } from "../../lib/memoryV2";
   import { appStore } from "../../lib/stores/app.svelte";
   import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
   import Field from "../Field.svelte";
@@ -70,7 +71,7 @@
 
 <form class="grid gap-3 min-w-0" onsubmit={handleSubmit}>
   <datalist id="mem-scopes-list">
-    {#each scopes as s (s)}
+    {#each Array.from(new Set([...MEMORY_SCOPE_SUGGESTIONS, ...scopes])) as s (s)}
       <option value={s}></option>
     {/each}
   </datalist>
@@ -82,7 +83,7 @@
           id={controlId}
           type="text"
           list="mem-scopes-list"
-          placeholder="global, repo:fleet, device:laptop"
+          placeholder="global, assistant, channel:general, project:fleet, repo:fleet"
           bind:value={scope}
         />
       {/snippet}
@@ -99,7 +100,7 @@
     <Field label="Kind">
       {#snippet children(controlId)}
         <select id={controlId} bind:value={kind}>
-          {#each ["preference", "feedback", "project", "reference"] as k (k)}
+          {#each MEMORY_KINDS as k (k)}
             <option value={k}>{k}</option>
           {/each}
         </select>

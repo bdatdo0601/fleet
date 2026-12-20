@@ -128,6 +128,18 @@ func reconstructRunHistory(steps []RunStep, maxRoundExclusive int, skipCallID st
 		if maxRoundExclusive > 0 && roundNum > maxRoundExclusive {
 			break
 		}
+		for _, st := range byRound[roundNum] {
+			if st.Kind != RunStepCompactionAdopted {
+				continue
+			}
+			var cp compactionAdoptedStepPayload
+			if json.Unmarshal([]byte(st.PayloadJSON), &cp) == nil && strings.TrimSpace(cp.SummaryMarkdown) != "" {
+				out.Msgs = []ChatMessage{{
+					Role:    "system",
+					Content: "[Mid-turn compaction of earlier tool rounds]\n" + strings.TrimSpace(cp.SummaryMarkdown),
+				}}
+			}
+		}
 		calls, roundResults, roundIntents, roundSteers, hasCalls := parseRoundSteps(byRound[roundNum])
 		if !hasCalls {
 			if len(roundSteers) > 0 && (maxRoundExclusive == 0 || roundNum < maxRoundExclusive || skipCallID == "") {

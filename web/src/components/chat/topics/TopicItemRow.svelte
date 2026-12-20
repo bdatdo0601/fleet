@@ -210,6 +210,11 @@
     >
       <span class={`${topicDotClass(t.attention_state)} mt-1.5`}></span>
       <span class="flex-1 min-w-0 font-semibold text-[13px] line-clamp-2 wrap-anywhere">{t.title || t.slug}</span>
+      {#if t.incognito}
+        <span class="badge badge-info text-[10px] shrink-0" title="Incognito topic (excluded from memory extraction & recall)">
+          Incognito
+        </span>
+      {/if}
       {#if t.pinned}
         <span class="mt-0.5 text-accent-text">
           <SvgIcon paths="M16 3l5 5-3 1-4 5-1 5-8-8 5-1 5-4zM9 15l-6 6" className="size-4" />

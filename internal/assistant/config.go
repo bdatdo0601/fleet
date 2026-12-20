@@ -324,6 +324,15 @@ var (
 	airportCodeRE      = regexp.MustCompile(`^[A-Z0-9]{3,4}$`)
 )
 
+// CompactionConfig configures route-calibrated short-term context compaction.
+type CompactionConfig struct {
+	SoftCompactRatio    float64        `json:"soft_compact_ratio,omitempty"`
+	HardCompactRatio    float64        `json:"hard_compact_ratio,omitempty"`
+	MinVerbatimTailMsgs int            `json:"min_verbatim_tail_msgs,omitempty"`
+	ProactiveTailMsgs   int            `json:"proactive_tail_msgs,omitempty"`
+	ModelContextWindows map[string]int `json:"model_context_windows,omitempty"`
+}
+
 // Config holds persistent configuration for the lighthouse assistant.
 type Config struct {
 	Enabled                 bool                `json:"enabled"`
@@ -340,6 +349,7 @@ type Config struct {
 	ObserverIdleMinutes     int                 `json:"observer_idle_minutes"`
 	ReflectorThresholdBytes int                 `json:"reflector_threshold_bytes"`
 	WidgetActionTTLMinutes  *int                `json:"widget_action_ttl_minutes,omitempty"`
+	Compaction              CompactionConfig    `json:"compaction,omitzero"`
 	Models                  ModelConfig         `json:"models"`
 	LocalLLM                LocalLLMConfig      `json:"local_llm"`
 	Embeddings              memory.EmbedConfig  `json:"embeddings"`
@@ -387,6 +397,7 @@ type ConfigView struct {
 	ObserverIdleMinutes     int                 `json:"observer_idle_minutes"`
 	ReflectorThresholdBytes int                 `json:"reflector_threshold_bytes"`
 	WidgetActionTTLMinutes  int                 `json:"widget_action_ttl_minutes"`
+	Compaction              CompactionConfig    `json:"compaction"`
 	Models                  ModelConfig         `json:"models"`
 	LocalLLM                LocalLLMConfig      `json:"local_llm"`
 	Embeddings              memory.EmbedConfig  `json:"embeddings"`
@@ -474,6 +485,7 @@ func DefaultConfig() Config {
 		ObserverThresholdTokens: DefaultObserveTokens,
 		ObserverIdleMinutes:     DefaultObserverIdleMins,
 		ReflectorThresholdBytes: DefaultReflectBytes,
+		Compaction:              normalizeCompactionConfig(CompactionConfig{}),
 		Models: ModelConfig{
 			DefaultChat: DefaultChatModel,
 			Fast:        DefaultFastModel,

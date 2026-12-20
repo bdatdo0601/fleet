@@ -33,6 +33,7 @@ type LocalExecOpts struct {
 	FleetRPCSock string
 	BridgePort   int
 	ProxyPort    int
+	OnStart      func(pgid int)
 }
 
 // SandboxRawResult holds exit code and capped stdout/stderr from local execution.
@@ -57,6 +58,7 @@ type SandboxExecRequest struct {
 	Reason          string
 	ExtraEnv        []string
 	ExternalTimeout bool
+	OnStart         func(pgid int, ephemeralDir string)
 }
 
 // SandboxExecResult reports execution output, new files under /work/out, and contacted hosts.
@@ -319,7 +321,13 @@ func (r *LocalSeatbeltRunner) ExecLocal(ctx context.Context, opts LocalExecOpts)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	err := cmd.Run()
+	err := cmd.Start()
+	if err == nil {
+		if opts.OnStart != nil && cmd.Process != nil {
+			opts.OnStart(cmd.Process.Pid)
+		}
+		err = cmd.Wait()
+	}
 	exitCode := 0
 	if err != nil {
 		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {

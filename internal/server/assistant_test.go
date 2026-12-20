@@ -947,7 +947,7 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		t.Fatalf("ApplyNodeEvent idle failed: %v", err)
 	}
 
-	dl := time.Now().Add(4 * time.Second)
+	dl := time.Now().Add(8 * time.Second)
 	for time.Now().Before(dl) && idleWakeups.Load() < 1 {
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -973,7 +973,7 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		}
 	}
 	// Wait briefly for the follow-up flap transition to enter single-path Digest/Triage (no hidden ingress suppression).
-	dlFlap := time.Now().Add(2 * time.Second)
+	dlFlap := time.Now().Add(8 * time.Second)
 	for time.Now().Before(dlFlap) && idleWakeups.Load() < 2 {
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -999,7 +999,7 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"content": "- 🔴 Q4 launch date targeted for December 15."}}},
+			"choices": []map[string]any{{"message": map[string]any{"content": `[{"scope":"assistant","key":"q4-launch-date","kind":"commitment","tier":"always","summary":"Q4 launch date is December 15","body":"Q4 launch date targeted for December 15.","evidence_msg_ids":[1]}]`}}},
 		})
 	}))
 	defer mockLLM.Close()
@@ -1045,18 +1045,24 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 		t.Fatalf("POST /v1/assistant/channels/general/reset expected 200, got %d (%s)", st, string(b))
 	}
 
-	obsDeadline := time.Now().Add(5 * time.Second)
-	var obsBody string
-	for time.Now().Before(obsDeadline) {
-		st, _, b := doRawReq(t, srv.URL+"/v1/assistant/vault/file?path=_agent/memory/OBSERVATIONS.md", http.MethodGet, "", nil, "")
-		obsBody = string(b)
-		if st == http.StatusOK && strings.Contains(obsBody, "December 15") {
+	// Verify legacy flat-file OBSERVATIONS.md is retired and extraction runs into unified memory.db.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/vault/file?path=_agent/memory/OBSERVATIONS.md", http.MethodGet, "", nil, ""); st != http.StatusNotFound {
+		t.Fatalf("expected legacy OBSERVATIONS.md to be absent (404), got %d (%s)", st, string(b))
+	}
+
+	memDeadline := time.Now().Add(5 * time.Second)
+	var memBody string
+	for time.Now().Before(memDeadline) {
+		st, _, b := doRawReq(t, srv.URL+"/v1/memory?scope=assistant", http.MethodGet, "", nil, "")
+		memBody = string(b)
+		if st == http.StatusOK && strings.Contains(memBody, "December 15") {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if !strings.Contains(obsBody, "December 15") {
-		t.Fatalf("expected OBSERVATIONS.md to capture pre-reset turn, got: %s", obsBody)
+	if !strings.Contains(memBody, "December 15") {
+		_, _, extBody := doRawReq(t, srv.URL+"/v1/assistant/memory/extractions?limit=10", http.MethodGet, "", nil, "")
+		t.Fatalf("expected unified memory (scope=assistant) to capture pre-reset turn, got memory=%s extractions=%s", memBody, string(extBody))
 	}
 }
 

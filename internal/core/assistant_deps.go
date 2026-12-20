@@ -106,6 +106,16 @@ func (d *AssistantDeps) ListPaths(device, query string, limit int) (any, error) 
 }
 
 func (d *AssistantDeps) SpawnAgent(ctx context.Context, req assistant.SpawnAgentRequest) (assistant.SpawnAgentResult, error) {
+	var meta map[string]string
+	if req.Role != "" || req.RoleSnapshot != "" {
+		meta = map[string]string{}
+		if req.Role != "" {
+			meta["role"] = req.Role
+		}
+		if req.RoleSnapshot != "" {
+			meta["role_snapshot"] = req.RoleSnapshot
+		}
+	}
 	res, err := d.fleet.SpawnAgent(ctx, InternalAdminCaller(), SpawnAgentRequest{
 		Source:   "assistant",
 		Harness:  req.Harness,
@@ -117,6 +127,8 @@ func (d *AssistantDeps) SpawnAgent(ctx context.Context, req assistant.SpawnAgent
 		Model:    req.Model,
 		Policy:   req.Policy,
 		UseTmux:  req.UseTmux,
+		Role:     req.Role,
+		Meta:     meta,
 	})
 	if err != nil {
 		return assistant.SpawnAgentResult{}, err
@@ -320,6 +332,48 @@ func (d *AssistantDeps) MemoryContext(repo, device string) (string, error) {
 		return "", err
 	}
 	return res.Rendered, nil
+}
+
+func (d *AssistantDeps) MemoryAssistantContext(channelID string) (string, error) {
+	res, err := d.fleet.Memory.RenderAssistantContext(channelID)
+	if err != nil {
+		return "", err
+	}
+	return res.Rendered, nil
+}
+
+func (d *AssistantDeps) MemoryTriageContext() (map[string]any, error) {
+	return d.fleet.Memory.RenderTriageContext()
+}
+
+func (d *AssistantDeps) MemoryReconcile(writes []memory.ReconcileWrite) ([]memory.ReconcileItemResult, error) {
+	res, anyQueued, err := d.fleet.Memory.Reconcile(writes, "lighthouse", "assistant")
+	if err != nil {
+		return nil, err
+	}
+	if anyQueued && d.fleet.Curator != nil {
+		d.fleet.Curator.Notify()
+	}
+	if d.fleet.Embedder != nil {
+		d.fleet.Embedder.Notify()
+	}
+	return res, nil
+}
+
+func (d *AssistantDeps) MemorySuppress(scope, key string, expectedRev *int, reason string) (any, error) {
+	return d.fleet.Memory.Suppress(scope, key, expectedRev, reason, "assistant")
+}
+
+func (d *AssistantDeps) MemoryListEvidence(scope, key string, limit int) (any, error) {
+	return d.fleet.Memory.ListEvidence(scope, key, 0, limit)
+}
+
+func (d *AssistantDeps) MemoryAddEvidence(scope, key string, p memory.AddEvidenceParams) (any, error) {
+	return d.fleet.Memory.AddEvidence(scope, key, p)
+}
+
+func (d *AssistantDeps) MemoryPolicy() (memory.Policy, error) {
+	return d.fleet.Memory.GetPolicy()
 }
 
 func (d *AssistantDeps) ListMemoryProposals(status string, limit int) (any, error) {

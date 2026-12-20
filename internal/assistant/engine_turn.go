@@ -196,6 +196,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	disableHostTools := opts.DisableHostTools || isBackgroundTurnSource(source)
 	msgs := e.prepareTurnMessages(ctx, cfg, ch, tail, source, userText, opts)
 	tools := e.buildTurnToolsForDecision(ctx, ch.ID, opts, disableHostTools)
+	msgs = e.applyTurnCompactionAndHandoff(ctx, cfg, ch, source, userText, opts, tail, model, msgs, tools)
 	activeKey := InboxEventRunKey(
 		InboxEvent{ID: opts.EventID, ChannelID: ch.ID, TopicID: opts.TopicID, Source: source},
 		InboxWorkerSpec{Visibility: opts.Visibility},
@@ -263,6 +264,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	}
 	if ts.run != nil {
 		tctx.RunID = ts.run.ID
+		e.linkDiscoveryRunID(opts.InboxPayload, ts.run.ID)
 	}
 
 	paused, err := e.restoreDurableRunState(ctx, ts, tctx, existingSteps, crashRequeued, directCrashResume)
@@ -273,6 +275,31 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 	e.publishThinkingRunStart(ch, ts)
 
 	return e.runTurnRoundsLoop(ctx, ts, tctx)
+}
+
+func (e *Engine) applyTurnCompactionAndHandoff(ctx context.Context, cfg Config, ch Channel, source, userText string, opts turnOptions, tail []Message, model string, msgs []ChatMessage, tools []ToolSpec) []ChatMessage {
+	if opts.TopicID == "" || e.store == nil {
+		return msgs
+	}
+	prevModel := lastAssistantModel(tail)
+	adopted, didAdopt := e.maybeAdoptCompactionBeforeTurn(ctx, cfg, ch, opts.TopicID, model, msgs, tools)
+	if didAdopt && adopted != nil {
+		if reloaded, rErr := e.store.ListTopicMessagesAfterID(ch.ID, ch.ContextEpoch, opts.TopicID, adopted.ThroughMsgID, 200); rErr == nil {
+			msgs = e.prepareTurnMessages(ctx, cfg, ch, reloaded, source, userText, opts)
+		}
+	}
+	return injectCompactionAndHandoffMsgs(msgs, adopted, prevModel, model)
+}
+
+func (e *Engine) linkDiscoveryRunID(payload map[string]any, runID string) {
+	discRunID := strArg(payload, "discovery_run_id")
+	if discRunID == "" || e.store == nil {
+		return
+	}
+	if dr, dErr := e.store.GetDiscoveryRun(discRunID); dErr == nil && dr != nil && dr.RunID == "" {
+		dr.RunID = runID
+		_, _ = e.store.UpdateDiscoveryRun(*dr)
+	}
 }
 
 func (e *Engine) publishThinkingRunStart(ch Channel, ts *turnExecState) {
@@ -394,16 +421,30 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 		}
 		roundNum := ts.startRound + offset + 1
 		tctx.RunRound = roundNum
+		if roundNum > 2 {
+			e.maybeCompactMidTurn(ctx, ts, roundNum)
+		}
+		estTokens := estimatePromptTokens(ts.msgs, ts.tools)
 		roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, roundNum))
 		turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, roundNum, ts.msgs, ts.tools, canBeSilent)
 		if err != nil {
 			return err
+		}
+		if turn.Usage.PromptTokens > 0 && e.store != nil {
+			_ = e.store.RecordModelCalibration(ts.model, calibrationRouteKey(ts.cfg.BaseURL, ts.model), ts.opts.TopicID, turn.Usage.PromptTokens, estTokens)
 		}
 		ts.totalUsage.PromptTokens += turn.Usage.PromptTokens
 		ts.totalUsage.CachedTokens += turn.Usage.CachedTokens
 		ts.totalUsage.CompletionTokens += turn.Usage.CompletionTokens
 		ts.totalUsage.CostUSD += turn.Usage.CostUSD
 		appendBoundedReasoning(&ts.reasoning, turn.Reasoning)
+		if goalID := strArg(ts.opts.InboxPayload, "goal_id"); goalID != "" {
+			if hit, g := e.accountGoalRoundUsage(ctx, ts.ch, ts.opts.TopicID, goalID, turn.Usage); hit && g != nil {
+				stopMsg := fmt.Sprintf("Stopped goal **%s** (`%s`) because budget was exhausted (%d/%d tokens, $%.4f/$%.4f).",
+					g.Title, g.ID, g.TokensUsed, g.TokenBudget, g.CostUsedUSD, g.CostBudgetUSD)
+				return e.finalizeAgentTurnWithRun(ctx, ts.cfg, ts.ch, ts.model, stopMsg, ts.totalUsage, ts.widgets, ts.steps, ts.reasoning.String(), ts.notes, ts.route, ts.opts, ts.topicResolved, ts.turnAlert, ts.run, RunStatusPausedLimit)
+			}
+		}
 
 		if len(turn.ToolCalls) == 0 {
 			cont, err := e.handleRoundNoToolCalls(ctx, ts, roundNum, offset, turn.Content)

@@ -48,6 +48,7 @@ func (e *Engine) PruneSandboxWorkspaces(now time.Time) SandboxCleanupStats {
 func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount int, lastObserverCheck *time.Time) {
 	e.SweepExpiredWidgetActions(ctx, now)
 	e.PruneLiveBriefingBoard(now)
+	e.ReconcilePendingCleanups(ctx, now)
 	cfg := e.Config()
 	if e.sandbox != nil && tickCount%120 == 2 {
 		e.PruneSandboxWorkspaces(now)
@@ -76,9 +77,11 @@ func (e *Engine) runSchedulerTick(ctx context.Context, now time.Time, tickCount 
 	e.maybeRunDueBriefingRechecks(ctx, now)
 	e.FlushDeferredOutboxNotifications(ctx, now)
 	e.dispatchDueTimers(ctx, now)
+	e.dispatchDueGoals(ctx, now)
+	e.dispatchDueDiscoveryPlans(ctx, now)
 	if cfg.ObserverIdleMinutes > 0 && now.Sub(*lastObserverCheck) >= observerCheckInterval {
 		*lastObserverCheck = now
-		e.maybeScheduleIdleObserve(ctx, cfg, now)
+		e.maybeEnqueueIdleTopicExtractions(cfg, now)
 	}
 	if tickCount%4 == 0 {
 		e.maybeEmitTopicLifecycleEvent(ctx, cfg, now)

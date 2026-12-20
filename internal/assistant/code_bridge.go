@@ -22,6 +22,7 @@ import (
 const (
 	maxBridgeRequestBytes    = 2 * 1024 * 1024
 	defaultCodeExecTimeout   = 60
+	maxCodeExecWallClock     = 15 * time.Minute
 	codeBridgeShutdownPeriod = 2 * time.Second
 )
 
@@ -150,6 +151,8 @@ type codeToolBridge struct {
 
 	cacheOnce sync.Once
 	cacheMap  map[string]codeCallResultPayload
+
+	sessionDraft *codeSessionDraft
 }
 
 func startCodeToolBridge(ctx context.Context, eng *Engine, gatewayIP string, timer *pausableTimer, tctx *toolExecContext) (*codeToolBridge, error) {
@@ -162,18 +165,20 @@ func startCodeToolBridge(ctx context.Context, eng *Engine, gatewayIP string, tim
 		return nil, err
 	}
 	b := &codeToolBridge{
-		eng:      eng,
-		tctx:     tctx,
-		timer:    timer,
-		token:    hex.EncodeToString(rawTok[:]),
-		listener: ln,
-		sem:      make(chan struct{}, maxParallelToolCalls),
-		closedCh: make(chan struct{}),
+		eng:          eng,
+		tctx:         tctx,
+		timer:        timer,
+		token:        hex.EncodeToString(rawTok[:]),
+		listener:     ln,
+		sem:          make(chan struct{}, maxParallelToolCalls),
+		closedCh:     make(chan struct{}),
+		sessionDraft: newCodeSessionDraft(eng, tctx),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/search", b.handleSearch)
 	mux.HandleFunc("POST /v1/info", b.handleInfo)
 	mux.HandleFunc("POST /v1/call", b.handleCall)
+	mux.HandleFunc("POST /v1/session", b.handleSession)
 	b.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -355,6 +360,10 @@ func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, args
 	}
 	// Nested code_exec tool calls are tracked for observability but excluded from tool-call limits.
 	b.callCount.Add(1)
+	if b.timer != nil {
+		b.timer.Pause()
+		defer b.timer.Resume()
+	}
 	select {
 	case b.sem <- struct{}{}:
 	case <-reqCtx.Done():

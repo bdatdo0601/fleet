@@ -145,3 +145,8 @@ In `internal/assistant/engine.go`:
   - Attached a 1-tap `Continue` `choices` widget (`buildMaxToolRoundsChoiceWidget`), which renders as an interactive Continue button in `#chat` and Discord and sets `needs_user = true` on autonomous/background topic runs (`turnRequiresUserAttention`).
 - **Durable raw history replay (`internal/assistant/durable.go`, `engine.go`):**
   - Reaching `maxToolRounds` marks the run `paused_limit`; replying `"continue"` / `"resume"` / `"keep going"` reopens that run and replays up to `maxReplayRoundsOnContinue` (`40`) / `maxReplayPayloadBytes` (`256 KiB`) of prior `assistant` + `tool` rounds from `assistant_run_steps`.
+- **Two-axis `Outcome × Cleanup` receipts (`durable_receipts.go`, `sandbox_cleanup_reconciler.go`):**
+  - Unsafe tool steps record `outcome` (`not_executed -> unknown -> returned`), `cleanup_status` (`unconfirmed -> confirmed | failed`), `cleanup_ref_json` (`pgid`, `ephemeral_dir`, `session_id`), and `evidence_pinned`.
+  - `PruneOldRuns` and `CleanupStaleEphemeralWorkDirsExcept` never remove pinned, `outcome='unknown'`, or unconfirmed rows/directories.
+  - `ReconcilePendingCleanups` verifies dead PGIDs and removes orphaned ephemeral directories on startup and every scheduler tick (2m backoff on failures, surfaced by `Doctor` check `step_cleanup`).
+  - `RunStepCompactionAdopted` records mid-turn compaction boundaries for replay, and `RunStepOutcomeObserved` monotonically resolves `outcome='unknown'` from external events such as `agent.transition`.

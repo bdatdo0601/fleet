@@ -298,16 +298,7 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 		e.registerMessageWidgetActions(ctx, msg, actionableIdxs)
 	}
 	if opts.TopicID != "" {
-		e.warnErr("touch topic failed after turn", e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160)), "topic_id", opts.TopicID)
-		top, topErr := e.store.GetTopic(opts.TopicID)
-		isClosed := topErr == nil && top != nil && top.Status != TopicStatusOngoing
-		if !opts.TopicResolvedInTurn && !isClosed && turnRequiresUserAttention(ch, opts, widgets) {
-			needsUser := true
-			_, uErr := e.store.UpdateTopic(opts.TopicID, TopicPatch{NeedsUser: &needsUser})
-			e.warnErr("mark topic needs_user failed", uErr, "topic_id", opts.TopicID)
-		}
-		forceSingleAutonomousTitle := isSilentTurnSource(opts.TriggerSource) && topErr == nil && top != nil && !top.TitleRefined && top.TitleMsgCount == 0
-		e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, forceSingleAutonomousTitle)
+		e.updateTopicAfterTurn(ctx, cfg, ch, opts, trimmed, widgets)
 	}
 	runID := runIDOfEvent(opts.EventID)
 	if opts.EventID > 0 {
@@ -330,9 +321,28 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 	}
 	e.spawnBG(ctx, observerBGTimeout, func(bgCtx context.Context) {
 		_ = e.mirrorTurnToDiscord(bgCtx, cfg, ch, opts, msg.ID, msg.Content, widgets)
-		e.maybeAutoObserve(bgCtx, cfg, ch.ID)
+		if opts.TopicID != "" && e.store != nil {
+			tailCnt := 0
+			if tailMsgs, tErr := e.store.ListTopicContextMessages(ch.ID, ch.ContextEpoch, opts.TopicID, 200); tErr == nil {
+				tailCnt = len(tailMsgs)
+			}
+			e.maybeScheduleProactiveCompaction(bgCtx, cfg, ch, opts.TopicID, usage.PromptTokens, tailCnt)
+		}
 	})
 	return nil
+}
+
+func (e *Engine) updateTopicAfterTurn(ctx context.Context, cfg Config, ch Channel, opts turnOptions, trimmed string, widgets []WidgetPayload) {
+	e.warnErr("touch topic failed after turn", e.store.TouchTopic(opts.TopicID, truncateText(trimmed, 160)), "topic_id", opts.TopicID)
+	top, topErr := e.store.GetTopic(opts.TopicID)
+	isClosed := topErr == nil && top != nil && top.Status != TopicStatusOngoing
+	if !opts.TopicResolvedInTurn && !isClosed && turnRequiresUserAttention(ch, opts, widgets) {
+		needsUser := true
+		_, uErr := e.store.UpdateTopic(opts.TopicID, TopicPatch{NeedsUser: &needsUser})
+		e.warnErr("mark topic needs_user failed", uErr, "topic_id", opts.TopicID)
+	}
+	forceSingleAutonomousTitle := isSilentTurnSource(opts.TriggerSource) && topErr == nil && top != nil && !top.TitleRefined && top.TitleMsgCount == 0
+	e.maybeRefineTopicTitle(ctx, cfg, ch, opts.TopicID, forceSingleAutonomousTitle)
 }
 
 func (e *Engine) clearTopicNeedsUser(topicID string) {

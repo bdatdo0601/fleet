@@ -93,7 +93,14 @@ func (e *Engine) executeSingleToolCall(
 	localCtx.TopicResolved = &localTopicResolved
 	localCtx.TurnAlert = &localTurnAlert
 	localCtx.ReboundTopic = &localReboundTopic
+	isUnsafe := toolReplayPolicy(tc.Function.Name, tc.Function.Arguments) == ReplayPolicyUnsafe
+	if isUnsafe && tctx.RunID != "" && e.store != nil {
+		_ = e.store.MarkStepInFlight(tctx.RunID, roundNum, callID, CleanupRef{})
+	}
 	outStr, execErr := e.executeTool(ctx, tc, &localCtx)
+	if isUnsafe && tctx.RunID != "" && e.store != nil && ctx.Err() == nil {
+		_ = e.store.MarkStepReturned(tctx.RunID, roundNum, callID, true)
+	}
 	if aprErr, ok := errors.AsType[*approvalRequiredError](execErr); ok {
 		if autoOut, handled, autoErr := e.tryAutoApproveToolError(ctx, tc, &localCtx, aprErr); handled {
 			outStr, execErr = autoOut, autoErr

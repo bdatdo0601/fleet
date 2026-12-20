@@ -75,6 +75,7 @@ export interface TopicRecord {
   active_timers?: number;
   active_run?: TopicActiveRun | null;
   pinned?: boolean;
+  incognito?: boolean;
   updated_at?: string;
   last_preview?: string;
   model?: string;

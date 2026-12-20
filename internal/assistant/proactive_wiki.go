@@ -31,20 +31,8 @@ func buildVaultMemPrefix(v *Vault) string {
 	if v == nil {
 		return ""
 	}
-	reflections, _ := v.ReadFile("_agent/memory/REFLECTIONS.md")
-	observations, _ := v.ReadFile("_agent/memory/OBSERVATIONS.md")
 	wikiIndex, _ := v.ReadFile("wiki/index.md")
-	var memPrefix strings.Builder
-	if reflections != "" {
-		memPrefix.WriteString("## Reflections\n" + reflections + "\n\n")
-	}
-	if observations != "" {
-		memPrefix.WriteString("## Observations\n" + observations + "\n\n")
-	}
-	if wikiSection := formatPromptWikiIndex(wikiIndex); wikiSection != "" {
-		memPrefix.WriteString(wikiSection)
-	}
-	return memPrefix.String()
+	return formatPromptWikiIndex(wikiIndex)
 }
 
 func isWikiMetaFile(relPath string) bool {

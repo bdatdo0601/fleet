@@ -733,18 +733,9 @@ func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
 		t.Fatalf("expected approved write to Projects/Plan.md, got %q (%v)", planText, err)
 	}
 
-	// Verify Observational Memory + Reflector.
-	obsRes, err := eng.RunObserver(ctx, "general")
-	if err != nil || obsRes["observed"].(int) == 0 {
-		t.Fatalf("RunObserver failed: %+v (%v)", obsRes, err)
-	}
-	obsText, _ := v.ReadFile("_agent/memory/OBSERVATIONS.md")
-	if !strings.Contains(obsText, "Observational Memory") {
-		t.Fatalf("expected distilled observation in OBSERVATIONS.md, got %q", obsText)
-	}
-	refl, err := eng.RunReflector(ctx)
-	if err != nil || refl == "" {
-		t.Fatalf("RunReflector failed: %q (%v)", refl, err)
+	// Verify v2 memory cutover & channel reset semantics.
+	if _, err := eng.RunLegacyMemoryCutover(ctx); err != nil {
+		t.Fatalf("RunLegacyMemoryCutover failed: %v", err)
 	}
 
 	// ResetChannel with clearHistory=false bumps epoch while retaining messages;
@@ -772,8 +763,11 @@ func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
 	if pend, err := eng.Store().ListApprovals("pending", 10); err != nil || len(pend) != 0 {
 		t.Fatalf("expected pending approvals cancelled on clearHistory=true, got %+v (%v)", pend, err)
 	}
-	if reflAfter, rErr := v.ReadFile("_agent/memory/REFLECTIONS.md"); rErr != nil || !strings.Contains(reflAfter, "Observational Memory") {
-		t.Fatalf("expected long-term REFLECTIONS.md preserved across channel reset, got %q (%v)", reflAfter, rErr)
+	if soulAfter, sErr := v.ReadFile("_agent/SOUL.md"); sErr != nil || strings.TrimSpace(soulAfter) == "" {
+		t.Fatalf("expected _agent/SOUL.md preserved across channel reset, got %q (%v)", soulAfter, sErr)
+	}
+	if done, ok, _ := eng.Store().GetMeta(metaKeyMemoryV2CutoverDone); !ok || done != "1" {
+		t.Fatalf("expected memory_v2_cutover_done=1, got %q (ok=%v)", done, ok)
 	}
 }
 
@@ -2699,9 +2693,6 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 	if len(evMsgs) != 1 || !evMsgs[0].Observed {
 		t.Fatalf("expected 1 observed message in #events, got %+v", evMsgs)
 	}
-	if unobs, _ := eng.store.ListUnobservedMessages("events", 10); len(unobs) != 0 {
-		t.Fatalf("expected 0 unobserved messages in #events, got %d", len(unobs))
-	}
 
 	// 2. agent.job failure stages in Digest, and Triage sweep escalates it to #general.
 	eng.HandleBusEvent(t.Context(), events.Event{
@@ -3263,12 +3254,9 @@ func TestObserverFallsBackWhenPrimaryReturnsEmptyContent(t *testing.T) {
 	_, _ = eng.Store().AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "user", Content: "Try to run weekly brag"})
 	_, _ = eng.Store().AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "assistant", Content: "Started weekly brag scan"})
 
-	res, err := eng.RunObserver(t.Context(), "general")
-	if err != nil {
-		t.Fatalf("expected observer fallback to succeed, got err=%v", err)
-	}
-	if res["observed"] != 2 {
-		t.Fatalf("expected 2 observed messages, got %+v", res)
+	out, err := eng.completeTextWithFallback(t.Context(), cfg, cfg.Models.Observer, "sys", "user", 2048)
+	if err != nil || strings.TrimSpace(out) == "" {
+		t.Fatalf("expected fallback completion to succeed, got out=%q err=%v", out, err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -4638,7 +4626,7 @@ func TestBuildPromptMessagesSeparatesCachedPrefixFromDynamicTimestamp(t *testing
 	defer func() { _ = eng.Close() }()
 
 	v, _ := eng.vault()
-	_, _ = v.WriteFile("_agent/memory/OBSERVATIONS.md", "- 🟡 Observation line")
+	_, _ = v.WriteFile("wiki/index.md", "# Wiki Index\n\n- [[sources/notes]]\n")
 
 	ch, err := eng.Store().GetChannel("general")
 	if err != nil {

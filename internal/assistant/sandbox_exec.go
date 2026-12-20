@@ -114,6 +114,9 @@ func (m *SandboxManager) ExecWithBridge(ctx context.Context, cfg SandboxConfig, 
 			_ = os.MkdirAll(filepath.Join(ed, sub), 0o755)
 		}
 		workDir = ed
+		if req.OnStart != nil {
+			req.OnStart(0, ed)
+		}
 		ephemCleanup = func() { _ = os.RemoveAll(ed) }
 	} else {
 		var err error
@@ -243,6 +246,16 @@ func (m *SandboxManager) runLocalCommand(
 	if proxy != nil {
 		proxyPort = proxy.Port()
 	}
+	var onStart func(pgid int)
+	if req.OnStart != nil {
+		ephDir := ""
+		if req.Ephemeral {
+			ephDir = workDir
+		}
+		onStart = func(pgid int) {
+			req.OnStart(pgid, ephDir)
+		}
+	}
 	raw, execErr := runner.ExecLocal(runCtx, LocalExecOpts{
 		WorkDir:      execWorkdir,
 		Command:      cmdArgs,
@@ -253,6 +266,7 @@ func (m *SandboxManager) runLocalCommand(
 		FleetRPCSock: fleetRPCSock,
 		BridgePort:   extractLoopbackPortFromEnv(envVars, "FLEET_TOOL_BRIDGE_URL"),
 		ProxyPort:    proxyPort,
+		OnStart:      onStart,
 	})
 	if execErr != nil {
 		return SandboxExecResult{}, execErr

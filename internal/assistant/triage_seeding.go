@@ -294,6 +294,7 @@ func (e *Engine) resolveCompoundSplitParts(
 	parts []compoundSplitPart,
 	ongoing []Topic,
 	briefingItems []BriefingItem,
+	incognito bool,
 ) []compoundResolvedPart {
 	candByID := make(map[string]Topic, len(ongoing))
 	for _, t := range ongoing {
@@ -317,7 +318,7 @@ func (e *Engine) resolveCompoundSplitParts(
 				continue
 			}
 			if it, ok := briefingByKey[p.TopicID]; ok {
-				if created, err := e.createCompoundTopic(ch, ev, cmp.Or(p.Title, makeInitialTopicTitle(it.Headline, cfg.Models.Aliases)), cmp.Or(it.Summary, p.Text), p.Title != ""); err == nil {
+				if created, err := e.createCompoundTopic(ch, ev, cmp.Or(p.Title, makeInitialTopicTitle(it.Headline, cfg.Models.Aliases)), cmp.Or(it.Summary, p.Text), p.Title != "", incognito); err == nil {
 					itCopy := it
 					seenExisting[p.TopicID] = len(resolved)
 					resolved = append(resolved, compoundResolvedPart{topic: created, text: p.Text, briefingItem: &itCopy})
@@ -326,14 +327,14 @@ func (e *Engine) resolveCompoundSplitParts(
 			}
 		}
 		title := cmp.Or(p.Title, makeInitialTopicTitle(p.Text, cfg.Models.Aliases))
-		if created, err := e.createCompoundTopic(ch, ev, title, p.Text, p.Title != ""); err == nil {
+		if created, err := e.createCompoundTopic(ch, ev, title, p.Text, p.Title != "", incognito); err == nil {
 			resolved = append(resolved, compoundResolvedPart{topic: created, text: p.Text})
 		}
 	}
 	return resolved
 }
 
-func (e *Engine) createCompoundTopic(ch Channel, ev InboxEvent, title, summary string, refined bool) (Topic, error) {
+func (e *Engine) createCompoundTopic(ch Channel, ev InboxEvent, title, summary string, refined, incognito bool) (Topic, error) {
 	return e.store.CreateTopic(Topic{
 		ChannelID:     ch.ID,
 		ContextEpoch:  ch.ContextEpoch,
@@ -341,6 +342,7 @@ func (e *Engine) createCompoundTopic(ch Channel, ev InboxEvent, title, summary s
 		Summary:       truncateText(summary, 160),
 		Model:         strings.TrimSpace(ev.ModelOverride),
 		Status:        TopicStatusOngoing,
+		Incognito:     incognito,
 		TitleRefined:  refined,
 		TitleMsgCount: 2,
 	})
@@ -357,11 +359,18 @@ func (e *Engine) dispatchCompoundSplit(
 	ongoing []Topic,
 	briefingItems []BriefingItem,
 ) bool {
-	parts, err := e.splitCompoundPrompt(ctx, cfg, userText, ongoing, briefingItems)
+	incognito, _ := payload["incognito"].(bool)
+	var filteredOngoing []Topic
+	for _, t := range ongoing {
+		if t.Incognito == incognito {
+			filteredOngoing = append(filteredOngoing, t)
+		}
+	}
+	parts, err := e.splitCompoundPrompt(ctx, cfg, userText, filteredOngoing, briefingItems)
 	if err != nil || len(parts) < 2 {
 		return false
 	}
-	resolved := e.resolveCompoundSplitParts(cfg, ch, ev, parts, ongoing, briefingItems)
+	resolved := e.resolveCompoundSplitParts(cfg, ch, ev, parts, filteredOngoing, briefingItems, incognito)
 	if len(resolved) < 2 {
 		return false
 	}

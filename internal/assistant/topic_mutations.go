@@ -12,6 +12,11 @@ import (
 
 // CreateChannelTopic manually creates a new ongoing topic in channelID.
 func (e *Engine) CreateChannelTopic(channelID, title, model string) (Topic, error) {
+	return e.CreateChannelTopicWithOptions(channelID, title, model, false)
+}
+
+// CreateChannelTopicWithOptions creates a new ongoing topic with optional immutable incognito mode.
+func (e *Engine) CreateChannelTopicWithOptions(channelID, title, model string, incognito bool) (Topic, error) {
 	cleanCh := cmp.Or(strings.TrimSpace(channelID), "general")
 	if cleanCh == "events" {
 		return Topic{}, newErr("#events is read-only and does not support topics", http.StatusBadRequest)
@@ -27,6 +32,7 @@ func (e *Engine) CreateChannelTopic(channelID, title, model string) (Topic, erro
 		Title:        cleanTitle,
 		Model:        sanitizeChatModelOverride(model, e.Config().Models.Aliases),
 		Status:       TopicStatusOngoing,
+		Incognito:    incognito,
 		TitleRefined: strings.TrimSpace(title) != "",
 		TitleLocked:  strings.TrimSpace(title) != "",
 	})
@@ -117,7 +123,7 @@ func (e *Engine) updateChannelTopicWithSync(ctx context.Context, topicID string,
 		}
 		e.publishEvent(StreamEvent{Type: "grant_updated", ChannelID: updated.ChannelID, TopicID: updated.ID})
 		e.publishEvent(StreamEvent{Type: "messages.invalidate", ChannelID: updated.ChannelID, TopicID: updated.ID, Data: map[string]any{"reason": "topic_closed", "topic_id": updated.ID}})
-		e.flushObserverForTopicAsync(ctx, updated.ChannelID, updated.ID)
+		e.enqueueTopicExtractionAsync(updated.ChannelID, updated.ID, ExtractionTriggerTopicClose)
 	} else if before.NeedsUser && !updated.NeedsUser {
 		e.ResolveOpenWidgetActionsForTopic(ctx, updated.ID, uidsl.WidgetActionStatusResolved, "Resolved", "pipeline", skipDiscordExternalID)
 	}

@@ -263,17 +263,11 @@ func baselineScaffoldSeeds() map[string]string {
 
 You are the user's calm, concise always-on chief of staff running on the Fleet lighthouse.
 - Prefer direct answers and short bullet points for mobile reading; never claim an action succeeded unless tool output confirmed it.
-- Keep _agent/memory/REFLECTIONS.md and _skills concise; put engineering conventions in fleet memory.
+- Keep _skills concise; save durable context and conventions in Fleet Memory (fleet_memory_set/memory_remember).
 - Check memory before spawn/merge/kill/PR/order/booking.
-- Self-modify proactively: edit _agent/SOUL.md, _skills/, or _tools/, update settings via assistant_config_*, or spawn a coding agent on the fleet repo for core Go/UI fixes.
+- Self-modify proactively: edit _agent/SOUL.md, _skills/, _agents/, or _tools/, update settings via assistant_config_*, or spawn a coding agent on the fleet repo for core Go/UI fixes.
 `,
 		styleguide.VaultRelPath: styleguide.DefaultGuide,
-		"_agent/memory/REFLECTIONS.md": `# Reflections
-_Condensed durable personal context and active projects._
-`,
-		"_agent/memory/OBSERVATIONS.md": `# Observations
-_Append-only dated observation log maintained by the background Observer._
-`,
 		"_agent/memory/STREAM_PREFS.md": `# Event Stream Preferences
 _Learned routing, escalation, and mute preferences distilled from your Digest actions and chat instructions._
 `,

@@ -138,6 +138,10 @@ export function isSlashTidy(text: string | null | undefined) {
   return (text || '').trim().toLowerCase() === '/tidy';
 }
 
+export function isSlashCompact(text: string | null | undefined) {
+  return (text || '').trim().toLowerCase() === '/compact';
+}
+
 export interface TopicSlashContext {
   allTopics: readonly TopicRecord[];
   channelTopics: readonly TopicRecord[];
@@ -147,6 +151,7 @@ export interface TopicSlashContext {
   onMoveChannel?: (topic: TopicRecord, targetChannel: string) => Promise<void>;
   onPatchStatus?: (topic: TopicRecord, status: string) => Promise<void>;
   onTidy?: () => Promise<void>;
+  onCompact?: (topic: TopicRecord) => Promise<void>;
   onToast: (msg: string, level: 'ok' | 'info' | 'warn' | 'error') => void;
 }
 
@@ -258,6 +263,21 @@ export async function executeTopicSlashCommand(text: string, ctx: TopicSlashCont
 
   if (statusCmd) {
     return runSlashStatus(ctx, statusCmd);
+  }
+
+  if (isSlashCompact(text)) {
+    if (!ctx.activeTopic) {
+      ctx.onToast('Focus a topic before using /compact', 'warn');
+
+      return true;
+    }
+
+    if (ctx.onCompact) {
+      ctx.clearInput();
+      await ctx.onCompact(ctx.activeTopic);
+
+      return true;
+    }
   }
 
   if (isSlashTidy(text) && ctx.onTidy) {

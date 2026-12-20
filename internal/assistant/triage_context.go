@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -408,10 +409,14 @@ func (e *Engine) buildTriageUserContext() map[string]any {
 		return nil
 	}
 	ctxMap := make(map[string]any)
-	if v, err := e.vault(); err == nil && v != nil {
-		if refl, rErr := v.ReadFile("_agent/memory/REFLECTIONS.md"); rErr == nil && !isScaffoldOnlyMemory(refl) {
-			ctxMap["reflections"] = truncateText(strings.TrimSpace(refl), 1800)
+	if e.deps != nil {
+		if v2, ok := e.deps.(MemoryV2Deps); ok {
+			if memCtx, mErr := v2.MemoryTriageContext(); mErr == nil {
+				maps.Copy(ctxMap, memCtx)
+			}
 		}
+	}
+	if v, err := e.vault(); err == nil && v != nil {
 		if prefs, pErr := v.ReadFile("_agent/memory/STREAM_PREFS.md"); pErr == nil && !isScaffoldOnlyMemory(prefs) {
 			ctxMap["stream_preferences"] = truncateText(strings.TrimSpace(prefs), 1200)
 		}

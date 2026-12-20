@@ -14,6 +14,15 @@ import (
 	"github.com/bdatdo0601/fleet/internal/events"
 )
 
+type triageMemoryV2Fake struct {
+	*fakeMemoryV2Deps
+	memories string
+}
+
+func (f *triageMemoryV2Fake) MemoryTriageContext() (map[string]any, error) {
+	return map[string]any{"memories": f.memories}, nil
+}
+
 func openTriageTestEngineWithLLM(t *testing.T, handler http.HandlerFunc) *Engine {
 	t.Helper()
 	llmSrv := httptest.NewServer(handler)
@@ -139,8 +148,9 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.WriteFile("_agent/memory/REFLECTIONS.md", "Focus on fleet runtime bugs and database durability; ignore social announcements."); err != nil {
-		t.Fatal(err)
+	eng.deps = &triageMemoryV2Fake{
+		fakeMemoryV2Deps: &fakeMemoryV2Deps{FleetDeps: eng.deps},
+		memories:         "Focus on fleet runtime bugs and database durability; ignore social announcements.",
 	}
 	if _, err := v.WriteFile("_agent/memory/STREAM_PREFS.md", "Drop marketing newsletters and repetitive cron status emails."); err != nil {
 		t.Fatal(err)
@@ -205,8 +215,8 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 	if !req.HasUserContext {
 		t.Fatal("expected user_context field in Stage 2 request")
 	}
-	if refl, _ := req.UserContext["reflections"].(string); !strings.Contains(refl, "database durability") {
-		t.Fatalf("expected reflections in user_context, got %q", refl)
+	if mems, _ := req.UserContext["memories"].(string); !strings.Contains(mems, "database durability") {
+		t.Fatalf("expected memories in user_context, got %q", mems)
 	}
 	if prefs, _ := req.UserContext["stream_preferences"].(string); !strings.Contains(prefs, "marketing newsletters") {
 		t.Fatalf("expected stream_preferences in user_context, got %q", prefs)
@@ -234,9 +244,6 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 	})
 	vEmpty, err := engEmpty.vault()
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := vEmpty.WriteFile("_agent/memory/REFLECTIONS.md", "# Reflections\n\n_No entries yet._\n"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := vEmpty.WriteFile("_agent/memory/STREAM_PREFS.md", "# Stream Preferences\n\n---\n"); err != nil {

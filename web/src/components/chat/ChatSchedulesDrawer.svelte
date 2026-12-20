@@ -14,7 +14,10 @@
   import { deepEqual, reconcileValue } from "../../lib/reconcile";
   import AlertBanner from "../ui/AlertBanner.svelte";
   import FilterChips from "../ui/FilterChips.svelte";
+  import SubTabs from "../ui/SubTabs.svelte";
   import { openTimerModal } from "./ScheduleEditorModal.svelte";
+  import DiscoveryTab from "./schedules/DiscoveryTab.svelte";
+  import GoalsTab from "./schedules/GoalsTab.svelte";
   import ScheduleCard from "./schedules/ScheduleCard.svelte";
   import {
     deleteTimerItem,
@@ -52,6 +55,7 @@
   let loadError = $state("");
   let kindFilter = $state<"all" | ScheduleKind>("all");
   let query = $state("");
+  let drawerSubTab = $state<"schedules" | "goals" | "discovery">("schedules");
   let showInactive = $state(false);
   let nowMs = $state(Date.now());
   let expandedPrompts = $state<Record<string, boolean>>({});
@@ -368,6 +372,22 @@
 {/snippet}
 
 <div class={active ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
+  <SubTabs
+    tabs={[
+      { id: "schedules", label: "Schedules" },
+      { id: "goals", label: "Goals" },
+      { id: "discovery", label: "Discovery" },
+    ]}
+    active={drawerSubTab}
+    ariaLabel="Automation views"
+    className="px-3 pt-2"
+    onSelect={(id) => { drawerSubTab = id; }}
+  />
+  {#if drawerSubTab === "goals"}
+    <GoalsTab />
+  {:else if drawerSubTab === "discovery"}
+    <DiscoveryTab />
+  {:else}
   {#if standalone}
     <div class="flex items-center justify-between gap-2 px-3 py-2 border-b border-border">
       <span class="text-xs text-text-soft">Timers, recurring monitors, and built-in cron jobs</span>
@@ -454,4 +474,5 @@
       {/if}
     {/if}
   </div>
+  {/if}
 </div>

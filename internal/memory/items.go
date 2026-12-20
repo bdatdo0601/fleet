@@ -12,7 +12,8 @@ import (
 
 const itemSelectCols = `m.id, m.scope, m.key, m.kind, m.tier, m.status, m.summary, m.body,
   m.content_hash, m.source, m.locked, m.device, m.harness, m.session_id, m.origin_path,
-  m.superseded_by, m.revision, m.created_at, m.updated_at, m.source_mtime`
+  m.superseded_by, m.revision, m.created_at, m.updated_at, m.source_mtime,
+  (SELECT COUNT(*) FROM memory_evidence e WHERE e.memory_id = m.id)`
 
 func scanItem(scanner interface{ Scan(...any) error }, withScore bool) (*Item, error) {
 	var it Item
@@ -21,6 +22,7 @@ func scanItem(scanner interface{ Scan(...any) error }, withScore bool) (*Item, e
 		&it.ID, &it.Scope, &it.Key, &it.Kind, &it.Tier, &it.Status, &it.Summary, &it.Body,
 		&it.ContentHash, &it.Source, &lockedInt, &it.Device, &it.Harness, &it.SessionID,
 		&it.OriginPath, &it.SupersededBy, &it.Revision, &it.CreatedAt, &it.UpdatedAt, &it.SourceMtime,
+		&it.EvidenceCount,
 	}
 	if withScore {
 		dest = append(dest, &it.Score)
@@ -112,7 +114,7 @@ func shouldQueueCuration(p UpsertParams, kind string) bool {
 		return *p.EnqueueCurate
 	}
 	switch p.Source {
-	case "fleet":
+	case "fleet", "assistant_extract", "legacy_cutover":
 		return true
 	case "claude_backup", "codex_backup":
 		return kind == "preference" || kind == "feedback"
@@ -199,18 +201,22 @@ func writeMemoryInTx(tx *sql.Tx, existing *Item, p UpsertParams, hash string, lo
 		action = "updated"
 		rev = existing.Revision + 1
 		memID = existing.ID
-		if _, execErr := tx.Exec(
+		res, execErr := tx.Exec(
 			`UPDATE memories
 			 SET kind = ?, tier = ?, status = ?, summary = ?, body = ?, content_hash = ?,
 			     source = ?, locked = ?, device = ?, harness = ?, session_id = ?, origin_path = ?,
 			     superseded_by = ?, revision = ?, updated_at = ?, source_mtime = ?,
 			     embedding = NULL, embedding_model = ''
-			 WHERE id = ?`,
+			 WHERE id = ? AND revision = ?`,
 			p.Kind, p.Tier, p.Status, p.Summary, p.Body, hash,
 			p.Source, boolToInt(locked), p.Device, p.Harness, p.SessionID, cmp.Or(p.OriginPath, existing.OriginPath),
-			p.SupersededBy, rev, now, cmp.Or(p.SourceMtime, existing.SourceMtime), memID,
-		); execErr != nil {
+			p.SupersededBy, rev, now, cmp.Or(p.SourceMtime, existing.SourceMtime), memID, existing.Revision,
+		)
+		if execErr != nil {
 			return 0, "", false, execErr
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return 0, "", false, newConflictErr(p.Scope, p.Key, 0, existing.Revision, existing.UpdatedAt)
 		}
 	}
 	reason := cmp.Or(p.Reason, action)
@@ -224,6 +230,19 @@ func writeMemoryInTx(tx *sql.Tx, existing *Item, p UpsertParams, hash string, lo
 		}
 	}
 	return memID, action, queued, nil
+}
+
+func checkExpectedRevision(scope, key string, expected *int, existing *Item) error {
+	if expected == nil {
+		return nil
+	}
+	if existing == nil && *expected > 0 {
+		return newConflictErr(scope, key, *expected, 0, "")
+	}
+	if existing != nil && existing.Revision != *expected {
+		return newConflictErr(scope, key, *expected, existing.Revision, existing.UpdatedAt)
+	}
+	return nil
 }
 
 func upsertTx(tx *sql.Tx, p UpsertParams) (UpsertResult, error) {
@@ -248,6 +267,9 @@ func upsertTx(tx *sql.Tx, p UpsertParams) (UpsertResult, error) {
 		return UpsertResult{Item: *existing, Action: action}, nil
 	}
 
+	if err := checkExpectedRevision(scope, key, p.ExpectedRevision, existing); err != nil {
+		return UpsertResult{}, err
+	}
 	if res, guarded, gErr := guardProtected(p, existing); guarded {
 		return res, gErr
 	}
@@ -439,6 +461,9 @@ func (s *Store) Delete(scope, key string, hard bool, device, harness, sessionID,
 
 	if hard {
 		if err := insertRevisionTx(tx, existing.ID, existing.Scope, existing.Key, existing.Revision+1, existing.Kind, existing.Tier, "deleted", existing.Summary, existing.Body, "human", device, harness, sessionID, cmp.Or(reason, "hard_delete"), now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM memory_evidence WHERE memory_id = ?", existing.ID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec("DELETE FROM curation_jobs WHERE memory_id = ?", existing.ID); err != nil {

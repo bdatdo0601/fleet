@@ -49,7 +49,7 @@ func codeModeToolSpecs() []ToolSpec {
 				"code":        strProp("Python or TypeScript code to execute. In Python, the final expression (or RESULT variable) is returned; in TypeScript, use await and return ..."),
 				"lang":        strProp("Execution language: python (default) or ts"),
 				"workdir":     strProp("Relative working directory inside /work (default .)"),
-				"timeout_sec": intProp("Execution timeout in seconds (default 60, max 300; paused automatically while waiting on human approvals)"),
+				"timeout_sec": intProp("Script execution timeout in seconds (default 60, max 300; paused while waiting on bridged tool calls and human approvals, capped at 15m wall clock)"),
 				"reason":      strProp("Plain-English 1-sentence intention explaining what this script does and why (shown on approval cards)"),
 			}, "code"),
 		),
@@ -72,7 +72,7 @@ func buildCodeModePromptSectionForTurn(cfg Config, mode string, disableHostTools
 		hostNs = ""
 	}
 	fmt.Fprintf(&b, "- Namespaces: `fleet.*`, `vault.*`, %s`sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `action_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, `tools.<name>(...)`. Hot-reloads apply next line.\n", hostNs)
-	fmt.Fprintf(&b, "- Combine discovery, reads, processing, and UI in one `code_exec` (`tools.parallel` Py sync/`RESULT`; `Promise.all` TS `return`; <= 3 rounds; HITL %ds; include `reason`).\n",
+	fmt.Fprintf(&b, "- Batch discovery, reads, and UI in one `code_exec` (`tools.parallel` Py/`RESULT`; `Promise.all` TS/`return`; `session.*` commits on exit 0; 15m wall cap; <=3 rounds; HITL %ds; include `reason`).\n",
 		normalizeSandboxConfig(cfg.Sandbox).CodeApprovalTimeoutSec)
 	return b.String()
 }
@@ -201,7 +201,9 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 		runnerScript = buildTypeScriptRunnerScript("./.fleet_code_shim_"+tag+".ts", code)
 	}
 
-	timerCtx, timer := newPausableTimer(ctx, time.Duration(timeoutSec)*time.Second)
+	wallCtx, wallCancel := context.WithTimeout(ctx, maxCodeExecWallClock)
+	defer wallCancel()
+	timerCtx, timer := newPausableTimer(wallCtx, time.Duration(timeoutSec)*time.Second)
 	defer timer.Close()
 
 	var bridge *codeToolBridge
@@ -225,6 +227,7 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 		Ephemeral:       untrusted,
 		Reason:          strArg(args, "reason"),
 		ExternalTimeout: true,
+		OnStart:         e.stepCleanupStartHook(tctx),
 	}
 	res, err := e.sandbox.ExecWithBridge(timerCtx, tctx.Config.Sandbox, tctx.ChannelID, req, func(bridgeCtx context.Context, gatewayIP, workDir string) ([]string, func(), error) {
 		b, bErr := startCodeToolBridge(bridgeCtx, e, gatewayIP, timer, tctx)
@@ -254,8 +257,15 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
+	e.commitCodeSessionIfClean(timerCtx, bridge, res.ExitCode, tctx)
 	durMs := time.Since(started).Milliseconds()
 	return e.buildCodeExecResult(tctx, lang, code, res, durMs, bridge, capturedWorkDir, capturedEnv), nil
+}
+
+func (e *Engine) commitCodeSessionIfClean(timerCtx context.Context, bridge *codeToolBridge, exitCode int, tctx *toolExecContext) {
+	if bridge != nil && timerCtx.Err() == nil && exitCode == 0 {
+		e.warnErr("commit code session data failed", bridge.CommitSessionDraft(), "channel_id", tctx.ChannelID, "topic_id", tctx.TopicID)
+	}
 }
 
 func (b *codeToolBridge) URL() string {

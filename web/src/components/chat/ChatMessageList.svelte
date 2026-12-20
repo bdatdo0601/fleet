@@ -20,6 +20,7 @@
   import ChatMessageBubble from './ChatMessageBubble.svelte';
   import ChatTopicPopover from './ChatTopicPopover.svelte';
   import ChatWorkTimeline from './ChatWorkTimeline.svelte';
+  import CompactionDivider from './CompactionDivider.svelte';
 
   type ScrollFollowController = ReturnType<typeof createChatScrollFollow>;
 
@@ -174,7 +175,7 @@
       {:else if mergedMessages.length === 0 && s.pendingApprovals.length === 0}
         <EmptyState>
           {s.cfgView.configured
-            ? `Short-term thread in #${s.activeChannel} is empty. New Chat clears this thread while keeping long-term Observations, Reflections, and Fleet Memory.`
+            ? `Short-term thread in #${s.activeChannel} is empty. New Chat clears this thread while keeping Unified Fleet Memory.`
             : 'Configure your OpenRouter API key in Settings to start chatting.'}
         </EmptyState>
       {/if}
@@ -184,6 +185,9 @@
           ? 'hidden'
           : 'max-w-[960px] w-full min-w-0 mx-auto flex flex-col gap-[3px]'}
       >
+        {#if s.focusedTopicID}
+          <CompactionDivider topicId={s.focusedTopicID} />
+        {/if}
         {#each mergedMessages as m, i (messageDOMKey(m, i))}
           {@const domKey = messageDOMKey(m, i)}
           {@const prev = i > 0 ? mergedMessages[i - 1] : null}

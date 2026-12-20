@@ -110,7 +110,11 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 		skills, _ = v.ListSkills()
 	}
 	if e.deps != nil {
-		fleetCtx, _ = e.deps.MemoryContext("", "lighthouse")
+		if v2, ok := e.deps.(MemoryV2Deps); ok {
+			fleetCtx, _ = v2.MemoryAssistantContext(ch.ID)
+		} else {
+			fleetCtx, _ = e.deps.MemoryContext("", "lighthouse")
+		}
 	}
 	cfg := e.Config()
 	cfg.MCPServers = e.effectiveMCPServersForConfig(cfg)
@@ -135,9 +139,6 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 	sysStatic.WriteString(e.buildInstalledPluginsPromptSection())
 	if calSection := buildGoogleCalendarGuidanceSection(cfg); calSection != "" {
 		sysStatic.WriteString(calSection)
-	}
-	if memSection := buildFleetMemoryPromptSection(fleetCtx, e.deps != nil); memSection != "" {
-		sysStatic.WriteString(memSection)
 	}
 	var lh LighthouseWorkerStatus
 	if e.deps != nil {
@@ -175,7 +176,14 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 	sysStatic.WriteString(buildGenerativeUIPromptSection())
 	sysStatic.WriteString(buildLocationPromptSection())
 
-	memPrefix := buildVaultMemPrefix(v)
+	var memParts []string
+	if memSection := strings.TrimSpace(buildFleetMemoryPromptSection(fleetCtx, e.deps != nil)); memSection != "" {
+		memParts = append(memParts, memSection)
+	}
+	if wikiPrefix := strings.TrimSpace(buildVaultMemPrefix(v)); wikiPrefix != "" {
+		memParts = append(memParts, wikiPrefix)
+	}
+	memPrefix := strings.Join(memParts, "\n\n")
 
 	parts := []PromptPart{{Type: "text", Text: sysStatic.String()}}
 	if memPrefix != "" {

@@ -66,6 +66,8 @@
   let backend = $state("auto");
   let policy = $state("");
   let strategy = $state("");
+  let role = $state("");
+  let availableRoles = $state<Array<{ slug: string; name: string; source: string }>>([]);
   let repoPath = $state(untrack(() => initial?.repo_path || ""));
   let name = $state("");
   let prompt = $state(untrack(() => initial?.prompt || ""));
@@ -89,6 +91,31 @@
             ? [devicePool[0]]
             : [];
     appStore.editing = Boolean(prompt.trim() || repoPath.trim() || name.trim());
+  });
+
+  $effect(() => {
+    const repo = repoPath.trim();
+    const qs = repo ? `?repo=${encodeURIComponent(repo)}` : "";
+    const ac = new AbortController();
+
+    void api<{ roles?: Array<{ slug: string; name: string; source: string }> }>(
+      "GET",
+      `/v1/assistant/roles${qs}`,
+      undefined,
+      { signal: ac.signal },
+    )
+      .then((res) => {
+        if (!ac.signal.aborted) {
+          availableRoles = res.roles || [];
+        }
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) {
+          availableRoles = [];
+        }
+      });
+
+    return () => ac.abort();
   });
 
   const effectiveDevices = $derived(selectedDevices.length > 0 ? selectedDevices : defaultDevices);
@@ -131,7 +158,7 @@
     errorVal = null;
 
     try {
-      const res = await api<SpawnSessionResponse>("POST", "/v1/sessions/spawn", {
+      const base = {
         source: "ui",
         harness,
         backend,
@@ -141,7 +168,12 @@
         policy,
         repo_path: repoPath.trim(),
         prompt: prompt.trim(),
-      });
+      };
+
+      const trimmedRole = role.trim();
+      const spawnPayload = trimmedRole ? { ...base, role: trimmedRole } : base;
+
+      const res = await api<SpawnSessionResponse>("POST", "/v1/sessions/spawn", spawnPayload);
 
       appStore.toast(`Spawned ${res.harness}:${res.backend} session ${res.session_name} on ${res.target_device}`, "ok");
 
@@ -239,6 +271,17 @@
           bind:value={name}
           oninput={markEditing}
         />
+      {/snippet}
+    </Field>
+
+    <Field label="Agent Role (optional)">
+      {#snippet children(controlId)}
+        <select id={controlId} bind:value={role}>
+          <option value="">None (default instructions)</option>
+          {#each availableRoles as r (r.slug)}
+            <option value={r.slug}>{`${r.name} (${r.source})`}</option>
+          {/each}
+        </select>
       {/snippet}
     </Field>
 

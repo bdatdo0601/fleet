@@ -113,6 +113,12 @@ func registerSessionRoutes(
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
+		if role := strings.TrimSpace(req.Role); role != "" {
+			if req.Meta == nil {
+				req.Meta = make(map[string]string)
+			}
+			req.Meta["role"] = role
+		}
 		res, err := fleet.SpawnAgent(r.Context(), caller, req)
 		if err != nil {
 			return err

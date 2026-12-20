@@ -91,6 +91,7 @@ func registerMemoryRoutes(
 	registerMemoryProposalRoutes(mux, fleet, route)
 	registerMemoryCuratorRoutes(mux, fleet, route)
 	registerMemoryEmbedRoutes(mux, fleet, route)
+	registerMemoryV2Routes(mux, fleet, route)
 }
 
 func handleMemorySearch(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
@@ -105,15 +106,21 @@ func handleMemorySearch(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 				return err
 			}
 		}
+		includeSuppressed := core.IsAdmin(c) && queryBool(r, "include_suppressed")
+		if strings.EqualFold(strings.TrimSpace(q.Get("status")), "suppressed") && !core.IsAdmin(c) {
+			writeJSON(w, http.StatusOK, map[string]any{"memories": []memory.Item{}})
+			return nil
+		}
 		items, err := fleet.Memory.Search(memory.SearchFilter{
-			Query:           q.Get("q"),
-			Scope:           q.Get("scope"),
-			Scopes:          scopes,
-			Kind:            q.Get("kind"),
-			Tier:            q.Get("tier"),
-			Status:          q.Get("status"),
-			IncludeArchived: queryBool(r, "include_archived"),
-			Limit:           queryInt(r, "limit"),
+			Query:             q.Get("q"),
+			Scope:             q.Get("scope"),
+			Scopes:            scopes,
+			Kind:              q.Get("kind"),
+			Tier:              q.Get("tier"),
+			Status:            q.Get("status"),
+			IncludeArchived:   queryBool(r, "include_archived"),
+			IncludeSuppressed: includeSuppressed,
+			Limit:             queryInt(r, "limit"),
 		})
 		if err != nil {
 			return err
@@ -136,6 +143,14 @@ func handleMemorySearch(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 func handleMemoryContext(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		q := r.URL.Query()
+		if strings.EqualFold(strings.TrimSpace(q.Get("mode")), "assistant") {
+			ctxRes, err := fleet.Memory.RenderAssistantContext(q.Get("channel"))
+			if err != nil {
+				return err
+			}
+			writeJSON(w, http.StatusOK, ctxRes)
+			return nil
+		}
 		dev := c.Name
 		if core.IsAdmin(c) {
 			dev = cmp.Or(q.Get("device"), c.Name)

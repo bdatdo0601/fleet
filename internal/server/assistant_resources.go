@@ -182,29 +182,7 @@ func registerAssistantVaultRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"files": files})
 		return nil
 	}))
-	mux.HandleFunc("POST /v1/assistant/memory/observe", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		var req struct {
-			Channel string `json:"channel"`
-			Reflect bool   `json:"reflect"`
-		}
-		if err := readJSONBody(w, r, &req); err != nil {
-			return err
-		}
-		if req.Reflect {
-			txt, err := eng.RunReflector(r.Context())
-			if err != nil {
-				return err
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"reflected": true, "reflections": txt})
-			return nil
-		}
-		res, err := eng.RunObserver(r.Context(), req.Channel)
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, res)
-		return nil
-	}))
+	registerAssistantMemoryV2Routes(mux, eng, route)
 	registerAssistantVaultGitRoutes(mux, eng, route)
 }
 
