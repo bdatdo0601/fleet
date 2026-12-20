@@ -134,14 +134,8 @@ func NormalizeConfig(cfg Config) Config {
 	if len(cfg.AutoWriteDirs) == 0 {
 		cfg.AutoWriteDirs = append([]string(nil), def.AutoWriteDirs...)
 	}
-	if cfg.ObserverThresholdTokens <= 0 {
-		cfg.ObserverThresholdTokens = def.ObserverThresholdTokens
-	}
 	if cfg.ObserverIdleMinutes < 0 {
 		cfg.ObserverIdleMinutes = 0
-	}
-	if cfg.ReflectorThresholdBytes <= 0 {
-		cfg.ReflectorThresholdBytes = def.ReflectorThresholdBytes
 	}
 	if cfg.WidgetActionTTLMinutes != nil {
 		clamped := min(max(*cfg.WidgetActionTTLMinutes, 0), MaxWidgetActionTTLMinutes)
@@ -156,7 +150,6 @@ func NormalizeConfig(cfg Config) Config {
 	}
 	cfg.Models.Extraction = upgradeLegacyModel(cfg.Models.Extraction, def.Models.Extraction)
 	cfg.Models.Observer = upgradeLegacyModel(cfg.Models.Observer, def.Models.Observer)
-	cfg.Models.Reflector = upgradeLegacyModel(cfg.Models.Reflector, def.Models.Reflector)
 	if strings.TrimSpace(cfg.Models.UI) != "" {
 		cfg.Models.UI = upgradeLegacyModel(cfg.Models.UI, "")
 	} else {

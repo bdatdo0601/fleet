@@ -70,9 +70,7 @@ export interface AssistantConfig {
   effective_vault_path?: string;
   auto_write_dirs?: string[];
   git_auto_commit?: boolean;
-  observer_threshold_tokens?: number;
   observer_idle_minutes?: number;
-  reflector_threshold_bytes?: number;
   models?: {
     default_chat?: string;
     fast?: string;
@@ -80,7 +78,6 @@ export interface AssistantConfig {
     decision?: string;
     extraction?: string;
     observer?: string;
-    reflector?: string;
     ui?: string;
   };
   routing?: {
@@ -209,7 +206,6 @@ export interface SettingsFormState {
   extractionModel: string;
   observerModel: string;
   uiModel: string;
-  observerThresholdTokens: string;
   observerIdleMinutes: string;
   routingMode: string;
   grantMaxTurns: string;

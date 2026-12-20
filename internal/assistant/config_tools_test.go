@@ -18,7 +18,6 @@ func TestNormalizeConfigUpgradesLegacyModelSlots(t *testing.T) {
 	cfg.Models.Fast = "openai/gpt-5-nano"
 	cfg.Models.Frontier = "anthropic/claude-sonnet-4.6"
 	cfg.Models.Observer = "deepseek/deepseek-chat"
-	cfg.Models.Reflector = "openai/gpt-6-astra"
 
 	got := NormalizeConfig(cfg)
 	if got.Models.DefaultChat != "anthropic/claude-haiku-5.5" {
@@ -30,8 +29,8 @@ func TestNormalizeConfigUpgradesLegacyModelSlots(t *testing.T) {
 	if got.Models.Frontier != "anthropic/claude-sonnet-5.5" {
 		t.Fatalf("expected frontier upgraded, got %q", got.Models.Frontier)
 	}
-	if got.Models.Observer != "deepseek/deepseek-v4.1-flash-1017" || got.Models.Reflector != "openai/gpt-6.2-astra" {
-		t.Fatalf("expected observer/reflector upgraded, got observer=%q reflector=%q", got.Models.Observer, got.Models.Reflector)
+	if got.Models.Observer != "deepseek/deepseek-v4.1-flash-1017" {
+		t.Fatalf("expected observer upgraded, got observer=%q", got.Models.Observer)
 	}
 }
 

@@ -23,7 +23,6 @@ type assistantSetupFlags struct {
 	routingMode           string
 	decisionModel         string
 	observerModel         string
-	observerThreshold     int
 	observerIdle          int
 	observerIdleSet       bool
 	zdr                   bool
@@ -196,10 +195,6 @@ func applyAssistantSetupFlags(cfg *assistant.Config, opts assistantSetupFlags, c
 func applyObserverSetupFlags(cfg *assistant.Config, opts assistantSetupFlags) {
 	if opts.observerModel != "" {
 		cfg.Models.Observer = opts.observerModel
-		cfg.Models.Reflector = opts.observerModel
-	}
-	if opts.observerThreshold > 0 {
-		cfg.ObserverThresholdTokens = opts.observerThreshold
 	}
 	if opts.observerIdleSet {
 		cfg.ObserverIdleMinutes = max(0, opts.observerIdle)
@@ -385,9 +380,8 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 	fs.StringVar(&opts.frontierModel, "frontier-model", "", "frontier escalation model slug")
 	fs.StringVar(&opts.routingMode, "routing-mode", "", "auto frontier routing mode (hybrid|gate|auto|off)")
 	fs.StringVar(&opts.decisionModel, "decision-model", "", "decision model slug")
-	fs.StringVar(&opts.observerModel, "observer-model", "", "observer/reflector model slug")
-	fs.IntVar(&opts.observerThreshold, "observer-threshold-tokens", 0, "unobserved token threshold before auto-observing")
-	fs.IntVar(&opts.observerIdle, "observer-idle-minutes", 0, "idle minutes before background Observer flushes unobserved messages (0 disables)")
+	fs.StringVar(&opts.observerModel, "observer-model", "", "background memory extraction and compaction model slug")
+	fs.IntVar(&opts.observerIdle, "observer-idle-minutes", 0, "idle minutes before background memory extraction flush (0 disables)")
 	fs.BoolVar(&opts.zdr, "zdr", true, "enforce OpenRouter Zero Data Retention")
 	fs.BoolVar(&opts.enable, "enable", true, "enable assistant background scheduler")
 	fs.BoolVar(&opts.autoApprove, "auto-approve", false, "bypass HITL approvals for all tools and frontier escalations")
@@ -487,30 +481,28 @@ func submitAssistantSetup(opts assistantSetupFlags, noTest bool, cio *IO) error 
 		return err
 	}
 	req := map[string]any{
-		"enabled":                   cfg.Enabled,
-		"base_url":                  cfg.BaseURL,
-		"api_key":                   cfg.APIKey,
-		"api_key_op_ref":            cfg.APIKeyOPRef,
-		"clear_api_key":             cfg.APIKey == "" && cfg.APIKeyOPRef != "",
-		"zdr":                       cfg.ZDR,
-		"auto_approve":              cfg.AutoApprove,
-		"data_collection":           cfg.DataCollection,
-		"vault_path":                cfg.VaultPath,
-		"auto_write_dirs":           cfg.AutoWriteDirs,
-		"git_auto_commit":           cfg.GitAutoCommit,
-		"observer_threshold_tokens": cfg.ObserverThresholdTokens,
-		"observer_idle_minutes":     cfg.ObserverIdleMinutes,
-		"reflector_threshold_bytes": cfg.ReflectorThresholdBytes,
-		"models":                    cfg.Models,
-		"local_llm":                 cfg.LocalLLM,
-		"embeddings":                cfg.Embeddings,
-		"transcribe":                cfg.Transcribe,
-		"routing":                   cfg.Routing,
-		"notifications":             cfg.Notifications,
-		"discord":                   cfg.Discord,
-		"sandbox":                   cfg.Sandbox,
-		"host_access":               cfg.HostAccess,
-		"test":                      !noTest && (cfg.APIKey != "" || cfg.APIKeyOPRef != ""),
+		"enabled":               cfg.Enabled,
+		"base_url":              cfg.BaseURL,
+		"api_key":               cfg.APIKey,
+		"api_key_op_ref":        cfg.APIKeyOPRef,
+		"clear_api_key":         cfg.APIKey == "" && cfg.APIKeyOPRef != "",
+		"zdr":                   cfg.ZDR,
+		"auto_approve":          cfg.AutoApprove,
+		"data_collection":       cfg.DataCollection,
+		"vault_path":            cfg.VaultPath,
+		"auto_write_dirs":       cfg.AutoWriteDirs,
+		"git_auto_commit":       cfg.GitAutoCommit,
+		"observer_idle_minutes": cfg.ObserverIdleMinutes,
+		"models":                cfg.Models,
+		"local_llm":             cfg.LocalLLM,
+		"embeddings":            cfg.Embeddings,
+		"transcribe":            cfg.Transcribe,
+		"routing":               cfg.Routing,
+		"notifications":         cfg.Notifications,
+		"discord":               cfg.Discord,
+		"sandbox":               cfg.Sandbox,
+		"host_access":           cfg.HostAccess,
+		"test":                  !noTest && (cfg.APIKey != "" || cfg.APIKeyOPRef != ""),
 	}
 	var out struct {
 		Config assistant.ConfigView `json:"config"`

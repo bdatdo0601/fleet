@@ -102,6 +102,7 @@ func migrateMemoryV5Schema(db *sql.DB) error {
 	if _, err := db.Exec(memoryV5Schema); err != nil {
 		return fmt.Errorf("apply memory v5 schema: %w", err)
 	}
+	_, _ = db.Exec(`DROP INDEX IF EXISTS idx_assistant_messages_unobserved`)
 	// Backfill FTS once if assistant_messages has rows and FTS index is empty.
 	var msgCount, ftsCount int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM assistant_messages`).Scan(&msgCount); err == nil && msgCount > 0 {

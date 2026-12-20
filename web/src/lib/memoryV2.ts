@@ -83,13 +83,13 @@ export interface RecallHit {
   created_at: string;
 }
 
-export interface BulkActionResponse {
+interface BulkActionResponse {
   succeeded: number;
   failed: number;
   errors?: string[];
 }
 
-export interface ConflictDetails {
+interface ConflictDetails {
   currentRevision: number | null;
   message: string;
 }

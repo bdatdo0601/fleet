@@ -23,7 +23,6 @@ type ModelUpdate struct {
 	Fast        *string
 	Frontier    *string
 	Observer    *string
-	Reflector   *string
 	UI          *string
 	Decision    *string
 	Extraction  *string
@@ -31,25 +30,23 @@ type ModelUpdate struct {
 }
 
 var allowedConfigPatchKeys = map[string]bool{
-	"enabled":                   true,
-	"zdr":                       true,
-	"data_collection":           true,
-	"auto_write_dirs":           true,
-	"git_auto_commit":           true,
-	"observer_threshold_tokens": true,
-	"observer_idle_minutes":     true,
-	"reflector_threshold_bytes": true,
-	"models":                    true,
-	"local_llm":                 true,
-	"embeddings":                true,
-	"transcribe":                true,
-	"routing":                   true,
-	"topics":                    true,
-	"events":                    true,
-	"notifications":             true,
-	"discord":                   true,
-	"sandbox":                   true,
-	"hitl":                      true,
+	"enabled":               true,
+	"zdr":                   true,
+	"data_collection":       true,
+	"auto_write_dirs":       true,
+	"git_auto_commit":       true,
+	"observer_idle_minutes": true,
+	"models":                true,
+	"local_llm":             true,
+	"embeddings":            true,
+	"transcribe":            true,
+	"routing":               true,
+	"topics":                true,
+	"events":                true,
+	"notifications":         true,
+	"discord":               true,
+	"sandbox":               true,
+	"hitl":                  true,
 }
 
 type preparedConfigPatch struct {
@@ -300,7 +297,7 @@ func normalizeModelsPatch(cur Config, patch map[string]any, localEnabled bool) (
 	var probeModels []string
 	var probeDecision string
 	var probeExtraction string
-	chatSlots := []string{"default_chat", "fast", "frontier", "observer", "reflector"}
+	chatSlots := []string{"default_chat", "fast", "frontier", "observer"}
 	for _, slot := range chatSlots {
 		rawVal, exists := mp[slot]
 		if !exists {
@@ -758,9 +755,6 @@ func (e *Engine) UpdateModels(ctx context.Context, upd ModelUpdate, verify bool)
 	}
 	if upd.Observer != nil {
 		models["observer"] = *upd.Observer
-	}
-	if upd.Reflector != nil {
-		models["reflector"] = *upd.Reflector
 	}
 	if upd.UI != nil {
 		models["ui"] = *upd.UI

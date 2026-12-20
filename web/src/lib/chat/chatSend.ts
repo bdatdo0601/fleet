@@ -47,7 +47,7 @@ export { buildChannelStreamController } from './chatStreamController';
 
 export { callWidgetMCPToolAction, retryFrontierAction };
 
-export interface ChatSendHooks {
+interface ChatSendHooks {
   getTopicByID: () => ReadonlyMap<string, TopicRecord>;
   clearComposerAfterSend: (expected?: ComposerDraftState) => void;
   clearComposerReplyAndInput: () => void;

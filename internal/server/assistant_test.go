@@ -1009,12 +1009,11 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 	defer eng.Stop()
 
 	cfgReq := map[string]any{
-		"enabled":                   true,
-		"base_url":                  mockLLM.URL,
-		"api_key":                   "sk-or-test",
-		"observer_threshold_tokens": 2500,
-		"observer_idle_minutes":     20,
-		"git_auto_commit":           false,
+		"enabled":               true,
+		"base_url":              mockLLM.URL,
+		"api_key":               "sk-or-test",
+		"observer_idle_minutes": 20,
+		"git_auto_commit":       false,
 	}
 	var cfgResp struct {
 		Config assistant.ConfigView `json:"config"`
@@ -1022,8 +1021,8 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/assistant/config", cfgReq, 5*time.Second, nil, &cfgResp); err != nil {
 		t.Fatalf("POST /v1/assistant/config failed: %v", err)
 	}
-	if cfgResp.Config.ObserverThresholdTokens != 2500 || cfgResp.Config.ObserverIdleMinutes != 20 {
-		t.Fatalf("expected observer_threshold_tokens=2500 observer_idle_minutes=20, got %+v", cfgResp.Config)
+	if cfgResp.Config.ObserverIdleMinutes != 20 {
+		t.Fatalf("expected observer_idle_minutes=20, got %+v", cfgResp.Config)
 	}
 
 	// Send one chat turn, wait for assistant reply, then reset with clear_history=true.

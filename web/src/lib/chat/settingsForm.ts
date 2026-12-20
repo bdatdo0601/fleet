@@ -36,7 +36,6 @@ function buildModelFormFields(cfg: AssistantConfig) {
     extractionModel: models.extraction || '',
     observerModel: models.observer || '',
     uiModel: models.ui || '',
-    observerThresholdTokens: String(cfg.observer_threshold_tokens ?? 3000),
     observerIdleMinutes: String(cfg.observer_idle_minutes ?? 30),
   };
 }

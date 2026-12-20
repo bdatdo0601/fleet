@@ -447,7 +447,7 @@ func shouldRetryLengthTruncation(ctx context.Context, err error, maxTokens int) 
 	return errors.As(err, &truncErr) && truncErr.finishReason == "length"
 }
 
-// CompleteText performs a non-streaming completion for Observer, Reflector, or connectivity checks.
+// CompleteText performs a non-streaming completion for background memory extraction, compaction, or connectivity checks.
 func (c *Client) CompleteText(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int) (string, error) {
 	return c.completeText(ctx, cfg, model, sysPrompt, userPrompt, maxTokens, false, nil)
 }
