@@ -499,7 +499,7 @@ func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
 
-	opsCh, err := eng.store.GetChannel("work")
+	opsCh, err := eng.store.UpsertChannel("work", "#work", "Work", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -525,7 +525,7 @@ func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
 	}
 
 	// suggest turn marks needs_user=true; quiet_prep never sets needs_user.
-	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), *opsCh, "model", "DM needs your reply.", StreamUsage{}, []WidgetPayload{{
+	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), opsCh, "model", "DM needs your reply.", StreamUsage{}, []WidgetPayload{{
 		Kind: "choices",
 		Data: map[string]any{"choices": []any{map[string]any{"label": "Draft reply", "value": "Draft reply"}}},
 	}}, turnOptions{
@@ -535,7 +535,7 @@ func TestTopicNeedsUserLifecycleBriefingRollupAndArchiveGuard(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), *opsCh, "model", "Checked logs.", StreamUsage{}, nil, turnOptions{
+	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), opsCh, "model", "Checked logs.", StreamUsage{}, nil, turnOptions{
 		TopicID:           quietTop.ID,
 		TriggerSource:     "event_batch",
 		ProactiveDecision: "quiet_prep",
@@ -762,7 +762,7 @@ func TestUnifiedAgentTransitionTopicMatchingAndTriage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opsCh, _ := eng.store.GetChannel("work")
+	opsCh, _ := eng.store.UpsertChannel("work", "#work", "Work", "")
 	opsTop, err := eng.store.CreateTopic(Topic{
 		ChannelID:    opsCh.ID,
 		ContextEpoch: opsCh.ContextEpoch,
@@ -1711,7 +1711,7 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ch, _ := eng.store.GetChannel("work")
+	ch, _ := eng.store.GetChannel("general")
 	top, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "PR #55", Status: TopicStatusOngoing})
 	topID = top.ID
 	_ = eng.store.UpsertTopicBinding(TopicBinding{
@@ -1722,18 +1722,18 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 	})
 
 	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-	if _, err := eng.recordOpenDigest(t.Context(), "work", "github:org/repo#55", "Trusted CI failed", "", "github", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:org/repo#55", "Trusted CI failed", "", "github", []events.Event{{
 		ID: 1601, Type: "github.ci.failed", Severity: "error", Source: "trusted-ci", Subject: "github:org/repo#55", Title: "Trusted CI failed",
 	}}, "error"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.recordOpenDigest(t.Context(), "work", "slack:work:C55:55.1", "Trusted Slack mention", "", "slack", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "slack:work:C55:55.1", "Trusted Slack mention", "", "slack", []events.Event{{
 		ID: 1602, Type: "slack.mention", Severity: "warn", Source: "trusted-ci", Subject: "slack:work:C55:55.1", Title: "Trusted Slack mention",
 		Payload: makeConvPayload("slack", "work", "C55", "channel", "55.1", "55.1", "55.1", "mention", map[string]any{"is_mention": true}),
 	}}, "warn"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.recordOpenDigest(t.Context(), "work", "github:org/repo#55-untrusted", "Untrusted comment", "", "github", []events.Event{{
+	if _, err := eng.recordOpenDigest(t.Context(), "general", "github:org/repo#55-untrusted", "Untrusted comment", "", "github", []events.Event{{
 		ID: 1603, Type: "github.pr.comment", Severity: "info", Source: "github:webhook", Subject: "github:org/repo#55", Title: "Untrusted comment",
 	}}, "info"); err != nil {
 		t.Fatal(err)

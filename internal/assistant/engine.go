@@ -256,6 +256,9 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 	}
 	e.llm.acquireLocal = e.acquireLocalCompute
 	e.llm.onCall = e.recordInferenceCall
+	if store.IsChannelDeleted("work") && cfg.Discord.Channels["work"] != "" {
+		_ = e.removeDeletedChannelConfig("work")
+	}
 	return e, nil
 }
 

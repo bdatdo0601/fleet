@@ -6,8 +6,7 @@ tags: [routing, digest, triage, briefing, notifications, timers, topics, alertin
 # Channels, Single-Path Digest -> Triage -> Briefing & Alerting Playbook
 
 ## 1. Channel Discipline & Single-Path Pipeline
-- `#general`: personal assistant chat, errands, `bdatdo0601/fleet` / lighthouse ops, and urgent escalations; call `escalate_to_general` ONLY when prompt user action or urgent awareness is needed.
-- `#work`: PurpleFish Slack triage, `iron-fillet` PRs/issues, and work coding sessions (1 topic per thread/PR).
+- `#general`: default assistant channel for conversations, work/Slack/PR triage, `bdatdo0601/fleet` / lighthouse ops, coding sessions (1 topic per thread/PR), and urgent escalations; call `escalate_to_general` ONLY when prompt user action or urgent awareness is needed from background runs or secondary channels.
 - `#events`: zero-token raw ingest log (never needs replies).
 - **Single-Path Architecture (`Event -> Digest -> Triage -> Briefing`):**
   - Every `signal` event (plus `audit` events when `ingest_audit_events=true`) collects into a bounded, sealable `assistant_digests` packet grouped by `trace_key` (fallback `category + subject`) using visible Settle Tiers.
@@ -15,7 +14,7 @@ tags: [routing, digest, triage, briefing, notifications, timers, topics, alertin
 
 ## 2. Interacting with Digests & Briefings (`fleet_digest_list` / `fleet_digest_act`)
 - Use `fleet_digest_list(packet_state=..., outcome=...)` to inspect Digest packets (`collecting`, `triaging`, `deferred`, `triaged`).
-- Use `fleet_digest_act(action="done"|"snooze"|"open_thread"|"investigate"|"add_rule"|"re_triage", id=..., channel_id="general"|"work", note="...", hours=...)` to act on Briefing items or force re-triage of a Digest packet.
+- Use `fleet_digest_act(action="done"|"snooze"|"open_thread"|"investigate"|"add_rule"|"re_triage", id=..., channel_id="general", note="...", hours=...)` to act on Briefing items or force re-triage of a Digest packet.
 
 ## 3. Visible Triage Rules, Provenance Traces & Self-Configuration
 - **Why was an event surfaced, silenced, or approval-gated?** Call `fleet_events_trace(event_id=..., digest_id=..., approval_id=...)` to inspect the full `assistant_event_decisions` timeline (`ingestion -> digest -> triage -> hitl -> notify`), rule ID, trust verdict, and HITL effect class.

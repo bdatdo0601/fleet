@@ -1515,6 +1515,9 @@ func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := eng.Store().UpsertChannel("work", "#work", "Work", ""); err != nil {
+		t.Fatal(err)
+	}
 	top, err := eng.Store().CreateTopic(assistant.Topic{
 		ChannelID:    "work",
 		ContextEpoch: 1,
@@ -1601,7 +1604,7 @@ func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
 
 	seedTestSession(t, f, "laptop", "codex", "att1", "waiting_permission")
 	top, err := eng.Store().CreateTopic(assistant.Topic{
-		ChannelID:    "work",
+		ChannelID:    "general",
 		ContextEpoch: 1,
 		Title:        "Slack alert",
 		Status:       assistant.TopicStatusOngoing,
@@ -2452,7 +2455,11 @@ func TestDigestPacketsAndBriefingHTTPRoutes(t *testing.T) {
 
 func TestAssistantEscalateBusEventHTTPRoute(t *testing.T) {
 	t.Parallel()
-	f, _, _, srv, _ := setupTestAssistantServer(t)
+	f, eng, _, srv, _ := setupTestAssistantServer(t)
+
+	if _, err := eng.Store().UpsertChannel("work", "#work", "Work", ""); err != nil {
+		t.Fatal(err)
+	}
 
 	ev, created, err := f.Events.Publish(events.Event{
 		Type:     "infra.alert",

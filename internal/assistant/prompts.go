@@ -36,7 +36,7 @@ func (e *Engine) formatChannelsPromptLine() string {
 			return "- Channels: " + strings.Join(parts, ", ") + " (`#events` is raw feed, no reply; see `fleet-ops-routing` for roles).\n"
 		}
 	}
-	return "- Channels: `#general`, `#work`, `#events` (`#events` is raw feed, no reply; see `fleet-ops-routing` for roles).\n"
+	return "- Channels: `#general`, `#events` (`#events` is raw feed, no reply; see `fleet-ops-routing` for roles).\n"
 }
 
 func writeSkillsCatalogSection(b *strings.Builder, cfg Config, skills []Skill) {

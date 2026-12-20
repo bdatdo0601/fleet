@@ -98,7 +98,7 @@ func TestAcyclicSchedulerStreamAndChannelRetirement(t *testing.T) {
 		}},
 	})
 
-	// Seeded channels contain only general, work, events.
+	// Seeded channels contain only general and events.
 	channels, err := eng.store.ListChannels()
 	if err != nil {
 		t.Fatal(err)
@@ -107,8 +107,8 @@ func TestAcyclicSchedulerStreamAndChannelRetirement(t *testing.T) {
 	for _, ch := range channels {
 		ids = append(ids, ch.ID)
 	}
-	if !slices.Equal(ids, []string{"general", "work", "events"}) {
-		t.Fatalf("expected retired #fleet-ops and #briefing; got channels %v", ids)
+	if !slices.Equal(ids, []string{"general", "events"}) {
+		t.Fatalf("expected only general and events default channels; got %v", ids)
 	}
 
 	// Non-noise warning routes to Digest packet store instead of #fleet-ops.
@@ -393,21 +393,25 @@ func TestEscalateBusEvent(t *testing.T) {
 		t.Fatal("expected error when escalating nonexistent event")
 	}
 
-	res, err := eng.EscalateBusEvent(t.Context(), ev.ID, "work", "Check if PR needs rebasing")
+	// Escalating to a custom channel succeeds when that channel exists.
+	if _, err := eng.store.UpsertChannel("ops-custom", "#ops-custom", "Custom ops", ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.EscalateBusEvent(t.Context(), ev.ID, "ops-custom", "Check if PR needs rebasing")
 	if err != nil {
 		t.Fatalf("EscalateBusEvent failed: %v", err)
 	}
-	if res["channel_id"] != "work" {
-		t.Fatalf("expected escalated channel work, got %+v", res)
+	if res["channel_id"] != "ops-custom" {
+		t.Fatalf("expected escalated channel ops-custom, got %+v", res)
 	}
 	topicID, _ := res["topic_id"].(string)
 	if topicID == "" {
 		t.Fatalf("expected non-empty topic_id, got %+v", res)
 	}
 
-	msgs, err := eng.store.ListMessagesByTopic("work", topicID, 10)
+	msgs, err := eng.store.ListMessagesByTopic("ops-custom", topicID, 10)
 	if err != nil || len(msgs) == 0 {
-		t.Fatalf("expected escalated message in #work topic %s, got %+v (%v)", topicID, msgs, err)
+		t.Fatalf("expected escalated message in #ops-custom topic %s, got %+v (%v)", topicID, msgs, err)
 	}
 	content := msgs[len(msgs)-1].Content
 	if !strings.Contains(content, "[Escalated from Event Stream]") || !strings.Contains(content, "Check if PR needs rebasing") {
@@ -648,5 +652,112 @@ func TestEventRouterDrainsMoreThan128EventsWhileHandlerBlocks(t *testing.T) {
 	case <-waitDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for runEventRouter and worker to exit on ctx cancellation")
+	}
+}
+
+func TestConsolidateWorkChannelMigrationAndFallback(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "assistant.db")
+	cfgPath := filepath.Join(tmp, "assistant.json")
+	vaultDir := filepath.Join(tmp, "vault")
+
+	eng1, err := Open(dbPath, cfgPath, vaultDir, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.store.UpsertChannel("work", "#work", "Work Slack triage", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.store.CreateTopic(Topic{
+		ChannelID: "general", ContextEpoch: 1, Title: "PR 42", Slug: "pr-42", Status: TopicStatusOngoing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	workTop, err := eng1.store.CreateTopic(Topic{
+		ChannelID: "work", ContextEpoch: 1, Title: "PR 42 Work", Slug: "pr-42", Status: TopicStatusOngoing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.store.AppendMessage(Message{
+		ChannelID: "work", ContextEpoch: 1, TopicID: workTop.ID, Role: "user", Content: "Migrated work message",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.store.CreateBriefingItem(BriefingItem{
+		ID: "br-work-1", ChannelID: "work", TraceKey: "gh:pr:42", Category: "github", Subject: "org/app#42",
+		Severity: "warn", State: BriefingStateActive, Urgency: "action", Headline: "PR #42 needs review",
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.store.db.Exec(
+		`INSERT INTO assistant_timers(id, channel_id, topic_id, name, prompt, schedule_kind, created_at, updated_at)
+		 VALUES ('tmr-work-1', 'work', ?, 'check-pr', 'check pr', 'interval', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')`,
+		workTop.ID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.store.db.Exec(
+		`INSERT INTO assistant_digests(id, trace_key, category, subject, suggested_channel, title, created_at, updated_at)
+		 VALUES ('dg-work-1', 'gh:pr:42', 'github', 'org/app#42', 'work', 'PR 42', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.store.db.Exec(`DELETE FROM assistant_meta WHERE key = ?`, metaKeyConsolidateWorkChannel); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.Discord.Channels = map[string]string{"general": "111", "work": "222"}
+	if _, err := eng1.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	_ = eng1.Close()
+
+	eng2, err := Open(dbPath, cfgPath, vaultDir, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng2.Close() }()
+
+	channels, err := eng2.store.ListChannels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, ch := range channels {
+		ids = append(ids, ch.ID)
+	}
+	if !slices.Equal(ids, []string{"general", "events"}) {
+		t.Fatalf("expected only [general events] after consolidating #work, got %v", ids)
+	}
+	if !eng2.store.IsChannelDeleted("work") {
+		t.Fatal("expected work recorded in deleted_channels after consolidation so discord sync does not re-import it")
+	}
+	if got := eng2.Config().Discord.Channels["work"]; got != "" {
+		t.Fatalf("expected discord.channels[work] cleared after consolidation, got %q", got)
+	}
+	movedTop, err := eng2.store.GetTopic(workTop.ID)
+	if err != nil || movedTop.ChannelID != "general" || movedTop.Slug == "pr-42" {
+		t.Fatalf("expected work topic moved to general with deduplicated slug, got %+v err=%v", movedTop, err)
+	}
+	msgs, err := eng2.store.ListMessagesByTopic("general", workTop.ID, 10)
+	if err != nil || len(msgs) != 1 || msgs[0].Content != "Migrated work message" {
+		t.Fatalf("expected work message migrated to general, got %+v err=%v", msgs, err)
+	}
+	brief, err := eng2.store.GetBriefingItem("br-work-1")
+	if err != nil || brief == nil || brief.ChannelID != "general" {
+		t.Fatalf("expected briefing item migrated to general, got %+v err=%v", brief, err)
+	}
+	if got := eng2.resolveWritableChannelID("work"); got != "general" {
+		t.Fatalf("expected resolveWritableChannelID(\"work\") to fall back to general, got %q", got)
+	}
+
+	// Creating a custom channel later still works.
+	if _, err := eng2.UpsertChannel(t.Context(), "custom-team", "#custom-team", "Team channel", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := eng2.resolveWritableChannelID("custom-team"); got != "custom-team" {
+		t.Fatalf("expected custom-team channel preserved, got %q", got)
 	}
 }

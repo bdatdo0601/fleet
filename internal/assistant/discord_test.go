@@ -750,6 +750,9 @@ func TestDiscordInteractiveApprovals(t *testing.T) {
 		t.Fatal("timed out waiting for Discord Gateway Identify")
 	}
 
+	if _, err := eng.store.UpsertChannel("work", "#work", "Work", ""); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := eng.EnqueueUserMessage("work", "write Projects/Secret.md", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -938,6 +941,9 @@ func TestDiscordAutoSyncChannelsZeroConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := eng.store.UpsertChannel("work", "#work", "Work", ""); err != nil {
+		t.Fatal(err)
+	}
 	eng.Start(t.Context())
 	select {
 	case <-disc.identified:
@@ -945,7 +951,7 @@ func TestDiscordAutoSyncChannelsZeroConfig(t *testing.T) {
 		t.Fatal("timed out waiting for Discord Identify")
 	}
 
-	// Poll until READY auto-sync persists guild_id and default channels.
+	// Poll until READY auto-sync persists guild_id and default + custom channels.
 	deadline := time.Now().Add(5 * time.Second)
 	var syncedCfg DiscordConfig
 	for time.Now().Before(deadline) {
@@ -2256,7 +2262,7 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 		t.Fatal("timed out waiting for Discord Gateway Identify")
 	}
 
-	opsCh, err := eng.store.GetChannel("work")
+	opsCh, err := eng.store.UpsertChannel("work", "#work", "Work", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2293,7 +2299,7 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 	}
 
 	// First suggest turn notifies loudly in #work with choices + Dismiss + Open in Fleet.
-	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), *opsCh, turnOptions{
+	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), opsCh, turnOptions{
 		TopicID:           top.ID,
 		TriggerSource:     "event_batch",
 		ProactiveDecision: "suggest",
@@ -2320,7 +2326,7 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 	}
 
 	// Turn alert override silent posts silently with flags: 4096.
-	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), *opsCh, turnOptions{
+	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), opsCh, turnOptions{
 		TopicID:           top.ID,
 		TriggerSource:     "event_batch",
 		ProactiveDecision: "suggest",
@@ -2409,7 +2415,7 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 	}
 
 	// 2. Topic with Slack binding gets Snooze 4h and Mute buttons in Discord ping.
-	opsCh, _ := eng.store.GetChannel("work")
+	opsCh, _ := eng.store.UpsertChannel("work", "#work", "Work", "")
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID:    opsCh.ID,
 		ContextEpoch: opsCh.ContextEpoch,
@@ -2432,7 +2438,7 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 		ChannelID: opsCh.ID, ContextEpoch: opsCh.ContextEpoch, TopicID: top.ID,
 		Role: "assistant", Content: "Needs reply in #eng.",
 	})
-	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), *opsCh, turnOptions{
+	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), opsCh, turnOptions{
 		TopicID:           top.ID,
 		TriggerSource:     "event_batch",
 		ProactiveDecision: "suggest",

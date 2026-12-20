@@ -72,10 +72,7 @@
       return filtered;
     }
 
-    return [
-      { id: "general", title: "#general" },
-      { id: "work", title: "#work" },
-    ];
+    return [{ id: "general", title: "#general" }];
   });
 
   const defaultChannel = $derived.by(() => {

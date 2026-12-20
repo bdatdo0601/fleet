@@ -154,7 +154,7 @@ func TestTriageNeverReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	workCh, _ := eng.store.GetChannel("work")
+	workCh, _ := eng.store.UpsertChannel("work", "#work", "Work", "")
 	doneTop, err := eng.store.CreateTopic(Topic{
 		ChannelID:    workCh.ID,
 		ContextEpoch: workCh.ContextEpoch,

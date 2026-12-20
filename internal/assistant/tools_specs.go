@@ -144,7 +144,7 @@ func fleetAgentToolSpecs() []ToolSpec {
 
 func fleetOpsToolSpecs() []ToolSpec {
 	return []ToolSpec{
-		makeToolSpec("escalate_to_general", "Post an urgent or high-signal alert from #work or background runs to #general and external notifications (respects cooldown unless priority=urgent).", schemaObj(map[string]any{
+		makeToolSpec("escalate_to_general", "Post an urgent or high-signal alert from background runs or secondary channels to #general and external notifications (respects cooldown unless priority=urgent).", schemaObj(map[string]any{
 			"title":        strProp("Concise alert title"),
 			"body":         strProp("Actionable alert details for the user"),
 			"priority":     strProp("low, normal, or urgent"),
@@ -154,14 +154,14 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"packet_state": strProp("collecting | triaging | deferred | triaged | all"),
 			"outcome":      strProp("noise | surfaced | updated_briefing | resolved_briefing | escalated | deferred"),
 			"category":     strProp("Optional category filter (agent, github, slack, mail, calendar, infra, other)"),
-			"channel":      strProp("Optional suggested channel filter (general or work)"),
+			"channel":      strProp("Optional suggested channel filter (e.g. general)"),
 			"before":       strProp("Optional pagination cursor (<updated_at>|<id>) from next_cursor"),
 			"limit":        intProp("Max items to return (default 25)"),
 		})),
 		makeToolSpec("fleet_digest_act", "Act on a Briefing item (`done`, `snooze`, `open_thread`, `investigate`, `add_rule`) or trigger `re_triage` on a Digest packet.", schemaObj(map[string]any{
 			"action":     strProp("done | snooze | open_thread | investigate | add_rule | re_triage"),
 			"id":         strProp("Briefing ID (or Digest ID for re_triage)"),
-			"channel_id": strProp("Target channel for thread actions: general or work"),
+			"channel_id": strProp("Target channel for thread actions (defaults to current channel or general)"),
 			"note":       strProp("Optional note"),
 			"hours":      intProp("Optional snooze/rule expiry duration in hours"),
 		}, "id")),
