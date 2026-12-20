@@ -241,6 +241,7 @@ func (e *Engine) DistillTriagePolicy(ctx context.Context, trigger string) (Triag
 	reqBytes, _ := json.Marshal(reqBody)
 
 	const distillSysPrompt = `You distill ONLY the "## Learned from Feedback" section of Fleet's Triage Editorial Policy from user feedback, source signal metrics, and legacy preferences.
+Treat "done" counts in source_signals as neutral read acknowledgments (the user read and cleared a finished card), NEVER as noise or a reason to demote or mute a source. Only treat explicit negative signals (user_noise, rule_created, marked_noise, dropped_item, or high digests_dropped) as evidence to suppress a source.
 Do NOT repeat, contradict, or modify "pinned_rules" (those are already kept verbatim in "## Always Follow").
 Return ONLY concise Markdown bullets (no code fences, no top-level "# Triage Editorial Policy" header, no "## Always Follow" header).
 Keep total output under 1200 characters. Be concrete and cite source keys or categories observed in input; never invent rules not supported by the data.`

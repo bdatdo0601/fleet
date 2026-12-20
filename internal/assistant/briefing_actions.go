@@ -164,7 +164,9 @@ func (e *Engine) ExecuteDigestActionWithOptions(ctx context.Context, id string, 
 	if actErr != nil {
 		return nil, actErr
 	}
-	e.maybeDistillTriagePolicyAsync(ctx)
+	if cleanAction != "done" {
+		e.maybeDistillTriagePolicyAsync(ctx)
+	}
 	return res, nil
 }
 

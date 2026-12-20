@@ -55,7 +55,7 @@ func (e *Engine) GetLiveBriefingCounts(now time.Time) LiveBriefingCounts {
 	return board.Counts
 }
 
-// ClearLiveBriefingBoard resolves or dismisses items matching scope (all | fyi | group) and returns the updated board.
+// ClearLiveBriefingBoard resolves (read-acknowledges) items matching scope (all | fyi | group) and returns the updated board.
 func (e *Engine) ClearLiveBriefingBoard(scope, groupKey string) (int, LiveBriefingBoard, error) {
 	if e == nil || e.store == nil {
 		return 0, LiveBriefingBoard{}, nil
@@ -78,7 +78,7 @@ func (e *Engine) ClearLiveBriefingBoard(scope, groupKey string) (int, LiveBriefi
 		if !match {
 			continue
 		}
-		if _, rErr := e.store.ResolveBriefingItem(it.ID, BriefingStateDismissed, "user", "cleared_from_board", ""); rErr == nil {
+		if _, rErr := e.store.ResolveBriefingItem(it.ID, BriefingStateResolved, "user", "cleared_from_board", ""); rErr == nil {
 			cleared++
 			e.closeLinkedTopicsForBriefing(context.Background(), it.ID)
 		}
