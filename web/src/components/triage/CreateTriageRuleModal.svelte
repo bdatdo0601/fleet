@@ -172,7 +172,7 @@
   <div class="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
     <label class="flex flex-col gap-1">
       <span class="text-xs font-medium text-text-muted">Channel Override (optional)</span>
-      <input class={INPUT_CLS} type="text" placeholder="general, work…" bind:value={channel} />
+      <input class={INPUT_CLS} type="text" placeholder="general" bind:value={channel} />
     </label>
     <label class="flex flex-col gap-1">
       <span class="text-xs font-medium text-text-muted">Reason / Note</span>

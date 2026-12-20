@@ -546,7 +546,7 @@ func (e *Engine) AckAttentionSession(sessionID, stateChangedAt string) error {
 	return nil
 }
 
-// InvestigateAttentionSession queues an on-demand assistant turn (#general or #work) to inspect a session.
+// InvestigateAttentionSession queues an on-demand assistant turn (#general or target channel) to inspect a session.
 func (e *Engine) InvestigateAttentionSession(ctx context.Context, sessionID string) (map[string]any, error) {
 	if e == nil || e.store == nil {
 		return nil, newErr("assistant store unavailable", 503)

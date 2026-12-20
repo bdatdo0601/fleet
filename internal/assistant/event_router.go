@@ -92,7 +92,7 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 	}
 	cleanSubj := truncateText(strings.TrimSpace(cmp.Or(ev.Subject, ev.Type)), 240)
 	subj, traceKey := resolveDigestBatchSubjectAndTrace(cleanSubj, []events.Event{ev})
-	targetCh := normalizeDigestChannel(resolveEventTargetChannel(cfg, ev))
+	targetCh := e.resolveWritableChannelID(resolveEventTargetChannel(cfg, ev))
 	title, summary := buildDeterministicDigestSummary([]events.Event{ev}, ev.Title, ev.Summary)
 	bindings := mergeDigestBindings(
 		extractConversationBindingsFromEvents([]events.Event{ev}),

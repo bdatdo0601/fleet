@@ -155,3 +155,16 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 	}
 	return ch, nil
 }
+
+func (e *Engine) resolveWritableChannelID(chID string) string {
+	clean := normalizeDigestChannel(chID)
+	if clean == "" || clean == "events" || clean == "general" {
+		return "general"
+	}
+	if e != nil && e.store != nil {
+		if ch, err := e.store.GetChannel(clean); err == nil && ch != nil {
+			return ch.ID
+		}
+	}
+	return "general"
+}

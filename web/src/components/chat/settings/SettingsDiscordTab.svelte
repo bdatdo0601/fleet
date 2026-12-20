@@ -233,7 +233,7 @@
                 {id}
                 rows="4"
                 class="font-mono text-xs"
-                placeholder={`{"general":"123456789012345678","work":"234567890123456789"}`}
+                placeholder={`{"general":"123456789012345678"}`}
                 bind:value={form.discChannelsJson}
                 onkeydown={(ev) => {
                   if (onSubmit) {

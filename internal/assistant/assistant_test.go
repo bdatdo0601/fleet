@@ -2639,14 +2639,14 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 	}
 	defer func() { _ = eng.Close() }()
 
-	// Confirm OAuth token preserved and v1 legacy table dropped + 3 channels seeded.
+	// Confirm OAuth token preserved and v1 legacy table dropped + 2 default channels seeded.
 	tok, ok, err := eng.store.GetMCPOAuthToken("gcal")
 	if err != nil || !ok || tok.AccessToken != "tok-keep" {
 		t.Fatalf("expected OAuth token preserved across v2 reset, got ok=%v tok=%+v err=%v", ok, tok, err)
 	}
 	channels, err := eng.store.ListChannels()
-	if err != nil || len(channels) != 3 || channels[2].ID != "events" {
-		t.Fatalf("expected 3 default channels including #events, got %+v (%v)", channels, err)
+	if err != nil || len(channels) != 2 || channels[0].ID != "general" || channels[1].ID != "events" {
+		t.Fatalf("expected 2 default channels (general, events), got %+v (%v)", channels, err)
 	}
 	oldMsgs, _ := eng.store.ListMessages("general", 10)
 	if len(oldMsgs) != 0 {
@@ -2810,7 +2810,10 @@ func TestParallelChannelWorkersAndCancel(t *testing.T) {
 		t.Fatalf("expected ActiveRun for general, got %+v", got)
 	}
 
-	// Enqueue a turn on #work; it must complete immediately without waiting for #general.
+	// Enqueue a turn on a custom #work channel; it must complete immediately without waiting for #general.
+	if _, err := eng.Store().UpsertChannel("work", "#work", "Work", ""); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := eng.EnqueueUserMessage("work", "FAST_OPS_TASK", ""); err != nil {
 		t.Fatal(err)
 	}

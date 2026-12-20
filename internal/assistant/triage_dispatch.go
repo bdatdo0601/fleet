@@ -177,7 +177,7 @@ func (e *Engine) applySingleTriageCard(
 ) {
 	pkt := card.Packet
 	dec := card.Decision
-	chID := normalizeDigestChannel(cmp.Or(card.Channel, dec.Channel, pkt.SuggestedChannel, "general"))
+	chID := e.resolveWritableChannelID(cmp.Or(card.Channel, dec.Channel, pkt.SuggestedChannel, "general"))
 	actorType := cmp.Or(dec.ActorType, ActorTypeSystem)
 	actorID := cmp.Or(dec.ActorID, "triage")
 

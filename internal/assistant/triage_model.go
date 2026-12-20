@@ -241,7 +241,7 @@ Return ONLY strict JSON matching:
       "track_status": "optional active|waiting|blocked|done|failed",
       "track_status_line": "optional concise status line for this stream <=140 chars",
       "track_label": "optional short label for this stream",
-      "channel": "general|work",
+      "channel": "general",
       "matched_topic_id": "optional candidate topic id",
       "group_key": "optional normalized section group key",
       "group_label": "optional readable section group label",

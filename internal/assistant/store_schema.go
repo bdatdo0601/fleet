@@ -420,6 +420,7 @@ func runV2SchemaMigrations(db *sql.DB) error {
 		migrateCodeSessionDataSchema,
 		migrateGoalsSchema,
 		migrateDiscoverySchema,
+		migrateConsolidateWorkChannel,
 	} {
 		if err := fn(db); err != nil {
 			return err

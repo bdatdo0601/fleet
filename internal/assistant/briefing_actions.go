@@ -417,7 +417,7 @@ func (e *Engine) execFleetDigestActTool(ctx context.Context, args map[string]any
 		return map[string]any{"ok": true, "packet": pkt}, nil
 	}
 	chID := strings.TrimSpace(strArg(args, "channel_id"))
-	if chID == "" && tctx != nil && (tctx.ChannelID == "general" || tctx.ChannelID == "work") {
+	if chID == "" && tctx != nil && tctx.ChannelID != "" && tctx.ChannelID != "events" && tctx.ChannelID != "briefing" {
 		chID = tctx.ChannelID
 	}
 	return e.ExecuteDigestActionWithOptions(ctx, id, DigestActionOptions{
