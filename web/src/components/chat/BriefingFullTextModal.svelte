@@ -5,6 +5,7 @@
     briefingSummaryAddsDetail,
     briefLineForItem,
     distinctBriefingFacts,
+    distinctOpenLoops,
     formatBriefingPlainText,
   } from "../../lib/chat/briefingText";
   import { appStore } from "../../lib/stores/app.svelte";
@@ -21,7 +22,12 @@
 
   const line = $derived(briefLineForItem(item));
   const showSummary = $derived(briefingSummaryAddsDetail(item.summary, line));
-  const facts = $derived(distinctBriefingFacts(item.facts, line));
+
+  const facts = $derived(
+    distinctBriefingFacts(item.facts, line, showSummary ? item.summary : ""),
+  );
+
+  const openLoops = $derived(distinctOpenLoops(item.open_loops));
   const sectionCls = "flex flex-col gap-1 min-w-0";
   const headingCls = "m-0 text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft";
 </script>
@@ -63,10 +69,10 @@
     </section>
   {/if}
 
-  {#if item.open_loops && item.open_loops.length > 0}
+  {#if openLoops.length > 0}
     <section class={sectionCls}>
       <h4 class={headingCls}>Open loops</h4>
-      {#each item.open_loops as loop, idx (`${idx}:${loop.ask}`)}
+      {#each openLoops as loop, idx (`${idx}:${loop.ask}`)}
         <div class="flex flex-wrap items-center gap-1.5 text-[12px]">
           <Badge
             text={loop.owner || "unclear"}

@@ -480,3 +480,82 @@ func TestResearchBriefingActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateBriefingReplacesOpenLoops(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	tCfg := DefaultEventTriageConfig()
+	now := time.Now().UTC()
+	nowISO := formatTimerUTC(now)
+
+	pkt := seedCollectingDigestPacket(t, eng, "github:org/repo#274", "general", "github", "info", "PR #274 CI", "CI running", 101, now)
+	pkt.PacketSummary = &PacketSummary{
+		Headline:  "PR #274 CI running",
+		OpenLoops: []PacketOpenLoop{{Ask: "Stale packet summary loop", Owner: "unclear"}},
+	}
+
+	createdPrep := prepareBriefingMutation(pkt, triageDecisionItem{
+		Action:    "create_briefing",
+		Urgency:   "fyi",
+		Headline:  "PR #274 CI running",
+		Summary:   "Initial CI run started.",
+		OpenLoops: []PacketOpenLoop{{Ask: "Old job check", Owner: "other"}, {Ask: "Wait for merge", Owner: "other"}},
+	}, tCfg, now)
+	created, _, err := eng.persistBriefingMutation(tCfg, nil, pkt, triageDecisionItem{
+		Action:   "create_briefing",
+		Headline: "PR #274 CI running",
+		Summary:  "Initial CI run started.",
+	}, createdPrep, "general", nowISO)
+	if err != nil {
+		t.Fatalf("create briefing failed: %v", err)
+	}
+	if len(created.OpenLoops) != 2 {
+		t.Fatalf("expected 2 initial loops, got %+v", created.OpenLoops)
+	}
+
+	// Explicit non-empty open_loops replaces prior loops instead of appending.
+	pkt2 := seedCollectingDigestPacket(t, eng, "github:org/repo#274", "general", "github", "info", "PR #274 CI update", "One job left", 102, now.Add(time.Minute))
+	updateDec := triageDecisionItem{
+		Action:    "update_briefing",
+		Urgency:   "fyi",
+		Headline:  "PR #274 CI update",
+		Summary:   "One job left.",
+		OpenLoops: []PacketOpenLoop{{Ask: "Complete squash merge", Owner: "other"}},
+	}
+	updatePrep := prepareBriefingMutation(pkt2, updateDec, tCfg, now.Add(time.Minute))
+	if !updatePrep.replaceLoops {
+		t.Fatalf("expected replaceLoops=true when dec.OpenLoops is explicitly present")
+	}
+	updated, _, err := eng.persistBriefingMutation(tCfg, &created, pkt2, updateDec, updatePrep, "general", formatTimerUTC(now.Add(time.Minute)))
+	if err != nil {
+		t.Fatalf("update briefing failed: %v", err)
+	}
+	if len(updated.OpenLoops) != 1 || updated.OpenLoops[0].Ask != "Complete squash merge" {
+		t.Fatalf("expected stale loops replaced, got %+v", updated.OpenLoops)
+	}
+
+	// Explicit empty open_loops slice clears remaining loops and ignores pkt.PacketSummary.OpenLoops.
+	pkt3 := seedCollectingDigestPacket(t, eng, "github:org/repo#274", "general", "github", "info", "PR #274 done", "All clear", 103, now.Add(2*time.Minute))
+	pkt3.PacketSummary = &PacketSummary{
+		Headline:  "PR #274 done",
+		OpenLoops: []PacketOpenLoop{{Ask: "Should not resurrect", Owner: "unclear"}},
+	}
+	clearDec := triageDecisionItem{
+		Action:    "update_briefing",
+		Urgency:   "fyi",
+		Headline:  "PR #274 done",
+		Summary:   "All clear.",
+		OpenLoops: []PacketOpenLoop{},
+	}
+	clearPrep := prepareBriefingMutation(pkt3, clearDec, tCfg, now.Add(2*time.Minute))
+	if !clearPrep.replaceLoops || len(clearPrep.loops) != 0 {
+		t.Fatalf("expected explicit empty open_loops to clear without packet summary fallback, got replace=%v loops=%+v", clearPrep.replaceLoops, clearPrep.loops)
+	}
+	cleared, _, err := eng.persistBriefingMutation(tCfg, &updated, pkt3, clearDec, clearPrep, "general", formatTimerUTC(now.Add(2*time.Minute)))
+	if err != nil {
+		t.Fatalf("clear briefing loops failed: %v", err)
+	}
+	if len(cleared.OpenLoops) != 0 {
+		t.Fatalf("expected 0 open loops after clear, got %+v", cleared.OpenLoops)
+	}
+}

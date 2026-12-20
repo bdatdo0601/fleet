@@ -7,7 +7,12 @@
     formatBriefingNextCheckHint,
   } from "../../lib/chat/briefingGroups";
   import { priorityBadgeForScore } from "../../lib/chat/briefingPriority";
-  import { briefingSummaryAddsDetail, distinctBriefingFacts } from "../../lib/chat/briefingText";
+  import {
+    briefingSummaryAddsDetail,
+    distinctBriefingFacts,
+    distinctOpenLoops,
+    textOverlaps,
+  } from "../../lib/chat/briefingText";
   import { type MergeTargetOption, mergeBriefings } from "../../lib/chat/briefingTracks";
   import { readErrorMessage } from "../../lib/decode";
   import type { DigestIgnoreScope } from "../../lib/digest";
@@ -65,6 +70,7 @@
   }: Props = $props();
 
   let expanded = $state(false);
+  let showAllLoops = $state(false);
   let menuOpen = $state(false);
   let wrapEl = $state<HTMLDivElement | null>(null);
 
@@ -107,8 +113,52 @@
 
   const isRolling = $derived(item.archetype === "rolling_digest");
   const showFullSummary = $derived(briefingSummaryAddsDetail(item.summary, line));
-  const facts = $derived(distinctBriefingFacts(item.facts, line));
+
+  const facts = $derived(
+    distinctBriefingFacts(item.facts, line, showFullSummary ? item.summary : ""),
+  );
+
+  const visibleFacts = $derived(isRolling ? facts : facts.slice(0, 3));
+
+  const openLoops = $derived(
+    distinctOpenLoops(item.open_loops, { suggestedAction: item.suggested_action }),
+  );
+
+  const visibleLoops = $derived(showAllLoops ? openLoops : openLoops.slice(0, 3));
+  const hiddenLoopCount = $derived(Math.max(0, openLoops.length - visibleLoops.length));
+
+  const allExpandedLinks = $derived([
+    ...(item.external_links ?? []),
+    ...(item.tracks ?? []).flatMap((t) => t.external_links ?? []),
+  ]);
+
   const hasLinks = $derived((item.external_links?.length ?? 0) > 0);
+  const hasExpandedLinks = $derived(allExpandedLinks.length > 0);
+  const showTopAction = $derived(isNeedsInput || (isActionItem && Boolean(item.suggested_action)));
+
+  const showBottomNextStep = $derived(
+    Boolean(
+      !showTopAction &&
+        item.suggested_action &&
+        !(showFullSummary && textOverlaps(item.suggested_action, item.summary, 0.75)),
+    ),
+  );
+
+  const metaGroupLabel = $derived(standalone ? item.group_label : "");
+  const metaPriorityScore = $derived(!priorityBadge && item.priority_score > 0 ? item.priority_score : 0);
+
+  const showMetaRow = $derived(
+    Boolean(
+      isRolling ||
+        metaGroupLabel ||
+        metaPriorityScore > 0 ||
+        item.priority_reason ||
+        item.expiry_condition ||
+        recheckHint ||
+        item.watch_condition ||
+        item.check_count > 0,
+    ),
+  );
 
   const dotCls = $derived(
     sevLower === "critical" || sevLower === "error"
@@ -255,13 +305,14 @@
     </div>
   </div>
 
-  <BriefingLinkedChips {item} {busy} {onFocusTopic} onChanged={onRefreshBoard} />
+  <BriefingLinkedChips {item} {busy} showAttach={expanded} {onFocusTopic} onChanged={onRefreshBoard} />
 
   <BriefingTracksSection
     briefingId={item.digest_id}
     tracks={item.tracks ?? []}
     suggestedLinks={item.suggested_links ?? []}
     mode="collapsed"
+    showTrackPills={!expanded}
     {busy}
     onChanged={onRefreshBoard}
   />
@@ -274,14 +325,16 @@
 
   {#if expanded}
     <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4] min-w-0">
-      <BriefingTracksSection
-        briefingId={item.digest_id}
-        tracks={item.tracks ?? []}
-        suggestedLinks={[]}
-        mode="expanded"
-        {busy}
-        onChanged={onRefreshBoard}
-      />
+      {#if showTopAction}
+        <div class="flex flex-wrap items-center gap-1.5 rounded-[6px] bg-surface-alt/70 border border-border-subtle px-2 py-1 min-w-0">
+          {#if isNeedsInput}
+            <Badge text="Needs input" variant="warn" />
+          {/if}
+          {#if item.suggested_action}
+            <span class="text-text min-w-0 wrap-anywhere break-words">{item.suggested_action}</span>
+          {/if}
+        </div>
+      {/if}
 
       {#if showFullSummary}
         <div class="text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words">{item.summary}</div>
@@ -293,66 +346,84 @@
           {busy}
           onDropItem={(opts) => void onAction(item, "drop_item", opts)}
         />
-      {:else if facts.length > 0}
+      {:else if visibleFacts.length > 0}
         <ul class="m-0 pl-4 list-disc flex flex-col gap-0.5 text-text-muted wrap-anywhere">
-          {#each facts as fact, idx (`${idx}:${fact}`)}
+          {#each visibleFacts as fact, idx (`${idx}:${fact}`)}
             <li>{fact}</li>
           {/each}
         </ul>
       {/if}
 
-      {#if hasLinks}
-        <BriefingLinkGroups links={item.external_links} {busy} onDropLink={isRolling ? dropLink : undefined} />
-      {/if}
-
-      {#if item.open_loops && item.open_loops.length > 0}
+      {#if openLoops.length > 0}
         <div class="flex flex-col gap-1">
-          {#each item.open_loops as loop, idx (`${idx}:${loop.ask}`)}
+          {#each visibleLoops as loop, idx (`${idx}:${loop.ask}`)}
             <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <Badge
-                text={loop.owner || "unclear"}
-                variant={loop.owner === "user" ? "warn" : loop.owner === "other" ? "info" : "neutral"}
-              />
+              {#if loop.owner === "user"}
+                <Badge text="user" variant="warn" />
+              {:else}
+                <span class="text-text-soft shrink-0">{loop.owner || "unclear"} ·</span>
+              {/if}
               <span class="text-text wrap-anywhere">{loop.ask}</span>
               {#if loop.by}
                 <span class="text-text-soft">· {loop.by}</span>
               {/if}
             </div>
           {/each}
+          {#if hiddenLoopCount > 0}
+            <button
+              type="button"
+              class="self-start bg-transparent border-0 p-0 text-[10.5px] font-medium text-text-soft hover:text-text cursor-pointer"
+              onclick={() => {
+                showAllLoops = true;
+              }}
+            >
+              +{hiddenLoopCount} more
+            </button>
+          {/if}
         </div>
       {/if}
+
+      {#if showBottomNextStep}
+        <div class="text-[11px] text-text-soft wrap-anywhere break-words">
+          Next: <span class="text-text">{item.suggested_action}</span>
+        </div>
+      {/if}
+
+      {#if isRolling ? hasLinks : hasExpandedLinks}
+        <BriefingLinkGroups
+          links={isRolling ? item.external_links : allExpandedLinks}
+          compact={!isRolling}
+          {busy}
+          onDropLink={isRolling ? dropLink : undefined}
+        />
+      {/if}
+
+      <BriefingTracksSection
+        briefingId={item.digest_id}
+        tracks={item.tracks ?? []}
+        suggestedLinks={[]}
+        mode="expanded"
+        {busy}
+        onChanged={onRefreshBoard}
+      />
 
       {#if (item.digest_count ?? 0) > 0}
         <BriefingTimeline briefingId={item.digest_id} count={item.digest_count ?? 0} />
       {/if}
 
-      {#if item.suggested_action || isNeedsInput}
-        <div class="flex flex-wrap items-center gap-1.5 rounded-[6px] bg-surface-alt/70 border border-border-subtle px-2 py-1 min-w-0">
-          {#if isNeedsInput}
-            <Badge text="Needs input" variant="warn" />
-          {/if}
-          {#if item.suggested_action}
-            <span class="text-text min-w-0 wrap-anywhere break-words">{item.suggested_action}</span>
-          {/if}
-        </div>
-      {/if}
-
-      {#if recheckHint || expiryHint || item.expiry_condition || item.check_count > 0 || item.group_label || item.priority_score > 0 || item.priority_reason || item.watch_condition || item.archetype === "rolling_digest"}
+      {#if showMetaRow}
         <div class="flex flex-wrap items-center gap-2 text-[10.5px] text-text-soft">
-          {#if item.archetype === "rolling_digest"}
+          {#if isRolling}
             <Badge text="Rolling digest" variant="info" />
           {/if}
-          {#if item.group_label}
-            <span>{item.group_label}</span>
+          {#if metaGroupLabel}
+            <span>{metaGroupLabel}</span>
           {/if}
-          {#if item.priority_score > 0}
-            <span class="font-mono tabular-nums">· P{Math.round(item.priority_score)}</span>
+          {#if metaPriorityScore > 0}
+            <span class="font-mono tabular-nums">· P{Math.round(metaPriorityScore)}</span>
           {/if}
           {#if item.priority_reason}
             <span>· Why: {item.priority_reason}</span>
-          {/if}
-          {#if expiryHint}
-            <span>· {expiryHint}</span>
           {/if}
           {#if item.expiry_condition}
             <span>· auto-clears: {item.expiry_condition}</span>

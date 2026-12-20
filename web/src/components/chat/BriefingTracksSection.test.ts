@@ -130,7 +130,8 @@ describe('BriefingTracksSection', () => {
     expect(screen.getByText('Tracks (2)')).toBeTruthy();
     expect(screen.getByText('Waiting for CI checks on PR #261')).toBeTruthy();
     expect(screen.getByText('untrusted')).toBeTruthy();
-    expect(screen.getByText('jev (91%)')).toBeTruthy();
+    expect(screen.queryByText('jev (91%)')).toBeNull();
+    expect(screen.getByTitle(/linked via jev \(91%\)/)).toBeTruthy();
 
     const splitButtons = screen.getAllByRole('button', { name: 'Split' });
 
@@ -141,5 +142,18 @@ describe('BriefingTracksSection', () => {
       expect(splitUrl).toContain('/v1/assistant/briefing/br-100/tracks/trk-pr-1/split')
     );
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it('hides expanded tracks section when fewer than 2 tracks exist', () => {
+    render(BriefingTracksSection, {
+      props: {
+        briefingId: 'br-100',
+        tracks: [SAMPLE_TRACKS[0]],
+        suggestedLinks: [],
+        mode: 'expanded',
+      },
+    });
+
+    expect(screen.queryByText(/Tracks \(/)).toBeNull();
   });
 });

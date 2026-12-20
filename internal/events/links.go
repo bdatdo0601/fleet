@@ -23,11 +23,12 @@ type EventLink struct {
 }
 
 var (
-	ghRepoSlugRe    = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-	digitsOnlyRe    = regexp.MustCompile(`^\d+$`)
-	ghPRPathRe      = regexp.MustCompile(`^/[^/]+/[^/]+/pull/(\d+)(?:/.*)?$`)
-	ghIssuePathRe   = regexp.MustCompile(`^/[^/]+/[^/]+/issues/(\d+)(?:/.*)?$`)
-	ghActionsPathRe = regexp.MustCompile(`^/[^/]+/[^/]+/actions(?:/.*)?$`)
+	ghRepoSlugRe       = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	digitsOnlyRe       = regexp.MustCompile(`^\d+$`)
+	ghPRPathRe         = regexp.MustCompile(`^/[^/]+/[^/]+/pull/(\d+)(?:/.*)?$`)
+	ghIssuePathRe      = regexp.MustCompile(`^/[^/]+/[^/]+/issues/(\d+)(?:/.*)?$`)
+	ghActionsPathRe    = regexp.MustCompile(`^/[^/]+/[^/]+/actions(?:/.*)?$`)
+	ghActionsJobPathRe = regexp.MustCompile(`^/([^/]+/[^/]+)/actions/runs/(\d+)/job/\d+/?$`)
 )
 
 func hasControlOrSpace(s string) bool {
@@ -306,6 +307,14 @@ func sanitizeSingleEventLink(link EventLink, fallbackRel string) (EventLink, boo
 	if label == "" {
 		label = InferLinkLabel(prov, webURL)
 	}
+	if webURL != "" && isGenericLinkLabel(label) {
+		if u, err := url.Parse(webURL); err == nil && (strings.EqualFold(prov, "github") || strings.EqualFold(u.Hostname(), "github.com")) {
+			if m := ghActionsJobPathRe.FindStringSubmatch(u.Path); len(m) == 3 {
+				webURL = "https://github.com/" + m[1] + "/actions/runs/" + m[2]
+				label = "CI Run"
+			}
+		}
+	}
 	return EventLink{
 		Rel:      normalizeLinkRel(link.Rel, fallbackRel),
 		Provider: prov,
@@ -329,7 +338,7 @@ func linkDedupKey(link EventLink) string {
 
 func isGenericLinkLabel(label string) bool {
 	switch strings.ToLower(strings.TrimSpace(label)) {
-	case "", "open", "web", "github", "slack", "gmail", "mail", "imessage", "signal", "messages", "obsidian", "bluesky", "x", "linear", "calendar":
+	case "", "open", "web", "ci", "ci run", "github", "slack", "gmail", "mail", "imessage", "signal", "messages", "obsidian", "bluesky", "x", "linear", "calendar":
 		return true
 	default:
 		return false

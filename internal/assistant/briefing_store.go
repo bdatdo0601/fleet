@@ -207,6 +207,7 @@ func (s *Store) CreateBriefingItem(item BriefingItem, digestID, role string) (Br
 	if item.WatchMaxChecks <= 0 {
 		item.WatchMaxChecks = DefaultTriageWatchMaxChecks
 	}
+	item.OpenLoops = dedupeOpenLoops(item.OpenLoops)
 	item.CreatedAt = nowISO
 	item.UpdatedAt = cmp.Or(strings.TrimSpace(item.UpdatedAt), nowISO)
 
@@ -835,30 +836,12 @@ func (s *Store) PruneOldBriefings(now time.Time, retainDays int) (int64, error) 
 
 func mergeOpenLoops(existing, added []PacketOpenLoop) []PacketOpenLoop {
 	if len(added) == 0 {
-		return existing
+		return dedupeOpenLoops(existing)
 	}
-	out := append([]PacketOpenLoop(nil), existing...)
-	for _, n := range added {
-		cleanAsk := strings.TrimSpace(n.Ask)
-		if cleanAsk == "" {
-			continue
-		}
-		replaced := false
-		for i := range out {
-			if strings.EqualFold(strings.TrimSpace(out[i].Ask), cleanAsk) {
-				out[i] = n
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			out = append(out, n)
-		}
-	}
-	if len(out) > 8 {
-		out = out[len(out)-8:]
-	}
-	return out
+	combined := make([]PacketOpenLoop, 0, len(existing)+len(added))
+	combined = append(combined, existing...)
+	combined = append(combined, added...)
+	return dedupeOpenLoops(combined)
 }
 
 func applyBriefingTextAndPriorityPatch(cur *BriefingItem, patch BriefingUpdatePatch) {
@@ -922,7 +905,7 @@ func applyBriefingRollingContextPatch(cur *BriefingItem, patch BriefingUpdatePat
 		}
 	}
 	if patch.ReplaceLoops {
-		cur.OpenLoops = append([]PacketOpenLoop(nil), patch.OpenLoops...)
+		cur.OpenLoops = dedupeOpenLoops(patch.OpenLoops)
 	} else if len(patch.OpenLoops) > 0 {
 		cur.OpenLoops = mergeOpenLoops(cur.OpenLoops, patch.OpenLoops)
 	}

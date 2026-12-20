@@ -291,14 +291,15 @@ func resolveBriefingTTLHours(tCfg EventTriageConfig, category, urgency string) s
 }
 
 type preparedBriefingMutation struct {
-	urgency     string
-	score       int
-	headline    string
-	facts       []string
-	loops       []PacketOpenLoop
-	targetState string
-	nextCheckAt string
-	isResearch  bool
+	urgency      string
+	score        int
+	headline     string
+	facts        []string
+	loops        []PacketOpenLoop
+	replaceLoops bool
+	targetState  string
+	nextCheckAt  string
+	isResearch   bool
 }
 
 func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg EventTriageConfig, now time.Time) preparedBriefingMutation {
@@ -317,14 +318,16 @@ func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg Even
 	}
 	headline = cmp.Or(headline, polishBriefingHeadline(pkt.Title), strings.TrimSpace(pkt.Title))
 	rawFacts := dec.Facts
-	loops := append([]PacketOpenLoop(nil), dec.OpenLoops...)
-	if pkt.PacketSummary != nil {
-		if len(rawFacts) == 0 {
-			rawFacts = pkt.PacketSummary.Facts
-		}
-		if len(loops) == 0 {
-			loops = pkt.PacketSummary.OpenLoops
-		}
+	var loops []PacketOpenLoop
+	replaceLoops := false
+	if dec.OpenLoops != nil {
+		replaceLoops = true
+		loops = dedupeOpenLoops(dec.OpenLoops)
+	} else if pkt.PacketSummary != nil {
+		loops = dedupeOpenLoops(pkt.PacketSummary.OpenLoops)
+	}
+	if pkt.PacketSummary != nil && len(rawFacts) == 0 {
+		rawFacts = pkt.PacketSummary.Facts
 	}
 	facts := polishBriefingFacts(rawFacts, headline, maxBriefingNewFacts)
 
@@ -354,14 +357,15 @@ func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg Even
 		}
 	}
 	return preparedBriefingMutation{
-		urgency:     urgency,
-		score:       score,
-		headline:    headline,
-		facts:       facts,
-		loops:       loops,
-		targetState: targetState,
-		nextCheckAt: nextCheckAt,
-		isResearch:  isResearch,
+		urgency:      urgency,
+		score:        score,
+		headline:     headline,
+		facts:        facts,
+		loops:        loops,
+		replaceLoops: replaceLoops,
+		targetState:  targetState,
+		nextCheckAt:  nextCheckAt,
+		isResearch:   isResearch,
 	}
 }
 
@@ -405,6 +409,11 @@ func (e *Engine) persistBriefingMutation(
 		if summaryPatch == "" && strings.TrimSpace(target.Summary) == "" {
 			summaryPatch = polishBriefingSummary(pkt.Summary, effectiveHeadline)
 		}
+		factsToSave := prep.facts
+		if pkt.Archetype != events.ArchetypeRollingDigest {
+			effectiveSummary := cmp.Or(summaryPatch, target.Summary)
+			factsToSave = polishBriefingFactsWithSummary(factsToSave, effectiveHeadline, effectiveSummary, maxBriefingNewFacts)
+		}
 		saved, err := e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
 			ChannelID:       chID,
 			Archetype:       pkt.Archetype,
@@ -417,9 +426,10 @@ func (e *Engine) persistBriefingMutation(
 			Summary:         summaryPatch,
 			LiveStatus:      dec.LiveStatus,
 			SuggestedAction: dec.SuggestedAction,
-			Facts:           prep.facts,
+			Facts:           factsToSave,
 			ReplaceFacts:    dec.ReplaceFacts,
 			OpenLoops:       prep.loops,
+			ReplaceLoops:    prep.replaceLoops,
 			WatchCondition:  dec.WatchCondition,
 			NextCheckAt:     prep.nextCheckAt,
 			WatchMaxChecks:  tCfg.WatchMaxChecks,
@@ -433,6 +443,11 @@ func (e *Engine) persistBriefingMutation(
 			GroupLabel:      cmp.Or(dec.GroupLabel, target.GroupLabel, derivePacketGroupLabel(pkt)),
 		}, pkt.ID, role)
 		return saved, outcome, err
+	}
+	createdSummary := cmp.Or(polishBriefingSummary(dec.Summary, prep.headline), polishBriefingSummary(pkt.Summary, prep.headline))
+	createdFacts := prep.facts
+	if pkt.Archetype != events.ArchetypeRollingDigest {
+		createdFacts = polishBriefingFactsWithSummary(createdFacts, prep.headline, createdSummary, maxBriefingNewFacts)
 	}
 	saved, err := e.store.CreateBriefingItem(BriefingItem{
 		ChannelID:       chID,
@@ -450,10 +465,10 @@ func (e *Engine) persistBriefingMutation(
 		PriorityScore:   prep.score,
 		PriorityReason:  dec.PriorityReason,
 		Headline:        prep.headline,
-		Summary:         cmp.Or(polishBriefingSummary(dec.Summary, prep.headline), polishBriefingSummary(pkt.Summary, prep.headline)),
+		Summary:         createdSummary,
 		LiveStatus:      dec.LiveStatus,
 		SuggestedAction: dec.SuggestedAction,
-		Facts:           prep.facts,
+		Facts:           createdFacts,
 		OpenLoops:       prep.loops,
 		ExternalLinks:   keptLinks,
 		Bindings:        pkt.Bindings,

@@ -101,3 +101,47 @@ func TestAppendUniqueBriefingFact(t *testing.T) {
 		t.Fatalf("appendUniqueBriefingFact = %#v", dst)
 	}
 }
+
+func TestPolishBriefingFactsWithSummary(t *testing.T) {
+	summary := "Run 50635657983 on PR #274 finished release-build and lint-web while test-go and lint-go are still running."
+	facts := []string{
+		"test-go, lint-go and build still in progress",
+		"release-build and lint-web completed for run 50635657983",
+		"Squash merge of PR #274 to main not yet landed",
+		"PR #274 squash merge to main has not landed",
+		"Deployment preview URL created at 09:12 UTC",
+	}
+	got := polishBriefingFactsWithSummary(facts, "PR #274 CI running", summary, 6)
+	want := []string{
+		"Squash merge of PR #274 to main not yet landed",
+		"Deployment preview URL created at 09:12 UTC",
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("polishBriefingFactsWithSummary = %#v, want %#v", got, want)
+	}
+}
+
+func TestDedupeOpenLoops(t *testing.T) {
+	loops := []PacketOpenLoop{
+		{Ask: "Confirm remaining jobs (test-go, lint-go, build) pass in run 5063", Owner: "other"},
+		{Ask: "Complete squash merge of PR #274 to main", Owner: "other"},
+		{Ask: "Approve production deploy before freeze", Owner: "user"},
+		{Ask: "Confirm test-go, lint-go and build pass in run 5063", Owner: "other"},
+		{Ask: "Complete squash merge to main", Owner: "other"},
+		{Ask: "Approve production deploy", Owner: "other"},
+		{Ask: "  ", Owner: "unclear"},
+	}
+	got := dedupeOpenLoops(loops)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 deduplicated loops, got %+v", got)
+	}
+	if got[0].Owner != "user" || got[0].Ask != "Approve production deploy" {
+		t.Fatalf("expected newest phrasing promoted to user owner, got %+v", got[0])
+	}
+	if got[1].Ask != "Confirm test-go, lint-go and build pass in run 5063" {
+		t.Fatalf("expected newest CI loop wording, got %+v", got[1])
+	}
+	if got[2].Ask != "Complete squash merge to main" {
+		t.Fatalf("expected newest merge loop wording, got %+v", got[2])
+	}
+}
