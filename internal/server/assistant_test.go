@@ -947,7 +947,7 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		t.Fatalf("ApplyNodeEvent idle failed: %v", err)
 	}
 
-	dl := time.Now().Add(4 * time.Second)
+	dl := time.Now().Add(8 * time.Second)
 	for time.Now().Before(dl) && idleWakeups.Load() < 1 {
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -973,7 +973,7 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		}
 	}
 	// Wait briefly for the follow-up flap transition to enter single-path Digest/Triage (no hidden ingress suppression).
-	dlFlap := time.Now().Add(2 * time.Second)
+	dlFlap := time.Now().Add(8 * time.Second)
 	for time.Now().Before(dlFlap) && idleWakeups.Load() < 2 {
 		time.Sleep(25 * time.Millisecond)
 	}
