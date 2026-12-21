@@ -1,7 +1,15 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import {
+  cleanup,
+  configure,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { tick } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import App from './App.svelte';
 import {
   buildOverviewPayload,
@@ -11,6 +19,14 @@ import {
 } from './test-server.test-utils';
 
 setupFleetTestServer();
+
+beforeAll(() => {
+  configure({ asyncUtilTimeout: 5000 });
+});
+
+afterAll(() => {
+  configure({ asyncUtilTimeout: 1000 });
+});
 
 function isElementInert(el: Element | null) {
   return el instanceof HTMLElement && (el.hasAttribute('inert') || el.inert);

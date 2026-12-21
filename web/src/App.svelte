@@ -1,5 +1,19 @@
+<script module lang="ts">
+  import type { Component } from "svelte";
+  import type { NavContext } from "./lib/types";
+
+  type AdminRoute = "overview" | "agent" | "fleet" | "plugins" | "system";
+
+  type AdminViewComponent = Component<{ ctx: NavContext; subRoute: string }>;
+
+  type ChatViewComponent = Component<{ ctx?: Partial<NavContext>; sub?: string }>;
+
+  const adminViewCache: Partial<{ [K in AdminRoute]: AdminViewComponent }> = {};
+  let chatViewCache: ChatViewComponent | null = null;
+</script>
+
 <script lang="ts">
-  import { type Component, onMount } from "svelte";
+  import { onMount } from "svelte";
   import MobileHeader from "./components/MobileHeader.svelte";
   import ModalHost from "./components/ModalHost.svelte";
   import NavDrawer from "./components/NavDrawer.svelte";
@@ -10,13 +24,6 @@
   import { AUTH_REQUIRED_EVENT } from "./lib/api";
   import { getStringProp, readErrorMessage, readJsonObject } from "./lib/decode";
   import { appStore } from "./lib/stores/app.svelte";
-  import type { NavContext } from "./lib/types";
-
-  type AdminRoute = "overview" | "agent" | "fleet" | "plugins" | "system";
-
-  type AdminViewComponent = Component<{ ctx: NavContext; subRoute: string }>;
-
-  type ChatViewComponent = Component<{ ctx?: Partial<NavContext>; sub?: string }>;
 
   const ADMIN_VIEW_LOADERS = {
     overview: () => import("./views/OverviewView.svelte"),
@@ -26,8 +33,11 @@
     system: () => import("./views/SystemView.svelte"),
   } satisfies { [K in AdminRoute]: () => Promise<{ default: AdminViewComponent }> };
 
-  let loadedAdminViews = $state<Partial<{ [K in AdminRoute]: AdminViewComponent }>>({});
-  let loadedChatView = $state<ChatViewComponent | null>(null);
+  let loadedAdminViews = $state<Partial<{ [K in AdminRoute]: AdminViewComponent }>>({
+    ...adminViewCache,
+  });
+
+  let loadedChatView = $state<ChatViewComponent | null>(chatViewCache);
   let viewLoadError = $state("");
 
   const activeAdminRoute = $derived<AdminRoute | null>(
@@ -54,6 +64,7 @@
       viewLoadError = "";
       void import("./views/ChatView.svelte").then(
         (mod) => {
+          chatViewCache = mod.default;
           loadedChatView = mod.default;
         },
         (err) => {
@@ -73,6 +84,7 @@
     viewLoadError = "";
     void ADMIN_VIEW_LOADERS[route]().then(
       (mod) => {
+        adminViewCache[route] = mod.default;
         loadedAdminViews = { ...loadedAdminViews, [route]: mod.default };
       },
       (err) => {
