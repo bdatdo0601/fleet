@@ -465,3 +465,136 @@ func TestTriageDoesNotRetryNonRetryable4xx(t *testing.T) {
 		t.Fatalf("expected immediate deterministic fallback surfacing on non-retryable 404, got %+v", got)
 	}
 }
+
+func TestTriageDecisionMaxTokensAndTruncatedStrictRejection(t *testing.T) {
+	t.Parallel()
+	if triageMinBatchMaxTokens != 4096 || triageMaxBatchMaxTokens != 8192 {
+		t.Fatalf("expected triage batch bounds [4096, 8192], got [%d, %d]", triageMinBatchMaxTokens, triageMaxBatchMaxTokens)
+	}
+	if maxCompleteTextLengthRetryCap != 16384 {
+		t.Fatalf("expected maxCompleteTextLengthRetryCap=16384, got %d", maxCompleteTextLengthRetryCap)
+	}
+	for _, tc := range []struct {
+		cards int
+		want  int
+	}{
+		{cards: 1, want: 4096},
+		{cards: 3, want: 4096},
+		{cards: 4, want: 4400},
+		{cards: 8, want: 6400},
+		{cards: 20, want: 8192},
+	} {
+		if got := triageMaxTokensForBatch(tc.cards); got != tc.want {
+			t.Fatalf("triageMaxTokensForBatch(%d) = %d, want %d", tc.cards, got, tc.want)
+		}
+	}
+
+	clampedCfg := DefaultConfig()
+	clampedCfg.Compaction.ModelContextWindows = map[string]int{
+		DefaultTriageModel: 3072,
+	}
+	if got := triageBatchMaxTokens(clampedCfg, DefaultTriageModel, 8); got != 3072 {
+		t.Fatalf("expected triageBatchMaxTokens clamped to model context window 3072, got %d", got)
+	}
+	localCfg := DefaultConfig()
+	localCfg.LocalLLM.Enabled = true
+	localCfg.LocalLLM.NumCtx = 4096
+	if got := triageBatchMaxTokens(localCfg, "local/qwen3:8b", 8); got != 4096 {
+		t.Fatalf("expected triageBatchMaxTokens clamped to local num_ctx 4096, got %d", got)
+	}
+
+	var (
+		mu      sync.Mutex
+		mode    string
+		maxSeen []int
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			MaxTokens int `json:"max_tokens"`
+			Messages  []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		maxSeen = append(maxSeen, body.MaxTokens)
+		curMode := mode
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if curMode == "retry_succeeds" && len(maxSeen) == 2 {
+			var payload struct {
+				Packets []struct {
+					DigestID string `json:"digest_id"`
+				} `json:"packets"`
+			}
+			for _, m := range body.Messages {
+				if m.Role == "user" {
+					_ = json.Unmarshal([]byte(m.Content), &payload)
+				}
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"decisions": []map[string]any{{
+					"digest_id":   payload.Packets[0].DigestID,
+					"action":      "create_briefing",
+					"notify_mode": "silent",
+					"channel":     "general",
+					"urgency":     "fyi",
+					"headline":    "Recovered on retry",
+					"summary":     "Doubled token budget succeeded",
+				}},
+			})
+			writeOpenRouterCompletionJSON(w, string(raw), "stop")
+			return
+		}
+		_, _ = w.Write([]byte(`{"provider":"DeepSeek","choices":[{"finish_reason":"length","message":{"content":"","reasoning":"thinking..."}}],"usage":{"prompt_tokens":500,"completion_tokens":4096,"completion_tokens_details":{"reasoning_tokens":4096}}}`))
+	}))
+	defer llmSrv.Close()
+
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL + "/v1"
+	cfg.APIKey = "test-key"
+	cfg.Events.Triage.CompactionMode = CompactionModeOff
+	cfg.Events.Triage.Model = DefaultTriageModel
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	cfg = eng.Config()
+	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	pkt := seedCollectingDigestPacket(t, eng, "other:trunc", "general", "other", "info", "Large packet", "Body", 801, now)
+	queue := []stage2LLMRequestPacket{{Packet: pkt}}
+
+	// 1. When 4096 truncates due to reasoning spend, retry doubles to 8192 and succeeds.
+	mu.Lock()
+	mode = "retry_succeeds"
+	maxSeen = nil
+	mu.Unlock()
+	cards, err := eng.evaluateStage2TriageBatch(t.Context(), cfg, tCfg, queue, nil, nil, nil, nil, nil, now)
+	if err != nil || len(cards) != 1 || cards[0].Decision.Headline != "Recovered on retry" {
+		t.Fatalf("expected length retry recovery at 8192, got cards=%+v err=%v", cards, err)
+	}
+	mu.Lock()
+	gotMax := slices.Clone(maxSeen)
+	mu.Unlock()
+	if !slices.Equal(gotMax, []int{4096, 8192}) {
+		t.Fatalf("expected max_tokens [4096 8192], got %v", gotMax)
+	}
+
+	// 2. When both 4096 and 8192 exhaust on length, strict completion surfaces empty/truncated error.
+	mu.Lock()
+	mode = "always_length"
+	maxSeen = nil
+	mu.Unlock()
+	_, err = eng.evaluateStage2TriageBatch(t.Context(), cfg, tCfg, queue, nil, nil, nil, nil, nil, now)
+	if err == nil || !strings.Contains(err.Error(), "empty content") {
+		t.Fatalf("expected empty content error when doubled retry still truncates, got %v", err)
+	}
+	mu.Lock()
+	gotMax = slices.Clone(maxSeen)
+	mu.Unlock()
+	if !slices.Equal(gotMax, []int{4096, 8192}) {
+		t.Fatalf("expected max_tokens [4096 8192] on always_length, got %v", gotMax)
+	}
+}

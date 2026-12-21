@@ -69,6 +69,7 @@ func writeOpenRouterCompletionJSON(w http.ResponseWriter, content string, finish
 
 type capturedStage2Request struct {
 	Model           string
+	MaxTokens       int
 	UserRaw         string
 	Packets         []map[string]any
 	ActiveBriefings []map[string]any
@@ -78,8 +79,9 @@ type capturedStage2Request struct {
 
 func decodeStage2Request(r *http.Request) (capturedStage2Request, error) {
 	var req struct {
-		Model    string `json:"model"`
-		Messages []struct {
+		Model     string `json:"model"`
+		MaxTokens int    `json:"max_tokens"`
+		Messages  []struct {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
@@ -104,6 +106,7 @@ func decodeStage2Request(r *http.Request) (capturedStage2Request, error) {
 	_, hasUC := rawMap["user_context"]
 	return capturedStage2Request{
 		Model:           req.Model,
+		MaxTokens:       req.MaxTokens,
 		UserRaw:         userRaw,
 		Packets:         typed.Packets,
 		ActiveBriefings: typed.ActiveBriefings,
@@ -754,6 +757,7 @@ func TestTriageBatchChunkingAndStrictTruncationSplitRecovery(t *testing.T) {
 		t.Parallel()
 		var mu sync.Mutex
 		var callSizes []int
+		var fourMaxTokens []int
 
 		eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
 			capReq, err := decodeStage2Request(r)
@@ -767,10 +771,13 @@ func TestTriageBatchChunkingAndStrictTruncationSplitRecovery(t *testing.T) {
 			}
 			mu.Lock()
 			callSizes = append(callSizes, len(capReq.Packets))
+			if len(capReq.Packets) == 4 {
+				fourMaxTokens = append(fourMaxTokens, capReq.MaxTokens)
+			}
 			mu.Unlock()
 
 			if len(capReq.Packets) == 4 {
-				// Simulate length truncation mid-JSON so CompleteTextStrict triggers split-retry.
+				// Simulate length truncation mid-JSON so CompleteTextJSONSchema retries at 2x, then triggers split-retry.
 				writeOpenRouterCompletionJSON(w, `{"decisions":[{"digest_id":"partial"`, "length")
 				return
 			}
@@ -807,9 +814,13 @@ func TestTriageBatchChunkingAndStrictTruncationSplitRecovery(t *testing.T) {
 
 		mu.Lock()
 		gotSizes := slices.Clone(callSizes)
+		gotFourMax := slices.Clone(fourMaxTokens)
 		mu.Unlock()
-		if !slices.Equal(gotSizes, []int{4, 2, 2}) {
-			t.Fatalf("expected split-retry call sizes [4 2 2], got %v", gotSizes)
+		if !slices.Equal(gotFourMax, []int{4400, 8800}) {
+			t.Fatalf("expected length-retry max_tokens [4400 8800] before split, got %v", gotFourMax)
+		}
+		if !slices.Equal(gotSizes, []int{4, 4, 2, 2}) {
+			t.Fatalf("expected length-retry then split-retry call sizes [4 4 2 2], got %v", gotSizes)
 		}
 
 		for _, id := range pktIDs {

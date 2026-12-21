@@ -401,6 +401,14 @@ func TestCompleteTextStrictRejectsLengthTruncationAndConstrainsInkling(t *testin
 	if _, hasReasoning := dsStream["reasoning"]; hasReasoning {
 		t.Fatalf("expected no reasoning override on streaming deepseek-v4.1-flash-1214, got %#v", dsStream["reasoning"])
 	}
+	dsOtherLow := BuildChatRequestBody(cfg, cfg.BaseURL, "deepseek/deepseek-chat-v3.1", msgs, nil, false, 4096, false)
+	if r, _ := dsOtherLow["reasoning"].(map[string]any); r["effort"] != "low" {
+		t.Fatalf("expected reasoning.effort=low for non-streaming deepseek/deepseek-chat-v3.1, got %#v", dsOtherLow["reasoning"])
+	}
+	dsOtherMin := BuildChatRequestBody(cfg, cfg.BaseURL, "deepseek/deepseek-chat-v3.1", msgs, nil, false, 512, false)
+	if r, _ := dsOtherMin["reasoning"].(map[string]any); r["effort"] != "minimal" {
+		t.Fatalf("expected reasoning.effort=minimal for small deepseek/deepseek-chat-v3.1, got %#v", dsOtherMin["reasoning"])
+	}
 
 	var mode string
 	var seenMaxTokens []int
@@ -447,7 +455,19 @@ func TestCompleteTextStrictRejectsLengthTruncationAndConstrainsInkling(t *testin
 		t.Fatalf("unexpected telemetry records on strict length retry: %+v", recs)
 	}
 
-	// 2. At cap (2048), CompleteTextStrict fails without retrying and records status=error.
+	// 2. Triage-sized budget (4096) retries once by doubling to 8192 on finish_reason=length.
+	recs = nil
+	seenMaxTokens = nil
+	mode = "retry_then_stop"
+	out, err = cli.CompleteTextStrict(ctx, testCfg, "deepseek/deepseek-v4.1-flash-1214", "sys", "usr", 4096)
+	if err != nil || out != `{"ok":true}` {
+		t.Fatalf("expected CompleteTextStrict triage retry to succeed, got out=%q err=%v", out, err)
+	}
+	if len(seenMaxTokens) != 2 || seenMaxTokens[0] != 4096 || seenMaxTokens[1] != 8192 {
+		t.Fatalf("expected max_tokens [4096, 8192], got %v", seenMaxTokens)
+	}
+
+	// 3. At cap (16384), CompleteTextStrict fails without retrying and records status=error.
 	recs = nil
 	seenMaxTokens = nil
 	mode = "always_length"
@@ -459,7 +479,7 @@ func TestCompleteTextStrictRejectsLengthTruncationAndConstrainsInkling(t *testin
 		t.Fatalf("expected 1 error call at cap, max=%v recs=%+v", seenMaxTokens, recs)
 	}
 
-	// 3. Non-strict CompleteText keeps returning non-empty length-truncated text with status=ok.
+	// 4. Non-strict CompleteText keeps returning non-empty length-truncated text with status=ok.
 	recs = nil
 	seenMaxTokens = nil
 	txt, err := cli.CompleteText(ctx, testCfg, "anthropic/claude-haiku-5.5", "sys", "usr", MaxCompleteTextLengthRetryCap)
