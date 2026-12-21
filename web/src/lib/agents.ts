@@ -56,6 +56,7 @@ export interface SpawnSessionResponse {
   harness: string;
   backend: string;
   target_device: string;
+  session?: AgentSession;
 }
 
 export interface RespondPayload {

@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { api } from '../../../lib/api';
-  import { getArrayProp, getStringProp, isJsonObject, readErrorMessage } from '../../../lib/decode';
-  import type { AgentSession } from '../../../lib/types';
-  import SvgIcon from '../../SvgIcon.svelte';
+  import { api } from '../../lib/api';
+  import { getArrayProp, getStringProp, isJsonObject, readErrorMessage } from '../../lib/decode';
+  import type { AgentSession } from '../../lib/types';
+  import SvgIcon from '../SvgIcon.svelte';
 
   interface Props {
     sessions: AgentSession[];

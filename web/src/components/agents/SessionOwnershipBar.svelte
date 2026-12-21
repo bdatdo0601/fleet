@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api } from "../../../lib/api";
+  import { api } from "../../lib/api";
   import {
     attachSessionToBriefing,
     attachSessionToTopic,
@@ -7,11 +7,11 @@
     detachSessionFromBriefing,
     detachSessionFromTopic,
     formatOwnerChipLabel,
-  } from "../../../lib/chat/sessionOwnerApi";
-  import type { TopicRecord } from "../../../lib/chat/topics";
-  import { readErrorMessage } from "../../../lib/decode";
-  import { appStore } from "../../../lib/stores/app.svelte";
-  import type { LiveBriefingBoard, LiveBriefingItem, SessionOwnerSummary } from "../../../lib/triageTypes";
+  } from "../../lib/chat/sessionOwnerApi";
+  import type { TopicRecord } from "../../lib/chat/topics";
+  import { readErrorMessage } from "../../lib/decode";
+  import { appStore } from "../../lib/stores/app.svelte";
+  import type { LiveBriefingBoard, LiveBriefingItem, SessionOwnerSummary } from "../../lib/triageTypes";
 
   interface Props {
     sessionId: string;

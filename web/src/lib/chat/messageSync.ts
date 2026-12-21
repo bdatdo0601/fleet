@@ -221,7 +221,6 @@ export function dispatchStreamMetadataSSE(
     | 'fetchLocationStatus'
     | 'onLocationUpdated'
     | 'onAutoApproveUpdated'
-    | 'onSessionsSSE'
     | 'onSchedulesSSE'
     | 'onBriefingSSE'
   >,
@@ -241,18 +240,9 @@ export function dispatchStreamMetadataSSE(
     scheduleAllTopicsRefresh();
   } else if (type === 'digest_updated' || type === 'briefing_updated') {
     deps.onBriefingSSE?.(type, d);
-    deps.onSessionsSSE?.(type, d);
-  } else if (
-    type === 'session_progress' ||
-    type === 'session_owners_updated' ||
-    type === 'attention_updated'
-  ) {
-    deps.onSessionsSSE?.(type, d);
-
-    if (type !== 'session_progress') {
-      deps.onBriefingSSE?.(type, d);
-      scheduleAllTopicsRefresh();
-    }
+  } else if (type === 'session_owners_updated' || type === 'attention_updated') {
+    deps.onBriefingSSE?.(type, d);
+    scheduleAllTopicsRefresh();
   }
 }
 

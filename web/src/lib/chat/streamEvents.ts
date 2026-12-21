@@ -83,7 +83,6 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     }
 
     if (wasDisconnected) {
-      deps.onSessionsSSE?.('resync', d);
       void loadChannelData();
       void ctx.refreshChannelsNow();
       void deps.refreshAllTopics?.();
@@ -102,7 +101,6 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
 
     if (type !== 'ready' && state.lastSSESeq !== null && seq > state.lastSSESeq + 1) {
       ctx.scheduleGapResync();
-      deps.onSessionsSSE?.('resync', d);
     }
 
     if (state.lastSSESeq === null || seq > state.lastSSESeq) {

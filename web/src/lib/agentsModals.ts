@@ -5,7 +5,6 @@ import type { AgentStateChip, FollowUpResponse, SpawnSessionResponse } from './a
 import { loadSpawnMetadata } from './agentsSpawn';
 import { api } from './api';
 import { isBoolean, isString, type JsonObject } from './decode';
-import { reconcileKeyedArray, reconcileValue } from './reconcile';
 import { appStore } from './stores/app.svelte';
 import type {
   AgentArtifactEntry,
@@ -148,12 +147,6 @@ export const persistedAgentFilter: PersistedAgentsFilter = {
   query: '',
 };
 
-export interface AgentSessionsSSEOpts {
-  getTab: () => AgentsTab;
-  getSessions: () => AgentSession[];
-  setSessions: (next: AgentSession[]) => void;
-}
-
 /** Progress events are full hub snapshots when session_id, state, and live are present. */
 export function isSessionSnapshot(data?: JsonObject | null): data is JsonObject & AgentSession {
   return Boolean(
@@ -175,146 +168,6 @@ export function isStaleSessionSnapshot(
       incoming.updated_at &&
       Date.parse(previous.updated_at) > Date.parse(incoming.updated_at)
   );
-}
-
-export function mergeSessionProgress(
-  list: AgentSession[],
-  update:
-    | { mode: 'replace'; snapshot: AgentSession | undefined; insertMissing?: boolean }
-    | { mode: 'merge'; patch: Partial<AgentSession> | undefined }
-) {
-  const incoming = update.mode === 'replace' ? update.snapshot : update.patch;
-  const sid = incoming?.session_id;
-
-  if (!sid) {
-    return { sessions: list, matched: false, changed: false };
-  }
-
-  const idx = list.findIndex((s) => s.session_id === sid);
-
-  if (idx >= 0) {
-    const previous = list[idx];
-
-    if (isStaleSessionSnapshot(previous, incoming)) {
-      return { sessions: list, matched: true, changed: false };
-    }
-
-    const nextItem: AgentSession =
-      update.mode === 'replace' && update.snapshot ? update.snapshot : { ...previous, ...incoming };
-
-    const copy = list.slice();
-    copy[idx] = nextItem;
-
-    return { sessions: copy, matched: true, changed: true };
-  }
-
-  if (update.mode === 'replace' && update.insertMissing && update.snapshot) {
-    return { sessions: [update.snapshot, ...list], matched: false, changed: true };
-  }
-
-  return { sessions: list, matched: false, changed: false };
-}
-
-export function subscribeAgentSessionsSSE(opts: AgentSessionsSSEOpts) {
-  if (typeof window === 'undefined') {
-    return () => undefined;
-  }
-
-  let sseTimer: ReturnType<typeof setTimeout> | null = null;
-  let reloadSeq = 0;
-  let needReload = false;
-
-  const applySessionProgressUpdate = (updated: Partial<AgentSession> | undefined) => {
-    const current = opts.getSessions();
-
-    const {
-      sessions: next,
-      matched,
-      changed,
-    } = mergeSessionProgress(current, { mode: 'merge', patch: updated });
-
-    if (!matched) {
-      return false;
-    }
-
-    if (changed && updated?.session_id) {
-      const existing = current.find((s) => s.session_id === updated.session_id);
-      const merged = next.find((s) => s.session_id === updated.session_id);
-
-      if (existing && merged) {
-        reconcileValue(existing, merged);
-        opts.setSessions(current);
-      }
-    }
-
-    return true;
-  };
-
-  const refreshSessionsAndDraw = async () => {
-    if (!needReload) {
-      return;
-    }
-
-    needReload = false;
-    const seq = ++reloadSeq;
-
-    try {
-      const res = await api<{ sessions?: AgentSession[] }>(
-        'GET',
-        '/v1/sessions?include_closed=true'
-      );
-
-      if (seq === reloadSeq) {
-        opts.setSessions(
-          reconcileKeyedArray(opts.getSessions(), res.sessions || [], (s) => s.session_id)
-        );
-      }
-    } catch {
-      return;
-    }
-  };
-
-  const onSSE = (ev: Event) => {
-    if (!(ev instanceof CustomEvent)) {
-      return;
-    }
-
-    // WARNING: fleet-sse dispatches CustomEvent with { type, payload } detail from appStore.dispatchSSE.
-    const customEv = ev as CustomEvent<{ type?: string; payload?: { data?: AgentSession } }>;
-    const t = customEv.detail.type || '';
-
-    if (t !== 'session_progress' && t !== 'attention_updated') {
-      return;
-    }
-
-    if (opts.getTab() !== 'sessions' || appStore.modalOpen || appStore.editing) {
-      return;
-    }
-
-    if (t !== 'session_progress' || !applySessionProgressUpdate(customEv.detail.payload?.data)) {
-      needReload = true;
-    }
-
-    if (sseTimer) {
-      clearTimeout(sseTimer);
-    }
-
-    sseTimer = setTimeout(() => {
-      sseTimer = null;
-      void refreshSessionsAndDraw();
-    }, 350);
-  };
-
-  window.addEventListener('fleet-sse', onSSE);
-
-  return () => {
-    window.removeEventListener('fleet-sse', onSSE);
-
-    if (sseTimer) {
-      clearTimeout(sseTimer);
-      sseTimer = null;
-    }
-  };
 }
 
 export function subscribeSessionProgressSSE(

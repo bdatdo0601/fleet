@@ -1,4 +1,5 @@
 import { sessionCaps } from '../agents';
+import { appStore } from '../stores/app.svelte';
 import type { AgentSession } from '../types';
 
 export interface NavigatorLike {
@@ -457,5 +458,32 @@ export function resolveSessionDeepLink(
         hint: 'Copy SSH attach command or open ssh:// URI.',
         rexTarget: null,
       } satisfies ResolvedSessionDeepLink;
+  }
+}
+
+export function hostPrefixForPlatform(plat: string) {
+  if (plat === 'ios' || plat === 'macos') {
+    return 'Rex host';
+  }
+
+  if (plat === 'android') {
+    return 'RexPocket host';
+  }
+
+  return 'Rex / RexPocket host';
+}
+
+export function openRexAppNotice(linkInfo: ResolvedSessionDeepLink) {
+  if (!linkInfo.appUrl.startsWith('rex://')) {
+    return;
+  }
+
+  const rex = linkInfo.rexTarget;
+
+  if (rex?.session) {
+    void appStore.copyText(rex.session);
+    appStore.toast(`Opening Rex — ${rex.session} on ${rex.host || 'host'}`, 'ok');
+  } else {
+    appStore.toast(`Opening Rex on ${rex?.host || 'host'}`, 'ok');
   }
 }

@@ -1,16 +1,27 @@
 // oxlint-disable landmines/colocated-tests -- exercises ChatView's session drawer and chat stream together
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import ModalHost from '../components/ModalHost.svelte';
+import ToastContainer from '../components/ToastContainer.svelte';
 import { appStore } from '../lib/stores/app.svelte';
-import { setupFleetTestServer, testServer } from '../test-server.test-utils';
+import { mockPostJson, setupFleetTestServer, testServer } from '../test-server.test-utils';
 import ChatView from './ChatView.svelte';
 
 setupFleetTestServer();
 
 afterEach(() => {
   cleanup();
+
+  while (appStore.modalOpen) {
+    appStore.closeModal();
+  }
+
+  for (const toast of appStore.toasts.slice()) {
+    appStore.dismissToast(toast.id);
+  }
+
   vi.useRealTimers();
   window.location.hash = '';
   localStorage.clear();
@@ -23,6 +34,8 @@ async function openChat() {
   window.location.hash = '#chat';
   await appStore.refresh();
   render(ChatView, { props: { sub: '' } });
+  render(ModalHost);
+  render(ToastContainer);
   await screen.findByText(/Configure your OpenRouter API key/);
 }
 
@@ -33,6 +46,14 @@ async function openSessions() {
 describe('Chat session cards', () => {
   it('replaces progress, approvals and completed turn details without a list request', async () => {
     let loads = 0;
+
+    const completedBuild = {
+      ...build,
+      state: 'idle',
+      summary: 'Tests passed',
+      last_digest: { turn_number: 1, final_assistant: 'Build finished' },
+    };
+
     testServer.use(
       http.get('/v1/sessions', () => {
         loads += 1;
@@ -40,7 +61,9 @@ describe('Chat session cards', () => {
         return HttpResponse.json({
           sessions: [{ ...build, live_progress: { phase: 'Planning' } }],
         });
-      })
+      }),
+      http.get('/v1/sessions/s1', () => HttpResponse.json({ session: completedBuild })),
+      http.get('/v1/sessions/s1/artifacts', () => HttpResponse.json({ artifacts: [] }))
     );
     await openChat();
     await openSessions();
@@ -84,21 +107,22 @@ describe('Chat session cards', () => {
     );
     expect(screen.getByText('Waiting (1)')).toBeTruthy();
 
-    appStore.dispatchSSE('session_progress', {
-      data: {
-        ...build,
-        state: 'idle',
-        summary: 'Tests passed',
-        last_digest: { final_assistant: 'Build finished' },
-      },
-    });
+    appStore.dispatchSSE('session_progress', { data: completedBuild });
     await tick();
     expect(screen.queryByText('Run: make test')).toBeNull();
     expect(screen.queryByText('2 files')).toBeNull();
     expect(screen.getByText('Tests passed')).toBeTruthy();
-    await fireEvent.click(screen.getByRole('button', { name: /Details ▾/ }));
-    expect(screen.getByText('Build finished')).toBeTruthy();
     expect(loads).toBe(1);
+
+    const inspectTrigger = screen.getByText('Builder').closest('button');
+
+    if (!inspectTrigger) {
+      throw new Error('Expected inspect button for Builder');
+    }
+
+    await fireEvent.click(inspectTrigger);
+    const dialog = await screen.findByRole('dialog', { name: 'Session: Builder' });
+    expect(within(dialog).getByText('Build finished')).toBeTruthy();
   });
 
   it('loads all sessions even after early progress and keeps updates during the fetch', async () => {
@@ -124,28 +148,54 @@ describe('Chat session cards', () => {
     expect(screen.getByText('Finishing tests')).toBeTruthy();
   });
 
-  it('keeps a draft focused without pausing updates to other cards', async () => {
+  it('sends follow-up via the unified modal while live SSE updates other cards', async () => {
     const replying = { ...review, effective_capabilities: { follow_up_idle: { ok: true } } };
     testServer.use(
       http.get('/v1/sessions', () => HttpResponse.json({ sessions: [build, replying] }))
     );
     await openChat();
     await openSessions();
-    const field = await screen.findByRole('textbox', { name: 'Follow-up prompt for Reviewer' });
-    field.focus();
-    await fireEvent.input(field, { target: { value: 'Check coverage' } });
-    appStore.dispatchSSE('session_progress', {
-      data: { ...review, state: 'working', summary: 'Reading diff' },
-    });
+
+    const reviewCard = (await screen.findByText('Reviewer')).closest('article');
+
+    if (!reviewCard) {
+      throw new Error('Expected article for Reviewer');
+    }
+
+    await fireEvent.click(within(reviewCard).getByRole('button', { name: 'Follow-Up' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Follow-Up: Reviewer' });
+    const promptBox = within(dialog).getByLabelText('Follow-Up Prompt');
+    await fireEvent.input(promptBox, { target: { value: 'Check coverage' } });
+
     appStore.dispatchSSE('session_progress', {
       data: { ...build, live_progress: { phase: 'Packaging' } },
     });
-    await tick();
-    expect(screen.getByText('Packaging')).toBeTruthy();
-    expect(document.activeElement).toBe(field);
-    expect(screen.getByDisplayValue('Check coverage')).toBe(field);
-    field.blur();
-    await screen.findByText('Reading diff');
+    await screen.findByText('Packaging');
+    expect(screen.getByDisplayValue('Check coverage')).toBe(promptBox);
+
+    const followUpPromise = mockPostJson('/v1/sessions/s2/follow-up', {
+      session_id: 's2',
+      via: 'pty',
+      mode: 'auto',
+    });
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Send Follow-Up' }));
+    expect(await followUpPromise).toEqual({ message: 'Check coverage', mode: 'auto' });
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Follow-Up: Reviewer' })).toBeNull()
+    );
+  });
+
+  it('refreshes the chat sessions drawer on appStore background refresh', async () => {
+    let sessions = [build];
+    testServer.use(http.get('/v1/sessions', () => HttpResponse.json({ sessions })));
+    await openChat();
+    await openSessions();
+    await screen.findByText('Builder');
+
+    sessions = [build, review];
+    await appStore.refresh({ background: true });
+    await screen.findByText('Reviewer');
   });
 
   it('moves sessions between live and closed without leaving duplicate cards', async () => {
@@ -247,7 +297,7 @@ it('summarizes matching sessions on demand and marks a snapshot stale without po
   expect(screen.queryByText('Build passed on Linux.')).toBeNull();
 });
 
-it('renders Antigravity remote link ahead of Rex on antigravity:rex cards while keeping Rex in Details', async () => {
+it('renders Antigravity remote link ahead of Rex on antigravity:rex cards while keeping Rex in Rex / SSH', async () => {
   const agyRemoteURL =
     'https://antigravity.google.com/r/rex-inst-99?p=c%2F74bf2893-9a8f-4f6b-ab24-e3de5a7d9cbc';
 
@@ -277,6 +327,6 @@ it('renders Antigravity remote link ahead of Rex on antigravity:rex cards while 
   expect(primaryLink.getAttribute('href')).toBe(agyRemoteURL);
   expect(screen.queryByRole('link', { name: /^Rex(?:Pocket)? ↗$/ })).toBeNull();
 
-  await fireEvent.click(screen.getByRole('button', { name: /Details ▾/ }));
+  await fireEvent.click(screen.getByRole('button', { name: 'Rex / SSH' }));
   expect(screen.getByRole('link', { name: /^Rex(?:Pocket)? ↗$/ })).toBeTruthy();
 });
