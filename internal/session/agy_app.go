@@ -675,6 +675,7 @@ func startAgyAppSession(opts StartOpts, directory string) error {
 			_, _ = fmt.Fprintf(stderr, "fleet session agy: could not open Antigravity app: %v\n", oErr)
 		}
 	}
-	_, _ = fmt.Fprintln(stdout, "Open it in the Antigravity app or at https://antigravity.google.com")
+	remoteURL := ResolveAgyAppRemoteURL(context.Background(), conv.ID)
+	_, _ = fmt.Fprintln(stdout, "Open it in the Antigravity app or at "+cmp.Or(remoteURL, defaultAntigravityCompanionOrigin))
 	return nil
 }

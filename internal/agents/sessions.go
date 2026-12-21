@@ -261,6 +261,9 @@ func sanitizeRemoteURL(raw string) string {
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
 		return ""
 	}
+	if strings.EqualFold(u.Hostname(), "antigravity.google") && (strings.HasPrefix(u.Path, "/r/") || strings.HasPrefix(u.Path, "/remote/")) {
+		u.Host = "antigravity.google.com"
+	}
 	return u.String()
 }
 
