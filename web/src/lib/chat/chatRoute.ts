@@ -31,7 +31,7 @@ import {
   syncChannelTopicsState,
 } from './messageSync';
 import type { createChatScrollFollow } from './scrollFollow';
-import { createChatStreamController, type SSEEventPayload } from './stream';
+import { createChatStreamController } from './stream';
 import { loadChatDrawerPrefs, type TopicRecord } from './topics';
 
 type ChatScrollFollow = ReturnType<typeof createChatScrollFollow>;
@@ -56,7 +56,6 @@ export interface ChatRouteHooks {
   getDrawerRootEl: () => HTMLElement | null;
   getMsgListEl: () => HTMLDivElement | null;
   closePopover: () => void;
-  onSessionsSSE: (type: string, payload: SSEEventPayload) => void;
   onSchedulesSSE?: (type: string) => void;
   onBriefingSSE?: (type: string) => void;
   onDismissPendingApproval: (id: string) => boolean;
@@ -432,7 +431,6 @@ export function createChatRouteController(
         s.queuedCount = nextQueued;
       },
       onToast: (msg, level) => appStore.toast(msg, level || 'info'),
-      onSessionsSSE: hooks.onSessionsSSE,
       onSchedulesSSE: hooks.onSchedulesSSE,
       onBriefingSSE: hooks.onBriefingSSE,
       onDismissPendingApproval: hooks.onDismissPendingApproval,

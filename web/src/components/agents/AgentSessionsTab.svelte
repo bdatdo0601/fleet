@@ -1,75 +1,125 @@
 <script lang="ts">
   import {
     type AgentStateChip,
-    agentStateVariant,
     bucketAgentSessions,
-    canControlSession,
     closeAllAgents,
-    closeSession,
     computeScopeLiveStats,
     filterSessionsByFacets,
     filterSessionsByStateChip,
-    formatLiveProgressSummary,
-    formatRepoLabel,
-    sessionCaps,
+    type RespondPayload,
+    respondToPendingSession,
   } from "../../lib/agents";
-  import { formatDuration, relTime } from "../../lib/api";
-  import { resolveSessionDeepLink } from "../../lib/chat/sessionsDeepLink";
+  import { filterDrawerSessions } from "../../lib/chat/sessions";
   import { appStore } from "../../lib/stores/app.svelte";
+  import type { SessionOwnerSummary } from "../../lib/triageTypes";
   import type { AgentSession, PathsCatalog } from "../../lib/types";
-  import {
-    chipCls,
-    EMPTY_BOX_CLS,
-    TABLE_CLS,
-    TABLE_TD_CLS,
-    TABLE_TH_CLS,
-    TABLE_WRAP_CLS,
-    TBODY_CLS,
-    THEAD_CLS,
-  } from "../../lib/uiClasses";
-  import Badge from "../Badge.svelte";
+  import { ALERT_DANGER_CLS, chipCls, EMPTY_BOX_CLS } from "../../lib/uiClasses";
   import KanbanBoard, { type KanbanColumn } from "../KanbanBoard.svelte";
   import Section from "../Section.svelte";
   import FilterChips from "../ui/FilterChips.svelte";
   import ViewToggle from "../ViewToggle.svelte";
-  import { openFollowUpModal } from "./AgentFollowUpModal.svelte";
-  import { openAgentInspectModal } from "./AgentInspectModal.svelte";
+  import AgentSessionCard from "./AgentSessionCard.svelte";
+  import AgentSessionsTable from "./AgentSessionsTable.svelte";
+  import SessionActivitySummary from "./SessionActivitySummary.svelte";
 
   interface Props {
+    layout?: "page" | "drawer";
     sessions: AgentSession[];
-    pathsCatalog: PathsCatalog;
-    devices: string[];
+    sessionOwners?: Record<string, SessionOwnerSummary>;
+    deviceIPMap?: Record<string, string>;
+    pathsCatalog?: PathsCatalog;
+    devices?: string[];
     loading: boolean;
-    highlightWaiting: boolean;
-    viewMode: "board" | "list";
-    showStale: boolean;
-    stateChip: AgentStateChip;
-    deviceFilter: string;
-    harnessFilter: string;
-    repoFilter: string;
-    queryFilter: string;
-    onPersistedChange: () => void;
-    onViewModeChange: (next: "board" | "list") => void;
+    loadedOnce?: boolean;
+    loadError?: string;
+    highlightWaiting?: boolean;
+    viewMode?: "board" | "list";
+    showStale?: boolean;
+    stateChip?: AgentStateChip;
+    deviceFilter?: string;
+    harnessFilter?: string;
+    repoFilter?: string;
+    queryFilter?: string;
+    onPersistedChange?: () => void;
+    onViewModeChange?: (next: "board" | "list") => void;
+    onSpawn?: () => void;
+    onAskInChat?: (session: AgentSession) => Promise<void> | void;
+    onOpenFleet?: () => void;
     onRefresh: () => Promise<void>;
   }
 
   let {
+    layout = "page",
     sessions,
-    pathsCatalog,
-    devices,
+    sessionOwners = {},
+    deviceIPMap = {},
+    pathsCatalog = { paths: [], repos: [], workspaces: {} },
+    devices = [],
     loading,
-    highlightWaiting,
-    viewMode,
-    showStale = $bindable(),
-    stateChip = $bindable(),
-    deviceFilter = $bindable(),
-    harnessFilter = $bindable(),
-    repoFilter = $bindable(),
-    queryFilter = $bindable(),
-    onPersistedChange,
-    onViewModeChange,
+    loadedOnce = false,
+    loadError = "",
+    highlightWaiting = false,
+    viewMode = "board",
+    showStale = $bindable(false),
+    stateChip = $bindable<AgentStateChip>("live"),
+    deviceFilter = $bindable(""),
+    harnessFilter = $bindable(""),
+    repoFilter = $bindable(""),
+    queryFilter = $bindable(""),
+    onPersistedChange = () => undefined,
+    onViewModeChange = () => undefined,
+    onSpawn,
+    onAskInChat,
+    onOpenFleet,
     onRefresh,
   }: Props = $props();
+
+  let activeAttachID = $state("");
+  let respondBusyByID = $state<Record<string, boolean>>({});
+  let drawerStateFilter = $state<"all" | "waiting" | "working" | "idle">("all");
+  let drawerQuery = $state("");
+  let drawerShowClosed = $state(false);
+  let pageListEl = $state<HTMLDivElement | null>(null);
+  let drawerListEl = $state<HTMLDivElement | null>(null);
+
+  function omitRecordKey(record: Record<string, boolean>, key: string) {
+    const next = { ...record };
+    delete next[key];
+
+    return next;
+  }
+
+  function toggleAttach(sid: string) {
+    activeAttachID = activeAttachID === sid ? "" : sid;
+  }
+
+  async function handleRespond(ag: AgentSession, payload: Omit<RespondPayload, "action_id">) {
+    const sid = ag.session_id;
+    respondBusyByID = { ...respondBusyByID, [sid]: true };
+
+    try {
+      await respondToPendingSession(
+        sid,
+        { action_id: ag.pending_action?.action_id || "", ...payload },
+        () => onRefresh()
+      );
+    } finally {
+      respondBusyByID = omitRecordKey(respondBusyByID, sid);
+    }
+  }
+
+  function jumpToSessionCard(container: HTMLElement | null, id: string) {
+    if (!container) {
+      return;
+    }
+
+    const card = Array.from(container.querySelectorAll<HTMLElement>("[data-session-id]")).find(
+      (el) => el.dataset.sessionId === id
+    );
+
+    card?.scrollIntoView({ block: "start" });
+    card?.focus({ preventScroll: true });
+  }
 
   const harnesses = $derived(
     [...new Set(sessions.map((s) => s.harness).filter((h): h is string => Boolean(h)))].sort()
@@ -97,9 +147,24 @@
   const buckets = $derived(bucketAgentSessions(facetMatched));
   const listFiltered = $derived(filterSessionsByStateChip(facetMatched, stateChip));
 
+  const pageLiveFiltered = $derived(
+    viewMode === "board"
+      ? [...buckets.waiting, ...buckets.working, ...buckets.waitingProcess, ...buckets.idle]
+      : listFiltered.filter((s) => s.live && s.state !== "closed" && s.state !== "exited")
+  );
+
   const scopeStats = $derived(
     computeScopeLiveStats(sessions, appStore.isAdmin, deviceFilter, appStore.caller?.name)
   );
+
+  const stateChipItems = [
+    { id: "live", label: "Live" },
+    { id: "waiting", label: "Waiting" },
+    { id: "working", label: "Working" },
+    { id: "waiting_process", label: "Waiting on Process" },
+    { id: "idle", label: "Idle" },
+    { id: "all", label: "All (incl. closed)" },
+  ] as const;
 
   const boardColumns = $derived.by(() => {
     const cols: KanbanColumn<AgentSession>[] = [
@@ -147,334 +212,339 @@
     return cols;
   });
 
-  const stateChipItems = [
-    { id: "live", label: "Live" },
-    { id: "waiting", label: "Waiting" },
-    { id: "working", label: "Working" },
-    { id: "waiting_process", label: "Waiting on Process" },
-    { id: "idle", label: "Idle" },
-    { id: "all", label: "All (incl. closed)" },
-  ] as const;
+  const drawerAllBuckets = $derived(bucketAgentSessions(sessions));
+
+  const drawerLiveAll = $derived([
+    ...drawerAllBuckets.waiting,
+    ...drawerAllBuckets.working,
+    ...drawerAllBuckets.waitingProcess,
+    ...drawerAllBuckets.idle,
+  ]);
+
+  const drawerFilterCounts = $derived({
+    all: drawerLiveAll.length,
+    waiting: drawerAllBuckets.waiting.length,
+    working: drawerAllBuckets.working.length + drawerAllBuckets.waitingProcess.length,
+    idle: drawerAllBuckets.idle.length,
+  });
+
+  const drawerFilteredLive = $derived(
+    filterDrawerSessions(drawerLiveAll, {
+      stateFilter: drawerStateFilter,
+      query: drawerQuery,
+    })
+  );
+
+  const drawerFilteredBuckets = $derived(bucketAgentSessions(drawerFilteredLive));
+
+  const drawerSections = $derived(
+    [
+      { heading: "NEEDS ATTENTION", items: drawerFilteredBuckets.waiting },
+      {
+        heading: "WORKING",
+        items: [...drawerFilteredBuckets.working, ...drawerFilteredBuckets.waitingProcess],
+      },
+      { heading: "IDLE", items: drawerFilteredBuckets.idle },
+    ].filter((sec) => sec.items.length > 0)
+  );
+
+  const drawerClosedFiltered = $derived(
+    drawerShowClosed
+      ? filterDrawerSessions(drawerAllBuckets.stale, {
+          stateFilter: "all",
+          query: drawerQuery,
+        }).slice(0, 20)
+      : []
+  );
 
   const toolbarSelectCls = "max-md:flex-[1_1_calc(50%-4px)] max-md:min-w-0";
-
-  const trClickableCls =
-    "max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5 cursor-pointer hover:[&_td]:bg-surface-alt";
-
-  const tdPrimaryCls =
-    "px-3 py-2.5 border-b border-border-subtle align-top max-md:block max-md:text-left max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:border-b max-md:border-border max-md:text-[12.5px] max-md:break-words max-md:before:hidden";
-
-  const tdActionsCls =
-    "px-3 py-2.5 border-b border-border-subtle align-top max-md:flex max-md:flex-col max-md:items-stretch max-md:gap-2.5 max-md:text-left max-md:px-0 max-md:pt-2 max-md:pb-0.5 max-md:border-b-0 max-md:text-[12.5px] max-md:before:content-[attr(data-label)] max-md:before:text-[11px] max-md:before:font-semibold max-md:before:uppercase max-md:before:tracking-[0.03em] max-md:before:text-text-soft max-md:before:text-left max-md:before:mb-0.5";
 </script>
 
-<Section title="Agent Sessions">
-  <div class="flex flex-wrap items-center gap-2 mb-3">
-    <div>
-      <ViewToggle mode={viewMode} onChange={onViewModeChange} />
-    </div>
+{#snippet renderCard(ag: AgentSession, cardLayout: "board" | "drawer")}
+  {@const sid = ag.session_id}
+  <AgentSessionCard
+    {ag}
+    owner={sessionOwners[sid]}
+    {deviceIPMap}
+    layout={cardLayout}
+    attachOpen={activeAttachID === sid}
+    respondBusy={Boolean(respondBusyByID[sid])}
+    onToggleAttach={() => toggleAttach(sid)}
+    onRespond={(payload) => void handleRespond(ag, payload)}
+    {onRefresh}
+    {onAskInChat}
+  />
+{/snippet}
 
-    {#if devices.length > 1 || deviceFilter}
-      <select
-        class={toolbarSelectCls}
-        aria-label="Filter by device"
-        bind:value={deviceFilter}
-        onchange={onPersistedChange}
-      >
-        <option value="">All devices</option>
-        {#each devices as d (d)}
-          <option value={d}>{d}</option>
-        {/each}
-      </select>
-    {/if}
-
-    {#if harnesses.length > 1 || harnessFilter}
-      <select
-        class={toolbarSelectCls}
-        aria-label="Filter by harness"
-        bind:value={harnessFilter}
-        onchange={onPersistedChange}
-      >
-        <option value="">All harnesses</option>
-        {#each harnesses as h (h)}
-          <option value={h}>{h}</option>
-        {/each}
-      </select>
-    {/if}
-
-    {#if repos.length > 1 || repoFilter}
-      <select
-        class={toolbarSelectCls}
-        aria-label="Filter by repo"
-        bind:value={repoFilter}
-        onchange={onPersistedChange}
-      >
-        <option value="">All repos</option>
-        {#each repos as r (r)}
-          <option value={r}>{r}</option>
-        {/each}
-      </select>
-    {/if}
-
-    <input
-      type="search"
-      class="flex-[1_1_200px] min-w-0 max-md:flex-[1_1_100%]"
-      aria-label="Search sessions"
-      placeholder="Search name, title, repo, session…"
-      bind:value={queryFilter}
-      oninput={onPersistedChange}
-    />
-
-    <div class="flex flex-wrap gap-1.5 items-center">
-      {#if viewMode === "board"}
+{#if layout === "drawer"}
+  <div class="px-3 py-2 border-b border-border flex flex-col gap-[6px]">
+    <div class="flex flex-wrap items-center gap-1">
+      {#each [
+        ["all", `All (${drawerFilterCounts.all})`],
+        ["waiting", `Waiting (${drawerFilterCounts.waiting})`],
+        ["working", `Working (${drawerFilterCounts.working})`],
+        ["idle", `Idle (${drawerFilterCounts.idle})`],
+      ] as const as [id, label] (id)}
         <button
           type="button"
-          class={chipCls(showStale)}
+          class={chipCls(drawerStateFilter === id)}
           onclick={() => {
-            showStale = !showStale;
-            onPersistedChange();
+            drawerStateFilter = id;
           }}
         >
-          {`Show closed (${buckets.stale.length})`}
+          {label}
         </button>
-      {:else}
-        <FilterChips
-          items={stateChipItems}
-          active={stateChip}
-          ariaLabel="Filter sessions by state"
-          onSelect={(val) => {
-            stateChip = val;
-            onPersistedChange();
-          }}
-        />
+      {/each}
+    </div>
+    <div class="flex items-center gap-1.5">
+      <input
+        type="search"
+        class="flex-1 min-w-0 px-2.5 py-1.5 rounded-md border border-border-strong bg-bg text-text text-[13px] max-md:text-base max-md:min-h-[42px]"
+        bind:value={drawerQuery}
+        placeholder="Filter sessions…"
+        aria-label="Filter sessions"
+      />
+      {#if onSpawn}
+        <button
+          type="button"
+          class="btn btn-sm max-md:min-h-10"
+          title="Spawn a Fleet agent session"
+          onclick={onSpawn}
+        >
+          + Spawn
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="grid place-items-center size-8 shrink-0 rounded-lg text-text-muted hover:bg-surface-alt cursor-pointer max-md:size-10"
+        title="Refresh agent sessions"
+        aria-label="Refresh agent sessions"
+        onclick={() => void onRefresh()}
+      >↻</button>
+      {#if onOpenFleet}
+        <button
+          type="button"
+          class="grid place-items-center size-8 shrink-0 rounded-lg text-text-muted hover:bg-surface-alt cursor-pointer max-md:size-10"
+          title="Open Fleet Sessions"
+          aria-label="Open Fleet Sessions"
+          onclick={onOpenFleet}
+        >↗</button>
       {/if}
     </div>
   </div>
 
-  {#if loading && sessions.length === 0}
-    <div class={EMPTY_BOX_CLS}>Loading sessions…</div>
-  {:else if viewMode === "board"}
-    <KanbanBoard columns={boardColumns} getItemKey={(ag) => ag.session_id}>
-      {#snippet card(ag)}
-        {@const pending = ag.pending_action || {}}
-        {@const pendingText = [pending.tool, pending.detail].filter(Boolean).join(": ")}
-        {@const repoLabel = formatRepoLabel(ag)}
-        {@const waitStr = ag.waiting_seconds != null ? formatDuration(ag.waiting_seconds) : ""}
-        {@const isWaiting = Boolean(ag.live && (ag.state === "waiting_permission" || ag.state === "waiting_question"))}
-        {@const caps = sessionCaps(ag)}
-        {@const linkInfo = resolveSessionDeepLink(ag)}
-        {@const idleFU = caps.follow_up_idle}
-        {@const lpText = formatLiveProgressSummary(ag.live_progress)}
-        {@const summaryText = lpText || ag.title || ag.summary}
-        {@const showCallout = Boolean(isWaiting || (ag.live && ag.state === "waiting_process") || pendingText)}
-        <article
-          class="flex flex-col gap-1.5 px-3 py-[11px] rounded-[10px] border border-border-subtle bg-surface shadow-btn min-w-0 overflow-hidden transition-[border-color,box-shadow,transform] duration-150 hover:border-border-strong"
-        >
-          <button
-            type="button"
-            class="w-full min-w-0 max-w-full text-left flex flex-col gap-1.5 border-0 bg-transparent p-0 cursor-pointer"
-            onclick={() => void openAgentInspectModal(ag.session_id, onRefresh)}
-          >
-            <div class="flex items-start justify-between gap-2 min-w-0 w-full">
-              <strong class="text-[13px] leading-[1.3] min-w-0 wrap-anywhere break-words">{ag.name || ag.session_id}</strong>
-              <Badge text={`${ag.harness}:${ag.backend || "rex"}`} variant="neutral" className="flex-none" />
-            </div>
-            <div class="flex flex-wrap gap-1 w-full min-w-0 text-[11.5px] text-text-soft wrap-anywhere break-words font-mono">
-              <span>{ag.device || ""}</span>
-              {#if repoLabel}
-                <span>{`· ${repoLabel}`}</span>
-              {/if}
-            </div>
-            {#if summaryText}
-              <div class="w-full min-w-0 text-xs text-text-muted line-clamp-2 wrap-anywhere break-words">{summaryText}</div>
-            {/if}
-            {#if showCallout}
-              <div class="w-full min-w-0 max-w-full px-2 py-[5px] rounded-[6px] bg-warn-bg text-warn-text text-[11.5px] leading-[1.35] wrap-anywhere break-words font-mono">
-                {[waitStr ? `${ag.state} (${waitStr})` : ag.state, pendingText].filter(Boolean).join(" — ")}
-              </div>
-            {/if}
-          </button>
-          <div class="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-border mt-0.5">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <span class="text-xs text-text-soft">{relTime(ag.updated_at)}</span>
-              {#if idleFU?.ok}
-                <Badge text={`idle:${idleFU.via || "ok"}`} variant="ok" />
-              {:else}
-                <Badge text="no idle FU" variant="neutral" />
-              {/if}
-            </div>
-            <div class="flex flex-wrap items-center gap-1.5">
-              {#if linkInfo.kind === "web" && linkInfo.url}
-                <a
-                  href={linkInfo.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="btn btn-sm"
-                  title={linkInfo.hint}
-                  onclick={(ev) => ev.stopPropagation()}
-                >
-                  {linkInfo.label}
-                </a>
-              {/if}
-              <button
-                type="button"
-                class="btn btn-sm"
-                onclick={(ev) => {
-                  ev.stopPropagation();
-                  openFollowUpModal(ag, () => void onRefresh());
-                }}
-              >
-                Follow-Up
-              </button>
-              {#if canControlSession(ag, appStore.isAdmin, appStore.caller?.name) && ag.state !== "closed" && ag.state !== "exited"}
-                <button
-                  type="button"
-                  class="btn btn-sm btn-danger"
-                  onclick={(ev) => {
-                    ev.stopPropagation();
-                    void closeSession(ag, onRefresh);
-                  }}
-                >
-                  Close
-                </button>
-              {/if}
-            </div>
-          </div>
-        </article>
-      {/snippet}
-    </KanbanBoard>
-  {:else if listFiltered.length === 0}
-    <div class={EMPTY_BOX_CLS}>No agent sessions match the current filters.</div>
-  {:else}
-    <div class={TABLE_WRAP_CLS}>
-      <table class={TABLE_CLS}>
-        <thead class={THEAD_CLS}>
-          <tr>
-            <th class={TABLE_TH_CLS}>Session</th>
-            <th class={TABLE_TH_CLS}>State</th>
-            <th class={TABLE_TH_CLS}>Follow-Up Idle</th>
-            <th class={TABLE_TH_CLS}>Updated</th>
-            <th class={TABLE_TH_CLS}>Actions</th>
-          </tr>
-        </thead>
-        <tbody class={TBODY_CLS}>
-          {#each listFiltered as ag (ag.session_id)}
-            {@const repoLabel = formatRepoLabel(ag, "-")}
-            {@const linkInfo = resolveSessionDeepLink(ag)}
-            {@const idleFU = sessionCaps(ag).follow_up_idle}
-            <tr
-              class={trClickableCls}
-              tabindex="0"
-              onclick={() => void openAgentInspectModal(ag.session_id, onRefresh)}
-              onkeydown={(ev) => {
-                if (ev.key === "Enter" || ev.key === " ") {
-                  ev.preventDefault();
-                  void openAgentInspectModal(ag.session_id, onRefresh);
-                }
-              }}
-            >
-              <td data-label="Session" class={tdPrimaryCls}>
-                <div class="font-semibold">{ag.name || ag.session_id}</div>
-                <div class="text-xs text-text-soft font-mono">
-                  {`${ag.device || ""} · ${ag.harness || ""}:${ag.backend || "rex"} · ${repoLabel}`}
-                </div>
-              </td>
-              <td data-label="State" class={TABLE_TD_CLS}>
-                <Badge text={ag.state} variant={agentStateVariant(ag.state, ag.live)} />
-              </td>
-              <td data-label="Follow-Up Idle" class={TABLE_TD_CLS}>
-                {#if idleFU?.ok}
-                  <Badge text={idleFU.via || "ok"} variant="ok" />
-                {:else}
-                  <Badge text="no" variant="neutral" />
-                {/if}
-              </td>
-              <td data-label="Updated" class={`${TABLE_TD_CLS} text-xs text-text-soft`}>{relTime(ag.updated_at)}</td>
-              <td data-label="Actions" class={tdActionsCls}>
-                <div class="flex flex-wrap items-center gap-1.5 max-md:justify-start">
-                  {#if linkInfo.kind === "web" && linkInfo.url}
-                    <a
-                      href={linkInfo.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="btn btn-sm"
-                      title={linkInfo.hint}
-                      onclick={(ev) => ev.stopPropagation()}
-                    >
-                      {linkInfo.label}
-                    </a>
-                  {/if}
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onclick={(ev) => {
-                      ev.stopPropagation();
-                      openFollowUpModal(ag, () => void onRefresh());
-                    }}
-                  >
-                    Follow-Up
-                  </button>
-                  {#if canControlSession(ag, appStore.isAdmin, appStore.caller?.name) && ag.state !== "closed" && ag.state !== "exited"}
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-danger"
-                      onclick={(ev) => {
-                        ev.stopPropagation();
-                        void closeSession(ag, onRefresh);
-                      }}
-                    >
-                      Close
-                    </button>
-                  {/if}
-                </div>
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-  {/if}
-</Section>
+  <div
+    bind:this={drawerListEl}
+    class="flex-1 basis-0 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden [overflow-anchor:none] px-3 pt-[10px] pb-[18px] flex flex-col gap-2"
+  >
+    {#if loading && !loadedOnce}
+      <div class="text-xs text-text-soft">Loading sessions…</div>
+    {:else}
+      {#if loadError}
+        <div class={ALERT_DANGER_CLS}>{loadError}</div>
+      {/if}
 
-<Section ariaLabel="Bulk session controls">
-  <details class="border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 m-0">
-    <summary class="cursor-pointer font-semibold text-[13px] text-text">
-      {scopeStats.scopeDevice
-        ? `Bulk Session Controls (${scopeStats.scopeDevice})`
-        : "Bulk Session Controls (all devices)"}
-    </summary>
-    <div class="flex flex-wrap items-center gap-1.5 mt-2">
-      {#each [
-        ["claude", "Claude"],
-        ["codex", "Codex"],
-        ["antigravity", "Antigravity"],
-      ] as const as [h, label] (h)}
-        {@const cnt = scopeStats.liveByHarness[h]}
-        <button
-          type="button"
-          class="btn btn-sm"
-          onclick={() =>
-            void closeAllAgents(h, `${label} Sessions`, scopeStats.scopeDevice, cnt, onRefresh)}
-        >
-          {cnt > 0 ? `Close ${label} (${cnt})` : `Close ${label}`}
-        </button>
+      {#if appStore.isAdmin && drawerSections.length > 0}
+        {#key JSON.stringify([drawerStateFilter, drawerQuery])}
+          <SessionActivitySummary
+            sessions={drawerSections.flatMap((section) => section.items)}
+            onJump={(id) => jumpToSessionCard(drawerListEl, id)}
+          />
+        {/key}
+      {/if}
+
+      {#each drawerSections as sec (sec.heading)}
+        <div class="text-[11px] font-semibold tracking-[0.04em] mt-1 text-text-soft">
+          {sec.heading} ({sec.items.length})
+        </div>
+        {#each sec.items as ag (ag.session_id)}
+          {@render renderCard(ag, "drawer")}
+        {/each}
       {/each}
+
+      {#if drawerSections.length === 0 && loadedOnce}
+        <div class="text-xs text-text-soft">
+          {drawerQuery || drawerStateFilter !== "all"
+            ? "No matching live sessions."
+            : "No live agent sessions. Click + Spawn to launch one."}
+        </div>
+      {/if}
+
       <button
         type="button"
-        class="btn btn-sm btn-danger"
-        onclick={() =>
-          void closeAllAgents(
-            "all",
-            "All Sessions",
-            scopeStats.scopeDevice,
-            scopeStats.totalLiveForScope,
-            onRefresh
-          )}
+        class="border-0 bg-transparent text-left px-0.5 py-[6px] cursor-pointer [font:inherit] text-xs text-text-soft"
+        onclick={() => {
+          drawerShowClosed = !drawerShowClosed;
+        }}
       >
-        {scopeStats.totalLiveForScope > 0
-          ? `Close All (${scopeStats.totalLiveForScope})`
-          : "Close All"}
+        {drawerShowClosed ? "▾" : "▸"} Closed{loadedOnce ? ` (${drawerAllBuckets.stale.length})` : ""}
       </button>
-    </div>
-  </details>
-</Section>
+
+      {#if drawerShowClosed}
+        {#each drawerClosedFiltered as ag (ag.session_id)}
+          {@render renderCard(ag, "drawer")}
+        {/each}
+      {/if}
+    {/if}
+  </div>
+{:else}
+  <div bind:this={pageListEl}>
+    <Section title="Agent Sessions">
+      <div class="flex flex-wrap items-center gap-2 mb-3">
+        <div>
+          <ViewToggle mode={viewMode} onChange={onViewModeChange} />
+        </div>
+
+        {#if devices.length > 1 || deviceFilter}
+          <select
+            class={toolbarSelectCls}
+            aria-label="Filter by device"
+            bind:value={deviceFilter}
+            onchange={onPersistedChange}
+          >
+            <option value="">All devices</option>
+            {#each devices as d (d)}
+              <option value={d}>{d}</option>
+            {/each}
+          </select>
+        {/if}
+
+        {#if harnesses.length > 1 || harnessFilter}
+          <select
+            class={toolbarSelectCls}
+            aria-label="Filter by harness"
+            bind:value={harnessFilter}
+            onchange={onPersistedChange}
+          >
+            <option value="">All harnesses</option>
+            {#each harnesses as h (h)}
+              <option value={h}>{h}</option>
+            {/each}
+          </select>
+        {/if}
+
+        {#if repos.length > 1 || repoFilter}
+          <select
+            class={toolbarSelectCls}
+            aria-label="Filter by repo"
+            bind:value={repoFilter}
+            onchange={onPersistedChange}
+          >
+            <option value="">All repos</option>
+            {#each repos as r (r)}
+              <option value={r}>{r}</option>
+            {/each}
+          </select>
+        {/if}
+
+        <input
+          type="search"
+          class="flex-[1_1_200px] min-w-0 max-md:flex-[1_1_100%]"
+          aria-label="Search sessions"
+          placeholder="Search name, title, repo, session…"
+          bind:value={queryFilter}
+          oninput={onPersistedChange}
+        />
+
+        <div class="flex flex-wrap gap-1.5 items-center">
+          {#if viewMode === "board"}
+            <button
+              type="button"
+              class={chipCls(showStale)}
+              onclick={() => {
+                showStale = !showStale;
+                onPersistedChange();
+              }}
+            >
+              {`Show closed (${buckets.stale.length})`}
+            </button>
+          {:else}
+            <FilterChips
+              items={stateChipItems}
+              active={stateChip}
+              ariaLabel="Filter sessions by state"
+              onSelect={(val) => {
+                stateChip = val;
+                onPersistedChange();
+              }}
+            />
+          {/if}
+        </div>
+      </div>
+
+      {#if appStore.isAdmin && pageLiveFiltered.length > 0}
+        <div class="mb-3">
+          {#key JSON.stringify([deviceFilter, harnessFilter, repoFilter, queryFilter, stateChip, viewMode])}
+            <SessionActivitySummary
+              sessions={pageLiveFiltered}
+              onJump={(id) => jumpToSessionCard(pageListEl, id)}
+            />
+          {/key}
+        </div>
+      {/if}
+
+      {#if loading && sessions.length === 0}
+        <div class={EMPTY_BOX_CLS}>Loading sessions…</div>
+      {:else if viewMode === "board"}
+        <KanbanBoard columns={boardColumns} getItemKey={(ag) => ag.session_id}>
+          {#snippet card(ag)}
+            {@render renderCard(ag, "board")}
+          {/snippet}
+        </KanbanBoard>
+      {:else if listFiltered.length === 0}
+        <div class={EMPTY_BOX_CLS}>No agent sessions match the current filters.</div>
+      {:else}
+        <AgentSessionsTable
+          sessions={listFiltered}
+          {deviceIPMap}
+          {respondBusyByID}
+          onRespond={(ag, payload) => void handleRespond(ag, payload)}
+          {onRefresh}
+        />
+      {/if}
+    </Section>
+
+    <Section ariaLabel="Bulk session controls">
+      <details class="border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 m-0">
+        <summary class="cursor-pointer font-semibold text-[13px] text-text">
+          {scopeStats.scopeDevice
+            ? `Bulk Session Controls (${scopeStats.scopeDevice})`
+            : "Bulk Session Controls (all devices)"}
+        </summary>
+        <div class="flex flex-wrap items-center gap-1.5 mt-2">
+          {#each [
+            ["claude", "Claude"],
+            ["codex", "Codex"],
+            ["antigravity", "Antigravity"],
+          ] as const as [h, label] (h)}
+            {@const cnt = scopeStats.liveByHarness[h]}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() =>
+                void closeAllAgents(h, `${label} Sessions`, scopeStats.scopeDevice, cnt, onRefresh)}
+            >
+              {cnt > 0 ? `Close ${label} (${cnt})` : `Close ${label}`}
+            </button>
+          {/each}
+          <button
+            type="button"
+            class="btn btn-sm btn-danger"
+            onclick={() =>
+              void closeAllAgents(
+                "all",
+                "All Sessions",
+                scopeStats.scopeDevice,
+                scopeStats.totalLiveForScope,
+                onRefresh
+              )}
+          >
+            {scopeStats.totalLiveForScope > 0
+              ? `Close All (${scopeStats.totalLiveForScope})`
+              : "Close All"}
+          </button>
+        </div>
+      </details>
+    </Section>
+  </div>
+{/if}

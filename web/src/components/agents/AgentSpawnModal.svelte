@@ -14,6 +14,7 @@
   } from "../../lib/agentsSpawn";
   import { api, buildRepoSuggestions } from "../../lib/api";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { sessionsStore } from "../../lib/stores/sessions.svelte";
   import type { AgentRoutingConfig, PathsCatalog, ProviderNode } from "../../lib/types";
   import DevicePoolPicker from "../DevicePoolPicker.svelte";
   import Field from "../Field.svelte";
@@ -155,6 +156,10 @@
         repoPath,
         prompt,
       });
+
+      if (res.session) {
+        sessionsStore.applySnapshot(res.session);
+      }
 
       if (appStore.activeModal === modal) {
         appStore.editing = false;

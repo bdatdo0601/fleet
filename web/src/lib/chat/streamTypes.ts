@@ -159,7 +159,6 @@ export interface ChatStreamControllerDeps {
   onStatusChange?: (status: string, info: StreamStatusClassification) => void;
   onStreamsChange?: (streams: StreamEntrySnapshot[], queuedCount: number) => void;
   onToast?: (message: string, level?: ToastLevel) => void;
-  onSessionsSSE?: (type: string, payload: SSEEventPayload) => void;
   onSchedulesSSE?: (type: string, payload: SSEEventPayload) => void;
   onBriefingSSE?: (type: string, payload: SSEEventPayload) => void;
   onDismissPendingApproval?: (approvalID: string) => boolean;

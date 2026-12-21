@@ -6,8 +6,8 @@ import {
   mockPostJson,
   setupFleetTestServer,
   testServer,
-} from '../../../test-server.test-utils';
-import ToastContainer from '../../ToastContainer.svelte';
+} from '../../test-server.test-utils';
+import ToastContainer from '../ToastContainer.svelte';
 import SessionOwnershipBar from './SessionOwnershipBar.svelte';
 
 setupFleetTestServer();

@@ -76,7 +76,6 @@
   let moreBtnEl = $state<HTMLButtonElement | null>(null);
   let composerRef = $state<ChatComposer | null>(null);
   let drawerRef = $state<ChatTopicsDrawer | null>(null);
-  let sessionsRef = $state<ChatSessionsDrawer | null>(null);
   let drawerRootEl = $state<HTMLElement | null>(null);
 
   const scrollFollow = createChatScrollFollow((show) => {
@@ -199,7 +198,6 @@
     getDrawerRootEl: () => drawerRootEl,
     getMsgListEl: () => msgListEl,
     closePopover: () => msgListRef?.closePopover(),
-    onSessionsSSE: (type, payload) => sessionsRef?.handleSSE(type, payload),
     onBriefingSSE: (type) => drawerRef?.handleBriefingSSE(type),
     onDismissPendingApproval: (id) => chatActions.dismissApprovalInState(s, maps, id, emitReceipts),
   });
@@ -565,7 +563,7 @@
     >
       {#snippet sessionsPane()}
         <ChatSessionsDrawer
-          bind:this={sessionsRef} active={s.drawerOpen && s.drawerTab === 'sessions'}
+          active={s.drawerOpen && s.drawerTab === 'sessions'}
           onAskInChat={async (ag) => {
             closeDrawerOnMobile();
             await chatSend.sendChatDraft(null, formatAskInChatPrompt(ag));
