@@ -140,13 +140,13 @@ func tailLines(s string, maxLines int) string {
 	return strings.TrimSpace(strings.Join(lines[len(lines)-maxLines:], "\n"))
 }
 
-func (d *Daemon) capturePTYTail(ctx context.Context, tgt ptyTarget) (string, error) {
+func (d *Daemon) capturePTYLines(ctx context.Context, tgt ptyTarget, maxLines int) (string, error) {
 	var cmd []string
 	switch tgt.backend {
 	case agents.BackendRex:
 		cmd = append([]string{"rex", "capture", "--trim"}, rexScopeFlags(tgt)...)
 	case agents.BackendTmux:
-		cmd = []string{"tmux", "capture-pane", "-t", tgt.pane, "-p", "-S", "-40"}
+		cmd = []string{"tmux", "capture-pane", "-t", tgt.pane, "-p", "-S", fmt.Sprintf("-%d", maxLines)}
 	default:
 		return "", fmt.Errorf("unsupported PTY backend %q", tgt.backend)
 	}
@@ -154,12 +154,21 @@ func (d *Daemon) capturePTYTail(ctx context.Context, tgt ptyTarget) (string, err
 	if rc != 0 {
 		return "", fmt.Errorf("%s capture exited %d: %s", tgt.backend, rc, cmp.Or(stderr, "unknown error"))
 	}
-	return tailLines(stdout, 40), nil
+	return tailLines(stdout, maxLines), nil
+}
+
+func (d *Daemon) capturePTYTail(ctx context.Context, tgt ptyTarget) (string, error) {
+	return d.capturePTYLines(ctx, tgt, 40)
+}
+
+func (d *Daemon) capturePTYRemoteScan(ctx context.Context, tgt ptyTarget) (string, error) {
+	return d.capturePTYLines(ctx, tgt, 200)
 }
 
 var (
-	ansiEscapeRE      = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
-	claudeRemoteURLRE = regexp.MustCompile(`https://claude\.ai/code/session_[A-Za-z0-9_-]+`)
+	ansiEscapeRE           = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+	claudeRemoteURLRE      = regexp.MustCompile(`https://claude\.ai/code/session_[A-Za-z0-9_-]+`)
+	antigravityRemoteURLRE = regexp.MustCompile(`https://antigravity\.google(?:\.com)?/(?:r|remote)/[A-Za-z0-9._~/%-]+(?:\?[A-Za-z0-9._~%&=+-]+)?`)
 )
 
 func extractClaudeRemoteURL(raw string) string {
@@ -170,6 +179,100 @@ func extractClaudeRemoteURL(raw string) string {
 	return claudeRemoteURLRE.FindString(clean)
 }
 
+func extractAntigravityRemoteURL(raw, conversationID string) string {
+	if raw == "" {
+		return ""
+	}
+	clean := ansiEscapeRE.ReplaceAllString(raw, "")
+	match := antigravityRemoteURLRE.FindString(clean)
+	if match == "" {
+		return ""
+	}
+	match = strings.TrimRight(match, ".,);]")
+	return session.NormalizeAntigravityRemoteURL(match, conversationID)
+}
+
+func needsAntigravityRemoteURLProbe(remoteURL, rawID string) bool {
+	trimmed := strings.TrimSpace(remoteURL)
+	if trimmed == "" {
+		return true
+	}
+	if session.ValidateUUID(strings.TrimSpace(rawID)) != nil {
+		// Still normalize antigravity.google -> antigravity.google.com if needed.
+		norm := session.NormalizeAntigravityRemoteURL(trimmed, "")
+		return norm != "" && norm != trimmed
+	}
+	norm := session.NormalizeAntigravityRemoteURL(trimmed, strings.TrimSpace(rawID))
+	return norm != "" && norm != trimmed
+}
+
+func (d *Daemon) fetchAgyRemoteControlInfo(ctx context.Context, lsAddr, csrfToken string) (session.AgyRemoteControlInfo, error) {
+	if d.opts.FetchAgyRemoteControlInfoFn != nil {
+		return d.opts.FetchAgyRemoteControlInfoFn(ctx, lsAddr, csrfToken)
+	}
+	return session.FetchAgyRemoteControlInfo(ctx, lsAddr, csrfToken)
+}
+
+func (d *Daemon) probeAntigravityAppRemoteURL(ctx context.Context, ts *trackedSession) string {
+	discoverFn := d.opts.DiscoverAgyHubFn
+	if discoverFn == nil {
+		discoverFn = session.DiscoverAgyHubEnv
+	}
+	lsAddr, csrf, err := discoverFn()
+	if (err != nil || strings.TrimSpace(lsAddr) == "") && strings.TrimSpace(ts.agyLSAddress) != "" {
+		lsAddr = strings.TrimSpace(ts.agyLSAddress)
+		csrf = strings.TrimSpace(ts.agyCSRFToken)
+	}
+	if strings.TrimSpace(lsAddr) != "" {
+		info, rpcErr := d.fetchAgyRemoteControlInfo(ctx, lsAddr, csrf)
+		if rpcErr == nil {
+			if info.Enabled && strings.TrimSpace(info.InstanceID) != "" {
+				return session.BuildAntigravityRemoteURL(info.CompanionOrigin, info.InstanceID, ts.rawID, info.EnterpriseMode)
+			}
+			return ""
+		}
+	}
+	if uuid := session.ReadAgyAppInstallationUUID(); uuid != "" {
+		return session.BuildAntigravityRemoteURL("https://antigravity.google.com", uuid+"-v2", ts.rawID, false)
+	}
+	return ""
+}
+
+func (d *Daemon) probeAntigravityCLIRemoteURL(ctx context.Context, ts *trackedSession) string {
+	if strings.TrimSpace(ts.agyLSAddress) != "" {
+		info, rpcErr := d.fetchAgyRemoteControlInfo(ctx, ts.agyLSAddress, ts.agyCSRFToken)
+		if rpcErr == nil && info.Enabled && strings.TrimSpace(info.InstanceID) != "" {
+			return session.BuildAntigravityRemoteURL(info.CompanionOrigin, info.InstanceID, ts.rawID, info.EnterpriseMode)
+		}
+	}
+	if tgt, ok := resolvePTYTarget(ts); ok {
+		if out, err := d.capturePTYRemoteScan(ctx, tgt); err == nil {
+			return extractAntigravityRemoteURL(out, ts.rawID)
+		}
+	}
+	return ""
+}
+
+func (d *Daemon) probeAntigravityRemoteURL(ctx context.Context, ts *trackedSession) string {
+	if ts == nil || ts.harness != "antigravity" {
+		return ""
+	}
+	if ts.remoteURL != "" {
+		if upgraded := session.NormalizeAntigravityRemoteURL(ts.remoteURL, ts.rawID); upgraded != "" && upgraded != ts.remoteURL {
+			return upgraded
+		}
+		return ""
+	}
+	switch ts.backend {
+	case agents.BackendApp:
+		return d.probeAntigravityAppRemoteURL(ctx, ts)
+	case agents.BackendRex, agents.BackendTmux:
+		return d.probeAntigravityCLIRemoteURL(ctx, ts)
+	default:
+		return ""
+	}
+}
+
 func (d *Daemon) probeClaudeRemoteURL(ctx context.Context, ts *trackedSession) string {
 	if ts == nil || ts.harness != "claude" || ts.remoteURL != "" {
 		return ""
@@ -178,7 +281,7 @@ func (d *Daemon) probeClaudeRemoteURL(ctx context.Context, ts *trackedSession) s
 	if !ok {
 		return ""
 	}
-	out, err := d.capturePTYTail(ctx, tgt)
+	out, err := d.capturePTYRemoteScan(ctx, tgt)
 	if err != nil {
 		return ""
 	}

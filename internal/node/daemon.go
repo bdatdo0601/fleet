@@ -57,49 +57,50 @@ type HookEnvelope struct {
 
 // Opts configures the `fleet node` daemon.
 type Opts struct {
-	Device               string
-	APIURL               string
-	SocketPath           string
-	StateDir             string
-	HomeDir              string
-	SkillsDir            string
-	EnableSkillSync      bool
-	DisableSkillSymlinks bool
-	LocalTagFilter       []string
-	DefaultBackend       string
-	DefaultPolicy        session.Policy
-	ReconcileInterval    time.Duration
-	HeartbeatInterval    time.Duration
-	StreamPollInterval   time.Duration
-	TurnCompleteGrace    time.Duration
-	DigestFlushWait      time.Duration
-	CodexPermissionGrace time.Duration
-	WSPingInterval       time.Duration
-	WSPongTimeout        time.Duration
-	AgentAPIBin          string
-	CodexBin             string
-	CodexAppServerSock   string
-	DisableCodexAppSrv   bool
-	DisableStreamTailer  bool
-	AutoRexCodexApp      bool
-	Stdout               io.Writer
-	Stderr               io.Writer
-	StartSessionFn       func(session.StartOpts) (string, error)
-	KillAgentFn          func(session.KillTarget, io.Writer, io.Writer) error
-	KillAllAgentsFn      func(string, []session.KillTarget, io.Writer, io.Writer) error
-	RunCmdFn             RunCmdFn
-	RunCaptureCmdFn      RunCaptureCmdFn
-	SendClaudeFn         SendClaudeUDSFn
-	ProbeProvidersFn     func() []agents.ProviderProfile
-	ProbeSocketFn        func(string) bool
-	PIDAliveFn           func(int) bool
-	CheckAgyStatusFn     func(string) (session.AgyConversationStatus, error)
-	DiscoverAgyHubFn     func() (lsAddr, csrfToken string, err error)
-	CheckBgProcsFn       func(harness string, pid int) []string
-	ListAgyAppFn         func() []session.AgyAppSessionInfo
-	CollectArtifactsFn   func(harness, rawID, cwd string) []agents.ArtifactInfo
-	ReadArtifactFn       func(agents.NodeReadArtifactParams) (agents.NodeReadArtifactResult, error)
-	CollectMachineFn     func(context.Context) (telemetry.MachineSample, error)
+	Device                      string
+	APIURL                      string
+	SocketPath                  string
+	StateDir                    string
+	HomeDir                     string
+	SkillsDir                   string
+	EnableSkillSync             bool
+	DisableSkillSymlinks        bool
+	LocalTagFilter              []string
+	DefaultBackend              string
+	DefaultPolicy               session.Policy
+	ReconcileInterval           time.Duration
+	HeartbeatInterval           time.Duration
+	StreamPollInterval          time.Duration
+	TurnCompleteGrace           time.Duration
+	DigestFlushWait             time.Duration
+	CodexPermissionGrace        time.Duration
+	WSPingInterval              time.Duration
+	WSPongTimeout               time.Duration
+	AgentAPIBin                 string
+	CodexBin                    string
+	CodexAppServerSock          string
+	DisableCodexAppSrv          bool
+	DisableStreamTailer         bool
+	AutoRexCodexApp             bool
+	Stdout                      io.Writer
+	Stderr                      io.Writer
+	StartSessionFn              func(session.StartOpts) (string, error)
+	KillAgentFn                 func(session.KillTarget, io.Writer, io.Writer) error
+	KillAllAgentsFn             func(string, []session.KillTarget, io.Writer, io.Writer) error
+	RunCmdFn                    RunCmdFn
+	RunCaptureCmdFn             RunCaptureCmdFn
+	SendClaudeFn                SendClaudeUDSFn
+	ProbeProvidersFn            func() []agents.ProviderProfile
+	ProbeSocketFn               func(string) bool
+	PIDAliveFn                  func(int) bool
+	CheckAgyStatusFn            func(string) (session.AgyConversationStatus, error)
+	DiscoverAgyHubFn            func() (lsAddr, csrfToken string, err error)
+	FetchAgyRemoteControlInfoFn func(ctx context.Context, lsAddr, csrfToken string) (session.AgyRemoteControlInfo, error)
+	CheckBgProcsFn              func(harness string, pid int) []string
+	ListAgyAppFn                func() []session.AgyAppSessionInfo
+	CollectArtifactsFn          func(harness, rawID, cwd string) []agents.ArtifactInfo
+	ReadArtifactFn              func(agents.NodeReadArtifactParams) (agents.NodeReadArtifactResult, error)
+	CollectMachineFn            func(context.Context) (telemetry.MachineSample, error)
 }
 
 // Daemon is the unified per-Mac Fleet node daemon.

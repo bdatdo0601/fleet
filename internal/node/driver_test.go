@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/session"
 )
 
 type mockCodexTransport struct {
@@ -838,6 +839,208 @@ func TestExtractClaudeRemoteURLAndReconcileCapture(t *testing.T) {
 	d2.mu.Unlock()
 	if restored == nil || restored.remoteURL != "https://claude.ai/code/session_live42" || restored.rexSession != "claude-rc" || restored.rexBlock != "blk-rc" {
 		t.Fatalf("expected remote_url and rex metadata restored from state.json, got %+v", restored)
+	}
+}
+
+func TestExtractAndProbeAntigravityRemoteURL(t *testing.T) {
+	convID := "74bf2893-9a8f-4f6b-ab24-e3de5a7d9cbc"
+	otherConvID := "11111111-2222-3333-4444-555555555555"
+
+	rawANSI := "\x1b[32mRemote control on for this session.\x1b[0m\r\nOpen https://antigravity.google/r/cli-inst-1. on another device\r\n"
+	if got := extractAntigravityRemoteURL(rawANSI, convID); got != "https://antigravity.google.com/r/cli-inst-1?p=c%2F"+convID {
+		t.Fatalf("unexpected extracted antigravity remote URL: %q", got)
+	}
+	if got := extractAntigravityRemoteURL("Open https://antigravity.google.com/r/cli-inst-1?p=c%2F"+otherConvID, convID); got != "https://antigravity.google.com/r/cli-inst-1?p=c%2F"+otherConvID {
+		t.Fatalf("expected existing ?p= param preserved, got %q", got)
+	}
+	if got := extractAntigravityRemoteURL("https://evil.example/r/cli-inst-1 http://antigravity.google.com/r/cli-inst-1", convID); got != "" {
+		t.Fatalf("expected invalid antigravity URLs ignored, got %q", got)
+	}
+
+	homeDir := t.TempDir()
+	appDir := filepath.Join(homeDir, ".gemini", "antigravity")
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stateUUID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	if err := os.WriteFile(filepath.Join(appDir, "antigravity_state.pbtxt"), []byte(`installation_uuid: "`+stateUUID+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", appDir)
+
+	stateDir := t.TempDir()
+	rpcEnabled := true
+	rpcErr := error(nil)
+	hubCalls := 0
+	var capturedLSAddr string
+	d, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		StateDir:            stateDir,
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		PIDAliveFn:          func(int) bool { return true },
+		CheckAgyStatusFn:    func(string) (session.AgyConversationStatus, error) { return session.AgyConversationStatus{}, nil },
+		DiscoverAgyHubFn: func() (string, string, error) {
+			hubCalls++
+			return "127.0.0.1:50120", "hub-csrf", nil
+		},
+		FetchAgyRemoteControlInfoFn: func(_ context.Context, lsAddr, _ string) (session.AgyRemoteControlInfo, error) {
+			capturedLSAddr = lsAddr
+			if rpcErr != nil {
+				return session.AgyRemoteControlInfo{}, rpcErr
+			}
+			return session.AgyRemoteControlInfo{
+				Enabled:         rpcEnabled,
+				InstanceID:      "48240b1a-b4c3-41a0-b83f-3c251283c63d-v2",
+				CompanionOrigin: "https://antigravity.google",
+			}, nil
+		},
+		RunCaptureCmdFn: func(_ context.Context, cmd []string) (string, string, int) {
+			if len(cmd) >= 2 && cmd[0] == "rex" && cmd[1] == "capture" {
+				return "Open https://antigravity.google/r/rex-inst-99 on another device\n", "", 0
+			}
+			if len(cmd) >= 2 && cmd[0] == "tmux" && cmd[1] == "capture-pane" {
+				return "Open https://antigravity.google.com/r/tmux-inst-77 on another device\n", "", 0
+			}
+			return "", "", 1
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. antigravity:app enabled RPC -> normalized antigravity.google.com URL with conversation UUID.
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness: "antigravity",
+		Backend: agents.BackendApp,
+		Event:   "SessionStart",
+		RawID:   convID,
+		CWD:     "/tmp/repo",
+		State:   "working",
+	})
+	d.mu.Lock()
+	appSnap := d.toSnapshot(d.sessions[convID])
+	d.mu.Unlock()
+	wantApp := "https://antigravity.google.com/r/48240b1a-b4c3-41a0-b83f-3c251283c63d-v2?p=c%2F" + convID
+	if appSnap.RemoteURL != wantApp {
+		t.Fatalf("expected antigravity:app remote_url %q, got %q", wantApp, appSnap.RemoteURL)
+	}
+
+	// 2. antigravity:app explicitly disabled RPC must NOT fall back to antigravity_state.pbtxt.
+	rpcEnabled = false
+	disabledID := "22222222-3333-4444-8555-666666666666"
+	if got := d.probeAntigravityRemoteURL(t.Context(), &trackedSession{harness: "antigravity", backend: agents.BackendApp, rawID: disabledID}); got != "" {
+		t.Fatalf("expected empty remote_url when RPC disabled, got %q", got)
+	}
+
+	// 3. antigravity:app RPC failure falls back to antigravity_state.pbtxt <uuid>-v2.
+	rpcErr = errors.New("rpc unavailable")
+	wantFallback := "https://antigravity.google.com/r/" + stateUUID + "-v2?p=c%2F" + disabledID
+	if got := d.probeAntigravityRemoteURL(t.Context(), &trackedSession{harness: "antigravity", backend: agents.BackendApp, rawID: disabledID}); got != wantFallback {
+		t.Fatalf("expected state fallback %q on RPC failure, got %q", wantFallback, got)
+	}
+
+	// 4. antigravity:rex uses hook-captured LS address without calling DiscoverAgyHubFn.
+	rpcErr = nil
+	rpcEnabled = true
+	hubCalls = 0
+	rexLSID := "33333333-4444-4555-8666-777777777777"
+	d.ProcessHook(t.Context(), HookEnvelope{
+		Harness:      "antigravity",
+		Backend:      agents.BackendRex,
+		Event:        "SessionStart",
+		RawID:        rexLSID,
+		CWD:          "/tmp/repo",
+		State:        "working",
+		AgyLSAddress: "127.0.0.1:61234",
+		AgyCSRFToken: "cli-csrf",
+		RexSession:   "agy-rc",
+		RexBlock:     "blk-1",
+	})
+	if hubCalls != 0 || capturedLSAddr != "127.0.0.1:61234" {
+		t.Fatalf("expected antigravity:rex to use hook LS address only (hubCalls=%d, lsAddr=%q)", hubCalls, capturedLSAddr)
+	}
+
+	// 5. antigravity:rex falls back to PTY capture and upgrades bare /r/<id> with ?p=c%2F<uuid>.
+	rpcErr = errors.New("cli ls rpc down")
+	rexPTYID := "44444444-5555-4666-8777-888888888888"
+	if got := d.probeAntigravityRemoteURL(t.Context(), &trackedSession{
+		harness:    "antigravity",
+		backend:    agents.BackendRex,
+		rawID:      rexPTYID,
+		rexSession: "agy-pty",
+		rexBlock:   "blk-2",
+	}); got != "https://antigravity.google.com/r/rex-inst-99?p=c%2F"+rexPTYID {
+		t.Fatalf("expected rex PTY capture URL, got %q", got)
+	}
+
+	// 6. antigravity:tmux PTY capture.
+	tmuxID := "55555555-6666-4777-8888-999999999999"
+	if got := d.probeAntigravityRemoteURL(t.Context(), &trackedSession{
+		harness:  "antigravity",
+		backend:  agents.BackendTmux,
+		rawID:    tmuxID,
+		tmuxPane: "%9",
+	}); got != "https://antigravity.google.com/r/tmux-inst-77?p=c%2F"+tmuxID {
+		t.Fatalf("expected tmux PTY capture URL, got %q", got)
+	}
+
+	// 7. Restart round-trip + bare URL upgrade on reconcile.
+	d2, err := New(Opts{
+		Device:              "laptop",
+		APIURL:              "http://127.0.0.1:7443",
+		StateDir:            stateDir,
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		CheckAgyStatusFn:    func(string) (session.AgyConversationStatus, error) { return session.AgyConversationStatus{}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2.mu.Lock()
+	restored := d2.sessions[convID]
+	d2.mu.Unlock()
+	if restored == nil || restored.remoteURL != wantApp {
+		t.Fatalf("expected antigravity remote_url persisted across restart, got %+v", restored)
+	}
+
+	// 8. pid-* placeholder coalescing preserves remoteURL and upgrades with conversation UUID.
+	pid := os.Getpid()
+	dstID := "66666666-7777-4888-8999-000000000000"
+	d2.mu.Lock()
+	d2.sessions["pid-42"] = &trackedSession{
+		harness:   "antigravity",
+		backend:   agents.BackendRex,
+		rawID:     "pid-42",
+		pid:       &pid,
+		remoteURL: "https://antigravity.google/r/rex-bare",
+		artifacts: map[string]agents.ArtifactInfo{},
+	}
+	dst := &trackedSession{
+		harness:   "antigravity",
+		backend:   agents.BackendRex,
+		rawID:     dstID,
+		pid:       &pid,
+		artifacts: map[string]agents.ArtifactInfo{},
+	}
+	d2.sessions[dstID] = dst
+	d2.coalescePIDPlaceholdersLocked(dst, &pid, "")
+	carried := dst.remoteURL
+	d2.mu.Unlock()
+	if carried != "https://antigravity.google/r/rex-bare" {
+		t.Fatalf("expected coalescing to preserve placeholder remoteURL, got %q", carried)
+	}
+	d2.reconcileOne(t.Context(), dstID)
+	d2.mu.Lock()
+	upgraded := d2.sessions[dstID].remoteURL
+	d2.mu.Unlock()
+	if upgraded != "https://antigravity.google.com/r/rex-bare?p=c%2F"+dstID {
+		t.Fatalf("expected reconcile to upgrade bare remoteURL with UUID, got %q", upgraded)
 	}
 }
 

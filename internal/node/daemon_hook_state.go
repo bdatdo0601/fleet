@@ -41,6 +41,7 @@ func adoptMissingSessionMetadataLocked(dst, src *trackedSession) {
 	setIfChanged(&dst.rexSession, src.rexSession)
 	setIfChanged(&dst.rexBlock, src.rexBlock)
 	setIfChanged(&dst.tmuxPane, src.tmuxPane)
+	setIfChanged(&dst.remoteURL, src.remoteURL)
 	if dst.turnStartedAt.IsZero() && !src.turnStartedAt.IsZero() {
 		dst.turnStartedAt = src.turnStartedAt
 	}

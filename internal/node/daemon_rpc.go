@@ -212,6 +212,7 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 	if rawID != "" {
 		repo, branch, status, diffStat := CollectGitInfo(ctx, dir)
 		gitRemoteURL := CollectGitRemoteURL(ctx, dir)
+		remoteURL := d.resolveSpawnAntigravityRemoteURL(ctx, normProv, res.Backend, rawID)
 		d.mu.Lock()
 		ts, exists := d.sessions[rawID]
 		if !exists {
@@ -222,6 +223,7 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 				cwd:          dir,
 				repo:         repo,
 				branch:       branch,
+				remoteURL:    remoteURL,
 				gitRemoteURL: gitRemoteURL,
 				name:         p.Name,
 				explicitName: true,
@@ -247,19 +249,37 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 			d.writePersistedSessions(seq, data)
 			res.Session = &snap
 		} else {
-			if p.Name != "" && (ts.name == "" || !ts.explicitName) {
-				ts.name = p.Name
-				ts.explicitName = true
-			}
-			if gitRemoteURL != "" {
-				ts.gitRemoteURL = gitRemoteURL
-			}
+			applyExistingSpawnMetadataLocked(ts, p.Name, remoteURL, gitRemoteURL)
 			snap := d.toSnapshot(ts)
 			d.mu.Unlock()
 			res.Session = &snap
 		}
 	}
 	return res, nil, nil
+}
+
+func (d *Daemon) resolveSpawnAntigravityRemoteURL(ctx context.Context, normProv, backend, rawID string) string {
+	if normProv != "antigravity" || backend != agents.BackendApp {
+		return ""
+	}
+	return d.probeAntigravityRemoteURL(ctx, &trackedSession{
+		harness: normProv,
+		backend: backend,
+		rawID:   rawID,
+	})
+}
+
+func applyExistingSpawnMetadataLocked(ts *trackedSession, name, remoteURL, gitRemoteURL string) {
+	if name != "" && (ts.name == "" || !ts.explicitName) {
+		ts.name = name
+		ts.explicitName = true
+	}
+	if remoteURL != "" && ts.remoteURL == "" {
+		ts.remoteURL = remoteURL
+	}
+	if gitRemoteURL != "" {
+		ts.gitRemoteURL = gitRemoteURL
+	}
 }
 
 func (d *Daemon) killAgent(target session.KillTarget) error {

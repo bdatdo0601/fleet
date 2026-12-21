@@ -14,6 +14,7 @@
     sessionCaps,
   } from "../../lib/agents";
   import { formatDuration, relTime } from "../../lib/api";
+  import { resolveSessionDeepLink } from "../../lib/chat/sessions";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { AgentSession, PathsCatalog } from "../../lib/types";
   import {
@@ -262,6 +263,7 @@
         {@const waitStr = ag.waiting_seconds != null ? formatDuration(ag.waiting_seconds) : ""}
         {@const isWaiting = Boolean(ag.live && (ag.state === "waiting_permission" || ag.state === "waiting_question"))}
         {@const caps = sessionCaps(ag)}
+        {@const linkInfo = resolveSessionDeepLink(ag)}
         {@const idleFU = caps.follow_up_idle}
         {@const lpText = formatLiveProgressSummary(ag.live_progress)}
         {@const summaryText = lpText || ag.title || ag.summary}
@@ -303,6 +305,18 @@
               {/if}
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
+              {#if linkInfo.kind === "web" && linkInfo.url}
+                <a
+                  href={linkInfo.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn btn-sm"
+                  title={linkInfo.hint}
+                  onclick={(ev) => ev.stopPropagation()}
+                >
+                  {linkInfo.label}
+                </a>
+              {/if}
               <button
                 type="button"
                 class="btn btn-sm"
@@ -347,6 +361,7 @@
         <tbody class={TBODY_CLS}>
           {#each listFiltered as ag (ag.session_id)}
             {@const repoLabel = formatRepoLabel(ag, "-")}
+            {@const linkInfo = resolveSessionDeepLink(ag)}
             {@const idleFU = sessionCaps(ag).follow_up_idle}
             <tr
               class={trClickableCls}
@@ -378,6 +393,18 @@
               <td data-label="Updated" class={`${TABLE_TD_CLS} text-xs text-text-soft`}>{relTime(ag.updated_at)}</td>
               <td data-label="Actions" class={tdActionsCls}>
                 <div class="flex flex-wrap items-center gap-1.5 max-md:justify-start">
+                  {#if linkInfo.kind === "web" && linkInfo.url}
+                    <a
+                      href={linkInfo.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn btn-sm"
+                      title={linkInfo.hint}
+                      onclick={(ev) => ev.stopPropagation()}
+                    >
+                      {linkInfo.label}
+                    </a>
+                  {/if}
                   <button
                     type="button"
                     class="btn btn-sm"
