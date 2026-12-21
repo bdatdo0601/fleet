@@ -1,6 +1,6 @@
 import type { PathCatalogEntry, PathsCatalog, RepoSuggestion } from './types';
 
-export function relTime(iso?: string | null) {
+export function relTime(iso?: string | null, nowMs: number = Date.now()) {
   if (!iso) {
     return 'never';
   }
@@ -11,7 +11,7 @@ export function relTime(iso?: string | null) {
     return iso;
   }
 
-  const secs = Math.max(Math.floor((Date.now() - ms) / 1000), 0);
+  const secs = Math.max(Math.floor((nowMs - ms) / 1000), 0);
 
   if (secs < 45) {
     return 'just now';
@@ -56,6 +56,33 @@ export function formatDuration(secs: number | string | null | undefined) {
   const remH = hrs % 24;
 
   return remH > 0 ? `${days}d${remH}h` : `${days}d`;
+}
+
+export function formatElapsedSince(isoStr: string | null | undefined, nowMs: number = Date.now()) {
+  if (!isoStr) {
+    return '';
+  }
+
+  const ts = Date.parse(isoStr);
+
+  if (!Number.isFinite(ts)) {
+    return '';
+  }
+
+  const diffSec = Math.floor((nowMs - ts) / 1000);
+
+  if (diffSec < 1) {
+    return '';
+  }
+
+  if (diffSec < 60) {
+    return `${diffSec}s`;
+  }
+
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
 export function shortDate(iso?: string | null) {

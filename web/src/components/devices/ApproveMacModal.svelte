@@ -2,9 +2,11 @@
   import { api } from "../../lib/api";
   import { appStore } from "../../lib/stores/app.svelte";
   import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
+  import { CODE_PRE_CLS } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
   import CopyButton from "../CopyButton.svelte";
-  import Field from "../Field.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import DeviceApprovalFields from "./DeviceApprovalFields.svelte";
 
   interface Props {
     onDone?: () => void;
@@ -135,91 +137,67 @@
 <div class="grid gap-3 min-w-0">
   {#if result}
     <div class="grid gap-3 min-w-0">
-      <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-ok-bg text-ok-text">
+      <AlertBanner variant="ok">
         Approved {result.name} -&gt; {result.ip} (CA id {result.ca_id})
-      </div>
+      </AlertBanner>
       <div class="flex flex-col gap-[5px] min-w-0">
         <div class="flex flex-wrap items-center justify-between gap-1.5">
           <span class="text-[12px] font-semibold text-text-muted">FLEET JOIN RESPONSE (paste into `fleet join`)</span>
           <CopyButton text={result.response_block || ""} />
         </div>
-        <pre class="font-mono text-[12px] leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 whitespace-pre-wrap wrap-anywhere break-words overflow-x-auto min-w-0 max-w-full m-0">{result.response_block || ""}</pre>
+        <pre class={CODE_PRE_CLS}>{result.response_block || ""}</pre>
       </div>
       <div class="flex flex-wrap items-center justify-end gap-1.5">
         <button type="button" class="btn btn-primary" onclick={handleDone}>Done</button>
       </div>
     </div>
   {:else}
-    <form class="grid gap-3 min-w-0" onsubmit={handleSubmit}>
-      <div class="flex flex-col gap-[5px] min-w-0">
-        <div class="flex flex-wrap items-center justify-between gap-1.5">
-          <label for="approve-mac-block" class="text-[12px] font-semibold text-text-muted">Join Request Block</label>
-          <button type="button" class="btn btn-sm" onclick={() => void parseBlock()}>Parse Block</button>
+    <DeviceApprovalFields
+      bind:name
+      bind:group
+      bind:replace
+      bind:passphrase
+      namePlaceholder="e.g. office"
+      groupOptions={["managed", "admin"]}
+      submitLabel="Approve Device"
+      {submitting}
+      onsubmit={handleSubmit}
+    >
+      {#snippet beforeIdentity()}
+        <div class="flex flex-col gap-[5px] min-w-0">
+          <div class="flex flex-wrap items-center justify-between gap-1.5">
+            <label for="approve-mac-block" class="text-[12px] font-semibold text-text-muted">Join Request Block</label>
+            <button type="button" class="btn btn-sm" onclick={() => void parseBlock()}>Parse Block</button>
+          </div>
+          <textarea
+            id="approve-mac-block"
+            rows={6}
+            placeholder={"-----BEGIN FLEET JOIN REQUEST-----\n...\n-----END FLEET JOIN REQUEST-----"}
+            bind:value={block}
+            oninput={onBlockInput}
+            onkeydown={handleFormTextareaKeydown}
+          ></textarea>
+          <div class="text-[12px] text-text-soft break-words">
+            {#if decoded}
+              <div class="flex flex-wrap items-center gap-1.5">
+                <Badge text={`request id: ${decoded.request_id || ""}`} variant="info" />
+                {#if decoded.existing}
+                  <Badge
+                    text={`existing: ${decoded.existing_ip} (${decoded.existing_group}${decoded.existing_revoked ? ", revoked" : ""})`}
+                    variant="warn"
+                  />
+                {:else}
+                  <Badge text="new device" variant="ok" />
+                {/if}
+              </div>
+            {:else if decodeError}
+              {decodeError}
+            {:else}
+              Paste the join request from `fleet join NAME`.
+            {/if}
+          </div>
         </div>
-        <textarea
-          id="approve-mac-block"
-          rows={6}
-          placeholder={"-----BEGIN FLEET JOIN REQUEST-----\n...\n-----END FLEET JOIN REQUEST-----"}
-          bind:value={block}
-          oninput={onBlockInput}
-          onkeydown={handleFormTextareaKeydown}
-        ></textarea>
-        <div class="text-[12px] text-text-soft break-words">
-          {#if decoded}
-            <div class="flex flex-wrap items-center gap-1.5">
-              <Badge text={`request id: ${decoded.request_id || ""}`} variant="info" />
-              {#if decoded.existing}
-                <Badge
-                  text={`existing: ${decoded.existing_ip} (${decoded.existing_group}${decoded.existing_revoked ? ", revoked" : ""})`}
-                  variant="warn"
-                />
-              {:else}
-                <Badge text="new device" variant="ok" />
-              {/if}
-            </div>
-          {:else if decodeError}
-            {decodeError}
-          {:else}
-            Paste the join request from `fleet join NAME`.
-          {/if}
-        </div>
-      </div>
-
-      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
-        <Field label="Device Name">
-          {#snippet children(id)}
-            <input {id} type="text" placeholder="e.g. office" bind:value={name} />
-          {/snippet}
-        </Field>
-        <Field label="Group">
-          {#snippet children(id)}
-            <select {id} bind:value={group}>
-              <option value="managed">managed</option>
-              <option value="admin">admin</option>
-            </select>
-          {/snippet}
-        </Field>
-      </div>
-
-      <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
-        <input
-          type="checkbox"
-          class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
-          bind:checked={replace}
-        />
-        Replace existing device certificate (keep IP)
-      </label>
-
-      <Field label="CA Passphrase">
-        {#snippet children(id)}
-          <input {id} type="password" autocomplete="off" placeholder="CA passphrase" bind:value={passphrase} />
-        {/snippet}
-      </Field>
-
-      <div class="flex flex-wrap items-center justify-end gap-1.5">
-        <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
-        <button type="submit" class="btn btn-primary" disabled={submitting}>Approve Device</button>
-      </div>
-    </form>
+      {/snippet}
+    </DeviceApprovalFields>
   {/if}
 </div>

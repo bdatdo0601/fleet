@@ -27,6 +27,7 @@
   } from '../../lib/decode';
   import type { ChatMessage } from '../../lib/types';
   import Badge from '../Badge.svelte';
+  import KeyValueList from '../ui/KeyValueList.svelte';
   import ChatA2UISurface from './ChatA2UISurface.svelte';
   import ChatMarkdown from './ChatMarkdown.svelte';
   import ChatMCPOAuthCard from './ChatMCPOAuthCard.svelte';
@@ -99,6 +100,9 @@
   const ACTION_BTN_CLS =
     'whitespace-normal max-w-full text-center leading-[1.3] wrap-anywhere max-[768px]:min-h-10 max-[768px]:px-[13px] max-[768px]:py-2 max-[768px]:text-[13.5px]';
 
+  const TOPIC_ROW_CLS =
+    'flex flex-wrap items-center gap-[6px] mt-[6px] pt-[6px] border-t border-dashed border-border text-xs';
+
   function triggerWidgetAction(prompt: string, meta?: WidgetActionSelection) {
     void onWidgetAction?.(prompt, meta);
   }
@@ -147,6 +151,23 @@
     }
   }
 </script>
+
+{#snippet topicChips(items: JsonObject[])}
+  {#each items as item}
+    {@const tid = getStringProp(item, 'topic_id')}
+    {@const slug = getStringProp(item, 'slug')}
+    {@const titleText = getStringProp(item, 'title')}
+    <button
+      type="button"
+      class={TOPIC_CHIP_CLS}
+      data-topic-tone={resolveToneAttr(tid, toneRevision)}
+      title={titleText || slug}
+      onclick={() => void onFocusTopic?.(tid)}
+    >
+      <span class="block flex-[0_1_auto] min-w-0 truncate">${slug || titleText || tid}</span>
+    </button>
+  {/each}
+{/snippet}
 
 {#each widgets as entry (entry.index)}
   {@const w = entry.widget}
@@ -222,22 +243,9 @@
     </div>
   {:else if kind === 'topic_split' && dataObj && isJsonArray(dataObj.parts) && dataObj.parts.length > 0}
     {@const parts = dataObj.parts.filter((p): p is JsonObject => isJsonObject(p) && Boolean(p.topic_id))}
-    <div class="flex flex-wrap items-center gap-[6px] mt-[6px] pt-[6px] border-t border-dashed border-border text-xs">
+    <div class={TOPIC_ROW_CLS}>
       <span class="text-text-soft group-data-[role=user]/msg:text-bubble-user-muted">Split into:</span>
-      {#each parts as part}
-        {@const tid = getStringProp(part, 'topic_id')}
-        {@const slug = getStringProp(part, 'slug')}
-        {@const titleText = getStringProp(part, 'title')}
-        <button
-          type="button"
-          class={TOPIC_CHIP_CLS}
-          data-topic-tone={resolveToneAttr(tid, toneRevision)}
-          title={titleText || slug}
-          onclick={() => void onFocusTopic?.(tid)}
-        >
-          <span class="block flex-[0_1_auto] min-w-0 truncate">${slug || titleText || tid}</span>
-        </button>
-      {/each}
+      {@render topicChips(parts)}
       {#if parts.length >= 2 && onMergeTopics}
         {@const first = parts[0]}
         {@const second = parts[1]}
@@ -253,26 +261,13 @@
     </div>
   {:else if kind === 'topic_refs' && dataObj && isJsonArray(dataObj.refs) && dataObj.refs.length > 0}
     {@const refs = dataObj.refs.filter((r): r is JsonObject => isJsonObject(r) && Boolean(r.topic_id))}
-    <div class="flex flex-wrap items-center gap-[6px] mt-[6px] pt-[6px] border-t border-dashed border-border text-xs">
+    <div class={TOPIC_ROW_CLS}>
       <span class="text-text-soft group-data-[role=user]/msg:text-bubble-user-muted">Context:</span>
-      {#each refs as ref}
-        {@const tid = getStringProp(ref, 'topic_id')}
-        {@const slug = getStringProp(ref, 'slug')}
-        {@const titleText = getStringProp(ref, 'title')}
-        <button
-          type="button"
-          class={TOPIC_CHIP_CLS}
-          data-topic-tone={resolveToneAttr(tid, toneRevision)}
-          title={titleText || slug}
-          onclick={() => void onFocusTopic?.(tid)}
-        >
-          <span class="block flex-[0_1_auto] min-w-0 truncate">${slug || titleText || tid}</span>
-        </button>
-      {/each}
+      {@render topicChips(refs)}
     </div>
   {:else if kind === 'topic_merge' && dataObj && isJsonArray(dataObj.sources) && dataObj.sources.length > 0}
     {@const sources = dataObj.sources.filter((s): s is JsonObject => isJsonObject(s))}
-    <div class="flex flex-wrap items-center gap-[6px] mt-[6px] pt-[6px] border-t border-dashed border-border text-xs">
+    <div class={TOPIC_ROW_CLS}>
       <span class="text-text-soft group-data-[role=user]/msg:text-bubble-user-muted">
         Merged {sources.length} topic{sources.length === 1 ? '' : 's'}:
       </span>
@@ -367,16 +362,12 @@
         {#if entries.length === 0}
           <div class={WIDGET_EMPTY_CLS}>No details</div>
         {:else}
-          <div class="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-4 gap-y-2 py-0.5 text-[13px] m-0 max-[640px]:grid-cols-1 max-[640px]:gap-x-0 max-[640px]:gap-y-0.5">
-            {#each entries as [k, v]}
-              <div class="text-text-soft font-medium whitespace-normal wrap-anywhere max-w-[200px] text-[12.5px] max-[640px]:max-w-none max-[640px]:mt-2 max-[640px]:first:mt-0 max-[640px]:text-[11px] max-[640px]:uppercase max-[640px]:tracking-[0.03em]">
-                {k}
-              </div>
-              <div class="text-text min-w-0 wrap-anywhere break-words m-0 leading-[1.45]">
-                {isString(v) ? v : JSON.stringify(v)}
-              </div>
-            {/each}
-          </div>
+          <KeyValueList
+            items={entries.map(([k, v]) => ({
+              label: k,
+              value: isString(v) ? v : JSON.stringify(v),
+            }))}
+          />
         {/if}
       {:else if kind === 'agents' && dataObj && isJsonArray(dataObj.agents)}
         {@const agents = dataObj.agents.filter((a): a is JsonObject => isJsonObject(a))}

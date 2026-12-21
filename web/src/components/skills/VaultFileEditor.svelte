@@ -1,8 +1,11 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { api } from "../../lib/api";
+  import { api, createAbortScope } from "../../lib/api";
   import { appStore } from "../../lib/stores/app.svelte";
   import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import Card from "../ui/Card.svelte";
+  import EmptyState from "../ui/EmptyState.svelte";
 
   interface Props {
     relPath: string;
@@ -69,26 +72,13 @@
 
   $effect(() => {
     const pathToLoad = relPath;
-    const ac = new AbortController();
-    const externalSig = signal;
-    const onExternalAbort = () => ac.abort();
+    const scope = createAbortScope(signal);
 
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-
-        return;
-      }
-
-      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    if (!scope.signal.aborted) {
+      void loadVaultFile(pathToLoad, scope.signal);
     }
 
-    void loadVaultFile(pathToLoad, ac.signal);
-
-    return () => {
-      ac.abort();
-      externalSig?.removeEventListener("abort", onExternalAbort);
-    };
+    return scope.dispose;
   });
 
   async function saveFile() {
@@ -122,11 +112,11 @@
 </script>
 
 {#if loadError}
-  <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{loadError}</div>
+  <AlertBanner variant="danger" role="alert">{loadError}</AlertBanner>
 {:else if !loaded}
-  <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Loading {relPath}…</div>
+  <EmptyState description={`Loading ${relPath}…`} />
 {:else}
-  <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 flex flex-col gap-2.5 flex-auto">
+  <Card as="article" className="flex flex-col gap-2.5 flex-auto">
     <div class="flex flex-wrap items-center justify-between gap-2 mb-0">
       <h3 class="m-0 text-[14px] font-semibold text-text">{title}</h3>
       <span class="font-mono text-[12px] text-text-soft">{relPath}</span>
@@ -161,5 +151,5 @@
         <span class="font-mono text-[12px]">{lineCount} {lineCount === 1 ? "line" : "lines"}</span>
       </div>
     </div>
-  </article>
+  </Card>
 {/if}

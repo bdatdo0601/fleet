@@ -35,7 +35,30 @@
 
   const rowsVal = $derived(readValue(toJsonValue(comp.rows), itemScope, modelRevision));
   const rows = $derived(Array.isArray(rowsVal) ? rowsVal : []);
+
+  function triggerRowAction(row: JsonValue) {
+    const prompt = formatA2UIActionPrompt(comp.rowAction, getDataModel(), row);
+
+    if (prompt) {
+      onAction?.(prompt);
+    }
+  }
 </script>
+
+{#snippet rowCells(row: JsonValue)}
+  {#if Array.isArray(row)}
+    {#each row as cellVal}
+      <td>{scalarText(readValue(cellVal, itemScope, modelRevision))}</td>
+    {/each}
+  {:else}
+    {@const rowObj = readJsonObject(row)}
+    {#if rowObj}
+      {#each cols as col}
+        <td>{scalarText(readValue(rowObj[col.key], row, modelRevision))}</td>
+      {/each}
+    {/if}
+  {/if}
+{/snippet}
 
 <div
   class="w-full max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] border border-border rounded-[12px] bg-surface [scrollbar-width:thin]"
@@ -62,58 +85,25 @@
         </tr>
       {:else}
         {#each rows as row, idx (idx)}
-          {@const clickable = Boolean(comp.rowAction && hasActionHandler)}
-          {#if clickable}
+          {#if comp.rowAction && hasActionHandler}
             <!-- biome-ignore lint/a11y/useSemanticElements: tr cannot be replaced with button inside tbody -->
             <tr
               class="cursor-pointer transition-colors duration-100 focus-visible:bg-accent-soft focus-visible:-outline-offset-2 max-md:[&_td]:py-[11px]"
               tabindex="0"
               role="button"
-              onclick={() => {
-                const prompt = formatA2UIActionPrompt(comp.rowAction, getDataModel(), row);
-
-                if (prompt) {
-                  onAction?.(prompt);
-                }
-              }}
+              onclick={() => triggerRowAction(row)}
               onkeydown={(ev) => {
                 if (ev.key === "Enter" || ev.key === " ") {
                   ev.preventDefault();
-                  const prompt = formatA2UIActionPrompt(comp.rowAction, getDataModel(), row);
-
-                  if (prompt) {
-                    onAction?.(prompt);
-                  }
+                  triggerRowAction(row);
                 }
               }}
             >
-              {#if Array.isArray(row)}
-                {#each row as cellVal}
-                  <td>{scalarText(readValue(cellVal, itemScope, modelRevision))}</td>
-                {/each}
-              {:else}
-                {@const rowObj = readJsonObject(row)}
-                {#if rowObj}
-                  {#each cols as col}
-                    <td>{scalarText(readValue(rowObj[col.key], row, modelRevision))}</td>
-                  {/each}
-                {/if}
-              {/if}
+              {@render rowCells(row)}
             </tr>
           {:else}
             <tr>
-              {#if Array.isArray(row)}
-                {#each row as cellVal}
-                  <td>{scalarText(readValue(cellVal, itemScope, modelRevision))}</td>
-                {/each}
-              {:else}
-                {@const rowObj = readJsonObject(row)}
-                {#if rowObj}
-                  {#each cols as col}
-                    <td>{scalarText(readValue(rowObj[col.key], row, modelRevision))}</td>
-                  {/each}
-                {/if}
-              {/if}
+              {@render rowCells(row)}
             </tr>
           {/if}
         {/each}

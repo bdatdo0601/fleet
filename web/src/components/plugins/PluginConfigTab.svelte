@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, relTime } from "../../lib/api";
+  import { api, createAbortScope, relTime } from "../../lib/api";
   import {
     getObjectProp,
     isBoolean,
@@ -15,6 +15,7 @@
   import { INPUT_CLS, TEXTAREA_CLS } from "../../lib/uiClasses";
   import Field from "../Field.svelte";
   import AlertBanner from "../ui/AlertBanner.svelte";
+  import Card from "../ui/Card.svelte";
 
   interface Props {
     pluginName: string;
@@ -230,17 +231,17 @@
   $effect(() => {
     const _name = pluginName;
     void _name;
-    const ac = new AbortController();
+    const scope = createAbortScope();
 
     untrack(() => {
-      void loadConfig(ac.signal);
+      void loadConfig(scope.signal);
     });
 
-    return () => ac.abort();
+    return scope.dispose;
   });
 </script>
 
-<div class="rounded-[12px] border border-border-subtle bg-surface p-4 shadow-card">
+<Card>
   <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
     <div>
       <h3 class="m-0 text-[14px] font-semibold text-text">Plugin Configuration</h3>
@@ -355,4 +356,4 @@
       </div>
     </form>
   {/if}
-</div>
+</Card>

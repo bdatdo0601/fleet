@@ -876,7 +876,6 @@ describe('ChatView integration', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: 'Location sharing' }));
     await screen.findByText('Share Approximate Location?');
-    await screen.findByText('Quantization Preview');
 
     const locationPostPromise = mockPostJson('/v1/assistant/location', {
       resolved: {

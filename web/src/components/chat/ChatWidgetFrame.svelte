@@ -12,10 +12,10 @@
     type WidgetFrameLike,
     type WidgetFrameMeta,
   } from '../../lib/chat/widgetBridge';
+  import { clampWidgetHeight, truncateText } from '../../lib/chat/widgetBridgeTheme';
   import {
     getBooleanProp,
     getStringProp,
-    isNumber,
     type JsonObject,
     type JsonValue,
     readJsonObject,
@@ -191,14 +191,6 @@
     current?.resolve(accepted);
   }
 
-  function truncateConfirmText(str: string) {
-    if (str.length <= 180) {
-      return str;
-    }
-
-    return `${str.slice(0, 179)}…`;
-  }
-
   function dispatchBridgeMessage(ev: MessageEvent, frameHandle: WidgetFrameLike) {
     void handleWidgetBridgeMessage(ev, frameHandle, {
       confirmPrompt: (text, info) =>
@@ -293,10 +285,13 @@
       return;
     }
 
-    if (msgType === 'fleet-widget-resize' && isNumber(msgData.height)) {
-      const clamped = Math.min(Math.max(msgData.height, 48), 640);
-      frameHeight = clamped;
-      onResize?.(clamped);
+    if (msgType === 'fleet-widget-resize') {
+      const clamped = clampWidgetHeight(msgData.height);
+
+      if (clamped !== null) {
+        frameHeight = clamped;
+        onResize?.(clamped);
+      }
 
       return;
     }
@@ -370,34 +365,23 @@
   });
 </script>
 
-{#if !hasContent}
-  <div
-    class="mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words overflow-hidden"
-  >
-    {#if title}
-      <div
-        class="font-semibold text-[13.5px] leading-[1.35] tracking-[-0.01em] mb-2.5 pb-2 border-b border-border-subtle text-text wrap-anywhere break-words"
-      >
-        {title}
-      </div>
-    {/if}
+<div
+  class="mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words overflow-hidden"
+>
+  {#if title}
+    <div
+      class="font-semibold text-[13.5px] leading-[1.35] tracking-[-0.01em] mb-2.5 pb-2 border-b border-border-subtle text-text wrap-anywhere break-words"
+    >
+      {title}
+    </div>
+  {/if}
+  {#if !hasContent}
     <div
       class="px-3 py-[15px] rounded-[10px] border border-dashed border-border bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] text-text-soft text-[13px] text-center"
     >
       Empty widget
     </div>
-  </div>
-{:else}
-  <div
-    class="mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words overflow-hidden"
-  >
-    {#if title}
-      <div
-        class="font-semibold text-[13.5px] leading-[1.35] tracking-[-0.01em] mb-2.5 pb-2 border-b border-border-subtle text-text wrap-anywhere break-words"
-      >
-        {title}
-      </div>
-    {/if}
+  {:else}
     {#if loading}
       <div
         class="flex items-center gap-2 px-3 py-2.5 mb-1 rounded-[10px] border border-dashed border-border bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] text-text-soft text-[12.5px]"
@@ -431,7 +415,7 @@
               class="truncate text-text font-mono text-xs"
               title={pendingConfirm.req.text}
             >
-              {truncateConfirmText(pendingConfirm.req.text)}
+              {truncateText(pendingConfirm.req.text, 180)}
             </span>
           </div>
           <div class="flex flex-wrap items-center gap-1.5">
@@ -461,5 +445,5 @@
         {/if}
       </div>
     {/if}
-  </div>
-{/if}
+  {/if}
+</div>

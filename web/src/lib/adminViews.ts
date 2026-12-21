@@ -1,5 +1,7 @@
 import { relTime } from './api';
-import type { AgentSession, BadgeVariant, OverviewData } from './types';
+import type { AgentSession, BadgeVariant, DeviceRecord, OverviewData } from './types';
+
+export type { DeviceRecord } from './types';
 
 export interface OverviewAlert {
   variant: BadgeVariant;
@@ -7,99 +9,6 @@ export interface OverviewAlert {
   text: string;
   btnLabel: string;
   hash: string;
-}
-
-export interface ExtendedOverviewData extends OverviewData {
-  server?: {
-    version?: string;
-    commit?: string;
-    uptime_seconds?: number;
-    lighthouse_ip?: string;
-    api_port?: number | string;
-    mesh_cidr?: string;
-    os?: string;
-    arch?: string;
-    built_at?: string;
-    tls_domain?: string;
-  };
-  agents?: {
-    live?: number;
-    working?: number;
-    waiting?: number;
-    idle?: number;
-    closed?: number;
-    total?: number;
-  };
-  memory?: {
-    active?: number;
-    always_count?: number;
-    searchable_count?: number;
-    pending_proposals?: number;
-    total?: number;
-  };
-  curator?: {
-    enabled?: boolean;
-    configured?: boolean;
-    pending_jobs?: number;
-    last_error?: string;
-    failed_jobs?: number;
-  };
-  devices?: {
-    active?: number;
-    admins?: number;
-    managed?: number;
-    mobiles?: number;
-    expiring_soon?: number;
-    outdated?: number;
-    revoked?: number;
-    total?: number;
-    online?: number;
-  };
-  degraded_devices?: { device?: string }[];
-  nodes?: {
-    online?: number;
-    total?: number;
-  };
-  ca?: {
-    ca_id?: string;
-    fingerprint?: string;
-    not_after?: string;
-  };
-  settings?: {
-    lighthouse_host?: string;
-    lighthouse_port?: string | number;
-    lighthouse_lan_ip?: string;
-  };
-  ddns?: {
-    configured?: boolean;
-    zone_id?: string;
-    name?: string;
-  };
-  manifest?: {
-    version?: string;
-    commit?: string;
-    built_at?: string;
-    binaries?: Record<string, { file: string; size: number; sha256: string }>;
-  };
-  plugins?: {
-    installed?: number;
-    with_edge?: number;
-    with_storage?: number;
-    with_mcp?: number;
-  };
-}
-
-export interface DeviceRecord {
-  name: string;
-  ip: string;
-  kind: string;
-  group: string;
-  profile?: string;
-  tags?: string[];
-  last_seen?: string;
-  not_after?: string;
-  revoked_at?: string;
-  client_version?: string;
 }
 
 export interface RevocationRecord {
@@ -176,7 +85,7 @@ export interface LogTailResponse {
   lines?: string[];
 }
 
-function appendWorkAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
+function appendWorkAlerts(rows: OverviewAlert[], ov: OverviewData) {
   const waitingAgents = ov.agents?.waiting || 0;
 
   if (waitingAgents > 0) {
@@ -202,7 +111,7 @@ function appendWorkAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
   }
 }
 
-function appendDeviceAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
+function appendDeviceAlerts(rows: OverviewAlert[], ov: OverviewData) {
   const expiring = ov.devices?.expiring_soon || 0;
 
   if (expiring > 0) {
@@ -243,7 +152,7 @@ function appendDeviceAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
   }
 }
 
-function appendCuratorAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
+function appendCuratorAlerts(rows: OverviewAlert[], ov: OverviewData) {
   if (ov.curator?.last_error) {
     rows.push({
       variant: 'danger',
@@ -269,7 +178,7 @@ function appendCuratorAlerts(rows: OverviewAlert[], ov: ExtendedOverviewData) {
   }
 }
 
-export function buildOverviewAlerts(ov: ExtendedOverviewData | null | undefined) {
+export function buildOverviewAlerts(ov: OverviewData | null | undefined) {
   if (!ov) {
     return [] satisfies OverviewAlert[];
   }
@@ -289,7 +198,7 @@ export function getSessionSnippet(session: AgentSession) {
   return digestTxt.length > 160 ? `${digestTxt.slice(0, 160)}…` : digestTxt;
 }
 
-export function expectedClientVersion(ov: ExtendedOverviewData | null | undefined) {
+export function expectedClientVersion(ov: OverviewData | null | undefined) {
   const commit = ov?.manifest?.commit;
 
   if (!commit) {
@@ -321,9 +230,14 @@ export function filterDevices(
       return true;
     }
 
-    return [d.name, d.ip, d.kind, d.group, d.client_version || '', ...(d.tags || [])].some((v) =>
-      v.toLowerCase().includes(q)
-    );
+    return [
+      d.name,
+      d.ip || '',
+      d.kind || '',
+      d.group || '',
+      d.client_version || '',
+      ...(d.tags || []),
+    ].some((v) => v.toLowerCase().includes(q));
   });
 }
 

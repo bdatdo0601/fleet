@@ -2,13 +2,16 @@
   import type { Snippet } from 'svelte';
   import { createDoubleTapDetector, isInteractiveTapTarget } from '../../lib/chat/doubleTap';
   import {
-  cleanUntrustedEventDisplay,
-  formatMessageFooter,
-  formatMessageTime,
-  formatMessageUsageTitle,
-  isSilentActivitySource,
-  silentActivityMeta,
-} from '../../lib/chat/messages';
+    ASSISTANT_BUBBLE_TONE_CLS,
+    cleanUntrustedEventDisplay,
+    formatMessageFooter,
+    formatMessageTime,
+    formatMessageUsageTitle,
+    isSilentActivitySource,
+    MODEL_CHIP_CLS,
+    silentActivityMeta,
+    TOPIC_PILL_BASE_CLS,
+  } from '../../lib/chat/messages';
   import { shortModelName } from '../../lib/chat/stream';
   import { resolveTopicTone, topicDotClass } from '../../lib/chat/topics';
   import type { WidgetBridgeDeps } from '../../lib/chat/widgetBridge';
@@ -33,7 +36,6 @@
     isTail?: boolean;
     highlighted?: boolean;
     activeChannel?: string;
-    isEventsFeed?: boolean;
     topicByID?: ReadonlyMap<string, TopicLike>;
     msgByID?: ReadonlyMap<number, ChatMessage>;
     detailVisibility?: DetailVisibility | string;
@@ -66,7 +68,6 @@
     isTail = true,
     highlighted = false,
     activeChannel = 'general',
-    isEventsFeed = false,
     topicByID = undefined,
     msgByID = undefined,
     detailVisibility = 'all',
@@ -88,10 +89,15 @@
     onEscalateMessage = undefined,
   }: Props = $props();
 
+  const TOPIC_PILL_BTN_CLS = `${TOPIC_PILL_BASE_CLS} cursor-pointer hover:border-accent [&[data-topic-tone]]:hover:border-topic-accent [&[data-topic-tone]]:hover:bg-[color-mix(in_srgb,var(--topic-accent)_20%,var(--surface))] group-data-[role=user]/msg:bg-black/18 group-data-[role=user]/msg:border-white/28 group-data-[role=user]/msg:text-bubble-user-text group-data-[role=user]/msg:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_30%,rgba(18,16,22,0.45))] group-data-[role=user]/msg:[&[data-topic-tone]]:border-[color-mix(in_srgb,var(--topic-accent)_60%,rgba(255,255,255,0.45))] group-data-[role=user]/msg:[&[data-topic-tone]]:text-bubble-user-text group-data-[role=user]/msg:[&[data-topic-tone]]:hover:bg-[color-mix(in_srgb,var(--topic-accent)_42%,rgba(18,16,22,0.52))] group-data-[role=user]/msg:[&[data-topic-tone]]:hover:border-white/72`;
+
+  const FAIL_ACTION_BTN_CLS =
+    'min-h-7 px-[10px] py-0.5 text-xs text-bubble-user-text border-white/38 bg-black/18 hover:bg-black/30 max-[768px]:min-h-10 max-[768px]:px-[13px] max-[768px]:py-2 max-[768px]:text-[13.5px]';
+
   let escalating = $state(false);
 
   function resolveToneAttr(topicId: string | undefined, _rev: number) {
-    const id = String(topicId || '').trim();
+    const id = (topicId || '').trim();
 
     if (!id) {
       return undefined;
@@ -103,22 +109,15 @@
   }
 
   const isUser = $derived(message.role === 'user');
-  const sendState = $derived(String(message._sendState || ''));
-  const clientID = $derived(message._clientID ? String(message._clientID) : '');
+  const sendState = $derived(message._sendState || '');
+  const clientID = $derived(message._clientID || '');
 
   const rawWidgets = $derived<ChatWidget[]>(
-    Array.isArray(message.widgets)
-      ? message.widgets.filter((w) => isObjectLike(w))
-      : []
+    Array.isArray(message.widgets) ? message.widgets.filter((w) => isObjectLike(w)) : []
   );
 
-  const hasHTMLWidget = $derived(
-    rawWidgets.some((w) => w.kind === 'html' || w.kind === 'a2ui')
-  );
-
-  const msgTopicID = $derived(
-    !isEventsFeed && message.topic_id ? String(message.topic_id).trim() : ''
-  );
+  const hasHTMLWidget = $derived(rawWidgets.some((w) => w.kind === 'html' || w.kind === 'a2ui'));
+  const msgTopicID = $derived((message.topic_id || '').trim());
 
   const assistantToneAttr = $derived(
     !isUser && msgTopicID ? resolveToneAttr(msgTopicID, toneRevision) : undefined
@@ -128,26 +127,20 @@
     message.topic_id && topicByID ? (topicByID.get(message.topic_id) ?? null) : null
   );
 
-  const showTopicPill = $derived(!isEventsFeed && Boolean(topic));
-
   const pillToneAttr = $derived(
     topic ? resolveToneAttr(topicIdOf(topic) || message.topic_id, toneRevision) : undefined
   );
 
-  const canReply = $derived(!(isEventsFeed || sendState) && isNumber(message.id) && message.id > 0);
-
+  const canReply = $derived(!sendState && isNumber(message.id) && message.id > 0);
   const replyToID = $derived(isNumber(message.reply_to_id) ? message.reply_to_id : 0);
-
-  const replyParent = $derived(
-    replyToID > 0 && msgByID ? (msgByID.get(replyToID) ?? null) : null
-  );
+  const replyParent = $derived(replyToID > 0 && msgByID ? (msgByID.get(replyToID) ?? null) : null);
 
   const replySnippet = $derived.by(() => {
     if (!replyParent) {
       return '';
     }
 
-    const snippet = String(replyParent.content || '').replace(/\s+/g, ' ').trim().slice(0, 72);
+    const snippet = (replyParent.content || '').replace(/\s+/g, ' ').trim().slice(0, 72);
 
     return `↩ "${snippet}${snippet.length >= 72 ? '…' : ''}"`;
   });
@@ -157,13 +150,10 @@
   const sourceStr = $derived(isString(message.source) ? message.source : '');
 
   const isLegacyMatchedUpdate = $derived(
-    !(isUser || message.model) &&
-      /^\*\*Matched Event Update\*\*/i.test(String(message.content || '').trim())
+    !(isUser || message.model) && /^\*\*Matched Event Update\*\*/i.test((message.content || '').trim())
   );
 
-  const isSilentActivity = $derived(
-    !isUser && (isSilentActivitySource(sourceStr) || isLegacyMatchedUpdate)
-  );
+  const isSilentActivity = $derived(!isUser && (isSilentActivitySource(sourceStr) || isLegacyMatchedUpdate));
 
   const activityMeta = $derived(
     isSilentActivity ? silentActivityMeta(sourceStr || 'event_context') : null
@@ -171,21 +161,17 @@
 
   const displayContent = $derived(
     isUser
-      ? String(message.content || '')
-      : cleanUntrustedEventDisplay(String(message.content || ''), {
-          stripMatchedHeading: isSilentActivity,
-        })
+      ? message.content || ''
+      : cleanUntrustedEventDisplay(message.content || '', { stripMatchedHeading: isSilentActivity })
   );
 
   const hasCopyText = $derived(displayContent.trim().length > 0);
 
   const hasTriageBriefing = $derived(
-    !isUser &&
-      Array.isArray(message.widgets) &&
-      message.widgets.some((w) => w?.kind === 'triage_briefing')
+    !isUser && Array.isArray(message.widgets) && message.widgets.some((w) => w.kind === 'triage_briefing')
   );
 
-  const widgetPartition = $derived.by(() =>
+  const widgetPartition = $derived(
     partitionMessageWidgets(Array.isArray(message.widgets) ? message.widgets : [], isUser)
   );
 
@@ -193,15 +179,7 @@
   const activityHint = $derived(widgetPartition.directActionMeta?.label || activityMeta?.hint || '');
 
   const canEscalateDirectAction = $derived(
-    Boolean(
-      isDirectAction &&
-        !isEventsFeed &&
-        !msgTopicID &&
-        !sendState &&
-        isNumber(message.id) &&
-        message.id > 0 &&
-        onEscalateMessage
-    )
+    Boolean(isDirectAction && !msgTopicID && canReply && onEscalateMessage)
   );
 
   const showReplyParent = $derived(Boolean(replyParent && !isDirectAction));
@@ -221,24 +199,23 @@
   }
 
   const canDismissTopic = $derived.by(() => {
-    if (!message.topic_id) {
+    if (!(message.topic_id && onPatchTopic)) {
       return false;
     }
 
-    const msgTopic = topicByID ? topicByID.get(message.topic_id) : null;
+    const msgTopic = topicByID?.get(message.topic_id) ?? null;
     const statusOk = !msgTopic || msgTopic.status === 'ongoing';
 
     const needsOrScoped =
       Boolean(msgTopic && 'needs_user' in msgTopic && msgTopic.needs_user) ||
       (activeChannel !== 'general' && activeChannel !== 'events');
 
-    return Boolean(statusOk && needsOrScoped && onPatchTopic);
+    return statusOk && needsOrScoped;
   });
 
   const footer = $derived(formatMessageFooter(message, { includeIdentity: isUser }));
   const usageTitle = $derived(formatMessageUsageTitle(message));
   const showFooterModel = $derived(!(isUser || isSilentActivity) && Boolean(message.model));
-
   const doubleTap = createDoubleTapDetector();
 
   function triggerReplyFromGesture(target: EventTarget | null, root: Element) {
@@ -253,11 +230,9 @@
   }
 
   function handleDblClick(ev: MouseEvent & { currentTarget: HTMLDivElement }) {
-    if (!doubleTap.acceptDblClick(ev.timeStamp)) {
-      return;
+    if (doubleTap.acceptDblClick(ev.timeStamp)) {
+      triggerReplyFromGesture(ev.target, ev.currentTarget);
     }
-
-    triggerReplyFromGesture(ev.target, ev.currentTarget);
   }
 
   function handlePointerUp(ev: PointerEvent & { currentTarget: HTMLDivElement }) {
@@ -313,13 +288,7 @@
         .join(' ');
     }
 
-    return [
-      base,
-      'self-stretch w-full max-w-full pt-1 pb-[6px] px-0 rounded-none border-0 bg-transparent text-text leading-[1.6] shadow-none max-[768px]:[&_.chat-md]:text-[14.5px] max-[768px]:[&_.chat-md]:leading-[1.6]',
-      '[&[data-topic-tone]]:pt-2 [&[data-topic-tone]]:pr-3 [&[data-topic-tone]]:pb-[9px] [&[data-topic-tone]]:pl-[13px] [&[data-topic-tone]]:border-l-[3px] [&[data-topic-tone]]:border-l-topic-accent [&[data-topic-tone]]:rounded-[3px_10px_10px_3px] [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_6%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_9%,var(--surface))] max-[768px]:[&[data-topic-tone]]:py-2 max-[768px]:[&[data-topic-tone]]:pr-[10px] max-[768px]:[&[data-topic-tone]]:pl-[11px]',
-      isFirst ? 'not-first:mt-[14px]' : '',
-      isCont ? 'mt-2' : '',
-    ]
+    return [base, ASSISTANT_BUBBLE_TONE_CLS, isFirst ? 'not-first:mt-[14px]' : '', isCont ? 'mt-2' : '']
       .filter(Boolean)
       .join(' ');
   }
@@ -338,10 +307,10 @@
 </script>
 
 {#snippet topicPill()}
-  {#if showTopicPill && topic}
+  {#if topic}
     <button
       type="button"
-      class="inline-flex items-center gap-[5px] max-w-[min(240px,100%)] max-[768px]:max-w-[min(180px,100%)] min-w-0 overflow-hidden px-[9px] py-[2px] rounded-full border border-border-subtle bg-surface-alt text-text text-[11px] cursor-pointer transition-[border-color,background-color] duration-140 hover:border-accent [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_13%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_15%,var(--surface-alt))] [&[data-topic-tone]]:border-[color-mix(in_srgb,var(--topic-accent)_38%,var(--border-subtle))] dark:[&[data-topic-tone]]:border-[color-mix(in_srgb,var(--topic-accent)_42%,var(--border-subtle))] [&[data-topic-tone]]:text-topic-text [&[data-topic-tone]]:hover:border-topic-accent [&[data-topic-tone]]:hover:bg-[color-mix(in_srgb,var(--topic-accent)_20%,var(--surface))] group-data-[role=user]/msg:bg-black/18 group-data-[role=user]/msg:border-white/28 group-data-[role=user]/msg:text-bubble-user-text group-data-[role=user]/msg:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_30%,rgba(18,16,22,0.45))] group-data-[role=user]/msg:[&[data-topic-tone]]:border-[color-mix(in_srgb,var(--topic-accent)_60%,rgba(255,255,255,0.45))] group-data-[role=user]/msg:[&[data-topic-tone]]:text-bubble-user-text group-data-[role=user]/msg:[&[data-topic-tone]]:hover:bg-[color-mix(in_srgb,var(--topic-accent)_42%,rgba(18,16,22,0.52))] group-data-[role=user]/msg:[&[data-topic-tone]]:hover:border-white/72"
+      class={TOPIC_PILL_BTN_CLS}
       data-topic-tone={pillToneAttr}
       title={`${topic.title || topic.slug || ""} ($${topic.slug || ""}) — click for topic actions`}
       onclick={(ev) => {
@@ -414,9 +383,9 @@
   data-topic-tone={assistantToneAttr}
 >
   {#if isUser}
-    {#if !isEventsFeed && (showTopicPill || sourceStr === 'split')}
+    {#if topic || sourceStr === 'split'}
       <div class="relative flex items-center justify-between gap-2 min-w-0 mb-1">
-        {#if showTopicPill}
+        {#if topic}
           {@render topicPill()}
         {:else}
           <span></span>
@@ -454,9 +423,7 @@
     <div class="relative flex items-center justify-between gap-2 mb-2 min-w-0">
       <div class="flex items-center flex-wrap gap-[7px] min-w-0">
         {#if !message.model}
-          <span class="font-mono text-[11.5px] font-semibold text-text-muted px-[6px] py-[1px] rounded-[5px] bg-surface-alt border border-border">
-            {modelLabel}
-          </span>
+          <span class={MODEL_CHIP_CLS}>{modelLabel}</span>
         {/if}
         {@render topicPill()}
         {#if sourceStr === 'split'}
@@ -490,7 +457,7 @@
     />
   {/if}
 
-  {#if isUser || (!hasTriageBriefing && displayContent.trim().length > 0)}
+  {#if isUser || (!hasTriageBriefing && hasCopyText)}
     <ChatMarkdown content={displayContent} />
   {/if}
 
@@ -528,14 +495,14 @@
         <div class="inline-flex items-center gap-[6px]">
           <button
             type="button"
-            class="btn btn-sm min-h-7 px-[10px] py-0.5 text-xs text-bubble-user-text border-white/38 bg-black/18 hover:bg-black/30 max-[768px]:min-h-10 max-[768px]:px-[13px] max-[768px]:py-2 max-[768px]:text-[13.5px]"
+            class={`btn btn-sm ${FAIL_ACTION_BTN_CLS}`}
             onclick={() => void onRetryOptimisticMessage?.(message)}
           >
             Retry
           </button>
           <button
             type="button"
-            class="btn btn-sm btn-ghost min-h-7 px-[10px] py-0.5 text-xs text-bubble-user-text border-white/38 bg-black/18 hover:bg-black/30 max-[768px]:min-h-10 max-[768px]:px-[13px] max-[768px]:py-2 max-[768px]:text-[13.5px]"
+            class={`btn btn-sm btn-ghost ${FAIL_ACTION_BTN_CLS}`}
             onclick={() => onRemoveOptimisticMessage?.(clientID)}
           >
             Remove

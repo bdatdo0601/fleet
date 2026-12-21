@@ -1,55 +1,9 @@
-import { type FollowUpResponse, respondToPendingSession } from '../../../lib/agents';
+import { collectDeviceIPMap, type DevicesResponse } from '../../../lib/agentsSpawn';
 import { api } from '../../../lib/api';
-import {
-  type ArtifactEntry,
-  collectDeviceIPMap,
-  type DevicesResponse,
-} from '../../../lib/chat/sessionsDrawerHelpers';
 import { readErrorMessage } from '../../../lib/decode';
-import { appStore } from '../../../lib/stores/app.svelte';
 import type { AgentSession } from '../../../lib/types';
 
 let sharedDeviceIPsPromise: Promise<Record<string, string>> | null = null;
-
-export function respondToSessionPendingAction(
-  ag: AgentSession,
-  payload: { decision: 'approve' | 'deny' | 'answer'; option_index?: number; answer?: string },
-  onDone: () => Promise<void>
-) {
-  return respondToPendingSession(
-    ag.session_id,
-    { action_id: ag.pending_action?.action_id || '', ...payload },
-    onDone
-  );
-}
-
-export async function sendSessionFollowUp(sid: string, message: string) {
-  const res = await api<FollowUpResponse>(
-    'POST',
-    `/v1/sessions/${encodeURIComponent(sid)}/follow-up`,
-    { message, mode: 'auto' }
-  );
-
-  appStore.toast(`Delivered via ${res.via} (${res.mode})`, 'ok');
-
-  return res;
-}
-
-export async function fetchSessionArtifact(
-  sid: string,
-  query: string,
-  kind: 'markdown' | 'diff' = 'diff'
-) {
-  const res = await api<{ content?: string }>(
-    'GET',
-    `/v1/sessions/${encodeURIComponent(sid)}/artifacts/read?${query}`
-  );
-
-  return {
-    text: res.content || '(empty)',
-    kind,
-  } satisfies ArtifactEntry;
-}
 
 export async function fetchSessionsList(includeClosed: boolean, signal: AbortSignal) {
   const query = includeClosed ? '?include_closed=true' : '';
@@ -67,40 +21,13 @@ export function fetchDeviceIPsCached(fallback: Record<string, string>) {
   }
 
   sharedDeviceIPsPromise = api<DevicesResponse>('GET', '/v1/devices')
-    .then((devRes) => collectDeviceIPMap(devRes))
+    .then((devRes) => collectDeviceIPMap(devRes.devices))
     .catch(() => fallback)
     .finally(() => {
       sharedDeviceIPsPromise = null;
     });
 
   return sharedDeviceIPsPromise;
-}
-
-export function mergeSessionIntoList(list: AgentSession[], snapshot: AgentSession | undefined) {
-  if (!snapshot?.session_id) {
-    return list;
-  }
-
-  const idx = list.findIndex((s) => s.session_id === snapshot.session_id);
-
-  if (idx >= 0) {
-    const previous = list[idx];
-
-    if (
-      previous.updated_at &&
-      snapshot.updated_at &&
-      Date.parse(previous.updated_at) > Date.parse(snapshot.updated_at)
-    ) {
-      return list;
-    }
-
-    const copy = list.slice();
-    copy[idx] = snapshot;
-
-    return copy;
-  }
-
-  return [snapshot, ...list];
 }
 
 export function partitionSessions(all: AgentSession[]) {

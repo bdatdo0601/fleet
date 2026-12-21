@@ -1,83 +1,273 @@
-import {
-  applyTopicTone,
-  CHAT_DRAWER_OPEN_STORAGE_KEY,
-  CHAT_DRAWER_TAB_STORAGE_KEY,
-  CHAT_DRAWER_WIDTH_STORAGE_KEY,
-  type ChatDrawerPrefs,
-  type ChatDrawerTab,
-  clampChatDrawerWidth,
-  DEFAULT_CHAT_DRAWER_WIDTH,
-  DEFAULT_MAX_ROUNDS,
-  DESKTOP_DRAWER_BREAKPOINT,
-  type DrawerChannelChip,
-  loadChatDrawerPrefs,
-  loadChatDrawerWidth,
-  loadTopicToneOverride,
-  MAX_CHAT_DRAWER_WIDTH,
-  MIN_CHAT_DRAWER_WIDTH,
-  resolveTopicTone,
-  type SlashMergeResult,
-  type StorageLike,
-  saveChatDrawerOpen,
-  saveChatDrawerTab,
-  saveChatDrawerWidth,
-  saveTopicToneOverride,
-  TOPIC_COLOR_PALETTE,
-  TOPIC_COLOR_STORAGE_PREFIX,
-  type TopicActiveRun,
-  type TopicActiveTool,
-  type TopicPaletteEntry,
-  type TopicRecord,
-  type TopicSplitResult,
-  type TopicToneTarget,
-  type TopicTrigger,
-  topicToneIndex,
-} from './topicsTone';
+import type { AttachedSessionSummary, TopicLinkedBriefing } from '../triageTypes';
+import type { ChatTopic } from '../types';
 
-export {
-  applyTopicTone,
-  CHAT_DRAWER_OPEN_STORAGE_KEY,
-  CHAT_DRAWER_TAB_STORAGE_KEY,
-  CHAT_DRAWER_WIDTH_STORAGE_KEY,
-  type ChatDrawerPrefs,
-  type ChatDrawerTab,
-  clampChatDrawerWidth,
-  DEFAULT_CHAT_DRAWER_WIDTH,
-  DEFAULT_MAX_ROUNDS,
-  DESKTOP_DRAWER_BREAKPOINT,
-  type DrawerChannelChip,
-  loadChatDrawerPrefs,
-  loadChatDrawerWidth,
-  loadTopicToneOverride,
-  MAX_CHAT_DRAWER_WIDTH,
-  MIN_CHAT_DRAWER_WIDTH,
-  resolveTopicTone,
-  type SlashMergeResult,
-  type StorageLike,
-  saveChatDrawerOpen,
-  saveChatDrawerTab,
-  saveChatDrawerWidth,
-  saveTopicToneOverride,
-  TOPIC_COLOR_PALETTE,
-  TOPIC_COLOR_STORAGE_PREFIX,
-  type TopicActiveRun,
-  type TopicActiveTool,
-  type TopicPaletteEntry,
-  type TopicRecord,
-  type TopicSplitResult,
-  type TopicToneTarget,
-  type TopicTrigger,
-  topicToneIndex,
-};
+export interface TopicPaletteEntry {
+  readonly id: number;
+  readonly label: string;
+}
+
+export const TOPIC_COLOR_PALETTE: readonly TopicPaletteEntry[] = [
+  { id: 0, label: 'Blue' },
+  { id: 1, label: 'Teal' },
+  { id: 2, label: 'Violet' },
+  { id: 3, label: 'Amber' },
+  { id: 4, label: 'Green' },
+  { id: 5, label: 'Rose' },
+  { id: 6, label: 'Sky' },
+  { id: 7, label: 'Indigo' },
+  { id: 8, label: 'Plum' },
+  { id: 9, label: 'Coral' },
+];
+
+const TOPIC_COLOR_KEY_PREFIX = 'fleet_topic_color:';
+const DRAWER_OPEN_KEY = 'fleet_chat_drawer_open';
+const DRAWER_TAB_KEY = 'fleet_chat_drawer_tab';
+const DRAWER_WIDTH_KEY = 'fleet_chat_drawer_width';
+const MIN_DRAWER_WIDTH = 280;
+const MAX_DRAWER_WIDTH = 720;
+const DESKTOP_BREAKPOINT = 1100;
+
+export const DEFAULT_CHAT_DRAWER_WIDTH = 360;
+export const DEFAULT_MAX_ROUNDS = 1000;
+
+export type ChatDrawerTab = 'briefing' | 'topics' | 'sessions';
+
+export interface ChatDrawerPrefs {
+  open: boolean;
+  tab: ChatDrawerTab;
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem?(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+export interface TopicActiveTool {
+  name?: string;
+}
+
+export interface TopicActiveRun {
+  phase?: string;
+  model?: string;
+  round?: number;
+  max_rounds?: number;
+  tool_name?: string;
+  active_tools?: readonly TopicActiveTool[];
+}
+
+export interface TopicRecord extends ChatTopic {
+  id: string;
+  origin?: string;
+  continued_from_topic_id?: string;
+  closing_summary?: string;
+  needs_user?: boolean;
+  queued_count?: number;
+  active_timers?: number;
+  active_run?: TopicActiveRun | null;
+  pinned?: boolean;
+  incognito?: boolean;
+  last_preview?: string;
+  model?: string;
+  active_sessions?: string[];
+  linked_briefings?: TopicLinkedBriefing[];
+  attached_sessions?: AttachedSessionSummary[];
+}
+
+export interface TopicTrigger {
+  start: number;
+  end: number;
+  query: string;
+}
+
+export interface TopicSplitResult<T extends TopicRecord = TopicRecord> {
+  ongoing: T[];
+  archived: T[];
+}
+
+export interface DrawerChannelChip {
+  channel: string;
+  ongoingCount: number;
+  hasNeeds: boolean;
+  hasRunning: boolean;
+  totalCount: number;
+}
 
 function isArrayOf<T>(value: readonly T[] | null | undefined): value is readonly T[] {
   return Array.isArray(value);
 }
 
-/**
- * Detect an active `$slug` topic autocomplete trigger before the caret.
- * Ignores currency (`$50`), uppercase env vars (`$HOME`), and code spans.
- */
+function getLocalStorage() {
+  try {
+    return 'localStorage' in globalThis ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function viewportWidthNow() {
+  return 'window' in globalThis ? globalThis.window.innerWidth : 0;
+}
+
+export function loadChatDrawerPrefs(
+  storage: StorageLike | null = getLocalStorage(),
+  viewportWidth: number = viewportWidthNow()
+) {
+  let tab: ChatDrawerTab = 'briefing';
+  let open = false;
+
+  if (storage) {
+    const rawTab = (storage.getItem(DRAWER_TAB_KEY) || '').trim().toLowerCase();
+
+    if (rawTab === 'briefing' || rawTab === 'sessions' || rawTab === 'topics') {
+      tab = rawTab;
+    }
+
+    if (
+      viewportWidth >= DESKTOP_BREAKPOINT &&
+      (storage.getItem(DRAWER_OPEN_KEY) || '').trim() === '1'
+    ) {
+      open = true;
+    }
+  }
+
+  return { open, tab } satisfies ChatDrawerPrefs;
+}
+
+export function saveChatDrawerOpen(open: boolean, storage: StorageLike | null = getLocalStorage()) {
+  const val: '0' | '1' = open ? '1' : '0';
+  storage?.setItem?.(DRAWER_OPEN_KEY, val);
+
+  return val;
+}
+
+export function saveChatDrawerTab(tab: string, storage: StorageLike | null = getLocalStorage()) {
+  const raw = (tab || '').trim().toLowerCase();
+  const norm: ChatDrawerTab = raw === 'topics' || raw === 'sessions' ? raw : 'briefing';
+  storage?.setItem?.(DRAWER_TAB_KEY, norm);
+
+  return norm;
+}
+
+export function clampChatDrawerWidth(width: number, viewportWidth: number = viewportWidthNow()) {
+  const hasViewport = Number.isFinite(viewportWidth) && viewportWidth > 0;
+
+  const maxAllowed = hasViewport
+    ? Math.max(
+        MIN_DRAWER_WIDTH,
+        Math.min(
+          MAX_DRAWER_WIDTH,
+          viewportWidth >= DESKTOP_BREAKPOINT
+            ? viewportWidth - 360
+            : Math.floor(viewportWidth * 0.92)
+        )
+      )
+    : MAX_DRAWER_WIDTH;
+
+  const safeWidth = Number.isFinite(width) ? width : DEFAULT_CHAT_DRAWER_WIDTH;
+
+  return Math.round(Math.max(MIN_DRAWER_WIDTH, Math.min(maxAllowed, safeWidth)));
+}
+
+export function loadChatDrawerWidth(
+  storage: StorageLike | null = getLocalStorage(),
+  viewportWidth: number = viewportWidthNow()
+) {
+  const parsed = Number.parseInt((storage?.getItem(DRAWER_WIDTH_KEY) || '').trim(), 10);
+
+  return clampChatDrawerWidth(
+    Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_CHAT_DRAWER_WIDTH,
+    viewportWidth
+  );
+}
+
+export function saveChatDrawerWidth(
+  width: number,
+  storage: StorageLike | null = getLocalStorage()
+) {
+  const clamped = clampChatDrawerWidth(width);
+  storage?.setItem?.(DRAWER_WIDTH_KEY, String(clamped));
+
+  return clamped;
+}
+
+export function topicToneIndex(topicID: string | null | undefined) {
+  const id = (topicID || '').trim();
+
+  if (!id) {
+    return -1;
+  }
+
+  let h = 0x81_1c_9d_c5;
+
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 0x01_00_01_93);
+  }
+
+  return (h >>> 0) % TOPIC_COLOR_PALETTE.length;
+}
+
+export function loadTopicToneOverride(
+  topicID: string | null | undefined,
+  storage: StorageLike | null = getLocalStorage()
+) {
+  const id = (topicID || '').trim();
+
+  if (!(id && storage)) {
+    return -1;
+  }
+
+  const raw = storage.getItem(`${TOPIC_COLOR_KEY_PREFIX}${id}`);
+
+  if (raw === null || raw === '') {
+    return -1;
+  }
+
+  const n = Number.parseInt(raw, 10);
+
+  return Number.isInteger(n) && n >= 0 && n < TOPIC_COLOR_PALETTE.length ? n : -1;
+}
+
+export function saveTopicToneOverride(
+  topicID: string | null | undefined,
+  toneIndex: number | string | null | undefined,
+  storage: StorageLike | null = getLocalStorage()
+) {
+  const id = (topicID || '').trim();
+
+  if (!(id && storage)) {
+    return -1;
+  }
+
+  const key = `${TOPIC_COLOR_KEY_PREFIX}${id}`;
+
+  if (toneIndex === null || toneIndex === undefined || toneIndex === '' || Number(toneIndex) < 0) {
+    storage.removeItem?.(key);
+
+    return -1;
+  }
+
+  const n = Number.parseInt(String(toneIndex), 10);
+
+  if (!Number.isInteger(n) || n < 0 || n >= TOPIC_COLOR_PALETTE.length) {
+    return -1;
+  }
+
+  storage.setItem?.(key, String(n));
+
+  return n;
+}
+
+export function resolveTopicTone(
+  topicID: string | null | undefined,
+  storage: StorageLike | null = getLocalStorage()
+) {
+  const override = loadTopicToneOverride(topicID, storage);
+
+  return override >= 0 ? override : topicToneIndex(topicID);
+}
+
 export function findTopicTrigger(text: string | null | undefined, cursorPos?: number) {
   const src = text || '';
   const pos = Math.max(0, Math.min(cursorPos ?? src.length, src.length));
@@ -94,9 +284,7 @@ export function findTopicTrigger(text: string | null | undefined, cursorPos?: nu
     return null;
   }
 
-  const match = /(?:^|\s)\$([a-z][a-z0-9-]*)?$/.exec(before);
-
-  if (!match) {
+  if (!/(?:^|\s)\$([a-z][a-z0-9-]*)?$/.test(before)) {
     return null;
   }
 
@@ -106,82 +294,48 @@ export function findTopicTrigger(text: string | null | undefined, cursorPos?: nu
     return null;
   }
 
-  const afterDollar = before.slice(dollarIdx + 1);
+  const query = before.slice(dollarIdx + 1);
 
-  if (afterDollar !== '' && !/^[a-z][a-z0-9-]*$/.test(afterDollar)) {
+  if (query !== '' && !/^[a-z][a-z0-9-]*$/.test(query)) {
     return null;
   }
 
-  return {
-    start: dollarIdx,
-    end: pos,
-    query: afterDollar,
-  } satisfies TopicTrigger;
+  return { start: dollarIdx, end: pos, query } satisfies TopicTrigger;
 }
 
-/**
- * Filter channel topics for `$` autocomplete, prioritizing ongoing topics ahead of archived/done ones.
- */
 export function filterTopicsForAutocomplete<T extends TopicRecord>(
   topics: readonly T[] | null | undefined,
-  query: string = ''
+  query = ''
 ) {
   const q = query.trim().toLowerCase();
-  const list = isArrayOf(topics) ? topics : [];
+  const ongoing: T[] = [];
+  const archived: T[] = [];
 
-  const matches = (t: T) => {
-    if (!q) {
-      return true;
-    }
-
+  for (const t of isArrayOf(topics) ? topics : []) {
     const slug = (t.slug || '').toLowerCase();
     const title = (t.title || '').toLowerCase();
 
-    return slug.includes(q) || title.includes(q);
-  };
+    if (q && !slug.includes(q) && !title.includes(q)) {
+      continue;
+    }
+
+    (t.status === 'ongoing' || !t.status ? ongoing : archived).push(t);
+  }
 
   const score = (t: T) => {
     if (!q) {
       return 0;
     }
 
-    const slug = (t.slug || '').toLowerCase();
-
-    if (slug.startsWith(q)) {
+    if ((t.slug || '').toLowerCase().startsWith(q)) {
       return 0;
     }
 
-    if ((t.title || '').toLowerCase().startsWith(q)) {
-      return 1;
-    }
-
-    return 2;
+    return (t.title || '').toLowerCase().startsWith(q) ? 1 : 2;
   };
 
-  const ongoing: T[] = [];
-  const archived: T[] = [];
-
-  for (const t of list) {
-    if (!matches(t)) {
-      continue;
-    }
-
-    if (t.status === 'ongoing' || !t.status) {
-      ongoing.push(t);
-    } else {
-      archived.push(t);
-    }
-  }
-
-  const byScoreThenUpdated = (a: T, b: T) => {
-    const sc = score(a) - score(b);
-
-    if (sc !== 0) {
-      return sc;
-    }
-
-    return (b.updated_at || '').localeCompare(a.updated_at || '');
-  };
+  const byScoreThenUpdated = (a: T, b: T) =>
+    score(a) - score(b) || (b.updated_at || '').localeCompare(a.updated_at || '');
 
   ongoing.sort(byScoreThenUpdated);
   archived.sort(byScoreThenUpdated);
@@ -189,46 +343,28 @@ export function filterTopicsForAutocomplete<T extends TopicRecord>(
   return { ongoing, archived } satisfies TopicSplitResult<T>;
 }
 
-function attentionPriority(state: string | undefined) {
-  switch (state) {
-    case 'needs_user':
-      return 0;
-    case 'running':
-      return 1;
-    case 'queued':
-      return 2;
-    case 'waiting_agent':
-      return 3;
-    case 'archived':
-      return 5;
-    case 'done':
-      return 6;
-    default:
-      return 4;
-  }
-}
+const ATTENTION_PRIORITY = new Map<string, number>([
+  ['needs_user', 0],
+  ['running', 1],
+  ['queued', 2],
+  ['waiting_agent', 3],
+  ['archived', 5],
+  ['done', 6],
+]);
 
-/**
- * Split and sort topics for the slide-in drawer: ongoing sorted by attention priority then pin/recency.
- */
 export function sortTopicsForDrawer<T extends TopicRecord>(
   topics: readonly T[] | null | undefined
 ) {
-  const list = isArrayOf(topics) ? topics : [];
   const ongoing: T[] = [];
   const archived: T[] = [];
 
-  for (const t of list) {
-    if (t.status === 'ongoing' || !t.status) {
-      ongoing.push(t);
-    } else {
-      archived.push(t);
-    }
+  for (const t of isArrayOf(topics) ? topics : []) {
+    (t.status === 'ongoing' || !t.status ? ongoing : archived).push(t);
   }
 
   ongoing.sort((a, b) => {
-    const pa = attentionPriority(a.attention_state);
-    const pb = attentionPriority(b.attention_state);
+    const pa = ATTENTION_PRIORITY.get(a.attention_state || '') ?? 4;
+    const pb = ATTENTION_PRIORITY.get(b.attention_state || '') ?? 4;
 
     if (pa !== pb) {
       return pa - pb;
@@ -240,30 +376,23 @@ export function sortTopicsForDrawer<T extends TopicRecord>(
 
     return (b.updated_at || '').localeCompare(a.updated_at || '');
   });
+
   archived.sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
 
   return { ongoing, archived } satisfies TopicSplitResult<T>;
 }
 
-/**
- * Map a topic attention_state string to CSS status dot classes.
- */
+const TOPIC_DOT_CLASS = new Map<string, string>([
+  ['needs_user', 'topic-dot topic-dot-needs'],
+  ['running', 'topic-dot topic-dot-running'],
+  ['queued', 'topic-dot topic-dot-queued'],
+  ['waiting_agent', 'topic-dot topic-dot-agent'],
+  ['archived', 'topic-dot topic-dot-archived'],
+  ['done', 'topic-dot topic-dot-archived'],
+]);
+
 export function topicDotClass(state: string | null | undefined) {
-  switch (state) {
-    case 'needs_user':
-      return 'topic-dot topic-dot-needs';
-    case 'running':
-      return 'topic-dot topic-dot-running';
-    case 'queued':
-      return 'topic-dot topic-dot-queued';
-    case 'waiting_agent':
-      return 'topic-dot topic-dot-agent';
-    case 'archived':
-    case 'done':
-      return 'topic-dot topic-dot-archived';
-    default:
-      return 'topic-dot topic-dot-open';
-  }
+  return TOPIC_DOT_CLASS.get(state || '') || 'topic-dot topic-dot-open';
 }
 
 function formatRunningTopicStatus(run: TopicActiveRun) {
@@ -272,8 +401,7 @@ function formatRunningTopicStatus(run: TopicActiveRun) {
   if (activeTools.length > 1) {
     const names = activeTools
       .slice(0, 2)
-      .map((a) => a.name)
-      .filter((n): n is string => Boolean(n))
+      .flatMap((a) => (a.name ? [a.name] : []))
       .join(', ');
 
     return `Running ${activeTools.length} tools${names ? `: ${names}` : ''}`;
@@ -295,11 +423,9 @@ function formatRunningTopicStatus(run: TopicActiveRun) {
     return 'Routing';
   }
 
-  if ((run.round || 0) > 1) {
-    return `Thinking · round ${run.round}/${run.max_rounds || DEFAULT_MAX_ROUNDS}`;
-  }
-
-  return 'Thinking';
+  return (run.round || 0) > 1
+    ? `Thinking · round ${run.round}/${run.max_rounds || DEFAULT_MAX_ROUNDS}`
+    : 'Thinking';
 }
 
 function formatStaticTopicStatus(t: Partial<TopicRecord>) {
@@ -321,16 +447,9 @@ function formatStaticTopicStatus(t: Partial<TopicRecord>) {
 
   const timers = t.active_timers || 0;
 
-  if (timers > 0) {
-    return timers > 1 ? `${timers} scheduled checks` : 'Scheduled check';
-  }
-
-  return 'Open';
+  return timers > 1 ? `${timers} scheduled checks` : timers === 1 ? 'Scheduled check' : 'Open';
 }
 
-/**
- * Format human-readable status text for a topic card in the drawer.
- */
 export function formatTopicStatusText(t: Partial<TopicRecord> | null | undefined) {
   if (!t) {
     return '';
@@ -339,11 +458,7 @@ export function formatTopicStatusText(t: Partial<TopicRecord> | null | undefined
   if (t.attention_state === 'needs_user') {
     const n = t.pending_approvals || 0;
 
-    if (n > 0) {
-      return n > 1 ? `Needs approval (${n})` : 'Needs approval';
-    }
-
-    return 'Needs action';
+    return n > 1 ? `Needs approval (${n})` : n === 1 ? 'Needs approval' : 'Needs action';
   }
 
   if (t.attention_state === 'running' && t.active_run) {
@@ -353,9 +468,6 @@ export function formatTopicStatusText(t: Partial<TopicRecord> | null | undefined
   return formatStaticTopicStatus(t);
 }
 
-/**
- * Return true when source topic can be merged into target topic.
- */
 export function canMergeTopics(
   source: TopicRecord | null | undefined,
   target: TopicRecord | null | undefined
@@ -364,19 +476,13 @@ export function canMergeTopics(
     return false;
   }
 
-  const sBusy = source.attention_state === 'running';
-  const tBusy = target.attention_state === 'running';
-
-  return !(sBusy && tBusy);
+  return !(source.attention_state === 'running' && target.attention_state === 'running');
 }
 
-/**
- * Replace a single channel's snapshot inside the aggregated cross-channel topics array.
- */
-export function mergeChannelTopicsSnapshot<T extends TopicRecord, U extends TopicRecord = T>(
+export function mergeChannelTopicsSnapshot<T extends TopicRecord>(
   allTopics: readonly T[] | null | undefined,
   channelID: string,
-  channelTopics: readonly U[] | null | undefined
+  channelTopics: readonly T[] | null | undefined
 ) {
   const ch = channelID.trim();
 
@@ -390,30 +496,6 @@ export function mergeChannelTopicsSnapshot<T extends TopicRecord, U extends Topi
   }));
 
   return [...kept, ...next];
-}
-
-function accumulateTopicChip(byCh: Map<string, DrawerChannelChip>, t: TopicRecord) {
-  const ch = (t.channel_id || '').trim();
-
-  if (!ch || ch === 'events') {
-    return;
-  }
-
-  let rec = byCh.get(ch);
-
-  if (!rec) {
-    rec = { channel: ch, ongoingCount: 0, hasNeeds: false, hasRunning: false, totalCount: 0 };
-    byCh.set(ch, rec);
-  }
-
-  rec.totalCount += 1;
-
-  if (t.status === 'ongoing' || !t.status) {
-    rec.ongoingCount += 1;
-    rec.hasNeeds = rec.hasNeeds || t.attention_state === 'needs_user';
-    rec.hasRunning =
-      rec.hasRunning || t.attention_state === 'running' || t.attention_state === 'queued';
-  }
 }
 
 function compareDrawerChannelChips(a: DrawerChannelChip, b: DrawerChannelChip, active: string) {
@@ -432,57 +514,39 @@ function compareDrawerChannelChips(a: DrawerChannelChip, b: DrawerChannelChip, a
     return a.hasRunning ? -1 : 1;
   }
 
-  if (a.ongoingCount !== b.ongoingCount) {
-    return b.ongoingCount - a.ongoingCount;
-  }
-
-  return a.channel.localeCompare(b.channel);
+  return b.ongoingCount - a.ongoingCount || a.channel.localeCompare(b.channel);
 }
 
-/**
- * Collect ordered per-channel summary chips from an aggregated topic list.
- */
 export function collectDrawerChannelChips(
   topics: readonly TopicRecord[] | null | undefined,
-  activeChannel: string = ''
+  activeChannel = ''
 ) {
   const active = activeChannel.trim();
   const byCh = new Map<string, DrawerChannelChip>();
 
   for (const t of isArrayOf(topics) ? topics : []) {
-    accumulateTopicChip(byCh, t);
+    const ch = (t.channel_id || '').trim();
+
+    if (!ch || ch === 'events') {
+      continue;
+    }
+
+    let rec = byCh.get(ch);
+
+    if (!rec) {
+      rec = { channel: ch, ongoingCount: 0, hasNeeds: false, hasRunning: false, totalCount: 0 };
+      byCh.set(ch, rec);
+    }
+
+    rec.totalCount += 1;
+
+    if (t.status === 'ongoing' || !t.status) {
+      rec.ongoingCount += 1;
+      rec.hasNeeds = rec.hasNeeds || t.attention_state === 'needs_user';
+      rec.hasRunning =
+        rec.hasRunning || t.attention_state === 'running' || t.attention_state === 'queued';
+    }
   }
 
-  const list = Array.from(byCh.values());
-  list.sort((a, b) => compareDrawerChannelChips(a, b, active));
-
-  return list;
-}
-
-/**
- * Parse `/merge $src $dst` or `/merge $dst` slash commands.
- */
-export function parseSlashMerge(text: string | null | undefined) {
-  const parts = (text || '').trim().split(/\s+/).filter(Boolean);
-
-  if (parts.length < 2 || parts.length > 3 || parts[0].toLowerCase() !== '/merge') {
-    return null;
-  }
-
-  const cleanTok = (tok: string) => tok.replace(/^\$/, '').trim().toLowerCase();
-
-  if (parts.length === 2) {
-    const dst = cleanTok(parts[1]);
-
-    return dst ? ({ sourceSlug: '', targetSlug: dst } satisfies SlashMergeResult) : null;
-  }
-
-  const src = cleanTok(parts[1]);
-  const dst = cleanTok(parts[2]);
-
-  if (!(src && dst) || src === dst) {
-    return null;
-  }
-
-  return { sourceSlug: src, targetSlug: dst } satisfies SlashMergeResult;
+  return Array.from(byCh.values()).sort((a, b) => compareDrawerChannelChips(a, b, active));
 }

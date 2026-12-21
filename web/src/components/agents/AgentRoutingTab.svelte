@@ -1,14 +1,12 @@
 <script lang="ts">
   import { isNodeOnline, isUnsafeObjectKey } from "../../lib/agents";
-  import { api } from "../../lib/api";
+  import { api, createAbortScope } from "../../lib/api";
   import { isJsonArray, isString } from "../../lib/decode";
   import { reconcileKeyedArray } from "../../lib/reconcile";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { AgentRoutingConfig, DeviceRecord, PathsCatalog, ProviderNode } from "../../lib/types";
   import {
-    ALERT_DANGER_CLS,
     CARD_GRID_CLS,
-    EMPTY_BOX_CLS,
     TABLE_CLS,
     TABLE_TD_CLS,
     TABLE_TH_CLS,
@@ -20,6 +18,8 @@
   import Badge from "../Badge.svelte";
   import Field from "../Field.svelte";
   import Section from "../Section.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import EmptyState from "../ui/EmptyState.svelte";
 
   interface RoutingRowState {
     name: string;
@@ -131,26 +131,13 @@
     const _refresh = appStore.refreshEpoch;
     void _epoch;
     void _refresh;
-    const ac = new AbortController();
-    const externalSig = signal;
-    const onExternalAbort = () => ac.abort();
+    const scope = createAbortScope(signal);
 
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-
-        return;
-      }
-
-      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    if (!scope.signal.aborted) {
+      void loadRouting(scope.signal);
     }
 
-    void loadRouting(ac.signal);
-
-    return () => {
-      ac.abort();
-      externalSig?.removeEventListener("abort", onExternalAbort);
-    };
+    return scope.dispose;
   });
 
   function workspaceSuggestionsForDevice(device: string) {
@@ -211,14 +198,14 @@
 </script>
 
 {#if !appStore.isAdmin}
-  <div class={EMPTY_BOX_CLS}>Admin privileges required to configure agent routing.</div>
+  <EmptyState description="Admin privileges required to configure agent routing." />
 {:else if routingLoading && routingRows.length === 0}
-  <div class={EMPTY_BOX_CLS}>Loading routing configuration…</div>
+  <EmptyState description="Loading routing configuration…" />
 {:else if routingError && !routingLoadedOnce}
-  <div class={ALERT_DANGER_CLS} role="alert">{routingError}</div>
+  <AlertBanner variant="danger" role="alert">{routingError}</AlertBanner>
 {:else}
   {#if routingError}
-    <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{routingError}</div>
+    <AlertBanner variant="danger" role="alert" className="mb-3">{routingError}</AlertBanner>
   {/if}
   <Section
     title="Machine Workspaces & Default Pool"

@@ -1,18 +1,24 @@
 <script lang="ts">
-  import { closeSession, parseQuestionOptions } from "../../../lib/agents";
   import {
-    formatFollowUpHint,
+    canRemoteApproveAgent,
+    closeSession,
+    formatAttentionStateBadge,
+    type SessionArtifactPreview,
+  } from "../../../lib/agents";
+  import {
     type ResolvedSessionDeepLink,
     resolveSessionDeepLink,
-    sessionMetaAgeText,
-    sessionStatusDotClass,
-  } from "../../../lib/chat/sessions";
+  } from "../../../lib/chat/sessionsDeepLink";
   import {
-    type ArtifactEntry,
     hostPrefixForPlatform,
     resizeReplyTextarea,
   } from "../../../lib/chat/sessionsDrawerHelpers";
-  import { canRemoteApproveAgent, formatAttentionStateBadge, formatSessionLatestText } from "../../../lib/inbox";
+  import {
+    formatFollowUpHint,
+    formatSessionLatestText,
+    sessionMetaAgeText,
+    sessionStatusDotClass,
+  } from "../../../lib/chat/sessionsFormat";
   import { appStore } from "../../../lib/stores/app.svelte";
   import { handleTextareaSubmitKeydown } from "../../../lib/textareaSubmit";
   import type { SessionOwnerSummary } from "../../../lib/triageTypes";
@@ -20,6 +26,7 @@
   import { openAgentInspectModal } from "../../agents/AgentInspectModal.svelte";
   import CapErrorBanner from "../../agents/CapErrorBanner.svelte";
   import SessionDiffStat from "../../agents/SessionDiffStat.svelte";
+  import SessionPendingActionButtons from "../../agents/SessionPendingActionButtons.svelte";
   import Badge from "../../Badge.svelte";
   import CopyButton from "../../CopyButton.svelte";
   import ExternalLinkChips from "../../ui/ExternalLinkChips.svelte";
@@ -39,7 +46,7 @@
     draftText: string;
     artLoading: boolean;
     artErr: Error | undefined;
-    artEntry: ArtifactEntry | undefined;
+    artEntry: SessionArtifactPreview | undefined;
     onToggleAttach: () => void;
     onToggleDetails: () => void;
     onOpenRexAppNotice: (linkInfo: ResolvedSessionDeepLink) => void;
@@ -104,10 +111,12 @@
   const fuHint = $derived(formatFollowUpHint(ag));
   const remoteApproveOK = $derived(isWait && canRemoteApproveAgent(ag));
 
-  const qOpts = $derived(
+  const replyFormMode = $derived(
     remoteApproveOK && ag.state === "waiting_question"
-      ? parseQuestionOptions(ag.pending_action?.options)
-      : [],
+      ? ("question" as const)
+      : !isWait && fuHint.canReply
+        ? ("followup" as const)
+        : null,
   );
 
   const hasDirectRexApp = $derived(
@@ -118,6 +127,14 @@
           linkInfo.platform === "macos"),
     ),
   );
+
+  function submitReply() {
+    if (replyFormMode === "question") {
+      void onSubmitQuestionAnswer();
+    } else if (replyFormMode === "followup") {
+      void onSubmitFollowUp();
+    }
+  }
 </script>
 
 {#snippet attachBox(link: ResolvedSessionDeepLink)}
@@ -208,48 +225,13 @@
   {/if}
 
   <div class="flex flex-wrap items-center gap-[5px] max-[768px]:[&_.btn]:min-h-[38px]">
-    {#if remoteApproveOK && ag.state === "waiting_permission"}
-      <button
-        type="button"
-        class="btn btn-sm btn-primary"
-        disabled={respondBusy}
-        onclick={(ev) => {
-          ev.stopPropagation();
-          onRespond({ decision: "approve" });
-        }}
-      >
-        Approve
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm btn-danger"
-        disabled={respondBusy}
-        onclick={(ev) => {
-          ev.stopPropagation();
-          onRespond({ decision: "deny" });
-        }}
-      >
-        Deny
-      </button>
-    {:else if remoteApproveOK && ag.state === "waiting_question"}
-      {#each qOpts as opt, idx}
-        <button
-          type="button"
-          class="btn btn-sm btn-primary max-w-full whitespace-normal text-left wrap-anywhere"
-          disabled={respondBusy}
-          onclick={(ev) => {
-            ev.stopPropagation();
-            onRespond({
-              decision: "answer",
-              option_index: idx + 1,
-              answer: String(opt),
-            });
-          }}
-        >
-          {String(opt)}
-        </button>
-      {/each}
-    {/if}
+    <SessionPendingActionButtons
+      {ag}
+      busy={respondBusy}
+      stopPropagation={true}
+      optionClassName="max-w-full whitespace-normal text-left wrap-anywhere"
+      {onRespond}
+    />
 
     {#if linkInfo.kind === "web" && linkInfo.url}
       <a
@@ -310,12 +292,12 @@
     </button>
   </div>
 
-  {#if remoteApproveOK && ag.state === "waiting_question"}
+  {#if replyFormMode}
     <form
       class="mt-1 pt-2 border-t border-border-subtle flex flex-col gap-[6px] min-w-0"
       onsubmit={(ev) => {
         ev.preventDefault();
-        void onSubmitQuestionAnswer();
+        submitReply();
       }}
     >
       <div class="flex flex-col items-stretch gap-[6px] w-full min-w-0">
@@ -324,8 +306,8 @@
           class="w-full min-w-0 min-h-[54px] max-h-[140px] px-[11px] py-2 font-sans text-[13px] leading-[1.45] rounded-[9px] resize-y overflow-y-auto box-border max-[768px]:text-[16px] max-[768px]:leading-[1.4] max-[768px]:min-h-[62px] max-[768px]:px-3 max-[768px]:py-[10px]"
           value={draftText}
           disabled={replyBusy}
-          placeholder="Type answer…"
-          aria-label="Answer question"
+          placeholder={replyFormMode === "question" ? "Type answer…" : "Reply to session…"}
+          aria-label={replyFormMode === "question" ? "Answer question" : `Follow-up prompt for ${ag.name || sid}`}
           use:initReplyTextarea={Boolean(draftText)}
           onclick={(ev) => ev.stopPropagation()}
           oninput={(ev) => {
@@ -333,47 +315,10 @@
             onSetDraft(ta.value);
             resizeReplyTextarea(ta);
           }}
-          onkeydown={(ev) => handleTextareaSubmitKeydown(ev, () => void onSubmitQuestionAnswer())}
+          onkeydown={(ev) => handleTextareaSubmitKeydown(ev, submitReply)}
         ></textarea>
         <div class="flex items-center justify-between gap-2 min-w-0">
-          <button
-            type="submit"
-            class="btn btn-sm btn-primary flex-none ml-auto min-h-[30px] px-3 py-[5px] max-[768px]:min-h-10 max-[768px]:px-4 max-[768px]:py-2 max-[768px]:text-[13.5px]"
-            disabled={replyBusy}
-          >
-            Send
-          </button>
-        </div>
-      </div>
-      <div></div>
-    </form>
-  {:else if !isWait && fuHint.canReply}
-    <form
-      class="mt-1 pt-2 border-t border-border-subtle flex flex-col gap-[6px] min-w-0"
-      onsubmit={(ev) => {
-        ev.preventDefault();
-        void onSubmitFollowUp();
-      }}
-    >
-      <div class="flex flex-col items-stretch gap-[6px] w-full min-w-0">
-        <textarea
-          rows={2}
-          class="w-full min-w-0 min-h-[54px] max-h-[140px] px-[11px] py-2 font-sans text-[13px] leading-[1.45] rounded-[9px] resize-y overflow-y-auto box-border max-[768px]:text-[16px] max-[768px]:leading-[1.4] max-[768px]:min-h-[62px] max-[768px]:px-3 max-[768px]:py-[10px]"
-          value={draftText}
-          disabled={replyBusy}
-          placeholder="Reply to session…"
-          aria-label={`Follow-up prompt for ${ag.name || sid}`}
-          use:initReplyTextarea={Boolean(draftText)}
-          onclick={(ev) => ev.stopPropagation()}
-          oninput={(ev) => {
-            const ta = ev.currentTarget;
-            onSetDraft(ta.value);
-            resizeReplyTextarea(ta);
-          }}
-          onkeydown={(ev) => handleTextareaSubmitKeydown(ev, () => void onSubmitFollowUp())}
-        ></textarea>
-        <div class="flex items-center justify-between gap-2 min-w-0">
-          {#if fuHint.modeLabel}
+          {#if replyFormMode === "followup" && fuHint.modeLabel}
             <span class="min-w-0 truncate text-[11px] text-text-soft" title={fuHint.modeLabel}>
               {fuHint.modeLabel}
             </span>
@@ -388,7 +333,7 @@
         </div>
       </div>
       <div>
-        {#if replyErr}
+        {#if replyFormMode === "followup" && replyErr}
           <CapErrorBanner error={replyErr} />
         {/if}
       </div>

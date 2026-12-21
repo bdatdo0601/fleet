@@ -1,7 +1,7 @@
 import { api } from '../api';
 import { getBooleanProp, getStringProp, isJsonObject, type JsonValue } from '../decode';
 import type { AttachedSessionSummary, SessionOwnerSummary } from '../triageTypes';
-import type { TopicRecord } from './topicsTone';
+import type { TopicRecord } from './topics';
 
 export async function fetchSessionOwners(signal?: AbortSignal) {
   const res = await api<{ owners?: Record<string, SessionOwnerSummary> }>(

@@ -1,4 +1,4 @@
-import type { TopicRecord } from './topicsTone';
+import type { TopicRecord } from './topics';
 
 interface MultiSlashMergeResult {
   sourceSlugs: string[];
@@ -14,9 +14,6 @@ interface SlashTopicStatusResult {
   targetSlug: string;
 }
 
-/**
- * Resolve a topic by `$slug` across the active channel first, then across all channels.
- */
 export function resolveTopicBySlugCrossChannel(
   allTopics: readonly TopicRecord[],
   channelTopics: readonly TopicRecord[],
@@ -28,7 +25,7 @@ export function resolveTopicBySlugCrossChannel(
     return null;
   }
 
-  const searchList = (list: readonly TopicRecord[]) => {
+  const findIn = (list: readonly TopicRecord[]) => {
     const exact = list.find((t) => (t.slug || '').toLowerCase() === clean);
 
     if (exact) {
@@ -46,12 +43,11 @@ export function resolveTopicBySlugCrossChannel(
     return null;
   };
 
-  return searchList(channelTopics) || searchList(allTopics);
+  return findIn(channelTopics) || findIn(allTopics);
 }
 
-/**
- * Parse `/merge $src [$src2 ...] $dst` or `/merge $dst`.
- */
+const cleanSlug = (tok: string) => tok.replace(/^\$/, '').trim().toLowerCase();
+
 export function parseSlashMergeMulti(text: string | null | undefined) {
   const parts = (text || '').trim().split(/\s+/).filter(Boolean);
 
@@ -59,36 +55,25 @@ export function parseSlashMergeMulti(text: string | null | undefined) {
     return null;
   }
 
-  const cleanTok = (tok: string) => tok.replace(/^\$/, '').trim().toLowerCase();
-
   if (parts.length === 2) {
-    const targetSlug = cleanTok(parts[1]);
+    const targetSlug = cleanSlug(parts[1]);
 
     return targetSlug ? ({ sourceSlugs: [], targetSlug } satisfies MultiSlashMergeResult) : null;
   }
 
-  const targetSlug = cleanTok(parts[parts.length - 1]);
+  const targetSlug = cleanSlug(parts[parts.length - 1]);
 
-  const sourceSlugs: string[] = [];
+  const sourceSlugs = parts.slice(1, -1).flatMap((tok) => {
+    const cleaned = cleanSlug(tok);
 
-  for (const tok of parts.slice(1, -1)) {
-    const cleaned = cleanTok(tok);
+    return cleaned && cleaned !== targetSlug ? [cleaned] : [];
+  });
 
-    if (cleaned && cleaned !== targetSlug) {
-      sourceSlugs.push(cleaned);
-    }
-  }
-
-  if (!targetSlug || sourceSlugs.length === 0) {
-    return null;
-  }
-
-  return { sourceSlugs, targetSlug } satisfies MultiSlashMergeResult;
+  return targetSlug && sourceSlugs.length > 0
+    ? ({ sourceSlugs, targetSlug } satisfies MultiSlashMergeResult)
+    : null;
 }
 
-/**
- * Parse `/move #channel` or `/move channel`.
- */
 export function parseSlashMove(text: string | null | undefined) {
   const parts = (text || '').trim().split(/\s+/).filter(Boolean);
 
@@ -98,16 +83,11 @@ export function parseSlashMove(text: string | null | undefined) {
 
   const targetChannel = parts[1].replace(/^#/, '').trim().toLowerCase();
 
-  if (!targetChannel || targetChannel === 'events') {
-    return null;
-  }
-
-  return { targetChannel } satisfies SlashMoveResult;
+  return targetChannel && targetChannel !== 'events'
+    ? ({ targetChannel } satisfies SlashMoveResult)
+    : null;
 }
 
-/**
- * Parse `/done [$slug]`, `/archive [$slug]`, or `/reopen [$slug]`.
- */
 export function parseSlashTopicStatus(text: string | null | undefined) {
   const parts = (text || '').trim().split(/\s+/).filter(Boolean);
 
@@ -121,19 +101,14 @@ export function parseSlashTopicStatus(text: string | null | undefined) {
     return null;
   }
 
-  const targetSlug = parts[1] ? parts[1].replace(/^\$/, '').trim().toLowerCase() : '';
-
   const status = cmd === '/done' ? 'done' : cmd === '/archive' ? 'archived' : 'ongoing';
 
   return {
     status,
-    targetSlug,
+    targetSlug: parts[1] ? cleanSlug(parts[1]) : '',
   } satisfies SlashTopicStatusResult;
 }
 
-/**
- * Return true when input is `/tidy`.
- */
 export function isSlashTidy(text: string | null | undefined) {
   return (text || '').trim().toLowerCase() === '/tidy';
 }
@@ -155,26 +130,17 @@ interface TopicSlashContext {
   onToast: (msg: string, level: 'ok' | 'info' | 'warn' | 'error') => void;
 }
 
-function resolveMergeSourceTopics(ctx: TopicSlashContext, mergeCmd: MultiSlashMergeResult) {
-  if (mergeCmd.sourceSlugs.length === 0) {
-    return ctx.activeTopic ? [ctx.activeTopic] : [];
-  }
-
-  const resolved: TopicRecord[] = [];
-
-  for (const slug of mergeCmd.sourceSlugs) {
-    const found = resolveTopicBySlugCrossChannel(ctx.allTopics, ctx.channelTopics, slug);
-
-    if (found) {
-      resolved.push(found);
-    }
-  }
-
-  return resolved;
-}
-
 async function runSlashMerge(ctx: TopicSlashContext, mergeCmd: MultiSlashMergeResult) {
-  const srcTopics = resolveMergeSourceTopics(ctx, mergeCmd);
+  const srcTopics =
+    mergeCmd.sourceSlugs.length === 0
+      ? ctx.activeTopic
+        ? [ctx.activeTopic]
+        : []
+      : mergeCmd.sourceSlugs.flatMap((slug) => {
+          const found = resolveTopicBySlugCrossChannel(ctx.allTopics, ctx.channelTopics, slug);
+
+          return found ? [found] : [];
+        });
 
   const dstTop = resolveTopicBySlugCrossChannel(
     ctx.allTopics,
@@ -191,7 +157,7 @@ async function runSlashMerge(ctx: TopicSlashContext, mergeCmd: MultiSlashMergeRe
     return true;
   }
 
-  const srcIDs = srcTopics.map((t) => t.id).filter((id) => id !== dstTop.id);
+  const srcIDs = srcTopics.flatMap((t) => (t.id !== dstTop.id ? [t.id] : []));
 
   if (srcIDs.length === 0) {
     ctx.onToast('Source and target topics must differ', 'warn');
@@ -205,7 +171,7 @@ async function runSlashMerge(ctx: TopicSlashContext, mergeCmd: MultiSlashMergeRe
   return true;
 }
 
-async function runSlashMove(ctx: TopicSlashContext, moveCmd: SlashMoveResult) {
+async function runSlashMove(ctx: TopicSlashContext, targetChannel: string) {
   if (!ctx.onMoveChannel) {
     return false;
   }
@@ -217,18 +183,18 @@ async function runSlashMove(ctx: TopicSlashContext, moveCmd: SlashMoveResult) {
   }
 
   ctx.clearInput();
-  await ctx.onMoveChannel(ctx.activeTopic, moveCmd.targetChannel);
+  await ctx.onMoveChannel(ctx.activeTopic, targetChannel);
 
   return true;
 }
 
-async function runSlashStatus(ctx: TopicSlashContext, statusCmd: SlashTopicStatusResult) {
+async function runSlashStatus(ctx: TopicSlashContext, targetSlug: string, status: string) {
   if (!ctx.onPatchStatus) {
     return false;
   }
 
-  const target = statusCmd.targetSlug
-    ? resolveTopicBySlugCrossChannel(ctx.allTopics, ctx.channelTopics, statusCmd.targetSlug)
+  const target = targetSlug
+    ? resolveTopicBySlugCrossChannel(ctx.allTopics, ctx.channelTopics, targetSlug)
     : ctx.activeTopic;
 
   if (!target) {
@@ -238,14 +204,28 @@ async function runSlashStatus(ctx: TopicSlashContext, statusCmd: SlashTopicStatu
   }
 
   ctx.clearInput();
-  await ctx.onPatchStatus(target, statusCmd.status);
+  await ctx.onPatchStatus(target, status);
 
   return true;
 }
 
-/**
- * Execute `/merge`, `/move`, `/done`, `/archive`, `/reopen`, or `/tidy` slash commands; returns true when handled.
- */
+async function runSlashCompact(ctx: TopicSlashContext) {
+  if (!ctx.activeTopic) {
+    ctx.onToast('Focus a topic before using /compact', 'warn');
+
+    return true;
+  }
+
+  if (!ctx.onCompact) {
+    return false;
+  }
+
+  ctx.clearInput();
+  await ctx.onCompact(ctx.activeTopic);
+
+  return true;
+}
+
 export async function executeTopicSlashCommand(text: string, ctx: TopicSlashContext) {
   const mergeCmd = parseSlashMergeMulti(text);
 
@@ -256,28 +236,17 @@ export async function executeTopicSlashCommand(text: string, ctx: TopicSlashCont
   const moveCmd = parseSlashMove(text);
 
   if (moveCmd) {
-    return runSlashMove(ctx, moveCmd);
+    return runSlashMove(ctx, moveCmd.targetChannel);
   }
 
   const statusCmd = parseSlashTopicStatus(text);
 
   if (statusCmd) {
-    return runSlashStatus(ctx, statusCmd);
+    return runSlashStatus(ctx, statusCmd.targetSlug, statusCmd.status);
   }
 
   if (isSlashCompact(text)) {
-    if (!ctx.activeTopic) {
-      ctx.onToast('Focus a topic before using /compact', 'warn');
-
-      return true;
-    }
-
-    if (ctx.onCompact) {
-      ctx.clearInput();
-      await ctx.onCompact(ctx.activeTopic);
-
-      return true;
-    }
+    return runSlashCompact(ctx);
   }
 
   if (isSlashTidy(text) && ctx.onTidy) {

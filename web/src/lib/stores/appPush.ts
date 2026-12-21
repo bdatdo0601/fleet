@@ -39,17 +39,16 @@ export interface PresenceHeartbeatHandle {
 }
 
 export interface AppLifecycleHost {
+  overview: OverviewData | null;
+  offline: boolean;
+  installPrompt: BeforeInstallPromptEvent | null;
   applySavedTheme: () => void;
   updateAlertsState: () => void;
-  setOffline: (offline: boolean) => void;
-  setInstallPrompt: (ev: BeforeInstallPromptEvent | null) => void;
   toast: (message: string, kind: ToastKind) => void;
   setAutoRefresh: (ms: number) => void;
   scheduleOverviewBadgeRefresh: () => void;
-  hasOverview: () => boolean;
-  refresh: () => void;
+  refresh: () => Promise<void>;
   applyHashRoute: () => void;
-  onNonFatalError: (msg: string) => void;
   cleanupTimers: () => void;
 }
 
@@ -227,46 +226,6 @@ export function startPresenceHeartbeat(opts: PresenceHeartbeatOpts) {
   } satisfies PresenceHeartbeatHandle;
 }
 
-export interface AppLifecycleStoreAdapter {
-  overview: OverviewData | null;
-  offline: boolean;
-  installPrompt: BeforeInstallPromptEvent | null;
-  lastNonFatalError: string;
-  applySavedTheme: () => void;
-  updateAlertsState: () => void;
-  toast: (message: string, kind: ToastKind) => void;
-  setAutoRefresh: (ms: number) => void;
-  scheduleOverviewBadgeRefresh: () => void;
-  refresh: () => Promise<void>;
-  applyHashRoute: () => void;
-  cleanupTimers: () => void;
-}
-
-export function createLifecycleHost(store: AppLifecycleStoreAdapter) {
-  return {
-    applySavedTheme: () => store.applySavedTheme(),
-    updateAlertsState: () => store.updateAlertsState(),
-    setOffline: (offline) => {
-      store.offline = offline;
-    },
-    setInstallPrompt: (ev) => {
-      store.installPrompt = ev;
-    },
-    toast: (msg, kind) => store.toast(msg, kind),
-    setAutoRefresh: (ms) => store.setAutoRefresh(ms),
-    scheduleOverviewBadgeRefresh: () => store.scheduleOverviewBadgeRefresh(),
-    hasOverview: () => Boolean(store.overview),
-    refresh: () => {
-      void store.refresh();
-    },
-    applyHashRoute: () => store.applyHashRoute(),
-    onNonFatalError: (msg) => {
-      store.lastNonFatalError = msg;
-    },
-    cleanupTimers: () => store.cleanupTimers(),
-  } satisfies AppLifecycleHost;
-}
-
 export function installAutoRefreshInterval(
   ms: number,
   prevTimer: ReturnType<typeof setInterval> | null,
@@ -306,19 +265,6 @@ export async function triggerInstallPrompt(
   return null;
 }
 
-export function clearTimerRefs(
-  refreshTimer: ReturnType<typeof setInterval> | null,
-  presenceHandle: PresenceHeartbeatHandle | null,
-  assistantES: EventSource | null
-) {
-  if (refreshTimer) {
-    clearInterval(refreshTimer);
-  }
-
-  presenceHandle?.cleanup();
-  assistantES?.close();
-}
-
 export function installAppLifecycle(host: AppLifecycleHost) {
   if (typeof window === 'undefined') {
     return () => undefined;
@@ -326,7 +272,7 @@ export function installAppLifecycle(host: AppLifecycleHost) {
 
   host.applySavedTheme();
   host.updateAlertsState();
-  host.setOffline(typeof navigator !== 'undefined' && !navigator.onLine);
+  host.offline = typeof navigator !== 'undefined' && !navigator.onLine;
 
   const darkMedia = getDarkMediaQuery();
 
@@ -344,12 +290,12 @@ export function installAppLifecycle(host: AppLifecycleHost) {
     ev.preventDefault();
 
     if (isBeforeInstallPromptEvent(ev)) {
-      host.setInstallPrompt(ev);
+      host.installPrompt = ev;
     }
   };
 
   const onAppInstalled = () => {
-    host.setInstallPrompt(null);
+    host.installPrompt = null;
     host.toast('Fleet installed as app', 'ok');
   };
 
@@ -359,12 +305,15 @@ export function installAppLifecycle(host: AppLifecycleHost) {
   const savedRefresh = Number.parseInt(localStorage.getItem('fleet_refresh_ms') || '15000', 10);
   host.setAutoRefresh(Number.isNaN(savedRefresh) ? 15_000 : savedRefresh);
 
-  const onOffline = () => host.setOffline(true);
+  const onOffline = () => {
+    host.offline = true;
+  };
+
   const onOverviewRefresh = () => host.scheduleOverviewBadgeRefresh();
 
   const onHashChange = () => {
-    if (!host.hasOverview()) {
-      host.refresh();
+    if (!host.overview) {
+      void host.refresh();
     } else {
       host.applyHashRoute();
     }
@@ -374,7 +323,7 @@ export function installAppLifecycle(host: AppLifecycleHost) {
   window.addEventListener('fleet-overview-refresh', onOverviewRefresh);
   window.addEventListener('hashchange', onHashChange);
 
-  host.refresh();
+  void host.refresh();
 
   return () => {
     darkMedia?.removeEventListener('change', onDarkChange);

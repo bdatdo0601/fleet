@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, relTime } from "../../lib/api";
+  import { api, createAbortScope, relTime } from "../../lib/api";
   import { parseJsonObject } from "../../lib/decode";
   import type {
     PluginCollectionInfo,
@@ -9,7 +9,6 @@
   } from "../../lib/plugins";
   import { appStore } from "../../lib/stores/app.svelte";
   import {
-    chipCls,
     INPUT_CLS,
     TABLE_CLS,
     TABLE_TD_CLS,
@@ -25,6 +24,7 @@
   import AlertBanner from "../ui/AlertBanner.svelte";
   import Card from "../ui/Card.svelte";
   import EmptyState from "../ui/EmptyState.svelte";
+  import FilterChips from "../ui/FilterChips.svelte";
 
   interface Props {
     pluginName: string;
@@ -152,13 +152,13 @@
     void _seq;
     void _refresh;
 
-    const ac = new AbortController();
+    const scope = createAbortScope();
 
     untrack(() => {
-      void loadCollections(ac.signal);
+      void loadCollections(scope.signal);
     });
 
-    return () => ac.abort();
+    return scope.dispose;
   });
 
   $effect(() => {
@@ -173,13 +173,13 @@
     void _filters;
     void _seq;
 
-    const ac = new AbortController();
+    const scope = createAbortScope();
 
     untrack(() => {
-      void loadRecords(ac.signal);
+      void loadRecords(scope.signal);
     });
 
-    return () => ac.abort();
+    return scope.dispose;
   });
 
   function openNewRecord() {
@@ -273,23 +273,16 @@
 <div class="flex min-w-0 flex-col gap-3">
   {#if collections.length > 0}
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <fieldset class="m-0 flex flex-wrap items-center gap-1.5 border-0 p-0" aria-label="Collections">
-        {#each collections as col (col.name)}
-          <button
-            type="button"
-            class={`${chipCls(col.name === selectedCol)} inline-flex items-center gap-1.5`}
-            aria-pressed={col.name === selectedCol}
-            onclick={() => {
-              selectedCol = col.name;
-              filterValues = {};
-              editorOpen = false;
-            }}
-          >
-            <span>{col.name}</span>
-            <span class="font-mono text-[11px] opacity-80">{col.count}</span>
-          </button>
-        {/each}
-      </fieldset>
+      <FilterChips
+        items={collections.map((col) => ({ id: col.name, label: col.name, count: col.count }))}
+        active={selectedCol}
+        ariaLabel="Collections"
+        onSelect={(name) => {
+          selectedCol = name;
+          filterValues = {};
+          editorOpen = false;
+        }}
+      />
 
       <div class="flex items-center gap-1.5">
         <button type="button" class="btn btn-sm" onclick={() => { reloadSeq += 1; }}>

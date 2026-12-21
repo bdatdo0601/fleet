@@ -1,386 +1,481 @@
+import { api } from '../api';
 import {
-  buildClientContextPayload,
-  type ChatLocationController,
-  type ChatLocationControllerOptions,
-  type ChatLocationState,
-  type ClientContextPayload,
-  type ClientLocation,
-  DEFAULT_LOCATION_CACHE_MAX_AGE_MS,
-  defaultStorage,
-  defaultWindow,
-  formatLocationButtonState,
-  type GeolocationErrorLike,
-  type GeolocationPositionLike,
-  type GeolocationWindowLike,
-  hasGeolocationApi,
-  isGeolocationAvailable,
-  LOCATION_CACHE_KEY,
-  LOCATION_OPT_IN_KEY,
-  type LocationApiFn,
-  type LocationButtonState,
-  type LocationPrecision,
-  type LocationToastKind,
-  normalizePrecision,
-  quantizeClientLocation,
-  type RawClientLocation,
-  roundCoord,
-  type ServerLocationResolved,
-  type StorageLike,
-  shortLocationLabel,
-} from './locationFormat';
-import {
-  acquirePositionWithTimeout,
-  clearCachedLocation,
-  defaultLocationApi,
-  loadCachedLocation,
-  loadLocationOptIn,
-  quantizeGeoPosition,
-  requestGeolocation,
-  saveCachedLocation,
-  saveLocationOptIn,
-} from './locationStorage';
+  getStringProp,
+  isNumber,
+  type JsonValue,
+  parseJsonObject,
+  readErrorMessage,
+  toJsonValue,
+} from '../decode';
 
-export {
-  buildClientContextPayload,
-  type ChatLocationController,
-  type ChatLocationControllerOptions,
-  type ChatLocationState,
-  type ClientContextPayload,
-  type ClientLocation,
-  clearCachedLocation,
-  DEFAULT_LOCATION_CACHE_MAX_AGE_MS,
-  formatLocationButtonState,
-  type GeolocationErrorLike,
-  type GeolocationPositionLike,
-  type GeolocationWindowLike,
-  isGeolocationAvailable,
-  LOCATION_CACHE_KEY,
-  LOCATION_OPT_IN_KEY,
-  type LocationApiFn,
-  type LocationButtonState,
-  type LocationPrecision,
-  type LocationToastKind,
-  loadCachedLocation,
-  loadLocationOptIn,
-  quantizeClientLocation,
-  type RawClientLocation,
-  roundCoord,
-  type ServerLocationResolved,
-  type StorageLike,
-  saveCachedLocation,
-  saveLocationOptIn,
-  shortLocationLabel,
+const LOCATION_URL = '/v1/assistant/location';
+const OPT_IN_KEY = 'fleet_chat_location_opt_in';
+const CACHE_KEY = 'fleet_chat_location_cache';
+const CACHE_MAX_AGE_MS = 10 * 60 * 1000;
+
+export type LocationPrecision = 'coarse' | 'exact';
+
+export interface RawClientLocation {
+  lat?: number | string | null;
+  lng?: number | string | null;
+  accuracy_m?: number | string | null;
+  precision?: string | null;
+  source?: string | null;
+  label?: string | null;
+  captured_at?: string | null;
+  timezone?: string | null;
+  saved_at_ms?: number;
+}
+
+export interface ClientLocation {
+  precision: LocationPrecision;
+  source: string;
+  label?: string;
+  captured_at?: string;
+  lat?: number;
+  lng?: number;
+  accuracy_m?: number;
+  timezone?: string;
+  saved_at_ms?: number;
+}
+
+export interface ServerLocationResolved {
+  available?: boolean;
+  status?: string;
+  precision?: string;
+  timezone?: string;
+  location?: Partial<ClientLocation> | null;
+  resolved?: ServerLocationResolved | null;
+}
+
+export interface ChatLocationState {
+  optIn: boolean;
+  precision: LocationPrecision;
+  supported: boolean;
+  cached: ClientLocation | null;
+  serverResolved: ServerLocationResolved | null;
+  button: { active: boolean; text: string; title: string };
+  cityLabel: string;
+  timezone: string;
+}
+
+export interface ChatLocationControllerOptions {
+  initialPrecision?: string;
+  signal?: AbortSignal | null;
+  sendMessage?: (prompt: string) => Promise<void> | void;
+  onStateChange?: (state: ChatLocationState) => void;
+  onToast?: (message: string, kind: 'ok' | 'warn' | 'error' | 'info') => void;
+  onOpenModal?: (mode: 'opt-in' | 'active', followUpPrompt: string) => void;
+}
+
+export type ChatLocationController = ReturnType<typeof createChatLocationController>;
+
+type ResolvedEnvelope = { resolved?: ServerLocationResolved } | null;
+
+type GpsResult = { ok: true; loc: ClientLocation | null } | { ok: false; message: string };
+
+const GPS_MODES = {
+  enable: [300_000, true, 'Location permission declined or unavailable', 'Location enabled'],
+  refresh: [0, false, 'Could not refresh location', 'Location refreshed'],
+} as const;
+
+const normPrecision = (p?: string | null) =>
+  ((p || '').toLowerCase() === 'exact' ? 'exact' : 'coarse') satisfies LocationPrecision;
+
+const safeTry = <T>(fn: () => T, fallback: T) => {
+  try {
+    return fn();
+  } catch {
+    return fallback;
+  }
 };
 
-/**
- * Controller for chat location state, server sync, and quick location acquisition on send.
- */
-export function createChatLocationController({
-  isEventsFeed = false,
-  initialPrecision = 'coarse',
-  signal = null,
-  sendMessage,
-  storage,
-  win,
-  apiFn = defaultLocationApi,
-  onStateChange,
-  onToast,
-  onOpenModal,
-}: ChatLocationControllerOptions = {}) {
-  let locationPrecision: LocationPrecision = normalizePrecision(initialPrecision);
-  let serverLocationResolved: ServerLocationResolved | null = null;
+const browserTimezone = () =>
+  safeTry(() => Intl.DateTimeFormat().resolvedOptions().timeZone || '', '');
 
-  const getStorage = () => (storage === undefined ? defaultStorage() : storage);
-  const getWindow = () => (win === undefined ? defaultWindow() : win);
+const isGeoSupported = () =>
+  safeTry(
+    () =>
+      'window' in globalThis &&
+      window.isSecureContext &&
+      'geolocation' in window.navigator &&
+      'getCurrentPosition' in window.navigator.geolocation,
+    false
+  );
 
-  const notifyToast = (message: string, kind: LocationToastKind) => {
-    onToast?.(message, kind);
+const roundCoord = (val: number | string | null | undefined, factor: number) => {
+  const num = val === null || val === undefined || val === '' ? Number.NaN : Number(val);
+
+  return Number.isFinite(num) ? Math.round(num * factor) / factor : null;
+};
+
+function quantizeLocation(raw: RawClientLocation | null | undefined, precision = 'coarse') {
+  if (!raw) {
+    return null;
+  }
+
+  const prec = normPrecision(precision);
+  const factor = prec === 'exact' ? 10_000 : 100;
+  const qLat = roundCoord(raw.lat, factor);
+  const qLng = roundCoord(raw.lng, factor);
+
+  const out: ClientLocation = {
+    precision: prec,
+    source: (raw.source || 'web_gps').trim() || 'web_gps',
+    label: raw.label?.trim() || undefined,
+    captured_at: raw.captured_at?.trim() || undefined,
   };
 
-  const browserTimezone = () => {
-    try {
-      return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
-    } catch {
-      return '';
+  if (qLat !== null && qLng !== null && Math.abs(qLat) <= 90 && Math.abs(qLng) <= 180) {
+    const acc = Number(raw.accuracy_m);
+    const validAcc = Number.isFinite(acc) && acc > 0 ? Math.round(acc) : 0;
+    out.lat = qLat;
+    out.lng = qLng;
+    out.accuracy_m = prec === 'coarse' ? Math.max(1100, validAcc) : validAcc || undefined;
+
+    return out;
+  }
+
+  return out.label ? out : null;
+}
+
+export function buildClientContextPayload(
+  opts: {
+    optIn?: boolean;
+    cached?: RawClientLocation | null;
+    precision?: string;
+    timezone?: string;
+  } = {}
+) {
+  const tz = (opts.timezone || '').trim();
+  const payload: { timezone?: string; location?: ClientLocation } = tz ? { timezone: tz } : {};
+  const loc = opts.optIn && opts.cached ? quantizeLocation(opts.cached, opts.precision) : null;
+
+  if (loc) {
+    loc.timezone = loc.timezone || tz || undefined;
+    payload.location = loc;
+  }
+
+  return Object.keys(payload).length > 0 ? payload : null;
+}
+
+export const loadLocationOptIn = () =>
+  safeTry(() => 'localStorage' in globalThis && localStorage.getItem(OPT_IN_KEY) === '1', false);
+
+const setStorage = (key: string, val: string | null) =>
+  safeTry(() => {
+    if (!('localStorage' in globalThis)) {
+      return;
     }
+
+    if (val === null) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, val);
+    }
+  }, undefined);
+
+const numOrUndef = (v: JsonValue | undefined) => (isNumber(v) ? v : undefined);
+
+function readCachedLocation(maxAgeMs = CACHE_MAX_AGE_MS) {
+  return safeTry(() => {
+    const raw = 'localStorage' in globalThis ? localStorage.getItem(CACHE_KEY) : null;
+    const obj = raw ? parseJsonObject(raw) : null;
+
+    if (!obj) {
+      return null;
+    }
+
+    const saved = numOrUndef(obj.saved_at_ms);
+
+    if (maxAgeMs > 0 && saved && Date.now() - saved > maxAgeMs) {
+      return null;
+    }
+
+    return {
+      precision: normPrecision(getStringProp(obj, 'precision', 'coarse')),
+      source: getStringProp(obj, 'source', 'web_gps') || 'web_gps',
+      label: getStringProp(obj, 'label') || undefined,
+      captured_at: getStringProp(obj, 'captured_at') || undefined,
+      timezone: getStringProp(obj, 'timezone') || undefined,
+      lat: numOrUndef(obj.lat),
+      lng: numOrUndef(obj.lng),
+      accuracy_m: numOrUndef(obj.accuracy_m),
+      saved_at_ms: saved,
+    } satisfies ClientLocation;
+  }, null);
+}
+
+const saveCached = (loc: Partial<ClientLocation> | null) =>
+  setStorage(CACHE_KEY, loc ? JSON.stringify({ ...loc, saved_at_ms: Date.now() }) : null);
+
+function formatButton(
+  optIn: boolean,
+  cached: RawClientLocation | null,
+  srv: ServerLocationResolved | null,
+  supported: boolean
+) {
+  const short = (s?: string | null) => {
+    const first = (s || '').trim().split(',')[0].trim();
+
+    return first.length <= 18 ? first : `${first.slice(0, 17)}…`;
   };
 
-  const computeState = () => {
-    const store = getStorage();
-    const optIn = loadLocationOptIn(store);
-    const cached = loadCachedLocation(store, Date.now(), 0);
-    const supported = isGeolocationAvailable(getWindow());
+  if (!optIn) {
+    const srvLabel = srv?.location?.label;
 
-    const button = formatLocationButtonState({
-      optIn,
-      cached,
-      serverResolved: serverLocationResolved,
-      supported,
-    });
+    if (srv?.available && (srv.status === 'live' || srv.status === 'cached') && srvLabel) {
+      return {
+        active: false,
+        text: `📍 ${short(srvLabel)}`,
+        title: `Server cached location: ${srvLabel} (browser sharing off — tap to manage)`,
+      };
+    }
 
-    const cityLabel = button.text.replace(/^📍\s*/, '').trim();
+    const hint = supported
+      ? 'tap to opt in with coarse ~1 km location'
+      : 'HTTPS required for GPS; tap to set city manually';
+
+    return { active: false, text: '📍', title: `Location sharing is off (${hint})` };
+  }
+
+  const label = cached?.label || srv?.location?.label || '';
+  const chip = short(label);
+
+  return {
+    active: true,
+    text: chip ? `📍 ${chip}` : '📍 On',
+    title: label
+      ? `Sharing approximate location: ${label} (tap to refresh or disable)`
+      : 'Location sharing enabled (tap to refresh or disable)',
+  };
+}
+
+function requestGPS(options: PositionOptions, prec: LocationPrecision, raceTimeoutMs = 0) {
+  if (!isGeoSupported()) {
+    return Promise.resolve({ ok: false, message: 'unsupported' } satisfies GpsResult);
+  }
+
+  return new Promise<GpsResult>((resolve) => {
+    let settled = false;
+
+    const done = (res: GpsResult) => {
+      if (timer) {
+        clearTimeout(timer);
+      }
+
+      if (!settled) {
+        settled = true;
+        resolve(res);
+      }
+    };
+
+    const timer =
+      raceTimeoutMs > 0
+        ? setTimeout(() => done({ ok: false, message: 'timeout' }), raceTimeoutMs)
+        : null;
+
+    window.navigator.geolocation.getCurrentPosition(
+      ({ coords }) =>
+        done({
+          ok: true,
+          loc: quantizeLocation(
+            {
+              lat: coords.latitude,
+              lng: coords.longitude,
+              accuracy_m: coords.accuracy,
+              source: 'web_gps',
+              captured_at: new Date().toISOString(),
+            },
+            prec
+          ),
+        }),
+      (err) => done({ ok: false, message: err.message || '' }),
+      options
+    );
+  });
+}
+
+export function createChatLocationController(opts: ChatLocationControllerOptions = {}) {
+  let precision: LocationPrecision = normPrecision(opts.initialPrecision);
+  let serverResolved: ServerLocationResolved | null = null;
+
+  const getState = () => {
+    const optIn = loadLocationOptIn();
+    const cached = readCachedLocation(0);
+    const supported = isGeoSupported();
+    const button = formatButton(optIn, cached, serverResolved, supported);
 
     return {
       optIn,
-      precision: locationPrecision,
+      precision,
       supported,
       cached,
-      serverResolved: serverLocationResolved,
+      serverResolved,
       button,
-      cityLabel,
-      timezone: browserTimezone() || serverLocationResolved?.timezone || 'UTC',
+      cityLabel: button.text.replace(/^📍\s*/, '').trim(),
+      timezone: browserTimezone() || serverResolved?.timezone || 'UTC',
     } satisfies ChatLocationState;
   };
 
-  const syncLocationButton = () => {
-    const state = computeState();
-    onStateChange?.(state);
+  const applyServer = (data: ServerLocationResolved | null | undefined) => {
+    serverResolved = data || null;
 
-    return state.button;
-  };
-
-  const fetchLocationStatus = async () => {
-    if (isEventsFeed) {
-      return;
+    if (serverResolved?.precision) {
+      precision = normPrecision(serverResolved.precision);
     }
 
-    try {
-      const res = await apiFn<ServerLocationResolved | null>(
-        'GET',
-        '/v1/assistant/location',
-        undefined,
-        { signal }
-      );
-
-      if (signal?.aborted) {
-        return;
-      }
-
-      serverLocationResolved = res || null;
-
-      if (res?.precision) {
-        locationPrecision = normalizePrecision(res.precision);
-      }
-
-      syncLocationButton();
-    } catch {
-      return;
-    }
+    opts.onStateChange?.(getState());
   };
 
-  const syncLocationToServer = async (loc: Partial<ClientLocation>) => {
+  const syncToServer = async (loc: Partial<ClientLocation>) => {
     try {
-      const res = await apiFn<{ resolved?: ServerLocationResolved } | null>(
-        'POST',
-        '/v1/assistant/location',
-        {
-          ...loc,
-          timezone: loc.timezone || browserTimezone(),
-          source: loc.source || 'web_gps',
-        }
-      );
+      const body = toJsonValue({
+        ...loc,
+        timezone: loc.timezone || browserTimezone(),
+        source: loc.source || 'web_gps',
+      });
 
-      if (res?.resolved) {
-        serverLocationResolved = res.resolved;
+      const resolved = (await api<ResolvedEnvelope>('POST', LOCATION_URL, body))?.resolved || null;
 
-        if (res.resolved.location?.label) {
-          const store = getStorage();
-          const prev = loadCachedLocation(store, Date.now(), 0) || loc;
-          saveCachedLocation(store, { ...prev, ...res.resolved.location });
+      if (resolved) {
+        if (resolved.location?.label) {
+          saveCached({ ...(readCachedLocation(0) || loc), ...resolved.location });
         }
 
-        syncLocationButton();
+        applyServer(resolved);
       }
 
-      return res?.resolved || null;
+      return resolved;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to sync location';
-      notifyToast(msg, 'error');
+      opts.onToast?.(readErrorMessage(err, 'Failed to sync location'), 'error');
 
       return null;
     }
   };
 
-  const acquireQuickLocationForSend = async () => {
-    const store = getStorage();
-    const curWin = getWindow();
+  const announce = async (prefix: string, label: string, followUp: string) => {
+    opts.onToast?.(`${prefix}: ${label}`, 'ok');
 
-    if (!loadLocationOptIn(store)) {
-      return null;
+    if (followUp && opts.sendMessage) {
+      await opts.sendMessage(followUp);
     }
-
-    const fresh = loadCachedLocation(store);
-
-    if (fresh && (fresh.lat !== undefined || fresh.label)) {
-      return fresh;
-    }
-
-    if (!hasGeolocationApi(curWin)) {
-      return loadCachedLocation(store, Date.now(), 0);
-    }
-
-    return await acquirePositionWithTimeout(curWin, store, locationPrecision, (q) => {
-      saveCachedLocation(store, q);
-      syncLocationButton();
-      void syncLocationToServer(q);
-    });
   };
 
-  const enableGPSLocation = async (followUpPrompt = '') => {
-    const store = getStorage();
-    const curWin = getWindow();
+  const captureGPS = async (mode: keyof typeof GPS_MODES, followUp = '') => {
+    const [maxAge, enable, fail, ok] = GPS_MODES[mode];
 
-    if (!hasGeolocationApi(curWin)) {
-      notifyToast('Location permission declined or unavailable (unsupported)', 'warn');
-
-      return null;
-    }
-
-    const geo = await requestGeolocation(curWin, {
-      enableHighAccuracy: false,
-      maximumAge: 300_000,
-      timeout: 8000,
-    });
+    const geo = await requestGPS(
+      { enableHighAccuracy: false, maximumAge: maxAge, timeout: 8000 },
+      precision
+    );
 
     if (!geo.ok) {
-      notifyToast(
-        `Location permission declined or unavailable (${geo.message || 'denied'})`,
-        'warn'
-      );
+      opts.onToast?.(`${fail} (${geo.message || 'denied'})`, 'warn');
 
       return null;
     }
 
-    saveLocationOptIn(store, true);
-    const q = quantizeGeoPosition(geo.pos, locationPrecision);
-
-    if (q) {
-      saveCachedLocation(store, q);
-      const resolved = await syncLocationToServer(q);
-      syncLocationButton();
-
-      const lbl = resolved?.location?.label || `${q.lat}, ${q.lng}`;
-      notifyToast(`Location enabled: ${lbl}`, 'ok');
-
-      if (followUpPrompt && sendMessage) {
-        await sendMessage(followUpPrompt);
-      }
+    if (enable) {
+      setStorage(OPT_IN_KEY, '1');
     }
 
-    return q;
+    if (geo.loc) {
+      saveCached(geo.loc);
+      const resolved = await syncToServer(geo.loc);
+      opts.onStateChange?.(getState());
+      await announce(ok, resolved?.location?.label || `${geo.loc.lat}, ${geo.loc.lng}`, followUp);
+    }
+
+    return geo.loc;
   };
 
-  const setManualLocation = async (label: string, followUpPrompt = '') => {
-    const cleanLabel = label.trim();
-
-    if (!cleanLabel) {
-      notifyToast('Enter a city or neighborhood first', 'warn');
-
-      return null;
-    }
-
-    const res = await syncLocationToServer({
-      label: cleanLabel,
-      source: 'web_manual',
-      timezone: browserTimezone(),
-    });
-
-    if (res) {
-      notifyToast(`Location set: ${cleanLabel}`, 'ok');
-
-      if (followUpPrompt && sendMessage) {
-        await sendMessage(followUpPrompt);
-      }
-    }
-
-    return res;
-  };
-
-  const refreshLocation = async () => {
-    const store = getStorage();
-    const curWin = getWindow();
-
-    if (!hasGeolocationApi(curWin)) {
-      notifyToast('Could not refresh location (unsupported)', 'warn');
-
-      return null;
-    }
-
-    const geo = await requestGeolocation(curWin, {
-      enableHighAccuracy: false,
-      maximumAge: 0,
-      timeout: 8000,
-    });
-
-    if (!geo.ok) {
-      notifyToast(`Could not refresh location (${geo.message || 'error'})`, 'warn');
-
-      return null;
-    }
-
-    const q = quantizeGeoPosition(geo.pos, locationPrecision);
-
-    if (q) {
-      saveCachedLocation(store, q);
-      const resolved = await syncLocationToServer(q);
-      syncLocationButton();
-
-      const lbl = resolved?.location?.label || `${q.lat}, ${q.lng}`;
-      notifyToast(`Location refreshed: ${lbl}`, 'ok');
-    }
-
-    return q;
-  };
-
-  const disableAndClearLocation = async () => {
-    const store = getStorage();
-    saveLocationOptIn(store, false);
-    clearCachedLocation(store);
-
-    try {
-      const res = await apiFn<{ resolved?: ServerLocationResolved } | null>(
-        'DELETE',
-        '/v1/assistant/location'
-      );
-
-      serverLocationResolved = res?.resolved || null;
-    } catch {
-      serverLocationResolved = null;
-    }
-
-    syncLocationButton();
-    notifyToast('Location sharing disabled & cleared', 'info');
-  };
-
-  const openLocationModal = (followUpPrompt = '') => {
-    const optIn = loadLocationOptIn(getStorage());
-    onOpenModal?.(optIn ? 'active' : 'opt-in', followUpPrompt);
-  };
-
-  syncLocationButton();
+  opts.onStateChange?.(getState());
 
   return {
-    getState: computeState,
-    syncLocationButton,
-    fetchLocationStatus,
-    syncLocationToServer,
-    acquireQuickLocationForSend,
-    enableGPSLocation,
-    setManualLocation,
-    refreshLocation,
-    disableAndClearLocation,
-    openLocationModal,
-    handleLocationUpdated: (data) => {
-      serverLocationResolved = data || null;
+    getState,
+    browserTimezone,
+    getServerResolved: () => serverResolved,
+    handleLocationUpdated: applyServer,
+    openLocationModal: (followUp = '') =>
+      opts.onOpenModal?.(loadLocationOptIn() ? 'active' : 'opt-in', followUp),
+    enableGPSLocation: (followUp = '') => captureGPS('enable', followUp),
+    refreshLocation: () => captureGPS('refresh'),
+    fetchLocationStatus: async () => {
+      try {
+        const res = await api<ServerLocationResolved | null>(
+          'GET',
+          LOCATION_URL,
+          undefined,
+          opts.signal ? { signal: opts.signal } : {}
+        );
 
-      if (serverLocationResolved?.precision) {
-        locationPrecision = normalizePrecision(serverLocationResolved.precision);
+        if (!opts.signal?.aborted) {
+          applyServer(res);
+        }
+      } catch {
+        return;
+      }
+    },
+    acquireQuickLocationForSend: async () => {
+      if (!loadLocationOptIn()) {
+        return null;
       }
 
-      syncLocationButton();
+      const fresh = readCachedLocation();
+
+      if (fresh && (fresh.lat !== undefined || fresh.label)) {
+        return fresh;
+      }
+
+      const geo = await requestGPS(
+        { enableHighAccuracy: false, maximumAge: 300_000, timeout: 5000 },
+        precision,
+        1500
+      );
+
+      if (geo.ok && geo.loc) {
+        saveCached(geo.loc);
+        opts.onStateChange?.(getState());
+        void syncToServer(geo.loc);
+
+        return geo.loc;
+      }
+
+      return readCachedLocation(0);
     },
-    getPrecision: () => locationPrecision,
-    getServerResolved: () => serverLocationResolved,
-    browserTimezone,
-  } satisfies ChatLocationController;
+    setManualLocation: async (label: string, followUp = '') => {
+      const clean = label.trim();
+
+      if (!clean) {
+        opts.onToast?.('Enter a city or neighborhood first', 'warn');
+
+        return null;
+      }
+
+      const res = await syncToServer({
+        label: clean,
+        source: 'web_manual',
+        timezone: browserTimezone(),
+      });
+
+      if (res) {
+        await announce('Location set', clean, followUp);
+      }
+
+      return res;
+    },
+    disableAndClearLocation: async () => {
+      setStorage(OPT_IN_KEY, null);
+      saveCached(null);
+
+      try {
+        applyServer((await api<ResolvedEnvelope>('DELETE', LOCATION_URL))?.resolved);
+      } catch {
+        applyServer(null);
+      }
+
+      opts.onToast?.('Location sharing disabled & cleared', 'info');
+    },
+  };
 }

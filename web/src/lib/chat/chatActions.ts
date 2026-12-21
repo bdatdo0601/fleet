@@ -123,21 +123,30 @@ export function saveTopicStorage(activeChannel: string, topicID: string) {
   }
 }
 
+function setActiveTopicFocus(s: ChatViewState, topicID: string) {
+  s.focusedTopicID = topicID;
+  saveTopicStorage(s.activeChannel, topicID);
+  appStore.activeChatTopic = topicID;
+  syncWebPresence();
+}
+
 export function resetChannelScopedState(s: ChatViewState, maps: ChatRuntimeMaps) {
-  s.loadError = '';
-  s.channelLoadError = '';
-  s.allTopicsLoaded = false;
-  s.lastLoadedMsgs = [];
-  s.optimisticMsgs = [];
-  s.channelTopics = [];
-  s.pendingApprovals = [];
-  s.frontierGrant = null;
-  s.activeAuthGrants = [];
-  s.streams = [];
-  s.queuedCount = 0;
-  s.workCount = 0;
-  s.focusedTopicID = '';
-  s.highlightedMsgId = '';
+  Object.assign(s, {
+    loadError: '',
+    channelLoadError: '',
+    allTopicsLoaded: false,
+    lastLoadedMsgs: [],
+    optimisticMsgs: [],
+    channelTopics: [],
+    pendingApprovals: [],
+    frontierGrant: null,
+    activeAuthGrants: [],
+    streams: [],
+    queuedCount: 0,
+    workCount: 0,
+    focusedTopicID: '',
+    highlightedMsgId: '',
+  });
   maps.recentMessageUpserts.clear();
   maps.retryInfoByClientID.clear();
 }
@@ -165,15 +174,13 @@ export function applyPendingModelPatches(
   topics: readonly TopicRecord[],
   pending: ReadonlyMap<string, { seq: number; model: string }>
 ) {
-  if (pending.size === 0) {
-    return topics.slice();
-  }
+  return pending.size === 0
+    ? topics.slice()
+    : topics.map((t) => {
+        const hit = pending.get(t.id);
 
-  return topics.map((t) => {
-    const hit = pending.get(t.id);
-
-    return hit ? { ...t, model: hit.model } : t;
-  });
+        return hit ? { ...t, model: hit.model } : t;
+      });
 }
 
 export function dismissApprovalInState(
@@ -194,13 +201,13 @@ export function dismissApprovalInState(
   const prevLen = s.pendingApprovals.length;
   s.pendingApprovals = s.pendingApprovals.filter((a) => a.id !== cleanID);
 
-  if (s.pendingApprovals.length !== prevLen) {
-    emitReceipts();
-
-    return true;
+  if (s.pendingApprovals.length === prevLen) {
+    return false;
   }
 
-  return false;
+  emitReceipts();
+
+  return true;
 }
 
 export async function refreshWorkspaceCountAction(
@@ -237,19 +244,24 @@ export async function loadAllTopicsAction(s: ChatViewState, maps: ChatRuntimeMap
       { signal: maps.routeAbort?.signal }
     );
 
-    if (seq === maps.allTopicsLoadSeq && !maps.routeAbort?.signal.aborted) {
-      const nextTopics = applyPendingModelPatches(
-        Array.isArray(res.topics) ? res.topics : [],
-        maps.pendingTopicModelPatch
-      );
-
-      s.allTopics = reconcileKeyedArray(s.allTopics, nextTopics, (t) => t.id);
-      s.allTopicsLoaded = true;
+    if (seq !== maps.allTopicsLoadSeq || maps.routeAbort?.signal.aborted) {
+      return;
     }
+
+    const nextTopics = applyPendingModelPatches(
+      Array.isArray(res.topics) ? res.topics : [],
+      maps.pendingTopicModelPatch
+    );
+
+    s.allTopics = reconcileKeyedArray(s.allTopics, nextTopics, (t) => t.id);
+    s.allTopicsLoaded = true;
   } catch {
     return;
   }
 }
+
+const setTopicModel = (list: TopicRecord[], tid: string, model: string) =>
+  list.map((t) => (t.id === tid ? { ...t, model } : t));
 
 export async function applyModelSelectionAction(
   s: ChatViewState,
@@ -263,10 +275,12 @@ export async function applyModelSelectionAction(
 
   if (!s.focusedTopicID) {
     if ('localStorage' in globalThis) {
+      const key = channelModelStorageKey(s.activeChannel);
+
       if (nextModel) {
-        localStorage.setItem(channelModelStorageKey(s.activeChannel), nextModel);
+        localStorage.setItem(key, nextModel);
       } else {
-        localStorage.removeItem(channelModelStorageKey(s.activeChannel));
+        localStorage.removeItem(key);
       }
     }
 
@@ -276,7 +290,7 @@ export async function applyModelSelectionAction(
   const tid = s.focusedTopicID;
   const seq = ++maps.topicModelPatchSeq;
   maps.pendingTopicModelPatch.set(tid, { seq, model: nextModel });
-  s.channelTopics = s.channelTopics.map((t) => (t.id === tid ? { ...t, model: nextModel } : t));
+  s.channelTopics = setTopicModel(s.channelTopics, tid, nextModel);
 
   try {
     const res = await api<{ topic?: TopicRecord }>(
@@ -291,10 +305,10 @@ export async function applyModelSelectionAction(
 
     maps.pendingTopicModelPatch.delete(tid);
     const serverModel = res.topic?.model || '';
-    s.channelTopics = s.channelTopics.map((t) => (t.id === tid ? { ...t, model: serverModel } : t));
+    s.channelTopics = setTopicModel(s.channelTopics, tid, serverModel);
 
     if (s.allTopicsLoaded) {
-      s.allTopics = s.allTopics.map((t) => (t.id === tid ? { ...t, model: serverModel } : t));
+      s.allTopics = setTopicModel(s.allTopics, tid, serverModel);
     }
 
     if (s.focusedTopicID === tid) {
@@ -317,12 +331,12 @@ export async function patchTopicAction(
   topicChannel = s.activeChannel
 ) {
   await withToastError(async () => {
-    const keys = Object.keys(patch);
+    const encodedID = encodeURIComponent(topicID);
 
-    if (patch.status === 'ongoing' && keys.length === 1) {
-      await api('POST', `/v1/assistant/topics/${encodeURIComponent(topicID)}/reopen`, {});
+    if (patch.status === 'ongoing' && Object.keys(patch).length === 1) {
+      await api('POST', `/v1/assistant/topics/${encodedID}/reopen`, {});
     } else {
-      await api('PATCH', `/v1/assistant/topics/${encodeURIComponent(topicID)}`, patch);
+      await api('PATCH', `/v1/assistant/topics/${encodedID}`, patch);
     }
 
     if (topicChannel && topicChannel !== s.activeChannel) {
@@ -333,10 +347,7 @@ export async function patchTopicAction(
     }
 
     if (isString(patch.status) && patch.status !== 'ongoing' && s.focusedTopicID === topicID) {
-      s.focusedTopicID = '';
-      saveTopicStorage(s.activeChannel, '');
-      appStore.activeChatTopic = '';
-      syncWebPresence();
+      setActiveTopicFocus(s, '');
     }
 
     await cb.onLoadChannelData();
@@ -362,17 +373,13 @@ export async function mergeTopicsAction(
       { target_topic_id: targetID }
     );
 
-    const merged = res.topic;
     const isActiveChannel = !topicChannel || topicChannel === s.activeChannel;
 
     if (isActiveChannel && s.focusedTopicID === sourceID) {
-      s.focusedTopicID = merged?.id || targetID;
-      saveTopicStorage(s.activeChannel, s.focusedTopicID);
-      appStore.activeChatTopic = s.focusedTopicID;
-      syncWebPresence();
+      setActiveTopicFocus(s, res.topic?.id || targetID);
     }
 
-    appStore.toast(`Merged into "${merged?.title || targetID}"`, 'ok');
+    appStore.toast(`Merged into "${res.topic?.title || targetID}"`, 'ok');
 
     if (!isActiveChannel) {
       await cb.onLoadAllTopics();
@@ -469,10 +476,7 @@ export async function resetChannelAction(s: ChatViewState, cb: ChatActionCallbac
       clear_history: true,
     });
     cb.onClearLocalChannelState();
-    s.focusedTopicID = '';
-    saveTopicStorage(s.activeChannel, '');
-    appStore.activeChatTopic = '';
-    syncWebPresence();
+    setActiveTopicFocus(s, '');
     await cb.onLoadChannelData({ forceScrollBottom: true });
     appStore.toast('Chat cleared — long-term memory preserved', 'ok');
   }, 'Failed to clear chat');
@@ -483,7 +487,6 @@ export async function revokeChannelGrantAction(
   cb: ChatActionCallbacks,
   kind: 'frontier' | 'auth'
 ) {
-  const ch = encodeURIComponent(s.activeChannel);
   const params = new URLSearchParams();
 
   if (s.focusedTopicID) {
@@ -495,11 +498,8 @@ export async function revokeChannelGrantAction(
   }
 
   const qs = params.toString();
-
-  const path =
-    kind === 'frontier'
-      ? `/v1/assistant/channels/${ch}/grant${qs ? `?${qs}` : ''}`
-      : `/v1/assistant/channels/${ch}/auth-grant${qs ? `?${qs}` : ''}`;
+  const suffix = kind === 'frontier' ? 'grant' : 'auth-grant';
+  const path = `/v1/assistant/channels/${encodeURIComponent(s.activeChannel)}/${suffix}${qs ? `?${qs}` : ''}`;
 
   await withToastError(async () => {
     await api('DELETE', path);
@@ -531,22 +531,6 @@ export function openWorkspaceModalAction(s: ChatViewState, cb: ChatActionCallbac
   });
 }
 
-async function cancelRemoteTopic(
-  targetCh: string,
-  tid: string,
-  onReloadTopics: () => Promise<void>
-) {
-  try {
-    await api('POST', `/v1/assistant/channels/${encodeURIComponent(targetCh)}/cancel`, {
-      topic_id: tid,
-      clear_queued: false,
-    });
-    await onReloadTopics();
-  } catch (err) {
-    appStore.toast(readErrorMessage(err, 'Failed to stop topic'), 'error');
-  }
-}
-
 export function stopTopicAction(
   s: ChatViewState,
   maps: ChatRuntimeMaps,
@@ -557,7 +541,13 @@ export function stopTopicAction(
   const targetCh = topObj.channel_id || '';
 
   if (targetCh && targetCh !== s.activeChannel) {
-    void cancelRemoteTopic(targetCh, tid, onReloadTopics);
+    void withToastError(async () => {
+      await api('POST', `/v1/assistant/channels/${encodeURIComponent(targetCh)}/cancel`, {
+        topic_id: tid,
+        clear_queued: false,
+      });
+      await onReloadTopics();
+    }, 'Failed to stop topic');
 
     return;
   }

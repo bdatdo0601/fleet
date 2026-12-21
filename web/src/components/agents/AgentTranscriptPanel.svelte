@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { readSessionArtifact } from "../../lib/agents";
   import { api, relTime } from "../../lib/api";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { AgentArtifactEntry, AgentSession, AgentSessionNote } from "../../lib/types";
-  import { CARD_CLS, CODE_PRE_CLS, subtabCls } from "../../lib/uiClasses";
+  import { CARD_CLS, CODE_PRE_CLS } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
+  import SubTabs from "../ui/SubTabs.svelte";
   import AgentFollowUpForm from "./AgentFollowUpForm.svelte";
   import CapErrorBanner from "./CapErrorBanner.svelte";
 
@@ -37,18 +39,22 @@
   const events = $derived(detail.events || []);
   const notes = $derived(detail.notes || []);
 
+  const inspectTabs = $derived([
+    { id: "digest" as const, label: "TurnDigest" },
+    { id: "followup" as const, label: "Follow-Up" },
+    { id: "artifacts" as const, label: "Artifacts", count: artifacts.length },
+    { id: "events" as const, label: "Events", count: events.length },
+    { id: "notes" as const, label: "Notes", count: notes.length },
+  ]);
+
   async function readRemoteArtifact(query: string) {
     artifactLoading = true;
     artifactContent = null;
     artifactError = null;
 
     try {
-      const res = await api<{ content?: string }>(
-        "GET",
-        `/v1/sessions/${encodeURIComponent(detail.session_id)}/artifacts/read?${query}`
-      );
-
-      artifactContent = res.content || "(empty)";
+      const entry = await readSessionArtifact(detail.session_id, query, "diff");
+      artifactContent = entry.text;
     } catch (err) {
       artifactError = err;
     } finally {
@@ -93,31 +99,15 @@
     "px-3.5 py-3 border border-border-subtle rounded-[10px] bg-surface shadow-card mb-2 last:mb-0";
 </script>
 
-<div
-  class="flex flex-wrap gap-1.5 mb-4 border-b border-border-subtle pb-2 max-md:flex-nowrap max-md:overflow-x-auto max-md:gap-1 max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden"
-  role="tablist"
->
-  {#each [
-    ["digest", "TurnDigest"],
-    ["followup", "Follow-Up"],
-    ["artifacts", `Artifacts (${artifacts.length})`],
-    ["events", `Events (${events.length})`],
-    ["notes", `Notes (${notes.length})`],
-  ] as const as [id, label]}
-    <button
-      type="button"
-      role="tab"
-      data-tab={id}
-      aria-selected={modalTab === id ? "true" : "false"}
-      class={subtabCls(modalTab === id)}
-      onclick={() => {
-        modalTab = id;
-      }}
-    >
-      {label}
-    </button>
-  {/each}
-</div>
+<SubTabs
+  tabs={inspectTabs}
+  active={modalTab}
+  ariaLabel="Session details"
+  className="mb-4"
+  onSelect={(id) => {
+    modalTab = id;
+  }}
+/>
 
 <div class="flex flex-col gap-3 min-w-0">
   {#if modalTab === "digest"}

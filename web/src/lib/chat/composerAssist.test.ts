@@ -43,7 +43,6 @@ function makeScheduleInput(draft: string, overrides: Partial<ComposerAssistSched
     sandboxMode: 'auto',
     locationActive: false,
     hasVaultGrant: false,
-    isEventsFeed: false,
     ...overrides,
   };
 

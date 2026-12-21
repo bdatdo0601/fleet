@@ -39,7 +39,6 @@ export interface WidgetFrameLike {
   } | null;
   _fleetMeta?: WidgetFrameMeta | null;
   _fleetModelContext?: JsonObject | null;
-  _fleetConfirmSlot?: HTMLElement | null;
   _fleetCancelPendingConfirm?: (() => void) | null;
 }
 
@@ -217,54 +216,6 @@ function getPromptConfirmLabel(verdictKind: 'confirm' | 'allow', source?: string
     : 'Widget wants to send prompt:';
 }
 
-function renderInlineConfirmSlot(
-  slot: HTMLElement,
-  labelText: string,
-  promptText: string,
-  onAccept: () => void,
-  onDismiss: () => void
-) {
-  const container = document.createElement('div');
-  container.className = 'flex flex-wrap items-center justify-between gap-2';
-  container.setAttribute('role', 'region');
-  container.setAttribute('aria-label', 'Confirm widget prompt');
-
-  const body = document.createElement('div');
-  body.className = 'flex flex-col gap-0.5 min-w-0 flex-[1_1_200px]';
-
-  const labelEl = document.createElement('span');
-  labelEl.className = 'text-xs text-text-soft';
-  labelEl.textContent = labelText;
-
-  const textEl = document.createElement('span');
-  textEl.className = 'truncate text-text font-mono text-xs';
-  textEl.textContent = truncateText(promptText, 180);
-  textEl.title = promptText;
-
-  body.append(labelEl, textEl);
-
-  const actions = document.createElement('div');
-  actions.className = 'flex flex-wrap items-center gap-1.5';
-
-  const sendBtn = document.createElement('button');
-  sendBtn.type = 'button';
-  sendBtn.className = 'btn btn-sm btn-primary';
-  sendBtn.textContent = 'Send';
-  sendBtn.addEventListener('click', onAccept);
-
-  const dismissBtn = document.createElement('button');
-  dismissBtn.type = 'button';
-  dismissBtn.className = 'btn btn-sm btn-ghost';
-  dismissBtn.textContent = 'Dismiss';
-  dismissBtn.addEventListener('click', onDismiss);
-
-  actions.append(sendBtn, dismissBtn);
-  container.append(body, actions);
-
-  slot.replaceChildren(container);
-  slot.classList.remove('hidden');
-}
-
 function fallbackConfirmDialog(promptText: string, opts: WidgetPromptConfirmOptions) {
   if (
     opts.confirmDialog &&
@@ -283,8 +234,7 @@ function fallbackConfirmDialog(promptText: string, opts: WidgetPromptConfirmOpti
 
 /**
  * Require explicit parent-side user confirmation before forwarding a sandboxed widget prompt.
- * Renders an inline confirmation bar in frame._fleetConfirmSlot when available,
- * delegates to opts.onRequestConfirm for Svelte-managed UIs, or falls back to opts.confirmDialog.
+ * Delegates to opts.onRequestConfirm for Svelte-managed UIs, or falls back to opts.confirmDialog.
  */
 export function requestWidgetPromptConfirmation(
   frame: Partial<WidgetFrameLike> | null | undefined,
@@ -299,9 +249,9 @@ export function requestWidgetPromptConfirmation(
 
   const promptText = verdict.action;
   const labelText = getPromptConfirmLabel(verdict.kind, opts.source);
-  const slot = frame?._fleetConfirmSlot;
+  const onRequestConfirm = opts.onRequestConfirm;
 
-  if (!(slot || opts.onRequestConfirm)) {
+  if (!onRequestConfirm) {
     return fallbackConfirmDialog(promptText, opts);
   }
 
@@ -324,12 +274,6 @@ export function requestWidgetPromptConfirmation(
       }
 
       cleanupCallback?.();
-
-      if (slot) {
-        slot.replaceChildren();
-        slot.classList.add('hidden');
-      }
-
       resolve(accepted);
     };
 
@@ -337,28 +281,14 @@ export function requestWidgetPromptConfirmation(
       frame._fleetCancelPendingConfirm = cancelFn;
     }
 
-    if (slot) {
-      renderInlineConfirmSlot(
-        slot,
-        labelText,
-        promptText,
-        () => finish(true),
-        () => finish(false)
-      );
-
-      return;
-    }
-
-    if (opts.onRequestConfirm) {
-      cleanupCallback = opts.onRequestConfirm(
-        {
-          text: promptText,
-          label: labelText,
-          verdict,
-          source: opts.source || 'action',
-        },
-        finish
-      );
-    }
+    cleanupCallback = onRequestConfirm(
+      {
+        text: promptText,
+        label: labelText,
+        verdict,
+        source: opts.source || 'action',
+      },
+      finish
+    );
   });
 }

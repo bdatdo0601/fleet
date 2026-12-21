@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { api } from "../../lib/api";
+  import { api, createAbortScope } from "../../lib/api";
   import { reconcileKeyedArray } from "../../lib/reconcile";
   import { appStore } from "../../lib/stores/app.svelte";
-  import { ALERT_DANGER_CLS, CARD_CLS, EMPTY_BOX_CLS } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import Card from "../ui/Card.svelte";
+  import EmptyState from "../ui/EmptyState.svelte";
   import VaultTextModal from "./VaultTextModal.svelte";
 
   interface VaultSearchHit {
@@ -114,30 +116,17 @@
     void _epoch;
     void _refresh;
 
-    const ac = new AbortController();
-    const externalSig = signal;
-    const onExternalAbort = () => ac.abort();
+    const scope = createAbortScope(signal);
 
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-
-        return;
+    if (!scope.signal.aborted) {
+      if (currentTab === "vault") {
+        void loadVaultTab(scope.signal);
+      } else {
+        void loadHistoryTab(scope.signal);
       }
-
-      externalSig.addEventListener("abort", onExternalAbort, { once: true });
     }
 
-    if (currentTab === "vault") {
-      void loadVaultTab(ac.signal);
-    } else {
-      void loadHistoryTab(ac.signal);
-    }
-
-    return () => {
-      ac.abort();
-      externalSig?.removeEventListener("abort", onExternalAbort);
-    };
+    return scope.dispose;
   });
 
   async function openNote(hitVault: string, path: string) {
@@ -211,13 +200,13 @@
 
   <div class="flex flex-col gap-3 min-w-0">
     {#if vaultError}
-      <div class={ALERT_DANGER_CLS}>{vaultError}</div>
+      <AlertBanner variant="danger" role="alert">{vaultError}</AlertBanner>
     {:else if vaultSearched && vaultHits.length === 0}
       <div class="text-[12px] text-text-soft">No matching notes found.</div>
     {:else}
       {#each vaultHits as h (`${h.vault || "agent"}:${h.path}`)}
         {@const hitVault = h.vault || "agent"}
-        <article class={CARD_CLS}>
+        <Card as="article">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
             <div class="flex flex-wrap items-center gap-1.5">
               <Badge text={hitVault} variant={hitVault === "agent" ? "neutral" : "info"} />
@@ -233,24 +222,24 @@
           >
             Open Note
           </button>
-        </article>
+        </Card>
       {/each}
     {/if}
   </div>
 {:else if historyError && commits.length === 0}
-  <div class={ALERT_DANGER_CLS} role="alert">{historyError}</div>
+  <AlertBanner variant="danger" role="alert">{historyError}</AlertBanner>
 {:else if historyLoading && commits.length === 0}
-  <div class={EMPTY_BOX_CLS}>Loading history…</div>
+  <EmptyState description="Loading history…" />
 {:else if commits.length === 0}
-  <div class={CARD_CLS}>
+  <Card>
     <div class="text-[12px] text-text-soft">No git commit history found in the primary agent vault.</div>
-  </div>
+  </Card>
 {:else}
   {#if historyError}
-    <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{historyError}</div>
+    <AlertBanner variant="danger" role="alert" className="mb-3">{historyError}</AlertBanner>
   {/if}
   {#each commits as c (c.sha)}
-    <article class={CARD_CLS}>
+    <Card as="article">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
         <div class="flex flex-wrap items-center gap-1.5">
           <Badge text={c.short_sha} variant="info" />
@@ -266,6 +255,6 @@
           Rollback
         </button>
       </div>
-    </article>
+    </Card>
   {/each}
 {/if}

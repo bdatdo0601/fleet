@@ -174,36 +174,6 @@ export function formatToolDuration(ms: number | string | null | undefined) {
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
-/**
- * Format elapsed whole seconds/minutes since an ISO timestamp.
- */
-export function formatElapsedSince(isoStr: string | null | undefined, nowMs = Date.now()) {
-  if (!isoStr) {
-    return '';
-  }
-
-  const ts = Date.parse(isoStr);
-
-  if (!Number.isFinite(ts)) {
-    return '';
-  }
-
-  const diffSec = Math.floor((nowMs - ts) / 1000);
-
-  if (diffSec < 1) {
-    return '';
-  }
-
-  if (diffSec < 60) {
-    return `${diffSec}s`;
-  }
-
-  const mins = Math.floor(diffSec / 60);
-  const secs = diffSec % 60;
-
-  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
-}
-
 const TOOL_KIND_KEYWORDS: ReadonlyArray<readonly [ToolKind, readonly string[]]> = [
   ['search', ['search', 'grep', 'find', 'query', 'lookup']],
   [
@@ -309,7 +279,7 @@ export function summarizeToolSteps(
   return activeList.length > 0 ? `${base} · ${activeList.length} running` : base;
 }
 
-function normalizeSandboxRunLang(rawLang: string | null | undefined) {
+export function normalizeSandboxRunLang(rawLang: string | null | undefined, fallback = 'code') {
   const lang = (rawLang || 'python').toLowerCase().trim();
 
   if (lang === 'sh' || lang === 'bash') {
@@ -324,7 +294,7 @@ function normalizeSandboxRunLang(rawLang: string | null | undefined) {
     return 'Python';
   }
 
-  return 'code';
+  return fallback;
 }
 
 export function hasSandboxRunData(

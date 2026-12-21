@@ -7,32 +7,18 @@ import {
   isString,
   type JsonObject,
   type JsonValue,
-  parseJsonObject,
+  safeParseJsonObject,
   toJsonValue,
 } from '../decode';
 import {
-  type A2UIAction,
-  type A2UIActionEvent,
-  type A2UIActionObject,
-  type A2UIBoundValue,
-  type A2UIChoiceOption,
   type A2UIComponent,
-  type A2UIComponentKind,
   type A2UIDataInput,
   type A2UIKeyValueRow,
-  type A2UIListTemplateBinding,
-  type A2UIPointerRef,
   type A2UIRecordLike,
-  type A2UISurface,
-  type A2UITabItem,
-  type A2UITableColumn,
   type A2UITone,
   readScalarInput,
-  resolveA2UIPointer,
   resolveA2UIValue,
-  resolveBindingPath,
   scalarText,
-  setA2UIPointer,
 } from './a2uiPointer';
 
 export {
@@ -55,7 +41,7 @@ export {
   resolveBindingPath,
   scalarText,
   setA2UIPointer,
-};
+} from './a2uiPointer';
 
 export interface IconGlyphMap {
   readonly [key: string]: string;
@@ -87,32 +73,49 @@ export const ICON_GLYPHS: IconGlyphMap = {
   bell: '🔔',
 };
 
+const TONE_MAP = new Map<string, A2UITone>([
+  ['ok', 'ok'],
+  ['success', 'ok'],
+  ['green', 'ok'],
+  ['warn', 'warn'],
+  ['warning', 'warn'],
+  ['yellow', 'warn'],
+  ['amber', 'warn'],
+  ['danger', 'danger'],
+  ['error', 'danger'],
+  ['err', 'danger'],
+  ['red', 'danger'],
+  ['fail', 'danger'],
+  ['info', 'info'],
+  ['accent', 'info'],
+  ['blue', 'info'],
+]);
+
+const BUTTON_VARIANT_MAP = new Map<string, string>([
+  ['primary', 'btn btn-sm btn-primary'],
+  ['filled', 'btn btn-sm btn-primary'],
+  ['danger', 'btn btn-sm btn-danger'],
+  ['destructive', 'btn btn-sm btn-danger'],
+  ['ghost', 'btn btn-sm btn-ghost'],
+  ['text', 'btn btn-sm btn-ghost'],
+]);
+
 /**
  * Normalize an A2UI tone/status token into a Fleet badge/card tone.
  */
 export function normalizeTone(raw: A2UIDataInput) {
-  const t = readScalarInput(raw).trim().toLowerCase();
-
-  if (t === 'ok' || t === 'success' || t === 'green') {
-    return 'ok' satisfies A2UITone;
-  }
-
-  if (t === 'warn' || t === 'warning' || t === 'yellow' || t === 'amber') {
-    return 'warn' satisfies A2UITone;
-  }
-
-  if (t === 'danger' || t === 'error' || t === 'err' || t === 'red' || t === 'fail') {
-    return 'danger' satisfies A2UITone;
-  }
-
-  if (t === 'info' || t === 'accent' || t === 'blue') {
-    return 'info' satisfies A2UITone;
-  }
-
-  return 'neutral' satisfies A2UITone;
+  return TONE_MAP.get(readScalarInput(raw).trim().toLowerCase()) ?? ('neutral' satisfies A2UITone);
 }
 
-function extractContextPrompt(
+function resolvePromptField(
+  val: JsonValue | undefined,
+  dataModel: JsonValue | undefined,
+  scopeItem: JsonValue | undefined
+) {
+  return val === undefined ? '' : scalarText(resolveA2UIValue(val, dataModel, scopeItem)).trim();
+}
+
+function resolveContextPrompt(
   ctx: A2UIRecordLike,
   dataModel: JsonValue | undefined,
   scopeItem: JsonValue | undefined
@@ -120,53 +123,36 @@ function extractContextPrompt(
   const keys = Object.keys(ctx);
 
   if (keys.length === 1 && (keys[0] === 'prompt' || keys[0] === 'value' || keys[0] === 'message')) {
-    const single = scalarText(resolveA2UIValue(ctx[keys[0]], dataModel, scopeItem)).trim();
+    const single = resolvePromptField(ctx[keys[0]], dataModel, scopeItem);
 
     if (single) {
       return single;
     }
   }
 
-  if (ctx.prompt !== undefined) {
-    const p = scalarText(resolveA2UIValue(ctx.prompt, dataModel, scopeItem)).trim();
-
-    if (p) {
-      return p;
-    }
-  }
-
-  return '';
+  return resolvePromptField(ctx.prompt, dataModel, scopeItem);
 }
 
-function formatActionContextPairs(
-  ctx: A2UIRecordLike,
+function collectContextPairs(
+  ctx: A2UIRecordLike | null,
   dataModel: JsonValue | undefined,
   scopeItem: JsonValue | undefined
 ) {
+  if (!ctx) {
+    return [];
+  }
+
   const pairs: string[] = [];
 
   for (const k of Object.keys(ctx).sort()) {
-    const resolved = resolveA2UIValue(ctx[k], dataModel, scopeItem);
-    const txt = scalarText(resolved).trim();
+    const txt = scalarText(resolveA2UIValue(ctx[k], dataModel, scopeItem)).trim();
 
-    if (txt !== '') {
+    if (txt) {
       pairs.push(`${k}=${txt}`);
     }
   }
 
   return pairs;
-}
-
-function resolveDirectActionPrompt(
-  record: A2UIRecordLike,
-  dataModel: JsonValue | undefined,
-  scopeItem: JsonValue | undefined
-) {
-  if (record.prompt === undefined) {
-    return '';
-  }
-
-  return scalarText(resolveA2UIValue(record.prompt, dataModel, scopeItem)).trim();
 }
 
 /**
@@ -193,9 +179,9 @@ export function formatA2UIActionPrompt(
   const ctx = isObjectLike(ev.context) ? ev.context : null;
 
   const direct =
-    resolveDirectActionPrompt(action, dataModel, scopeItem) ||
-    resolveDirectActionPrompt(ev, dataModel, scopeItem) ||
-    (ctx ? extractContextPrompt(ctx, dataModel, scopeItem) : '');
+    resolvePromptField(action.prompt, dataModel, scopeItem) ||
+    resolvePromptField(ev.prompt, dataModel, scopeItem) ||
+    (ctx ? resolveContextPrompt(ctx, dataModel, scopeItem) : '');
 
   if (direct) {
     return direct;
@@ -207,7 +193,7 @@ export function formatA2UIActionPrompt(
     return '';
   }
 
-  const pairs = ctx ? formatActionContextPairs(ctx, dataModel, scopeItem) : [];
+  const pairs = collectContextPairs(ctx, dataModel, scopeItem);
 
   return pairs.length > 0 ? `[A2UI: ${name}] ${pairs.join(', ')}` : `[A2UI: ${name}]`;
 }
@@ -222,13 +208,10 @@ export function isSafeA2UIImageURL(url: JsonValue | undefined) {
     return false;
   }
 
-  const low = s.toLowerCase();
-
-  if (low.startsWith('data:image/')) {
-    return true;
-  }
-
-  return s.startsWith('/v1/assistant/files/') && !s.includes('..');
+  return (
+    s.toLowerCase().startsWith('data:image/') ||
+    (s.startsWith('/v1/assistant/files/') && !s.includes('..'))
+  );
 }
 
 export function clonePlain(obj: JsonValue | undefined) {
@@ -236,41 +219,23 @@ export function clonePlain(obj: JsonValue | undefined) {
     return {} satisfies JsonObject;
   }
 
-  try {
-    const parsed = parseJsonObject(JSON.stringify(obj));
+  const parsed = safeParseJsonObject(JSON.stringify(obj));
 
-    return parsed ?? ({} satisfies JsonObject);
-  } catch {
-    const fallback = toJsonValue(obj);
-
-    return isJsonObject(fallback) ? fallback : ({} satisfies JsonObject);
+  if (parsed) {
+    return parsed;
   }
+
+  const fallback = toJsonValue(obj);
+
+  return isJsonObject(fallback) ? fallback : ({} satisfies JsonObject);
 }
 
 export function buttonClassForVariant(variant: JsonValue | undefined) {
-  const v = readScalarInput(variant).trim().toLowerCase();
-
-  if (v === 'primary' || v === 'filled') {
-    return 'btn btn-sm btn-primary';
-  }
-
-  if (v === 'danger' || v === 'destructive') {
-    return 'btn btn-sm btn-danger';
-  }
-
-  if (v === 'ghost' || v === 'text') {
-    return 'btn btn-sm btn-ghost';
-  }
-
-  return 'btn btn-sm';
+  return BUTTON_VARIANT_MAP.get(readScalarInput(variant).trim().toLowerCase()) ?? 'btn btn-sm';
 }
 
 export function getComponentKind(comp: A2UIComponent | undefined) {
-  if (!comp) {
-    return '';
-  }
-
-  return (comp.component || comp.type || '').trim();
+  return comp ? (comp.component || comp.type || '').trim() : '';
 }
 
 function isA2UIComponentRecord(value: A2UIComponent | JsonValue): value is A2UIComponent {
@@ -297,13 +262,13 @@ export function indexA2UIComponents(components: readonly A2UIComponent[] | JsonV
   return byID;
 }
 
-function findFirstCardChildID(byID: ReadonlyMap<string, A2UIComponent>, rootComp: A2UIComponent) {
+function firstCardChildID(byID: ReadonlyMap<string, A2UIComponent>, rootComp: A2UIComponent) {
   if (rootComp.child) {
     const inner = byID.get(rootComp.child);
 
     if (
-      getComponentKind(inner) === 'Column' &&
       inner &&
+      getComponentKind(inner) === 'Column' &&
       Array.isArray(inner.children) &&
       inner.children.length > 0
     ) {
@@ -313,23 +278,7 @@ function findFirstCardChildID(byID: ReadonlyMap<string, A2UIComponent>, rootComp
     return rootComp.child;
   }
 
-  if (Array.isArray(rootComp.children) && rootComp.children.length > 0) {
-    return rootComp.children[0] || '';
-  }
-
-  return '';
-}
-
-function readCandidateText(cand: A2UIComponent) {
-  if (isString(cand.text)) {
-    return cand.text;
-  }
-
-  if (isObjectLike(cand.text)) {
-    return readScalarInput(cand.text.literalString ?? cand.text.literal);
-  }
-
-  return '';
+  return Array.isArray(rootComp.children) ? rootComp.children[0] || '' : '';
 }
 
 /**
@@ -341,30 +290,26 @@ export function findDuplicateTitleID(
   title?: string
 ) {
   const normTitle = (title ?? '').trim().toLowerCase();
-
-  if (!normTitle) {
-    return '';
-  }
-
-  const rootComp = byID.get(rootCompID || '');
+  const rootComp = normTitle ? byID.get(rootCompID || '') : undefined;
 
   if (!rootComp || getComponentKind(rootComp) !== 'Card') {
     return '';
   }
 
-  const candidateID = findFirstCardChildID(byID, rootComp);
-
-  if (!candidateID) {
-    return '';
-  }
-
-  const cand = byID.get(candidateID);
+  const candidateID = firstCardChildID(byID, rootComp);
+  const cand = candidateID ? byID.get(candidateID) : undefined;
 
   if (!cand || getComponentKind(cand) !== 'Text') {
     return '';
   }
 
-  return readCandidateText(cand).trim().toLowerCase() === normTitle ? candidateID : '';
+  const text = isString(cand.text)
+    ? cand.text
+    : isObjectLike(cand.text)
+      ? readScalarInput(cand.text.literalString ?? cand.text.literal)
+      : '';
+
+  return text.trim().toLowerCase() === normTitle ? candidateID : '';
 }
 
 export function classifyRowKind(
@@ -386,22 +331,16 @@ export function classifyRowKind(
   return 'default' satisfies 'metrics' | 'actions' | 'default';
 }
 
-function appendKeyValueRow(
-  rows: A2UIKeyValueRow[],
-  k: JsonValue | undefined,
-  v: JsonValue | undefined
-) {
-  const kText = scalarText(k).trim();
-  const vText = scalarText(v).trim();
+function pushKeyValue(rows: A2UIKeyValueRow[], k: JsonValue | undefined, v: JsonValue | undefined) {
+  const key = scalarText(k).trim();
+  const value = scalarText(v).trim();
 
-  if (!(kText || vText)) {
-    return;
+  if (key || value) {
+    rows.push({ key, value });
   }
-
-  rows.push({ key: kText, value: vText });
 }
 
-function appendKeyValueScalar(rows: A2UIKeyValueRow[], rawVal: JsonValue | undefined) {
+function pushKeyValueScalar(rows: A2UIKeyValueRow[], rawVal: JsonValue | undefined) {
   const txt = scalarText(rawVal).trim();
 
   if (!txt) {
@@ -415,76 +354,52 @@ function appendKeyValueScalar(rows: A2UIKeyValueRow[], rawVal: JsonValue | undef
     const v = txt.slice(sep + 2).trim();
 
     if (k && v) {
-      appendKeyValueRow(rows, k, v);
+      pushKeyValue(rows, k, v);
 
       return;
     }
   }
 
-  appendKeyValueRow(rows, '', txt);
+  pushKeyValue(rows, '', txt);
 }
 
-function appendKeyValueArrayEntry(
+function pushKeyValueItem(
   rows: A2UIKeyValueRow[],
-  item: JsonValue[],
-  dataModel: JsonValue | undefined,
-  scopeItem: JsonValue | undefined
+  item: JsonValue | undefined,
+  resolve: (val: A2UIDataInput) => JsonValue | undefined
 ) {
-  if (item.length >= 2) {
-    appendKeyValueRow(
-      rows,
-      resolveA2UIValue(item[0], dataModel, scopeItem),
-      resolveA2UIValue(item[1], dataModel, scopeItem)
-    );
-  } else if (item.length === 1) {
-    appendKeyValueScalar(rows, resolveA2UIValue(item[0], dataModel, scopeItem));
-  }
-}
-
-function appendKeyValueObjectEntry(
-  rows: A2UIKeyValueRow[],
-  item: A2UIRecordLike,
-  dataModel: JsonValue | undefined,
-  scopeItem: JsonValue | undefined
-) {
-  if (
-    item.key !== undefined ||
-    item.label !== undefined ||
-    item.name !== undefined ||
-    item.value !== undefined
-  ) {
-    appendKeyValueRow(
-      rows,
-      resolveA2UIValue(item.key ?? item.label ?? item.name, dataModel, scopeItem),
-      resolveA2UIValue(item.value, dataModel, scopeItem)
-    );
-
-    return;
-  }
-
-  for (const [k, v] of Object.entries(item)) {
-    appendKeyValueRow(rows, k, resolveA2UIValue(v, dataModel, scopeItem));
-  }
-}
-
-function appendResolvedKeyValueItem(
-  rows: A2UIKeyValueRow[],
-  rawItem: JsonValue,
-  dataModel: JsonValue | undefined,
-  scopeItem: JsonValue | undefined
-) {
-  const item = resolveA2UIValue(rawItem, dataModel, scopeItem);
-
   if (item === null || item === undefined) {
     return;
   }
 
   if (isString(item) || isNumber(item) || isBoolean(item)) {
-    appendKeyValueScalar(rows, item);
-  } else if (isJsonArray(item)) {
-    appendKeyValueArrayEntry(rows, item, dataModel, scopeItem);
-  } else if (isObjectLike(item)) {
-    appendKeyValueObjectEntry(rows, item, dataModel, scopeItem);
+    pushKeyValueScalar(rows, item);
+
+    return;
+  }
+
+  if (isJsonArray(item)) {
+    if (item.length >= 2) {
+      pushKeyValue(rows, resolve(item[0]), resolve(item[1]));
+    } else if (item.length === 1) {
+      pushKeyValueScalar(rows, resolve(item[0]));
+    }
+
+    return;
+  }
+
+  if (!isObjectLike(item)) {
+    return;
+  }
+
+  if ('key' in item || 'label' in item || 'name' in item || 'value' in item) {
+    pushKeyValue(rows, resolve(item.key ?? item.label ?? item.name), resolve(item.value));
+
+    return;
+  }
+
+  for (const [k, v] of Object.entries(item)) {
+    pushKeyValue(rows, k, resolve(v));
   }
 }
 
@@ -497,18 +412,19 @@ export function normalizeKeyValueItems(
   scopeItem?: JsonValue
 ) {
   const rows: A2UIKeyValueRow[] = [];
-  const resolvedItems = resolveA2UIValue(rawItems, dataModel, scopeItem);
+  const resolve = (val: A2UIDataInput) => resolveA2UIValue(val, dataModel, scopeItem);
+  const resolved = resolve(rawItems);
 
-  if (isJsonArray(resolvedItems)) {
-    for (const rawItem of resolvedItems) {
-      appendResolvedKeyValueItem(rows, rawItem, dataModel, scopeItem);
+  if (isJsonArray(resolved)) {
+    for (const rawItem of resolved) {
+      pushKeyValueItem(rows, resolve(rawItem), resolve);
     }
-  } else if (isObjectLike(resolvedItems)) {
-    for (const [k, v] of Object.entries(resolvedItems)) {
-      appendKeyValueRow(rows, k, resolveA2UIValue(v, dataModel, scopeItem));
+  } else if (isObjectLike(resolved)) {
+    for (const [k, v] of Object.entries(resolved)) {
+      pushKeyValue(rows, k, resolve(v));
     }
-  } else if (resolvedItems !== undefined && resolvedItems !== null) {
-    appendKeyValueScalar(rows, resolvedItems);
+  } else if (resolved !== undefined && resolved !== null) {
+    pushKeyValueScalar(rows, resolved);
   }
 
   return rows;

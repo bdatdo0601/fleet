@@ -1,17 +1,13 @@
 <script lang="ts">
   import {
-    type ExtendedOverviewData,
     formatNebulaRestartSummary,
     formatWatchdogSummary,
     type NebulaStatus,
   } from "../../lib/adminViews";
   import { api, formatBytes, formatDuration, shortDate } from "../../lib/api";
   import { appStore } from "../../lib/stores/app.svelte";
+  import type { OverviewData } from "../../lib/types";
   import {
-    CARD_CLS,
-    KV_DD_CLS,
-    KV_DT_CLS,
-    KV_GRID_CLS,
     TABLE_CLS,
     TABLE_TD_CLS,
     TABLE_TH_CLS,
@@ -23,9 +19,11 @@
   import Badge from "../Badge.svelte";
   import CopyButton from "../CopyButton.svelte";
   import Section from "../Section.svelte";
+  import Card from "../ui/Card.svelte";
+  import KeyValueList, { type KeyValueItem } from "../ui/KeyValueList.svelte";
 
   interface Props {
-    ov: ExtendedOverviewData;
+    ov: OverviewData | null;
     nebStatus: NebulaStatus | null;
     onNebStatusChange: (next: NebulaStatus | null) => void;
   }
@@ -86,21 +84,33 @@
     }
   }
 
-  const s = $derived(ov.server || {});
-  const ca = $derived(ov.ca || {});
-  const cfg = $derived(ov.settings || {});
-  const manifest = $derived(ov.manifest);
+  const s = $derived(ov?.server || {});
+  const ca = $derived(ov?.ca || {});
+  const cfg = $derived(ov?.settings || {});
+  const manifest = $derived(ov?.manifest);
 
   const binaries = $derived(
     manifest?.binaries
       ? Object.entries(manifest.binaries).sort(([a], [b]) => a.localeCompare(b))
       : []
   );
+
+  const infraKvItems = $derived<KeyValueItem[]>([
+    { label: "Public Host", value: `${cfg.lighthouse_host || "-"}:${cfg.lighthouse_port || "443"}/udp`, mono: true },
+    { label: "LAN IP", value: cfg.lighthouse_lan_ip || "-", mono: true },
+    { label: "Mesh Entry", value: `${s.lighthouse_ip ?? ""}:${s.api_port ?? ""} (${s.mesh_cidr ?? ""})`, mono: true },
+    { label: "CA Fingerprint", value: ca.fingerprint || "-", mono: true },
+    { label: "CA Expires", value: shortDate(ca.not_after) },
+    { label: "Server Version", value: `${s.version ?? ""} (${s.commit ?? ""}) · ${s.os ?? ""}/${s.arch ?? ""}`, mono: true },
+    { label: "Built / Uptime", value: `${s.built_at || "dev"} · up ${formatDuration(s.uptime_seconds)}` },
+    { label: "Relay Watchdog", value: formatWatchdogSummary(nebStatus) },
+    { label: "Last Nebula Restart", value: formatNebulaRestartSummary(nebStatus) },
+  ]);
 </script>
 
 <Section title="Infrastructure & Binaries">
   <div class="grid grid-cols-[repeat(auto-fit,minmax(min(360px,100%),1fr))] gap-3.5 [&>*]:min-w-0">
-    <article class={CARD_CLS}>
+    <Card as="article">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
         <h3 class="m-0 text-[14px] font-semibold text-text">Lighthouse &amp; PKI</h3>
         <div class="flex flex-wrap items-center gap-1.5">
@@ -115,37 +125,10 @@
           </button>
         </div>
       </div>
-      <dl class={KV_GRID_CLS}>
-        <dt class={KV_DT_CLS}>Public Host</dt>
-        <dd class={`${KV_DD_CLS} font-mono text-[12px]`}>
-          {cfg.lighthouse_host || "-"}:{cfg.lighthouse_port || "443"}/udp
-        </dd>
-        <dt class={KV_DT_CLS}>LAN IP</dt>
-        <dd class={`${KV_DD_CLS} font-mono text-[12px]`}>{cfg.lighthouse_lan_ip || "-"}</dd>
-        <dt class={KV_DT_CLS}>Mesh Entry</dt>
-        <dd class={`${KV_DD_CLS} font-mono text-[12px]`}>
-          {s.lighthouse_ip ?? ""}:{s.api_port ?? ""} ({s.mesh_cidr ?? ""})
-        </dd>
-        <dt class={KV_DT_CLS}>CA Fingerprint</dt>
-        <dd class={`${KV_DD_CLS} font-mono text-[12px]`}>{ca.fingerprint || "-"}</dd>
-        <dt class={KV_DT_CLS}>CA Expires</dt>
-        <dd class={KV_DD_CLS}>{shortDate(ca.not_after)}</dd>
-        <dt class={KV_DT_CLS}>Server Version</dt>
-        <dd class={`${KV_DD_CLS} font-mono text-[12px]`}>
-          {s.version ?? ""} ({s.commit ?? ""}) · {s.os ?? ""}/{s.arch ?? ""}
-        </dd>
-        <dt class={KV_DT_CLS}>Built / Uptime</dt>
-        <dd class={KV_DD_CLS}>
-          {s.built_at || "dev"} · up {formatDuration(s.uptime_seconds)}
-        </dd>
-        <dt class={KV_DT_CLS}>Relay Watchdog</dt>
-        <dd class={KV_DD_CLS}>{formatWatchdogSummary(nebStatus)}</dd>
-        <dt class={KV_DT_CLS}>Last Nebula Restart</dt>
-        <dd class={KV_DD_CLS}>{formatNebulaRestartSummary(nebStatus)}</dd>
-      </dl>
-    </article>
+      <KeyValueList items={infraKvItems} />
+    </Card>
 
-    <article class={CARD_CLS}>
+    <Card as="article">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
         <h3 class="m-0 text-[14px] font-semibold text-text">Published Binaries</h3>
         {#if manifest}
@@ -201,6 +184,6 @@
           </table>
         </div>
       {/if}
-    </article>
+    </Card>
   </div>
 </Section>

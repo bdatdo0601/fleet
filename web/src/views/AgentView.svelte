@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SubTabs from "../components/ui/SubTabs.svelte";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
   import ActionsView from "./ActionsView.svelte";
@@ -61,6 +62,13 @@
 
   const pendingProposals = $derived(Number(appStore.overview?.memory?.pending_proposals ?? 0));
 
+  const workspaceTabs = $derived([
+    { id: "skills" as const, label: "Skills" },
+    { id: "actions" as const, label: "Actions" },
+    { id: "triage" as const, label: "Triage" },
+    { id: "memory" as const, label: "Memory", count: pendingProposals > 0 ? pendingProposals : null },
+  ]);
+
   function doNavigate(hash: string) {
     if (ctx?.navigate) {
       ctx.navigate(hash);
@@ -81,52 +89,17 @@
       {/if}
     </p>
   </div>
-
-  {#if appStore.isAdmin}
-    <fieldset
-      class="inline-flex items-center gap-0.5 rounded-[10px] border border-border-subtle bg-surface-alt p-[3px]"
-      aria-label="Agent workspace sections"
-    >
-      <button
-        type="button"
-        class={`inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border-0 px-3 py-1.5 [font:inherit] text-[12.5px] transition-[background-color,color,box-shadow] duration-150 ${parsed.section === "skills" ? "bg-surface font-semibold text-text shadow-btn" : "bg-transparent font-medium text-text-muted hover:text-text"}`}
-        aria-pressed={parsed.section === "skills" ? "true" : "false"}
-        onclick={() => doNavigate("#agent/skills")}
-      >
-        Skills
-      </button>
-      <button
-        type="button"
-        class={`inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border-0 px-3 py-1.5 [font:inherit] text-[12.5px] transition-[background-color,color,box-shadow] duration-150 ${parsed.section === "actions" ? "bg-surface font-semibold text-text shadow-btn" : "bg-transparent font-medium text-text-muted hover:text-text"}`}
-        aria-pressed={parsed.section === "actions" ? "true" : "false"}
-        onclick={() => doNavigate("#agent/actions")}
-      >
-        Actions
-      </button>
-      <button
-        type="button"
-        class={`inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border-0 px-3 py-1.5 [font:inherit] text-[12.5px] transition-[background-color,color,box-shadow] duration-150 ${parsed.section === "triage" ? "bg-surface font-semibold text-text shadow-btn" : "bg-transparent font-medium text-text-muted hover:text-text"}`}
-        aria-pressed={parsed.section === "triage" ? "true" : "false"}
-        onclick={() => doNavigate("#agent/triage")}
-      >
-        Triage
-      </button>
-      <button
-        type="button"
-        class={`inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border-0 px-3 py-1.5 [font:inherit] text-[12.5px] transition-[background-color,color,box-shadow] duration-150 ${parsed.section === "memory" ? "bg-surface font-semibold text-text shadow-btn" : "bg-transparent font-medium text-text-muted hover:text-text"}`}
-        aria-pressed={parsed.section === "memory" ? "true" : "false"}
-        onclick={() => doNavigate("#agent/memory")}
-      >
-        <span>Memory</span>
-        {#if pendingProposals > 0}
-          <span class="inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-full bg-accent-soft px-[5px] text-[10.5px] leading-none font-bold text-accent-text">
-            {pendingProposals}
-          </span>
-        {/if}
-      </button>
-    </fieldset>
-  {/if}
 </header>
+
+{#if appStore.isAdmin}
+  <SubTabs
+    tabs={workspaceTabs}
+    active={parsed.section}
+    ariaLabel="Agent workspace sections"
+    className="mb-4"
+    onSelect={(id) => doNavigate(`#agent/${id}`)}
+  />
+{/if}
 
 {#if parsed.section === "skills" && appStore.isAdmin}
   <SkillsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/skills" />

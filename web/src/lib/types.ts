@@ -1,9 +1,8 @@
 import type { HITLScorecard } from './chat/permissions';
-import type { AgentSessionRecord } from './chat/sessionsTypes';
 import type { WidgetActionState } from './chat/widgetActionState';
 import type { JsonObject, JsonValue } from './decode';
 import type { ExternalLink } from './externalLinks';
-import type { DigestRawEvent, MuteRule, PacketSummary } from './triageTypes';
+import type { EventDecision, FleetEvent } from './triageTypes';
 
 export type BadgeVariant = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
 
@@ -55,11 +54,66 @@ export interface OverviewAssistantSummary {
   briefing_action_count?: number;
 }
 
+export interface OverviewServerInfo {
+  version?: string;
+  commit?: string;
+  uptime_seconds?: number;
+  lighthouse_ip?: string;
+  api_port?: number | string;
+  mesh_cidr?: string;
+  os?: string;
+  arch?: string;
+  built_at?: string;
+  tls_domain?: string;
+}
+
+export interface OverviewCuratorSummary {
+  enabled?: boolean;
+  configured?: boolean;
+  pending_jobs?: number;
+  last_error?: string;
+  failed_jobs?: number;
+}
+
 export interface OverviewData {
   caller: CallerInfo;
+  server?: OverviewServerInfo;
   devices?: OverviewDevicesSummary;
+  degraded_devices?: { device?: string }[];
+  nodes?: {
+    online?: number;
+    total?: number;
+  };
+  ca?: {
+    ca_id?: string;
+    fingerprint?: string;
+    not_after?: string;
+  };
+  settings?: {
+    lighthouse_host?: string;
+    lighthouse_port?: string | number;
+    lighthouse_lan_ip?: string;
+  };
+  ddns?: {
+    configured?: boolean;
+    zone_id?: string;
+    name?: string;
+  };
+  manifest?: {
+    version?: string;
+    commit?: string;
+    built_at?: string;
+    binaries?: Record<string, { file: string; size: number; sha256: string }>;
+  };
+  plugins?: {
+    installed?: number;
+    with_edge?: number;
+    with_storage?: number;
+    with_mcp?: number;
+  };
   agents?: OverviewAgentsSummary;
   memory?: OverviewMemorySummary;
+  curator?: OverviewCuratorSummary;
   assistant?: OverviewAssistantSummary;
   usage?: HarnessUsageItem[];
 }
@@ -129,7 +183,6 @@ export interface ReceiptAckState {
   messageIDs: Set<number>;
   approvalIDs: Set<string>;
   outboxIDs: Set<number>;
-  digestIDs: Set<string>;
 }
 
 export interface UntrustedEventRef {
@@ -240,9 +293,12 @@ export interface AgentPendingAction {
   summary?: string;
 }
 
-export interface AgentSession
-  extends Pick<AgentSessionRecord, 'full_raw_id' | 'remote_url' | 'rex_session' | 'rex_block'> {
+export interface AgentSession {
   session_id: string;
+  full_raw_id?: string;
+  remote_url?: string;
+  rex_session?: string;
+  rex_block?: string;
   device?: string;
   harness?: string;
   backend?: string;
@@ -320,6 +376,7 @@ export interface DeviceRecord {
   ip?: string;
   group?: string;
   profile?: string;
+  tags?: string[];
   last_seen?: string;
   not_after?: string;
   client_version?: string;
@@ -351,103 +408,17 @@ export interface ChatTopic {
 }
 
 export interface DigestItem {
-  ignore_item_target?: string;
-  ignore_stream_target?: string;
-  ignore_source_target?: string;
   id: string;
   title?: string;
-  summary?: string;
-  category?: string;
-  source?: string;
-  subject?: string;
-  repo?: string;
-  session_id?: string;
-  severity?: string;
   status?: string;
-  read_at?: string;
-  read_source?: string;
-  suggested_channel?: string;
-  target_channel?: string;
   escalated_channel?: string;
   escalated_topic_id?: string;
-  escalated_inbox_id?: number;
-  disposition_reason?: string;
-  event_count?: number;
-  bullets?: JsonValue[];
-  trusted?: boolean;
-  untrusted_events?: UntrustedEventRef[];
-  packet_summary?: PacketSummary | null;
-  raw_events?: DigestRawEvent[];
-  external_links?: ExternalLink[];
-  reviewed_event_count?: number;
-  last_reviewed_at?: string;
-  revision?: number;
-  reviewed_revision?: number;
-  triage_note?: string;
-  briefing_message_id?: number;
-  briefing_group_key?: string;
-  briefing_group_label?: string;
-  briefing_urgency?: string;
-  briefing_expires_at?: string;
-  briefing_expiry_condition?: string;
-  briefing_line?: string;
-  briefing_suggested_action?: string;
-  briefing_state?: string;
-  priority_score?: number;
-  priority_reason?: string;
-  live_status?: string;
-  watch_condition?: string;
-  watch_max_checks?: number;
-  briefing_next_check_at?: string;
-  briefing_check_count?: number;
-  triage_tier?: string;
-  first_unreviewed_at?: string;
-  settle_until?: string;
-  hold_until?: string;
-  hold_count?: number;
-  defer_wait_for?: string;
-  defer_on_timeout?: string;
-  created_at?: string;
-  updated_at?: string;
-}
-
-export interface DigestPageResponse {
-  items: DigestItem[];
-  open_count: number;
-  notified_count?: number;
-  investigating_count?: number;
-  handled_count: number;
-  noise_count: number;
-  has_more: boolean;
-  next_cursor?: string;
-}
-
-export interface AttentionFeed {
-  agents?: AgentSession[];
-  topics?: ChatTopic[];
-  approvals?: ApprovalRecord[];
-  digest?: DigestItem[];
-  mutes?: MuteRule[];
-  counts?: {
-    total?: number;
-    waiting_agents?: number;
-    idle_agents?: number;
-    topics?: number;
-    approvals?: number;
-    open_digest?: number;
-    notified_digest?: number;
-    investigating_digest?: number;
-    handled_digest?: number;
-    noise_digest?: number;
-    queued_inbox?: number;
-    running_inbox?: number;
-  };
 }
 
 export interface EventTraceReport {
-  raw_events?: import('./triageTypes').FleetEvent[];
+  raw_events?: FleetEvent[];
   digest?: DigestItem | null;
-  decisions: import('./triageTypes').EventDecision[];
+  decisions: EventDecision[];
   approvals?: ApprovalRecord[];
 }
 

@@ -9,12 +9,12 @@
   import AlertBanner from "../components/ui/AlertBanner.svelte";
   import Card from "../components/ui/Card.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
+  import SubTabs from "../components/ui/SubTabs.svelte";
   import { filterSkills, type SkillRecord } from "../lib/adminViews";
-  import { api } from "../lib/api";
+  import { api, createAbortScope } from "../lib/api";
   import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
-  import { subtabCls } from "../lib/uiClasses";
 
   interface Props {
     ctx?: Partial<NavContext>;
@@ -25,23 +25,40 @@
 
   let { ctx, subRoute, embedded = false, hashPrefix = "#skills" }: Props = $props();
 
-  const tabDefs = $derived<[string, string, string][]>([
-    ["library", "Skills Library", `${hashPrefix}/library`],
-    ["roles", "Agent Roles", `${hashPrefix}/roles`],
-    ["agent", "SOUL & Style", `${hashPrefix}/agent`],
-    ["memory", "Memory", `${hashPrefix}/memory`],
-    ["vault", "Vault Search", `${hashPrefix}/vault`],
-    ["history", "History", `${hashPrefix}/history`],
-  ]);
+  type SkillsTabId = "library" | "roles" | "agent" | "memory" | "vault" | "history";
+
+  const skillTabs: readonly { id: SkillsTabId; label: string }[] = [
+    { id: "library", label: "Skills Library" },
+    { id: "roles", label: "Agent Roles" },
+    { id: "agent", label: "SOUL & Style" },
+    { id: "memory", label: "Memory" },
+    { id: "vault", label: "Vault Search" },
+    { id: "history", label: "History" },
+  ];
 
   const activeSubRoute = $derived(
     (subRoute ?? appStore.subRoute ?? "").trim().replace(/^skills(?:\/|$)/, "")
   );
 
-  let tab = $state("library");
+  function parseSkillsTab(raw: string) {
+    const clean = raw.trim();
+
+    switch (clean) {
+      case "roles":
+      case "agent":
+      case "memory":
+      case "vault":
+      case "history":
+        return clean satisfies SkillsTabId;
+      default:
+        return "library" satisfies SkillsTabId;
+    }
+  }
+
+  let tab = $state<SkillsTabId>("library");
 
   $effect(() => {
-    tab = (activeSubRoute || "").trim() || "library";
+    tab = parseSkillsTab(activeSubRoute);
   });
 
   let skills = $state<SkillRecord[]>([]);
@@ -67,14 +84,9 @@
     }
   }
 
-  function switchTab(ev: MouseEvent, id: string, hash: string) {
-    if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) {
-      return;
-    }
-
-    ev.preventDefault();
+  function switchTab(id: SkillsTabId) {
     tab = id;
-    doNavigate(hash);
+    doNavigate(`${hashPrefix}/${id}`);
   }
 
   async function loadLibraryTab(signal: AbortSignal) {
@@ -119,26 +131,13 @@
       return;
     }
 
-    const ac = new AbortController();
-    const externalSig = ctx?.signal;
-    const onExternalAbort = () => ac.abort();
+    const scope = createAbortScope(ctx?.signal);
 
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-
-        return;
-      }
-
-      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    if (!scope.signal.aborted) {
+      void loadLibraryTab(scope.signal);
     }
 
-    void loadLibraryTab(ac.signal);
-
-    return () => {
-      ac.abort();
-      externalSig?.removeEventListener("abort", onExternalAbort);
-    };
+    return scope.dispose;
   });
 
   function openNewSkill() {
@@ -193,26 +192,14 @@
 </script>
 
 {#snippet skillsBody()}
-  <div
-    class="flex flex-wrap items-center justify-between gap-2 mb-4 border-b border-border-subtle pb-2"
-  >
-    <div
-      class="flex flex-wrap gap-1.5 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden max-md:gap-1"
-      role="tablist"
-      aria-label="Skills views"
-    >
-      {#each tabDefs as [id, label, hash] (id)}
-        <a
-          href={hash}
-          role="tab"
-          aria-selected={tab === id ? "true" : "false"}
-          class={subtabCls(tab === id)}
-          onclick={(ev) => switchTab(ev, id, hash)}
-        >
-          {label}
-        </a>
-      {/each}
-    </div>
+  <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+    <SubTabs
+      tabs={skillTabs}
+      active={tab}
+      ariaLabel="Skills views"
+      className="mb-0 flex-1"
+      onSelect={switchTab}
+    />
 
     {#if embedded && tab === "library"}
       <div class="flex flex-wrap items-center gap-1.5">

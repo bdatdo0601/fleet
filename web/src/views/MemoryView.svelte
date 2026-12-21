@@ -8,6 +8,7 @@
   import MemoryShortTermTab from "../components/memory/MemoryShortTermTab.svelte";
   import { openNewMemoryModal } from "../components/memory/NewMemoryModal.svelte";
   import SubTabs from "../components/ui/SubTabs.svelte";
+  import { type AbortScope, createAbortScope } from "../lib/api";
   import {
     type CuratorReport,
     type CuratorStatus,
@@ -104,31 +105,23 @@
     persistedMem.curatorReports = curatorReports;
   }
 
-  let seqs = { scopes: 0, entries: 0, proposals: 0, context: 0, history: 0, curator: 0 };
-  const manualCtrls = new Map<string, AbortController>();
+  const seqs = { scopes: 0, entries: 0, proposals: 0, context: 0, history: 0, curator: 0 };
+  const manualScopes = new Map<string, AbortScope>();
 
   function nextSignal(key: string, base?: AbortSignal) {
-    manualCtrls.get(key)?.abort();
-    const ac = new AbortController();
-    manualCtrls.set(key, ac);
+    manualScopes.get(key)?.dispose();
+    const scope = createAbortScope(base);
+    manualScopes.set(key, scope);
 
-    if (base) {
-      if (base.aborted) {
-        ac.abort();
-      } else {
-        base.addEventListener("abort", () => ac.abort(), { once: true });
-      }
-    }
-
-    return ac.signal;
+    return scope.signal;
   }
 
   onDestroy(() => {
-    for (const ac of manualCtrls.values()) {
-      ac.abort();
+    for (const scope of manualScopes.values()) {
+      scope.dispose();
     }
 
-    manualCtrls.clear();
+    manualScopes.clear();
   });
 
   async function loadMeta(signal?: AbortSignal) {
@@ -328,30 +321,21 @@
     const activeTab = tab;
     const _key = `${appStore.routeEpoch}:${appStore.refreshEpoch}`;
     void _key;
-    const ac = new AbortController();
-    const ext = ctx?.signal;
-    const onAbort = () => ac.abort();
+    const scope = createAbortScope(ctx?.signal);
 
-    if (ext) {
-      if (ext.aborted) {
-        return;
-      }
-
-      ext.addEventListener("abort", onAbort, { once: true });
+    if (scope.signal.aborted) {
+      return scope.dispose;
     }
 
     void (async () => {
-      await loadMeta(ac.signal);
+      await loadMeta(scope.signal);
 
-      if (!ac.signal.aborted) {
-        await loadActiveTab(activeTab, ac.signal);
+      if (!scope.signal.aborted) {
+        await loadActiveTab(activeTab, scope.signal);
       }
     })();
 
-    return () => {
-      ac.abort();
-      ext?.removeEventListener("abort", onAbort);
-    };
+    return scope.dispose;
   });
 
   function switchTab(nextTab: MemoryTab, hash: string) {

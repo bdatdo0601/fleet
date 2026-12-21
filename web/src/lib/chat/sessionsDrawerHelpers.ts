@@ -1,39 +1,10 @@
 import { tick } from 'svelte';
-import { isBoolean, isString, type JsonObject } from '../decode';
+import type { SpawnMetadata } from '../agentsSpawn';
+import { isString } from '../decode';
 import { appStore } from '../stores/app.svelte';
-import type {
-  AgentRoutingConfig,
-  AgentSession,
-  DeviceRecord,
-  PathsCatalog,
-  ProviderNode,
-} from '../types';
-import {
-  buildQuickSpawnRepos,
-  QUICK_SPAWN_HARNESS_STORAGE_KEY,
-  type ResolvedSessionDeepLink,
-} from './sessions';
+import type { ResolvedSessionDeepLink } from './sessionsDeepLink';
+import { buildQuickSpawnRepos, QUICK_SPAWN_HARNESS_STORAGE_KEY } from './sessionsFormat';
 import type { StorageLike } from './topics';
-
-export interface ProvidersResponse {
-  config?: AgentRoutingConfig;
-  nodes?: ProviderNode[];
-}
-
-export interface DevicesResponse {
-  devices?: Array<DeviceRecord & { ip?: string }>;
-}
-
-export interface ArtifactEntry {
-  text: string;
-  kind: 'markdown' | 'diff';
-}
-
-export interface SpawnMeta {
-  provRes: ProvidersResponse;
-  devRes: DevicesResponse;
-  pathsCatalog: PathsCatalog;
-}
 
 export function deviceRepoKey(dev: string) {
   return dev || '__auto__';
@@ -51,7 +22,7 @@ export function readStoredHarness(store: StorageLike | null) {
 
 export function resolveInitialDevice(
   store: StorageLike | null,
-  devices: string[],
+  devices: readonly string[],
   autoAllowed: boolean,
   storageKey: string
 ) {
@@ -74,11 +45,11 @@ export function resolveInitialDevice(
 }
 
 export function resolveInitialRepo(
-  meta: SpawnMeta,
+  meta: SpawnMetadata,
   loadedRepoMap: Record<string, string>,
   legacySavedRepo: string,
   nextDevice: string,
-  defaultDevices: string[]
+  defaultDevices: readonly string[]
 ) {
   const fromMap = loadedRepoMap[deviceRepoKey(nextDevice)] || '';
 
@@ -86,12 +57,10 @@ export function resolveInitialRepo(
     return fromMap;
   }
 
-  const cfg = meta.provRes.config || {};
-
   const initialRepos = buildQuickSpawnRepos(meta.pathsCatalog, {
     device: nextDevice,
     defaultDevices,
-    deviceConfigs: cfg.devices || {},
+    deviceConfigs: meta.config.devices || {},
   });
 
   if (!nextDevice && legacySavedRepo) {
@@ -103,42 +72,6 @@ export function resolveInitialRepo(
   }
 
   return initialRepos[0]?.value || '';
-}
-
-export function collectDeviceIPMap(devRes: DevicesResponse | null | undefined) {
-  const nextIPs: Record<string, string> = {};
-
-  for (const d of devRes?.devices || []) {
-    if (d.name && d.ip) {
-      nextIPs[d.name] = d.ip;
-    }
-  }
-
-  return nextIPs;
-}
-
-export function extractActiveDeviceNames(devRes: DevicesResponse | null | undefined) {
-  const names: string[] = [];
-
-  for (const d of devRes?.devices || []) {
-    if (!d.revoked_at && d.kind !== 'mobile') {
-      names.push(d.name);
-    }
-  }
-
-  return names;
-}
-
-/** Progress events are full hub snapshots. Omitted optional fields clear prior values. */
-export function isSessionSnapshot(data?: JsonObject): data is JsonObject & AgentSession {
-  return Boolean(
-    data &&
-      isString(data.session_id) &&
-      data.session_id &&
-      isString(data.state) &&
-      data.state &&
-      isBoolean(data.live)
-  );
 }
 
 export function hostPrefixForPlatform(plat: string) {

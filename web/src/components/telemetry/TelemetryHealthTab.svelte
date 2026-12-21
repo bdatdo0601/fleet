@@ -9,6 +9,7 @@
     formatUsd,
     healthBadgeVariant,
     type OpsDashboard,
+    TELEMETRY_WINDOW_OPTIONS,
     type TelemetryWindow,
   } from '../../lib/telemetry';
   import type { BadgeVariant } from '../../lib/types';
@@ -36,14 +37,6 @@
   }
 
   let { dashboard, win, onSelectWindow }: Props = $props();
-
-  const windowItems: readonly { id: TelemetryWindow; label: string }[] = [
-    { id: '1h', label: '1h' },
-    { id: '6h', label: '6h' },
-    { id: '24h', label: '24h' },
-    { id: '7d', label: '7d' },
-    { id: '30d', label: '30d' },
-  ];
 
   let doctorRunning = $state(false);
   let doctorError = $state('');
@@ -103,7 +96,7 @@
 <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
   <span class="text-[12.5px] font-medium text-text-soft">Operational Window</span>
   <FilterChips
-    items={windowItems}
+    items={TELEMETRY_WINDOW_OPTIONS}
     active={win}
     ariaLabel="Operational health window"
     onSelect={onSelectWindow}

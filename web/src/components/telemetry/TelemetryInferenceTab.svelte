@@ -5,13 +5,14 @@
     formatTokens,
     formatUsd,
     type InferenceTelemetryDashboard,
+    insightVariant,
     type TelemetryInsight,
   } from '../../lib/telemetry';
-  import type { BadgeVariant } from '../../lib/types';
   import Badge from '../Badge.svelte';
   import Section from '../Section.svelte';
   import Card from '../ui/Card.svelte';
   import TelemetryModelsTable from './TelemetryModelsTable.svelte';
+  import TelemetryStatCard from './TelemetryStatCard.svelte';
   import TelemetryStreamsTable from './TelemetryStreamsTable.svelte';
   import TelemetryTimelineChart from './TelemetryTimelineChart.svelte';
 
@@ -41,86 +42,74 @@
     return Math.min(100, Math.max(0, (fg / total) * 100));
   });
 
-  function insightVariant(severity: TelemetryInsight['severity']) {
-    if (severity === 'danger') {
-      return 'danger' satisfies BadgeVariant;
-    }
-
-    if (severity === 'warn') {
-      return 'warn' satisfies BadgeVariant;
-    }
-
-    return 'info' satisfies BadgeVariant;
-  }
+  const reliabilityAccent = $derived(
+    t.error_rate_pct >= 10
+      ? 'border-l-[3px] border-l-danger-text'
+      : t.error_rate_pct >= 2
+        ? 'border-l-[3px] border-l-warn-text'
+        : 'border-l-[3px] border-l-ok-text'
+  );
 </script>
 
 <div class="mb-4 grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3">
-  <Card className="border-l-[3px] border-l-accent">
-    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Total Spend ({dashboard.window})</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
-      {formatUsd(t.cost_usd)}
-    </div>
+  <TelemetryStatCard
+    label={`Total Spend (${dashboard.window})`}
+    value={formatUsd(t.cost_usd)}
+    detail={`fg ${formatUsd(fgLane?.cost_usd)} · bg ${formatUsd(bgLane?.cost_usd)}`}
+    accentClass="border-l-[3px] border-l-accent"
+    detailClass="mt-1.5 font-mono text-[11.5px] tabular-nums text-text-soft"
+  >
     <svg viewBox="0 0 100 6" class="mt-2 h-1.5 w-full rounded-full bg-warn-bg" aria-hidden="true">
       <rect x="0" y="0" width={Math.round(fgCostShare)} height="6" rx="3" fill="var(--accent)" />
     </svg>
-    <div class="mt-1.5 font-mono text-[11.5px] tabular-nums text-text-soft">
-      fg {formatUsd(fgLane?.cost_usd)} · bg {formatUsd(bgLane?.cost_usd)}
-    </div>
-  </Card>
+  </TelemetryStatCard>
 
-  <Card>
-    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Inference Calls</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">{t.calls.toLocaleString()}</div>
-    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
+  <TelemetryStatCard label="Inference Calls" value={t.calls.toLocaleString()}>
+    {#snippet detailContent()}
       {fgLane?.calls || 0} fg · {bgLane?.calls || 0} bg · {probeLane?.calls || 0} probe
       {#if t.local_calls > 0}
         · {t.local_calls} local
       {/if}
-    </div>
-  </Card>
+    {/snippet}
+  </TelemetryStatCard>
 
-  <Card>
-    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Latency</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
-      {formatMs(t.p95_ms)} <span class="text-[12px] font-normal text-text-soft">p95</span>
-    </div>
-    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
-      p50 {formatMs(t.p50_ms)} · TTFT p95 {formatMs(t.ttft_p95_ms)}
-    </div>
-  </Card>
+  <TelemetryStatCard
+    label="Latency"
+    detail={`p50 ${formatMs(t.p50_ms)} · TTFT p95 ${formatMs(t.ttft_p95_ms)}`}
+  >
+    {#snippet valueContent()}
+      <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
+        {formatMs(t.p95_ms)} <span class="text-[12px] font-normal text-text-soft">p95</span>
+      </div>
+    {/snippet}
+  </TelemetryStatCard>
 
-  <Card>
-    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Prompt Cache Hit</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
-      {formatPct(t.cache_hit_pct)}
-    </div>
-    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
-      {formatTokens(t.cached_tokens)} / {formatTokens(t.prompt_tokens)} in · {formatTokens(t.completion_tokens)} out
-    </div>
-  </Card>
+  <TelemetryStatCard
+    label="Prompt Cache Hit"
+    value={formatPct(t.cache_hit_pct)}
+    detail={`${formatTokens(t.cached_tokens)} / ${formatTokens(t.prompt_tokens)} in · ${formatTokens(t.completion_tokens)} out`}
+  />
 
-  <Card className={t.error_rate_pct >= 10 ? 'border-l-[3px] border-l-danger-text' : t.error_rate_pct >= 2 ? 'border-l-[3px] border-l-warn-text' : 'border-l-[3px] border-l-ok-text'}>
-    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Reliability</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
-      {formatPct(reliability)}
-    </div>
-    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
-      {t.error_calls} err · {t.timeout_calls} timeout · {t.fallback_calls} fallback
-    </div>
-  </Card>
+  <TelemetryStatCard
+    label="Reliability"
+    value={formatPct(reliability)}
+    detail={`${t.error_calls} err · ${t.timeout_calls} timeout · ${t.fallback_calls} fallback`}
+    accentClass={reliabilityAccent}
+  />
 
-  <Card>
-    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Output Throughput</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
-      {t.tokens_per_sec > 0 ? `${t.tokens_per_sec.toFixed(1)}` : '—'}
-      {#if t.tokens_per_sec > 0}
-        <span class="text-[12px] font-normal text-text-soft">tok/s</span>
-      {/if}
-    </div>
-    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
-      {formatTokens(t.reasoning_tokens)} reasoning · avg {formatUsd(t.avg_cost_usd)}
-    </div>
-  </Card>
+  <TelemetryStatCard
+    label="Output Throughput"
+    detail={`${formatTokens(t.reasoning_tokens)} reasoning · avg ${formatUsd(t.avg_cost_usd)}`}
+  >
+    {#snippet valueContent()}
+      <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
+        {t.tokens_per_sec > 0 ? `${t.tokens_per_sec.toFixed(1)}` : '—'}
+        {#if t.tokens_per_sec > 0}
+          <span class="text-[12px] font-normal text-text-soft">tok/s</span>
+        {/if}
+      </div>
+    {/snippet}
+  </TelemetryStatCard>
 </div>
 
 {#if dashboard.insights.length > 0}

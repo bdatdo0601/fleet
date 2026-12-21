@@ -4,6 +4,8 @@
   import { appStore } from "../../lib/stores/app.svelte";
   import Badge from "../Badge.svelte";
   import Field from "../Field.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import Card from "../ui/Card.svelte";
 
   interface RegistryResultItem {
     name?: string;
@@ -153,14 +155,14 @@
     {#if searching}
       <div class="text-[12px] text-text-soft">Searching skills.sh…</div>
     {:else if searchError}
-      <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text">{searchError}</div>
+      <AlertBanner variant="danger" role="alert">{searchError}</AlertBanner>
     {:else if hasSearched && results.length === 0}
       <div class="text-[12px] text-text-soft">No skills matched that query.</div>
     {:else}
       {#each results as item (item.install_spec || item.skill_id || item.name || "")}
         {@const spec = item.install_spec || item.source || ""}
         {@const safeUrl = sanitizeHttpUrl(item.url)}
-        <article class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3">
+        <Card as="article">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
             <div class="flex flex-wrap items-center gap-1.5">
               <strong>{item.name || item.skill_id || ""}</strong>
@@ -186,7 +188,7 @@
               Install
             </button>
           </div>
-        </article>
+        </Card>
       {/each}
     {/if}
   </div>

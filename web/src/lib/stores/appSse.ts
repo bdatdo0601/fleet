@@ -4,8 +4,9 @@ import {
   getStringProp,
   isNumber,
   type JsonObject,
-  parseJsonObject,
+  readJsonObject,
   readString,
+  safeParseJsonObject,
 } from '../decode';
 import type { OverviewData } from '../types';
 import { showBrowserAlert } from './appPush';
@@ -54,8 +55,8 @@ function handleOutboxSSE(host: SseHostCallbacks, payload: JsonObject) {
       title,
       body,
       channelID: ch,
-      onNavigate: (hash) => host.navigate(hash),
-      onError: (msg) => host.onNonFatalError(msg),
+      onNavigate: host.navigate,
+      onError: host.onNonFatalError,
     });
   }
 }
@@ -82,8 +83,8 @@ function notifyApprovalNeeded(
       title: `Approval needed (#${ch})`,
       body: summary || toolName,
       channelID: ch,
-      onNavigate: (hash) => host.navigate(hash),
-      onError: (msg) => host.onNonFatalError(msg),
+      onNavigate: host.navigate,
+      onError: host.onNonFatalError,
     });
 
     return;
@@ -241,21 +242,15 @@ export interface AssistantSseClient {
 }
 
 function parseSseEventPayload(ev: Event) {
-  let payload: JsonObject = {};
-
   if (ev instanceof MessageEvent) {
     const rawData = readString(ev.data);
 
     if (rawData) {
-      try {
-        payload = parseJsonObject(rawData) ?? {};
-      } catch {
-        payload = {};
-      }
+      return safeParseJsonObject(rawData) ?? {};
     }
   }
 
-  return payload;
+  return {} satisfies JsonObject;
 }
 
 export function createBackoffEventSource(opts: BackoffEventSourceOptions) {
@@ -412,7 +407,7 @@ export function createAssistantSseClient(host: SseHostCallbacks) {
   return createBackoffEventSource({
     url: '/v1/assistant/stream',
     eventTypes: SSE_EVENT_TYPES,
-    canConnect: () => host.getIsAdmin(),
+    canConnect: host.getIsAdmin,
     onStatus: (status) => {
       host.setSseStatus(status);
 
@@ -426,54 +421,59 @@ export function createAssistantSseClient(host: SseHostCallbacks) {
   });
 }
 
-export function connectAssistantSSE(
-  currentES: EventSource | null,
-  host: SseHostCallbacks,
-  onClearES: () => void
+export function subscribeFleetSSE(
+  types: readonly string[],
+  onMatch: (detail: JsonObject) => void,
+  debounceMs = 0
 ) {
-  if (typeof EventSource === 'undefined') {
-    return currentES;
+  if (typeof window === 'undefined') {
+    return () => undefined;
   }
 
-  if (!host.getIsAdmin()) {
-    if (currentES) {
-      currentES.close();
+  const wanted = new Set(types);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const onSSE = (ev: Event) => {
+    if (!(ev instanceof CustomEvent)) {
+      return;
     }
 
-    host.setSseStatus('disconnected');
+    const detail = readJsonObject(ev.detail);
 
-    return null;
-  }
-
-  if (currentES) {
-    if (currentES.readyState !== EventSource.CLOSED) {
-      return currentES;
+    if (!detail) {
+      return;
     }
 
-    currentES.close();
-  }
+    const evType = getStringProp(detail, 'type');
 
-  host.setSseStatus('connecting');
-  const es = new EventSource('/v1/assistant/stream');
-  es.onerror = () => {
-    if (es.readyState === EventSource.CLOSED) {
-      es.close();
-      onClearES();
-      host.setSseStatus('disconnected');
-      host.dispatchSSE('status', { status: 'disconnected' });
+    if (!(evType && wanted.has(evType))) {
+      return;
+    }
+
+    if (debounceMs > 0) {
+      if (timer) {
+        clearTimeout(timer);
+      }
+
+      timer = setTimeout(() => {
+        timer = null;
+        onMatch(detail);
+      }, debounceMs);
 
       return;
     }
 
-    host.setSseStatus('reconnecting');
-    host.dispatchSSE('status', { status: 'reconnecting' });
+    onMatch(detail);
   };
 
-  for (const evType of SSE_EVENT_TYPES) {
-    es.addEventListener(evType, (ev: Event) => {
-      handleSSEFrame(host, evType, parseSseEventPayload(ev));
-    });
-  }
+  window.addEventListener('fleet-sse', onSSE);
 
-  return es;
+  return () => {
+    window.removeEventListener('fleet-sse', onSSE);
+
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
 }

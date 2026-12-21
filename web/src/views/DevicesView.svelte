@@ -9,19 +9,17 @@
   import Section from "../components/Section.svelte";
   import AlertBanner from "../components/ui/AlertBanner.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
+  import FilterChips from "../components/ui/FilterChips.svelte";
   import {
-    type DeviceRecord,
-    type ExtendedOverviewData,
     expectedClientVersion,
     filterDevices,
     type RevocationRecord,
   } from "../lib/adminViews";
-  import { api, daysUntil, relTime, shortDate } from "../lib/api";
-import { reconcileKeyedArray } from "../lib/reconcile";
+  import { api, createAbortScope, daysUntil, relTime, shortDate } from "../lib/api";
+  import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
-  import type { NavContext } from "../lib/types";
+  import type { DeviceRecord, NavContext } from "../lib/types";
   import {
-    chipCls,
     TABLE_CLS,
     TABLE_TD_CLS,
     TABLE_TH_CLS,
@@ -47,10 +45,15 @@ import { reconcileKeyedArray } from "../lib/reconcile";
   let loading = $state(true);
   let loadError = $state("");
 
-  // WARNING: /v1/overview returns ExtendedOverviewData fields when overview is present.
-  const ov = $derived(appStore.overview as ExtendedOverviewData | null);
+  const ov = $derived(appStore.overview);
   const expectedVer = $derived(expectedClientVersion(ov));
   const filteredDevices = $derived(filterDevices(allDevices, statusFilter, query));
+
+  const statusChips: readonly { id: "all" | "active" | "revoked"; label: string }[] = [
+    { id: "all", label: "All" },
+    { id: "active", label: "Active" },
+    { id: "revoked", label: "Revoked" },
+  ];
 
   function doRefresh() {
     if (ctx?.refresh) {
@@ -112,26 +115,13 @@ import { reconcileKeyedArray } from "../lib/reconcile";
       return;
     }
 
-    const ac = new AbortController();
-    const externalSig = ctx?.signal;
-    const onExternalAbort = () => ac.abort();
+    const scope = createAbortScope(ctx?.signal);
 
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-
-        return;
-      }
-
-      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    if (!scope.signal.aborted) {
+      void loadDevicesData(scope.signal);
     }
 
-    void loadDevicesData(ac.signal);
-
-    return () => {
-      ac.abort();
-      externalSig?.removeEventListener("abort", onExternalAbort);
-    };
+    return scope.dispose;
   });
 
   function openApproveMac() {
@@ -236,19 +226,14 @@ import { reconcileKeyedArray } from "../lib/reconcile";
 
   <Section title="Registered Devices">
     <div class="flex flex-wrap items-center gap-2 mb-3">
-      <div class="flex flex-wrap gap-1.5 items-center">
-        {#each ["all", "active", "revoked"] as const as st (st)}
-          <button
-            type="button"
-            class={`${chipCls(statusFilter === st)} min-h-[34px] max-md:min-h-[38px]`}
-            aria-pressed={statusFilter === st}
-            data-status={st}
-            onclick={() => (statusFilter = st)}
-          >
-            {st === "all" ? "All" : st === "active" ? "Active" : "Revoked"}
-          </button>
-        {/each}
-      </div>
+      <FilterChips
+        items={statusChips}
+        active={statusFilter}
+        ariaLabel="Filter devices by status"
+        onSelect={(st) => {
+          statusFilter = st;
+        }}
+      />
       <div class="flex-auto"></div>
       <input
         type="search"
@@ -293,8 +278,8 @@ import { reconcileKeyedArray } from "../lib/reconcile";
 
                 <td data-label="Network" class={TABLE_TD_CLS}>
                   <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
-                    <CopyButton text={d.ip} label={d.ip} />
-                    {#if d.kind !== "mobile"}
+                    <CopyButton text={d.ip || ""} label={d.ip || "-"} />
+                    {#if d.kind !== "mobile" && d.ip}
                       <CopyButton text={`ssh ${d.ip}`} label="ssh" />
                     {/if}
                   </div>
@@ -303,7 +288,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
                 <td data-label="Access" class={TABLE_TD_CLS}>
                   <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                     <Badge
-                      text={d.group}
+                      text={d.group || "-"}
                       variant={d.group === "admin" || d.group === "lighthouse" ? "info" : "neutral"}
                     />
                     <Badge

@@ -8,6 +8,7 @@
     approvalDecisionToast,
     formatApprovalArgs,
     formatUntrustedEventsSummary,
+    isHostOrWebOnlyApproval,
     parseHostExecApprovalDetails,
   } from "../../lib/chat/messages";
   import { shortModelName } from "../../lib/chat/stream";
@@ -17,12 +18,12 @@
     getStringProp,
     isJsonObject,
     isString,
-    parseJsonObject,
     readErrorMessage,
     readJsonObject,
     readNumber,
-  } from '../../lib/decode';
-  import { appStore } from '../../lib/stores/app.svelte';
+    safeParseJsonObject,
+  } from "../../lib/decode";
+  import { appStore } from "../../lib/stores/app.svelte";
   import type { ApprovalRecord } from "../../lib/types";
   import Badge from "../Badge.svelte";
   import HITLScorecardBadge from "../inbox/HITLScorecardBadge.svelte";
@@ -73,16 +74,16 @@
   let trustElicitationEvent = $state(false);
   const deciding = $derived(Boolean(isDeciding) || localDeciding);
 
-  function safeParseJsonObject(raw: string | undefined) {
-    try {
-      return parseJsonObject(raw || '{}');
-    } catch {
-      return null;
-    }
-  }
+  const CARD_BASE_CLS =
+    "mt-0 px-[15px] py-[13px] rounded-[14px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] border-l-[3.5px] shadow-card min-w-0 max-w-full w-full wrap-anywhere break-words flex flex-col gap-2 [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]";
+
+  const META_LINE_CLS = "text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]";
+
+  const ACTIONS_ROW_CLS =
+    "flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere";
 
   function decodeElicitationArgs(raw: string | undefined) {
-    const obj = safeParseJsonObject(raw);
+    const obj = safeParseJsonObject(raw || "{}");
 
     if (!obj) {
       return {} satisfies ElicitationArgs;
@@ -90,56 +91,62 @@
 
     const options: ElicitationOption[] = [];
 
-    for (const item of getArrayProp(obj, 'options')) {
+    for (const item of getArrayProp(obj, "options")) {
       if (isJsonObject(item)) {
         options.push({
-          value: getStringProp(item, 'value'),
-          label: getStringProp(item, 'label'),
+          value: getStringProp(item, "value"),
+          label: getStringProp(item, "label"),
         });
       }
     }
 
     return {
-      server_name: getStringProp(obj, 'server_name'),
-      remote_tool: getStringProp(obj, 'remote_tool'),
-      title: getStringProp(obj, 'title'),
-      message: getStringProp(obj, 'message'),
+      server_name: getStringProp(obj, "server_name"),
+      remote_tool: getStringProp(obj, "remote_tool"),
+      title: getStringProp(obj, "title"),
+      message: getStringProp(obj, "message"),
       options,
     } satisfies ElicitationArgs;
   }
 
   function decodeEscalationArgs(raw: string | undefined) {
-    const obj = safeParseJsonObject(raw);
+    const obj = safeParseJsonObject(raw || "{}");
 
     if (!obj) {
       return {} satisfies EscalationArgs;
     }
 
     return {
-      frontier_model: getStringProp(obj, 'frontier_model'),
-      fallback_model: getStringProp(obj, 'fallback_model'),
-      topic_hint: getStringProp(obj, 'topic_hint'),
-      grant_max_turns: getNumberProp(obj, 'grant_max_turns'),
-      grant_max_cost: getNumberProp(obj, 'grant_max_cost'),
-      daily_spend_usd: getNumberProp(obj, 'daily_spend_usd'),
+      frontier_model: getStringProp(obj, "frontier_model"),
+      fallback_model: getStringProp(obj, "fallback_model"),
+      topic_hint: getStringProp(obj, "topic_hint"),
+      grant_max_turns: getNumberProp(obj, "grant_max_turns"),
+      grant_max_cost: getNumberProp(obj, "grant_max_cost"),
+      daily_spend_usd: getNumberProp(obj, "daily_spend_usd"),
     } satisfies EscalationArgs;
   }
 
-  const isEscalation = $derived(approval.tool_name === 'frontier_escalation');
-  const isElicitation = $derived(approval.tool_name === 'mcp_elicitation');
+  const isEscalation = $derived(approval.tool_name === "frontier_escalation");
+  const isElicitation = $derived(approval.tool_name === "mcp_elicitation");
 
-  const statusStr = $derived(
-    isString(approval.status) && approval.status ? approval.status : 'pending'
+  const cardToneCls = $derived(
+    isElicitation || isEscalation
+      ? "border-l-accent bg-[color-mix(in_srgb,var(--accent-soft)_18%,var(--surface))]"
+      : "border-l-warn-text bg-[color-mix(in_srgb,var(--warn-bg)_18%,var(--surface))]",
   );
 
-  const isPending = $derived(statusStr === 'pending');
+  const statusStr = $derived(
+    isString(approval.status) && approval.status ? approval.status : "pending",
+  );
+
+  const isPending = $derived(statusStr === "pending");
 
   const elicArgs = $derived<ElicitationArgs>(
-    isElicitation ? decodeElicitationArgs(approval.args_json) : {}
+    isElicitation ? decodeElicitationArgs(approval.args_json) : {},
   );
 
   const escArgs = $derived<EscalationArgs>(
-    isEscalation ? decodeEscalationArgs(approval.args_json) : {}
+    isEscalation ? decodeEscalationArgs(approval.args_json) : {},
   );
 
   const elicitationOptions = $derived.by(() => {
@@ -214,17 +221,7 @@
   );
 
   const formattedArgs = $derived(formatApprovalArgs(approval.tool_name, approval.args_json));
-
-  const isOnceOnly = $derived(
-    approval.risk_level === "host_exec" ||
-      approval.risk_level === "host_acl_grant" ||
-      approval.risk_level === "host_write" ||
-      approval.risk_level === "lighthouse_spawn" ||
-      approval.tool_name === "host_exec" ||
-      approval.tool_name === "host_request_path_access" ||
-      Boolean(approval.web_only) ||
-      Boolean(approval.untrusted_turn),
-  );
+  const isOnceOnly = $derived(isHostOrWebOnlyApproval(approval) || Boolean(approval.untrusted_turn));
 
   const untrustedSummary = $derived(formatUntrustedEventsSummary(approval.untrusted_events));
   const untrustedTrustActions = $derived(buildUntrustedEventTrustActions(approval));
@@ -237,7 +234,7 @@
       title: act.title,
       onSelect: () =>
         decide(act.decision, act.scope, Boolean(act.trustEvent), act.trustEventScope),
-    }))
+    })),
   );
 
   const scopeApproveMenuItems = $derived.by(() => {
@@ -292,10 +289,10 @@
   }
 
   async function decide(
-    decision: 'approve' | 'deny',
-    scope = '',
+    decision: "approve" | "deny",
+    scope = "",
     trustEvent = false,
-    trustEventScope?: 'actor' | 'category'
+    trustEventScope?: "actor" | "category",
   ) {
     if (deciding) {
       return;
@@ -307,34 +304,54 @@
     try {
       const body = buildApprovalDecidePayload(decision, scope, trustEvent, trustEventScope);
 
-      await api('POST', `/v1/assistant/approvals/${encodeURIComponent(approval.id)}/decide`, body);
+      await api("POST", `/v1/assistant/approvals/${encodeURIComponent(approval.id)}/decide`, body);
       const msg = approvalDecisionToast(approval, decision, scope, trustEvent, trustEventScope);
-      await finishDecided(msg, decision === 'approve' ? 'ok' : 'info');
+      await finishDecided(msg, decision === "approve" ? "ok" : "info");
     } catch (err) {
       onDecideCancel?.(approval.id);
       const errObj = readJsonObject(err);
       const status = err instanceof ApiError ? err.status : readNumber(errObj?.status, 0);
 
       if (status === 409) {
-        await finishDecided('Approval already decided', 'info');
+        await finishDecided("Approval already decided", "info");
 
         return;
       }
 
       localDeciding = false;
-      const msg = readErrorMessage(err, 'Failed to decide approval');
-      appStore.toast(msg, 'error');
+      appStore.toast(readErrorMessage(err, "Failed to decide approval"), "error");
     }
   }
 </script>
 
-{#if isElicitation}
-  <div
-    class="mt-0 px-[15px] py-[13px] rounded-[14px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] border-l-[3.5px] border-l-accent bg-[color-mix(in_srgb,var(--accent-soft)_18%,var(--surface))] shadow-card min-w-0 max-w-full w-full wrap-anywhere break-words flex flex-col gap-2 [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
-  >
+{#snippet hitlContext()}
+  {#if approval.untrusted_turn && untrustedSummary}
+    <div class={META_LINE_CLS}>Triggered by untrusted event: {untrustedSummary}</div>
+  {/if}
+  {#if approval.hitl_reason}
+    <div class={META_LINE_CLS}>
+      Why flagged: {approval.hitl_reason}{approval.hitl_rule ? ` (${approval.hitl_rule})` : ""}
+    </div>
+  {/if}
+  {#if approval.hitl_scorecard}
+    <HITLScorecardBadge scorecard={approval.hitl_scorecard} />
+  {/if}
+{/snippet}
+
+{#snippet decidedStatus()}
+  <div class="self-start">
+    <Badge
+      text={statusStr}
+      variant={statusStr === "executed" || statusStr === "approved" ? "ok" : "danger"}
+    />
+  </div>
+{/snippet}
+
+<div class={`${CARD_BASE_CLS} ${cardToneCls}`}>
+  {#if isElicitation}
     <div class="flex items-start gap-2 min-w-0 [&>.badge]:flex-none [&>.badge]:mt-0.5">
       <Badge
-        text={String(elicArgs.server_name || approval.mcp_server || 'mcp')}
+        text={String(elicArgs.server_name || approval.mcp_server || "mcp")}
         variant="info"
       />
       <Badge text={String(elicArgs.remote_tool || "confirm")} variant="warn" />
@@ -345,31 +362,14 @@
         {elicArgs.title || approval.summary || "Confirm MCP action"}
       </strong>
     </div>
-    {#if approval.untrusted_turn && untrustedSummary}
-      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
-        Triggered by untrusted event: {untrustedSummary}
-      </div>
-    {/if}
-    {#if approval.hitl_reason}
-      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
-        Why flagged: {approval.hitl_reason}{approval.hitl_rule ? ` (${approval.hitl_rule})` : ""}
-      </div>
-    {/if}
-    {#if approval.hitl_scorecard}
-      <HITLScorecardBadge scorecard={approval.hitl_scorecard} />
-    {/if}
+    {@render hitlContext()}
     {#if elicArgs.message}
       <div class="text-xs min-w-0 wrap-anywhere break-words leading-[1.4]">
         <ChatMarkdown content={String(elicArgs.message)} />
       </div>
     {/if}
     {#if !isPending}
-      <div class="self-start">
-        <Badge
-          text={statusStr}
-          variant={statusStr === "executed" || statusStr === "approved" ? "ok" : "danger"}
-        />
-      </div>
+      {@render decidedStatus()}
     {:else}
       {#if untrustedTrustActions.length > 0}
         <label class="inline-flex items-center gap-1.5 text-xs text-text-muted cursor-pointer">
@@ -377,9 +377,7 @@
           <span>Trust triggering event ({untrustedSummary})</span>
         </label>
       {/if}
-      <div
-        class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
-      >
+      <div class={ACTIONS_ROW_CLS}>
         {#each elicitationOptions as opt}
           <button
             type="button"
@@ -398,31 +396,18 @@
         {/each}
       </div>
     {/if}
-  </div>
-{:else if isEscalation}
-  <div
-    class="mt-0 px-[15px] py-[13px] rounded-[14px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] border-l-[3.5px] border-l-accent bg-[color-mix(in_srgb,var(--accent-soft)_18%,var(--surface))] shadow-card min-w-0 max-w-full w-full wrap-anywhere break-words flex flex-col gap-2 [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
-  >
+  {:else if isEscalation}
     <div class="flex items-start gap-2 min-w-0 [&>.badge]:flex-none [&>.badge]:mt-0.5">
       <Badge text="frontier" variant="warn" />
       <strong class="flex-1 min-w-0 wrap-anywhere break-words leading-[1.35]">
         {approval.summary || `Use ${shortFrontier} for this request?`}
       </strong>
     </div>
-    <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
-      {escalationMeta}
-    </div>
+    <div class={META_LINE_CLS}>{escalationMeta}</div>
     {#if !isPending}
-      <div class="self-start">
-        <Badge
-          text={statusStr}
-          variant={statusStr === "executed" || statusStr === "approved" ? "ok" : "danger"}
-        />
-      </div>
+      {@render decidedStatus()}
     {:else}
-      <div
-        class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
-      >
+      <div class={ACTIONS_ROW_CLS}>
         <ActionSplitButton
           label={`Use ${shortFrontier} (this topic)`}
           variant="primary"
@@ -440,11 +425,7 @@
         </button>
       </div>
     {/if}
-  </div>
-{:else}
-  <div
-    class="mt-0 px-[15px] py-[13px] rounded-[14px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] border-l-[3.5px] border-l-warn-text bg-[color-mix(in_srgb,var(--warn-bg)_18%,var(--surface))] shadow-card min-w-0 max-w-full w-full wrap-anywhere break-words flex flex-col gap-2 [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
-  >
+  {:else}
     <div class="flex items-start gap-2 min-w-0 [&>.badge]:flex-none [&>.badge]:mt-0.5">
       <Badge text={approval.risk_level || "approval"} variant="warn" />
       {#if approval.untrusted_turn}
@@ -455,85 +436,42 @@
       </strong>
     </div>
     {#if hostMetaLine}
-      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
-        {hostMetaLine}
-      </div>
+      <div class={META_LINE_CLS}>{hostMetaLine}</div>
     {/if}
-    {#if approval.untrusted_turn && untrustedSummary}
-      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
-        Triggered by untrusted event: {untrustedSummary}
-      </div>
-    {/if}
-    {#if approval.hitl_reason}
-      <div class="text-xs text-text-soft min-w-0 wrap-anywhere break-words leading-[1.4]">
-        Why flagged: {approval.hitl_reason}{approval.hitl_rule ? ` (${approval.hitl_rule})` : ""}
-      </div>
-    {/if}
-    {#if approval.hitl_scorecard}
-      <HITLScorecardBadge scorecard={approval.hitl_scorecard} />
-    {/if}
+    {@render hitlContext()}
     <pre
       class="font-mono text-xs leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 whitespace-pre-wrap wrap-anywhere break-words overflow-auto min-w-0 max-w-full w-full max-h-[220px] m-0 [&_code]:wrap-anywhere [&_code]:break-words"
     ><code>{formattedArgs}</code></pre>
     {#if !isPending}
-      <div class="self-start">
-        <Badge
-          text={statusStr}
-          variant={statusStr === "executed" || statusStr === "approved" ? "ok" : "danger"}
-        />
-      </div>
-    {:else if approval.risk_level === "hitl_policy"}
-      <div
-        class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
-      >
-        <button
-          type="button"
-          class="btn btn-sm btn-primary"
-          disabled={deciding}
-          onclick={() => void decide("approve", "once")}
-        >
-          Confirm
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm btn-danger"
-          disabled={deciding}
-          onclick={() => void decide("deny")}
-        >
-          Deny
-        </button>
-      </div>
-    {:else if isOnceOnly}
-      <div
-        class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
-      >
-        <ActionSplitButton
-          label="Approve once"
-          variant="primary"
-          disabled={deciding}
-          items={untrustedApproveMenuItems}
-          onPrimary={() => decide("approve", "once")}
-        />
-        <button
-          type="button"
-          class="btn btn-sm btn-danger"
-          disabled={deciding}
-          onclick={() => void decide("deny")}
-        >
-          Deny
-        </button>
-      </div>
+      {@render decidedStatus()}
     {:else}
-      <div
-        class="flex flex-wrap items-center gap-1.5 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere"
-      >
-        <ActionSplitButton
-          label="Approve"
-          variant="primary"
-          disabled={deciding}
-          items={scopeApproveMenuItems}
-          onPrimary={() => decide("approve", "once")}
-        />
+      <div class={ACTIONS_ROW_CLS}>
+        {#if approval.risk_level === "hitl_policy"}
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={deciding}
+            onclick={() => void decide("approve", "once")}
+          >
+            Confirm
+          </button>
+        {:else if isOnceOnly}
+          <ActionSplitButton
+            label="Approve once"
+            variant="primary"
+            disabled={deciding}
+            items={untrustedApproveMenuItems}
+            onPrimary={() => decide("approve", "once")}
+          />
+        {:else}
+          <ActionSplitButton
+            label="Approve"
+            variant="primary"
+            disabled={deciding}
+            items={scopeApproveMenuItems}
+            onPrimary={() => decide("approve", "once")}
+          />
+        {/if}
         <button
           type="button"
           class="btn btn-sm btn-danger"
@@ -544,5 +482,5 @@
         </button>
       </div>
     {/if}
-  </div>
-{/if}
+  {/if}
+</div>

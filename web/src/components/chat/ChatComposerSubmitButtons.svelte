@@ -4,7 +4,6 @@
   import SvgIcon from '../SvgIcon.svelte';
 
   interface Props {
-    isEventsFeed: boolean;
     submitting: boolean;
     submitPhase?: SubmitPhase;
     submitDisabled: boolean;
@@ -18,7 +17,6 @@
   }
 
   let {
-    isEventsFeed,
     submitting,
     submitPhase = 'idle',
     submitDisabled,
@@ -64,7 +62,7 @@
   <button
     type="button"
     class={`${PILL_ACTION_CLS} btn-danger`}
-    disabled={cancellingRun || isEventsFeed}
+    disabled={cancellingRun}
     title="Cancel active run"
     aria-label="Cancel active run"
     onclick={() => void onCancelRun?.()}

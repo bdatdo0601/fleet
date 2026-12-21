@@ -1,69 +1,6 @@
 import { isNumber } from '../decode';
-import type {
-  ChatMessage,
-  ConfirmedMessageEntry,
-  ConfirmedMessagesInput,
-  MessageRenderKeyOptions,
-  ReconcileContainer,
-  ReconcileEntry,
-  ReconcileNode,
-} from './streamTypes';
-import type { TopicRecord } from './topics';
-
-function isArrayOf<T>(value: readonly T[] | null | undefined): value is readonly T[] {
-  return Array.isArray(value);
-}
-
-/**
- * Reconcile message DOM nodes in exact array order while preserving unchanged nodes.
- */
-export function reconcileMessageNodes<T, NodeT extends ReconcileNode>(
-  container: ReconcileContainer<NoInfer<NodeT>>,
-  renderedMap: Map<string, ReconcileEntry<NoInfer<NodeT>>>,
-  items: readonly T[],
-  getId: (item: T, index: number) => string,
-  getKey: (item: T) => string,
-  buildNode: (item: T, index: number) => NodeT
-) {
-  const nextIds = new Set<string>();
-
-  for (let i = 0; i < items.length; i++) {
-    nextIds.add(getId(items[i], i));
-  }
-
-  for (const [id, entry] of renderedMap) {
-    if (!nextIds.has(id)) {
-      entry.node.remove();
-      renderedMap.delete(id);
-    }
-  }
-
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const id = getId(item, i);
-    const key = getKey(item);
-    const existing = renderedMap.get(id);
-    let node: NodeT;
-
-    if (existing && existing.key === key) {
-      node = existing.node;
-    } else {
-      node = buildNode(item, i);
-
-      if (existing?.node && existing.node.parentNode === container) {
-        container.replaceChild(node, existing.node);
-      }
-
-      renderedMap.set(id, { node, key });
-    }
-
-    const curAtIndex = container.children[i] ?? null;
-
-    if (curAtIndex !== node) {
-      container.insertBefore(node, curAtIndex);
-    }
-  }
-}
+import type { ChatMessage } from '../types';
+import type { ConfirmedMessageEntry, ConfirmedMessagesInput } from './streamTypes';
 
 /**
  * Compute stable DOM/Svelte keyed-each identifier for a chat message.
@@ -73,54 +10,7 @@ export function messageDOMKey(m: ChatMessage | null | undefined, i: number) {
     return `client:${m._clientID}`;
   }
 
-  if (m && m.id !== undefined) {
-    return `id:${m.id}`;
-  }
-
-  return `idx:${i}`;
-}
-
-function formatTopicRenderSignature(top: TopicRecord | null | undefined) {
-  if (!top) {
-    return '';
-  }
-
-  return `${top.title}:${top.attention_state}:${top.status}:${Boolean(top.needs_user)}`;
-}
-
-function formatMessageTokenUsage(m: ChatMessage) {
-  return [
-    m.model || '',
-    m.prompt_tokens || 0,
-    m.cached_tokens || 0,
-    m.completion_tokens || 0,
-    m.cost_usd || 0,
-  ];
-}
-
-/**
- * Compute deterministic render signature for a message bubble given topic/UI state.
- */
-export function messageRenderKey(m: ChatMessage, opts: MessageRenderKeyOptions) {
-  const { topicByID, isEventsFeed, detailVisibility, resolveTopicTone } = opts;
-  const top = m.topic_id ? topicByID.get(m.topic_id) : null;
-  const tone = !isEventsFeed && m.topic_id ? resolveTopicTone(m.topic_id) : -1;
-
-  return JSON.stringify([
-    m.role || '',
-    m.content || '',
-    m.topic_id || '',
-    m.reply_to_id || 0,
-    m.source || '',
-    m.created_at || '',
-    m._sendState || '',
-    m._sendError || '',
-    formatTopicRenderSignature(top),
-    tone,
-    ...formatMessageTokenUsage(m),
-    m.widgets || null,
-    detailVisibility,
-  ]);
+  return m && m.id !== undefined ? `id:${m.id}` : `idx:${i}`;
 }
 
 function normalizeOptimisticMatchContent(raw: string | null | undefined) {
@@ -142,11 +32,7 @@ export function optimisticMatchesServerMessage(opt: ChatMessage, srv: ChatMessag
     return true;
   }
 
-  if (opt._sendState !== 'pending') {
-    return false;
-  }
-
-  if (!isNumber(srv.id) || srv.id <= (opt._afterMaxServerID || 0)) {
+  if (opt._sendState !== 'pending' || !isNumber(srv.id) || srv.id <= (opt._afterMaxServerID || 0)) {
     return false;
   }
 
@@ -170,30 +56,8 @@ export function optimisticMatchesServerMessage(opt: ChatMessage, srv: ChatMessag
   return Boolean(optNorm && optNorm === srvText);
 }
 
-function isConfirmedMessageEntry(
-  item: ConfirmedMessageEntry | ChatMessage
-): item is ConfirmedMessageEntry {
-  return 'msg' in item || 'addedAtLoadSeq' in item;
-}
-
 function unwrapConfirmedMessage(item: ConfirmedMessageEntry | ChatMessage) {
-  if (isConfirmedMessageEntry(item)) {
-    return item.msg ?? null;
-  }
-
-  return item;
-}
-
-function collectConfirmedEntries(confirmedMsgs: ConfirmedMessagesInput) {
-  if (!confirmedMsgs) {
-    return [];
-  }
-
-  if (confirmedMsgs instanceof Map) {
-    return Array.from(confirmedMsgs.values());
-  }
-
-  return isArrayOf(confirmedMsgs) ? confirmedMsgs : [];
+  return 'role' in item ? item : (item.msg ?? null);
 }
 
 function appendConfirmedMessages(
@@ -203,20 +67,26 @@ function appendConfirmedMessages(
   focus: string,
   channel: string
 ) {
+  const entries = !confirmedMsgs
+    ? []
+    : confirmedMsgs instanceof Map
+      ? Array.from(confirmedMsgs.values())
+      : confirmedMsgs;
+
   const extras: ChatMessage[] = [];
 
-  for (const item of collectConfirmedEntries(confirmedMsgs)) {
+  for (const item of entries) {
     const m = unwrapConfirmedMessage(item);
 
-    if (!(m && isNumber(m.id)) || m.id <= 0 || serverIDs.has(m.id)) {
+    if (!(m && isNumber(m.id)) || m.id <= 0) {
       continue;
     }
 
-    if (channel && m.channel_id && m.channel_id !== channel) {
-      continue;
-    }
-
-    if (focus && m.topic_id !== focus) {
+    if (
+      serverIDs.has(m.id) ||
+      (channel && m.channel_id && m.channel_id !== channel) ||
+      (focus && m.topic_id !== focus)
+    ) {
       continue;
     }
 
@@ -234,11 +104,11 @@ function matchesAnyServerMessage(
   matchedServerIDs: Set<number>
 ) {
   for (const srv of base) {
-    if (!isNumber(srv.id) || matchedServerIDs.has(srv.id)) {
-      continue;
-    }
-
-    if (optimisticMatchesServerMessage(opt, srv)) {
+    if (
+      isNumber(srv.id) &&
+      !matchedServerIDs.has(srv.id) &&
+      optimisticMatchesServerMessage(opt, srv)
+    ) {
       matchedServerIDs.add(srv.id);
 
       return true;
@@ -246,37 +116,6 @@ function matchesAnyServerMessage(
   }
 
   return false;
-}
-
-function collectPendingOptimistic(
-  optimisticMsgs: readonly ChatMessage[],
-  base: readonly ChatMessage[],
-  serverIDs: Set<number>,
-  focus: string,
-  channel: string
-) {
-  const matchedServerIDs = new Set<number>();
-  const pendingOrFailed: ChatMessage[] = [];
-
-  for (const opt of optimisticMsgs) {
-    if (channel && opt.channel_id && opt.channel_id !== channel) {
-      continue;
-    }
-
-    if (focus && opt.topic_id !== focus) {
-      continue;
-    }
-
-    if (opt._serverID && serverIDs.has(opt._serverID)) {
-      continue;
-    }
-
-    if (!matchesAnyServerMessage(opt, base, matchedServerIDs)) {
-      pendingOrFailed.push(opt);
-    }
-  }
-
-  return pendingOrFailed;
 }
 
 /**
@@ -291,7 +130,7 @@ export function mergeChatMessages(
 ) {
   const focus = focusedTopicID.trim();
   const channel = activeChannel.trim();
-  const base = isArrayOf(serverMsgs) ? serverMsgs.slice() : [];
+  const base = serverMsgs.slice();
   const serverIDs = new Set<number>();
 
   for (const m of base) {
@@ -302,13 +141,21 @@ export function mergeChatMessages(
 
   appendConfirmedMessages(base, serverIDs, confirmedMsgs, focus, channel);
 
-  const pendingOrFailed = collectPendingOptimistic(
-    isArrayOf(optimisticMsgs) ? optimisticMsgs : [],
-    base,
-    serverIDs,
-    focus,
-    channel
-  );
+  const matchedServerIDs = new Set<number>();
+  const pendingOrFailed: ChatMessage[] = [];
+
+  for (const opt of optimisticMsgs) {
+    if (
+      (channel && opt.channel_id && opt.channel_id !== channel) ||
+      (focus && opt.topic_id !== focus) ||
+      (opt._serverID && serverIDs.has(opt._serverID)) ||
+      matchesAnyServerMessage(opt, base, matchedServerIDs)
+    ) {
+      continue;
+    }
+
+    pendingOrFailed.push(opt);
+  }
 
   return [...base, ...pendingOrFailed];
 }

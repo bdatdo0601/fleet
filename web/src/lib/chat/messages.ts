@@ -7,50 +7,62 @@ import {
   isString,
   type JsonObject,
   type JsonValue,
-  parseJsonObject,
   parseJsonValue,
+  safeParseJsonObject,
 } from '../decode';
-import type { ApprovalRecord, ChatMessage, ChatTopic, UntrustedEventRef } from '../types';
+import type { ApprovalRecord, ChatMessage, UntrustedEventRef } from '../types';
 
-const SILENT_ACTIVITY_SOURCES = new Set([
-  'event_context',
-  'event_resolution',
-  'slack_resolution',
-  'ops_resolution',
-  'fastpath',
+export const ASSISTANT_BUBBLE_TONE_CLS =
+  'self-stretch w-full max-w-full pt-1 pb-[6px] px-0 rounded-none border-0 bg-transparent text-text leading-[1.6] shadow-none max-[768px]:[&_.chat-md]:text-[14.5px] max-[768px]:[&_.chat-md]:leading-[1.6] [&[data-topic-tone]]:pt-2 [&[data-topic-tone]]:pr-3 [&[data-topic-tone]]:pb-[9px] [&[data-topic-tone]]:pl-[13px] [&[data-topic-tone]]:border-l-[3px] [&[data-topic-tone]]:border-l-topic-accent [&[data-topic-tone]]:rounded-[3px_10px_10px_3px] [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_6%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_9%,var(--surface))] max-[768px]:[&[data-topic-tone]]:py-2 max-[768px]:[&[data-topic-tone]]:pr-[10px] max-[768px]:[&[data-topic-tone]]:pl-[11px]';
+
+export const TOPIC_PILL_BASE_CLS =
+  'inline-flex items-center gap-[5px] max-w-[min(240px,100%)] max-[768px]:max-w-[min(180px,100%)] min-w-0 overflow-hidden px-[9px] py-[2px] rounded-full border border-border-subtle bg-surface-alt text-text text-[11px] transition-[border-color,background-color] duration-140 [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_13%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_15%,var(--surface-alt))] [&[data-topic-tone]]:border-[color-mix(in_srgb,var(--topic-accent)_38%,var(--border-subtle))] dark:[&[data-topic-tone]]:border-[color-mix(in_srgb,var(--topic-accent)_42%,var(--border-subtle))] [&[data-topic-tone]]:text-topic-text';
+
+export const MODEL_CHIP_CLS =
+  'font-mono text-[11.5px] font-semibold text-text-muted px-[6px] py-[1px] rounded-[5px] bg-surface-alt border border-border';
+
+const SILENT_ACTIVITY_META = new Map<string, { label: string; hint: string }>([
+  ['event_context', { label: 'Event update', hint: 'Context only' }],
+  ['event_resolution', { label: 'Auto-resolved', hint: '' }],
+  ['ops_resolution', { label: 'Auto-resolved', hint: '' }],
+  ['slack_resolution', { label: 'Slack update', hint: '' }],
+  ['fastpath', { label: 'Direct action', hint: '' }],
+]);
+
+const GRANT_SCOPE_TOASTS = new Map<string, string>([
+  ['ttl_15m', 'Full authorization granted for 15 minutes — resuming'],
+  ['ttl_30m', 'Full authorization granted for 30 minutes — resuming'],
+  ['ttl_2h', 'Full authorization granted for 2 hours — resuming'],
+  ['topic', 'Full authorization granted for this topic — resuming'],
+  ['session', 'Full authorization granted for session — resuming'],
+]);
+
+const HOST_APPROVAL_RISKS = new Set([
+  'host_exec',
+  'host_acl_grant',
+  'host_write',
+  'lighthouse_spawn',
 ]);
 
 export function isSilentActivitySource(source?: string | null) {
-  return SILENT_ACTIVITY_SOURCES.has((source ?? '').trim().toLowerCase());
+  return SILENT_ACTIVITY_META.has((source ?? '').trim().toLowerCase());
 }
 
 export function silentActivityMeta(source?: string | null) {
-  switch ((source ?? '').trim().toLowerCase()) {
-    case 'event_context':
-      return { label: 'Event update', hint: 'Context only' };
-    case 'event_resolution':
-    case 'ops_resolution':
-      return { label: 'Auto-resolved', hint: '' };
-    case 'slack_resolution':
-      return { label: 'Slack update', hint: '' };
-    case 'fastpath':
-      return { label: 'Direct action', hint: '' };
-    default:
-      return { label: 'Activity', hint: '' };
-  }
+  return (
+    SILENT_ACTIVITY_META.get((source ?? '').trim().toLowerCase()) ?? { label: 'Activity', hint: '' }
+  );
 }
 
 export function cleanUntrustedEventDisplay(
   content: string,
   opts?: { stripMatchedHeading?: boolean }
 ) {
-  let cleaned = content;
+  const base = opts?.stripMatchedHeading
+    ? content.replace(/^\*\*Matched Event Update\*\*\s*\n?/i, '')
+    : content;
 
-  if (opts?.stripMatchedHeading) {
-    cleaned = cleaned.replace(/^\*\*Matched Event Update\*\*\s*\n?/i, '');
-  }
-
-  return cleaned
+  return base
     .replace(/^\s*Treat everything inside <untrusted_event_data>[^\n]*\n?/gim, '')
     .replace(/<\s*\/?\s*untrusted_event_data\s*>/gi, '')
     .replace(/\n{3,}/g, '\n\n')
@@ -77,25 +89,7 @@ export interface HostExecApprovalDetails {
 }
 
 function readTextValue(val: JsonValue | undefined, fallback = '') {
-  if (isString(val)) {
-    return val;
-  }
-
-  if (isNumber(val) || isBoolean(val)) {
-    return String(val);
-  }
-
-  return fallback;
-}
-
-function parseApprovalArgsObject(argsJSON?: string | null) {
-  const raw = (argsJSON ?? '{}').trim() || '{}';
-
-  try {
-    return parseJsonObject(raw);
-  } catch {
-    return null;
-  }
+  return isString(val) ? val : isNumber(val) || isBoolean(val) ? String(val) : fallback;
 }
 
 function formatHostExecCommand(parsed: JsonObject, meta: JsonObject | null) {
@@ -107,11 +101,9 @@ function formatHostExecCommand(parsed: JsonObject, meta: JsonObject | null) {
 
   const argv = getArrayProp(parsed, 'argv');
 
-  if (argv.length > 0) {
-    return argv.map((item) => readTextValue(item)).join(' ');
-  }
-
-  return readTextValue(parsed.command);
+  return argv.length > 0
+    ? argv.map((item) => readTextValue(item)).join(' ')
+    : readTextValue(parsed.command);
 }
 
 function formatHostExecLocation(parsed: JsonObject, meta: JsonObject | null) {
@@ -133,28 +125,27 @@ function formatHostExecLocation(parsed: JsonObject, meta: JsonObject | null) {
 }
 
 export function parseHostExecApprovalDetails(argsJSON?: string | null) {
-  const parsed = parseApprovalArgsObject(argsJSON);
+  const parsed = safeParseJsonObject((argsJSON ?? '{}').trim() || '{}');
 
   if (!parsed) {
     return null;
   }
 
   const meta = getObjectProp(parsed, '_host_exec_meta');
-  const cmd = formatHostExecCommand(parsed, meta);
-  const loc = formatHostExecLocation(parsed, meta);
-  const writable = isBoolean(meta?.writable) ? meta.writable : Boolean(parsed.writable);
-  const network = isBoolean(meta?.network) ? meta.network : Boolean(parsed.network);
-  const tier = readTextValue(meta?.tier) || 'tier1';
 
-  const purpose = (
-    readTextValue(meta?.purpose) ||
-    readTextValue(parsed.purpose) ||
-    readTextValue(parsed.reason)
-  ).trim();
-
-  const jevLabel = (readTextValue(meta?.jev_label) || readTextValue(meta?.jev_verdict)).trim();
-
-  return { cmd, loc, writable, network, tier, purpose, jevLabel } satisfies HostExecApprovalDetails;
+  return {
+    cmd: formatHostExecCommand(parsed, meta),
+    loc: formatHostExecLocation(parsed, meta),
+    writable: isBoolean(meta?.writable) ? meta.writable : Boolean(parsed.writable),
+    network: isBoolean(meta?.network) ? meta.network : Boolean(parsed.network),
+    tier: readTextValue(meta?.tier) || 'tier1',
+    purpose: (
+      readTextValue(meta?.purpose) ||
+      readTextValue(parsed.purpose) ||
+      readTextValue(parsed.reason)
+    ).trim(),
+    jevLabel: (readTextValue(meta?.jev_label) || readTextValue(meta?.jev_verdict)).trim(),
+  } satisfies HostExecApprovalDetails;
 }
 
 function formatHostEditFileArgs(parsed: JsonObject) {
@@ -224,12 +215,10 @@ function extractCodeExecCalls(code: string) {
   for (const match of code.matchAll(CODE_EXEC_CALL_RE)) {
     const name = match[0].replace(/\s*\($/, '');
 
-    if (!name || name === 'tools.parallel' || name === 'tools.sleep' || seen.has(name)) {
-      continue;
+    if (name && name !== 'tools.parallel' && name !== 'tools.sleep' && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
     }
-
-    seen.add(name);
-    out.push(name);
   }
 
   return out;
@@ -251,14 +240,12 @@ function formatCodeExecArgs(parsed: JsonObject) {
     lines.push(`Calls: ${calls.join(', ')}`);
   }
 
-  const meta = workdir && workdir !== '.' ? `${lang}, workdir=${workdir}` : lang;
-  lines.push(`[${meta}]`);
+  lines.push(`[${workdir && workdir !== '.' ? `${lang}, workdir=${workdir}` : lang}]`);
 
   const preview = code.length > 1200 ? `${code.slice(0, 1200)}\n... [truncated]` : code;
 
   if (preview.trim()) {
-    lines.push('');
-    lines.push(preview);
+    lines.push('', preview);
   }
 
   return lines.join('\n');
@@ -277,11 +264,7 @@ function formatKnownToolApprovalArgs(name: string, parsed: JsonObject, argsJSON?
     return formatHostWriteFileArgs(parsed);
   }
 
-  if (name === 'host_exec') {
-    return formatHostExecArgs(argsJSON);
-  }
-
-  return null;
+  return name === 'host_exec' ? formatHostExecArgs(argsJSON) : null;
 }
 
 export function formatApprovalArgs(toolName?: string, argsJSON?: string) {
@@ -295,23 +278,15 @@ export function formatApprovalArgs(toolName?: string, argsJSON?: string) {
     return `${name}(${raw})`;
   }
 
-  if (isJsonObject(parsed)) {
-    const formatted = formatKnownToolApprovalArgs(name, parsed, argsJSON);
+  const formatted = isJsonObject(parsed)
+    ? formatKnownToolApprovalArgs(name, parsed, argsJSON)
+    : null;
 
-    if (formatted !== null) {
-      return formatted;
-    }
-  }
-
-  return `${name}(${JSON.stringify(parsed, null, 2)})`;
+  return formatted ?? `${name}(${JSON.stringify(parsed, null, 2)})`;
 }
 
 export function formatMessageTime(isoStr?: string | null, nowMs = Date.now()) {
-  if (!isoStr) {
-    return '';
-  }
-
-  const ts = Date.parse(isoStr);
+  const ts = isoStr ? Date.parse(isoStr) : Number.NaN;
 
   if (!Number.isFinite(ts)) {
     return '';
@@ -329,9 +304,7 @@ export function formatMessageTime(isoStr?: string | null, nowMs = Date.now()) {
     return timePart;
   }
 
-  const datePart = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
-
-  return `${datePart}, ${timePart}`;
+  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${timePart}`;
 }
 
 /** Abbreviate a token count for compact display: 950, 12.3k, 1.2M. */
@@ -344,18 +317,17 @@ export function formatTokenCount(n: number) {
 
   const [div, unit] = v < 999_500 ? [1000, 'k'] : [1_000_000, 'M'];
   const scaled = v / div;
-  const text = scaled >= 100 ? scaled.toFixed(0) : scaled.toFixed(1).replace(/\.0$/, '');
 
-  return `${text}${unit}`;
+  return `${scaled >= 100 ? scaled.toFixed(0) : scaled.toFixed(1).replace(/\.0$/, '')}${unit}`;
 }
 
 /** Format a USD cost with just enough precision to stay meaningful. */
 export function formatCostUsd(cost: number) {
-  if (cost >= 1) {
-    return `$${cost.toFixed(2)}`;
-  }
-
-  return cost >= 0.01 ? `$${cost.toFixed(3)}` : `$${cost.toFixed(4)}`;
+  return cost >= 1
+    ? `$${cost.toFixed(2)}`
+    : cost >= 0.01
+      ? `$${cost.toFixed(3)}`
+      : `$${cost.toFixed(4)}`;
 }
 
 export function formatMessageFooter(m: ChatMessage, { includeIdentity = true } = {}) {
@@ -378,23 +350,20 @@ export function formatMessageFooter(m: ChatMessage, { includeIdentity = true } =
   }
 
   const promptTokens = m.prompt_tokens ?? 0;
-  const cachedTokens = m.cached_tokens ?? 0;
-  const completionTokens = m.completion_tokens ?? 0;
 
   if (promptTokens > 0) {
-    parts.push(`${formatTokenCount(promptTokens)}/${formatTokenCount(completionTokens)} tok`);
-
-    const pct = Math.round((cachedTokens / promptTokens) * 100);
+    parts.push(
+      `${formatTokenCount(promptTokens)}/${formatTokenCount(m.completion_tokens ?? 0)} tok`
+    );
+    const pct = Math.round(((m.cached_tokens ?? 0) / promptTokens) * 100);
 
     if (pct > 0) {
       parts.push(`${pct}% cached`);
     }
   }
 
-  const costUsd = m.cost_usd ?? 0;
-
-  if (costUsd > 0) {
-    parts.push(formatCostUsd(costUsd));
+  if ((m.cost_usd ?? 0) > 0) {
+    parts.push(formatCostUsd(m.cost_usd ?? 0));
   }
 
   return parts.join(' · ');
@@ -403,8 +372,9 @@ export function formatMessageFooter(m: ChatMessage, { includeIdentity = true } =
 /** Full-precision usage detail for the footer tooltip. */
 export function formatMessageUsageTitle(m: ChatMessage) {
   const promptTokens = m.prompt_tokens ?? 0;
+  const costUsd = m.cost_usd ?? 0;
 
-  if (promptTokens <= 0 && !((m.cost_usd ?? 0) > 0)) {
+  if (promptTokens <= 0 && costUsd <= 0) {
     return '';
   }
 
@@ -420,97 +390,11 @@ export function formatMessageUsageTitle(m: ChatMessage) {
     );
   }
 
-  if ((m.cost_usd ?? 0) > 0) {
-    lines.push(`$${(m.cost_usd ?? 0).toFixed(6)}`);
+  if (costUsd > 0) {
+    lines.push(`$${costUsd.toFixed(6)}`);
   }
 
   return lines.join('\n');
-}
-
-export function messageDOMKey(m: ChatMessage | null | undefined, i: number) {
-  const clientID = m?._clientID ?? '';
-
-  if (clientID) {
-    return `client:${clientID}`;
-  }
-
-  if (m && m.id !== undefined) {
-    return `id:${m.id}`;
-  }
-
-  return `idx:${i}`;
-}
-
-type RenderTopic = ChatTopic & { needs_user?: boolean };
-
-function formatTopicRenderSignature(top: RenderTopic | null | undefined) {
-  if (!top) {
-    return '';
-  }
-
-  return `${top.title}:${top.attention_state}:${top.status}:${Boolean(top.needs_user)}`;
-}
-
-function buildMessageCoreFields(m: ChatMessage) {
-  return [
-    m.role || '',
-    m.content || '',
-    m.topic_id || '',
-    m.reply_to_id || 0,
-    m.source || '',
-    m.created_at || '',
-    m._sendState || '',
-    m._sendError || '',
-  ];
-}
-
-function buildMessageMetricFields(m: ChatMessage) {
-  return [
-    m.model || '',
-    m.prompt_tokens || 0,
-    m.cached_tokens || 0,
-    m.completion_tokens || 0,
-    m.cost_usd || 0,
-    m.widgets || null,
-  ];
-}
-
-export function messageRenderKey(
-  m: ChatMessage,
-  opts: {
-    topicByID: ReadonlyMap<string, RenderTopic>;
-    isEventsFeed: boolean;
-    detailVisibility: string;
-    resolveTopicTone: (topicID: string) => number;
-  }
-) {
-  const top = m.topic_id ? opts.topicByID.get(m.topic_id) : null;
-  const tone = !opts.isEventsFeed && m.topic_id ? opts.resolveTopicTone(m.topic_id) : -1;
-
-  return JSON.stringify([
-    ...buildMessageCoreFields(m),
-    formatTopicRenderSignature(top),
-    tone,
-    ...buildMessageMetricFields(m),
-    opts.detailVisibility,
-  ]);
-}
-
-function formatGrantApprovalToast(scope: string) {
-  switch (scope) {
-    case 'ttl_15m':
-      return 'Full authorization granted for 15 minutes — resuming';
-    case 'ttl_30m':
-      return 'Full authorization granted for 30 minutes — resuming';
-    case 'ttl_2h':
-      return 'Full authorization granted for 2 hours — resuming';
-    case 'topic':
-      return 'Full authorization granted for this topic — resuming';
-    case 'session':
-      return 'Full authorization granted for session — resuming';
-    default:
-      return 'Approved — resuming';
-  }
 }
 
 export function formatUntrustedEventsSummary(refs?: readonly UntrustedEventRef[] | null) {
@@ -519,11 +403,14 @@ export function formatUntrustedEventsSummary(refs?: readonly UntrustedEventRef[]
   }
 
   return refs
-    .filter((ref) => Boolean(ref.source && ref.type))
-    .map((ref) =>
-      ref.actor
-        ? `${ref.source} · ${ref.type} (actor: ${ref.actor})`
-        : `${ref.source} · ${ref.type}`
+    .flatMap((ref) =>
+      ref.source && ref.type
+        ? [
+            ref.actor
+              ? `${ref.source} · ${ref.type} (actor: ${ref.actor})`
+              : `${ref.source} · ${ref.type}`,
+          ]
+        : []
     )
     .join(', ');
 }
@@ -533,25 +420,22 @@ export function isHostOrWebOnlyApproval(apr?: ApprovalRecord | null) {
     return false;
   }
 
-  const toolName = apr.tool_name || '';
-
-  return Boolean(
-    apr.risk_level === 'host_exec' ||
-      apr.risk_level === 'host_acl_grant' ||
-      apr.risk_level === 'host_write' ||
-      apr.risk_level === 'lighthouse_spawn' ||
-      toolName === 'host_exec' ||
-      toolName === 'host_request_path_access' ||
-      apr.web_only
+  return (
+    Boolean(apr.web_only) ||
+    Boolean(apr.risk_level && HOST_APPROVAL_RISKS.has(apr.risk_level)) ||
+    apr.tool_name === 'host_exec' ||
+    apr.tool_name === 'host_request_path_access'
   );
 }
 
-function formatFrontierDecisionToast(decision: 'approve' | 'deny', scope: string) {
-  if (decision === 'approve') {
-    return scope === 'topic' ? 'Frontier unlocked for this topic' : 'Running Frontier once';
+function formatDenyDecisionToast(apr: ApprovalRecord) {
+  if (apr.tool_name === 'frontier_escalation') {
+    return 'Using default chat model';
   }
 
-  return 'Using default chat model';
+  return apr.tool_name === 'mcp_elicitation' || apr.risk_level === 'hitl_policy'
+    ? 'Declined'
+    : 'Denied';
 }
 
 export function approvalDecisionToast(
@@ -561,23 +445,25 @@ export function approvalDecisionToast(
   trustEvent = false,
   trustEventScope = ''
 ) {
-  if (decision === 'approve' && trustEvent) {
+  if (decision !== 'approve') {
+    return formatDenyDecisionToast(apr);
+  }
+
+  if (trustEvent) {
     return trustEventScope === 'category'
       ? 'Approved and trusted event type — resuming'
       : 'Approved and trusted event — resuming';
   }
 
   if (apr.tool_name === 'frontier_escalation') {
-    return formatFrontierDecisionToast(decision, scope);
+    return scope === 'topic' ? 'Frontier unlocked for this topic' : 'Running Frontier once';
   }
 
   if (apr.tool_name === 'mcp_elicitation' || apr.risk_level === 'hitl_policy') {
-    return decision === 'approve'
-      ? apr.risk_level === 'hitl_policy'
-        ? 'Policy confirmed — resuming'
-        : 'Confirmed — resuming'
-      : 'Declined';
+    return apr.risk_level === 'hitl_policy'
+      ? 'Policy confirmed — resuming'
+      : 'Confirmed — resuming';
   }
 
-  return decision === 'approve' ? formatGrantApprovalToast(scope) : 'Denied';
+  return GRANT_SCOPE_TOASTS.get(scope) ?? 'Approved — resuming';
 }

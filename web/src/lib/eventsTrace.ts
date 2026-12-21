@@ -1,5 +1,5 @@
 import { api } from './api';
-import type { DeadEventsListResponse, EventDecision, FleetEvent } from './triageTypes';
+import type { DeadEventsListResponse, FleetEvent } from './triageTypes';
 import type { EventTraceReport } from './types';
 
 export interface DeadEventQueryParams {
@@ -7,23 +7,6 @@ export interface DeadEventQueryParams {
   stage?: string;
   limit?: number;
   beforeId?: number;
-}
-
-export async function fetchEventDecisions(rawEventIDs: readonly number[]) {
-  const clean = rawEventIDs.filter((id) => Number.isFinite(id) && id > 0);
-
-  if (clean.length === 0) {
-    const empty: Record<string, EventDecision> = {};
-
-    return empty;
-  }
-
-  const res = await api<{ decisions?: Record<string, EventDecision> }>(
-    'GET',
-    `/v1/assistant/events/decisions?raw_event_ids=${clean.join(',')}`
-  );
-
-  return res.decisions ?? {};
 }
 
 export function fetchEventTrace(rawEventID: number) {

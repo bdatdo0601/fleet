@@ -1,13 +1,14 @@
 <script lang="ts">
   import {
-    type AssistantConfig,
     formatMCPExposureBadge,
     formatMCPStatusDetail,
     type MCPServerConfig,
     type MCPServerStatus,
-    type SettingsFormState,
+    SETTINGS_DETAILS_CLS,
+    type SettingsDraft,
   } from "../../../lib/chat/settings";
   import { handleTextareaSubmitKeydown } from "../../../lib/textareaSubmit";
+  import { CARD_CLS } from "../../../lib/uiClasses";
   import Badge from "../../Badge.svelte";
   import Field from "../../Field.svelte";
   import {
@@ -18,36 +19,26 @@
 
   interface Props {
     active: boolean;
-    cfg: AssistantConfig;
-    form: SettingsFormState;
+    draft: SettingsDraft;
     mcpServers: MCPServerConfig[];
     mcpStatusByName: Map<string, MCPServerStatus>;
     mcpLoadError: string;
-    mcpDetailsOpen: boolean;
-    credsDetailsOpen: boolean;
-    mcpTextareaEl: HTMLTextAreaElement | null;
-    credsTextareaEl: HTMLTextAreaElement | null;
     onReloadMCPStatus: () => Promise<void>;
     onSubmit?: () => void;
   }
 
   let {
     active,
-    cfg,
-    form = $bindable(),
+    draft = $bindable(),
     mcpServers,
     mcpStatusByName,
     mcpLoadError,
-    mcpDetailsOpen = $bindable(),
-    credsDetailsOpen = $bindable(),
-    mcpTextareaEl = $bindable(),
-    credsTextareaEl = $bindable(),
     onReloadMCPStatus,
     onSubmit,
   }: Props = $props();
 
-  let mcpPopupUrls = $state<Record<string, string>>({});
-  let mcpRestarting = $state<Record<string, boolean>>({});
+  let mcpPopupUrls = $state<{ [name: string]: string }>({});
+  let mcpRestarting = $state<{ [name: string]: boolean }>({});
 
   async function connectMCPOAuth(srv: MCPServerConfig) {
     const authUrl = await connectMCPOAuthAction(srv);
@@ -76,9 +67,7 @@
 </script>
 
 <div class={`flex flex-col gap-3 min-w-0${active ? "" : " hidden"}`}>
-  <section
-    class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
-  >
+  <section class={`${CARD_CLS} flex flex-col gap-3`}>
     <h4 class="m-0 text-[14px] font-semibold text-text">MCP Servers &amp; OAuth</h4>
     <div class="flex flex-col gap-1.5 min-w-0">
       {#if mcpLoadError}
@@ -92,12 +81,8 @@
           {@const { loadMode, detail } = formatMCPStatusDetail(srv, st)}
           {@const expBadge = formatMCPExposureBadge(srv)}
           {@const popupUrl = mcpPopupUrls[srv.name] || ""}
-          <div
-            class="mt-2.5 px-[17px] py-[15px] max-sm:p-3 rounded-[14px] max-sm:rounded-[12px] border border-[color-mix(in_srgb,var(--border)_80%,transparent)] bg-surface shadow-card min-w-0 max-w-full wrap-anywhere break-words [&_.btn]:max-md:min-h-[40px] [&_.btn]:max-md:px-[13px] [&_.btn]:max-md:py-2 [&_.btn]:max-md:text-[13.5px]"
-          >
-            <div
-              class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-[9px] border-b border-border-subtle last:border-b-0 min-w-0 [&>*]:min-w-0 [&>*]:wrap-anywhere [&>*]:break-words [&>.badge]:flex-none [&>.btn]:flex-none"
-            >
+          <div class={`${CARD_CLS} mt-2.5 max-w-full wrap-anywhere break-words`}>
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-[9px] border-b border-border-subtle last:border-b-0 min-w-0">
               <strong>{srv.name}</strong>
               <Badge text={srv.transport || "stdio"} variant="neutral" />
               <Badge text={loadMode} variant={loadMode === "on_demand" ? "info" : "neutral"} />
@@ -114,33 +99,18 @@
             </div>
             <div class="text-xs text-text-soft">{detail}</div>
             {#if oauthOn || srv.enabled}
-              <div
-                class="flex flex-wrap items-center gap-1.5 mt-1 [&_.btn]:whitespace-normal [&_.btn]:max-w-full [&_.btn]:text-center [&_.btn]:leading-[1.3] [&_.btn]:wrap-anywhere max-[480px]:[&>.btn]:flex-auto"
-              >
+              <div class="flex flex-wrap items-center gap-1.5 mt-1">
                 {#if oauthOn}
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onclick={() => void connectMCPOAuth(srv)}
-                  >
+                  <button type="button" class="btn btn-sm" onclick={() => void connectMCPOAuth(srv)}>
                     {st.oauth_authorized ? "Reconnect OAuth" : "Connect OAuth"}
                   </button>
                   {#if popupUrl}
-                    <a
-                      class="btn btn-sm btn-primary"
-                      href={popupUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
+                    <a class="btn btn-sm btn-primary" href={popupUrl} target="_blank" rel="noopener noreferrer">
                       Open Sign-In Tab ↗
                     </a>
                   {/if}
                   {#if st.oauth_authorized}
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      onclick={() => void disconnectMCPOAuth(srv.name)}
-                    >
+                    <button type="button" class="btn btn-sm" onclick={() => void disconnectMCPOAuth(srv.name)}>
                       Disconnect
                     </button>
                   {/if}
@@ -163,10 +133,11 @@
     </div>
 
     <details
-      class="mt-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 [&_summary]:cursor-pointer [&_summary]:font-semibold [&_summary]:text-[13px] [&_summary]:text-text"
-      bind:open={mcpDetailsOpen}
+      class={SETTINGS_DETAILS_CLS}
+      data-details-key="mcp"
+      open={(draft.cfg.mcp_servers || []).length === 0}
     >
-      <summary>Edit MCP Servers JSON ({(cfg.mcp_servers || []).length})</summary>
+      <summary>Edit MCP Servers JSON ({(draft.cfg.mcp_servers || []).length})</summary>
       <div class="mt-2">
         <Field
           label="External stdio / HTTP MCP Servers (JSON)"
@@ -174,16 +145,12 @@
         >
           {#snippet children(id)}
             <textarea
-              bind:this={mcpTextareaEl}
               {id}
+              data-json-field="mcpServersJson"
               rows="5"
               class="font-mono text-xs"
-              bind:value={form.mcpServersJson}
-              onkeydown={(ev) => {
-                if (onSubmit) {
-                  handleTextareaSubmitKeydown(ev, onSubmit);
-                }
-              }}
+              bind:value={draft.mcpServersJson}
+              onkeydown={(ev) => onSubmit && handleTextareaSubmitKeydown(ev, onSubmit)}
             ></textarea>
           {/snippet}
         </Field>
@@ -191,26 +158,19 @@
     </details>
   </section>
 
-  <details
-    class="mt-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 [&_summary]:cursor-pointer [&_summary]:font-semibold [&_summary]:text-[13px] [&_summary]:text-text"
-    bind:open={credsDetailsOpen}
-  >
+  <details class={SETTINGS_DETAILS_CLS} data-details-key="creds">
     <summary>Replace 1Password Credential Aliases (JSON)</summary>
     <div class="mt-2">
       <Field label="Credential Aliases (optional JSON, replaces current list)">
         {#snippet children(id)}
           <textarea
-            bind:this={credsTextareaEl}
             {id}
+            data-json-field="credentialsJson"
             rows="4"
             class="font-mono text-xs"
             placeholder={`[{"alias":"linear","op_ref":"op://Fleet-Agent/Linear/token","allowed_hosts":["api.linear.app"],"require_approval":true}]`}
-            bind:value={form.credentialsJson}
-            onkeydown={(ev) => {
-              if (onSubmit) {
-                handleTextareaSubmitKeydown(ev, onSubmit);
-              }
-            }}
+            bind:value={draft.credentialsJson}
+            onkeydown={(ev) => onSubmit && handleTextareaSubmitKeydown(ev, onSubmit)}
           ></textarea>
         {/snippet}
       </Field>

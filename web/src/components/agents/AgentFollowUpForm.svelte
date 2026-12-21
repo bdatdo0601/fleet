@@ -1,7 +1,11 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { capabilityBadgeItems, type FollowUpResponse, sessionCaps } from "../../lib/agents";
-  import { api } from "../../lib/api";
+  import {
+    capabilityBadgeItems,
+    type FollowUpResponse,
+    sendSessionFollowUp,
+    sessionCaps,
+  } from "../../lib/agents";
   import { isString } from "../../lib/decode";
   import { appStore } from "../../lib/stores/app.svelte";
   import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
@@ -62,10 +66,7 @@
     errorVal = null;
 
     try {
-      const res = await api<FollowUpResponse>("POST", `/v1/sessions/${encodeURIComponent(sid)}/follow-up`, {
-        message: trimmed,
-        mode,
-      });
+      const res = await sendSessionFollowUp(sid, trimmed, mode);
 
       message = "";
       appStore.editing = false;

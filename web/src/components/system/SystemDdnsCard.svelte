@@ -13,14 +13,14 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from "svelte";
   import { api } from "../../lib/api";
-  import { isBoolean, type JsonObject } from "../../lib/decode";
+  import { isBoolean } from "../../lib/decode";
   import { appStore } from "../../lib/stores/app.svelte";
-  import { CARD_CLS, CODE_PRE_CLS, KV_DD_CLS, KV_DT_CLS, KV_GRID_CLS } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
-  import CopyButton from "../CopyButton.svelte";
-  import Field from "../Field.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import Card from "../ui/Card.svelte";
+  import KeyValueList, { type KeyValueItem } from "../ui/KeyValueList.svelte";
+  import Route53PolicyAccordion from "./Route53PolicyAccordion.svelte";
 
   interface Props {
     ddnsData: DDNSData;
@@ -32,23 +32,12 @@
   let ddnsLive = $state<DDNSData | null>(null);
   let checkingDdns = $state(false);
   let syncingDdns = $state(false);
-  let ddnsZoneId = $state("");
-  let ddnsName = $state("");
-  let ddnsPolicyJson = $state("");
-  let ddnsPolicyInit = $state(false);
 
-  $effect(() => {
-    const z = ddnsData.zone_id || "";
-    const n = ddnsData.name || defaultHost || "";
-
-    untrack(() => {
-      if (!ddnsPolicyInit && (z || n)) {
-        ddnsZoneId = z;
-        ddnsName = n;
-        ddnsPolicyInit = true;
-      }
-    });
-  });
+  const ddnsItems = $derived<KeyValueItem[]>([
+    { label: "Record", value: ddnsData.name || "-", mono: true },
+    { label: "Zone / Profile", value: `${ddnsData.zone_id || "-"} (${ddnsData.profile || "-"})`, mono: true },
+    { label: "Nameservers", value: (ddnsData.nameservers || []).join(", ") || "-", mono: true },
+  ]);
 
   async function checkLiveDdns() {
     checkingDdns = true;
@@ -86,19 +75,6 @@
     }
   }
 
-  async function generateDdnsPolicy() {
-    try {
-      const pol = await api<JsonObject>(
-        "GET",
-        `/v1/ddns/policy?zone_id=${encodeURIComponent(ddnsZoneId.trim())}&name=${encodeURIComponent(ddnsName.trim())}`
-      );
-
-      ddnsPolicyJson = JSON.stringify(pol, null, 2);
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : String(err), "error");
-    }
-  }
-
   function ddnsLiveText(d: DDNSData) {
     const items: string[] = [];
 
@@ -122,7 +98,7 @@
   }
 </script>
 
-<article class={CARD_CLS}>
+<Card as="article">
   <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
     <h3 class="m-0 text-[14px] font-semibold text-text">Route 53 Dynamic DNS</h3>
     <Badge
@@ -132,18 +108,7 @@
   </div>
 
   {#if ddnsData.configured}
-    <dl class={`${KV_GRID_CLS} mb-2`}>
-      <dt class={KV_DT_CLS}>Record</dt>
-      <dd class={`${KV_DD_CLS} font-mono text-[12px]`}>{ddnsData.name || "-"}</dd>
-      <dt class={KV_DT_CLS}>Zone / Profile</dt>
-      <dd class={`${KV_DD_CLS} font-mono text-[12px]`}>
-        {ddnsData.zone_id || "-"} ({ddnsData.profile || "-"})
-      </dd>
-      <dt class={KV_DT_CLS}>Nameservers</dt>
-      <dd class={`${KV_DD_CLS} font-mono text-[12px]`}>
-        {(ddnsData.nameservers || []).join(", ") || "-"}
-      </dd>
-    </dl>
+    <KeyValueList items={ddnsItems} className="mb-2" />
     <div class="flex flex-wrap items-center gap-1.5">
       <button
         type="button"
@@ -163,15 +128,9 @@
       </button>
     </div>
     {#if ddnsLive}
-      <div class="mt-2">
-        <div
-          class={`flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] ${
-            ddnsLive.in_sync ? "bg-ok-bg text-ok-text" : "bg-warn-bg text-warn-text"
-          }`}
-        >
-          {ddnsLiveText(ddnsLive)}
-        </div>
-      </div>
+      <AlertBanner variant={ddnsLive.in_sync ? "ok" : "warn"} className="mt-2">
+        {ddnsLiveText(ddnsLive)}
+      </AlertBanner>
     {/if}
   {:else}
     <p class="text-text-soft text-[12px] m-0">
@@ -180,36 +139,14 @@
     </p>
   {/if}
 
-  <details class="mt-3.5 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3">
-    <summary class="cursor-pointer font-semibold text-[13px] text-text">
-      Route 53 Least-Privilege IAM Policy Generator
-    </summary>
-    <div class="grid gap-3 min-w-0 mt-2">
-      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
-        <Field label="Route 53 Zone ID">
-          {#snippet children(id)}
-            <input {id} type="text" placeholder="Z1234567890ABC" bind:value={ddnsZoneId} />
-          {/snippet}
-        </Field>
-        <Field label="DNS Record Name">
-          {#snippet children(id)}
-            <input {id} type="text" placeholder="lighthouse.example.com" bind:value={ddnsName} />
-          {/snippet}
-        </Field>
-      </div>
-      <div class="flex flex-wrap items-center justify-end gap-1.5">
-        <button type="button" class="btn btn-sm" onclick={() => void generateDdnsPolicy()}>
-          Generate IAM Policy
-        </button>
-      </div>
-    </div>
-    {#if ddnsPolicyJson}
-      <div class="mt-2">
-        <div class="flex flex-wrap items-center justify-end gap-1.5 mb-2">
-          <CopyButton text={ddnsPolicyJson} label="Copy Policy JSON" />
-        </div>
-        <pre class={CODE_PRE_CLS}>{ddnsPolicyJson}</pre>
-      </div>
-    {/if}
-  </details>
-</article>
+  <Route53PolicyAccordion
+    summary="Route 53 Least-Privilege IAM Policy Generator"
+    endpoint="/v1/ddns/policy"
+    targetParam="name"
+    targetLabel="DNS Record Name"
+    targetPlaceholder="lighthouse.example.com"
+    buttonLabel="Generate IAM Policy"
+    initialZoneId={ddnsData.zone_id || ""}
+    initialTarget={ddnsData.name || defaultHost || ""}
+  />
+</Card>
