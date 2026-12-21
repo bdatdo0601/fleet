@@ -1,5 +1,6 @@
 import ChatLocationModal from '../../components/chat/ChatLocationModal.svelte';
 import ChatPermissionsModal from '../../components/chat/ChatPermissionsModal.svelte';
+import ChatSchedulesDrawer from '../../components/chat/ChatSchedulesDrawer.svelte';
 import ChatSettingsModal from '../../components/chat/ChatSettingsModal.svelte';
 import ChatWorkspaceModal from '../../components/chat/ChatWorkspaceModal.svelte';
 import { appStore } from '../stores/app.svelte';
@@ -8,6 +9,7 @@ import {
   loadLocationOptIn,
   type ServerLocationResolved,
 } from './location';
+import type { NormalizedScheduleItem, SchedulesPayload } from './schedules';
 import type { SettingsTabId } from './settings';
 import type { TopicRecord } from './topics';
 
@@ -85,4 +87,42 @@ export function openLocationSettingsModal(
     sendMessage: opts.sendMessage,
     onUpdated: opts.onUpdated,
   });
+}
+
+export interface OpenSchedulesModalOptions {
+  channel?: string;
+  topics?: readonly TopicRecord[];
+  onNavigate?: (hash: string) => void;
+  onPrefillChat?: (promptText: string) => void;
+  onOpenSettings?: (tab: string) => void;
+  onBadgeChange?: (info: { count: number; data: SchedulesPayload }) => void;
+  onRunNow?: (item: NormalizedScheduleItem) => Promise<void> | void;
+}
+
+export function openSchedulesModal(opts: OpenSchedulesModalOptions = {}) {
+  appStore.openModal(
+    'Scheduled Jobs',
+    ChatSchedulesDrawer,
+    {
+      active: true,
+      standalone: true,
+      activeChannel: opts.channel || 'general',
+      topics: opts.topics || [],
+      onNavigate: (hash: string) => {
+        appStore.closeModal();
+        opts.onNavigate?.(hash);
+      },
+      onPrefillChat: (promptText: string) => {
+        appStore.closeModal();
+        opts.onPrefillChat?.(promptText);
+      },
+      onOpenSettings: (tab: string) => {
+        appStore.closeModal();
+        opts.onOpenSettings?.(tab);
+      },
+      onBadgeChange: opts.onBadgeChange,
+      onRunNow: opts.onRunNow,
+    },
+    { wide: true }
+  );
 }

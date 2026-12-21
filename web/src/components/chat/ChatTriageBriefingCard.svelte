@@ -1,24 +1,23 @@
 <script lang="ts">
   import {
+    type BriefingActionOptions,
+    nextStatusForBriefingAction,
+    openCreateBriefingRuleModal,
+    runBriefingDigestAction,
+  } from "../../lib/chat/briefingActions";
+  import {
     type BriefingGroup,
     type BriefingItem,
+    briefingSeverityVariant,
     decodeBriefingItem,
     isBriefingItemActed,
     partitionBriefingItems,
   } from "../../lib/chat/briefingGroups";
   import { isJsonArray, isJsonObject, type JsonObject } from "../../lib/decode";
-  import type { DigestIgnoreScope } from "../../lib/digest";
-  import {
-    type DigestActionKind,
-    digestActionToastMessage,
-    postDigestAction,
-  } from "../../lib/inboxDigestHelpers";
+  import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
-  import type { DigestActionResponse } from "../../lib/triageTypes";
-  import type { BadgeVariant } from "../../lib/types";
   import Badge from "../Badge.svelte";
   import EventTraceTimeline from "../events/EventTraceTimeline.svelte";
-  import CreateTriageRuleModal from "../triage/CreateTriageRuleModal.svelte";
   import ActionSplitButton, { type ActionSplitItem } from "../ui/ActionSplitButton.svelte";
   import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
 
@@ -68,20 +67,6 @@
   const openItems = $derived(items.filter((item) => !isBriefingItemActed(item)));
   const partition = $derived(partitionBriefingItems(items));
 
-  function severityVariant(sev: string) {
-    const clean = sev.trim().toLowerCase();
-
-    if (clean === "critical" || clean === "error" || clean === "high") {
-      return "danger" satisfies BadgeVariant;
-    }
-
-    if (clean === "warn" || clean === "warning" || clean === "medium") {
-      return "warn" satisfies BadgeVariant;
-    }
-
-    return "neutral" satisfies BadgeVariant;
-  }
-
   function focusTopic(item: BriefingItem) {
     if (!item.topic_id) {
       return;
@@ -99,65 +84,10 @@
     }
   }
 
-  function nextStatusForAction(action: DigestActionKind) {
-    if (action === "done") {
-      return "done";
-    }
-
-    if (action === "defer") {
-      return "deferred";
-    }
-
-    if (action === "ignore_events") {
-      return "ignored";
-    }
-
-    if (action === "investigate") {
-      return "investigate";
-    }
-
-    if (action === "open_thread") {
-      return "open_thread";
-    }
-
-    return "open";
-  }
-
-  function applyActionResponse(
-    item: BriefingItem,
-    action: DigestActionKind,
-    res: DigestActionResponse | undefined,
-    opts: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string } = {},
-    silentToast = false,
-  ) {
-    localOverrides = {
-      ...localOverrides,
-      [item.digest_id]: {
-        status: nextStatusForAction(action),
-        channel_id: res?.channel_id || item.channel_id,
-        topic_id: res?.topic_id || item.topic_id,
-        topic_slug: res?.topic_slug || item.topic_slug,
-        hold_until: res?.hold_until || item.hold_until,
-      },
-    };
-
-    if (!silentToast) {
-      const msg = digestActionToastMessage(action, opts);
-
-      if (msg) {
-        appStore.toast(msg, "ok");
-      }
-    }
-
-    if (action === "open_thread" && res?.topic_id && onFocusTopic) {
-      void onFocusTopic(res.topic_id);
-    }
-  }
-
   async function runAction(
     item: BriefingItem,
     action: DigestActionKind,
-    opts: { hours?: number; scope?: DigestIgnoreScope; onTimeout?: string; silentToast?: boolean } = {},
+    opts: BriefingActionOptions = {},
   ) {
     const id = item.digest_id;
 
@@ -168,21 +98,31 @@
     busyIds = { ...busyIds, [id]: true };
 
     try {
-      const res = await postDigestAction(id, action, {
-        channelId: item.channel_id,
-        messageId,
-        hours: opts.hours,
-        scope: opts.scope,
-        onTimeout: opts.onTimeout,
-      });
+      const { ok, res } = await runBriefingDigestAction(
+        item,
+        action,
+        { ...opts, messageId },
+        {
+          onSuccess: (actionRes) => {
+            localOverrides = {
+              ...localOverrides,
+              [id]: {
+                status: nextStatusForBriefingAction(action),
+                channel_id: actionRes?.channel_id || item.channel_id,
+                topic_id: actionRes?.topic_id || item.topic_id,
+                topic_slug: actionRes?.topic_slug || item.topic_slug,
+                hold_until: actionRes?.hold_until || item.hold_until,
+              },
+            };
+          },
+        },
+      );
 
-      applyActionResponse(item, action, res, opts, opts.silentToast);
+      if (ok && action === "open_thread" && res?.topic_id && onFocusTopic) {
+        void onFocusTopic(res.topic_id);
+      }
 
-      return true;
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to run briefing action", "error");
-
-      return false;
+      return ok;
     } finally {
       const copy = { ...busyIds };
       delete copy[id];
@@ -278,7 +218,7 @@
       <div class="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
         <Badge text={item.category} variant="info" />
         {#if item.severity && sevLower !== "info"}
-          <Badge text={item.severity} variant={severityVariant(item.severity)} />
+          <Badge text={item.severity} variant={briefingSeverityVariant(item.severity)} />
         {/if}
         <strong class="text-[13px] text-text break-words">{item.title}</strong>
       </div>
@@ -371,19 +311,7 @@
             type="button"
             class="btn btn-sm"
             disabled={busy}
-            onclick={() => {
-              appStore.openModal(
-                "Create Triage Rule",
-                CreateTriageRuleModal,
-                {
-                  briefingId: item.digest_id,
-                  category: item.category,
-                  subject: item.subject,
-                  traceKey: item.trace_key,
-                },
-                { wide: true },
-              );
-            }}
+            onclick={() => openCreateBriefingRuleModal(item)}
           >
             Add rule…
           </button>

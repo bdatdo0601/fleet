@@ -1,22 +1,39 @@
+import { isUnsafeObjectKey, sessionCaps } from '../agents';
 import { isNumber, isString, parseJsonObject } from '../decode';
-import { formatDuration, relTime } from './format';
-import {
-  type AgentSessionRecord,
-  type BuildQuickSpawnReposOptions,
-  type DeviceConfigEntry,
-  type FollowUpHint,
-  type PathCatalogEntry,
-  type PathsCatalog,
-  QUICK_SPAWN_REPO_MAP_STORAGE_KEY,
-  type QuickSpawnRepoSuggestion,
-  type SessionCapabilities,
-} from './sessionsTypes';
+import { buildRepoSuggestions, formatDuration, relTime } from '../format';
+import type { AgentSession, PathCatalogEntry, PathsCatalog } from '../types';
 import type { StorageLike } from './topics';
 
-const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export const QUICK_SPAWN_HARNESS_STORAGE_KEY = 'fleet_quick_spawn_harness';
+export const QUICK_SPAWN_REPO_STORAGE_KEY = 'fleet_quick_spawn_repo';
+export const QUICK_SPAWN_DEVICE_STORAGE_KEY = 'fleet_quick_spawn_device';
+export const QUICK_SPAWN_REPO_MAP_STORAGE_KEY = 'fleet_quick_spawn_repo_by_device';
 
-function isArrayOf<T>(value: readonly T[] | null | undefined): value is readonly T[] {
-  return Array.isArray(value);
+export interface DeviceConfigEntry {
+  workspace_dir?: string;
+}
+
+export interface QuickSpawnRepoSuggestion {
+  value: string;
+  name: string;
+  pathHint: string;
+  label: string;
+  detail: string;
+  devices: string[];
+  last_seen: string;
+  use_count: number;
+}
+
+export interface BuildQuickSpawnReposOptions {
+  device?: string;
+  defaultDevices?: readonly string[];
+  deviceConfigs?: Readonly<Record<string, DeviceConfigEntry | undefined>>;
+}
+
+export interface FollowUpHint {
+  canReply: boolean;
+  modeLabel: string;
+  reason: string;
 }
 
 function defaultStorage() {
@@ -51,7 +68,7 @@ export function loadSavedRepoByDevice(storage: StorageLike | null = defaultStora
     const clean: Record<string, string> = {};
 
     for (const [k, v] of Object.entries(parsed)) {
-      if (!FORBIDDEN_RECORD_KEYS.has(k) && isString(v)) {
+      if (!isUnsafeObjectKey(k) && isString(v)) {
         clean[k] = v;
       }
     }
@@ -89,124 +106,22 @@ function extractRepoBasename(pathStr: string | null | undefined) {
   return parts.length > 0 ? parts[parts.length - 1] : '';
 }
 
-interface PooledRepoAcc {
-  value: string;
-  repo: string;
-  subpath: string;
-  path: string;
-  devices: Set<string>;
-  last_seen: string;
-  use_count: number;
-  sampleDetail: string;
-}
-
-interface PooledRepoSuggestion extends Omit<PooledRepoAcc, 'devices'> {
-  devices: string[];
-  label: string;
-  detail: string;
-}
-
-function resolvePooledEntryValue(
-  p: PathCatalogEntry,
-  hasTargets: boolean,
-  allHaveWS: boolean,
-  deviceConfigs: Readonly<Record<string, DeviceConfigEntry | undefined>>
-) {
-  if (hasTargets) {
-    return allHaveWS && p.subpath ? p.subpath : p.tilde_path || p.path;
-  }
-
-  const devHasWS = Boolean(deviceConfigs[p.device]?.workspace_dir);
-
-  return (devHasWS && p.subpath) || p.tilde_path || p.path;
-}
-
-function addPooledRepoEntry(byValue: Map<string, PooledRepoAcc>, p: PathCatalogEntry, val: string) {
-  const existing = byValue.get(val);
-
-  if (!existing) {
-    byValue.set(val, {
-      value: val,
-      repo: p.repo || '',
-      subpath: p.subpath || '',
-      path: p.path,
-      devices: new Set([p.device]),
-      last_seen: p.last_seen || '',
-      use_count: p.use_count || 1,
-      sampleDetail: `${p.device}: ${p.path}`,
-    });
-
-    return;
-  }
-
-  existing.devices.add(p.device);
-  existing.use_count += p.use_count || 1;
-
-  if ((p.last_seen || '') > existing.last_seen) {
-    existing.last_seen = p.last_seen || '';
-  }
-
-  if (!existing.repo && p.repo) {
-    existing.repo = p.repo;
-  }
-}
-
-function comparePooledRepos(a: PooledRepoAcc, b: PooledRepoAcc) {
-  if (a.last_seen !== b.last_seen) {
-    return a.last_seen > b.last_seen ? -1 : 1;
-  }
-
-  if (a.use_count !== b.use_count) {
-    return b.use_count - a.use_count;
-  }
-
-  return a.value.localeCompare(b.value);
-}
-
-function formatPooledSuggestion(item: PooledRepoAcc) {
-  const devList = Array.from(item.devices).sort();
-  const repoTag = item.repo && item.repo !== item.value ? ` (${item.repo})` : '';
-  const devTag = devList.length > 0 ? ` · ${devList.join(', ')}` : '';
-
-  return {
-    ...item,
-    devices: devList,
-    label: `${item.value}${repoTag}`,
-    detail: `${item.repo ? `repo:${item.repo} · ` : ''}${item.sampleDetail}${devTag}`,
-  } satisfies PooledRepoSuggestion;
-}
-
-/**
- * Build repo suggestions from a paths catalog, restricted to targetDevices.
- */
-export function buildRepoSuggestions(
-  catalog: PathsCatalog | null | undefined,
-  targetDevices: readonly string[] = [],
-  deviceConfigs: Readonly<Record<string, DeviceConfigEntry | undefined>> = {}
-) {
-  const entries = (isArrayOf(catalog?.paths) ? catalog.paths : []).filter((p) => Boolean(p.path));
-  const targets = isArrayOf(targetDevices) ? targetDevices.filter(Boolean) : [];
-  const hasTargets = targets.length > 0;
-  const allHaveWS = hasTargets && targets.every((d) => Boolean(deviceConfigs[d]?.workspace_dir));
-  const byValue = new Map<string, PooledRepoAcc>();
-
-  for (const p of entries) {
-    if (hasTargets && !targets.includes(p.device)) {
-      continue;
-    }
-
-    const val = resolvePooledEntryValue(p, hasTargets, allHaveWS, deviceConfigs);
-
-    if (val) {
-      addPooledRepoEntry(byValue, p, val);
-    }
-  }
-
-  return Array.from(byValue.values()).sort(comparePooledRepos).map(formatPooledSuggestion);
-}
-
 function trimStr(val: string | undefined) {
   return (val || '').trim();
+}
+
+function normalizeDeviceConfigs(
+  deviceConfigs: Readonly<Record<string, DeviceConfigEntry | undefined>>
+) {
+  const out: { [device: string]: { workspace_dir?: string } } = {};
+
+  for (const [dev, cfg] of Object.entries(deviceConfigs)) {
+    if (cfg) {
+      out[dev] = cfg;
+    }
+  }
+
+  return out;
 }
 
 function addDeviceRepoEntry(
@@ -268,31 +183,44 @@ function compareQuickSpawnRepos(a: QuickSpawnRepoSuggestion, b: QuickSpawnRepoSu
  * Build directory suggestions strictly scoped to the chosen machine (or pooled for Auto).
  */
 export function buildQuickSpawnRepos(
-  catalog: PathsCatalog | null | undefined,
+  catalog: Partial<PathsCatalog> | null | undefined,
   { device = '', defaultDevices = [], deviceConfigs = {} }: BuildQuickSpawnReposOptions = {}
 ) {
   const selectedDev = device.trim();
 
   if (!selectedDev) {
-    return buildRepoSuggestions(catalog, defaultDevices, deviceConfigs).map((item) => {
-      const name = item.repo.trim() || extractRepoBasename(item.value) || item.value;
-      const rawPath = item.value.trim();
-      const pathHint = rawPath !== name ? rawPath : '';
+    const targets = defaultDevices.filter(Boolean);
+    const paths = Array.isArray(catalog?.paths) ? catalog.paths : [];
 
-      return {
-        value: item.value,
-        name,
-        pathHint,
-        label: name,
-        detail: item.detail || item.value,
-        devices: isArrayOf(item.devices) ? item.devices : [],
-        last_seen: item.last_seen || '',
-        use_count: item.use_count || 1,
-      } satisfies QuickSpawnRepoSuggestion;
-    });
+    const scopedCatalog: Partial<PathsCatalog> =
+      targets.length > 0
+        ? { ...catalog, paths: paths.filter((p) => targets.includes(p.device)) }
+        : catalog || {};
+
+    return buildRepoSuggestions(scopedCatalog, targets, normalizeDeviceConfigs(deviceConfigs)).map(
+      (item) => {
+        const name = item.repo.trim() || extractRepoBasename(item.value) || item.value;
+        const rawPath = item.value.trim();
+        const pathHint = rawPath !== name ? rawPath : '';
+
+        return {
+          value: item.value,
+          name,
+          pathHint,
+          label: name,
+          detail: item.detail || item.value,
+          devices: Array.isArray(item.devices) ? item.devices : [],
+          last_seen: item.last_seen || '',
+          use_count: item.use_count || 1,
+        } satisfies QuickSpawnRepoSuggestion;
+      }
+    );
   }
 
-  const entries = (isArrayOf(catalog?.paths) ? catalog.paths : []).filter((p) => Boolean(p.path));
+  const entries = (Array.isArray(catalog?.paths) ? catalog.paths : []).filter((p) =>
+    Boolean(p.path)
+  );
+
   const devHasWS = Boolean(deviceConfigs[selectedDev]?.workspace_dir);
   const byValue = new Map<string, QuickSpawnRepoSuggestion>();
 
@@ -306,16 +234,9 @@ export function buildQuickSpawnRepos(
 }
 
 /**
- * Extract effective capability flags from an agent session record.
- */
-export function sessionCaps(ag: Partial<AgentSessionRecord> | null | undefined) {
-  return (ag?.effective_capabilities || ag?.capabilities || {}) satisfies SessionCapabilities;
-}
-
-/**
  * Format the latest activity/status preview string for an agent session.
  */
-export function formatSessionLatestText(item: Partial<AgentSessionRecord> | null | undefined) {
+export function formatSessionLatestText(item: Partial<AgentSession> | null | undefined) {
   if (!item) {
     return '';
   }
@@ -344,7 +265,7 @@ export function formatSessionLatestText(item: Partial<AgentSessionRecord> | null
 /**
  * Format an immediate chat prompt referencing a Fleet session for Ask in Chat.
  */
-export function formatAskInChatPrompt(session: Partial<AgentSessionRecord> | null | undefined) {
+export function formatAskInChatPrompt(session: Partial<AgentSession> | null | undefined) {
   const s = session || {};
   const label = s.name || s.title || s.session_id || 'session';
   const target = s.device && s.name ? `${s.device}/${s.name}` : s.session_id || label;
@@ -358,7 +279,7 @@ export function formatAskInChatPrompt(session: Partial<AgentSessionRecord> | nul
 /**
  * Determine whether quick follow-up is supported right now and describe its delivery mode.
  */
-export function formatFollowUpHint(session: Partial<AgentSessionRecord> | null | undefined) {
+export function formatFollowUpHint(session: Partial<AgentSession> | null | undefined) {
   const s = session || {};
   const st = (s.state || '').toLowerCase();
 
@@ -414,7 +335,7 @@ export function formatFollowUpHint(session: Partial<AgentSessionRecord> | null |
 /**
  * Map a session record to its drawer status dot CSS class.
  */
-export function sessionStatusDotClass(s: AgentSessionRecord | null | undefined) {
+export function sessionStatusDotClass(s: Partial<AgentSession> | null | undefined) {
   if (!s?.live || s.state === 'closed' || s.state === 'exited') {
     return 'topic-dot topic-dot-archived';
   }
@@ -434,7 +355,7 @@ export function sessionStatusDotClass(s: AgentSessionRecord | null | undefined) 
  * Format compact age/waiting duration string for a session card.
  */
 export function sessionMetaAgeText(
-  s: AgentSessionRecord | null | undefined,
+  s: Partial<AgentSession> | null | undefined,
   nowMs: number = Date.now()
 ) {
   const isWait = Boolean(s && (s.state === 'waiting_permission' || s.state === 'waiting_question'));

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { api, relTime } from "../../lib/api";
+  import { type BriefingActionOptions, runBriefingDigestAction } from "../../lib/chat/briefingActions";
   import {
     type BriefingItem,
     briefLineForItem,
@@ -10,12 +11,7 @@
     partitionBriefingItems,
   } from "../../lib/chat/briefingGroups";
   import { getStringProp, readErrorMessage, readJsonObject } from "../../lib/decode";
-  import type { DigestIgnoreScope } from "../../lib/digest";
-  import {
-    type DigestActionKind,
-    digestActionToastMessage,
-    postDigestAction,
-  } from "../../lib/inboxDigestHelpers";
+  import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { LiveBriefingBoard } from "../../lib/triageTypes";
   import AlertBanner from "../ui/AlertBanner.svelte";
@@ -150,15 +146,7 @@
   async function runItemAction(
     item: BriefingItem,
     action: DigestActionKind,
-    opts: {
-      hours?: number;
-      scope?: DigestIgnoreScope;
-      onTimeout?: string;
-      forceNewTopic?: boolean;
-      itemText?: string;
-      itemUrl?: string;
-      itemTitle?: string;
-    } = {},
+    opts: BriefingActionOptions = {},
   ) {
     const id = item.digest_id;
 
@@ -169,44 +157,31 @@
     busyIds = { ...busyIds, [id]: true };
 
     try {
-      const res = await postDigestAction(id, action, {
-        channelId: item.channel_id,
-        hours: opts.hours,
-        scope: opts.scope,
-        onTimeout: opts.onTimeout,
-        forceNewTopic: opts.forceNewTopic,
-        itemText: opts.itemText,
-        itemUrl: opts.itemUrl,
-        itemTitle: opts.itemTitle,
+      const { ok, res } = await runBriefingDigestAction(item, action, opts, {
+        onSuccess: () => {
+          if (
+            action === "done" ||
+            action === "defer" ||
+            action === "ignore_events" ||
+            action === "mark_noise"
+          ) {
+            const remaining = board.items.filter((it) => it.digest_id !== id);
+            applyBoard({
+              ...board,
+              items: remaining,
+              counts: computeLiveBriefingCounts(remaining, board.counts),
+            });
+          }
+        },
       });
 
-      if (
-        action === "done" ||
-        action === "defer" ||
-        action === "ignore_events" ||
-        action === "mark_noise"
-      ) {
-        const remaining = board.items.filter((it) => it.digest_id !== id);
-        applyBoard({
-          ...board,
-          items: remaining,
-          counts: computeLiveBriefingCounts(remaining, board.counts),
-        });
+      if (ok) {
+        if ((action === "open_thread" || action === "investigate") && res?.topic_id) {
+          void onFocusTopic?.(res.topic_id, res.channel_id || item.channel_id);
+        }
+
+        void refresh();
       }
-
-      const msg = digestActionToastMessage(action, opts);
-
-      if (msg) {
-        appStore.toast(msg, "ok");
-      }
-
-      if ((action === "open_thread" || action === "investigate") && res?.topic_id) {
-        void onFocusTopic?.(res.topic_id, res.channel_id || item.channel_id);
-      }
-
-      void refresh();
-    } catch (err) {
-      appStore.toast(readErrorMessage(err), "error");
     } finally {
       const copy = { ...busyIds };
       delete copy[id];
@@ -298,6 +273,21 @@
   });
 </script>
 
+{#snippet standaloneRow(item: BriefingItem, urgent: boolean)}
+  <BriefingItemRow
+    {item}
+    timestamp={timestampsById[item.digest_id] || ""}
+    {nowMs}
+    busy={clearing || Boolean(busyIds[item.digest_id])}
+    {urgent}
+    standalone={true}
+    mergeTargets={mergeTargets.filter((target) => target.id !== item.digest_id)}
+    {onFocusTopic}
+    onRefreshBoard={refresh}
+    onAction={runItemAction}
+  />
+{/snippet}
+
 <div class={active ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
   <div class="shrink-0 px-3 py-2 border-b border-border flex flex-wrap items-center justify-between gap-1.5">
     <span class="text-xs font-medium text-text-muted">{summaryText}</span>
@@ -353,18 +343,7 @@
     {:else if partition.mode === "flat"}
       {#each partition.flatItems as item (item.digest_id)}
         {@const sevLower = item.severity.trim().toLowerCase()}
-        <BriefingItemRow
-          {item}
-          timestamp={timestampsById[item.digest_id] || ""}
-          {nowMs}
-          busy={clearing || Boolean(busyIds[item.digest_id])}
-          urgent={sevLower === "critical" || sevLower === "error"}
-          standalone={true}
-          mergeTargets={mergeTargets.filter((target) => target.id !== item.digest_id)}
-          {onFocusTopic}
-          onRefreshBoard={refresh}
-          onAction={runItemAction}
-        />
+        {@render standaloneRow(item, sevLower === "critical" || sevLower === "error")}
       {/each}
     {:else}
       {#if partition.actionItems.length > 0}
@@ -373,18 +352,7 @@
             Urgent ({partition.actionItems.length})
           </div>
           {#each partition.actionItems as item (item.digest_id)}
-            <BriefingItemRow
-              {item}
-              timestamp={timestampsById[item.digest_id] || ""}
-              {nowMs}
-              busy={clearing || Boolean(busyIds[item.digest_id])}
-              urgent={true}
-              standalone={true}
-              mergeTargets={mergeTargets.filter((target) => target.id !== item.digest_id)}
-              {onFocusTopic}
-              onRefreshBoard={refresh}
-              onAction={runItemAction}
-            />
+            {@render standaloneRow(item, true)}
           {/each}
         </section>
       {/if}

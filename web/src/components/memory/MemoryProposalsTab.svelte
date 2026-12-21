@@ -7,10 +7,13 @@
     proposalTargetLabel,
   } from "../../lib/memory";
   import { appStore } from "../../lib/stores/app.svelte";
-  import { ALERT_DANGER_CLS, CARD_CLS, CODE_PRE_CLS, EMPTY_BOX_CLS } from "../../lib/uiClasses";
+  import { CODE_PRE_CLS } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
   import KanbanBoard, { type KanbanColumn } from "../KanbanBoard.svelte";
   import Section from "../Section.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import Card from "../ui/Card.svelte";
+  import EmptyState from "../ui/EmptyState.svelte";
   import ViewToggle from "../ViewToggle.svelte";
 
   interface Props {
@@ -161,7 +164,7 @@
 {/snippet}
 
 {#if proposalsError && proposals.length === 0}
-  <div class={ALERT_DANGER_CLS} role="alert">{proposalsError}</div>
+  <AlertBanner variant="danger" role="alert">{proposalsError}</AlertBanner>
 {:else if propViewMode !== "list"}
   <Section title="Curator Proposals">
     {#snippet actions()}
@@ -171,11 +174,11 @@
     {/snippet}
 
     {#if proposalsError}
-      <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{proposalsError}</div>
+      <AlertBanner variant="danger" role="alert" className="mb-3">{proposalsError}</AlertBanner>
     {/if}
 
     {#if proposalsLoading && proposals.length === 0}
-      <div class={EMPTY_BOX_CLS}>Loading proposals…</div>
+      <EmptyState description="Loading proposals…" />
     {:else}
       <KanbanBoard columns={proposalColumns} getItemKey={(p) => p.id}>
         {#snippet card(p, col)}
@@ -245,7 +248,7 @@
 {:else}
   <Section title="Curator Proposals">
     {#if proposalsError}
-      <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{proposalsError}</div>
+      <AlertBanner variant="danger" role="alert" className="mb-3">{proposalsError}</AlertBanner>
     {/if}
     <div class="flex flex-wrap items-center gap-2 mb-3">
       <ViewToggle mode={propViewMode} onChange={onViewModeChange} />
@@ -278,13 +281,13 @@
 
     <div>
       {#if proposalsLoading && proposals.length === 0}
-        <div class={EMPTY_BOX_CLS}>Loading proposals…</div>
+        <EmptyState description="Loading proposals…" />
       {:else if proposals.length === 0}
-        <div class={EMPTY_BOX_CLS}>No proposals found.</div>
+        <EmptyState description="No proposals found." />
       {:else}
         {#each proposals as p (p.id)}
           {@const isPending = p.status === "pending"}
-          <article class={`${CARD_CLS} mb-2`}>
+          <Card as="article" className="mb-2">
             <div class="flex flex-wrap items-center justify-between gap-1.5 mb-2">
               <div class="flex flex-wrap items-center gap-1.5">
                 {#if isPending}
@@ -327,7 +330,7 @@
                 </button>
               </div>
             {/if}
-          </article>
+          </Card>
         {/each}
       {/if}
     </div>

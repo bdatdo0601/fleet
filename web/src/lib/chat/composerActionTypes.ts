@@ -1,18 +1,6 @@
 import { api } from '../api';
-import {
-  getArrayProp,
-  getBooleanProp,
-  getNumberProp,
-  getObjectProp,
-  getStringProp,
-  isString,
-  type JsonObject,
-} from '../decode';
-import {
-  type ComposerFastPathHint,
-  type ComposerSpawnPrefill,
-  decodeSpawnPrefill,
-} from './composerAssistTypes';
+import type { JsonObject } from '../decode';
+import type { ComposerFastPathHint, ComposerSpawnPrefill } from './composerAssistTypes';
 import type { ComposerDraftState } from './composerMedia';
 
 export type SubmitPhase = 'idle' | 'preparing' | 'executing' | 'sending';
@@ -100,50 +88,6 @@ export interface ComposerActionPopoverState {
   fastPath?: ComposerFastPathHint;
 }
 
-function readStringArrayProp(obj: JsonObject, key: string) {
-  const out: string[] = [];
-
-  for (const item of getArrayProp(obj, key)) {
-    if (isString(item) && item) {
-      out.push(item);
-    }
-  }
-
-  return out;
-}
-
-function decodeUISurface(obj: JsonObject | null) {
-  if (!obj) {
-    return undefined;
-  }
-
-  const data = getObjectProp(obj, 'data');
-
-  if (!data) {
-    return undefined;
-  }
-
-  return {
-    kind: getStringProp(obj, 'kind', 'a2ui'),
-    title: getStringProp(obj, 'title') || undefined,
-    summary: getStringProp(obj, 'summary') || undefined,
-    data,
-  } satisfies ComposerActionUISurface;
-}
-
-function normalizeExecuteStatus(raw: string) {
-  if (
-    raw === 'executed' ||
-    raw === 'needs_input' ||
-    raw === 'needs_confirm' ||
-    raw === 'client_action'
-  ) {
-    return raw satisfies ComposerActionExecuteStatus;
-  }
-
-  return 'fallback' satisfies ComposerActionExecuteStatus;
-}
-
 export function slotArgsFromFastPath(fp: ComposerFastPathHint) {
   const out: JsonObject = {};
 
@@ -201,24 +145,24 @@ function buildActionRequestBody(req: ComposerActionPrepareRequest | ComposerActi
 }
 
 export async function prepareComposerAction(req: ComposerActionPrepareRequest) {
-  const raw = await api(
+  const raw = await api<Partial<ComposerActionPrepareResponse>>(
     'POST',
     '/v1/assistant/composer/actions/prepare',
     buildActionRequestBody(req)
   );
 
   return {
-    action_id: getStringProp(raw, 'action_id', req.action_id),
-    label: getStringProp(raw, 'label', req.action_id),
-    description: getStringProp(raw, 'description') || undefined,
-    execution_policy: getStringProp(raw, 'execution_policy', 'confirm'),
-    target_kind: getStringProp(raw, 'target_kind', 'builtin'),
-    args: getObjectProp(raw, 'args') ?? {},
-    missing_fields: readStringArrayProp(raw, 'missing_fields'),
-    ready: getBooleanProp(raw, 'ready'),
-    requires_confirm: getBooleanProp(raw, 'requires_confirm'),
-    reason: getStringProp(raw, 'reason') || undefined,
-    ui_surface: decodeUISurface(getObjectProp(raw, 'ui_surface')),
+    ...raw,
+    action_id: raw.action_id || req.action_id,
+    label: raw.label || req.action_id,
+    execution_policy: raw.execution_policy || 'confirm',
+    target_kind: raw.target_kind || 'builtin',
+    args: raw.args ?? {},
+    ready: Boolean(raw.ready),
+    requires_confirm: Boolean(raw.requires_confirm),
+    ui_surface: raw.ui_surface?.data
+      ? { ...raw.ui_surface, kind: raw.ui_surface.kind || 'a2ui' }
+      : undefined,
   } satisfies ComposerActionPrepareResponse;
 }
 
@@ -237,25 +181,20 @@ export async function executeComposerAction(req: ComposerActionExecuteRequest) {
     body.confirmed = true;
   }
 
-  const raw = await api('POST', '/v1/assistant/composer/actions/execute', body);
-  const missingFields = readStringArrayProp(raw, 'missing_fields');
+  const raw = await api<Partial<ComposerActionExecuteResponse>>(
+    'POST',
+    '/v1/assistant/composer/actions/execute',
+    body
+  );
 
   return {
-    handled: getBooleanProp(raw, 'handled'),
-    status: normalizeExecuteStatus(getStringProp(raw, 'status', 'fallback')),
-    action_id: getStringProp(raw, 'action_id', req.action_id),
-    label: getStringProp(raw, 'label') || undefined,
-    fallback: getStringProp(raw, 'fallback') || undefined,
-    reason: getStringProp(raw, 'reason') || undefined,
-    summary: getStringProp(raw, 'summary') || undefined,
-    toast_only: getBooleanProp(raw, 'toast_only') || undefined,
-    topic_id: getStringProp(raw, 'topic_id') || undefined,
-    client_command: getStringProp(raw, 'client_command') || undefined,
-    args: getObjectProp(raw, 'args') ?? undefined,
-    missing_fields: missingFields.length > 0 ? missingFields : undefined,
-    ui_surface: decodeUISurface(getObjectProp(raw, 'ui_surface')),
-    modal_prefill: decodeSpawnPrefill(getObjectProp(raw, 'modal_prefill')),
-    event_seq: getNumberProp(raw, 'event_seq') || undefined,
+    ...raw,
+    handled: Boolean(raw.handled),
+    status: raw.status || 'fallback',
+    action_id: raw.action_id || req.action_id,
+    ui_surface: raw.ui_surface?.data
+      ? { ...raw.ui_surface, kind: raw.ui_surface.kind || 'a2ui' }
+      : undefined,
   } satisfies ComposerActionExecuteResponse;
 }
 

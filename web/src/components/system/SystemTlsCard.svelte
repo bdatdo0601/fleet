@@ -31,16 +31,15 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from "svelte";
   import { sanitizeHttpUrl } from "../../lib/adminViews";
   import { api, shortDate } from "../../lib/api";
-  import type { JsonObject } from "../../lib/decode";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { BadgeVariant } from "../../lib/types";
-  import { CARD_CLS, CODE_PRE_CLS, KV_DD_CLS, KV_DT_CLS, KV_GRID_CLS } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
-  import CopyButton from "../CopyButton.svelte";
-  import Field from "../Field.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import Card from "../ui/Card.svelte";
+  import KeyValueList, { type KeyValueItem } from "../ui/KeyValueList.svelte";
+  import Route53PolicyAccordion from "./Route53PolicyAccordion.svelte";
 
   interface Props {
     tlsData: TLSData;
@@ -52,23 +51,6 @@
   let tlsLive = $state<TLSData | null>(null);
   let checkingTls = $state(false);
   let renewingTls = $state(false);
-  let tlsZoneId = $state("");
-  let tlsDomain = $state("");
-  let tlsPolicyJson = $state("");
-  let tlsPolicyInit = $state(false);
-
-  $effect(() => {
-    const z = tlsData.zone_id || defaultZoneId || "";
-    const d = tlsData.domain || "";
-
-    untrack(() => {
-      if (!tlsPolicyInit && (z || d)) {
-        tlsZoneId = z;
-        tlsDomain = d;
-        tlsPolicyInit = true;
-      }
-    });
-  });
 
   async function checkLiveTls() {
     checkingTls = true;
@@ -102,19 +84,6 @@
       appStore.toast(err instanceof Error ? err.message : String(err), "error");
     } finally {
       renewingTls = false;
-    }
-  }
-
-  async function generateTlsPolicy() {
-    try {
-      const pol = await api<JsonObject>(
-        "GET",
-        `/v1/tls/policy?zone_id=${encodeURIComponent(tlsZoneId.trim())}&domain=${encodeURIComponent(tlsDomain.trim())}`
-      );
-
-      tlsPolicyJson = JSON.stringify(pol, null, 2);
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : String(err), "error");
     }
   }
 
@@ -185,39 +154,43 @@
         (!tlsLive.private_dns || tlsLive.private_dns_ok)
     )
   );
+
+  const tlsKvItems = $derived<KeyValueItem[]>([
+    { label: "Console URL", content: consoleUrlValue },
+    {
+      label: "Certificate",
+      value: tlsCert.exists
+        ? `${tlsCert.issuer || "Let's Encrypt"} · expires ${shortDate(tlsCert.not_after)} (${tlsCert.days_remaining}d left)`
+        : tlsCert.error || "not issued",
+    },
+    {
+      label: "Edge Daemon",
+      value: `${tlsData.edge_loaded ? "loaded" : "not loaded"} (:${tlsData.https_port || 443} HTTPS, :${tlsData.dns_port || 53} DNS)`,
+      mono: true,
+    },
+    {
+      label: "DNS Modes",
+      value: `Public A (${tlsData.public_a ? "on" : "off"}) · Mesh Split-DNS (${tlsData.private_dns ? "on" : "off"})`,
+    },
+  ]);
 </script>
 
-<article class={CARD_CLS}>
+{#snippet consoleUrlValue()}
+  {#if safeTlsUrl}
+    <a href={safeTlsUrl} class="font-mono text-[12px]">{safeTlsUrl}</a>
+  {:else}
+    <span class="font-mono text-[12px]">{tlsData.domain || "-"}</span>
+  {/if}
+{/snippet}
+
+<Card as="article">
   <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
     <h3 class="m-0 text-[14px] font-semibold text-text">HTTPS &amp; Private Mesh DNS</h3>
     <Badge text={tlsBadge.text} variant={tlsBadge.variant} />
   </div>
 
   {#if tlsData.configured}
-    <dl class={`${KV_GRID_CLS} mb-2`}>
-      <dt class={KV_DT_CLS}>Console URL</dt>
-      <dd class={KV_DD_CLS}>
-        {#if safeTlsUrl}
-          <a href={safeTlsUrl} class="font-mono text-[12px]">{safeTlsUrl}</a>
-        {:else}
-          <span class="font-mono text-[12px]">{tlsData.domain || "-"}</span>
-        {/if}
-      </dd>
-      <dt class={KV_DT_CLS}>Certificate</dt>
-      <dd class={KV_DD_CLS}>
-        {tlsCert.exists
-          ? `${tlsCert.issuer || "Let's Encrypt"} · expires ${shortDate(tlsCert.not_after)} (${tlsCert.days_remaining}d left)`
-          : tlsCert.error || "not issued"}
-      </dd>
-      <dt class={KV_DT_CLS}>Edge Daemon</dt>
-      <dd class={`${KV_DD_CLS} font-mono text-[12px]`}>
-        {tlsData.edge_loaded ? "loaded" : "not loaded"} (:{tlsData.https_port || 443} HTTPS, :{tlsData.dns_port || 53} DNS)
-      </dd>
-      <dt class={KV_DT_CLS}>DNS Modes</dt>
-      <dd class={KV_DD_CLS}>
-        Public A ({tlsData.public_a ? "on" : "off"}) · Mesh Split-DNS ({tlsData.private_dns ? "on" : "off"})
-      </dd>
-    </dl>
+    <KeyValueList items={tlsKvItems} className="mb-2" />
     <div class="flex flex-wrap items-center gap-1.5">
       <button type="button" class="btn btn-sm" disabled={checkingTls} onclick={() => void checkLiveTls()}>
         Check Live
@@ -232,15 +205,9 @@
       </button>
     </div>
     {#if tlsLive}
-      <div class="mt-2">
-        <div
-          class={`flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] ${
-            tlsLiveOk ? "bg-ok-bg text-ok-text" : "bg-warn-bg text-warn-text"
-          }`}
-        >
-          {tlsLiveText(tlsLive)}
-        </div>
-      </div>
+      <AlertBanner variant={tlsLiveOk ? "ok" : "warn"} className="mt-2">
+        {tlsLiveText(tlsLive)}
+      </AlertBanner>
     {/if}
   {:else}
     <p class="text-text-soft text-[12px] m-0">
@@ -249,36 +216,14 @@
     </p>
   {/if}
 
-  <details class="mt-3.5 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3">
-    <summary class="cursor-pointer font-semibold text-[13px] text-text">
-      Route 53 TLS + DNS-01 IAM Policy Generator
-    </summary>
-    <div class="grid gap-3 min-w-0 mt-2">
-      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
-        <Field label="Route 53 Zone ID">
-          {#snippet children(id)}
-            <input {id} type="text" placeholder="Z1234567890ABC" bind:value={tlsZoneId} />
-          {/snippet}
-        </Field>
-        <Field label="TLS / DNS Domain">
-          {#snippet children(id)}
-            <input {id} type="text" placeholder="fleet.example.com" bind:value={tlsDomain} />
-          {/snippet}
-        </Field>
-      </div>
-      <div class="flex flex-wrap items-center justify-end gap-1.5">
-        <button type="button" class="btn btn-sm" onclick={() => void generateTlsPolicy()}>
-          Generate TLS IAM Policy
-        </button>
-      </div>
-    </div>
-    {#if tlsPolicyJson}
-      <div class="mt-2">
-        <div class="flex flex-wrap items-center justify-end gap-1.5 mb-2">
-          <CopyButton text={tlsPolicyJson} label="Copy Policy JSON" />
-        </div>
-        <pre class={CODE_PRE_CLS}>{tlsPolicyJson}</pre>
-      </div>
-    {/if}
-  </details>
-</article>
+  <Route53PolicyAccordion
+    summary="Route 53 TLS + DNS-01 IAM Policy Generator"
+    endpoint="/v1/tls/policy"
+    targetParam="domain"
+    targetLabel="TLS / DNS Domain"
+    targetPlaceholder="fleet.example.com"
+    buttonLabel="Generate TLS IAM Policy"
+    initialZoneId={tlsData.zone_id || defaultZoneId || ""}
+    initialTarget={tlsData.domain || ""}
+  />
+</Card>

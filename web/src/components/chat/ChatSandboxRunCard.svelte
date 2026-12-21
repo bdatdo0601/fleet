@@ -1,5 +1,6 @@
 <script lang="ts">
   import { formatToolDuration, type SandboxRunData } from '../../lib/chat/work';
+  import { normalizeSandboxRunLang } from '../../lib/chat/workStep';
   import { isObjectLike } from '../../lib/decode';
   import Badge from '../Badge.svelte';
 
@@ -19,20 +20,7 @@
 
   let isExpanded = $state(false);
 
-  const langLabel = $derived.by(() => {
-    const lang = String(data?.lang || "python").toLowerCase();
-
-    if (lang === 'sh' || lang === 'bash') {
-      return 'Shell';
-    }
-
-    if (lang === 'ts' || lang === 'typescript' || lang === 'js' || lang === 'javascript') {
-      return 'TypeScript';
-    }
-
-    return "Python";
-  });
-
+  const langLabel = $derived(normalizeSandboxRunLang(data?.lang, 'Python'));
   const exitCode = $derived(Number(data?.exit_code || 0));
 
   const durLabel = $derived.by(() => {
@@ -48,7 +36,19 @@
   const code = $derived(String(data?.code || "").trim());
   const stdout = $derived(String(data?.stdout || "").trim());
   const stderr = $derived(String(data?.stderr || "").trim());
+
+  const PILL_CLS =
+    "px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs";
 </script>
+
+{#snippet runBlock(label: string, text: string, isCode = false, isError = false)}
+  <div class="flex flex-col gap-[3px]">
+    <div class="text-xs text-text-soft">{label}</div>
+    <pre
+      class={`m-0 px-[9px] py-[7px] rounded-[6px] border bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words ${isError ? "border-danger-text text-danger-text" : "border-border"}`}
+    >{#if isCode}<code>{text}</code>{:else}{text}{/if}</pre>
+  </div>
+{/snippet}
 
 {#if isObjectLike(data)}
   <details
@@ -91,51 +91,24 @@
     {#if isExpanded}
       <div class="mt-2 pt-2 border-t border-dashed border-border flex flex-col gap-2">
         {#if code}
-          <div class="flex flex-col gap-[3px]">
-            <div class="text-xs text-text-soft">Code</div>
-            <pre
-              class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
-            ><code>{code}</code></pre>
-          </div>
+          {@render runBlock("Code", code, true)}
         {/if}
         {#if stdout}
-          <div class="flex flex-col gap-[3px]">
-            <div class="text-xs text-text-soft">Output</div>
-            <pre
-              class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
-            >{stdout}</pre>
-          </div>
+          {@render runBlock("Output", stdout)}
         {/if}
         {#if stderr}
-          <div class="flex flex-col gap-[3px]">
-            <div class="text-xs text-text-soft">Stderr</div>
-            <pre
-              class="m-0 px-[9px] py-[7px] rounded-[6px] border border-danger-text bg-bg font-mono text-xs leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words text-danger-text"
-            >{stderr}</pre>
-          </div>
+          {@render runBlock("Stderr", stderr, false, true)}
         {/if}
         {#if toolsUsed.length > 0 || newFiles.length > 0 || hosts.length > 0}
           <div class="flex flex-wrap gap-1.5">
             {#each toolsUsed as toolName}
-              <span
-                class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
-              >
-                {String(toolName)}
-              </span>
+              <span class={PILL_CLS}>{String(toolName)}</span>
             {/each}
             {#each newFiles as f}
-              <span
-                class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
-              >
-                {String(f)}
-              </span>
+              <span class={PILL_CLS}>{String(f)}</span>
             {/each}
             {#each hosts as h}
-              <span
-                class="px-[7px] py-0.5 rounded-full border border-border bg-bg text-text-muted font-mono text-xs"
-              >
-                ↗ {h}
-              </span>
+              <span class={PILL_CLS}>↗ {h}</span>
             {/each}
           </div>
         {/if}

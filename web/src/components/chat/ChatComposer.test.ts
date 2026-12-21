@@ -1,8 +1,18 @@
+// oxlint-disable landmines/colocated-tests -- component integration test exercises ChatComposer
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ComposerFastPathHint } from '../../lib/chat/composerAssist';
+import {
+  actionPopoverFromExecuteResponse,
+  type ComposerActionPopoverState,
+  type ComposerFastPathHint,
+} from '../../lib/chat/composerAssist';
+import {
+  dispatchComposerActionFormSubmit,
+  dispatchComposerFastPath,
+} from '../../lib/chat/composerAssistFastPath';
 import type { ComposerDraftState } from '../../lib/chat/composerMedia';
+import { isObjectLike, type JsonObject } from '../../lib/decode';
 import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
 import ChatComposer from './ChatComposer.svelte';
 
@@ -12,6 +22,72 @@ afterEach(() => {
   cleanup();
   localStorage.clear();
 });
+
+interface ComposerTestHandle {
+  clearAfterSend: (expected?: ComposerDraftState) => void;
+  openActionPopover: (next: ComposerActionPopoverState) => void;
+}
+
+function isComposerTestHandle(val: unknown): val is ComposerTestHandle {
+  return isObjectLike(val) && 'clearAfterSend' in val && 'openActionPopover' in val;
+}
+
+function renderComposerWithFastPath(opts: { focusedTopicId?: string; sent: ComposerDraftState[] }) {
+  const focusedTopicId = opts.focusedTopicId ?? '';
+  let composerApi: ComposerTestHandle | null = null;
+
+  const rendered = render(ChatComposer, {
+    props: {
+      activeChannel: 'general',
+      focusedTopicId,
+      onSend: (draft: ComposerDraftState) => {
+        opts.sent.push(draft);
+      },
+      onRunFastPath: async (draft: ComposerDraftState, fp: ComposerFastPathHint) => {
+        await dispatchComposerFastPath(fp, {
+          channel: 'general',
+          focusedTopicId,
+          isComposer: true,
+          text: draft.rawText,
+          replyTarget: draft.replyTarget,
+          draft,
+          clearComposerAfterSend: () => composerApi?.clearAfterSend(draft),
+          tryHandleSlashCommand: () => Promise.resolve(false),
+          onLoadChannelData: () => Promise.resolve(),
+          onOpenActionPopover: (res, d, hint) => {
+            const pop = actionPopoverFromExecuteResponse(res, d, hint);
+
+            if (pop) {
+              composerApi?.openActionPopover(pop);
+            }
+          },
+          onToast: () => undefined,
+        });
+      },
+      onExecuteActionForm: (popover: ComposerActionPopoverState, data: JsonObject) =>
+        dispatchComposerActionFormSubmit(popover, data, {
+          channel: 'general',
+          focusedTopicId,
+          isComposer: true,
+          text: popover.draft.rawText,
+          replyTarget: popover.draft.replyTarget,
+          draft: popover.draft,
+          clearComposerAfterSend: () => composerApi?.clearAfterSend(popover.draft),
+          tryHandleSlashCommand: () => Promise.resolve(false),
+          onLoadChannelData: () => Promise.resolve(),
+          onToast: () => undefined,
+        }),
+    },
+  });
+
+  const rawComp: unknown = rendered.component;
+
+  if (isComposerTestHandle(rawComp)) {
+    composerApi = rawComp;
+  }
+
+  return rendered;
+}
 
 describe('ChatComposer steering controls', () => {
   it('renders Steer and Queue when canSteerActiveRun is true and passes deliveryMode', async () => {
@@ -289,15 +365,7 @@ describe('ChatComposer steering controls', () => {
       })
     );
 
-    render(ChatComposer, {
-      props: {
-        activeChannel: 'general',
-        focusedTopicId: 'top-auth',
-        onSend: (draft: ComposerDraftState) => {
-          sent.push(draft);
-        },
-      },
-    });
+    renderComposerWithFastPath({ focusedTopicId: 'top-auth', sent });
 
     const textarea = await screen.findByPlaceholderText('Message assistant…');
     await fireEvent.input(textarea, { target: { value: 'close this topic now' } });
@@ -413,14 +481,7 @@ describe('ChatComposer steering controls', () => {
       })
     );
 
-    render(ChatComposer, {
-      props: {
-        activeChannel: 'general',
-        onSend: (draft: ComposerDraftState) => {
-          sent.push(draft);
-        },
-      },
-    });
+    renderComposerWithFastPath({ sent });
 
     const textarea = await screen.findByPlaceholderText('Message assistant…');
     await fireEvent.input(textarea, { target: { value: 'remind me to buy eggs' } });
@@ -513,15 +574,7 @@ describe('ChatComposer steering controls', () => {
       })
     );
 
-    render(ChatComposer, {
-      props: {
-        activeChannel: 'general',
-        focusedTopicId: 'top-1',
-        onSend: (draft: ComposerDraftState) => {
-          sent.push(draft);
-        },
-      },
-    });
+    renderComposerWithFastPath({ focusedTopicId: 'top-1', sent });
 
     const textarea = await screen.findByPlaceholderText('Message assistant…');
     await fireEvent.input(textarea, { target: { value: 'close this topic' } });

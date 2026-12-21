@@ -1,34 +1,9 @@
 import { api } from './api';
-import type { DigestIgnoreScope, DigestStreamFilter } from './digest';
-import type { DigestActionResponse, WorkerRunDetailResponse } from './triageTypes';
-import type { ChatTopic, DigestItem, DigestPageResponse } from './types';
-
-export function sortLedgerItems(items: DigestItem[]) {
-  return [...items].sort((a, b) => {
-    const ta = a.updated_at || a.created_at || '';
-    const tb = b.updated_at || b.created_at || '';
-
-    if (ta !== tb) {
-      return tb.localeCompare(ta);
-    }
-
-    return b.id.localeCompare(a.id);
-  });
-}
-
-export function mergeReadItems(existing: DigestItem[], incoming: DigestItem[]) {
-  const seen = new Set(existing.map((item) => item.id));
-  const merged = [...existing];
-
-  for (const item of incoming) {
-    if (!seen.has(item.id)) {
-      seen.add(item.id);
-      merged.push(item);
-    }
-  }
-
-  return merged;
-}
+import type {
+  DigestActionResponse,
+  DigestIgnoreScope,
+  WorkerRunDetailResponse,
+} from './triageTypes';
 
 export type DigestActionKind =
   | 'open_thread'
@@ -172,80 +147,6 @@ export function stopInboxItem(id: number) {
   return api('POST', `/v1/assistant/inbox/${id}/stop`, {});
 }
 
-export function fetchDigestPage(status: DigestStreamFilter, before = '', limit = 25) {
-  const params = new URLSearchParams({ status, limit: String(limit) });
-
-  if (before) {
-    params.set('before', before);
-  }
-
-  return api<DigestPageResponse>('GET', `/v1/assistant/digest?${params.toString()}`);
-}
-
-export function escalateDigestItem(digestId: string, channelId: string, note: string) {
-  return api<{ channel_id?: string; topic_id?: string }>(
-    'POST',
-    `/v1/assistant/digest/${encodeURIComponent(digestId)}/escalate`,
-    { channel_id: channelId || 'general', note }
-  );
-}
-
-export function muteDigestItem(digestId: string) {
-  return api('POST', `/v1/assistant/digest/${encodeURIComponent(digestId)}/mute`, {});
-}
-
-export function markDigestItemUnread(digestId: string) {
-  return api('POST', `/v1/assistant/digest/${encodeURIComponent(digestId)}/unread`, {});
-}
-
-export function buildUnreadDigestMap(digest: DigestItem[], extraUnread: DigestItem[]) {
-  const map = new Map<string, DigestItem>();
-
-  for (const item of digest) {
-    map.set(item.id, item);
-  }
-
-  for (const item of extraUnread) {
-    if (!map.has(item.id)) {
-      map.set(item.id, item);
-    }
-  }
-
-  return map;
-}
-
-export function buildScopedDigestList(
-  scope: string,
-  unreadItems: DigestItem[],
-  historyItems: DigestItem[]
-) {
-  if (scope === 'attention') {
-    return unreadItems;
-  }
-
-  if (scope === 'all') {
-    const map = new Map<string, DigestItem>();
-
-    for (const item of historyItems) {
-      map.set(item.id, item);
-    }
-
-    for (const item of unreadItems) {
-      if (!map.has(item.id)) {
-        map.set(item.id, item);
-      }
-    }
-
-    return sortLedgerItems([...map.values()]);
-  }
-
-  return sortLedgerItems(historyItems);
-}
-
-export function markAllDigestItemsRead() {
-  return api<{ marked?: number }>('POST', '/v1/assistant/digest/read-all', {});
-}
-
 export function fetchWorkerRunDetail(inboxId: number) {
   return api<WorkerRunDetailResponse>('GET', `/v1/assistant/inbox/${inboxId}/run`);
 }
@@ -259,29 +160,4 @@ export function escalateInboxWorkerRun(inboxId: number, channelId?: string) {
     topic_id: string;
     message_id?: number;
   }>('POST', `/v1/assistant/inbox/${inboxId}/escalate`, channelId ? { channel_id: channelId } : {});
-}
-
-interface TopicApprovalPatchBody {
-  approval_policy: '' | 'auto' | 'require_approval';
-  channel_id?: string;
-}
-
-export function patchTopicApprovalPolicy(
-  topicId: string,
-  approvalPolicy: '' | 'auto' | 'require_approval',
-  channelId?: string
-) {
-  const payload: TopicApprovalPatchBody = {
-    approval_policy: approvalPolicy,
-  };
-
-  if (channelId) {
-    payload.channel_id = channelId;
-  }
-
-  return api<{ topic?: ChatTopic }>(
-    'PATCH',
-    `/v1/assistant/topics/${encodeURIComponent(topicId)}`,
-    payload
-  );
 }

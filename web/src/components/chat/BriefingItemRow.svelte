@@ -1,5 +1,6 @@
 <script lang="ts">
   import { relTime } from "../../lib/api";
+  import { openCreateBriefingRuleModal } from "../../lib/chat/briefingActions";
   import {
     type BriefingItem,
     briefLineForItem,
@@ -15,12 +16,11 @@
   } from "../../lib/chat/briefingText";
   import { type MergeTargetOption, mergeBriefings } from "../../lib/chat/briefingTracks";
   import { readErrorMessage } from "../../lib/decode";
-  import type { DigestIgnoreScope } from "../../lib/digest";
   import type { ExternalLink } from "../../lib/externalLinks";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
+  import type { DigestIgnoreScope } from "../../lib/triageTypes";
   import Badge from "../Badge.svelte";
-  import CreateTriageRuleModal from "../triage/CreateTriageRuleModal.svelte";
   import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
   import BriefingFullTextModal from "./BriefingFullTextModal.svelte";
   import BriefingItemMenu from "./BriefingItemMenu.svelte";
@@ -76,17 +76,9 @@
 
   function openRuleModal() {
     closeMenu();
-    appStore.openModal(
-      "Create Triage Rule",
-      CreateTriageRuleModal,
-      {
-        briefingId: item.digest_id,
-        category: item.category,
-        subject: item.subject,
-        traceKey: item.trace_key,
-        initialName: `Filter ${item.group_label || item.category || item.subject}`,
-      },
-      { wide: true },
+    openCreateBriefingRuleModal(
+      item,
+      `Filter ${item.group_label || item.category || item.subject}`,
     );
   }
 

@@ -329,7 +329,7 @@
   });
 </script>
 
-{#if embedded}
+{#snippet surfaceBody()}
   {#if !isObjectLike(surfaceData)}
     <div class={A2UI_EMPTY_CLS}>Invalid A2UI surface</div>
   {:else if !(rootID && byID.has(rootID))}
@@ -346,6 +346,10 @@
       ctx={nodeCtx}
     />
   {/if}
+{/snippet}
+
+{#if embedded}
+  {@render surfaceBody()}
 {:else}
   <div class={A2UI_SURFACE_CARD_CLS}>
     {#if title}
@@ -355,22 +359,7 @@
         {title}
       </div>
     {/if}
-    {#if !isObjectLike(surfaceData)}
-      <div class={A2UI_EMPTY_CLS}>Invalid A2UI surface</div>
-    {:else if !(rootID && byID.has(rootID))}
-      <div class={A2UI_EMPTY_CLS}>Empty A2UI surface</div>
-    {:else}
-      <A2UINodeRenderer
-        compID={rootID}
-        itemScope={scopeItem}
-        visiting={[]}
-        isSurfaceRoot={true}
-        {modelRevision}
-        {activeTabs}
-        {submittedButtons}
-        ctx={nodeCtx}
-      />
-    {/if}
+    {@render surfaceBody()}
     {#if !actionView.interactive && actionView.badgeText}
       <div class="flex items-center gap-1.5 pt-2 border-t border-border-subtle text-[11px] text-text-muted">
         <Badge text={actionView.badgeText} variant={actionView.badgeVariant} />

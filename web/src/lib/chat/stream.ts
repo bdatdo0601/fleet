@@ -1,35 +1,45 @@
+import { api } from '../api';
 import {
   getArrayProp,
   getBooleanProp,
   getNumberProp,
+  getObjectProp,
+  getStringProp,
   type JsonObject,
   readErrorMessage,
 } from '../decode';
+import { subscribeFleetSSE } from '../stores/appSse';
+import { SSE_EVENT_TYPES } from '../stores/appTypes';
 import { createStreamSSEHandler } from './streamEvents';
-import {
-  classifyStreamStatusDot,
-  formatActivityHeadline,
-  formatStreamHeadPhase,
-  isPureRoutingRun,
-  shortModelName,
-} from './streamHeadline';
-import {
-  mergeChatMessages,
-  messageDOMKey,
-  messageRenderKey,
-  optimisticMatchesServerMessage,
-  reconcileMessageNodes,
-} from './streamMerge';
+import { classifyStreamStatusDot, isPureRoutingRun } from './streamHeadline';
 import {
   applyServerRunSnapshotToEntry,
   cancelFrame,
   createEmptyStreamEntry,
-  createFetchApi,
+  decodeSSEPayload,
   resolveActiveRunKey,
   snapshotEntry,
   streamKeyOf,
 } from './streamRunState';
 import type {
+  ActiveRunState,
+  ChatStreamController,
+  ChatStreamControllerDeps,
+  StreamApiFn,
+  StreamEntry,
+  StreamRuntimeState,
+} from './streamTypes';
+
+export {
+  classifyStreamStatusDot,
+  formatActivityHeadline,
+  isPureRoutingRun,
+  shortModelName,
+} from './streamHeadline';
+
+export { mergeChatMessages, messageDOMKey, optimisticMatchesServerMessage } from './streamMerge';
+
+export type {
   ActiveRunState,
   ActiveToolCall,
   ChatMessage,
@@ -38,10 +48,6 @@ import type {
   ConfirmedMessageEntry,
   ConfirmedMessagesInput,
   MessagePatchPayload,
-  MessageRenderKeyOptions,
-  ReconcileContainer,
-  ReconcileEntry,
-  ReconcileNode,
   SSEEventDetail,
   SSEEventPayload,
   StreamApiFn,
@@ -53,47 +59,10 @@ import type {
   ToastLevel,
 } from './streamTypes';
 
-export {
-  type ActiveRunState,
-  type ActiveToolCall,
-  type ChatMessage,
-  type ChatStreamController,
-  type ChatStreamControllerDeps,
-  type ConfirmedMessageEntry,
-  type ConfirmedMessagesInput,
-  classifyStreamStatusDot,
-  formatActivityHeadline,
-  formatStreamHeadPhase,
-  isPureRoutingRun,
-  type MessagePatchPayload,
-  type MessageRenderKeyOptions,
-  mergeChatMessages,
-  messageDOMKey,
-  messageRenderKey,
-  optimisticMatchesServerMessage,
-  type ReconcileContainer,
-  type ReconcileEntry,
-  type ReconcileNode,
-  reconcileMessageNodes,
-  type SSEEventDetail,
-  type SSEEventPayload,
-  type StreamApiFn,
-  type StreamEntry,
-  type StreamEntrySnapshot,
-  type StreamFrameHandle,
-  type StreamStatusClassification,
-  type StreamStep,
-  shortModelName,
-  type ToastLevel,
-};
+const STREAM_SSE_TYPES = ['status', ...SSE_EVENT_TYPES];
 
-function isArrayOf<T>(value: readonly T[] | null | undefined): value is readonly T[] {
-  return Array.isArray(value);
-}
-
-function noop() {
-  return undefined;
-}
+const defaultApi: StreamApiFn = (method, path, body, opts) =>
+  api<JsonObject | null>(method, path, body, { signal: opts?.signal ?? undefined });
 
 /**
  * Pure callback-driven controller managing SSE subscription, reconnection reloads,
@@ -105,11 +74,10 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     activeChannel,
     initialStreamStatus = 'connecting',
     api: injectedApi,
-    fetchFn = typeof fetch !== 'undefined' ? fetch.bind(globalThis) : undefined,
     listenWindow = true,
     getFocusedTopicID,
     isNearBottom = () => false,
-    scrollMessagesToBottom = noop,
+    scrollMessagesToBottom = () => undefined,
     loadChannelData,
     refreshAllTopics = null,
     onChannelsUpdated,
@@ -118,112 +86,101 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     onToast,
   } = deps;
 
-  const callApi: StreamApiFn =
-    injectedApi ||
-    (fetchFn
-      ? createFetchApi(fetchFn)
-      : () => Promise.reject(new Error('No fetch or api implementation provided')));
-
+  const callApi = injectedApi ?? defaultApi;
   const activeStreams = new Map<string, StreamEntry>();
   const endedRunIDs = new Set<string>();
-  const routingRevealTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const safetyCancelTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  let queuedCount = 0;
-  let channelAttentionTimer: ReturnType<typeof setTimeout> | null = null;
-  let allTopicsTimer: ReturnType<typeof setTimeout> | null = null;
-  let gapResyncTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastSSESeq: number | null = null;
-  let lastStreamStatus = initialStreamStatus || 'connecting';
-  let currentStatusInfo = classifyStreamStatusDot(lastStreamStatus);
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  const getStreams = () => {
-    const focus = getFocusedTopicID();
-
-    return Array.from(activeStreams.values()).map((entry) => snapshotEntry(entry, focus));
+  const state: StreamRuntimeState = {
+    lastStreamStatus: initialStreamStatus || 'connecting',
+    lastSSESeq: null,
+    queuedCount: 0,
   };
 
-  const getVisibleStreams = (focusedTopicID?: string) => {
-    const focus = focusedTopicID !== undefined ? focusedTopicID : getFocusedTopicID();
+  let currentStatusInfo = classifyStreamStatusDot(state.lastStreamStatus);
 
-    return Array.from(activeStreams.values())
-      .map((entry) => snapshotEntry(entry, focus))
-      .filter((snap) => snap.visible);
+  const clearTimer = (id: string) => {
+    const t = timers.get(id);
+
+    if (t) {
+      clearTimeout(t);
+      timers.delete(id);
+    }
   };
 
-  const scheduleRoutingRevealIfNeeded = (entry: StreamEntry) => {
-    if (!isPureRoutingRun(entry) || routingRevealTimers.has(entry.key)) {
+  const setTimer = (id: string, delayMs: number, fn: () => void, replace = false) => {
+    if (!replace && timers.has(id)) {
       return;
     }
 
-    const timer = setTimeout(() => {
-      routingRevealTimers.delete(entry.key);
-      const cur = activeStreams.get(entry.key);
+    clearTimer(id);
+    timers.set(
+      id,
+      setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, delayMs)
+    );
+  };
 
-      if (cur) {
-        cur.routingRevealed = true;
-        emitStreams();
+  const clearTimersByPrefix = (prefix: string) => {
+    for (const [id, t] of timers) {
+      if (!prefix || id.startsWith(prefix)) {
+        clearTimeout(t);
+        timers.delete(id);
       }
-    }, 350);
+    }
+  };
 
-    routingRevealTimers.set(entry.key, timer);
+  const getStreams = () =>
+    Array.from(activeStreams.values(), (entry) => snapshotEntry(entry, getFocusedTopicID()));
+
+  const getVisibleStreams = (focusedTopicID?: string) => {
+    const focus = focusedTopicID ?? getFocusedTopicID();
+
+    return Array.from(activeStreams.values(), (entry) => snapshotEntry(entry, focus)).filter(
+      (snap) => snap.visible
+    );
   };
 
   const emitStreams = () => {
     for (const entry of activeStreams.values()) {
-      scheduleRoutingRevealIfNeeded(entry);
+      if (isPureRoutingRun(entry)) {
+        setTimer(`r:${entry.key}`, 350, () => {
+          const cur = activeStreams.get(entry.key);
+
+          if (cur) {
+            cur.routingRevealed = true;
+            emitStreams();
+          }
+        });
+      }
     }
 
-    onStreamsChange?.(getStreams(), queuedCount);
-  };
-
-  const clearTopicTimers = (key: string) => {
-    const rt = routingRevealTimers.get(key);
-
-    if (rt) {
-      clearTimeout(rt);
-      routingRevealTimers.delete(key);
-    }
-
-    const st = safetyCancelTimers.get(key);
-
-    if (st) {
-      clearTimeout(st);
-      safetyCancelTimers.delete(key);
-    }
+    onStreamsChange?.(getStreams(), state.queuedCount);
   };
 
   const clearStreamEntry = (topicID: string) => {
     const key = streamKeyOf(topicID);
-    clearTopicTimers(key);
+    clearTimer(`r:${key}`);
+    clearTimer(`s:${key}`);
 
     const entry = activeStreams.get(key);
 
-    if (!entry) {
-      emitStreams();
-
-      return;
+    if (entry) {
+      cancelFrame(entry.raf);
+      cancelFrame(entry.workRaf);
+      entry.raf = null;
+      entry.workRaf = null;
+      activeStreams.delete(key);
     }
 
-    cancelFrame(entry.raf);
-    entry.raf = null;
-    cancelFrame(entry.workRaf);
-    entry.workRaf = null;
-    activeStreams.delete(key);
     emitStreams();
   };
 
   const clearAllStreams = () => {
-    for (const t of routingRevealTimers.values()) {
-      clearTimeout(t);
-    }
-
-    routingRevealTimers.clear();
-
-    for (const t of safetyCancelTimers.values()) {
-      clearTimeout(t);
-    }
-
-    safetyCancelTimers.clear();
+    clearTimersByPrefix('r:');
+    clearTimersByPrefix('s:');
 
     for (const entry of activeStreams.values()) {
       cancelFrame(entry.raf);
@@ -255,53 +212,18 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     return currentStatusInfo;
   };
 
-  setStatus(lastStreamStatus);
+  setStatus(state.lastStreamStatus);
 
   const refreshChannelsNow = async () => {
     try {
       const res = await callApi('GET', '/v1/assistant/channels', undefined, { signal });
 
-      if (signal?.aborted) {
-        return;
+      if (!signal?.aborted) {
+        onChannelsUpdated?.(getArrayProp(res, 'channels'));
       }
-
-      onChannelsUpdated?.(getArrayProp(res, 'channels'));
     } catch {
       return;
     }
-  };
-
-  const scheduleChannelAttentionRefresh = () => {
-    if (channelAttentionTimer) {
-      return;
-    }
-
-    channelAttentionTimer = setTimeout(() => {
-      channelAttentionTimer = null;
-      void refreshChannelsNow();
-    }, 400);
-  };
-
-  const scheduleAllTopicsRefresh = () => {
-    if (!refreshAllTopics || allTopicsTimer) {
-      return;
-    }
-
-    allTopicsTimer = setTimeout(() => {
-      allTopicsTimer = null;
-      void refreshAllTopics();
-    }, 300);
-  };
-
-  const scheduleGapResync = () => {
-    if (gapResyncTimer) {
-      return;
-    }
-
-    gapResyncTimer = setTimeout(() => {
-      gapResyncTimer = null;
-      void loadChannelData();
-    }, 150);
   };
 
   const markRunEnded = (runKey: string) => {
@@ -311,18 +233,16 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
 
     endedRunIDs.add(runKey);
 
-    while (endedRunIDs.size > 200) {
+    if (endedRunIDs.size > 200) {
       const oldest = endedRunIDs.values().next().value;
 
-      if (oldest === undefined) {
-        break;
+      if (oldest !== undefined) {
+        endedRunIDs.delete(oldest);
       }
-
-      endedRunIDs.delete(oldest);
     }
   };
 
-  const syncSingleServerRun = (r: ActiveRunState, snapshotSeq: number, seen: Set<string>) => {
+  const syncOneRun = (r: ActiveRunState, snapshotSeq: number, seen: Set<string>) => {
     const k = resolveActiveRunKey(r);
 
     if (!k || endedRunIDs.has(k)) {
@@ -343,11 +263,10 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     runsList: readonly ActiveRunState[] | null | undefined,
     snapshotSeq: number = 0
   ) => {
-    const list = isArrayOf(runsList) ? runsList : [];
     const seen = new Set<string>();
 
-    for (const r of list) {
-      syncSingleServerRun(r, snapshotSeq, seen);
+    for (const r of runsList ?? []) {
+      syncOneRun(r, snapshotSeq, seen);
     }
 
     for (const [k, entry] of Array.from(activeStreams.entries())) {
@@ -379,28 +298,19 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
 
   const scheduleSafetyCancelReload = (key: string) => {
     onToast?.('Stopping run…', 'info');
-    const prevTimer = safetyCancelTimers.get(key);
-
-    if (prevTimer) {
-      clearTimeout(prevTimer);
-    }
-
-    const safety = setTimeout(() => {
-      safetyCancelTimers.delete(key);
-
-      if ((key && activeStreams.has(key)) || (!key && activeStreams.size > 0)) {
-        void loadChannelData();
-      }
-    }, 2500);
-
-    safetyCancelTimers.set(key, safety);
+    setTimer(
+      `s:${key}`,
+      2500,
+      () => {
+        if ((key && activeStreams.has(key)) || (!key && activeStreams.size > 0)) {
+          void loadChannelData();
+        }
+      },
+      true
+    );
   };
 
-  const finishCancelResponse = (
-    res: JsonObject | null,
-    entryKey: string | null,
-    cancelTopicID: string
-  ) => {
+  const finishCancel = (res: JsonObject | null, entryKey: string | null, cancelTopicID: string) => {
     if (getBooleanProp(res, 'cancelled_run') || getNumberProp(res, 'cancelled_queued', 0) > 0) {
       scheduleSafetyCancelReload(entryKey ?? cancelTopicID);
 
@@ -427,7 +337,6 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
         : streamKeyOf(entry?.run.topic_id) || key;
 
     const targetKey = entry ? key : '';
-
     markStopping(targetKey, true);
 
     try {
@@ -438,7 +347,7 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
         { signal }
       );
 
-      finishCancelResponse(res, entry ? key : null, cancelTopicID);
+      finishCancel(res, entry ? key : null, cancelTopicID);
     } catch (err) {
       markStopping(targetKey, false);
       onToast?.(readErrorMessage(err), 'error');
@@ -447,18 +356,11 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
 
   const handleSSE = createStreamSSEHandler({
     deps,
+    state,
     activeStreams,
     endedRunIDs,
-    routingRevealTimers,
-    getLastStreamStatus: () => lastStreamStatus,
-    setLastStreamStatus: (s) => {
-      lastStreamStatus = s;
-    },
-    getLastSSESeq: () => lastSSESeq,
-    setLastSSESeq: (seq) => {
-      lastSSESeq = seq;
-    },
-    scheduleGapResync,
+    clearRevealTimer: (key) => clearTimer(`r:${key}`),
+    scheduleGapResync: () => setTimer('d:gap', 150, () => void loadChannelData()),
     markRunEnded,
     setStatus,
     emitStreams,
@@ -466,18 +368,16 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     clearStreamEntry,
     clearAllStreams,
     refreshChannelsNow,
-    scheduleChannelAttentionRefresh,
-    scheduleAllTopicsRefresh,
+    scheduleChannelAttentionRefresh: () =>
+      setTimer('d:channels', 400, () => void refreshChannelsNow()),
+    scheduleAllTopicsRefresh: () => {
+      if (refreshAllTopics) {
+        setTimer('d:topics', 300, () => void refreshAllTopics());
+      }
+    },
     isNearBottom,
     scrollMessagesToBottom,
-    adjustQueuedCount: (delta: number) => {
-      queuedCount = Math.max(0, queuedCount + delta);
-    },
   });
-
-  const onFleetSSEEvent = (ev: Event) => {
-    handleSSE(ev);
-  };
 
   const onFleetOnline = () => {
     void loadChannelData();
@@ -485,8 +385,15 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     void refreshAllTopics?.();
   };
 
+  let unbindSSE: (() => void) | null = null;
+
   if (listenWindow && typeof window !== 'undefined') {
-    window.addEventListener('fleet-sse', onFleetSSEEvent);
+    unbindSSE = subscribeFleetSSE(STREAM_SSE_TYPES, (detail) => {
+      handleSSE({
+        type: getStringProp(detail, 'type'),
+        payload: decodeSSEPayload(getObjectProp(detail, 'payload')),
+      });
+    });
     window.addEventListener('fleet-online', onFleetOnline);
   }
 
@@ -495,9 +402,9 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     syncServerActiveRuns,
     getStreams,
     getVisibleStreams,
-    getQueuedCount: () => queuedCount,
+    getQueuedCount: () => state.queuedCount,
     setQueuedCount: (n: number) => {
-      queuedCount = n || 0;
+      state.queuedCount = n || 0;
       emitStreams();
     },
     getStatus: () => currentStatusInfo,
@@ -528,25 +435,11 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     cancelStreamRun,
     refreshChannelsNow,
     destroy: () => {
-      if (channelAttentionTimer) {
-        clearTimeout(channelAttentionTimer);
-        channelAttentionTimer = null;
-      }
-
-      if (allTopicsTimer) {
-        clearTimeout(allTopicsTimer);
-        allTopicsTimer = null;
-      }
-
-      if (gapResyncTimer) {
-        clearTimeout(gapResyncTimer);
-        gapResyncTimer = null;
-      }
-
+      clearTimersByPrefix('');
       clearAllStreams();
+      unbindSSE?.();
 
       if (listenWindow && typeof window !== 'undefined') {
-        window.removeEventListener('fleet-sse', onFleetSSEEvent);
         window.removeEventListener('fleet-online', onFleetOnline);
       }
     },

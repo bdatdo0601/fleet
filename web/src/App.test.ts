@@ -46,7 +46,7 @@ describe('App shell routing and admin console integration', () => {
 
     render(App);
 
-    await screen.findByText(/Waiting for approval/);
+    await screen.findByText(/Waiting for approval/, undefined, { timeout: 5000 });
     expect(document.body.textContent).toContain('2');
     expect(document.body.textContent).toContain('3');
 
@@ -159,7 +159,7 @@ describe('App shell routing and admin console integration', () => {
 
     window.location.hash = '#telemetry';
     window.dispatchEvent(new HashChangeEvent('hashchange'));
-    await screen.findByRole('heading', { name: 'Observability' });
+    await screen.findByRole('heading', { name: 'Observability' }, { timeout: 5000 });
 
     window.location.hash = '#system';
     window.dispatchEvent(new HashChangeEvent('hashchange'));
@@ -507,26 +507,27 @@ describe('App shell routing and admin console integration', () => {
     expect(navLabels).toEqual(['#chat', '#overview', '#agent', '#fleet', '#plugins', '#system']);
 
     await fireEvent.click(screen.getByRole('tab', { name: 'Observability' }));
-    await screen.findByRole('heading', { name: 'Observability' });
+    await screen.findByRole('heading', { name: 'Observability' }, { timeout: 5000 });
 
     await fireEvent.click(screen.getByRole('tab', { name: 'Event Stream' }));
     await screen.findByRole('heading', { name: 'Event Stream' });
 
     await fireEvent.click(within(mainNav).getByRole('link', { name: /^Agent/i }));
     window.dispatchEvent(new HashChangeEvent('hashchange'));
-    await screen.findByRole('heading', { name: /^Agent$/ });
+    await screen.findByRole('heading', { name: /^Agent$/ }, { timeout: 5000 });
     await screen.findByText('fleet-deploy');
 
-    await fireEvent.click(screen.getByRole('button', { name: /Memory/i }));
+    const agentTabs = screen.getByRole('tablist', { name: 'Agent workspace sections' });
+    await fireEvent.click(within(agentTabs).getByRole('tab', { name: /^Memory/i }));
     await screen.findByText('test-mem');
 
-    await fireEvent.click(screen.getByRole('button', { name: /^Actions$/i }));
+    await fireEvent.click(within(agentTabs).getByRole('tab', { name: /^Actions$/i }));
     await screen.findByText('Set reminder');
     expect(window.location.hash).toBe('#agent/actions');
 
     await fireEvent.click(within(mainNav).getByRole('link', { name: /^Fleet/i }));
     window.dispatchEvent(new HashChangeEvent('hashchange'));
-    await screen.findByRole('heading', { name: /^Fleet$/ });
+    await screen.findByRole('heading', { name: /^Fleet$/ }, { timeout: 5000 });
     await screen.findByText('fleet-worker');
 
     await fireEvent.click(screen.getByRole('tab', { name: 'Devices' }));

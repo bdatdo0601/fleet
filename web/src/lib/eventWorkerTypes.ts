@@ -1,5 +1,15 @@
 import type { JsonObject } from './decode';
 
+export type DigestStreamFilter =
+  | 'all'
+  | 'open'
+  | 'notified'
+  | 'investigating'
+  | 'handled'
+  | 'noise';
+
+export type DigestIgnoreScope = 'item' | 'source' | 'briefing_only' | `stream:${string}`;
+
 export interface EventDecision {
   id: number;
   raw_event_id?: number;
@@ -178,21 +188,4 @@ export interface InboxQueueResponse {
   items: InboxQueueItem[];
   counts?: InboxQueueCounts;
   workers?: WorkerPoolSnapshot;
-}
-
-export interface OutboxRecord {
-  id: number;
-  channel_id: string;
-  priority: string;
-  title?: string;
-  body: string;
-  actionable?: boolean;
-  time_sensitive?: boolean;
-  expires_at?: string;
-  notify_action?: string;
-  notify_actor?: string;
-  notify_reason?: string;
-  delivered: boolean;
-  created_at: string;
-  delivered_at?: string;
 }

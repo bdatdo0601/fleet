@@ -98,11 +98,11 @@ describe('actionLibrary helpers', () => {
 
     expect(editDraft.id).toBe('remind_me');
     expect(editDraft.label).toBe('Set reminder');
-    expect(editDraft.examplesText).toBe('remind me to buy eggs\nping me at 5pm');
-    expect(editDraft.requiresFocusedTopic).toBe(true);
-    expect(editDraft.minOngoingTopics).toBe(2);
-    expect(editDraft.channelsCsv).toBe('general, ops');
-    expect(editDraft.inputSchemaJson).toContain('"message"');
+    expect(editDraft.examples_text).toBe('remind me to buy eggs\nping me at 5pm');
+    expect(editDraft.requires_focused_topic).toBe(true);
+    expect(editDraft.min_ongoing_topics).toBe(2);
+    expect(editDraft.channels_csv).toBe('general, ops');
+    expect(editDraft.input_schema_json).toContain('"message"');
 
     const cloneDraft = actionToEditorDraft(src, true);
 
@@ -123,8 +123,8 @@ describe('actionLibrary helpers', () => {
     badSchema.id = 'custom.ping';
     badSchema.label = 'Ping';
     badSchema.trigger = 'Ping service';
-    badSchema.targetRef = 'mcp.srv.ping';
-    badSchema.inputSchemaJson = '{not-json';
+    badSchema.target_ref = 'mcp.srv.ping';
+    badSchema.input_schema_json = '{not-json';
 
     expect(buildActionSavePayload(badSchema)).toEqual({
       payload: null,
@@ -136,8 +136,8 @@ describe('actionLibrary helpers', () => {
     badExtract.id = 'custom.ping';
     badExtract.label = 'Ping';
     badExtract.trigger = 'Ping service';
-    badExtract.targetRef = 'mcp.srv.ping';
-    badExtract.extractFieldsJson = '["array"]';
+    badExtract.target_ref = 'mcp.srv.ping';
+    badExtract.extract_fields_json = '["array"]';
 
     expect(buildActionSavePayload(badExtract)).toEqual({
       payload: null,
@@ -150,16 +150,16 @@ describe('actionLibrary helpers', () => {
     valid.label = 'Log metric';
     valid.description = 'Record a metric point';
     valid.trigger = 'User asks to log a metric';
-    valid.examplesText = 'log metric latency 42ms\n\nrecord latency';
-    valid.targetKind = 'mcp';
-    valid.targetRef = 'mcp.metrics.record';
-    valid.executionPolicy = 'form';
-    valid.transcriptMode = 'compact_log';
+    valid.examples_text = 'log metric latency 42ms\n\nrecord latency';
+    valid.target_kind = 'mcp';
+    valid.target_ref = 'mcp.metrics.record';
+    valid.execution_policy = 'form';
+    valid.transcript_mode = 'compact_log';
     valid.enabled = false;
-    valid.requiresOnlineDevices = true;
-    valid.channelsCsv = 'ops, general';
-    valid.inputSchemaJson = '{"type":"object","properties":{"name":{"type":"string"}}}';
-    valid.extractFieldsJson = '{"name":{"type":"text","instructions":"Metric name"}}';
+    valid.requires_online_devices = true;
+    valid.channels_csv = 'ops, general';
+    valid.input_schema_json = '{"type":"object","properties":{"name":{"type":"string"}}}';
+    valid.extract_fields_json = '{"name":{"type":"text","instructions":"Metric name"}}';
 
     const built = buildActionSavePayload(valid);
 

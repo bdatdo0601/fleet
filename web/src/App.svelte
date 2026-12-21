@@ -1,20 +1,85 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { type Component, onMount } from "svelte";
   import MobileHeader from "./components/MobileHeader.svelte";
   import ModalHost from "./components/ModalHost.svelte";
   import NavDrawer from "./components/NavDrawer.svelte";
   import SideNav from "./components/SideNav.svelte";
   import ToastContainer from "./components/ToastContainer.svelte";
+  import AlertBanner from "./components/ui/AlertBanner.svelte";
+  import EmptyState from "./components/ui/EmptyState.svelte";
   import { AUTH_REQUIRED_EVENT } from "./lib/api";
-  import { getStringProp, readJsonObject } from "./lib/decode";
+  import { getStringProp, readErrorMessage, readJsonObject } from "./lib/decode";
   import { appStore } from "./lib/stores/app.svelte";
   import type { NavContext } from "./lib/types";
-  import AgentsView from "./views/AgentsView.svelte";
-  import AgentView from "./views/AgentView.svelte";
-  import ChatView from "./views/ChatView.svelte";
-  import OverviewView from "./views/OverviewView.svelte";
-  import PluginsView from "./views/PluginsView.svelte";
-  import SystemView from "./views/SystemView.svelte";
+
+  type AdminRoute = "overview" | "agent" | "fleet" | "plugins" | "system";
+
+  type AdminViewComponent = Component<{ ctx: NavContext; subRoute: string }>;
+
+  type ChatViewComponent = Component<{ ctx?: Partial<NavContext>; sub?: string }>;
+
+  const ADMIN_VIEW_LOADERS = {
+    overview: () => import("./views/OverviewView.svelte"),
+    agent: () => import("./views/AgentView.svelte"),
+    fleet: () => import("./views/AgentsView.svelte"),
+    plugins: () => import("./views/PluginsView.svelte"),
+    system: () => import("./views/SystemView.svelte"),
+  } satisfies { [K in AdminRoute]: () => Promise<{ default: AdminViewComponent }> };
+
+  let loadedAdminViews = $state<Partial<{ [K in AdminRoute]: AdminViewComponent }>>({});
+  let loadedChatView = $state<ChatViewComponent | null>(null);
+  let viewLoadError = $state("");
+
+  const activeAdminRoute = $derived<AdminRoute | null>(
+    appStore.route === "chat"
+      ? null
+      : appStore.route === "agent" ||
+          appStore.route === "fleet" ||
+          appStore.route === "plugins" ||
+          appStore.route === "system"
+        ? appStore.route
+        : "overview",
+  );
+
+  const ActiveAdminView = $derived(
+    activeAdminRoute ? (loadedAdminViews[activeAdminRoute] ?? null) : null,
+  );
+
+  $effect(() => {
+    if (appStore.route === "chat") {
+      if (loadedChatView) {
+        return;
+      }
+
+      viewLoadError = "";
+      void import("./views/ChatView.svelte").then(
+        (mod) => {
+          loadedChatView = mod.default;
+        },
+        (err) => {
+          viewLoadError = readErrorMessage(err, "Failed to load Chat view");
+        },
+      );
+
+      return;
+    }
+
+    const route = activeAdminRoute;
+
+    if (!route || loadedAdminViews[route]) {
+      return;
+    }
+
+    viewLoadError = "";
+    void ADMIN_VIEW_LOADERS[route]().then(
+      (mod) => {
+        loadedAdminViews = { ...loadedAdminViews, [route]: mod.default };
+      },
+      (err) => {
+        viewLoadError = readErrorMessage(err, "Failed to load view");
+      },
+    );
+  });
 
   function badgeFor(id: string) {
     const ov = appStore.overview;
@@ -31,11 +96,7 @@
       return ov.memory?.pending_proposals || 0;
     }
 
-    if (id === "chat") {
-      return appStore.chatBadgeCount(ov);
-    }
-
-    return 0;
+    return id === "chat" ? appStore.chatBadgeCount(ov) : 0;
   }
 
   const navCtx: NavContext = {
@@ -83,8 +144,7 @@
 
     const onAuthRequired = (ev: Event) => {
       if (ev instanceof CustomEvent) {
-        const obj = readJsonObject(ev.detail);
-        const raw = getStringProp(obj, "loginUrl");
+        const raw = getStringProp(readJsonObject(ev.detail), "loginUrl");
 
         if (raw.startsWith("/")) {
           authLoginUrl = raw;
@@ -163,29 +223,24 @@
       tabindex="-1"
     >
     {#if appStore.loadError && !appStore.overview}
-      <div
-        class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] bg-danger-bg px-3.5 py-2.5 text-[13px] text-danger-text"
-      >
+      <AlertBanner variant="danger" role="alert">
         Unable to load fleet overview: {appStore.loadError}
-      </div>
+      </AlertBanner>
     {:else if !appStore.overview}
-      <div
-        class="rounded-[12px] border border-dashed border-border bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] px-[18px] py-7 text-center text-text-soft"
-      >
-        Loading fleet console…
-      </div>
+      <EmptyState description="Loading fleet console…" />
+    {:else if viewLoadError}
+      <AlertBanner variant="danger" role="alert">{viewLoadError}</AlertBanner>
     {:else if appStore.route === "chat"}
-      <ChatView ctx={navCtx} sub={appStore.subRoute} />
-    {:else if appStore.route === "agent"}
-      <AgentView ctx={navCtx} subRoute={appStore.subRoute} />
-    {:else if appStore.route === "fleet"}
-      <AgentsView ctx={navCtx} subRoute={appStore.subRoute} />
-    {:else if appStore.route === "plugins"}
-      <PluginsView ctx={navCtx} subRoute={appStore.subRoute} />
-    {:else if appStore.route === "system"}
-      <SystemView ctx={navCtx} subRoute={appStore.subRoute} />
+      {#if loadedChatView}
+        {@const ChatView = loadedChatView}
+        <ChatView ctx={navCtx} sub={appStore.subRoute} />
+      {:else}
+        <EmptyState description="Loading chat…" />
+      {/if}
+    {:else if ActiveAdminView}
+      <ActiveAdminView ctx={navCtx} subRoute={appStore.subRoute} />
     {:else}
-      <OverviewView ctx={navCtx} subRoute={appStore.subRoute} />
+      <EmptyState description="Loading view…" />
     {/if}
     </main>
   </div>

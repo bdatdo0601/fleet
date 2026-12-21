@@ -1,4 +1,5 @@
 import { isNumber } from '../decode';
+import { formatElapsedSince } from '../format';
 import {
   buildToolStepModel,
   classifyToolKind,
@@ -6,7 +7,6 @@ import {
   DETAIL_VISIBILITY_STORAGE_KEY,
   type DetailVisibility,
   type DetailVisibilityOption,
-  formatElapsedSince,
   formatToolDuration,
   hasSandboxRunData,
   isDefinedStep,
@@ -296,25 +296,4 @@ export function buildWorkTimelineModel({
     isLive,
     open,
   } satisfies WorkTimelineModel;
-}
-
-/**
- * Build a collapsed disclosure model for tool steps executed during a turn.
- */
-export function buildToolStepsDisclosureModel(
-  steps: readonly (ToolStep | null | undefined)[] | null | undefined,
-  title = '',
-  opts: Omit<WorkTimelineOptions, 'steps' | 'title'> = {}
-) {
-  if (!Array.isArray(steps) || steps.length === 0) {
-    return null;
-  }
-
-  const fallbackTitle = title || `${steps.length} tool${steps.length === 1 ? '' : 's'} used`;
-
-  return buildWorkTimelineModel({
-    steps,
-    title: fallbackTitle,
-    ...opts,
-  });
 }

@@ -15,8 +15,8 @@
     persistedAgentFilter,
     subscribeAgentSessionsSSE,
   } from "../lib/agentsModals";
-  import { api, fetchPathsCatalog } from "../lib/api";
-import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
+  import { type AbortScope, api, createAbortScope, fetchPathsCatalog } from "../lib/api";
+  import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type {
     AgentSession,
@@ -91,27 +91,19 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
 
   let sessionsSeq = 0;
   let providersSeq = 0;
-  let manualAbort: AbortController | null = null;
+  let manualScope: AbortScope | null = null;
 
   function nextManualSignal(base?: AbortSignal) {
-    manualAbort?.abort();
-    const ac = new AbortController();
-    manualAbort = ac;
+    manualScope?.dispose();
+    const scope = createAbortScope(base);
+    manualScope = scope;
 
-    if (base) {
-      if (base.aborted) {
-        ac.abort();
-      } else {
-        base.addEventListener("abort", () => ac.abort(), { once: true });
-      }
-    }
-
-    return ac.signal;
+    return scope.signal;
   }
 
   onDestroy(() => {
-    manualAbort?.abort();
-    manualAbort = null;
+    manualScope?.dispose();
+    manualScope = null;
   });
 
   async function loadSessionsAndPaths(signal?: AbortSignal) {
@@ -230,36 +222,25 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   $effect(() => {
     const activeTab = tab;
     const refreshKey = `${appStore.routeEpoch}:${appStore.refreshEpoch}`;
-    const ac = new AbortController();
-    const externalSig = ctx?.signal;
-    const onExternalAbort = () => ac.abort();
+    const scope = createAbortScope(ctx?.signal);
 
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-
-        return;
-      }
-
-      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    if (scope.signal.aborted) {
+      return scope.dispose;
     }
 
     if (lastSessionRefreshKey !== refreshKey) {
-      void loadSessionsAndPaths(ac.signal).then((ok) => {
-        if (ok && !ac.signal.aborted) {
+      void loadSessionsAndPaths(scope.signal).then((ok) => {
+        if (ok && !scope.signal.aborted) {
           lastSessionRefreshKey = refreshKey;
         }
       });
     }
 
     if (activeTab === "nodes") {
-      void loadProviders(ac.signal);
+      void loadProviders(scope.signal);
     }
 
-    return () => {
-      ac.abort();
-      externalSig?.removeEventListener("abort", onExternalAbort);
-    };
+    return scope.dispose;
   });
 
   $effect(() =>
@@ -502,12 +483,12 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   {:else if tab === "devices"}
     <DevicesView {ctx} embedded={true} />
   {:else if tab === "paths"}
-    <div
-      class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-accent-soft text-accent-text mb-3"
-    >
-      <span>Harness quotas and usage tiles are tracked on Overview.</span>
-      <a href="#overview" class="btn btn-sm">View Quotas →</a>
-    </div>
+    <AlertBanner variant="info" className="mb-3">
+      Harness quotas and usage tiles are tracked on Overview.
+      {#snippet actions()}
+        <a href="#overview" class="btn btn-sm">View Quotas →</a>
+      {/snippet}
+    </AlertBanner>
     <Section
       title="Known Directories & Repos"
       subtitle="Captured automatically from active sessions, spawns, and routing configs"

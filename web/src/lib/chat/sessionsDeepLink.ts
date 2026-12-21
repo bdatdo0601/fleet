@@ -1,12 +1,48 @@
-import { sessionCaps } from './sessionsFormat';
-import type {
-  AgentSessionRecord,
-  ClientPlatform,
-  NavigatorLike,
-  ResolvedSessionDeepLink,
-  RexPocketHrefParams,
-  RexTargetInfo,
-} from './sessionsTypes';
+import { sessionCaps } from '../agents';
+import type { AgentSession } from '../types';
+
+export interface NavigatorLike {
+  userAgent?: string;
+  platform?: string;
+  maxTouchPoints?: number;
+}
+
+export type ClientPlatform = 'android' | 'ios' | 'macos' | 'other';
+
+export interface RexTargetInfo {
+  host: string;
+  device: string;
+  session: string;
+  block: string;
+  rexPocketUrl: string;
+  rexAppUrl: string;
+}
+
+export interface ResolvedSessionDeepLink {
+  kind: 'web' | 'terminal';
+  platform: string;
+  label: string;
+  appUrl: string;
+  appLabel: string;
+  url: string;
+  copyText: string;
+  hint: string;
+  rexTarget: RexTargetInfo | null;
+}
+
+export interface RexPocketHrefParams {
+  host?: string;
+  device?: string;
+  session?: string;
+  block?: string;
+}
+
+export type DeepLinkSession = Partial<AgentSession> & {
+  full_raw_id?: string;
+  remote_url?: string;
+  rex_session?: string;
+  rex_block?: string;
+};
 
 function trimStr(val: string | undefined) {
   return (val || '').trim();
@@ -131,7 +167,7 @@ export function buildRexPocketHref({
   return sanitizeExternalHref(`rexpocket://open?${params.toString()}`);
 }
 
-function buildSSHAttachCommand(session: Partial<AgentSessionRecord>, deviceHost: string) {
+function buildSSHAttachCommand(session: DeepLinkSession, deviceHost: string) {
   const dev = (session.device || '').trim();
   const host = (deviceHost || dev || 'host').trim();
   const rawHarness = (session.harness || 'claude').trim().toLowerCase();
@@ -200,7 +236,7 @@ function resolveRexTerminalLabel(platform: string) {
 }
 
 interface DeepLinkContext {
-  s: Partial<AgentSessionRecord>;
+  s: DeepLinkSession;
   platform: string;
   remoteURL: string;
   sshHref: string;
@@ -210,12 +246,7 @@ interface DeepLinkContext {
   appLabel: string;
 }
 
-function buildRexTargetInfo(
-  s: Partial<AgentSessionRecord>,
-  remoteUI: string,
-  device: string,
-  rexHost: string
-) {
+function buildRexTargetInfo(s: DeepLinkSession, remoteUI: string, device: string, rexHost: string) {
   const backend = trimStr(s.backend).toLowerCase();
   const rexSession = trimStr(s.rex_session);
   const rexBlock = trimStr(s.rex_block);
@@ -273,11 +304,7 @@ function normalizeAntigravityRemoteUrl(raw: string) {
   }
 }
 
-function resolveEffectiveRemoteUI(
-  s: Partial<AgentSessionRecord>,
-  remoteUI: string,
-  remoteURL: string
-) {
+function resolveEffectiveRemoteUI(s: DeepLinkSession, remoteUI: string, remoteURL: string) {
   const harness = trimStr(s.harness).toLowerCase();
   const backend = trimStr(s.backend).toLowerCase();
 
@@ -300,7 +327,7 @@ function resolveEffectiveRemoteUI(
 }
 
 function buildDeepLinkContext(
-  session: Partial<AgentSessionRecord> | null | undefined,
+  session: DeepLinkSession | null | undefined,
   deviceIPMap: Readonly<Record<string, string | undefined>>,
   opts: { platform?: string }
 ) {
@@ -344,7 +371,7 @@ function buildDeepLinkContext(
  * Resolve provider-specific Open-in-App deep link and fallback attach metadata.
  */
 export function resolveSessionDeepLink(
-  session: Partial<AgentSessionRecord> | null | undefined,
+  session: DeepLinkSession | null | undefined,
   deviceIPMap: Readonly<Record<string, string | undefined>> = {},
   opts: { platform?: string } = {}
 ) {

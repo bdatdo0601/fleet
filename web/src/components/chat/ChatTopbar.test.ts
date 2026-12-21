@@ -44,7 +44,6 @@ describe('Chat drawer cards, topbar select, and #events redirect', () => {
       run_count: 1,
       max_runs: 0,
       model: '',
-      match_query: '',
       settings_tab: '',
       raw: { id: 'timer-1', name: 'Nightly check', cron_expr: '0 2 * * *' },
     };
@@ -146,7 +145,6 @@ describe('Chat drawer cards, topbar select, and #events redirect', () => {
         },
         schedulesBadgeCount: 0,
         sandboxEnabled: false,
-        isEventsFeed: false,
         activeTopicObj: null,
         onNavigate: (h: string) => {
           navigated.push(h);
@@ -208,7 +206,6 @@ describe('Chat drawer cards, topbar select, and #events redirect', () => {
         },
         schedulesBadgeCount: 0,
         sandboxEnabled: false,
-        isEventsFeed: false,
         activeTopicObj: {
           id: 'top-focus-1',
           channel_id: 'general',

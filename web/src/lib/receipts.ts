@@ -7,7 +7,6 @@ export function createReceiptAckState() {
     messageIDs: new Set<number>(),
     approvalIDs: new Set<string>(),
     outboxIDs: new Set<number>(),
-    digestIDs: new Set<string>(),
   } satisfies ReceiptAckState;
 }
 
@@ -31,7 +30,6 @@ export interface ReadReceiptInput {
   messageIDs?: number[];
   approvalIDs?: string[];
   outboxIDs?: number[];
-  digestIDs?: string[];
 }
 
 export interface BuiltReadReceipt {
@@ -43,13 +41,11 @@ export interface BuiltReadReceipt {
     message_ids?: number[];
     approval_ids?: string[];
     outbox_ids?: number[];
-    digest_ids?: string[];
   };
   newWatermark: number;
   newMsgs: number[];
   newAprs: string[];
   newOutbox: number[];
-  newDigests: string[];
 }
 
 function collectNewPositiveIDs(
@@ -113,8 +109,7 @@ function assembleReceiptPayload(
   newWatermark: number,
   newMsgs: number[],
   newAprs: string[],
-  newOutbox: number[],
-  newDigests: string[]
+  newOutbox: number[]
 ) {
   const payload: BuiltReadReceipt['payload'] = {
     source,
@@ -144,17 +139,12 @@ function assembleReceiptPayload(
     payload.outbox_ids = newOutbox;
   }
 
-  if (newDigests.length > 0) {
-    payload.digest_ids = newDigests;
-  }
-
   return {
     payload,
     newWatermark,
     newMsgs,
     newAprs,
     newOutbox,
-    newDigests,
   } satisfies BuiltReadReceipt;
 }
 
@@ -175,14 +165,12 @@ export function buildReadReceiptPayload(
 
   const newAprs = collectNewStringIDs(input.approvalIDs ?? [], ackState?.approvalIDs);
   const newOutbox = collectNewPositiveIDs(input.outboxIDs ?? [], ackState?.outboxIDs, 0);
-  const newDigests = collectNewStringIDs(input.digestIDs ?? [], ackState?.digestIDs);
 
   if (
     newWatermark === 0 &&
     newMsgs.length === 0 &&
     newAprs.length === 0 &&
-    newOutbox.length === 0 &&
-    newDigests.length === 0
+    newOutbox.length === 0
   ) {
     return null;
   }
@@ -196,20 +184,11 @@ export function buildReadReceiptPayload(
     newWatermark,
     newMsgs,
     newAprs,
-    newOutbox,
-    newDigests
+    newOutbox
   );
 }
 
 const defaultReceiptAckState = createReceiptAckState();
-
-export function forgetDigestReadAck(id: string) {
-  const cleanID = id.trim();
-
-  if (cleanID) {
-    defaultReceiptAckState.digestIDs.delete(cleanID);
-  }
-}
 
 function recordAckState(built: BuiltReadReceipt, channelID: string) {
   const prevWatermark = channelID ? defaultReceiptAckState.channelWatermark.get(channelID) || 0 : 0;
@@ -230,14 +209,9 @@ function recordAckState(built: BuiltReadReceipt, channelID: string) {
     defaultReceiptAckState.outboxIDs.add(id);
   }
 
-  for (const id of built.newDigests) {
-    defaultReceiptAckState.digestIDs.add(id);
-  }
-
   trimBoundedSet(defaultReceiptAckState.messageIDs);
   trimBoundedSet(defaultReceiptAckState.approvalIDs);
   trimBoundedSet(defaultReceiptAckState.outboxIDs);
-  trimBoundedSet(defaultReceiptAckState.digestIDs);
 
   return prevWatermark;
 }
@@ -261,10 +235,6 @@ function rollbackAckState(built: BuiltReadReceipt, channelID: string, prevWaterm
 
   for (const id of built.newOutbox) {
     defaultReceiptAckState.outboxIDs.delete(id);
-  }
-
-  for (const id of built.newDigests) {
-    defaultReceiptAckState.digestIDs.delete(id);
   }
 }
 

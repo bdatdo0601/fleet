@@ -29,18 +29,16 @@ import type {
   SSEEventDetail,
   SSEEventPayload,
   StreamEntry,
+  StreamRuntimeState,
   StreamStatusClassification,
 } from './streamTypes';
 
 export interface StreamEventContext {
   deps: ChatStreamControllerDeps;
+  state: StreamRuntimeState;
   activeStreams: Map<string, StreamEntry>;
   endedRunIDs: Set<string>;
-  routingRevealTimers: Map<string, ReturnType<typeof setTimeout>>;
-  getLastStreamStatus: () => string;
-  setLastStreamStatus: (status: string) => void;
-  getLastSSESeq: () => number | null;
-  setLastSSESeq: (seq: number | null) => void;
+  clearRevealTimer: (runKey: string) => void;
   scheduleGapResync: () => void;
   markRunEnded: (runKey: string) => void;
   setStatus: (txt: string) => StreamStatusClassification;
@@ -53,68 +51,23 @@ export interface StreamEventContext {
   scheduleAllTopicsRefresh: () => void;
   isNearBottom: () => boolean;
   scrollMessagesToBottom: () => void;
-  adjustQueuedCount?: (delta: number) => void;
-}
-
-function clearRevealTimer(
-  routingRevealTimers: Map<string, ReturnType<typeof setTimeout>>,
-  key: string
-) {
-  const rt = routingRevealTimers.get(key);
-
-  if (rt) {
-    clearTimeout(rt);
-    routingRevealTimers.delete(key);
-  }
 }
 
 export function createStreamSSEHandler(ctx: StreamEventContext) {
-  const {
-    deps,
-    activeStreams,
-    endedRunIDs,
-    routingRevealTimers,
-    getLastStreamStatus,
-    setLastStreamStatus,
-    getLastSSESeq,
-    setLastSSESeq,
-    scheduleGapResync,
-    markRunEnded,
-    setStatus,
-    emitStreams,
-    ensureStreamEntry,
-    clearStreamEntry,
-    clearAllStreams,
-    refreshChannelsNow,
-    scheduleChannelAttentionRefresh,
-    scheduleAllTopicsRefresh,
-    isNearBottom,
-    scrollMessagesToBottom,
-    adjustQueuedCount,
-  } = ctx;
+  const { deps, state, activeStreams, endedRunIDs } = ctx;
+  const { activeChannel, loadChannelData } = deps;
 
-  const {
-    activeChannel,
-    loadChannelData,
-    refreshAllTopics = null,
-    fetchLocationStatus,
-    onLocationUpdated,
-    onAutoApproveUpdated,
-    onToast,
-    onSessionsSSE,
-    onSchedulesSSE,
-    onBriefingSSE,
-    onDismissPendingApproval,
-    onApprovalCreated,
-    onMessageCreated,
-    onMessageUpdated,
-    onTopicsUpdated,
-    onGrantUpdated,
-    onChannelReset,
-  } = deps;
+  const emitAndFollow = () => {
+    const nearBottom = ctx.isNearBottom();
+    ctx.emitStreams();
+
+    if (nearBottom) {
+      ctx.scrollMessagesToBottom();
+    }
+  };
 
   const handleReadyEvent = (d: SSEEventPayload) => {
-    const prev = getLastStreamStatus();
+    const prev = state.lastStreamStatus;
 
     const wasDisconnected =
       Boolean(d.reconnected) ||
@@ -122,22 +75,22 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
       prev === 'disconnected' ||
       prev === 'offline';
 
-    setLastStreamStatus('live');
-    setStatus('live');
+    state.lastStreamStatus = 'live';
+    ctx.setStatus('live');
 
     if (isNumber(d.seq) && d.seq > 0) {
-      setLastSSESeq(d.seq);
+      state.lastSSESeq = d.seq;
     }
 
     if (wasDisconnected) {
-      onSessionsSSE?.('resync', d);
+      deps.onSessionsSSE?.('resync', d);
       void loadChannelData();
-      void refreshChannelsNow();
-      void refreshAllTopics?.();
+      void ctx.refreshChannelsNow();
+      void deps.refreshAllTopics?.();
     }
 
-    onSchedulesSSE?.('ready', d);
-    onBriefingSSE?.('ready', d);
+    deps.onSchedulesSSE?.('ready', d);
+    deps.onBriefingSSE?.('ready', d);
   };
 
   const trackSSESeq = (type: string, d: SSEEventPayload) => {
@@ -147,15 +100,13 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
       return 0;
     }
 
-    const prevSeq = getLastSSESeq();
-
-    if (type !== 'ready' && prevSeq !== null && seq > prevSeq + 1) {
-      scheduleGapResync();
-      onSessionsSSE?.('resync', d);
+    if (type !== 'ready' && state.lastSSESeq !== null && seq > state.lastSSESeq + 1) {
+      ctx.scheduleGapResync();
+      deps.onSessionsSSE?.('resync', d);
     }
 
-    if (prevSeq === null || seq > prevSeq) {
-      setLastSSESeq(seq);
+    if (state.lastSSESeq === null || seq > state.lastSSESeq) {
+      state.lastSSESeq = seq;
     }
 
     return seq;
@@ -163,13 +114,12 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
 
   const handleRunStartedOrUpdated = (type: string, d: SSEEventPayload, seq: number) => {
     if (d.channel_id !== activeChannel) {
-      scheduleAllTopicsRefresh();
+      ctx.scheduleAllTopicsRefresh();
 
       return;
     }
 
     const runKey = resolveRunKey(d);
-    const tid = resolvePayloadTopicID(d);
 
     if (!runKey) {
       return;
@@ -182,31 +132,23 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     }
 
     const existing = activeStreams.get(runKey);
-    const entry = ensureStreamEntry(runKey);
+    const entry = ctx.ensureStreamEntry(runKey);
 
     if (type === 'run.started' && !existing) {
       cancelFrame(entry.raf);
       entry.raf = null;
-      clearRevealTimer(routingRevealTimers, runKey);
+      ctx.clearRevealTimer(runKey);
     }
 
-    const snapshot = decodeActiveRunFromData(runKey, tid, d.data);
+    const snapshot = decodeActiveRunFromData(runKey, resolvePayloadTopicID(d), d.data);
 
-    if (!applyServerRunSnapshotToEntry(entry, snapshot, seq)) {
-      return;
-    }
-
-    emitStreams();
-
-    if (isNearBottom()) {
-      scrollMessagesToBottom();
+    if (applyServerRunSnapshotToEntry(entry, snapshot, seq)) {
+      emitAndFollow();
     }
   };
 
   const scheduleWorkOrTextFrame = (entry: StreamEntry, isReasoning: boolean) => {
-    const curFrame = isReasoning ? entry.workRaf : entry.raf;
-
-    if (curFrame) {
+    if (isReasoning ? entry.workRaf : entry.raf) {
       return;
     }
 
@@ -217,12 +159,7 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
         entry.raf = null;
       }
 
-      const nearBottom = isNearBottom();
-      emitStreams();
-
-      if (nearBottom) {
-        scrollMessagesToBottom();
-      }
+      emitAndFollow();
     });
 
     if (isReasoning) {
@@ -232,185 +169,154 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     }
   };
 
-  const handleRunToolStart = (runKey: string, d: SSEEventPayload, seq: number) => {
-    const entry = ensureStreamEntry(runKey);
+  const liveRunKey = (d: SSEEventPayload) => {
+    const key = d.channel_id === activeChannel ? resolveRunKey(d) : '';
 
-    if (!entry.run.topic_id) {
-      entry.run.topic_id = resolvePayloadTopicID(d);
-    }
-
-    entry.routingRevealed = true;
-    entry.lastSeq = Math.max(entry.lastSeq, seq);
-    applyToolStartToEntry(entry, d.data);
-    const nearBottom = isNearBottom();
-    emitStreams();
-
-    if (nearBottom) {
-      scrollMessagesToBottom();
-    }
+    return key && !endedRunIDs.has(key) ? key : '';
   };
 
   const handleRunTool = (d: SSEEventPayload, seq: number) => {
-    if (d.channel_id !== activeChannel) {
-      return;
-    }
+    const runKey = liveRunKey(d);
 
-    const runKey = resolveRunKey(d);
-
-    if (!runKey || endedRunIDs.has(runKey)) {
+    if (!runKey) {
       return;
     }
 
     if (getStringProp(d.data, 'state') === 'start') {
-      handleRunToolStart(runKey, d, seq);
+      const entry = ctx.ensureStreamEntry(runKey);
+      entry.run.topic_id = entry.run.topic_id || resolvePayloadTopicID(d);
+      entry.routingRevealed = true;
+      entry.lastSeq = Math.max(entry.lastSeq, seq);
+      applyToolStartToEntry(entry, d.data);
+      emitAndFollow();
 
       return;
     }
 
     const entry = activeStreams.get(runKey);
 
-    if (!entry) {
-      return;
+    if (entry) {
+      entry.lastSeq = Math.max(entry.lastSeq, seq);
+      applyToolDoneToEntry(entry, d.data);
+      emitAndFollow();
     }
-
-    entry.lastSeq = Math.max(entry.lastSeq, seq);
-    applyToolDoneToEntry(entry, d.data);
-    const nearBottom = isNearBottom();
-    emitStreams();
-
-    if (nearBottom) {
-      scrollMessagesToBottom();
-    }
-  };
-
-  const applyReasoningDelta = (entry: StreamEntry, delta: string) => {
-    entry.reasoning += delta;
-
-    if (!entry.run.has_text) {
-      entry.run.phase = 'thinking';
-    }
-
-    scheduleWorkOrTextFrame(entry, true);
   };
 
   const applyTextDelta = (entry: StreamEntry, delta: string) => {
     const hadText = Boolean(entry.run.has_text);
     entry.text += delta;
 
-    if (entry.text.trim().length > 0) {
+    if (entry.text.trim()) {
       entry.run.phase = 'streaming';
       entry.run.has_text = true;
     }
 
     if (!hadText && entry.run.has_text) {
-      emitStreams();
+      ctx.emitStreams();
     }
 
     scheduleWorkOrTextFrame(entry, false);
   };
 
   const handleRunDelta = (d: SSEEventPayload, seq: number) => {
-    if (d.channel_id !== activeChannel) {
+    const runKey = liveRunKey(d);
+
+    if (!runKey) {
       return;
     }
 
-    const runKey = resolveRunKey(d);
-
-    if (!runKey || endedRunIDs.has(runKey)) {
-      return;
-    }
-
-    const entry = ensureStreamEntry(runKey);
+    const entry = ctx.ensureStreamEntry(runKey);
     entry.run.topic_id = entry.run.topic_id || resolvePayloadTopicID(d);
     entry.routingRevealed = true;
     entry.lastSeq = Math.max(entry.lastSeq, seq);
-
     const delta = getStringProp(d.data, 'delta');
 
     if (getStringProp(d.data, 'kind', 'text') === 'reasoning') {
-      applyReasoningDelta(entry, delta);
-    } else {
-      applyTextDelta(entry, delta);
-    }
-  };
+      entry.reasoning += delta;
+      entry.run.phase = entry.run.has_text ? entry.run.phase : 'thinking';
+      scheduleWorkOrTextFrame(entry, true);
 
-  const handleRunRound = (d: SSEEventPayload, seq: number) => {
-    const runKey = d.channel_id === activeChannel ? resolveRunKey(d) : '';
-    const entry = runKey ? activeStreams.get(runKey) : undefined;
-
-    if (!entry) {
       return;
     }
 
-    applyRoundToEntry(entry, d.data, seq);
-    emitStreams();
-  };
-
-  const handleRunSteered = (d: SSEEventPayload, seq: number) => {
-    if (d.channel_id !== activeChannel) {
-      return;
-    }
-
-    adjustQueuedCount?.(-(getNumberProp(d.data, 'count', 1) || 1));
-    const runKey = resolveRunKey(d);
-    const entry = runKey ? activeStreams.get(runKey) : undefined;
-
-    if (entry) {
-      applySteerToEntry(entry, d.data, seq);
-    }
-
-    emitStreams();
+    applyTextDelta(entry, delta);
   };
 
   const handleRunEnded = (d: SSEEventPayload, seq: number) => {
     if (d.channel_id !== activeChannel) {
-      scheduleAllTopicsRefresh();
+      ctx.scheduleAllTopicsRefresh();
 
       return;
     }
 
     const runKey = resolveRunKey(d);
-
-    if (runKey) {
-      markRunEnded(runKey);
-    }
-
-    const status = getStringProp(d.data, 'status');
-    const nearBottom = isNearBottom();
+    const nearBottom = ctx.isNearBottom();
     const msg = decodeStreamChatMessage(d.data?.message);
 
+    if (runKey) {
+      ctx.markRunEnded(runKey);
+    }
+
     if (msg) {
-      onMessageCreated?.(msg, seq);
+      deps.onMessageCreated?.(msg, seq);
     }
 
     if (runKey) {
-      clearStreamEntry(runKey);
+      ctx.clearStreamEntry(runKey);
     }
 
-    const errMsg = status === 'error' ? readErrorMessage(d.data?.error, '') : '';
+    const errMsg =
+      getStringProp(d.data, 'status') === 'error' ? readErrorMessage(d.data?.error, '') : '';
 
     if (errMsg) {
-      onToast?.(errMsg, 'error');
+      deps.onToast?.(errMsg, 'error');
     }
 
     if (msg && nearBottom) {
-      scrollMessagesToBottom();
+      ctx.scrollMessagesToBottom();
     }
   };
 
-  const handleMessageCreatedEvent = (d: SSEEventPayload, seq: number) => {
+  const handleApprovalSSE = (type: string, d: SSEEventPayload) => {
+    ctx.scheduleChannelAttentionRefresh();
+
+    if (type === 'approval_decided') {
+      const decidedID = readDataIDString(d.data);
+      const dismissedLocally = Boolean(decidedID && deps.onDismissPendingApproval?.(decidedID));
+
+      if (d.channel_id !== activeChannel && !dismissedLocally) {
+        ctx.scheduleAllTopicsRefresh();
+      }
+
+      return;
+    }
+
+    if (d.channel_id !== activeChannel) {
+      ctx.scheduleAllTopicsRefresh();
+
+      return;
+    }
+
+    if (isJsonObject(d.data) && deps.onApprovalCreated) {
+      deps.onApprovalCreated(readJsonObject(toJsonValue(d.data)) ?? {});
+    } else {
+      void loadChannelData();
+    }
+  };
+
+  const handleMessageCreated = (d: SSEEventPayload, seq: number) => {
     if (d.channel_id !== activeChannel) {
       return;
     }
 
     const msg = decodeStreamChatMessage(d.data);
 
-    if (msg && onMessageCreated) {
-      const nearBottom = isNearBottom();
-      onMessageCreated(msg, seq);
+    if (msg && deps.onMessageCreated) {
+      const nearBottom = ctx.isNearBottom();
+      deps.onMessageCreated(msg, seq);
 
       if (nearBottom) {
-        scrollMessagesToBottom();
+        ctx.scrollMessagesToBottom();
       }
 
       return;
@@ -419,145 +325,106 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     void loadChannelData();
   };
 
-  const handleMessageUpdatedEvent = (d: SSEEventPayload) => {
+  const handleMessageUpdated = (d: SSEEventPayload) => {
     if (d.channel_id !== activeChannel || !isJsonObject(d.data)) {
       return;
     }
 
     const msgID = getNumberProp(d.data, 'id', 0);
 
-    if (msgID > 0 && onMessageUpdated?.(buildMessagePatchFromData(msgID, d.data))) {
-      return;
-    }
-
-    void loadChannelData();
-  };
-
-  const handleTopicsUpdatedEvent = (d: SSEEventPayload) => {
-    scheduleChannelAttentionRefresh();
-
-    if (d.channel_id === activeChannel) {
-      const topicObj = decodeTopicFromData(d.data);
-
-      if (onTopicsUpdated) {
-        onTopicsUpdated(topicObj);
-      } else {
-        void loadChannelData();
-      }
-    } else {
-      scheduleAllTopicsRefresh();
-    }
-  };
-
-  const handleApprovalSSE = (type: string, d: SSEEventPayload) => {
-    scheduleChannelAttentionRefresh();
-
-    if (type === 'approval_decided') {
-      const decidedID = readDataIDString(d.data);
-      const dismissedLocally = Boolean(decidedID && onDismissPendingApproval?.(decidedID));
-
-      if (d.channel_id !== activeChannel && !dismissedLocally) {
-        scheduleAllTopicsRefresh();
-      }
-
-      return;
-    }
-
-    if (d.channel_id !== activeChannel) {
-      scheduleAllTopicsRefresh();
-
-      return;
-    }
-
-    if (isJsonObject(d.data) && onApprovalCreated) {
-      onApprovalCreated(readJsonObject(toJsonValue(d.data)) ?? {});
-    } else {
+    if (!(msgID > 0 && deps.onMessageUpdated?.(buildMessagePatchFromData(msgID, d.data)))) {
       void loadChannelData();
     }
   };
 
-  const dispatchChannelSSE = (type: string, d: SSEEventPayload, seq: number) => {
-    switch (type) {
-      case 'run.started':
-      case 'run.updated':
-        handleRunStartedOrUpdated(type, d, seq);
+  const handleTopicsUpdated = (d: SSEEventPayload) => {
+    ctx.scheduleChannelAttentionRefresh();
 
-        return true;
-      case 'run.tool':
-        handleRunTool(d, seq);
+    if (d.channel_id !== activeChannel) {
+      ctx.scheduleAllTopicsRefresh();
+    } else if (deps.onTopicsUpdated) {
+      deps.onTopicsUpdated(decodeTopicFromData(d.data));
+    } else {
+      void loadChannelData();
+    }
 
-        return true;
-      case 'run.delta':
-        handleRunDelta(d, seq);
+    deps.onBriefingSSE?.('topics_updated', d);
+  };
 
-        return true;
-      case 'run.round':
-        handleRunRound(d, seq);
+  const eventHandlers = new Map<string, (d: SSEEventPayload, seq: number) => void>([
+    ['run.started', (d, seq) => handleRunStartedOrUpdated('run.started', d, seq)],
+    ['run.updated', (d, seq) => handleRunStartedOrUpdated('run.updated', d, seq)],
+    ['run.tool', handleRunTool],
+    ['run.delta', handleRunDelta],
+    [
+      'run.round',
+      (d, seq) => {
+        const entry =
+          d.channel_id === activeChannel ? activeStreams.get(resolveRunKey(d)) : undefined;
 
-        return true;
-      case 'run.steered':
-        handleRunSteered(d, seq);
+        if (entry) {
+          applyRoundToEntry(entry, d.data, seq);
+          ctx.emitStreams();
+        }
+      },
+    ],
+    [
+      'run.steered',
+      (d, seq) => {
+        if (d.channel_id !== activeChannel) {
+          return;
+        }
 
-        return true;
-      case 'run.ended':
-        handleRunEnded(d, seq);
+        state.queuedCount = Math.max(
+          0,
+          state.queuedCount - (getNumberProp(d.data, 'count', 1) || 1)
+        );
+        const entry = activeStreams.get(resolveRunKey(d));
 
-        return true;
-      case 'message.created':
-        handleMessageCreatedEvent(d, seq);
+        if (entry) {
+          applySteerToEntry(entry, d.data, seq);
+        }
 
-        return true;
-      case 'message.updated':
-        handleMessageUpdatedEvent(d);
-
-        return true;
-      case 'messages.invalidate':
+        ctx.emitStreams();
+      },
+    ],
+    ['run.ended', handleRunEnded],
+    ['message.created', handleMessageCreated],
+    ['message.updated', handleMessageUpdated],
+    [
+      'messages.invalidate',
+      (d) => {
         if (d.channel_id === activeChannel) {
           void loadChannelData();
         }
-
-        return true;
-      default:
-        return false;
-    }
-  };
-
-  const dispatchNonRunChannelSSE = (type: string, d: SSEEventPayload) => {
-    switch (type) {
-      case 'topics_updated':
-        handleTopicsUpdatedEvent(d);
-        onBriefingSSE?.(type, d);
-
-        return true;
-      case 'approval':
-      case 'approval_decided':
-        handleApprovalSSE(type, d);
-
-        return true;
-      case 'grant_updated':
+      },
+    ],
+    ['topics_updated', handleTopicsUpdated],
+    ['approval', (d) => handleApprovalSSE('approval', d)],
+    ['approval_decided', (d) => handleApprovalSSE('approval_decided', d)],
+    [
+      'grant_updated',
+      (d) => {
         if (d.channel_id === activeChannel) {
-          if (onGrantUpdated) {
-            onGrantUpdated();
-          } else {
-            void loadChannelData();
-          }
+          void (deps.onGrantUpdated ? deps.onGrantUpdated() : loadChannelData());
+        }
+      },
+    ],
+    [
+      'channel_reset',
+      (d) => {
+        if (d.channel_id !== activeChannel) {
+          ctx.scheduleAllTopicsRefresh();
+
+          return;
         }
 
-        return true;
-      case 'channel_reset':
-        if (d.channel_id === activeChannel) {
-          clearAllStreams();
-          onChannelReset?.();
-          void loadChannelData();
-        } else {
-          scheduleAllTopicsRefresh();
-        }
-
-        return true;
-      default:
-        return false;
-    }
-  };
+        ctx.clearAllStreams();
+        deps.onChannelReset?.();
+        void loadChannelData();
+      },
+    ],
+  ]);
 
   return (evOrDetail: CustomEvent<SSEEventDetail> | SSEEventDetail) => {
     const detail = extractSSEDetail(evOrDetail);
@@ -566,8 +433,8 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     const seq = trackSSESeq(type, d);
 
     if (type === 'status') {
-      setLastStreamStatus(d.status || 'live');
-      setStatus(d.status || 'live');
+      state.lastStreamStatus = d.status || 'live';
+      ctx.setStatus(state.lastStreamStatus);
 
       return;
     }
@@ -578,23 +445,14 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
       return;
     }
 
-    if (dispatchChannelSSE(type, d, seq) || dispatchNonRunChannelSSE(type, d)) {
+    const handler = eventHandlers.get(type);
+
+    if (handler) {
+      handler(d, seq);
+
       return;
     }
 
-    dispatchStreamMetadataSSE(
-      type,
-      d,
-      {
-        fetchLocationStatus,
-        onLocationUpdated,
-        onAutoApproveUpdated,
-        onSessionsSSE,
-        onSchedulesSSE,
-        onBriefingSSE,
-      },
-      refreshChannelsNow,
-      scheduleAllTopicsRefresh
-    );
+    dispatchStreamMetadataSSE(type, d, deps, ctx.refreshChannelsNow, ctx.scheduleAllTopicsRefresh);
   };
 }

@@ -1,5 +1,10 @@
 <script lang="ts">
-  import { appStore, NAV_ITEMS, type NavItem } from '../lib/stores/app.svelte';
+  import { appStore } from '../lib/stores/app.svelte';
+  import NavControls, {
+    formatCallerText,
+    formatThemeLabel,
+    getVisibleNavItems,
+  } from './NavControls.svelte';
   import SvgIcon from './SvgIcon.svelte';
 
   interface Props {
@@ -38,23 +43,9 @@
   let controlsEl = $state<HTMLDivElement | null>(null);
   let toggleEl = $state<HTMLButtonElement | null>(null);
 
-  const visibleItems = $derived<NavItem[]>(
-    NAV_ITEMS.filter((item) => !item.adminOnly || appStore.isAdmin)
-  );
-
-  const callerText = $derived(
-    appStore.caller
-      ? `${appStore.caller.name} · ${appStore.caller.ip} · ${appStore.caller.group}`
-      : 'connecting…'
-  );
-
-  const themeLabel = $derived(
-    appStore.themeMode === 'dark'
-      ? 'Theme: Dark'
-      : appStore.themeMode === 'light'
-        ? 'Theme: Light'
-        : 'Theme: Auto'
-  );
+  const visibleItems = $derived(getVisibleNavItems(appStore.isAdmin));
+  const callerText = $derived(formatCallerText(appStore.caller));
+  const themeLabel = $derived(formatThemeLabel(appStore.themeMode));
 
   const themeIconPaths = $derived(
     appStore.themeMode === 'dark'
@@ -66,8 +57,6 @@
           ]
         : ['M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z', 'M12 2v20']
   );
-
-  const alertsLabel = $derived(appStore.alertsActive ? 'Alerts: On' : 'Alerts: Off');
 
   $effect(() => {
     const onDocClick = (ev: MouseEvent) => {
@@ -262,46 +251,7 @@
         id="nav-controls"
         class="absolute bottom-2 left-[calc(100%+8px)] z-40 flex w-[252px] flex-col items-stretch gap-2 rounded-[10px] border border-border-strong bg-surface p-3 shadow-overlay"
       >
-        <div
-          id="caller-badge"
-          class="max-w-full truncate rounded-[8px] border border-border-subtle bg-surface-alt px-[9px] py-1 font-mono text-xs text-text-muted"
-        >
-          {callerText}
-        </div>
-        <button
-          type="button"
-          class="btn btn-sm w-full max-lg:min-h-[38px]"
-          disabled={appStore.refreshingApp}
-          onclick={() => appStore.refreshApp()}
-        >
-          {appStore.refreshingApp ? 'Refreshing…' : 'Refresh Fleet'}
-        </button>
-        <label for="refresh-select" title="Auto-refresh interval">
-          <span class="sr-only">Auto refresh</span>
-          <select
-            id="refresh-select"
-            class="w-full rounded-[6px] border border-border-strong bg-surface px-2 py-[5px] text-xs text-text"
-            aria-label="Auto refresh"
-            value={String(appStore.refreshMs)}
-            onchange={(ev) => appStore.setAutoRefresh(Number.parseInt(ev.currentTarget.value, 10) || 0)}
-          >
-            <option value="0">Auto: Off</option>
-            <option value="5000">Auto: 5s</option>
-            <option value="15000">Auto: 15s</option>
-            <option value="30000">Auto: 30s</option>
-          </select>
-        </label>
-        {#if appStore.isAdmin}
-          <button
-            id="notify-btn"
-            type="button"
-            class="btn btn-sm w-full"
-            title="Toggle browser notifications for assistant alerts"
-            onclick={() => appStore.toggleAlerts()}
-          >
-            {alertsLabel}
-          </button>
-        {/if}
+        <NavControls variant="popover" />
       </div>
     {/if}
   </div>

@@ -1,16 +1,45 @@
 import { isNumber } from '../decode';
-import { formatElapsedSince } from './format';
+import { formatElapsedSince } from '../format';
 import type {
   ActiveRunState,
   ActiveToolCall,
   StreamEntry,
   StreamStatusClassification,
 } from './streamTypes';
-import { DEFAULT_MAX_ROUNDS } from './topicsTone';
+import { DEFAULT_MAX_ROUNDS } from './topics';
 
-function isArrayOf<T>(value: readonly T[] | null | undefined): value is readonly T[] {
-  return Array.isArray(value);
-}
+const STATUS_CLASSIFICATIONS = new Map<string, StreamStatusClassification>([
+  [
+    'live',
+    {
+      dotClass: 'chat-status-dot chat-status-dot-live',
+      title: 'Connected (live)',
+      ariaLabel: 'Stream live',
+      bannerText: '',
+      bannerVariant: '',
+    },
+  ],
+  [
+    'reconnecting',
+    {
+      dotClass: 'chat-status-dot chat-status-dot-reconnecting',
+      title: 'Reconnecting…',
+      ariaLabel: 'Stream reconnecting',
+      bannerText: 'Reconnecting…',
+      bannerVariant: 'warn',
+    },
+  ],
+  [
+    'offline',
+    {
+      dotClass: 'chat-status-dot chat-status-dot-offline',
+      title: 'Offline',
+      ariaLabel: 'Stream offline',
+      bannerText: 'Offline',
+      bannerVariant: 'danger',
+    },
+  ],
+]);
 
 /**
  * Strip provider prefix from a model slug (e.g. "anthropic/claude-haiku-5.5" -> "claude-haiku-5.5").
@@ -28,74 +57,53 @@ export function shortModelName(slug: string | null | undefined) {
 export function classifyStreamStatusDot(statusText: string | null | undefined) {
   const s = (statusText || 'connecting').trim().toLowerCase();
 
-  if (s === 'live') {
-    return {
-      dotClass: 'chat-status-dot chat-status-dot-live',
-      title: 'Connected (live)',
-      ariaLabel: 'Stream live',
+  return (
+    STATUS_CLASSIFICATIONS.get(s) ?? {
+      dotClass: 'chat-status-dot chat-status-dot-connecting',
+      title: `Stream status: ${s}`,
+      ariaLabel: `Stream status: ${s}`,
       bannerText: '',
       bannerVariant: '',
-    } satisfies StreamStatusClassification;
-  }
+    }
+  );
+}
 
-  if (s === 'reconnecting') {
-    return {
-      dotClass: 'chat-status-dot chat-status-dot-reconnecting',
-      title: 'Reconnecting…',
-      ariaLabel: 'Stream reconnecting',
-      bannerText: 'Reconnecting…',
-      bannerVariant: 'warn',
-    } satisfies StreamStatusClassification;
-  }
-
-  if (s === 'offline') {
-    return {
-      dotClass: 'chat-status-dot chat-status-dot-offline',
-      title: 'Offline',
-      ariaLabel: 'Stream offline',
-      bannerText: 'Offline',
-      bannerVariant: 'danger',
-    } satisfies StreamStatusClassification;
-  }
-
-  return {
-    dotClass: 'chat-status-dot chat-status-dot-connecting',
-    title: `Stream status: ${s}`,
-    ariaLabel: `Stream status: ${s}`,
-    bannerText: '',
-    bannerVariant: '',
-  } satisfies StreamStatusClassification;
+function plural(count: number, unit: string) {
+  return `${count} ${unit}${count === 1 ? '' : 's'}`;
 }
 
 function formatToolsSummaryText(run: ActiveRunState) {
-  const steps = isArrayOf(run.steps) ? run.steps : [];
-  const stepTopCount = steps.filter((s) => !s.inner).length;
-  const stepInnerCount = steps.filter((s) => s.inner).length;
-
-  const topCount = isNumber(run.tool_calls) ? Math.max(run.tool_calls, stepTopCount) : stepTopCount;
+  const steps = Array.isArray(run.steps) ? run.steps : [];
+  const stepInner = steps.filter((s) => s.inner).length;
+  const stepTop = steps.length - stepInner;
+  const topCount = isNumber(run.tool_calls) ? Math.max(run.tool_calls, stepTop) : stepTop;
 
   const innerCount = isNumber(run.inner_tool_calls)
-    ? Math.max(run.inner_tool_calls, stepInnerCount)
-    : stepInnerCount;
+    ? Math.max(run.inner_tool_calls, stepInner)
+    : stepInner;
 
   if (innerCount > 0) {
-    const innerText = `${innerCount} inner call${innerCount === 1 ? '' : 's'}`;
+    const innerText = plural(innerCount, 'inner call');
 
-    return topCount > 0 ? `${topCount} tool${topCount === 1 ? '' : 's'} · ${innerText}` : innerText;
+    return topCount > 0 ? `${plural(topCount, 'tool')} · ${innerText}` : innerText;
   }
 
-  if (topCount > 0) {
-    return `${topCount} tool${topCount === 1 ? '' : 's'} used`;
-  }
-
-  return '';
+  return topCount > 0 ? `${plural(topCount, 'tool')} used` : '';
 }
 
-function formatMultiToolHeadline(
+function formatActiveToolsHeadline(
   activeTools: readonly ActiveToolCall[],
   startedAt: string | undefined,
   nowMs: number
 ) {
+  if (activeTools.length === 1) {
+    const t = activeTools[0];
+    const argPart = t.summary ? `(${t.summary})` : '';
+    const elapsed = formatElapsedSince(t.started_at || startedAt, nowMs);
+
+    return `Calling ${t.name || 'tool'}${argPart}${elapsed ? ` · ${elapsed}` : ''}`;
+  }
+
   const names = activeTools
     .slice(0, 2)
     .flatMap((t) => (t.name ? [t.name] : []))
@@ -111,13 +119,25 @@ function formatMultiToolHeadline(
   return `Running ${activeTools.length} tools${names ? `: ${names}${extra}` : ''}${elapsed ? ` · ${elapsed}` : ''}`;
 }
 
-function formatThinkingHeadline(
-  run: ActiveRunState,
-  modelLabel: string,
-  gt: string,
-  toolsSummary: string,
-  nowMs: number
-) {
+function formatThinkingElapsed(startedAt: string | undefined, nowMs: number) {
+  const ts = startedAt ? Date.parse(startedAt) : Number.NaN;
+
+  return Number.isFinite(ts) && nowMs - ts >= 2000 ? formatElapsedSince(startedAt, nowMs) : '';
+}
+
+function formatModelPhaseHeadline(run: ActiveRunState, nowMs: number) {
+  const toolsSummary = formatToolsSummaryText(run);
+  const modelLabel = run.model ? shortModelName(run.model) : '';
+  const gt = run.grant_turn ? ` · topic ${run.grant_turn}/${run.grant_max_turns || 5}` : '';
+
+  if (run.phase === 'streaming' || run.has_text) {
+    return `Writing (${modelLabel || 'assistant'}${gt})${toolsSummary ? ` · ${toolsSummary}` : ''}`;
+  }
+
+  if (!run.model || run.phase === 'routing') {
+    return 'Routing…';
+  }
+
   const parts = [`Thinking (${modelLabel}${gt})`];
 
   if ((run.round || 0) > 1) {
@@ -128,59 +148,17 @@ function formatThinkingHeadline(
     parts.push(toolsSummary);
   }
 
-  const ts = run.started_at ? Date.parse(run.started_at) : Number.NaN;
+  const elapsed = formatThinkingElapsed(run.started_at, nowMs);
 
-  if (Number.isFinite(ts) && nowMs - ts >= 2000) {
-    const elapsed = formatElapsedSince(run.started_at, nowMs);
-
-    if (elapsed) {
-      parts.push(elapsed);
-    }
+  if (elapsed) {
+    parts.push(elapsed);
   }
 
   return parts.join(' · ');
 }
 
-function formatActiveToolsHeadline(
-  activeTools: readonly ActiveToolCall[],
-  startedAt: string | undefined,
-  nowMs: number
-) {
-  if (activeTools.length > 1) {
-    return formatMultiToolHeadline(activeTools, startedAt, nowMs);
-  }
-
-  const t = activeTools[0];
-  const argPart = t.summary ? `(${t.summary})` : '';
-  const elapsed = formatElapsedSince(t.started_at || startedAt, nowMs);
-
-  return `Calling ${t.name || 'tool'}${argPart}${elapsed ? ` · ${elapsed}` : ''}`;
-}
-
-function formatWritingHeadline(modelLabel: string, gt: string, toolsSummary: string) {
-  const toolsPart = toolsSummary ? ` · ${toolsSummary}` : '';
-
-  return `Writing (${modelLabel || 'assistant'}${gt})${toolsPart}`;
-}
-
-function formatModelPhaseHeadline(run: ActiveRunState, nowMs: number) {
-  const toolsSummary = formatToolsSummaryText(run);
-  const modelLabel = run.model ? shortModelName(run.model) : '';
-  const gt = run.grant_turn ? ` · topic ${run.grant_turn}/${run.grant_max_turns || 5}` : '';
-
-  if (run.phase === 'streaming' || run.has_text) {
-    return formatWritingHeadline(modelLabel, gt, toolsSummary);
-  }
-
-  if (!run.model || run.phase === 'routing') {
-    return 'Routing…';
-  }
-
-  return formatThinkingHeadline(run, modelLabel, gt, toolsSummary, nowMs);
-}
-
 function formatRunBaseHeadline(run: ActiveRunState, nowMs: number) {
-  const activeTools = isArrayOf(run.active_tools) ? run.active_tools : [];
+  const activeTools = Array.isArray(run.active_tools) ? run.active_tools : [];
 
   if (run.phase === 'approval') {
     const elapsed = formatElapsedSince(run.started_at, nowMs);
@@ -222,58 +200,6 @@ export function formatActivityHeadline(
   return queuedCount > 0 ? `${base} · ${queuedCount} queued` : base;
 }
 
-function formatHeadToolsLabel(activeTools: readonly ActiveToolCall[], elapsed: string) {
-  const names = activeTools
-    .slice(0, 2)
-    .flatMap((t) => (t.name ? [t.name] : []))
-    .join(', ');
-
-  const extra = activeTools.length > 2 ? ` +${activeTools.length - 2}` : '';
-
-  return `Running ${names || 'tool'}${extra}${elapsed ? ` · ${elapsed}` : ''}`;
-}
-
-function formatIdleHeadPhase(r: ActiveRunState, elapsed: string) {
-  if (!r.model || r.phase === 'routing') {
-    return 'Routing…';
-  }
-
-  const roundPart = (r.round || 0) > 1 ? ` · round ${r.round}` : '';
-
-  return `Thinking${roundPart}${elapsed ? ` · ${elapsed}` : ''}`;
-}
-
-/**
- * Format compact header phase label for a live streaming assistant card.
- */
-export function formatStreamHeadPhase(
-  entry: { run?: ActiveRunState; text?: string },
-  nowMs: number = Date.now()
-) {
-  const r = entry.run || {};
-
-  if (r.stopping) {
-    return 'Stopping…';
-  }
-
-  const activeTools = isArrayOf(r.active_tools) ? r.active_tools : [];
-  const elapsed = formatElapsedSince(r.started_at, nowMs);
-
-  if (r.phase === 'approval') {
-    return `Waiting for approval (${r.tool_name || 'action'})${elapsed ? ` · ${elapsed}` : ''}`;
-  }
-
-  if (activeTools.length > 0) {
-    return formatHeadToolsLabel(activeTools, elapsed);
-  }
-
-  if (entry.text?.trim()) {
-    return elapsed ? `Writing · ${elapsed}` : 'Writing…';
-  }
-
-  return formatIdleHeadPhase(r, elapsed);
-}
-
 /**
  * Return true while a run is still in the brief pure-routing phase before reveal.
  */
@@ -281,16 +207,13 @@ export function isPureRoutingRun(
   entry: Pick<StreamEntry, 'run' | 'reasoning' | 'routingRevealed'>
 ) {
   const r = entry.run;
-  const hasTools = isArrayOf(r.active_tools) && r.active_tools.length > 0;
-  const hasSteps = isArrayOf(r.steps) && r.steps.length > 0;
-  const hasReasoning = Boolean(entry.reasoning && entry.reasoning.trim().length > 0);
 
   return (
     (!r.model || r.phase === 'routing') &&
     !r.has_text &&
-    !hasTools &&
-    !hasSteps &&
-    !hasReasoning &&
+    !(Array.isArray(r.active_tools) && r.active_tools.length > 0) &&
+    !(Array.isArray(r.steps) && r.steps.length > 0) &&
+    !entry.reasoning.trim() &&
     !r.stopping &&
     !entry.routingRevealed
   );

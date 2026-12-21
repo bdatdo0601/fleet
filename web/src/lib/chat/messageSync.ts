@@ -14,6 +14,7 @@ import { applyPendingModelPatches, type ChatViewState } from './chatActions';
 import {
   type ChannelMessagesPayload,
   type ChatRuntimeMaps,
+  extractAuthGrants,
   filterLoadedApprovals,
   trimApprovalSet,
 } from './chatHelpers';
@@ -29,16 +30,49 @@ export interface MessageSyncTarget {
   optimisticMsgs: ChatMessage[];
 }
 
+const optStr = (o: JsonObject, k: string) => getStringProp(o, k) || undefined;
+
+const msgKey = (m: ChatMessage) => m.id ?? m.local_id ?? m._clientID ?? '';
+
+const authGrantKey = (g: { domain?: string; mode?: string; expires_at?: string }) =>
+  `${g.domain || ''}:${g.mode || ''}:${g.expires_at || ''}`;
+
+export function applyGrantsToState(s: ChatViewState, msgRes: ChannelMessagesPayload) {
+  s.frontierGrant = reconcileValue(s.frontierGrant, msgRes.grant || null);
+  s.activeAuthGrants = reconcileKeyedArray(
+    s.activeAuthGrants,
+    extractAuthGrants(msgRes),
+    authGrantKey
+  );
+}
+
+export function syncChannelTopicsState(
+  s: ChatViewState,
+  maps: ChatRuntimeMaps,
+  channel: string,
+  rawTopics: readonly TopicRecord[] | undefined
+) {
+  const nextTopics = applyPendingModelPatches(
+    Array.isArray(rawTopics) ? rawTopics : [],
+    maps.pendingTopicModelPatch
+  );
+
+  s.channelTopics = reconcileKeyedArray(s.channelTopics, nextTopics, (t) => t.id);
+
+  if (s.allTopicsLoaded) {
+    const merged = mergeChannelTopicsSnapshot(s.allTopics, channel, nextTopics);
+    s.allTopics = reconcileKeyedArray(s.allTopics, merged, (t) => t.id);
+  }
+
+  return nextTopics;
+}
+
 function shouldSkipMessageForView(msg: ChatMessage, activeChannel: string, focus: string) {
   if (msg.channel_id && msg.channel_id !== activeChannel) {
     return true;
   }
 
-  if (focus && msg.topic_id !== focus) {
-    return true;
-  }
-
-  return !focus && msg.source === 'split';
+  return focus ? msg.topic_id !== focus : msg.source === 'split';
 }
 
 export function upsertLoadedMessage(
@@ -51,9 +85,7 @@ export function upsertLoadedMessage(
     return;
   }
 
-  const focus = s.focusedTopicID.trim();
-
-  if (shouldSkipMessageForView(msg, s.activeChannel, focus)) {
+  if (shouldSkipMessageForView(msg, s.activeChannel, s.focusedTopicID.trim())) {
     return;
   }
 
@@ -61,28 +93,23 @@ export function upsertLoadedMessage(
   maps.recentMessageUpserts.set(msgID, { msg, seq });
 
   const idx = s.lastLoadedMsgs.findIndex((m) => m.id === msgID);
-  let nextMsgs: ChatMessage[];
 
-  if (idx >= 0) {
-    nextMsgs = s.lastLoadedMsgs.map((m, i) => (i === idx ? msg : m));
-  } else {
-    nextMsgs = [...s.lastLoadedMsgs, msg];
-    nextMsgs.sort((a, b) => (a.id || 0) - (b.id || 0));
-  }
+  const nextMsgs =
+    idx >= 0
+      ? s.lastLoadedMsgs.map((m, i) => (i === idx ? msg : m))
+      : [...s.lastLoadedMsgs, msg].sort((a, b) => (a.id || 0) - (b.id || 0));
 
-  s.lastLoadedMsgs = reconcileKeyedArray(
-    s.lastLoadedMsgs,
-    nextMsgs,
-    (m) => m.id ?? m.local_id ?? m._clientID ?? ''
-  );
+  s.lastLoadedMsgs = reconcileKeyedArray(s.lastLoadedMsgs, nextMsgs, msgKey);
 
   const nextOptimistic = s.optimisticMsgs.filter(
     (opt) => !(opt._serverID === msgID || optimisticMatchesServerMessage(opt, msg))
   );
 
   if (nextOptimistic.length !== s.optimisticMsgs.length) {
+    const remaining = new Set(nextOptimistic.flatMap((n) => (n._clientID ? [n._clientID] : [])));
+
     for (const opt of s.optimisticMsgs) {
-      if (opt._clientID && !nextOptimistic.some((n) => n._clientID === opt._clientID)) {
+      if (opt._clientID && !remaining.has(opt._clientID)) {
         maps.retryInfoByClientID.delete(opt._clientID);
       }
     }
@@ -110,8 +137,7 @@ export function patchLoadedMessage(
     return true;
   }
 
-  const cur = s.lastLoadedMsgs[idx];
-  const updated: ChatMessage = { ...cur };
+  const updated: ChatMessage = { ...s.lastLoadedMsgs[idx] };
 
   if (patch.topic_id !== undefined) {
     updated.topic_id = patch.topic_id;
@@ -141,23 +167,9 @@ function isRecentUpsertStale(
   snapshotSeq: number,
   loadSeq: number
 ) {
-  if (snapshotSeq > 0 && rec.seq > 0 && rec.seq <= snapshotSeq) {
-    return true;
-  }
-
-  return snapshotSeq === 0 && loadSeq > 0 && rec.seq === 0;
-}
-
-function shouldIncludeRecentUpsert(msg: ChatMessage, activeChannel: string, focus: string) {
-  if (msg.channel_id && msg.channel_id !== activeChannel) {
-    return false;
-  }
-
-  if (focus && msg.topic_id !== focus) {
-    return false;
-  }
-
-  return Boolean(focus || msg.source !== 'split');
+  return snapshotSeq > 0 && rec.seq > 0
+    ? rec.seq <= snapshotSeq
+    : snapshotSeq === 0 && loadSeq > 0 && rec.seq === 0;
 }
 
 export function mergeLoadedMessagesWithUpserts(
@@ -186,7 +198,7 @@ export function mergeLoadedMessagesWithUpserts(
       continue;
     }
 
-    if (loadedIDs.has(mid) || !shouldIncludeRecentUpsert(rec.msg, s.activeChannel, focus)) {
+    if (loadedIDs.has(mid) || shouldSkipMessageForView(rec.msg, s.activeChannel, focus)) {
       continue;
     }
 
@@ -216,47 +228,31 @@ export function dispatchStreamMetadataSSE(
   refreshChannelsNow: () => Promise<void>,
   scheduleAllTopicsRefresh: () => void
 ) {
-  switch (type) {
-    case 'config_updated':
-      deps.onAutoApproveUpdated?.(getBooleanProp(d.data, 'auto_approve'));
-      void deps.fetchLocationStatus?.();
-      deps.onSchedulesSSE?.('config_updated', d);
+  if (type === 'config_updated') {
+    deps.onAutoApproveUpdated?.(getBooleanProp(d.data, 'auto_approve'));
+    void deps.fetchLocationStatus?.();
+    deps.onSchedulesSSE?.('config_updated', d);
+  } else if (type === 'timers_updated' || type === 'watch_created' || type === 'watch_deleted') {
+    deps.onSchedulesSSE?.(type, d);
+  } else if (type === 'location_updated') {
+    deps.onLocationUpdated?.(d.data || null);
+  } else if (type === 'channels_updated') {
+    void refreshChannelsNow();
+    scheduleAllTopicsRefresh();
+  } else if (type === 'digest_updated' || type === 'briefing_updated') {
+    deps.onBriefingSSE?.(type, d);
+    deps.onSessionsSSE?.(type, d);
+  } else if (
+    type === 'session_progress' ||
+    type === 'session_owners_updated' ||
+    type === 'attention_updated'
+  ) {
+    deps.onSessionsSSE?.(type, d);
 
-      return;
-    case 'timers_updated':
-    case 'watch_created':
-    case 'watch_deleted':
-      deps.onSchedulesSSE?.(type, d);
-
-      return;
-    case 'location_updated':
-      deps.onLocationUpdated?.(d.data || null);
-
-      return;
-    case 'channels_updated':
-      void refreshChannelsNow();
-      scheduleAllTopicsRefresh();
-
-      return;
-    case 'digest_updated':
-    case 'briefing_updated':
+    if (type !== 'session_progress') {
       deps.onBriefingSSE?.(type, d);
-      deps.onSessionsSSE?.(type, d);
-
-      return;
-    case 'session_progress':
-    case 'session_owners_updated':
-    case 'attention_updated':
-      deps.onSessionsSSE?.(type, d);
-
-      if (type === 'attention_updated' || type === 'session_owners_updated') {
-        deps.onBriefingSSE?.(type, d);
-        scheduleAllTopicsRefresh();
-      }
-
-      return;
-    default:
-      return;
+      scheduleAllTopicsRefresh();
+    }
   }
 }
 
@@ -279,10 +275,9 @@ export function buildMessagePatchFromData(msgID: number, data: JsonObject) {
 }
 
 function decodeUntrustedEventRefs(raw: JsonObject) {
-  const arr = getArrayProp(raw, 'untrusted_events');
   const out: UntrustedEventRef[] = [];
 
-  for (const item of arr) {
+  for (const item of getArrayProp(raw, 'untrusted_events')) {
     if (!isJsonObject(item)) {
       continue;
     }
@@ -306,28 +301,26 @@ function decodeApprovalFromSSE(raw: JsonObject) {
     return null;
   }
 
-  const decoded: ApprovalRecord = {
+  return {
     id,
-    channel_id: getStringProp(raw, 'channel_id') || undefined,
-    topic_id: getStringProp(raw, 'topic_id') || undefined,
-    tool_name: getStringProp(raw, 'tool_name') || undefined,
-    summary: getStringProp(raw, 'summary') || undefined,
-    args_json: getStringProp(raw, 'args_json') || undefined,
-    risk_level: getStringProp(raw, 'risk_level') || undefined,
-    domain: getStringProp(raw, 'domain') || undefined,
+    channel_id: optStr(raw, 'channel_id'),
+    topic_id: optStr(raw, 'topic_id'),
+    tool_name: optStr(raw, 'tool_name'),
+    summary: optStr(raw, 'summary'),
+    args_json: optStr(raw, 'args_json'),
+    risk_level: optStr(raw, 'risk_level'),
+    domain: optStr(raw, 'domain'),
     web_only: Boolean(raw.web_only),
     untrusted_turn: Boolean(raw.untrusted_turn),
     untrusted_events: decodeUntrustedEventRefs(raw),
-    created_at: getStringProp(raw, 'created_at') || undefined,
-    mcp_server: getStringProp(raw, 'mcp_server') || undefined,
-    command: getStringProp(raw, 'command') || undefined,
-    device: getStringProp(raw, 'device') || undefined,
-    cwd: getStringProp(raw, 'cwd') || undefined,
-    source_tool: getStringProp(raw, 'source_tool') || undefined,
+    created_at: optStr(raw, 'created_at'),
+    mcp_server: optStr(raw, 'mcp_server'),
+    command: optStr(raw, 'command'),
+    device: optStr(raw, 'device'),
+    cwd: optStr(raw, 'cwd'),
+    source_tool: optStr(raw, 'source_tool'),
     status: getStringProp(raw, 'status') || 'pending',
-  };
-
-  return decoded;
+  } satisfies ApprovalRecord;
 }
 
 export function createChannelEventSyncCallbacks(
@@ -357,18 +350,7 @@ export function createChannelEventSyncCallbacks(
         return;
       }
 
-      const nextTopics = applyPendingModelPatches(
-        Array.isArray(res.topics) ? res.topics : [],
-        maps.pendingTopicModelPatch
-      );
-
-      s.channelTopics = reconcileKeyedArray(s.channelTopics, nextTopics, (t) => t.id);
-
-      if (s.allTopicsLoaded) {
-        const merged = mergeChannelTopicsSnapshot(s.allTopics, ch, nextTopics);
-        s.allTopics = reconcileKeyedArray(s.allTopics, merged, (t) => t.id);
-      }
-
+      syncChannelTopicsState(s, maps, ch, res.topics);
       syncSelectedModel();
     } catch {
       return;
@@ -422,18 +404,6 @@ export function createChannelEventSyncCallbacks(
     }, 120);
   };
 
-  const resolveNextAuthGrants = (msgRes: ChannelMessagesPayload) => {
-    if (Array.isArray(msgRes.auth_grants)) {
-      return msgRes.auth_grants;
-    }
-
-    if (msgRes.auth_grant) {
-      return [msgRes.auth_grant];
-    }
-
-    return msgRes.host_exec_grant ? [msgRes.host_exec_grant] : [];
-  };
-
   const refreshGrantsOnly = async () => {
     const ch = s.activeChannel;
     const qTopic = s.focusedTopicID ? `&topic_id=${encodeURIComponent(s.focusedTopicID)}` : '';
@@ -451,63 +421,47 @@ export function createChannelEventSyncCallbacks(
         return;
       }
 
-      s.frontierGrant = reconcileValue(s.frontierGrant, msgRes.grant || null);
-      const nextAuthGrants = resolveNextAuthGrants(msgRes);
-
-      s.activeAuthGrants = reconcileKeyedArray(
-        s.activeAuthGrants,
-        nextAuthGrants,
-        (g) => `${g.domain || ''}:${g.mode || ''}:${g.expires_at || ''}`
-      );
+      applyGrantsToState(s, msgRes);
     } catch {
       return;
     }
   };
 
+  const onApprovalCreated = (raw: JsonObject) => {
+    const apr = isJsonObject(raw) ? decodeApprovalFromSSE(raw) : null;
+
+    if (!apr) {
+      void loadChannelData();
+
+      return;
+    }
+
+    const filtered = filterLoadedApprovals(
+      [apr],
+      s.activeChannel,
+      s.focusedTopicID,
+      maps.decidedApprovalIDs
+    );
+
+    if (filtered.length === 0) {
+      return;
+    }
+
+    const idx = s.pendingApprovals.findIndex((a) => a.id === apr.id);
+
+    const nextList =
+      idx >= 0
+        ? s.pendingApprovals.map((a, i) => (i === idx ? filtered[0] : a))
+        : [...s.pendingApprovals, filtered[0]];
+
+    s.pendingApprovals = reconcileKeyedArray(s.pendingApprovals, nextList, (a) => a.id);
+  };
+
   return {
-    onMessageCreated: (msg: ChatMessage, seq: number) => {
-      upsertLoadedMessage(s, maps, msg, seq);
-    },
-    onMessageUpdated: (patch: Parameters<typeof patchLoadedMessage>[2]) =>
-      patchLoadedMessage(s, maps, patch),
-    onTopicsUpdated: (topicObj?: TopicRecord | null) => {
-      scheduleTopicsRefresh(topicObj);
-    },
-    onApprovalCreated: (raw: JsonObject) => {
-      if (!isJsonObject(raw)) {
-        void loadChannelData();
-
-        return;
-      }
-
-      const apr = decodeApprovalFromSSE(raw);
-
-      if (!apr) {
-        void loadChannelData();
-
-        return;
-      }
-
-      const filtered = filterLoadedApprovals(
-        [apr],
-        s.activeChannel,
-        s.focusedTopicID,
-        maps.decidedApprovalIDs
-      );
-
-      if (filtered.length === 0) {
-        return;
-      }
-
-      const idx = s.pendingApprovals.findIndex((a) => a.id === apr.id);
-
-      const nextList =
-        idx >= 0
-          ? s.pendingApprovals.map((a, i) => (i === idx ? filtered[0] : a))
-          : [...s.pendingApprovals, filtered[0]];
-
-      s.pendingApprovals = reconcileKeyedArray(s.pendingApprovals, nextList, (a) => a.id);
-    },
+    onMessageCreated: (msg: ChatMessage, seq: number) => upsertLoadedMessage(s, maps, msg, seq),
+    onMessageUpdated: (patch: MessagePatchPayload) => patchLoadedMessage(s, maps, patch),
+    onTopicsUpdated: scheduleTopicsRefresh,
+    onApprovalCreated,
     onGrantUpdated: () => {
       void refreshGrantsOnly();
     },
@@ -538,13 +492,7 @@ export function maxRecentServerID(
   lastLoadedMsgs: readonly ChatMessage[],
   recentUpserts: ReadonlyMap<number, { msg: ChatMessage; seq: number }>
 ) {
-  let maxID = 0;
-
-  for (const m of lastLoadedMsgs) {
-    if (isNumber(m.id) && m.id > maxID) {
-      maxID = m.id;
-    }
-  }
+  let maxID = lastLoadedMsgs.reduce((max, m) => (isNumber(m.id) && m.id > max ? m.id : max), 0);
 
   for (const cid of recentUpserts.keys()) {
     if (cid > maxID) {

@@ -1,25 +1,18 @@
+import { parseApiResponse } from '../api';
 import {
-  getNumberProp,
   getObjectProp,
   getStringProp,
   isBoolean,
   isNumber,
   isString,
   type JsonObject,
-  parseJsonObject,
   readErrorMessage,
   readJsonObject,
 } from '../decode';
 import type { ChatMessage } from '../types';
 import { classifyChatComposerKey, type SandboxMode } from './composer';
 import type { ComposerAssistSendOverrides } from './composerAssistTypes';
-import {
-  buildClientContextPayload,
-  createChatLocationController,
-  loadCachedLocation,
-  loadLocationOptIn,
-  type ServerLocationResolved,
-} from './location';
+import { createChatLocationController, type ServerLocationResolved } from './location';
 import type { TopicRecord } from './topics';
 
 export interface PendingAttachment {
@@ -105,35 +98,6 @@ export function buildComposerReplyTarget(
   } satisfies ComposerReplyTarget;
 }
 
-export function decodeUploadedFile(fileObj: JsonObject) {
-  const out: PendingAttachment = {
-    id: getStringProp(fileObj, 'id'),
-    name: getStringProp(fileObj, 'name'),
-  };
-
-  const url = getStringProp(fileObj, 'url');
-
-  if (url) {
-    out.url = url;
-  }
-
-  const mimeType = getStringProp(fileObj, 'mime_type');
-
-  if (mimeType) {
-    out.mime_type = mimeType;
-  }
-
-  if (isBoolean(fileObj.is_image)) {
-    out.is_image = fileObj.is_image;
-  }
-
-  if (isNumber(fileObj.size_bytes)) {
-    out.size_bytes = getNumberProp(fileObj, 'size_bytes');
-  }
-
-  return out;
-}
-
 export async function uploadSingleFile(
   file: File,
   activeChannel: string,
@@ -156,16 +120,9 @@ export async function uploadSingleFile(
     signal,
   });
 
-  const rawBody = await resp.text().catch(() => '');
-  const data = rawBody ? parseJsonObject(rawBody) : null;
+  const data = await parseApiResponse<{ file?: PendingAttachment }>(resp);
 
-  if (!resp.ok) {
-    throw new Error(getStringProp(data, 'error') || `${resp.status} ${resp.statusText}`);
-  }
-
-  const fileObj = getObjectProp(data, 'file');
-
-  return fileObj ? decodeUploadedFile(fileObj) : null;
+  return data.file ?? null;
 }
 
 export async function uploadComposerFiles(
@@ -331,7 +288,7 @@ function decodeClientLocation(locObj: JsonObject) {
   return loc;
 }
 
-export function decodeServerLocation(obj: JsonObject | null) {
+export function decodeServerLocation(obj: JsonObject | null): ServerLocationResolved | undefined {
   if (!obj) {
     return undefined;
   }
@@ -521,15 +478,6 @@ export function routeComposerKeydown(
     ev.preventDefault();
     onSend();
   }
-}
-
-export function buildComposerClientContext(precision: string, timezone: string) {
-  return buildClientContextPayload({
-    optIn: loadLocationOptIn(),
-    cached: loadCachedLocation(undefined, Date.now(), 0),
-    precision,
-    timezone,
-  });
 }
 
 export { createChatLocationController };

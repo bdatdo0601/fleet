@@ -1,6 +1,11 @@
 <script lang="ts">
   import type { ChatViewState } from '../../lib/chat/chatActions';
   import { scrollToMessageElement } from '../../lib/chat/chatHelpers';
+  import {
+    ASSISTANT_BUBBLE_TONE_CLS,
+    MODEL_CHIP_CLS,
+    TOPIC_PILL_BASE_CLS,
+  } from '../../lib/chat/messages';
   import type { createChatScrollFollow } from '../../lib/chat/scrollFollow';
   import {
     formatActivityHeadline,
@@ -30,7 +35,6 @@
     viewState: ChatViewState;
     msgListEl?: HTMLDivElement | null;
     scrollFollow: ScrollFollowController;
-    isEventsFeed: boolean;
     mergedMessages: readonly ChatMessage[];
     visibleStreams: readonly StreamEntrySnapshot[];
     topicByID: ReadonlyMap<string, TopicRecord>;
@@ -68,7 +72,6 @@
     viewState: s,
     msgListEl = $bindable<HTMLDivElement | null>(null),
     scrollFollow,
-    isEventsFeed,
     mergedMessages,
     visibleStreams,
     topicByID,
@@ -93,6 +96,9 @@
     onRetryLoad,
     onEscalateMessage = undefined,
   }: Props = $props();
+
+  const LIST_COL_CLS = 'max-w-[960px] w-full min-w-0 mx-auto flex flex-col gap-[3px]';
+  const STREAM_BUBBLE_CLS = `relative min-w-0 wrap-anywhere break-words ${ASSISTANT_BUBBLE_TONE_CLS}`;
 
   let popoverTarget = $state<{ key: string; message: ChatMessage; topic: TopicRecord } | null>(null);
 
@@ -169,7 +175,7 @@
         <div class={ALERT_DANGER_CLS}>
           <span>Failed to load #{s.activeChannel}: {s.channelLoadError}</span>
           {#if onRetryLoad}
-            <button type="button" class="btn btn-sm" onclick={() => onRetryLoad()}>Retry</button>
+            <button type="button" class="btn btn-sm" onclick={onRetryLoad}>Retry</button>
           {/if}
         </div>
       {:else if mergedMessages.length === 0 && s.pendingApprovals.length === 0}
@@ -180,11 +186,7 @@
         </EmptyState>
       {/if}
 
-      <div
-        class={mergedMessages.length === 0
-          ? 'hidden'
-          : 'max-w-[960px] w-full min-w-0 mx-auto flex flex-col gap-[3px]'}
-      >
+      <div class={mergedMessages.length === 0 ? 'hidden' : LIST_COL_CLS}>
         {#if s.focusedTopicID}
           <CompactionDivider topicId={s.focusedTopicID} />
         {/if}
@@ -202,7 +204,6 @@
             isTail={!sameNext}
             highlighted={isHighlighted}
             activeChannel={s.activeChannel}
-            {isEventsFeed}
             {topicByID}
             {msgByID}
             detailVisibility={s.detailVisibility}
@@ -244,11 +245,7 @@
         {/each}
       </div>
 
-      <div
-        class={s.pendingApprovals.length === 0
-          ? 'hidden'
-          : 'max-w-[960px] w-full min-w-0 mx-auto flex flex-col gap-[3px]'}
-      >
+      <div class={s.pendingApprovals.length === 0 ? 'hidden' : LIST_COL_CLS}>
         {#each s.pendingApprovals as apr (apr.id)}
           <ChatApprovalCard
             approval={apr}
@@ -261,29 +258,18 @@
         {/each}
       </div>
 
-      <div
-        class={visibleStreams.length === 0
-          ? 'hidden'
-          : 'max-w-[960px] w-full min-w-0 mx-auto flex flex-col gap-[3px]'}
-      >
+      <div class={visibleStreams.length === 0 ? 'hidden' : LIST_COL_CLS}>
         {#each visibleStreams as st (st.key)}
           {@const top = st.run.topic_id ? topicByID.get(st.run.topic_id) : null}
-          {@const tone = !isEventsFeed && st.run.topic_id ? resolveTopicTone(st.run.topic_id) : -1}
-          <div
-            class="relative min-w-0 leading-[1.6] wrap-anywhere break-words self-stretch w-full max-w-full pt-1 pb-[6px] px-0 rounded-none border-0 bg-transparent text-text shadow-none max-[768px]:[&_.chat-md]:text-[14.5px] max-[768px]:[&_.chat-md]:leading-[1.6] [&[data-topic-tone]]:pt-2 [&[data-topic-tone]]:pr-3 [&[data-topic-tone]]:pb-[9px] [&[data-topic-tone]]:pl-[13px] [&[data-topic-tone]]:border-l-[3px] [&[data-topic-tone]]:border-l-topic-accent [&[data-topic-tone]]:rounded-[3px_10px_10px_3px] [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_6%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_9%,var(--surface))] max-[768px]:[&[data-topic-tone]]:py-2 max-[768px]:[&[data-topic-tone]]:pr-[10px] max-[768px]:[&[data-topic-tone]]:pl-[11px]"
-            data-topic-tone={tone >= 0 ? String(tone) : undefined}
-          >
+          {@const tone = st.run.topic_id ? resolveTopicTone(st.run.topic_id) : -1}
+          {@const hasTimeline = Boolean(st.run.steps?.length || st.run.active_tools?.length || st.reasoning || st.notes.length)}
+          <div class={STREAM_BUBBLE_CLS} data-topic-tone={tone >= 0 ? String(tone) : undefined}>
             <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
-              <span
-                class="font-mono text-[11.5px] font-semibold text-text-muted px-[6px] py-[1px] rounded-[5px] bg-surface-alt border border-border"
-              >
+              <span class={MODEL_CHIP_CLS}>
                 {st.run.model ? shortModelName(st.run.model) : 'Assistant'}
               </span>
               {#if top}
-                <span
-                  class="inline-flex items-center gap-[5px] max-w-[min(240px,100%)] max-[768px]:max-w-[min(180px,100%)] min-w-0 overflow-hidden px-[9px] py-[2px] rounded-full border border-border-subtle bg-surface-alt text-text text-[11px] transition-[border-color,background-color] duration-140 [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_13%,var(--surface))] dark:[&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_15%,var(--surface-alt))] [&[data-topic-tone]]:border-[color-mix(in_srgb,var(--topic-accent)_38%,var(--border-subtle))] dark:[&[data-topic-tone]]:border-[color-mix(in_srgb,var(--topic-accent)_42%,var(--border-subtle))] [&[data-topic-tone]]:text-topic-text"
-                  data-topic-tone={tone >= 0 ? String(tone) : undefined}
-                >
+                <span class={TOPIC_PILL_BASE_CLS} data-topic-tone={tone >= 0 ? String(tone) : undefined}>
                   <span class={topicDotClass(top.attention_state)}></span>
                   <span class="block flex-[0_1_auto] min-w-0 truncate">{top.title || top.slug}</span>
                 </span>
@@ -298,7 +284,7 @@
                 {st.run.stopping ? 'Stopping…' : 'Stop'}
               </button>
             </div>
-            {#if (st.run.steps && st.run.steps.length > 0) || (st.run.active_tools && st.run.active_tools.length > 0) || st.reasoning || st.notes.length > 0}
+            {#if hasTimeline}
               <ChatWorkTimeline
                 steps={st.run.steps || []}
                 activeTools={st.run.active_tools || []}
@@ -312,8 +298,7 @@
                 open={st.userToggledWork ?? true}
                 openToolIDs={new Set(st.openToolIDs)}
                 onToggle={(isOpen) => onToggleWorkOpen(st.key, isOpen)}
-                onToolToggle={(stepKey, isOpen) =>
-                  onToggleToolOpen(st.key, stepKey, isOpen)}
+                onToolToggle={(stepKey, isOpen) => onToggleToolOpen(st.key, stepKey, isOpen)}
               />
             {/if}
             {#if st.text}

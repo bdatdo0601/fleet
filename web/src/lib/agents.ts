@@ -70,6 +70,11 @@ export interface RespondResult {
   via: string;
 }
 
+export interface SessionArtifactPreview {
+  text: string;
+  kind: 'markdown' | 'diff';
+}
+
 export function bucketAgentSessions(sessions?: AgentSession[] | null) {
   const waiting: AgentSession[] = [];
   const working: AgentSession[] = [];
@@ -97,6 +102,35 @@ export function bucketAgentSessions(sessions?: AgentSession[] | null) {
   return { waiting, working, waitingProcess, idle, stale } satisfies BucketedAgentSessions;
 }
 
+export interface AttentionStateBadge {
+  label: string;
+  variant: BadgeVariant;
+}
+
+export function formatAttentionStateBadge(st?: string) {
+  const s = (st || '').toLowerCase();
+
+  switch (s) {
+    case 'waiting_permission':
+      return { label: 'Needs Approval', variant: 'warn' } satisfies AttentionStateBadge;
+    case 'waiting_question':
+      return { label: 'Needs Answer', variant: 'warn' } satisfies AttentionStateBadge;
+    case 'idle':
+    case 'idle_finished':
+      return { label: 'Idle · Ready', variant: 'info' } satisfies AttentionStateBadge;
+    case 'needs_user':
+      return { label: 'Needs Action', variant: 'warn' } satisfies AttentionStateBadge;
+    default:
+      return { label: st || 'Open', variant: 'neutral' } satisfies AttentionStateBadge;
+  }
+}
+
+export function canRemoteApproveAgent(ag?: AgentSession | null) {
+  const caps = ag?.effective_capabilities || ag?.capabilities || null;
+
+  return Boolean(caps?.remote_approve?.ok);
+}
+
 export function agentStateVariant(st: string, live?: boolean) {
   if (!live || st === 'closed' || st === 'exited') {
     return (st === 'closed' || st === 'exited' ? 'danger' : 'neutral') satisfies BadgeVariant;
@@ -113,7 +147,9 @@ export function agentStateVariant(st: string, live?: boolean) {
   return 'neutral' satisfies BadgeVariant;
 }
 
-export function sessionCaps(ag?: AgentSession | null) {
+export function sessionCaps(
+  ag?: Pick<AgentSession, 'effective_capabilities' | 'capabilities'> | null
+) {
   return (ag?.effective_capabilities ?? ag?.capabilities ?? {}) satisfies AgentCapabilities;
 }
 
@@ -261,8 +297,11 @@ export function isNodeOnline(nodes: ProviderNode[] | null | undefined, devName: 
   return Boolean((nodes || []).find((n) => n.device === devName && n.online));
 }
 
-export function filterSessionsByFacets(sessions: AgentSession[], filters: AgentFacetFilters) {
-  const q = filters.query.trim().toLowerCase();
+export function filterSessionsByFacets<T extends AgentSession>(
+  sessions: readonly T[],
+  filters: Partial<AgentFacetFilters>
+) {
+  const q = (filters.query || '').trim().toLowerCase();
 
   return sessions.filter((s) => {
     if (filters.device && s.device !== filters.device) {
@@ -306,7 +345,10 @@ const STATE_CHIP_PREDICATES: Record<AgentStateChip, (s: AgentSession) => boolean
   idle: (s) => Boolean(s.live) && s.state === 'idle',
 };
 
-export function filterSessionsByStateChip(sessions: AgentSession[], chip: AgentStateChip) {
+export function filterSessionsByStateChip<T extends AgentSession>(
+  sessions: readonly T[],
+  chip: AgentStateChip
+) {
   return sessions.filter(STATE_CHIP_PREDICATES[chip]);
 }
 
@@ -362,6 +404,41 @@ export function formatRepoLabel(ag: Pick<AgentSession, 'repo' | 'branch' | 'cwd'
 
 export function isUnsafeObjectKey(key: string) {
   return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
+export function sendSessionFollowUp(sid: string, message: string, mode = 'auto') {
+  return api<FollowUpResponse>('POST', `/v1/sessions/${encodeURIComponent(sid)}/follow-up`, {
+    message,
+    mode,
+  });
+}
+
+export async function readSessionArtifact(
+  sid: string,
+  query: string,
+  kind: 'markdown' | 'diff' = 'diff'
+) {
+  const res = await api<{ content?: string }>(
+    'GET',
+    `/v1/sessions/${encodeURIComponent(sid)}/artifacts/read?${query}`
+  );
+
+  return {
+    text: res.content || '(empty)',
+    kind,
+  } satisfies SessionArtifactPreview;
+}
+
+export function respondToSessionAction(
+  ag: Pick<AgentSession, 'session_id' | 'pending_action'>,
+  payload: Omit<RespondPayload, 'action_id'>,
+  onDone?: (res: RespondResult | null) => void | Promise<void>
+) {
+  return respondToPendingSession(
+    ag.session_id,
+    { action_id: ag.pending_action?.action_id || '', ...payload },
+    onDone
+  );
 }
 
 export async function respondToPendingSession(

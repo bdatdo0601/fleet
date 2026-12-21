@@ -165,38 +165,47 @@ async function finishExecutedAction(
   await ctx.onLoadChannelData({ forceScrollBottom: !toastOnly });
 }
 
-async function handleExecuteActionResponse(
+async function resolveActionExecuteResponse(
   res: ComposerActionExecuteResponse,
-  fp: ComposerFastPathHint,
-  ctx: FastPathDispatchHooks
+  fp: ComposerFastPathHint | null,
+  fallbackCommand: string,
+  ctx: FastPathDispatchHooks,
+  onNeedsPopover: () => ActionFormDispatchResult
 ) {
   if (ctx.isStale?.()) {
-    return true;
+    return { handled: true, formResult: { close: true } satisfies ActionFormDispatchResult };
   }
 
   if (res.status === 'executed' && res.handled) {
     await finishExecutedAction(res.summary, Boolean(res.toast_only), ctx);
 
-    return true;
+    return { handled: true, formResult: { close: true } satisfies ActionFormDispatchResult };
   }
 
   if (res.status === 'needs_input' || res.status === 'needs_confirm') {
-    ctx.onOpenActionPopover?.(res, buildFallbackDraft(ctx), fp);
-
-    return true;
+    return { handled: true, formResult: onNeedsPopover() };
   }
 
   if (res.status === 'client_action') {
-    return dispatchClientCommand(res.client_command || fp.slash_command || fp.kind, fp, ctx);
+    const handled = await dispatchClientCommand(
+      res.client_command || fp?.slash_command || fallbackCommand,
+      fp,
+      ctx
+    );
+
+    return { handled, formResult: { close: true } satisfies ActionFormDispatchResult };
   }
 
   if (res.fallback === 'modal' && res.modal_prefill) {
     await ctx.onOpenSpawnModal?.(ctx.clearComposerAfterSend, res.modal_prefill);
 
-    return true;
+    return { handled: true, formResult: { close: true } satisfies ActionFormDispatchResult };
   }
 
-  return false;
+  return {
+    handled: false,
+    formResult: { close: true, fallbackToChat: true } satisfies ActionFormDispatchResult,
+  };
 }
 
 export async function dispatchComposerFastPath(
@@ -223,7 +232,13 @@ export async function dispatchComposerFastPath(
       timezone: ctx.timezone,
     });
 
-    return await handleExecuteActionResponse(res, fp, ctx);
+    const { handled } = await resolveActionExecuteResponse(res, fp, fp.kind, ctx, () => {
+      ctx.onOpenActionPopover?.(res, buildFallbackDraft(ctx), fp);
+
+      return { close: true };
+    });
+
+    return handled;
   } catch (err) {
     if (ctx.isStale?.()) {
       return true;
@@ -278,49 +293,6 @@ async function dispatchLegacyServerFastPath(fp: ComposerFastPathHint, ctx: FastP
   return false;
 }
 
-async function handleFormExecuteOutcome(
-  res: ComposerActionExecuteResponse,
-  popover: ComposerActionPopoverState,
-  ctx: FastPathDispatchHooks
-) {
-  if (ctx.isStale?.()) {
-    return { close: true } satisfies ActionFormDispatchResult;
-  }
-
-  if (res.status === 'executed' && res.handled) {
-    await finishExecutedAction(res.summary, Boolean(res.toast_only), ctx);
-
-    return { close: true } satisfies ActionFormDispatchResult;
-  }
-
-  if (res.status === 'needs_input' || res.status === 'needs_confirm') {
-    const updatedPopover = actionPopoverFromExecuteResponse(res, popover.draft, popover.fastPath);
-
-    return {
-      close: !updatedPopover,
-      updatedPopover: updatedPopover ?? undefined,
-    } satisfies ActionFormDispatchResult;
-  }
-
-  if (res.status === 'client_action') {
-    await dispatchClientCommand(
-      res.client_command || popover.fastPath?.slash_command || popover.actionId,
-      popover.fastPath ?? null,
-      ctx
-    );
-
-    return { close: true } satisfies ActionFormDispatchResult;
-  }
-
-  if (res.fallback === 'modal' && res.modal_prefill) {
-    await ctx.onOpenSpawnModal?.(ctx.clearComposerAfterSend, res.modal_prefill);
-
-    return { close: true } satisfies ActionFormDispatchResult;
-  }
-
-  return { close: true, fallbackToChat: true } satisfies ActionFormDispatchResult;
-}
-
 export async function dispatchComposerActionFormSubmit(
   popover: ComposerActionPopoverState,
   submittedData: JsonObject,
@@ -339,5 +311,20 @@ export async function dispatchComposerActionFormSubmit(
     timezone: ctx.timezone,
   });
 
-  return handleFormExecuteOutcome(res, popover, ctx);
+  const { formResult } = await resolveActionExecuteResponse(
+    res,
+    popover.fastPath ?? null,
+    popover.actionId,
+    ctx,
+    () => {
+      const updatedPopover = actionPopoverFromExecuteResponse(res, popover.draft, popover.fastPath);
+
+      return {
+        close: !updatedPopover,
+        updatedPopover: updatedPopover ?? undefined,
+      };
+    }
+  );
+
+  return formResult;
 }

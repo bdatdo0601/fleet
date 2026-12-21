@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { bucketAgentSessions } from "../../../lib/agents";
-  import { filterDrawerSessions, type ResolvedSessionDeepLink } from "../../../lib/chat/sessions";
-  import type { ArtifactEntry } from "../../../lib/chat/sessionsDrawerHelpers";
+  import { bucketAgentSessions, type SessionArtifactPreview } from "../../../lib/agents";
+  import { filterDrawerSessions } from "../../../lib/chat/sessions";
+  import type { ResolvedSessionDeepLink } from "../../../lib/chat/sessionsDeepLink";
   import type { SessionOwnerSummary } from "../../../lib/triageTypes";
   import type { AgentSession } from "../../../lib/types";
-  import { ALERT_DANGER_CLS, chipCls } from "../../../lib/uiClasses";
+  import { ALERT_DANGER_CLS } from "../../../lib/uiClasses";
+  import FilterChips from "../../ui/FilterChips.svelte";
   import SessionActivitySummary from "./SessionActivitySummary.svelte";
   import SessionCard from "./SessionCard.svelte";
 
@@ -30,7 +31,7 @@
     draftByID: Record<string, string>;
     artifactLoadingByID: Record<string, boolean>;
     artifactErrorByID: Record<string, Error>;
-    artifactPreviewByID: Record<string, ArtifactEntry>;
+    artifactPreviewByID: Record<string, SessionArtifactPreview>;
     onListFocusOut: () => void;
     onToggleShowClosed: () => void;
     onToggleAttach: (sid: string) => void;
@@ -101,13 +102,16 @@
     idle: bucketsAll.idle.length,
   });
 
-  const filteredLive = $derived.by(() => {
-    const allowedIDs = new Set(
-      filterDrawerSessions(sessions, { stateFilter, query: filterQuery }).map((r) => r.session_id),
-    );
+  const filterChipItems = $derived([
+    { id: "all" as const, label: `All (${filterCounts.all})` },
+    { id: "waiting" as const, label: `Waiting (${filterCounts.waiting})` },
+    { id: "working" as const, label: `Working (${filterCounts.working})` },
+    { id: "idle" as const, label: `Idle (${filterCounts.idle})` },
+  ]);
 
-    return sessions.filter((s) => allowedIDs.has(s.session_id));
-  });
+  const filteredLive = $derived(
+    filterDrawerSessions(sessions, { stateFilter, query: filterQuery }),
+  );
 
   const filteredBuckets = $derived(bucketAgentSessions(filteredLive));
 
@@ -119,19 +123,11 @@
     ].filter((sec) => sec.items.length > 0),
   );
 
-  const filteredClosed = $derived.by(() => {
-    if (!showClosed) {
-      return [];
-    }
-
-    const allowedIDs = new Set(
-      filterDrawerSessions(closedSessions, { stateFilter: "all", query: filterQuery })
-        .slice(0, 20)
-        .map((r) => r.session_id),
-    );
-
-    return closedSessions.filter((s) => allowedIDs.has(s.session_id)).slice(0, 20);
-  });
+  const filteredClosed = $derived(
+    showClosed
+      ? filterDrawerSessions(closedSessions, { stateFilter: "all", query: filterQuery }).slice(0, 20)
+      : [],
+  );
 </script>
 
 {#snippet renderCard(ag: AgentSession)}
@@ -164,24 +160,15 @@
 {/snippet}
 
 <div class="px-3 py-2 border-b border-border flex flex-col gap-[6px]">
-  <div class="flex flex-wrap items-center gap-1">
-    {#each [
-      ["all", `All (${filterCounts.all})`],
-      ["waiting", `Waiting (${filterCounts.waiting})`],
-      ["working", `Working (${filterCounts.working})`],
-      ["idle", `Idle (${filterCounts.idle})`],
-    ] as const as [id, label]}
-      <button
-        type="button"
-        class={chipCls(stateFilter === id)}
-        onclick={() => {
-          stateFilter = id;
-        }}
-      >
-        {label}
-      </button>
-    {/each}
-  </div>
+  <FilterChips
+    items={filterChipItems}
+    active={stateFilter}
+    ariaLabel="Filter drawer sessions"
+    className="gap-1"
+    onSelect={(id) => {
+      stateFilter = id;
+    }}
+  />
   <div class="flex items-center gap-1.5">
     <input
       type="search"

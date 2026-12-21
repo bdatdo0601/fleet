@@ -13,7 +13,6 @@
     briefingBadge?: { count: number; actionCount: number };
     schedulesBadgeCount: number | undefined;
     sandboxEnabled: boolean;
-    isEventsFeed: boolean;
     activeTopicObj: TopicRecord | null;
     moreWrapEl?: HTMLDivElement | null;
     moreBtnEl?: HTMLButtonElement | null;
@@ -44,7 +43,6 @@
     briefingBadge = { count: 0, actionCount: 0 },
     schedulesBadgeCount,
     sandboxEnabled,
-    isEventsFeed,
     activeTopicObj,
     moreWrapEl = $bindable<HTMLDivElement | null>(null),
     moreBtnEl = $bindable<HTMLButtonElement | null>(null),
@@ -88,40 +86,48 @@
     { value: 'openai/gpt-6.2-astra', label: 'GPT-6.2 Astra (Peak)' },
   ] as const;
 
+  const ROUTING_MODE_LABELS = new Map([
+    ['hybrid', 'Auto (Hybrid)'],
+    ['gate', 'Auto (HITL Gate)'],
+    ['auto', 'Auto (Unattended)'],
+  ]);
+
+  const ICON_CLS = 'w-[15px] h-[15px] flex-none';
+
+  const ACTION_BTN_CLS =
+    'btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 rounded-[7px] inline-flex items-center justify-center gap-[6px] max-[640px]:h-[34px] max-[640px]:min-h-[34px] max-[640px]:min-w-[34px] max-[640px]:px-[7px]';
+
+  const MENU_ITEM_CLS =
+    'flex items-center gap-2 w-full px-2 py-[7px] border-0 rounded-[6px] bg-transparent text-text [font:inherit] text-[13px] text-left cursor-pointer hover:bg-surface-alt';
+
+  const MENU_SELECT_CLS =
+    'px-2 py-0 leading-normal h-[34px] min-h-[34px] rounded-[6px] border border-border-strong bg-surface text-text [font:inherit] text-xs w-full max-w-none min-w-0 text-ellipsis max-[768px]:text-[16px] max-[768px]:px-[6px] max-[768px]:py-0 max-[768px]:leading-normal max-[768px]:h-[38px] max-[768px]:min-h-[38px]';
+
+  const BADGE_BTN_CLS = 'badge cursor-pointer border-0 [font-family:inherit] whitespace-nowrap';
+
+  const COUNT_PILL_CLS =
+    'inline-flex items-center justify-center min-w-[18px] h-[18px] px-[5px] rounded-full bg-accent-soft text-accent text-[11px] font-semibold font-mono';
+
   const activeChannelObj = $derived(s.channels.find((c) => c.id === s.activeChannel) ?? null);
 
-  const defaultModelLabel = $derived.by(() => {
-    if (activeChannelObj?.model) {
-      return `Channel Default (${shortModelName(activeChannelObj.model)})`;
-    }
-
-    const mode = s.cfgView.routing?.mode || 'hybrid';
-
-    if (mode === 'hybrid') {
-      return 'Auto (Hybrid)';
-    }
-
-    if (mode === 'gate') {
-      return 'Auto (HITL Gate)';
-    }
-
-    return mode === 'auto' ? 'Auto (Unattended)' : 'Channel / Default';
-  });
+  const defaultModelLabel = $derived(
+    activeChannelObj?.model
+      ? `Channel Default (${shortModelName(activeChannelObj.model)})`
+      : (ROUTING_MODE_LABELS.get(s.cfgView.routing?.mode || 'hybrid') ?? 'Channel / Default')
+  );
 
   const modelOverrideLabel = $derived.by(() => {
-    const v = isEventsFeed ? '' : s.selectedModel.trim();
+    const v = s.selectedModel.trim();
 
-    if (!v) {
-      return '';
-    }
-
-    return v === 'auto' ? 'Auto (Router)' : shortModelName(v);
+    return !v ? '' : v === 'auto' ? 'Auto (Router)' : shortModelName(v);
   });
 
   const chatChannels = $derived(s.channels.filter((c) => c.id !== 'events'));
 
   const attentionChannels = $derived(
-    s.channels.filter((ch) => ch.id !== 'events' && ch.id !== s.activeChannel && Number(ch.attention_count || 0) > 0)
+    s.channels.filter(
+      (ch) => ch.id !== 'events' && ch.id !== s.activeChannel && Number(ch.attention_count || 0) > 0
+    )
   );
 
   const effectiveJobsCount = $derived(Math.max(0, Number(schedulesBadgeCount ?? 0)));
@@ -158,27 +164,20 @@
   });
 
   const showStatusBar = $derived(
-    Boolean(s.streamStatus.bannerText) ||
-      attentionChannels.length > 0 ||
-      Boolean(s.cfgView.auto_approve) ||
-      Boolean(s.frontierGrant) ||
-      s.activeAuthGrants.length > 0 ||
-      Boolean(modelOverrideLabel)
+    Boolean(
+      s.streamStatus.bannerText ||
+        attentionChannels.length > 0 ||
+        s.cfgView.auto_approve ||
+        s.frontierGrant ||
+        s.activeAuthGrants.length > 0 ||
+        modelOverrideLabel
+    )
   );
 
-  const ACTION_BTN_CLS =
-    'btn btn-sm btn-ghost whitespace-nowrap shrink-0 h-8 min-h-8 rounded-[7px] inline-flex items-center justify-center gap-[6px] max-[640px]:h-[34px] max-[640px]:min-h-[34px] max-[640px]:min-w-[34px] max-[640px]:px-[7px]';
-
-  const MENU_ITEM_CLS =
-    'flex items-center gap-2 w-full px-2 py-[7px] border-0 rounded-[6px] bg-transparent text-text [font:inherit] text-[13px] text-left cursor-pointer hover:bg-surface-alt';
-
-  const MENU_SELECT_CLS =
-    'px-2 py-0 leading-normal h-[34px] min-h-[34px] rounded-[6px] border border-border-strong bg-surface text-text [font:inherit] text-xs w-full max-w-none min-w-0 text-ellipsis max-[768px]:text-[16px] max-[768px]:px-[6px] max-[768px]:py-0 max-[768px]:leading-normal max-[768px]:h-[38px] max-[768px]:min-h-[38px]';
-
-  const BADGE_BTN_CLS = 'badge cursor-pointer border-0 [font-family:inherit] whitespace-nowrap';
-
-  const COUNT_PILL_CLS =
-    'inline-flex items-center justify-center min-w-[18px] h-[18px] px-[5px] rounded-full bg-accent-soft text-accent text-[11px] font-semibold font-mono';
+  function closeAnd(action: () => void) {
+    s.moreMenuOpen = false;
+    action();
+  }
 </script>
 
 <header
@@ -192,7 +191,7 @@
       title="Open Fleet menu"
       onclick={() => onOpenMenu?.()}
     >
-      <SvgIcon paths={['M4 6h16', 'M4 12h16', 'M4 18h16']} className="w-[15px] h-[15px] flex-none" />
+      <SvgIcon paths={['M4 6h16', 'M4 12h16', 'M4 18h16']} className={ICON_CLS} />
     </button>
 
     <select
@@ -244,7 +243,7 @@
               ? 'topic-dot topic-dot-open'
               : 'hidden'}
       ></span>
-      <SvgIcon paths={['M4 6h16', 'M4 12h10', 'M4 18h14', 'M18 11v6']} className="w-[15px] h-[15px] flex-none" />
+      <SvgIcon paths={['M4 6h16', 'M4 12h10', 'M4 18h14', 'M18 11v6']} className={ICON_CLS} />
       <span class="max-[640px]:hidden">Briefing</span>
       <span class={briefingTotalCount > 0 ? COUNT_PILL_CLS : 'hidden'}>
         {briefingTotalCount > 0 ? String(briefingTotalCount) : ''}
@@ -258,7 +257,7 @@
       aria-label="New Chat"
       onclick={onResetChannel}
     >
-      <SvgIcon paths={['M12 5v14', 'M5 12h14']} className="w-[15px] h-[15px] flex-none" />
+      <SvgIcon paths={['M12 5v14', 'M5 12h14']} className={ICON_CLS} />
       <span class="max-[640px]:hidden">New Chat</span>
     </button>
 
@@ -277,7 +276,7 @@
           s.moreMenuOpen = !s.moreMenuOpen;
         }}
       >
-        <SvgIcon paths={['M5 12h.01', 'M12 12h.01', 'M19 12h.01']} className="w-[15px] h-[15px] flex-none stroke-[2.6]" />
+        <SvgIcon paths={['M5 12h.01', 'M12 12h.01', 'M19 12h.01']} className={`${ICON_CLS} stroke-[2.6]`} />
         <span class={modelOverrideLabel ? 'absolute top-[5px] right-[5px] w-[6px] h-[6px] rounded-full bg-accent' : 'hidden'}></span>
       </button>
 
@@ -288,7 +287,7 @@
         role="menu"
         aria-label="Chat options"
       >
-        <div class={isEventsFeed ? 'hidden' : 'flex flex-col gap-1 pt-0.5 px-1 pb-1'}>
+        <div class="flex flex-col gap-1 pt-0.5 px-1 pb-1">
           <div class="text-[11px] font-semibold text-text-muted uppercase tracking-[0.04em]">
             {s.focusedTopicID ? 'Topic Model' : 'Model'}
           </div>
@@ -296,10 +295,7 @@
             class={MENU_SELECT_CLS}
             aria-label="Model override"
             value={s.selectedModel}
-            onchange={(ev) => {
-              s.moreMenuOpen = false;
-              onApplyModel(ev.currentTarget.value);
-            }}
+            onchange={(ev) => closeAnd(() => onApplyModel(ev.currentTarget.value))}
           >
             {#each MODEL_CHOICES as m, idx (m.value)}
               <option value={m.value}>{idx === 0 ? defaultModelLabel : m.label}</option>
@@ -310,16 +306,13 @@
           </select>
         </div>
 
-        <div class={isEventsFeed ? 'hidden' : 'flex flex-col gap-1 pt-0.5 px-1 pb-1'}>
+        <div class="flex flex-col gap-1 pt-0.5 px-1 pb-1">
           <div class="text-[11px] font-semibold text-text-muted uppercase tracking-[0.04em]">Details</div>
           <select
             class={MENU_SELECT_CLS}
             aria-label="Assistant details visibility"
             value={s.detailVisibility}
-            onchange={(ev) => {
-              onChangeDetailVisibility(ev.currentTarget.value);
-              s.moreMenuOpen = false;
-            }}
+            onchange={(ev) => closeAnd(() => onChangeDetailVisibility(ev.currentTarget.value))}
           >
             {#each DETAIL_VISIBILITY_OPTIONS as opt (opt.value)}
               <option value={opt.value}>{opt.label}</option>
@@ -327,51 +320,48 @@
           </select>
         </div>
 
-        <div class={isEventsFeed ? 'hidden' : 'h-px bg-border my-0.5'}></div>
+        <div class="h-px bg-border my-0.5"></div>
 
         <button
           type="button"
-          class={sandboxEnabled && !isEventsFeed ? MENU_ITEM_CLS : 'hidden'}
+          class={sandboxEnabled ? MENU_ITEM_CLS : 'hidden'}
           role="menuitem"
-          onclick={() => {
-            s.moreMenuOpen = false;
-            onOpenWorkspace();
-          }}
+          onclick={() => closeAnd(onOpenWorkspace)}
         >
-          <SvgIcon paths={['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z']} className="w-[15px] h-[15px] flex-none" />
+          <SvgIcon paths={['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z']} className={ICON_CLS} />
           <span>Work Files</span>
           <span class={s.workCount > 0 ? 'inline-flex items-center justify-center min-w-4 h-4 px-1 rounded-full bg-accent text-white text-[10px] font-semibold leading-none ml-auto' : 'hidden'}>
             {s.workCount > 0 ? String(s.workCount) : ''}
           </span>
         </button>
 
-        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onOpenPermissions(); }}>
-          <SvgIcon paths={['M12 2l7 4v6c0 5-3.5 9.7-7 11-3.5-1.3-7-6-7-11V6l7-4z']} className="w-[15px] h-[15px] flex-none" />
+        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => closeAnd(onOpenPermissions)}>
+          <SvgIcon paths={['M12 2l7 4v6c0 5-3.5 9.7-7 11-3.5-1.3-7-6-7-11V6l7-4z']} className={ICON_CLS} />
           <span>Permissions &amp; Trust</span>
         </button>
 
-        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onOpenInbox(); }}>
-          <SvgIcon paths={['M4 4h16v12H5.17L4 17.17V4z', 'M8 10h8', 'M8 14h5']} className="w-[15px] h-[15px] flex-none" />
+        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => closeAnd(onOpenInbox)}>
+          <SvgIcon paths={['M4 4h16v12H5.17L4 17.17V4z', 'M8 10h8', 'M8 14h5']} className={ICON_CLS} />
           <span>Inbox &amp; Digest</span>
         </button>
 
-        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onNavigate('#overview/events'); }}>
-          <SvgIcon paths={['M13 2L3 14h9l-1 8 10-12h-9l1-8z']} className="w-[15px] h-[15px] flex-none" />
+        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => closeAnd(() => onNavigate('#overview/events'))}>
+          <SvgIcon paths={['M13 2L3 14h9l-1 8 10-12h-9l1-8z']} className={ICON_CLS} />
           <span>Event Stream</span>
         </button>
 
-        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onOpenJobsTab(); }}>
-          <SvgIcon paths={['M12 22c5.5 0 10-4.5 10-10S17.5 2 12 2 2 6.5 2 12s4.5 10 10 10z', 'M12 6v6l4 2']} className="w-[15px] h-[15px] flex-none" />
+        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => closeAnd(onOpenJobsTab)}>
+          <SvgIcon paths={['M12 22c5.5 0 10-4.5 10-10S17.5 2 12 2 2 6.5 2 12s4.5 10 10 10z', 'M12 6v6l4 2']} className={ICON_CLS} />
           <span>Scheduled Jobs</span>
           <span class={effectiveJobsCount > 0 ? 'ml-auto text-[11px] font-mono text-text-muted' : 'hidden'}>
             {effectiveJobsCount > 0 ? String(effectiveJobsCount) : ''}
           </span>
         </button>
 
-        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => { s.moreMenuOpen = false; onOpenSettings(); }}>
+        <button type="button" class={MENU_ITEM_CLS} role="menuitem" onclick={() => closeAnd(onOpenSettings)}>
           <SvgIcon
             paths={['M12 3v3M12 18v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M3 12h3M18 12h3M4.9 19.1L7 17M17 7l2.1-2.1', 'M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z']}
-            className="w-[15px] h-[15px] flex-none"
+            className={ICON_CLS}
           />
           <span>Assistant Settings</span>
         </button>

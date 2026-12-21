@@ -1,8 +1,9 @@
 <script lang="ts">
-  import type {
-    FilterOptions,
-    TelemetryLaneFilter,
-    TelemetryWindow,
+  import {
+    type FilterOptions,
+    TELEMETRY_WINDOW_OPTIONS,
+    type TelemetryLaneFilter,
+    type TelemetryWindow,
   } from '../../lib/telemetry';
   import { SELECT_CLS } from '../../lib/uiClasses';
   import Card from '../ui/Card.svelte';
@@ -38,14 +39,6 @@
     onClear,
   }: Props = $props();
 
-  const windowOptions: readonly { id: TelemetryWindow; label: string }[] = [
-    { id: '1h', label: '1h' },
-    { id: '6h', label: '6h' },
-    { id: '24h', label: '24h' },
-    { id: '7d', label: '7d' },
-    { id: '30d', label: '30d' },
-  ];
-
   const laneOptions: readonly { id: TelemetryLaneFilter; label: string }[] = [
     { id: '', label: 'All lanes' },
     { id: 'foreground', label: 'Foreground' },
@@ -57,7 +50,7 @@
 <Card as="section" className="mb-4">
   <div class="flex flex-wrap items-center justify-between gap-2">
     <FilterChips
-      items={windowOptions}
+      items={TELEMETRY_WINDOW_OPTIONS}
       active={win}
       ariaLabel="Inference window"
       onSelect={onSelectWindow}

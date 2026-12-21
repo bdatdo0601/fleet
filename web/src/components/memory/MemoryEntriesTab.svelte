@@ -4,9 +4,6 @@
   import { bulkMemoryAction, MEMORY_KINDS } from "../../lib/memoryV2";
   import { appStore } from "../../lib/stores/app.svelte";
   import {
-    ALERT_DANGER_CLS,
-    chipCls,
-    EMPTY_BOX_CLS,
     TABLE_CLS,
     TABLE_TD_CLS,
     TABLE_TH_CLS,
@@ -16,6 +13,9 @@
   } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
   import Section from "../Section.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import EmptyState from "../ui/EmptyState.svelte";
+  import FilterChips from "../ui/FilterChips.svelte";
   import { openMemoryDetailModal } from "./MemoryDetailModal.svelte";
 
   interface Props {
@@ -85,10 +85,6 @@
     }
   }
 
-  const scopeChips = $derived(
-    Array.from(new Set(["global", "assistant", "channel:*", "project:*", "repo:*", "device:*", ...scopes])).slice(0, 12)
-  );
-
   const trClickableCls =
     "max-md:block max-md:bg-surface max-md:border max-md:border-border max-md:rounded-[10px] max-md:px-3 max-md:py-2.5 cursor-pointer hover:[&_td]:bg-surface-alt";
 
@@ -96,33 +92,46 @@
     "px-3 py-2.5 border-b border-border-subtle align-top max-md:block max-md:text-left max-md:px-0 max-md:pt-0.5 max-md:pb-2 max-md:border-b max-md:border-border max-md:text-[12.5px] max-md:break-words max-md:before:hidden";
 
   const toolbarSelectCls = "max-md:flex-[1_1_calc(50%-4px)] max-md:min-w-0";
+
+  const scopeChipItems = $derived.by(() => {
+    const items: Array<{ id: string; label: string }> = [{ id: "", label: "All scopes" }];
+    const seen = new Set<string>([""]);
+
+    const raw = Array.from(
+      new Set(["global", "assistant", "channel:*", "project:*", "repo:*", "device:*", ...scopes]),
+    ).slice(0, 12);
+
+    for (const sc of raw) {
+      const id = sc.endsWith(":*") ? sc.slice(0, -1) : sc;
+
+      if (!seen.has(id)) {
+        seen.add(id);
+        items.push({ id, label: sc });
+      }
+    }
+
+    return items;
+  });
 </script>
 
 {#if entriesError && entries.length === 0}
-  <div class={ALERT_DANGER_CLS} role="alert">{entriesError}</div>
+  <AlertBanner variant="danger" role="alert">{entriesError}</AlertBanner>
 {:else}
   <Section title="Memory Entries">
     {#if entriesError}
-      <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{entriesError}</div>
+      <AlertBanner variant="danger" role="alert" className="mb-3">{entriesError}</AlertBanner>
     {/if}
     <div>
-      <div class="flex flex-wrap gap-1.5 items-center mb-2">
-        <button type="button" class={chipCls(scopeFilter === "")} onclick={() => { scopeFilter = ""; onSearch(); }}>
-          All scopes
-        </button>
-        {#each scopeChips as sc (sc)}
-          <button
-            type="button"
-            class={chipCls(scopeFilter === sc)}
-            onclick={() => {
-              scopeFilter = sc.endsWith(":*") ? sc.slice(0, -1) : sc;
-              onSearch();
-            }}
-          >
-            {sc}
-          </button>
-        {/each}
-      </div>
+      <FilterChips
+        items={scopeChipItems}
+        active={scopeFilter}
+        ariaLabel="Filter by scope"
+        className="mb-2"
+        onSelect={(sc) => {
+          scopeFilter = sc;
+          onSearch();
+        }}
+      />
 
       <div class="flex flex-wrap items-center gap-2 mb-3">
         <input
@@ -176,9 +185,9 @@
     </div>
 
     {#if entriesLoading && entries.length === 0}
-      <div class={EMPTY_BOX_CLS}>Loading memory entries…</div>
+      <EmptyState description="Loading memory entries…" />
     {:else if entries.length === 0}
-      <div class={EMPTY_BOX_CLS}>No memory entries match the current filter.</div>
+      <EmptyState description="No memory entries match the current filter." />
     {:else}
       <div class={TABLE_WRAP_CLS}>
         <table class={TABLE_CLS}>

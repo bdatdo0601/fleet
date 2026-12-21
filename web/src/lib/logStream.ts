@@ -6,9 +6,13 @@ import {
   isString,
   type JsonObject,
 } from './decode';
-import { formatEventFullTime, formatEventShortTime } from './eventsStream';
+import { eventSeverityShortLabel, eventSeverityVariant } from './eventsStream';
 import { formatMs, formatUsd } from './telemetry';
-import type { BadgeVariant } from './types';
+
+export {
+  formatEventFullTime as formatLogFullTime,
+  formatEventShortTime as formatLogShortTime,
+} from './eventsStream';
 
 export const LOG_TABLE_GRID_CLS =
   'grid grid-cols-[18px_72px_58px_minmax(108px,155px)_minmax(96px,145px)_minmax(0,1fr)] items-center gap-x-2.5 px-3 max-md:grid-cols-[18px_auto_minmax(0,1fr)_auto] max-md:gap-x-2 max-md:gap-y-0.5 max-md:px-2.5';
@@ -57,57 +61,37 @@ export function extractLogMessage(row: JsonObject) {
   );
 }
 
-export function formatLogShortTime(isoStr: string) {
-  return formatEventShortTime(isoStr);
-}
-
-export function formatLogFullTime(isoStr: string) {
-  return formatEventFullTime(isoStr);
+function normalizeLogSeverity(level: string) {
+  switch (level.toLowerCase()) {
+    case 'critical':
+    case 'fatal':
+      return 'critical' as const;
+    case 'error':
+    case 'err':
+    case 'timeout':
+      return 'error' as const;
+    case 'warn':
+    case 'warning':
+      return 'warn' as const;
+    default:
+      return 'info' as const;
+  }
 }
 
 export function logSeverityShortLabel(level: string) {
-  switch (level.toLowerCase()) {
-    case 'critical':
-    case 'fatal':
-      return 'CRIT';
-    case 'error':
-    case 'err':
-    case 'timeout':
-      return 'ERR';
-    case 'warn':
-    case 'warning':
-      return 'WARN';
-    default:
-      return 'INFO';
-  }
+  return eventSeverityShortLabel(normalizeLogSeverity(level));
 }
 
 export function logSeverityVariant(level: string) {
-  switch (level.toLowerCase()) {
-    case 'critical':
-    case 'fatal':
-    case 'error':
-    case 'err':
-    case 'timeout':
-      return 'danger' satisfies BadgeVariant;
-    case 'warn':
-    case 'warning':
-      return 'warn' satisfies BadgeVariant;
-    default:
-      return 'neutral' satisfies BadgeVariant;
-  }
+  return eventSeverityVariant(normalizeLogSeverity(level));
 }
 
 export function logSeverityBorderClass(level: string) {
-  switch (level.toLowerCase()) {
+  switch (normalizeLogSeverity(level)) {
     case 'critical':
-    case 'fatal':
     case 'error':
-    case 'err':
-    case 'timeout':
       return 'border-l-[3px] border-l-danger-text';
     case 'warn':
-    case 'warning':
       return 'border-l-[3px] border-l-warn-text';
     default:
       return 'border-l-[3px] border-l-transparent';

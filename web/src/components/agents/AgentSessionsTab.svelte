@@ -14,7 +14,7 @@
     sessionCaps,
   } from "../../lib/agents";
   import { formatDuration, relTime } from "../../lib/api";
-  import { resolveSessionDeepLink } from "../../lib/chat/sessions";
+  import { resolveSessionDeepLink } from "../../lib/chat/sessionsDeepLink";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { AgentSession, PathsCatalog } from "../../lib/types";
   import {
@@ -30,6 +30,7 @@
   import Badge from "../Badge.svelte";
   import KanbanBoard, { type KanbanColumn } from "../KanbanBoard.svelte";
   import Section from "../Section.svelte";
+  import FilterChips from "../ui/FilterChips.svelte";
   import ViewToggle from "../ViewToggle.svelte";
   import { openFollowUpModal } from "./AgentFollowUpModal.svelte";
   import { openAgentInspectModal } from "./AgentInspectModal.svelte";
@@ -146,6 +147,15 @@
     return cols;
   });
 
+  const stateChipItems = [
+    { id: "live", label: "Live" },
+    { id: "waiting", label: "Waiting" },
+    { id: "working", label: "Working" },
+    { id: "waiting_process", label: "Waiting on Process" },
+    { id: "idle", label: "Idle" },
+    { id: "all", label: "All (incl. closed)" },
+  ] as const;
+
   const toolbarSelectCls = "max-md:flex-[1_1_calc(50%-4px)] max-md:min-w-0";
 
   const trClickableCls =
@@ -228,26 +238,15 @@
           {`Show closed (${buckets.stale.length})`}
         </button>
       {:else}
-        {#each [
-          ["live", "Live"],
-          ["waiting", "Waiting"],
-          ["working", "Working"],
-          ["waiting_process", "Waiting on Process"],
-          ["idle", "Idle"],
-          ["all", "All (incl. closed)"],
-        ] as const as [val, label] (val)}
-          <button
-            type="button"
-            data-state={val}
-            class={chipCls(stateChip === val)}
-            onclick={() => {
-              stateChip = val;
-              onPersistedChange();
-            }}
-          >
-            {label}
-          </button>
-        {/each}
+        <FilterChips
+          items={stateChipItems}
+          active={stateChip}
+          ariaLabel="Filter sessions by state"
+          onSelect={(val) => {
+            stateChip = val;
+            onPersistedChange();
+          }}
+        />
       {/if}
     </div>
   </div>

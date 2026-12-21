@@ -1,5 +1,4 @@
-import { detectClientPlatform } from './chat/sessionsDeepLink';
-import type { ClientPlatform } from './chat/sessionsTypes';
+import { type ClientPlatform, detectClientPlatform } from './chat/sessionsDeepLink';
 import {
   getArrayProp,
   getObjectProp,

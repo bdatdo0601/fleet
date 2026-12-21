@@ -7,6 +7,16 @@ import {
 } from './decode';
 import type { BadgeVariant, InboxQueueItem } from './types';
 
+export function parseTimestampMs(raw?: string) {
+  if (!raw) {
+    return 0;
+  }
+
+  const ts = Date.parse(raw);
+
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
 export function statusBadgeVariant(status: string) {
   switch (status.toLowerCase()) {
     case 'queued':

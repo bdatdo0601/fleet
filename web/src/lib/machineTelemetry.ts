@@ -1,5 +1,8 @@
+import { formatDuration } from './format';
 import type { TelemetryWindow } from './telemetry';
 import type { BadgeVariant } from './types';
+
+export { formatPct as formatCpuPct } from './telemetry';
 
 export type MachineWindow = TelemetryWindow;
 
@@ -197,36 +200,10 @@ export interface MachineSampleAction {
   errors?: Record<string, string>;
 }
 
-export function formatCpuPct(v?: number) {
-  const n = v || 0;
-
-  return `${n.toFixed(1)}%`;
-}
-
 export function formatUptime(seconds?: number) {
   const s = Math.max(0, Math.floor(seconds || 0));
 
-  if (s === 0) {
-    return '—';
-  }
-
-  const days = Math.floor(s / 86_400);
-  const hours = Math.floor((s % 86_400) / 3600);
-  const mins = Math.floor((s % 3600) / 60);
-
-  if (days > 0) {
-    return `${days}d ${hours}h`;
-  }
-
-  if (hours > 0) {
-    return `${hours}h ${mins}m`;
-  }
-
-  if (mins > 0) {
-    return `${mins}m`;
-  }
-
-  return `${s}s`;
+  return s === 0 ? '—' : formatDuration(s);
 }
 
 export function categoryBadgeVariant(category: string) {

@@ -1,17 +1,18 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
+  import {
+    readSessionArtifact,
+    respondToSessionAction,
+    type SessionArtifactPreview,
+    sendSessionFollowUp,
+  } from "../../lib/agents";
+  import { isSessionSnapshot, mergeSessionProgress } from "../../lib/agentsModals";
+  import { collectDeviceIPMap } from "../../lib/agentsSpawn";
   import { fetchSessionOwners } from "../../lib/chat/sessionOwnerApi";
+  import { type DrawerBadgeTone, summarizeDrawerBadge } from "../../lib/chat/sessions";
+  import { detectClientPlatform } from "../../lib/chat/sessionsDeepLink";
   import {
-    type DrawerBadgeTone,
-    detectClientPlatform,
-    summarizeDrawerBadge,
-  } from "../../lib/chat/sessions";
-  import {
-    type ArtifactEntry,
-    collectDeviceIPMap,
-    type DevicesResponse,
     editingSessionID,
-    isSessionSnapshot,
     openRexAppNotice,
     preserveContainerScrollAnchor,
     resolveSessionStorage,
@@ -22,19 +23,15 @@
   import { reconcileKeyedArray } from "../../lib/reconcile";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { SessionOwnerSummary } from "../../lib/triageTypes";
-  import type { AgentSession } from "../../lib/types";
+  import type { AgentSession, DeviceRecord } from "../../lib/types";
   import SessionQuickSpawn from "./sessions/SessionQuickSpawn.svelte";
   import SessionsListPane from "./sessions/SessionsListPane.svelte";
   import {
     fetchDeviceIPsCached,
-    fetchSessionArtifact,
     fetchSessionsList,
     isAbortLikeError,
-    mergeSessionIntoList,
     omitRecordKey,
     partitionSessions,
-    respondToSessionPendingAction,
-    sendSessionFollowUp,
     toSessionActionError,
   } from "./sessions/sessionsActions";
 
@@ -79,7 +76,7 @@
   let replyBusyByID = $state<Record<string, boolean>>({});
   let replyErrByID = $state<Record<string, Error>>({});
   let respondBusyByID = $state<Record<string, boolean>>({});
-  let artifactPreviewByID = $state<Record<string, ArtifactEntry>>({});
+  let artifactPreviewByID = $state<Record<string, SessionArtifactPreview>>({});
   let artifactLoadingByID = $state<Record<string, boolean>>({});
   let artifactErrorByID = $state<Record<string, Error>>({});
   let listEl = $state<HTMLDivElement | null>(null);
@@ -120,8 +117,8 @@
     });
   }
 
-  function mergeDeviceIPs(devRes: DevicesResponse | null | undefined) {
-    deviceIPMap = collectDeviceIPMap(devRes);
+  function mergeDeviceIPs(devices: readonly DeviceRecord[] | null | undefined) {
+    deviceIPMap = collectDeviceIPMap(devices);
     deviceIPsLoaded = true;
   }
 
@@ -170,6 +167,10 @@
     applyOrDeferSessions(live, includeClosed ? closed : undefined);
   }
 
+  function mergeSnapshot(list: AgentSession[], snapshot: AgentSession | undefined) {
+    return mergeSessionProgress(list, { mode: "replace", snapshot, insertMissing: true }).sessions;
+  }
+
   function handleRefreshFailure(errMsg: string, aborted: boolean, seq: number) {
     if (!(destroyed || aborted) && seq === loadSeq) {
       loading = false;
@@ -214,7 +215,7 @@
       }
 
       for (const snapshot of progressDuringLoad.values()) {
-        all = mergeSessionIntoList(all, snapshot);
+        all = mergeSnapshot(all, snapshot);
       }
 
       closedLoaded = includeClosed;
@@ -264,7 +265,7 @@
       if (loadedOnce) {
         const live = deferred?.live ?? sessions;
         const all = closedLoaded ? [...live, ...(deferred?.closed ?? closedSessions)] : live;
-        applyLoadedSessions(mergeSessionIntoList(all, data), closedLoaded);
+        applyLoadedSessions(mergeSnapshot(all, data), closedLoaded);
       }
 
       return;
@@ -323,7 +324,7 @@
     respondBusyByID = { ...respondBusyByID, [sid]: true };
 
     try {
-      return await respondToSessionPendingAction(ag, payload, () => refresh({ includeClosed: showClosed }));
+      return await respondToSessionAction(ag, payload, () => refresh({ includeClosed: showClosed }));
     } finally {
       respondBusyByID = omitRecordKey(respondBusyByID, sid);
     }
@@ -366,7 +367,8 @@
     replyErrByID = omitRecordKey(replyErrByID, sid);
 
     try {
-      await sendSessionFollowUp(sid, message);
+      const res = await sendSessionFollowUp(sid, message, "auto");
+      appStore.toast(`Delivered via ${res.via} (${res.mode})`, "ok");
       setDraft(sid, "");
       await refresh({ includeClosed: showClosed });
     } catch (err) {
@@ -383,7 +385,7 @@
     artifactErrorByID = omitRecordKey(artifactErrorByID, sid);
 
     try {
-      const entry = await fetchSessionArtifact(sid, query, kind);
+      const entry = await readSessionArtifact(sid, query, kind);
       artifactPreviewByID = { ...artifactPreviewByID, [sid]: entry };
     } catch (err) {
       const errObj = toSessionActionError(err instanceof Error ? err : String(err), "Failed reading artifact");
@@ -395,7 +397,7 @@
 
   function handleSpawned(spawned: AgentSession | undefined) {
     if (spawned?.session_id) {
-      sessions = mergeSessionIntoList(sessions, spawned);
+      sessions = mergeSnapshot(sessions, spawned);
       loadedOnce = true;
     }
 

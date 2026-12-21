@@ -1,6 +1,5 @@
 import type { SkillRecord } from './adminViews';
 import type { MCPServerConfig, MCPServerStatus } from './chat/settingsTypes';
-import { getNumberProp, getStringProp, isBoolean, isJsonObject, type JsonValue } from './decode';
 import type {
   PluginManifest,
   PluginMCPConfig,
@@ -72,67 +71,6 @@ function makeResolvedStatus(text: string, variant: BadgeVariant, statusDetail = 
     statusBadge: makeBadge(text, variant),
     statusDetail,
   };
-}
-
-export function decodePushSources(raw: JsonValue[]) {
-  const out: PluginPushSourceConfig[] = [];
-
-  for (const item of raw) {
-    if (!isJsonObject(item)) {
-      continue;
-    }
-
-    const name = getStringProp(item, 'name');
-
-    if (!name) {
-      continue;
-    }
-
-    out.push({
-      name,
-      kind: getStringProp(item, 'kind') || undefined,
-      enabled: isBoolean(item.enabled) ? item.enabled : undefined,
-      webhook_secret_op_ref: getStringProp(item, 'webhook_secret_op_ref') || undefined,
-      allow_unsigned: isBoolean(item.allow_unsigned) ? item.allow_unsigned : undefined,
-      forward_url: getStringProp(item, 'forward_url') || undefined,
-      forward_only: isBoolean(item.forward_only) ? item.forward_only : undefined,
-      default_channel: getStringProp(item, 'default_channel') || undefined,
-    });
-  }
-
-  return out;
-}
-
-export function decodePullSources(raw: JsonValue[]) {
-  const out: PluginPullSourceConfig[] = [];
-
-  for (const item of raw) {
-    if (!isJsonObject(item)) {
-      continue;
-    }
-
-    const name = getStringProp(item, 'name');
-    const kind = getStringProp(item, 'kind');
-
-    if (!(name && kind)) {
-      continue;
-    }
-
-    const interval = getNumberProp(item, 'interval_minutes', 0);
-
-    out.push({
-      name,
-      kind,
-      enabled: isBoolean(item.enabled) ? item.enabled : undefined,
-      interval_minutes: interval > 0 ? interval : undefined,
-      url: getStringProp(item, 'url') || undefined,
-      token_op_ref: getStringProp(item, 'token_op_ref') || undefined,
-      default_channel: getStringProp(item, 'default_channel') || undefined,
-      prompt: getStringProp(item, 'prompt') || undefined,
-    });
-  }
-
-  return out;
 }
 
 function collectDeclaredMCPs(manifest: PluginManifest) {

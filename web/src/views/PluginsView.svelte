@@ -8,8 +8,7 @@
   import AlertBanner from "../components/ui/AlertBanner.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
   import FilterChips from "../components/ui/FilterChips.svelte";
-  import type { ExtendedOverviewData } from "../lib/adminViews";
-  import { api } from "../lib/api";
+  import { api, createAbortScope } from "../lib/api";
   import {
     filterPlugins,
     type InstalledPlugin,
@@ -33,8 +32,7 @@
 
   let { ctx, subRoute }: Props = $props();
 
-  // WARNING: /v1/overview returns ExtendedOverviewData fields when overview is present.
-  const ov = $derived(appStore.overview as ExtendedOverviewData | null);
+  const ov = $derived(appStore.overview);
   const tlsDomain = $derived(ov?.server?.tls_domain || "");
 
   const activeSubRoute = $derived(subRoute ?? appStore.subRoute);
@@ -124,28 +122,6 @@
     } else {
       appStore.navigate(hash);
     }
-  }
-
-  function createScopedController() {
-    const ac = new AbortController();
-    const externalSig = ctx?.signal;
-    const onExternalAbort = () => ac.abort();
-
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-      } else {
-        externalSig.addEventListener("abort", onExternalAbort, { once: true });
-      }
-    }
-
-    return {
-      signal: ac.signal,
-      cleanup: () => {
-        ac.abort();
-        externalSig?.removeEventListener("abort", onExternalAbort);
-      },
-    };
   }
 
   async function loadList(signal: AbortSignal) {
@@ -251,22 +227,24 @@
     void _epoch;
     void _refresh;
 
-    const scoped = createScopedController();
+    const scope = createAbortScope(ctx?.signal);
 
-    untrack(() => {
-      if (name) {
-        void loadDetail(name, scoped.signal);
-        void loadDoctor(scoped.signal, name);
-      } else {
-        detailPlugin = null;
-        detailRelease = null;
-        detailError = "";
-        void loadList(scoped.signal);
-        void loadDoctor(scoped.signal);
-      }
-    });
+    if (!scope.signal.aborted) {
+      untrack(() => {
+        if (name) {
+          void loadDetail(name, scope.signal);
+          void loadDoctor(scope.signal, name);
+        } else {
+          detailPlugin = null;
+          detailRelease = null;
+          detailError = "";
+          void loadList(scope.signal);
+          void loadDoctor(scope.signal);
+        }
+      });
+    }
 
-    return scoped.cleanup;
+    return scope.dispose;
   });
 
   function openInstallModal() {

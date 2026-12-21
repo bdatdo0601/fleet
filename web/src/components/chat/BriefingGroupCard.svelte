@@ -1,8 +1,8 @@
 <script lang="ts">
   import type { BriefingGroup, BriefingItem } from "../../lib/chat/briefingGroups";
   import type { MergeTargetOption } from "../../lib/chat/briefingTracks";
-  import type { DigestIgnoreScope } from "../../lib/digest";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
+  import type { DigestIgnoreScope } from "../../lib/triageTypes";
   import Badge from "../Badge.svelte";
   import BriefingItemRow from "./BriefingItemRow.svelte";
 

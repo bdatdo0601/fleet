@@ -5,6 +5,7 @@
   import { appStore } from "../../lib/stores/app.svelte";
   import type { BadgeVariant, DigestRawEvent } from "../../lib/types";
   import Badge from "../Badge.svelte";
+  import TrustScopePicker from "../ui/TrustScopePicker.svelte";
 
   interface Props {
     events: DigestRawEvent[];
@@ -114,32 +115,16 @@
             {#if canManageTrust}
               <div class="flex flex-wrap items-center gap-1 shrink-0">
                 {#if pickerKey === rowKey && ev.actor}
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    disabled={Boolean(busyKey)}
-                    onclick={() => void applyRowTrust(ev, rowKey, "actor")}
-                  >
-                    This actor
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    disabled={Boolean(busyKey)}
-                    onclick={() => void applyRowTrust(ev, rowKey, "category")}
-                  >
-                    All {ev.event_type}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    disabled={Boolean(busyKey)}
-                    onclick={() => {
+                  <TrustScopePicker
+                    compact={true}
+                    actorLabel="This actor"
+                    categoryLabel={`All ${ev.event_type}`}
+                    busy={Boolean(busyKey)}
+                    onSelect={(scope) => applyRowTrust(ev, rowKey, scope)}
+                    onCancel={() => {
                       pickerKey = "";
                     }}
-                  >
-                    Cancel
-                  </button>
+                  />
                 {:else}
                   <button
                     type="button"

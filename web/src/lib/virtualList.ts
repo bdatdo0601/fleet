@@ -128,3 +128,72 @@ export function shouldLoadMore(
 
   return scrollHeight - (scrollTop + viewportHeight) <= thresholdPx;
 }
+
+export function pruneMeasuredHeights(
+  heights: Map<string, number>,
+  activeKeys: readonly string[],
+  maxEntries = 0
+) {
+  if (activeKeys.length === 0) {
+    heights.clear();
+
+    return;
+  }
+
+  if (maxEntries > 0 && heights.size <= maxEntries) {
+    return;
+  }
+
+  const activeSet = new Set(activeKeys);
+
+  for (const key of heights.keys()) {
+    if (!activeSet.has(key)) {
+      heights.delete(key);
+    }
+  }
+}
+
+export function observeElementHeight(node: HTMLElement, onHeight: (height: number) => void) {
+  onHeight(node.getBoundingClientRect().height || node.offsetHeight);
+
+  if (typeof ResizeObserver === 'undefined') {
+    return undefined;
+  }
+
+  const observer = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      onHeight(entry.contentRect.height);
+    }
+  });
+
+  observer.observe(node);
+
+  return () => {
+    observer.disconnect();
+  };
+}
+
+export function observeViewportMetrics(
+  node: HTMLElement,
+  onChange: (viewportHeight: number, isMobile: boolean) => void
+) {
+  const sync = () => {
+    const mobile = typeof window !== 'undefined' && window.innerWidth < 768;
+
+    onChange(node.clientHeight, mobile);
+  };
+
+  sync();
+
+  if (typeof ResizeObserver === 'undefined') {
+    return undefined;
+  }
+
+  const observer = new ResizeObserver(sync);
+
+  observer.observe(node);
+
+  return () => {
+    observer.disconnect();
+  };
+}

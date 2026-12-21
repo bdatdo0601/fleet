@@ -10,8 +10,9 @@
   import Card from "../components/ui/Card.svelte";
   import SubTabs from "../components/ui/SubTabs.svelte";
   import { relTime } from "../lib/api";
-  import { getStringProp, readErrorMessage, readJsonObject } from "../lib/decode";
+  import { readErrorMessage } from "../lib/decode";
   import { appStore } from "../lib/stores/app.svelte";
+  import { subscribeFleetSSE } from "../lib/stores/appSse";
   import { fetchTriageStatus, runTriageNow } from "../lib/triageRulesApi";
   import type { TriageStatus } from "../lib/triageTypes";
   import type { NavContext } from "../lib/types";
@@ -123,35 +124,23 @@
     }
   }
 
+  const TRIAGE_SSE_TYPES = [
+    "triage_updated",
+    "digest_updated",
+    "briefing_updated",
+    "config_updated",
+    "inbox_updated",
+    "approval",
+    "approval_decided",
+  ] as const;
+
   onMount(() => {
     void loadStatus();
 
-    const onSSE = (ev: Event) => {
-      if (!(ev instanceof CustomEvent)) {
-        return;
-      }
-
-      const t = getStringProp(readJsonObject(ev.detail), "type");
-
-      if (
-        t === "triage_updated" ||
-        t === "digest_updated" ||
-        t === "briefing_updated" ||
-        t === "config_updated" ||
-        t === "inbox_updated" ||
-        t === "approval" ||
-        t === "approval_decided"
-      ) {
-        void loadStatus();
-        refreshNonce += 1;
-      }
-    };
-
-    window.addEventListener("fleet-sse", onSSE);
-
-    return () => {
-      window.removeEventListener("fleet-sse", onSSE);
-    };
+    return subscribeFleetSSE(TRIAGE_SSE_TYPES, () => {
+      void loadStatus();
+      refreshNonce += 1;
+    });
   });
 </script>
 

@@ -9,7 +9,6 @@ import {
   isString,
   type JsonObject,
   type JsonValue,
-  parseJsonObject,
   parseJsonValue,
 } from '../decode';
 import type { ChatTopic, ChatWidget } from '../types';
@@ -188,24 +187,6 @@ export function asSafeHref(raw: JsonValue | undefined) {
   return '';
 }
 
-function decodeWidgetJson(rawData: JsonValue | undefined) {
-  const val = rawData ?? {};
-
-  if (isString(val)) {
-    try {
-      const parsed = parseJsonObject(val);
-
-      if (parsed) {
-        return parsed satisfies JsonValue;
-      }
-    } catch {
-      return val satisfies JsonValue;
-    }
-  }
-
-  return val;
-}
-
 function appendReasoning(acc: WorkAccumulator, text: string) {
   if (text.trim()) {
     acc.workReasoning = acc.workReasoning ? `${acc.workReasoning}\n\n${text}` : text;
@@ -273,7 +254,7 @@ function collectReasoningWidget(acc: WorkAccumulator, wData: JsonValue) {
 
 function processWidgetItem(acc: WorkAccumulator, w: ChatWidget, wi: number, userMsg: boolean) {
   const wKind = (w.kind || '').toLowerCase();
-  const wData = decodeWidgetJson(w.data);
+  const wData = parseWidgetData(w.data, wKind);
 
   if (!userMsg && wKind === 'tool_steps') {
     collectToolStepsWidget(acc, wData);
@@ -312,7 +293,7 @@ function processWidgetItem(acc: WorkAccumulator, w: ChatWidget, wi: number, user
     widget: w,
     index: wi,
     kind: wKind,
-    data: parseWidgetData(w.data, wKind),
+    data: wData,
   });
 }
 
