@@ -1,4 +1,5 @@
 import type { HITLScorecard } from './chat/permissions';
+import type { AgentSessionRecord } from './chat/sessionsTypes';
 import type { WidgetActionState } from './chat/widgetActionState';
 import type { JsonObject, JsonValue } from './decode';
 import type { ExternalLink } from './externalLinks';
@@ -239,7 +240,8 @@ export interface AgentPendingAction {
   summary?: string;
 }
 
-export interface AgentSession {
+export interface AgentSession
+  extends Pick<AgentSessionRecord, 'full_raw_id' | 'remote_url' | 'rex_session' | 'rex_block'> {
   session_id: string;
   device?: string;
   harness?: string;

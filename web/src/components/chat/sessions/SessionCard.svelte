@@ -261,7 +261,7 @@
         onclick={(ev) => {
           ev.stopPropagation();
 
-          if (linkInfo.copyText && linkInfo.url === "https://antigravity.google.com") {
+          if (linkInfo.copyText && linkInfo.url === "https://antigravity.google.com" && !linkInfo.rexTarget) {
             void appStore.copyText(linkInfo.copyText);
           }
         }}

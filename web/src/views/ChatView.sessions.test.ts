@@ -246,3 +246,37 @@ it('summarizes matching sessions on demand and marks a snapshot stale without po
   await fireEvent.click(screen.getByRole('button', { name: 'All (2)' }));
   expect(screen.queryByText('Build passed on Linux.')).toBeNull();
 });
+
+it('renders Antigravity remote link ahead of Rex on antigravity:rex cards while keeping Rex in Details', async () => {
+  const agyRemoteURL =
+    'https://antigravity.google.com/r/rex-inst-99?p=c%2F74bf2893-9a8f-4f6b-ab24-e3de5a7d9cbc';
+
+  const agyRex = {
+    session_id: 'laptop:antigravity:74bf2893-9a8',
+    device: 'laptop',
+    harness: 'antigravity',
+    backend: 'rex',
+    name: 'AgyRex',
+    state: 'idle',
+    live: true,
+    full_raw_id: '74bf2893-9a8f-4f6b-ab24-e3de5a7d9cbc',
+    remote_url: agyRemoteURL,
+    rex_session: 'agy-rex-sess',
+    rex_block: 'blk-9',
+    effective_capabilities: { remote_ui: 'antigravity_remote_control' },
+  };
+
+  testServer.use(http.get('/v1/sessions', () => HttpResponse.json({ sessions: [agyRex] })));
+  await openChat();
+  await openSessions();
+  await screen.findByText('AgyRex');
+
+  const card = screen.getByText('AgyRex').closest('article');
+  expect(card).toBeTruthy();
+  const primaryLink = screen.getByRole('link', { name: 'Antigravity ↗' });
+  expect(primaryLink.getAttribute('href')).toBe(agyRemoteURL);
+  expect(screen.queryByRole('link', { name: /^Rex(?:Pocket)? ↗$/ })).toBeNull();
+
+  await fireEvent.click(screen.getByRole('button', { name: /Details ▾/ }));
+  expect(screen.getByRole('link', { name: /^Rex(?:Pocket)? ↗$/ })).toBeTruthy();
+});

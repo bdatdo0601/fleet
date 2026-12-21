@@ -15,6 +15,7 @@
     sessionCaps,
   } from "../../lib/agents";
   import { api, formatDuration, relTime } from "../../lib/api";
+  import { resolveSessionDeepLink } from "../../lib/chat/sessions";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { AgentArtifactEntry, AgentSession } from "../../lib/types";
   import {
@@ -127,6 +128,7 @@
   });
 
   const detailCaps = $derived(sessionCaps(detail));
+  const linkInfo = $derived(detail ? resolveSessionDeepLink(detail) : null);
   const capBadges = $derived(capabilityBadgeItems(detailCaps));
   const pending = $derived(detail?.pending_action || null);
   const isWait = $derived(detail?.state === "waiting_permission" || detail?.state === "waiting_question");
@@ -282,6 +284,16 @@
                 <button type="button" class="btn btn-sm" disabled={actionBusy} onclick={submitFreeAnswer}>
                   Send Answer
                 </button>
+              {:else if linkInfo?.kind === "web" && linkInfo.url}
+                <a
+                  href={linkInfo.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn btn-sm btn-primary"
+                  title={linkInfo.hint}
+                >
+                  {linkInfo.label}
+                </a>
               {:else}
                 {@const uiHint = String(detailCaps.remote_ui || "provider app").replace(/_/g, " ")}
                 <Badge text={`Approve in ${uiHint}`} variant="neutral" />
@@ -301,6 +313,17 @@
             text={`${detail.state}${detail.live ? "" : " (stale)"}`}
             variant={agentStateVariant(detail.state, detail.live)}
           />
+          {#if linkInfo?.kind === "web" && linkInfo.url}
+            <a
+              href={linkInfo.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-sm"
+              title={linkInfo.hint}
+            >
+              {linkInfo.label}
+            </a>
+          {/if}
           <CopyButton text={detail.session_id} label="Copy ID" />
         </div>
       </div>

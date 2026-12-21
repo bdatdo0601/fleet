@@ -250,7 +250,7 @@ func cloneOptionalIntPtr(p *int) *int {
 	return &v
 }
 
-func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhaseResult, repo, branch, gitStatus, diffStat, gitRemoteURL string, digest *agents.TurnDigest, freshArts []agents.ArtifactInfo, resolvedPending map[string]string) {
+func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhaseResult, repo, branch, gitStatus, diffStat, gitRemoteURL, probedRemoteURL string, digest *agents.TurnDigest, freshArts []agents.ArtifactInfo, resolvedPending map[string]string) {
 	d.mu.Lock()
 	cur, ok := d.sessions[rawID]
 	if !ok || cur.hookSeq != phase.mySeq {
@@ -278,10 +278,15 @@ func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhas
 	if gitRemoteURL != "" {
 		cur.gitRemoteURL = gitRemoteURL
 	}
+	remoteURLChanged := false
+	if probedRemoteURL != "" && probedRemoteURL != cur.remoteURL {
+		cur.remoteURL = probedRemoteURL
+		remoteURLChanged = true
+	}
 	cur.gitStatus = gitStatus
 	cur.gitDiffStat = diffStat
 	_, cur.artifacts = diffArtifacts(cur.artifacts, freshArts)
-	if phase.redundantIdleNotify && phase.effState == "idle" && isRedundantIdleDigest(cur, env, digest) {
+	if !remoteURLChanged && phase.redundantIdleNotify && phase.effState == "idle" && isRedundantIdleDigest(cur, env, digest) {
 		seq, persistData := d.snapshotPersistLocked()
 		d.mu.Unlock()
 		d.writePersistedSessions(seq, persistData)
@@ -343,6 +348,20 @@ func (d *Daemon) processHookResolved(ctx context.Context, normHarness, rawID str
 
 	repo, branch, gitStatus, diffStat := CollectGitInfo(ctx, phase.cwd)
 	gitRemoteURL := CollectGitRemoteURL(ctx, phase.cwd)
+	var probedRemoteURL string
+	if normHarness == "antigravity" {
+		d.mu.Lock()
+		var probeTarget *trackedSession
+		if ts, ok := d.sessions[rawID]; ok && needsAntigravityRemoteURLProbe(ts.remoteURL, ts.rawID) {
+			probeTarget = cloneTrackedSession(ts)
+		}
+		d.mu.Unlock()
+		if probeTarget != nil {
+			probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			probedRemoteURL = d.probeAntigravityRemoteURL(probeCtx, probeTarget)
+			cancel()
+		}
+	}
 	var digest *agents.TurnDigest
 	if phase.effState == "idle" || phase.effState == "waiting_process" {
 		digest = BuildTurnDigest(ctx, TurnDigestOpts{
@@ -359,5 +378,5 @@ func (d *Daemon) processHookResolved(ctx context.Context, normHarness, rawID str
 		})
 	}
 	freshArts := d.collectArtifacts(normHarness, rawID, phase.cwd)
-	d.commitHookUpdate(rawID, env, phase, repo, branch, gitStatus, diffStat, gitRemoteURL, digest, freshArts, resolvedPending)
+	d.commitHookUpdate(rawID, env, phase, repo, branch, gitStatus, diffStat, gitRemoteURL, probedRemoteURL, digest, freshArts, resolvedPending)
 }

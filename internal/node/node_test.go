@@ -1522,7 +1522,7 @@ func TestDaemonHookSeqNotBumpedOnIntermediateOrSuppressedHooksAndSlowStop(t *tes
 	if permSeqAfterSuppressed != permPhase.mySeq {
 		t.Fatalf("suppressed waiting hooks bumped hookSeq: got %d, want %d", permSeqAfterSuppressed, permPhase.mySeq)
 	}
-	d.commitHookUpdate("cl-perm", permEnv, permPhase, "repo", "main", "", "", "", nil, nil, nil)
+	d.commitHookUpdate("cl-perm", permEnv, permPhase, "repo", "main", "", "", "", "", nil, nil, nil)
 	d.mu.Lock()
 	permFrames := len(d.out)
 	mergedExtra := d.sessions["cl-perm"].pendingAction["extra"]

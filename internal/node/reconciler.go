@@ -198,6 +198,7 @@ type agyGitResult struct {
 	branch       string
 	status       string
 	diffStat     string
+	remoteURL    string
 	gitRemoteURL string
 }
 
@@ -233,6 +234,11 @@ func (d *Daemon) seedAgyAppSessions(ctx context.Context) {
 		for _, cand := range candidates {
 			repo, branch, status, diffStat := CollectGitInfo(ctx, cand.cwd)
 			gitRemote := CollectGitRemoteURL(ctx, cand.cwd)
+			remoteURL := d.probeAntigravityRemoteURL(ctx, &trackedSession{
+				harness: "antigravity",
+				backend: agents.BackendApp,
+				rawID:   cand.key,
+			})
 			results = append(results, agyGitResult{
 				key:          cand.key,
 				cwd:          cand.cwd,
@@ -240,6 +246,7 @@ func (d *Daemon) seedAgyAppSessions(ctx context.Context) {
 				branch:       branch,
 				status:       status,
 				diffStat:     diffStat,
+				remoteURL:    remoteURL,
 				gitRemoteURL: gitRemote,
 			})
 		}
@@ -251,6 +258,9 @@ func (d *Daemon) seedAgyAppSessions(ctx context.Context) {
 				}
 				if res.branch != "" {
 					cur.branch = res.branch
+				}
+				if res.remoteURL != "" && cur.remoteURL == "" {
+					cur.remoteURL = res.remoteURL
 				}
 				if res.gitRemoteURL != "" {
 					cur.gitRemoteURL = res.gitRemoteURL
@@ -437,6 +447,34 @@ func (d *Daemon) reconcileBackgroundState(ctx context.Context, rawID, harness, s
 	}
 }
 
+func shouldProbeRemoteURL(ts *trackedSession) bool {
+	if ts == nil {
+		return false
+	}
+	switch ts.harness {
+	case "claude":
+		return ts.remoteURL == ""
+	case "antigravity":
+		return needsAntigravityRemoteURLProbe(ts.remoteURL, ts.rawID)
+	default:
+		return false
+	}
+}
+
+func (d *Daemon) probeSessionRemoteURL(ctx context.Context, ts *trackedSession) string {
+	if ts == nil {
+		return ""
+	}
+	switch ts.harness {
+	case "claude":
+		return d.probeClaudeRemoteURL(ctx, ts)
+	case "antigravity":
+		return d.probeAntigravityRemoteURL(ctx, ts)
+	default:
+		return ""
+	}
+}
+
 func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 	d.mu.Lock()
 	ts, ok := d.sessions[rawID]
@@ -446,9 +484,9 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 	}
 	harness, backend, cwd, pid, state := ts.harness, ts.backend, ts.cwd, ts.pid, ts.state
 	transcriptPath := ts.transcriptPath
-	var claudeProbeTarget *trackedSession
-	if harness == "claude" && ts.remoteURL == "" {
-		claudeProbeTarget = cloneTrackedSession(ts)
+	var remoteProbeTarget *trackedSession
+	if shouldProbeRemoteURL(ts) {
+		remoteProbeTarget = cloneTrackedSession(ts)
 	}
 	d.mu.Unlock()
 
@@ -471,7 +509,7 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 	freshArts := d.collectArtifacts(harness, rawID, cwd)
 	_, branch, status, diffStat := CollectGitInfo(ctx, cwd)
 	gitRemote := CollectGitRemoteURL(ctx, cwd)
-	probedRemoteURL := d.probeClaudeRemoteURL(ctx, claudeProbeTarget)
+	probedRemoteURL := d.probeSessionRemoteURL(ctx, remoteProbeTarget)
 
 	d.mu.Lock()
 	cur, ok := d.sessions[rawID]
@@ -481,7 +519,7 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 	}
 	prevDiff := cur.gitDiffStat
 	remoteURLChanged := false
-	if probedRemoteURL != "" && cur.remoteURL == "" {
+	if probedRemoteURL != "" && probedRemoteURL != cur.remoteURL {
 		cur.remoteURL = probedRemoteURL
 		remoteURLChanged = true
 	}
