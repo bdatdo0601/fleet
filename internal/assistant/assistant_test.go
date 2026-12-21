@@ -3263,7 +3263,7 @@ func TestObserverFallsBackWhenPrimaryReturnsEmptyContent(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seenModels) != 2 || seenModels[0] != "meta/muse-ember" || seenModels[1] != DefaultFastModel {
+	if len(seenModels) != 3 || seenModels[0] != "meta/muse-ember" || seenModels[1] != "meta/muse-ember" || seenModels[2] != DefaultFastModel {
 		t.Fatalf("unexpected model fallback sequence: %v", seenModels)
 	}
 }
