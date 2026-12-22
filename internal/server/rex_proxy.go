@@ -129,13 +129,35 @@ func (h *RexHub) touchActivity(a *activeRexLease) {
 }
 
 func (h *RexHub) openTargetStream(r *http.Request, a *activeRexLease) (net.Conn, error) {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, errors.New("rex lease closed")
+	}
+	if a.session != nil && !a.session.IsClosed() {
+		sess := a.session
+		a.mu.Unlock()
+		return sess.OpenStream()
+	}
+	if a.readyClosed {
+		a.session = nil
+		a.tunnelReady = make(chan struct{})
+		a.readyClosed = false
+	}
+	readyCh := a.tunnelReady
+	a.mu.Unlock()
+
+	go func() {
+		_ = h.reopenLeaseTunnel(a)
+	}()
+
 	timeout := h.tunnelAcceptTimeout
 	if timeout <= 0 {
 		timeout = rexDefaultTunnelTimeout
 	}
 	t := time.NewTimer(timeout)
 	select {
-	case <-a.tunnelReady:
+	case <-readyCh:
 		t.Stop()
 	case <-t.C:
 		return nil, errors.New("target rex tunnel not ready")
@@ -147,7 +169,7 @@ func (h *RexHub) openTargetStream(r *http.Request, a *activeRexLease) (net.Conn,
 	sess := a.session
 	closed := a.closed
 	a.mu.Unlock()
-	if closed || sess == nil {
+	if closed || sess == nil || sess.IsClosed() {
 		return nil, errors.New("rex lease closed")
 	}
 	return sess.OpenStream()
@@ -477,6 +499,11 @@ func handleNodeRexTunnel(hub *RexHub) func(http.ResponseWriter, *http.Request, *
 		}
 		active.markTunnelReady()
 		<-sess.CloseChan()
+		active.mu.Lock()
+		if active.session == sess {
+			active.session = nil
+		}
+		active.mu.Unlock()
 		return nil
 	}
 }

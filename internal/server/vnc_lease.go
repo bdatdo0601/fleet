@@ -54,6 +54,7 @@ func (h *RexHub) registerVNCAgent(device string, conn *vncAgentConn) {
 	if prev != nil && prev.ws != nil {
 		_ = prev.ws.Close()
 	}
+	go h.ReopenTargetLeases(device, vncServiceName)
 }
 
 func (h *RexHub) unregisterVNCAgent(device string, conn *vncAgentConn) {
