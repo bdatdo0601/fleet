@@ -306,6 +306,7 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	for _, id := range ids {
 		d.reconcileOne(ctx, id)
 	}
+	d.reconcileCodexRex(ctx)
 }
 
 func (d *Daemon) reconcileSessionLiveness(rawID, harness, backend string, pid *int) (bool, *session.AgyConversationStatus) {
