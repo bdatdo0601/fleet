@@ -332,6 +332,7 @@ func (e *Engine) loadTurnTail(ch Channel, source string, opts turnOptions, exclu
 		return nil, false, err
 	}
 	if opts.RetryReplaceMsgID <= 0 && len(excludeMsgIDs) == 0 && opts.UserMessageID <= 0 {
+		e.refreshBriefingSeedTailMessages(tail)
 		return tail, false, nil
 	}
 	filtered := make([]Message, 0, len(tail))
@@ -348,7 +349,41 @@ func (e *Engine) loadTurnTail(ch Channel, source string, opts turnOptions, exclu
 		filtered = append(filtered, m)
 	}
 	filtered, queuedBehindReply := reorderQueuedTailMessage(filtered, opts.UserMessageID)
+	e.refreshBriefingSeedTailMessages(filtered)
 	return filtered, queuedBehindReply, nil
+}
+
+func (e *Engine) refreshBriefingSeedTailMessages(msgs []Message) {
+	if e == nil || e.store == nil || len(msgs) == 0 {
+		return
+	}
+	cache := make(map[string]*BriefingItem)
+	for i := range msgs {
+		if !strings.EqualFold(strings.TrimSpace(msgs[i].Source), "briefing_seed") {
+			continue
+		}
+		bid := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(msgs[i].ExternalID), "briefing:"))
+		if bid == "" && strings.TrimSpace(msgs[i].TopicID) != "" {
+			if links, err := e.store.ListLinkedBriefingsForTopics([]string{msgs[i].TopicID}); err == nil {
+				if list := links[msgs[i].TopicID]; len(list) > 0 {
+					bid = strings.TrimSpace(list[0].BriefingID)
+				}
+			}
+		}
+		if bid == "" {
+			continue
+		}
+		live, seen := cache[bid]
+		if !seen {
+			if fetched, err := e.store.GetBriefingItem(bid); err == nil {
+				live = fetched
+			}
+			cache[bid] = live
+		}
+		if live != nil {
+			msgs[i].Content = buildBriefingSeedMessage(live)
+		}
+	}
 }
 
 func reorderQueuedTailMessage(msgs []Message, userMsgID int64) ([]Message, bool) {

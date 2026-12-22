@@ -523,11 +523,36 @@ func deriveEventTraceKey(ev events.Event) string {
 			return truncateText("vault:inbox:"+subj, 200)
 		}
 	}
+	if key := deriveInfraEventTraceKey(ev, evType); key != "" {
+		return key
+	}
 	subj := strings.ToLower(strings.TrimSpace(ev.Subject))
 	if subj == "" || sharedSubject(subj) {
 		return ""
 	}
 	return truncateText(evType+":"+subj, 200)
+}
+
+func deriveInfraEventTraceKey(ev events.Event, evType string) string {
+	switch evType {
+	case "infra.device_degraded", "infra.device_recovered":
+		if dev := extractInfraDeviceName(ev); dev != "" {
+			return truncateText("device:"+dev, 200)
+		}
+	}
+	return ""
+}
+
+func extractInfraDeviceName(ev events.Event) string {
+	raw := cmp.Or(
+		strings.TrimSpace(strVal(ev.Payload["device"])),
+		strings.TrimSpace(eventEntityString(ev, "device")),
+		strings.TrimSpace(ev.Subject),
+	)
+	low := strings.ToLower(raw)
+	low = strings.TrimPrefix(low, "device:")
+	low = strings.TrimPrefix(low, "node:")
+	return strings.TrimSpace(low)
 }
 
 func conversationDigestSubject(conv conversationPayload, ev events.Event) string {

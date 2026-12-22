@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
@@ -327,6 +328,8 @@ func (f *Fleet) publishCuratorEvent(kind, scope, key, detail string) {
 	})
 }
 
+var deviceHealthEventSeq atomic.Uint64
+
 func (f *Fleet) publishDeviceHealth(prev *agents.DeviceHealthReport, cur agents.DeviceHealthReport) {
 	if f.Events == nil {
 		return
@@ -360,7 +363,7 @@ func (f *Fleet) publishDeviceHealth(prev *agents.DeviceHealthReport, cur agents.
 			summaries = append(summaries, it.Code)
 		}
 	}
-	bucket := time.Now().UTC().Unix() / 300
+	stamp := fmt.Sprintf("%s#%d", cmp.Or(strings.TrimSpace(cur.CheckedAt), fmt.Sprintf("%d", time.Now().UTC().UnixNano())), deviceHealthEventSeq.Add(1))
 	if len(alertIssues) > 0 {
 		sev := "warn"
 		if hasError && isTrustedAdminDevice(f.Registry, cur.Device) {
@@ -376,7 +379,7 @@ func (f *Fleet) publishDeviceHealth(prev *agents.DeviceHealthReport, cur agents.
 			Source:    "sync",
 			Actor:     cur.Device,
 			Subject:   "device:" + cur.Device,
-			DedupeKey: fmt.Sprintf("devhealth:%s:%s:%d", cur.Device, strings.Join(codes, ","), bucket),
+			DedupeKey: fmt.Sprintf("devhealth:%s:%s:%s", cur.Device, strings.Join(codes, ","), stamp),
 			Title:     title,
 			Summary:   strings.Join(summaries, "; "),
 			Payload: map[string]any{
@@ -395,7 +398,7 @@ func (f *Fleet) publishDeviceHealth(prev *agents.DeviceHealthReport, cur agents.
 			Source:    "sync",
 			Actor:     cur.Device,
 			Subject:   "device:" + cur.Device,
-			DedupeKey: fmt.Sprintf("devhealth-ok:%s:%d", cur.Device, bucket),
+			DedupeKey: fmt.Sprintf("devhealth-ok:%s:%s", cur.Device, stamp),
 			Title:     fmt.Sprintf("%s health recovered", cur.Device),
 			Summary:   fmt.Sprintf("All previously degraded features on %s are now healthy.", cur.Device),
 			Payload: map[string]any{

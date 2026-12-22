@@ -210,6 +210,9 @@ func handleNodeHello(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundle
 		fleet.Broker.Register(device, conn, hello)
 	}
 	_ = fleet.Agents.UpsertNode(hello, true)
+	if fleet.Agents != nil {
+		_, _, _ = fleet.Agents.ClearDeviceHealthIssues(device, "node_disconnected", "node_not_loaded", "node_socket_dead")
+	}
 	if fleet.Broker == nil {
 		return
 	}

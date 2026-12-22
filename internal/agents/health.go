@@ -63,6 +63,99 @@ func (h *Hub) UpsertDeviceHealth(report DeviceHealthReport) (DeviceHealthReport,
 	if dev == "" {
 		return DeviceHealthReport{}, newAgentErr("device name is required", 400)
 	}
+	h.mu.Lock()
+	if err := h.checkOpenLocked(); err != nil {
+		h.mu.Unlock()
+		return DeviceHealthReport{}, err
+	}
+	prevPtr, err := h.getDeviceHealthLocked(dev)
+	if err != nil {
+		h.mu.Unlock()
+		return DeviceHealthReport{}, err
+	}
+	persisted, full, cb, err := h.upsertDeviceHealthLocked(dev, report, prevPtr)
+	h.mu.Unlock()
+	if err != nil {
+		return DeviceHealthReport{}, err
+	}
+	if cb != nil {
+		cb(prevPtr, full)
+	}
+	return persisted, nil
+}
+
+// ClearDeviceHealthIssues removes matching issue codes from device's persisted health report and notifies subscribers on change.
+func (h *Hub) ClearDeviceHealthIssues(device string, codes ...string) (DeviceHealthReport, bool, error) {
+	dev := strings.TrimSpace(device)
+	if dev == "" || len(codes) == 0 {
+		return DeviceHealthReport{}, false, nil
+	}
+	drop := make(map[string]bool, len(codes))
+	for _, c := range codes {
+		if clean := strings.TrimSpace(c); clean != "" {
+			drop[clean] = true
+		}
+	}
+	if len(drop) == 0 {
+		return DeviceHealthReport{}, false, nil
+	}
+
+	h.mu.Lock()
+	if err := h.checkOpenLocked(); err != nil {
+		h.mu.Unlock()
+		return DeviceHealthReport{}, false, err
+	}
+	prevPtr, err := h.getDeviceHealthLocked(dev)
+	if err != nil || prevPtr == nil || len(prevPtr.Issues) == 0 {
+		h.mu.Unlock()
+		return DeviceHealthReport{}, false, err
+	}
+	remaining := make([]HealthIssue, 0, len(prevPtr.Issues))
+	removed := false
+	for _, it := range prevPtr.Issues {
+		if drop[strings.TrimSpace(it.Code)] {
+			removed = true
+			continue
+		}
+		remaining = append(remaining, it)
+	}
+	if !removed {
+		cur := *prevPtr
+		h.mu.Unlock()
+		return cur, false, nil
+	}
+	persisted, full, cb, err := h.upsertDeviceHealthLocked(dev, DeviceHealthReport{
+		Device:    dev,
+		Issues:    remaining,
+		CheckedAt: registry.NowISO(),
+	}, prevPtr)
+	h.mu.Unlock()
+	if err != nil {
+		return DeviceHealthReport{}, false, err
+	}
+	if cb != nil {
+		cb(prevPtr, full)
+	}
+	return persisted, true, nil
+}
+
+func (h *Hub) getDeviceHealthLocked(dev string) (*DeviceHealthReport, error) {
+	row := h.db.QueryRow(
+		"SELECT device, status, issues_json, checked_at FROM device_health WHERE device = ?",
+		dev,
+	)
+	prev, err := scanDeviceHealthRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &prev, nil
+}
+
+func (h *Hub) upsertDeviceHealthLocked(dev string, report DeviceHealthReport, prevPtr *DeviceHealthReport) (persisted, full DeviceHealthReport, cb func(*DeviceHealthReport, DeviceHealthReport), err error) {
+	_ = prevPtr
 	checkedAt := cmp.Or(strings.TrimSpace(report.CheckedAt), registry.NowISO())
 	allIssues := normalizeHealthIssues(report.Issues)
 	persistedIssues := make([]HealthIssue, 0, len(allIssues))
@@ -75,7 +168,7 @@ func (h *Hub) UpsertDeviceHealth(report DeviceHealthReport) (DeviceHealthReport,
 	if len(persistedIssues) > 0 {
 		status = "degraded"
 	}
-	persisted := DeviceHealthReport{
+	persisted = DeviceHealthReport{
 		Device:    dev,
 		Status:    status,
 		Issues:    persistedIssues,
@@ -83,26 +176,8 @@ func (h *Hub) UpsertDeviceHealth(report DeviceHealthReport) (DeviceHealthReport,
 	}
 	issuesBytes, err := json.Marshal(persistedIssues)
 	if err != nil {
-		return DeviceHealthReport{}, err
+		return DeviceHealthReport{}, DeviceHealthReport{}, nil, err
 	}
-
-	h.mu.Lock()
-	if err := h.checkOpenLocked(); err != nil {
-		h.mu.Unlock()
-		return DeviceHealthReport{}, err
-	}
-	var prevPtr *DeviceHealthReport
-	row := h.db.QueryRow(
-		"SELECT device, status, issues_json, checked_at FROM device_health WHERE device = ?",
-		dev,
-	)
-	if prev, pErr := scanDeviceHealthRow(row); pErr == nil {
-		prevPtr = &prev
-	} else if !errors.Is(pErr, sql.ErrNoRows) {
-		h.mu.Unlock()
-		return DeviceHealthReport{}, pErr
-	}
-
 	_, err = h.db.Exec(`
 		INSERT INTO device_health (device, status, issues_json, checked_at)
 		VALUES (?, ?, ?, ?)
@@ -111,21 +186,16 @@ func (h *Hub) UpsertDeviceHealth(report DeviceHealthReport) (DeviceHealthReport,
 			issues_json = excluded.issues_json,
 			checked_at = excluded.checked_at
 	`, persisted.Device, persisted.Status, string(issuesBytes), persisted.CheckedAt)
-	cb := h.onHealth
-	h.mu.Unlock()
 	if err != nil {
-		return DeviceHealthReport{}, err
+		return DeviceHealthReport{}, DeviceHealthReport{}, nil, err
 	}
-	if cb != nil {
-		full := DeviceHealthReport{
-			Device:    dev,
-			Status:    status,
-			Issues:    allIssues,
-			CheckedAt: checkedAt,
-		}
-		cb(prevPtr, full)
+	full = DeviceHealthReport{
+		Device:    dev,
+		Status:    status,
+		Issues:    allIssues,
+		CheckedAt: checkedAt,
 	}
-	return persisted, nil
+	return persisted, full, h.onHealth, nil
 }
 
 // GetDeviceHealth returns the latest persisted health report for device, or nil if none exists.

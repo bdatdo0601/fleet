@@ -88,6 +88,7 @@ func (e *Engine) ClearLiveBriefingBoard(scope, groupKey string) (int, LiveBriefi
 		}
 		if _, rErr := e.store.ResolveBriefingItem(it.ID, BriefingStateResolved, "user", "cleared_from_board", ""); rErr == nil {
 			cleared++
+			e.refreshBriefingSeedMessages(it.ID)
 			e.closeLinkedTopicsForBriefing(context.Background(), it.ID)
 		}
 	}

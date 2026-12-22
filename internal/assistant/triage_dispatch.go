@@ -208,6 +208,11 @@ func (e *Engine) applySingleTriageCard(
 			reason := cmp.Or(dec.ResolutionReason, dec.Reason, "Resolved from Digest "+pkt.ID)
 			resolved, rErr := e.store.ResolveBriefingItem(target.ID, BriefingStateResolved, actorType+":"+actorID, reason, pkt.ID)
 			if rErr == nil {
+				e.markBriefingTracksDone(resolved.ID, pkt.TraceKey, cmp.Or(pkt.Title, reason), nowISO)
+				if fresh, fErr := e.store.GetBriefingItem(resolved.ID); fErr == nil && fresh != nil {
+					resolved = *fresh
+				}
+				e.refreshBriefingSeedMessages(resolved.ID)
 				e.closeLinkedTopicsForBriefing(ctx, resolved.ID)
 				_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeResolvedBriefing, dec.RuleID, actorType+":"+actorID, reason, nowISO)
 				st.HandledCount++
@@ -522,6 +527,7 @@ func (e *Engine) executeBriefingMutationCard(
 		}
 	}
 	savedBrief = e.syncBriefingTrackAndConsolidation(tCfg, savedBrief, target, pkt, dec, card.Correlation, role, nowISO)
+	e.refreshBriefingSeedMessages(savedBrief.ID)
 	card.ResultBriefingID = savedBrief.ID
 	if pkt.SessionID != "" && savedBrief.ID != "" {
 		_ = e.AttachSessionIfUnowned(pkt.SessionID, SessionOwnerKindBriefing, savedBrief.ID, "triage")

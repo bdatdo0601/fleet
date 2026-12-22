@@ -73,6 +73,7 @@ func (e *Engine) syncBriefingsOnTopicClosed(_ context.Context, topicID, closedSt
 		}
 		if updated, uErr := e.store.UpdateBriefingFromTriage(bid, patch, "", ""); uErr == nil {
 			updatedAny = true
+			e.refreshBriefingSeedMessages(updated.ID)
 			e.publishEvent(StreamEvent{
 				Type: "briefing_updated",
 				Data: map[string]any{"action": "topic_closed", "id": updated.ID, "item": updated, "topic_id": topicID},
@@ -86,4 +87,49 @@ func (e *Engine) syncBriefingsOnTopicClosed(_ context.Context, topicID, closedSt
 		})
 	}
 	_ = cmp.Or(slugLabel, closedStatus)
+}
+
+func (e *Engine) refreshBriefingSeedMessages(briefingID string) {
+	if e == nil || e.store == nil || strings.TrimSpace(briefingID) == "" {
+		return
+	}
+	fresh, err := e.store.GetBriefingItem(briefingID)
+	if err != nil || fresh == nil {
+		return
+	}
+	_ = e.store.UpdateBriefingSeedMessages(fresh.ID, buildBriefingSeedMessage(fresh))
+}
+
+func (e *Engine) markBriefingTracksDone(briefingID, matchTraceKey, statusLine, nowISO string) {
+	if e == nil || e.store == nil || strings.TrimSpace(briefingID) == "" {
+		return
+	}
+	brief, err := e.store.GetBriefingItem(briefingID)
+	if err != nil || brief == nil || len(brief.Tracks) == 0 {
+		return
+	}
+	cleanMatch := strings.ToLower(strings.TrimSpace(matchTraceKey))
+	cleanLine := truncateText(strings.TrimSpace(statusLine), 160)
+	for _, tr := range brief.Tracks {
+		if tr.Status == TrackStatusDone || tr.Status == TrackStatusFailed {
+			continue
+		}
+		if cleanMatch != "" && !strings.EqualFold(tr.TraceKey, cleanMatch) && tr.Kind != "incident" {
+			continue
+		}
+		_, _ = e.store.UpsertBriefingTrack(BriefingTrack{
+			ID:         tr.ID,
+			BriefingID: brief.ID,
+			TraceKey:   tr.TraceKey,
+			Kind:       tr.Kind,
+			Label:      tr.Label,
+			Status:     TrackStatusDone,
+			StatusLine: cmp.Or(cleanLine, tr.StatusLine),
+			SessionID:  tr.SessionID,
+			Repo:       tr.Repo,
+			Branch:     tr.Branch,
+			Trusted:    tr.Trusted,
+			UpdatedAt:  nowISO,
+		})
+	}
 }

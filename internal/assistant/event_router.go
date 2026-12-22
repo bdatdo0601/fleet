@@ -31,7 +31,11 @@ func (e *Engine) handleFilterStreamIngress(ctx context.Context, ec *EventContext
 		})
 		e.handleAgentTransitionResolution(ctx, ev)
 	}
-	e.reconcileOpsTopicOnResolutionEvent(ctx, ev)
+	if e.reconcileOpsTopicOnResolutionEvent(ctx, ev) {
+		ec.Sink = "resolved"
+		ec.Reason = "infra_device_recovered"
+		return nil
+	}
 	e.reconcileConversationTopicOnEvent(ctx, ev)
 
 	if strings.EqualFold(strings.TrimSpace(ev.Type), "agent.handoff") && strings.EqualFold(strings.TrimSpace(strVal(ev.Payload["status"])), "progress") {

@@ -355,3 +355,25 @@ func (s *Store) UpdateMessageWidgets(msgID int64, widgets []WidgetPayload) error
 	_, err := s.db.Exec(`UPDATE assistant_messages SET widgets_json = ? WHERE id = ?`, wJSON, msgID)
 	return err
 }
+
+// UpdateBriefingSeedMessages refreshes stored briefing_seed snapshots linked to briefingID.
+func (s *Store) UpdateBriefingSeedMessages(briefingID, content string) error {
+	cleanID := strings.TrimSpace(briefingID)
+	if s == nil || s.db == nil || cleanID == "" {
+		return nil
+	}
+	extID := "briefing:" + cleanID
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`UPDATE assistant_messages
+		 SET content = ?
+		 WHERE source = 'briefing_seed'
+		   AND (external_id = ? OR (external_id = '' AND topic_id != '' AND topic_id IN (SELECT topic_id FROM assistant_briefing_topics WHERE briefing_id = ?)))`,
+		content, extID, cleanID,
+	)
+	return err
+}

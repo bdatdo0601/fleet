@@ -94,6 +94,7 @@ func normalizeBriefingEntityKey(raw, explicitKind string) (entityKey, kind strin
 		{"email:", "email"},
 		{"calendar:", "calendar"},
 		{"topic:", "topic"},
+		{"device:", "device"},
 	} {
 		if rest, has := strings.CutPrefix(clean, pref.p); has && strings.TrimSpace(rest) != "" {
 			return clean, pref.k, true
@@ -113,7 +114,7 @@ func entityKeyPriority(kind string) int {
 		return 100
 	case "session":
 		return 90
-	case "topic":
+	case "topic", "device":
 		return 85
 	case "custom":
 		return 80
