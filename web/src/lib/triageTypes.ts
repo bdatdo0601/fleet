@@ -477,11 +477,11 @@ export interface LiveBriefingCounts {
 
 export interface LiveBriefingClearedItem {
   id?: string;
-  digest_id: string;
+  digest_id?: string;
   category: string;
   channel_id: string;
   state?: string;
-  title: string;
+  title?: string;
   headline?: string;
   brief_line?: string;
   resolution_reason?: string;

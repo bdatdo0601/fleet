@@ -53,7 +53,7 @@
   let prevActive = false;
 
   const timestampsById = $derived(
-    Object.fromEntries(board.items.map((i) => [i.digest_id, i.updated_at || i.created_at])),
+    Object.fromEntries(board.items.map((i) => [i.id || i.digest_id, i.updated_at || i.created_at])),
   );
 
   const normalizedItems = $derived(board.items.map(liveItemToBriefingItem));
@@ -161,7 +161,7 @@
       const { ok, res } = await runBriefingDigestAction(item, action, opts, {
         onSuccess: () => {
           if (action === "done" || action === "defer" || action === "ignore_events") {
-            const remaining = board.items.filter((it) => it.digest_id !== id);
+            const remaining = board.items.filter((it) => (it.id || it.digest_id) !== id);
             applyBoard({
               ...board,
               items: remaining,
@@ -423,11 +423,13 @@
         </button>
         {#if showCleared}
           <ul class="mt-1 flex flex-col gap-1 text-[11px] text-text-soft min-w-0">
-            {#each clearedList as cleared (cleared.digest_id)}
+            {#each clearedList as cleared, idx (cleared.id || cleared.digest_id || idx)}
+              {@const clearedLabel =
+                cleared.brief_line || cleared.headline || cleared.title || cleared.id || cleared.digest_id || ""}
               <li class="rounded-[6px] bg-surface-alt/40 px-2 py-1 flex items-start justify-between gap-2 min-w-0">
                 <div class="min-w-0 flex-1">
-                  <div class="text-text-muted truncate" title={cleared.brief_line || cleared.title}>
-                    {cleared.brief_line || cleared.title}
+                  <div class="text-text-muted truncate" title={clearedLabel}>
+                    {clearedLabel}
                   </div>
                   {#if cleared.resolution_reason}
                     <div class="text-[10.5px] text-text-soft truncate" title={cleared.resolution_reason}>
