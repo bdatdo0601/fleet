@@ -176,7 +176,6 @@ var builtInToolDefs = []builtInToolDef{
 	{Name: "action_remove", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "action_admin"},
 
 	// Host access
-	{Name: "host_exec", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "host", SummarizeArgs: summarizeExecToolArgsOpt},
 	{Name: "host_request_path_access", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "host"},
 	{Name: "host_list_dir", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "host"},
 	{Name: "host_read_file", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "host", SummarizeArgs: summarizeFileToolArgs},

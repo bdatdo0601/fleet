@@ -141,7 +141,6 @@ func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Eng
 		t.Fatal(err)
 	}
 	eng.SetUserSpaceMode(true)
-	eng.SetHostExecRunner(assistant.NewRemoteHostExecRunner(rpcClient))
 	eng.SetOPReader(assistant.NewRemoteOPReader(rpcClient))
 	eng.SetOPClient(assistant.NewRemoteOPClient(rpcClient))
 	eng.SetPluginLoader(assistant.NewRemotePluginLoader(rpcClient))

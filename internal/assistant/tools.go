@@ -314,13 +314,8 @@ func (e *Engine) buildDirectToolSpecsForTurn(ctx context.Context, channelID, top
 	if !disableHostTools {
 		specs = append(specs, hostRequestPathAccessToolSpec())
 	}
-	if cfg.HostAccess.Enabled && !disableHostTools {
-		if len(cfg.HostAccess.Paths) > 0 {
-			specs = append(specs, hostFileToolSpecs()...)
-		}
-		if cfg.HostAccess.AllowExec {
-			specs = append(specs, hostExecToolSpec())
-		}
+	if cfg.HostAccess.Enabled && !disableHostTools && len(cfg.HostAccess.Paths) > 0 {
+		specs = append(specs, hostFileToolSpecs()...)
 	}
 	if cfg.Transcribe.Enabled {
 		specs = append(specs, transcribeToolSpec())

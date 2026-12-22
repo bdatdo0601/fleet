@@ -129,8 +129,8 @@ func TestHITLScorecardEvaluationAndHostToggle(t *testing.T) {
 		t.Fatalf("expected score=75 with auto_min=75 to trigger scorecard_auto, got %+v", decTunedAuto)
 	}
 
-	// 5. allow_scored_host_auto opt-in: false keeps host_exec/host_write/lighthouse_spawn once-only; true unlocks them at >=80 while keeping host_acl_grant/hitl_policy ask.
-	for _, risk := range []string{"host_write", "host_exec", "lighthouse_spawn"} {
+	// 5. allow_scored_host_auto opt-in: false keeps host_write/lighthouse_spawn once-only; true unlocks them at >=80 while keeping host_acl_grant/hitl_policy ask.
+	for _, risk := range []string{"host_write", "lighthouse_spawn"} {
 		d := eng.EvaluateHITL(cfg, ownerCtx, risk, risk)
 		if d.Action != hitlActionAsk || d.Reason != "once_only_host" {
 			t.Fatalf("expected %s to remain once_only_host when disabled, got %+v", risk, d)
@@ -138,7 +138,7 @@ func TestHITLScorecardEvaluationAndHostToggle(t *testing.T) {
 	}
 	hostAutoCfg := cfg
 	hostAutoCfg.HITL.Scorecard.AllowScoredHostAuto = true
-	for _, risk := range []string{"host_write", "host_exec", "lighthouse_spawn"} {
+	for _, risk := range []string{"host_write", "lighthouse_spawn"} {
 		d := eng.EvaluateHITL(hostAutoCfg, ownerCtx, risk, risk)
 		if d.Action != hitlActionAllow || d.Reason != "scorecard_host_auto" {
 			t.Fatalf("expected %s unlocked when AllowScoredHostAuto=true at score>=80, got %+v", risk, d)

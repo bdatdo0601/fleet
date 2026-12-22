@@ -14,14 +14,12 @@
     activeTab: PermissionsTabId;
     assistantUser: string;
     untrustedAllow: boolean;
-    ownerHostExec: boolean;
     scorecard?: HITLScorecardConfig;
     pathStatuses: PathACLStatus[];
     activeGrants: DomainGrantRecord[];
     onGrantPathACL: (path: string, mode: string, reason: string) => Promise<boolean>;
     onRevokePathACL: (path: string) => void;
     onToggleUntrustedNetwork: (allow: boolean) => void;
-    onToggleOwnerHostExec: (allow: boolean) => void;
     onUpdateScorecard?: (cfg: HITLScorecardConfig) => Promise<void> | void;
     onRevokeGrant: (grant: DomainGrantRecord) => void;
   }
@@ -30,14 +28,12 @@
     activeTab,
     assistantUser,
     untrustedAllow,
-    ownerHostExec,
     scorecard = { auto_min: 80, ask_below: 20, allow_scored_host_auto: false },
     pathStatuses,
     activeGrants,
     onGrantPathACL,
     onRevokePathACL,
     onToggleUntrustedNetwork,
-    onToggleOwnerHostExec,
     onUpdateScorecard = undefined,
     onRevokeGrant,
   }: Props = $props();
@@ -184,12 +180,6 @@
       untrustedAllow,
       onToggleUntrustedNetwork,
     )}
-    {@render boundaryToggle(
-      "Owner Host Exec",
-      "Lets approved host_exec run on the lighthouse via fleet serve; each call still needs once-only approval (owner_host_exec)",
-      ownerHostExec,
-      onToggleOwnerHostExec,
-    )}
     <div class="grid grid-cols-2 max-md:grid-cols-1 gap-2.5">
       <div class="px-3 py-2.5 rounded-[10px] border border-border-subtle bg-surface-alt flex flex-col gap-1">
         <div class="flex items-center gap-1.5 flex-wrap text-[13px] font-semibold break-words">
@@ -230,7 +220,7 @@
     </div>
     <label class="flex items-center gap-2 text-[13px] cursor-pointer">
       <input type="checkbox" bind:checked={scoreHostAuto} />
-      <span>Allow direct-chat host actions (host_write, host_exec, lighthouse_spawn) when score >= Auto-approve</span>
+      <span>Allow direct-chat host actions (host_write, lighthouse_spawn) when score >= Auto-approve</span>
     </label>
     <div class="flex flex-wrap items-center gap-1.5">
       <button

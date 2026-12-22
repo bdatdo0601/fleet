@@ -80,7 +80,7 @@ func buildTurnVerbositySection(channelID, source, proactiveDecision string) stri
 	case source == "event_digest" || channelID == "briefing":
 		b.WriteString("- **Line 1:** One plain-text summary headline (<= 80 chars, e.g. `Morning briefing: 2 PRs need review`).\n")
 		b.WriteString("- **Body:** At most 8 single-line bullets grouped by topic; omit empty sections. Reply exact `NO_REPLY` if everything is routine.\n")
-		b.WriteString("- Use read-only snapshot/API tools (`custom.briefing_snapshot` if installed, `fleet_*`, `vault_*`); host tools (`host_*` / `host_exec`) are unavailable in background turns.\n")
+		b.WriteString("- Use read-only snapshot/API tools (`custom.briefing_snapshot` if installed, `fleet_*`, `vault_*`); host file tools (`host_*`) are unavailable in background turns.\n")
 	default:
 		b.WriteString("- Lead with the direct answer on line 1 (<= 100 chars); keep routine replies under 5 lines.\n")
 	}
@@ -447,55 +447,40 @@ func buildSelfModPromptSection(codeMode string, customTools []CustomToolSummary)
 
 func buildToolRoutingPromptSectionForTurn(cfg Config, lh LighthouseWorkerStatus, disableHostTools bool) string {
 	ha := normalizeHostAccessConfig(cfg.HostAccess)
-	var rwMounts []string
-	for _, m := range ha.Paths {
-		if m.Mode == HostPathModeReadWrite {
-			rwMounts = append(rwMounts, m.Name+" ("+m.Path+")")
-		}
-	}
 	lhLabel := "the lighthouse"
 	if lh.Device != "" {
 		lhLabel = fmt.Sprintf("the lighthouse (`%s`)", lh.Device)
 	}
 	var b strings.Builder
 	b.WriteString("\n## Execution & Tool Routing (Pick the Right Tool First)\n")
-	b.WriteString("- **Config & MCPs:** Use `assistant_config_get` / `assistant_config_update` (`assistant.json`), `mcp_configure` / `mcp_activate` / `mcp_restart`, and `onepassword_*` / `http_request_with_credential` (never `host_*` or `fleet_spawn_agent` for config).\n")
-	if !disableHostTools && ha.Enabled && (len(ha.Paths) > 0 || ha.AllowExec) {
-		rwNote := "`/tmp` only (no `read_write` mounts configured)"
-		if len(rwMounts) > 0 {
-			rwNote = "`/tmp` + `read_write` mounts [" + strings.Join(rwMounts, ", ") + "]"
-		}
-		b.WriteString("- **Lighthouse Seatbelt (`host_*` / `host_exec`):** Runs on " + lhLabel + " only; `host_exec` kernel-denies writes outside " + rwNote + " — it CANNOT install/upgrade host packages, edit unmounted repos, or restart LaunchAgents.\n")
+	b.WriteString("- **Config & MCPs:** `assistant_config_get`/`assistant_config_update` (`assistant.json`), `mcp_configure`/`mcp_activate`/`mcp_restart`, `skill_*`, `custom_tool_*`, `action_*`, `onepassword_*`/`http_request_with_credential` (never `host_*`/`fleet_spawn_agent`).\n")
+	if !disableHostTools && ha.Enabled && len(ha.Paths) > 0 {
+		b.WriteString("- **Scoped Host File Mounts (`host_*`):** Reads/writes files strictly inside configured mounts on " + lhLabel + " (no shell execution; secret paths are denied).\n")
 	}
 	if !disableHostTools && lh.Device != "" {
-		fmt.Fprintf(&b, "- **Lighthouse host ops (`fleet_spawn_agent` on `%s`):** Only for host installs/LaunchAgents/stdio-MCP binaries outside `host_access`; inspect first and load `skill_read(\"lighthouse-self-config\")`.\n", lh.Device)
+		fmt.Fprintf(&b, "- **Lighthouse host ops (`fleet_spawn_agent` on `%s`):** For shell commands, package installs, LaunchAgents, and stdio-MCP binaries; load `skill_read(\"lighthouse-self-config\")` first.\n", lh.Device)
 	}
 	b.WriteString("- **Remote Mac coding (`laptop`, `office`, etc.):** Check `fleet_providers`, `fleet_list_agents`, and `fleet_list_paths` first; ask before substituting a mismatched device name.\n")
 	if cfg.Sandbox.Enabled {
-		b.WriteString("- **Files & Seatbelt (`sandbox_*`):** `/work` (online chat, offline events), `host_request_path_access` (ACLs), and `render_widget`/`render_a2ui` for UI.\n")
+		b.WriteString("- **User-Space Sandbox (`sandbox_*` / `code_exec`):** `/work` (online chat, offline events), `host_request_path_access` (ACLs), and `render_widget`/`render_a2ui` for UI.\n")
 	}
 	return b.String()
 }
 
 func buildHostAccessPromptSection(cfg Config) string {
 	ha := normalizeHostAccessConfig(cfg.HostAccess)
-	if !ha.Enabled || (len(ha.Paths) == 0 && !ha.AllowExec) {
+	if !ha.Enabled || len(ha.Paths) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n## Scoped Host File & Seatbelt Shell Access\n")
-	if len(ha.Paths) > 0 {
-		b.WriteString("- Mounts (`host_list_dir`/`host_read_file`; `host_edit_file`/`host_write_file` in `read_write` mounts, HITL):\n")
-		for _, m := range ha.Paths {
-			inc := ""
-			if len(m.Include) > 0 {
-				inc = fmt.Sprintf(", include=[%s]", strings.Join(m.Include, ", "))
-			}
-			fmt.Fprintf(&b, "  - `%s` (%s, mode=%s%s)\n", m.Name, m.Path, m.Mode, inc)
+	b.WriteString("\n## Scoped Host File Access\n")
+	b.WriteString("- Mounts (`host_list_dir`/`host_read_file`; `host_edit_file`/`host_write_file` in `read_write` mounts, HITL):\n")
+	for _, m := range ha.Paths {
+		inc := ""
+		if len(m.Include) > 0 {
+			inc = fmt.Sprintf(", include=[%s]", strings.Join(m.Include, ", "))
 		}
-	}
-	if ha.AllowExec {
-		b.WriteString("- `host_exec` runs inside macOS Seatbelt (direct chat only; offline/read-only default; `argv` without shell auto-runs safe reads when enabled). Secrets (`~/.fleet/op-service-account.token`, `assistant.*`, `~/.ssh`, Keychains) are hard-denied.\n")
+		fmt.Fprintf(&b, "  - `%s` (%s, mode=%s%s)\n", m.Name, m.Path, m.Mode, inc)
 	}
 	return b.String()
 }

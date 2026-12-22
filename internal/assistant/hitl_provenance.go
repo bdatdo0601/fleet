@@ -27,7 +27,7 @@ func hitlEffectClassForRisk(riskLevel, toolName string) string {
 		return HITLClassExternalEffect
 	case "vault_write", "vault_delete", "agent_spawn", "agent_kill", "agent_permission", "custom_tool_exec":
 		return HITLClassInternalWrite
-	case "host_exec", "host_write", "host_acl_grant", "lighthouse_spawn", "hitl_policy":
+	case "host_write", "host_acl_grant", "lighthouse_spawn", "hitl_policy":
 		return HITLClassHostPrivileged
 	default:
 		return HITLClassExternalEffect

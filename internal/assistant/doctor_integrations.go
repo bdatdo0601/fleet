@@ -182,7 +182,7 @@ func (e *Engine) checkSandboxDoctor(ctx context.Context, cfg Config) DoctorCheck
 func (e *Engine) checkHostAccessDoctor(ctx context.Context, cfg Config) DoctorCheck {
 	ha := normalizeHostAccessConfig(cfg.HostAccess)
 	if !ha.Enabled {
-		return DoctorCheck{Name: "host_access", Status: "skip", Detail: "Scoped host file/exec access disabled"}
+		return DoctorCheck{Name: "host_access", Status: "skip", Detail: "Scoped host file access disabled"}
 	}
 	if e.Probes.HostAccessProbe != nil {
 		return e.Probes.HostAccessProbe(ctx, ha)
@@ -194,28 +194,18 @@ func (e *Engine) checkHostAccessDoctor(ctx context.Context, cfg Config) DoctorCh
 			missing = append(missing, fmt.Sprintf("%s (%s)", m.Name, resolved))
 		}
 	}
-	if ha.AllowExec {
-		if err := e.getHostExecRunner().Available(ctx); err != nil {
-			return DoctorCheck{
-				Name:   "host_access",
-				Status: "fail",
-				Detail: err.Error(),
-				Hint:   hostAccessExecDoctorHint(),
-			}
-		}
-	}
 	if len(missing) > 0 {
 		return DoctorCheck{
 			Name:   "host_access",
 			Status: "warn",
-			Detail: fmt.Sprintf("%d mount(s), missing directory: %s (allow_exec=%v)", len(ha.Paths), strings.Join(missing, ", "), ha.AllowExec),
+			Detail: fmt.Sprintf("%d mount(s), missing directory: %s", len(ha.Paths), strings.Join(missing, ", ")),
 			Hint:   "Create the missing host directory or update host_access.paths",
 		}
 	}
 	return DoctorCheck{
 		Name:   "host_access",
 		Status: "ok",
-		Detail: fmt.Sprintf("%d mount(s), allow_exec=%v, auto_allow_read_exec=%v, timeout=%ds", len(ha.Paths), ha.AllowExec, ha.AutoAllowReadExec, ha.ExecTimeoutSec),
+		Detail: fmt.Sprintf("%d mount(s)", len(ha.Paths)),
 	}
 }
 

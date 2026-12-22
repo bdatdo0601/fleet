@@ -51,7 +51,6 @@ type Engine struct {
 	llm         *openRouterClient
 	mcp         *MCPManager
 	sandbox     *SandboxManager
-	hostExec    HostExecRunner
 	transcriber AudioTranscriber
 	synthesizer AudioSynthesizer
 	nowFn       func() time.Time
@@ -223,7 +222,6 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		mcp:                  mcpMgr,
 		Probes:               DoctorProbes{SkillRegistry: NewSkillRegistry()},
 		sandbox:              NewSandboxManager(filepath.Join(stateRoot, "sandbox"), nil),
-		hostExec:             NewLocalHostExecRunner(),
 		transcriber:          NewLocalWhisperTranscriberForState(stateRoot),
 		synthesizer:          NewDefaultAudioSynthesizer(),
 		opReader:             opReader,
@@ -531,16 +529,6 @@ func (e *Engine) isTrustedDevice(device string) (known bool, trusted bool) {
 		return false, false
 	}
 	return true, fn(device)
-}
-
-// SetHostExecRunner overrides the HostExecRunner (e.g. to route rare owner host_exec over fleet-rpc.sock).
-func (e *Engine) SetHostExecRunner(r HostExecRunner) {
-	if e == nil || r == nil {
-		return
-	}
-	e.cfgMu.Lock()
-	e.hostExec = r
-	e.cfgMu.Unlock()
 }
 
 // SetOPReader overrides the 1Password secret resolver (e.g. to resolve via fleet-rpc.sock on owner).

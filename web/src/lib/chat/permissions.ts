@@ -77,7 +77,6 @@ export interface HITLScorecardConfig {
 export interface PermissionsData {
   assistant_user?: string;
   untrusted_allow_network?: boolean;
-  owner_host_exec?: boolean;
   observed_events?: ObservedEventCategory[];
   owner_policy?: {
     event_trust?: EventTrustRule[];

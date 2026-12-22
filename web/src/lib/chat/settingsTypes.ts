@@ -104,9 +104,6 @@ export interface AssistantConfig {
   };
   host_access?: {
     enabled?: boolean;
-    allow_exec?: boolean;
-    auto_allow_read_exec?: boolean;
-    exec_timeout_sec?: number;
     paths?: JsonValue[];
   };
   local_llm?: {

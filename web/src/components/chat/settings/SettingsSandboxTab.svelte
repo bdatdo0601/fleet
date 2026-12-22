@@ -62,20 +62,9 @@
 
   <SettingsToggleCard
     title="Owner Host Access & POSIX ACLs"
-    description="Rare owner-side host_exec over fleet-rpc.sock (requires Web/CLI once-only approval) and agent-proposed macOS POSIX ACL directory grants. Secret stores are kernel-denied."
+    description="Scoped host file mounts and agent-proposed macOS POSIX ACL directory grants. Secret stores are kernel-denied."
     bind:checked={draft.host_access.enabled}
   >
-    <label class="flex items-center gap-2 text-[13px]">
-      <input type="checkbox" bind:checked={draft.host_access.allow_exec} />
-      <span>Enable Seatbelt-sandboxed host_exec (direct chat only)</span>
-    </label>
-    <label class="flex items-center gap-2 text-[13px]">
-      <input type="checkbox" bind:checked={draft.host_access.auto_allow_read_exec} />
-      <span>Auto-allow safe read-only argv commands in host_exec (ls, rg, git status/diff/log, brew list, launchctl list)</span>
-    </label>
-    <Field label="host_exec Timeout (seconds, 1-120)">
-      {#snippet children(id)}<input {id} type="number" min="1" max="120" bind:value={draft.host_access.exec_timeout_sec} />{/snippet}
-    </Field>
     <Field label="Allowed Host Paths (JSON array)">
       {#snippet children(id)}
         <textarea

@@ -8,12 +8,6 @@ import (
 )
 
 func normalizeHostAccessConfig(h HostAccessConfig) HostAccessConfig {
-	if h.ExecTimeoutSec <= 0 {
-		h.ExecTimeoutSec = DefaultHostExecTimeoutSec
-	} else {
-		h.ExecTimeoutSec = min(max(h.ExecTimeoutSec, 1), MaxHostExecTimeoutSec)
-	}
-	h.AllowedReadCommands = normalizeStringList(h.AllowedReadCommands)
 	if len(h.Paths) > 0 {
 		out := make([]HostPathMount, 0, len(h.Paths))
 		for _, m := range h.Paths {
@@ -38,9 +32,6 @@ func normalizeHostAccessConfig(h HostAccessConfig) HostAccessConfig {
 
 func copyHostAccessConfig(h HostAccessConfig) HostAccessConfig {
 	cp := normalizeHostAccessConfig(h)
-	if len(cp.AllowedReadCommands) > 0 {
-		cp.AllowedReadCommands = append([]string(nil), cp.AllowedReadCommands...)
-	}
 	if len(cp.Paths) > 0 {
 		pathsCopy := make([]HostPathMount, len(cp.Paths))
 		for i, m := range cp.Paths {
@@ -54,14 +45,9 @@ func copyHostAccessConfig(h HostAccessConfig) HostAccessConfig {
 	return cp
 }
 
-// ValidateHostAccessConfig validates host_access mounts, modes, globs, and command allowlists.
+// ValidateHostAccessConfig validates host_access mounts, modes, and globs.
 func ValidateHostAccessConfig(h HostAccessConfig, stateRoot string) error {
 	h = normalizeHostAccessConfig(h)
-	for _, cmd := range h.AllowedReadCommands {
-		if !hostReadCmdRE.MatchString(cmd) {
-			return newErr(fmt.Sprintf("invalid host_access.allowed_read_commands entry %q", cmd), http.StatusBadRequest)
-		}
-	}
 	seen := make(map[string]struct{}, len(h.Paths))
 	denied := hostDeniedPaths(stateRoot)
 	for _, m := range h.Paths {

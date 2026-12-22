@@ -3455,8 +3455,8 @@ func TestFleetSpawnAgentApprovalSummaryAndSchemaForOmittedRepoPath(t *testing.T)
 
 func TestSummarizeToolCallArgsAndDiscordWidget(t *testing.T) {
 	t.Parallel()
-	if got := summarizeToolCallArgs("host_exec", `{"mount":"repo","argv":["git","status","-sb"],"api_key":"secret-val"}`); got != "repo: git status -sb" {
-		t.Fatalf("unexpected host_exec summary: %q", got)
+	if got := summarizeToolCallArgs("sandbox_exec", `{"command":"echo hi","api_key":"secret-val"}`); got != "echo hi" {
+		t.Fatalf("unexpected sandbox_exec summary: %q", got)
 	}
 	if got := summarizeToolCallArgs("host_read_file", `{"mount":"repo","path":"internal/server/web/chat.js"}`); got != "repo:internal/server/web/chat.js" {
 		t.Fatalf("unexpected host_read_file summary: %q", got)
@@ -4496,10 +4496,10 @@ func TestAutoApprovePrecedenceOverHITLSurfacing(t *testing.T) {
 		t.Fatalf("expected live AutoApprove toggle to auto-execute vault_write, got handled=%v out=%q err=%v", handled, out, autoErr)
 	}
 
-	// Mandatory HITL tools (host_write, host_exec, lighthouse_spawn) must NEVER auto-approve even with AutoApprove=true.
+	// Mandatory HITL tools (host_write, host_acl_grant, lighthouse_spawn) must NEVER auto-approve even with AutoApprove=true.
 	for _, mandatory := range []*approvalRequiredError{
 		{ToolName: "host_write_file", RiskLevel: "host_write", Summary: "Write host file"},
-		{ToolName: "host_exec", RiskLevel: "host_exec", Summary: "Run shell cmd"},
+		{ToolName: "host_request_path_access", RiskLevel: "host_acl_grant", Summary: "Grant host path ACL"},
 		{ToolName: "fleet_spawn_agent", RiskLevel: "lighthouse_spawn", Summary: "Spawn lighthouse worker"},
 	} {
 		if eng.canAutoApprovePendingChallenge(eng.Config(), mandatory, true, "chat") {

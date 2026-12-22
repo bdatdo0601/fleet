@@ -675,7 +675,7 @@ func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
 		t.Fatalf("expected trusted silent auto turn in CodeModeOnly to keep code_exec")
 	}
 
-	// 3. EvaluateHITL allows read-only MCP inspection tools on silent untrusted auto turns while blocking vault_write, host_exec, and explicit deny.
+	// 3. EvaluateHITL allows read-only MCP inspection tools on silent untrusted auto turns while blocking vault_write, host_write, and explicit deny.
 	roCtx := &toolExecContext{
 		ChannelID:         "general",
 		Source:            briefingRecheckSource,
@@ -694,9 +694,9 @@ func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
 	if decWrite.Action != hitlActionAsk {
 		t.Fatalf("expected vault_write on untrusted auto turn to still require ask, got %+v", decWrite)
 	}
-	decHost := eng.EvaluateHITL(cfg, roCtx, "host_exec", "host_exec")
+	decHost := eng.EvaluateHITL(cfg, roCtx, "host_write", "host_write_file")
 	if decHost.Action != hitlActionDeny {
-		t.Fatalf("expected host_exec denied on silent untrusted worker, got %+v", decHost)
+		t.Fatalf("expected host_write denied on silent untrusted worker, got %+v", decHost)
 	}
 	denyCfg := cfg
 	denyCfg.HITL.DefaultPolicy.Domains = map[string]string{"external_mcp": hitlActionDeny}

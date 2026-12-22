@@ -60,8 +60,7 @@ func isZeroSandboxConfig(s SandboxConfig) bool {
 }
 
 func isZeroHostAccessConfig(h HostAccessConfig) bool {
-	return !h.Enabled && !h.AllowExec && !h.AutoAllowReadExec &&
-		h.ExecTimeoutSec == 0 && len(h.AllowedReadCommands) == 0 && len(h.Paths) == 0
+	return !h.Enabled && len(h.Paths) == 0
 }
 
 func isZeroLocalLLMConfig(l LocalLLMConfig) bool {

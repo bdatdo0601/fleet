@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"mime/multipart"
 	"net"
@@ -120,18 +119,6 @@ func TestFleetRPCSocketAuthOPAndSingleUseHMACTickets(t *testing.T) {
 	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 	signer := assistant.NewApprovalTicketSigner([]byte("0123456789abcdef0123456789abcdef"))
 
-	hostExecCalled := 0
-	mockExec := &mockServerHostExecRunner{
-		fn: func(_ context.Context, req assistant.HostExecRequest) (assistant.HostExecResult, error) {
-			hostExecCalled++
-			return assistant.HostExecResult{
-				ExitCode:  0,
-				Stdout:    "ran:" + strings.Join(req.Argv, " "),
-				Sandboxed: true,
-			}, nil
-		},
-	}
-
 	aclDir := t.TempDir()
 	rpcSrv := NewAssistantRPCServer(AssistantRPCOpts{
 		Fleet:         f,
@@ -139,8 +126,7 @@ func TestFleetRPCSocketAuthOPAndSingleUseHMACTickets(t *testing.T) {
 		RPCToken:      "direct-secret-token",
 		PolicyDir:     f.Root,
 		Signer:        signer,
-		ACL:           system.NewACLManager(),
-		HostExec:      mockExec,
+		ACL:           &system.ACLManager{Run: func(context.Context, string, ...string) ([]byte, error) { return nil, nil }},
 		OwnerHome:     tmp,
 		AssistantUser: paths.DefaultAssistantUser,
 		OPReader: func(_ context.Context, ref string) (string, error) {
@@ -200,43 +186,7 @@ func TestFleetRPCSocketAuthOPAndSingleUseHMACTickets(t *testing.T) {
 		t.Fatalf("expected 403 when OPResolve=false, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	// 3. Missing, forged, or mismatched tickets on /rpc/v1/host/exec fail with 403.
-	argsJSON := `{"argv":["echo","hi"]}`
-	execReq := assistant.HostExecRequest{
-		Argv:             []string{"echo", "hi"},
-		ApprovalID:       "apr-exec-1",
-		ApprovalArgsJSON: argsJSON,
-	}
-	if rec := doRPC(http.MethodPost, "/rpc/v1/host/exec", "direct-secret-token", execReq); rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 without approval ticket, got %d", rec.Code)
-	}
-	execReq.ApprovalTicket = "forged.ticket"
-	if rec := doRPC(http.MethodPost, "/rpc/v1/host/exec", "direct-secret-token", execReq); rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 with forged ticket, got %d", rec.Code)
-	}
-
-	// 4. OwnerHostExec=false blocks /rpc/v1/host/exec even with valid ticket; enabling it lets valid ticket succeed once and blocks replay.
-	pol.Capabilities.OwnerHostExec = false
-	if err := assistant.SaveOwnerPolicy(f.Root, pol); err != nil {
-		t.Fatal(err)
-	}
-	validTicket := signer.Sign("apr-exec-1", "host_exec", argsJSON, 60*time.Second)
-	execReq.ApprovalTicket = validTicket
-	if rec := doRPC(http.MethodPost, "/rpc/v1/host/exec", "direct-secret-token", execReq); rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 when OwnerHostExec=false, got %d (%s)", rec.Code, rec.Body.String())
-	}
-	pol.Capabilities.OwnerHostExec = true
-	if err := assistant.SaveOwnerPolicy(f.Root, pol); err != nil {
-		t.Fatal(err)
-	}
-	if rec := doRPC(http.MethodPost, "/rpc/v1/host/exec", "direct-secret-token", execReq); rec.Code != http.StatusOK || hostExecCalled != 1 {
-		t.Fatalf("expected 200 once with valid ticket (called=%d), got %d (%s)", hostExecCalled, rec.Code, rec.Body.String())
-	}
-	if rec := doRPC(http.MethodPost, "/rpc/v1/host/exec", "direct-secret-token", execReq); rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on ticket replay, got %d", rec.Code)
-	}
-
-	// 5. Same single-use HMAC ticket enforcement applies to /rpc/v1/host/grant-acl and owner proxy forces scope=once.
+	// 3. Single-use HMAC ticket enforcement applies to /rpc/v1/host/grant-acl and owner proxy forces scope=once.
 	aclArgs := `{"path":"` + aclDir + `","mode":"read_only","reason":"notes"}`
 	if _, err := eng.Store().CreateApproval(assistant.Approval{
 		ID:        "apr-acl-proxy-1",
@@ -271,16 +221,19 @@ func TestFleetRPCSocketAuthOPAndSingleUseHMACTickets(t *testing.T) {
 		t.Fatalf("expected 403 on forged ACL ticket, got %d", rec.Code)
 	}
 	aclTicket := signer.Sign("apr-acl-rpc-1", "host_acl_grant", aclArgs, 60*time.Second)
-	_ = aclTicket
-}
-
-type mockServerHostExecRunner struct {
-	fn func(context.Context, assistant.HostExecRequest) (assistant.HostExecResult, error)
-}
-
-func (m *mockServerHostExecRunner) Available(context.Context) error { return nil }
-func (m *mockServerHostExecRunner) ExecHost(ctx context.Context, req assistant.HostExecRequest) (assistant.HostExecResult, error) {
-	return m.fn(ctx, req)
+	aclReq := map[string]any{
+		"path":        aclDir,
+		"mode":        "read_only",
+		"approval_id": "apr-acl-rpc-1",
+		"ticket":      aclTicket,
+		"args_json":   aclArgs,
+	}
+	if rec := doRPC(http.MethodPost, "/rpc/v1/host/grant-acl", "direct-secret-token", aclReq); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 once with valid ACL ticket, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doRPC(http.MethodPost, "/rpc/v1/host/grant-acl", "direct-secret-token", aclReq); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on ACL ticket replay, got %d (%s)", rec.Code, rec.Body.String())
+	}
 }
 
 func TestAssistantProxySSEAndMultipartUpload(t *testing.T) {
@@ -421,7 +374,6 @@ func TestAssistantPermissionsEndpointsCRUD(t *testing.T) {
 	}
 	var permRes struct {
 		UntrustedAllowNetwork bool `json:"untrusted_allow_network"`
-		OwnerHostExec         bool `json:"owner_host_exec"`
 		ObservedEvents        []struct {
 			Source  string `json:"source"`
 			Type    string `json:"type"`
@@ -447,27 +399,6 @@ func TestAssistantPermissionsEndpointsCRUD(t *testing.T) {
 	}
 	if len(permRes.ActiveGrants) != 1 || permRes.ActiveGrants[0].Domain != "vault" {
 		t.Fatalf("expected 1 active vault grant, got %+v", permRes.ActiveGrants)
-	}
-	if !permRes.OwnerHostExec {
-		t.Fatal("expected owner_host_exec=true by default in permissions response")
-	}
-
-	// 3b. PUT /v1/assistant/permissions/owner-host-exec toggles capabilities.owner_host_exec.
-	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/permissions/owner-host-exec", http.MethodPut, `{}`, map[string]string{"Content-Type": "application/json"}, "")
-	if st != http.StatusBadRequest {
-		t.Fatalf("expected 400 for PUT owner-host-exec without allow, got %d (%s)", st, string(body))
-	}
-	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/permissions/owner-host-exec", http.MethodPut, `{"allow":false}`, map[string]string{"Content-Type": "application/json"}, "")
-	if st != http.StatusOK || !strings.Contains(string(body), `"owner_host_exec":false`) {
-		t.Fatalf("PUT owner-host-exec off failed: %d (%s)", st, string(body))
-	}
-	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/permissions", http.MethodGet, "", nil, "")
-	if st != http.StatusOK || !strings.Contains(string(body), `"owner_host_exec":false`) || !strings.Contains(string(body), `"untrusted_allow_network":true`) {
-		t.Fatalf("expected owner_host_exec=false with untrusted_allow_network kept, got %d (%s)", st, string(body))
-	}
-	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/permissions/owner-host-exec", http.MethodPut, `{"allow":true}`, map[string]string{"Content-Type": "application/json"}, "")
-	if st != http.StatusOK || !strings.Contains(string(body), `"owner_host_exec":true`) {
-		t.Fatalf("PUT owner-host-exec on failed: %d (%s)", st, string(body))
 	}
 
 	// 4. DELETE /v1/assistant/permissions/event-trust & grants.
@@ -1062,7 +993,7 @@ func TestSecurityHardeningSocketAuthApprovalBindingAndFailClosed(t *testing.T) {
 		name string
 		body string
 	}{
-		{"wrong_risk", `{"decision":"approve","expected_risk_level":"host_exec","expected_args_sha256":"` + wantSHA + `"}`},
+		{"wrong_risk", `{"decision":"approve","expected_risk_level":"host_write","expected_args_sha256":"` + wantSHA + `"}`},
 		{"wrong_hash", `{"decision":"approve","expected_risk_level":"host_acl_grant","expected_args_sha256":"` + strings.Repeat("0", 64) + `"}`},
 	} {
 		st, _, respBody := doRawReq(t, authSrv.URL+"/v1/assistant/approvals/apr-hardening-1/decide", http.MethodPost, tc.body, map[string]string{
@@ -1087,8 +1018,7 @@ func TestSecurityHardeningSocketAuthApprovalBindingAndFailClosed(t *testing.T) {
 		t.Fatalf("expected 409 deciding non-pending approval, got %d (%s)", stReplay, string(replayBody))
 	}
 
-	// 3. /rpc/v1/host/exec reconstructs validated fields from signed ApprovalArgsJSON, rejects mismatches, and recomputes DeniedPaths.
-	var capturedExecReq assistant.HostExecRequest
+	// 3. /rpc/v1/host/grant-acl enforces OwnerHostACL capability and validates path/mode against ApprovalArgsJSON.
 	rpcSrv := NewAssistantRPCServer(AssistantRPCOpts{
 		Fleet:         f,
 		RPCToken:      "rpc-secret-1",
@@ -1097,13 +1027,7 @@ func TestSecurityHardeningSocketAuthApprovalBindingAndFailClosed(t *testing.T) {
 		ACL:           system.NewACLManager(),
 		OwnerHome:     tmp,
 		AssistantUser: paths.DefaultAssistantUser,
-		HostExec: &mockServerHostExecRunner{
-			fn: func(_ context.Context, req assistant.HostExecRequest) (assistant.HostExecResult, error) {
-				capturedExecReq = req
-				return assistant.HostExecResult{ExitCode: 0, Stdout: "ok"}, nil
-			},
-		},
-		OPReader: func(context.Context, string) (string, error) { return "", nil },
+		OPReader:      func(context.Context, string) (string, error) { return "", nil },
 	})
 	rpcMux := rpcSrv.Handler()
 	doRPC := func(path string, body any) *httptest.ResponseRecorder {
@@ -1117,53 +1041,6 @@ func TestSecurityHardeningSocketAuthApprovalBindingAndFailClosed(t *testing.T) {
 	}
 
 	pol := assistant.DefaultOwnerPolicy()
-	pol.Capabilities.OwnerHostExec = true
-	if err := assistant.SaveOwnerPolicy(f.Root, pol); err != nil {
-		t.Fatal(err)
-	}
-	execArgs := `{"command":"echo","argv":["echo","hi"],"work_dir":"/tmp/w1","writable_paths":["/tmp/w1/out"],"allow_network":false}`
-	for i, mutate := range []func(*assistant.HostExecRequest){
-		func(r *assistant.HostExecRequest) { r.Command = "sh" },
-		func(r *assistant.HostExecRequest) { r.Argv = []string{"echo", "evil"} },
-		func(r *assistant.HostExecRequest) { r.WorkDir = "/etc" },
-		func(r *assistant.HostExecRequest) { r.WritablePaths = []string{"/etc"} },
-		func(r *assistant.HostExecRequest) { r.AllowNetwork = true },
-	} {
-		aprID := fmt.Sprintf("apr-exec-mismatch-%d", i)
-		req := assistant.HostExecRequest{
-			Command:          "echo",
-			Argv:             []string{"echo", "hi"},
-			WorkDir:          "/tmp/w1",
-			WritablePaths:    []string{"/tmp/w1/out"},
-			AllowNetwork:     false,
-			ApprovalID:       aprID,
-			ApprovalArgsJSON: execArgs,
-			ApprovalTicket:   signer.Sign(aprID, "host_exec", execArgs, 60*time.Second),
-		}
-		mutate(&req)
-		if rec := doRPC("/rpc/v1/host/exec", req); rec.Code != http.StatusForbidden {
-			t.Fatalf("mismatch case %d: expected 403, got %d (%s)", i, rec.Code, rec.Body.String())
-		}
-	}
-	validExecReq := assistant.HostExecRequest{
-		Command:          "echo",
-		Argv:             []string{"echo", "hi"},
-		WorkDir:          "/tmp/w1",
-		WritablePaths:    []string{"/tmp/w1/out"},
-		AllowNetwork:     false,
-		DeniedPaths:      []string{"/caller-forged-only"},
-		ApprovalID:       "apr-exec-valid",
-		ApprovalArgsJSON: execArgs,
-		ApprovalTicket:   signer.Sign("apr-exec-valid", "host_exec", execArgs, 60*time.Second),
-	}
-	if rec := doRPC("/rpc/v1/host/exec", validExecReq); rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on matching host/exec, got %d (%s)", rec.Code, rec.Body.String())
-	}
-	if slices.Contains(capturedExecReq.DeniedPaths, "/caller-forged-only") || len(capturedExecReq.DeniedPaths) == 0 {
-		t.Fatalf("expected server to recompute DeniedPaths instead of trusting caller slice, got %v", capturedExecReq.DeniedPaths)
-	}
-
-	// 4. /rpc/v1/host/grant-acl enforces OwnerHostACL capability and validates path/mode against ApprovalArgsJSON.
 	pol.Capabilities.OwnerHostACL = false
 	if err := assistant.SaveOwnerPolicy(f.Root, pol); err != nil {
 		t.Fatal(err)
@@ -1266,11 +1143,11 @@ func TestHandleDecideApprovalTrustEventWritesOwnerPolicyAndValidates(t *testing.
 		t.Fatal(err)
 	}
 	_, err = eng.Store().CreateApproval(assistant.Approval{
-		ID:              "apr-host-exec",
+		ID:              "apr-host-write",
 		ChannelID:       "general",
-		ToolName:        "host_exec",
-		RiskLevel:       "host_exec",
-		Summary:         "Host exec",
+		ToolName:        "host_write_file",
+		RiskLevel:       "host_write",
+		Summary:         "Host write",
 		UntrustedTurn:   true,
 		UntrustedEvents: []assistant.UntrustedEventRef{{Source: "plugin:slacker", Type: "slack.message", Actor: "U1"}},
 	})
@@ -1324,7 +1201,7 @@ func TestHandleDecideApprovalTrustEventWritesOwnerPolicyAndValidates(t *testing.
 		{"non_untrusted_turn", "apr-trusted-1", `{"decision":"approve","trust_event":true}`},
 		{"empty_refs", "apr-empty-refs", `{"decision":"approve","trust_event":true}`},
 		{"invalid_scope", "apr-untrusted-actor", `{"decision":"approve","trust_event":true,"trust_event_scope":"bogus"}`},
-		{"host_exec", "apr-host-exec", `{"decision":"approve","trust_event":true}`},
+		{"host_write", "apr-host-write", `{"decision":"approve","trust_event":true}`},
 		{"hitl_policy", "apr-hitl-policy", `{"decision":"approve","trust_event":true}`},
 	} {
 		st, _, respBody := doRawReq(t, srv.URL+"/v1/assistant/approvals/"+tc.id+"/decide", http.MethodPost, tc.body, map[string]string{

@@ -201,7 +201,7 @@ describe('clean-slate stream state & SSE race regressions', () => {
         seq: 32,
         channel_id: 'general',
         topic_id: 'top-1',
-        data: { id: 'apr-1', tool_name: 'host_exec' },
+        data: { id: 'apr-1', tool_name: 'host_write_file' },
       },
     });
     ctrl.handleSSE({

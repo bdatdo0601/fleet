@@ -20,13 +20,6 @@ func sandboxDoctorLabels() (backend, missingHint string) {
 	return "Seatbelt", "macOS Seatbelt (/usr/bin/sandbox-exec) is required for native Code Mode"
 }
 
-func hostAccessExecDoctorHint() string {
-	if runtime.GOOS == "linux" {
-		return "Install bubblewrap (`sudo apt install bubblewrap`) for host_exec confinement"
-	}
-	return "Host exec uses Seatbelt confinement on the owner daemon"
-}
-
 func defaultOBServiceRunning(label string) bool {
 	if runtime.GOOS == "linux" {
 		svc := label + ".service"

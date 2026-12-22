@@ -23,7 +23,7 @@ type FrontierGrant struct {
 	UpdatedAt    string  `json:"updated_at"`
 }
 
-const HostExecScopeOnce = "once"
+const ApprovalScopeOnce = "once"
 
 const (
 	AuthGrantScopeDomain = "domain"

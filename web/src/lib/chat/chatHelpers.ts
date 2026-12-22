@@ -47,7 +47,6 @@ export interface ChannelMessagesPayload {
   messages?: ChatMessage[];
   grant?: FrontierGrantInfo | null;
   auth_grant?: AuthGrantInfo | null;
-  host_exec_grant?: AuthGrantInfo | null;
   auth_grants?: AuthGrantInfo[] | null;
   queued_count?: number;
   active_runs?: ActiveRunState[];
@@ -180,11 +179,7 @@ export function extractAuthGrants(msgRes: ChannelMessagesPayload) {
     return msgRes.auth_grants;
   }
 
-  if (msgRes.auth_grant) {
-    return [msgRes.auth_grant];
-  }
-
-  return msgRes.host_exec_grant ? [msgRes.host_exec_grant] : [];
+  return msgRes.auth_grant ? [msgRes.auth_grant] : [];
 }
 
 export function extractServerRuns(msgRes: ChannelMessagesPayload) {

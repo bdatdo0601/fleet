@@ -13,57 +13,6 @@ import (
 	"testing"
 )
 
-func TestBuildHostExecBwrapArgsOrderingAndIsolation(t *testing.T) {
-	tmp := t.TempDir()
-	rwDir := filepath.Join(tmp, "rw")
-	deniedDir := filepath.Join(tmp, "rw", ".ssh")
-	deniedFile := filepath.Join(tmp, "rw", ".netrc")
-	if err := os.MkdirAll(deniedDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(deniedFile, []byte("secret"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	args, err := BuildHostExecBwrapArgs(HostExecRequest{
-		Argv:            []string{"git", "status"},
-		WritablePaths:   []string{rwDir},
-		DeniedPaths:     []string{deniedDir, deniedFile},
-		AllowNetwork:    true,
-		EgressProxyPort: 43210,
-	}, rwDir, "/tmp/relay", []string{"43210=/tmp/relay/p43210.sock"}, "/usr/local/libexec/fleet/fleet")
-	if err != nil {
-		t.Fatalf("BuildHostExecBwrapArgs failed: %v", err)
-	}
-
-	joined := strings.Join(args, " ")
-	for _, want := range []string{
-		"--ro-bind / /",
-		"--unshare-net",
-		"--bind " + rwDir + " " + rwDir,
-		"--tmpfs " + deniedDir,
-		"--ro-bind /dev/null " + deniedFile,
-		"--bind /tmp/relay /tmp/relay",
-		"/usr/local/libexec/fleet/fleet sandbox-relay --forward 43210=/tmp/relay/p43210.sock -- git status",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("expected %q in bwrap args: %s", want, joined)
-		}
-	}
-
-	// Denied mounts must appear AFTER writable --bind so Secret Shield wins.
-	bindIdx := slices.Index(args, rwDir)
-	tmpfsIdx := slices.Index(args, deniedDir)
-	if bindIdx < 0 || tmpfsIdx < 0 || tmpfsIdx < bindIdx {
-		t.Fatalf("expected denied mount after writable bind: bindIdx=%d tmpfsIdx=%d args=%v", bindIdx, tmpfsIdx, args)
-	}
-
-	// AllowNetwork without EgressProxyPort must fail closed.
-	if _, err := BuildHostExecBwrapArgs(HostExecRequest{Argv: []string{"ls"}, AllowNetwork: true}, rwDir, "", nil, ""); err == nil {
-		t.Fatal("expected AllowNetwork without EgressProxyPort to fail")
-	}
-}
-
 func TestBuildLocalCodeBwrapArgsSecretShieldAndNet(t *testing.T) {
 	tmp := t.TempDir()
 	stateRoot := filepath.Join(tmp, "assistant-state")

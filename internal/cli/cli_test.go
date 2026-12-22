@@ -420,7 +420,7 @@ func TestCLIJoinRejectsTraversalAndHelpPrintsDefaults(t *testing.T) {
 }
 
 func TestCLIAssistantSetupPreservesEnableZDRAndRejectsSandboxConflict(t *testing.T) {
-	f, eng, _, _ := setupCLIAssistantServer(t)
+	_, eng, _, _ := setupCLIAssistantServer(t)
 
 	var out, errBuf bytes.Buffer
 	rc := Run([]string{"assistant", "setup", "--enable=false", "--zdr=false", "--no-test"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
@@ -441,23 +441,6 @@ func TestCLIAssistantSetupPreservesEnableZDRAndRejectsSandboxConflict(t *testing
 	cfg := eng.Config()
 	if cfg.Enabled || cfg.ZDR || cfg.Models.DefaultChat != "openai/gpt-4o-mini" {
 		t.Fatalf("partial setup clobbered enable/zdr or missed model: %+v", cfg)
-	}
-
-	// --owner-host-exec toggles the owner policy capability through the Permissions API.
-	for _, tc := range []struct {
-		arg  string
-		want string
-	}{{"--owner-host-exec=false", "false"}, {"--owner-host-exec", "true"}} {
-		out.Reset()
-		errBuf.Reset()
-		rc = Run([]string{"assistant", "setup", tc.arg, "--no-test"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-		if rc != 0 || !strings.Contains(out.String(), "owner-host-exec="+tc.want) {
-			t.Fatalf("setup %s failed: rc=%d out=%q err=%q", tc.arg, rc, out.String(), errBuf.String())
-		}
-		pol, err := assistant.LoadOwnerPolicy(f.Root)
-		if err != nil || pol.Capabilities.OwnerHostExec != (tc.want == "true") {
-			t.Fatalf("setup %s: expected owner_host_exec=%v, got %+v err=%v", tc.arg, tc.want, pol.Capabilities, err)
-		}
 	}
 
 	// Conflicting sandbox flags must fail.

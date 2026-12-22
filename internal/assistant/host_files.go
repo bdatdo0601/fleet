@@ -234,8 +234,6 @@ func (e *Engine) dispatchHostTool(ctx context.Context, name string, args map[str
 		return e.execHostEditFileTool(args, rawArgs, tctx)
 	case "host_write_file":
 		return e.execHostWriteFileTool(args, rawArgs, tctx)
-	case "host_exec":
-		return e.execHostExecTool(ctx, args, rawArgs, tctx)
 	default:
 		return nil, newErr("unknown host tool "+name, http.StatusBadRequest)
 	}

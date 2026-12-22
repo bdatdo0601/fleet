@@ -44,7 +44,6 @@
   });
 
   const untrustedAllow = $derived(Boolean(loadedData?.untrusted_allow_network));
-  const ownerHostExec = $derived(Boolean(loadedData?.owner_host_exec));
 
   const scorecard = $derived<HITLScorecardConfig>(
     loadedData?.hitl_scorecard ??
@@ -247,7 +246,6 @@
     {activeTab}
     {assistantUser}
     {untrustedAllow}
-    {ownerHostExec}
     {scorecard}
     {pathStatuses}
     {activeGrants}
@@ -266,11 +264,6 @@
       void runMutation(
         () => api("PUT", "/v1/assistant/permissions/untrusted-network", { allow }).then(() => undefined),
         `Untrusted event network ${allow ? "enabled" : "disabled"}`,
-      )}
-    onToggleOwnerHostExec={(allow) =>
-      void runMutation(
-        () => api("PUT", "/v1/assistant/permissions/owner-host-exec", { allow }).then(() => undefined),
-        `Owner host exec ${allow ? "enabled" : "disabled"}`,
       )}
     onUpdateScorecard={updateScorecard}
     onRevokeGrant={(g) => void revokeGrant(g)}

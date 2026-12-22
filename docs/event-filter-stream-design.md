@@ -66,7 +66,7 @@ Every tool evaluation computes `HITLDecision` (`Action`, `Reason`, `Domain`, `Ru
 | `read_only` | `sandbox_exec` (offline ephemeral), read tools | Autonomous (`read_only_sandbox`) unless policy asks/denies |
 | `internal_write` | `vault_write`, `vault_delete`, agent lifecycle, `custom_tool_exec` | Asks HITL (`untrusted_internal_write`) |
 | `external_effect` | MCP external writes, credentials, `code_exec` | Asks HITL (`untrusted_external_effect`) |
-| `host_privileged` | `host_exec`, `host_write`, `host_acl_grant`, `lighthouse_spawn`, `hitl_policy` | Strictly direct-chat only (`once_only_host` / `direct_chat_only`) |
+| `host_privileged` | `host_write`, `host_acl_grant`, `lighthouse_spawn`, `hitl_policy` | Strictly direct-chat only (`once_only_host` / `direct_chat_only`) |
 
 Pending `Approval` records persist full provenance (`hitl_reason`, `hitl_rule`, `hitl_effect_class`, `trigger_source`, `trigger_actor`, `trigger_digest_id`, `trigger_event_ids`, `untrusted_events`) and log `hitl` / `user` rows to `assistant_event_decisions`.
 
