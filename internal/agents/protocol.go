@@ -239,28 +239,74 @@ type NodeSyncNebula struct {
 	ReleaseSeq      int64  `json:"release_seq,omitempty"`
 }
 
+// RexLeaseOpenFrame instructs a target node to open an outbound yamux Rex tunnel for a signed lease.
+type RexLeaseOpenFrame struct {
+	LeaseID        string `json:"lease_id"`
+	Ticket         string `json:"ticket"`
+	APIURL         string `json:"api_url,omitempty"`
+	ExpiresAt      int64  `json:"exp"`
+	IdleTimeoutSec int    `json:"idle_timeout_sec"`
+}
+
+// RexLeaseCloseFrame instructs a target node to immediately close an active Rex tunnel.
+type RexLeaseCloseFrame struct {
+	LeaseID string `json:"lease_id"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// AuthPresetReqFrame delivers a signed single-use CLI auth preset ticket to a target node.
+type AuthPresetReqFrame struct {
+	ID        string `json:"id"`
+	Ticket    string `json:"ticket"`
+	Preset    string `json:"preset"`
+	ExpiresAt int64  `json:"exp"`
+}
+
+// AuthPresetResultFrame reports progress or completion of a CLI auth preset run or proactive expiry warning.
+type AuthPresetResultFrame struct {
+	ID      string `json:"id,omitempty"`
+	Preset  string `json:"preset,omitempty"`
+	Status  string `json:"status"` // expiring | url_ready | completed | error | expired
+	AuthURL string `json:"auth_url,omitempty"`
+	Message string `json:"message,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// AuthPresetCodeFrame delivers a user-entered OAuth verification code to an active preset block.
+type AuthPresetCodeFrame struct {
+	ID   string `json:"id"`
+	Code string `json:"code"`
+}
+
 // NodeFrame is the multiplexed JSON envelope exchanged over `/v1/node/ws`.
 type NodeFrame struct {
-	Type         string            `json:"type"` // hello | welcome | snapshot | heartbeat | event | rpc_req | rpc_resp | skills_delta | catalog_delta | peers_delta | peer_inbox | sync_nebula | ping | pong
-	Hello        *NodeHello        `json:"hello,omitempty"`
-	Welcome      *NodeWelcome      `json:"welcome,omitempty"`
-	Snapshot     *NodeSnapshot     `json:"snapshot,omitempty"`
-	Heartbeat    *NodeHeartbeat    `json:"heartbeat,omitempty"`
-	Event        *NodeEventPush    `json:"event,omitempty"`
-	RPCReq       *RPCRequest       `json:"rpc_req,omitempty"`
-	RPCResp      *RPCResponse      `json:"rpc_resp,omitempty"`
-	SkillsDelta  *NodeSkillsDelta  `json:"skills_delta,omitempty"`
-	CatalogDelta *NodeCatalogDelta `json:"catalog_delta,omitempty"`
-	PeersDelta   *NodePeersDelta   `json:"peers_delta,omitempty"`
-	PeerInbox    *PeerInboxItem    `json:"peer_inbox,omitempty"`
-	SyncNebula   *NodeSyncNebula   `json:"sync_nebula,omitempty"`
-	Raw          json.RawMessage   `json:"raw,omitempty"`
+	Type             string                 `json:"type"` // hello | welcome | snapshot | heartbeat | event | rpc_req | rpc_resp | skills_delta | catalog_delta | peers_delta | peer_inbox | sync_nebula | rex_lease_open | rex_lease_close | cli_auth_preset | cli_auth_preset_result | cli_auth_preset_code | ping | pong
+	Hello            *NodeHello             `json:"hello,omitempty"`
+	Welcome          *NodeWelcome           `json:"welcome,omitempty"`
+	Snapshot         *NodeSnapshot          `json:"snapshot,omitempty"`
+	Heartbeat        *NodeHeartbeat         `json:"heartbeat,omitempty"`
+	Event            *NodeEventPush         `json:"event,omitempty"`
+	RPCReq           *RPCRequest            `json:"rpc_req,omitempty"`
+	RPCResp          *RPCResponse           `json:"rpc_resp,omitempty"`
+	SkillsDelta      *NodeSkillsDelta       `json:"skills_delta,omitempty"`
+	CatalogDelta     *NodeCatalogDelta      `json:"catalog_delta,omitempty"`
+	PeersDelta       *NodePeersDelta        `json:"peers_delta,omitempty"`
+	PeerInbox        *PeerInboxItem         `json:"peer_inbox,omitempty"`
+	SyncNebula       *NodeSyncNebula        `json:"sync_nebula,omitempty"`
+	RexLeaseOpen     *RexLeaseOpenFrame     `json:"rex_lease_open,omitempty"`
+	RexLeaseClose    *RexLeaseCloseFrame    `json:"rex_lease_close,omitempty"`
+	AuthPresetReq    *AuthPresetReqFrame    `json:"auth_preset_req,omitempty"`
+	AuthPresetResult *AuthPresetResultFrame `json:"auth_preset_result,omitempty"`
+	AuthPresetCode   *AuthPresetCodeFrame   `json:"auth_preset_code,omitempty"`
+	Raw              json.RawMessage        `json:"raw,omitempty"`
 }
 
 // NodeHello is sent immediately by `fleet node` when `/v1/node/ws` connects.
 type NodeHello struct {
 	Device            string            `json:"device"`
 	Version           string            `json:"version"`
+	NebulaVersion     string            `json:"nebula_version,omitempty"`
+	PolicyOK          bool              `json:"policy_ok,omitempty"`
 	Commit            string            `json:"commit,omitempty"`
 	WorkspaceDir      string            `json:"workspace_dir,omitempty"`
 	DefaultBackend    string            `json:"default_backend,omitempty"`

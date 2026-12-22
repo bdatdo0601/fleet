@@ -593,6 +593,23 @@ func registerAssistantProxyRoutes(
 	mux.HandleFunc("POST /v1/assistant/op-token", route(true, bridge.HandleOPToken))
 	mux.HandleFunc("POST /v1/assistant/approvals/{id}/decide", route(true, bridge.HandleDecideApproval))
 
+	// Explicit mobile-watch allowlist ahead of the admin-only catch-all.
+	watchOrAdmin := route(false, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
+		if !core.IsAdmin(caller) && !core.IsWatchDevice(caller) {
+			return &core.FleetError{Msg: fmt.Sprintf("%s is not authorized for assistant route %s", caller.Name, r.URL.Path), Status: http.StatusForbidden}
+		}
+		return bridge.ProxyHTTP(w, r, caller)
+	})
+	for _, pat := range []string{
+		"/v1/assistant/voice",
+		"/v1/assistant/voice/",
+		"/v1/assistant/approvals",
+		"/v1/assistant/approvals/",
+		"/v1/assistant/tts",
+	} {
+		mux.HandleFunc(pat, watchOrAdmin)
+	}
+
 	// All other /v1/assistant/* routes forward cleanly (SSE & multipart preserved) to assistant.sock.
 	mux.HandleFunc("/v1/assistant/", proxyAdmin)
 }

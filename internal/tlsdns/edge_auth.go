@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +19,19 @@ import (
 	"github.com/bdatdo0601/fleet/internal/plugins"
 )
 
+const (
+	oidcHandoffTTL     = 30 * time.Second
+	maxPendingHandoffs = 128
+)
+
+type edgeAuthHandoff struct {
+	sealedSession string
+	targetHost    string
+	returnTo      string
+	ttl           time.Duration
+	expiresAt     time.Time
+}
+
 type edgeAuthState struct {
 	cfg        auth.Config
 	privKey    ed25519.PrivateKey
@@ -26,8 +40,9 @@ type edgeAuthState struct {
 }
 
 type edgeAuthLoader struct {
-	stateDir string
-	oidc     *auth.OIDCClient
+	stateDir    string
+	oidc        *auth.OIDCClient
+	loadPlugins func() map[string]pluginRoute
 
 	mu          sync.Mutex
 	lastChecked time.Time
@@ -36,6 +51,9 @@ type edgeAuthLoader struct {
 	refreshMu       sync.Mutex
 	refreshInFlight map[string]*edgeRefreshCall
 	refreshRecent   map[string]edgeRefreshResult
+
+	handoffMu sync.Mutex
+	handoffs  map[string]edgeAuthHandoff
 }
 
 func newEdgeAuthLoader(stateDir string, httpClient *http.Client) *edgeAuthLoader {
@@ -44,6 +62,7 @@ func newEdgeAuthLoader(stateDir string, httpClient *http.Client) *edgeAuthLoader
 		oidc:            auth.NewOIDCClient(httpClient),
 		refreshInFlight: make(map[string]*edgeRefreshCall),
 		refreshRecent:   make(map[string]edgeRefreshResult),
+		handoffs:        make(map[string]edgeAuthHandoff),
 	}
 }
 
@@ -181,9 +200,9 @@ func routeUsesHostCookie(isPlugin bool, route pluginRoute) bool {
 	return isPlugin && route.authCfg != nil && strings.EqualFold(route.authCfg.CookieScope, plugins.EdgeCookieScopeHost)
 }
 
-func canonicalAuthHost(r *http.Request, snap DNSSnapshot, isPlugin bool, route pluginRoute) string {
+func canonicalAuthHost(r *http.Request, snap DNSSnapshot, _ bool, _ pluginRoute) string {
 	host := r.Host
-	if !routeUsesHostCookie(isPlugin, route) && strings.TrimSpace(snap.Domain) != "" {
+	if strings.TrimSpace(snap.Domain) != "" {
 		host = strings.TrimSpace(snap.Domain)
 		if _, port, ok := strings.Cut(r.Host, ":"); ok && port != "" {
 			host += ":" + port
@@ -194,6 +213,72 @@ func canonicalAuthHost(r *http.Request, snap DNSSnapshot, isPlugin bool, route p
 
 func callbackURLForRequest(r *http.Request, snap DNSSnapshot, isPlugin bool, route pluginRoute) string {
 	return "https://" + canonicalAuthHost(r, snap, isPlugin, route) + "/_fleet/auth/callback"
+}
+
+func (l *edgeAuthLoader) storeHandoff(code string, h edgeAuthHandoff, now time.Time) {
+	l.handoffMu.Lock()
+	defer l.handoffMu.Unlock()
+	if l.handoffs == nil {
+		l.handoffs = make(map[string]edgeAuthHandoff)
+	}
+	for k, v := range l.handoffs {
+		if now.After(v.expiresAt) {
+			delete(l.handoffs, k)
+		}
+	}
+	if len(l.handoffs) >= maxPendingHandoffs {
+		var oldestKey string
+		var oldest time.Time
+		first := true
+		for k, v := range l.handoffs {
+			if first || v.expiresAt.Before(oldest) {
+				oldestKey = k
+				oldest = v.expiresAt
+				first = false
+			}
+		}
+		if oldestKey != "" {
+			delete(l.handoffs, oldestKey)
+		}
+	}
+	l.handoffs[code] = h
+}
+
+func (l *edgeAuthLoader) consumeHandoff(code string, now time.Time) (edgeAuthHandoff, bool) {
+	l.handoffMu.Lock()
+	defer l.handoffMu.Unlock()
+	h, ok := l.handoffs[code]
+	if !ok {
+		return edgeAuthHandoff{}, false
+	}
+	delete(l.handoffs, code)
+	if now.After(h.expiresAt) {
+		return edgeAuthHandoff{}, false
+	}
+	return h, true
+}
+
+func hostWithoutPort(raw string) string {
+	h := strings.TrimSpace(raw)
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	return strings.ToLower(strings.TrimSuffix(strings.Trim(h, "[]"), "."))
+}
+
+func (l *edgeAuthLoader) hostScopedPluginTarget(returnTo, domain string) (targetHost string, ok bool) {
+	if l == nil || l.loadPlugins == nil {
+		return "", false
+	}
+	u, err := url.Parse(strings.TrimSpace(returnTo))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return "", false
+	}
+	route, isPlugin := resolvePluginTarget(u.Host, domain, l.loadPlugins())
+	if !isPlugin || !routeUsesHostCookie(true, route) {
+		return "", false
+	}
+	return strings.ToLower(u.Host), true
 }
 
 func deviceClaimsFromEdge(peerIP string, devInfo EdgeDeviceInfo, hasDev bool) auth.DeviceClaims {
@@ -212,20 +297,13 @@ func deviceClaimsFromEdge(peerIP string, devInfo EdgeDeviceInfo, hasDev bool) au
 	}
 }
 
-func sameOriginOrAllowedAncestor(origin string, host string, snap DNSSnapshot, route pluginRoute) bool {
+func sameOriginOrAllowedAncestor(origin string, host string, _ DNSSnapshot, route pluginRoute) bool {
 	u, err := url.Parse(origin)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
 		return false
 	}
 	if strings.EqualFold(u.Host, host) {
 		return true
-	}
-	dom := strings.ToLower(strings.TrimSpace(snap.Domain))
-	if dom != "" {
-		oh := strings.ToLower(u.Hostname())
-		if oh == dom || strings.HasSuffix(oh, "."+dom) {
-			return true
-		}
 	}
 	norm := strings.ToLower(strings.TrimRight(origin, "/"))
 	return slices.Contains(route.frameAncestors, norm)
@@ -284,9 +362,31 @@ func (l *edgeAuthLoader) handleAuthEndpoint(w http.ResponseWriter, r *http.Reque
 	case "/_fleet/auth/callback":
 		l.handleEdgeAuthCallback(w, r, st, snap, cookieDomain, devName, devInfo.CertID, hostScoped, isPlugin, route)
 		return true
+	case "/_fleet/auth/handoff":
+		l.handleEdgeAuthHandoff(w, r)
+		return true
 	default:
 		return false
 	}
+}
+
+func (l *edgeAuthLoader) handleEdgeAuthHandoff(w http.ResponseWriter, r *http.Request) {
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	if code == "" {
+		http.Error(w, "missing handoff code", http.StatusBadRequest)
+		return
+	}
+	entry, ok := l.consumeHandoff(code, time.Now().UTC())
+	if !ok {
+		http.Error(w, "invalid or expired handoff code", http.StatusForbidden)
+		return
+	}
+	if !strings.EqualFold(hostWithoutPort(r.Host), hostWithoutPort(entry.targetHost)) {
+		http.Error(w, "handoff host mismatch", http.StatusForbidden)
+		return
+	}
+	auth.WriteSessionCookie(w, entry.sealedSession, "", true, entry.ttl)
+	http.Redirect(w, r, cmp.Or(entry.returnTo, "/"), http.StatusFound)
 }
 
 func handleEdgeAuthStatus(w http.ResponseWriter, r *http.Request, st edgeAuthState, snap DNSSnapshot, devName, certID string, hostScoped bool) {
@@ -330,7 +430,14 @@ func (l *edgeAuthLoader) handleEdgeAuthLogin(w http.ResponseWriter, r *http.Requ
 	}
 	returnTo := auth.ValidateReturnTo(rawReturnTo, retDomain)
 	if !strings.EqualFold(r.Host, authHost) {
-		http.Redirect(w, r, "https://"+authHost+"/_fleet/auth/login?return_to="+url.QueryEscape(returnTo), http.StatusFound)
+		redirectURL := "https://" + authHost + "/_fleet/auth/login?return_to=" + url.QueryEscape(returnTo)
+		if p := strings.TrimSpace(r.URL.Query().Get("prompt")); p == "login" {
+			redirectURL += "&prompt=login"
+		}
+		if strings.TrimSpace(r.URL.Query().Get("max_age")) == "0" {
+			redirectURL += "&max_age=0"
+		}
+		http.Redirect(w, r, redirectURL, http.StatusFound)
 		return
 	}
 	doc, err := l.oidc.Discover(r.Context(), st.cfg.Issuer)
@@ -359,7 +466,17 @@ func (l *edgeAuthLoader) handleEdgeAuthLogin(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	cbURL := callbackURLForRequest(r, snap, isPlugin, route)
-	authURL, err := auth.BuildAuthURL(doc, st.cfg.ClientID, cbURL, stateTok, nonce, auth.PKCEChallengeS256(verifier))
+	var authOpts auth.AuthURLOpts
+	if p := strings.TrimSpace(r.URL.Query().Get("prompt")); p == "login" {
+		authOpts.Prompt = "login"
+		zero := 0
+		authOpts.MaxAge = &zero
+	}
+	if strings.TrimSpace(r.URL.Query().Get("max_age")) == "0" {
+		zero := 0
+		authOpts.MaxAge = &zero
+	}
+	authURL, err := auth.BuildAuthURLWithOpts(doc, st.cfg.ClientID, cbURL, stateTok, nonce, auth.PKCEChallengeS256(verifier), authOpts)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -410,6 +527,8 @@ func (l *edgeAuthLoader) handleEdgeAuthCallback(w http.ResponseWriter, r *http.R
 		Sub:              idClaims.Subject,
 		Email:            idClaims.Email,
 		Groups:           idClaims.Groups,
+		AMR:              append([]string(nil), idClaims.AMR...),
+		ACR:              idClaims.ACR,
 		AuthTime:         cmp.Or(idClaims.AuthTime, now.Unix()),
 		DeviceName:       devName,
 		DeviceCertID:     certID,
@@ -422,8 +541,25 @@ func (l *edgeAuthLoader) handleEdgeAuthCallback(w http.ResponseWriter, r *http.R
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	returnTo := cmp.Or(oState.ReturnTo, "/")
+	if targetHost, isHostScopedTarget := l.hostScopedPluginTarget(returnTo, snap.Domain); isHostScopedTarget && !strings.EqualFold(hostWithoutPort(r.Host), hostWithoutPort(targetHost)) {
+		handoffCode, cErr := auth.RandomURLToken(32)
+		if cErr != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		l.storeHandoff(handoffCode, edgeAuthHandoff{
+			sealedSession: sessVal,
+			targetHost:    targetHost,
+			returnTo:      returnTo,
+			ttl:           ttl,
+			expiresAt:     now.Add(oidcHandoffTTL),
+		}, now)
+		http.Redirect(w, r, "https://"+targetHost+"/_fleet/auth/handoff?code="+url.QueryEscape(handoffCode), http.StatusFound)
+		return
+	}
 	auth.WriteSessionCookie(w, sessVal, cookieDomain, hostScoped, ttl)
-	http.Redirect(w, r, cmp.Or(oState.ReturnTo, "/"), http.StatusFound)
+	http.Redirect(w, r, returnTo, http.StatusFound)
 }
 
 type edgeIdentityResult struct {
@@ -487,6 +623,8 @@ func (l *edgeAuthLoader) authenticateBrowserSession(w http.ResponseWriter, r *ht
 		Sub:             sess.Sub,
 		Email:           sess.Email,
 		Groups:          sess.Groups,
+		AMR:             append([]string(nil), sess.AMR...),
+		ACR:             sess.ACR,
 		AuthTime:        sess.AuthTime,
 		Device:          devClaims,
 		RevocationEpoch: snap.RevocationEpoch,

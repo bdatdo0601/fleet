@@ -196,12 +196,17 @@ func TestProxyDestroyFailsClosedWhenNonInteractive(t *testing.T) {
 	}
 }
 
-func TestRunLightsailStackDeployPassesSecretViaTempFile(t *testing.T) {
+func TestRunLightsailStackDeployRotatesWaitConditionAndReadsServerPubKey(t *testing.T) {
 	binDir := t.TempDir()
 	captureArgv := filepath.Join(binDir, "argv.txt")
 	captureParams := filepath.Join(binDir, "params.json")
+	captureTemplate := filepath.Join(binDir, "template.yaml")
 	captureMode := filepath.Join(binDir, "mode.txt")
 	awsShim := filepath.Join(binDir, "aws")
+	_, srvPub, err := proxy.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
 	script := `#!/bin/sh
 set -eu
 if [ "$1" = "cloudformation" ] && [ "$2" = "deploy" ]; then
@@ -213,12 +218,15 @@ if [ "$1" = "cloudformation" ] && [ "$2" = "deploy" ]; then
       stat -f '%Lp' "$p" > "` + captureMode + `" 2>/dev/null || stat -c '%a' "$p" > "` + captureMode + `"
       cp "$p" "` + captureParams + `"
     fi
+    if [ "$prev" = "--template-file" ]; then
+      cp "$a" "` + captureTemplate + `"
+    fi
     prev="$a"
   done
   exit 0
 fi
 if [ "$1" = "cloudformation" ] && [ "$2" = "describe-stacks" ]; then
-  printf '[{"OutputKey":"StaticIp","OutputValue":"203.0.113.10"}]\n'
+  printf '[{"OutputKey":"StaticIp","OutputValue":"203.0.113.10"},{"OutputKey":"ServerPublicKey","OutputValue":"{\\\"fleet-udp-proxy\\\":\\\"` + srvPub + `\\\"}"}]\n'
   exit 0
 fi
 exit 0
@@ -228,10 +236,6 @@ exit 0
 	}
 	t.Setenv("PATH", binDir+":/usr/bin:/bin")
 
-	srvPriv, _, err := proxy.GenerateKeypair()
-	if err != nil {
-		t.Fatal(err)
-	}
 	_, cliPub, err := proxy.GenerateKeypair()
 	if err != nil {
 		t.Fatal(err)
@@ -248,16 +252,13 @@ exit 0
 		PerIPRate:  proxy.DefaultPerIPRateLimit,
 		GlobalRate: proxy.DefaultGlobalRateLimit,
 		MaxMbit:    proxy.DefaultMaxMbitPerSec,
-	}, srvPriv, cliPub, &IO{Stdout: &out, Stderr: &errBuf})
+	}, cliPub, &IO{Stdout: &out, Stderr: &errBuf})
 	if err != nil || outputs["StaticIp"] != "203.0.113.10" {
 		t.Fatalf("runLightsailStackDeploy failed: outputs=%+v err=%v", outputs, err)
 	}
-	argvBytes, err := os.ReadFile(captureArgv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(argvBytes), srvPriv) {
-		t.Fatalf("ServerPrivateKey leaked into aws argv: %s", string(argvBytes))
+	gotSrvPub, err := extractServerPublicKeyOutput(outputs["ServerPublicKey"], "fleet-udp-proxy")
+	if err != nil || gotSrvPub != srvPub {
+		t.Fatalf("extractServerPublicKeyOutput = (%q, %v), want %q", gotSrvPub, err, srvPub)
 	}
 	modeBytes, err := os.ReadFile(captureMode)
 	if err != nil {
@@ -274,13 +275,23 @@ exit 0
 	if err := json.Unmarshal(paramsBytes, &params); err != nil {
 		t.Fatalf("decode params json: %v", err)
 	}
-	foundPriv := false
 	for _, p := range params {
-		if p.ParameterKey == "ServerPrivateKey" && p.ParameterValue == srvPriv {
-			foundPriv = true
+		if p.ParameterKey == "ServerPrivateKey" {
+			t.Fatalf("ServerPrivateKey must not be passed in CloudFormation params: %+v", params)
 		}
 	}
-	if !foundPriv {
-		t.Fatalf("ServerPrivateKey missing from temp params file: %+v", params)
+	tmplBytes, err := os.ReadFile(captureTemplate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := string(tmplBytes)
+	if strings.Contains(tmpl, lightsailWaitNonceToken) {
+		t.Fatalf("expected WaitCondition nonce placeholder to be replaced in rendered template")
+	}
+	if !strings.Contains(tmpl, "ProxyWaitHandle2") || !strings.Contains(tmpl, "ProxyWaitCondition2") {
+		t.Fatalf("expected rotated timestamped WaitCondition logical IDs in rendered template")
+	}
+	if strings.Contains(tmpl, "ServerPrivateKey") {
+		t.Fatalf("rendered template must not reference ServerPrivateKey")
 	}
 }

@@ -82,6 +82,7 @@ type BrowserOpenResult struct {
 type BrowserManagerOpts struct {
 	StateDir                    string
 	HomeDir                     string
+	MeshDomain                  string
 	Stderr                      io.Writer
 	FindChromeFn                func() string
 	StartProcFn                 func(bin string, args []string) (int, error)
@@ -106,6 +107,8 @@ type BrowserManager struct {
 	stderr          io.Writer
 	opts            BrowserManagerOpts
 	httpClient      *http.Client
+	meshDomain      string
+	proxy           *browserFilterProxy
 	lastReconcileAt time.Time
 	nextRetryAt     time.Time
 	failStreak      int
@@ -173,6 +176,57 @@ func NewBrowserManager(opts BrowserManagerOpts) *BrowserManager {
 		stderr:     cmp.Or(opts.Stderr, io.Discard),
 		opts:       opts,
 		httpClient: hc,
+		meshDomain: normalizeMeshDomain(opts.MeshDomain),
+	}
+}
+
+// SetMeshDomain updates the mesh domain blocked by the managed Chrome filtering proxy.
+func (m *BrowserManager) SetMeshDomain(domain string) {
+	norm := normalizeMeshDomain(domain)
+	m.mu.Lock()
+	m.meshDomain = norm
+	px := m.proxy
+	m.mu.Unlock()
+	if px != nil {
+		px.SetMeshDomain(norm)
+	}
+}
+
+func (m *BrowserManager) ensureFilterProxy() (string, error) {
+	m.mu.Lock()
+	if m.proxy != nil {
+		addr := m.proxy.Addr()
+		m.mu.Unlock()
+		return addr, nil
+	}
+	domain := m.meshDomain
+	m.mu.Unlock()
+
+	px, err := startBrowserFilterProxy(domain)
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	if m.proxy != nil {
+		addr := m.proxy.Addr()
+		m.mu.Unlock()
+		_ = px.Close()
+		return addr, nil
+	}
+	px.SetMeshDomain(m.meshDomain)
+	m.proxy = px
+	addr := px.Addr()
+	m.mu.Unlock()
+	return addr, nil
+}
+
+func (m *BrowserManager) stopFilterProxy() {
+	m.mu.Lock()
+	px := m.proxy
+	m.proxy = nil
+	m.mu.Unlock()
+	if px != nil {
+		_ = px.Close()
 	}
 }
 
@@ -330,8 +384,8 @@ func (m *BrowserManager) removeState() {
 	_ = os.Remove(paths.BrowserStatePath(m.stateDir))
 }
 
-func browserLaunchArgs(port int, profileDir string) []string {
-	return []string{
+func browserLaunchArgs(port int, profileDir, proxyAddr string) []string {
+	args := []string{
 		"--remote-debugging-address=127.0.0.1",
 		fmt.Sprintf("--remote-debugging-port=%d", port),
 		"--user-data-dir=" + profileDir,
@@ -339,6 +393,13 @@ func browserLaunchArgs(port int, profileDir string) []string {
 		"--no-default-browser-check",
 		"--no-startup-window",
 	}
+	if strings.TrimSpace(proxyAddr) != "" {
+		args = append(args,
+			"--proxy-server=http://"+strings.TrimSpace(proxyAddr),
+			"--proxy-bypass-list=<-loopback>",
+		)
+	}
+	return args
 }
 
 func (m *BrowserManager) waitForBrowserReady(ctx context.Context, cfg BrowserConfig, pid int) (BrowserStatus, error) {
@@ -443,8 +504,15 @@ func (m *BrowserManager) ensureRunning(ctx context.Context, cfg BrowserConfig, o
 	if m.findProfilePID(cfg.ProfileDir) == 0 {
 		_ = os.Remove(filepath.Join(cfg.ProfileDir, "DevToolsActivePort"))
 	}
-	pid, err := m.startProcess(chromeBin, browserLaunchArgs(cfg.Port, cfg.ProfileDir))
+	proxyAddr, err := m.ensureFilterProxy()
 	if err != nil {
+		st.State = "error"
+		st.Error = fmt.Sprintf("start browser filter proxy: %v", err)
+		return st, err
+	}
+	pid, err := m.startProcess(chromeBin, browserLaunchArgs(cfg.Port, cfg.ProfileDir, proxyAddr))
+	if err != nil {
+		m.stopFilterProxy()
 		st.State = "error"
 		st.Error = err.Error()
 		return st, err
@@ -452,6 +520,7 @@ func (m *BrowserManager) ensureRunning(ctx context.Context, cfg BrowserConfig, o
 	ready, err := m.waitForBrowserReady(ctx, cfg, pid)
 	if err != nil {
 		m.reapFailedStartup(ctx, cfg, pid)
+		m.stopFilterProxy()
 		return ready, err
 	}
 	newState := BrowserState{
@@ -562,6 +631,7 @@ func (m *BrowserManager) stopOp(ctx context.Context, disable bool) (BrowserStatu
 			_ = m.waitPIDExit(ctx, pid, time.Second)
 		}
 	}
+	m.stopFilterProxy()
 	m.mu.Lock()
 	m.removeState()
 	m.failStreak = 0

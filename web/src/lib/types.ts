@@ -380,6 +380,50 @@ export interface DeviceRecord {
   last_seen?: string;
   not_after?: string;
   client_version?: string;
+  nebula_version?: string;
+}
+
+export type RexTrustTier = 'trusted_workday' | 'standard' | 'break_glass' | 'denied';
+
+export interface RexTrustFactor {
+  label: string;
+  points: number;
+  source?: string;
+}
+
+export interface RexTrustResult {
+  score: number;
+  tier: RexTrustTier;
+  allowed: boolean;
+  max_ttl_minutes: number;
+  idle_timeout_minutes: number;
+  require_fresh_auth_sec?: number;
+  require_prompt_login?: boolean;
+  factors: RexTrustFactor[];
+  reasons?: string[];
+}
+
+export interface RexLeaseRecord {
+  id: string;
+  caller_device: string;
+  caller_ip: string;
+  caller_sub: string;
+  target_device: string;
+  auth_mode: string;
+  trust_score: number;
+  trust_tier: string;
+  trust_factors: string[];
+  created_at: string;
+  expires_at: string;
+  idle_timeout_sec: number;
+  last_activity_at: string;
+  revoked_at?: string;
+}
+
+export interface RexLeaseGrantResponse {
+  lease: RexLeaseRecord;
+  rex_url: string;
+  token?: string;
 }
 
 export interface ChatTopic {
@@ -493,20 +537,4 @@ export interface ModalOptions {
   onClose?: () => void;
 }
 
-export type {
-  BriefingDigestLink,
-  DeadEvent,
-  DeadEventsListResponse,
-  DigestPacket,
-  DigestRawEvent,
-  EventDecision,
-  EventsListResponse,
-  FleetEvent,
-  InboxQueueCounts,
-  InboxQueueItem,
-  InboxQueueResponse,
-  MuteRule,
-  PacketOpenLoop,
-  PacketSummary,
-  TriageRule,
-} from './triageTypes';
+export type * from './triageTypes';

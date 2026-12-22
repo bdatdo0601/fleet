@@ -4,6 +4,7 @@
   import ApproveMacModal from "../components/devices/ApproveMacModal.svelte";
   import ApproveMobileModal from "../components/devices/ApproveMobileModal.svelte";
   import DeviceConfigModal from "../components/devices/DeviceConfigModal.svelte";
+  import RexUnlockModal from "../components/devices/RexUnlockModal.svelte";
   import SetGroupModal from "../components/devices/SetGroupModal.svelte";
   import SetTagsModal from "../components/devices/SetTagsModal.svelte";
   import Section from "../components/Section.svelte";
@@ -18,7 +19,7 @@
   import { api, createAbortScope, daysUntil, relTime, shortDate } from "../lib/api";
   import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
-  import type { DeviceRecord, NavContext } from "../lib/types";
+  import type { DeviceRecord, NavContext, RexLeaseRecord } from "../lib/types";
   import {
     TABLE_CLS,
     TABLE_TD_CLS,
@@ -40,6 +41,7 @@
   let query = $state("");
   let allDevices = $state<DeviceRecord[]>([]);
   let revocations = $state<RevocationRecord[]>([]);
+  let rexLeases = $state<RexLeaseRecord[]>([]);
   let caId = $state("");
   let loadedOnce = $state(false);
   let loading = $state(true);
@@ -48,6 +50,18 @@
   const ov = $derived(appStore.overview);
   const expectedVer = $derived(expectedClientVersion(ov));
   const filteredDevices = $derived(filterDevices(allDevices, statusFilter, query));
+
+  const rexLeaseByTarget = $derived.by(() => {
+    const map = new Map<string, RexLeaseRecord>();
+
+    for (const lease of rexLeases) {
+      if (!(lease.revoked_at || map.has(lease.target_device))) {
+        map.set(lease.target_device, lease);
+      }
+    }
+
+    return map;
+  });
 
   const statusChips: readonly { id: "all" | "active" | "revoked"; label: string }[] = [
     { id: "all", label: "All" },
@@ -63,19 +77,36 @@
     }
   }
 
+  async function loadRexLeases(signal: AbortSignal) {
+    try {
+      const data = await api<{ leases?: RexLeaseRecord[] }>("GET", "/v1/rex/leases", undefined, {
+        signal,
+      });
+
+      return data.leases || [];
+    } catch (err) {
+      if ((err instanceof Error && err.name === "AbortError") || signal.aborted) {
+        throw err;
+      }
+
+      return [];
+    }
+  }
+
   async function loadDevicesData(signal: AbortSignal) {
     loading = !loadedOnce;
 
     loadError = "";
 
     try {
-      const [devData, revData] = await Promise.all([
+      const [devData, revData, leaseList] = await Promise.all([
         api<{ devices?: DeviceRecord[]; ca_id?: string }>("GET", "/v1/devices", undefined, {
           signal,
         }),
         api<{ revocations?: RevocationRecord[] }>("GET", "/v1/revocations", undefined, {
           signal,
         }),
+        loadRexLeases(signal),
       ]);
 
       if (signal.aborted) {
@@ -89,6 +120,7 @@
         revData.revocations || [],
         (r) => `${r.fingerprint}:${r.name}`,
       );
+      rexLeases = reconcileKeyedArray(rexLeases, leaseList, (l) => l.id);
       loadedOnce = true;
       loadError = "";
       loading = false;
@@ -133,7 +165,37 @@
   }
 
   function openSetGroup(dev: DeviceRecord) {
-    appStore.openModal(`Group / Renew: ${dev.name}`, SetGroupModal, { dev, onDone: doRefresh });
+    appStore.openModal(`Group / Renew: ${dev.name}`, SetGroupModal, {
+      dev,
+      initialMode: "group",
+      onDone: doRefresh,
+    });
+  }
+
+  function openRenewCert(dev: DeviceRecord) {
+    appStore.openModal(`Renew Cert: ${dev.name}`, SetGroupModal, {
+      dev,
+      initialMode: "renew",
+      onDone: doRefresh,
+    });
+  }
+
+  function openRexUnlock(dev: DeviceRecord, activeLease: RexLeaseRecord | null) {
+    appStore.openModal(`Rex Access: ${dev.name}`, RexUnlockModal, {
+      dev,
+      activeLease,
+      onDone: doRefresh,
+    });
+  }
+
+  async function handleLockRex(dev: DeviceRecord, lease: RexLeaseRecord) {
+    try {
+      await api("DELETE", `/v1/rex/leases/${encodeURIComponent(lease.id)}`);
+      appStore.toast(`Locked Rex on ${dev.name}`, "ok");
+      doRefresh();
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : String(err), "error");
+    }
   }
 
   function openSetTags(dev: DeviceRecord) {
@@ -264,6 +326,8 @@
               {@const revoked = Boolean(d.revoked_at)}
               {@const remDays = daysUntil(d.not_after)}
               {@const canMutate = d.kind !== "lighthouse" && !revoked}
+              {@const supportsRex = !revoked && (d.kind === "mac" || d.kind === "lighthouse")}
+              {@const activeLease = supportsRex ? (rexLeaseByTarget.get(d.name) ?? null) : null}
               {@const hasActions = d.kind !== "mobile" || canMutate}
               <tr class={TABLE_TR_CLS}>
                 <td data-label="Device" class={tdPrimaryCls}>
@@ -289,12 +353,19 @@
                   <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                     <Badge
                       text={d.group || "-"}
-                      variant={d.group === "admin" || d.group === "lighthouse" ? "info" : "neutral"}
+                      variant={d.group === "admin" || d.group === "lighthouse" || d.group === "workstation" || d.group === "mobile-admin" ? "info" : "neutral"}
                     />
                     <Badge
                       text={d.profile || "personal"}
                       variant={d.profile === "work" ? "warn" : "ok"}
                     />
+                    {#if activeLease}
+                      <Badge
+                        text="rex unlocked"
+                        variant="ok"
+                        title={`Score ${activeLease.trust_score} · expires ${activeLease.expires_at}`}
+                      />
+                    {/if}
                     {#each d.tags || [] as tag (tag)}
                       <Badge text={`#${tag}`} variant="neutral" />
                     {/each}
@@ -321,6 +392,9 @@
                     {" "}
                     <Badge text="outdated" variant="warn" />
                   {/if}
+                  {#if d.nebula_version}
+                    <div class="font-mono text-[11px] text-text-soft">nebula {d.nebula_version}</div>
+                  {/if}
                 </td>
 
                 <td
@@ -344,6 +418,25 @@
                         </button>
                       {/if}
                     {/if}
+                    {#if supportsRex}
+                      {#if activeLease}
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-danger"
+                          onclick={() => void handleLockRex(d, activeLease)}
+                        >
+                          Lock Rex
+                        </button>
+                      {:else}
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onclick={() => openRexUnlock(d, null)}
+                        >
+                          Unlock Rex
+                        </button>
+                      {/if}
+                    {/if}
                     {#if canMutate}
                       <button
                         type="button"
@@ -352,8 +445,11 @@
                       >
                         {(d.profile || "personal") === "work" ? "Set Personal" : "Set Work"}
                       </button>
+                      <button type="button" class="btn btn-sm" onclick={() => openRenewCert(d)}>
+                        Renew Cert
+                      </button>
                       <button type="button" class="btn btn-sm" onclick={() => openSetGroup(d)}>
-                        Group / Renew
+                        Set Group
                       </button>
                       <button
                         type="button"

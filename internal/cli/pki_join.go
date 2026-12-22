@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/codes"
 	"github.com/bdatdo0601/fleet/internal/core"
@@ -54,14 +55,17 @@ func finishJoin(cio *IO, keyPath, pubPath, pubkey string) error {
 		return err
 	}
 	var resp struct {
-		Name   string `json:"name"`
-		IP     string `json:"ip"`
-		Kind   string `json:"kind"`
-		CA     string `json:"ca"`
-		Cert   string `json:"cert"`
-		Config string `json:"config"`
-		API    string `json:"api"`
-		CAID   string `json:"ca_id"`
+		Name      string `json:"name"`
+		IP        string `json:"ip"`
+		Kind      string `json:"kind"`
+		CA        string `json:"ca"`
+		Cert      string `json:"cert"`
+		Config    string `json:"config"`
+		API       string `json:"api"`
+		CAID      string `json:"ca_id"`
+		DNSDomain string `json:"dns_domain"`
+		HubPub    string `json:"hub_pub"`
+		Sig       string `json:"sig"`
 	}
 	if err := codes.Decode(codes.Response, pasted, &resp); err != nil {
 		return err
@@ -85,8 +89,9 @@ func finishJoin(cio *IO, keyPath, pubPath, pubkey string) error {
 	}
 	// The response is pasted through an untrusted channel. Root `fleet sync` later talks to this URL,
 	// so a forged block must not be able to point this Mac at an attacker-controlled API.
-	if want := paths.MeshAPIURL(); resp.API != want {
-		return fmt.Errorf("that response names API %q; a fleet join response must use %s (the block may have been tampered with)", resp.API, want)
+	dnsDomain, err := verifyJoinAPIURL(resp.Name, resp.IP, resp.API, resp.DNSDomain, resp.CAID, resp.HubPub, resp.Sig)
+	if err != nil {
+		return err
 	}
 	caInfo, err := pki.Info(resp.CA)
 	if err != nil {
@@ -109,12 +114,17 @@ func finishJoin(cio *IO, keyPath, pubPath, pubkey string) error {
 	if err := validateJoinNebulaConfig(paths.NebulaEtc(), resp.CA, resp.Cert, keyStr, resp.Config); err != nil {
 		return fmt.Errorf("invalid nebula config in join response: %w", err)
 	}
-	if err := installNodeFiles(&keyStr, resp.CA, resp.Cert, resp.Config, client.NodeConfig{
+	if err := installNodeFilesWithPub(&keyStr, pubkey, resp.CA, resp.Cert, resp.Config, client.NodeConfig{
 		Name:  resp.Name,
 		API:   resp.API,
 		Owner: currentUsername(),
 	}); err != nil {
 		return err
+	}
+	if dnsDomain != "" {
+		if _, _, rErr := system.SyncLocalResolver(dnsDomain, paths.LighthouseIP); rErr != nil {
+			cio.printf("warning: configure split-DNS resolver for %s: %v\n", dnsDomain, rErr)
+		}
 	}
 	if _, err := activateNodeRuntime(cio, "", "", "", false); err != nil {
 		return err
@@ -124,6 +134,30 @@ func finishJoin(cio *IO, keyPath, pubPath, pubkey string) error {
 	cio.checkLighthouse()
 	cio.printf("\nJoined. Config and revocations now sync automatically (push + periodic fallback).\n")
 	return nil
+}
+
+func verifyJoinAPIURL(name, ip, api, rawDomain, caID, hubPubB64, sig string) (string, error) {
+	dnsDomain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawDomain), "."))
+	if api == paths.MeshAPIURL() {
+		return dnsDomain, nil
+	}
+	if dnsDomain != "" && strings.TrimSpace(hubPubB64) != "" && strings.TrimSpace(sig) != "" && api == "https://"+dnsDomain {
+		hubPub, err := auth.DecodePublicKeyBase64(hubPubB64)
+		if err != nil {
+			return "", fmt.Errorf("invalid hub_pub in join response: %w", err)
+		}
+		if err := auth.VerifyJoinEnvelope(hubPub, auth.JoinEnvelope{
+			Name:      name,
+			IP:        ip,
+			API:       api,
+			DNSDomain: rawDomain,
+			CAID:      caID,
+		}, sig); err != nil {
+			return "", fmt.Errorf("join response signature verification failed: %w", err)
+		}
+		return dnsDomain, nil
+	}
+	return "", fmt.Errorf("that response names API %q; a fleet join response must use %s or a signed https://<dns_domain> (the block may have been tampered with)", api, paths.MeshAPIURL())
 }
 
 func cmdJoin(args []string, cio *IO) error {

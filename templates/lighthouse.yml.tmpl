@@ -22,19 +22,19 @@ punchy:
   respond: true
 
 relay:
-  am_relay: true # peers that can't hole-punch relay through here (still end-to-end encrypted)
-  use_relays: true
+  am_relay: @RELAY_AM@ # peers that can't hole-punch relay through here (still end-to-end encrypted)
+  use_relays: @RELAY_USE@
 
 tun:
   disabled: false
   # dev omitted: macOS picks a free utunN
-  drop_local_broadcast: false
-  drop_multicast: false
+  drop_local_broadcast: true
+  drop_multicast: true
   mtu: 1300
 
 tunnels:
   drop_inactive: true
-  inactivity_timeout: 12h
+  inactivity_timeout: 15m
 
 logging:
   level: info
@@ -48,27 +48,6 @@ firewall:
     udp_timeout: 3m
     default_timeout: 10m
   outbound:
-    - port: any
-      proto: any
-      host: any
+@LIGHTHOUSE_OUTBOUND@
   inbound:
-    - proto: icmp
-      host: any
-    - port: 22 # SSH
-      proto: tcp
-      group: admin
-    - port: 5900 # Screen Sharing (only listens if enabled in System Settings)
-      proto: tcp
-      group: admin
-    - port: @API_PORT@ # fleet API: sync for every device, admin calls checked by the API
-      proto: tcp
-      host: any
-    - port: 443 # fleet HTTPS edge proxy (mesh-only TCP; router only forwards UDP 443)
-      proto: tcp
-      host: any
-    - port: 53 # fleet private mesh DNS
-      proto: udp
-      host: any
-    - port: 53 # fleet private mesh DNS over TCP
-      proto: tcp
-      host: any
+@INBOUND_RULES@

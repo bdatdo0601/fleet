@@ -166,11 +166,6 @@ func (p *cachedRecordProvider) runEdgeEventsOnce(ctx context.Context) error {
 		req.Header.Set(HeaderEdgeToken, tok)
 		req.Header.Set(HeaderClientIP, "127.0.0.1")
 	}
-	if p.loadAdminToken != nil {
-		if adminTok := p.loadAdminToken(); adminTok != "" {
-			req.Header.Set("X-Fleet-Admin-Token", adminTok)
-		}
-	}
 	streamClient := &http.Client{}
 	defer streamClient.CloseIdleConnections()
 	resp, err := streamClient.Do(req)

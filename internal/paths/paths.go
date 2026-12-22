@@ -20,7 +20,9 @@ const (
 	MeshPrefix   = 16
 	LighthouseIP = "10.213.0.1"
 
-	MobileCertHours           = 8760  // phones/tablets: 1 year, re-sign with `fleet set`
+	MobileCertHours           = 8760  // phones/tablets: 1 year default until KMP auto-renewal
+	MinMobileCertHours        = 720   // minimum configurable mobile cert lifetime (30 days)
+	MacCertHours              = 2160  // workstation Macs: 90 days (auto-renewed via fleet sync)
 	CAHours                   = 43800 // 5 years
 	AgentActiveSeconds        = 900
 	AgentIdleActiveSeconds    = 3600
@@ -44,9 +46,20 @@ const (
 	ProxyLabel              = LabelPrefix + ".proxy"
 	NebulaLabel             = LabelPrefix + ".nebula"
 
-	DefaultAssistantUser   = "fleet-assistant"
-	DefaultAssistantGroup  = "fleet-assistant"
-	DefaultAssistantRunDir = "/var/run/fleet-assistant"
+	DefaultAssistantUser      = "fleet-assistant"
+	DefaultAssistantGroup     = "fleet-assistant"
+	DefaultAssistantRunDir    = "/var/run/fleet-assistant"
+	DefaultHubUser            = "_fleet-hub"
+	DefaultHubGroup           = "_fleet-hub"
+	DefaultHubStateDir        = "/var/lib/fleet-hub"
+	DefaultHubRunDir          = "/var/run/fleet-hub"
+	DefaultPluginsUser        = "_fleet-plugins"
+	DefaultPluginsGroup       = "_fleet-plugins"
+	DefaultPluginsStateDir    = "/var/lib/fleet-plugins"
+	DefaultEdgeDir            = "/etc/fleet/edge"
+	DefaultNodePolicyPath     = "/etc/fleet/node-policy.json"
+	DefaultHubIdentityPubPath = "/etc/fleet/hub-identity.pub"
+	HubSocketName             = "hub.sock"
 
 	SyncIntervalSeconds           = 300
 	LighthouseSyncIntervalSeconds = 60
@@ -85,11 +98,16 @@ const (
 )
 
 var (
-	Groups      = []string{"admin", "managed"}
+	Groups      = []string{"workstation", "mobile-admin", "mobile-watch", "admin", "managed"}
 	Profiles    = []string{"personal", "work"}
 	Harnesses   = []string{"claude", "codex", "antigravity"}
 	NamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 )
+
+// ReserveRexPrefix reports whether name collides with the reserved rex- subdomain namespace.
+func ReserveRexPrefix(name string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), "rex-")
+}
 
 func envPort(key string, def int) int {
 	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {

@@ -23,13 +23,21 @@
     replace = $bindable(),
     passphrase = $bindable(),
     namePlaceholder = 'e.g. office',
-    groupOptions = ['managed', 'admin'],
+    groupOptions = ['workstation', 'mobile-admin', 'mobile-watch', 'managed', 'admin'],
     submitLabel,
     submitting,
     onsubmit,
     beforeIdentity,
     afterIdentity,
   }: Props = $props();
+
+  function formatGroupLabel(opt: string) {
+    if (opt === 'admin' || opt === 'managed') {
+      return `${opt} (legacy)`;
+    }
+
+    return opt;
+  }
 </script>
 
 <form class="grid gap-3 min-w-0" {onsubmit}>
@@ -47,7 +55,7 @@
       {#snippet children(id)}
         <select {id} bind:value={group}>
           {#each groupOptions as opt (opt)}
-            <option value={opt}>{opt}</option>
+            <option value={opt}>{formatGroupLabel(opt)}</option>
           {/each}
         </select>
       {/snippet}

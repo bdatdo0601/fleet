@@ -25,8 +25,12 @@ const (
 	EdgeExposureMeshOnly = "mesh_only"
 	// EdgeExposureAdminOnly restricts the plugin subdomain to loopback and active admin mesh peers.
 	EdgeExposureAdminOnly = "admin_only"
-	defaultEdgeExposure   = EdgeExposureMeshOnly
+	defaultEdgeExposure   = EdgeExposureAdminOnly
 	defaultSecretsVault   = "FleetAgent"
+	// PluginRunAsPlugins runs the plugin daemon under the unprivileged _fleet-plugins user (default).
+	PluginRunAsPlugins = "plugins"
+	// PluginRunAsOwner opts a macOS TCC/Aqua plugin into running under the logged-in owner user.
+	PluginRunAsOwner      = "owner"
 	defaultAWSRegion      = "us-east-1"
 	maxPluginSkillBytes   = 512 * 1024
 	maxPluginSkillFiles   = 64
@@ -238,6 +242,7 @@ type Manifest struct {
 	Description   string               `json:"description,omitempty"`
 	Source        string               `json:"source,omitempty"`
 	AutoUpdate    *bool                `json:"auto_update,omitempty"`
+	RunAs         string               `json:"run_as,omitempty"`
 	Capabilities  []string             `json:"capabilities,omitempty"`
 	Service       *ServiceConfig       `json:"service,omitempty"`
 	Secrets       *SecretsConfig       `json:"secrets,omitempty"`
