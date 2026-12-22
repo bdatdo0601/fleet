@@ -67,7 +67,7 @@ const SAMPLE_SUGGESTIONS: BriefingLinkSuggestion[] = [
 ];
 
 describe('BriefingTracksSection', () => {
-  it('renders collapsed live track status pills and accepts/dismisses link suggestions', async () => {
+  it('accepts and dismisses link suggestions alongside expanded tracks', async () => {
     const called: string[] = [];
     const onChanged = vi.fn();
 
@@ -89,12 +89,11 @@ describe('BriefingTracksSection', () => {
         briefingId: 'br-100',
         tracks: SAMPLE_TRACKS,
         suggestedLinks: SAMPLE_SUGGESTIONS,
-        mode: 'collapsed',
         onChanged,
       },
     });
 
-    expect(screen.getByText('Session feature-x · waiting')).toBeTruthy();
+    expect(screen.getByText('Session feature-x')).toBeTruthy();
     expect(screen.getByText('PR #261')).toBeTruthy();
 
     await fireEvent.click(screen.getByText('Link to "Deploy fix for Slack thread" (72%)'));
@@ -122,7 +121,6 @@ describe('BriefingTracksSection', () => {
         briefingId: 'br-100',
         tracks: SAMPLE_TRACKS,
         suggestedLinks: [],
-        mode: 'expanded',
         onChanged,
       },
     });
@@ -150,7 +148,6 @@ describe('BriefingTracksSection', () => {
         briefingId: 'br-100',
         tracks: [SAMPLE_TRACKS[0]],
         suggestedLinks: [],
-        mode: 'expanded',
       },
     });
 
