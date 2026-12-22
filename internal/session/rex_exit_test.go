@@ -107,14 +107,25 @@ func TestRunRexWrapperWithExitSuppressesOnFleetKillAndRestart(t *testing.T) {
 	t.Run("fleet_kill_marker_suppresses_onExit", func(t *testing.T) {
 		binDir := setupFakeCodexEnv(t)
 		fleetKillPath := filepath.Join(rexStateDir(HarnessCodex), "kill-me.fleet-kill")
+		pidFile := filepath.Join(rexStateDir(HarnessCodex), "kill-me.pid")
 		writeFakeCodexScript(t, binDir, `
 if [ "$1" = "--help" ]; then exit 0; fi
 printf '{"id":"`+threadID+`","directory":"/tmp","pid":"%s","policy":"auto","started":1}\n' "$$" > "$FLEET_SESSION_STATE_FILE"
 while [ ! -f "`+fleetKillPath+`" ]; do sleep 0.02; done
 exit 0
 `)
+		// Wait for the wrapper to finish cleanup before returning so removeRexStartupFiles
+		// does not race ahead of the child observing .fleet-kill.
+		rexScript := `#!/bin/sh
+i=0
+while [ -f "` + pidFile + `" ] && [ "$i" -lt 200 ]; do
+  sleep 0.01
+  i=$((i + 1))
+done
+exit 0
+`
 		rexBin := filepath.Join(binDir, "rex")
-		if err := os.WriteFile(rexBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		if err := os.WriteFile(rexBin, []byte(rexScript), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		spec, err := GetSpec(HarnessCodex)
