@@ -1256,3 +1256,38 @@ func TestMCPStdioEnvFilterSetpgidAndBoundedLine(t *testing.T) {
 		t.Fatal("expected readBoundedStdioLine to reject oversized stdio message")
 	}
 }
+
+func TestDurableReplaySanitizesInvalidToolCallArgs(t *testing.T) {
+	t.Parallel()
+	calls := assistantCallsStepPayload{
+		Content: "calling tool",
+		ToolCalls: []ToolCall{
+			{ID: "c1", Type: "function", Function: ToolCallFunction{Name: reportTriageEvidenceToolName, Arguments: `{"findings":[{"briefing_id":"br-1","trace_key":"deadbeef`}},
+			{ID: "c2", Type: "function", Function: ToolCallFunction{Name: "vault_read", Arguments: `{"path":"ok.md"}`}},
+		},
+	}
+	results := map[string]toolResultStepPayload{
+		"c1": {Content: `{"error":"invalid arguments JSON"}`},
+		"c2": {Content: `{"ok":true}`},
+	}
+
+	var completeOut reconstructedRun
+	if !appendCompleteRoundReplay(&completeOut, 1, calls, results) {
+		t.Fatal("expected appendCompleteRoundReplay to succeed")
+	}
+	if got := completeOut.Msgs[0].ToolCalls[0].Function.Arguments; got != "{}" {
+		t.Fatalf("expected complete replay invalid args sanitized to '{}', got %q", got)
+	}
+	if got := completeOut.Msgs[0].ToolCalls[1].Function.Arguments; got != `{"path":"ok.md"}` {
+		t.Fatalf("expected complete replay valid args preserved, got %q", got)
+	}
+
+	var siblingOut reconstructedRun
+	appendPartialRoundReplay(&siblingOut, 1, calls, results, "c2")
+	if len(siblingOut.Msgs) == 0 || len(siblingOut.Msgs[0].ToolCalls) != 1 {
+		t.Fatalf("expected 1 sibling tool call replayed, got %+v", siblingOut.Msgs)
+	}
+	if got := siblingOut.Msgs[0].ToolCalls[0].Function.Arguments; got != "{}" {
+		t.Fatalf("expected sibling replay invalid args sanitized to '{}', got %q", got)
+	}
+}

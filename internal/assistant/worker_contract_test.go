@@ -227,10 +227,10 @@ func TestWorkerContractRepairNudgePartialRetryAndEvidenceEmission(t *testing.T) 
 		case 2:
 			writeStop("Stopped prematurely before reporting br-w2")
 		case 3:
-			// Verify repair nudge was injected!
+			// Verify repair nudge names missing briefing_id and report_triage_evidence fields (not legacy digest_id).
 			last := fmt.Sprint(body.Messages[len(body.Messages)-1]["content"])
-			if !strings.Contains(last, "br-w2") {
-				t.Errorf("expected repair nudge naming missing briefing br-w2, got %q", last)
+			if !strings.Contains(last, "br-w2") || !strings.Contains(last, "briefing_id") || !strings.Contains(last, "resolve_briefing") || strings.Contains(last, "digest_id") {
+				t.Errorf("expected report_triage_evidence repair nudge naming br-w2, briefing_id, and resolve_briefing (no digest_id), got %q", last)
 			}
 			writeToolCall("c2", `{"findings":[{"briefing_id":"br-w2","headline":"Confirm Taiwan trip destination folder","facts":["Awaiting user choice"],"recommended_outcome":"needs_input"}]}`)
 		default:
@@ -739,5 +739,149 @@ func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
 	if !strings.Contains(withoutReason, "fleet.list_agents, mcp.slacker.read_messages") ||
 		!strings.Contains(withoutReason, "briefing_recheck") {
 		t.Fatalf("unexpected summarizeCodeExecIntent without reason: %q", withoutReason)
+	}
+}
+
+func TestWorkerTruncatedToolCallSanitizedOnRetry(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "assistant.db")
+	cfgPath := filepath.Join(dir, "assistant.json")
+	vaultDir := filepath.Join(dir, "vault")
+
+	var llmCalls atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := llmCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+
+		writeToolCall := func(callID, args, finishReason string) {
+			chunk := map[string]any{
+				"choices": []map[string]any{{
+					"delta": map[string]any{
+						"tool_calls": []map[string]any{{
+							"index": 0,
+							"id":    callID,
+							"type":  "function",
+							"function": map[string]any{
+								"name":      reportTriageEvidenceToolName,
+								"arguments": args,
+							},
+						}},
+					},
+				}},
+			}
+			b, _ := json.Marshal(chunk)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"finish_reason\":%q,\"delta\":{}}]}\n\n", finishReason)
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+
+		switch n {
+		case 1:
+			truncated := `{"findings":[{"briefing_id":"br-trunc","headline":"PR merged","trace_key":"agent:laptop:antigravity:e60e88c1-d3b:` + strings.Repeat("a1b2c3d4", 32)
+			writeToolCall("c_trunc", truncated, "length")
+		case 2:
+			var sawSanitizedAssistant, sawMaxTokensErr bool
+			for _, m := range body.Messages {
+				role, _ := m["role"].(string)
+				if role == "assistant" {
+					if tcs, ok := m["tool_calls"].([]any); ok && len(tcs) > 0 {
+						tc, _ := tcs[0].(map[string]any)
+						fn, _ := tc["function"].(map[string]any)
+						args, _ := fn["arguments"].(string)
+						if args == "{}" && json.Valid([]byte(args)) {
+							sawSanitizedAssistant = true
+						} else {
+							t.Errorf("expected sanitized '{}' tool_calls arguments in round 2 history, got %q", args)
+						}
+					}
+				}
+				if role == "tool" {
+					content, _ := m["content"].(string)
+					if strings.Contains(content, "max_tokens") {
+						sawMaxTokensErr = true
+					}
+				}
+			}
+			if !sawSanitizedAssistant {
+				t.Errorf("expected sanitized assistant tool call in round 2 request: %+v", body.Messages)
+			}
+			if !sawMaxTokensErr {
+				t.Errorf("expected max_tokens truncation error in round 2 tool result: %+v", body.Messages)
+			}
+			writeToolCall("c_retry", `{"findings":[{"briefing_id":"br-trunc","headline":"PR merged cleanly","facts":["Verified merge"],"resolved_evidence":"PR #292 merged","recommended_outcome":"resolve_briefing"}]}`, "tool_calls")
+		default:
+			chunk := map[string]any{
+				"choices": []map[string]any{{"delta": map[string]any{"content": "Done"}}},
+			}
+			b, _ := json.Marshal(chunk)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer mockLLM.Close()
+
+	eng, err := Open(dbPath, cfgPath, vaultDir, &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test"
+	cfg.Routing.Mode = RoutingModeOff
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	const canonicalTrace = "agent:laptop:antigravity:e60e88c1-d3b"
+	base := time.Date(2026, 12, 22, 19, 56, 0, 0, time.UTC)
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-trunc",
+		ChannelID: "general",
+		TraceKey:  canonicalTrace,
+		Category:  "github",
+		Subject:   "bdatdo0601/fleet",
+		Headline:  "PR #292 open",
+		Severity:  "info",
+		State:     BriefingStateWatching,
+		Urgency:   "action",
+		Trusted:   true,
+		CreatedAt: formatTimerUTC(base),
+		UpdatedAt: formatTimerUTC(base),
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := eng.store.ListLiveBriefingItems("")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("expected 1 live item, got %+v err=%v", items, err)
+	}
+	if _, err := eng.EnqueueBriefingWorkerJob(t.Context(), items, briefingRecheckSource, "test truncation retry"); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := eng.store.ClaimNextInboxWithLimits(nil, true)
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimNextInboxWithLimits failed: %v", err)
+	}
+	if err := eng.processInboxEvent(t.Context(), *claimed); err != nil {
+		t.Fatalf("expected retry after truncation to succeed, got %v", err)
+	}
+
+	digests, err := eng.store.ListDigestPacketsPage(DigestListOptions{Limit: 10})
+	if err != nil || len(digests.Items) == 0 {
+		t.Fatalf("expected triage.research_finding packet, got %+v err=%v", digests, err)
+	}
+	if digests.Items[0].TraceKey != canonicalTrace {
+		t.Fatalf("expected canonical trace_key %q, got %q", canonicalTrace, digests.Items[0].TraceKey)
+	}
+	if len(digests.Items[0].RawEvents) == 0 || digests.Items[0].RawEvents[0].EventType != "triage.research_finding" {
+		t.Fatalf("expected triage.research_finding raw event, got %+v", digests.Items[0].RawEvents)
 	}
 }

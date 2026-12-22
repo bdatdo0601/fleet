@@ -201,6 +201,12 @@ describe('ChatBriefingDrawer', () => {
     await screen.findByText('Figma link shared for mobile spacing tweaks.');
     expect(screen.queryByRole('button', { name: 'Thread' })).toBeNull();
     expect(screen.queryByText('Full Slack message: Need sign-off before freeze.')).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(onBadgeChange).toHaveBeenCalledWith({ count: 4, actionCount: 2 });
+
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Alice asked for approval on deploy PR in #eng' })
+    );
     const slackAppLink = screen.getByRole('link', { name: /^Slack #eng$/ });
     expect(slackAppLink.getAttribute('href')).toBe('slack://channel?team=T1&id=C9');
     expect(slackAppLink.getAttribute('target')).toBeNull();
@@ -209,11 +215,6 @@ describe('ChatBriefingDrawer', () => {
     expect(slackWebLink.getAttribute('href')).toBe('https://acme.slack.com/archives/C9/p1');
     expect(slackWebLink.getAttribute('target')).toBe('_blank');
     expect(slackWebLink.getAttribute('rel')).toBe('noopener noreferrer');
-    expect(onBadgeChange).toHaveBeenCalledWith({ count: 4, actionCount: 2 });
-
-    await fireEvent.click(
-      screen.getByRole('button', { name: 'Alice asked for approval on deploy PR in #eng' })
-    );
     await screen.findByText('Full Slack message: Need sign-off before freeze.');
     await screen.findByText('Reply in thread or approve rollout');
     await screen.findByText(/recheck 45m/);
@@ -344,6 +345,12 @@ describe('ChatBriefingDrawer', () => {
       },
     });
 
+    const headline = await screen.findByText('PR #217 needs review');
+    expect(screen.queryByRole('button', { name: /\$pr-217-ci/ })).toBeNull();
+    expect(screen.queryByText('ci-runner')).toBeNull();
+    expect(screen.getByText('2 topics')).toBeTruthy();
+    expect(screen.getByText('2 sessions')).toBeTruthy();
+    await fireEvent.click(headline);
     const chip = await screen.findByRole('button', { name: /\$pr-217-ci/ });
     const closedChip = screen.getByRole('button', { name: /\$pr-217-old/ });
     expect(closedChip.textContent).toContain('done');
@@ -356,7 +363,6 @@ describe('ChatBriefingDrawer', () => {
     await fireEvent.click(chip);
     expect(onFocusTopic).toHaveBeenCalledWith('top-linked-a', 'work');
 
-    await fireEvent.click(screen.getByText('PR #217 needs review'));
     const newThreadBtn = await screen.findByRole('button', { name: 'New thread' });
     await fireEvent.click(newThreadBtn);
 
@@ -1217,7 +1223,11 @@ describe('ChatBriefingDrawer', () => {
 
     render(ChatBriefingDrawer, { props: { active: true } });
 
-    await screen.findByText('PR #274 · waiting');
+    await screen.findByText('8 events');
+    expect(screen.getByText('2 tracks')).toBeTruthy();
+    expect(screen.getByText('3 links')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText('PR #274 · waiting')).toBeNull();
     expect(screen.queryByRole('button', { name: '+ Session' })).toBeNull();
 
     await fireEvent.click(

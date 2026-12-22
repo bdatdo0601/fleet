@@ -1,6 +1,7 @@
 <script lang="ts">
   import { relTime } from "../../lib/api";
   import type { BriefingItem } from "../../lib/chat/briefingGroups";
+  import { groupBriefingLinks } from "../../lib/chat/briefingLinks";
   import {
     briefingSummaryAddsDetail,
     briefLineForItem,
@@ -96,7 +97,7 @@
   {#if item.external_links && item.external_links.length > 0}
     <section class={sectionCls}>
       <h4 class={headingCls}>Links</h4>
-      <BriefingLinkGroups links={item.external_links} />
+      <BriefingLinkGroups groups={groupBriefingLinks(item.external_links)} />
     </section>
   {/if}
 

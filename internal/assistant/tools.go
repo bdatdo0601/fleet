@@ -199,6 +199,7 @@ type toolExecContext struct {
 	RunID              string
 	RunRound           int
 	ParentCallID       string
+	TurnFinishReason   string
 	Config             Config
 	BypassHITL         bool
 	DisableHostTools   bool
@@ -360,10 +361,34 @@ func intArg(m map[string]any, key string, defVal int) int {
 	}
 }
 
+func sanitizeToolCallArgsForHistory(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !json.Valid([]byte(trimmed)) {
+		return "{}"
+	}
+	return raw
+}
+
+func sanitizeToolCallsForHistory(calls []ToolCall, roundNum int) []ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	out := make([]ToolCall, len(calls))
+	for i, tc := range calls {
+		tc.ID = effectiveToolCallID(roundNum, i, tc.ID)
+		tc.Function.Arguments = sanitizeToolCallArgsForHistory(tc.Function.Arguments)
+		out[i] = tc
+	}
+	return out
+}
+
 func (e *Engine) executeTool(ctx context.Context, tc ToolCall, tctx *toolExecContext) (string, error) {
 	args, err := decodeToolArgs(tc.Function.Arguments)
 	if err != nil {
-		return "", fmt.Errorf("invalid arguments JSON: %w", err)
+		if tctx != nil && strings.EqualFold(strings.TrimSpace(tctx.TurnFinishReason), "length") {
+			return "", fmt.Errorf("invalid arguments JSON (output truncated at max_tokens): %w; retry the tool call with shorter, valid JSON arguments", err)
+		}
+		return "", fmt.Errorf("invalid arguments JSON: %w; retry the tool call with compact, valid JSON arguments", err)
 	}
 	res, err := e.dispatchTool(ctx, tc.Function.Name, args, tc.Function.Arguments, tctx)
 	if err != nil {

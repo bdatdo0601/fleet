@@ -453,10 +453,11 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 			}
 			return err
 		}
+		tctx.TurnFinishReason = turn.FinishReason
 		ts.notes = e.recordTurnRoundBoundary(ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.opts.EventID, roundNum, turn.Content, ts.notes)
 		ts.lastUIToolRoundText = nextUIToolRoundText(turn, ts.lastUIToolRoundText)
 		e.checkpointRoundIntents(ts.run, roundNum, ts.model, ts.opts.TopicID, turn, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
-		ts.msgs = append(ts.msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: turn.ToolCalls})
+		ts.msgs = append(ts.msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: sanitizeToolCallsForHistory(turn.ToolCalls, roundNum)})
 		toolMsgs, batchSteps, aprErr, batchErr := e.executeToolBatch(ctx, ts.ch.ID, ts.opts.TopicID, ts.model, roundNum, turn.ToolCalls, tctx)
 		ts.steps = append(ts.steps, batchSteps...)
 		if done, hErr := e.handleTurnBatchError(ts, batchErr); done {

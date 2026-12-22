@@ -14,12 +14,11 @@
   interface Props {
     item: BriefingItem;
     busy?: boolean;
-    showAttach?: boolean;
     onFocusTopic?: (topicID: string, channelID?: string) => Promise<void> | void;
     onChanged?: () => Promise<void> | void;
   }
 
-  let { item, busy = false, showAttach = true, onFocusTopic, onChanged }: Props = $props();
+  let { item, busy = false, onFocusTopic, onChanged }: Props = $props();
 
   let attachOpen = $state(false);
   let sessions = $state<AgentSession[]>([]);
@@ -117,57 +116,44 @@
   }
 </script>
 
-{#if linkedTopics.length > 0 || attachedSessions.length > 0 || attachOpen}
-  <div class="flex flex-wrap items-center gap-1 pl-4">
-    {#each linkedTopics as lt (lt.topic_id)}
-      <button
-        type="button"
-        class={`inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px] border text-[10.5px] font-mono cursor-pointer ${topicPillCls(lt)}`}
-        title={`${lt.title || lt.slug} (${lt.status})`}
-        onclick={() => void onFocusTopic?.(lt.topic_id, lt.channel_id || item.channel_id)}
-      >
-        <span>${lt.slug || lt.topic_id}</span>
-        <span class="opacity-75">· {topicStatusTag(lt)}</span>
-      </button>
-    {/each}
+<div class="flex flex-wrap items-center gap-1 min-w-0 wrap-anywhere">
+  {#each linkedTopics as lt (lt.topic_id)}
+    <button
+      type="button"
+      class={`inline-flex min-w-0 max-w-full items-center gap-1 px-1.5 py-[1px] rounded-[5px] border text-[10.5px] font-mono cursor-pointer ${topicPillCls(lt)}`}
+      title={`${lt.title || lt.slug} (${lt.status})`}
+      onclick={() => void onFocusTopic?.(lt.topic_id, lt.channel_id || item.channel_id)}
+    >
+      <span>${lt.slug || lt.topic_id}</span>
+      <span class="opacity-75">· {topicStatusTag(lt)}</span>
+    </button>
+  {/each}
 
-    {#each attachedSessions as sess (sess.session_id)}
-      <span
-        class="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px] border border-border-subtle bg-surface-2/60 text-[10.5px] font-mono text-text-muted"
-        title={sess.topic_slug ? `Owned by topic $${sess.topic_slug}` : "Attached directly to briefing"}
-      >
-        <span>{formatShortSessionId(sess.session_id)}</span>
-        {#if sess.topic_slug}
-          <span class="text-text-soft">(via ${sess.topic_slug})</span>
-        {/if}
-        {#if sess.source === "direct"}
-          <button
-            type="button"
-            class="border-0 bg-transparent p-0 text-[10.5px] text-text-soft hover:text-danger-text cursor-pointer"
-            title="Detach session from briefing"
-            aria-label={`Detach ${sess.session_id}`}
-            disabled={busy || mutating}
-            onclick={() => void handleDetach(sess.session_id)}
-          >
-            ×
-          </button>
-        {/if}
-      </span>
-    {/each}
+  {#each attachedSessions as sess (sess.session_id)}
+    <span
+      class="inline-flex min-w-0 max-w-full items-center gap-1 px-1.5 py-[1px] rounded-[5px] border border-border-subtle bg-surface-2/60 text-[10.5px] font-mono text-text-muted"
+      title={sess.topic_slug ? `Owned by topic $${sess.topic_slug}` : "Attached directly to briefing"}
+    >
+      <span>{formatShortSessionId(sess.session_id)}</span>
+      {#if sess.topic_slug}
+        <span class="text-text-soft">(via ${sess.topic_slug})</span>
+      {/if}
+      {#if sess.source === "direct"}
+        <button
+          type="button"
+          class="border-0 bg-transparent p-0 text-[10.5px] text-text-soft hover:text-danger-text cursor-pointer"
+          title="Detach session from briefing"
+          aria-label={`Detach ${sess.session_id}`}
+          disabled={busy || mutating}
+          onclick={() => void handleDetach(sess.session_id)}
+        >
+          ×
+        </button>
+      {/if}
+    </span>
+  {/each}
 
-    {#if showAttach && !attachOpen}
-      <button
-        type="button"
-        class="inline-flex items-center px-1.5 py-[1px] rounded-[5px] border border-dashed border-border-subtle bg-transparent hover:bg-surface-alt text-[10px] text-text-soft cursor-pointer"
-        disabled={busy || mutating}
-        onclick={() => void toggleAttach()}
-      >
-        + Session
-      </button>
-    {/if}
-  </div>
-{:else if showAttach}
-  <div class="flex items-center pl-4">
+  {#if !attachOpen}
     <button
       type="button"
       class="inline-flex items-center px-1.5 py-[1px] rounded-[5px] border border-dashed border-border-subtle bg-transparent hover:bg-surface-alt text-[10px] text-text-soft cursor-pointer"
@@ -176,11 +162,11 @@
     >
       + Session
     </button>
-  </div>
-{/if}
+  {/if}
+</div>
 
 {#if attachOpen}
-  <div class="flex flex-wrap items-center gap-1.5 pl-4 text-[11px]">
+  <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
     {#if loadingSessions}
       <span class="text-text-soft">Loading sessions…</span>
     {:else if sessions.length === 0}

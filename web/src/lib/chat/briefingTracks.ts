@@ -159,13 +159,8 @@ export function trackStatusDotClass(status: string) {
   }
 }
 
-export function formatCollapsedTrackPill(track: BriefingTrack) {
-  const kindLabel = resolveTrackBadgeLabel(track);
-  const rawLabel = (track.label || kindLabel).trim();
-  const shortLabel = rawLabel.length > 26 ? `${rawLabel.slice(0, 25)}…` : rawLabel;
-  const st = track.status.trim().toLowerCase();
-
-  return st && st !== 'active' ? `${shortLabel} · ${st}` : shortLabel;
+export function isPendingSuggestion(suggestion: BriefingLinkSuggestion) {
+  return (suggestion.status || 'pending').trim().toLowerCase() === 'pending';
 }
 
 export function formatTrackProvenance(track: BriefingTrack) {

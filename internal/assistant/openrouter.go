@@ -54,19 +54,21 @@ type ExtractionAnswer = openrouter.ExtractionAnswer
 const (
 	minCompleteTextMaxTokens      = openrouter.MinCompleteTextMaxTokens
 	maxCompleteTextLengthRetryCap = openrouter.MaxCompleteTextLengthRetryCap
+	defaultExtractionTimeout      = 6 * time.Second
 )
 
 func toOpenRouterConfig(cfg Config) openrouter.Config {
 	local := normalizeLocalLLMConfig(cfg.LocalLLM)
 	routing := normalizeRoutingConfig(cfg.Routing)
+	decisionTimeout := time.Duration(routing.DecisionTimeoutMS) * time.Millisecond
 	return openrouter.Config{
 		APIKey:            cfg.APIKey,
 		BaseURL:           cfg.BaseURL,
 		DefaultChatModel:  concreteDefaultChat(cfg),
 		DecisionModel:     cfg.Models.Decision,
-		DecisionTimeout:   time.Duration(routing.DecisionTimeoutMS) * time.Millisecond,
+		DecisionTimeout:   decisionTimeout,
 		ExtractionModel:   cfg.Models.Extraction,
-		ExtractionTimeout: time.Duration(routing.DecisionTimeoutMS) * time.Millisecond,
+		ExtractionTimeout: max(decisionTimeout, defaultExtractionTimeout),
 		ZDR:               cfg.ZDR,
 		DataCollection:    cfg.DataCollection,
 		LocalLLM: openrouter.LocalLLMConfig{

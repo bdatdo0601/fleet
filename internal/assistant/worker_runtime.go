@@ -86,12 +86,17 @@ func (e *Engine) handleRoundNoToolCalls(
 	if missing := missingRequiredDigestIDs(ts); len(missing) > 0 {
 		if offset+1 < ts.toolLimit && !ts.repairNudged {
 			ts.repairNudged = true
+			nudge := fmt.Sprintf("You stopped without calling %s for these remaining item ID(s): %s. Call %s now with an explicit outcome (keep, update, resolved, defer, or needs_input) for every listed digest_id.",
+				ts.opts.RequiredTool, strings.Join(missing, ", "), ts.opts.RequiredTool)
+			if ts.opts.RequiredTool == reportTriageEvidenceToolName {
+				nudge = fmt.Sprintf("You stopped without calling %s for these remaining briefing_id(s): %s. Call %s now with a concise `findings` entry per listed `briefing_id` (include `briefing_id`, `headline`, `facts`, and `recommended_outcome`: update_briefing, resolve_briefing, needs_input, or escalate_topic). Do NOT include `trace_key`.",
+					ts.opts.RequiredTool, strings.Join(missing, ", "), ts.opts.RequiredTool)
+			}
 			ts.msgs = append(ts.msgs,
 				ChatMessage{Role: "assistant", Content: content},
 				ChatMessage{
-					Role: "user",
-					Content: fmt.Sprintf("You stopped without calling %s for these remaining item ID(s): %s. Call %s now with an explicit outcome (keep, update, resolved, defer, or needs_input) for every listed digest_id.",
-						ts.opts.RequiredTool, strings.Join(missing, ", "), ts.opts.RequiredTool),
+					Role:    "user",
+					Content: nudge,
 				},
 			)
 			return true, nil

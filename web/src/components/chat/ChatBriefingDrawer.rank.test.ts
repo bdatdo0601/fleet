@@ -106,7 +106,7 @@ describe('ChatBriefingDrawer ranking and low-priority shelf', () => {
     });
   });
 
-  it('folds low-priority items into collapsed shelf and collapses duplicate Slack link labels', async () => {
+  it('shows counts until expansion and distinguishes Slack destinations with the same label', async () => {
     const nowMs = Date.now();
     const iso = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
 
@@ -147,6 +147,10 @@ describe('ChatBriefingDrawer ranking and low-priority shelf', () => {
               group_key: 'slack:c1',
               group_label: 'Slack · #fillet-packet-review',
               urgency: 'action',
+              suggested_links: [
+                { id: 's1', target_headline: 'Weld review', status: 'pending' },
+                { id: 's2', target_headline: 'Old review', status: 'dismissed' },
+              ],
               priority_score: 75,
               event_count: 3,
               created_at: iso(-5 * 60_000),
@@ -180,8 +184,10 @@ describe('ChatBriefingDrawer ranking and low-priority shelf', () => {
     render(ChatBriefingDrawer, { props: { active: true } });
 
     const mainCard = await screen.findByText('ISO drawing workflow still requires Place on canvas');
-    expect(screen.getAllByText(/Slack #fillet-packet-review/)).toHaveLength(1);
-    expect(screen.getByText(/Slack #fillet-packet-review · 3/)).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.getByText('3 links')).toBeTruthy();
+    expect(screen.getByText('1 suggestion')).toBeTruthy();
+    expect(screen.queryByText(/Weld review/)).toBeNull();
 
     const lowToggle = await screen.findByRole('button', { name: /Low priority \(1\)/ });
     expect(screen.queryByText('Weekend promo newsletter')).toBeNull();
@@ -190,5 +196,17 @@ describe('ChatBriefingDrawer ranking and low-priority shelf', () => {
 
     await fireEvent.click(mainCard);
     await screen.findByText(/watching: Await Jayson error detail/);
+    expect(screen.getByText(/Weld review/)).toBeTruthy();
+    expect(screen.queryByText(/Old review/)).toBeNull();
+
+    for (const n of [1, 2, 3]) {
+      const link = screen.getByRole('link', { name: `Slack #fillet-packet-review · Message ${n}` });
+      expect(link.getAttribute('href')).toBe(`https://slack.example/${n}`);
+    }
+
+    await fireEvent.click(mainCard);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText(/Weld review/)).toBeNull();
+    expect(screen.getByText('3 links')).toBeTruthy();
   });
 });

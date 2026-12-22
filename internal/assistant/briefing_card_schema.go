@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
-const cardPolishTimeout = 2500 * time.Millisecond
+const cardPolishTimeout = 10 * time.Second
 
 // applyBriefingCardDraft merges structured card JSON fields onto dec and sanitizes all display text.
 func applyBriefingCardDraft(dec *triageDecisionItem) {
@@ -43,23 +44,94 @@ func applyBriefingCardDraft(dec *triageDecisionItem) {
 	}
 }
 
-func decisionNeedsCardPolish(dec triageDecisionItem, pkt DigestPacket) bool {
-	if hasLeakedLLMReasoning(dec.WatchCondition) ||
-		hasLeakedLLMReasoning(dec.Summary) ||
-		hasLeakedLLMReasoning(dec.LiveStatus) ||
-		hasLeakedLLMReasoning(dec.SuggestedAction) ||
-		hasLeakedLLMReasoning(dec.Headline) {
-		return true
+func cleanedInlineRuneCount(raw string) int {
+	if strings.TrimSpace(raw) == "" {
+		return 0
 	}
-	if len([]rune(dec.WatchCondition)) > maxBriefingWatchConditionRunes ||
-		len([]rune(dec.Summary)) > maxBriefingSummaryRunes ||
-		len([]rune(dec.LiveStatus)) > maxBriefingLiveStatusRunes {
-		return true
+	return utf8.RuneCountInString(cleanBriefingInline(strings.ReplaceAll(raw, "\n", " ")))
+}
+
+func cardPolishFields(dec triageDecisionItem, pkt DigestPacket, existing *BriefingItem) map[string]ExtractionFieldSpec {
+	fields := make(map[string]ExtractionFieldSpec)
+	if hasLeakedLLMReasoning(dec.Headline) {
+		fields["headline"] = ExtractionFieldSpec{
+			Type:         "text",
+			Instructions: "Single crisp headline <=90 chars, no trailing period, no URLs or source prefixes.",
+		}
 	}
-	if strings.TrimSpace(dec.Summary) == "" && pkt.EventCount >= 2 {
-		return true
+	missingSummaryNeedsSynthesis := strings.TrimSpace(dec.Summary) == "" &&
+		pkt.EventCount >= 2 &&
+		(existing == nil || strings.TrimSpace(existing.Summary) == "") &&
+		(strings.TrimSpace(pkt.Summary) != "" || len(dec.Facts) > 0)
+	if hasLeakedLLMReasoning(dec.Summary) ||
+		utf8.RuneCountInString(cleanBriefingSummaryText(dec.Summary)) > maxBriefingSummaryRunes ||
+		missingSummaryNeedsSynthesis {
+		fields["summary"] = ExtractionFieldSpec{
+			Type:         "text",
+			Instructions: "1-2 concise sentences summarizing overall state and context, <=300 chars, no URLs.",
+		}
 	}
-	return false
+	if hasLeakedLLMReasoning(dec.LiveStatus) || cleanedInlineRuneCount(dec.LiveStatus) > maxBriefingLiveStatusRunes {
+		fields["status_pill"] = ExtractionFieldSpec{
+			Type:         "text",
+			Instructions: "Short 2-5 word live status label <=40 chars.",
+		}
+	}
+	if hasLeakedLLMReasoning(dec.SuggestedAction) {
+		fields["next_step"] = ExtractionFieldSpec{
+			Type:         "text",
+			Instructions: "One concrete next action or pending wait <=140 chars, null if none.",
+		}
+	}
+	if hasLeakedLLMReasoning(dec.WatchCondition) || cleanedInlineRuneCount(dec.WatchCondition) > maxBriefingWatchConditionRunes {
+		fields["watch_condition"] = ExtractionFieldSpec{
+			Type:         "text",
+			Instructions: "Single short trigger condition <=100 chars when watching for a reply/change, null if none or meta-instructions.",
+		}
+	}
+	return fields
+}
+
+func buildCardPolishState(dec triageDecisionItem, pkt DigestPacket, existing *BriefingItem) map[string]any {
+	stateMap := make(map[string]any)
+	setIfNonEmpty := func(key, val string, maxLen int) {
+		if trimmed := strings.TrimSpace(val); trimmed != "" {
+			stateMap[key] = truncateText(trimmed, maxLen)
+		}
+	}
+	cleanForState := func(raw string) string {
+		if hasLeakedLLMReasoning(raw) {
+			return stripLeakedLLMReasoning(raw)
+		}
+		return raw
+	}
+	rawWatch := dec.WatchCondition
+	if hasLeakedLLMReasoning(rawWatch) {
+		rawWatch = polishBriefingWatchCondition(rawWatch)
+	}
+	setIfNonEmpty("headline", cmp.Or(cleanForState(dec.Headline), pkt.Title), 200)
+	setIfNonEmpty("summary", cmp.Or(cleanForState(dec.Summary), pkt.Summary), 600)
+	setIfNonEmpty("status_pill", cleanForState(dec.LiveStatus), 120)
+	setIfNonEmpty("next_step", cleanForState(dec.SuggestedAction), 240)
+	setIfNonEmpty("watch_condition", rawWatch, 240)
+	if len(dec.Facts) > 0 {
+		limit := min(len(dec.Facts), maxBriefingNewFacts)
+		facts := make([]string, 0, limit)
+		for _, f := range dec.Facts[:limit] {
+			if trimmed := strings.TrimSpace(f); trimmed != "" {
+				facts = append(facts, truncateText(trimmed, maxBriefingFactRunes))
+			}
+		}
+		if len(facts) > 0 {
+			stateMap["facts"] = facts
+		}
+	}
+	setIfNonEmpty("event_title", pkt.Title, 160)
+	setIfNonEmpty("event_summary", pkt.Summary, 400)
+	if existing != nil {
+		setIfNonEmpty("previous_summary", existing.Summary, 360)
+	}
+	return stateMap
 }
 
 // polishBriefingCardWithClairic normalizes messy, overlong, or reasoning-leaked card text using
@@ -78,52 +150,13 @@ func (e *Engine) polishBriefingCardWithClairic(
 	if extModel == "" || strings.EqualFold(extModel, "off") || strings.TrimSpace(cfg.APIKey) == "" {
 		return
 	}
-	if !decisionNeedsCardPolish(*dec, pkt) {
+	fields := cardPolishFields(*dec, pkt, existing)
+	if len(fields) == 0 {
 		return
 	}
-	rawWatch := dec.WatchCondition
-	if hasLeakedLLMReasoning(rawWatch) {
-		rawWatch = polishBriefingWatchCondition(rawWatch)
-	}
-	stateMap := map[string]any{
-		"headline":         truncateText(cmp.Or(dec.Headline, pkt.Title), 200),
-		"summary":          truncateText(cmp.Or(dec.Summary, pkt.Summary), 600),
-		"status_pill":      truncateText(dec.LiveStatus, 120),
-		"next_step":        truncateText(dec.SuggestedAction, 240),
-		"watch_condition":  truncateText(rawWatch, 240),
-		"facts":            dec.Facts,
-		"event_title":      truncateText(pkt.Title, 160),
-		"event_summary":    truncateText(pkt.Summary, 400),
-		"previous_summary": "",
-	}
-	if existing != nil {
-		stateMap["previous_summary"] = truncateText(existing.Summary, 360)
-	}
-	stateBytes, err := json.Marshal(stateMap)
+	stateBytes, err := json.Marshal(buildCardPolishState(*dec, pkt, existing))
 	if err != nil {
 		return
-	}
-	fields := map[string]ExtractionFieldSpec{
-		"headline": {
-			Type:         "text",
-			Instructions: "Single crisp headline <=90 chars, no trailing period, no URLs or source prefixes.",
-		},
-		"summary": {
-			Type:         "text",
-			Instructions: "1-2 concise sentences summarizing overall state and context, <=300 chars, no URLs.",
-		},
-		"status_pill": {
-			Type:         "text",
-			Instructions: "Short 2-5 word live status label <=40 chars.",
-		},
-		"next_step": {
-			Type:         "text",
-			Instructions: "One concrete next action or pending wait <=140 chars, null if none.",
-		},
-		"watch_condition": {
-			Type:         "text",
-			Instructions: "Single short trigger condition <=100 chars when watching for a reply/change, null if none or meta-instructions.",
-		},
 	}
 	eCtx, cancel := context.WithTimeout(ctx, cardPolishTimeout)
 	defer cancel()
@@ -136,20 +169,30 @@ func (e *Engine) polishBriefingCardWithClairic(
 	if err != nil {
 		return
 	}
-	if v := cleanExtractedText(answers, "headline"); v != "" {
-		dec.Headline = polishBriefingHeadline(v)
+	if _, ok := fields["headline"]; ok {
+		if v := cleanExtractedText(answers, "headline"); v != "" {
+			dec.Headline = polishBriefingHeadline(v)
+		}
 	}
-	if v := cleanExtractedText(answers, "summary"); v != "" {
-		dec.Summary = polishBriefingSummary(v, dec.Headline)
+	if _, ok := fields["summary"]; ok {
+		if v := cleanExtractedText(answers, "summary"); v != "" {
+			dec.Summary = polishBriefingSummary(v, dec.Headline)
+		}
 	}
-	if v := cleanExtractedText(answers, "status_pill"); v != "" {
-		dec.LiveStatus = polishBriefingLiveStatus(v)
+	if _, ok := fields["status_pill"]; ok {
+		if v := cleanExtractedText(answers, "status_pill"); v != "" {
+			dec.LiveStatus = polishBriefingLiveStatus(v)
+		}
 	}
-	if v := cleanExtractedText(answers, "next_step"); v != "" {
-		dec.SuggestedAction = polishBriefingSuggestedAction(v)
+	if _, ok := fields["next_step"]; ok {
+		if v := cleanExtractedText(answers, "next_step"); v != "" {
+			dec.SuggestedAction = polishBriefingSuggestedAction(v)
+		}
 	}
-	if v := cleanExtractedText(answers, "watch_condition"); v != "" {
-		dec.WatchCondition = polishBriefingWatchCondition(v)
+	if _, ok := fields["watch_condition"]; ok {
+		if v := cleanExtractedText(answers, "watch_condition"); v != "" {
+			dec.WatchCondition = polishBriefingWatchCondition(v)
+		}
 	}
 }
 
