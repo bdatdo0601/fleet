@@ -198,17 +198,23 @@ describe('Chat session cards', () => {
     await screen.findByText('Reviewer');
   });
 
-  it('moves sessions between live and closed without leaving duplicate cards', async () => {
-    testServer.use(http.get('/v1/sessions', () => HttpResponse.json({ sessions: [build] })));
+  it('moves a Codex session to Closed when Rex closes and back on resume', async () => {
+    const codex = { ...build, harness: 'codex', backend: 'rex', rex_block: 'block:abc' };
+    testServer.use(http.get('/v1/sessions', () => HttpResponse.json({ sessions: [codex] })));
     await openChat();
     await openSessions();
     await screen.findByText('Builder');
     await fireEvent.click(screen.getByRole('button', { name: /Closed/ }));
     await screen.findByText(/Closed \(0\)/);
-    appStore.dispatchSSE('session_progress', { data: { ...build, state: 'closed', live: false } });
+    appStore.dispatchSSE('session_progress', {
+      data: { ...codex, state: 'closed', live: false, close_reason: 'rex_closed' },
+    });
     await tick();
     expect(screen.getByText(/Closed \(1\)/)).toBeTruthy();
-    appStore.dispatchSSE('session_progress', { data: build });
+    expect(screen.getAllByText('Builder')).toHaveLength(1);
+    await fireEvent.click(screen.getByRole('button', { name: /Closed/ }));
+    expect(screen.queryByText('Builder')).toBeNull();
+    appStore.dispatchSSE('session_progress', { data: codex });
     await tick();
     expect(screen.getByText('Builder')).toBeTruthy();
     expect(screen.getByText(/Closed \(0\)/)).toBeTruthy();
