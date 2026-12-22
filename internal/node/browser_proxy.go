@@ -37,9 +37,13 @@ type browserFilterProxy struct {
 	dialer    *net.Dialer
 }
 
-func startBrowserFilterProxy(meshDomain string) (*browserFilterProxy, error) {
+func startBrowserFilterProxy(meshDomain, listenAddr string) (*browserFilterProxy, error) {
+	addr := strings.TrimSpace(listenAddr)
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
 	p := newBrowserFilterProxy(meshDomain, nil)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,6 +45,7 @@ type BrowserState struct {
 	Port       int    `json:"port"`
 	ProfileDir string `json:"profile_dir"`
 	WSURL      string `json:"ws_url,omitempty"`
+	ProxyAddr  string `json:"proxy_addr,omitempty"`
 	StartedAt  string `json:"started_at"`
 }
 
@@ -193,31 +195,77 @@ func (m *BrowserManager) SetMeshDomain(domain string) {
 }
 
 func (m *BrowserManager) ensureFilterProxy() (string, error) {
+	return m.ensureFilterProxyOn("127.0.0.1:0")
+}
+
+func (m *BrowserManager) ensureFilterProxyOn(listenAddr string) (string, error) {
+	want := strings.TrimSpace(listenAddr)
 	m.mu.Lock()
-	if m.proxy != nil {
+	if m.proxy != nil && (want == "" || want == "127.0.0.1:0" || m.proxy.Addr() == want) {
 		addr := m.proxy.Addr()
 		m.mu.Unlock()
 		return addr, nil
 	}
+	oldProxy := m.proxy
 	domain := m.meshDomain
 	m.mu.Unlock()
 
-	px, err := startBrowserFilterProxy(domain)
+	px, err := startBrowserFilterProxy(domain, want)
 	if err != nil {
 		return "", err
 	}
 	m.mu.Lock()
-	if m.proxy != nil {
+	if m.proxy != nil && m.proxy != oldProxy && (want == "" || want == "127.0.0.1:0" || m.proxy.Addr() == want) {
 		addr := m.proxy.Addr()
 		m.mu.Unlock()
 		_ = px.Close()
 		return addr, nil
 	}
 	px.SetMeshDomain(m.meshDomain)
+	prev := m.proxy
 	m.proxy = px
 	addr := px.Addr()
 	m.mu.Unlock()
+	if prev != nil {
+		_ = prev.Close()
+	}
 	return addr, nil
+}
+
+// CloseProxy stops the loopback browser filtering proxy without terminating Chrome.
+func (m *BrowserManager) CloseProxy() {
+	m.stopFilterProxy()
+}
+
+func (m *BrowserManager) addrListening(ctx context.Context, addr string) bool {
+	if strings.TrimSpace(addr) == "" {
+		return false
+	}
+	var d net.Dialer
+	d.Timeout = 300 * time.Millisecond
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// ensureAdoptedProxy rebinds the loopback filter proxy on saved.ProxyAddr after a fleet node
+// restart so an adopted Chrome keeps working without losing tabs or session cookies.
+func (m *BrowserManager) ensureAdoptedProxy(ctx context.Context, saved BrowserState) error {
+	addr := strings.TrimSpace(saved.ProxyAddr)
+	if addr == "" {
+		return nil
+	}
+	m.mu.Lock()
+	hasMatching := m.proxy != nil && m.proxy.Addr() == addr
+	m.mu.Unlock()
+	if hasMatching || m.addrListening(ctx, addr) {
+		return nil
+	}
+	_, err := m.ensureFilterProxyOn(addr)
+	return err
 }
 
 func (m *BrowserManager) stopFilterProxy() {
@@ -481,6 +529,9 @@ func (m *BrowserManager) ensureRunning(ctx context.Context, cfg BrowserConfig, o
 
 	st := m.probeStatus(ctx, cfg, saved)
 	if st.State == "running" && st.Managed {
+		if err := m.ensureAdoptedProxy(ctx, saved); err != nil {
+			_, _ = fmt.Fprintf(m.stderr, "fleet browser proxy rebind failed on %s: %v\n", saved.ProxyAddr, err)
+		}
 		m.mu.Lock()
 		m.failStreak = 0
 		m.nextRetryAt = time.Time{}
@@ -528,6 +579,7 @@ func (m *BrowserManager) ensureRunning(ctx context.Context, cfg BrowserConfig, o
 		Port:       cfg.Port,
 		ProfileDir: cfg.ProfileDir,
 		WSURL:      ready.WSURL,
+		ProxyAddr:  proxyAddr,
 		StartedAt:  registry.NowISO(),
 	}
 	m.mu.Lock()
@@ -728,6 +780,12 @@ func (m *BrowserManager) Reconcile(ctx context.Context) {
 	m.mu.Unlock()
 
 	st := m.probeStatus(ctx, cfg, saved)
+	if st.State == "running" && st.Managed {
+		if err := m.ensureAdoptedProxy(ctx, saved); err != nil {
+			_, _ = fmt.Fprintf(m.stderr, "fleet browser proxy rebind error (%s): %v\n", saved.ProxyAddr, err)
+		}
+		return
+	}
 	if st.State != "stopped" {
 		return
 	}
