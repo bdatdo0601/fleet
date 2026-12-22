@@ -50,6 +50,7 @@ export default defineConfig({
     keepDistGitkeep(),
   ],
   build: {
+    target: 'es2022',
     outDir: distDir,
     assetsDir: 'assets',
     emptyOutDir: true,

@@ -87,6 +87,9 @@ func (h *RexHub) matchLease(targetDevice, peerIP, bearerToken string, now time.T
 		if closed {
 			continue
 		}
+		if a.lease.Service != "" && !strings.EqualFold(a.lease.Service, "rex") {
+			continue
+		}
 		if !now.Before(exp) {
 			go h.revokeLease(a.lease.ID, "expired", "rex.lease_expired")
 			expiredSeen = true

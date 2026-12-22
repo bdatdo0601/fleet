@@ -124,6 +124,7 @@ type RexHub struct {
 	mu            sync.Mutex
 	leases        map[string]*activeRexLease
 	byTarget      map[string]map[string]*activeRexLease
+	vncAgents     map[string]*vncAgentConn
 	presets       map[string]*pendingAuthPreset
 	failedAuth    map[string][]time.Time
 	revokedRecent map[string]time.Time
@@ -140,6 +141,7 @@ func NewRexHub(fleet *core.Fleet) *RexHub {
 		fleet:               fleet,
 		leases:              map[string]*activeRexLease{},
 		byTarget:            map[string]map[string]*activeRexLease{},
+		vncAgents:           map[string]*vncAgentConn{},
 		presets:             map[string]*pendingAuthPreset{},
 		failedAuth:          map[string][]time.Time{},
 		revokedRecent:       map[string]time.Time{},
@@ -399,7 +401,7 @@ func (h *RexHub) evaluateTrust(caller, target *registry.Device, peerIP string, a
 	return core.EvaluateRexTrust(in)
 }
 
-func (h *RexHub) registerLease(l registry.RexLease, expiresAt time.Time, idleTimeout time.Duration) *activeRexLease {
+func (h *RexHub) registerLease(l registry.RexLease, expiresAt time.Time, idleTimeout time.Duration) {
 	a := &activeRexLease{
 		lease:        l,
 		conns:        map[net.Conn]struct{}{},
@@ -423,7 +425,6 @@ func (h *RexHub) registerLease(l registry.RexLease, expiresAt time.Time, idleTim
 		h.revokeLease(l.ID, "expired", "rex.lease_expired")
 	})
 	a.mu.Unlock()
-	return a
 }
 
 func (h *RexHub) revokeLease(leaseID, reason, eventType string) bool {
@@ -446,6 +447,9 @@ func (h *RexHub) revokeLease(leaseID, reason, eventType string) bool {
 	a.closeAll()
 	if h.fleet != nil && h.fleet.Registry != nil {
 		_ = h.fleet.Registry.RevokeRexLease(leaseID, reason)
+	}
+	if a.lease.Service == vncServiceName {
+		h.notifyVNCAgentClose(a.lease.TargetDevice, leaseID, reason)
 	}
 	if h.fleet != nil && h.fleet.Broker != nil {
 		closeFrame := agents.NodeFrame{
@@ -492,6 +496,7 @@ func (h *RexHub) RevokeAll(reason string) int {
 			revoked = int(n)
 		}
 	}
+	h.broadcastVNCAgentClose("*", reason)
 	if h.fleet != nil && h.fleet.Broker != nil {
 		h.fleet.Broker.BroadcastFrame(agents.NodeFrame{
 			Type: "rex_lease_close",
@@ -536,6 +541,7 @@ func RegisterRexRoutes(
 	mux.HandleFunc("POST /v1/rex/auth-preset", route(true, handleRexAuthPresetCreate(fleet, hub)))
 	mux.HandleFunc("POST /v1/rex/auth-preset/{id}/code", route(true, handleRexAuthPresetCode(fleet, hub)))
 	mux.HandleFunc("GET /v1/node/rex-tunnel", route(false, handleNodeRexTunnel(hub)))
+	registerVNCRoutes(mux, fleet, hub, route)
 }
 
 func handleRexRevokeAll(hub *RexHub) func(http.ResponseWriter, *http.Request, *registry.Device) error {
@@ -570,7 +576,7 @@ func handleRexTrust(fleet *core.Fleet, hub *RexHub) func(http.ResponseWriter, *h
 
 func handleRexListLeases(fleet *core.Fleet) func(http.ResponseWriter, *http.Request, *registry.Device) error {
 	return func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
-		leases, err := fleet.Registry.ListActiveRexLeases(registry.NowISO())
+		leases, err := fleet.Registry.ListActiveLeasesByService(registry.NowISO(), "rex")
 		if err != nil {
 			return err
 		}

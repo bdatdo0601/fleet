@@ -424,18 +424,19 @@ func (p *rexLocalProxy) serve(ctx context.Context, ln net.Listener) {
 	}
 }
 
-func createRexLeaseWithAutoLogin(ctx context.Context, api string, body map[string]any, cio *IO) (rexCreateLeaseResp, map[string]string, error) {
+func postLeaseWithAutoLogin[T any](ctx context.Context, api, path string, body map[string]any, cio *IO) (T, map[string]string, error) {
 	hdrs := rexAuthHeaders()
-	var created rexCreateLeaseResp
-	err := client.CallContext(ctx, api, http.MethodPost, "/v1/rex/leases", body, 20*time.Second, hdrs, &created)
+	var created T
+	err := client.CallContext(ctx, api, http.MethodPost, path, body, 20*time.Second, hdrs, &created)
 	var apiErr *client.APIError
 	if err != nil && errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized {
 		cio.info("CLI admin session missing or expired; starting 'fleet auth cli-login'...")
 		if loginErr := rexAutoLoginFn(cio); loginErr != nil {
-			return rexCreateLeaseResp{}, nil, loginErr
+			var zero T
+			return zero, nil, loginErr
 		}
 		hdrs = rexAuthHeaders()
-		err = client.CallContext(ctx, api, http.MethodPost, "/v1/rex/leases", body, 20*time.Second, hdrs, &created)
+		err = client.CallContext(ctx, api, http.MethodPost, path, body, 20*time.Second, hdrs, &created)
 	}
 	return created, hdrs, err
 }
@@ -514,7 +515,7 @@ func cmdRexConnect(args []string, cio *IO) error {
 	if *ttl > 0 {
 		body["ttl_minutes"] = *ttl
 	}
-	created, hdrs, err := createRexLeaseWithAutoLogin(ctx, api, body, cio)
+	created, hdrs, err := postLeaseWithAutoLogin[rexCreateLeaseResp](ctx, api, "/v1/rex/leases", body, cio)
 	if err != nil {
 		return err
 	}

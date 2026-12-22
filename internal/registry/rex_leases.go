@@ -1,15 +1,17 @@
 package registry
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
 )
 
-// RexLease represents a Passkey-gated remote Rex terminal access lease in fleet.db.
+// RexLease represents a Passkey-gated remote Rex or VNC access lease in fleet.db.
 type RexLease struct {
 	ID             string   `json:"id"`
+	Service        string   `json:"service"`
 	CallerDevice   string   `json:"caller_device"`
 	CallerIP       string   `json:"caller_ip"`
 	CallerSub      string   `json:"caller_sub"`
@@ -27,13 +29,13 @@ type RexLease struct {
 	RevokedReason  *string  `json:"revoked_reason,omitempty"`
 }
 
-const rexLeaseCols = "id, caller_device, caller_ip, caller_sub, target_device, auth_mode, token_hash, trust_score, trust_tier, trust_factors, created_at, expires_at, idle_timeout_sec, last_activity_at, revoked_at, revoked_reason"
+const rexLeaseCols = "id, service, caller_device, caller_ip, caller_sub, target_device, auth_mode, token_hash, trust_score, trust_tier, trust_factors, created_at, expires_at, idle_timeout_sec, last_activity_at, revoked_at, revoked_reason"
 
 func scanRexLease(scanner interface{ Scan(...any) error }) (*RexLease, error) {
 	var l RexLease
 	var factorsJSON string
 	err := scanner.Scan(
-		&l.ID, &l.CallerDevice, &l.CallerIP, &l.CallerSub, &l.TargetDevice,
+		&l.ID, &l.Service, &l.CallerDevice, &l.CallerIP, &l.CallerSub, &l.TargetDevice,
 		&l.AuthMode, &l.TokenHash, &l.TrustScore, &l.TrustTier, &factorsJSON,
 		&l.CreatedAt, &l.ExpiresAt, &l.IdleTimeoutSec, &l.LastActivityAt,
 		&l.RevokedAt, &l.RevokedReason,
@@ -44,6 +46,7 @@ func scanRexLease(scanner interface{ Scan(...any) error }) (*RexLease, error) {
 	if err != nil {
 		return nil, err
 	}
+	l.Service = cmp.Or(strings.ToLower(strings.TrimSpace(l.Service)), "rex")
 	if strings.TrimSpace(factorsJSON) != "" {
 		_ = json.Unmarshal([]byte(factorsJSON), &l.TrustFactors)
 	}
@@ -53,13 +56,14 @@ func scanRexLease(scanner interface{ Scan(...any) error }) (*RexLease, error) {
 	return &l, nil
 }
 
-// CreateRexLease inserts a new Rex lease record.
+// CreateRexLease inserts a new Rex or VNC lease record.
 func (r *Registry) CreateRexLease(l RexLease) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.db == nil {
 		return errRegistryClosed
 	}
+	l.Service = cmp.Or(strings.ToLower(strings.TrimSpace(l.Service)), "rex")
 	factors := l.TrustFactors
 	if factors == nil {
 		factors = []string{}
@@ -76,8 +80,8 @@ func (r *Registry) CreateRexLease(l RexLease) error {
 		l.LastActivityAt = now
 	}
 	_, err = r.db.Exec(
-		"INSERT INTO rex_leases("+rexLeaseCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		l.ID, l.CallerDevice, l.CallerIP, l.CallerSub, l.TargetDevice,
+		"INSERT INTO rex_leases("+rexLeaseCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		l.ID, l.Service, l.CallerDevice, l.CallerIP, l.CallerSub, l.TargetDevice,
 		l.AuthMode, l.TokenHash, l.TrustScore, l.TrustTier, string(fj),
 		l.CreatedAt, l.ExpiresAt, l.IdleTimeoutSec, l.LastActivityAt,
 		l.RevokedAt, l.RevokedReason,
@@ -97,6 +101,11 @@ func (r *Registry) GetRexLease(id string) (*RexLease, error) {
 
 // ListActiveRexLeases returns all non-revoked, unexpired leases as of nowISO.
 func (r *Registry) ListActiveRexLeases(nowISO string) ([]RexLease, error) {
+	return r.ListActiveLeasesByService(nowISO, "")
+}
+
+// ListActiveLeasesByService returns active leases filtered by service ("rex" or "vnc"), or all when empty.
+func (r *Registry) ListActiveLeasesByService(nowISO, service string) ([]RexLease, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.db == nil {
@@ -105,10 +114,15 @@ func (r *Registry) ListActiveRexLeases(nowISO string) ([]RexLease, error) {
 	if nowISO == "" {
 		nowISO = NowISO()
 	}
-	rows, err := r.db.Query(
-		"SELECT "+rexLeaseCols+" FROM rex_leases WHERE revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC",
-		nowISO,
-	)
+	svc := strings.ToLower(strings.TrimSpace(service))
+	query := "SELECT " + rexLeaseCols + " FROM rex_leases WHERE revoked_at IS NULL AND expires_at > ?"
+	args := []any{nowISO}
+	if svc != "" {
+		query += " AND service = ?"
+		args = append(args, svc)
+	}
+	query += " ORDER BY created_at DESC"
+	rows, err := r.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}

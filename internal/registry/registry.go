@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS revoked_certs (
 );
 CREATE TABLE IF NOT EXISTS rex_leases (
   id               TEXT PRIMARY KEY,
+  service          TEXT NOT NULL DEFAULT 'rex',
   caller_device    TEXT NOT NULL,
   caller_ip        TEXT NOT NULL,
   caller_sub       TEXT NOT NULL,
@@ -249,6 +250,12 @@ func Open(path string) (*Registry, error) {
 		{Col: "tags_json", Def: "TEXT NOT NULL DEFAULT '[]'"},
 	})
 	if err != nil {
+		return nil, err
+	}
+	if err := migrateTable(db, "rex_leases", []ColumnMigration{
+		{Col: "service", Def: "TEXT NOT NULL DEFAULT 'rex'"},
+	}); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return &Registry{Path: path, db: db}, nil

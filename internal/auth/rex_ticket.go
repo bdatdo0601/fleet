@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"cmp"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -11,9 +12,10 @@ import (
 )
 
 // RexLeaseTicket is an Ed25519-signed capability ticket granting a target Mac permission
-// to open an outbound yamux Rex tunnel for a specific lease.
+// to open an outbound yamux tunnel for a specific lease and service ("rex" or "vnc").
 type RexLeaseTicket struct {
 	LeaseID        string `json:"lease_id"`
+	Service        string `json:"service,omitempty"`
 	TargetDevice   string `json:"target_device"`
 	CallerDevice   string `json:"caller_device"`
 	CallerSub      string `json:"caller_sub"`
@@ -97,6 +99,20 @@ func VerifyRexTicket(pub ed25519.PublicKey, token, expectedTarget string, now ti
 	}
 	if t.LeaseID == "" {
 		return RexLeaseTicket{}, errors.New("missing lease_id in ticket")
+	}
+	t.Service = cmp.Or(strings.ToLower(strings.TrimSpace(t.Service)), "rex")
+	return t, nil
+}
+
+// VerifyServiceTicket validates a signed lease ticket and enforces exact service scoping ("rex" or "vnc").
+func VerifyServiceTicket(pub ed25519.PublicKey, token, expectedTarget, expectedService string, now time.Time) (RexLeaseTicket, error) {
+	t, err := VerifyRexTicket(pub, token, expectedTarget, now)
+	if err != nil {
+		return RexLeaseTicket{}, err
+	}
+	want := cmp.Or(strings.ToLower(strings.TrimSpace(expectedService)), "rex")
+	if !strings.EqualFold(t.Service, want) {
+		return RexLeaseTicket{}, fmt.Errorf("ticket is scoped to service %q, not %q", t.Service, want)
 	}
 	return t, nil
 }

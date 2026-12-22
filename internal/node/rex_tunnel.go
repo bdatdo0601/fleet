@@ -161,7 +161,7 @@ func (m *RexTunnelManager) HandleLeaseOpen(ctx context.Context, frame agents.Rex
 		return err
 	}
 	now := time.Now().UTC()
-	ticket, err := auth.VerifyRexTicket(pub, frame.Ticket, m.opts.Device, now)
+	ticket, err := auth.VerifyServiceTicket(pub, frame.Ticket, m.opts.Device, "rex", now)
 	if err != nil {
 		return err
 	}

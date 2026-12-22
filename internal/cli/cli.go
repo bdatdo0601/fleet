@@ -27,6 +27,8 @@ Commands:
   recover         (remote recovery) request, approve, or apply a recovery cert block
   cert            (admin) renew device certs without blocklisting or list expiring certs
   rex             (Passkey-gated) connect to remote Mac Rex terminal over yamux tunnel
+  vnc             (Passkey-gated) connect to remote Mac Screen Sharing over leased yamux tunnel
+  vnc-agent       (boot LaunchDaemon) serve loopback-only leased VNC tunnels
   isolate-lighthouse (root) set up _fleet-hub/_fleet-plugins users and migrate state
   lockdown        (admin) toggle ssh_vnc_disabled and tls_enforced hardening flags
   auth            configure or inspect core edge OIDC SSO and CLI sessions
@@ -83,6 +85,8 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		"recover":            cmdRecover,
 		"cert":               cmdCert,
 		"rex":                cmdRex,
+		"vnc":                cmdVNC,
+		"vnc-agent":          cmdVNCAgent,
 		"isolate-lighthouse": cmdIsolateLighthouse,
 		"lockdown":           cmdLockdown,
 		"auth":               cmdAuth,
