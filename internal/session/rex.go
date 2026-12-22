@@ -75,6 +75,39 @@ func rexSessionIDCtx(ctx context.Context, spec Spec, label string) string {
 	return ""
 }
 
+func rexSessionIDForBlock(blockID string) string {
+	blockID = strings.TrimSpace(blockID)
+	if blockID == "" {
+		return ""
+	}
+	out, err := runCmdCapture("rex", "--autostart=false", "block", "inspect", blockID, "--json")
+	if err != nil {
+		return ""
+	}
+	var resp struct {
+		SessionID string `json:"session_id"`
+	}
+	if json.Unmarshal([]byte(out), &resp) != nil {
+		return ""
+	}
+	return strings.TrimSpace(resp.SessionID)
+}
+
+func rexBlockFromPIDFile(spec Spec, name string) string {
+	if ValidateName(name) != nil {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(rexStateDir(spec.Name), name+".pid"))
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) >= 2 {
+		return strings.TrimSpace(fields[1])
+	}
+	return ""
+}
+
 func rexSessionExistsByID(sessionID string) (exists, known bool) {
 	if sessionID == "" {
 		return false, true
@@ -191,11 +224,66 @@ func seedIdleRexResumeState(spec Spec, name, resumeID, directory string, pol Pol
 }
 
 func killRexSessionsByLabel(spec Spec, label string) {
+	name := strings.TrimPrefix(label, spec.Prefix)
 	for _, s := range rexSessionsFor(spec) {
 		if s.Label == label && s.SessionID != "" {
+			if name != label {
+				markRexFleetKill(spec, name)
+			}
 			_, _ = runCmdCapture("rex", "kill", s.SessionID)
 		}
 	}
+}
+
+func rexFleetKillFilePath(spec Spec, name string) string {
+	return filepath.Join(rexStateDir(spec.Name), name+".fleet-kill")
+}
+
+func markRexFleetKill(spec Spec, name string) {
+	if ValidateName(name) != nil {
+		return
+	}
+	p := rexFleetKillFilePath(spec, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
+	_, _ = paths.WriteFileAtomic(p, []byte("1\n"), 0o600, nil, nil)
+}
+
+func clearRexFleetKill(spec Spec, name string) {
+	if ValidateName(name) != nil {
+		return
+	}
+	_ = os.Remove(rexFleetKillFilePath(spec, name))
+}
+
+func hasRexFleetKillFile(spec Spec, name string) bool {
+	if ValidateName(name) != nil {
+		return false
+	}
+	_, err := os.Stat(rexFleetKillFilePath(spec, name))
+	return err == nil
+}
+
+// HasRexRestartMarker reports whether a Rex session has a pending upgrade restart marker.
+func HasRexRestartMarker(harness, name string) bool {
+	spec, err := GetSpec(harness)
+	if err != nil || ValidateName(name) != nil {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(rexStateDir(spec.Name), name+".restart"))
+	return err == nil
+}
+
+// RexExitInfo describes a Rex-managed wrapper session that exited without a Fleet-initiated kill or upgrade restart.
+type RexExitInfo struct {
+	Harness    string
+	Name       string
+	RawID      string
+	PID        int
+	RexSession string
+	RexBlock   string
+	FleetKill  bool
 }
 
 func rexExitFilePath(spec Spec, name string) string {
@@ -233,6 +321,7 @@ func removeRexStartupFiles(spec Spec, name string) {
 		filepath.Join(rDir, name+".json.tmp"),
 		filepath.Join(rDir, name+".restart"),
 		filepath.Join(rDir, name+".exit"),
+		rexFleetKillFilePath(spec, name),
 		rexReadyFilePath(spec, name),
 	} {
 		_ = os.Remove(p)
@@ -290,6 +379,7 @@ func rexCaptureSnippet(sessionID, blockID string) string {
 
 func cleanupFailedRexStart(spec Spec, name, sessionID string) {
 	if sessionID != "" {
+		markRexFleetKill(spec, name)
 		_, _ = runCmdCapture("rex", "kill", sessionID)
 	}
 	removeRexStartupFiles(spec, name)
@@ -565,7 +655,7 @@ func prepareRexEnvAndHook(spec Spec, self string, stderr io.Writer) (string, str
 	return bin, pathEnv, nil
 }
 
-func runRexChild(spec Spec, bin, pathEnv string, args []string, name, curResume string, pol Policy, stateFile string, sigCh <-chan os.Signal, stdout, stderr io.Writer) (bool, error) {
+func runRexChild(spec Spec, bin, pathEnv string, args []string, name, curResume string, pol Policy, stateFile string, sigCh <-chan os.Signal, stdout, stderr io.Writer) (int, bool, error) {
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = stdout
@@ -580,9 +670,13 @@ func runRexChild(spec Spec, bin, pathEnv string, args []string, name, curResume 
 		"AGY_SESSION_STATE_FILE="+stateFile,
 	)
 	if err := cmd.Start(); err != nil {
-		return false, err
+		return 0, false, err
 	}
-	if spec.Name == HarnessCodex && cmd.Process != nil {
+	childPID := 0
+	if cmd.Process != nil {
+		childPID = cmd.Process.Pid
+	}
+	if spec.Name == HarnessCodex && childPID > 0 {
 		_ = registerCodexBinding(CodexManagedBinding{
 			Name:       name,
 			Backend:    "rex",
@@ -591,7 +685,7 @@ func runRexChild(spec Spec, bin, pathEnv string, args []string, name, curResume 
 			StateFile:  stateFile,
 			RexSession: os.Getenv("REX_SESSION"),
 			RexBlock:   os.Getenv("REX_BLOCK"),
-			PID:        cmd.Process.Pid,
+			PID:        childPID,
 			RawID:      curResume,
 		})
 	}
@@ -601,9 +695,9 @@ func runRexChild(spec Spec, bin, pathEnv string, args []string, name, curResume 
 	select {
 	case sig := <-sigCh:
 		waitInterruptedRexChild(cmd.Process, sig, sigCh, doneCh)
-		return true, fmt.Errorf("interrupted by %s", sig)
+		return childPID, true, fmt.Errorf("interrupted by %s", sig)
 	case runErr := <-doneCh:
-		return false, runErr
+		return childPID, false, runErr
 	}
 }
 
@@ -647,21 +741,56 @@ func isRexWrapperOwner(pidFile, expectedOwner string) bool {
 	return strings.TrimSpace(string(raw)) == strings.TrimSpace(expectedOwner)
 }
 
-func cleanupRexWrapperOwner(spec Spec, name, pidFile, pidOwner, stateFile, marker, exitFile, readyFile string, interrupted bool, retErr error) {
+func snapshotRexExitInfo(spec Spec, name, stateFile, curResume string, childPID int) RexExitInfo {
+	fleetKill := hasRexFleetKillFile(spec, name)
+	rawID := ""
+	if st, ok := readTrackedStateFile(stateFile); ok && st.ID != "" {
+		rawID = st.ID
+	}
+	rexSession := strings.TrimSpace(os.Getenv("REX_SESSION"))
+	rexBlock := strings.TrimSpace(os.Getenv("REX_BLOCK"))
+	if spec.Name == HarnessCodex {
+		if b, ok := readCodexBindingFile(codexBindingPath(name)); ok {
+			rawID = cmp.Or(rawID, b.RawID)
+			rexSession = cmp.Or(rexSession, b.RexSession)
+			rexBlock = cmp.Or(rexBlock, b.RexBlock)
+			if childPID <= 0 && b.PID > 0 {
+				childPID = b.PID
+			}
+		}
+	}
+	rawID = cmp.Or(rawID, curResume)
+	return RexExitInfo{
+		Harness:    spec.Name,
+		Name:       name,
+		RawID:      rawID,
+		PID:        childPID,
+		RexSession: rexSession,
+		RexBlock:   rexBlock,
+		FleetKill:  fleetKill,
+	}
+}
+
+func cleanupRexWrapperOwner(spec Spec, name, pidFile, pidOwner, stateFile, marker, exitFile, readyFile, curResume string, childPID int, interrupted bool, retErr error, onExit func(RexExitInfo)) {
 	if !isRexWrapperOwner(pidFile, pidOwner) {
 		return
 	}
+	info := snapshotRexExitInfo(spec, name, stateFile, curResume, childPID)
 	recordRexEarlyExit(stateFile, readyFile, exitFile, interrupted, retErr)
-	for _, p := range []string{pidFile, stateFile, stateFile + ".tmp", marker, readyFile} {
+	for _, p := range []string{pidFile, stateFile, stateFile + ".tmp", marker, readyFile, rexFleetKillFilePath(spec, name)} {
 		_ = os.Remove(p)
 	}
 	if spec.Name == HarnessCodex {
 		removeCodexBinding(name)
 	}
+	if onExit != nil && !info.FleetKill {
+		onExit(info)
+	}
 }
 
-// RunRexWrapper executes the internal `__rex-run` supervision loop inside a Rex block.
-func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, selfBin string, stdout, stderr io.Writer) (retErr error) {
+// RunRexWrapper executes the internal `__rex-run` supervision loop and invokes onExit
+// if the wrapper exits without a Fleet-initiated kill marker or an upgrade restart loop.
+func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, selfBin string, onExit func(RexExitInfo), stdout, stderr io.Writer) (retErr error) {
 	stdout = cmp.Or(stdout, io.Discard)
 	stderr = cmp.Or(stderr, io.Discard)
 	spec, err := GetSpec(harness)
@@ -686,8 +815,10 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 		return err
 	}
 	interrupted := false
+	curResume := resumeID
+	lastChildPID := 0
 	defer func() {
-		cleanupRexWrapperOwner(spec, name, pidFile, pidOwner, stateFile, marker, exitFile, readyFile, interrupted, retErr)
+		cleanupRexWrapperOwner(spec, name, pidFile, pidOwner, stateFile, marker, exitFile, readyFile, curResume, lastChildPID, interrupted, retErr, onExit)
 	}()
 
 	sigCh := make(chan os.Signal, 2)
@@ -700,7 +831,6 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 	if err != nil {
 		return err
 	}
-	curResume := resumeID
 	if curResume != "" && spec.Name == HarnessAgy {
 		cwd, _ := os.Getwd()
 		_ = writeTrackedStateFile(stateFile, trackedState{
@@ -741,7 +871,7 @@ func RunRexWrapper(harness, name, resumeID string, policy Policy, promptFile, se
 		}
 
 		var runErr error
-		interrupted, runErr = runRexChild(spec, bin, pathEnv, args, name, curResume, pol, stateFile, sigCh, stdout, stderr)
+		lastChildPID, interrupted, runErr = runRexChild(spec, bin, pathEnv, args, name, curResume, pol, stateFile, sigCh, stdout, stderr)
 		if interrupted {
 			return runErr
 		}

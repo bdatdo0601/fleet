@@ -106,7 +106,7 @@ func TestCodexAppServerPermissionGrace(t *testing.T) {
 			c.handleServerRequest(codexRPCMsg{ID: json.RawMessage(id), Method: method, Params: json.RawMessage(`{"threadId":"thread","command":"go test"}`)})
 		}
 		resolve := func(id int) {
-			c.handleThreadLifecycleNotification("serverRequest/resolved", "thread", map[string]any{"requestId": id})
+			c.handleThreadLifecycleNotification(t.Context(), "serverRequest/resolved", "thread", map[string]any{"requestId": id})
 		}
 		check := func(state, action string, want int) {
 			t.Helper()
@@ -212,7 +212,7 @@ func TestCodexArchiveClosesManagedTerminalOnce(t *testing.T) {
 				}
 				notify := func(method, id string) {
 					params, _ := json.Marshal(map[string]string{"threadId": id})
-					d.codexAS.handleNotification(codexRPCMsg{Method: method, Params: params})
+					d.codexAS.handleNotification(t.Context(), codexRPCMsg{Method: method, Params: params})
 					synctest.Wait()
 				}
 				notify("thread/closed", archiveTestID)
@@ -274,8 +274,8 @@ func TestCodexArchiveAppOnlyAndOtherHarness(t *testing.T) {
 	}
 	d.sessions["app"] = &trackedSession{rawID: "app", harness: "codex", backend: agents.BackendStandalone, state: "idle"}
 	d.sessions["claude"] = &trackedSession{rawID: "claude", harness: "claude", backend: agents.BackendRex, state: "working"}
-	d.codexAS.handleThreadLifecycleNotification("thread/archived", "app", nil)
-	d.codexAS.handleThreadLifecycleNotification("thread/archived", "claude", nil)
+	d.codexAS.handleThreadLifecycleNotification(t.Context(), "thread/archived", "app", nil)
+	d.codexAS.handleThreadLifecycleNotification(t.Context(), "thread/archived", "claude", nil)
 	if d.hasSession("app") || !d.hasSession("claude") {
 		t.Fatal("unexpected archive targets")
 	}

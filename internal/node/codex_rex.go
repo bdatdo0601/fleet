@@ -41,8 +41,12 @@ func (d *Daemon) reconcileCodexRex(ctx context.Context) {
 	}
 	d.mu.Unlock()
 
+	upgradeActive := d.isUpgradeActive(session.HarnessCodex)
 	listings := make(map[string]map[string]bool)
 	for ts, id := range targets {
+		if upgradeActive || (ts.name != "" && session.HasRexRestartMarker(session.HarnessCodex, ts.name)) {
+			continue
+		}
 		kind, _, _ := strings.Cut(id, ":")
 		live, checked := listings[kind]
 		if !checked {
@@ -59,10 +63,25 @@ func (d *Daemon) reconcileCodexRex(ctx context.Context) {
 			d.mu.Unlock()
 			continue
 		}
+		if ts.name != "" && session.HasRexRestartMarker(session.HarnessCodex, ts.name) {
+			d.mu.Unlock()
+			continue
+		}
 		ts.pendingAction = nil
 		seq, data := d.closeTrackedSessionLocked(ts, "rex_closed")
 		d.mu.Unlock()
 		d.writePersistedSessions(seq, data)
+		d.archiveCodexThreadAsync(ctx, ts.rawID)
+	}
+}
+
+// A SessionEnd hook or separate app-server can remove d.sessions[rawID] before
+// thread/archived arrives. Sweep live on-disk terminals whose thread is archived.
+func (d *Daemon) reconcileArchivedCodexTerminals(ctx context.Context) {
+	for _, term := range session.ManagedCodexTerminalsCtx(ctx) {
+		if session.CodexThreadArchivedOnDisk(term.RawID, term.Transcript) {
+			d.codexAS.handleCodexThreadClosedOrArchived(ctx, "thread/archived", term.RawID)
+		}
 	}
 }
 

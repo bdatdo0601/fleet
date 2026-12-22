@@ -156,13 +156,14 @@ func (c *codexAppServerClient) ensureAppThreadSession(ctx context.Context, th ma
 		return
 	}
 
+	binding, hasBinding := session.ResolveCodexThreadBindingCtx(ctx, info.id, info.cwd, info.transcriptPath, allowRexSpawn)
 	d := c.daemon
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()
 		return
 	}
-	persistSeq, persistData, hasTerminal, needGit := d.upsertCodexAppThreadLocked(info)
+	persistSeq, persistData, hasTerminal, needGit := d.upsertCodexAppThreadLocked(info, binding, hasBinding)
 	d.mu.Unlock()
 	d.writePersistedSessions(persistSeq, persistData)
 
@@ -174,7 +175,29 @@ func (c *codexAppServerClient) ensureAppThreadSession(ctx context.Context, th ma
 	}
 }
 
-func (d *Daemon) upsertCodexAppThreadLocked(info codexThreadInfo) (persistSeq uint64, persistData []byte, hasTerminal, needGit bool) {
+func applyCodexBindingLocked(ts *trackedSession, b session.CodexManagedBinding) bool {
+	changed := false
+	if v := strings.TrimSpace(b.Backend); v != "" && ts.backend != v {
+		ts.backend = v
+		changed = true
+	}
+	if v := strings.TrimSpace(b.Name); v != "" && (ts.name == "" || !ts.explicitName) {
+		ts.name = v
+		ts.explicitName = true
+		changed = true
+	}
+	if b.PID > 0 && (ts.pid == nil || *ts.pid != b.PID) {
+		pidCopy := b.PID
+		ts.pid = &pidCopy
+		changed = true
+	}
+	changed = setIfChanged(&ts.rexSession, b.RexSession) || changed
+	changed = setIfChanged(&ts.rexBlock, b.RexBlock) || changed
+	changed = setIfChanged(&ts.tmuxPane, b.TmuxPane) || changed
+	return changed
+}
+
+func (d *Daemon) upsertCodexAppThreadLocked(info codexThreadInfo, binding session.CodexManagedBinding, hasBinding bool) (persistSeq uint64, persistData []byte, hasTerminal, needGit bool) {
 	ts, exists := d.sessions[info.id]
 	if !exists {
 		backend := agents.BackendApp
@@ -191,6 +214,9 @@ func (d *Daemon) upsertCodexAppThreadLocked(info codexThreadInfo) (persistSeq ui
 			transcriptPath: info.transcriptPath,
 			state:          info.state,
 			artifacts:      map[string]agents.ArtifactInfo{},
+		}
+		if hasBinding {
+			applyCodexBindingLocked(ts, binding)
 		}
 		d.sessions[info.id] = ts
 		d.coalescePIDPlaceholdersLocked(ts, nil, info.transcriptPath)
@@ -209,6 +235,9 @@ func (d *Daemon) upsertCodexAppThreadLocked(info codexThreadInfo) (persistSeq ui
 		}
 		changed = setIfChanged(&ts.title, info.title) || changed
 		changed = setIfChanged(&ts.transcriptPath, info.transcriptPath) || changed
+		if hasBinding {
+			changed = applyCodexBindingLocked(ts, binding) || changed
+		}
 		if changed {
 			persistSeq, persistData = d.snapshotPersistLocked()
 		}

@@ -77,7 +77,7 @@ func TestCodexAppThreadSpawnCreatesFleetSessionAndOpensRex(t *testing.T) {
 			"status":     map[string]any{"type": "active"},
 		},
 	})
-	c.handleNotification(codexRPCMsg{Method: "thread/started", Params: startParams})
+	c.handleNotification(ctx, codexRPCMsg{Method: "thread/started", Params: startParams})
 
 	// Answer the thread/resume subscription request triggered by thread/started.
 	select {
@@ -123,7 +123,7 @@ func TestCodexAppThreadSpawnCreatesFleetSessionAndOpensRex(t *testing.T) {
 	startMu.Unlock()
 
 	// Duplicate thread/started must not spawn a second Rex session.
-	c.handleNotification(codexRPCMsg{Method: "thread/started", Params: startParams})
+	c.handleNotification(ctx, codexRPCMsg{Method: "thread/started", Params: startParams})
 	time.Sleep(30 * time.Millisecond)
 	startMu.Lock()
 	if len(starts) != 1 {
@@ -149,7 +149,7 @@ func TestCodexAppThreadSpawnCreatesFleetSessionAndOpensRex(t *testing.T) {
 	d.mu.Unlock()
 
 	// thread/name/updated updates the Fleet session title.
-	c.handleNotification(codexRPCMsg{
+	c.handleNotification(ctx, codexRPCMsg{
 		Method: "thread/name/updated",
 		Params: json.RawMessage(`{"threadId":"` + threadID + `","threadName":"Renamed in ChatGPT"}`),
 	})
@@ -161,7 +161,7 @@ func TestCodexAppThreadSpawnCreatesFleetSessionAndOpensRex(t *testing.T) {
 	d.mu.Unlock()
 
 	// thread/deleted closes the Fleet session and kills its attached Rex terminal.
-	c.handleNotification(codexRPCMsg{
+	c.handleNotification(ctx, codexRPCMsg{
 		Method: "thread/deleted",
 		Params: json.RawMessage(`{"threadId":"` + threadID + `"}`),
 	})
@@ -201,7 +201,7 @@ func TestCodexAppThreadSkipsSubagentEphemeralAndExistingBinding(t *testing.T) {
 		`{"thread":{"id":"01961111-1234-7000-8000-0000000000b3","cwd":` + jsonString(t, repoDir) + `,"parentThreadId":"01961111-1234-7000-8000-0000000000b0","source":"vscode","originator":"Codex Desktop"}}`,
 		`{"thread":{"id":"01961111-1234-7000-8000-0000000000b4","cwd":` + jsonString(t, repoDir) + `,"source":"exec","originator":"codex_exec"}}`,
 	} {
-		c.handleNotification(codexRPCMsg{Method: "thread/started", Params: json.RawMessage(raw)})
+		c.handleNotification(t.Context(), codexRPCMsg{Method: "thread/started", Params: json.RawMessage(raw)})
 	}
 	time.Sleep(40 * time.Millisecond)
 	d.mu.Lock()
@@ -227,7 +227,7 @@ func TestCodexAppThreadSkipsSubagentEphemeralAndExistingBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	const boundID = "01961111-1234-7000-8000-0000000000b5"
-	c.handleNotification(codexRPCMsg{
+	c.handleNotification(t.Context(), codexRPCMsg{
 		Method: "thread/started",
 		Params: json.RawMessage(`{"thread":{"id":"` + boundID + `","cwd":` + jsonString(t, repoDir) + `,"source":"vscode","originator":"Codex Desktop"}}`),
 	})

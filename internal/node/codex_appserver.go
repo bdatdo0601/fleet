@@ -204,7 +204,7 @@ func (c *codexAppServerClient) readLoop(ctx context.Context, conn codexTransport
 			continue
 		}
 		if msg.Method != "" {
-			c.handleNotification(msg)
+			c.handleNotification(ctx, msg)
 		}
 	}
 }
@@ -319,6 +319,13 @@ func (c *codexAppServerClient) call(ctx context.Context, method string, params a
 	}
 }
 
+func (c *codexAppServerClient) isConnected() bool {
+	c.mu.Lock()
+	ok := c.connected && c.conn != nil
+	c.mu.Unlock()
+	return ok
+}
+
 func (c *codexAppServerClient) isThreadLoaded(threadID string) bool {
 	c.mu.Lock()
 	ok := c.connected && c.conn != nil && c.loadedThreads[threadID]
@@ -340,14 +347,14 @@ func (c *codexAppServerClient) hasPendingAction(actionID string) bool {
 	return ok
 }
 
-func (c *codexAppServerClient) handleNotification(msg codexRPCMsg) {
+func (c *codexAppServerClient) handleNotification(ctx context.Context, msg codexRPCMsg) {
 	var params map[string]any
 	_ = json.Unmarshal(msg.Params, &params)
 	threadID := mapArgString(params, "threadId")
 
 	switch msg.Method {
 	case "thread/started", "thread/closed", "thread/archived", "thread/deleted", "thread/unarchived", "thread/name/updated", "thread/status/changed", "serverRequest/resolved":
-		c.handleThreadLifecycleNotification(msg.Method, threadID, params)
+		c.handleThreadLifecycleNotification(ctx, msg.Method, threadID, params)
 	default:
 		c.handleTurnAndDeltaNotification(msg.Method, threadID, params)
 	}

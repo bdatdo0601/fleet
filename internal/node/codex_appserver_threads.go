@@ -170,20 +170,19 @@ func (c *codexAppServerClient) handleThreadStatusChanged(threadID string, params
 	}
 }
 
-func (c *codexAppServerClient) handleThreadLifecycleNotification(method, threadID string, params map[string]any) {
+func (c *codexAppServerClient) handleThreadLifecycleNotification(ctx context.Context, method, threadID string, params map[string]any) {
 	switch method {
 	case "thread/started":
-		c.handleCodexThreadStarted(threadID, params)
+		c.handleCodexThreadStarted(ctx, threadID, params)
 	case "thread/unarchived":
 		if threadID == "" {
 			return
 		}
 		c.mu.Lock()
-		runCtx := c.runCtx
 		connected := c.connected
 		c.mu.Unlock()
-		if connected && runCtx != nil {
-			go c.subscribeThread(runCtx, threadID)
+		if connected && ctx != nil {
+			go c.subscribeThread(ctx, threadID)
 		}
 	case "thread/name/updated":
 		if threadID == "" || c.daemon == nil {
@@ -195,7 +194,7 @@ func (c *codexAppServerClient) handleThreadLifecycleNotification(method, threadI
 	case "thread/status/changed":
 		c.handleThreadStatusChanged(threadID, params)
 	case "thread/closed", "thread/archived", "thread/deleted":
-		c.handleCodexThreadClosedOrArchived(method, threadID)
+		c.handleCodexThreadClosedOrArchived(ctx, method, threadID)
 	case "serverRequest/resolved":
 		reqIDRaw, _ := json.Marshal(params["requestId"])
 		actionID := codexActionID(reqIDRaw)
@@ -208,7 +207,7 @@ func (c *codexAppServerClient) handleThreadLifecycleNotification(method, threadI
 	}
 }
 
-func (c *codexAppServerClient) handleCodexThreadStarted(threadID string, params map[string]any) {
+func (c *codexAppServerClient) handleCodexThreadStarted(ctx context.Context, threadID string, params map[string]any) {
 	id := threadID
 	var th map[string]any
 	if m, ok := params["thread"].(map[string]any); ok {
@@ -228,18 +227,36 @@ func (c *codexAppServerClient) handleCodexThreadStarted(threadID string, params 
 	}
 	c.mu.Lock()
 	c.loadedThreads[id] = true
-	runCtx := c.runCtx
+	connected := c.connected
 	alreadySub := c.subscribedThreads[id]
 	c.mu.Unlock()
 	if th != nil && c.daemon != nil {
-		c.ensureAppThreadSession(runCtx, th, true)
+		c.ensureAppThreadSession(ctx, th, true)
 	}
-	if !alreadySub && runCtx != nil {
-		go c.subscribeThread(runCtx, id)
+	if !alreadySub && connected && ctx != nil {
+		go c.subscribeThread(ctx, id)
 	}
 }
 
-func (c *codexAppServerClient) handleCodexThreadClosedOrArchived(method, threadID string) {
+func (c *codexAppServerClient) forgetThread(threadID string, clearAutoRex bool) {
+	if c == nil || threadID == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.loadedThreads, threadID)
+	delete(c.subscribedThreads, threadID)
+	delete(c.ephemeralThreads, threadID)
+	delete(c.activeTurns, threadID)
+	delete(c.agentTextBuf, threadID)
+	if clearAutoRex {
+		delete(c.autoRexSpawned, threadID)
+	}
+	c.mu.Unlock()
+	// Clear requests after closing to avoid a spurious working event.
+	c.finishThreadRequests(threadID)
+}
+
+func (c *codexAppServerClient) handleCodexThreadClosedOrArchived(ctx context.Context, method, threadID string) {
 	if threadID == "" {
 		return
 	}
@@ -254,7 +271,7 @@ func (c *codexAppServerClient) handleCodexThreadClosedOrArchived(method, threadI
 	}
 	c.mu.Unlock()
 	if c.daemon != nil {
-		c.daemon.closeCodexThreadWithReason(threadID, method)
+		c.daemon.closeCodexThreadWithReason(ctx, threadID, method)
 	}
 	// Clear requests after closing to avoid a spurious working event.
 	c.finishThreadRequests(threadID)

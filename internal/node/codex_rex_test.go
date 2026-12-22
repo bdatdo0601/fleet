@@ -44,7 +44,7 @@ func TestCodexRexCloseReachesHub(t *testing.T) {
 	var published []agents.Session
 	h.SetOnProgress(func(s agents.Session) { published = append(published, s) })
 
-	d.codexAS.handleThreadLifecycleNotification("thread/closed", archiveTestID, nil)
+	d.codexAS.handleThreadLifecycleNotification(t.Context(), "thread/closed", archiveTestID, nil)
 	listing := rexTestBlock
 	d.opts.RunCaptureCmdFn = func(_ context.Context, cmd []string) (string, string, int) {
 		if strings.Join(cmd, " ") != "rex block ls --all --quiet --short=false --autostart=false" {

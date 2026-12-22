@@ -39,7 +39,9 @@ func killAgyAppByRawID(rawID string, stdout io.Writer) bool {
 }
 
 func killRexSession(spec Spec, name, rexID string, stdout io.Writer) error {
+	markRexFleetKill(spec, name)
 	if _, err := runCmdCapture("rex", "kill", rexID); err != nil {
+		clearRexFleetKill(spec, name)
 		return err
 	}
 	removeRexStartupFiles(spec, name)
@@ -47,34 +49,73 @@ func killRexSession(spec Spec, name, rexID string, stdout io.Writer) error {
 	return nil
 }
 
-func killRexByRawID(spec Spec, rawID string, stdout io.Writer) bool {
+type rexKillCandidate struct {
+	name       string
+	rexSession string
+	rexBlock   string
+}
+
+func collectRexKillCandidates(spec Spec, rawID string) []rexKillCandidate {
+	byName := make(map[string]rexKillCandidate)
 	rDir := rexStateDir(spec.Name)
-	entries, err := os.ReadDir(rDir)
-	if err != nil {
-		return false
-	}
-	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
-			continue
-		}
-		if st, ok := readTrackedStateFile(filepath.Join(rDir, ent.Name())); ok && st.ID == rawID {
-			name := strings.TrimSuffix(ent.Name(), ".json")
-			// A generic name lookup could kill a same-named tmux session.
-			if ValidateName(name) != nil {
+	if entries, err := os.ReadDir(rDir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
 				continue
 			}
-			rexID := rexSessionID(spec, spec.Prefix+name)
-			if rexID == "" {
-				continue
-			}
-			if spec.Name == HarnessCodex {
-				if b, ok := LookupCodexBindingByName(name); ok && (b.RawID != rawID || b.Backend != "rex" || (b.RexSession != "" && b.RexSession != rexID)) {
-					continue
+			if st, ok := readTrackedStateFile(filepath.Join(rDir, ent.Name())); ok && st.ID == rawID {
+				name := strings.TrimSuffix(ent.Name(), ".json")
+				// A generic name lookup could kill a same-named tmux session.
+				if ValidateName(name) == nil {
+					byName[name] = rexKillCandidate{name: name}
 				}
 			}
-			if killRexSession(spec, name, rexID, stdout) == nil {
-				return true
+		}
+	}
+	if spec.Name == HarnessCodex {
+		for _, b := range aliveCodexRexBindingsByRawID(rawID) {
+			if ValidateName(b.Name) != nil {
+				continue
 			}
+			byName[b.Name] = rexKillCandidate{
+				name:       b.Name,
+				rexSession: b.RexSession,
+				rexBlock:   b.RexBlock,
+			}
+		}
+	}
+	out := make([]rexKillCandidate, 0, len(byName))
+	for _, c := range byName {
+		out = append(out, c)
+	}
+	return out
+}
+
+func resolveRexSessionForKill(spec Spec, c rexKillCandidate) string {
+	if rexID := rexSessionID(spec, spec.Prefix+c.name); rexID != "" {
+		return rexID
+	}
+	if c.rexSession != "" {
+		if exists, known := rexSessionExistsByID(c.rexSession); known && exists {
+			return c.rexSession
+		}
+	}
+	return rexSessionIDForBlock(cmp.Or(c.rexBlock, rexBlockFromPIDFile(spec, c.name)))
+}
+
+func killRexByRawID(spec Spec, rawID string, stdout io.Writer) bool {
+	for _, cand := range collectRexKillCandidates(spec, rawID) {
+		rexID := resolveRexSessionForKill(spec, cand)
+		if rexID == "" {
+			continue
+		}
+		if spec.Name == HarnessCodex {
+			if b, ok := LookupCodexBindingByName(cand.name); ok && (b.RawID != rawID || b.Backend != "rex" || (b.RexSession != "" && b.RexSession != rexID)) {
+				continue
+			}
+		}
+		if killRexSession(spec, cand.name, rexID, stdout) == nil {
+			return true
 		}
 	}
 	return false

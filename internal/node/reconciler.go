@@ -307,44 +307,91 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 		d.reconcileOne(ctx, id)
 	}
 	d.reconcileCodexRex(ctx)
+	d.reconcileArchivedCodexTerminals(ctx)
 }
 
-func (d *Daemon) reconcileSessionLiveness(rawID, harness, backend string, pid *int) (bool, *session.AgyConversationStatus) {
+func (d *Daemon) isUpgradeActive(harness string) bool {
+	if d.opts.IsUpgradeActiveFn != nil {
+		return d.opts.IsUpgradeActiveFn(harness)
+	}
+	return session.IsUpgradeActive(harness)
+}
+
+func (d *Daemon) adoptRefreshedCodexBinding(rawID, name string) bool {
+	b, ok := session.LookupCodexBindingByName(name)
+	if !ok || b.PID <= 0 || (b.RawID != "" && b.RawID != rawID) || !d.isPIDAlive(b.PID) {
+		return false
+	}
+	var seq uint64
+	var data []byte
+	d.mu.Lock()
+	if cur, exists := d.sessions[rawID]; exists {
+		pidCopy := b.PID
+		cur.pid = &pidCopy
+		setIfChanged(&cur.rexSession, b.RexSession)
+		setIfChanged(&cur.rexBlock, b.RexBlock)
+		seq, data = d.snapshotPersistLocked()
+	}
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
+	return true
+}
+
+func (d *Daemon) reconcileAgyAppLiveness(rawID string) (bool, *session.AgyConversationStatus) {
+	st, err := d.checkAgyStatus(rawID)
+	if err != nil {
+		return false, nil
+	}
+	if st.IsSubagent {
+		session.ForgetAgyAppSessionByID(rawID)
+		d.closeTrackedSession(rawID, "subagent")
+		return true, nil
+	}
+	if st.Archived || st.NotFound {
+		reason := "archived_in_ui"
+		if st.NotFound {
+			reason = "deleted_in_ui"
+		}
+		session.ForgetAgyAppSessionByID(rawID)
+		d.closeTrackedSession(rawID, reason)
+		return true, nil
+	}
+	if st.Title != "" {
+		var persistSeq uint64
+		var persistData []byte
+		d.mu.Lock()
+		if cur, ok := d.sessions[rawID]; ok && cur.title == "" {
+			cur.title = st.Title
+			persistSeq, persistData = d.snapshotPersistLocked()
+		}
+		d.mu.Unlock()
+		d.writePersistedSessions(persistSeq, persistData)
+	}
+	return false, &st
+}
+
+func (d *Daemon) reconcileDeadPIDLiveness(ctx context.Context, rawID, harness, backend, name string) bool {
+	if harness == session.HarnessCodex {
+		if d.isUpgradeActive(harness) || (name != "" && session.HasRexRestartMarker(harness, name)) {
+			return false
+		}
+		if name != "" && d.adoptRefreshedCodexBinding(rawID, name) {
+			return false
+		}
+	}
+	d.closeTrackedSession(rawID, "process_exited")
+	if harness == session.HarnessCodex && (backend == agents.BackendRex || backend == agents.BackendTmux) {
+		d.archiveCodexThreadAsync(ctx, rawID)
+	}
+	return true
+}
+
+func (d *Daemon) reconcileSessionLiveness(ctx context.Context, rawID, harness, backend, name string, pid *int) (bool, *session.AgyConversationStatus) {
 	if harness == "antigravity" && backend == agents.BackendApp {
-		st, err := d.checkAgyStatus(rawID)
-		if err != nil {
-			return false, nil
-		}
-		if st.IsSubagent {
-			session.ForgetAgyAppSessionByID(rawID)
-			d.closeTrackedSession(rawID, "subagent")
-			return true, nil
-		}
-		if st.Archived || st.NotFound {
-			reason := "archived_in_ui"
-			if st.NotFound {
-				reason = "deleted_in_ui"
-			}
-			session.ForgetAgyAppSessionByID(rawID)
-			d.closeTrackedSession(rawID, reason)
-			return true, nil
-		}
-		if st.Title != "" {
-			var persistSeq uint64
-			var persistData []byte
-			d.mu.Lock()
-			if cur, ok := d.sessions[rawID]; ok && cur.title == "" {
-				cur.title = st.Title
-				persistSeq, persistData = d.snapshotPersistLocked()
-			}
-			d.mu.Unlock()
-			d.writePersistedSessions(persistSeq, persistData)
-		}
-		return false, &st
+		return d.reconcileAgyAppLiveness(rawID)
 	}
 	if pid != nil && *pid > 1 && !d.isPIDAlive(*pid) {
-		d.closeTrackedSession(rawID, "process_exited")
-		return true, nil
+		return d.reconcileDeadPIDLiveness(ctx, rawID, harness, backend, name), nil
 	}
 	return false, nil
 }
@@ -484,6 +531,7 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 		return
 	}
 	harness, backend, cwd, pid, state := ts.harness, ts.backend, ts.cwd, ts.pid, ts.state
+	name := ts.name
 	transcriptPath := ts.transcriptPath
 	var remoteProbeTarget *trackedSession
 	if shouldProbeRemoteURL(ts) {
@@ -493,14 +541,14 @@ func (d *Daemon) reconcileOne(ctx context.Context, rawID string) {
 
 	// A separate Codex app server or a disconnected node can miss the notification.
 	if harness == session.HarnessCodex && session.CodexThreadArchivedOnDisk(rawID, transcriptPath) {
-		d.codexAS.handleCodexThreadClosedOrArchived("thread/archived", rawID)
+		d.codexAS.handleCodexThreadClosedOrArchived(ctx, "thread/archived", rawID)
 		return
 	}
 	if harness == session.HarnessClaude && session.ClaudeTranscriptArchived(rawID, transcriptPath) {
-		d.closeClaudeArchivedSession(rawID, "claude_archived_in_app")
+		d.closeClaudeArchivedSession(ctx, rawID, "claude_archived_in_app")
 		return
 	}
-	closed, agyStatus := d.reconcileSessionLiveness(rawID, harness, backend, pid)
+	closed, agyStatus := d.reconcileSessionLiveness(ctx, rawID, harness, backend, name, pid)
 	if closed {
 		return
 	}

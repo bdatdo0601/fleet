@@ -2,6 +2,7 @@ package session
 
 import (
 	"cmp"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -275,7 +276,7 @@ func LookupCodexBindingByName(name string) (CodexManagedBinding, bool) {
 	return out, ok
 }
 
-func syncCodexBindingState(b CodexManagedBinding, rawID, cwd, transcript string) {
+func syncCodexBindingStateCtx(ctx context.Context, b CodexManagedBinding, rawID, cwd, transcript string) {
 	if rawID == "" {
 		return
 	}
@@ -313,7 +314,7 @@ func syncCodexBindingState(b CodexManagedBinding, rawID, cwd, transcript string)
 		if b.TmuxPane == "" {
 			return
 		}
-		existing, hasExisting := parseTrackedState(tmuxShowPaneOption(b.TmuxPane, spec.PaneOption))
+		existing, hasExisting := parseTrackedState(tmuxShowPaneOptionCtx(ctx, b.TmuxPane, spec.PaneOption))
 		if hasExisting && existing.ID == rawID && (transcript == "" || existing.Transcript == transcript) && existing.PID == strconv.Itoa(b.PID) {
 			return
 		}
@@ -325,7 +326,7 @@ func syncCodexBindingState(b CodexManagedBinding, rawID, cwd, transcript string)
 			Policy:     pol,
 		})
 		if mErr == nil {
-			_ = tmuxSetPaneOption(b.TmuxPane, spec.PaneOption, string(data))
+			_ = tmuxSetPaneOptionCtx(ctx, b.TmuxPane, spec.PaneOption, string(data))
 		}
 	}
 }
@@ -357,6 +358,128 @@ func loadAliveCodexBindingsLocked() []CodexManagedBinding {
 	return alive
 }
 
+// ManagedCodexTerminal describes a live Fleet-managed Codex Rex or tmux terminal on disk.
+type ManagedCodexTerminal struct {
+	Name       string
+	Backend    string
+	RawID      string
+	Transcript string
+	RexSession string
+	RexBlock   string
+	PID        int
+}
+
+func aliveCodexRexBindingsByRawID(rawID string) []CodexManagedBinding {
+	if rawID == "" {
+		return nil
+	}
+	var out []CodexManagedBinding
+	_ = withCodexBindingsLock(func() error {
+		for _, b := range loadAliveCodexBindingsLocked() {
+			if b.Backend == "rex" && b.RawID == rawID {
+				out = append(out, b)
+			}
+		}
+		return nil
+	})
+	return out
+}
+
+func collectLiveRexCodexTerminalsCtx(ctx context.Context, byName map[string]ManagedCodexTerminal) {
+	spec, err := GetSpec(HarnessCodex)
+	if err != nil {
+		return
+	}
+	rDir := rexStateDir(spec.Name)
+	entries, err := os.ReadDir(rDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		name := strings.TrimSuffix(ent.Name(), ".json")
+		if ValidateName(name) != nil {
+			continue
+		}
+		st, ok := readTrackedStateFile(filepath.Join(rDir, ent.Name()))
+		if !ok || ValidateUUID(st.ID) != nil {
+			continue
+		}
+		if cur, exists := byName[name]; exists {
+			if cur.RawID == st.ID && cur.Transcript == "" && st.Transcript != "" {
+				cur.Transcript = st.Transcript
+				byName[name] = cur
+			}
+			continue
+		}
+		_, rexBlk, wrapperAlive := rexWrapperPIDCtx(ctx, spec, name)
+		pid, _ := strconv.Atoi(strings.TrimSpace(st.PID))
+		if !wrapperAlive && (pid <= 1 || !hookPIDAlive(pid)) {
+			continue
+		}
+		byName[name] = ManagedCodexTerminal{
+			Name:       name,
+			Backend:    "rex",
+			RawID:      st.ID,
+			Transcript: st.Transcript,
+			RexBlock:   rexBlk,
+			PID:        pid,
+		}
+	}
+}
+
+// ManagedCodexTerminalsCtx returns live Fleet-managed Codex terminals discovered from bindings and rex state files.
+func ManagedCodexTerminalsCtx(ctx context.Context) []ManagedCodexTerminal {
+	byName := make(map[string]ManagedCodexTerminal)
+	_ = withCodexBindingsLock(func() error {
+		for _, b := range loadAliveCodexBindingsLocked() {
+			if ValidateUUID(b.RawID) != nil || ValidateName(b.Name) != nil {
+				continue
+			}
+			transcript := ""
+			if b.StateFile != "" {
+				if st, ok := readTrackedStateFile(b.StateFile); ok && st.ID == b.RawID {
+					transcript = st.Transcript
+				}
+			}
+			byName[b.Name] = ManagedCodexTerminal{
+				Name:       b.Name,
+				Backend:    b.Backend,
+				RawID:      b.RawID,
+				Transcript: transcript,
+				RexSession: b.RexSession,
+				RexBlock:   b.RexBlock,
+				PID:        b.PID,
+			}
+		}
+		return nil
+	})
+	collectLiveRexCodexTerminalsCtx(ctx, byName)
+	out := make([]ManagedCodexTerminal, 0, len(byName))
+	for _, t := range byName {
+		out = append(out, t)
+	}
+	slices.SortFunc(out, func(a, b ManagedCodexTerminal) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
+// HasManagedCodexTerminalByRawIDCtx reports whether a live Fleet-managed Codex terminal exists on disk for rawID.
+func HasManagedCodexTerminalByRawIDCtx(ctx context.Context, rawID string) bool {
+	if ValidateUUID(rawID) != nil {
+		return false
+	}
+	for _, t := range ManagedCodexTerminalsCtx(ctx) {
+		if t.RawID == rawID {
+			return true
+		}
+	}
+	return false
+}
+
 // ManagedCodexThreadIDs snapshots live Rex and tmux bindings before kill-all removes them.
 func ManagedCodexThreadIDs() []string {
 	var ids []string
@@ -374,6 +497,12 @@ func ManagedCodexThreadIDs() []string {
 // ResolveCodexHookContext matches a Codex hook payload back to its Fleet-managed session binding,
 // atomically claiming an unclaimed binding in the same working directory on first hook arrival.
 func ResolveCodexHookContext(rawID, cwd, transcript string) (CodexManagedBinding, bool) {
+	return ResolveCodexThreadBindingCtx(context.Background(), rawID, cwd, transcript, true)
+}
+
+// ResolveCodexThreadBindingCtx matches a Codex thread ID back to its alive Fleet-managed session binding.
+// When allowClaimUnclaimed is true, an unclaimed binding in the same canonical working directory is claimed.
+func ResolveCodexThreadBindingCtx(ctx context.Context, rawID, cwd, transcript string, allowClaimUnclaimed bool) (CodexManagedBinding, bool) {
 	var matched CodexManagedBinding
 	var found bool
 	_ = withCodexBindingsLock(func() error {
@@ -381,14 +510,14 @@ func ResolveCodexHookContext(rawID, cwd, transcript string) (CodexManagedBinding
 		if rawID != "" {
 			for _, b := range alive {
 				if b.RawID == rawID {
-					syncCodexBindingState(b, rawID, cwd, transcript)
+					syncCodexBindingStateCtx(ctx, b, rawID, cwd, transcript)
 					matched = b
 					found = true
 					return nil
 				}
 			}
 		}
-		if rawID == "" || strings.HasPrefix(rawID, "pid-") || strings.TrimSpace(cwd) == "" {
+		if !allowClaimUnclaimed || rawID == "" || strings.HasPrefix(rawID, "pid-") || strings.TrimSpace(cwd) == "" {
 			return nil
 		}
 		wantDir := canonicalPath(cwd)
@@ -400,7 +529,7 @@ func ResolveCodexHookContext(rawID, cwd, transcript string) (CodexManagedBinding
 			if err := writeCodexBinding(b); err != nil {
 				return err
 			}
-			syncCodexBindingState(b, rawID, cwd, transcript)
+			syncCodexBindingStateCtx(ctx, b, rawID, cwd, transcript)
 			matched = b
 			found = true
 			return nil

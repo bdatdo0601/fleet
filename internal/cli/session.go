@@ -146,7 +146,13 @@ func runSessionRexRun(harness string, pos []string, policyRaw, promptFile string
 	if len(pos) == 2 {
 		resumeID = pos[1]
 	}
-	return session.RunRexWrapper(harness, pos[0], resumeID, pol, promptFile, "", cio.Stdout, cio.Stderr)
+	onExit := func(info session.RexExitInfo) {
+		if info.FleetKill || (info.RawID == "" && info.PID <= 0 && info.Name == "") {
+			return
+		}
+		node.NotifyLocalRexSessionExited(info.Harness, info.Name, info.RawID, info.PID, info.RexSession, info.RexBlock, cio.Stderr)
+	}
+	return session.RunRexWrapper(harness, pos[0], resumeID, pol, promptFile, "", onExit, cio.Stdout, cio.Stderr)
 }
 
 func runSessionExecPrompt(harness string, args []string) error {

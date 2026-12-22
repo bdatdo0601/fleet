@@ -145,7 +145,7 @@ sys.exit(0)
 	t.Setenv("FLEET_STATE_DIR", filepath.Dir(rDir))
 	t.Setenv("REX_BLOCK", "old-block")
 	var out, errBuf bytes.Buffer
-	_ = RunRexWrapper("claude", "own-test", "", PolicyAuto, "", testFleetBin, &out, &errBuf)
+	_ = RunRexWrapper("claude", "own-test", "", PolicyAuto, "", testFleetBin, nil, &out, &errBuf)
 
 	pidRaw, err := os.ReadFile(filepath.Join(rDir, "own-test.pid"))
 	if err != nil || strings.TrimSpace(string(pidRaw)) != "999999 new-block" {
@@ -162,7 +162,7 @@ sys.exit(0)
 	if err := os.WriteFile(filepath.Join(rDir, "clean-test.json"), []byte(`{"id":"mine"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_ = RunRexWrapper("claude", "clean-test", "", PolicyAuto, "", testFleetBin, &out, &errBuf)
+	_ = RunRexWrapper("claude", "clean-test", "", PolicyAuto, "", testFleetBin, nil, &out, &errBuf)
 	if _, err := os.Stat(filepath.Join(rDir, "clean-test.pid")); !os.IsNotExist(err) {
 		t.Fatalf("expected owning RunRexWrapper to remove its pidFile, stat err=%v", err)
 	}
