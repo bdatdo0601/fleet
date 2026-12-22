@@ -238,7 +238,9 @@ func (c *codexAppServerClient) handshake(ctx context.Context) error {
 	if raw, err := c.call(hsCtx, "thread/loaded/list", map[string]any{}); err == nil {
 		if json.Unmarshal(raw, &loaded) == nil {
 			c.mu.Lock()
-			c.loadedThreads = map[string]bool{}
+			if c.loadedThreads == nil {
+				c.loadedThreads = map[string]bool{}
+			}
 			for _, id := range loaded.Data {
 				if id != "" {
 					c.loadedThreads[id] = true
