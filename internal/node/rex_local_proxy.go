@@ -24,7 +24,8 @@ import (
 )
 
 // RexLocalProxyRegisterReq configures a daemon-hosted Rex Desktop Unix socket proxy.
-// Token is kept strictly in memory and never persisted or returned.
+// Token is persisted via the platform secret store so sockets survive fleet node restarts,
+// and never returned over IPC.
 type RexLocalProxyRegisterReq struct {
 	TargetDevice string `json:"target_device"`
 	LeaseID      string `json:"lease_id"`
@@ -52,6 +53,7 @@ type activeLocalRexProxy struct {
 	target    string
 	leaseID   string
 	sockPath  string
+	rawURL    string
 	targetURL *url.URL
 	expiresAt time.Time
 	ln        net.Listener
@@ -132,6 +134,7 @@ func (p *activeLocalRexProxy) closeAll() {
 // RexLocalProxyManager hosts stable per-Mac Unix sockets inside fleet node for /Applications/Rex.app/.
 type RexLocalProxyManager struct {
 	baseDir    string
+	store      rexProxyStore
 	verifyPeer func(net.Conn) error
 	tlsCfg     *tls.Config
 	stderr     io.Writer
@@ -141,13 +144,23 @@ type RexLocalProxyManager struct {
 }
 
 // NewRexLocalProxyManager creates a RexLocalProxyManager.
+// When baseDir is empty (production daemon), secrets persist in the OS secret store.
+// When a custom baseDir is supplied (tests), secrets persist in <baseDir>/proxies.json (0600).
 func NewRexLocalProxyManager(baseDir string, stderr io.Writer) *RexLocalProxyManager {
-	dir := cmp.Or(strings.TrimSpace(baseDir), filepath.Join(paths.LocalStateRoot(), "fleet-rex"))
+	trimmed := strings.TrimSpace(baseDir)
+	dir := cmp.Or(trimmed, filepath.Join(paths.LocalStateRoot(), "fleet-rex"))
 	if stderr == nil {
 		stderr = io.Discard
 	}
+	var store rexProxyStore
+	if trimmed == "" {
+		store = defaultRexProxyStore(dir)
+	} else {
+		store = &fileRexProxyStore{path: filepath.Join(dir, "proxies.json")}
+	}
 	return &RexLocalProxyManager{
 		baseDir:    dir,
+		store:      store,
 		verifyPeer: checkRexAppPeer,
 		stderr:     stderr,
 		proxies:    map[string]*activeLocalRexProxy{},
@@ -193,6 +206,11 @@ func prepareStableRexSocket(baseDir, target string) (string, error) {
 
 // Register creates or replaces the stable daemon-hosted Rex Desktop socket for req.TargetDevice.
 func (m *RexLocalProxyManager) Register(req RexLocalProxyRegisterReq) (RexLocalProxyInfo, error) {
+	info, err := m.register(req, true)
+	return info, err
+}
+
+func (m *RexLocalProxyManager) register(req RexLocalProxyRegisterReq, persist bool) (RexLocalProxyInfo, error) {
 	target := strings.ToLower(strings.TrimSpace(req.TargetDevice))
 	if target == "" || !paths.NamePattern.MatchString(target) {
 		return RexLocalProxyInfo{}, fmt.Errorf("invalid target_device %q", req.TargetDevice)
@@ -244,6 +262,7 @@ func (m *RexLocalProxyManager) Register(req RexLocalProxyRegisterReq) (RexLocalP
 		target:    target,
 		leaseID:   leaseID,
 		sockPath:  sockPath,
+		rawURL:    strings.TrimSpace(req.RexURL),
 		targetURL: targetURL,
 		expiresAt: exp.UTC(),
 		ln:        ln,
@@ -260,7 +279,65 @@ func (m *RexLocalProxyManager) Register(req RexLocalProxyRegisterReq) (RexLocalP
 	m.mu.Unlock()
 
 	go m.serve(ctx, p)
+	if persist {
+		m.persistCurrent()
+	}
 	return p.info(), nil
+}
+
+func (m *RexLocalProxyManager) persistCurrent() {
+	if m.store == nil {
+		return
+	}
+	now := time.Now().UTC()
+	m.mu.Lock()
+	entries := make([]persistedRexProxy, 0, len(m.proxies))
+	for _, p := range m.proxies {
+		tok := p.getToken()
+		if tok == "" || !now.Before(p.expiresAt) {
+			continue
+		}
+		entries = append(entries, persistedRexProxy{
+			TargetDevice: p.target,
+			LeaseID:      p.leaseID,
+			RexURL:       p.rawURL,
+			Token:        tok,
+			ExpiresAt:    p.expiresAt.Format(time.RFC3339),
+		})
+	}
+	m.mu.Unlock()
+	sort.Slice(entries, func(i, j int) bool { return entries[i].TargetDevice < entries[j].TargetDevice })
+	if err := m.store.Save(entries); err != nil {
+		_, _ = fmt.Fprintf(m.stderr, "fleet node rex proxy store save warning: %v\n", err)
+	}
+}
+
+// Restore reloads non-expired persisted Rex Desktop sockets from the secret store and prunes expired entries.
+func (m *RexLocalProxyManager) Restore() int {
+	if m.store == nil {
+		return 0
+	}
+	entries, err := m.store.Load()
+	if err != nil {
+		_, _ = fmt.Fprintf(m.stderr, "fleet node rex proxy store load warning: %v\n", err)
+		return 0
+	}
+	if len(entries) == 0 {
+		return 0
+	}
+	restored := 0
+	pruned := false
+	for _, e := range entries {
+		if _, err := m.register(RexLocalProxyRegisterReq(e), false); err != nil {
+			pruned = true
+			continue
+		}
+		restored++
+	}
+	if pruned {
+		m.persistCurrent()
+	}
+	return restored
 }
 
 func (m *RexLocalProxyManager) serve(ctx context.Context, p *activeLocalRexProxy) {
@@ -368,7 +445,7 @@ func (m *RexLocalProxyManager) handleConn(ctx context.Context, p *activeLocalRex
 	_ = resp.Body.Close()
 }
 
-// CloseTarget immediately closes the local Rex proxy socket for target.
+// CloseTarget immediately closes the local Rex proxy socket for target and removes it from the secret store.
 func (m *RexLocalProxyManager) CloseTarget(target string) int {
 	key := strings.ToLower(strings.TrimSpace(target))
 	if key == "" {
@@ -384,10 +461,11 @@ func (m *RexLocalProxyManager) CloseTarget(target string) int {
 		return 0
 	}
 	p.closeAll()
+	m.persistCurrent()
 	return 1
 }
 
-// CloseByLeaseID immediately closes any local Rex proxy matching leaseID.
+// CloseByLeaseID immediately closes any local Rex proxy matching leaseID and updates the secret store.
 func (m *RexLocalProxyManager) CloseByLeaseID(leaseID string) int {
 	id := strings.TrimSpace(leaseID)
 	if id == "" {
@@ -405,11 +483,26 @@ func (m *RexLocalProxyManager) CloseByLeaseID(leaseID string) int {
 	for _, p := range matched {
 		p.closeAll()
 	}
+	if len(matched) > 0 {
+		m.persistCurrent()
+	}
 	return len(matched)
 }
 
-// CloseAll immediately closes every local Rex proxy socket and deletes socket files.
+// CloseAll immediately closes every local Rex proxy socket, deletes socket files, and clears the secret store.
 func (m *RexLocalProxyManager) CloseAll() int {
+	closed := m.Shutdown()
+	if m.store != nil {
+		if err := m.store.Clear(); err != nil {
+			_, _ = fmt.Fprintf(m.stderr, "fleet node rex proxy store clear warning: %v\n", err)
+		}
+	}
+	return closed
+}
+
+// Shutdown closes every in-memory listener/connection and removes socket files
+// without deleting persisted entries from the secret store (used on graceful daemon restart).
+func (m *RexLocalProxyManager) Shutdown() int {
 	m.mu.Lock()
 	list := make([]*activeLocalRexProxy, 0, len(m.proxies))
 	for _, p := range m.proxies {

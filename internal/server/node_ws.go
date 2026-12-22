@@ -231,6 +231,9 @@ func handleNodeFrame(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundle
 	case "hello":
 		if frame.Hello != nil {
 			handleNodeHello(ctx, fleet, bundleFn, caller, device, conn, *frame.Hello)
+			if len(rexHubs) > 0 && rexHubs[0] != nil {
+				go rexHubs[0].ReopenTargetLeases(device, "rex")
+			}
 		}
 	case "snapshot":
 		if frame.Snapshot == nil {

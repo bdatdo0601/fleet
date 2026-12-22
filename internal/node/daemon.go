@@ -303,6 +303,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if d.rexProxies != nil {
+		d.rexProxies.Restore() //nolint:contextcheck // daemon-hosted sockets outlive startup call and close on Shutdown/CloseAll
+	}
 	defer func() {
 		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		_ = udsSrv.Shutdown(shutCtx)
@@ -323,7 +326,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.rexTunnels.CloseAll()
 		}
 		if d.rexProxies != nil {
-			d.rexProxies.CloseAll()
+			d.rexProxies.Shutdown()
 		}
 		if d.authPresets != nil {
 			d.authPresets.CloseAll(ctx)

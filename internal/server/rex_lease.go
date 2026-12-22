@@ -34,18 +34,19 @@ const (
 )
 
 type activeRexLease struct {
-	mu           sync.Mutex
-	lease        registry.RexLease
-	session      *yamux.Session
-	conns        map[net.Conn]struct{}
-	lastActivity time.Time
-	expiresAt    time.Time
-	idleTimeout  time.Duration
-	tunnelReady  chan struct{}
-	readyClosed  bool
-	closed       bool
-	closeOnce    sync.Once
-	timer        *time.Timer
+	mu             sync.Mutex
+	lease          registry.RexLease
+	session        *yamux.Session
+	conns          map[net.Conn]struct{}
+	lastActivity   time.Time
+	expiresAt      time.Time
+	idleTimeout    time.Duration
+	tunnelReady    chan struct{}
+	readyClosed    bool
+	lastReopenSent time.Time
+	closed         bool
+	closeOnce      sync.Once
+	timer          *time.Timer
 }
 
 func (a *activeRexLease) markTunnelReady() {
@@ -135,9 +136,9 @@ type RexHub struct {
 	targetPolicyCaps    func(target string) (maxTTL, maxIdle time.Duration, policyOK bool)
 }
 
-// NewRexHub constructs a RexHub bound to fleet.
+// NewRexHub constructs a RexHub bound to fleet and restores unexpired active leases from SQLite.
 func NewRexHub(fleet *core.Fleet) *RexHub {
-	return &RexHub{
+	h := &RexHub{
 		fleet:               fleet,
 		leases:              map[string]*activeRexLease{},
 		byTarget:            map[string]map[string]*activeRexLease{},
@@ -148,6 +149,8 @@ func NewRexHub(fleet *core.Fleet) *RexHub {
 		nowFn:               func() time.Time { return time.Now().UTC() },
 		tunnelAcceptTimeout: rexDefaultTunnelTimeout,
 	}
+	h.RestoreActiveLeases()
+	return h
 }
 
 func (h *RexHub) now() time.Time {
@@ -402,13 +405,15 @@ func (h *RexHub) evaluateTrust(caller, target *registry.Device, peerIP string, a
 }
 
 func (h *RexHub) registerLease(l registry.RexLease, expiresAt time.Time, idleTimeout time.Duration) {
+	now := h.now()
 	a := &activeRexLease{
-		lease:        l,
-		conns:        map[net.Conn]struct{}{},
-		lastActivity: h.now(),
-		expiresAt:    expiresAt,
-		idleTimeout:  idleTimeout,
-		tunnelReady:  make(chan struct{}),
+		lease:          l,
+		conns:          map[net.Conn]struct{}{},
+		lastActivity:   now,
+		expiresAt:      expiresAt,
+		idleTimeout:    idleTimeout,
+		tunnelReady:    make(chan struct{}),
+		lastReopenSent: now,
 	}
 	targetKey := strings.ToLower(strings.TrimSpace(l.TargetDevice))
 	h.mu.Lock()

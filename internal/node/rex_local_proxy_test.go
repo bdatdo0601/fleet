@@ -148,3 +148,145 @@ func TestRexLocalProxyManagerRegisterProxyPeerCheckAndRevoke(t *testing.T) {
 		t.Fatalf("expected socket removed after close, stat err=%v", err)
 	}
 }
+
+func TestRexLocalProxyManagerShutdownRestoreAndRevokeErasesStore(t *testing.T) {
+	var gotAuth string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer up.Close()
+
+	baseDir, err := os.MkdirTemp("/tmp", "fleet-rex-persist-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(baseDir) }()
+
+	allowAll := func(net.Conn) error { return nil }
+	mgr1 := NewRexLocalProxyManager(baseDir, io.Discard)
+	mgr1.verifyPeer = allowAll
+
+	expFuture := time.Now().UTC().Add(15 * time.Minute).Format(time.RFC3339)
+	expPast := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+
+	if _, err := mgr1.Register(RexLocalProxyRegisterReq{
+		TargetDevice: "mini",
+		LeaseID:      "lease-mini",
+		RexURL:       up.URL,
+		Token:        "tok-mini",
+		ExpiresAt:    expFuture,
+	}); err != nil {
+		t.Fatalf("Register mini: %v", err)
+	}
+	if _, err := mgr1.Register(RexLocalProxyRegisterReq{
+		TargetDevice: "mbpppf2",
+		LeaseID:      "lease-mbp",
+		RexURL:       up.URL,
+		Token:        "tok-mbp",
+		ExpiresAt:    expFuture,
+	}); err != nil {
+		t.Fatalf("Register mbpppf2: %v", err)
+	}
+
+	// Verify file permissions are strictly 0600.
+	storePath := filepath.Join(baseDir, "proxies.json")
+	fi, err := os.Stat(storePath)
+	if err != nil {
+		t.Fatalf("stat store: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected store mode 0600, got %04o", fi.Mode().Perm())
+	}
+
+	// Graceful daemon restart: Shutdown removes sockets but preserves persisted entries.
+	if n := mgr1.Shutdown(); n != 2 {
+		t.Fatalf("expected Shutdown=2, got %d", n)
+	}
+	miniSock := filepath.Join(baseDir, "mini.sock")
+	if _, err := os.Stat(miniSock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected mini.sock removed after Shutdown, err=%v", err)
+	}
+
+	// Inject an expired entry into store and confirm Restore prunes it while restoring active ones.
+	loaded, err := mgr1.store.Load()
+	if err != nil {
+		t.Fatalf("store.Load: %v", err)
+	}
+	loaded = append(loaded, persistedRexProxy{
+		TargetDevice: "stale",
+		LeaseID:      "lease-stale",
+		RexURL:       up.URL,
+		Token:        "tok-stale",
+		ExpiresAt:    expPast,
+	})
+	if err := mgr1.store.Save(loaded); err != nil {
+		t.Fatalf("store.Save: %v", err)
+	}
+
+	mgr2 := NewRexLocalProxyManager(baseDir, io.Discard)
+	mgr2.verifyPeer = allowAll
+	defer mgr2.CloseAll()
+
+	if n := mgr2.Restore(); n != 2 {
+		t.Fatalf("expected Restore=2, got %d", n)
+	}
+	afterPrune, err := mgr2.store.Load()
+	if err != nil || len(afterPrune) != 2 {
+		t.Fatalf("expected expired entry pruned to 2 entries, got %d err=%v", len(afterPrune), err)
+	}
+
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", miniSock)
+			},
+		},
+	}
+	resp, err := httpClient.Get("http://rex/api/whoami")
+	if err != nil {
+		t.Fatalf("restored proxy GET: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || gotAuth != "Bearer tok-mini" {
+		t.Fatalf("unexpected restored proxy result: status=%d auth=%q", resp.StatusCode, gotAuth)
+	}
+
+	// CloseByLeaseID must remove only mini from the store.
+	if n := mgr2.CloseByLeaseID("lease-mini"); n != 1 {
+		t.Fatalf("expected CloseByLeaseID=1, got %d", n)
+	}
+	afterLeaseClose, err := mgr2.store.Load()
+	if err != nil || len(afterLeaseClose) != 1 || afterLeaseClose[0].TargetDevice != "mbpppf2" {
+		t.Fatalf("expected only mbpppf2 left in store, got %+v err=%v", afterLeaseClose, err)
+	}
+
+	// CloseTarget must remove mbpppf2 and clear the file completely.
+	if n := mgr2.CloseTarget("mbpppf2"); n != 1 {
+		t.Fatalf("expected CloseTarget=1, got %d", n)
+	}
+	if _, err := os.Stat(storePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected store file deleted after last target closed, err=%v", err)
+	}
+
+	// CloseAll must also erase persisted entries.
+	if _, err := mgr2.Register(RexLocalProxyRegisterReq{
+		TargetDevice: "mini",
+		LeaseID:      "lease-mini-2",
+		RexURL:       up.URL,
+		Token:        "tok-mini-2",
+		ExpiresAt:    expFuture,
+	}); err != nil {
+		t.Fatalf("re-register mini: %v", err)
+	}
+	if n := mgr2.CloseAll(); n != 1 {
+		t.Fatalf("expected CloseAll=1, got %d", n)
+	}
+	mgr3 := NewRexLocalProxyManager(baseDir, io.Discard)
+	mgr3.verifyPeer = allowAll
+	defer mgr3.CloseAll()
+	if n := mgr3.Restore(); n != 0 {
+		t.Fatalf("expected Restore=0 after CloseAll, got %d", n)
+	}
+}

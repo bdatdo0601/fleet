@@ -32,6 +32,7 @@ import (
 type RexTunnelOpts struct {
 	Device        string
 	APIURL        string
+	AdminToken    string
 	HomeDir       string
 	PolicyPath    string
 	HubPubKeyPath string
@@ -182,7 +183,7 @@ func (m *RexTunnelManager) HandleLeaseOpen(ctx context.Context, frame agents.Rex
 	if err != nil {
 		return err
 	}
-	conn, err := dialNodeWSBinary(ctx, wsURL, m.opts.TLSConfig, m.opts.DialTimeout)
+	conn, err := dialNodeWSBinary(ctx, wsURL, m.opts.TLSConfig, m.opts.AdminToken, m.opts.DialTimeout)
 	if err != nil {
 		return err
 	}
@@ -289,7 +290,7 @@ func (m *RexTunnelManager) ActiveCount() int {
 	return len(m.tunnels)
 }
 
-func dialNodeWSBinary(ctx context.Context, rawURL string, tlsCfg *tls.Config, timeout time.Duration) (net.Conn, error) {
+func dialNodeWSBinary(ctx context.Context, rawURL string, tlsCfg *tls.Config, adminToken string, timeout time.Duration) (net.Conn, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
@@ -326,9 +327,17 @@ func dialNodeWSBinary(ctx context.Context, rawURL string, tlsCfg *tls.Config, ti
 	var keyRaw [16]byte
 	_, _ = rand.Read(keyRaw[:])
 	wsKey := base64.StdEncoding.EncodeToString(keyRaw[:])
+	tok := strings.TrimSpace(adminToken)
+	if tok == "" {
+		tok = client.LocalAdminToken(rawURL)
+	}
+	adminHeader := ""
+	if tok != "" {
+		adminHeader = "X-Fleet-Admin-Token: " + tok + "\r\n"
+	}
 	reqStr := fmt.Sprintf(
-		"GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
-		u.RequestURI(), u.Host, wsKey,
+		"GET %s HTTP/1.1\r\nHost: %s\r\n%sUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+		u.RequestURI(), u.Host, adminHeader, wsKey,
 	)
 	if _, err := io.WriteString(conn, reqStr); err != nil {
 		_ = conn.Close()
