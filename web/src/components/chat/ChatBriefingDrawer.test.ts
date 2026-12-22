@@ -1241,4 +1241,60 @@ describe('ChatBriefingDrawer', () => {
     expect(screen.queryByText('Wait for remaining CI jobs and squash merge to land')).toBeNull();
     expect(screen.queryAllByText(/Complete squash merge/)).toHaveLength(1);
   });
+
+  it('expands and collapses multiple Go-shaped recently_cleared items keyed by id', async () => {
+    const now = Date.now();
+    const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    testServer.use(
+      http.get('/v1/assistant/briefing', () =>
+        HttpResponse.json({
+          items: [],
+          recently_cleared: [
+            {
+              id: 'br-clr-1',
+              category: 'ci',
+              channel_id: 'work',
+              state: 'resolved',
+              headline: 'Deploy #501 completed',
+              resolution_reason: 'All smoke checks passed',
+              resolved_by: 'triage',
+              resolved_at: iso(-2 * 60_000),
+            },
+            {
+              id: 'br-clr-2',
+              category: 'github',
+              channel_id: 'work',
+              state: 'expired',
+              headline: 'PR #88 review reminder',
+              resolution_reason: 'Merged upstream',
+              resolved_by: 'system',
+              resolved_at: iso(-5 * 60_000),
+            },
+          ],
+          counts: { total: 0, action: 0, fyi: 0, deferred: 0 },
+          max_items: 24,
+        })
+      )
+    );
+
+    render(ChatBriefingDrawer, { props: { active: true } });
+
+    const toggle = await screen.findByRole('button', { name: /Recently auto-cleared \(2\)/ });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByText('Deploy #501 completed')).toBeNull();
+    expect(screen.queryByText('PR #88 review reminder')).toBeNull();
+
+    await fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    await screen.findByText('Deploy #501 completed');
+    await screen.findByText('All smoke checks passed');
+    await screen.findByText('PR #88 review reminder');
+    await screen.findByText('Merged upstream');
+
+    await fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByText('Deploy #501 completed')).toBeNull();
+    expect(screen.queryByText('PR #88 review reminder')).toBeNull();
+  });
 });
