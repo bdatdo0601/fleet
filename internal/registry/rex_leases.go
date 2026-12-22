@@ -170,3 +170,20 @@ func (r *Registry) RevokeRexLeasesForDevice(device, reason string) (int64, error
 	}
 	return res.RowsAffected()
 }
+
+// RevokeAllRexLeases revokes every active Rex lease across the fleet.
+func (r *Registry) RevokeAllRexLeases(reason string) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.db == nil {
+		return 0, errRegistryClosed
+	}
+	res, err := r.db.Exec(
+		"UPDATE rex_leases SET revoked_at = ?, revoked_reason = ? WHERE revoked_at IS NULL",
+		NowISO(), reason,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

@@ -122,6 +122,7 @@ type Daemon struct {
 	codexAS     *codexAppServerClient
 	browser     *BrowserManager
 	rexTunnels  *RexTunnelManager
+	rexProxies  *RexLocalProxyManager
 	authPresets *AuthPresetManager
 
 	persistMu        sync.Mutex
@@ -222,6 +223,7 @@ func (d *Daemon) initRexManagers() {
 		HomeDir: d.opts.HomeDir,
 		Stderr:  d.opts.Stderr,
 	})
+	d.rexProxies = NewRexLocalProxyManager("", d.opts.Stderr)
 	d.authPresets = NewAuthPresetManager(AuthPresetOpts{
 		Device:   d.device,
 		HomeDir:  d.opts.HomeDir,
@@ -318,6 +320,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer func() {
 		if d.rexTunnels != nil {
 			d.rexTunnels.CloseAll()
+		}
+		if d.rexProxies != nil {
+			d.rexProxies.CloseAll()
 		}
 		if d.authPresets != nil {
 			d.authPresets.CloseAll(ctx)
@@ -560,8 +565,22 @@ func (d *Daemon) dispatchRexFrame(pingCtx context.Context, frame agents.NodeFram
 			})
 		}
 	case "rex_lease_close":
-		if frame.RexLeaseClose != nil && d.rexTunnels != nil {
-			d.rexTunnels.HandleLeaseClose(frame.RexLeaseClose.LeaseID, frame.RexLeaseClose.Reason)
+		if frame.RexLeaseClose != nil {
+			if frame.RexLeaseClose.LeaseID == "*" {
+				if d.rexTunnels != nil {
+					d.rexTunnels.CloseAll()
+				}
+				if d.rexProxies != nil {
+					d.rexProxies.CloseAll()
+				}
+			} else {
+				if d.rexTunnels != nil {
+					d.rexTunnels.HandleLeaseClose(frame.RexLeaseClose.LeaseID, frame.RexLeaseClose.Reason)
+				}
+				if d.rexProxies != nil {
+					d.rexProxies.CloseByLeaseID(frame.RexLeaseClose.LeaseID)
+				}
+			}
 		}
 	case "cli_auth_preset":
 		if frame.AuthPresetReq != nil && d.authPresets != nil {
