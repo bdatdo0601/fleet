@@ -1,12 +1,13 @@
 <script lang="ts">
-  import { sanitizeHttpUrl } from '../../lib/adminViews';
   import { api, createAbortScope, formatDuration, relTime } from '../../lib/api';
+  import { isString } from '../../lib/decode';
   import { appStore } from '../../lib/stores/app.svelte';
   import type {
     BadgeVariant,
     DeviceRecord,
     RexLeaseGrantResponse,
     RexLeaseRecord,
+    RexTrustFactor,
     RexTrustResult,
     RexTrustTier,
   } from '../../lib/types';
@@ -35,7 +36,7 @@
 
   let { dev, activeLease = null, onDone }: Props = $props();
 
-  let trust = $state<RexTrustResult | null>(null);
+  let trust = $state<(Omit<RexTrustResult, 'factors'> & { factors: RexTrustFactor[] }) | null>(null);
   let loading = $state(true);
   let loadError = $state('');
   let reloadEpoch = $state(0);
@@ -77,7 +78,43 @@
     };
   });
 
-  const safeRexUrl = $derived(sanitizeHttpUrl(grant?.rex_url));
+  const maxTtlMinutes = $derived(
+    trust?.max_ttl_minutes ?? Math.floor((trust?.max_ttl_sec ?? 0) / 60)
+  );
+
+  const idleTimeoutMinutes = $derived(
+    trust?.idle_timeout_minutes ?? Math.floor((trust?.idle_timeout_sec ?? 0) / 60)
+  );
+
+  function parseTrustFactor(factor: RexTrustFactor | string) {
+    if (!isString(factor)) {
+      return factor;
+    }
+
+    const match = /^([+-]\d+):(.+)$/.exec(factor);
+
+    if (match) {
+      return {
+        label: match[2].replaceAll('_', ' '),
+        points: Number(match[1]),
+        source: 'hub',
+      } satisfies RexTrustFactor;
+    }
+
+    const capIdx = factor.indexOf(':');
+
+    if (capIdx > 0) {
+      return {
+        label: factor.slice(capIdx + 1).replaceAll('_', ' '),
+        points: 0,
+        source: factor.slice(0, capIdx),
+      } satisfies RexTrustFactor;
+    }
+
+    return { label: factor, points: 0, source: 'hub' } satisfies RexTrustFactor;
+  }
+
+  const normalizedFactors = $derived(trust?.factors ?? []);
 
   const loginUrl = $derived.by(() => {
     const returnTo =
@@ -96,8 +133,8 @@
     const items: KeyValueItem[] = [
       { label: 'Target', value: `${dev.name}${dev.ip ? ` (${dev.ip})` : ''}`, mono: true },
       { label: 'Trust Score', value: `${trust.score} / 100`, mono: true },
-      { label: 'Max TTL', value: `${trust.max_ttl_minutes}m`, mono: true },
-      { label: 'Idle Timeout', value: `${trust.idle_timeout_minutes}m`, mono: true },
+      { label: 'Max TTL', value: `${maxTtlMinutes}m`, mono: true },
+      { label: 'Idle Timeout', value: `${idleTimeoutMinutes}m`, mono: true },
     ];
 
     if (trust.require_fresh_auth_sec && trust.require_fresh_auth_sec > 0) {
@@ -119,6 +156,7 @@
     return [
       { label: 'Lease ID', value: currentLease.id, mono: true },
       { label: 'Caller', value: `${currentLease.caller_device} (${currentLease.caller_ip})`, mono: true },
+      { label: 'Auth Mode', value: currentLease.auth_mode, mono: true },
       { label: 'Trust Score', value: `${currentLease.trust_score} / 100 (${currentLease.trust_tier})`, mono: true },
       { label: 'Expires', value: currentLease.expires_at, mono: true },
       { label: 'Idle Timeout', value: formatDuration(currentLease.idle_timeout_sec), mono: true },
@@ -142,8 +180,9 @@
         return;
       }
 
-      trust = res;
-      ttlInput = res.max_ttl_minutes > 0 ? res.max_ttl_minutes : '';
+      trust = { ...res, factors: res.factors.map(parseTrustFactor) };
+      const ttlMins = res.max_ttl_minutes ?? Math.floor((res.max_ttl_sec ?? 0) / 60);
+      ttlInput = ttlMins > 0 ? ttlMins : '';
       loading = false;
     } catch (err) {
       if ((err instanceof Error && err.name === 'AbortError') || signal.aborted) {
@@ -175,7 +214,7 @@
     }
 
     const trimmed = ttlInput === null || ttlInput === undefined ? '' : String(ttlInput).trim();
-    const parsedTtl = trimmed ? Number(trimmed) : trust.max_ttl_minutes;
+    const parsedTtl = trimmed ? Number(trimmed) : maxTtlMinutes;
 
     if (!Number.isInteger(parsedTtl) || parsedTtl <= 0) {
       appStore.toast('TTL must be a positive whole number of minutes', 'warn');
@@ -183,8 +222,8 @@
       return;
     }
 
-    if (trust.max_ttl_minutes > 0 && parsedTtl > trust.max_ttl_minutes) {
-      appStore.toast(`TTL cannot exceed ${trust.max_ttl_minutes} minutes for this trust tier`, 'warn');
+    if (maxTtlMinutes > 0 && parsedTtl > maxTtlMinutes) {
+      appStore.toast(`TTL cannot exceed ${maxTtlMinutes} minutes for this trust tier`, 'warn');
 
       return;
     }
@@ -193,7 +232,7 @@
 
     try {
       const res = await api<RexLeaseGrantResponse>('POST', '/v1/rex/leases', {
-        target: dev.name,
+        target_device: dev.name,
         ttl_minutes: parsedTtl,
       });
 
@@ -275,19 +314,10 @@
           <div class="flex flex-wrap items-center gap-2 min-w-0">
             <span class="font-mono text-[12px] break-all">{grant.rex_url}</span>
             <CopyButton text={grant.rex_url} label="Copy URL" />
-            {#if safeRexUrl}
-              <a
-                href={safeRexUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="btn btn-sm btn-primary"
-              >
-                Open Rex
-              </a>
-            {/if}
           </div>
           <div class="text-[12px]">
-            Open Rex using the URL above. Close or lock the lease when finished.
+            Copy and open this URL in the Rex app (mode: <span class="font-mono">{grant.lease.auth_mode}</span>).
+            Browser requests to Rex endpoints are blocked by design.
           </div>
         </div>
       </AlertBanner>
@@ -320,7 +350,7 @@
       </AlertBanner>
     {/if}
 
-    {#if trust.factors.length > 0}
+    {#if normalizedFactors.length > 0}
       <div class={TABLE_WRAP_CLS}>
         <table class={TABLE_CLS} aria-label="Trust factor breakdown">
           <thead class={THEAD_CLS}>
@@ -331,7 +361,7 @@
             </tr>
           </thead>
           <tbody class={TBODY_CLS}>
-            {#each trust.factors as factor (`${factor.label}:${factor.source ?? ''}`)}
+            {#each normalizedFactors as factor, i (`${i}:${factor.label}`)}
               <tr class={TABLE_TR_CLS}>
                 <td data-label="Factor" class={TABLE_TD_CLS}>{factor.label}</td>
                 <td data-label="Source" class={`font-mono text-[12px] text-text-soft ${TABLE_TD_CLS}`}>
@@ -353,14 +383,13 @@
     {/if}
 
     {#if trust.allowed && !grant}
-      {@const maxTtl = trust.max_ttl_minutes}
-      <Field label="Lease TTL (minutes)" hint={`Maximum ${maxTtl} minutes for ${tierMeta.label}.`}>
+      <Field label="Lease TTL (minutes)" hint={`Maximum ${maxTtlMinutes} minutes for ${tierMeta.label}.`}>
         {#snippet children(id)}
           <input
             {id}
             type="number"
             min="1"
-            max={maxTtl > 0 ? maxTtl : undefined}
+            max={maxTtlMinutes > 0 ? maxTtlMinutes : undefined}
             step="1"
             bind:value={ttlInput}
           />
