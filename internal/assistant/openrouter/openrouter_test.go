@@ -312,7 +312,11 @@ func TestCostDetailsFallbackAndUsageInclude(t *testing.T) {
 	t.Parallel()
 	orBody := BuildChatRequestBody(Config{}, "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4", []ChatMessage{{Role: "user", Content: "hi"}}, nil, false, 128, false)
 	if u, ok := orBody["usage"].(map[string]any); !ok || u["include"] != true {
-		t.Fatalf("expected OpenRouter request payload to set usage.include=true, got %#v", orBody["usage"])
+		t.Fatalf("expected OpenRouter chat request payload to set usage.include=true, got %#v", orBody["usage"])
+	}
+	decBody := BuildDecisionsRequestBody(Config{BaseURL: "https://openrouter.ai/api/v1", DecisionModel: "typesafe/jev-1.16"}, map[string]any{"input": "hi"}, []DecisionQuestion{{ID: "ok", Type: "noul", Prompt: "ok?"}})
+	if _, hasUsage := decBody["usage"]; hasUsage {
+		t.Fatalf("expected OpenRouter decisions request payload to omit unsupported usage key, got %#v", decBody["usage"])
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -336,7 +340,7 @@ func TestCostDetailsFallbackAndUsageInclude(t *testing.T) {
 			_, _ = io.WriteString(w, `{"provider":"Anthropic","choices":[{"finish_reason":"stop","message":{"content":"done"}}],"usage":{"prompt_tokens":20,"completion_tokens":5,"cost":0,"cost_details":{"upstream_inference_cost":0.0125}}}`)
 		case "/api/alpha/decisions":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"provider":"Google","answers":{"ok":{"noul":0.9}},"usage":{"prompt_tokens":12,"completion_tokens":2,"cost":0,"cost_details":{"upstream_inference_cost":0.0042}}}`)
+			_, _ = io.WriteString(w, `{"provider":"Google","answers":{"ok":{"noul":0.9}},"usage":{"input_tokens":12,"output_tokens":2,"input_tokens_details":{"cached_tokens":7},"cost":0,"cost_details":{"upstream_inference_cost":0.0042}}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -367,8 +371,8 @@ func TestCostDetailsFallbackAndUsageInclude(t *testing.T) {
 	if _, err := cli.Decide(t.Context(), cfg, "ctx", []DecisionQuestion{{ID: "ok", Type: "noul", Prompt: "ok?"}}); err != nil {
 		t.Fatalf("Decide: %v", err)
 	}
-	if len(emitted) < 3 || emitted[2].CostUSD != 0.0042 {
-		t.Fatalf("expected Decide upstream_inference_cost 0.0042 in emitted telemetry, got %+v", emitted)
+	if len(emitted) < 3 || emitted[2].CostUSD != 0.0042 || emitted[2].PromptTokens != 12 || emitted[2].CompletionTokens != 2 || emitted[2].CachedTokens != 7 {
+		t.Fatalf("expected Decide input/output/cached tokens and upstream_inference_cost 0.0042 in emitted telemetry, got %+v", emitted)
 	}
 }
 
