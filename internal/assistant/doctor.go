@@ -124,6 +124,7 @@ func (e *Engine) Doctor(ctx context.Context) DoctorReport {
 	checks = append(checks, e.checkTranscribeDoctor(cfg))
 	checks = append(checks, e.checkInboxDoctor(ctx, cfg))
 	checks = append(checks, e.checkLighthouseWorkerDoctor(ctx))
+	checks = append(checks, e.checkCleanupDoctor())
 
 	ok := true
 	for _, c := range checks {
@@ -437,4 +438,20 @@ func (e *Engine) checkMCPDoctor(ctx context.Context, cfg Config) DoctorCheck {
 		Status: "ok",
 		Detail: detail,
 	}
+}
+
+func (e *Engine) checkCleanupDoctor() DoctorCheck {
+	if e == nil || e.store == nil {
+		return DoctorCheck{Name: "step_cleanup", Status: "skip", Detail: "Assistant store unavailable"}
+	}
+	failed := e.store.CountFailedCleanupSteps()
+	if failed > 0 {
+		return DoctorCheck{
+			Name:   "step_cleanup",
+			Status: "warn",
+			Detail: fmt.Sprintf("%d tool step(s) failed physical cleanup reconciliation", failed),
+			Hint:   "Check orphaned sandbox processes or `.ephemeral/` directories; scheduler retries every 2m",
+		}
+	}
+	return DoctorCheck{Name: "step_cleanup", Status: "ok", Detail: "No failed tool step cleanups"}
 }

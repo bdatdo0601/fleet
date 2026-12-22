@@ -254,7 +254,7 @@ func codexProfile(backend, notes string) ProviderProfile {
 		LiveStream:       CapabilityRule{Supported: true, Mechanism: "codex_app_server", ParallelSafe: true},
 		RemoteApprove:    CapabilityRule{Supported: true, Mechanism: "codex_app_server", RequiresRuntimeCheck: true, ParallelSafe: true},
 		TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
-		ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
+		ArchiveReconcile: CapabilityRule{Supported: true, Mechanism: "codex_app_server"},
 		Artifacts:        []string{"transcript", "git_diff"},
 		Notes:            notes,
 	}
@@ -296,9 +296,9 @@ func DefaultProviderProfiles() []ProviderProfile {
 			Artifacts:        []string{"brain_artifacts", "transcript", "git_diff"},
 			Notes:            "Best for multi-turn idle follow-ups, UI archive sync, and rich markdown plans/walkthroughs; approvals happen in Antigravity App/Web.",
 		},
-		agyCLIProfile(BackendRex, "rex_terminal", "Antigravity CLI inside Rex terminal."),
-		agyCLIProfile(BackendTmux, "none", "Antigravity CLI inside tmux."),
-		codexProfile(BackendRex, "Rex + Codex Remote Control; supports app-server streaming/approvals with JSONL and PTY fallbacks."),
+		agyCLIProfile(BackendRex, "antigravity_remote_control", "Antigravity CLI inside Rex terminal with Remote Control."),
+		agyCLIProfile(BackendTmux, "antigravity_remote_control", "Antigravity CLI inside tmux with Remote Control."),
+		codexProfile(BackendRex, "Rex + Codex Remote Control. Tracks Codex archives and Rex terminal closure. Supports app-server streaming and approvals with JSONL and PTY fallbacks."),
 		codexProfile(BackendTmux, "tmux + Codex Remote Control."),
 		claudeProfile(BackendRex, "Rex + Claude Remote Control; supports UDS or idle Rex PTY follow-ups and verified Rex PTY approvals."),
 		claudeProfile(BackendTmux, "tmux + Claude Remote Control; supports UDS or idle tmux PTY follow-ups and verified tmux PTY approvals."),
@@ -355,9 +355,7 @@ func ProfileFor(provider, backend string) ProviderProfile {
 		}
 	}
 	if normProv == "codex" && normBack == BackendApp {
-		p := codexProfile(BackendApp, "ChatGPT / Codex app-server session; supports streaming, follow-up, steer, and remote approvals.")
-		p.ArchiveReconcile = CapabilityRule{Supported: true, Mechanism: "codex_app_server"}
-		return p
+		return codexProfile(BackendApp, "ChatGPT / Codex app-server session; supports streaming, follow-up, steer, and remote approvals.")
 	}
 	for _, p := range DefaultProviderProfiles() {
 		if p.Provider == normProv && p.Backend == normBack {

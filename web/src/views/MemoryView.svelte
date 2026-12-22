@@ -1,15 +1,14 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import Badge from "../components/Badge.svelte";
-  import CopyButton from "../components/CopyButton.svelte";
-  import Field from "../components/Field.svelte";
+  import MemoryContextTab from "../components/memory/MemoryContextTab.svelte";
+  import MemoryControlStrip from "../components/memory/MemoryControlStrip.svelte";
   import MemoryEntriesTab from "../components/memory/MemoryEntriesTab.svelte";
   import MemoryHistoryCuratorTab from "../components/memory/MemoryHistoryCuratorTab.svelte";
   import MemoryProposalsTab from "../components/memory/MemoryProposalsTab.svelte";
+  import MemoryShortTermTab from "../components/memory/MemoryShortTermTab.svelte";
   import { openNewMemoryModal } from "../components/memory/NewMemoryModal.svelte";
-  import Section from "../components/Section.svelte";
-  import Card from "../components/ui/Card.svelte";
   import SubTabs from "../components/ui/SubTabs.svelte";
+  import { type AbortScope, createAbortScope } from "../lib/api";
   import {
     type CuratorReport,
     type CuratorStatus,
@@ -26,10 +25,10 @@
     type MemoryTab,
     persistedMem,
   } from "../lib/memory";
+  import { fetchMemoryExtractions, fetchMemoryPolicy, type MemoryPolicy } from "../lib/memoryV2";
   import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
-  import { CODE_PRE_CLS } from "../lib/uiClasses";
 
   interface Props {
     subRoute?: string;
@@ -41,8 +40,9 @@
   let { subRoute = "", ctx, embedded = false, hashPrefix = "#memory" }: Props = $props();
 
   let tab = $state<MemoryTab>(persistedMem.tab);
-  let scopes = $state<string[]>(["global"]);
-  let scopesLoadedOnce = $state(false);
+  let scopes = $state<string[]>(["global", "assistant"]);
+  let policy = $state<MemoryPolicy>({ enabled: true, agent_read_enabled: true });
+  let pendingExtractions = $state(0);
 
   let searchQ = $state(persistedMem.q);
   let scopeFilter = $state(persistedMem.scope);
@@ -62,6 +62,8 @@
   let proposalsLoading = $state(false);
   let proposalsError = $state("");
 
+  let ctxMode = $state<"coding" | "assistant">("assistant");
+  let ctxChannel = $state("general");
   let ctxRepo = $state(persistedMem.ctxRepo);
   let ctxDevice = $state(persistedMem.ctxDevice || appStore.caller?.name || "");
   let ctxResult = $state<MemoryContextResponse | null>(null);
@@ -83,6 +85,8 @@
   );
 
   const ovMem = $derived(appStore.overview?.memory ?? null);
+  const activeCount = $derived(Number(ovMem?.active ?? entries.filter((e) => e.status === "active").length));
+  const suppressedCount = $derived(entries.filter((e) => e.status === "suppressed").length);
   const pendingCount = $derived(Number(ovMem?.pending_proposals ?? 0));
   const repoChoices = $derived(scopes.filter((s) => s.startsWith("repo:")).map((s) => s.slice(5)));
 
@@ -101,260 +105,206 @@
     persistedMem.curatorReports = curatorReports;
   }
 
-  let scopesSeq = 0;
-  let entriesSeq = 0;
-  let proposalsSeq = 0;
-  let contextSeq = 0;
-  let historySeq = 0;
-  let curatorSeq = 0;
-  const manualCtrls = new Map<string, AbortController>();
+  const seqs = { scopes: 0, entries: 0, proposals: 0, context: 0, history: 0, curator: 0 };
+  const manualScopes = new Map<string, AbortScope>();
 
-  function nextManualSignal(key: string, base?: AbortSignal) {
-    manualCtrls.get(key)?.abort();
-    const ac = new AbortController();
-    manualCtrls.set(key, ac);
+  function nextSignal(key: string, base?: AbortSignal) {
+    manualScopes.get(key)?.dispose();
+    const scope = createAbortScope(base);
+    manualScopes.set(key, scope);
 
-    if (base) {
-      if (base.aborted) {
-        ac.abort();
-      } else {
-        base.addEventListener("abort", () => ac.abort(), { once: true });
-      }
-    }
-
-    return ac.signal;
+    return scope.signal;
   }
 
   onDestroy(() => {
-    for (const ac of manualCtrls.values()) {
-      ac.abort();
+    for (const scope of manualScopes.values()) {
+      scope.dispose();
     }
 
-    manualCtrls.clear();
+    manualScopes.clear();
   });
 
-  async function loadScopes(signal?: AbortSignal) {
-    const seq = ++scopesSeq;
+  async function loadMeta(signal?: AbortSignal) {
+    const seq = ++seqs.scopes;
 
     try {
-      const next = await fetchMemoryScopes(signal);
+      const [nextScopes, nextPolicy, extRes] = await Promise.all([
+        fetchMemoryScopes(signal),
+        fetchMemoryPolicy(signal).catch(() => policy),
+        fetchMemoryExtractions("", signal).catch(() => ({ extractions: [], pending: pendingExtractions })),
+      ]);
 
-      if (signal?.aborted || seq !== scopesSeq) {
+      if (signal?.aborted || seq !== seqs.scopes) {
         return false;
       }
 
-      scopes = reconcileValue(scopes, next);
-      scopesLoadedOnce = true;
+      scopes = reconcileValue(scopes, nextScopes);
+      policy = reconcileValue(policy, nextPolicy);
+      pendingExtractions = extRes.pending;
 
       return true;
-    } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== scopesSeq) {
-        return false;
-      }
-
-      if (scopes.length === 0) {
-        scopes = ["global"];
-      }
-
-      if (scopesLoadedOnce) {
-        appStore.toast(err instanceof Error ? err.message : "Failed to refresh scopes", "error");
-      }
-
+    } catch {
       return false;
     }
   }
 
   async function loadEntries(signal?: AbortSignal) {
-    const seq = ++entriesSeq;
+    const seq = ++seqs.entries;
     entriesLoading = !entriesLoadedOnce;
     entriesError = "";
 
     try {
       const next = await fetchMemoryEntries(
-        {
-          q: searchQ,
-          scope: scopeFilter,
-          kind: kindFilter,
-          tier: tierFilter,
-          status: statusFilter,
-          limit: persistedMem.limit,
-        },
+        { q: searchQ, scope: scopeFilter, kind: kindFilter, tier: tierFilter, status: statusFilter, limit: persistedMem.limit },
         signal
       );
 
-      if (!signal?.aborted && seq === entriesSeq) {
+      if (!signal?.aborted && seq === seqs.entries) {
         entries = reconcileKeyedArray(entries, next, (e) => `${e.scope}/${e.key}`);
-        entriesError = "";
         entriesLoadedOnce = true;
       }
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== entriesSeq) {
-        return;
-      }
+      const aborted = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
 
-      entriesError = err instanceof Error ? err.message : "Failed to load memories";
+      if (!aborted && seq === seqs.entries) {
+        entriesError = err instanceof Error ? err.message : "Failed to load memories";
+      }
     } finally {
-      if (!signal?.aborted && seq === entriesSeq) {
+      if (!signal?.aborted && seq === seqs.entries) {
         entriesLoading = false;
       }
     }
   }
 
   async function loadProposals(signal?: AbortSignal) {
-    const seq = ++proposalsSeq;
+    const seq = ++seqs.proposals;
     proposalsLoading = !proposalsLoadedOnce;
     proposalsError = "";
 
     try {
       const next = await fetchMemoryProposals(propViewMode, propStatus, signal);
 
-      if (signal?.aborted || seq !== proposalsSeq) {
-        return;
-      }
-
-      proposals = reconcileKeyedArray(proposals, next, (p) => p.id);
-      proposalsError = "";
-      proposalsLoadedOnce = true;
-      const validPending = new Set(next.filter((p) => p.status === "pending").map((p) => p.id));
-      const nextSelected = selectedPropIds.filter((id) => validPending.has(id));
-
-      if (nextSelected.length !== selectedPropIds.length) {
-        selectedPropIds = nextSelected;
-        syncPersisted();
+      if (!signal?.aborted && seq === seqs.proposals) {
+        proposals = reconcileKeyedArray(proposals, next, (p) => p.id);
+        proposalsLoadedOnce = true;
       }
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== proposalsSeq) {
-        return;
-      }
+      const aborted = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
 
-      proposalsError = err instanceof Error ? err.message : "Failed to load proposals";
+      if (!aborted && seq === seqs.proposals) {
+        proposalsError = err instanceof Error ? err.message : "Failed to load proposals";
+      }
     } finally {
-      if (!signal?.aborted && seq === proposalsSeq) {
+      if (!signal?.aborted && seq === seqs.proposals) {
         proposalsLoading = false;
       }
     }
   }
 
-  async function loadContext(signal?: AbortSignal, silent = false) {
-    const seq = ++contextSeq;
-    ctxRepo = ctxRepo.trim();
-    ctxDevice = ctxDevice.trim();
-    syncPersisted();
-
-    if (!silent || ctxResult === null) {
-      ctxLoading = true;
-    }
+  async function loadContext(signal?: AbortSignal) {
+    const seq = ++seqs.context;
+    ctxLoading = true;
 
     try {
-      const res = await fetchMemoryContext(ctxRepo, ctxDevice, signal);
+      const res = await fetchMemoryContext(ctxRepo.trim(), ctxDevice.trim(), signal, {
+        mode: ctxMode,
+        channel: ctxChannel.trim() || "general",
+      });
 
-      if (!signal?.aborted && seq === contextSeq) {
+      if (!signal?.aborted && seq === seqs.context) {
         ctxResult = reconcileValue(ctxResult, res);
       }
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== contextSeq) {
-        return;
-      }
+      const aborted = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
 
-      appStore.toast(err instanceof Error ? err.message : "Failed to preview context", "error");
+      if (!aborted && seq === seqs.context) {
+        appStore.toast(err instanceof Error ? err.message : "Failed to preview context", "error");
+      }
     } finally {
-      if (!signal?.aborted && seq === contextSeq) {
+      if (!signal?.aborted && seq === seqs.context) {
         ctxLoading = false;
       }
     }
   }
 
   async function loadHistory(signal?: AbortSignal) {
-    const seq = ++historySeq;
+    const seq = ++seqs.history;
     historyLoading = !historyLoadedOnce;
     historyError = "";
 
     try {
       const next = await fetchMemoryHistory(signal);
 
-      if (!signal?.aborted && seq === historySeq) {
+      if (!signal?.aborted && seq === seqs.history) {
         revisions = reconcileKeyedArray(revisions, next, (r) => `${r.scope}/${r.key}:${r.revision}`);
-        historyError = "";
         historyLoadedOnce = true;
       }
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== historySeq) {
-        return;
-      }
+      const aborted = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
 
-      historyError = err instanceof Error ? err.message : "Failed to load history";
+      if (!aborted && seq === seqs.history) {
+        historyError = err instanceof Error ? err.message : "Failed to load history";
+      }
     } finally {
-      if (!signal?.aborted && seq === historySeq) {
+      if (!signal?.aborted && seq === seqs.history) {
         historyLoading = false;
       }
     }
   }
 
   async function loadCurator(signal?: AbortSignal) {
-    const seq = ++curatorSeq;
+    const seq = ++seqs.curator;
     curatorLoading = !curatorLoadedOnce;
     curatorError = "";
 
     try {
       const st = await fetchCuratorStatus(signal);
 
-      if (!signal?.aborted && seq === curatorSeq) {
+      if (!signal?.aborted && seq === seqs.curator) {
         curatorStatus = reconcileValue(curatorStatus, st);
-        curatorError = "";
         curatorLoadedOnce = true;
       }
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== curatorSeq) {
-        return;
-      }
+      const aborted = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
 
-      curatorError = err instanceof Error ? err.message : "Failed to load curator status";
+      if (!aborted && seq === seqs.curator) {
+        curatorError = err instanceof Error ? err.message : "Failed to load curator status";
+      }
     } finally {
-      if (!signal?.aborted && seq === curatorSeq) {
+      if (!signal?.aborted && seq === seqs.curator) {
         curatorLoading = false;
       }
     }
   }
 
-  async function loadActiveTab(activeTab: MemoryTab, signal?: AbortSignal, silent = false) {
-    switch (activeTab) {
-      case "proposals":
-        await loadProposals(signal);
-        break;
-      case "context":
-        await loadContext(signal, silent);
-        break;
-      case "history":
-        await loadHistory(signal);
-        break;
-      case "curator":
-        await loadCurator(signal);
-        break;
-      default:
-        await loadEntries(signal);
-        break;
+  async function loadActiveTab(activeTab: MemoryTab, signal?: AbortSignal) {
+    if (activeTab === "proposals") {
+      await loadProposals(signal);
+    } else if (activeTab === "context") {
+      await loadContext(signal);
+    } else if (activeTab === "history") {
+      await loadHistory(signal);
+    } else if (activeTab === "curator") {
+      await loadCurator(signal);
+    } else if (activeTab === "entries") {
+      await loadEntries(signal);
     }
   }
 
   async function refreshCurrentTab() {
-    const signal = nextManualSignal("refresh", ctx?.signal ?? appStore.currentSignal);
-    await loadScopes(signal);
+    const signal = nextSignal("refresh", ctx?.signal ?? appStore.currentSignal);
+    await loadMeta(signal);
 
     if (!signal.aborted) {
-      await loadActiveTab(tab, signal, true);
+      await loadActiveTab(tab, signal);
     }
   }
 
-  let lastScopesRefreshKey = "";
-  let lastLoadedTab: MemoryTab | "" = "";
-
   $effect(() => {
     const sr = effectiveSubRoute;
-    const _epoch = appStore.routeEpoch;
-    void _epoch;
     const callerName = appStore.caller?.name;
 
-    if (sr === "entries" || sr === "proposals" || sr === "context" || sr === "history" || sr === "curator") {
+    if (sr === "entries" || sr === "shortterm" || sr === "proposals" || sr === "context" || sr === "history" || sr === "curator") {
       tab = sr;
     }
 
@@ -369,44 +319,23 @@
 
   $effect(() => {
     const activeTab = tab;
-    const refreshKey = `${appStore.routeEpoch}:${appStore.refreshEpoch}`;
-    const ac = new AbortController();
-    const externalSig = ctx?.signal;
-    const onExternalAbort = () => ac.abort();
+    const _key = `${appStore.routeEpoch}:${appStore.refreshEpoch}`;
+    void _key;
+    const scope = createAbortScope(ctx?.signal);
 
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-
-        return;
-      }
-
-      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    if (scope.signal.aborted) {
+      return scope.dispose;
     }
 
-    const silent = lastLoadedTab === activeTab;
-    lastLoadedTab = activeTab;
-
     void (async () => {
-      if (lastScopesRefreshKey !== refreshKey) {
-        const ok = await loadScopes(ac.signal);
+      await loadMeta(scope.signal);
 
-        if (ac.signal.aborted) {
-          return;
-        }
-
-        if (ok) {
-          lastScopesRefreshKey = refreshKey;
-        }
+      if (!scope.signal.aborted) {
+        await loadActiveTab(activeTab, scope.signal);
       }
-
-      await loadActiveTab(activeTab, ac.signal, silent);
     })();
 
-    return () => {
-      ac.abort();
-      externalSig?.removeEventListener("abort", onExternalAbort);
-    };
+    return scope.dispose;
   });
 
   function switchTab(nextTab: MemoryTab, hash: string) {
@@ -420,19 +349,9 @@
     }
   }
 
-  function handlePropViewModeChange(next: "board" | "list") {
-    propViewMode = next;
-    syncPersisted();
-
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem("fleet_proposals_view", next);
-    }
-
-    void loadProposals(nextManualSignal("proposals", ctx?.signal ?? appStore.currentSignal));
-  }
-
   const memoryTabs = $derived<Array<{ id: MemoryTab; label: string }>>([
     { id: "entries", label: "Entries" },
+    { id: "shortterm", label: `Short-Term (${pendingExtractions})` },
     { id: "proposals", label: `Proposals (${pendingCount})` },
     { id: "context", label: "Context Preview" },
     { id: "history", label: "Audit History" },
@@ -441,44 +360,33 @@
 
   const memoryTabHash = $derived<Record<MemoryTab, string>>({
     entries: hashPrefix,
+    shortterm: `${hashPrefix}/shortterm`,
     proposals: `${hashPrefix}/proposals`,
     context: `${hashPrefix}/context`,
     history: `${hashPrefix}/history`,
     curator: `${hashPrefix}/curator`,
   });
-
-  const memSummary = $derived(
-    ovMem
-      ? `${ovMem.active ?? 0} active (${ovMem.always_count ?? 0} always, ${ovMem.searchable_count ?? 0} searchable) · ${ovMem.archived ?? 0} archived · ${ovMem.total_revisions ?? 0} revisions`
-      : "Cross-harness memory store & curator"
-  );
 </script>
 
-<div class={embedded ? "mb-3 flex flex-wrap items-center justify-between gap-2" : "flex flex-wrap items-center justify-between gap-x-[14px] gap-y-[10px] mb-4 max-md:items-start"}>
-  <div>
-    {#if !embedded}
-      <h1 class="fn-heading m-0 text-[20px] font-bold">Shared Agent Memory</h1>
-    {/if}
-    <p class={embedded ? "m-0 text-[13px] text-text-soft" : "mt-0.5 mb-0 text-text-soft text-[13px]"}>
-      {memSummary}
-    </p>
+{#if !embedded}
+  <div class="mb-3">
+    <h1 class="fn-heading m-0 text-[20px] font-bold">Unified Memory</h1>
+    <p class="mt-0.5 mb-0 text-text-soft text-[13px]">Shared long-term memory, compaction queue, and transcript recall</p>
   </div>
-  <button
-    type="button"
-    class={embedded ? "btn btn-sm btn-primary max-md:w-full" : "btn btn-primary max-md:w-full"}
-    onclick={() => openNewMemoryModal(scopes, refreshCurrentTab, scopeFilter || "global")}
-  >
-    + New Memory
-  </button>
-</div>
+{/if}
 
-<SubTabs
-  tabs={memoryTabs}
-  active={tab}
-  ariaLabel="Memory views"
-  className="mb-4"
-  onSelect={(id) => switchTab(id, memoryTabHash[id])}
+<MemoryControlStrip
+  {policy}
+  {activeCount}
+  {suppressedCount}
+  {pendingExtractions}
+  pendingProposals={pendingCount}
+  onPolicyChange={(next) => { policy = next; }}
+  onNewMemory={() => openNewMemoryModal(scopes, refreshCurrentTab, scopeFilter || "global")}
+  onRefresh={refreshCurrentTab}
 />
+
+<SubTabs tabs={memoryTabs} active={tab} ariaLabel="Memory views" className="mb-4" onSelect={(id) => switchTab(id, memoryTabHash[id])} />
 
 {#if tab === "entries"}
   <MemoryEntriesTab
@@ -491,12 +399,11 @@
     bind:kindFilter
     bind:tierFilter
     bind:statusFilter
-    onSearch={() => {
-      syncPersisted();
-      void loadEntries(nextManualSignal("entries", ctx?.signal ?? appStore.currentSignal));
-    }}
+    onSearch={() => { syncPersisted(); void loadEntries(nextSignal("entries", ctx?.signal ?? appStore.currentSignal)); }}
     onRefresh={refreshCurrentTab}
   />
+{:else if tab === "shortterm"}
+  <MemoryShortTermTab onPendingChange={(n) => { pendingExtractions = n; }} onRefresh={refreshCurrentTab} />
 {:else if tab === "proposals"}
   <MemoryProposalsTab
     {proposals}
@@ -505,65 +412,22 @@
     {propViewMode}
     bind:propStatus
     bind:selectedPropIds
-    onViewModeChange={handlePropViewModeChange}
-    onStatusChange={() => {
-      selectedPropIds = [];
-      syncPersisted();
-      void loadProposals(nextManualSignal("proposals", ctx?.signal ?? appStore.currentSignal));
-    }}
-    onSelectionChange={(ids) => {
-      selectedPropIds = ids;
-      syncPersisted();
-    }}
+    onViewModeChange={(next) => { propViewMode = next; syncPersisted(); void loadProposals(nextSignal("proposals", ctx?.signal ?? appStore.currentSignal)); }}
+    onStatusChange={() => { selectedPropIds = []; syncPersisted(); void loadProposals(nextSignal("proposals", ctx?.signal ?? appStore.currentSignal)); }}
+    onSelectionChange={(ids) => { selectedPropIds = ids; syncPersisted(); }}
     onRefresh={refreshCurrentTab}
   />
 {:else if tab === "context"}
-  <Section title="SessionStart Context Preview">
-    <Card className="grid gap-3">
-      <datalist id="ctx-repos">
-        {#each repoChoices as r (r)}
-          <option value={r}></option>
-        {/each}
-      </datalist>
-      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
-        <Field label="Repo">
-          {#snippet children(controlId)}
-            <input id={controlId} type="text" list="ctx-repos" placeholder="repo slug (e.g. fleet)" bind:value={ctxRepo} />
-          {/snippet}
-        </Field>
-        <Field label="Device">
-          {#snippet children(controlId)}
-            <input id={controlId} type="text" placeholder="device name" bind:value={ctxDevice} />
-          {/snippet}
-        </Field>
-      </div>
-      <div class="flex flex-wrap items-center justify-end gap-1.5">
-        <button type="button" class="btn btn-primary" disabled={ctxLoading} onclick={() => void loadContext(nextManualSignal("context", ctx?.signal ?? appStore.currentSignal))}>
-          Preview SessionStart Context
-        </button>
-      </div>
-    </Card>
-
-    <div class="mt-3">
-      {#if ctxResult}
-        <Card as="article">
-          <div class="flex flex-wrap items-center justify-between gap-1.5 mb-2">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <Badge text={`always: ${ctxResult.always_count}`} variant="info" />
-              <Badge text={`searchable: ${ctxResult.searchable_count}`} variant="neutral" />
-              <Badge
-                text={`${ctxResult.rendered.length} / 3500 B`}
-                variant={ctxResult.rendered.length > 3300 ? "warn" : "ok"}
-              />
-            </div>
-            <CopyButton text={ctxResult.rendered} label="Copy Context" />
-          </div>
-          <div class="text-xs text-text-soft mb-2 font-mono">{`scopes: ${(ctxResult.scopes || []).join(", ")}`}</div>
-          <pre class={CODE_PRE_CLS}>{ctxResult.rendered}</pre>
-        </Card>
-      {/if}
-    </div>
-  </Section>
+  <MemoryContextTab
+    {repoChoices}
+    bind:ctxMode
+    bind:ctxChannel
+    bind:ctxRepo
+    bind:ctxDevice
+    {ctxResult}
+    {ctxLoading}
+    onPreview={() => void loadContext(nextSignal("context", ctx?.signal ?? appStore.currentSignal))}
+  />
 {:else}
   <MemoryHistoryCuratorTab
     tab={tab === "curator" ? "curator" : "history"}
@@ -575,10 +439,7 @@
     {curatorError}
     {curatorReports}
     onRefresh={refreshCurrentTab}
-    onReloadCurator={() => loadCurator(nextManualSignal("curator", ctx?.signal ?? appStore.currentSignal))}
-    onReportsChange={(reports) => {
-      curatorReports = reports;
-      syncPersisted();
-    }}
+    onReloadCurator={() => loadCurator(nextSignal("curator", ctx?.signal ?? appStore.currentSignal))}
+    onReportsChange={(reports) => { curatorReports = reports; syncPersisted(); }}
   />
 {/if}

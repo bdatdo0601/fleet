@@ -17,12 +17,11 @@
   interface Props {
     rawText: string;
     channelTopics: readonly TopicRecord[];
-    isEventsFeed: boolean;
     getCaretPos: () => number;
     onApply: (nextText: string, caretPos: number) => void;
   }
 
-  let { rawText, channelTopics, isEventsFeed, getCaretPos, onApply }: Props = $props();
+  let { rawText, channelTopics, getCaretPos, onApply }: Props = $props();
 
   let acState = $state<SlashTrigger | TopicTrigger | null>(null);
   let acKind = $state<'' | 'slash' | 'topic'>('');
@@ -75,12 +74,6 @@
   }
 
   export function updateFromCaret() {
-    if (isEventsFeed) {
-      hide();
-
-      return;
-    }
-
     const caretPos = getCaretPos();
     const slashTrig = findSlashTrigger(rawText, caretPos);
 

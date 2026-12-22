@@ -249,7 +249,7 @@ func TestCompleteTextReasoningEmptyRetryAndFloor(t *testing.T) {
 			_, _ = w.Write([]byte(`{
 				"provider":"Anthropic",
 				"choices":[{"finish_reason":"length","message":{"content":"","reasoning_details":[{"type":"reasoning.summary","summary":"thinking"}]}}],
-				"usage":{"prompt_tokens":100,"completion_tokens":2048,"completion_tokens_details":{"reasoning_tokens":2048}}
+				"usage":{"prompt_tokens":100,"completion_tokens":16384,"completion_tokens_details":{"reasoning_tokens":16384}}
 			}`))
 		}
 	}))
@@ -282,7 +282,7 @@ func TestCompleteTextReasoningEmptyRetryAndFloor(t *testing.T) {
 		t.Fatalf("expected max_tokens sequence [%d, 1024], got %v", minCompleteTextMaxTokens, seenMaxTokens)
 	}
 
-	// 2. At maxTokens=2048, no extra retry is issued and error surfaces reasoning_present=true and reasoning_tokens.
+	// 2. At maxCompleteTextLengthRetryCap (16384), no extra retry is issued and error surfaces reasoning_present=true and reasoning_tokens.
 	seenMaxTokens = nil
 	mode = "always_length"
 	_, err = cli.CompleteText(ctx, cfg, cfg.Models.Fast, "sys", "usr", maxCompleteTextLengthRetryCap)
@@ -292,8 +292,8 @@ func TestCompleteTextReasoningEmptyRetryAndFloor(t *testing.T) {
 	if len(seenMaxTokens) != 1 || seenMaxTokens[0] != maxCompleteTextLengthRetryCap {
 		t.Fatalf("expected single call at cap %d, got %v", maxCompleteTextLengthRetryCap, seenMaxTokens)
 	}
-	if !strings.Contains(err.Error(), "reasoning_present=true") || !strings.Contains(err.Error(), "reasoning_tokens=2048") {
-		t.Fatalf("expected reasoning_present=true and reasoning_tokens=2048 in error, got %q", err.Error())
+	if !strings.Contains(err.Error(), "reasoning_present=true") || !strings.Contains(err.Error(), "reasoning_tokens=16384") {
+		t.Fatalf("expected reasoning_present=true and reasoning_tokens=16384 in error, got %q", err.Error())
 	}
 
 	calls := readSpoolInferenceCalls(t, tmp)

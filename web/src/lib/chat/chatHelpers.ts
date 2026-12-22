@@ -4,19 +4,13 @@ import {
   getStringProp,
   isJsonObject,
   isNumber,
+  type JsonObject,
   type JsonValue,
-  toJsonValue,
 } from '../decode';
 import { appStore, sendReadReceipt } from '../stores/app.svelte';
 import type { ApprovalRecord, ChatMessage } from '../types';
-import {
-  type ActiveRunState,
-  type ChatStreamController,
-  mergeChatMessages,
-  type ChatMessage as StreamChatMessage,
-} from './stream';
+import { type ActiveRunState, type ChatStreamController, mergeChatMessages } from './stream';
 import type { TopicRecord } from './topics';
-import { decodeChatWidgets } from './widgetActionState';
 
 export interface ChannelInfo {
   id: string;
@@ -61,21 +55,21 @@ export interface ChannelMessagesPayload {
 }
 
 export interface OptimisticRetryInfo {
-  payload?: import('../decode').JsonObject;
+  payload?: JsonObject;
   model: string;
   fileIDs: string[];
 }
 
-function hasBoundingClientRect(el: HTMLElement): el is HTMLElement {
+function hasRect(el: HTMLElement): el is HTMLElement {
   return typeof el.getBoundingClientRect === 'function';
+}
+
+function hasGetItem(storage: Pick<Storage, 'getItem'>): storage is Pick<Storage, 'getItem'> {
+  return typeof storage.getItem === 'function';
 }
 
 export function hasScrollTo(el: HTMLElement): el is HTMLElement {
   return typeof el.scrollTo === 'function';
-}
-
-function hasStorageGetItem(storage: Pick<Storage, 'getItem'>): storage is Pick<Storage, 'getItem'> {
-  return typeof storage.getItem === 'function';
 }
 
 export function computeCenteredScrollTop(
@@ -89,7 +83,7 @@ export function computeCenteredScrollTop(
   let targetTop: number;
   let targetHeight: number;
 
-  if (hasBoundingClientRect(container) && hasBoundingClientRect(targetEl)) {
+  if (hasRect(container) && hasRect(targetEl)) {
     const cRect = container.getBoundingClientRect();
     const tRect = targetEl.getBoundingClientRect();
     targetTop = (container.scrollTop || 0) + (tRect.top - cRect.top);
@@ -145,11 +139,9 @@ export function resolveSelectedModelForView({
     return (topicByID?.get(focusedTopicID)?.model ?? '').trim();
   }
 
-  if (storage && hasStorageGetItem(storage) && channelId) {
-    return (storage.getItem(channelModelStorageKey(channelId)) ?? '').trim();
-  }
-
-  return '';
+  return storage && hasGetItem(storage) && channelId
+    ? (storage.getItem(channelModelStorageKey(channelId)) ?? '').trim()
+    : '';
 }
 
 export function trimApprovalSet(set: Set<string>) {
@@ -168,13 +160,9 @@ export function decodeChannelList(list: JsonValue[]) {
   const out: ChannelInfo[] = [];
 
   for (const item of list) {
-    if (!isJsonObject(item)) {
-      continue;
-    }
+    const id = isJsonObject(item) ? getStringProp(item, 'id') : '';
 
-    const id = getStringProp(item, 'id');
-
-    if (id) {
+    if (isJsonObject(item) && id) {
       out.push({
         id,
         title: getStringProp(item, 'title'),
@@ -200,42 +188,11 @@ export function extractAuthGrants(msgRes: ChannelMessagesPayload) {
 }
 
 export function extractServerRuns(msgRes: ChannelMessagesPayload) {
-  if (Array.isArray(msgRes.active_runs)) {
-    return msgRes.active_runs;
-  }
-
-  return msgRes.active_run ? [msgRes.active_run] : [];
-}
-
-function toFallbackChatMessage(m: StreamChatMessage) {
-  const widgets = decodeChatWidgets(toJsonValue(m.widgets));
-
-  const state =
-    m._sendState === 'pending' || m._sendState === 'failed' || m._sendState === 'sent'
-      ? m._sendState
-      : undefined;
-
-  return {
-    role: m.role || 'assistant',
-    content: m.content,
-    channel_id: m.channel_id,
-    topic_id: m.topic_id,
-    reply_to_id: m.reply_to_id,
-    source: m.source,
-    created_at: m.created_at,
-    model: m.model,
-    prompt_tokens: m.prompt_tokens,
-    cached_tokens: m.cached_tokens,
-    completion_tokens: m.completion_tokens,
-    cost_usd: m.cost_usd,
-    _clientID: m._clientID,
-    _serverID: m._serverID,
-    _sendError: m._sendError,
-    _afterMaxServerID: m._afterMaxServerID,
-    id: isNumber(m.id) ? m.id : undefined,
-    _sendState: state,
-    widgets: Array.isArray(m.widgets) ? widgets : undefined,
-  } satisfies ChatMessage;
+  return Array.isArray(msgRes.active_runs)
+    ? msgRes.active_runs
+    : msgRes.active_run
+      ? [msgRes.active_run]
+      : [];
 }
 
 function isTopicVisibleInAllView(
@@ -262,46 +219,13 @@ export function buildMergedMessages(
 
   const visibleLoaded = closedTopics
     ? lastLoadedMsgs.filter((m) => isTopicVisibleInAllView(m.topic_id, closedTopics))
-    : lastLoadedMsgs.slice();
+    : lastLoadedMsgs;
 
   const visibleOptimistic = closedTopics
     ? optimisticMsgs.filter((m) => isTopicVisibleInAllView(m.topic_id, closedTopics))
-    : optimisticMsgs.slice();
+    : optimisticMsgs;
 
-  const rawMerged = mergeChatMessages(
-    visibleLoaded,
-    visibleOptimistic,
-    null,
-    focusedTopicID,
-    activeChannel
-  );
-
-  const byClient = new Map<string, ChatMessage>();
-  const byServer = new Map<number, ChatMessage>();
-
-  for (const m of lastLoadedMsgs) {
-    if (isNumber(m.id)) {
-      byServer.set(m.id, m);
-    }
-  }
-
-  for (const m of optimisticMsgs) {
-    if (m._clientID) {
-      byClient.set(m._clientID, m);
-    }
-  }
-
-  return rawMerged.map((m) => {
-    const clientHit = m._clientID ? byClient.get(m._clientID) : undefined;
-
-    if (clientHit) {
-      return clientHit;
-    }
-
-    const serverHit = isNumber(m.id) ? byServer.get(m.id) : undefined;
-
-    return serverHit ?? toFallbackChatMessage(m);
-  });
+  return mergeChatMessages(visibleLoaded, visibleOptimistic, null, focusedTopicID, activeChannel);
 }
 
 export function filterLoadedApprovals(
@@ -387,13 +311,18 @@ export function applyViewportMetrics(drawerOpen: boolean, drawerRootEl: HTMLElem
   document.documentElement.style.setProperty('--vvh', `${Math.round(vh)}px`);
   document.documentElement.style.setProperty('--vvt', `${Math.round(vt)}px`);
   document.documentElement.classList.toggle('kb-open', kbOpen);
-  const ae = document.activeElement;
 
   if (kbOpen) {
     window.scrollTo(0, 0);
   }
 
-  return Boolean(kbOpen && drawerOpen && drawerRootEl && ae && drawerRootEl.contains(ae));
+  return Boolean(
+    kbOpen &&
+      drawerOpen &&
+      drawerRootEl &&
+      document.activeElement &&
+      drawerRootEl.contains(document.activeElement)
+  );
 }
 
 export function parseSettingsTab(tab: string) {
@@ -410,42 +339,6 @@ export function parseSettingsTab(tab: string) {
   return 'general';
 }
 
-function collectReceiptApprovalIDs(approvals: readonly ApprovalRecord[]) {
-  const approvalIDs: string[] = [];
-
-  for (const a of approvals) {
-    if (a.id) {
-      approvalIDs.push(a.id);
-    }
-  }
-
-  return approvalIDs;
-}
-
-function collectReceiptMessageIDs(messages: readonly ChatMessage[]) {
-  const messageIDs: number[] = [];
-
-  for (const m of messages) {
-    if (isNumber(m.id) && m.id > 0) {
-      messageIDs.push(m.id);
-    }
-  }
-
-  return messageIDs;
-}
-
-function maxReceiptMessageID(messages: readonly ChatMessage[]) {
-  let maxID = 0;
-
-  for (const m of messages) {
-    if (isNumber(m.id) && m.id > maxID) {
-      maxID = m.id;
-    }
-  }
-
-  return maxID;
-}
-
 export interface ChatReceiptTarget {
   activeChannel: string;
   focusedTopicID: string;
@@ -458,10 +351,10 @@ export function emitChatReadReceipts(s: ChatReceiptTarget, mergedMessages: reado
     return;
   }
 
-  const approvalIDs = collectReceiptApprovalIDs(s.pendingApprovals);
+  const approvalIDs = s.pendingApprovals.flatMap((a) => (a.id ? [a.id] : []));
 
   if (s.focusedTopicID) {
-    const messageIDs = collectReceiptMessageIDs(mergedMessages);
+    const messageIDs = mergedMessages.flatMap((m) => (isNumber(m.id) && m.id > 0 ? [m.id] : []));
 
     if (messageIDs.length > 0 || approvalIDs.length > 0) {
       void sendReadReceipt({
@@ -475,14 +368,13 @@ export function emitChatReadReceipts(s: ChatReceiptTarget, mergedMessages: reado
     return;
   }
 
-  const upToMessageID = maxReceiptMessageID(s.lastLoadedMsgs);
+  const upToMessageID = s.lastLoadedMsgs.reduce(
+    (max, m) => (isNumber(m.id) && m.id > max ? m.id : max),
+    0
+  );
 
   if (upToMessageID > 0 || approvalIDs.length > 0) {
-    void sendReadReceipt({
-      channelID: s.activeChannel,
-      upToMessageID,
-      approvalIDs,
-    });
+    void sendReadReceipt({ channelID: s.activeChannel, upToMessageID, approvalIDs });
   }
 }
 
@@ -516,14 +408,14 @@ export async function jumpToDeepLinkedMessage(
   }
 
   await onTick();
-  let jumped = false;
 
   if (scrollToMessageElement(msgListEl, deepMsgId, 'auto')) {
-    jumped = true;
     onHighlight(deepMsgId);
-  } else {
-    onForceScrollBottom();
+
+    return true;
   }
 
-  return jumped;
+  onForceScrollBottom();
+
+  return false;
 }

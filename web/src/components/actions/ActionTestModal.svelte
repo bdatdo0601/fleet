@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import { api } from "../../lib/api";
   import {
     type ActionTestResponse,
     type ComposerActionRecord,
@@ -27,6 +29,11 @@
   let activeTab = $state<"test" | "preview" | "definition">("test");
   let utterancesText = $state("");
   let testChannel = $state("general");
+
+  let channelOptions = $state<{ id: string; title?: string }[]>([
+    { id: "general", title: "general" },
+  ]);
+
   let runningTest = $state(false);
   let testError = $state("");
   let testResult = $state<ActionTestResponse | null>(null);
@@ -36,6 +43,35 @@
   let previewError = $state("");
   let previewResp = $state<ComposerActionPrepareResponse | null>(null);
   let capturedSubmit = $state<JsonObject | null>(null);
+
+  onMount(() => {
+    const ctrl = new AbortController();
+
+    async function loadChannels() {
+      try {
+        const res = await api<{ channels?: { id: string; title?: string }[] }>(
+          "GET",
+          "/v1/assistant/channels",
+          undefined,
+          { signal: ctrl.signal }
+        );
+
+        const writable = (res.channels || []).filter((c) => c.id && c.id !== "events");
+
+        if (writable.length > 0) {
+          channelOptions = writable;
+        }
+      } catch {
+        channelOptions = [{ id: "general", title: "general" }];
+      }
+    }
+
+    void loadChannels();
+
+    return () => {
+      ctrl.abort();
+    };
+  });
 
   $effect(() => {
     const initialSamples =
@@ -153,9 +189,9 @@
         <Field label="Channel">
           {#snippet children(id)}
             <select {id} class={SELECT_CLS} bind:value={testChannel}>
-              <option value="general">general</option>
-              <option value="work">work</option>
-              <option value="briefing">briefing</option>
+              {#each channelOptions as ch (ch.id)}
+                <option value={ch.id}>{ch.id}</option>
+              {/each}
             </select>
           {/snippet}
         </Field>

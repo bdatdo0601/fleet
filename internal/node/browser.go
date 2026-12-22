@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,6 +45,7 @@ type BrowserState struct {
 	Port       int    `json:"port"`
 	ProfileDir string `json:"profile_dir"`
 	WSURL      string `json:"ws_url,omitempty"`
+	ProxyAddr  string `json:"proxy_addr,omitempty"`
 	StartedAt  string `json:"started_at"`
 }
 
@@ -82,6 +84,7 @@ type BrowserOpenResult struct {
 type BrowserManagerOpts struct {
 	StateDir                    string
 	HomeDir                     string
+	MeshDomain                  string
 	Stderr                      io.Writer
 	FindChromeFn                func() string
 	StartProcFn                 func(bin string, args []string) (int, error)
@@ -106,6 +109,8 @@ type BrowserManager struct {
 	stderr          io.Writer
 	opts            BrowserManagerOpts
 	httpClient      *http.Client
+	meshDomain      string
+	proxy           *browserFilterProxy
 	lastReconcileAt time.Time
 	nextRetryAt     time.Time
 	failStreak      int
@@ -173,6 +178,103 @@ func NewBrowserManager(opts BrowserManagerOpts) *BrowserManager {
 		stderr:     cmp.Or(opts.Stderr, io.Discard),
 		opts:       opts,
 		httpClient: hc,
+		meshDomain: normalizeMeshDomain(opts.MeshDomain),
+	}
+}
+
+// SetMeshDomain updates the mesh domain blocked by the managed Chrome filtering proxy.
+func (m *BrowserManager) SetMeshDomain(domain string) {
+	norm := normalizeMeshDomain(domain)
+	m.mu.Lock()
+	m.meshDomain = norm
+	px := m.proxy
+	m.mu.Unlock()
+	if px != nil {
+		px.SetMeshDomain(norm)
+	}
+}
+
+func (m *BrowserManager) ensureFilterProxy() (string, error) {
+	return m.ensureFilterProxyOn("127.0.0.1:0")
+}
+
+func (m *BrowserManager) ensureFilterProxyOn(listenAddr string) (string, error) {
+	want := strings.TrimSpace(listenAddr)
+	m.mu.Lock()
+	if m.proxy != nil && (want == "" || want == "127.0.0.1:0" || m.proxy.Addr() == want) {
+		addr := m.proxy.Addr()
+		m.mu.Unlock()
+		return addr, nil
+	}
+	oldProxy := m.proxy
+	domain := m.meshDomain
+	m.mu.Unlock()
+
+	px, err := startBrowserFilterProxy(domain, want)
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	if m.proxy != nil && m.proxy != oldProxy && (want == "" || want == "127.0.0.1:0" || m.proxy.Addr() == want) {
+		addr := m.proxy.Addr()
+		m.mu.Unlock()
+		_ = px.Close()
+		return addr, nil
+	}
+	px.SetMeshDomain(m.meshDomain)
+	prev := m.proxy
+	m.proxy = px
+	addr := px.Addr()
+	m.mu.Unlock()
+	if prev != nil {
+		_ = prev.Close()
+	}
+	return addr, nil
+}
+
+// CloseProxy stops the loopback browser filtering proxy without terminating Chrome.
+func (m *BrowserManager) CloseProxy() {
+	m.stopFilterProxy()
+}
+
+func (m *BrowserManager) addrListening(ctx context.Context, addr string) bool {
+	if strings.TrimSpace(addr) == "" {
+		return false
+	}
+	var d net.Dialer
+	d.Timeout = 300 * time.Millisecond
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// ensureAdoptedProxy rebinds the loopback filter proxy on saved.ProxyAddr after a fleet node
+// restart so an adopted Chrome keeps working without losing tabs or session cookies.
+func (m *BrowserManager) ensureAdoptedProxy(ctx context.Context, saved BrowserState) error {
+	addr := strings.TrimSpace(saved.ProxyAddr)
+	if addr == "" {
+		return nil
+	}
+	m.mu.Lock()
+	hasMatching := m.proxy != nil && m.proxy.Addr() == addr
+	m.mu.Unlock()
+	if hasMatching || m.addrListening(ctx, addr) {
+		return nil
+	}
+	_, err := m.ensureFilterProxyOn(addr)
+	return err
+}
+
+func (m *BrowserManager) stopFilterProxy() {
+	m.mu.Lock()
+	px := m.proxy
+	m.proxy = nil
+	m.mu.Unlock()
+	if px != nil {
+		_ = px.Close()
 	}
 }
 
@@ -330,8 +432,8 @@ func (m *BrowserManager) removeState() {
 	_ = os.Remove(paths.BrowserStatePath(m.stateDir))
 }
 
-func browserLaunchArgs(port int, profileDir string) []string {
-	return []string{
+func browserLaunchArgs(port int, profileDir, proxyAddr string) []string {
+	args := []string{
 		"--remote-debugging-address=127.0.0.1",
 		fmt.Sprintf("--remote-debugging-port=%d", port),
 		"--user-data-dir=" + profileDir,
@@ -339,6 +441,13 @@ func browserLaunchArgs(port int, profileDir string) []string {
 		"--no-default-browser-check",
 		"--no-startup-window",
 	}
+	if strings.TrimSpace(proxyAddr) != "" {
+		args = append(args,
+			"--proxy-server=http://"+strings.TrimSpace(proxyAddr),
+			"--proxy-bypass-list=<-loopback>",
+		)
+	}
+	return args
 }
 
 func (m *BrowserManager) waitForBrowserReady(ctx context.Context, cfg BrowserConfig, pid int) (BrowserStatus, error) {
@@ -420,6 +529,9 @@ func (m *BrowserManager) ensureRunning(ctx context.Context, cfg BrowserConfig, o
 
 	st := m.probeStatus(ctx, cfg, saved)
 	if st.State == "running" && st.Managed {
+		if err := m.ensureAdoptedProxy(ctx, saved); err != nil {
+			_, _ = fmt.Fprintf(m.stderr, "fleet browser proxy rebind failed on %s: %v\n", saved.ProxyAddr, err)
+		}
 		m.mu.Lock()
 		m.failStreak = 0
 		m.nextRetryAt = time.Time{}
@@ -443,8 +555,15 @@ func (m *BrowserManager) ensureRunning(ctx context.Context, cfg BrowserConfig, o
 	if m.findProfilePID(cfg.ProfileDir) == 0 {
 		_ = os.Remove(filepath.Join(cfg.ProfileDir, "DevToolsActivePort"))
 	}
-	pid, err := m.startProcess(chromeBin, browserLaunchArgs(cfg.Port, cfg.ProfileDir))
+	proxyAddr, err := m.ensureFilterProxy()
 	if err != nil {
+		st.State = "error"
+		st.Error = fmt.Sprintf("start browser filter proxy: %v", err)
+		return st, err
+	}
+	pid, err := m.startProcess(chromeBin, browserLaunchArgs(cfg.Port, cfg.ProfileDir, proxyAddr))
+	if err != nil {
+		m.stopFilterProxy()
 		st.State = "error"
 		st.Error = err.Error()
 		return st, err
@@ -452,6 +571,7 @@ func (m *BrowserManager) ensureRunning(ctx context.Context, cfg BrowserConfig, o
 	ready, err := m.waitForBrowserReady(ctx, cfg, pid)
 	if err != nil {
 		m.reapFailedStartup(ctx, cfg, pid)
+		m.stopFilterProxy()
 		return ready, err
 	}
 	newState := BrowserState{
@@ -459,6 +579,7 @@ func (m *BrowserManager) ensureRunning(ctx context.Context, cfg BrowserConfig, o
 		Port:       cfg.Port,
 		ProfileDir: cfg.ProfileDir,
 		WSURL:      ready.WSURL,
+		ProxyAddr:  proxyAddr,
 		StartedAt:  registry.NowISO(),
 	}
 	m.mu.Lock()
@@ -562,6 +683,7 @@ func (m *BrowserManager) stopOp(ctx context.Context, disable bool) (BrowserStatu
 			_ = m.waitPIDExit(ctx, pid, time.Second)
 		}
 	}
+	m.stopFilterProxy()
 	m.mu.Lock()
 	m.removeState()
 	m.failStreak = 0
@@ -658,6 +780,12 @@ func (m *BrowserManager) Reconcile(ctx context.Context) {
 	m.mu.Unlock()
 
 	st := m.probeStatus(ctx, cfg, saved)
+	if st.State == "running" && st.Managed {
+		if err := m.ensureAdoptedProxy(ctx, saved); err != nil {
+			_, _ = fmt.Fprintf(m.stderr, "fleet browser proxy rebind error (%s): %v\n", saved.ProxyAddr, err)
+		}
+		return
+	}
 	if st.State != "stopped" {
 		return
 	}

@@ -11,7 +11,7 @@ const (
 	// MinCompleteTextMaxTokens clamps CompleteText max_tokens so reasoning models have room to respond.
 	MinCompleteTextMaxTokens = 256
 	// MaxCompleteTextLengthRetryCap caps automatic max_tokens doubling on finish_reason=length.
-	MaxCompleteTextLengthRetryCap = 2048
+	MaxCompleteTextLengthRetryCap = 16384
 
 	defaultDecisionTimeout   = 2000 * time.Millisecond
 	defaultLocalLLMURL       = "http://127.0.0.1:11434/v1"

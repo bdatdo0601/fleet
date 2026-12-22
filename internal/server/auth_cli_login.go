@@ -114,6 +114,7 @@ type cliApprovePageData struct {
 func renderCLIApprovePage(w http.ResponseWriter, status int, data cliApprovePageData) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Security-Policy", cliApprovePageCSP)
 	w.WriteHeader(status)
 	_ = cliApprovePageTmpl.Execute(w, data)

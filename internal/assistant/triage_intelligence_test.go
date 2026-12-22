@@ -14,6 +14,15 @@ import (
 	"github.com/bdatdo0601/fleet/internal/events"
 )
 
+type triageMemoryV2Fake struct {
+	*fakeMemoryV2Deps
+	memories string
+}
+
+func (f *triageMemoryV2Fake) MemoryTriageContext() (map[string]any, error) {
+	return map[string]any{"memories": f.memories}, nil
+}
+
 func openTriageTestEngineWithLLM(t *testing.T, handler http.HandlerFunc) *Engine {
 	t.Helper()
 	llmSrv := httptest.NewServer(handler)
@@ -60,6 +69,7 @@ func writeOpenRouterCompletionJSON(w http.ResponseWriter, content string, finish
 
 type capturedStage2Request struct {
 	Model           string
+	MaxTokens       int
 	UserRaw         string
 	Packets         []map[string]any
 	ActiveBriefings []map[string]any
@@ -69,8 +79,9 @@ type capturedStage2Request struct {
 
 func decodeStage2Request(r *http.Request) (capturedStage2Request, error) {
 	var req struct {
-		Model    string `json:"model"`
-		Messages []struct {
+		Model     string `json:"model"`
+		MaxTokens int    `json:"max_tokens"`
+		Messages  []struct {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
@@ -95,6 +106,7 @@ func decodeStage2Request(r *http.Request) (capturedStage2Request, error) {
 	_, hasUC := rawMap["user_context"]
 	return capturedStage2Request{
 		Model:           req.Model,
+		MaxTokens:       req.MaxTokens,
 		UserRaw:         userRaw,
 		Packets:         typed.Packets,
 		ActiveBriefings: typed.ActiveBriefings,
@@ -139,8 +151,9 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.WriteFile("_agent/memory/REFLECTIONS.md", "Focus on fleet runtime bugs and database durability; ignore social announcements."); err != nil {
-		t.Fatal(err)
+	eng.deps = &triageMemoryV2Fake{
+		fakeMemoryV2Deps: &fakeMemoryV2Deps{FleetDeps: eng.deps},
+		memories:         "Focus on fleet runtime bugs and database durability; ignore social announcements.",
 	}
 	if _, err := v.WriteFile("_agent/memory/STREAM_PREFS.md", "Drop marketing newsletters and repetitive cron status emails."); err != nil {
 		t.Fatal(err)
@@ -155,6 +168,38 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 		Subject:   "promo:weekly-deals",
 		TraceKey:  "email:promo-deals",
 		Headline:  "Weekly SaaS promotional digest",
+		Severity:  "info",
+		State:     BriefingStateActive,
+		Urgency:   "fyi",
+		Trusted:   false,
+		CreatedAt: nowISO,
+		UpdatedAt: nowISO,
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-ctx-done",
+		Category:  "slack",
+		ChannelID: "general",
+		Subject:   "slack:T1:C1:done",
+		TraceKey:  "slack:T1:C1:done",
+		Headline:  "Deploy window reminder",
+		Severity:  "info",
+		State:     BriefingStateActive,
+		Urgency:   "fyi",
+		Trusted:   true,
+		CreatedAt: nowISO,
+		UpdatedAt: nowISO,
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:        "br-ctx-noise",
+		Category:  "mail",
+		ChannelID: "general",
+		Subject:   "promo:flash-sale",
+		TraceKey:  "email:flash-sale",
+		Headline:  "Flash sale 50% off",
 		Severity:  "info",
 		State:     BriefingStateActive,
 		Urgency:   "fyi",
@@ -181,6 +226,19 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := eng.ExecuteDigestActionWithOptions(t.Context(), "br-ctx-done", DigestActionOptions{
+		Action:    "done",
+		ChannelID: "general",
+	}); err != nil {
+		t.Fatalf("done failed: %v", err)
+	}
+	if _, err := eng.ExecuteDigestActionWithOptions(t.Context(), "br-ctx-noise", DigestActionOptions{
+		Action:        "mark_noise",
+		ChannelID:     "general",
+		NoiseCategory: "promo",
+	}); err != nil {
+		t.Fatalf("mark_noise failed: %v", err)
+	}
 	if _, _, err := eng.ClearLiveBriefingBoard("fyi", ""); err != nil {
 		t.Fatalf("ClearLiveBriefingBoard failed: %v", err)
 	}
@@ -205,22 +263,29 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 	if !req.HasUserContext {
 		t.Fatal("expected user_context field in Stage 2 request")
 	}
-	if refl, _ := req.UserContext["reflections"].(string); !strings.Contains(refl, "database durability") {
-		t.Fatalf("expected reflections in user_context, got %q", refl)
+	if mems, _ := req.UserContext["memories"].(string); !strings.Contains(mems, "database durability") {
+		t.Fatalf("expected memories in user_context, got %q", mems)
 	}
 	if prefs, _ := req.UserContext["stream_preferences"].(string); !strings.Contains(prefs, "marketing newsletters") {
 		t.Fatalf("expected stream_preferences in user_context, got %q", prefs)
 	}
 	fbRaw, _ := json.Marshal(req.UserContext["recent_user_feedback"])
 	fbStr := string(fbRaw)
-	if !strings.Contains(fbStr, "dismissed [fyi/mail]") || !strings.Contains(fbStr, "opened_thread [action/github]") {
-		t.Fatalf("expected both dismissed and opened_thread feedback lines, got %s", fbStr)
+	if !strings.Contains(fbStr, "ranked_lower [low/mail]") || !strings.Contains(fbStr, "opened_thread [action/github]") {
+		t.Fatalf("expected both ranked_lower and opened_thread feedback lines, got %s", fbStr)
+	}
+	if strings.Contains(fbStr, "Deploy window reminder") || strings.Contains(fbStr, "Weekly SaaS promotional digest") || strings.Contains(fbStr, "cleared_from_board") {
+		t.Fatalf("expected done and cleared_from_board items excluded from recent_user_feedback, got %s", fbStr)
 	}
 
 	// Fresh engine with only scaffold memory and no user feedback omits user_context.
 	var muEmpty sync.Mutex
 	var emptyCaptured []capturedStage2Request
 	engEmpty := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		capReq, _ := decodeStage2Request(r)
 		muEmpty.Lock()
 		emptyCaptured = append(emptyCaptured, capReq)
@@ -234,9 +299,6 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 	})
 	vEmpty, err := engEmpty.vault()
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := vEmpty.WriteFile("_agent/memory/REFLECTIONS.md", "# Reflections\n\n_No entries yet._\n"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := vEmpty.WriteFile("_agent/memory/STREAM_PREFS.md", "# Stream Preferences\n\n---\n"); err != nil {
@@ -265,6 +327,10 @@ func TestTriageRichRSSPayloadSanitizationAndExternalLinks(t *testing.T) {
 	var captured []capturedStage2Request
 
 	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		capReq, err := decodeStage2Request(r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -456,6 +522,10 @@ func TestTriageIntraSweepBundleKeyAndCrossSweepRollingRSS(t *testing.T) {
 	var sweepNum int
 
 	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		capReq, err := decodeStage2Request(r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -699,6 +769,7 @@ func TestTriageBatchChunkingAndStrictTruncationSplitRecovery(t *testing.T) {
 		t.Parallel()
 		var mu sync.Mutex
 		var callSizes []int
+		var fourMaxTokens []int
 
 		eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
 			capReq, err := decodeStage2Request(r)
@@ -712,10 +783,13 @@ func TestTriageBatchChunkingAndStrictTruncationSplitRecovery(t *testing.T) {
 			}
 			mu.Lock()
 			callSizes = append(callSizes, len(capReq.Packets))
+			if len(capReq.Packets) == 4 {
+				fourMaxTokens = append(fourMaxTokens, capReq.MaxTokens)
+			}
 			mu.Unlock()
 
 			if len(capReq.Packets) == 4 {
-				// Simulate length truncation mid-JSON so CompleteTextStrict triggers split-retry.
+				// Simulate length truncation mid-JSON so CompleteTextJSONSchema retries at 2x, then triggers split-retry.
 				writeOpenRouterCompletionJSON(w, `{"decisions":[{"digest_id":"partial"`, "length")
 				return
 			}
@@ -752,9 +826,13 @@ func TestTriageBatchChunkingAndStrictTruncationSplitRecovery(t *testing.T) {
 
 		mu.Lock()
 		gotSizes := slices.Clone(callSizes)
+		gotFourMax := slices.Clone(fourMaxTokens)
 		mu.Unlock()
-		if !slices.Equal(gotSizes, []int{4, 2, 2}) {
-			t.Fatalf("expected split-retry call sizes [4 2 2], got %v", gotSizes)
+		if !slices.Equal(gotFourMax, []int{4400, 8800}) {
+			t.Fatalf("expected length-retry max_tokens [4400 8800] before split, got %v", gotFourMax)
+		}
+		if !slices.Equal(gotSizes, []int{4, 4, 2, 2}) {
+			t.Fatalf("expected length-retry then split-retry call sizes [4 4 2 2], got %v", gotSizes)
 		}
 
 		for _, id := range pktIDs {
@@ -789,6 +867,10 @@ func TestTriageAbsorbFragmentedBriefingsAndSafetyGuardrails(t *testing.T) {
 	var absorbList []string
 
 	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		capReq, err := decodeStage2Request(r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)

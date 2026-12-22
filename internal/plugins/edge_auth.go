@@ -61,7 +61,7 @@ func normalizeEdgeAuthConfig(auth *EdgeAuthConfig) *EdgeAuthConfig {
 	}
 	out := *auth
 	out.Mode = cmp.Or(strings.ToLower(strings.TrimSpace(out.Mode)), EdgeAuthModeSSO)
-	out.CookieScope = cmp.Or(strings.ToLower(strings.TrimSpace(out.CookieScope)), EdgeCookieScopeParent)
+	out.CookieScope = cmp.Or(strings.ToLower(strings.TrimSpace(out.CookieScope)), EdgeCookieScopeHost)
 	if len(out.Groups) > 0 {
 		cleaned := make([]string, 0, len(out.Groups))
 		seen := make(map[string]struct{}, len(out.Groups))
@@ -155,7 +155,7 @@ func validateEdgeConfig(edge *EdgeConfig, svc *ServiceConfig) error {
 		if !paths.NamePattern.MatchString(sub) {
 			return fmt.Errorf("invalid edge.subdomain %q", edge.Subdomain)
 		}
-		if reservedSubdomains[sub] {
+		if reservedSubdomains[sub] || paths.ReserveRexPrefix(sub) {
 			return fmt.Errorf("edge.subdomain %q is reserved", sub)
 		}
 		if svc == nil || strings.TrimSpace(svc.Upstream) == "" {
@@ -164,9 +164,9 @@ func validateEdgeConfig(edge *EdgeConfig, svc *ServiceConfig) error {
 	}
 	exp := strings.ToLower(strings.TrimSpace(edge.Exposure))
 	switch exp {
-	case "", defaultEdgeExposure, EdgeExposureAdminOnly:
+	case "", EdgeExposureMeshOnly, EdgeExposureAdminOnly:
 	default:
-		return fmt.Errorf("unsupported edge.exposure %q (expected %q or %q)", edge.Exposure, defaultEdgeExposure, EdgeExposureAdminOnly)
+		return fmt.Errorf("unsupported edge.exposure %q (expected %q or %q)", edge.Exposure, EdgeExposureMeshOnly, EdgeExposureAdminOnly)
 	}
 	for _, fa := range edge.FrameAncestors {
 		if err := validateFrameAncestorOrigin(fa); err != nil {

@@ -24,6 +24,12 @@ async function withTopicToastError(fn: () => Promise<void>, fallback: string) {
   }
 }
 
+async function reloadTopics(cb: ChatActionCallbacks) {
+  await cb.onLoadChannelData();
+  void cb.onLoadAllTopics();
+  cb.onRefreshChannels();
+}
+
 function collectDistinctTopicIDs(ids: readonly string[], excludeID = '') {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -54,10 +60,7 @@ export async function mergeTopicsBatchAction(
   }
 
   await withTopicToastError(async () => {
-    const body: JsonObject = {
-      source_topic_ids: uniqueSources,
-      target_topic_id: targetID,
-    };
+    const body: JsonObject = { source_topic_ids: uniqueSources, target_topic_id: targetID };
 
     if (title.trim()) {
       body.title = title.trim();
@@ -87,9 +90,7 @@ export async function mergeTopicsBatchAction(
     }
 
     appStore.toast(`Merged ${count} topic(s) into "${merged?.title || targetID}"`, 'ok');
-    await cb.onLoadChannelData();
-    void cb.onLoadAllTopics();
-    cb.onRefreshChannels();
+    await reloadTopics(cb);
   }, 'Failed to merge topics');
 }
 
@@ -137,9 +138,7 @@ export async function batchUpdateTopicsAction(
           : `Updated ${cleanIDs.length} topic(s)`;
 
     appStore.toast(label, 'ok');
-    await cb.onLoadChannelData();
-    void cb.onLoadAllTopics();
-    cb.onRefreshChannels();
+    await reloadTopics(cb);
   }, 'Failed to update topics');
 }
 
@@ -173,23 +172,12 @@ export async function moveTopicChannelAction(
 }
 
 function formatTidyToast(r: TopicLifecycleReport) {
-  const parts: string[] = [];
-
-  if (r.merged > 0) {
-    parts.push(`${r.merged} merged`);
-  }
-
-  if (r.archived + r.decayed > 0) {
-    parts.push(`${r.archived + r.decayed} archived`);
-  }
-
-  if (r.reconciled > 0) {
-    parts.push(`${r.reconciled} resolved`);
-  }
-
-  if (r.orphans_pruned > 0) {
-    parts.push(`${r.orphans_pruned} pruned`);
-  }
+  const parts = [
+    r.merged > 0 ? `${r.merged} merged` : '',
+    r.archived + r.decayed > 0 ? `${r.archived + r.decayed} archived` : '',
+    r.reconciled > 0 ? `${r.reconciled} resolved` : '',
+    r.orphans_pruned > 0 ? `${r.orphans_pruned} pruned` : '',
+  ].filter(Boolean);
 
   return parts.length > 0
     ? { msg: `Tidied topics: ${parts.join(', ')}`, level: 'ok' as const }
@@ -206,17 +194,14 @@ export async function tidyTopicsAction(cb: ChatActionCallbacks) {
       {}
     );
 
-    const r = res.report || null;
-    out = r;
+    out = res.report || null;
 
-    if (r) {
-      const toast = formatTidyToast(r);
+    if (out) {
+      const toast = formatTidyToast(out);
       appStore.toast(toast.msg, toast.level);
     }
 
-    await cb.onLoadChannelData();
-    void cb.onLoadAllTopics();
-    cb.onRefreshChannels();
+    await reloadTopics(cb);
   }, 'Failed to tidy topics');
 
   return out;
@@ -234,12 +219,10 @@ export async function escalateMessageAction(msgID: number, cb: ChatActionCallbac
 
     if (res.topic?.id) {
       await cb.onFocusTopic(res.topic.id);
-      void cb.onLoadAllTopics();
-
-      return;
+    } else {
+      await cb.onLoadChannelData();
     }
 
-    await cb.onLoadChannelData();
     void cb.onLoadAllTopics();
   }, 'Failed to escalate message');
 }

@@ -1,23 +1,20 @@
 <script lang="ts">
-  import { api } from "../../lib/api";
   import {
     buildMCPOAuthRedirectURI,
     completeMCPOAuthExchange,
     createInitialMCPOAuthState,
     disconnectMCPOAuth,
     fetchMCPOAuthLiveStatus,
-    type MCPOAuthApiFn,
     type MCPOAuthCardData,
     type MCPOAuthCardState,
     type MCPOAuthRedirectMode,
     type MCPOAuthServerSummary,
     type MCPOAuthStatusSummary,
-    type MCPOAuthToastKind,
     parseMCPOAuthPaste,
     startMCPOAuth,
     subscribeMCPOAuthDone,
   } from '../../lib/chat/oauth';
-  import { readErrorMessage, toJsonValue } from '../../lib/decode';
+  import { readErrorMessage } from '../../lib/decode';
   import { appStore } from '../../lib/stores/app.svelte';
   import Badge from '../Badge.svelte';
 
@@ -42,9 +39,6 @@
   const baseState = $derived(createInitialMCPOAuthState(data));
   const view = $derived<MCPOAuthCardState>({ ...baseState, ...override });
 
-  const oauthApi: MCPOAuthApiFn = (method, path, body) =>
-    api(method, path, body === undefined ? undefined : toJsonValue(body));
-
   const isWebOrigin = $derived.by(() => {
     if (globalThis.window === undefined || !globalThis.window.location) {
       return false;
@@ -61,10 +55,6 @@
       mode: view.redirectMode,
     })
   );
-
-  function notify(msg: string, kind: MCPOAuthToastKind) {
-    appStore.toast(msg, kind);
-  }
 
   function formatAuthorizedDetail(
     st: MCPOAuthStatusSummary
@@ -140,7 +130,7 @@
 
   async function refreshLiveStatus(serverName: string, isCancelled: () => boolean) {
     try {
-      const live = await fetchMCPOAuthLiveStatus(serverName, oauthApi);
+      const live = await fetchMCPOAuthLiveStatus(serverName);
 
       if (isCancelled() || !live?.server) {
         return;
@@ -157,31 +147,28 @@
     override = {};
     pasteInput = '';
 
-    const unsub = subscribeMCPOAuthDone(
-      (payload) => {
-        if (payload.server && serverName && payload.server !== serverName) {
-          return;
-        }
+    const unsub = subscribeMCPOAuthDone((payload) => {
+      if (payload.server && serverName && payload.server !== serverName) {
+        return;
+      }
 
-        if (payload.ok) {
-          override = {
-            ...override,
-            authorized: true,
-            manualBoxOpen: false,
-            linkRowVisible: false,
-            detailText: payload.test_error
-              ? `Authorized, but handshake test failed: ${payload.test_error}`
-              : `Authorized · ${payload.tool_count || 0} tool(s) ready`,
-          };
-        } else if (payload.error) {
-          override = {
-            ...override,
-            detailText: `Authorization failed: ${payload.error}`,
-          };
-        }
-      },
-      { toastFn: notify }
-    );
+      if (payload.ok) {
+        override = {
+          ...override,
+          authorized: true,
+          manualBoxOpen: false,
+          linkRowVisible: false,
+          detailText: payload.test_error
+            ? `Authorized, but handshake test failed: ${payload.test_error}`
+            : `Authorized · ${payload.tool_count || 0} tool(s) ready`,
+        };
+      } else if (payload.error) {
+        override = {
+          ...override,
+          detailText: `Authorization failed: ${payload.error}`,
+        };
+      }
+    });
 
     let cancelled = false;
 
@@ -197,7 +184,7 @@
 
   async function handleConnect() {
     if (!view.server) {
-      notify('MCP server name is missing', 'error');
+      appStore.toast('MCP server name is missing', 'error');
 
       return;
     }
@@ -210,8 +197,6 @@
         {
           explicitRedirectURI: view.explicitRedirectURI,
           mode: view.redirectMode,
-          apiFn: oauthApi,
-          toastFn: notify,
         }
       );
 
@@ -238,7 +223,7 @@
         detailText,
       };
     } catch (err) {
-      notify(readErrorMessage(err, 'Failed to start OAuth'), 'error');
+      appStore.toast(readErrorMessage(err, 'Failed to start OAuth'), 'error');
     } finally {
       connecting = false;
     }
@@ -248,13 +233,13 @@
     const parsed = parseMCPOAuthPaste(pasteInput);
 
     if (parsed.error) {
-      notify(parsed.error, 'error');
+      appStore.toast(parsed.error, 'error');
 
       return;
     }
 
     if (!parsed.code) {
-      notify('Paste the redirected URL or authorization code', 'error');
+      appStore.toast('Paste the redirected URL or authorization code', 'error');
 
       return;
     }
@@ -262,7 +247,7 @@
     const stateToUse = parsed.state || view.activeState;
 
     if (!stateToUse) {
-      notify('Click Connect first to initialize an OAuth state', 'error');
+      appStore.toast('Click Connect first to initialize an OAuth state', 'error');
 
       return;
     }
@@ -270,12 +255,7 @@
     completing = true;
 
     try {
-      const res = await completeMCPOAuthExchange(
-        view.server,
-        stateToUse,
-        parsed.code,
-        oauthApi
-      );
+      const res = await completeMCPOAuthExchange(view.server, stateToUse, parsed.code);
 
       override = {
         ...override,
@@ -286,9 +266,9 @@
           ? `Authorized, but handshake test failed: ${res.test_error}`
           : `Authorized · ${res.tool_count || 0} tool(s) ready`,
       };
-      notify(`Connected OAuth for ${view.server} (${res.tool_count || 0} tools)`, 'ok');
+      appStore.toast(`Connected OAuth for ${view.server} (${res.tool_count || 0} tools)`, 'ok');
     } catch (err) {
-      notify(readErrorMessage(err, 'Failed to complete OAuth'), 'error');
+      appStore.toast(readErrorMessage(err, 'Failed to complete OAuth'), 'error');
     } finally {
       completing = false;
     }
@@ -298,15 +278,15 @@
     disconnecting = true;
 
     try {
-      await disconnectMCPOAuth(view.server, oauthApi);
+      await disconnectMCPOAuth(view.server);
       override = {
         ...override,
         authorized: false,
         detailText: 'Disconnected.',
       };
-      notify(`Disconnected OAuth for ${view.server}`, 'ok');
+      appStore.toast(`Disconnected OAuth for ${view.server}`, 'ok');
     } catch (err) {
-      notify(readErrorMessage(err, 'Failed to disconnect OAuth'), 'error');
+      appStore.toast(readErrorMessage(err, 'Failed to disconnect OAuth'), 'error');
     } finally {
       disconnecting = false;
     }

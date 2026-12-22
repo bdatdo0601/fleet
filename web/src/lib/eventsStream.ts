@@ -1,11 +1,11 @@
 import {
-  getArrayProp,
   getNumberProp,
+  getObjectProp,
   getStringProp,
-  isJsonObject,
   isNumber,
   type JsonObject,
-  parseJsonObject,
+  readStringArrayProp,
+  safeParseJsonObject,
 } from './decode';
 import type { EventDecision, EventsListResponse, EventTrustStamp, FleetEvent } from './triageTypes';
 
@@ -115,12 +115,8 @@ export function resolveEventsNextBeforeID(
   return oldest && isNumber(oldest.id) && oldest.id > 0 ? oldest.id : 0;
 }
 
-function tryParseEventObject(rawJson: string) {
-  try {
-    return parseJsonObject(rawJson);
-  } catch {
-    return null;
-  }
+function optionalStrProp(obj: JsonObject, key: string) {
+  return getStringProp(obj, key) || undefined;
 }
 
 function decodeEventDecision(raw: JsonObject) {
@@ -135,37 +131,21 @@ function decodeEventDecision(raw: JsonObject) {
   return {
     id,
     raw_event_id: getNumberProp(raw, 'raw_event_id', 0) || undefined,
-    digest_id: getStringProp(raw, 'digest_id') || undefined,
+    digest_id: optionalStrProp(raw, 'digest_id'),
     inbox_id: getNumberProp(raw, 'inbox_id', 0) || undefined,
-    topic_id: getStringProp(raw, 'topic_id') || undefined,
-    approval_id: getStringProp(raw, 'approval_id') || undefined,
+    topic_id: optionalStrProp(raw, 'topic_id'),
+    approval_id: optionalStrProp(raw, 'approval_id'),
     stage,
     outcome,
     actor_type: getStringProp(raw, 'actor_type', 'system'),
-    actor_id: getStringProp(raw, 'actor_id') || undefined,
-    reason: getStringProp(raw, 'reason') || undefined,
-    trust_verdict: getStringProp(raw, 'trust_verdict') || undefined,
-    trust_source: getStringProp(raw, 'trust_source') || undefined,
-    channel_id: getStringProp(raw, 'channel_id') || undefined,
-    metadata: isJsonObject(raw.metadata) ? raw.metadata : undefined,
+    actor_id: optionalStrProp(raw, 'actor_id'),
+    reason: optionalStrProp(raw, 'reason'),
+    trust_verdict: optionalStrProp(raw, 'trust_verdict'),
+    trust_source: optionalStrProp(raw, 'trust_source'),
+    channel_id: optionalStrProp(raw, 'channel_id'),
+    metadata: getObjectProp(raw, 'metadata') ?? undefined,
     created_at: getStringProp(raw, 'created_at'),
   } satisfies EventDecision;
-}
-
-function optionalStrProp(obj: JsonObject, key: string) {
-  return getStringProp(obj, key) || undefined;
-}
-
-function decodeStringTags(obj: JsonObject, key: string) {
-  const raw = getArrayProp(obj, key);
-
-  if (raw.length === 0) {
-    return undefined;
-  }
-
-  const clean = raw.filter((t): t is string => typeof t === 'string');
-
-  return clean.length > 0 ? clean : undefined;
 }
 
 function decodeEventTrustStamp(raw: JsonObject) {
@@ -182,7 +162,7 @@ function decodeEventTrustStamp(raw: JsonObject) {
 }
 
 export function decodeFleetEvent(rawJson: string) {
-  const obj: JsonObject | null = tryParseEventObject(rawJson);
+  const obj = safeParseJsonObject(rawJson);
 
   if (!obj) {
     return null;
@@ -194,6 +174,10 @@ export function decodeFleetEvent(rawJson: string) {
   if (id <= 0 || !type) {
     return null;
   }
+
+  const tags = readStringArrayProp(obj, 'tags');
+  const rawTrust = getObjectProp(obj, 'trust');
+  const rawDecision = getObjectProp(obj, 'decision');
 
   return {
     id,
@@ -208,11 +192,11 @@ export function decodeFleetEvent(rawJson: string) {
     dedupe_key: optionalStrProp(obj, 'dedupe_key'),
     title: optionalStrProp(obj, 'title'),
     summary: optionalStrProp(obj, 'summary'),
-    tags: decodeStringTags(obj, 'tags'),
-    trust: isJsonObject(obj.trust) ? decodeEventTrustStamp(obj.trust) : undefined,
-    entity: isJsonObject(obj.entity) ? obj.entity : undefined,
-    payload: isJsonObject(obj.payload) ? obj.payload : undefined,
-    decision: isJsonObject(obj.decision) ? decodeEventDecision(obj.decision) : undefined,
+    tags: tags.length > 0 ? tags : undefined,
+    trust: rawTrust ? decodeEventTrustStamp(rawTrust) : undefined,
+    entity: getObjectProp(obj, 'entity') ?? undefined,
+    payload: getObjectProp(obj, 'payload') ?? undefined,
+    decision: rawDecision ? decodeEventDecision(rawDecision) : undefined,
     created_at: getStringProp(obj, 'created_at'),
   } satisfies FleetEvent;
 }

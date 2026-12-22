@@ -42,6 +42,15 @@ function buildSampleSessions() {
       state: 'waiting_permission',
       waiting_seconds: 95,
       summary: 'Waiting to run make check',
+      git_diff_stat: 'src/a.ts | 10 +++--\n 1 file changed, 8 insertions(+), 2 deletions(-)',
+      external_links: [
+        {
+          rel: 'web',
+          provider: 'github',
+          label: 'org/fleet',
+          url: 'https://github.com/org/fleet',
+        },
+      ],
       updated_at: '2026-12-09T04:55:00Z',
       started_at: '2026-12-09T04:40:00Z',
       pending_action: {
@@ -176,6 +185,24 @@ describe('AgentsView integration', () => {
     await screen.findByText('alpha-approver');
     expect(screen.getByText('beta-builder')).toBeTruthy();
     expect(screen.queryByText('gamma-archived')).toBeNull();
+
+    const alphaCard = getCardArticleByText('alpha-approver');
+    expect(within(alphaCard).getByText('1 file')).toBeTruthy();
+    expect(within(alphaCard).getByText('+8')).toBeTruthy();
+    expect(within(alphaCard).getByText('-2')).toBeTruthy();
+    expect(within(alphaCard).getByRole('link', { name: /^org\/fleet/ })).toBeTruthy();
+    expect(within(alphaCard).getByText('Standalone')).toBeTruthy();
+
+    const approvePromise = mockPostJson('/v1/sessions/sess-wait/respond', {
+      decision: 'approve',
+      via: 'hook',
+    });
+
+    await fireEvent.click(within(alphaCard).getByRole('button', { name: 'Approve' }));
+    expect(await approvePromise).toEqual({
+      action_id: 'act-1',
+      decision: 'approve',
+    });
 
     const listBtn = screen.getByRole('button', { name: 'List' });
     await fireEvent.click(listBtn);
@@ -586,6 +613,7 @@ describe('MemoryView integration', () => {
       body: 'Keep responses under 20 words per sentence.',
       source: 'human',
       locked: false,
+      expected_revision: 1,
       reason: 'clarified rule',
       enqueue_curate: false,
     });
@@ -881,5 +909,61 @@ describe('MemoryView integration', () => {
     await appStore.refresh({ background: true });
     await screen.findByText(/entries refresh broken/i);
     expect(screen.getByText('Visible entry')).toBeTruthy();
+  });
+
+  it('renders Antigravity deep link on the Agents board and inside AgentInspectModal', async () => {
+    const agyURL =
+      'https://antigravity.google.com/r/48240b1a-v2?p=c%2F74bf2893-9a8f-4f6b-ab24-e3de5a7d9cbc';
+
+    const agySession = {
+      session_id: 'laptop:antigravity:74bf2893-9a8',
+      name: 'agy-mobile-check',
+      device: 'macbook',
+      harness: 'antigravity',
+      backend: 'app',
+      full_raw_id: '74bf2893-9a8f-4f6b-ab24-e3de5a7d9cbc',
+      remote_url: agyURL,
+      repo: 'fleet',
+      branch: 'main',
+      live: true,
+      state: 'waiting_permission',
+      waiting_seconds: 12,
+      summary: 'Awaiting approval',
+      pending_action: { action_id: 'act-agy', tool: 'bash', detail: 'make test' },
+      effective_capabilities: {
+        remote_ui: 'antigravity_app_web',
+        remote_approve: { ok: false, via: 'antigravity_app_web' },
+      },
+    };
+
+    testServer.use(
+      http.get('/v1/sessions', () => HttpResponse.json({ sessions: [agySession] })),
+      http.get('/v1/sessions/laptop%3Aantigravity%3A74bf2893-9a8', () =>
+        HttpResponse.json({ session: agySession })
+      ),
+      http.get('/v1/sessions/laptop%3Aantigravity%3A74bf2893-9a8/artifacts', () =>
+        HttpResponse.json({ artifacts: [] })
+      ),
+      http.get('/v1/providers', () => HttpResponse.json(buildSampleProviders())),
+      http.get('/v1/agents/paths', () => HttpResponse.json({ paths: [], repos: [] })),
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload()))
+    );
+
+    window.location.hash = '#fleet';
+    await appStore.refresh();
+    render(ModalHost);
+    render(AgentsView);
+
+    const cardLink = await screen.findByRole('link', { name: 'Antigravity ↗' });
+    expect(cardLink.getAttribute('href')).toBe(agyURL);
+
+    await fireEvent.click(screen.getByText('agy-mobile-check'));
+    const dialog = await screen.findByRole('dialog');
+    const modalLinks = within(dialog).getAllByRole('link', { name: 'Antigravity ↗' });
+    expect(modalLinks.length).toBeGreaterThanOrEqual(1);
+
+    for (const anchor of modalLinks) {
+      expect(anchor.getAttribute('href')).toBe(agyURL);
+    }
   });
 });

@@ -28,7 +28,7 @@
   let {
     initialName = "",
     initialMatchExpr = "",
-    initialAction = "noise",
+    initialAction = "surface_briefing",
     initialChannel = "",
     initialReason = "",
     briefingId = "",
@@ -102,10 +102,6 @@
         actionParams.channel = channel.trim();
       }
 
-      if (action === "noise" && hrs > 0) {
-        actionParams.defer_minutes = hrs * 60;
-      }
-
       const res = await upsertTriageRule({
         name: name.trim(),
         enabled: true,
@@ -141,9 +137,8 @@
     <label class="flex flex-col gap-1">
       <span class="text-xs font-medium text-text-muted">Action</span>
       <select class={SELECT_CLS} bind:value={action}>
-        <option value="noise">Drop as Noise</option>
-        <option value="resolve_briefing">Auto-Resolve Matching Briefing</option>
         <option value="surface_briefing">Surface in Briefing</option>
+        <option value="resolve_briefing">Auto-Resolve Matching Briefing</option>
         <option value="escalate_topic">Escalate to Topic</option>
         <option value="defer_to_schedule">Defer to Scheduled Briefing</option>
         <option value="pass_to_llm">Pass to Triage LLM with Constraints</option>
@@ -172,7 +167,7 @@
   <div class="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
     <label class="flex flex-col gap-1">
       <span class="text-xs font-medium text-text-muted">Channel Override (optional)</span>
-      <input class={INPUT_CLS} type="text" placeholder="general, work…" bind:value={channel} />
+      <input class={INPUT_CLS} type="text" placeholder="general" bind:value={channel} />
     </label>
     <label class="flex flex-col gap-1">
       <span class="text-xs font-medium text-text-muted">Reason / Note</span>

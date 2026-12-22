@@ -43,8 +43,6 @@ CREATE TABLE IF NOT EXISTS assistant_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_messages_channel
   ON assistant_messages(channel_id, id DESC);
-CREATE INDEX IF NOT EXISTS idx_assistant_messages_unobserved
-  ON assistant_messages(channel_id, context_epoch, observed, id DESC);
 CREATE INDEX IF NOT EXISTS idx_assistant_messages_created
   ON assistant_messages(created_at);
 
@@ -418,6 +416,11 @@ func runV2SchemaMigrations(db *sql.DB) error {
 		migrateV3TriageBriefingReset,
 		migrateV4TopicRearchReset,
 		migrateVaultChunksTrigger,
+		migrateMemoryV5Schema,
+		migrateCodeSessionDataSchema,
+		migrateGoalsSchema,
+		migrateDiscoverySchema,
+		migrateConsolidateWorkChannel,
 	} {
 		if err := fn(db); err != nil {
 			return err

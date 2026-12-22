@@ -2,14 +2,12 @@ package assistant
 
 import (
 	"cmp"
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -333,19 +331,6 @@ func (s *Store) RemoveBriefingSubItem(id, itemText, itemURL string) (BriefingIte
 	return cur, true, nil
 }
 
-func deriveNoiseRuleMatchExpr(item *BriefingItem, opts DigestActionOptions) string {
-	if explicit := strings.TrimSpace(opts.MatchExpr); explicit != "" {
-		return explicit
-	}
-	if item.TraceKey != "" && !strings.EqualFold(opts.Scope, "source") {
-		return fmt.Sprintf(`trace_key == %q`, item.TraceKey)
-	}
-	if item.Subject != "" && !sharedSubject(item.Subject) && !strings.EqualFold(opts.Scope, "source") {
-		return fmt.Sprintf(`subject == %q`, item.Subject)
-	}
-	return fmt.Sprintf(`category == %q`, cmp.Or(item.Category, "other"))
-}
-
 func composeNoiseFeedbackReason(opts DigestActionOptions, cleanNote string) string {
 	var parts []string
 	if cat := strings.TrimSpace(opts.NoiseCategory); cat != "" {
@@ -359,63 +344,50 @@ func composeNoiseFeedbackReason(opts DigestActionOptions, cleanNote string) stri
 	return cmp.Or(strings.Join(parts, ": "), "Marked noise by user")
 }
 
-func (e *Engine) execBriefingMarkNoise(
-	ctx context.Context,
+func (e *Engine) execBriefingRankFeedback(
 	item *BriefingItem,
 	opts DigestActionOptions,
-	chID, cleanNote string,
-	now time.Time,
-	nowISO string,
+	chID, cleanNote, direction, nowISO string,
 ) (map[string]any, error) {
-	reason := composeNoiseFeedbackReason(opts, cleanNote)
-	resolvedBy := "user_noise"
-	var createdRule *TriageRule
-
-	if opts.MuteSource {
-		matchExpr := deriveNoiseRuleMatchExpr(item, opts)
-		var expAt string
-		if opts.Hours > 0 {
-			expAt = formatTimerUTC(now.UTC().Add(time.Duration(opts.Hours) * time.Hour))
+	isHigher := strings.EqualFold(strings.TrimSpace(direction), "higher")
+	actionName := "rank_lower"
+	outcome := "rank_lower"
+	targetUrgency := "low"
+	targetScore := 15
+	targetReason := composeNoiseFeedbackReason(opts, cleanNote)
+	if targetReason == "Marked noise by user" {
+		targetReason = "Ranked lower by user"
+	}
+	if isHigher {
+		actionName = "rank_higher"
+		outcome = "rank_higher"
+		targetUrgency = "action"
+		targetScore = 85
+		switch {
+		case strings.TrimSpace(opts.PolicyRule) != "":
+			targetReason = strings.TrimSpace(opts.PolicyRule)
+		case cleanNote != "":
+			targetReason = cleanNote
+		default:
+			targetReason = "Ranked higher by user"
 		}
-		rule, err := e.store.UpsertTriageRule(TriageRule{
-			Name:      cmp.Or(strings.TrimSpace(opts.RuleName), "Mute "+truncateText(cmp.Or(item.Headline, item.Subject, item.Category), 48)),
-			Enabled:   true,
-			Origin:    TriageRuleOriginUser,
-			MatchExpr: matchExpr,
-			Action:    TriageRuleActionNoise,
-			Reason:    reason,
-			ExpiresAt: expAt,
-		})
-		if err != nil {
-			return nil, err
-		}
-		createdRule = &rule
-		resolvedBy = "rule:" + rule.ID
-		_, _ = e.store.RecordEventDecision(EventDecision{
-			BriefingID: item.ID,
-			RuleID:     rule.ID,
-			Stage:      DecisionStageUser,
-			Outcome:    "rule_created",
-			ActorType:  ActorTypeUser,
-			ActorID:    "user",
-			Reason:     reason,
-			ChannelID:  chID,
-			CreatedAt:  nowISO,
-		})
-		e.publishEvent(StreamEvent{Type: "triage_rules_updated", Data: map[string]any{"action": "created", "rule": rule}})
 	}
 
-	updated, err := e.store.ResolveBriefingItem(item.ID, BriefingStateDismissed, resolvedBy, reason, "")
+	updated, err := e.store.UpdateBriefingFromTriage(item.ID, BriefingUpdatePatch{
+		Urgency:        targetUrgency,
+		PriorityScore:  targetScore,
+		PriorityReason: targetReason,
+	}, "", "")
 	if err != nil {
 		return nil, err
 	}
 	_, _ = e.store.RecordEventDecision(EventDecision{
 		BriefingID: updated.ID,
 		Stage:      DecisionStageUser,
-		Outcome:    "user_noise",
+		Outcome:    outcome,
 		ActorType:  ActorTypeUser,
 		ActorID:    "user",
-		Reason:     reason,
+		Reason:     targetReason,
 		ChannelID:  chID,
 		CreatedAt:  nowISO,
 	})
@@ -427,16 +399,10 @@ func (e *Engine) execBriefingMarkNoise(
 		}
 	}
 
-	e.closeLinkedTopicsForBriefing(ctx, updated.ID)
-	e.publishEvent(StreamEvent{Type: "session_owners_updated", Data: map[string]any{"action": "briefing_closed", "briefing_id": updated.ID}})
-	e.signalReceiptKeys(receiptKey("briefing", updated.ID))
-	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "dismissed", "item": updated}})
-	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "id": updated.ID, "action": "mark_noise"}})
+	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "updated", "item": updated}})
+	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "id": updated.ID, "action": actionName}})
 
-	resp := map[string]any{"ok": true, "action": "mark_noise", "briefing_id": updated.ID, "item": updated}
-	if createdRule != nil {
-		resp["rule"] = *createdRule
-	}
+	resp := map[string]any{"ok": true, "action": actionName, "briefing_id": updated.ID, "item": updated}
 	if policySummary != nil {
 		resp["policy"] = *policySummary
 	}

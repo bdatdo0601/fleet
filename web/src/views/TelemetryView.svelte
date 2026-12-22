@@ -12,7 +12,7 @@
   import AlertBanner from '../components/ui/AlertBanner.svelte';
   import EmptyState from '../components/ui/EmptyState.svelte';
   import SubTabs from '../components/ui/SubTabs.svelte';
-  import { api } from '../lib/api';
+  import { api, createAbortScope } from '../lib/api';
   import type { MachineTelemetryDashboard, MachineWindow } from '../lib/machineTelemetry';
   import type { ObservabilityStatus } from '../lib/observability';
   import { reconcileValue } from '../lib/reconcile';
@@ -92,31 +92,6 @@
 
   let tabLoading = $state(false);
   let tabError = $state('');
-
-  function createAbortScope() {
-    const controller = new AbortController();
-    const externalSig = ctx?.signal;
-
-    const onExternalAbort = () => {
-      controller.abort();
-    };
-
-    if (externalSig) {
-      if (externalSig.aborted) {
-        controller.abort();
-      } else {
-        externalSig.addEventListener('abort', onExternalAbort, { once: true });
-      }
-    }
-
-    return {
-      signal: controller.signal,
-      cleanup: () => {
-        controller.abort();
-        externalSig?.removeEventListener('abort', onExternalAbort);
-      },
-    };
-  }
 
   async function loadStatus(signal: AbortSignal) {
     const firstLoad = untrack(() => obsStatus === null);
@@ -272,11 +247,13 @@
       return;
     }
 
-    const scope = createAbortScope();
+    const scope = createAbortScope(ctx?.signal);
 
-    void loadStatus(scope.signal);
+    if (!scope.signal.aborted) {
+      void loadStatus(scope.signal);
+    }
 
-    return scope.cleanup;
+    return scope.dispose;
   });
 
   $effect(() => {
@@ -316,11 +293,13 @@
       return;
     }
 
-    const scope = createAbortScope();
+    const scope = createAbortScope(ctx?.signal);
 
-    void loadActiveTab(tab, path, scope.signal);
+    if (!scope.signal.aborted) {
+      void loadActiveTab(tab, path, scope.signal);
+    }
 
-    return scope.cleanup;
+    return scope.dispose;
   });
 
   function applyInsight(ins: TelemetryInsight) {

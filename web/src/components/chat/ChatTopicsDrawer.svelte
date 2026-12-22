@@ -5,16 +5,19 @@
     DEFAULT_CHAT_DRAWER_WIDTH,
     type TopicRecord,
   } from "../../lib/chat/topics";
+  import Badge from "../Badge.svelte";
   import ChatBriefingDrawer from "./ChatBriefingDrawer.svelte";
+  import TopicItemRow from "./topics/TopicItemRow.svelte";
+  import TopicsBulkBar from "./topics/TopicsBulkBar.svelte";
   import TopicsDrawerHeader from "./topics/TopicsDrawerHeader.svelte";
   import TopicsFilterBar from "./topics/TopicsFilterBar.svelte";
-  import TopicsListPane from "./topics/TopicsListPane.svelte";
   import {
     computeBriefingTabDotClass,
     computeSessionsTabDotClass,
     computeTopicsDrawerState,
     createDrawerResizeController,
     resolveDrawerEffectiveTab,
+    setTopicsDrawerContext,
     type TopicPanel,
   } from "./topics/topicsDrawerHelpers";
 
@@ -118,6 +121,12 @@
   let toneRevision = $state(0);
   let internalBriefingBadge = $state<BriefingBadgeState>({ count: 0, actionCount: 0 });
   let resizing = $state(false);
+  let headerRef = $state<{ pickFocusTarget: () => HTMLElement | null } | null>(null);
+  let briefingDrawerRef = $state<{ refresh: () => Promise<void>; handleSSE: (type: string) => void } | null>(null);
+
+  let lastFocusedBeforeOpen: HTMLElement | null = null;
+  let initializedOpenState = false;
+  let prevOpen = false;
 
   const resizeCtrl = createDrawerResizeController({
     getWidth: () => width,
@@ -133,23 +142,8 @@
     },
   });
 
-  let headerRef = $state<{ pickFocusTarget: () => HTMLElement | null } | null>(null);
-
-  let briefingDrawerRef = $state<{
-    refresh: () => Promise<void>;
-    handleSSE: (type: string) => void;
-  } | null>(null);
-
-  let lastFocusedBeforeOpen: HTMLElement | null = null;
-  let initializedOpenState = false;
-  let prevOpen = false;
-
   const hasBriefing = $derived(showBriefingTab);
-
-  const hasSessions = $derived(
-    showSessionsTab !== undefined ? showSessionsTab : Boolean(sessionsPane),
-  );
-
+  const hasSessions = $derived(showSessionsTab !== undefined ? showSessionsTab : Boolean(sessionsPane));
   const hasTabs = $derived(hasBriefing || hasSessions);
 
   const effectiveTab = $derived(
@@ -160,35 +154,94 @@
   const onSessions = $derived(hasSessions && effectiveTab === "sessions");
   const onTopics = $derived(!(onBriefing || onSessions));
 
-  const visibleTabs = $derived.by<ChatDrawerTab[]>(() => {
-    const tabs: ChatDrawerTab[] = [];
+  const visibleTabs = $derived.by<ChatDrawerTab[]>(() => [
+    ...(hasBriefing ? (["briefing"] as const) : []),
+    ...(hideTopicsTab ? [] : (["topics"] as const)),
+    ...(hasSessions ? (["sessions"] as const) : []),
+  ]);
 
-    if (hasBriefing) {
-      tabs.push("briefing");
-    }
-
-    if (!hideTopicsTab) {
-      tabs.push("topics");
-    }
-
-    if (hasSessions) {
-      tabs.push("sessions");
-    }
-
-    return tabs;
-  });
-
-  const viewState = $derived(
-    computeTopicsDrawerState(topics, channel, channelFilter, filterText),
-  );
-
+  const viewState = $derived(computeTopicsDrawerState(topics, channel, channelFilter, filterText));
+  const selectedSet = $derived(new Set(selectedTopicIds));
+  const selectedTopics = $derived(topics.filter((t) => selectedSet.has(t.id)));
   const effectiveBriefing = $derived(briefingBadge ?? internalBriefingBadge);
-
-  const briefingTabDotClass = $derived(
-    computeBriefingTabDotClass(effectiveBriefing.count, effectiveBriefing.actionCount),
-  );
-
+  const briefingTabDotClass = $derived(computeBriefingTabDotClass(effectiveBriefing.count, effectiveBriefing.actionCount));
   const sessionsTabDotClass = $derived(computeSessionsTabDotClass(sessionsBadge.tone));
+
+  setTopicsDrawerContext({
+    get channel() { return channel; },
+    get topics() { return topics; },
+    get writableChannels() { return writableChannels; },
+    get focusedTopicId() { return focusedTopicId; },
+    get hasMultipleChannels() { return viewState.hasMultipleChannels; },
+    get toneRevision() { return toneRevision; },
+    get selectMode() { return selectMode; },
+    get selectedSet() { return selectedSet; },
+    get selectedTopics() { return selectedTopics; },
+    get tidying() { return tidying; },
+    get channelChips() { return viewState.channelChips; },
+    get effectiveChannelFilter() { return viewState.effectiveChannelFilter; },
+    get totalChipOngoing() { return viewState.totalChipOngoing; },
+    get panel() { return panel; },
+    set panel(v) { panel = v; },
+    get draggingTopicId() { return draggingTopicId; },
+    set draggingTopicId(v) { draggingTopicId = v; },
+    get dropTargetTopicId() { return dropTargetTopicId; },
+    set dropTargetTopicId(v) { dropTargetTopicId = v; },
+    get filterText() { return filterText; },
+    set filterText(v) { filterText = v; },
+    toggleSelect(tid) {
+      selectedTopicIds = selectedTopicIds.includes(tid)
+        ? selectedTopicIds.filter((id) => id !== tid)
+        : [...selectedTopicIds, tid];
+    },
+    clearSelection() {
+      selectedTopicIds = [];
+      selectMode = false;
+    },
+    toggleSelectMode() {
+      selectMode = !selectMode;
+      selectedTopicIds = [];
+      panel = null;
+    },
+    selectChannel(ch) {
+      channelFilter = ch;
+    },
+    get runTidyTopics() {
+      if (!onTidyTopics) {
+        return undefined;
+      }
+
+      const fn = onTidyTopics;
+
+      return async () => {
+        if (tidying) {
+          return;
+        }
+
+        tidying = true;
+
+        try {
+          await fn();
+        } finally {
+          tidying = false;
+        }
+      };
+    },
+    notifyToneChanged(id, toneOrNull) {
+      toneRevision += 1;
+      onToneChange?.(id, toneOrNull);
+    },
+    get onCreateTopic() { return onCreateTopic; },
+    get onFocusTopic() { return onFocusTopic; },
+    get onToggleStatus() { return onToggleStatus; },
+    get onTogglePin() { return onTogglePin; },
+    get onStopTopic() { return onStopTopic; },
+    get onMergeTopic() { return onMergeTopic; },
+    get onMergeTopicsBatch() { return onMergeTopicsBatch; },
+    get onBatchStatus() { return onBatchStatus; },
+    get onMoveTopicChannel() { return onMoveTopicChannel; },
+    get onRenameTopic() { return onRenameTopic; },
+  });
 
   export function setOpen(next: boolean) {
     const nextBool = Boolean(next);
@@ -197,11 +250,7 @@
       return;
     }
 
-    if (
-      nextBool &&
-      globalThis.document !== undefined &&
-      document.activeElement instanceof HTMLElement
-    ) {
+    if (nextBool && globalThis.document !== undefined && document.activeElement instanceof HTMLElement) {
       lastFocusedBeforeOpen = document.activeElement;
     }
 
@@ -223,21 +272,11 @@
     onOpenChange?.(nextBool);
   }
 
-  export function toggle() {
-    setOpen(!open);
-  }
+  export function toggle() { setOpen(!open); }
 
   export function setActiveTab(nextTab: string) {
-    const target = resolveDrawerEffectiveTab(
-      nextTab,
-      hasTabs,
-      hasBriefing,
-      hasSessions,
-      hideTopicsTab,
-    );
-
+    const target = resolveDrawerEffectiveTab(nextTab, hasTabs, hasBriefing, hasSessions, hideTopicsTab);
     const changed = activeTab !== target;
-
     activeTab = target;
 
     if (changed) {
@@ -360,12 +399,11 @@
   >
     <span
       class={`w-[3px] h-10 rounded-full transition-colors duration-150 ${
-        resizing
-          ? "bg-accent"
-          : "bg-transparent group-hover:bg-accent/70 group-focus-visible:bg-accent"
+        resizing ? "bg-accent" : "bg-transparent group-hover:bg-accent/70 group-focus-visible:bg-accent"
       }`}
     ></span>
   </button>
+
   <TopicsDrawerHeader
     bind:this={headerRef}
     {hasTabs}
@@ -388,79 +426,56 @@
     onCloseDrawer={() => setOpen(false)}
   />
 
-  <TopicsFilterBar
-    visible={onTopics}
-    {selectMode}
-    {tidying}
-    bind:panel
-    {onCreateTopic}
-    onToggleSelectMode={() => {
-      selectMode = !selectMode;
-      selectedTopicIds = [];
-      panel = null;
-    }}
-    onTidyTopics={onTidyTopics
-      ? async () => {
-          if (tidying) {
-            return;
-          }
-          tidying = true;
-          try {
-            await onTidyTopics();
-          } finally {
-            tidying = false;
-          }
-        }
-      : undefined}
-    channelChips={viewState.channelChips}
-    effectiveChannelFilter={viewState.effectiveChannelFilter}
-    totalChipOngoing={viewState.totalChipOngoing}
-    bind:filterText
-    onSelectChannel={(ch) => {
-      channelFilter = ch;
-    }}
-  />
+  <TopicsFilterBar visible={onTopics} />
 
-  <TopicsListPane
-    visible={onTopics}
-    {channel}
-    {topics}
-    {writableChannels}
-    {focusedTopicId}
-    hasMultipleChannels={viewState.hasMultipleChannels}
-    {toneRevision}
-    {filterText}
-    ongoingTopics={viewState.sortedFilteredTopics.ongoing}
-    archivedTopics={viewState.sortedFilteredTopics.archived}
-    bind:showArchived
-    {selectMode}
-    {selectedTopicIds}
-    bind:panel
-    bind:draggingTopicId
-    bind:dropTargetTopicId
-    onToggleSelect={(tid) => {
-      selectedTopicIds = selectedTopicIds.includes(tid)
-        ? selectedTopicIds.filter((id) => id !== tid)
-        : [...selectedTopicIds, tid];
-    }}
-    onClearSelection={() => {
-      selectedTopicIds = [];
-      selectMode = false;
-    }}
-    {onFocusTopic}
-    {onToggleStatus}
-    {onTogglePin}
-    {onStopTopic}
-    {onMergeTopic}
-    {onMergeTopicsBatch}
-    {onBatchStatus}
-    {onMoveTopicChannel}
-    {onRenameTopic}
-    onToneChanged={(id, toneOrNull) => {
-      toneRevision += 1;
-      onToneChange?.(id, toneOrNull);
-    }}
-  />
+  <div class={onTopics ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
+    <div class="flex-1 basis-0 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden px-3 pt-[10px] pb-[18px] flex flex-col gap-2">
+      {#if channel !== "events"}
+        <button
+          type="button"
+          class={`shrink-0 flex items-center justify-between w-full px-[10px] py-2 rounded-[8px] border text-text [font:inherit] text-[13px] cursor-pointer ${focusedTopicId === "" ? "border-accent bg-accent-soft" : "border-border bg-bg"}`}
+          onclick={() => onFocusTopic?.("", null)}
+        >
+          <span>◉ All messages in #{channel}</span>
+          {#if focusedTopicId === ""}<Badge text="active" variant="ok" />{/if}
+        </button>
+      {/if}
+
+      <div class="text-[11px] font-semibold tracking-[0.04em] mt-1 text-text-soft">
+        ONGOING ({viewState.sortedFilteredTopics.ongoing.length})
+      </div>
+      {#if viewState.sortedFilteredTopics.ongoing.length === 0}
+        <div class="text-xs text-text-soft">
+          {filterText.trim()
+            ? "No matching ongoing topics."
+            : "No ongoing topics yet. Send a message in chat to start one."}
+        </div>
+      {:else}
+        {#each viewState.sortedFilteredTopics.ongoing as t (t.id)}
+          <TopicItemRow topic={t} />
+        {/each}
+      {/if}
+
+      {#if viewState.sortedFilteredTopics.archived.length > 0}
+        <button
+          type="button"
+          class="border-0 bg-transparent text-left px-0.5 py-[6px] cursor-pointer [font:inherit] text-xs text-text-soft"
+          onclick={() => (showArchived = !showArchived)}
+        >
+          {showArchived || filterText.trim() ? "▾" : "▸"} Archived &amp; done ({viewState.sortedFilteredTopics.archived.length})
+        </button>
+        {#if showArchived || filterText.trim()}
+          {#each viewState.sortedFilteredTopics.archived as t (t.id)}
+            <TopicItemRow topic={t} />
+          {/each}
+        {/if}
+      {/if}
+    </div>
+
+    {#if selectMode && selectedTopics.length > 0}
+      <TopicsBulkBar />
+    {/if}
+  </div>
 
   {#if hasSessions && sessionsPane}
     <div class={onSessions ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
@@ -474,7 +489,7 @@
       active={open && onBriefing}
       {onOpenInbox}
       onFocusTopic={(tid, ch) => {
-        if ('window' in globalThis && window.innerWidth <= 900) {
+        if ("window" in globalThis && window.innerWidth <= 900) {
           setOpen(false);
         }
         if (ch && ch !== channel && onNavigate) {

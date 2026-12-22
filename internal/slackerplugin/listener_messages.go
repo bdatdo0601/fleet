@@ -103,14 +103,25 @@ func classifySlackSocketMessage(isSelf, isBotMention, isMention, isDM, isMapped,
 	}
 }
 
-func isIgnoredSlackSocketMessage(acct AccountMeta, p eventsAPIPayload) bool {
-	if (p.Event.Subtype != "" && p.Event.Subtype != "file_share") || p.Event.BotID != "" {
-		return true
-	}
+func isIgnoredSlackSocketMessage(acct AccountMeta, isMapped bool, p eventsAPIPayload) bool {
 	if acct.BotUserID != "" && p.Event.User == acct.BotUserID {
 		return true
 	}
-	return (strings.TrimSpace(p.Event.Text) == "" && len(p.Event.Files) == 0) || p.Event.Channel == ""
+	isBotMsg := p.Event.BotID != "" || p.Event.Subtype == "bot_message"
+	switch p.Event.Subtype {
+	case "", "file_share":
+	case "bot_message":
+		if !isMapped {
+			return true
+		}
+	default:
+		return true
+	}
+	if isBotMsg && !isMapped {
+		return true
+	}
+	hasBody := renderSlackParts(p.Event.Text, p.Event.Blocks, p.Event.Attachments) != ""
+	return (!hasBody && len(p.Event.Files) == 0) || p.Event.Channel == ""
 }
 
 func slackSocketEventDedupeKey(acctID, evType string, isBotMention bool, p eventsAPIPayload) string {

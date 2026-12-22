@@ -104,3 +104,19 @@ func (f *Fleet) mobileHours() (int, error) {
 	}
 	return max(min(rem-1, paths.MobileCertHours), 1), nil
 }
+
+func (f *Fleet) macHours() (int, error) {
+	caPEM, err := f.CAPem()
+	if err != nil {
+		return 0, err
+	}
+	meta, err := pki.Info(caPEM)
+	if err != nil {
+		return 0, err
+	}
+	rem, err := pki.HoursUntil(meta.NotAfter)
+	if err != nil {
+		return 0, err
+	}
+	return max(min(rem-1, paths.MacCertHours), 1), nil
+}

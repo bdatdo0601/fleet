@@ -73,7 +73,6 @@ func BuildDecisionsRequestBody(cfg Config, state map[string]any, questions []Dec
 		"questions": buildDecisionQuestionsMap(questions),
 	}
 	if strings.Contains(strings.ToLower(cfg.BaseURL), "openrouter.ai") {
-		payload["usage"] = map[string]any{"include": true}
 		prov := map[string]any{}
 		if cfg.ZDR {
 			prov["zdr"] = true
@@ -174,12 +173,17 @@ func applyDecisionUsage(rec *telemetry.InferenceCall, respBytes []byte) {
 	var meta struct {
 		Provider string `json:"provider"`
 		Usage    *struct {
+			InputTokens      int     `json:"input_tokens"`
+			OutputTokens     int     `json:"output_tokens"`
 			PromptTokens     int     `json:"prompt_tokens"`
 			CompletionTokens int     `json:"completion_tokens"`
 			Cost             float64 `json:"cost"`
 			CostDetails      *struct {
 				UpstreamInferenceCost float64 `json:"upstream_inference_cost"`
 			} `json:"cost_details"`
+			InputTokensDetails *struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
 			PromptTokensDetails *struct {
 				CachedTokens int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
@@ -190,13 +194,16 @@ func applyDecisionUsage(rec *telemetry.InferenceCall, respBytes []byte) {
 	}
 	rec.UpstreamProvider = strings.TrimSpace(meta.Provider)
 	if meta.Usage != nil {
-		rec.PromptTokens = meta.Usage.PromptTokens
-		rec.CompletionTokens = meta.Usage.CompletionTokens
+		rec.PromptTokens = cmp.Or(meta.Usage.InputTokens, meta.Usage.PromptTokens)
+		rec.CompletionTokens = cmp.Or(meta.Usage.OutputTokens, meta.Usage.CompletionTokens)
 		rec.CostUSD = meta.Usage.Cost
 		if rec.CostUSD <= 0 && meta.Usage.CostDetails != nil && meta.Usage.CostDetails.UpstreamInferenceCost > 0 {
 			rec.CostUSD = meta.Usage.CostDetails.UpstreamInferenceCost
 		}
-		if meta.Usage.PromptTokensDetails != nil {
+		switch {
+		case meta.Usage.InputTokensDetails != nil:
+			rec.CachedTokens = meta.Usage.InputTokensDetails.CachedTokens
+		case meta.Usage.PromptTokensDetails != nil:
 			rec.CachedTokens = meta.Usage.PromptTokensDetails.CachedTokens
 		}
 	}

@@ -200,7 +200,7 @@ type DirectChannelNoticeInput struct {
 	SkipOutbox  bool
 }
 
-// PostDirectChannelNotice posts a direct topicless notice in ChannelID (#general or #work), optionally recording outbox/Discord delivery.
+// PostDirectChannelNotice posts a direct topicless notice in ChannelID (#general or target channel), optionally recording outbox/Discord delivery.
 func (e *Engine) PostDirectChannelNotice(ctx context.Context, in DirectChannelNoticeInput) (Message, map[string]any, error) {
 	if e == nil || e.store == nil {
 		return Message{}, nil, newErr("assistant store unavailable", 503)

@@ -20,6 +20,7 @@ type UserMessageOptions struct {
 	TopicID                 string
 	ReplyToID               int64
 	ForceNewTopic           bool
+	Incognito               bool
 	BriefingDigestID        string
 	SplitCompound           bool
 	ReferencedTopicIDs      []string
@@ -108,6 +109,7 @@ func (e *Engine) createContinuationTopic(ch Channel, pred Topic, content, modelO
 		Model:                sanitizeChatModelOverride(modelOverride, aliases),
 		Origin:               "user",
 		ContinuedFromTopicID: pred.ID,
+		Incognito:            pred.Incognito,
 		Status:               TopicStatusOngoing,
 	})
 	if err != nil {
@@ -167,7 +169,7 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 		}
 		e.warnErr("touch parsed target topic failed", e.store.TouchTopic(parsed.TargetTopic.ID, ""), "topic_id", parsed.TargetTopic.ID)
 		return parsed.TargetTopic.ID, content, referencedIDs, nil
-	case opts.ForceNewTopic || parsed.ForceNew:
+	case opts.ForceNewTopic || parsed.ForceNew || opts.Incognito || parsed.Incognito:
 		aliases := e.Config().Models.Aliases
 		created, err := e.store.CreateTopic(Topic{
 			ChannelID:    ch.ID,
@@ -175,6 +177,7 @@ func (e *Engine) resolveEnqueueTopic(ch *Channel, content string, opts UserMessa
 			Title:        makeInitialTopicTitle(content, aliases),
 			Summary:      truncateText(content, 160),
 			Model:        sanitizeChatModelOverride(opts.ModelOverride, aliases),
+			Incognito:    opts.Incognito || parsed.Incognito,
 			Status:       TopicStatusOngoing,
 		})
 		if err != nil {

@@ -6,6 +6,7 @@
   import { relTime } from "../lib/api";
   import type { BadgeVariant, HarnessUsageItem, UsageMetrics } from "../lib/types";
   import Badge from "./Badge.svelte";
+  import Card from "./ui/Card.svelte";
 
   interface Props {
     usageList: HarnessUsageItem[];
@@ -133,9 +134,7 @@
   }
 </script>
 
-<div
-  class={`min-w-0 rounded-[12px] border border-border-subtle bg-surface px-4 py-3.5 shadow-card max-md:p-3${omitHeader ? "" : " mb-3"}`}
->
+<Card className={omitHeader ? "" : "mb-3"}>
   {#if !omitHeader}
     <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
       <h3 class="m-0 text-sm font-semibold text-text">Harness Usage &amp; Quotas</h3>
@@ -219,4 +218,4 @@
       {/if}
     {/each}
   </div>
-</div>
+</Card>

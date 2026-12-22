@@ -87,7 +87,10 @@ func applyTriageRuleArgFields(rule *TriageRule, args map[string]any, now time.Ti
 		rule.Action = v
 	}
 	if rule.Action == "" {
-		rule.Action = TriageRuleActionNoise
+		rule.Action = TriageRuleActionSurfaceBriefing
+	}
+	if strings.EqualFold(rule.Action, "noise") {
+		rule.Action = "noise" // rejected with clear message in UpsertTriageRule
 	}
 	if _, has := args["rule_enabled"]; has {
 		rule.Enabled = boolArg(args, "rule_enabled")
@@ -128,9 +131,6 @@ func applyTriageRuleActionParamArgs(params *TriageRuleActionParams, args map[str
 	}
 	if _, has := args["defer_minutes"]; has {
 		params.DeferMinutes = intArg(args, "defer_minutes", 0)
-	}
-	if _, has := args["cannot_mark_noise"]; has {
-		params.CannotMarkNoise = boolArg(args, "cannot_mark_noise")
 	}
 	if v := strings.TrimSpace(strArg(args, "min_urgency")); v != "" {
 		params.MinUrgency = v

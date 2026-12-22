@@ -595,9 +595,9 @@ describe('ChatView integration', () => {
     expect(sessCard?.classList.contains('overflow-hidden')).toBe(true);
 
     await fireEvent.click(screen.getByTitle('Spawn a Fleet agent session'));
-    await screen.findByText('Quick Spawn');
+    const spawnDialog = await screen.findByRole('dialog', { name: 'Spawn Agent Session' });
 
-    const quickPromptEl = await screen.findByRole('textbox', { name: 'Initial prompt' });
+    const quickPromptEl = await within(spawnDialog).findByLabelText('Initial Prompt (optional)');
     await fireEvent.input(quickPromptEl, {
       target: { value: 'Audit CI flake' },
     });
@@ -637,6 +637,9 @@ describe('ChatView integration', () => {
     const spawnReq = await spawnPromise;
     expect(spawnReq.prompt).toBe('Audit CI flake');
     expect(spawnReq.harness).toBe('claude');
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Spawn Agent Session' })).toBeNull()
+    );
     await screen.findByText('ci-audit');
 
     await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
@@ -876,7 +879,6 @@ describe('ChatView integration', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: 'Location sharing' }));
     await screen.findByText('Share Approximate Location?');
-    await screen.findByText('Quantization Preview');
 
     const locationPostPromise = mockPostJson('/v1/assistant/location', {
       resolved: {

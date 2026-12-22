@@ -45,6 +45,7 @@ type SpawnAgentRequest struct {
 	RepoPath   string             `json:"repo_path"`
 	Prompt     string             `json:"prompt"`
 	UseTmux    bool               `json:"use_tmux"`
+	Role       string             `json:"role,omitempty"`
 	Meta       map[string]string  `json:"meta"`
 	Links      []events.EventLink `json:"links,omitempty"`
 }

@@ -503,68 +503,27 @@ func serveDNSListeners(
 
 // ServeDNS runs UDP and TCP authoritative DNS listeners on loopback and the Nebula lighthouse IP
 // (never 0.0.0.0, so unrelated virtual bridges such as Apple container vmnet keep their own :53).
+// The Nebula IP listener is continuously watched so restarts of Nebula rebind cleanly.
 func ServeDNS(ctx context.Context, bindPort int, provider RecordProvider, logf func(string, ...any)) error {
-	var (
-		mu      sync.Mutex
-		closed  bool
-		closers []io.Closer
-		wg      sync.WaitGroup
-	)
-	registerAndServe := func(pc net.PacketConn, ln net.Listener) {
-		mu.Lock()
-		if closed {
-			mu.Unlock()
-			_ = pc.Close()
-			_ = ln.Close()
-			return
-		}
-		closers = append(closers, pc, ln)
-		wg.Add(2)
-		mu.Unlock()
-		if logf != nil {
-			logf("fleet dns listening on %s (udp+tcp)", ln.Addr().String())
-		}
-		serveDNSListeners(ctx, pc, ln, provider, &wg)
-	}
+	var wg sync.WaitGroup
 
 	pc, ln, err := bindDNSAddr("127.0.0.1", bindPort)
 	if err != nil {
 		return fmt.Errorf("bind DNS on 127.0.0.1:%d: %w", bindPort, err)
 	}
-	registerAndServe(pc, ln)
-
-	if meshPC, meshLN, meshErr := bindDNSAddr(paths.LighthouseIP, bindPort); meshErr == nil {
-		registerAndServe(meshPC, meshLN)
-	} else {
-		if logf != nil {
-			logf("fleet dns waiting for %s:%d (%v)", paths.LighthouseIP, bindPort, meshErr)
-		}
-		wg.Go(func() {
-			ticker := time.NewTicker(2 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					mpc, mln, err := bindDNSAddr(paths.LighthouseIP, bindPort)
-					if err == nil {
-						registerAndServe(mpc, mln)
-						return
-					}
-				}
-			}
-		})
+	if logf != nil {
+		logf("fleet dns listening on %s (udp+tcp)", ln.Addr().String())
 	}
+	wg.Add(2)
+	serveDNSListeners(ctx, pc, ln, provider, &wg)
 
-	<-ctx.Done()
-	mu.Lock()
-	closed = true
-	toClose := append([]io.Closer(nil), closers...)
-	mu.Unlock()
-	for _, c := range toClose {
-		_ = c.Close()
-	}
+	watchErr := BindAndWatchDNS(ctx, paths.LighthouseIP, bindPort, func(bCtx context.Context, mpc net.PacketConn, mln net.Listener) {
+		wg.Add(2)
+		serveDNSListeners(bCtx, mpc, mln, provider, &wg)
+	}, logf)
+
+	_ = pc.Close()
+	_ = ln.Close()
 	wg.Wait()
-	return nil
+	return watchErr
 }

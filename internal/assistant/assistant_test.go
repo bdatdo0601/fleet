@@ -733,18 +733,9 @@ func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
 		t.Fatalf("expected approved write to Projects/Plan.md, got %q (%v)", planText, err)
 	}
 
-	// Verify Observational Memory + Reflector.
-	obsRes, err := eng.RunObserver(ctx, "general")
-	if err != nil || obsRes["observed"].(int) == 0 {
-		t.Fatalf("RunObserver failed: %+v (%v)", obsRes, err)
-	}
-	obsText, _ := v.ReadFile("_agent/memory/OBSERVATIONS.md")
-	if !strings.Contains(obsText, "Observational Memory") {
-		t.Fatalf("expected distilled observation in OBSERVATIONS.md, got %q", obsText)
-	}
-	refl, err := eng.RunReflector(ctx)
-	if err != nil || refl == "" {
-		t.Fatalf("RunReflector failed: %q (%v)", refl, err)
+	// Verify v2 memory cutover & channel reset semantics.
+	if _, err := eng.RunLegacyMemoryCutover(ctx); err != nil {
+		t.Fatalf("RunLegacyMemoryCutover failed: %v", err)
 	}
 
 	// ResetChannel with clearHistory=false bumps epoch while retaining messages;
@@ -772,8 +763,11 @@ func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
 	if pend, err := eng.Store().ListApprovals("pending", 10); err != nil || len(pend) != 0 {
 		t.Fatalf("expected pending approvals cancelled on clearHistory=true, got %+v (%v)", pend, err)
 	}
-	if reflAfter, rErr := v.ReadFile("_agent/memory/REFLECTIONS.md"); rErr != nil || !strings.Contains(reflAfter, "Observational Memory") {
-		t.Fatalf("expected long-term REFLECTIONS.md preserved across channel reset, got %q (%v)", reflAfter, rErr)
+	if soulAfter, sErr := v.ReadFile("_agent/SOUL.md"); sErr != nil || strings.TrimSpace(soulAfter) == "" {
+		t.Fatalf("expected _agent/SOUL.md preserved across channel reset, got %q (%v)", soulAfter, sErr)
+	}
+	if done, ok, _ := eng.Store().GetMeta(metaKeyMemoryV2CutoverDone); !ok || done != "1" {
+		t.Fatalf("expected memory_v2_cutover_done=1, got %q (ok=%v)", done, ok)
 	}
 }
 
@@ -2645,14 +2639,14 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 	}
 	defer func() { _ = eng.Close() }()
 
-	// Confirm OAuth token preserved and v1 legacy table dropped + 3 channels seeded.
+	// Confirm OAuth token preserved and v1 legacy table dropped + 2 default channels seeded.
 	tok, ok, err := eng.store.GetMCPOAuthToken("gcal")
 	if err != nil || !ok || tok.AccessToken != "tok-keep" {
 		t.Fatalf("expected OAuth token preserved across v2 reset, got ok=%v tok=%+v err=%v", ok, tok, err)
 	}
 	channels, err := eng.store.ListChannels()
-	if err != nil || len(channels) != 3 || channels[2].ID != "events" {
-		t.Fatalf("expected 3 default channels including #events, got %+v (%v)", channels, err)
+	if err != nil || len(channels) != 2 || channels[0].ID != "general" || channels[1].ID != "events" {
+		t.Fatalf("expected 2 default channels (general, events), got %+v (%v)", channels, err)
 	}
 	oldMsgs, _ := eng.store.ListMessages("general", 10)
 	if len(oldMsgs) != 0 {
@@ -2691,16 +2685,13 @@ func TestSchemaV2ResetEventRouterAndPersonalProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. memory.proposal -> logged to #events with Observed=true (0-token), nothing in #general or #fleet-ops.
+	// 1. memory.proposal -> logged to #events (0-token), nothing in #general or #fleet-ops.
 	eng.HandleBusEvent(t.Context(), events.Event{
 		Type: "memory.proposal", Severity: "info", Source: "memory", Subject: "global/k", Title: "Proposal k", Summary: "body",
 	})
 	evMsgs, _ := eng.store.ListMessages("events", 10)
-	if len(evMsgs) != 1 || !evMsgs[0].Observed {
-		t.Fatalf("expected 1 observed message in #events, got %+v", evMsgs)
-	}
-	if unobs, _ := eng.store.ListUnobservedMessages("events", 10); len(unobs) != 0 {
-		t.Fatalf("expected 0 unobserved messages in #events, got %d", len(unobs))
+	if len(evMsgs) != 1 {
+		t.Fatalf("expected 1 message in #events, got %+v", evMsgs)
 	}
 
 	// 2. agent.job failure stages in Digest, and Triage sweep escalates it to #general.
@@ -2819,7 +2810,10 @@ func TestParallelChannelWorkersAndCancel(t *testing.T) {
 		t.Fatalf("expected ActiveRun for general, got %+v", got)
 	}
 
-	// Enqueue a turn on #work; it must complete immediately without waiting for #general.
+	// Enqueue a turn on a custom #work channel; it must complete immediately without waiting for #general.
+	if _, err := eng.Store().UpsertChannel("work", "#work", "Work", ""); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := eng.EnqueueUserMessage("work", "FAST_OPS_TASK", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -3263,16 +3257,13 @@ func TestObserverFallsBackWhenPrimaryReturnsEmptyContent(t *testing.T) {
 	_, _ = eng.Store().AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "user", Content: "Try to run weekly brag"})
 	_, _ = eng.Store().AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "assistant", Content: "Started weekly brag scan"})
 
-	res, err := eng.RunObserver(t.Context(), "general")
-	if err != nil {
-		t.Fatalf("expected observer fallback to succeed, got err=%v", err)
-	}
-	if res["observed"] != 2 {
-		t.Fatalf("expected 2 observed messages, got %+v", res)
+	out, err := eng.completeTextWithFallback(t.Context(), cfg, cfg.Models.Observer, "sys", "user", 2048)
+	if err != nil || strings.TrimSpace(out) == "" {
+		t.Fatalf("expected fallback completion to succeed, got out=%q err=%v", out, err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seenModels) != 2 || seenModels[0] != "meta/muse-ember" || seenModels[1] != DefaultFastModel {
+	if len(seenModels) != 3 || seenModels[0] != "meta/muse-ember" || seenModels[1] != "meta/muse-ember" || seenModels[2] != DefaultFastModel {
 		t.Fatalf("unexpected model fallback sequence: %v", seenModels)
 	}
 }
@@ -3559,7 +3550,6 @@ func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
 	cfg.APIKey = "sk-test"
 	cfg.AutoApprove = true
 	cfg.Routing.Mode = RoutingModeOff
-	cfg.ObserverThresholdTokens = 1
 	cfg.MCPServers = []MCPServerConfig{{Name: "lookup", Transport: "http", URL: mcpSrv.URL, Enabled: true, ApprovalPolicy: MCPApprovalPolicyNone}}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -3572,11 +3562,8 @@ func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
 	defer eng.Stop()
 
 	for range 6 {
-		_, _ = eng.Store().AppendMessage(Message{ChannelID: "general", Role: "user", Content: "prior message content to trigger observer"})
+		_, _ = eng.Store().AppendMessage(Message{ChannelID: "general", Role: "user", Content: "prior message content"})
 	}
-
-	eng.memoryMu.Lock()
-	defer eng.memoryMu.Unlock()
 
 	if _, _, err := eng.EnqueueUserMessage("general", "search shoo loong kan", ""); err != nil {
 		t.Fatal(err)
@@ -3611,7 +3598,7 @@ func TestActiveRunTelemetryAndClearedBeforeMessageDone(t *testing.T) {
 				}
 			}
 		case <-deadline:
-			t.Fatal("timed out waiting for run.ended while memoryMu was held")
+			t.Fatal("timed out waiting for run.ended")
 		}
 	}
 	if len(activeRunsAtDone) != 0 {
@@ -4638,7 +4625,7 @@ func TestBuildPromptMessagesSeparatesCachedPrefixFromDynamicTimestamp(t *testing
 	defer func() { _ = eng.Close() }()
 
 	v, _ := eng.vault()
-	_, _ = v.WriteFile("_agent/memory/OBSERVATIONS.md", "- 🟡 Observation line")
+	_, _ = v.WriteFile("wiki/index.md", "# Wiki Index\n\n- [[sources/notes]]\n")
 
 	ch, err := eng.Store().GetChannel("general")
 	if err != nil {

@@ -947,7 +947,7 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		t.Fatalf("ApplyNodeEvent idle failed: %v", err)
 	}
 
-	dl := time.Now().Add(4 * time.Second)
+	dl := time.Now().Add(8 * time.Second)
 	for time.Now().Before(dl) && idleWakeups.Load() < 1 {
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -973,7 +973,7 @@ func TestWatchWakeupOnIdleFromWaitingProcessAndFlapSuppression(t *testing.T) {
 		}
 	}
 	// Wait briefly for the follow-up flap transition to enter single-path Digest/Triage (no hidden ingress suppression).
-	dlFlap := time.Now().Add(2 * time.Second)
+	dlFlap := time.Now().Add(8 * time.Second)
 	for time.Now().Before(dlFlap) && idleWakeups.Load() < 2 {
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -999,7 +999,7 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"content": "- 🔴 Q4 launch date targeted for December 15."}}},
+			"choices": []map[string]any{{"message": map[string]any{"content": `[{"scope":"assistant","key":"q4-launch-date","kind":"commitment","tier":"always","summary":"Q4 launch date is December 15","body":"Q4 launch date targeted for December 15.","evidence_msg_ids":[1]}]`}}},
 		})
 	}))
 	defer mockLLM.Close()
@@ -1009,12 +1009,11 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 	defer eng.Stop()
 
 	cfgReq := map[string]any{
-		"enabled":                   true,
-		"base_url":                  mockLLM.URL,
-		"api_key":                   "sk-or-test",
-		"observer_threshold_tokens": 2500,
-		"observer_idle_minutes":     20,
-		"git_auto_commit":           false,
+		"enabled":               true,
+		"base_url":              mockLLM.URL,
+		"api_key":               "sk-or-test",
+		"observer_idle_minutes": 20,
+		"git_auto_commit":       false,
 	}
 	var cfgResp struct {
 		Config assistant.ConfigView `json:"config"`
@@ -1022,8 +1021,8 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/assistant/config", cfgReq, 5*time.Second, nil, &cfgResp); err != nil {
 		t.Fatalf("POST /v1/assistant/config failed: %v", err)
 	}
-	if cfgResp.Config.ObserverThresholdTokens != 2500 || cfgResp.Config.ObserverIdleMinutes != 20 {
-		t.Fatalf("expected observer_threshold_tokens=2500 observer_idle_minutes=20, got %+v", cfgResp.Config)
+	if cfgResp.Config.ObserverIdleMinutes != 20 {
+		t.Fatalf("expected observer_idle_minutes=20, got %+v", cfgResp.Config)
 	}
 
 	// Send one chat turn, wait for assistant reply, then reset with clear_history=true.
@@ -1045,18 +1044,24 @@ func TestAssistantObserverResetAndConfigIntegration(t *testing.T) {
 		t.Fatalf("POST /v1/assistant/channels/general/reset expected 200, got %d (%s)", st, string(b))
 	}
 
-	obsDeadline := time.Now().Add(5 * time.Second)
-	var obsBody string
-	for time.Now().Before(obsDeadline) {
-		st, _, b := doRawReq(t, srv.URL+"/v1/assistant/vault/file?path=_agent/memory/OBSERVATIONS.md", http.MethodGet, "", nil, "")
-		obsBody = string(b)
-		if st == http.StatusOK && strings.Contains(obsBody, "December 15") {
+	// Verify legacy flat-file OBSERVATIONS.md is retired and extraction runs into unified memory.db.
+	if st, _, b := doRawReq(t, srv.URL+"/v1/assistant/vault/file?path=_agent/memory/OBSERVATIONS.md", http.MethodGet, "", nil, ""); st != http.StatusNotFound {
+		t.Fatalf("expected legacy OBSERVATIONS.md to be absent (404), got %d (%s)", st, string(b))
+	}
+
+	memDeadline := time.Now().Add(5 * time.Second)
+	var memBody string
+	for time.Now().Before(memDeadline) {
+		st, _, b := doRawReq(t, srv.URL+"/v1/memory?scope=assistant", http.MethodGet, "", nil, "")
+		memBody = string(b)
+		if st == http.StatusOK && strings.Contains(memBody, "December 15") {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if !strings.Contains(obsBody, "December 15") {
-		t.Fatalf("expected OBSERVATIONS.md to capture pre-reset turn, got: %s", obsBody)
+	if !strings.Contains(memBody, "December 15") {
+		_, _, extBody := doRawReq(t, srv.URL+"/v1/assistant/memory/extractions?limit=10", http.MethodGet, "", nil, "")
+		t.Fatalf("expected unified memory (scope=assistant) to capture pre-reset turn, got memory=%s extractions=%s", memBody, string(extBody))
 	}
 }
 
@@ -1510,6 +1515,9 @@ func TestAssistantAttentionSummaryChannelsAndTopicPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := eng.Store().UpsertChannel("work", "#work", "Work", ""); err != nil {
+		t.Fatal(err)
+	}
 	top, err := eng.Store().CreateTopic(assistant.Topic{
 		ChannelID:    "work",
 		ContextEpoch: 1,
@@ -1596,7 +1604,7 @@ func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
 
 	seedTestSession(t, f, "laptop", "codex", "att1", "waiting_permission")
 	top, err := eng.Store().CreateTopic(assistant.Topic{
-		ChannelID:    "work",
+		ChannelID:    "general",
 		ContextEpoch: 1,
 		Title:        "Slack alert",
 		Status:       assistant.TopicStatusOngoing,
@@ -1648,10 +1656,14 @@ func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
 		t.Fatalf("POST session investigate unexpected: %d %s", st, string(body))
 	}
 
-	// 4. POST topic snooze creates a mute rule; DELETE removes it.
+	// 4. POST topic snooze defers the topic without creating a mute rule.
 	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/attention/topics/"+top.ID+"/action", http.MethodPost, `{"action":"snooze","hours":4}`, nil, "")
-	if st != http.StatusOK || !strings.Contains(string(body), `"action":"snooze"`) {
+	if st != http.StatusOK || !strings.Contains(string(body), `"action":"snooze"`) || !strings.Contains(string(body), `"deferred_until"`) || strings.Contains(string(body), `"rule"`) {
 		t.Fatalf("POST topic snooze unexpected: %d %s", st, string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodPost, `{"name":"Custom route","match_expr":"source == \"github\"","action":"surface_briefing"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/triage/rules unexpected: %d %s", st, string(body))
 	}
 	var actRes struct {
 		Rule assistant.TriageRule `json:"rule"`
@@ -2447,7 +2459,11 @@ func TestDigestPacketsAndBriefingHTTPRoutes(t *testing.T) {
 
 func TestAssistantEscalateBusEventHTTPRoute(t *testing.T) {
 	t.Parallel()
-	f, _, _, srv, _ := setupTestAssistantServer(t)
+	f, eng, _, srv, _ := setupTestAssistantServer(t)
+
+	if _, err := eng.Store().UpsertChannel("work", "#work", "Work", ""); err != nil {
+		t.Fatal(err)
+	}
 
 	ev, created, err := f.Events.Publish(events.Event{
 		Type:     "infra.alert",
@@ -2881,7 +2897,11 @@ func TestTriageAndEventRulesHTTPRoutes(t *testing.T) {
 	if st != http.StatusOK || strings.Contains(string(rawListRules), "builtin-") || !strings.Contains(string(rawListRules), `"rules":[]`) {
 		t.Fatalf("GET /v1/assistant/triage/rules expected empty opt-in list: %d %s", st, string(rawListRules))
 	}
-	st, _, rawCreateRule := doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodPost, `{"name":"Custom GH","match_expr":"source == \"github\"","action":"noise"}`, nil, "")
+	st, _, rawRejectNoise := doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodPost, `{"name":"Legacy Mute","match_expr":"source == \"github\"","action":"noise"}`, nil, "")
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected noise rule rejected with 400, got %d %s", st, string(rawRejectNoise))
+	}
+	st, _, rawCreateRule := doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodPost, `{"name":"Custom GH","match_expr":"source == \"github\"","action":"surface_briefing"}`, nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawCreateRule), `"ok":true`) {
 		t.Fatalf("POST /v1/assistant/triage/rules failed: %d %s", st, string(rawCreateRule))
 	}

@@ -379,7 +379,6 @@ func (e *Engine) appendSilentTopicNote(top Topic, source, content string) {
 		Role:         "assistant",
 		Content:      content,
 		Source:       cleanSource,
-		Observed:     true,
 	})
 	if err == nil {
 		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: top.ChannelID, TopicID: top.ID, Data: msg})

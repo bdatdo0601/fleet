@@ -2,6 +2,7 @@ package cli
 
 import (
 	"cmp"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -307,6 +310,149 @@ func cmdEventsInboxConfigure(args []string, cio *IO) error {
 	resIn := out.Config.Events.Inbox
 	cio.info(fmt.Sprintf("event inbox updated (enabled=%v region=%s queue=%s sources=%d)", resIn.Enabled, resIn.AWSRegion, resIn.SQSQueueURL, len(resIn.Sources)))
 	return nil
+}
+
+func cmdEventsInboxSyncSecrets(args []string, cio *IO) error {
+	fs := flag.NewFlagSet("events inbox-sync-secrets", flag.ContinueOnError)
+	stackName := fs.String("stack", defaultInboxStack, "CloudFormation stack name")
+	region := fs.String("region", "", "AWS region (defaults to AWS_REGION or AWS CLI config)")
+	profile := fs.String("profile", "", "optional AWS CLI profile")
+	apiFlag := fs.String("api", "", "assistant API base URL (used when --source is omitted)")
+	opTokenPath := fs.String("op-token-path", "", "optional path to 1Password service account token")
+	var rawSources stringListFlag
+	fs.Var(&rawSources, "source", "explicit source secret mapping NAME=op://vault/item/field (repeatable)")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected positional args: %s", strings.Join(pos, " "))
+	}
+	if _, err := exec.LookPath("aws"); err != nil {
+		return fmt.Errorf("aws CLI not found: brew install awscli")
+	}
+
+	reg := resolveAWSRegion(*region, *profile)
+	if reg == "" {
+		return fmt.Errorf("--region is required (or configure AWS_REGION / aws configure set region)")
+	}
+	stack := cmp.Or(strings.TrimSpace(*stackName), defaultInboxStack)
+	mappings, err := resolveInboxSecretMappings(rawSources, *apiFlag)
+	if err != nil {
+		return err
+	}
+	if len(mappings) == 0 {
+		cio.printf("No inbox webhook secrets configured with op:// references.\n")
+		return nil
+	}
+
+	reader := assistant.NewOPReader(strings.TrimSpace(*opTokenPath))
+	synced, err := syncInboxSecretsToSSM(context.Background(), stack, reg, *profile, mappings, reader)
+	if err != nil {
+		return err
+	}
+	for _, paramName := range synced {
+		cio.info("synced " + paramName)
+	}
+	return nil
+}
+
+type stringListFlag []string
+
+func (f *stringListFlag) String() string { return strings.Join(*f, ",") }
+func (f *stringListFlag) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
+
+var inboxSourceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+func resolveInboxSecretMappings(rawSources []string, apiFlag string) (map[string]string, error) {
+	out := make(map[string]string)
+	if len(rawSources) > 0 {
+		for _, entry := range rawSources {
+			name, ref, ok := strings.Cut(entry, "=")
+			name = strings.ToLower(strings.TrimSpace(name))
+			ref = strings.TrimSpace(ref)
+			if !ok || !inboxSourceNameRe.MatchString(name) || !strings.HasPrefix(ref, "op://") {
+				return nil, fmt.Errorf("invalid --source %q (expected NAME=op://vault/item/field)", entry)
+			}
+			out[name] = ref
+		}
+		return out, nil
+	}
+
+	api, err := client.ResolveAPI(apiFlag)
+	if err != nil {
+		return nil, err
+	}
+	var curResp struct {
+		Config assistant.Config `json:"config"`
+	}
+	if err := client.Call(api, http.MethodGet, "/v1/assistant/config", nil, 15*time.Second, nil, &curResp); err != nil {
+		return nil, err
+	}
+	cfg := assistant.NormalizeConfig(curResp.Config)
+	for name, src := range cfg.Events.Inbox.Sources {
+		cleanName := strings.ToLower(strings.TrimSpace(name))
+		ref := strings.TrimSpace(src.WebhookSecretOPRef)
+		if ref == "" || !strings.HasPrefix(ref, "op://") {
+			continue
+		}
+		if !inboxSourceNameRe.MatchString(cleanName) {
+			return nil, fmt.Errorf("invalid inbox source name %q", name)
+		}
+		out[cleanName] = ref
+	}
+	return out, nil
+}
+
+func syncInboxSecretsToSSM(
+	ctx context.Context,
+	stack, region, profile string,
+	mappings map[string]string,
+	opRead assistant.OPReaderFunc,
+) ([]string, error) {
+	names := make([]string, 0, len(mappings))
+	for name := range mappings {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	synced := make([]string, 0, len(names))
+	for _, name := range names {
+		ref := mappings[name]
+		secretVal, err := opRead(ctx, ref)
+		if err != nil {
+			return synced, fmt.Errorf("read secret for source %q (%s): %w", name, ref, err)
+		}
+		paramName := fmt.Sprintf("/fleet/inbox/%s/%s", stack, name)
+		payload, err := json.Marshal(map[string]any{
+			"Name":      paramName,
+			"Value":     secretVal,
+			"Type":      "SecureString",
+			"Overwrite": true,
+		})
+		if err != nil {
+			return synced, err
+		}
+		tmpPath, cleanup, err := writeTempFile0600("fleet-inbox-ssm-*.json", string(payload))
+		if err != nil {
+			return synced, err
+		}
+		cmdArgs := appendAWSProfile([]string{
+			"ssm", "put-parameter",
+			"--region", region,
+			"--cli-input-json", "file://" + tmpPath,
+		}, profile)
+		out, runErr := exec.CommandContext(ctx, "aws", cmdArgs...).CombinedOutput()
+		cleanup()
+		if runErr != nil {
+			return synced, fmt.Errorf("aws ssm put-parameter %s failed: %w: %s", paramName, runErr, strings.TrimSpace(string(out)))
+		}
+		synced = append(synced, paramName)
+	}
+	return synced, nil
 }
 
 func cmdEventsInboxStatus(args []string, cio *IO) error {

@@ -254,6 +254,12 @@ func (l *edgeAuthLoader) executeRefresh(ctx context.Context, st edgeAuthState, s
 		if len(idClaims.Groups) > 0 {
 			sess.Groups = idClaims.Groups
 		}
+		if len(idClaims.AMR) > 0 {
+			sess.AMR = append([]string(nil), idClaims.AMR...)
+		}
+		if idClaims.ACR != "" {
+			sess.ACR = idClaims.ACR
+		}
 	}
 	ttl := time.Duration(st.cfg.SessionTTLDays) * 24 * time.Hour
 	sess.RefreshToken = cmp.Or(ref.RefreshToken, sess.RefreshToken)

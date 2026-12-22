@@ -28,6 +28,8 @@ type SessionData struct {
 	Sub              string   `json:"sub"`
 	Email            string   `json:"email,omitempty"`
 	Groups           []string `json:"groups,omitempty"`
+	AMR              []string `json:"amr,omitempty"`
+	ACR              string   `json:"acr,omitempty"`
 	AuthTime         int64    `json:"auth_time"`
 	DeviceName       string   `json:"device_name"`
 	DeviceCertID     string   `json:"device_cert_id,omitempty"`

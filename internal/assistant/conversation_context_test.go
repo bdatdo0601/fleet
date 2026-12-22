@@ -106,7 +106,7 @@ func TestTopicConversationBindingsMergeAndLifecycleEvents(t *testing.T) {
 	t.Parallel()
 	deps := &fakeDeps{}
 	eng := openInboxTestEngine(t, deps)
-	ch, err := eng.store.GetChannel("work")
+	ch, err := eng.store.UpsertChannel("work", "#work", "Work", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +358,7 @@ func TestConversationTopicResolutionDeterministicAndSystem1(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ch, _ := eng.store.GetChannel("work")
+	ch, _ := eng.store.UpsertChannel("work", "#work", "Work", "")
 	makeBoundTopic := func(title, channelID, channelType, rootTS, threadTS string) Topic {
 		top, err := eng.store.CreateTopic(Topic{
 			ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: title, Status: TopicStatusOngoing, NeedsUser: true,
@@ -517,7 +517,7 @@ func TestBriefingDigestReconcilesLiveConversationTopics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ch, _ := eng.store.GetChannel("work")
+	ch, _ := eng.store.UpsertChannel("work", "#work", "Work", "")
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Staging Restart DM", Status: TopicStatusOngoing, NeedsUser: true,
 	})
@@ -542,7 +542,7 @@ func TestBriefingDigestReconcilesLiveConversationTopics(t *testing.T) {
 func TestTopicResolveToolPreventsNeedsUserReflag(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	ch, _ := eng.store.GetChannel("work")
+	ch, _ := eng.store.UpsertChannel("work", "#work", "Work", "")
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Conversation Escalation", Status: TopicStatusOngoing, NeedsUser: true,
 	})
@@ -569,7 +569,7 @@ func TestTopicResolveToolPreventsNeedsUserReflag(t *testing.T) {
 	opts := turnOptions{
 		TopicID: top.ID, TriggerSource: "event_batch", ProactiveDecision: "suggest", TopicResolvedInTurn: topicResolved,
 	}
-	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), *ch, "test/model", "Resolved.", StreamUsage{}, nil, opts); err != nil {
+	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), ch, "test/model", "Resolved.", StreamUsage{}, nil, opts); err != nil {
 		t.Fatal(err)
 	}
 	reloaded, _ := eng.store.GetTopic(top.ID)
@@ -618,7 +618,7 @@ func TestConversationSplitProbabilityAndAmbiguityCooldown(t *testing.T) {
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
-	ch, _ := eng.store.GetChannel("work")
+	ch, _ := eng.store.UpsertChannel("work", "#work", "Work", "")
 
 	// 1. Split probability mass resolves without escalating.
 	topSplit, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Split Prob", Status: TopicStatusOngoing, NeedsUser: true})
@@ -682,7 +682,7 @@ func TestConversationSelfFallbackAckEmojisAndLastReadClear(t *testing.T) {
 		return PluginSnapshot{Plugins: manifests}, nil
 	})
 	_ = eng.ReloadPlugins(t.Context())
-	ch, _ := eng.store.GetChannel("work")
+	ch, _ := eng.store.UpsertChannel("work", "#work", "Work", "")
 
 	// 1. self reply clears NeedsUser even when System-1 API key is unconfigured.
 	topSelf, _ := eng.store.CreateTopic(Topic{
@@ -916,7 +916,7 @@ func TestConversationReconcileAmbiguityRoutesThroughHandleBusEvent(t *testing.T)
 		t.Fatal(err)
 	}
 
-	workCh, _ := eng.store.GetChannel("work")
+	workCh, _ := eng.store.UpsertChannel("work", "#work", "Work", "")
 	top, err := eng.store.CreateTopic(Topic{
 		ChannelID: workCh.ID, ContextEpoch: workCh.ContextEpoch,
 		Title: "Ambiguous check", Status: TopicStatusOngoing, NeedsUser: true,

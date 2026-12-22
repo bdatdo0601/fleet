@@ -53,8 +53,7 @@ export const KV_DD_CLS = 'text-text min-w-0 wrap-anywhere break-words m-0';
 export const INPUT_CLS =
   'px-2.5 py-[7px] rounded-[6px] border border-border-strong bg-surface text-text [font:inherit] text-[13px] min-w-0 max-md:min-h-[42px] max-md:text-[16px]';
 
-export const SELECT_CLS =
-  'px-2.5 py-[7px] rounded-[6px] border border-border-strong bg-surface text-text [font:inherit] text-[13px] min-w-0 max-md:min-h-[42px] max-md:text-[16px]';
+export const SELECT_CLS = INPUT_CLS;
 
 export const TEXTAREA_CLS =
   'px-2.5 py-[7px] rounded-[6px] border border-border-strong bg-surface text-text [font:inherit] text-[13px] min-w-0 max-md:text-[16px]';
@@ -65,14 +64,13 @@ export const CODE_PRE_CLS =
 export const EMPTY_BOX_CLS =
   'text-center py-6 px-3.5 border border-dashed border-border rounded-[12px] bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] text-text-soft text-xs';
 
-export const ALERT_DANGER_CLS =
-  'flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-danger-bg text-danger-text';
+const ALERT_BASE_CLS =
+  'flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px]';
 
-export const ALERT_WARN_CLS =
-  'flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-warn-bg text-warn-text';
+export const ALERT_DANGER_CLS = `${ALERT_BASE_CLS} bg-danger-bg text-danger-text`;
 
-export const ALERT_OK_CLS =
-  'flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-ok-bg text-ok-text';
+export const ALERT_WARN_CLS = `${ALERT_BASE_CLS} bg-warn-bg text-warn-text`;
 
-export const ALERT_INFO_CLS =
-  'flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-[color-mix(in_srgb,currentColor_24%,transparent)] text-[13px] bg-info-bg text-info-text';
+export const ALERT_OK_CLS = `${ALERT_BASE_CLS} bg-ok-bg text-ok-text`;
+
+export const ALERT_INFO_CLS = `${ALERT_BASE_CLS} bg-info-bg text-info-text`;

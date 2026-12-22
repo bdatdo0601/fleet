@@ -289,14 +289,14 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 		t.Fatal("timed out waiting for Discord Gateway Identify")
 	}
 
-	opsCh, err := eng.store.GetChannel("work")
-	if err != nil || opsCh == nil {
-		t.Fatalf("expected #work channel: %v", err)
+	opsCh, err := eng.store.UpsertChannel("work", "#work", "Work", "")
+	if err != nil {
+		t.Fatalf("seed #work channel: %v", err)
 	}
 	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 
 	// 1. Explicit TurnAlert=silent -> silent channel mirror (flags: 4096).
-	d1 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), *opsCh, turnOptions{
+	d1 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), opsCh, turnOptions{
 		TriggerSource: "agent_watch",
 		TurnAlert:     &TurnAlertOverride{Level: "silent", Reason: "triage_silent"},
 	}, "Session idle waiting on CI", nil, false, daytime)
@@ -305,7 +305,7 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 	}
 
 	// 2. Explicit TurnAlert=ping -> loud channel notification.
-	d2 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), *opsCh, turnOptions{
+	d2 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), opsCh, turnOptions{
 		TriggerSource: "agent_watch",
 		TurnAlert:     &TurnAlertOverride{Level: "ping", Reason: "triage_notify"},
 	}, "Minor diff ready", nil, false, daytime)
@@ -319,7 +319,7 @@ func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
 		ChannelID: opsCh.ID, ContextEpoch: opsCh.ContextEpoch, TopicID: top.ID,
 		Role: "assistant", Content: "Prod deploy blocked on migration lock.",
 	})
-	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), *opsCh, turnOptions{
+	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), opsCh, turnOptions{
 		TopicID:       top.ID,
 		TriggerSource: "agent_watch",
 		TurnAlert:     &TurnAlertOverride{Level: "urgent", Reason: "triage_urgent"},

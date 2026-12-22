@@ -1,13 +1,12 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
   import { buildLogRowKey, LOG_TABLE_GRID_CLS } from '../../lib/logStream';
   import { healthBadgeVariant, type LogsExplorer, type LogsWindow } from '../../lib/telemetry';
   import { INPUT_CLS, SELECT_CLS } from '../../lib/uiClasses';
-  import { computeVirtualWindow } from '../../lib/virtualList';
   import Badge from '../Badge.svelte';
   import Card from '../ui/Card.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
   import FilterChips from '../ui/FilterChips.svelte';
+  import VirtualList from '../ui/VirtualList.svelte';
   import LogRowCard from './LogRowCard.svelte';
 
   interface Props {
@@ -63,13 +62,6 @@
   let lastSyncedQuery = $state('');
   let expandedKeys = $state<Set<string>>(new Set());
   let statsExpanded = $state(false);
-  let scrollEl = $state<HTMLDivElement | null>(null);
-  let scrollTop = $state(0);
-  let viewportHeight = $state(560);
-  let isMobile = $state(false);
-  let heightVersion = $state(0);
-
-  const rowHeights = new Map<string, number>();
 
   $effect(() => {
     if (queryText !== lastSyncedQuery) {
@@ -90,121 +82,7 @@
     return out;
   });
 
-  const rowKeys = $derived.by(() => {
-    const keys = new Array<string>(logs.rows.length);
-
-    for (let i = 0; i < logs.rows.length; i += 1) {
-      keys[i] = buildLogRowKey(logs.rows[i], i);
-    }
-
-    return keys;
-  });
-
-  const collapsedEstimate = $derived(isMobile ? 56 : 34);
-  const expandedEstimate = $derived(isMobile ? 200 : 164);
-
-  const virtualWindow = $derived.by(() => {
-    void heightVersion;
-
-    return computeVirtualWindow({
-      keys: rowKeys,
-      expandedKeys,
-      heights: rowHeights,
-      scrollTop,
-      viewportHeight,
-      collapsedEstimate,
-      expandedEstimate,
-      overscan: 8,
-    });
-  });
-
-  const visibleEntries = $derived.by(() => {
-    const slice = logs.rows.slice(virtualWindow.startIndex, virtualWindow.endIndex);
-
-    return slice.map((row, offset) => {
-      const idx = virtualWindow.startIndex + offset;
-
-      return {
-        row,
-        key: rowKeys[idx] || buildLogRowKey(row, idx),
-      };
-    });
-  });
-
   const visibleStats = $derived(statsExpanded ? logs.stats : logs.stats.slice(0, 8));
-
-  $effect(() => {
-    const activeSet = new Set(rowKeys);
-
-    untrack(() => {
-      for (const k of rowHeights.keys()) {
-        if (!activeSet.has(k)) {
-          rowHeights.delete(k);
-        }
-      }
-    });
-  });
-
-  $effect(() => {
-    if (!scrollEl) {
-      return;
-    }
-
-    const syncMetrics = () => {
-      if (!scrollEl) {
-        return;
-      }
-
-      if (scrollEl.clientHeight > 0) {
-        viewportHeight = scrollEl.clientHeight;
-      }
-
-      isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
-    };
-
-    syncMetrics();
-
-    if (typeof ResizeObserver === 'undefined') {
-      return;
-    }
-
-    const observer = new ResizeObserver(syncMetrics);
-
-    observer.observe(scrollEl);
-
-    return () => {
-      observer.disconnect();
-    };
-  });
-
-  function measureRowHeight(key: string, node: HTMLElement) {
-    const recordHeight = (height: number) => {
-      const rounded = Math.ceil(height);
-
-      if (rounded > 0 && rowHeights.get(key) !== rounded) {
-        rowHeights.set(key, rounded);
-        heightVersion += 1;
-      }
-    };
-
-    recordHeight(node.getBoundingClientRect().height || node.offsetHeight);
-
-    if (typeof ResizeObserver === 'undefined') {
-      return undefined;
-    }
-
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        recordHeight(entry.contentRect.height);
-      }
-    });
-
-    observer.observe(node);
-
-    return () => {
-      observer.disconnect();
-    };
-  }
 
   function toggleRow(key: string) {
     const next = new Set(expandedKeys);
@@ -216,18 +94,6 @@
     }
 
     expandedKeys = next;
-  }
-
-  function handleScroll() {
-    if (!scrollEl) {
-      return;
-    }
-
-    scrollTop = scrollEl.scrollTop;
-
-    if (scrollEl.clientHeight > 0 && scrollEl.clientHeight !== viewportHeight) {
-      viewportHeight = scrollEl.clientHeight;
-    }
   }
 
   function handleSubmit(ev: SubmitEvent) {
@@ -399,49 +265,52 @@
     {/if}
   </div>
 
-  <div
-    bind:this={scrollEl}
-    data-logs-scroll-container
-    class="relative h-[62dvh] min-h-[380px] max-h-[760px] overflow-y-auto [overflow-anchor:none] [-webkit-overflow-scrolling:touch] overscroll-contain"
-    onscroll={handleScroll}
+  <VirtualList
+    items={logs.rows}
+    getKey={buildLogRowKey}
+    {expandedKeys}
+    collapsedEstimateDesktop={34}
+    collapsedEstimateMobile={56}
+    expandedEstimateDesktop={164}
+    expandedEstimateMobile={200}
+    initialViewportHeight={560}
+    scrollContainerClass="h-[62dvh] min-h-[380px] max-h-[760px]"
+    dataContainer="logs"
   >
-    <div
-      class={`${LOG_TABLE_GRID_CLS} max-md:hidden sticky top-0 z-10 h-8 border-b border-border bg-surface-alt/95 backdrop-blur-[6px] text-[10.5px] font-semibold uppercase tracking-[0.05em] text-text-soft`}
-    >
-      <span aria-hidden="true"></span>
-      <span>Time</span>
-      <span>Level</span>
-      <span>Service</span>
-      <span>Source</span>
-      <span>Message</span>
-    </div>
+    {#snippet header()}
+      <div
+        class={`${LOG_TABLE_GRID_CLS} max-md:hidden sticky top-0 z-10 h-8 border-b border-border bg-surface-alt/95 backdrop-blur-[6px] text-[10.5px] font-semibold uppercase tracking-[0.05em] text-text-soft`}
+      >
+        <span aria-hidden="true"></span>
+        <span>Time</span>
+        <span>Level</span>
+        <span>Service</span>
+        <span>Source</span>
+        <span>Message</span>
+      </div>
+    {/snippet}
 
-    {#if logs.rows.length === 0}
+    {#snippet empty()}
       <div class="p-4">
         <EmptyState description="No matching log records found for this query and time window." />
       </div>
-    {:else}
-      <div class="relative w-full min-w-0" style={`height: ${virtualWindow.totalHeight}px`}>
-        <ul
-          class="m-0 w-full min-w-0 list-none p-0 will-change-transform"
-          style={`transform: translateY(${virtualWindow.offsetTop}px)`}
-        >
-          {#each visibleEntries as entry (entry.key)}
-            <LogRowCard
-              row={entry.row}
-              rowKey={entry.key}
-              expanded={expandedKeys.has(entry.key)}
-              onToggle={toggleRow}
-              onMeasure={measureRowHeight}
-              onFilterField={appendFieldFilter}
-            />
-          {/each}
-        </ul>
-      </div>
-    {/if}
+    {/snippet}
 
-    <div class="flex items-center justify-center gap-2 border-t border-border-subtle/60 bg-surface-alt/35 px-3 py-2 text-[11px] font-mono text-text-soft">
-      Showing {logs.rows.length.toLocaleString()} newest records{logs.limit ? ` (limit ${logs.limit})` : ''}
-    </div>
-  </div>
+    {#snippet row(item, key, measureRowHeight)}
+      <LogRowCard
+        row={item}
+        rowKey={key}
+        expanded={expandedKeys.has(key)}
+        onToggle={toggleRow}
+        onMeasure={measureRowHeight}
+        onFilterField={appendFieldFilter}
+      />
+    {/snippet}
+
+    {#snippet footer()}
+      <div class="flex items-center justify-center gap-2 border-t border-border-subtle/60 bg-surface-alt/35 px-3 py-2 text-[11px] font-mono text-text-soft">
+        Showing {logs.rows.length.toLocaleString()} newest records{logs.limit ? ` (limit ${logs.limit})` : ''}
+      </div>
+    {/snippet}
+  </VirtualList>
 </section>

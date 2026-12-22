@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -208,6 +211,9 @@ func TestBrowserManagerLifecycleAndAdoption(t *testing.T) {
 	joinedArgs := strings.Join(launchedArgs, " ")
 	if !strings.Contains(joinedArgs, "--user-data-dir="+profileDir) || !strings.Contains(joinedArgs, fmt.Sprintf("--remote-debugging-port=%d", fb.port)) {
 		t.Fatalf("unexpected launch args: %v", launchedArgs)
+	}
+	if !strings.Contains(joinedArgs, "--proxy-server=http://127.0.0.1:") || !strings.Contains(joinedArgs, "--proxy-bypass-list=<-loopback>") {
+		t.Fatalf("expected loopback filter proxy args on launch, got: %v", launchedArgs)
 	}
 
 	// 3. New BrowserManager instance adopts existing managed Chrome without re-launching.
@@ -421,5 +427,226 @@ func TestBrowserManagerNonBlockingStatusAndReapsFailedStartup(t *testing.T) {
 	}
 	if killCalls.Load() == 0 || alive.Load() {
 		t.Fatalf("expected failed Chrome startup to be reaped, kills=%d alive=%v sig=%d", killCalls.Load(), alive.Load(), lastSig.Load())
+	}
+}
+
+func TestBrowserFilterProxyBlocksSensitiveTargetsAndAllowsDevServers(t *testing.T) {
+	t.Parallel()
+
+	devSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("dev-ok"))
+	}))
+	defer devSrv.Close()
+	devURL, err := url.Parse(devSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	px := newBrowserFilterProxy("fleet.example.com", func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host == "mesh-alias.internal" {
+			return []netip.Addr{netip.MustParseAddr("10.213.4.5")}, nil
+		}
+		return nil, errors.New("not found")
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	px.ln = ln
+	px.server = &http.Server{Handler: px, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = px.server.Serve(ln) }()
+	defer func() { _ = px.Close() }()
+
+	proxyAddr := px.Addr()
+	doRawProxy := func(reqLine string) string {
+		t.Helper()
+		conn, dErr := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+		if dErr != nil {
+			t.Fatalf("dial proxy: %v", dErr)
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, wErr := fmt.Fprintf(conn, "%s\r\nHost: proxy-test\r\nConnection: close\r\n\r\n", reqLine); wErr != nil {
+			t.Fatalf("write request: %v", wErr)
+		}
+		buf := make([]byte, 1024)
+		n, _ := conn.Read(buf)
+		return string(buf[:n])
+	}
+
+	blockedRequests := []string{
+		"GET http://fleet.example.com/ HTTP/1.1",
+		"GET http://auth.FLEET.example.com/login HTTP/1.1",
+		"CONNECT fleet.example.com:443 HTTP/1.1",
+		"CONNECT sub.fleet.example.com:443 HTTP/1.1",
+		"GET http://10.213.0.1:7443/v1/status HTTP/1.1",
+		"CONNECT 10.213.0.1:443 HTTP/1.1",
+		"CONNECT [::ffff:10.213.0.1]:443 HTTP/1.1",
+		"GET http://mesh-alias.internal:80/ HTTP/1.1",
+		"CONNECT mesh-alias.internal:443 HTTP/1.1",
+		"GET http://127.0.0.1:7443/v1/status HTTP/1.1",
+		"CONNECT 127.0.0.1:443 HTTP/1.1",
+		"GET http://127.0.0.1:1411/ HTTP/1.1",
+		"GET http://localhost:7443/v1/status HTTP/1.1",
+		"CONNECT localhost:443 HTTP/1.1",
+		"GET http://localhost:1411/ HTTP/1.1",
+		"GET http://[::1]:7443/v1/status HTTP/1.1",
+		"CONNECT [::1]:443 HTTP/1.1",
+		"GET http://[::1]:1411/ HTTP/1.1",
+	}
+	for _, reqLine := range blockedRequests {
+		resp := doRawProxy(reqLine)
+		if !strings.HasPrefix(resp, "HTTP/1.1 403 ") {
+			t.Fatalf("expected 403 for %q, got %q", reqLine, resp)
+		}
+	}
+
+	// Dynamic SetMeshDomain updates live filtering rules immediately.
+	if resp := doRawProxy("GET http://new.mesh.test/ HTTP/1.1"); strings.HasPrefix(resp, "HTTP/1.1 403 ") {
+		t.Fatalf("did not expect new.mesh.test to be blocked before SetMeshDomain: %q", resp)
+	}
+	px.SetMeshDomain("mesh.test")
+	if resp := doRawProxy("CONNECT new.mesh.test:443 HTTP/1.1"); !strings.HasPrefix(resp, "HTTP/1.1 403 ") {
+		t.Fatalf("expected 403 for new.mesh.test after SetMeshDomain, got %q", resp)
+	}
+
+	// Normal loopback dev servers pass through via HTTP GET and HTTPS CONNECT.
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: proxyAddr}),
+		},
+		Timeout: 2 * time.Second,
+	}
+	resp, err := httpClient.Get(devSrv.URL)
+	if err != nil {
+		t.Fatalf("expected dev server HTTP GET through proxy to succeed, got %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from dev server, got %d", resp.StatusCode)
+	}
+
+	localhostResp, err := httpClient.Get("http://localhost:" + devURL.Port() + "/")
+	if err != nil {
+		t.Fatalf("expected localhost dev server HTTP GET through proxy to succeed, got %v", err)
+	}
+	_ = localhostResp.Body.Close()
+	if localhostResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from localhost dev server, got %d", localhostResp.StatusCode)
+	}
+
+	connResp := doRawProxy("CONNECT " + devURL.Host + " HTTP/1.1")
+	if !strings.HasPrefix(connResp, "HTTP/1.1 200 ") {
+		t.Fatalf("expected 200 Connection Established for dev server %s, got %q", devURL.Host, connResp)
+	}
+}
+
+func TestBrowserManagerRebindsFilterProxyOnAdoptionAfterNodeRestart(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	profileDir := filepath.Join(tmp, "chrome-profile")
+	t.Setenv("FLEET_BROWSER_PROFILE_DIR", profileDir)
+
+	const wsPath = "/devtools/browser/test-rebind-id"
+	fb := newFakeCDPBrowser(t, profileDir, wsPath)
+	t.Setenv("FLEET_BROWSER_PORT", strconv.Itoa(fb.port))
+
+	devSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("rebound-ok"))
+	}))
+	defer devSrv.Close()
+
+	const fakePID = 48484
+	var startCalls atomic.Int32
+	makeMgr := func() *BrowserManager {
+		return NewBrowserManager(BrowserManagerOpts{
+			StateDir:   stateDir,
+			HomeDir:    tmp,
+			MeshDomain: "fleet.example.com",
+			FindChromeFn: func() string {
+				return "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+			},
+			StartProcFn: func(_ string, _ []string) (int, error) {
+				startCalls.Add(1)
+				if err := os.MkdirAll(profileDir, 0o700); err != nil {
+					return 0, err
+				}
+				content := fmt.Sprintf("%d\n%s\n", fb.port, wsPath)
+				if err := os.WriteFile(filepath.Join(profileDir, "DevToolsActivePort"), []byte(content), 0o600); err != nil {
+					return 0, err
+				}
+				if err := fb.start(); err != nil {
+					return 0, err
+				}
+				return fakePID, nil
+			},
+			PIDAliveFn:           func(pid int) bool { return pid == fakePID && fb.alive.Load() },
+			ProcMatchesProfileFn: func(pid int, pDir string) bool { return pid == fakePID && pDir == profileDir },
+			FindProfilePIDFn: func(pDir string) int {
+				if pDir == profileDir && fb.alive.Load() {
+					return fakePID
+				}
+				return 0
+			},
+			KillPIDFn: func(pid int, _ syscall.Signal) error {
+				if pid == fakePID {
+					fb.stop()
+				}
+				return nil
+			},
+			PollInterval:      10 * time.Millisecond,
+			PollTimeout:       time.Second,
+			ReconcileInterval: 10 * time.Millisecond,
+		})
+	}
+
+	ctx := t.Context()
+	mgr1 := makeMgr()
+	if _, err := mgr1.Ensure(ctx, BrowserEnsureRequest{}); err != nil {
+		t.Fatalf("mgr1.Ensure failed: %v", err)
+	}
+	saved := mgr1.loadState()
+	if saved.ProxyAddr == "" {
+		t.Fatal("expected ProxyAddr persisted in browser-state.json")
+	}
+
+	// Simulate fleet node exiting while Chrome stays alive.
+	mgr1.CloseProxy()
+	if mgr1.addrListening(ctx, saved.ProxyAddr) {
+		t.Fatalf("expected proxy %s to stop listening after CloseProxy", saved.ProxyAddr)
+	}
+
+	// A new BrowserManager adopts Chrome via Reconcile and rebinds the same proxy port without relaunching Chrome.
+	mgr2 := makeMgr()
+	defer mgr2.CloseProxy()
+	mgr2.Reconcile(ctx)
+	if startCalls.Load() != 1 {
+		t.Fatalf("expected adoption without Chrome relaunch, got %d starts", startCalls.Load())
+	}
+
+	proxyClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: saved.ProxyAddr}),
+		},
+		Timeout: 2 * time.Second,
+	}
+	resp, err := proxyClient.Get(devSrv.URL)
+	if err != nil {
+		t.Fatalf("expected rebound proxy %s to serve requests, got %v", saved.ProxyAddr, err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 through rebound proxy, got %d", resp.StatusCode)
+	}
+
+	blockedResp, err := proxyClient.Get("http://fleet.example.com/")
+	if err != nil {
+		t.Fatalf("expected blocked mesh request to return 403, got transport error: %v", err)
+	}
+	_ = blockedResp.Body.Close()
+	if blockedResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for mesh domain through rebound proxy, got %d", blockedResp.StatusCode)
 	}
 }

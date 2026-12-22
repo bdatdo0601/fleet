@@ -87,7 +87,7 @@ func (e *Engine) resolveChatOrNonChatTopic(
 		}
 	}
 	candidates := sortTopicsByUpdatedDesc(ongoing)
-	if len(candidates) > 0 {
+	if len(candidates) > 0 && !candidates[0].Incognito {
 		if ts, ok := parseMessageTime(candidates[0].UpdatedAt); ok && time.Since(ts) <= 10*time.Minute {
 			resolvedID = candidates[0].ID
 			resolvedTitle = candidates[0].Title

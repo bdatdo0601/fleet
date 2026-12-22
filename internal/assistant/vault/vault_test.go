@@ -35,7 +35,9 @@ func TestResolveVaultRootAndOpenVaultScaffold(t *testing.T) {
 	}
 	for _, rel := range []string{
 		"_agent/SOUL.md",
-		"_agent/memory/REFLECTIONS.md",
+		"_agent/STYLE.md",
+		"_agent/memory/TRIAGE_POLICY.md",
+		"_agent/memory/STREAM_PREFS.md",
 		"_skills/lighthouse-self-config/SKILL.md",
 		"_skills/extra-builtin/SKILL.md",
 		"wiki/index.md",

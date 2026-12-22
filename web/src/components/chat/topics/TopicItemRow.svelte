@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { relTime } from "../../../lib/chat/format";
   import { cleanUntrustedEventDisplay } from "../../../lib/chat/messages";
   import { detachSessionFromTopic, formatShortSessionId } from "../../../lib/chat/sessionOwnerApi";
   import {
@@ -10,86 +9,36 @@
     type TopicRecord,
     topicDotClass,
   } from "../../../lib/chat/topics";
+  import { relTime } from "../../../lib/format";
   import SvgIcon from "../../SvgIcon.svelte";
   import TopicRowPickers from "./TopicRowPickers.svelte";
-  import type { TopicPanel } from "./topicsDrawerHelpers";
+  import { getTopicsDrawerContext } from "./topicsDrawerHelpers";
 
-  interface Props {
-    topic: TopicRecord;
-    channel: string;
-    topics: readonly TopicRecord[];
-    writableChannels?: readonly { id: string; title?: string }[];
-    focusedTopicId: string;
-    hasMultipleChannels: boolean;
-    toneRevision: number;
-    selectMode?: boolean;
-    selected?: boolean;
-    panel: TopicPanel;
-    draggingTopicId: string;
-    dropTargetTopicId: string;
-    onToggleSelect?: (topicId: string) => void;
-    onFocusTopic?: (topicId: string, topic: TopicRecord | null) => void;
-    onToggleStatus?: (topic: TopicRecord, nextStatus: string) => void;
-    onTogglePin?: (topic: TopicRecord) => void;
-    onStopTopic?: (topicId: string, topic: TopicRecord) => void;
-    onMergeTopic?: (source: TopicRecord, target: TopicRecord) => void;
-    onMoveTopicChannel?: (topic: TopicRecord, targetChannel: string) => void;
-    onRenameTopic?: (topic: TopicRecord, nextTitle: string) => void;
-    onToneChanged: (topicId: string, toneIndex: number | null) => void;
-  }
-
-  let {
-    topic: t,
-    channel,
-    topics,
-    writableChannels = [],
-    focusedTopicId,
-    hasMultipleChannels,
-    toneRevision,
-    selectMode = false,
-    selected = false,
-    panel = $bindable(),
-    draggingTopicId = $bindable(),
-    dropTargetTopicId = $bindable(),
-    onToggleSelect,
-    onFocusTopic,
-    onToggleStatus,
-    onTogglePin,
-    onStopTopic,
-    onMergeTopic,
-    onMoveTopicChannel,
-    onRenameTopic,
-    onToneChanged,
-  }: Props = $props();
+  let { topic: t }: { topic: TopicRecord } = $props();
+  const ctx = getTopicsDrawerContext();
 
   let trigger = $state<HTMLButtonElement>();
 
   function closePanel() {
-    panel = null;
+    ctx.panel = null;
     trigger?.focus();
   }
 
-  const expanded = $derived(panel && panel.kind !== "tools" && panel.topicId === t.id ? panel.kind : null);
+  const expanded = $derived(ctx.panel && ctx.panel.kind !== "tools" && ctx.panel.topicId === t.id ? ctx.panel.kind : null);
   const actionClass = "text-xs text-text-muted hover:text-text hover:bg-surface-alt py-1.5 rounded-md cursor-pointer max-md:min-h-10";
 
+  const selected = $derived(ctx.selectedSet.has(t.id));
   const topicChannel = $derived(String(t.channel_id || "").trim());
-  const isOtherChannel = $derived(Boolean(topicChannel && channel && topicChannel !== channel));
-  const isFocused = $derived(Boolean(focusedTopicId && focusedTopicId === t.id && !isOtherChannel));
+  const isOtherChannel = $derived(Boolean(topicChannel && ctx.channel && topicChannel !== ctx.channel));
+  const isFocused = $derived(Boolean(ctx.focusedTopicId && ctx.focusedTopicId === t.id && !isOtherChannel));
   const isArchived = $derived(t.status === "archived" || t.status === "done");
   const statusText = $derived(formatTopicStatusText(t));
-
-  const modelText = $derived(
-    t.model ? (t.model === "auto" ? "Auto" : String(t.model).split("/").pop()) : "",
-  );
-
-  const preview = $derived(
-    cleanUntrustedEventDisplay(t.last_preview || "", { stripMatchedHeading: true })
-  );
-
-  const mergeTargets = $derived(topics.filter((other) => canMergeTopics(t, other)));
+  const modelText = $derived(t.model ? (t.model === "auto" ? "Auto" : String(t.model).split("/").pop()) : "");
+  const preview = $derived(cleanUntrustedEventDisplay(t.last_preview || "", { stripMatchedHeading: true }));
+  const mergeTargets = $derived(ctx.topics.filter((other) => canMergeTopics(t, other)));
 
   const moveTargetsCount = $derived(
-    writableChannels.filter((c) => c.id && c.id !== "events" && c.id !== t.channel_id).length,
+    ctx.writableChannels.filter((c) => c.id && c.id !== "events" && c.id !== t.channel_id).length,
   );
 
   const orderedMergeTargets = $derived.by(() => {
@@ -102,10 +51,10 @@
     return [...sorted.ongoing, ...sorted.archived];
   });
 
-  const canDrag = $derived(!selectMode && Boolean(onMergeTopic && mergeTargets.length > 0));
+  const canDrag = $derived(!ctx.selectMode && Boolean(ctx.onMergeTopic && mergeTargets.length > 0));
 
   const tone = $derived.by(() => {
-    const _rev = toneRevision;
+    const _rev = ctx.toneRevision;
 
     return resolveTopicTone(t.id);
   });
@@ -113,14 +62,14 @@
 
 <article
   class={`border rounded-[10px] px-[11px] py-[9px] flex flex-col gap-[6px] shrink-0 min-w-0 transition-[border-color,background-color] duration-140 [&[data-topic-tone]]:border-l-[3.5px] [&[data-topic-tone]]:border-l-topic-accent ${
-    dropTargetTopicId === t.id
+    ctx.dropTargetTopicId === t.id
       ? "border-accent border-dashed bg-accent-soft"
       : selected
         ? "border-accent bg-accent-soft"
         : isFocused
           ? "border-accent bg-accent-soft [&[data-topic-tone]]:border-topic-accent [&[data-topic-tone]]:border-l-[3.5px] [&[data-topic-tone]]:bg-[color-mix(in_srgb,var(--topic-accent)_12%,var(--surface))]"
           : "border-border-subtle bg-bg"
-  }${draggingTopicId === t.id ? " opacity-45" : ""}`}
+  }${ctx.draggingTopicId === t.id ? " opacity-45" : ""}`}
   data-topic-tone={tone >= 0 ? String(tone) : undefined}
   draggable={canDrag}
   title={canDrag ? "Drag onto another topic to merge" : undefined}
@@ -129,7 +78,7 @@
       return;
     }
 
-    draggingTopicId = t.id;
+    ctx.draggingTopicId = t.id;
 
     if (ev.dataTransfer) {
       ev.dataTransfer.effectAllowed = "move";
@@ -137,15 +86,15 @@
     }
   }}
   ondragend={() => {
-    draggingTopicId = "";
-    dropTargetTopicId = "";
+    ctx.draggingTopicId = "";
+    ctx.dropTargetTopicId = "";
   }}
   ondragover={(ev) => {
-    if (!onMergeTopic || selectMode) {
+    if (!ctx.onMergeTopic || ctx.selectMode) {
       return;
     }
 
-    const src = topics.find((item) => item.id === draggingTopicId);
+    const src = ctx.topics.find((item) => item.id === ctx.draggingTopicId);
 
     if (!(src && canMergeTopics(src, t))) {
       return;
@@ -157,59 +106,64 @@
       ev.dataTransfer.dropEffect = "move";
     }
 
-    dropTargetTopicId = t.id;
+    ctx.dropTargetTopicId = t.id;
   }}
   ondragleave={() => {
-    if (dropTargetTopicId === t.id) {
-      dropTargetTopicId = "";
+    if (ctx.dropTargetTopicId === t.id) {
+      ctx.dropTargetTopicId = "";
     }
   }}
   ondrop={(ev) => {
-    dropTargetTopicId = "";
+    ctx.dropTargetTopicId = "";
 
-    if (!onMergeTopic || selectMode) {
+    if (!ctx.onMergeTopic || ctx.selectMode) {
       return;
     }
 
-    const srcId = draggingTopicId || ev.dataTransfer?.getData("text/plain") || "";
-    draggingTopicId = "";
-    const src = topics.find((item) => item.id === srcId);
+    const srcId = ctx.draggingTopicId || ev.dataTransfer?.getData("text/plain") || "";
+    ctx.draggingTopicId = "";
+    const src = ctx.topics.find((item) => item.id === srcId);
 
     if (!(src && canMergeTopics(src, t))) {
       return;
     }
 
     ev.preventDefault();
-    panel = null;
-    onMergeTopic(src, t);
+    ctx.panel = null;
+    ctx.onMergeTopic(src, t);
   }}
 >
   <div class="relative flex flex-wrap items-start gap-1">
-    {#if selectMode}
+    {#if ctx.selectMode}
       <input
         type="checkbox"
         class="relative z-[1] mt-0.5 flex-none size-4 accent-accent cursor-pointer"
         checked={selected}
         aria-label={`Select ${t.title || t.slug}`}
-        onchange={() => onToggleSelect?.(t.id)}
+        onchange={() => ctx.toggleSelect(t.id)}
       />
     {/if}
     <button
       type="button"
       class="flex flex-1 min-w-0 gap-1.5 items-start text-left cursor-pointer after:absolute after:inset-0"
-      aria-pressed={selectMode ? selected : isFocused}
-      title={selectMode ? undefined : isOtherChannel ? `Switch to #${topicChannel} and focus this topic` : isFocused ? "Clear topic focus" : "Focus this topic"}
+      aria-pressed={ctx.selectMode ? selected : isFocused}
+      title={ctx.selectMode ? undefined : isOtherChannel ? `Switch to #${topicChannel} and focus this topic` : isFocused ? "Clear topic focus" : "Focus this topic"}
       onclick={() => {
-        panel = null;
-        if (selectMode) {
-          onToggleSelect?.(t.id);
+        ctx.panel = null;
+        if (ctx.selectMode) {
+          ctx.toggleSelect(t.id);
         } else {
-          onFocusTopic?.(isFocused ? "" : t.id, isFocused ? null : t);
+          ctx.onFocusTopic?.(isFocused ? "" : t.id, isFocused ? null : t);
         }
       }}
     >
       <span class={`${topicDotClass(t.attention_state)} mt-1.5`}></span>
       <span class="flex-1 min-w-0 font-semibold text-[13px] line-clamp-2 wrap-anywhere">{t.title || t.slug}</span>
+      {#if t.incognito}
+        <span class="badge badge-info text-[10px] shrink-0" title="Incognito topic (excluded from memory extraction & recall)">
+          Incognito
+        </span>
+      {/if}
       {#if t.pinned}
         <span class="mt-0.5 text-accent-text">
           <SvgIcon paths="M16 3l5 5-3 1-4 5-1 5-8-8 5-1 5-4zM9 15l-6 6" className="size-4" />
@@ -218,17 +172,13 @@
       {/if}
     </button>
     <span class="text-[11px] text-text-soft leading-5">{relTime(t.updated_at)}</span>
-    {#if !selectMode}
-      {#if onStopTopic && (t.attention_state === "running" || t.attention_state === "queued")}
-        <button type="button" class="relative z-[1] btn btn-sm btn-danger -my-1 max-md:min-h-10" onclick={() => onStopTopic?.(t.id, t)}>
+    {#if !ctx.selectMode}
+      {#if ctx.onStopTopic && (t.attention_state === "running" || t.attention_state === "queued")}
+        <button type="button" class="relative z-[1] btn btn-sm btn-danger -my-1 max-md:min-h-10" onclick={() => ctx.onStopTopic?.(t.id, t)}>
           Stop
         </button>
-      {:else if isArchived && onToggleStatus}
-        <button
-          type="button"
-          class="relative z-[1] btn btn-sm -my-1 max-md:min-h-10"
-          onclick={() => onToggleStatus?.(t, "ongoing")}
-        >
+      {:else if isArchived && ctx.onToggleStatus}
+        <button type="button" class="relative z-[1] btn btn-sm -my-1 max-md:min-h-10" onclick={() => ctx.onToggleStatus?.(t, "ongoing")}>
           Reopen
         </button>
       {/if}
@@ -239,11 +189,11 @@
         class="relative grid place-items-center size-8 -my-1.5 -mr-1 shrink-0 rounded-lg text-text-muted hover:bg-surface-alt aria-expanded:bg-surface-alt cursor-pointer max-md:size-10"
         aria-label={`Actions for ${t.title || t.slug}`}
         aria-expanded={Boolean(expanded)}
-        onclick={() => (panel = expanded ? null : { kind: "actions", topicId: t.id })}
+        onclick={() => (ctx.panel = expanded ? null : { kind: "actions", topicId: t.id })}
       >{expanded ? "×" : "•••"}</button>
     {/if}
     <div class="basis-full min-w-0 text-xs text-text-soft wrap-anywhere">
-      {#if topicChannel && (hasMultipleChannels || isOtherChannel)}
+      {#if topicChannel && (ctx.hasMultipleChannels || isOtherChannel)}
         <span
           class={`inline-flex items-center px-[6px] py-[1px] mr-[5px] rounded-full border font-mono text-[11px] leading-[1.4] ${isOtherChannel ? "border-[color-mix(in_srgb,var(--accent)_32%,var(--border))] bg-accent-soft text-accent-text" : "border-border bg-surface text-text-muted"}`}
         >
@@ -256,12 +206,8 @@
           Continued
         </span>
       {/if}
-      {#if statusText}
-        <span> · {statusText}</span>
-      {/if}
-      {#if modelText}
-        <span class="font-mono text-xs inline-block"> · {modelText}</span>
-      {/if}
+      {#if statusText}<span> · {statusText}</span>{/if}
+      {#if modelText}<span class="font-mono text-xs inline-block"> · {modelText}</span>{/if}
     </div>
     {#if preview}
       <div class="w-full truncate text-xs text-text-soft">{preview}</div>
@@ -287,73 +233,59 @@
               class="border-0 bg-transparent p-0 text-[10px] text-text-soft hover:text-danger-text cursor-pointer"
               aria-label={`Detach ${sess.session_id}`}
               onclick={() => void detachSessionFromTopic(t.id, sess.session_id)}
-            >
-              ×
-            </button>
+            >×</button>
           </span>
         {/each}
       </div>
     {/if}
   </div>
 
-  {#if !selectMode && expanded}
+  {#if !ctx.selectMode && expanded}
     <div data-topic-panel class="border-t border-border-subtle pt-1 min-w-0">
       {#if expanded === "actions"}
         <div class="grid grid-cols-3 gap-1">
-          {#if onTogglePin}
+          {#if ctx.onTogglePin}
             <button
               type="button"
               class={actionClass}
               title={t.pinned ? "Unpin topic" : "Pin topic (prevents auto-archive)"}
               onclick={() => {
                 closePanel();
-                onTogglePin?.(t);
+                ctx.onTogglePin?.(t);
               }}
             >{t.pinned ? "Unpin" : "Pin"}</button>
           {/if}
-          {#if onToggleStatus}
+          {#if ctx.onToggleStatus}
             <button
               type="button"
               class={actionClass}
               onclick={() => {
                 closePanel();
-                onToggleStatus?.(t, isArchived ? "ongoing" : "done");
+                ctx.onToggleStatus?.(t, isArchived ? "ongoing" : "done");
               }}
             >{isArchived ? "Reopen" : "Done"}</button>
           {/if}
-          {#if onRenameTopic}
-            <button type="button" class={actionClass} title="Rename topic (locks title from auto-updates)" onclick={() => (panel = { kind: "rename", topicId: t.id })}>
+          {#if ctx.onRenameTopic}
+            <button type="button" class={actionClass} title="Rename topic (locks title from auto-updates)" onclick={() => (ctx.panel = { kind: "rename", topicId: t.id })}>
               Rename
             </button>
           {/if}
-          {#if onMergeTopic && mergeTargets.length > 0}
-            <button type="button" class={actionClass} onclick={() => (panel = { kind: "merge", topicId: t.id })}>
+          {#if ctx.onMergeTopic && mergeTargets.length > 0}
+            <button type="button" class={actionClass} onclick={() => (ctx.panel = { kind: "merge", topicId: t.id })}>
               Merge
             </button>
           {/if}
-          {#if onMoveTopicChannel && moveTargetsCount > 0}
-            <button type="button" class={actionClass} onclick={() => (panel = { kind: "move", topicId: t.id })}>
+          {#if ctx.onMoveTopicChannel && moveTargetsCount > 0}
+            <button type="button" class={actionClass} onclick={() => (ctx.panel = { kind: "move", topicId: t.id })}>
               Move
             </button>
           {/if}
-          <button type="button" class={actionClass} onclick={() => (panel = { kind: "color", topicId: t.id })}>
+          <button type="button" class={actionClass} onclick={() => (ctx.panel = { kind: "color", topicId: t.id })}>
             Color
           </button>
         </div>
       {:else}
-        <TopicRowPickers
-          topic={t}
-          {toneRevision}
-          {tone}
-          {writableChannels}
-          {orderedMergeTargets}
-          kind={expanded}
-          onClose={closePanel}
-          {onMergeTopic}
-          {onMoveTopicChannel}
-          {onRenameTopic}
-          {onToneChanged}
-        />
+        <TopicRowPickers topic={t} {tone} {orderedMergeTargets} kind={expanded} onClose={closePanel} />
       {/if}
     </div>
   {/if}

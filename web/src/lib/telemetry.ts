@@ -3,6 +3,25 @@ import type { BadgeVariant } from './types';
 
 export type TelemetryWindow = '1h' | '6h' | '24h' | '7d' | '30d';
 
+export const TELEMETRY_WINDOW_OPTIONS: readonly { id: TelemetryWindow; label: string }[] = [
+  { id: '1h', label: '1h' },
+  { id: '6h', label: '6h' },
+  { id: '24h', label: '24h' },
+  { id: '7d', label: '7d' },
+  { id: '30d', label: '30d' },
+];
+
+export const TIMELINE_CHART_GEOMETRY = {
+  svgW: 720,
+  svgH: 190,
+  padL: 8,
+  padR: 8,
+  padT: 14,
+  padB: 26,
+  plotW: 704,
+  plotH: 150,
+} as const;
+
 export type LogsWindow = '15m' | '1h' | '6h' | '24h' | '7d';
 
 export type TelemetryLaneFilter = '' | 'foreground' | 'background' | 'probe';
@@ -436,6 +455,67 @@ export function sortMetricRows<T extends InferenceMetricGroup>(
   });
 
   return copy;
+}
+
+export function insightVariant(severity: 'info' | 'warn' | 'danger') {
+  if (severity === 'danger') {
+    return 'danger' satisfies BadgeVariant;
+  }
+
+  if (severity === 'warn') {
+    return 'warn' satisfies BadgeVariant;
+  }
+
+  return 'info' satisfies BadgeVariant;
+}
+
+export function maxSeriesValue<T>(
+  items: readonly T[],
+  readValue: (item: T) => number,
+  fallback: number,
+  multiplier = 1
+) {
+  let top = 0;
+
+  for (const item of items) {
+    const val = readValue(item);
+
+    if (val > top) {
+      top = val;
+    }
+  }
+
+  return top > 0 ? top * multiplier : fallback;
+}
+
+export function buildPolyline<T extends { cx: number }>(
+  points: readonly T[],
+  getY: (point: T) => number
+) {
+  return points.map((p) => `${p.cx.toFixed(1)},${getY(p).toFixed(1)}`).join(' ');
+}
+
+export function chartY(val: number, maxVal: number, clamp = false) {
+  const { padT, plotH } = TIMELINE_CHART_GEOMETRY;
+  const ratio = clamp ? Math.min(maxVal, Math.max(0, val)) / maxVal : val / maxVal;
+
+  return padT + plotH - ratio * plotH;
+}
+
+export function chartBarHeight(val: number, maxVal: number) {
+  return (val / maxVal) * TIMELINE_CHART_GEOMETRY.plotH;
+}
+
+export function chartSlotGeometry(count: number, maxBarW = 24, barRatio = 0.72) {
+  const { padL, plotW } = TIMELINE_CHART_GEOMETRY;
+  const slotW = count > 0 ? plotW / count : plotW;
+  const barW = Math.max(3, Math.min(maxBarW, slotW * barRatio));
+
+  return {
+    slotW,
+    barW,
+    cxAt: (index: number) => padL + slotW * index + slotW / 2,
+  };
 }
 
 export function formatChartTime(iso: string) {

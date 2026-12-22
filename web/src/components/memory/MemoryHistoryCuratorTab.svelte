@@ -9,11 +9,8 @@
   } from "../../lib/memory";
   import { appStore } from "../../lib/stores/app.svelte";
   import {
-    ALERT_DANGER_CLS,
-    CARD_CLS,
     CARD_GRID_CLS,
     CODE_PRE_CLS,
-    EMPTY_BOX_CLS,
     TABLE_CLS,
     TABLE_TD_CLS,
     TABLE_TH_CLS,
@@ -25,6 +22,9 @@
   import Badge from "../Badge.svelte";
   import Field from "../Field.svelte";
   import Section from "../Section.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import Card from "../ui/Card.svelte";
+  import EmptyState from "../ui/EmptyState.svelte";
   import { openMemoryDetailModal } from "./MemoryDetailModal.svelte";
 
   interface Props {
@@ -210,17 +210,17 @@
 
 {#if tab === "history"}
   {#if historyError && revisions.length === 0}
-    <div class={ALERT_DANGER_CLS} role="alert">{historyError}</div>
+    <AlertBanner variant="danger" role="alert">{historyError}</AlertBanner>
   {:else if historyLoading && revisions.length === 0}
-    <div class={EMPTY_BOX_CLS}>Loading audit history…</div>
+    <EmptyState description="Loading audit history…" />
   {:else if revisions.length === 0}
     <Section title="Audit History">
-      <div class={EMPTY_BOX_CLS}>No memory revisions recorded yet.</div>
+      <EmptyState description="No memory revisions recorded yet." />
     </Section>
   {:else}
     <Section title="Audit History">
       {#if historyError}
-        <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{historyError}</div>
+        <AlertBanner variant="danger" role="alert" className="mb-3">{historyError}</AlertBanner>
       {/if}
       <div class="grid gap-3 min-w-0">
         {#each revisions as r (`${r.scope}/${r.key}:${r.revision}`)}
@@ -260,46 +260,34 @@
     </Section>
   {/if}
 {:else if curatorLoading && !curatorStatus}
-  <div class={EMPTY_BOX_CLS}>Loading curator status…</div>
+  <EmptyState description="Loading curator status…" />
 {:else if curatorError && !curatorStatus}
-  <div class={ALERT_DANGER_CLS} role="alert">{curatorError}</div>
+  <AlertBanner variant="danger" role="alert">{curatorError}</AlertBanner>
 {:else if curatorStatus}
   {@const curBadge = curatorStateBadge(curatorStatus)}
   {#if curatorError}
-    <div class={`${ALERT_DANGER_CLS} mb-3`} role="alert">{curatorError}</div>
+    <AlertBanner variant="danger" role="alert" className="mb-3">{curatorError}</AlertBanner>
   {/if}
-  {#if !appStore.isAdmin}
-    <Section title="Curator">
-      <article class={CARD_CLS}>
-        <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-          <h3 class="m-0 text-[14px] font-semibold text-text">Status &amp; Manual Run</h3>
-          <Badge text={curBadge.label} variant={curBadge.variant} />
-        </div>
-        <div class="text-xs text-text-soft mb-2">
-          {`${curatorStatus.pending_jobs ?? 0} pending · ${curatorStatus.failed_jobs ?? 0} failed · ${curatorStatus.pending_proposals ?? 0} proposals · ${curatorStatus.processed_count ?? 0} processed · Last run: ${curatorStatus.last_run_at ? relTime(curatorStatus.last_run_at) : "never"}`}
-        </div>
-        {#if curatorStatus.last_error}
-          <div class={`${ALERT_DANGER_CLS} mb-2`}>{`Last error: ${curatorStatus.last_error}`}</div>
-        {/if}
+  <Section title={appStore.isAdmin ? "Curator Runtime" : "Curator"}>
+    <Card as="article">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+        <h3 class="m-0 text-[14px] font-semibold text-text">Status &amp; Manual Run</h3>
+        <Badge text={curBadge.label} variant={curBadge.variant} />
+      </div>
+      <div class="text-xs text-text-soft mb-2">
+        {`${curatorStatus.pending_jobs ?? 0} pending · ${curatorStatus.failed_jobs ?? 0} failed · ${curatorStatus.pending_proposals ?? 0} proposals · ${curatorStatus.processed_count ?? 0} processed · Last run: ${curatorStatus.last_run_at ? relTime(curatorStatus.last_run_at) : "never"}`}
+      </div>
+      {#if curatorStatus.last_error}
+        <AlertBanner variant="danger" role="alert" className="mb-2">
+          {`Last error: ${curatorStatus.last_error}`}
+        </AlertBanner>
+      {/if}
+
+      {#if !appStore.isAdmin}
         <div class="text-xs text-text-soft">
           {`${curatorStatus.provider || "-"} · ${curatorStatus.model || "-"} · ${curatorStatus.review_global ? "Review queue (opt-in)" : "Auto-apply (opt-out)"} — Only admin devices can configure or manually trigger the curator.`}
         </div>
-      </article>
-    </Section>
-  {:else}
-    <Section title="Curator Runtime">
-      <article class={CARD_CLS}>
-        <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-          <h3 class="m-0 text-[14px] font-semibold text-text">Status &amp; Manual Run</h3>
-          <Badge text={curBadge.label} variant={curBadge.variant} />
-        </div>
-        <div class="text-xs text-text-soft mb-2">
-          {`${curatorStatus.pending_jobs ?? 0} pending · ${curatorStatus.failed_jobs ?? 0} failed · ${curatorStatus.pending_proposals ?? 0} proposals · ${curatorStatus.processed_count ?? 0} processed · Last run: ${curatorStatus.last_run_at ? relTime(curatorStatus.last_run_at) : "never"}`}
-        </div>
-        {#if curatorStatus.last_error}
-          <div class={`${ALERT_DANGER_CLS} mb-2`}>{`Last error: ${curatorStatus.last_error}`}</div>
-        {/if}
-
+      {:else}
         <div class="flex flex-wrap items-center gap-2 m-0">
           <Field label="Batch Limit">
             {#snippet children(controlId)}
@@ -374,8 +362,11 @@
             {/if}
           </div>
         {/if}
-      </article>
-    </Section>
+      {/if}
+    </Card>
+  </Section>
+
+  {#if appStore.isAdmin}
 
     <Section title="Curator Configuration">
       <form class={CARD_GRID_CLS} onsubmit={handleSaveCurator}>

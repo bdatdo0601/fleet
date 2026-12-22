@@ -7,7 +7,7 @@
     createComposerAssistController, createInitialAssistState, type SubmitPhase,
   } from '../../lib/chat/composerAssist';
   import {
-    bindComposerWindowEvents, buildComposerClientContext, buildComposerReplyTarget,
+    bindComposerWindowEvents, buildComposerReplyTarget,
     type ComposerDraftState, type ComposerReplyTarget, canUseBrowserVoiceRecorder,
     createChatLocationController, createComposerUploadManager, createVoiceRecorder,
     extractClipboardFiles, extractDroppedFiles, loadComposerDraft, type PendingAttachment,
@@ -36,7 +36,6 @@
     focusedTopicId?: string;
     channelTopics?: readonly TopicRecord[];
     topicById?: ReadonlyMap<string, TopicRecord>;
-    isEventsFeed?: boolean;
     sandboxEnabled?: boolean;
     transcribeEnabled?: boolean;
     locationPrecision?: LocationPrecision | string;
@@ -70,7 +69,6 @@
     focusedTopicId = '',
     channelTopics = [],
     topicById,
-    isEventsFeed = false,
     sandboxEnabled = false,
     transcribeEnabled = false,
     locationPrecision = 'coarse',
@@ -114,7 +112,7 @@
 
   const canRecordVoice = $derived(transcribeEnabled && canUseBrowserVoiceRecorder());
   const hasDraftContent = $derived(rawText.trim().length > 0 || pendingFiles.length > 0);
-  const attachDisabled = $derived(isEventsFeed || submitting || uploading);
+  const attachDisabled = $derived(submitting || uploading);
   const submitDisabled = $derived(attachDisabled || recording || cancellingRun || !hasDraftContent);
   const showCancelPrimary = $derived(Boolean(hasActiveRun && onCancelRun && !hasDraftContent));
   const showCompactCancel = $derived(Boolean(hasActiveRun && onCancelRun && hasDraftContent));
@@ -125,7 +123,6 @@
 
   const locCtrl = untrack(() =>
     createChatLocationController({
-      isEventsFeed,
       initialPrecision: locationPrecision,
       sendMessage: (promptText: string) => onSendPrompt?.(promptText),
       onStateChange: (next) => { locState = next; },
@@ -189,10 +186,7 @@
 
   function applyDraftText(nextVal: string, caret: number) {
     rawText = nextVal;
-
-    if (!isEventsFeed) {
-      saveComposerDraft(activeChannel, nextVal);
-    }
+    saveComposerDraft(activeChannel, nextVal);
 
     void tick().then(() => {
       if (inputEl) {
@@ -213,9 +207,7 @@
       pendingFiles = [];
     }
 
-    if (!isEventsFeed) {
-      saveComposerDraft(activeChannel, '');
-    }
+    saveComposerDraft(activeChannel, '');
 
     acRef?.hide();
     assistCtrl.reset();
@@ -224,10 +216,7 @@
 
   function handleInput(ev: Event & { currentTarget: HTMLTextAreaElement }) {
     rawText = ev.currentTarget.value;
-
-    if (!isEventsFeed) {
-      saveComposerDraft(activeChannel, rawText);
-    }
+    saveComposerDraft(activeChannel, rawText);
 
     resizeComposer();
     acRef?.updateFromCaret();
@@ -262,7 +251,6 @@
       getPopover: () => actionPopover,
       setPopover: (next) => { actionPopover = next; },
       setSubmitPhase: (phase) => { submitPhase = phase; },
-      clearAfterSend,
       closeMenus: () => {
         closeActionsMenu();
         acRef?.hide();
@@ -290,8 +278,6 @@
   export function openActionPopover(next: ComposerActionPopoverState) { actionPopover = next; }
 
   export function getDraftState() { return { rawText, pendingFiles: pendingFiles.slice(), replyTarget, sandboxMode } satisfies ComposerDraftState; }
-
-  export function getClientContextPayload() { return buildComposerClientContext(locCtrl.getPrecision(), locCtrl.browserTimezone()); }
 
   export function prefillText(text: string) { const next = String(text || ''); applyDraftText(next, next.length); }
 
@@ -329,7 +315,7 @@
       actionPopover = null;
       acRef?.hide();
       assistCtrl.reset();
-      rawText = isEventsFeed ? '' : loadComposerDraft(ch);
+      rawText = loadComposerDraft(ch);
       void tick().then(resizeComposer);
     }
   });
@@ -353,14 +339,11 @@
       sandboxMode,
       locationActive: currentLocState.button.active,
       hasVaultGrant,
-      isEventsFeed,
     });
   });
 
   $effect(() => {
-    if (!isEventsFeed) {
-      void locCtrl.fetchLocationStatus();
-    }
+    void locCtrl.fetchLocationStatus();
   });
 
   onMount(() =>
@@ -407,7 +390,6 @@
       bind:this={acRef}
       {rawText}
       {channelTopics}
-      {isEventsFeed}
       getCaretPos={() => inputEl?.selectionStart ?? rawText.length}
       onApply={applyDraftText}
     />
@@ -523,7 +505,7 @@
       <button
         type="button"
         class={`${CIRCLE_BTN_CLS} px-[10px] max-w-[140px] overflow-hidden text-ellipsis max-[640px]:w-[38px] max-[640px]:min-w-[38px] max-[640px]:p-0${currentLocState.button.active ? ' border-accent text-accent-text bg-accent-soft' : ''}`}
-        disabled={isEventsFeed || submitting}
+        disabled={submitting}
         title={currentLocState.button.title}
         aria-label="Location sharing"
         aria-pressed={currentLocState.button.active ? 'true' : 'false'}
@@ -542,9 +524,8 @@
         class="flex-1 min-w-0 resize-none h-[38px] min-h-[38px] max-h-[128px] px-[14px] py-2 rounded-[20px] border border-[color-mix(in_srgb,var(--border-strong)_78%,transparent)] bg-bg text-text font-sans text-[14px] leading-[1.35] overflow-y-hidden transition-[border-color,box-shadow] duration-140 placeholder:text-text-soft placeholder:opacity-85 placeholder:whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis max-[768px]:text-[16px] max-[768px]:h-10 max-[768px]:min-h-10"
         rows={1}
         readonly={submitting}
-        disabled={isEventsFeed}
-        title={isEventsFeed ? '#events is a live zero-token Fleet event feed (read-only)' : COMPOSER_TOOLTIP}
-        placeholder={isEventsFeed ? '#events is read-only' : canSteerActiveRun ? 'Steer active run…' : 'Message assistant…'}
+        title={COMPOSER_TOOLTIP}
+        placeholder={canSteerActiveRun ? 'Steer active run…' : 'Message assistant…'}
         oninput={handleInput}
         onclick={() => !submitting && acRef?.updateFromCaret()}
         onfocus={() => onFocusInput?.()}
@@ -553,7 +534,6 @@
       ></textarea>
 
       <ChatComposerSubmitButtons
-        {isEventsFeed}
         {submitting}
         {submitPhase}
         {submitDisabled}

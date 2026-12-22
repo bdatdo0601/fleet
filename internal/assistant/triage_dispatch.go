@@ -37,7 +37,7 @@ func (e *Engine) applyIntraSweepCorrelation(card *resolvedTriageCard, sweepKeyTo
 		return
 	}
 	act := strings.ToLower(strings.TrimSpace(card.Decision.Action))
-	if act == "noise" || act == "defer" || act == "resolve_briefing" {
+	if act == "digest_only" || act == "defer" || act == "resolve_briefing" {
 		return
 	}
 	for _, ek := range card.Correlation.EntityKeys {
@@ -177,15 +177,14 @@ func (e *Engine) applySingleTriageCard(
 ) {
 	pkt := card.Packet
 	dec := card.Decision
-	chID := normalizeDigestChannel(cmp.Or(card.Channel, dec.Channel, pkt.SuggestedChannel, "general"))
+	chID := e.resolveWritableChannelID(cmp.Or(card.Channel, dec.Channel, pkt.SuggestedChannel, "general"))
 	actorType := cmp.Or(dec.ActorType, ActorTypeSystem)
 	actorID := cmp.Or(dec.ActorID, "triage")
 
 	switch strings.ToLower(strings.TrimSpace(dec.Action)) {
-	case "noise":
-		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeNoise, dec.RuleID, actorType+":"+actorID, cmp.Or(dec.Reason, "noise"), nowISO)
-		st.NoiseCount++
-		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeNoise, chID, "", "", 0, nowISO)
+	case "digest_only", "noise":
+		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeDigestOnly, dec.RuleID, actorType+":"+actorID, cmp.Or(dec.Reason, "digest_only"), nowISO)
+		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeDigestOnly, chID, "", "", 0, nowISO)
 		return
 
 	case "defer":
@@ -217,9 +216,8 @@ func (e *Engine) applySingleTriageCard(
 				return
 			}
 		}
-		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeNoise, dec.RuleID, actorType+":"+actorID, "no_active_briefing_to_resolve", nowISO)
-		st.NoiseCount++
-		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeNoise, chID, "", "", 0, nowISO)
+		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeDigestOnly, dec.RuleID, actorType+":"+actorID, "no_active_briefing_to_resolve", nowISO)
+		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeDigestOnly, chID, "", "", 0, nowISO)
 		return
 
 	case "escalate_topic":
@@ -276,8 +274,11 @@ func (e *Engine) findBriefingTargetForCard(card resolvedTriageCard) *BriefingIte
 }
 
 func resolveBriefingTTLHours(tCfg EventTriageConfig, category, urgency string) string {
-	if strings.EqualFold(urgency, "action") {
+	switch strings.ToLower(strings.TrimSpace(urgency)) {
+	case "action":
 		return ""
+	case "low":
+		return formatTimerUTC(time.Now().UTC().Add(6 * time.Hour))
 	}
 	cat := strings.ToLower(strings.TrimSpace(category))
 	hrs := tCfg.FYIttlHoursByCategory[cat]
@@ -291,40 +292,50 @@ func resolveBriefingTTLHours(tCfg EventTriageConfig, category, urgency string) s
 }
 
 type preparedBriefingMutation struct {
-	urgency     string
-	score       int
-	headline    string
-	facts       []string
-	loops       []PacketOpenLoop
-	targetState string
-	nextCheckAt string
-	isResearch  bool
+	urgency      string
+	score        int
+	headline     string
+	facts        []string
+	loops        []PacketOpenLoop
+	replaceLoops bool
+	targetState  string
+	nextCheckAt  string
+	isResearch   bool
+}
+
+func resolvePreparedUrgencyAndScore(pkt DigestPacket, rawUrgency string, rawScore int) (string, int) {
+	urgency := cmp.Or(strings.ToLower(strings.TrimSpace(rawUrgency)), "fyi")
+	if urgency != "action" && urgency != "low" {
+		urgency = "fyi"
+	}
+	if rawScore > 0 {
+		return urgency, rawScore
+	}
+	if urgency == "low" {
+		return urgency, 15
+	}
+	return urgency, fallbackPriorityScoreForPacket(pkt, urgency)
 }
 
 func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg EventTriageConfig, now time.Time) preparedBriefingMutation {
 	isResearch := dec.Action == "research_briefing"
-	urgency := cmp.Or(strings.ToLower(strings.TrimSpace(dec.Urgency)), "fyi")
-	if urgency != "action" {
-		urgency = "fyi"
-	}
-	score := dec.PriorityScore
-	if score <= 0 {
-		score = fallbackPriorityScoreForPacket(pkt, urgency)
-	}
+	urgency, score := resolvePreparedUrgencyAndScore(pkt, dec.Urgency, dec.PriorityScore)
 	headline := polishBriefingHeadline(dec.Headline)
 	if headline == "" && pkt.PacketSummary != nil {
 		headline = polishBriefingHeadline(pkt.PacketSummary.Headline)
 	}
 	headline = cmp.Or(headline, polishBriefingHeadline(pkt.Title), strings.TrimSpace(pkt.Title))
 	rawFacts := dec.Facts
-	loops := append([]PacketOpenLoop(nil), dec.OpenLoops...)
-	if pkt.PacketSummary != nil {
-		if len(rawFacts) == 0 {
-			rawFacts = pkt.PacketSummary.Facts
-		}
-		if len(loops) == 0 {
-			loops = pkt.PacketSummary.OpenLoops
-		}
+	var loops []PacketOpenLoop
+	replaceLoops := false
+	if dec.OpenLoops != nil {
+		replaceLoops = true
+		loops = dedupeOpenLoops(dec.OpenLoops)
+	} else if pkt.PacketSummary != nil {
+		loops = dedupeOpenLoops(pkt.PacketSummary.OpenLoops)
+	}
+	if pkt.PacketSummary != nil && len(rawFacts) == 0 {
+		rawFacts = pkt.PacketSummary.Facts
 	}
 	facts := polishBriefingFacts(rawFacts, headline, maxBriefingNewFacts)
 
@@ -354,14 +365,15 @@ func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg Even
 		}
 	}
 	return preparedBriefingMutation{
-		urgency:     urgency,
-		score:       score,
-		headline:    headline,
-		facts:       facts,
-		loops:       loops,
-		targetState: targetState,
-		nextCheckAt: nextCheckAt,
-		isResearch:  isResearch,
+		urgency:      urgency,
+		score:        score,
+		headline:     headline,
+		facts:        facts,
+		loops:        loops,
+		replaceLoops: replaceLoops,
+		targetState:  targetState,
+		nextCheckAt:  nextCheckAt,
+		isResearch:   isResearch,
 	}
 }
 
@@ -405,6 +417,11 @@ func (e *Engine) persistBriefingMutation(
 		if summaryPatch == "" && strings.TrimSpace(target.Summary) == "" {
 			summaryPatch = polishBriefingSummary(pkt.Summary, effectiveHeadline)
 		}
+		factsToSave := prep.facts
+		if pkt.Archetype != events.ArchetypeRollingDigest {
+			effectiveSummary := cmp.Or(summaryPatch, target.Summary)
+			factsToSave = polishBriefingFactsWithSummary(factsToSave, effectiveHeadline, effectiveSummary, maxBriefingNewFacts)
+		}
 		saved, err := e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
 			ChannelID:       chID,
 			Archetype:       pkt.Archetype,
@@ -417,9 +434,10 @@ func (e *Engine) persistBriefingMutation(
 			Summary:         summaryPatch,
 			LiveStatus:      dec.LiveStatus,
 			SuggestedAction: dec.SuggestedAction,
-			Facts:           prep.facts,
+			Facts:           factsToSave,
 			ReplaceFacts:    dec.ReplaceFacts,
 			OpenLoops:       prep.loops,
+			ReplaceLoops:    prep.replaceLoops,
 			WatchCondition:  dec.WatchCondition,
 			NextCheckAt:     prep.nextCheckAt,
 			WatchMaxChecks:  tCfg.WatchMaxChecks,
@@ -433,6 +451,11 @@ func (e *Engine) persistBriefingMutation(
 			GroupLabel:      cmp.Or(dec.GroupLabel, target.GroupLabel, derivePacketGroupLabel(pkt)),
 		}, pkt.ID, role)
 		return saved, outcome, err
+	}
+	createdSummary := cmp.Or(polishBriefingSummary(dec.Summary, prep.headline), polishBriefingSummary(pkt.Summary, prep.headline))
+	createdFacts := prep.facts
+	if pkt.Archetype != events.ArchetypeRollingDigest {
+		createdFacts = polishBriefingFactsWithSummary(createdFacts, prep.headline, createdSummary, maxBriefingNewFacts)
 	}
 	saved, err := e.store.CreateBriefingItem(BriefingItem{
 		ChannelID:       chID,
@@ -450,10 +473,10 @@ func (e *Engine) persistBriefingMutation(
 		PriorityScore:   prep.score,
 		PriorityReason:  dec.PriorityReason,
 		Headline:        prep.headline,
-		Summary:         cmp.Or(polishBriefingSummary(dec.Summary, prep.headline), polishBriefingSummary(pkt.Summary, prep.headline)),
+		Summary:         createdSummary,
 		LiveStatus:      dec.LiveStatus,
 		SuggestedAction: dec.SuggestedAction,
-		Facts:           prep.facts,
+		Facts:           createdFacts,
 		OpenLoops:       prep.loops,
 		ExternalLinks:   keptLinks,
 		Bindings:        pkt.Bindings,
@@ -482,6 +505,8 @@ func (e *Engine) executeBriefingMutationCard(
 	pkt := card.Packet
 	target := e.resolveMutationTargetWithGuardrails(card, tCfg)
 	dec := card.Decision
+	e.polishBriefingCardWithClairic(ctx, cfg, pkt, target, &dec)
+	sanitizePreparedCardFields(&dec)
 	prep := prepareBriefingMutation(pkt, dec, tCfg, now)
 	applyAgentBriefingOverrides(pkt, &prep.targetState, &prep.urgency)
 

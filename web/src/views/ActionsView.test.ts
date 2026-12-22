@@ -116,9 +116,9 @@ describe('ActionsView & Agent Action Library workflows', () => {
     render(ModalHost);
 
     await screen.findByText('Set reminder');
-    expect(screen.getByRole('button', { name: /^Skills/i })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /^Memory/i })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /^Actions$/i })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /^Skills/i })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /^Memory/i })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /^Actions$/i })).toBeTruthy();
     expect(screen.getByText('Stage 1: qwen/jev')).toBeTruthy();
     expect(screen.getByText('Stage 2: qwen/clairic')).toBeTruthy();
     expect(screen.getByText('Mute monitor')).toBeTruthy();

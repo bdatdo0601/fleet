@@ -1,15 +1,20 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { api, relTime } from "../../lib/api";
-  import type { JsonObject } from "../../lib/decode";
+  import { getObjectProp, getStringProp } from "../../lib/decode";
   import {
     digestItemTopicHash,
     retryInboxItem,
     stopInboxItem,
   } from "../../lib/inboxDigestHelpers";
-  import { formatInboxDebugJson, parseQueueItemMeta, statusBadgeVariant } from "../../lib/inboxQueueHelpers";
-  import { parseTimestampMs } from "../../lib/inboxStream";
+  import {
+    formatInboxDebugJson,
+    parseQueueItemMeta,
+    parseTimestampMs,
+    statusBadgeVariant,
+  } from "../../lib/inboxQueueHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { subscribeFleetSSE } from "../../lib/stores/appSse";
   import type { WorkerPoolSnapshot } from "../../lib/triageTypes";
   import type {
     InboxQueueCounts,
@@ -272,57 +277,37 @@
     inspectIds = { ...inspectIds, [id]: !inspectIds[id] };
   }
 
+  const QUEUE_SSE_TYPES = [
+    "inbox_updated",
+    "event_routed",
+    "topics_updated",
+    "run.started",
+    "run.ended",
+    "status",
+    "ready",
+  ] as const;
+
   $effect(() => {
-    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = subscribeFleetSSE(
+      QUEUE_SSE_TYPES,
+      (detail) => {
+        if (
+          getStringProp(detail, "type") === "status" &&
+          getStringProp(getObjectProp(detail, "payload"), "status") !== "live"
+        ) {
+          return;
+        }
 
-    const onSSE = (ev: Event) => {
-      if (!(ev instanceof CustomEvent)) {
-        return;
-      }
-
-      // WARNING: fleet-sse dispatches CustomEvent with { type, payload } detail from appStore.dispatchSSE.
-      const customEv = ev as CustomEvent<{ type?: string; payload?: JsonObject }>;
-      const t = customEv.detail?.type || "";
-      const payload = customEv.detail?.payload || null;
-      const isReconnect = t === "status" && payload?.status === "live";
-
-      if (
-        !(
-          isReconnect ||
-          ["inbox_updated", "event_routed", "topics_updated", "run.started", "run.ended"].includes(t)
-        )
-      ) {
-        return;
-      }
-
-      if (refreshTimer) {
-        clearTimeout(refreshTimer);
-      }
-
-      refreshTimer = setTimeout(() => {
-        refreshTimer = null;
         void loadQueue(false);
-      }, 250);
-    };
-
-    if (typeof window !== "undefined") {
-      window.addEventListener("fleet-sse", onSSE);
-    }
+      },
+      250,
+    );
 
     untrack(() => {
       void loadQueue(true);
     });
 
-    return () => {
-      if (typeof window !== "undefined") {
-        window.removeEventListener("fleet-sse", onSSE);
-      }
-
-      if (refreshTimer) {
-        clearTimeout(refreshTimer);
-        refreshTimer = null;
-      }
-    };
+    return unsubscribe;
   });
 </script>
 

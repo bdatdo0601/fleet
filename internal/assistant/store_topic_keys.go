@@ -27,13 +27,14 @@ type TopicKey struct {
 
 // SessionOwner represents the exclusive 0-or-1 direct owner (topic or briefing) of a live Fleet session.
 type SessionOwner struct {
-	SessionID     string `json:"session_id"`
-	OwnerKind     string `json:"owner_kind"`
-	OwnerID       string `json:"owner_id"`
-	ExplicitWatch bool   `json:"explicit_watch"`
-	AttachedBy    string `json:"attached_by,omitempty"`
-	CreatedAt     string `json:"created_at,omitempty"`
-	UpdatedAt     string `json:"updated_at,omitempty"`
+	SessionID       string `json:"session_id"`
+	OwnerKind       string `json:"owner_kind"`
+	OwnerID         string `json:"owner_id"`
+	ExplicitWatch   bool   `json:"explicit_watch"`
+	AttachedBy      string `json:"attached_by,omitempty"`
+	AppliedRoleJSON string `json:"applied_role_json,omitempty"`
+	CreatedAt       string `json:"created_at,omitempty"`
+	UpdatedAt       string `json:"updated_at,omitempty"`
 }
 
 // AttachedSessionSummary describes a session attached directly to a Briefing/Topic or transitively via a linked ongoing Topic.
@@ -340,7 +341,7 @@ func (s *Store) FindOngoingTopicByEntityKey(keys []string) (*Topic, string, erro
 	defer s.mu.Unlock()
 	var matchedKey string
 	var t Topic
-	var pinned, refined, locked, needsUser int
+	var pinned, incog, refined, locked, needsUser int
 	var activeMCPJSON string
 	row := s.db.QueryRow(
 		`SELECT tk.entity_key, t.`+strings.ReplaceAll(topicSelectCols, ", ", ", t.")+`
@@ -357,7 +358,7 @@ func (s *Store) FindOngoingTopicByEntityKey(keys []string) (*Topic, string, erro
 	err := row.Scan(
 		&matchedKey,
 		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.Origin, &t.ContinuedFromTopicID, &t.ClosingSummary, &t.Summary, &t.Model,
-		&pinned, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ApprovalPolicy, &t.DeferredUntil, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+		&pinned, &incog, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ApprovalPolicy, &t.DeferredUntil, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", nil
@@ -365,6 +366,7 @@ func (s *Store) FindOngoingTopicByEntityKey(keys []string) (*Topic, string, erro
 	if err != nil {
 		return nil, "", err
 	}
+	t.Incognito = incog != 0
 	hydrateScannedTopicFlags(&t, pinned, refined, locked, needsUser, activeMCPJSON)
 	s.hydrateTopicSessionsLocked(&t)
 	return &t, matchedKey, nil
@@ -392,7 +394,7 @@ func (s *Store) FindRecentClosedTopicByEntityKey(keys []string, sinceISO string)
 	defer s.mu.Unlock()
 	var matchedKey string
 	var t Topic
-	var pinned, refined, locked, needsUser int
+	var pinned, incog, refined, locked, needsUser int
 	var activeMCPJSON string
 	row := s.db.QueryRow(
 		`SELECT tk.entity_key, t.`+strings.ReplaceAll(topicSelectCols, ", ", ", t.")+`
@@ -410,7 +412,7 @@ func (s *Store) FindRecentClosedTopicByEntityKey(keys []string, sinceISO string)
 	err := row.Scan(
 		&matchedKey,
 		&t.ID, &t.ChannelID, &t.ContextEpoch, &t.Slug, &t.Title, &t.Status, &t.Origin, &t.ContinuedFromTopicID, &t.ClosingSummary, &t.Summary, &t.Model,
-		&pinned, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ApprovalPolicy, &t.DeferredUntil, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+		&pinned, &incog, &refined, &t.TitleMsgCount, &locked, &needsUser, &t.ApprovalPolicy, &t.DeferredUntil, &t.ArchiveCheckCount, &t.NextArchiveCheckAt, &activeMCPJSON, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", nil
@@ -418,6 +420,7 @@ func (s *Store) FindRecentClosedTopicByEntityKey(keys []string, sinceISO string)
 	if err != nil {
 		return nil, "", err
 	}
+	t.Incognito = incog != 0
 	hydrateScannedTopicFlags(&t, pinned, refined, locked, needsUser, activeMCPJSON)
 	s.hydrateTopicSessionsLocked(&t)
 	return &t, matchedKey, nil
@@ -492,7 +495,7 @@ func (s *Store) GetSessionOwner(sessionID string) (*SessionOwner, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o, err := scanSessionOwner(s.db.QueryRow(
-		`SELECT session_id, owner_kind, owner_id, explicit_watch, attached_by, created_at, updated_at
+		`SELECT session_id, owner_kind, owner_id, explicit_watch, attached_by, applied_role_json, created_at, updated_at
 		 FROM assistant_session_owners WHERE LOWER(session_id) = LOWER(?)`,
 		cleanSID,
 	))
@@ -525,7 +528,7 @@ func (s *Store) ListSessionsOwnedBy(ownerKind, ownerID string) ([]SessionOwner, 
 		return nil, nil
 	}
 	return queryStoreRows(s, scanSessionOwner,
-		`SELECT session_id, owner_kind, owner_id, explicit_watch, attached_by, created_at, updated_at
+		`SELECT session_id, owner_kind, owner_id, explicit_watch, attached_by, applied_role_json, created_at, updated_at
 		 FROM assistant_session_owners
 		 WHERE owner_kind = ? AND owner_id = ?
 		 ORDER BY updated_at DESC, session_id ASC`,
@@ -558,7 +561,7 @@ func (s *Store) ListSessionOwnersByIDs(ownerKind string, ownerIDs []string) ([]S
 		args = append(args, cid)
 	}
 	return queryStoreRows(s, scanSessionOwner,
-		`SELECT session_id, owner_kind, owner_id, explicit_watch, attached_by, created_at, updated_at
+		`SELECT session_id, owner_kind, owner_id, explicit_watch, attached_by, applied_role_json, created_at, updated_at
 		 FROM assistant_session_owners
 		 WHERE owner_kind = ? AND owner_id IN (`+placeholders+`)
 		 ORDER BY created_at ASC, session_id ASC`,
@@ -595,9 +598,30 @@ func (s *Store) ListAllSessionOwners() ([]SessionOwnerSummary, error) {
 func scanSessionOwner(scanner interface{ Scan(...any) error }) (SessionOwner, error) {
 	var o SessionOwner
 	var ew int
-	err := scanner.Scan(&o.SessionID, &o.OwnerKind, &o.OwnerID, &ew, &o.AttachedBy, &o.CreatedAt, &o.UpdatedAt)
+	err := scanner.Scan(&o.SessionID, &o.OwnerKind, &o.OwnerID, &ew, &o.AttachedBy, &o.AppliedRoleJSON, &o.CreatedAt, &o.UpdatedAt)
 	o.ExplicitWatch = ew != 0
 	return o, err
+}
+
+// SetSessionOwnerAppliedRole writes applied_role_json once when empty so the role snapshot stays frozen.
+func (s *Store) SetSessionOwnerAppliedRole(sessionID, snapshotJSON string) error {
+	cleanSID := strings.TrimSpace(sessionID)
+	snap := strings.TrimSpace(snapshotJSON)
+	if s == nil || cleanSID == "" || snap == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return errStoreClosed()
+	}
+	_, err := s.db.Exec(
+		`UPDATE assistant_session_owners
+		 SET applied_role_json = ?, updated_at = ?
+		 WHERE LOWER(session_id) = LOWER(?) AND (applied_role_json = '' OR applied_role_json IS NULL)`,
+		snap, registry.NowISO(), cleanSID,
+	)
+	return err
 }
 
 // MergeTopicKeysAndSessionOwnersTx transfers topic keys and session ownership rows from srcID to dstID inside tx.
@@ -703,17 +727,17 @@ func (s *Store) ReplaceOwnedSessionID(oldRef, newSessionID string) {
 	defer s.mu.Unlock()
 	var oldOwner SessionOwner
 	err := s.db.QueryRow(
-		`SELECT session_id, owner_kind, owner_id, explicit_watch, attached_by, created_at, updated_at
+		`SELECT session_id, owner_kind, owner_id, explicit_watch, attached_by, applied_role_json, created_at, updated_at
 		 FROM assistant_session_owners WHERE LOWER(session_id) = LOWER(?)`,
 		oldClean,
-	).Scan(&oldOwner.SessionID, &oldOwner.OwnerKind, &oldOwner.OwnerID, &oldOwner.ExplicitWatch, &oldOwner.AttachedBy, &oldOwner.CreatedAt, &oldOwner.UpdatedAt)
+	).Scan(&oldOwner.SessionID, &oldOwner.OwnerKind, &oldOwner.OwnerID, &oldOwner.ExplicitWatch, &oldOwner.AttachedBy, &oldOwner.AppliedRoleJSON, &oldOwner.CreatedAt, &oldOwner.UpdatedAt)
 	if err != nil {
 		return
 	}
 	_, _ = s.db.Exec(
-		`INSERT OR IGNORE INTO assistant_session_owners(session_id, owner_kind, owner_id, explicit_watch, attached_by, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		newClean, oldOwner.OwnerKind, oldOwner.OwnerID, boolToInt(oldOwner.ExplicitWatch), oldOwner.AttachedBy, oldOwner.CreatedAt, now,
+		`INSERT OR IGNORE INTO assistant_session_owners(session_id, owner_kind, owner_id, explicit_watch, attached_by, applied_role_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		newClean, oldOwner.OwnerKind, oldOwner.OwnerID, boolToInt(oldOwner.ExplicitWatch), oldOwner.AttachedBy, oldOwner.AppliedRoleJSON, oldOwner.CreatedAt, now,
 	)
 	_, _ = s.db.Exec(`DELETE FROM assistant_session_owners WHERE LOWER(session_id) = LOWER(?)`, oldClean)
 	if oldOwner.OwnerKind == SessionOwnerKindTopic {

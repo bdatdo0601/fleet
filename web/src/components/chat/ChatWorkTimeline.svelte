@@ -185,6 +185,56 @@
   {/if}
 {/snippet}
 
+{#snippet stepHeader(stepModel: ToolStepModel, showChevron: boolean)}
+  {@render stepStatusIcon(stepModel)}
+  <code
+    class="flex-none font-mono text-[11px] px-[5px] py-[1px] rounded-[4px] bg-code-bg text-text"
+  >
+    {stepModel.name}
+  </code>
+  <span
+    class={`flex-1 min-w-0 truncate text-[11.5px]${stepModel.summary ? " text-text-soft" : ""}`}
+    title={stepModel.summary || undefined}
+  >
+    {stepModel.summary}
+  </span>
+  {#if stepModel.isInner}
+    <span
+      class="flex-none font-mono text-[10px] leading-[1.2] px-[5px] py-[1px] rounded-full border border-border text-text-soft"
+    >
+      inner
+    </span>
+  {/if}
+  {#if stepModel.running || stepModel.durLabel}
+    <span class="flex-none font-mono text-[11px] text-text-soft">
+      {stepModel.durLabel}
+    </span>
+  {/if}
+  {#if showChevron}
+    <SvgIcon
+      paths="M9 18l6-6-6-6"
+      className="w-[13px] h-[13px] flex-none text-text-soft transition-transform duration-150 group-open/step:rotate-90"
+    />
+  {/if}
+{/snippet}
+
+{#snippet previewBlock(label: string, text: string)}
+  <div class="flex flex-col gap-1">
+    <div class="flex items-center justify-between gap-2">
+      <span class="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text-soft">
+        {label}
+      </span>
+      <CopyButton
+        {text}
+        className="border border-border rounded-[4px] bg-surface text-text-muted font-sans text-[10.5px] px-1.5 py-[1px] cursor-pointer hover:text-text hover:bg-surface-alt"
+      />
+    </div>
+    <pre
+      class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-code-bg text-text font-mono text-[11.5px] leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
+    ><code>{text}</code></pre>
+  </div>
+{/snippet}
+
 {#if model}
   <details
     class="group/timeline mb-2.5 border border-border-subtle rounded-[12px] bg-surface-alt shadow-card px-3 py-[7px]"
@@ -250,41 +300,13 @@
       {/if}
 
       {#each allStepModels as stepModel (stepModel.key)}
-        {#if !stepModel.hasDrawer}
-          <div class={`flex flex-col gap-[3px]${stepModel.isInner ? " pl-2.5" : ""}`}>
+        <div class={`flex flex-col gap-[3px]${stepModel.isInner ? " pl-2.5" : ""}`}>
+          {#if !stepModel.hasDrawer}
             <div class="flex items-center gap-[7px] min-w-0 text-xs leading-[1.35]">
-              {@render stepStatusIcon(stepModel)}
-              <code
-                class="flex-none font-mono text-[11px] px-[5px] py-[1px] rounded-[4px] bg-code-bg text-text"
-              >
-                {stepModel.name}
-              </code>
-              <span
-                class={`flex-1 min-w-0 truncate text-[11.5px]${stepModel.summary ? " text-text-soft" : ""}`}
-                title={stepModel.summary || undefined}
-              >
-                {stepModel.summary}
-              </span>
-              {#if stepModel.isInner}
-                <span
-                  class="flex-none font-mono text-[10px] leading-[1.2] px-[5px] py-[1px] rounded-full border border-border text-text-soft"
-                >
-                  inner
-                </span>
-              {/if}
-              {#if stepModel.running || stepModel.durLabel}
-                <span class="flex-none font-mono text-[11px] text-text-soft">
-                  {stepModel.durLabel}
-                </span>
-              {/if}
+              {@render stepHeader(stepModel, false)}
             </div>
-            {#if stepModel.error}
-              <div class="ml-[21px] text-danger-text break-words text-xs">{stepModel.error}</div>
-            {/if}
-          </div>
-        {:else}
-          {@const stepOpen = localOpenSteps[stepModel.key] ?? Boolean(openToolIDs?.has(stepModel.key))}
-          <div class={`flex flex-col gap-[3px]${stepModel.isInner ? " pl-2.5" : ""}`}>
+          {:else}
+            {@const stepOpen = localOpenSteps[stepModel.key] ?? Boolean(openToolIDs?.has(stepModel.key))}
             <details
               class={`group/step border rounded-[10px] bg-surface overflow-hidden ${stepModel.running ? "border-accent" : "border-border-subtle"}`}
               open={stepOpen}
@@ -293,72 +315,15 @@
               <summary
                 class="flex items-center gap-[7px] px-2 py-[5px] cursor-pointer list-none [&::-webkit-details-marker]:hidden text-xs leading-[1.35] select-none hover:bg-surface-alt"
               >
-                {@render stepStatusIcon(stepModel)}
-                <code
-                  class="flex-none font-mono text-[11px] px-[5px] py-[1px] rounded-[4px] bg-code-bg text-text"
-                >
-                  {stepModel.name}
-                </code>
-                <span
-                  class={`flex-1 min-w-0 truncate text-[11.5px]${stepModel.summary ? " text-text-soft" : ""}`}
-                  title={stepModel.summary || undefined}
-                >
-                  {stepModel.summary}
-                </span>
-                {#if stepModel.isInner}
-                  <span
-                    class="flex-none font-mono text-[10px] leading-[1.2] px-[5px] py-[1px] rounded-full border border-border text-text-soft"
-                  >
-                    inner
-                  </span>
-                {/if}
-                {#if stepModel.running || stepModel.durLabel}
-                  <span class="flex-none font-mono text-[11px] text-text-soft">
-                    {stepModel.durLabel}
-                  </span>
-                {/if}
-                <SvgIcon
-                  paths="M9 18l6-6-6-6"
-                  className="w-[13px] h-[13px] flex-none text-text-soft transition-transform duration-150 group-open/step:rotate-90"
-                />
+                {@render stepHeader(stepModel, true)}
               </summary>
               {#if stepOpen}
                 <div class="border-t border-dashed border-border px-2.5 py-2 bg-bg flex flex-col gap-2">
                   {#if stepModel.argsPreview}
-                    <div class="flex flex-col gap-1">
-                      <div class="flex items-center justify-between gap-2">
-                        <span
-                          class="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text-soft"
-                        >
-                          Input
-                        </span>
-                        <CopyButton
-                          text={stepModel.argsPreview}
-                          className="border border-border rounded-[4px] bg-surface text-text-muted font-sans text-[10.5px] px-1.5 py-[1px] cursor-pointer hover:text-text hover:bg-surface-alt"
-                        />
-                      </div>
-                      <pre
-                        class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-code-bg text-text font-mono text-[11.5px] leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
-                      ><code>{stepModel.argsPreview}</code></pre>
-                    </div>
+                    {@render previewBlock("Input", stepModel.argsPreview)}
                   {/if}
                   {#if stepModel.outputPreview}
-                    <div class="flex flex-col gap-1">
-                      <div class="flex items-center justify-between gap-2">
-                        <span
-                          class="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text-soft"
-                        >
-                          Output
-                        </span>
-                        <CopyButton
-                          text={stepModel.outputPreview}
-                          className="border border-border rounded-[4px] bg-surface text-text-muted font-sans text-[10.5px] px-1.5 py-[1px] cursor-pointer hover:text-text hover:bg-surface-alt"
-                        />
-                      </div>
-                      <pre
-                        class="m-0 px-[9px] py-[7px] rounded-[6px] border border-border bg-code-bg text-text font-mono text-[11.5px] leading-[1.4] max-h-[220px] overflow-auto whitespace-pre-wrap break-words"
-                      ><code>{stepModel.outputPreview}</code></pre>
-                    </div>
+                    {@render previewBlock("Output", stepModel.outputPreview)}
                   {/if}
                   {#if stepModel.error}
                     <div class="px-2 py-1.5 rounded-[6px] bg-danger-bg text-danger-text break-words text-xs">
@@ -368,11 +333,11 @@
                 </div>
               {/if}
             </details>
-            {#if stepModel.error}
-              <div class="ml-[21px] text-danger-text break-words text-xs">{stepModel.error}</div>
-            {/if}
-          </div>
-        {/if}
+          {/if}
+          {#if stepModel.error}
+            <div class="ml-[21px] text-danger-text break-words text-xs">{stepModel.error}</div>
+          {/if}
+        </div>
       {/each}
 
       {#if model.sandboxRuns.length > 0}

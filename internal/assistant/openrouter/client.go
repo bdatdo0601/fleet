@@ -259,7 +259,7 @@ func isLocalQwen3Model(model string) bool {
 
 func isDefaultOnReasoningModel(model string) bool {
 	low := strings.ToLower(strings.TrimSpace(model))
-	return strings.HasPrefix(low, "meta/muse-") || strings.HasPrefix(low, "thinkingmachines/inkling-") || strings.HasPrefix(low, "deepseek/deepseek-v4")
+	return strings.HasPrefix(low, "meta/muse-") || strings.HasPrefix(low, "thinkingmachines/inkling-") || strings.HasPrefix(low, "deepseek/")
 }
 
 // isDisableableAdaptiveThinkingModel reports models that run adaptive thinking by default
@@ -435,8 +435,18 @@ func (e *truncatedContentError) Error() string {
 	)
 }
 
-func shouldRetryLengthTruncation(ctx context.Context, err error, maxTokens int) bool {
-	if err == nil || maxTokens <= 0 || maxTokens >= MaxCompleteTextLengthRetryCap || ctx.Err() != nil {
+func lengthRetryCapForTarget(cfg Config, isLocal bool) int {
+	capTokens := MaxCompleteTextLengthRetryCap
+	if isLocal {
+		if numCtx := normalizeLocalConfig(cfg.LocalLLM).NumCtx; numCtx > 0 && numCtx < capTokens {
+			capTokens = numCtx
+		}
+	}
+	return capTokens
+}
+
+func shouldRetryLengthTruncation(ctx context.Context, err error, maxTokens, retryCap int) bool {
+	if err == nil || maxTokens <= 0 || maxTokens >= retryCap || ctx.Err() != nil {
 		return false
 	}
 	var emptyErr *emptyContentError
@@ -447,7 +457,7 @@ func shouldRetryLengthTruncation(ctx context.Context, err error, maxTokens int) 
 	return errors.As(err, &truncErr) && truncErr.finishReason == "length"
 }
 
-// CompleteText performs a non-streaming completion for Observer, Reflector, or connectivity checks.
+// CompleteText performs a non-streaming completion for background memory extraction, compaction, or connectivity checks.
 func (c *Client) CompleteText(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int) (string, error) {
 	return c.completeText(ctx, cfg, model, sysPrompt, userPrompt, maxTokens, false, nil)
 }
@@ -498,9 +508,10 @@ func (c *Client) completeText(ctx context.Context, cfg Config, model, sysPrompt,
 	}
 	content, httpStatus, rawErrBody, err := c.completeTextOnce(ctx, baseURL, apiKey, effModel, isLocal, payload, rejectTruncated)
 	content, payload, err = c.retryCompleteText4xx(ctx, baseURL, apiKey, effModel, isLocal, payload, rejectTruncated, content, httpStatus, rawErrBody, err)
-	if shouldRetryLengthTruncation(ctx, err, maxTokens) {
+	retryCap := lengthRetryCapForTarget(cfg, isLocal)
+	if shouldRetryLengthTruncation(ctx, err, maxTokens, retryCap) {
 		retryPayload := maps.Clone(payload)
-		retryPayload["max_tokens"] = min(max(maxTokens*2, 1024), MaxCompleteTextLengthRetryCap)
+		retryPayload["max_tokens"] = min(max(maxTokens*2, 1024), retryCap)
 		retryCtx := ctx
 		if meta, ok := telemetry.InferenceMetaFromContext(ctx); ok {
 			meta.IsFallback = true

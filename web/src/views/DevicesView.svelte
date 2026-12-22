@@ -4,24 +4,23 @@
   import ApproveMacModal from "../components/devices/ApproveMacModal.svelte";
   import ApproveMobileModal from "../components/devices/ApproveMobileModal.svelte";
   import DeviceConfigModal from "../components/devices/DeviceConfigModal.svelte";
+  import RexUnlockModal from "../components/devices/RexUnlockModal.svelte";
   import SetGroupModal from "../components/devices/SetGroupModal.svelte";
   import SetTagsModal from "../components/devices/SetTagsModal.svelte";
   import Section from "../components/Section.svelte";
   import AlertBanner from "../components/ui/AlertBanner.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
+  import FilterChips from "../components/ui/FilterChips.svelte";
   import {
-    type DeviceRecord,
-    type ExtendedOverviewData,
     expectedClientVersion,
     filterDevices,
     type RevocationRecord,
   } from "../lib/adminViews";
-  import { api, daysUntil, relTime, shortDate } from "../lib/api";
-import { reconcileKeyedArray } from "../lib/reconcile";
+  import { api, createAbortScope, daysUntil, relTime, shortDate } from "../lib/api";
+  import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
-  import type { NavContext } from "../lib/types";
+  import type { DeviceRecord, NavContext, RexLeaseRecord } from "../lib/types";
   import {
-    chipCls,
     TABLE_CLS,
     TABLE_TD_CLS,
     TABLE_TH_CLS,
@@ -42,15 +41,33 @@ import { reconcileKeyedArray } from "../lib/reconcile";
   let query = $state("");
   let allDevices = $state<DeviceRecord[]>([]);
   let revocations = $state<RevocationRecord[]>([]);
+  let rexLeases = $state<RexLeaseRecord[]>([]);
   let caId = $state("");
   let loadedOnce = $state(false);
   let loading = $state(true);
   let loadError = $state("");
 
-  // WARNING: /v1/overview returns ExtendedOverviewData fields when overview is present.
-  const ov = $derived(appStore.overview as ExtendedOverviewData | null);
+  const ov = $derived(appStore.overview);
   const expectedVer = $derived(expectedClientVersion(ov));
   const filteredDevices = $derived(filterDevices(allDevices, statusFilter, query));
+
+  const rexLeaseByTarget = $derived.by(() => {
+    const map = new Map<string, RexLeaseRecord>();
+
+    for (const lease of rexLeases) {
+      if (!(lease.revoked_at || map.has(lease.target_device))) {
+        map.set(lease.target_device, lease);
+      }
+    }
+
+    return map;
+  });
+
+  const statusChips: readonly { id: "all" | "active" | "revoked"; label: string }[] = [
+    { id: "all", label: "All" },
+    { id: "active", label: "Active" },
+    { id: "revoked", label: "Revoked" },
+  ];
 
   function doRefresh() {
     if (ctx?.refresh) {
@@ -60,19 +77,36 @@ import { reconcileKeyedArray } from "../lib/reconcile";
     }
   }
 
+  async function loadRexLeases(signal: AbortSignal) {
+    try {
+      const data = await api<{ leases?: RexLeaseRecord[] }>("GET", "/v1/rex/leases", undefined, {
+        signal,
+      });
+
+      return data.leases || [];
+    } catch (err) {
+      if ((err instanceof Error && err.name === "AbortError") || signal.aborted) {
+        throw err;
+      }
+
+      return [];
+    }
+  }
+
   async function loadDevicesData(signal: AbortSignal) {
     loading = !loadedOnce;
 
     loadError = "";
 
     try {
-      const [devData, revData] = await Promise.all([
+      const [devData, revData, leaseList] = await Promise.all([
         api<{ devices?: DeviceRecord[]; ca_id?: string }>("GET", "/v1/devices", undefined, {
           signal,
         }),
         api<{ revocations?: RevocationRecord[] }>("GET", "/v1/revocations", undefined, {
           signal,
         }),
+        loadRexLeases(signal),
       ]);
 
       if (signal.aborted) {
@@ -86,6 +120,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
         revData.revocations || [],
         (r) => `${r.fingerprint}:${r.name}`,
       );
+      rexLeases = reconcileKeyedArray(rexLeases, leaseList, (l) => l.id);
       loadedOnce = true;
       loadError = "";
       loading = false;
@@ -112,26 +147,13 @@ import { reconcileKeyedArray } from "../lib/reconcile";
       return;
     }
 
-    const ac = new AbortController();
-    const externalSig = ctx?.signal;
-    const onExternalAbort = () => ac.abort();
+    const scope = createAbortScope(ctx?.signal);
 
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-
-        return;
-      }
-
-      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    if (!scope.signal.aborted) {
+      void loadDevicesData(scope.signal);
     }
 
-    void loadDevicesData(ac.signal);
-
-    return () => {
-      ac.abort();
-      externalSig?.removeEventListener("abort", onExternalAbort);
-    };
+    return scope.dispose;
   });
 
   function openApproveMac() {
@@ -143,7 +165,37 @@ import { reconcileKeyedArray } from "../lib/reconcile";
   }
 
   function openSetGroup(dev: DeviceRecord) {
-    appStore.openModal(`Group / Renew: ${dev.name}`, SetGroupModal, { dev, onDone: doRefresh });
+    appStore.openModal(`Group / Renew: ${dev.name}`, SetGroupModal, {
+      dev,
+      initialMode: "group",
+      onDone: doRefresh,
+    });
+  }
+
+  function openRenewCert(dev: DeviceRecord) {
+    appStore.openModal(`Renew Cert: ${dev.name}`, SetGroupModal, {
+      dev,
+      initialMode: "renew",
+      onDone: doRefresh,
+    });
+  }
+
+  function openRexUnlock(dev: DeviceRecord, activeLease: RexLeaseRecord | null) {
+    appStore.openModal(`Rex Access: ${dev.name}`, RexUnlockModal, {
+      dev,
+      activeLease,
+      onDone: doRefresh,
+    });
+  }
+
+  async function handleLockRex(dev: DeviceRecord, lease: RexLeaseRecord) {
+    try {
+      await api("DELETE", `/v1/rex/leases/${encodeURIComponent(lease.id)}`);
+      appStore.toast(`Locked Rex on ${dev.name}`, "ok");
+      doRefresh();
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : String(err), "error");
+    }
   }
 
   function openSetTags(dev: DeviceRecord) {
@@ -236,19 +288,14 @@ import { reconcileKeyedArray } from "../lib/reconcile";
 
   <Section title="Registered Devices">
     <div class="flex flex-wrap items-center gap-2 mb-3">
-      <div class="flex flex-wrap gap-1.5 items-center">
-        {#each ["all", "active", "revoked"] as const as st (st)}
-          <button
-            type="button"
-            class={`${chipCls(statusFilter === st)} min-h-[34px] max-md:min-h-[38px]`}
-            aria-pressed={statusFilter === st}
-            data-status={st}
-            onclick={() => (statusFilter = st)}
-          >
-            {st === "all" ? "All" : st === "active" ? "Active" : "Revoked"}
-          </button>
-        {/each}
-      </div>
+      <FilterChips
+        items={statusChips}
+        active={statusFilter}
+        ariaLabel="Filter devices by status"
+        onSelect={(st) => {
+          statusFilter = st;
+        }}
+      />
       <div class="flex-auto"></div>
       <input
         type="search"
@@ -279,6 +326,8 @@ import { reconcileKeyedArray } from "../lib/reconcile";
               {@const revoked = Boolean(d.revoked_at)}
               {@const remDays = daysUntil(d.not_after)}
               {@const canMutate = d.kind !== "lighthouse" && !revoked}
+              {@const supportsRex = !revoked && (d.kind === "mac" || d.kind === "lighthouse")}
+              {@const activeLease = supportsRex ? (rexLeaseByTarget.get(d.name) ?? null) : null}
               {@const hasActions = d.kind !== "mobile" || canMutate}
               <tr class={TABLE_TR_CLS}>
                 <td data-label="Device" class={tdPrimaryCls}>
@@ -293,8 +342,8 @@ import { reconcileKeyedArray } from "../lib/reconcile";
 
                 <td data-label="Network" class={TABLE_TD_CLS}>
                   <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
-                    <CopyButton text={d.ip} label={d.ip} />
-                    {#if d.kind !== "mobile"}
+                    <CopyButton text={d.ip || ""} label={d.ip || "-"} />
+                    {#if d.kind !== "mobile" && d.ip}
                       <CopyButton text={`ssh ${d.ip}`} label="ssh" />
                     {/if}
                   </div>
@@ -303,13 +352,20 @@ import { reconcileKeyedArray } from "../lib/reconcile";
                 <td data-label="Access" class={TABLE_TD_CLS}>
                   <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
                     <Badge
-                      text={d.group}
-                      variant={d.group === "admin" || d.group === "lighthouse" ? "info" : "neutral"}
+                      text={d.group || "-"}
+                      variant={d.group === "admin" || d.group === "lighthouse" || d.group === "workstation" || d.group === "mobile-admin" ? "info" : "neutral"}
                     />
                     <Badge
                       text={d.profile || "personal"}
                       variant={d.profile === "work" ? "warn" : "ok"}
                     />
+                    {#if activeLease}
+                      <Badge
+                        text="rex unlocked"
+                        variant="ok"
+                        title={`Score ${activeLease.trust_score} · expires ${activeLease.expires_at}`}
+                      />
+                    {/if}
                     {#each d.tags || [] as tag (tag)}
                       <Badge text={`#${tag}`} variant="neutral" />
                     {/each}
@@ -336,6 +392,9 @@ import { reconcileKeyedArray } from "../lib/reconcile";
                     {" "}
                     <Badge text="outdated" variant="warn" />
                   {/if}
+                  {#if d.nebula_version}
+                    <div class="font-mono text-[11px] text-text-soft">nebula {d.nebula_version}</div>
+                  {/if}
                 </td>
 
                 <td
@@ -359,6 +418,25 @@ import { reconcileKeyedArray } from "../lib/reconcile";
                         </button>
                       {/if}
                     {/if}
+                    {#if supportsRex}
+                      {#if activeLease}
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-danger"
+                          onclick={() => void handleLockRex(d, activeLease)}
+                        >
+                          Lock Rex
+                        </button>
+                      {:else}
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onclick={() => openRexUnlock(d, null)}
+                        >
+                          Unlock Rex
+                        </button>
+                      {/if}
+                    {/if}
                     {#if canMutate}
                       <button
                         type="button"
@@ -367,8 +445,11 @@ import { reconcileKeyedArray } from "../lib/reconcile";
                       >
                         {(d.profile || "personal") === "work" ? "Set Personal" : "Set Work"}
                       </button>
+                      <button type="button" class="btn btn-sm" onclick={() => openRenewCert(d)}>
+                        Renew Cert
+                      </button>
                       <button type="button" class="btn btn-sm" onclick={() => openSetGroup(d)}>
-                        Group / Renew
+                        Set Group
                       </button>
                       <button
                         type="button"

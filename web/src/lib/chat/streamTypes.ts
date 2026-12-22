@@ -1,6 +1,8 @@
 import type { JsonObject, JsonValue } from '../decode';
-import type { ChatWidget } from '../types';
+import type { ChatMessage, ChatWidget } from '../types';
 import type { TopicRecord } from './topics';
+
+export type { ChatMessage };
 
 export interface ActiveToolCall {
   call_id?: string;
@@ -11,17 +13,12 @@ export interface ActiveToolCall {
   inner?: boolean;
 }
 
-export interface StreamStep {
-  call_id?: string;
-  name?: string;
-  summary?: string;
-  args_preview?: string;
+export interface StreamStep extends Omit<ActiveToolCall, 'started_at'> {
   output_preview?: string;
   status?: string;
   duration_ms?: number;
   error?: string;
   round?: number;
-  inner?: boolean;
 }
 
 export interface ActiveRunState {
@@ -49,28 +46,6 @@ export interface ActiveRunState {
   text?: string;
   reasoning?: string;
   notes?: string[];
-}
-
-export interface ChatMessage {
-  id?: number | string;
-  _clientID?: string;
-  _serverID?: number;
-  _sendState?: string;
-  _sendError?: string;
-  _afterMaxServerID?: number;
-  role?: string;
-  content?: string;
-  channel_id?: string;
-  topic_id?: string;
-  reply_to_id?: number;
-  source?: string;
-  created_at?: string;
-  model?: string;
-  prompt_tokens?: number;
-  cached_tokens?: number;
-  completion_tokens?: number;
-  cost_usd?: number;
-  widgets?: ChatWidget[] | JsonValue;
 }
 
 export interface ConfirmedMessageEntry {
@@ -111,41 +86,21 @@ export interface StreamEntry {
   routingRevealed: boolean;
 }
 
-export interface StreamEntrySnapshot {
-  key: string;
-  lastSeq: number;
-  run: ActiveRunState;
-  text: string;
-  reasoning: string;
-  notes: string[];
-  userToggledWork: boolean | null;
+export interface StreamEntrySnapshot
+  extends Pick<
+    StreamEntry,
+    | 'key'
+    | 'lastSeq'
+    | 'run'
+    | 'text'
+    | 'reasoning'
+    | 'notes'
+    | 'userToggledWork'
+    | 'routingRevealed'
+  > {
   openToolIDs: string[];
-  routingRevealed: boolean;
   pureRouting: boolean;
   visible: boolean;
-}
-
-export interface ReconcileNode {
-  parentNode: object | null;
-  remove(): void;
-}
-
-export interface ReconcileContainer<NodeT extends ReconcileNode> {
-  children: ArrayLike<ReconcileNode | null | undefined>;
-  replaceChild(newNode: NodeT, oldNode: ReconcileNode): void;
-  insertBefore(newNode: NodeT, refNode: ReconcileNode | null): void;
-}
-
-export interface ReconcileEntry<NodeT> {
-  node: NodeT;
-  key: string;
-}
-
-export interface MessageRenderKeyOptions {
-  topicByID: ReadonlyMap<string, TopicRecord>;
-  isEventsFeed: boolean;
-  detailVisibility: string;
-  resolveTopicTone: (topicID: string) => number;
 }
 
 export type ToastLevel = 'info' | 'ok' | 'warn' | 'error';
@@ -179,13 +134,17 @@ export interface SSEEventDetail {
   payload?: SSEEventPayload;
 }
 
+export interface StreamRuntimeState {
+  lastStreamStatus: string;
+  lastSSESeq: number | null;
+  queuedCount: number;
+}
+
 export interface ChatStreamControllerDeps {
   signal?: AbortSignal | null;
   activeChannel: string;
-  isEventsFeed?: boolean;
   initialStreamStatus?: string;
   api?: StreamApiFn;
-  fetchFn?: typeof fetch;
   listenWindow?: boolean;
   getFocusedTopicID: () => string;
   getTopicByID?: () => ReadonlyMap<string, TopicRecord>;
@@ -200,12 +159,11 @@ export interface ChatStreamControllerDeps {
   onStatusChange?: (status: string, info: StreamStatusClassification) => void;
   onStreamsChange?: (streams: StreamEntrySnapshot[], queuedCount: number) => void;
   onToast?: (message: string, level?: ToastLevel) => void;
-  onSessionsSSE?: (type: string, payload: SSEEventPayload) => void;
   onSchedulesSSE?: (type: string, payload: SSEEventPayload) => void;
   onBriefingSSE?: (type: string, payload: SSEEventPayload) => void;
   onDismissPendingApproval?: (approvalID: string) => boolean;
   onApprovalCreated?: (approval: JsonObject) => void;
-  onMessageCreated?: (msg: import('../types').ChatMessage, seq: number) => void;
+  onMessageCreated?: (msg: ChatMessage, seq: number) => void;
   onMessageUpdated?: (patch: MessagePatchPayload) => boolean;
   onTopicsUpdated?: (topic?: TopicRecord | null) => void;
   onGrantUpdated?: () => void;

@@ -965,16 +965,12 @@ func TestBackgroundTurnsExcludeAndRejectHostTools(t *testing.T) {
 	}
 
 	// 2. End-to-end runAgentTurn: background event_digest omits host tools & host prompt sections; chat turn keeps them.
-	workCh, err := eng.Store().GetChannel("work")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := eng.runAgentTurn(t.Context(), eng.Config(), *workCh, "event_digest", "Produce briefing digest", "", turnOptions{TriggerSource: "event_digest"}); err != nil {
-		t.Fatalf("background runAgentTurn failed: %v", err)
-	}
 	genCh, err := eng.Store().GetChannel("general")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := eng.runAgentTurn(t.Context(), eng.Config(), *genCh, "event_digest", "Produce briefing digest", "", turnOptions{TriggerSource: "event_digest"}); err != nil {
+		t.Fatalf("background runAgentTurn failed: %v", err)
 	}
 	if err := eng.runAgentTurn(t.Context(), eng.Config(), *genCh, "chat", "Check host", cfg.Models.DefaultChat, turnOptions{TriggerSource: "web"}); err != nil {
 		t.Fatalf("interactive runAgentTurn failed: %v", err)

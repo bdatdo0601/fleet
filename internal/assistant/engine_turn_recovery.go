@@ -222,8 +222,8 @@ func (e *Engine) resolveInterruptedRound(
 			continue
 		}
 
-		// Unsafe tool cut off mid-execution: settle as interrupted without re-executing side effects.
-		interruptedOut := fmt.Sprintf(`{"error":"tool %s was interrupted by a daemon restart before completion and may have partially run"}`, tc.Function.Name)
+		// Unsafe tool cut off mid-execution: settle as outcome_unknown without re-executing side effects.
+		interruptedOut := fmt.Sprintf(`{"status":"outcome_unknown","error":"tool %s was interrupted by a daemon restart before completion and may have partially run"}`, tc.Function.Name)
 		if tc.Function.Name == "code_exec" {
 			interruptedOut = buildInterruptedCodeExecSummary(existingSteps, roundNum, cid)
 		}

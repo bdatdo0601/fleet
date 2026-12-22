@@ -19,19 +19,20 @@ import (
 )
 
 const (
-	MaxBodyBytes    = 32 * 1024
-	MaxSummaryRunes = 240
-	MaxContextBytes = 3500
-	MaxSyncBatch    = 50
+	MaxBodyBytes             = 32 * 1024
+	MaxSummaryRunes          = 240
+	MaxContextBytes          = 3500
+	MaxAssistantContextBytes = 6144
+	MaxSyncBatch             = 50
 )
 
 var (
 	// ValidKinds lists the supported memory categories.
-	ValidKinds = []string{"preference", "feedback", "project", "reference"}
+	ValidKinds = []string{"preference", "feedback", "project", "reference", "commitment", "person"}
 	// ValidTiers lists the supported memory injection tiers.
 	ValidTiers = []string{"always", "searchable"}
 	// ValidStatuses lists the lifecycle states of a memory row.
-	ValidStatuses = []string{"active", "archived", "superseded"}
+	ValidStatuses = []string{"active", "archived", "superseded", "suppressed"}
 
 	slugPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,79}$`)
 	errStoreClosed = newMemoryErr("memory store closed", 503)
@@ -146,6 +147,31 @@ CREATE TABLE IF NOT EXISTS curation_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_curation_jobs_status
   ON curation_jobs(status, updated_at ASC);
+
+CREATE TABLE IF NOT EXISTS memory_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_evidence (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  memory_id      INTEGER NOT NULL,
+  revision       INTEGER NOT NULL,
+  source_kind    TEXT NOT NULL,
+  channel_id     TEXT NOT NULL DEFAULT '',
+  topic_id       TEXT NOT NULL DEFAULT '',
+  session_id     TEXT NOT NULL DEFAULT '',
+  after_seq      INTEGER NOT NULL DEFAULT 0,
+  through_seq    INTEGER NOT NULL DEFAULT 0,
+  excerpt        TEXT NOT NULL DEFAULT '',
+  excerpt_sha256 TEXT NOT NULL DEFAULT '',
+  created_at     TEXT NOT NULL,
+  UNIQUE(memory_id, revision, source_kind, topic_id, session_id, after_seq, through_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_evidence_memory
+  ON memory_evidence(memory_id, revision DESC);
+CREATE INDEX IF NOT EXISTS idx_memory_evidence_topic
+  ON memory_evidence(topic_id, through_seq DESC);
 `
 
 // MemoryError is a caller-level error carrying an HTTP status code.
@@ -168,27 +194,28 @@ func newMemoryErr(msg string, status int) *MemoryError {
 
 // Item represents a stored memory entry.
 type Item struct {
-	ID           int64   `json:"id"`
-	Scope        string  `json:"scope"`
-	Key          string  `json:"key"`
-	Kind         string  `json:"kind"`
-	Tier         string  `json:"tier"`
-	Status       string  `json:"status"`
-	Summary      string  `json:"summary"`
-	Body         string  `json:"body"`
-	ContentHash  string  `json:"content_hash"`
-	Source       string  `json:"source"`
-	Locked       bool    `json:"locked"`
-	Device       string  `json:"device"`
-	Harness      string  `json:"harness"`
-	SessionID    string  `json:"session_id"`
-	OriginPath   string  `json:"origin_path,omitempty"`
-	SupersededBy string  `json:"superseded_by,omitempty"`
-	Revision     int     `json:"revision"`
-	CreatedAt    string  `json:"created_at"`
-	UpdatedAt    string  `json:"updated_at"`
-	SourceMtime  string  `json:"source_mtime,omitempty"`
-	Score        float64 `json:"score,omitempty"`
+	ID            int64   `json:"id"`
+	Scope         string  `json:"scope"`
+	Key           string  `json:"key"`
+	Kind          string  `json:"kind"`
+	Tier          string  `json:"tier"`
+	Status        string  `json:"status"`
+	Summary       string  `json:"summary"`
+	Body          string  `json:"body"`
+	ContentHash   string  `json:"content_hash"`
+	Source        string  `json:"source"`
+	Locked        bool    `json:"locked"`
+	Device        string  `json:"device"`
+	Harness       string  `json:"harness"`
+	SessionID     string  `json:"session_id"`
+	OriginPath    string  `json:"origin_path,omitempty"`
+	SupersededBy  string  `json:"superseded_by,omitempty"`
+	Revision      int     `json:"revision"`
+	EvidenceCount int     `json:"evidence_count,omitempty"`
+	CreatedAt     string  `json:"created_at"`
+	UpdatedAt     string  `json:"updated_at"`
+	SourceMtime   string  `json:"source_mtime,omitempty"`
+	Score         float64 `json:"score,omitempty"`
 }
 
 // Revision captures one historical version of a memory item.
@@ -263,23 +290,24 @@ type CurationJob struct {
 
 // UpsertParams holds fields for creating or updating a memory entry.
 type UpsertParams struct {
-	Scope         string `json:"scope"`
-	Key           string `json:"key"`
-	Kind          string `json:"kind"`
-	Tier          string `json:"tier"`
-	Status        string `json:"status,omitempty"`
-	Summary       string `json:"summary"`
-	Body          string `json:"body"`
-	Source        string `json:"source,omitempty"`
-	Locked        *bool  `json:"locked,omitempty"`
-	Device        string `json:"device,omitempty"`
-	Harness       string `json:"harness,omitempty"`
-	SessionID     string `json:"session_id,omitempty"`
-	OriginPath    string `json:"origin_path,omitempty"`
-	SupersededBy  string `json:"superseded_by,omitempty"`
-	SourceMtime   string `json:"source_mtime,omitempty"`
-	Reason        string `json:"reason,omitempty"`
-	EnqueueCurate *bool  `json:"enqueue_curate,omitempty"`
+	Scope            string `json:"scope"`
+	Key              string `json:"key"`
+	Kind             string `json:"kind"`
+	Tier             string `json:"tier"`
+	Status           string `json:"status,omitempty"`
+	Summary          string `json:"summary"`
+	Body             string `json:"body"`
+	Source           string `json:"source,omitempty"`
+	Locked           *bool  `json:"locked,omitempty"`
+	Device           string `json:"device,omitempty"`
+	Harness          string `json:"harness,omitempty"`
+	SessionID        string `json:"session_id,omitempty"`
+	OriginPath       string `json:"origin_path,omitempty"`
+	SupersededBy     string `json:"superseded_by,omitempty"`
+	SourceMtime      string `json:"source_mtime,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	EnqueueCurate    *bool  `json:"enqueue_curate,omitempty"`
+	ExpectedRevision *int   `json:"expected_revision,omitempty"`
 
 	// GuardProtected makes the upsert refuse to modify an existing item that is locked,
 	// human-authored, or tier=always. The server sets it for non-admin callers.
@@ -311,14 +339,15 @@ type SyncBatchResult struct {
 
 // SearchFilter filters List and Search queries.
 type SearchFilter struct {
-	Query           string
-	Scope           string
-	Scopes          []string
-	Kind            string
-	Tier            string
-	Status          string
-	IncludeArchived bool
-	Limit           int
+	Query             string
+	Scope             string
+	Scopes            []string
+	Kind              string
+	Tier              string
+	Status            string
+	IncludeArchived   bool
+	IncludeSuppressed bool
+	Limit             int
 }
 
 // ContextResult contains rendered SessionStart prompt memory and scope counts.
@@ -328,6 +357,7 @@ type ContextResult struct {
 	SearchableCount int      `json:"searchable_count"`
 	TotalCount      int      `json:"total_count"`
 	Rendered        string   `json:"rendered"`
+	ReadDisabled    bool     `json:"read_disabled,omitempty"`
 }
 
 // Stats summarizes memory entry counts, revisions, curation queue, and scopes.
@@ -335,12 +365,16 @@ type Stats struct {
 	Active           int      `json:"active"`
 	Archived         int      `json:"archived"`
 	Superseded       int      `json:"superseded"`
+	Suppressed       int      `json:"suppressed"`
 	AlwaysCount      int      `json:"always_count"`
 	SearchableCount  int      `json:"searchable_count"`
 	TotalRevisions   int      `json:"total_revisions"`
+	EvidenceCount    int      `json:"evidence_count"`
 	PendingProposals int      `json:"pending_proposals"`
 	PendingJobs      int      `json:"pending_jobs"`
 	FailedJobs       int      `json:"failed_jobs"`
+	Enabled          bool     `json:"enabled"`
+	AgentReadEnabled bool     `json:"agent_read_enabled"`
 	Scopes           []string `json:"scopes"`
 }
 
@@ -405,6 +439,12 @@ func migrateMemorySchema(db *sql.DB) error {
 		if _, err := db.Exec("ALTER TABLE curation_jobs ADD COLUMN claim_gen INTEGER NOT NULL DEFAULT 0"); err != nil {
 			return err
 		}
+	}
+	if _, err := db.Exec(`
+		INSERT OR IGNORE INTO memory_meta(key, value) VALUES
+			('memory_enabled', 'true'),
+			('agent_read_enabled', 'true')`); err != nil {
+		return err
 	}
 	return nil
 }
@@ -511,16 +551,16 @@ func NormalizeSlug(raw string, maxLen int) string {
 	return out
 }
 
-// NormalizeScope validates and canonicalizes global, repo:<slug>, or device:<slug>.
+// NormalizeScope validates and canonicalizes global, assistant, repo:<slug>, device:<slug>, channel:<slug>, or project:<slug>.
 func NormalizeScope(scope string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(scope))
 	if s == "" {
 		return "", newMemoryErr("scope is required", 400)
 	}
-	if s == "global" {
-		return "global", nil
+	if s == "global" || s == "assistant" {
+		return s, nil
 	}
-	for _, prefix := range []string{"repo:", "device:"} {
+	for _, prefix := range []string{"repo:", "device:", "channel:", "project:"} {
 		if after, ok := strings.CutPrefix(s, prefix); ok {
 			slug := strings.TrimSpace(after)
 			if !slugPattern.MatchString(slug) {
@@ -529,7 +569,7 @@ func NormalizeScope(scope string) (string, error) {
 			return prefix + slug, nil
 		}
 	}
-	return "", newMemoryErr("scope must be global, repo:<name>, or device:<name>", 400)
+	return "", newMemoryErr("scope must be global, assistant, repo:<name>, device:<name>, channel:<name>, or project:<name>", 400)
 }
 
 // NormalizeKey converts key into a normalized slug up to 80 chars.
@@ -652,15 +692,22 @@ func (s *Store) Stats() (Stats, error) {
 			COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'suppressed' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'active' AND tier = 'always' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'active' AND tier = 'searchable' THEN 1 ELSE 0 END), 0)
 		FROM memories`,
-	).Scan(&st.Active, &st.Archived, &st.Superseded, &st.AlwaysCount, &st.SearchableCount); err != nil {
+	).Scan(&st.Active, &st.Archived, &st.Superseded, &st.Suppressed, &st.AlwaysCount, &st.SearchableCount); err != nil {
 		return Stats{}, err
 	}
 	if err := db.QueryRow("SELECT COUNT(*) FROM memory_revisions").Scan(&st.TotalRevisions); err != nil {
 		return Stats{}, err
 	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM memory_evidence").Scan(&st.EvidenceCount); err != nil {
+		return Stats{}, err
+	}
+	pol := getPolicyLocked(db)
+	st.Enabled = pol.Enabled
+	st.AgentReadEnabled = pol.AgentReadEnabled
 	pending, failed, proposals, err := s.jobCountsLocked(db)
 	if err != nil {
 		return Stats{}, err

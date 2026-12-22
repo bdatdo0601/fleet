@@ -67,19 +67,22 @@ func BuildExtractionsRequestBody(cfg Config, state any, fields map[string]Extrac
 		if strings.TrimSpace(name) == "" {
 			continue
 		}
+		typ := cmp.Or(strings.ToLower(strings.TrimSpace(spec.Type)), "text")
 		entry := map[string]any{
-			"type": cmp.Or(strings.ToLower(strings.TrimSpace(spec.Type)), "text"),
+			"type": typ,
 		}
 		if inst := strings.TrimSpace(spec.Instructions); inst != "" {
 			entry["instructions"] = inst
 		}
-		if items := strings.ToLower(strings.TrimSpace(spec.Items)); items != "" {
-			entry["items"] = items
+		if typ == "list" {
+			if items := strings.ToLower(strings.TrimSpace(spec.Items)); items != "" {
+				entry["items"] = items
+			}
 		}
 		if unit := strings.TrimSpace(spec.Unit); unit != "" {
 			entry["unit"] = unit
 		}
-		if spec.Decimals > 0 {
+		if spec.Decimals > 0 && (typ == "number" || typ == "duration" || typ == "list") {
 			entry["decimals"] = spec.Decimals
 		}
 		if spec.NullThreshold > 0 {
@@ -89,11 +92,10 @@ func BuildExtractionsRequestBody(cfg Config, state any, fields map[string]Extrac
 	}
 	payload := map[string]any{
 		"model":  cfg.ExtractionModel,
-		"state":  state,
+		"state":  stringifyExtractionState(state),
 		"fields": normFields,
 	}
 	if strings.Contains(strings.ToLower(cfg.BaseURL), "openrouter.ai") {
-		payload["usage"] = map[string]any{"include": true}
 		prov := map[string]any{}
 		if cfg.ZDR {
 			prov["zdr"] = true
@@ -106,6 +108,20 @@ func BuildExtractionsRequestBody(cfg Config, state any, fields map[string]Extrac
 		}
 	}
 	return payload
+}
+
+func stringifyExtractionState(state any) string {
+	switch v := state.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	default:
+		if raw, err := json.Marshal(v); err == nil {
+			return string(raw)
+		}
+		return fmt.Sprint(v)
+	}
 }
 
 // ExtractFields evaluates structured extraction fields using OpenRouter's System-1 Extractions API (Clairic).

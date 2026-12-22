@@ -1,10 +1,10 @@
 import {
   getStringProp,
+  isJsonObject,
   isString,
   type JsonObject,
   type JsonValue,
   parseJsonValue,
-  readJsonObject,
 } from './decode';
 import type { PathsCatalog } from './types';
 
@@ -25,7 +25,6 @@ export {
   type BuiltReadReceipt,
   buildReadReceiptPayload,
   createReceiptAckState,
-  forgetDigestReadAck,
   type ReadReceiptInput,
   sendReadReceipt,
 } from './receipts';
@@ -58,7 +57,11 @@ function parseApiBody(status: number, text: string) {
   try {
     const parsed = parseJsonValue(text);
 
-    return { parsed, objData: readJsonObject(parsed), parseFailed: false } satisfies ParsedApiBody;
+    return {
+      parsed,
+      objData: isJsonObject(parsed) ? parsed : null,
+      parseFailed: false,
+    } satisfies ParsedApiBody;
   } catch {
     return { parsed: null, objData: null, parseFailed: true } satisfies ParsedApiBody;
   }
@@ -114,6 +117,46 @@ function resolveApiPayload(resp: Response, text: string, bodyState: ParsedApiBod
   return bodyState.parsed;
 }
 
+export async function parseApiResponse<T = JsonObject>(resp: Response) {
+  const text = await resp.text();
+  const bodyState = parseApiBody(resp.status, text);
+
+  if (!resp.ok) {
+    throw buildApiError(resp, text, bodyState);
+  }
+
+  // WARNING: JSON payload shape is governed by the backend endpoint contract for T.
+  return resolveApiPayload(resp, text, bodyState) as T;
+}
+
+export interface AbortScope {
+  signal: AbortSignal;
+  abort: () => void;
+  dispose: () => void;
+}
+
+export function createAbortScope(externalSig?: AbortSignal) {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+
+  if (externalSig) {
+    if (externalSig.aborted) {
+      controller.abort();
+    } else {
+      externalSig.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    abort: () => controller.abort(),
+    dispose: () => {
+      controller.abort();
+      externalSig?.removeEventListener('abort', onExternalAbort);
+    },
+  } satisfies AbortScope;
+}
+
 let pendingWrites = 0;
 
 export function hasPendingWrites() {
@@ -151,15 +194,8 @@ export async function api<T = JsonObject>(
 
   try {
     const resp = await fetch(path, fetchOpts);
-    const text = await resp.text();
-    const bodyState = parseApiBody(resp.status, text);
 
-    if (!resp.ok) {
-      throw buildApiError(resp, text, bodyState);
-    }
-
-    // WARNING: JSON payload shape is governed by the backend endpoint contract for T.
-    return resolveApiPayload(resp, text, bodyState) as T;
+    return await parseApiResponse<T>(resp);
   } finally {
     if (writing) {
       pendingWrites -= 1;

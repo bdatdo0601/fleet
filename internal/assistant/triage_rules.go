@@ -324,9 +324,6 @@ func isTriageRuleActive(r TriageRule, now time.Time) bool {
 
 func mergeTriageConstraint(c *TriageRuleConstraints, r TriageRule) {
 	c.MatchedRuleIDs = appendUniqueString(c.MatchedRuleIDs, r.ID)
-	if r.ActionParams.CannotMarkNoise {
-		c.CannotMarkNoise = true
-	}
 	if strings.EqualFold(r.ActionParams.MinUrgency, "action") {
 		c.MinUrgency = "action"
 	} else if c.MinUrgency == "" && r.ActionParams.MinUrgency != "" {
@@ -390,21 +387,10 @@ func EvaluateTriageRulesForPacketWithContext(
 			continue
 		}
 		matched := false
-		if r.Action == TriageRuleActionNoise {
-			allMatch := len(envs) > 0
-			for j := range envs {
-				if !matcher.Match(envs[j], &evs[j]) {
-					allMatch = false
-					break
-				}
-			}
-			matched = allMatch
-		} else {
-			for j := range envs {
-				if matcher.Match(envs[j], &evs[j]) {
-					matched = true
-					break
-				}
+		for j := range envs {
+			if matcher.Match(envs[j], &evs[j]) {
+				matched = true
+				break
 			}
 		}
 		if !matched {

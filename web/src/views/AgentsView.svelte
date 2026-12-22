@@ -13,15 +13,13 @@
   import {
     type AgentsTab,
     persistedAgentFilter,
-    subscribeAgentSessionsSSE,
   } from "../lib/agentsModals";
-  import { api, fetchPathsCatalog } from "../lib/api";
-import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
+  import { type AbortScope, api, createAbortScope } from "../lib/api";
+  import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
+  import { sessionsStore } from "../lib/stores/sessions.svelte";
   import type {
-    AgentSession,
     NavContext,
-    PathsCatalog,
     ProviderNode,
     ProviderProfile,
   } from "../lib/types";
@@ -52,11 +50,10 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   let repoFilter = $state(persistedAgentFilter.repo);
   let queryFilter = $state(persistedAgentFilter.query);
 
-  let sessions = $state<AgentSession[]>([]);
-  let pathsCatalog = $state<PathsCatalog>({ paths: [], repos: [], workspaces: {} });
-  let sessionsLoadedOnce = $state(false);
-  let loading = $state(true);
-  let loadError = $state("");
+  const sessions = $derived(sessionsStore.sessions);
+  const pathsCatalog = $derived(sessionsStore.pathsCatalog);
+  const loading = $derived(sessionsStore.loading);
+  const loadError = $derived(sessionsStore.loadError);
 
   let providersLoadedOnce = $state(false);
   let providersLoading = $state(false);
@@ -89,68 +86,21 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
     persistedAgentFilter.query = queryFilter;
   }
 
-  let sessionsSeq = 0;
   let providersSeq = 0;
-  let manualAbort: AbortController | null = null;
+  let manualScope: AbortScope | null = null;
 
   function nextManualSignal(base?: AbortSignal) {
-    manualAbort?.abort();
-    const ac = new AbortController();
-    manualAbort = ac;
+    manualScope?.dispose();
+    const scope = createAbortScope(base);
+    manualScope = scope;
 
-    if (base) {
-      if (base.aborted) {
-        ac.abort();
-      } else {
-        base.addEventListener("abort", () => ac.abort(), { once: true });
-      }
-    }
-
-    return ac.signal;
+    return scope.signal;
   }
 
   onDestroy(() => {
-    manualAbort?.abort();
-    manualAbort = null;
+    manualScope?.dispose();
+    manualScope = null;
   });
-
-  async function loadSessionsAndPaths(signal?: AbortSignal) {
-    const seq = ++sessionsSeq;
-    loading = !sessionsLoadedOnce;
-    loadError = "";
-
-    try {
-      const [res, cat] = await Promise.all([
-        api<{ sessions?: AgentSession[] }>("GET", "/v1/sessions?include_closed=true", undefined, {
-          signal,
-        }),
-        fetchPathsCatalog("", { signal }),
-      ]);
-
-      if (signal?.aborted || seq !== sessionsSeq) {
-        return false;
-      }
-
-      sessions = reconcileKeyedArray(sessions, res.sessions || [], (s) => s.session_id);
-      pathsCatalog = reconcileValue(pathsCatalog, cat);
-      loadError = "";
-      sessionsLoadedOnce = true;
-
-      return true;
-    } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted || seq !== sessionsSeq) {
-        return false;
-      }
-
-      loadError = err instanceof Error ? err.message : "Failed to load sessions";
-
-      return false;
-    } finally {
-      if (!signal?.aborted && seq === sessionsSeq) {
-        loading = false;
-      }
-    }
-  }
 
   function applyProvidersResult(provRes: { nodes?: ProviderNode[]; profiles?: ProviderProfile[] }) {
     providerNodes = reconcileKeyedArray(providerNodes, provRes.nodes || [], (n) => n.device);
@@ -194,14 +144,18 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
 
   async function refreshAll() {
     const signal = nextManualSignal(ctx?.signal ?? appStore.currentSignal);
-    await loadSessionsAndPaths(signal);
+    await sessionsStore.refresh({ includePaths: true, signal });
 
     if (tab === "nodes" && !signal.aborted) {
       await loadProviders(signal);
     }
   }
 
-  let lastSessionRefreshKey = "";
+  let prevRefreshKey = untrack(() => `${appStore.routeEpoch}:${appStore.refreshEpoch}`);
+
+  $effect(() => {
+    return sessionsStore.acquire({ includePaths: true });
+  });
 
   $effect(() => {
     const sr = effectiveSubRoute;
@@ -230,47 +184,25 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   $effect(() => {
     const activeTab = tab;
     const refreshKey = `${appStore.routeEpoch}:${appStore.refreshEpoch}`;
-    const ac = new AbortController();
-    const externalSig = ctx?.signal;
-    const onExternalAbort = () => ac.abort();
+    const scope = createAbortScope(ctx?.signal);
 
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-
-        return;
-      }
-
-      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    if (scope.signal.aborted) {
+      return scope.dispose;
     }
 
-    if (lastSessionRefreshKey !== refreshKey) {
-      void loadSessionsAndPaths(ac.signal).then((ok) => {
-        if (ok && !ac.signal.aborted) {
-          lastSessionRefreshKey = refreshKey;
-        }
+    if (prevRefreshKey !== refreshKey) {
+      prevRefreshKey = refreshKey;
+      untrack(() => {
+        void sessionsStore.refresh({ includePaths: true, silent: true, signal: scope.signal });
       });
     }
 
     if (activeTab === "nodes") {
-      void loadProviders(ac.signal);
+      void loadProviders(scope.signal);
     }
 
-    return () => {
-      ac.abort();
-      externalSig?.removeEventListener("abort", onExternalAbort);
-    };
+    return scope.dispose;
   });
-
-  $effect(() =>
-    subscribeAgentSessionsSSE({
-      getTab: () => tab,
-      getSessions: () => sessions,
-      setSessions: (next) => {
-        sessions = next;
-      },
-    })
-  );
 
   function switchTab(nextTab: AgentsTab, hash: string) {
     tab = nextTab;
@@ -363,10 +295,15 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
 
   {#if tab === "sessions"}
     <AgentSessionsTab
+      layout="page"
       {sessions}
+      sessionOwners={sessionsStore.owners}
+      deviceIPMap={sessionsStore.deviceIPMap}
       {pathsCatalog}
       {devices}
       {loading}
+      loadedOnce={sessionsStore.loadedOnce}
+      {loadError}
       {highlightWaiting}
       {viewMode}
       bind:showStale
@@ -502,12 +439,12 @@ import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   {:else if tab === "devices"}
     <DevicesView {ctx} embedded={true} />
   {:else if tab === "paths"}
-    <div
-      class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-accent-soft text-accent-text mb-3"
-    >
-      <span>Harness quotas and usage tiles are tracked on Overview.</span>
-      <a href="#overview" class="btn btn-sm">View Quotas →</a>
-    </div>
+    <AlertBanner variant="info" className="mb-3">
+      Harness quotas and usage tiles are tracked on Overview.
+      {#snippet actions()}
+        <a href="#overview" class="btn btn-sm">View Quotas →</a>
+      {/snippet}
+    </AlertBanner>
     <Section
       title="Known Directories & Repos"
       subtitle="Captured automatically from active sessions, spawns, and routing configs"

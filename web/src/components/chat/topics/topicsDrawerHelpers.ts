@@ -1,7 +1,9 @@
+import { getContext, setContext } from 'svelte';
 import {
   clampChatDrawerWidth,
   collectDrawerChannelChips,
   DEFAULT_CHAT_DRAWER_WIDTH,
+  type DrawerChannelChip,
   sortTopicsForDrawer,
   type TopicRecord,
 } from '../../../lib/chat/topics';
@@ -10,6 +12,56 @@ export type TopicPanel =
   | { kind: 'tools' }
   | { kind: 'actions' | 'rename' | 'move' | 'merge' | 'color'; topicId: string }
   | null;
+
+export interface TopicsDrawerContext {
+  readonly channel: string;
+  readonly topics: readonly TopicRecord[];
+  readonly writableChannels: readonly { id: string; title?: string }[];
+  readonly focusedTopicId: string;
+  readonly hasMultipleChannels: boolean;
+  readonly toneRevision: number;
+  readonly selectMode: boolean;
+  readonly selectedSet: ReadonlySet<string>;
+  readonly selectedTopics: readonly TopicRecord[];
+  readonly tidying: boolean;
+  readonly channelChips: readonly DrawerChannelChip[];
+  readonly effectiveChannelFilter: string;
+  readonly totalChipOngoing: number;
+  panel: TopicPanel;
+  draggingTopicId: string;
+  dropTargetTopicId: string;
+  filterText: string;
+  toggleSelect: (topicId: string) => void;
+  clearSelection: () => void;
+  toggleSelectMode: () => void;
+  selectChannel: (ch: string) => void;
+  readonly runTidyTopics: (() => Promise<void>) | undefined;
+  notifyToneChanged: (topicId: string, toneIndex: number | null) => void;
+  readonly onCreateTopic: (() => void) | undefined;
+  readonly onFocusTopic: ((topicId: string, topic: TopicRecord | null) => void) | undefined;
+  readonly onToggleStatus: ((topic: TopicRecord, nextStatus: string) => void) | undefined;
+  readonly onTogglePin: ((topic: TopicRecord) => void) | undefined;
+  readonly onStopTopic: ((topicId: string, topic: TopicRecord) => void) | undefined;
+  readonly onMergeTopic: ((source: TopicRecord, target: TopicRecord) => void) | undefined;
+  readonly onMergeTopicsBatch:
+    | ((sourceIDs: string[], targetID: string, title: string) => Promise<void> | void)
+    | undefined;
+  readonly onBatchStatus:
+    | ((topicIDs: string[], status: 'done' | 'archived') => Promise<void> | void)
+    | undefined;
+  readonly onMoveTopicChannel: ((topic: TopicRecord, targetChannel: string) => void) | undefined;
+  readonly onRenameTopic: ((topic: TopicRecord, nextTitle: string) => void) | undefined;
+}
+
+const TOPICS_DRAWER_CTX = Symbol('TopicsDrawerContext');
+
+export function setTopicsDrawerContext(ctx: TopicsDrawerContext) {
+  setContext(TOPICS_DRAWER_CTX, ctx);
+}
+
+export function getTopicsDrawerContext() {
+  return getContext<TopicsDrawerContext>(TOPICS_DRAWER_CTX);
+}
 
 export interface DrawerResizeControllerOptions {
   getWidth: () => number;
@@ -20,6 +72,13 @@ export interface DrawerResizeControllerOptions {
 
 export function createDrawerResizeController(opts: DrawerResizeControllerOptions) {
   let activeCleanup: (() => void) | null = null;
+  const currentVw = () => ('window' in globalThis ? window.innerWidth : 0);
+
+  const commitWidth = (target: number) => {
+    const next = clampChatDrawerWidth(target, currentVw());
+    opts.onWidthChange(next);
+    opts.onWidthCommit(next);
+  };
 
   const startPointerResize = (ev: PointerEvent) => {
     if (ev.button !== 0) {
@@ -31,9 +90,7 @@ export function createDrawerResizeController(opts: DrawerResizeControllerOptions
 
     const startX = ev.clientX;
     const startWidth = opts.getWidth();
-    const initialVw = 'window' in globalThis ? window.innerWidth : 0;
-    let latestWidth = clampChatDrawerWidth(startWidth, initialVw);
-
+    let latestWidth = clampChatDrawerWidth(startWidth, currentVw());
     const prevCursor = document.body.style.cursor;
     const prevSelect = document.body.style.userSelect;
     document.body.style.cursor = 'col-resize';
@@ -41,8 +98,7 @@ export function createDrawerResizeController(opts: DrawerResizeControllerOptions
     opts.onDraggingChange?.(true);
 
     const onMove = (moveEv: PointerEvent) => {
-      const vw = 'window' in globalThis ? window.innerWidth : 0;
-      latestWidth = clampChatDrawerWidth(startWidth + (startX - moveEv.clientX), vw);
+      latestWidth = clampChatDrawerWidth(startWidth + (startX - moveEv.clientX), currentVw());
       opts.onWidthChange(latestWidth);
     };
 
@@ -70,42 +126,23 @@ export function createDrawerResizeController(opts: DrawerResizeControllerOptions
     window.addEventListener('pointercancel', finish);
   };
 
-  const resetWidth = () => {
-    const vw = 'window' in globalThis ? window.innerWidth : 0;
-    const next = clampChatDrawerWidth(DEFAULT_CHAT_DRAWER_WIDTH, vw);
-    opts.onWidthChange(next);
-    opts.onWidthCommit(next);
-  };
+  const resetWidth = () => commitWidth(DEFAULT_CHAT_DRAWER_WIDTH);
 
   const handleResizeKeydown = (ev: KeyboardEvent) => {
     if (ev.key === 'Home') {
       ev.preventDefault();
       resetWidth();
-
-      return;
+    } else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      commitWidth(opts.getWidth() + (ev.key === 'ArrowLeft' ? 20 : -20));
     }
-
-    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') {
-      return;
-    }
-
-    ev.preventDefault();
-    const vw = 'window' in globalThis ? window.innerWidth : 0;
-    const delta = ev.key === 'ArrowLeft' ? 20 : -20;
-    const next = clampChatDrawerWidth(opts.getWidth() + delta, vw);
-    opts.onWidthChange(next);
-    opts.onWidthCommit(next);
-  };
-
-  const destroy = () => {
-    activeCleanup?.();
   };
 
   return {
     startPointerResize,
     handleResizeKeydown,
     resetWidth,
-    destroy,
+    destroy: () => activeCleanup?.(),
   };
 }
 
@@ -136,17 +173,13 @@ export function filterDrawerTopics(
 }
 
 export function computeTopicsTabDotClass(ongoingTopics: readonly TopicRecord[]) {
-  const hasNeeds = ongoingTopics.some((t) => t.attention_state === 'needs_user');
-
-  const hasRunning = ongoingTopics.some(
-    (t) => t.attention_state === 'running' || t.attention_state === 'queued'
-  );
-
-  if (hasNeeds) {
+  if (ongoingTopics.some((t) => t.attention_state === 'needs_user')) {
     return 'topic-dot topic-dot-needs';
   }
 
-  if (hasRunning) {
+  if (
+    ongoingTopics.some((t) => t.attention_state === 'running' || t.attention_state === 'queued')
+  ) {
     return 'topic-dot topic-dot-running';
   }
 
@@ -154,23 +187,21 @@ export function computeTopicsTabDotClass(ongoingTopics: readonly TopicRecord[]) 
 }
 
 export function computeBriefingTabDotClass(count: number, actionCount: number) {
-  if (actionCount > 0) {
-    return 'topic-dot topic-dot-needs';
-  }
-
-  return count > 0 ? 'topic-dot topic-dot-open' : 'hidden';
+  return actionCount > 0
+    ? 'topic-dot topic-dot-needs'
+    : count > 0
+      ? 'topic-dot topic-dot-open'
+      : 'hidden';
 }
 
 export function computeSessionsTabDotClass(tone: 'none' | 'open' | 'running' | 'needs') {
-  if (tone === 'needs') {
-    return 'topic-dot topic-dot-needs';
-  }
-
-  if (tone === 'running') {
-    return 'topic-dot topic-dot-running';
-  }
-
-  return tone === 'open' ? 'topic-dot topic-dot-open' : 'hidden';
+  return tone === 'needs'
+    ? 'topic-dot topic-dot-needs'
+    : tone === 'running'
+      ? 'topic-dot topic-dot-running'
+      : tone === 'open'
+        ? 'topic-dot topic-dot-open'
+        : 'hidden';
 }
 
 export function computeTopicsDrawerState(
@@ -196,11 +227,11 @@ export function computeTopicsDrawerState(
         ? 'Topics · All channels'
         : `Topics · #${channel}`;
 
-  const filteredTopics = filterDrawerTopics(topics, effectiveChannelFilter, filterText);
   const sortedAllTopics = sortTopicsForDrawer(topics);
-  const sortedFilteredTopics = sortTopicsForDrawer(filteredTopics);
-  const ongoingTopicsCount = sortedAllTopics.ongoing.length;
-  const topicsTabDotClass = computeTopicsTabDotClass(sortedAllTopics.ongoing);
+
+  const sortedFilteredTopics = sortTopicsForDrawer(
+    filterDrawerTopics(topics, effectiveChannelFilter, filterText)
+  );
 
   return {
     channelChips,
@@ -209,17 +240,9 @@ export function computeTopicsDrawerState(
     totalChipOngoing,
     headerTitle,
     sortedFilteredTopics,
-    ongoingTopicsCount,
-    topicsTabDotClass,
+    ongoingTopicsCount: sortedAllTopics.ongoing.length,
+    topicsTabDotClass: computeTopicsTabDotClass(sortedAllTopics.ongoing),
   };
-}
-
-function pickHiddenTopicsTab(hasBriefing: boolean, hasSessions: boolean) {
-  if (hasBriefing) {
-    return 'briefing' as const;
-  }
-
-  return hasSessions ? ('sessions' as const) : ('topics' as const);
 }
 
 export function resolveDrawerEffectiveTab(
@@ -247,9 +270,9 @@ export function resolveDrawerEffectiveTab(
     return 'topics' as const;
   }
 
-  return hideTopicsTab
-    ? pickHiddenTopicsTab(hasBriefing, hasSessions)
-    : hasBriefing
-      ? ('briefing' as const)
-      : ('topics' as const);
+  if (hasBriefing) {
+    return 'briefing' as const;
+  }
+
+  return hideTopicsTab && hasSessions ? ('sessions' as const) : ('topics' as const);
 }

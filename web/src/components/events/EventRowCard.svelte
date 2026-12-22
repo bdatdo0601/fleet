@@ -11,11 +11,13 @@
     formatEventFullTime,
     formatEventShortTime,
   } from "../../lib/eventsStream";
-  import { appStore } from "../../lib/stores/app.svelte";
   import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
   import type { FleetEvent } from "../../lib/types";
+  import { CODE_PRE_CLS } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
+  import CopyButton from "../CopyButton.svelte";
   import SvgIcon from "../SvgIcon.svelte";
+  import TrustScopePicker from "../ui/TrustScopePicker.svelte";
   import EventTraceTimeline from "./EventTraceTimeline.svelte";
 
   export interface EventEscalationResult {
@@ -72,10 +74,7 @@
       return filtered;
     }
 
-    return [
-      { id: "general", title: "#general" },
-      { id: "work", title: "#work" },
-    ];
+    return [{ id: "general", title: "#general" }];
   });
 
   const defaultChannel = $derived.by(() => {
@@ -289,17 +288,11 @@
             />
           {/if}
         </div>
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost h-6 min-h-6 px-2 text-[11px] font-mono"
-          aria-label="Copy event JSON"
-          onclick={(ev) => {
-            ev.stopPropagation();
-            void appStore.copyText(JSON.stringify(event, null, 2));
-          }}
-        >
-          Copy
-        </button>
+        <CopyButton
+          text={JSON.stringify(event, null, 2)}
+          label="Copy"
+          className="btn btn-sm btn-ghost h-6 min-h-6 px-2 text-[11px] font-mono"
+        />
       </div>
 
       {#if event.summary && event.summary !== event.title}
@@ -319,7 +312,7 @@
           <summary class="cursor-pointer select-none text-text-soft hover:text-text">
             Payload
           </summary>
-          <pre class="mt-1.5 mb-0 p-2.5 rounded-[8px] border border-border-subtle bg-code-bg font-mono text-[11.5px] leading-[1.4] overflow-x-auto max-h-[260px] overflow-y-auto">{payloadJson}</pre>
+          <pre class={`${CODE_PRE_CLS} mt-1.5 text-[11.5px] leading-[1.4] max-h-[260px]`}>{payloadJson}</pre>
         </details>
       {/if}
 
@@ -388,35 +381,16 @@
       </div>
 
       {#if canManageTrust && onSetTrust && trustPickerOpen && hasActor}
-        <div class="mt-0.5 px-3 py-2 border border-border-subtle rounded-[10px] bg-surface flex flex-wrap items-center gap-2 text-xs">
-          <span class="text-text-soft">Apply {nextTrustLabel.toLowerCase()} rule:</span>
-          <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            disabled={busy}
-            onclick={() => void submitTrust("actor")}
-          >
-            {nextTrustLabel} actor ({event.actor})
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            disabled={busy}
-            onclick={() => void submitTrust("category")}
-          >
-            {nextTrustLabel} all {event.source || "fleet"} · {event.type}
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            disabled={busy}
-            onclick={() => {
-              trustPickerOpen = false;
-            }}
-          >
-            Cancel
-          </button>
-        </div>
+        <TrustScopePicker
+          promptText={`Apply ${nextTrustLabel.toLowerCase()} rule:`}
+          actorLabel={`${nextTrustLabel} actor (${event.actor})`}
+          categoryLabel={`${nextTrustLabel} all ${event.source || "fleet"} · ${event.type}`}
+          {busy}
+          onSelect={submitTrust}
+          onCancel={() => {
+            trustPickerOpen = false;
+          }}
+        />
       {/if}
 
       {#if traceOpen}

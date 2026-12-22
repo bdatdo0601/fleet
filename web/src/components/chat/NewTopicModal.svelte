@@ -17,6 +17,7 @@
   let { channelChoices, defaultChannel, onCreated }: Props = $props();
   let selectedChannel = $state("");
   let title = $state("");
+  let incognito = $state(false);
   let creating = $state(false);
 
   $effect(() => {
@@ -31,10 +32,14 @@
     creating = true;
 
     try {
-      const res = await api<{ topic?: { id?: string } }>("POST", "/v1/assistant/topics", {
+      const base = {
         channel: targetCh,
         title: title.trim(),
-      });
+      };
+
+      const payload = incognito ? { ...base, incognito: true } : base;
+
+      const res = await api<{ topic?: { id?: string } }>("POST", "/v1/assistant/topics", payload);
 
       appStore.closeModal();
       await onCreated?.(targetCh, res?.topic?.id || "");
@@ -61,6 +66,14 @@
       <input {id} type="text" placeholder="e.g. TLS cert renewal" bind:value={title} />
     {/snippet}
   </Field>
+  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+    <input
+      type="checkbox"
+      class="w-[16px] h-[16px] accent-accent cursor-pointer"
+      bind:checked={incognito}
+    />
+    <span>Incognito (immutable — excluded from memory extraction &amp; cross-topic recall)</span>
+  </label>
   <div class="flex flex-wrap items-center gap-1.5 justify-end">
     <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>
     <button type="submit" class="btn btn-primary" disabled={creating}>Create &amp; Focus</button>

@@ -1,15 +1,17 @@
 <script lang="ts">
   import { api, formatBytes } from '../../lib/api';
   import {
-    formatCpuPct,
     formatUptime,
-    type MachineInsight,
     type MachineSampleAction,
     type MachineTelemetryDashboard,
     type MachineWindow,
   } from '../../lib/machineTelemetry';
   import { appStore } from '../../lib/stores/app.svelte';
-  import type { BadgeVariant } from '../../lib/types';
+  import {
+    formatPct,
+    insightVariant,
+    TELEMETRY_WINDOW_OPTIONS,
+  } from '../../lib/telemetry';
   import {
     TABLE_CLS,
     TABLE_TD_CLS,
@@ -26,6 +28,7 @@
   import FilterChips from '../ui/FilterChips.svelte';
   import MachineProcessTable from './MachineProcessTable.svelte';
   import MachineTimelineChart from './MachineTimelineChart.svelte';
+  import TelemetryStatCard from './TelemetryStatCard.svelte';
 
   interface Props {
     dashboard: MachineTelemetryDashboard;
@@ -45,14 +48,6 @@
     onReload,
   }: Props = $props();
 
-  const windowItems: readonly { id: MachineWindow; label: string }[] = [
-    { id: '1h', label: '1h' },
-    { id: '6h', label: '6h' },
-    { id: '24h', label: '24h' },
-    { id: '7d', label: '7d' },
-    { id: '30d', label: '30d' },
-  ];
-
   let sampling = $state(false);
 
   const activeDevice = $derived(selectedDevice || dashboard.selected_device || 'all');
@@ -68,18 +63,6 @@
   });
 
   const sum = $derived(dashboard.summary);
-
-  function insightVariant(severity: MachineInsight['severity']) {
-    if (severity === 'danger') {
-      return 'danger' satisfies BadgeVariant;
-    }
-
-    if (severity === 'warn') {
-      return 'warn' satisfies BadgeVariant;
-    }
-
-    return 'info' satisfies BadgeVariant;
-  }
 
   async function sampleMachinesNow() {
     sampling = true;
@@ -106,7 +89,12 @@
 
 <Card as="section" className="mb-4">
   <div class="flex flex-wrap items-center justify-between gap-2">
-    <FilterChips items={windowItems} active={win} ariaLabel="Machine window" onSelect={onSelectWindow} />
+    <FilterChips
+      items={TELEMETRY_WINDOW_OPTIONS}
+      active={win}
+      ariaLabel="Machine window"
+      onSelect={onSelectWindow}
+    />
     <div class="flex flex-wrap items-center gap-2">
       <button type="button" class="btn btn-sm" disabled={sampling} onclick={() => void sampleMachinesNow()}>
         {sampling ? 'Sampling…' : 'Sample Machines Now'}
@@ -116,57 +104,50 @@
 </Card>
 
 <div class="mb-4 grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3">
-  <Card className="border-l-[3px] border-l-info-text">
-    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Reporting Hosts</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
-      {sum.reporting_count} / {sum.machine_count}
-    </div>
-    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
-      {sum.online_count} online · {sum.total_fleet_binaries} binaries
-    </div>
-  </Card>
+  <TelemetryStatCard
+    label="Reporting Hosts"
+    value={`${sum.reporting_count} / ${sum.machine_count}`}
+    detail={`${sum.online_count} online · ${sum.total_fleet_binaries} binaries`}
+    accentClass="border-l-[3px] border-l-info-text"
+  />
 
-  <Card>
-    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Fleet RSS Footprint</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
-      {formatBytes(sum.total_fleet_rss_bytes)}
-    </div>
-    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
-      avg {formatCpuPct(sum.avg_fleet_cpu_host_pct)} host CPU
+  <TelemetryStatCard label="Fleet RSS Footprint" value={formatBytes(sum.total_fleet_rss_bytes)}>
+    {#snippet detailContent()}
+      avg {formatPct(sum.avg_fleet_cpu_host_pct)} host CPU
       {#if sum.hottest_mem_device}
         · top {sum.hottest_mem_device}
       {/if}
-    </div>
-  </Card>
+    {/snippet}
+  </TelemetryStatCard>
 
-  <Card>
-    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Browser RSS Footprint</div>
-    <div class="mt-1 font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">
-      {formatBytes(sum.total_browser_rss_bytes)}
-    </div>
-    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
-      {sum.total_browser_processes} browser process(es)
-    </div>
-  </Card>
+  <TelemetryStatCard
+    label="Browser RSS Footprint"
+    value={formatBytes(sum.total_browser_rss_bytes)}
+    detail={`${sum.total_browser_processes} browser process(es)`}
+  />
 
-  <Card className={sum.total_orphan_processes > 0 ? 'border-l-[3px] border-l-danger-text' : 'border-l-[3px] border-l-ok-text'}>
-    <div class="text-[11px] font-semibold uppercase tracking-[0.04em] text-text-soft">Fleet Processes &amp; Orphans</div>
-    <div class="mt-1 flex items-center gap-2">
-      <span class="font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">{sum.total_fleet_processes}</span>
-      {#if sum.total_orphan_processes > 0}
-        <Badge text={`${sum.total_orphan_processes} orphan`} variant="danger" />
-      {:else}
-        <Badge text="0 orphan" variant="ok" />
-      {/if}
-    </div>
-    <div class="mt-2 text-[11.5px] tabular-nums text-text-soft">
+  <TelemetryStatCard
+    label="Fleet Processes & Orphans"
+    accentClass={sum.total_orphan_processes > 0 ? 'border-l-[3px] border-l-danger-text' : 'border-l-[3px] border-l-ok-text'}
+  >
+    {#snippet valueContent()}
+      <div class="mt-1 flex items-center gap-2">
+        <span class="font-mono text-[24px] font-bold tracking-[-0.02em] tabular-nums text-text">{sum.total_fleet_processes}</span>
+        {#if sum.total_orphan_processes > 0}
+          <Badge text={`${sum.total_orphan_processes} orphan`} variant="danger" />
+        {:else}
+          <Badge text="0 orphan" variant="ok" />
+        {/if}
+      </div>
+    {/snippet}
+    {#snippet detailContent()}
       {#if sum.hottest_cpu_device}
         hottest CPU {sum.hottest_cpu_device}
       {:else}
-        total core CPU {formatCpuPct(sum.total_fleet_cpu_pct)}
+        total core CPU {formatPct(sum.total_fleet_cpu_pct)}
       {/if}
-    </div>
-  </Card>
+    {/snippet}
+  </TelemetryStatCard>
 </div>
 
 {#if dashboard.insights.length > 0}
@@ -232,9 +213,9 @@
               </td>
               <td data-label="CPU" class={TABLE_TD_CLS}>
                 {#if lat}
-                  <div class="font-mono">{formatCpuPct(lat.host_cpu_pct)} host · {formatCpuPct(lat.fleet_cpu_host_pct)} fleet</div>
+                  <div class="font-mono">{formatPct(lat.host_cpu_pct)} host · {formatPct(lat.fleet_cpu_host_pct)} fleet</div>
                   <div class="text-[11px] text-text-soft">
-                    {lat.cpu_cores} cores · peak {formatCpuPct(m.window.peak_host_cpu_pct)}
+                    {lat.cpu_cores} cores · peak {formatPct(m.window.peak_host_cpu_pct)}
                   </div>
                 {:else}
                   <span class="text-text-soft">—</span>
@@ -242,9 +223,9 @@
               </td>
               <td data-label="RAM" class={TABLE_TD_CLS}>
                 {#if lat}
-                  <div class="font-mono">{formatCpuPct(lat.mem_used_pct)} ({formatBytes(lat.mem_used_bytes)})</div>
+                  <div class="font-mono">{formatPct(lat.mem_used_pct)} ({formatBytes(lat.mem_used_bytes)})</div>
                   <div class="text-[11px] text-text-soft">
-                    swap {formatBytes(lat.swap_used_bytes)} · peak {formatCpuPct(m.window.peak_mem_used_pct)}
+                    swap {formatBytes(lat.swap_used_bytes)} · peak {formatPct(m.window.peak_mem_used_pct)}
                   </div>
                 {:else}
                   <span class="text-text-soft">—</span>
@@ -252,7 +233,7 @@
               </td>
               <td data-label="Fleet RSS" class={TABLE_TD_CLS}>
                 {#if lat}
-                  <div class="font-mono">{formatBytes(lat.fleet_rss_bytes)} ({formatCpuPct(lat.fleet_mem_pct)})</div>
+                  <div class="font-mono">{formatBytes(lat.fleet_rss_bytes)} ({formatPct(lat.fleet_mem_pct)})</div>
                   <div class="text-[11px] text-text-soft">browser {formatBytes(lat.browser_rss_bytes)}</div>
                 {:else}
                   <span class="text-text-soft">—</span>
@@ -260,7 +241,7 @@
               </td>
               <td data-label="Disk / Uptime" class={TABLE_TD_CLS}>
                 {#if lat}
-                  <div class="font-mono">{formatCpuPct(lat.disk_used_pct)} disk · load {lat.load_1.toFixed(2)}</div>
+                  <div class="font-mono">{formatPct(lat.disk_used_pct)} disk · load {lat.load_1.toFixed(2)}</div>
                   <div class="text-[11px] text-text-soft">up {formatUptime(lat.uptime_seconds)}</div>
                 {:else}
                   <span class="text-text-soft">—</span>

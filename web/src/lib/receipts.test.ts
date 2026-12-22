@@ -1,49 +1,44 @@
 import { HttpResponse, http } from 'msw';
 import { describe, expect, it } from 'vitest';
 import { setupFleetTestServer, testServer } from '../test-server.test-utils';
-import {
-  buildReadReceiptPayload,
-  createReceiptAckState,
-  forgetDigestReadAck,
-  sendReadReceipt,
-} from './receipts';
+import { buildReadReceiptPayload, createReceiptAckState, sendReadReceipt } from './receipts';
 
 setupFleetTestServer();
 
-describe('read receipt digest helpers', () => {
-  it('deduplicates digestIDs and tracks ack state', () => {
+describe('read receipt helpers', () => {
+  it('deduplicates approvalIDs and tracks ack state', () => {
     const state = createReceiptAckState();
 
     const first = buildReadReceiptPayload(
       {
         source: 'web',
-        digestIDs: ['dg-1', ' dg-1 ', 'dg-2', ''],
+        approvalIDs: ['ap-1', ' ap-1 ', 'ap-2', ''],
       },
       state
     );
 
     expect(first?.payload).toEqual({
       source: 'web',
-      digest_ids: ['dg-1', 'dg-2'],
+      approval_ids: ['ap-1', 'ap-2'],
     });
-    expect(first?.newDigests).toEqual(['dg-1', 'dg-2']);
+    expect(first?.newAprs).toEqual(['ap-1', 'ap-2']);
 
-    state.digestIDs.add('dg-1');
+    state.approvalIDs.add('ap-1');
 
     const second = buildReadReceiptPayload(
       {
-        digestIDs: ['dg-1', 'dg-2'],
+        approvalIDs: ['ap-1', 'ap-2'],
       },
       state
     );
 
-    expect(second?.payload.digest_ids).toEqual(['dg-2']);
+    expect(second?.payload.approval_ids).toEqual(['ap-2']);
 
-    state.digestIDs.add('dg-2');
-    expect(buildReadReceiptPayload({ digestIDs: ['dg-1', 'dg-2'] }, state)).toBeNull();
+    state.approvalIDs.add('ap-2');
+    expect(buildReadReceiptPayload({ approvalIDs: ['ap-1', 'ap-2'] }, state)).toBeNull();
   });
 
-  it('forgetDigestReadAck allows re-sending a receipt after marking unread', async () => {
+  it('sends each approval receipt once and skips duplicates', async () => {
     const sentPayloads: string[] = [];
 
     testServer.use(
@@ -54,18 +49,9 @@ describe('read receipt digest helpers', () => {
       })
     );
 
-    const id = 'dg-forget-test';
-    const firstSent = await sendReadReceipt({ digestIDs: [id] }, true);
-    expect(firstSent).toBe(true);
-
-    const dupSent = await sendReadReceipt({ digestIDs: [id] }, true);
-    expect(dupSent).toBe(false);
+    const id = 'ap-send-once-test';
+    expect(await sendReadReceipt({ approvalIDs: [id] }, true)).toBe(true);
+    expect(await sendReadReceipt({ approvalIDs: [id] }, true)).toBe(false);
     expect(sentPayloads).toHaveLength(1);
-
-    forgetDigestReadAck(id);
-
-    const reSent = await sendReadReceipt({ digestIDs: [id] }, true);
-    expect(reSent).toBe(true);
-    expect(sentPayloads).toHaveLength(2);
   });
 });

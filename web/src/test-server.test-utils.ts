@@ -2,6 +2,7 @@ import { HttpResponse, http } from 'msw';
 import { setupServer } from 'msw/node';
 import { afterAll, afterEach, beforeAll } from 'vitest';
 import { type JsonObject, parseJsonObject } from './lib/decode';
+import { sessionsStore } from './lib/stores/sessions.svelte';
 import { createBriefingTestHandlers } from './test-assistant-handlers.test-utils';
 
 export function buildOverviewPayload(isAdmin = true) {
@@ -54,6 +55,7 @@ export function createDefaultHandlers() {
   return [
     http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
     http.get('/v1/sessions', () => HttpResponse.json({ sessions: [], nodes: [], profiles: [] })),
+    http.get('/v1/assistant/session-owners', () => HttpResponse.json({ owners: {} })),
     http.get('/v1/providers', () => HttpResponse.json({ nodes: [], profiles: [] })),
     http.get('/v1/agents/config', () =>
       HttpResponse.json({ default_devices: [], default_strategy: 'least_loaded', devices: {} })
@@ -150,6 +152,14 @@ export function createDefaultHandlers() {
       HttpResponse.json({ messages: [], topics: [], has_more: false })
     ),
     http.get('/v1/assistant/topics', () => HttpResponse.json({ topics: [] })),
+    http.get('/v1/assistant/roles', () => HttpResponse.json({ roles: [] })),
+    http.get('/v1/assistant/compactions', () => HttpResponse.json({ compactions: [] })),
+    http.get('/v1/assistant/memory/extractions', () =>
+      HttpResponse.json({ extractions: [], pending: 0 })
+    ),
+    http.get('/v1/memory/policy', () =>
+      HttpResponse.json({ enabled: true, agent_read_enabled: true })
+    ),
     http.post('/v1/assistant/topics/merge', () =>
       HttpResponse.json({
         topic: { id: 'top-merged', title: 'Merged', slug: 'merged' },
@@ -412,6 +422,7 @@ export function setupFleetTestServer() {
   });
 
   afterEach(() => {
+    sessionsStore.reset();
     testServer.resetHandlers();
   });
 

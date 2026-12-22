@@ -50,8 +50,9 @@ func (h *ListenerHub) emitReactionSpawn(
 			Name:      msg.ChannelName,
 		})
 	}
-	if msg.AuthorName == "" && msg.Message.User != "" {
-		msg.AuthorName = h.resolver.ResolveUserName(ctx, rt, msg.Message.User, msg.Message.Username)
+	fallbackAuthor := slackMessageFallbackAuthor(msg.Message.Username, msg.Message.BotProfile)
+	if msg.AuthorName == "" {
+		msg.AuthorName = h.resolver.ResolveUserName(ctx, rt, msg.Message.User, fallbackAuthor)
 	} else if msg.Message.User != "" && msg.AuthorName != "" && h.store != nil {
 		_ = h.store.UpsertSlackUser(CachedSlackUser{
 			Account:     acctID,
@@ -59,9 +60,13 @@ func (h *ListenerHub) emitReactionSpawn(
 			DisplayName: msg.AuthorName,
 		})
 	}
-	msg.Message.Text = h.resolver.ResolveTextMentions(ctx, rt, msg.Message.Text)
+	msg.Message.Text = h.resolver.ResolveTextMentions(ctx, rt, msg.Message.RenderedText())
+	msg.Message.Attachments = nil
+	msg.Message.Blocks = nil
 	if msg.Parent != nil {
-		msg.Parent.Text = h.resolver.ResolveTextMentions(ctx, rt, msg.Parent.Text)
+		msg.Parent.Text = h.resolver.ResolveTextMentions(ctx, rt, msg.Parent.RenderedText())
+		msg.Parent.Attachments = nil
+		msg.Parent.Blocks = nil
 	}
 	msg.Permalink = cmp.Or(msg.Permalink, MessagePermalink(rt.AccountMeta, chID, msgTS, msg.Message.ThreadTS))
 	chURL := ChannelURL(rt.AccountMeta, chID)

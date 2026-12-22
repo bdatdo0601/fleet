@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { relTime } from "../../../lib/chat/format";
   import {
     formatAskAboutJobPrompt,
     formatFutureRelTime,
@@ -8,6 +7,7 @@
     type NormalizedScheduleItem,
     scheduleDotClass,
   } from "../../../lib/chat/schedules";
+  import { relTime } from "../../../lib/format";
   import Badge from "../../Badge.svelte";
 
   interface Props {
@@ -44,13 +44,17 @@
     onDeleteWatch,
   }: Props = $props();
 
-  function buildMetaParts() {
+  const nextInfo = $derived(
+    item.enabled
+      ? formatNextRun(item.next_run_at, nowMs)
+      : { primary: "Paused", countdown: "", overdue: false, exact: "" },
+  );
+
+  const metaParts = $derived.by(() => {
     const parts: string[] = [];
 
     if (item.run_count > 0) {
-      parts.push(
-        item.max_runs > 0 ? `Runs ${item.run_count}/${item.max_runs}` : `Ran ${item.run_count}x`,
-      );
+      parts.push(item.max_runs > 0 ? `Runs ${item.run_count}/${item.max_runs}` : `Ran ${item.run_count}x`);
     } else if (item.max_runs > 0) {
       parts.push(`Max ${item.max_runs} runs`);
     }
@@ -63,24 +67,31 @@
       parts.push(`Expires ${formatFutureRelTime(item.expires_at, nowMs)}`);
     }
 
-    if (item.model) {
-      const short = String(item.model).split("/").pop();
+    const shortModel = item.model ? item.model.split("/").pop() : "";
 
-      if (short) {
-        parts.push(short);
-      }
+    if (shortModel) {
+      parts.push(shortModel);
     }
 
     return parts;
-  }
+  });
 
-  const nextInfo = $derived(
-    item.enabled
-      ? formatNextRun(item.next_run_at, nowMs)
-      : { primary: "Paused", countdown: "", overdue: false, exact: "" },
+  const canRunNow = $derived(
+    hasRunNow && (item.kind === "timer" || (item.kind === "builtin" && item.id === "builtin:topic_lifecycle")),
   );
 
-  const metaParts = $derived(buildMetaParts());
+  const showActions = $derived(
+    item.kind === "timer" ||
+      item.kind === "watch" ||
+      Boolean(onPrefillChat) ||
+      (item.kind === "builtin" && (Boolean(onOpenSettings) || canRunNow)),
+  );
+
+  const navHash = $derived(
+    item.topic_id
+      ? `#chat/${encodeURIComponent(item.channel_id)}?topic=${encodeURIComponent(item.topic_id)}`
+      : `#chat/${encodeURIComponent(item.channel_id)}`,
+  );
 </script>
 
 <article
@@ -100,11 +111,6 @@
       <span class="text-xs text-text-soft">
         {item.enabled ? "Listening" : item.status === "completed" ? "Completed" : "Inactive"}
       </span>
-      {#if item.match_query}
-        <code class="font-mono text-[11px] px-[6px] py-[1px] rounded-[5px] bg-surface-alt border border-border-subtle text-text-muted">
-          {item.match_query}
-        </code>
-      {/if}
     </div>
   {:else if item.enabled}
     <div class="flex items-center flex-wrap gap-[6px] text-[12.5px]" title={nextInfo.exact || undefined}>
@@ -117,11 +123,7 @@
   {:else}
     <div class="flex items-center flex-wrap gap-[6px] text-[12.5px]">
       <span class="text-xs text-text-soft">
-        {item.status === "expired"
-          ? "Expired"
-          : item.status === "completed"
-            ? "Completed"
-            : "Paused"}
+        {item.status === "expired" ? "Expired" : item.status === "completed" ? "Completed" : "Paused"}
       </span>
     </div>
   {/if}
@@ -136,28 +138,14 @@
   </div>
 
   <div class="flex items-center flex-wrap gap-0.5 text-xs text-text-soft">
-    {#if item.topic_id}
-      <button
-        type="button"
-        class="border-0 p-0 bg-transparent text-accent [font:inherit] text-[length:inherit] cursor-pointer hover:underline"
-        title={item.topic_title ? `Open topic: ${item.topic_title}` : "Open bound topic"}
-        onclick={() =>
-          onNavigate?.(
-            `#chat/${encodeURIComponent(item.channel_id)}?topic=${encodeURIComponent(item.topic_id)}`,
-          )}
-      >
-        #{item.channel_id} · ${item.topic_slug || item.topic_id}
-      </button>
-    {:else}
-      <button
-        type="button"
-        class="border-0 p-0 bg-transparent text-accent [font:inherit] text-[length:inherit] cursor-pointer hover:underline"
-        title={`Open #${item.channel_id}`}
-        onclick={() => onNavigate?.(`#chat/${encodeURIComponent(item.channel_id)}`)}
-      >
-        #{item.channel_id}
-      </button>
-    {/if}
+    <button
+      type="button"
+      class="border-0 p-0 bg-transparent text-accent [font:inherit] text-[length:inherit] cursor-pointer hover:underline"
+      title={item.topic_id ? (item.topic_title ? `Open topic: ${item.topic_title}` : "Open bound topic") : `Open #${item.channel_id}`}
+      onclick={() => onNavigate?.(navHash)}
+    >
+      #{item.channel_id}{item.topic_id ? ` · $${item.topic_slug || item.topic_id}` : ""}
+    </button>
     {#if metaParts.length > 0}
       <span> · {metaParts.join(" · ")}</span>
     {/if}
@@ -174,34 +162,16 @@
     </button>
   {/if}
 
-  {#if item.kind === "timer" || item.kind === "watch" || onPrefillChat || (item.kind === "builtin" && (onOpenSettings || (hasRunNow && item.id === "builtin:topic_lifecycle")))}
+  {#if showActions}
     <div class="flex flex-wrap items-center gap-[6px]">
       {#if item.kind === "timer"}
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={isBusy}
-          onclick={onTogglePauseResume}
-        >
+        <button type="button" class="btn btn-sm" disabled={isBusy} onclick={onTogglePauseResume}>
           {item.enabled ? "Pause" : "Resume"}
         </button>
-        {#if hasRunNow}
-          <button
-            type="button"
-            class="btn btn-sm"
-            disabled={isBusy}
-            onclick={onRunNow}
-          >
-            Run now
-          </button>
+        {#if canRunNow}
+          <button type="button" class="btn btn-sm" disabled={isBusy} onclick={onRunNow}>Run now</button>
         {/if}
-        <button
-          type="button"
-          class="btn btn-sm"
-          onclick={onEdit}
-        >
-          Edit
-        </button>
+        <button type="button" class="btn btn-sm" onclick={onEdit}>Edit</button>
       {/if}
 
       {#if onPrefillChat}
@@ -215,41 +185,22 @@
         </button>
       {/if}
 
-      {#if item.kind === "builtin" && hasRunNow && item.id === "builtin:topic_lifecycle"}
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={isBusy}
-          onclick={onRunNow}
-        >
-          Run now
-        </button>
+      {#if item.kind === "builtin" && canRunNow}
+        <button type="button" class="btn btn-sm" disabled={isBusy} onclick={onRunNow}>Run now</button>
       {/if}
 
       {#if item.kind === "builtin" && onOpenSettings}
-        <button
-          type="button"
-          class="btn btn-sm"
-          onclick={() => onOpenSettings(item.settings_tab || "general")}
-        >
+        <button type="button" class="btn btn-sm" onclick={() => onOpenSettings(item.settings_tab || "general")}>
           Configure
         </button>
       {/if}
 
-      {#if item.kind === "timer"}
+      {#if item.kind === "timer" || item.kind === "watch"}
         <button
           type="button"
           class="btn btn-sm btn-danger"
-          onclick={onDeleteTimer}
-        >
-          Delete
-        </button>
-      {:else if item.kind === "watch"}
-        <button
-          type="button"
-          class="btn btn-sm btn-danger"
-          disabled={isBusy}
-          onclick={onDeleteWatch}
+          disabled={item.kind === "watch" && isBusy}
+          onclick={item.kind === "timer" ? onDeleteTimer : onDeleteWatch}
         >
           Delete
         </button>

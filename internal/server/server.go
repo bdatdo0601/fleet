@@ -23,6 +23,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/assistant"
+	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/observability"
@@ -158,7 +159,8 @@ func hasEdgeProxyHeaders(r *http.Request) bool {
 		len(r.Header.Values("X-Forwarded-Proto")) > 0
 }
 
-func resolvePeerIP(r *http.Request, edgeToken string) (peerIP string, isLocal, viaEdge bool, err error) {
+func resolvePeerIP(r *http.Request, edgeToken string, strictLoopback ...bool) (peerIP string, isLocal, viaEdge bool, err error) {
+	strict := len(strictLoopback) > 0 && strictLoopback[0]
 	raw := clientIP(r.RemoteAddr)
 	addr, err := netip.ParseAddr(raw)
 	if err != nil || !addr.Unmap().IsLoopback() {
@@ -168,6 +170,9 @@ func resolvePeerIP(r *http.Request, edgeToken string) (peerIP string, isLocal, v
 		return raw, false, false, nil
 	}
 	if !hasEdgeProxyHeaders(r) {
+		if strict && edgeToken != "" {
+			return "", false, false, &core.FleetError{Msg: "direct loopback access requires edge proxy token", Status: http.StatusForbidden}
+		}
 		return addr.Unmap().String(), true, false, nil
 	}
 	if edgeToken == "" {
@@ -244,12 +249,27 @@ func redactedRequestURI(u *url.URL) string {
 	return cmp.Or(u.EscapedPath(), "/") + "?" + q.Encode()
 }
 
-func checkAdminRouteToken(r *http.Request, fleet *core.Fleet, caller *registry.Device, peerIP string, isLocal bool) (int, string, bool) {
+func checkAdminRouteToken(r *http.Request, fleet *core.Fleet, caller *registry.Device, peerIP string, isLocal, viaEdge bool) (int, string, bool) {
 	if fleet.AdminToken == "" || !strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/v1/auth/local" || isBootstrapMeshRoute(r) {
+		return 0, "", true
+	}
+	if viaEdge && (r.URL.Path == "/v1/dns/records" || r.URL.Path == "/v1/edge/events") {
 		return 0, "", true
 	}
 	if !isLocal && peerIP != paths.LighthouseIP && caller.Kind != "lighthouse" {
 		return 0, "", true
+	}
+	if viaEdge {
+		if _, pub, kErr := auth.LoadIdentityKey(fleet.Root); kErr == nil {
+			if _, ok := verifyHumanIdentity(r, fleet, caller, pub, time.Now().UTC()); ok {
+				return 0, "", true
+			}
+			if tok := strings.TrimSpace(r.Header.Get(auth.HeaderCLISession)); tok != "" {
+				if _, vErr := auth.VerifyCLISessionToken(tok, pub, caller.Name, fleet.CurrentRevocationEpoch(), time.Now().UTC()); vErr == nil {
+					return 0, "", true
+				}
+			}
+		}
 	}
 	if !validAdminRequestToken(r, fleet.AdminToken) {
 		return http.StatusUnauthorized, "missing or invalid admin token", false
@@ -268,7 +288,7 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool, logW io.Writer) func(bool, fun
 			w.Header().Set("X-Frame-Options", "DENY")
 			w.Header().Set("Referrer-Policy", "no-referrer")
 
-			peerIP, isLocal, viaEdge, err := resolvePeerIP(r, fleet.EdgeToken)
+			peerIP, isLocal, viaEdge, err := resolvePeerIP(r, fleet.EdgeToken, fleet.StrictLoopbackEdgeTokenEnabled())
 			if err != nil {
 				handleError(w, r, err, quiet)
 				return
@@ -283,7 +303,7 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool, logW io.Writer) func(bool, fun
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "not a member of this fleet"})
 				return
 			}
-			if st, msg, ok := checkAdminRouteToken(r, fleet, caller, peerIP, isLocal); !ok {
+			if st, msg, ok := checkAdminRouteToken(r, fleet, caller, peerIP, isLocal, viaEdge); !ok {
 				writeJSON(w, st, map[string]string{"error": msg})
 				return
 			}
@@ -322,12 +342,17 @@ type handlerExtras struct {
 	wsWG           *sync.WaitGroup
 	logW           io.Writer
 	pluginStoreMgr *pluginStoreManager
+	rexHub         *RexHub
 }
 
 func parseHandlerExtras(extras []any) handlerExtras {
 	var parsed handlerExtras
 	for _, x := range extras {
 		switch v := x.(type) {
+		case *RexHub:
+			if v != nil {
+				parsed.rexHub = v
+			}
 		case *NebulaWatchdog:
 			if v != nil {
 				parsed.watchdog = v
@@ -401,6 +426,9 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 
 	mux.HandleFunc("GET /v1/sync", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		q := r.URL.Query()
+		if nv := strings.TrimSpace(q.Get("nebula_version")); nv != "" && fleet.Registry != nil {
+			_ = fleet.Registry.SetNebulaVersion(c.Name, nv)
+		}
 		res, err := fleet.Sync(c, r.Header.Get("X-Fleet-Client"), q.Get("os"), q.Get("arch"))
 		if err != nil {
 			return err
@@ -432,7 +460,12 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 		return nil
 	}))
 
-	registerNodeWSRoute(mux, fleet, bundleFn, route, wsWG)
+	rexHub := cfg.rexHub
+	if rexHub == nil {
+		rexHub = NewRexHub(fleet)
+	}
+	registerNodeWSRoute(mux, fleet, bundleFn, route, wsWG, rexHub)
+	RegisterRexRoutes(mux, fleet, rexHub, route)
 	registerSessionRoutes(mux, fleet, bridge, route)
 	registerMemoryRoutes(mux, fleet, route)
 	registerAssistantProxyRoutes(mux, bridge, route)
@@ -457,7 +490,19 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return nil
 	}))
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dom := detectFleetDomain(fleet)
+		if target, ok := IsRexSubdomain(r.Host, dom); ok {
+			peerIP, _, _, err := resolvePeerIP(r, fleet.EdgeToken, fleet.StrictLoopbackEdgeTokenEnabled())
+			if err != nil {
+				handleError(w, r, err, quiet)
+				return
+			}
+			rexHub.HandleRexHost(w, r, peerIP, target)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func handleUsagePost(w http.ResponseWriter, r *http.Request, fleet *core.Fleet, caller *registry.Device) error {
@@ -522,10 +567,8 @@ func NewServer(fleet *core.Fleet, addr string, quiet bool, extras ...any) *http.
 }
 
 // Serve runs the lighthouse HTTP API server until SIGINT or SIGTERM.
+// When host is empty, it strictly binds 127.0.0.1 (and 10.213.0.1 only before tls_enforced=true), never 0.0.0.0.
 func Serve(port int, host string) error {
-	if host == "" {
-		host = "0.0.0.0"
-	}
 	fleet, err := core.Open("")
 	if err != nil {
 		return err
@@ -544,27 +587,17 @@ func Serve(port int, host string) error {
 		return err
 	}
 
-	addr := fmt.Sprintf("%s:%d", host, port)
-	ln, err := net.Listen("tcp", addr)
+	listeners, displayAddr, err := openServeListeners(host, port, fleet.TLSEnforced())
 	if err != nil {
 		return err
 	}
-	watchdog := NewNebulaWatchdog(fleet.Root)
-	watchdog.OnTrigger = func(reason string) {
-		if fleet.Events == nil {
-			return
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
 		}
-		_, _, _ = fleet.Events.Publish(events.Event{
-			Type:      "infra.nebula_restart",
-			Severity:  "warn",
-			Source:    "infra",
-			Subject:   "nebula",
-			DedupeKey: fmt.Sprintf("nebula-restart:%d", time.Now().UTC().Unix()/60),
-			Title:     "Nebula relay restart queued",
-			Summary:   reason,
-			Payload:   map[string]any{"reason": reason},
-		})
-	}
+	}()
+	addr := displayAddr
+	watchdog := newServeNebulaWatchdog(fleet)
 	tlsMgr := tlsdns.NewManager(fleet.Root, fleet.TLSConfig, tlsdns.ACMEDeps{
 		Logf: func(format string, args ...any) {
 			_, _ = fmt.Fprintf(os.Stderr, format+"\n", args...)
@@ -610,11 +643,13 @@ func Serve(port int, host string) error {
 	pluginStoreMgr := newPluginStoreManager(fleet)
 	defer pluginStoreMgr.CloseAll()
 
-	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge, &wg, pluginStoreMgr)
+	rexHub := NewRexHub(fleet)
+	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge, &wg, pluginStoreMgr, rexHub)
 	_, _ = fmt.Fprintf(os.Stderr, "fleet serve listening on %s\n", addr)
 
 	startMachineSampler(serveCtx, &wg, fleet, bridge)
 	startPluginAutoUpdater(serveCtx, &wg, fleet)
+	startCertExpiryAlerts(serveCtx, &wg, fleet)
 	wg.Go(func() {
 		if rErr := rpcSrv.Start(serveCtx); rErr != nil && !errors.Is(rErr, context.Canceled) {
 			_, _ = fmt.Fprintf(os.Stderr, "fleet-rpc server error: %v\n", rErr)
@@ -642,7 +677,125 @@ func Serve(port int, host string) error {
 		defer fleet.PluginStreams.Stop()
 	}
 
-	return serveUntilCanceled(serveCtx, srv, ln)
+	return serveMultiUntilCanceled(serveCtx, srv, listeners)
+}
+
+func newServeNebulaWatchdog(fleet *core.Fleet) *NebulaWatchdog {
+	watchdog := NewNebulaWatchdog(fleet.Root)
+	watchdog.OnTrigger = func(reason string) {
+		if fleet.Events == nil {
+			return
+		}
+		_, _, _ = fleet.Events.Publish(events.Event{
+			Type:      "infra.nebula_restart",
+			Severity:  "warn",
+			Source:    "infra",
+			Subject:   "nebula",
+			DedupeKey: fmt.Sprintf("nebula-restart:%d", time.Now().UTC().Unix()/60),
+			Title:     "Nebula relay restart queued",
+			Summary:   reason,
+			Payload:   map[string]any{"reason": reason},
+		})
+	}
+	return watchdog
+}
+
+func openServeListeners(host string, port int, tlsEnforced bool) ([]net.Listener, string, error) {
+	if strings.TrimSpace(host) != "" {
+		addr := fmt.Sprintf("%s:%d", host, port)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return nil, "", err
+		}
+		return []net.Listener{ln}, addr, nil
+	}
+	loopAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	loopLN, err := net.Listen("tcp", loopAddr)
+	if err != nil {
+		return nil, "", err
+	}
+	lns := []net.Listener{loopLN}
+	addrs := []string{loopAddr}
+	if !tlsEnforced {
+		meshAddr := fmt.Sprintf("%s:%d", paths.LighthouseIP, port)
+		if meshLN, mErr := net.Listen("tcp", meshAddr); mErr == nil {
+			lns = append(lns, meshLN)
+			addrs = append(addrs, meshAddr)
+		} else {
+			_, _ = fmt.Fprintf(os.Stderr, "fleet serve note: %s unavailable during bootstrap (%v)\n", meshAddr, mErr)
+		}
+	}
+	return lns, strings.Join(addrs, ", "), nil
+}
+
+func startCertExpiryAlerts(ctx context.Context, wg *sync.WaitGroup, fleet *core.Fleet) {
+	if fleet == nil || fleet.Events == nil {
+		return
+	}
+	check := func() {
+		expiring, err := fleet.ExpiringCerts(14)
+		if err != nil {
+			return
+		}
+		day := time.Now().UTC().Format("2006-01-02")
+		for _, dev := range expiring {
+			_, _, _ = fleet.Events.Publish(events.Event{
+				Type:      "device.cert_expiring",
+				Severity:  "warn",
+				Source:    "infra",
+				Subject:   dev.Name,
+				DedupeKey: fmt.Sprintf("cert-expiring:%s:%s", dev.Name, day),
+				Title:     fmt.Sprintf("Certificate expiring soon: %s", dev.Name),
+				Summary:   fmt.Sprintf("Device %s (%s) certificate expires at %s. Run 'fleet cert renew %s'.", dev.Name, dev.IP, dev.NotAfter, dev.Name),
+				Payload:   map[string]any{"device": dev.Name, "ip": dev.IP, "not_after": dev.NotAfter},
+			})
+		}
+	}
+	wg.Go(func() {
+		check()
+		t := time.NewTicker(6 * time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				check()
+			}
+		}
+	})
+}
+
+func serveMultiUntilCanceled(ctx context.Context, srv *http.Server, listeners []net.Listener) error {
+	srv.BaseContext = func(net.Listener) context.Context { return ctx }
+	errCh := make(chan error, len(listeners))
+	for _, ln := range listeners {
+		go func(l net.Listener) {
+			if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+				return
+			}
+			errCh <- nil
+		}(ln)
+	}
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
+			_ = srv.Close()
+		}
+		var firstErr error
+		for range listeners {
+			if err := <-errCh; err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
+	case err := <-errCh:
+		_ = srv.Close()
+		return err
+	}
 }
 
 func setupAssistantSplit(fleet *core.Fleet) (*AssistantBridge, *AssistantRPCServer, error) {
@@ -681,29 +834,4 @@ func setupAssistantSplit(fleet *core.Fleet) (*AssistantBridge, *AssistantRPCServ
 		},
 	})
 	return bridge, rpcSrv, nil
-}
-
-func serveUntilCanceled(ctx context.Context, srv *http.Server, ln net.Listener) error {
-	srv.BaseContext = func(net.Listener) context.Context { return ctx }
-
-	errCh := make(chan error, 1)
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-			return
-		}
-		errCh <- nil
-	}()
-
-	select {
-	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutCtx); err != nil {
-			_ = srv.Close()
-		}
-		return <-errCh
-	case err := <-errCh:
-		return err
-	}
 }

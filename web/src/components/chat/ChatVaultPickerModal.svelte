@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { api, formatBytes } from "../../lib/api";
+  import { readErrorMessage } from "../../lib/decode";
   import { appStore } from "../../lib/stores/app.svelte";
 
   export interface VaultFileEntry {
@@ -38,10 +39,7 @@
   let activeCtrl: AbortController | null = null;
 
   async function loadVaultFiles(q: string) {
-    if (activeCtrl) {
-      activeCtrl.abort();
-    }
-
+    activeCtrl?.abort();
     const ctrl = new AbortController();
     activeCtrl = ctrl;
     loading = true;
@@ -50,22 +48,20 @@
     try {
       const res = await api<{ files?: VaultFileEntry[] }>(
         "GET",
-        `/v1/assistant/vault/files?vault=all&limit=40&q=${encodeURIComponent(q || "")}`,
+        `/v1/assistant/vault/files?vault=all&limit=40&q=${encodeURIComponent(q)}`,
         undefined,
         { signal: ctrl.signal },
       );
 
-      if (ctrl.signal.aborted) {
-        return;
+      if (!ctrl.signal.aborted) {
+        files = Array.isArray(res?.files) ? res.files : [];
       }
-
-      files = Array.isArray(res?.files) ? res.files : [];
     } catch (err) {
       if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
         return;
       }
 
-      errorMsg = err instanceof Error ? err.message : "Failed to load vault files";
+      errorMsg = readErrorMessage(err, "Failed to load vault files");
       files = [];
     } finally {
       if (activeCtrl === ctrl) {
@@ -80,9 +76,7 @@
     }
 
     const nextQ = query;
-    searchTimer = setTimeout(() => {
-      void loadVaultFiles(nextQ);
-    }, 160);
+    searchTimer = setTimeout(() => void loadVaultFiles(nextQ), 160);
   }
 
   async function importFile(vf: VaultFileEntry) {
@@ -95,7 +89,7 @@
     try {
       const imp = await api<{ file?: ImportedFileItem }>("POST", "/v1/assistant/sandbox/vault-import", {
         channel,
-        topic_id: topicId || "",
+        topic_id: topicId,
         vault: vf.vault || "agent",
         vault_path: vf.path,
       });
@@ -107,24 +101,20 @@
 
       appStore.closeModal();
     } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to stage vault file", "error");
+      appStore.toast(readErrorMessage(err, "Failed to stage vault file"), "error");
     } finally {
       importingPath = "";
     }
   }
 
-  onMount(() => {
-    void loadVaultFiles("");
-  });
+  onMount(() => void loadVaultFiles(""));
 
   onDestroy(() => {
     if (searchTimer) {
       clearTimeout(searchTimer);
     }
 
-    if (activeCtrl) {
-      activeCtrl.abort();
-    }
+    activeCtrl?.abort();
   });
 </script>
 
@@ -144,7 +134,7 @@
     {:else if files.length === 0}
       <div class="text-text-soft text-xs">No matching files found.</div>
     {:else}
-      {#each files as vf (`${vf.vault ?? ''}:${vf.path}`)}
+      {#each files as vf (`${vf.vault ?? ""}:${vf.path}`)}
         <button
           type="button"
           class="flex flex-col gap-0.5 text-left px-2.5 py-2 rounded-[8px] border border-border bg-bg text-text cursor-pointer hover:border-accent"

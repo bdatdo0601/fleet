@@ -172,6 +172,19 @@ func TestRemoteMetadataMigrationAndSanitizeRemoteURL(t *testing.T) {
 	if got := sanitizeRemoteURL("https://claude.ai/code/session_abc123"); got != "https://claude.ai/code/session_abc123" {
 		t.Fatalf("expected valid https remote URL preserved, got %q", got)
 	}
+	agyConvURL := "https://antigravity.google.com/r/48240b1a-v2?p=c%2F74bf2893-9a8f-4f6b-ab24-e3de5a7d9cbc"
+	if got := sanitizeRemoteURL(agyConvURL); got != agyConvURL {
+		t.Fatalf("expected Antigravity remote URL preserved, got %q", got)
+	}
+	if got := sanitizeRemoteURL("https://antigravity.google/r/48240b1a-v2?p=c%2F74bf2893-9a8f-4f6b-ab24-e3de5a7d9cbc"); got != agyConvURL {
+		t.Fatalf("expected antigravity.google remote URL normalized to antigravity.google.com, got %q", got)
+	}
+	if got := ProfileFor("antigravity", BackendRex).RemoteUI; got != "antigravity_remote_control" {
+		t.Fatalf("expected antigravity:rex remote_ui antigravity_remote_control, got %q", got)
+	}
+	if got := ProfileFor("antigravity", BackendTmux).RemoteUI; got != "antigravity_remote_control" {
+		t.Fatalf("expected antigravity:tmux remote_ui antigravity_remote_control, got %q", got)
+	}
 	for _, bad := range []string{
 		"",
 		"http://claude.ai/code/session_abc",

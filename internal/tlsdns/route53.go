@@ -6,12 +6,35 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/ddns"
+	"github.com/bdatdo0601/fleet/internal/paths"
 )
+
+// effectiveAWSProfile omits --profile when explicit AWS environment credentials or
+// isolated _fleet-hub AWS credentials are present, falling back to cfg.Profile otherwise.
+func effectiveAWSProfile(profile string) string {
+	if strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID")) != "" &&
+		strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY")) != "" {
+		return ""
+	}
+	if strings.TrimSpace(os.Getenv("AWS_SHARED_CREDENTIALS_FILE")) != "" ||
+		strings.TrimSpace(os.Getenv("AWS_CONFIG_FILE")) != "" {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(paths.DefaultHubStateDir, ".aws", "credentials")); err == nil {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(paths.DefaultHubStateDir, ".aws", "config")); err == nil {
+		return ""
+	}
+	return strings.TrimSpace(profile)
+}
 
 const (
 	staticATTL           = 300
@@ -124,7 +147,7 @@ func UpsertStaticAContext(ctx context.Context, cfg Config, ip, awsBin string, ru
 			},
 		},
 	}
-	return ddns.RunRoute53ChangeContext(ctx, cfg.Profile, cfg.ZoneID, batch, awsBin, runFn)
+	return ddns.RunRoute53ChangeContext(ctx, effectiveAWSProfile(cfg.Profile), cfg.ZoneID, batch, awsBin, runFn)
 }
 
 func checkStaticARecord(name string, cfg Config, digFn ddns.DigFn) (*string, error) {
@@ -190,7 +213,7 @@ func ChangeTXTValuesContext(ctx context.Context, cfg Config, fqdn, action string
 			},
 		},
 	}
-	return ddns.RunRoute53ChangeContext(ctx, cfg.Profile, cfg.ZoneID, batch, awsBin, runFn)
+	return ddns.RunRoute53ChangeContext(ctx, effectiveAWSProfile(cfg.Profile), cfg.ZoneID, batch, awsBin, runFn)
 }
 
 // WaitChangeInSync polls Route 53 until changeID reaches INSYNC, ctx expires, or consecutive errors reach the threshold.
@@ -211,7 +234,7 @@ func WaitChangeInSync(
 		pollInterval = 2 * time.Second
 	}
 	args := []string{"route53", "get-change"}
-	if p := strings.TrimSpace(profile); p != "" {
+	if p := effectiveAWSProfile(profile); p != "" {
 		args = append(args, "--profile", p)
 	}
 	args = append(args, "--id", changeID, "--output", "json")

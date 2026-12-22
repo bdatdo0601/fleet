@@ -20,7 +20,7 @@ function createControllerHarness({ initialStreamStatus = 'live' } = {}) {
     activeChannel: 'general',
     initialStreamStatus,
     listenWindow: false,
-    fetchFn: () => Promise.resolve(new Response('{}', { status: 200 })),
+    api: () => Promise.resolve({}),
     getFocusedTopicID: () => '',
     loadChannelData: () => {
       loadCalls += 1;
@@ -375,7 +375,7 @@ describe('clean-slate stream state & SSE race regressions', () => {
       activeChannel: 'general',
       initialStreamStatus: 'live',
       listenWindow: false,
-      fetchFn: () => Promise.resolve(new Response('{}', { status: 200 })),
+      api: () => Promise.resolve({}),
       getFocusedTopicID: () => 'top-1',
       loadChannelData: () => {
         loadCalls += 1;

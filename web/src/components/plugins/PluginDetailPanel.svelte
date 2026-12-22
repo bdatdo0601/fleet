@@ -10,6 +10,7 @@
   import Badge from "../Badge.svelte";
   import CopyButton from "../CopyButton.svelte";
   import Section from "../Section.svelte";
+  import Card from "../ui/Card.svelte";
   import SubTabs from "../ui/SubTabs.svelte";
   import PluginConfigTab from "./PluginConfigTab.svelte";
   import PluginDetailOverview from "./PluginDetailOverview.svelte";
@@ -195,12 +196,12 @@
   {:else if safeTab === "logs"}
     <PluginLogsTab pluginName={plugin.manifest.name} />
   {:else}
-    <div class="rounded-[12px] border border-border-subtle bg-surface p-4 shadow-card">
+    <Card>
       <div class="mb-2.5 flex items-center justify-between gap-2">
         <h3 class="m-0 text-[14px] font-semibold text-text">manifest.json</h3>
         <CopyButton text={manifestJson} />
       </div>
       <pre class={CODE_PRE_CLS}>{manifestJson}</pre>
-    </div>
+    </Card>
   {/if}
 </Section>

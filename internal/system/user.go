@@ -341,13 +341,17 @@ func (m *UserManager) EnsureUser(ctx context.Context, opts UserOptions) (UserSta
 }
 
 func (m *UserManager) ensureGroupMembership(ctx context.Context, opts UserOptions) (int, error) {
+	return m.ensureGroupMembershipWithName(ctx, opts, "Fleet Assistant Group")
+}
+
+func (m *UserManager) ensureGroupMembershipWithName(ctx context.Context, opts UserOptions, realName string) (int, error) {
 	if m.targetOS() == "linux" {
 		return m.ensureLinuxGroupMembership(ctx, opts)
 	}
 	gid, members, grpOK := m.lookupGroup(ctx, opts.Groupname)
 	if !grpOK {
 		gid = m.findFreeID(ctx, "/Groups", "PrimaryGroupID", 450)
-		if out, err := m.runSudo(ctx, "dseditgroup", "-o", "create", "-i", strconv.Itoa(gid), "-r", "Fleet Assistant Group", opts.Groupname); err != nil {
+		if out, err := m.runSudo(ctx, "dseditgroup", "-o", "create", "-i", strconv.Itoa(gid), "-r", realName, opts.Groupname); err != nil {
 			return 0, fmt.Errorf("create group %s: %w (%s)", opts.Groupname, err, strings.TrimSpace(string(out)))
 		}
 	}
@@ -379,6 +383,10 @@ func (m *UserManager) ensureLinuxGroupMembership(ctx context.Context, opts UserO
 }
 
 func (m *UserManager) ensureUserAccount(ctx context.Context, opts UserOptions, gid int) (int, error) {
+	return m.ensureUserAccountWithName(ctx, opts, gid, "Fleet Assistant", "/bin/zsh")
+}
+
+func (m *UserManager) ensureUserAccountWithName(ctx context.Context, opts UserOptions, gid int, realName, shell string) (int, error) {
 	if m.targetOS() == "linux" {
 		return m.ensureLinuxUserAccount(ctx, opts, gid)
 	}
@@ -390,8 +398,8 @@ func (m *UserManager) ensureUserAccount(ctx context.Context, opts UserOptions, g
 	record := "/Users/" + opts.Username
 	for _, c := range [][]string{
 		{"dscl", ".", "-create", record},
-		{"dscl", ".", "-create", record, "UserShell", "/bin/zsh"},
-		{"dscl", ".", "-create", record, "RealName", "Fleet Assistant"},
+		{"dscl", ".", "-create", record, "UserShell", shell},
+		{"dscl", ".", "-create", record, "RealName", realName},
 		{"dscl", ".", "-create", record, "UniqueID", strconv.Itoa(uid)},
 		{"dscl", ".", "-create", record, "PrimaryGroupID", strconv.Itoa(gid)},
 		{"dscl", ".", "-create", record, "NFSHomeDirectory", opts.HomeDir},
@@ -402,6 +410,115 @@ func (m *UserManager) ensureUserAccount(ctx context.Context, opts UserOptions, g
 		}
 	}
 	return uid, nil
+}
+
+// ServiceUserSpec configures provisioning a dedicated non-login service account (e.g. _fleet-hub, _fleet-plugins).
+type ServiceUserSpec struct {
+	Username   string
+	Groupname  string
+	RealName   string
+	HomeDir    string
+	RunDir     string
+	StateDir   string
+	Owner      string
+	Dirs       []string
+	DirMode    string
+	RunDirMode string
+}
+
+// ServiceUserStatus reports the resolved identity and directories for a provisioned service user.
+type ServiceUserStatus struct {
+	Username    string `json:"username"`
+	Groupname   string `json:"groupname"`
+	Exists      bool   `json:"exists"`
+	UID         int    `json:"uid,omitempty"`
+	GID         int    `json:"gid,omitempty"`
+	GroupExists bool   `json:"group_exists"`
+	HomeDir     string `json:"home_dir"`
+	StateDir    string `json:"state_dir"`
+	RunDir      string `json:"run_dir,omitempty"`
+}
+
+// EnsureServiceUser creates or verifies a service group, hidden service user, and owned state/run directories.
+func (m *UserManager) EnsureServiceUser(ctx context.Context, spec ServiceUserSpec) (ServiceUserStatus, error) {
+	if _, err := ValidateACLUsername(spec.Username); err != nil {
+		return ServiceUserStatus{}, err
+	}
+	if _, err := ValidateACLUsername(spec.Groupname); err != nil {
+		return ServiceUserStatus{}, err
+	}
+	home := cmp.Or(strings.TrimSpace(spec.HomeDir), spec.StateDir, "/var/empty")
+	opts := UserOptions{
+		Username:  spec.Username,
+		Groupname: spec.Groupname,
+		HomeDir:   home,
+		RunDir:    spec.RunDir,
+		Owner:     strings.TrimSpace(spec.Owner),
+	}
+	gid, err := m.ensureGroupMembershipWithName(ctx, opts, cmp.Or(spec.RealName, spec.Groupname)+" Group")
+	if err != nil {
+		return ServiceUserStatus{}, err
+	}
+	uid, err := m.ensureUserAccountWithName(ctx, opts, gid, cmp.Or(spec.RealName, spec.Username), "/usr/bin/false")
+	if err != nil {
+		return ServiceUserStatus{}, err
+	}
+	dirMode := cmp.Or(spec.DirMode, "0750")
+	for _, dir := range spec.Dirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		if err := rejectSymlinkAtPath(dir); err != nil {
+			return ServiceUserStatus{}, err
+		}
+		if out, err := m.runSudo(ctx, "mkdir", "-p", dir); err != nil {
+			return ServiceUserStatus{}, fmt.Errorf("mkdir %s: %w (%s)", dir, err, strings.TrimSpace(string(out)))
+		}
+		if out, err := m.runSudo(ctx, "chown", fmt.Sprintf("%d:%d", uid, gid), dir); err != nil {
+			return ServiceUserStatus{}, fmt.Errorf("chown %s: %w (%s)", dir, err, strings.TrimSpace(string(out)))
+		}
+		if out, err := m.runSudo(ctx, "chmod", dirMode, dir); err != nil {
+			return ServiceUserStatus{}, fmt.Errorf("chmod %s: %w (%s)", dir, err, strings.TrimSpace(string(out)))
+		}
+	}
+	if strings.TrimSpace(spec.RunDir) != "" {
+		if err := rejectSymlinkAtPath(spec.RunDir); err != nil {
+			return ServiceUserStatus{}, err
+		}
+		if out, err := m.runSudo(ctx, "mkdir", "-p", spec.RunDir); err != nil {
+			return ServiceUserStatus{}, fmt.Errorf("mkdir %s: %w (%s)", spec.RunDir, err, strings.TrimSpace(string(out)))
+		}
+		if out, err := m.runSudo(ctx, "chown", fmt.Sprintf("%d:%d", uid, gid), spec.RunDir); err != nil {
+			return ServiceUserStatus{}, fmt.Errorf("chown %s: %w (%s)", spec.RunDir, err, strings.TrimSpace(string(out)))
+		}
+		if out, err := m.runSudo(ctx, "chmod", cmp.Or(spec.RunDirMode, "0750"), spec.RunDir); err != nil {
+			return ServiceUserStatus{}, fmt.Errorf("chmod %s: %w (%s)", spec.RunDir, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return ServiceUserStatus{
+		Username:    spec.Username,
+		Groupname:   spec.Groupname,
+		Exists:      true,
+		UID:         uid,
+		GID:         gid,
+		GroupExists: true,
+		HomeDir:     home,
+		StateDir:    spec.StateDir,
+		RunDir:      spec.RunDir,
+	}, nil
+}
+
+// EnsurePluginsUser provisions the isolated `_fleet-plugins` service user, group, and state dir.
+func (m *UserManager) EnsurePluginsUser(ctx context.Context, _ string) (ServiceUserStatus, error) {
+	return m.EnsureServiceUser(ctx, ServiceUserSpec{
+		Username:  paths.DefaultPluginsUser,
+		Groupname: paths.DefaultPluginsGroup,
+		RealName:  "Fleet Plugins Service",
+		HomeDir:   paths.DefaultPluginsStateDir,
+		StateDir:  paths.DefaultPluginsStateDir,
+		Dirs:      []string{paths.DefaultPluginsStateDir},
+		DirMode:   "0750",
+	})
 }
 
 func rejectSymlinkAtPath(p string) error {

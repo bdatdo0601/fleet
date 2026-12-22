@@ -1,88 +1,58 @@
 import {
   getBooleanProp,
   getNumberProp,
+  getObjectProp,
   getStringProp,
   isJsonArray,
   isNumber,
   isString,
   type JsonObject,
   type JsonValue,
-  parseJsonValue,
   readJsonObject,
+  readStringArrayProp,
 } from '../decode';
-import type { ChatMessage as TypesChatMessage } from '../types';
+import type { ChatMessage } from '../types';
 import { isPureRoutingRun } from './streamHeadline';
 import type {
   ActiveRunState,
   ActiveToolCall,
   SSEEventDetail,
   SSEEventPayload,
-  StreamApiFn,
   StreamEntry,
   StreamEntrySnapshot,
   StreamFrameHandle,
   StreamStep,
 } from './streamTypes';
 import type { TopicRecord } from './topics';
-import { DEFAULT_MAX_ROUNDS } from './topicsTone';
+import { DEFAULT_MAX_ROUNDS } from './topics';
 import { decodeChatWidgets } from './widgetActionState';
 
-function isArrayOf<T>(value: readonly T[] | null | undefined): value is readonly T[] {
-  return Array.isArray(value);
-}
+const optStr = (o: JsonObject, k: string) => getStringProp(o, k) || undefined;
 
-function parseResponseObject(text: string) {
-  if (!text) {
-    return null;
+const optPosNum = (o: JsonObject, k: string) => getNumberProp(o, k, 0) || undefined;
+
+function decodeObjectList<T>(raw: JsonValue | undefined, decode: (obj: JsonObject) => T) {
+  const out: T[] = [];
+
+  if (!Array.isArray(raw)) {
+    return out;
   }
 
-  try {
-    const parsed = parseJsonValue(text);
+  for (const item of raw) {
+    const obj = readJsonObject(item);
 
-    return readJsonObject(parsed);
-  } catch {
-    return null;
+    if (obj) {
+      out.push(decode(obj));
+    }
   }
-}
 
-export function createFetchApi(fetchImpl: typeof fetch) {
-  const fn: StreamApiFn = async (method, path, body, opts = {}) => {
-    const headers: { [key: string]: string } = {};
-    let serialized: string | undefined;
-
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      serialized = JSON.stringify(body);
-    }
-
-    const resp = await fetchImpl(path, {
-      method,
-      headers,
-      body: serialized,
-      credentials: 'same-origin',
-      signal: opts.signal ?? undefined,
-    });
-
-    const parsed = parseResponseObject(await resp.text());
-
-    if (!resp.ok) {
-      const msg = getStringProp(parsed, 'error') || `${resp.status} ${resp.statusText}`;
-
-      throw new Error(msg);
-    }
-
-    return parsed;
-  };
-
-  return fn;
+  return out;
 }
 
 export function scheduleFrame(cb: () => void) {
-  if (typeof requestAnimationFrame !== 'undefined') {
-    return { kind: 'raf', id: requestAnimationFrame(cb) } satisfies StreamFrameHandle;
-  }
-
-  return { kind: 'timer', id: setTimeout(cb, 0) } satisfies StreamFrameHandle;
+  return typeof requestAnimationFrame !== 'undefined'
+    ? ({ kind: 'raf', id: requestAnimationFrame(cb) } satisfies StreamFrameHandle)
+    : ({ kind: 'timer', id: setTimeout(cb, 0) } satisfies StreamFrameHandle);
 }
 
 export function cancelFrame(handle: StreamFrameHandle) {
@@ -106,13 +76,7 @@ export function resolvePayloadTopicID(d: SSEEventPayload) {
 }
 
 export function resolveRunKey(d: SSEEventPayload) {
-  const explicit = (d.run_id || getStringProp(d.data, 'run_id')).trim();
-
-  if (explicit) {
-    return explicit;
-  }
-
-  return resolvePayloadTopicID(d);
+  return (d.run_id || getStringProp(d.data, 'run_id')).trim() || resolvePayloadTopicID(d);
 }
 
 export function resolveActiveRunKey(r: ActiveRunState) {
@@ -122,127 +86,103 @@ export function resolveActiveRunKey(r: ActiveRunState) {
     return explicit;
   }
 
-  if (isNumber(r.event_id) && r.event_id > 0) {
-    return `ev-${r.event_id}`;
-  }
-
-  return streamKeyOf(r.topic_id);
+  return isNumber(r.event_id) && r.event_id > 0 ? `ev-${r.event_id}` : streamKeyOf(r.topic_id);
 }
 
-function decodeToolCallItem(o: JsonObject) {
+function decodeBaseTool(o: JsonObject | undefined) {
   return {
     call_id: getStringProp(o, 'call_id'),
     name: getStringProp(o, 'name'),
     summary: getStringProp(o, 'summary'),
     args_preview: getStringProp(o, 'args_preview'),
-    started_at: getStringProp(o, 'started_at'),
     inner: getBooleanProp(o, 'inner'),
+  };
+}
+
+function decodeToolCallItem(o: JsonObject) {
+  return {
+    ...decodeBaseTool(o),
+    started_at: getStringProp(o, 'started_at'),
   } satisfies ActiveToolCall;
 }
 
 function decodeToolStepItem(o: JsonObject) {
   return {
-    call_id: getStringProp(o, 'call_id'),
-    name: getStringProp(o, 'name'),
-    summary: getStringProp(o, 'summary'),
-    args_preview: getStringProp(o, 'args_preview'),
+    ...decodeBaseTool(o),
     output_preview: getStringProp(o, 'output_preview'),
     status: getStringProp(o, 'status'),
     duration_ms: getNumberProp(o, 'duration_ms', 0),
     error: getStringProp(o, 'error'),
     round: getNumberProp(o, 'round', 0),
-    inner: getBooleanProp(o, 'inner'),
   } satisfies StreamStep;
+}
+
+export function decodeSSEPayload(raw: JsonObject | null | undefined) {
+  if (!raw) {
+    return {} satisfies SSEEventPayload;
+  }
+
+  return {
+    seq: optPosNum(raw, 'seq'),
+    run_id: optStr(raw, 'run_id'),
+    reconnected: raw.reconnected === true ? true : undefined,
+    status: optStr(raw, 'status'),
+    channel_id: optStr(raw, 'channel_id'),
+    topic_id: optStr(raw, 'topic_id'),
+    data: getObjectProp(raw, 'data') ?? undefined,
+  } satisfies SSEEventPayload;
 }
 
 export function decodeStreamChatMessage(raw: JsonValue | undefined) {
   const obj = readJsonObject(raw);
+  const id = obj ? getNumberProp(obj, 'id', 0) : 0;
 
-  if (!obj) {
+  if (!obj || id <= 0) {
     return null;
   }
 
-  const id = getNumberProp(obj, 'id', 0);
-
-  if (!(isNumber(id) && id > 0)) {
-    return null;
-  }
-
-  const widgetsRaw = obj.widgets;
-
-  const decoded: TypesChatMessage = {
+  return {
     id,
     role: getStringProp(obj, 'role', 'assistant') || 'assistant',
     content: getStringProp(obj, 'content'),
     channel_id: getStringProp(obj, 'channel_id'),
     topic_id: getStringProp(obj, 'topic_id'),
-    reply_to_id: getNumberProp(obj, 'reply_to_id', 0) || undefined,
-    source: getStringProp(obj, 'source') || undefined,
-    model: getStringProp(obj, 'model') || undefined,
-    created_at: getStringProp(obj, 'created_at') || undefined,
-    prompt_tokens: getNumberProp(obj, 'prompt_tokens', 0) || undefined,
-    cached_tokens: getNumberProp(obj, 'cached_tokens', 0) || undefined,
-    completion_tokens: getNumberProp(obj, 'completion_tokens', 0) || undefined,
+    reply_to_id: optPosNum(obj, 'reply_to_id'),
+    source: optStr(obj, 'source'),
+    model: optStr(obj, 'model'),
+    created_at: optStr(obj, 'created_at'),
+    prompt_tokens: optPosNum(obj, 'prompt_tokens'),
+    cached_tokens: optPosNum(obj, 'cached_tokens'),
+    completion_tokens: optPosNum(obj, 'completion_tokens'),
     cost_usd: isNumber(obj.cost_usd) ? obj.cost_usd : undefined,
-    widgets: isJsonArray(widgetsRaw) ? decodeChatWidgets(widgetsRaw) : undefined,
-  };
-
-  return decoded;
+    widgets: isJsonArray(obj.widgets) ? decodeChatWidgets(obj.widgets) : undefined,
+  } satisfies ChatMessage;
 }
 
 export function decodeTopicFromData(raw: JsonObject | undefined) {
-  if (!raw) {
+  const id = raw ? getStringProp(raw, 'id') : '';
+
+  if (!(raw && id)) {
     return null;
   }
 
-  const id = getStringProp(raw, 'id');
-
-  if (!id) {
-    return null;
-  }
-
-  const decoded: TopicRecord = {
+  return {
     id,
-    channel_id: getStringProp(raw, 'channel_id') || undefined,
-    slug: getStringProp(raw, 'slug') || undefined,
-    title: getStringProp(raw, 'title') || undefined,
-    model: getStringProp(raw, 'model') || undefined,
-    status: getStringProp(raw, 'status') || undefined,
-    attention_state: getStringProp(raw, 'attention_state') || undefined,
+    channel_id: optStr(raw, 'channel_id'),
+    slug: optStr(raw, 'slug'),
+    title: optStr(raw, 'title'),
+    model: optStr(raw, 'model'),
+    status: optStr(raw, 'status'),
+    attention_state: optStr(raw, 'attention_state'),
     pinned: Boolean(raw.pinned),
     needs_user: Boolean(raw.needs_user),
-    updated_at: getStringProp(raw, 'updated_at') || undefined,
-  };
-
-  return decoded;
+    updated_at: optStr(raw, 'updated_at'),
+  } satisfies TopicRecord;
 }
 
 export function decodeActiveRunFromData(runKey: string, tid: string, sd: JsonObject | undefined) {
-  const runID = getStringProp(sd, 'run_id') || runKey;
-  const activeToolsRaw = sd?.active_tools;
-  const stepsRaw = sd?.steps;
-  const notesRaw = sd?.notes;
-
-  const activeTools: ActiveToolCall[] = Array.isArray(activeToolsRaw)
-    ? activeToolsRaw
-        .map((item) => readJsonObject(item))
-        .filter((o): o is JsonObject => Boolean(o))
-        .map(decodeToolCallItem)
-    : [];
-
-  const steps: StreamStep[] = Array.isArray(stepsRaw)
-    ? stepsRaw
-        .map((item) => readJsonObject(item))
-        .filter((o): o is JsonObject => Boolean(o))
-        .map(decodeToolStepItem)
-    : [];
-
-  const notes = Array.isArray(notesRaw)
-    ? notesRaw.filter((n): n is string => typeof n === 'string')
-    : undefined;
-
   return {
-    run_id: runID,
+    run_id: getStringProp(sd, 'run_id') || runKey,
     event_id: getNumberProp(sd, 'event_id', 0),
     channel_id: getStringProp(sd, 'channel_id'),
     topic_id: getStringProp(sd, 'topic_id') || tid,
@@ -259,11 +199,11 @@ export function decodeActiveRunFromData(runKey: string, tid: string, sd: JsonObj
     inner_tool_calls: getNumberProp(sd, 'inner_tool_calls', 0),
     tool_name: getStringProp(sd, 'tool_name'),
     approval_id: getStringProp(sd, 'approval_id'),
-    active_tools: activeTools,
-    steps,
+    active_tools: decodeObjectList(sd?.active_tools, decodeToolCallItem),
+    steps: decodeObjectList(sd?.steps, decodeToolStepItem),
     text: getStringProp(sd, 'text'),
     reasoning: getStringProp(sd, 'reasoning'),
-    notes,
+    notes: Array.isArray(sd?.notes) ? readStringArrayProp(sd, 'notes') : undefined,
   } satisfies ActiveRunState;
 }
 
@@ -273,49 +213,39 @@ function nextToolCallCount(
   isInner: boolean,
   countInner: boolean
 ) {
-  if (isNumber(rawVal)) {
-    return rawVal;
-  }
-
-  return isInner === countInner ? prev + 1 : prev;
+  return isNumber(rawVal) ? rawVal : isInner === countInner ? prev + 1 : prev;
 }
 
 export function applyToolStartToEntry(entry: StreamEntry, td: JsonObject | undefined) {
-  const isInner = getBooleanProp(td, 'inner');
-  const tdName = getStringProp(td, 'name', 'tool') || 'tool';
+  const base = decodeBaseTool(td);
+  const tdName = base.name || 'tool';
   const tdRound = getNumberProp(td, 'round', 0);
-  const tdToolCalls = getNumberProp(td, 'tool_calls', 0);
-  const tdInnerCalls = getNumberProp(td, 'inner_tool_calls', 0);
 
   const callID =
-    getStringProp(td, 'call_id') || `${tdName}-${tdRound}-${tdToolCalls}-${tdInnerCalls}`;
+    base.call_id ||
+    `${tdName}-${tdRound}-${getNumberProp(td, 'tool_calls', 0)}-${getNumberProp(td, 'inner_tool_calls', 0)}`;
 
-  const prevActive = isArrayOf(entry.run.active_tools) ? entry.run.active_tools : [];
+  const prevActive = Array.isArray(entry.run.active_tools) ? entry.run.active_tools : [];
   const nextActive = prevActive.filter((a) => a.call_id !== callID);
   nextActive.push({
+    ...base,
     call_id: callID,
     name: tdName,
-    summary: getStringProp(td, 'summary'),
-    args_preview: getStringProp(td, 'args_preview'),
     started_at: getStringProp(td, 'started_at') || new Date().toISOString(),
-    inner: isInner,
   });
-
-  const tdModel = getStringProp(td, 'model');
-  const tdMaxRounds = getNumberProp(td, 'max_rounds', 0);
 
   entry.run = {
     ...entry.run,
-    model: tdModel || entry.run.model || '',
+    model: getStringProp(td, 'model') || entry.run.model || '',
     phase: 'tool',
     tool_name: tdName,
     round: tdRound || entry.run.round || 0,
-    max_rounds: tdMaxRounds || entry.run.max_rounds || DEFAULT_MAX_ROUNDS,
-    tool_calls: nextToolCallCount(td?.tool_calls, entry.run.tool_calls || 0, isInner, false),
+    max_rounds: getNumberProp(td, 'max_rounds', 0) || entry.run.max_rounds || DEFAULT_MAX_ROUNDS,
+    tool_calls: nextToolCallCount(td?.tool_calls, entry.run.tool_calls || 0, base.inner, false),
     inner_tool_calls: nextToolCallCount(
       td?.inner_tool_calls,
       entry.run.inner_tool_calls || 0,
-      isInner,
+      base.inner,
       true
     ),
     active_tools: nextActive,
@@ -331,56 +261,42 @@ function removeFinishedTool(
     return prevActive.filter((a) => a.call_id !== tdCallID);
   }
 
-  if (!tdName) {
-    return prevActive.slice();
-  }
+  const idx = tdName ? prevActive.findIndex((a) => a.name === tdName) : -1;
 
-  const idx = prevActive.findIndex((a) => a.name === tdName);
-
-  if (idx < 0) {
-    return prevActive.slice();
-  }
-
-  return [...prevActive.slice(0, idx), ...prevActive.slice(idx + 1)];
+  return idx < 0 ? prevActive.slice() : [...prevActive.slice(0, idx), ...prevActive.slice(idx + 1)];
 }
 
 export function applyToolDoneToEntry(entry: StreamEntry, td: JsonObject | undefined) {
-  const tdCallID = getStringProp(td, 'call_id');
-  const tdName = getStringProp(td, 'name');
-  const prevActive = isArrayOf(entry.run.active_tools) ? entry.run.active_tools : [];
-  const nextActive = removeFinishedTool(prevActive, tdCallID, tdName);
-  const prevSteps = isArrayOf(entry.run.steps) ? entry.run.steps : [];
+  const base = decodeBaseTool(td);
+  const prevActive = Array.isArray(entry.run.active_tools) ? entry.run.active_tools : [];
+  const nextActive = removeFinishedTool(prevActive, base.call_id, base.name);
+  const prevSteps = Array.isArray(entry.run.steps) ? entry.run.steps : [];
   const tdRound = getNumberProp(td, 'round', 0);
 
   const stepObj: StreamStep = {
-    call_id: tdCallID,
-    name: tdName || 'tool',
-    summary: getStringProp(td, 'summary'),
-    args_preview: getStringProp(td, 'args_preview'),
+    ...base,
+    name: base.name || 'tool',
     output_preview: getStringProp(td, 'output_preview'),
     status: getStringProp(td, 'status', 'ok') || 'ok',
     duration_ms: getNumberProp(td, 'duration_ms', 0),
     error: getStringProp(td, 'error'),
     round: tdRound || entry.run.round || 0,
-    inner: getBooleanProp(td, 'inner'),
   };
 
-  const deduped = tdCallID ? prevSteps.filter((s) => s.call_id !== tdCallID) : prevSteps;
-  const nextSteps = [...deduped, stepObj].slice(-40);
-  const tdMaxRounds = getNumberProp(td, 'max_rounds', 0);
+  const deduped = base.call_id ? prevSteps.filter((s) => s.call_id !== base.call_id) : prevSteps;
 
   entry.run = {
     ...entry.run,
     phase: nextActive.length > 0 ? 'tool' : entry.run.has_text ? 'streaming' : 'thinking',
     tool_name: nextActive.length > 0 ? nextActive[0].name || '' : '',
     round: tdRound || entry.run.round,
-    max_rounds: tdMaxRounds || entry.run.max_rounds,
+    max_rounds: getNumberProp(td, 'max_rounds', 0) || entry.run.max_rounds,
     tool_calls: isNumber(td?.tool_calls) ? td.tool_calls : entry.run.tool_calls,
     inner_tool_calls: isNumber(td?.inner_tool_calls)
       ? td.inner_tool_calls
       : entry.run.inner_tool_calls,
     active_tools: nextActive,
-    steps: nextSteps,
+    steps: [...deduped, stepObj].slice(-40),
   };
 }
 
@@ -393,17 +309,19 @@ function mergeEntryStreamBuffers(entry: StreamEntry, r: ActiveRunState) {
     entry.reasoning = r.reasoning;
   }
 
-  if (isArrayOf(r.notes) && r.notes.length > entry.notes.length) {
+  if (Array.isArray(r.notes) && r.notes.length > entry.notes.length) {
     entry.notes = r.notes.slice();
   }
 }
 
-function shouldRevealRunEntry(entry: StreamEntry, hadText: boolean) {
+function shouldRevealEntry(entry: StreamEntry, hadText: boolean) {
+  const { run } = entry;
+
   return Boolean(
-    entry.run.model ||
-      (entry.run.phase && entry.run.phase !== 'routing') ||
-      entry.run.active_tools?.length ||
-      entry.run.steps?.length ||
+    run.model ||
+      (run.phase && run.phase !== 'routing') ||
+      run.active_tools?.length ||
+      run.steps?.length ||
       entry.reasoning ||
       hadText
   );
@@ -418,21 +336,18 @@ export function applyServerRunSnapshotToEntry(
     return false;
   }
 
-  if (seq > entry.lastSeq) {
-    entry.lastSeq = seq;
-  }
-
+  entry.lastSeq = Math.max(entry.lastSeq, seq);
   const wasStopping = Boolean(entry.run.stopping);
   mergeEntryStreamBuffers(entry, r);
   const hadText = Boolean(entry.text.trim());
-  const nextActiveTools = isArrayOf(r.active_tools) ? r.active_tools : [];
-  const nextSteps = isArrayOf(r.steps) ? r.steps : [];
+  const nextActiveTools = Array.isArray(r.active_tools) ? r.active_tools : [];
+  const nextSteps = Array.isArray(r.steps) ? r.steps : [];
 
   const keepActive =
     nextActiveTools.length === 0 &&
     seq === 0 &&
     entry.lastSeq > 0 &&
-    entry.run.active_tools?.length;
+    Boolean(entry.run.active_tools?.length);
 
   entry.run = {
     ...entry.run,
@@ -446,7 +361,7 @@ export function applyServerRunSnapshotToEntry(
     has_text: hadText,
   };
 
-  if (shouldRevealRunEntry(entry, hadText)) {
+  if (shouldRevealEntry(entry, hadText)) {
     entry.routingRevealed = true;
   }
 
@@ -456,16 +371,15 @@ export function applyServerRunSnapshotToEntry(
 export function snapshotEntry(entry: StreamEntry, focusedTopicID: string) {
   const pureRouting = isPureRoutingRun(entry);
   const focus = focusedTopicID.trim();
-  const runTopic = (entry.run.topic_id || '').trim();
-  const hiddenByFocus = Boolean(focus && runTopic !== focus);
+  const hiddenByFocus = Boolean(focus && (entry.run.topic_id || '').trim() !== focus);
 
   return {
     key: entry.key,
     lastSeq: entry.lastSeq,
     run: {
       ...entry.run,
-      active_tools: isArrayOf(entry.run.active_tools) ? entry.run.active_tools.slice() : [],
-      steps: isArrayOf(entry.run.steps) ? entry.run.steps.slice() : [],
+      active_tools: Array.isArray(entry.run.active_tools) ? entry.run.active_tools.slice() : [],
+      steps: Array.isArray(entry.run.steps) ? entry.run.steps.slice() : [],
     },
     text: entry.text,
     reasoning: entry.reasoning,
@@ -508,34 +422,16 @@ export function createEmptyStreamEntry(key: string) {
   } satisfies StreamEntry;
 }
 
-function isCustomSSEEvent(
-  ev: CustomEvent<SSEEventDetail | undefined> | SSEEventDetail
-): ev is CustomEvent<SSEEventDetail | undefined> {
-  return 'detail' in ev;
-}
-
 export function extractSSEDetail(
   evOrDetail: CustomEvent<SSEEventDetail | undefined> | SSEEventDetail
 ) {
-  if (isCustomSSEEvent(evOrDetail)) {
-    return evOrDetail.detail ?? { type: evOrDetail.type };
-  }
-
-  return evOrDetail;
+  return 'detail' in evOrDetail ? (evOrDetail.detail ?? { type: evOrDetail.type }) : evOrDetail;
 }
 
 export function readDataIDString(data: JsonObject | undefined) {
   const raw = data?.id;
 
-  if (isString(raw)) {
-    return raw;
-  }
-
-  if (isNumber(raw)) {
-    return String(raw);
-  }
-
-  return '';
+  return isString(raw) ? raw : isNumber(raw) ? String(raw) : '';
 }
 
 export function applySteerToEntry(entry: StreamEntry, data: JsonObject | undefined, seq: number) {

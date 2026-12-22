@@ -38,7 +38,42 @@
   });
 
   const effectivePreferApp = $derived(preferApp ?? storedPreferApp);
-  const resolved = $derived(resolveExternalLinks(links, { preferApp: effectivePreferApp }));
+
+  const resolved = $derived.by(() => {
+    const raw = resolveExternalLinks(links, { preferApp: effectivePreferApp });
+    const out: Array<(typeof raw)[number] & { count: number }> = [];
+    const byKey = new Map<string, (typeof out)[number]>();
+
+    for (const item of raw) {
+      const prov = (item.provider || "").trim().toLowerCase();
+      const normLabel = (item.label || "").trim().toLowerCase().replace(/\s+/g, " ");
+      const collapsible = Boolean(normLabel) && prov !== "rss";
+
+      if (collapsible) {
+        const key = `${prov}\0${normLabel}`;
+        const existing = byKey.get(key);
+
+        if (existing) {
+          existing.primaryHref = item.primaryHref;
+          existing.webHref = item.webHref;
+          existing.appHref = item.appHref;
+          existing.isNativeApp = item.isNativeApp;
+          existing.count += 1;
+          continue;
+        }
+
+        const entry = { ...item, count: 1 };
+        byKey.set(key, entry);
+        out.push(entry);
+        continue;
+      }
+
+      out.push({ ...item, count: 1 });
+    }
+
+    return out;
+  });
+
   const cap = $derived(Math.max(1, max));
   const hiddenCount = $derived(Math.max(0, resolved.length - cap));
   const visible = $derived(expanded || hiddenCount === 0 ? resolved : resolved.slice(0, cap));
@@ -65,7 +100,7 @@
           onclick={stopClick}
           class={`${pillSize} inline-flex items-center gap-1 font-medium text-text hover:text-accent-text no-underline min-w-0`}
         >
-          <span class="truncate max-w-[180px]">{item.label}</span>
+          <span class="truncate max-w-[180px]">{item.label}{item.count > 1 ? ` · ${item.count}` : ""}</span>
           <span class="text-[10px] text-text-soft shrink-0" aria-hidden="true">↗</span>
         </a>
         {#if altHref}

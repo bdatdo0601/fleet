@@ -1,51 +1,47 @@
 <script lang="ts">
-  import type { AssistantConfig, SettingsFormState } from "../../../lib/chat/settings";
+  import { SETTINGS_GRID_CLS, type SettingsDraft } from "../../../lib/chat/settings";
+  import { CARD_CLS } from "../../../lib/uiClasses";
   import Field from "../../Field.svelte";
   import { clearCachedServerLocationAction, testOpenRouterAction } from "./settingsActions";
 
   interface Props {
     active: boolean;
-    cfg: AssistantConfig;
-    form: SettingsFormState;
+    draft: SettingsDraft;
     onNavigateTo: (hash: string) => void;
   }
 
-  let { active, cfg, form = $bindable(), onNavigateTo }: Props = $props();
+  let { active, draft = $bindable(), onNavigateTo }: Props = $props();
 </script>
 
 <div class={`flex flex-col gap-3 min-w-0${active ? "" : " hidden"}`}>
-  <section class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card min-w-0">
+  <section class={CARD_CLS}>
     <h4 class="m-0 text-[14px] font-semibold text-text mb-2">Core Assistant</h4>
     <div class="flex flex-col gap-1.5 min-w-0">
       <label class="flex items-center gap-2 text-[13px]">
-        <input type="checkbox" bind:checked={form.enabled} />
+        <input type="checkbox" bind:checked={draft.enabled} />
         <span>Enable always-on scheduler</span>
       </label>
       <label class="flex items-center gap-2 text-[13px]">
-        <input type="checkbox" bind:checked={form.zdr} />
+        <input type="checkbox" bind:checked={draft.zdr} />
         <span>Enforce OpenRouter Zero Data Retention (ZDR)</span>
       </label>
       <label class="flex items-center gap-2 text-[13px]">
-        <input type="checkbox" bind:checked={form.autoApprove} />
+        <input type="checkbox" bind:checked={draft.auto_approve} />
         <span>Auto-approve all tool calls &amp; frontier escalations (bypass HITL)</span>
       </label>
     </div>
   </section>
 
-  <section
-    class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
-  >
+  <section class={`${CARD_CLS} flex flex-col gap-3`}>
     <h4 class="m-0 text-[14px] font-semibold text-text">OpenRouter API</h4>
-    <div
-      class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
-    >
+    <div class={SETTINGS_GRID_CLS}>
       <Field label="OpenRouter API Key (blank = keep current)">
         {#snippet children(id)}
           <input
             {id}
             type="password"
-            placeholder={cfg.api_key_hint ? `Current: ${cfg.api_key_hint}` : "sk-or-v1-..."}
-            bind:value={form.apiKey}
+            placeholder={draft.cfg.api_key_hint ? `Current: ${draft.cfg.api_key_hint}` : "sk-or-v1-..."}
+            bind:value={draft.apiKey}
           />
         {/snippet}
       </Field>
@@ -57,18 +53,14 @@
     </div>
   </section>
 
-  <section
-    class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
-  >
+  <section class={`${CARD_CLS} flex flex-col gap-3`}>
     <h4 class="m-0 text-[14px] font-semibold text-text">Assistant Vault</h4>
-    <Field label="Vault Directory Path on Lighthouse" hint={`Active: ${cfg.effective_vault_path || ""} (plain Markdown folder; optional Obsidian Sync)`}>
+    <Field
+      label="Vault Directory Path on Lighthouse"
+      hint={`Active: ${draft.cfg.effective_vault_path || ""} (plain Markdown folder; optional Obsidian Sync)`}
+    >
       {#snippet children(id)}
-        <input
-          {id}
-          type="text"
-          placeholder={cfg.effective_vault_path || ""}
-          bind:value={form.vaultPath}
-        />
+        <input {id} type="text" placeholder={draft.cfg.effective_vault_path || ""} bind:value={draft.vault_path} />
       {/snippet}
     </Field>
     <div class="flex flex-wrap items-center gap-1.5">
@@ -78,19 +70,15 @@
     </div>
   </section>
 
-  <section
-    class="bg-surface border border-border-subtle rounded-[12px] px-[15px] py-[13px] shadow-card flex flex-col gap-3 min-w-0"
-  >
+  <section class={`${CARD_CLS} flex flex-col gap-3`}>
     <h4 class="m-0 text-[14px] font-semibold text-text">Location &amp; Travel Defaults</h4>
     <div class="text-xs text-text-soft">
       Location sharing is opt-in per device. Used by Maps, Flights, and personal MCP tools.
     </div>
-    <div
-      class="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-x-3 gap-y-2.5 min-w-0 [&>*]:min-w-0"
-    >
+    <div class={SETTINGS_GRID_CLS}>
       <Field label="Precision">
         {#snippet children(id)}
-          <select {id} bind:value={form.locPrecision}>
+          <select {id} bind:value={draft.location.precision}>
             <option value="coarse">Coarse (~1 km, recommended)</option>
             <option value="exact">Exact (~11 m)</option>
           </select>
@@ -98,37 +86,27 @@
       </Field>
       <Field label="Cache TTL (minutes)">
         {#snippet children(id)}
-          <input {id} type="number" min="5" max="10080" bind:value={form.locTtlMinutes} />
+          <input {id} type="number" min="5" max="10080" bind:value={draft.location.ttl_minutes} />
         {/snippet}
       </Field>
       <Field label="Home City / Label (fallback)">
         {#snippet children(id)}
-          <input {id} type="text" placeholder="e.g. Boston, MA" bind:value={form.locHomeLabel} />
+          <input {id} type="text" placeholder="e.g. Boston, MA" bind:value={draft.location.home_label} />
         {/snippet}
       </Field>
       <Field label="Home Airports (IATA/ICAO, comma-separated)">
         {#snippet children(id)}
-          <input
-            {id}
-            type="text"
-            placeholder="e.g. BOS or SFO, OAK, SJC"
-            bind:value={form.locHomeAirports}
-          />
+          <input {id} type="text" placeholder="e.g. BOS or SFO, OAK, SJC" bind:value={draft.homeAirportsText} />
         {/snippet}
       </Field>
       <Field label="Default Timezone (IANA)">
         {#snippet children(id)}
-          <input
-            {id}
-            type="text"
-            placeholder="e.g. America/New_York"
-            bind:value={form.locDefaultTimezone}
-          />
+          <input {id} type="text" placeholder="e.g. America/New_York" bind:value={draft.location.default_timezone} />
         {/snippet}
       </Field>
     </div>
     <label class="flex items-center gap-2 text-[13px]">
-      <input type="checkbox" bind:checked={form.locReverseGeocode} />
+      <input type="checkbox" bind:checked={draft.location.reverse_geocode} />
       <span>Reverse-geocode coarse coordinates to city/region (cached)</span>
     </label>
     <div class="flex flex-wrap items-center gap-1.5">

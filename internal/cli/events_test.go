@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -185,5 +186,75 @@ func TestParseSQSRegion(t *testing.T) {
 		if got := assistant.ParseSQSRegion(urlStr); got != want {
 			t.Fatalf("ParseSQSRegion(%q) = %q, want %q", urlStr, got, want)
 		}
+	}
+}
+
+func TestSyncInboxSecretsToSSMViaTempFile(t *testing.T) {
+	binDir := t.TempDir()
+	captureArgv := filepath.Join(binDir, "argv.txt")
+	captureInput := filepath.Join(binDir, "ssm-input.json")
+	captureMode := filepath.Join(binDir, "mode.txt")
+	awsShim := filepath.Join(binDir, "aws")
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = "ssm" ] && [ "$2" = "put-parameter" ]; then
+  printf '%s\n' "$@" > "` + captureArgv + `"
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--cli-input-json" ]; then
+      p="${a#file://}"
+      stat -f '%Lp' "$p" > "` + captureMode + `" 2>/dev/null || stat -c '%a' "$p" > "` + captureMode + `"
+      cp "$p" "` + captureInput + `"
+    fi
+    prev="$a"
+  done
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(awsShim, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+
+	const secretVal = "super-secret-webhook-hmac-999"
+	mappings, err := resolveInboxSecretMappings([]string{"GitHub=op://FleetAgent/GitHub/webhook_secret"}, "")
+	if err != nil {
+		t.Fatalf("resolveInboxSecretMappings failed: %v", err)
+	}
+	synced, err := syncInboxSecretsToSSM(t.Context(), "fleet-inbox", "us-east-1", "", mappings, func(_ context.Context, ref string) (string, error) {
+		if ref != "op://FleetAgent/GitHub/webhook_secret" {
+			t.Fatalf("unexpected op ref %q", ref)
+		}
+		return secretVal, nil
+	})
+	if err != nil || len(synced) != 1 || synced[0] != "/fleet/inbox/fleet-inbox/github" {
+		t.Fatalf("syncInboxSecretsToSSM = (%v, %v)", synced, err)
+	}
+
+	argvBytes, err := os.ReadFile(captureArgv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(argvBytes), secretVal) {
+		t.Fatalf("secret leaked into aws argv: %s", string(argvBytes))
+	}
+	modeBytes, err := os.ReadFile(captureMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(modeBytes)) != "600" {
+		t.Fatalf("expected 0600 ssm input temp file, got %q", strings.TrimSpace(string(modeBytes)))
+	}
+	inputBytes, err := os.ReadFile(captureInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(inputBytes, &doc); err != nil {
+		t.Fatalf("decode ssm input json: %v", err)
+	}
+	if doc["Name"] != "/fleet/inbox/fleet-inbox/github" || doc["Type"] != "SecureString" || doc["Value"] != secretVal || doc["Overwrite"] != true {
+		t.Fatalf("unexpected ssm put-parameter payload: %+v", doc)
 	}
 }

@@ -15,22 +15,25 @@ const (
 
 // SourceSignalStats summarizes historical briefing engagement and noise metrics for one source key.
 type SourceSignalStats struct {
-	SourceKey      string  `json:"source_key"`
-	Category       string  `json:"category"`
-	Surfaced       int     `json:"surfaced"`
-	DigestsTotal   int     `json:"digests_total"`
-	DigestsDropped int     `json:"digests_dropped"`
-	Opened         int     `json:"opened"`
-	Investigated   int     `json:"investigated"`
-	Done           int     `json:"done"`
-	Snoozed        int     `json:"snoozed"`
-	RuleCreated    int     `json:"rule_created"`
-	UserNoise      int     `json:"user_noise"`
-	EngagementRate float64 `json:"engagement_rate"`
-	DismissRate    float64 `json:"dismiss_rate"`
-	SignalLabel    string  `json:"signal_label"`
-	SampleTraceKey string  `json:"sample_trace_key,omitempty"`
-	LastUpdatedAt  string  `json:"last_updated_at,omitempty"`
+	SourceKey       string  `json:"source_key"`
+	Category        string  `json:"category"`
+	Surfaced        int     `json:"surfaced"`
+	DigestsTotal    int     `json:"digests_total"`
+	DigestsWithheld int     `json:"digests_withheld"`
+	DigestsDropped  int     `json:"digests_dropped"`
+	Opened          int     `json:"opened"`
+	Investigated    int     `json:"investigated"`
+	Done            int     `json:"done"`
+	Snoozed         int     `json:"snoozed"`
+	RuleCreated     int     `json:"rule_created"`
+	RankedLower     int     `json:"ranked_lower"`
+	RankedHigher    int     `json:"ranked_higher"`
+	UserNoise       int     `json:"user_noise"`
+	EngagementRate  float64 `json:"engagement_rate"`
+	DismissRate     float64 `json:"dismiss_rate"`
+	SignalLabel     string  `json:"signal_label"`
+	SampleTraceKey  string  `json:"sample_trace_key,omitempty"`
+	LastUpdatedAt   string  `json:"last_updated_at,omitempty"`
 }
 
 type precisionDigestRef struct {
@@ -138,8 +141,10 @@ func (s *Store) accumulateDigestPrecision(
 		srcKey := normalizePrecisionSourceKey(cat, tk, subj)
 		entry := ensureEntry(srcKey, cat, tk, updatedAt)
 		entry.DigestsTotal++
-		lowerOutcome := strings.TrimSpace(strings.ToLower(outcome))
-		if lowerOutcome == TriageOutcomeNoise || lowerOutcome == "drop" || lowerOutcome == "filtered" {
+		switch lowerOutcome := strings.TrimSpace(strings.ToLower(outcome)); lowerOutcome {
+		case TriageOutcomeDigestOnly:
+			entry.DigestsWithheld++
+		case TriageOutcomeNoise, "drop", "filtered":
 			entry.DigestsDropped++
 		}
 	}
@@ -227,7 +232,13 @@ func (s *Store) accumulateDecisionPrecision(
 			entry.Snoozed++
 		case "rule_created":
 			entry.RuleCreated++
+		case "rank_higher":
+			entry.RankedHigher++
+		case "rank_lower":
+			entry.RankedLower++
+			entry.UserNoise++
 		case "user_noise", "item_dropped":
+			entry.RankedLower++
 			entry.UserNoise++
 		}
 	}
@@ -241,8 +252,8 @@ func finalizeSourceSignalStats(entry *SourceSignalStats) {
 	if entry == nil {
 		return
 	}
-	positive := entry.Opened + entry.Investigated
-	dismissed := entry.Snoozed + entry.RuleCreated + entry.Done + entry.UserNoise
+	positive := entry.Opened + entry.Investigated + entry.RankedHigher
+	dismissed := entry.Snoozed + entry.RuleCreated + entry.RankedLower
 	if entry.Surfaced > 0 {
 		entry.EngagementRate = float64(positive) / float64(entry.Surfaced)
 		entry.DismissRate = float64(dismissed) / float64(entry.Surfaced)
@@ -254,7 +265,7 @@ func finalizeSourceSignalStats(entry *SourceSignalStats) {
 		entry.SignalLabel = "new"
 	case positive > 0 && entry.EngagementRate >= 0.35:
 		entry.SignalLabel = "high_signal"
-	case entry.Surfaced >= 2 && positive == 0 && (entry.UserNoise > 0 || entry.RuleCreated > 0 || entry.Snoozed > 0 || entry.Done >= 2):
+	case entry.Surfaced >= 2 && positive == 0 && (entry.UserNoise > 0 || entry.RuleCreated > 0 || entry.Snoozed > 0):
 		entry.SignalLabel = "low_signal"
 	default:
 		entry.SignalLabel = "neutral"
@@ -342,7 +353,10 @@ func (s *Store) CountRecentUserDecisions(windowDays int) (int, error) {
 	defer s.mu.Unlock()
 	var cnt int
 	if err := s.db.QueryRow(
-		`SELECT COUNT(*) FROM assistant_event_decisions WHERE stage = 'user' AND created_at >= ?`,
+		`SELECT COUNT(*) FROM assistant_event_decisions
+		 WHERE stage = 'user'
+		   AND outcome NOT IN ('done', 'resolved')
+		   AND created_at >= ?`,
 		cutoff,
 	).Scan(&cnt); err != nil {
 		return 0, fmt.Errorf("assistant store: count recent user decisions: %w", err)

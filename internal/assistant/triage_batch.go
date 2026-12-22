@@ -24,6 +24,25 @@ func triageMaxTokensForBatch(n int) int {
 	return min(max(2400+n*500, triageMinBatchMaxTokens), triageMaxBatchMaxTokens)
 }
 
+func triageModelMaxTokens(cfg Config, model string) int {
+	maxOut := ModelContextWindow(cfg, model)
+	if cfg.LocalLLM.Enabled && strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "local/") {
+		local := normalizeLocalLLMConfig(cfg.LocalLLM)
+		if local.NumCtx > 0 && (maxOut <= 0 || local.NumCtx < maxOut) {
+			maxOut = local.NumCtx
+		}
+	}
+	return maxOut
+}
+
+func triageBatchMaxTokens(cfg Config, model string, n int) int {
+	budget := triageMaxTokensForBatch(n)
+	if modelMax := triageModelMaxTokens(cfg, model); modelMax > 0 && budget > modelMax {
+		return modelMax
+	}
+	return budget
+}
+
 func isSplittableStage2Error(err error) bool {
 	if err == nil {
 		return false
@@ -85,7 +104,7 @@ func (e *Engine) evaluateStage2TriageBatch(
 	userBytes, _ := json.Marshal(reqBody)
 	sysPrompt := BuildTriageSystemPrompt(cfg, tCfg)
 	model := resolveTriageModel(cfg, tCfg)
-	maxTokens := triageMaxTokensForBatch(len(queue))
+	maxTokens := triageBatchMaxTokens(cfg, model, len(queue))
 
 	callCtx, cancel := context.WithTimeout(ctx, triageDecisionTimeout)
 	defer cancel()

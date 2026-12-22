@@ -3,6 +3,7 @@ import {
   briefingSummaryAddsDetail,
   briefLineForItem,
   distinctBriefingFacts,
+  distinctOpenLoops,
   formatBriefingPlainText,
   truncateAtWord,
 } from './briefingText';
@@ -65,13 +66,43 @@ describe('briefingSummaryAddsDetail', () => {
 });
 
 describe('distinctBriefingFacts', () => {
-  it('drops facts that repeat the headline or each other', () => {
+  it('drops facts that repeat the headline, summary, or each other', () => {
     expect(
       distinctBriefingFacts(
-        ['Release blocked', 'Build #41 failed', 'build #41 failed!', 'Alice owns fix'],
-        'Release blocked'
+        [
+          'Release blocked',
+          'Build #41 failed',
+          'build #41 failed!',
+          'test-go and lint-go still running in CI',
+          'Alice owns fix',
+        ],
+        'Release blocked',
+        'CI run is in progress with test-go and lint-go still running.'
       )
     ).toEqual(['Build #41 failed', 'Alice owns fix']);
+  });
+});
+
+describe('distinctOpenLoops', () => {
+  it('keeps newest wording, prioritizes user owner, and drops suggestedAction restatements', () => {
+    expect(
+      distinctOpenLoops(
+        [
+          {
+            ask: 'Confirm remaining jobs (test-go, lint-go, build) pass in run 5063',
+            owner: 'other',
+          },
+          { ask: 'Approve production deploy before freeze', owner: 'user' },
+          { ask: 'Wait for remaining CI jobs and squash merge', owner: 'other' },
+          { ask: 'Confirm test-go, lint-go and build pass in run 5063', owner: 'other' },
+          { ask: 'Approve production deploy', owner: 'other' },
+        ],
+        { suggestedAction: 'No action needed; wait for remaining CI jobs and squash merge to land' }
+      )
+    ).toEqual([
+      { ask: 'Approve production deploy', owner: 'user' },
+      { ask: 'Confirm test-go, lint-go and build pass in run 5063', owner: 'other' },
+    ]);
   });
 });
 

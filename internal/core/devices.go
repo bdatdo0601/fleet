@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/codes"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/pki"
@@ -17,6 +18,9 @@ func normalizeApproveOpts(opts ApproveOpts) (ApproveOpts, error) {
 	opts.Profile = cmp.Or(strings.ToLower(strings.TrimSpace(opts.Profile)), "personal")
 	if !paths.NamePattern.MatchString(opts.Name) {
 		return opts, newFleetErr("name must be lowercase letters, digits and dashes (max 32)", 400)
+	}
+	if paths.ReserveRexPrefix(opts.Name) {
+		return opts, newFleetErr("device names cannot start with reserved prefix 'rex-'", 400)
 	}
 	if opts.Kind != "mac" && opts.Kind != "mobile" {
 		return opts, newFleetErr(fmt.Sprintf("unknown kind %q", opts.Kind), 400)
@@ -55,7 +59,14 @@ func (f *Fleet) buildApproveResult(opts ApproveOpts, dev *registry.Device, ip, c
 		}
 		res.Config = cfg
 		res.API = paths.MeshAPIURL()
-		block, err := codes.Encode(codes.Response, map[string]any{
+		dnsDomain := ""
+		if f.TLSEnforced() {
+			if tlsCfg, tErr := f.TLSConfig(); tErr == nil && tlsCfg != nil && strings.TrimSpace(tlsCfg.Domain) != "" {
+				dnsDomain = strings.TrimSpace(tlsCfg.Domain)
+				res.API = "https://" + dnsDomain
+			}
+		}
+		payload := map[string]any{
 			"name":   res.Name,
 			"ip":     res.IP,
 			"kind":   res.Kind,
@@ -64,7 +75,23 @@ func (f *Fleet) buildApproveResult(opts ApproveOpts, dev *registry.Device, ip, c
 			"config": res.Config,
 			"api":    res.API,
 			"ca_id":  res.CAID,
-		})
+		}
+		if dnsDomain != "" {
+			payload["dns_domain"] = dnsDomain
+		}
+		if priv, pub, kErr := auth.LoadIdentityKey(f.Root); kErr == nil {
+			payload["hub_pub"] = auth.EncodePublicKeyBase64(pub)
+			if sig, sErr := auth.SignJoinEnvelope(priv, auth.JoinEnvelope{
+				Name:      res.Name,
+				IP:        res.IP,
+				API:       res.API,
+				DNSDomain: dnsDomain,
+				CAID:      res.CAID,
+			}); sErr == nil {
+				payload["sig"] = sig
+			}
+		}
+		block, err := codes.Encode(codes.Response, payload)
 		if err != nil {
 			return ApproveResult{}, err
 		}
@@ -107,8 +134,13 @@ func (f *Fleet) Approve(opts ApproveOpts) (ApproveResult, error) {
 		return ApproveResult{}, err
 	}
 	hours := 0
-	if opts.Kind == "mobile" {
+	switch opts.Kind {
+	case "mobile":
 		if hours, err = f.mobileHours(); err != nil {
+			return ApproveResult{}, err
+		}
+	case "mac":
+		if hours, err = f.macHours(); err != nil {
 			return ApproveResult{}, err
 		}
 	}
@@ -220,6 +252,7 @@ func (f *Fleet) List() ([]DeviceItem, error) {
 			LastSeen:      d.LastSeen,
 			RevokedAt:     d.RevokedAt,
 			ClientVersion: d.ClientVersion,
+			NebulaVersion: d.NebulaVersion,
 		})
 	}
 	return out, nil
@@ -273,6 +306,115 @@ func (f *Fleet) DeviceConfig(name string) (string, error) {
 		return "", newFleetErr("config unavailable", 404)
 	}
 	return *cfg, nil
+}
+
+// RenewCertOpts configures Fleet.RenewCert for deadlock-free routine certificate rotation.
+type RenewCertOpts struct {
+	Name       string `json:"name"`
+	Group      string `json:"group,omitempty"`
+	Hours      int    `json:"hours,omitempty"`
+	Passphrase string `json:"passphrase"`
+}
+
+// RenewCert signs a fresh certificate for an active device using its existing public key
+// without immediately blocklisting the old certificate, allowing sleeping Macs to pull and reload cleanly.
+func (f *Fleet) RenewCert(opts RenewCertOpts) (ApproveResult, error) {
+	f.approveMu.Lock()
+	defer f.approveMu.Unlock()
+
+	dev, err := f.existing(strings.TrimSpace(opts.Name))
+	if err != nil {
+		return ApproveResult{}, err
+	}
+	if !dev.Active() {
+		return ApproveResult{}, newFleetErr(fmt.Sprintf("%s is revoked; use approve --replace", dev.Name), 409)
+	}
+	grp := cmp.Or(strings.TrimSpace(opts.Group), dev.Grp)
+	if dev.Kind != "lighthouse" && !paths.ValidGroup(grp) {
+		return ApproveResult{}, newFleetErr("group must be one of "+strings.Join(paths.Groups, ", "), 400)
+	}
+	hours := opts.Hours
+	if hours <= 0 {
+		switch dev.Kind {
+		case "mobile":
+			hours, err = f.mobileHours()
+		case "mac":
+			hours, err = f.macHours()
+		}
+		if err != nil {
+			return ApproveResult{}, err
+		}
+	}
+	cert, err := f.sign(dev.Pubkey, dev.Name, dev.IP, grp, opts.Passphrase, hours)
+	if err != nil {
+		return ApproveResult{}, err
+	}
+	meta, err := pki.Info(cert)
+	if err != nil {
+		return ApproveResult{}, err
+	}
+	if err := f.Registry.RenewCert(registry.ReplaceCertParams{
+		Name:        dev.Name,
+		Grp:         grp,
+		Pubkey:      dev.Pubkey,
+		Cert:        cert,
+		Fingerprint: meta.Fingerprint,
+		NotAfter:    meta.NotAfter,
+		Reason:      "renewed",
+	}); err != nil {
+		return ApproveResult{}, err
+	}
+	updated, err := f.Registry.Get(dev.Name)
+	if err != nil || updated == nil {
+		return ApproveResult{}, newFleetErr("device missing after cert renewal", 500)
+	}
+	f.NotifyEdgeStateChanged()
+	if f.OnSyncNeeded != nil {
+		f.OnSyncNeeded(SyncPushEvent{Scope: SyncScopeFull, Reason: "cert-renewed", TargetDevice: dev.Name})
+	}
+	return f.buildApproveResult(ApproveOpts{
+		Name:    updated.Name,
+		Pubkey:  updated.Pubkey,
+		Kind:    updated.Kind,
+		Group:   updated.Grp,
+		Profile: updated.Profile,
+	}, updated, updated.IP, cert, meta.NotAfter)
+}
+
+// ExpiringCerts returns active devices whose certificates expire within withinDays days.
+func (f *Fleet) ExpiringCerts(withinDays int) ([]DeviceItem, error) {
+	if withinDays <= 0 {
+		withinDays = 14
+	}
+	devs, err := f.Registry.Devices()
+	if err != nil {
+		return nil, err
+	}
+	var out []DeviceItem
+	for _, d := range devs {
+		if !d.Active() || strings.TrimSpace(d.NotAfter) == "" {
+			continue
+		}
+		hours, hErr := pki.HoursUntil(d.NotAfter)
+		if hErr != nil {
+			continue
+		}
+		if hours <= withinDays*24 {
+			out = append(out, DeviceItem{
+				Name:          d.Name,
+				IP:            d.IP,
+				Kind:          d.Kind,
+				Group:         d.Grp,
+				Profile:       d.Profile,
+				Tags:          d.Tags,
+				NotAfter:      d.NotAfter,
+				LastSeen:      d.LastSeen,
+				ClientVersion: d.ClientVersion,
+				NebulaVersion: d.NebulaVersion,
+			})
+		}
+	}
+	return out, nil
 }
 
 // DecodeJoinBlock parses either a FLEET JOIN REQUEST block or a Mobile Nebula X25519 public key.

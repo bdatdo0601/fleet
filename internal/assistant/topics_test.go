@@ -457,19 +457,19 @@ func TestTopicAutoArchiveDecisionBackoffAndTopicScopedObserver(t *testing.T) {
 
 	oldISO := time.Now().UTC().Add(-90 * time.Minute).Format(time.RFC3339)
 
-	// Topic A: idle 90m, unpinned, substantive messages -> should archive + observe ONLY Topic A messages.
+	// Topic A: idle 90m, unpinned, substantive messages -> should archive + enqueue extraction ONLY for Topic A.
 	topA, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Topic A Done", Slug: "topic-a", UpdatedAt: oldISO})
-	mA1, _ := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topA.ID, Role: "user", Content: "What is 2+2? Please explain briefly."})
-	mA2, _ := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topA.ID, Role: "assistant", Content: "It is 4. Glad to help!"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topA.ID, Role: "user", Content: "What is 2+2? Please explain briefly."})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topA.ID, Role: "assistant", Content: "It is 4. Glad to help!"})
 	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, topA.ID)
 	_, _ = eng.store.UpsertFrontierGrant(FrontierGrant{
 		ChannelID: "general", TopicID: topA.ID, ContextEpoch: 1, TopicSummary: "A",
 		ExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
 	})
 
-	// Topic B: pinned -> protected from auto-archive, its unobserved messages MUST remain observed=0!
+	// Topic B: pinned -> protected from auto-archive, must NOT enqueue extraction!
 	topB, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Topic B Pinned", Slug: "topic-b", Pinned: true, UpdatedAt: oldISO})
-	mB1, _ := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topB.ID, Role: "user", Content: "Ongoing pinned work"})
+	_, _ = eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: topB.ID, Role: "user", Content: "Ongoing pinned work"})
 	_, _ = eng.store.db.Exec(`UPDATE assistant_topics SET updated_at = ? WHERE id = ?`, oldISO, topB.ID)
 
 	// Topic C: has pending approval -> protected!
@@ -479,11 +479,19 @@ func TestTopicAutoArchiveDecisionBackoffAndTopicScopedObserver(t *testing.T) {
 
 	// Run pass synchronously -> archives Topic A, leaves Topic B & C ongoing.
 	eng.runTopicLifecyclePass(t.Context(), eng.Config(), time.Now().UTC(), false)
-	// Wait briefly for async topic observer flush.
+	// Wait briefly for async topic extraction enqueue.
+	var jobs []MemoryExtractionJob
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		gA, _ := eng.store.GetMessageByID(mA1.ID)
-		if gA != nil && gA.Observed {
+		jobs, _ = eng.store.ListMemoryExtractions("", 20)
+		foundA := false
+		for _, j := range jobs {
+			if j.TopicID == topA.ID {
+				foundA = true
+				break
+			}
+		}
+		if foundA {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -499,11 +507,18 @@ func TestTopicAutoArchiveDecisionBackoffAndTopicScopedObserver(t *testing.T) {
 	if gGrant, _ := eng.store.GetActiveTopicFrontierGrant("general", topA.ID, 1, time.Now().UTC()); gGrant != nil {
 		t.Fatalf("expected Topic A frontier grant revoked on auto-archive, got %+v", gGrant)
 	}
-	// Only Topic A messages marked observed=1; Topic B remains observed=0!
-	gA2, _ := eng.store.GetMessageByID(mA2.ID)
-	gB1, _ := eng.store.GetMessageByID(mB1.ID)
-	if !gA2.Observed || gB1.Observed {
-		t.Fatalf("expected topic-scoped observer isolation (A2.Observed=%v, B1.Observed=%v)", gA2.Observed, gB1.Observed)
+	// Only Topic A enqueued an extraction job; pinned Topic B did not.
+	var hasA, hasB bool
+	for _, j := range jobs {
+		if j.TopicID == topA.ID {
+			hasA = true
+		}
+		if j.TopicID == topB.ID {
+			hasB = true
+		}
+	}
+	if !hasA || hasB {
+		t.Fatalf("expected topic-scoped extraction isolation (hasA=%v, hasB=%v, jobs=%+v)", hasA, hasB, jobs)
 	}
 
 	// Topic D: Decisions says keep open (0.20) -> stays ongoing with archive_check_count=1 and next_archive_check_at set.

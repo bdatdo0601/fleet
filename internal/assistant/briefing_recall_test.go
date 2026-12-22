@@ -54,15 +54,14 @@ func TestTriageRulesOptInEmptyStartClearBuiltinsAndPassToLLMConstraints(t *testi
 		t.Fatalf("expected cleanup migration to delete legacy builtins while keeping user rules, got %+v", afterMigration)
 	}
 
-	// Opt-in pass_to_llm rule enforces CannotMarkNoise + MinUrgency=action in Stage 0 -> Stage 2 constraints.
+	// Opt-in pass_to_llm rule enforces MinUrgency=action in Stage 0 -> Stage 2 constraints.
 	protRule, err := eng.store.UpsertTriageRule(TriageRule{
 		ID: "user-protected-security-mail", Name: "Protect Security Mail", Enabled: true, Origin: TriageRuleOriginUser,
 		MatchExpr: `category == "mail" && (title_lower contains "security alert" || title_lower contains "sign-in")`,
 		Action:    TriageRuleActionPassToLLM,
 		ActionParams: TriageRuleActionParams{
-			CannotMarkNoise: true,
-			MinUrgency:      "action",
-			Note:            "Never drop security alerts.",
+			MinUrgency: "action",
+			Note:       "Always rank security alerts as action.",
 		},
 	})
 	if err != nil {
@@ -78,8 +77,8 @@ func TestTriageRulesOptInEmptyStartClearBuiltinsAndPassToLLMConstraints(t *testi
 	if dec != nil {
 		t.Fatalf("expected pass_to_llm rule to defer terminal decision to Stage 2 LLM, got %+v", dec)
 	}
-	if !constraints.CannotMarkNoise || constraints.MinUrgency != "action" || !slices.Contains(constraints.MatchedRuleIDs, protRule.ID) {
-		t.Fatalf("expected protected mail constraints (CannotMarkNoise + action urgency), got %+v", constraints)
+	if constraints.MinUrgency != "action" || !slices.Contains(constraints.MatchedRuleIDs, protRule.ID) {
+		t.Fatalf("expected protected mail constraints (action urgency), got %+v", constraints)
 	}
 }
 
@@ -189,21 +188,20 @@ func TestAgentConfigAlertsTriageRulesAndSimulate(t *testing.T) {
 
 	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat"}
 	res1, err := eng.execAssistantConfigAlertsTool(t.Context(), map[string]any{
-		"action":            "add_triage_rule",
-		"rule_id":           "agent-protect-billing",
-		"rule_name":         "Protect Billing",
-		"position":          15,
-		"match_expr":        `category == "mail" && title_lower contains "invoice"`,
-		"action_type":       "pass_to_llm",
-		"channel_id":        "work",
-		"priority":          88,
-		"notify_mode":       "notify",
-		"urgency":           "action",
-		"cannot_mark_noise": true,
-		"min_urgency":       "action",
-		"note":              "Never mark invoice notices as noise.",
-		"headline":          "Billing Notice",
-		"reason":            "User requested invoice protection",
+		"action":      "add_triage_rule",
+		"rule_id":     "agent-protect-billing",
+		"rule_name":   "Protect Billing",
+		"position":    15,
+		"match_expr":  `category == "mail" && title_lower contains "invoice"`,
+		"action_type": "pass_to_llm",
+		"channel_id":  "work",
+		"priority":    88,
+		"notify_mode": "notify",
+		"urgency":     "action",
+		"min_urgency": "action",
+		"note":        "Always rank invoice notices as action.",
+		"headline":    "Billing Notice",
+		"reason":      "User requested invoice protection",
 	}, chatCtx)
 	if err != nil {
 		t.Fatalf("trusted add_triage_rule failed: %v", err)
@@ -212,8 +210,8 @@ func TestAgentConfigAlertsTriageRulesAndSimulate(t *testing.T) {
 	if saved1.Origin != TriageRuleOriginAgent || saved1.Position != 15 ||
 		saved1.ActionParams.Channel != "work" || saved1.ActionParams.Priority != 88 ||
 		saved1.ActionParams.NotifyMode != "notify" || saved1.ActionParams.Urgency != "action" ||
-		!saved1.ActionParams.CannotMarkNoise || saved1.ActionParams.MinUrgency != "action" ||
-		saved1.ActionParams.Note != "Never mark invoice notices as noise." || saved1.ActionParams.Headline != "Billing Notice" {
+		saved1.ActionParams.MinUrgency != "action" ||
+		saved1.ActionParams.Note != "Always rank invoice notices as action." || saved1.ActionParams.Headline != "Billing Notice" {
 		t.Fatalf("unexpected agent rule fields: %+v", saved1)
 	}
 

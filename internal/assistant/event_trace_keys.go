@@ -90,11 +90,7 @@ func higherSeverity(a, b string) string {
 }
 
 func normalizeDigestChannel(ch string) string {
-	clean := normalizeChannelIDValue(ch)
-	if clean == "work" {
-		return "work"
-	}
-	return cmp.Or(clean, "general")
+	return cmp.Or(normalizeChannelIDValue(ch), "general")
 }
 
 func parseStoreTimestampUTC(raw string, fallback time.Time) time.Time {

@@ -127,7 +127,6 @@ export interface NormalizedRoute {
   section: string;
   sub: string;
   adminOnly: boolean;
-  openInboxTab: string;
 }
 
 function isSubPrefix(sub: string, name: string) {
@@ -141,7 +140,6 @@ function normalizeTelemetryRoute(sub: string) {
     section: 'overview',
     sub: mapped ? `observability/${mapped}` : 'observability',
     adminOnly: true,
-    openInboxTab: '',
   };
 }
 
@@ -166,7 +164,6 @@ function normalizeOverviewRoute(section: string, sub: string) {
       section: 'overview',
       sub: sub ? `events/${sub}` : 'events',
       adminOnly: true,
-      openInboxTab: '',
     };
   }
 
@@ -177,7 +174,6 @@ function normalizeOverviewRoute(section: string, sub: string) {
       section: 'agent',
       sub: mapLegacyInboxSubToTriage(rest),
       adminOnly: true,
-      openInboxTab: '',
     };
   }
 
@@ -185,7 +181,6 @@ function normalizeOverviewRoute(section: string, sub: string) {
     section: 'overview',
     sub,
     adminOnly: isSubPrefix(sub, 'observability') || isSubPrefix(sub, 'events'),
-    openInboxTab: '',
   };
 }
 
@@ -198,18 +193,18 @@ function normalizeAgentRoute(section: string, sub: string) {
     (section === 'agent' &&
       (isSubPrefix(sub, 'skills') || isSubPrefix(sub, 'actions') || isSubPrefix(sub, 'triage')));
 
-  return { section: 'agent', sub: mappedSub, adminOnly, openInboxTab: '' };
+  return { section: 'agent', sub: mappedSub, adminOnly };
 }
 
 function normalizeFleetRoute(section: string, sub: string) {
   if (section === 'devices') {
-    return { section: 'fleet', sub: 'devices', adminOnly: true, openInboxTab: '' };
+    return { section: 'fleet', sub: 'devices', adminOnly: true };
   }
 
   const adminOnly =
     section === 'fleet' ? sub === 'devices' || sub === 'routing' : sub === 'routing';
 
-  return { section: 'fleet', sub, adminOnly, openInboxTab: '' };
+  return { section: 'fleet', sub, adminOnly };
 }
 
 export function normalizeRoute(rawSection: string, rawSub = '') {
@@ -242,7 +237,6 @@ export function normalizeRoute(rawSection: string, rawSub = '') {
       section: 'agent',
       sub: mapLegacyInboxSubToTriage(sub),
       adminOnly: true,
-      openInboxTab: '',
     };
   }
 
@@ -250,7 +244,6 @@ export function normalizeRoute(rawSection: string, rawSub = '') {
     section,
     sub,
     adminOnly: section === 'chat' || section === 'system',
-    openInboxTab: '',
   };
 }
 
@@ -510,21 +503,19 @@ export function resolveRouteTransition(isAdmin: boolean) {
   const norm = normalizeRoute(rawSection, parsed.sub);
   let section = norm.section;
   let sub = norm.sub;
-  let openInboxTab = norm.openInboxTab;
   let deniedAdmin = false;
 
   if (norm.adminOnly && !isAdmin) {
     deniedAdmin = true;
     section = 'overview';
     sub = '';
-    openInboxTab = '';
 
     if (typeof window !== 'undefined') {
       window.location.hash = '#overview';
     }
   }
 
-  return { section, sub, deniedAdmin, openInboxTab };
+  return { section, sub, deniedAdmin };
 }
 
 export function isRouteTransitionNeeded(
@@ -546,7 +537,7 @@ export function isRouteTransitionNeeded(
     return true;
   }
 
-  return Boolean(norm.openInboxTab) || norm.section !== curRoute || norm.sub !== curSubRoute;
+  return norm.section !== curRoute || norm.sub !== curSubRoute;
 }
 
 export function syncDocumentChatState(isChat: boolean) {

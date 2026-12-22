@@ -1,15 +1,5 @@
 import { api } from '../api';
-import {
-  getArrayProp,
-  getBooleanProp,
-  getNumberProp,
-  getObjectProp,
-  getStringProp,
-  isJsonObject,
-  isString,
-  type JsonObject,
-  toJsonValue,
-} from '../decode';
+import { getStringProp, type JsonObject, toJsonValue } from '../decode';
 import type { ChatMessage } from '../types';
 
 export interface ComposerTopicPrediction {
@@ -154,7 +144,6 @@ export interface ComposerAssistScheduleInput {
   sandboxMode: string;
   locationActive: boolean;
   hasVaultGrant: boolean;
-  isEventsFeed?: boolean;
 }
 
 const SECRET_PATTERNS = [
@@ -172,190 +161,6 @@ export function hasLikelySecretText(text: string) {
   }
 
   return false;
-}
-
-function readStringArray(obj: JsonObject, key: string) {
-  const raw = getArrayProp(obj, key);
-  const out: string[] = [];
-
-  for (const item of raw) {
-    if (isString(item) && item) {
-      out.push(item);
-    }
-  }
-
-  return out;
-}
-
-function decodeTopicPrediction(obj: JsonObject | null) {
-  if (!obj) {
-    return undefined;
-  }
-
-  const rawMode = getStringProp(obj, 'mode', 'new');
-
-  const mode =
-    rawMode === 'existing' || rawMode === 'briefing' || rawMode === 'split' ? rawMode : 'new';
-
-  return {
-    mode,
-    topic_id: getStringProp(obj, 'topic_id') || undefined,
-    topic_slug: getStringProp(obj, 'topic_slug') || undefined,
-    topic_title: getStringProp(obj, 'topic_title') || undefined,
-    briefing_digest_id: getStringProp(obj, 'briefing_digest_id') || undefined,
-    briefing_title: getStringProp(obj, 'briefing_title') || undefined,
-    confidence: getNumberProp(obj, 'confidence') || undefined,
-    referenced_topic_ids: readStringArray(obj, 'referenced_topic_ids'),
-    is_compound_split: getBooleanProp(obj, 'is_compound_split') || undefined,
-    compound_prob: getNumberProp(obj, 'compound_prob') || undefined,
-  } satisfies ComposerTopicPrediction;
-}
-
-function decodeModelTierHint(obj: JsonObject | null) {
-  if (!obj) {
-    return undefined;
-  }
-
-  const rawTier = getStringProp(obj, 'recommended_tier', 'balanced');
-
-  return {
-    frontier_prob: getNumberProp(obj, 'frontier_prob'),
-    recommended_tier: rawTier === 'frontier' ? 'frontier' : 'balanced',
-    borderline: getBooleanProp(obj, 'borderline') || undefined,
-    gate_prob: getNumberProp(obj, 'gate_prob', 0.8),
-    frontier_model: getStringProp(obj, 'frontier_model') || undefined,
-    balanced_model: getStringProp(obj, 'balanced_model') || undefined,
-  } satisfies ComposerModelTierHint;
-}
-
-function decodeDeliveryHint(obj: JsonObject | null) {
-  if (!obj) {
-    return undefined;
-  }
-
-  const raw = getStringProp(obj, 'mode', 'steer');
-  const mode = raw === 'queue' || raw === 'cancel_replace' ? raw : 'steer';
-
-  return {
-    mode,
-    confidence: getNumberProp(obj, 'confidence') || undefined,
-  } satisfies ComposerDeliveryHint;
-}
-
-function decodeFastPathTargetMeta(obj: JsonObject) {
-  return {
-    action_id: getStringProp(obj, 'action_id') || undefined,
-    source: getStringProp(obj, 'source') || undefined,
-    target_kind: getStringProp(obj, 'target_kind') || undefined,
-    execution_policy: getStringProp(obj, 'execution_policy') || undefined,
-    has_form: getBooleanProp(obj, 'has_form') || undefined,
-  };
-}
-
-function decodeFastPathSlotMeta(obj: JsonObject) {
-  return {
-    device: getStringProp(obj, 'device') || undefined,
-    harness: getStringProp(obj, 'harness') || undefined,
-    repo_path: getStringProp(obj, 'repo_path') || undefined,
-    peer_session_id: getStringProp(obj, 'peer_session_id') || undefined,
-    peer_handle: getStringProp(obj, 'peer_handle') || undefined,
-    merge_target_topic_id: getStringProp(obj, 'merge_target_topic_id') || undefined,
-    merge_target_slug: getStringProp(obj, 'merge_target_slug') || undefined,
-    slash_command: getStringProp(obj, 'slash_command') || undefined,
-  };
-}
-
-function decodeFastPathHint(obj: JsonObject | null) {
-  if (!obj) {
-    return undefined;
-  }
-
-  const kind = getStringProp(obj, 'kind');
-
-  if (!kind) {
-    return undefined;
-  }
-
-  return {
-    kind,
-    ...decodeFastPathTargetMeta(obj),
-    confidence: getNumberProp(obj, 'confidence') || undefined,
-    auto_execute: getBooleanProp(obj, 'auto_execute') || undefined,
-    label: getStringProp(obj, 'label', kind),
-    ...decodeFastPathSlotMeta(obj),
-  } satisfies ComposerFastPathHint;
-}
-
-function decodeNudgeOptions(item: JsonObject) {
-  const opts: ComposerOption[] = [];
-
-  for (const opt of getArrayProp(item, 'options')) {
-    if (!isJsonObject(opt)) {
-      continue;
-    }
-
-    const optVal = getStringProp(opt, 'value');
-    const optLabel = getStringProp(opt, 'label', optVal);
-
-    if (optVal) {
-      opts.push({ label: optLabel, value: optVal });
-    }
-  }
-
-  return opts.length > 0 ? opts : undefined;
-}
-
-function decodeNudges(arr: ReturnType<typeof getArrayProp>) {
-  const out: ComposerNudge[] = [];
-
-  for (const item of arr) {
-    if (!isJsonObject(item)) {
-      continue;
-    }
-
-    const kind = getStringProp(item, 'kind');
-    const label = getStringProp(item, 'label');
-
-    if (!(kind && label)) {
-      continue;
-    }
-
-    out.push({
-      kind,
-      label,
-      detail: getStringProp(item, 'detail') || undefined,
-      target_channel: getStringProp(item, 'target_channel') || undefined,
-      options: decodeNudgeOptions(item),
-      confidence: getNumberProp(item, 'confidence') || undefined,
-    });
-  }
-
-  return out;
-}
-
-export function decodeComposerAssistResponse(raw: JsonObject) {
-  return {
-    enabled: getBooleanProp(raw, 'enabled'),
-    topic: decodeTopicPrediction(getObjectProp(raw, 'topic')),
-    model_tier: decodeModelTierHint(getObjectProp(raw, 'model_tier')),
-    delivery: decodeDeliveryHint(getObjectProp(raw, 'delivery')),
-    fast_path: decodeFastPathHint(getObjectProp(raw, 'fast_path')),
-    nudges: decodeNudges(getArrayProp(raw, 'nudges')),
-    warmed_mcp_servers: readStringArray(raw, 'warmed_mcp_servers'),
-  } satisfies ComposerAssistResponse;
-}
-
-export function decodeSpawnPrefill(obj: JsonObject | null) {
-  if (!obj) {
-    return undefined;
-  }
-
-  return {
-    device: getStringProp(obj, 'device') || undefined,
-    harness: getStringProp(obj, 'harness') || undefined,
-    repo_path: getStringProp(obj, 'repo_path') || undefined,
-    prompt: getStringProp(obj, 'prompt') || undefined,
-  } satisfies ComposerSpawnPrefill;
 }
 
 export async function executeComposerFastPath(payload: {
@@ -399,17 +204,16 @@ export async function executeComposerFastPath(payload: {
     body.peer_session_id = payload.peerSessionId;
   }
 
-  const raw = await api('POST', '/v1/assistant/composer/fastpath', body);
+  const res = await api<Partial<ComposerFastPathResult>>(
+    'POST',
+    '/v1/assistant/composer/fastpath',
+    body
+  );
 
   return {
-    handled: getBooleanProp(raw, 'handled'),
-    kind: getStringProp(raw, 'kind', payload.kind),
-    fallback: getStringProp(raw, 'fallback') || undefined,
-    reason: getStringProp(raw, 'reason') || undefined,
-    summary: getStringProp(raw, 'summary') || undefined,
-    topic_id: getStringProp(raw, 'topic_id') || undefined,
-    modal_prefill: decodeSpawnPrefill(getObjectProp(raw, 'modal_prefill')),
-    event_seq: getNumberProp(raw, 'event_seq') || undefined,
+    ...res,
+    handled: Boolean(res.handled),
+    kind: res.kind || payload.kind,
   } satisfies ComposerFastPathResult;
 }
 

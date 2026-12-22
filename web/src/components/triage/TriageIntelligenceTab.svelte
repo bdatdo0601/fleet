@@ -164,20 +164,20 @@
     }
   }
 
-  function openNoiseRuleModal(sig: SourceSignalStats) {
+  function openRouteRuleModal(sig: SourceSignalStats) {
     const matchExpr = suggestMatchExprFromSubject({
       category: sig.category,
       traceKey: sig.sample_trace_key,
     });
 
     appStore.openModal(
-      "Create Noise Rule from Source Signal",
+      "Create Routing Rule from Source Signal",
       CreateTriageRuleModal,
       {
-        initialName: `Mute ${sig.source_key}`,
+        initialName: `Route ${sig.source_key}`,
         initialMatchExpr: matchExpr,
-        initialAction: "noise",
-        initialReason: `Muted low-signal source ${sig.source_key} (${sig.surfaced} surfaced, ${sig.opened + sig.investigated} opened)`,
+        initialAction: "pass_to_llm",
+        initialReason: `Routing rule for ${sig.source_key} (${sig.surfaced} surfaced, ${sig.opened + sig.investigated} opened)`,
         category: sig.category,
         traceKey: sig.sample_trace_key,
         onNavigate,
@@ -299,7 +299,7 @@
       <div>
         <strong class="text-sm">Source Signal Precision ({overview.window_days}d)</strong>
         <p class="m-0 text-xs text-text-muted">
-          Surfaced volume versus thread opens, investigations, snoozes, and noise rules injected into Stage 2 prompt evaluation.
+          Surfaced volume versus thread opens, investigations, snoozes, and ranking feedback injected into Stage 2 prompt evaluation. Marking items done is tracked as a neutral read acknowledgment, not a negative signal.
         </p>
       </div>
 
@@ -315,7 +315,7 @@
               <tr>
                 <th class={TABLE_TH_CLS}>Source</th>
                 <th class={TABLE_TH_CLS}>Signal</th>
-                <th class={TABLE_TH_CLS}>Surfaced / Noise</th>
+                <th class={TABLE_TH_CLS}>Surfaced / Digest-only</th>
                 <th class={TABLE_TH_CLS}>Opened + Investigated</th>
                 <th class={TABLE_TH_CLS}>Feedback</th>
                 <th class={TABLE_TH_CLS}>Action</th>
@@ -338,7 +338,7 @@
                   </td>
                   <td class={TABLE_TD_CLS} data-label="Surfaced">
                     <span class="font-mono text-xs tabular-nums">
-                      {sig.surfaced} surfaced · {sig.digests_dropped} noise
+                      {sig.surfaced} surfaced · {sig.digests_withheld ?? sig.digests_dropped} digest-only
                     </span>
                   </td>
                   <td class={TABLE_TD_CLS} data-label="Engagement">
@@ -348,16 +348,16 @@
                   </td>
                   <td class={TABLE_TD_CLS} data-label="Feedback">
                     <span class="font-mono text-[11px] text-text-muted tabular-nums">
-                      {sig.done} done · {sig.user_noise ?? 0} noise · {sig.snoozed} snooze · {sig.rule_created} rules
+                      {sig.done} done · {sig.ranked_lower ?? sig.user_noise ?? 0} lower · {sig.ranked_higher ?? 0} higher · {sig.snoozed} snooze
                     </span>
                   </td>
                   <td class={TABLE_TD_CLS} data-label="Action">
                     <button
                       type="button"
                       class="btn btn-sm"
-                      onclick={() => openNoiseRuleModal(sig)}
+                      onclick={() => openRouteRuleModal(sig)}
                     >
-                      + Noise Rule
+                      + Route Rule
                     </button>
                   </td>
                 </tr>

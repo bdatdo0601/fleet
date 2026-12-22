@@ -44,8 +44,8 @@ func TestExtractFieldsSuccessPNullAndZDR(t *testing.T) {
 				}
 			},
 			"usage": {
-				"prompt_tokens": 35,
-				"completion_tokens": 0,
+				"input_tokens": 35,
+				"output_tokens": 0,
 				"cost": 0.0000035
 			}
 		}`))
@@ -61,21 +61,32 @@ func TestExtractFieldsSuccessPNullAndZDR(t *testing.T) {
 		mu.Unlock()
 	}
 
-	// Verify openrouter.ai URL helper attaches ZDR and maps to /api/alpha/extractions.
+	// Verify openrouter.ai URL helper attaches ZDR, omits unsupported usage key, and maps to /api/alpha/extractions.
 	orBody := BuildExtractionsRequestBody(Config{
 		BaseURL:         "https://openrouter.ai/api/v1",
 		ExtractionModel: "cloudflare/clairic",
 		ZDR:             true,
 		DataCollection:  "deny",
 	}, "remind me to buy eggs", map[string]ExtractionFieldSpec{
-		"title":   {Type: "text", Instructions: "Reminder item"},
+		"title":   {Type: "text", Instructions: "Reminder item", Decimals: 2, Items: "text"},
 		"fire_at": {Type: "datetime", Instructions: "Target fire time"},
 	})
 	if ep := extractionsEndpoint("https://openrouter.ai/api/v1"); ep != "https://openrouter.ai/api/alpha/extractions" {
 		t.Fatalf("unexpected openrouter extractions endpoint: %q", ep)
 	}
+	if _, hasUsage := orBody["usage"]; hasUsage {
+		t.Fatalf("expected OpenRouter extractions body to omit unsupported usage key, got %#v", orBody["usage"])
+	}
 	if prov, _ := orBody["provider"].(map[string]any); prov["zdr"] != true || prov["data_collection"] != "deny" {
 		t.Fatalf("expected ZDR provider metadata on OpenRouter body, got %#v", orBody["provider"])
+	}
+	if fieldsMap, _ := orBody["fields"].(map[string]any); fieldsMap != nil {
+		if titleField, _ := fieldsMap["title"].(map[string]any); titleField["decimals"] != nil || titleField["items"] != nil {
+			t.Fatalf("expected text field to omit decimals and items for strict schema, got %#v", titleField)
+		}
+	}
+	if objStateBody := BuildExtractionsRequestBody(Config{ExtractionModel: "cloudflare/clairic"}, map[string]any{"k": "v"}, map[string]ExtractionFieldSpec{"title": {Type: "text"}}); objStateBody["state"] != `{"k":"v"}` {
+		t.Fatalf("expected non-string extraction state serialized as JSON string, got %#v", objStateBody["state"])
 	}
 
 	cfg := Config{

@@ -28,7 +28,6 @@ import {
   type ComposerOption,
   type ComposerSpawnPrefill,
   type ComposerTopicPrediction,
-  decodeComposerAssistResponse,
   executeComposerFastPath,
   hasLikelySecretText,
   resolveEffectiveDeliveryMode,
@@ -56,7 +55,6 @@ export {
   type ComposerOption,
   type ComposerSpawnPrefill,
   type ComposerTopicPrediction,
-  decodeComposerAssistResponse,
   executeComposerAction,
   executeComposerFastPath,
   hasLikelySecretText,
@@ -208,7 +206,7 @@ export function createComposerAssistController(opts: {
 
   const schedule = (input: ComposerAssistScheduleInput) => {
     const trimmed = input.draft.trim();
-    const disabled = input.isEventsFeed || trimmed.length < 6 || trimmed.startsWith('/');
+    const disabled = trimmed.length < 6 || trimmed.startsWith('/');
 
     if (disabled) {
       clearTimerAndAbort();
@@ -270,20 +268,21 @@ export function createComposerAssistController(opts: {
         has_vault_grant: input.hasVaultGrant,
       };
 
-      void api('POST', '/v1/assistant/composer/assist', body, { signal: ctrl.signal })
-        .then((raw) => {
+      void api<ComposerAssistResponse>('POST', '/v1/assistant/composer/assist', body, {
+        signal: ctrl.signal,
+      })
+        .then((decoded) => {
           if (seq !== reqSeq || ctrl.signal.aborted) {
             return;
           }
 
-          const decoded = decodeComposerAssistResponse(raw);
           settledKey = key;
           state.response = decoded.enabled ? decoded : null;
           state.loading = false;
           emit();
 
-          const needsLoc = decoded.nudges.some(
-            (n) => n.kind === 'needs_location' && (n.confidence ?? 0) >= 0.75
+          const needsLoc = Boolean(
+            decoded.nudges?.some((n) => n.kind === 'needs_location' && (n.confidence ?? 0) >= 0.75)
           );
 
           if (needsLoc) {

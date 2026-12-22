@@ -2,15 +2,14 @@ import AgentFollowUpModal from '../components/agents/AgentFollowUpModal.svelte';
 import AgentInspectModal from '../components/agents/AgentInspectModal.svelte';
 import AgentSpawnModal from '../components/agents/AgentSpawnModal.svelte';
 import type { AgentStateChip, FollowUpResponse, SpawnSessionResponse } from './agents';
-import { api, fetchPathsCatalog } from './api';
-import { isString } from './decode';
-import { reconcileKeyedArray, reconcileValue } from './reconcile';
+import { loadSpawnMetadata } from './agentsSpawn';
+import { api } from './api';
+import { isBoolean, isString, type JsonObject } from './decode';
 import { appStore } from './stores/app.svelte';
 import type {
   AgentArtifactEntry,
   AgentRoutingConfig,
   AgentSession,
-  DeviceRecord,
   PathsCatalog,
   ProviderNode,
 } from './types';
@@ -112,20 +111,8 @@ export async function openSpawnSessionModal(
   initial: SpawnInitialOptions = {}
 ) {
   try {
-    const [provRes, devicesRes, pathsCatalog] = await Promise.all([
-      api<{ config?: AgentRoutingConfig; nodes?: ProviderNode[] }>('GET', '/v1/providers'),
-      api<{ devices?: DeviceRecord[] }>('GET', '/v1/devices'),
-      fetchPathsCatalog(),
-    ]);
-
-    const cfg = provRes.config || {};
-    const nodes = provRes.nodes || [];
-
-    const devices = (devicesRes.devices || [])
-      .filter((d) => !d.revoked_at && d.kind !== 'mobile')
-      .map((d) => d.name);
-
-    openSpawnModal(nodes, initial, pathsCatalog, cfg, onSpawned, devices);
+    const meta = await loadSpawnMetadata();
+    openSpawnModal(meta.nodes, initial, meta.pathsCatalog, meta.config, onSpawned, meta.devices);
   } catch (err) {
     appStore.toast(err instanceof Error ? err.message : 'Failed to load spawn options', 'error');
   }
@@ -160,62 +147,36 @@ export const persistedAgentFilter: PersistedAgentsFilter = {
   query: '',
 };
 
-export interface AgentSessionsSSEOpts {
-  getTab: () => AgentsTab;
-  getSessions: () => AgentSession[];
-  setSessions: (next: AgentSession[]) => void;
+/** Progress events are full hub snapshots when session_id, state, and live are present. */
+export function isSessionSnapshot(data?: JsonObject | null): data is JsonObject & AgentSession {
+  return Boolean(
+    data &&
+      isString(data.session_id) &&
+      data.session_id &&
+      isString(data.state) &&
+      data.state &&
+      isBoolean(data.live)
+  );
 }
 
-export function subscribeAgentSessionsSSE(opts: AgentSessionsSSEOpts) {
+export function isStaleSessionSnapshot(
+  previous: Pick<AgentSession, 'updated_at'>,
+  incoming: Pick<AgentSession, 'updated_at'>
+) {
+  return Boolean(
+    previous.updated_at &&
+      incoming.updated_at &&
+      Date.parse(previous.updated_at) > Date.parse(incoming.updated_at)
+  );
+}
+
+export function subscribeSessionProgressSSE(
+  sessionId: string,
+  onUpdate: (updated: Partial<AgentSession>) => void
+) {
   if (typeof window === 'undefined') {
     return () => undefined;
   }
-
-  let sseTimer: ReturnType<typeof setTimeout> | null = null;
-  let reloadSeq = 0;
-  let needReload = false;
-
-  const applySessionProgressUpdate = (updated: AgentSession | undefined) => {
-    if (!updated?.session_id) {
-      return false;
-    }
-
-    const current = opts.getSessions();
-    const existing = current.find((s) => s.session_id === updated.session_id);
-
-    if (!existing) {
-      return false;
-    }
-
-    reconcileValue(existing, { ...existing, ...updated });
-    opts.setSessions(current);
-
-    return true;
-  };
-
-  const refreshSessionsAndDraw = async () => {
-    if (!needReload) {
-      return;
-    }
-
-    needReload = false;
-    const seq = ++reloadSeq;
-
-    try {
-      const res = await api<{ sessions?: AgentSession[] }>(
-        'GET',
-        '/v1/sessions?include_closed=true'
-      );
-
-      if (seq === reloadSeq) {
-        opts.setSessions(
-          reconcileKeyedArray(opts.getSessions(), res.sessions || [], (s) => s.session_id)
-        );
-      }
-    } catch {
-      return;
-    }
-  };
 
   const onSSE = (ev: Event) => {
     if (!(ev instanceof CustomEvent)) {
@@ -223,39 +184,25 @@ export function subscribeAgentSessionsSSE(opts: AgentSessionsSSEOpts) {
     }
 
     // WARNING: fleet-sse dispatches CustomEvent with { type, payload } detail from appStore.dispatchSSE.
-    const customEv = ev as CustomEvent<{ type?: string; payload?: { data?: AgentSession } }>;
-    const t = customEv.detail.type || '';
+    const customEv = ev as CustomEvent<{
+      type?: string;
+      payload?: { data?: Partial<AgentSession> };
+    }>;
 
-    if (t !== 'session_progress' && t !== 'attention_updated') {
+    if (customEv.detail.type !== 'session_progress') {
       return;
     }
 
-    if (opts.getTab() !== 'sessions' || appStore.modalOpen || appStore.editing) {
-      return;
-    }
+    const updated = customEv.detail.payload?.data;
 
-    if (t !== 'session_progress' || !applySessionProgressUpdate(customEv.detail.payload?.data)) {
-      needReload = true;
+    if (updated && updated.session_id === sessionId) {
+      onUpdate(updated);
     }
-
-    if (sseTimer) {
-      clearTimeout(sseTimer);
-    }
-
-    sseTimer = setTimeout(() => {
-      sseTimer = null;
-      void refreshSessionsAndDraw();
-    }, 350);
   };
 
   window.addEventListener('fleet-sse', onSSE);
 
   return () => {
     window.removeEventListener('fleet-sse', onSSE);
-
-    if (sseTimer) {
-      clearTimeout(sseTimer);
-      sseTimer = null;
-    }
   };
 }

@@ -263,17 +263,11 @@ func baselineScaffoldSeeds() map[string]string {
 
 You are the user's calm, concise always-on chief of staff running on the Fleet lighthouse.
 - Prefer direct answers and short bullet points for mobile reading; never claim an action succeeded unless tool output confirmed it.
-- Keep _agent/memory/REFLECTIONS.md and _skills concise; put engineering conventions in fleet memory.
+- Keep _skills concise; save durable context and conventions in Fleet Memory (fleet_memory_set/memory_remember).
 - Check memory before spawn/merge/kill/PR/order/booking.
-- Self-modify proactively: edit _agent/SOUL.md, _skills/, or _tools/, update settings via assistant_config_*, or spawn a coding agent on the fleet repo for core Go/UI fixes.
+- Self-modify proactively: edit _agent/SOUL.md, _skills/, _agents/, or _tools/, update settings via assistant_config_*, or spawn a coding agent on the fleet repo for core Go/UI fixes.
 `,
 		styleguide.VaultRelPath: styleguide.DefaultGuide,
-		"_agent/memory/REFLECTIONS.md": `# Reflections
-_Condensed durable personal context and active projects._
-`,
-		"_agent/memory/OBSERVATIONS.md": `# Observations
-_Append-only dated observation log maintained by the background Observer._
-`,
 		"_agent/memory/STREAM_PREFS.md": `# Event Stream Preferences
 _Learned routing, escalation, and mute preferences distilled from your Digest actions and chat instructions._
 `,
@@ -315,7 +309,7 @@ Pick the lightest, safest tool that actually has the permissions required. Never
 
 | Goal | Use This | Do NOT Use |
 | --- | --- | --- |
-| Change assistant settings, models (` + "`default_chat`" + `, ` + "`fast`" + `, ` + "`frontier`" + `, ` + "`observer`" + `, ` + "`reflector`" + `, ` + "`decision`" + `), aliases, ` + "`routing`" + `, ` + "`zdr`" + `, quiet hours, ` + "`sandbox`" + `, ` + "`local_llm`" + `, ` + "`transcribe`" + `, ` + "`discord`" + `, ` + "`notifications`" + `, or ` + "`channel_model`" + ` (` + "`host_access`" + ` and ` + "`auto_approve`" + ` are Settings/CLI-only) | ` + "`assistant_config_get`" + ` -> ` + "`assistant_config_update`" + ` | ` + "`host_*`" + ` (` + "`assistant.json`" + ` is hard-denied) or ` + "`fleet_spawn_agent`" + ` |
+| Change assistant settings, models (` + "`default_chat`" + `, ` + "`fast`" + `, ` + "`frontier`" + `, ` + "`observer`" + `, ` + "`decision`" + `), aliases, ` + "`routing`" + `, ` + "`zdr`" + `, quiet hours, ` + "`sandbox`" + `, ` + "`local_llm`" + `, ` + "`transcribe`" + `, ` + "`discord`" + `, ` + "`notifications`" + `, or ` + "`channel_model`" + ` (` + "`host_access`" + ` and ` + "`auto_approve`" + ` are Settings/CLI-only) | ` + "`assistant_config_get`" + ` -> ` + "`assistant_config_update`" + ` | ` + "`host_*`" + ` (` + "`assistant.json`" + ` is hard-denied) or ` + "`fleet_spawn_agent`" + ` |
 | Add, update, restart, test, remove, or OAuth-connect MCP servers (` + "`mcp_servers`" + `) | ` + "`mcp_list`" + `, ` + "`onepassword_list_items`" + `/` + "`onepassword_get_item_meta`" + `, ` + "`mcp_configure`" + `, ` + "`mcp_oauth_connect`" + `, ` + "`mcp_restart`" + `, ` + "`mcp_test`" + `, ` + "`mcp_remove`" + ` | ` + "`assistant_config_update`" + `, ` + "`host_*`" + `, or spawning an agent (unless a stdio MCP binary itself must be installed on the host) |
 | Read lighthouse logs or files inside a configured ` + "`host_access.paths`" + ` mount (e.g. ` + "`~/.fleet/*.log`" + `, ` + "`~/.config/...`" + `) | ` + "`host_list_dir`" + `, ` + "`host_read_file`" + ` | ` + "`fleet_spawn_agent`" + ` or ` + "`host_exec`" + ` with ` + "`cat`" + ` |
 | Small targeted edit to a file inside a configured ` + "`read_write`" + ` ` + "`host_access.paths`" + ` mount | ` + "`host_edit_file`" + ` / ` + "`host_write_file`" + ` | ` + "`fleet_spawn_agent`" + ` |

@@ -4,13 +4,25 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, relTime } from "../../lib/api";
+  import { ApiError, api, relTime } from "../../lib/api";
   import type { MemoryEntry, MemoryRevision } from "../../lib/memory";
   import type { MemoryDetailResponse } from "../../lib/memoryModals";
+  import {
+    extractRevisionConflict,
+    fetchMemoryEvidence,
+    type MemoryEvidence,
+    suppressMemory,
+    unsuppressMemory,
+  } from "../../lib/memoryV2";
   import { appStore } from "../../lib/stores/app.svelte";
-  import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
+  import { CODE_PRE_CLS } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
   import Field from "../Field.svelte";
+  import AlertBanner from "../ui/AlertBanner.svelte";
+  import Card from "../ui/Card.svelte";
+  import EmptyState from "../ui/EmptyState.svelte";
+  import MemoryEntryFields from "./MemoryEntryFields.svelte";
+  import MemoryEvidenceList from "./MemoryEvidenceList.svelte";
 
   interface Props {
     scope: string;
@@ -42,6 +54,9 @@
   let toTier = $state("always");
   let toLock = $state(false);
   let promoting = $state(false);
+  let evidence = $state<MemoryEvidence[]>([]);
+  let evidenceLoading = $state(false);
+  let conflictMsg = $state("");
 
   function syncFormFromEntry(it: MemoryEntry) {
     kind = it.kind;
@@ -73,11 +88,37 @@
     }
   }
 
+  async function loadEvidenceList() {
+    evidenceLoading = true;
+
+    try {
+      evidence = await fetchMemoryEvidence(scope, key);
+    } catch {
+      evidence = [];
+    } finally {
+      evidenceLoading = false;
+    }
+  }
+
   $effect(() => {
     if (!initialDetail) {
       void reloadDetail();
     }
+
+    void loadEvidenceList();
   });
+
+  function reportWriteError(err: Error | null, fallback: string) {
+    const conflict = err instanceof ApiError ? extractRevisionConflict(err) : null;
+
+    if (conflict) {
+      conflictMsg = `${conflict.message}${conflict.currentRevision ? ` (server rev ${conflict.currentRevision})` : ""} Reload to merge changes.`;
+
+      return;
+    }
+
+    appStore.toast(err ? err.message : fallback, "error");
+  }
 
   async function handleSave(ev: SubmitEvent) {
     ev.preventDefault();
@@ -87,6 +128,7 @@
     }
 
     saving = true;
+    conflictMsg = "";
 
     try {
       const res = await api<{ action: string; memory: MemoryEntry }>("POST", "/v1/memory", {
@@ -99,6 +141,7 @@
         body,
         source: "human",
         locked,
+        expected_revision: entry.revision,
         reason: reason.trim() || "web_edit",
         enqueue_curate: enqueueCurate,
       });
@@ -107,7 +150,33 @@
       await onDone?.();
       await reloadDetail();
     } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to save changes", "error");
+      reportWriteError(err instanceof Error ? err : null, "Failed to save changes");
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function handleToggleSuppress() {
+    if (!entry || saving) {
+      return;
+    }
+
+    saving = true;
+    conflictMsg = "";
+
+    try {
+      if (entry.status === "suppressed") {
+        await unsuppressMemory(entry.scope, entry.key, entry.revision);
+        appStore.toast(`Restored ${entry.scope}/${entry.key}`, "ok");
+      } else {
+        await suppressMemory(entry.scope, entry.key, entry.revision);
+        appStore.toast(`Suppressed ${entry.scope}/${entry.key}`, "ok");
+      }
+
+      await onDone?.();
+      await reloadDetail();
+    } catch (err) {
+      reportWriteError(err instanceof Error ? err : null, "Action failed");
     } finally {
       saving = false;
     }
@@ -231,20 +300,22 @@
 </script>
 
 {#if loading}
-  <div
-    class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]"
-  >
-    Loading memory…
-  </div>
+  <EmptyState description="Loading memory…" />
 {:else if loadError && !entry}
-  <div
-    class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5 rounded-[10px] border border-current/24 text-[13px] bg-danger-bg text-danger-text"
-  >
-    {loadError}
-  </div>
+  <AlertBanner variant="danger" role="alert">{loadError}</AlertBanner>
 {:else if entry}
   <div class="grid gap-3 min-w-0">
     <form class="grid gap-3 min-w-0" onsubmit={handleSave}>
+      {#if conflictMsg}
+        <AlertBanner variant="warn" role="alert">
+          <div class="flex flex-wrap items-center justify-between gap-2 w-full">
+            <span>{conflictMsg}</span>
+            <button type="button" class="btn btn-sm" onclick={() => { conflictMsg = ""; void reloadDetail(); }}>
+              Reload Latest
+            </button>
+          </div>
+        </AlertBanner>
+      {/if}
       <div class="flex flex-wrap items-center justify-between gap-1.5">
         <div class="flex flex-wrap items-center gap-1.5">
           <Badge text={`rev ${entry.revision}`} variant="info" />
@@ -256,86 +327,49 @@
         <span class="text-xs text-text-soft">{`Updated ${relTime(entry.updated_at)}`}</span>
       </div>
 
-      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
-        <Field label="Kind">
-          {#snippet children(controlId)}
-            <select id={controlId} bind:value={kind}>
-              {#each ["preference", "feedback", "project", "reference"] as k (k)}
-                <option value={k}>{k}</option>
-              {/each}
-            </select>
-          {/snippet}
-        </Field>
+      <MemoryEntryFields
+        bind:kind
+        bind:tier
+        bind:summary
+        bind:body
+        bind:locked
+        bind:enqueueCurate
+        bodyRows={8}
+        lockedLabel="Locked"
+        enqueueLabel="Enqueue curate"
+        inlineCheckboxes={true}
+      >
+        {#snippet extraAfterKindTier()}
+          <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
+            <Field label="Status">
+              {#snippet children(controlId)}
+                <select id={controlId} bind:value={status}>
+                  {#each ["active", "suppressed", "archived", "superseded"] as s (s)}
+                    <option value={s}>{s}</option>
+                  {/each}
+                </select>
+              {/snippet}
+            </Field>
 
-        <Field label="Tier">
-          {#snippet children(controlId)}
-            <select id={controlId} bind:value={tier}>
-              {#each ["always", "searchable"] as t (t)}
-                <option value={t}>{t}</option>
-              {/each}
-            </select>
-          {/snippet}
-        </Field>
-      </div>
-
-      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
-        <Field label="Status">
-          {#snippet children(controlId)}
-            <select id={controlId} bind:value={status}>
-              {#each ["active", "archived", "superseded"] as s (s)}
-                <option value={s}>{s}</option>
-              {/each}
-            </select>
-          {/snippet}
-        </Field>
-
-        <Field label="Edit Reason">
-          {#snippet children(controlId)}
-            <input id={controlId} type="text" placeholder="web_edit" bind:value={reason} />
-          {/snippet}
-        </Field>
-      </div>
-
-      <Field label="Summary">
-        {#snippet children(controlId)}
-          <input id={controlId} type="text" bind:value={summary} />
+            <Field label="Edit Reason">
+              {#snippet children(controlId)}
+                <input id={controlId} type="text" placeholder="web_edit" bind:value={reason} />
+              {/snippet}
+            </Field>
+          </div>
         {/snippet}
-      </Field>
-
-      <Field label="Body">
-        {#snippet children(controlId)}
-          <textarea
-            id={controlId}
-            rows={8}
-            bind:value={body}
-            onkeydown={handleFormTextareaKeydown}
-          ></textarea>
-        {/snippet}
-      </Field>
-
-      <div class="flex flex-wrap items-center gap-1.5">
-        <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
-          <input
-            type="checkbox"
-            class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
-            bind:checked={locked}
-          />
-          Locked
-        </label>
-        <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
-          <input
-            type="checkbox"
-            class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
-            bind:checked={enqueueCurate}
-          />
-          Enqueue curate
-        </label>
-      </div>
+      </MemoryEntryFields>
 
       <div class="flex flex-wrap items-center justify-between gap-1.5">
         <div class="flex flex-wrap items-center gap-1.5">
           <button type="button" class="btn btn-sm" onclick={() => (showPromote = !showPromote)}>
             Promote…
+          </button>
+          <button type="button" class="btn btn-sm" disabled={saving} onclick={() => void handleToggleSuppress()}>
+            {entry.status === "suppressed" ? "Restore" : "Suppress"}
+          </button>
+          <button type="button" class="btn btn-sm" onclick={() => (locked = !locked)}>
+            {locked ? "Unlock" : "Lock"}
           </button>
           {#if entry.status !== "archived"}
             <button type="button" class="btn btn-sm" onclick={handleArchive}>
@@ -350,9 +384,7 @@
       </div>
     </form>
 
-    <div
-      class={`${showPromote ? "" : "hidden "}bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 mt-2`}
-    >
+    <Card className={`${showPromote ? "" : "hidden "}mt-2`}>
       <div class="grid gap-3 min-w-0">
         <h3 class="m-0 text-[14px] font-semibold text-text">Promote / Copy Entry</h3>
         <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
@@ -393,9 +425,11 @@
           </button>
         </div>
       </div>
-    </div>
+    </Card>
 
-    <div class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 mt-3">
+    <MemoryEvidenceList {evidence} loading={evidenceLoading} />
+
+    <Card className="mt-3">
       <h3 class="mt-0 mb-2 text-[14px] font-semibold text-text">{`Revision History (${history.length})`}</h3>
       {#each history as r (r.revision)}
         <details class="border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 mt-2">
@@ -403,9 +437,7 @@
             {`r${r.revision} · ${r.status} · ${r.source} · ${relTime(r.created_at)} · ${r.reason}`}
           </summary>
           <div class="mt-2 grid gap-3 min-w-0">
-            <pre
-              class="font-mono text-xs leading-[1.45] bg-code-bg border border-border rounded-[6px] px-3 py-2.5 whitespace-pre-wrap wrap-anywhere break-words overflow-x-auto min-w-0 max-w-full m-0"
-            >{r.body}</pre>
+            <pre class={CODE_PRE_CLS}>{r.body}</pre>
             <div class="flex flex-wrap items-center justify-end gap-1.5">
               <button type="button" class="btn btn-sm" onclick={() => handleRevert(r)}>
                 {`Revert to r${r.revision}`}
@@ -414,6 +446,6 @@
           </div>
         </details>
       {/each}
-    </div>
+    </Card>
   </div>
 {/if}

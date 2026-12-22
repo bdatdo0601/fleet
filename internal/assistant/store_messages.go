@@ -38,7 +38,6 @@ type Message struct {
 	Widgets          []WidgetPayload `json:"widgets,omitempty"`
 	Source           string          `json:"source,omitempty"`
 	ExternalID       string          `json:"external_id,omitempty"`
-	Observed         bool            `json:"observed"`
 	CreatedAt        string          `json:"created_at"`
 }
 
@@ -54,19 +53,15 @@ func appendMessageExec(exec sqlExecer, m Message) (Message, error) {
 		}
 		widgetsRaw = string(b)
 	}
-	obs := 0
-	if m.Observed {
-		obs = 1
-	}
 	res, err := exec.Exec(
 		`INSERT INTO assistant_messages(
 			channel_id, context_epoch, topic_id, reply_to_id, role, content, model,
 			prompt_tokens, cached_tokens, completion_tokens, cost_usd,
-			tool_calls_json, tool_call_id, widgets_json, source, external_id, observed, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			tool_calls_json, tool_call_id, widgets_json, source, external_id, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.ChannelID, max(m.ContextEpoch, 1), strings.TrimSpace(m.TopicID), m.ReplyToID, m.Role, m.Content, m.Model,
 		m.PromptTokens, m.CachedTokens, m.CompletionTokens, m.CostUSD,
-		m.ToolCallsJSON, m.ToolCallID, widgetsRaw, m.Source, m.ExternalID, obs, m.CreatedAt,
+		m.ToolCallsJSON, m.ToolCallID, widgetsRaw, m.Source, m.ExternalID, m.CreatedAt,
 	)
 	if err != nil {
 		return Message{}, err
@@ -99,7 +94,7 @@ func (s *Store) UpdateMessageContent(id int64, content string) error {
 
 const messageSelectCols = `id, channel_id, context_epoch, topic_id, reply_to_id, role, content, model,
 	prompt_tokens, cached_tokens, completion_tokens, cost_usd,
-	tool_calls_json, tool_call_id, widgets_json, source, external_id, observed, created_at`
+	tool_calls_json, tool_call_id, widgets_json, source, external_id, created_at`
 
 type rawScannedMessage struct {
 	msg        Message
@@ -108,15 +103,13 @@ type rawScannedMessage struct {
 
 func scanMessageRaw(scanner interface{ Scan(...any) error }) (rawScannedMessage, error) {
 	var out rawScannedMessage
-	var obs int
 	if err := scanner.Scan(
 		&out.msg.ID, &out.msg.ChannelID, &out.msg.ContextEpoch, &out.msg.TopicID, &out.msg.ReplyToID, &out.msg.Role, &out.msg.Content, &out.msg.Model,
 		&out.msg.PromptTokens, &out.msg.CachedTokens, &out.msg.CompletionTokens, &out.msg.CostUSD,
-		&out.msg.ToolCallsJSON, &out.msg.ToolCallID, &out.widgetsRaw, &out.msg.Source, &out.msg.ExternalID, &obs, &out.msg.CreatedAt,
+		&out.msg.ToolCallsJSON, &out.msg.ToolCallID, &out.widgetsRaw, &out.msg.Source, &out.msg.ExternalID, &out.msg.CreatedAt,
 	); err != nil {
 		return rawScannedMessage{}, err
 	}
-	out.msg.Observed = obs != 0
 	return out, nil
 }
 
@@ -166,26 +159,9 @@ func (s *Store) GetMessageWidgets(channelID string, msgID int64) ([]WidgetPayloa
 	return widgets, nil
 }
 
-// ListContextMessages returns unobserved messages for the active (channel_id, context_epoch).
+// ListContextMessages returns verbatim messages for the active (channel_id, context_epoch).
 func (s *Store) ListContextMessages(channelID string, epoch, limit int) ([]Message, error) {
 	return s.ListTopicContextMessages(channelID, epoch, "", limit)
-}
-
-// ListUnobservedMessages returns unobserved user/assistant messages across channels for Observational Memory.
-func (s *Store) ListUnobservedMessages(channelID string, limit int) ([]Message, error) {
-	return s.listUnobservedWhere(channelID, "", limit)
-}
-
-// MarkMessagesObserved marks message IDs <= maxID as observed.
-func (s *Store) MarkMessagesObserved(channelID string, maxID int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if channelID != "" {
-		_, err := s.db.Exec(`UPDATE assistant_messages SET observed = 1 WHERE channel_id = ? AND id <= ? AND observed = 0`, channelID, maxID)
-		return err
-	}
-	_, err := s.db.Exec(`UPDATE assistant_messages SET observed = 1 WHERE id <= ? AND observed = 0`, maxID)
-	return err
 }
 
 // GetMessageModel returns the recorded model slug for a stored message ID.

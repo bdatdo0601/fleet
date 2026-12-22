@@ -13,13 +13,13 @@
   import { appStore } from "../../lib/stores/app.svelte";
   import type { BriefingLinkSuggestion, BriefingTrack } from "../../lib/triageTypes";
   import Badge from "../Badge.svelte";
-  import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
 
   interface Props {
     briefingId: string;
     tracks?: BriefingTrack[];
     suggestedLinks?: BriefingLinkSuggestion[];
     mode: "collapsed" | "expanded";
+    showTrackPills?: boolean;
     busy?: boolean;
     onChanged?: () => Promise<void> | void;
   }
@@ -29,6 +29,7 @@
     tracks = [],
     suggestedLinks = [],
     mode,
+    showTrackPills = true,
     busy = false,
     onChanged,
   }: Props = $props();
@@ -110,9 +111,9 @@
   }
 </script>
 
-{#if mode === "collapsed" && (tracks.length >= 2 || pendingSuggestions.length > 0)}
+{#if mode === "collapsed" && ((showTrackPills && tracks.length >= 2) || pendingSuggestions.length > 0)}
   <div class="pl-4 flex flex-wrap items-center gap-1 min-w-0">
-    {#if tracks.length >= 2}
+    {#if showTrackPills && tracks.length >= 2}
       {#each tracks as track (track.id)}
         {@const dotCls = trackStatusDotClass(track.status)}
         {@const provenance = formatTrackProvenance(track)}
@@ -156,49 +157,49 @@
   </div>
 {/if}
 
-{#if mode === "expanded" && tracks.length > 0}
+{#if mode === "expanded" && tracks.length >= 2}
   <div class="flex flex-col gap-1">
     <div class="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text-soft">
       Tracks ({tracks.length})
     </div>
     <div class="rounded-[6px] border border-border-subtle bg-surface-alt/40 divide-y divide-border-subtle/50 min-w-0">
       {#each tracks as track (track.id)}
+        {@const dotCls = trackStatusDotClass(track.status)}
         {@const provenance = formatTrackProvenance(track)}
-        <div class="px-2 py-1.5 flex flex-col gap-1 min-w-0">
-          <div class="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
-            <div class="flex flex-wrap items-center gap-1 min-w-0">
+        {@const statusLower = (track.status || "").trim().toLowerCase()}
+        <div class="px-2 py-1.5 flex flex-col gap-0.5 min-w-0">
+          <div class="flex items-center justify-between gap-1.5 min-w-0">
+            <div class="flex items-center gap-1.5 min-w-0 flex-1">
+              <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} aria-hidden="true"></span>
               <Badge text={resolveTrackBadgeLabel(track)} variant="neutral" />
               <span
-                class="font-medium text-text truncate max-w-[240px]"
-                title={`${track.label} · linked via ${provenance}`}
+                class="font-medium text-text truncate min-w-0"
+                title={`${track.label || track.trace_key} · linked via ${provenance}`}
               >
                 {track.label || track.trace_key}
               </span>
-              <Badge text={track.status || "active"} variant={trackStatusVariant(track.status || "active")} />
+              {#if statusLower && statusLower !== "active"}
+                <Badge text={track.status} variant={trackStatusVariant(track.status)} />
+              {/if}
               {#if track.trusted === false}
                 <Badge text="untrusted" variant="warn" title="Untrusted external source" />
               {/if}
-              <span class="text-[10px] text-text-soft font-mono">{provenance}</span>
             </div>
 
-            {#if tracks.length >= 2}
-              <button
-                type="button"
-                class="btn px-1.5 py-[1px] text-[10.5px]"
-                disabled={busy || Boolean(actionBusy[`split:${track.id}`])}
-                onclick={() => void handleSplitTrack(track)}
-              >
-                Split
-              </button>
-            {/if}
+            <button
+              type="button"
+              class="btn px-1.5 py-[1px] text-[10.5px] shrink-0"
+              disabled={busy || Boolean(actionBusy[`split:${track.id}`])}
+              onclick={() => void handleSplitTrack(track)}
+            >
+              Split
+            </button>
           </div>
 
           {#if track.status_line}
-            <div class="text-[11px] text-text-muted wrap-anywhere break-words">{track.status_line}</div>
-          {/if}
-
-          {#if track.external_links && track.external_links.length > 0}
-            <ExternalLinkChips links={track.external_links} compact={true} max={3} />
+            <div class="text-[11px] text-text-muted line-clamp-2 wrap-anywhere break-words pl-3">
+              {track.status_line}
+            </div>
           {/if}
         </div>
       {/each}

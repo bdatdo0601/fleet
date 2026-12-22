@@ -116,8 +116,18 @@ func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map
 	case "fleet_list_paths":
 		return e.deps.ListPaths(strArg(args, "device"), strArg(args, "query"), intArg(args, "limit", 30))
 	case "fleet_memory_search":
+		if v2, ok := e.deps.(MemoryV2Deps); ok {
+			if pol, err := v2.MemoryPolicy(); err == nil && (!pol.Enabled || !pol.AgentReadEnabled) {
+				return map[string]any{"read_disabled": true, "memories": []any{}}, nil
+			}
+		}
 		return e.deps.MemorySearch(strArg(args, "query"), cmp.Or(strArg(args, "scope"), "all"), strArg(args, "kind"), strArg(args, "tier"), intArg(args, "limit", 20))
 	case "fleet_memory_get":
+		if v2, ok := e.deps.(MemoryV2Deps); ok {
+			if pol, err := v2.MemoryPolicy(); err == nil && (!pol.Enabled || !pol.AgentReadEnabled) {
+				return map[string]any{"read_disabled": true}, nil
+			}
+		}
 		return e.deps.MemoryGet(strArg(args, "scope"), strArg(args, "key"))
 	case "fleet_memory_set":
 		if isUntrustedEventTurn(tctx) {
@@ -140,41 +150,19 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 		Model:    strArg(args, "model"),
 		Policy:   strArg(args, "policy"),
 		UseTmux:  boolArg(args, "use_tmux"),
+		Role:     strArg(args, "role"),
+	}
+	frozenRoleJSON, rErr := e.applySpawnRole(&req, tctx)
+	if rErr != nil {
+		return nil, rErr
 	}
 	if req.Backend == "" && req.UseTmux {
 		req.Backend = "tmux"
 	}
 	lh := e.deps.LighthouseWorkerStatus()
 	isLighthouse := lh.Device != "" && strings.EqualFold(req.Device, lh.Device)
-	if isLighthouse {
-		if tctx.Source != "chat" && tctx.Source != "approval" {
-			return nil, newErr("spawning a worker on the lighthouse is only allowed during direct user chat", http.StatusForbidden)
-		}
-		req.Harness = cmp.Or(req.Harness, "agy")
-		req.RepoPath = cmp.Or(req.RepoPath, "~")
-		summary := fmt.Sprintf("Spawn %s worker on lighthouse %s (%s)", req.Harness, lh.Device, req.RepoPath)
-		if p := truncateText(req.Prompt, 100); p != "" {
-			summary += ": " + p
-		}
-		if err := e.checkToolHITL(tctx, "lighthouse_spawn", "fleet_spawn_agent", summary, cmp.Or(rawArgs, "{}")); err != nil {
-			return nil, err
-		}
-	} else {
-		if req.Harness == "" {
-			return nil, newErr("harness is required for non-lighthouse devices (expected claude, agy, or codex)", http.StatusBadRequest)
-		}
-		target := cmp.Or(req.Device, "auto")
-		repoDisplay := req.RepoPath
-		if repoDisplay == "" {
-			if req.Name != "" {
-				repoDisplay = "~/workspace/" + req.Name
-			} else {
-				repoDisplay = "~/workspace/<session-name>"
-			}
-		}
-		if err := e.checkToolHITL(tctx, "agent_spawn", "fleet_spawn_agent", fmt.Sprintf("Spawn %s session on %s (%s)", req.Harness, target, repoDisplay), cmp.Or(rawArgs, "{}")); err != nil {
-			return nil, err
-		}
+	if err := e.checkSpawnHITL(rawArgs, &req, lh, isLighthouse, tctx); err != nil {
+		return nil, err
 	}
 	res, err := e.deps.SpawnAgent(ctx, req)
 	if err != nil {
@@ -201,6 +189,9 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 	if tctx.TopicID != "" {
 		e.bindTopicSession(tctx.TopicID, res.SessionID, watchTarget)
 	}
+	if frozenRoleJSON != "" && res.SessionID != "" && e.store != nil {
+		_ = e.store.SetSessionOwnerAppliedRole(res.SessionID, frozenRoleJSON)
+	}
 	out := map[string]any{"spawn": res, "watch": watch}
 	if isLighthouse && !res.WorkerOnline {
 		out["hint"] = "Lighthouse fleet node is currently offline; run `fleet node install` on the lighthouse so host tasks execute."
@@ -209,6 +200,54 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 		out["relevant_memory"] = hints
 	}
 	return out, nil
+}
+
+func (e *Engine) checkSpawnHITL(rawArgs string, req *SpawnAgentRequest, lh LighthouseWorkerStatus, isLighthouse bool, tctx *toolExecContext) error {
+	if isLighthouse {
+		if tctx.Source != "chat" && tctx.Source != "approval" {
+			return newErr("spawning a worker on the lighthouse is only allowed during direct user chat", http.StatusForbidden)
+		}
+		req.Harness = cmp.Or(req.Harness, "agy")
+		req.RepoPath = cmp.Or(req.RepoPath, "~")
+		summary := fmt.Sprintf("Spawn %s worker on lighthouse %s (%s)", req.Harness, lh.Device, req.RepoPath)
+		if p := truncateText(req.Prompt, 100); p != "" {
+			summary += ": " + p
+		}
+		return e.checkToolHITL(tctx, "lighthouse_spawn", "fleet_spawn_agent", summary, cmp.Or(rawArgs, "{}"))
+	}
+	if req.Harness == "" {
+		return newErr("harness is required for non-lighthouse devices (expected claude, agy, or codex)", http.StatusBadRequest)
+	}
+	target := cmp.Or(req.Device, "auto")
+	repoDisplay := req.RepoPath
+	if repoDisplay == "" {
+		repoDisplay = "~/workspace/<session-name>"
+		if req.Name != "" {
+			repoDisplay = "~/workspace/" + req.Name
+		}
+	}
+	return e.checkToolHITL(tctx, "agent_spawn", "fleet_spawn_agent", fmt.Sprintf("Spawn %s session on %s (%s)", req.Harness, target, repoDisplay), cmp.Or(rawArgs, "{}"))
+}
+
+func (e *Engine) applySpawnRole(req *SpawnAgentRequest, tctx *toolExecContext) (string, error) {
+	if req.Role == "" {
+		return "", nil
+	}
+	resolvedRole, rErr := e.ResolveAgentRole(req.Role, req.RepoPath)
+	if rErr != nil {
+		return "", rErr
+	}
+	ceiling := RolePermissions{Mode: cmp.Or(tctx.ApprovalPolicy, req.Policy)}
+	_, frozenRoleJSON := FreezeRoleSnapshot(*resolvedRole, ceiling)
+	req.Role = resolvedRole.Slug
+	req.RoleSnapshot = frozenRoleJSON
+	if req.Model == "" && resolvedRole.Model != "" {
+		req.Model = resolvedRole.Model
+	}
+	if req.Harness == "" && resolvedRole.Harness != "" {
+		req.Harness = resolvedRole.Harness
+	}
+	return frozenRoleJSON, nil
 }
 
 func (e *Engine) execFleetKillTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {

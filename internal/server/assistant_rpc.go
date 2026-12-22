@@ -18,6 +18,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/core"
+	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/system"
 )
@@ -482,6 +483,50 @@ func (s *AssistantRPCServer) registerMemoryDepsRoutes(mux *http.ServeMux, auth f
 	},
 	) (any, error) {
 		return s.deps.DecideMemoryProposal(req.ID, req.Approve)
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryAssistantContext", "memory_read", capMemR, func(_ context.Context, req struct {
+		ChannelID string `json:"channel_id"`
+	},
+	) (map[string]string, error) {
+		rendered, err := s.deps.MemoryAssistantContext(req.ChannelID)
+		return map[string]string{"rendered": rendered}, err
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryTriageContext", "memory_read", capMemR, func(_ context.Context, _ struct{}) (map[string]any, error) {
+		return s.deps.MemoryTriageContext()
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryReconcile", "memory_write", capMemW, func(_ context.Context, req struct {
+		Writes []memory.ReconcileWrite `json:"writes"`
+	},
+	) ([]memory.ReconcileItemResult, error) {
+		return s.deps.MemoryReconcile(req.Writes)
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemorySuppress", "memory_write", capMemW, func(_ context.Context, req struct {
+		Scope            string `json:"scope"`
+		Key              string `json:"key"`
+		ExpectedRevision *int   `json:"expected_revision"`
+		Reason           string `json:"reason"`
+	},
+	) (any, error) {
+		return s.deps.MemorySuppress(req.Scope, req.Key, req.ExpectedRevision, req.Reason)
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryListEvidence", "memory_read", capMemR, func(_ context.Context, req struct {
+		Scope string `json:"scope"`
+		Key   string `json:"key"`
+		Limit int    `json:"limit"`
+	},
+	) (any, error) {
+		return s.deps.MemoryListEvidence(req.Scope, req.Key, req.Limit)
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryAddEvidence", "memory_write", capMemW, func(_ context.Context, req struct {
+		Scope    string                   `json:"scope"`
+		Key      string                   `json:"key"`
+		Evidence memory.AddEvidenceParams `json:"evidence"`
+	},
+	) (any, error) {
+		return s.deps.MemoryAddEvidence(req.Scope, req.Key, req.Evidence)
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryPolicy", "memory_read", capMemR, func(_ context.Context, _ struct{}) (memory.Policy, error) {
+		return s.deps.MemoryPolicy()
 	})
 }
 

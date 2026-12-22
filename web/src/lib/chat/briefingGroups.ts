@@ -86,18 +86,21 @@ export interface PartitionedBriefing {
   flatItems: BriefingItem[];
   actionItems: BriefingItem[];
   groups: BriefingGroup[];
+  lowPriorityItems: BriefingItem[];
 }
 
 export function isBriefingItemActed(item: BriefingItem) {
-  const st = item.status.toLowerCase();
-
-  return Boolean(item.topic_id) || st !== 'open';
+  return Boolean(item.topic_id) || item.status.toLowerCase() !== 'open';
 }
 
 function finiteOrZero(raw: JsonValue | undefined) {
   const num = Number(raw ?? 0);
 
   return Number.isFinite(num) ? num : 0;
+}
+
+function nonEmptyArray<T>(arr: T[] | undefined) {
+  return Array.isArray(arr) && arr.length > 0 ? arr : undefined;
 }
 
 function decodeLinkedTopics(raw: JsonValue | undefined) {
@@ -115,11 +118,95 @@ function decodeLinkedTopics(raw: JsonValue | undefined) {
   }));
 }
 
-function decodeBriefingStreamMeta(raw: JsonObject) {
+interface NormalizeBriefingInput extends Partial<BriefingItem> {
+  digest_id: string;
+  headline?: string;
+  state?: string;
+}
+
+function buildBriefingStatus(src: NormalizeBriefingInput, override?: Partial<BriefingItem>) {
   return {
-    archetype: getStringProp(raw, 'archetype') || undefined,
-    rolling_key: getStringProp(raw, 'rolling_key') || undefined,
+    status: override?.status ?? (src.status || 'open'),
+    channel_id: override?.channel_id ?? (src.channel_id || 'general'),
+    topic_id: override?.topic_id ?? src.topic_id ?? '',
+    topic_slug: override?.topic_slug ?? src.topic_slug ?? '',
+    linked_topics: src.linked_topics ?? [],
+    attached_sessions: src.attached_sessions,
+    hold_until: override?.hold_until ?? src.hold_until ?? '',
+    expires_at: src.expires_at ?? '',
+    expiry_condition: src.expiry_condition ?? '',
   };
+}
+
+function buildBriefingWatch(src: NormalizeBriefingInput) {
+  return {
+    briefing_state: src.briefing_state || src.state || '',
+    priority_score: src.priority_score ?? 0,
+    priority_reason: src.priority_reason ?? '',
+    live_status: src.live_status ?? '',
+    watch_condition: src.watch_condition ?? '',
+    watch_max_checks: src.watch_max_checks ?? 0,
+    next_check_at: src.next_check_at ?? '',
+    check_count: src.check_count ?? 0,
+  };
+}
+
+function buildBriefingContent(src: NormalizeBriefingInput, title: string, subject: string) {
+  return {
+    archetype: src.archetype || undefined,
+    rolling_key: src.rolling_key || undefined,
+    subject,
+    title,
+    brief_line: src.brief_line || title,
+    summary: src.summary ?? '',
+    suggested_action: src.suggested_action ?? '',
+    facts: nonEmptyArray(src.facts),
+    open_loops: nonEmptyArray(src.open_loops),
+    digest_count: src.digest_count ?? 0,
+    tracks: nonEmptyArray(src.tracks),
+    suggested_links: nonEmptyArray(src.suggested_links),
+    entity_keys: nonEmptyArray(src.entity_keys),
+    trace_key: src.trace_key ?? '',
+    external_links: src.external_links,
+    ignore_item_target: src.ignore_item_target ?? '',
+    ignore_stream_target: src.ignore_stream_target ?? '',
+    ignore_source_target: src.ignore_source_target ?? '',
+  };
+}
+
+function buildBriefingItem(
+  src: NormalizeBriefingInput,
+  defaults: {
+    category: string;
+    severity: string;
+    groupKey: string;
+    groupLabel: string;
+    urgency: string;
+  },
+  override?: Partial<BriefingItem>
+) {
+  const title = src.headline || src.title || src.digest_id;
+  const subject = src.subject ?? '';
+
+  const norm = normalizeGroupFields({
+    category: src.category || defaults.category,
+    title,
+    subject,
+    groupKey: src.group_key || defaults.groupKey,
+    groupLabel: src.group_label || defaults.groupLabel,
+  });
+
+  return {
+    digest_id: src.digest_id,
+    category: norm.category,
+    severity: src.severity || defaults.severity,
+    group_key: norm.groupKey || defaults.groupKey,
+    group_label: norm.groupLabel || defaults.groupLabel,
+    urgency: src.urgency || defaults.urgency,
+    ...buildBriefingContent(src, title, subject),
+    ...buildBriefingWatch(src),
+    ...buildBriefingStatus(src, override),
+  } satisfies BriefingItem;
 }
 
 export function decodeBriefingItem(
@@ -132,61 +219,71 @@ export function decodeBriefingItem(
     return null;
   }
 
-  const override = overrides[digestId];
-  const rawTitle = getStringProp(raw, 'headline') || getStringProp(raw, 'title') || digestId;
-  const rawSubject = getStringProp(raw, 'subject');
+  return buildBriefingItem(
+    {
+      digest_id: digestId,
+      category: getStringProp(raw, 'category'),
+      archetype: getStringProp(raw, 'archetype'),
+      rolling_key: getStringProp(raw, 'rolling_key'),
+      severity: getStringProp(raw, 'severity'),
+      subject: getStringProp(raw, 'subject'),
+      headline: getStringProp(raw, 'headline'),
+      title: getStringProp(raw, 'title'),
+      brief_line: getStringProp(raw, 'brief_line'),
+      summary: getStringProp(raw, 'summary'),
+      suggested_action: getStringProp(raw, 'suggested_action'),
+      facts: decodeStringArray(raw.facts),
+      open_loops: decodeOpenLoops(raw.open_loops),
+      digest_count: finiteOrZero(raw.digest_count),
+      ...decodeBriefingTrackExtras(raw),
+      trace_key: getStringProp(raw, 'trace_key'),
+      external_links: readExternalLinksProp(raw, 'external_links'),
+      briefing_state: getStringProp(raw, 'briefing_state'),
+      state: getStringProp(raw, 'state'),
+      priority_score: finiteOrZero(raw.priority_score),
+      priority_reason: getStringProp(raw, 'priority_reason'),
+      live_status: getStringProp(raw, 'live_status'),
+      watch_condition: getStringProp(raw, 'watch_condition'),
+      watch_max_checks: finiteOrZero(raw.watch_max_checks),
+      next_check_at: getStringProp(raw, 'next_check_at'),
+      check_count: finiteOrZero(raw.check_count),
+      status: getStringProp(raw, 'status'),
+      channel_id: getStringProp(raw, 'channel_id'),
+      topic_id: getStringProp(raw, 'topic_id'),
+      topic_slug: getStringProp(raw, 'topic_slug'),
+      linked_topics: decodeLinkedTopics(raw.linked_topics),
+      attached_sessions: decodeAttachedSessions(raw.attached_sessions),
+      group_key: getStringProp(raw, 'group_key'),
+      group_label: getStringProp(raw, 'group_label'),
+      urgency: getStringProp(raw, 'urgency'),
+      ignore_item_target: getStringProp(raw, 'ignore_item_target'),
+      ignore_stream_target: getStringProp(raw, 'ignore_stream_target'),
+      ignore_source_target: getStringProp(raw, 'ignore_source_target'),
+      hold_until: getStringProp(raw, 'hold_until'),
+      expires_at: getStringProp(raw, 'expires_at'),
+      expiry_condition: getStringProp(raw, 'expiry_condition'),
+    },
+    { category: 'digest', severity: '', groupKey: '', groupLabel: '', urgency: '' },
+    overrides[digestId]
+  );
+}
 
-  const norm = normalizeGroupFields({
-    category: getStringProp(raw, 'category') || 'digest',
-    title: rawTitle,
-    subject: rawSubject,
-    groupKey: getStringProp(raw, 'group_key'),
-    groupLabel: getStringProp(raw, 'group_label'),
-  });
-
-  const facts = decodeStringArray(raw.facts);
-  const openLoops = decodeOpenLoops(raw.open_loops);
-
-  return {
-    digest_id: digestId,
-    category: norm.category,
-    ...decodeBriefingStreamMeta(raw),
-    severity: getStringProp(raw, 'severity'),
-    subject: rawSubject,
-    title: rawTitle,
-    brief_line: getStringProp(raw, 'brief_line') || rawTitle,
-    summary: getStringProp(raw, 'summary'),
-    suggested_action: getStringProp(raw, 'suggested_action'),
-    facts: facts.length > 0 ? facts : undefined,
-    open_loops: openLoops.length > 0 ? openLoops : undefined,
-    digest_count: finiteOrZero(raw.digest_count),
-    ...decodeBriefingTrackExtras(raw),
-    trace_key: getStringProp(raw, 'trace_key'),
-    external_links: readExternalLinksProp(raw, 'external_links'),
-    briefing_state: getStringProp(raw, 'briefing_state') || getStringProp(raw, 'state'),
-    priority_score: finiteOrZero(raw.priority_score),
-    priority_reason: getStringProp(raw, 'priority_reason'),
-    live_status: getStringProp(raw, 'live_status'),
-    watch_condition: getStringProp(raw, 'watch_condition'),
-    watch_max_checks: finiteOrZero(raw.watch_max_checks),
-    next_check_at: getStringProp(raw, 'next_check_at'),
-    check_count: finiteOrZero(raw.check_count),
-    status: override?.status ?? (getStringProp(raw, 'status') || 'open'),
-    channel_id: override?.channel_id ?? (getStringProp(raw, 'channel_id') || 'general'),
-    topic_id: override?.topic_id ?? getStringProp(raw, 'topic_id'),
-    topic_slug: override?.topic_slug ?? getStringProp(raw, 'topic_slug'),
-    linked_topics: decodeLinkedTopics(raw.linked_topics),
-    attached_sessions: decodeAttachedSessions(raw.attached_sessions),
-    group_key: norm.groupKey,
-    group_label: norm.groupLabel,
-    urgency: getStringProp(raw, 'urgency'),
-    ignore_item_target: getStringProp(raw, 'ignore_item_target'),
-    ignore_stream_target: getStringProp(raw, 'ignore_stream_target'),
-    ignore_source_target: getStringProp(raw, 'ignore_source_target'),
-    hold_until: override?.hold_until ?? getStringProp(raw, 'hold_until'),
-    expires_at: getStringProp(raw, 'expires_at'),
-    expiry_condition: getStringProp(raw, 'expiry_condition'),
-  } satisfies BriefingItem;
+export function liveItemToBriefingItem(item: LiveBriefingItem) {
+  return buildBriefingItem(
+    {
+      ...item,
+      digest_id: item.id ?? item.digest_id,
+      attached_sessions: item.attached_sessions ?? [],
+      hold_until: '',
+    },
+    {
+      category: 'other',
+      severity: 'info',
+      groupKey: item.category || 'other',
+      groupLabel: item.category || 'Updates',
+      urgency: 'fyi',
+    }
+  );
 }
 
 function isPinnedUrgent(item: BriefingItem) {
@@ -236,29 +333,67 @@ function mergeableGroupBucketKey(item: BriefingItem) {
   return `key:${rawKey}`;
 }
 
-export function partitionBriefingItems(items: BriefingItem[]) {
+function isLowPriorityItem(item: BriefingItem) {
+  const urg = item.urgency.trim().toLowerCase();
+
+  if (urg === 'low') {
+    return true;
+  }
+
+  return !isActionOrNeedsInput(item) && item.priority_score > 0 && item.priority_score < 30;
+}
+
+function splitLowPriority(items: BriefingItem[]) {
+  const lowPriorityItems: BriefingItem[] = [];
+  const mainItems: BriefingItem[] = [];
+
+  for (const item of items) {
+    if (isLowPriorityItem(item)) {
+      lowPriorityItems.push(item);
+    } else {
+      mainItems.push(item);
+    }
+  }
+
+  lowPriorityItems.sort(compareBriefingPriority);
+
+  return { lowPriorityItems, mainItems };
+}
+
+function hasMultiItemBucket(items: BriefingItem[]) {
   const counts = new Map<string, number>();
 
   for (const item of items) {
     const bucket = mergeableGroupBucketKey(item);
-    counts.set(bucket, (counts.get(bucket) || 0) + 1);
+    const next = (counts.get(bucket) || 0) + 1;
+
+    if (next >= 2) {
+      return true;
+    }
+
+    counts.set(bucket, next);
   }
 
-  const hasMultiItemGroup = [...counts.values()].some((count) => count >= 2);
+  return false;
+}
 
-  if (items.length <= 2 && !hasMultiItemGroup) {
+export function partitionBriefingItems(items: BriefingItem[]) {
+  const { lowPriorityItems, mainItems } = splitLowPriority(items);
+
+  if (mainItems.length <= 2 && !hasMultiItemBucket(mainItems)) {
     return {
       mode: 'flat',
-      flatItems: items,
+      flatItems: mainItems,
       actionItems: [],
       groups: [],
-    };
+      lowPriorityItems,
+    } satisfies PartitionedBriefing;
   }
 
   const actionItems: BriefingItem[] = [];
   const groupMap = new Map<string, BriefingGroup>();
 
-  for (const item of items) {
+  for (const item of mainItems) {
     if (isPinnedUrgent(item)) {
       actionItems.push(item);
       continue;
@@ -325,90 +460,9 @@ export function partitionBriefingItems(items: BriefingItem[]) {
 
   return {
     mode: 'grouped',
-    flatItems: [...items].sort(compareBriefingPriority),
+    flatItems: [...mainItems].sort(compareBriefingPriority),
     actionItems,
     groups,
+    lowPriorityItems,
   } satisfies PartitionedBriefing;
-}
-
-function textOrEmpty(val: string | undefined) {
-  return val ?? '';
-}
-
-function resolveLiveOptionalArrays(item: LiveBriefingItem) {
-  return {
-    facts: Array.isArray(item.facts) && item.facts.length > 0 ? item.facts : undefined,
-    open_loops:
-      Array.isArray(item.open_loops) && item.open_loops.length > 0 ? item.open_loops : undefined,
-    digest_count: item.digest_count ?? 0,
-    tracks: Array.isArray(item.tracks) && item.tracks.length > 0 ? item.tracks : undefined,
-    suggested_links:
-      Array.isArray(item.suggested_links) && item.suggested_links.length > 0
-        ? item.suggested_links
-        : undefined,
-    entity_keys:
-      Array.isArray(item.entity_keys) && item.entity_keys.length > 0 ? item.entity_keys : undefined,
-    trace_key: textOrEmpty(item.trace_key),
-    briefing_state: textOrEmpty(item.briefing_state ?? item.state),
-    linked_topics: item.linked_topics ?? [],
-    attached_sessions: item.attached_sessions ?? [],
-  };
-}
-
-function resolveLiveItemTitle(item: LiveBriefingItem) {
-  const resolvedId = item.id ?? item.digest_id;
-  const resolvedTitle = item.headline ?? item.title;
-
-  return resolvedTitle || resolvedId;
-}
-
-function normalizeLiveItemGroup(item: LiveBriefingItem, resolvedTitle: string) {
-  return normalizeGroupFields({
-    category: item.category || 'other',
-    title: resolvedTitle,
-    subject: textOrEmpty(item.subject),
-    groupKey: item.group_key || item.category || 'other',
-    groupLabel: item.group_label || item.category || 'Updates',
-  });
-}
-
-export function liveItemToBriefingItem(item: LiveBriefingItem) {
-  const resolvedId = item.id ?? item.digest_id;
-  const resolvedTitle = resolveLiveItemTitle(item);
-  const norm = normalizeLiveItemGroup(item, resolvedTitle);
-
-  return {
-    digest_id: resolvedId,
-    category: norm.category,
-    archetype: item.archetype || undefined,
-    rolling_key: item.rolling_key || undefined,
-    severity: item.severity || 'info',
-    subject: textOrEmpty(item.subject),
-    title: resolvedTitle,
-    brief_line: textOrEmpty(item.brief_line) || resolvedTitle,
-    summary: textOrEmpty(item.summary),
-    suggested_action: textOrEmpty(item.suggested_action),
-    external_links: item.external_links,
-    priority_score: item.priority_score ?? 0,
-    priority_reason: textOrEmpty(item.priority_reason),
-    live_status: textOrEmpty(item.live_status),
-    watch_condition: textOrEmpty(item.watch_condition),
-    watch_max_checks: item.watch_max_checks ?? 0,
-    next_check_at: textOrEmpty(item.next_check_at),
-    check_count: item.check_count ?? 0,
-    status: item.status || 'open',
-    channel_id: item.channel_id || 'general',
-    topic_id: textOrEmpty(item.topic_id),
-    topic_slug: textOrEmpty(item.topic_slug),
-    group_key: norm.groupKey || 'other',
-    group_label: norm.groupLabel || 'Updates',
-    urgency: item.urgency || 'fyi',
-    ignore_item_target: textOrEmpty(item.ignore_item_target),
-    ignore_stream_target: textOrEmpty(item.ignore_stream_target),
-    ignore_source_target: textOrEmpty(item.ignore_source_target),
-    hold_until: '',
-    expires_at: textOrEmpty(item.expires_at),
-    expiry_condition: textOrEmpty(item.expiry_condition),
-    ...resolveLiveOptionalArrays(item),
-  } satisfies BriefingItem;
 }

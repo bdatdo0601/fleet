@@ -62,6 +62,7 @@ type SyncResult struct {
 	IdentityJWKS          string `json:"identity_jwks,omitempty"`
 	AuthIssuer            string `json:"auth_issuer,omitempty"`
 	SSHUserCAPub          string `json:"ssh_user_ca_pub,omitempty"`
+	HubIdentityPub        string `json:"hub_identity_pub,omitempty"`
 }
 
 // LighthouseInfo describes the lighthouse endpoint for mobile devices.
@@ -121,6 +122,7 @@ type DeviceItem struct {
 	LastSeen      *string  `json:"last_seen"`
 	RevokedAt     *string  `json:"revoked_at"`
 	ClientVersion *string  `json:"client_version"`
+	NebulaVersion *string  `json:"nebula_version,omitempty"`
 }
 
 // InitOpts configures Fleet.Initialize.
@@ -147,27 +149,28 @@ type ApproveOpts struct {
 
 // Fleet coordinates CA keys, the device registry, the agent session hub, shared memory, and plugins.
 type Fleet struct {
-	Root                string
-	CAKey               string
-	CACrt               string
-	AgentConfigPath     string
-	Registry            *registry.Registry
-	Agents              *agents.Hub
-	Broker              *agents.NodeBroker
-	Memory              *memory.Store
-	Curator             *memory.Curator
-	Embedder            *memory.Embedder
-	Events              *events.Bus
-	PluginWebhooks      *PluginWebhookDispatcher
-	PluginStreams       *PluginStreamIngester
-	MachineCache        *telemetry.MachineSnapshotCache
-	EdgeToken           string
-	AdminToken          string
-	OnAgentProgress     func(agents.Session)
-	OnAgentAttention    func(source, id, state string)
-	OnDeviceRevoked     func(name string, epoch uint64)
-	OnSyncNeeded        func(SyncPushEvent)
-	OnPluginUpdateCheck func(name, reason string) (triggered bool, cooldownRemaining time.Duration, err error)
+	Root                    string
+	CAKey                   string
+	CACrt                   string
+	AgentConfigPath         string
+	Registry                *registry.Registry
+	Agents                  *agents.Hub
+	Broker                  *agents.NodeBroker
+	Memory                  *memory.Store
+	Curator                 *memory.Curator
+	Embedder                *memory.Embedder
+	Events                  *events.Bus
+	PluginWebhooks          *PluginWebhookDispatcher
+	PluginStreams           *PluginStreamIngester
+	MachineCache            *telemetry.MachineSnapshotCache
+	EdgeToken               string
+	AdminToken              string
+	StrictLoopbackEdgeToken bool
+	OnAgentProgress         func(agents.Session)
+	OnAgentAttention        func(source, id, state string)
+	OnDeviceRevoked         func(name string, epoch uint64)
+	OnSyncNeeded            func(SyncPushEvent)
+	OnPluginUpdateCheck     func(name, reason string) (triggered bool, cooldownRemaining time.Duration, err error)
 	// ReleaseAnchor overrides the compiled-in release trust anchor (tests only); nil uses release.TrustedAnchor().
 	ReleaseAnchor *release.TrustAnchor
 	// ReleaseDir overrides paths.ReleaseDir() (tests only); empty uses paths.ReleaseDir().
@@ -405,7 +408,7 @@ func (f *Fleet) Close() error {
 // Settings returns persisted lighthouse configuration settings.
 func (f *Fleet) Settings() (map[string]string, error) {
 	out := map[string]string{}
-	for _, k := range []string{"lighthouse_host", "lighthouse_port", "lighthouse_lan_ip", "tls_domain"} {
+	for _, k := range []string{"lighthouse_host", "lighthouse_port", "lighthouse_lan_ip", "tls_domain", "tls_enforced", "ssh_vnc_disabled"} {
 		v, ok, err := f.Registry.Setting(k)
 		if err != nil {
 			return nil, err
@@ -446,8 +449,26 @@ func (f *Fleet) Identify(peerIP string) (*registry.Device, error) {
 }
 
 // IsAdmin reports whether dev is authorized to perform admin actions.
+// Includes new machine-role groups (workstation, mobile-admin) alongside legacy admin.
 func IsAdmin(dev *registry.Device) bool {
-	return dev != nil && (dev.Grp == "admin" || dev.Grp == "lighthouse")
+	if dev == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(dev.Grp)) {
+	case "admin", "lighthouse", "workstation", "mobile-admin":
+		return true
+	}
+	return false
+}
+
+// IsHumanAdminEligible reports whether dev may hold a human-lane admin session (OIDC / CLI session).
+func IsHumanAdminEligible(dev *registry.Device) bool {
+	return dev != nil && dev.Active() && IsAdmin(dev)
+}
+
+// IsWatchDevice reports whether dev belongs to the restricted mobile-watch group.
+func IsWatchDevice(dev *registry.Device) bool {
+	return dev != nil && dev.Active() && strings.EqualFold(strings.TrimSpace(dev.Grp), "mobile-watch")
 }
 
 // IsTrustedAdminDevice reports whether name is an active admin or lighthouse device.

@@ -1,12 +1,49 @@
-import { sessionCaps } from './sessionsFormat';
-import type {
-  AgentSessionRecord,
-  ClientPlatform,
-  NavigatorLike,
-  ResolvedSessionDeepLink,
-  RexPocketHrefParams,
-  RexTargetInfo,
-} from './sessionsTypes';
+import { sessionCaps } from '../agents';
+import { appStore } from '../stores/app.svelte';
+import type { AgentSession } from '../types';
+
+export interface NavigatorLike {
+  userAgent?: string;
+  platform?: string;
+  maxTouchPoints?: number;
+}
+
+export type ClientPlatform = 'android' | 'ios' | 'macos' | 'other';
+
+export interface RexTargetInfo {
+  host: string;
+  device: string;
+  session: string;
+  block: string;
+  rexPocketUrl: string;
+  rexAppUrl: string;
+}
+
+export interface ResolvedSessionDeepLink {
+  kind: 'web' | 'terminal';
+  platform: string;
+  label: string;
+  appUrl: string;
+  appLabel: string;
+  url: string;
+  copyText: string;
+  hint: string;
+  rexTarget: RexTargetInfo | null;
+}
+
+export interface RexPocketHrefParams {
+  host?: string;
+  device?: string;
+  session?: string;
+  block?: string;
+}
+
+export type DeepLinkSession = Partial<AgentSession> & {
+  full_raw_id?: string;
+  remote_url?: string;
+  rex_session?: string;
+  rex_block?: string;
+};
 
 function trimStr(val: string | undefined) {
   return (val || '').trim();
@@ -131,7 +168,7 @@ export function buildRexPocketHref({
   return sanitizeExternalHref(`rexpocket://open?${params.toString()}`);
 }
 
-function buildSSHAttachCommand(session: Partial<AgentSessionRecord>, deviceHost: string) {
+function buildSSHAttachCommand(session: DeepLinkSession, deviceHost: string) {
   const dev = (session.device || '').trim();
   const host = (deviceHost || dev || 'host').trim();
   const rawHarness = (session.harness || 'claude').trim().toLowerCase();
@@ -200,7 +237,7 @@ function resolveRexTerminalLabel(platform: string) {
 }
 
 interface DeepLinkContext {
-  s: Partial<AgentSessionRecord>;
+  s: DeepLinkSession;
   platform: string;
   remoteURL: string;
   sshHref: string;
@@ -210,12 +247,7 @@ interface DeepLinkContext {
   appLabel: string;
 }
 
-function buildRexTargetInfo(
-  s: Partial<AgentSessionRecord>,
-  remoteUI: string,
-  device: string,
-  rexHost: string
-) {
+function buildRexTargetInfo(s: DeepLinkSession, remoteUI: string, device: string, rexHost: string) {
   const backend = trimStr(s.backend).toLowerCase();
   const rexSession = trimStr(s.rex_session);
   const rexBlock = trimStr(s.rex_block);
@@ -247,20 +279,74 @@ function buildRexTargetInfo(
   } satisfies RexTargetInfo;
 }
 
+function normalizeAntigravityRemoteUrl(raw: string) {
+  const clean = sanitizeExternalHref(raw);
+
+  if (!clean) {
+    return '';
+  }
+
+  try {
+    const u = new URL(clean);
+
+    if (
+      u.protocol.toLowerCase() === 'https:' &&
+      u.hostname.toLowerCase() === 'antigravity.google' &&
+      (u.pathname.startsWith('/r/') || u.pathname.startsWith('/remote/'))
+    ) {
+      u.hostname = 'antigravity.google.com';
+
+      return u.toString();
+    }
+
+    return clean;
+  } catch {
+    return clean;
+  }
+}
+
+function resolveEffectiveRemoteUI(s: DeepLinkSession, remoteUI: string, remoteURL: string) {
+  const harness = trimStr(s.harness).toLowerCase();
+  const backend = trimStr(s.backend).toLowerCase();
+
+  if (harness === 'antigravity' || harness === 'agy') {
+    if (remoteUI === 'antigravity_app_web') {
+      return 'antigravity_app_web';
+    }
+
+    if (
+      remoteUI === 'antigravity_remote_control' ||
+      remoteUI === 'rex_terminal' ||
+      remoteUI === 'none' ||
+      remoteURL !== ''
+    ) {
+      return backend === 'app' ? 'antigravity_app_web' : 'antigravity_remote_control';
+    }
+  }
+
+  return remoteUI;
+}
+
 function buildDeepLinkContext(
-  session: Partial<AgentSessionRecord> | null | undefined,
+  session: DeepLinkSession | null | undefined,
   deviceIPMap: Readonly<Record<string, string | undefined>>,
   opts: { platform?: string }
 ) {
   const s = session || {};
   const caps = sessionCaps(s);
-  const remoteUI = trimStr(caps.remote_ui || 'none').toLowerCase();
+  const remoteURL = normalizeAntigravityRemoteUrl(s.remote_url || '');
+
+  const remoteUI = resolveEffectiveRemoteUI(
+    s,
+    trimStr(caps.remote_ui || 'none').toLowerCase(),
+    remoteURL
+  );
+
   const platform = trimStr(opts.platform || detectClientPlatform()).toLowerCase();
   const device = trimStr(s.device);
   const deviceIP = trimStr(deviceIPMap[device]);
   const sshHref = deviceIP ? sanitizeExternalHref(`ssh://${deviceIP}`) : '';
   const sshAttachCmd = buildSSHAttachCommand(s, deviceIP || device);
-  const remoteURL = sanitizeExternalHref(s.remote_url);
   const rexTarget = buildRexTargetInfo(s, remoteUI, device, deviceIP || device);
 
   const rexAppLink = rexTarget
@@ -286,7 +372,7 @@ function buildDeepLinkContext(
  * Resolve provider-specific Open-in-App deep link and fallback attach metadata.
  */
 export function resolveSessionDeepLink(
-  session: Partial<AgentSessionRecord> | null | undefined,
+  session: DeepLinkSession | null | undefined,
   deviceIPMap: Readonly<Record<string, string | undefined>> = {},
   opts: { platform?: string } = {}
 ) {
@@ -302,8 +388,24 @@ export function resolveSessionDeepLink(
         appLabel: '',
         url: ctx.remoteURL || 'https://antigravity.google.com',
         copyText: (ctx.s.full_raw_id || ctx.s.title || ctx.s.name || ctx.s.session_id || '').trim(),
-        hint: 'Opens Antigravity App/Web (conversation ID copied on fallback).',
+        hint: ctx.remoteURL
+          ? 'Opens this session in the Antigravity app (iOS/Android) or web.'
+          : 'Opens Antigravity dashboard (conversation ID copied on fallback).',
         rexTarget: null,
+      } satisfies ResolvedSessionDeepLink;
+    case 'antigravity_remote_control':
+      return {
+        kind: 'web',
+        platform: ctx.platform,
+        label: 'Antigravity ↗',
+        appUrl: ctx.appUrl,
+        appLabel: ctx.appLabel,
+        url: ctx.remoteURL || 'https://antigravity.google.com',
+        copyText: ctx.sshAttachCmd,
+        hint: ctx.remoteURL
+          ? 'Opens this session in the Antigravity app (iOS/Android) or web; Rex/SSH available in Details.'
+          : 'Opens Antigravity dashboard (direct session link pending Remote Control capture; Rex/SSH available in Details).',
+        rexTarget: ctx.rexTarget,
       } satisfies ResolvedSessionDeepLink;
     case 'claude_remote_control':
       return {
@@ -356,5 +458,32 @@ export function resolveSessionDeepLink(
         hint: 'Copy SSH attach command or open ssh:// URI.',
         rexTarget: null,
       } satisfies ResolvedSessionDeepLink;
+  }
+}
+
+export function hostPrefixForPlatform(plat: string) {
+  if (plat === 'ios' || plat === 'macos') {
+    return 'Rex host';
+  }
+
+  if (plat === 'android') {
+    return 'RexPocket host';
+  }
+
+  return 'Rex / RexPocket host';
+}
+
+export function openRexAppNotice(linkInfo: ResolvedSessionDeepLink) {
+  if (!linkInfo.appUrl.startsWith('rex://')) {
+    return;
+  }
+
+  const rex = linkInfo.rexTarget;
+
+  if (rex?.session) {
+    void appStore.copyText(rex.session);
+    appStore.toast(`Opening Rex — ${rex.session} on ${rex.host || 'host'}`, 'ok');
+  } else {
+    appStore.toast(`Opening Rex on ${rex?.host || 'host'}`, 'ok');
   }
 }

@@ -5,6 +5,7 @@ or {
   `import($_, $_)` as $imp
 } where {
   $filename <: r".*/src/.*",
+  not $filename <: r".*/src/App\.svelte$",
   register_diagnostic(
     span=$imp,
     message="Do not use dynamic import() in app source. Use static imports instead."

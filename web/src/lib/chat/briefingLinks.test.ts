@@ -27,7 +27,7 @@ describe('groupBriefingLinks', () => {
     ]);
 
     expect(groups.map((g) => [g.label, g.entries.map((e) => e.fullLabel)])).toEqual([
-      ['GitHub', ['PR #12', 'CI run']],
+      ['GitHub', ['PR #12', 'CI Run']],
       ['example.com', ['WAL internals', 'Checkpoint notes']],
       ['blog.dev', ['GC pauses']],
     ]);
@@ -68,5 +68,45 @@ describe('groupBriefingLinks', () => {
       key: 'provider:slack',
       label: 'Slack',
     });
+  });
+
+  it('collapses generic GitHub CI job links into one run link and disambiguates multiple runs', () => {
+    const singleRun = groupBriefingLinks([
+      { provider: 'github', label: 'CI', url: 'https://github.com/o/r/actions/runs/5063/job/1' },
+      { provider: 'github', label: 'CI', url: 'https://github.com/o/r/actions/runs/5063/job/2' },
+      {
+        provider: 'github',
+        label: 'CI Run',
+        url: 'https://github.com/o/r/actions/runs/5063/job/3',
+      },
+      {
+        provider: 'github',
+        label: 'lint-go',
+        url: 'https://github.com/o/r/actions/runs/5063/job/4',
+      },
+      { provider: 'github', label: 'GitHub', url: 'https://github.com/o/r/pull/274' },
+      { provider: 'github', label: 'Open', url: 'https://github.com/o/r/issues/12' },
+    ]);
+
+    expect(
+      singleRun.map((g) => [g.label, g.entries.map((e) => [e.fullLabel, e.resolved.webHref])])
+    ).toEqual([
+      [
+        'GitHub',
+        [
+          ['CI Run', 'https://github.com/o/r/actions/runs/5063'],
+          ['lint-go', 'https://github.com/o/r/actions/runs/5063/job/4'],
+          ['PR #274', 'https://github.com/o/r/pull/274'],
+          ['Issue #12', 'https://github.com/o/r/issues/12'],
+        ],
+      ],
+    ]);
+
+    const multiRun = groupBriefingLinks([
+      { provider: 'github', label: 'CI', url: 'https://github.com/o/r/actions/runs/100/job/1' },
+      { provider: 'github', label: 'CI', url: 'https://github.com/o/r/actions/runs/200/job/2' },
+    ]);
+
+    expect(multiRun[0].entries.map((e) => e.fullLabel)).toEqual(['CI run #100', 'CI run #200']);
   });
 });

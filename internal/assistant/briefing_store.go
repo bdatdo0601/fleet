@@ -207,6 +207,7 @@ func (s *Store) CreateBriefingItem(item BriefingItem, digestID, role string) (Br
 	if item.WatchMaxChecks <= 0 {
 		item.WatchMaxChecks = DefaultTriageWatchMaxChecks
 	}
+	item.OpenLoops = dedupeOpenLoops(item.OpenLoops)
 	item.CreatedAt = nowISO
 	item.UpdatedAt = cmp.Or(strings.TrimSpace(item.UpdatedAt), nowISO)
 
@@ -218,6 +219,11 @@ func (s *Store) CreateBriefingItem(item BriefingItem, digestID, role string) (Br
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	item.ExternalLinks = dedupeBriefingExternalLinks(item.ExternalLinks, maxDigestExternalLinks)
+	item.WatchCondition = polishBriefingWatchCondition(item.WatchCondition)
+	item.LiveStatus = polishBriefingLiveStatus(item.LiveStatus)
+	item.SuggestedAction = polishBriefingSuggestedAction(item.SuggestedAction)
+	item.PriorityReason = polishBriefingPriorityReason(item.PriorityReason)
 	if _, err := tx.Exec(
 		`INSERT INTO assistant_briefing_items(
 			id, channel_id, trace_key, category, archetype, rolling_key, subject, severity, trusted,
@@ -761,7 +767,7 @@ func (s *Store) ExpireAndCapBriefingBoard(now time.Time, maxItems int, overflowM
 	res, err := s.db.Exec(
 		`UPDATE assistant_briefing_items
 		 SET state = ?, expiry_reason = 'fyi_ttl_expired', resolved_by = 'triage_lifecycle', resolved_at = ?, updated_at = ?
-		 WHERE state IN ('active', 'watching') AND urgency = 'fyi' AND expires_at != '' AND expires_at <= ?
+		 WHERE state IN ('active', 'watching') AND urgency IN ('fyi', 'low') AND expires_at != '' AND expires_at <= ?
 		   AND NOT EXISTS (
 		     SELECT 1 FROM assistant_briefing_topics bt
 		     JOIN assistant_topics t ON t.id = bt.topic_id
@@ -835,30 +841,12 @@ func (s *Store) PruneOldBriefings(now time.Time, retainDays int) (int64, error) 
 
 func mergeOpenLoops(existing, added []PacketOpenLoop) []PacketOpenLoop {
 	if len(added) == 0 {
-		return existing
+		return dedupeOpenLoops(existing)
 	}
-	out := append([]PacketOpenLoop(nil), existing...)
-	for _, n := range added {
-		cleanAsk := strings.TrimSpace(n.Ask)
-		if cleanAsk == "" {
-			continue
-		}
-		replaced := false
-		for i := range out {
-			if strings.EqualFold(strings.TrimSpace(out[i].Ask), cleanAsk) {
-				out[i] = n
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			out = append(out, n)
-		}
-	}
-	if len(out) > 8 {
-		out = out[len(out)-8:]
-	}
-	return out
+	combined := make([]PacketOpenLoop, 0, len(existing)+len(added))
+	combined = append(combined, existing...)
+	combined = append(combined, added...)
+	return dedupeOpenLoops(combined)
 }
 
 func applyBriefingTextAndPriorityPatch(cur *BriefingItem, patch BriefingUpdatePatch) {
@@ -872,10 +860,15 @@ func applyBriefingTextAndPriorityPatch(cur *BriefingItem, patch BriefingUpdatePa
 		cur.RollingKey = rk
 	}
 	if patch.Urgency != "" {
-		if strings.EqualFold(patch.Urgency, "action") {
+		switch strings.ToLower(strings.TrimSpace(patch.Urgency)) {
+		case "action":
 			cur.Urgency = "action"
-		} else if cur.Urgency == "" {
-			cur.Urgency = "fyi"
+		case "low":
+			cur.Urgency = "low"
+		default:
+			if cur.Urgency == "" {
+				cur.Urgency = "fyi"
+			}
 		}
 	}
 	if patch.State != "" {
@@ -885,19 +878,19 @@ func applyBriefingTextAndPriorityPatch(cur *BriefingItem, patch BriefingUpdatePa
 		cur.PriorityScore = patch.PriorityScore
 	}
 	if patch.PriorityReason != "" {
-		cur.PriorityReason = patch.PriorityReason
+		cur.PriorityReason = polishBriefingPriorityReason(patch.PriorityReason)
 	}
 	if patch.Headline != "" {
-		cur.Headline = truncateText(strings.TrimSpace(patch.Headline), 200)
+		cur.Headline = polishBriefingHeadline(patch.Headline)
 	}
 	if patch.Summary != "" {
-		cur.Summary = truncateText(strings.TrimSpace(patch.Summary), 1600)
+		cur.Summary = polishBriefingSummary(patch.Summary, cur.Headline)
 	}
 	if patch.LiveStatus != "" {
-		cur.LiveStatus = truncateText(strings.TrimSpace(patch.LiveStatus), 200)
+		cur.LiveStatus = polishBriefingLiveStatus(patch.LiveStatus)
 	}
 	if patch.SuggestedAction != "" {
-		cur.SuggestedAction = truncateText(strings.TrimSpace(patch.SuggestedAction), 240)
+		cur.SuggestedAction = polishBriefingSuggestedAction(patch.SuggestedAction)
 	}
 	if patch.Severity != "" {
 		cur.Severity = higherSeverity(cur.Severity, patch.Severity)
@@ -922,12 +915,17 @@ func applyBriefingRollingContextPatch(cur *BriefingItem, patch BriefingUpdatePat
 		}
 	}
 	if patch.ReplaceLoops {
-		cur.OpenLoops = append([]PacketOpenLoop(nil), patch.OpenLoops...)
+		cur.OpenLoops = dedupeOpenLoops(patch.OpenLoops)
 	} else if len(patch.OpenLoops) > 0 {
 		cur.OpenLoops = mergeOpenLoops(cur.OpenLoops, patch.OpenLoops)
 	}
-	if patch.WatchCondition != "" {
-		cur.WatchCondition = patch.WatchCondition
+	switch {
+	case patch.WatchCondition != "":
+		cur.WatchCondition = polishBriefingWatchCondition(patch.WatchCondition)
+	case cur.State != BriefingStateWatching && cur.State != BriefingStateInvestigating:
+		cur.WatchCondition = ""
+	case cur.WatchCondition != "":
+		cur.WatchCondition = polishBriefingWatchCondition(cur.WatchCondition)
 	}
 	if patch.NextCheckAt != "" {
 		cur.NextCheckAt = patch.NextCheckAt
@@ -939,7 +937,7 @@ func applyBriefingRollingContextPatch(cur *BriefingItem, patch BriefingUpdatePat
 		cur.ExpiresAt = patch.ExpiresAt
 	}
 	if len(patch.ExternalLinks) > 0 {
-		cur.ExternalLinks = events.MergeLinks(maxDigestExternalLinks, append(cur.ExternalLinks, patch.ExternalLinks...))
+		cur.ExternalLinks = dedupeBriefingExternalLinks(append(cur.ExternalLinks, patch.ExternalLinks...), maxDigestExternalLinks)
 	}
 	if len(patch.Bindings) > 0 {
 		cur.Bindings = mergeDigestBindings(cur.Bindings, patch.Bindings)
@@ -955,13 +953,13 @@ func applyBriefingRollingContextPatch(cur *BriefingItem, patch BriefingUpdatePat
 func (s *Store) queryOverflowBriefingDropIDsLocked(excess int) []string {
 	rows, err := s.db.Query(
 		`SELECT id FROM assistant_briefing_items
-		 WHERE state IN ('active', 'watching') AND urgency = 'fyi'
+		 WHERE state IN ('active', 'watching') AND urgency IN ('fyi', 'low')
 		   AND NOT EXISTS (
 		     SELECT 1 FROM assistant_briefing_topics bt
 		     JOIN assistant_topics t ON t.id = bt.topic_id
 		     WHERE bt.briefing_id = assistant_briefing_items.id AND t.status = 'ongoing'
 		   )
-		 ORDER BY priority_score ASC, updated_at ASC LIMIT ?`,
+		 ORDER BY CASE WHEN urgency = 'low' THEN 0 ELSE 1 END ASC, priority_score ASC, updated_at ASC LIMIT ?`,
 		excess,
 	)
 	if err != nil {

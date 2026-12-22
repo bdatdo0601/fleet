@@ -1,6 +1,7 @@
 <script lang="ts">
   import Badge from "../components/Badge.svelte";
   import Section from "../components/Section.svelte";
+  import AgentRolesSection from "../components/skills/AgentRolesSection.svelte";
   import SkillEditorModal from "../components/skills/SkillEditorModal.svelte";
   import SkillRegistryModal from "../components/skills/SkillRegistryModal.svelte";
   import SkillsHealthSection from "../components/skills/SkillsHealthSection.svelte";
@@ -8,12 +9,12 @@
   import AlertBanner from "../components/ui/AlertBanner.svelte";
   import Card from "../components/ui/Card.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
+  import SubTabs from "../components/ui/SubTabs.svelte";
   import { filterSkills, type SkillRecord } from "../lib/adminViews";
-  import { api } from "../lib/api";
+  import { api, createAbortScope } from "../lib/api";
   import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
-  import { subtabCls } from "../lib/uiClasses";
 
   interface Props {
     ctx?: Partial<NavContext>;
@@ -24,22 +25,40 @@
 
   let { ctx, subRoute, embedded = false, hashPrefix = "#skills" }: Props = $props();
 
-  const tabDefs = $derived<[string, string, string][]>([
-    ["library", "Skills Library", `${hashPrefix}/library`],
-    ["agent", "SOUL & Style", `${hashPrefix}/agent`],
-    ["memory", "Observational Memory", `${hashPrefix}/memory`],
-    ["vault", "Vault Search", `${hashPrefix}/vault`],
-    ["history", "History", `${hashPrefix}/history`],
-  ]);
+  type SkillsTabId = "library" | "roles" | "agent" | "memory" | "vault" | "history";
+
+  const skillTabs: readonly { id: SkillsTabId; label: string }[] = [
+    { id: "library", label: "Skills Library" },
+    { id: "roles", label: "Agent Roles" },
+    { id: "agent", label: "SOUL & Style" },
+    { id: "memory", label: "Memory" },
+    { id: "vault", label: "Vault Search" },
+    { id: "history", label: "History" },
+  ];
 
   const activeSubRoute = $derived(
     (subRoute ?? appStore.subRoute ?? "").trim().replace(/^skills(?:\/|$)/, "")
   );
 
-  let tab = $state("library");
+  function parseSkillsTab(raw: string) {
+    const clean = raw.trim();
+
+    switch (clean) {
+      case "roles":
+      case "agent":
+      case "memory":
+      case "vault":
+      case "history":
+        return clean satisfies SkillsTabId;
+      default:
+        return "library" satisfies SkillsTabId;
+    }
+  }
+
+  let tab = $state<SkillsTabId>("library");
 
   $effect(() => {
-    tab = (activeSubRoute || "").trim() || "library";
+    tab = parseSkillsTab(activeSubRoute);
   });
 
   let skills = $state<SkillRecord[]>([]);
@@ -65,14 +84,9 @@
     }
   }
 
-  function switchTab(ev: MouseEvent, id: string, hash: string) {
-    if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) {
-      return;
-    }
-
-    ev.preventDefault();
+  function switchTab(id: SkillsTabId) {
     tab = id;
-    doNavigate(hash);
+    doNavigate(`${hashPrefix}/${id}`);
   }
 
   async function loadLibraryTab(signal: AbortSignal) {
@@ -117,26 +131,13 @@
       return;
     }
 
-    const ac = new AbortController();
-    const externalSig = ctx?.signal;
-    const onExternalAbort = () => ac.abort();
+    const scope = createAbortScope(ctx?.signal);
 
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-
-        return;
-      }
-
-      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    if (!scope.signal.aborted) {
+      void loadLibraryTab(scope.signal);
     }
 
-    void loadLibraryTab(ac.signal);
-
-    return () => {
-      ac.abort();
-      externalSig?.removeEventListener("abort", onExternalAbort);
-    };
+    return scope.dispose;
   });
 
   function openNewSkill() {
@@ -188,52 +189,17 @@
       appStore.toast(err instanceof Error ? err.message : String(err), "error");
     }
   }
-
-  async function runObserver() {
-    try {
-      const res = await api<{ observed?: number }>("POST", "/v1/assistant/memory/observe", {
-        reflect: false,
-      });
-
-      appStore.toast(`Observed ${res.observed || 0} messages`, "ok");
-      doRefresh();
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : String(err), "error");
-    }
-  }
-
-  async function runReflector() {
-    try {
-      await api("POST", "/v1/assistant/memory/observe", { reflect: true });
-      appStore.toast("Reflector compaction complete", "ok");
-      doRefresh();
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : String(err), "error");
-    }
-  }
 </script>
 
 {#snippet skillsBody()}
-  <div
-    class="flex flex-wrap items-center justify-between gap-2 mb-4 border-b border-border-subtle pb-2"
-  >
-    <div
-      class="flex flex-wrap gap-1.5 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden max-md:gap-1"
-      role="tablist"
-      aria-label="Skills views"
-    >
-      {#each tabDefs as [id, label, hash] (id)}
-        <a
-          href={hash}
-          role="tab"
-          aria-selected={tab === id ? "true" : "false"}
-          class={subtabCls(tab === id)}
-          onclick={(ev) => switchTab(ev, id, hash)}
-        >
-          {label}
-        </a>
-      {/each}
-    </div>
+  <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+    <SubTabs
+      tabs={skillTabs}
+      active={tab}
+      ariaLabel="Skills views"
+      className="mb-0 flex-1"
+      onSelect={switchTab}
+    />
 
     {#if embedded && tab === "library"}
       <div class="flex flex-wrap items-center gap-1.5">
@@ -267,36 +233,20 @@
           />
         </div>
       </div>
+    {:else if tab === "roles"}
+      <AgentRolesSection />
     {:else if tab === "memory"}
-      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(360px,100%),1fr))] gap-3.5 [&>*]:min-w-0">
-        <div class="flex flex-col min-w-0">
-          <VaultFileEditor
-            relPath="_agent/memory/REFLECTIONS.md"
-            title="REFLECTIONS.md"
-            hint="Condensed long-term context kept in the cached prompt prefix."
-            signal={ctx?.signal}
-          >
-            {#snippet extraActions()}
-              <div class="flex flex-wrap items-center gap-1.5">
-                <button type="button" class="btn btn-sm" onclick={() => void runObserver()}>
-                  Run Observer Now
-                </button>
-                <button type="button" class="btn btn-sm" onclick={() => void runReflector()}>
-                  Run Reflector Now
-                </button>
-              </div>
-            {/snippet}
-          </VaultFileEditor>
+      <Card className="grid gap-2">
+        <h3 class="m-0 text-[14px] font-semibold">Moved to Unified Memory</h3>
+        <p class="m-0 text-xs text-text-soft">
+          Legacy flat-file REFLECTIONS.md and OBSERVATIONS.md have been retired and migrated into Fleet's unified memory database with compaction, recall FTS, and evidence tracking.
+        </p>
+        <div>
+          <a href="#memory" class="btn btn-sm btn-primary" onclick={(ev) => { ev.preventDefault(); doNavigate("#memory"); }}>
+            Open Unified Memory
+          </a>
         </div>
-        <div class="flex flex-col min-w-0">
-          <VaultFileEditor
-            relPath="_agent/memory/OBSERVATIONS.md"
-            title="OBSERVATIONS.md"
-            hint="Append-only dated observations distilled by the background Observer."
-            signal={ctx?.signal}
-          />
-        </div>
-      </div>
+      </Card>
     {:else if tab === "vault" || tab === "history"}
       <SkillsHealthSection tab={tab} signal={ctx?.signal} onRefresh={doRefresh} />
     {:else if skillsError && !skillsLoadedOnce}
@@ -412,7 +362,7 @@
 {:else}
   <Section
     title="Skills & Second Brain"
-    subtitle="Markdown vault SKILL.md library, agent directives, and Observational Memory"
+    subtitle="Markdown vault SKILL.md library, frozen agent roles, and directives"
   >
     {#snippet actions()}
       {#if tab === "library"}

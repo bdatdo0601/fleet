@@ -92,7 +92,7 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 	}
 	cleanSubj := truncateText(strings.TrimSpace(cmp.Or(ev.Subject, ev.Type)), 240)
 	subj, traceKey := resolveDigestBatchSubjectAndTrace(cleanSubj, []events.Event{ev})
-	targetCh := normalizeDigestChannel(resolveEventTargetChannel(cfg, ev))
+	targetCh := e.resolveWritableChannelID(resolveEventTargetChannel(cfg, ev))
 	title, summary := buildDeterministicDigestSummary([]events.Event{ev}, ev.Title, ev.Summary)
 	bindings := mergeDigestBindings(
 		extractConversationBindingsFromEvents([]events.Event{ev}),
@@ -140,8 +140,10 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 	}
 	rollingKey := ResolveRollingKey(profile, ev.TriageHints, candidatePkt, now)
 	tier := resolveSettleTierForEvent(cfg.Triage, ev, candidatePkt, activeBriefing)
+	targetDigestID := e.resolveJevTargetDigestID(ctx, tier, archetype, traceKey, cat, subj, candidatePkt, rawEv)
 
 	pkt, created, err := e.store.AppendEventToDigestPacket(AppendDigestEventInput{
+		TargetDigestID:               targetDigestID,
 		TraceKey:                     traceKey,
 		Category:                     cat,
 		Archetype:                    archetype,
@@ -241,7 +243,6 @@ func (e *Engine) appendSystemChannelNotice(channelID, source, content string) {
 		Role:         "assistant",
 		Content:      content,
 		Source:       source,
-		Observed:     true,
 	})
 	if err == nil {
 		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, Data: msg})
@@ -387,7 +388,6 @@ func (e *Engine) handleAgentProgressHandoff(ev events.Event, ec *EventContext) {
 			Role:         "assistant",
 			Content:      fmt.Sprintf("[%s] %s", label, msgText),
 			Source:       "agent_progress",
-			Observed:     true,
 		}); mErr == nil {
 			_ = e.store.TouchTopic(targetTopic.ID, "")
 			e.publishEvent(StreamEvent{Type: "message.created", ChannelID: targetTopic.ChannelID, TopicID: targetTopic.ID, Data: msg})

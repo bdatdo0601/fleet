@@ -70,6 +70,7 @@ func registerAssistantRoutes(
 	registerAssistantSandboxRoutes(mux, eng, route)
 	registerAssistantMCPRoutes(mux, eng, route)
 	registerAssistantComposerRoutes(mux, eng, route)
+	registerAssistantRuntimeV2Routes(mux, eng, route)
 }
 
 func registerAssistantAdminRoutes(

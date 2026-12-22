@@ -81,21 +81,35 @@ func cmdRecoverRequest(args []string, cio *IO) error {
 	if devName == "" {
 		return errors.New("device name unknown (pass --name or ensure fleet.json exists)")
 	}
-	pPath := cmp.Or(strings.TrimSpace(*pubPath), filepath.Join(etc, "host.pub"))
-	pubRaw, err := os.ReadFile(pPath)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", pPath, err)
-	}
-	normPub, err := pki.NormalizePubkey(string(pubRaw))
-	if err != nil {
-		return err
-	}
 	cPath := cmp.Or(strings.TrimSpace(*crtPath), filepath.Join(etc, "host.crt"))
+	var crtMeta pki.CertInfo
+	hasCrtMeta := false
 	certNotAfter := ""
 	if crtRaw, cErr := os.ReadFile(cPath); cErr == nil {
 		if meta, mErr := pki.Info(string(crtRaw)); mErr == nil {
+			crtMeta = meta
+			hasCrtMeta = true
 			certNotAfter = meta.NotAfter
 		}
+	}
+	pPath := cmp.Or(strings.TrimSpace(*pubPath), filepath.Join(etc, "host.pub"))
+	var normPub string
+	if pubRaw, err := os.ReadFile(pPath); err == nil {
+		normPub, err = pki.NormalizePubkey(string(pubRaw))
+		if err != nil {
+			return err
+		}
+	} else if errors.Is(err, os.ErrNotExist) && hasCrtMeta && strings.TrimSpace(crtMeta.PublicKey) != "" {
+		extracted, eErr := pubkeyPEMFromHex(crtMeta.PublicKey)
+		if eErr != nil {
+			return fmt.Errorf("extract pubkey from %s: %w", cPath, eErr)
+		}
+		normPub, eErr = pki.NormalizePubkey(extracted)
+		if eErr != nil {
+			return eErr
+		}
+	} else {
+		return fmt.Errorf("read %s: %w", pPath, err)
 	}
 	block, err := codes.Encode(codes.RecoverRequest, core.RecoverRequestPayload{
 		Name:         devName,

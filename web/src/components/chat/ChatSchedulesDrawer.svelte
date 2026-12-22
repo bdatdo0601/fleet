@@ -10,11 +10,15 @@
     type SchedulesPayload,
   } from "../../lib/chat/schedules";
   import type { TopicRecord } from "../../lib/chat/topics";
-  import { getStringProp, isObjectLike, readErrorMessage, readJsonObject } from "../../lib/decode";
+  import { isObjectLike, readErrorMessage } from "../../lib/decode";
   import { deepEqual, reconcileValue } from "../../lib/reconcile";
+  import { subscribeFleetSSE } from "../../lib/stores/appSse";
   import AlertBanner from "../ui/AlertBanner.svelte";
   import FilterChips from "../ui/FilterChips.svelte";
+  import SubTabs from "../ui/SubTabs.svelte";
   import { openTimerModal } from "./ScheduleEditorModal.svelte";
+  import DiscoveryTab from "./schedules/DiscoveryTab.svelte";
+  import GoalsTab from "./schedules/GoalsTab.svelte";
   import ScheduleCard from "./schedules/ScheduleCard.svelte";
   import {
     deleteTimerItem,
@@ -52,6 +56,7 @@
   let loadError = $state("");
   let kindFilter = $state<"all" | ScheduleKind>("all");
   let query = $state("");
+  let drawerSubTab = $state<"schedules" | "goals" | "discovery">("schedules");
   let showInactive = $state(false);
   let nowMs = $state(Date.now());
   let expandedPrompts = $state<Record<string, boolean>>({});
@@ -202,18 +207,20 @@
     }, 250);
   }
 
+  const SCHEDULE_SSE_TYPES = [
+    "timers_updated",
+    "watch_created",
+    "watch_deleted",
+    "digest_updated",
+    "config_updated",
+    "ready",
+  ] as const;
+
+  const SCHEDULE_SSE_TYPE_SET = new Set<string>(SCHEDULE_SSE_TYPES);
+
   export function handleSSE(type: string) {
-    if (
-      type === "timers_updated" ||
-      type === "watch_created" ||
-      type === "watch_deleted" ||
-      type === "digest_updated" ||
-      type === "config_updated" ||
-      type === "ready"
-    ) {
-      if (loadedOnce) {
-        scheduleDebouncedRefresh();
-      }
+    if (SCHEDULE_SSE_TYPE_SET.has(type) && loadedOnce) {
+      scheduleDebouncedRefresh();
     }
   }
 
@@ -304,26 +311,17 @@
     prevActive = isAct;
   });
 
-  onMount(() => {
-    const onSSE = (ev: Event) => {
-      if (!(ev instanceof CustomEvent)) {
-        return;
-      }
-
-      const detail = readJsonObject(ev.detail);
-      const sseType = getStringProp(detail, "type");
-
-      if (sseType) {
-        handleSSE(sseType);
-      }
-    };
-
-    window.addEventListener("fleet-sse", onSSE);
-
-    return () => {
-      window.removeEventListener("fleet-sse", onSSE);
-    };
-  });
+  onMount(() =>
+    subscribeFleetSSE(
+      SCHEDULE_SSE_TYPES,
+      () => {
+        if (loadedOnce && !destroyed) {
+          void refresh();
+        }
+      },
+      250,
+    ),
+  );
 
   onDestroy(() => {
     destroyed = true;
@@ -368,6 +366,22 @@
 {/snippet}
 
 <div class={active ? "flex-1 basis-0 min-h-0 min-w-0 flex flex-col" : "hidden"}>
+  <SubTabs
+    tabs={[
+      { id: "schedules", label: "Schedules" },
+      { id: "goals", label: "Goals" },
+      { id: "discovery", label: "Discovery" },
+    ]}
+    active={drawerSubTab}
+    ariaLabel="Automation views"
+    className="px-3 pt-2"
+    onSelect={(id) => { drawerSubTab = id; }}
+  />
+  {#if drawerSubTab === "goals"}
+    <GoalsTab />
+  {:else if drawerSubTab === "discovery"}
+    <DiscoveryTab />
+  {:else}
   {#if standalone}
     <div class="flex items-center justify-between gap-2 px-3 py-2 border-b border-border">
       <span class="text-xs text-text-soft">Timers, recurring monitors, and built-in cron jobs</span>
@@ -454,4 +468,5 @@
       {/if}
     {/if}
   </div>
+  {/if}
 </div>

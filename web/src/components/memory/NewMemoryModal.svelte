@@ -6,9 +6,10 @@
   import { untrack } from "svelte";
   import { api } from "../../lib/api";
   import type { MemoryEntry } from "../../lib/memory";
+  import { MEMORY_SCOPE_SUGGESTIONS } from "../../lib/memoryV2";
   import { appStore } from "../../lib/stores/app.svelte";
-  import { handleFormTextareaKeydown } from "../../lib/textareaSubmit";
   import Field from "../Field.svelte";
+  import MemoryEntryFields from "./MemoryEntryFields.svelte";
 
   interface Props {
     scopes?: string[];
@@ -70,7 +71,7 @@
 
 <form class="grid gap-3 min-w-0" onsubmit={handleSubmit}>
   <datalist id="mem-scopes-list">
-    {#each scopes as s (s)}
+    {#each Array.from(new Set([...MEMORY_SCOPE_SUGGESTIONS, ...scopes])) as s (s)}
       <option value={s}></option>
     {/each}
   </datalist>
@@ -82,7 +83,7 @@
           id={controlId}
           type="text"
           list="mem-scopes-list"
-          placeholder="global, repo:fleet, device:laptop"
+          placeholder="global, assistant, channel:general, project:fleet, repo:fleet"
           bind:value={scope}
         />
       {/snippet}
@@ -95,68 +96,20 @@
     </Field>
   </div>
 
-  <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
-    <Field label="Kind">
-      {#snippet children(controlId)}
-        <select id={controlId} bind:value={kind}>
-          {#each ["preference", "feedback", "project", "reference"] as k (k)}
-            <option value={k}>{k}</option>
-          {/each}
-        </select>
-      {/snippet}
-    </Field>
-
-    <Field label="Tier">
-      {#snippet children(controlId)}
-        <select id={controlId} bind:value={tier}>
-          <option value="">(auto: always for global pref/feedback)</option>
-          <option value="always">always</option>
-          <option value="searchable">searchable</option>
-        </select>
-      {/snippet}
-    </Field>
-  </div>
-
-  <Field label="Summary">
-    {#snippet children(controlId)}
-      <input
-        id={controlId}
-        type="text"
-        placeholder="Optional 1-line summary (derived if blank)"
-        bind:value={summary}
-      />
-    {/snippet}
-  </Field>
-
-  <Field label="Body">
-    {#snippet children(controlId)}
-      <textarea
-        id={controlId}
-        rows={7}
-        placeholder="Memory body…"
-        bind:value={body}
-        onkeydown={handleFormTextareaKeydown}
-      ></textarea>
-    {/snippet}
-  </Field>
-
-  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
-    <input
-      type="checkbox"
-      class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
-      bind:checked={locked}
-    />
-    Lock against automated edits
-  </label>
-
-  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
-    <input
-      type="checkbox"
-      class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
-      bind:checked={enqueueCurate}
-    />
-    Enqueue for LLM curator
-  </label>
+  <MemoryEntryFields
+    bind:kind
+    bind:tier
+    bind:summary
+    bind:body
+    bind:locked
+    bind:enqueueCurate
+    includeAutoTier={true}
+    summaryPlaceholder="Optional 1-line summary (derived if blank)"
+    bodyPlaceholder="Memory body…"
+    bodyRows={7}
+    lockedLabel="Lock against automated edits"
+    enqueueLabel="Enqueue for LLM curator"
+  />
 
   <div class="flex flex-wrap items-center justify-end gap-1.5">
     <button type="button" class="btn" onclick={() => appStore.closeModal()}>Cancel</button>

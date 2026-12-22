@@ -621,13 +621,27 @@ func (r *LocalSeatbeltRunner) execLocalLinux(ctx context.Context, opts LocalExec
 		cmd.Dir = opts.WorkDir
 	}
 	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	stdout := &cappedBuffer{limit: sandboxOutputCapBytes}
 	stderr := &cappedBuffer{limit: sandboxOutputCapBytes}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	runErr := cmd.Run()
+	runErr := cmd.Start()
+	if runErr == nil {
+		if opts.OnStart != nil && cmd.Process != nil {
+			opts.OnStart(cmd.Process.Pid)
+		}
+		runErr = cmd.Wait()
+	}
 	exitCode := 0
 	if runErr != nil {
 		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {

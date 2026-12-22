@@ -17,6 +17,7 @@ description: >-
 - **Always share the one Fleet-managed Chrome (`http://127.0.0.1:9222`).**
 - **Never** launch a second Chrome instance, pass `channel: 'chrome'` to Playwright `launch()`, or use `--autoConnect` against the user's personal Chrome profile.
 - **Playwright MCP & Chrome DevTools MCP:** Use the configured `playwright` (`http://127.0.0.1:8931/mcp`) or `chrome_devtools` (`--browserUrl http://127.0.0.1:9222`) MCP servers directly; both attach to the same running Chrome.
+- **Headless / Fleet-spawned Antigravity sessions:** Do **not** invoke Antigravity's built-in `browser` subagent when no interactive Hub window is attached; call the `playwright` or `chrome_devtools` MCP tools directly instead.
 - **Scripted Playwright (`playwright-core`):** Attach via `chromium.connectOverCDP('http://127.0.0.1:9222')`, create your own isolated context (`const ctx = await browser.newContext()`), and close only the context/pages you created (`await ctx.close()`). Never call `browser.close()`.
 - **Multi-agent hygiene:** Do not navigate, mutate, or close tabs owned by other sessions.
 

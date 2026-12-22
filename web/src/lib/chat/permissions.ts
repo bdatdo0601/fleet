@@ -87,21 +87,6 @@ export interface PermissionsData {
   hitl_scorecard?: HITLScorecardConfig;
 }
 
-export interface PermissionsHandlers {
-  onClose?: () => void;
-  onError?: (cause: unknown) => void;
-  onToggleUntrustedNetwork?: (allow: boolean) => Promise<void> | void;
-  onToggleOwnerHostExec?: (allow: boolean) => Promise<void> | void;
-  onUpdateScorecard?: (cfg: HITLScorecardConfig) => Promise<void> | void;
-  onSuggestEventTrust?: () => Promise<{ suggestions?: EventTrustSuggestion[] }>;
-  onUpsertEventTrust?: (rule: Required<EventTrustRule>) => Promise<void> | void;
-  onApplyEventTrustBatch?: (rules: Required<EventTrustRule>[]) => Promise<void> | void;
-  onDeleteEventTrust?: (rule: EventTrustRule) => Promise<void> | void;
-  onGrantPathACL?: (req: { path: string; mode: string; reason: string }) => Promise<void> | void;
-  onRevokePathACL?: (path: string) => Promise<void> | void;
-  onRevokeGrant?: (grant: DomainGrantRecord) => Promise<void> | void;
-}
-
 export function suggestionTrust(s: EventTrustSuggestion | null | undefined) {
   return (s?.suggested_trust || s?.recommended_trust || s?.trust || 'untrusted').toLowerCase();
 }

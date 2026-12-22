@@ -36,6 +36,10 @@ const (
 	RunStepCodeCallResult = "code_call_result"
 	// RunStepUserSteer records a mid-turn user steering message drained at a round boundary.
 	RunStepUserSteer = "user_steer"
+	// RunStepCompactionAdopted records a mid-turn compaction boundary for crash-safe replay.
+	RunStepCompactionAdopted = "compaction_adopted"
+	// RunStepOutcomeObserved records a late authoritative external confirmation of an unknown step.
+	RunStepOutcomeObserved = "outcome_observed"
 )
 
 // AssistantRun persists durable turn metadata and accumulated state across crashes/restarts.
@@ -663,16 +667,26 @@ func (s *Store) PruneOldRuns(stepCutoffISO, runCutoffISO string) (int64, error) 
 	stepCut := normalizeUTCISO(stepCutoffISO)
 	runCut := normalizeUTCISO(runCutoffISO)
 	resSteps, err := tx.Exec(
-		`DELETE FROM assistant_run_steps WHERE run_id IN (
-			SELECT id FROM assistant_runs WHERE status IN (?, ?, ?) AND updated_at < ?
-		)`,
+		`DELETE FROM assistant_run_steps
+		 WHERE evidence_pinned = 0
+		   AND outcome != 'unknown'
+		   AND cleanup_status = 'confirmed'
+		   AND run_id IN (
+		     SELECT id FROM assistant_runs WHERE status IN (?, ?, ?) AND updated_at < ?
+		   )`,
 		RunStatusCompleted, RunStatusCancelled, RunStatusFailed, stepCut,
 	)
 	if err != nil {
 		return 0, err
 	}
 	resRuns, err := tx.Exec(
-		`DELETE FROM assistant_runs WHERE status IN (?, ?, ?) AND updated_at < ?`,
+		`DELETE FROM assistant_runs
+		 WHERE status IN (?, ?, ?) AND updated_at < ?
+		   AND NOT EXISTS (
+		     SELECT 1 FROM assistant_run_steps s
+		     WHERE s.run_id = assistant_runs.id
+		       AND (s.evidence_pinned = 1 OR s.outcome = 'unknown' OR s.cleanup_status != 'confirmed')
+		   )`,
 		RunStatusCompleted, RunStatusCancelled, RunStatusFailed, runCut,
 	)
 	if err != nil {

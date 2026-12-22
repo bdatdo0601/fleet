@@ -127,13 +127,13 @@ export interface A2UIComponent {
   value?: A2UIBoundValue;
   delta?: A2UIBoundValue<string>;
   items?: A2UIBoundValue;
-  columns?: number | Array<string | A2UITableColumn>;
+  columns?: number | (string | A2UITableColumn)[];
   rows?: A2UIBoundValue<JsonValue[]> | number;
   rowAction?: A2UIAction;
   action?: A2UIAction;
   placeholder?: A2UIBoundValue<string>;
   multiple?: boolean;
-  options?: Array<string | A2UIChoiceOption>;
+  options?: (string | A2UIChoiceOption)[];
   min?: number;
   max?: number;
   step?: number;
@@ -158,26 +158,18 @@ export type A2UIDataInput =
 
 export type A2UIRecordLike = { [key: string]: JsonValue | undefined };
 
-const UNSAFE_POINTER_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+const UNSAFE_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export function readScalarInput(raw: A2UIDataInput) {
-  if (isString(raw)) {
-    return raw;
-  }
+  return isString(raw) ? raw : isNumber(raw) || isBoolean(raw) ? String(raw) : '';
+}
 
-  if (isNumber(raw) || isBoolean(raw)) {
-    return String(raw);
-  }
-
-  return '';
+function stripAtPrefix(raw: string) {
+  return raw.startsWith('@') ? raw.slice(1).trim() : raw;
 }
 
 function parsePointerSegments(pointer: JsonValue | undefined) {
-  let clean = readScalarInput(pointer).trim();
-
-  if (clean.startsWith('@')) {
-    clean = clean.slice(1).trim();
-  }
+  const clean = stripAtPrefix(readScalarInput(pointer).trim());
 
   if (!clean.startsWith('/')) {
     return null;
@@ -190,12 +182,11 @@ function parsePointerSegments(pointer: JsonValue | undefined) {
     .map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
 }
 
-function resolveDottedScopeKey(scopeObj: A2UIRecordLike, clean: string) {
-  const segs = clean.split('.').filter(Boolean);
-  let cur: JsonValue | undefined = toJsonValue(scopeObj);
+function resolveDottedKey(obj: A2UIRecordLike, path: string) {
+  let cur: JsonValue | undefined = toJsonValue(obj);
 
-  for (const seg of segs) {
-    if (UNSAFE_POINTER_SEGMENTS.has(seg) || !isObjectLike(cur) || !Object.hasOwn(cur, seg)) {
+  for (const seg of path.split('.').filter(Boolean)) {
+    if (UNSAFE_SEGMENTS.has(seg) || !isObjectLike(cur) || !Object.hasOwn(cur, seg)) {
       return undefined;
     }
 
@@ -216,7 +207,7 @@ function resolveRelativePointer(
     }
 
     if (isObjectLike(scopeItem)) {
-      const scoped = resolveDottedScopeKey(scopeItem, clean);
+      const scoped = resolveDottedKey(scopeItem, clean);
 
       if (scoped !== undefined) {
         return scoped;
@@ -224,54 +215,32 @@ function resolveRelativePointer(
     }
   }
 
-  if (
-    isObjectLike(dataModel) &&
-    !UNSAFE_POINTER_SEGMENTS.has(clean) &&
-    Object.hasOwn(dataModel, clean)
-  ) {
-    return dataModel[clean];
-  }
-
-  return undefined;
-}
-
-function stepPointerSegment(cur: JsonValue | undefined, seg: string) {
-  if (UNSAFE_POINTER_SEGMENTS.has(seg) || cur === null || cur === undefined) {
-    return { ok: false, value: undefined };
-  }
-
-  if (isJsonArray(cur)) {
-    const idx = Number.parseInt(seg, 10);
-
-    if (Number.isNaN(idx) || idx < 0 || idx >= cur.length) {
-      return { ok: false, value: undefined };
-    }
-
-    return { ok: true, value: cur[idx] };
-  }
-
-  if (isObjectLike(cur) && Object.hasOwn(cur, seg)) {
-    return { ok: true, value: cur[seg] };
-  }
-
-  return { ok: false, value: undefined };
+  return isObjectLike(dataModel) && !UNSAFE_SEGMENTS.has(clean) && Object.hasOwn(dataModel, clean)
+    ? dataModel[clean]
+    : undefined;
 }
 
 function walkPointerSegments(dataModel: JsonValue | undefined, segs: string[]) {
-  if (segs.length === 0) {
-    return dataModel;
-  }
-
   let cur: JsonValue | undefined = dataModel;
 
   for (const seg of segs) {
-    const step = stepPointerSegment(cur, seg);
-
-    if (!step.ok) {
+    if (UNSAFE_SEGMENTS.has(seg) || cur === null || cur === undefined) {
       return undefined;
     }
 
-    cur = step.value;
+    if (isJsonArray(cur)) {
+      const idx = Number.parseInt(seg, 10);
+
+      if (Number.isNaN(idx) || idx < 0 || idx >= cur.length) {
+        return undefined;
+      }
+
+      cur = cur[idx];
+    } else if (isObjectLike(cur) && Object.hasOwn(cur, seg)) {
+      cur = cur[seg];
+    } else {
+      return undefined;
+    }
   }
 
   return cur;
@@ -285,13 +254,11 @@ export function resolveA2UIPointer(
   pointer: JsonValue | undefined,
   scopeItem?: JsonValue
 ) {
-  const raw = readScalarInput(pointer).trim();
+  const clean = stripAtPrefix(readScalarInput(pointer).trim());
 
-  if (!raw) {
+  if (!clean) {
     return undefined;
   }
-
-  const clean = raw.startsWith('@') ? raw.slice(1).trim() : raw;
 
   if (!clean.startsWith('/')) {
     return resolveRelativePointer(dataModel, clean, scopeItem);
@@ -317,11 +284,7 @@ export function setA2UIPointer(
 
   const segs = parsePointerSegments(pointer);
 
-  if (!segs || segs.length === 0) {
-    return false;
-  }
-
-  if (segs.some((seg) => UNSAFE_POINTER_SEGMENTS.has(seg))) {
+  if (!segs || segs.length === 0 || segs.some((seg) => UNSAFE_SEGMENTS.has(seg))) {
     return false;
   }
 
@@ -331,12 +294,12 @@ export function setA2UIPointer(
     const seg = segs[i];
     const existing = Object.hasOwn(cur, seg) ? cur[seg] : undefined;
 
-    if (!isJsonObject(existing)) {
+    if (isJsonObject(existing)) {
+      cur = existing;
+    } else {
       const nextObj: JsonObject = {};
       cur[seg] = nextObj;
       cur = nextObj;
-    } else {
-      cur = existing;
     }
   }
 
@@ -350,11 +313,7 @@ export function scalarText(val: A2UIDataInput) {
     return '';
   }
 
-  if (isString(val)) {
-    return val;
-  }
-
-  if (isNumber(val) || isBoolean(val)) {
+  if (isString(val) || isNumber(val) || isBoolean(val)) {
     return String(val);
   }
 
@@ -386,7 +345,9 @@ function resolveObjectValue(
   dataModel: JsonValue | undefined,
   scopeItem: JsonValue | undefined
 ) {
-  if (isString(val.path) && val.path.trim()) {
+  const hasPath = isString(val.path) && val.path.trim().length > 0;
+
+  if (hasPath) {
     const resolved = resolveA2UIPointer(dataModel, val.path, scopeItem);
 
     if (resolved !== undefined) {
@@ -402,7 +363,7 @@ function resolveObjectValue(
     return val.literal;
   }
 
-  return isString(val.path) && val.path.trim() ? undefined : toJsonValue(val);
+  return hasPath ? undefined : toJsonValue(val);
 }
 
 /**
@@ -431,29 +392,15 @@ export function resolveA2UIValue(
     return interpolateString(val, dataModel, scopeItem);
   }
 
-  if (isObjectLike(val)) {
-    return resolveObjectValue(val, dataModel, scopeItem);
-  }
-
-  return toJsonValue(val);
+  return isObjectLike(val) ? resolveObjectValue(val, dataModel, scopeItem) : toJsonValue(val);
 }
 
 export function resolveBindingPath(prop: A2UIDataInput) {
   if (isString(prop)) {
-    const t = prop.trim();
+    const clean = stripAtPrefix(prop.trim());
 
-    if (t.startsWith('@')) {
-      const rest = t.slice(1).trim();
-
-      return rest.startsWith('/') ? rest : '';
-    }
-
-    return t.startsWith('/') ? t : '';
+    return clean.startsWith('/') ? clean : '';
   }
 
-  if (isObjectLike(prop) && isString(prop.path)) {
-    return prop.path.trim();
-  }
-
-  return '';
+  return isObjectLike(prop) && isString(prop.path) ? prop.path.trim() : '';
 }

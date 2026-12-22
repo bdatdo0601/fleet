@@ -219,3 +219,26 @@ func TestNormalizeAndMergeEventLinksAndSQLiteRoundTrip(t *testing.T) {
 		t.Fatalf("expected channel_url fallback when no url or permalink exists, got %+v", slackChannelOnly)
 	}
 }
+
+func TestMergeLinksCollapsesGenericGitHubActionsJobLinks(t *testing.T) {
+	t.Parallel()
+
+	links := MergeLinks(8, []EventLink{
+		{Rel: "source", Provider: "github", Label: "CI", URL: "https://github.com/org/repo/actions/runs/50635657983/job/1"},
+		{Rel: "source", Provider: "github", Label: "CI", URL: "https://github.com/org/repo/actions/runs/50635657983/job/2"},
+		{Rel: "source", Provider: "github", Label: "CI", URL: "https://github.com/org/repo/actions/runs/50635657983/job/3"},
+		{Rel: "source", Provider: "github", Label: "CI", URL: "https://github.com/org/repo/actions/runs/50635657983/job/4"},
+		{Rel: "source", Provider: "github", Label: "CI Run", URL: "https://github.com/org/repo/actions/runs/50635657983/job/5"},
+		{Rel: "source", Provider: "github", Label: "lint-go", URL: "https://github.com/org/repo/actions/runs/50635657983/job/6"},
+	})
+
+	if len(links) != 2 {
+		t.Fatalf("expected 2 links (collapsed CI Run + lint-go), got %+v", links)
+	}
+	if links[0].URL != "https://github.com/org/repo/actions/runs/50635657983" || links[0].Label != "CI Run" {
+		t.Fatalf("unexpected collapsed run link: %+v", links[0])
+	}
+	if links[1].URL != "https://github.com/org/repo/actions/runs/50635657983/job/6" || links[1].Label != "lint-go" {
+		t.Fatalf("expected distinct labeled job link preserved, got %+v", links[1])
+	}
+}

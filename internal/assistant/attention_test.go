@@ -233,7 +233,7 @@ func TestAttentionTopicsInvestigateAndMutes(t *testing.T) {
 		t.Fatalf("expected snooze to clear needs_user while keeping topic ongoing, got %+v", gotSlack)
 	}
 
-	// Mute GitHub topic -> marks done and adds exact subject mute.
+	// Mute GitHub topic -> marks done and pins a low-priority ranking preference in TRIAGE_POLICY.md (no mute rule).
 	if _, err := eng.ActOnAttentionTopic(t.Context(), topGH.ID, "mute", 0); err != nil {
 		t.Fatal(err)
 	}
@@ -243,22 +243,12 @@ func TestAttentionTopicsInvestigateAndMutes(t *testing.T) {
 	}
 
 	allRules, _ := eng.store.ListTriageRules()
-	var userRules []TriageRule
-	for _, r := range allRules {
-		if r.Origin == TriageRuleOriginUser {
-			userRules = append(userRules, r)
-		}
+	if len(allRules) != 0 {
+		t.Fatalf("expected 0 mute rules created after snooze/mute, got %+v", allRules)
 	}
-	if len(userRules) != 2 {
-		t.Fatalf("expected 2 user triage rules created, got %+v", userRules)
-	}
-	termRule, _ := EvaluateTriageRulesForPacketWithContext(allRules, DigestPacket{
-		Subject:  "slack:work:C999*",
-		Severity: "info",
-	}, nil, nil, nil, TriageRuleEvalContext{}, time.Now().UTC())
-	_ = termRule
-	if err := eng.store.DeleteTriageRule(userRules[0].ID); err != nil {
-		t.Fatalf("DeleteTriageRule failed: %v", err)
+	pinned, _ := ParseTriagePolicySections(eng.readTriagePolicyMarkdownLocked())
+	if len(pinned) == 0 {
+		t.Fatalf("expected low-priority ranking preference pinned in TRIAGE_POLICY.md")
 	}
 
 	// InvestigateAttentionSession creates a #fleet-ops topic and queues an inbox turn.

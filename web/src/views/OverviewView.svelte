@@ -1,32 +1,15 @@
 <script lang="ts">
   import Badge from "../components/Badge.svelte";
   import Section from "../components/Section.svelte";
-  import UsageCard, {
-    type HarnessUsageItem,
-    type UsageMetrics,
-    type UsageWindow,
-  } from "../components/UsageCard.svelte";
+  import UsageCard from "../components/UsageCard.svelte";
   import Card from "../components/ui/Card.svelte";
+  import EmptyState from "../components/ui/EmptyState.svelte";
   import SubTabs from "../components/ui/SubTabs.svelte";
-  import {
-    buildOverviewAlerts,
-    type ExtendedOverviewData,
-    getSessionSnippet,
-  } from "../lib/adminViews";
+  import { buildOverviewAlerts, getSessionSnippet } from "../lib/adminViews";
+  import { agentStateVariant } from "../lib/agents";
   import { openAgentInspectModal, openFollowUpModal } from "../lib/agentsModals";
-  import { api, formatDuration, relTime, shortDate } from "../lib/api";
-  import {
-    getArrayProp,
-    getObjectProp,
-    getStringProp,
-    isJsonArray,
-    isJsonObject,
-    isNumber,
-    isString,
-    type JsonObject,
-    toJsonValue,
-  } from "../lib/decode";
-import { reconcileKeyedArray } from "../lib/reconcile";
+  import { api, createAbortScope, formatDuration, relTime, shortDate } from "../lib/api";
+  import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { AgentSession, BadgeVariant, NavContext } from "../lib/types";
   import EventsView from "./EventsView.svelte";
@@ -85,93 +68,9 @@ import { reconcileKeyedArray } from "../lib/reconcile";
     ),
   );
 
-  // WARNING: /v1/overview returns ExtendedOverviewData fields when overview is present.
-  const ov = $derived(appStore.overview as ExtendedOverviewData | null);
+  const ov = $derived(appStore.overview);
   const alerts = $derived(buildOverviewAlerts(ov));
-
-  function readUsageScalar(obj: JsonObject, key: string) {
-    const val = obj[key];
-
-    if (isString(val) || isNumber(val)) {
-      return val;
-    }
-
-    return undefined;
-  }
-
-  function decodeUsageMetrics(rawMetrics: JsonObject | null) {
-    if (!rawMetrics) {
-      return undefined;
-    }
-
-    const metrics: UsageMetrics = {
-      model: getStringProp(rawMetrics, "model") || undefined,
-      session_cost_usd: readUsageScalar(rawMetrics, "session_cost_usd"),
-      context_used_pct: readUsageScalar(rawMetrics, "context_used_pct"),
-      lifetime_tokens: readUsageScalar(rawMetrics, "lifetime_tokens"),
-      current_streak_days: readUsageScalar(rawMetrics, "current_streak_days"),
-      conversations_24h: readUsageScalar(rawMetrics, "conversations_24h"),
-      steps_24h: readUsageScalar(rawMetrics, "steps_24h"),
-      active_conversations: readUsageScalar(rawMetrics, "active_conversations"),
-    };
-
-    return metrics;
-  }
-
-  function decodeUsageWindows(obj: JsonObject) {
-    const windows: UsageWindow[] = [];
-
-    for (const item of getArrayProp(obj, "windows")) {
-      if (!isJsonObject(item)) {
-        continue;
-      }
-
-      const rawPct = item.used_percent;
-      windows.push({
-        label: getStringProp(item, "label"),
-        used_percent: isNumber(rawPct) ? rawPct : undefined,
-        resets_at: getStringProp(item, "resets_at") || undefined,
-      });
-    }
-
-    return windows;
-  }
-
-  const usageList = $derived.by(() => {
-    const rawUsage = toJsonValue(ov?.usage);
-
-    if (!isJsonArray(rawUsage)) {
-      return [] satisfies HarnessUsageItem[];
-    }
-
-    const items: HarnessUsageItem[] = [];
-
-    for (const entry of rawUsage) {
-      if (!isJsonObject(entry)) {
-        continue;
-      }
-
-      const harness = getStringProp(entry, "harness");
-
-      if (!harness) {
-        continue;
-      }
-
-      items.push({
-        harness,
-        plan: getStringProp(entry, "plan") || undefined,
-        status: getStringProp(entry, "status") || undefined,
-        detail: getStringProp(entry, "detail") || undefined,
-        device: getStringProp(entry, "device") || undefined,
-        source: getStringProp(entry, "source") || undefined,
-        updated_at: getStringProp(entry, "updated_at") || undefined,
-        windows: decodeUsageWindows(entry),
-        metrics: decodeUsageMetrics(getObjectProp(entry, "metrics")),
-      });
-    }
-
-    return items;
-  });
+  const usageList = $derived(ov?.usage ?? []);
 
   function doRefresh() {
     if (ctx?.refresh) {
@@ -205,18 +104,6 @@ import { reconcileKeyedArray } from "../lib/reconcile";
     }
   }
 
-  function sessionBadgeVariant(stateName: string) {
-    if (stateName === "working" || stateName === "waiting_process") {
-      return "info" satisfies BadgeVariant;
-    }
-
-    if (stateName === "waiting_permission" || stateName === "waiting_question") {
-      return "warn" satisfies BadgeVariant;
-    }
-
-    return "neutral" satisfies BadgeVariant;
-  }
-
   $effect(() => {
     const hasOverview = Boolean(ov);
     const activeTab = tab;
@@ -229,34 +116,26 @@ import { reconcileKeyedArray } from "../lib/reconcile";
       return;
     }
 
-    const ac = new AbortController();
-    const externalSig = ctx?.signal;
-    const onExternalAbort = () => ac.abort();
+    const scope = createAbortScope(ctx?.signal);
 
-    if (externalSig) {
-      if (externalSig.aborted) {
-        ac.abort();
-
-        return;
-      }
-
-      externalSig.addEventListener("abort", onExternalAbort, { once: true });
+    if (scope.signal.aborted) {
+      return scope.dispose;
     }
 
     void (async () => {
       try {
         const sRes = await api<{ sessions?: AgentSession[] }>("GET", "/v1/sessions", undefined, {
-          signal: ac.signal,
+          signal: scope.signal,
         });
 
-        if (ac.signal.aborted) {
+        if (scope.signal.aborted) {
           return;
         }
 
         const allLive = sRes.sessions || [];
         recentSessions = reconcileKeyedArray(recentSessions, allLive, (s) => s.session_id);
       } catch (err) {
-        if ((err instanceof Error && err.name === "AbortError") || ac.signal.aborted) {
+        if ((err instanceof Error && err.name === "AbortError") || scope.signal.aborted) {
           return;
         }
 
@@ -265,15 +144,12 @@ import { reconcileKeyedArray } from "../lib/reconcile";
       }
     })();
 
-    return () => {
-      ac.abort();
-      externalSig?.removeEventListener("abort", onExternalAbort);
-    };
+    return scope.dispose;
   });
 </script>
 
 {#if !ov}
-  <div class="px-[18px] py-7 text-center text-text-soft bg-[color-mix(in_srgb,var(--surface-alt)_65%,var(--surface))] border border-dashed border-border rounded-[12px]">Loading overview…</div>
+  <EmptyState description="Loading overview…" />
 {:else}
   {@const server = ov.server || {}}
   {@const agents = ov.agents || {}}
@@ -458,7 +334,7 @@ import { reconcileKeyedArray } from "../lib/reconcile";
                 <strong>{s.name || s.session_id}</strong> · <span class="font-mono text-[12px]">{s.device}/{s.harness}:{s.backend || "rex"}</span>
               </span>
               <span>
-                <Badge text={s.state} variant={sessionBadgeVariant(s.state)} /> {relTime(s.updated_at)}
+                <Badge text={s.state} variant={agentStateVariant(s.state, s.live ?? true)} /> {relTime(s.updated_at)}
               </span>
             </div>
             {#if snippet}

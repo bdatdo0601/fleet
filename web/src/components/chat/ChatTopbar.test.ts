@@ -7,10 +7,10 @@ import { appStore } from '../../lib/stores/app.svelte';
 import type { AgentSession } from '../../lib/types';
 import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
 import ChatView from '../../views/ChatView.svelte';
+import AgentSessionCard from '../agents/AgentSessionCard.svelte';
 import ChatSchedulesDrawer from './ChatSchedulesDrawer.svelte';
 import ChatTopbar from './ChatTopbar.svelte';
 import ScheduleCard from './schedules/ScheduleCard.svelte';
-import SessionCard from './sessions/SessionCard.svelte';
 
 setupFleetTestServer();
 
@@ -44,7 +44,6 @@ describe('Chat drawer cards, topbar select, and #events redirect', () => {
       run_count: 1,
       max_runs: 0,
       model: '',
-      match_query: '',
       settings_tab: '',
       raw: { id: 'timer-1', name: 'Nightly check', cron_expr: '0 2 * * *' },
     };
@@ -81,28 +80,10 @@ describe('Chat drawer cards, topbar select, and #events redirect', () => {
     expect(schedArticle?.classList.contains('shrink-0')).toBe(true);
     expect(schedArticle?.classList.contains('overflow-hidden')).toBe(true);
 
-    const { container: sessContainer } = render(SessionCard, {
+    const { container: sessContainer } = render(AgentSessionCard, {
       props: {
         ag: sessionItem,
-        deviceIPMap: {},
-        resolvedPlatform: 'mac',
-        attachOpen: false,
-        detailsOpen: false,
-        respondBusy: false,
-        replyBusy: false,
-        replyErr: undefined,
-        draftText: '',
-        artLoading: false,
-        artErr: undefined,
-        artEntry: undefined,
-        onToggleAttach: () => undefined,
-        onToggleDetails: () => undefined,
-        onOpenRexAppNotice: () => undefined,
-        onRespond: () => undefined,
-        onSetDraft: () => undefined,
-        onSubmitQuestionAnswer: () => Promise.resolve(),
-        onSubmitFollowUp: () => Promise.resolve(),
-        onReadArtifact: () => undefined,
+        layout: 'drawer',
         onRefresh: () => Promise.resolve(),
       },
     });
@@ -146,7 +127,6 @@ describe('Chat drawer cards, topbar select, and #events redirect', () => {
         },
         schedulesBadgeCount: 0,
         sandboxEnabled: false,
-        isEventsFeed: false,
         activeTopicObj: null,
         onNavigate: (h: string) => {
           navigated.push(h);
@@ -208,7 +188,6 @@ describe('Chat drawer cards, topbar select, and #events redirect', () => {
         },
         schedulesBadgeCount: 0,
         sandboxEnabled: false,
-        isEventsFeed: false,
         activeTopicObj: {
           id: 'top-focus-1',
           channel_id: 'general',

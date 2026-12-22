@@ -47,10 +47,6 @@
 <script lang="ts">
   import { sanitizeHttpUrl } from "../../lib/adminViews";
   import {
-    CARD_CLS,
-    KV_DD_CLS,
-    KV_DT_CLS,
-    KV_GRID_CLS,
     TABLE_CLS,
     TABLE_TD_CLS,
     TABLE_TH_CLS,
@@ -61,6 +57,8 @@
   } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
   import CopyButton from "../CopyButton.svelte";
+  import Card from "../ui/Card.svelte";
+  import KeyValueList, { type KeyValueItem } from "../ui/KeyValueList.svelte";
 
   interface Props {
     authStatus: AuthStatusData | null;
@@ -89,9 +87,78 @@
   function formatList(vals?: string[], emptyText = "-") {
     return vals && vals.length > 0 ? vals.join(", ") : emptyText;
   }
+
+  const sessionUserText = $derived(
+    isHumanSession
+      ? `${userLabel} (human · ${groupsLabel})`
+      : identity?.actor_type
+        ? `${authStatus?.device || "-"} (${identity.actor_type})`
+        : authStatus?.device || "-"
+  );
+
+  const authKvItems = $derived.by(() => {
+    if (!authStatus) {
+      return [] satisfies KeyValueItem[];
+    }
+
+    const rows: KeyValueItem[] = [
+      { label: "OIDC Issuer", content: issuerValue },
+      {
+        label: "Client & Cookie",
+        value: `${cfg.client_id || "-"} · ${cfg.cookie_domain || "host"} (${cfg.session_ttl_days ?? 7}d sliding)`,
+      },
+    ];
+
+    if (authStatus.callback_url) {
+      rows.push({ label: "OIDC Callback", content: callbackValue });
+    }
+
+    rows.push(
+      { label: "Session User", value: sessionUserText },
+      { label: "JWKS Key ID", value: authStatus.jwks_kid || "-" },
+      {
+        label: "CLI Admin Guard",
+        value: cfg.require_cli_admin_session
+          ? `Required (${cfg.cli_admin_session_ttl_minutes ?? 60}m TTL)`
+          : "Optional",
+      }
+    );
+
+    if (authStatus.ssh_ca_pub) {
+      rows.push({ label: "SSH User CA", content: sshCaValue });
+    }
+
+    return rows;
+  });
 </script>
 
-<article class={CARD_CLS}>
+{#snippet issuerValue()}
+  {#if issuerUrl}
+    <a href={issuerUrl} target="_blank" rel="noopener">{cfg.issuer}</a>
+  {:else}
+    {cfg.issuer || "Not configured"}
+  {/if}
+{/snippet}
+
+{#snippet callbackValue()}
+  {#if authStatus?.callback_url}
+    <div class="flex items-center gap-2">
+      <span class="truncate font-mono text-[12px]">{authStatus.callback_url}</span>
+      <CopyButton text={authStatus.callback_url} label="Copy" />
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet sshCaValue()}
+  {#if authStatus?.ssh_ca_pub}
+    <div class="flex items-center gap-2">
+      <span class="truncate font-mono text-[12px]">{authStatus.ssh_ca_pub}</span>
+      <CopyButton text={authStatus.ssh_ca_pub} label="Copy" />
+    </div>
+  {/if}
+{/snippet}
+
+<Card as="article">
   <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
     <h3 class="m-0 text-[14px] font-semibold text-text">Auth &amp; Security Overview</h3>
     <div class="flex flex-wrap gap-1.5">
@@ -114,58 +181,7 @@
   {#if !authStatus}
     <p class="m-0 text-[13px] text-text-soft">Core auth status unavailable.</p>
   {:else}
-    <dl class={KV_GRID_CLS}>
-      <dt class={KV_DT_CLS}>OIDC Issuer</dt>
-      <dd class={KV_DD_CLS}>
-        {#if issuerUrl}
-          <a href={issuerUrl} target="_blank" rel="noopener">{cfg.issuer}</a>
-        {:else}
-          {cfg.issuer || "Not configured"}
-        {/if}
-      </dd>
-
-      <dt class={KV_DT_CLS}>Client &amp; Cookie</dt>
-      <dd class={KV_DD_CLS}>
-        {cfg.client_id || "-"} · {cfg.cookie_domain || "host"} ({cfg.session_ttl_days ?? 7}d sliding)
-      </dd>
-
-      {#if authStatus.callback_url}
-        <dt class={KV_DT_CLS}>OIDC Callback</dt>
-        <dd class={`${KV_DD_CLS} flex items-center gap-2`}>
-          <span class="truncate font-mono text-[12px]">{authStatus.callback_url}</span>
-          <CopyButton text={authStatus.callback_url} label="Copy" />
-        </dd>
-      {/if}
-
-      <dt class={KV_DT_CLS}>Session User</dt>
-      <dd class={KV_DD_CLS}>
-        {#if isHumanSession}
-          {userLabel} (human · {groupsLabel})
-        {:else if identity?.actor_type}
-          {authStatus.device || "-"} ({identity.actor_type})
-        {:else}
-          {authStatus.device || "-"}
-        {/if}
-      </dd>
-
-      <dt class={KV_DT_CLS}>JWKS Key ID</dt>
-      <dd class={KV_DD_CLS}>{authStatus.jwks_kid || "-"}</dd>
-
-      <dt class={KV_DT_CLS}>CLI Admin Guard</dt>
-      <dd class={KV_DD_CLS}>
-        {cfg.require_cli_admin_session
-          ? `Required (${cfg.cli_admin_session_ttl_minutes ?? 60}m TTL)`
-          : "Optional"}
-      </dd>
-
-      {#if authStatus.ssh_ca_pub}
-        <dt class={KV_DT_CLS}>SSH User CA</dt>
-        <dd class={`${KV_DD_CLS} flex items-center gap-2`}>
-          <span class="truncate font-mono text-[12px]">{authStatus.ssh_ca_pub}</span>
-          <CopyButton text={authStatus.ssh_ca_pub} label="Copy" />
-        </dd>
-      {/if}
-    </dl>
+    <KeyValueList items={authKvItems} />
 
     <div class="mt-3.5">
       <h4 class="m-0 mb-2 text-[12px] font-semibold uppercase tracking-[0.04em] text-text-soft">
@@ -232,4 +248,4 @@
       </div>
     {/if}
   {/if}
-</article>
+</Card>

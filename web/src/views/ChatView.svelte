@@ -27,9 +27,11 @@
     notifyParentEmbedReady,
     parseEmbedContextMessage,
   } from '../lib/chat/embedContext';
-  import { openAssistantPermissionsModal, openAssistantSettingsModal } from '../lib/chat/modals';
-  import { openSchedulesModal } from '../lib/chat/openSchedulesModal';
-  import type { NormalizedScheduleItem } from '../lib/chat/schedules';
+  import {
+    openAssistantPermissionsModal,
+    openAssistantSettingsModal,
+    openSchedulesModal,
+  } from '../lib/chat/modals';
   import { createChatScrollFollow } from '../lib/chat/scrollFollow';
   import { formatAskInChatPrompt, summarizeDrawerBadge } from '../lib/chat/sessions';
   import { formatActivityHeadline } from '../lib/chat/stream';
@@ -44,7 +46,7 @@
     type TopicRecord,
   } from '../lib/chat/topics';
   import { saveDetailVisibility } from '../lib/chat/work';
-  import { getNumberProp, isJsonObject, isNumber, toJsonValue } from '../lib/decode';
+  import { getNumberProp, isNumber, readJsonObject, toJsonValue } from '../lib/decode';
   import { appStore } from '../lib/stores/app.svelte';
   import type { AgentSession, NavContext } from '../lib/types';
   import { ALERT_DANGER_CLS } from '../lib/uiClasses';
@@ -74,14 +76,11 @@
   let moreBtnEl = $state<HTMLButtonElement | null>(null);
   let composerRef = $state<ChatComposer | null>(null);
   let drawerRef = $state<ChatTopicsDrawer | null>(null);
-  let sessionsRef = $state<ChatSessionsDrawer | null>(null);
   let drawerRootEl = $state<HTMLElement | null>(null);
 
   const scrollFollow = createChatScrollFollow((show) => {
     s.showJumpToLatest = show;
   });
-
-  const isEventsFeed = $derived(s.activeChannel === 'events');
 
   const activeEmbedCtx = $derived(
     embedCtx && embedContextKey(embedCtx) !== embedDismissedKey ? embedCtx : null
@@ -89,7 +88,6 @@
 
   const sandboxEnabled = $derived(Boolean(s.cfgView.sandbox?.enabled));
   const transcribeEnabled = $derived(Boolean(s.cfgView.transcribe?.enabled));
-
   const topicByID = $derived(new Map(s.channelTopics.filter((t) => t.id).map((t) => [t.id, t])));
 
   const drawerTopics = $derived(
@@ -113,8 +111,7 @@
     s.streams.filter(
       (st) =>
         st.visible &&
-        (!(s.focusedTopicID.trim() && st.run.topic_id) ||
-          st.run.topic_id === s.focusedTopicID.trim())
+        (!(s.focusedTopicID.trim() && st.run.topic_id) || st.run.topic_id === s.focusedTopicID.trim())
     )
   );
 
@@ -134,7 +131,7 @@
         : ''
   );
 
-  const activeTopicObj = $derived(s.focusedTopicID ? topicByID.get(s.focusedTopicID) ?? null : null);
+  const activeTopicObj = $derived(s.focusedTopicID ? (topicByID.get(s.focusedTopicID) ?? null) : null);
 
   const drawerSummary = $derived(
     summarizeDrawerBadge({
@@ -160,22 +157,26 @@
       return schedulesBadge;
     }
 
-    const asstVal = toJsonValue(appStore.overview?.assistant);
-    const asstObj = isJsonObject(asstVal) ? asstVal : null;
+    const asstObj = readJsonObject(appStore.overview?.assistant);
 
-    if (!asstObj) {
-      return { count: 0 };
-    }
-
-    const fallback = isNumber(asstObj.active_schedules)
+    const raw = asstObj && isNumber(asstObj.active_schedules)
       ? asstObj.active_schedules
       : getNumberProp(asstObj, 'enabled_timers');
 
-    return { count: Math.max(0, Number(fallback || 0)) };
+    return { count: Math.max(0, raw) };
   });
 
   const doNavigate = (hash: string) => (ctx?.navigate ? ctx.navigate(hash) : appStore.navigate(hash));
   const doRefresh = () => void (ctx?.refresh ? ctx.refresh() : appStore.refresh());
+
+  const closeDrawerOnMobile = () => {
+    if ('window' in globalThis && window.innerWidth <= 900) {
+      drawerRef?.setOpen(false);
+    }
+  };
+
+  const cancelActiveRun = () =>
+    maps.streamCtrl?.cancelStreamRun(visibleStreams[0]?.key || s.focusedTopicID, s.focusedTopicID);
 
   const syncSelectedModel = () => {
     s.selectedModel = chatHelpers.resolveSelectedModelForView({
@@ -191,14 +192,12 @@
   const routeCtrl = chatRoute.createChatRouteController(s, maps, {
     scrollFollow,
     isListEmpty: () => mergedMessages.length === 0,
-    onTick: () => tick(),
+    onTick: tick,
     syncSelectedModel,
     getTopicByID: () => topicByID,
     getDrawerRootEl: () => drawerRootEl,
     getMsgListEl: () => msgListEl,
     closePopover: () => msgListRef?.closePopover(),
-    onSessionsSSE: (type, payload) => sessionsRef?.handleSSE(type, payload),
-    onSchedulesSSE: () => undefined,
     onBriefingSSE: (type) => drawerRef?.handleBriefingSSE(type),
     onDismissPendingApproval: (id) => chatActions.dismissApprovalInState(s, maps, id, emitReceipts),
   });
@@ -206,12 +205,14 @@
   const loadChannelData = (opts: chatRoute.LoadChannelOpts = {}) =>
     routeCtrl.loadChannelData(opts, emitReceipts);
 
+  const loadAllTopics = () => chatActions.loadAllTopicsAction(s, maps);
+
   const actionCb: chatActions.ChatActionCallbacks = {
     getSignal: () => maps.routeAbort?.signal,
     getDrawerChannelFilter: () => drawerRef?.getChannelFilter() || 'all',
     onFocusTopic: setFocusedTopic,
     onLoadChannelData: loadChannelData,
-    onLoadAllTopics: () => chatActions.loadAllTopicsAction(s, maps),
+    onLoadAllTopics: loadAllTopics,
     onNavigate: doNavigate,
     onRefreshChannels: () => void maps.streamCtrl?.refreshChannelsNow(),
     onClearLocalChannelState: () => {
@@ -229,27 +230,20 @@
     appStore.activeChatTopic = s.focusedTopicID;
     syncWebPresence();
     chatHelpers.clearDeepLinkHash(s.activeChannel);
-
-    if ('window' in globalThis && window.innerWidth <= 900) {
-      drawerRef?.setOpen(false);
-    }
-
+    closeDrawerOnMobile();
     syncSelectedModel();
     await loadChannelData({ forceScrollBottom: true });
   }
-
-  const handleRunScheduleNow = async (item: NormalizedScheduleItem) => {
-    if (item.id === 'builtin:topic_lifecycle') {
-      await topicActions.tidyTopicsAction(actionCb);
-    }
-  };
 
   const openJobsModal = () =>
     openSchedulesModal({
       channel: s.activeChannel,
       topics: drawerTopics,
       onNavigate: doNavigate,
-      onPrefillChat: handlePrefillChat,
+      onPrefillChat: (promptText) => {
+        closeDrawerOnMobile();
+        composerRef?.prefillText(promptText);
+      },
       onOpenSettings: (tab) =>
         openAssistantSettingsModal(doRefresh, doNavigate, {
           initialTab: chatHelpers.parseSettingsTab(tab),
@@ -257,7 +251,11 @@
       onBadgeChange: (info) => {
         schedulesBadge = { count: info.count };
       },
-      onRunNow: handleRunScheduleNow,
+      onRunNow: async (item) => {
+        if (item.id === 'builtin:topic_lifecycle') {
+          await topicActions.tidyTopicsAction(actionCb);
+        }
+      },
     });
 
   const chatSend = createChatSendController(s, maps, {
@@ -268,14 +266,14 @@
       composerRef ? composerRef.acquireQuickLocationForSend() : Promise.resolve(null),
     hasComposer: () => Boolean(composerRef),
     onScrollToBottom: () => scrollFollow.forceScrollToBottom(),
-    onTick: () => tick(),
+    onTick: tick,
     onLoadChannelData: loadChannelData,
     onMergeTopics: (src, dst) => chatActions.mergeTopicsAction(s, actionCb, src, dst),
     onMergeTopicsBatch: (srcs, dst) => topicActions.mergeTopicsBatchAction(s, actionCb, srcs, dst),
     onMoveTopicChannel: (t, ch) => topicActions.moveTopicChannelAction(s, actionCb, t, ch),
     onPatchTopicStatus: (t, st) => chatActions.patchTopicAction(s, actionCb, t.id, { status: st }, t.channel_id),
     onTidyTopics: () => topicActions.tidyTopicsAction(actionCb).then(() => undefined),
-    onCancelRun: () => maps.streamCtrl?.cancelStreamRun(visibleStreams[0]?.key || s.focusedTopicID, s.focusedTopicID),
+    onCancelRun: cancelActiveRun,
     onOpenSchedules: openJobsModal,
     onOpenSpawnModal: openSpawnSessionModal,
     onOpenActionPopover: (popover) => composerRef?.openActionPopover(popover),
@@ -289,6 +287,14 @@
   let prevEpoch = untrack(() => appStore.routeEpoch);
   let prevRefreshEpoch = untrack(() => appStore.refreshEpoch);
 
+  function openSubRoute(targetSub: string) {
+    if (chatRoute.parseChatSub(targetSub).channel === 'events') {
+      doNavigate('#overview/events');
+    } else {
+      void routeCtrl.initForSub(targetSub, ctx?.signal, emitReceipts);
+    }
+  }
+
   $effect(() => {
     const curSub = sub;
     const curEpoch = appStore.routeEpoch;
@@ -296,14 +302,7 @@
     if (curSub !== prevSub || curEpoch !== prevEpoch) {
       prevSub = curSub;
       prevEpoch = curEpoch;
-
-      if (chatRoute.parseChatSub(curSub).channel === 'events') {
-        doNavigate('#overview/events');
-
-        return;
-      }
-
-      void routeCtrl.initForSub(curSub, ctx?.signal, emitReceipts);
+      openSubRoute(curSub);
     }
   });
 
@@ -334,22 +333,11 @@
     }
   };
 
-  const handlePrefillChat = (promptText: string) => {
-    if ('window' in globalThis && window.innerWidth <= 900) {
-      drawerRef?.setOpen(false);
-    }
-
-    composerRef?.prefillText(promptText);
-  };
-
   const handleDrawerFocusTopic = (tid: string, topObj?: TopicRecord | null) => {
     const targetCh = topObj?.channel_id || '';
 
     if (tid && targetCh && targetCh !== s.activeChannel) {
-      if ('window' in globalThis && window.innerWidth <= 900) {
-        drawerRef?.setOpen(false);
-      }
-
+      closeDrawerOnMobile();
       doNavigate(`#chat/${encodeURIComponent(targetCh)}?topic=${encodeURIComponent(tid)}`);
 
       return;
@@ -359,33 +347,23 @@
   };
 
   onMount(() => {
-    if (chatRoute.parseChatSub(sub).channel === 'events') {
-      doNavigate('#overview/events');
-    } else {
-      void routeCtrl.initForSub(sub, ctx?.signal, emitReceipts);
-    }
+    openSubRoute(sub);
 
     let removeEmbedListener: (() => void) | null = null;
 
     if ('window' in globalThis && window.parent !== window) {
       const onEmbedMessage = (event: MessageEvent<unknown>) => {
         const parsed = parseEmbedContextMessage(
-          {
-            origin: event.origin,
-            source: event.source,
-            data: toJsonValue(event.data),
-          },
+          { origin: event.origin, source: event.source, data: toJsonValue(event.data) },
           window.location.origin
         );
 
-        if (!parsed.handled) {
-          return;
-        }
+        if (parsed.handled) {
+          embedCtx = parsed.context;
 
-        embedCtx = parsed.context;
-
-        if (!parsed.context) {
-          embedDismissedKey = '';
+          if (!parsed.context) {
+            embedDismissedKey = '';
+          }
         }
       };
 
@@ -430,7 +408,7 @@
   >
     <ChatTopbar
       viewState={s} {drawerSummary} briefingBadge={effectiveBriefingBadge} schedulesBadgeCount={effectiveSchedulesBadge.count}
-      {sandboxEnabled} {isEventsFeed} {activeTopicObj}
+      {sandboxEnabled} {activeTopicObj}
       bind:moreWrapEl bind:moreBtnEl
       onOpenMenu={() => ctx?.openMenu?.()}
       onNavigate={doNavigate}
@@ -455,7 +433,7 @@
 
     <ChatMessageList
       bind:this={msgListRef} bind:msgListEl
-      viewState={s} {scrollFollow} {isEventsFeed} {mergedMessages} {visibleStreams} {topicByID}
+      viewState={s} {scrollFollow} {mergedMessages} {visibleStreams} {topicByID}
       inFlightApprovalIDs={maps.inFlightApprovalIDs}
       onSetReplyTarget={(msg) => composerRef?.setReplyTarget(msg)}
       onPatchTopic={(tid, patch) => chatActions.patchTopicAction(s, actionCb, tid, patch)}
@@ -467,7 +445,7 @@
           drawerTopics.length > 0 ? drawerTopics : s.channelTopics,
           async () => {
             await loadChannelData();
-            void chatActions.loadAllTopicsAction(s, maps);
+            void loadAllTopics();
           }
         )
       }
@@ -490,7 +468,7 @@
     <ChatComposer
       bind:this={composerRef} bind:replyTarget
       activeChannel={s.activeChannel} focusedTopicId={s.focusedTopicID} channelTopics={s.channelTopics} topicById={topicByID}
-      {isEventsFeed} {sandboxEnabled} {transcribeEnabled}
+      {sandboxEnabled} {transcribeEnabled}
       locationPrecision={s.cfgView.location?.precision || 'coarse'}
       {hasActiveRun} {canSteerActiveRun} cancellingRun={cancellingAny}
       selectedModel={s.selectedModel}
@@ -498,14 +476,14 @@
       {activeRunHeadline}
       onSend={(draft) => chatSend.sendChatDraft(draft)}
       onSendPrompt={(prompt) => chatSend.sendChatDraft(null, prompt)}
-      onRunFastPath={(draft, fp) => chatSend.runComposerFastPath(draft, fp)}
-      onExecuteActionForm={(popover, data) => chatSend.submitComposerActionForm(popover, data)}
+      onRunFastPath={chatSend.runComposerFastPath}
+      onExecuteActionForm={chatSend.submitComposerActionForm}
       onSwitchChannel={(targetCh) => doNavigate(`#chat/${encodeURIComponent(targetCh)}`)}
       onQuickGrant={() => void chatSend.sendChatDraft(null, '/grant 30m')}
-      onCancelRun={() => maps.streamCtrl?.cancelStreamRun(visibleStreams[0]?.key || s.focusedTopicID, s.focusedTopicID)}
+      onCancelRun={cancelActiveRun}
       onBeforeOpenActionsMenu={() => { s.moreMenuOpen = false; }}
       onWorkspaceMutated={() => void chatActions.refreshWorkspaceCountAction(s, maps.routeAbort?.signal)}
-      onFocusInput={() => routeCtrl.onFocusInput()}
+      onFocusInput={routeCtrl.onFocusInput}
     >
       {#snippet activityStrip()}
         {#if activeRunHeadline || activeEmbedCtx}
@@ -570,7 +548,7 @@
       onCreateTopic={() => chatActions.openCreateTopicModalAction(s, actionCb)}
       onToggleStatus={(t, nextStatus) => void chatActions.patchTopicAction(s, actionCb, t.id, { status: nextStatus }, t.channel_id)}
       onTogglePin={(t) => void chatActions.patchTopicAction(s, actionCb, t.id, { pinned: !t.pinned }, t.channel_id)}
-      onStopTopic={(tid, topObj) => chatActions.stopTopicAction(s, maps, tid, topObj, () => chatActions.loadAllTopicsAction(s, maps))}
+      onStopTopic={(tid, topObj) => chatActions.stopTopicAction(s, maps, tid, topObj, loadAllTopics)}
       onMergeTopic={(src, dst) => void chatActions.mergeTopicsAction(s, actionCb, src.id, dst.id, src.channel_id)}
       onMergeTopicsBatch={(srcs, dst, title) => topicActions.mergeTopicsBatchAction(s, actionCb, srcs, dst, title)}
       onBatchStatus={(ids, status) => topicActions.batchUpdateTopicsAction(s, actionCb, ids, { status })}
@@ -578,16 +556,16 @@
       onTidyTopics={async () => { await topicActions.tidyTopicsAction(actionCb); }}
       onRenameTopic={(t, title) => void chatActions.patchTopicAction(s, actionCb, t.id, { title }, t.channel_id)}
       onToneChange={() => { s.toneRevision += 1; }}
-      onTabChange={(tab) => saveChatDrawerTab(tab)}
-      onOpenChange={(isOpen) => saveChatDrawerOpen(isOpen)}
-      onWidthCommit={(w) => saveChatDrawerWidth(w)}
+      onTabChange={saveChatDrawerTab}
+      onOpenChange={saveChatDrawerOpen}
+      onWidthCommit={saveChatDrawerWidth}
       onNavigate={doNavigate}
     >
       {#snippet sessionsPane()}
         <ChatSessionsDrawer
-          bind:this={sessionsRef} active={s.drawerOpen && s.drawerTab === 'sessions'}
+          active={s.drawerOpen && s.drawerTab === 'sessions'}
           onAskInChat={async (ag) => {
-            if ('window' in globalThis && window.innerWidth <= 900) { drawerRef?.setOpen(false); }
+            closeDrawerOnMobile();
             await chatSend.sendChatDraft(null, formatAskInChatPrompt(ag));
           }}
           onBadgeChange={(info) => { sessionsListCache = info.sessions; sessionsBadge = { count: info.count, tone: info.tone }; }}

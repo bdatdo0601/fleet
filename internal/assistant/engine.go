@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"path/filepath"
@@ -63,16 +62,10 @@ type Engine struct {
 	opClient      OPClient
 	pendingOPArgs map[string]string
 
-	configWriteMu sync.Mutex
-	memoryMu      sync.Mutex
-	memorySlotCh  chan struct{}
-	observedMaxID map[string]int64
-	observerMu    sync.Mutex
-	observerRun   bool
-	observerErrAt time.Time
-	observerLogW  io.Writer
-	vaultSyncMu   sync.Mutex
-	lastEmbedSync map[string]time.Time
+	configWriteMu     sync.Mutex
+	extractorNotifyCh chan struct{}
+	vaultSyncMu       sync.Mutex
+	lastEmbedSync     map[string]time.Time
 
 	cfgMu      sync.RWMutex
 	cfg        Config
@@ -115,7 +108,6 @@ type Engine struct {
 	waitingAlertedLoaded     bool
 	waitingWatchAlerted      map[string]time.Time
 	certAlerted              map[string]string
-	lastHandoffAt            map[string]time.Time
 	triageMu                 sync.Mutex
 	triageLastSweepAt        time.Time
 	triageRetryCounts        map[string]int
@@ -236,13 +228,12 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 		synthesizer:          NewDefaultAudioSynthesizer(),
 		opReader:             opReader,
 		cfg:                  cfg,
-		observedMaxID:        make(map[string]int64),
+		extractorNotifyCh:    make(chan struct{}, 1),
 		subscribers:          make(map[chan StreamEvent]struct{}),
 		lastEscalate:         make(map[string]time.Time),
 		waitingAlerted:       make(map[string]string),
 		waitingWatchAlerted:  make(map[string]time.Time),
 		certAlerted:          make(map[string]string),
-		lastHandoffAt:        make(map[string]time.Time),
 		eventStream:          newEventStream(),
 		opSecretCache:        make(map[string]opSecretCacheEntry),
 		inboxReloadCh:        make(chan struct{}, 1),
@@ -265,6 +256,9 @@ func Open(dbPath, configPath, defaultVaultDir string, deps FleetDeps) (*Engine, 
 	}
 	e.llm.acquireLocal = e.acquireLocalCompute
 	e.llm.onCall = e.recordInferenceCall
+	if store.IsChannelDeleted("work") && cfg.Discord.Channels["work"] != "" {
+		_ = e.removeDeletedChannelConfig("work")
+	}
 	return e, nil
 }
 
@@ -352,8 +346,13 @@ func (e *Engine) Start(parent context.Context) {
 	}
 	e.migrateLegacyHeartbeatChecklist()
 	if e.sandbox != nil {
-		e.sandbox.CleanupStaleEphemeralWorkDirs()
+		var pinned map[string]bool
+		if e.store != nil {
+			pinned = e.store.PinnedEphemeralDirs()
+		}
+		e.sandbox.CleanupStaleEphemeralWorkDirsExcept(pinned)
 	}
+	e.ReconcilePendingCleanups(parent, time.Now().UTC())
 
 	e.cfgMu.Lock()
 	e.starting = false
@@ -365,7 +364,7 @@ func (e *Engine) Start(parent context.Context) {
 	e.cancel = cancel
 	e.stopCh = make(chan struct{})
 	e.stopped = false
-	e.wg.Add(7)
+	e.wg.Add(8)
 	e.cfgMu.Unlock()
 
 	go e.runWorker(ctx)
@@ -375,6 +374,10 @@ func (e *Engine) Start(parent context.Context) {
 	go e.runInboxPoller(ctx)
 	go e.runCatalogNotifier(ctx)
 	go e.runPluginRefresher(ctx)
+	go e.runMemoryExtractorLoop(ctx)
+	e.spawnBG(ctx, observerBGTimeout, func(cutCtx context.Context) {
+		_, _ = e.RunLegacyMemoryCutover(cutCtx)
+	})
 }
 
 func (e *Engine) trackWG(fn func()) {

@@ -30,10 +30,11 @@ func runOnceMetaMigration(db *sql.DB, metaKey string, fn func() error) error {
 }
 
 const (
-	metaKeySchemaV3TriageSplit     = "schema_v3_triage_briefing_split"
-	metaKeyClearBuiltinTriageRules = "clear_builtin_triage_rules_v1"
-	metaKeySchemaV5BriefingTracks  = "schema_v5_briefing_tracks"
-	metaKeySchemaV6StreamProfiles  = "schema_v6_stream_profiles"
+	metaKeySchemaV3TriageSplit                 = "schema_v3_triage_briefing_split"
+	metaKeyClearBuiltinTriageRules             = "clear_builtin_triage_rules_v1"
+	metaKeySchemaV5BriefingTracks              = "schema_v5_briefing_tracks"
+	metaKeySchemaV6StreamProfiles              = "schema_v6_stream_profiles"
+	metaKeySchemaV7RemoveNoiseAndSanitizeCards = "schema_v7_remove_noise_and_sanitize_briefings"
 )
 
 const triageAndBriefingSchema = `
@@ -352,6 +353,11 @@ func migrateV3TriageBriefingReset(db *sql.DB) error {
 	}); err != nil {
 		return err
 	}
+	if err := runOnceMetaMigration(db, metaKeySchemaV7RemoveNoiseAndSanitizeCards, func() error {
+		return migrateV7RemoveNoiseAndSanitizeBriefings(db)
+	}); err != nil {
+		return err
+	}
 	return runOnceMetaMigration(db, metaKeyCleanHarnessTopicModels, func() error {
 		if _, err := db.Exec(`UPDATE assistant_topics SET model = '' WHERE LOWER(TRIM(model)) IN ('claude', 'codex', 'agy', 'antigravity')`); err != nil {
 			return err
@@ -399,6 +405,72 @@ func migrateV6StreamProfilesTx(db *sql.DB) error {
 			continue
 		}
 		if _, err := db.Exec(`ALTER TABLE ` + spec.table + ` ADD COLUMN ` + spec.col + ` ` + spec.def); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateV7RemoveNoiseAndSanitizeBriefings(db *sql.DB) error {
+	if _, err := db.Exec(`DELETE FROM assistant_triage_rules WHERE LOWER(TRIM(action)) = 'noise'`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`DELETE FROM assistant_triage_suggestions WHERE LOWER(TRIM(action)) = 'noise' AND status = 'pending'`); err != nil {
+		return err
+	}
+	rows, err := db.Query(
+		`SELECT id, state, headline, summary, live_status, suggested_action, priority_reason, watch_condition, external_links_json
+		 FROM assistant_briefing_items`,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	type cleanRow struct {
+		id, state, summary, liveStatus, suggestedAction, priorityReason, watchCondition, linksJSON string
+		changed                                                                                    bool
+	}
+	var updates []cleanRow
+	for rows.Next() {
+		var r cleanRow
+		var headline, origSummary, origStatus, origAction, origPrioReason, origWatch, origLinks string
+		if sErr := rows.Scan(&r.id, &r.state, &headline, &origSummary, &origStatus, &origAction, &origPrioReason, &origWatch, &origLinks); sErr != nil {
+			return sErr
+		}
+		r.summary = origSummary
+		if origSummary != "" && (hasLeakedLLMReasoning(origSummary) || len([]rune(origSummary)) > maxBriefingSummaryRunes) {
+			r.summary = polishBriefingSummary(origSummary, headline)
+			r.changed = r.changed || r.summary != origSummary
+		}
+		r.liveStatus = polishBriefingLiveStatus(origStatus)
+		r.suggestedAction = polishBriefingSuggestedAction(origAction)
+		r.priorityReason = polishBriefingPriorityReason(origPrioReason)
+		if strings.EqualFold(r.state, BriefingStateWatching) || strings.EqualFold(r.state, BriefingStateInvestigating) {
+			r.watchCondition = polishBriefingWatchCondition(origWatch)
+		} else {
+			r.watchCondition = ""
+		}
+		parsedLinks := unmarshalExternalLinksJSON(origLinks)
+		dedupedLinks := dedupeBriefingExternalLinks(parsedLinks, maxDigestExternalLinks)
+		r.linksJSON = marshalExternalLinksJSON(dedupedLinks)
+		if r.liveStatus != origStatus || r.suggestedAction != origAction || r.priorityReason != origPrioReason || r.watchCondition != origWatch || r.linksJSON != origLinks {
+			r.changed = true
+		}
+		if r.changed {
+			updates = append(updates, r)
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return rErr
+	}
+	_ = rows.Close()
+	for _, u := range updates {
+		if _, err := db.Exec(
+			`UPDATE assistant_briefing_items
+			 SET summary = ?, live_status = ?, suggested_action = ?, priority_reason = ?, watch_condition = ?, external_links_json = ?
+			 WHERE id = ?`,
+			u.summary, u.liveStatus, u.suggestedAction, u.priorityReason, u.watchCondition, u.linksJSON, u.id,
+		); err != nil {
 			return err
 		}
 	}

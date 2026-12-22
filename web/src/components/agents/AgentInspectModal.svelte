@@ -7,14 +7,16 @@
   import {
     agentStateVariant,
     canControlSession,
+    canRemoteApproveAgent,
     capabilityBadgeItems,
     closeSession,
-    parseQuestionOptions,
     type RespondPayload,
-    respondToPendingSession,
+    respondToSessionAction,
     sessionCaps,
   } from "../../lib/agents";
+  import { subscribeSessionProgressSSE } from "../../lib/agentsModals";
   import { api, formatDuration, relTime } from "../../lib/api";
+  import { resolveSessionDeepLink } from "../../lib/chat/sessionsDeepLink";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { AgentArtifactEntry, AgentSession } from "../../lib/types";
   import {
@@ -30,6 +32,7 @@
   import CopyButton from "../CopyButton.svelte";
   import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
   import AgentTranscriptPanel, { type InspectTab } from "./AgentTranscriptPanel.svelte";
+  import SessionPendingActionButtons from "./SessionPendingActionButtons.svelte";
 
   interface Props {
     sessionId: string;
@@ -95,46 +98,20 @@
     }
   });
 
-  $effect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-
-    const onSSE = (ev: Event) => {
-      if (!(ev instanceof CustomEvent)) {
-        return;
-      }
-
-      // WARNING: fleet-sse dispatches CustomEvent with { type, payload } detail from appStore.dispatchSSE.
-      const customEv = ev as CustomEvent<{ type?: string; payload?: { data?: Partial<AgentSession> } }>;
-
-      if (customEv.detail?.type !== "session_progress") {
-        return;
-      }
-
-      const updated = customEv.detail.payload?.data;
-
-      if (updated && updated.session_id === sessionId && detail) {
+  $effect(() =>
+    subscribeSessionProgressSSE(sessionId, (updated) => {
+      if (detail) {
         detail = { ...detail, ...updated };
       }
-    };
-
-    window.addEventListener("fleet-sse", onSSE);
-
-    return () => {
-      window.removeEventListener("fleet-sse", onSSE);
-    };
-  });
+    })
+  );
 
   const detailCaps = $derived(sessionCaps(detail));
+  const linkInfo = $derived(detail ? resolveSessionDeepLink(detail) : null);
   const capBadges = $derived(capabilityBadgeItems(detailCaps));
   const pending = $derived(detail?.pending_action || null);
   const isWait = $derived(detail?.state === "waiting_permission" || detail?.state === "waiting_question");
-  const remoteApproveOK = $derived(isWait && Boolean(detailCaps.remote_approve?.ok));
-
-  const questionOptions = $derived(
-    detail?.state === "waiting_question" && pending ? parseQuestionOptions(pending.options) : []
-  );
+  const remoteApproveOK = $derived(isWait && canRemoteApproveAgent(detail));
 
   const canControl = $derived(
     detail ? canControlSession(detail, appStore.isAdmin, appStore.caller?.name) : false
@@ -144,14 +121,14 @@
     appStore.editing = Boolean(renameDirty || noteDirty || answerText.trim());
   }
 
-  async function sendPendingAction(payload: RespondPayload) {
+  async function sendPendingAction(payload: Omit<RespondPayload, "action_id">) {
     if (!detail || actionBusy) {
       return;
     }
 
     actionBusy = true;
 
-    const ok = await respondToPendingSession(detail.session_id, payload, async () => {
+    const ok = await respondToSessionAction(detail, payload, async () => {
       appStore.closeModal();
       await onChanged?.();
     });
@@ -170,7 +147,7 @@
       return;
     }
 
-    void sendPendingAction({ action_id: pending?.action_id || "", decision: "answer", answer: txt });
+    void sendPendingAction({ decision: "answer", answer: txt });
   }
 
   async function handleRename() {
@@ -235,42 +212,13 @@
           {/if}
           {#if isWait && canControl}
             <div class="flex flex-wrap items-center gap-1.5 mt-2">
-              {#if remoteApproveOK && detail.state === "waiting_permission"}
-                <button
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  disabled={actionBusy}
-                  onclick={() =>
-                    sendPendingAction({ action_id: pending.action_id || "", decision: "approve" })}
-                >
-                  Approve
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-danger"
-                  disabled={actionBusy}
-                  onclick={() =>
-                    sendPendingAction({ action_id: pending.action_id || "", decision: "deny" })}
-                >
-                  Deny
-                </button>
-              {:else if remoteApproveOK && detail.state === "waiting_question"}
-                {#each questionOptions as opt, idx}
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    disabled={actionBusy}
-                    onclick={() =>
-                      sendPendingAction({
-                        action_id: pending.action_id || "",
-                        decision: "answer",
-                        option_index: idx + 1,
-                        answer: opt,
-                      })}
-                  >
-                    {opt}
-                  </button>
-                {/each}
+              <SessionPendingActionButtons
+                ag={detail}
+                busy={actionBusy}
+                showFallbackBadge={!(linkInfo?.kind === "web" && linkInfo.url)}
+                onRespond={(payload) => void sendPendingAction(payload)}
+              />
+              {#if remoteApproveOK && detail.state === "waiting_question"}
                 <input
                   type="text"
                   class="flex-[1_1_200px] min-w-0"
@@ -282,9 +230,16 @@
                 <button type="button" class="btn btn-sm" disabled={actionBusy} onclick={submitFreeAnswer}>
                   Send Answer
                 </button>
-              {:else}
-                {@const uiHint = String(detailCaps.remote_ui || "provider app").replace(/_/g, " ")}
-                <Badge text={`Approve in ${uiHint}`} variant="neutral" />
+              {:else if !remoteApproveOK && linkInfo?.kind === "web" && linkInfo.url}
+                <a
+                  href={linkInfo.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn btn-sm btn-primary"
+                  title={linkInfo.hint}
+                >
+                  {linkInfo.label}
+                </a>
               {/if}
             </div>
           {/if}
@@ -301,6 +256,17 @@
             text={`${detail.state}${detail.live ? "" : " (stale)"}`}
             variant={agentStateVariant(detail.state, detail.live)}
           />
+          {#if linkInfo?.kind === "web" && linkInfo.url}
+            <a
+              href={linkInfo.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-sm"
+              title={linkInfo.hint}
+            >
+              {linkInfo.label}
+            </a>
+          {/if}
           <CopyButton text={detail.session_id} label="Copy ID" />
         </div>
       </div>

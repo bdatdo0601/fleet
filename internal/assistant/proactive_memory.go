@@ -288,6 +288,13 @@ func (e *Engine) fetchMemoryHits(ctx context.Context, query string, candLimit in
 }
 
 func (e *Engine) buildTurnMemoryBlock(ctx context.Context, userText string) string {
+	if e != nil {
+		if v2, ok := e.deps.(MemoryV2Deps); ok {
+			if pol, err := v2.MemoryPolicy(); err == nil && (!pol.Enabled || !pol.AgentReadEnabled) {
+				return ""
+			}
+		}
+	}
 	query := extractMemorySearchQuery(userText)
 	if query == "" {
 		return ""

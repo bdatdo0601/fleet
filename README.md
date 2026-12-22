@@ -68,6 +68,8 @@ See [Setup & Operations](docs/setup.md) for full prerequisites, OTA release sign
 - [Chat Sessions Drawer Design](docs/chat-sessions-drawer-design.md) — unified `Topics | Sessions` drawer in `#chat` and ACP-shaped session projection/control over `/v1/node/ws`
 - [Durable Turns Design](docs/durable-turns-design.md) — crash-recoverable assistant runs (`assistant_runs` / `assistant_run_steps`), replay policies, and Code Mode approval continuity
 - [Unified Event Filter Stream & Wakeup Queue Design](docs/event-filter-stream-design.md) — two-lane wakeup queue, 4-state digest ledger, trust-isolated batching, and inbox coalescing
+- [Mobile KMP Companion & Self-Hosted E2E Push Design](docs/mobile-kmp-push-design.md) — Kotlin Multiplatform Android/iPadOS/Wear OS architecture, `nebulanet` iOS `XCFramework` + local proxy, and zero-port X25519-encrypted APNs/FCM push replacing Discord mirroring
+- [Zero-Trust Nebula Layer & Passkey-Gated Rex Access Design](docs/nebula-hardening-design.md) — zero standing peer ports, lighthouse OS-user isolation, Passkey-gated Rex proxying with adaptive posture trust scoring, `gcloud` auth preset bridge, and supply-chain/perimeter hardening
 
 ## Development
 

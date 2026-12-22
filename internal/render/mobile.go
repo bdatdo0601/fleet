@@ -18,15 +18,17 @@ type MobileLighthouse struct {
 
 // MobileConfigInput supplies certificates, keys, and lighthouse metadata for RenderMobileConfig.
 type MobileConfigInput struct {
-	Name       string
-	IP         string
-	Group      string
-	CA         string
-	Cert       string
-	Key        string
-	Lighthouse MobileLighthouse
-	Blocklist  []string
-	APIPort    int
+	Name           string
+	IP             string
+	Group          string
+	CA             string
+	Cert           string
+	Key            string
+	Lighthouse     MobileLighthouse
+	Blocklist      []string
+	APIPort        int
+	TLSEnforced    bool
+	SSHVNCDisabled bool
 }
 
 func validatePEMBlock(label, raw string) (string, error) {
@@ -176,13 +178,17 @@ relay:
   relays:
     - %q
   am_relay: false
-  use_relays: true
+  use_relays: %t
 
 tun:
   disabled: false
-  drop_local_broadcast: false
-  drop_multicast: false
+  drop_local_broadcast: true
+  drop_multicast: true
   mtu: 1300
+
+tunnels:
+  drop_inactive: true
+  inactivity_timeout: 15m
 
 logging:
   level: info
@@ -197,7 +203,7 @@ firewall:
     - port: any
       proto: icmp
       host: any
-`, lhIP, lhIP, OutboundRulesYAML(cfg.Group, cfg.APIPort))
+`, lhIP, lhIP, !cfg.SSHVNCDisabled, OutboundRulesYAML(cfg.Group, cfg.APIPort, cfg.TLSEnforced, cfg.SSHVNCDisabled))
 
 	if cfg.Lighthouse.DNSDomain != "" {
 		fmt.Fprintf(&b, "\nmobile_nebula:\n  dns_resolvers:\n    - %q\n  match_domains:\n    - %q\n", lhIP, cfg.Lighthouse.DNSDomain)

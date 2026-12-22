@@ -22,6 +22,29 @@ func normalizeAssistantEmbedConfig(e memory.EmbedConfig) memory.EmbedConfig {
 	return e
 }
 
+func normalizeCompactionConfig(c CompactionConfig) CompactionConfig {
+	if c.SoftCompactRatio <= 0 || c.SoftCompactRatio >= 1 {
+		c.SoftCompactRatio = DefaultSoftCompactRatio
+	}
+	if c.HardCompactRatio <= 0 || c.HardCompactRatio >= 1 {
+		c.HardCompactRatio = DefaultHardCompactRatio
+	}
+	if c.SoftCompactRatio >= c.HardCompactRatio {
+		c.SoftCompactRatio = max(0.30, c.HardCompactRatio-0.15)
+	}
+	if c.MinVerbatimTailMsgs <= 0 {
+		c.MinVerbatimTailMsgs = DefaultMinVerbatimTailMsgs
+	} else {
+		c.MinVerbatimTailMsgs = min(max(c.MinVerbatimTailMsgs, 2), 40)
+	}
+	if c.ProactiveTailMsgs <= 0 {
+		c.ProactiveTailMsgs = DefaultProactiveTailMsgs
+	} else {
+		c.ProactiveTailMsgs = max(c.ProactiveTailMsgs, c.MinVerbatimTailMsgs+2)
+	}
+	return c
+}
+
 func normalizeTopicsConfig(t TopicsConfig) TopicsConfig {
 	if t.AutoArchiveMinutes == nil {
 		mins := DefaultTopicAutoArchiveMinutes
@@ -111,14 +134,8 @@ func NormalizeConfig(cfg Config) Config {
 	if len(cfg.AutoWriteDirs) == 0 {
 		cfg.AutoWriteDirs = append([]string(nil), def.AutoWriteDirs...)
 	}
-	if cfg.ObserverThresholdTokens <= 0 {
-		cfg.ObserverThresholdTokens = def.ObserverThresholdTokens
-	}
 	if cfg.ObserverIdleMinutes < 0 {
 		cfg.ObserverIdleMinutes = 0
-	}
-	if cfg.ReflectorThresholdBytes <= 0 {
-		cfg.ReflectorThresholdBytes = def.ReflectorThresholdBytes
 	}
 	if cfg.WidgetActionTTLMinutes != nil {
 		clamped := min(max(*cfg.WidgetActionTTLMinutes, 0), MaxWidgetActionTTLMinutes)
@@ -133,7 +150,6 @@ func NormalizeConfig(cfg Config) Config {
 	}
 	cfg.Models.Extraction = upgradeLegacyModel(cfg.Models.Extraction, def.Models.Extraction)
 	cfg.Models.Observer = upgradeLegacyModel(cfg.Models.Observer, def.Models.Observer)
-	cfg.Models.Reflector = upgradeLegacyModel(cfg.Models.Reflector, def.Models.Reflector)
 	if strings.TrimSpace(cfg.Models.UI) != "" {
 		cfg.Models.UI = upgradeLegacyModel(cfg.Models.UI, "")
 	} else {
@@ -153,6 +169,7 @@ func NormalizeConfig(cfg Config) Config {
 	cfg.Transcribe = normalizeTranscribeConfig(cfg.Transcribe)
 	cfg.TTS = normalizeTTSConfig(cfg.TTS)
 	cfg.Routing = normalizeRoutingConfig(cfg.Routing)
+	cfg.Compaction = normalizeCompactionConfig(cfg.Compaction)
 	cfg.Topics = normalizeTopicsConfig(cfg.Topics)
 	cfg.Events = normalizeEventsConfig(cfg.Events)
 	cfg.MCPServers = normalizeMCPServers(cfg.MCPServers)

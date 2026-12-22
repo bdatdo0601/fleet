@@ -1,34 +1,6 @@
-import type { JsonObject, JsonValue } from '../decode';
+import type { JsonValue } from '../decode';
 import type { EventTriageConfig } from '../triageTypes';
 import type { RawTimerRecord } from './schedules';
-
-export type SettingsTabId = 'general' | 'models' | 'integrations' | 'sandbox' | 'alerts' | 'timers';
-
-export interface SettingsTabSpec {
-  readonly id: SettingsTabId;
-  readonly label: string;
-}
-
-export const SETTINGS_TABS: readonly SettingsTabSpec[] = [
-  { id: 'general', label: 'General' },
-  { id: 'models', label: 'Models & AI' },
-  { id: 'integrations', label: 'Integrations' },
-  { id: 'sandbox', label: 'Sandbox & Host' },
-  { id: 'alerts', label: 'Alerts & Discord' },
-  { id: 'timers', label: 'Timers & Health' },
-];
-
-export const AGENT_NOTIFY_OPTIONS: ReadonlyArray<{
-  readonly value: string;
-  readonly label: string;
-}> = [
-  { value: 'idle', label: 'Idle (turn completed)' },
-  { value: 'waiting_permission', label: 'Waiting Permission' },
-  { value: 'waiting_question', label: 'Waiting Question' },
-  { value: 'working', label: 'Working' },
-  { value: 'waiting_process', label: 'Waiting Process (background)' },
-  { value: 'closed', label: 'Closed' },
-];
 
 export interface MCPServerConfig {
   name: string;
@@ -70,9 +42,7 @@ export interface AssistantConfig {
   effective_vault_path?: string;
   auto_write_dirs?: string[];
   git_auto_commit?: boolean;
-  observer_threshold_tokens?: number;
   observer_idle_minutes?: number;
-  reflector_threshold_bytes?: number;
   models?: {
     default_chat?: string;
     fast?: string;
@@ -80,7 +50,6 @@ export interface AssistantConfig {
     decision?: string;
     extraction?: string;
     observer?: string;
-    reflector?: string;
     ui?: string;
   };
   routing?: {
@@ -195,114 +164,3 @@ export interface DoctorReport {
 }
 
 export type TimerRecord = RawTimerRecord;
-
-export interface SettingsFormState {
-  enabled: boolean;
-  zdr: boolean;
-  autoApprove: boolean;
-  apiKey: string;
-  vaultPath: string;
-  defaultChatModel: string;
-  fastModel: string;
-  frontierModel: string;
-  decisionModel: string;
-  extractionModel: string;
-  observerModel: string;
-  uiModel: string;
-  observerThresholdTokens: string;
-  observerIdleMinutes: string;
-  routingMode: string;
-  grantMaxTurns: string;
-  grantMaxCostUsd: string;
-  grantIdleMinutes: string;
-  dailySoftCapUsd: string;
-  topicAutoArchiveMinutes: string;
-  locPrecision: string;
-  locReverseGeocode: boolean;
-  locTtlMinutes: string;
-  locHomeLabel: string;
-  locHomeAirports: string;
-  locDefaultTimezone: string;
-  mcpServersJson: string;
-  credentialsJson: string;
-  sharedBaseUrl: string;
-  notifEnabled: boolean;
-  notifApprovals: boolean;
-  notifWebhookRef: string;
-  notifMinPriority: string;
-  notifChannelRefsJson: string;
-  discEnabled: boolean;
-  discAutoSync: boolean;
-  discAllowApprovals: boolean;
-  discAutoApprove: boolean;
-  discMirrorWeb: boolean;
-  discSilentMirrors: boolean;
-  discTokenRef: string;
-  discUserId: string;
-  discGuildId: string;
-  discCategoryName: string;
-  discAsyncPingSec: string;
-  discChannelsJson: string;
-  sbEnabled: boolean;
-  sbUntrustedNet: boolean;
-  sbCodeMode: string;
-  sbCodeAprTimeout: string;
-  sbRetentionDays: string;
-  sbMaxFileMb: string;
-  haEnabled: boolean;
-  haAllowExec: boolean;
-  haAutoReadExec: boolean;
-  haTimeoutSec: string;
-  haPathsJson: string;
-  localEnabled: boolean;
-  localBaseUrl: string;
-  localModel: string;
-  localKeepAlive: string;
-  localNumCtx: string;
-  embedEnabled: boolean;
-  embedProvider: string;
-  embedBaseUrl: string;
-  embedModel: string;
-  embedKeepAlive: string;
-  evEnabled: boolean;
-  evAgentNotifyStates: { [key: string]: boolean };
-  evDefaultPing: string;
-  evDefaultChannelNotify: string;
-  evSmartPingGate: boolean;
-  evQuietStart: string;
-  evQuietEnd: string;
-  evTimezone: string;
-  evDwellMinutes: string;
-  evCooldownMinutes: string;
-  evTriageEnabled: boolean;
-  evTriageRespectQuietHours: boolean;
-  transEnabled: boolean;
-  transAutoTranscribe: boolean;
-  transModelPath: string;
-  transLanguage: string;
-}
-
-export type SettingsJsonFieldKey =
-  | 'mcpServersJson'
-  | 'haPathsJson'
-  | 'credentialsJson'
-  | 'notifChannelRefsJson'
-  | 'discChannelsJson';
-
-export interface ParsedSettingsJson {
-  mcpServers: JsonValue[];
-  hostPaths: JsonValue[];
-  credentialsPayload: JsonValue | null;
-  discordChannelOPRefs: JsonObject;
-  discordChannels: JsonObject;
-}
-
-export type ValidateSettingsJsonResult =
-  | { ok: true; data: ParsedSettingsJson }
-  | {
-      ok: false;
-      tab: SettingsTabId;
-      field: SettingsJsonFieldKey;
-      message: string;
-      detailsKey?: 'mcp' | 'creds' | 'notifRefs' | 'discChannels';
-    };
