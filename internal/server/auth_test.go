@@ -264,6 +264,9 @@ func TestServerAuthConfigJWKSCLISessionSSHCertAndPocketIDGuard(t *testing.T) {
 	if authResp.StatusCode != http.StatusOK || !strings.Contains(string(pageBytes), remoteAdmin.Name) {
 		t.Fatalf("expected 200 approval page containing device name, got %d %q", authResp.StatusCode, string(pageBytes))
 	}
+	if got := authResp.Header.Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("expected Referrer-Policy=same-origin on /auth/cli-approve, got %q", got)
+	}
 	csrfMatch := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`).FindStringSubmatch(string(pageBytes))
 	if len(csrfMatch) != 2 {
 		t.Fatalf("expected csrf_token input in approval page: %s", string(pageBytes))
