@@ -9,6 +9,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/codes"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/pki"
+	"github.com/bdatdo0601/fleet/internal/qr"
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
@@ -103,6 +104,14 @@ func (f *Fleet) buildApproveResult(opts ApproveOpts, dev *registry.Device, ip, c
 		return ApproveResult{}, err
 	}
 	res.Lighthouse = info
+	if opts.Kind == "mobile" {
+		if certQR, qrErr := qr.RenderPNGDataURI(strings.TrimSpace(cert), 256); qrErr == nil {
+			res.CertQRDataURI = certQR
+		}
+		if caQR, qrErr := qr.RenderPNGDataURI(strings.TrimSpace(caPEM), 256); qrErr == nil {
+			res.CAQRDataURI = caQR
+		}
+	}
 	return res, nil
 }
 

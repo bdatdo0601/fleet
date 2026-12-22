@@ -2,6 +2,7 @@
 package qr
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +11,25 @@ import (
 )
 
 const quietZone = 2
+
+// RenderPNGDataURI encodes content as a PNG QR code and returns a data URI string.
+func RenderPNGDataURI(content string, size int) (string, error) {
+	if strings.TrimSpace(content) == "" {
+		return "", errors.New("qr content must not be empty")
+	}
+	if size <= 0 {
+		size = 256
+	}
+	level := qrcode.Medium
+	if len(content) > 1000 {
+		level = qrcode.Low
+	}
+	pngBytes, err := qrcode.Encode(content, level, size)
+	if err != nil {
+		return "", fmt.Errorf("encode qr png: %w", err)
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes), nil
+}
 
 // RenderTerminal encodes content as a QR code using Unicode half-block characters.
 // When useANSI is true, each line is wrapped in black-on-white ANSI colors for dark or light terminals.

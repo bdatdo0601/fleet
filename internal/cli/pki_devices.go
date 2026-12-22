@@ -81,13 +81,14 @@ func cmdRevoke(args []string, cio *IO) error {
 
 func cmdSet(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("set", flag.ContinueOnError)
-	group := fs.String("group", "", "new group (admin|managed)")
+	group := fs.String("group", "", "new group ("+strings.Join(paths.Groups, "|")+")")
+	showQR := fs.Bool("qr", false, "render scannable terminal QR codes for mobile certificate and CA")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 || !paths.ValidGroup(*group) {
-		return fmt.Errorf("usage: fleet set NAME --group admin|managed")
+		return fmt.Errorf("usage: fleet set NAME --group %s [--qr]", strings.Join(paths.Groups, "|"))
 	}
 	name := pos[0]
 	var resp core.ApproveResult
@@ -98,7 +99,7 @@ func cmdSet(args []string, cio *IO) error {
 		return err
 	}
 	if resp.Kind == "mobile" {
-		printMobile(cio, resp, false)
+		printMobile(cio, resp, *showQR)
 		cio.info("replace the certificate in the app; the old one is now revoked")
 	} else {
 		cio.info(fmt.Sprintf("%s is now %s; it picks up its new certificate on its next sync (<= 5 min)", name, *group))
