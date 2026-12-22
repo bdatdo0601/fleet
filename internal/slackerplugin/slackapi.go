@@ -44,17 +44,21 @@ type SlackReaction struct {
 
 // SlackMessage represents one message from conversations.history or conversations.replies.
 type SlackMessage struct {
-	Files       []slackFile     `json:"files,omitempty"`
-	Type        string          `json:"type"`
-	User        string          `json:"user"`
-	Username    string          `json:"username,omitempty"`
-	BotID       string          `json:"bot_id,omitempty"`
-	Text        string          `json:"text"`
-	TS          string          `json:"ts"`
-	ThreadTS    string          `json:"thread_ts,omitempty"`
-	Reactions   []SlackReaction `json:"reactions,omitempty"`
-	ReplyCount  int             `json:"reply_count,omitempty"`
-	LatestReply string          `json:"latest_reply,omitempty"`
+	Files       []slackFile       `json:"files,omitempty"`
+	Attachments []SlackAttachment `json:"attachments,omitempty"`
+	Blocks      []SlackBlock      `json:"blocks,omitempty"`
+	Type        string            `json:"type"`
+	Subtype     string            `json:"subtype,omitempty"`
+	User        string            `json:"user"`
+	Username    string            `json:"username,omitempty"`
+	BotID       string            `json:"bot_id,omitempty"`
+	BotProfile  *SlackBotProfile  `json:"bot_profile,omitempty"`
+	Text        string            `json:"text"`
+	TS          string            `json:"ts"`
+	ThreadTS    string            `json:"thread_ts,omitempty"`
+	Reactions   []SlackReaction   `json:"reactions,omitempty"`
+	ReplyCount  int               `json:"reply_count,omitempty"`
+	LatestReply string            `json:"latest_reply,omitempty"`
 }
 
 // FetchedMessage holds the exact reacted Slack message along with optional thread parent context.
@@ -86,18 +90,19 @@ type SlackChannelInfo struct {
 
 // EnrichedMessage represents a Slack message returned to agents for context gathering.
 type EnrichedMessage struct {
-	Files       []fileReference `json:"attachments,omitempty"`
-	ChannelID   string          `json:"channel_id,omitempty"`
-	ChannelName string          `json:"channel_name,omitempty"`
-	User        string          `json:"user,omitempty"`
-	AuthorName  string          `json:"author_name,omitempty"`
-	TS          string          `json:"ts"`
-	ThreadTS    string          `json:"thread_ts,omitempty"`
-	Text        string          `json:"text"`
-	Permalink   string          `json:"permalink,omitempty"`
-	Reactions   []SlackReaction `json:"reactions,omitempty"`
-	ReplyCount  int             `json:"reply_count,omitempty"`
-	LatestReply string          `json:"latest_reply,omitempty"`
+	Files            []fileReference   `json:"attachments,omitempty"`
+	SlackAttachments []SlackAttachment `json:"slack_attachments,omitempty"`
+	ChannelID        string            `json:"channel_id,omitempty"`
+	ChannelName      string            `json:"channel_name,omitempty"`
+	User             string            `json:"user,omitempty"`
+	AuthorName       string            `json:"author_name,omitempty"`
+	TS               string            `json:"ts"`
+	ThreadTS         string            `json:"thread_ts,omitempty"`
+	Text             string            `json:"text"`
+	Permalink        string            `json:"permalink,omitempty"`
+	Reactions        []SlackReaction   `json:"reactions,omitempty"`
+	ReplyCount       int               `json:"reply_count,omitempty"`
+	LatestReply      string            `json:"latest_reply,omitempty"`
 }
 
 // ReadMessagesOpts configures SlackClient.ReadMessages.
@@ -307,16 +312,25 @@ func (c *SlackClient) fetchReadMessagesRaw(ctx context.Context, userToken, chID,
 	return "history", resp.Messages, err
 }
 
+func slackMessageFallbackAuthor(username string, bp *SlackBotProfile) string {
+	botName := ""
+	if bp != nil {
+		botName = bp.Name
+	}
+	return cmp.Or(strings.TrimSpace(username), strings.TrimSpace(botName))
+}
+
 func (c *SlackClient) enrichReadMessage(ctx context.Context, userToken, chID, chName string, m SlackMessage, opts ReadMessagesOpts, userCache map[string]string) EnrichedMessage {
+	fallbackAuthor := slackMessageFallbackAuthor(m.Username, m.BotProfile)
 	author := ""
 	if opts.Resolver != nil {
-		author = opts.Resolver.ResolveUserName(ctx, opts.Account, m.User, m.Username)
+		author = opts.Resolver.ResolveUserName(ctx, opts.Account, m.User, fallbackAuthor)
 	} else {
-		author = c.cachedUserName(ctx, userToken, m.User, m.Username, userCache)
+		author = c.cachedUserName(ctx, userToken, m.User, fallbackAuthor, userCache)
 	}
-	text := m.Text
+	text := m.RenderedText()
 	if opts.Resolver != nil {
-		text = opts.Resolver.ResolveTextMentions(ctx, opts.Account, m.Text)
+		text = opts.Resolver.ResolveTextMentions(ctx, opts.Account, text)
 	}
 	var reactions []SlackReaction
 	if len(m.Reactions) > 0 {
@@ -337,18 +351,19 @@ func (c *SlackClient) enrichReadMessage(ctx context.Context, userToken, chID, ch
 		c.extractScreenshot(ctx, userToken, m.Files, files)
 	}
 	return EnrichedMessage{
-		Files:       files,
-		ChannelID:   chID,
-		ChannelName: chName,
-		User:        m.User,
-		AuthorName:  author,
-		TS:          m.TS,
-		ThreadTS:    m.ThreadTS,
-		Text:        text,
-		Permalink:   MessagePermalink(opts.Account.AccountMeta, chID, m.TS, m.ThreadTS),
-		Reactions:   reactions,
-		ReplyCount:  m.ReplyCount,
-		LatestReply: m.LatestReply,
+		Files:            files,
+		SlackAttachments: m.Attachments,
+		ChannelID:        chID,
+		ChannelName:      chName,
+		User:             m.User,
+		AuthorName:       author,
+		TS:               m.TS,
+		ThreadTS:         m.ThreadTS,
+		Text:             text,
+		Permalink:        MessagePermalink(opts.Account.AccountMeta, chID, m.TS, m.ThreadTS),
+		Reactions:        reactions,
+		ReplyCount:       m.ReplyCount,
+		LatestReply:      m.LatestReply,
 	}
 }
 
@@ -399,7 +414,7 @@ func (c *SlackClient) ReadMessages(ctx context.Context, userToken string, opts R
 	userCache := map[string]string{}
 	queryLower := strings.ToLower(query)
 	for _, m := range rawMsgs {
-		if queryLower != "" && !strings.Contains(strings.ToLower(m.Text), queryLower) {
+		if queryLower != "" && !strings.Contains(strings.ToLower(m.RenderedText()), queryLower) {
 			continue
 		}
 		res.Messages = append(res.Messages, c.enrichReadMessage(ctx, userToken, chID, res.ChannelName, m, opts, userCache))
@@ -424,12 +439,15 @@ func (c *SlackClient) searchMessages(ctx context.Context, userToken string, opts
 					ID   string `json:"id"`
 					Name string `json:"name"`
 				} `json:"channel"`
-				User      string `json:"user"`
-				Username  string `json:"username"`
-				TS        string `json:"ts"`
-				ThreadTS  string `json:"thread_ts"`
-				Text      string `json:"text"`
-				Permalink string `json:"permalink"`
+				User        string            `json:"user"`
+				Username    string            `json:"username"`
+				BotProfile  *SlackBotProfile  `json:"bot_profile,omitempty"`
+				TS          string            `json:"ts"`
+				ThreadTS    string            `json:"thread_ts"`
+				Text        string            `json:"text"`
+				Attachments []SlackAttachment `json:"attachments,omitempty"`
+				Blocks      []SlackBlock      `json:"blocks,omitempty"`
+				Permalink   string            `json:"permalink"`
 			} `json:"matches"`
 		} `json:"messages"`
 	}
@@ -448,23 +466,25 @@ func (c *SlackClient) searchMessages(ctx context.Context, userToken string, opts
 				Name:      m.Channel.Name,
 			})
 		}
-		author := m.Username
+		fallbackAuthor := slackMessageFallbackAuthor(m.Username, m.BotProfile)
+		author := fallbackAuthor
 		if opts.Resolver != nil {
-			author = opts.Resolver.ResolveUserName(ctx, opts.Account, m.User, m.Username)
+			author = opts.Resolver.ResolveUserName(ctx, opts.Account, m.User, fallbackAuthor)
 		}
-		text := m.Text
+		text := renderSlackParts(m.Text, m.Blocks, m.Attachments)
 		if opts.Resolver != nil {
-			text = opts.Resolver.ResolveTextMentions(ctx, opts.Account, m.Text)
+			text = opts.Resolver.ResolveTextMentions(ctx, opts.Account, text)
 		}
 		out.Messages = append(out.Messages, EnrichedMessage{
-			ChannelID:   m.Channel.ID,
-			ChannelName: m.Channel.Name,
-			User:        m.User,
-			AuthorName:  author,
-			TS:          m.TS,
-			ThreadTS:    m.ThreadTS,
-			Text:        text,
-			Permalink:   cmp.Or(m.Permalink, MessagePermalink(opts.Account.AccountMeta, m.Channel.ID, m.TS, m.ThreadTS)),
+			SlackAttachments: m.Attachments,
+			ChannelID:        m.Channel.ID,
+			ChannelName:      m.Channel.Name,
+			User:             m.User,
+			AuthorName:       author,
+			TS:               m.TS,
+			ThreadTS:         m.ThreadTS,
+			Text:             text,
+			Permalink:        cmp.Or(m.Permalink, MessagePermalink(opts.Account.AccountMeta, m.Channel.ID, m.TS, m.ThreadTS)),
 		})
 	}
 	return out, nil
@@ -548,7 +568,7 @@ func (c *SlackClient) FetchMessage(ctx context.Context, userToken, channelID, me
 	out.Message = *found
 	out.Permalink = c.fetchPermalink(ctx, userToken, channelID, messageTS)
 	out.ChannelName, _ = c.fetchChannelInfo(ctx, userToken, channelID)
-	out.AuthorName = c.fetchUserName(ctx, userToken, found.User)
+	out.AuthorName = cmp.Or(c.fetchUserName(ctx, userToken, found.User), slackMessageFallbackAuthor(found.Username, found.BotProfile))
 	return out, nil
 }
 
@@ -593,22 +613,24 @@ func FormatTaskPrompt(account string, ev ReactionEvent, msg FetchedMessage, ch C
 		b.WriteString("\n\n")
 	}
 
-	body := strings.TrimSpace(msg.Message.Text)
+	body := strings.TrimSpace(msg.Message.RenderedText())
 	if body == "" {
 		body = "Inspect this Slack message and handle the request."
 	}
 	b.WriteString(body)
 	b.WriteString("\n")
 
-	if msg.Parent != nil && strings.TrimSpace(msg.Parent.Text) != "" {
-		b.WriteString("\nThread parent:\n")
-		b.WriteString(strings.TrimSpace(msg.Parent.Text))
-		b.WriteString("\n")
+	if msg.Parent != nil {
+		if parentBody := strings.TrimSpace(msg.Parent.RenderedText()); parentBody != "" {
+			b.WriteString("\nThread parent:\n")
+			b.WriteString(parentBody)
+			b.WriteString("\n")
+		}
 	}
 
 	b.WriteString("\n---\n")
 	b.WriteString("Slack request")
-	if author := cmp.Or(msg.AuthorName, msg.Message.User); author != "" {
+	if author := cmp.Or(msg.AuthorName, msg.Message.User, slackMessageFallbackAuthor(msg.Message.Username, msg.Message.BotProfile)); author != "" {
 		fmt.Fprintf(&b, " from %s", author)
 	}
 	chanName := cmp.Or(msg.ChannelName, ch.ChannelName)

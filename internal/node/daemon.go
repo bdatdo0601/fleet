@@ -322,6 +322,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if d.authPresets != nil {
 			d.authPresets.CloseAll(ctx)
 		}
+		if d.browser != nil {
+			d.browser.CloseProxy()
+		}
 	}()
 	defer cancelRun()
 
@@ -389,6 +392,7 @@ func meshDomainFromAPIURL(apiURL string) string {
 }
 
 func (d *Daemon) runReconcileLoop(ctx context.Context) {
+	d.browserManager().Reconcile(ctx)
 	ticker := time.NewTicker(d.opts.ReconcileInterval)
 	defer ticker.Stop()
 	for {

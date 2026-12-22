@@ -34,26 +34,34 @@ type eventsAPIPayload struct {
 	EventID string `json:"event_id"`
 	TeamID  string `json:"team_id"`
 	Event   struct {
-		Type            string      `json:"type"`
-		Subtype         string      `json:"subtype"`
-		User            string      `json:"user"`
-		BotID           string      `json:"bot_id"`
-		Team            string      `json:"team"`
-		SourceTeam      string      `json:"source_team"`
-		UserTeam        string      `json:"user_team"`
-		Channel         string      `json:"channel"`
-		ChannelType     string      `json:"channel_type"`
-		Files           []slackFile `json:"files"`
-		Text            string      `json:"text"`
-		TS              string      `json:"ts"`
-		ThreadTS        string      `json:"thread_ts"`
-		DeletedTS       string      `json:"deleted_ts"`
-		Reaction        string      `json:"reaction"`
+		Type            string            `json:"type"`
+		Subtype         string            `json:"subtype"`
+		User            string            `json:"user"`
+		Username        string            `json:"username"`
+		BotID           string            `json:"bot_id"`
+		BotProfile      *SlackBotProfile  `json:"bot_profile"`
+		Team            string            `json:"team"`
+		SourceTeam      string            `json:"source_team"`
+		UserTeam        string            `json:"user_team"`
+		Channel         string            `json:"channel"`
+		ChannelType     string            `json:"channel_type"`
+		Files           []slackFile       `json:"files"`
+		Attachments     []SlackAttachment `json:"attachments"`
+		Blocks          []SlackBlock      `json:"blocks"`
+		Text            string            `json:"text"`
+		TS              string            `json:"ts"`
+		ThreadTS        string            `json:"thread_ts"`
+		DeletedTS       string            `json:"deleted_ts"`
+		Reaction        string            `json:"reaction"`
 		PreviousMessage struct {
-			TS       string `json:"ts"`
-			ThreadTS string `json:"thread_ts"`
-			User     string `json:"user"`
-			Text     string `json:"text"`
+			TS          string            `json:"ts"`
+			ThreadTS    string            `json:"thread_ts"`
+			User        string            `json:"user"`
+			Username    string            `json:"username"`
+			BotProfile  *SlackBotProfile  `json:"bot_profile"`
+			Text        string            `json:"text"`
+			Attachments []SlackAttachment `json:"attachments"`
+			Blocks      []SlackBlock      `json:"blocks"`
 		} `json:"previous_message"`
 		Item struct {
 			Type    string `json:"type"`

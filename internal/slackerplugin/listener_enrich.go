@@ -43,15 +43,17 @@ func (h *ListenerHub) enrichDeletedMessageEvent(ctx context.Context, rt AccountR
 		return slackEventEnrichment{}, false
 	}
 	uid := cmp.Or(p.Event.User, p.Event.PreviousMessage.User)
-	userName := h.resolver.ResolveUserName(ctx, rt, uid, "")
+	fallbackAuthor := slackMessageFallbackAuthor(p.Event.PreviousMessage.Username, p.Event.PreviousMessage.BotProfile)
+	userName := h.resolver.ResolveUserName(ctx, rt, uid, fallbackAuthor)
 	chName, chType := h.resolveEventChannelDisplay(ctx, rt, chMap, p.Event.Channel, p.Event.ChannelType, uid, userName, false)
+	prevText := renderSlackParts(p.Event.PreviousMessage.Text, p.Event.PreviousMessage.Blocks, p.Event.PreviousMessage.Attachments)
 	return slackEventEnrichment{
 		UserName:     userName,
 		ChannelName:  chName,
 		ChannelType:  chType,
 		ChannelURL:   ChannelURL(rt.AccountMeta, p.Event.Channel),
 		Permalink:    MessagePermalink(rt.AccountMeta, p.Event.Channel, deletedTS, threadTS),
-		ResolvedText: h.resolver.ResolveTextMentions(ctx, rt, p.Event.PreviousMessage.Text),
+		ResolvedText: h.resolver.ResolveTextMentions(ctx, rt, prevText),
 	}, true
 }
 
@@ -66,10 +68,10 @@ func (h *ListenerHub) enrichMessageEvent(ctx context.Context, rt AccountRuntime,
 	if p.Event.Subtype == "message_deleted" {
 		return h.enrichDeletedMessageEvent(ctx, rt, chMap, isMapped, isDM, acctID, p)
 	}
-	if isIgnoredSlackSocketMessage(acct, p) {
+	if isIgnoredSlackSocketMessage(acct, isMapped, p) {
 		return slackEventEnrichment{}, false
 	}
-	text := strings.TrimSpace(p.Event.Text)
+	text := renderSlackParts(p.Event.Text, p.Event.Blocks, p.Event.Attachments)
 	isBotMention := p.Event.Type == "app_mention" || (acct.BotUserID != "" && strings.Contains(text, "<@"+acct.BotUserID+">"))
 	isMention := isBotMention || (acct.AuthorizedUserID != "" && strings.Contains(text, "<@"+acct.AuthorizedUserID+">"))
 	isTracked := h.tracked.Matches(acctID, p.Event.Channel, p.Event.ThreadTS, p.Event.TS)
@@ -82,7 +84,8 @@ func (h *ListenerHub) enrichMessageEvent(ctx context.Context, rt AccountRuntime,
 		return slackEventEnrichment{}, false
 	}
 
-	userName := h.resolver.ResolveUserName(ctx, rt, p.Event.User, "")
+	fallbackAuthor := slackMessageFallbackAuthor(p.Event.Username, p.Event.BotProfile)
+	userName := h.resolver.ResolveUserName(ctx, rt, p.Event.User, fallbackAuthor)
 	if p.Event.ChannelType == "im" && !isSelf && p.Event.User != "" && userName != "" && userName != p.Event.User {
 		h.resolver.RememberDMChannel(acctID, p.Event.Channel, p.Event.User, userName)
 	}
@@ -128,12 +131,12 @@ func buildSlackDeletedEvent(
 	chDisplay := FormatChannelDisplay(chName, chType, p.Event.Channel)
 	chURL := cmp.Or(enrich.ChannelURL, ChannelURL(acct, p.Event.Channel))
 	permalink := cmp.Or(enrich.Permalink, MessagePermalink(acct, p.Event.Channel, deletedTS, threadTS))
-	summaryText := cmp.Or(enrich.ResolvedText, p.Event.PreviousMessage.Text)
+	summaryText := cmp.Or(enrich.ResolvedText, renderSlackParts(p.Event.PreviousMessage.Text, p.Event.PreviousMessage.Blocks, p.Event.PreviousMessage.Attachments))
 	return events.Event{
 		Type:      "slack.message_deleted",
 		Severity:  "info",
 		Source:    "slack:socket:" + acctID,
-		Actor:     cmp.Or(enrich.UserName, uid),
+		Actor:     cmp.Or(enrich.UserName, uid, slackMessageFallbackAuthor(p.Event.PreviousMessage.Username, p.Event.PreviousMessage.BotProfile)),
 		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, p.Event.Channel, threadOrTS),
 		DedupeKey: fmt.Sprintf("slack-sm:%s:del:%s", acctID, dedupeID),
 		Title:     fmt.Sprintf("Slack message deleted in %s (%s)", chDisplay, acctID),
@@ -194,11 +197,12 @@ func buildSlackSocketEvent(
 	if p.Event.Subtype == "message_deleted" {
 		return buildSlackDeletedEvent(acct, chMap, isMapped, isDM, p, tracked, enrich)
 	}
-	if isIgnoredSlackSocketMessage(acct, p) {
+	if isIgnoredSlackSocketMessage(acct, isMapped, p) {
 		return events.Event{}, false
 	}
 
-	text := strings.TrimSpace(p.Event.Text)
+	text := renderSlackParts(p.Event.Text, p.Event.Blocks, p.Event.Attachments)
+	isBotMsg := p.Event.BotID != "" || p.Event.Subtype == "bot_message"
 	isBotMention := p.Event.Type == "app_mention" || (acct.BotUserID != "" && strings.Contains(text, "<@"+acct.BotUserID+">"))
 	isUserMention := acct.AuthorizedUserID != "" && strings.Contains(text, "<@"+acct.AuthorizedUserID+">")
 	isMention := isBotMention || isUserMention
@@ -223,7 +227,9 @@ func buildSlackSocketEvent(
 	displayText := cmp.Or(enrich.ResolvedText, text)
 	isBroadcast := hasSlackBroadcastMention(text)
 
-	title := socketMessageTitle(kindLabel, chDisplay, acctID, enrich.UserName, isDM)
+	fallbackAuthor := slackMessageFallbackAuthor(p.Event.Username, p.Event.BotProfile)
+	actorLabel := cmp.Or(enrich.UserName, fallbackAuthor)
+	title := socketMessageTitle(kindLabel, chDisplay, acctID, actorLabel, isDM)
 
 	payload := map[string]any{
 		"account":         acctID,
@@ -265,31 +271,21 @@ func buildSlackSocketEvent(
 			"is_delegation":         evType == "slack.delegation",
 			"authorized_delegation": isSelf && isBotMention,
 			"is_broadcast":          isBroadcast,
-			"is_bot":                p.Event.BotID != "",
+			"is_bot":                isBotMsg,
 			"mute_scope":            fmt.Sprintf("slack:%s:%s:*", acctID, p.Event.Channel),
 			"read_tool":             ReadToolName,
 			"send_tool":             SendToolName,
 		},
 	}
-	if files := fileReferences(p.Event.Files); len(files) > 0 {
-		payload["attachments"] = files
-		displayText = cmp.Or(displayText, "Shared a file: "+files[0].Name)
-	} else if displayText == "" {
+	displayText, hasBody := populateSocketBodyPayload(payload, p, displayText, evType, text, acct, enrich)
+	if !hasBody {
 		return events.Event{}, false
-	}
-	if evType == "slack.delegation" {
-		payload["text"] = truncateSlackSummary(displayText, 4000)
-		reqText := cmp.Or(enrich.ResolvedRequest, stripSlackBotMention(text, acct.BotUserID), displayText)
-		payload["request"] = truncateSlackSummary(reqText, 4000)
-		if acct.BotUserID != "" {
-			payload["bot_user_id"] = acct.BotUserID
-		}
 	}
 	return events.Event{
 		Type:      evType,
 		Severity:  sev,
 		Source:    "slack:socket:" + acctID,
-		Actor:     cmp.Or(enrich.UserName, p.Event.User),
+		Actor:     cmp.Or(actorLabel, p.Event.User),
 		Subject:   fmt.Sprintf("slack:%s:%s:%s", acctID, p.Event.Channel, threadOrTS),
 		DedupeKey: slackSocketEventDedupeKey(acctID, evType, isBotMention, p),
 		Title:     title,
@@ -297,6 +293,35 @@ func buildSlackSocketEvent(
 		URL:       cmp.Or(permalink, chURL),
 		Payload:   payload,
 	}, true
+}
+
+func populateSocketBodyPayload(
+	payload map[string]any,
+	p eventsAPIPayload,
+	displayText, evType, rawText string,
+	acct AccountMeta,
+	enrich slackEventEnrichment,
+) (string, bool) {
+	if files := fileReferences(p.Event.Files); len(files) > 0 {
+		payload["attachments"] = files
+		displayText = cmp.Or(displayText, "Shared a file: "+files[0].Name)
+	} else if displayText == "" {
+		return "", false
+	}
+	if len(p.Event.Attachments) > 0 {
+		payload["slack_attachments"] = p.Event.Attachments
+	}
+	if displayText != "" {
+		payload["text"] = truncateSlackSummary(displayText, 4000)
+	}
+	if evType == "slack.delegation" {
+		reqText := cmp.Or(enrich.ResolvedRequest, stripSlackBotMention(rawText, acct.BotUserID), displayText)
+		payload["request"] = truncateSlackSummary(reqText, 4000)
+		if acct.BotUserID != "" {
+			payload["bot_user_id"] = acct.BotUserID
+		}
+	}
+	return displayText, true
 }
 
 func socketMessageTitle(kindLabel, chDisplay, acctID, user string, isDM bool) string {
