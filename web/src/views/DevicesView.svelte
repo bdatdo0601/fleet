@@ -188,6 +188,8 @@
     });
   }
 
+  let lockingAllRex = $state(false);
+
   async function handleLockRex(dev: DeviceRecord, lease: RexLeaseRecord) {
     try {
       await api("DELETE", `/v1/rex/leases/${encodeURIComponent(lease.id)}`);
@@ -195,6 +197,24 @@
       doRefresh();
     } catch (err) {
       appStore.toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  }
+
+  async function handleLockAllRex() {
+    if (lockingAllRex) {
+      return;
+    }
+
+    lockingAllRex = true;
+
+    try {
+      await api("POST", "/v1/rex/leases/revoke-all");
+      appStore.toast("Locked all active Rex leases", "ok");
+      doRefresh();
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      lockingAllRex = false;
     }
   }
 
@@ -269,6 +289,16 @@
     <div class="mb-4 flex flex-wrap items-center justify-between gap-2.5 max-md:items-start">
       <p class="m-0 text-[13px] text-text-soft">{allDevices.length} registered · CA id {caId}</p>
       <div class="flex flex-wrap items-center gap-1.5 max-md:w-full">
+        {#if appStore.isAdmin && rexLeases.length > 0}
+          <button
+            type="button"
+            class="btn btn-sm btn-danger max-md:flex-auto"
+            disabled={lockingAllRex}
+            onclick={() => void handleLockAllRex()}
+          >
+            {lockingAllRex ? "Locking…" : "Lock All Rex"}
+          </button>
+        {/if}
         <button type="button" class="btn btn-sm btn-primary max-md:flex-auto" onclick={openApproveMac}>+ Approve Mac</button>
         <button type="button" class="btn btn-sm max-md:flex-auto" onclick={openApproveMobile}>+ Approve Mobile</button>
       </div>
@@ -280,6 +310,16 @@
         <p class="mt-0.5 mb-0 text-text-soft text-[13px]">{allDevices.length} registered · CA id {caId}</p>
       </div>
       <div class="flex flex-wrap items-center gap-1.5 max-md:w-full">
+        {#if appStore.isAdmin && rexLeases.length > 0}
+          <button
+            type="button"
+            class="btn btn-danger max-md:flex-auto"
+            disabled={lockingAllRex}
+            onclick={() => void handleLockAllRex()}
+          >
+            {lockingAllRex ? "Locking…" : "Lock All Rex"}
+          </button>
+        {/if}
         <button type="button" class="btn btn-primary max-md:flex-auto" onclick={openApproveMac}>+ Approve Mac</button>
         <button type="button" class="btn max-md:flex-auto" onclick={openApproveMobile}>+ Approve Mobile</button>
       </div>

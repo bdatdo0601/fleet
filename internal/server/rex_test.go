@@ -470,3 +470,76 @@ func TestRexLegacyMobileAdminLeaseAndTargetAlias(t *testing.T) {
 		t.Fatalf("expected 200 from mobile ip-bound lease, got %d: %s", okRes.StatusCode, okBody)
 	}
 }
+
+func TestRexRevokeAllLockdown(t *testing.T) {
+	fleet, _, ts, _ := setupRexTestFleet(t)
+
+	priv, _, err := auth.LoadIdentityKey(fleet.Root)
+	if err != nil {
+		t.Fatalf("LoadIdentityKey: %v", err)
+	}
+	laptopTok, _, err := auth.SignCLISessionToken(priv, "laptop", "dat@example.com", 0, 30*time.Minute, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("SignCLISessionToken laptop: %v", err)
+	}
+	phoneTok, _, err := auth.SignCLISessionToken(priv, "phone", "dat@example.com", 0, 30*time.Minute, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("SignCLISessionToken phone: %v", err)
+	}
+
+	var tokens []string
+	for _, tc := range []struct{ ip, tok string }{
+		{"10.213.0.10", laptopTok},
+		{"10.213.0.11", phoneTok},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/rex/leases", strings.NewReader(`{"target_device":"mbpppf2"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(tlsdns.HeaderClientIP, tc.ip)
+		req.Header.Set(tlsdns.HeaderEdgeToken, "test-edge-tok")
+		req.Header.Set(auth.HeaderCLISession, tc.tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("create lease %s: %v", tc.ip, err)
+		}
+		var out struct {
+			Token string `json:"token"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("expected 201 for %s, got %d", tc.ip, resp.StatusCode)
+		}
+		tokens = append(tokens, out.Token)
+	}
+
+	revReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/rex/leases/revoke-all", nil)
+	revReq.Header.Set(tlsdns.HeaderClientIP, "10.213.0.10")
+	revReq.Header.Set(tlsdns.HeaderEdgeToken, "test-edge-tok")
+	revResp, err := http.DefaultClient.Do(revReq)
+	if err != nil {
+		t.Fatalf("revoke-all: %v", err)
+	}
+	var revOut struct {
+		OK      bool `json:"ok"`
+		Revoked int  `json:"revoked"`
+	}
+	_ = json.NewDecoder(revResp.Body).Decode(&revOut)
+	_ = revResp.Body.Close()
+	if revResp.StatusCode != http.StatusOK || !revOut.OK || revOut.Revoked < 2 {
+		t.Fatalf("expected revoke-all >=2, got %d %+v", revResp.StatusCode, revOut)
+	}
+
+	checkReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/whoami", nil)
+	checkReq.Host = "rex-mbpppf2.mesh.test"
+	checkReq.Header.Set(tlsdns.HeaderClientIP, "10.213.0.10")
+	checkReq.Header.Set(tlsdns.HeaderEdgeToken, "test-edge-tok")
+	checkReq.Header.Set("Authorization", "Bearer "+tokens[0])
+	checkRes, err := http.DefaultClient.Do(checkReq)
+	if err != nil {
+		t.Fatalf("post-lockdown check: %v", err)
+	}
+	_ = checkRes.Body.Close()
+	if checkRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 after revoke-all, got %d", checkRes.StatusCode)
+	}
+}

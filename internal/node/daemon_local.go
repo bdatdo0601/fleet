@@ -54,6 +54,9 @@ func (d *Daemon) startLocalUDSServer(sockPath string) (*http.Server, os.FileInfo
 	mux.HandleFunc("POST /browser/stop", d.handleLocalBrowserStop)
 	mux.HandleFunc("POST /browser/restart", d.handleLocalBrowserRestart)
 	mux.HandleFunc("POST /browser/open", d.handleLocalBrowserOpen)
+	mux.HandleFunc("POST /rex/proxy/register", d.handleLocalRexProxyRegister)
+	mux.HandleFunc("POST /rex/proxy/close", d.handleLocalRexProxyClose)
+	mux.HandleFunc("GET /rex/proxy/status", d.handleLocalRexProxyStatus)
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {

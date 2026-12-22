@@ -448,13 +448,17 @@ func (h *RexHub) revokeLease(leaseID, reason, eventType string) bool {
 		_ = h.fleet.Registry.RevokeRexLease(leaseID, reason)
 	}
 	if h.fleet != nil && h.fleet.Broker != nil {
-		_ = h.fleet.Broker.SendFrame(a.lease.TargetDevice, agents.NodeFrame{
+		closeFrame := agents.NodeFrame{
 			Type: "rex_lease_close",
 			RexLeaseClose: &agents.RexLeaseCloseFrame{
 				LeaseID: leaseID,
 				Reason:  reason,
 			},
-		})
+		}
+		_ = h.fleet.Broker.SendFrame(a.lease.TargetDevice, closeFrame)
+		if a.lease.CallerDevice != "" && !strings.EqualFold(a.lease.CallerDevice, a.lease.TargetDevice) {
+			_ = h.fleet.Broker.SendFrame(a.lease.CallerDevice, closeFrame)
+		}
 	}
 	h.emitEvent(eventType, "info", a.lease.TargetDevice, fmt.Sprintf("Rex lease %s on %s (%s)", strings.TrimPrefix(eventType, "rex.lease_"), a.lease.TargetDevice, reason), map[string]any{
 		"lease_id":      leaseID,
@@ -466,6 +470,42 @@ func (h *RexHub) revokeLease(leaseID, reason, eventType string) bool {
 		"reason":        reason,
 	})
 	return true
+}
+
+// RevokeAll immediately terminates every active Rex lease and broadcasts lockdown to all nodes.
+func (h *RexHub) RevokeAll(reason string) int {
+	h.mu.Lock()
+	active := make([]*activeRexLease, 0, len(h.leases))
+	for _, a := range h.leases {
+		active = append(active, a)
+	}
+	clear(h.leases)
+	clear(h.byTarget)
+	h.mu.Unlock()
+
+	for _, a := range active {
+		a.closeAll()
+	}
+	revoked := len(active)
+	if h.fleet != nil && h.fleet.Registry != nil {
+		if n, err := h.fleet.Registry.RevokeAllRexLeases(reason); err == nil && int(n) > revoked {
+			revoked = int(n)
+		}
+	}
+	if h.fleet != nil && h.fleet.Broker != nil {
+		h.fleet.Broker.BroadcastFrame(agents.NodeFrame{
+			Type: "rex_lease_close",
+			RexLeaseClose: &agents.RexLeaseCloseFrame{
+				LeaseID: "*",
+				Reason:  reason,
+			},
+		})
+	}
+	h.emitEvent("rex.lockdown_all", "warn", "fleet", fmt.Sprintf("Locked all Rex leases (%d revoked, %s)", revoked, reason), map[string]any{
+		"revoked": revoked,
+		"reason":  reason,
+	})
+	return revoked
 }
 
 func (h *RexHub) rexURLForTarget(target string) string {
@@ -491,10 +531,19 @@ func RegisterRexRoutes(
 	mux.HandleFunc("GET /v1/rex/trust", route(true, handleRexTrust(fleet, hub)))
 	mux.HandleFunc("GET /v1/rex/leases", route(true, handleRexListLeases(fleet)))
 	mux.HandleFunc("POST /v1/rex/leases", route(true, handleRexCreateLease(fleet, hub)))
+	mux.HandleFunc("POST /v1/rex/leases/revoke-all", route(true, handleRexRevokeAll(hub)))
 	mux.HandleFunc("DELETE /v1/rex/leases/{id}", route(true, handleRexDeleteLease(fleet, hub)))
 	mux.HandleFunc("POST /v1/rex/auth-preset", route(true, handleRexAuthPresetCreate(fleet, hub)))
 	mux.HandleFunc("POST /v1/rex/auth-preset/{id}/code", route(true, handleRexAuthPresetCode(fleet, hub)))
 	mux.HandleFunc("GET /v1/node/rex-tunnel", route(false, handleNodeRexTunnel(hub)))
+}
+
+func handleRexRevokeAll(hub *RexHub) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+		revoked := hub.RevokeAll("lockdown_all")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": revoked})
+		return nil
+	}
 }
 
 func handleRexTrust(fleet *core.Fleet, hub *RexHub) func(http.ResponseWriter, *http.Request, *registry.Device) error {

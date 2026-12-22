@@ -377,4 +377,70 @@ describe('DevicesView', () => {
     const unlockBtn = within(dialog).getByRole('button', { name: 'Unlock Rex' });
     expect(unlockBtn.hasAttribute('disabled')).toBe(true);
   });
+
+  it('triggers fleet-wide Lock All Rex via POST /v1/rex/leases/revoke-all', async () => {
+    let revokeAllCalled = false;
+
+    let activeLeases = [
+      {
+        id: 'lease-all-1',
+        caller_device: 'laptop',
+        caller_ip: '10.213.0.2',
+        caller_sub: 'owner',
+        target_device: 'studio',
+        auth_mode: 'bearer_token',
+        trust_score: 95,
+        trust_tier: 'trusted_workday',
+        trust_factors: ['+25:passkey_verified'],
+        created_at: '2026-12-22T01:00:00Z',
+        expires_at: '2026-12-22T09:00:00Z',
+        idle_timeout_sec: 3600,
+        last_activity_at: '2026-12-22T01:00:00Z',
+      },
+    ];
+
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: activeLeases })),
+      http.post('/v1/rex/leases/revoke-all', () => {
+        revokeAllCalled = true;
+        activeLeases = [];
+
+        return HttpResponse.json({ ok: true, revoked: 1 });
+      }),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          devices: [
+            {
+              name: 'studio',
+              ip: '10.213.0.3',
+              kind: 'mac',
+              group: 'workstation',
+              profile: 'personal',
+              tags: [],
+              last_seen: '2026-12-09T05:00:00Z',
+              not_after: '2030-01-01T00:00:00Z',
+              client_version: 'go/1234567',
+            },
+          ],
+        })
+      )
+    );
+
+    window.location.hash = '#devices';
+    await appStore.refresh();
+
+    render(DevicesView);
+    render(ToastContainer);
+
+    const lockAllBtn = await screen.findByRole('button', { name: 'Lock All Rex' });
+    await fireEvent.click(lockAllBtn);
+
+    await waitFor(() => {
+      expect(revokeAllCalled).toBe(true);
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('rex unlocked')).toBeNull();
+    });
+  });
 });
