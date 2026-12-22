@@ -202,9 +202,24 @@ func TestRunLightsailStackDeployRotatesWaitConditionAndReadsServerPubKey(t *test
 	captureParams := filepath.Join(binDir, "params.json")
 	captureTemplate := filepath.Join(binDir, "template.yaml")
 	captureMode := filepath.Join(binDir, "mode.txt")
+	describeOut := filepath.Join(binDir, "describe.json")
 	awsShim := filepath.Join(binDir, "aws")
 	_, srvPub, err := proxy.GenerateKeypair()
 	if err != nil {
+		t.Fatal(err)
+	}
+	nestedPub, err := json.Marshal(map[string]string{"fleet-udp-proxy": srvPub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	describeJSON, err := json.Marshal([]map[string]string{
+		{"OutputKey": "StaticIp", "OutputValue": "203.0.113.10"},
+		{"OutputKey": "ServerPublicKey", "OutputValue": string(nestedPub)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(describeOut, append(describeJSON, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	script := `#!/bin/sh
@@ -226,7 +241,7 @@ if [ "$1" = "cloudformation" ] && [ "$2" = "deploy" ]; then
   exit 0
 fi
 if [ "$1" = "cloudformation" ] && [ "$2" = "describe-stacks" ]; then
-  printf '[{"OutputKey":"StaticIp","OutputValue":"203.0.113.10"},{"OutputKey":"ServerPublicKey","OutputValue":"{\\\"fleet-udp-proxy\\\":\\\"` + srvPub + `\\\"}"}]\n'
+  cat "` + describeOut + `"
   exit 0
 fi
 exit 0
