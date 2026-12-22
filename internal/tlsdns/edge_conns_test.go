@@ -149,7 +149,7 @@ func TestCachedRecordProviderEdgeEventsSSEUpdatesImmediately(t *testing.T) {
 	pushCh := make(chan DNSSnapshot, 2)
 	done := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(HeaderEdgeToken) != edgeTok || r.Header.Get("X-Fleet-Admin-Token") != "admin-tok" {
+		if r.Header.Get(HeaderEdgeToken) != edgeTok || r.Header.Get("X-Fleet-Admin-Token") != "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

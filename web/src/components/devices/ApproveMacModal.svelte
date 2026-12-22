@@ -36,7 +36,7 @@
   let decoded = $state<DecodeResponse | null>(null);
   let decodeError = $state("");
   let name = $state("");
-  let group = $state("managed");
+  let group = $state('workstation');
   let replace = $state(false);
   let passphrase = $state("");
   let submitting = $state(false);
@@ -158,7 +158,7 @@
       bind:replace
       bind:passphrase
       namePlaceholder="e.g. office"
-      groupOptions={["managed", "admin"]}
+      groupOptions={['workstation', 'managed', 'admin']}
       submitLabel="Approve Device"
       {submitting}
       onsubmit={handleSubmit}

@@ -504,7 +504,7 @@ func TestEdgeExposureValidationAndBuiltinDefaults(t *testing.T) {
 	stateDir := t.TempDir()
 	srcRoot := t.TempDir()
 
-	// admin_only is normalized and accepted; empty defaults to mesh_only; unknown values fail.
+	// admin_only is normalized and accepted; empty defaults to admin_only; unknown values fail.
 	adminRaw := `{"name":"admin-app","version":"1.0.0","service":{"upstream":"http://127.0.0.1:7820"},"edge":{"subdomain":"adminapp","exposure":"ADMIN_ONLY"}}`
 	adminInst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "admin-app", adminRaw, false))
 	if err != nil {
@@ -514,13 +514,27 @@ func TestEdgeExposureValidationAndBuiltinDefaults(t *testing.T) {
 		t.Fatalf("expected normalized exposure %q, got %+v", EdgeExposureAdminOnly, adminInst.Manifest.Edge)
 	}
 
-	defaultRaw := `{"name":"default-app","version":"1.0.0","service":{"upstream":"http://127.0.0.1:7821"},"edge":{"subdomain":"defaultapp"}}`
+	defaultRaw := `{"name":"default-app","version":"1.0.0","service":{"upstream":"http://127.0.0.1:7821"},"edge":{"subdomain":"defaultapp","auth":{"mode":"sso"}}}`
 	defaultInst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "default-app", defaultRaw, false))
 	if err != nil {
 		t.Fatalf("expected default edge exposure to install, got %v", err)
 	}
-	if defaultInst.Manifest.Edge == nil || defaultInst.Manifest.Edge.Exposure != EdgeExposureMeshOnly {
-		t.Fatalf("expected default exposure %q, got %+v", EdgeExposureMeshOnly, defaultInst.Manifest.Edge)
+	if defaultInst.Manifest.Edge == nil || defaultInst.Manifest.Edge.Exposure != EdgeExposureAdminOnly {
+		t.Fatalf("expected default exposure %q, got %+v", EdgeExposureAdminOnly, defaultInst.Manifest.Edge)
+	}
+	if defaultInst.Manifest.Edge.Auth == nil || defaultInst.Manifest.Edge.Auth.CookieScope != EdgeCookieScopeHost {
+		t.Fatalf("expected default cookie_scope %q, got %+v", EdgeCookieScopeHost, defaultInst.Manifest.Edge.Auth)
+	}
+
+	meshRaw := `{"name":"mesh-app","version":"1.0.0","service":{"upstream":"http://127.0.0.1:7823"},"edge":{"subdomain":"meshapp","exposure":"mesh_only"}}`
+	meshInst, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "mesh-app", meshRaw, false))
+	if err != nil || meshInst.Manifest.Edge == nil || meshInst.Manifest.Edge.Exposure != EdgeExposureMeshOnly {
+		t.Fatalf("expected explicit mesh_only exposure to install, got %+v err=%v", meshInst.Manifest.Edge, err)
+	}
+
+	rexRaw := `{"name":"rex-evil","version":"1.0.0","service":{"upstream":"http://127.0.0.1:7824"},"edge":{"subdomain":"rex-foo"}}`
+	if _, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, "rex-evil", rexRaw, false)); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("expected rex- subdomain prefix to be rejected as reserved, got %v", err)
 	}
 
 	badRaw := `{"name":"public-app","version":"1.0.0","service":{"upstream":"http://127.0.0.1:7822"},"edge":{"subdomain":"pubapp","exposure":"public"}}`
@@ -536,6 +550,61 @@ func TestEdgeExposureValidationAndBuiltinDefaults(t *testing.T) {
 	pocketID := BuiltinPocketIDManifest("2.19.3", "https://auth.fleet.example.com")
 	if pocketID.Edge == nil || pocketID.Edge.Exposure != EdgeExposureMeshOnly {
 		t.Fatalf("expected pocket-id edge.exposure=%q, got %+v", EdgeExposureMeshOnly, pocketID.Edge)
+	}
+}
+
+func TestManifestRunAsValidation(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	srcRoot := t.TempDir()
+
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		wantErr string
+	}{
+		{
+			name: "default empty",
+			raw:  `{"name":"runas-empty","version":"1.0.0"}`,
+		},
+		{
+			name: "explicit plugins",
+			raw:  `{"name":"runas-plugins","version":"1.0.0","run_as":"PLUGINS"}`,
+		},
+		{
+			name:    "owner without tcc",
+			raw:     `{"name":"runas-owner-bad","version":"1.0.0","run_as":"owner"}`,
+			wantErr: "macos_full_disk_access or macos_automation",
+		},
+		{
+			name:    "owner with binary only",
+			raw:     `{"name":"runas-owner-bin","version":"1.0.0","run_as":"owner","prerequisites":[{"id":"jq","kind":"binary","name":"jq"}]}`,
+			wantErr: "macos_full_disk_access or macos_automation",
+		},
+		{
+			name: "owner with fda",
+			raw:  `{"name":"runas-owner-fda","version":"1.0.0","run_as":"owner","prerequisites":[{"id":"fda","kind":"macos_full_disk_access"}]}`,
+		},
+		{
+			name: "owner with automation",
+			raw:  `{"name":"runas-owner-auto","version":"1.0.0","run_as":"owner","prerequisites":[{"id":"auto","kind":"macos_automation","app":"Messages"}]}`,
+		},
+		{
+			name:    "invalid value",
+			raw:     `{"name":"runas-root","version":"1.0.0","run_as":"root"}`,
+			wantErr: "unsupported run_as",
+		},
+	} {
+		_, err := Install(stateDir, writeSamplePluginDir(t, srcRoot, tc.name, tc.raw, false))
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.wantErr, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
 	}
 }
 

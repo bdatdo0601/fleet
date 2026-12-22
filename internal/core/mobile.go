@@ -66,8 +66,10 @@ func (f *Fleet) MobileTemplate(group string) (MobileTemplateResult, error) {
 			LANAddress: lh.LANAddress,
 			DNSDomain:  lh.DNSDomain,
 		},
-		Blocklist: lh.Blocklist,
-		APIPort:   paths.APIPort(),
+		Blocklist:      lh.Blocklist,
+		APIPort:        paths.APIPort(),
+		TLSEnforced:    f.TLSEnforced(),
+		SSHVNCDisabled: f.SSHVNCDisabled(),
 	})
 	if err != nil {
 		return MobileTemplateResult{}, err

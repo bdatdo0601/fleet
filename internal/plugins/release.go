@@ -55,6 +55,8 @@ type ReleaseFetcher struct {
 	WebBase     string
 	AllowHTTP   bool
 	GitHubToken string
+	TrustStore  *PluginTrustStore
+	AutoUpdate  bool
 }
 
 // UpdateResult summarizes an auto-update check or upgrade for a single plugin.
@@ -245,6 +247,17 @@ func pickReleaseAssetsForTarget(assets []ghReleaseAsset, goos, goarch string) (t
 }
 
 func (f *ReleaseFetcher) downloadVerifiedTarball(ctx context.Context, tarAsset, sumAsset ghReleaseAsset, tmpDir string) (string, string, error) {
+	return f.downloadVerifiedTarballWithPolicy(ctx, "", "", nil, tarAsset, sumAsset, tmpDir, nil)
+}
+
+func (f *ReleaseFetcher) downloadVerifiedTarballWithPolicy(
+	ctx context.Context,
+	repo, tag string,
+	assets []ghReleaseAsset,
+	tarAsset, sumAsset ghReleaseAsset,
+	tmpDir string,
+	store PluginTrustStore,
+) (string, string, error) {
 	sumResp, err := f.doGet(ctx, sumAsset.URL, "application/octet-stream", "")
 	if err != nil {
 		return "", "", err
@@ -260,6 +273,14 @@ func (f *ReleaseFetcher) downloadVerifiedTarball(ctx context.Context, tarAsset, 
 	wantHex, err := parseSHA256Sums(sumBytes, tarAsset.Name)
 	if err != nil {
 		return "", "", err
+	}
+
+	pol, hasPol := f.trustPolicy(repo, store)
+	pinMatched := hasPol && pol.MatchesPin(tag, wantHex)
+	if hasPol && !pinMatched {
+		if err := f.verifyReleaseTrustPolicy(ctx, repo, tag, wantHex, assets, sumBytes, pol); err != nil {
+			return "", "", err
+		}
 	}
 
 	tarResp, err := f.doGet(ctx, tarAsset.URL, "application/octet-stream", "")
@@ -292,7 +313,48 @@ func (f *ReleaseFetcher) downloadVerifiedTarball(ctx context.Context, tarAsset, 
 	if gotHex != wantHex {
 		return "", "", fmt.Errorf("SHA-256 mismatch for %s: got %s want %s", tarAsset.Name, gotHex, wantHex)
 	}
+	if hasPol && pinMatched && !pol.MatchesPin(tag, gotHex) {
+		return "", "", fmt.Errorf("release %s@%s digest %s does not match pinned sha256", repo, tag, gotHex)
+	}
 	return tarPath, gotHex, nil
+}
+
+func (f *ReleaseFetcher) verifyReleaseTrustPolicy(
+	ctx context.Context,
+	repo, tag, wantHex string,
+	assets []ghReleaseAsset,
+	sumBytes []byte,
+	pol PluginTrustPolicy,
+) error {
+	if !pol.HasTrustedKeys() {
+		if pol.AllowUnsigned {
+			return nil
+		}
+		if pol.HasPin() {
+			return fmt.Errorf("release %s@%s (sha256 %s) does not match pinned %s@%s", repo, tag, wantHex, repo, pol.PinnedTag)
+		}
+		return fmt.Errorf("trust policy for %s requires trusted_keys or pinned_tag+pinned_sha256", repo)
+	}
+	sigAsset, ok := findReleaseSigAsset(assets)
+	if !ok {
+		return fmt.Errorf("release for %s is missing required SHA256SUMS.sig asset", repo)
+	}
+	sigResp, err := f.doGet(ctx, sigAsset.URL, "application/octet-stream", "")
+	if err != nil {
+		return err
+	}
+	sigBytes, rErr := io.ReadAll(io.LimitReader(sigResp.Body, maxMetadataJSONBytes+1))
+	_ = sigResp.Body.Close()
+	if rErr != nil {
+		return rErr
+	}
+	if sigResp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download SHA256SUMS.sig: HTTP %d", sigResp.StatusCode)
+	}
+	if vErr := VerifySHA256SumsSignature(sumBytes, sigBytes, pol.TrustedKeys); vErr != nil {
+		return fmt.Errorf("verify release signature for %s: %w", repo, vErr)
+	}
+	return nil
 }
 
 func safeArchivePath(destRoot, name string) (string, error) {
@@ -426,7 +488,7 @@ func FetchReleaseManifest(ctx context.Context, sourceRef string, fetcher *Releas
 		return Manifest{}, err
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
-	tarPath, _, err := fetcher.downloadVerifiedTarball(ctx, tarAsset, sumAsset, tmpDir)
+	tarPath, _, err := fetcher.downloadVerifiedTarballWithPolicy(ctx, repo, payload.TagName, payload.Assets, tarAsset, sumAsset, tmpDir, nil)
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -451,7 +513,11 @@ func InstallFromRelease(ctx context.Context, stateDir, sourceRef string, fetcher
 	if !ok {
 		return InstalledPlugin{}, ReleaseState{}, fmt.Errorf("invalid plugin source %q (expected github:<owner>/<repo>[@tag])", sourceRef)
 	}
-	rel, err := fetcher.fetchVerifiedRelease(ctx, repo, tag, "")
+	store, err := fetcher.effectiveTrustStore(stateDir)
+	if err != nil {
+		return InstalledPlugin{}, ReleaseState{}, err
+	}
+	rel, err := fetcher.fetchVerifiedRelease(ctx, repo, tag, "", store)
 	if err != nil {
 		return InstalledPlugin{}, ReleaseState{}, err
 	}
@@ -489,7 +555,7 @@ func InstallFromRelease(ctx context.Context, stateDir, sourceRef string, fetcher
 	return inst, st, nil
 }
 
-func (f *ReleaseFetcher) fetchVerifiedRelease(ctx context.Context, repo, tag, prevETag string) (verifiedRelease, error) {
+func (f *ReleaseFetcher) fetchVerifiedRelease(ctx context.Context, repo, tag, prevETag string, store PluginTrustStore) (verifiedRelease, error) {
 	payload, etag, notModified, err := f.fetchReleaseMetadata(ctx, repo, tag, prevETag)
 	if err != nil {
 		return verifiedRelease{}, err
@@ -505,7 +571,7 @@ func (f *ReleaseFetcher) fetchVerifiedRelease(ctx context.Context, repo, tag, pr
 	if err != nil {
 		return verifiedRelease{}, err
 	}
-	tarPath, hexSum, err := f.downloadVerifiedTarball(ctx, tarAsset, sumAsset, tmpDir)
+	tarPath, hexSum, err := f.downloadVerifiedTarballWithPolicy(ctx, repo, payload.TagName, payload.Assets, tarAsset, sumAsset, tmpDir, store)
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return verifiedRelease{}, err
@@ -571,6 +637,16 @@ func UpdatePlugin(ctx context.Context, stateDir, name string, fetcher *ReleaseFe
 	}
 	prevState, _ := LoadReleaseState(inst.Dir)
 	res := UpdateResult{Name: inst.Manifest.Name, OldTag: prevState.Tag, Plugin: inst}
+	store, err := fetcher.effectiveTrustStore(stateDir)
+	if err != nil {
+		res.Err = err
+		return res, err
+	}
+	pol, hasPol := fetcher.trustPolicy(repo, store)
+	if shouldSkipUnsignedAutoUpdate(fetcher, pol, hasPol) {
+		res.SkippedReason = UnsignedAutoUpdateSkipReason
+		return res, nil
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	payload, etag, skippedRes, skipped, err := resolveGenericUpdateMetadata(ctx, fetcher, inst, prevState, repo, now)
@@ -594,7 +670,7 @@ func UpdatePlugin(ctx context.Context, stateDir, name string, fetcher *ReleaseFe
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	tarPath, hexSum, err := fetcher.downloadVerifiedTarball(ctx, tarAsset, sumAsset, tmpDir)
+	tarPath, hexSum, err := fetcher.downloadVerifiedTarballWithPolicy(ctx, repo, payload.TagName, payload.Assets, tarAsset, sumAsset, tmpDir, store)
 	if err != nil {
 		res.Err = err
 		return res, err

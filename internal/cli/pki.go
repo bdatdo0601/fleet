@@ -2,6 +2,8 @@ package cli
 
 import (
 	"cmp"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -41,7 +43,38 @@ func requireNotRoot(cmd string) error {
 	return nil
 }
 
+func pubkeyPEMFromHex(hexKey string) (string, error) {
+	raw, err := hex.DecodeString(strings.TrimSpace(hexKey))
+	if err != nil {
+		return "", fmt.Errorf("decode hex public key: %w", err)
+	}
+	if len(raw) != 32 {
+		return "", fmt.Errorf("unexpected X25519 public key length %d", len(raw))
+	}
+	return "-----BEGIN NEBULA X25519 PUBLIC KEY-----\n" + base64.StdEncoding.EncodeToString(raw) + "\n-----END NEBULA X25519 PUBLIC KEY-----\n", nil
+}
+
+func resolveHostPubPEM(cert, pubPEM string) string {
+	if trimmed := strings.TrimSpace(pubPEM); trimmed != "" {
+		if norm, err := pki.NormalizePubkey(trimmed); err == nil {
+			return norm
+		}
+	}
+	if strings.TrimSpace(cert) != "" {
+		if info, err := pki.Info(cert); err == nil && strings.TrimSpace(info.PublicKey) != "" {
+			if norm, pErr := pubkeyPEMFromHex(info.PublicKey); pErr == nil {
+				return norm
+			}
+		}
+	}
+	return ""
+}
+
 func installNodeFiles(keyPEM *string, ca, cert, config string, node client.NodeConfig) error {
+	return installNodeFilesWithPub(keyPEM, "", ca, cert, config, node)
+}
+
+func installNodeFilesWithPub(keyPEM *string, pubPEM, ca, cert, config string, node client.NodeConfig) error {
 	etc := paths.NebulaEtc()
 	if keyPEM != nil {
 		if _, err := system.WriteRootFile(filepath.Join(etc, "host.key"), *keyPEM, 0o600); err != nil {
@@ -53,6 +86,11 @@ func installNodeFiles(keyPEM *string, ca, cert, config string, node client.NodeC
 	}
 	if _, err := system.WriteRootFile(filepath.Join(etc, "host.crt"), cert, 0o644); err != nil {
 		return err
+	}
+	if resolvedPub := resolveHostPubPEM(cert, pubPEM); resolvedPub != "" {
+		if _, err := system.WriteRootFile(filepath.Join(etc, "host.pub"), resolvedPub, 0o644); err != nil {
+			return err
+		}
 	}
 	if _, err := system.WriteRootFile(filepath.Join(etc, "config.yml"), config, 0o644); err != nil {
 		return err

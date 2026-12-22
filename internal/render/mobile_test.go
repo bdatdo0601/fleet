@@ -35,7 +35,10 @@ func TestRenderMobileConfigFull(t *testing.T) {
 		"  \"10.213.0.1\":\n    - \"192.168.1.50:443\"\n    - \"lh.example.com:443\"",
 		"  hosts:\n    - \"10.213.0.1\"",
 		"  relays:\n    - \"10.213.0.1\"",
-		"    - port: any\n      proto: any\n      host: any",
+		"  drop_local_broadcast: true",
+		"  drop_multicast: true",
+		"  inactivity_timeout: 15m",
+		"    - port: 443\n      proto: tcp\n      group: lighthouse",
 		"mobile_nebula:\n  dns_resolvers:\n    - \"10.213.0.1\"\n  match_domains:\n    - \"fleet.example.com\"",
 	} {
 		if !strings.Contains(cfg, want) {

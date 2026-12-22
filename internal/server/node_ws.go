@@ -200,30 +200,37 @@ func pushAllOnlineNodes(ctx context.Context, fleet *core.Fleet, bundleFn NodeBun
 	}
 }
 
-func handleNodeFrame(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFunc, caller *registry.Device, device string, conn *ws.WSConn, frame agents.NodeFrame) {
+func handleNodeHello(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFunc, caller *registry.Device, device string, conn *ws.WSConn, rawHello agents.NodeHello) {
+	hello := rawHello
+	hello.Device = device
+	if hello.NebulaVersion != "" && fleet.Registry != nil {
+		_ = fleet.Registry.SetNebulaVersion(device, hello.NebulaVersion)
+	}
+	if fleet.Broker != nil {
+		fleet.Broker.Register(device, conn, hello)
+	}
+	_ = fleet.Agents.UpsertNode(hello, true)
+	if fleet.Broker == nil {
+		return
+	}
+	dev := caller
+	if fleet.Registry != nil {
+		if fresh, err := fleet.Registry.Get(device); err == nil && fresh != nil {
+			dev = fresh
+		}
+	}
+	welcome := buildNodeWelcome(ctx, fleet, bundleFn, dev, hello)
+	_ = fleet.Broker.SendFrame(device, agents.NodeFrame{
+		Type:    "welcome",
+		Welcome: &welcome,
+	})
+}
+
+func handleNodeFrame(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFunc, caller *registry.Device, device string, conn *ws.WSConn, frame agents.NodeFrame, rexHubs ...*RexHub) {
 	switch frame.Type {
 	case "hello":
-		if frame.Hello == nil {
-			return
-		}
-		hello := *frame.Hello
-		hello.Device = device
-		if fleet.Broker != nil {
-			fleet.Broker.Register(device, conn, hello)
-		}
-		_ = fleet.Agents.UpsertNode(hello, true)
-		if fleet.Broker != nil {
-			dev := caller
-			if fleet.Registry != nil {
-				if fresh, err := fleet.Registry.Get(device); err == nil && fresh != nil {
-					dev = fresh
-				}
-			}
-			welcome := buildNodeWelcome(ctx, fleet, bundleFn, dev, hello)
-			_ = fleet.Broker.SendFrame(device, agents.NodeFrame{
-				Type:    "welcome",
-				Welcome: &welcome,
-			})
+		if frame.Hello != nil {
+			handleNodeHello(ctx, fleet, bundleFn, caller, device, conn, *frame.Hello)
 		}
 	case "snapshot":
 		if frame.Snapshot == nil {
@@ -255,6 +262,15 @@ func handleNodeFrame(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundle
 		if frame.RPCResp != nil && fleet.Broker != nil {
 			fleet.Broker.HandleRPCResponse(*frame.RPCResp)
 		}
+	case "cli_auth_preset_result":
+		if frame.AuthPresetResult != nil {
+			for _, h := range rexHubs {
+				if h != nil {
+					h.HandleAuthPresetResult(*frame.AuthPresetResult)
+					break
+				}
+			}
+		}
 	}
 }
 
@@ -269,6 +285,7 @@ type nodeWSConfig struct {
 	pingInterval    time.Duration
 	pongTimeout     time.Duration
 	wsWG            *sync.WaitGroup
+	rexHub          *RexHub
 }
 
 func registerNodeWSRoute(
@@ -277,13 +294,22 @@ func registerNodeWSRoute(
 	bundleFn NodeBundleFunc,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 	wsWG *sync.WaitGroup,
+	rexHubs ...*RexHub,
 ) {
+	var rexHub *RexHub
+	for _, h := range rexHubs {
+		if h != nil {
+			rexHub = h
+			break
+		}
+	}
 	registerNodeWSRouteWithConfig(mux, fleet, bundleFn, route, nodeWSConfig{
 		maxPreHello:     maxPreHelloNodeWSConns,
 		preHelloTimeout: nodeWSPreHelloTimeout,
 		pingInterval:    defaultNodeWSPingInterval,
 		pongTimeout:     defaultNodeWSPongTimeout,
 		wsWG:            wsWG,
+		rexHub:          rexHub,
 	})
 }
 
@@ -377,7 +403,7 @@ func registerNodeWSRouteWithConfig(
 			if !helloDone && (frame.Type != "hello" || frame.Hello == nil) {
 				return nil
 			}
-			handleNodeFrame(r.Context(), fleet, bundleFn, caller, device, conn, frame)
+			handleNodeFrame(r.Context(), fleet, bundleFn, caller, device, conn, frame, cfg.rexHub)
 			if !helloDone && frame.Type == "hello" && frame.Hello != nil {
 				helloDone = true
 				cancelHello()

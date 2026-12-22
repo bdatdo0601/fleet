@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS devices (
   revoked_at     TEXT,
   last_seen      TEXT,
   client_version TEXT,
+  nebula_version TEXT,
   profile        TEXT NOT NULL DEFAULT 'personal',
   tags_json      TEXT NOT NULL DEFAULT '[]'
 );
@@ -50,6 +51,24 @@ CREATE TABLE IF NOT EXISTS revoked_certs (
   name        TEXT NOT NULL,
   revoked_at  TEXT NOT NULL,
   reason      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rex_leases (
+  id               TEXT PRIMARY KEY,
+  caller_device    TEXT NOT NULL,
+  caller_ip        TEXT NOT NULL,
+  caller_sub       TEXT NOT NULL,
+  target_device    TEXT NOT NULL,
+  auth_mode        TEXT NOT NULL,
+  token_hash       TEXT NOT NULL DEFAULT '',
+  trust_score      INTEGER NOT NULL,
+  trust_tier       TEXT NOT NULL,
+  trust_factors    TEXT NOT NULL DEFAULT '[]',
+  created_at       TEXT NOT NULL,
+  expires_at       TEXT NOT NULL,
+  idle_timeout_sec INTEGER NOT NULL,
+  last_activity_at TEXT NOT NULL,
+  revoked_at       TEXT,
+  revoked_reason   TEXT
 );
 `
 
@@ -75,6 +94,7 @@ type Device struct {
 	RevokedAt     *string
 	LastSeen      *string
 	ClientVersion *string
+	NebulaVersion *string
 }
 
 // Active reports whether the device has not been revoked.
@@ -224,6 +244,7 @@ var errRegistryClosed = errors.New("registry is closed")
 func Open(path string) (*Registry, error) {
 	db, err := OpenSQLite(path, schema, "devices", []ColumnMigration{
 		{Col: "client_version", Def: "TEXT"},
+		{Col: "nebula_version", Def: "TEXT"},
 		{Col: "profile", Def: "TEXT NOT NULL DEFAULT 'personal'"},
 		{Col: "tags_json", Def: "TEXT NOT NULL DEFAULT '[]'"},
 	})
@@ -307,7 +328,7 @@ func (r *Registry) SetSettings(kv map[string]string) error {
 	return tx.Commit()
 }
 
-const deviceSelectCols = "name, ip, kind, grp, profile, tags_json, pubkey, cert, fingerprint, not_after, created_at, revoked_at, last_seen, client_version"
+const deviceSelectCols = "name, ip, kind, grp, profile, tags_json, pubkey, cert, fingerprint, not_after, created_at, revoked_at, last_seen, client_version, nebula_version"
 
 var deviceTagRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 
@@ -379,7 +400,7 @@ func scanDevice(scanner interface{ Scan(...any) error }) (*Device, error) {
 	err := scanner.Scan(
 		&d.Name, &d.IP, &d.Kind, &d.Grp, &d.Profile, &tagsJSON, &d.Pubkey, &d.Cert,
 		&d.Fingerprint, &d.NotAfter, &d.CreatedAt,
-		&d.RevokedAt, &d.LastSeen, &d.ClientVersion,
+		&d.RevokedAt, &d.LastSeen, &d.ClientVersion, &d.NebulaVersion,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -722,6 +743,56 @@ func (r *Registry) RevokedCerts() ([]RevokedCert, error) {
 		out = append(out, rc)
 	}
 	return out, rows.Err()
+}
+
+// RenewCert assigns a renewed certificate to an existing active device without adding the
+// previous fingerprint to revoked_certs so sleeping Macs can wake, pull the new cert, and reload.
+func (r *Registry) RenewCert(p ReplaceCertParams) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.db == nil {
+		return errRegistryClosed
+	}
+	return r.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		old, err := scanDevice(conn.QueryRowContext(ctx, "SELECT "+deviceSelectCols+" FROM devices WHERE name = ?", p.Name))
+		if err != nil {
+			return err
+		}
+		if old == nil {
+			return fmt.Errorf("no device named %s", p.Name)
+		}
+		if !old.Active() {
+			return fmt.Errorf("device %s is revoked", p.Name)
+		}
+		grp := p.Grp
+		if grp == "" {
+			grp = old.Grp
+		}
+		pubkey := p.Pubkey
+		if pubkey == "" {
+			pubkey = old.Pubkey
+		}
+		_, err = conn.ExecContext(
+			ctx,
+			"UPDATE devices SET grp = ?, pubkey = ?, cert = ?, fingerprint = ?, not_after = ? WHERE name = ?",
+			grp, pubkey, p.Cert, p.Fingerprint, p.NotAfter, p.Name,
+		)
+		return err
+	})
+}
+
+// SetNebulaVersion records the pinned nebula binary version reported by a device.
+func (r *Registry) SetNebulaVersion(name, nebulaVersion string) error {
+	if strings.TrimSpace(nebulaVersion) == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.db == nil {
+		return errRegistryClosed
+	}
+	_, err := r.db.Exec("UPDATE devices SET nebula_version = ? WHERE name = ?", strings.TrimSpace(nebulaVersion), name)
+	return err
 }
 
 // Touch updates last_seen (and client_version when non-empty) on a device.

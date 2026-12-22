@@ -142,7 +142,7 @@ func TestEdgeOIDCSSOLanesGroupsScopesAndJWTInjection(t *testing.T) {
 		}
 	}
 	installTestPlugin("big-boi", "bigboi", `,"auth":{"mode":"sso","machine_paths":["/mcp","/healthz"],"cookie_scope":"parent"}`)
-	installTestPlugin("ops-only", "opsonly", `,"auth":{"mode":"sso","groups":["ops"]}`)
+	installTestPlugin("ops-only", "opsonly", `,"auth":{"mode":"sso","groups":["ops"],"cookie_scope":"parent"}`)
 
 	certID := "cert-aaa"
 	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, newEdgeConnTracker(), nil, func(context.Context) (DNSSnapshot, error) {
@@ -1023,5 +1023,257 @@ func TestEdgeAuthSecurityHardening(t *testing.T) {
 	refreshHandler.ServeHTTP(discFailRec, discFailReq)
 	if discFailRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when discovery fails past 5m grace window, got %d", discFailRec.Code)
+	}
+}
+
+func TestEdgeHostCookieHandoffRexAndStepUp(t *testing.T) {
+	stateDir := t.TempDir()
+	if _, err := EnsureEdgeToken(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	_, idPub, err := auth.EnsureIdentityKey(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.EnsureSessionKey(stateDir); err != nil {
+		t.Fatal(err)
+	}
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kid = "idp-key-handoff"
+	const clientID = "fleet-edge-handoff"
+	var idpURL string
+	lastNonce := ""
+	idpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(auth.DiscoveryDoc{
+				Issuer:                idpURL,
+				AuthorizationEndpoint: idpURL + "/authorize",
+				TokenEndpoint:         idpURL + "/token",
+				JWKSURI:               idpURL + "/jwks",
+			})
+		case "/jwks":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA",
+					"kid": kid,
+					"use": "sig",
+					"alg": "RS256",
+					"n":   base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes()),
+					"e":   base64.RawURLEncoding.EncodeToString([]byte{1, 0, 1}),
+				}},
+			})
+		case "/token":
+			hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT","kid":"` + kid + `"}`))
+			claims := map[string]any{
+				"iss":       idpURL,
+				"sub":       "user-handoff",
+				"aud":       clientID,
+				"nonce":     lastNonce,
+				"email":     "dat@example.com",
+				"groups":    []string{"admin"},
+				"amr":       []string{"hwk", "user"},
+				"acr":       "urn:fleet:loa2",
+				"auth_time": time.Now().Unix(),
+				"exp":       time.Now().Add(time.Hour).Unix(),
+			}
+			cb, _ := json.Marshal(claims)
+			pay := base64.RawURLEncoding.EncodeToString(cb)
+			sum := sha256.Sum256([]byte(hdr + "." + pay))
+			sig, sErr := rsa.SignPKCS1v15(rand.Reader, rsaKey, 5, sum[:])
+			if sErr != nil {
+				t.Fatal(sErr)
+			}
+			_ = json.NewEncoder(w).Encode(auth.OIDCTokenResponse{
+				AccessToken:  "acc",
+				RefreshToken: "ref",
+				IDToken:      hdr + "." + pay + "." + base64.RawURLEncoding.EncodeToString(sig),
+				ExpiresIn:    3600,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idpSrv.Close()
+	idpURL = idpSrv.URL
+
+	if _, err := auth.SaveConfig(stateDir, auth.Config{
+		Enabled:      true,
+		Issuer:       idpURL,
+		ClientID:     clientID,
+		ClientSecret: "sec",
+		CookieDomain: ".fleet.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotClaims auth.IdentityClaims
+	fleetUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("fleet:" + r.Host))
+	}))
+	defer fleetUpstream.Close()
+
+	pluginUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, present, vErr := auth.VerifyIdentityHeader(r, idPub, time.Now().UTC())
+		if !present || vErr != nil {
+			http.Error(w, "invalid identity JWT", http.StatusUnauthorized)
+			return
+		}
+		gotClaims = c
+		_, _ = w.Write([]byte("isolated:" + r.URL.Path))
+	}))
+	defer pluginUpstream.Close()
+
+	dir := filepath.Join(t.TempDir(), "isolated-app")
+	_ = os.MkdirAll(dir, 0o755)
+	manifest := `{"name":"isolated-app","version":"1.0.0","service":{"upstream":"` + pluginUpstream.URL + `"},"edge":{"subdomain":"iso","exposure":"admin_only","auth":{"mode":"sso","cookie_scope":"host"},"frame_ancestors":["https://fleet.example.com"]}}`
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateDir, dir); err != nil {
+		t.Fatal(err)
+	}
+
+	proxyHandler, err := newHTTPSProxyWithTracker(fleetUpstream.URL, stateDir, newEdgeConnTracker(), nil, func(context.Context) (DNSSnapshot, error) {
+		return DNSSnapshot{
+			Domain:       "fleet.example.com",
+			Enabled:      true,
+			LighthouseIP: "10.213.0.1",
+			ActiveDevices: map[string]EdgeDeviceInfo{
+				"10.213.0.2": {Name: "mac", IP: "10.213.0.2", Group: "workstation", CertID: "c1"},
+				"10.213.0.3": {Name: "watch", IP: "10.213.0.3", Group: "mobile-watch", CertID: "c2"},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Rex host blocks browser requests with 403 JSON and proxies non-browser requests directly.
+	rexBrowser := httptest.NewRequest(http.MethodGet, "https://rex-mac.fleet.example.com/v1/rex", nil)
+	rexBrowser.Host = "rex-mac.fleet.example.com"
+	rexBrowser.RemoteAddr = "10.213.0.2:60001"
+	rexBrowser.Header.Set("Origin", "https://evil.example")
+	rexBrowserRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(rexBrowserRec, rexBrowser)
+	if rexBrowserRec.Code != http.StatusForbidden || !strings.Contains(rexBrowserRec.Body.String(), "browser requests blocked on rex endpoint") {
+		t.Fatalf("expected 403 rex browser block, got %d %q", rexBrowserRec.Code, rexBrowserRec.Body.String())
+	}
+	rexCLI := httptest.NewRequest(http.MethodGet, "https://rex-mac.fleet.example.com/v1/rex", nil)
+	rexCLI.Host = "rex-mac.fleet.example.com"
+	rexCLI.RemoteAddr = "10.213.0.2:60002"
+	rexCLIRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(rexCLIRec, rexCLI)
+	if rexCLIRec.Code != http.StatusOK || rexCLIRec.Body.String() != "fleet:rex-mac.fleet.example.com" {
+		t.Fatalf("expected rex non-browser proxy 200, got %d %q", rexCLIRec.Code, rexCLIRec.Body.String())
+	}
+
+	// 2. mobile-watch is rejected on admin_only plugin, while workstation is allowed.
+	watchReq := httptest.NewRequest(http.MethodGet, "https://iso.fleet.example.com/", nil)
+	watchReq.Host = "iso.fleet.example.com"
+	watchReq.RemoteAddr = "10.213.0.3:60003"
+	watchRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(watchRec, watchReq)
+	if watchRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for mobile-watch on admin_only, got %d", watchRec.Code)
+	}
+
+	// 3. Single-callback OIDC handoff for cookie_scope: host + ?prompt=login.
+	loginReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/_fleet/auth/login?prompt=login&return_to="+url.QueryEscape("https://iso.fleet.example.com/app"), nil)
+	loginReq.Host = "fleet.example.com"
+	loginReq.RemoteAddr = "10.213.0.2:60004"
+	loginRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 login redirect, got %d", loginRec.Code)
+	}
+	authURL, _ := url.Parse(loginRec.Header().Get("Location"))
+	if authURL.Query().Get("prompt") != "login" || authURL.Query().Get("max_age") != "0" {
+		t.Fatalf("expected prompt=login&max_age=0 in authURL, got %s", authURL.String())
+	}
+	if authURL.Query().Get("redirect_uri") != "https://fleet.example.com/_fleet/auth/callback" {
+		t.Fatalf("expected single parent callback URI, got %q", authURL.Query().Get("redirect_uri"))
+	}
+	lastNonce = authURL.Query().Get("nonce")
+
+	cbReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/_fleet/auth/callback?code=c1&state="+url.QueryEscape(authURL.Query().Get("state")), nil)
+	cbReq.Host = "fleet.example.com"
+	cbReq.RemoteAddr = "10.213.0.2:60005"
+	for _, c := range loginRec.Result().Cookies() {
+		cbReq.AddCookie(c)
+	}
+	cbRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound || !strings.HasPrefix(cbRec.Header().Get("Location"), "https://iso.fleet.example.com/_fleet/auth/handoff?code=") {
+		t.Fatalf("expected handoff redirect to iso host, got %d loc=%q", cbRec.Code, cbRec.Header().Get("Location"))
+	}
+	handoffURL := cbRec.Header().Get("Location")
+
+	// Consume handoff code once on iso.fleet.example.com -> sets __Host-fleet_sso.
+	hoReq := httptest.NewRequest(http.MethodGet, handoffURL, nil)
+	hoReq.Host = "iso.fleet.example.com"
+	hoReq.RemoteAddr = "10.213.0.2:60006"
+	hoRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(hoRec, hoReq)
+	if hoRec.Code != http.StatusFound || hoRec.Header().Get("Location") != "https://iso.fleet.example.com/app" {
+		t.Fatalf("expected handoff 302 to /app, got %d loc=%q", hoRec.Code, hoRec.Header().Get("Location"))
+	}
+	var hostCookie *http.Cookie
+	for _, c := range hoRec.Result().Cookies() {
+		if c.Name == auth.CookieNameHost {
+			hostCookie = c
+		}
+	}
+	if hostCookie == nil || hostCookie.Domain != "" {
+		t.Fatalf("expected host-only %s cookie, got %+v", auth.CookieNameHost, hoRec.Result().Cookies())
+	}
+
+	// Replaying handoff code fails with 403.
+	replayReq := httptest.NewRequest(http.MethodGet, handoffURL, nil)
+	replayReq.Host = "iso.fleet.example.com"
+	replayReq.RemoteAddr = "10.213.0.2:60007"
+	replayRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on replayed handoff code, got %d", replayRec.Code)
+	}
+
+	// Authenticated request forwards AMR and ACR claims in signed Identity JWT.
+	appReq := httptest.NewRequest(http.MethodGet, "https://iso.fleet.example.com/app", nil)
+	appReq.Host = "iso.fleet.example.com"
+	appReq.RemoteAddr = "10.213.0.2:60008"
+	appReq.AddCookie(hostCookie)
+	appRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(appRec, appReq)
+	if appRec.Code != http.StatusOK || gotClaims.ACR != "urn:fleet:loa2" || len(gotClaims.AMR) != 2 {
+		t.Fatalf("expected 200 with AMR/ACR claims, got code=%d claims=%+v", appRec.Code, gotClaims)
+	}
+
+	// CSRF rejects arbitrary sibling subdomain, allows declared frame_ancestor.
+	siblingPOST := httptest.NewRequest(http.MethodPost, "https://iso.fleet.example.com/save", nil)
+	siblingPOST.Host = "iso.fleet.example.com"
+	siblingPOST.RemoteAddr = "10.213.0.2:60009"
+	siblingPOST.Header.Set("Origin", "https://other.fleet.example.com")
+	siblingPOST.Header.Set("Sec-Fetch-Site", "same-site")
+	siblingPOST.AddCookie(hostCookie)
+	siblingRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(siblingRec, siblingPOST)
+	if siblingRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for undeclared sibling subdomain CSRF, got %d", siblingRec.Code)
+	}
+	ancestorPOST := httptest.NewRequest(http.MethodPost, "https://iso.fleet.example.com/save", nil)
+	ancestorPOST.Host = "iso.fleet.example.com"
+	ancestorPOST.RemoteAddr = "10.213.0.2:60010"
+	ancestorPOST.Header.Set("Origin", "https://fleet.example.com")
+	ancestorPOST.Header.Set("Sec-Fetch-Site", "same-site")
+	ancestorPOST.AddCookie(hostCookie)
+	ancestorRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(ancestorRec, ancestorPOST)
+	if ancestorRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for declared frame_ancestor origin, got %d", ancestorRec.Code)
 	}
 }

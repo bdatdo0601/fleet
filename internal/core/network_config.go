@@ -117,7 +117,11 @@ func (f *Fleet) DNSRecords() (tlsdns.DNSSnapshot, error) {
 		if !d.Active() || d.Name == "" || d.IP == "" {
 			continue
 		}
-		records[strings.ToLower(d.Name)+"."+cfg.Domain] = d.IP
+		lowerName := strings.ToLower(d.Name)
+		records[lowerName+"."+cfg.Domain] = d.IP
+		if d.Kind == "mac" || d.Kind == "lighthouse" {
+			records["rex-"+lowerName+"."+cfg.Domain] = paths.LighthouseIP
+		}
 	}
 	if installedPlugins, pErr := plugins.LoadAll(f.Root); pErr == nil {
 		for _, p := range installedPlugins {
@@ -136,6 +140,90 @@ func (f *Fleet) DNSRecords() (tlsdns.DNSSnapshot, error) {
 		LighthouseIP: paths.LighthouseIP,
 		Records:      records,
 	}, nil
+}
+
+// TLSEnforced reports whether plaintext API port 7443 is retired in favor of HTTPS edge.
+func (f *Fleet) TLSEnforced() bool {
+	if f == nil || f.Registry == nil {
+		return false
+	}
+	v, ok, err := f.Registry.Setting("tls_enforced")
+	return err == nil && ok && strings.EqualFold(strings.TrimSpace(v), "true")
+}
+
+// SetTLSEnforced persists the tls_enforced hardening toggle and pushes a config sync.
+func (f *Fleet) SetTLSEnforced(enabled bool) error {
+	val := "false"
+	if enabled {
+		val = "true"
+	}
+	if err := f.Registry.SetSetting("tls_enforced", val); err != nil {
+		return err
+	}
+	f.NotifyEdgeStateChanged()
+	if f.OnSyncNeeded != nil {
+		f.OnSyncNeeded(SyncPushEvent{Scope: SyncScopeFull, Reason: "tls-enforced-changed"})
+	}
+	return nil
+}
+
+// SSHVNCDisabled reports whether standing SSH (22), VNC (5900), and peer relays are disabled.
+// Defaults to false so unattended remote Macs remain reachable during rolling switchover.
+func (f *Fleet) SSHVNCDisabled() bool {
+	if f == nil || f.Registry == nil {
+		return false
+	}
+	v, ok, err := f.Registry.Setting("ssh_vnc_disabled")
+	return err == nil && ok && strings.EqualFold(strings.TrimSpace(v), "true")
+}
+
+// SetSSHVNCDisabled persists the ssh_vnc_disabled hardening toggle and pushes a config sync.
+func (f *Fleet) SetSSHVNCDisabled(disabled bool) error {
+	val := "false"
+	if disabled {
+		val = "true"
+	}
+	if err := f.Registry.SetSetting("ssh_vnc_disabled", val); err != nil {
+		return err
+	}
+	f.NotifyEdgeStateChanged()
+	if f.OnSyncNeeded != nil {
+		f.OnSyncNeeded(SyncPushEvent{Scope: SyncScopeFull, Reason: "ssh-vnc-disabled-changed"})
+	}
+	return nil
+}
+
+// StrictLoopbackEdgeTokenEnabled reports whether direct loopback requests lacking X-Fleet-Edge-Token
+// must be rejected (403). Enabled automatically under DefaultHubStateDir or once
+// loopback_edge_token_only=true is set during Stage 4A lighthouse isolation.
+func (f *Fleet) StrictLoopbackEdgeTokenEnabled() bool {
+	if f == nil {
+		return false
+	}
+	if f.StrictLoopbackEdgeToken {
+		return true
+	}
+	if strings.TrimSpace(f.Root) == paths.DefaultHubStateDir {
+		return true
+	}
+	if f.Registry == nil {
+		return false
+	}
+	v, ok, err := f.Registry.Setting("loopback_edge_token_only")
+	return err == nil && ok && strings.EqualFold(strings.TrimSpace(v), "true")
+}
+
+// SetLoopbackEdgeTokenOnly persists the loopback_edge_token_only hardening toggle.
+func (f *Fleet) SetLoopbackEdgeTokenOnly(enabled bool) error {
+	val := "false"
+	if enabled {
+		val = "true"
+	}
+	if err := f.Registry.SetSetting("loopback_edge_token_only", val); err != nil {
+		return err
+	}
+	f.NotifyEdgeStateChanged()
+	return nil
 }
 
 // DDNSConfig loads the stored Route 53 configuration, or nil if unconfigured.

@@ -8,9 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -75,13 +78,75 @@ func reexecSyncUpdated(cio *IO, stamp, syncWorkDir string, isLighthouse bool, wa
 	}
 }
 
+func localNebulaVersion() string {
+	bin := paths.InstalledNebulaPath()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "-version").Output()
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(out))
+	if before, _, ok := strings.Cut(line, "\n"); ok {
+		line = strings.TrimSpace(before)
+	}
+	line = strings.TrimPrefix(line, "Version: ")
+	return strings.TrimSpace(line)
+}
+
+func lighthouseSyncHeaders(api string) map[string]string {
+	if !strings.HasPrefix(api, "http://127.0.0.1") {
+		return nil
+	}
+	candidates := []string{filepath.Join(paths.DefaultEdgeDir, "edge.token")}
+	if node, err := client.LoadNode(); err == nil && strings.TrimSpace(node.StateDir) != "" {
+		candidates = append(candidates, paths.EdgeTokenPath(node.StateDir))
+	}
+	for _, p := range candidates {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		tok := strings.TrimSpace(string(raw))
+		if tok != "" {
+			return map[string]string{
+				"X-Fleet-Edge-Token": tok,
+				"X-Fleet-Client-IP":  "127.0.0.1",
+			}
+		}
+	}
+	return nil
+}
+
+func writeHubIdentityPub(cio *IO, stamp, hubPub string) {
+	trimmed := strings.TrimSpace(hubPub)
+	if trimmed == "" || !system.IsRoot() {
+		return
+	}
+	wrote, err := system.WriteRootFile(paths.DefaultHubIdentityPubPath, trimmed+"\n", 0o644)
+	if err != nil {
+		cio.printf("%s hub identity pub warning: %v\n", stamp, err)
+	} else if wrote {
+		cio.printf("%s updated %s\n", stamp, paths.DefaultHubIdentityPubPath)
+	}
+}
+
 func waitSyncPayload(cio *IO, api, stamp string, waitSec int) (core.SyncResult, bool, error) {
-	syncPath := fmt.Sprintf("/v1/sync?os=%s&arch=%s", runtime.GOOS, runtime.GOARCH)
+	q := url.Values{
+		"os":   {runtime.GOOS},
+		"arch": {runtime.GOARCH},
+	}
+	if nebVer := localNebulaVersion(); nebVer != "" {
+		q.Set("nebula_version", nebVer)
+	}
+	syncPath := "/v1/sync?" + q.Encode()
+	headers := lighthouseSyncHeaders(api)
 	deadline := time.Now().Add(time.Duration(waitSec) * time.Second)
 	var payload core.SyncResult
 	for {
-		err := client.Call(api, "GET", syncPath, nil, 15*time.Second, nil, &payload)
+		err := client.Call(api, "GET", syncPath, nil, 15*time.Second, headers, &payload)
 		if err == nil {
+			writeHubIdentityPub(cio, stamp, payload.HubIdentityPub)
 			return payload, true, nil
 		}
 		if apiErr, ok := errors.AsType[*client.APIError](err); ok && apiErr.StatusCode == 403 {
@@ -95,14 +160,38 @@ func waitSyncPayload(cio *IO, api, stamp string, waitSec int) (core.SyncResult, 
 	}
 }
 
-func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) bool {
-	if node.StateDir == "" {
-		return false
+func hubSyncNowReqDirs(owner, stateDir string, isLighthouse bool) []string {
+	dirs := syncNowReqDirs(owner, stateDir, isLighthouse)
+	if isLighthouse {
+		seen := slices.Contains(dirs, paths.DefaultHubRunDir)
+		if !seen {
+			dirs = append([]string{paths.DefaultHubRunDir}, dirs...)
+		}
 	}
-	req, err := core.PendingNebulaRestart(node.StateDir)
-	if err != nil {
-		cio.printf("%s nebula restart check warning: %v\n", stamp, err)
-		return false
+	return dirs
+}
+
+func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) bool {
+	var candidates []string
+	if strings.TrimSpace(paths.DefaultHubRunDir) != "" {
+		candidates = append(candidates, paths.DefaultHubRunDir)
+	}
+	if strings.TrimSpace(node.StateDir) != "" && node.StateDir != paths.DefaultHubRunDir {
+		candidates = append(candidates, node.StateDir)
+	}
+	var reqDir string
+	var req *core.NebulaRestartRequest
+	for _, dir := range candidates {
+		r, err := core.PendingNebulaRestart(dir)
+		if err != nil {
+			cio.printf("%s nebula restart check warning (%s): %v\n", stamp, dir, err)
+			continue
+		}
+		if r != nil {
+			reqDir = dir
+			req = r
+			break
+		}
 	}
 	if req == nil {
 		return false
@@ -128,7 +217,12 @@ func handlePendingNebulaRestart(cio *IO, stamp string, node client.NodeConfig) b
 		cio.printf("%s restarted %s (reason: %s, by: %s)\n", stamp, label, req.Reason, req.By)
 	}
 	uid, gid := system.OwnerIDs(node.Owner)
-	if recErr := core.RecordNebulaRestartStatus(node.StateDir, st, uid, gid); recErr != nil {
+	if reqDir == paths.DefaultHubRunDir {
+		if hUID, hGID, lErr := paths.LookupUIDGID(paths.DefaultHubUser); lErr == nil {
+			uid, gid = &hUID, &hGID
+		}
+	}
+	if recErr := core.RecordNebulaRestartStatus(reqDir, st, uid, gid); recErr != nil {
 		cio.printf("%s nebula restart status warning: %v\n", stamp, recErr)
 	}
 	return true
@@ -459,7 +553,7 @@ func cmdSync(args []string, cio *IO) error {
 	isLighthouse := strings.HasPrefix(node.API, "http://127.0.0.1")
 	node = backfillSyncNode(node, isLighthouse)
 	statePath := paths.SyncStatePath()
-	reqDirs := syncNowReqDirs(node.Owner, node.StateDir, isLighthouse)
+	reqDirs := hubSyncNowReqDirs(node.Owner, node.StateDir, isLighthouse)
 
 	if *scheduled {
 		if isLighthouse && handlePendingNebulaRestart(cio, stamp, node) {

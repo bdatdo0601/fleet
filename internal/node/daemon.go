@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -116,9 +118,11 @@ type Daemon struct {
 	connMu              sync.Mutex
 	conn                *ws.WSConn
 
-	drivers map[string]ProviderDriver
-	codexAS *codexAppServerClient
-	browser *BrowserManager
+	drivers     map[string]ProviderDriver
+	codexAS     *codexAppServerClient
+	browser     *BrowserManager
+	rexTunnels  *RexTunnelManager
+	authPresets *AuthPresetManager
 
 	persistMu        sync.Mutex
 	persistSeq       uint64
@@ -198,15 +202,50 @@ func New(opts Opts) (*Daemon, error) {
 		startedAt: time.Now().UTC(),
 		sessions:  map[string]*trackedSession{},
 		browser: NewBrowserManager(BrowserManagerOpts{
-			StateDir: opts.StateDir,
-			HomeDir:  opts.HomeDir,
-			Stderr:   opts.Stderr,
+			StateDir:   opts.StateDir,
+			HomeDir:    opts.HomeDir,
+			MeshDomain: meshDomainFromAPIURL(apiURL),
+			Stderr:     opts.Stderr,
 		}),
 	}
 	d.initDrivers()
+	d.initRexManagers()
 	d.loadPersistedSessions()
 	d.loadGatewayCache()
 	return d, nil
+}
+
+func (d *Daemon) initRexManagers() {
+	d.rexTunnels = NewRexTunnelManager(RexTunnelOpts{
+		Device:  d.device,
+		APIURL:  d.apiURL,
+		HomeDir: d.opts.HomeDir,
+		Stderr:  d.opts.Stderr,
+	})
+	d.authPresets = NewAuthPresetManager(AuthPresetOpts{
+		Device:   d.device,
+		HomeDir:  d.opts.HomeDir,
+		RunCmdFn: d.opts.RunCaptureCmdFn,
+		EmitResultFn: func(res agents.AuthPresetResultFrame) {
+			d.mu.Lock()
+			d.enqueueLocked(agents.NodeFrame{
+				Type:             "cli_auth_preset_result",
+				AuthPresetResult: &res,
+			})
+			d.mu.Unlock()
+		},
+	})
+}
+
+func detectLocalNebulaVersion(parentCtx context.Context) string {
+	ctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, paths.InstalledNebulaPath(), "-version").Output()
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
+	return strings.TrimPrefix(line, "Version: ")
 }
 
 func apiToNodeWSURL(rawAPI string) (string, error) {
@@ -276,9 +315,20 @@ func (d *Daemon) Run(ctx context.Context) error {
 	var bgWG sync.WaitGroup
 	defer bgWG.Wait()
 	defer d.stopAllPermDebounceTimers()
+	defer func() {
+		if d.rexTunnels != nil {
+			d.rexTunnels.CloseAll()
+		}
+		if d.authPresets != nil {
+			d.authPresets.CloseAll(ctx)
+		}
+	}()
 	defer cancelRun()
 
 	bgWG.Go(func() { d.runReconcileLoop(runCtx) })
+	if d.authPresets != nil {
+		bgWG.Go(func() { d.authPresets.RunWatcher(runCtx, 0) })
+	}
 	if !d.opts.DisableStreamTailer {
 		bgWG.Go(func() { d.runStreamTailLoop(runCtx) })
 	}
@@ -314,12 +364,28 @@ func (d *Daemon) Run(ctx context.Context) error {
 func (d *Daemon) browserManager() *BrowserManager {
 	if d.browser == nil {
 		d.browser = NewBrowserManager(BrowserManagerOpts{
-			StateDir: d.opts.StateDir,
-			HomeDir:  d.opts.HomeDir,
-			Stderr:   d.opts.Stderr,
+			StateDir:   d.opts.StateDir,
+			HomeDir:    d.opts.HomeDir,
+			MeshDomain: meshDomainFromAPIURL(d.apiURL),
+			Stderr:     d.opts.Stderr,
 		})
 	}
 	return d.browser
+}
+
+func meshDomainFromAPIURL(apiURL string) string {
+	u, err := url.Parse(strings.TrimSpace(apiURL))
+	if err != nil || u.Scheme != "https" {
+		return ""
+	}
+	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	if host == "" || host == "localhost" {
+		return ""
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return ""
+	}
+	return host
 }
 
 func (d *Daemon) runReconcileLoop(ctx context.Context) {
@@ -375,9 +441,12 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 		return err
 	}
 	skillHash, catalogHash := d.currentHelloHashes()
+	_, policyErr := LoadNodePolicy("")
 	hello := agents.NodeHello{
 		Device:            d.device,
 		Version:           version.Version,
+		NebulaVersion:     detectLocalNebulaVersion(ctx),
+		PolicyOK:          policyErr == nil,
 		Commit:            version.Commit,
 		DefaultBackend:    d.opts.DefaultBackend,
 		Providers:         d.probeProviders(),
@@ -469,8 +538,46 @@ func (d *Daemon) dispatchIncomingWSFrame(pingCtx context.Context, gen uint64, fr
 		d.enqueuePeerInbox(frame.PeerInbox)
 	case "sync_nebula":
 		d.handleSyncNebula(frame.SyncNebula)
+	default:
+		d.dispatchRexFrame(pingCtx, frame, connWG)
 	}
 	return nil
+}
+
+func (d *Daemon) dispatchRexFrame(pingCtx context.Context, frame agents.NodeFrame, connWG *sync.WaitGroup) {
+	switch frame.Type {
+	case "rex_lease_open":
+		if frame.RexLeaseOpen != nil && d.rexTunnels != nil {
+			req := *frame.RexLeaseOpen
+			connWG.Go(func() {
+				if err := d.rexTunnels.HandleLeaseOpen(pingCtx, req); err != nil {
+					_, _ = fmt.Fprintf(d.opts.Stderr, "fleet node rex_lease_open %s failed: %v\n", req.LeaseID, err)
+				}
+			})
+		}
+	case "rex_lease_close":
+		if frame.RexLeaseClose != nil && d.rexTunnels != nil {
+			d.rexTunnels.HandleLeaseClose(frame.RexLeaseClose.LeaseID, frame.RexLeaseClose.Reason)
+		}
+	case "cli_auth_preset":
+		if frame.AuthPresetReq != nil && d.authPresets != nil {
+			req := *frame.AuthPresetReq
+			connWG.Go(func() {
+				if err := d.authPresets.HandlePresetReq(pingCtx, req); err != nil {
+					_, _ = fmt.Fprintf(d.opts.Stderr, "fleet node cli_auth_preset %s failed: %v\n", req.ID, err)
+				}
+			})
+		}
+	case "cli_auth_preset_code":
+		if frame.AuthPresetCode != nil && d.authPresets != nil {
+			req := *frame.AuthPresetCode
+			connWG.Go(func() {
+				if err := d.authPresets.HandlePresetCode(pingCtx, req); err != nil {
+					_, _ = fmt.Fprintf(d.opts.Stderr, "fleet node cli_auth_preset_code %s failed: %v\n", req.ID, err)
+				}
+			})
+		}
+	}
 }
 
 func writeFrame(conn *ws.WSConn, frame agents.NodeFrame) error {

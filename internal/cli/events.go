@@ -28,9 +28,10 @@ Commands:
   emit             [--type T] [--severity info|warn|error|critical] [--subject SUB] [--channel CH] [--title TITLE] [--summary BODY] [--json]
   inbox-deploy     --domain HOST [--region REGION] [--zone-id Z...] [--stack fleet-inbox] [--token SECRET] [--profile P]
   inbox-policy     [--queue-arn ARN] [--stack fleet-inbox] [--region REGION] [--profile P]
-  inbox-configure  [--queue-url URL] [--region REGION] [--aws-access-key-op-ref op://...] [--aws-secret-key-op-ref op://...] [--slack-secret-op-ref op://...] [--generic-secret-op-ref op://...] [--enable|--disable]
-  inbox-status     [--json]
-  inbox-template   (print embedded AWS CloudFormation template)
+  inbox-configure     [--queue-url URL] [--region REGION] [--aws-access-key-op-ref op://...] [--aws-secret-key-op-ref op://...] [--slack-secret-op-ref op://...] [--generic-secret-op-ref op://...] [--enable|--disable]
+  inbox-sync-secrets  [--stack fleet-inbox] [--region REGION] [--profile P] [--api URL] [--source NAME=op://... ...] [--op-token-path PATH]
+  inbox-status        [--json]
+  inbox-template      (print embedded AWS CloudFormation template)
 `
 }
 
@@ -52,6 +53,8 @@ func cmdEvents(args []string, cio *IO) error {
 			return cmdEventsInboxPolicy(args[1:], cio)
 		case "inbox-configure":
 			return cmdEventsInboxConfigure(args[1:], cio)
+		case "inbox-sync-secrets":
+			return cmdEventsInboxSyncSecrets(args[1:], cio)
 		case "inbox-status":
 			return cmdEventsInboxStatus(args[1:], cio)
 		case "inbox-template":

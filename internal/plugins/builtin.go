@@ -211,7 +211,7 @@ func BuiltinPocketIDManifest(version, appURL string) Manifest {
 		},
 		Edge: &EdgeConfig{
 			Subdomain: "auth",
-			Exposure:  defaultEdgeExposure,
+			Exposure:  EdgeExposureMeshOnly,
 			Auth: &EdgeAuthConfig{
 				Mode: EdgeAuthModeNone,
 			},

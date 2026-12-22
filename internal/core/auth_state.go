@@ -170,18 +170,21 @@ func (f *Fleet) BuildEdgeActiveDevices() (active map[string]tlsdns.EdgeDeviceInf
 	return active, adminIPs, nil
 }
 
-// PopulateSyncAuth attaches core auth JWKS, issuer, and SSH CA public key to SyncResult.
+// PopulateSyncAuth attaches core auth JWKS, issuer, Hub identity pubkey, and SSH CA public key to SyncResult.
 func (f *Fleet) PopulateSyncAuth(res *SyncResult) {
 	if f == nil || res == nil || strings.TrimSpace(f.Root) == "" {
 		return
 	}
-	if cfg, err := auth.LoadConfig(f.Root); err == nil && cfg.Enabled {
-		res.AuthIssuer = cfg.Issuer
-		if _, pub, kErr := auth.LoadIdentityKey(f.Root); kErr == nil {
+	if _, pub, kErr := auth.LoadIdentityKey(f.Root); kErr == nil {
+		res.HubIdentityPub = auth.EncodePublicKeyBase64(pub)
+		if cfg, err := auth.LoadConfig(f.Root); err == nil && cfg.Enabled {
+			res.AuthIssuer = cfg.Issuer
 			if jwks, jErr := auth.BuildJWKS(pub); jErr == nil {
 				res.IdentityJWKS = string(jwks)
 			}
 		}
+	} else if cfg, err := auth.LoadConfig(f.Root); err == nil && cfg.Enabled {
+		res.AuthIssuer = cfg.Issuer
 	}
 	if caPub := auth.LoadSSHCAPub(f.Root); caPub != "" {
 		res.SSHUserCAPub = caPub

@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -268,8 +269,54 @@ func resolveOrGenerateClientKeys(cfgPath string) (privKey, pubKey string, err er
 	return proxy.GenerateKeypair()
 }
 
-func runLightsailStackDeploy(opts lightsailDeployOpts, srvPriv, cliPub string, cio *IO) (map[string]string, error) {
-	tmpPath, cleanupTmpl, err := writeTempFile0600("fleet-lightsail-proxy-*.yaml", infra.LightsailProxyCloudFormationYAML)
+const lightsailWaitNonceToken = "__NONCE__"
+
+func renderLightsailTemplate(nonce string) string {
+	return strings.ReplaceAll(infra.LightsailProxyCloudFormationYAML, lightsailWaitNonceToken, nonce)
+}
+
+func makeLightsailWaitNonce(now time.Time) (string, error) {
+	suffix, err := randomHexToken(4)
+	if err != nil {
+		return "", err
+	}
+	return now.UTC().Format("20060102150405") + suffix, nil
+}
+
+func extractServerPublicKeyOutput(raw, uniqueID string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("ServerPublicKey output is empty")
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var dataMap map[string]string
+		if err := json.Unmarshal([]byte(trimmed), &dataMap); err != nil {
+			return "", fmt.Errorf("parse WaitCondition ServerPublicKey JSON: %w", err)
+		}
+		if uniqueID != "" {
+			if val := strings.TrimSpace(dataMap[uniqueID]); val != "" {
+				return val, nil
+			}
+		}
+		if len(dataMap) == 1 {
+			for _, v := range dataMap {
+				if val := strings.TrimSpace(v); val != "" {
+					return val, nil
+				}
+			}
+		}
+		return "", fmt.Errorf("WaitCondition ServerPublicKey JSON missing key for %q", uniqueID)
+	}
+	return trimmed, nil
+}
+
+func runLightsailStackDeploy(opts lightsailDeployOpts, cliPub string, cio *IO) (map[string]string, error) {
+	nonce, err := makeLightsailWaitNonce(time.Now())
+	if err != nil {
+		return nil, err
+	}
+	rendered := renderLightsailTemplate(nonce)
+	tmpPath, cleanupTmpl, err := writeTempFile0600("fleet-lightsail-proxy-*.yaml", rendered)
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +331,6 @@ func runLightsailStackDeploy(opts lightsailDeployOpts, srvPriv, cliPub string, c
 		{ParameterKey: "BundleId", ParameterValue: opts.BundleID},
 		{ParameterKey: "NebulaPort", ParameterValue: strconv.Itoa(opts.Port)},
 		{ParameterKey: "WireGuardPort", ParameterValue: strconv.Itoa(opts.WGPort)},
-		{ParameterKey: "ServerPrivateKey", ParameterValue: srvPriv},
 		{ParameterKey: "ClientPublicKey", ParameterValue: cliPub},
 		{ParameterKey: "PerIPRateLimit", ParameterValue: strconv.Itoa(opts.PerIPRate)},
 		{ParameterKey: "GlobalRateLimit", ParameterValue: strconv.Itoa(opts.GlobalRate)},
@@ -367,14 +413,15 @@ func deployLightsailProxy(opts lightsailDeployOpts, cio *IO) (proxy.Config, stri
 	if err != nil {
 		return proxy.Config{}, "", err
 	}
-	srvPriv, srvPub, err := proxy.GenerateKeypair()
+
+	outputs, err := runLightsailStackDeploy(opts, cliPub, cio)
 	if err != nil {
 		return proxy.Config{}, "", err
 	}
-
-	outputs, err := runLightsailStackDeploy(opts, srvPriv, cliPub, cio)
+	instName := cmp.Or(strings.TrimSpace(opts.InstanceName), opts.StackName)
+	srvPub, err := extractServerPublicKeyOutput(outputs["ServerPublicKey"], instName)
 	if err != nil {
-		return proxy.Config{}, "", err
+		return proxy.Config{}, "", fmt.Errorf("stack %q did not output valid ServerPublicKey: %w", opts.StackName, err)
 	}
 	staticIP := strings.TrimSpace(outputs["StaticIp"])
 	endpoint := strings.TrimSpace(outputs["WireGuardEndpoint"])

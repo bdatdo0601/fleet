@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -413,5 +414,119 @@ func TestServerRecoverApproveSecurityChecks(t *testing.T) {
 		Passphrase: testPass,
 	}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("expected 403 for revoked device recovery, got %v", err)
+	}
+}
+
+func TestHardeningCertRenewAndWatchAssistantAllowlist(t *testing.T) {
+	t.Parallel()
+	f, srv, tmp := setupTestServer(t)
+	f.EdgeToken = "edge-tok-test"
+
+	// 1. POST /v1/settings/hardening toggles flags and returns updated state.
+	var hardenResp struct {
+		OK             bool `json:"ok"`
+		TLSEnforced    bool `json:"tls_enforced"`
+		SSHVNCDisabled bool `json:"ssh_vnc_disabled"`
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/settings/hardening", map[string]bool{
+		"tls_enforced":     true,
+		"ssh_vnc_disabled": true,
+	}, 5*time.Second, nil, &hardenResp); err != nil {
+		t.Fatalf("POST /v1/settings/hardening: %v", err)
+	}
+	if !hardenResp.OK || !hardenResp.TLSEnforced || !hardenResp.SSHVNCDisabled {
+		t.Fatalf("unexpected hardening response: %+v", hardenResp)
+	}
+
+	// 2. POST /v1/cert/renew is registered as a sensitive CLI admin mutation and renews active device.
+	req := httptest.NewRequest(http.MethodPost, "/v1/cert/renew", nil)
+	if !isSensitiveCLIAdminMutation(req) {
+		t.Fatal("expected POST /v1/cert/renew to require CLI admin session when enabled")
+	}
+	_, mac := approveTestDevice(t, f, tmp, "renew-mac", "mac", "managed")
+	var renewed core.ApproveResult
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/cert/renew", core.RenewCertOpts{
+		Name:       mac.Name,
+		Passphrase: testPass,
+	}, 5*time.Second, nil, &renewed); err != nil {
+		t.Fatalf("POST /v1/cert/renew: %v", err)
+	}
+	if renewed.Name != mac.Name || renewed.IP != mac.IP || renewed.Cert == "" {
+		t.Fatalf("unexpected renew response: %+v", renewed)
+	}
+
+	// 3. mobile-watch allowlist on assistant proxy routes.
+	_, watchDev := approveTestDevice(t, f, tmp, "apple-watch", "mobile", "mobile-watch")
+	stubBridge := &AssistantBridge{Fleet: f}
+	authMux := http.NewServeMux()
+	registerAssistantProxyRoutes(authMux, stubBridge, func(adminOnly bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if adminOnly && !core.IsAdmin(watchDev) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+				return
+			}
+			if err := fn(w, r, watchDev); err != nil {
+				handleError(w, r, err, true)
+			}
+		}
+	})
+	// Allowed watch paths pass the RBAC check (503 from nil proxy, not 403).
+	for _, p := range []string{"/v1/assistant/voice", "/v1/assistant/voice/start", "/v1/assistant/approvals", "/v1/assistant/approvals/123", "/v1/assistant/tts"} {
+		rr := httptest.NewRecorder()
+		authMux.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, p, nil))
+		if rr.Code == http.StatusForbidden {
+			t.Fatalf("expected mobile-watch allowed past RBAC on %s, got 403", p)
+		}
+	}
+	// Disallowed watch paths return 403.
+	for _, p := range []string{"/v1/assistant/chat", "/v1/assistant/memory", "/v1/assistant/op-token", "/v1/assistant/approvals/123/decide"} {
+		rr := httptest.NewRecorder()
+		authMux.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, p, nil))
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected mobile-watch 403 on %s, got %d", p, rr.Code)
+		}
+	}
+
+	// 4. cli-session/start rejects managed and mobile-watch devices with 403.
+	f.IdentifyOverride = func(string) *registry.Device { return watchDev }
+	edgeHeaders := map[string]string{
+		tlsdns.HeaderEdgeToken: f.EdgeToken,
+		tlsdns.HeaderClientIP:  watchDev.IP,
+		"X-Forwarded-Proto":    "https",
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/auth/cli-session/start", map[string]int{"ttl_minutes": 10}, 5*time.Second, edgeHeaders, nil); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for mobile-watch on /v1/auth/cli-session/start, got %v", err)
+	}
+}
+
+func TestStrictLoopbackRequiresEdgeToken(t *testing.T) {
+	t.Parallel()
+	f, srv, _ := setupTestServer(t)
+	f.EdgeToken = "strict-edge-tok"
+
+	// 1. Pre-isolation mode (default): legacy direct loopback remains allowed for Stage 4A rollout.
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/overview", nil, 5*time.Second, nil, nil); err != nil {
+		t.Fatalf("expected pre-isolation loopback GET /v1/overview to succeed, got %v", err)
+	}
+
+	// 2. Isolated mode (StrictLoopbackEdgeToken / loopback_edge_token_only=true): bare loopback returns 403.
+	if err := f.SetLoopbackEdgeTokenOnly(true); err != nil {
+		t.Fatal(err)
+	}
+	if !f.StrictLoopbackEdgeTokenEnabled() {
+		t.Fatal("expected StrictLoopbackEdgeTokenEnabled() true after setting loopback_edge_token_only=true")
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/overview", nil, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for direct loopback without edge token in strict mode, got %v", err)
+	}
+
+	// 3. Loopback carrying valid X-Fleet-Edge-Token + X-Fleet-Client-IP succeeds.
+	edgeHeaders := map[string]string{
+		tlsdns.HeaderEdgeToken: f.EdgeToken,
+		tlsdns.HeaderClientIP:  "127.0.0.1",
+		"X-Forwarded-Proto":    "https",
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/overview", nil, 5*time.Second, edgeHeaders, nil); err != nil {
+		t.Fatalf("expected edge-token loopback GET /v1/overview to succeed in strict mode, got %v", err)
 	}
 }

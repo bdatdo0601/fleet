@@ -1,5 +1,5 @@
 // oxlint-disable landmines/colocated-tests -- test targets src/views/DevicesView.svelte
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -32,6 +32,7 @@ describe('DevicesView', () => {
   it('renders device tags and updates tags via SetTagsModal', async () => {
     testServer.use(
       http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: [] })),
       http.get('/v1/devices', () =>
         HttpResponse.json({
           ca_id: 'ca-test',
@@ -87,6 +88,7 @@ describe('DevicesView', () => {
 
     testServer.use(
       http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: [] })),
       http.get('/v1/devices', () => {
         deviceLoads += 1;
 
@@ -125,5 +127,257 @@ describe('DevicesView', () => {
     expect(deviceLoads).toBeGreaterThan(initialLoads);
     expect(screen.queryByText('Loading devices…')).toBeNull();
     expect(within(table).getByText('laptop').closest('tr')).toBe(rowBefore);
+  });
+
+  it('unlocks Rex via trust breakdown modal and locks an active lease', async () => {
+    let activeLeases: {
+      id: string;
+      caller_device: string;
+      caller_ip: string;
+      caller_sub: string;
+      target_device: string;
+      auth_mode: string;
+      trust_score: number;
+      trust_tier: string;
+      trust_factors: string[];
+      created_at: string;
+      expires_at: string;
+      idle_timeout_sec: number;
+      last_activity_at: string;
+    }[] = [];
+
+    let deletePath = '';
+
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          ca_id: 'ca-test',
+          devices: [
+            {
+              name: 'studio',
+              ip: '10.213.0.3',
+              kind: 'mac',
+              group: 'workstation',
+              profile: 'personal',
+              tags: ['desk'],
+              last_seen: '2026-12-09T05:00:00Z',
+              not_after: '2030-01-01T00:00:00Z',
+              client_version: 'go/1234567',
+              nebula_version: '1.9.5',
+            },
+          ],
+        })
+      ),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: activeLeases })),
+      http.get('/v1/rex/trust', ({ request }) => {
+        const url = new URL(request.url);
+        expect(url.searchParams.get('target')).toBe('studio');
+
+        return HttpResponse.json({
+          score: 95,
+          tier: 'trusted_workday',
+          allowed: true,
+          max_ttl_minutes: 480,
+          idle_timeout_minutes: 60,
+          factors: [
+            { label: 'Passkey auth fresh (< 12h)', points: 45, source: 'oidc' },
+            { label: 'Managed workstation cert', points: 30, source: 'nebula' },
+            { label: 'Known home network', points: 20, source: 'network' },
+          ],
+        });
+      }),
+      http.post('/v1/rex/leases', async ({ request }) => {
+        const body = await request.json();
+        expect(body).toEqual({ target: 'studio', ttl_minutes: 480 });
+
+        const lease = {
+          id: 'lease-42',
+          caller_device: 'laptop',
+          caller_ip: '10.213.0.2',
+          caller_sub: 'owner',
+          target_device: 'studio',
+          auth_mode: 'passkey',
+          trust_score: 95,
+          trust_tier: 'trusted_workday',
+          trust_factors: ['Passkey auth fresh (< 12h)'],
+          created_at: '2026-12-22T01:00:00Z',
+          expires_at: '2026-12-22T09:00:00Z',
+          idle_timeout_sec: 3600,
+          last_activity_at: '2026-12-22T01:00:00Z',
+        };
+
+        activeLeases = [lease];
+
+        return HttpResponse.json({
+          lease,
+          rex_url: 'https://studio.fleet.example.com/rex?lease=lease-42',
+        });
+      }),
+      http.delete('/v1/rex/leases/:id', ({ params }) => {
+        deletePath = String(params.id);
+        activeLeases = [];
+
+        return HttpResponse.json({ ok: true });
+      })
+    );
+
+    window.location.hash = '#devices';
+    await appStore.refresh();
+
+    render(DevicesView);
+    render(ModalHost);
+    render(ToastContainer);
+
+    const table = await screen.findByRole('table');
+    expect(within(table).getByText('nebula 1.9.5')).toBeTruthy();
+
+    await fireEvent.click(within(table).getByRole('button', { name: 'Unlock Rex' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText('95')).toBeTruthy();
+    expect(within(dialog).getByText('Trusted Workday')).toBeTruthy();
+    expect(within(dialog).getByText('Passkey auth fresh (< 12h)')).toBeTruthy();
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Unlock Rex' }));
+
+    expect(
+      await within(dialog).findByText('https://studio.fleet.example.com/rex?lease=lease-42')
+    ).toBeTruthy();
+    expect(within(dialog).getByRole('button', { name: 'Copy URL' })).toBeTruthy();
+    expect(within(dialog).getByRole('link', { name: 'Open Rex' })).toBeTruthy();
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Done' }));
+
+    const lockBtn = await within(table).findByRole('button', { name: 'Lock Rex' });
+    expect(within(table).getByText('rex unlocked')).toBeTruthy();
+
+    await fireEvent.click(lockBtn);
+
+    await waitFor(() => {
+      expect(deletePath).toBe('lease-42');
+    });
+  });
+
+  it('renews a device certificate via POST /v1/cert/renew without revoking old cert', async () => {
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: [] })),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          ca_id: 'ca-test',
+          devices: [
+            {
+              name: 'laptop',
+              ip: '10.213.0.2',
+              kind: 'mac',
+              group: 'workstation',
+              profile: 'personal',
+              tags: [],
+              last_seen: '2026-12-09T05:00:00Z',
+              not_after: '2030-01-01T00:00:00Z',
+              client_version: 'go/1234567',
+            },
+          ],
+        })
+      )
+    );
+
+    const renewReq = mockPostJson('/v1/cert/renew', {
+      name: 'laptop',
+      ip: '10.213.0.2',
+      kind: 'mac',
+      group: 'workstation',
+      not_after: '2031-01-01T00:00:00Z',
+    });
+
+    window.location.hash = '#devices';
+    await appStore.refresh();
+
+    render(DevicesView);
+    render(ModalHost);
+    render(ToastContainer);
+
+    const table = await screen.findByRole('table');
+    await fireEvent.click(within(table).getByRole('button', { name: 'Renew Cert' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/without blocklisting/i)).toBeTruthy();
+
+    const groupSelect = within(dialog).getByLabelText<HTMLSelectElement>(/^Group$/i);
+    const options = Array.from(groupSelect.options).map((o) => o.value);
+    expect(options).toEqual(['workstation', 'mobile-admin', 'mobile-watch', 'admin', 'managed']);
+    expect(groupSelect.value).toBe('workstation');
+
+    const hoursInput = within(dialog).getByLabelText<HTMLInputElement>(/Lifetime \(hours/i);
+    await fireEvent.input(hoursInput, { target: { value: '720' } });
+
+    const passInput = within(dialog).getByLabelText<HTMLInputElement>(/CA Passphrase/i);
+    await fireEvent.input(passInput, { target: { value: 'secret-ca-pass' } });
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Renew Certificate' }));
+
+    const sent = await renewReq;
+    expect(sent).toEqual({
+      name: 'laptop',
+      group: 'workstation',
+      passphrase: 'secret-ca-pass',
+      hours: 720,
+    });
+  });
+
+  it('shows fresh Passkey notice and disables unlock when trust is denied', async () => {
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: [] })),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          ca_id: 'ca-test',
+          devices: [
+            {
+              name: 'office',
+              ip: '10.213.0.4',
+              kind: 'mac',
+              group: 'workstation',
+              profile: 'work',
+              tags: [],
+              last_seen: '2026-12-09T05:00:00Z',
+              not_after: '2030-01-01T00:00:00Z',
+              client_version: 'go/1234567',
+            },
+          ],
+        })
+      ),
+      http.get('/v1/rex/trust', () =>
+        HttpResponse.json({
+          score: 25,
+          tier: 'denied',
+          allowed: false,
+          max_ttl_minutes: 0,
+          idle_timeout_minutes: 0,
+          require_prompt_login: true,
+          factors: [{ label: 'Stale Passkey session', points: -30, source: 'oidc' }],
+          reasons: ['Fresh Passkey verification required'],
+        })
+      )
+    );
+
+    window.location.hash = '#devices';
+    await appStore.refresh();
+
+    render(DevicesView);
+    render(ModalHost);
+
+    const table = await screen.findByRole('table');
+    await fireEvent.click(within(table).getByRole('button', { name: 'Unlock Rex' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText('Denied')).toBeTruthy();
+
+    const loginLink = within(dialog).getByRole('link', { name: 'Confirm with Passkey' });
+    expect(loginLink.getAttribute('href')).toContain('/_fleet/auth/login?prompt=login&return_to=');
+
+    const unlockBtn = within(dialog).getByRole('button', { name: 'Unlock Rex' });
+    expect(unlockBtn.hasAttribute('disabled')).toBe(true);
   });
 });

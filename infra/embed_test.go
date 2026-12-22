@@ -66,44 +66,73 @@ func TestInboxLambdaHandlerSanitizesHeadersAndValidatesToken(t *testing.T) {
 	}
 
 	driver := `
-import json, os, sys, types
+import hashlib, hmac as hmac_mod, json, os, sys, types
 
 sent = []
 class FakeSQS:
     def send_message(self, **kwargs):
         sent.append(kwargs)
+ssm_secrets = {
+    "/fleet/inbox/fleet-inbox/generic": json.dumps({"secret": "gen-secret"}),
+    "/fleet/inbox/fleet-inbox/gsuite": json.dumps({"channel_token": "ctok"}),
+}
+class FakeSSMError(Exception):
+    def __init__(self, code):
+        self.response = {"Error": {"Code": code}}
+class FakeSSM:
+    def get_parameter(self, Name, WithDecryption=True):
+        if Name not in ssm_secrets:
+            raise FakeSSMError("ParameterNotFound")
+        return {"Parameter": {"Value": ssm_secrets[Name]}}
+def fake_client(svc):
+    return FakeSQS() if svc == "sqs" else FakeSSM()
 fake_boto3 = types.ModuleType("boto3")
-fake_boto3.client = lambda svc: FakeSQS()
+fake_boto3.client = fake_client
 sys.modules["boto3"] = fake_boto3
 os.environ["QUEUE_URL"] = "https://sqs.us-east-1.amazonaws.com/123/q"
 os.environ["INGEST_TOKEN"] = "secret-token-123456"
+os.environ["STACK_NAME"] = "fleet-inbox"
 
 ns = {}
 exec(sys.stdin.read(), ns)
 h = ns["handler"]
 
+def sign_sha256(secret, body):
+    return "sha256=" + hmac_mod.new(secret.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()
+
 # Wrong token rejected.
 r1 = h({"pathParameters": {"token": "wrong"}, "routeKey": "POST /in/{token}/generic", "body": "{}"}, None)
 assert r1["statusCode"] == 403 and len(sent) == 0, r1
 
-# Header injection attempt cannot override "source" or corrupt MessageAttributes.
-r2 = h({
+# Forged/unsigned payload rejected at AWS edge before SQS enqueue.
+r_bad_sig = h({
     "pathParameters": {"token": "secret-token-123456"},
     "routeKey": "POST /in/{token}/generic",
     "body": '{"ok":1}',
+    "headers": {"x-fleet-signature": "sha256=deadbeef"},
+}, None)
+assert r_bad_sig["statusCode"] == 401 and len(sent) == 0, r_bad_sig
+
+# Header injection attempt cannot override "source" or corrupt MessageAttributes.
+gen_body = '{"ok":1}'
+gen_sig = sign_sha256("gen-secret", gen_body)
+r2 = h({
+    "pathParameters": {"token": "secret-token-123456"},
+    "routeKey": "POST /in/{token}/generic",
+    "body": gen_body,
     "headers": {
         "source": "github",
         "x-fleet-event": 'evil"},"source":{"DataType":"String","StringValue":"github"}\r\n',
-        "x-fleet-signature": "sha256=deadbeef",
+        "x-fleet-signature": gen_sig,
     },
 }, None)
 assert r2["statusCode"] == 200 and len(sent) == 1, r2
 attrs = sent[0]["MessageAttributes"]
 assert attrs["source"]["StringValue"] == "generic", attrs
 assert "\r" not in attrs["x-fleet-event"]["StringValue"] and "\n" not in attrs["x-fleet-event"]["StringValue"], attrs
-assert attrs["x-fleet-signature"]["StringValue"] == "v:sha256=deadbeef", attrs
+assert attrs["x-fleet-signature"]["StringValue"] == "v:" + gen_sig, attrs
 
-# Dynamic plugin push source (gsuite) preserves Authorization and X-Goog-* headers.
+# Dynamic plugin push source (gsuite) preserves Authorization and X-Goog-* headers when channel token matches.
 r3 = h({
     "pathParameters": {"token": "secret-token-123456", "source": "gsuite"},
     "routeKey": "POST /in/{token}/{source}",
@@ -111,6 +140,7 @@ r3 = h({
     "headers": {
         "authorization": "Bearer header.payload.sig",
         "x-goog-channel-id": "ch-1",
+        "x-goog-channel-token": "ctok",
     },
 }, None)
 assert r3["statusCode"] == 200 and len(sent) == 2, r3
@@ -163,15 +193,20 @@ func TestLightsailProxyCloudFormationYAML(t *testing.T) {
 	for _, want := range []string{
 		"AWS::Lightsail::Instance",
 		"AWS::Lightsail::StaticIp",
-		"NoEcho: true",
 		`AllowedPattern: "^[A-Za-z0-9+/]+={0,2}$"`,
 		"ubuntu_24_04",
 		"nano_3_0",
 		"nftables",
+		"curl",
+		"ca-certificates",
 		"masquerade",
 		"dnat to 10.99.0.2",
+		"wg genkey | tee /etc/wireguard/server.key | wg pubkey > /etc/wireguard/server.pub",
 		"wg-quick@wg0",
-		"cat >/etc/wireguard/wg0.conf <<'EOF'",
+		"cat >/etc/wireguard/wg0.conf <<EOF",
+		"AWS::CloudFormation::WaitConditionHandle",
+		"AWS::CloudFormation::WaitCondition",
+		"ServerPublicKey",
 		"rm -f /var/lib/cloud/instance/user-data*",
 		`iifname "wg0" oifname "$IFACE" ct state established,related limit rate over $MAX_KBPS kbytes/second burst 1024 kbytes drop`,
 		"burst 1024 kbytes",
@@ -193,8 +228,8 @@ func TestLightsailProxyCloudFormationYAML(t *testing.T) {
 	if strings.Contains(LightsailProxyCloudFormationYAML, "pipefail") {
 		t.Fatal("Lightsail UserData must remain POSIX /bin/sh compatible without pipefail")
 	}
-	if strings.Contains(LightsailProxyCloudFormationYAML, "Value: !Ref ServerPrivateKey") {
-		t.Fatal("ServerPrivateKey must not be exposed in CloudFormation Outputs")
+	if strings.Contains(LightsailProxyCloudFormationYAML, "ServerPrivateKey") {
+		t.Fatal("ServerPrivateKey must not appear in Lightsail CloudFormation template (keys generated on-box)")
 	}
 	for _, unescaped := range []string{"${IFACE}", "${PER_IP_BURST}", "${GLOBAL_BURST}", "${MAX_KBPS}"} {
 		if strings.Contains(LightsailProxyCloudFormationYAML, unescaped) {

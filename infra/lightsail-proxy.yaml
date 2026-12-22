@@ -31,14 +31,6 @@ Parameters:
     MinValue: 1
     MaxValue: 65535
     Description: WireGuard UDP listen port for the home lighthouse tunnel.
-  ServerPrivateKey:
-    Type: String
-    NoEcho: true
-    MinLength: 40
-    MaxLength: 48
-    AllowedPattern: "^[A-Za-z0-9+/]+={0,2}$"
-    ConstraintDescription: Must be a valid base64-encoded WireGuard X25519 key.
-    Description: WireGuard server X25519 private key (base64).
   ClientPublicKey:
     Type: String
     MinLength: 40
@@ -122,7 +114,7 @@ Resources:
         export DEBIAN_FRONTEND=noninteractive
 
         apt-get update -y
-        apt-get install -y --no-install-recommends wireguard-tools nftables
+        apt-get install -y --no-install-recommends wireguard-tools nftables curl ca-certificates
 
         echo "nf_conntrack" >/etc/modules-load.d/nf_conntrack.conf
         modprobe nf_conntrack || true
@@ -140,11 +132,16 @@ Resources:
 
         umask 077
         mkdir -p /etc/wireguard
-        cat >/etc/wireguard/wg0.conf <<'EOF'
+        wg genkey | tee /etc/wireguard/server.key | wg pubkey > /etc/wireguard/server.pub
+        SERVER_PRIVATE_KEY=$(cat /etc/wireguard/server.key)
+        SERVER_PUBLIC_KEY=$(cat /etc/wireguard/server.pub)
+        chmod 600 /etc/wireguard/server.key
+        chmod 644 /etc/wireguard/server.pub
+        cat >/etc/wireguard/wg0.conf <<EOF
         [Interface]
         Address = 10.99.0.1/24
         ListenPort = ${WireGuardPort}
-        PrivateKey = ${ServerPrivateKey}
+        PrivateKey = $SERVER_PRIVATE_KEY
         MTU = 1420
 
         [Peer]
@@ -216,7 +213,21 @@ Resources:
         systemctl restart nftables
         systemctl enable wg-quick@wg0
         systemctl restart wg-quick@wg0
+        WAIT_HANDLE_URL='${ProxyWaitHandle__NONCE__}'
+        SIGNAL_BODY=$(printf '{"Status":"SUCCESS","Reason":"WireGuard ready","UniqueId":"%s","Data":"%s"}' "${InstanceName}" "$SERVER_PUBLIC_KEY")
+        curl -fsSL --retry 5 --retry-delay 2 -X PUT -H 'Content-Type:' --data-binary "$SIGNAL_BODY" "$WAIT_HANDLE_URL"
         chmod 600 /var/log/cloud-init.log /var/log/cloud-init-output.log 2>/dev/null || true
+
+  ProxyWaitHandle__NONCE__:
+    Type: AWS::CloudFormation::WaitConditionHandle
+
+  ProxyWaitCondition__NONCE__:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: ProxyInstance
+    Properties:
+      Handle: !Ref ProxyWaitHandle__NONCE__
+      Timeout: "600"
+      Count: 1
 
   ProxyStaticIp:
     Type: AWS::Lightsail::StaticIp
@@ -240,3 +251,6 @@ Outputs:
   NebulaPort:
     Description: Public Nebula UDP port proxied to the home lighthouse
     Value: !Ref NebulaPort
+  ServerPublicKey:
+    Description: On-box generated WireGuard server X25519 public key (non-secret)
+    Value: !GetAtt ProxyWaitCondition__NONCE__.Data
