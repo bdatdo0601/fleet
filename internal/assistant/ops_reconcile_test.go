@@ -3,6 +3,8 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -323,5 +325,179 @@ func TestOpsReconcileDirectFollowUpClearsNeedsUserAndDigest(t *testing.T) {
 	}
 	if inbox, _ := eng.store.ListInbox("queued", 10); len(inbox) != 0 {
 		t.Fatalf("expected 0 inbox wakeups for idle->working transition, got %+v", inbox)
+	}
+}
+
+func TestInfraDeviceDisconnectReconnectResolvesBriefingAndRefreshesPrompt(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	ch, err := eng.store.GetChannel("general")
+	if err != nil || ch == nil {
+		t.Fatalf("expected #general channel: %v", err)
+	}
+
+	// Verify degraded and recovered events share canonical trace_key "device:mbp" and extract narrow key.
+	degradedEv := events.Event{
+		ID: 701, Type: "infra.device_degraded", Severity: "warn", Source: "sync",
+		Actor: "mbp", Subject: "device:mbp", Title: "mbp degraded: node_disconnected",
+		Summary: "node_disconnected: fleet-node is running locally but disconnected from lighthouse WebSocket",
+		Payload: map[string]any{"device": "mbp", "status": "degraded"},
+	}
+	recoveredEv := events.Event{
+		ID: 702, Type: "infra.device_recovered", Severity: "info", Source: "sync",
+		Actor: "mbp", Subject: "device:mbp", Title: "mbp health recovered",
+		Summary: "All previously degraded features on mbp are now healthy.",
+		Payload: map[string]any{"device": "mbp"},
+	}
+	if tk := deriveEventTraceKey(degradedEv); tk != "device:mbp" {
+		t.Fatalf("expected degraded trace_key device:mbp, got %q", tk)
+	}
+	if tk := deriveEventTraceKey(recoveredEv); tk != "device:mbp" {
+		t.Fatalf("expected recovered trace_key device:mbp, got %q", tk)
+	}
+	if keys := ExtractEventNarrowKeys(degradedEv); len(keys) == 0 || keys[0].Key != "device:mbp" {
+		t.Fatalf("expected narrow key device:mbp extracted, got %+v", keys)
+	}
+
+	// 1. Open watching Briefing item + [incident] track + stale Verified facts (no opt-in rules).
+	staleFact := "fleet-node process still up locally on mbp; only the lighthouse WebSocket link dropped"
+	brief, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID: "br-mbp-disc", ChannelID: "general", TraceKey: "device:mbp",
+		Category: "infra", Subject: "device:mbp", Severity: "warn",
+		State: BriefingStateWatching, Urgency: "action",
+		Headline: "mbp disconnected from lighthouse",
+		Facts:    []string{staleFact},
+		Trusted:  true,
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.UpsertBriefingTrack(BriefingTrack{
+		ID: "trk-mbp-inc", BriefingID: brief.ID, TraceKey: "device:mbp",
+		Kind: "incident", Label: "mbp degraded: node_disconnected",
+		Status: TrackStatusWaiting, StatusLine: "Node disconnected", Trusted: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = eng.store.UpsertBriefingKeys(brief.ID, "trk-mbp-inc", ExtractEventNarrowKeys(degradedEv))
+
+	// Open a linked topic so briefing_seed is written to assistant_messages.
+	openRes, err := eng.ExecuteDigestActionWithOptions(t.Context(), brief.ID, DigestActionOptions{
+		Action: "open_thread", ChannelID: "general",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	topicID, _ := openRes["topic_id"].(string)
+	if topicID == "" {
+		t.Fatalf("expected topic_id from open_thread, got %+v", openRes)
+	}
+	msgsBefore, _ := eng.store.ListTopicContextMessages("general", ch.ContextEpoch, topicID, 10)
+	if len(msgsBefore) == 0 || !strings.Contains(msgsBefore[0].Content, staleFact) {
+		t.Fatalf("expected initial briefing_seed to contain Verified fact, got %+v", msgsBefore)
+	}
+
+	// 2. Simulate reconnect event (with empty assistant_triage_rules).
+	eng.HandleBusEvent(t.Context(), recoveredEv)
+
+	gotBrief, err := eng.store.GetBriefingItem(brief.ID)
+	if err != nil || gotBrief == nil {
+		t.Fatalf("GetBriefingItem failed: %v", err)
+	}
+	if gotBrief.State != BriefingStateResolved {
+		t.Fatalf("expected briefing resolved on infra.device_recovered, got state=%q (%+v)", gotBrief.State, gotBrief)
+	}
+	if len(gotBrief.Tracks) != 1 || gotBrief.Tracks[0].Status != TrackStatusDone {
+		t.Fatalf("expected [incident] track status=done, got %+v", gotBrief.Tracks)
+	}
+	if cnt := eng.store.CountActiveBriefingItems(""); cnt != 0 {
+		t.Fatalf("expected 0 active briefing items after reconnect, got %d", cnt)
+	}
+	gotTop, _ := eng.store.GetTopic(topicID)
+	if gotTop == nil || gotTop.Status != TopicStatusDone {
+		t.Fatalf("expected linked topic closed on reconnect resolution, got %+v", gotTop)
+	}
+
+	// 3. Verify stored briefing_seed and prompt assembly do NOT inject stale "Verified facts".
+	msgsAfter, _ := eng.store.ListTopicContextMessages("general", ch.ContextEpoch, topicID, 10)
+	if len(msgsAfter) == 0 || strings.Contains(msgsAfter[0].Content, staleFact) || strings.Contains(msgsAfter[0].Content, "**Verified facts:**") {
+		t.Fatalf("expected stored briefing_seed refreshed without stale Verified facts, got %+v", msgsAfter)
+	}
+	if !strings.Contains(msgsAfter[0].Content, "**State:** resolved") || !strings.Contains(msgsAfter[0].Content, "— done") {
+		t.Fatalf("expected refreshed briefing_seed to show resolved state and done track, got:\n%s", msgsAfter[0].Content)
+	}
+	tail, _, err := eng.loadTurnTail(*ch, "chat", turnOptions{TopicID: topicID}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	promptMsgs := eng.prepareTurnMessages(t.Context(), cfg, *ch, tail, "chat", "is mbp back?", turnOptions{
+		TopicID:      topicID,
+		InboxPayload: map[string]any{"triage_seed_digest_id": brief.ID},
+	})
+	var combined strings.Builder
+	for _, m := range promptMsgs {
+		_, _ = fmt.Fprint(&combined, m.Content)
+	}
+	fullPrompt := combined.String()
+	if strings.Contains(fullPrompt, staleFact) || strings.Contains(fullPrompt, "Active Live Briefing items:") || strings.Contains(fullPrompt, "Matched Briefing Item Context") {
+		t.Fatalf("expected prompt assembly free of stale Verified facts and closed briefing context, got:\n%s", fullPrompt)
+	}
+
+	// 4. Legacy trace_key ("infra.device_degraded:device:mbp") also resolves cleanly on reconnect.
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID: "br-mbp-legacy", ChannelID: "general", TraceKey: "infra.device_degraded:device:mbp",
+		Category: "infra", Subject: "device:mbp", Severity: "warn",
+		State: BriefingStateWatching, Urgency: "action", Headline: "mbp degraded legacy",
+		Facts: []string{staleFact}, Trusted: true,
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 703, Type: "infra.device_recovered", Severity: "info", Source: "sync",
+		Actor: "mbp", Subject: "device:mbp", Title: "mbp health recovered",
+	})
+	gotLegacy, _ := eng.store.GetBriefingItem("br-mbp-legacy")
+	if gotLegacy == nil || gotLegacy.State != BriefingStateResolved {
+		t.Fatalf("expected legacy-trace briefing resolved on reconnect, got %+v", gotLegacy)
+	}
+
+	// 5. Multi-track briefing with another open PR track updates only the incident track without resolving the whole briefing.
+	if _, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID: "br-mbp-multi", ChannelID: "general", TraceKey: "gh:pr:org/repo#99",
+		Category: "github", Subject: "device:mbp", Severity: "warn",
+		State: BriefingStateActive, Urgency: "action", Headline: "PR #99 + mbp incident",
+		Facts: []string{staleFact}, Trusted: true,
+	}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = eng.store.UpsertBriefingTrack(BriefingTrack{
+		ID: "trk-pr-open", BriefingID: "br-mbp-multi", TraceKey: "gh:pr:org/repo#99",
+		Kind: "pr", Label: "PR #99", Status: TrackStatusActive, Trusted: true,
+	})
+	_, _ = eng.store.UpsertBriefingTrack(BriefingTrack{
+		ID: "trk-mbp-inc-2", BriefingID: "br-mbp-multi", TraceKey: "device:mbp",
+		Kind: "incident", Label: "mbp degraded: node_disconnected", Status: TrackStatusWaiting, Trusted: true,
+	})
+	eng.HandleBusEvent(t.Context(), events.Event{
+		ID: 704, Type: "infra.device_recovered", Severity: "info", Source: "sync",
+		Actor: "mbp", Subject: "device:mbp", Title: "mbp health recovered",
+	})
+	gotMulti, _ := eng.store.GetBriefingItem("br-mbp-multi")
+	if gotMulti == nil || !isLiveBriefingState(gotMulti.State) {
+		t.Fatalf("expected multi-track briefing with open PR track to stay live, got %+v", gotMulti)
+	}
+	for _, tr := range gotMulti.Tracks {
+		if tr.ID == "trk-mbp-inc-2" && tr.Status != TrackStatusDone {
+			t.Fatalf("expected incident track marked done on multi-track briefing, got %+v", tr)
+		}
+		if tr.ID == "trk-pr-open" && tr.Status != TrackStatusActive {
+			t.Fatalf("expected open PR track to remain active, got %+v", tr)
+		}
+	}
+	for _, f := range gotMulti.Facts {
+		if f == staleFact {
+			t.Fatalf("expected stale incident fact replaced on multi-track briefing, got %+v", gotMulti.Facts)
+		}
 	}
 }

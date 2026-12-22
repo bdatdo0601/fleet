@@ -33,10 +33,14 @@ type DigestActionOptions struct {
 
 func buildBriefingSeedMessage(item *BriefingItem) string {
 	var b strings.Builder
+	live := isLiveBriefingState(item.State)
 	fmt.Fprintf(&b, "### Briefing Item: %s\n", cmp.Or(item.Headline, item.Subject, item.ID))
 	fmt.Fprintf(&b, "- **Category:** %s | **Severity:** %s | **State:** %s\n", item.Category, item.Severity, item.State)
 	if item.Subject != "" {
 		fmt.Fprintf(&b, "- **Subject:** `%s`\n", item.Subject)
+	}
+	if !live && (item.ResolutionReason != "" || item.ResolvedBy != "") {
+		fmt.Fprintf(&b, "- **Resolution:** %s (%s)\n", cmp.Or(item.ResolutionReason, item.State), cmp.Or(item.ResolvedBy, "system"))
 	}
 	if item.Summary != "" {
 		fmt.Fprintf(&b, "\n%s\n", item.Summary)
@@ -51,19 +55,19 @@ func buildBriefingSeedMessage(item *BriefingItem) string {
 			b.WriteString(line + "\n")
 		}
 	}
-	if len(item.Facts) > 0 {
+	if live && len(item.Facts) > 0 {
 		b.WriteString("\n**Verified facts:**\n")
 		for _, f := range item.Facts {
 			fmt.Fprintf(&b, "- %s\n", f)
 		}
 	}
-	if len(item.OpenLoops) > 0 {
+	if live && len(item.OpenLoops) > 0 {
 		b.WriteString("\n**Open loops:**\n")
 		for _, ol := range item.OpenLoops {
 			fmt.Fprintf(&b, "- [%s] %s\n", ol.Owner, ol.Ask)
 		}
 	}
-	if item.SuggestedAction != "" {
+	if live && item.SuggestedAction != "" {
 		fmt.Fprintf(&b, "\n**Suggested action:** %s\n", item.SuggestedAction)
 	}
 	if !item.Trusted {
@@ -92,6 +96,7 @@ func (e *Engine) seedBriefingContextOnTopic(ch Channel, topicID string, item *Br
 		Role:         "assistant",
 		Content:      buildBriefingSeedMessage(item),
 		Source:       "briefing_seed",
+		ExternalID:   "briefing:" + item.ID,
 	})
 	return err
 }
@@ -188,6 +193,11 @@ func (e *Engine) execBriefingDone(ctx context.Context, item *BriefingItem, chID,
 		ChannelID:  chID,
 		CreatedAt:  nowISO,
 	})
+	e.markBriefingTracksDone(updated.ID, "", reason, nowISO)
+	if fresh, fErr := e.store.GetBriefingItem(updated.ID); fErr == nil && fresh != nil {
+		updated = *fresh
+	}
+	e.refreshBriefingSeedMessages(updated.ID)
 	e.closeLinkedTopicsForBriefing(ctx, updated.ID)
 	e.publishEvent(StreamEvent{Type: "session_owners_updated", Data: map[string]any{"action": "briefing_closed", "briefing_id": updated.ID}})
 	e.signalReceiptKeys(receiptKey("briefing", updated.ID))
@@ -269,6 +279,7 @@ func (e *Engine) execBriefingAddRule(ctx context.Context, item *BriefingItem, op
 		ChannelID:  updated.ChannelID,
 		CreatedAt:  nowISO,
 	})
+	e.refreshBriefingSeedMessages(updated.ID)
 	e.closeLinkedTopicsForBriefing(ctx, updated.ID)
 	e.publishEvent(StreamEvent{Type: "session_owners_updated", Data: map[string]any{"action": "briefing_closed", "briefing_id": updated.ID}})
 	e.publishEvent(StreamEvent{Type: "triage_rules_updated", Data: map[string]any{"action": "created", "rule": rule}})

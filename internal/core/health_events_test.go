@@ -82,4 +82,41 @@ func TestPublishDeviceHealthDedupeAndRecovery(t *testing.T) {
 	if len(degradedEvs) != 2 {
 		t.Fatalf("expected 2 infra.device_degraded events after auto-repair incident, got %d", len(degradedEvs))
 	}
+
+	// 5. Rapid disconnect -> reconnect within the same 5-minute window must still emit infra.device_recovered.
+	if _, err := f.Agents.UpsertDeviceHealth(agents.DeviceHealthReport{
+		Device: "mbp",
+		Issues: []agents.HealthIssue{{
+			Code:     "node_disconnected",
+			Severity: "warn",
+			Feature:  "node",
+			Summary:  "fleet-node is running locally but disconnected from lighthouse WebSocket",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := f.Agents.ClearDeviceHealthIssues("mbp", "node_disconnected"); err != nil || !changed {
+		t.Fatalf("expected ClearDeviceHealthIssues to clear node_disconnected, changed=%v err=%v", changed, err)
+	}
+	if _, err := f.Agents.UpsertDeviceHealth(agents.DeviceHealthReport{
+		Device: "mbp",
+		Issues: []agents.HealthIssue{{
+			Code:     "node_disconnected",
+			Severity: "warn",
+			Feature:  "node",
+			Summary:  "fleet-node is running locally but disconnected from lighthouse WebSocket",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := f.Agents.ClearDeviceHealthIssues("mbp", "node_disconnected"); err != nil || !changed {
+		t.Fatalf("expected second ClearDeviceHealthIssues to clear node_disconnected, changed=%v err=%v", changed, err)
+	}
+	mbpRecs, err := f.Events.List(events.Filter{TypePrefix: "infra.device_recovered", Subject: "device:mbp", Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mbpRecs) != 2 {
+		t.Fatalf("expected 2 infra.device_recovered events for mbp across rapid reconnects, got %d (%+v)", len(mbpRecs), mbpRecs)
+	}
 }

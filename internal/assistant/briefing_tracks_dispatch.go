@@ -61,6 +61,17 @@ func deriveTrackStatusAndLine(pkt DigestPacket, dec triageDecisionItem, kind str
 			default:
 				status = TrackStatusActive
 			}
+		case kind == "incident":
+			switch {
+			case strings.EqualFold(lastRaw.EventType, "infra.device_recovered"):
+				status = TrackStatusDone
+			case pkt.Severity == "error" || pkt.Severity == "critical":
+				status = TrackStatusFailed
+			case dec.Urgency == "action" || pkt.Severity == "warn":
+				status = TrackStatusWaiting
+			default:
+				status = TrackStatusActive
+			}
 		case dec.Urgency == "action" || pkt.Severity == "warn":
 			status = TrackStatusWaiting
 		default:
@@ -133,8 +144,13 @@ func matchExistingTrackByTrace(targetBefore *BriefingItem, trackTrace string) st
 	if targetBefore == nil {
 		return ""
 	}
+	lowTrace := strings.ToLower(strings.TrimSpace(trackTrace))
 	for _, existing := range targetBefore.Tracks {
 		if strings.EqualFold(existing.TraceKey, trackTrace) {
+			return existing.ID
+		}
+		if existing.Kind == "incident" && strings.HasPrefix(lowTrace, "device:") &&
+			strings.HasSuffix(strings.ToLower(existing.TraceKey), ":"+lowTrace) {
 			return existing.ID
 		}
 	}

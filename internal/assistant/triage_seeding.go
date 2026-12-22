@@ -187,6 +187,7 @@ func (e *Engine) createTopicForMatchedBriefing(
 			LiveStatus: "Opened from chat",
 		}, "", "")
 		_ = e.store.LinkBriefingTopic(matchedItem.ID, created.ID)
+		e.refreshBriefingSeedMessages(matchedItem.ID)
 		return created, true
 	}
 	return Topic{}, false
@@ -198,7 +199,7 @@ func appendBriefingSeedRefContext(refContext string, store *Store, payload map[s
 		return refContext
 	}
 	seedItem, err := store.GetBriefingItem(seedID)
-	if err != nil || seedItem == nil {
+	if err != nil || seedItem == nil || !isLiveBriefingState(seedItem.State) {
 		return refContext
 	}
 	seedBlock := "### Matched Briefing Item Context\n" + buildBriefingSeedMessage(seedItem)

@@ -209,41 +209,210 @@ func (e *Engine) applyAgentTransitionStateForOps(_ context.Context, sid, source,
 	}
 }
 
-func (e *Engine) reconcileOpsTopicOnResolutionEvent(ctx context.Context, ev events.Event) {
+func (e *Engine) reconcileOpsTopicOnResolutionEvent(ctx context.Context, ev events.Event) bool {
 	if e == nil || e.store == nil {
-		return
+		return false
 	}
 	evType := normalizeGitHubEventType(ev.Type)
 	subj := strings.TrimSpace(ev.Subject)
-	if subj == "" {
-		return
+	if subj == "" && evType != "infra.device_recovered" {
+		return false
 	}
 	var provider, note string
+	var lookupSubjs []string
 	switch evType {
 	case "github.ci.succeeded":
 		provider = "github"
 		note = fmt.Sprintf("Auto-resolved: CI passed for `%s`.", subj)
+		lookupSubjs = []string{subj}
 	case "github.pr.merged", "github.pr.closed":
 		provider = "github"
 		note = fmt.Sprintf("Auto-resolved: `%s` (%s).", subj, evType)
+		lookupSubjs = []string{subj}
 	case "github.issue.closed":
 		provider = "github"
 		note = fmt.Sprintf("Auto-resolved: issue `%s` closed.", subj)
+		lookupSubjs = []string{subj}
 	case "infra.device_recovered":
 		provider = "infra"
-		note = fmt.Sprintf("Auto-resolved: `%s` recovered.", subj)
+		dev := extractInfraDeviceName(ev)
+		label := cmp.Or(subj, "device:"+dev)
+		note = fmt.Sprintf("Auto-resolved: `%s` recovered.", label)
+		if subj != "" {
+			lookupSubjs = appendUniqueString(lookupSubjs, subj)
+		}
+		if dev != "" {
+			lookupSubjs = appendUniqueString(lookupSubjs, "device:"+dev)
+			lookupSubjs = appendUniqueString(lookupSubjs, dev)
+		}
 	default:
-		return
+		return false
 	}
-	matches, err := e.store.FindOngoingTopicsByBinding(provider, subj)
-	if err != nil || len(matches) == 0 {
-		return
-	}
-	for _, top := range matches {
-		if top.Status == TopicStatusOngoing {
-			e.resolveOpsTopic(ctx, top, true, note)
+	seenTopics := make(map[string]bool)
+	for _, ls := range lookupSubjs {
+		matches, err := e.store.FindOngoingTopicsByBinding(provider, ls)
+		if err != nil {
+			continue
+		}
+		for _, top := range matches {
+			if top.Status == TopicStatusOngoing && !seenTopics[top.ID] {
+				seenTopics[top.ID] = true
+				e.resolveOpsTopic(ctx, top, true, note)
+			}
 		}
 	}
+	if evType == "infra.device_recovered" {
+		return e.resolveInfraDeviceBriefings(ctx, ev) > 0
+	}
+	return false
+}
+
+func infraDeviceMatchKeys(ev events.Event) map[string]bool {
+	keys := make(map[string]bool)
+	add := func(raw string) {
+		if clean := strings.ToLower(strings.TrimSpace(raw)); clean != "" {
+			keys[clean] = true
+		}
+	}
+	add(ev.Subject)
+	if dev := extractInfraDeviceName(ev); dev != "" {
+		add(dev)
+		add("device:" + dev)
+		add("node:" + dev)
+		add("infra.device_degraded:device:" + dev)
+	}
+	return keys
+}
+
+func briefingMatchesInfraDevice(b BriefingItem, matchKeys map[string]bool) bool {
+	if len(matchKeys) == 0 {
+		return false
+	}
+	isInfra := strings.EqualFold(b.Category, "infra") ||
+		strings.HasPrefix(strings.ToLower(b.Subject), "device:") ||
+		strings.HasPrefix(strings.ToLower(b.TraceKey), "device:") ||
+		strings.HasPrefix(strings.ToLower(b.TraceKey), "infra.device_degraded:")
+	if !isInfra {
+		return false
+	}
+	if matchKeys[strings.ToLower(strings.TrimSpace(b.TraceKey))] ||
+		matchKeys[strings.ToLower(strings.TrimSpace(b.Subject))] {
+		return true
+	}
+	for _, ek := range b.EntityKeys {
+		if matchKeys[strings.ToLower(strings.TrimSpace(ek))] {
+			return true
+		}
+	}
+	for _, tr := range b.Tracks {
+		if matchKeys[strings.ToLower(strings.TrimSpace(tr.TraceKey))] {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) resolveInfraDeviceBriefings(ctx context.Context, ev events.Event) int {
+	if e == nil || e.store == nil {
+		return 0
+	}
+	matchKeys := infraDeviceMatchKeys(ev)
+	if len(matchKeys) == 0 {
+		return 0
+	}
+	items, err := e.store.ListLiveBriefingItems("")
+	if err != nil || len(items) == 0 {
+		return 0
+	}
+	dev := extractInfraDeviceName(ev)
+	label := cmp.Or(dev, strings.TrimSpace(ev.Subject), "device")
+	statusLine := truncateText(cmp.Or(strings.TrimSpace(ev.Title), fmt.Sprintf("%s health recovered", label)), 160)
+	reason := cmp.Or(strings.TrimSpace(ev.Summary), strings.TrimSpace(ev.Title), fmt.Sprintf("Device %s health recovered.", label))
+	nowISO := formatTimerUTC(e.nowUTC())
+
+	resolvedCount := 0
+	for _, b := range items {
+		if !briefingMatchesInfraDevice(b, matchKeys) {
+			continue
+		}
+		hasOpenOtherTrack := false
+		for _, tr := range b.Tracks {
+			isTargetTrack := tr.Kind == "incident" || matchKeys[strings.ToLower(strings.TrimSpace(tr.TraceKey))]
+			if isTargetTrack {
+				if tr.Status != TrackStatusDone {
+					_, _ = e.store.UpsertBriefingTrack(BriefingTrack{
+						ID:         tr.ID,
+						BriefingID: b.ID,
+						TraceKey:   tr.TraceKey,
+						Kind:       tr.Kind,
+						Label:      tr.Label,
+						Status:     TrackStatusDone,
+						StatusLine: statusLine,
+						SessionID:  tr.SessionID,
+						Repo:       tr.Repo,
+						Branch:     tr.Branch,
+						Trusted:    tr.Trusted,
+						UpdatedAt:  nowISO,
+					})
+				}
+				continue
+			}
+			if tr.Status != TrackStatusDone && tr.Status != TrackStatusFailed {
+				hasOpenOtherTrack = true
+			}
+		}
+		if hasOpenOtherTrack {
+			if updated, uErr := e.store.UpdateBriefingFromTriage(b.ID, BriefingUpdatePatch{
+				ChannelID:    b.ChannelID,
+				LiveStatus:   statusLine,
+				Facts:        []string{statusLine},
+				ReplaceFacts: true,
+			}, "", ""); uErr == nil {
+				if fresh, fErr := e.store.GetBriefingItem(updated.ID); fErr == nil && fresh != nil {
+					updated = *fresh
+				}
+				e.refreshBriefingSeedMessages(updated.ID)
+				e.publishEvent(StreamEvent{
+					Type: "briefing_updated",
+					Data: map[string]any{"action": "updated", "id": updated.ID, "item": updated},
+				})
+			}
+			continue
+		}
+		resolved, rErr := e.store.ResolveBriefingItem(b.ID, BriefingStateResolved, "infra_recovered", reason, "")
+		if rErr != nil {
+			continue
+		}
+		if fresh, fErr := e.store.GetBriefingItem(resolved.ID); fErr == nil && fresh != nil {
+			resolved = *fresh
+		}
+		resolvedCount++
+		e.closeLinkedTopicsForBriefing(ctx, resolved.ID)
+		e.refreshBriefingSeedMessages(resolved.ID)
+		_, _ = e.store.RecordEventDecision(EventDecision{
+			RawEventID:   ev.ID,
+			BriefingID:   resolved.ID,
+			Stage:        DecisionStageTriage,
+			Outcome:      TriageOutcomeResolvedBriefing,
+			ActorType:    ActorTypeSystem,
+			ActorID:      "infra_recovered",
+			Reason:       reason,
+			TrustVerdict: TrustVerdictTrusted,
+			ChannelID:    resolved.ChannelID,
+			CreatedAt:    nowISO,
+		})
+		e.signalReceiptKeys(receiptKey("briefing", resolved.ID))
+		e.publishEvent(StreamEvent{Type: "session_owners_updated", Data: map[string]any{"action": "briefing_closed", "briefing_id": resolved.ID}})
+		e.publishEvent(StreamEvent{
+			Type: "briefing_updated",
+			Data: map[string]any{"action": "resolved", "id": resolved.ID, "item": resolved},
+		})
+		e.publishEvent(StreamEvent{
+			Type: "attention_updated",
+			Data: map[string]any{"kind": "briefing", "id": resolved.ID, "action": "infra_recovered"},
+		})
+	}
+	return resolvedCount
 }
 
 func (e *Engine) handleAgentTransitionResolution(ctx context.Context, ev events.Event) {

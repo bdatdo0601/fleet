@@ -80,4 +80,29 @@ func TestDeviceHealthPersistenceAndCallbacks(t *testing.T) {
 	if len(nodes) != 1 || nodes[0].HealthStatus != "degraded" || len(nodes[0].HealthIssues) != 1 {
 		t.Fatalf("expected ListNodes to include device health, got %+v", nodes)
 	}
+
+	// 3. Clearing node_disconnected while another issue remains keeps degraded without that issue.
+	if _, err := hub.UpsertDeviceHealth(DeviceHealthReport{
+		Device: "laptop",
+		Issues: []HealthIssue{
+			{Code: "node_disconnected", Severity: "warn", Feature: "node", Summary: "ws offline"},
+			{Code: "missing_agentapi", Severity: "warn", Feature: "providers", Summary: "missing agentapi"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	saved, changed, err := hub.ClearDeviceHealthIssues("laptop", "node_disconnected")
+	if err != nil || !changed || saved.Status != "degraded" || len(saved.Issues) != 1 || saved.Issues[0].Code != "missing_agentapi" {
+		t.Fatalf("expected partial clear to preserve missing_agentapi, got changed=%v saved=%+v err=%v", changed, saved, err)
+	}
+
+	// 4. Clearing the remaining issue transitions status to ok and triggers onHealth.
+	callsBefore := len(calls)
+	saved, changed, err = hub.ClearDeviceHealthIssues("laptop", "missing_agentapi")
+	if err != nil || !changed || saved.Status != "ok" || len(saved.Issues) != 0 {
+		t.Fatalf("expected full clear to transition to ok, got changed=%v saved=%+v err=%v", changed, saved, err)
+	}
+	if len(calls) != callsBefore+1 || calls[len(calls)-1].prev == nil || calls[len(calls)-1].prev.Status != "degraded" || calls[len(calls)-1].cur.Status != "ok" {
+		t.Fatalf("expected onHealth transition degraded->ok, got %+v", calls[len(calls)-1])
+	}
 }

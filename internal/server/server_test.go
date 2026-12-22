@@ -1349,3 +1349,83 @@ func TestNodeWSFailClosedNonHelloPongRevokeAndShutdown(t *testing.T) {
 		t.Fatal("wsWG did not drain active hijacked WS handlers on server shutdown")
 	}
 }
+
+func TestNodeWSReconnectClearsNodeDisconnectedHealthAndEmitsRecovered(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	pubFile := filepath.Join(tmp, "lighthouse.pub")
+	if err := pki.Keygen(filepath.Join(tmp, "lighthouse.key"), pubFile); err != nil {
+		t.Fatal(err)
+	}
+	lhPub, err := os.ReadFile(pubFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := core.Initialize(core.InitOpts{
+		Root:             filepath.Join(tmp, "state"),
+		Host:             "home.example.com",
+		Port:             443,
+		LanIP:            "192.168.1.50",
+		Passphrase:       testPass,
+		LighthousePubkey: string(lhPub),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	mbp := &registry.Device{Name: "mbp", IP: "10.213.0.2", Kind: "mac", Grp: "managed"}
+	f.IdentifyOverride = func(string) *registry.Device { return mbp }
+
+	if _, err := f.Agents.UpsertDeviceHealth(agents.DeviceHealthReport{
+		Device: "mbp",
+		Issues: []agents.HealthIssue{{
+			Code:     "node_disconnected",
+			Severity: "warn",
+			Feature:  "node",
+			Summary:  "fleet-node is running locally but disconnected from lighthouse WebSocket",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	route := makeAuthRoute(f, true, nil)
+	var wsWG sync.WaitGroup
+	registerNodeWSRouteWithConfig(mux, f, nil, route, nodeWSConfig{
+		maxPreHello:     4,
+		preHelloTimeout: time.Second,
+		pingInterval:    5 * time.Second,
+		pongTimeout:     time.Second,
+		wsWG:            &wsWG,
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/node/ws"
+	conn, err := ws.DialWS(t.Context(), wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial node ws: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	helloRaw, _ := json.Marshal(agents.NodeFrame{
+		Type:  "hello",
+		Hello: &agents.NodeHello{Device: "mbp", Version: "1.0"},
+	})
+	if err := conn.WriteText(helloRaw); err != nil {
+		t.Fatal(err)
+	}
+	_ = readWSFrameMatching(t, conn, func(fr agents.NodeFrame) bool { return fr.Type == "welcome" })
+
+	rep, err := f.Agents.GetDeviceHealth("mbp")
+	if err != nil || rep == nil || rep.Status != "ok" || len(rep.Issues) != 0 {
+		t.Fatalf("expected mbp device_health cleared to ok on WS hello, got %+v err=%v", rep, err)
+	}
+	recEvs, err := f.Events.List(events.Filter{TypePrefix: "infra.device_recovered", Subject: "device:mbp", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recEvs) != 1 || recEvs[0].Actor != "mbp" {
+		t.Fatalf("expected 1 infra.device_recovered event for mbp on WS reconnect, got %+v", recEvs)
+	}
+}
