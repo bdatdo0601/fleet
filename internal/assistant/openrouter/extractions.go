@@ -130,12 +130,16 @@ func (c *Client) ExtractFields(ctx context.Context, cfg Config, state any, field
 	if strings.TrimSpace(cfg.APIKey) == "" || model == "" || strings.EqualFold(model, "off") {
 		return nil, errors.New("extraction model not configured")
 	}
-	timeout := cfg.ExtractionTimeout
-	if timeout <= 0 {
-		timeout = defaultDecisionTimeout
+	eCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := cfg.ExtractionTimeout
+		if timeout <= 0 {
+			timeout = defaultExtractionTimeout
+		}
+		var cancel context.CancelFunc
+		eCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
-	eCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 
 	rec := buildCallBase(ctx, "extraction", telemetry.InferProviderName(cfg.BaseURL, false, ""), model, false, "foreground", "extractions", "extractions.extract")
 	if err := ValidateExtractionFields(fields); err != nil {
