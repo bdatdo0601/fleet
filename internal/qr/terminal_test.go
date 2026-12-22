@@ -1,6 +1,8 @@
 package qr
 
 import (
+	"bytes"
+	"encoding/base64"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -54,5 +56,32 @@ func TestRenderTerminalEmpty(t *testing.T) {
 	}
 	if _, err := RenderTerminal("   \n\t ", true); err == nil {
 		t.Fatal("expected error on whitespace-only content")
+	}
+}
+
+func TestRenderPNGDataURI(t *testing.T) {
+	if _, err := RenderPNGDataURI("", 256); err == nil {
+		t.Fatal("expected error on empty content")
+	}
+	if _, err := RenderPNGDataURI("   \n\t ", 0); err == nil {
+		t.Fatal("expected error on whitespace-only content")
+	}
+
+	pem := "-----BEGIN NEBULA CERTIFICATE-----\nCmAKB3Bob25lLTEK\n-----END NEBULA CERTIFICATE-----"
+	uri, err := RenderPNGDataURI(pem, 0)
+	if err != nil {
+		t.Fatalf("RenderPNGDataURI failed: %v", err)
+	}
+	const prefix = "data:image/png;base64,"
+	if !strings.HasPrefix(uri, prefix) {
+		t.Fatalf("expected prefix %q, got %q", prefix, uri[:min(len(uri), 40)])
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(uri, prefix))
+	if err != nil {
+		t.Fatalf("decode base64 png: %v", err)
+	}
+	pngHeader := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	if !bytes.HasPrefix(raw, pngHeader) {
+		t.Fatalf("decoded bytes do not start with PNG header: %x", raw[:min(len(raw), 16)])
 	}
 }

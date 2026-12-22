@@ -233,6 +233,70 @@ func TestApproveMobilePasteAndQR(t *testing.T) {
 	}
 }
 
+func TestSetAndCertRenewMobileQR(t *testing.T) {
+	_, _, tmp := setupCLIServer(t)
+
+	pubFile := filepath.Join(tmp, "phone.pub")
+	if err := pki.Keygen(filepath.Join(tmp, "phone.key"), pubFile); err != nil {
+		t.Fatal(err)
+	}
+	pubPEM, err := os.ReadFile(pubFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var outApprove, errApprove bytes.Buffer
+	rc := Run([]string{"approve-mobile", "phone"}, &IO{
+		Stdin:         strings.NewReader(string(pubPEM)),
+		Stdout:        &outApprove,
+		Stderr:        &errApprove,
+		ConfirmFn:     func(string) error { return nil },
+		AskPassphrase: func(bool) (string, error) { return testPass, nil },
+	})
+	if rc != 0 {
+		t.Fatalf("approve-mobile phone failed rc=%d out=%s err=%s", rc, outApprove.String(), errApprove.String())
+	}
+
+	runCmd := func(args ...string) string {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := Run(args, &IO{
+			Stdin:         strings.NewReader(""),
+			Stdout:        &out,
+			Stderr:        &errBuf,
+			AskPassphrase: func(bool) (string, error) { return testPass, nil },
+		})
+		if code != 0 {
+			t.Fatalf("%v failed rc=%d out=%s err=%s", args, code, out.String(), errBuf.String())
+		}
+		return out.String()
+	}
+
+	renewQR := runCmd("cert", "renew", "phone", "--group", "mobile-admin", "--qr")
+	for _, want := range []string{"--- Certificate QR", "--- CA QR", "█", "remains valid until expiry"} {
+		if !strings.Contains(renewQR, want) {
+			t.Fatalf("cert renew --qr missing %q:\n%s", want, renewQR)
+		}
+	}
+
+	setQR := runCmd("set", "phone", "--group", "mobile-admin", "--qr")
+	for _, want := range []string{"--- Certificate QR", "--- CA QR", "█"} {
+		if !strings.Contains(setQR, want) {
+			t.Fatalf("set --qr missing %q:\n%s", want, setQR)
+		}
+	}
+
+	renewPlain := runCmd("cert", "renew", "phone", "--group", "mobile-admin")
+	if strings.Contains(renewPlain, "Certificate QR") || strings.Contains(renewPlain, "█") {
+		t.Fatalf("cert renew without --qr should not print QR:\n%s", renewPlain)
+	}
+
+	setPlain := runCmd("set", "phone", "--group", "mobile-admin")
+	if strings.Contains(setPlain, "Certificate QR") || strings.Contains(setPlain, "█") {
+		t.Fatalf("set without --qr should not print QR:\n%s", setPlain)
+	}
+}
+
 func TestApproveMobileInvalidFlagCombinations(t *testing.T) {
 	cases := []struct {
 		name string

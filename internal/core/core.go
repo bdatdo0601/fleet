@@ -89,6 +89,8 @@ type ApproveResult struct {
 	API           string          `json:"api,omitempty"`
 	ResponseBlock string          `json:"response_block,omitempty"`
 	Lighthouse    *LighthouseInfo `json:"lighthouse,omitempty"`
+	CertQRDataURI string          `json:"cert_qr_data_uri,omitempty"`
+	CAQRDataURI   string          `json:"ca_qr_data_uri,omitempty"`
 }
 
 // CAInfo holds metadata about the fleet's Certificate Authority.

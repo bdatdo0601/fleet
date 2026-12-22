@@ -26,6 +26,8 @@ export interface MobileApprovalResponse {
   not_after?: string;
   cert?: string;
   ca?: string;
+  cert_qr_data_uri?: string;
+  ca_qr_data_uri?: string;
   lighthouse?: {
     ip?: string;
     address?: string;

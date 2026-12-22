@@ -57,6 +57,41 @@ func TestApproveMobilePopulatesLighthouseDNSAndBlocklist(t *testing.T) {
 	if !slices.Equal(res.Lighthouse.Blocklist, bl) {
 		t.Fatalf("expected Blocklist=%v, got %v", bl, res.Lighthouse.Blocklist)
 	}
+	if !strings.HasPrefix(res.CertQRDataURI, "data:image/png;base64,") {
+		t.Fatalf("expected mobile CertQRDataURI png data uri, got %q", res.CertQRDataURI)
+	}
+	if !strings.HasPrefix(res.CAQRDataURI, "data:image/png;base64,") {
+		t.Fatalf("expected mobile CAQRDataURI png data uri, got %q", res.CAQRDataURI)
+	}
+
+	renewed, err := f.RenewCert(RenewCertOpts{
+		Name:       "phone",
+		Group:      "mobile-admin",
+		Passphrase: testPassphrase,
+	})
+	if err != nil {
+		t.Fatalf("RenewCert mobile failed: %v", err)
+	}
+	if !strings.HasPrefix(renewed.CertQRDataURI, "data:image/png;base64,") {
+		t.Fatalf("expected renewed mobile CertQRDataURI png data uri, got %q", renewed.CertQRDataURI)
+	}
+	if !strings.HasPrefix(renewed.CAQRDataURI, "data:image/png;base64,") {
+		t.Fatalf("expected renewed mobile CAQRDataURI png data uri, got %q", renewed.CAQRDataURI)
+	}
+
+	macRes, err := f.Approve(ApproveOpts{
+		Name:       "laptop-qr-check",
+		Pubkey:     laptopPub,
+		Kind:       "mac",
+		Group:      "workstation",
+		Passphrase: testPassphrase,
+	})
+	if err != nil {
+		t.Fatalf("Approve mac failed: %v", err)
+	}
+	if macRes.CertQRDataURI != "" || macRes.CAQRDataURI != "" {
+		t.Fatalf("expected empty QR data URIs for mac, got cert=%q ca=%q", macRes.CertQRDataURI, macRes.CAQRDataURI)
+	}
 }
 
 func TestMobileTemplate(t *testing.T) {

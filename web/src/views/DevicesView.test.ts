@@ -443,4 +443,80 @@ describe('DevicesView', () => {
       expect(screen.queryByText('rex unlocked')).toBeNull();
     });
   });
+
+  it('renders mobile certificate and CA QR codes after renewing a mobile device', async () => {
+    const certQR =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+    const caQR =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: [] })),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          ca_id: 'ca-test',
+          devices: [
+            {
+              name: 'phone',
+              ip: '10.213.0.3',
+              kind: 'mobile',
+              group: 'admin',
+              profile: 'personal',
+              tags: [],
+              last_seen: '2026-12-09T05:00:00Z',
+              not_after: '2027-11-10T00:00:00Z',
+              client_version: '-',
+            },
+          ],
+        })
+      )
+    );
+
+    const renewReq = mockPostJson('/v1/cert/renew', {
+      name: 'phone',
+      ip: '10.213.0.3',
+      kind: 'mobile',
+      group: 'mobile-admin',
+      not_after: '2027-12-22T00:00:00Z',
+      cert: '-----BEGIN NEBULA CERTIFICATE-----\nCERT\n-----END NEBULA CERTIFICATE-----',
+      ca: '-----BEGIN NEBULA CERTIFICATE-----\nCA\n-----END NEBULA CERTIFICATE-----',
+      cert_qr_data_uri: certQR,
+      ca_qr_data_uri: caQR,
+      lighthouse: { ip: '10.213.0.1', address: 'home.example.com:443' },
+    });
+
+    window.location.hash = '#devices';
+    await appStore.refresh();
+
+    render(DevicesView);
+    render(ModalHost);
+    render(ToastContainer);
+
+    const table = await screen.findByRole('table');
+    await fireEvent.click(within(table).getByRole('button', { name: 'Renew Cert' }));
+
+    const dialog = await screen.findByRole('dialog');
+    const groupSelect = within(dialog).getByLabelText<HTMLSelectElement>(/^Group$/i);
+    await fireEvent.change(groupSelect, { target: { value: 'mobile-admin' } });
+
+    const passInput = within(dialog).getByLabelText<HTMLInputElement>(/CA Passphrase/i);
+    await fireEvent.input(passInput, { target: { value: 'secret-ca-pass' } });
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Renew Certificate' }));
+
+    const sent = await renewReq;
+    expect(sent).toEqual({
+      name: 'phone',
+      group: 'mobile-admin',
+      passphrase: 'secret-ca-pass',
+    });
+
+    const certImg = await within(dialog).findByAltText('Nebula certificate QR code for phone');
+    expect(certImg.getAttribute('src')).toBe(certQR);
+
+    const caImg = within(dialog).getByAltText('Nebula CA QR code for phone');
+    expect(caImg.getAttribute('src')).toBe(caQR);
+  });
 });

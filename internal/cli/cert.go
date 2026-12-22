@@ -31,12 +31,13 @@ func cmdCertRenew(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("cert renew", flag.ContinueOnError)
 	group := fs.String("group", "", "optional group override")
 	hours := fs.Int("hours", 0, "optional certificate lifetime in hours")
+	showQR := fs.Bool("qr", false, "render scannable terminal QR codes for mobile certificate and CA")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet cert renew <device> [--group G] [--hours N]")
+		return fmt.Errorf("usage: fleet cert renew <device> [--group G] [--hours N] [--qr]")
 	}
 	devName := strings.TrimSpace(pos[0])
 	if grp := strings.TrimSpace(*group); grp != "" && !paths.ValidGroup(grp) {
@@ -55,6 +56,11 @@ func cmdCertRenew(args []string, cio *IO) error {
 	var resp core.ApproveResult
 	if err := withPassphrase(cio, "/v1/cert/renew", payload, &resp); err != nil {
 		return err
+	}
+	if resp.Kind == "mobile" {
+		printMobile(cio, resp, *showQR)
+		cio.info("scan or paste the new certificate in Mobile Nebula; the previous certificate remains valid until expiry")
+		return nil
 	}
 	cio.printf("renewed %s (%s, group=%s, expires=%s)\n", resp.Name, resp.IP, resp.Group, resp.NotAfter)
 	return nil
