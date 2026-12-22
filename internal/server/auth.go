@@ -73,6 +73,7 @@ func isSensitiveCLIAdminMutation(r *http.Request) bool {
 	switch {
 	case p == "/v1/approve" && r.Method == http.MethodPost,
 		p == "/v1/revoke" && r.Method == http.MethodPost,
+		p == "/v1/cert/renew" && r.Method == http.MethodPost,
 		p == "/v1/set-group" && r.Method == http.MethodPost,
 		p == "/v1/set-profile" && r.Method == http.MethodPost,
 		p == "/v1/set-tags" && r.Method == http.MethodPost,
@@ -121,6 +122,15 @@ func checkCLIAdminSession(r *http.Request, fleet *core.Fleet, caller *registry.D
 	return 0, "", true
 }
 
+func requireHumanAdminEligible(fn func(http.ResponseWriter, *http.Request, *registry.Device) error) func(http.ResponseWriter, *http.Request, *registry.Device) error {
+	return func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
+		if !core.IsHumanAdminEligible(caller) {
+			return &core.FleetError{Msg: "device is not eligible for human admin login", Status: http.StatusForbidden}
+		}
+		return fn(w, r, caller)
+	}
+}
+
 func registerAuthRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
@@ -131,10 +141,10 @@ func registerAuthRoutes(
 	mux.HandleFunc("GET /v1/auth/status", route(false, handleAuthStatus(fleet)))
 	mux.HandleFunc("PUT /v1/auth/config", route(true, handlePutAuthConfig(fleet)))
 	mux.HandleFunc("POST /v1/auth/cli-session", route(true, handlePostCLISession(fleet)))
-	mux.HandleFunc("POST /v1/auth/cli-session/start", route(true, handleStartCLISession(fleet, cliLoginStore)))
-	mux.HandleFunc("POST /v1/auth/cli-session/poll", route(true, handlePollCLISession(fleet, cliLoginStore)))
-	mux.HandleFunc("GET /auth/cli-approve", route(true, handleCLIApprovePage(fleet, cliLoginStore)))
-	mux.HandleFunc("POST /auth/cli-approve", route(true, handleCLIApproveSubmit(fleet, cliLoginStore)))
+	mux.HandleFunc("POST /v1/auth/cli-session/start", route(false, requireHumanAdminEligible(handleStartCLISession(fleet, cliLoginStore))))
+	mux.HandleFunc("POST /v1/auth/cli-session/poll", route(false, requireHumanAdminEligible(handlePollCLISession(fleet, cliLoginStore))))
+	mux.HandleFunc("GET /auth/cli-approve", route(false, requireHumanAdminEligible(handleCLIApprovePage(fleet, cliLoginStore))))
+	mux.HandleFunc("POST /auth/cli-approve", route(false, requireHumanAdminEligible(handleCLIApproveSubmit(fleet, cliLoginStore))))
 	mux.HandleFunc("POST /v1/auth/ssh-cert", route(true, handlePostSSHCert(fleet)))
 	mux.HandleFunc("POST /v1/recover/approve", route(true, handlePostRecoverApprove(fleet)))
 	registerEdgeStateRoutes(mux, fleet, route)
@@ -175,7 +185,7 @@ func effectiveAuthConfigForOverview(p plugins.InstalledPlugin) *plugins.EdgeAuth
 	}
 	switch strings.ToLower(strings.TrimSpace(p.Manifest.Name)) {
 	case plugins.PocketIDPluginName:
-		return &plugins.EdgeAuthConfig{Mode: plugins.EdgeAuthModeNone, CookieScope: plugins.EdgeCookieScopeParent}
+		return &plugins.EdgeAuthConfig{Mode: plugins.EdgeAuthModeNone, CookieScope: plugins.EdgeCookieScopeHost}
 	case plugins.ObservabilityPluginName:
 		if edge := plugins.BuiltinObservabilityManifest("").Edge; edge != nil {
 			return edge.Auth
@@ -185,7 +195,7 @@ func effectiveAuthConfigForOverview(p plugins.InstalledPlugin) *plugins.EdgeAuth
 			return edge.Auth
 		}
 	}
-	return &plugins.EdgeAuthConfig{Mode: plugins.EdgeAuthModeSSO, CookieScope: plugins.EdgeCookieScopeParent}
+	return &plugins.EdgeAuthConfig{Mode: plugins.EdgeAuthModeSSO, CookieScope: plugins.EdgeCookieScopeHost}
 }
 
 func buildAuthPluginOverviews(stateDir, meshDomain, issuer string) []authPluginOverview {
@@ -203,10 +213,10 @@ func buildAuthPluginOverviews(stateDir, meshDomain, issuer string) []authPluginO
 			continue
 		}
 		sub := strings.ToLower(strings.TrimSpace(p.Manifest.Edge.Subdomain))
-		exp := cmp.Or(strings.ToLower(strings.TrimSpace(p.Manifest.Edge.Exposure)), "mesh_only")
+		exp := cmp.Or(strings.ToLower(strings.TrimSpace(p.Manifest.Edge.Exposure)), plugins.EdgeExposureAdminOnly)
 		effAuth := effectiveAuthConfigForOverview(p)
 		mode := cmp.Or(strings.ToLower(strings.TrimSpace(effAuth.Mode)), plugins.EdgeAuthModeSSO)
-		scope := cmp.Or(strings.ToLower(strings.TrimSpace(effAuth.CookieScope)), plugins.EdgeCookieScopeParent)
+		scope := cmp.Or(strings.ToLower(strings.TrimSpace(effAuth.CookieScope)), plugins.EdgeCookieScopeHost)
 		fqdn := ""
 		if meshDomain != "" {
 			fqdn = sub + "." + strings.TrimPrefix(strings.ToLower(strings.TrimSpace(meshDomain)), ".")

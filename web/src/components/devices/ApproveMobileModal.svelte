@@ -14,7 +14,7 @@
   let { onDone }: Props = $props();
 
   let name = $state("");
-  let group = $state("admin");
+  let group = $state('mobile-admin');
   let pubkey = $state("");
   let replace = $state(false);
   let passphrase = $state("");
@@ -89,7 +89,7 @@
       bind:replace
       bind:passphrase
       namePlaceholder="e.g. phone"
-      groupOptions={["admin", "managed"]}
+      groupOptions={['mobile-admin', 'mobile-watch', 'admin', 'managed']}
       submitLabel="Approve Mobile"
       {submitting}
       onsubmit={handleSubmit}

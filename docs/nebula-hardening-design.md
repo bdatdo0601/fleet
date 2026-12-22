@@ -49,8 +49,8 @@ flowchart TD
     end
 
     subgraph Lighthouse["Lighthouse Mac (Strict 10.213.0.1 + 127.0.0.1 Only)"]
-        Edge["fleet edge (root): Thin TLS/DNS/Rex Proxy (10.213.0.1:443 & :53)"]
-        Hub["_fleet-hub user: fleet serve (127.0.0.1:7443) + Auth/OIDC/Keys"]
+        Edge["fleet edge (root): Thin TLS/DNS Reverse Proxy (10.213.0.1:443 & :53)"]
+        Hub["_fleet-hub user: fleet serve (127.0.0.1:7443 / hub.sock) + Auth/OIDC/Rex Tunnel"]
         Plugins["_fleet-plugins user: Loopback Plugin Services"]
         Asst["fleet-assistant user: Unprivileged Assistant"]
         LHOwner["Owner user: Desktop / Rex (No Hub Secret Access)"]
@@ -79,9 +79,9 @@ flowchart TD
 ### 2.2 Six Non-Negotiable Invariants
 
 1. **Zero standing peer ports on Nebula:** No Mac accepts inbound TCP `22` (SSH), TCP `5900` (VNC), or exposed Rex TCP ports.
-2. **Exclusive Passkey-gated Rex terminal access:** Every interactive remote terminal flows through `https://rex-<mac>.<domain>` on Fleet Edge → `fleet node` → local-only `rex/server.sock` during an active human lease, with mandatory CSWSH header blocking.
-3. **Strict OS user separation on the lighthouse:** Interactive owner processes, plugins, and `fleet-assistant` cannot read `_fleet-hub` signing keys, session keys, or 1Password tokens; `fleet edge` holds only the TLS leaf cert/key and `edge.token` in memory.
-4. **Zero `0.0.0.0` listeners on the lighthouse:** `fleet serve` binds `127.0.0.1:7443` once TLS is active (`10.213.0.1:7443` strictly during pre-TLS bootstrap); `fleet edge` binds `10.213.0.1` and `127.0.0.1` only.
+2. **Exclusive Passkey-gated Rex terminal access:** Every interactive remote terminal flows through `https://rex-<mac>.<domain>` (TLS terminated by thin `root` `fleet edge`, forwarded over loopback to `fleet serve` under `_fleet-hub`, which owns the `yamux` tunnel and lease enforcement) → `fleet node` → local-only `rex/server.sock` during an active human lease, with mandatory CSWSH header blocking.
+3. **Strict OS user separation on the lighthouse:** Interactive owner processes, plugins, and `fleet-assistant` cannot read `_fleet-hub` signing keys, session keys, or 1Password tokens; `fleet edge` holds only the TLS leaf cert/key and `edge.token` in memory, and `fleet serve` requires `X-Fleet-Edge-Token` (or `hub.sock` `0660`) on every loopback request with **zero bare `isLocal` trust**.
+4. **Zero `0.0.0.0` listeners on the lighthouse:** `fleet serve` binds `127.0.0.1:7443` (or `/var/run/fleet-hub/hub.sock` `0660`) once TLS is active (`10.213.0.1:7443` strictly during pre-TLS bootstrap); `fleet edge` binds `10.213.0.1` and `127.0.0.1` only.
 5. **Signed-only code everywhere:** Core `fleet` binaries require dual Ed25519 + ML-DSA-87 signatures; plugins require cryptographic publisher signatures or pinned digests before install or update.
 6. **Context scales friction, never bypasses human presence:** Adaptive trust scoring sets Rex lease lifetimes and idle windows, but opening or resuming a lease always requires verified human Passkey/OIDC identity.
 
@@ -98,7 +98,8 @@ Changes to `templates/node.yml.tmpl`, `templates/lighthouse.yml.tmpl`, `internal
 - **Retire plaintext API port `7443` after TLS bootstrap:**
   - While `tls_enforced=false` (brand-new cluster before `fleet tls setup`), `fleet serve` binds `10.213.0.1:7443` + `127.0.0.1:7443` (never `0.0.0.0`), and Nebula permits `7443` to the lighthouse.
   - Once `fleet tls setup` succeeds, `tls_enforced=true` switches `fleet serve` to `127.0.0.1:7443` only, removes `7443` from rendered Nebula templates, and embeds `https://<domain>` in `FLEET JOIN RESPONSE`.
-  - Update `internal/cli/pki_join.go:88-90` so `fleet join` accepts `https://<domain>` only when `<domain>` is explicitly verified against the CA-signed/approved join response and resolves strictly to `10.213.0.1` (preventing tampered paste blocks from redirecting `fleet sync` to an attacker host).
+  - Update `internal/cli/pki_join.go:86-90`: `FLEET JOIN RESPONSE` is currently unsigned JSON (only `resp.Cert` is CA-signed). Add an Ed25519 signature (by Hub `identity.key`, or a CA-bound join envelope) covering `{name, ip, api, dns_domain, ca_id}` and verify it in `fleet join` before trusting `https://<domain>` (preventing tampered paste blocks from redirecting `fleet sync` to an attacker host).
+  - Solve the DNS bootstrap chicken-and-egg when `7443` is removed: on a new Mac, `/etc/resolver/<domain>` is not installed until the first `fleet sync` succeeds, and routers with DNS-rebinding protection strip RFC1918 `10.213.0.1` A records. Have `fleet join` install `/etc/resolver/<domain>` pointing to `10.213.0.1:53` (or dial `10.213.0.1:443` with TLS `ServerName: <domain>`) before the initial `fleet sync` call.
 - **Restrict lighthouse outbound & disable peer relay:**
   - Replace `outbound: any/any/any` in `lighthouse.yml.tmpl` with `proto: icmp, host: any` (loopback `127.0.0.1` and local `10.213.0.1` bypass `utunN`, and Nebula underlay `punchy`/lighthouse traffic bypasses overlay firewall rules).
   - Disable `relay.am_relay: false` and `relay.use_relays: false` across templates once all peer-to-peer ports are removed (eliminating unused relay state and stale-relay watchdog failures).
@@ -126,9 +127,10 @@ Decouple **Nebula network groups** (machine class) from **Hub RBAC** (human vs. 
 ### 3.3 Short-Lived Certificates & Deadlock-Free Renewal
 
 - **Default lifetimes:**
-  - `workstation` Macs: **90 days** (down from 5-year CA duration).
-  - `mobile-admin` & `mobile-watch`: **90 days** (configurable down to 30 days).
+  - `workstation` Macs: **90 days** (down from 5-year CA duration; auto-renewed via `fleet sync`).
+  - `mobile-admin` & `mobile-watch`: **180–365 days** default until KMP companion auto-renewal ships (mobile clients do not run `fleet sync`, so 90 days forces manual re-import; configurable down to 30–90 days for stricter profiles).
   - CA root: **5 years** (passphrase-encrypted `ca.key`).
+- **Mandatory cert-rollback safety net:** Extend `internal/cli/sync_rollback.go` to back up and roll back **`host.crt` and `ca.crt`** (not only `config.yml`) if the 60-second post-reload lighthouse probe fails. Without this, a bad cert renewal on an unattended remote Mac can sever `fleet sync`.
 - **Deadlock-free `RenewCert` path (must NOT use `ReplaceCert`):**
   - `Registry.ReplaceCert` (`internal/core/devices.go:123-127`) immediately inserts the old fingerprint into `revoked_certs`. Calling it for routine renewal would lock out a sleeping Mac before `fleet sync` can pull the new cert.
   - Add a dedicated `Fleet.RenewCert` / `Registry.RenewCert` flow for same-pubkey routine rotation:
@@ -149,14 +151,17 @@ macOS BSD sockets do not support `IP_FREEBIND`, so `launchd` socket activation o
 
 | OS User | Processes | Owned Directories & Secrets | Runtime Access to Hub Signing Keys? |
 |---|---|---|---|
-| `root` | `nebula`, `fleet sync`, `fleet edge` (thin TLS/DNS/Rex proxy) | `/etc/fleet/nebula/` (`0700`), `/etc/fleet/edge/` (`0700`: staged leaf TLS `cert.pem`/`key.pem` + `edge.token`), `/usr/local/libexec/fleet/` | None in `fleet edge` memory *(note: UID 0 retains kernel-level disk privileges, so `root` processes stay minimal and never parse untrusted plugin/OIDC payloads)* |
-| `_fleet-hub` | `fleet serve` (API, OIDC/cookie/JWT auth, Rex lease broker) | `/var/lib/fleet-hub/` (`0700`): `ca.key`, `ca.crt`, `identity.key`, `edge-session.key`, `op-service-account.token`, `proxy.json`, `auth.json`, `plugin-trust.json`, `fleet.db`, `agents.db`, `memory.db`, `events.db` | **Yes (sole owner)** |
+| `root` | `nebula`, `fleet sync`, `fleet edge` (thin TLS/DNS reverse proxy) | `/etc/fleet/nebula/` (`0700`), `/etc/fleet/edge/` (`0700`: staged leaf TLS `cert.pem`/`key.pem` + `edge.token`), `/usr/local/libexec/fleet/` | None in `fleet edge` memory *(note: UID 0 retains kernel-level disk privileges, so `root` processes stay minimal and never parse untrusted plugin/OIDC/WS/yamux payloads)* |
+| `_fleet-hub` | `fleet serve` (API, OIDC/cookie/JWT auth, Rex lease broker, `/v1/node/rex-tunnel` `yamux` proxy) | `/var/lib/fleet-hub/` (`0700`): `ca.key`, `ca.crt`, `identity.key`, `edge-session.key`, `op-service-account.token`, `proxy.json`, `auth.json`, `plugin-trust.json`, `fleet.db`, `agents.db`, `memory.db`, `events.db` | **Yes (sole owner)** |
 | `_fleet-plugins` | Built-in & third-party plugin daemons (`pocket-id`, `slacker`, observability, custom) | `/var/lib/fleet-plugins/<name>/` (`0700`) | **No** |
 | `fleet-assistant` | `fleet assistant serve` | `/var/lib/fleet-assistant/` + `/var/run/fleet-assistant/` | **No** (uses scoped `fleet-rpc.sock` + bearer token) |
 | `<owner>` | Interactive macOS desktop, local Rex, coding tools, macOS TCC/Aqua plugins (opt-in) | `~/` (normal home dir) | **No** |
 
 #### Operational Contracts for Five-User Separation
-- **Edge ↔ Hub auth delegation:** `fleet edge` terminates TLS 1.3 on `10.213.0.1:443`, strips spoofed headers, stamps `X-Fleet-Client-IP` + `X-Fleet-Edge-Token`, and calls a lightweight loopback verification endpoint on `fleet serve` (`127.0.0.1:7443`) for plugin SSO/OIDC and Rex lease lookup. `fleet edge` polls `/v1/dns/records` and `/v1/edge/events` using `edge.token` (retiring its dependency on `admin.token` in `internal/tlsdns/edge.go:157-172`).
+- **Retire bare `isLocal` loopback trust & `admin.token` on lighthouse:** Today `resolvePeerIP` (`internal/server/server.go:170-172`) sets `isLocal = true` for direct calls to `127.0.0.1:7443`, `checkCLIAdminSession` (`internal/server/auth.go:96`) skips CLI session checks when `isLocal` is true, and `checkAdminRouteToken` (`internal/server/server.go:251`) enforces `admin.token` on any `caller.Kind == "lighthouse"` request (even via `fleet edge`). Under five-user separation, keeping `admin.token` locks out `<owner>` CLI and lighthouse `fleet node`, while removing it lets `_fleet-plugins`, `fleet-assistant`, or `<owner>` agents call `127.0.0.1:7443` directly and bypass `fleet edge` + Passkey auth.
+  - Eliminate bare `isLocal` trust in `fleet serve`: require `X-Fleet-Edge-Token` on **every** `127.0.0.1:7443` request (or bind a `0660` Unix socket `/var/run/fleet-hub/hub.sock` owned by `_fleet-hub:wheel` and accessible only to `_fleet-hub` and `root`).
+  - Remove `admin.token` gating for `caller.Kind == "lighthouse"`; authorize lighthouse `<owner>` CLI mutations via `X-Fleet-CLI-Session` through `fleet edge`. Never grant machine-lane admin rights to loopback (`127.0.0.1` / `10.213.0.1`) callers.
+- **Edge ↔ Hub auth delegation:** `fleet edge` terminates TLS 1.3 on `10.213.0.1:443`, strips spoofed headers, stamps `X-Fleet-Client-IP` + `X-Fleet-Edge-Token`, and forwards all HTTP/WS traffic (including `rex-<mac>.<domain>` and `/v1/node/rex-tunnel`) over loopback / `hub.sock` to `fleet serve` (`_fleet-hub`). `fleet edge` polls `/v1/dns/records` and `/v1/edge/events` using `edge.token` (retiring its dependency on `admin.token` in `internal/tlsdns/edge.go:157-172`).
 - **Root ↔ Hub IPC triggers:** Move `sync-now.req`, `nebula-restart.req`, and `nebula-restart-status.json` from `StateDir` into a dedicated `/var/run/fleet-hub/` directory (`_fleet-hub` owned/grouped) and remove `node.Owner` UID/GID assumptions in `internal/cli/sync.go:130`.
 - **Lighthouse `<owner>` CLI & `fleet node`:** Retire `<owner>` disk reads of `admin.token` (`internal/client/client.go:149-187`). Interactive CLI commands on the lighthouse call `https://<domain>` using a Passkey-issued `X-Fleet-CLI-Session` (`fleet auth cli-login`), and the lighthouse `fleet node` connects to `wss://<domain>/v1/node/ws` like any other workstation.
 - **ACME Route 53 credentials:** Store Route 53 DNS-01 credentials inside `_fleet-hub`'s own config or 1Password service-account token (`op://...`) instead of calling `aws --profile` against `<owner>`'s `~/.aws/credentials` (`internal/tlsdns/route53.go:127`).
@@ -195,13 +200,13 @@ Every Mac runs `rex server` strictly on its local UID-authenticated Unix socket 
      - Signature against the pinned Hub public key (`/etc/fleet/hub-identity.pub`, synced via `fleet sync`).
      - `target_device == local_device`, `now < exp`, and `lease_id` not revoked.
      - Local root-owned `/etc/fleet/node-policy.json` has `allow_rex_tunnel: true` and clamps `exp`/`idle_timeout` to local ceilings.
-  3. `fleet node` dials `wss://<domain>/v1/node/rex-tunnel?lease_id=<id>` and starts a `yamux` stream multiplexer over it (isolating terminal byte streams from `/v1/node/ws` JSON control frames).
-  4. When `fleet edge` receives an HTTP or WebSocket request for `https://rex-<mac>.<domain>/*`:
-     - **Mandatory CSWSH defense:** Immediately reject with `403` any request carrying `Sec-Fetch-Site`, `Sec-Fetch-Mode`, or a non-empty `Origin` header. This prevents any webpage opened in mobile Safari or an in-app WebView from hijacking an active mobile lease via `new WebSocket("wss://rex-<mac>.<domain>/...")`.
-     - Validates the active lease against the caller (via Hub loopback check or synced lease state).
-     - Opens a `yamux` stream over `<mac>`'s active `rex-tunnel`.
+  3. `fleet node` dials `wss://<domain>/v1/node/rex-tunnel?lease_id=<id>` (TLS terminated by thin `root` `fleet edge`, proxied verbatim over loopback/`hub.sock` to `fleet serve` under `_fleet-hub`) and starts a `yamux` stream multiplexer over it (isolating terminal byte streams from `/v1/node/ws` JSON control frames and keeping `yamux` out of UID 0).
+  4. When a request for `https://rex-<mac>.<domain>/*` arrives:
+     - **Mandatory CSWSH defense (fast-rejected at `fleet edge` and enforced in `fleet serve`):** Immediately reject with `403` any request carrying `Sec-Fetch-Site`, `Sec-Fetch-Mode`, or a non-empty `Origin` header. This prevents any webpage opened in mobile Safari or an in-app WebView from hijacking an active mobile lease via `new WebSocket("wss://rex-<mac>.<domain>/...")`.
+     - `fleet serve` (`_fleet-hub`) validates the active lease against the caller directly in memory (eliminating edge↔hub revocation races).
+     - `fleet serve` opens a `yamux` stream over `<mac>`'s active `rex-tunnel`.
      - `fleet node` accepts the stream and dials `unix:///Users/<user>/Library/Application Support/rex/server.sock`.
-  5. **Hard cutoff:** On lease expiry, idle timeout, manual **Lock**, or device revocation, both `fleet edge` and `fleet node` independently close the `yamux` session and all active proxy sockets immediately. Local Rex sessions stay alive inside `rex server`.
+  5. **Hard cutoff:** On lease expiry, idle timeout, manual **Lock**, or device revocation, both `fleet serve` and `fleet node` independently close the `yamux` session and all active proxy sockets immediately. Local Rex sessions stay alive inside `rex server`.
 
 ### 5.2 Caller Flows
 
@@ -209,7 +214,7 @@ Every Mac runs `rex server` strictly on its local UID-authenticated Unix socket 
 1. Steady state: `https://rex-<mac>.<domain>` returns `403 Forbidden`.
 2. User opens Fleet Console PWA → **Devices → `<mac>` → Unlock Rex** → views computed trust score and max TTL.
 3. User confirms with **Face ID / Touch ID Passkey**.
-4. Hub binds the lease to `{caller_device: "phone", caller_ip: "10.213.x.y", target_device: "<mac>", auth_mode: "ip_bound_mobile"}` (upgrading to IP + token if Phase 0 confirms Rex mobile supports userinfo/headers).
+4. Hub binds the lease to `{caller_device: "phone", caller_ip: "10.213.x.y", target_device: "<mac>", auth_mode: "ip_bound_mobile"}` (if Phase 0 confirms Rex mobile supports a bearer header or URL token, prefer token-bound auth over IP-only since other phone apps can make non-browser calls over Nebula).
 5. User switches to the **Rex mobile app** and taps saved host `https://rex-<mac>.<domain>`.
    - Mobile Safari / WebViews are blocked from reaching `rex-<mac>.<domain>` by the mandatory `Origin` / `Sec-Fetch-*` rejection rule.
 6. User taps **Lock Rex** when done, or lets idle auto-lock terminate the tunnel.
@@ -251,6 +256,23 @@ Before implementing the full lease and Edge proxy stack, verify four concrete be
 3. **Wire-protocol keepalive inspection:** Capture Rex WebSocket frames to determine whether Rex clients emit periodic client→server pings/heartbeats (needed to design accurate idle detection in Section 6.2).
 4. **Mobile auth & Pocket ID OIDC claims:** Check whether Rex mobile forwards URL userinfo (`https://<token>@rex-<mac>.<domain>`) or custom headers, and inspect Pocket ID's actual ID token claims (`amr`, `acr`, `auth_time`) under `prompt=login` / `max_age=0`.
 
+#### Phase 0 Empirical Results (2026-12-21, `rex 0.1.0-preview.23` + live Pocket ID)
+
+Verified read-only on `laptop` against `unix:///Users/datdo/Library/Application Support/rex/server.sock` (API revision 19) and `https://auth.fleet.datbdo.com/.well-known/openid-configuration`:
+
+| Probe | Observed Result | Design Impact |
+|---|---|---|
+| **HTTP `httputil.ReverseProxy` + WS** (`whoami`, `ls`) | **PASS (`exit 0`).** `rex` opens `GET /api/control` (`Upgrade: websocket`, subprotocol `rex.control.v1`, JSON RPC messages). | Standard Go HTTP/WS reverse proxying works cleanly. |
+| **HTTPS TLS 1.3** (`SSL_CERT_FILE=<cert>`) | **PASS (`exit 0`).** Without trusted CA, fails with `x509: certificate signed by unknown authority` (`exit 4`). | `fleet edge` TLS 1.3 with Let's Encrypt cert works natively. |
+| **CSWSH header check** (`rex` CLI) | `Origin`, `Sec-Fetch-Site`, `Sec-Fetch-Mode`, and `Authorization` are all **absent** (`User-Agent: Go-http-client/1.1`). | Blocking `Origin` / `Sec-Fetch-*` does not break `rex` CLI. |
+| **WS extensions & idle frames** (`events`, 6s) | Negotiates `permessage-deflate; client_no_context_takeover; server_no_context_takeover` (large payloads arrive compressed). Zero C→S ping/keepalive frames observed during 6s idle. | Strip `Sec-WebSocket-Extensions` if inspecting JSON payloads, or track uncompressed RFC 6455 header/C→S frames. Capture > 30s to rule out slower keepalives. |
+| **Locked `403` UX** | **PASS.** JSON `{"error":"rex lease locked"}` prints `Error: server refused the connection: rex lease locked` (`exit 4`). | Return structured JSON `error` messages on locked/expired leases. |
+| **URL userinfo auth** (`http://user:pass@...`) | **REJECTED (`exit 2`):** `server endpoint ... must not include a password`. | URL userinfo cannot carry lease tokens in `rex` CLI; keep `fleet rex connect`'s local-socket + in-memory token design. |
+| **Unix → HTTP → Unix double-hop** | **PASS (`exit 0`).** `server.whoami` reports `uid 501 over unix` (peer credentials of `fleet node` dialing `server.sock`). | Confirms `fleet rex connect` → `fleet serve` → `yamux` → `fleet node` → `server.sock` works end-to-end. |
+| **Pocket ID OIDC discovery** | Advertises `amr`, `auth_time`, and `prompt_values_supported: ["none","login","consent","select_account"]`. **Does not advertise `acr`.** Live JWKS signs with `RS256` (`kid: "xCjspdStPLM"`). | Parse `amr` + `auth_time` and pass `prompt=login`; treat `acr` as optional. |
+
+- **Remaining interactive checks:** Test **Rex Mobile** (iOS/Android) and **Rex Desktop** (`/Applications/Rex.app`, installed on `laptop`) for `Origin`/`Sec-Fetch-*` headers, `403` reconnect UX, and > 30s keepalives, plus inspect a live Pocket ID ID token's `amr` array values after a Passkey tap.
+
 ---
 
 ## 6. Adaptive Posture Trust Score & 12-Hour `gcloud` Auth Bridge
@@ -260,7 +282,7 @@ Before implementing the full lease and Edge proxy stack, verify four concrete be
 The Hub evaluates an explicit, verifiable posture score on every lease request and extension. Every signal maps directly to Hub-observable facts (no reliance on peer WAN IPs masqueraded behind Lightsail `wg0`).
 
 #### Required Auth Prerequisite (`internal/auth/oidc.go`, `internal/auth/session.go`)
-- Extend `IDTokenClaims` and `SessionData` to parse and persist `amr`/`acr` (verified against Pocket ID in Phase 0).
+- Extend `IDTokenClaims` and `SessionData` to parse and persist `amr` and `auth_time` (verified in Pocket ID discovery; treat `acr` as optional for generic OIDC providers, and confirm live `amr` values on a Passkey tap).
 - Extend `auth.BuildAuthURL` (`internal/auth/oidc.go:209-229`) to support `prompt=login` and `max_age=0` so Break-Glass / Lighthouse leases force a fresh Passkey tap (`auth_time <= 2m`).
 - Extend `/v1/sync` and `NodeHello` to report the installed pinned `nebula` binary version alongside `ClientVersion` (`fleet` binary version).
 
@@ -268,9 +290,9 @@ The Hub evaluates an explicit, verifiable posture score on every lease request a
 
 | Signal | Points | Verification Source |
 |---|---|---|
-| Verified Passkey / WebAuthn (`user_verified=true` via `amr`/`acr`, or fresh `auth_time`) | `+25` | Pocket ID OIDC ID token claims |
+| Verified Passkey / WebAuthn (`user_verified=true` via `amr` / optional `acr`, or fresh `auth_time`) | `+25` | Pocket ID OIDC ID token claims |
 | Known, non-revoked caller running current `fleet` & `nebula` versions | `+20` | Device registry (`ClientVersion` + reported `NebulaVersion`) |
-| Caller is `mobile-admin` (hardware-biometric phone, no coding agents) | `+20` | Device cert group (`workstation` receives `+10`) |
+| Caller is `mobile-admin` (hardware-biometric phone, no coding agents) | `+20` | Device cert group (`workstation` receives `+15`) |
 | Local home-LAN underlay path (optional, via loopback-only Nebula `sshd` `list-hostmap` distinguishing RFC1918 LAN vs `10.99.0.1` Lightsail proxy) | `+15` | Lighthouse local Nebula hostmap (`0` if unavailable or via Lightsail proxy) |
 | Recent human OIDC session on same device (`<= 4h`, current revocation epoch) | `+10` | `_fleet-hub` session claims |
 | Clean target Mac posture (`fleet sync` healthy, `node-policy.json` intact) | `+10` | Latest node heartbeat / health report |
@@ -281,9 +303,11 @@ The Hub evaluates an explicit, verifiable posture score on every lease request a
 |---|---|
 | Missing human OIDC/Passkey identity (machine lane) | Score forced to `0` → **denied** |
 | Target device is `lighthouse` | Hard cap: **15–30m max TTL**, **10m idle**, fresh Passkey (`prompt=login` / `auth_time <= 2m`) |
-| Roaming underlay (arriving via Lightsail proxy `10.99.0.1` or non-LAN public IP) | `-35` |
+| Confirmed roaming underlay (arriving via Lightsail proxy `10.99.0.1` or non-LAN public IP) | `-10` *(avoids double-penalizing the lost `+15` LAN bonus)* |
 | Recent failed auth (`>= 3` in 15m), device revoked in last 24h, or outdated `fleet`/`nebula` binary | `-50` |
 | Target local `/etc/fleet/node-policy.json` ceiling | Always wins (`min(hub_ttl, node_policy_ttl)`) |
+
+*Arithmetic check (all positive signals present):* Home `mobile-admin` = **`100`**, Home `workstation` = **`95`** (Trusted Workday `85–100`); Roaming `mobile-admin` = **`75`**, Roaming `workstation` = **`70`** (Standard / Roaming `60–84`); any `-50` penalty or `lighthouse` target → Break-Glass (`< 60`).
 
 ### 6.2 Adaptive Lease Tiers & Idle Tracking
 
@@ -293,8 +317,8 @@ The Hub evaluates an explicit, verifiable posture score on every lease request a
 | **60–84** | **Standard / Roaming** | **1–2 hours** | **15–30 min idle** | Requires fresh Passkey check (`auth_time <= 15m`). |
 | **< 60** or **Lighthouse** | **Break-Glass** | **15 minutes** | **5–10 min idle** | Requires fresh Passkey (`prompt=login`, `auth_time <= 2m`) + explicit confirmation dialog. |
 
-- **Idle enforcement design:** Based on Phase 0 wire-protocol capture:
-  - If Rex WebSockets carry distinguishable data vs. ping/heartbeat frames, `fleet edge` parses WS frame headers (ignoring RFC 6455 Ping/Pong control frames and Rex keepalive messages) to advance the idle timer only on real user input.
+- **Idle enforcement design:** Based on Phase 0 wire-protocol capture (`rex` negotiates `permessage-deflate` and sent no C→S pings during 6s idle):
+  - `fleet serve` (`_fleet-hub`) parses WebSocket frame headers (keeping parsing out of `root` `fleet edge`), ignoring RFC 6455 Ping/Pong control frames and any Rex keepalive messages discovered in > 30s capture, to advance the idle timer only on real user input. Strip `Sec-WebSocket-Extensions` during upgrade if inspecting JSON text frames, or track uncompressed frame headers only.
   - Otherwise, fall back to strict connection-inactivity timeout (closing idle sockets once no client data frames arrive) plus a shorter hard cap when connected continuously.
   - `fleet node` always enforces the lease's hard `exp` independently.
 - **Full auditability:** Fleet Console displays the exact score breakdown on the unlock sheet, and Hub emits `rex.lease_granted`, `rex.lease_extended`, `rex.lease_revoked`, and `rex.lease_expired` events (with score and factors) to `events.db`.
@@ -347,7 +371,8 @@ Chromium ignores `--host-resolver-rules` for IP literals (`10.213.0.1`, `127.0.0
 Lightsail instances have no IAM instance profile, no EC2 `GetConsoleOutput`, and no SSH access when `SSHAllowedCidr: ""`. To generate the WireGuard keypair on-box with TCP `22` closed:
 
 - Remove `ServerPrivateKey` from CloudFormation `Parameters` and `UserData`.
-- Add an `AWS::CloudFormation::WaitConditionHandle` + `AWS::CloudFormation::WaitCondition` to `infra/lightsail-proxy.yaml`.
+- Add `curl` and `ca-certificates` explicitly to `apt-get install` (`infra/lightsail-proxy.yaml:125`) before signaling the presigned S3 URL.
+- Add an `AWS::CloudFormation::WaitConditionHandle` + `AWS::CloudFormation::WaitCondition` to `infra/lightsail-proxy.yaml`, and rotate the `WaitConditionHandle` / `WaitCondition` logical IDs (tied to a per-deploy instance nonce/timestamp in `fleet proxy deploy` / `fleet proxy redeploy`, `internal/cli/proxy.go:166-195`). Static wait handles do not re-signal on in-place stack updates, which would leave `ServerPublicKey` stale during `fleet proxy redeploy`.
 - In `UserData`:
   1. Generate keys locally (`umask 077 && wg genkey | tee /etc/wireguard/server.key | wg pubkey > /etc/wireguard/server.pub`).
   2. Configure `/etc/wireguard/wg0.conf` using only `ClientPublicKey` from parameters and the locally generated `server.key`.
@@ -377,23 +402,23 @@ To keep the future Fleet Session Agent restructuring clean without rework, this 
 
 ---
 
-## 9. Phased Implementation Plan & Clean-Slate Cutover
+## 9. Phased Implementation Plan & Zero-Lockout Migration
 
-### Phase 0: Rex & Pocket ID Compatibility Spike (1–2 hours)
-- Run a local Go TLS reverse proxy pointing at `unix:///Users/<user>/Library/Application Support/rex/server.sock`.
-- Verify HTTP + WebSocket upgrades with `rex -S`, Rex desktop app, and Rex mobile app, including `403` locked-state, reconnect, header behavior (`Origin`/`Sec-Fetch-*`), client keepalive frames, and mobile token/userinfo support.
-- Verify Pocket ID ID-token `amr`/`acr` claims under `prompt=login` and `max_age=0`.
+### Phase 0: Rex & Pocket ID Compatibility Spike (CLI Complete; Mobile/Desktop Pending)
+- ✅ Local CLI & Pocket ID discovery spike completed (results in Section 5.4).
+- ⏳ Remaining interactive checks: Rex Mobile app (iOS/Android), Rex Desktop app (`/Applications/Rex.app`), > 30s idle keepalive capture, and live Pocket ID `amr` array values on a Passkey tap.
 
 ### Phase 1: Lighthouse Isolation & Nebula Hardening
-- Add `_fleet-hub` and `_fleet-plugins` user setup, `/var/lib/fleet-hub/` + `/var/run/fleet-hub/` layout, thin `root` `fleet edge` auth delegation over `edge.token`, and `10.213.0.1` + `127.0.0.1` binding with continuous `utun` rebind watching.
+- Add `_fleet-hub` and `_fleet-plugins` user setup, `/var/lib/fleet-hub/` + `/var/run/fleet-hub/` layout, thin `root` `fleet edge` auth delegation over `edge.token`, zero bare `isLocal` trust (`X-Fleet-Edge-Token` or `hub.sock` `0660`), and `10.213.0.1` + `127.0.0.1` binding with continuous `utun` rebind watching.
 - Update Nebula templates (invert `OutboundRulesYAML` to default-deny, remove `5900`, disable `am_relay`/`use_relays`, enable `drop_local_broadcast`/`drop_multicast`, add `inactivity_timeout: 15m` including `mobile.go`, restrict lighthouse outbound to ICMP).
 - Decouple machine-role Nebula groups (`workstation`, `mobile-admin`, `mobile-watch`) from human-lane Hub RBAC, add `mobile-watch` assistant route allowlist, and default `RequireCLIAdminSession: true`.
-- Add 90-day cert TTLs, deadlock-free `RenewCert` (without immediate blocklisting), expiry alerts, and fix `fleet recover` pubkey extraction from `host.crt`.
+- Add `FLEET JOIN RESPONSE` envelope signing + pre-sync DNS bootstrap (`/etc/resolver/<domain>` or SNI dial to `10.213.0.1:443`) before retiring port `7443`.
+- Add 90-day Mac cert TTLs (180–365d configurable default for mobile until KMP auto-renewal), deadlock-free `RenewCert` (without immediate blocklisting), `host.crt`/`ca.crt` rollback in `internal/cli/sync_rollback.go`, expiry alerts, and fix `fleet recover` pubkey extraction from `host.crt`.
 
 ### Phase 2: Passkey-Gated Rex Proxy, Trust Score & `gcloud` Auth Bridge
 - Synthesize `rex-<dev>.<domain> -> 10.213.0.1` in `Fleet.DNSRecords()` and reserve the `rex-` prefix for devices and plugins.
-- Implement Hub `RexLease` store, Ed25519 `RexLeaseTicket` signing, OIDC `amr`/`acr` + `prompt=login` support, deterministic 0–100 trust scorer, idle tracker, and audit events.
-- Add `https://rex-<mac>.<domain>` routing in `fleet edge` (with mandatory `Origin`/`Sec-Fetch-*` CSWSH rejection) and `/v1/node/rex-tunnel` (`yamux` → `server.sock`) + `/etc/fleet/node-policy.json` enforcement in `fleet node`.
+- Implement Hub `RexLease` store, Ed25519 `RexLeaseTicket` signing, OIDC `amr`/`auth_time` + `prompt=login` support (optional `acr`), deterministic 0–100 trust scorer (fixed roaming math), idle tracker inside `fleet serve` (handling `permessage-deflate`), and audit events.
+- Add `https://rex-<mac>.<domain>` passthrough in thin `fleet edge` (fast-rejecting `Origin`/`Sec-Fetch-*`) and `/v1/node/rex-tunnel` (`yamux` → `server.sock`) + lease verification + CSWSH enforcement inside `fleet serve` (`_fleet-hub`), plus `/etc/fleet/node-policy.json` enforcement in `fleet node`.
 - Add `fleet rex connect <mac>` (PID-verified socket under `~/.local/state/fleet-rex/<rand>/`) and Fleet Console **Unlock / Lock Rex** UI.
 - Implement proactive `gcloud` expiry detection (`access_tokens.db`) and Passkey-gated `cli_auth_preset` flow over local Rex.
 
@@ -401,14 +426,25 @@ To keep the future Fleet Session Agent restructuring clean without rework, this 
 - Implement `plugin-trust.json` signature/digest verification and disable unsigned plugin auto-updates.
 - Switch plugin defaults to `cookie_scope: host` (with single-callback OIDC handoff) and `exposure: admin_only`; tighten `sameOriginOrAllowedAncestor`.
 - Add Chrome `URLBlocklist` / loopback proxy blocking for `*.<mesh-domain>`, `10.213.0.0/16`, and lighthouse admin/IdP loopback ports in `internal/node/browser.go`.
-- Update `infra/lightsail-proxy.yaml` (on-box WireGuard keygen + `WaitCondition` pubkey output) and `infra/inbox.yaml` (Lambda edge HMAC/token verification via SSM + `inbox-sync-secrets`).
+- Update `infra/lightsail-proxy.yaml` (on-box WireGuard keygen, `curl`/`ca-certificates`, rotated `WaitCondition` logical IDs for `redeploy`) and `infra/inbox.yaml` (Lambda edge HMAC/token verification via SSM + `inbox-sync-secrets`).
 
-### Phase 4: Clean-Slate Cutover & SSH Teardown
-1. Back up `memory.db` and Pocket ID state (optional if preserving existing memories and passkeys).
-2. Re-initialize Nebula CA cleanly under `_fleet-hub` (`/var/lib/fleet-hub/`) with 90-day cert TTLs and remove `ssh-user-ca` + `TrustedUserCAKeys`.
-3. Re-join Macs (`workstation`), phone (`mobile-admin`), and watch (`mobile-watch`).
-4. Verify Rex mobile unlock, `fleet rex connect`, `gcloud` preset refresh, and `fleet sync` auto-repair of `fleet node` on every Mac.
-5. Remove TCP `22` from Nebula templates and disable macOS Remote Login (`sshd`) and Screen Sharing (`5900`) on all Macs.
+### Phase 4: Zero-Lockout Rolling Cutover (Remote-Safe for Unattended Macs like `mbpppf2`)
+
+> **Do NOT use clean-slate CA re-init** when an unattended remote Mac (`mbpppf2`, `10.213.0.6`) has no physical access. Preserving the existing CA and migrating in stages keeps `mbpppf2` reachable with automatic rollback at every step.
+
+#### Pre-Cutover Safety Gates
+1. Ship `host.crt` and `ca.crt` rollback protection in `internal/cli/sync_rollback.go` **before** changing any certificates, groups, or firewall rules.
+2. Verify `mbpppf2` preconditions remotely: `/etc/fleet/node.json` points to `https://<domain>` (not `:7443`), `rex server install` is active and persistent, and `/etc/fleet/node-policy.json` is installed.
+3. **Pre-login / reboot caveat (unattended remote Macs):** `nebula` and `fleet sync` run as root LaunchDaemons (available at boot after disk unlock), whereas `fleet node` and `rex server` run as User LaunchAgents (only start after GUI login). If `mbpppf2` reboots to the macOS login window after `sshd` is disabled, Rex will be unreachable until GUI login. Before disabling `sshd` on `mbpppf2`, either confirm auto-login / authenticated-reboot handling or defer SSH teardown (or add a root-triggered break-glass recovery path) on unattended remote Macs.
+
+#### Staged Rollout
+- **Stage 4A — Lighthouse In-Place User Migration (`mini`):** Create `_fleet-hub` and `_fleet-plugins`. Migrate (copy and `chown`, do **not** wipe) existing `ca.key`, `ca.crt`, `fleet.db`, `memory.db`, `agents.db`, `events.db`, `identity.key`, `auth.json`, `proxy.json`, and Pocket ID state into `/var/lib/fleet-hub/` and `/var/lib/fleet-plugins/`. Keep legacy `admin`/`managed` group aliases active during transition. Confirm all Macs including `mbpppf2` stay online.
+- **Stage 4B — Signed OTA Binary Rollout:** Release a signed binary containing cert rollback, `RenewCert`, Rex tunnel, and legacy group aliases. Confirm `laptop`, `mbp`, and `mbpppf2` all auto-upgrade via `fleet sync`.
+- **Stage 4C — Local Canary Cutover (`laptop` → `mbp`):** Rotate `laptop` and `mbp` to `workstation` + 90-day certs via deadlock-free `RenewCert` (old cert is not blocklisted). Verify default-deny Nebula rules, Passkey-gated `fleet rex connect`, mobile Rex unlock, and `gcloud` preset on both local Macs.
+- **Stage 4D — Remote `mbpppf2` Cutover (With SSH Still Open):** Keep TCP `22` temporarily allowed while running `RenewCert` (`admin` → `workstation`, 90-day TTL) on `mbpppf2`. Confirm `fleet sync` applies the new `host.crt` cleanly (guarded by rollback), then verify `fleet rex connect mbpppf2`, mobile Rex unlock, `fleet agents`, and `gcloud` preset.
+- **Stage 4E — Mobile Devices (`phone`, `ipadpro`, `mobile-pixel-10`, `oppo-pad-mini`, `pw3-charm`):** Re-issue `mobile-admin` and `mobile-watch` configs, then remove legacy `admin`/`managed` aliases.
+- **Stage 4F — SSH & VNC Teardown (Local First, Remote Last):** Remove TCP `5900` and disable Screen Sharing everywhere. Remove `ssh-user-ca` / `TrustedUserCAKeys` and disable `sshd` on local Macs (`mini`, `laptop`, `mbp`) first. Only disable `sshd` / TCP `22` on `mbpppf2` after verifying Rex survives a `fleet node` restart and resolving the pre-login reboot caveat above.
+- **Stage 4G — Optional Dual-CA Rotation (Only if Replacing the Existing Nebula CA):** Require multi-CA bundle support in `internal/pki/pki.go`, then execute: (1) add `new-ca.crt` to the trusted CA bundle and sync to every Mac including `mbpppf2`; (2) confirm every active Mac reports the updated bundle; (3) re-sign certs with `new-ca` via `RenewCert` + rollback guard; (4) remove `old-ca.crt` only after every active Mac reports a `new-ca` cert fingerprint.
 
 ---
 
@@ -423,4 +459,10 @@ Key security and systems defects caught during codebase review and resolved in t
 5. **Group RBAC & CLI-login deadlock:** Decoupled machine-lane Nebula groups from human-lane OIDC/CLI-session admin rights, inverted `OutboundRulesYAML` to default-deny, and added explicit `mobile-watch` route allowlisting.
 6. **Pre-TLS bootstrap & five-user operational gaps:** Preserved `10.213.0.1:7443` strictly while `tls_enforced=false`, moved root↔hub IPC triggers to `/var/run/fleet-hub/`, switched `fleet edge` polling to `edge.token`, moved ACME Route 53 creds into `_fleet-hub`, and added `run_as: owner` opt-in for macOS TCC/Aqua plugins.
 7. **Host-scoped cookie OIDC break:** Added single-callback one-time handoff code to set `__Host-fleet_sso` on plugin subdomains without per-plugin Pocket ID redirect URI registration.
-8. **Lightsail, Inbox, Chrome, and Trust-Score realities:** Added CloudFormation `WaitCondition` for on-box WireGuard pubkey return, SSM secret sync + non-HMAC source support for Lambda inbox verification, Chrome `URLBlocklist`/proxy instead of no-op IP `--host-resolver-rules`, and Hub-observable trust signals accounting for Lightsail `wg0` NAT masquerading and Pocket ID `amr`/`acr`/`prompt=login`.
+8. **Lightsail, Inbox, Chrome, and Trust-Score realities:** Added CloudFormation `WaitCondition` for on-box WireGuard pubkey return, SSM secret sync + non-HMAC source support for Lambda inbox verification, Chrome `URLBlocklist`/proxy instead of no-op IP `--host-resolver-rules`, and Hub-observable trust signals accounting for Lightsail `wg0` NAT masquerading and Pocket ID `amr`/`prompt=login`.
+9. **Trust-score roaming math bug:** Fixed double-counted roaming penalty (`-35` on top of losing `+15` home-LAN bonus) that made the `60–84` Standard/Roaming tier unreachable; adjusted `workstation` to `+15` and roaming penalty to `-10` (home `mobile-admin`=`100`, home `workstation`=`95`, roaming `mobile-admin`=`75`, roaming `workstation`=`70`).
+10. **Loopback `isLocal` bypass vs. lighthouse `<owner>` lockout:** Retired bare `isLocal` trust (`internal/server/server.go:170-172`, `internal/server/auth.go:96`) and `admin.token` gating on `caller.Kind == "lighthouse"` (`internal/server/server.go:251`), requiring `X-Fleet-Edge-Token` (or `hub.sock` `0660`) on every loopback call.
+11. **Thin root edge boundary:** Moved `/v1/node/rex-tunnel` `yamux` multiplexing, lease verification, and WS frame idle parsing out of `root` `fleet edge` into `_fleet-hub` `fleet serve`.
+12. **Join envelope signing & DNS bootstrap:** Documented that `FLEET JOIN RESPONSE` is currently unsigned JSON (requires envelope signature) and solved `/etc/resolver/<domain>` DNS-rebinding bootstrap before retiring port `7443`.
+13. **Lightsail `redeploy` & `WaitCondition`:** Added `WaitCondition` logical ID rotation on instance replacement (so `fleet proxy redeploy` refreshes `ServerPublicKey`) and explicit `curl`/`ca-certificates` installation.
+14. **Phase 0 empirical spike & zero-lockout `mbpppf2` migration:** Recorded live `rex 0.1.0-preview.23` (`permessage-deflate`, rejected URL userinfo, clean `403`, absent `Origin`/`Sec-Fetch-*`, working TLS 1.3 and Unix double-hop) and Pocket ID discovery (`amr`/`auth_time`/`prompt=login`, no `acr`), and replaced clean-slate CA re-init with a rolling zero-lockout migration guarded by `host.crt`/`ca.crt` rollback and explicit pre-login reboot handling for `mbpppf2`.

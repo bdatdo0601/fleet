@@ -109,4 +109,56 @@ func registerDeviceRoutes(
 		})
 		return nil
 	}))
+	registerHardeningRoutes(mux, fleet, route)
+}
+
+func registerHardeningRoutes(
+	mux *http.ServeMux,
+	fleet *core.Fleet,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	mux.HandleFunc("POST /v1/cert/renew", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req core.RenewCertOpts
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		res, err := fleet.RenewCert(req)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, res)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/settings/hardening", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			TLSEnforced           *bool `json:"tls_enforced"`
+			SSHVNCDisabled        *bool `json:"ssh_vnc_disabled"`
+			LoopbackEdgeTokenOnly *bool `json:"loopback_edge_token_only"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		if req.TLSEnforced != nil {
+			if err := fleet.SetTLSEnforced(*req.TLSEnforced); err != nil {
+				return err
+			}
+		}
+		if req.SSHVNCDisabled != nil {
+			if err := fleet.SetSSHVNCDisabled(*req.SSHVNCDisabled); err != nil {
+				return err
+			}
+		}
+		if req.LoopbackEdgeTokenOnly != nil {
+			if err := fleet.SetLoopbackEdgeTokenOnly(*req.LoopbackEdgeTokenOnly); err != nil {
+				return err
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                       true,
+			"tls_enforced":             fleet.TLSEnforced(),
+			"ssh_vnc_disabled":         fleet.SSHVNCDisabled(),
+			"loopback_edge_token_only": fleet.StrictLoopbackEdgeTokenEnabled(),
+		})
+		return nil
+	}))
 }

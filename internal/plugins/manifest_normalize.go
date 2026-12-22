@@ -50,6 +50,7 @@ func normalizeManifest(m Manifest) Manifest {
 	m.Version = strings.TrimSpace(m.Version)
 	m.Description = strings.TrimSpace(m.Description)
 	m.Source = strings.TrimSpace(m.Source)
+	m.RunAs = strings.ToLower(strings.TrimSpace(m.RunAs))
 	m.Capabilities = normalizeStringList(m.Capabilities)
 	if m.Service != nil {
 		svc := *m.Service

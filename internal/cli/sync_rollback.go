@@ -82,10 +82,15 @@ func applySyncedFilesWithRollback(cio *IO, stamp, apiURL string, isLighthouse bo
 
 func writeSyncedNebulaFiles(
 	cio *IO,
-	stamp, etc, oldCfg, cfgContent string,
+	stamp, etc, oldCfg, oldCA, oldCert, cfgContent string,
 	payload core.SyncResult,
 	writeFn func(path, content string, mode os.FileMode) (bool, error),
 ) (changed []string, cfgChanged bool, err error) {
+	oldContents := map[string]string{
+		"ca.crt":     oldCA,
+		"host.crt":   oldCert,
+		"config.yml": oldCfg,
+	}
 	for _, f := range []struct {
 		name    string
 		content string
@@ -100,15 +105,17 @@ func writeSyncedNebulaFiles(
 			}
 			continue
 		}
-		if f.name == "config.yml" && f.content != oldCfg {
+		prev := oldContents[f.name]
+		if f.name == "config.yml" && f.content != prev {
 			if vErr := validateNebulaConfigContent(etc, f.content); vErr != nil {
 				cio.printf("%s warning: keeping the current nebula config; the new one failed validation: %v\n", stamp, vErr)
 				continue
 			}
-			if oldCfg != "" {
-				if _, bErr := writeFn(filepath.Join(etc, "config.yml.bak"), oldCfg, 0o644); bErr != nil {
-					cio.printf("%s warning: backup config.yml.bak failed: %v\n", stamp, bErr)
-				}
+		}
+		if prev != "" && f.content != prev {
+			bakName := f.name + ".bak"
+			if _, bErr := writeFn(filepath.Join(etc, bakName), prev, 0o644); bErr != nil {
+				cio.printf("%s warning: backup %s failed: %v\n", stamp, bakName, bErr)
 			}
 		}
 		wrote, wErr := writeFn(filepath.Join(etc, f.name), f.content, 0o644)
@@ -125,11 +132,23 @@ func writeSyncedNebulaFiles(
 	return changed, cfgChanged, nil
 }
 
+func readOptionalFile(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
 func applySyncedFilesWithOpts(cio *IO, stamp string, payload core.SyncResult, opts syncRollbackOpts) error {
 	etc := paths.NebulaEtc()
-	var oldCfg string
-	if raw, err := os.ReadFile(filepath.Join(etc, "config.yml")); err == nil {
-		oldCfg = string(raw)
+	oldCfg := readOptionalFile(filepath.Join(etc, "config.yml"))
+	oldCA := readOptionalFile(filepath.Join(etc, "ca.crt"))
+	oldCert := readOptionalFile(filepath.Join(etc, "host.crt"))
+	backups := map[string]string{
+		"ca.crt":     oldCA,
+		"host.crt":   oldCert,
+		"config.yml": oldCfg,
 	}
 	writeFn := opts.writeFileFn
 	if writeFn == nil {
@@ -139,7 +158,7 @@ func applySyncedFilesWithOpts(cio *IO, stamp string, payload core.SyncResult, op
 	if payload.Config != nil {
 		cfgContent = *payload.Config
 	}
-	changed, cfgChanged, err := writeSyncedNebulaFiles(cio, stamp, etc, oldCfg, cfgContent, payload, writeFn)
+	changed, cfgChanged, err := writeSyncedNebulaFiles(cio, stamp, etc, oldCfg, oldCA, oldCert, cfgContent, payload, writeFn)
 	if err != nil {
 		return err
 	}
@@ -151,14 +170,23 @@ func applySyncedFilesWithOpts(cio *IO, stamp string, payload core.SyncResult, op
 	if len(changed) > 0 {
 		actionNote = reloadFn(cio, stamp, cfgChanged && render.ConfigChangeRequiresRestart(oldCfg, cfgContent))
 	}
-	if cfgChanged && oldCfg != "" && !opts.isLighthouse && strings.TrimSpace(opts.apiURL) != "" {
+	var rollbackFiles []string
+	for _, name := range changed {
+		if backups[name] != "" {
+			rollbackFiles = append(rollbackFiles, name)
+		}
+	}
+	if len(rollbackFiles) > 0 && !opts.isLighthouse && strings.TrimSpace(opts.apiURL) != "" {
 		if err := probeWithRollbackWindow(opts.apiURL, opts.probeFn); err != nil {
-			cio.printf("%s warning: lighthouse unreachable after config change (%v); rolling back config.yml\n", stamp, err)
-			if _, wErr := writeFn(filepath.Join(etc, "config.yml"), oldCfg, 0o644); wErr != nil {
-				return fmt.Errorf("rollback config.yml: %w", wErr)
+			cio.printf("%s warning: lighthouse unreachable after updating %s (%v); rolling back\n", stamp, strings.Join(rollbackFiles, ", "), err)
+			for _, name := range rollbackFiles {
+				if _, wErr := writeFn(filepath.Join(etc, name), backups[name], 0o644); wErr != nil {
+					return fmt.Errorf("rollback %s: %w", name, wErr)
+				}
 			}
-			actionNote = reloadFn(cio, stamp, render.ConfigChangeRequiresRestart(cfgContent, oldCfg))
-			cio.printf("%s rolled back %s config.yml%s\n", stamp, payload.Name, actionNote)
+			needRestart := cfgChanged && oldCfg != "" && render.ConfigChangeRequiresRestart(cfgContent, oldCfg)
+			actionNote = reloadFn(cio, stamp, needRestart)
+			cio.printf("%s rolled back %s %s%s\n", stamp, payload.Name, strings.Join(rollbackFiles, ", "), actionNote)
 			return nil
 		}
 	}

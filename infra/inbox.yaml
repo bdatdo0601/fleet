@@ -80,6 +80,17 @@ Resources:
                 Resource: !GetAtt InboxQueue.Arn
               - Effect: Allow
                 Action:
+                  - ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/fleet/inbox/${AWS::StackName}/*"
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "ssm.${AWS::Region}.amazonaws.com"
+              - Effect: Allow
+                Action:
                   - logs:CreateLogGroup
                   - logs:CreateLogStream
                   - logs:PutLogEvents
@@ -97,18 +108,27 @@ Resources:
         Variables:
           QUEUE_URL: !Ref InboxQueue
           INGEST_TOKEN: !Ref IngestToken
+          STACK_NAME: !Ref AWS::StackName
+          FORWARD_ONLY_UNVERIFIED: "false"
       Code:
         ZipFile: |
           import base64
+          import hashlib
           import hmac
+          import json
           import os
           import re
+          import time
           import boto3
 
           sqs = boto3.client("sqs")
+          ssm = boto3.client("ssm")
           QUEUE_URL = os.environ["QUEUE_URL"]
           INGEST_TOKEN = os.environ["INGEST_TOKEN"]
+          STACK_NAME = os.environ.get("STACK_NAME", "fleet-inbox")
+          FORWARD_ONLY_UNVERIFIED_ENV = os.environ.get("FORWARD_ONLY_UNVERIFIED", "").strip().lower() in ("1", "true", "yes")
           SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+          _SECRET_CACHE = {}
           ALLOWED_HEADERS = {
               "github": ("x-github-event", "x-github-delivery", "x-hub-signature-256"),
               "slack": ("x-slack-signature", "x-slack-request-timestamp", "x-slack-retry-num"),
@@ -138,9 +158,99 @@ Resources:
           def _resp(status, body):
               return {"statusCode": status, "headers": {"content-type": "application/json"}, "body": body}
 
+          def _load_source_config(source):
+              if source in _SECRET_CACHE:
+                  return _SECRET_CACHE[source]
+              param_name = f"/fleet/inbox/{STACK_NAME}/{source}"
+              try:
+                  resp = ssm.get_parameter(Name=param_name, WithDecryption=True)
+              except Exception as exc:
+                  err_code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
+                  if err_code == "ParameterNotFound":
+                      return None
+                  raise
+              raw_val = str((resp.get("Parameter") or {}).get("Value") or "").strip()
+              if not raw_val:
+                  return None
+              if raw_val.startswith("{"):
+                  try:
+                      parsed = json.loads(raw_val)
+                  except ValueError:
+                      parsed = None
+                  if isinstance(parsed, dict):
+                      cfg = {
+                          "secret": str(
+                              parsed.get("secret")
+                              or parsed.get("signing_secret")
+                              or parsed.get("channel_token")
+                              or parsed.get("token")
+                              or ""
+                          ).strip(),
+                          "forward_only_unverified": bool(parsed.get("forward_only_unverified")),
+                      }
+                      _SECRET_CACHE[source] = cfg
+                      return cfg
+              cfg = {"secret": raw_val, "forward_only_unverified": False}
+              _SECRET_CACHE[source] = cfg
+              return cfg
+
+          def _verify_hmac_sha256(secret, payload_bytes, provided_sig, prefix="sha256="):
+              if not provided_sig:
+                  return False
+              sig = provided_sig.strip()
+              if prefix and sig.startswith(prefix):
+                  sig_val = sig
+              elif prefix == "sha256=":
+                  sig_val = prefix + sig
+              else:
+                  return False
+              expected = prefix + hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+              return hmac.compare_digest(sig_val.lower(), expected.lower())
+
+          def _verify_source_auth(source, headers, raw_body_bytes):
+              cfg = _load_source_config(source)
+              if cfg is None:
+                  if FORWARD_ONLY_UNVERIFIED_ENV:
+                      return True, ""
+                  return False, "source secret not configured"
+              if cfg.get("forward_only_unverified"):
+                  return True, ""
+              secret = cfg.get("secret") or ""
+              if not secret:
+                  return False, "source secret empty"
+              if source == "github":
+                  sig = str(headers.get("x-hub-signature-256") or "")
+                  if not sig.startswith("sha256="):
+                      return False, "missing github signature"
+                  return _verify_hmac_sha256(secret, raw_body_bytes, sig, "sha256="), "invalid github signature"
+              if source == "slack":
+                  ts_raw = str(headers.get("x-slack-request-timestamp") or "").strip()
+                  sig = str(headers.get("x-slack-signature") or "").strip()
+                  if not ts_raw or not sig:
+                      return False, "missing slack signature or timestamp"
+                  try:
+                      ts = int(ts_raw)
+                  except ValueError:
+                      return False, "invalid slack timestamp"
+                  if abs(int(time.time()) - ts) > 300:
+                      return False, "stale slack timestamp"
+                  basestring = f"v0:{ts_raw}:".encode("utf-8") + raw_body_bytes
+                  expected = "v0=" + hmac.new(secret.encode("utf-8"), basestring, hashlib.sha256).hexdigest()
+                  return hmac.compare_digest(sig.lower(), expected.lower()), "invalid slack signature"
+              goog_tok = str(headers.get("x-goog-channel-token") or "")
+              if goog_tok or source in ("gsuite", "gmail", "gcal", "gdrive"):
+                  if not goog_tok:
+                      return False, "missing google channel token"
+                  return hmac.compare_digest(goog_tok, secret), "invalid google channel token"
+              sig = str(headers.get("x-fleet-signature") or "").strip()
+              if not sig:
+                  return False, "missing webhook signature"
+              return _verify_hmac_sha256(secret, raw_body_bytes, sig, "sha256="), "invalid webhook signature"
+
           def handler(event, _ctx):
               params = event.get("pathParameters") or {}
-              token = str(params.get("token") or "")
+              headers = {str(k).lower(): v for k, v in (event.get("headers") or {}).items() if v is not None}
+              token = str(headers.get("x-fleet-ingest-token") or params.get("token") or "")
               if not INGEST_TOKEN or not hmac.compare_digest(token, INGEST_TOKEN):
                   return _resp(403, '{"error":"forbidden"}')
 
@@ -152,18 +262,26 @@ Resources:
                   return _resp(404, '{"error":"not found"}')
               allowed = ALLOWED_HEADERS.get(source, DEFAULT_PLUGIN_HEADERS)
 
-              raw_body = event.get("body") or ""
+              raw_body_str = event.get("body") or ""
               if event.get("isBase64Encoded"):
                   try:
-                      raw_body = base64.b64decode(raw_body).decode("utf-8")
+                      raw_body_bytes = base64.b64decode(raw_body_str)
+                      raw_body = raw_body_bytes.decode("utf-8")
                   except (ValueError, UnicodeDecodeError):
                       return _resp(400, '{"error":"invalid body encoding"}')
+              else:
+                  raw_body = raw_body_str
+                  raw_body_bytes = raw_body.encode("utf-8")
               if not raw_body:
                   return _resp(400, '{"error":"empty body"}')
-              if len(raw_body.encode("utf-8")) > 240000:
+              if len(raw_body_bytes) > 240000:
                   return _resp(413, '{"error":"payload too large"}')
 
-              headers = {str(k).lower(): v for k, v in (event.get("headers") or {}).items() if v is not None}
+              ok, reason = _verify_source_auth(source, headers, raw_body_bytes)
+              if not ok:
+                  status = 403 if "not configured" in reason else 401
+                  return _resp(status, json.dumps({"error": reason}))
+
               attrs = {"source": {"DataType": "String", "StringValue": source}}
               for name in allowed:
                   if len(attrs) >= 10:

@@ -25,6 +25,10 @@ Commands:
   ls              (admin) list devices
   revoke          (admin) revoke a device
   recover         (remote recovery) request, approve, or apply a recovery cert block
+  cert            (admin) renew device certs without blocklisting or list expiring certs
+  rex             (Passkey-gated) connect to remote Mac Rex terminal over yamux tunnel
+  isolate-lighthouse (root) set up _fleet-hub/_fleet-plugins users and migrate state
+  lockdown        (admin) toggle ssh_vnc_disabled and tls_enforced hardening flags
   auth            configure or inspect core edge OIDC SSO and CLI sessions
   ssh-login       request an ephemeral SSH user certificate from Fleet CA
   set             (admin) change a device's group (re-signs its cert)
@@ -67,43 +71,47 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 		if err := parseFlagsNoPositional("serve", rest); err != nil {
 			return true, err
 		}
-		return true, server.Serve(paths.APIPort(), "0.0.0.0")
+		return true, server.Serve(paths.APIPort(), "")
 	}
 	handlers := map[string]func([]string, *IO) error{
-		"init":           cmdInit,
-		"join":           cmdJoin,
-		"approve":        cmdApprove,
-		"approve-mobile": cmdApproveMobile,
-		"ls":             cmdLS,
-		"revoke":         cmdRevoke,
-		"recover":        cmdRecover,
-		"auth":           cmdAuth,
-		"ssh-login":      cmdSSHLogin,
-		"set":            cmdSet,
-		"set-profile":    cmdSetProfile,
-		"set-tags":       cmdSetTags,
-		"sync":           cmdSync,
-		"sync-owner":     cmdSyncOwner,
-		"release":        cmdRelease,
-		"status":         cmdStatus,
-		"node":           cmdNode,
-		"browser":        cmdBrowser,
-		"ddns":           cmdDDNS,
-		"proxy":          cmdProxy,
-		"tls":            cmdTLS,
-		"edge":           cmdEdge,
-		"agents":         cmdAgents,
-		"events":         cmdEvents,
-		"usage":          cmdUsage,
-		"statusline":     cmdStatusLine,
-		"session":        cmdSession,
-		"assistant":      cmdAssistant,
-		"memory":         cmdMemory,
-		"style":          cmdStyle,
-		"mcp":            cmdMCP,
-		"plugin":         cmdPlugin,
-		"plugin-runtime": cmdPluginRuntime,
-		"agent-hook":     cmdAgentHook,
+		"init":               cmdInit,
+		"join":               cmdJoin,
+		"approve":            cmdApprove,
+		"approve-mobile":     cmdApproveMobile,
+		"ls":                 cmdLS,
+		"revoke":             cmdRevoke,
+		"recover":            cmdRecover,
+		"cert":               cmdCert,
+		"rex":                cmdRex,
+		"isolate-lighthouse": cmdIsolateLighthouse,
+		"lockdown":           cmdLockdown,
+		"auth":               cmdAuth,
+		"ssh-login":          cmdSSHLogin,
+		"set":                cmdSet,
+		"set-profile":        cmdSetProfile,
+		"set-tags":           cmdSetTags,
+		"sync":               cmdSync,
+		"sync-owner":         cmdSyncOwner,
+		"release":            cmdRelease,
+		"status":             cmdStatus,
+		"node":               cmdNode,
+		"browser":            cmdBrowser,
+		"ddns":               cmdDDNS,
+		"proxy":              cmdProxy,
+		"tls":                cmdTLS,
+		"edge":               cmdEdge,
+		"agents":             cmdAgents,
+		"events":             cmdEvents,
+		"usage":              cmdUsage,
+		"statusline":         cmdStatusLine,
+		"session":            cmdSession,
+		"assistant":          cmdAssistant,
+		"memory":             cmdMemory,
+		"style":              cmdStyle,
+		"mcp":                cmdMCP,
+		"plugin":             cmdPlugin,
+		"plugin-runtime":     cmdPluginRuntime,
+		"agent-hook":         cmdAgentHook,
 	}
 	fn, ok := handlers[cmd]
 	if !ok {

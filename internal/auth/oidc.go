@@ -62,8 +62,16 @@ type IDTokenClaims struct {
 	Nonce    string   `json:"nonce"`
 	Email    string   `json:"email"`
 	Groups   []string `json:"groups"`
+	AMR      []string `json:"amr,omitempty"`
+	ACR      string   `json:"acr,omitempty"`
 	AuthTime int64    `json:"auth_time"`
 	Exp      int64    `json:"exp"`
+}
+
+// AuthURLOpts holds optional OIDC authorization request parameters for step-up authentication.
+type AuthURLOpts struct {
+	Prompt string
+	MaxAge *int
 }
 
 type jwkEntry struct {
@@ -205,8 +213,8 @@ func (c *OIDCClient) Discover(ctx context.Context, issuer string) (DiscoveryDoc,
 	return doc, nil
 }
 
-// BuildAuthURL constructs the authorization redirect URL for PKCE code flow.
-func BuildAuthURL(doc DiscoveryDoc, clientID, redirectURI, state, nonce, codeChallenge string) (string, error) {
+// BuildAuthURLWithOpts constructs an OIDC PKCE authorization URL with optional prompt/max_age step-up hints.
+func BuildAuthURLWithOpts(doc DiscoveryDoc, clientID, redirectURI, state, nonce, codeChallenge string, opts AuthURLOpts) (string, error) {
 	u, err := url.Parse(doc.AuthorizationEndpoint)
 	if err != nil {
 		return "", err
@@ -224,6 +232,12 @@ func BuildAuthURL(doc DiscoveryDoc, clientID, redirectURI, state, nonce, codeCha
 	q.Set("nonce", nonce)
 	q.Set("code_challenge", codeChallenge)
 	q.Set("code_challenge_method", "S256")
+	if p := strings.TrimSpace(opts.Prompt); p != "" {
+		q.Set("prompt", p)
+	}
+	if opts.MaxAge != nil && *opts.MaxAge >= 0 {
+		q.Set("max_age", fmt.Sprintf("%d", *opts.MaxAge))
+	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }

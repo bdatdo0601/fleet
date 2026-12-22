@@ -30,8 +30,11 @@ func TestAllPlaceholdersRendered(t *testing.T) {
 		if re.MatchString(out) {
 			t.Fatalf("leftover placeholders in %s:\n%s", kind, out)
 		}
-		if !strings.Contains(out, "drop_inactive: true") || !strings.Contains(out, "inactivity_timeout: 12h") {
-			t.Fatalf("expected 12h inactive tunnel cleanup in %s:\n%s", kind, out)
+		if !strings.Contains(out, "drop_inactive: true") || !strings.Contains(out, "inactivity_timeout: 15m") {
+			t.Fatalf("expected 15m inactive tunnel cleanup in %s:\n%s", kind, out)
+		}
+		if !strings.Contains(out, "drop_local_broadcast: true") || !strings.Contains(out, "drop_multicast: true") {
+			t.Fatalf("expected broadcast/multicast drop enabled in %s:\n%s", kind, out)
 		}
 		if kind == "lighthouse" {
 			for _, want := range []string{"port: 443", "port: 53", "proto: udp", "proto: tcp"} {
@@ -102,7 +105,7 @@ func TestConfigChangeRequiresRestart(t *testing.T) {
 	}
 
 	// Adding tunnels section requires restart.
-	withoutTunnels := strings.Replace(base, "tunnels:\n  drop_inactive: true\n  inactivity_timeout: 12h\n\n", "", 1)
+	withoutTunnels := strings.Replace(base, "tunnels:\n  drop_inactive: true\n  inactivity_timeout: 15m\n\n", "", 1)
 	if !ConfigChangeRequiresRestart(withoutTunnels, base) {
 		t.Fatal("expected adding tunnels section to require restart")
 	}
@@ -180,5 +183,31 @@ func TestRenderDisconnectInvalidAndManagedOutboundScope(t *testing.T) {
 	}
 	if ConfigChangeRequiresRestart(adminCfg, managedCfg) {
 		t.Fatal("expected firewall outbound change to be SIGHUP-reloadable without restart")
+	}
+
+	// Hardened mode: ssh_vnc_disabled=true and tls_enforced=true remove 22, 5900, 7443, and relays.
+	hardenedSettings := map[string]string{
+		"lighthouse_host":  "home.example.com",
+		"lighthouse_port":  "443",
+		"tls_enforced":     "true",
+		"ssh_vnc_disabled": "true",
+	}
+	lhHard, err := RenderForDevice("lighthouse", "lighthouse", hardenedSettings, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbid := range []string{"port: 22", "port: 5900", "port: 7443", "am_relay: true", "use_relays: true"} {
+		if strings.Contains(lhHard, forbid) {
+			t.Fatalf("hardened lighthouse config must not contain %q:\n%s", forbid, lhHard)
+		}
+	}
+	wsHard, err := RenderForDevice("mac", "workstation", hardenedSettings, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbid := range []string{"port: 22", "port: 5900", "port: 7443", "use_relays: true", "proto: any"} {
+		if strings.Contains(wsHard, forbid) {
+			t.Fatalf("hardened workstation config must not contain %q:\n%s", forbid, wsHard)
+		}
 	}
 }

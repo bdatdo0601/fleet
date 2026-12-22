@@ -37,17 +37,17 @@ relay:
   relays:
     - "@LIGHTHOUSE_IP@"
   am_relay: false
-  use_relays: true
+  use_relays: @RELAY_USE@
 
 tun:
   disabled: false
-  drop_local_broadcast: false
-  drop_multicast: false
+  drop_local_broadcast: true
+  drop_multicast: true
   mtu: 1300
 
 tunnels:
   drop_inactive: true
-  inactivity_timeout: 12h
+  inactivity_timeout: 15m
 
 logging:
   level: info
@@ -63,11 +63,4 @@ firewall:
   outbound:
 @OUTBOUND_RULES@
   inbound:
-    - proto: icmp
-      host: any
-    - port: 22 # SSH
-      proto: tcp
-      group: admin
-    - port: 5900 # Screen Sharing (only listens if enabled in System Settings)
-      proto: tcp
-      group: admin
+@INBOUND_RULES@

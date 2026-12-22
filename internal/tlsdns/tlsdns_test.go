@@ -1359,8 +1359,8 @@ func TestCachedRecordProviderSendsEdgeAndAdminTokens(t *testing.T) {
 			http.Error(w, "missing edge auth", http.StatusUnauthorized)
 			return
 		}
-		if r.Header.Get("X-Fleet-Admin-Token") != "admin-secret-xyz" {
-			http.Error(w, "missing admin token", http.StatusUnauthorized)
+		if r.Header.Get("X-Fleet-Admin-Token") != "" {
+			http.Error(w, "unexpected admin token", http.StatusUnauthorized)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(DNSSnapshot{

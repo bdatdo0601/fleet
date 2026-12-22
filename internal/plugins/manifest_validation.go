@@ -96,6 +96,9 @@ func ValidateManifest(m Manifest) error {
 	if err := validatePrerequisites(m.Prerequisites); err != nil {
 		return err
 	}
+	if err := validateRunAs(m.RunAs, m.Prerequisites); err != nil {
+		return err
+	}
 	if err := validateManifestActions(m.Actions); err != nil {
 		return err
 	}
@@ -187,6 +190,23 @@ func validatePrerequisites(prereqs []PrerequisiteSpec) error {
 		}
 	}
 	return nil
+}
+
+func validateRunAs(runAs string, prereqs []PrerequisiteSpec) error {
+	switch strings.ToLower(strings.TrimSpace(runAs)) {
+	case "", PluginRunAsPlugins:
+		return nil
+	case PluginRunAsOwner:
+		for _, pr := range prereqs {
+			kind := strings.ToLower(strings.TrimSpace(pr.Kind))
+			if kind == PrereqKindMacOSFullDiskAccess || kind == PrereqKindMacOSAutomation {
+				return nil
+			}
+		}
+		return errors.New("run_as \"owner\" requires a macos_full_disk_access or macos_automation prerequisite")
+	default:
+		return fmt.Errorf("unsupported run_as %q (expected %q or %q)", runAs, PluginRunAsPlugins, PluginRunAsOwner)
+	}
 }
 
 func validateConfigSpec(cfg *ConfigSpec) error {

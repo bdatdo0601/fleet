@@ -50,17 +50,33 @@ func validateYAMLSafeValue(label, val string) error {
 	return nil
 }
 
-// OutboundRulesYAML formats Nebula outbound firewall rules scoped to the device group.
-// Managed devices may initiate traffic only to the lighthouse control/edge/DNS plane,
-// while stateful conntrack still permits replies to admin-initiated connections.
-func OutboundRulesYAML(group string, apiPort int) string {
-	if strings.EqualFold(strings.TrimSpace(group), "managed") {
-		return fmt.Sprintf(`    - port: 443
+func settingTrue(settings map[string]string, key string) bool {
+	return strings.EqualFold(strings.TrimSpace(settings[key]), "true")
+}
+
+// OutboundRulesYAML formats default-deny Nebula outbound firewall rules scoped to the device group.
+// Every non-lighthouse group gets lighthouse-only access (443, 53, icmp, plus apiPort before TLS is enforced).
+// During rolling switchover (sshVNCDisabled == false), admin and workstation may also reach TCP 22/5900.
+func OutboundRulesYAML(group string, apiPort int, opts ...bool) string {
+	var tlsEnforced, sshVNCDisabled bool
+	if len(opts) > 0 {
+		tlsEnforced = opts[0]
+	}
+	if len(opts) > 1 {
+		sshVNCDisabled = opts[1]
+	}
+	g := strings.ToLower(strings.TrimSpace(group))
+	var b strings.Builder
+	b.WriteString(`    - port: 443
       proto: tcp
-      group: lighthouse
+      group: lighthouse`)
+	if !tlsEnforced && apiPort > 0 {
+		fmt.Fprintf(&b, `
     - port: %d
       proto: tcp
-      group: lighthouse
+      group: lighthouse`, apiPort)
+	}
+	b.WriteString(`
     - port: 53
       proto: udp
       group: lighthouse
@@ -69,11 +85,76 @@ func OutboundRulesYAML(group string, apiPort int) string {
       group: lighthouse
     - port: any
       proto: icmp
-      group: lighthouse`, apiPort)
+      group: lighthouse`)
+	if !sshVNCDisabled && (g == "admin" || g == "workstation" || g == "mobile-admin") {
+		b.WriteString(`
+    - port: 22
+      proto: tcp
+      host: any
+    - port: 5900
+      proto: tcp
+      host: any`)
+	}
+	return b.String()
+}
+
+// LighthouseOutboundRulesYAML formats outbound firewall rules for the lighthouse.
+func LighthouseOutboundRulesYAML(sshVNCDisabled bool) string {
+	if sshVNCDisabled {
+		return `    - port: any
+      proto: icmp
+      host: any`
 	}
 	return `    - port: any
-      proto: any
+      proto: icmp
+      host: any
+    - port: 22
+      proto: tcp
+      host: any
+    - port: 5900
+      proto: tcp
       host: any`
+}
+
+// InboundRulesYAML formats Nebula inbound firewall rules for kind ("lighthouse" or "mac").
+func InboundRulesYAML(kind string, apiPort int, tlsEnforced, sshVNCDisabled bool) string {
+	var b strings.Builder
+	b.WriteString(`    - proto: icmp
+      host: any`)
+	if !sshVNCDisabled {
+		b.WriteString(`
+    - port: 22 # SSH (switchover safety; removed when ssh_vnc_disabled=true)
+      proto: tcp
+      group: admin
+    - port: 22 # SSH (switchover safety; removed when ssh_vnc_disabled=true)
+      proto: tcp
+      group: workstation
+    - port: 5900 # Screen Sharing (switchover safety; removed when ssh_vnc_disabled=true)
+      proto: tcp
+      group: admin
+    - port: 5900 # Screen Sharing (switchover safety; removed when ssh_vnc_disabled=true)
+      proto: tcp
+      group: workstation`)
+	}
+	if kind == "lighthouse" {
+		if !tlsEnforced && apiPort > 0 {
+			fmt.Fprintf(&b, `
+    - port: %d # fleet API (removed once tls_enforced=true)
+      proto: tcp
+      host: any`, apiPort)
+		}
+		b.WriteString(`
+    - port: 443 # fleet HTTPS edge proxy (mesh-only TCP; router only forwards UDP 443)
+      proto: tcp
+      host: any
+    - port: 53 # fleet private mesh DNS
+      proto: udp
+      host: any
+    - port: 53 # fleet private mesh DNS over TCP
+      proto: tcp
+      host: any`)
+	}
+	return b.String()
 }
 
 // RenderForDevice builds a Nebula config for kind ("lighthouse" or "mac") and device group.
@@ -124,6 +205,12 @@ func RenderForDevice(kind, group string, settings map[string]string, blocklist [
 		}
 	}
 	apiPort := paths.APIPort()
+	tlsEnforced := settingTrue(settings, "tls_enforced")
+	sshVNCDisabled := settingTrue(settings, "ssh_vnc_disabled")
+	relayFlag := "true"
+	if sshVNCDisabled {
+		relayFlag = "false"
+	}
 	replacements := []string{
 		"@NEBULA_ETC@", pkiDir,
 		"@LIGHTHOUSE_IP@", paths.LighthouseIP,
@@ -132,7 +219,11 @@ func RenderForDevice(kind, group string, settings map[string]string, blocklist [
 		"@LIGHTHOUSE_LAN_IP@", lanIP,
 		"@API_PORT@", strconv.Itoa(apiPort),
 		"@BLOCKLIST@", BlocklistYAML(blocklist),
-		"@OUTBOUND_RULES@", OutboundRulesYAML(group, apiPort),
+		"@OUTBOUND_RULES@", OutboundRulesYAML(group, apiPort, tlsEnforced, sshVNCDisabled),
+		"@LIGHTHOUSE_OUTBOUND@", LighthouseOutboundRulesYAML(sshVNCDisabled),
+		"@INBOUND_RULES@", InboundRulesYAML(kind, apiPort, tlsEnforced, sshVNCDisabled),
+		"@RELAY_AM@", relayFlag,
+		"@RELAY_USE@", relayFlag,
 	}
 	text := strings.NewReplacer(replacements...).Replace(string(raw))
 	if leftovers := placeholderRE.FindAllString(text, -1); len(leftovers) > 0 {

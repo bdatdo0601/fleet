@@ -50,6 +50,8 @@ type IdentityClaims struct {
 	Sub             string       `json:"sub,omitempty"`
 	Email           string       `json:"email,omitempty"`
 	Groups          []string     `json:"groups,omitempty"`
+	AMR             []string     `json:"amr,omitempty"`
+	ACR             string       `json:"acr,omitempty"`
 	AuthTime        int64        `json:"auth_time,omitempty"`
 	Device          DeviceClaims `json:"device"`
 	RevocationEpoch uint64       `json:"revocation_epoch,omitempty"`

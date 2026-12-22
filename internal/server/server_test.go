@@ -534,7 +534,7 @@ func TestServeUntilCanceledAbortsLongWatchImmediately(t *testing.T) {
 
 	serveDone := make(chan error, 1)
 	go func() {
-		serveDone <- serveUntilCanceled(ctx, srv, ln)
+		serveDone <- serveMultiUntilCanceled(ctx, srv, []net.Listener{ln})
 	}()
 
 	pollStarted := make(chan struct{})
@@ -1260,7 +1260,7 @@ func TestNodeWSFailClosedNonHelloPongRevokeAndShutdown(t *testing.T) {
 	srvCtx, cancelSrv := context.WithCancel(t.Context())
 	defer cancelSrv()
 	httpSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = serveUntilCanceled(srvCtx, httpSrv, ln) }()
+	go func() { _ = serveMultiUntilCanceled(srvCtx, httpSrv, []net.Listener{ln}) }()
 	wsURL := "ws://" + ln.Addr().String() + "/v1/node/ws"
 
 	// 2. Non-hello frame before hello is rejected (server closes connection immediately).
