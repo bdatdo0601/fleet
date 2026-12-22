@@ -250,7 +250,7 @@ func TestBuildAgentPlistWithPathEnvAndShell(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantPath := "/extra/bin:/proto/shims:/opt/homebrew/bin:/usr/bin:" + filepath.Join(home, ".local", "bin") + ":/usr/local/bin:/bin:/usr/sbin:/sbin"
+	wantPath := "/extra/bin:/proto/shims:/opt/homebrew/bin:/usr/bin:" + filepath.Join(home, ".local", "bin") + ":/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/bin:/usr/sbin:/sbin"
 	if !strings.Contains(withShell, "<string>"+wantPath+"</string>") {
 		t.Fatalf("unexpected PATH in plist:\nwant: %s\ngot:\n%s", wantPath, withShell)
 	}
