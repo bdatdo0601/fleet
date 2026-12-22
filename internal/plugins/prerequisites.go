@@ -12,7 +12,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
 const (
@@ -39,12 +42,13 @@ type PrerequisiteResult struct {
 
 // PrereqCheckOpts configures passive or active prerequisite probing.
 type PrereqCheckOpts struct {
-	GOOS     string
-	Passive  bool
-	Runner   CmdRunner
-	LookPath func(string) (string, error)
-	StatPath func(string) (os.FileInfo, error)
-	OpenRead func(string) error
+	GOOS      string
+	Passive   bool
+	Runner    CmdRunner
+	LookPath  func(string) (string, error)
+	StatPath  func(string) (os.FileInfo, error)
+	OpenRead  func(string) error
+	ShellPath func(context.Context) (string, error)
 }
 
 // PrereqSetupOpts configures interactive or non-interactive prerequisite remediation.
@@ -56,6 +60,33 @@ type PrereqSetupOpts struct {
 	Out         io.Writer
 }
 
+// CachedLoginShellPath returns a thread-safe function that probes the current user's login shell PATH at most once.
+// As root it returns an empty PATH without executing shell startup files.
+func CachedLoginShellPath() func(context.Context) (string, error) {
+	var (
+		mu   sync.Mutex
+		done bool
+		val  string
+		err  error
+	)
+	return func(ctx context.Context) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
+			return val, err
+		}
+		if os.Geteuid() == 0 {
+			done = true
+			return "", nil
+		}
+		p, pErr := paths.LoginShellPath(ctx, "", "", "")
+		if pErr == nil || ctx.Err() == nil {
+			val, err, done = p, pErr, true
+		}
+		return p, pErr
+	}
+}
+
 func (o PrereqCheckOpts) withDefaults() PrereqCheckOpts {
 	if strings.TrimSpace(o.GOOS) == "" {
 		o.GOOS = runtime.GOOS
@@ -63,6 +94,7 @@ func (o PrereqCheckOpts) withDefaults() PrereqCheckOpts {
 	if o.Runner == nil {
 		o.Runner = defaultCmdRunner
 	}
+	customLookPath := o.LookPath != nil
 	if o.LookPath == nil {
 		o.LookPath = exec.LookPath
 	}
@@ -71,6 +103,9 @@ func (o PrereqCheckOpts) withDefaults() PrereqCheckOpts {
 	}
 	if o.OpenRead == nil {
 		o.OpenRead = defaultOpenReadProbe
+	}
+	if o.ShellPath == nil && !customLookPath {
+		o.ShellPath = CachedLoginShellPath()
 	}
 	return o
 }
@@ -99,14 +134,38 @@ func expandHomeTilde(raw string) string {
 	return trimmed
 }
 
-func resolvePrereqBinary(name string, opts PrereqCheckOpts) (string, bool) {
+var prereqFallbackBinaryDirs = []string{
+	"/opt/homebrew/bin",
+	"/opt/homebrew/sbin",
+	"/usr/local/bin",
+	"/usr/local/sbin",
+	"~/.local/bin",
+	"/usr/sbin",
+	"/sbin",
+}
+
+func resolvePrereqBinary(ctx context.Context, name string, opts PrereqCheckOpts) (string, bool) {
 	if p, err := opts.LookPath(name); err == nil && p != "" {
 		return p, true
 	}
-	for _, dir := range []string{"/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin"} {
+	for _, dir := range prereqFallbackBinaryDirs {
 		cand := expandHomeTilde(filepath.Join(dir, name))
 		if info, err := opts.StatPath(cand); err == nil && !info.IsDir() {
 			return cand, true
+		}
+	}
+	if opts.ShellPath != nil {
+		if shellPath, err := opts.ShellPath(ctx); err == nil && shellPath != "" {
+			for dir := range strings.SplitSeq(shellPath, string(os.PathListSeparator)) {
+				dir = strings.TrimSpace(dir)
+				if dir == "" {
+					continue
+				}
+				cand := expandHomeTilde(filepath.Join(dir, name))
+				if info, err := opts.StatPath(cand); err == nil && !info.IsDir() {
+					return cand, true
+				}
+			}
 		}
 	}
 	return "", false
@@ -120,6 +179,25 @@ func resolvePluginRuntimeBinary(inst InstalledPlugin) string {
 	return argv[0]
 }
 
+func cacheShellPathFn(fn func(context.Context) (string, error)) func(context.Context) (string, error) {
+	if fn == nil {
+		return nil
+	}
+	var (
+		done bool
+		val  string
+		err  error
+	)
+	return func(ctx context.Context) (string, error) {
+		if done {
+			return val, err
+		}
+		val, err = fn(ctx)
+		done = true
+		return val, err
+	}
+}
+
 // CheckPrerequisites evaluates all manifest prerequisites for the current host OS.
 // When opts.Passive is true, checks never mutate host state or trigger macOS Automation consent popups.
 func CheckPrerequisites(ctx context.Context, inst InstalledPlugin, opts PrereqCheckOpts) []PrerequisiteResult {
@@ -128,7 +206,16 @@ func CheckPrerequisites(ctx context.Context, inst InstalledPlugin, opts PrereqCh
 		return nil
 	}
 	opts = opts.withDefaults()
-	_, brewFound := resolvePrereqBinary("brew", opts)
+	opts.ShellPath = cacheShellPathFn(opts.ShellPath)
+	brewChecked := false
+	brewFound := false
+	hasBrew := func() bool {
+		if !brewChecked {
+			brewChecked = true
+			_, brewFound = resolvePrereqBinary(ctx, "brew", opts)
+		}
+		return brewFound
+	}
 	runtimeBin := resolvePluginRuntimeBinary(inst)
 
 	out := make([]PrerequisiteResult, 0, len(specs))
@@ -150,12 +237,12 @@ func CheckPrerequisites(ctx context.Context, inst InstalledPlugin, opts PrereqCh
 
 		switch spec.Kind {
 		case PrereqKindBinary:
-			if binPath, ok := resolvePrereqBinary(spec.Name, opts); ok {
+			if binPath, ok := resolvePrereqBinary(ctx, spec.Name, opts); ok {
 				res.Status = PrereqStatusOK
 				res.Detail = binPath
 			} else {
 				res.Status = PrereqStatusMissing
-				res.CanAutoInstall = spec.BrewFormula != "" && brewFound
+				res.CanAutoInstall = spec.BrewFormula != "" && hasBrew()
 				res.Detail = fmt.Sprintf("%s not found in PATH", spec.Name)
 			}
 

@@ -50,8 +50,9 @@ func warnMissingPluginPrerequisites(cio *IO, stamp, stateDir string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	shellPath := plugins.CachedLoginShellPath()
 	for _, inst := range installed {
-		for _, pr := range plugins.CheckPrerequisites(ctx, inst, plugins.PrereqCheckOpts{Passive: true}) {
+		for _, pr := range plugins.CheckPrerequisites(ctx, inst, plugins.PrereqCheckOpts{Passive: true, ShellPath: shellPath}) {
 			if pr.Status != plugins.PrereqStatusMissing {
 				continue
 			}

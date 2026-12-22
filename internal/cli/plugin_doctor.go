@@ -54,10 +54,11 @@ func runLocalPluginDoctor(stateDir, target string) ([]server.PluginDoctorEntry, 
 		list = filtered
 	}
 	entries := make([]server.PluginDoctorEntry, 0, len(list))
+	shellPath := plugins.CachedLoginShellPath()
 	for _, p := range list {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		st := plugins.CheckHealth(ctx, p, nil)
-		prereqs := plugins.CheckPrerequisites(ctx, p, plugins.PrereqCheckOpts{Passive: true})
+		prereqs := plugins.CheckPrerequisites(ctx, p, plugins.PrereqCheckOpts{Passive: true, ShellPath: shellPath})
 		cancel()
 		relSt, _ := plugins.LoadReleaseState(p.Dir)
 		healthy := st.Healthy

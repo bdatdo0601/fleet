@@ -249,10 +249,11 @@ func (m *pluginManager) handleDoctor(w http.ResponseWriter, r *http.Request, _ *
 
 	entries := make([]PluginDoctorEntry, 0, len(list))
 	allHealthy := true
+	shellPath := plugins.CachedLoginShellPath()
 	for _, p := range list {
 		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 		st := plugins.CheckHealth(ctx, p, nil)
-		prereqs := plugins.CheckPrerequisites(ctx, p, plugins.PrereqCheckOpts{Passive: true})
+		prereqs := plugins.CheckPrerequisites(ctx, p, plugins.PrereqCheckOpts{Passive: true, ShellPath: shellPath})
 		cancel()
 		relSt, _ := plugins.LoadReleaseState(p.Dir)
 		healthy := st.Healthy

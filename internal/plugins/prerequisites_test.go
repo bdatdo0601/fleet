@@ -245,3 +245,90 @@ func TestCheckAndSetupPrerequisitesPassiveAndInteractive(t *testing.T) {
 		t.Fatalf("expected interactive prompts in output, got %q", outBuf.String())
 	}
 }
+
+func TestCheckPrerequisitesFindsSbinAndLoginShellBinaries(t *testing.T) {
+	t.Parallel()
+	const nvmBin = "/Users/tester/.config/nvm/versions/node/v26.13.1/bin"
+	notFound := errors.New("not found")
+
+	// 1. Binary in /opt/homebrew/sbin is found without calling ShellPath or looking up brew.
+	sbinInst := InstalledPlugin{
+		Manifest: Manifest{
+			Name: "big-boi-home",
+			Prerequisites: []PrerequisiteSpec{
+				{ID: "mosquitto", Kind: PrereqKindBinary, Name: "mosquitto", OS: []string{"darwin"}, BrewFormula: "mosquitto"},
+				{ID: "uv", Kind: PrereqKindBinary, Name: "uv", OS: []string{"darwin"}, BrewFormula: "uv"},
+			},
+		},
+	}
+	var shellCalls, brewCalls int
+	res := CheckPrerequisites(t.Context(), sbinInst, PrereqCheckOpts{
+		GOOS:    "darwin",
+		Passive: true,
+		LookPath: func(name string) (string, error) {
+			if name == "brew" {
+				brewCalls++
+			}
+			if name == "uv" {
+				return "/Users/tester/.local/bin/uv", nil
+			}
+			return "", notFound
+		},
+		StatPath: func(p string) (os.FileInfo, error) {
+			if p == "/opt/homebrew/sbin/mosquitto" {
+				return fakeFileInfo{name: "mosquitto"}, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		ShellPath: func(context.Context) (string, error) {
+			shellCalls++
+			return nvmBin, nil
+		},
+	})
+	if len(res) != 2 || res[0].Status != PrereqStatusOK || res[0].Detail != "/opt/homebrew/sbin/mosquitto" || res[1].Status != PrereqStatusOK {
+		t.Fatalf("unexpected sbin results: %+v", res)
+	}
+	if shellCalls != 0 || brewCalls != 0 {
+		t.Fatalf("expected no shell or brew probes when binaries found in LookPath/sbin, got shell=%d brew=%d", shellCalls, brewCalls)
+	}
+
+	// 2. Multiple binaries missing from LookPath and static dirs fall back to ShellPath once.
+	shellInst := InstalledPlugin{
+		Manifest: Manifest{
+			Name: "big-boi-home",
+			Prerequisites: []PrerequisiteSpec{
+				{ID: "mosquitto", Kind: PrereqKindBinary, Name: "mosquitto", OS: []string{"darwin"}},
+				{ID: "node", Kind: PrereqKindBinary, Name: "node", OS: []string{"darwin"}},
+				{ID: "npm", Kind: PrereqKindBinary, Name: "npm", OS: []string{"darwin"}},
+			},
+		},
+	}
+	res = CheckPrerequisites(t.Context(), shellInst, PrereqCheckOpts{
+		GOOS:    "darwin",
+		Passive: true,
+		LookPath: func(string) (string, error) {
+			return "", notFound
+		},
+		StatPath: func(p string) (os.FileInfo, error) {
+			switch p {
+			case "/opt/homebrew/sbin/mosquitto", nvmBin + "/node", nvmBin + "/npm":
+				return fakeFileInfo{name: filepath.Base(p)}, nil
+			default:
+				return nil, os.ErrNotExist
+			}
+		},
+		ShellPath: func(context.Context) (string, error) {
+			shellCalls++
+			return " " + nvmBin + " :/other/bin", nil
+		},
+	})
+	if len(res) != 3 ||
+		res[0].Status != PrereqStatusOK || res[0].Detail != "/opt/homebrew/sbin/mosquitto" ||
+		res[1].Status != PrereqStatusOK || res[1].Detail != nvmBin+"/node" ||
+		res[2].Status != PrereqStatusOK || res[2].Detail != nvmBin+"/npm" {
+		t.Fatalf("unexpected shell fallback results: %+v", res)
+	}
+	if shellCalls != 1 {
+		t.Fatalf("expected ShellPath to be called once, got %d", shellCalls)
+	}
+}

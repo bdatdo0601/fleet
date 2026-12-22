@@ -91,7 +91,7 @@ const (
 	EdgeLogPath         = "/var/log/fleet-edge.log"
 	DefaultBrewSymlink  = "/opt/homebrew/bin/fleet"
 	DefaultLocalSymlink = "/usr/local/bin/fleet"
-	StandardPathEnv     = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+	StandardPathEnv     = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
 	// RootPathEnv is the only PATH a root fleet process uses. Every directory is root-owned and
 	// SIP-protected, so a user-writable directory (e.g. /opt/homebrew/bin) can never supply a binary root runs.
 	RootPathEnv = "/usr/bin:/bin:/usr/sbin:/sbin"
