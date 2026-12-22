@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"github.com/bdatdo0601/fleet/internal/auth"
+	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/ws"
 )
@@ -146,10 +147,21 @@ func (a *VNCAgent) wsURL(path string, query url.Values) (string, error) {
 }
 
 func (a *VNCAgent) requestHeaders() map[string]string {
-	if tok := strings.TrimSpace(a.opts.AdminToken); tok != "" {
-		return map[string]string{"X-Fleet-Admin-Token": tok}
+	var hdrs map[string]string
+	setHeader := func(k, v string) {
+		if v == "" {
+			return
+		}
+		if hdrs == nil {
+			hdrs = map[string]string{}
+		}
+		hdrs[k] = v
 	}
-	return nil
+	setHeader("X-Fleet-Admin-Token", strings.TrimSpace(a.opts.AdminToken))
+	for k, v := range client.LocalEdgeHeaders(a.opts.APIURL) {
+		setHeader(k, v)
+	}
+	return hdrs
 }
 
 // Run maintains the control WebSocket to /v1/node/vnc-agent until ctx is canceled.

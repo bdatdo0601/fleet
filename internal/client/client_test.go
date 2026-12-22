@@ -239,3 +239,69 @@ func TestRedirectStripsAdminTokenAndURLHostValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalEdgeHeadersAndCallOverride(t *testing.T) {
+	// 1. Env var applies to plaintext loopback http/ws only.
+	t.Setenv("FLEET_EDGE_TOKEN", "env-edge-tok")
+	for _, u := range []string{"http://127.0.0.1:7443", "http://localhost:7443", "ws://127.0.0.1:7443/v1/node/ws"} {
+		hdrs := LocalEdgeHeaders(u)
+		if hdrs["X-Fleet-Edge-Token"] != "env-edge-tok" || hdrs["X-Fleet-Client-IP"] != "127.0.0.1" {
+			t.Fatalf("LocalEdgeHeaders(%q) = %+v, want env edge headers", u, hdrs)
+		}
+	}
+	for _, u := range []string{"https://127.0.0.1:443", "wss://127.0.0.1:443/v1/node/ws", "http://10.213.0.1:7443", "https://fleet.example.test"} {
+		if hdrs := LocalEdgeHeaders(u); len(hdrs) != 0 {
+			t.Fatalf("LocalEdgeHeaders(%q) = %+v, want empty", u, hdrs)
+		}
+	}
+
+	// 2. Call attaches env edge headers and allows caller headers to override them.
+	type seenHeaders struct {
+		edgeTok  string
+		clientIP string
+	}
+	seen := make(chan seenHeaders, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		seen <- seenHeaders{
+			edgeTok:  r.Header.Get("X-Fleet-Edge-Token"),
+			clientIP: r.Header.Get("X-Fleet-Client-IP"),
+		}
+	}))
+	defer srv.Close()
+
+	if err := Call(srv.URL, http.MethodGet, "/auto", nil, 2*time.Second, nil, nil); err != nil {
+		t.Fatalf("Call /auto failed: %v", err)
+	}
+	if got := <-seen; got.edgeTok != "env-edge-tok" || got.clientIP != "127.0.0.1" {
+		t.Fatalf("unexpected auto edge headers: %+v", got)
+	}
+
+	if err := Call(srv.URL, http.MethodGet, "/override", nil, 2*time.Second, map[string]string{
+		"X-Fleet-Edge-Token": "caller-tok",
+		"X-Fleet-Client-IP":  "10.213.0.2",
+	}, nil); err != nil {
+		t.Fatalf("Call /override failed: %v", err)
+	}
+	if got := <-seen; got.edgeTok != "caller-tok" || got.clientIP != "10.213.0.2" {
+		t.Fatalf("unexpected override edge headers: %+v", got)
+	}
+
+	// 3. Disk edge.token only applies when apiURL port matches fleet.json's loopback API port.
+	t.Setenv("FLEET_EDGE_TOKEN", "")
+	nebDir := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("FLEET_NEBULA_ETC", nebDir)
+	if err := os.WriteFile(filepath.Join(stateDir, "edge.token"), []byte("disk-edge-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nodeJSON := `{"name":"mini","api":"http://127.0.0.1:17443","state_dir":"` + stateDir + `"}`
+	if err := os.WriteFile(filepath.Join(nebDir, "fleet.json"), []byte(nodeJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if hdrs := LocalEdgeHeaders("http://127.0.0.1:17443/v1/providers"); hdrs["X-Fleet-Edge-Token"] != "disk-edge-tok" {
+		t.Fatalf("expected disk-edge-tok for matching loopback port, got %+v", hdrs)
+	}
+	if hdrs := LocalEdgeHeaders("http://127.0.0.1:19999/v1/providers"); len(hdrs) != 0 {
+		t.Fatalf("expected empty headers for non-matching loopback port, got %+v", hdrs)
+	}
+}

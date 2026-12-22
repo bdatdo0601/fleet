@@ -1619,6 +1619,54 @@ func TestDaemonWSClosesOnPongTimeout(t *testing.T) {
 	}
 }
 
+func TestDaemonWSSendsLocalEdgeHeaders(t *testing.T) {
+	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	t.Setenv("FLEET_EDGE_TOKEN", "ws-edge-tok")
+
+	gotHeaders := make(chan http.Header, 1)
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	mux.HandleFunc("/v1/node/ws", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Fleet-Edge-Token") != "ws-edge-tok" || r.Header.Get("X-Fleet-Client-IP") != "127.0.0.1" {
+			http.Error(w, "direct loopback access requires edge proxy token", http.StatusForbidden)
+			return
+		}
+		gotHeaders <- r.Header.Clone()
+		conn, uErr := ws.Upgrade(w, r)
+		if uErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = conn.ReadText(r.Context())
+	})
+
+	d, err := New(Opts{
+		Device:              "mini",
+		APIURL:              srv.URL,
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/node/ws"
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_ = d.runWSConnection(ctx, wsURL)
+
+	select {
+	case h := <-gotHeaders:
+		if h.Get("X-Fleet-Edge-Token") != "ws-edge-tok" || h.Get("X-Fleet-Client-IP") != "127.0.0.1" {
+			t.Fatalf("unexpected WS upgrade headers: %+v", h)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for /v1/node/ws upgrade with edge headers")
+	}
+}
+
 func TestCodexPermissionRequestDebounce(t *testing.T) {
 	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	var screenMu sync.Mutex
