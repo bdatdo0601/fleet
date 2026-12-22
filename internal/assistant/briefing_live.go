@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -27,10 +28,15 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	e.hydrateBriefingAttachedSessions(items)
 	var counts LiveBriefingCounts
 	counts.Total = len(items)
-	for _, it := range items {
-		if it.Urgency == "action" {
+	for i := range items {
+		items[i].ExternalLinks = dedupeBriefingExternalLinks(items[i].ExternalLinks, maxDigestExternalLinks)
+		items[i].WatchCondition = polishBriefingWatchCondition(items[i].WatchCondition)
+		switch strings.ToLower(strings.TrimSpace(items[i].Urgency)) {
+		case "action":
 			counts.Action++
-		} else {
+		case "low":
+			counts.Low++
+		default:
 			counts.FYI++
 		}
 	}
@@ -70,6 +76,8 @@ func (e *Engine) ClearLiveBriefingBoard(scope, groupKey string) (int, LiveBriefi
 		switch scope {
 		case "fyi":
 			match = it.Urgency == "fyi"
+		case "low":
+			match = it.Urgency == "low"
 		case "group":
 			match = it.GroupKey == groupKey
 		default:

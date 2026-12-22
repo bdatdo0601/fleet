@@ -111,7 +111,7 @@
     </select>
     <select class={SELECT_CLS} bind:value={outcome} aria-label="Filter outcome">
       <option value="all">All outcomes</option>
-      <option value="noise">Noise</option>
+      <option value="digest_only">Digest Only</option>
       <option value="surfaced">Surfaced Briefing</option>
       <option value="updated_briefing">Updated Briefing</option>
       <option value="resolved_briefing">Resolved Briefing</option>
@@ -121,7 +121,8 @@
       <option value="resolved">Resolved</option>
       <option value="snoozed">Snoozed</option>
       <option value="rule_created">Rule Created</option>
-      <option value="user_noise">Marked Noise</option>
+      <option value="rank_lower">Ranked Lower</option>
+      <option value="rank_higher">Ranked Higher</option>
       <option value="item_dropped">Dropped Item</option>
     </select>
     <button type="submit" class="btn btn-sm">Search</button>

@@ -100,7 +100,7 @@
       {
         initialName: seed?.name || "",
         initialMatchExpr: seed?.match_expr || "",
-        initialAction: seed?.action || "noise",
+        initialAction: seed?.action || "surface_briefing",
         initialChannel: seed?.action_params?.channel || "",
         initialReason: seed?.reason || "",
         onSaved: () => {
@@ -222,10 +222,6 @@
 
     if (act === "resolve_briefing") {
       return "ok" as const;
-    }
-
-    if (act === "noise") {
-      return "neutral" as const;
     }
 
     if (act === "pass_to_llm") {

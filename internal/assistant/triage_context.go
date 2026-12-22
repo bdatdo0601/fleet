@@ -496,7 +496,7 @@ func (s *Store) queryUserActionFeedbackLocked(cutoffISO string, queryLimit int) 
 		 LEFT JOIN assistant_briefing_items b ON b.id = d.briefing_id
 		 WHERE d.stage = 'user'
 		   AND d.created_at >= ?
-		   AND d.outcome IN ('open_thread', 'investigate', 'snoozed', 'rule_created', 'user_noise', 'item_dropped')
+		   AND d.outcome IN ('open_thread', 'investigate', 'snoozed', 'rule_created', 'user_noise', 'item_dropped', 'rank_lower', 'rank_higher')
 		 ORDER BY d.id DESC LIMIT ?`,
 		cutoffISO, queryLimit,
 	)
@@ -517,6 +517,10 @@ func (s *Store) queryUserActionFeedbackLocked(cutoffISO string, queryLimit int) 
 				verb = "investigated"
 			case "user_noise":
 				verb = "marked_noise"
+			case "rank_lower":
+				verb = "ranked_lower"
+			case "rank_higher":
+				verb = "ranked_higher"
 			case "item_dropped":
 				verb = "dropped_item"
 			}

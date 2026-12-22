@@ -94,7 +94,7 @@ func TestSchemaV4TopicRearchResetMigration(t *testing.T) {
 	}
 	userRule, err := st.UpsertTriageRule(TriageRule{
 		ID: "user-keep-rule", Name: "Keep My Rule", Enabled: true, Origin: TriageRuleOriginUser,
-		MatchExpr: `subject == "org/repo#2"`, Action: TriageRuleActionNoise,
+		MatchExpr: `subject == "org/repo#2"`, Action: TriageRuleActionSurfaceBriefing,
 	})
 	if err != nil {
 		t.Fatal(err)

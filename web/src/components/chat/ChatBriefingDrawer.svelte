@@ -40,6 +40,7 @@
   let busyIds = $state<Record<string, boolean>>({});
   let clearing = $state(false);
   let expandedGroups = $state<Record<string, boolean>>({});
+  let showLowPriority = $state(false);
   let showCleared = $state(false);
   let nowMs = $state(Date.now());
 
@@ -159,12 +160,7 @@
     try {
       const { ok, res } = await runBriefingDigestAction(item, action, opts, {
         onSuccess: () => {
-          if (
-            action === "done" ||
-            action === "defer" ||
-            action === "ignore_events" ||
-            action === "mark_noise"
-          ) {
+          if (action === "done" || action === "defer" || action === "ignore_events") {
             const remaining = board.items.filter((it) => it.digest_id !== id);
             applyBoard({
               ...board,
@@ -189,7 +185,7 @@
     }
   }
 
-  async function clearScope(scope: "fyi" | "group" | "all", groupKey = "") {
+  async function clearScope(scope: "fyi" | "low" | "group" | "all", groupKey = "") {
     if (clearing) {
       return;
     }
@@ -357,25 +353,59 @@
         </section>
       {/if}
 
-      {#each partition.groups as group (group.key)}
-        {@const open = isGroupExpanded(group.key, group.items.length, group.actionCount)}
-        <BriefingGroupCard
-          {group}
-          expanded={open}
-          {clearing}
-          {busyIds}
-          {timestampsById}
-          {nowMs}
-          {mergeTargets}
-          onToggleGroup={(key) => {
-            expandedGroups = { ...expandedGroups, [key]: !open };
-          }}
-          onClearGroup={(key) => clearScope("group", key)}
-          {onFocusTopic}
-          onRefreshBoard={refresh}
-          onAction={runItemAction}
-        />
-      {/each}
+      {#if partition.groups.length > 0 || partition.actionItems.length > 0}
+        {#each partition.groups as group (group.key)}
+          {@const open = isGroupExpanded(group.key, group.items.length, group.actionCount)}
+          <BriefingGroupCard
+            {group}
+            expanded={open}
+            {clearing}
+            {busyIds}
+            {timestampsById}
+            {nowMs}
+            {mergeTargets}
+            onToggleGroup={(key) => {
+              expandedGroups = { ...expandedGroups, [key]: !open };
+            }}
+            onClearGroup={(key) => clearScope("group", key)}
+            {onFocusTopic}
+            onRefreshBoard={refresh}
+            onAction={runItemAction}
+          />
+        {/each}
+      {/if}
+    {/if}
+
+    {#if partition.lowPriorityItems.length > 0}
+      <section class="pt-1 border-t border-border-subtle/70 shrink-0 min-w-0">
+        <div class="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            class="flex items-center gap-1.5 py-1 text-left bg-transparent border-0 text-[11px] font-medium text-text-soft hover:text-text cursor-pointer"
+            aria-expanded={showLowPriority ? "true" : "false"}
+            onclick={() => {
+              showLowPriority = !showLowPriority;
+            }}
+          >
+            <span>{showLowPriority ? "▾" : "▸"} Low priority ({partition.lowPriorityItems.length})</span>
+          </button>
+          <button
+            type="button"
+            class="btn px-2 py-[2px] text-[10.5px]"
+            disabled={clearing}
+            onclick={() => void clearScope("low")}
+          >
+            Clear low
+          </button>
+        </div>
+        {#if showLowPriority}
+          <div class="mt-1 flex flex-col gap-1.5 min-w-0">
+            {#each partition.lowPriorityItems as item (item.digest_id)}
+              {@render standaloneRow(item, false)}
+            {/each}
+          </div>
+        {/if}
+      </section>
     {/if}
 
     {#if (board.recently_cleared?.length ?? 0) > 0}

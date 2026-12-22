@@ -37,7 +37,7 @@ func (e *Engine) applyIntraSweepCorrelation(card *resolvedTriageCard, sweepKeyTo
 		return
 	}
 	act := strings.ToLower(strings.TrimSpace(card.Decision.Action))
-	if act == "noise" || act == "defer" || act == "resolve_briefing" {
+	if act == "digest_only" || act == "defer" || act == "resolve_briefing" {
 		return
 	}
 	for _, ek := range card.Correlation.EntityKeys {
@@ -182,10 +182,9 @@ func (e *Engine) applySingleTriageCard(
 	actorID := cmp.Or(dec.ActorID, "triage")
 
 	switch strings.ToLower(strings.TrimSpace(dec.Action)) {
-	case "noise":
-		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeNoise, dec.RuleID, actorType+":"+actorID, cmp.Or(dec.Reason, "noise"), nowISO)
-		st.NoiseCount++
-		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeNoise, chID, "", "", 0, nowISO)
+	case "digest_only", "noise":
+		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeDigestOnly, dec.RuleID, actorType+":"+actorID, cmp.Or(dec.Reason, "digest_only"), nowISO)
+		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeDigestOnly, chID, "", "", 0, nowISO)
 		return
 
 	case "defer":
@@ -217,9 +216,8 @@ func (e *Engine) applySingleTriageCard(
 				return
 			}
 		}
-		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeNoise, dec.RuleID, actorType+":"+actorID, "no_active_briefing_to_resolve", nowISO)
-		st.NoiseCount++
-		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeNoise, chID, "", "", 0, nowISO)
+		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeDigestOnly, dec.RuleID, actorType+":"+actorID, "no_active_briefing_to_resolve", nowISO)
+		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeDigestOnly, chID, "", "", 0, nowISO)
 		return
 
 	case "escalate_topic":
@@ -276,8 +274,11 @@ func (e *Engine) findBriefingTargetForCard(card resolvedTriageCard) *BriefingIte
 }
 
 func resolveBriefingTTLHours(tCfg EventTriageConfig, category, urgency string) string {
-	if strings.EqualFold(urgency, "action") {
+	switch strings.ToLower(strings.TrimSpace(urgency)) {
+	case "action":
 		return ""
+	case "low":
+		return formatTimerUTC(time.Now().UTC().Add(6 * time.Hour))
 	}
 	cat := strings.ToLower(strings.TrimSpace(category))
 	hrs := tCfg.FYIttlHoursByCategory[cat]
@@ -302,16 +303,23 @@ type preparedBriefingMutation struct {
 	isResearch   bool
 }
 
-func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg EventTriageConfig, now time.Time) preparedBriefingMutation {
-	isResearch := dec.Action == "research_briefing"
-	urgency := cmp.Or(strings.ToLower(strings.TrimSpace(dec.Urgency)), "fyi")
-	if urgency != "action" {
+func resolvePreparedUrgencyAndScore(pkt DigestPacket, rawUrgency string, rawScore int) (string, int) {
+	urgency := cmp.Or(strings.ToLower(strings.TrimSpace(rawUrgency)), "fyi")
+	if urgency != "action" && urgency != "low" {
 		urgency = "fyi"
 	}
-	score := dec.PriorityScore
-	if score <= 0 {
-		score = fallbackPriorityScoreForPacket(pkt, urgency)
+	if rawScore > 0 {
+		return urgency, rawScore
 	}
+	if urgency == "low" {
+		return urgency, 15
+	}
+	return urgency, fallbackPriorityScoreForPacket(pkt, urgency)
+}
+
+func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg EventTriageConfig, now time.Time) preparedBriefingMutation {
+	isResearch := dec.Action == "research_briefing"
+	urgency, score := resolvePreparedUrgencyAndScore(pkt, dec.Urgency, dec.PriorityScore)
 	headline := polishBriefingHeadline(dec.Headline)
 	if headline == "" && pkt.PacketSummary != nil {
 		headline = polishBriefingHeadline(pkt.PacketSummary.Headline)
@@ -497,6 +505,8 @@ func (e *Engine) executeBriefingMutationCard(
 	pkt := card.Packet
 	target := e.resolveMutationTargetWithGuardrails(card, tCfg)
 	dec := card.Decision
+	e.polishBriefingCardWithClairic(ctx, cfg, pkt, target, &dec)
+	sanitizePreparedCardFields(&dec)
 	prep := prepareBriefingMutation(pkt, dec, tCfg, now)
 	applyAgentBriefingOverrides(pkt, &prep.targetState, &prep.urgency)
 

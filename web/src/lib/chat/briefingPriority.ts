@@ -109,6 +109,10 @@ export function formatBriefingSummaryText(counts: LiveBriefingCounts) {
     parts.push(`${counts.fyi} FYI`);
   }
 
+  if ((counts.low ?? 0) > 0) {
+    parts.push(`${counts.low} low`);
+  }
+
   if (counts.deferred > 0) {
     parts.push(`${counts.deferred} deferred`);
   }
@@ -158,6 +162,7 @@ export function computeLiveBriefingCounts(
 ) {
   let action = 0;
   let fyi = 0;
+  let low = 0;
 
   for (const it of items) {
     const urg = (it.urgency || '').trim().toLowerCase();
@@ -165,6 +170,8 @@ export function computeLiveBriefingCounts(
 
     if (urg === 'action' || sev === 'critical' || sev === 'error' || sev === 'warn') {
       action += 1;
+    } else if (urg === 'low' || ((it.priority_score ?? 0) > 0 && (it.priority_score ?? 0) < 30)) {
+      low += 1;
     } else {
       fyi += 1;
     }
@@ -175,6 +182,7 @@ export function computeLiveBriefingCounts(
     total: items.length,
     action,
     fyi,
+    low,
   } satisfies LiveBriefingCounts;
 }
 

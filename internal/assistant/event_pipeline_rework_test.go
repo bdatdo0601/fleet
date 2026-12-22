@@ -118,13 +118,13 @@ func TestPipelineSinglePathDigestExpiredRulesAndLegacyConfig(t *testing.T) {
 	// Verify expired triage rule is skipped while active rule runs cleanly on Triage sweep.
 	if _, err := eng.store.UpsertTriageRule(TriageRule{
 		ID:        "r-expired",
-		Name:      "Expired noise mute",
+		Name:      "Expired defer rule",
 		Enabled:   true,
 		Origin:    TriageRuleOriginUser,
 		MatchExpr: `type == "github.pr.opened"`,
-		Action:    TriageRuleActionNoise,
+		Action:    TriageRuleActionDeferToSchedule,
 		ExpiresAt: now.Add(-time.Hour).Format(time.RFC3339),
-		Reason:    "temporary mute",
+		Reason:    "temporary defer",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -268,9 +268,9 @@ func TestDeadEventsListReplayDiscardAndSelfConfigTools(t *testing.T) {
 		"rule_id":     "quiet-briefs",
 		"rule_name":   "Show less deploy info",
 		"match_expr":  `type == "deploy.info"`,
-		"action_type": "noise",
+		"action_type": "defer_to_schedule",
 		"hours":       4,
-		"reason":      "User requested fewer deploy briefings",
+		"reason":      "User requested deferred deploy briefings",
 	}, "", chatCtx); err != nil {
 		t.Fatal(err)
 	}

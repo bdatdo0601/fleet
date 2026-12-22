@@ -13,6 +13,8 @@ export type DigestActionKind =
   | 'ignore_events'
   | 'add_rule'
   | 'mark_noise'
+  | 'rank_lower'
+  | 'rank_higher'
   | 'drop_item';
 
 export interface DigestActionToastOpts {
@@ -71,8 +73,12 @@ export function digestActionToastMessage(
     return 'Triage rule added';
   }
 
-  if (action === 'mark_noise') {
-    return 'Marked noise & taught triage';
+  if (action === 'mark_noise' || action === 'rank_lower') {
+    return 'Ranked lower & updated triage preferences';
+  }
+
+  if (action === 'rank_higher') {
+    return 'Ranked higher & updated triage preferences';
   }
 
   if (action === 'drop_item') {

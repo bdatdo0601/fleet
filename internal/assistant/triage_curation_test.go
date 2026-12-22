@@ -88,29 +88,29 @@ func TestMarkNoisePinsPolicyCreatesRuleAndUpdatesPrecision(t *testing.T) {
 	}
 
 	res, err := eng.ExecuteDigestActionWithOptions(t.Context(), br.ID, DigestActionOptions{
-		Action:        "mark_noise",
+		Action:        "rank_lower",
 		NoiseCategory: "promo",
-		PolicyRule:    "Never surface promotions or ads.",
-		MuteSource:    true,
+		PolicyRule:    "Rank promotions and ads as low priority.",
+		MuteSource:    true, // ignored — muting removed
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res["action"] != "mark_noise" || res["rule"] == nil {
-		t.Fatalf("expected mark_noise response with created rule, got %+v", res)
+	if res["action"] != "rank_lower" || res["rule"] != nil {
+		t.Fatalf("expected rank_lower response without creating a mute rule, got %+v", res)
 	}
 
 	gotBr, _ := eng.store.GetBriefingItem(br.ID)
-	if gotBr == nil || gotBr.State != BriefingStateDismissed {
-		t.Fatalf("expected briefing dismissed after mark_noise, got %+v", gotBr)
+	if gotBr == nil || gotBr.Urgency != "low" || gotBr.PriorityScore != 15 {
+		t.Fatalf("expected briefing ranked low (score=15) after rank_lower, got %+v", gotBr)
 	}
 	rules, err := eng.store.ListTriageRules()
-	if err != nil || len(rules) != 1 || rules[0].Action != TriageRuleActionNoise {
-		t.Fatalf("expected 1 Stage 0 noise rule created, got %+v err=%v", rules, err)
+	if err != nil || len(rules) != 0 {
+		t.Fatalf("expected 0 Stage 0 mute rules created, got %+v err=%v", rules, err)
 	}
 	pol := eng.readTriagePolicyMarkdownLocked()
 	pinned, _ := ParseTriagePolicySections(pol)
-	if len(pinned) != 1 || pinned[0] != "Never surface promotions or ads." {
+	if len(pinned) != 1 || pinned[0] != "Rank promotions and ads as low priority." {
 		t.Fatalf("expected policy rule pinned in TRIAGE_POLICY.md, got %q", pol)
 	}
 	stats, err := eng.store.ComputeSourceSignalStats(30)
@@ -118,8 +118,8 @@ func TestMarkNoisePinsPolicyCreatesRuleAndUpdatesPrecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	sig := lookupPacketSourceSignal(pkt, stats)
-	if sig == nil || sig.UserNoise != 1 || sig.RuleCreated != 1 || sig.SignalLabel != "low_signal" {
-		t.Fatalf("expected low_signal with user_noise=1 and rule_created=1, got %+v", sig)
+	if sig == nil || sig.RankedLower != 1 || sig.SignalLabel != "low_signal" {
+		t.Fatalf("expected low_signal with ranked_lower=1, got %+v", sig)
 	}
 }
 
@@ -426,7 +426,7 @@ func TestBriefingDoneIsReadAckAndFutureEventResurfaces(t *testing.T) {
 		t.Fatalf("expected legacy cleared_from_board excluded from feedback, got %v", fbAfterLegacy)
 	}
 
-	// Explicit mark_noise still marks BriefingStateDismissed and closure_kind="user_noise".
+	// Legacy mark_noise aliases to rank_lower: card stays active as low priority instead of dismissing.
 	noiseBr, err := eng.store.CreateBriefingItem(BriefingItem{
 		ID:        "br-noise-explicit",
 		ChannelID: "general",
@@ -447,12 +447,13 @@ func TestBriefingDoneIsReadAckAndFutureEventResurfaces(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	closedNoise, _ := eng.store.GetBriefingItem(noiseBr.ID)
-	if closedNoise == nil || closedNoise.State != BriefingStateDismissed {
-		t.Fatalf("expected mark_noise briefing dismissed, got %+v", closedNoise)
+	rankedNoise, _ := eng.store.GetBriefingItem(noiseBr.ID)
+	if rankedNoise == nil || rankedNoise.State != BriefingStateActive || rankedNoise.Urgency != "low" || rankedNoise.PriorityScore != 15 {
+		t.Fatalf("expected mark_noise briefing kept active as low priority (15), got %+v", rankedNoise)
 	}
-	if got := buildPriorClosedBriefingView(closedNoise)["closure_kind"]; got != "user_noise" {
-		t.Fatalf("expected mark_noise closure_kind=user_noise, got %v", got)
+	fbAfterRank, _ := eng.store.ListRecentBriefingUserFeedback(20)
+	if !strings.Contains(strings.Join(fbAfterRank, "\n"), "ranked_lower [low/mail]") {
+		t.Fatalf("expected ranked_lower feedback for mark_noise alias, got %v", fbAfterRank)
 	}
 
 	// New event on the same trace_key as a Done briefing resurfaces cleanly with user_acknowledged context.
@@ -477,7 +478,7 @@ func TestBriefingDoneIsReadAckAndFutureEventResurfaces(t *testing.T) {
 		t.Fatalf("expected neutral source_signal with dismiss_rate=0, got %+v", sigView)
 	}
 	live, err := eng.store.ListLiveBriefingItems("")
-	if err != nil || len(live) != 1 || live[0].TraceKey != lastTraceKey {
+	if err != nil || len(live) != 2 || live[0].TraceKey != lastTraceKey || live[1].ID != noiseBr.ID {
 		t.Fatalf("expected new event to resurface as live briefing, got %+v err=%v", live, err)
 	}
 }

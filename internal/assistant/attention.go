@@ -653,7 +653,6 @@ func (e *Engine) actOnAttentionTopicWithSkip(ctx context.Context, topicID, actio
 
 	act := strings.ToLower(strings.TrimSpace(action))
 	var patch TopicPatch
-	var rule *TriageRule
 	switch act {
 	case "done":
 		done := TopicStatusDone
@@ -669,44 +668,18 @@ func (e *Engine) actOnAttentionTopicWithSkip(ctx context.Context, topicID, actio
 		until := formatTimerUTC(time.Now().UTC().Add(time.Duration(hours) * time.Hour))
 		patch.DeferredUntil = &until
 	case "snooze":
-		if muteTarget == "" {
-			return nil, newErr("topic has no rule target binding", 400)
-		}
 		if hours <= 0 {
 			hours = 4
 		}
+		hours = min(hours, 168)
 		until := formatTimerUTC(time.Now().UTC().Add(time.Duration(hours) * time.Hour))
-		added, mErr := e.store.UpsertTriageRule(TriageRule{
-			Name:      fmt.Sprintf("Snooze %s (%dh)", cmp.Or(top.Title, muteTarget), hours),
-			Enabled:   true,
-			Origin:    TriageRuleOriginUser,
-			MatchExpr: fmt.Sprintf(`subject == %q`, muteTarget),
-			Action:    TriageRuleActionNoise,
-			ExpiresAt: until,
-			Reason:    fmt.Sprintf("Snoozed %dh from %s", hours, cmp.Or(top.Title, top.Slug, top.ID)),
-		})
-		if mErr != nil {
-			return nil, mErr
-		}
-		rule = &added
+		patch.DeferredUntil = &until
 		cleared := false
 		patch.NeedsUser = &cleared
 	case "mute":
-		if muteTarget == "" {
-			return nil, newErr("topic has no rule target binding", 400)
+		if muteTarget != "" {
+			_, _ = e.AppendPinnedTriagePolicyRule(fmt.Sprintf("Rank %s low priority unless urgent or mentioning me directly.", muteTarget))
 		}
-		added, mErr := e.store.UpsertTriageRule(TriageRule{
-			Name:      fmt.Sprintf("Mute %s", cmp.Or(top.Title, muteTarget)),
-			Enabled:   true,
-			Origin:    TriageRuleOriginUser,
-			MatchExpr: fmt.Sprintf(`subject == %q`, muteTarget),
-			Action:    TriageRuleActionNoise,
-			Reason:    fmt.Sprintf("Muted from %s", cmp.Or(top.Title, top.Slug, top.ID)),
-		})
-		if mErr != nil {
-			return nil, mErr
-		}
-		rule = &added
 		done := TopicStatusDone
 		patch.Status = &done
 	default:
@@ -724,8 +697,5 @@ func (e *Engine) actOnAttentionTopicWithSkip(ctx context.Context, topicID, actio
 		Data:      map[string]any{"kind": "topic", "topic_id": updated.ID, "action": act},
 	})
 	resp := map[string]any{"ok": true, "action": act, "topic": updated}
-	if rule != nil {
-		resp["rule"] = *rule
-	}
 	return resp, nil
 }

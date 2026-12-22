@@ -25,6 +25,7 @@ const digestPacketSelectCols = `
 
 // AppendDigestEventInput holds normalized event attributes appended to a collecting Digest packet.
 type AppendDigestEventInput struct {
+	TargetDigestID               string
 	TraceKey                     string
 	Category                     string
 	Archetype                    string
@@ -174,7 +175,7 @@ func (s *Store) AppendEventToDigestPacket(in AppendDigestEventInput) (DigestPack
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	existing, found, err := findOpenCollectingPacketTx(tx, traceKey, category, subject, maxEvents)
+	existing, found, err := findTargetOrMatchingOpenPacketTx(tx, in.TargetDigestID, traceKey, category, subject, maxEvents)
 	if err != nil {
 		return DigestPacket{}, false, err
 	}
@@ -182,6 +183,75 @@ func (s *Store) AppendEventToDigestPacket(in AppendDigestEventInput) (DigestPack
 		return createNewDigestPacketTx(tx, in, traceKey, category, subject, nowISO)
 	}
 	return appendToExistingDigestPacketTx(tx, existing, in, maxEvents, nowISO)
+}
+
+func findTargetOrMatchingOpenPacketTx(tx *sql.Tx, targetID, traceKey, category, subject string, maxEvents int) (DigestPacket, bool, error) {
+	if cleanID := strings.TrimSpace(targetID); cleanID != "" {
+		pkt, err := scanDigestPacket(tx.QueryRow(
+			`SELECT `+digestPacketSelectCols+` FROM assistant_digests
+			 WHERE id = ? AND packet_state = ?`,
+			cleanID, PacketStateCollecting,
+		))
+		if err == nil {
+			if maxEvents <= 0 || pkt.EventCount < maxEvents {
+				return pkt, true, nil
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return DigestPacket{}, false, err
+		}
+	}
+	return findOpenCollectingPacketTx(tx, traceKey, category, subject, maxEvents)
+}
+
+// HasOpenCollectingPacketMatch reports whether deterministic keys match an open collecting Digest packet.
+func (s *Store) HasOpenCollectingPacketMatch(traceKey, category, subject string, maxEvents int) bool {
+	if s == nil || s.db == nil {
+		return false
+	}
+	cat := cmp.Or(strings.ToLower(strings.TrimSpace(category)), "other")
+	subj := truncateText(strings.TrimSpace(subject), 240)
+	tk := truncateText(strings.ToLower(strings.TrimSpace(traceKey)), 200)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, found, err := findOpenCollectingPacketTx(tx, tk, cat, subj, maxEvents)
+	return err == nil && found
+}
+
+// ListOpenCollectingPackets returns up to limit recent open collecting Digest packets in category.
+func (s *Store) ListOpenCollectingPackets(category string, limit int) ([]DigestPacket, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 6
+	}
+	cleanCat := strings.ToLower(strings.TrimSpace(category))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(
+		`SELECT `+digestPacketSelectCols+` FROM assistant_digests
+		 WHERE packet_state = ? AND category = ?
+		 ORDER BY updated_at DESC, id DESC LIMIT ?`,
+		PacketStateCollecting, cleanCat, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DigestPacket
+	for rows.Next() {
+		pkt, sErr := scanDigestPacket(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, pkt)
+	}
+	return out, rows.Err()
 }
 
 func createNewDigestPacketTx(tx *sql.Tx, in AppendDigestEventInput, traceKey, category, subject, nowISO string) (DigestPacket, bool, error) {
@@ -690,11 +760,12 @@ func (s *Store) ListDigestPacketsPage(opts DigestListOptions) (DigestPage, error
 	queryArgs := append(slicesCloneAny(args), limit+1)
 
 	s.mu.Lock()
-	var collecting, triaging, deferred, triaged, noise int
+	var collecting, triaging, deferred, triaged, digestOnly, noise int
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE packet_state = ?`, PacketStateCollecting).Scan(&collecting)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE packet_state = ?`, PacketStateTriaging).Scan(&triaging)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE packet_state = ?`, PacketStateDeferred).Scan(&deferred)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE packet_state = ?`, PacketStateTriaged).Scan(&triaged)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE triage_outcome = ?`, TriageOutcomeDigestOnly).Scan(&digestOnly)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE triage_outcome = ?`, TriageOutcomeNoise).Scan(&noise)
 
 	items, err := s.queryDigestPacketsPageLocked(whereSQL, queryArgs, limit)
@@ -739,6 +810,7 @@ func (s *Store) ListDigestPacketsPage(opts DigestListOptions) (DigestPage, error
 		TriagingCount:   triaging,
 		DeferredCount:   deferred,
 		TriagedCount:    triaged,
+		DigestOnlyCount: digestOnly,
 		NoiseCount:      noise,
 	}, nil
 }

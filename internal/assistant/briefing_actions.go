@@ -154,8 +154,10 @@ func (e *Engine) ExecuteDigestActionWithOptions(ctx context.Context, id string, 
 		res, actErr = e.execBriefingOpenThread(item, chID, cleanNote, opts.ForceNewTopic, nowISO)
 	case "investigate":
 		res, actErr = e.execBriefingInvestigate(ctx, item, chID, cleanNote, nowISO)
-	case "mark_noise", "noise":
-		res, actErr = e.execBriefingMarkNoise(ctx, item, opts, chID, cleanNote, now, nowISO)
+	case "mark_noise", "noise", "rank_lower":
+		res, actErr = e.execBriefingRankFeedback(item, opts, chID, cleanNote, "lower", nowISO)
+	case "rank_higher":
+		res, actErr = e.execBriefingRankFeedback(item, opts, chID, cleanNote, "higher", nowISO)
 	case "drop_item":
 		res, actErr = e.execBriefingDropItem(item, opts, chID, cleanNote, nowISO)
 	default:
@@ -232,13 +234,16 @@ func (e *Engine) execBriefingAddRule(ctx context.Context, item *BriefingItem, op
 			matchExpr = fmt.Sprintf(`category == %q`, cmp.Or(item.Category, "other"))
 		}
 	}
-	ruleAction := cmp.Or(strings.TrimSpace(opts.RuleAction), TriageRuleActionNoise)
+	ruleAction := cmp.Or(strings.TrimSpace(opts.RuleAction), TriageRuleActionSurfaceBriefing)
+	if strings.EqualFold(ruleAction, "noise") {
+		return nil, newErr(`triage rule action "noise" has been removed; use rank_lower feedback or grouping instead`, http.StatusBadRequest)
+	}
 	var expAt string
 	if opts.Hours > 0 {
 		expAt = formatTimerUTC(now.UTC().Add(time.Duration(opts.Hours) * time.Hour))
 	}
 	rule, err := e.store.UpsertTriageRule(TriageRule{
-		Name:      cmp.Or(strings.TrimSpace(opts.RuleName), "Mute "+truncateText(cmp.Or(item.Headline, item.Subject, item.Category), 48)),
+		Name:      cmp.Or(strings.TrimSpace(opts.RuleName), "Route "+truncateText(cmp.Or(item.Headline, item.Subject, item.Category), 48)),
 		Enabled:   true,
 		Origin:    TriageRuleOriginUser,
 		MatchExpr: matchExpr,

@@ -166,8 +166,8 @@ func TestSinglePassTriagePrioritizesAllPackets(t *testing.T) {
 	_ = seedCollectingDigestPacket(t, eng, "github:org/repo#10", "work", "github", "warn", "Follow-up docs PR", "Review wording", 4, now.Add(-1*time.Minute))
 
 	st := eng.RunTriageSweep(t.Context(), now, TriageSweepOptions{Mode: "sweep", Force: true})
-	if st.NoiseCount != 1 || st.DirectNotifiedCount != 3 {
-		t.Fatalf("expected 1 noise and 3 surfaced briefings, got %+v", st)
+	if st.DirectNotifiedCount != 4 {
+		t.Fatalf("expected 4 ranked briefings (no mute/noise drop), got %+v", st)
 	}
 
 	mu.Lock()
@@ -179,8 +179,8 @@ func TestSinglePassTriagePrioritizesAllPackets(t *testing.T) {
 	}
 
 	noisePkt, _ := eng.store.GetDigestPacket(pNoise.ID)
-	if noisePkt.PacketState != PacketStateTriaged || noisePkt.TriageOutcome != TriageOutcomeNoise {
-		t.Fatalf("expected noise packet triaged/noise, got %+v", noisePkt)
+	if noisePkt.PacketState != PacketStateTriaged || noisePkt.TriageOutcome != TriageOutcomeSurfaced {
+		t.Fatalf("expected legacy noise action coerced to surfaced low-priority briefing, got %+v", noisePkt)
 	}
 
 	// Verify ListLiveBriefingItems orders higher priority_score ahead of newer-updated lower priority_score within same urgency tier.

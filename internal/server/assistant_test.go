@@ -1656,10 +1656,14 @@ func TestAssistantAttentionInboxHTTPAndSecurity(t *testing.T) {
 		t.Fatalf("POST session investigate unexpected: %d %s", st, string(body))
 	}
 
-	// 4. POST topic snooze creates a mute rule; DELETE removes it.
+	// 4. POST topic snooze defers the topic without creating a mute rule.
 	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/attention/topics/"+top.ID+"/action", http.MethodPost, `{"action":"snooze","hours":4}`, nil, "")
-	if st != http.StatusOK || !strings.Contains(string(body), `"action":"snooze"`) {
+	if st != http.StatusOK || !strings.Contains(string(body), `"action":"snooze"`) || !strings.Contains(string(body), `"deferred_until"`) || strings.Contains(string(body), `"rule"`) {
 		t.Fatalf("POST topic snooze unexpected: %d %s", st, string(body))
+	}
+	st, _, body = doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodPost, `{"name":"Custom route","match_expr":"source == \"github\"","action":"surface_briefing"}`, nil, "")
+	if st != http.StatusOK {
+		t.Fatalf("POST /v1/assistant/triage/rules unexpected: %d %s", st, string(body))
 	}
 	var actRes struct {
 		Rule assistant.TriageRule `json:"rule"`
@@ -2893,7 +2897,11 @@ func TestTriageAndEventRulesHTTPRoutes(t *testing.T) {
 	if st != http.StatusOK || strings.Contains(string(rawListRules), "builtin-") || !strings.Contains(string(rawListRules), `"rules":[]`) {
 		t.Fatalf("GET /v1/assistant/triage/rules expected empty opt-in list: %d %s", st, string(rawListRules))
 	}
-	st, _, rawCreateRule := doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodPost, `{"name":"Custom GH","match_expr":"source == \"github\"","action":"noise"}`, nil, "")
+	st, _, rawRejectNoise := doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodPost, `{"name":"Legacy Mute","match_expr":"source == \"github\"","action":"noise"}`, nil, "")
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected noise rule rejected with 400, got %d %s", st, string(rawRejectNoise))
+	}
+	st, _, rawCreateRule := doRawReq(t, srv.URL+"/v1/assistant/triage/rules", http.MethodPost, `{"name":"Custom GH","match_expr":"source == \"github\"","action":"surface_briefing"}`, nil, "")
 	if st != http.StatusOK || !strings.Contains(string(rawCreateRule), `"ok":true`) {
 		t.Fatalf("POST /v1/assistant/triage/rules failed: %d %s", st, string(rawCreateRule))
 	}

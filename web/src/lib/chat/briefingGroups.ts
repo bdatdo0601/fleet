@@ -86,6 +86,7 @@ export interface PartitionedBriefing {
   flatItems: BriefingItem[];
   actionItems: BriefingItem[];
   groups: BriefingGroup[];
+  lowPriorityItems: BriefingItem[];
 }
 
 export function isBriefingItemActed(item: BriefingItem) {
@@ -332,29 +333,67 @@ function mergeableGroupBucketKey(item: BriefingItem) {
   return `key:${rawKey}`;
 }
 
-export function partitionBriefingItems(items: BriefingItem[]) {
+function isLowPriorityItem(item: BriefingItem) {
+  const urg = item.urgency.trim().toLowerCase();
+
+  if (urg === 'low') {
+    return true;
+  }
+
+  return !isActionOrNeedsInput(item) && item.priority_score > 0 && item.priority_score < 30;
+}
+
+function splitLowPriority(items: BriefingItem[]) {
+  const lowPriorityItems: BriefingItem[] = [];
+  const mainItems: BriefingItem[] = [];
+
+  for (const item of items) {
+    if (isLowPriorityItem(item)) {
+      lowPriorityItems.push(item);
+    } else {
+      mainItems.push(item);
+    }
+  }
+
+  lowPriorityItems.sort(compareBriefingPriority);
+
+  return { lowPriorityItems, mainItems };
+}
+
+function hasMultiItemBucket(items: BriefingItem[]) {
   const counts = new Map<string, number>();
 
   for (const item of items) {
     const bucket = mergeableGroupBucketKey(item);
-    counts.set(bucket, (counts.get(bucket) || 0) + 1);
+    const next = (counts.get(bucket) || 0) + 1;
+
+    if (next >= 2) {
+      return true;
+    }
+
+    counts.set(bucket, next);
   }
 
-  const hasMultiItemGroup = [...counts.values()].some((count) => count >= 2);
+  return false;
+}
 
-  if (items.length <= 2 && !hasMultiItemGroup) {
+export function partitionBriefingItems(items: BriefingItem[]) {
+  const { lowPriorityItems, mainItems } = splitLowPriority(items);
+
+  if (mainItems.length <= 2 && !hasMultiItemBucket(mainItems)) {
     return {
       mode: 'flat',
-      flatItems: items,
+      flatItems: mainItems,
       actionItems: [],
       groups: [],
-    };
+      lowPriorityItems,
+    } satisfies PartitionedBriefing;
   }
 
   const actionItems: BriefingItem[] = [];
   const groupMap = new Map<string, BriefingGroup>();
 
-  for (const item of items) {
+  for (const item of mainItems) {
     if (isPinnedUrgent(item)) {
       actionItems.push(item);
       continue;
@@ -421,8 +460,9 @@ export function partitionBriefingItems(items: BriefingItem[]) {
 
   return {
     mode: 'grouped',
-    flatItems: [...items].sort(compareBriefingPriority),
+    flatItems: [...mainItems].sort(compareBriefingPriority),
     actionItems,
     groups,
+    lowPriorityItems,
   } satisfies PartitionedBriefing;
 }

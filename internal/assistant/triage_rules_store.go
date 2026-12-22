@@ -20,8 +20,7 @@ const triageRuleSelectCols = `
 
 func validTriageRuleAction(action string) bool {
 	switch action {
-	case TriageRuleActionNoise,
-		TriageRuleActionResolveBriefing,
+	case TriageRuleActionResolveBriefing,
 		TriageRuleActionSurfaceBriefing,
 		TriageRuleActionEscalateTopic,
 		TriageRuleActionDeferToSchedule,
@@ -113,6 +112,9 @@ func (s *Store) UpsertTriageRule(rule TriageRule) (TriageRule, error) {
 		return TriageRule{}, newErr(fmt.Sprintf("invalid match_expr: %v", err), http.StatusBadRequest)
 	}
 	if !validTriageRuleAction(rule.Action) {
+		if rule.Action == "noise" {
+			return TriageRule{}, newErr(`triage rule action "noise" has been removed; use grouping and priority ranking instead`, http.StatusBadRequest)
+		}
 		return TriageRule{}, newErr(fmt.Sprintf("unsupported triage action %q", rule.Action), http.StatusBadRequest)
 	}
 	if rule.Origin != TriageRuleOriginAgent {

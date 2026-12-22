@@ -2498,8 +2498,8 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 			userRules = append(userRules, r)
 		}
 	}
-	if gotTop.NeedsUser || len(userRules) != 1 {
-		t.Fatalf("expected snooze to clear NeedsUser and add user triage rule, got topic=%+v rules=%+v", gotTop, userRules)
+	if gotTop.NeedsUser || gotTop.DeferredUntil == "" || len(userRules) != 0 {
+		t.Fatalf("expected snooze to clear NeedsUser, set DeferredUntil, and add no mute rule, got topic=%+v rules=%+v", gotTop, userRules)
 	}
 }
 

@@ -39,11 +39,11 @@ func TestTriageRulesOrderingSimulationAndHitCounters(t *testing.T) {
 	if _, err := eng.store.UpsertTriageRule(TriageRule{
 		ID:        "r-custom-second",
 		Position:  5,
-		Name:      "Broad prod noise",
+		Name:      "Broad prod route",
 		Enabled:   true,
 		Origin:    TriageRuleOriginUser,
 		MatchExpr: `source == "prod-mon"`,
-		Action:    TriageRuleActionNoise,
+		Action:    TriageRuleActionSurfaceBriefing,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestTriageRulesOrderingSimulationAndHitCounters(t *testing.T) {
 
 	st := eng.RunTriageSweep(t.Context(), now.Add(time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
 	if st.InvestigatedCount != 1 {
-		t.Fatalf("expected earlier escalate rule to win over later noise rule, got %+v", st)
+		t.Fatalf("expected earlier escalate rule to win over later surface rule, got %+v", st)
 	}
 
 	rules, _ := eng.store.ListTriageRules()
@@ -168,21 +168,21 @@ func TestExecuteBriefingActionAndSiblingIsolation(t *testing.T) {
 	}
 
 	_, _ = eng.store.CreateBriefingItem(BriefingItem{
-		ID: "br-ign", ChannelID: "general", TraceKey: "slack:work:C2:99", Category: "slack", Subject: "slack:work:C2:99", Headline: "Ignore Bots", State: BriefingStateActive,
+		ID: "br-ign", ChannelID: "general", TraceKey: "slack:work:C2:99", Category: "slack", Subject: "slack:work:C2:99", Headline: "Route Bots", State: BriefingStateActive,
 	}, "", "")
 	if resRule, err := eng.ExecuteDigestActionWithOptions(t.Context(), "br-ign", DigestActionOptions{
 		Action:     "add_rule",
-		RuleName:   "Mute C2 bot",
-		RuleAction: TriageRuleActionNoise,
+		RuleName:   "Route C2 bot",
+		RuleAction: TriageRuleActionSurfaceBriefing,
 		MatchExpr:  `subject == "slack:work:C2:99"`,
 		Hours:      4,
 	}); err != nil {
 		t.Fatalf("add_rule failed: %v", err)
-	} else if r, ok := resRule["rule"].(TriageRule); !ok || r.Action != TriageRuleActionNoise {
-		t.Fatalf("expected add_rule to persist noise TriageRule, got %+v", resRule)
+	} else if r, ok := resRule["rule"].(TriageRule); !ok || r.Action != TriageRuleActionSurfaceBriefing {
+		t.Fatalf("expected add_rule to persist surface_briefing TriageRule, got %+v", resRule)
 	}
 	if brIgnAfter, _ := eng.store.GetBriefingItem("br-ign"); brIgnAfter.State != BriefingStateDismissed {
-		t.Fatalf("expected br-ign dismissed by noise add_rule, got %+v", brIgnAfter)
+		t.Fatalf("expected br-ign dismissed by add_rule, got %+v", brIgnAfter)
 	}
 }
 
@@ -361,9 +361,9 @@ func TestTriageDeferAndRuleSuggestionLifecycle(t *testing.T) {
 				}},
 				"rule_suggestions": []map[string]any{{
 					"digest_id":  payload.Packets[0].DigestID,
-					"name":       "Mute green deploy info",
+					"name":       "Defer green deploy info",
 					"match_expr": `source == "deploy" && severity == "info"`,
-					"action":     TriageRuleActionNoise,
+					"action":     TriageRuleActionDeferToSchedule,
 					"reason":     "Routine info ping",
 				}},
 			}
@@ -408,7 +408,7 @@ func TestTriageDeferAndRuleSuggestionLifecycle(t *testing.T) {
 	}
 
 	sugs, _ := eng.store.ListTriageRuleSuggestions("pending", 10)
-	if len(sugs) != 1 || sugs[0].Action != TriageRuleActionNoise {
+	if len(sugs) != 1 || sugs[0].Action != TriageRuleActionDeferToSchedule {
 		t.Fatalf("expected 1 pending rule suggestion saved, got %+v", sugs)
 	}
 	acceptedRule, _, aErr := eng.store.AcceptTriageRuleSuggestion(sugs[0].ID)

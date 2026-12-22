@@ -173,3 +173,45 @@ func unmarshalExternalLinksJSON(raw string) []events.EventLink {
 	}
 	return events.MergeLinks(maxDigestExternalLinks, links)
 }
+
+// dedupeBriefingExternalLinks merges duplicate links by URL and collapses links sharing the same
+// normalized (provider, label) — keeping the latest URL/app_urls — so repetitive thread links
+// (e.g. multiple "Slack #channel" entries) appear once on a Briefing card.
+// Distinct article/RSS/PR labels remain separate.
+func dedupeBriefingExternalLinks(links []events.EventLink, limit int) []events.EventLink { //nolint:unparam // explicit cap makes caller limits visible
+	if len(links) == 0 {
+		return nil
+	}
+	if limit <= 0 {
+		limit = maxDigestExternalLinks
+	}
+	merged := events.MergeLinks(len(links), links)
+	if len(merged) <= 1 {
+		if len(merged) > limit {
+			return merged[:limit]
+		}
+		return merged
+	}
+	idxByLabel := make(map[string]int, len(merged))
+	out := make([]events.EventLink, 0, len(merged))
+	for _, l := range merged {
+		prov := strings.ToLower(strings.TrimSpace(l.Provider))
+		normLabel := strings.ToLower(strings.Join(strings.Fields(l.Label), " "))
+		rel := strings.ToLower(strings.TrimSpace(l.Rel))
+		collapsible := normLabel != "" && rel != "article" && prov != "rss"
+		if collapsible {
+			key := prov + "\x00" + normLabel
+			if pos, exists := idxByLabel[key]; exists {
+				// Replace with the later link so the canonical entry points to the latest update.
+				out[pos] = l
+				continue
+			}
+			idxByLabel[key] = len(out)
+		}
+		out = append(out, l)
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
