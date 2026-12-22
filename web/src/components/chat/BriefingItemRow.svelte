@@ -7,6 +7,7 @@
     formatBriefingExpiryHint,
     formatBriefingNextCheckHint,
   } from "../../lib/chat/briefingGroups";
+  import { countBriefingLinks, groupBriefingLinks } from "../../lib/chat/briefingLinks";
   import { priorityBadgeForScore } from "../../lib/chat/briefingPriority";
   import {
     briefingSummaryAddsDetail,
@@ -14,14 +15,13 @@
     distinctOpenLoops,
     textOverlaps,
   } from "../../lib/chat/briefingText";
-  import { type MergeTargetOption, mergeBriefings } from "../../lib/chat/briefingTracks";
+  import { isPendingSuggestion, type MergeTargetOption, mergeBriefings } from "../../lib/chat/briefingTracks";
   import { readErrorMessage } from "../../lib/decode";
   import type { ExternalLink } from "../../lib/externalLinks";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
   import type { DigestIgnoreScope } from "../../lib/triageTypes";
   import Badge from "../Badge.svelte";
-  import ExternalLinkChips from "../ui/ExternalLinkChips.svelte";
   import BriefingFullTextModal from "./BriefingFullTextModal.svelte";
   import BriefingItemMenu from "./BriefingItemMenu.svelte";
   import BriefingLinkedChips from "./BriefingLinkedChips.svelte";
@@ -119,13 +119,32 @@
   const visibleLoops = $derived(showAllLoops ? openLoops : openLoops.slice(0, 3));
   const hiddenLoopCount = $derived(Math.max(0, openLoops.length - visibleLoops.length));
 
-  const allExpandedLinks = $derived([
-    ...(item.external_links ?? []),
-    ...(item.tracks ?? []).flatMap((t) => t.external_links ?? []),
-  ]);
+  const linkGroups = $derived(
+    groupBriefingLinks(isRolling ? item.external_links : [
+      ...(item.external_links ?? []),
+      ...(item.tracks ?? []).flatMap((track) => track.external_links ?? []),
+    ]),
+  );
 
-  const hasLinks = $derived((item.external_links?.length ?? 0) > 0);
-  const hasExpandedLinks = $derived(allExpandedLinks.length > 0);
+  const statsId = $props.id();
+
+  const stats = $derived.by(() => {
+    const trackCount = item.tracks?.length ?? 0;
+
+    const counts: [number, string][] = [
+      [item.event_count ?? 0, "event"],
+      [countBriefingLinks(linkGroups), "link"],
+      [trackCount >= 2 ? trackCount : 0, "track"],
+      [item.linked_topics.length, "topic"],
+      [item.attached_sessions?.length ?? 0, "session"],
+      [item.suggested_links?.filter(isPendingSuggestion).length ?? 0, "suggestion"],
+    ];
+
+    return counts.flatMap(([count, name]) =>
+      count > 0 ? [`${count} ${name}${count === 1 ? "" : "s"}`] : [],
+    );
+  });
+
   const showTopAction = $derived(isNeedsInput || (isActionItem && Boolean(item.suggested_action)));
 
   const showBottomNextStep = $derived(
@@ -152,12 +171,12 @@
     ),
   );
 
-  const dotCls = $derived(
+  const arrowCls = $derived(
     sevLower === "critical" || sevLower === "error"
-      ? "bg-danger-text"
+      ? "text-danger-text"
       : isActionItem
-        ? "bg-warn-text"
-        : "bg-info-text",
+        ? "text-warn-text"
+        : "text-info-text",
   );
 
   const containerCls = $derived(
@@ -245,48 +264,46 @@
     <button
       type="button"
       class="flex items-start gap-2 min-w-0 flex-1 text-left bg-transparent border-0 p-0 cursor-pointer"
+      aria-label={line}
+      aria-describedby={statsId}
       aria-expanded={expanded ? "true" : "false"}
       onclick={() => {
         expanded = !expanded;
       }}
     >
-      <span class={`w-2 h-2 rounded-full mt-[5px] shrink-0 ${dotCls}`} aria-hidden="true"></span>
-      <span
-        class={`text-[12.5px] font-medium leading-[1.35] text-text min-w-0 wrap-anywhere break-words ${
-          expanded ? "" : "line-clamp-2"
-        }`}
-        title={line}
-      >
-        {line}
+      <span class={`w-2 shrink-0 text-xs ${arrowCls}`} aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+      <span class="flex flex-col min-w-0 gap-1">
+        <span
+          class={`text-[12.5px] font-medium leading-[1.35] text-text wrap-anywhere ${expanded ? "" : "line-clamp-2"}`}
+          title={line}
+        >
+          {line}
+        </span>
+        <span id={statsId} class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[11px] leading-[1.35] tabular-nums text-text-soft empty:hidden">
+          {#if item.live_status}
+            <span class="text-text-muted wrap-anywhere" title={item.watch_condition || item.live_status}>{item.live_status}</span>
+          {/if}
+          {#if !expanded}
+            {#each stats as stat (stat)}
+              <span class="whitespace-nowrap">{stat}</span>
+            {/each}
+          {/if}
+          {#if expiryHint}
+            <span class="whitespace-nowrap" title={item.expiry_condition ? `Auto-clears: ${item.expiry_condition}` : "Auto-clears automatically"}>
+              {expiryHint}
+            </span>
+          {/if}
+          {#if timestamp}
+            <span class="whitespace-nowrap">{relTime(timestamp)}</span>
+          {/if}
+        </span>
       </span>
     </button>
 
-    <div class="flex items-center gap-1 shrink-0 pt-0.5">
+    <div class="flex items-center gap-1 shrink-0">
       {#if priorityBadge}
         <Badge text={priorityBadge.label} variant={priorityBadge.variant} title={priorityBadge.title} />
       {/if}
-      {#if item.live_status}
-        <span
-          class="px-1.5 py-[1px] rounded-[5px] bg-surface-alt border border-border-subtle text-[10px] text-text-muted shrink-0 max-w-[120px] truncate"
-          title={item.watch_condition ? `${item.live_status} — ${item.watch_condition}` : item.live_status}
-        >
-          {item.live_status}
-        </span>
-      {/if}
-      {#if expiryHint}
-        <span
-          class="text-[10.5px] text-text-soft shrink-0 font-mono tabular-nums"
-          title={item.expiry_condition ? `Auto-clears: ${item.expiry_condition}` : "Auto-clears automatically"}
-        >
-          {expiryHint}
-        </span>
-      {/if}
-      {#if timestamp}
-        <span class="text-[10.5px] text-text-soft shrink-0 font-mono tabular-nums">
-          {relTime(timestamp)}
-        </span>
-      {/if}
-
       {#if urgent}
         <button
           type="button"
@@ -310,24 +327,6 @@
       </button>
     </div>
   </div>
-
-  <BriefingLinkedChips {item} {busy} showAttach={expanded} {onFocusTopic} onChanged={onRefreshBoard} />
-
-  <BriefingTracksSection
-    briefingId={item.digest_id}
-    tracks={item.tracks ?? []}
-    suggestedLinks={item.suggested_links ?? []}
-    mode="collapsed"
-    showTrackPills={!expanded}
-    {busy}
-    onChanged={onRefreshBoard}
-  />
-
-  {#if hasLinks && !expanded}
-    <div class="pl-4">
-      <ExternalLinkChips links={item.external_links} compact={true} max={3} />
-    </div>
-  {/if}
 
   {#if expanded}
     <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4] min-w-0">
@@ -394,20 +393,18 @@
         </div>
       {/if}
 
-      {#if isRolling ? hasLinks : hasExpandedLinks}
-        <BriefingLinkGroups
-          links={isRolling ? item.external_links : allExpandedLinks}
-          compact={!isRolling}
-          {busy}
-          onDropLink={isRolling ? dropLink : undefined}
-        />
-      {/if}
+      <BriefingLinkGroups
+        groups={linkGroups}
+        {busy}
+        onDropLink={isRolling ? dropLink : undefined}
+      />
+
+      <BriefingLinkedChips {item} {busy} {onFocusTopic} onChanged={onRefreshBoard} />
 
       <BriefingTracksSection
         briefingId={item.digest_id}
         tracks={item.tracks ?? []}
-        suggestedLinks={[]}
-        mode="expanded"
+        suggestedLinks={item.suggested_links ?? []}
         {busy}
         onChanged={onRefreshBoard}
       />

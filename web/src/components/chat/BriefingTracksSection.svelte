@@ -2,8 +2,8 @@
   import {
     acceptBriefingLinkSuggestion,
     dismissBriefingLinkSuggestion,
-    formatCollapsedTrackPill,
     formatTrackProvenance,
+    isPendingSuggestion,
     resolveTrackBadgeLabel,
     splitBriefingTrack,
     trackStatusDotClass,
@@ -18,8 +18,6 @@
     briefingId: string;
     tracks?: BriefingTrack[];
     suggestedLinks?: BriefingLinkSuggestion[];
-    mode: "collapsed" | "expanded";
-    showTrackPills?: boolean;
     busy?: boolean;
     onChanged?: () => Promise<void> | void;
   }
@@ -28,8 +26,6 @@
     briefingId,
     tracks = [],
     suggestedLinks = [],
-    mode,
-    showTrackPills = true,
     busy = false,
     onChanged,
   }: Props = $props();
@@ -37,7 +33,7 @@
   let actionBusy = $state<Record<string, boolean>>({});
 
   const pendingSuggestions = $derived(
-    suggestedLinks.filter((sug) => (sug.status || "pending").trim().toLowerCase() === "pending"),
+    suggestedLinks.filter(isPendingSuggestion),
   );
 
   function setBusy(key: string, next: boolean) {
@@ -111,32 +107,18 @@
   }
 </script>
 
-{#if mode === "collapsed" && ((showTrackPills && tracks.length >= 2) || pendingSuggestions.length > 0)}
-  <div class="pl-4 flex flex-wrap items-center gap-1 min-w-0">
-    {#if showTrackPills && tracks.length >= 2}
-      {#each tracks as track (track.id)}
-        {@const dotCls = trackStatusDotClass(track.status)}
-        {@const provenance = formatTrackProvenance(track)}
-        <span
-          class="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full border border-border-subtle bg-surface-alt/70 text-[10.5px] text-text-muted max-w-[190px]"
-          title={`${resolveTrackBadgeLabel(track)}: ${track.label} (${track.status})${track.status_line ? ` — ${track.status_line}` : ""} [${provenance}]`}
-        >
-          <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} aria-hidden="true"></span>
-          <span class="truncate">{formatCollapsedTrackPill(track)}</span>
-        </span>
-      {/each}
-    {/if}
-
+{#if pendingSuggestions.length > 0}
+  <div class="flex flex-col items-start gap-1 min-w-0">
     {#each pendingSuggestions as sug (sug.id)}
       {@const targetLabel = sug.target_headline || sug.target_briefing_id}
       {@const pct = Math.round((sug.confidence || 0) * 100)}
       <span
-        class="inline-flex items-center rounded-full border border-accent/35 bg-accent-soft/60 text-[10.5px] text-accent-text overflow-hidden max-w-full"
+        class="inline-flex items-center rounded-[6px] border border-accent/35 bg-accent-soft/60 text-[10.5px] text-accent-text overflow-hidden max-w-full"
         title={sug.reason ? `${sug.reason} (${pct}%)` : `Suggested link (${pct}%)`}
       >
         <button
           type="button"
-          class="bg-transparent border-0 px-2 py-[1px] text-[10.5px] font-medium text-accent-text hover:bg-accent-soft cursor-pointer truncate max-w-[230px]"
+          class="bg-transparent border-0 px-2 py-[1px] text-[10.5px] font-medium text-accent-text hover:bg-accent-soft cursor-pointer wrap-anywhere text-left max-md:min-h-10"
           disabled={busy || Boolean(actionBusy[`accept:${sug.id}`])}
           onclick={() => void handleAcceptSuggestion(sug)}
         >
@@ -144,7 +126,7 @@
         </button>
         <button
           type="button"
-          class="bg-transparent border-0 border-l border-accent/25 px-1.5 py-[1px] text-[10.5px] text-text-soft hover:text-text hover:bg-accent-soft cursor-pointer"
+          class="bg-transparent border-0 self-stretch shrink-0 max-md:min-w-10 border-l border-accent/25 px-1.5 py-[1px] text-[10.5px] text-text-soft hover:text-text hover:bg-accent-soft cursor-pointer"
           aria-label="Dismiss link suggestion"
           title="Dismiss link suggestion"
           disabled={busy || Boolean(actionBusy[`dismiss:${sug.id}`])}
@@ -157,7 +139,7 @@
   </div>
 {/if}
 
-{#if mode === "expanded" && tracks.length >= 2}
+{#if tracks.length >= 2}
   <div class="flex flex-col gap-1">
     <div class="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-text-soft">
       Tracks ({tracks.length})
@@ -173,7 +155,7 @@
               <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} aria-hidden="true"></span>
               <Badge text={resolveTrackBadgeLabel(track)} variant="neutral" />
               <span
-                class="font-medium text-text truncate min-w-0"
+                class="font-medium text-text wrap-anywhere min-w-0"
                 title={`${track.label || track.trace_key} · linked via ${provenance}`}
               >
                 {track.label || track.trace_key}

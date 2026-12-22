@@ -49,6 +49,23 @@ describe('groupBriefingLinks', () => {
     expect(groups[0].entries[0].link.url).toBe('https://example.com/long');
   });
 
+  it('keeps distinct destinations for matching labels without exposing query strings', () => {
+    const groups = groupBriefingLinks([
+      { provider: 'github', label: 'PR #7', url: 'https://github.com/o/a/pull/7' },
+      { provider: 'github', label: 'PR #7', url: 'https://github.com/o/b/pull/7' },
+      { provider: 'web', label: 'Report', url: 'https://example.com/report?id=1' },
+      { provider: 'web', label: 'Report', url: 'https://example.com/report?id=2' },
+      { provider: 'web', label: 'Report', url: 'https://example.com/report?id=2' },
+    ]);
+
+    expect(groups.flatMap((group) => group.entries.map((entry) => entry.fullLabel))).toEqual([
+      'PR #7 · github.com/o/a/pull/7',
+      'PR #7 · github.com/o/b/pull/7',
+      'Report · #1',
+      'Report · #2',
+    ]);
+  });
+
   it('uses the URL path when a label is missing or generic', () => {
     const groups = groupBriefingLinks([
       { provider: 'web', label: 'Open', url: 'https://example.com/docs/setup/' },

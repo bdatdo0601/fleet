@@ -2,6 +2,7 @@ import {
   type ExternalLink,
   providerShortLabel,
   type ResolvedExternalLink,
+  readPreferNativeAppLinks,
   resolveExternalLink,
 } from '../externalLinks';
 
@@ -11,8 +12,6 @@ export interface BriefingLinkEntry {
   resolved: ResolvedExternalLink;
   /** Full, untruncated label (falls back to the URL path when the label is missing or generic). */
   fullLabel: string;
-  /** Number of duplicate links collapsed into this entry (same provider + label). */
-  count: number;
 }
 
 export interface BriefingLinkGroup {
@@ -139,7 +138,7 @@ function resolveBriefingLinkEntry(link: ExternalLink, preferApp: boolean | undef
 
   return {
     dedupKey: resolved.webHref || resolved.appHref,
-    entry: { link, resolved, fullLabel, count: 1 } satisfies BriefingLinkEntry,
+    entry: { link, resolved, fullLabel } satisfies BriefingLinkEntry,
     runId: ghCanon?.runId,
   };
 }
@@ -160,15 +159,37 @@ export function briefingLinkGroupFor(link: Pick<ExternalLink, 'provider' | 'url'
   return { key: 'other', label: 'Other links' };
 }
 
-function collapsibleLinkKey(link: ExternalLink, fullLabel: string) {
-  const providerLower = (link.provider || '').trim().toLowerCase();
-  const relLower = (link.rel || '').trim().toLowerCase();
+function distinguishLabels(entries: BriefingLinkEntry[]) {
+  const byLabel = new Map<string, BriefingLinkEntry[]>();
 
-  if (!fullLabel || relLower === 'article' || providerLower === 'rss') {
-    return '';
+  for (const entry of entries) {
+    const key = entry.fullLabel.toLowerCase().replace(/\s+/g, ' ');
+    const matches = byLabel.get(key) ?? [];
+    matches.push(entry);
+    byLabel.set(key, matches);
   }
 
-  return `${providerLower}\0${fullLabel.toLowerCase().replace(/\s+/g, ' ')}`;
+  for (const matches of byLabel.values()) {
+    if (matches.length < 2) {
+      continue;
+    }
+
+    const hints = matches.map(({ resolved }) => pathHint(resolved.webHref));
+
+    const distinctPaths =
+      hints.every((hint) => hint && hint.length <= 48) && new Set(hints).size === matches.length;
+
+    for (const [index, entry] of matches.entries()) {
+      const detail =
+        entry.resolved.provider === 'slack'
+          ? `Message ${index + 1}`
+          : distinctPaths
+            ? hints[index]
+            : `#${index + 1}`;
+
+      entry.fullLabel += ` · ${detail}`;
+    }
+  }
 }
 
 function getOrCreateLinkGroup(groups: Map<string, BriefingLinkGroup>, link: ExternalLink) {
@@ -183,49 +204,6 @@ function getOrCreateLinkGroup(groups: Map<string, BriefingLinkGroup>, link: Exte
   return group;
 }
 
-function appendGroupedLink(
-  groups: Map<string, BriefingLinkGroup>,
-  seen: Set<string>,
-  byProviderLabel: Map<string, BriefingLinkEntry>,
-  runEntries: Array<{ entry: BriefingLinkEntry; runId: string }>,
-  runIds: Set<string>,
-  link: ExternalLink,
-  preferApp?: boolean
-) {
-  const item = resolveBriefingLinkEntry(link, preferApp);
-
-  if (!item || seen.has(item.dedupKey)) {
-    return;
-  }
-
-  seen.add(item.dedupKey);
-
-  if (item.runId) {
-    runIds.add(item.runId);
-    runEntries.push({ entry: item.entry, runId: item.runId });
-    getOrCreateLinkGroup(groups, link).entries.push(item.entry);
-
-    return;
-  }
-
-  const labelKey = collapsibleLinkKey(link, item.entry.fullLabel);
-  const existing = labelKey ? byProviderLabel.get(labelKey) : undefined;
-
-  if (existing) {
-    existing.link = link;
-    existing.resolved = item.entry.resolved;
-    existing.count += 1;
-
-    return;
-  }
-
-  if (labelKey) {
-    byProviderLabel.set(labelKey, item.entry);
-  }
-
-  getOrCreateLinkGroup(groups, link).entries.push(item.entry);
-}
-
 /**
  * Group Briefing links by provider (GitHub, Slack, ...) or, for generic web/RSS links, by site.
  * Deduplicates by resolved URL and keeps first-seen order for both groups and links.
@@ -236,18 +214,34 @@ export function groupBriefingLinks(
 ) {
   const groups = new Map<string, BriefingLinkGroup>();
   const seen = new Set<string>();
-  const byProviderLabel = new Map<string, BriefingLinkEntry>();
+  const preferApp = opts.preferApp ?? readPreferNativeAppLinks();
   const runEntries: Array<{ entry: BriefingLinkEntry; runId: string }> = [];
   const runIds = new Set<string>();
 
   for (const link of links ?? []) {
-    appendGroupedLink(groups, seen, byProviderLabel, runEntries, runIds, link, opts.preferApp);
+    const item = resolveBriefingLinkEntry(link, preferApp);
+
+    if (!item || seen.has(item.dedupKey)) {
+      continue;
+    }
+
+    seen.add(item.dedupKey);
+    getOrCreateLinkGroup(groups, link).entries.push(item.entry);
+
+    if (item.runId) {
+      runIds.add(item.runId);
+      runEntries.push({ entry: item.entry, runId: item.runId });
+    }
   }
 
   if (runIds.size > 1) {
     for (const item of runEntries) {
       item.entry.fullLabel = `CI run #${item.runId}`;
     }
+  }
+
+  for (const group of groups.values()) {
+    distinguishLabels(group.entries);
   }
 
   return [...groups.values()];

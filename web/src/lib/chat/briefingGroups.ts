@@ -42,6 +42,7 @@ export interface BriefingItem {
   facts?: string[];
   open_loops?: PacketOpenLoop[];
   digest_count?: number;
+  event_count?: number;
   tracks?: BriefingTrack[];
   suggested_links?: BriefingLinkSuggestion[];
   entity_keys?: string[];
@@ -162,6 +163,7 @@ function buildBriefingContent(src: NormalizeBriefingInput, title: string, subjec
     suggested_action: src.suggested_action ?? '',
     facts: nonEmptyArray(src.facts),
     open_loops: nonEmptyArray(src.open_loops),
+    event_count: src.event_count ?? 0,
     digest_count: src.digest_count ?? 0,
     tracks: nonEmptyArray(src.tracks),
     suggested_links: nonEmptyArray(src.suggested_links),
@@ -234,6 +236,7 @@ export function decodeBriefingItem(
       suggested_action: getStringProp(raw, 'suggested_action'),
       facts: decodeStringArray(raw.facts),
       open_loops: decodeOpenLoops(raw.open_loops),
+      event_count: finiteOrZero(raw.event_count),
       digest_count: finiteOrZero(raw.digest_count),
       ...decodeBriefingTrackExtras(raw),
       trace_key: getStringProp(raw, 'trace_key'),
