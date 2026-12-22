@@ -437,3 +437,40 @@ func TestUpdateLighthouseFromReleaseETagAndFallback(t *testing.T) {
 		t.Fatalf("expected republish when releaseDir missing despite matching ETag, got updated=%v err=%v", updated, err)
 	}
 }
+
+func TestWaitHealthySendsEdgeTokenOnStrictLoopback(t *testing.T) {
+	const wantTok = "strict-health-edge-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/sync" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("X-Fleet-Edge-Token") != wantTok || r.Header.Get("X-Fleet-Client-IP") != "127.0.0.1" {
+			http.Error(w, "direct loopback access requires edge proxy token", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	emptyDir := t.TempDir()
+	if waitHealthy(srv.URL, emptyDir, true, 100*time.Millisecond, nil) {
+		t.Fatal("expected waitHealthy to fail when edge.token is missing")
+	}
+
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, "edge.token"), []byte("wrong-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if waitHealthy(srv.URL, badDir, true, 100*time.Millisecond, nil) {
+		t.Fatal("expected waitHealthy to fail when edge.token mismatches")
+	}
+
+	goodDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(goodDir, "edge.token"), []byte(wantTok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !waitHealthy(srv.URL, goodDir, true, time.Second, nil) {
+		t.Fatal("expected waitHealthy to succeed with matching stateDir/edge.token")
+	}
+}
