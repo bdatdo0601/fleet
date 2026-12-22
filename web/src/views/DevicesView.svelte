@@ -7,6 +7,7 @@
   import RexUnlockModal from "../components/devices/RexUnlockModal.svelte";
   import SetGroupModal from "../components/devices/SetGroupModal.svelte";
   import SetTagsModal from "../components/devices/SetTagsModal.svelte";
+  import VncViewerModal from "../components/devices/VncViewerModal.svelte";
   import Section from "../components/Section.svelte";
   import AlertBanner from "../components/ui/AlertBanner.svelte";
   import EmptyState from "../components/ui/EmptyState.svelte";
@@ -42,6 +43,8 @@
   let allDevices = $state<DeviceRecord[]>([]);
   let revocations = $state<RevocationRecord[]>([]);
   let rexLeases = $state<RexLeaseRecord[]>([]);
+  let vncLeases = $state<RexLeaseRecord[]>([]);
+  let onlineVncAgents = $state<string[]>([]);
   let caId = $state("");
   let loadedOnce = $state(false);
   let loading = $state(true);
@@ -62,6 +65,21 @@
 
     return map;
   });
+
+  const vncLeaseByTarget = $derived.by(() => {
+    const map = new Map<string, RexLeaseRecord>();
+
+    for (const lease of vncLeases) {
+      if (!(lease.revoked_at || map.has(lease.target_device))) {
+        map.set(lease.target_device, lease);
+      }
+    }
+
+    return map;
+  });
+
+  const onlineVncSet = $derived(new Set(onlineVncAgents.map((n) => n.toLowerCase())));
+  const anyUnlocked = $derived(rexLeases.length > 0 || vncLeases.length > 0);
 
   const statusChips: readonly { id: "all" | "active" | "revoked"; label: string }[] = [
     { id: "all", label: "All" },
@@ -93,13 +111,27 @@
     }
   }
 
+  async function loadVncState(signal: AbortSignal) {
+    try {
+      const data = await api<{ leases?: RexLeaseRecord[]; online_agents?: string[] }>("GET", "/v1/vnc/leases", undefined, { signal });
+
+      return { leases: data.leases || [], online: data.online_agents || [] };
+    } catch (err) {
+      if ((err instanceof Error && err.name === "AbortError") || signal.aborted) {
+        throw err;
+      }
+
+      return { leases: [], online: [] };
+    }
+  }
+
   async function loadDevicesData(signal: AbortSignal) {
     loading = !loadedOnce;
 
     loadError = "";
 
     try {
-      const [devData, revData, leaseList] = await Promise.all([
+      const [devData, revData, leaseList, vncState] = await Promise.all([
         api<{ devices?: DeviceRecord[]; ca_id?: string }>("GET", "/v1/devices", undefined, {
           signal,
         }),
@@ -107,6 +139,7 @@
           signal,
         }),
         loadRexLeases(signal),
+        loadVncState(signal),
       ]);
 
       if (signal.aborted) {
@@ -121,6 +154,8 @@
         (r) => `${r.fingerprint}:${r.name}`,
       );
       rexLeases = reconcileKeyedArray(rexLeases, leaseList, (l) => l.id);
+      vncLeases = reconcileKeyedArray(vncLeases, vncState.leases, (l) => l.id);
+      onlineVncAgents = vncState.online;
       loadedOnce = true;
       loadError = "";
       loading = false;
@@ -188,7 +223,31 @@
     });
   }
 
+  function openVncViewer(dev: DeviceRecord, initialLease: RexLeaseRecord | null) {
+    appStore.openModal(
+      `VNC: ${dev.name}`,
+      VncViewerModal,
+      {
+        dev,
+        initialLease,
+        vncOnline: onlineVncSet.has(dev.name.toLowerCase()),
+        onChanged: doRefresh,
+      },
+      { fullscreen: true },
+    );
+  }
+
   let lockingAllRex = $state(false);
+
+  async function handleLockVnc(dev: DeviceRecord, lease: RexLeaseRecord) {
+    try {
+      await api("DELETE", `/v1/vnc/leases/${encodeURIComponent(lease.id)}`);
+      appStore.toast(`Locked VNC on ${dev.name}`, "ok");
+      doRefresh();
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  }
 
   async function handleLockRex(dev: DeviceRecord, lease: RexLeaseRecord) {
     try {
@@ -209,7 +268,7 @@
 
     try {
       await api("POST", "/v1/rex/leases/revoke-all");
-      appStore.toast("Locked all active Rex leases", "ok");
+      appStore.toast("Locked all active Rex and VNC leases", "ok");
       doRefresh();
     } catch (err) {
       appStore.toast(err instanceof Error ? err.message : String(err), "error");
@@ -289,7 +348,7 @@
     <div class="mb-4 flex flex-wrap items-center justify-between gap-2.5 max-md:items-start">
       <p class="m-0 text-[13px] text-text-soft">{allDevices.length} registered · CA id {caId}</p>
       <div class="flex flex-wrap items-center gap-1.5 max-md:w-full">
-        {#if appStore.isAdmin && rexLeases.length > 0}
+        {#if appStore.isAdmin && anyUnlocked}
           <button
             type="button"
             class="btn btn-sm btn-danger max-md:flex-auto"
@@ -310,7 +369,7 @@
         <p class="mt-0.5 mb-0 text-text-soft text-[13px]">{allDevices.length} registered · CA id {caId}</p>
       </div>
       <div class="flex flex-wrap items-center gap-1.5 max-md:w-full">
-        {#if appStore.isAdmin && rexLeases.length > 0}
+        {#if appStore.isAdmin && anyUnlocked}
           <button
             type="button"
             class="btn btn-danger max-md:flex-auto"
@@ -368,6 +427,7 @@
               {@const canMutate = d.kind !== "lighthouse" && !revoked}
               {@const supportsRex = !revoked && (d.kind === "mac" || d.kind === "lighthouse")}
               {@const activeLease = supportsRex ? (rexLeaseByTarget.get(d.name) ?? null) : null}
+              {@const activeVncLease = supportsRex ? (vncLeaseByTarget.get(d.name) ?? null) : null}
               {@const hasActions = d.kind !== "mobile" || canMutate}
               <tr class={TABLE_TR_CLS}>
                 <td data-label="Device" class={tdPrimaryCls}>
@@ -400,11 +460,10 @@
                       variant={d.profile === "work" ? "warn" : "ok"}
                     />
                     {#if activeLease}
-                      <Badge
-                        text="rex unlocked"
-                        variant="ok"
-                        title={`Score ${activeLease.trust_score} · expires ${activeLease.expires_at}`}
-                      />
+                      <Badge text="rex unlocked" variant="ok" title={`Score ${activeLease.trust_score} · expires ${activeLease.expires_at}`} />
+                    {/if}
+                    {#if activeVncLease}
+                      <Badge text="vnc unlocked" variant="ok" title={`Score ${activeVncLease.trust_score} · expires ${activeVncLease.expires_at}`} />
                     {/if}
                     {#each d.tags || [] as tag (tag)}
                       <Badge text={`#${tag}`} variant="neutral" />
@@ -460,21 +519,13 @@
                     {/if}
                     {#if supportsRex}
                       {#if activeLease}
-                        <button
-                          type="button"
-                          class="btn btn-sm btn-danger"
-                          onclick={() => void handleLockRex(d, activeLease)}
-                        >
-                          Lock Rex
-                        </button>
+                        <button type="button" class="btn btn-sm btn-danger" onclick={() => void handleLockRex(d, activeLease)}>Lock Rex</button>
                       {:else}
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          onclick={() => openRexUnlock(d, null)}
-                        >
-                          Unlock Rex
-                        </button>
+                        <button type="button" class="btn btn-sm" onclick={() => openRexUnlock(d, null)}>Unlock Rex</button>
+                      {/if}
+                      <button type="button" class="btn btn-sm" onclick={() => openVncViewer(d, activeVncLease)}>VNC</button>
+                      {#if activeVncLease}
+                        <button type="button" class="btn btn-sm btn-danger" onclick={() => void handleLockVnc(d, activeVncLease)}>Lock VNC</button>
                       {/if}
                     {/if}
                     {#if canMutate}

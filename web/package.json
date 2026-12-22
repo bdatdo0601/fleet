@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@novnc/novnc": "^1.7.0",
     "marked": "^18.4.2",
     "svelte": "^5.30.0"
   },
@@ -23,6 +24,7 @@
     "@tailwindcss/vite": "^4.1.0",
     "@testing-library/svelte": "^5.2.0",
     "@types/node": "^22.0.0",
+    "@types/novnc__novnc": "^1.7.0",
     "jsdom": "^26.0.0",
     "msw": "^2.15.0",
     "oxlint": "^1.97.0",

@@ -45,6 +45,7 @@ const (
 	EdgeLabel               = LabelPrefix + ".edge"
 	ProxyLabel              = LabelPrefix + ".proxy"
 	NebulaLabel             = LabelPrefix + ".nebula"
+	VNCLabel                = LabelPrefix + ".vnc"
 
 	DefaultAssistantUser      = "fleet-assistant"
 	DefaultAssistantGroup     = "fleet-assistant"
@@ -88,7 +89,9 @@ const (
 	// SyncLogPath is where the root `fleet sync` LaunchDaemon writes its log.
 	SyncLogPath = "/var/log/fleet-sync.log"
 	// EdgeLogPath is where the root `fleet edge` LaunchDaemon writes its log.
-	EdgeLogPath         = "/var/log/fleet-edge.log"
+	EdgeLogPath = "/var/log/fleet-edge.log"
+	// VNCLogPath is where the boot-level `fleet vnc-agent` LaunchDaemon writes its log when run as root.
+	VNCLogPath          = "/var/log/fleet-vnc.log"
 	DefaultBrewSymlink  = "/opt/homebrew/bin/fleet"
 	DefaultLocalSymlink = "/usr/local/bin/fleet"
 	StandardPathEnv     = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"

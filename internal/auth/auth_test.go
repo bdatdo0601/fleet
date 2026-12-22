@@ -406,3 +406,44 @@ func TestSSHUserCACertSigningAndCLISessionTokens(t *testing.T) {
 		t.Fatalf("expected /api/data without JWT 401, got %d", recDeny.Code)
 	}
 }
+
+func TestVerifyServiceTicketIsolation(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+
+	rexTok, err := SignRexTicket(priv, RexLeaseTicket{
+		LeaseID:      "lease-rex",
+		TargetDevice: "mbp",
+		IssuedAt:     now.Unix(),
+		ExpiresAt:    now.Add(5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyServiceTicket(pub, rexTok, "mbp", "rex", now); err != nil {
+		t.Fatalf("expected rex ticket valid for rex: %v", err)
+	}
+	if _, err := VerifyServiceTicket(pub, rexTok, "mbp", "vnc", now); err == nil {
+		t.Fatal("expected rex ticket rejected for vnc")
+	}
+
+	vncTok, err := SignRexTicket(priv, RexLeaseTicket{
+		LeaseID:      "lease-vnc",
+		Service:      "vnc",
+		TargetDevice: "mbp",
+		IssuedAt:     now.Unix(),
+		ExpiresAt:    now.Add(5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyServiceTicket(pub, vncTok, "mbp", "vnc", now); err != nil {
+		t.Fatalf("expected vnc ticket valid for vnc: %v", err)
+	}
+	if _, err := VerifyServiceTicket(pub, vncTok, "mbp", "rex", now); err == nil {
+		t.Fatal("expected vnc ticket rejected for rex")
+	}
+}

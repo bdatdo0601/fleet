@@ -409,6 +409,7 @@ export interface RexTrustResult {
 
 export interface RexLeaseRecord {
   id: string;
+  service?: 'rex' | 'vnc';
   caller_device: string;
   caller_ip: string;
   caller_sub: string;
