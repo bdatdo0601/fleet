@@ -257,6 +257,7 @@ func appendPartialRoundReplay(
 		}
 		tcCopy := tc
 		tcCopy.ID = cid
+		tcCopy.Function.Arguments = sanitizeToolCallArgsForHistory(tcCopy.Function.Arguments)
 		siblingCalls = append(siblingCalls, tcCopy)
 		siblingMsgs = append(siblingMsgs, ChatMessage{Role: "tool", ToolCallID: cid, Content: res.Content})
 		out.Steps = append(out.Steps, res.Step)
@@ -283,6 +284,7 @@ func appendCompleteRoundReplay(
 			return false
 		}
 		tc.ID = cid
+		tc.Function.Arguments = sanitizeToolCallArgsForHistory(tc.Function.Arguments)
 		normCalls[idx] = tc
 		toolMsgs = append(toolMsgs, ChatMessage{Role: "tool", ToolCallID: cid, Content: res.Content})
 	}
