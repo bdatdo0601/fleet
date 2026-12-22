@@ -449,7 +449,6 @@ func applyConfigJSONPatch(cur Config, cleanPatch map[string]any) (Config, error)
 	next.VaultPath = cur.VaultPath
 	next.HostAccess = cur.HostAccess
 	next.HostAccess.Paths = slices.Clone(cur.HostAccess.Paths)
-	next.HostAccess.AllowedReadCommands = slices.Clone(cur.HostAccess.AllowedReadCommands)
 	next.MCPServers = cur.MCPServers
 	next.Credentials = cur.Credentials
 	next.Embeddings.APIKey = cur.Embeddings.APIKey

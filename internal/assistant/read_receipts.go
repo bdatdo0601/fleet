@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -696,25 +695,6 @@ func (e *Engine) dispatchApprovalNotification(ctx context.Context, ch Channel, a
 			fields := []NotificationField{
 				{Name: "Channel", Value: "#" + cmp.Or(ch.ID, "general"), Inline: true},
 				{Name: "Risk", Value: apr.RiskLevel, Inline: true},
-			}
-			if apr.ToolName == "host_exec" {
-				if meta, ok := extractHostExecApprovalMeta(apr.ArgsJSON); ok {
-					perm := "read-only"
-					if meta.Writable {
-						perm = "writable"
-					}
-					fields = append(fields, NotificationField{
-						Name:   "Host Exec",
-						Value:  fmt.Sprintf("%s · %s · %s", cmp.Or(meta.Tier, "tier1"), perm, cmp.Or(meta.Mount, meta.WorkDir, "default")),
-						Inline: true,
-					})
-					if meta.Purpose != "" {
-						fields = append(fields, NotificationField{Name: "Purpose", Value: meta.Purpose, Inline: false})
-					}
-					if meta.CommandPreview != "" {
-						fields = append(fields, NotificationField{Name: "Command", Value: meta.CommandPreview, Inline: false})
-					}
-				}
 			}
 			_ = e.dispatchNotification(nCtx, Notification{
 				Category:   "approval",

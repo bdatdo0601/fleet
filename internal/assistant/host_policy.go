@@ -3,7 +3,6 @@ package assistant
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -11,24 +10,12 @@ import (
 	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
-var hostReadCmdRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$`)
-
-// DefaultHostReadCommands returns the built-in read-only command allowlist for Tier 0 host_exec.
-func DefaultHostReadCommands() []string {
-	return []string{
-		"ls", "stat", "file", "wc", "head", "tail",
-		"rg", "grep", "find", "git", "which",
-		"uname", "sw_vers", "df", "du",
-		"brew",
-	}
-}
-
 func hostDeniedPaths(stateRoot string) []string {
 	home, _ := os.UserHomeDir()
 	return HostDeniedPaths(home, stateRoot)
 }
 
-// HostDeniedPaths returns sensitive host paths excluded from assistant read/write/exec access.
+// HostDeniedPaths returns sensitive host paths excluded from assistant read/write access.
 func HostDeniedPaths(ownerHome, stateRoot string) []string {
 	var denied []string
 	addFleetSecrets := func(dir string) {
@@ -158,10 +145,19 @@ func canonicalizeHostPath(p string) (clean, resolved string) {
 	return clean, clean
 }
 
-// CanonicalizeHostPath returns both the cleaned path and its symlink-resolved path
-// (walking up to the deepest existing ancestor when the target does not exist yet).
-func CanonicalizeHostPath(p string) (clean, resolved string) {
-	return canonicalizeHostPath(p)
+func appendCanonicalPathForms(dst []string, seen map[string]struct{}, p string) []string {
+	clean, resolved := canonicalizeHostPath(p)
+	for _, cand := range []string{clean, resolved} {
+		if cand == "" {
+			continue
+		}
+		if _, ok := seen[cand]; ok {
+			continue
+		}
+		seen[cand] = struct{}{}
+		dst = append(dst, cand)
+	}
+	return dst
 }
 
 func isPathEqualOrUnder(candidate, root string) bool {
@@ -230,186 +226,4 @@ func matchesHostInclude(relPath string, includes []string) bool {
 		}
 	}
 	return false
-}
-
-func hasAllowedReadBinaryPrefix(bin string) bool {
-	if !strings.ContainsRune(bin, '/') {
-		return true
-	}
-	if filepath.Clean(bin) != bin || strings.Contains(bin, "..") {
-		return false
-	}
-	switch filepath.Dir(bin) {
-	case "/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin":
-		return true
-	default:
-		return false
-	}
-}
-
-func isSafeReadOnlyArgv(argv, configuredAllowed []string) bool {
-	if len(argv) == 0 {
-		return false
-	}
-	for _, a := range argv {
-		if strings.ContainsRune(a, 0) {
-			return false
-		}
-	}
-	bin := strings.TrimSpace(argv[0])
-	if bin == "" || !hasAllowedReadBinaryPrefix(bin) {
-		return false
-	}
-	cmdName := filepath.Base(bin)
-	allowed := configuredAllowed
-	if len(allowed) == 0 {
-		allowed = DefaultHostReadCommands()
-	}
-	if !slices.Contains(allowed, cmdName) {
-		return false
-	}
-	rest := argv[1:]
-	switch cmdName {
-	case "git":
-		return isSafeReadOnlyGitArgs(rest)
-	case "brew":
-		return isSafeReadOnlyBrewArgs(rest)
-	case "find":
-		return isSafeReadOnlyFindArgs(rest)
-	case "rg":
-		return isSafeReadOnlyRgArgs(rest)
-	default:
-		return true
-	}
-}
-
-func isForbiddenGitFlag(a string) bool {
-	if strings.HasPrefix(a, "-c") {
-		return true
-	}
-	for _, bad := range []string{
-		"--config-env", "--exec-path", "--git-dir",
-		"--work-tree", "--upload-pack", "--ext-diff", "--output",
-		"--no-index",
-	} {
-		if a == bad || strings.HasPrefix(a, bad+"=") {
-			return true
-		}
-	}
-	return false
-}
-
-var (
-	gitBranchValueFlags = map[string]bool{
-		"--contains": true, "--no-contains": true, "--merged": true,
-		"--no-merged": true, "--points-at": true, "--sort": true, "--format": true,
-	}
-	gitBranchBoolFlags = map[string]bool{
-		"-a": true, "--all": true, "-r": true, "--remotes": true,
-		"-v": true, "-vv": true, "--verbose": true, "-l": true, "--list": true, "--show-current": true,
-	}
-)
-
-func isSafeGitBranchSubArgs(subArgs []string) bool {
-	skipNext := false
-	for _, a := range subArgs {
-		if skipNext {
-			skipNext = false
-			continue
-		}
-		if gitBranchValueFlags[a] {
-			skipNext = true
-			continue
-		}
-		if gitBranchBoolFlags[a] {
-			continue
-		}
-		flag, _, hasEq := strings.Cut(a, "=")
-		if hasEq && gitBranchValueFlags[flag] {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-func isSafeReadOnlyGitArgs(args []string) bool {
-	subIdx := -1
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if isForbiddenGitFlag(a) {
-			return false
-		}
-		if a == "-C" {
-			i++
-			continue
-		}
-		if a == "--no-pager" {
-			continue
-		}
-		if strings.HasPrefix(a, "-") {
-			return false
-		}
-		subIdx = i
-		break
-	}
-	if subIdx < 0 {
-		return false
-	}
-	sub := args[subIdx]
-	subArgs := args[subIdx+1:]
-	if slices.ContainsFunc(subArgs, isForbiddenGitFlag) {
-		return false
-	}
-	switch sub {
-	case "status", "diff", "log", "rev-parse", "show":
-		return true
-	case "branch":
-		return isSafeGitBranchSubArgs(subArgs)
-	case "remote":
-		return len(subArgs) == 0 || (len(subArgs) == 1 && (subArgs[0] == "-v" || subArgs[0] == "--verbose" || subArgs[0] == "show"))
-	case "tag":
-		return len(subArgs) == 0 || (len(subArgs) == 1 && (subArgs[0] == "-l" || subArgs[0] == "--list"))
-	default:
-		return false
-	}
-}
-
-func isSafeReadOnlyBrewArgs(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	for _, a := range args[1:] {
-		if strings.ContainsAny(a, `/\`) || strings.Contains(a, "..") || strings.HasSuffix(strings.ToLower(a), ".rb") {
-			return false
-		}
-	}
-	switch args[0] {
-	case "list", "ls", "info", "outdated", "--version", "--prefix", "config", "doctor":
-		return true
-	case "services":
-		return len(args) >= 2 && args[1] == "list"
-	default:
-		return false
-	}
-}
-
-func isSafeReadOnlyFindArgs(args []string) bool {
-	for _, a := range args {
-		switch a {
-		case "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf":
-			return false
-		}
-	}
-	return true
-}
-
-func isSafeReadOnlyRgArgs(args []string) bool {
-	for _, a := range args {
-		if a == "--pre" || a == "--pre-glob" ||
-			strings.HasPrefix(a, "--pre=") || strings.HasPrefix(a, "--pre-glob=") {
-			return false
-		}
-	}
-	return true
 }

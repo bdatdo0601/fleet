@@ -31,7 +31,6 @@ type AssistantRPCOpts struct {
 	PolicyDir        string
 	Signer           *assistant.ApprovalTicketSigner
 	ACL              *system.ACLManager
-	HostExec         assistant.HostExecRunner
 	OPReader         assistant.OPReaderFunc
 	OPCheckFn        func(ctx context.Context, tokenPath string) (string, bool, string, error)
 	OPVaultsFn       func(ctx context.Context, tokenPath string) ([]assistant.OPVaultMeta, error)
@@ -59,9 +58,6 @@ func NewAssistantRPCServer(opts AssistantRPCOpts) *AssistantRPCServer {
 	opts.PolicyDir = cmp.Or(strings.TrimSpace(opts.PolicyDir), opts.Fleet.Root)
 	if opts.ACL == nil {
 		opts.ACL = system.NewACLManager()
-	}
-	if opts.HostExec == nil {
-		opts.HostExec = assistant.NewLocalHostExecRunner()
 	}
 	opTokPath := paths.OPServiceAccountTokenPath(opts.Fleet.Root)
 	if opts.OPReader == nil {

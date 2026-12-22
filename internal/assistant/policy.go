@@ -27,12 +27,10 @@ type OwnerCapabilities struct {
 	MemoryRead    bool `json:"memory_read"`
 	MemoryWrite   bool `json:"memory_write"`
 	OPResolve     bool `json:"op_resolve"`
-	OwnerHostExec bool `json:"owner_host_exec"`
 	OwnerHostACL  bool `json:"owner_host_acl"`
 }
 
-// DefaultOwnerCapabilities enables standard Fleet capabilities, including owner_host_exec (each host_exec call still needs
-// a once-only HITL approval and a signed approval ticket).
+// DefaultOwnerCapabilities enables standard Fleet capabilities.
 func DefaultOwnerCapabilities() OwnerCapabilities {
 	return OwnerCapabilities{
 		AgentsRead:    true,
@@ -40,7 +38,6 @@ func DefaultOwnerCapabilities() OwnerCapabilities {
 		MemoryRead:    true,
 		MemoryWrite:   true,
 		OPResolve:     true,
-		OwnerHostExec: true,
 		OwnerHostACL:  true,
 	}
 }

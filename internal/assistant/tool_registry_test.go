@@ -30,7 +30,6 @@ func TestBuiltInToolRegistryCompleteness(t *testing.T) {
 	allSpecs = append(allSpecs, credentialAndMCPToolSpecs()...)
 	allSpecs = append(allSpecs, sandboxToolSpecs()...)
 	allSpecs = append(allSpecs, hostFileToolSpecs()...)
-	allSpecs = append(allSpecs, hostExecToolSpec())
 	allSpecs = append(allSpecs, transcribeToolSpec())
 	allSpecs = append(allSpecs, codeModeToolSpecs()...)
 	allSpecs = append(allSpecs, sandboxLifecycleToolSpecs()...)

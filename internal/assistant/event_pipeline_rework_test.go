@@ -350,9 +350,9 @@ func TestTargetedHITLProvenanceAndEffectClasses(t *testing.T) {
 	}
 
 	// 2. host_privileged during event/background turn denies immediately and records hitl_deny decision trace.
-	err := eng.checkToolHITL(untrustedCtx, "host_exec", "host_exec", "Run host command", `{"command":"id"}`)
+	err := eng.checkToolHITL(untrustedCtx, "host_write", "host_write_file", "Write host file", `{"mount":"rw","path":"a.txt","content":"x"}`)
 	if err == nil {
-		t.Fatal("expected host_exec denied on untrusted event turn")
+		t.Fatal("expected host_write denied on untrusted event turn")
 	}
 	var hitlErr *approvalRequiredError
 	if errors.As(err, &hitlErr) {

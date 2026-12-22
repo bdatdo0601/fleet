@@ -47,8 +47,6 @@ type assistantSetupFlags struct {
 	sandboxDisable        bool
 	untrustedNetwork      bool
 	untrustedNetworkSet   bool
-	ownerHostExec         bool
-	ownerHostExecSet      bool
 	localLLMEnable        bool
 	localLLMDisable       bool
 	localLLMURL           string
@@ -63,11 +61,6 @@ type assistantSetupFlags struct {
 	transcribeLang        string
 	hostAccessEnable      bool
 	hostAccessDisable     bool
-	hostExecEnable        bool
-	hostExecDisable       bool
-	hostAutoReadExec      bool
-	hostNoAutoReadExec    bool
-	hostExecTimeout       int
 	hostPathPairs         []string
 }
 
@@ -217,32 +210,10 @@ func applyHostAccessSetupFlags(cfg *assistant.Config, opts assistantSetupFlags) 
 	if opts.hostAccessEnable && opts.hostAccessDisable {
 		return errors.New("--host-access and --host-access-disable cannot be combined")
 	}
-	if opts.hostExecEnable && opts.hostExecDisable {
-		return errors.New("--host-exec and --host-exec-disable cannot be combined")
-	}
-	if opts.hostAutoReadExec && opts.hostNoAutoReadExec {
-		return errors.New("--host-auto-read-exec and --no-host-auto-read-exec cannot be combined")
-	}
 	if opts.hostAccessEnable {
 		cfg.HostAccess.Enabled = true
 	} else if opts.hostAccessDisable {
 		cfg.HostAccess.Enabled = false
-	}
-	if opts.hostExecEnable {
-		cfg.HostAccess.AllowExec = true
-		if !opts.hostAccessDisable {
-			cfg.HostAccess.Enabled = true
-		}
-	} else if opts.hostExecDisable {
-		cfg.HostAccess.AllowExec = false
-	}
-	if opts.hostAutoReadExec {
-		cfg.HostAccess.AutoAllowReadExec = true
-	} else if opts.hostNoAutoReadExec {
-		cfg.HostAccess.AutoAllowReadExec = false
-	}
-	if opts.hostExecTimeout > 0 {
-		cfg.HostAccess.ExecTimeoutSec = opts.hostExecTimeout
 	}
 	return applyHostPathPairs(cfg, opts.hostPathPairs)
 }
@@ -402,7 +373,6 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 	fs.BoolVar(&opts.sandboxEnable, "sandbox-enable", false, "enable the Seatbelt code runtime")
 	fs.BoolVar(&opts.sandboxDisable, "sandbox-disable", false, "disable the Seatbelt code runtime")
 	fs.BoolVar(&opts.untrustedNetwork, "untrusted-network", false, "allow outbound network during untrusted event runs (default false)")
-	fs.BoolVar(&opts.ownerHostExec, "owner-host-exec", true, "owner policy: allow approved host_exec on the lighthouse (use --owner-host-exec=false to disable)")
 	fs.BoolVar(&opts.localLLMEnable, "local-llm", false, "enable local OpenAI-compatible/Ollama LLM endpoint for local/<model> routing")
 	fs.BoolVar(&opts.localLLMDisable, "local-llm-disable", false, "disable local LLM routing")
 	fs.StringVar(&opts.localLLMURL, "local-llm-url", "", "local LLM base URL (e.g. http://127.0.0.1:11434/v1)")
@@ -416,12 +386,7 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 	fs.StringVar(&opts.transcribeModel, "transcribe-model", "", "path to ggml Whisper model file")
 	fs.StringVar(&opts.transcribeLang, "transcribe-lang", "", "whisper language code or 'auto'")
 	fs.BoolVar(&opts.hostAccessEnable, "host-access", false, "enable scoped host file tools")
-	fs.BoolVar(&opts.hostAccessDisable, "host-access-disable", false, "disable scoped host file/exec access")
-	fs.BoolVar(&opts.hostExecEnable, "host-exec", false, "enable Seatbelt-sandboxed host_exec (implies --host-access)")
-	fs.BoolVar(&opts.hostExecDisable, "host-exec-disable", false, "disable host_exec")
-	fs.BoolVar(&opts.hostAutoReadExec, "host-auto-read-exec", false, "auto-allow safe read-only argv commands in host_exec")
-	fs.BoolVar(&opts.hostNoAutoReadExec, "no-host-auto-read-exec", false, "require HITL approval for all host_exec commands")
-	fs.IntVar(&opts.hostExecTimeout, "host-exec-timeout", 0, "host_exec timeout in seconds (1-120)")
+	fs.BoolVar(&opts.hostAccessDisable, "host-access-disable", false, "disable scoped host file access")
 	fs.Func("host-path", "add/update scoped host mount (name=path or name=path:ro|rw, repeatable)", func(v string) error {
 		opts.hostPathPairs = append(opts.hostPathPairs, v)
 		return nil
@@ -453,8 +418,6 @@ func cmdAssistantSetup(args []string, cio *IO) error {
 			opts.discordAutoApproveSet = true
 		case "untrusted-network":
 			opts.untrustedNetworkSet = true
-		case "owner-host-exec":
-			opts.ownerHostExecSet = true
 		case "observer-idle-minutes":
 			opts.observerIdleSet = true
 		}
@@ -511,18 +474,11 @@ func submitAssistantSetup(opts assistantSetupFlags, noTest bool, cio *IO) error 
 		return err
 	}
 	cio.info(fmt.Sprintf("assistant configured (enabled=%v model=%s vault=%s zdr=%v auto_approve=%v)", out.Config.Enabled, out.Config.Models.DefaultChat, out.Config.EffectiveVaultPath, out.Config.ZDR, out.Config.AutoApprove))
-	for _, perm := range []struct {
-		set   bool
-		name  string
-		allow bool
-	}{{opts.untrustedNetworkSet, "untrusted-network", opts.untrustedNetwork}, {opts.ownerHostExecSet, "owner-host-exec", opts.ownerHostExec}} {
-		if !perm.set {
-			continue
-		}
-		if err := client.Call(api, http.MethodPut, "/v1/assistant/permissions/"+perm.name, map[string]bool{"allow": perm.allow}, 10*time.Second, nil, nil); err != nil {
+	if opts.untrustedNetworkSet {
+		if err := client.Call(api, http.MethodPut, "/v1/assistant/permissions/untrusted-network", map[string]bool{"allow": opts.untrustedNetwork}, 10*time.Second, nil, nil); err != nil {
 			return err
 		}
-		cio.info(fmt.Sprintf("owner policy %s=%v", perm.name, perm.allow))
+		cio.info(fmt.Sprintf("owner policy untrusted-network=%v", opts.untrustedNetwork))
 	}
 	if out.Config.Discord.Enabled && (out.Config.Discord.AutoSyncChannels == nil || *out.Config.Discord.AutoSyncChannels) {
 		var syncOut struct {

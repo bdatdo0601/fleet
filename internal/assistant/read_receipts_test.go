@@ -92,7 +92,7 @@ func TestReadReceiptStoreAndFiltering(t *testing.T) {
 	}
 }
 
-func TestReadReceiptSuppressesHostExecApprovalOnDiscordAndNotifier(t *testing.T) {
+func TestReadReceiptSuppressesHostApprovalOnDiscordAndNotifier(t *testing.T) {
 	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
@@ -147,10 +147,10 @@ func TestReadReceiptSuppressesHostExecApprovalOnDiscordAndNotifier(t *testing.T)
 		t.Fatal(err)
 	}
 	err = eng.pauseForApproval(t.Context(), *ch, DefaultChatModel, StreamUsage{}, nil, &approvalRequiredError{
-		ToolName:  "host_exec",
-		Summary:   "Run host_exec [ro,offline] in /tmp: git status",
-		RiskLevel: "host_exec",
-		ArgsJSON:  `{"argv":["git","status"]}`,
+		ToolName:  "host_write_file",
+		Summary:   "Write host file notes:status.md",
+		RiskLevel: "host_write",
+		ArgsJSON:  `{"mount":"notes","path":"status.md","content":"ok"}`,
 	}, turnOptions{TriggerSource: "web"})
 	if err != nil {
 		t.Fatal(err)
@@ -177,7 +177,7 @@ func TestReadReceiptSuppressesHostExecApprovalOnDiscordAndNotifier(t *testing.T)
 		ApprovalID: aprs[0].ID,
 		MessageID:  aprs[0].MessageID,
 		Priority:   "urgent",
-		Title:      "Approval needed: host_exec",
+		Title:      "Approval needed: host_write_file",
 		Summary:    aprs[0].Summary,
 	}); err != nil {
 		t.Fatal(err)
@@ -212,10 +212,10 @@ func TestReadReceiptApprovalImmediateWhenAwayAndSendsAfterGraceTimeout(t *testin
 	}
 	start := time.Now()
 	if err := eng.pauseForApproval(t.Context(), *ch, DefaultChatModel, StreamUsage{}, nil, &approvalRequiredError{
-		ToolName:  "host_exec",
-		Summary:   "Run host_exec while user is on another channel",
-		RiskLevel: "host_exec",
-		ArgsJSON:  `{"argv":["ls"]}`,
+		ToolName:  "host_write_file",
+		Summary:   "Write host file while user is on another channel",
+		RiskLevel: "host_write",
+		ArgsJSON:  `{"mount":"notes","path":"a.md","content":"ok"}`,
 	}, turnOptions{TriggerSource: "web"}); err != nil {
 		t.Fatal(err)
 	}
@@ -225,18 +225,18 @@ func TestReadReceiptApprovalImmediateWhenAwayAndSendsAfterGraceTimeout(t *testin
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("expected immediate dispatch when user views another channel, took %s", elapsed)
 	}
-	if !strings.Contains(fmtJSON(post.Payload), "host_exec") {
-		t.Fatalf("expected host_exec approval payload, got %+v", post.Payload)
+	if !strings.Contains(fmtJSON(post.Payload), "host_write_file") {
+		t.Fatalf("expected host_write_file approval payload, got %+v", post.Payload)
 	}
 
 	// Now test active viewer on #general who never acks: dispatches once grace expires.
 	eng.readReceiptGraceOverride = 80 * time.Millisecond
 	eng.RecordWebPresenceDetail(true, true, "chat", "general", "")
 	if err := eng.pauseForApproval(t.Context(), *ch, DefaultChatModel, StreamUsage{}, nil, &approvalRequiredError{
-		ToolName:  "host_exec",
-		Summary:   "Run host_exec while user stepped away",
-		RiskLevel: "host_exec",
-		ArgsJSON:  `{"argv":["pwd"]}`,
+		ToolName:  "host_write_file",
+		Summary:   "Write host file while user stepped away",
+		RiskLevel: "host_write",
+		ArgsJSON:  `{"mount":"notes","path":"b.md","content":"ok"}`,
 	}, turnOptions{TriggerSource: "web"}); err != nil {
 		t.Fatal(err)
 	}
@@ -278,10 +278,10 @@ func TestReadReceiptDecidingApprovalCancelsPendingDiscordAlert(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := eng.pauseForApproval(t.Context(), *ch, DefaultChatModel, StreamUsage{}, nil, &approvalRequiredError{
-		ToolName:  "host_exec",
-		Summary:   "Run host_exec decided quickly",
-		RiskLevel: "host_exec",
-		ArgsJSON:  `{"argv":["date"]}`,
+		ToolName:  "host_write_file",
+		Summary:   "Write host file decided quickly",
+		RiskLevel: "host_write",
+		ArgsJSON:  `{"mount":"notes","path":"c.md","content":"ok"}`,
 	}, turnOptions{TriggerSource: "web"}); err != nil {
 		t.Fatal(err)
 	}

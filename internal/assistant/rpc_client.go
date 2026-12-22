@@ -258,30 +258,6 @@ func RemoteOBRunningChecker(c *FleetRPCClient) func(name, vaultPath string) bool
 	}
 }
 
-// RemoteHostExecRunner forwards rare owner-approved host_exec calls over fleet-rpc.sock.
-type RemoteHostExecRunner struct {
-	client *FleetRPCClient
-}
-
-// NewRemoteHostExecRunner constructs a HostExecRunner backed by fleet-rpc.sock.
-func NewRemoteHostExecRunner(c *FleetRPCClient) *RemoteHostExecRunner {
-	return &RemoteHostExecRunner{client: c}
-}
-
-// Available verifies that fleet-rpc.sock is reachable and owner Seatbelt execution is available.
-func (r *RemoteHostExecRunner) Available(ctx context.Context) error {
-	return r.client.call(ctx, "/rpc/v1/host/available", nil, nil)
-}
-
-// ExecHost forwards a single approved HostExecRequest with its one-time HMAC ticket to the owner daemon.
-func (r *RemoteHostExecRunner) ExecHost(ctx context.Context, req HostExecRequest) (HostExecResult, error) {
-	var res HostExecResult
-	if err := r.client.call(ctx, "/rpc/v1/host/exec", req, &res); err != nil {
-		return HostExecResult{}, err
-	}
-	return res, nil
-}
-
 // RemoteFleetDeps implements FleetDeps over the owner's fleet-rpc.sock.
 type RemoteFleetDeps struct {
 	client *FleetRPCClient

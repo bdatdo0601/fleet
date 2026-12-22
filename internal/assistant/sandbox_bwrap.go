@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -316,46 +315,6 @@ func appendBwrapDeniedMounts(args []string, mounts []bwrapMount) []string {
 	return args
 }
 
-// BuildHostExecBwrapArgs builds bubblewrap arguments for Linux host_exec sandboxing.
-func BuildHostExecBwrapArgs(req HostExecRequest, workDir, relayDir string, forwardSpecs []string, selfExe string) ([]string, error) {
-	for _, p := range req.WritablePaths {
-		if err := validateSBPLPath(p); err != nil {
-			return nil, err
-		}
-	}
-	for _, p := range req.DeniedPaths {
-		if err := validateSBPLPath(p); err != nil {
-			return nil, err
-		}
-	}
-	if req.AllowNetwork && (req.EgressProxyPort <= 0 || req.EgressProxyPort > 65535) {
-		return nil, newErr("allow_network requires a valid local egress proxy port", http.StatusBadRequest)
-	}
-
-	args := appendBwrapBaseArgs(nil, true)
-	writeSeen := make(map[string]struct{}, len(req.WritablePaths)*2)
-	var writeForms []string
-	for _, wp := range req.WritablePaths {
-		writeForms = appendCanonicalPathForms(writeForms, writeSeen, wp)
-	}
-	for _, wp := range writeForms {
-		if _, err := os.Stat(wp); err == nil {
-			args = append(args, "--bind", wp, wp)
-		}
-	}
-	args = appendBwrapDeniedMounts(args, collectBwrapDeniedMounts(req.DeniedPaths))
-	if workDir != "" {
-		args = append(args, "--chdir", workDir)
-	}
-	var targetCmd []string
-	if len(req.Argv) > 0 {
-		targetCmd = req.Argv
-	} else {
-		targetCmd = []string{"/bin/sh", "-c", req.Command}
-	}
-	return appendBwrapRelayArgs(args, relayDir, forwardSpecs, selfExe, targetCmd), nil
-}
-
 // BuildLocalCodeBwrapArgs builds bubblewrap arguments for Linux Code Mode / script execution.
 func BuildLocalCodeBwrapArgs(opts LocalExecOpts, relayDir string, forwardSpecs []string, selfExe string, unshareNet bool) ([]string, error) {
 	if len(opts.Command) == 0 {
@@ -477,90 +436,6 @@ func setupBwrapPortForwards(ports []int) (relayDir string, specs []string, clean
 		specs = append(specs, fmt.Sprintf("%d=%s", port, sockPath))
 	}
 	return dir, specs, cleanupAll, nil
-}
-
-func (r *LocalHostExecRunner) execHostLinux(ctx context.Context, req HostExecRequest) (HostExecResult, error) {
-	bwrapBin := findBwrapBinary()
-	if bwrapBin == "" {
-		return HostExecResult{}, newErr("Linux bubblewrap (bwrap) binary not found; refusing unsandboxed host_exec", http.StatusServiceUnavailable)
-	}
-	if (req.Command == "" && len(req.Argv) == 0) || (req.Command != "" && len(req.Argv) > 0) {
-		return HostExecResult{}, newErr("exactly one of command or argv is required", http.StatusBadRequest)
-	}
-	px, err := r.startEgressProxy(req)
-	if err != nil {
-		return HostExecResult{}, fmt.Errorf("start host_exec egress proxy: %w", err)
-	}
-	var ports []int
-	if px != nil {
-		defer func() { _ = px.Close() }()
-		req.EgressProxyPort = px.Port()
-		ports = []int{px.Port()}
-	}
-	workDir := strings.TrimSpace(req.WorkDir)
-	if workDir == "" {
-		workDir, _ = os.UserHomeDir()
-	}
-	if fi, sErr := os.Stat(workDir); sErr != nil || !fi.IsDir() {
-		return HostExecResult{}, newErr(fmt.Sprintf("host_exec working directory %q does not exist", workDir), http.StatusBadRequest)
-	}
-
-	relayDir, forwardSpecs, relayCleanup, err := setupBwrapPortForwards(ports)
-	if err != nil {
-		return HostExecResult{}, fmt.Errorf("setup host_exec sandbox relay: %w", err)
-	}
-	defer relayCleanup()
-
-	selfExe, _ := os.Executable()
-	if len(forwardSpecs) > 0 && selfExe == "" {
-		return HostExecResult{}, errors.New("cannot resolve fleet executable for sandbox-relay")
-	}
-	args, err := BuildHostExecBwrapArgs(req, workDir, relayDir, forwardSpecs, selfExe)
-	if err != nil {
-		return HostExecResult{}, err
-	}
-
-	timeoutSec := min(max(cmp.Or(req.TimeoutSec, DefaultHostExecTimeoutSec), 1), MaxHostExecTimeoutSec)
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(runCtx, bwrapBin, args...)
-	cmd.Dir = workDir
-	cmd.Stdin = nil
-	cmd.Env = buildSanitizedHostEnv()
-	if px != nil {
-		cmd.Env = appendHostProxyEnv(cmd.Env, px.ProxyURL())
-	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	cmd.WaitDelay = 500 * time.Millisecond
-
-	stdout := &cappedBuffer{limit: HostExecOutputCapBytes}
-	stderr := &cappedBuffer{limit: HostExecOutputCapBytes}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-
-	runErr := cmd.Run()
-	exitCode := 0
-	if runErr != nil {
-		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			return HostExecResult{}, runErr
-		}
-	}
-	return HostExecResult{
-		ExitCode:  exitCode,
-		Stdout:    scrubHostProxyToken(stdout.buf.String(), px),
-		Stderr:    scrubHostProxyToken(stderr.buf.String(), px),
-		Truncated: stdout.truncated || stderr.truncated,
-		Sandboxed: true,
-	}, nil
 }
 
 // Available checks whether the platform sandbox binary (macOS sandbox-exec or Linux bwrap) is present.

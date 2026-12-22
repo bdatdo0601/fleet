@@ -221,32 +221,24 @@ describe('ChatView integration', () => {
     expect(screen.queryByText('Failed: Network down')).toBeNull();
   });
 
-  it('handles host_exec approval cards including 409 conflict auto-dismiss and live SSE streaming', async () => {
+  it('handles host_write approval cards including 409 conflict auto-dismiss and live SSE streaming', async () => {
     let pendingApprovals = [
       {
         id: 'apr-1',
         channel_id: 'general',
-        tool_name: 'host_exec',
-        risk_level: 'host_exec',
-        summary: 'Run git status on host',
-        args_json: JSON.stringify({
-          argv: ['git', 'status'],
-          mount: 'fleet',
-          purpose: 'inspect repo',
-        }),
+        tool_name: 'host_write_file',
+        risk_level: 'host_write',
+        summary: 'Write config file on host',
+        args_json: JSON.stringify({ mount: 'fleet', path: 'notes.md', content: 'hello' }),
         status: 'pending',
       },
       {
         id: 'apr-2',
         channel_id: 'general',
-        tool_name: 'host_exec',
-        risk_level: 'host_exec',
-        summary: 'Check brew services',
-        args_json: JSON.stringify({
-          argv: ['brew', 'services', 'list'],
-          mount: 'host',
-          purpose: 'check daemons',
-        }),
+        tool_name: 'host_write_file',
+        risk_level: 'host_write',
+        summary: 'Update host file',
+        args_json: JSON.stringify({ mount: 'host', path: 'config.txt', content: 'ok' }),
         status: 'pending',
       },
     ];
@@ -283,8 +275,8 @@ describe('ChatView integration', () => {
 
     await renderChatShell();
 
-    await screen.findByText('Run git status on host');
-    await screen.findByText('Check brew services');
+    await screen.findByText('Write config file on host');
+    await screen.findByText('Update host file');
     const initialLoadCount = messagesLoadCount;
 
     pendingApprovals = [pendingApprovals[1]];

@@ -520,8 +520,6 @@ func defaultRiskForToolPreview(toolName string) string {
 		return "vault_write"
 	case "vault_delete":
 		return "vault_delete"
-	case "host_exec":
-		return "host_exec"
 	case "host_write_file", "host_edit_file":
 		return "host_write"
 	case "code_exec":

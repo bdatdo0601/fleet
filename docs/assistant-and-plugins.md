@@ -23,7 +23,7 @@ On the lighthouse, the always-on assistant runs in its own unprivileged macOS us
   fleet assistant user remove --yes [--purge]                      # unload daemons, revoke POSIX ACLs, and delete OS user
   ```
 - **Hardened local boundary & secrets:** `fleet serve` holds `~/.fleet/admin.token`, `op-service-account.token`, `assistant-approval.key`, and `assistant-rpc.token` (`0600`), resolves `op://` secrets strictly in memory over `fleet-rpc.sock` (`0660`), proxies assistant HTTP/SSE traffic over `assistant.sock` (`0660`), and gates loopback/`10.213.0.1` API calls behind `X-Fleet-Admin-Token` or the `fleet_admin_session` cookie (`fleet assistant open`).
-- **Native Seatbelt Code Mode & Event Trust:** Trusted turns get full assistant-workspace r/w and outbound internet by default; untrusted event turns run in ephemeral temp dirs with outbound internet blocked unless `untrusted_allow_network` is toggled on. Manage event trust rules (`Scan & Suggest (jev)`), host POSIX ACLs, active domain grants, untrusted network access, and owner `host_exec` (`owner_host_exec`, default on) in **Permissions & Trust** (`#chat` → `•••` → **Permissions & Trust**).
+- **Native Seatbelt Code Mode & Event Trust:** Trusted turns get full assistant-workspace r/w and outbound internet by default; untrusted event turns run in ephemeral temp dirs with outbound internet blocked unless `untrusted_allow_network` is toggled on. Manage event trust rules (`Scan & Suggest (jev)`), host POSIX ACLs, active domain grants, and untrusted network access in **Permissions & Trust** (`#chat` → `•••` → **Permissions & Trust**).
 
 ## Slack reaction dispatcher (`slacker` built-in plugin)
 

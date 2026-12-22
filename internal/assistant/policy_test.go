@@ -108,28 +108,28 @@ func TestApprovalTicketSignerVerifyConsumeTamperExpiry(t *testing.T) {
 	signer := NewApprovalTicketSigner([]byte("0123456789abcdef0123456789abcdef"))
 	signer.nowFn = func() time.Time { return now }
 
-	args := `{"argv":["ls","-la"]}`
-	ticket := signer.Sign("apr-1", "host_exec", args, 60*time.Second)
+	args := `{"path":"/tmp/vault","mode":"read_only"}`
+	ticket := signer.Sign("apr-1", "host_acl_grant", args, 60*time.Second)
 	if ticket == "" {
 		t.Fatalf("expected non-empty ticket")
 	}
 
-	if err := signer.VerifyAndConsume(ticket, "apr-1", "host_exec", `{"argv":["rm","-rf","/"]}`); err == nil {
+	if err := signer.VerifyAndConsume(ticket, "apr-1", "host_acl_grant", `{"path":"/etc","mode":"read_write"}`); err == nil {
 		t.Fatalf("expected tampered args to fail verification")
 	}
-	if err := signer.VerifyAndConsume(ticket, "apr-1", "host_acl_grant", args); err == nil {
+	if err := signer.VerifyAndConsume(ticket, "apr-1", "other_action", args); err == nil {
 		t.Fatalf("expected wrong action to fail verification")
 	}
-	if err := signer.VerifyAndConsume(ticket, "apr-1", "host_exec", args); err != nil {
+	if err := signer.VerifyAndConsume(ticket, "apr-1", "host_acl_grant", args); err != nil {
 		t.Fatalf("expected valid ticket verification to pass: %v", err)
 	}
-	if err := signer.VerifyAndConsume(ticket, "apr-1", "host_exec", args); err == nil {
+	if err := signer.VerifyAndConsume(ticket, "apr-1", "host_acl_grant", args); err == nil {
 		t.Fatalf("expected replay of consumed ticket to fail")
 	}
 
-	expiredTicket := signer.Sign("apr-2", "host_exec", args, 5*time.Second)
+	expiredTicket := signer.Sign("apr-2", "host_acl_grant", args, 5*time.Second)
 	now = now.Add(10 * time.Second)
-	if err := signer.VerifyAndConsume(expiredTicket, "apr-2", "host_exec", args); err == nil {
+	if err := signer.VerifyAndConsume(expiredTicket, "apr-2", "host_acl_grant", args); err == nil {
 		t.Fatalf("expected expired ticket to fail")
 	}
 }
@@ -152,7 +152,7 @@ func TestOwnerPolicyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOwnerPolicy: %v", err)
 	}
-	if !loadedPol.UntrustedAllowNetwork || len(loadedPol.EventTrust) != 1 || !loadedPol.Capabilities.OwnerHostExec {
+	if !loadedPol.UntrustedAllowNetwork || len(loadedPol.EventTrust) != 1 || !loadedPol.Capabilities.OwnerHostACL {
 		t.Fatalf("unexpected loaded policy: %+v", loadedPol)
 	}
 

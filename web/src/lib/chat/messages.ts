@@ -1,6 +1,4 @@
 import {
-  getArrayProp,
-  getObjectProp,
   isBoolean,
   isJsonObject,
   isNumber,
@@ -8,7 +6,6 @@ import {
   type JsonObject,
   type JsonValue,
   parseJsonValue,
-  safeParseJsonObject,
 } from '../decode';
 import type { ApprovalRecord, ChatMessage, UntrustedEventRef } from '../types';
 
@@ -37,12 +34,7 @@ const GRANT_SCOPE_TOASTS = new Map<string, string>([
   ['session', 'Full authorization granted for session — resuming'],
 ]);
 
-const HOST_APPROVAL_RISKS = new Set([
-  'host_exec',
-  'host_acl_grant',
-  'host_write',
-  'lighthouse_spawn',
-]);
+const HOST_APPROVAL_RISKS = new Set(['host_acl_grant', 'host_write', 'lighthouse_spawn']);
 
 export function isSilentActivitySource(source?: string | null) {
   return SILENT_ACTIVITY_META.has((source ?? '').trim().toLowerCase());
@@ -78,74 +70,8 @@ export function formatChannelOptionLabel(
   return count > 0 ? `${base} (${count})` : base;
 }
 
-export interface HostExecApprovalDetails {
-  cmd: string;
-  loc: string;
-  writable: boolean;
-  network: boolean;
-  tier: string;
-  purpose: string;
-  jevLabel: string;
-}
-
 function readTextValue(val: JsonValue | undefined, fallback = '') {
   return isString(val) ? val : isNumber(val) || isBoolean(val) ? String(val) : fallback;
-}
-
-function formatHostExecCommand(parsed: JsonObject, meta: JsonObject | null) {
-  const preview = readTextValue(meta?.command_preview);
-
-  if (preview) {
-    return preview;
-  }
-
-  const argv = getArrayProp(parsed, 'argv');
-
-  return argv.length > 0
-    ? argv.map((item) => readTextValue(item)).join(' ')
-    : readTextValue(parsed.command);
-}
-
-function formatHostExecLocation(parsed: JsonObject, meta: JsonObject | null) {
-  const metaMount = readTextValue(meta?.mount);
-
-  if (metaMount) {
-    return metaMount;
-  }
-
-  const mount = readTextValue(parsed.mount);
-
-  if (mount) {
-    const subpath = readTextValue(parsed.subpath);
-
-    return subpath ? `${mount}:${subpath}` : mount;
-  }
-
-  return readTextValue(meta?.work_dir) || '(default workdir)';
-}
-
-export function parseHostExecApprovalDetails(argsJSON?: string | null) {
-  const parsed = safeParseJsonObject((argsJSON ?? '{}').trim() || '{}');
-
-  if (!parsed) {
-    return null;
-  }
-
-  const meta = getObjectProp(parsed, '_host_exec_meta');
-
-  return {
-    cmd: formatHostExecCommand(parsed, meta),
-    loc: formatHostExecLocation(parsed, meta),
-    writable: isBoolean(meta?.writable) ? meta.writable : Boolean(parsed.writable),
-    network: isBoolean(meta?.network) ? meta.network : Boolean(parsed.network),
-    tier: readTextValue(meta?.tier) || 'tier1',
-    purpose: (
-      readTextValue(meta?.purpose) ||
-      readTextValue(parsed.purpose) ||
-      readTextValue(parsed.reason)
-    ).trim(),
-    jevLabel: (readTextValue(meta?.jev_label) || readTextValue(meta?.jev_verdict)).trim(),
-  } satisfies HostExecApprovalDetails;
 }
 
 function formatHostEditFileArgs(parsed: JsonObject) {
@@ -175,34 +101,6 @@ function formatHostWriteFileArgs(parsed: JsonObject) {
   const preview = content.length > 800 ? `${content.slice(0, 800)}\n... [truncated]` : content;
 
   return `${header}\n\n${preview}`;
-}
-
-function formatHostExecArgs(argsJSON?: string) {
-  const info = parseHostExecApprovalDetails(argsJSON);
-
-  if (!info) {
-    return null;
-  }
-
-  const flags = [
-    info.tier,
-    info.writable ? 'writable' : 'read-only',
-    info.network ? 'network' : 'offline',
-  ].join(', ');
-
-  const lines = [`[${flags}] ${info.loc}`];
-
-  if (info.purpose) {
-    lines.push(`Purpose: ${info.purpose}`);
-  }
-
-  if (info.jevLabel) {
-    lines.push(`jev: ${info.jevLabel}`);
-  }
-
-  lines.push(`$ ${info.cmd}`);
-
-  return lines.join('\n');
 }
 
 const CODE_EXEC_CALL_RE =
@@ -251,7 +149,7 @@ function formatCodeExecArgs(parsed: JsonObject) {
   return lines.join('\n');
 }
 
-function formatKnownToolApprovalArgs(name: string, parsed: JsonObject, argsJSON?: string) {
+function formatKnownToolApprovalArgs(name: string, parsed: JsonObject) {
   if (name === 'code_exec') {
     return formatCodeExecArgs(parsed);
   }
@@ -264,7 +162,7 @@ function formatKnownToolApprovalArgs(name: string, parsed: JsonObject, argsJSON?
     return formatHostWriteFileArgs(parsed);
   }
 
-  return name === 'host_exec' ? formatHostExecArgs(argsJSON) : null;
+  return null;
 }
 
 export function formatApprovalArgs(toolName?: string, argsJSON?: string) {
@@ -278,9 +176,7 @@ export function formatApprovalArgs(toolName?: string, argsJSON?: string) {
     return `${name}(${raw})`;
   }
 
-  const formatted = isJsonObject(parsed)
-    ? formatKnownToolApprovalArgs(name, parsed, argsJSON)
-    : null;
+  const formatted = isJsonObject(parsed) ? formatKnownToolApprovalArgs(name, parsed) : null;
 
   return formatted ?? `${name}(${JSON.stringify(parsed, null, 2)})`;
 }
@@ -423,7 +319,6 @@ export function isHostOrWebOnlyApproval(apr?: ApprovalRecord | null) {
   return (
     Boolean(apr.web_only) ||
     Boolean(apr.risk_level && HOST_APPROVAL_RISKS.has(apr.risk_level)) ||
-    apr.tool_name === 'host_exec' ||
     apr.tool_name === 'host_request_path_access'
   );
 }

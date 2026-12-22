@@ -221,7 +221,7 @@ type decideApprovalRequest struct {
 
 func isNonTrustableApprovalRisk(riskLevel string) bool {
 	switch strings.ToLower(strings.TrimSpace(riskLevel)) {
-	case "hitl_policy", "host_exec", "host_acl_grant", "host_write", "lighthouse_spawn":
+	case "hitl_policy", "host_acl_grant", "host_write", "lighthouse_spawn":
 		return true
 	default:
 		return false
@@ -308,8 +308,8 @@ func (b *AssistantBridge) applyApprovalTrustEvent(
 	return trustRules, normTrustScope, nil
 }
 
-// HandleDecideApproval intercepts approval decisions on the owner daemon so host_exec and
-// host_acl_grant approvals receive a 60s single-use owner HMAC ticket and are forced to once.
+// HandleDecideApproval intercepts approval decisions on the owner daemon so host_acl_grant
+// approvals receive a 60s single-use owner HMAC ticket and are forced to once.
 func (b *AssistantBridge) HandleDecideApproval(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 	if b == nil {
 		return &core.FleetError{Msg: "assistant bridge unavailable", Status: http.StatusServiceUnavailable}
@@ -342,12 +342,12 @@ func (b *AssistantBridge) HandleDecideApproval(w http.ResponseWriter, r *http.Re
 	if err != nil {
 		return err
 	}
-	if approved && (aprWrap.Approval.RiskLevel == "host_exec" || aprWrap.Approval.RiskLevel == "host_acl_grant") {
+	if approved && aprWrap.Approval.RiskLevel == "host_acl_grant" {
 		if b.Signer == nil {
 			return &core.FleetError{Msg: "approval ticket signer unavailable", Status: http.StatusServiceUnavailable}
 		}
 		ticket = b.Signer.Sign(aprWrap.Approval.ID, aprWrap.Approval.RiskLevel, aprWrap.Approval.ArgsJSON, 60*time.Second)
-		scope = assistant.HostExecScopeOnce
+		scope = assistant.ApprovalScopeOnce
 	}
 
 	payload := map[string]any{

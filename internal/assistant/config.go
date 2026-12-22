@@ -82,14 +82,11 @@ const (
 	DefaultInboxPollWaitSeconds      = 20
 	DefaultPullSourceIntervalMinutes = 15
 
-	HostPathModeReadOnly      = "read_only"
-	HostPathModeReadWrite     = "read_write"
-	DefaultHostExecTimeoutSec = 30
-	MaxHostExecTimeoutSec     = 120
-	DefaultHostReadMaxBytes   = 64 * 1024
-	MaxHostReadBytes          = 256 * 1024
-	MaxHostWriteBytes         = 512 * 1024
-	HostExecOutputCapBytes    = 16 * 1024
+	HostPathModeReadOnly    = "read_only"
+	HostPathModeReadWrite   = "read_write"
+	DefaultHostReadMaxBytes = 64 * 1024
+	MaxHostReadBytes        = 256 * 1024
+	MaxHostWriteBytes       = 512 * 1024
 
 	LocationPrecisionCoarse       = "coarse"
 	LocationPrecisionExact        = "exact"
@@ -293,14 +290,10 @@ type HostPathMount struct {
 	Include []string `json:"include,omitempty"`
 }
 
-// HostAccessConfig configures scoped host file tools (Layer A) and Seatbelt-sandboxed host_exec (Layer B).
+// HostAccessConfig configures scoped host file tools inside approved mounts.
 type HostAccessConfig struct {
-	Enabled             bool            `json:"enabled"`
-	AllowExec           bool            `json:"allow_exec"`
-	AutoAllowReadExec   bool            `json:"auto_allow_read_exec"`
-	ExecTimeoutSec      int             `json:"exec_timeout_sec,omitempty"`
-	AllowedReadCommands []string        `json:"allowed_read_commands,omitempty"`
-	Paths               []HostPathMount `json:"paths,omitempty"`
+	Enabled bool            `json:"enabled"`
+	Paths   []HostPathMount `json:"paths,omitempty"`
 }
 
 // LocationConfig configures opt-in user location sharing, precision, reverse geocoding, and travel defaults.

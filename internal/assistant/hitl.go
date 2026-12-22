@@ -99,8 +99,8 @@ var hitlDomainsCatalog = []struct {
 	{
 		Domain:      "host",
 		Label:       "Host Machine & Lighthouse",
-		Description: "Host shell execution, editing/writing host paths, POSIX ACL path requests, and spawning lighthouse workers",
-		RiskLevels:  []string{"host_exec", "host_write", "host_acl_grant", "lighthouse_spawn"},
+		Description: "Editing/writing host paths, POSIX ACL path requests, and spawning lighthouse workers",
+		RiskLevels:  []string{"host_write", "host_acl_grant", "lighthouse_spawn"},
 	},
 }
 
@@ -116,7 +116,7 @@ func hitlDomainForRisk(riskLevel string) string {
 		return "external_mcp"
 	case "assistant_config", "mcp_config", "credential_write", "custom_tool", "skill_install", "skill_remove":
 		return "config_tools"
-	case "host_exec", "host_write", "host_acl_grant", "lighthouse_spawn":
+	case "host_write", "host_acl_grant", "lighthouse_spawn":
 		return "host"
 	default:
 		return ""
@@ -125,7 +125,7 @@ func hitlDomainForRisk(riskLevel string) string {
 
 func isOnceOnlyRiskLevel(riskLevel string) bool {
 	switch strings.ToLower(strings.TrimSpace(riskLevel)) {
-	case "host_exec", "host_write", "host_acl_grant", "lighthouse_spawn", "hitl_policy":
+	case "host_write", "host_acl_grant", "lighthouse_spawn", "hitl_policy":
 		return true
 	default:
 		return false
@@ -134,7 +134,7 @@ func isOnceOnlyRiskLevel(riskLevel string) bool {
 
 func isWebOnlyApprovalRiskLevel(riskLevel string) bool {
 	switch strings.ToLower(strings.TrimSpace(riskLevel)) {
-	case "host_exec", "host_acl_grant":
+	case "host_acl_grant":
 		return true
 	default:
 		return false
@@ -606,7 +606,7 @@ func (e *Engine) RevokeAuthGrant(channelID, topicID, domain, reason string) erro
 }
 
 func (e *Engine) activateApprovedScopeGrant(apr Approval, cleanScope, storedNote string) {
-	if apr.UntrustedTurn || apr.RiskLevel == "model" || isOnceOnlyRiskLevel(apr.RiskLevel) || cleanScope == HostExecScopeOnce {
+	if apr.UntrustedTurn || apr.RiskLevel == "model" || isOnceOnlyRiskLevel(apr.RiskLevel) || cleanScope == ApprovalScopeOnce {
 		return
 	}
 	dom := cmp.Or(strings.TrimSpace(apr.Domain), hitlDomainForRisk(apr.RiskLevel))
@@ -642,7 +642,7 @@ func normalizeApprovalDecisionScope(rawScope string) (rawChoice, cleanScope stri
 	switch cleanScope {
 	case "topic", AuthGrantModeTTL15m, AuthGrantModeTTL30m, AuthGrantModeTTL2h, AuthGrantModeSession:
 	default:
-		cleanScope = HostExecScopeOnce
+		cleanScope = ApprovalScopeOnce
 	}
 	return rawChoice, cleanScope
 }
@@ -654,9 +654,9 @@ func resolveApprovalDecisionNote(opts DecideApprovalOpts, rawChoice, cleanScope,
 	switch {
 	case opts.Approve && opts.TrustEvent:
 		return "trusted_event:" + trustScope
-	case opts.Approve && cleanScope != HostExecScopeOnce:
+	case opts.Approve && cleanScope != ApprovalScopeOnce:
 		return "scope:" + cleanScope
-	case rawChoice != "" && cleanScope == HostExecScopeOnce && !strings.EqualFold(rawChoice, HostExecScopeOnce):
+	case rawChoice != "" && cleanScope == ApprovalScopeOnce && !strings.EqualFold(rawChoice, ApprovalScopeOnce):
 		return "choice:" + rawChoice
 	default:
 		return ""

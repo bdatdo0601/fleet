@@ -143,9 +143,6 @@ function draftDiscordAndSandbox(cfg: AssistantConfig) {
     },
     host_access: {
       enabled: Boolean(ha.enabled),
-      allow_exec: Boolean(ha.allow_exec),
-      auto_allow_read_exec: Boolean(ha.auto_allow_read_exec),
-      exec_timeout_sec: ha.exec_timeout_sec ?? 30,
     },
   };
 }
@@ -421,7 +418,6 @@ export function buildSettingsPayload(d: SettingsDraft) {
       host_access: {
         ...cfg.host_access,
         ...d.host_access,
-        exec_timeout_sec: posInt(d.host_access.exec_timeout_sec, 30, 1, 120),
         paths: parsed.hostPaths,
       },
       local_llm: {

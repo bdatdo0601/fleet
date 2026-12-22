@@ -45,7 +45,6 @@ func buildAssistantSummary(eng *assistant.Engine) map[string]any {
 		"skills":                skillsCount,
 		"sandbox_enabled":       view.Sandbox.Enabled,
 		"host_access_enabled":   view.HostAccess.Enabled,
-		"host_exec_enabled":     view.HostAccess.Enabled && view.HostAccess.AllowExec,
 		"daily_spend_usd":       eng.Store().DailySpendUSD(todayStart),
 		"daily_soft_cap_usd":    view.Routing.DailySoftCapUSD,
 		"active_runs":           len(eng.ActiveRuns()),

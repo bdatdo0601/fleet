@@ -101,9 +101,6 @@ func TestAssistantSetupHostAccessFlags(t *testing.T) {
 	registerAssistantSetupFlags(fs, &opts)
 	_, err := parseFlagsInterspersed(fs, []string{
 		"--host-access",
-		"--host-exec",
-		"--host-auto-read-exec",
-		"--host-exec-timeout", "45",
 		"--host-path", "dots=~/.config:rw",
 		"--host-path", "logs=~/.fleet:ro",
 	})
@@ -114,7 +111,7 @@ func TestAssistantSetupHostAccessFlags(t *testing.T) {
 	if err := applyAssistantSetupFlags(&cfg, opts, &IO{}); err != nil {
 		t.Fatalf("applyAssistantSetupFlags failed: %v", err)
 	}
-	if !cfg.HostAccess.Enabled || !cfg.HostAccess.AllowExec || !cfg.HostAccess.AutoAllowReadExec || cfg.HostAccess.ExecTimeoutSec != 45 {
+	if !cfg.HostAccess.Enabled {
 		t.Fatalf("unexpected HostAccess flags applied: %+v", cfg.HostAccess)
 	}
 	if len(cfg.HostAccess.Paths) != 2 ||

@@ -39,8 +39,8 @@ func TestHITLConfigValidationAndDomainMapping(t *testing.T) {
 		"custom_tool":      "config_tools",
 		"skill_install":    "config_tools",
 		"skill_remove":     "config_tools",
-		"host_exec":        "host",
 		"host_write":       "host",
+		"host_acl_grant":   "host",
 		"lighthouse_spawn": "host",
 		"hitl_policy":      "",
 		"model":            "",
@@ -94,11 +94,6 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = eng.Close() }()
-	eng.SetHostExecRunner(&mockHostExecRunner{
-		fn: func(_ HostExecRequest) (HostExecResult, error) {
-			return HostExecResult{ExitCode: 0, Stdout: "ok\n", Sandboxed: true}, nil
-		},
-	})
 
 	nowVal := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	var nowMu sync.Mutex
@@ -117,9 +112,8 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 	cfg.Enabled = true
 	cfg.AutoApprove = true
 	cfg.HostAccess = HostAccessConfig{
-		Enabled:   true,
-		AllowExec: true,
-		Paths:     []HostPathMount{{Name: "rw", Path: rwDir, Mode: HostPathModeReadWrite}},
+		Enabled: true,
+		Paths:   []HostPathMount{{Name: "rw", Path: rwDir, Mode: HostPathModeReadWrite}},
 	}
 	cfg.HITL = HITLPolicyConfig{
 		DefaultGrantDuration: AuthGrantModeTTL30m,
@@ -193,13 +187,12 @@ func TestEvaluateHITLPrecendenceAndFullGrantLifecycle(t *testing.T) {
 		t.Fatalf("expected topic domain=vault grant on topA, got %+v", g)
 	}
 
-	// Domain grant covers vault_write in topA, does NOT elevate host_exec/host_write/lighthouse_spawn,
-	// and host_exec stays once-only HITL (direct-chat only).
+	// Domain grant covers vault_write in topA, does NOT elevate host_write/host_acl_grant/lighthouse_spawn,
+	// and host actions stay once-only HITL (direct-chat only).
 	if dec := eng.EvaluateHITL(eng.Config(), ctxTopA, "vault_write", "vault_write"); dec.Action != hitlActionAllow || dec.Reason != "grant" {
 		t.Fatalf("expected vault grant to cover vault_write in topA, got %+v", dec)
 	}
 	for _, tc := range []struct{ risk, tool, wantReason string }{
-		{"host_exec", "host_exec", "once_only_host"},
 		{"host_acl_grant", "host_request_path_access", "once_only_host"},
 		{"host_write", "host_write_file", "once_only_host"},
 		{"lighthouse_spawn", "fleet_spawn_agent", "once_only_host"},
@@ -465,7 +458,7 @@ func TestTrustedEventAutoApproveAndGuardrails(t *testing.T) {
 		}
 
 		// Once-only host tools remain denied on non-direct-chat turns even when trusted + AutoApprove=true.
-		for _, hostRisk := range []string{"host_exec", "host_write", "host_acl_grant", "lighthouse_spawn"} {
+		for _, hostRisk := range []string{"host_write", "host_acl_grant", "lighthouse_spawn"} {
 			dec := eng.EvaluateHITL(eng.Config(), trustedCtx, hostRisk, hostRisk)
 			if dec.Action != hitlActionDeny || dec.Reason != "direct_chat_only" {
 				t.Fatalf("source=%s hostRisk=%s: expected deny/direct_chat_only, got %+v", src, hostRisk, dec)
@@ -806,13 +799,6 @@ func TestApprovalSourceWithoutApprovedReplayDoesNotBypassHITL(t *testing.T) {
 	}
 	if dec := eng.EvaluateHITL(eng.Config(), nonReplayCtx, "hitl_policy", "assistant_hitl_policy"); dec.Action != hitlActionDeny {
 		t.Fatalf("expected hitl_policy on untrusted turn to be denied without ApprovedReplay, got %+v", dec)
-	}
-	if _, hErr := eng.authorizeHostExec(map[string]any{"command": "whoami"}, `{"command":"whoami"}`, &toolExecContext{
-		ChannelID: "general",
-		Source:    "approval",
-		Config:    eng.Config(),
-	}, hostExecApprovalMeta{CommandPreview: "whoami"}, true); hErr == nil {
-		t.Fatal("expected authorizeHostExec to require approval without ApprovedReplay")
 	}
 	if _, err := eng.dispatchTool(t.Context(), "assistant_hitl_policy", map[string]any{
 		"action":  "request_grant",

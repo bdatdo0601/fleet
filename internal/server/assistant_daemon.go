@@ -550,7 +550,6 @@ func ServeAssistant(ctx context.Context, opts AssistantDaemonOpts) error {
 	eng.Store().SetInferenceTelemetrySink(telSink)
 	defer stopTelSink()
 	eng.SetUserSpaceMode(true)
-	eng.SetHostExecRunner(assistant.NewRemoteHostExecRunner(rpcClient))
 	eng.SetOPReader(assistant.NewRemoteOPReader(rpcClient))
 	eng.SetOPClient(assistant.NewRemoteOPClient(rpcClient))
 	eng.SetPluginLoader(assistant.NewRemotePluginLoader(rpcClient))
