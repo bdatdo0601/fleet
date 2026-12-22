@@ -245,8 +245,8 @@ func polishBriefingHeadline(raw string) string {
 	return truncateAtWord(s, maxBriefingHeadlineRunes)
 }
 
-// polishBriefingSummary cleans a summary paragraph, strips leaked CoT, caps length, and drops it when it only repeats the headline.
-func polishBriefingSummary(raw, headline string) string {
+// cleanBriefingSummaryText strips leaked CoT, URLs, boilerplate prefixes, and link-only bullets without truncating.
+func cleanBriefingSummaryText(raw string) string {
 	stripped := stripLeakedLLMReasoning(cleanEventText(raw))
 	lines := strings.Split(stripped, "\n")
 	kept := make([]string, 0, len(lines))
@@ -263,7 +263,12 @@ func polishBriefingSummary(raw, headline string) string {
 		}
 		kept = append(kept, clean)
 	}
-	s := truncateAtWord(strings.TrimSpace(strings.Join(kept, "\n")), maxBriefingSummaryRunes)
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+// polishBriefingSummary cleans a summary paragraph, strips leaked CoT, caps length, and drops it when it only repeats the headline.
+func polishBriefingSummary(raw, headline string) string {
+	s := truncateAtWord(cleanBriefingSummaryText(raw), maxBriefingSummaryRunes)
 	if s == "" {
 		return ""
 	}

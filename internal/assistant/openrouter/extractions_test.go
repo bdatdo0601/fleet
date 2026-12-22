@@ -1,7 +1,9 @@
 package openrouter
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -169,5 +171,45 @@ func TestExtractFieldsValidationAndErrors(t *testing.T) {
 	}
 	if res["tags"].Confidence != 0.92 {
 		t.Fatalf("expected tags result, got %+v", res["tags"])
+	}
+}
+
+func TestExtractFieldsDeadlinePrecedence(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"title":{"type":"text","value":"ok","p_null":0.01,"confidence":0.99}}}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient()
+	cfg := Config{
+		APIKey:            "sk-or-test",
+		BaseURL:           srv.URL + "/api/v1",
+		ExtractionModel:   "cloudflare/clairic",
+		ExtractionTimeout: 40 * time.Millisecond,
+	}
+	fields := map[string]ExtractionFieldSpec{"title": {Type: "text"}}
+
+	// Without a caller deadline, cfg.ExtractionTimeout applies.
+	if _, err := cli.ExtractFields(t.Context(), cfg, "state", fields); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded without caller deadline, got %v", err)
+	}
+
+	// With a caller deadline, ExtractFields honors it instead of clamping to cfg.ExtractionTimeout.
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	ans, err := cli.ExtractFields(ctx, cfg, "state", fields)
+	if err != nil {
+		t.Fatalf("expected caller deadline honored, got error: %v", err)
+	}
+	if ans["title"].Value != "ok" {
+		t.Fatalf("unexpected extracted answer: %+v", ans["title"])
 	}
 }

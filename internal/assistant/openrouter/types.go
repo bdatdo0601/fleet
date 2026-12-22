@@ -14,6 +14,7 @@ const (
 	MaxCompleteTextLengthRetryCap = 16384
 
 	defaultDecisionTimeout   = 2000 * time.Millisecond
+	defaultExtractionTimeout = 6000 * time.Millisecond
 	defaultLocalLLMURL       = "http://127.0.0.1:11434/v1"
 	defaultLocalLLMModel     = "qwen3:8b"
 	defaultLocalLLMKeepAlive = "2m"
