@@ -290,7 +290,26 @@ func runScopedSyncPass(
 		syncSSHPQCHardening(cio, stamp)
 		syncSSHUserCA(cio, stamp, payload.SSHUserCAPub)
 		upgradedAPI := upgradeMeshAPItoHTTPS(cio, stamp, node, payload, isLighthouse)
+		ensureVNCAgentDaemon(cio, stamp, *node)
 		runOwnerPhase(cio, stamp, *node, payload, upgradedAPI, noUpdate, false)
 		return false, nil
+	}
+}
+
+func ensureVNCAgentDaemon(cio *IO, stamp string, node client.NodeConfig) {
+	changed, err := system.EnsureVNCDaemonCurrent(paths.InstalledBinaryPath(), node.Owner, "")
+	if err != nil {
+		cio.printf("%s vnc-agent daemon warning: %v\n", stamp, err)
+		return
+	}
+	if changed {
+		cio.printf("%s installed/updated %s\n", stamp, paths.VNCLabel)
+	}
+	restarted, rErr := system.RestartStaleDaemons(paths.InstalledBinaryPath(), paths.VNCLabel)
+	if len(restarted) > 0 {
+		cio.printf("%s restarted %s (binary updated)\n", stamp, strings.Join(restarted, ", "))
+	}
+	if rErr != nil {
+		cio.printf("%s vnc-agent restart warning: %v\n", stamp, rErr)
 	}
 }

@@ -108,6 +108,8 @@ func isBrowserClientRequest(r *http.Request) bool {
 func isCoreMachineEndpoint(path string) bool {
 	switch path {
 	case "/v1/node/ws",
+		"/v1/node/rex-tunnel",
+		"/v1/node/vnc-agent",
 		"/v1/sync",
 		"/v1/binary",
 		"/v1/auth/jwks",

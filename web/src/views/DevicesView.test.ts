@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import ModalHost from '../components/ModalHost.svelte';
 import ToastContainer from '../components/ToastContainer.svelte';
 import { appStore } from '../lib/stores/app.svelte';
+import { setVncRfbFactoryForTest, type VncRfbClient } from '../lib/vncClient';
 import {
   buildOverviewPayload,
   mockPostJson,
@@ -26,6 +27,7 @@ afterEach(() => {
   }
 
   cleanup();
+  setVncRfbFactoryForTest(null);
 });
 
 describe('DevicesView', () => {
@@ -518,5 +520,129 @@ describe('DevicesView', () => {
 
     const caImg = within(dialog).getByAltText('Nebula CA QR code for phone');
     expect(caImg.getAttribute('src')).toBe(caQR);
+  });
+
+  it('unlocks in-browser noVNC via POST /v1/vnc/leases and locks via DELETE', async () => {
+    let connectedUrl = '';
+    let disconnected = false;
+    let deletedId = '';
+
+    setVncRfbFactoryForTest((_target, url) => {
+      connectedUrl = url;
+      const listeners = new Map<string, (ev: Event) => void>();
+
+      const client: VncRfbClient = {
+        scaleViewport: false,
+        resizeSession: false,
+        addEventListener(type, listener) {
+          listeners.set(type, listener);
+
+          if (type === 'connect') {
+            queueMicrotask(() => listener(new Event('connect')));
+          }
+        },
+        sendCredentials() {
+          connectedUrl = url;
+        },
+        disconnect() {
+          disconnected = true;
+        },
+      };
+
+      return client;
+    });
+
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: [] })),
+      http.get('/v1/vnc/leases', () =>
+        HttpResponse.json({ leases: [], online_agents: ['mbpppf2'] })
+      ),
+      http.get('/v1/rex/trust', () =>
+        HttpResponse.json({
+          score: 95,
+          tier: 'trusted_workday',
+          allowed: true,
+          max_ttl_minutes: 60,
+          idle_timeout_minutes: 15,
+          factors: ['+25:passkey_verified'],
+        })
+      ),
+      http.delete('/v1/vnc/leases/:id', ({ params }) => {
+        deletedId = String(params.id);
+
+        return HttpResponse.json({ revoked: true, id: deletedId });
+      }),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          ca_id: 'ca-test',
+          devices: [
+            {
+              name: 'mbpppf2',
+              ip: '10.213.0.6',
+              kind: 'mac',
+              group: 'workstation',
+              profile: 'work',
+              tags: [],
+              last_seen: '2026-12-22T05:00:00Z',
+              not_after: '2027-03-22T00:00:00Z',
+              client_version: 'go/1234567',
+            },
+          ],
+        })
+      )
+    );
+
+    const createReq = mockPostJson('/v1/vnc/leases', {
+      lease: {
+        id: 'vnc-ui-1',
+        service: 'vnc',
+        caller_device: 'laptop',
+        caller_ip: '10.213.0.2',
+        caller_sub: 'owner',
+        target_device: 'mbpppf2',
+        auth_mode: 'oidc_session',
+        trust_score: 95,
+        trust_tier: 'trusted_workday',
+        trust_factors: ['+25:passkey_verified'],
+        created_at: '2026-12-22T15:00:00Z',
+        expires_at: '2026-12-22T15:30:00Z',
+        idle_timeout_sec: 900,
+        last_activity_at: '2026-12-22T15:00:00Z',
+      },
+      ws_path: '/v1/vnc/ws?lease_id=vnc-ui-1',
+    });
+
+    window.location.hash = '#devices';
+    await appStore.refresh();
+
+    render(DevicesView);
+    render(ModalHost);
+    render(ToastContainer);
+
+    const table = await screen.findByRole('table');
+    await fireEvent.click(within(table).getByRole('button', { name: 'VNC' }));
+
+    const dialog = await screen.findByRole('dialog');
+    const unlockBtn = await within(dialog).findByRole('button', { name: 'Unlock & Open VNC' });
+    await fireEvent.click(unlockBtn);
+
+    const sent = await createReq;
+    expect(sent).toEqual({
+      target_device: 'mbpppf2',
+      ttl_minutes: 30,
+      auth_mode: 'oidc_session',
+    });
+
+    await waitFor(() => {
+      expect(connectedUrl).toContain('/v1/vnc/ws?lease_id=vnc-ui-1');
+    });
+    expect(await within(dialog).findByText('Connected')).toBeTruthy();
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Lock & Disconnect' }));
+    await waitFor(() => {
+      expect(disconnected).toBe(true);
+      expect(deletedId).toBe('vnc-ui-1');
+    });
   });
 });

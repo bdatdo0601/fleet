@@ -695,6 +695,18 @@ func restartStaleLighthouseDaemons(cio *IO, stamp string) {
 	}
 }
 
+func printInstalledDaemons(cio *IO, labels []string) {
+	for _, label := range labels {
+		if system.DaemonInstalled(label) {
+			st := "NOT loaded"
+			if system.LaunchdLoaded(label) {
+				st = "loaded"
+			}
+			cio.printf("%-44s %s\n", label+":", st)
+		}
+	}
+}
+
 func cmdStatus(args []string, cio *IO) error {
 	if err := parseFlagsNoPositional("status", args); err != nil {
 		return err
@@ -719,16 +731,9 @@ func cmdStatus(args []string, cio *IO) error {
 		cio.printf("%-44s %s\n", label+":", st)
 	}
 	if isLighthouse {
-		for _, label := range []string{paths.SlackerLabel, paths.EdgeLabel, paths.ProxyLabel, paths.AssistantLabel} {
-			if system.DaemonInstalled(label) {
-				st := "NOT loaded"
-				if system.LaunchdLoaded(label) {
-					st = "loaded"
-				}
-				cio.printf("%-44s %s\n", label+":", st)
-			}
-		}
+		printInstalledDaemons(cio, []string{paths.SlackerLabel, paths.EdgeLabel, paths.ProxyLabel, paths.AssistantLabel})
 	}
+	printInstalledDaemons(cio, []string{paths.VNCLabel})
 	for _, label := range []string{paths.NodeLabel, paths.SlackerWorkerLabel, paths.LegacySandboxAgentLabel} {
 		if system.UserAgentInstalled(label) {
 			st := "NOT loaded"
