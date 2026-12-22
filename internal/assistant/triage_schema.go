@@ -4,7 +4,7 @@ package assistant
 func Stage2TriageJSONSchema(suggestRules bool) map[string]any {
 	decProps := map[string]any{
 		"digest_id":           map[string]any{"type": "string"},
-		"action":              map[string]any{"type": "string", "enum": []string{"noise", "defer", "create_briefing", "update_briefing", "resolve_briefing", "research_briefing", "escalate_topic"}},
+		"action":              map[string]any{"type": "string", "enum": []string{"defer", "create_briefing", "update_briefing", "resolve_briefing", "research_briefing", "escalate_topic"}},
 		"notify_mode":         map[string]any{"type": "string", "enum": []string{"silent", "notify", "urgent"}},
 		"target_briefing_id":  map[string]any{"type": "string"},
 		"absorb_briefing_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -21,14 +21,37 @@ func Stage2TriageJSONSchema(suggestRules bool) map[string]any {
 		"matched_topic_id":    map[string]any{"type": "string"},
 		"group_key":           map[string]any{"type": "string"},
 		"group_label":         map[string]any{"type": "string"},
-		"headline":            map[string]any{"type": "string"},
-		"summary":             map[string]any{"type": "string"},
-		"live_status":         map[string]any{"type": "string"},
-		"suggested_action":    map[string]any{"type": "string"},
-		"urgency":             map[string]any{"type": "string", "enum": []string{"action", "fyi"}},
-		"priority_score":      map[string]any{"type": "integer"},
-		"priority_reason":     map[string]any{"type": "string"},
-		"facts":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		"card": map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties": map[string]any{
+				"headline":    map[string]any{"type": "string"},
+				"summary":     map[string]any{"type": "string"},
+				"status_pill": map[string]any{"type": "string"},
+				"next_step":   map[string]any{"type": "string"},
+				"key_points":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"open_loops": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"ask":   map[string]any{"type": "string"},
+							"owner": map[string]any{"type": "string"},
+							"by":    map[string]any{"type": "string"},
+						},
+					},
+				},
+				"watch_condition": map[string]any{"type": "string"},
+			},
+		},
+		"headline":         map[string]any{"type": "string"},
+		"summary":          map[string]any{"type": "string"},
+		"live_status":      map[string]any{"type": "string"},
+		"suggested_action": map[string]any{"type": "string"},
+		"urgency":          map[string]any{"type": "string", "enum": []string{"action", "fyi", "low"}},
+		"priority_score":   map[string]any{"type": "integer"},
+		"priority_reason":  map[string]any{"type": "string"},
+		"facts":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 		"open_loops": map[string]any{
 			"type": "array",
 			"items": map[string]any{
@@ -45,7 +68,7 @@ func Stage2TriageJSONSchema(suggestRules bool) map[string]any {
 		"resolution_reason":  map[string]any{"type": "string"},
 		"defer_minutes":      map[string]any{"type": "integer"},
 		"wait_for":           map[string]any{"type": "string"},
-		"on_timeout":         map[string]any{"type": "string", "enum": []string{"re_evaluate", "surface", "noise"}},
+		"on_timeout":         map[string]any{"type": "string", "enum": []string{"re_evaluate", "surface"}},
 		"reason":             map[string]any{"type": "string"},
 	}
 	rootProps := map[string]any{

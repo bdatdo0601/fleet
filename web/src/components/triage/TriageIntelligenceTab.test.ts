@@ -130,7 +130,7 @@ describe('TriageIntelligenceTab', () => {
       expect(distilledTriggered).toBe(true);
     });
 
-    await fireEvent.click(screen.getByRole('button', { name: '+ Noise Rule' }));
-    expect(appStore.activeModal?.title).toBe('Create Noise Rule from Source Signal');
+    await fireEvent.click(screen.getByRole('button', { name: '+ Route Rule' }));
+    expect(appStore.activeModal?.title).toBe('Create Routing Rule from Source Signal');
   });
 });

@@ -265,6 +265,7 @@ export interface DigestPacketsPageResponse {
   triaging_count?: number;
   deferred_count?: number;
   triaged_count?: number;
+  digest_only_count?: number;
   noise_count?: number;
 }
 
@@ -276,7 +277,6 @@ export interface TriageRuleActionParams {
   headline?: string;
   resolution_reason?: string;
   defer_minutes?: number;
-  cannot_mark_noise?: boolean;
   min_urgency?: string;
   note?: string;
 }
@@ -471,6 +471,7 @@ export interface LiveBriefingCounts {
   total: number;
   action: number;
   fyi: number;
+  low?: number;
   deferred: number;
 }
 

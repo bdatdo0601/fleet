@@ -18,7 +18,8 @@ const (
 
 // Triage outcome values stamped on sealed assistant_digests.
 const (
-	TriageOutcomeNoise            = "noise"
+	TriageOutcomeDigestOnly       = "digest_only"
+	TriageOutcomeNoise            = "noise" // legacy historical read compatibility; never emitted
 	TriageOutcomeSurfaced         = "surfaced"
 	TriageOutcomeUpdatedBriefing  = "updated_briefing"
 	TriageOutcomeResolvedBriefing = "resolved_briefing"
@@ -51,13 +52,23 @@ const (
 	TriageRuleOriginUser  = "user"
 	TriageRuleOriginAgent = "agent"
 
-	TriageRuleActionNoise           = "noise"
 	TriageRuleActionResolveBriefing = "resolve_briefing"
 	TriageRuleActionSurfaceBriefing = "surface_briefing"
 	TriageRuleActionEscalateTopic   = "escalate_topic"
 	TriageRuleActionDeferToSchedule = "defer_to_schedule"
 	TriageRuleActionPassToLLM       = "pass_to_llm"
 )
+
+// BriefingCardDraft holds the standardized structured card JSON emitted by Stage 2 Triage.
+type BriefingCardDraft struct {
+	Headline       string           `json:"headline,omitempty"`
+	Summary        string           `json:"summary,omitempty"`
+	StatusPill     string           `json:"status_pill,omitempty"`
+	NextStep       string           `json:"next_step,omitempty"`
+	KeyPoints      []string         `json:"key_points,omitempty"`
+	OpenLoops      []PacketOpenLoop `json:"open_loops,omitempty"`
+	WatchCondition string           `json:"watch_condition,omitempty"`
+}
 
 // PacketOpenLoop represents one unresolved ask or commitment extracted during compaction or triage.
 type PacketOpenLoop struct {
@@ -149,6 +160,7 @@ type DigestPage struct {
 	TriagingCount   int            `json:"triaging_count"`
 	DeferredCount   int            `json:"deferred_count"`
 	TriagedCount    int            `json:"triaged_count"`
+	DigestOnlyCount int            `json:"digest_only_count"`
 	NoiseCount      int            `json:"noise_count"`
 }
 
@@ -249,6 +261,7 @@ type LiveBriefingCounts struct {
 	Total    int `json:"total"`
 	Action   int `json:"action"`
 	FYI      int `json:"fyi"`
+	Low      int `json:"low"`
 	Deferred int `json:"deferred"`
 }
 
@@ -278,12 +291,11 @@ type LiveBriefingBoard struct {
 type TriageRuleActionParams struct {
 	Channel          string `json:"channel,omitempty"`
 	Priority         int    `json:"priority,omitempty"`
-	Urgency          string `json:"urgency,omitempty"`     // action | fyi
+	Urgency          string `json:"urgency,omitempty"`     // action | fyi | low
 	NotifyMode       string `json:"notify_mode,omitempty"` // silent | notify | urgent
 	Headline         string `json:"headline,omitempty"`
 	ResolutionReason string `json:"resolution_reason,omitempty"`
 	DeferMinutes     int    `json:"defer_minutes,omitempty"`
-	CannotMarkNoise  bool   `json:"cannot_mark_noise,omitempty"`
 	MinUrgency       string `json:"min_urgency,omitempty"` // action | fyi
 	Note             string `json:"note,omitempty"`
 }
@@ -296,7 +308,7 @@ type TriageRule struct {
 	Enabled      bool                   `json:"enabled"`
 	Origin       string                 `json:"origin"` // user | agent
 	MatchExpr    string                 `json:"match_expr"`
-	Action       string                 `json:"action"` // noise | resolve_briefing | surface_briefing | escalate_topic | defer_to_schedule | pass_to_llm
+	Action       string                 `json:"action"` // resolve_briefing | surface_briefing | escalate_topic | defer_to_schedule | pass_to_llm
 	ActionParams TriageRuleActionParams `json:"action_params"`
 	Reason       string                 `json:"reason,omitempty"`
 	ExpiresAt    string                 `json:"expires_at,omitempty"`
@@ -308,11 +320,10 @@ type TriageRule struct {
 
 // TriageRuleConstraints collects non-terminal constraints from pass_to_llm rules.
 type TriageRuleConstraints struct {
-	MatchedRuleIDs  []string `json:"matched_rule_ids,omitempty"`
-	CannotMarkNoise bool     `json:"cannot_mark_noise,omitempty"`
-	MinUrgency      string   `json:"min_urgency,omitempty"`
-	ForceChannel    string   `json:"force_channel,omitempty"`
-	Notes           []string `json:"notes,omitempty"`
+	MatchedRuleIDs []string `json:"matched_rule_ids,omitempty"`
+	MinUrgency     string   `json:"min_urgency,omitempty"`
+	ForceChannel   string   `json:"force_channel,omitempty"`
+	Notes          []string `json:"notes,omitempty"`
 }
 
 // TriageRuleSuggestion holds an opt-in rule suggestion proposed by the Triage LLM.

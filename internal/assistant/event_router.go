@@ -140,8 +140,10 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 	}
 	rollingKey := ResolveRollingKey(profile, ev.TriageHints, candidatePkt, now)
 	tier := resolveSettleTierForEvent(cfg.Triage, ev, candidatePkt, activeBriefing)
+	targetDigestID := e.resolveJevTargetDigestID(ctx, tier, archetype, traceKey, cat, subj, candidatePkt, rawEv)
 
 	pkt, created, err := e.store.AppendEventToDigestPacket(AppendDigestEventInput{
+		TargetDigestID:               targetDigestID,
 		TraceKey:                     traceKey,
 		Category:                     cat,
 		Archetype:                    archetype,

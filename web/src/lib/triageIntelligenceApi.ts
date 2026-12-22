@@ -24,12 +24,15 @@ export interface SourceSignalStats {
   category: string;
   surfaced: number;
   digests_total: number;
+  digests_withheld?: number;
   digests_dropped: number;
   opened: number;
   investigated: number;
   done: number;
   snoozed: number;
   rule_created: number;
+  ranked_lower?: number;
+  ranked_higher?: number;
   user_noise?: number;
   engagement_rate: number;
   dismiss_rate: number;

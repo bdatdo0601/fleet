@@ -35,7 +35,7 @@
           title={entry.resolved.webHref || entry.resolved.title}
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-border-subtle bg-surface-alt/70 text-[11px] font-medium text-text hover:text-accent-text no-underline max-w-full min-w-0"
         >
-          <span class="truncate max-w-[180px]">{entry.fullLabel}</span>
+          <span class="truncate max-w-[180px]">{entry.fullLabel}</span>{#if entry.count > 1}<span class="text-[10px] text-text-soft shrink-0">· {entry.count}</span>{/if}
           <span class="text-[10px] text-text-soft shrink-0" aria-hidden="true">↗</span>
         </a>
       {/each}
@@ -70,7 +70,7 @@
                   title={entry.resolved.webHref || entry.resolved.title}
                   class="min-w-0 flex-1 text-accent-text hover:underline wrap-anywhere break-words"
                 >
-                  {entry.fullLabel}<span class="text-[10px] text-text-soft" aria-hidden="true"> ↗</span>
+                  {entry.fullLabel}{#if entry.count > 1}<span class="text-[10px] text-text-soft"> · {entry.count}</span>{/if}<span class="text-[10px] text-text-soft" aria-hidden="true"> ↗</span>
                 </a>
                 {#if onDropLink}
                   <button

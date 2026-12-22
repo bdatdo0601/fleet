@@ -11,6 +11,8 @@ export interface BriefingLinkEntry {
   resolved: ResolvedExternalLink;
   /** Full, untruncated label (falls back to the URL path when the label is missing or generic). */
   fullLabel: string;
+  /** Number of duplicate links collapsed into this entry (same provider + label). */
+  count: number;
 }
 
 export interface BriefingLinkGroup {
@@ -137,7 +139,7 @@ function resolveBriefingLinkEntry(link: ExternalLink, preferApp: boolean | undef
 
   return {
     dedupKey: resolved.webHref || resolved.appHref,
-    entry: { link, resolved, fullLabel } satisfies BriefingLinkEntry,
+    entry: { link, resolved, fullLabel, count: 1 } satisfies BriefingLinkEntry,
     runId: ghCanon?.runId,
   };
 }
@@ -158,6 +160,72 @@ export function briefingLinkGroupFor(link: Pick<ExternalLink, 'provider' | 'url'
   return { key: 'other', label: 'Other links' };
 }
 
+function collapsibleLinkKey(link: ExternalLink, fullLabel: string) {
+  const providerLower = (link.provider || '').trim().toLowerCase();
+  const relLower = (link.rel || '').trim().toLowerCase();
+
+  if (!fullLabel || relLower === 'article' || providerLower === 'rss') {
+    return '';
+  }
+
+  return `${providerLower}\0${fullLabel.toLowerCase().replace(/\s+/g, ' ')}`;
+}
+
+function getOrCreateLinkGroup(groups: Map<string, BriefingLinkGroup>, link: ExternalLink) {
+  const { key, label } = briefingLinkGroupFor(link);
+  let group = groups.get(key);
+
+  if (!group) {
+    group = { key, label, entries: [] };
+    groups.set(key, group);
+  }
+
+  return group;
+}
+
+function appendGroupedLink(
+  groups: Map<string, BriefingLinkGroup>,
+  seen: Set<string>,
+  byProviderLabel: Map<string, BriefingLinkEntry>,
+  runEntries: Array<{ entry: BriefingLinkEntry; runId: string }>,
+  runIds: Set<string>,
+  link: ExternalLink,
+  preferApp?: boolean
+) {
+  const item = resolveBriefingLinkEntry(link, preferApp);
+
+  if (!item || seen.has(item.dedupKey)) {
+    return;
+  }
+
+  seen.add(item.dedupKey);
+
+  if (item.runId) {
+    runIds.add(item.runId);
+    runEntries.push({ entry: item.entry, runId: item.runId });
+    getOrCreateLinkGroup(groups, link).entries.push(item.entry);
+
+    return;
+  }
+
+  const labelKey = collapsibleLinkKey(link, item.entry.fullLabel);
+  const existing = labelKey ? byProviderLabel.get(labelKey) : undefined;
+
+  if (existing) {
+    existing.link = link;
+    existing.resolved = item.entry.resolved;
+    existing.count += 1;
+
+    return;
+  }
+
+  if (labelKey) {
+    byProviderLabel.set(labelKey, item.entry);
+  }
+
+  getOrCreateLinkGroup(groups, link).entries.push(item.entry);
+}
+
 /**
  * Group Briefing links by provider (GitHub, Slack, ...) or, for generic web/RSS links, by site.
  * Deduplicates by resolved URL and keeps first-seen order for both groups and links.
@@ -168,32 +236,12 @@ export function groupBriefingLinks(
 ) {
   const groups = new Map<string, BriefingLinkGroup>();
   const seen = new Set<string>();
+  const byProviderLabel = new Map<string, BriefingLinkEntry>();
   const runEntries: Array<{ entry: BriefingLinkEntry; runId: string }> = [];
   const runIds = new Set<string>();
 
   for (const link of links ?? []) {
-    const item = resolveBriefingLinkEntry(link, opts.preferApp);
-
-    if (!item || seen.has(item.dedupKey)) {
-      continue;
-    }
-
-    seen.add(item.dedupKey);
-
-    if (item.runId) {
-      runIds.add(item.runId);
-      runEntries.push({ entry: item.entry, runId: item.runId });
-    }
-
-    const { key, label } = briefingLinkGroupFor(link);
-    let group = groups.get(key);
-
-    if (!group) {
-      group = { key, label, entries: [] };
-      groups.set(key, group);
-    }
-
-    group.entries.push(item.entry);
+    appendGroupedLink(groups, seen, byProviderLabel, runEntries, runIds, link, opts.preferApp);
   }
 
   if (runIds.size > 1) {

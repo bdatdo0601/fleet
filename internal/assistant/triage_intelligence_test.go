@@ -271,8 +271,8 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 	}
 	fbRaw, _ := json.Marshal(req.UserContext["recent_user_feedback"])
 	fbStr := string(fbRaw)
-	if !strings.Contains(fbStr, "marked_noise [fyi/mail]") || !strings.Contains(fbStr, "opened_thread [action/github]") {
-		t.Fatalf("expected both marked_noise and opened_thread feedback lines, got %s", fbStr)
+	if !strings.Contains(fbStr, "ranked_lower [low/mail]") || !strings.Contains(fbStr, "opened_thread [action/github]") {
+		t.Fatalf("expected both ranked_lower and opened_thread feedback lines, got %s", fbStr)
 	}
 	if strings.Contains(fbStr, "Deploy window reminder") || strings.Contains(fbStr, "Weekly SaaS promotional digest") || strings.Contains(fbStr, "cleared_from_board") {
 		t.Fatalf("expected done and cleared_from_board items excluded from recent_user_feedback, got %s", fbStr)
@@ -282,6 +282,10 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 	var muEmpty sync.Mutex
 	var emptyCaptured []capturedStage2Request
 	engEmpty := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		capReq, _ := decodeStage2Request(r)
 		muEmpty.Lock()
 		emptyCaptured = append(emptyCaptured, capReq)
@@ -323,6 +327,10 @@ func TestTriageRichRSSPayloadSanitizationAndExternalLinks(t *testing.T) {
 	var captured []capturedStage2Request
 
 	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		capReq, err := decodeStage2Request(r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -514,6 +522,10 @@ func TestTriageIntraSweepBundleKeyAndCrossSweepRollingRSS(t *testing.T) {
 	var sweepNum int
 
 	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		capReq, err := decodeStage2Request(r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -855,6 +867,10 @@ func TestTriageAbsorbFragmentedBriefingsAndSafetyGuardrails(t *testing.T) {
 	var absorbList []string
 
 	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		capReq, err := decodeStage2Request(r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)

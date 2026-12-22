@@ -26,7 +26,7 @@
   import BriefingItemMenu from "./BriefingItemMenu.svelte";
   import BriefingLinkedChips from "./BriefingLinkedChips.svelte";
   import BriefingLinkGroups from "./BriefingLinkGroups.svelte";
-  import BriefingNoiseModal from "./BriefingNoiseModal.svelte";
+  import BriefingRankModal from "./BriefingRankModal.svelte";
   import BriefingRollingItems from "./BriefingRollingItems.svelte";
   import BriefingTimeline from "./BriefingTimeline.svelte";
   import BriefingTracksSection from "./BriefingTracksSection.svelte";
@@ -179,12 +179,26 @@
     return onAction(item, "drop_item", { itemUrl: link.url, itemTitle: fullLabel });
   }
 
-  function openNoiseModal() {
+  function openRankModal() {
     closeMenu();
-    appStore.openModal("Mark Noise & Teach Triage", BriefingNoiseModal, {
+    appStore.openModal("Rank & Teach Triage", BriefingRankModal, {
       item,
       onDone: onRefreshBoard,
     });
+  }
+
+  function openLoopLabel(owner?: string) {
+    const clean = (owner || "").trim().toLowerCase();
+
+    if (clean === "user") {
+      return "You";
+    }
+
+    if (clean === "other") {
+      return "Waiting";
+    }
+
+    return "Open";
   }
 
   async function handleMergeInto(target: MergeTargetOption) {
@@ -350,11 +364,10 @@
         <div class="flex flex-col gap-1">
           {#each visibleLoops as loop, idx (`${idx}:${loop.ask}`)}
             <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-              {#if loop.owner === "user"}
-                <Badge text="user" variant="warn" />
-              {:else}
-                <span class="text-text-soft shrink-0">{loop.owner || "unclear"} ·</span>
-              {/if}
+              <Badge
+                text={openLoopLabel(loop.owner)}
+                variant={loop.owner === "user" ? "warn" : loop.owner === "other" ? "info" : "neutral"}
+              />
               <span class="text-text wrap-anywhere">{loop.ask}</span>
               {#if loop.by}
                 <span class="text-text-soft">· {loop.by}</span>
@@ -404,7 +417,7 @@
       {/if}
 
       {#if showMetaRow}
-        <div class="flex flex-wrap items-center gap-2 text-[10.5px] text-text-soft">
+        <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-text-soft min-w-0">
           {#if isRolling}
             <Badge text="Rolling digest" variant="info" />
           {/if}
@@ -415,7 +428,7 @@
             <span class="font-mono tabular-nums">· P{Math.round(metaPriorityScore)}</span>
           {/if}
           {#if item.priority_reason}
-            <span>· Why: {item.priority_reason}</span>
+            <span class="truncate max-w-full" title={item.priority_reason}>· Why: {item.priority_reason}</span>
           {/if}
           {#if item.expiry_condition}
             <span>· auto-clears: {item.expiry_condition}</span>
@@ -424,7 +437,7 @@
             <span>· {recheckHint}</span>
           {/if}
           {#if item.watch_condition}
-            <span>· watching: {item.watch_condition}</span>
+            <span class="truncate max-w-full" title={item.watch_condition}>· watching: {item.watch_condition}</span>
           {/if}
           {#if item.check_count > 0}
             <span>· checked {item.check_count}x</span>
@@ -472,9 +485,9 @@
           type="button"
           class="btn px-2 py-[2px] text-[11px]"
           disabled={busy}
-          onclick={openNoiseModal}
+          onclick={openRankModal}
         >
-          Noise
+          Rank
         </button>
 
         <button
@@ -499,7 +512,7 @@
             onClose={closeMenu}
             {onAction}
             onMergeInto={handleMergeInto}
-            onOpenNoise={openNoiseModal}
+            onOpenRank={openRankModal}
             onOpenRule={openRuleModal}
           />
         {/if}

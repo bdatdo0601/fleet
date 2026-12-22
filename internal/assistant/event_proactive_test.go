@@ -252,10 +252,10 @@ func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
 		t.Fatalf("expected narrow key matched topic %q, got %+v", topic.ID, res.Topic)
 	}
 
-	// Add temporary noise Triage rule for github.push and verify single-path Digest drops it in Stage 0.
+	// Add temporary defer Triage rule for github.push and verify single-path Digest routes it in Stage 0.
 	if _, err := eng.store.UpsertTriageRule(TriageRule{
-		ID: "user-temp-push-noise", Name: "Mute github.push", Enabled: true, Origin: TriageRuleOriginUser,
-		MatchExpr: `type == "github.push"`, Action: TriageRuleActionNoise,
+		ID: "user-temp-push-defer", Name: "Defer github.push", Enabled: true, Origin: TriageRuleOriginUser,
+		MatchExpr: `type == "github.push"`, Action: TriageRuleActionDeferToSchedule,
 		ExpiresAt: time.Now().UTC().Add(4 * time.Hour).Format(time.RFC3339),
 		Reason:    "noisy branch",
 	}); err != nil {
@@ -265,10 +265,10 @@ func TestEventsMuteSnoozeAndTopicMatch(t *testing.T) {
 		ID: 50, Type: "github.push", Severity: "info", Subject: "github:org/repo@main",
 	})
 	st := eng.RunTriageSweep(t.Context(), time.Now().UTC().Add(time.Minute), TriageSweepOptions{Force: true})
-	if st.NoiseCount < 1 || eng.store.CountPendingDigests() != 0 {
-		t.Fatalf("expected github.push filtered as noise by Stage 0 triage rule, got st=%+v", st)
+	if st.DeferredCount < 1 {
+		t.Fatalf("expected github.push deferred by Stage 0 triage rule, got st=%+v", st)
 	}
-	if err := eng.store.DeleteTriageRule("user-temp-push-noise"); err != nil {
+	if err := eng.store.DeleteTriageRule("user-temp-push-defer"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -349,12 +349,12 @@ func TestSinglePathRoutingBuiltinRulesAndFlushSlots(t *testing.T) {
 			MatchExpr: `type in ["agent.handoff", "agent.watch"] && !has_active_topic`, Action: TriageRuleActionSurfaceBriefing,
 		},
 		{
-			ID: "optin-gh-noise", Position: 30, Name: "GitHub Push Noise", Enabled: true, Origin: TriageRuleOriginUser,
-			MatchExpr: `source == "github" && type == "github.push"`, Action: TriageRuleActionNoise,
+			ID: "optin-gh-defer", Position: 30, Name: "GitHub Push Defer", Enabled: true, Origin: TriageRuleOriginUser,
+			MatchExpr: `source == "github" && type == "github.push"`, Action: TriageRuleActionDeferToSchedule,
 		},
 		{
-			ID: "optin-self-echo", Position: 40, Name: "Self Echo Noise", Enabled: true, Origin: TriageRuleOriginUser,
-			MatchExpr: `conv_is_self`, Action: TriageRuleActionNoise,
+			ID: "optin-self-echo", Position: 40, Name: "Self Echo Pass", Enabled: true, Origin: TriageRuleOriginUser,
+			MatchExpr: `conv_is_self`, Action: TriageRuleActionPassToLLM,
 		},
 	} {
 		if _, uErr := eng.store.UpsertTriageRule(r); uErr != nil {
@@ -381,13 +381,13 @@ func TestSinglePathRoutingBuiltinRulesAndFlushSlots(t *testing.T) {
 	if decHandoffOwned == nil || decHandoffOwned.Action != TriageRuleActionEscalateTopic {
 		t.Fatalf("expected active-topic agent.handoff opt-in rule -> escalate_topic, got %+v", decHandoffOwned)
 	}
-	decGHNoise, _ := EvaluateTriageRulesForPacketWithContext(rules, DigestPacket{ID: "p2", Category: "github", Subject: "github:org/repo@main"}, []DigestRawEvent{{EventType: "github.push", Source: "github"}}, nil, nil, TriageRuleEvalContext{}, now)
-	if decGHNoise == nil || decGHNoise.Action != "noise" {
-		t.Fatalf("expected github.push opt-in rule -> noise, got %+v", decGHNoise)
+	decGHDefer, _ := EvaluateTriageRulesForPacketWithContext(rules, DigestPacket{ID: "p2", Category: "github", Subject: "github:org/repo@main"}, []DigestRawEvent{{EventType: "github.push", Source: "github"}}, nil, nil, TriageRuleEvalContext{}, now)
+	if decGHDefer == nil || decGHDefer.Action != TriageRuleActionDeferToSchedule {
+		t.Fatalf("expected github.push opt-in rule -> defer_to_schedule, got %+v", decGHDefer)
 	}
-	decSelfNoise, _ := EvaluateTriageRulesForPacketWithContext(rules, DigestPacket{ID: "p3", Category: "slack", Subject: "slack:C1"}, []DigestRawEvent{{EventType: "slack.self", Source: "plugin:slacker"}}, nil, nil, TriageRuleEvalContext{}, now)
-	if decSelfNoise == nil || decSelfNoise.Action != "noise" {
-		t.Fatalf("expected slack.self opt-in rule -> noise, got %+v", decSelfNoise)
+	decSelfPass, selfConstraints := EvaluateTriageRulesForPacketWithContext(rules, DigestPacket{ID: "p3", Category: "slack", Subject: "slack:C1"}, []DigestRawEvent{{EventType: "slack.self", Source: "plugin:slacker"}}, nil, nil, TriageRuleEvalContext{}, now)
+	if decSelfPass != nil || len(selfConstraints.MatchedRuleIDs) == 0 {
+		t.Fatalf("expected slack.self opt-in rule -> pass_to_llm constraint, got dec=%+v constraints=%+v", decSelfPass, selfConstraints)
 	}
 	for _, r := range rules {
 		_ = eng.store.DeleteTriageRule(r.ID)
@@ -403,14 +403,14 @@ func TestSinglePathRoutingBuiltinRulesAndFlushSlots(t *testing.T) {
 	}, "info"); err != nil {
 		t.Fatal(err)
 	}
-	if st := eng.RunTriageSweep(t.Context(), t0.Add(15*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}); st.NoiseCount == 0 {
-		t.Fatalf("expected triage sweep to close noise packet, got %+v", st)
+	if st := eng.RunTriageSweep(t.Context(), t0.Add(15*time.Minute), TriageSweepOptions{Mode: "sweep", Force: true}); st.DirectNotifiedCount != 1 {
+		t.Fatalf("expected triage sweep to rank legacy noise packet as low-priority briefing, got %+v", st)
 	}
 	if decisionCalls != 1 {
 		t.Fatalf("expected 1 Stage 2 Triage call, got %d", decisionCalls)
 	}
 	if eng.store.CountPendingDigests() != 0 {
-		t.Fatalf("expected 0 pending digests after triage noise outcome")
+		t.Fatalf("expected 0 pending digests after triage")
 	}
 
 	// 3. NO_REPLY is suppressed for timer, event_batch, and handoff turns.
@@ -462,10 +462,10 @@ func TestSinglePathSettleDelayAndSoloActionableTriage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Single-path ingestion accepts github.workflow_job into collecting packet and opt-in Stage 0 rule filters routine chatter with 0 LLM tokens.
+	// Single-path ingestion accepts github.workflow_job into collecting packet and opt-in Stage 0 rule routes it with 0 LLM tokens.
 	if _, err := eng.store.UpsertTriageRule(TriageRule{
-		ID: "optin-gh-job-noise", Position: 10, Name: "GitHub Job Noise", Enabled: true, Origin: TriageRuleOriginUser,
-		MatchExpr: `source == "github" && type == "github.workflow_job.queued"`, Action: TriageRuleActionNoise,
+		ID: "optin-gh-job-defer", Position: 10, Name: "GitHub Job Defer", Enabled: true, Origin: TriageRuleOriginUser,
+		MatchExpr: `source == "github" && type == "github.workflow_job.queued"`, Action: TriageRuleActionDeferToSchedule,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +477,7 @@ func TestSinglePathSettleDelayAndSoloActionableTriage(t *testing.T) {
 		t.Fatalf("expected single-path event ingress to stage 1 collecting packet with 0 ingress bypasses, got %d", cnt)
 	}
 	stNoise := eng.RunTriageSweep(t.Context(), t0.Add(time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
-	if stNoise.NoiseCount != 1 || decisionCalls != 0 {
+	if stNoise.DeferredCount != 1 || decisionCalls != 0 {
 		t.Fatalf("expected opt-in GitHub noise rule to drop routine job at 0 LLM calls, st=%+v calls=%d", stNoise, decisionCalls)
 	}
 
@@ -627,7 +627,7 @@ func TestEventLogLastAssistantSweepDwellFYISalienceAndMutes(t *testing.T) {
 	}
 
 	// 2. Compiled Triage rule expr evaluation over event packets.
-	dmRule := TriageRule{ID: "r1", Enabled: true, Origin: TriageRuleOriginUser, MatchExpr: `subject startsWith "slack:work:C42"`, Action: TriageRuleActionNoise}
+	dmRule := TriageRule{ID: "r1", Enabled: true, Origin: TriageRuleOriginUser, MatchExpr: `subject startsWith "slack:work:C42"`, Action: TriageRuleActionSurfaceBriefing}
 	if prog, err := CompileTriageRuleExpr(dmRule.MatchExpr); err != nil || !prog.Match(TriageRuleEnv{Type: "slack.dm", Subject: "slack:work:C42:100.1"}, nil) {
 		t.Fatalf("expected compiled triage rule to match wildcard subject prefix (err=%v)", err)
 	}
@@ -816,7 +816,7 @@ func TestUnifiedAgentTransitionTopicMatchingAndTriage(t *testing.T) {
 		t.Fatalf("expected escalate_topic to wake #general authTop, got %+v", inbox)
 	}
 
-	// 3. noise decision closes packet silently without waking System-2.
+	// 3. legacy noise decision coerces to a low-priority silent Briefing without waking System-2.
 	mu.Lock()
 	nextAction = "noise"
 	nextTopicID = opsTop.ID
@@ -825,8 +825,8 @@ func TestUnifiedAgentTransitionTopicMatchingAndTriage(t *testing.T) {
 		ID: 703, Type: "agent.idle_notice", Severity: "info", Source: "agents", Subject: "laptop:claude:billing-1",
 		Title: "Migration finished cleanly.",
 	}, t0.Add(160*time.Second))
-	if flushed := eng.RunTriageSweep(t.Context(), t0.Add(220*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}).NoiseCount > 0; !flushed {
-		t.Fatal("expected noise packet handled")
+	if st3 := eng.RunTriageSweep(t.Context(), t0.Add(220*time.Second), TriageSweepOptions{Mode: "sweep", Force: true}); st3.DirectNotifiedCount == 0 {
+		t.Fatalf("expected legacy noise packet ranked low and handled, got %+v", st3)
 	}
 	if eng.store.CountPendingDigests() != 0 {
 		t.Fatalf("expected 0 pending digests remaining")
@@ -1065,8 +1065,8 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 	if pendingLen := eng.store.CountPendingDigests(); pendingLen != 0 {
 		t.Fatalf("expected 0 pending digests after triage, got %d", pendingLen)
 	}
-	if handledPage, _ := eng.store.ListDigestPacketsPage(DigestListOptions{Outcome: TriageOutcomeNoise, Limit: 10}); len(handledPage.Items) != 1 {
-		t.Fatalf("expected 1 noise minor note resolved cleanly, got %+v", handledPage.Items)
+	if handledPage, _ := eng.store.ListDigestPacketsPage(DigestListOptions{Outcome: TriageOutcomeSurfaced, Limit: 10}); len(handledPage.Items) == 0 {
+		t.Fatalf("expected minor note coerced to surfaced low-priority briefing, got %+v", handledPage.Items)
 	}
 }
 

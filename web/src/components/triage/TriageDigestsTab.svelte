@@ -30,7 +30,7 @@
 
   let { selectedDigestId = "", refreshNonce = 0, onNavigate, onChanged }: Props = $props();
 
-  type DigestFilter = "all" | "collecting" | "deferred" | "triaged" | "noise";
+  type DigestFilter = "all" | "collecting" | "deferred" | "triaged" | "digest_only";
 
   let filter = $state<DigestFilter>("all");
   let page = $state<DigestPacketsPageResponse | null>(null);
@@ -50,7 +50,7 @@
     { id: "collecting" as const, label: "Collecting", count: page?.collecting_count ?? null },
     { id: "deferred" as const, label: "Deferred", count: page?.deferred_count ?? null },
     { id: "triaged" as const, label: "Triaged", count: page?.triaged_count ?? null },
-    { id: "noise" as const, label: "Noise", count: page?.noise_count ?? null },
+    { id: "digest_only" as const, label: "Digest-only", count: page?.digest_only_count ?? null },
   ]);
 
   function packetBadgeVariant(pkt: DigestPacket) {
@@ -62,7 +62,7 @@
       return "warn" satisfies BadgeVariant;
     }
 
-    if (pkt.triage_outcome === "noise") {
+    if (pkt.triage_outcome === "digest_only" || pkt.triage_outcome === "noise") {
       return "neutral" satisfies BadgeVariant;
     }
 
@@ -74,8 +74,8 @@
 
     try {
       const opts =
-        filter === "noise"
-          ? { outcome: "noise", limit: 40 }
+        filter === "digest_only"
+          ? { outcome: "digest_only", limit: 40 }
           : { packet_state: filter === "all" ? "" : filter, limit: 40 };
 
       const [digRes, aprRes] = await Promise.all([
