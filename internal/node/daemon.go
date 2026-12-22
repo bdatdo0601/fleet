@@ -100,6 +100,7 @@ type Opts struct {
 	FetchAgyRemoteControlInfoFn func(ctx context.Context, lsAddr, csrfToken string) (session.AgyRemoteControlInfo, error)
 	CheckBgProcsFn              func(harness string, pid int) []string
 	ListAgyAppFn                func() []session.AgyAppSessionInfo
+	IsUpgradeActiveFn           func(harness string) bool
 	CollectArtifactsFn          func(harness, rawID, cwd string) []agents.ArtifactInfo
 	ReadArtifactFn              func(agents.NodeReadArtifactParams) (agents.NodeReadArtifactResult, error)
 	CollectMachineFn            func(context.Context) (telemetry.MachineSample, error)

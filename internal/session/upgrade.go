@@ -43,6 +43,15 @@ func isUpgradeLockActive(lockDir string) bool {
 	return true
 }
 
+// IsUpgradeActive reports whether an upgrade lock is currently active for harness.
+func IsUpgradeActive(harness string) bool {
+	spec, err := GetSpec(harness)
+	if err != nil {
+		return false
+	}
+	return isUpgradeLockActive(upgradeLockPath(spec.Name))
+}
+
 func acquireUpgradeLock(lockDir string) (func(), error) {
 	_ = isUpgradeLockActive(lockDir)
 	if err := os.Mkdir(lockDir, 0o755); err != nil {

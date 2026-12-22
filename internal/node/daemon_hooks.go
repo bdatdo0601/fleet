@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/session"
 )
 
 // HookResponse is returned by `fleet node` on POST /hook to enrich harness hooks with peer context and inbox items.
@@ -308,10 +309,18 @@ func (d *Daemon) commitHookUpdate(rawID string, env HookEnvelope, phase hookPhas
 // ProcessHook ingests a local lifecycle hook, applies edge filtering, updates local state, and emits normalized events.
 func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	normHarness, ok := agents.NormalizeProvider(env.Harness)
-	if !ok || strings.TrimSpace(env.RawID) == "" {
+	if !ok {
 		return
 	}
 	rawID := strings.TrimSpace(env.RawID)
+	state := strings.ToLower(strings.TrimSpace(env.State))
+	if state == "exited" || state == "closed" {
+		d.handleSessionEndHook(ctx, normHarness, rawID, env)
+		return
+	}
+	if rawID == "" {
+		return
+	}
 	if strings.HasPrefix(rawID, "pid-") {
 		d.mu.Lock()
 		rawID = d.resolveHookRawIDLocked(normHarness, rawID, env)
@@ -319,11 +328,6 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	}
 	if env.Event == "SubagentStart" || env.Event == "SubagentStop" {
 		d.processSubagentHook(ctx, normHarness, rawID, env)
-		return
-	}
-	state := strings.ToLower(strings.TrimSpace(env.State))
-	if state == "exited" || state == "closed" {
-		d.closeTrackedSession(rawID, "session_end_hook")
 		return
 	}
 	if d.isUntrackedAgySubagent(normHarness, rawID) {
@@ -334,6 +338,83 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 		return
 	}
 	d.processHookResolved(ctx, normHarness, rawID, env, state, 0)
+}
+
+func (d *Daemon) matchSessionForEndHookLocked(normHarness, rawID string, env HookEnvelope) (string, *trackedSession) {
+	resolvedID := rawID
+	if strings.HasPrefix(resolvedID, "pid-") {
+		resolvedID = d.resolveHookRawIDLocked(normHarness, resolvedID, env)
+	}
+	if resolvedID != "" {
+		if ts, ok := d.sessions[resolvedID]; ok {
+			return resolvedID, ts
+		}
+	}
+	envBlock := strings.TrimSpace(env.RexBlock)
+	envSess := strings.TrimSpace(env.RexSession)
+	envName := strings.TrimSpace(env.Name)
+	envBackend := strings.TrimSpace(env.Backend)
+	for id, ts := range d.sessions {
+		if ts.harness != normHarness {
+			continue
+		}
+		if env.PID != nil && *env.PID > 0 && ts.pid != nil && *ts.pid == *env.PID {
+			return id, ts
+		}
+		if envBlock != "" && ts.rexBlock == envBlock {
+			return id, ts
+		}
+		if envSess != "" && ts.rexSession == envSess {
+			return id, ts
+		}
+		if envName != "" && strings.EqualFold(ts.name, envName) &&
+			(envBackend == agents.BackendRex || ts.backend == agents.BackendRex) {
+			return id, ts
+		}
+	}
+	return resolvedID, nil
+}
+
+func (d *Daemon) handleSessionEndHook(ctx context.Context, normHarness, rawID string, env HookEnvelope) {
+	reason := "session_end_hook"
+	if strings.TrimSpace(env.StopReason) == "rex_session_exited" {
+		reason = "rex_session_exited"
+	}
+	d.mu.Lock()
+	resolvedID, ts := d.matchSessionForEndHookLocked(normHarness, rawID, env)
+	envBackend := strings.TrimSpace(env.Backend)
+	wasManaged := envBackend == agents.BackendRex || envBackend == agents.BackendTmux ||
+		(ts != nil && (ts.backend == agents.BackendRex || ts.backend == agents.BackendTmux))
+	var tsTranscript string
+	var seq uint64
+	var data []byte
+	if ts != nil {
+		resolvedID = ts.rawID
+		tsTranscript = ts.transcriptPath
+		seq, data = d.closeTrackedSessionLocked(ts, reason)
+	}
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
+	if normHarness != "codex" || session.ValidateUUID(resolvedID) != nil {
+		return
+	}
+	if reason == "rex_session_exited" {
+		d.archiveCodexThreadAsync(ctx, resolvedID)
+		return
+	}
+	transcriptPath := cmp.Or(strings.TrimSpace(env.Transcript), tsTranscript)
+	if session.CodexThreadArchivedOnDisk(resolvedID, transcriptPath) {
+		if d.codexAS != nil {
+			d.codexAS.forgetThread(resolvedID, true)
+		}
+		if wasManaged || session.HasManagedCodexTerminalByRawIDCtx(ctx, resolvedID) {
+			d.killArchivedTerminalAsync(session.HarnessCodex, resolvedID)
+		}
+		return
+	}
+	if wasManaged && !session.HasManagedCodexTerminalByRawIDCtx(ctx, resolvedID) {
+		d.archiveCodexThreadAsync(ctx, resolvedID)
+	}
 }
 
 func (d *Daemon) processHookResolved(ctx context.Context, normHarness, rawID string, env HookEnvelope, state string, expectedDebounceSeq uint64) {

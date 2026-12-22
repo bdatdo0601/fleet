@@ -2304,7 +2304,7 @@ while True:
 	}
 	resCh := make(chan res, 1)
 	go func() {
-		interrupted, err := runRexChild(Spec{Name: HarnessClaude}, script, os.Getenv("PATH"), nil, "stubborn", "", PolicyAuto, filepath.Join(dir, "state.json"), sigCh, &out, &errBuf)
+		_, interrupted, err := runRexChild(Spec{Name: HarnessClaude}, script, os.Getenv("PATH"), nil, "stubborn", "", PolicyAuto, filepath.Join(dir, "state.json"), sigCh, &out, &errBuf)
 		resCh <- res{interrupted: interrupted, err: err}
 	}()
 

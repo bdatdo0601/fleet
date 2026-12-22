@@ -613,9 +613,11 @@ func killAllRexSessions(spec Spec, stdout, stderr io.Writer) (found bool, deferr
 			deferredID = rs.SessionID
 			continue
 		}
+		markRexFleetKill(spec, rexName)
 		if _, err := runCmdCapture("rex", "kill", rs.SessionID); err == nil {
 			_, _ = fmt.Fprintf(stdout, "Killed %s (rex)\n", rexName)
 		} else {
+			clearRexFleetKill(spec, rexName)
 			_, _ = fmt.Fprintf(stderr, "fleet session %s: could not kill Rex session %s\n", spec.Name, rexName)
 		}
 	}
@@ -672,7 +674,10 @@ func KillAll(harness string, stdout, stderr io.Writer) error {
 	}
 	if deferredRexID != "" {
 		_, _ = fmt.Fprintf(stdout, "Killing %s (rex)\n", deferredRexName)
-		_, _ = runCmdCapture("rex", "kill", deferredRexID)
+		markRexFleetKill(spec, deferredRexName)
+		if _, err := runCmdCapture("rex", "kill", deferredRexID); err != nil {
+			clearRexFleetKill(spec, deferredRexName)
+		}
 	}
 	if spec.Name == HarnessCodex {
 		clearAllCodexBindings()
