@@ -356,3 +356,117 @@ func TestRexEndToEndYamuxCSWSHBearerAndRevoke(t *testing.T) {
 		t.Fatalf("expected 403 after revoke, got %d", afterRes.StatusCode)
 	}
 }
+
+func TestRexLegacyMobileAdminLeaseAndTargetAlias(t *testing.T) {
+	fleet, _, ts, devices := setupRexTestFleet(t)
+
+	// Add a legacy mobile device (kind="mobile", grp="admin") matching pre-Stage-4E phones/tablets.
+	legacyMobile := &registry.Device{Name: "mobile-pixel-10", IP: "10.213.0.15", Kind: "mobile", Grp: "admin", Profile: "personal"}
+	devices[legacyMobile.IP] = legacyMobile
+	if err := fleet.Registry.Add(registry.AddParams{
+		Name: legacyMobile.Name, IP: legacyMobile.IP, Kind: legacyMobile.Kind, Grp: legacyMobile.Grp, Profile: legacyMobile.Profile,
+		Pubkey: "pk-pixel", Cert: "cert-pixel", Fingerprint: "fp-pixel", NotAfter: "2030-01-01T00:00:00+00:00",
+	}); err != nil {
+		t.Fatalf("add legacy mobile: %v", err)
+	}
+
+	sockDir, err := os.MkdirTemp("/tmp", "fleet-rex-mob-")
+	if err != nil {
+		t.Fatalf("mkdir temp sock: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	mockSock := filepath.Join(sockDir, "s.sock")
+	uln, err := net.Listen("unix", mockSock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	mockSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/whoami" {
+			writeJSON(w, http.StatusOK, map[string]string{"client": "rex-pocket"})
+			return
+		}
+		http.NotFound(w, r)
+	})}
+	go func() { _ = mockSrv.Serve(uln) }()
+	t.Cleanup(func() { _ = mockSrv.Close() })
+
+	priv, _, err := auth.LoadIdentityKey(fleet.Root)
+	if err != nil {
+		t.Fatalf("LoadIdentityKey: %v", err)
+	}
+	cliTok, _, err := auth.SignCLISessionToken(priv, legacyMobile.Name, "dat@example.com", 0, 30*time.Minute, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("SignCLISessionToken: %v", err)
+	}
+
+	// Verify /v1/rex/trust grants +20:caller_mobile_admin and returns minute fields.
+	trustReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/rex/trust?target=mbpppf2", nil)
+	trustReq.Header.Set(tlsdns.HeaderClientIP, legacyMobile.IP)
+	trustReq.Header.Set(tlsdns.HeaderEdgeToken, "test-edge-tok")
+	trustReq.Header.Set(auth.HeaderCLISession, cliTok)
+	trustResp, err := http.DefaultClient.Do(trustReq)
+	if err != nil {
+		t.Fatalf("trust request: %v", err)
+	}
+	var trustOut struct {
+		MaxTTLMinutes      int      `json:"max_ttl_minutes"`
+		IdleTimeoutMinutes int      `json:"idle_timeout_minutes"`
+		Factors            []string `json:"factors"`
+	}
+	if err := json.NewDecoder(trustResp.Body).Decode(&trustOut); err != nil {
+		_ = trustResp.Body.Close()
+		t.Fatalf("decode trust: %v", err)
+	}
+	_ = trustResp.Body.Close()
+	if trustResp.StatusCode != http.StatusOK || trustOut.MaxTTLMinutes <= 0 || trustOut.IdleTimeoutMinutes <= 0 {
+		t.Fatalf("expected 200 with positive minute fields, got %d %+v", trustResp.StatusCode, trustOut)
+	}
+	if !strings.Contains(strings.Join(trustOut.Factors, ","), "+20:caller_mobile_admin") {
+		t.Fatalf("expected +20:caller_mobile_admin for legacy mobile admin, got %v", trustOut.Factors)
+	}
+
+	// Create lease using {"target": "..."} alias (matching older/UI payloads).
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/rex/leases", strings.NewReader(`{"target":"mbpppf2","ttl_minutes":30}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(tlsdns.HeaderClientIP, legacyMobile.IP)
+	req.Header.Set(tlsdns.HeaderEdgeToken, "test-edge-tok")
+	req.Header.Set(auth.HeaderCLISession, cliTok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("create lease: %v", err)
+	}
+	var created struct {
+		Lease registry.RexLease `json:"lease"`
+		Token string            `json:"token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode lease: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", resp.StatusCode)
+	}
+	if created.Lease.AuthMode != rexAuthModeIPBoundMobile || created.Token != "" {
+		t.Fatalf("expected ip_bound_mobile lease with no token, got %+v tokenLen=%d", created.Lease, len(created.Token))
+	}
+
+	serverAddr := strings.TrimPrefix(ts.URL, "http://")
+	_, closeTunnel := dialClientYamuxTunnel(t, serverAddr, created.Lease.ID, "10.213.0.20", mockSock)
+	defer closeTunnel()
+
+	// Proxy succeeds without Authorization header for legacy mobile-admin.
+	okReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/whoami", nil)
+	okReq.Host = "rex-mbpppf2.mesh.test"
+	okReq.Header.Set(tlsdns.HeaderClientIP, legacyMobile.IP)
+	okReq.Header.Set(tlsdns.HeaderEdgeToken, "test-edge-tok")
+	okRes, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatalf("mobile proxy request: %v", err)
+	}
+	okBody, _ := io.ReadAll(okRes.Body)
+	_ = okRes.Body.Close()
+	if okRes.StatusCode != http.StatusOK || !strings.Contains(string(okBody), "rex-pocket") {
+		t.Fatalf("expected 200 from mobile ip-bound lease, got %d: %s", okRes.StatusCode, okBody)
+	}
+}

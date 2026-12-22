@@ -350,6 +350,10 @@ func resolveHumanActor(r *http.Request, fleet *core.Fleet, caller *registry.Devi
 	return humanActor{}, false
 }
 
+func isMobileAdminDevice(d *registry.Device) bool {
+	return d != nil && (strings.EqualFold(d.Grp, "mobile-admin") || (strings.EqualFold(d.Kind, "mobile") && strings.EqualFold(d.Grp, "admin")))
+}
+
 func (h *RexHub) evaluateTrust(caller, target *registry.Device, peerIP string, actor humanActor, hasHuman bool, now time.Time) core.RexTrustResult {
 	var in core.RexTrustInput
 	in.HasHumanIdentity = hasHuman
@@ -362,6 +366,9 @@ func (h *RexHub) evaluateTrust(caller, target *registry.Device, peerIP string, a
 	}
 	if caller != nil {
 		in.CallerGroup = caller.Grp
+		if isMobileAdminDevice(caller) {
+			in.CallerGroup = "mobile-admin"
+		}
 		in.CallerRevoked = !caller.Active()
 		in.CallerVersionCurrent = caller.Active() && (caller.ClientVersion == nil || *caller.ClientVersion != "")
 		in.RecentFailedAuthCount = h.failedAuthCount(caller.Name, now)
@@ -525,6 +532,7 @@ func handleRexListLeases(fleet *core.Fleet) func(http.ResponseWriter, *http.Requ
 
 type createRexLeaseRequest struct {
 	TargetDevice string `json:"target_device"`
+	Target       string `json:"target,omitempty"`
 	TTLMinutes   int    `json:"ttl_minutes,omitempty"`
 	AuthMode     string `json:"auth_mode,omitempty"`
 }
@@ -543,7 +551,7 @@ func handleRexCreateLease(fleet *core.Fleet, hub *RexHub) func(http.ResponseWrit
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		targetName := strings.TrimSpace(req.TargetDevice)
+		targetName := cmp.Or(strings.TrimSpace(req.TargetDevice), strings.TrimSpace(req.Target))
 		if targetName == "" {
 			return &core.FleetError{Msg: "target_device is required", Status: http.StatusBadRequest}
 		}
@@ -595,7 +603,7 @@ func issueRexLeaseRecord(
 	}
 	idle := min(trust.IdleTimeout, ttl)
 	authMode := rexAuthModeBearer
-	if strings.EqualFold(caller.Grp, "mobile-admin") && req.AuthMode != rexAuthModeBearer {
+	if isMobileAdminDevice(caller) && req.AuthMode != rexAuthModeBearer {
 		authMode = rexAuthModeIPBoundMobile
 	}
 	leaseID, err := randomTokenB64(16)

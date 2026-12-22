@@ -178,18 +178,14 @@ describe('DevicesView', () => {
           score: 95,
           tier: 'trusted_workday',
           allowed: true,
-          max_ttl_minutes: 480,
-          idle_timeout_minutes: 60,
-          factors: [
-            { label: 'Passkey auth fresh (< 12h)', points: 45, source: 'oidc' },
-            { label: 'Managed workstation cert', points: 30, source: 'nebula' },
-            { label: 'Known home network', points: 20, source: 'network' },
-          ],
+          max_ttl_sec: 28_800,
+          idle_timeout_sec: 3600,
+          factors: ['+25:passkey_verified', '+20:versions_current', '+20:caller_mobile_admin'],
         });
       }),
       http.post('/v1/rex/leases', async ({ request }) => {
         const body = await request.json();
-        expect(body).toEqual({ target: 'studio', ttl_minutes: 480 });
+        expect(body).toEqual({ target_device: 'studio', ttl_minutes: 480 });
 
         const lease = {
           id: 'lease-42',
@@ -237,7 +233,8 @@ describe('DevicesView', () => {
     const dialog = await screen.findByRole('dialog');
     expect(await within(dialog).findByText('95')).toBeTruthy();
     expect(within(dialog).getByText('Trusted Workday')).toBeTruthy();
-    expect(within(dialog).getByText('Passkey auth fresh (< 12h)')).toBeTruthy();
+    expect(within(dialog).getByText('passkey verified')).toBeTruthy();
+    expect(within(dialog).getByText('caller mobile admin')).toBeTruthy();
 
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Unlock Rex' }));
 
@@ -245,7 +242,7 @@ describe('DevicesView', () => {
       await within(dialog).findByText('https://studio.fleet.example.com/rex?lease=lease-42')
     ).toBeTruthy();
     expect(within(dialog).getByRole('button', { name: 'Copy URL' })).toBeTruthy();
-    expect(within(dialog).getByRole('link', { name: 'Open Rex' })).toBeTruthy();
+    expect(within(dialog).queryByRole('link', { name: 'Open Rex' })).toBeNull();
 
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Done' }));
 

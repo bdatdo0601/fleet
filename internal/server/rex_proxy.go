@@ -156,6 +156,17 @@ func (h *RexHub) HandleRexHost(w http.ResponseWriter, r *http.Request, peerIP, t
 	if strings.TrimSpace(r.Header.Get("Origin")) != "" ||
 		strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")) != "" ||
 		strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")) != "" {
+		if h != nil {
+			h.emitEvent("rex.request_denied", "warn", targetDevice, "Rex request denied on "+targetDevice+" (browser-originated)", map[string]any{
+				"host":           r.Host,
+				"peer_ip":        peerIP,
+				"reason":         "browser_originated",
+				"origin":         r.Header.Get("Origin"),
+				"sec_fetch_site": r.Header.Get("Sec-Fetch-Site"),
+				"sec_fetch_mode": r.Header.Get("Sec-Fetch-Mode"),
+				"user_agent":     r.Header.Get("User-Agent"),
+			})
+		}
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "browser-originated requests are blocked for rex"})
 		return
 	}
@@ -165,6 +176,15 @@ func (h *RexHub) HandleRexHost(w http.ResponseWriter, r *http.Request, peerIP, t
 	}
 	lease, denyReason := h.matchLease(targetDevice, peerIP, bearerTokenFromHeader(r), h.now())
 	if lease == nil {
+		h.emitEvent("rex.request_denied", "warn", targetDevice, "Rex request denied on "+targetDevice+" ("+denyReason+")", map[string]any{
+			"host":           r.Host,
+			"peer_ip":        peerIP,
+			"reason":         denyReason,
+			"origin":         r.Header.Get("Origin"),
+			"sec_fetch_site": r.Header.Get("Sec-Fetch-Site"),
+			"sec_fetch_mode": r.Header.Get("Sec-Fetch-Mode"),
+			"user_agent":     r.Header.Get("User-Agent"),
+		})
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": denyReason})
 		return
 	}

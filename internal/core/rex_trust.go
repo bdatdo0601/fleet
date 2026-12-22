@@ -60,8 +60,10 @@ type RexTrustResult struct {
 	Allowed             bool          `json:"allowed"`
 	MaxTTL              time.Duration `json:"-"`
 	MaxTTLSeconds       int           `json:"max_ttl_sec"`
+	MaxTTLMinutes       int           `json:"max_ttl_minutes"`
 	IdleTimeout         time.Duration `json:"-"`
 	IdleTimeoutSeconds  int           `json:"idle_timeout_sec"`
+	IdleTimeoutMinutes  int           `json:"idle_timeout_minutes"`
 	RequireFreshAuthSec int           `json:"require_fresh_auth_sec,omitempty"`
 	RequirePromptLogin  bool          `json:"require_prompt_login,omitempty"`
 	Factors             []string      `json:"factors"`
@@ -207,5 +209,7 @@ func applyRexTrustTier(res *RexTrustResult, in RexTrustInput) {
 		res.IdleTimeout = res.MaxTTL
 	}
 	res.MaxTTLSeconds = int(res.MaxTTL / time.Second)
+	res.MaxTTLMinutes = int(res.MaxTTL / time.Minute)
 	res.IdleTimeoutSeconds = int(res.IdleTimeout / time.Second)
+	res.IdleTimeoutMinutes = int(res.IdleTimeout / time.Minute)
 }

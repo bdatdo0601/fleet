@@ -470,6 +470,8 @@ func authorizeEdgeRequest(
 	}
 	isRex := isRexHost(r.Host, "")
 	if isRex && hasBrowserFetchHeader(r) {
+		_, _ = fmt.Fprintf(os.Stderr, "fleet edge: rex 403 browser-fetch host=%q peer_ip=%q origin=%q sec_fetch_site=%q sec_fetch_mode=%q user_agent=%q\n",
+			r.Host, peerIP, r.Header.Get("Origin"), r.Header.Get("Sec-Fetch-Site"), r.Header.Get("Sec-Fetch-Mode"), r.Header.Get("User-Agent"))
 		writeEdgeJSON(w, http.StatusForbidden, map[string]string{"error": "browser requests blocked on rex endpoint"})
 		return edgeAuthInfo{}, false
 	}

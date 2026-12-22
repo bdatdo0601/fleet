@@ -391,15 +391,19 @@ export interface RexTrustFactor {
   source?: string;
 }
 
+export type RawRexTrustFactor = RexTrustFactor | string;
+
 export interface RexTrustResult {
   score: number;
   tier: RexTrustTier;
   allowed: boolean;
-  max_ttl_minutes: number;
-  idle_timeout_minutes: number;
+  max_ttl_minutes?: number;
+  max_ttl_sec?: number;
+  idle_timeout_minutes?: number;
+  idle_timeout_sec?: number;
   require_fresh_auth_sec?: number;
   require_prompt_login?: boolean;
-  factors: RexTrustFactor[];
+  factors: RawRexTrustFactor[];
   reasons?: string[];
 }
 
