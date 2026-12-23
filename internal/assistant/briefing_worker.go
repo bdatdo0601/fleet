@@ -329,6 +329,7 @@ func (e *Engine) execExecuteBriefingActionTool(ctx context.Context, args map[str
 		Args:        extracted,
 		SkipExtract: true,
 		Confirmed:   true,
+		Autonomous:  true,
 	}, act, actx, extracted)
 	if execErr != nil {
 		return map[string]any{"status": "error", "reason": execErr.Error()}, nil //nolint:nilerr // return structured tool error payload to worker

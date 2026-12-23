@@ -371,7 +371,27 @@ func (e *Engine) dispatchRegisteredActionStage3(
 		return e.finalizeActionResponse(ch, req, act, summary, res, "")
 
 	case ActionTargetToolPlane:
-		return ActionExecuteResponse{}, newErr("Tool Plane execution requires Tool Plane bridge (rebased after PR #306)", http.StatusServiceUnavailable)
+		if e.toolPlane == nil {
+			return ActionExecuteResponse{}, newErr("Tool Plane client unavailable", http.StatusServiceUnavailable)
+		}
+		trustTier := "trusted"
+		if e.isUntrustedBriefingID(req.BriefingID) {
+			trustTier = "untrusted"
+		}
+		var (
+			res any
+			err error
+		)
+		if req.Autonomous {
+			res, err = e.toolPlane.CallToolAutonomous(ctx, ch.ID, req.TopicID, "", trustTier, act.TargetRef, args)
+		} else {
+			res, err = e.toolPlane.CallTool(ctx, ch.ID, req.TopicID, "", trustTier, act.TargetRef, args)
+		}
+		if err != nil {
+			return ActionExecuteResponse{}, err
+		}
+		summary := formatActionResultSummary(act.Label, res)
+		return e.finalizeActionResponse(ch, req, act, summary, res, "")
 
 	default:
 		return ActionExecuteResponse{}, newErr(fmt.Sprintf("unsupported action target_kind %q", act.TargetKind), http.StatusBadRequest)

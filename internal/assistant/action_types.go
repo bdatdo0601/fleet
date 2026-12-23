@@ -111,6 +111,7 @@ type ActionExecuteRequest struct {
 	Timezone       string         `json:"timezone,omitempty"`
 	BriefingID     string         `json:"briefing_id,omitempty"`
 	ForceConfirm   bool           `json:"force_confirm,omitempty"`
+	Autonomous     bool           `json:"-"`
 }
 
 // ActionExecuteResponse reports execution status or missing/confirmation UI fallback.

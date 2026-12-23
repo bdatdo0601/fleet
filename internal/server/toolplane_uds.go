@@ -169,12 +169,13 @@ func (u *ToolPlaneUDSServer) registerVaultRoutes(mux *http.ServeMux) {
 			Principal toolplane.Principal `json:"principal"`
 			Tool      string              `json:"tool"`
 			Arguments map[string]any      `json:"arguments"`
+			NoAsk     bool                `json:"no_ask"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		res, err := u.tp.CallTool(r.Context(), req.Principal, req.Tool, req.Arguments)
+		res, err := u.tp.CallToolWithOptions(r.Context(), req.Principal, req.Tool, req.Arguments, toolplane.CallToolOptions{NoAsk: req.NoAsk})
 		if err != nil {
 			handleError(w, r, err, true)
 			return
