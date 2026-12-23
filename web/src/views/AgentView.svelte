@@ -68,14 +68,14 @@
     };
   });
 
-  const pendingProposals = $derived(Number(appStore.overview?.memory?.pending_proposals ?? 0));
+  const contradictionCount = $derived(Number(appStore.overview?.memory?.contradiction_count ?? 0));
 
   const workspaceTabs = $derived([
     { id: "skills" as const, label: "Skills" },
     { id: "tools" as const, label: "Tools" },
     { id: "actions" as const, label: "Actions" },
     { id: "triage" as const, label: "Triage" },
-    { id: "memory" as const, label: "Memory", count: pendingProposals > 0 ? pendingProposals : null },
+    { id: "memory" as const, label: "Memory", count: contradictionCount > 0 ? contradictionCount : null },
   ]);
 
   function doNavigate(hash: string) {
@@ -92,9 +92,9 @@
     <h1 class="fn-heading m-0 text-[20px] font-bold">Agent</h1>
     <p class="m-0 mt-0.5 text-[13px] text-text-soft">
       {#if appStore.isAdmin}
-        Skills library, Tool Packs, MCP integrations, sandbox &amp; host policy, actions, triage, and shared memory
+        Skills library, Tool Packs, MCP integrations, sandbox &amp; host policy, actions, triage, and shared memory graph
       {:else}
-        Shared cross-harness memory store &amp; curator
+        Shared cross-harness memory graph &amp; reflector
       {/if}
     </p>
   </div>

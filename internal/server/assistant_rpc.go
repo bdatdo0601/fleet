@@ -466,19 +466,37 @@ func (s *AssistantRPCServer) registerMemoryDepsRoutes(mux *http.ServeMux, auth f
 		rendered, err := s.deps.MemoryContext(req.Repo, req.Device)
 		return map[string]string{"rendered": rendered}, err
 	})
-	registerRPC(mux, s, auth, "/rpc/v1/deps/ListMemoryProposals", "memory_read", capMemR, func(_ context.Context, req struct {
-		Status string `json:"status"`
-		Limit  int    `json:"limit"`
-	},
-	) (any, error) {
-		return s.deps.ListMemoryProposals(req.Status, req.Limit)
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryAddObservation", "memory_write", capMemW, func(_ context.Context, req memory.ObservationParams) (map[string]any, error) {
+		obs, ins, err := s.deps.MemoryAddObservation(req)
+		return map[string]any{"observation": obs, "inserted": ins}, err
 	})
-	registerRPC(mux, s, auth, "/rpc/v1/deps/DecideMemoryProposal", "memory_write", capMemW, func(_ context.Context, req struct {
-		ID      int64 `json:"id"`
-		Approve bool  `json:"approve"`
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemorySyncWikiResource", "memory_write", capMemW, func(_ context.Context, req memory.WikiResourceParams) (memory.Item, error) {
+		return s.deps.MemorySyncWikiResource(req)
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryArchiveMissingWikiResources", "memory_write", capMemW, func(_ context.Context, req struct {
+		WikiID      string          `json:"wiki_id"`
+		PresentKeys map[string]bool `json:"present_keys"`
 	},
-	) (any, error) {
-		return s.deps.DecideMemoryProposal(req.ID, req.Approve)
+	) (map[string]int, error) {
+		n, err := s.deps.MemoryArchiveMissingWikiResources(req.WikiID, req.PresentKeys)
+		return map[string]int{"archived": n}, err
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryRecordUsage", "memory_write", capMemW, func(_ context.Context, req memory.UsageParams) (memory.Item, error) {
+		return s.deps.MemoryRecordUsage(req)
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryAddEdge", "memory_write", capMemW, func(_ context.Context, req struct {
+		SrcScope string `json:"src_scope"`
+		SrcKey   string `json:"src_key"`
+		Rel      string `json:"rel"`
+		DstScope string `json:"dst_scope"`
+		DstKey   string `json:"dst_key"`
+		Reason   string `json:"reason"`
+	},
+	) (memory.EdgeView, error) {
+		return s.deps.MemoryAddEdge(req.SrcScope, req.SrcKey, req.Rel, req.DstScope, req.DstKey, req.Reason)
+	})
+	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryGetGraph", "memory_read", capMemR, func(_ context.Context, req memory.GraphFilter) (memory.SubgraphResult, error) {
+		return s.deps.MemoryGetGraph(req)
 	})
 	registerRPC(mux, s, auth, "/rpc/v1/deps/MemoryAssistantContext", "memory_read", capMemR, func(_ context.Context, req struct {
 		ChannelID string `json:"channel_id"`

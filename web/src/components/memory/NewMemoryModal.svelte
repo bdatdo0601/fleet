@@ -22,11 +22,10 @@
   let scope = $state(untrack(() => defaultScope || "global"));
   let key = $state("");
   let kind = $state("preference");
-  let tier = $state("");
+  let validUntil = $state("");
   let summary = $state("");
   let body = $state("");
-  let locked = $state(false);
-  let enqueueCurate = $state(false);
+  let pinned = $state(false);
   let saving = $state(false);
 
   async function handleSubmit(ev: SubmitEvent) {
@@ -36,7 +35,7 @@
       return;
     }
 
-    if (!((scope.trim() && key.trim() ) && body.trim())) {
+    if (!(scope.trim() && key.trim() && body.trim())) {
       appStore.toast("Scope, key, and body are required", "warn");
 
       return;
@@ -49,13 +48,12 @@
         scope: scope.trim(),
         key: key.trim(),
         kind,
-        tier,
+        valid_until: validUntil.trim(),
         summary: summary.trim(),
         body,
         source: "human",
-        locked,
+        pinned,
         reason: "web_create",
-        enqueue_curate: enqueueCurate,
       });
 
       appStore.toast(`${res.action} ${res.memory.scope}/${res.memory.key}`, "ok");
@@ -83,7 +81,7 @@
           id={controlId}
           type="text"
           list="mem-scopes-list"
-          placeholder="global, assistant, channel:general, project:fleet, repo:fleet"
+          placeholder="global, assistant, repo:fleet, wiki:agent"
           bind:value={scope}
         />
       {/snippet}
@@ -98,17 +96,13 @@
 
   <MemoryEntryFields
     bind:kind
-    bind:tier
+    bind:validUntil
     bind:summary
     bind:body
-    bind:locked
-    bind:enqueueCurate
-    includeAutoTier={true}
+    bind:pinned
     summaryPlaceholder="Optional 1-line summary (derived if blank)"
     bodyPlaceholder="Memory body…"
     bodyRows={7}
-    lockedLabel="Lock against automated edits"
-    enqueueLabel="Enqueue for LLM curator"
   />
 
   <div class="flex flex-wrap items-center justify-end gap-1.5">

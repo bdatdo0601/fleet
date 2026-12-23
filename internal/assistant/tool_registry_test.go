@@ -49,11 +49,11 @@ func TestBuiltInToolRegistryCompleteness(t *testing.T) {
 		}
 	}
 
-	if got := toolReplayPolicy("fleet_memory_proposals", `{"action":"list"}`); got != ReplayPolicySafe {
-		t.Fatalf("expected fleet_memory_proposals list to be safe, got %q", got)
+	if got := toolReplayPolicy("fleet_memory_graph", `{}`); got != ReplayPolicySafe {
+		t.Fatalf("expected fleet_memory_graph to be safe, got %q", got)
 	}
-	if got := toolReplayPolicy("fleet_memory_proposals", `{"action":"approve"}`); got != ReplayPolicyUnsafe {
-		t.Fatalf("expected fleet_memory_proposals approve to be unsafe, got %q", got)
+	if got := toolReplayPolicy("fleet_memory_link", `{}`); got != ReplayPolicyUnsafe {
+		t.Fatalf("expected fleet_memory_link to be unsafe, got %q", got)
 	}
 	if !isExcludedFromCodeCatalog("code_exec") || !isDirectOnlyCodeTool("sandbox_reset") {
 		t.Fatal("expected code catalog exclusion and direct-only metadata from registry")

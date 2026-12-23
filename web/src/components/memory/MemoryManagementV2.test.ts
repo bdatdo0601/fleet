@@ -1,4 +1,4 @@
-// oxlint-disable landmines/colocated-tests -- integration test exercises unified Memory v2 UI components
+// oxlint-disable landmines/colocated-tests -- integration test exercises Memory Graph v3 UI components
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { HttpResponse, http } from 'msw';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -18,8 +18,8 @@ afterEach(() => {
   }
 });
 
-describe('Unified Memory Management v2 UI', () => {
-  it('toggles memory policy and runs bulk suppress from Entries tab', async () => {
+describe('Unified Memory Graph v3 UI', () => {
+  it('toggles memory policy and runs bulk suppress from Memories tab', async () => {
     let policySaved: JsonObject | null = null;
     let bulkReq: JsonObject | null = null;
 
@@ -34,23 +34,25 @@ describe('Unified Memory Management v2 UI', () => {
 
         return HttpResponse.json(body);
       }),
-      http.get('/v1/assistant/memory/extractions', () =>
-        HttpResponse.json({ extractions: [], pending: 2 })
-      ),
       http.get('/v1/memory', () =>
         HttpResponse.json({
           memories: [
             {
+              id: 1,
               scope: 'assistant',
               key: 'coffee',
               kind: 'preference',
-              tier: 'always',
               status: 'active',
+              pinned: true,
+              strength: 1,
+              stability_days: 90,
+              activation: 0.98,
               summary: 'Prefers black pour-over',
               body: 'Prefers black pour-over in the morning',
-              source: 'assistant_extract',
+              source: 'reflector',
               revision: 1,
               evidence_count: 2,
+              edge_count: 1,
             },
           ],
         })
@@ -66,10 +68,9 @@ describe('Unified Memory Management v2 UI', () => {
 
     await waitFor(() => {
       expect(screen.getByText('coffee')).toBeTruthy();
-      expect(screen.getByText('2 ev')).toBeTruthy();
     });
 
-    const readToggle = screen.getByLabelText('Agent Read Enabled');
+    const readToggle = screen.getByLabelText('Agent Read');
     await fireEvent.click(readToggle);
 
     await waitFor(() => {
@@ -77,7 +78,7 @@ describe('Unified Memory Management v2 UI', () => {
     });
 
     await fireEvent.click(screen.getByLabelText('Select assistant/coffee'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Suppress' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Forget' }));
 
     await waitFor(() => {
       expect(bulkReq).toMatchObject({
@@ -89,23 +90,6 @@ describe('Unified Memory Management v2 UI', () => {
 
   it('shows a 409 CAS conflict banner in MemoryDetailModal on stale save', async () => {
     testServer.use(
-      http.get('/v1/memory/evidence', () =>
-        HttpResponse.json({
-          evidence: [
-            {
-              id: 1,
-              scope: 'assistant',
-              key: 'coffee',
-              revision: 2,
-              source_kind: 'chat_msg',
-              channel_id: 'general',
-              topic_id: 'top-1',
-              msg_id: 9,
-              excerpt: 'I drink black pour-over.',
-            },
-          ],
-        })
-      ),
       http.post('/v1/memory', () =>
         HttpResponse.json(
           { error: 'Revision conflict', code: 'revision_conflict', current_revision: 5 },
@@ -116,22 +100,33 @@ describe('Unified Memory Management v2 UI', () => {
 
     render(MemoryDetailModal, {
       props: {
-        scope: 'assistant',
-        key: 'coffee',
-        initialDetail: {
-          memory: {
+        item: {
+          id: 1,
+          scope: 'assistant',
+          key: 'coffee',
+          kind: 'preference',
+          status: 'active',
+          pinned: true,
+          summary: 'Pour-over',
+          body: 'Black pour-over',
+          source: 'human',
+          revision: 2,
+        },
+        evidence: [
+          {
+            id: 1,
             scope: 'assistant',
             key: 'coffee',
-            kind: 'preference',
-            tier: 'always',
-            status: 'active',
-            summary: 'Pour-over',
-            body: 'Black pour-over',
-            source: 'human',
             revision: 2,
+            source_kind: 'assistant_topic',
+            channel_id: 'general',
+            topic_id: 'top-1',
+            excerpt: 'I drink black pour-over.',
           },
-          history: [],
-        },
+        ],
+        edges: [],
+        recentUsage: [],
+        history: [],
       },
     });
 
@@ -146,37 +141,128 @@ describe('Unified Memory Management v2 UI', () => {
     });
   });
 
-  it('renders Short-Term compactions, extraction queue, recall sandbox, and incognito count', async () => {
+  it('renders Graph tab contradictions and resolves pinned conflict', async () => {
+    let resolvedPayload: JsonObject | null = null;
+
     testServer.use(
-      http.get('/v1/memory/scopes', () => HttpResponse.json({ scopes: ['global', 'assistant'] })),
-      http.get('/v1/memory/policy', () =>
-        HttpResponse.json({ enabled: true, agent_read_enabled: true })
-      ),
-      http.get('/v1/assistant/compactions', () =>
+      http.get('/v1/memory/scopes', () => HttpResponse.json({ scopes: ['global', 'repo:fleet'] })),
+      http.get('/v1/memory/graph', () =>
         HttpResponse.json({
-          compactions: [
+          nodes: [
             {
-              id: 'cmp-1',
-              channel_id: 'general',
-              topic_id: 'top-long',
-              context_epoch: 1,
-              origin: 'proactive_bg',
-              status: 'candidate',
-              from_msg_id: 1,
-              through_msg_id: 18,
-              summary_markdown: 'Summary text',
-              source_tokens: 4000,
-              summary_tokens: 500,
+              id: 10,
+              scope: 'global',
+              key: 'package-manager',
+              kind: 'preference',
+              status: 'active',
+              pinned: true,
+              summary: 'Use pnpm',
+              body: 'Prefer pnpm.',
+              source: 'human',
+              revision: 1,
+            },
+            {
+              id: 11,
+              scope: 'global',
+              key: 'package-manager-conflict-1',
+              kind: 'preference',
+              status: 'active',
+              pinned: false,
+              summary: 'Use bun instead',
+              body: 'Session switched to bun.',
+              source: 'reflector',
+              revision: 1,
+            },
+          ],
+          edges: [
+            {
+              id: 77,
+              src_id: 11,
+              rel: 'contradicts',
+              dst_id: 10,
+              weight: 1,
+              reason: 'Newer session prefers bun',
+              source: 'reflector',
               created_at: '2026-12-20T00:00:00Z',
+              src_scope: 'global',
+              src_key: 'package-manager-conflict-1',
+              src_kind: 'preference',
+              src_summary: 'Use bun instead',
+              dst_scope: 'global',
+              dst_key: 'package-manager',
+              dst_kind: 'preference',
+              dst_summary: 'Use pnpm',
+            },
+          ],
+          contradictions: [
+            {
+              edge_id: 77,
+              reason: 'Newer session prefers bun',
+              created_at: '2026-12-20T00:00:00Z',
+              challenger_id: 11,
+              challenger_scope: 'global',
+              challenger_key: 'package-manager-conflict-1',
+              challenger_kind: 'preference',
+              challenger_summary: 'Use bun instead',
+              pinned_id: 10,
+              pinned_scope: 'global',
+              pinned_key: 'package-manager',
+              pinned_kind: 'preference',
+              pinned_summary: 'Use pnpm',
             },
           ],
         })
       ),
-      http.get('/v1/assistant/memory/extractions', () =>
-        HttpResponse.json({ extractions: [], pending: 0 })
-      ),
-      http.get('/v1/assistant/topics', () =>
-        HttpResponse.json({ topics: [{ id: 'top-inc', incognito: true }] })
+      http.post('/v1/memory/contradictions/:id/resolve', async ({ request }) => {
+        resolvedPayload = readJsonObject(await request.json());
+
+        return HttpResponse.json({ ok: true });
+      })
+    );
+
+    render(MemoryView, { props: { subRoute: 'graph' } });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Pinned Contradiction\(s\) Need Resolution/)).toBeTruthy();
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Keep Pinned' }));
+
+    await waitFor(() => {
+      expect(resolvedPayload).toEqual({ resolution: 'keep_pinned' });
+    });
+  });
+
+  it('renders Observations tab log, unreflected buffer, and transcript recall search', async () => {
+    testServer.use(
+      http.get('/v1/memory/scopes', () => HttpResponse.json({ scopes: ['global', 'repo:fleet'] })),
+      http.get('/v1/memory/observations', () =>
+        HttpResponse.json({
+          observations: [
+            {
+              id: 501,
+              scope: 'repo:fleet',
+              source_kind: 'agent_session',
+              source_id: 'sess-42',
+              priority: 'high',
+              observed_at: '2026-12-20T01:00:00Z',
+              body: 'Switched memory engine to SQLite graph with activation decay.',
+              token_est: 24,
+              after_seq: 0,
+              through_seq: 10,
+              created_at: '2026-12-20T01:00:00Z',
+            },
+          ],
+          unreflected: [
+            {
+              scope: 'repo:fleet',
+              count: 1,
+              token_est: 24,
+              oldest_at: '2026-12-20T01:00:00Z',
+              latest_at: '2026-12-20T01:00:00Z',
+            },
+          ],
+        })
       ),
       http.get('/v1/assistant/recall', () =>
         HttpResponse.json({
@@ -195,12 +281,11 @@ describe('Unified Memory Management v2 UI', () => {
       )
     );
 
-    render(MemoryView, { props: { subRoute: 'shortterm' } });
+    render(MemoryView, { props: { subRoute: 'observations' } });
 
     await waitFor(() => {
-      expect(screen.getByText('top-long')).toBeTruthy();
-      expect(screen.getByText('Incognito Topics: 1')).toBeTruthy();
-      expect(screen.getByRole('button', { name: 'Discard Candidate' })).toBeTruthy();
+      expect(screen.getByText(/Switched memory engine to SQLite graph/)).toBeTruthy();
+      expect(screen.getByText('sess-42')).toBeTruthy();
     });
 
     await fireEvent.input(screen.getByLabelText('Recall search query'), {

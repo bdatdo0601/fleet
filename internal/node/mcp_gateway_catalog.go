@@ -216,14 +216,14 @@ var builtInExtendedCatalog = []agents.ToolCatalogEntry{
 	{
 		FullName:    "fleet_memory_search",
 		Category:    "fleet",
-		Description: "Search shared Fleet memories across devices and harnesses using FTS5.",
+		Description: "Search shared Fleet graph memories across devices and harnesses (hybrid BM25 + vector + 1-hop graph expansion).",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"query":      map[string]any{"type": "string", "description": "Search keywords (empty lists recent active memories)."},
-				"scope":      map[string]any{"type": "string", "description": "Scope filter: 'current', 'global', 'repo:<name>', 'device:<name>', or 'all'."},
+				"scope":      map[string]any{"type": "string", "description": "Scope filter: 'current', 'global', 'repo:<name>', 'device:<name>', 'wiki:agent', or 'all'."},
 				"kind":       map[string]any{"type": "string", "enum": memory.ValidKinds},
-				"tier":       map[string]any{"type": "string", "enum": memory.ValidTiers},
+				"pinned":     map[string]any{"type": "boolean"},
 				"limit":      map[string]any{"type": "integer"},
 				"session_id": map[string]any{"type": "string"},
 			},
@@ -232,7 +232,7 @@ var builtInExtendedCatalog = []agents.ToolCatalogEntry{
 	{
 		FullName:    "fleet_memory_get",
 		Category:    "fleet",
-		Description: "Fetch the full body and optional revision history of a shared Fleet memory entry.",
+		Description: "Fetch the full body, graph links, evidence, usage receipts, and optional revision history of a Fleet memory node.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -246,17 +246,19 @@ var builtInExtendedCatalog = []agents.ToolCatalogEntry{
 	{
 		FullName:    "fleet_memory_set",
 		Category:    "fleet",
-		Description: "Create or update a durable shared Fleet memory on the lighthouse.",
+		Description: "Create or update a durable shared Fleet memory node directly (zero approval, all scopes).",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"key":        map[string]any{"type": "string"},
-				"body":       map[string]any{"type": "string"},
-				"scope":      map[string]any{"type": "string"},
-				"kind":       map[string]any{"type": "string", "enum": memory.ValidKinds},
-				"tier":       map[string]any{"type": "string", "enum": memory.ValidTiers},
-				"summary":    map[string]any{"type": "string"},
-				"session_id": map[string]any{"type": "string"},
+				"key":         map[string]any{"type": "string"},
+				"body":        map[string]any{"type": "string"},
+				"scope":       map[string]any{"type": "string"},
+				"kind":        map[string]any{"type": "string", "enum": memory.ValidKinds},
+				"pinned":      map[string]any{"type": "boolean"},
+				"valid_until": map[string]any{"type": "string"},
+				"summary":     map[string]any{"type": "string"},
+				"links":       map[string]any{"type": "array", "description": "Optional typed edges [{rel, target_scope, target_key, reason}]."},
+				"session_id":  map[string]any{"type": "string"},
 			},
 			"required": []string{"key", "body"},
 		},
@@ -273,6 +275,57 @@ var builtInExtendedCatalog = []agents.ToolCatalogEntry{
 				"session_id": map[string]any{"type": "string"},
 			},
 			"required": []string{"key"},
+		},
+	},
+	{
+		FullName:    "fleet_memory_link",
+		Category:    "fleet",
+		Description: "Create a typed directed edge between two Fleet memory nodes.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"src_scope":  map[string]any{"type": "string"},
+				"src_key":    map[string]any{"type": "string"},
+				"rel":        map[string]any{"type": "string", "enum": memory.ValidEdgeRels},
+				"dst_scope":  map[string]any{"type": "string"},
+				"dst_key":    map[string]any{"type": "string"},
+				"reason":     map[string]any{"type": "string"},
+				"session_id": map[string]any{"type": "string"},
+			},
+			"required": []string{"src_key", "rel", "dst_key"},
+		},
+	},
+	{
+		FullName:    "fleet_memory_feedback",
+		Category:    "fleet",
+		Description: "Record helpful or corrected (MeaCulpa) feedback on a Fleet memory node to reinforce or decay it.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"scope":      map[string]any{"type": "string"},
+				"key":        map[string]any{"type": "string"},
+				"outcome":    map[string]any{"type": "string", "enum": []string{"helpful", "corrected"}},
+				"note":       map[string]any{"type": "string"},
+				"session_id": map[string]any{"type": "string"},
+			},
+			"required": []string{"key", "outcome"},
+		},
+	},
+	{
+		FullName:    "fleet_memory_graph",
+		Category:    "fleet",
+		Description: "Inspect a memory subgraph neighborhood and pinned contradictions.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"scope":        map[string]any{"type": "string"},
+				"kind":         map[string]any{"type": "string", "enum": memory.ValidKinds},
+				"rel":          map[string]any{"type": "string", "enum": memory.ValidEdgeRels},
+				"center_scope": map[string]any{"type": "string"},
+				"center_key":   map[string]any{"type": "string"},
+				"max_hops":     map[string]any{"type": "integer"},
+				"limit":        map[string]any{"type": "integer"},
+			},
 		},
 	},
 	{

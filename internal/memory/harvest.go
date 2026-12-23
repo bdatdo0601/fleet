@@ -67,9 +67,7 @@ type HarvestReport struct {
 	Created   int           `json:"created"`
 	Updated   int           `json:"updated"`
 	Unchanged int           `json:"unchanged"`
-	Protected int           `json:"protected"`
 	Stale     int           `json:"stale"`
-	Queued    int           `json:"queued"`
 	Items     []HarvestItem `json:"items,omitempty"`
 }
 
@@ -579,9 +577,7 @@ func HarvestLocal(opts HarvestOpts) (HarvestReport, error) {
 		rep.Created += batchRes.Created
 		rep.Updated += batchRes.Updated
 		rep.Unchanged += batchRes.Unchanged
-		rep.Protected += batchRes.Protected
 		rep.Stale += batchRes.Stale
-		rep.Queued += batchRes.Queued
 
 		for _, u := range batch {
 			state[u.params.OriginPath] = harvestedStateEntry{

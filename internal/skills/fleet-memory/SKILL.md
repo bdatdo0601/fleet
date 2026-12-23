@@ -1,33 +1,41 @@
 ---
 name: fleet-memory
 description: >-
-  Search, read, save, update, and archive shared Fleet memories synced across
-  devices and harnesses (claude, codex, antigravity). Use when looking up deeper
-  repo or fleet notes, saving standing user preferences, or recording durable
-  repository conventions.
+  Search, read, save, link, reinforce, and archive shared Fleet graph memories
+  synced across devices and harnesses (claude, codex, antigravity). Fluid,
+  zero-approval memory with automatic activation decay, Mastra observations,
+  and linked wiki resources.
 ---
 
-# Fleet Memory CLI
+# Fleet Memory CLI (v3)
 
-Pass `--session <id>` from `SessionStart` so repo scope resolves accurately even if your shell cwd differs from the session's workspace, and pass `--json` for structured output.
+Pass `--session <id>` from `SessionStart` so repo scope resolves accurately, and pass `--json` for structured output. All scopes are writable directly (zero approval gates); every mutation writes an immutable revision for 1-click undo.
 
 ## Commands
 
-- **Search memories (defaults to `global` + current repo):**
-  `fleet memory search QUERY [--scope current|global|repo:<name>|device:<name>|all] [--kind preference|feedback|project|reference] [--tier always|searchable] [--session SID] [--limit 20] [--json]`
+- **Search memories (hybrid BM25 + vector + 1-hop graph expansion):**
+  `fleet memory search QUERY [--scope current|global|repo:<name>|device:<name>|wiki:agent|all] [--kind preference|constraint|decision|procedure|project|commitment|person|resource] [--pinned] [--session SID] [--limit 20] [--json]`
 - **List recent memories:**
-  `fleet memory ls [--scope current|global|repo:<name>|device:<name>|all] [--kind K] [--tier T] [--session SID] [--limit 30] [--json]`
-- **Read full memory body (and optional history):**
+  `fleet memory ls [--scope S] [--kind K] [--pinned] [--session SID] [--all] [--limit 30] [--json]`
+- **Read full memory node (with graph links, evidence, usage, and optional history):**
   `fleet memory get TARGET [--scope S] [--history] [--json]`
-  (`TARGET` can be `<scope>/<key>` or `<key>` with `--scope`.)
-- **Create or update a memory:**
-  `fleet memory set TARGET [BODY] [--scope S] [--kind preference|feedback|project|reference] [--tier always|searchable] [--summary S] [--source fleet] [--session SID] [--stdin] [--json]`
-- **Archive (soft-delete) a memory:**
-  `fleet memory rm TARGET [--scope S] [--session SID] [--json]`
+- **Create or update a memory node:**
+  `fleet memory set TARGET [BODY] [--scope S] [--kind K] [--summary S] [--pinned] [--source fleet] [--session SID] [--stdin] [--json]`
+- **Link two memory nodes with a typed edge:**
+  `fleet memory link SRC_SCOPE/KEY REL DST_SCOPE/KEY [--reason R]`
+  (`REL`: `supersedes|overrides|derived_from|requires|supports|contradicts|references|part_of`)
+- **Record usefulness or fault (MeaCulpa) feedback:**
+  `fleet memory feedback TARGET helpful|corrected [--scope S] [--note N]`
+- **Inspect graph neighborhood / contradictions:**
+  `fleet memory graph [CENTER_SCOPE/KEY] [--scope S] [--kind K] [--rel R] [--json]`
+- **Run Observer, Reflector, or Decay sweep:**
+  `fleet memory observe`, `fleet memory reflect`, `fleet memory decay`
+- **Archive (soft-delete) or revert a memory:**
+  `fleet memory rm TARGET [--scope S]`, `fleet memory revert TARGET --rev N`
 
 ## Rules
 
-- Always pass `--source fleet` when saving agent-authored memories so the curator can index/refine them.
-- Save standing cross-fleet user preferences with `--scope global --kind preference --tier always`.
-- Save durable repo conventions/facts with default repo scope (pass `--session SID` or `--scope repo:<name>`).
-- Never save ephemeral task state, in-progress TODOs, or facts easily derived from git; update existing keys instead of creating duplicates.
+- Save standing cross-fleet preferences or invariants with `--scope global --kind preference|constraint --pinned`.
+- Save architectural choices with `--kind decision` and link them to constraints or `wiki:agent/...` resources.
+- Call `fleet memory feedback TARGET corrected` when a recalled memory turns out stale or wrong.
+- Never save ephemeral task state or code facts derivable from git; update existing keys instead of duplicating.

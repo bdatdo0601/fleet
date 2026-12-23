@@ -23,21 +23,23 @@ func memoryUsageText() string {
 	return `usage: fleet memory <subcommand> [options]
 
 Subcommands:
-  ls        [--scope S] [--kind K] [--tier T] [--session SID] [--all] [--limit N] [--json]
-  search    QUERY [--scope S] [--kind K] [--tier T] [--session SID] [--limit N] [--json]
+  ls        [--scope S] [--kind K] [--pinned] [--session SID] [--all] [--limit N] [--json]
+  search    QUERY [--scope S] [--kind K] [--pinned] [--session SID] [--limit N] [--json]
   get       TARGET [--scope S] [--history] [--json]
-  set       TARGET [BODY] [--scope S] [--kind K] [--tier T] [--summary S] [--source human|fleet] [--harness H] [--session SID] [--lock] [--file PATH] [--stdin] [--json]
-  edit      TARGET [--scope S] [--kind K] [--tier T] [--summary S] [--lock]
+  set       TARGET [BODY] [--scope S] [--kind K] [--summary S] [--pinned] [--source human|fleet] [--harness H] [--session SID] [--file PATH] [--stdin] [--json]
+  edit      TARGET [--scope S] [--kind K] [--summary S] [--pinned]
   rm        TARGET [--scope S] [--session SID] [--hard] [--json]
-  promote   TARGET [--to SCOPE[/KEY]] [--tier T] [--summary S] [--lock]
+  link      SRC_SCOPE/KEY REL DST_SCOPE/KEY [--reason R]
+  feedback  TARGET helpful|corrected [--scope S] [--note N]
+  graph     [CENTER_SCOPE/KEY] [--scope S] [--kind K] [--rel R] [--json]
   history   [TARGET] [--scope S] [--limit N]
   revert    TARGET --rev N [--scope S]
   context   [--repo R] [--device D]
   import    [--dry-run] [--force]
-  review    [ID] [--all]
-  approve   [--all | ID ...]
-  reject    [--all | ID ...]
-  curator   setup|status|run|disable
+  observe   [--limit N]
+  reflect   [--scope S]
+  decay
+  reflector setup|status|run|disable
   embed     setup|status|backfill|disable
 `
 }
@@ -97,11 +99,15 @@ func printMemoriesTable(cio *IO, items []memory.Item) {
 		cio.printf("no memories found\n")
 		return
 	}
-	rows := [][]string{{"SCOPE", "KEY", "KIND", "TIER", "STATUS", "UPDATED", "SUMMARY"}}
+	rows := [][]string{{"SCOPE", "KEY", "KIND", "ACT", "STATUS", "UPDATED", "SUMMARY"}}
 	for _, it := range items {
 		up := it.UpdatedAt
+		act := fmt.Sprintf("%.0f%%", it.Activation*100)
+		if it.Pinned {
+			act = "pin"
+		}
 		rows = append(rows, []string{
-			it.Scope, it.Key, it.Kind, it.Tier, it.Status, ago(&up), memory.TruncateRunes(it.Summary, 64),
+			it.Scope, it.Key, it.Kind, act, it.Status, ago(&up), memory.TruncateRunes(it.Summary, 64),
 		})
 	}
 	printTable(cio.Stdout, rows)
@@ -109,11 +115,11 @@ func printMemoriesTable(cio *IO, items []memory.Item) {
 
 func cmdMemoryLS(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("memory ls", flag.ContinueOnError)
-	scope := fs.String("scope", "", "scope filter (current, global, repo:<name>, device:<name>, all)")
+	scope := fs.String("scope", "", "scope filter (current, global, repo:<name>, device:<name>, wiki:agent, all)")
 	kind := fs.String("kind", "", "kind filter")
-	tier := fs.String("tier", "", "tier filter")
+	pinned := fs.Bool("pinned", false, "only pinned entries")
 	sessionFlag := fs.String("session", "", "caller session_id (for --scope current)")
-	all := fs.Bool("all", false, "include archived and superseded entries")
+	all := fs.Bool("all", false, "include dormant, archived, and superseded entries")
 	limit := fs.Int("limit", 30, "max entries")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	pos, err := parseFlagsInterspersed(fs, args)
@@ -121,16 +127,16 @@ func cmdMemoryLS(args []string, cio *IO) error {
 		return err
 	}
 	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet memory ls [--scope S] [--kind K] [--tier T] [--session SID] [--all] [--limit N] [--json]")
+		return fmt.Errorf("usage: fleet memory ls [--scope S] [--kind K] [--pinned] [--session SID] [--all] [--limit N] [--json]")
 	}
-	return fetchAndPrintMemories(cio, "", *scope, *kind, *tier, *sessionFlag, *all, *limit, *jsonOut)
+	return fetchAndPrintMemories(cio, "", *scope, *kind, *pinned, *sessionFlag, *all, *limit, *jsonOut)
 }
 
 func cmdMemorySearch(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("memory search", flag.ContinueOnError)
-	scope := fs.String("scope", "", "scope filter (current, global, repo:<name>, device:<name>, all)")
+	scope := fs.String("scope", "", "scope filter (current, global, repo:<name>, device:<name>, wiki:agent, all)")
 	kind := fs.String("kind", "", "kind filter")
-	tier := fs.String("tier", "", "tier filter")
+	pinned := fs.Bool("pinned", false, "only pinned entries")
 	sessionFlag := fs.String("session", "", "caller session_id (for --scope current)")
 	all := fs.Bool("all", false, "include archived entries")
 	limit := fs.Int("limit", 20, "max entries")
@@ -140,12 +146,12 @@ func cmdMemorySearch(args []string, cio *IO) error {
 		return err
 	}
 	if len(pos) == 0 {
-		return fmt.Errorf("usage: fleet memory search QUERY [--scope S] [--kind K] [--tier T] [--session SID] [--limit N] [--json]")
+		return fmt.Errorf("usage: fleet memory search QUERY [--scope S] [--kind K] [--pinned] [--session SID] [--limit N] [--json]")
 	}
-	return fetchAndPrintMemories(cio, strings.Join(pos, " "), *scope, *kind, *tier, *sessionFlag, *all, *limit, *jsonOut)
+	return fetchAndPrintMemories(cio, strings.Join(pos, " "), *scope, *kind, *pinned, *sessionFlag, *all, *limit, *jsonOut)
 }
 
-func fetchAndPrintMemories(cio *IO, query, scope, kind, tier, sessionID string, includeAll bool, limit int, jsonOut bool) error {
+func fetchAndPrintMemories(cio *IO, query, scope, kind string, pinned bool, sessionID string, includeAll bool, limit int, jsonOut bool) error {
 	api, err := client.ResolveAPI("")
 	if err != nil {
 		return err
@@ -169,8 +175,8 @@ func fetchAndPrintMemories(cio *IO, query, scope, kind, tier, sessionID string, 
 	if kind != "" {
 		q.Set("kind", kind)
 	}
-	if tier != "" {
-		q.Set("tier", tier)
+	if pinned {
+		q.Set("pinned", "true")
 	}
 	if includeAll {
 		q.Set("include_archived", "true")
@@ -227,9 +233,19 @@ func cmdMemoryGet(args []string, cio *IO) error {
 		return writeJSONOut(cio.Stdout, detail)
 	}
 	it := detail.Item
-	cio.printf("scope:    %s\nkey:      %s\nkind:     %s\ntier:     %s\nstatus:   %s\nsource:   %s (rev %d, locked=%v)\nupdated:  %s (%s)\nsummary:  %s\n\n%s\n",
-		it.Scope, it.Key, it.Kind, it.Tier, it.Status, it.Source, it.Revision, it.Locked,
+	cio.printf("scope:      %s\nkey:        %s\nkind:       %s\nstatus:     %s (pinned=%v, activation=%.0f%%, stability=%.0fd)\nsource:     %s (rev %d)\nupdated:    %s (%s)\nsummary:    %s\n\n%s\n",
+		it.Scope, it.Key, it.Kind, it.Status, it.Pinned, it.Activation*100, it.StabilityDays, it.Source, it.Revision,
 		it.UpdatedAt, cmp.Or(it.Device, "-"), it.Summary, it.Body)
+	if len(detail.Edges) > 0 {
+		cio.printf("\nLinks:\n")
+		for _, e := range detail.Edges {
+			arrow := "->"
+			if e.Direction == "in" {
+				arrow = "<-"
+			}
+			cio.printf("  %s [%s] %s/%s (%s)\n", arrow, e.Rel, e.NeighborScope, e.NeighborKey, e.NeighborKind)
+		}
+	}
 	if len(detail.History) > 0 {
 		cio.printf("\nHistory:\n")
 		for _, r := range detail.History {
@@ -282,13 +298,12 @@ func isTerminalFile(f *os.File) bool {
 func cmdMemorySet(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("memory set", flag.ContinueOnError)
 	scopeFlag := fs.String("scope", "", "target scope (default global, or current repo with --session/--source fleet)")
-	kind := fs.String("kind", "preference", "kind (preference|feedback|project|reference)")
-	tier := fs.String("tier", "", "tier (always|searchable)")
+	kind := fs.String("kind", "preference", "kind (preference|constraint|decision|procedure|project|commitment|person)")
 	summary := fs.String("summary", "", "concise 1-line summary")
 	sourceFlag := fs.String("source", "human", "memory source (human|fleet)")
 	harnessFlag := fs.String("harness", "", "optional harness name")
 	sessionFlag := fs.String("session", "", "caller session_id (resolves default repo scope)")
-	lock := fs.Bool("lock", false, "lock against automated edits")
+	pinned := fs.Bool("pinned", false, "pin into stable prefix and exempt from decay")
 	filePath := fs.String("file", "", "read body from file")
 	fromStdin := fs.Bool("stdin", false, "read body from stdin")
 	jsonOut := fs.Bool("json", false, "output JSON")
@@ -297,7 +312,7 @@ func cmdMemorySet(args []string, cio *IO) error {
 		return err
 	}
 	if len(pos) == 0 {
-		return fmt.Errorf("usage: fleet memory set TARGET [BODY] [--scope S] [--kind K] [--tier T] [--summary S] [--source human|fleet] [--session SID] [--lock] [--file PATH] [--stdin] [--json]")
+		return fmt.Errorf("usage: fleet memory set TARGET [BODY] [--scope S] [--kind K] [--summary S] [--pinned] [--source human|fleet] [--session SID] [--file PATH] [--stdin] [--json]")
 	}
 	body, err := readBodyInput(pos[1:], *filePath, *fromStdin, cio)
 	if err != nil {
@@ -320,15 +335,13 @@ func cmdMemorySet(args []string, cio *IO) error {
 		reason = "agent_set"
 	}
 	payload := map[string]any{
-		"scope":          scope,
-		"key":            key,
-		"kind":           *kind,
-		"tier":           *tier,
-		"summary":        *summary,
-		"body":           body,
-		"source":         source,
-		"reason":         reason,
-		"enqueue_curate": source == "fleet",
+		"scope":   scope,
+		"key":     key,
+		"kind":    *kind,
+		"summary": *summary,
+		"body":    body,
+		"source":  source,
+		"reason":  reason,
 	}
 	if *harnessFlag != "" {
 		payload["harness"] = *harnessFlag
@@ -336,8 +349,8 @@ func cmdMemorySet(args []string, cio *IO) error {
 	if *sessionFlag != "" {
 		payload["session_id"] = *sessionFlag
 	}
-	if *lock {
-		payload["locked"] = true
+	if *pinned {
+		payload["pinned"] = true
 	}
 	var res memory.UpsertResult
 	if err := client.Call(api, http.MethodPost, "/v1/memory", payload, 15*time.Second, nil, &res); err != nil {
@@ -346,7 +359,7 @@ func cmdMemorySet(args []string, cio *IO) error {
 	if *jsonOut {
 		return writeJSONOut(cio.Stdout, res)
 	}
-	cio.printf("%s %s/%s (tier=%s rev=%d)\n", res.Action, res.Item.Scope, res.Item.Key, res.Item.Tier, res.Item.Revision)
+	cio.printf("%s %s/%s (kind=%s pinned=%v rev=%d)\n", res.Action, res.Item.Scope, res.Item.Key, res.Item.Kind, res.Item.Pinned, res.Item.Revision)
 	return nil
 }
 
@@ -354,15 +367,14 @@ func cmdMemoryEdit(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("memory edit", flag.ContinueOnError)
 	scopeFlag := fs.String("scope", "", "memory scope")
 	kindFlag := fs.String("kind", "", "override kind")
-	tierFlag := fs.String("tier", "", "override tier")
 	summaryFlag := fs.String("summary", "", "override summary")
-	lock := fs.Bool("lock", false, "lock entry")
+	pinned := fs.Bool("pinned", false, "pin entry")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet memory edit TARGET [--scope S] [--kind K] [--tier T] [--summary S] [--lock]")
+		return fmt.Errorf("usage: fleet memory edit TARGET [--scope S] [--kind K] [--summary S] [--pinned]")
 	}
 	scope, key, err := parseMemoryTarget(pos[0], *scopeFlag)
 	if err != nil {
@@ -374,10 +386,10 @@ func cmdMemoryEdit(args []string, cio *IO) error {
 	}
 	q := url.Values{"scope": {scope}, "key": {key}}
 	var detail memory.ItemDetail
-	var existingBody, curKind, curTier, curSummary string
+	var existingBody, curKind, curSummary string
 	err = client.Call(api, http.MethodGet, "/v1/memory/item?"+q.Encode(), nil, 15*time.Second, nil, &detail)
 	if err == nil {
-		existingBody, curKind, curTier, curSummary = detail.Item.Body, detail.Item.Kind, detail.Item.Tier, detail.Item.Summary
+		existingBody, curKind, curSummary = detail.Item.Body, detail.Item.Kind, detail.Item.Summary
 	} else {
 		var apiErr *client.APIError
 		if !errors.As(err, &apiErr) || apiErr.StatusCode != 404 {
@@ -412,18 +424,16 @@ func cmdMemoryEdit(args []string, cio *IO) error {
 		return err
 	}
 	payload := map[string]any{
-		"scope":          scope,
-		"key":            key,
-		"kind":           cmp.Or(*kindFlag, curKind, "preference"),
-		"tier":           cmp.Or(*tierFlag, curTier),
-		"summary":        cmp.Or(*summaryFlag, curSummary),
-		"body":           string(edited),
-		"source":         "human",
-		"reason":         "cli_edit",
-		"enqueue_curate": false,
+		"scope":   scope,
+		"key":     key,
+		"kind":    cmp.Or(*kindFlag, curKind, "preference"),
+		"summary": cmp.Or(*summaryFlag, curSummary),
+		"body":    string(edited),
+		"source":  "human",
+		"reason":  "cli_edit",
 	}
-	if *lock {
-		payload["locked"] = true
+	if *pinned {
+		payload["pinned"] = true
 	}
 	var res memory.UpsertResult
 	if err := client.Call(api, http.MethodPost, "/v1/memory", payload, 15*time.Second, nil, &res); err != nil {
@@ -471,56 +481,6 @@ func cmdMemoryRM(args []string, cio *IO) error {
 		return writeJSONOut(cio.Stdout, map[string]any{"removed": true, "scope": scope, "key": key})
 	}
 	cio.printf("removed %s/%s\n", scope, key)
-	return nil
-}
-
-func cmdMemoryPromote(args []string, cio *IO) error {
-	fs := flag.NewFlagSet("memory promote", flag.ContinueOnError)
-	fromScopeFlag := fs.String("scope", "", "source scope")
-	toFlag := fs.String("to", "global", "destination scope or scope/key")
-	tier := fs.String("tier", "always", "destination tier (always|searchable)")
-	summary := fs.String("summary", "", "override summary")
-	lock := fs.Bool("lock", false, "lock destination entry")
-	pos, err := parseFlagsInterspersed(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet memory promote TARGET [--to SCOPE[/KEY]] [--tier always|searchable] [--summary S] [--lock]")
-	}
-	fromScope, fromKey, err := parseMemoryTarget(pos[0], *fromScopeFlag)
-	if err != nil {
-		return err
-	}
-	toScope, toKey := "global", fromKey
-	if *toFlag != "" {
-		if sc, k, ok := strings.Cut(*toFlag, "/"); ok && sc != "" && k != "" {
-			toScope, toKey = sc, k
-		} else if *toFlag == "global" || strings.HasPrefix(*toFlag, "repo:") || strings.HasPrefix(*toFlag, "device:") {
-			toScope = *toFlag
-		} else {
-			toKey = *toFlag
-		}
-	}
-	api, err := client.ResolveAPI("")
-	if err != nil {
-		return err
-	}
-	var resp struct {
-		Memory memory.Item `json:"memory"`
-	}
-	if err := client.Call(api, http.MethodPost, "/v1/memory/promote", map[string]any{
-		"from_scope": fromScope,
-		"from_key":   fromKey,
-		"to_scope":   toScope,
-		"to_key":     toKey,
-		"tier":       *tier,
-		"summary":    *summary,
-		"lock":       *lock,
-	}, 15*time.Second, nil, &resp); err != nil {
-		return err
-	}
-	cio.printf("promoted -> %s/%s (tier=%s rev=%d)\n", resp.Memory.Scope, resp.Memory.Key, resp.Memory.Tier, resp.Memory.Revision)
 	return nil
 }
 
@@ -673,9 +633,30 @@ func cmdMemoryImport(args []string, cio *IO) error {
 		}
 		return nil
 	}
-	cio.printf("scanned %d file(s): +%d created, ~%d updated, %d unchanged, %d protected, %d queued for curation (skipped %d cached)\n",
-		rep.Scanned, rep.Created, rep.Updated, rep.Unchanged, rep.Protected, rep.Queued, rep.Skipped)
+	cio.printf("scanned %d file(s): +%d created, ~%d updated, %d unchanged, %d stale (skipped %d cached)\n",
+		rep.Scanned, rep.Created, rep.Updated, rep.Unchanged, rep.Stale, rep.Skipped)
 	return nil
+}
+
+var memorySubcommands = map[string]func([]string, *IO) error{
+	"ls":        cmdMemoryLS,
+	"search":    cmdMemorySearch,
+	"get":       cmdMemoryGet,
+	"set":       cmdMemorySet,
+	"edit":      cmdMemoryEdit,
+	"rm":        cmdMemoryRM,
+	"link":      cmdMemoryLink,
+	"feedback":  cmdMemoryFeedback,
+	"graph":     cmdMemoryGraph,
+	"history":   cmdMemoryHistory,
+	"revert":    cmdMemoryRevert,
+	"context":   cmdMemoryContext,
+	"import":    cmdMemoryImport,
+	"observe":   cmdMemoryObserve,
+	"reflect":   cmdMemoryReflect,
+	"decay":     cmdMemoryDecay,
+	"reflector": cmdMemoryReflector,
+	"embed":     cmdMemoryEmbed,
 }
 
 func cmdMemory(args []string, cio *IO) error {
@@ -684,40 +665,9 @@ func cmdMemory(args []string, cio *IO) error {
 		return nil
 	}
 	sub, rest := args[0], args[1:]
-	switch sub {
-	case "ls":
-		return cmdMemoryLS(rest, cio)
-	case "search":
-		return cmdMemorySearch(rest, cio)
-	case "get":
-		return cmdMemoryGet(rest, cio)
-	case "set":
-		return cmdMemorySet(rest, cio)
-	case "edit":
-		return cmdMemoryEdit(rest, cio)
-	case "rm":
-		return cmdMemoryRM(rest, cio)
-	case "promote":
-		return cmdMemoryPromote(rest, cio)
-	case "history":
-		return cmdMemoryHistory(rest, cio)
-	case "revert":
-		return cmdMemoryRevert(rest, cio)
-	case "context":
-		return cmdMemoryContext(rest, cio)
-	case "import":
-		return cmdMemoryImport(rest, cio)
-	case "review":
-		return cmdMemoryReview(rest, cio)
-	case "approve":
-		return cmdMemoryResolve(rest, "approve", cio)
-	case "reject":
-		return cmdMemoryResolve(rest, "reject", cio)
-	case "curator":
-		return cmdMemoryCurator(rest, cio)
-	case "embed":
-		return cmdMemoryEmbed(rest, cio)
-	default:
+	fn, ok := memorySubcommands[sub]
+	if !ok {
 		return fmt.Errorf("unknown memory subcommand %q\n\n%s", sub, memoryUsageText())
 	}
+	return fn(rest, cio)
 }

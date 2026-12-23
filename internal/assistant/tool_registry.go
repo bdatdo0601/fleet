@@ -13,15 +13,6 @@ type builtInToolDef struct {
 	SummarizeArgs func(parsed map[string]any) (string, bool)
 }
 
-func summarizeActionListReplayPolicy(rawArgs string) string {
-	if args, err := decodeToolArgs(rawArgs); err == nil {
-		if strings.EqualFold(strArg(args, "action"), "list") {
-			return ReplayPolicySafe
-		}
-	}
-	return ReplayPolicyUnsafe
-}
-
 func summarizeExecToolArgsOpt(parsed map[string]any) (string, bool) {
 	return summarizeExecToolArgs(parsed), true
 }
@@ -86,10 +77,12 @@ var builtInToolDefs = []builtInToolDef{
 	{Name: "report_triage_evidence", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet", DirectOnly: true},
 	{Name: "fleet_system_health", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
 	{Name: "fleet_list_paths", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
-	{Name: "fleet_memory_proposals", ReplayFn: summarizeActionListReplayPolicy, CodeNamespace: "fleet"},
 	{Name: "fleet_memory_search", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
 	{Name: "fleet_memory_get", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
 	{Name: "fleet_memory_set", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet"},
+	{Name: "fleet_memory_link", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet"},
+	{Name: "fleet_memory_feedback", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "fleet"},
+	{Name: "fleet_memory_graph", ReplayPolicy: ReplayPolicySafe, CodeNamespace: "fleet"},
 
 	// Timers
 	{Name: "timer_schedule", ReplayPolicy: ReplayPolicyUnsafe, CodeNamespace: "timer"},

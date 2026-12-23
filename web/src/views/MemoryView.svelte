@@ -1,31 +1,37 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import MemoryContextTab from "../components/memory/MemoryContextTab.svelte";
+  import MemoryActivityTab from "../components/memory/MemoryActivityTab.svelte";
   import MemoryControlStrip from "../components/memory/MemoryControlStrip.svelte";
   import MemoryEntriesTab from "../components/memory/MemoryEntriesTab.svelte";
-  import MemoryHistoryCuratorTab from "../components/memory/MemoryHistoryCuratorTab.svelte";
-  import MemoryProposalsTab from "../components/memory/MemoryProposalsTab.svelte";
-  import MemoryShortTermTab from "../components/memory/MemoryShortTermTab.svelte";
+  import MemoryGraphTab from "../components/memory/MemoryGraphTab.svelte";
+  import MemoryObservationsTab from "../components/memory/MemoryObservationsTab.svelte";
   import { openNewMemoryModal } from "../components/memory/NewMemoryModal.svelte";
   import SubTabs from "../components/ui/SubTabs.svelte";
   import { type AbortScope, createAbortScope } from "../lib/api";
   import {
-    type CuratorReport,
-    type CuratorStatus,
-    fetchCuratorStatus,
+    type DecayConfig,
+    fetchDecayConfig,
+    fetchMemoryActivity,
     fetchMemoryContext,
     fetchMemoryEntries,
-    fetchMemoryHistory,
-    fetchMemoryProposals,
+    fetchMemoryGraph,
+    fetchMemoryJobs,
+    fetchMemoryObservations,
     fetchMemoryScopes,
+    fetchReflectorStatus,
     type MemoryContextResponse,
     type MemoryEntry,
-    type MemoryProposal,
+    type MemoryJob,
+    type MemoryObservation,
     type MemoryRevision,
+    type MemorySubgraph,
     type MemoryTab,
     persistedMem,
+    type ReflectorStatus,
+    type ReflectReport,
+    type ScopeObservationStats,
   } from "../lib/memory";
-  import { fetchMemoryExtractions, fetchMemoryPolicy, type MemoryPolicy } from "../lib/memoryV2";
+  import { fetchMemoryPolicy, type MemoryPolicy } from "../lib/memoryV2";
   import { reconcileKeyedArray, reconcileValue } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
@@ -42,25 +48,44 @@
   let tab = $state<MemoryTab>(persistedMem.tab);
   let scopes = $state<string[]>(["global", "assistant"]);
   let policy = $state<MemoryPolicy>({ enabled: true, agent_read_enabled: true });
-  let pendingExtractions = $state(0);
 
   let searchQ = $state(persistedMem.q);
   let scopeFilter = $state(persistedMem.scope);
   let kindFilter = $state(persistedMem.kind);
-  let tierFilter = $state(persistedMem.tier);
+  let pinnedOnly = $state(persistedMem.pinnedOnly);
   let statusFilter = $state(persistedMem.status);
   let entries = $state<MemoryEntry[]>([]);
   let entriesLoadedOnce = $state(false);
   let entriesLoading = $state(false);
   let entriesError = $state("");
 
-  let propViewMode = $state<"board" | "list">(persistedMem.propViewMode);
-  let propStatus = $state(persistedMem.propStatus);
-  let proposals = $state<MemoryProposal[]>([]);
-  let selectedPropIds = $state<Array<string | number>>(persistedMem.selectedProps);
-  let proposalsLoadedOnce = $state(false);
-  let proposalsLoading = $state(false);
-  let proposalsError = $state("");
+  let graphScope = $state("");
+  let graphKind = $state("");
+  let graphRel = $state("");
+  let graphIncludeDormant = $state(true);
+  let graphData = $state<MemorySubgraph | null>(null);
+  let graphLoading = $state(false);
+  let graphError = $state("");
+
+  let obsSource = $state("");
+  let obsScope = $state("");
+  let obsUnreflectedOnly = $state(false);
+  let obsSearchQ = $state("");
+  let observations = $state<MemoryObservation[]>([]);
+  let unreflectedScopes = $state<ScopeObservationStats[]>([]);
+  let failedJobs = $state<MemoryJob[]>([]);
+  let obsLoading = $state(false);
+  let obsError = $state("");
+
+  let revisions = $state<MemoryRevision[]>([]);
+  let activityLoadedOnce = $state(false);
+  let activityLoading = $state(false);
+  let activityError = $state("");
+  let reflectorStatus = $state<ReflectorStatus | null>(null);
+  let reflectorLoading = $state(false);
+  let reflectorError = $state("");
+  let reflectReports = $state<ReflectReport[] | null>(persistedMem.reflectReports);
+  let decayConfig = $state<DecayConfig | null>(null);
 
   let ctxMode = $state<"coding" | "assistant">("assistant");
   let ctxChannel = $state("general");
@@ -69,43 +94,52 @@
   let ctxResult = $state<MemoryContextResponse | null>(null);
   let ctxLoading = $state(false);
 
-  let revisions = $state<MemoryRevision[]>([]);
-  let historyLoadedOnce = $state(false);
-  let historyLoading = $state(false);
-  let historyError = $state("");
-
-  let curatorStatus = $state<CuratorStatus | null>(null);
-  let curatorLoadedOnce = $state(false);
-  let curatorLoading = $state(false);
-  let curatorError = $state("");
-  let curatorReports = $state<CuratorReport[] | null>(persistedMem.curatorReports);
-
   const effectiveSubRoute = $derived(
-    (subRoute || appStore.subRoute || "").trim().replace(/^memory(?:\/|$)/, "")
+    (subRoute || appStore.subRoute || "").trim().replace(/^memory(?:\/|$)/, ""),
   );
 
   const ovMem = $derived(appStore.overview?.memory ?? null);
-  const activeCount = $derived(Number(ovMem?.active ?? entries.filter((e) => e.status === "active").length));
-  const suppressedCount = $derived(entries.filter((e) => e.status === "suppressed").length);
-  const pendingCount = $derived(Number(ovMem?.pending_proposals ?? 0));
+
+  const activeCount = $derived(
+    Number(ovMem?.active ?? entries.filter((e) => e.status === "active").length),
+  );
+
+  const dormantCount = $derived(
+    Number(ovMem?.dormant ?? entries.filter((e) => e.status === "dormant").length),
+  );
+
+  const pinnedCount = $derived(
+    Number(ovMem?.pinned_count ?? entries.filter((e) => Boolean(e.pinned)).length),
+  );
+
+  const edgeCount = $derived(Number(ovMem?.edge_count ?? graphData?.edges.length ?? 0));
+
+  const unreflectedCount = $derived(
+    Number(
+      ovMem?.unreflected_observations ??
+        unreflectedScopes.reduce((acc, s) => acc + (s.count || 0), 0),
+    ),
+  );
+
+  const contradictionCount = $derived(
+    Number(ovMem?.contradiction_count ?? graphData?.contradictions.length ?? 0),
+  );
+
   const repoChoices = $derived(scopes.filter((s) => s.startsWith("repo:")).map((s) => s.slice(5)));
 
   function syncPersisted() {
     persistedMem.tab = tab;
-    persistedMem.propViewMode = propViewMode;
     persistedMem.q = searchQ;
     persistedMem.scope = scopeFilter;
     persistedMem.kind = kindFilter;
-    persistedMem.tier = tierFilter;
+    persistedMem.pinnedOnly = pinnedOnly;
     persistedMem.status = statusFilter;
-    persistedMem.propStatus = propStatus;
-    persistedMem.selectedProps = selectedPropIds;
     persistedMem.ctxRepo = ctxRepo;
     persistedMem.ctxDevice = ctxDevice;
-    persistedMem.curatorReports = curatorReports;
+    persistedMem.reflectReports = reflectReports;
   }
 
-  const seqs = { scopes: 0, entries: 0, proposals: 0, context: 0, history: 0, curator: 0 };
+  const seqs = { scopes: 0, entries: 0, graph: 0, obs: 0, activity: 0, context: 0 };
   const manualScopes = new Map<string, AbortScope>();
 
   function nextSignal(key: string, base?: AbortSignal) {
@@ -128,10 +162,9 @@
     const seq = ++seqs.scopes;
 
     try {
-      const [nextScopes, nextPolicy, extRes] = await Promise.all([
+      const [nextScopes, nextPolicy] = await Promise.all([
         fetchMemoryScopes(signal),
         fetchMemoryPolicy(signal).catch(() => policy),
-        fetchMemoryExtractions("", signal).catch(() => ({ extractions: [], pending: pendingExtractions })),
       ]);
 
       if (signal?.aborted || seq !== seqs.scopes) {
@@ -140,7 +173,6 @@
 
       scopes = reconcileValue(scopes, nextScopes);
       policy = reconcileValue(policy, nextPolicy);
-      pendingExtractions = extRes.pending;
 
       return true;
     } catch {
@@ -155,8 +187,15 @@
 
     try {
       const next = await fetchMemoryEntries(
-        { q: searchQ, scope: scopeFilter, kind: kindFilter, tier: tierFilter, status: statusFilter, limit: persistedMem.limit },
-        signal
+        {
+          q: searchQ,
+          scope: scopeFilter,
+          kind: kindFilter,
+          pinnedOnly,
+          status: statusFilter,
+          limit: 200,
+        },
+        signal,
       );
 
       if (!signal?.aborted && seq === seqs.entries) {
@@ -176,29 +215,121 @@
     }
   }
 
-  async function loadProposals(signal?: AbortSignal) {
-    const seq = ++seqs.proposals;
-    proposalsLoading = !proposalsLoadedOnce;
-    proposalsError = "";
+  async function loadGraph(signal?: AbortSignal) {
+    const seq = ++seqs.graph;
+    graphLoading = !graphData;
+    graphError = "";
 
     try {
-      const next = await fetchMemoryProposals(propViewMode, propStatus, signal);
+      const next = await fetchMemoryGraph(
+        {
+          scope: graphScope,
+          kind: graphKind,
+          rel: graphRel,
+          includeDormant: graphIncludeDormant,
+          limit: 120,
+        },
+        signal,
+      );
 
-      if (!signal?.aborted && seq === seqs.proposals) {
-        proposals = reconcileKeyedArray(proposals, next, (p) => p.id);
-        proposalsLoadedOnce = true;
+      if (!signal?.aborted && seq === seqs.graph) {
+        graphData = reconcileValue(graphData, next);
       }
     } catch (err) {
       const aborted = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
 
-      if (!aborted && seq === seqs.proposals) {
-        proposalsError = err instanceof Error ? err.message : "Failed to load proposals";
+      if (!aborted && seq === seqs.graph) {
+        graphError = err instanceof Error ? err.message : "Failed to load memory graph";
       }
     } finally {
-      if (!signal?.aborted && seq === seqs.proposals) {
-        proposalsLoading = false;
+      if (!signal?.aborted && seq === seqs.graph) {
+        graphLoading = false;
       }
     }
+  }
+
+  function fetchObservationsBundle(signal?: AbortSignal) {
+    const emptyJobs: MemoryJob[] = [];
+
+    return Promise.all([
+      fetchMemoryObservations(
+        {
+          scope: obsScope,
+          sourceKind: obsSource,
+          unreflected: obsUnreflectedOnly ? true : undefined,
+          q: obsSearchQ,
+          limit: 60,
+        },
+        signal,
+      ),
+      fetchMemoryJobs("failed", 20, signal).catch(() => ({ jobs: emptyJobs })),
+      fetchReflectorStatus(signal).catch(() => reflectorStatus),
+    ]);
+  }
+
+  async function loadObservations(signal?: AbortSignal) {
+    const seq = ++seqs.obs;
+    obsLoading = observations.length === 0;
+    obsError = "";
+
+    try {
+      const [obsRes, jobsRes, refSt] = await fetchObservationsBundle(signal);
+
+      if (signal?.aborted || seq !== seqs.obs) {
+        return;
+      }
+
+      observations = reconcileKeyedArray(observations, obsRes.observations || [], (o) => o.id);
+      unreflectedScopes = reconcileValue(unreflectedScopes, obsRes.unreflected || []);
+      failedJobs = reconcileKeyedArray(failedJobs, jobsRes.jobs || [], (j) => j.id);
+      reflectorStatus = reconcileValue(reflectorStatus, refSt);
+    } catch (err) {
+      if (!signal?.aborted && seq === seqs.obs) {
+        obsError = err instanceof Error ? err.message : "Failed to load observations";
+      }
+    } finally {
+      if (!signal?.aborted && seq === seqs.obs) {
+        obsLoading = false;
+      }
+    }
+  }
+
+  async function loadActivity(signal?: AbortSignal) {
+    const seq = ++seqs.activity;
+    activityLoading = !activityLoadedOnce;
+    reflectorLoading = !reflectorStatus;
+    activityError = "";
+    reflectorError = "";
+
+    const [actRes, refRes, decRes] = await Promise.allSettled([
+      fetchMemoryActivity(60, signal),
+      fetchReflectorStatus(signal),
+      fetchDecayConfig(signal),
+    ]);
+
+    if (signal?.aborted || seq !== seqs.activity) {
+      return;
+    }
+
+    if (actRes.status === "fulfilled") {
+      revisions = reconcileKeyedArray(revisions, actRes.value, (r) => `${r.scope}/${r.key}:${r.revision}`);
+      activityLoadedOnce = true;
+    } else {
+      activityError = actRes.reason instanceof Error ? actRes.reason.message : "Failed to load activity";
+    }
+
+    if (refRes.status === "fulfilled") {
+      reflectorStatus = reconcileValue(reflectorStatus, refRes.value);
+    } else {
+      reflectorError = refRes.reason instanceof Error ? refRes.reason.message : "Failed to load reflector";
+    }
+
+    if (decRes.status === "fulfilled") {
+      decayConfig = reconcileValue(decayConfig, decRes.value);
+    }
+
+    activityLoading = false;
+    reflectorLoading = false;
   }
 
   async function loadContext(signal?: AbortSignal) {
@@ -206,10 +337,15 @@
     ctxLoading = true;
 
     try {
-      const res = await fetchMemoryContext(ctxRepo.trim(), ctxDevice.trim(), signal, {
-        mode: ctxMode,
-        channel: ctxChannel.trim() || "general",
-      });
+      const res = await fetchMemoryContext(
+        {
+          mode: ctxMode,
+          channel: ctxChannel.trim() || "general",
+          repo: ctxRepo.trim(),
+          device: ctxDevice.trim(),
+        },
+        signal,
+      );
 
       if (!signal?.aborted && seq === seqs.context) {
         ctxResult = reconcileValue(ctxResult, res);
@@ -227,66 +363,14 @@
     }
   }
 
-  async function loadHistory(signal?: AbortSignal) {
-    const seq = ++seqs.history;
-    historyLoading = !historyLoadedOnce;
-    historyError = "";
-
-    try {
-      const next = await fetchMemoryHistory(signal);
-
-      if (!signal?.aborted && seq === seqs.history) {
-        revisions = reconcileKeyedArray(revisions, next, (r) => `${r.scope}/${r.key}:${r.revision}`);
-        historyLoadedOnce = true;
-      }
-    } catch (err) {
-      const aborted = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
-
-      if (!aborted && seq === seqs.history) {
-        historyError = err instanceof Error ? err.message : "Failed to load history";
-      }
-    } finally {
-      if (!signal?.aborted && seq === seqs.history) {
-        historyLoading = false;
-      }
-    }
-  }
-
-  async function loadCurator(signal?: AbortSignal) {
-    const seq = ++seqs.curator;
-    curatorLoading = !curatorLoadedOnce;
-    curatorError = "";
-
-    try {
-      const st = await fetchCuratorStatus(signal);
-
-      if (!signal?.aborted && seq === seqs.curator) {
-        curatorStatus = reconcileValue(curatorStatus, st);
-        curatorLoadedOnce = true;
-      }
-    } catch (err) {
-      const aborted = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
-
-      if (!aborted && seq === seqs.curator) {
-        curatorError = err instanceof Error ? err.message : "Failed to load curator status";
-      }
-    } finally {
-      if (!signal?.aborted && seq === seqs.curator) {
-        curatorLoading = false;
-      }
-    }
-  }
-
   async function loadActiveTab(activeTab: MemoryTab, signal?: AbortSignal) {
-    if (activeTab === "proposals") {
-      await loadProposals(signal);
-    } else if (activeTab === "context") {
-      await loadContext(signal);
-    } else if (activeTab === "history") {
-      await loadHistory(signal);
-    } else if (activeTab === "curator") {
-      await loadCurator(signal);
-    } else if (activeTab === "entries") {
+    if (activeTab === "graph") {
+      await loadGraph(signal);
+    } else if (activeTab === "observations") {
+      await loadObservations(signal);
+    } else if (activeTab === "activity") {
+      await loadActivity(signal);
+    } else {
       await loadEntries(signal);
     }
   }
@@ -304,8 +388,12 @@
     const sr = effectiveSubRoute;
     const callerName = appStore.caller?.name;
 
-    if (sr === "entries" || sr === "shortterm" || sr === "proposals" || sr === "context" || sr === "history" || sr === "curator") {
+    if (sr === "entries" || sr === "graph" || sr === "observations" || sr === "activity") {
       tab = sr;
+    } else if (sr === "history" || sr === "curator" || sr === "context") {
+      tab = "activity";
+    } else if (sr === "shortterm") {
+      tab = "observations";
     }
 
     untrack(() => {
@@ -350,43 +438,49 @@
   }
 
   const memoryTabs = $derived<Array<{ id: MemoryTab; label: string }>>([
-    { id: "entries", label: "Entries" },
-    { id: "shortterm", label: `Short-Term (${pendingExtractions})` },
-    { id: "proposals", label: `Proposals (${pendingCount})` },
-    { id: "context", label: "Context Preview" },
-    { id: "history", label: "Audit History" },
-    { id: "curator", label: "Curator" },
+    { id: "entries", label: "Memories" },
+    { id: "graph", label: contradictionCount > 0 ? `Graph (${contradictionCount})` : "Graph" },
+    { id: "observations", label: `Observations (${unreflectedCount})` },
+    { id: "activity", label: "Activity & Engine" },
   ]);
 
   const memoryTabHash = $derived<Record<MemoryTab, string>>({
     entries: hashPrefix,
-    shortterm: `${hashPrefix}/shortterm`,
-    proposals: `${hashPrefix}/proposals`,
-    context: `${hashPrefix}/context`,
-    history: `${hashPrefix}/history`,
-    curator: `${hashPrefix}/curator`,
+    graph: `${hashPrefix}/graph`,
+    observations: `${hashPrefix}/observations`,
+    activity: `${hashPrefix}/activity`,
   });
 </script>
 
 {#if !embedded}
   <div class="mb-3">
-    <h1 class="fn-heading m-0 text-[20px] font-bold">Unified Memory</h1>
-    <p class="mt-0.5 mb-0 text-text-soft text-[13px]">Shared long-term memory, compaction queue, and transcript recall</p>
+    <h1 class="fn-heading m-0 text-[20px] font-bold">Memory Graph</h1>
+    <p class="mt-0.5 mb-0 text-text-soft text-[13px]">
+      Fluid cross-harness knowledge graph, observational memory, and activation decay
+    </p>
   </div>
 {/if}
 
 <MemoryControlStrip
   {policy}
   {activeCount}
-  {suppressedCount}
-  {pendingExtractions}
-  pendingProposals={pendingCount}
+  {dormantCount}
+  {pinnedCount}
+  {edgeCount}
+  {unreflectedCount}
+  {contradictionCount}
   onPolicyChange={(next) => { policy = next; }}
   onNewMemory={() => openNewMemoryModal(scopes, refreshCurrentTab, scopeFilter || "global")}
   onRefresh={refreshCurrentTab}
 />
 
-<SubTabs tabs={memoryTabs} active={tab} ariaLabel="Memory views" className="mb-4" onSelect={(id) => switchTab(id, memoryTabHash[id])} />
+<SubTabs
+  tabs={memoryTabs}
+  active={tab}
+  ariaLabel="Memory views"
+  className="mb-4"
+  onSelect={(id) => switchTab(id, memoryTabHash[id])}
+/>
 
 {#if tab === "entries"}
   <MemoryEntriesTab
@@ -397,28 +491,50 @@
     bind:searchQ
     bind:scopeFilter
     bind:kindFilter
-    bind:tierFilter
+    bind:pinnedOnly
     bind:statusFilter
     onSearch={() => { syncPersisted(); void loadEntries(nextSignal("entries", ctx?.signal ?? appStore.currentSignal)); }}
     onRefresh={refreshCurrentTab}
   />
-{:else if tab === "shortterm"}
-  <MemoryShortTermTab onPendingChange={(n) => { pendingExtractions = n; }} onRefresh={refreshCurrentTab} />
-{:else if tab === "proposals"}
-  <MemoryProposalsTab
-    {proposals}
-    {proposalsLoading}
-    {proposalsError}
-    {propViewMode}
-    bind:propStatus
-    bind:selectedPropIds
-    onViewModeChange={(next) => { propViewMode = next; syncPersisted(); void loadProposals(nextSignal("proposals", ctx?.signal ?? appStore.currentSignal)); }}
-    onStatusChange={() => { selectedPropIds = []; syncPersisted(); void loadProposals(nextSignal("proposals", ctx?.signal ?? appStore.currentSignal)); }}
-    onSelectionChange={(ids) => { selectedPropIds = ids; syncPersisted(); }}
+{:else if tab === "graph"}
+  <MemoryGraphTab
+    {scopes}
+    graph={graphData}
+    loading={graphLoading}
+    error={graphError}
+    bind:scopeFilter={graphScope}
+    bind:kindFilter={graphKind}
+    bind:relFilter={graphRel}
+    bind:includeDormant={graphIncludeDormant}
+    onFilterChange={() => void loadGraph(nextSignal("graph", ctx?.signal ?? appStore.currentSignal))}
     onRefresh={refreshCurrentTab}
   />
-{:else if tab === "context"}
-  <MemoryContextTab
+{:else if tab === "observations"}
+  <MemoryObservationsTab
+    {scopes}
+    {observations}
+    {unreflectedScopes}
+    {failedJobs}
+    reflectTokenThreshold={reflectorStatus?.reflect_token_threshold || 6000}
+    loading={obsLoading}
+    error={obsError}
+    bind:sourceFilter={obsSource}
+    bind:scopeFilter={obsScope}
+    bind:unreflectedOnly={obsUnreflectedOnly}
+    bind:searchQ={obsSearchQ}
+    onFilterChange={() => void loadObservations(nextSignal("obs", ctx?.signal ?? appStore.currentSignal))}
+    onRefresh={refreshCurrentTab}
+  />
+{:else}
+  <MemoryActivityTab
+    {revisions}
+    {activityLoading}
+    {activityError}
+    {reflectorStatus}
+    {reflectorLoading}
+    {reflectorError}
+    {reflectReports}
+    {decayConfig}
     {repoChoices}
     bind:ctxMode
     bind:ctxChannel
@@ -426,20 +542,8 @@
     bind:ctxDevice
     {ctxResult}
     {ctxLoading}
-    onPreview={() => void loadContext(nextSignal("context", ctx?.signal ?? appStore.currentSignal))}
-  />
-{:else}
-  <MemoryHistoryCuratorTab
-    tab={tab === "curator" ? "curator" : "history"}
-    {revisions}
-    {historyLoading}
-    {historyError}
-    {curatorStatus}
-    {curatorLoading}
-    {curatorError}
-    {curatorReports}
+    onPreviewContext={() => void loadContext(nextSignal("context", ctx?.signal ?? appStore.currentSignal))}
     onRefresh={refreshCurrentTab}
-    onReloadCurator={() => loadCurator(nextSignal("curator", ctx?.signal ?? appStore.currentSignal))}
-    onReportsChange={(reports) => { curatorReports = reports; syncPersisted(); }}
+    onReportsChange={(reports) => { reflectReports = reports; syncPersisted(); }}
   />
 {/if}

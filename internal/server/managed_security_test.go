@@ -157,56 +157,39 @@ func TestManagedSessionReadIsolationAndWatches(t *testing.T) {
 	}
 }
 
-func TestManagedMemoryIntegrityGuards(t *testing.T) {
+func TestManagedMemoryFluidWritesAndPinnedSyncSafety(t *testing.T) {
 	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 
-	// Admin seeds protected items in the managed device's own scope.
-	lock := true
+	pin := true
 	for _, p := range []memory.UpsertParams{
-		{Scope: "device:office", Key: "locked-rule", Kind: "feedback", Tier: "searchable", Body: "locked body", Locked: &lock},
-		{Scope: "device:office", Key: "human-rule", Kind: "feedback", Tier: "searchable", Body: "human body", Source: "human"},
-		{Scope: "device:office", Key: "always-rule", Kind: "feedback", Tier: "always", Body: "always body"},
-		{Scope: "device:office", Key: "plain-note", Kind: "feedback", Tier: "searchable", Body: "plain body"},
+		{Scope: "device:office", Key: "pinned-rule", Kind: "constraint", Body: "pinned body", Pinned: &pin},
+		{Scope: "device:office", Key: "plain-note", Kind: "project", Body: "plain body"},
 	} {
 		callExpect(t, srv.URL, http.MethodPost, "/v1/memory", p, "")
 	}
 
 	f.IdentifyOverride = func(string) *registry.Device { return office }
-	for _, key := range []string{"locked-rule", "human-rule", "always-rule"} {
-		callExpect(t, srv.URL, http.MethodPost, "/v1/memory", map[string]any{
-			"scope": "device:office", "key": key, "kind": "feedback", "body": "tampered",
-		}, "403")
-		callExpect(t, srv.URL, http.MethodDelete, "/v1/memory/item?scope=device:office&key="+key, nil, "403")
-		det, err := f.Memory.Get("device:office", key, false)
-		if err != nil || det.Item.Body == "tampered" || det.Item.Status == "archived" {
-			t.Fatalf("%s must remain unchanged and active, got %+v err=%v", key, det.Item, err)
-		}
-	}
-	// Unprotected own-device items stay writable and deletable.
+	// Fluid v3: managed devices write freely across all scopes including global and own device.
 	callExpect(t, srv.URL, http.MethodPost, "/v1/memory", map[string]any{
-		"scope": "device:office", "key": "plain-note", "kind": "feedback", "body": "edited by office",
+		"scope": "global", "key": "fluid-global", "kind": "preference", "body": "written from office",
+	}, "")
+	callExpect(t, srv.URL, http.MethodPost, "/v1/memory", map[string]any{
+		"scope": "device:office", "key": "plain-note", "kind": "project", "body": "edited by office",
 	}, "")
 	callExpect(t, srv.URL, http.MethodDelete, "/v1/memory/item?scope=device:office&key=plain-note", nil, "")
 
-	// Backup sync cannot overwrite a protected item (skipped, not failed).
+	// Backup sync skips pinned items without overwriting them.
 	var syncRes memory.SyncBatchResult
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/sync", map[string]any{
-		"items": []map[string]any{{"scope": "device:office", "key": "always-rule", "kind": "feedback", "body": "backup overwrite"}},
-	}, 5*time.Second, nil, &syncRes); err != nil || syncRes.Protected != 1 {
-		t.Fatalf("expected protected sync skip, got %+v err=%v", syncRes, err)
+		"items": []map[string]any{{"scope": "device:office", "key": "pinned-rule", "kind": "constraint", "body": "backup overwrite"}},
+	}, 5*time.Second, nil, &syncRes); err != nil || syncRes.Unchanged != 1 {
+		t.Fatalf("expected pinned sync skip (unchanged=1), got %+v err=%v", syncRes, err)
 	}
-	if det, err := f.Memory.Get("device:office", "always-rule", false); err != nil || det.Item.Body != "always body" {
-		t.Fatalf("always-rule must remain unchanged, got %+v err=%v", det.Item, err)
+	if det, err := f.Memory.Get("device:office", "pinned-rule", false); err != nil || det.Item.Body != "pinned body" {
+		t.Fatalf("pinned-rule must remain unchanged by backup sync, got %+v err=%v", det.Item, err)
 	}
-
-	// Admin keeps full control over protected items.
-	f.IdentifyOverride = nil
-	callExpect(t, srv.URL, http.MethodPost, "/v1/memory", map[string]any{
-		"scope": "device:office", "key": "always-rule", "kind": "feedback", "tier": "always", "body": "admin edit",
-	}, "")
-	callExpect(t, srv.URL, http.MethodDelete, "/v1/memory/item?scope=device:office&key=locked-rule", nil, "")
 }
 
 func TestManagedAssistantWakeCarriesOriginTrust(t *testing.T) {
@@ -365,13 +348,7 @@ func TestManagedOverviewUsageAndUniform404Isolation(t *testing.T) {
 		}
 	}
 	if _, err := f.Memory.Upsert(memory.UpsertParams{
-		Scope: "device:laptop", Key: "secret-note", Kind: "feedback", Body: "secret", EnqueueCurate: new(false),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.Memory.CreateProposal(memory.ProposalParams{
-		Action: "promote_global", TargetScope: "global", TargetKey: "prop-1",
-		Kind: "feedback", Tier: "always", Summary: "one", Body: "proposal body", Reason: "test",
+		Scope: "device:laptop", Key: "secret-note", Kind: "constraint", Body: "secret",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +375,7 @@ func TestManagedOverviewUsageAndUniform404Isolation(t *testing.T) {
 		t.Fatalf("managed overview usage must scope to own device, got %v", ovUsage)
 	}
 	memMap, _ := managedOv["memory"].(map[string]any)
-	if memMap["active"] != float64(0) || memMap["pending_proposals"] != float64(0) {
+	if memMap["active"] != float64(0) {
 		t.Fatalf("managed overview must strip fleet-wide memory counts, got %v", memMap)
 	}
 	if scopes, _ := memMap["scopes"].([]any); len(scopes) != 0 {

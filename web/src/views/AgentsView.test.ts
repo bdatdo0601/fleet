@@ -425,11 +425,12 @@ describe('MemoryView integration', () => {
   it('renders memory entries, filters by scope and search, creates an entry, and edits then archives it', async () => {
     let entries = [
       {
+        id: 1,
         scope: 'global',
         key: 'coding-style',
         kind: 'preference',
-        tier: 'always',
         status: 'active',
+        pinned: false,
         summary: 'Use concise technical prose',
         body: 'Keep responses under 20 words per sentence.',
         source: 'human',
@@ -437,14 +438,15 @@ describe('MemoryView integration', () => {
         updated_at: '2026-12-09T04:00:00Z',
       },
       {
+        id: 2,
         scope: 'repo:fleet',
         key: 'test-runner',
         kind: 'project',
-        tier: 'searchable',
         status: 'active',
+        pinned: false,
         summary: 'Run vitest in web directory',
         body: 'Use ./node_modules/.bin/vitest run inside web/.',
-        source: 'curator',
+        source: 'reflector',
         revision: 2,
         updated_at: '2026-12-09T04:30:00Z',
       },
@@ -511,7 +513,7 @@ describe('MemoryView integration', () => {
     const searchInput = screen.getByRole('searchbox', { name: 'Search memories' });
     await fireEvent.input(searchInput, { target: { value: 'nonexistent' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
-    await screen.findByText('No memory entries match the current filter.');
+    await screen.findByText('No memory nodes match the current filter.');
 
     await fireEvent.input(searchInput, { target: { value: 'vitest' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
@@ -526,11 +528,12 @@ describe('MemoryView integration', () => {
     expect(within(newDialog).getByText('New Memory Entry')).toBeTruthy();
 
     const createdEntry = {
+      id: 3,
       scope: 'global',
       key: 'lint-check',
-      kind: 'reference',
-      tier: 'searchable',
+      kind: 'project',
       status: 'active',
+      pinned: false,
       summary: 'Run biome and oxlint',
       body: 'Verify lint checks before merge.',
       source: 'human',
@@ -549,10 +552,7 @@ describe('MemoryView integration', () => {
       target: { value: 'lint-check' },
     });
     await fireEvent.change(within(newDialog).getByLabelText('Kind'), {
-      target: { value: 'reference' },
-    });
-    await fireEvent.change(within(newDialog).getByLabelText('Tier'), {
-      target: { value: 'searchable' },
+      target: { value: 'project' },
     });
     await fireEvent.input(within(newDialog).getByLabelText('Summary'), {
       target: { value: 'Run biome and oxlint' },
@@ -565,14 +565,13 @@ describe('MemoryView integration', () => {
     expect(await createPromise).toEqual({
       scope: 'global',
       key: 'lint-check',
-      kind: 'reference',
-      tier: 'searchable',
+      kind: 'project',
+      valid_until: '',
       summary: 'Run biome and oxlint',
       body: 'Verify lint checks before merge.',
       source: 'human',
-      locked: false,
+      pinned: false,
       reason: 'web_create',
-      enqueue_curate: false,
     });
 
     await screen.findByText('created global/lint-check');
@@ -598,139 +597,90 @@ describe('MemoryView integration', () => {
     await fireEvent.input(within(detailDialog).getByLabelText('Summary'), {
       target: { value: 'Use ASD-STE100 simplified English' },
     });
-    await fireEvent.input(within(detailDialog).getByLabelText('Edit Reason'), {
-      target: { value: 'clarified rule' },
-    });
     await fireEvent.click(within(detailDialog).getByRole('button', { name: 'Save Changes' }));
 
     expect(await updatePromise).toEqual({
       scope: 'global',
       key: 'coding-style',
       kind: 'preference',
-      tier: 'always',
+      valid_until: '',
       status: 'active',
       summary: 'Use ASD-STE100 simplified English',
       body: 'Keep responses under 20 words per sentence.',
       source: 'human',
-      locked: false,
+      pinned: false,
       expected_revision: 1,
-      reason: 'clarified rule',
-      enqueue_curate: false,
+      reason: 'web_edit',
     });
 
-    await screen.findByText('updated global/coding-style (rev 2)');
+    await screen.findByText('updated global/coding-style');
 
+    await fireEvent.click(screen.getByText('coding-style'));
+    const reopenDialog = await screen.findByRole('dialog');
     entries = entries.filter((item) => item.key !== 'coding-style');
     const archivePromise = mockMethodJson('delete', '/v1/memory/item', { ok: true });
 
-    await fireEvent.click(within(detailDialog).getByRole('button', { name: 'Archive (Opt-out)' }));
+    await fireEvent.click(within(reopenDialog).getByRole('button', { name: 'Archive' }));
     const confirmDialog = await screen.findByRole('dialog');
-    await fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Archive' }));
+    const archiveBtns = within(confirmDialog).getAllByRole('button', { name: 'Archive' });
+    await fireEvent.click(archiveBtns[archiveBtns.length - 1]);
 
     expect(await archivePromise).toEqual({});
     await screen.findByText('Archived global/coding-style');
   });
 
-  it('approves and rejects pending proposals and triggers a curator run', async () => {
-    const proposals = [
-      {
-        id: 101,
-        target_scope: 'global',
-        target_key: 'prefer-pnpm',
-        action: 'upsert',
-        tier: 'always',
-        status: 'pending',
-        summary: 'Use pnpm for workspace scripts',
-        reason: 'Observed repeated pnpm usage',
-        body: 'Prefer pnpm over npm.',
-        created_at: '2026-12-09T04:10:00Z',
-      },
-      {
-        id: 102,
-        target_scope: 'repo:fleet',
-        target_key: 'stale-flag',
-        action: 'archive',
-        tier: 'searchable',
-        status: 'pending',
-        summary: 'Archive obsolete CLI flag note',
-        reason: 'Flag removed in v2',
-        body: 'Legacy --fast flag.',
-        created_at: '2026-12-09T04:20:00Z',
-      },
-    ];
-
+  it('triggers reflector run from Activity & Engine tab', async () => {
     testServer.use(
       http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
       http.get('/v1/memory/scopes', () => HttpResponse.json({ scopes: ['global', 'repo:fleet'] })),
-      http.get('/v1/memory/proposals', () => HttpResponse.json({ proposals })),
-      http.get('/v1/memory/curator', () =>
+      http.get('/v1/memory/activity', () => HttpResponse.json({ revisions: [] })),
+      http.get('/v1/memory/reflector', () =>
         HttpResponse.json({
           enabled: true,
           configured: true,
           provider: 'openrouter',
           model: 'anthropic/claude-sonnet-4',
-          pending_jobs: 3,
+          pending_jobs: 0,
           failed_jobs: 0,
-          pending_proposals: 2,
           processed_count: 14,
         })
       )
     );
 
-    window.location.hash = '#memory/proposals';
+    window.location.hash = '#memory/activity';
     await appStore.refresh();
 
     render(MemoryView);
     render(ModalHost);
     render(ToastContainer);
 
-    await screen.findByText('#101 global/prefer-pnpm');
-    expect(screen.getByText('#102 repo:fleet/stale-flag')).toBeTruthy();
+    const runBtn = await screen.findByRole('button', { name: 'Run Reflector Now' });
 
-    const approveCard = getCardArticleByText('#101 global/prefer-pnpm');
-    const approvePromise = mockPostJson('/v1/memory/proposals/resolve', { ok: true });
-
-    await fireEvent.click(within(approveCard).getByRole('button', { name: 'Approve' }));
-    expect(await approvePromise).toEqual({ id: 101, decision: 'approve' });
-    await screen.findByText('Proposal #101 approved');
-
-    const rejectCard = getCardArticleByText('#102 repo:fleet/stale-flag');
-    const rejectPromise = mockPostJson('/v1/memory/proposals/resolve', { ok: true });
-
-    await fireEvent.click(within(rejectCard).getByRole('button', { name: 'Reject' }));
-    expect(await rejectPromise).toEqual({ id: 102, decision: 'reject' });
-    await screen.findByText(/Proposal #102 reject/);
-
-    await fireEvent.click(screen.getByRole('tab', { name: 'Curator' }));
-
-    const runBtn = await screen.findByRole('button', { name: 'Run Curator Now' });
-
-    const curatorRunPromise = mockPostJson('/v1/memory/curator/run', {
+    const reflectPromise = mockPostJson('/v1/memory/reflect', {
       reports: [
         {
-          memory_scope: 'global',
-          memory_key: 'prefer-pnpm',
-          action: 'keep',
-          applied: true,
-          reason: 'Verified accurate',
+          scope: 'global',
+          observations_read: 4,
+          nodes_created: 1,
+          nodes_updated: 0,
+          contradictions_found: 0,
         },
       ],
+      status: { enabled: true, configured: true },
     });
 
     await fireEvent.click(runBtn);
 
-    expect(await curatorRunPromise).toEqual({
-      limit: 20,
-      dry_run: false,
-      include_all: false,
+    expect(await reflectPromise).toEqual({
+      scope: '',
+      force: true,
     });
 
-    await screen.findByText('Curator ran on 1 item(s)');
-    expect(screen.getByText('global/prefer-pnpm')).toBeTruthy();
-    expect(screen.getByText('Verified accurate')).toBeTruthy();
+    await screen.findByText('Reflector ran on 1 scope(s)');
+    expect(screen.getByText('global')).toBeTruthy();
   });
 
-  it('preserves session card DOM nodes and open memory proposal details across background refresh', async () => {
+  it('preserves session card DOM nodes across background refresh', async () => {
     let ageSeconds = 10;
     let sessionsLoads = 0;
 
@@ -774,57 +724,6 @@ describe('MemoryView integration', () => {
     await tick();
 
     expect(screen.getByText('steady-agent').closest('article')).toBe(cardBefore);
-
-    cleanup();
-
-    let proposalLoads = 0;
-
-    testServer.use(
-      http.get('/v1/memory/scopes', () => HttpResponse.json({ scopes: ['global'] })),
-      http.get('/v1/memory/proposals', () => {
-        proposalLoads += 1;
-
-        return HttpResponse.json({
-          proposals: [
-            {
-              id: 201,
-              target_scope: 'global',
-              target_key: 'keep-open',
-              action: 'upsert',
-              tier: 'always',
-              status: 'pending',
-              summary: 'Preserve open details state',
-              reason: 'Background refresh check',
-              body: 'Body should stay visible',
-              created_at: '2026-12-09T04:10:00Z',
-            },
-          ],
-        });
-      })
-    );
-
-    window.location.hash = '#memory/proposals';
-    await appStore.refresh();
-
-    render(MemoryView);
-    const summaryEl = await screen.findByText('Proposed Body');
-    const detailsBefore = summaryEl.closest('details');
-    expect(detailsBefore instanceof HTMLDetailsElement).toBe(true);
-
-    if (detailsBefore instanceof HTMLDetailsElement) {
-      detailsBefore.open = true;
-    }
-
-    const prevPropLoads = proposalLoads;
-    await appStore.refresh({ background: true });
-    await waitFor(() => {
-      expect(proposalLoads).toBeGreaterThan(prevPropLoads);
-    });
-    await tick();
-
-    const detailsAfter = screen.getByText('Proposed Body').closest('details');
-    expect(detailsAfter).toBe(detailsBefore);
-    expect(detailsAfter instanceof HTMLDetailsElement && detailsAfter.open).toBe(true);
   });
 
   it('retries failed initial session refresh and surfaces post-load errors in AgentsView and MemoryView', async () => {

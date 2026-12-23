@@ -101,15 +101,15 @@ function appendWorkAlerts(rows: OverviewAlert[], ov: OverviewData) {
     });
   }
 
-  const pendingProposals = ov.memory?.pending_proposals || 0;
+  const contradictions = ov.memory?.contradiction_count || 0;
 
-  if (pendingProposals > 0) {
+  if (contradictions > 0) {
     rows.push({
-      variant: 'info',
-      label: 'Proposals',
-      text: `${pendingProposals} memory curator proposal(s) awaiting review.`,
-      btnLabel: 'Review',
-      hash: '#agent/memory/proposals',
+      variant: 'warn',
+      label: 'Memory',
+      text: `${contradictions} pinned memory contradiction(s) need resolution.`,
+      btnLabel: 'Resolve',
+      hash: '#agent/memory/graph',
     });
   }
 }
@@ -155,28 +155,28 @@ function appendDeviceAlerts(rows: OverviewAlert[], ov: OverviewData) {
   }
 }
 
-function appendCuratorAlerts(rows: OverviewAlert[], ov: OverviewData) {
-  if (ov.curator?.last_error) {
+function appendReflectorAlerts(rows: OverviewAlert[], ov: OverviewData) {
+  if (ov.reflector?.last_error) {
     rows.push({
       variant: 'danger',
-      label: 'Curator',
-      text: `Curator last error: ${ov.curator.last_error}`,
-      btnLabel: 'Open Curator',
-      hash: '#agent/memory/curator',
+      label: 'Reflector',
+      text: `Reflector last error: ${ov.reflector.last_error}`,
+      btnLabel: 'Open Engine',
+      hash: '#agent/memory/activity',
     });
 
     return;
   }
 
-  const failedJobs = ov.curator?.failed_jobs || 0;
+  const failedJobs = ov.reflector?.failed_jobs || 0;
 
   if (failedJobs > 0) {
     rows.push({
       variant: 'warn',
-      label: 'Curator',
-      text: `${failedJobs} memory curation job(s) failed after retries.`,
+      label: 'Reflector',
+      text: `${failedJobs} memory observation/reflection job(s) failed after retries.`,
       btnLabel: 'Inspect',
-      hash: '#agent/memory/curator',
+      hash: '#agent/memory/observations',
     });
   }
 }
@@ -189,7 +189,7 @@ export function buildOverviewAlerts(ov: OverviewData | null | undefined) {
   const rows: OverviewAlert[] = [];
   appendWorkAlerts(rows, ov);
   appendDeviceAlerts(rows, ov);
-  appendCuratorAlerts(rows, ov);
+  appendReflectorAlerts(rows, ov);
 
   return rows;
 }

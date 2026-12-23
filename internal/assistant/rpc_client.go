@@ -544,14 +544,49 @@ func (d *RemoteFleetDeps) MemoryPolicy() (memory.Policy, error) {
 	return out, err
 }
 
-func (d *RemoteFleetDeps) ListMemoryProposals(status string, limit int) (any, error) {
-	var out any
-	return out, d.client.call(context.Background(), "/rpc/v1/deps/ListMemoryProposals", map[string]any{"status": status, "limit": limit}, &out)
+func (d *RemoteFleetDeps) MemoryAddObservation(p memory.ObservationParams) (memory.Observation, bool, error) {
+	var out struct {
+		Observation memory.Observation `json:"observation"`
+		Inserted    bool               `json:"inserted"`
+	}
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryAddObservation", p, &out)
+	return out.Observation, out.Inserted, err
 }
 
-func (d *RemoteFleetDeps) DecideMemoryProposal(id int64, approve bool) (any, error) {
-	var out any
-	return out, d.client.call(context.Background(), "/rpc/v1/deps/DecideMemoryProposal", map[string]any{"id": id, "approve": approve}, &out)
+func (d *RemoteFleetDeps) MemorySyncWikiResource(p memory.WikiResourceParams) (memory.Item, error) {
+	var out memory.Item
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemorySyncWikiResource", p, &out)
+	return out, err
+}
+
+func (d *RemoteFleetDeps) MemoryArchiveMissingWikiResources(wikiID string, presentKeys map[string]bool) (int, error) {
+	var out struct {
+		Archived int `json:"archived"`
+	}
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryArchiveMissingWikiResources", map[string]any{
+		"wiki_id": wikiID, "present_keys": presentKeys,
+	}, &out)
+	return out.Archived, err
+}
+
+func (d *RemoteFleetDeps) MemoryRecordUsage(p memory.UsageParams) (memory.Item, error) {
+	var out memory.Item
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryRecordUsage", p, &out)
+	return out, err
+}
+
+func (d *RemoteFleetDeps) MemoryAddEdge(srcScope, srcKey, rel, dstScope, dstKey, reason string) (memory.EdgeView, error) {
+	var out memory.EdgeView
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryAddEdge", map[string]any{
+		"src_scope": srcScope, "src_key": srcKey, "rel": rel, "dst_scope": dstScope, "dst_key": dstKey, "reason": reason,
+	}, &out)
+	return out, err
+}
+
+func (d *RemoteFleetDeps) MemoryGetGraph(f memory.GraphFilter) (memory.SubgraphResult, error) {
+	var out memory.SubgraphResult
+	err := d.client.call(context.Background(), "/rpc/v1/deps/MemoryGetGraph", f, &out)
+	return out, err
 }
 
 func (d *RemoteFleetDeps) ListEvents(f events.Filter) ([]events.Event, error) {

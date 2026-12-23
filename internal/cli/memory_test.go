@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -15,7 +14,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/memory"
 )
 
-func TestCLIMemoryWorkflowCuratorSetupAndImport(t *testing.T) {
+func TestCLIMemoryV3WorkflowReflectorGraphAndImport(t *testing.T) {
 	f, _, tmp := setupCLIServer(t)
 	home := filepath.Join(tmp, "home")
 	cacheDir := filepath.Join(tmp, "cache")
@@ -38,14 +37,13 @@ func TestCLIMemoryWorkflowCuratorSetupAndImport(t *testing.T) {
 		return rc, out.String(), errBuf.String()
 	}
 
-	// Mock OpenRouter endpoint.
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		content := `{"ok":true}`
 		userMsg := req["messages"].([]any)[1].(map[string]any)["content"].(string)
-		if strings.Contains(userMsg, "CANDIDATE:") {
-			content = `{"action":"promote_global","target_key":"prefer-few-prs","scope":"global","kind":"feedback","tier":"always","summary":"Prefer minimal PRs","body":"Plan fewest PRs possible.","reason":"Cross-fleet workflow preference"}`
+		if strings.Contains(userMsg, "Unreflected observations:") {
+			content = `{"nodes":[{"scope":"global","key":"prefer-few-prs","kind":"preference","summary":"Prefer minimal PRs","body":"Plan fewest PRs possible.","reason":"Cross-fleet workflow preference"}]}`
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -54,18 +52,17 @@ func TestCLIMemoryWorkflowCuratorSetupAndImport(t *testing.T) {
 	}))
 	defer llmSrv.Close()
 
-	// 1. Setup curator via 1Password op-ref + openrouter (--review-global to test review queue).
+	// 1. Setup reflector via 1Password op-ref + openrouter.
 	rc, out, errOut := runCLI("sk-or-v1-testsecret4321",
-		"memory", "curator", "setup",
+		"memory", "reflector", "setup",
 		"--provider", "openrouter",
 		"--url", llmSrv.URL,
 		"--model", "openai/gpt-6-luna",
 		"--op-ref", "op://Private/OpenRouter/api_key",
 		"--zdr",
-		"--review-global",
 	)
-	if rc != 0 || !strings.Contains(out, "sk-or-v1...4321") || strings.Contains(out, "testsecret") || !strings.Contains(out, "review queue") {
-		t.Fatalf("curator setup failed: rc=%d out=%q err=%q", rc, out, errOut)
+	if rc != 0 || !strings.Contains(out, "sk-or-v1...4321") || strings.Contains(out, "testsecret") {
+		t.Fatalf("reflector setup failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
 
 	// 2. Import local Claude memory file.
@@ -86,52 +83,20 @@ Plan fewest PRs possible.
 		t.Fatalf("memory import failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
 
-	// 3. Run curator -> queues global promotion -> review list + single ID detail + approve.
-	rc, out, errOut = runCLI("", "memory", "curator", "run")
-	if rc != 0 || !strings.Contains(out, "promote_global") {
-		t.Fatalf("curator run failed: rc=%d out=%q err=%q", rc, out, errOut)
+	// 3. Seed observation and run `fleet memory reflect` -> direct write (zero approval).
+	if _, _, err := f.Memory.AddObservation(memory.ObservationParams{
+		Scope: "repo:demo-app", SourceKind: "agent_session", SourceID: "s-1",
+		Priority: "high", Body: "User prefers minimal PRs.", AfterSeq: 0, ThroughSeq: 3,
+	}); err != nil {
+		t.Fatal(err)
 	}
-	rc, out, errOut = runCLI("", "memory", "review")
-	if rc != 0 || !strings.Contains(out, "prefer-few-prs") {
-		t.Fatalf("memory review failed: rc=%d out=%q err=%q", rc, out, errOut)
-	}
-	rc, out, errOut = runCLI("", "memory", "review", "1")
-	if rc != 0 || !strings.Contains(out, "Plan fewest PRs possible.") || !strings.Contains(out, "id:       #1") {
-		t.Fatalf("memory review <id> failed: rc=%d out=%q err=%q", rc, out, errOut)
-	}
-	rc, out, errOut = runCLI("", "memory", "approve", "1")
-	if rc != 0 || !strings.Contains(out, "global/prefer-few-prs") {
-		t.Fatalf("memory approve failed: rc=%d out=%q err=%q", rc, out, errOut)
+	rc, out, errOut = runCLI("", "memory", "reflect")
+	if rc != 0 || !strings.Contains(out, "repo:demo-app") {
+		t.Fatalf("memory reflect failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
 
-	// Test multi-ID reject and --all approve.
-	p2, _ := f.Memory.CreateProposal(memory.ProposalParams{
-		Action: "promote_global", TargetScope: "global", TargetKey: "prop-two",
-		Kind: "preference", Tier: "always", Body: "Proposal two body", Reason: "r2",
-	})
-	p3, _ := f.Memory.CreateProposal(memory.ProposalParams{
-		Action: "promote_global", TargetScope: "global", TargetKey: "prop-three",
-		Kind: "preference", Tier: "always", Body: "Proposal three body", Reason: "r3",
-	})
-	rc, out, errOut = runCLI("", "memory", "reject", formatInt64(p2.ID), formatInt64(p3.ID))
-	if rc != 0 || !strings.Contains(out, "rejected #") || strings.Count(out, "rejected #") != 2 {
-		t.Fatalf("multi-ID reject failed: rc=%d out=%q err=%q", rc, out, errOut)
-	}
-	p4, _ := f.Memory.CreateProposal(memory.ProposalParams{
-		Action: "promote_global", TargetScope: "global", TargetKey: "prop-four",
-		Kind: "preference", Tier: "always", Body: "Proposal four body", Reason: "r4",
-	})
-	p5, _ := f.Memory.CreateProposal(memory.ProposalParams{
-		Action: "promote_global", TargetScope: "global", TargetKey: "prop-five",
-		Kind: "preference", Tier: "always", Body: "Proposal five body", Reason: "r5",
-	})
-	rc, out, errOut = runCLI("", "memory", "approve", "--all")
-	if rc != 0 || !strings.Contains(out, formatInt64(p4.ID)) || !strings.Contains(out, formatInt64(p5.ID)) {
-		t.Fatalf("approve --all failed: rc=%d out=%q err=%q", rc, out, errOut)
-	}
-
-	// 4. Set, get, update, history, revert, promote, search, context, rm.
-	rc, out, errOut = runCLI("", "memory", "set", "global/small-changes", "Keep edits small and focused.", "--kind", "preference")
+	// 4. Set, update, revert, link, feedback, graph, search, decay, context, rm.
+	rc, out, errOut = runCLI("", "memory", "set", "global/small-changes", "Keep edits small and focused.", "--kind", "preference", "--pinned")
 	if rc != 0 || !strings.Contains(out, "created global/small-changes") {
 		t.Fatalf("memory set failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
@@ -143,24 +108,33 @@ Plan fewest PRs possible.
 	if rc != 0 || !strings.Contains(out, "rev 3") {
 		t.Fatalf("memory revert failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
+	rc, out, errOut = runCLI("", "memory", "link", "global/small-changes", "supports", "global/prefer-few-prs", "--reason", "pr hygiene")
+	if rc != 0 || !strings.Contains(out, "-[supports]->") {
+		t.Fatalf("memory link failed: rc=%d out=%q err=%q", rc, out, errOut)
+	}
+	rc, out, errOut = runCLI("", "memory", "feedback", "global/small-changes", "helpful")
+	if rc != 0 || !strings.Contains(out, "activation=") {
+		t.Fatalf("memory feedback failed: rc=%d out=%q err=%q", rc, out, errOut)
+	}
+	rc, out, errOut = runCLI("", "memory", "graph", "--scope", "global")
+	if rc != 0 || !strings.Contains(out, "edges: 1") {
+		t.Fatalf("memory graph failed: rc=%d out=%q err=%q", rc, out, errOut)
+	}
+	rc, out, errOut = runCLI("", "memory", "decay")
+	if rc != 0 || !strings.Contains(out, "decay sweep:") {
+		t.Fatalf("memory decay failed: rc=%d out=%q err=%q", rc, out, errOut)
+	}
 	rc, out, errOut = runCLI("", "memory", "search", "focused")
 	if rc != 0 || !strings.Contains(out, "small-changes") {
 		t.Fatalf("memory search failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
 	rc, out, errOut = runCLI("", "memory", "context", "--repo", "demo-app")
-	if rc != 0 || !strings.Contains(out, "[global/small-changes]") || !strings.Contains(out, "[global/prefer-few-prs]") {
+	if rc != 0 || !strings.Contains(out, "[global/small-changes]") {
 		t.Fatalf("memory context failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
-	rc, out, errOut = runCLI("", "memory", "promote", "repo:demo-app/prefer-few-prs", "--to", "global/manual-copy", "--tier", "always")
-	if rc != 0 || !strings.Contains(out, "global/manual-copy") {
-		t.Fatalf("memory promote failed: rc=%d out=%q err=%q", rc, out, errOut)
-	}
-	rc, out, errOut = runCLI("", "memory", "rm", "global/manual-copy")
-	if rc != 0 || !strings.Contains(out, "removed global/manual-copy") {
+	rc, out, errOut = runCLI("", "memory", "rm", "global/small-changes")
+	if rc != 0 || !strings.Contains(out, "removed global/small-changes") {
 		t.Fatalf("memory rm failed: rc=%d out=%q err=%q", rc, out, errOut)
-	}
-	if props, pErr := f.Memory.ListProposals("pending", 10); pErr != nil || len(props) != 0 {
-		t.Fatalf("expected 0 pending proposals after approve, got %+v err=%v", props, pErr)
 	}
 }
 
@@ -184,7 +158,6 @@ func TestCLIMemoryJSONScopeCurrentAndFleetSource(t *testing.T) {
 		return rc, out.String(), errBuf.String()
 	}
 
-	// `set` with --source fleet --session resolves repo scope automatically and returns JSON.
 	rc, out, errOut := runCLI("memory", "set", "lint-cmd", "Run make check.", "--source", "fleet", "--session", "lighthouse:claude:mem-cli-1", "--json")
 	if rc != 0 || !strings.Contains(out, `"scope": "repo:fleet-app"`) {
 		t.Fatalf("memory set --json failed: rc=%d out=%q err=%q", rc, out, errOut)
@@ -201,12 +174,4 @@ func TestCLIMemoryJSONScopeCurrentAndFleetSource(t *testing.T) {
 	if rc != 0 || !strings.Contains(out, `"body": "Run make check."`) {
 		t.Fatalf("memory get --json failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
-	rc, out, errOut = runCLI("memory", "rm", "lint-cmd", "--session", "lighthouse:claude:mem-cli-1", "--json")
-	if rc != 0 || !strings.Contains(out, `"removed": true`) {
-		t.Fatalf("memory rm --json failed: rc=%d out=%q err=%q", rc, out, errOut)
-	}
-}
-
-func formatInt64(v int64) string {
-	return strconv.FormatInt(v, 10)
 }

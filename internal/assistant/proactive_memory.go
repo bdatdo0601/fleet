@@ -26,7 +26,8 @@ type memoryHint struct {
 	Scope   string `json:"scope"`
 	Key     string `json:"key"`
 	Kind    string `json:"kind,omitempty"`
-	Tier    string `json:"tier,omitempty"`
+	Pinned  bool   `json:"pinned,omitempty"`
+	Hop     int    `json:"hop,omitempty"`
 	Summary string `json:"summary,omitempty"`
 	Body    string `json:"body,omitempty"`
 }
@@ -144,7 +145,8 @@ func normalizeMemorySearchHits(raw any) []memoryHint {
 				Scope:   strings.TrimSpace(it.Scope),
 				Key:     strings.TrimSpace(it.Key),
 				Kind:    strings.TrimSpace(it.Kind),
-				Tier:    strings.TrimSpace(it.Tier),
+				Pinned:  it.Pinned,
+				Hop:     it.Hop,
 				Summary: strings.TrimSpace(it.Summary),
 				Body:    strings.TrimSpace(it.Body),
 			})
@@ -160,7 +162,8 @@ func normalizeMemorySearchHits(raw any) []memoryHint {
 				Scope:   strings.TrimSpace(it.Scope),
 				Key:     strings.TrimSpace(it.Key),
 				Kind:    strings.TrimSpace(it.Kind),
-				Tier:    strings.TrimSpace(it.Tier),
+				Pinned:  it.Pinned,
+				Hop:     it.Hop,
 				Summary: strings.TrimSpace(it.Summary),
 				Body:    strings.TrimSpace(it.Body),
 			})
@@ -208,7 +211,8 @@ func memoryHintFromMap(m map[string]any) (memoryHint, bool) {
 		Scope:   strings.TrimSpace(strArg(m, "scope")),
 		Key:     strings.TrimSpace(strArg(m, "key")),
 		Kind:    strings.TrimSpace(strArg(m, "kind")),
-		Tier:    strings.TrimSpace(strArg(m, "tier")),
+		Pinned:  boolArg(m, "pinned"),
+		Hop:     intArg(m, "hop", 0),
 		Summary: strings.TrimSpace(strArg(m, "summary")),
 		Body:    strings.TrimSpace(strArg(m, "body")),
 	}
@@ -247,8 +251,11 @@ func formatMemoryHintLabel(h memoryHint) string {
 	if h.Kind != "" {
 		meta = append(meta, h.Kind)
 	}
-	if h.Tier != "" {
-		meta = append(meta, h.Tier)
+	if h.Pinned {
+		meta = append(meta, "pinned")
+	}
+	if h.Hop > 0 {
+		meta = append(meta, fmt.Sprintf("hop-%d", h.Hop))
 	}
 	if len(meta) > 0 {
 		return fmt.Sprintf("[%s] (%s)", ref, strings.Join(meta, ", "))
@@ -335,6 +342,13 @@ func (e *Engine) buildTurnMemoryBlock(ctx context.Context, userText string) stri
 		}
 		b.WriteString(line)
 		count++
+		if v2, ok := e.deps.(MemoryV2Deps); ok && h.Scope != "" && h.Key != "" {
+			mode := "search"
+			if h.Hop > 0 {
+				mode = "graph_hop"
+			}
+			_, _ = v2.MemoryRecordUsage(memory.UsageParams{Scope: h.Scope, Key: h.Key, Mode: mode, Outcome: "neutral"})
+		}
 	}
 	if count == 0 {
 		return ""
@@ -358,10 +372,11 @@ func (e *Engine) toolMemoryHints(ctx context.Context, query string) []memoryHint
 			break
 		}
 		hint := memoryHint{
-			Scope: h.Scope,
-			Key:   h.Key,
-			Kind:  h.Kind,
-			Tier:  h.Tier,
+			Scope:  h.Scope,
+			Key:    h.Key,
+			Kind:   h.Kind,
+			Pinned: h.Pinned,
+			Hop:    h.Hop,
 		}
 		body := strings.TrimSpace(h.Body)
 		summary := strings.Join(strings.Fields(h.Summary), " ")

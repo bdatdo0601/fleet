@@ -629,20 +629,20 @@ func TestEdgeProxyHeadersFailClosedAndUsageAuthAndOverviewNilSafety(t *testing.T
 		t.Fatalf("expected u.Device forced to office, got %+v", usageRes.Usage)
 	}
 
-	// 4. buildOverviewPayload handles nil Memory/Curator and non-nil tlsMgr without panicking.
+	// 4. buildOverviewPayload handles nil Memory/Reflector and non-nil tlsMgr without panicking.
 	f.IdentifyOverride = nil
-	origMem, origCur := f.Memory, f.Curator
+	origMem, origRef := f.Memory, f.Reflector
 	f.Memory = nil
-	f.Curator = nil
+	f.Reflector = nil
 	t.Cleanup(func() {
 		f.Memory = origMem
-		f.Curator = origCur
+		f.Reflector = origRef
 	})
 	lhDev, _ := f.Registry.Get("lighthouse")
 	tlsMgr := tlsdns.NewManager(f.Root, f.TLSConfig, tlsdns.ACMEDeps{})
 	payload, err := buildOverviewPayload(t.Context(), f, lhDev, time.Now().UTC(), tlsMgr, nil)
 	if err != nil {
-		t.Fatalf("buildOverviewPayload with nil Memory/Curator failed: %v", err)
+		t.Fatalf("buildOverviewPayload with nil Memory/Reflector failed: %v", err)
 	}
 	tlsSummary, ok := payload["tls"].(map[string]any)
 	if !ok || tlsSummary == nil {
@@ -836,63 +836,40 @@ func TestEventSSEExitsOnWriteErrorsAndClosedSub(t *testing.T) {
 	}
 }
 
-func TestCuratorNilGuardAndManagedDeviceIsolation(t *testing.T) {
+func TestReflectorNilGuardAndManagedDeviceIsolation(t *testing.T) {
 	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
 	_, studio := approveTestDevice(t, f, tmp, "studio", "mac", "managed")
 
-	// 1. fleet.Curator == nil returns 503 on POST /v1/memory/curator and /v1/memory/curator/run.
-	origCurator := f.Curator
-	f.Curator = nil
-	t.Cleanup(func() { f.Curator = origCurator })
+	// 1. fleet.Reflector == nil returns 503 on POST /v1/memory/reflector and /v1/memory/reflect.
+	origRef := f.Reflector
+	f.Reflector = nil
+	t.Cleanup(func() { f.Reflector = origRef })
 	for _, tc := range []struct {
 		path string
 		body map[string]any
 	}{
-		{"/v1/memory/curator", map[string]any{"disable": true}},
-		{"/v1/memory/curator/run", map[string]any{"limit": 1}},
+		{"/v1/memory/reflector", map[string]any{"disable": true}},
+		{"/v1/memory/reflect", map[string]any{"force": true}},
 	} {
 		err := client.Call(srv.URL, http.MethodPost, tc.path, tc.body, 5*time.Second, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "HTTP 503") {
-			t.Fatalf("expected 503 on %s with nil curator, got %v", tc.path, err)
+			t.Fatalf("expected 503 on %s with nil reflector, got %v", tc.path, err)
 		}
 	}
 
-	// 2. Seed memories & proposals across global, repo, office, studio.
+	// 2. Seed memories across scopes and paths/nodes for office and studio.
 	if _, err := f.Memory.Upsert(memory.UpsertParams{Scope: "global", Key: "g1", Kind: "preference", Body: "global", Source: "human"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.Memory.Upsert(memory.UpsertParams{Scope: "repo:fleet", Key: "r1", Kind: "preference", Body: "repo", Device: "office"}); err != nil {
 		t.Fatal(err)
 	}
-	offMem, err := f.Memory.Upsert(memory.UpsertParams{Scope: "device:office", Key: "o1", Kind: "reference", Body: "office note", Device: "office"})
-	if err != nil {
+	if _, err := f.Memory.Upsert(memory.UpsertParams{Scope: "device:office", Key: "o1", Kind: "project", Body: "office note", Device: "office"}); err != nil {
 		t.Fatal(err)
 	}
-	stuMem, err := f.Memory.Upsert(memory.UpsertParams{Scope: "device:studio", Key: "s1", Kind: "reference", Body: "studio secret", Device: "studio"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	propOffice, err := f.Memory.CreateProposal(memory.ProposalParams{
-		Action: "update", SourceMemoryID: offMem.Item.ID, TargetScope: "device:office", TargetKey: "o1",
-		Kind: "reference", Tier: "searchable", Summary: "off", Body: "office", Reason: "r",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	propStudioTarget, err := f.Memory.CreateProposal(memory.ProposalParams{
-		Action: "update", SourceMemoryID: stuMem.Item.ID, TargetScope: "device:studio", TargetKey: "s1",
-		Kind: "reference", Tier: "searchable", Summary: "stu", Body: "studio", Reason: "r",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	propStudioPromote, err := f.Memory.CreateProposal(memory.ProposalParams{
-		Action: "promote_global", SourceMemoryID: stuMem.Item.ID, TargetScope: "global", TargetKey: "leak-check",
-		Kind: "reference", Tier: "always", Summary: "from studio", Body: "studio secret", Reason: "r",
-	})
-	if err != nil {
+	if _, err := f.Memory.Upsert(memory.UpsertParams{Scope: "device:studio", Key: "s1", Kind: "project", Body: "studio note", Device: "studio"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -923,34 +900,15 @@ func TestCuratorNilGuardAndManagedDeviceIsolation(t *testing.T) {
 	f.IdentifyOverride = func(string) *registry.Device { return office }
 	t.Cleanup(func() { f.IdentifyOverride = nil })
 
-	// 2a. GET /v1/memory/scopes excludes device:studio.
+	// 2a. GET /v1/memory/scopes returns all scopes (fluid all-scope memory).
 	var scopesRes struct {
 		Scopes []string `json:"scopes"`
 	}
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/scopes", nil, 5*time.Second, nil, &scopesRes); err != nil {
 		t.Fatalf("GET /v1/memory/scopes failed: %v", err)
 	}
-	for _, sc := range scopesRes.Scopes {
-		if sc == "device:studio" {
-			t.Fatalf("managed office should not see device:studio in scopes: %v", scopesRes.Scopes)
-		}
-	}
-
-	// 2b. GET /v1/memory/proposals excludes studio-targeted and studio-sourced proposals, and rejects ?id= for studio.
-	var propsRes struct {
-		Proposals []memory.Proposal `json:"proposals"`
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/proposals", nil, 5*time.Second, nil, &propsRes); err != nil {
-		t.Fatalf("GET /v1/memory/proposals failed: %v", err)
-	}
-	if len(propsRes.Proposals) != 1 || propsRes.Proposals[0].ID != propOffice.ID {
-		t.Fatalf("expected only office proposal %d, got %+v", propOffice.ID, propsRes.Proposals)
-	}
-	for _, forbiddenID := range []int64{propStudioTarget.ID, propStudioPromote.ID} {
-		err := client.Call(srv.URL, http.MethodGet, fmt.Sprintf("/v1/memory/proposals?id=%d", forbiddenID), nil, 5*time.Second, nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-			t.Fatalf("expected 403 for studio proposal %d, got %v", forbiddenID, err)
-		}
+	if len(scopesRes.Scopes) < 2 {
+		t.Fatalf("expected scopes, got %v", scopesRes.Scopes)
 	}
 
 	// 2c. GET /v1/agents/paths forbids ?device=studio and scopes default query to office only.
@@ -995,19 +953,13 @@ func TestCuratorNilGuardAndManagedDeviceIsolation(t *testing.T) {
 		t.Fatalf("expected only office in DefaultDevices, got %+v", provRes.Config.DefaultDevices)
 	}
 
-	// Admin still sees both devices in /v1/providers, /v1/memory/scopes, and /v1/memory/proposals.
+	// Admin still sees both devices in /v1/providers and /v1/memory/scopes.
 	f.IdentifyOverride = nil
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/providers", nil, 5*time.Second, nil, &provRes); err != nil {
 		t.Fatal(err)
 	}
 	if len(provRes.Nodes) < 2 {
 		t.Fatalf("expected admin to see all nodes, got %+v", provRes.Nodes)
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/proposals", nil, 5*time.Second, nil, &propsRes); err != nil {
-		t.Fatal(err)
-	}
-	if len(propsRes.Proposals) != 3 {
-		t.Fatalf("expected admin to see all 3 proposals, got %d", len(propsRes.Proposals))
 	}
 	_ = studio
 }

@@ -374,9 +374,6 @@ func (e *Engine) Start(parent context.Context) {
 	go e.runCatalogNotifier(ctx)
 	go e.runPluginRefresher(ctx)
 	go e.runMemoryExtractorLoop(ctx)
-	e.spawnBG(ctx, observerBGTimeout, func(cutCtx context.Context) {
-		_, _ = e.RunLegacyMemoryCutover(cutCtx)
-	})
 }
 
 func (e *Engine) trackWG(fn func()) {

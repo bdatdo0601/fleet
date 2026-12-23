@@ -684,9 +684,10 @@ func Serve(port int, host string) error {
 	defer watchdog.Stop()
 	tlsMgr.Start(serveCtx)
 	defer tlsMgr.Stop()
-	if fleet.Curator != nil {
-		fleet.Curator.Start(serveCtx)
-		defer fleet.Curator.Stop()
+	if fleet.Reflector != nil {
+		fleet.Reflector.Start(serveCtx)
+		defer fleet.Reflector.Stop()
+		fleet.StartCodingSessionObserver(serveCtx)
 	}
 	if fleet.Embedder != nil {
 		fleet.Embedder.Start(serveCtx)

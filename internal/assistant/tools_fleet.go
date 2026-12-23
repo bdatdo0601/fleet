@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/bdatdo0601/fleet/internal/memory"
 )
 
 func (e *Engine) dispatchFleetTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
@@ -99,7 +101,79 @@ func (e *Engine) execFleetSessionNoteTool(args map[string]any, tctx *toolExecCon
 	return res, true, err
 }
 
+func (e *Engine) dispatchFleetMemoryTool(name string, args map[string]any, tctx *toolExecContext) (any, bool, error) {
+	switch name {
+	case "fleet_memory_link":
+		if isUntrustedEventTurn(tctx) {
+			return nil, true, newErr("fleet_memory_link is forbidden during event-triggered turns", http.StatusForbidden)
+		}
+		v2, ok := e.deps.(MemoryV2Deps)
+		if !ok {
+			return nil, true, newErr("memory graph unavailable", http.StatusServiceUnavailable)
+		}
+		res, err := v2.MemoryAddEdge(strArg(args, "src_scope"), strArg(args, "src_key"), strArg(args, "rel"), strArg(args, "dst_scope"), strArg(args, "dst_key"), strArg(args, "reason"))
+		return res, true, err
+	case "fleet_memory_feedback":
+		v2, ok := e.deps.(MemoryV2Deps)
+		if !ok {
+			return nil, true, newErr("memory feedback unavailable", http.StatusServiceUnavailable)
+		}
+		res, err := v2.MemoryRecordUsage(memory.UsageParams{
+			Scope:   strArg(args, "scope"),
+			Key:     strArg(args, "key"),
+			TopicID: tctxTopicID(tctx),
+			Mode:    "manual",
+			Outcome: strArg(args, "outcome"),
+			Note:    strArg(args, "note"),
+		})
+		return res, true, err
+	case "fleet_memory_graph":
+		v2, ok := e.deps.(MemoryV2Deps)
+		if !ok {
+			return nil, true, newErr("memory graph unavailable", http.StatusServiceUnavailable)
+		}
+		res, err := v2.MemoryGetGraph(memory.GraphFilter{
+			Scope:          strArg(args, "scope"),
+			Kind:           strArg(args, "kind"),
+			Rel:            strArg(args, "rel"),
+			CenterScope:    strArg(args, "center_scope"),
+			CenterKey:      strArg(args, "center_key"),
+			MaxHops:        intArg(args, "max_hops", 2),
+			IncludeDormant: boolArg(args, "include_dormant"),
+			Limit:          intArg(args, "limit", 60),
+		})
+		return res, true, err
+	case "fleet_memory_search":
+		if v2, ok := e.deps.(MemoryV2Deps); ok {
+			if pol, err := v2.MemoryPolicy(); err == nil && (!pol.Enabled || !pol.AgentReadEnabled) {
+				return map[string]any{"read_disabled": true, "memories": []any{}}, true, nil
+			}
+		}
+		res, err := e.deps.MemorySearch(strArg(args, "query"), cmp.Or(strArg(args, "scope"), "all"), strArg(args, "kind"), strArg(args, "tier"), intArg(args, "limit", 20))
+		return res, true, err
+	case "fleet_memory_get":
+		if v2, ok := e.deps.(MemoryV2Deps); ok {
+			if pol, err := v2.MemoryPolicy(); err == nil && (!pol.Enabled || !pol.AgentReadEnabled) {
+				return map[string]any{"read_disabled": true}, true, nil
+			}
+		}
+		res, err := e.deps.MemoryGet(strArg(args, "scope"), strArg(args, "key"))
+		return res, true, err
+	case "fleet_memory_set":
+		if isUntrustedEventTurn(tctx) {
+			return nil, true, newErr("fleet_memory_set is forbidden during event-triggered turns", http.StatusForbidden)
+		}
+		res, err := e.deps.MemorySet(strArg(args, "scope"), strArg(args, "key"), strArg(args, "kind"), strArg(args, "tier"), strArg(args, "summary"), strArg(args, "body"))
+		return res, true, err
+	default:
+		return nil, false, nil
+	}
+}
+
 func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map[string]any, _ string, tctx *toolExecContext) (any, error) {
+	if res, handled, err := e.dispatchFleetMemoryTool(name, args, tctx); handled {
+		return res, err
+	}
 	switch name {
 	case "fleet_events_list":
 		return e.execFleetEventsListTool(args)
@@ -111,29 +185,8 @@ func (e *Engine) dispatchFleetAuxTool(ctx context.Context, name string, args map
 		return e.execFleetEventsDeadActionTool(ctx, args, tctx)
 	case "fleet_system_health":
 		return e.deps.SystemHealth()
-	case "fleet_memory_proposals":
-		return e.execFleetMemoryProposalsTool(args, tctx)
 	case "fleet_list_paths":
 		return e.deps.ListPaths(strArg(args, "device"), strArg(args, "query"), intArg(args, "limit", 30))
-	case "fleet_memory_search":
-		if v2, ok := e.deps.(MemoryV2Deps); ok {
-			if pol, err := v2.MemoryPolicy(); err == nil && (!pol.Enabled || !pol.AgentReadEnabled) {
-				return map[string]any{"read_disabled": true, "memories": []any{}}, nil
-			}
-		}
-		return e.deps.MemorySearch(strArg(args, "query"), cmp.Or(strArg(args, "scope"), "all"), strArg(args, "kind"), strArg(args, "tier"), intArg(args, "limit", 20))
-	case "fleet_memory_get":
-		if v2, ok := e.deps.(MemoryV2Deps); ok {
-			if pol, err := v2.MemoryPolicy(); err == nil && (!pol.Enabled || !pol.AgentReadEnabled) {
-				return map[string]any{"read_disabled": true}, nil
-			}
-		}
-		return e.deps.MemoryGet(strArg(args, "scope"), strArg(args, "key"))
-	case "fleet_memory_set":
-		if isUntrustedEventTurn(tctx) {
-			return nil, newErr("fleet_memory_set is forbidden during event-triggered turns", http.StatusForbidden)
-		}
-		return e.deps.MemorySet(strArg(args, "scope"), strArg(args, "key"), strArg(args, "kind"), strArg(args, "tier"), strArg(args, "summary"), strArg(args, "body"))
 	default:
 		return nil, newErr("unknown fleet tool "+name, http.StatusBadRequest)
 	}
@@ -350,27 +403,9 @@ func (e *Engine) execFleetEventsListTool(args map[string]any) (any, error) {
 	return e.execFleetEventsListCompact(args)
 }
 
-func (e *Engine) execFleetMemoryProposalsTool(args map[string]any, tctx *toolExecContext) (any, error) {
-	action := strings.ToLower(cmp.Or(strArg(args, "action"), "list"))
-	switch action {
-	case "list":
-		return e.deps.ListMemoryProposals(strArg(args, "status"), intArg(args, "limit", 30))
-	case "approve":
-		if isUntrustedEventTurn(tctx) {
-			return nil, newErr("approving memory proposals is forbidden during event-triggered turns", http.StatusForbidden)
-		}
-		id := int64(intArg(args, "proposal_id", 0))
-		if id <= 0 {
-			return nil, newErr("proposal_id is required", http.StatusBadRequest)
-		}
-		return e.deps.DecideMemoryProposal(id, true)
-	case "reject":
-		id := int64(intArg(args, "proposal_id", 0))
-		if id <= 0 {
-			return nil, newErr("proposal_id is required", http.StatusBadRequest)
-		}
-		return e.deps.DecideMemoryProposal(id, false)
-	default:
-		return nil, newErr(fmt.Sprintf("unsupported fleet_memory_proposals action %q", action), http.StatusBadRequest)
+func tctxTopicID(tctx *toolExecContext) string {
+	if tctx == nil {
+		return ""
 	}
+	return tctx.TopicID
 }

@@ -6,15 +6,15 @@
 
   interface Props {
     evidence: MemoryEvidence[];
-    loading: boolean;
+    loading?: boolean;
   }
 
-  let { evidence, loading }: Props = $props();
+  let { evidence, loading = false }: Props = $props();
 
   function openSource(ev: MemoryEvidence) {
     if (ev.channel_id) {
       const hash = ev.topic_id
-        ? `#chat/${encodeURIComponent(ev.channel_id)}?topic=${encodeURIComponent(ev.topic_id)}${ev.msg_id ? `&msg=${ev.msg_id}` : ""}`
+        ? `#chat/${encodeURIComponent(ev.channel_id)}?topic=${encodeURIComponent(ev.topic_id)}`
         : `#chat/${encodeURIComponent(ev.channel_id)}`;
 
       appStore.closeModal();
@@ -23,7 +23,7 @@
   }
 </script>
 
-<div class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 mt-2">
+<div class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 mt-1">
   <h3 class="mt-0 mb-2 text-[14px] font-semibold text-text">{`Evidence Spans (${evidence.length})`}</h3>
   {#if loading}
     <div class="text-xs text-text-soft">Loading evidence…</div>
@@ -37,6 +37,9 @@
             <div class="flex flex-wrap items-center gap-1.5">
               <Badge text={ev.source_kind} variant="info" />
               <Badge text={`r${ev.revision}`} variant="neutral" />
+              {#if ev.observation_id}
+                <Badge text={`obs #${ev.observation_id}`} variant="neutral" />
+              {/if}
               {#if ev.session_id}
                 <span class="font-mono text-[11px] text-text-soft">{ev.session_id}</span>
               {/if}

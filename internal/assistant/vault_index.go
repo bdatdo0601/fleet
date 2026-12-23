@@ -366,6 +366,37 @@ func tokenizeVaultFTS(raw string) []string {
 	return tokens
 }
 
+func (e *Engine) syncVaultMarkdownFile(vaultName, rootClean, path string, d fs.DirEntry, prevStates map[string]vaultFileState, seen map[string]struct{}) error {
+	rel, err := filepath.Rel(rootClean, path)
+	if err != nil {
+		return nil //nolint:nilerr // unreadable relative path should not abort vault walk
+	}
+	rel = filepath.ToSlash(rel)
+	seen[rel] = struct{}{}
+	info, err := d.Info()
+	if err != nil {
+		return nil //nolint:nilerr // transient file stat error should not abort vault walk
+	}
+	mtimeNs := info.ModTime().UnixNano()
+	sizeBytes := info.Size()
+	if st, ok := prevStates[rel]; ok && st.mtimeNs == mtimeNs && st.sizeBytes == sizeBytes {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil //nolint:nilerr // transient file read error should not abort vault walk
+	}
+	text := string(data)
+	chunks := chunkMarkdown(text, defaultVaultChunkChars)
+	if err := e.store.ReplaceVaultFileChunks(vaultName, rel, mtimeNs, sizeBytes, chunks); err != nil {
+		return err
+	}
+	if vaultName == primaryAgentWikiID || vaultName == "agent" {
+		e.syncWikiResourceToMemory(rel, text, info.ModTime().UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
 func (e *Engine) syncVaultFiles(ctx context.Context, vaultName, rootDir string) error {
 	if strings.TrimSpace(rootDir) == "" {
 		return nil
@@ -396,22 +427,7 @@ func (e *Engine) syncVaultFiles(ctx context.Context, vaultName, rootDir string) 
 		if !strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
 			return nil
 		}
-		if rel, err := filepath.Rel(rootClean, path); err == nil {
-			rel = filepath.ToSlash(rel)
-			seen[rel] = struct{}{}
-			if info, err := d.Info(); err == nil {
-				mtimeNs := info.ModTime().UnixNano()
-				sizeBytes := info.Size()
-				if st, ok := prevStates[rel]; ok && st.mtimeNs == mtimeNs && st.sizeBytes == sizeBytes {
-					return nil
-				}
-				if data, err := os.ReadFile(path); err == nil {
-					chunks := chunkMarkdown(string(data), defaultVaultChunkChars)
-					return e.store.ReplaceVaultFileChunks(vaultName, rel, mtimeNs, sizeBytes, chunks)
-				}
-			}
-		}
-		return nil
+		return e.syncVaultMarkdownFile(vaultName, rootClean, path, d, prevStates, seen)
 	})
 	if walkErr != nil {
 		return walkErr
@@ -420,6 +436,9 @@ func (e *Engine) syncVaultFiles(ctx context.Context, vaultName, rootDir string) 
 		if _, ok := seen[oldRel]; !ok {
 			_ = e.store.DeleteVaultFileChunks(vaultName, oldRel)
 		}
+	}
+	if vaultName == primaryAgentWikiID || vaultName == "agent" {
+		e.archiveMissingWikiResourcesInMemory(seen)
 	}
 	return nil
 }

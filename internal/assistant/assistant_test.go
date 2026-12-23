@@ -182,14 +182,6 @@ func (f *fakeDeps) SystemHealth() (map[string]any, error) {
 	return map[string]any{"devices_total": 2}, nil
 }
 
-func (f *fakeDeps) ListMemoryProposals(_ string, _ int) (any, error) {
-	return []map[string]any{}, nil
-}
-
-func (f *fakeDeps) DecideMemoryProposal(id int64, approve bool) (any, error) {
-	return map[string]any{"id": id, "approved": approve}, nil
-}
-
 func (f *fakeDeps) ListEvents(filter events.Filter) ([]events.Event, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -733,11 +725,6 @@ func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
 		t.Fatalf("expected approved write to Projects/Plan.md, got %q (%v)", planText, err)
 	}
 
-	// Verify v2 memory cutover & channel reset semantics.
-	if _, err := eng.RunLegacyMemoryCutover(ctx); err != nil {
-		t.Fatalf("RunLegacyMemoryCutover failed: %v", err)
-	}
-
 	// ResetChannel with clearHistory=false bumps epoch while retaining messages;
 	// clearHistory=true clears channel messages & cancels pending approvals while preserving Vault memory.
 	if _, err := eng.Store().AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "user", Content: "keep temporarily"}); err != nil {
@@ -765,9 +752,6 @@ func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
 	}
 	if soulAfter, sErr := v.ReadFile("_agent/SOUL.md"); sErr != nil || strings.TrimSpace(soulAfter) == "" {
 		t.Fatalf("expected _agent/SOUL.md preserved across channel reset, got %q (%v)", soulAfter, sErr)
-	}
-	if done, ok, _ := eng.Store().GetMeta(metaKeyMemoryV2CutoverDone); !ok || done != "1" {
-		t.Fatalf("expected memory_v2_cutover_done=1, got %q (ok=%v)", done, ok)
 	}
 }
 

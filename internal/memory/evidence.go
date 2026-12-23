@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
@@ -65,12 +66,13 @@ type Policy struct {
 	AgentReadEnabled bool `json:"agent_read_enabled"`
 }
 
-// Evidence binds a memory revision to a verified source span.
+// Evidence binds a memory revision to a verified source span or observation.
 type Evidence struct {
 	ID            int64  `json:"id"`
 	MemoryID      int64  `json:"memory_id"`
 	Revision      int    `json:"revision"`
-	SourceKind    string `json:"source_kind"` // assistant_topic | agent_session | vault_file | manual
+	ObservationID int64  `json:"observation_id,omitempty"`
+	SourceKind    string `json:"source_kind"` // assistant_topic | agent_session | observation | vault_file | manual
 	ChannelID     string `json:"channel_id,omitempty"`
 	TopicID       string `json:"topic_id,omitempty"`
 	SessionID     string `json:"session_id,omitempty"`
@@ -81,19 +83,20 @@ type Evidence struct {
 	CreatedAt     string `json:"created_at"`
 }
 
-// AddEvidenceParams specifies a source span to attach to a memory entry.
+// AddEvidenceParams specifies a source span to attach to a memory node.
 type AddEvidenceParams struct {
-	Revision   int    `json:"revision,omitempty"`
-	SourceKind string `json:"source_kind"`
-	ChannelID  string `json:"channel_id,omitempty"`
-	TopicID    string `json:"topic_id,omitempty"`
-	SessionID  string `json:"session_id,omitempty"`
-	AfterSeq   int64  `json:"after_seq,omitempty"`
-	ThroughSeq int64  `json:"through_seq,omitempty"`
-	Excerpt    string `json:"excerpt,omitempty"`
+	Revision      int    `json:"revision,omitempty"`
+	ObservationID int64  `json:"observation_id,omitempty"`
+	SourceKind    string `json:"source_kind"`
+	ChannelID     string `json:"channel_id,omitempty"`
+	TopicID       string `json:"topic_id,omitempty"`
+	SessionID     string `json:"session_id,omitempty"`
+	AfterSeq      int64  `json:"after_seq,omitempty"`
+	ThroughSeq    int64  `json:"through_seq,omitempty"`
+	Excerpt       string `json:"excerpt,omitempty"`
 }
 
-// ScopeKey identifies one memory entry by (scope, key).
+// ScopeKey identifies one memory node by (scope, key).
 type ScopeKey struct {
 	Scope string `json:"scope"`
 	Key   string `json:"key"`
@@ -106,17 +109,19 @@ type BulkActionResult struct {
 	Errors    []string `json:"errors,omitempty"`
 }
 
-// ReconcileWrite describes one extracted memory upsert plus optional verified evidence spans.
+// ReconcileWrite describes one extracted/reflected memory upsert plus optional edges and evidence spans.
 type ReconcileWrite struct {
 	Scope            string              `json:"scope"`
 	Key              string              `json:"key"`
 	Kind             string              `json:"kind"`
-	Tier             string              `json:"tier,omitempty"`
 	Status           string              `json:"status,omitempty"`
+	Pinned           *bool               `json:"pinned,omitempty"`
+	ValidUntil       string              `json:"valid_until,omitempty"`
 	Summary          string              `json:"summary"`
 	Body             string              `json:"body"`
 	Source           string              `json:"source,omitempty"`
 	Reason           string              `json:"reason,omitempty"`
+	Links            []EdgeInput         `json:"links,omitempty"`
 	ExpectedRevision *int                `json:"expected_revision,omitempty"`
 	Evidence         []AddEvidenceParams `json:"evidence,omitempty"`
 }
@@ -127,7 +132,6 @@ type ReconcileItemResult struct {
 	Key      string `json:"key"`
 	Action   string `json:"action"`
 	Revision int    `json:"revision,omitempty"`
-	Queued   bool   `json:"queued,omitempty"`
 	Error    string `json:"error,omitempty"`
 }
 
@@ -161,9 +165,7 @@ func getPolicyLocked(db *sql.DB) Policy {
 			pol.AgentReadEnabled = parseBoolMeta(v, true)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return pol
-	}
+	_ = rows.Err()
 	return pol
 }
 
@@ -217,10 +219,10 @@ func (s *Store) SetPolicy(enabled, agentReadEnabled bool) (Policy, error) {
 func normalizeEvidenceSourceKind(raw string) (string, error) {
 	sk := strings.ToLower(strings.TrimSpace(raw))
 	switch sk {
-	case "assistant_topic", "agent_session", "vault_file", "manual":
+	case "assistant_topic", "agent_session", "observation", "vault_file", "manual":
 		return sk, nil
 	default:
-		return "", newMemoryErr("source_kind must be assistant_topic, agent_session, vault_file, or manual", 400)
+		return "", newMemoryErr("source_kind must be assistant_topic, agent_session, observation, vault_file, or manual", 400)
 	}
 }
 
@@ -240,9 +242,9 @@ func insertEvidenceTx(tx *sql.Tx, memID int64, rev int, p AddEvidenceParams, now
 	}
 	res, err := tx.Exec(
 		`INSERT OR IGNORE INTO memory_evidence
-		 (memory_id, revision, source_kind, channel_id, topic_id, session_id, after_seq, through_seq, excerpt, excerpt_sha256, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		memID, rev, sk, strings.TrimSpace(p.ChannelID), strings.TrimSpace(p.TopicID),
+		 (memory_id, revision, observation_id, source_kind, channel_id, topic_id, session_id, after_seq, through_seq, excerpt, excerpt_sha256, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		memID, rev, p.ObservationID, sk, strings.TrimSpace(p.ChannelID), strings.TrimSpace(p.TopicID),
 		strings.TrimSpace(p.SessionID), p.AfterSeq, p.ThroughSeq, excerpt, hash, now,
 	)
 	if err != nil {
@@ -253,6 +255,7 @@ func insertEvidenceTx(tx *sql.Tx, memID int64, rev int, p AddEvidenceParams, now
 		ID:            id,
 		MemoryID:      memID,
 		Revision:      rev,
+		ObservationID: p.ObservationID,
 		SourceKind:    sk,
 		ChannelID:     strings.TrimSpace(p.ChannelID),
 		TopicID:       strings.TrimSpace(p.TopicID),
@@ -265,7 +268,7 @@ func insertEvidenceTx(tx *sql.Tx, memID int64, rev int, p AddEvidenceParams, now
 	}, nil
 }
 
-// AddEvidence attaches a verified source span to an existing memory entry.
+// AddEvidence attaches a verified source span to an existing memory node.
 func (s *Store) AddEvidence(scope, key string, p AddEvidenceParams) (Evidence, error) {
 	ns, err := NormalizeScope(scope)
 	if err != nil {
@@ -307,6 +310,43 @@ func (s *Store) AddEvidence(scope, key string, p AddEvidenceParams) (Evidence, e
 	return ev, nil
 }
 
+func listEvidenceByMemoryIDLocked(db *sql.DB, memID int64, revision, limit int) ([]Evidence, error) {
+	limit = clampLimit(limit, 50)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if revision > 0 {
+		rows, err = db.Query(
+			`SELECT id, memory_id, revision, observation_id, source_kind, channel_id, topic_id, session_id, after_seq, through_seq, excerpt, excerpt_sha256, created_at
+			 FROM memory_evidence WHERE memory_id = ? AND revision = ? ORDER BY id DESC LIMIT ?`,
+			memID, revision, limit,
+		)
+	} else {
+		rows, err = db.Query(
+			`SELECT id, memory_id, revision, observation_id, source_kind, channel_id, topic_id, session_id, after_seq, through_seq, excerpt, excerpt_sha256, created_at
+			 FROM memory_evidence WHERE memory_id = ? ORDER BY revision DESC, id DESC LIMIT ?`,
+			memID, limit,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []Evidence{}
+	for rows.Next() {
+		var ev Evidence
+		if err := rows.Scan(
+			&ev.ID, &ev.MemoryID, &ev.Revision, &ev.ObservationID, &ev.SourceKind, &ev.ChannelID, &ev.TopicID,
+			&ev.SessionID, &ev.AfterSeq, &ev.ThroughSeq, &ev.Excerpt, &ev.ExcerptSHA256, &ev.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
 // ListEvidence returns source evidence spans attached to scope/key (optionally filtered by revision).
 func (s *Store) ListEvidence(scope, key string, revision, limit int) ([]Evidence, error) {
 	ns, err := NormalizeScope(scope)
@@ -317,7 +357,6 @@ func (s *Store) ListEvidence(scope, key string, revision, limit int) ([]Evidence
 	if err != nil {
 		return nil, err
 	}
-	limit = clampLimit(limit, 50)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	db, err := s.dbLocked()
@@ -331,36 +370,7 @@ func (s *Store) ListEvidence(scope, key string, revision, limit int) ([]Evidence
 	if it == nil {
 		return nil, newMemoryErr(fmt.Sprintf("memory %s/%s not found", ns, nk), 404)
 	}
-	var rows *sql.Rows
-	if revision > 0 {
-		rows, err = db.Query(
-			`SELECT id, memory_id, revision, source_kind, channel_id, topic_id, session_id, after_seq, through_seq, excerpt, excerpt_sha256, created_at
-			 FROM memory_evidence WHERE memory_id = ? AND revision = ? ORDER BY id DESC LIMIT ?`,
-			it.ID, revision, limit,
-		)
-	} else {
-		rows, err = db.Query(
-			`SELECT id, memory_id, revision, source_kind, channel_id, topic_id, session_id, after_seq, through_seq, excerpt, excerpt_sha256, created_at
-			 FROM memory_evidence WHERE memory_id = ? ORDER BY revision DESC, id DESC LIMIT ?`,
-			it.ID, limit,
-		)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	out := []Evidence{}
-	for rows.Next() {
-		var ev Evidence
-		if err := rows.Scan(
-			&ev.ID, &ev.MemoryID, &ev.Revision, &ev.SourceKind, &ev.ChannelID, &ev.TopicID,
-			&ev.SessionID, &ev.AfterSeq, &ev.ThroughSeq, &ev.Excerpt, &ev.ExcerptSHA256, &ev.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, ev)
-	}
-	return out, rows.Err()
+	return listEvidenceByMemoryIDLocked(db, it.ID, revision, limit)
 }
 
 func (s *Store) setStatusCAS(scope, key, targetStatus string, expectedRev *int, reason, actor string) (Item, error) {
@@ -398,9 +408,13 @@ func (s *Store) setStatusCAS(scope, key, targetStatus string, expectedRev *int, 
 	}
 	now := registry.NowISO()
 	rev := existing.Revision + 1
+	nextPinned := existing.Pinned
+	if targetStatus == "suppressed" || targetStatus == "archived" {
+		nextPinned = false
+	}
 	res, err := tx.Exec(
-		`UPDATE memories SET status = ?, revision = ?, updated_at = ? WHERE id = ? AND revision = ?`,
-		targetStatus, rev, now, existing.ID, existing.Revision,
+		`UPDATE memory_nodes SET status = ?, pinned = ?, revision = ?, updated_at = ? WHERE id = ? AND revision = ?`,
+		targetStatus, boolToInt(nextPinned), rev, now, existing.ID, existing.Revision,
 	)
 	if err != nil {
 		return Item{}, err
@@ -408,13 +422,8 @@ func (s *Store) setStatusCAS(scope, key, targetStatus string, expectedRev *int, 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return Item{}, newConflictErr(ns, nk, existing.Revision, existing.Revision, existing.UpdatedAt)
 	}
-	if targetStatus != "active" {
-		if _, err := tx.Exec(`DELETE FROM curation_jobs WHERE memory_id = ?`, existing.ID); err != nil {
-			return Item{}, err
-		}
-	}
 	src := cmp.Or(strings.TrimSpace(actor), "human")
-	if err := insertRevisionTx(tx, existing.ID, ns, nk, rev, existing.Kind, existing.Tier, targetStatus, existing.Summary, existing.Body, src, "", "", "", cmp.Or(strings.TrimSpace(reason), targetStatus), now); err != nil {
+	if err := insertRevisionTx(tx, existing.ID, ns, nk, rev, existing.Kind, targetStatus, nextPinned, existing.Summary, existing.Body, src, "", "", "", cmp.Or(strings.TrimSpace(reason), targetStatus), now); err != nil {
 		return Item{}, err
 	}
 	saved, err := getByID(tx, existing.ID)
@@ -428,17 +437,17 @@ func (s *Store) setStatusCAS(scope, key, targetStatus string, expectedRev *int, 
 	return *saved, nil
 }
 
-// Suppress hides a memory from normal reads and prompts while keeping its audit trail.
+// Suppress marks a memory node as a forgotten tombstone so Reflector will not re-extract it.
 func (s *Store) Suppress(scope, key string, expectedRev *int, reason, actor string) (Item, error) {
 	return s.setStatusCAS(scope, key, "suppressed", expectedRev, cmp.Or(reason, "suppressed"), actor)
 }
 
-// Unsuppress restores a suppressed or archived memory back to active status.
+// Unsuppress restores a suppressed or archived memory node back to active status.
 func (s *Store) Unsuppress(scope, key string, expectedRev *int, reason, actor string) (Item, error) {
 	return s.setStatusCAS(scope, key, "active", expectedRev, cmp.Or(reason, "unsuppressed"), actor)
 }
 
-// BulkAction applies suppress, archive, promote_always, or move_scope to multiple entries.
+// BulkAction applies pin, unpin, suppress, archive, or move_scope to multiple nodes.
 func (s *Store) BulkAction(items []ScopeKey, action, targetScope, reason, actor string) (BulkActionResult, error) {
 	if len(items) == 0 {
 		return BulkActionResult{}, newMemoryErr("items are required", 400)
@@ -447,8 +456,8 @@ func (s *Store) BulkAction(items []ScopeKey, action, targetScope, reason, actor 
 		return BulkActionResult{}, newMemoryErr(fmt.Sprintf("bulk action limited to %d items", maxBulkItems), 400)
 	}
 	act := strings.ToLower(strings.TrimSpace(action))
-	if !slices.Contains([]string{"suppress", "archive", "promote_always", "move_scope"}, act) {
-		return BulkActionResult{}, newMemoryErr("action must be suppress, archive, promote_always, or move_scope", 400)
+	if !slices.Contains([]string{"pin", "unpin", "suppress", "archive", "move_scope"}, act) {
+		return BulkActionResult{}, newMemoryErr("action must be pin, unpin, suppress, archive, or move_scope", 400)
 	}
 	var normTarget string
 	if act == "move_scope" {
@@ -461,17 +470,16 @@ func (s *Store) BulkAction(items []ScopeKey, action, targetScope, reason, actor 
 	for _, ref := range items {
 		var err error
 		switch act {
+		case "pin":
+			_, err = s.SetPinned(ref.Scope, ref.Key, true, cmp.Or(actor, "human"), cmp.Or(reason, "bulk_pin"))
+		case "unpin":
+			_, err = s.SetPinned(ref.Scope, ref.Key, false, cmp.Or(actor, "human"), cmp.Or(reason, "bulk_unpin"))
 		case "suppress":
 			_, err = s.Suppress(ref.Scope, ref.Key, nil, cmp.Or(reason, "bulk_suppress"), actor)
 		case "archive":
-			err = s.Delete(ref.Scope, ref.Key, false, cmp.Or(actor, "admin"), "cli", "", cmp.Or(reason, "bulk_archive"))
-		case "promote_always":
-			_, err = s.Promote(ref.Scope, ref.Key, ref.Scope, ref.Key, "always", "", cmp.Or(actor, "admin"), false)
+			err = s.Delete(ref.Scope, ref.Key, false, cmp.Or(actor, "human"), "cli", "", cmp.Or(reason, "bulk_archive"))
 		case "move_scope":
-			_, err = s.Promote(ref.Scope, ref.Key, normTarget, ref.Key, "", "", cmp.Or(actor, "admin"), false)
-			if err == nil && ref.Scope != normTarget {
-				_ = s.Delete(ref.Scope, ref.Key, false, cmp.Or(actor, "admin"), "cli", "", "moved_to_"+normTarget)
-			}
+			_, err = s.MoveScope(ref.Scope, ref.Key, normTarget, ref.Key, cmp.Or(actor, "human"))
 		}
 		if err != nil {
 			out.Failed++
@@ -483,85 +491,128 @@ func (s *Store) BulkAction(items []ScopeKey, action, targetScope, reason, actor 
 	return out, nil
 }
 
-// Reconcile atomically applies extracted memory writes with CAS checks and attaches verified evidence spans.
-func (s *Store) Reconcile(writes []ReconcileWrite, device, harness string) ([]ReconcileItemResult, bool, error) {
+func createPinnedChallengerTx(tx *sql.Tx, existing *Item, ns, nk, src, device, harness string, w ReconcileWrite, nowTime time.Time, nowISO string) (ReconcileItemResult, bool) {
+	challengerKey := NormalizeSlug(nk+"-alt-"+fmt.Sprintf("%d", existing.Revision+1), 80)
+	challenger, cErr := upsertTx(tx, UpsertParams{
+		Scope:      ns,
+		Key:        challengerKey,
+		Kind:       cmp.Or(w.Kind, existing.Kind),
+		Status:     "active",
+		Summary:    w.Summary,
+		Body:       w.Body,
+		ValidUntil: w.ValidUntil,
+		Source:     src,
+		Device:     device,
+		Harness:    harness,
+		Reason:     cmp.Or(w.Reason, "contradicts_pinned"),
+		Links:      w.Links,
+	}, nowTime)
+	if cErr != nil {
+		return ReconcileItemResult{Scope: ns, Key: nk, Action: "error", Error: cErr.Error()}, false
+	}
+	_, _ = upsertEdgeTx(tx, challenger.Item.ID, "contradicts", existing.ID, 1.0, cmp.Or(w.Reason, "conflicts with pinned memory"), src, "", nowISO)
+	for _, ev := range w.Evidence {
+		ev.Revision = challenger.Item.Revision
+		_, _ = insertEvidenceTx(tx, challenger.Item.ID, challenger.Item.Revision, ev, nowISO)
+	}
+	return ReconcileItemResult{
+		Scope: ns, Key: challenger.Item.Key, Action: "contradiction", Revision: challenger.Item.Revision,
+	}, true
+}
+
+func reconcileSingleWriteTx(tx *sql.Tx, w ReconcileWrite, device, harness string, nowTime time.Time, nowISO string) (ReconcileItemResult, bool, error) {
+	ns, sErr := NormalizeScope(w.Scope)
+	nk, kErr := NormalizeKey(w.Key)
+	if sErr != nil || kErr != nil {
+		return ReconcileItemResult{Scope: w.Scope, Key: w.Key, Action: "error", Error: cmp.Or(sErr, kErr).Error()}, false, nil
+	}
+	existing, _ := getByScopeKey(tx, ns, nk)
+	src := cmp.Or(strings.TrimSpace(w.Source), "reflector")
+
+	if existing != nil && existing.Status == "suppressed" && src != "human" {
+		return ReconcileItemResult{Scope: ns, Key: nk, Action: "suppressed_skip", Revision: existing.Revision}, false, nil
+	}
+	if existing != nil && existing.Pinned && src != "human" && existing.ContentHash != ContentHash(w.Summary, w.Body) {
+		res, mutated := createPinnedChallengerTx(tx, existing, ns, nk, src, device, harness, w, nowTime, nowISO)
+		return res, mutated, nil
+	}
+
+	ur, uErr := upsertTx(tx, UpsertParams{
+		Scope:            ns,
+		Key:              nk,
+		Kind:             cmp.Or(w.Kind, "project"),
+		Status:           cmp.Or(w.Status, "active"),
+		Pinned:           w.Pinned,
+		ValidUntil:       w.ValidUntil,
+		Summary:          w.Summary,
+		Body:             w.Body,
+		Source:           src,
+		Device:           device,
+		Harness:          harness,
+		Reason:           cmp.Or(w.Reason, "reflected"),
+		Links:            w.Links,
+		ExpectedRevision: w.ExpectedRevision,
+	}, nowTime)
+	if uErr != nil {
+		if ce, ok := errors.AsType[*ConflictError](uErr); ok {
+			return ReconcileItemResult{Scope: ns, Key: nk, Action: "conflict", Revision: ce.CurrentRevision, Error: ce.Error()}, false, nil
+		}
+		return ReconcileItemResult{Scope: ns, Key: nk, Action: "error", Error: uErr.Error()}, false, nil
+	}
+	for _, ev := range w.Evidence {
+		ev.Revision = ur.Item.Revision
+		if _, evErr := insertEvidenceTx(tx, ur.Item.ID, ur.Item.Revision, ev, nowISO); evErr != nil {
+			return ReconcileItemResult{}, false, evErr
+		}
+	}
+	return ReconcileItemResult{
+		Scope: ur.Item.Scope, Key: ur.Item.Key, Action: ur.Action, Revision: ur.Item.Revision,
+	}, ur.Action == "created" || ur.Action == "updated", nil
+}
+
+// Reconcile atomically applies reflected/extracted writes with CAS checks, pinned-conflict safety, links, and evidence.
+func (s *Store) Reconcile(writes []ReconcileWrite, device, harness string) ([]ReconcileItemResult, error) {
 	if len(writes) == 0 {
-		return nil, false, nil
+		return nil, nil
 	}
 	if len(writes) > MaxSyncBatch {
-		return nil, false, newMemoryErr(fmt.Sprintf("reconcile batch exceeds %d items", MaxSyncBatch), 400)
+		return nil, newMemoryErr(fmt.Sprintf("reconcile batch exceeds %d items", MaxSyncBatch), 400)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	db, err := s.dbLocked()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if !getPolicyLocked(db).Enabled {
-		return nil, false, nil
+		return nil, nil
 	}
 	tx, err := db.Begin()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	now := registry.NowISO()
+	nowTime := s.now()
+	nowISO := nowTime.Format(time.RFC3339)
 	results := make([]ReconcileItemResult, 0, len(writes))
-	anyQueued := false
 	anyMutated := false
+
 	for _, w := range writes {
-		ur, uErr := upsertTx(tx, UpsertParams{
-			Scope:            w.Scope,
-			Key:              w.Key,
-			Kind:             cmp.Or(w.Kind, "reference"),
-			Tier:             w.Tier,
-			Status:           cmp.Or(w.Status, "active"),
-			Summary:          w.Summary,
-			Body:             w.Body,
-			Source:           cmp.Or(w.Source, "assistant_extract"),
-			Device:           device,
-			Harness:          harness,
-			Reason:           cmp.Or(w.Reason, "extracted"),
-			ExpectedRevision: w.ExpectedRevision,
-		})
-		if uErr != nil {
-			if ce, ok := errors.AsType[*ConflictError](uErr); ok {
-				results = append(results, ReconcileItemResult{
-					Scope: w.Scope, Key: w.Key, Action: "conflict", Revision: ce.CurrentRevision, Error: ce.Error(),
-				})
-				continue
-			}
-			results = append(results, ReconcileItemResult{
-				Scope: w.Scope, Key: w.Key, Action: "error", Error: uErr.Error(),
-			})
-			continue
+		res, mutated, wErr := reconcileSingleWriteTx(tx, w, device, harness, nowTime, nowISO)
+		if wErr != nil {
+			return nil, wErr
 		}
-		if ur.Action == "created" || ur.Action == "updated" {
+		results = append(results, res)
+		if mutated {
 			anyMutated = true
 		}
-		if ur.Queued {
-			anyQueued = true
-		}
-		for _, ev := range w.Evidence {
-			ev.Revision = ur.Item.Revision
-			if _, evErr := insertEvidenceTx(tx, ur.Item.ID, ur.Item.Revision, ev, now); evErr != nil {
-				return nil, false, evErr
-			}
-		}
-		results = append(results, ReconcileItemResult{
-			Scope:    ur.Item.Scope,
-			Key:      ur.Item.Key,
-			Action:   ur.Action,
-			Revision: ur.Item.Revision,
-			Queued:   ur.Queued,
-		})
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if anyMutated {
 		s.invalidateVectorCache()
 	}
-	return results, anyQueued, nil
+	return results, nil
 }

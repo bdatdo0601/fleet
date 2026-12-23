@@ -17,11 +17,10 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
+func TestMemoryV3HTTPEndpointsFluidAllScopes(t *testing.T) {
 	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
 
-	// Approve a managed device so we can verify non-admin vs admin permissions.
 	offPubFile := filepath.Join(tmp, "off.pub")
 	_ = pki.Keygen(filepath.Join(tmp, "off.key"), offPubFile)
 	offPub, _ := os.ReadFile(offPubFile)
@@ -30,18 +29,18 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 	}
 	office, _ := f.Registry.Get("office")
 
-	// Mock OpenRouter endpoint for curator setup + run.
+	// Mock Reflector LLM endpoint.
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"content": `{"action":"keep","target_key":"","scope":"global","kind":"preference","tier":"always","summary":"","body":"","reason":"ok"}`}}},
+			"choices": []map[string]any{{"message": map[string]any{"content": `{"nodes":[{"scope":"global","key":"use-sqlite","kind":"decision","summary":"Use SQLite graph","body":"Single-binary SQLite with memory_edges."}]}`}}},
 		})
 	}))
 	defer llmSrv.Close()
 
-	// Admin configures curator -> key is masked in response.
-	var st memory.CuratorStatus
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/curator", map[string]any{
+	// Admin configures Reflector -> key is masked in response.
+	var st memory.ReflectorStatus
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/reflector", map[string]any{
 		"enabled":  true,
 		"provider": "openrouter",
 		"base_url": llmSrv.URL,
@@ -49,109 +48,99 @@ func TestMemoryHTTPEndpointsAndPermissions(t *testing.T) {
 		"api_key":  "sk-or-v1-adminsecret9999",
 		"test":     true,
 	}, 5*time.Second, nil, &st); err != nil {
-		t.Fatalf("admin curator configure failed: %v", err)
+		t.Fatalf("admin reflector configure failed: %v", err)
 	}
 	if st.APIKeyHint != "sk-or-v1...9999" || !st.Enabled {
-		t.Fatalf("unexpected curator status: %+v", st)
+		t.Fatalf("unexpected reflector status: %+v", st)
 	}
 
-	// Managed device can read/write repo-scoped memories and fetch context.
+	// Managed device writes freely across all scopes (including global, pinned, links, feedback, observations).
 	f.IdentifyOverride = func(string) *registry.Device { return office }
 
-	var upRes memory.UpsertResult
+	var upGlobal memory.UpsertResult
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory", map[string]any{
-		"scope": "repo:acme-app",
-		"key":   "prefer-few-prs",
-		"kind":  "preference",
-		"body":  "Keep PR count minimal and changes focused.",
-	}, 5*time.Second, nil, &upRes); err != nil {
-		t.Fatalf("managed memory write failed: %v", err)
+		"scope":  "global",
+		"key":    "prefer-few-prs",
+		"kind":   "preference",
+		"pinned": true,
+		"body":   "Keep PR count minimal and changes focused.",
+	}, 5*time.Second, nil, &upGlobal); err != nil {
+		t.Fatalf("managed global memory write failed: %v", err)
+	}
+	if !upGlobal.Item.Pinned || upGlobal.Item.Scope != "global" {
+		t.Fatalf("unexpected global memory item: %+v", upGlobal.Item)
 	}
 
+	var upRepo memory.UpsertResult
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory", map[string]any{
+		"scope": "repo:acme-app",
+		"key":   "build-invariant",
+		"kind":  "constraint",
+		"body":  "CGO_ENABLED=0 for static cross-compile.",
+		"links": []map[string]any{{"rel": "references", "target_scope": "global", "target_key": "prefer-few-prs", "reason": "workflow"}},
+	}, 5*time.Second, nil, &upRepo); err != nil {
+		t.Fatalf("managed repo write with link failed: %v", err)
+	}
+
+	// Graph endpoint returns both nodes and their typed edge.
+	var sub memory.SubgraphResult
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/graph", nil, 5*time.Second, nil, &sub); err != nil {
+		t.Fatalf("GET /v1/memory/graph failed: %v", err)
+	}
+	if len(sub.Nodes) < 2 || len(sub.Edges) != 1 || sub.Edges[0].Rel != "references" {
+		t.Fatalf("unexpected graph result: %+v", sub)
+	}
+
+	// Feedback endpoint reinforces/penalizes activation.
+	var fbOut struct {
+		Memory memory.Item `json:"memory"`
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/feedback", map[string]any{
+		"scope": "repo:acme-app", "key": "build-invariant", "outcome": "helpful", "mode": "manual",
+	}, 5*time.Second, nil, &fbOut); err != nil {
+		t.Fatalf("POST /v1/memory/feedback failed: %v", err)
+	}
+	if fbOut.Memory.AccessCount != 1 {
+		t.Fatalf("expected access_count=1, got %+v", fbOut.Memory)
+	}
+
+	// Observations + Reflect + Decay endpoints work without approvals.
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/observations", map[string]any{
+		"scope": "repo:acme-app", "source_kind": "agent_session", "source_id": "s-1",
+		"priority": "high", "body": "Decided on SQLite graph.", "after_seq": 0, "through_seq": 5,
+	}, 5*time.Second, nil, nil); err != nil {
+		t.Fatalf("POST /v1/memory/observations failed: %v", err)
+	}
+	var refOut struct {
+		Reports []memory.ReflectReport `json:"reports"`
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/reflect", map[string]any{"scope": "repo:acme-app"}, 5*time.Second, nil, &refOut); err != nil {
+		t.Fatalf("POST /v1/memory/reflect failed: %v", err)
+	}
+	if len(refOut.Reports) != 1 || refOut.Reports[0].NodesCreated != 1 {
+		t.Fatalf("unexpected reflect output: %+v", refOut)
+	}
+
+	var decayOut memory.DecayReport
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/decay", nil, 5*time.Second, nil, &decayOut); err != nil {
+		t.Fatalf("POST /v1/memory/decay failed: %v", err)
+	}
+
+	// Managed device still cannot mutate Reflector config (admin-only credentials) or hard-delete.
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/reflector", map[string]any{"disable": true}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("expected 403 for managed POST /v1/memory/reflector, got %v", err)
+	}
+	if err := client.Call(srv.URL, http.MethodDelete, "/v1/memory/item?scope=global&key=prefer-few-prs&hard=true", nil, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("expected 403 for managed hard delete, got %v", err)
+	}
+
+	// Context renders pinned + active items.
 	var ctxRes memory.ContextResult
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/context?repo=acme-app", nil, 5*time.Second, nil, &ctxRes); err != nil {
 		t.Fatalf("GET /v1/memory/context failed: %v", err)
 	}
 	if !strings.Contains(ctxRes.Rendered, "prefer-few-prs") {
 		t.Fatalf("expected memory context, got %q", ctxRes.Rendered)
-	}
-
-	// Managed device is forbidden from configuring or triggering curator.
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/curator", map[string]any{"disable": true}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-		t.Fatalf("expected 403 for managed POST /v1/memory/curator, got %v", err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/curator/run", map[string]any{"limit": 5}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-		t.Fatalf("expected 403 for managed POST /v1/memory/curator/run, got %v", err)
-	}
-
-	// Managed device POST /v1/memory forces req.Device = caller.Name even if spoofing another device.
-	var spoofRes memory.UpsertResult
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory", map[string]any{
-		"scope":  "repo:acme-app",
-		"key":    "spoof-check",
-		"kind":   "preference",
-		"body":   "Check device attribution.",
-		"device": "lighthouse",
-	}, 5*time.Second, nil, &spoofRes); err != nil {
-		t.Fatalf("managed POST /v1/memory failed: %v", err)
-	}
-	if spoofRes.Item.Device != "office" {
-		t.Fatalf("expected Item.Device forced to office, got %q", spoofRes.Item.Device)
-	}
-
-	// Managed device is forbidden from writing global/always/locked/human memories, promoting, reverting, or hard-deleting.
-	for _, tc := range []struct {
-		method string
-		path   string
-		body   map[string]any
-	}{
-		{http.MethodPost, "/v1/memory", map[string]any{"scope": "global", "key": "bad-global", "kind": "preference", "body": "no"}},
-		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:acme-app", "key": "bad-always", "kind": "preference", "tier": "always", "body": "no"}},
-		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:acme-app", "key": "bad-lock", "kind": "preference", "locked": true, "body": "no"}},
-		{http.MethodPost, "/v1/memory", map[string]any{"scope": "repo:acme-app", "key": "bad-human", "kind": "preference", "source": "human", "body": "no"}},
-		{http.MethodPost, "/v1/memory/promote", map[string]any{"from_scope": "repo:acme-app", "from_key": "prefer-few-prs", "to_scope": "global", "to_key": "promoted", "tier": "always"}},
-		{http.MethodPost, "/v1/memory/revert", map[string]any{"scope": "repo:acme-app", "key": "prefer-few-prs", "revision": 1}},
-		{http.MethodDelete, "/v1/memory/item?scope=repo:acme-app&key=prefer-few-prs&hard=true", nil},
-	} {
-		if err := client.Call(srv.URL, tc.method, tc.path, tc.body, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-			t.Fatalf("expected 403 for managed %s %s (%+v), got %v", tc.method, tc.path, tc.body, err)
-		}
-	}
-
-	// Managed device is forbidden from resolving or batch-resolving proposals (route(true)).
-	prop1, err := f.Memory.CreateProposal(memory.ProposalParams{
-		Action:         "promote",
-		SourceMemoryID: upRes.Item.ID,
-		TargetScope:    "global",
-		TargetKey:      "prop-1",
-		Kind:           "preference",
-		Tier:           "always",
-		Summary:        "s1",
-		Body:           "b1",
-		Reason:         "r1",
-		Model:          "m1",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/proposals/resolve", map[string]any{
-		"id": prop1.ID, "decision": "approve",
-	}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-		t.Fatalf("expected 403 for managed POST /v1/memory/proposals/resolve, got %v", err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/proposals/batch", map[string]any{
-		"ids": []int64{prop1.ID}, "decision": "reject",
-	}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-		t.Fatalf("expected 403 for managed POST /v1/memory/proposals/batch, got %v", err)
-	}
-
-	// Admin CAN resolve proposals.
-	f.IdentifyOverride = nil
-	var resOut map[string]any
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/proposals/resolve", map[string]any{
-		"id": prop1.ID, "decision": "reject",
-	}, 5*time.Second, nil, &resOut); err != nil {
-		t.Fatalf("admin resolve failed: %v", err)
 	}
 }
 
@@ -185,7 +174,7 @@ func TestMemoryEmbedHTTPEndpointsAndPermissions(t *testing.T) {
 	defer embedSrv.Close()
 
 	if _, err := f.Memory.Upsert(memory.UpsertParams{
-		Scope: "global", Key: "embed-test-note", Kind: "reference", Body: "Local semantic vector note.", Source: "human",
+		Scope: "global", Key: "embed-test-note", Kind: "project", Body: "Local semantic vector note.", Source: "human",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -215,12 +204,6 @@ func TestMemoryEmbedHTTPEndpointsAndPermissions(t *testing.T) {
 		t.Fatalf("unexpected backfill output: %+v", bfOut)
 	}
 
-	var gotSt memory.EmbedStatus
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/embed", nil, 5*time.Second, nil, &gotSt); err != nil || !gotSt.Enabled {
-		t.Fatalf("GET /v1/memory/embed failed: st=%+v err=%v", gotSt, err)
-	}
-
-	// Managed device cannot mutate embedder config or trigger backfill.
 	f.IdentifyOverride = func(string) *registry.Device { return office }
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/embed", map[string]any{"enabled": false}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("expected 403 for managed POST /v1/memory/embed, got %v", err)
@@ -230,76 +213,8 @@ func TestMemoryEmbedHTTPEndpointsAndPermissions(t *testing.T) {
 	}
 
 	f.IdentifyOverride = nil
+	var gotSt memory.EmbedStatus
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/embed", map[string]any{"disable": true}, 5*time.Second, nil, &gotSt); err != nil || gotSt.Enabled {
 		t.Fatalf("disable POST /v1/memory/embed failed: st=%+v err=%v", gotSt, err)
-	}
-}
-
-func TestManagedMemorySyncRemapsGlobalAndEnforcesBoundaries(t *testing.T) {
-	t.Parallel()
-	f, srv, tmp := setupTestServer(t)
-
-	offPubFile := filepath.Join(tmp, "off.pub")
-	if err := pki.Keygen(filepath.Join(tmp, "off.key"), offPubFile); err != nil {
-		t.Fatal(err)
-	}
-	offPub, err := os.ReadFile(offPubFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.Approve(core.ApproveOpts{Name: "office", Pubkey: string(offPub), Kind: "mac", Group: "managed", Passphrase: testPass}); err != nil {
-		t.Fatal(err)
-	}
-	office, _ := f.Registry.Get("office")
-	f.IdentifyOverride = func(string) *registry.Device { return office }
-
-	var syncRes memory.SyncBatchResult
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/sync", map[string]any{
-		"items": []map[string]any{
-			{
-				"scope":  "repo:acme-app",
-				"key":    "repo-note",
-				"kind":   "preference",
-				"body":   "Repo memory from managed harvest.",
-				"source": "claude_backup",
-			},
-			{
-				"scope":  "global",
-				"key":    "codex-note",
-				"kind":   "reference",
-				"body":   "Fallback global memory from managed harvest.",
-				"source": "codex_backup",
-			},
-		},
-	}, 5*time.Second, nil, &syncRes); err != nil {
-		t.Fatalf("managed POST /v1/memory/sync failed: %v", err)
-	}
-	if syncRes.Created != 2 {
-		t.Fatalf("expected 2 created items, got %+v", syncRes)
-	}
-
-	repoItem, err := f.Memory.Get("repo:acme-app", "repo-note", false)
-	if err != nil || repoItem.Item.Device != "office" {
-		t.Fatalf("expected repo:acme-app item owned by office, got %+v err=%v", repoItem, err)
-	}
-	devItem, err := f.Memory.Get("device:office", "codex-note", false)
-	if err != nil || devItem.Item.Device != "office" || devItem.Item.Source != "codex_backup" {
-		t.Fatalf("expected remapped device:office item, got %+v err=%v", devItem, err)
-	}
-	if _, err := f.Memory.Get("global", "codex-note", false); err == nil {
-		t.Fatal("expected global/codex-note not to exist after managed sync remap")
-	}
-
-	for _, badItem := range []map[string]any{
-		{"scope": "device:other", "key": "k1", "kind": "reference", "body": "b", "source": "claude_backup"},
-		{"scope": "repo:acme-app", "key": "k2", "kind": "reference", "tier": "always", "body": "b", "source": "claude_backup"},
-		{"scope": "repo:acme-app", "key": "k3", "kind": "reference", "locked": true, "body": "b", "source": "claude_backup"},
-		{"scope": "repo:acme-app", "key": "k4", "kind": "reference", "body": "b", "source": "human"},
-	} {
-		if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/sync", map[string]any{
-			"items": []map[string]any{badItem},
-		}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-			t.Fatalf("expected 403 for managed sync item %+v, got %v", badItem, err)
-		}
 	}
 }

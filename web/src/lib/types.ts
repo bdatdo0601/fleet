@@ -2,7 +2,10 @@ import type { HITLScorecard } from './chat/permissions';
 import type { WidgetActionState } from './chat/widgetActionState';
 import type { JsonObject, JsonValue } from './decode';
 import type { ExternalLink } from './externalLinks';
+import type { OverviewMemorySummary, OverviewReflectorSummary } from './memoryV2';
 import type { EventDecision, FleetEvent } from './triageTypes';
+
+export type { OverviewMemorySummary, OverviewReflectorSummary };
 
 export type BadgeVariant = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
 
@@ -34,16 +37,6 @@ export interface OverviewAgentsSummary {
   closed?: number;
 }
 
-export interface OverviewMemorySummary {
-  total?: number;
-  active?: number;
-  always_count?: number;
-  searchable_count?: number;
-  archived?: number;
-  total_revisions?: number;
-  pending_proposals?: number;
-}
-
 export interface OverviewAssistantSummary {
   enabled?: boolean;
   pending_approvals?: number;
@@ -65,14 +58,6 @@ export interface OverviewServerInfo {
   arch?: string;
   built_at?: string;
   tls_domain?: string;
-}
-
-export interface OverviewCuratorSummary {
-  enabled?: boolean;
-  configured?: boolean;
-  pending_jobs?: number;
-  last_error?: string;
-  failed_jobs?: number;
 }
 
 export interface OverviewData {
@@ -113,7 +98,7 @@ export interface OverviewData {
   };
   agents?: OverviewAgentsSummary;
   memory?: OverviewMemorySummary;
-  curator?: OverviewCuratorSummary;
+  reflector?: OverviewReflectorSummary;
   assistant?: OverviewAssistantSummary;
   usage?: HarnessUsageItem[];
 }

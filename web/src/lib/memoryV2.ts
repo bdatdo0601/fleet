@@ -4,19 +4,33 @@ import type { MemoryEntry } from './memory';
 
 export const MEMORY_KINDS = [
   'preference',
-  'feedback',
+  'constraint',
+  'decision',
+  'procedure',
   'project',
-  'reference',
   'commitment',
   'person',
+  'resource',
+] as const;
+
+export const MEMORY_EDGE_RELS = [
+  'supersedes',
+  'overrides',
+  'derived_from',
+  'requires',
+  'supports',
+  'contradicts',
+  'references',
+  'part_of',
 ] as const;
 
 export const MEMORY_SCOPE_SUGGESTIONS = [
   'global',
   'assistant',
+  'wiki:agent',
   'channel:general',
-  'channel:fleet-ops',
   'project:fleet',
+  'repo:fleet',
 ] as const;
 
 export interface MemoryPolicy {
@@ -24,18 +38,58 @@ export interface MemoryPolicy {
   agent_read_enabled: boolean;
 }
 
+export interface OverviewMemorySummary {
+  total?: number;
+  active?: number;
+  dormant?: number;
+  archived?: number;
+  superseded?: number;
+  suppressed?: number;
+  pinned_count?: number;
+  edge_count?: number;
+  observation_count?: number;
+  unreflected_observations?: number;
+  unreflected_tokens?: number;
+  contradiction_count?: number;
+  total_revisions?: number;
+}
+
+export interface OverviewReflectorSummary {
+  enabled?: boolean;
+  configured?: boolean;
+  pending_jobs?: number;
+  last_error?: string;
+  failed_jobs?: number;
+  unreflected_observations?: number;
+  unreflected_tokens?: number;
+}
+
 export interface MemoryEvidence {
   id: number;
-  scope: string;
-  key: string;
+  memory_id?: number;
+  scope?: string;
+  key?: string;
   revision: number;
+  observation_id?: number;
   source_kind: string;
   channel_id?: string;
   topic_id?: string;
-  msg_id?: number;
   session_id?: string;
+  after_seq?: number;
+  through_seq?: number;
   excerpt: string;
   created_at?: string;
+}
+
+export interface RecallHit {
+  message_id: number;
+  channel_id: string;
+  topic_id: string;
+  topic_title?: string;
+  topic_status?: string;
+  role: string;
+  snippet: string;
+  created_at: string;
 }
 
 export interface TopicCompaction {
@@ -48,39 +102,10 @@ export interface TopicCompaction {
   from_msg_id: number;
   through_msg_id: number;
   summary_markdown: string;
-  open_loops?: string[];
   source_tokens: number;
   summary_tokens: number;
-  model?: string;
   created_at: string;
   adopted_at?: string;
-}
-
-export interface MemoryExtractionJob {
-  id: number;
-  channel_id: string;
-  topic_id: string;
-  after_msg_id: number;
-  through_msg_id: number;
-  trigger_kind: string;
-  intent: string;
-  status: string;
-  attempts: number;
-  last_error?: string;
-  extracted_count: number;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface RecallHit {
-  message_id: number;
-  channel_id: string;
-  topic_id: string;
-  topic_title?: string;
-  topic_status?: string;
-  role: string;
-  snippet: string;
-  created_at: string;
 }
 
 interface BulkActionResponse {
@@ -146,7 +171,7 @@ export function unsuppressMemory(
 
 export function bulkMemoryAction(
   items: Array<{ scope: string; key: string }>,
-  action: 'suppress' | 'archive' | 'promote_always' | 'move_scope',
+  action: 'pin' | 'unpin' | 'suppress' | 'archive' | 'move_scope',
   targetScope = '',
   reason = 'web_bulk'
 ) {
@@ -158,34 +183,35 @@ export function bulkMemoryAction(
   });
 }
 
-export async function fetchMemoryEvidence(scope: string, key: string, signal?: AbortSignal) {
-  const qs = new URLSearchParams({ scope, key, limit: '50' });
+export async function fetchMemoryEvidence(
+  scope: string,
+  key: string,
+  limit = 20,
+  signal?: AbortSignal
+) {
+  const q = new URLSearchParams({ scope, key, limit: String(limit) });
 
-  const res = await api<{ evidence?: MemoryEvidence[] }>(
+  const data = await api<{ evidence?: MemoryEvidence[] }>(
     'GET',
-    `/v1/memory/evidence?${qs.toString()}`,
+    `/v1/memory/evidence?${q.toString()}`,
     undefined,
     { signal }
   );
 
-  return res.evidence || [];
+  return data.evidence || [];
 }
 
 export async function fetchTopicCompactions(topicId = '', signal?: AbortSignal) {
-  const qs = new URLSearchParams({ limit: '50' });
+  const qs = topicId ? `?topic_id=${encodeURIComponent(topicId)}` : '';
 
-  if (topicId.trim()) {
-    qs.set('topic_id', topicId.trim());
-  }
-
-  const res = await api<{ compactions?: TopicCompaction[] }>(
+  const data = await api<{ compactions?: TopicCompaction[] }>(
     'GET',
-    `/v1/assistant/compactions?${qs.toString()}`,
+    `/v1/assistant/compactions${qs}`,
     undefined,
     { signal }
   );
 
-  return res.compactions || [];
+  return data.compactions || [];
 }
 
 export function compactTopicNow(topicId: string) {
@@ -196,66 +222,19 @@ export function compactTopicNow(topicId: string) {
   );
 }
 
-export function discardCompactionCandidate(compactionId: string) {
-  return api<{ ok: boolean }>(
-    'POST',
-    `/v1/assistant/compactions/${encodeURIComponent(compactionId)}/discard`,
-    {}
-  );
-}
-
-export async function fetchMemoryExtractions(status = '', signal?: AbortSignal) {
-  const qs = new URLSearchParams({ limit: '50' });
-
-  if (status.trim()) {
-    qs.set('status', status.trim());
-  }
-
-  const res = await api<{ extractions?: MemoryExtractionJob[]; pending?: number }>(
-    'GET',
-    `/v1/assistant/memory/extractions?${qs.toString()}`,
-    undefined,
-    { signal }
-  );
-
-  return {
-    extractions: res.extractions || [],
-    pending: res.pending ?? 0,
-  };
-}
-
-export function runMemoryExtractor(limit = 20) {
-  return api<{ processed: number; pending: number }>('POST', '/v1/assistant/memory/extract', {
-    limit,
-  });
-}
-
-export function setExtractionStatus(id: number, status: 'queued' | 'skipped') {
-  return api<{ ok: boolean }>('POST', `/v1/assistant/memory/extractions/${id}/status`, { status });
-}
-
-export async function searchTranscriptRecall(
-  q: string,
-  channel = '',
-  includeArchived = true,
+export function searchTranscriptRecall(
+  query: string,
+  channelId = '',
+  limit = 15,
   signal?: AbortSignal
 ) {
-  const qs = new URLSearchParams({
-    q: q.trim(),
-    include_archived: includeArchived ? '1' : '0',
-    limit: '30',
-  });
+  const q = new URLSearchParams({ q: query, limit: String(limit) });
 
-  if (channel.trim()) {
-    qs.set('channel', channel.trim());
+  if (channelId.trim()) {
+    q.set('channel', channelId.trim());
   }
 
-  const res = await api<{ hits?: RecallHit[] }>(
-    'GET',
-    `/v1/assistant/recall?${qs.toString()}`,
-    undefined,
-    { signal }
-  );
-
-  return res.hits || [];
+  return api<{ hits?: RecallHit[] }>('GET', `/v1/assistant/recall?${q.toString()}`, undefined, {
+    signal,
+  });
 }

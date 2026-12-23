@@ -125,8 +125,6 @@ type FleetDeps interface {
 	MemoryGet(scope, key string) (any, error)
 	MemorySet(scope, key, kind, tier, summary, body string) (any, error)
 	MemoryContext(repo, device string) (string, error)
-	ListMemoryProposals(status string, limit int) (any, error)
-	DecideMemoryProposal(id int64, approve bool) (any, error)
 	ListEvents(f events.Filter) ([]events.Event, error)
 	ObservedEventCategories(limit int) ([]events.ObservedEventCategory, error)
 	OwnerPolicy() (OwnerPolicy, error)
@@ -153,7 +151,7 @@ type DeadEventAccess interface {
 	SetConsumerCursor(consumerName string, lastEventID int64) error
 }
 
-// MemoryV2Deps is an optional FleetDeps extension for unified v2 long-term memory operations.
+// MemoryV2Deps is an optional FleetDeps extension for unified v3 fluid graph memory operations.
 type MemoryV2Deps interface {
 	MemoryAssistantContext(channelID string) (string, error)
 	MemoryTriageContext() (map[string]any, error)
@@ -162,6 +160,12 @@ type MemoryV2Deps interface {
 	MemoryListEvidence(scope, key string, limit int) (any, error)
 	MemoryAddEvidence(scope, key string, p memory.AddEvidenceParams) (any, error)
 	MemoryPolicy() (memory.Policy, error)
+	MemoryAddObservation(p memory.ObservationParams) (memory.Observation, bool, error)
+	MemorySyncWikiResource(p memory.WikiResourceParams) (memory.Item, error)
+	MemoryArchiveMissingWikiResources(wikiID string, presentKeys map[string]bool) (int, error)
+	MemoryRecordUsage(p memory.UsageParams) (memory.Item, error)
+	MemoryAddEdge(srcScope, srcKey, rel, dstScope, dstKey, reason string) (memory.EdgeView, error)
+	MemoryGetGraph(f memory.GraphFilter) (memory.SubgraphResult, error)
 }
 
 type publishedPathTracker struct {

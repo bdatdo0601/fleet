@@ -14,8 +14,12 @@ import (
 
 type fakeMemoryV2Deps struct {
 	FleetDeps
-	policy     memory.Policy
-	reconciled []memory.ReconcileWrite
+	policy        memory.Policy
+	reconciled    []memory.ReconcileWrite
+	observations  []memory.ObservationParams
+	wikiSynced    []memory.WikiResourceParams
+	usageRecorded []memory.UsageParams
+	edgesAdded    int
 }
 
 func (f *fakeMemoryV2Deps) MemoryAssistantContext(string) (string, error) {
@@ -50,6 +54,34 @@ func (f *fakeMemoryV2Deps) MemoryAddEvidence(string, string, memory.AddEvidenceP
 	return map[string]bool{"ok": true}, nil
 }
 func (f *fakeMemoryV2Deps) MemoryPolicy() (memory.Policy, error) { return f.policy, nil }
+
+func (f *fakeMemoryV2Deps) MemoryAddObservation(p memory.ObservationParams) (memory.Observation, bool, error) {
+	f.observations = append(f.observations, p)
+	return memory.Observation{ID: int64(len(f.observations)), Scope: p.Scope, Body: p.Body}, true, nil
+}
+
+func (f *fakeMemoryV2Deps) MemorySyncWikiResource(p memory.WikiResourceParams) (memory.Item, error) {
+	f.wikiSynced = append(f.wikiSynced, p)
+	return memory.Item{Scope: "wiki:" + p.WikiID, Key: memory.WikiResourceKey(p.RelPath), Kind: "resource"}, nil
+}
+
+func (f *fakeMemoryV2Deps) MemoryArchiveMissingWikiResources(string, map[string]bool) (int, error) {
+	return 0, nil
+}
+
+func (f *fakeMemoryV2Deps) MemoryRecordUsage(p memory.UsageParams) (memory.Item, error) {
+	f.usageRecorded = append(f.usageRecorded, p)
+	return memory.Item{Scope: p.Scope, Key: p.Key}, nil
+}
+
+func (f *fakeMemoryV2Deps) MemoryAddEdge(srcScope, srcKey, rel, dstScope, dstKey, reason string) (memory.EdgeView, error) {
+	f.edgesAdded++
+	return memory.EdgeView{Rel: rel, Reason: reason, SrcScope: srcScope, SrcKey: srcKey, DstScope: dstScope, DstKey: dstKey}, nil
+}
+
+func (f *fakeMemoryV2Deps) MemoryGetGraph(memory.GraphFilter) (memory.SubgraphResult, error) {
+	return memory.SubgraphResult{}, nil
+}
 
 func newMemoryV2TestEngine(t *testing.T, reply string) (*Engine, *fakeMemoryV2Deps) {
 	t.Helper()
@@ -158,8 +190,8 @@ func TestMemoryV2CompactionRecallIncognitoAndCutover(t *testing.T) {
 		t.Fatalf("unexpected handoff block: %s", hb)
 	}
 
-	// 4. Unified extractor drains jobs and attaches evidence.
-	extEng, extDeps := newMemoryV2TestEngine(t, `[{"scope":"assistant","key":"solar-quote","kind":"project","tier":"searchable","summary":"Solar quote open","body":"Waiting on vendor Friday.","evidence_msg_ids":[1]}]`)
+	// 4. Unified extractor drains jobs, appends Mastra observation, and attaches evidence.
+	extEng, extDeps := newMemoryV2TestEngine(t, `[{"scope":"assistant","key":"solar-quote","kind":"project","summary":"Solar quote open","body":"Waiting on vendor Friday.","evidence_msg_ids":[1]}]`)
 	extTop, _ := extEng.CreateChannelTopicWithOptions("general", "Solar", "", false)
 	m1, _ := extEng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: extTop.ID, Role: "user", Content: "Getting solar quote today"})
 	m2, _ := extEng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, TopicID: extTop.ID, Role: "assistant", Content: "Great, track vendor Friday."})
@@ -173,27 +205,14 @@ func TestMemoryV2CompactionRecallIncognitoAndCutover(t *testing.T) {
 	if len(extDeps.reconciled) != 1 || extDeps.reconciled[0].Key != "solar-quote" {
 		t.Fatalf("expected solar-quote reconciled, got %+v", extDeps.reconciled)
 	}
+	if len(extDeps.observations) != 1 {
+		t.Fatalf("expected 1 Mastra observation appended, got %+v", extDeps.observations)
+	}
 
-	// 5. Legacy cutover archives REFLECTIONS.md + OBSERVATIONS.md and reconciles into assistant scope.
-	v, _ := eng.Vault()
-	_, _ = v.WriteFile("_agent/memory/REFLECTIONS.md", "# Reflections\n- Prefers concise bullet replies.\n")
-	cutEng, cutDeps := newMemoryV2TestEngine(t, `[{"scope":"assistant","key":"concise-style","kind":"preference","tier":"always","summary":"Prefers concise bullets","body":"Keep replies concise and bulleted."}]`)
-	cv, _ := cutEng.Vault()
-	_, _ = cv.WriteFile("_agent/memory/REFLECTIONS.md", "# Reflections\n- Prefers concise bullet replies.\n")
-	n, err := cutEng.RunLegacyMemoryCutover(context.Background())
-	if err != nil || n != 1 {
-		t.Fatalf("expected legacy cutover extracted=1, got %d err=%v", n, err)
-	}
-	if len(cutDeps.reconciled) != 1 || cutDeps.reconciled[0].Source != "legacy_cutover" {
-		t.Fatalf("unexpected cutover reconciled: %+v", cutDeps.reconciled)
-	}
-	arch, err := cv.ReadFile(legacyCutoverArchivePath)
-	if err != nil || !strings.Contains(arch, "concise bullet") {
-		t.Fatalf("expected archive backup, got %q err=%v", arch, err)
-	}
-	// Idempotent second call.
-	if n2, err2 := cutEng.RunLegacyMemoryCutover(context.Background()); err2 != nil || n2 != 0 {
-		t.Fatalf("expected idempotent second cutover=0, got %d err=%v", n2, err2)
+	// 5. Wiki markdown parser extracts title, summary, [[wikilinks]], and frontmatter sources.
+	meta := parseWikiPageMetadata("wiki/concepts/memory.md", "---\ntitle: Fluid Memory\nsources: [raw/neptune.md]\n---\n# Fluid Memory\nCombines [[wiki/comparisons/graph-dbs]] and [[mastra-om|Mastra]].\n")
+	if meta.Title != "Fluid Memory" || len(meta.Links) != 2 || len(meta.Sources) != 1 || meta.Sources[0] != "raw/neptune.md" {
+		t.Fatalf("unexpected parsed wiki metadata: %+v", meta)
 	}
 	_ = deps
 }

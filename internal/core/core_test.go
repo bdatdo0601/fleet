@@ -962,7 +962,6 @@ func TestAssistantDepsMemorySearchScopeAll(t *testing.T) {
 		Scope:   "global",
 		Key:     "spawn-merge-proactively",
 		Kind:    "preference",
-		Tier:    "always",
 		Summary: "Let spawned sessions merge proactively",
 		Body:    "Pass merge when ready in spawn prompts.",
 		Source:  "fleet",

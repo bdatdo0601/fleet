@@ -204,8 +204,8 @@ func sampleOpsHealthOnce(ctx context.Context, fleet *core.Fleet, bridge *Assista
 	if vlSpend := queryVLTodaySpend(ctx, fleet); vlSpend > ops.DailySpendUSD {
 		ops.DailySpendUSD = vlSpend
 	}
-	if fleet.Curator != nil {
-		st := fleet.Curator.Status()
+	if fleet.Reflector != nil {
+		st := fleet.Reflector.Status()
 		ops.CuratorEnabled = st.Enabled
 		ops.CuratorConfigured = st.Configured
 		ops.CuratorModel = st.Model
