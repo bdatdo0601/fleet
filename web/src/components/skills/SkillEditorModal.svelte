@@ -5,7 +5,25 @@
   import { handleTextareaSubmitKeydown } from "../../lib/textareaSubmit";
   import Field from "../Field.svelte";
 
-  const DEFAULT_SKILL_TEMPLATE = `---
+  function buildSkillTemplate(packSlug = "") {
+    const clean = packSlug.trim();
+
+    if (clean) {
+      return `---
+name: ${clean}
+description: Guidance for using the ${clean} Tool Pack
+tags: [assistant]
+tool_packs: [${clean}]
+mcp_servers: [${clean}]
+---
+
+# Instructions
+
+Describe step-by-step how the assistant should use tools in the \`${clean}\` pack.
+`;
+    }
+
+    return `---
 name: my-skill
 description: Short 1-line summary for progressive skill discovery
 tags: [assistant]
@@ -13,6 +31,7 @@ tags: [assistant]
 # fleet_delivery: mcp
 # exposure: personal_devices
 # fleet_repos: [fleet]
+# tool_packs: [my-pack]
 # mcp_servers: [my-mcp]
 # local_mcp_servers: [chrome]
 ---
@@ -21,23 +40,63 @@ tags: [assistant]
 
 Describe step-by-step how the assistant should execute this workflow using Fleet and Vault tools.
 `;
+  }
 
   interface Props {
     existing?: SkillRecord | null;
+    initialPackSlug?: string;
     onSaved?: () => void | Promise<void>;
+    onNavigate?: (hash: string) => void;
   }
 
-  let { existing = null, onSaved }: Props = $props();
+  let { existing = null, initialPackSlug = "", onSaved, onNavigate }: Props = $props();
 
   const isNew = $derived(!existing);
   let name = $state("");
-  let content = $state(DEFAULT_SKILL_TEMPLATE);
+  let content = $state(buildSkillTemplate());
   let saving = $state(false);
 
-  $effect(() => {
-    name = existing ? existing.name : "";
-    content = existing ? existing.content || "" : DEFAULT_SKILL_TEMPLATE;
+  const linkedPacks = $derived.by(() => {
+    const seen = new Set<string>();
+
+    for (const item of existing?.tool_packs ?? []) {
+      if (item.trim()) {
+        seen.add(item.trim());
+      }
+    }
+
+    for (const item of existing?.mcp_servers ?? []) {
+      if (item.trim()) {
+        seen.add(item.trim());
+      }
+    }
+
+    return [...seen].sort();
   });
+
+  $effect(() => {
+    if (existing) {
+      name = existing.name;
+      content = existing.content || "";
+    } else if (initialPackSlug) {
+      name = initialPackSlug.trim();
+      content = buildSkillTemplate(initialPackSlug);
+    } else {
+      name = "";
+      content = buildSkillTemplate();
+    }
+  });
+
+  function openPack(slug: string) {
+    const target = `#agent/tools/packs/${encodeURIComponent(slug)}`;
+    appStore.closeModal();
+
+    if (onNavigate) {
+      onNavigate(target);
+    } else {
+      appStore.navigate(target);
+    }
+  }
 
   async function saveSkill() {
     if (saving) {
@@ -82,6 +141,17 @@ Describe step-by-step how the assistant should execute this workflow using Fleet
       />
     {/snippet}
   </Field>
+
+  {#if linkedPacks.length > 0}
+    <div class="flex flex-wrap items-center gap-1.5 text-xs">
+      <span class="text-text-muted">Associated Tool Packs / MCP:</span>
+      {#each linkedPacks as slug (slug)}
+        <button type="button" class="btn btn-sm" onclick={() => openPack(slug)}>
+          pack:{slug} →
+        </button>
+      {/each}
+    </div>
+  {/if}
 
   <Field label="SKILL.md Content">
     {#snippet children(id)}

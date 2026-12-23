@@ -244,10 +244,17 @@
         closeDrawerOnMobile();
         composerRef?.prefillText(promptText);
       },
-      onOpenSettings: (tab) =>
+      onOpenSettings: (tab) => {
+        if (tab === 'integrations' || tab === 'sandbox') {
+          doNavigate(`#agent/tools/${tab}`);
+
+          return;
+        }
+
         openAssistantSettingsModal(doRefresh, doNavigate, {
           initialTab: chatHelpers.parseSettingsTab(tab),
-        }),
+        });
+      },
       onBadgeChange: (info) => {
         schedulesBadge = { count: info.count };
       },

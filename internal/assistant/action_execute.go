@@ -53,6 +53,10 @@ func (e *Engine) PrepareComposerAction(ctx context.Context, req ActionPrepareReq
 	dynOpts := buildActionDynamicOptions(act, actx)
 
 	needsConfirm, confirmReason, _ := e.evaluateActionExecutionGate(ctx, cfg, *ch, act, actx, args)
+	if req.ForceConfirm || e.isUntrustedBriefingID(req.BriefingID) {
+		needsConfirm = true
+		confirmReason = cmp.Or(confirmReason, "Confirm running "+act.Label+" from untrusted Briefing")
+	}
 	note := confirmReason
 	if len(missing) > 0 {
 		note = ""
@@ -141,6 +145,10 @@ func (e *Engine) ExecuteComposerAction(ctx context.Context, req ActionExecuteReq
 	if gateErr != nil {
 		return ActionExecuteResponse{}, gateErr
 	}
+	if req.ForceConfirm || e.isUntrustedBriefingID(req.BriefingID) {
+		needsConfirm = true
+		confirmReason = cmp.Or(confirmReason, "Confirm running "+act.Label+" from untrusted Briefing")
+	}
 	if needsConfirm && !req.Confirmed {
 		var surfPtr *WidgetPayload
 		if surface, sErr := buildActionFormSurface(act, args, nil, nil, dynOpts, confirmReason); sErr == nil {
@@ -185,8 +193,19 @@ func (e *Engine) evaluateActionExecutionGate(
 		return e.evaluateCustomToolActionGate(cfg, ch, act)
 	case ActionTargetBuiltin:
 		return evaluateSpawnActionGate(act, actx, args)
+	case ActionTargetToolPlane:
+		return act.ExecutionPolicy != ActionPolicyAuto, "Confirm running Tool Plane action " + act.Label, nil
 	}
 	return false, "", nil
+}
+
+func (e *Engine) isUntrustedBriefingID(briefingID string) bool {
+	cleanID := strings.TrimSpace(briefingID)
+	if cleanID == "" || e == nil || e.store == nil {
+		return false
+	}
+	brief, err := e.store.GetBriefingItem(cleanID)
+	return err == nil && brief != nil && !brief.Trusted
 }
 
 func (e *Engine) evaluateMCPActionGate(ctx context.Context, cfg Config, ch Channel, act ComposerAction) (bool, string, error) {
@@ -345,6 +364,29 @@ func (e *Engine) dispatchRegisteredActionStage3(
 
 	case ActionTargetHTTP:
 		res, err := e.executePluginHTTPAction(ctx, act, args)
+		if err != nil {
+			return ActionExecuteResponse{}, err
+		}
+		summary := formatActionResultSummary(act.Label, res)
+		return e.finalizeActionResponse(ch, req, act, summary, res, "")
+
+	case ActionTargetToolPlane:
+		if e.toolPlane == nil {
+			return ActionExecuteResponse{}, newErr("Tool Plane client unavailable", http.StatusServiceUnavailable)
+		}
+		trustTier := "trusted"
+		if e.isUntrustedBriefingID(req.BriefingID) {
+			trustTier = "untrusted"
+		}
+		var (
+			res any
+			err error
+		)
+		if req.Autonomous {
+			res, err = e.toolPlane.CallToolAutonomous(ctx, ch.ID, req.TopicID, "", trustTier, act.TargetRef, args)
+		} else {
+			res, err = e.toolPlane.CallTool(ctx, ch.ID, req.TopicID, "", trustTier, act.TargetRef, args)
+		}
 		if err != nil {
 			return ActionExecuteResponse{}, err
 		}

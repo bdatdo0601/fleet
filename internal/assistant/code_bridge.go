@@ -576,7 +576,7 @@ func (b *codeToolBridge) recordToolStart(callID, toolName, argsJSON string) {
 	if b.tctx == nil {
 		return
 	}
-	activeKey := runKey(b.tctx.ChannelID, b.tctx.TopicID)
+	activeKey := b.tctx.activeRunKey(b.tctx.ChannelID, b.tctx.TopicID)
 	summary := summarizeToolCallArgs(toolName, argsJSON)
 	argsPreview := formatToolArgsPreviewForTool(toolName, argsJSON)
 	startedISO := formatTimerUTC(time.Now())
@@ -596,7 +596,10 @@ func (b *codeToolBridge) recordToolStart(callID, toolName, argsJSON string) {
 			Inner:       true,
 		})
 	})
-	runID := b.eng.activeRunID(activeKey, 0)
+	if b.tctx.isSilentVisibility() {
+		return
+	}
+	runID := b.eng.activeRunID(activeKey, b.tctx.eventID())
 	b.eng.publishEvent(StreamEvent{
 		Type:      "run.tool",
 		RunID:     runID,
@@ -623,7 +626,7 @@ func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON, outStr strin
 	if b.tctx == nil {
 		return ToolStep{}
 	}
-	activeKey := runKey(b.tctx.ChannelID, b.tctx.TopicID)
+	activeKey := b.tctx.activeRunKey(b.tctx.ChannelID, b.tctx.TopicID)
 	summary := summarizeToolCallArgs(toolName, argsJSON)
 	argsPreview := formatToolArgsPreviewForTool(toolName, argsJSON)
 	status := "ok"
@@ -653,7 +656,10 @@ func (b *codeToolBridge) recordToolDone(callID, toolName, argsJSON, outStr strin
 	b.tctx.appendStep(step)
 
 	toolCount, innerCount := b.eng.completeActiveToolRun(activeKey, callID, step)
-	runID := b.eng.activeRunID(activeKey, 0)
+	if b.tctx.isSilentVisibility() {
+		return step
+	}
+	runID := b.eng.activeRunID(activeKey, b.tctx.eventID())
 	b.eng.publishEvent(StreamEvent{
 		Type:      "run.tool",
 		RunID:     runID,

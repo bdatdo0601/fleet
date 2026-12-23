@@ -58,6 +58,7 @@ export interface ModalDescriptor {
   onConfirmResolve?: (accepted: boolean) => void;
   wide?: boolean;
   fullscreen?: boolean;
+  disableEscapeClose?: boolean;
   onClose?: () => void;
 }
 
@@ -189,9 +190,13 @@ function normalizeAgentRoute(section: string, sub: string) {
 
   const adminOnly =
     section === 'skills' ||
+    section === 'tools' ||
     section === 'actions' ||
     (section === 'agent' &&
-      (isSubPrefix(sub, 'skills') || isSubPrefix(sub, 'actions') || isSubPrefix(sub, 'triage')));
+      (isSubPrefix(sub, 'skills') ||
+        isSubPrefix(sub, 'tools') ||
+        isSubPrefix(sub, 'actions') ||
+        isSubPrefix(sub, 'triage')));
 
   return { section: 'agent', sub: mappedSub, adminOnly };
 }
@@ -221,6 +226,7 @@ export function normalizeRoute(rawSection: string, rawSub = '') {
 
   if (
     section === 'skills' ||
+    section === 'tools' ||
     section === 'memory' ||
     section === 'actions' ||
     section === 'agent'
@@ -462,6 +468,7 @@ export function createComponentModalDescriptor<TProps extends Record<never, neve
     },
     wide: Boolean(opts.wide),
     fullscreen: Boolean(opts.fullscreen),
+    disableEscapeClose: Boolean(opts.disableEscapeClose),
     onClose: opts.onClose,
   } satisfies ModalDescriptor;
 }

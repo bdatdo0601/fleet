@@ -198,23 +198,38 @@ func TestMixedDigestKeepItemIndicesFiltersExternalLinks(t *testing.T) {
 			Packets []struct {
 				DigestID string `json:"digest_id"`
 			} `json:"packets"`
+			Items []struct {
+				DigestID string `json:"digest_id"`
+			} `json:"items"`
 		}
 		_ = json.Unmarshal([]byte(userMsg), &reqPayload)
-		decisions := make([]map[string]any, 0, len(reqPayload.Packets))
-		for _, pkt := range reqPayload.Packets {
-			decisions = append(decisions, map[string]any{
-				"digest_id":         pkt.DigestID,
-				"action":            "create_briefing",
-				"notify_mode":       "silent",
-				"urgency":           "fyi",
-				"priority_score":    60,
-				"headline":          "Mixed digest: compilers & storage",
-				"summary":           "Two relevant systems essays kept; sponsored ad dropped.",
-				"facts":             []string{"Compiler pass essay", "Storage engine notes"},
-				"keep_item_indices": []int{0, 2},
-			})
+		var outBytes []byte
+		if len(reqPayload.Packets) > 0 {
+			routes := make([]map[string]any, 0, len(reqPayload.Packets))
+			for _, pkt := range reqPayload.Packets {
+				routes = append(routes, map[string]any{
+					"digest_id": pkt.DigestID,
+					"route":     triageRouteSynthesize,
+					"channel":   "general",
+				})
+			}
+			outBytes, _ = json.Marshal(map[string]any{"routes": routes})
+		} else {
+			cards := make([]map[string]any, 0, len(reqPayload.Items))
+			for _, pkt := range reqPayload.Items {
+				cards = append(cards, map[string]any{
+					"digest_id":         pkt.DigestID,
+					"notify_mode":       "silent",
+					"urgency":           "fyi",
+					"priority_score":    60,
+					"headline":          "Mixed digest: compilers & storage",
+					"summary":           "Two relevant systems essays kept; sponsored ad dropped.",
+					"facts":             []string{"Compiler pass essay", "Storage engine notes"},
+					"keep_item_indices": []int{0, 2},
+				})
+			}
+			outBytes, _ = json.Marshal(map[string]any{"cards": cards})
 		}
-		outBytes, _ := json.Marshal(map[string]any{"decisions": decisions})
 		w.Header().Set("Content-Type", "application/json")
 		writeOpenRouterCompletionJSON(w, string(outBytes), "stop")
 	})
@@ -290,31 +305,45 @@ func TestBriefingDoneIsReadAckAndFutureEventResurfaces(t *testing.T) {
 		}
 		var parsed struct {
 			Packets []map[string]any `json:"packets"`
+			Items   []map[string]any `json:"items"`
 		}
 		_ = json.Unmarshal([]byte(userRaw), &parsed)
-		if len(parsed.Packets) == 0 {
+		if len(parsed.Packets) == 0 && len(parsed.Items) == 0 {
 			writeOpenRouterCompletionJSON(w, `{"verdict":"none"}`, "stop")
 			return
 		}
-		mu.Lock()
-		capturedSys = sysMsg
-		capturedReq = capturedStage2Request{UserRaw: userRaw, Packets: parsed.Packets}
-		sawReq = true
-		mu.Unlock()
-
-		decs := make([]map[string]any, 0, len(parsed.Packets))
-		for _, p := range parsed.Packets {
-			decs = append(decs, map[string]any{
-				"digest_id":      p["digest_id"],
-				"action":         "create_briefing",
-				"notify_mode":    "notify",
-				"urgency":        "action",
-				"priority_score": 78,
-				"headline":       "Alice replied in #eng with follow-up",
-				"summary":        "A new reply arrived after you acknowledged the earlier card.",
-			})
+		var outBytes []byte
+		if len(parsed.Packets) > 0 {
+			mu.Lock()
+			capturedReq = capturedStage2Request{UserRaw: userRaw, Packets: parsed.Packets}
+			sawReq = true
+			mu.Unlock()
+			routes := make([]map[string]any, 0, len(parsed.Packets))
+			for _, p := range parsed.Packets {
+				routes = append(routes, map[string]any{
+					"digest_id": p["digest_id"],
+					"route":     triageRouteSynthesize,
+					"channel":   "general",
+				})
+			}
+			outBytes, _ = json.Marshal(map[string]any{"routes": routes})
+		} else {
+			mu.Lock()
+			capturedSys = sysMsg
+			mu.Unlock()
+			cards := make([]map[string]any, 0, len(parsed.Items))
+			for _, p := range parsed.Items {
+				cards = append(cards, map[string]any{
+					"digest_id":      p["digest_id"],
+					"notify_mode":    "notify",
+					"urgency":        "action",
+					"priority_score": 78,
+					"headline":       "Alice replied in #eng with follow-up",
+					"summary":        "A new reply arrived after you acknowledged the earlier card.",
+				})
+			}
+			outBytes, _ = json.Marshal(map[string]any{"cards": cards})
 		}
-		outBytes, _ := json.Marshal(map[string]any{"decisions": decs})
 		w.Header().Set("Content-Type", "application/json")
 		writeOpenRouterCompletionJSON(w, string(outBytes), "stop")
 	})

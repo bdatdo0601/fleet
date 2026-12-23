@@ -47,6 +47,10 @@ type activeRexLease struct {
 	closed         bool
 	closeOnce      sync.Once
 	timer          *time.Timer
+	vncListener    net.Listener
+	vncURL         string
+	vncAddr        string
+	vncPort        int
 }
 
 func (a *activeRexLease) markTunnelReady() {
@@ -87,6 +91,8 @@ func (a *activeRexLease) closeAll() {
 		}
 		sess := a.session
 		a.session = nil
+		ln := a.vncListener
+		a.vncListener = nil
 		conns := make([]net.Conn, 0, len(a.conns))
 		for c := range a.conns {
 			conns = append(conns, c)
@@ -94,6 +100,9 @@ func (a *activeRexLease) closeAll() {
 		clear(a.conns)
 		a.mu.Unlock()
 
+		if ln != nil {
+			_ = ln.Close()
+		}
 		for _, c := range conns {
 			_ = c.Close()
 		}
@@ -132,6 +141,7 @@ type RexHub struct {
 
 	nowFn               func() time.Time
 	tunnelAcceptTimeout time.Duration
+	vncTCPBindHost      string
 	roamingChecker      func(peerIP string, caller *registry.Device) (homeLAN, confirmedRoaming bool)
 	targetPolicyCaps    func(target string) (maxTTL, maxIdle time.Duration, policyOK bool)
 }

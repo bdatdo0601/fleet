@@ -330,41 +330,54 @@ func TestTriageDeferAndRuleSuggestionLifecycle(t *testing.T) {
 			Packets []struct {
 				DigestID string `json:"digest_id"`
 			} `json:"packets"`
+			Items []struct {
+				DigestID string `json:"digest_id"`
+			} `json:"items"`
 		}
 		for _, m := range req.Messages {
 			if m.Role == "user" {
 				_ = json.Unmarshal([]byte(m.Content), &payload)
 			}
 		}
-		step++
 		var resp map[string]any
-		if step == 1 {
-			resp = map[string]any{
-				"decisions": []map[string]any{{
-					"digest_id":     payload.Packets[0].DigestID,
-					"action":        "defer",
-					"defer_minutes": 10,
-					"wait_for":      "ci completion",
-					"on_timeout":    "surface",
-					"reason":        "Waiting for CI result",
-				}},
+		if len(payload.Packets) > 0 {
+			step++
+			if step == 1 {
+				resp = map[string]any{
+					"routes": []map[string]any{{
+						"digest_id":     payload.Packets[0].DigestID,
+						"route":         triageRouteDefer,
+						"defer_minutes": 10,
+						"wait_for":      "ci completion",
+						"on_timeout":    "surface",
+						"reason":        "Waiting for CI result",
+					}},
+				}
+			} else {
+				resp = map[string]any{
+					"routes": []map[string]any{{
+						"digest_id": payload.Packets[0].DigestID,
+						"route":     triageRouteSynthesize,
+						"channel":   "work",
+					}},
+					"rule_suggestions": []map[string]any{{
+						"digest_id":  payload.Packets[0].DigestID,
+						"name":       "Defer green deploy info",
+						"match_expr": `source == "deploy" && severity == "info"`,
+						"action":     TriageRuleActionDeferToSchedule,
+						"reason":     "Routine info ping",
+					}},
+				}
 			}
 		} else {
 			resp = map[string]any{
-				"decisions": []map[string]any{{
-					"digest_id":   payload.Packets[0].DigestID,
-					"action":      "create_briefing",
-					"notify_mode": "silent",
-					"urgency":     "fyi",
-					"headline":    "Deploy completed",
-					"summary":     "All green",
-				}},
-				"rule_suggestions": []map[string]any{{
-					"digest_id":  payload.Packets[0].DigestID,
-					"name":       "Defer green deploy info",
-					"match_expr": `source == "deploy" && severity == "info"`,
-					"action":     TriageRuleActionDeferToSchedule,
-					"reason":     "Routine info ping",
+				"cards": []map[string]any{{
+					"digest_id":      payload.Items[0].DigestID,
+					"notify_mode":    "silent",
+					"urgency":        "fyi",
+					"priority_score": 40,
+					"headline":       "Deploy completed",
+					"summary":        "All green",
 				}},
 			}
 		}
@@ -534,20 +547,17 @@ func TestTriageDecisionMaxTokensAndTruncatedStrictRejection(t *testing.T) {
 				}
 			}
 			raw, _ := json.Marshal(map[string]any{
-				"decisions": []map[string]any{{
-					"digest_id":   payload.Packets[0].DigestID,
-					"action":      "create_briefing",
-					"notify_mode": "silent",
-					"channel":     "general",
-					"urgency":     "fyi",
-					"headline":    "Recovered on retry",
-					"summary":     "Doubled token budget succeeded",
+				"routes": []map[string]any{{
+					"digest_id": payload.Packets[0].DigestID,
+					"route":     triageRouteSynthesize,
+					"channel":   "general",
+					"reason":    "Recovered on retry",
 				}},
 			})
 			writeOpenRouterCompletionJSON(w, string(raw), "stop")
 			return
 		}
-		_, _ = w.Write([]byte(`{"provider":"DeepSeek","choices":[{"finish_reason":"length","message":{"content":"","reasoning":"thinking..."}}],"usage":{"prompt_tokens":500,"completion_tokens":4096,"completion_tokens_details":{"reasoning_tokens":4096}}}`))
+		_, _ = w.Write([]byte(`{"provider":"DeepSeek","choices":[{"finish_reason":"length","message":{"content":"","reasoning":"thinking..."}}],"usage":{"prompt_tokens":500,"completion_tokens":2048,"completion_tokens_details":{"reasoning_tokens":2048}}}`))
 	}))
 	defer llmSrv.Close()
 
@@ -566,35 +576,35 @@ func TestTriageDecisionMaxTokensAndTruncatedStrictRejection(t *testing.T) {
 	pkt := seedCollectingDigestPacket(t, eng, "other:trunc", "general", "other", "info", "Large packet", "Body", 801, now)
 	queue := []stage2LLMRequestPacket{{Packet: pkt}}
 
-	// 1. When 4096 truncates due to reasoning spend, retry doubles to 8192 and succeeds.
+	// 1. When 2048 truncates due to reasoning spend, retry doubles to 4096 and succeeds.
 	mu.Lock()
 	mode = "retry_succeeds"
 	maxSeen = nil
 	mu.Unlock()
-	cards, err := eng.evaluateStage2TriageBatch(t.Context(), cfg, tCfg, queue, nil, nil, nil, nil, nil, now)
-	if err != nil || len(cards) != 1 || cards[0].Decision.Headline != "Recovered on retry" {
-		t.Fatalf("expected length retry recovery at 8192, got cards=%+v err=%v", cards, err)
+	routes, err := eng.callStage1RouterLLM(t.Context(), cfg, tCfg, queue, nil, nil, nil, now)
+	if err != nil || len(routes) != 1 || routes[pkt.ID].Reason != "Recovered on retry" {
+		t.Fatalf("expected length retry recovery at 4096, got routes=%+v err=%v", routes, err)
 	}
 	mu.Lock()
 	gotMax := slices.Clone(maxSeen)
 	mu.Unlock()
-	if !slices.Equal(gotMax, []int{4096, 8192}) {
-		t.Fatalf("expected max_tokens [4096 8192], got %v", gotMax)
+	if !slices.Equal(gotMax, []int{2048, 4096}) {
+		t.Fatalf("expected max_tokens [2048 4096], got %v", gotMax)
 	}
 
-	// 2. When both 4096 and 8192 exhaust on length, strict completion surfaces empty/truncated error.
+	// 2. When both 2048 and 4096 exhaust on length, strict completion surfaces empty/truncated error.
 	mu.Lock()
 	mode = "always_length"
 	maxSeen = nil
 	mu.Unlock()
-	_, err = eng.evaluateStage2TriageBatch(t.Context(), cfg, tCfg, queue, nil, nil, nil, nil, nil, now)
+	_, err = eng.callStage1RouterLLM(t.Context(), cfg, tCfg, queue, nil, nil, nil, now)
 	if err == nil || !strings.Contains(err.Error(), "empty content") {
 		t.Fatalf("expected empty content error when doubled retry still truncates, got %v", err)
 	}
 	mu.Lock()
 	gotMax = slices.Clone(maxSeen)
 	mu.Unlock()
-	if !slices.Equal(gotMax, []int{4096, 8192}) {
-		t.Fatalf("expected max_tokens [4096 8192] on always_length, got %v", gotMax)
+	if !slices.Equal(gotMax, []int{2048, 4096}) {
+		t.Fatalf("expected max_tokens [2048 4096] on always_length, got %v", gotMax)
 	}
 }

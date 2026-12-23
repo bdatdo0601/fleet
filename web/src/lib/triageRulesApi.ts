@@ -1,9 +1,12 @@
 import { api } from './api';
 import type {
   BriefingDigestLink,
+  BriefingTraceResponse,
   DigestPacket,
   DigestPacketsPageResponse,
+  DigestTraceResponse,
   EventDecision,
+  LiveBriefingItem,
   RuleTestResponse,
   TriageRule,
   TriageRuleSuggestion,
@@ -195,5 +198,35 @@ export function fetchBriefingDigests(briefingId: string) {
   return api<{ digests: BriefingDigestLink[] }>(
     'GET',
     `/v1/assistant/briefing/${encodeURIComponent(briefingId)}/digests`
+  );
+}
+
+export function fetchBriefingTrace(briefingId: string) {
+  return api<BriefingTraceResponse>(
+    'GET',
+    `/v1/assistant/briefing/${encodeURIComponent(briefingId)}/trace`
+  );
+}
+
+export function fetchDigestTrace(digestId: string) {
+  return api<DigestTraceResponse>(
+    'GET',
+    `/v1/assistant/triage/digests/${encodeURIComponent(digestId)}/trace`
+  );
+}
+
+export function promoteDigestToBriefing(digestId: string) {
+  return api<{ ok?: boolean; briefing: LiveBriefingItem }>(
+    'POST',
+    `/v1/assistant/triage/digests/${encodeURIComponent(digestId)}/promote`,
+    {}
+  );
+}
+
+export function recheckBriefingNow(briefingId: string) {
+  return api<{ ok?: boolean; job_id?: number }>(
+    'POST',
+    `/v1/assistant/briefing/${encodeURIComponent(briefingId)}/recheck`,
+    {}
   );
 }

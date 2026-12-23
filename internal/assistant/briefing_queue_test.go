@@ -66,20 +66,10 @@ func TestBriefingQueueDueWatchAndReportTriageEvidence(t *testing.T) {
 	}
 	_ = res
 
-	// Finding packet exists in assistant_digests with type triage.research_finding & same trace_key.
-	page, err := eng.store.ListDigestPacketsPage(DigestListOptions{Limit: 10})
-	if err != nil || len(page.Items) == 0 {
-		t.Fatalf("expected triage.research_finding digest packet queued, got %d err=%v", len(page.Items), err)
-	}
-	found := false
-	for _, pkt := range page.Items {
-		if pkt.TraceKey == "gh:pr:org/repo#1" && len(pkt.RawEvents) > 0 && pkt.RawEvents[0].EventType == "triage.research_finding" {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("expected triage.research_finding packet with trace_key=gh:pr:org/repo#1, got %+v", page.Items)
+	// Direct Stage 3 handoff resolves br-1 without emitting a synthetic triage.research_finding Digest packet.
+	resolved, gErr := eng.store.GetBriefingItem("br-1")
+	if gErr != nil || resolved == nil || resolved.State != BriefingStateResolved {
+		t.Fatalf("expected br-1 resolved directly by applyWorkerFindingToStage3, got %+v err=%v", resolved, gErr)
 	}
 }
 
@@ -112,7 +102,7 @@ func TestReportTriageEvidenceSchemaAndTolerantParsing(t *testing.T) {
 		t.Fatalf("unexpected confidence enum: %+v", confProp)
 	}
 	outcomeProp, _ := itemProps["recommended_outcome"].(map[string]any)
-	if enum, _ := outcomeProp["enum"].([]string); !slices.Equal(enum, []string{"update_briefing", "resolve_briefing", "needs_input", "escalate_topic"}) {
+	if enum, _ := outcomeProp["enum"].([]string); !slices.Equal(enum, []string{"update_briefing", "create_briefing", "resolve_briefing", "needs_input", "escalate_topic", "digest_only"}) {
 		t.Fatalf("unexpected recommended_outcome enum: %+v", outcomeProp)
 	}
 
@@ -189,22 +179,9 @@ func TestReportTriageEvidenceSchemaAndTolerantParsing(t *testing.T) {
 		})
 	}
 
-	page, err := eng.store.ListDigestPacketsPage(DigestListOptions{Limit: 10})
-	if err != nil || len(page.Items) == 0 {
-		t.Fatalf("expected digest packets emitted, got %d err=%v", len(page.Items), err)
-	}
-	for _, pkt := range page.Items {
-		if pkt.TraceKey != canonicalTrace {
-			t.Fatalf("expected canonical trace_key %q, got %q", canonicalTrace, pkt.TraceKey)
-		}
-	}
-	rawJSON := page.Items[0].RawEvents[0].PayloadExcerpt
-	if !json.Valid([]byte(rawJSON)) {
-		t.Fatalf("expected valid payload excerpt JSON, got %q", rawJSON)
-	}
-	if !slices.ContainsFunc(page.Items[0].RawEvents, func(ev DigestRawEvent) bool {
-		return ev.EventType == "triage.research_finding"
-	}) {
-		t.Fatalf("expected triage.research_finding raw event, got %+v", page.Items[0].RawEvents)
+	// Direct Stage 3 handoff updates the existing briefing cleanly (no synthetic triage.research_finding Digest packet).
+	updated, gErr := eng.store.GetBriefingItem("br-canon")
+	if gErr != nil || updated == nil || updated.TraceKey != canonicalTrace {
+		t.Fatalf("expected direct Stage 3 update preserving canonical trace_key %q, got %+v err=%v", canonicalTrace, updated, gErr)
 	}
 }

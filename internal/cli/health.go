@@ -214,7 +214,7 @@ func checkNodeHealth(opts deviceHealthOpts, deps deviceHealthDeps) []agents.Heal
 		return issues
 	}
 
-	if !connected && opts.NodeJustRestarted {
+	if !connected {
 		connected, _ = pollNodeConnected(sockPath, 7, 300*time.Millisecond, deps)
 	}
 	if !connected {

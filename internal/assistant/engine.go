@@ -17,7 +17,7 @@ import (
 
 const (
 	maxToolRounds                  = 1000
-	defaultBackgroundMaxToolRounds = 6
+	defaultBackgroundMaxToolRounds = 12
 	defaultQuietPrepMaxToolRounds  = 4
 	defaultDelegatedMaxToolRounds  = 20
 	maxConcurrentWorkers           = 8
@@ -51,6 +51,7 @@ type Engine struct {
 	llm         *openRouterClient
 	mcp         *MCPManager
 	sandbox     *SandboxManager
+	toolPlane   *ToolPlaneClient
 	transcriber AudioTranscriber
 	synthesizer AudioSynthesizer
 	nowFn       func() time.Time

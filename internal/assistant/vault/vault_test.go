@@ -214,10 +214,11 @@ fleet_delivery: disk
 mcp_servers:
   - github
   - linear
+tool_packs: [big-boi-gsuite, github]
 ---
 Body here
 `)
-	if sk.Description != "Deploy services" || sk.Exposure != ExposurePersonalDevices || len(sk.MCPServers) != 2 {
+	if sk.Description != "Deploy services" || sk.Exposure != ExposurePersonalDevices || len(sk.MCPServers) != 3 || len(sk.ToolPacks) != 2 {
 		t.Fatalf("unexpected parsed skill: %+v", sk)
 	}
 	if ok, _ := MatchSkillForNodeWithProfile(sk, []string{"laptop"}, false); ok {

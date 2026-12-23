@@ -189,6 +189,8 @@ func (p *publishedPathTracker) markPublished(rel string) bool {
 type toolExecContext struct {
 	ChannelID          string
 	TopicID            string
+	ActiveKey          string
+	EventID            int64
 	Source             string
 	TriggerSource      string
 	TriggerActor       string
@@ -232,6 +234,24 @@ type toolExecContext struct {
 	RequiredTool       string
 	CommittedDigestIDs map[string]struct{}
 	CommittedMu        *sync.Mutex
+}
+
+func (t *toolExecContext) activeRunKey(channelID, topicID string) string {
+	if t != nil && strings.TrimSpace(t.ActiveKey) != "" {
+		return t.ActiveKey
+	}
+	return runKey(channelID, topicID)
+}
+
+func (t *toolExecContext) eventID() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.EventID
+}
+
+func (t *toolExecContext) isSilentVisibility() bool {
+	return t != nil && t.Visibility == WorkerVisibilitySilent
 }
 
 func (t *toolExecContext) appendStep(step ToolStep) {
@@ -463,6 +483,9 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	}
 	if name == reportTriageEvidenceToolName {
 		return e.execReportTriageEvidence(ctx, args, tctx)
+	}
+	if name == executeBriefingActionToolName {
+		return e.execExecuteBriefingActionTool(ctx, args, tctx)
 	}
 	if res, handled, err := e.dispatchRuntimeV2Tool(ctx, name, args, rawArgs, tctx); handled {
 		return res, err

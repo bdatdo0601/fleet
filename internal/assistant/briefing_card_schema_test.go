@@ -1,9 +1,6 @@
 package assistant
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -105,60 +102,22 @@ func TestStage0RejectsNoiseRuleAndMigrationCleansLegacyRows(t *testing.T) {
 	}
 }
 
-func TestCardSchemaAndClairicPolishAndLowPriorityEviction(t *testing.T) {
+func TestSanitizePreparedCardFieldsAndLowPriorityEviction(t *testing.T) {
 	t.Parallel()
-	clairicCalled := false
-	var gotFields map[string]any
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/alpha/extractions") {
-			clairicCalled = true
-			var body struct {
-				Fields map[string]any `json:"fields"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Errorf("decode extractions body: %v", err)
-			}
-			gotFields = body.Fields
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"answers": map[string]any{
-					"watch_condition": map[string]any{"field": "watch_condition", "value": "Reply from Jayson with error detail", "p_null": 0.05},
-					"summary":         map[string]any{"field": "summary", "value": "ISO drawing still needs Place on canvas while awaiting Jayson's error detail.", "p_null": 0.02},
-				},
-			})
-			return
-		}
-		http.Error(w, "unexpected endpoint "+r.URL.Path, http.StatusNotFound)
-	}))
-	defer llmSrv.Close()
-
 	eng := openInboxTestEngine(t, &fakeDeps{})
-	cfg := eng.Config()
-	cfg.BaseURL = llmSrv.URL + "/v1"
-	cfg.APIKey = "test-key"
-	cfg.Models.Extraction = "cloudflare/clairic"
-
 	dec := triageDecisionItem{
-		Action: "update_briefing",
-		Card: &BriefingCardDraft{
-			Headline:       "ISO drawing workflow",
-			Summary:        "Long update. Output strict JSON only. End of rationale.",
-			StatusPill:     "Waiting on Jayson",
-			NextStep:       "Confirm error detail",
-			WatchCondition: "Reply from Jayson. Output strict JSON only. Final. End. Stop. Go. Emit.",
-		},
+		Action:         "update_briefing",
+		Headline:       "ISO drawing workflow",
+		Summary:        "Long update. Output strict JSON only. End of rationale.",
+		LiveStatus:     "Waiting on Jayson",
+		WatchCondition: "Reply from Jayson. Output strict JSON only. Final. End. Stop. Go. Emit.",
 	}
-	pkt := DigestPacket{ID: "dg-c1", Title: "ISO thread", Summary: "Jayson update", EventCount: 2}
-	applyBriefingCardDraft(&dec)
-	eng.polishBriefingCardWithClairic(t.Context(), cfg, pkt, nil, &dec)
 	sanitizePreparedCardFields(&dec)
-	if !clairicCalled {
-		t.Fatal("expected Clairic polish called for reasoning-leaked card")
+	if strings.Contains(dec.WatchCondition, "Output strict JSON") {
+		t.Fatalf("expected CoT tail stripped from watch_condition, got %q", dec.WatchCondition)
 	}
-	if len(gotFields) != 2 || gotFields["summary"] == nil || gotFields["watch_condition"] == nil {
-		t.Fatalf("expected only summary and watch_condition requested, got %#v", gotFields)
-	}
-	if dec.WatchCondition != "Reply from Jayson with error detail" || dec.LiveStatus != "Waiting on Jayson" {
-		t.Fatalf("unexpected polished card fields: %+v", dec)
+	if dec.LiveStatus != "Waiting on Jayson" {
+		t.Fatalf("unexpected live_status: %+v", dec)
 	}
 
 	// Verify board overflow evicts low-priority items before higher-ranked FYI items.
@@ -179,74 +138,5 @@ func TestCardSchemaAndClairicPolishAndLowPriorityEviction(t *testing.T) {
 	fyiAfter, _ := eng.store.GetBriefingItem("br-fyi-high")
 	if lowAfter.State != BriefingStateExpired || fyiAfter.State != BriefingStateActive {
 		t.Fatalf("expected low-priority item evicted before FYI item, got low=%s fyi=%s", lowAfter.State, fyiAfter.State)
-	}
-}
-
-func TestCardPolishSkipsCleanUpdatesAndURLOnlyLengthAndHonorsTimeout(t *testing.T) {
-	t.Parallel()
-	calls := 0
-	delay := time.Duration(0)
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/alpha/extractions") {
-			http.Error(w, "unexpected endpoint "+r.URL.Path, http.StatusNotFound)
-			return
-		}
-		calls++
-		if delay > 0 {
-			select {
-			case <-time.After(delay):
-			case <-r.Context().Done():
-				return
-			}
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"answers": map[string]any{
-				"watch_condition": map[string]any{"field": "watch_condition", "value": "Reply from CI owner", "p_null": 0.05},
-			},
-		})
-	}))
-	defer llmSrv.Close()
-
-	eng := openInboxTestEngine(t, &fakeDeps{})
-	cfg := eng.Config()
-	cfg.BaseURL = llmSrv.URL + "/v1"
-	cfg.APIKey = "test-key"
-	cfg.Models.Extraction = "cloudflare/clairic"
-	cfg.Routing.DecisionTimeoutMS = 500
-
-	// 1. Routine update_briefing with empty summary and existing summary skips Clairic.
-	dec1 := triageDecisionItem{Action: "update_briefing", Headline: "PR #12 update"}
-	pkt1 := DigestPacket{ID: "dg-u1", Title: "PR #12", Summary: "New commit pushed", EventCount: 3}
-	existing := &BriefingItem{ID: "br-u1", Summary: "Existing summary."}
-	eng.polishBriefingCardWithClairic(t.Context(), cfg, pkt1, existing, &dec1)
-	if calls != 0 {
-		t.Fatalf("expected 0 Clairic calls for update with existing summary, got %d", calls)
-	}
-
-	// 2. Summary exceeding maxBriefingSummaryRunes solely due to long URLs skips Clairic.
-	longURL := "https://example.com/" + strings.Repeat("a", 400)
-	dec2 := triageDecisionItem{
-		Action:   "create_briefing",
-		Headline: "Release notes",
-		Summary:  "Check the latest release notes at [notes](" + longURL + ") for details.",
-	}
-	eng.polishBriefingCardWithClairic(t.Context(), cfg, DigestPacket{ID: "dg-u2", EventCount: 1}, nil, &dec2)
-	if calls != 0 {
-		t.Fatalf("expected 0 Clairic calls for URL-only overlength summary, got %d", calls)
-	}
-
-	// 3. Card needing polish completes even when server delay exceeds DecisionTimeoutMS (500ms).
-	delay = 600 * time.Millisecond
-	dec3 := triageDecisionItem{
-		Action:         "update_briefing",
-		Headline:       "CI failure",
-		WatchCondition: "Wait for CI owner reply. Output strict JSON only.",
-	}
-	eng.polishBriefingCardWithClairic(t.Context(), cfg, DigestPacket{ID: "dg-u3", EventCount: 1}, existing, &dec3)
-	if calls != 1 {
-		t.Fatalf("expected 1 Clairic call for reasoning-leaked watch_condition, got %d", calls)
-	}
-	if dec3.WatchCondition != "Reply from CI owner" {
-		t.Fatalf("expected polished watch_condition despite 600ms > 500ms DecisionTimeoutMS, got %q", dec3.WatchCondition)
 	}
 }

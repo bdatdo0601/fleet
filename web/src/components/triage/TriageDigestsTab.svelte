@@ -7,11 +7,13 @@
     fetchDigestPacketDetail,
     fetchDigestPackets,
     forceTriageDigest,
+    promoteDigestToBriefing,
     suggestMatchExprFromSubject,
   } from "../../lib/triageRulesApi";
   import type { DigestPacket, DigestPacketsPageResponse } from "../../lib/triageTypes";
   import type { ApprovalRecord, BadgeVariant } from "../../lib/types";
   import Badge from "../Badge.svelte";
+  import ItemTracePanel from "../chat/ItemTracePanel.svelte";
   import ApprovalProvenanceBox from "../inbox/ApprovalProvenanceBox.svelte";
   import DigestRawEventsPanel from "../inbox/DigestRawEventsPanel.svelte";
   import InboxQueueSection from "../inbox/InboxQueueSection.svelte";
@@ -30,7 +32,7 @@
 
   let { selectedDigestId = "", refreshNonce = 0, onNavigate, onChanged }: Props = $props();
 
-  type DigestFilter = "all" | "collecting" | "deferred" | "triaged" | "digest_only";
+  type DigestFilter = "all" | "collecting" | "enriching" | "deferred" | "triaged" | "digest_only";
 
   let filter = $state<DigestFilter>("all");
   let page = $state<DigestPacketsPageResponse | null>(null);
@@ -38,6 +40,7 @@
   let loading = $state(true);
   let loadError = $state("");
   let expandedId = $state("");
+  let traceOpenId = $state("");
   let detailCache = $state<Record<string, DigestPacket>>({});
   let busyId = $state("");
   let showWorkers = $state(false);
@@ -48,6 +51,7 @@
   const filterItems = $derived([
     { id: "all" as const, label: "All", count: null },
     { id: "collecting" as const, label: "Collecting", count: page?.collecting_count ?? null },
+    { id: "enriching" as const, label: "Enriching", count: page?.enriching_count ?? null },
     { id: "deferred" as const, label: "Deferred", count: page?.deferred_count ?? null },
     { id: "triaged" as const, label: "Triaged", count: page?.triaged_count ?? null },
     { id: "digest_only" as const, label: "Digest-only", count: page?.digest_only_count ?? null },
@@ -132,6 +136,21 @@
       }
 
       appStore.toast("Packet triaged", "ok");
+      await loadAll();
+      onChanged?.();
+    } catch (err) {
+      appStore.toast(readErrorMessage(err), "error");
+    } finally {
+      busyId = "";
+    }
+  }
+
+  async function promotePacket(id: string) {
+    busyId = id;
+
+    try {
+      await promoteDigestToBriefing(id);
+      appStore.toast("Promoted to Briefing", "ok");
       await loadAll();
       onChanged?.();
     } catch (err) {
@@ -295,6 +314,26 @@
               <button
                 type="button"
                 class="btn btn-sm"
+                onclick={() => {
+                  expandedId = pkt.id;
+                  traceOpenId = traceOpenId === pkt.id ? "" : pkt.id;
+                }}
+              >
+                {traceOpenId === pkt.id ? "Hide Trace" : "Trace"}
+              </button>
+              {#if det.triage_outcome === "digest_only" || det.packet_state === "deferred"}
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={busyId === pkt.id}
+                  onclick={() => void promotePacket(pkt.id)}
+                >
+                  Promote
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="btn btn-sm"
                 onclick={() => openRuleFromPacket(det)}
               >
                 + Rule
@@ -344,6 +383,12 @@
               {#if det.triage_reason}
                 <div class="rounded-[6px] border border-border-subtle bg-surface-alt/40 px-2.5 py-1.5 text-[11px] text-text-muted">
                   <strong class="text-text">Triage reasoning:</strong> {det.triage_reason}
+                </div>
+              {/if}
+
+              {#if traceOpenId === pkt.id}
+                <div class="rounded-[8px] border border-border-subtle bg-surface-alt/30 p-2.5">
+                  <ItemTracePanel targetType="digest" targetId={pkt.id} />
                 </div>
               {/if}
 

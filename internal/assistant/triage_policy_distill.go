@@ -242,6 +242,7 @@ func (e *Engine) DistillTriagePolicy(ctx context.Context, trigger string) (Triag
 
 	const distillSysPrompt = `You distill ONLY the "## Learned from Feedback" section of Fleet's Triage Editorial Policy from user ranking feedback, source signal metrics, and legacy preferences.
 Treat "done" counts in source_signals as neutral read acknowledgments (the user read and cleared a finished card), NEVER as low priority or a reason to demote a source. Only treat explicit negative signals (rank_lower, user_noise, rule_created, dropped_item) as evidence to rank a source lower.
+Explicit negative feedback (rank_lower, user_noise, rule_created) outweighs passive "opened" counts; do NOT promote a source to High/action when signal_label is "low_signal" or "neutral" with ranked_lower > ranked_higher.
 Do NOT repeat, contradict, or modify "pinned_rules" (those are already kept verbatim in "## Always Follow").
 Frame patterns as priority ranking (high / fyi / low) and grouping guidance — never permanent mute/block rules.
 Return ONLY concise Markdown bullets (no code fences, no top-level "# Triage Editorial Policy" header, no "## Always Follow" header).

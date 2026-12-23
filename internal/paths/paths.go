@@ -112,6 +112,11 @@ func ReserveRexPrefix(name string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), "rex-")
 }
 
+// ReserveVNCPrefix reports whether name collides with the reserved vnc- subdomain namespace.
+func ReserveVNCPrefix(name string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), "vnc-")
+}
+
 func envPort(key string, def int) int {
 	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 65535 {
@@ -149,6 +154,40 @@ func TLSDir(stateDir string) string {
 // PluginsDir returns the directory storing installed Fleet plugin manifests and bundled skills.
 func PluginsDir(stateDir string) string {
 	return filepath.Join(cmp.Or(strings.TrimSpace(stateDir), StateDir()), "plugins")
+}
+
+// ToolPlaneDir returns the root directory for Fleet Tool Plane state.
+func ToolPlaneDir(stateDir string) string {
+	return filepath.Join(cmp.Or(strings.TrimSpace(stateDir), StateDir()), "toolplane")
+}
+
+// ToolPlaneDBPath returns the path to toolplane.db inside stateDir.
+func ToolPlaneDBPath(stateDir string) string {
+	return filepath.Join(ToolPlaneDir(stateDir), "toolplane.db")
+}
+
+// ToolPlanePacksDir returns the directory storing Bundle and Connector Skill Packs.
+func ToolPlanePacksDir(stateDir string) string {
+	return filepath.Join(ToolPlaneDir(stateDir), "packs")
+}
+
+// ToolPlaneDataDir returns the directory storing per-pack SQLite databases.
+func ToolPlaneDataDir(stateDir string) string {
+	return filepath.Join(ToolPlaneDir(stateDir), "data")
+}
+
+// ToolPlaneSocketPath returns the Unix domain socket path for Tool Plane RPC.
+func ToolPlaneSocketPath(runDir string) string {
+	if v := strings.TrimSpace(os.Getenv("FLEET_TOOLPLANE_SOCK")); v != "" {
+		return v
+	}
+	base := cmp.Or(strings.TrimSpace(runDir), AssistantRunDir())
+	return filepath.Join(base, "toolplane.sock")
+}
+
+// VaultDir returns the default primary Obsidian vault directory owned by fleet serve.
+func VaultDir(stateDir string) string {
+	return filepath.Join(cmp.Or(strings.TrimSpace(stateDir), StateDir()), "assistant-vault")
 }
 
 // EdgeTokenPath returns the shared secret file authenticating loopback edge proxy requests.

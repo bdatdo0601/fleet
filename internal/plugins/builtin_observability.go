@@ -47,6 +47,20 @@ func BuiltinObservabilityManifest(ver string) Manifest {
 				MachinePaths: []string{"/healthz"},
 			},
 		},
+		ToolProvider: &ToolProviderConfig{
+			Protocol: "mcp-http",
+			Endpoint: "http://127.0.0.1:18429/mcp",
+		},
+		Packs: []PackManifest{
+			{
+				Slug:        "fleet-observability",
+				Description: "VictoriaMetrics PromQL and VictoriaLogs LogSQL observability queries",
+				SkillDir:    "skills/fleet-observability",
+				Endpoint:    "http://127.0.0.1:18429/mcp",
+				Exposure:    PackExposureConfig{Profile: "personal"},
+				Approval:    PackApprovalConfig{Default: "never"},
+			},
+		},
 		MCP: &MCPConfig{
 			URL:       "http://127.0.0.1:18429/mcp",
 			Transport: "streamable-http",

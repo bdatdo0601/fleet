@@ -399,3 +399,29 @@ func lexicalActionRank(eligible []ComposerAction, query string) []string {
 	}
 	return out
 }
+
+// narrowActionsForBriefing retrieves top-K Action Registry candidates matching a Briefing/Digest context.
+func (e *Engine) narrowActionsForBriefing(ctx context.Context, cfg Config, queryText, channelID string, maxCandidates int) []ComposerAction {
+	if maxCandidates <= 0 {
+		maxCandidates = 8
+	}
+	req := ComposerAssistRequest{Draft: queryText}
+	actx := composerAssistContext{
+		Channel:   Channel{ID: cmp.Or(strings.TrimSpace(channelID), "general")},
+		CleanText: queryText,
+		Fleet:     e.collectComposerFleetSnapshot(),
+	}
+	all := e.narrowActionsForDraft(ctx, cfg, req, actx, maxCandidates*2)
+	out := make([]ComposerAction, 0, min(len(all), maxCandidates))
+	for _, act := range all {
+		// Skip client-only slash helpers on Briefing cards; keep real executable actions.
+		if act.TargetKind == ActionTargetClient {
+			continue
+		}
+		out = append(out, act)
+		if len(out) >= maxCandidates {
+			break
+		}
+	}
+	return out
+}

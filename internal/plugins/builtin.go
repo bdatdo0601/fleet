@@ -119,6 +119,20 @@ func BuiltinSlackerManifest(ver string) Manifest {
 				MachinePaths: []string{"/healthz"},
 			},
 		},
+		ToolProvider: &ToolProviderConfig{
+			Protocol: "mcp-http",
+			Endpoint: "http://127.0.0.1:18421/mcp",
+		},
+		Packs: []PackManifest{
+			{
+				Slug:        "fleet-slack",
+				Description: "Multi-account Slack messaging, search, reactions, and dispatcher mappings",
+				SkillDir:    "skills/fleet-slack",
+				Endpoint:    "http://127.0.0.1:18421/mcp",
+				Exposure:    PackExposureConfig{Profile: "any"},
+				Approval:    PackApprovalConfig{Default: "writes_only"},
+			},
+		},
 		MCP: &MCPConfig{
 			URL:       "http://127.0.0.1:18421/mcp",
 			Transport: "streamable-http",

@@ -42,14 +42,53 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	}
 	counts.Deferred = e.store.CountPendingDigests()
 	cleared, _ := e.store.ListRecentlyClearedBriefings(20)
+	deferred, _ := e.store.ListDeferredDigests(20)
+	autoHandled, _ := e.store.ListRecentAutoHandledDigests(20)
+	activeWorkers := e.collectActiveWorkerBriefs(items)
 	tCfg := normalizeEventTriageConfig(e.Config().Events.Triage)
 	return LiveBriefingBoard{
 		Items:           items,
 		RecentlyCleared: cleared,
+		ActiveWorkers:   activeWorkers,
+		DeferredDigests: deferred,
+		AutoHandled:     autoHandled,
 		Counts:          counts,
 		MaxItems:        tCfg.BoardMaxItems,
 		LastSweepAt:     e.GetTriageStatus().LastRunAt,
 	}, nil
+}
+
+func (e *Engine) collectActiveWorkerBriefs(items []BriefingItem) []ActiveWorkerBrief {
+	var out []ActiveWorkerBrief
+	for _, it := range items {
+		if it.WorkerStatus == WorkerStatusQueued || it.WorkerStatus == WorkerStatusRunning {
+			out = append(out, ActiveWorkerBrief{
+				Kind:       "recheck",
+				TargetID:   it.ID,
+				TargetType: "briefing",
+				Title:      it.Headline,
+				Status:     it.WorkerStatus,
+				Step:       it.WorkerStep,
+				RunID:      it.WorkerRunID,
+				UpdatedAt:  it.WorkerUpdatedAt,
+			})
+		}
+	}
+	if enriching, err := e.store.ListEnrichingDigests(20); err == nil {
+		for _, d := range enriching {
+			out = append(out, ActiveWorkerBrief{
+				Kind:       "enrich",
+				TargetID:   d.ID,
+				TargetType: "digest",
+				Title:      d.Title,
+				Status:     d.WorkerStatus,
+				Step:       d.WorkerStep,
+				RunID:      d.WorkerRunID,
+				UpdatedAt:  d.UpdatedAt,
+			})
+		}
+	}
+	return out
 }
 
 // GetLiveBriefingCounts returns active action, FYI, total, and deferred counts for badges.

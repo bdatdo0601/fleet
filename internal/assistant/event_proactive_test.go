@@ -120,6 +120,9 @@ func extractTriageMockPayload(r *http.Request) ([]map[string]any, map[string]any
 		}
 	}
 	rawPackets, _ := payload["packets"].([]any)
+	if len(rawPackets) == 0 {
+		rawPackets, _ = payload["items"].([]any)
+	}
 	packets := make([]map[string]any, 0, len(rawPackets))
 	for _, rp := range rawPackets {
 		if m, ok := rp.(map[string]any); ok {
@@ -129,13 +132,71 @@ func extractTriageMockPayload(r *http.Request) ([]map[string]any, map[string]any
 	return packets, payload
 }
 
+func isStage1MockPayload(payload map[string]any) bool {
+	_, ok := payload["packets"]
+	return ok
+}
+
+func marshalTriageStageMockJSON(payload map[string]any, decs []map[string]any) []byte {
+	if isStage1MockPayload(payload) {
+		routes := make([]map[string]any, 0, len(decs))
+		for _, d := range decs {
+			act := strings.ToLower(strVal(d["action"]))
+			rt := triageRouteSynthesize
+			switch act {
+			case "escalate_topic":
+				rt = triageRouteEscalateTopic
+			case "defer":
+				rt = triageRouteDefer
+			case "resolve_briefing":
+				rt = triageRouteResolve
+			case "enrich_digest":
+				rt = triageRouteEnrichDigest
+			case "recheck_briefing":
+				rt = triageRouteRecheckBriefing
+			}
+			row := map[string]any{
+				"digest_id": d["digest_id"],
+				"route":     rt,
+			}
+			for _, k := range []string{"target_briefing_id", "absorb_briefing_ids", "bundle_key", "matched_topic_id", "channel", "reason", "resolution_reason", "defer_minutes", "wait_for", "on_timeout"} {
+				if v, ok := d[k]; ok {
+					row[k] = v
+				}
+			}
+			routes = append(routes, row)
+		}
+		raw, _ := json.Marshal(map[string]any{"routes": routes})
+		return raw
+	}
+	cards := make([]map[string]any, 0, len(decs))
+	for _, d := range decs {
+		card := map[string]any{
+			"digest_id":      d["digest_id"],
+			"headline":       cmp.Or(strVal(d["headline"]), "Card"),
+			"urgency":        cmp.Or(strVal(d["urgency"]), "fyi"),
+			"priority_score": 50,
+		}
+		for _, k := range []string{"summary", "live_status", "priority_score", "priority_reason", "facts", "replace_facts", "open_loops", "keep_item_indices", "notify_mode", "reason", "watch_condition", "next_check_minutes"} {
+			if v, ok := d[k]; ok {
+				card[k] = v
+			}
+		}
+		cards = append(cards, card)
+	}
+	raw, _ := json.Marshal(map[string]any{"cards": cards})
+	return raw
+}
+
 func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	t.Parallel()
 	var decisionCalls int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-			decisionCalls++
-			cards, _ := extractTriageMockPayload(r)
+			cards, mockPayload := extractTriageMockPayload(r)
+			if isStage1MockPayload(mockPayload) {
+				decisionCalls++
+			}
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
@@ -147,7 +208,7 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 					"summary":   strVal(c["subject"]),
 				})
 			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(mockPayload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
@@ -279,8 +340,8 @@ func TestEventAwareDigestAndActionPrompt(t *testing.T) {
 	eng := openInboxTestEngine(t, deps)
 
 	sys := BuildTriageSystemPrompt(eng.Config(), eng.Config().Events.Triage)
-	if !strings.Contains(sys, "AVAILABLE ACTIONS PER DIGEST PACKET") || !strings.Contains(sys, "TRUST BOUNDARY") {
-		t.Fatalf("expected structured triage sections in BuildTriageSystemPrompt")
+	if !strings.Contains(sys, "Stage 1 Triage Router") || !strings.Contains(sys, "Stage 3 Briefing Synthesizer") {
+		t.Fatalf("expected structured Stage 1 + Stage 3 triage sections in BuildTriageSystemPrompt")
 	}
 
 	// Verify action-biased instructions and output clarity contract are included in system prompt.
@@ -297,8 +358,10 @@ func TestSinglePathRoutingBuiltinRulesAndFlushSlots(t *testing.T) {
 	var decisionCalls int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-			decisionCalls++
-			cards, _ := extractTriageMockPayload(r)
+			cards, mockPayload := extractTriageMockPayload(r)
+			if isStage1MockPayload(mockPayload) {
+				decisionCalls++
+			}
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
@@ -307,7 +370,7 @@ func TestSinglePathRoutingBuiltinRulesAndFlushSlots(t *testing.T) {
 					"channel":   "general",
 				})
 			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(mockPayload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
@@ -426,8 +489,10 @@ func TestSinglePathSettleDelayAndSoloActionableTriage(t *testing.T) {
 	var decisionCalls int
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-			decisionCalls++
-			cards, _ := extractTriageMockPayload(r)
+			cards, mockPayload := extractTriageMockPayload(r)
+			if isStage1MockPayload(mockPayload) {
+				decisionCalls++
+			}
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
@@ -437,7 +502,7 @@ func TestSinglePathSettleDelayAndSoloActionableTriage(t *testing.T) {
 					"headline":  "Actionable alert",
 				})
 			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(mockPayload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
@@ -710,9 +775,15 @@ func TestUnifiedAgentTransitionTopicMatchingAndTriage(t *testing.T) {
 				}
 			}
 			rawPkts, _ := payload["packets"].([]any)
+			if len(rawPkts) == 0 {
+				rawPkts, _ = payload["items"].([]any)
+			}
 			mu.Lock()
-			decCalls++
-			lastSysPrompt = sysTxt
+			if isStage1MockPayload(payload) {
+				decCalls++
+			} else {
+				lastSysPrompt = sysTxt
+			}
 			act := nextAction
 			tid := nextTopicID
 			mu.Unlock()
@@ -728,7 +799,7 @@ func TestUnifiedAgentTransitionTopicMatchingAndTriage(t *testing.T) {
 					"summary":          strVal(c["subject"]),
 				})
 			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(payload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
@@ -959,7 +1030,7 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
-			cards, _ := extractTriageMockPayload(r)
+			cards, mockPayload := extractTriageMockPayload(r)
 			var subjs []string
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
@@ -980,9 +1051,11 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 				})
 			}
 			mu.Lock()
-			triages = append(triages, subjs)
+			if isStage1MockPayload(mockPayload) {
+				triages = append(triages, subjs)
+			}
 			mu.Unlock()
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(mockPayload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
@@ -1103,7 +1176,7 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 	t.Parallel()
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-			cards, _ := extractTriageMockPayload(r)
+			cards, mockPayload := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
@@ -1114,7 +1187,7 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 					"summary":   "Critical error escalated",
 				})
 			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(mockPayload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
@@ -1162,8 +1235,8 @@ func TestFlushProactiveBatchDuringQuietHoursPreservesPriority(t *testing.T) {
 		t.Fatalf("expected 0 pending digests after triage, got %d", pending)
 	}
 	items, _ := eng.store.ListLiveBriefingItems("")
-	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#99" || items[0].State != BriefingStateInvestigating {
-		t.Fatalf("expected investigating Briefing item for PR #99, got %+v", items)
+	if len(items) != 1 || items[0].Subject != "github:bdatdo0601/fleet#99" || items[0].State != BriefingStateActive {
+		t.Fatalf("expected active Briefing item for PR #99, got %+v", items)
 	}
 }
 
@@ -1171,7 +1244,7 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 	t.Parallel()
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-			cards, _ := extractTriageMockPayload(r)
+			cards, mockPayload := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
@@ -1181,7 +1254,7 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 					"headline":  strVal(c["subject"]),
 				})
 			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(mockPayload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
@@ -1227,10 +1300,10 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 	}
 	escalatedItems, _ := eng.store.ListLiveBriefingItems("")
 	has101 := slices.ContainsFunc(escalatedItems, func(d BriefingItem) bool {
-		return d.Subject == "github:bdatdo0601/fleet#101" && d.State == BriefingStateInvestigating
+		return d.Subject == "github:bdatdo0601/fleet#101" && d.State == BriefingStateActive
 	})
 	has102 := slices.ContainsFunc(escalatedItems, func(d BriefingItem) bool {
-		return d.Subject == "github:bdatdo0601/fleet#102" && d.State == BriefingStateInvestigating
+		return d.Subject == "github:bdatdo0601/fleet#102" && d.State == BriefingStateActive
 	})
 	if !has101 || !has102 || eng.store.CountPendingDigests() != 0 {
 		t.Fatalf("expected both #101 and #102 investigating in briefing board with 0 pending digests, got %+v", escalatedItems)
@@ -1242,7 +1315,7 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 	nextAction := "escalate_topic"
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-			cards, _ := extractTriageMockPayload(r)
+			cards, mockPayload := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
@@ -1253,7 +1326,7 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 					"summary":   "Compact triage summary.",
 				})
 			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(mockPayload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
@@ -1296,8 +1369,8 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 		t.Fatalf("expected 0 pending digests when #104 escalated to inbox")
 	}
 	items1, _ := eng.store.ListLiveBriefingItems("")
-	if len(items1) != 1 || items1[0].Subject != "github:bdatdo0601/fleet#104" || items1[0].State != BriefingStateInvestigating {
-		t.Fatalf("expected 1 investigating briefing item for #104, got %+v", items1)
+	if len(items1) != 1 || items1[0].Subject != "github:bdatdo0601/fleet#104" || items1[0].State != BriefingStateActive {
+		t.Fatalf("expected 1 active briefing item for #104, got %+v", items1)
 	}
 
 	nextAction = "create_briefing"
@@ -1333,7 +1406,7 @@ func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 	var doneID string
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-			cards, _ := extractTriageMockPayload(r)
+			cards, mockPayload := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
@@ -1344,7 +1417,7 @@ func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 					"headline":         strVal(c["subject"]),
 				})
 			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(mockPayload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
@@ -1570,7 +1643,7 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
-			cards, _ := extractTriageMockPayload(r)
+			cards, mockPayload := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				act := "escalate_topic"
@@ -1587,7 +1660,7 @@ func TestWaitingWatchSuppressesDwellSweepAndTriageWakeCap(t *testing.T) {
 					"headline":  strVal(c["subject"]),
 				})
 			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(mockPayload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
@@ -1679,7 +1752,7 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 	var topID string
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-			cards, _ := extractTriageMockPayload(r)
+			cards, mockPayload := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				decs = append(decs, map[string]any{
@@ -1690,7 +1763,7 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 					"headline":         strVal(c["subject"]),
 				})
 			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(mockPayload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})
@@ -1792,7 +1865,7 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
-			cards, _ := extractTriageMockPayload(r)
+			cards, mockPayload := extractTriageMockPayload(r)
 			decs := make([]map[string]any, 0, len(cards))
 			for _, c := range cards {
 				act := "escalate_topic"
@@ -1809,7 +1882,7 @@ func TestWakeBudgetEnforcedForTriagedIdleAndSlackAmbiguity(t *testing.T) {
 					"headline":  strVal(c["subject"]),
 				})
 			}
-			rawJSON, _ := json.Marshal(map[string]any{"decisions": decs})
+			rawJSON := marshalTriageStageMockJSON(mockPayload, decs)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": string(rawJSON)}}},
 			})

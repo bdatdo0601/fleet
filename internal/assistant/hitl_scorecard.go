@@ -163,7 +163,7 @@ func hasStructuredPluginSource(tctx *toolExecContext) bool {
 
 func isVerifiedFleetTurnSource(src string) bool {
 	switch strings.ToLower(strings.TrimSpace(src)) {
-	case "chat", "approval", "timer", "schedule", "agent_reply", briefingRecheckSource, briefingSynthesizeSource, "briefing_synthesis":
+	case "chat", "approval", "timer", "schedule", "agent_reply", briefingRecheckSource, briefingEnrichSource:
 		return true
 	default:
 		return false

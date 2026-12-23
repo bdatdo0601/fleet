@@ -14,6 +14,7 @@ type DigestActionOptions struct {
 	Action        string
 	ChannelID     string
 	Note          string
+	Prompt        string
 	MessageID     int64
 	Hours         int
 	Scope         string // item | source
@@ -96,7 +97,7 @@ func (e *Engine) seedBriefingContextOnTopic(ch Channel, topicID string, item *Br
 		Role:         "assistant",
 		Content:      buildBriefingSeedMessage(item),
 		Source:       "briefing_seed",
-		ExternalID:   "briefing:" + item.ID,
+		ExternalID:   fmt.Sprintf("briefing:%s:%s", item.ID, topicID),
 	})
 	return err
 }
@@ -158,7 +159,7 @@ func (e *Engine) ExecuteDigestActionWithOptions(ctx context.Context, id string, 
 	case "open_thread":
 		res, actErr = e.execBriefingOpenThread(item, chID, cleanNote, opts.ForceNewTopic, nowISO)
 	case "investigate":
-		res, actErr = e.execBriefingInvestigate(ctx, item, chID, cleanNote, nowISO)
+		res, actErr = e.execBriefingInvestigate(ctx, item, chID, cleanNote, opts.Prompt, nowISO)
 	case "mark_noise", "noise", "rank_lower":
 		res, actErr = e.execBriefingRankFeedback(item, opts, chID, cleanNote, "lower", nowISO)
 	case "rank_higher":
@@ -333,7 +334,6 @@ func (e *Engine) execBriefingOpenThread(item *BriefingItem, chID, cleanNote stri
 	_ = e.store.LinkBriefingTopic(item.ID, topicID)
 	updated, uErr := e.store.UpdateBriefingFromTriage(item.ID, BriefingUpdatePatch{
 		ChannelID:  ch.ID,
-		State:      BriefingStateInvestigating,
 		LiveStatus: cmp.Or(cleanNote, "Opened thread"),
 	}, "", "")
 	if uErr != nil {
@@ -352,7 +352,7 @@ func (e *Engine) execBriefingOpenThread(item *BriefingItem, chID, cleanNote stri
 	})
 	slug := e.lookupTopicSlug(topicID)
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: topicID})
-	e.publishEvent(StreamEvent{Type: "briefing_updated", ChannelID: ch.ID, TopicID: topicID, Data: map[string]any{"action": "investigating", "item": updated}})
+	e.publishEvent(StreamEvent{Type: "briefing_updated", ChannelID: ch.ID, TopicID: topicID, Data: map[string]any{"action": "opened_thread", "item": updated}})
 	return map[string]any{
 		"ok":          true,
 		"action":      "open_thread",
@@ -364,30 +364,52 @@ func (e *Engine) execBriefingOpenThread(item *BriefingItem, chID, cleanNote stri
 	}, nil
 }
 
-func (e *Engine) execBriefingInvestigate(ctx context.Context, item *BriefingItem, chID, cleanNote, nowISO string) (map[string]any, error) {
+func (e *Engine) execBriefingInvestigate(ctx context.Context, item *BriefingItem, chID, cleanNote, directedPrompt, nowISO string) (map[string]any, error) {
 	res, err := e.execBriefingOpenThread(item, chID, cmp.Or(cleanNote, "Investigating"), false, nowISO)
 	if err != nil {
 		return nil, err
 	}
 	topicID, _ := res["topic_id"].(string)
-	prompt := buildBriefingSeedMessage(item)
-	if cleanNote != "" {
-		prompt += "\nUser note: " + cleanNote
+	targetChID := cmp.Or(strVal(res["channel_id"]), chID)
+	ch, cErr := e.store.GetChannel(targetChID)
+	if cErr != nil || ch == nil {
+		return nil, newErr("channel not found", http.StatusNotFound)
 	}
+	userPrompt := cmp.Or(strings.TrimSpace(directedPrompt), strings.TrimSpace(cleanNote), "Investigate this briefing: "+cmp.Or(item.Headline, item.Subject, item.ID))
+	if directedPrompt != "" && cleanNote != "" && !strings.Contains(directedPrompt, cleanNote) {
+		userPrompt += "\n\nUser note: " + cleanNote
+	}
+	userMsg, mErr := e.store.AppendMessage(Message{
+		ChannelID:    ch.ID,
+		ContextEpoch: ch.ContextEpoch,
+		TopicID:      topicID,
+		Role:         "user",
+		Content:      userPrompt,
+		Source:       "briefing_investigate",
+		ExternalID:   fmt.Sprintf("briefing:%s:inv:%d", item.ID, e.nowUTC().UnixNano()),
+	})
+	if mErr != nil {
+		return nil, mErr
+	}
+	_ = e.store.TouchTopic(topicID, truncateText(userPrompt, 160))
+	e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, TopicID: topicID, Data: userMsg})
+
 	payload := map[string]any{
 		"trigger_briefing_id": item.ID,
 		"trigger_source":      "user_investigate_briefing",
 		"trigger_actor":       ActorTypeUser,
-		"prompt":              prompt,
+		"message_id":          userMsg.ID,
+		"content":             userPrompt,
 	}
 	if !item.Trusted {
 		setPayloadEventTrust(payload, false, item.EffectiveUntrustedEvents())
 	}
 	attachSplitBindingsToPayload(payload, item.Bindings)
-	_, _, _ = e.store.EnqueueInboxTopic(chID, topicID, "chat", fmt.Sprintf("br-inv:%s:%d", item.ID, e.nowUTC().UnixNano()), payload, "")
+	_, _, _ = e.store.EnqueueInboxTopic(ch.ID, topicID, "chat", fmt.Sprintf("br-inv:%s:%d", item.ID, e.nowUTC().UnixNano()), payload, "")
 	_ = ctx
 	e.notify()
 	res["action"] = "investigate"
+	res["message_id"] = userMsg.ID
 	return res, nil
 }
 

@@ -101,7 +101,7 @@ func mergeIntoDstFields(dst *BriefingItem, src BriefingItem, nowISO string) {
 	if src.Urgency == "action" {
 		dst.Urgency = "action"
 	}
-	if src.State == BriefingStateNeedsInput && dst.State != BriefingStateInvestigating {
+	if src.State == BriefingStateNeedsInput && dst.State != BriefingStateNeedsInput {
 		dst.State = BriefingStateNeedsInput
 	}
 	for _, f := range src.Facts {

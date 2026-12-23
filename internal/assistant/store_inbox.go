@@ -286,6 +286,21 @@ func (s *Store) CountQueuedInbox(channelID string) int {
 	return n
 }
 
+// CountQueuedChatInbox returns the number of queued non-silent inbox items waiting for channelID.
+func (s *Store) CountQueuedChatInbox(channelID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0
+	}
+	var n int
+	_ = s.db.QueryRow(
+		`SELECT COUNT(*) FROM assistant_inbox WHERE channel_id = ? AND status = 'queued' AND COALESCE(json_extract(payload_json, '$.visibility'), '') != 'silent'`,
+		strings.TrimSpace(channelID),
+	).Scan(&n)
+	return n
+}
+
 // CancelQueuedInbox marks queued inbox items for channelID as cancelled.
 func (s *Store) CancelQueuedInbox(channelID, reason string) (int64, error) {
 	s.mu.Lock()

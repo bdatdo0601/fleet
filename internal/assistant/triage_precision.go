@@ -90,13 +90,14 @@ func (s *Store) ComputeSourceSignalStats(windowDays int) ([]SourceSignalStats, e
 	if err := s.accumulateBriefingPrecision(cutoff, ensureEntry, byBriefingID); err != nil {
 		return nil, err
 	}
-	if err := s.accumulateDecisionPrecision(cutoff, ensureEntry, byBriefingID, byDigestID); err != nil {
+	demotedPassive := make(map[string]int)
+	if err := s.accumulateDecisionPrecision(cutoff, ensureEntry, byBriefingID, byDigestID, demotedPassive); err != nil {
 		return nil, err
 	}
 
 	out := make([]SourceSignalStats, 0, len(bySource))
 	for _, entry := range bySource {
-		finalizeSourceSignalStats(entry)
+		finalizeSourceSignalStats(entry, demotedPassive[entry.SourceKey])
 		out = append(out, *entry)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -144,7 +145,7 @@ func (s *Store) accumulateDigestPrecision(
 		switch lowerOutcome := strings.TrimSpace(strings.ToLower(outcome)); lowerOutcome {
 		case TriageOutcomeDigestOnly:
 			entry.DigestsWithheld++
-		case TriageOutcomeNoise, "drop", "filtered":
+		case "noise", "drop", "filtered":
 			entry.DigestsDropped++
 		}
 	}
@@ -186,22 +187,44 @@ func (s *Store) accumulateBriefingPrecision(
 	return nil
 }
 
+type briefingFeedbackState struct {
+	srcKey          string
+	passiveCount    int
+	explicitVerdict string
+}
+
 func (s *Store) accumulateDecisionPrecision(
 	cutoff string,
 	ensureEntry func(srcKey, cat, traceKey, updatedAt string) *SourceSignalStats,
 	byBriefingID map[string]string,
 	byDigestID map[string]precisionDigestRef,
+	demotedPassive map[string]int,
 ) error {
 	rows, err := s.db.Query(
 		`SELECT briefing_id, digest_id, outcome, created_at
 		 FROM assistant_event_decisions
-		 WHERE stage = 'user' AND created_at >= ?`,
+		 WHERE stage = 'user' AND created_at >= ?
+		 ORDER BY created_at ASC, id ASC`,
 		cutoff,
 	)
 	if err != nil {
 		return fmt.Errorf("assistant store: query user decisions for precision: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+
+	perBriefing := make(map[string]*briefingFeedbackState)
+	getBriefingState := func(srcKey, briefingID string) *briefingFeedbackState {
+		if briefingID == "" {
+			return nil
+		}
+		key := srcKey + "\x00" + briefingID
+		st := perBriefing[key]
+		if st == nil {
+			st = &briefingFeedbackState{srcKey: srcKey}
+			perBriefing[key] = st
+		}
+		return st
+	}
 
 	for rows.Next() {
 		var briefingID, digestID, outcome, createdAt string
@@ -221,52 +244,80 @@ func (s *Store) accumulateDecisionPrecision(
 			continue
 		}
 		entry := ensureEntry(srcKey, cat, tk, createdAt)
-		switch strings.TrimSpace(strings.ToLower(outcome)) {
-		case "open_thread":
-			entry.Opened++
-		case "investigate":
-			entry.Investigated++
-		case "done", "resolved":
-			entry.Done++
-		case "snoozed":
-			entry.Snoozed++
-		case "rule_created":
-			entry.RuleCreated++
-		case "rank_higher":
-			entry.RankedHigher++
-		case "rank_lower":
-			entry.RankedLower++
-			entry.UserNoise++
-		case "user_noise", "item_dropped":
-			entry.RankedLower++
-			entry.UserNoise++
-		}
+		applyDecisionToPrecision(entry, getBriefingState(srcKey, briefingID), outcome)
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("assistant store: iterate user decisions for precision: %w", err)
 	}
+	for _, st := range perBriefing {
+		if st.explicitVerdict == "neg" && st.passiveCount > 0 {
+			demotedPassive[st.srcKey] += st.passiveCount
+		}
+	}
 	return nil
 }
 
-func finalizeSourceSignalStats(entry *SourceSignalStats) {
+func applyDecisionToPrecision(entry *SourceSignalStats, bState *briefingFeedbackState, outcome string) {
+	switch strings.TrimSpace(strings.ToLower(outcome)) {
+	case "open_thread":
+		entry.Opened++
+		if bState != nil {
+			bState.passiveCount++
+		}
+	case "investigate":
+		entry.Investigated++
+		if bState != nil {
+			bState.passiveCount++
+		}
+	case "done", "resolved":
+		entry.Done++
+	case "snoozed":
+		entry.Snoozed++
+	case "rule_created":
+		entry.RuleCreated++
+		if bState != nil {
+			bState.explicitVerdict = "neg"
+		}
+	case "rank_higher":
+		entry.RankedHigher++
+		if bState != nil {
+			bState.explicitVerdict = "pos"
+		}
+	case "rank_lower", "user_noise", "item_dropped":
+		entry.RankedLower++
+		entry.UserNoise++
+		if bState != nil {
+			bState.explicitVerdict = "neg"
+		}
+	}
+}
+
+func finalizeSourceSignalStats(entry *SourceSignalStats, demotedPassive int) {
 	if entry == nil {
 		return
 	}
-	positive := entry.Opened + entry.Investigated + entry.RankedHigher
-	dismissed := entry.Snoozed + entry.RuleCreated + entry.RankedLower
+	explicitNeg := max(entry.RankedLower, entry.UserNoise) + entry.RuleCreated
+	dismissed := entry.Snoozed + explicitNeg
+	rawPositive := entry.Opened + entry.Investigated + entry.RankedHigher
+	effectivePositive := max(0, rawPositive-demotedPassive)
 	if entry.Surfaced > 0 {
-		entry.EngagementRate = float64(positive) / float64(entry.Surfaced)
-		entry.DismissRate = float64(dismissed) / float64(entry.Surfaced)
+		entry.EngagementRate = min(1.0, float64(effectivePositive)/float64(entry.Surfaced))
+		entry.DismissRate = min(1.0, float64(dismissed)/float64(entry.Surfaced))
 	}
 	switch {
 	case entry.Surfaced == 0 && entry.DigestsDropped > 0:
 		entry.SignalLabel = "filtered_only"
 	case entry.Surfaced == 0:
 		entry.SignalLabel = "new"
-	case positive > 0 && entry.EngagementRate >= 0.35:
-		entry.SignalLabel = "high_signal"
-	case entry.Surfaced >= 2 && positive == 0 && (entry.UserNoise > 0 || entry.RuleCreated > 0 || entry.Snoozed > 0):
+	case explicitNeg > entry.RankedHigher && (effectivePositive == 0 || entry.DismissRate >= 0.30):
 		entry.SignalLabel = "low_signal"
+	case entry.Surfaced >= 2 && effectivePositive == 0 && dismissed > 0:
+		entry.SignalLabel = "low_signal"
+	case entry.DismissRate >= 0.50 && entry.DismissRate >= entry.EngagementRate && entry.RankedHigher <= explicitNeg:
+		entry.SignalLabel = "low_signal"
+	case effectivePositive > 0 && entry.EngagementRate >= 0.35 &&
+		(entry.RankedHigher > explicitNeg || (entry.DismissRate < 0.20 && (explicitNeg == 0 || entry.EngagementRate >= 3*entry.DismissRate))):
+		entry.SignalLabel = "high_signal"
 	default:
 		entry.SignalLabel = "neutral"
 	}

@@ -35,6 +35,7 @@ const (
 	metaKeySchemaV5BriefingTracks              = "schema_v5_briefing_tracks"
 	metaKeySchemaV6StreamProfiles              = "schema_v6_stream_profiles"
 	metaKeySchemaV7RemoveNoiseAndSanitizeCards = "schema_v7_remove_noise_and_sanitize_briefings"
+	metaKeySchemaV8TriageWorkflowCutover       = "schema_v8_triage_workflow_cutover"
 )
 
 const triageAndBriefingSchema = `
@@ -72,6 +73,9 @@ CREATE TABLE IF NOT EXISTS assistant_digests (
   defer_wait_for      TEXT NOT NULL DEFAULT '',
   defer_on_timeout    TEXT NOT NULL DEFAULT '',
   triaged_at          TEXT NOT NULL DEFAULT '',
+  worker_status       TEXT NOT NULL DEFAULT '',
+  worker_run_id       TEXT NOT NULL DEFAULT '',
+  worker_step         TEXT NOT NULL DEFAULT '',
   created_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL
 );
@@ -142,6 +146,12 @@ CREATE TABLE IF NOT EXISTS assistant_briefing_items (
   resolution_reason   TEXT NOT NULL DEFAULT '',
   resolved_at         TEXT NOT NULL DEFAULT '',
   briefing_message_id INTEGER NOT NULL DEFAULT 0,
+  worker_status       TEXT NOT NULL DEFAULT 'idle',
+  worker_step         TEXT NOT NULL DEFAULT '',
+  worker_run_id       TEXT NOT NULL DEFAULT '',
+  worker_updated_at   TEXT NOT NULL DEFAULT '',
+  actions_taken_json  TEXT NOT NULL DEFAULT '[]',
+  suggested_actions_json TEXT NOT NULL DEFAULT '[]',
   created_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL
 );
@@ -358,6 +368,11 @@ func migrateV3TriageBriefingReset(db *sql.DB) error {
 	}); err != nil {
 		return err
 	}
+	if err := runOnceMetaMigration(db, metaKeySchemaV8TriageWorkflowCutover, func() error {
+		return migrateV8TriageWorkflowCutover(db)
+	}); err != nil {
+		return err
+	}
 	return runOnceMetaMigration(db, metaKeyCleanHarnessTopicModels, func() error {
 		if _, err := db.Exec(`UPDATE assistant_topics SET model = '' WHERE LOWER(TRIM(model)) IN ('claude', 'codex', 'agy', 'antigravity')`); err != nil {
 			return err
@@ -411,6 +426,48 @@ func migrateV6StreamProfilesTx(db *sql.DB) error {
 	return nil
 }
 
+func migrateV8TriageWorkflowCutover(db *sql.DB) error {
+	for _, spec := range []struct{ table, col, def string }{
+		{"assistant_digests", "worker_status", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digests", "worker_run_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digests", "worker_step", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "worker_status", "TEXT NOT NULL DEFAULT 'idle'"},
+		{"assistant_briefing_items", "worker_step", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "worker_run_id", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "worker_updated_at", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "actions_taken_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_briefing_items", "suggested_actions_json", "TEXT NOT NULL DEFAULT '[]'"},
+	} {
+		hasCol, err := columnExistsInTable(db, spec.table, spec.col)
+		if err != nil {
+			return err
+		}
+		if hasCol {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + spec.table + ` ADD COLUMN ` + spec.col + ` ` + spec.def); err != nil {
+			return err
+		}
+	}
+	// Clean cutover: drop transient digest/briefing rows while preserving user rules & correlation rules.
+	clears := []string{
+		"DELETE FROM assistant_briefing_link_suggestions",
+		"DELETE FROM assistant_briefing_keys",
+		"DELETE FROM assistant_briefing_tracks",
+		"DELETE FROM assistant_briefing_topics",
+		"DELETE FROM assistant_briefing_digests",
+		"DELETE FROM assistant_briefing_items",
+		"DELETE FROM assistant_digest_events",
+		"DELETE FROM assistant_digests",
+	}
+	for _, stmt := range clears {
+		if _, err := db.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func migrateV7RemoveNoiseAndSanitizeBriefings(db *sql.DB) error {
 	if _, err := db.Exec(`DELETE FROM assistant_triage_rules WHERE LOWER(TRIM(action)) = 'noise'`); err != nil {
 		return err
@@ -445,7 +502,7 @@ func migrateV7RemoveNoiseAndSanitizeBriefings(db *sql.DB) error {
 		r.liveStatus = polishBriefingLiveStatus(origStatus)
 		r.suggestedAction = polishBriefingSuggestedAction(origAction)
 		r.priorityReason = polishBriefingPriorityReason(origPrioReason)
-		if strings.EqualFold(r.state, BriefingStateWatching) || strings.EqualFold(r.state, BriefingStateInvestigating) {
+		if strings.EqualFold(r.state, BriefingStateWatching) || strings.EqualFold(r.state, "investigating") {
 			r.watchCondition = polishBriefingWatchCondition(origWatch)
 		} else {
 			r.watchCondition = ""

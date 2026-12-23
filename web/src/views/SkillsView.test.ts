@@ -16,6 +16,19 @@ describe('SkillsView & MCP exposure badges', () => {
   it('renders fleet_delivery, fleet_tags, fleet_repos, and local_mcp_servers badges', async () => {
     testServer.use(
       http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/tools/admin/packs', () =>
+        HttpResponse.json({
+          packs: [
+            {
+              slug: 'big-boi',
+              runtime: 'daemon',
+              skill_name: 'gpu-deploy',
+              enabled: true,
+              tool_count: 3,
+            },
+          ],
+        })
+      ),
       http.get('/v1/assistant/skills', () =>
         HttpResponse.json({
           skills: [
@@ -47,7 +60,8 @@ describe('SkillsView & MCP exposure badges', () => {
     expect(screen.getByText('tag:laptop')).toBeTruthy();
     expect(screen.getByText('tag:gpu')).toBeTruthy();
     expect(screen.getByText('repo:fleet')).toBeTruthy();
-    expect(screen.getByText('mcp:datadog')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'pack:big-boi (3) →' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'mcp:datadog →' })).toBeTruthy();
     expect(screen.getByText('local-mcp:chrome')).toBeTruthy();
   });
 

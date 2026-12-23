@@ -534,7 +534,7 @@ func (s *Store) FindLiveBriefingTrackByTraceKey(traceKey string) (*BriefingItem,
 		`SELECT `+prefixTrackCols("t")+`
 		 FROM assistant_briefing_tracks t
 		 JOIN assistant_briefing_items b ON b.id = t.briefing_id
-		 WHERE b.state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed')
+		 WHERE b.state IN ('active', 'needs_input', 'watching', 'snoozed')
 		   AND LOWER(t.trace_key) = LOWER(?)
 		 ORDER BY t.updated_at DESC, t.id DESC LIMIT 1`,
 		cleanTrace,
@@ -622,7 +622,7 @@ func (s *Store) queryEntityKeyCandMatches(normKeys []string, excludedBriefings m
 		`SELECT k.briefing_id, k.track_id, k.entity_key, k.kind, k.updated_at
 		 FROM assistant_briefing_keys k
 		 JOIN assistant_briefing_items b ON b.id = k.briefing_id
-		 WHERE b.state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed')
+		 WHERE b.state IN ('active', 'needs_input', 'watching', 'snoozed')
 		   AND LOWER(k.entity_key) IN (`+sqlPlaceholders(len(normKeys))+`)`,
 		args...,
 	)

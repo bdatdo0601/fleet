@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -166,7 +167,7 @@ func TestSourcePrecisionStatsAndLookup(t *testing.T) {
 			t.Fatal(err)
 		}
 		if i == 3 {
-			if err := eng.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeNoise, "", "llm:test", "marketing noise", now.Format(time.RFC3339)); err != nil {
+			if err := eng.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeDigestOnly, "", "llm:test", "marketing digest only", now.Format(time.RFC3339)); err != nil {
 				t.Fatal(err)
 			}
 			continue
@@ -255,7 +256,7 @@ func TestSourcePrecisionStatsAndLookup(t *testing.T) {
 		t.Fatalf("unexpected high_signal stats: %+v", goodSig)
 	}
 	noiseSig := lookupPacketSourceSignal(DigestPacket{Category: "rss", TraceKey: "rss:noisefeed.io:item-9"}, stats)
-	if noiseSig == nil || noiseSig.Surfaced != 3 || noiseSig.DigestsDropped != 1 || noiseSig.Snoozed != 1 || noiseSig.Done != 2 || noiseSig.SignalLabel != "low_signal" {
+	if noiseSig == nil || noiseSig.Surfaced != 3 || noiseSig.DigestsWithheld != 1 || noiseSig.Snoozed != 1 || noiseSig.Done != 2 || noiseSig.SignalLabel != "low_signal" {
 		t.Fatalf("unexpected low_signal stats: %+v", noiseSig)
 	}
 	wantNoiseDismiss := 1.0 / 3.0
@@ -270,6 +271,150 @@ func TestSourcePrecisionStatsAndLookup(t *testing.T) {
 	if err != nil || cnt != 2 {
 		t.Fatalf("expected CountRecentUserDecisions=2 (excluding resolved Done decisions), got %d err=%v", cnt, err)
 	}
+}
+
+func TestSourcePrecisionRankedLowerOverridesPassiveOpens(t *testing.T) {
+	t.Parallel()
+
+	addBriefingWithDecisions := func(t *testing.T, eng *Engine, idPrefix, traceKey, category string, count int, decisions map[int][]string) {
+		t.Helper()
+		now := time.Now().UTC()
+		for i := range count {
+			brID := fmt.Sprintf("%s-%d", idPrefix, i)
+			pkt, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
+				TraceKey:   traceKey,
+				Category:   category,
+				Subject:    idPrefix,
+				Title:      "Test signal",
+				SettleTier: SettleTierConfig{ID: "fast", Label: "Fast", MaxEventsPerPacket: 5},
+				Now:        now,
+				RawEvent: DigestRawEvent{
+					RawEventID: int64(1000 + i),
+					EventType:  category + ".event",
+					Source:     category,
+					Title:      "Test signal",
+					CreatedAt:  now.Format(time.RFC3339),
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := eng.store.CreateBriefingItem(BriefingItem{
+				ID:        brID,
+				ChannelID: "general",
+				TraceKey:  traceKey,
+				Category:  category,
+				State:     BriefingStateActive,
+				Urgency:   "action",
+				Headline:  "Test signal",
+			}, pkt.ID, BriefingDigestRoleCreated); err != nil {
+				t.Fatal(err)
+			}
+			for j, outcome := range decisions[i] {
+				ts := now.Add(time.Duration(j) * time.Second).Format(time.RFC3339)
+				if _, err := eng.store.RecordEventDecision(EventDecision{
+					BriefingID: brID,
+					DigestID:   pkt.ID,
+					Stage:      DecisionStageUser,
+					Outcome:    outcome,
+					ActorType:  ActorTypeUser,
+					ActorID:    "user",
+					CreatedAt:  ts,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+
+	t.Run("cli.auth_expiring 3 surfaced 3 opened 1 rank_lower becomes low_signal", func(t *testing.T) {
+		eng := openInboxTestEngine(t, &fakeDeps{})
+		addBriefingWithDecisions(t, eng, "gcloud", "cli.auth_expiring:gcloud", "other", 3, map[int][]string{
+			0: {"open_thread"},
+			1: {"open_thread"},
+			2: {"open_thread", "rank_lower"},
+		})
+		stats, err := eng.store.ComputeSourceSignalStats(30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := lookupPacketSourceSignal(DigestPacket{Category: "other", TraceKey: "cli.auth_expiring:gcloud"}, stats)
+		if sig == nil || sig.SignalLabel != "low_signal" {
+			t.Fatalf("expected low_signal, got %+v", sig)
+		}
+		wantEng := 2.0 / 3.0
+		if sig.EngagementRate < wantEng-0.01 || sig.EngagementRate > wantEng+0.01 {
+			t.Fatalf("expected EngagementRate ≈ %.3f, got %.3f (%+v)", wantEng, sig.EngagementRate, sig)
+		}
+	})
+
+	t.Run("1 surfaced 1 opened and rank_lower becomes low_signal with 0 engagement", func(t *testing.T) {
+		eng := openInboxTestEngine(t, &fakeDeps{})
+		addBriefingWithDecisions(t, eng, "single", "other:single", "other", 1, map[int][]string{
+			0: {"open_thread", "rank_lower"},
+		})
+		stats, err := eng.store.ComputeSourceSignalStats(30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := lookupPacketSourceSignal(DigestPacket{Category: "other", TraceKey: "other:single"}, stats)
+		if sig == nil || sig.SignalLabel != "low_signal" || sig.EngagementRate != 0 {
+			t.Fatalf("expected low_signal with EngagementRate=0, got %+v", sig)
+		}
+	})
+
+	t.Run("mixed signal 4 surfaced 4 opened 1 rank_lower becomes neutral", func(t *testing.T) {
+		eng := openInboxTestEngine(t, &fakeDeps{})
+		addBriefingWithDecisions(t, eng, "mixed", "other:mixed", "other", 4, map[int][]string{
+			0: {"open_thread"},
+			1: {"open_thread"},
+			2: {"open_thread"},
+			3: {"open_thread", "rank_lower"},
+		})
+		stats, err := eng.store.ComputeSourceSignalStats(30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := lookupPacketSourceSignal(DigestPacket{Category: "other", TraceKey: "other:mixed"}, stats)
+		if sig == nil || sig.SignalLabel != "neutral" {
+			t.Fatalf("expected neutral, got %+v", sig)
+		}
+	})
+
+	t.Run("high engagement healthy source with 1 stray rank_lower stays high_signal", func(t *testing.T) {
+		eng := openInboxTestEngine(t, &fakeDeps{})
+		decs := map[int][]string{}
+		for i := range 15 {
+			decs[i] = []string{"open_thread"}
+		}
+		decs[14] = []string{"open_thread", "rank_lower"}
+		addBriefingWithDecisions(t, eng, "healthy", "other:healthy", "other", 20, decs)
+		stats, err := eng.store.ComputeSourceSignalStats(30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := lookupPacketSourceSignal(DigestPacket{Category: "other", TraceKey: "other:healthy"}, stats)
+		if sig == nil || sig.SignalLabel != "high_signal" {
+			t.Fatalf("expected high_signal, got %+v", sig)
+		}
+	})
+
+	t.Run("rank_higher outweighing prior rank_lower stays high_signal", func(t *testing.T) {
+		eng := openInboxTestEngine(t, &fakeDeps{})
+		addBriefingWithDecisions(t, eng, "boosted", "other:boosted", "other", 3, map[int][]string{
+			0: {"open_thread", "rank_lower"},
+			1: {"open_thread", "rank_higher"},
+			2: {"rank_higher"},
+		})
+		stats, err := eng.store.ComputeSourceSignalStats(30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := lookupPacketSourceSignal(DigestPacket{Category: "other", TraceKey: "other:boosted"}, stats)
+		if sig == nil || sig.SignalLabel != "high_signal" {
+			t.Fatalf("expected high_signal, got %+v", sig)
+		}
+	})
 }
 
 func TestTriagePolicyDistillSaveOverviewAndPromptInjection(t *testing.T) {
@@ -345,7 +490,7 @@ func TestCompleteTextJSONSchemaStripsRejectedResponseFormat(t *testing.T) {
 		"user",
 		1024,
 		"fleet_triage_decisions",
-		Stage2TriageJSONSchema(false),
+		Stage1RouterJSONSchema(false),
 	)
 	if err != nil {
 		t.Fatalf("expected 400 response_format fallback to succeed, got %v", err)
@@ -386,31 +531,51 @@ func TestRollingDigestSkipsJevAndConsolidatesByRollingKey(t *testing.T) {
 				Archetype  string `json:"archetype"`
 				RollingKey string `json:"rolling_key"`
 			} `json:"packets"`
+			Items []struct {
+				DigestID   string `json:"digest_id"`
+				Archetype  string `json:"archetype"`
+				RollingKey string `json:"rolling_key"`
+			} `json:"items"`
 		}
 		_ = json.Unmarshal([]byte(userMsg), &reqPayload)
 
-		decisions := make([]map[string]any, 0, len(reqPayload.Packets))
-		for i, pkt := range reqPayload.Packets {
-			if pkt.Archetype == events.ArchetypeRollingDigest && pkt.RollingKey != "" {
-				mu.Lock()
-				sawStage2RollingKey = true
-				mu.Unlock()
+		var outBytes []byte
+		if len(reqPayload.Packets) > 0 {
+			routes := make([]map[string]any, 0, len(reqPayload.Packets))
+			for _, pkt := range reqPayload.Packets {
+				if pkt.Archetype == events.ArchetypeRollingDigest && pkt.RollingKey != "" {
+					mu.Lock()
+					sawStage2RollingKey = true
+					mu.Unlock()
+				}
+				routes = append(routes, map[string]any{
+					"digest_id": pkt.DigestID,
+					"route":     triageRouteSynthesize,
+					"channel":   "general",
+				})
 			}
-			// Simulate LLM emitting separate create_briefing decisions with NO bundle_key/target_briefing_id;
-			// backend rolling_key consolidation must merge them into ONE live Briefing.
-			decisions = append(decisions, map[string]any{
-				"digest_id":       pkt.DigestID,
-				"action":          "create_briefing",
-				"notify_mode":     "silent",
-				"urgency":         "fyi",
-				"priority_score":  55,
-				"priority_reason": "Daily reading digest consolidation",
-				"headline":        "Today's Systems Reading (" + string(rune('A'+i)) + ")",
-				"summary":         "Synthesized reading highlights across systems engineering feeds.",
-				"facts":           []string{"LSM compaction tuning walkthrough"},
-			})
+			outBytes, _ = json.Marshal(map[string]any{"routes": routes})
+		} else {
+			cards := make([]map[string]any, 0, len(reqPayload.Items))
+			for i, pkt := range reqPayload.Items {
+				if pkt.Archetype == events.ArchetypeRollingDigest && pkt.RollingKey != "" {
+					mu.Lock()
+					sawStage2RollingKey = true
+					mu.Unlock()
+				}
+				cards = append(cards, map[string]any{
+					"digest_id":       pkt.DigestID,
+					"notify_mode":     "silent",
+					"urgency":         "fyi",
+					"priority_score":  55,
+					"priority_reason": "Daily reading digest consolidation",
+					"headline":        "Today's Systems Reading (" + string(rune('A'+i)) + ")",
+					"summary":         "Synthesized reading highlights across systems engineering feeds.",
+					"facts":           []string{"LSM compaction tuning walkthrough"},
+				})
+			}
+			outBytes, _ = json.Marshal(map[string]any{"cards": cards})
 		}
-		outBytes, _ := json.Marshal(map[string]any{"decisions": decisions})
 		w.Header().Set("Content-Type", "application/json")
 		writeOpenRouterCompletionJSON(w, string(outBytes), "stop")
 	})

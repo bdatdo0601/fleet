@@ -2,6 +2,7 @@ package server
 
 import (
 	"cmp"
+	"context"
 	"net/http"
 	"net/url"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/registry"
+	"github.com/bdatdo0601/fleet/internal/toolplane"
 )
 
 func decodedSessionPathParam(r *http.Request) string {
@@ -75,16 +77,62 @@ func handleListProviders(fleet *core.Fleet) func(http.ResponseWriter, *http.Requ
 	}
 }
 
+func gateCrossMachineSpawn(ctx context.Context, fleet *core.Fleet, tp *toolplane.Service, caller *registry.Device, req core.SpawnAgentRequest) error {
+	if tp == nil || req.Device == "" || caller == nil || req.Device == caller.Name || core.IsAdmin(caller) {
+		return nil
+	}
+	targetProfile := ""
+	if fleet.Registry != nil {
+		if td, gErr := fleet.Registry.Get(req.Device); gErr == nil && td != nil {
+			targetProfile = td.Profile
+		}
+	}
+	grant := ""
+	if req.Meta != nil {
+		grant = req.Meta["grant"]
+	}
+	p := principalFromDevice(caller, "", grant)
+	dec := tp.EvaluateSecurityGate(ctx, p, "fleet.spawn", map[string]any{
+		"device":    req.Device,
+		"repo_path": req.RepoPath,
+		"prompt":    req.Prompt,
+	}, map[string]any{"name": req.Device, "profile": targetProfile})
+	if dec.Decision == toolplane.DecisionDeny {
+		return &core.FleetError{Msg: dec.Reason, Status: http.StatusForbidden}
+	}
+	if dec.Decision == toolplane.DecisionAsk {
+		apr, aErr := tp.Approvals().Create(toolplane.Approval{
+			PrincipalKind: p.Kind,
+			PrincipalID:   p.ID,
+			Device:        caller.Name,
+			ToolID:        "fleet.spawn",
+			Pack:          "fleet",
+			Summary:       "Cross-machine spawn on " + req.Device,
+			Reason:        dec.Reason,
+			MatchedRules:  dec.MatchedPolicies,
+			JevLabel:      dec.JevLabel,
+			JevProb:       dec.JevProb,
+			WebOnly:       dec.WebOnly,
+		})
+		if aErr != nil {
+			return aErr
+		}
+		return &toolplane.ApprovalRequiredError{Approval: apr}
+	}
+	return nil
+}
+
 func registerSessionRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
 	bridge *AssistantBridge,
+	tp *toolplane.Service,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	registerAgentConfigRoutes(mux, fleet, route)
 	registerAgentPathRoutes(mux, fleet, route)
 	registerSessionWatchRoutes(mux, fleet, bridge, route)
-	registerSessionInteractionRoutes(mux, fleet, route)
+	registerSessionInteractionRoutes(mux, fleet, tp, route)
 	registerSessionHandoffRoutes(mux, fleet, route)
 
 	mux.HandleFunc("GET /v1/providers", route(false, handleListProviders(fleet)))
@@ -111,6 +159,9 @@ func registerSessionRoutes(
 	mux.HandleFunc("POST /v1/sessions/spawn", route(false, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
 		var req core.SpawnAgentRequest
 		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		if err := gateCrossMachineSpawn(r.Context(), fleet, tp, caller, req); err != nil {
 			return err
 		}
 		if role := strings.TrimSpace(req.Role); role != "" {
@@ -192,6 +243,7 @@ func registerSessionRoutes(
 func registerSessionInteractionRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	tp *toolplane.Service,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/sessions/{id}/artifacts", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
@@ -258,7 +310,7 @@ func registerSessionInteractionRoutes(
 		return nil
 	}))
 
-	registerSessionReplyRoutes(mux, fleet, route)
+	registerSessionReplyRoutes(mux, fleet, tp, route)
 
 	mux.HandleFunc("POST /v1/sessions/{id}/close", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		res, err := fleet.KillAgentContext(r.Context(), c, decodedSessionPathParam(r))
@@ -276,6 +328,7 @@ func registerSessionInteractionRoutes(
 func registerSessionReplyRoutes(
 	mux *http.ServeMux,
 	fleet *core.Fleet,
+	tp *toolplane.Service,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("POST /v1/sessions/{id}/follow-up", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
@@ -283,11 +336,51 @@ func registerSessionReplyRoutes(
 			Message string `json:"message"`
 			Mode    string `json:"mode"`
 			From    string `json:"from"`
+			Grant   string `json:"grant"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		res, err := fleet.FollowUpSession(r.Context(), c, cmp.Or(req.From, c.Name), decodedSessionPathParam(r), req.Message, req.Mode)
+		sid := decodedSessionPathParam(r)
+		if tp != nil && c != nil && !core.IsAdmin(c) {
+			if sess, sErr := fleet.Agents.GetSession(sid); sErr == nil && sess.Device != "" && sess.Device != c.Name {
+				targetProfile := ""
+				if fleet.Registry != nil {
+					if td, gErr := fleet.Registry.Get(sess.Device); gErr == nil && td != nil {
+						targetProfile = td.Profile
+					}
+				}
+				p := principalFromDevice(c, "", req.Grant)
+				dec := tp.EvaluateSecurityGate(r.Context(), p, "fleet.message", map[string]any{
+					"session_id": sid,
+					"message":    req.Message,
+				}, map[string]any{"name": sess.Device, "profile": targetProfile})
+				if dec.Decision == toolplane.DecisionDeny {
+					return &core.FleetError{Msg: dec.Reason, Status: http.StatusForbidden}
+				}
+				if dec.Decision == toolplane.DecisionAsk {
+					apr, aErr := tp.Approvals().Create(toolplane.Approval{
+						PrincipalKind: p.Kind,
+						PrincipalID:   p.ID,
+						Device:        c.Name,
+						SessionID:     sid,
+						ToolID:        "fleet.message",
+						Pack:          "fleet",
+						Summary:       "Cross-machine follow-up to " + sess.Device,
+						Reason:        dec.Reason,
+						MatchedRules:  dec.MatchedPolicies,
+						JevLabel:      dec.JevLabel,
+						JevProb:       dec.JevProb,
+						WebOnly:       dec.WebOnly,
+					})
+					if aErr != nil {
+						return aErr
+					}
+					return &toolplane.ApprovalRequiredError{Approval: apr}
+				}
+			}
+		}
+		res, err := fleet.FollowUpSession(r.Context(), c, cmp.Or(req.From, c.Name), sid, req.Message, req.Mode)
 		if err != nil {
 			return err
 		}

@@ -99,16 +99,21 @@ func decodeStage2Request(r *http.Request) (capturedStage2Request, error) {
 	_ = json.Unmarshal([]byte(userRaw), &rawMap)
 	var typed struct {
 		Packets         []map[string]any `json:"packets"`
+		Items           []map[string]any `json:"items"`
 		ActiveBriefings []map[string]any `json:"active_briefings"`
 		UserContext     map[string]any   `json:"user_context"`
 	}
 	_ = json.Unmarshal([]byte(userRaw), &typed)
 	_, hasUC := rawMap["user_context"]
+	pkts := typed.Packets
+	if len(pkts) == 0 {
+		pkts = typed.Items
+	}
 	return capturedStage2Request{
 		Model:           req.Model,
 		MaxTokens:       req.MaxTokens,
 		UserRaw:         userRaw,
-		Packets:         typed.Packets,
+		Packets:         pkts,
 		ActiveBriefings: typed.ActiveBriefings,
 		UserContext:     typed.UserContext,
 		HasUserContext:  hasUC,
@@ -253,11 +258,11 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 	eng.RunTriageSweep(t.Context(), t0, TriageSweepOptions{Mode: "sweep", Force: true})
 
 	mu.Lock()
-	if len(captured) != 1 {
+	if len(captured) < 1 {
 		mu.Unlock()
-		t.Fatalf("expected 1 Stage 2 request, got %d", len(captured))
+		t.Fatalf("expected Stage 1/3 requests, got %d", len(captured))
 	}
-	req := captured[0]
+	req := captured[len(captured)-1]
 	mu.Unlock()
 
 	if !req.HasUserContext {
@@ -312,11 +317,12 @@ func TestTriageUserContextAndFeedbackInjectedIntoStage2Prompt(t *testing.T) {
 
 	muEmpty.Lock()
 	defer muEmpty.Unlock()
-	if len(emptyCaptured) != 1 {
-		t.Fatalf("expected 1 empty-context Stage 2 request, got %d", len(emptyCaptured))
+	if len(emptyCaptured) < 1 {
+		t.Fatalf("expected Stage 1/3 request, got %d", len(emptyCaptured))
 	}
-	if emptyCaptured[0].HasUserContext {
-		t.Fatalf("expected user_context omitted when scaffold-only and no feedback, got %+v", emptyCaptured[0].UserContext)
+	lastEmpty := emptyCaptured[len(emptyCaptured)-1]
+	if lastEmpty.HasUserContext {
+		t.Fatalf("expected user_context omitted when scaffold-only and no feedback, got %+v", lastEmpty.UserContext)
 	}
 }
 
@@ -452,11 +458,11 @@ func TestTriageRichRSSPayloadSanitizationAndExternalLinks(t *testing.T) {
 	eng.RunTriageSweep(t.Context(), t0.Add(5*time.Second), TriageSweepOptions{Mode: "sweep", Force: true})
 
 	mu.Lock()
-	if len(captured) != 1 {
+	if len(captured) < 1 {
 		mu.Unlock()
-		t.Fatalf("expected 1 Stage 2 request, got %d", len(captured))
+		t.Fatalf("expected Stage 1/3 requests, got %d", len(captured))
 	}
-	req := captured[0]
+	req := captured[len(captured)-1]
 	mu.Unlock()
 
 	var sawRSSDetails bool
@@ -536,50 +542,75 @@ func TestTriageIntraSweepBundleKeyAndCrossSweepRollingRSS(t *testing.T) {
 			writeOpenRouterCompletionJSON(w, `{"verdict":"none"}`, "stop")
 			return
 		}
+		isStage1 := strings.Contains(capReq.UserRaw, `"packets"`)
+		var curSweep int
 		mu.Lock()
-		sweepNum++
-		curSweep := sweepNum
+		if isStage1 {
+			sweepNum++
+		}
+		curSweep = sweepNum
 		mu.Unlock()
 
-		decs := make([]map[string]any, 0, len(capReq.Packets))
-		if curSweep == 1 {
-			for _, p := range capReq.Packets {
-				decs = append(decs, map[string]any{
-					"digest_id":   p["digest_id"],
-					"action":      "create_briefing",
-					"bundle_key":  "rss-daily",
-					"notify_mode": "silent",
-					"channel":     "general",
-					"urgency":     "fyi",
-					"headline":    "Daily AI & Systems Reading",
-					"summary":     "Curated Go runtime and SQLite notes.",
-					"facts":       []string{"Go GC tuning note"},
-					"track_label": "Reading & RSS",
-					"group_key":   "rss",
-					"group_label": "Reading & RSS",
-				})
+		var raw []byte
+		if isStage1 {
+			routes := make([]map[string]any, 0, len(capReq.Packets))
+			if curSweep == 1 {
+				for _, p := range capReq.Packets {
+					routes = append(routes, map[string]any{
+						"digest_id":  p["digest_id"],
+						"route":      triageRouteSynthesize,
+						"bundle_key": "rss-daily",
+						"channel":    "general",
+					})
+				}
+			} else {
+				if len(capReq.ActiveBriefings) != 1 {
+					http.Error(w, fmt.Sprintf("expected 1 active briefing on sweep 2, got %d", len(capReq.ActiveBriefings)), http.StatusInternalServerError)
+					return
+				}
+				targetID, _ := capReq.ActiveBriefings[0]["id"].(string)
+				for _, p := range capReq.Packets {
+					routes = append(routes, map[string]any{
+						"digest_id":          p["digest_id"],
+						"route":              triageRouteSynthesize,
+						"target_briefing_id": targetID,
+					})
+				}
 			}
+			raw, _ = json.Marshal(map[string]any{"routes": routes})
 		} else {
-			if len(capReq.ActiveBriefings) != 1 {
-				http.Error(w, fmt.Sprintf("expected 1 active briefing on sweep 2, got %d", len(capReq.ActiveBriefings)), http.StatusInternalServerError)
-				return
+			cards := make([]map[string]any, 0, len(capReq.Packets))
+			if curSweep == 1 {
+				for _, p := range capReq.Packets {
+					cards = append(cards, map[string]any{
+						"digest_id":      p["digest_id"],
+						"notify_mode":    "silent",
+						"urgency":        "fyi",
+						"priority_score": 40,
+						"headline":       "Daily AI & Systems Reading",
+						"summary":        "Curated Go runtime and SQLite notes.",
+						"facts":          []string{"Go GC tuning note"},
+						"track_label":    "Reading & RSS",
+						"group_key":      "rss",
+						"group_label":    "Reading & RSS",
+					})
+				}
+			} else {
+				for _, p := range capReq.Packets {
+					cards = append(cards, map[string]any{
+						"digest_id":      p["digest_id"],
+						"replace_facts":  true,
+						"facts":          []string{"New: SQLite vector indexing post"},
+						"headline":       "Daily AI & Systems Reading",
+						"urgency":        "fyi",
+						"priority_score": 45,
+						"track_label":    "Reading & RSS",
+						"notify_mode":    "silent",
+					})
+				}
 			}
-			targetID, _ := capReq.ActiveBriefings[0]["id"].(string)
-			for _, p := range capReq.Packets {
-				decs = append(decs, map[string]any{
-					"digest_id":          p["digest_id"],
-					"action":             "update_briefing",
-					"target_briefing_id": targetID,
-					"replace_facts":      true,
-					"facts":              []string{"New: SQLite vector indexing post"},
-					"headline":           "",
-					"summary":            "",
-					"track_label":        "Reading & RSS",
-					"notify_mode":        "silent",
-				})
-			}
+			raw, _ = json.Marshal(map[string]any{"cards": cards})
 		}
-		raw, _ := json.Marshal(map[string]any{"decisions": decs})
 		writeOpenRouterCompletionJSON(w, string(raw), "stop")
 	})
 
@@ -709,26 +740,39 @@ func TestTriageBatchChunkingAndStrictTruncationSplitRecovery(t *testing.T) {
 				writeOpenRouterCompletionJSON(w, `{"verdict":"none"}`, "stop")
 				return
 			}
-			mu.Lock()
-			batchSizes = append(batchSizes, len(capReq.Packets))
-			if len(batchSizes) == 2 {
-				secondBatchBoardCount = len(capReq.ActiveBriefings)
-			}
-			mu.Unlock()
+			isStage1 := strings.Contains(capReq.UserRaw, `"packets"`)
+			if isStage1 {
+				mu.Lock()
+				batchSizes = append(batchSizes, len(capReq.Packets))
+				if len(batchSizes) == 2 {
+					secondBatchBoardCount = len(capReq.ActiveBriefings)
+				}
+				mu.Unlock()
 
-			decs := make([]map[string]any, 0, len(capReq.Packets))
+				routes := make([]map[string]any, 0, len(capReq.Packets))
+				for _, p := range capReq.Packets {
+					routes = append(routes, map[string]any{
+						"digest_id": p["digest_id"],
+						"route":     triageRouteSynthesize,
+						"channel":   "general",
+					})
+				}
+				raw, _ := json.Marshal(map[string]any{"routes": routes})
+				writeOpenRouterCompletionJSON(w, string(raw), "stop")
+				return
+			}
+			cards := make([]map[string]any, 0, len(capReq.Packets))
 			for _, p := range capReq.Packets {
-				decs = append(decs, map[string]any{
-					"digest_id":   p["digest_id"],
-					"action":      "create_briefing",
-					"notify_mode": "silent",
-					"channel":     "general",
-					"urgency":     "fyi",
-					"headline":    fmt.Sprintf("Synthesized %v", p["digest_id"]),
-					"summary":     "Concise briefing summary",
+				cards = append(cards, map[string]any{
+					"digest_id":      p["digest_id"],
+					"notify_mode":    "silent",
+					"urgency":        "fyi",
+					"priority_score": 40,
+					"headline":       fmt.Sprintf("Synthesized %v", p["digest_id"]),
+					"summary":        "Concise briefing summary",
 				})
 			}
-			raw, _ := json.Marshal(map[string]any{"decisions": decs})
+			raw, _ := json.Marshal(map[string]any{"cards": cards})
 			writeOpenRouterCompletionJSON(w, string(raw), "stop")
 		})
 
@@ -781,31 +825,43 @@ func TestTriageBatchChunkingAndStrictTruncationSplitRecovery(t *testing.T) {
 				writeOpenRouterCompletionJSON(w, `{"verdict":"none"}`, "stop")
 				return
 			}
-			mu.Lock()
-			callSizes = append(callSizes, len(capReq.Packets))
-			if len(capReq.Packets) == 4 {
-				fourMaxTokens = append(fourMaxTokens, capReq.MaxTokens)
-			}
-			mu.Unlock()
+			isStage1 := strings.Contains(capReq.UserRaw, `"packets"`)
+			if isStage1 {
+				mu.Lock()
+				callSizes = append(callSizes, len(capReq.Packets))
+				if len(capReq.Packets) == 4 {
+					fourMaxTokens = append(fourMaxTokens, capReq.MaxTokens)
+				}
+				mu.Unlock()
 
-			if len(capReq.Packets) == 4 {
-				// Simulate length truncation mid-JSON so CompleteTextJSONSchema retries at 2x, then triggers split-retry.
-				writeOpenRouterCompletionJSON(w, `{"decisions":[{"digest_id":"partial"`, "length")
+				if len(capReq.Packets) == 4 {
+					writeOpenRouterCompletionJSON(w, `{"routes":[{"digest_id":"partial"`, "length")
+					return
+				}
+				routes := make([]map[string]any, 0, len(capReq.Packets))
+				for _, p := range capReq.Packets {
+					routes = append(routes, map[string]any{
+						"digest_id": p["digest_id"],
+						"route":     triageRouteSynthesize,
+						"channel":   "general",
+					})
+				}
+				raw, _ := json.Marshal(map[string]any{"routes": routes})
+				writeOpenRouterCompletionJSON(w, string(raw), "stop")
 				return
 			}
-			decs := make([]map[string]any, 0, len(capReq.Packets))
+			cards := make([]map[string]any, 0, len(capReq.Packets))
 			for _, p := range capReq.Packets {
-				decs = append(decs, map[string]any{
-					"digest_id":   p["digest_id"],
-					"action":      "create_briefing",
-					"notify_mode": "silent",
-					"channel":     "general",
-					"urgency":     "fyi",
-					"headline":    "Synthesized split card",
-					"summary":     "Recovered cleanly from truncation split.",
+				cards = append(cards, map[string]any{
+					"digest_id":      p["digest_id"],
+					"notify_mode":    "silent",
+					"urgency":        "fyi",
+					"priority_score": 40,
+					"headline":       "Synthesized split card",
+					"summary":        "Recovered cleanly from truncation split.",
 				})
 			}
-			raw, _ := json.Marshal(map[string]any{"decisions": decs})
+			raw, _ := json.Marshal(map[string]any{"cards": cards})
 			writeOpenRouterCompletionJSON(w, string(raw), "stop")
 		})
 
@@ -828,8 +884,8 @@ func TestTriageBatchChunkingAndStrictTruncationSplitRecovery(t *testing.T) {
 		gotSizes := slices.Clone(callSizes)
 		gotFourMax := slices.Clone(fourMaxTokens)
 		mu.Unlock()
-		if !slices.Equal(gotFourMax, []int{4400, 8800}) {
-			t.Fatalf("expected length-retry max_tokens [4400 8800] before split, got %v", gotFourMax)
+		if !slices.Equal(gotFourMax, []int{2160, 4320}) {
+			t.Fatalf("expected length-retry max_tokens [2160 4320] before split, got %v", gotFourMax)
 		}
 		if !slices.Equal(gotSizes, []int{4, 4, 2, 2}) {
 			t.Fatalf("expected length-retry then split-retry call sizes [4 4 2 2], got %v", gotSizes)
@@ -881,24 +937,36 @@ func TestTriageAbsorbFragmentedBriefingsAndSafetyGuardrails(t *testing.T) {
 		curAbsorb := slices.Clone(absorbList)
 		mu.Unlock()
 
-		decs := make([]map[string]any, 0, len(capReq.Packets))
-		for _, p := range capReq.Packets {
-			dec := map[string]any{
-				"digest_id":          p["digest_id"],
-				"action":             "update_briefing",
-				"target_briefing_id": curTarget,
-				"notify_mode":        "silent",
-				"channel":            "general",
-				"urgency":            "fyi",
-				"headline":           "Consolidated RSS Reading",
-				"summary":            "Merged fragmented feeds cleanly.",
+		var raw []byte
+		if strings.Contains(capReq.UserRaw, `"packets"`) {
+			routes := make([]map[string]any, 0, len(capReq.Packets))
+			for _, p := range capReq.Packets {
+				r := map[string]any{
+					"digest_id":          p["digest_id"],
+					"route":              triageRouteSynthesize,
+					"target_briefing_id": curTarget,
+					"channel":            "general",
+				}
+				if len(curAbsorb) > 0 {
+					r["absorb_briefing_ids"] = curAbsorb
+				}
+				routes = append(routes, r)
 			}
-			if len(curAbsorb) > 0 {
-				dec["absorb_briefing_ids"] = curAbsorb
+			raw, _ = json.Marshal(map[string]any{"routes": routes})
+		} else {
+			cards := make([]map[string]any, 0, len(capReq.Packets))
+			for _, p := range capReq.Packets {
+				cards = append(cards, map[string]any{
+					"digest_id":      p["digest_id"],
+					"notify_mode":    "silent",
+					"urgency":        "fyi",
+					"priority_score": 45,
+					"headline":       "Consolidated RSS Reading",
+					"summary":        "Merged fragmented feeds cleanly.",
+				})
 			}
-			decs = append(decs, dec)
+			raw, _ = json.Marshal(map[string]any{"cards": cards})
 		}
-		raw, _ := json.Marshal(map[string]any{"decisions": decs})
 		writeOpenRouterCompletionJSON(w, string(raw), "stop")
 	})
 

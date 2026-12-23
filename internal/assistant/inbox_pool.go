@@ -281,12 +281,16 @@ func (e *Engine) handleInboxTurnError(ev InboxEvent, runID string, triggerPayloa
 	removedRun, _ := e.clearActiveRunByEvent(ev.ID)
 	finalTopic := cmp.Or(removedRun.TopicID, ev.TopicID)
 	e.recordInboxFailureTrace(ev, triggerPayload, finalTopic, runErr)
+	endedData := map[string]any{"status": "error", "error": runErr.Error(), "event_id": ev.ID}
+	if vis := cmp.Or(removedRun.Visibility, ParseInboxWorkerSpec(ev, triggerPayload).Visibility); vis != "" {
+		endedData["visibility"] = vis
+	}
 	e.publishEvent(StreamEvent{
 		Type:      "run.ended",
 		RunID:     cmp.Or(removedRun.RunID, runID),
 		ChannelID: ev.ChannelID,
 		TopicID:   finalTopic,
-		Data:      map[string]any{"status": "error", "error": runErr.Error(), "event_id": ev.ID},
+		Data:      endedData,
 	})
 	e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: finalTopic})
 	e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID, Data: map[string]any{"id": ev.ID, "status": "failed"}})

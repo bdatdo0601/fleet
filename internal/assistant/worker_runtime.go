@@ -204,7 +204,7 @@ func (e *Engine) finishBackgroundTurnAtRoundLimit(ctx context.Context, ts *turnE
 		Content: "Tool-call budget reached. Do not invoke any more tools. Provide your concise final summary now using the findings already gathered, or reply exact `NO_REPLY` if no user attention is needed.",
 	})
 	roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, roundNum))
-	turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, roundNum, synthMsgs, nil, canBeSilent)
+	turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, roundNum, synthMsgs, nil, canBeSilent, ts.opts.Visibility == WorkerVisibilitySilent)
 	if err != nil {
 		return err
 	}
@@ -229,14 +229,20 @@ func (e *Engine) buildTurnToolsForDecision(ctx context.Context, chID string, opt
 	}
 	if opts.RequiredTool == reportTriageEvidenceToolName {
 		hasCommitTool := false
+		hasActionTool := false
 		for _, sp := range specs {
 			if sp.Function.Name == reportTriageEvidenceToolName {
 				hasCommitTool = true
-				break
+			}
+			if sp.Function.Name == executeBriefingActionToolName {
+				hasActionTool = true
 			}
 		}
 		if !hasCommitTool {
 			specs = append(specs, reportTriageEvidenceToolSpec())
+		}
+		if !untrusted && opts.ApprovalPolicy == ApprovalPolicyAuto && !hasActionTool {
+			specs = append(specs, executeBriefingActionToolSpec())
 		}
 	}
 	return specs
@@ -288,6 +294,19 @@ func (e *Engine) finalizeSilentWorkerTurn(
 			"visibility": WorkerVisibilitySilent,
 		},
 	})
+	if opts.TriggerSource == briefingEnrichSource || opts.TriggerSource == briefingRecheckSource {
+		steps := e.loadWorkerToolSteps(opts.EventID)
+		e.appendCollapsedBGWorkerMessage(opts.TriggerSource, trimmed, opts.TargetDigestIDs, steps, totalUsage)
+		for _, tid := range opts.TargetDigestIDs {
+			if strings.HasPrefix(tid, "br-") {
+				_ = e.store.ClearBriefingWorkerOverlay(tid)
+			}
+		}
+		e.publishEvent(StreamEvent{
+			Type: "worker_activity",
+			Data: map[string]any{"kind": opts.TriggerSource, "status": WorkerStatusIdle, "targets": opts.TargetDigestIDs},
+		})
+	}
 	if opts.EscalateOnBlock && needsInputBlocked && opts.EventID > 0 {
 		_, _ = e.EscalateInboxRunToChat(ctx, opts.EventID, ch.ID)
 	}

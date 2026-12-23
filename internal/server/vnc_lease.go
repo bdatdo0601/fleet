@@ -24,8 +24,9 @@ import (
 const (
 	vncServiceName         = "vnc"
 	vncAuthModeOIDCSession = "oidc_session"
+	vncMinAllowedTTL       = 30 * time.Minute
 	vncMaxTTL              = 60 * time.Minute
-	vncMaxIdle             = 15 * time.Minute
+	vncMaxIdle             = 30 * time.Minute
 	vncAgentPingInterval   = 25 * time.Second
 )
 
@@ -192,12 +193,15 @@ func handleVNCListLeases(fleet *core.Fleet, hub *RexHub) func(http.ResponseWrite
 			return err
 		}
 		online := []string{}
+		endpoints := map[string]vncEndpointInfo{}
 		if hub != nil {
 			online = hub.onlineVNCAgents()
+			endpoints = hub.vncEndpointsSnapshot()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"leases":        leases,
 			"online_agents": online,
+			"vnc_endpoints": endpoints,
 		})
 		return nil
 	}
@@ -252,6 +256,14 @@ func handleVNCCreateLease(fleet *core.Fleet, hub *RexHub) func(http.ResponseWrit
 			"trust":   trust,
 			"ws_path": "/v1/vnc/ws?lease_id=" + url.QueryEscape(lease.ID),
 		}
+		hub.mu.Lock()
+		active := hub.leases[lease.ID]
+		hub.mu.Unlock()
+		if ep, started := hub.startVNCTCPListener(active, target); started {
+			resp["vnc_url"] = ep.VNCURL
+			resp["vnc_addr"] = ep.VNCAddr
+			resp["vnc_port"] = ep.VNCPort
+		}
 		if plainToken != "" {
 			resp["token"] = plainToken
 		}
@@ -271,7 +283,8 @@ func issueVNCLeaseRecord(
 	req createVNCLeaseRequest,
 	now time.Time,
 ) (registry.RexLease, string, error) {
-	ttl := min(trust.MaxTTL, vncMaxTTL)
+	maxTTL := min(max(trust.MaxTTL, vncMinAllowedTTL), vncMaxTTL)
+	ttl := maxTTL
 	if req.TTLMinutes > 0 {
 		wanted := time.Duration(req.TTLMinutes) * time.Minute
 		if wanted < ttl {
@@ -279,9 +292,9 @@ func issueVNCLeaseRecord(
 		}
 	}
 	if ttl <= 0 {
-		ttl = 15 * time.Minute
+		ttl = vncMinAllowedTTL
 	}
-	idle := min(trust.IdleTimeout, vncMaxIdle, ttl)
+	idle := min(max(trust.IdleTimeout, vncMaxIdle), vncMaxIdle, ttl)
 	authMode := rexAuthModeBearer
 	if strings.EqualFold(strings.TrimSpace(req.AuthMode), vncAuthModeOIDCSession) ||
 		strings.TrimSpace(r.Header.Get("Origin")) != "" ||

@@ -504,6 +504,7 @@ export interface ChatMessage {
   topic_id?: string;
   reply_to_id?: number;
   source?: string;
+  external_id?: string;
   model?: string;
   created_at?: string;
   updated_at?: string;
@@ -539,6 +540,7 @@ export interface NavContext {
 export interface ModalOptions {
   wide?: boolean;
   fullscreen?: boolean;
+  disableEscapeClose?: boolean;
   onClose?: () => void;
 }
 

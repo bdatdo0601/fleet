@@ -1,6 +1,7 @@
 <script lang="ts">
   import Badge from "../components/Badge.svelte";
   import CopyButton from "../components/CopyButton.svelte";
+  import AccessGuideSection from "../components/devices/AccessGuideSection.svelte";
   import ApproveMacModal from "../components/devices/ApproveMacModal.svelte";
   import ApproveMobileModal from "../components/devices/ApproveMobileModal.svelte";
   import DeviceConfigModal from "../components/devices/DeviceConfigModal.svelte";
@@ -18,6 +19,7 @@
     type RevocationRecord,
   } from "../lib/adminViews";
   import { api, createAbortScope, daysUntil, relTime, shortDate } from "../lib/api";
+  import type { JsonObject } from "../lib/decode";
   import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
   import type { DeviceRecord, NavContext, RexLeaseRecord } from "../lib/types";
@@ -30,6 +32,7 @@
     TBODY_CLS,
     THEAD_CLS,
   } from "../lib/uiClasses";
+  import { parseVncEndpoints, type VncEndpointInfo } from "../lib/vncClient";
 
   interface Props {
     ctx?: Partial<NavContext>;
@@ -44,6 +47,7 @@
   let revocations = $state<RevocationRecord[]>([]);
   let rexLeases = $state<RexLeaseRecord[]>([]);
   let vncLeases = $state<RexLeaseRecord[]>([]);
+  let vncEndpoints = $state(new Map<string, VncEndpointInfo>());
   let onlineVncAgents = $state<string[]>([]);
   let caId = $state("");
   let loadedOnce = $state(false);
@@ -113,15 +117,13 @@
 
   async function loadVncState(signal: AbortSignal) {
     try {
-      const data = await api<{ leases?: RexLeaseRecord[]; online_agents?: string[] }>("GET", "/v1/vnc/leases", undefined, { signal });
+      const data = await api<{ leases?: RexLeaseRecord[]; online_agents?: string[]; vnc_endpoints?: JsonObject }>("GET", "/v1/vnc/leases", undefined, { signal });
 
-      return { leases: data.leases || [], online: data.online_agents || [] };
+      return { leases: data.leases || [], online: data.online_agents || [], endpoints: parseVncEndpoints(data.vnc_endpoints) };
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal.aborted) {
-        throw err;
-      }
+      if ((err instanceof Error && err.name === "AbortError") || signal.aborted) { throw err; }
 
-      return { leases: [], online: [] };
+      return { leases: [], online: [], endpoints: new Map<string, VncEndpointInfo>() };
     }
   }
 
@@ -155,6 +157,7 @@
       );
       rexLeases = reconcileKeyedArray(rexLeases, leaseList, (l) => l.id);
       vncLeases = reconcileKeyedArray(vncLeases, vncState.leases, (l) => l.id);
+      vncEndpoints = vncState.endpoints;
       onlineVncAgents = vncState.online;
       loadedOnce = true;
       loadError = "";
@@ -224,17 +227,8 @@
   }
 
   function openVncViewer(dev: DeviceRecord, initialLease: RexLeaseRecord | null) {
-    appStore.openModal(
-      `VNC: ${dev.name}`,
-      VncViewerModal,
-      {
-        dev,
-        initialLease,
-        vncOnline: onlineVncSet.has(dev.name.toLowerCase()),
-        onChanged: doRefresh,
-      },
-      { fullscreen: true },
-    );
+    const ep = initialLease ? (vncEndpoints.get(initialLease.id) ?? null) : null;
+    appStore.openModal(`VNC: ${dev.name}`, VncViewerModal, { dev, initialLease, initialVncEndpoint: ep, vncOnline: onlineVncSet.has(dev.name.toLowerCase()), onChanged: doRefresh }, { fullscreen: true, disableEscapeClose: true });
   }
 
   let lockingAllRex = $state(false);
@@ -559,6 +553,8 @@
       </div>
     {/if}
   </Section>
+
+  <AccessGuideSection devices={allDevices} {onlineVncAgents} />
 
   <Section title="PKI Blocklist">
     <details class="m-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3">

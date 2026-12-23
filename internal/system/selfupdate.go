@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -35,14 +37,57 @@ type LighthouseUpdateOpts struct {
 	OnETag             func(etag string)
 }
 
-func waitHealthy(apiURL string, timeout time.Duration, checkFn func(string) bool) bool {
+func lighthouseHealthHeaders(apiURL, stateDir string, includeDefaultEdgeDir bool) map[string]string {
+	u, err := url.Parse(strings.TrimSpace(apiURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return nil
+	}
+	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if addr, aErr := netip.ParseAddr(host); aErr == nil && addr.Unmap().IsLoopback() {
+		isLoopback = true
+	}
+	if !isLoopback {
+		return nil
+	}
+	var candidates []string
+	if strings.TrimSpace(stateDir) != "" {
+		candidates = append(candidates, paths.EdgeTokenPath(stateDir))
+	}
+	if includeDefaultEdgeDir {
+		candidates = append(candidates, filepath.Join(paths.DefaultEdgeDir, "edge.token"))
+	}
+	for _, p := range candidates {
+		if raw, err := os.ReadFile(p); err == nil {
+			if tok := strings.TrimSpace(string(raw)); tok != "" {
+				return map[string]string{
+					"X-Fleet-Edge-Token": tok,
+					"X-Fleet-Client-IP":  "127.0.0.1",
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func waitHealthy(apiURL, stateDir string, skipDaemonControl bool, timeout time.Duration, checkFn func(string) bool) bool {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
 	if checkFn == nil {
 		hc := &http.Client{Timeout: 2 * time.Second}
+		if strings.HasPrefix(strings.TrimSpace(apiURL), "https://") {
+			hc.Transport = &http.Transport{TLSClientConfig: client.PQClientTLSConfig("")}
+		}
 		checkFn = func(u string) bool {
-			resp, err := hc.Get(strings.TrimRight(u, "/") + "/v1/sync")
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(u, "/")+"/v1/sync", nil)
+			if err != nil {
+				return false
+			}
+			for k, v := range lighthouseHealthHeaders(u, stateDir, !skipDaemonControl) {
+				req.Header.Set(k, v)
+			}
+			resp, err := hc.Do(req)
 			if err != nil {
 				return false
 			}
@@ -109,7 +154,7 @@ func restartAndVerifyLighthouse(opts LighthouseUpdateOpts, targetBin, prevBin, o
 	}
 	if !opts.SkipDaemonControl || opts.HealthcheckFn != nil {
 		localAPI := cmp.Or(opts.LocalAPI, fmt.Sprintf("http://127.0.0.1:%d", paths.APIPort()))
-		if !waitHealthy(localAPI, opts.HealthcheckTimeout, opts.HealthcheckFn) {
+		if !waitHealthy(localAPI, stateDir, opts.SkipDaemonControl, opts.HealthcheckTimeout, opts.HealthcheckFn) {
 			errs := append([]error{fmt.Errorf("new fleet serve failed health check; rolled back")}, daemonErrs...)
 			return rollbackServe(errors.Join(errs...))
 		}
