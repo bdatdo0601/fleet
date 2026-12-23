@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -482,7 +483,7 @@ func TestCompleteTextJSONSchemaStripsRejectedResponseFormat(t *testing.T) {
 		writeOpenRouterCompletionJSON(w, `{"decisions":[{"digest_id":"dg-1","action":"noise"}]}`, "stop")
 	})
 
-	resp, err := eng.llm.CompleteTextJSONSchema(
+	resp, err := eng.llm.completeTriageJSON(
 		t.Context(),
 		eng.Config(),
 		"test/model",
@@ -490,7 +491,7 @@ func TestCompleteTextJSONSchemaStripsRejectedResponseFormat(t *testing.T) {
 		"user",
 		1024,
 		"fleet_triage_decisions",
-		Stage1RouterJSONSchema(false),
+		Stage1RouterJSONSchema(false, 1),
 	)
 	if err != nil {
 		t.Fatalf("expected 400 response_format fallback to succeed, got %v", err)
@@ -789,5 +790,69 @@ func TestBuildGroupingCalibrationSummaryEmptySlicesNotNull(t *testing.T) {
 	txt := string(raw)
 	if !strings.Contains(txt, `"recent_lessons":[]`) || !strings.Contains(txt, `"recent_events":[]`) {
 		t.Fatalf("expected empty non-null recent_lessons and recent_events arrays, got %s", txt)
+	}
+}
+
+func TestTriageDeepSeekOutputBudget(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	cfg := eng.Config()
+	cfg.APIKey = "test"
+	cfg.BaseURL = "https://openrouter.ai/api/v1"
+	tCfg := DefaultEventTriageConfig()
+	tCfg.Model = "deepseek/deepseek-v4.1-flash-1214"
+	batch := []stage2LLMRequestPacket{{Packet: DigestPacket{ID: "dg-1"}}, {Packet: DigestPacket{ID: "dg-2"}}}
+	now := time.Now()
+	var wantArray string
+	wantEffort := "none"
+	eng.llm.streamHTTP = &http.Client{Transport: testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body struct {
+			Reasoning struct {
+				Effort string `json:"effort"`
+			} `json:"reasoning"`
+			Format *struct {
+				JSONSchema struct {
+					Schema struct {
+						Properties map[string]struct {
+							MaxItems int `json:"maxItems"`
+						} `json:"properties"`
+					} `json:"schema"`
+				} `json:"json_schema"`
+			} `json:"response_format"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Reasoning.Effort != wantEffort {
+			t.Errorf("reasoning effort = %q, want %q", body.Reasoning.Effort, wantEffort)
+		}
+		if wantArray != "" {
+			if body.Format == nil || body.Format.JSONSchema.Schema.Properties[wantArray].MaxItems != len(batch) {
+				t.Errorf("missing %s batch bound", wantArray)
+			}
+		} else if body.Format != nil {
+			t.Error("unexpected response format")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"finish_reason":"stop","message":{"content":"{\"routes\":[{\"digest_id\":\"dg-1\",\"route\":\"synthesize\"}],\"cards\":[{\"digest_id\":\"dg-1\"}]}"}}]}`))}, nil
+	})}
+	route := func() {
+		t.Helper()
+		if routes, err := eng.callStage1RouterLLM(t.Context(), cfg, tCfg, batch, nil, nil, nil, now); err != nil || len(routes) != 1 {
+			t.Fatalf("routes=%v err=%v", routes, err)
+		}
+	}
+	tCfg.StructuredOutput = new(true)
+	wantArray = "routes"
+	route()
+	wantArray = "cards"
+	if cards, _ := eng.callStage3SynthesizerLLM(t.Context(), cfg, tCfg, batch, nil, nil, nil, now); len(cards) != 1 {
+		t.Fatalf("cards=%v", cards)
+	}
+	tCfg.StructuredOutput = new(false)
+	wantArray = ""
+	route()
+	wantEffort = "low"
+	if _, err := eng.llm.CompleteTextStrict(t.Context(), cfg, tCfg.Model, "system", "user", 2048); err != nil {
+		t.Fatal(err)
 	}
 }

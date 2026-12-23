@@ -52,10 +52,11 @@ type triageRouteDecision struct {
 }
 
 // Stage1RouterJSONSchema defines the narrow routing-only schema emitted by the Thin Batch Router LLM.
-func Stage1RouterJSONSchema(includeRuleSuggestions bool) map[string]any {
+func Stage1RouterJSONSchema(includeRuleSuggestions bool, batchSize int) map[string]any {
 	rootProps := map[string]any{
 		"routes": map[string]any{
-			"type": "array",
+			"maxItems": batchSize,
+			"type":     "array",
 			"items": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -105,6 +106,7 @@ func Stage1RouterJSONSchema(includeRuleSuggestions bool) map[string]any {
 
 func buildStage1RouterSystemPrompt() string {
 	return `You are Fleet's Stage 1 Triage Router.
+Return exactly one route per input packet, using its digest_id. Omit irrelevant optional fields.
 Your ONLY job is routing and correlation — do NOT write Briefing prose, pick user actions, or compute priority scores.
 
 Available routes per Digest:
@@ -343,15 +345,11 @@ func (e *Engine) callStage1RouterLLM(
 	})
 	maxTok := min(max(1200+len(batch)*240, 2048), 4096)
 	includeSuggestions := tCfg.SuggestRules != nil && *tCfg.SuggestRules
-	var (
-		rawText string
-		err     error
-	)
+	var schema map[string]any
 	if tCfg.StructuredOutput == nil || *tCfg.StructuredOutput {
-		rawText, err = e.llm.CompleteTextJSONSchema(sCtx, cfg, model, buildStage1RouterSystemPrompt(), string(reqBytes), maxTok, "fleet_triage_routes", Stage1RouterJSONSchema(includeSuggestions))
-	} else {
-		rawText, err = e.llm.CompleteTextStrict(sCtx, cfg, model, buildStage1RouterSystemPrompt(), string(reqBytes), maxTok)
+		schema = Stage1RouterJSONSchema(includeSuggestions, len(batch))
 	}
+	rawText, err := e.llm.completeTriageJSON(sCtx, cfg, model, buildStage1RouterSystemPrompt(), string(reqBytes), maxTok, "fleet_triage_routes", schema)
 	if err != nil {
 		return nil, err
 	}

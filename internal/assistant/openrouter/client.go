@@ -273,7 +273,10 @@ func isDisableableAdaptiveThinkingModel(model string) bool {
 
 // completeTextReasoning returns the OpenRouter reasoning setting for a non-streaming
 // completion, or nil to leave the provider default in place.
-func completeTextReasoning(model string, maxTokens int) map[string]any {
+func completeTextReasoning(model string, maxTokens int, effortOverride string) map[string]any {
+	if effortOverride != "" {
+		return map[string]any{"effort": effortOverride}
+	}
 	switch {
 	case isDefaultOnReasoningModel(model):
 		effort := "low"
@@ -395,7 +398,7 @@ func BuildChatRequestBody(cfg Config, targetBaseURL, model string, msgs []ChatMe
 			body["provider"] = prov
 		}
 		if !stream {
-			if reasoning := completeTextReasoning(model, maxTokens); reasoning != nil {
+			if reasoning := completeTextReasoning(model, maxTokens, cfg.ReasoningEffort); reasoning != nil {
 				body["reasoning"] = reasoning
 			}
 		}

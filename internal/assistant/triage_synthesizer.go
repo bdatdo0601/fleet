@@ -18,12 +18,13 @@ const (
 )
 
 // Stage3SynthesizerJSONSchema defines the editorial and ranking output schema for Stage 3.
-func Stage3SynthesizerJSONSchema() map[string]any {
+func Stage3SynthesizerJSONSchema(batchSize int) map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"cards": map[string]any{
-				"type": "array",
+				"maxItems": batchSize,
+				"type":     "array",
 				"items": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -34,7 +35,7 @@ func Stage3SynthesizerJSONSchema() map[string]any {
 						"urgency":            map[string]any{"type": "string", "enum": []string{"action", "fyi", "low"}},
 						"priority_score":     map[string]any{"type": "integer"},
 						"priority_reason":    map[string]any{"type": "string"},
-						"facts":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"facts":              map[string]any{"type": "array", "maxItems": 4, "items": map[string]any{"type": "string"}},
 						"replace_facts":      map[string]any{"type": "boolean"},
 						"open_loops":         map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"ask": map[string]any{"type": "string"}, "owner": map[string]any{"type": "string"}, "by": map[string]any{"type": "string"}}}},
 						"keep_item_indices":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
@@ -60,6 +61,7 @@ func Stage3SynthesizerJSONSchema() map[string]any {
 
 func buildStage3SynthesizerSystemPrompt(tCfg EventTriageConfig) string {
 	base := `You are Fleet's Stage 3 Briefing Synthesizer & Ranker.
+Return exactly one card per input item, using its digest_id. Omit irrelevant optional fields.
 Produce clean, scannable live Briefing cards with calibrated priority rankings (no muting/dropping).
 
 Rules:
@@ -188,7 +190,7 @@ func (e *Engine) callStage3SynthesizerLLM(
 		Stream: "triage.synthesizer",
 	})
 	maxTok := triageBatchMaxTokens(cfg, model, len(batch))
-	rawText, err := e.llm.CompleteTextJSONSchema(sCtx, cfg, model, buildStage3SynthesizerSystemPrompt(tCfg), string(reqBytes), maxTok, "fleet_briefing_cards", Stage3SynthesizerJSONSchema())
+	rawText, err := e.llm.completeTriageJSON(sCtx, cfg, model, buildStage3SynthesizerSystemPrompt(tCfg), string(reqBytes), maxTok, "fleet_briefing_cards", Stage3SynthesizerJSONSchema(len(batch)))
 	if err != nil {
 		return map[string]triageDecisionItem{}, model
 	}
