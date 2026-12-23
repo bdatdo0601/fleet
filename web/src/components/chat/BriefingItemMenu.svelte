@@ -18,6 +18,7 @@
     onMoveWorkstream: () => void;
     onOpenRank: () => void;
     onOpenRule: () => void;
+    onRegenerateVisual?: () => void;
   }
 
   let {
@@ -29,6 +30,7 @@
     onMoveWorkstream,
     onOpenRank,
     onOpenRule,
+    onRegenerateVisual,
   }: Props = $props();
 
   const itemCls =
@@ -96,6 +98,11 @@
   <button type="button" class={itemCls} role="menuitem" onclick={onMoveWorkstream}>
     Move to workstream…
   </button>
+  {#if onRegenerateVisual}
+    <button type="button" class={itemCls} role="menuitem" onclick={onRegenerateVisual}>
+      Regenerate visual
+    </button>
+  {/if}
   {#if mergeTargets.length > 0}
     {#each mergeTargets.slice(0, 4) as target (target.id)}
       <button

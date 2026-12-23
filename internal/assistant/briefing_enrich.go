@@ -478,7 +478,7 @@ func buildConversationFirstEncounterBlocks(pkt DigestPacket, existing *BriefingI
 		Tone: map[bool]string{true: "warn", false: "info"}[awaiting == "user"],
 		Data: map[string]any{
 			"provider":      pkt.Category,
-			"room":          cmp.Or(room, pkt.Subject),
+			"room":          cmp.Or(room, cleanOpaqueConversationRoom(pkt.Subject), sender),
 			"sender":        sender,
 			"preview":       truncateText(cmp.Or(pkt.Summary, pkt.Title), 200),
 			"awaiting_from": awaiting,
@@ -580,10 +580,33 @@ func (e *Engine) prepareV9BriefingFields(
 	}
 	var surface map[string]any
 	var surfaceRev string
-	if dsl := strings.TrimSpace(dec.UIDSL); dsl != "" && (target == nil || !briefingHasPinnedField(target.PinnedFields, "ui_surface")) {
+	keepExistingPinnedSurface := target != nil && briefingHasPinnedField(target.PinnedFields, "ui_surface") && isValidBriefingA2UISurface(target.UISurface)
+	if !keepExistingPinnedSurface {
 		title := cmp.Or(goalTitle, prep.headline, pkt.Title)
-		if surf, rev, err := CompileBriefingUISurface(dsl, title, dec.Summary); err == nil {
-			surface, surfaceRev = surf, rev
+		if dsl := strings.TrimSpace(dec.UIDSL); dsl != "" {
+			if surf, rev, err := CompileBriefingUISurface(dsl, title, dec.Summary); err == nil {
+				surface, surfaceRev = surf, rev
+			}
+		}
+		if len(surface) == 0 {
+			probe := BriefingItem{
+				Category:        pkt.Category,
+				CardKind:        ck,
+				AttentionKind:   ak,
+				GoalTitle:       goalTitle,
+				Headline:        cmp.Or(goalTitle, prep.headline, pkt.Title),
+				Summary:         cmp.Or(dec.Summary, pkt.Summary),
+				LiveStatus:      dec.LiveStatus,
+				SuggestedAction: dec.SuggestedAction,
+				Facts:           prep.facts,
+				OpenLoops:       prep.loops,
+				CardBlocks:      blocks,
+			}
+			if target != nil && len(probe.Tracks) == 0 {
+				probe.Tracks = target.Tracks
+			}
+			surface = buildDefaultBriefingA2UISurface(probe)
+			surfaceRev = briefingSurfacePrefixAuto + computeBriefingSurfaceRev(surface, pkt.ID+"|default")
 		}
 	}
 	return v9PreparedBriefingFields{

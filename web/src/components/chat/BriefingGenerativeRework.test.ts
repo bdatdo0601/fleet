@@ -205,4 +205,99 @@ describe('Briefing generative rework drawer', () => {
       expect(actions.some((a) => a.id === 'br-ack-1' && a.action === 'reopen')).toBe(true);
     });
   });
+
+  it('renders valid A2UI visual view by default without a Visual view button and suppresses broken legacy surfaces', async () => {
+    const now = new Date().toISOString();
+    const board: LiveBriefingBoard = makeBoard();
+
+    board.items = [
+      {
+        id: 'br-a2ui-good',
+        digest_id: 'br-a2ui-good',
+        category: 'mail',
+        card_kind: 'message_thread',
+        attention_kind: 'needs_you',
+        workstream_key: 'recruiting',
+        workstream_label: 'Recruiting',
+        headline: 'Peter asks to chat at 4pm EST',
+        title: 'Peter asks to chat at 4pm EST',
+        summary: 'Raw duplicate summary that should stay hidden behind visual view.',
+        severity: 'info',
+        urgency: 'action',
+        priority_score: 72,
+        channel_id: 'general',
+        group_key: 'mail',
+        group_label: 'Mail',
+        event_count: 1,
+        created_at: now,
+        updated_at: now,
+        ui_surface: {
+          version: '0.9',
+          surfaceId: 'surface-1',
+          root: 'root',
+          components: [
+            { id: 'root', component: 'Column', children: ['msg', 'btn'] },
+            { id: 'msg', component: 'Text', text: 'Visual A2UI recruiter summary' },
+            {
+              id: 'btn',
+              component: 'Button',
+              label: 'Draft reply',
+              variant: 'primary',
+              action: { prompt: 'Draft reply to Peter' },
+            },
+          ],
+        },
+      },
+      {
+        id: 'br-a2ui-broken',
+        digest_id: 'br-a2ui-broken',
+        category: 'mail',
+        card_kind: 'message_thread',
+        attention_kind: 'fyi',
+        workstream_key: 'recruiting',
+        workstream_label: 'Recruiting',
+        headline: 'Alba sent Founding Engineer JD',
+        title: 'Alba sent Founding Engineer JD',
+        summary: 'Fallback summary for broken legacy surface.',
+        severity: 'info',
+        urgency: 'fyi',
+        priority_score: 40,
+        channel_id: 'general',
+        group_key: 'mail',
+        group_label: 'Mail',
+        event_count: 1,
+        created_at: now,
+        updated_at: now,
+        ui_surface: {
+          root: 'root',
+          components: [{ id: 'root', type: 'Column', items: [] }],
+          dataModel: {},
+        },
+      },
+    ];
+
+    testServer.use(http.get('*/v1/assistant/briefing', () => HttpResponse.json(board)));
+
+    render(ChatBriefingDrawer, { props: { active: true } });
+
+    await waitFor(() => {
+      expect(screen.getByText('Peter asks to chat at 4pm EST')).not.toBeNull();
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Peter asks to chat at 4pm EST' }));
+    expect(screen.getByText('Visual A2UI recruiter summary')).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Draft reply' })).not.toBeNull();
+    expect(
+      screen.queryByText('Raw duplicate summary that should stay hidden behind visual view.')
+    ).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Visual view' })).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'More briefing actions' }));
+    expect(screen.getByRole('menuitem', { name: 'Regenerate visual' })).not.toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Alba sent Founding Engineer JD' }));
+    expect(screen.getByText('Fallback summary for broken legacy surface.')).not.toBeNull();
+    expect(screen.queryByText('Empty A2UI surface')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Visual view' })).toBeNull();
+  });
 });

@@ -10,8 +10,8 @@ import (
 	"github.com/bdatdo0601/fleet/internal/events"
 )
 
-func (e *Engine) execFleetBriefingListTool(args map[string]any) (any, error) {
-	board, err := e.GetLiveBriefingBoard(e.nowUTC())
+func (e *Engine) execFleetBriefingListTool(ctx context.Context, args map[string]any) (any, error) {
+	board, err := e.getLiveBriefingBoard(ctx, e.nowUTC())
 	if err != nil {
 		return nil, err
 	}

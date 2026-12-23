@@ -469,6 +469,7 @@ func (e *Engine) persistBriefingMutation(
 			GroupKey:        cmp.Or(normalizeExplicitGroupKey(dec.GroupKey), target.GroupKey, derivePacketGroupKey(pkt)),
 			GroupLabel:      cmp.Or(dec.GroupLabel, target.GroupLabel, derivePacketGroupLabel(pkt)),
 		}, pkt.ID, role)
+		e.maybeScheduleBriefingSurfaceUpgrade(ctx, saved, err)
 		return saved, outcome, err
 	}
 	createdSummary := cmp.Or(polishBriefingSummary(dec.Summary, prep.headline), polishBriefingSummary(pkt.Summary, prep.headline))
@@ -516,6 +517,7 @@ func (e *Engine) persistBriefingMutation(
 		CreatedAt:       nowISO,
 		UpdatedAt:       nowISO,
 	}, pkt.ID, BriefingDigestRoleCreated)
+	e.maybeScheduleBriefingSurfaceUpgrade(ctx, saved, err)
 	return saved, TriageOutcomeSurfaced, err
 }
 
