@@ -37,6 +37,11 @@ func (e *Engine) handleFilterStreamIngress(ctx context.Context, ec *EventContext
 		return nil
 	}
 	e.reconcileConversationTopicOnEvent(ctx, ev)
+	if e.reconcileConversationBriefingOnEvent(ctx, ev) {
+		ec.Sink = "reconciled"
+		ec.Reason = "conversation_self_reply"
+		return nil
+	}
 
 	if strings.EqualFold(strings.TrimSpace(ev.Type), "agent.handoff") && strings.EqualFold(strings.TrimSpace(strVal(ev.Payload["status"])), "progress") {
 		e.handleAgentProgressHandoff(ev, ec)
@@ -82,6 +87,51 @@ func marshalEventPayloadAndEntityExcerpt(ev events.Event) string {
 	return marshalPayloadExcerpt(merged)
 }
 
+func buildIngressDigestRawEvent(ec *EventContext, sev string, now time.Time) DigestRawEvent {
+	ev := ec.Event
+	return DigestRawEvent{
+		RawEventID:     ev.ID,
+		EventType:      ev.Type,
+		Source:         ev.Source,
+		Actor:          ev.Actor,
+		Title:          ev.Title,
+		Summary:        ev.Summary,
+		URL:            cmp.Or(strings.TrimSpace(ev.URL), extractRawEventURL(ev)),
+		Severity:       sev,
+		Trusted:        ec.Trusted,
+		TrustSource:    ec.TrustSource,
+		Evidence:       evidenceForEvent(ev),
+		Items:          ev.Items,
+		TriageHints:    ev.TriageHints,
+		PayloadExcerpt: marshalEventPayloadAndEntityExcerpt(ev),
+		CreatedAt:      cmp.Or(ev.CreatedAt, formatTimerUTC(now.UTC())),
+	}
+}
+
+func (e *Engine) resolveIngressWorkstreamAndRollup(
+	ev events.Event,
+	profile events.StreamProfile,
+	candidatePkt DigestPacket,
+	now time.Time,
+) (archetype, cardKind, rollingKey, wsKey, wsLabel string) {
+	if ev.TriageHints != nil && ev.TriageHints.WorkstreamKey != "" {
+		candidatePkt.WorkstreamKey = ev.TriageHints.WorkstreamKey
+		candidatePkt.WorkstreamLabel = ev.TriageHints.WorkstreamLabel
+	}
+	wsKey, wsLabel = e.ResolveOrSeedWorkstream(candidatePkt)
+	archetype, cardKind = candidatePkt.Archetype, candidatePkt.CardKind
+	rollingKey = ResolveRollingKey(profile, ev.TriageHints, candidatePkt, now)
+	if candidatePkt.Category == "github" && candidatePkt.Repo != "" && isPRBatchEligibleEvent(ev, strings.ToLower(candidatePkt.Repo)) {
+		archetype = events.ArchetypeRollingDigest
+		cardKind = "pr_rollup"
+		rollingKey = "pr_batch:" + strings.ToLower(candidatePkt.Repo)
+	}
+	if cardKind == "" {
+		cardKind = DeriveCardKind(candidatePkt.Category, archetype, rollingKey)
+	}
+	return archetype, cardKind, rollingKey, wsKey, wsLabel
+}
+
 func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfig, ec *EventContext) error {
 	ev := ec.Event
 	now := ec.Now
@@ -103,23 +153,7 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 		extractOpsBindingsFromEvents([]events.Event{ev}),
 	)
 	links := extractDigestLinksFromEvents([]events.Event{ev}, ec.Trusted)
-	rawEv := DigestRawEvent{
-		RawEventID:     ev.ID,
-		EventType:      ev.Type,
-		Source:         ev.Source,
-		Actor:          ev.Actor,
-		Title:          ev.Title,
-		Summary:        ev.Summary,
-		URL:            cmp.Or(strings.TrimSpace(ev.URL), extractRawEventURL(ev)),
-		Severity:       sev,
-		Trusted:        ec.Trusted,
-		TrustSource:    ec.TrustSource,
-		Evidence:       evidenceForEvent(ev),
-		Items:          ev.Items,
-		TriageHints:    ev.TriageHints,
-		PayloadExcerpt: marshalEventPayloadAndEntityExcerpt(ev),
-		CreatedAt:      cmp.Or(ev.CreatedAt, formatTimerUTC(now.UTC())),
-	}
+	rawEv := buildIngressDigestRawEvent(ec, sev, now)
 
 	var activeBriefing *BriefingItem
 	if e.store != nil {
@@ -129,10 +163,14 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 	if ev.TriageHints != nil && ev.TriageHints.Archetype != "" {
 		archetype = ev.TriageHints.Archetype
 	}
+	cardKind, goalTitle, dueAt := deriveIngressV9Hints(ev, profile, cat)
 	candidatePkt := DigestPacket{
 		TraceKey:         traceKey,
 		Category:         cat,
 		Archetype:        archetype,
+		CardKind:         cardKind,
+		GoalTitle:        goalTitle,
+		DueAt:            dueAt,
 		Subject:          subj,
 		SuggestedChannel: targetCh,
 		Title:            title,
@@ -142,7 +180,7 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 		Repo:             repo,
 		Trusted:          ec.Trusted,
 	}
-	rollingKey := ResolveRollingKey(profile, ev.TriageHints, candidatePkt, now)
+	archetype, cardKind, rollingKey, wsKey, wsLabel := e.resolveIngressWorkstreamAndRollup(ev, profile, candidatePkt, now)
 	tier := resolveSettleTierForEvent(cfg.Triage, ev, candidatePkt, activeBriefing)
 	targetDigestID := e.resolveJevTargetDigestID(ctx, tier, archetype, traceKey, cat, subj, candidatePkt, rawEv)
 
@@ -151,6 +189,11 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 		TraceKey:                     traceKey,
 		Category:                     cat,
 		Archetype:                    archetype,
+		CardKind:                     cardKind,
+		WorkstreamKey:                wsKey,
+		WorkstreamLabel:              wsLabel,
+		GoalTitle:                    goalTitle,
+		DueAt:                        dueAt,
 		RollingKey:                   rollingKey,
 		Subject:                      subj,
 		SuggestedChannel:             targetCh,

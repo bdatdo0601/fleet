@@ -2,27 +2,30 @@ import { getStringProp, isJsonArray, isJsonObject, isString, type JsonValue } fr
 import type { LiveBriefingCounts, LiveBriefingItem, PacketOpenLoop } from '../triageTypes';
 import type { BadgeVariant } from '../types';
 
+import { isNeedsYou, resolveAttentionKind } from './briefingDimensions';
+
 export interface PriorityBadgeInfo {
   label: string;
   variant: BadgeVariant;
   title: string;
 }
 
-export function priorityBadgeForScore(score?: number, reason?: string) {
-  const num = score ?? 0;
-
-  if (!Number.isFinite(num) || num < 55) {
+export function priorityBadgeForScore(score?: number, reason?: string, needsYou = false) {
+  if (!needsYou) {
     return null;
   }
 
-  const label = num >= 80 ? 'P1' : 'P2';
-  const variant: BadgeVariant = num >= 80 ? 'danger' : 'warn';
+  const num = score ?? 0;
 
-  const title = reason
-    ? `${label} (${Math.round(num)}): ${reason}`
-    : `${label} (${Math.round(num)})`;
+  if (Number.isFinite(num) && num >= 80) {
+    const title = reason ? `P1 (${Math.round(num)}): ${reason}` : `P1 (${Math.round(num)})`;
 
-  return { label, variant, title } satisfies PriorityBadgeInfo;
+    return { label: 'P1', variant: 'danger', title } satisfies PriorityBadgeInfo;
+  }
+
+  const title = reason ? `Needs you: ${reason}` : 'Needs your reply or decision';
+
+  return { label: 'Needs you', variant: 'warn', title } satisfies PriorityBadgeInfo;
 }
 
 export function compareBriefingPriority(
@@ -100,9 +103,18 @@ export function formatBriefingSummaryText(counts: LiveBriefingCounts) {
   }
 
   const parts: string[] = [];
+  const needsYou = counts.needs_you ?? counts.action;
 
-  if (counts.action > 0) {
-    parts.push(`${counts.action} action`);
+  if (needsYou > 0) {
+    parts.push(`${needsYou} needs you`);
+  }
+
+  if ((counts.active ?? 0) > 0) {
+    parts.push(`${counts.active} active`);
+  }
+
+  if ((counts.upcoming ?? 0) > 0) {
+    parts.push(`${counts.upcoming} upcoming`);
   }
 
   if (counts.fyi > 0) {
@@ -160,17 +172,22 @@ export function computeLiveBriefingCounts(
   items: LiveBriefingItem[],
   prevCounts?: Partial<LiveBriefingCounts>
 ) {
-  let action = 0;
+  let needsYou = 0;
+  let active = 0;
+  let upcoming = 0;
   let fyi = 0;
   let low = 0;
 
   for (const it of items) {
-    const urg = (it.urgency || '').trim().toLowerCase();
-    const sev = (it.severity || '').trim().toLowerCase();
+    const ak = resolveAttentionKind(it);
 
-    if (urg === 'action' || sev === 'critical' || sev === 'error' || sev === 'warn') {
-      action += 1;
-    } else if (urg === 'low' || ((it.priority_score ?? 0) > 0 && (it.priority_score ?? 0) < 30)) {
+    if (isNeedsYou(it) || ak === 'needs_you') {
+      needsYou += 1;
+    } else if (ak === 'upcoming') {
+      upcoming += 1;
+    } else if (ak === 'in_progress' || ak === 'waiting_other') {
+      active += 1;
+    } else if (ak === 'low') {
       low += 1;
     } else {
       fyi += 1;
@@ -180,7 +197,10 @@ export function computeLiveBriefingCounts(
   return {
     deferred: prevCounts?.deferred || 0,
     total: items.length,
-    action,
+    action: needsYou,
+    needs_you: needsYou,
+    active,
+    upcoming,
     fyi,
     low,
   } satisfies LiveBriefingCounts;

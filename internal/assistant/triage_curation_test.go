@@ -417,8 +417,8 @@ func TestBriefingDoneIsReadAckAndFutureEventResurfaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	clearedBr, err := eng.store.GetBriefingItem("br-clear-ack")
-	if err != nil || clearedBr == nil || clearedBr.State != BriefingStateResolved {
-		t.Fatalf("expected ClearLiveBriefingBoard to resolve as read-ack, got %+v err=%v", clearedBr, err)
+	if err != nil || clearedBr == nil || clearedBr.State != BriefingStateAcknowledged {
+		t.Fatalf("expected ClearLiveBriefingBoard to acknowledge as caught-up, got %+v err=%v", clearedBr, err)
 	}
 	if got := buildPriorClosedBriefingView(clearedBr)["closure_kind"]; got != "user_acknowledged" {
 		t.Fatalf("expected closure_kind=user_acknowledged for board clear, got %v", got)

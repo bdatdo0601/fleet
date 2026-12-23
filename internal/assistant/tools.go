@@ -445,8 +445,20 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 	case "fleet_digest_list":
 		res, err := e.execFleetDigestListTool(args)
 		return res, true, err
-	case "fleet_digest_act":
+	case "fleet_digest_act", "fleet_briefing_act":
 		res, err := e.execFleetDigestActTool(ctx, args, tctx)
+		return res, true, err
+	case "fleet_briefing_list":
+		res, err := e.execFleetBriefingListTool(args)
+		return res, true, err
+	case "fleet_briefing_upsert":
+		res, err := e.execFleetBriefingUpsertTool(ctx, args, tctx)
+		return res, true, err
+	case "fleet_workstream_list":
+		res, err := e.execFleetWorkstreamListTool(args)
+		return res, true, err
+	case "fleet_workstream_upsert":
+		res, err := e.execFleetWorkstreamUpsertTool(args, tctx)
 		return res, true, err
 	case "tool_output_read":
 		res, err := e.execToolOutputRead(tctx.ChannelID, args)

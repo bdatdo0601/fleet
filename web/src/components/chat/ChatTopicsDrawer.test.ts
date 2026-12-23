@@ -43,7 +43,7 @@ function click(name: string | RegExp) {
 describe('ChatTopicsDrawer', () => {
   it('keeps section actions out of tab navigation and moves keyboard focus between tabs', async () => {
     const { onCreateTopic } = setup();
-    const tabs = screen.getByRole('tablist');
+    const tabs = screen.getByRole('tablist', { name: 'Drawer sections' });
     const header = tabs.parentElement;
 
     if (!header) {

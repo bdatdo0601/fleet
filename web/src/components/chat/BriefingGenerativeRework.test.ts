@@ -1,0 +1,208 @@
+// oxlint-disable landmines/colocated-tests -- component integration test exercises ChatBriefingDrawer
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { HttpResponse, http } from 'msw';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getStringProp, parseJsonObject } from '../../lib/decode';
+import type { LiveBriefingBoard } from '../../lib/triageTypes';
+import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
+import ChatBriefingDrawer from './ChatBriefingDrawer.svelte';
+
+setupFleetTestServer();
+
+function makeBoard() {
+  const now = new Date().toISOString();
+  const soon = new Date(Date.now() + 30 * 60_000).toISOString();
+
+  return {
+    items: [
+      {
+        id: 'br-agent-1',
+        digest_id: 'br-agent-1',
+        category: 'agent',
+        card_kind: 'agent_work',
+        attention_kind: 'in_progress',
+        workstream_key: 'iron-fillet',
+        workstream_label: 'iron-fillet',
+        goal_title: 'LTO Loading Indicator',
+        headline: 'Hit typecheck error',
+        title: 'LTO Loading Indicator',
+        summary: 'Fixing typecheck error and project-lock-sheet bug.',
+        live_status: 'Agent fixing',
+        severity: 'warn',
+        urgency: 'fyi',
+        priority_score: 60,
+        channel_id: 'general',
+        group_key: 'repo:purplefish-ai/iron-fillet',
+        group_label: 'purplefish-ai/iron-fillet',
+        event_count: 2,
+        created_at: now,
+        updated_at: now,
+      },
+      {
+        id: 'br-cal-1',
+        digest_id: 'br-cal-1',
+        category: 'calendar',
+        card_kind: 'meeting',
+        attention_kind: 'upcoming',
+        workstream_key: 'recruiting',
+        workstream_label: 'Recruiting',
+        due_at: soon,
+        headline: 'Parker Dodson Call',
+        title: 'Parker Dodson Call',
+        summary: 'Intro call at 1:30 PM ET.',
+        severity: 'info',
+        urgency: 'fyi',
+        priority_score: 65,
+        channel_id: 'general',
+        group_key: 'calendar',
+        group_label: 'Calendar',
+        card_blocks: [
+          {
+            kind: 'vault_notes',
+            title: 'Prep notes',
+            data: {
+              notes: [{ vault: 'primary', path: 'meetings/parker-prep.md', title: 'parker-prep' }],
+            },
+          },
+        ],
+        event_count: 1,
+        created_at: now,
+        updated_at: now,
+      },
+      {
+        id: 'br-sig-1',
+        digest_id: 'br-sig-1',
+        category: 'signal',
+        card_kind: 'message_thread',
+        attention_kind: 'needs_you',
+        workstream_key: 'personal',
+        workstream_label: 'Personal & Social',
+        headline: 'Fort Lee Crash meetup',
+        title: 'Fort Lee Crash meetup',
+        summary: 'Joe asks about JFK25 next week.',
+        severity: 'info',
+        urgency: 'action',
+        priority_score: 75,
+        channel_id: 'general',
+        group_key: 'signal',
+        group_label: 'Signal',
+        card_blocks: [
+          {
+            kind: 'conversation',
+            data: {
+              provider: 'signal',
+              room: 'Fort Lee Crash',
+              awaiting_from: 'user',
+              preview: 'meet up in JFK25 next week?',
+            },
+          },
+        ],
+        event_count: 1,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+    workstreams: [
+      {
+        key: 'iron-fillet',
+        label: 'iron-fillet',
+        match_rules: { repos: ['purplefish-ai/iron-fillet'] },
+        priority_bias: 'normal',
+        pinned: true,
+        position: 1,
+        origin: 'repo',
+        status: 'active',
+      },
+      {
+        key: 'recruiting',
+        label: 'Recruiting',
+        match_rules: {},
+        priority_bias: 'normal',
+        pinned: false,
+        position: 2,
+        origin: 'user',
+        status: 'active',
+      },
+    ],
+    recently_cleared: [
+      {
+        id: 'br-ack-1',
+        category: 'mail',
+        channel_id: 'general',
+        state: 'acknowledged',
+        headline: 'Previously caught up email',
+        resolution_reason: 'Caught up',
+        resolved_by: 'user_ack',
+        resolved_at: now,
+      },
+    ],
+    counts: {
+      total: 3,
+      action: 1,
+      needs_you: 1,
+      active: 1,
+      upcoming: 1,
+      fyi: 0,
+      low: 0,
+      deferred: 0,
+    },
+    max_items: 24,
+  } satisfies LiveBriefingBoard;
+}
+
+describe('Briefing generative rework drawer', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('groups by workstream, enforces strict amber only on needs_you, shows vault prep chips, and switches dimensions', async () => {
+    const actions: Array<{ id: string; action: string }> = [];
+
+    testServer.use(
+      http.get('*/v1/assistant/briefing', () => HttpResponse.json(makeBoard())),
+      http.post('*/v1/assistant/briefing/:id/action', async ({ params, request }) => {
+        const body = parseJsonObject(await request.text()) ?? {};
+        const action = getStringProp(body, 'action');
+        actions.push({ id: String(params.id), action });
+
+        return HttpResponse.json({ ok: true, action, digest_id: String(params.id) });
+      })
+    );
+
+    render(ChatBriefingDrawer, { props: { active: true } });
+
+    await waitFor(() => {
+      expect(screen.getByText('LTO Loading Indicator')).not.toBeNull();
+    });
+
+    expect(screen.getByText('Live · 1 needs you · 1 active · 1 upcoming')).not.toBeNull();
+    expect(screen.getByText('In progress')).not.toBeNull();
+    expect(screen.queryByText('P2')).toBeNull();
+    expect(screen.getByText('parker-prep')).not.toBeNull();
+    expect(screen.getAllByText('Needs you').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('Awaiting your reply')).not.toBeNull();
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Time' }));
+    expect(screen.getByText('Imminent (<2h)')).not.toBeNull();
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Needs you' }));
+    expect(screen.getAllByText('In progress').length).toBeGreaterThanOrEqual(1);
+
+    const ackButtons = screen.getAllByRole('button', { name: 'Caught up' });
+    await fireEvent.click(ackButtons[0]);
+    await waitFor(() => {
+      expect(actions[0]?.action).toBe('ack');
+    });
+
+    await fireEvent.click(screen.getByText(/Caught up \/ Cleared \(1\)/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    await waitFor(() => {
+      expect(actions.some((a) => a.id === 'br-ack-1' && a.action === 'reopen')).toBe(true);
+    });
+  });
+});

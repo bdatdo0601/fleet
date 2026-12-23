@@ -26,6 +26,7 @@ func registerAssistantTriageAndRuleRoutes(
 			MessageID     int64  `json:"message_id"`
 			Hours         *int   `json:"hours"`
 			SnoozeHours   int    `json:"snooze_hours"`
+			UntilPreset   string `json:"until_preset"`
 			Scope         string `json:"scope"`
 			WaitFor       string `json:"wait_for"`
 			OnTimeout     string `json:"on_timeout"`
@@ -54,6 +55,7 @@ func registerAssistantTriageAndRuleRoutes(
 			Prompt:        req.Prompt,
 			MessageID:     req.MessageID,
 			Hours:         hours,
+			UntilPreset:   req.UntilPreset,
 			Scope:         req.Scope,
 			WaitFor:       req.WaitFor,
 			OnTimeout:     req.OnTimeout,
@@ -313,6 +315,66 @@ func registerTriageDigestsAndLogRoutes(
 	}))
 }
 
+func registerAssistantWorkstreamRoutes(
+	mux *http.ServeMux,
+	eng *assistant.Engine,
+	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
+) {
+	upsert := func(w http.ResponseWriter, r *http.Request, keyOverride string) error {
+		var ws assistant.BriefingWorkstream
+		if err := readJSONBody(w, r, &ws); err != nil {
+			return err
+		}
+		if keyOverride != "" {
+			ws.Key = keyOverride
+		}
+		saved, err := eng.Store().UpsertWorkstream(ws)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "workstream": saved})
+		return nil
+	}
+	mux.HandleFunc("GET /v1/assistant/workstreams", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		includeArchived := r.URL.Query().Get("include_archived") == "1" || r.URL.Query().Get("include_archived") == "true"
+		list, err := eng.Store().ListWorkstreams(includeArchived)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"workstreams": list})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/workstreams", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		return upsert(w, r, "")
+	}))
+	mux.HandleFunc("PUT /v1/assistant/workstreams/{key}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		return upsert(w, r, r.PathValue("key"))
+	}))
+	mux.HandleFunc("POST /v1/assistant/workstreams/merge", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			SourceKey string `json:"source_key"`
+			TargetKey string `json:"target_key"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		ws, moved, err := eng.Store().MergeWorkstreams(req.SourceKey, req.TargetKey)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "workstream": ws, "moved_count": moved})
+		return nil
+	}))
+	mux.HandleFunc("DELETE /v1/assistant/workstreams/{key}", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		archive := r.URL.Query().Get("hard") != "1"
+		if err := eng.Store().ArchiveOrDeleteWorkstream(r.PathValue("key"), archive); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return nil
+	}))
+}
+
 func registerAssistantBriefingRoutes(
 	mux *http.ServeMux,
 	eng *assistant.Engine,
@@ -350,17 +412,56 @@ func registerAssistantBriefingRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job_id": jobID})
 		return nil
 	}))
-	mux.HandleFunc("POST /v1/assistant/briefing/clear", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("POST /v1/assistant/briefing/{id}/surface", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
-			Scope    string `json:"scope"`
-			GroupKey string `json:"group_key"`
+			Intent string `json:"intent"`
 		}
 		if r.ContentLength != 0 {
 			if err := readJSONBody(w, r, &req); err != nil {
 				return err
 			}
 		}
-		cleared, board, err := eng.ClearLiveBriefingBoard(req.Scope, req.GroupKey)
+		item, err := eng.GenerateBriefingUISurface(r.Context(), r.PathValue("id"), req.Intent)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item})
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/briefing/{id}/workstream", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			WorkstreamKey   string `json:"workstream_key"`
+			WorkstreamLabel string `json:"workstream_label"`
+			Pin             bool   `json:"pin"`
+			RememberRule    bool   `json:"remember_rule"`
+		}
+		if err := readJSONBody(w, r, &req); err != nil {
+			return err
+		}
+		item, ws, err := eng.AssignBriefingWorkstream(r.PathValue("id"), req.WorkstreamKey, req.WorkstreamLabel, req.Pin, req.RememberRule)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item, "workstream": ws})
+		return nil
+	}))
+	registerAssistantWorkstreamRoutes(mux, eng, route)
+	mux.HandleFunc("POST /v1/assistant/briefing/clear", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		var req struct {
+			Scope         string `json:"scope"`
+			GroupKey      string `json:"group_key"`
+			WorkstreamKey string `json:"workstream_key"`
+		}
+		if r.ContentLength != 0 {
+			if err := readJSONBody(w, r, &req); err != nil {
+				return err
+			}
+		}
+		key := req.GroupKey
+		if req.Scope == "workstream" && req.WorkstreamKey != "" {
+			key = req.WorkstreamKey
+		}
+		cleared, board, err := eng.ClearLiveBriefingBoard(req.Scope, key)
 		if err != nil {
 			return err
 		}

@@ -151,8 +151,63 @@ func fleetAgentToolSpecs() []ToolSpec {
 	}
 }
 
-func fleetOpsToolSpecs() []ToolSpec {
+func fleetBriefingToolSpecs() []ToolSpec {
 	return []ToolSpec{
+		makeToolSpec("fleet_briefing_list", "List live structured Briefing items (card_kind, attention_kind, workstream, goal_title, due_at, card_blocks, tracks) and active workstreams.", schemaObj(map[string]any{
+			"workstream":     strProp("Optional workstream key filter"),
+			"attention_kind": strProp("Optional filter: needs_you | upcoming | in_progress | waiting_other | fyi | low"),
+			"card_kind":      strProp("Optional card_kind filter"),
+			"limit":          intProp("Max items (default 40)"),
+		})),
+		makeToolSpec("fleet_briefing_upsert", "Create or dynamically improve a Briefing item (structured card_blocks, workstream, goal_title, attention_kind, merge_from_ids, or cached A2UI via ui_dsl/ui_intent). Forbidden during untrusted event turns.", schemaObj(map[string]any{
+			"id":                  strProp("Existing briefing ID to update (omit to create new)"),
+			"category":            strProp("Optional category when creating"),
+			"card_kind":           strProp("Open card kind (meeting, agent_work, message_thread, pr_rollup, billing, travel, incident, custom, etc.)"),
+			"attention_kind":      strProp("needs_you | upcoming | in_progress | waiting_other | fyi | low"),
+			"workstream_key":      strProp("Durable workstream key (auto-created if absent)"),
+			"workstream_label":    strProp("Readable workstream label"),
+			"goal_title":          strProp("Stable locked goal title"),
+			"headline":            strProp("Concise card headline"),
+			"summary":             strProp("1-2 sentence summary"),
+			"live_status":         strProp("Short live status pill"),
+			"due_at":              strProp("Optional ISO-8601 due/start timestamp"),
+			"priority_score":      intProp("Optional priority score 1-100"),
+			"facts":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"open_loops":          map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+			"card_blocks":         map[string]any{"type": "array", "description": "Composable UI blocks ({kind, title?, tone?, data})"},
+			"replace_card_blocks": map[string]any{"type": "boolean"},
+			"merge_from_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"ui_dsl":              strProp("Optional compact OpenUI DSL compiled to cached A2UI v0.9"),
+			"ui_intent":           strProp("Optional intent for the A2UI subagent when ui_dsl is omitted"),
+			"pin_fields":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		})),
+		makeToolSpec("fleet_briefing_act", "Execute a 4-intent action on a Briefing item (`ack`, `reopen`, `snooze`, `watch`, `resolve`, `mute_thread`, `rank_lower`, `rank_higher`, `open_thread`, `investigate`, `add_rule`). Forbidden during untrusted event turns.", schemaObj(map[string]any{
+			"action":       strProp("ack | reopen | snooze | watch | resolve | mute_thread | rank_lower | rank_higher | open_thread | investigate | add_rule"),
+			"id":           strProp("Briefing ID"),
+			"channel_id":   strProp("Target channel for thread actions"),
+			"note":         strProp("Optional note"),
+			"hours":        intProp("Optional snooze duration in hours"),
+			"until_preset": strProp("tomorrow_morning | next_briefing"),
+		}, "id")),
+		makeToolSpec("fleet_workstream_list", "List durable Briefing workstreams, match rules, order, and priority bias.", schemaObj(map[string]any{
+			"include_archived": map[string]any{"type": "boolean"},
+		})),
+		makeToolSpec("fleet_workstream_upsert", "Create, rename, pin, configure match rules, archive, or merge Briefing workstreams. Forbidden during untrusted event turns.", schemaObj(map[string]any{
+			"key":            strProp("Workstream key slug"),
+			"label":          strProp("Readable label"),
+			"description":    strProp("Scope hint for routing"),
+			"match_rules":    map[string]any{"type": "object", "description": "{repos, categories, senders, channels, keywords}"},
+			"priority_bias":  strProp("boost | normal | quiet"),
+			"pinned":         map[string]any{"type": "boolean"},
+			"position":       intProp("Sort position"),
+			"archive":        map[string]any{"type": "boolean"},
+			"merge_from_key": strProp("Source workstream key to merge into key"),
+		})),
+	}
+}
+
+func fleetOpsToolSpecs() []ToolSpec {
+	specs := []ToolSpec{
 		makeToolSpec("escalate_to_general", "Post an urgent or high-signal alert from background runs or secondary channels to #general and external notifications (respects cooldown unless priority=urgent).", schemaObj(map[string]any{
 			"title":        strProp("Concise alert title"),
 			"body":         strProp("Actionable alert details for the user"),
@@ -167,13 +222,17 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"before":       strProp("Optional pagination cursor (<updated_at>|<id>) from next_cursor"),
 			"limit":        intProp("Max items to return (default 25)"),
 		})),
-		makeToolSpec("fleet_digest_act", "Act on a Briefing item (`done`, `snooze`, `open_thread`, `investigate`, `add_rule`) or trigger `re_triage` on a Digest packet.", schemaObj(map[string]any{
-			"action":     strProp("done | snooze | open_thread | investigate | add_rule | re_triage"),
-			"id":         strProp("Briefing ID (or Digest ID for re_triage)"),
-			"channel_id": strProp("Target channel for thread actions (defaults to current channel or general)"),
-			"note":       strProp("Optional note"),
-			"hours":      intProp("Optional snooze/rule expiry duration in hours"),
+		makeToolSpec("fleet_digest_act", "Act on a Briefing item (`ack`, `reopen`, `snooze`, `watch`, `resolve`, `done`, `mute_thread`, `rank_lower`, `rank_higher`, `open_thread`, `investigate`, `add_rule`) or trigger `re_triage` on a Digest packet.", schemaObj(map[string]any{
+			"action":       strProp("ack | reopen | snooze | watch | resolve | done | mute_thread | rank_lower | rank_higher | open_thread | investigate | add_rule | re_triage"),
+			"id":           strProp("Briefing ID (or Digest ID for re_triage)"),
+			"channel_id":   strProp("Target channel for thread actions (defaults to current channel or general)"),
+			"note":         strProp("Optional note"),
+			"hours":        intProp("Optional snooze/rule expiry duration in hours"),
+			"until_preset": strProp("Optional snooze preset: tomorrow_morning | next_briefing"),
 		}, "id")),
+	}
+	specs = append(specs, fleetBriefingToolSpecs()...)
+	return append(specs,
 		makeToolSpec("fleet_events_list", "Query the authoritative Fleet event bus (agent transitions, infra alerts, usage thresholds, plugin/Slack events, memory events).", schemaObj(map[string]any{
 			"type": strProp("Optional event type"), "severity": strProp("info|warn|error|critical"), "source": strProp("Optional source"),
 			"subject": strProp("Optional subject"), "event_id": intProp("Fetch one event with full payload by ID"), "detail": strProp("concise (default) or full"), "limit": intProp("Max events (default 20)"),
@@ -227,7 +286,7 @@ func fleetOpsToolSpecs() []ToolSpec {
 			"time_sensitive":     boolProp("Whether the item is time-sensitive (defaults to true for urgent)"),
 			"expires_in_minutes": intProp("Optional expiration window in minutes; expired items are dropped instead of delivered"),
 		}, "body")),
-	}
+	)
 }
 
 func fleetKnowledgeAndUIToolSpecs() []ToolSpec {

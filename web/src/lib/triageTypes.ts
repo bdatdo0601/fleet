@@ -9,6 +9,7 @@ import type {
 } from './briefingTraceTypes';
 import type { JsonObject } from './decode';
 import type { ExternalLink } from './externalLinks';
+import type { BriefingBlock, BriefingWorkstream } from './triageBriefingTypes';
 import type { SourceSignalStats, StreamProfile } from './triageIntelligenceApi';
 
 export interface SettleTierConfig {
@@ -385,11 +386,31 @@ export interface DigestActionResponse {
   briefing?: LiveBriefingItem;
 }
 
+export type {
+  AttentionKind,
+  BriefingBlock,
+  BriefingBlockKind,
+  BriefingDimension,
+  BriefingWorkstream,
+  WorkstreamMatchRules,
+} from './triageBriefingTypes';
+
 export interface LiveBriefingItem {
   id?: string;
   digest_id: string;
   category: string;
   archetype?: string;
+  card_kind?: string;
+  attention_kind?: string;
+  workstream_key?: string;
+  workstream_label?: string;
+  goal_title?: string;
+  due_at?: string;
+  card_blocks?: BriefingBlock[];
+  ui_surface?: JsonObject | null;
+  ui_surface_rev?: string;
+  pinned_fields?: string[];
+  acknowledged_at?: string;
   rolling_key?: string;
   severity: string;
   subject?: string;
@@ -446,6 +467,9 @@ export interface LiveBriefingItem {
 export interface LiveBriefingCounts {
   total: number;
   action: number;
+  needs_you?: number;
+  active?: number;
+  upcoming?: number;
   fyi: number;
   low?: number;
   deferred: number;
@@ -468,6 +492,7 @@ export interface LiveBriefingClearedItem {
 export interface LiveBriefingBoard {
   morning?: string[];
   items: LiveBriefingItem[];
+  workstreams?: BriefingWorkstream[];
   recently_cleared?: LiveBriefingClearedItem[];
   active_workers?: ActiveWorkerBrief[];
   deferred_digests?: DeferredDigestSummary[];
@@ -480,37 +505,8 @@ export interface LiveBriefingBoard {
   last_sweep_at?: string;
 }
 
-export interface MuteRule {
-  id: string;
-  pattern?: string;
-  subject?: string;
-  actor?: string;
-  reason?: string;
-  until?: string;
-  scope?: string;
-  source?: string;
-  kind?: string;
-}
-
-export interface RuleTestSample {
-  digest_id?: string;
-  id?: string;
-  type?: string;
-  event_type?: string;
-  severity?: string;
-  source?: string;
-  subject?: string;
-  title?: string;
-  created_at?: string;
-}
-
-export interface RuleTestResponse {
-  ok?: boolean;
-  total_checked: number;
-  matched_count: number;
-  samples: RuleTestSample[];
-}
-
 export * from './briefingTraceTypes';
 
 export * from './eventWorkerTypes';
+
+export type { MuteRule, RuleTestResponse, RuleTestSample } from './triageBriefingTypes';

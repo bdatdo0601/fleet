@@ -6,6 +6,7 @@
   import TriageIntelligenceTab from "../components/triage/TriageIntelligenceTab.svelte";
   import TriagePolicyTab from "../components/triage/TriagePolicyTab.svelte";
   import TriageRulesTab from "../components/triage/TriageRulesTab.svelte";
+  import TriageWorkstreamsSection from "../components/triage/TriageWorkstreamsSection.svelte";
   import AlertBanner from "../components/ui/AlertBanner.svelte";
   import Card from "../components/ui/Card.svelte";
   import SubTabs from "../components/ui/SubTabs.svelte";
@@ -31,7 +32,7 @@
     hashPrefix = "#agent/triage",
   }: Props = $props();
 
-  type TriageTabId = "rules" | "digests" | "policy" | "intelligence" | "decisions";
+  type TriageTabId = "rules" | "workstreams" | "digests" | "policy" | "intelligence" | "decisions";
 
   const activeSub = $derived((subRoute || "").trim());
 
@@ -41,6 +42,10 @@
 
   const parsed = $derived.by(() => {
     const clean = activeSub.toLowerCase();
+
+    if (clean === "workstreams" || clean.startsWith("workstreams/")) {
+      return makeParsedTab("workstreams");
+    }
 
     if (clean === "digests" || clean.startsWith("digests/")) {
       return makeParsedTab("digests", activeSub.slice("digests".length).replace(/^\//, ""));
@@ -63,6 +68,7 @@
 
   const tabs: readonly { id: TriageTabId; label: string }[] = [
     { id: "rules", label: "Rules" },
+    { id: "workstreams", label: "Workstreams" },
     { id: "digests", label: "Digests & Queue" },
     { id: "policy", label: "Policy & Prompt" },
     { id: "intelligence", label: "Streams & Learning" },
@@ -201,7 +207,15 @@
     onSelect={(next) => navigateTab(next)}
   />
 
-  {#if parsed.tab === "digests"}
+  {#if parsed.tab === "workstreams"}
+    <TriageWorkstreamsSection
+      {refreshNonce}
+      onChanged={() => {
+        void loadStatus();
+        refreshNonce += 1;
+      }}
+    />
+  {:else if parsed.tab === "digests"}
     <TriageDigestsTab
       selectedDigestId={parsed.digestId}
       {refreshNonce}

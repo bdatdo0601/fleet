@@ -8,6 +8,11 @@ import type {
 export type DigestActionKind =
   | 'open_thread'
   | 'investigate'
+  | 'ack'
+  | 'reopen'
+  | 'watch'
+  | 'resolve'
+  | 'mute_thread'
   | 'done'
   | 'defer'
   | 'ignore_events'
@@ -19,6 +24,7 @@ export type DigestActionKind =
 
 export interface DigestActionToastOpts {
   hours?: number;
+  untilPreset?: string;
   scope?: DigestIgnoreScope;
   onTimeout?: string;
 }
@@ -43,49 +49,48 @@ function ignoreEventsToastMessage(scope: DigestIgnoreScope | undefined, hours: n
     : 'Muted all matching events forever';
 }
 
+const SIMPLE_ACTION_TOASTS: Partial<Record<DigestActionKind, string>> = {
+  ack: 'Caught up',
+  reopen: 'Restored to briefing',
+  watch: 'Watching until next update',
+  resolve: 'Closed briefing',
+  done: 'Closed briefing',
+  mute_thread: 'Muted this thread',
+  investigate: 'Investigation queued',
+  add_rule: 'Triage rule added',
+  mark_noise: 'Ranked lower & updated triage preferences',
+  rank_lower: 'Ranked lower & updated triage preferences',
+  rank_higher: 'Ranked higher & updated triage preferences',
+  drop_item: 'Removed item from digest',
+};
+
+function deferToastMessage(opts: DigestActionToastOpts) {
+  if (opts.untilPreset === 'tomorrow_morning') {
+    return 'Snoozed until tomorrow 9am';
+  }
+
+  if (opts.onTimeout === 'briefing' || opts.untilPreset === 'next_briefing') {
+    return 'Deferred until next briefing';
+  }
+
+  const hours = opts.hours || 0;
+
+  return hours > 0 ? `Deferred for ${hours}h` : 'Deferred';
+}
+
 export function digestActionToastMessage(
   action: DigestActionKind,
   opts: DigestActionToastOpts = {}
 ) {
-  const hours = opts.hours || 0;
-
-  if (action === 'done') {
-    return 'Marked done';
-  }
-
   if (action === 'defer') {
-    if (opts.onTimeout === 'briefing') {
-      return 'Deferred until next briefing';
-    }
-
-    return hours > 0 ? `Deferred for ${hours}h` : 'Deferred';
+    return deferToastMessage(opts);
   }
 
   if (action === 'ignore_events') {
-    return ignoreEventsToastMessage(opts.scope, hours);
+    return ignoreEventsToastMessage(opts.scope, opts.hours || 0);
   }
 
-  if (action === 'investigate') {
-    return 'Investigation queued';
-  }
-
-  if (action === 'add_rule') {
-    return 'Triage rule added';
-  }
-
-  if (action === 'mark_noise' || action === 'rank_lower') {
-    return 'Ranked lower & updated triage preferences';
-  }
-
-  if (action === 'rank_higher') {
-    return 'Ranked higher & updated triage preferences';
-  }
-
-  if (action === 'drop_item') {
-    return 'Removed item from digest';
-  }
-
-  return '';
+  return SIMPLE_ACTION_TOASTS[action] ?? '';
 }
 
 export function digestItemTopicHash(channel: string | undefined, topicId: string | undefined) {
@@ -104,6 +109,7 @@ export function postDigestAction(
     note?: string;
     messageId?: number;
     hours?: number;
+    untilPreset?: string;
     scope?: DigestIgnoreScope;
     waitFor?: string;
     onTimeout?: string;
@@ -129,6 +135,7 @@ export function postDigestAction(
       note: opts.note,
       message_id: opts.messageId,
       hours: opts.hours,
+      until_preset: opts.untilPreset,
       scope: opts.scope,
       wait_for: opts.waitFor,
       on_timeout: opts.onTimeout,

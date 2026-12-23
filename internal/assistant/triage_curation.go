@@ -353,6 +353,7 @@ func (e *Engine) execBriefingRankFeedback(
 	actionName := "rank_lower"
 	outcome := "rank_lower"
 	targetUrgency := "low"
+	targetAttention := AttentionLow
 	targetScore := 15
 	targetReason := composeNoiseFeedbackReason(opts, cleanNote)
 	if targetReason == "Marked noise by user" {
@@ -362,6 +363,7 @@ func (e *Engine) execBriefingRankFeedback(
 		actionName = "rank_higher"
 		outcome = "rank_higher"
 		targetUrgency = "action"
+		targetAttention = AttentionNeedsYou
 		targetScore = 85
 		switch {
 		case strings.TrimSpace(opts.PolicyRule) != "":
@@ -375,6 +377,7 @@ func (e *Engine) execBriefingRankFeedback(
 
 	updated, err := e.store.UpdateBriefingFromTriage(item.ID, BriefingUpdatePatch{
 		Urgency:        targetUrgency,
+		AttentionKind:  targetAttention,
 		PriorityScore:  targetScore,
 		PriorityReason: targetReason,
 	}, "", "")
