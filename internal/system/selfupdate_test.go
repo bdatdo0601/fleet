@@ -137,6 +137,7 @@ func writeScript(t *testing.T, path, body string) {
 }
 
 func TestUpdateLighthouseFromReleaseVerifiesInstallsAndPublishes(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	v1 := filepath.Join(tmp, "v1")
 	v2 := filepath.Join(tmp, "v2")
@@ -234,6 +235,7 @@ func TestUpdateLighthouseFromReleaseVerifiesInstallsAndPublishes(t *testing.T) {
 }
 
 func TestRunAsOwnerInputPassesStdin(t *testing.T) {
+	t.Parallel()
 	if IsRoot() {
 		t.Skip("test runs as a normal user")
 	}
@@ -244,6 +246,7 @@ func TestRunAsOwnerInputPassesStdin(t *testing.T) {
 }
 
 func TestRootTrustedPath(t *testing.T) {
+	t.Parallel()
 	if !RootTrustedPath("/usr/bin") {
 		t.Fatal("expected /usr/bin to be root-trusted")
 	}
@@ -272,6 +275,7 @@ func TestRootTrustedPath(t *testing.T) {
 }
 
 func TestStageReleaseArtifactsReadableByOwnerUnderRestrictiveUmask(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	bin := filepath.Join(tmp, "v2")
 	writeScript(t, bin, "echo 'fleet 0.1.0 (v2)'")
@@ -303,6 +307,7 @@ func TestStageReleaseArtifactsReadableByOwnerUnderRestrictiveUmask(t *testing.T)
 }
 
 func TestRestartStaleDaemonsSkipsJobsThatAreNotLoaded(t *testing.T) {
+	t.Parallel()
 	bin := filepath.Join(t.TempDir(), "fleet")
 	writeScript(t, bin, "true")
 	restarted, err := RestartStaleDaemons(bin, "io.github.bdatdo0601.fleet.test-not-loaded-"+strings.ReplaceAll(t.Name(), "/", "-"))
@@ -315,6 +320,7 @@ func TestRestartStaleDaemonsSkipsJobsThatAreNotLoaded(t *testing.T) {
 }
 
 func TestStartedBeforeBinaryIgnoresSubsecondInstallTime(t *testing.T) {
+	t.Parallel()
 	installed := time.Date(2026, 12, 1, 12, 0, 52, 400_000_000, time.Local)
 	sameSecond := time.Date(2026, 12, 1, 12, 0, 52, 0, time.Local) // ps lstart has whole seconds
 	if startedBeforeBinary(sameSecond, installed) {
@@ -365,6 +371,7 @@ func TestReadReleaseTokenAndDisabledOTA(t *testing.T) {
 }
 
 func TestUpdateLighthouseFromReleaseETagAndFallback(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	v1 := filepath.Join(tmp, "v1")
 	v2 := filepath.Join(tmp, "v2")
@@ -439,6 +446,7 @@ func TestUpdateLighthouseFromReleaseETagAndFallback(t *testing.T) {
 }
 
 func TestWaitHealthySendsEdgeTokenOnStrictLoopback(t *testing.T) {
+	t.Parallel()
 	const wantTok = "strict-health-edge-token"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/sync" {

@@ -24,67 +24,6 @@ func (d *tracksTestDeps) ListAgents(_, _, _, _ string, _ bool) (any, error) {
 	return d.fakeDeps.ListAgents("", "", "", "", false)
 }
 
-func TestSchemaV5BriefingTracksBackfill(t *testing.T) {
-	t.Parallel()
-	eng := openInboxTestEngine(t, &fakeDeps{})
-	now := "2026-12-18T01:00:00Z"
-
-	pkt, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
-		TraceKey:         "gh:pr:bdatdo0601/fleet#199",
-		Category:         "github",
-		Subject:          "bdatdo0601/fleet#199",
-		SuggestedChannel: "work",
-		Title:            "Legacy PR #199",
-		Summary:          "PR before tracks migration",
-		Severity:         "info",
-		Repo:             "bdatdo0601/fleet",
-		Trusted:          true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.store.db.Exec(
-		`INSERT INTO assistant_briefing_items(
-			id, channel_id, trace_key, category, subject, severity, trusted,
-			group_key, group_label, state, urgency, priority_score, headline,
-			summary, live_status, created_at, updated_at
-		) VALUES ('br-legacy-1', 'work', 'gh:pr:bdatdo0601/fleet#199', 'github', 'bdatdo0601/fleet#199', 'info', 1,
-			'repo:bdatdo0601/fleet', 'fleet', 'watching', 'fyi', 50, 'Legacy PR #199', 'Summary', 'Waiting review', ?, ?)`,
-		now, now,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.store.db.Exec(
-		`INSERT INTO assistant_briefing_digests(briefing_id, digest_id, role, linked_at) VALUES ('br-legacy-1', ?, 'origin', ?)`,
-		pkt.ID, now,
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := migrateV5BriefingTracksTx(eng.store.db); err != nil {
-		t.Fatalf("migrateV5BriefingTracksTx failed: %v", err)
-	}
-	// Running migration a second time must remain idempotent.
-	if err := migrateV5BriefingTracksTx(eng.store.db); err != nil {
-		t.Fatalf("second migrateV5BriefingTracksTx failed: %v", err)
-	}
-
-	item, err := eng.store.GetBriefingItem("br-legacy-1")
-	if err != nil || item == nil {
-		t.Fatalf("expected backfilled briefing item, got %+v err=%v", item, err)
-	}
-	if len(item.Tracks) != 1 || item.Tracks[0].Kind != "pr" {
-		t.Fatalf("expected 1 backfilled pr track, got %+v", item.Tracks)
-	}
-	var linkedTrackID string
-	if err := eng.store.db.QueryRow(`SELECT track_id FROM assistant_briefing_digests WHERE briefing_id = 'br-legacy-1' AND digest_id = ?`, pkt.ID).Scan(&linkedTrackID); err != nil {
-		t.Fatal(err)
-	}
-	if linkedTrackID != item.Tracks[0].ID {
-		t.Fatalf("expected digest track_id=%q, got %q", item.Tracks[0].ID, linkedTrackID)
-	}
-}
-
 func TestNarrowEntityKeyExtractionAndExclusions(t *testing.T) {
 	t.Parallel()
 

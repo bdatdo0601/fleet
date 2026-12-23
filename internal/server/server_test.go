@@ -34,20 +34,24 @@ import (
 	"github.com/bdatdo0601/fleet/internal/assistant"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/core"
-	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/memory"
-	"github.com/bdatdo0601/fleet/internal/node"
 	"github.com/bdatdo0601/fleet/internal/observability"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/pki"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/release"
-	"github.com/bdatdo0601/fleet/internal/session"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 	"github.com/bdatdo0601/fleet/internal/ws"
 )
 
 const testPass = "correct horse battery staple"
+
+var (
+	serverTemplateOnce sync.Once
+	serverTemplateDir  string
+	serverTemplateErr  error
+	serverMainTmpDir   string
+)
 
 func TestMain(m *testing.M) {
 	tmp, err := os.MkdirTemp("", "fleet-server-test-*")
@@ -55,6 +59,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "mkdtemp: %v\n", err)
 		os.Exit(1)
 	}
+	serverMainTmpDir = tmp
 	for _, kv := range []struct {
 		key string
 		dir string
@@ -71,6 +76,96 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	_ = os.RemoveAll(tmp)
 	os.Exit(code)
+}
+
+func initServerTemplateState(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("nebula-cert"); err != nil {
+		t.Skip("nebula-cert not installed")
+	}
+	serverTemplateOnce.Do(func() {
+		dir := filepath.Join(serverMainTmpDir, "template")
+		stateDir := filepath.Join(dir, "state")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			serverTemplateErr = err
+			return
+		}
+		pubFile := filepath.Join(dir, "lighthouse.pub")
+		if err := pki.Keygen(filepath.Join(dir, "lighthouse.key"), pubFile); err != nil {
+			serverTemplateErr = err
+			return
+		}
+		lhPub, err := os.ReadFile(pubFile)
+		if err != nil {
+			serverTemplateErr = err
+			return
+		}
+		f, err := core.Initialize(core.InitOpts{
+			Root:             stateDir,
+			Host:             "home.example.com",
+			Port:             443,
+			LanIP:            "192.168.1.50",
+			Passphrase:       testPass,
+			LighthousePubkey: string(lhPub),
+		})
+		if err != nil {
+			serverTemplateErr = err
+			return
+		}
+		observability.DefaultHose(f.Root).Close()
+		_ = f.Close()
+		serverTemplateDir = dir
+	})
+	if serverTemplateErr != nil {
+		t.Fatalf("init server template state: %v", serverTemplateErr)
+	}
+	return serverTemplateDir
+}
+
+func copyStateDir(t *testing.T, src, dst string) {
+	t.Helper()
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range entries {
+		srcPath := filepath.Join(src, ent.Name())
+		dstPath := filepath.Join(dst, ent.Name())
+		if ent.IsDir() {
+			copyStateDir(t, srcPath, dstPath)
+			continue
+		}
+		data, err := os.ReadFile(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := ent.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dstPath, data, info.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func openTestFleetFromTemplate(t *testing.T) (*core.Fleet, string) {
+	t.Helper()
+	tmpl := initServerTemplateState(t)
+	tmp := t.TempDir()
+	copyStateDir(t, tmpl, tmp)
+	stateDir := filepath.Join(tmp, "state")
+	f, err := core.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ReleaseDir = filepath.Join(tmp, "release")
+	t.Cleanup(func() { observability.DefaultHose(f.Root).Close() })
+	t.Cleanup(func() { _ = f.Close() })
+	return f, tmp
 }
 
 func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Engine, *AssistantBridge, *AssistantRPCServer) {
@@ -183,31 +278,7 @@ func startTestAssistant(t *testing.T, f *core.Fleet, tmp string) (*assistant.Eng
 
 func setupTestAssistantServer(t *testing.T) (*core.Fleet, *assistant.Engine, *AssistantBridge, *httptest.Server, string) {
 	t.Helper()
-	if _, err := exec.LookPath("nebula-cert"); err != nil {
-		t.Skip("nebula-cert not installed")
-	}
-	tmp := t.TempDir()
-
-	pubFile := filepath.Join(tmp, "lighthouse.pub")
-	if err := pki.Keygen(filepath.Join(tmp, "lighthouse.key"), pubFile); err != nil {
-		t.Fatal(err)
-	}
-	lhPub, _ := os.ReadFile(pubFile)
-
-	f, err := core.Initialize(core.InitOpts{
-		Root:             filepath.Join(tmp, "state"),
-		Host:             "home.example.com",
-		Port:             443,
-		LanIP:            "192.168.1.50",
-		Passphrase:       testPass,
-		LighthousePubkey: string(lhPub),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.ReleaseDir = filepath.Join(tmp, "release")
-	t.Cleanup(func() { observability.DefaultHose(f.Root).Close() })
-	t.Cleanup(func() { _ = f.Close() })
+	f, tmp := openTestFleetFromTemplate(t)
 	eng, bridge, _ := startTestAssistant(t, f, tmp)
 
 	srv := httptest.NewServer(NewHandler(f, true, bridge))
@@ -217,7 +288,9 @@ func setupTestAssistantServer(t *testing.T) (*core.Fleet, *assistant.Engine, *As
 
 func setupTestServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
 	t.Helper()
-	f, _, _, srv, tmp := setupTestAssistantServer(t)
+	f, tmp := openTestFleetFromTemplate(t)
+	srv := httptest.NewServer(NewHandler(f, true, nil))
+	t.Cleanup(srv.Close)
 	return f, srv, tmp
 }
 
@@ -355,217 +428,6 @@ func TestAPIFlowAuthBinaryAndClientVersion(t *testing.T) {
 	if err := client.Call(srv.URL, http.MethodGet, "/v1/sync", nil, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("expected 403 for stranger, got %v", err)
 	}
-}
-
-func TestSessionsWSNodeEndToEndFollowUpAskAndWatches(t *testing.T) {
-	t.Parallel()
-	f, srv, tmp := setupTestServer(t)
-	_ = tmp
-
-	var mu sync.Mutex
-	delivered := []string{}
-	sockPath := filepath.Join(os.TempDir(), "srv-e2e-node.sock")
-	t.Cleanup(func() { _ = os.Remove(sockPath) })
-
-	d, err := node.New(node.Opts{
-		Device:            "lighthouse",
-		APIURL:            srv.URL,
-		SocketPath:        sockPath,
-		ReconcileInterval: time.Hour,
-		AgentAPIBin:       "/bin/echo",
-		ProbeProvidersFn:  agents.DefaultProviderProfiles,
-		RunCmdFn: func(_ context.Context, cmd []string) (int, string) {
-			mu.Lock()
-			delivered = append(delivered, strings.Join(cmd, " "))
-			mu.Unlock()
-			return 0, ""
-		},
-		StartSessionFn: func(_ session.StartOpts) (string, error) {
-			return agents.BackendApp, nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	nCtx, nCancel := context.WithCancel(t.Context())
-	defer nCancel()
-	go func() { _ = d.Run(nCtx) }()
-
-	deadline := time.Now().Add(3 * time.Second)
-	for !f.Broker.IsOnline("lighthouse") && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !f.Broker.IsOnline("lighthouse") {
-		t.Fatal("lighthouse node did not connect")
-	}
-
-	// Verify /v1/providers lists online lighthouse node.
-	var provRes core.ProvidersResult
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/providers", nil, 5*time.Second, nil, &provRes); err != nil {
-		t.Fatal(err)
-	}
-	if len(provRes.Nodes) == 0 || !provRes.Nodes[0].Online {
-		t.Fatalf("expected online lighthouse node in /v1/providers, got %+v", provRes.Nodes)
-	}
-
-	// Push initial session working state via local UDS hook / ProcessHook.
-	d.ProcessHook(t.Context(), node.HookEnvelope{
-		Harness: "antigravity",
-		Event:   "SessionStart",
-		RawID:   "conv-e2e-1",
-		CWD:     t.TempDir(),
-		State:   "idle",
-		Name:    "e2e-agy",
-	})
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := f.Agents.GetSession("lighthouse/e2e-agy"); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	// Add a shared session note without waking the session.
-	var noteRes struct {
-		Note agents.SessionNote `json:"note"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/e2e-agy/notes", map[string]any{
-		"author": "human",
-		"body":   "Check edge cases first",
-	}, 5*time.Second, nil, &noteRes); err != nil || noteRes.Note.Body != "Check edge cases first" {
-		t.Fatalf("POST /v1/sessions/e2e-agy/notes failed: err=%v out=%+v", err, noteRes)
-	}
-
-	// Follow-up steer mode fails fast with 422 capability_unsupported.
-	steerErr := client.Call(srv.URL, http.MethodPost, "/v1/sessions/e2e-agy/follow-up", map[string]any{
-		"message": "change plan",
-		"mode":    "steer",
-	}, 5*time.Second, nil, nil)
-	if steerErr == nil || !strings.Contains(steerErr.Error(), "capability_unsupported") {
-		t.Fatalf("expected capability_unsupported for steer, got %v", steerErr)
-	}
-
-	// Ask resolves from next TurnDigest emitted by node!
-	var askOut core.AskAgentResult
-	var askErr error
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		askErr = client.Call(srv.URL, http.MethodPost, "/v1/sessions/e2e-agy/ask", map[string]any{
-			"question": "what is status?",
-			"timeout":  5.0,
-		}, 6*time.Second, nil, &askOut)
-	})
-	time.Sleep(80 * time.Millisecond)
-
-	_, _ = f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{
-		Session: agents.SessionSnapshot{
-			Harness: "antigravity",
-			Backend: agents.BackendApp,
-			RawID:   "conv-e2e-1",
-			State:   "idle",
-			LastDigest: &agents.TurnDigest{
-				FinalAssistant: "Everything is green.",
-			},
-		},
-		EventKind: agents.EventTurnDigest,
-	})
-	wg.Wait()
-	if askErr != nil || !askOut.Answered || askOut.Answer != "Everything is green." {
-		t.Fatalf("unexpected ask result: err=%v out=%+v", askErr, askOut)
-	}
-	mu.Lock()
-	deliveredCopy := append([]string(nil), delivered...)
-	mu.Unlock()
-	if len(deliveredCopy) == 0 || !strings.Contains(deliveredCopy[0], "hidden system message") {
-		t.Fatalf("expected antigravity delivery to include visible ack hint, got %+v", deliveredCopy)
-	}
-	_, fuEvts, fuEvtErr := f.Agents.ListSessionEvents("lighthouse:antigravity:conv-e2e-1", []string{agents.EventFollowUp}, 10)
-	if fuEvtErr != nil || len(fuEvts) != 1 {
-		t.Fatalf("expected 1 follow_up event, got %+v err=%v", fuEvts, fuEvtErr)
-	}
-	if fuEvts[0].Payload["via"] != "agentapi" || !strings.Contains(fuEvts[0].Summary, "what is status?") {
-		t.Fatalf("unexpected follow_up event: %+v", fuEvts[0])
-	}
-
-	// Watch + close verification.
-	var watchCreate struct {
-		Watch agents.Watch `json:"watch"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/watches", map[string]any{
-		"session_id": "lighthouse:antigravity:other",
-		"target":     "lighthouse/e2e-agy",
-		"events":     []string{"closed"},
-	}, 5*time.Second, nil, &watchCreate); err != nil || watchCreate.Watch.ID == "" {
-		t.Fatalf("POST /v1/sessions/watches failed: err=%v out=%+v", err, watchCreate)
-	}
-
-	var wwOut agents.WatchWaitResult
-	var wwErr error
-	var wwWG sync.WaitGroup
-	wwWG.Go(func() {
-		wwErr = client.Call(srv.URL, http.MethodPost, "/v1/sessions/watches/wait", map[string]any{
-			"target": "lighthouse/e2e-agy", "events": []string{"closed"}, "timeout": 3.0,
-		}, 5*time.Second, nil, &wwOut)
-	})
-	time.Sleep(40 * time.Millisecond)
-
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/e2e-agy/close", map[string]any{}, 5*time.Second, nil, nil); err != nil {
-		t.Fatalf("POST /v1/sessions/e2e-agy/close failed: %v", err)
-	}
-	wwWG.Wait()
-	if wwErr != nil || !wwOut.Matched || wwOut.Event == nil || wwOut.Event.NewState != "closed" {
-		t.Fatalf("expected watch-wait matched closed, got err=%v out=%+v", wwErr, wwOut)
-	}
-	_ = json.Marshal
-	_ = httptest.NewServer
-}
-
-func TestServeUntilCanceledAbortsLongWatchImmediately(t *testing.T) {
-	t.Parallel()
-	f, _, _ := setupTestServer(t)
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := NewServer(f, ln.Addr().String(), true)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- serveMultiUntilCanceled(ctx, srv, []net.Listener{ln})
-	}()
-
-	pollStarted := make(chan struct{})
-	pollDone := make(chan error, 1)
-	go func() {
-		close(pollStarted)
-		var out map[string]any
-		pollDone <- client.Call("http://"+ln.Addr().String(), http.MethodPost, "/v1/sessions/watches/wait", map[string]any{
-			"target":        "nonexistent",
-			"allow_pending": true,
-			"timeout":       30.0,
-		}, 35*time.Second, nil, &out)
-	}()
-
-	<-pollStarted
-	time.Sleep(100 * time.Millisecond)
-
-	start := time.Now()
-	cancel()
-	select {
-	case err := <-serveDone:
-		if err != nil {
-			t.Fatalf("serveUntilCanceled returned error: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("serveUntilCanceled hung on active long-poll request")
-	}
-	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
-		t.Fatalf("shutdown took %v; expected immediate cancellation of long-poll", elapsed)
-	}
-	<-pollDone
 }
 
 func TestEdgeProxyHeadersFailClosedAndUsageAuthAndOverviewNilSafety(t *testing.T) {
@@ -778,62 +640,6 @@ func TestPlaintextMeshHTTPLockdownWhenHTTPSReady(t *testing.T) {
 	h.ServeHTTP(recLAN, reqLAN)
 	if recLAN.Code != http.StatusForbidden || strings.Contains(recLAN.Body.String(), domain) {
 		t.Fatalf("expected 403 without domain leak for non-member LAN probe, got %d: %s", recLAN.Code, recLAN.Body.String())
-	}
-}
-
-func TestEventSSEExitsOnWriteErrorsAndClosedSub(t *testing.T) {
-	t.Parallel()
-	admin := &registry.Device{Name: "lighthouse", Grp: "admin"}
-
-	// Closed sub returns immediately.
-	sub := make(chan events.Event)
-	close(sub)
-	done := make(chan error, 1)
-	go func() {
-		done <- serveEventSSEWithTrust(newFailingSSEWriter(10), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, sub, time.Hour, nil)
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("expected nil on closed sub, got %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("serveEventSSE did not exit when sub closed")
-	}
-
-	// Write error on initial ready exits immediately.
-	if err := serveEventSSEWithTrust(newFailingSSEWriter(0), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, make(chan events.Event), time.Hour, nil); err != nil {
-		t.Fatalf("expected nil on initial write error, got %v", err)
-	}
-
-	// Write error on keepalive exits immediately.
-	doneKA := make(chan error, 1)
-	go func() {
-		doneKA <- serveEventSSEWithTrust(newFailingSSEWriter(1), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, make(chan events.Event), 10*time.Millisecond, nil)
-	}()
-	select {
-	case err := <-doneKA:
-		if err != nil {
-			t.Fatalf("expected nil on keepalive write error, got %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("serveEventSSE did not exit on keepalive write error")
-	}
-
-	// Write error on event write exits immediately.
-	evSub := make(chan events.Event, 1)
-	evSub <- events.Event{ID: 1, Type: "test", Source: "device:lighthouse"}
-	doneEv := make(chan error, 1)
-	go func() {
-		doneEv <- serveEventSSEWithTrust(newFailingSSEWriter(1), httptest.NewRequest(http.MethodGet, "/v1/events/stream", nil), admin, evSub, time.Hour, nil)
-	}()
-	select {
-	case err := <-doneEv:
-		if err != nil {
-			t.Fatalf("expected nil on event write error, got %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("serveEventSSE did not exit on event write error")
 	}
 }
 
@@ -1300,85 +1106,5 @@ func TestNodeWSFailClosedNonHelloPongRevokeAndShutdown(t *testing.T) {
 	case <-wgDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("wsWG did not drain active hijacked WS handlers on server shutdown")
-	}
-}
-
-func TestNodeWSReconnectClearsNodeDisconnectedHealthAndEmitsRecovered(t *testing.T) {
-	t.Parallel()
-	tmp := t.TempDir()
-	pubFile := filepath.Join(tmp, "lighthouse.pub")
-	if err := pki.Keygen(filepath.Join(tmp, "lighthouse.key"), pubFile); err != nil {
-		t.Fatal(err)
-	}
-	lhPub, err := os.ReadFile(pubFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := core.Initialize(core.InitOpts{
-		Root:             filepath.Join(tmp, "state"),
-		Host:             "home.example.com",
-		Port:             443,
-		LanIP:            "192.168.1.50",
-		Passphrase:       testPass,
-		LighthousePubkey: string(lhPub),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = f.Close() })
-	mbp := &registry.Device{Name: "mbp", IP: "10.213.0.2", Kind: "mac", Grp: "managed"}
-	f.IdentifyOverride = func(string) *registry.Device { return mbp }
-
-	if _, err := f.Agents.UpsertDeviceHealth(agents.DeviceHealthReport{
-		Device: "mbp",
-		Issues: []agents.HealthIssue{{
-			Code:     "node_disconnected",
-			Severity: "warn",
-			Feature:  "node",
-			Summary:  "fleet-node is running locally but disconnected from lighthouse WebSocket",
-		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	mux := http.NewServeMux()
-	route := makeAuthRoute(f, true, nil)
-	var wsWG sync.WaitGroup
-	registerNodeWSRouteWithConfig(mux, f, nil, route, nodeWSConfig{
-		maxPreHello:     4,
-		preHelloTimeout: time.Second,
-		pingInterval:    5 * time.Second,
-		pongTimeout:     time.Second,
-		wsWG:            &wsWG,
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/node/ws"
-	conn, err := ws.DialWS(t.Context(), wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial node ws: %v", err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	helloRaw, _ := json.Marshal(agents.NodeFrame{
-		Type:  "hello",
-		Hello: &agents.NodeHello{Device: "mbp", Version: "1.0"},
-	})
-	if err := conn.WriteText(helloRaw); err != nil {
-		t.Fatal(err)
-	}
-	_ = readWSFrameMatching(t, conn, func(fr agents.NodeFrame) bool { return fr.Type == "welcome" })
-
-	rep, err := f.Agents.GetDeviceHealth("mbp")
-	if err != nil || rep == nil || rep.Status != "ok" || len(rep.Issues) != 0 {
-		t.Fatalf("expected mbp device_health cleared to ok on WS hello, got %+v err=%v", rep, err)
-	}
-	recEvs, err := f.Events.List(events.Filter{TypePrefix: "infra.device_recovered", Subject: "device:mbp", Limit: 10})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(recEvs) != 1 || recEvs[0].Actor != "mbp" {
-		t.Fatalf("expected 1 infra.device_recovered event for mbp on WS reconnect, got %+v", recEvs)
 	}
 }

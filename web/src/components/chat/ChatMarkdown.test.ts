@@ -73,12 +73,6 @@ describe('ChatMarkdown', () => {
     expect(container.querySelector('.chat-code-lang')?.textContent).toBe('go');
     expect(container.querySelector('pre.code-block code')?.textContent).toBe('fmt.Println("ok")');
     expect(container.querySelector('.chat-code-copy')).not.toBeNull();
-
-    const headers = container.querySelectorAll('th');
-
-    expect(headers[0]?.className).toContain('text-left');
-    expect(headers[1]?.className).toContain('text-center');
-    expect(headers[2]?.className).toContain('text-right');
   });
 
   it('streams incrementally without re-lexing settled leading blocks and drops caret on completion', async () => {

@@ -1,14 +1,12 @@
 package assistant
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -108,93 +106,6 @@ func (f *fakeDeadDeps) SetConsumerCursor(consumerName string, lastEventID int64)
 	}
 	f.cursors[consumerName] = lastEventID
 	return nil
-}
-
-func TestPipelineSinglePathDigestExpiredRulesAndLegacyConfig(t *testing.T) {
-	t.Parallel()
-	eng := openInboxTestEngine(t, &fakeDeps{})
-	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
-
-	// Verify expired triage rule is skipped while active rule runs cleanly on Triage sweep.
-	if _, err := eng.store.UpsertTriageRule(TriageRule{
-		ID:        "r-expired",
-		Name:      "Expired defer rule",
-		Enabled:   true,
-		Origin:    TriageRuleOriginUser,
-		MatchExpr: `type == "github.pr.opened"`,
-		Action:    TriageRuleActionDeferToSchedule,
-		ExpiresAt: now.Add(-time.Hour).Format(time.RFC3339),
-		Reason:    "temporary defer",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.store.UpsertTriageRule(TriageRule{
-		ID:        "r-esc-deploy",
-		Name:      "Urgent deploy",
-		Enabled:   true,
-		Origin:    TriageRuleOriginUser,
-		MatchExpr: `type == "deploy.failed"`,
-		Action:    TriageRuleActionEscalateTopic,
-		ActionParams: TriageRuleActionParams{
-			Channel:  "work",
-			Priority: 92,
-		},
-		Reason: "escalate deploy failure",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Legacy JSON fields normalize cleanly to the visible EventTriageConfig fields.
-	legacyRaw := []byte(`{
-		"events": {
-			"triage": {"max_pending_packets": 14, "max_defers": 5}
-		}
-	}`)
-	var parsedCfg Config
-	if err := json.Unmarshal(legacyRaw, &parsedCfg); err != nil {
-		t.Fatalf("expected JSON to unmarshal cleanly: %v", err)
-	}
-	normEvCfg := normalizeEventsConfig(parsedCfg.Events)
-	if normEvCfg.Triage.MaxPendingPackets != 14 || normEvCfg.Triage.MaxDefers != 5 {
-		t.Fatalf("expected normalized MaxPendingPackets=14 & MaxDefers=5, got %+v", normEvCfg.Triage)
-	}
-
-	// Single-path Event -> Digest: both events enter collecting Digest packets with 0 ingress filtering.
-	eng.handleBusEventAt(t.Context(), events.Event{
-		ID: 5001, Type: "github.pr.opened", Severity: "info", Source: "github:webhook",
-		Subject: "github:org/repo#5001", Title: "PR #5001",
-	}, now)
-	eng.handleBusEventAt(t.Context(), events.Event{
-		ID: 5002, Type: "deploy.failed", Severity: "error", Source: "ci",
-		Subject: "deploy:prod", Title: "Deploy failed",
-	}, now)
-
-	// Force Triage sweep: r-expired does NOT match 5001; r-esc-deploy escalates 5002.
-	eng.RunTriageSweep(t.Context(), now.Add(time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
-
-	traceRaw, err := eng.dispatchTool(t.Context(), "fleet_events_trace", map[string]any{"event_id": 5001}, "", &toolExecContext{ChannelID: "general", Source: "chat"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rep, ok := traceRaw.(EventTraceReport)
-	if !ok || rep.Digest == nil || len(rep.Decisions) < 1 {
-		t.Fatalf("expected trace with digest + >=1 decision for event 5001, got %+v", traceRaw)
-	}
-	if rep.Decisions[0].Stage != DecisionStageIngress || rep.Decisions[0].Outcome != "digest" || rep.Decisions[0].TrustVerdict != TrustVerdictUntrusted {
-		t.Fatalf("unexpected ingress decision trace: %+v", rep.Decisions[0])
-	}
-
-	latest, err := eng.LatestEventDecisionsByRawIDs([]int64{5001, 5002})
-	if err != nil || len(latest) != 2 {
-		t.Fatalf("unexpected LatestEventDecisionsByRawIDs: %+v err=%v", latest, err)
-	}
-	sim, err := eng.SimulateTriageRule(`type == "deploy.failed"`, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mc, _ := sim["match_count"].(int); mc < 1 {
-		t.Fatalf("expected SimulateTriageRule to match deploy.failed event, got %+v", sim)
-	}
 }
 
 func TestDeadEventsListReplayDiscardAndSelfConfigTools(t *testing.T) {

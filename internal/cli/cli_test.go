@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
-	"flag"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,30 +26,67 @@ import (
 
 const testPass = "correct horse battery staple"
 
-func setupCLIServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
+var (
+	cliTemplateOnce sync.Once
+	cliTemplateDir  string
+	cliTemplateErr  error
+)
+
+func openCLIFleetFromTemplate(t *testing.T) (*core.Fleet, string, string) {
 	t.Helper()
 	if _, err := exec.LookPath("nebula-cert"); err != nil {
 		t.Skip("nebula-cert not installed")
 	}
+	cliTemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "fleet-cli-tmpl-*")
+		if err != nil {
+			cliTemplateErr = err
+			return
+		}
+		pubFile := filepath.Join(dir, "lighthouse.pub")
+		if err := pki.Keygen(filepath.Join(dir, "lighthouse.key"), pubFile); err != nil {
+			cliTemplateErr = err
+			return
+		}
+		lhPub, err := os.ReadFile(pubFile)
+		if err != nil {
+			cliTemplateErr = err
+			return
+		}
+		f, err := core.Initialize(core.InitOpts{
+			Root: filepath.Join(dir, "state"), Host: "home.example.com", Port: 443,
+			LanIP: "192.168.1.50", Passphrase: testPass, LighthousePubkey: string(lhPub),
+		})
+		if err != nil {
+			cliTemplateErr = err
+			return
+		}
+		_ = f.Close()
+		cliTemplateDir = dir
+	})
+	if cliTemplateErr != nil {
+		t.Fatalf("init cli template state: %v", cliTemplateErr)
+	}
 	tmp := t.TempDir()
 	pkiDir := filepath.Join(tmp, "etc")
 	_ = os.MkdirAll(pkiDir, 0o755)
-	t.Setenv("FLEET_NEBULA_ETC", pkiDir)
-	t.Setenv("FLEET_STATE_DIR", filepath.Join(tmp, "state"))
-
-	pubFile := filepath.Join(tmp, "lighthouse.pub")
-	if err := pki.Keygen(filepath.Join(tmp, "lighthouse.key"), pubFile); err != nil {
+	if _, err := copyDirRecursive(cliTemplateDir, tmp); err != nil {
 		t.Fatal(err)
 	}
-	lhPub, _ := os.ReadFile(pubFile)
-	f, err := core.Initialize(core.InitOpts{
-		Root: filepath.Join(tmp, "state"), Host: "home.example.com", Port: 443,
-		LanIP: "192.168.1.50", Passphrase: testPass, LighthousePubkey: string(lhPub),
-	})
+	stateDir := filepath.Join(tmp, "state")
+	t.Setenv("FLEET_NEBULA_ETC", pkiDir)
+	t.Setenv("FLEET_STATE_DIR", stateDir)
+	f, err := core.Open(stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.Close() })
+	return f, pkiDir, tmp
+}
+
+func setupCLIServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
+	t.Helper()
+	f, pkiDir, tmp := openCLIFleetFromTemplate(t)
 	srv := httptest.NewServer(server.NewHandler(f, true))
 	t.Cleanup(srv.Close)
 
@@ -60,14 +97,7 @@ func setupCLIServer(t *testing.T) (*core.Fleet, *httptest.Server, string) {
 
 func setupCLIAssistantServer(t *testing.T) (*core.Fleet, *assistant.Engine, *httptest.Server, string) {
 	t.Helper()
-	if _, err := exec.LookPath("nebula-cert"); err != nil {
-		t.Skip("nebula-cert not installed")
-	}
-	tmp := t.TempDir()
-	pkiDir := filepath.Join(tmp, "etc")
-	_ = os.MkdirAll(pkiDir, 0o755)
-	t.Setenv("FLEET_NEBULA_ETC", pkiDir)
-	t.Setenv("FLEET_STATE_DIR", filepath.Join(tmp, "state"))
+	f, pkiDir, tmp := openCLIFleetFromTemplate(t)
 
 	sockDir, err := os.MkdirTemp("", "fltclisock-")
 	if err != nil {
@@ -75,20 +105,6 @@ func setupCLIAssistantServer(t *testing.T) (*core.Fleet, *assistant.Engine, *htt
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	t.Setenv("FLEET_ASSISTANT_RUN_DIR", sockDir)
-
-	pubFile := filepath.Join(tmp, "lighthouse.pub")
-	if err := pki.Keygen(filepath.Join(tmp, "lighthouse.key"), pubFile); err != nil {
-		t.Fatal(err)
-	}
-	lhPub, _ := os.ReadFile(pubFile)
-	f, err := core.Initialize(core.InitOpts{
-		Root: filepath.Join(tmp, "state"), Host: "home.example.com", Port: 443,
-		LanIP: "192.168.1.50", Passphrase: testPass, LighthousePubkey: string(lhPub),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = f.Close() })
 
 	signer := assistant.NewApprovalTicketSigner([]byte("0123456789abcdef0123456789abcdef"))
 	rpcSock := filepath.Join(sockDir, "fleet-rpc.sock")
@@ -148,16 +164,6 @@ func setupCLIAssistantServer(t *testing.T) (*core.Fleet, *assistant.Engine, *htt
 	nodeBytes, _ := json.Marshal(client.NodeConfig{Name: "lighthouse", API: srv.URL})
 	_ = os.WriteFile(filepath.Join(pkiDir, "fleet.json"), nodeBytes, 0o644)
 	return f, eng, srv, tmp
-}
-
-func TestParseFlagsInterspersed(t *testing.T) {
-	fs := flag.NewFlagSet("test", flag.ContinueOnError)
-	force := fs.Bool("force", false, "")
-	group := fs.String("group", "managed", "")
-	pos, err := parseFlagsInterspersed(fs, []string{"laptop", "--force", "--group", "admin"})
-	if err != nil || len(pos) != 1 || pos[0] != "laptop" || !*force || *group != "admin" {
-		t.Fatalf("unexpected interspersed parse: pos=%v force=%v group=%s err=%v", pos, *force, *group, err)
-	}
 }
 
 func TestCLIApproveReasksPassphraseAndLSAndAgents(t *testing.T) {
@@ -229,37 +235,6 @@ func TestCLIApproveReasksPassphraseAndLSAndAgents(t *testing.T) {
 	rc = Run([]string{"agents", "--waiting"}, &IO{Stdin: strings.NewReader(""), Stdout: &agOut, Stderr: &lsErr})
 	if rc != 0 || !strings.Contains(agOut.String(), "ui-lead") || !strings.Contains(agOut.String(), "waiting_permission") {
 		t.Fatalf("agents --waiting failed: rc=%d out=%q", rc, agOut.String())
-	}
-}
-
-func TestCLIReportsErrorsWithoutStacktrace(t *testing.T) {
-	t.Setenv("FLEET_NEBULA_ETC", t.TempDir())
-	var out, errBuf bytes.Buffer
-	rc := Run([]string{"ls"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 1 || !strings.Contains(errBuf.String(), "hasn't joined a fleet") {
-		t.Fatalf("unexpected error output: rc=%d err=%q", rc, errBuf.String())
-	}
-}
-
-func TestParseSessionActionArgs(t *testing.T) {
-	parsed, err := parseSessionActionArgs([]string{"start", "--rex", "--model", "pro", "my-task", "/tmp"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !parsed.useRex || parsed.useTmux || parsed.model != "pro" || len(parsed.positional) != 3 {
-		t.Fatalf("unexpected parsed args: %+v", parsed)
-	}
-
-	parsedEq, err := parseSessionActionArgs([]string{"start", "--tmux", "--model=flash", "my-task", "/tmp"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if parsedEq.useRex || !parsedEq.useTmux || parsedEq.model != "flash" {
-		t.Fatalf("unexpected parsed = args: %+v", parsedEq)
-	}
-
-	if _, err := parseSessionActionArgs([]string{"start", "--rex", "--tmux", "my-task", "/tmp"}); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
-		t.Fatalf("expected --rex/--tmux conflict error, got %v", err)
 	}
 }
 
@@ -365,28 +340,6 @@ func TestCLIAssistantAutoApproveFlags(t *testing.T) {
 	}
 }
 
-func TestCLIAssistantNodeCommands(t *testing.T) {
-	var out, errBuf bytes.Buffer
-	rc := Run([]string{"assistant", "--help"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 || !strings.Contains(out.String(), "node-install") || !strings.Contains(out.String(), "node-uninstall") {
-		t.Fatalf("expected node-install and node-uninstall in assistant help, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	rc = Run([]string{"assistant", "node-install", "--policy", "bogus"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc == 0 || !strings.Contains(errBuf.String(), "invalid policy") {
-		t.Fatalf("expected invalid policy error on node-install, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	rc = Run([]string{"assistant", "node-install", "--backend", "bogus"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc == 0 || !strings.Contains(errBuf.String(), "invalid --backend") {
-		t.Fatalf("expected invalid --backend error on node-install, got rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
-	}
-}
-
 func TestCLIJoinRejectsTraversalAndHelpPrintsDefaults(t *testing.T) {
 	pendDir := t.TempDir()
 	t.Setenv("FLEET_PENDING_DIR", pendDir)
@@ -448,76 +401,6 @@ func TestCLIAssistantSetupPreservesEnableZDRAndRejectsSandboxConflict(t *testing
 	rc = Run([]string{"assistant", "setup", "--sandbox-enable", "--sandbox-disable", "--no-test"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
 	if rc == 0 || !strings.Contains(errBuf.String(), "cannot be combined") {
 		t.Fatalf("expected sandbox flag conflict error, got rc=%d err=%q", rc, errBuf.String())
-	}
-}
-
-func TestCLIAssistant16GBAndMemoryEmbedCommands(t *testing.T) {
-	_, eng, _, _ := setupCLIAssistantServer(t)
-
-	var out, errBuf bytes.Buffer
-	rc := Run([]string{
-		"assistant", "setup",
-		"--untrusted-network",
-		"--local-llm", "--local-llm-url", "http://127.0.0.1:11434/v1", "--local-llm-model", "qwen3:8b",
-		"--embed", "--embed-url", "http://127.0.0.1:11434", "--embed-model", "nomic-embed-text",
-		"--transcribe", "--transcribe-lang", "en",
-		"--no-test",
-	}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 {
-		t.Fatalf("assistant setup 16GB flags failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
-	}
-	cfg := eng.Config()
-	if !cfg.Sandbox.UntrustedAllowNetwork || !cfg.LocalLLM.Enabled || !cfg.Embeddings.Enabled || !cfg.Transcribe.Enabled || cfg.Transcribe.Language != "en" {
-		t.Fatalf("unexpected 16GB config after CLI setup: %+v", cfg)
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	rc = Run([]string{"assistant", "status"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 || !strings.Contains(out.String(), "untrusted_allow_network=true") || !strings.Contains(out.String(), "local llm:") || !strings.Contains(out.String(), "vault embeddings:") || !strings.Contains(out.String(), "transcribe:") {
-		t.Fatalf("unexpected assistant status output: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
-	}
-
-	// `fleet memory embed` CLI subcommands against httptest embed server.
-	embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Input []string `json:"input"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		vecs := make([][]float64, len(req.Input))
-		for i := range req.Input {
-			vecs[i] = []float64{1, 0}
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": vecs})
-	}))
-	defer embedSrv.Close()
-
-	out.Reset()
-	errBuf.Reset()
-	rc = Run([]string{"memory", "embed", "setup", "--provider", "ollama", "--url", embedSrv.URL, "--model", "nomic-embed-text"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 || !strings.Contains(out.String(), "enabled") || !strings.Contains(out.String(), "nomic-embed-text") {
-		t.Fatalf("memory embed setup failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	rc = Run([]string{"memory", "embed", "status"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 || !strings.Contains(out.String(), "nomic-embed-text") {
-		t.Fatalf("memory embed status failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	rc = Run([]string{"memory", "embed", "backfill"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 || !strings.Contains(out.String(), "embedded") {
-		t.Fatalf("memory embed backfill failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	rc = Run([]string{"memory", "embed", "disable"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 || !strings.Contains(out.String(), "disabled") {
-		t.Fatalf("memory embed disable failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
 }
 

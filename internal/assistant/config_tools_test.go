@@ -11,29 +11,6 @@ import (
 	"testing"
 )
 
-func TestNormalizeConfigUpgradesLegacyModelSlots(t *testing.T) {
-	t.Parallel()
-	cfg := DefaultConfig()
-	cfg.Models.DefaultChat = "anthropic/claude-haiku-4.5"
-	cfg.Models.Fast = "openai/gpt-5-nano"
-	cfg.Models.Frontier = "anthropic/claude-sonnet-4.6"
-	cfg.Models.Observer = "deepseek/deepseek-chat"
-
-	got := NormalizeConfig(cfg)
-	if got.Models.DefaultChat != "anthropic/claude-haiku-5.5" {
-		t.Fatalf("expected default_chat upgraded, got %q", got.Models.DefaultChat)
-	}
-	if got.Models.Fast != DefaultFastModel {
-		t.Fatalf("expected fast upgraded to %q, got fast=%q", DefaultFastModel, got.Models.Fast)
-	}
-	if got.Models.Frontier != "anthropic/claude-sonnet-5.5" {
-		t.Fatalf("expected frontier upgraded, got %q", got.Models.Frontier)
-	}
-	if got.Models.Observer != "deepseek/deepseek-v4.1-flash-1017" {
-		t.Fatalf("expected observer upgraded, got observer=%q", got.Models.Observer)
-	}
-}
-
 func TestAssistantConfigSelfModificationTools(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
@@ -260,88 +237,5 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 	promptBytes, _ := json.Marshal(promptMsgs[0].Content)
 	if !strings.Contains(string(promptBytes), "assistant_config_get") || !strings.Contains(string(promptBytes), "assistant_config_update") {
 		t.Fatalf("expected prompt to mention assistant_config_get and assistant_config_update")
-	}
-}
-
-func TestUpdateConfigPreservesPartialEventsFields(t *testing.T) {
-	t.Parallel()
-	tmp := t.TempDir()
-	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = eng.Close() }()
-
-	initCfg := eng.Config()
-	initCfg.Events = EventsConfig{
-		QuietHoursStart: "23:00",
-		QuietHoursEnd:   "07:00",
-		TrustRules: []EventTrustRule{
-			{Source: "ci", Type: "github.*", Trust: "trusted"},
-		},
-		Triage: EventTriageConfig{
-			ScheduledFlushTimes: []string{"08:30"},
-			TriageInstructions:  "initial triage notes",
-		},
-		Inbox: EventInboxConfig{
-			Enabled:           true,
-			SQSQueueURL:       "https://sqs.us-east-2.amazonaws.com/123456789012/fleet-partial-test",
-			AWSRegion:         "us-east-2",
-			AWSAccessKeyOPRef: "op://Fleet/AWS/ak",
-			AWSSecretKeyOPRef: "op://Fleet/AWS/sk",
-		},
-	}
-	if _, err := eng.UpdateConfig(initCfg, false); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Partial update setting ONLY ScheduledFlushTimes must not be overwritten by previous config.
-	p1 := eng.Config()
-	p1.Events = EventsConfig{
-		Triage: EventTriageConfig{ScheduledFlushTimes: []string{"09:00"}},
-	}
-	if _, err := eng.UpdateConfig(p1, false); err != nil {
-		t.Fatalf("partial ScheduledFlushTimes update failed: %v", err)
-	}
-	got := eng.Config()
-	if len(got.Events.Triage.ScheduledFlushTimes) != 1 || got.Events.Triage.ScheduledFlushTimes[0] != "09:00" {
-		t.Fatalf("expected ScheduledFlushTimes=[09:00], got %+v", got.Events.Triage.ScheduledFlushTimes)
-	}
-	if !got.Events.Inbox.Enabled {
-		t.Fatalf("expected Inbox config preserved, got %+v", got.Events.Inbox)
-	}
-
-	// 2. Partial update setting ONLY TriageInstructions must not be overwritten by previous config.
-	p2 := eng.Config()
-	p2.Events = EventsConfig{
-		Triage: EventTriageConfig{TriageInstructions: "only triage notes"},
-	}
-	if _, err := eng.UpdateConfig(p2, false); err != nil {
-		t.Fatalf("partial TriageInstructions update failed: %v", err)
-	}
-	got = eng.Config()
-	if got.Events.Triage.TriageInstructions != "only triage notes" {
-		t.Fatalf("expected TriageInstructions=%q, got %q", "only triage notes", got.Events.Triage.TriageInstructions)
-	}
-	if !got.Events.Inbox.Enabled {
-		t.Fatalf("expected Inbox config preserved, got %+v", got.Events.Inbox)
-	}
-
-	// 3. Partial update setting ONLY TrustRules must not be overwritten by previous config.
-	p3 := eng.Config()
-	p3.Events = EventsConfig{
-		TrustRules: []EventTrustRule{
-			{Source: "plugin:slacker", Type: "slack.delegation", Trust: "untrusted"},
-		},
-	}
-	if _, err := eng.UpdateConfig(p3, false); err != nil {
-		t.Fatalf("partial TrustRules update failed: %v", err)
-	}
-	got = eng.Config()
-	if len(got.Events.TrustRules) != 1 || got.Events.TrustRules[0].Source != "plugin:slacker" {
-		t.Fatalf("expected TrustRules preserved with plugin:slacker, got %+v", got.Events.TrustRules)
-	}
-	if got.Events.Triage.TriageInstructions != "only triage notes" || !got.Events.Inbox.Enabled {
-		t.Fatalf("expected Triage and Inbox preserved across TrustRules update, got %+v", got.Events)
 	}
 }

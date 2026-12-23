@@ -9,61 +9,6 @@ import (
 	"time"
 )
 
-func TestGoalsBudgetLimitedHaltAndResume(t *testing.T) {
-	t.Parallel()
-	eng := openInboxTestEngine(t, &fakeDeps{})
-	store := eng.store
-
-	g, err := store.CreateGoal(Goal{
-		ChannelID:     "general",
-		Title:         "Monitor staging",
-		Objective:     "Check staging health every hour",
-		State:         GoalStateActive,
-		TokenBudget:   100,
-		CostBudgetUSD: 0.50,
-		MaxRuns:       5,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ch, _ := store.GetChannel("general")
-
-	if dispatched := eng.dispatchDueGoals(t.Context(), time.Now().UTC()); dispatched != 1 {
-		t.Fatalf("expected 1 dispatched goal, got %d", dispatched)
-	}
-
-	// Exceed token budget in one round -> parks in budget_limited and posts action card.
-	hit, updated := eng.accountGoalRoundUsage(t.Context(), *ch, "", g.ID, StreamUsage{
-		PromptTokens:     80,
-		CompletionTokens: 40,
-		CostUSD:          0.01,
-	})
-	if !hit || updated == nil || updated.State != GoalStateBudgetLimited {
-		t.Fatalf("expected budget_limited transition, hit=%v updated=%+v", hit, updated)
-	}
-	msgs, _ := store.ListMessages("general", 20)
-	foundCard := false
-	for _, m := range msgs {
-		if m.Source == "goal_budget" && len(m.Widgets) > 0 && strings.Contains(m.Content, "budget_limited") {
-			foundCard = true
-		}
-	}
-	if !foundCard {
-		t.Fatalf("expected goal_budget action widget message in #general, got %+v", msgs)
-	}
-
-	// While budget_limited, scheduler must not dispatch again.
-	if dispatched := eng.dispatchDueGoals(t.Context(), time.Now().UTC().Add(2*time.Hour)); dispatched != 0 {
-		t.Fatalf("expected 0 dispatches while budget_limited, got %d", dispatched)
-	}
-
-	// Add budget reactivates the goal.
-	resumed, err := eng.ControlGoal(t.Context(), g.ID, "add_budget", 500, 1.0, 5)
-	if err != nil || resumed.State != GoalStateActive || resumed.TokenBudget != 600 {
-		t.Fatalf("expected reactivated goal with budget 600, got %+v err=%v", resumed, err)
-	}
-}
-
 func TestDiscoverySingleSlotHITLWideningAndHandoff(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})

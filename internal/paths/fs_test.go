@@ -10,6 +10,7 @@ import (
 )
 
 func TestEnsureDirAndWriteFileAtomic(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	target := filepath.Join(tmp, "nested", "dir", "config.txt")
 
@@ -56,6 +57,7 @@ func TestEnsureDirAndWriteFileAtomic(t *testing.T) {
 }
 
 func TestWriteFileAtomicConcurrent(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	target := filepath.Join(tmp, "concurrent.txt")
 
@@ -110,6 +112,7 @@ func TestEnvPortBounds(t *testing.T) {
 }
 
 func TestWriteFileAtomicAndEnsureDirRejectSymlinks(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	victim := filepath.Join(tmp, "victim.txt")
 	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {

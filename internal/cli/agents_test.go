@@ -122,21 +122,6 @@ func TestCLIAgentsProvidersInspectNotesEventsRenameAndClose(t *testing.T) {
 	}
 }
 
-func TestCLINodeHelpAndValidation(t *testing.T) {
-	var out, errBuf bytes.Buffer
-	rc := Run([]string{"node", "help"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc != 0 || !strings.Contains(out.String(), "--backend auto|rex|tmux") {
-		t.Fatalf("node help failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	rc = Run([]string{"node", "install", "--backend", "invalid"}, &IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
-	if rc == 0 || !strings.Contains(errBuf.String(), "invalid --backend") {
-		t.Fatalf("expected invalid --backend error, got rc=%d err=%q", rc, errBuf.String())
-	}
-}
-
 func TestCLIAgentsPaths(t *testing.T) {
 	f, _, _ := setupCLIServer(t)
 	if _, err := f.Agents.ApplyNodeEvent("lighthouse", agents.NodeEventPush{

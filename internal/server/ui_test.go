@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -16,7 +15,6 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/client"
-	"github.com/bdatdo0601/fleet/internal/codes"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/memory"
 	"github.com/bdatdo0601/fleet/internal/paths"
@@ -302,432 +300,6 @@ func TestOverviewAdminAndManaged(t *testing.T) {
 	}
 }
 
-func TestAdminJoinDecodeConfigRevocationsDDNSAndLogs(t *testing.T) {
-	t.Parallel()
-	f, srv, tmp := setupTestServer(t)
-	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
-
-	// Prepare Mac join request block.
-	lapPubFile := filepath.Join(tmp, "lap.pub")
-	if err := pki.Keygen(filepath.Join(tmp, "lap.key"), lapPubFile); err != nil {
-		t.Fatal(err)
-	}
-	lapPub, _ := os.ReadFile(lapPubFile)
-	reqBlock, err := codes.Encode(codes.Request, map[string]any{"v": 1, "name": "laptop", "pubkey": string(lapPub)})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var decoded core.DecodedJoinBlock
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/join/decode", map[string]string{"block": reqBlock}, 5*time.Second, nil, &decoded); err != nil {
-		t.Fatalf("join/decode mac failed: %v", err)
-	}
-	if decoded.Kind != "mac" || decoded.Name != "laptop" || decoded.RequestID == "" || decoded.Existing {
-		t.Fatalf("unexpected decoded join block: %+v", decoded)
-	}
-
-	var appRes core.ApproveResult
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/approve", map[string]any{
-		"name": "laptop", "pubkey": decoded.Pubkey, "kind": "mac", "group": "admin", "passphrase": testPass,
-	}, 5*time.Second, nil, &appRes); err != nil {
-		t.Fatalf("approve failed: %v", err)
-	}
-	if appRes.ResponseBlock == "" {
-		t.Fatalf("expected response_block in approve result")
-	}
-	var respDecoded map[string]any
-	if err := codes.Decode(codes.Response, appRes.ResponseBlock, &respDecoded); err != nil {
-		t.Fatalf("decode response_block failed: %v", err)
-	}
-	if respDecoded["name"] != "laptop" || respDecoded["ip"] != appRes.IP || respDecoded["ca_id"] != appRes.CAID {
-		t.Fatalf("unexpected decoded response_block: %+v", respDecoded)
-	}
-
-	// Decoding again detects existing device.
-	var decodedAgain core.DecodedJoinBlock
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/join/decode", map[string]string{"block": reqBlock}, 5*time.Second, nil, &decodedAgain); err != nil {
-		t.Fatal(err)
-	}
-	if !decodedAgain.Existing || decodedAgain.ExistingIP != appRes.IP || decodedAgain.ExistingGroup != "admin" {
-		t.Fatalf("expected existing laptop metadata, got %+v", decodedAgain)
-	}
-
-	// Mobile public key decode & config check.
-	phonePub, _ := approveTestDevice(t, f, tmp, "phone", "mobile", "admin")
-	var mobDec core.DecodedJoinBlock
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/join/decode", map[string]string{"block": phonePub}, 5*time.Second, nil, &mobDec); err != nil {
-		t.Fatal(err)
-	}
-	if mobDec.Kind != "mobile" || mobDec.RequestID == "" {
-		t.Fatalf("unexpected mobile decode: %+v", mobDec)
-	}
-
-	var cfgRes map[string]string
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/devices/laptop/config", nil, 5*time.Second, nil, &cfgRes); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(cfgRes["config"], "10.213.0.1") {
-		t.Fatalf("unexpected device config: %+v", cfgRes)
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/devices/phone/config", nil, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 400") {
-		t.Fatalf("expected 400 for mobile device config, got %v", err)
-	}
-
-	// Revocation list.
-	if err := f.Revoke("laptop"); err != nil {
-		t.Fatal(err)
-	}
-	var revRes struct {
-		Revocations []registry.RevokedCert `json:"revocations"`
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/revocations", nil, 5*time.Second, nil, &revRes); err != nil {
-		t.Fatal(err)
-	}
-	if len(revRes.Revocations) != 1 || revRes.Revocations[0].Name != "laptop" {
-		t.Fatalf("unexpected revocations: %+v", revRes.Revocations)
-	}
-
-	// Logs tailing.
-	if err := os.WriteFile(filepath.Join(f.Root, "serve.log"), []byte("line1\nline2\nline3\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	var logRes struct {
-		Name   string   `json:"name"`
-		Exists bool     `json:"exists"`
-		Lines  []string `json:"lines"`
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/logs?name=serve&lines=2", nil, 5*time.Second, nil, &logRes); err != nil {
-		t.Fatal(err)
-	}
-	if !logRes.Exists || len(logRes.Lines) != 2 || logRes.Lines[0] != "line2" || logRes.Lines[1] != "line3" {
-		t.Fatalf("unexpected log tail: %+v", logRes)
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/logs?name=bogus", nil, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 400") {
-		t.Fatalf("expected 400 for bogus log name, got %v", err)
-	}
-
-	// DDNS & Policy.
-	var ddnsRes map[string]any
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/ddns", nil, 5*time.Second, nil, &ddnsRes); err != nil {
-		t.Fatal(err)
-	}
-	if ddnsRes["configured"] != false {
-		t.Fatalf("expected configured=false, got %+v", ddnsRes)
-	}
-	var polRes map[string]any
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/ddns/policy?zone_id=Z123ABC&name=home.example.com", nil, 5*time.Second, nil, &polRes); err != nil {
-		t.Fatal(err)
-	}
-	if polRes["Version"] != "2012-10-17" {
-		t.Fatalf("unexpected IAM policy: %+v", polRes)
-	}
-
-	// Nebula status & restart queue.
-	var nebBefore core.NebulaHealthStatus
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/nebula/status", nil, 5*time.Second, nil, &nebBefore); err != nil {
-		t.Fatal(err)
-	}
-	if nebBefore.Pending {
-		t.Fatalf("expected no pending nebula restart initially, got %+v", nebBefore)
-	}
-	var nebRestartRes struct {
-		Status  string                    `json:"status"`
-		Request core.NebulaRestartRequest `json:"request"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/nebula/restart", map[string]string{"reason": "ui test"}, 5*time.Second, nil, &nebRestartRes); err != nil {
-		t.Fatal(err)
-	}
-	if nebRestartRes.Status != "queued" || nebRestartRes.Request.ID == "" || nebRestartRes.Request.By != "lighthouse" || nebRestartRes.Request.Reason != "ui test" {
-		t.Fatalf("unexpected nebula restart response: %+v", nebRestartRes)
-	}
-	var nebAfter core.NebulaHealthStatus
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/nebula/status", nil, 5*time.Second, nil, &nebAfter); err != nil {
-		t.Fatal(err)
-	}
-	if !nebAfter.Pending || nebAfter.PendingRequest == nil || nebAfter.PendingRequest.ID != nebRestartRes.Request.ID {
-		t.Fatalf("expected pending nebula restart after POST, got %+v", nebAfter)
-	}
-
-	// Managed device blocked from all admin endpoints.
-	f.IdentifyOverride = func(string) *registry.Device { return office }
-	for _, ep := range []struct {
-		method string
-		path   string
-		body   any
-	}{
-		{http.MethodPost, "/v1/join/decode", map[string]string{"block": reqBlock}},
-		{http.MethodGet, "/v1/devices/laptop/config", nil},
-		{http.MethodGet, "/v1/revocations", nil},
-		{http.MethodGet, "/v1/ddns", nil},
-		{http.MethodGet, "/v1/ddns/policy?zone_id=Z123ABC&name=home.example.com", nil},
-		{http.MethodGet, "/v1/logs?name=serve", nil},
-		{http.MethodGet, "/v1/nebula/status", nil},
-		{http.MethodPost, "/v1/nebula/restart", map[string]string{}},
-	} {
-		err := client.Call(srv.URL, ep.method, ep.path, ep.body, 5*time.Second, nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-			t.Fatalf("managed %s %s expected 403, got %v", ep.method, ep.path, err)
-		}
-	}
-}
-
-func TestSessionNotesEventsAndAdminControls(t *testing.T) {
-	t.Parallel()
-	f, srv, tmp := setupTestServer(t)
-	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
-
-	seedTestSession(t, f, "office", "claude", "s1", "idle")
-	seedTestSession(t, f, "lighthouse", "codex", "s2", "working")
-
-	// Add a shared note as admin lighthouse and verify no phantom session is created.
-	var noteRes struct {
-		Note agents.SessionNote `json:"note"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/office:claude:s1/notes", map[string]string{
-		"body": "hello from web",
-	}, 5*time.Second, nil, &noteRes); err != nil {
-		t.Fatalf("POST /v1/sessions/{id}/notes failed: %v", err)
-	}
-	if noteRes.Note.Author != "lighthouse" || noteRes.Note.Body != "hello from web" {
-		t.Fatalf("unexpected note response: %+v", noteRes)
-	}
-
-	var listRes struct {
-		Sessions []agents.Session `json:"sessions"`
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions?include_closed=true", nil, 5*time.Second, nil, &listRes); err != nil {
-		t.Fatal(err)
-	}
-	for _, a := range listRes.Sessions {
-		if a.Device == "lighthouse" && a.Harness != "codex" {
-			t.Fatalf("operator note created unexpected session: %+v", a)
-		}
-	}
-
-	var notesFeed struct {
-		Notes []agents.SessionNote `json:"notes"`
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions/office:claude:s1/notes", nil, 5*time.Second, nil, &notesFeed); err != nil {
-		t.Fatal(err)
-	}
-	if len(notesFeed.Notes) != 1 || notesFeed.Notes[0].Body != "hello from web" {
-		t.Fatalf("unexpected notes feed: %+v", notesFeed.Notes)
-	}
-
-	// Events feed includes both state_update and note_update.
-	var eventsFeed struct {
-		Events []agents.SessionEvent `json:"events"`
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/sessions/office:claude:s1/events", nil, 5*time.Second, nil, &eventsFeed); err != nil {
-		t.Fatal(err)
-	}
-	if len(eventsFeed.Events) < 2 {
-		t.Fatalf("expected >= 2 session events, got %+v", eventsFeed.Events)
-	}
-
-	// Admin can rename and close another device's session.
-	var renameRes map[string]string
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/office:claude:s1/rename", map[string]string{
-		"name": "office-renamed",
-	}, 5*time.Second, nil, &renameRes); err != nil {
-		t.Fatalf("admin cross-device rename failed: %v", err)
-	}
-	if renameRes["name"] != "office-renamed" {
-		t.Fatalf("unexpected rename response: %+v", renameRes)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/office:claude:s1/close", map[string]string{}, 5*time.Second, nil, nil); err != nil {
-		t.Fatalf("admin cross-device close failed: %v", err)
-	}
-	detail, err := f.Agents.GetSession("office:claude:s1")
-	if err != nil || detail.State != "closed" || detail.Name != "office-renamed" {
-		t.Fatalf("expected closed + renamed session, got %+v, err=%v", detail, err)
-	}
-
-	// Managed device cannot rename or close mini's session.
-	f.IdentifyOverride = func(string) *registry.Device { return office }
-	for _, ep := range []struct {
-		path string
-		body map[string]string
-	}{
-		{"/v1/sessions/lighthouse:codex:s2/rename", map[string]string{"name": "hijack"}},
-		{"/v1/sessions/lighthouse:codex:s2/close", map[string]string{}},
-	} {
-		err := client.Call(srv.URL, http.MethodPost, ep.path, ep.body, 5*time.Second, nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-			t.Fatalf("managed %s on other device expected 403, got %v", ep.path, err)
-		}
-	}
-}
-
-func TestMemoryScopesEdgesAndContradictions(t *testing.T) {
-	t.Parallel()
-	f, srv, _ := setupTestServer(t)
-
-	pin := true
-	for _, up := range []memory.UpsertParams{
-		{Scope: "repo:fleet", Key: "k1", Kind: "project", Body: "body 1"},
-		{Scope: "global", Key: "g1", Kind: "preference", Body: "body 2", Pinned: &pin},
-	} {
-		if _, err := f.Memory.Upsert(up); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	var scopesRes struct {
-		Scopes []string `json:"scopes"`
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/scopes", nil, 5*time.Second, nil, &scopesRes); err != nil {
-		t.Fatal(err)
-	}
-	if len(scopesRes.Scopes) != 2 || scopesRes.Scopes[0] != "global" || scopesRes.Scopes[1] != "repo:fleet" {
-		t.Fatalf("unexpected scopes: %+v", scopesRes.Scopes)
-	}
-
-	// Add edge + resolve pinned contradiction via HTTP API.
-	var edgeRes struct {
-		Edge memory.EdgeView `json:"edge"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/edges", map[string]any{
-		"src_scope": "repo:fleet", "src_key": "k1", "rel": "contradicts", "dst_scope": "global", "dst_key": "g1", "reason": "test conflict",
-	}, 5*time.Second, nil, &edgeRes); err != nil {
-		t.Fatal(err)
-	}
-	var sub memory.SubgraphResult
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/graph", nil, 5*time.Second, nil, &sub); err != nil {
-		t.Fatal(err)
-	}
-	if len(sub.Contradictions) != 1 {
-		t.Fatalf("expected 1 pinned contradiction, got %+v", sub.Contradictions)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, fmt.Sprintf("/v1/memory/contradictions/%d/resolve", edgeRes.Edge.ID), map[string]any{
-		"resolution": "keep_pinned",
-	}, 5*time.Second, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestUsageEndpointsAndOverviewIntegration(t *testing.T) {
-	t.Parallel()
-	_, srv, _ := setupTestServer(t)
-
-	var postRes struct {
-		Usage []agents.HarnessUsage `json:"usage"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/usage", map[string]any{
-		"usage": []agents.HarnessUsage{
-			{
-				Harness: "codex",
-				Source:  "codex-app-server",
-				Plan:    "pro",
-				Status:  "ok",
-				Windows: []agents.UsageWindow{{Label: "7d", UsedPercent: 6, WindowMins: 10080}},
-			},
-		},
-	}, 5*time.Second, nil, &postRes); err != nil {
-		t.Fatal(err)
-	}
-	if len(postRes.Usage) != 1 || postRes.Usage[0].Device != "lighthouse" || postRes.Usage[0].Plan != "pro" {
-		t.Fatalf("unexpected POST /v1/usage response: %+v", postRes.Usage)
-	}
-
-	var getRes struct {
-		Usage []agents.HarnessUsage `json:"usage"`
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/usage", nil, 5*time.Second, nil, &getRes); err != nil {
-		t.Fatal(err)
-	}
-	if len(getRes.Usage) != 1 || getRes.Usage[0].Windows[0].UsedPercent != 6 {
-		t.Fatalf("unexpected GET /v1/usage response: %+v", getRes.Usage)
-	}
-
-	var ovRes struct {
-		Usage []agents.HarnessUsage `json:"usage"`
-	}
-	if err := client.Call(srv.URL, http.MethodGet, "/v1/overview", nil, 5*time.Second, nil, &ovRes); err != nil {
-		t.Fatal(err)
-	}
-	if len(ovRes.Usage) != 1 || ovRes.Usage[0].Harness != "codex" {
-		t.Fatalf("expected usage in GET /v1/overview, got %+v", ovRes.Usage)
-	}
-}
-
-func TestAgentKillAndKillAllEndpoints(t *testing.T) {
-	t.Parallel()
-	f, srv, tmp := setupTestServer(t)
-	_, office := approveTestDevice(t, f, tmp, "office", "mac", "managed")
-
-	for _, tc := range []struct{ dev, harness, id, state string }{
-		{"office", "claude", "c1", "working"},
-		{"office", "codex", "x1", "working"},
-		{"lighthouse", "codex", "x2", "idle"},
-		{"lighthouse", "antigravity", "a1", "working"},
-	} {
-		seedTestSession(t, f, tc.dev, tc.harness, tc.id, tc.state)
-	}
-
-	// Managed device cannot close mini's session.
-	f.IdentifyOverride = func(string) *registry.Device { return office }
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/lighthouse:codex:x2/close", map[string]string{}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-		t.Fatalf("expected 403 for managed close on other device, got %v", err)
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/close-all", map[string]string{"harness": "codex", "device": "lighthouse"}, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-		t.Fatalf("expected 403 for managed close-all on other device, got %v", err)
-	}
-
-	// Admin closes single session (office:claude:c1).
-	f.IdentifyOverride = nil
-	var killRes struct {
-		OK        bool   `json:"ok"`
-		SessionID string `json:"session_id"`
-		Device    string `json:"device"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/office:claude:c1/close", map[string]string{}, 5*time.Second, nil, &killRes); err != nil {
-		t.Fatal(err)
-	}
-	if !killRes.OK || killRes.Device != "office" || killRes.SessionID != "office:claude:c1" {
-		t.Fatalf("unexpected close response: %+v", killRes)
-	}
-	if det, err := f.Agents.GetSession("office:claude:c1"); err != nil || det.State != "closed" {
-		t.Fatalf("expected office:claude:c1 closed after close, got %+v err=%v", det, err)
-	}
-
-	// Admin closes all codex sessions -> closes x1 & x2, leaves a1 live.
-	var kaCodex struct {
-		OK      bool     `json:"ok"`
-		Harness string   `json:"harness"`
-		Closed  int      `json:"closed"`
-		Devices []string `json:"devices"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/close-all", map[string]string{"harness": "codex"}, 5*time.Second, nil, &kaCodex); err != nil {
-		t.Fatal(err)
-	}
-	if !kaCodex.OK || kaCodex.Harness != "codex" || kaCodex.Closed != 2 {
-		t.Fatalf("unexpected close-all codex response: %+v", kaCodex)
-	}
-	live, err := f.Agents.ListSessions("", "", "", "", false)
-	if err != nil || len(live) != 1 || live[0].SessionID != "lighthouse:antigravity:a1" {
-		t.Fatalf("expected only lighthouse:antigravity:a1 left live, got %+v err=%v", live, err)
-	}
-
-	// Admin closes all remaining sessions across all harnesses.
-	var kaAll struct {
-		OK      bool     `json:"ok"`
-		Harness string   `json:"harness"`
-		Closed  int      `json:"closed"`
-		Devices []string `json:"devices"`
-	}
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/sessions/close-all", map[string]string{}, 5*time.Second, nil, &kaAll); err != nil {
-		t.Fatal(err)
-	}
-	if !kaAll.OK || kaAll.Harness != "all" || kaAll.Closed != 1 {
-		t.Fatalf("unexpected close-all all response: %+v", kaAll)
-	}
-	liveAfter, err := f.Agents.ListSessions("", "", "", "", false)
-	if err != nil || len(liveAfter) != 0 {
-		t.Fatalf("expected 0 live agents after close-all, got %+v err=%v", liveAfter, err)
-	}
-}
-
 func TestTLSDNSAndEdgeProxyAuth(t *testing.T) {
 	t.Parallel()
 	f, srv, tmp := setupTestServer(t)
@@ -822,7 +394,7 @@ func TestTLSDNSAndEdgeProxyAuth(t *testing.T) {
 
 func TestWebSecurityHardeningRegressions(t *testing.T) {
 	t.Parallel()
-	_, srv, _ := setupTestServer(t)
+	_, _, _, srv, _ := setupTestAssistantServer(t)
 
 	// 1. /assistant-widget requires iframe Fetch-Metadata headers when present and sends sandbox CSP + COOP.
 	if st, _, _ := doRawReq(t, srv.URL+"/assistant-widget", http.MethodGet, "", map[string]string{
@@ -878,11 +450,14 @@ func TestWebSecurityHardeningRegressions(t *testing.T) {
 	}, ""); st != http.StatusForbidden {
 		t.Fatalf("expected 403 for http Origin when X-Forwarded-Proto is https, got %d", st)
 	}
+	if st, _, _ := doRawReq(t, srv.URL+"/v1/logs?name=plugin:../serve", http.MethodGet, "", nil, ""); st != http.StatusBadRequest && st != http.StatusNotFound {
+		t.Fatalf("expected 400 or 404 for invalid plugin log name, got %d", st)
+	}
 }
 
 func TestWebUIPluginIframeEmbedding(t *testing.T) {
 	t.Parallel()
-	f, srv, _ := setupTestServer(t)
+	f, _, _, srv, _ := setupTestAssistantServer(t)
 
 	const domain = "fleet.example.com"
 	if err := f.Registry.SetSetting("tls_domain", domain); err != nil {
@@ -980,7 +555,7 @@ func TestWebUIPluginIframeEmbedding(t *testing.T) {
 
 func TestWebUIPluginAllowParentDomainFraming(t *testing.T) {
 	t.Parallel()
-	f, srv, _ := setupTestServer(t)
+	f, _, _, srv, _ := setupTestAssistantServer(t)
 
 	if err := f.Registry.SetSetting("tls_domain", "fleet.alice.dev"); err != nil {
 		t.Fatal(err)

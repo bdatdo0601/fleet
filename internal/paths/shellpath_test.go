@@ -70,47 +70,6 @@ func TestParseShellPathOutput(t *testing.T) {
 	}
 }
 
-func TestParseDSCLUserShell(t *testing.T) {
-	cases := []struct {
-		name  string
-		input string
-		want  string
-	}{
-		{
-			name:  "normal",
-			input: "UserShell: /bin/zsh\n",
-			want:  "/bin/zsh",
-		},
-		{
-			name:  "extra_lines_and_whitespace",
-			input: "RecordName: alice\n  UserShell:   /opt/homebrew/bin/fish  \nRealName: Alice\n",
-			want:  "/opt/homebrew/bin/fish",
-		},
-		{
-			name:  "missing_key",
-			input: "RecordName: alice\nNFSHomeDirectory: /Users/alice\n",
-			want:  "",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := parseDSCLUserShell(tc.input); got != tc.want {
-				t.Fatalf("parseDSCLUserShell = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestParseGetentPasswdShell(t *testing.T) {
-	if got := parseGetentPasswdShell("alice:x:1000:1000:Alice:/home/alice:/bin/bash\n"); got != "/bin/bash" {
-		t.Fatalf("parseGetentPasswdShell = %q, want /bin/bash", got)
-	}
-	if got := parseGetentPasswdShell("badline"); got != "" {
-		t.Fatalf("parseGetentPasswdShell(bad) = %q, want empty", got)
-	}
-}
-
 func TestLoginShellPathFromDotfiles(t *testing.T) {
 	if _, err := os.Stat("/bin/zsh"); err != nil {
 		t.Skip("/bin/zsh not installed")

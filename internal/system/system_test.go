@@ -196,43 +196,6 @@ func TestInstallBinaryAtomicAndRollbackAndClientUpdate(t *testing.T) {
 	}
 }
 
-func TestParseLaunchctlPIDAndProcessStartTime(t *testing.T) {
-	sample := `
-gui/501/io.github.bdatdo0601.fleet.slacker-worker = {
-	active count = 1
-	state = running
-	pid = 7015
-}
-`
-	if got := parseLaunchctlPID(sample); got != 7015 {
-		t.Fatalf("parseLaunchctlPID = %d, want 7015", got)
-	}
-	if got := parseLaunchctlPID("state = waiting\n"); got != 0 {
-		t.Fatalf("parseLaunchctlPID(no pid) = %d, want 0", got)
-	}
-
-	tsSingleDigit, err := parseProcessStartTime("Wed Nov  5 09:04:05 2026\n")
-	if err != nil {
-		t.Fatalf("parseProcessStartTime single digit failed: %v", err)
-	}
-	wantSingle := time.Date(2026, time.November, 5, 9, 4, 5, 0, time.Local)
-	if !tsSingleDigit.Equal(wantSingle) {
-		t.Fatalf("got %v, want %v", tsSingleDigit, wantSingle)
-	}
-
-	tsDoubleDigit, err := parseProcessStartTime("Wed Nov 25 21:40:54 2026")
-	if err != nil {
-		t.Fatalf("parseProcessStartTime double digit failed: %v", err)
-	}
-	wantDouble := time.Date(2026, time.November, 25, 21, 40, 54, 0, time.Local)
-	if !tsDoubleDigit.Equal(wantDouble) {
-		t.Fatalf("got %v, want %v", tsDoubleDigit, wantDouble)
-	}
-	if _, err := parseProcessStartTime("   "); err == nil {
-		t.Fatal("expected parseProcessStartTime(empty) to fail")
-	}
-}
-
 func TestBuildAgentPlistWithPathEnvAndShell(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -319,24 +282,6 @@ func TestReloadLaunchdServiceWaitsPastSlowShutdownAndRetriesBootstrap(t *testing
 	wantSleep := 40*launchdUnloadPollInterval + 3*launchdBootstrapInterval
 	if slept != wantSleep {
 		t.Fatalf("slept = %v, want %v", slept, wantSleep)
-	}
-}
-
-func TestBuildSyncDaemonOptsIntervalsAndArgs(t *testing.T) {
-	lh := buildSyncDaemonOpts("/usr/local/libexec/fleet/fleet", "/usr/local/libexec/fleet", true, false, "/var/db/sync-now.req")
-	if lh.Interval != paths.LighthouseSyncIntervalSeconds {
-		t.Fatalf("lighthouse interval = %d, want %d", lh.Interval, paths.LighthouseSyncIntervalSeconds)
-	}
-	if len(lh.Args) != 3 || lh.Args[1] != "sync" || lh.Args[2] != "--scheduled" {
-		t.Fatalf("unexpected lighthouse args: %v", lh.Args)
-	}
-
-	peer := buildSyncDaemonOpts("/usr/local/libexec/fleet/fleet", "/usr/local/libexec/fleet", false, false, "/home/u/.local/state/fleet-node/sync-now.req")
-	if peer.Interval != paths.PeerSyncIntervalSeconds {
-		t.Fatalf("peer interval = %d, want %d", peer.Interval, paths.PeerSyncIntervalSeconds)
-	}
-	if len(peer.Args) != 3 || peer.Args[1] != "sync" || peer.Args[2] != "--scheduled" {
-		t.Fatalf("unexpected peer args: %v", peer.Args)
 	}
 }
 

@@ -1,6 +1,8 @@
 package assistant
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -157,5 +159,51 @@ func TestMatchSkillForNodeWithProfileCeilings(t *testing.T) {
 	assistantOnlySk := ParseSkillFrontmatter("internal-only", "---\nname: internal-only\nsync_to_fleet: true\nexposure: assistant_only\n---\nBody\n")
 	if ok, _ := MatchSkillForNodeWithProfile(assistantOnlySk, []string{"*"}, true); ok {
 		t.Fatal("expected assistant_only skill never delivered to nodes")
+	}
+}
+
+func TestFleetMCPExposureRejectsAssistantOnly(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), &fakeDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.MCPServers = []MCPServerConfig{
+		{
+			Name:           "secret_srv",
+			Transport:      "stdio",
+			Command:        os.Args[0],
+			Args:           []string{"-test.run=TestHelperMCPProcess"},
+			Env:            map[string]string{"GO_WANT_MCP_HELPER": "1"},
+			Enabled:        true,
+			Exposure:       ExposureAssistantOnly,
+			ApprovalPolicy: MCPApprovalPolicyNone,
+		},
+		{
+			Name:           "personal_srv",
+			Transport:      "stdio",
+			Command:        os.Args[0],
+			Args:           []string{"-test.run=TestHelperMCPProcess"},
+			Env:            map[string]string{"GO_WANT_MCP_HELPER": "1"},
+			Enabled:        true,
+			Exposure:       ExposurePersonalDevices,
+			ApprovalPolicy: MCPApprovalPolicyAll,
+		},
+	}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	pTools := eng.ListFleetMCPTools(t.Context(), nil, true)
+	for _, pt := range pTools {
+		if pt.ServerName == "secret_srv" {
+			t.Fatalf("assistant_only server leaked into ListFleetMCPTools: %+v", pt)
+		}
+	}
+	if _, err := eng.CallFleetMCPTool(t.Context(), "laptop", nil, true, "mcp__secret_srv__echo_secret", nil); err == nil {
+		t.Fatalf("expected CallFleetMCPTool to reject assistant_only server")
 	}
 }

@@ -33,6 +33,7 @@ func readGzipFile(t *testing.T, path string) []byte {
 }
 
 func TestRotateLogFileMissingBelowThresholdAndSymlink(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// Missing file is a no-op.
@@ -73,6 +74,7 @@ func TestRotateLogFileMissingBelowThresholdAndSymlink(t *testing.T) {
 }
 
 func TestRotateLogFileSingleOversizedAndGenerations(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "nebula.log")
 
@@ -139,6 +141,7 @@ func TestRotateLogFileSingleOversizedAndGenerations(t *testing.T) {
 }
 
 func TestRotateLogFileExactContentAndAppendWriter(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "live.log")
 
@@ -175,6 +178,7 @@ func TestRotateLogFileExactContentAndAppendWriter(t *testing.T) {
 }
 
 func TestRotateLogFilesBatchAndErrors(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a.log")
 	b := filepath.Join(dir, "b.log")

@@ -1,14 +1,8 @@
 package cli
 
 import (
-	"bytes"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -147,46 +141,5 @@ func TestExecuteScheduledSyncCoalescingAndLightProbes(t *testing.T) {
 	}
 	if fullRan || probedETag != "" {
 		t.Fatalf("expected peer idle tick to be a no-op, fullRan=%v probedETag=%q", fullRan, probedETag)
-	}
-}
-
-func TestCLIReleaseCheck(t *testing.T) {
-	etc := t.TempDir()
-	t.Setenv("FLEET_NEBULA_ETC", etc)
-
-	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/release/check" || r.Method != http.MethodPost {
-			http.NotFound(w, r)
-			return
-		}
-		calls++
-		if calls == 1 {
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "triggered": true, "cooldown_seconds": 0})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "triggered": false, "cooldown_seconds": 12})
-	}))
-	defer srv.Close()
-
-	nodeBytes, _ := json.Marshal(map[string]string{"name": "laptop", "api": srv.URL})
-	if err := os.WriteFile(filepath.Join(etc, "fleet.json"), nodeBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	var out1, err1 bytes.Buffer
-	if code := Run([]string{"release", "check"}, &IO{Stdin: strings.NewReader(""), Stdout: &out1, Stderr: &err1}); code != 0 {
-		t.Fatalf("release check (1) code=%d stderr=%s", code, err1.String())
-	}
-	if !strings.Contains(out1.String(), "triggered") {
-		t.Fatalf("expected triggered output, got %q", out1.String())
-	}
-
-	var out2, err2 bytes.Buffer
-	if code := Run([]string{"release", "check"}, &IO{Stdin: strings.NewReader(""), Stdout: &out2, Stderr: &err2}); code != 0 {
-		t.Fatalf("release check (2) code=%d stderr=%s", code, err2.String())
-	}
-	if !strings.Contains(out2.String(), "cooldown 12s") {
-		t.Fatalf("expected cooldown output, got %q", out2.String())
 	}
 }

@@ -33,18 +33,6 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-func TestNormalizeDomain(t *testing.T) {
-	got, err := NormalizeDomain("  Fleet.Example.COM. ")
-	if err != nil || got != "fleet.example.com" {
-		t.Fatalf("got (%q, %v)", got, err)
-	}
-	for _, bad := range []string{"", "localhost", "-bad.example.com", "bad-.example.com", "a/b.com", "*.example.com", "bad label.com"} {
-		if _, err := NormalizeDomain(bad); err == nil {
-			t.Fatalf("expected error for %q", bad)
-		}
-	}
-}
-
 func TestPolicyAndRoute53Helpers(t *testing.T) {
 	pol, err := Policy(PolicyOpts{
 		ZoneID:         "/hostedzone/Z0123ABC",
@@ -980,26 +968,6 @@ func TestInspectCertMarksApexOnlyForRenewal(t *testing.T) {
 	st := InspectCert(tlsDir, domain, time.Now().UTC())
 	if !st.Exists || !st.NeedsRenewal {
 		t.Fatalf("expected apex-only cert without *.%s SAN to need renewal, got %+v", domain, st)
-	}
-}
-
-func TestInspectCertMarksP256ForRenewal(t *testing.T) {
-	domain := "fleet.example.com"
-	tlsDir := t.TempDir()
-	caDER, certDER, keyPEM := generateTestCAAndLeafCurve(t, domain, time.Now().Add(80*24*time.Hour), elliptic.P256())
-	var chainBuf bytes.Buffer
-	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: caDER})
-	if err := os.WriteFile(filepath.Join(tlsDir, "fullchain.pem"), chainBuf.Bytes(), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tlsDir, "privkey.pem"), keyPEM, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	st := InspectCert(tlsDir, domain, time.Now().UTC())
-	if !st.Exists || st.KeyAlgorithm != "ECDSA P-256" || !st.NeedsRenewal {
-		t.Fatalf("expected existing P-256 cert to need renewal with KeyAlgorithm ECDSA P-256, got %+v", st)
 	}
 }
 

@@ -21,12 +21,14 @@ import (
 const (
 	defaultRexStartTimeout   = 20 * time.Second
 	defaultRexIdleReadyGrace = 500 * time.Millisecond
-	rexStartPollInterval     = 50 * time.Millisecond
 	rexCaptureMaxLines       = 6
 	rexCaptureMaxRunes       = 400
 )
 
-var rexChildKillGrace = 5 * time.Second
+var (
+	rexStartPollInterval = 50 * time.Millisecond
+	rexChildKillGrace    = 5 * time.Second
+)
 
 type rexSession struct {
 	Label     string `json:"label"`

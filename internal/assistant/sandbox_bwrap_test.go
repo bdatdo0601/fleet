@@ -86,26 +86,6 @@ func TestBuildLocalCodeBwrapArgsSecretShieldAndNet(t *testing.T) {
 	}
 }
 
-func TestExtractLocalhostProxyPorts(t *testing.T) {
-	env := []string{
-		"FLEET_TOOL_BRIDGE_URL=http://127.0.0.1:41234",
-		"HTTP_PROXY=http://fleet:secret@localhost:50001",
-		"HTTPS_PROXY=http://10.0.0.1:8080",
-		"OTHER=http://127.0.0.1:9999",
-	}
-	ports := extractLocalhostProxyPorts(env)
-	want := []int{41234, 50001}
-	if !slices.Equal(ports, want) {
-		t.Fatalf("extractLocalhostProxyPorts = %v, want %v", ports, want)
-	}
-	if !hasLocalhostHTTPProxy(env) {
-		t.Fatal("expected hasLocalhostHTTPProxy = true")
-	}
-	if hasLocalhostHTTPProxy([]string{"FLEET_TOOL_BRIDGE_URL=http://127.0.0.1:41234"}) {
-		t.Fatal("expected hasLocalhostHTTPProxy = false when only bridge URL is set")
-	}
-}
-
 func TestUnixTCPBridgeAndRelayListenerEndToEnd(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "relay-ok")

@@ -9,6 +9,7 @@ import (
 )
 
 func TestSyncSSHPQCWritesAndIsIdempotent(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	sshdDir := filepath.Join(tmp, "sshd_config.d")
 	sshDir := filepath.Join(tmp, "ssh_config.d")
@@ -63,6 +64,7 @@ func TestSyncSSHPQCWritesAndIsIdempotent(t *testing.T) {
 }
 
 func TestSyncSSHPQCSkipsWhenUnsupportedAndRefusesNonFleetFiles(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	sshdDir := filepath.Join(tmp, "sshd_config.d")
 	sshDir := filepath.Join(tmp, "ssh_config.d")

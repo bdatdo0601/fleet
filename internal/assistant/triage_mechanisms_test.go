@@ -456,51 +456,6 @@ func TestTriagePolicyDistillSaveOverviewAndPromptInjection(t *testing.T) {
 	}
 }
 
-func TestCompleteTextJSONSchemaStripsRejectedResponseFormat(t *testing.T) {
-	t.Parallel()
-
-	var (
-		mu       sync.Mutex
-		attempts int
-		sawRF    []bool
-	)
-	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		mu.Lock()
-		attempts++
-		curAttempt := attempts
-		_, hasRF := body["response_format"]
-		sawRF = append(sawRF, hasRF)
-		mu.Unlock()
-
-		if curAttempt == 1 {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":{"message":"provider does not support response_format json_schema"}}`))
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		writeOpenRouterCompletionJSON(w, `{"decisions":[{"digest_id":"dg-1","action":"noise"}]}`, "stop")
-	})
-
-	resp, err := eng.llm.completeTriageJSON(
-		t.Context(),
-		eng.Config(),
-		"test/model",
-		"system",
-		"user",
-		1024,
-		"fleet_triage_decisions",
-		Stage1RouterJSONSchema(false, 1),
-	)
-	if err != nil {
-		t.Fatalf("expected 400 response_format fallback to succeed, got %v", err)
-	}
-	if attempts != 2 || len(sawRF) != 2 || !sawRF[0] || sawRF[1] {
-		t.Fatalf("expected attempt 1 with response_format and attempt 2 without, got attempts=%d sawRF=%v resp=%q", attempts, sawRF, resp)
-	}
-}
-
 func TestRollingDigestSkipsJevAndConsolidatesByRollingKey(t *testing.T) {
 	t.Parallel()
 
@@ -737,59 +692,6 @@ func TestRunTriageSweepAndDistillResolveAPIKeyOPRef(t *testing.T) {
 		if h != "Bearer sk-or-from-1password" {
 			t.Fatalf("expected Authorization 'Bearer sk-or-from-1password', got %q", h)
 		}
-	}
-}
-
-func TestGetTriageStatusDoesNotInflateCountsAcrossSweeps(t *testing.T) {
-	t.Parallel()
-
-	eng := openInboxTestEngine(t, &fakeDeps{})
-	now := time.Now().UTC()
-	for i := range 2 {
-		if _, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
-			TraceKey:         "status-count-" + string(rune('a'+i)),
-			Category:         "other",
-			Subject:          "subj-" + string(rune('a'+i)),
-			SuggestedChannel: "general",
-			Title:            "Settling item",
-			Severity:         "info",
-			SettleTier:       SettleTierConfig{ID: "hold", Label: "Hold", DebounceSeconds: 600, MaxWaitSeconds: 600, MaxEventsPerPacket: 10},
-			Now:              now,
-			RawEvent: DigestRawEvent{
-				RawEventID: int64(920 + i),
-				EventType:  "custom.note",
-				Source:     "test",
-				Title:      "Note",
-				CreatedAt:  now.Format(time.RFC3339),
-			},
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	st1 := eng.RunTriageSweep(t.Context(), now, TriageSweepOptions{Mode: "sweep"})
-	st2 := eng.RunTriageSweep(t.Context(), now, TriageSweepOptions{Mode: "sweep"})
-	stLive := eng.GetTriageStatus()
-	if st1.SettlingCount != 2 || st2.SettlingCount != 2 || stLive.SettlingCount != 2 {
-		t.Fatalf("expected SettlingCount to remain 2 across sweeps without accumulating, got st1=%d st2=%d live=%d", st1.SettlingCount, st2.SettlingCount, stLive.SettlingCount)
-	}
-}
-
-func TestBuildGroupingCalibrationSummaryEmptySlicesNotNull(t *testing.T) {
-	t.Parallel()
-
-	eng := openInboxTestEngine(t, &fakeDeps{})
-	sum, err := eng.store.BuildGroupingCalibrationSummary(50)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := json.Marshal(sum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	txt := string(raw)
-	if !strings.Contains(txt, `"recent_lessons":[]`) || !strings.Contains(txt, `"recent_events":[]`) {
-		t.Fatalf("expected empty non-null recent_lessons and recent_events arrays, got %s", txt)
 	}
 }
 

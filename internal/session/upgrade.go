@@ -18,6 +18,11 @@ import (
 	"time"
 )
 
+var (
+	upgradePollInterval     = 100 * time.Millisecond
+	upgradeSlowPollInterval = 200 * time.Millisecond
+)
+
 func isUpgradeLockActive(lockDir string) bool {
 	info, err := os.Stat(lockDir)
 	if err != nil || !info.IsDir() {
@@ -340,7 +345,7 @@ func stopTargetsForUpgrade(ctx context.Context, spec Spec, tmuxTargets []*tmuxUp
 			if time.Now().After(deadline) {
 				return fmt.Errorf("%s did not stop within 30 seconds; upgrade cancelled. Wait for it to exit and rerun fleet session %s upgrade", spec.DisplayName, spec.Name)
 			}
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(upgradePollInterval)
 		}
 	}
 	for _, rt := range rexTargets {
@@ -351,7 +356,7 @@ func stopTargetsForUpgrade(ctx context.Context, spec Spec, tmuxTargets []*tmuxUp
 			if time.Now().After(deadline) {
 				return fmt.Errorf("%s did not stop within 30 seconds; upgrade cancelled. Wait for it to exit and rerun fleet session %s upgrade", spec.DisplayName, spec.Name)
 			}
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(upgradePollInterval)
 		}
 	}
 	return nil
@@ -448,7 +453,7 @@ func restoreOneTmuxTarget(spec Spec, self, pathEnv string, t *tmuxUpgradeTarget,
 	if t.stopping && dead != "1" {
 		deadline := time.Now().Add(30 * time.Second)
 		for dead == "0" && time.Now().Before(deadline) {
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(upgradePollInterval)
 			dead, err = tmuxDisplay(t.pane, "#{pane_dead}")
 			if err != nil {
 				break
@@ -511,7 +516,7 @@ func waitTmuxResumed(spec Spec, pane string) bool {
 			if dead, _ := tmuxDisplay(pane, "#{pane_dead}"); dead != "0" {
 				return false
 			}
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(upgradePollInterval)
 		}
 		return false
 	}
@@ -525,7 +530,7 @@ func waitTmuxResumed(spec Spec, pane string) bool {
 		if dead, _ := tmuxDisplay(pane, "#{pane_dead}"); dead != "0" {
 			return false
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(upgradePollInterval)
 	}
 	if !hookFired {
 		dead, _ := tmuxDisplay(pane, "#{pane_dead}")
@@ -560,7 +565,7 @@ func waitRexResume(spec Spec, rt *rexUpgradeTarget, restartStarted float64, stdo
 			if _, _, wOK := rexWrapperPID(spec, rt.name); !wOK {
 				break
 			}
-			time.Sleep(200 * time.Millisecond)
+			time.Sleep(upgradeSlowPollInterval)
 		}
 		_, _ = fmt.Fprintf(stderr, "fleet session %s: Rex session %s has not resumed yet; open it in Rex to check for startup prompts or errors.\n", spec.Name, rt.name)
 		return fmt.Errorf("rex session %s did not resume", rt.name)
@@ -575,7 +580,7 @@ func waitRexResume(spec Spec, rt *rexUpgradeTarget, restartStarted float64, stdo
 		if _, _, wOK := rexWrapperPID(spec, rt.name); !wOK {
 			break
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(upgradeSlowPollInterval)
 	}
 	ready := false
 	if newPID > 0 {
@@ -591,7 +596,7 @@ func waitRexResume(spec Spec, rt *rexUpgradeTarget, restartStarted float64, stdo
 			if _, _, wOK := rexWrapperPID(spec, rt.name); !wOK {
 				break
 			}
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(upgradePollInterval)
 		}
 		if !ready && syscall.Kill(newPID, 0) == nil {
 			if _, _, wOK := rexWrapperPID(spec, rt.name); wOK {

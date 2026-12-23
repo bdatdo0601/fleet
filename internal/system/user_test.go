@@ -10,6 +10,7 @@ import (
 )
 
 func TestUserManagerEnsureInspectAndRemove(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	ownerState := tmp + "/owner/.fleet"
 	runDir := tmp + "/var-run-fleet-assistant"
@@ -102,6 +103,7 @@ func TestUserManagerEnsureInspectAndRemove(t *testing.T) {
 }
 
 func TestUserManagerRejectsSymlinksAndUnsafeRemoveTargets(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	outside := filepath.Join(tmp, "outside")
 	if err := os.MkdirAll(outside, 0o755); err != nil {
@@ -186,6 +188,7 @@ func TestUserManagerRejectsSymlinksAndUnsafeRemoveTargets(t *testing.T) {
 }
 
 func TestUserManagerLinuxEnsureInspectAndRemove(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	ownerState := tmp + "/owner/.fleet"
 	runDir := tmp + "/var-run-fleet-assistant"

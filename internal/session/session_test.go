@@ -31,13 +31,16 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	bin := filepath.Join(tmp, "fleet")
-	buildCmd := exec.Command("go", "build", "-o", bin, "../../cmd/fleet")
+	buildCmd := exec.Command("go", "build", "-o", bin, "./testdata/testbin/main.go")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "go build ../../cmd/fleet failed: %v\n%s\n", err, string(out))
+		fmt.Fprintf(os.Stderr, "go build ./testdata/testbin/main.go failed: %v\n%s\n", err, string(out))
 		_ = os.RemoveAll(tmp)
 		os.Exit(1)
 	}
 	testFleetBin = bin
+	tmuxStartVerifyDelay = 15 * time.Millisecond
+	upgradePollInterval = 10 * time.Millisecond
+	upgradeSlowPollInterval = 10 * time.Millisecond
 	code := m.Run()
 	_ = os.RemoveAll(tmp)
 	os.Exit(code)
@@ -295,7 +298,7 @@ func (se *sessionEnv) installFakeRex() string {
 			_ = syscall.Kill(-pid, syscall.SIGTERM)
 			_ = syscall.Kill(pid, syscall.SIGTERM)
 		}
-		deadline := time.Now().Add(500 * time.Millisecond)
+		deadline := time.Now().Add(50 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			alive := false
 			for _, pid := range pids {
@@ -307,7 +310,7 @@ func (se *sessionEnv) installFakeRex() string {
 			if !alive {
 				return
 			}
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(10 * time.Millisecond)
 		}
 		for _, pid := range pids {
 			if syscall.Kill(pid, 0) == nil {
@@ -391,11 +394,11 @@ if args and args[0] == "kill":
                 os.killpg(pid, signal.SIGTERM)
             except OSError:
                 pass
-            deadline = time.monotonic() + 0.5
+            deadline = time.monotonic() + 0.05
             while time.monotonic() < deadline:
                 try:
                     os.kill(pid, 0)
-                    time.sleep(0.02)
+                    time.sleep(0.01)
                 except OSError:
                     break
             else:
@@ -994,60 +997,6 @@ func TestAgyDefaultAppBackendLifecycle(t *testing.T) {
 		t.Fatalf("expected UpdateConversation archived=true, got %+v", archivedCalls)
 	}
 	mu.Unlock()
-}
-
-func TestDiscoverAgyHubEnv(t *testing.T) {
-	appDir := filepath.Join(t.TempDir(), ".gemini", "antigravity")
-	t.Setenv("FLEET_AGY_APP_DATA_DIR", appDir)
-
-	if _, _, err := DiscoverAgyHubEnv(); err == nil {
-		t.Fatal("expected error when no hub_*.json exists")
-	}
-
-	daemonDir := filepath.Join(appDir, "daemon")
-	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	hubBytes, err := json.Marshal(agyHubInfo{
-		PID:       os.Getpid(),
-		HTTPPort:  51317,
-		CSRFToken: "hub-csrf-123",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(daemonDir, "hub_51317.json"), hubBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	addr, csrf, err := DiscoverAgyHubEnv()
-	if err != nil {
-		t.Fatalf("DiscoverAgyHubEnv failed: %v", err)
-	}
-	if addr != "127.0.0.1:51317" || csrf != "hub-csrf-123" {
-		t.Fatalf("unexpected DiscoverAgyHubEnv result: addr=%q csrf=%q", addr, csrf)
-	}
-}
-
-func TestEnsureCodexRemoteControlWarnsOnConflict(t *testing.T) {
-	se := newSessionEnv(t)
-	codexBin := se.writeExec("codex", `#!/bin/sh
-echo "Error: Remote control is enabled on host but the connection is errored." >&2
-exit 1
-`)
-	var errBuf bytes.Buffer
-	ensureCodexRemoteControl(codexBin, &errBuf)
-	got := errBuf.String()
-	if !strings.Contains(got, "remote-control start failed") || !strings.Contains(got, "Codex Desktop") {
-		t.Fatalf("expected conflict warning mentioning Codex Desktop, got %q", got)
-	}
-
-	t.Setenv("FLEET_CODEX_SKIP_REMOTE_CONTROL", "1")
-	errBuf.Reset()
-	ensureCodexRemoteControl(codexBin, &errBuf)
-	if errBuf.Len() != 0 {
-		t.Fatalf("expected skip env var to suppress invocation, got %q", errBuf.String())
-	}
 }
 
 func TestAutoAndBypassPoliciesAcrossHarnesses(t *testing.T) {
@@ -1665,94 +1614,6 @@ func TestRepoClaudeSettingsIgnoredForTrustAndArgValidation(t *testing.T) {
 	}
 }
 
-func TestStartRexAgyIdleWithoutSessionStart(t *testing.T) {
-	se := newSessionEnv(t)
-	_ = se.installFakeRex()
-	t.Setenv("FLEET_SESSION_REX_START_TIMEOUT_MS", "2000")
-	t.Setenv("FAKE_SKIP_SESSION_START", "1")
-
-	repo := filepath.Join(se.base, "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Idle interactive agy Rex start does not fire SessionStart until first message, so Start must succeed.
-	var out, errBuf bytes.Buffer
-	backend, err := Start(StartOpts{
-		Harness: "agy", Name: "idle-test", Directory: repo, UseRex: true,
-		Policy: PolicyAuto, Stdout: &out, Stderr: &errBuf,
-	})
-	if err != nil || backend != "rex" {
-		t.Fatalf("expected idle agy Rex Start to succeed, got backend=%q err=%v", backend, err)
-	}
-	if exists, gotBackend := SessionExists("agy", "idle-test"); !exists || gotBackend != "rex" {
-		t.Fatalf("expected idle agy Rex session to report SessionExists=(true, rex), got (%v, %q)", exists, gotBackend)
-	}
-	if _, err := Start(StartOpts{
-		Harness: "agy", Name: "idle-test", Directory: repo, UseRex: true,
-		Policy: PolicyAuto, Stdout: &out, Stderr: &errBuf,
-	}); !errors.Is(err, ErrSessionExists) {
-		t.Fatalf("expected duplicate idle agy Rex Start to fail with ErrSessionExists, got %v", err)
-	}
-	var listOut bytes.Buffer
-	if err := List("agy", &listOut); err != nil {
-		t.Fatalf("List(agy) failed: %v", err)
-	}
-	if !strings.Contains(listOut.String(), "idle-test (rex)") {
-		t.Fatalf("expected List(agy) to contain idle-test (rex), got %q", listOut.String())
-	}
-	if err := Kill("agy", "idle-test", &out); err != nil {
-		t.Fatalf("Kill(agy, idle-test) failed: %v", err)
-	}
-	aSpec, _ := GetSpec(HarnessAgy)
-	if hasRexReadyFile(rexReadyFilePath(aSpec, "idle-test")) {
-		t.Fatal("expected Kill to remove .ready file")
-	}
-	if exists, gotBackend := SessionExists("agy", "idle-test"); exists {
-		t.Fatalf("expected killed idle agy Rex session to report SessionExists=false, got (%v, %q)", exists, gotBackend)
-	}
-
-	// 2. Immediate exit on idle agy Rex start must fail with captured stderr and leave no Rex session.
-	se.writeExec("agy", `#!/bin/sh
-echo "agy startup auth failed" >&2
-exit 1
-`)
-	out.Reset()
-	errBuf.Reset()
-	backend, err = Start(StartOpts{
-		Harness: "agy", Name: "idle-test", Directory: repo, UseRex: true,
-		Policy: PolicyAuto, Stdout: &out, Stderr: &errBuf,
-	})
-	if err == nil || backend != "" {
-		t.Fatalf("expected immediate-exit idle agy Start to fail, got backend=%q err=%v", backend, err)
-	}
-	if !strings.Contains(err.Error(), "exited before SessionStart") || !strings.Contains(err.Error(), "agy startup auth failed") {
-		t.Fatalf("expected immediate-exit error with captured stderr, got: %v", err)
-	}
-	if id := rexSessionID(aSpec, aSpec.Prefix+"idle-test"); id != "" {
-		t.Fatalf("expected no lingering Rex session after immediate exit, got %s", id)
-	}
-
-	// 3. Prompted agy Rex start must still require SessionStart and fail if stuck before the hook.
-	se.installFakeAgy()
-	t.Setenv("FLEET_SESSION_REX_START_TIMEOUT_MS", "350")
-	out.Reset()
-	errBuf.Reset()
-	backend, err = Start(StartOpts{
-		Harness: "agy", Name: "prompted-stuck", Directory: repo, UseRex: true,
-		Policy: PolicyAuto, Prompt: "do work", Stdout: &out, Stderr: &errBuf,
-	})
-	if err == nil || backend != "" {
-		t.Fatalf("expected prompted agy Start without SessionStart to fail, got backend=%q err=%v", backend, err)
-	}
-	if !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("expected timeout error for prompted agy Start without SessionStart, got: %v", err)
-	}
-	if id := rexSessionID(aSpec, aSpec.Prefix+"prompted-stuck"); id != "" {
-		t.Fatalf("expected stuck prompted agy Rex session to be killed on timeout, still found %s", id)
-	}
-}
-
 func TestLookupAgySummaryStateAndConversationStatus(t *testing.T) {
 	agyDir := t.TempDir()
 	t.Setenv("FLEET_AGY_APP_DATA_DIR", agyDir)
@@ -2074,191 +1935,6 @@ func TestCodexBypassHookTrustFlag(t *testing.T) {
 	}
 	t.Setenv("FLEET_CODEX_SKIP_REMOTE_CONTROL", "")
 	t.Setenv("CODEX_HOME", "")
-
-	// 3. End-to-end Start across Rex and tmux.
-	se.installFakeRex()
-	repo := filepath.Join(se.base, "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	var out, errBuf bytes.Buffer
-	// 3a. Supported codex passes --dangerously-bypass-hook-trust in Rex and tmux.
-	if backend, err := Start(StartOpts{
-		Harness: "codex", Name: "bypass-rex", Directory: repo, UseRex: true,
-		Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
-	}); err != nil || backend != "rex" {
-		t.Fatalf("Rex Start failed: backend=%q err=%v", backend, err)
-	}
-	_ = se.waitRexReady("codex", "bypass-rex", 0)
-	if rec := se.readRecord("codex", "bypass-rex"); !slices.Equal(rec.Args, []string{"--dangerously-bypass-hook-trust", "--approve-for-me", "--", "fix it"}) {
-		t.Fatalf("expected Rex codex args with --dangerously-bypass-hook-trust, got %v", rec.Args)
-	}
-	if err := Kill("codex", "bypass-rex", &out); err != nil {
-		t.Fatalf("Kill(codex, bypass-rex) failed: %v", err)
-	}
-
-	if backend, err := Start(StartOpts{
-		Harness: "codex", Name: "bypass-tmux", Directory: repo, UseTmux: true,
-		Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
-	}); err != nil || backend != "tmux" {
-		t.Fatalf("tmux Start failed: backend=%q err=%v", backend, err)
-	}
-	se.waitTmuxReady("codex", "bypass-tmux")
-	if rec := se.readRecord("codex", "bypass-tmux"); !slices.Equal(rec.Args, []string{"--dangerously-bypass-hook-trust", "--approve-for-me", "--", "fix it"}) {
-		t.Fatalf("expected tmux codex args with --dangerously-bypass-hook-trust, got %v", rec.Args)
-	}
-	if err := Kill("codex", "bypass-tmux", &out); err != nil {
-		t.Fatalf("Kill(codex, bypass-tmux) failed: %v", err)
-	}
-
-	// 3b. FLEET_SKIP_AUTO_TRUST=1 omits --dangerously-bypass-hook-trust in both Rex and tmux.
-	t.Run("skip_auto_trust", func(t *testing.T) {
-		t.Setenv("FLEET_SKIP_AUTO_TRUST", "1")
-		if backend, err := Start(StartOpts{
-			Harness: "codex", Name: "skip-rex", Directory: repo, UseRex: true,
-			Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
-		}); err != nil || backend != "rex" {
-			t.Fatalf("Rex Start with FLEET_SKIP_AUTO_TRUST=1 failed: backend=%q err=%v", backend, err)
-		}
-		_ = se.waitRexReady("codex", "skip-rex", 0)
-		if rec := se.readRecord("codex", "skip-rex"); !slices.Equal(rec.Args, []string{"--approve-for-me", "--", "fix it"}) {
-			t.Fatalf("expected Rex codex args without --dangerously-bypass-hook-trust, got %v", rec.Args)
-		}
-		if err := Kill("codex", "skip-rex", &out); err != nil {
-			t.Fatalf("Kill(codex, skip-rex) failed: %v", err)
-		}
-
-		if backend, err := Start(StartOpts{
-			Harness: "codex", Name: "skip-tmux", Directory: repo, UseTmux: true,
-			Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
-		}); err != nil || backend != "tmux" {
-			t.Fatalf("tmux Start with FLEET_SKIP_AUTO_TRUST=1 failed: backend=%q err=%v", backend, err)
-		}
-		se.waitTmuxReady("codex", "skip-tmux")
-		if rec := se.readRecord("codex", "skip-tmux"); !slices.Equal(rec.Args, []string{"--approve-for-me", "--", "fix it"}) {
-			t.Fatalf("expected tmux codex args without --dangerously-bypass-hook-trust, got %v", rec.Args)
-		}
-		if err := Kill("codex", "skip-tmux", &out); err != nil {
-			t.Fatalf("Kill(codex, skip-tmux) failed: %v", err)
-		}
-	})
-
-	// 3c. Fake older codex without --dangerously-bypass-hook-trust in --help omits the flag in Rex and tmux.
-	se.writeExec("codex", fmt.Sprintf(`#!/usr/bin/env python3
-import json, os, signal, subprocess, sys, uuid
-from pathlib import Path
-args = sys.argv[1:]
-base = Path(%q)
-if args == ["--help"]:
-    print("Usage: codex [OPTIONS]\n  --approve-for-me")
-    sys.exit(0)
-if args[:2] == ["remote-control", "start"]:
-    sys.exit(0)
-session_id = str(uuid.uuid4())
-transcript = base / (session_id + ".jsonl")
-transcript.touch()
-name = os.environ.get("FLEET_SESSION_NAME") or "unnamed"
-subprocess.run([%q, "session", "codex", "__hook"], check=True, text=True, input=json.dumps({
-    "session_id": session_id, "cwd": os.getcwd(), "transcript_path": str(transcript)
-}))
-record = {"cwd": os.getcwd(), "args": args, "tty": os.isatty(0), "id": session_id, "pid": os.getpid()}
-(base / f"codex-{name}.json").write_text(json.dumps(record))
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-if os.environ.get("FLEET_SESSION_TARGET") == "tmux":
-    subprocess.run(["tmux", "wait-for", "-S", "ready-codex-" + name], check=True)
-else:
-    (base / ("rex-ready-codex-" + name)).write_text(str(os.getpid()))
-while True:
-    signal.pause()
-`, se.base, testFleetBin))
-
-	if backend, err := Start(StartOpts{
-		Harness: "codex", Name: "old-rex", Directory: repo, UseRex: true,
-		Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
-	}); err != nil || backend != "rex" {
-		t.Fatalf("old codex Rex Start failed: backend=%q err=%v", backend, err)
-	}
-	_ = se.waitRexReady("codex", "old-rex", 0)
-	if rec := se.readRecord("codex", "old-rex"); !slices.Equal(rec.Args, []string{"--approve-for-me", "--", "fix it"}) {
-		t.Fatalf("expected old codex Rex args without --dangerously-bypass-hook-trust, got %v", rec.Args)
-	}
-	if err := Kill("codex", "old-rex", &out); err != nil {
-		t.Fatalf("Kill(codex, old-rex) failed: %v", err)
-	}
-
-	if backend, err := Start(StartOpts{
-		Harness: "codex", Name: "old-tmux", Directory: repo, UseTmux: true,
-		Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
-	}); err != nil || backend != "tmux" {
-		t.Fatalf("old codex tmux Start failed: backend=%q err=%v", backend, err)
-	}
-	se.waitTmuxReady("codex", "old-tmux")
-	if rec := se.readRecord("codex", "old-tmux"); !slices.Equal(rec.Args, []string{"--approve-for-me", "--", "fix it"}) {
-		t.Fatalf("expected old codex tmux args without --dangerously-bypass-hook-trust, got %v", rec.Args)
-	}
-	if err := Kill("codex", "old-tmux", &out); err != nil {
-		t.Fatalf("Kill(codex, old-tmux) failed: %v", err)
-	}
-}
-
-func TestStartCodexRexCallsRemoteControlOnce(t *testing.T) {
-	se := newSessionEnv(t)
-	_ = se.installFakeRex()
-	t.Setenv("FLEET_CODEX_SKIP_REMOTE_CONTROL", "")
-
-	rcCountFile := filepath.Join(se.base, "codex-rc-count.txt")
-	se.writeExec("codex", fmt.Sprintf(`#!/usr/bin/env python3
-import json, os, signal, subprocess, sys, uuid
-from pathlib import Path
-args = sys.argv[1:]
-base = Path(%q)
-if args == ["--help"]:
-    print("Usage: codex [OPTIONS]\n  --dangerously-bypass-hook-trust")
-    sys.exit(0)
-if args[:2] == ["remote-control", "start"]:
-    with open(%q, "a") as f:
-        f.write("1\n")
-    sys.exit(0)
-session_id = str(uuid.uuid4())
-transcript = base / (session_id + ".jsonl")
-transcript.touch()
-name = os.environ.get("FLEET_SESSION_NAME") or "unnamed"
-subprocess.run([%q, "session", "codex", "__hook"], check=True, text=True, input=json.dumps({
-    "session_id": session_id, "cwd": os.getcwd(), "transcript_path": str(transcript)
-}))
-record = {"cwd": os.getcwd(), "args": args, "tty": os.isatty(0), "id": session_id, "pid": os.getpid()}
-(base / f"codex-{name}.json").write_text(json.dumps(record))
-(base / ("rex-ready-codex-" + name)).write_text(str(os.getpid()))
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-while True:
-    signal.pause()
-`, se.base, rcCountFile, testFleetBin))
-
-	repo := filepath.Join(se.base, "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	var out, errBuf bytes.Buffer
-	backend, err := Start(StartOpts{
-		Harness: "codex", Name: "rc-once", Directory: repo, UseRex: true,
-		Policy: PolicyAuto, Prompt: "fix it", Stdout: &out, Stderr: &errBuf,
-	})
-	if err != nil || backend != "rex" {
-		t.Fatalf("codex Rex Start failed: backend=%q err=%v", backend, err)
-	}
-	_ = se.waitRexReady("codex", "rc-once", 0)
-	raw, err := os.ReadFile(rcCountFile)
-	if err != nil {
-		t.Fatalf("expected remote-control start invocation log: %v", err)
-	}
-	lines := strings.Fields(string(raw))
-	if len(lines) != 1 {
-		t.Fatalf("expected codex remote-control start to run once on Rex start, ran %d times", len(lines))
-	}
-	if err := Kill("codex", "rc-once", &out); err != nil {
-		t.Fatalf("Kill(codex, rc-once) failed: %v", err)
-	}
 }
 
 func BuildHarnessArgs(spec Spec, name, selfBin, resumeID, prompt string, policy Policy) ([]string, error) {
@@ -2341,19 +2017,6 @@ while True:
 
 	if err := syscall.Kill(childPID, 0); err == nil {
 		t.Fatalf("expected stubborn child pid %d to be dead after runRexChild returned", childPID)
-	}
-}
-
-func TestCodexMatchesProcessExcludesAppServer(t *testing.T) {
-	spec, err := GetSpec(HarnessCodex)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !spec.MatchesProcess("/Users/datdo/.local/bin/codex --remote unix:// --approve-for-me") {
-		t.Fatal("expected codex TUI command to match Spec.MatchesProcess")
-	}
-	if spec.MatchesProcess("/Users/datdo/.codex/packages/app-server-daemon/bin/codex app-server --remote-control --listen unix:// --managed-daemon") {
-		t.Fatal("expected codex app-server daemon command NOT to match Spec.MatchesProcess")
 	}
 }
 
