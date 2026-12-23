@@ -601,11 +601,20 @@ func (e *Engine) prepareV9BriefingFields(
 				Facts:           prep.facts,
 				OpenLoops:       prep.loops,
 				CardBlocks:      blocks,
+				ExternalLinks:   pkt.ExternalLinks,
 			}
-			if target != nil && len(probe.Tracks) == 0 {
+			if target != nil {
 				probe.Tracks = target.Tracks
+				probe.SuggestedActions = target.SuggestedActions
+				probe.AttachedSessions = target.AttachedSessions
 			}
-			surface = buildDefaultBriefingA2UISurface(probe)
+			sctx := briefingSurfaceContext{
+				Brief:         probe,
+				RawEvents:     pkt.RawEvents,
+				ExtractedMeta: extractRawEventMetaKV(pkt.RawEvents),
+				VaultNotes:    extractBriefingVaultNotes(blocks),
+			}
+			surface = buildDefaultBriefingA2UISurfaceWithContext(sctx)
 			surfaceRev = briefingSurfacePrefixAuto + computeBriefingSurfaceRev(surface, pkt.ID+"|default")
 		}
 	}

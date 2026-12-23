@@ -374,33 +374,61 @@ func TestBriefingReworkDefaultVisualSurfaceAndHealing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	built := buildDefaultBriefingA2UISurface(BriefingItem{
-		ID:              "br-mail-1",
-		Category:        "mail",
-		CardKind:        "message_thread",
-		AttentionKind:   AttentionNeedsYou,
-		Headline:        "Peter O'Neill asks to chat after 4pm EST",
-		Summary:         "Can we chat after 4pm EST today?",
-		SuggestedAction: "Reply with your availability.",
-		LiveStatus:      "Opened thread",
-		CardBlocks: []BriefingBlock{{
-			Kind: BlockKindConversation,
-			Data: map[string]any{
-				"room":          "gsuite:email:dat@example.com:12345",
-				"sender":        "Peter O'Neill",
-				"awaiting_from": "user",
-				"preview":       "Can we chat after 4pm EST today?",
-			},
-		}},
+	built := buildDefaultBriefingA2UISurfaceWithContext(briefingSurfaceContext{
+		Brief: BriefingItem{
+			ID:              "br-mail-1",
+			Category:        "mail",
+			CardKind:        "message_thread",
+			AttentionKind:   AttentionNeedsYou,
+			Headline:        "Peter O'Neill asks to chat after 4pm EST",
+			Summary:         "Can we chat after 4pm EST today?",
+			SuggestedAction: "Reply with your availability.",
+			LiveStatus:      "Opened thread",
+			CardBlocks: []BriefingBlock{{
+				Kind: BlockKindConversation,
+				Data: map[string]any{
+					"room":          "gsuite:email:dat@example.com:12345",
+					"sender":        "Peter O'Neill",
+					"awaiting_from": "user",
+					"preview":       "Can we chat after 4pm EST today?",
+				},
+			}},
+			SuggestedActions: []BriefingSuggestedAction{{
+				ID:       "act-spawn",
+				Kind:     "action",
+				Label:    "Spawn session",
+				ActionID: "spawn_session",
+				Args:     map[string]any{"name": "peter-followup"},
+			}},
+			ExternalLinks: []events.EventLink{{
+				Label: "Open in Gmail",
+				URL:   "https://mail.google.com/mail/u/0/#inbox/123",
+			}},
+		},
+		ExtractedMeta: []map[string]any{
+			{"key": "Attachments", "value": "jd.pdf"},
+		},
+		VaultNotes: []map[string]any{
+			{"vault": "primary", "path": "meetings/peter.md", "title": "peter-prep", "snippet": "Confirm comp range."},
+		},
 	})
 	if !isValidBriefingA2UISurface(built) {
 		t.Fatalf("expected valid canonical A2UI v0.9 surface, got %+v", built)
 	}
-	if strings.Contains(marshalDigestJSON(built, "{}"), "gsuite:email:") {
-		t.Fatalf("expected opaque gsuite room ID stripped from surface, got %+v", built)
+	builtJSON := marshalDigestJSON(built, "{}")
+	if strings.Contains(builtJSON, "gsuite:email:") {
+		t.Fatalf("expected opaque gsuite room ID stripped from surface, got %s", builtJSON)
 	}
-	if !strings.Contains(marshalDigestJSON(built, "{}"), "Draft reply") {
-		t.Fatalf("expected contextual Draft reply quick action, got %+v", built)
+	if strings.Contains(builtJSON, `"text":"Needs you"`) || strings.Contains(builtJSON, `"text":"Opened thread"`) {
+		t.Fatalf("expected header badges NOT duplicated inside surface, got %s", builtJSON)
+	}
+	if strings.Contains(builtJSON, `"Draft reply"`) || strings.Contains(builtJSON, `"Suggest action"`) {
+		t.Fatalf("expected no fake assistant-proxy buttons, got %s", builtJSON)
+	}
+	for _, want := range []string{`"action:spawn_session"`, `"briefing.open_url"`, `"briefing.open_vault"`, `"jd.pdf"`, `Confirm comp range.`} {
+		if !strings.Contains(builtJSON, want) {
+			t.Fatalf("expected %s in rich direct-action surface, got %s", want, builtJSON)
+		}
 	}
 
 	legacyBroken := map[string]any{
@@ -430,7 +458,7 @@ func TestBriefingReworkDefaultVisualSurfaceAndHealing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.store.SetBriefingUISurface(br.ID, legacyBroken, "broken-old", false); err != nil {
+	if _, err := eng.store.SetBriefingUISurface(br.ID, legacyBroken, "auto:old123", false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -445,16 +473,16 @@ func TestBriefingReworkDefaultVisualSurfaceAndHealing(t *testing.T) {
 			break
 		}
 	}
-	if healed == nil || !isValidBriefingA2UISurface(healed.UISurface) {
-		t.Fatalf("expected GetLiveBriefingBoard to heal broken surface, got %+v", healed)
+	if healed == nil || !isValidBriefingA2UISurface(healed.UISurface) || !strings.HasPrefix(healed.UISurfaceRev, "auto2:") {
+		t.Fatalf("expected GetLiveBriefingBoard to upgrade stale surface to auto2:, got %+v", healed)
 	}
 
 	generated, err := eng.GenerateBriefingUISurface(t.Context(), br.ID, "Summarize recruiter request")
 	if err != nil {
 		t.Fatalf("GenerateBriefingUISurface: %v", err)
 	}
-	if !strings.HasPrefix(generated.UISurfaceRev, "llm:") || !isValidBriefingA2UISurface(generated.UISurface) {
-		t.Fatalf("expected llm:-prefixed valid A2UI surface after OP key resolution, got rev=%q surf=%+v", generated.UISurfaceRev, generated.UISurface)
+	if !strings.HasPrefix(generated.UISurfaceRev, "llm2:") || !isValidBriefingA2UISurface(generated.UISurface) {
+		t.Fatalf("expected llm2:-prefixed valid A2UI surface after OP key resolution, got rev=%q surf=%+v", generated.UISurfaceRev, generated.UISurface)
 	}
 	mu.Lock()
 	defer mu.Unlock()
