@@ -140,4 +140,45 @@ describe('ExternalLinkChips', () => {
     expect(gmailApp.getAttribute('href')).toBe('message://%3Cabc%40example.com%3E');
     expect(gmailApp.getAttribute('target')).toBeNull();
   });
+
+  it('defaults Gmail links to native Gmail app href on iOS and Android with Web fallback', () => {
+    const androidIntent =
+      'intent://mail.google.com/mail/u/0/#Intent;scheme=https;package=com.google.android.gm;S.browser_fallback_url=https%3A%2F%2Fmail.google.com%2Fmail%2Fu%2F0%2F%23all%2Ft1;end';
+
+    const links = [
+      {
+        rel: 'source',
+        provider: 'gmail',
+        label: 'Gmail',
+        url: 'https://mail.google.com/mail/u/0/#all/t1',
+        app_urls: {
+          macos: 'message://%3Cabc%40example.com%3E',
+          ios: 'googlegmail:///',
+          android: androidIntent,
+        },
+      },
+    ];
+
+    render(ExternalLinkChips, { props: { links, platform: 'ios' } });
+
+    const iosPrimary = screen.getByRole('link', { name: /^Gmail$/ });
+    expect(iosPrimary.getAttribute('href')).toBe('googlegmail:///');
+    expect(iosPrimary.getAttribute('target')).toBeNull();
+
+    const iosWeb = screen.getByRole('link', { name: 'Gmail (Open in browser)' });
+    expect(iosWeb.getAttribute('href')).toBe('https://mail.google.com/mail/u/0/#all/t1');
+    expect(iosWeb.getAttribute('target')).toBe('_blank');
+
+    cleanup();
+
+    render(ExternalLinkChips, { props: { links, platform: 'android' } });
+
+    const androidPrimary = screen.getByRole('link', { name: /^Gmail$/ });
+    expect(androidPrimary.getAttribute('href')).toBe(androidIntent);
+    expect(androidPrimary.getAttribute('target')).toBeNull();
+
+    const androidWeb = screen.getByRole('link', { name: 'Gmail (Open in browser)' });
+    expect(androidWeb.getAttribute('href')).toBe('https://mail.google.com/mail/u/0/#all/t1');
+    expect(androidWeb.getAttribute('target')).toBe('_blank');
+  });
 });

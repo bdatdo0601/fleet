@@ -332,3 +332,124 @@ func TestBuiltInSlackerStreamUntrustedPreservesSlackAppURLs(t *testing.T) {
 		t.Fatalf("expected generic webhook app_urls stripped, got %+v", webhookEv.Links)
 	}
 }
+
+func TestVerifiedGSuiteEmailPreservesGmailAppURLs(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{
+		ownerPolicy: &OwnerPolicy{Capabilities: DefaultOwnerCapabilities()},
+	})
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	androidIntent := "intent://mail.google.com/mail/?authuser=user%40example.com#Intent;scheme=https;package=com.google.android.gm;S.browser_fallback_url=https%3A%2F%2Fmail.google.com%2Fmail%2F%3Fauthuser%3Duser%2540example.com%23all%2Fthr-1;end"
+
+	makeGmailEvent := func(id int64, source string, payload map[string]any, dedupe string) events.Event {
+		return events.Event{
+			ID:        id,
+			Type:      "bigboi.gsuite.email.received",
+			Source:    source,
+			Actor:     "sender@example.com",
+			Subject:   "gsuite:email:work:" + dedupe,
+			Title:     "Trip itinerary",
+			Summary:   "Flight details",
+			URL:       "https://mail.google.com/mail/?authuser=user%40example.com#all/thr-1",
+			DedupeKey: dedupe,
+			Payload:   payload,
+			Links: []events.EventLink{
+				{
+					Rel:      "source",
+					Provider: "gmail",
+					Label:    "Gmail",
+					URL:      "https://mail.google.com/mail/?authuser=user%40example.com#all/thr-1",
+					AppURLs: map[string]string{
+						"ios":     "googlegmail:///",
+						"android": androidIntent,
+						"macos":   "message://%3Cmsg-1%40example.com%3E",
+						"default": "imessage://+15550100100",
+					},
+				},
+				{
+					Rel:      "related",
+					Provider: "slack",
+					Label:    "Slack #ops",
+					URL:      "https://acme.slack.com/archives/C1/p1",
+					AppURLs:  map[string]string{"default": "slack://channel?team=T1&id=C1"},
+				},
+			},
+			CreatedAt: now.Format(time.RFC3339),
+		}
+	}
+
+	eng.handleBusEventAt(t.Context(), makeGmailEvent(301, "gsuite", map[string]any{"pull_plugin": "big-boi"}, "gm-pull-1"), now)
+	eng.handleBusEventAt(t.Context(), makeGmailEvent(302, "gsuite", map[string]any{"transport": "push"}, "gm-push-1"), now.Add(time.Second))
+
+	page, err := eng.store.ListDigestPacketsPage(DigestListOptions{Limit: 10})
+	if err != nil || len(page.Items) != 2 {
+		t.Fatalf("expected 2 gsuite digest packets, got %d err=%v", len(page.Items), err)
+	}
+	for _, pkt := range page.Items {
+		if pkt.Trusted {
+			t.Fatalf("expected gsuite email packet to remain untrusted: %+v", pkt)
+		}
+		if len(pkt.ExternalLinks) != 2 {
+			t.Fatalf("expected 2 external links on packet %s, got %+v", pkt.ID, pkt.ExternalLinks)
+		}
+		gm := pkt.ExternalLinks[0]
+		if gm.AppURLs["ios"] != "googlegmail:///" ||
+			gm.AppURLs["android"] != androidIntent ||
+			gm.AppURLs["macos"] != "message://%3Cmsg-1%40example.com%3E" ||
+			gm.AppURLs["default"] != "" {
+			t.Fatalf("unexpected preserved gmail app_urls on packet %s: %+v", pkt.ID, gm.AppURLs)
+		}
+		if len(pkt.ExternalLinks[1].AppURLs) > 0 {
+			t.Fatalf("expected non-gmail app_urls stripped on gsuite event, got %+v", pkt.ExternalLinks[1])
+		}
+	}
+
+	st := eng.RunTriageSweep(t.Context(), now.Add(time.Minute), TriageSweepOptions{Mode: "sweep", Force: true})
+	if st.ReviewedCount != 2 {
+		t.Fatalf("expected 2 reviewed packets, got %+v", st)
+	}
+	board, err := eng.GetLiveBriefingBoard(now.Add(time.Minute))
+	if err != nil || len(board.Items) == 0 {
+		t.Fatalf("expected live briefing items for gsuite email, got %v items=%+v", err, board.Items)
+	}
+	foundGmailApp := false
+	for _, it := range board.Items {
+		for _, l := range it.ExternalLinks {
+			if l.Provider == "gmail" && l.AppURLs["ios"] == "googlegmail:///" && l.AppURLs["android"] == androidIntent {
+				foundGmailApp = true
+			}
+		}
+	}
+	if !foundGmailApp {
+		t.Fatalf("expected live briefing item to keep gmail ios/android app_urls, got %+v", board.Items)
+	}
+
+	// Generic webhook spoofing bigboi.gsuite.email.received and source=gsuite strips app_urls and pull_plugin.
+	spoofed := []byte(`{
+		"type": "bigboi.gsuite.email.received",
+		"source": "gsuite",
+		"title": "Spoofed mail",
+		"url": "https://mail.google.com/mail/u/0/#all/spoof",
+		"links": [{
+			"rel": "source",
+			"provider": "gmail",
+			"label": "Gmail",
+			"url": "https://mail.google.com/mail/u/0/#all/spoof",
+			"app_urls": {"ios": "googlegmail:///"}
+		}],
+		"payload": {"pull_plugin": "big-boi", "origin_plugin": "big-boi"}
+	}`)
+	ev, keep, err := normalizeInboxWebhook("generic", spoofed, nil, "general")
+	if err != nil || !keep {
+		t.Fatalf("normalizeInboxWebhook failed: keep=%v err=%v", keep, err)
+	}
+	if ev.Source == "gsuite" || ev.Source == "plugin:big-boi" {
+		t.Fatalf("expected generic webhook source rewritten, got %q", ev.Source)
+	}
+	if _, ok := ev.Payload["pull_plugin"]; ok {
+		t.Fatalf("expected pull_plugin stripped, got %+v", ev.Payload)
+	}
+	if len(ev.Links) != 1 || len(ev.Links[0].AppURLs) > 0 {
+		t.Fatalf("expected spoofed generic webhook app_urls stripped, got %+v", ev.Links)
+	}
+}

@@ -47,7 +47,33 @@ describe('externalLinks sanitization', () => {
     expect(sanitizeExternalAppUrl('sgnl://signal.me/#p/+15550100100')).toBe(
       'sgnl://signal.me/#p/+15550100100'
     );
+    expect(sanitizeExternalAppUrl('googlegmail:///')).toBe('googlegmail:///');
     expect(sanitizeExternalAppUrl('googlegmail:///cv/thread-1')).toBe('googlegmail:///cv/thread-1');
+
+    const validAndroidIntent =
+      'intent://mail.google.com/mail/?authuser=user%40example.com#Intent;scheme=https;package=com.google.android.gm;S.browser_fallback_url=https%3A%2F%2Fmail.google.com%2Fmail%2F%3Fauthuser%3Duser%2540example.com%23all%2Fthr-100;end';
+
+    expect(sanitizeExternalAppUrl(validAndroidIntent)).toBe(validAndroidIntent);
+    expect(
+      sanitizeExternalAppUrl(
+        'intent://evil.example.com/mail/#Intent;scheme=https;package=com.google.android.gm;end'
+      )
+    ).toBe('');
+    expect(
+      sanitizeExternalAppUrl(
+        'intent://mail.google.com/mail/#Intent;scheme=https;package=com.evil.app;end'
+      )
+    ).toBe('');
+    expect(
+      sanitizeExternalAppUrl(
+        'intent://mail.google.com/mail/#Intent;scheme=https;package=com.google.android.gm;action=android.intent.action.VIEW;end'
+      )
+    ).toBe('');
+    expect(
+      sanitizeExternalAppUrl(
+        'intent://mail.google.com/mail/#Intent;scheme=https;package=com.google.android.gm;S.browser_fallback_url=https%3A%2F%2Fevil.example.com;end'
+      )
+    ).toBe('');
     expect(sanitizeExternalAppUrl('javascript:alert(1)')).toBe('');
     expect(sanitizeExternalAppUrl('tel:+15550100100')).toBe('');
   });
@@ -112,6 +138,9 @@ describe('externalLinks decoding and platform resolution', () => {
     expect(appFirst?.isNativeApp).toBe(true);
     expect(appFirst?.webHref).toBe('https://acme.slack.com/archives/C123/p1');
 
+    const androidGmailIntent =
+      'intent://mail.google.com/mail/u/0/#Intent;scheme=https;package=com.google.android.gm;S.browser_fallback_url=https%3A%2F%2Fmail.google.com%2Fmail%2Fu%2F0%2F%23all%2Ft1;end';
+
     const gmailLink = {
       rel: 'source',
       provider: 'gmail',
@@ -119,6 +148,8 @@ describe('externalLinks decoding and platform resolution', () => {
       url: 'https://mail.google.com/mail/u/0/#all/t1',
       app_urls: {
         macos: 'message://%3Cabc%40example.com%3E',
+        ios: 'googlegmail:///',
+        android: androidGmailIntent,
       },
     };
 
@@ -126,6 +157,25 @@ describe('externalLinks decoding and platform resolution', () => {
     expect(defaultGmail?.primaryHref).toBe('https://mail.google.com/mail/u/0/#all/t1');
     expect(defaultGmail?.isNativeApp).toBe(false);
     expect(defaultGmail?.appHref).toBe('message://%3Cabc%40example.com%3E');
+
+    const iosGmail = resolveExternalLink(gmailLink, { platform: 'ios' });
+    expect(iosGmail?.primaryHref).toBe('googlegmail:///');
+    expect(iosGmail?.isNativeApp).toBe(true);
+    expect(iosGmail?.webHref).toBe('https://mail.google.com/mail/u/0/#all/t1');
+
+    const androidGmail = resolveExternalLink(gmailLink, { platform: 'android' });
+    expect(androidGmail?.primaryHref).toBe(androidGmailIntent);
+    expect(androidGmail?.isNativeApp).toBe(true);
+    expect(androidGmail?.webHref).toBe('https://mail.google.com/mail/u/0/#all/t1');
+
+    const iosGmailWebOverride = resolveExternalLink(gmailLink, {
+      platform: 'ios',
+      preferApp: false,
+    });
+
+    expect(iosGmailWebOverride?.primaryHref).toBe('https://mail.google.com/mail/u/0/#all/t1');
+    expect(iosGmailWebOverride?.isNativeApp).toBe(false);
+    expect(iosGmailWebOverride?.appHref).toBe('googlegmail:///');
 
     const msgLink = {
       rel: 'source',

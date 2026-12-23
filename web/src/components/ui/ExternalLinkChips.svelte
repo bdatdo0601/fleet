@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { ClientPlatform } from "../../lib/chat/sessionsDeepLink";
   import {
     type ExternalLink,
     PREFER_NATIVE_APP_KEY,
@@ -11,6 +12,7 @@
     max?: number;
     compact?: boolean;
     preferApp?: boolean;
+    platform?: ClientPlatform;
     className?: string;
   }
 
@@ -19,6 +21,7 @@
     max = 3,
     compact = false,
     preferApp = undefined,
+    platform = undefined,
     className = "",
   }: Props = $props();
 
@@ -40,7 +43,7 @@
   const effectivePreferApp = $derived(preferApp ?? storedPreferApp);
 
   const resolved = $derived.by(() => {
-    const raw = resolveExternalLinks(links, { preferApp: effectivePreferApp });
+    const raw = resolveExternalLinks(links, { preferApp: effectivePreferApp, platform });
     const out: Array<(typeof raw)[number] & { count: number }> = [];
     const byKey = new Map<string, (typeof out)[number]>();
 

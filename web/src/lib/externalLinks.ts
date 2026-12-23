@@ -15,6 +15,7 @@ const ALLOWED_REL = new Set(['source', 'thread', 'web', 'related']);
 const ALLOWED_PLATFORMS = new Set(['default', 'macos', 'ios', 'android']);
 const SLACK_ALLOWED_HOSTS = new Set(['channel', 'open', 'user']);
 const DEFAULT_PREFER_APP_PROVIDERS = new Set(['slack']);
+const MOBILE_DEFAULT_PREFER_APP_PROVIDERS = new Set(['gmail']);
 
 export interface ExternalLink {
   rel?: string;
@@ -82,6 +83,74 @@ function isAllowedMessagingAppUri(parsed: URL, trimmed: string) {
   return Boolean(parsed.hostname || parsed.pathname.replace(/^\/+/, ''));
 }
 
+function isValidGmailIntentFallback(enc: string) {
+  if (!enc || enc.includes('+')) {
+    return false;
+  }
+
+  try {
+    const safeFb = sanitizeExternalWebUrl(decodeURIComponent(enc));
+
+    return Boolean(safeFb && new URL(safeFb).hostname.toLowerCase() === 'mail.google.com');
+  } catch {
+    return false;
+  }
+}
+
+function extractGmailIntentInner(hash: string) {
+  let frag = hash.startsWith('#') ? hash.slice(1) : '';
+
+  if (frag.endsWith(';')) {
+    frag = frag.slice(0, -1);
+  }
+
+  if (!(frag.startsWith('Intent;') && frag.endsWith(';end'))) {
+    return '';
+  }
+
+  return frag.slice('Intent;'.length, -';end'.length);
+}
+
+function isValidGmailIntentTokens(inner: string) {
+  let hasHttps = false;
+  let hasGmailPkg = false;
+  let hasFallback = false;
+
+  for (const tok of inner.split(';')) {
+    if (tok === 'scheme=https') {
+      hasHttps = true;
+    } else if (tok === 'package=com.google.android.gm') {
+      hasGmailPkg = true;
+    } else if (tok.startsWith('S.browser_fallback_url=') && !hasFallback) {
+      if (!isValidGmailIntentFallback(tok.slice('S.browser_fallback_url='.length))) {
+        return false;
+      }
+
+      hasFallback = true;
+    } else {
+      return false;
+    }
+  }
+
+  return hasHttps && hasGmailPkg;
+}
+
+function isAllowedGmailAndroidIntentUrl(parsed: URL) {
+  const validBase =
+    parsed.protocol.toLowerCase() === 'intent:' &&
+    !(parsed.username || parsed.password || parsed.port) &&
+    parsed.hostname.toLowerCase() === 'mail.google.com' &&
+    parsed.pathname.startsWith('/mail');
+
+  if (!validBase) {
+    return false;
+  }
+
+  const inner = extractGmailIntentInner(parsed.hash);
+
+  return Boolean(inner && isValidGmailIntentTokens(inner));
+}
+
 function isAllowedParsedAppUrl(parsed: URL, trimmed: string) {
   const proto = parsed.protocol.toLowerCase();
   const host = parsed.hostname.toLowerCase();
@@ -95,6 +164,8 @@ function isAllowedParsedAppUrl(parsed: URL, trimmed: string) {
     case 'rex:':
     case 'googlegmail:':
       return Boolean(host || parsed.pathname);
+    case 'intent:':
+      return isAllowedGmailAndroidIntentUrl(parsed);
     case 'sms:':
     case 'imessage:':
       return isAllowedMessagingAppUri(parsed, trimmed);
@@ -312,6 +383,17 @@ function pickPlatformAppHref(
   return sanitizeExternalAppUrl(appUrls.default);
 }
 
+function defaultPreferAppFor(provider: string, platform: ClientPlatform) {
+  if (DEFAULT_PREFER_APP_PROVIDERS.has(provider)) {
+    return true;
+  }
+
+  return (
+    (platform === 'ios' || platform === 'android') &&
+    MOBILE_DEFAULT_PREFER_APP_PROVIDERS.has(provider)
+  );
+}
+
 /**
  * Resolve one ExternalLink for the active browser/OS platform into primary and alternate anchors.
  */
@@ -328,7 +410,7 @@ export function resolveExternalLink(
   }
 
   const provider = (link.provider || '').trim().toLowerCase() || 'web';
-  const preferApp = opts.preferApp ?? DEFAULT_PREFER_APP_PROVIDERS.has(provider);
+  const preferApp = opts.preferApp ?? defaultPreferAppFor(provider, platform);
   const rel = (link.rel || '').trim().toLowerCase() || 'related';
   const label = (link.label || '').trim().slice(0, 40) || providerShortLabel(provider);
   const useAppPrimary = Boolean(appHref && (preferApp || !webHref));

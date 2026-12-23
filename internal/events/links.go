@@ -109,9 +109,64 @@ func validateParsedAppURL(u *url.URL) string {
 			return ""
 		}
 		return u.String()
+	case "intent":
+		return validateGmailAndroidIntentURL(u)
 	default:
 		return ""
 	}
+}
+
+func isValidGmailIntentFallback(enc string) bool {
+	if enc == "" || strings.Contains(enc, "+") {
+		return false
+	}
+	decoded, err := url.PathUnescape(enc)
+	if err != nil {
+		return false
+	}
+	safeFB := SanitizeExternalWebURL(decoded)
+	if safeFB == "" {
+		return false
+	}
+	fb, err := url.Parse(safeFB)
+	return err == nil && strings.EqualFold(fb.Hostname(), "mail.google.com")
+}
+
+func validateGmailAndroidIntentURL(u *url.URL) string {
+	if !strings.EqualFold(u.Scheme, "intent") || u.User != nil || u.Port() != "" {
+		return ""
+	}
+	if !strings.EqualFold(u.Hostname(), "mail.google.com") || !strings.HasPrefix(u.Path, "/mail") {
+		return ""
+	}
+	frag := strings.TrimSuffix(u.Fragment, ";")
+	if !strings.HasPrefix(frag, "Intent;") || !strings.HasSuffix(frag, ";end") {
+		return ""
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(frag, "Intent;"), ";end")
+	if inner == "" {
+		return ""
+	}
+	var hasHTTPS, hasGmailPkg, hasFallback bool
+	for tok := range strings.SplitSeq(inner, ";") {
+		switch {
+		case tok == "scheme=https":
+			hasHTTPS = true
+		case tok == "package=com.google.android.gm":
+			hasGmailPkg = true
+		case strings.HasPrefix(tok, "S.browser_fallback_url=") && !hasFallback:
+			if !isValidGmailIntentFallback(strings.TrimPrefix(tok, "S.browser_fallback_url=")) {
+				return ""
+			}
+			hasFallback = true
+		default:
+			return ""
+		}
+	}
+	if !hasHTTPS || !hasGmailPkg {
+		return ""
+	}
+	return u.String()
 }
 
 func validateMessagingAppURL(u *url.URL) string {
@@ -255,6 +310,9 @@ func InferProviderFromURL(webURL string, appURLs map[string]string) string {
 		}
 		if prov, ok := appSchemeProviders[strings.ToLower(strings.TrimSpace(scheme))]; ok {
 			return prov
+		}
+		if strings.HasPrefix(strings.ToLower(rawApp), "intent://mail.google.com/") {
+			return "gmail"
 		}
 	}
 	return "web"
