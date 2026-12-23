@@ -1,4 +1,10 @@
-import { getStringProp, isJsonArray, isJsonObject, type JsonValue } from '../decode';
+import {
+  getStringProp,
+  isJsonArray,
+  isJsonObject,
+  type JsonObject,
+  type JsonValue,
+} from '../decode';
 import type {
   AttentionKind,
   BriefingBlock,
@@ -187,6 +193,57 @@ export function decodeUISurface(raw: JsonValue | undefined) {
   }
 
   return Object.keys(raw).length > 0 ? raw : undefined;
+}
+
+function hasItems(value: JsonValue | undefined) {
+  return isJsonArray(value) && value.length > 0;
+}
+
+function isRenderableRootNode(root: JsonObject) {
+  const kind = getStringProp(root, 'component').trim();
+
+  if (!kind) {
+    return false;
+  }
+
+  switch (kind) {
+    case 'Column':
+    case 'Row':
+    case 'Grid':
+      return hasItems(root.children);
+    case 'List':
+      return (
+        hasItems(root.children) ||
+        (isJsonObject(root.children) && getStringProp(root.children, 'componentId') !== '')
+      );
+    case 'Card':
+      return getStringProp(root, 'child') !== '' || hasItems(root.children);
+    case 'Tabs':
+      return hasItems(root.tabItems) || hasItems(root.tabs);
+    case 'Accordion':
+      return hasItems(root.sections);
+    default:
+      return true;
+  }
+}
+
+export function isRenderableBriefingSurface(surface: JsonValue | null | undefined) {
+  if (!(isJsonObject(surface) && isJsonArray(surface.components))) {
+    return false;
+  }
+
+  const comps = surface.components.filter(isJsonObject);
+
+  if (comps.length === 0) {
+    return false;
+  }
+
+  const rootID = getStringProp(surface, 'root').trim();
+
+  const root =
+    (rootID ? comps.find((c) => getStringProp(c, 'id') === rootID) : undefined) ?? comps[0];
+
+  return isRenderableRootNode(root);
 }
 
 export function bucketForTimeDimension(dueAt: string | undefined, nowMs: number) {

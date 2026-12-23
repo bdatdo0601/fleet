@@ -115,6 +115,9 @@ type Engine struct {
 	triageRetryMode          string
 	briefingRecheckLastAt    time.Time
 	briefingQueueMu          sync.Mutex
+	briefingSurfaceMu        sync.Mutex
+	briefingSurfaceInFlight  map[string]string
+	briefingSurfaceSem       chan struct{}
 	loudPingMu               sync.Mutex
 	recentLoudPings          []time.Time
 	eventStream              *eventStream

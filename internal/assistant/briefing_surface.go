@@ -9,8 +9,16 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
+)
+
+const (
+	briefingSurfacePrefixLLM  = "llm:"
+	briefingSurfacePrefixAuto = "auto:"
+	briefingSurfaceMaxConc    = 2
+	briefingSurfaceTimeout    = 30 * time.Second
 )
 
 func computeBriefingSurfaceRev(surface map[string]any, seed string) string {
@@ -21,6 +29,89 @@ func computeBriefingSurfaceRev(surface map[string]any, seed string) string {
 		h.Write(b)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:12]
+}
+
+func extractSurfaceComponents(raw any) ([]map[string]any, bool) {
+	switch v := raw.(type) {
+	case []map[string]any:
+		return v, len(v) > 0
+	case []any:
+		if len(v) == 0 {
+			return nil, false
+		}
+		out := make([]map[string]any, 0, len(v))
+		for _, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, m)
+		}
+		return out, len(out) > 0
+	default:
+		return nil, false
+	}
+}
+
+func hasNonEmptySlice(raw any) bool {
+	switch v := raw.(type) {
+	case []any:
+		return len(v) > 0
+	case []string:
+		return len(v) > 0
+	case []map[string]any:
+		return len(v) > 0
+	default:
+		return false
+	}
+}
+
+// isValidBriefingA2UISurface verifies that a cached briefing surface uses canonical A2UI v0.9
+// fields ("component" + non-empty container "children") and rejects legacy empty "type"/"items" payloads.
+func isValidBriefingA2UISurface(surface map[string]any) bool {
+	if len(surface) == 0 {
+		return false
+	}
+	comps, ok := extractSurfaceComponents(surface["components"])
+	if !ok {
+		return false
+	}
+	byID := make(map[string]map[string]any, len(comps))
+	for _, comp := range comps {
+		id := strings.TrimSpace(strVal(comp["id"]))
+		kind := strings.TrimSpace(strVal(comp["component"]))
+		if id == "" || kind == "" {
+			return false
+		}
+		byID[id] = comp
+	}
+	rootID := strings.TrimSpace(strVal(surface["root"]))
+	root, ok := byID[rootID]
+	if !ok {
+		return false
+	}
+	return isRenderableA2UIRoot(root)
+}
+
+func isRenderableA2UIRoot(root map[string]any) bool {
+	switch strings.TrimSpace(strVal(root["component"])) {
+	case "Column", "Row", "Grid":
+		return hasNonEmptySlice(root["children"])
+	case "List":
+		if hasNonEmptySlice(root["children"]) {
+			return true
+		}
+		tmpl, ok := root["children"].(map[string]any)
+		return ok && strVal(tmpl["componentId"]) != ""
+	case "Card":
+		return strVal(root["child"]) != "" || hasNonEmptySlice(root["children"])
+	case "Tabs":
+		return hasNonEmptySlice(root["tabItems"]) || hasNonEmptySlice(root["tabs"])
+	case "Accordion":
+		return hasNonEmptySlice(root["sections"])
+	default:
+		return true
+	}
 }
 
 // CompileBriefingUISurface compiles compact OpenUI DSL into a strictly A2UI v0.9 surface map (rejecting HTML widgets).
@@ -37,71 +128,526 @@ func CompileBriefingUISurface(dsl, title, summary string) (map[string]any, strin
 		return nil, "", newErr("briefing surfaces must compile to A2UI v0.9", http.StatusBadRequest)
 	}
 	surface, ok := wp.Data.(map[string]any)
-	if !ok || len(surface) == 0 {
-		return nil, "", newErr("compiled A2UI surface was empty", http.StatusBadRequest)
+	if !ok || !isValidBriefingA2UISurface(surface) {
+		return nil, "", newErr("compiled A2UI surface was empty or invalid", http.StatusBadRequest)
 	}
-	return surface, computeBriefingSurfaceRev(surface, cleanDSL), nil
+	return surface, briefingSurfacePrefixLLM + computeBriefingSurfaceRev(surface, cleanDSL), nil
 }
 
-func buildFallbackBriefingA2UISurface(b BriefingItem) map[string]any {
-	components := []map[string]any{
-		{
-			"id":    "root",
-			"type":  "Column",
-			"gap":   "sm",
-			"items": []string{},
-		},
+type a2uiSurfaceBuilder struct {
+	comps []any
+	root  []any
+	seq   int
+}
+
+func (sb *a2uiSurfaceBuilder) nextID(prefix string) string {
+	sb.seq++
+	return fmt.Sprintf("%s_%d", prefix, sb.seq)
+}
+
+func (sb *a2uiSurfaceBuilder) addNode(comp map[string]any) string {
+	id := strVal(comp["id"])
+	sb.comps = append(sb.comps, comp)
+	return id
+}
+
+func (sb *a2uiSurfaceBuilder) addRoot(comp map[string]any) {
+	sb.root = append(sb.root, sb.addNode(comp))
+}
+
+func (sb *a2uiSurfaceBuilder) addStatusRow(b BriefingItem, attKind string) {
+	var badgeIDs []any
+	switch attKind {
+	case AttentionNeedsYou:
+		badgeIDs = append(badgeIDs, sb.addNode(map[string]any{
+			"id":        sb.nextID("badge"),
+			"component": "Badge",
+			"text":      "Needs you",
+			"tone":      "warn",
+		}))
+	case AttentionWaitingOther:
+		badgeIDs = append(badgeIDs, sb.addNode(map[string]any{
+			"id":        sb.nextID("badge"),
+			"component": "Badge",
+			"text":      "Waiting",
+			"tone":      "neutral",
+		}))
 	}
-	var rootItems []string
-	add := func(comp map[string]any) {
-		id := strVal(comp["id"])
-		rootItems = append(rootItems, id)
-		components = append(components, comp)
-	}
-	if b.Summary != "" {
-		add(map[string]any{"id": "summary", "type": "Text", "text": b.Summary})
-	}
-	if b.LiveStatus != "" {
+	if ls := strings.TrimSpace(b.LiveStatus); ls != "" {
 		tone := "info"
-		if DeriveAttentionKind(b) == AttentionNeedsYou {
+		if attKind == AttentionNeedsYou {
 			tone = "warn"
 		}
-		add(map[string]any{"id": "status", "type": "Badge", "label": b.LiveStatus, "tone": tone})
+		badgeIDs = append(badgeIDs, sb.addNode(map[string]any{
+			"id":        sb.nextID("status"),
+			"component": "Badge",
+			"text":      ls,
+			"tone":      tone,
+		}))
 	}
-	if len(b.Facts) > 0 {
-		for i, f := range b.Facts[:min(len(b.Facts), 5)] {
-			add(map[string]any{"id": fmt.Sprintf("fact_%d", i), "type": "Text", "text": "• " + f})
-		}
+	if len(badgeIDs) == 0 {
+		return
 	}
-	if len(b.OpenLoops) > 0 {
-		var rows []map[string]any
-		for _, ol := range b.OpenLoops[:min(len(b.OpenLoops), 6)] {
-			rows = append(rows, map[string]any{"key": cmp.Or(ol.Owner, "open"), "value": ol.Ask})
+	sb.addRoot(map[string]any{
+		"id":        sb.nextID("status_row"),
+		"component": "Row",
+		"children":  badgeIDs,
+	})
+}
+
+func (sb *a2uiSurfaceBuilder) addCardBlock(blk BriefingBlock) {
+	switch blk.Kind {
+	case BlockKindCallout:
+		body := strings.TrimSpace(strVal(blk.Data["body"]))
+		if body == "" {
+			return
 		}
-		add(map[string]any{"id": "loops", "type": "KeyValue", "items": rows})
+		tone := normalizeA2UITone(cmp.Or(strVal(blk.Data["tone"]), blk.Tone))
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("callout"),
+			"component": "Callout",
+			"title":     cmp.Or(strings.TrimSpace(strVal(blk.Data["title"])), strings.TrimSpace(blk.Title), "Note"),
+			"text":      body,
+			"tone":      tone,
+		})
+	case BlockKindMetrics:
+		sb.addMetricsBlock(blk.Data)
+	case BlockKindSchedule:
+		sb.addScheduleBlock(blk.Data)
+	case BlockKindConversation:
+		sb.addConversationBlock(blk.Data)
+	case BlockKindEntityList:
+		sb.addEntityListBlock(blk.Data)
+	case BlockKindKeyValues:
+		sb.addKeyValueBlock(blk.Data, "key", "value")
+	case BlockKindChecklist:
+		sb.addChecklistBlock(blk.Data)
 	}
-	if len(b.Tracks) > 0 {
-		var rows [][]string
-		for _, tr := range b.Tracks[:min(len(b.Tracks), 6)] {
-			rows = append(rows, []string{cmp.Or(tr.KindLabel, tr.Kind), cmp.Or(tr.Label, tr.TraceKey), tr.Status})
+}
+
+func (sb *a2uiSurfaceBuilder) addMetricsBlock(data map[string]any) {
+	items := toAnyMapSlice(data["items"])
+	var ids []any
+	for _, m := range items[:min(len(items), 4)] {
+		label := strings.TrimSpace(strVal(m["label"]))
+		val := strings.TrimSpace(strVal(m["value"]))
+		if label == "" || val == "" {
+			continue
 		}
-		add(map[string]any{
-			"id":      "tracks",
-			"type":    "Table",
-			"columns": []string{"Stream", "Item", "State"},
-			"rows":    rows,
+		node := map[string]any{
+			"id":        sb.nextID("metric"),
+			"component": "Metric",
+			"label":     label,
+			"value":     val,
+		}
+		if delta := strings.TrimSpace(strVal(m["delta"])); delta != "" {
+			node["delta"] = delta
+		}
+		if tone := strVal(m["tone"]); tone != "" {
+			node["tone"] = normalizeA2UITone(tone)
+		}
+		ids = append(ids, sb.addNode(node))
+	}
+	if len(ids) > 0 {
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("metrics"),
+			"component": "Row",
+			"children":  ids,
 		})
 	}
-	components[0]["items"] = rootItems
+}
+
+func (sb *a2uiSurfaceBuilder) addScheduleBlock(data map[string]any) {
+	var rows []any
+	if start := strings.TrimSpace(strVal(data["start_at"])); start != "" {
+		rows = append(rows, map[string]any{"key": "When", "value": start})
+	}
+	if rawAtt, ok := data["attendees"].([]any); ok && len(rawAtt) > 0 {
+		var names []string
+		for _, a := range rawAtt {
+			if s := strings.TrimSpace(strVal(a)); s != "" {
+				names = append(names, s)
+			}
+		}
+		if len(names) > 0 {
+			rows = append(rows, map[string]any{"key": "With", "value": strings.Join(names, ", ")})
+		}
+	}
+	if loc := strings.TrimSpace(strVal(data["location_or_link"])); loc != "" {
+		rows = append(rows, map[string]any{"key": "Where", "value": loc})
+	}
+	if len(rows) > 0 {
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("sched"),
+			"component": "KeyValue",
+			"items":     rows,
+		})
+	}
+}
+
+func (sb *a2uiSurfaceBuilder) addConversationBlock(data map[string]any) {
+	var rows []any
+	if room := cleanOpaqueConversationRoom(strVal(data["room"])); room != "" {
+		rows = append(rows, map[string]any{"key": "Thread", "value": room})
+	}
+	if sender := strings.TrimSpace(strVal(data["sender"])); sender != "" {
+		rows = append(rows, map[string]any{"key": "From", "value": sender})
+	}
+	if awaiting := strings.TrimSpace(strVal(data["awaiting_from"])); awaiting == "user" {
+		rows = append(rows, map[string]any{"key": "Status", "value": "Awaiting your reply"})
+	} else if awaiting == "other" {
+		rows = append(rows, map[string]any{"key": "Status", "value": "You replied · waiting"})
+	}
+	if len(rows) > 0 {
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("conv_meta"),
+			"component": "KeyValue",
+			"items":     rows,
+		})
+	}
+	if preview := strings.TrimSpace(strVal(data["preview"])); preview != "" {
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("conv_preview"),
+			"component": "Text",
+			"text":      preview,
+			"variant":   "caption",
+		})
+	}
+}
+
+func (sb *a2uiSurfaceBuilder) addEntityListBlock(data map[string]any) {
+	items := toAnyMapSlice(data["items"])
+	if len(items) == 0 {
+		return
+	}
+	var rows []any
+	for _, ent := range items[:min(len(items), 8)] {
+		label := strings.TrimSpace(strVal(ent["label"]))
+		if label == "" {
+			continue
+		}
+		rows = append(rows, []any{label, strVal(ent["status"]), strVal(ent["sublabel"])})
+	}
+	if len(rows) > 0 {
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("entities"),
+			"component": "Table",
+			"columns":   []any{"Item", "Status", "Details"},
+			"rows":      rows,
+		})
+	}
+}
+
+func (sb *a2uiSurfaceBuilder) addKeyValueBlock(data map[string]any, keyName, valName string) {
+	items := toAnyMapSlice(data["items"])
+	var rows []any
+	for _, kv := range items[:min(len(items), 8)] {
+		k := strings.TrimSpace(strVal(kv[keyName]))
+		v := strings.TrimSpace(strVal(kv[valName]))
+		if k == "" && v == "" {
+			continue
+		}
+		rows = append(rows, map[string]any{"key": k, "value": v})
+	}
+	if len(rows) > 0 {
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("kv"),
+			"component": "KeyValue",
+			"items":     rows,
+		})
+	}
+}
+
+func (sb *a2uiSurfaceBuilder) addChecklistBlock(data map[string]any) {
+	items := toAnyMapSlice(data["items"])
+	var rows []any
+	for _, it := range items[:min(len(items), 8)] {
+		label := strings.TrimSpace(strVal(it["label"]))
+		if label == "" {
+			continue
+		}
+		mark := "Open"
+		if boolVal(it["done"]) {
+			mark = "Done"
+		}
+		rows = append(rows, map[string]any{"key": mark, "value": label})
+	}
+	if len(rows) > 0 {
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("checklist"),
+			"component": "KeyValue",
+			"items":     rows,
+		})
+	}
+}
+
+func (sb *a2uiSurfaceBuilder) addQuickActions(b BriefingItem, attKind string) {
+	var btnIDs []any
+	addBtn := func(label, prompt, variant string) {
+		btnIDs = append(btnIDs, sb.addNode(map[string]any{
+			"id":        sb.nextID("btn"),
+			"component": "Button",
+			"label":     label,
+			"variant":   variant,
+			"action":    map[string]any{"prompt": prompt},
+		}))
+	}
+	switch {
+	case attKind == AttentionNeedsYou && b.CardKind == "message_thread":
+		addBtn("Draft reply", "Draft a concise reply for: "+cmp.Or(b.GoalTitle, b.Headline), "primary")
+	case attKind == AttentionNeedsYou && b.CardKind == "agent_work":
+		addBtn("Review & unblock", "Review the blocker and suggest next steps for: "+cmp.Or(b.GoalTitle, b.Headline), "primary")
+	case attKind == AttentionNeedsYou:
+		addBtn("Suggest action", "Propose the best next step for: "+cmp.Or(b.GoalTitle, b.Headline), "primary")
+	case b.CardKind == "meeting":
+		addBtn("Prepare brief", "Prepare concise meeting talking points for: "+cmp.Or(b.GoalTitle, b.Headline), "secondary")
+	}
+	if len(btnIDs) > 0 {
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("actions"),
+			"component": "Row",
+			"children":  btnIDs,
+		})
+	}
+}
+
+func normalizeA2UITone(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ok", "info", "warn", "danger", "neutral":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "info"
+	}
+}
+
+func cleanOpaqueConversationRoom(raw string) string {
+	s := strings.TrimSpace(raw)
+	low := strings.ToLower(s)
+	for _, prefix := range []string{"gsuite:", "mail:", "email:", "conv:"} {
+		if strings.HasPrefix(low, prefix) {
+			return ""
+		}
+	}
+	return s
+}
+
+func toAnyMapSlice(raw any) []map[string]any {
+	switch v := raw.(type) {
+	case []map[string]any:
+		return v
+	case []any:
+		out := make([]map[string]any, 0, len(v))
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func (sb *a2uiSurfaceBuilder) addSummaryFactsLoopsTracks(b BriefingItem, summaryLower string, hasConvPreview bool) {
+	if s := strings.TrimSpace(b.Summary); s != "" && !strings.EqualFold(s, strings.TrimSpace(b.Headline)) && !hasConvPreview {
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("summary"),
+			"component": "Text",
+			"text":      s,
+			"variant":   "body",
+		})
+	}
+	for _, f := range b.Facts[:min(len(b.Facts), 4)] {
+		clean := strings.TrimSpace(f)
+		if clean == "" || (summaryLower != "" && strings.Contains(summaryLower, strings.ToLower(clean))) {
+			continue
+		}
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("fact"),
+			"component": "Text",
+			"text":      "• " + clean,
+			"variant":   "caption",
+		})
+	}
+	if len(b.OpenLoops) > 0 {
+		var rows []any
+		for _, ol := range b.OpenLoops[:min(len(b.OpenLoops), 6)] {
+			if strings.TrimSpace(ol.Ask) == "" {
+				continue
+			}
+			rows = append(rows, map[string]any{"key": cmp.Or(ol.Owner, "open"), "value": ol.Ask})
+		}
+		if len(rows) > 0 {
+			sb.addRoot(map[string]any{
+				"id":        sb.nextID("loops"),
+				"component": "KeyValue",
+				"items":     rows,
+			})
+		}
+	}
+	if len(b.Tracks) >= 2 {
+		var rows []any
+		for _, tr := range b.Tracks[:min(len(b.Tracks), 6)] {
+			rows = append(rows, []any{cmp.Or(tr.KindLabel, tr.Kind), cmp.Or(tr.Label, tr.TraceKey), tr.Status})
+		}
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("tracks"),
+			"component": "Table",
+			"columns":   []any{"Stream", "Item", "State"},
+			"rows":      rows,
+		})
+	}
+}
+
+func buildMinimalFallbackSurface(text string) map[string]any {
+	clean := cmp.Or(strings.TrimSpace(text), "Briefing update")
+	wp, err := uidsl.BuildRenderA2UIPayload(map[string]any{
+		"root": "root",
+		"components": []any{
+			map[string]any{"id": "root", "component": "Column", "children": []any{"body_1"}},
+			map[string]any{"id": "body_1", "component": "Text", "text": clean, "variant": "body"},
+		},
+	})
+	if err == nil {
+		if m, ok := wp.Data.(map[string]any); ok {
+			return m
+		}
+	}
 	return map[string]any{
+		"version":   uidsl.A2UIVersion,
+		"surfaceId": "surface-1",
+		"root":      "root",
+		"components": []any{
+			map[string]any{"id": "root", "component": "Column", "children": []any{"body_1"}},
+			map[string]any{"id": "body_1", "component": "Text", "text": clean, "variant": "body"},
+		},
+	}
+}
+
+// buildDefaultBriefingA2UISurface deterministically builds and validates a rich canonical A2UI v0.9 surface
+// for any BriefingItem with zero LLM latency.
+func buildDefaultBriefingA2UISurface(b BriefingItem) map[string]any {
+	attKind := DeriveAttentionKind(b)
+	sb := &a2uiSurfaceBuilder{}
+	sb.addStatusRow(b, attKind)
+	if attKind == AttentionNeedsYou && strings.TrimSpace(b.SuggestedAction) != "" {
+		sb.addRoot(map[string]any{
+			"id":        sb.nextID("action_callout"),
+			"component": "Callout",
+			"title":     "Next step",
+			"text":      strings.TrimSpace(b.SuggestedAction),
+			"tone":      "warn",
+		})
+	}
+	hasConvPreview := false
+	for _, blk := range b.CardBlocks {
+		if blk.Kind == BlockKindConversation && strings.TrimSpace(strVal(blk.Data["preview"])) != "" {
+			hasConvPreview = true
+		}
+		sb.addCardBlock(blk)
+	}
+	sb.addSummaryFactsLoopsTracks(b, strings.ToLower(strings.TrimSpace(b.Summary)), hasConvPreview)
+	sb.addQuickActions(b, attKind)
+	if len(sb.root) == 0 {
+		return buildMinimalFallbackSurface(cmp.Or(b.Summary, b.Headline, b.GoalTitle))
+	}
+	allComps := append([]any{map[string]any{
+		"id":        "root",
+		"component": "Column",
+		"children":  sb.root,
+	}}, sb.comps...)
+	wp, err := uidsl.BuildRenderA2UIPayload(map[string]any{
+		"title":      cmp.Or(b.GoalTitle, b.Headline),
 		"root":       "root",
-		"components": components,
-		"dataModel":  map[string]any{},
+		"components": allComps,
+	})
+	if err == nil {
+		if m, ok := wp.Data.(map[string]any); ok && isValidBriefingA2UISurface(m) {
+			return m
+		}
+	}
+	return buildMinimalFallbackSurface(cmp.Or(b.Summary, b.Headline, b.GoalTitle))
+}
+
+func (e *Engine) hasBriefingSurfaceLLM(cfg Config) bool {
+	return e != nil && e.llm != nil && (strings.TrimSpace(cfg.APIKey) != "" || cfg.LocalLLM.Enabled)
+}
+
+func (e *Engine) canScheduleBriefingSurfaceUpgrade(brief BriefingItem) bool {
+	if e == nil || e.store == nil || e.llm == nil || brief.ID == "" {
+		return false
+	}
+	if DeriveAttentionKind(brief) == AttentionLow {
+		return false
+	}
+	if briefingHasPinnedField(brief.PinnedFields, "ui_surface") {
+		return false
+	}
+	if strings.HasPrefix(brief.UISurfaceRev, briefingSurfacePrefixLLM) {
+		return false
+	}
+	e.cfgMu.RLock()
+	running := e.stopCh != nil && !e.stopped
+	cfg := e.cfg
+	e.cfgMu.RUnlock()
+	if !running {
+		return false
+	}
+	return strings.TrimSpace(cfg.APIKey) != "" || strings.TrimSpace(cfg.APIKeyOPRef) != "" || cfg.LocalLLM.Enabled
+}
+
+func (e *Engine) maybeScheduleBriefingSurfaceUpgrade(ctx context.Context, saved BriefingItem, saveErr error) {
+	if saveErr == nil && strings.HasPrefix(saved.UISurfaceRev, briefingSurfacePrefixAuto) {
+		e.scheduleBriefingSurfaceUpgrade(ctx, saved)
+	}
+}
+
+// scheduleBriefingSurfaceUpgrade asynchronously upgrades an auto-generated briefing surface using the UI subagent.
+func (e *Engine) scheduleBriefingSurfaceUpgrade(parentCtx context.Context, brief BriefingItem) {
+	if !e.canScheduleBriefingSurfaceUpgrade(brief) {
+		return
+	}
+	contentKey := brief.UpdatedAt + "|" + brief.Headline + "|" + brief.Summary
+	e.briefingSurfaceMu.Lock()
+	if e.briefingSurfaceInFlight == nil {
+		e.briefingSurfaceInFlight = make(map[string]string)
+	}
+	if e.briefingSurfaceSem == nil {
+		e.briefingSurfaceSem = make(chan struct{}, briefingSurfaceMaxConc)
+	}
+	if e.briefingSurfaceInFlight[brief.ID] == contentKey {
+		e.briefingSurfaceMu.Unlock()
+		return
+	}
+	e.briefingSurfaceInFlight[brief.ID] = contentKey
+	sem := e.briefingSurfaceSem
+	e.briefingSurfaceMu.Unlock()
+
+	id := brief.ID
+	e.spawnBG(parentCtx, briefingSurfaceTimeout, func(ctx context.Context) {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			e.clearBriefingSurfaceInFlight(id, contentKey)
+			return
+		}
+		if _, err := e.GenerateBriefingUISurface(ctx, id, ""); err != nil {
+			e.clearBriefingSurfaceInFlight(id, contentKey)
+		}
+	})
+}
+
+func (e *Engine) clearBriefingSurfaceInFlight(id, key string) {
+	e.briefingSurfaceMu.Lock()
+	defer e.briefingSurfaceMu.Unlock()
+	if e.briefingSurfaceInFlight[id] == key {
+		delete(e.briefingSurfaceInFlight, id)
 	}
 }
 
 // GenerateBriefingUISurface builds and caches an A2UI v0.9 visual surface for a BriefingItem using the UI subagent
-// (or a deterministic fallback layout when LLM config is absent).
+// (resolving APIKeyOPRef first and falling back to buildDefaultBriefingA2UISurface when LLM config is absent).
 func (e *Engine) GenerateBriefingUISurface(ctx context.Context, briefingID, intent string) (BriefingItem, error) {
 	if e == nil || e.store == nil {
 		return BriefingItem{}, newErr("assistant store unavailable", http.StatusServiceUnavailable)
@@ -117,20 +663,24 @@ func (e *Engine) GenerateBriefingUISurface(ctx context.Context, briefingID, inte
 	var surface map[string]any
 	var rev string
 
-	cfg := e.Config()
-	if e.llm != nil && (strings.TrimSpace(cfg.APIKey) != "" || cfg.LocalLLM.Enabled) {
+	cfg, cfgErr := e.resolveRuntimeConfig(ctx)
+	if cfgErr != nil {
+		cfg = e.Config()
+	}
+	if e.hasBriefingSurfaceLLM(cfg) {
 		dataObj := map[string]any{
-			"id":             brief.ID,
-			"card_kind":      brief.CardKind,
-			"attention_kind": brief.AttentionKind,
-			"goal_title":     brief.GoalTitle,
-			"headline":       brief.Headline,
-			"summary":        brief.Summary,
-			"live_status":    brief.LiveStatus,
-			"facts":          brief.Facts,
-			"open_loops":     brief.OpenLoops,
-			"card_blocks":    brief.CardBlocks,
-			"tracks":         brief.Tracks,
+			"id":               brief.ID,
+			"card_kind":        brief.CardKind,
+			"attention_kind":   brief.AttentionKind,
+			"goal_title":       brief.GoalTitle,
+			"headline":         brief.Headline,
+			"summary":          brief.Summary,
+			"suggested_action": brief.SuggestedAction,
+			"live_status":      brief.LiveStatus,
+			"facts":            brief.Facts,
+			"open_loops":       brief.OpenLoops,
+			"card_blocks":      brief.CardBlocks,
+			"tracks":           brief.Tracks,
 		}
 		goal := cmp.Or(strings.TrimSpace(intent), "Build a compact, scannable A2UI summary card showing status, key details, open loops, and clear next actions.")
 		wp, uiErr := e.execRenderUITool(ctx, map[string]any{
@@ -145,15 +695,15 @@ func (e *Engine) GenerateBriefingUISurface(ctx context.Context, briefingID, inte
 			Source:    "briefing_surface",
 		})
 		if uiErr == nil && strings.EqualFold(wp.Kind, "a2ui") {
-			if m, ok := wp.Data.(map[string]any); ok && len(m) > 0 {
+			if m, ok := wp.Data.(map[string]any); ok && isValidBriefingA2UISurface(m) {
 				surface = m
-				rev = computeBriefingSurfaceRev(m, brief.UpdatedAt+"|"+goal)
+				rev = briefingSurfacePrefixLLM + computeBriefingSurfaceRev(m, brief.UpdatedAt+"|"+goal)
 			}
 		}
 	}
 	if len(surface) == 0 {
-		surface = buildFallbackBriefingA2UISurface(*brief)
-		rev = computeBriefingSurfaceRev(surface, brief.UpdatedAt+"|fallback")
+		surface = buildDefaultBriefingA2UISurface(*brief)
+		rev = briefingSurfacePrefixAuto + computeBriefingSurfaceRev(surface, brief.UpdatedAt+"|default")
 	}
 	saved, sErr := e.store.SetBriefingUISurface(brief.ID, surface, rev, strings.TrimSpace(intent) != "")
 	if sErr != nil {

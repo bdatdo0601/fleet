@@ -1,7 +1,11 @@
 <script lang="ts">
   import { relTime } from "../../lib/api";
   import type { BriefingActionOptions } from "../../lib/chat/briefingActions";
-  import { attentionBadgeForItem, isNeedsYou } from "../../lib/chat/briefingDimensions";
+  import {
+    attentionBadgeForItem,
+    isNeedsYou,
+    isRenderableBriefingSurface,
+  } from "../../lib/chat/briefingDimensions";
   import {
     type BriefingItem,
     briefLineForItem,
@@ -78,6 +82,8 @@
   );
 
   const cardBlocks = $derived(item.card_blocks ?? []);
+  const hasVisualSurface = $derived(isRenderableBriefingSurface(item.ui_surface));
+  const vaultNoteBlocks = $derived(cardBlocks.filter((b) => b.kind === "vault_notes"));
 
   const ongoingLinkedTopics = $derived(
     (item.linked_topics ?? []).filter((lt) => lt.status === "ongoing"),
@@ -292,71 +298,85 @@
 
   {#if expanded}
     <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4] min-w-0">
-      {#if item.ui_surface}
+      {#if hasVisualSurface}
         <BriefingCustomSurface
           surface={item.ui_surface}
+          title={line}
           onAction={(prompt) => onAction(item, "investigate", { prompt })}
         />
-      {/if}
 
-      {#if cardBlocks.length > 0}
-        <BriefingBlockRenderer blocks={cardBlocks} compact={false} />
-      {/if}
-      {#if showTopAction}
-        <div class="flex flex-wrap items-center gap-1.5 rounded-[6px] bg-surface-alt/70 border border-border-subtle px-2 py-1 min-w-0">
-          {#if isNeedsInput}
-            <Badge text="Needs input" variant="warn" />
-          {/if}
-          {#if item.suggested_action}
-            <span class="text-text min-w-0 wrap-anywhere break-words">{item.suggested_action}</span>
-          {/if}
-        </div>
-      {/if}
+        {#if vaultNoteBlocks.length > 0}
+          <BriefingBlockRenderer blocks={vaultNoteBlocks} compact={false} />
+        {/if}
 
-      {#if showFullSummary}
-        <div class="text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words">{item.summary}</div>
-      {/if}
+        {#if isRolling}
+          <BriefingRollingItems
+            {item}
+            {busy}
+            onDropItem={(opts) => void onAction(item, "drop_item", opts)}
+          />
+        {/if}
+      {:else}
+        {#if cardBlocks.length > 0}
+          <BriefingBlockRenderer blocks={cardBlocks} compact={false} />
+        {/if}
 
-      {#if isRolling}
-        <BriefingRollingItems
-          {item}
-          {busy}
-          onDropItem={(opts) => void onAction(item, "drop_item", opts)}
-        />
-      {:else if visibleFacts.length > 0}
-        <ul class="m-0 pl-4 list-disc flex flex-col gap-0.5 text-text-muted wrap-anywhere">
-          {#each visibleFacts as fact, idx (`${idx}:${fact}`)}
-            <li>{fact}</li>
-          {/each}
-        </ul>
-      {/if}
+        {#if showTopAction}
+          <div class="flex flex-wrap items-center gap-1.5 rounded-[6px] bg-surface-alt/70 border border-border-subtle px-2 py-1 min-w-0">
+            {#if isNeedsInput}
+              <Badge text="Needs input" variant="warn" />
+            {/if}
+            {#if item.suggested_action}
+              <span class="text-text min-w-0 wrap-anywhere break-words">{item.suggested_action}</span>
+            {/if}
+          </div>
+        {/if}
 
-      {#if openLoops.length > 0}
-        <div class="flex flex-col gap-1">
-          {#each visibleLoops as loop, idx (`${idx}:${loop.ask}`)}
-            <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <Badge
-                text={openLoopLabel(loop.owner)}
-                variant={loop.owner === "user" ? "warn" : loop.owner === "other" ? "info" : "neutral"}
-              />
-              <span class="text-text wrap-anywhere">{loop.ask}</span>
-              {#if loop.by}
-                <span class="text-text-soft">· {loop.by}</span>
-              {/if}
-            </div>
-          {/each}
-          {#if hiddenLoopCount > 0}
-            <button
-              type="button"
-              class="self-start bg-transparent border-0 p-0 text-[10.5px] font-medium text-text-soft hover:text-text cursor-pointer"
-              onclick={() => {
-                showAllLoops = true;
-              }}
-            >
-              +{hiddenLoopCount} more
-            </button>
-          {/if}
-        </div>
+        {#if showFullSummary}
+          <div class="text-text-muted whitespace-pre-wrap min-w-0 wrap-anywhere break-words">{item.summary}</div>
+        {/if}
+
+        {#if isRolling}
+          <BriefingRollingItems
+            {item}
+            {busy}
+            onDropItem={(opts) => void onAction(item, "drop_item", opts)}
+          />
+        {:else if visibleFacts.length > 0}
+          <ul class="m-0 pl-4 list-disc flex flex-col gap-0.5 text-text-muted wrap-anywhere">
+            {#each visibleFacts as fact, idx (`${idx}:${fact}`)}
+              <li>{fact}</li>
+            {/each}
+          </ul>
+        {/if}
+
+        {#if openLoops.length > 0}
+          <div class="flex flex-col gap-1">
+            {#each visibleLoops as loop, idx (`${idx}:${loop.ask}`)}
+              <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <Badge
+                  text={openLoopLabel(loop.owner)}
+                  variant={loop.owner === "user" ? "warn" : loop.owner === "other" ? "info" : "neutral"}
+                />
+                <span class="text-text wrap-anywhere">{loop.ask}</span>
+                {#if loop.by}
+                  <span class="text-text-soft">· {loop.by}</span>
+                {/if}
+              </div>
+            {/each}
+            {#if hiddenLoopCount > 0}
+              <button
+                type="button"
+                class="self-start bg-transparent border-0 p-0 text-[10.5px] font-medium text-text-soft hover:text-text cursor-pointer"
+                onclick={() => {
+                  showAllLoops = true;
+                }}
+              >
+                +{hiddenLoopCount} more
+              </button>
+            {/if}
+          </div>
+        {/if}
       {/if}
 
       {#if hasStructuredActions}

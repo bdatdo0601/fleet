@@ -449,7 +449,7 @@ func (e *Engine) dispatchStandaloneTool(ctx context.Context, name string, args m
 		res, err := e.execFleetDigestActTool(ctx, args, tctx)
 		return res, true, err
 	case "fleet_briefing_list":
-		res, err := e.execFleetBriefingListTool(args)
+		res, err := e.execFleetBriefingListTool(ctx, args)
 		return res, true, err
 	case "fleet_briefing_upsert":
 		res, err := e.execFleetBriefingUpsertTool(ctx, args, tctx)
