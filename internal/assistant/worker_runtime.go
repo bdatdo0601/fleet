@@ -204,7 +204,7 @@ func (e *Engine) finishBackgroundTurnAtRoundLimit(ctx context.Context, ts *turnE
 		Content: "Tool-call budget reached. Do not invoke any more tools. Provide your concise final summary now using the findings already gathered, or reply exact `NO_REPLY` if no user attention is needed.",
 	})
 	roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, roundNum))
-	turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, roundNum, synthMsgs, nil, canBeSilent)
+	turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, roundNum, synthMsgs, nil, canBeSilent, ts.opts.Visibility == WorkerVisibilitySilent)
 	if err != nil {
 		return err
 	}

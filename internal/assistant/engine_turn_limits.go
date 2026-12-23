@@ -127,7 +127,7 @@ func (e *Engine) finishLoopGuardTurn(ctx context.Context, ts *turnExecState, rou
 	ts.msgs = append(ts.msgs, toolMsgs...)
 	finalRound := roundNum + 1
 	finalCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, finalRound))
-	turn, err := e.streamTurnRound(finalCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, finalRound, ts.msgs, nil, canBeSilent)
+	turn, err := e.streamTurnRound(finalCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, finalRound, ts.msgs, nil, canBeSilent, ts.opts.Visibility == WorkerVisibilitySilent)
 	if err != nil {
 		return err
 	}

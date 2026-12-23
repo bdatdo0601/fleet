@@ -27,7 +27,7 @@ import type { TopicRecord } from './topics';
 import { DEFAULT_MAX_ROUNDS } from './topics';
 import { decodeChatWidgets } from './widgetActionState';
 
-const optStr = (o: JsonObject, k: string) => getStringProp(o, k) || undefined;
+const optStr = (o: JsonObject | undefined, k: string) => getStringProp(o, k) || undefined;
 
 const optPosNum = (o: JsonObject, k: string) => getNumberProp(o, k, 0) || undefined;
 
@@ -180,6 +180,10 @@ export function decodeTopicFromData(raw: JsonObject | undefined) {
   } satisfies TopicRecord;
 }
 
+export function isSilentRunVisibility(v: string | null | undefined) {
+  return (v || '').trim().toLowerCase() === 'silent';
+}
+
 export function decodeActiveRunFromData(runKey: string, tid: string, sd: JsonObject | undefined) {
   return {
     run_id: getStringProp(sd, 'run_id') || runKey,
@@ -188,6 +192,10 @@ export function decodeActiveRunFromData(runKey: string, tid: string, sd: JsonObj
     topic_id: getStringProp(sd, 'topic_id') || tid,
     topic_title: getStringProp(sd, 'topic_title'),
     model: getStringProp(sd, 'model'),
+    source: optStr(sd, 'source'),
+    trigger_source: optStr(sd, 'trigger_source'),
+    lane: optStr(sd, 'lane'),
+    visibility: optStr(sd, 'visibility'),
     phase: getStringProp(sd, 'phase', 'thinking') || 'thinking',
     trigger_preview: getStringProp(sd, 'trigger_preview'),
     started_at: getStringProp(sd, 'started_at') || new Date().toISOString(),

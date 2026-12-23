@@ -19,6 +19,7 @@ import {
   decodeStreamChatMessage,
   decodeTopicFromData,
   extractSSEDetail,
+  isSilentRunVisibility,
   readDataIDString,
   resolvePayloadTopicID,
   resolveRunKey,
@@ -38,9 +39,11 @@ export interface StreamEventContext {
   state: StreamRuntimeState;
   activeStreams: Map<string, StreamEntry>;
   endedRunIDs: Set<string>;
+  silentRunIDs: Set<string>;
   clearRevealTimer: (runKey: string) => void;
   scheduleGapResync: () => void;
   markRunEnded: (runKey: string) => void;
+  markRunSilent: (runKey: string) => void;
   setStatus: (txt: string) => StreamStatusClassification;
   emitStreams: () => void;
   ensureStreamEntry: (runKey: string) => StreamEntry;
@@ -54,7 +57,7 @@ export interface StreamEventContext {
 }
 
 export function createStreamSSEHandler(ctx: StreamEventContext) {
-  const { deps, state, activeStreams, endedRunIDs } = ctx;
+  const { deps, state, activeStreams, endedRunIDs, silentRunIDs } = ctx;
   const { activeChannel, loadChannelData } = deps;
 
   const emitAndFollow = () => {
@@ -110,6 +113,27 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     return seq;
   };
 
+  const rejectSilentOrEndedRun = (type: string, runKey: string, d: SSEEventPayload) => {
+    if (isSilentRunVisibility(getStringProp(d.data, 'visibility'))) {
+      ctx.markRunSilent(runKey);
+
+      if (activeStreams.has(runKey)) {
+        ctx.clearStreamEntry(runKey);
+      }
+
+      return true;
+    }
+
+    if (type === 'run.started') {
+      endedRunIDs.delete(runKey);
+      silentRunIDs.delete(runKey);
+
+      return false;
+    }
+
+    return endedRunIDs.has(runKey) || silentRunIDs.has(runKey);
+  };
+
   const handleRunStartedOrUpdated = (type: string, d: SSEEventPayload, seq: number) => {
     if (d.channel_id !== activeChannel) {
       ctx.scheduleAllTopicsRefresh();
@@ -119,13 +143,7 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
 
     const runKey = resolveRunKey(d);
 
-    if (!runKey) {
-      return;
-    }
-
-    if (type === 'run.started') {
-      endedRunIDs.delete(runKey);
-    } else if (endedRunIDs.has(runKey)) {
+    if (!runKey || rejectSilentOrEndedRun(type, runKey, d)) {
       return;
     }
 
@@ -170,7 +188,7 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
   const liveRunKey = (d: SSEEventPayload) => {
     const key = d.channel_id === activeChannel ? resolveRunKey(d) : '';
 
-    return key && !endedRunIDs.has(key) ? key : '';
+    return key && !endedRunIDs.has(key) && !silentRunIDs.has(key) ? key : '';
   };
 
   const handleRunTool = (d: SSEEventPayload, seq: number) => {
@@ -240,6 +258,18 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     applyTextDelta(entry, delta);
   };
 
+  const maybeToastRunError = (d: SSEEventPayload, isSilent: boolean) => {
+    if (isSilent || getStringProp(d.data, 'status') !== 'error') {
+      return;
+    }
+
+    const errMsg = readErrorMessage(d.data?.error, '');
+
+    if (errMsg) {
+      deps.onToast?.(errMsg, 'error');
+    }
+  };
+
   const handleRunEnded = (d: SSEEventPayload, seq: number) => {
     if (d.channel_id !== activeChannel) {
       ctx.scheduleAllTopicsRefresh();
@@ -248,10 +278,16 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
     }
 
     const runKey = resolveRunKey(d);
+
+    const isSilent =
+      Boolean(runKey && silentRunIDs.has(runKey)) ||
+      isSilentRunVisibility(getStringProp(d.data, 'visibility'));
+
     const nearBottom = ctx.isNearBottom();
     const msg = decodeStreamChatMessage(d.data?.message);
 
     if (runKey) {
+      silentRunIDs.delete(runKey);
       ctx.markRunEnded(runKey);
     }
 
@@ -263,12 +299,7 @@ export function createStreamSSEHandler(ctx: StreamEventContext) {
       ctx.clearStreamEntry(runKey);
     }
 
-    const errMsg =
-      getStringProp(d.data, 'status') === 'error' ? readErrorMessage(d.data?.error, '') : '';
-
-    if (errMsg) {
-      deps.onToast?.(errMsg, 'error');
-    }
+    maybeToastRunError(d, isSilent);
 
     if (msg && nearBottom) {
       ctx.scrollMessagesToBottom();
