@@ -43,11 +43,17 @@ func TestHoseLivePluginRoutingAndFallbackSpool(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	var nowMu sync.Mutex
 	now := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
 	h := NewHose(HoseOpts{
 		StateDir:      stateDir,
 		FlushInterval: time.Hour,
-		NowFn:         func() time.Time { return now },
+		NowFn:         getNow,
 	})
 	defer h.Close()
 
@@ -82,10 +88,13 @@ func TestHoseLivePluginRoutingAndFallbackSpool(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(`{"name":"observability","version":"1.0.0","service":{"upstream":"`+srv.URL+`"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	nowMu.Lock()
 	now = now.Add(10 * time.Second)
+	curNow := now
+	nowMu.Unlock()
 
 	h.RecordInferenceCall(telemetry.InferenceCall{
-		CreatedAt:        now.Format(time.RFC3339),
+		CreatedAt:        curNow.Format(time.RFC3339),
 		Source:           "assistant",
 		Lane:             "foreground",
 		Module:           "chat",
@@ -102,7 +111,7 @@ func TestHoseLivePluginRoutingAndFallbackSpool(t *testing.T) {
 		CostUSD:          0,
 	})
 	h.RecordInferenceCall(telemetry.InferenceCall{
-		CreatedAt:        now.Format(time.RFC3339),
+		CreatedAt:        curNow.Format(time.RFC3339),
 		Lane:             "foreground",
 		Module:           "assistant",
 		Stream:           "chat",

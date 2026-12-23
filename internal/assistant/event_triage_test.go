@@ -393,8 +393,8 @@ func TestTriageDeferAndRuleSuggestionLifecycle(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	on := true
 	cfg.Events.Triage.SuggestRules = &on
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
@@ -453,8 +453,8 @@ func TestTriageDoesNotRetryNonRetryable4xx(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)

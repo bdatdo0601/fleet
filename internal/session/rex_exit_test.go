@@ -118,7 +118,7 @@ exit 0
 		// does not race ahead of the child observing .fleet-kill.
 		rexScript := `#!/bin/sh
 i=0
-while [ -f "` + pidFile + `" ] && [ "$i" -lt 200 ]; do
+while [ -f "` + pidFile + `" ] && [ "$i" -lt 500 ]; do
   sleep 0.01
   i=$((i + 1))
 done
@@ -143,12 +143,19 @@ exit 0
 		}()
 
 		stateFile := filepath.Join(rexStateDir(HarnessCodex), "kill-me.json")
-		deadline := time.Now().Add(3 * time.Second)
+		ready := false
+		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			if _, err := os.Stat(stateFile); err == nil {
+			_, stateErr := os.Stat(stateFile)
+			_, pidErr := os.Stat(pidFile)
+			if stateErr == nil && pidErr == nil {
+				ready = true
 				break
 			}
 			time.Sleep(15 * time.Millisecond)
+		}
+		if !ready {
+			t.Fatalf("timed out waiting for %s and %s before killRexSession", stateFile, pidFile)
 		}
 		var out bytes.Buffer
 		if err := killRexSession(spec, "kill-me", "rex-sess-test", &out); err != nil {
@@ -156,7 +163,7 @@ exit 0
 		}
 		select {
 		case <-done:
-		case <-time.After(3 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("wrapper did not exit after kill-me.fleet-kill")
 		}
 		if len(exits) != 0 {

@@ -103,7 +103,7 @@ func (h *Hose) maybeTriggerAutoReplay(upstream string) {
 func (h *Hose) startSpoolReplay(upstream string, ignoreCooldown bool) bool {
 	now := h.nowFn().UTC()
 	h.deliveryMu.Lock()
-	if h.replaying {
+	if h.closing || h.replaying {
 		h.deliveryMu.Unlock()
 		return false
 	}
@@ -113,9 +113,13 @@ func (h *Hose) startSpoolReplay(upstream string, ignoreCooldown bool) bool {
 	}
 	h.replaying = true
 	h.lastReplayAttempt = now
+	h.wg.Add(1)
 	h.deliveryMu.Unlock()
 
-	go h.replayAllSpoolFiles(upstream)
+	go func() {
+		defer h.wg.Done()
+		h.replayAllSpoolFiles(upstream)
+	}()
 	return true
 }
 

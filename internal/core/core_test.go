@@ -1008,7 +1008,7 @@ func setupTwoNodeSpawnFleet(t *testing.T) (*Fleet, string) {
 func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 	t.Run("timeout_then_live_session_deduplicates_without_second_spawn", func(t *testing.T) {
 		f, _ := setupTwoNodeSpawnFleet(t)
-		f.spawnRPCTimeout = 60 * time.Millisecond
+		f.spawnRPCTimeout = 200 * time.Millisecond
 
 		// laptop already has 2 live sessions, so least_agents chooses workstation.
 		for _, rid := range []string{"agy-1", "agy-2"} {
@@ -1021,6 +1021,8 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 
 		var mu sync.Mutex
 		calls := map[string]int{}
+		releaseFirst := make(chan struct{})
+		defer close(releaseFirst)
 		register := func(dev string, handler func(agents.RPCRequest) agents.RPCResponse) {
 			f.Broker.Register(dev, &fakeCoreNodeConn{broker: f.Broker, handler: handler}, agents.NodeHello{
 				Device: dev, Providers: agents.DefaultProviderProfiles(),
@@ -1036,8 +1038,8 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 			mu.Lock()
 			calls["workstation"]++
 			mu.Unlock()
-			// Exceed f.spawnRPCTimeout so the hub returns 504, then simulate the node still finishing launch.
-			time.Sleep(150 * time.Millisecond)
+			// Exceed f.spawnRPCTimeout so the hub returns 504, then release once the first call times out.
+			<-releaseFirst
 			return agents.RPCResponse{}
 		})
 
@@ -1084,7 +1086,7 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 
 	t.Run("timeout_then_early_retry_stays_sticky_to_original_device", func(t *testing.T) {
 		f, _ := setupTwoNodeSpawnFleet(t)
-		f.spawnRPCTimeout = 60 * time.Millisecond
+		f.spawnRPCTimeout = 200 * time.Millisecond
 
 		// Give laptop 1 session so workstation is initially preferred, then add 2 sessions to workstation before retry
 		// to verify pending target_device pins the retry back to workstation instead of routing to laptop.
@@ -1107,6 +1109,8 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 		}, agents.NodeHello{Device: "laptop", Providers: agents.DefaultProviderProfiles()})
 
 		attempt := 0
+		releaseFirst := make(chan struct{})
+		defer close(releaseFirst)
 		f.Broker.Register("workstation", &fakeCoreNodeConn{
 			broker: f.Broker,
 			handler: func(_ agents.RPCRequest) agents.RPCResponse {
@@ -1116,7 +1120,7 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 				cur := attempt
 				mu.Unlock()
 				if cur == 1 {
-					time.Sleep(150 * time.Millisecond)
+					<-releaseFirst
 					return agents.RPCResponse{}
 				}
 				return agents.RPCResponse{

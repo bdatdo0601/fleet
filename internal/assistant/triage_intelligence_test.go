@@ -33,8 +33,8 @@ func openTriageTestEngineWithLLM(t *testing.T, handler http.HandlerFunc) *Engine
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	cfg.Events.Triage.SettleTiers = []SettleTierConfig{{
 		ID:                 "fast",
