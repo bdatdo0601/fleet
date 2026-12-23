@@ -16,9 +16,11 @@ import (
 )
 
 const briefingItemSelectCols = `
-	id, channel_id, trace_key, category, archetype, rolling_key, subject, severity, trusted,
+	id, channel_id, trace_key, category, archetype, card_kind, attention_kind,
+	workstream_key, workstream_label, goal_title, due_at, rolling_key, subject, severity, trusted,
 	group_key, group_label, state, urgency, priority_score, priority_reason,
 	headline, summary, live_status, suggested_action, facts_json, open_loops_json,
+	card_blocks_json, ui_surface_json, ui_surface_rev, pinned_fields_json, acknowledged_at,
 	external_links_json, bindings_json, untrusted_events_json, watch_condition,
 	next_check_at, check_count, watch_max_checks, snoozed_until, expires_at,
 	expiry_reason, resolved_by, resolution_reason, resolved_at, briefing_message_id,
@@ -29,6 +31,12 @@ const briefingItemSelectCols = `
 type BriefingUpdatePatch struct {
 	ChannelID               string
 	Archetype               string
+	CardKind                string
+	AttentionKind           string
+	WorkstreamKey           string
+	WorkstreamLabel         string
+	GoalTitle               string
+	DueAt                   string
 	RollingKey              string
 	Urgency                 string
 	State                   string
@@ -42,6 +50,12 @@ type BriefingUpdatePatch struct {
 	ReplaceFacts            bool
 	OpenLoops               []PacketOpenLoop
 	ReplaceLoops            bool
+	CardBlocks              []BriefingBlock
+	ReplaceCardBlocks       bool
+	UISurface               map[string]any
+	UISurfaceRev            string
+	PinFields               []string
+	ForcePinnedOverride     bool
 	WatchCondition          string
 	NextCheckAt             string
 	WatchMaxChecks          int
@@ -73,11 +87,13 @@ func isLiveBriefingState(st string) bool {
 func scanBriefingItem(scanner rowScanner) (BriefingItem, error) {
 	var b BriefingItem
 	var trustedInt int
-	var factsJSON, loopsJSON, linksJSON, bindingsJSON, untrustedJSON, actionsTakenJSON, suggestedActionsJSON string
+	var factsJSON, loopsJSON, blocksJSON, surfaceJSON, pinnedJSON, linksJSON, bindingsJSON, untrustedJSON, actionsTakenJSON, suggestedActionsJSON string
 	err := scanner.Scan(
-		&b.ID, &b.ChannelID, &b.TraceKey, &b.Category, &b.Archetype, &b.RollingKey, &b.Subject, &b.Severity, &trustedInt,
+		&b.ID, &b.ChannelID, &b.TraceKey, &b.Category, &b.Archetype, &b.CardKind, &b.AttentionKind,
+		&b.WorkstreamKey, &b.WorkstreamLabel, &b.GoalTitle, &b.DueAt, &b.RollingKey, &b.Subject, &b.Severity, &trustedInt,
 		&b.GroupKey, &b.GroupLabel, &b.State, &b.Urgency, &b.PriorityScore, &b.PriorityReason,
 		&b.Headline, &b.Summary, &b.LiveStatus, &b.SuggestedAction, &factsJSON, &loopsJSON,
+		&blocksJSON, &surfaceJSON, &b.UISurfaceRev, &pinnedJSON, &b.AcknowledgedAt,
 		&linksJSON, &bindingsJSON, &untrustedJSON, &b.WatchCondition,
 		&b.NextCheckAt, &b.CheckCount, &b.WatchMaxChecks, &b.SnoozedUntil, &b.ExpiresAt,
 		&b.ExpiryReason, &b.ResolvedBy, &b.ResolutionReason, &b.ResolvedAt, &b.BriefingMessageID,
@@ -90,6 +106,9 @@ func scanBriefingItem(scanner rowScanner) (BriefingItem, error) {
 	b.Trusted = trustedInt != 0
 	unmarshalJSONDefault(factsJSON, &b.Facts)
 	unmarshalJSONDefault(loopsJSON, &b.OpenLoops)
+	b.CardBlocks = unmarshalCardBlocksJSON(blocksJSON)
+	b.UISurface = unmarshalUISurfaceJSON(surfaceJSON)
+	unmarshalJSONDefault(pinnedJSON, &b.PinnedFields)
 	b.ExternalLinks = unmarshalExternalLinksJSON(linksJSON)
 	unmarshalJSONDefault(bindingsJSON, &b.Bindings)
 	b.UntrustedEvents = unmarshalUntrustedEventsJSON(untrustedJSON)
@@ -198,13 +217,29 @@ func (s *Store) CreateBriefingItem(item BriefingItem, digestID, role string) (Br
 	item.RollingKey = strings.ToLower(strings.TrimSpace(item.RollingKey))
 	item.Severity = cmp.Or(strings.ToLower(strings.TrimSpace(item.Severity)), "info")
 	item.State = cmp.Or(strings.ToLower(strings.TrimSpace(item.State)), BriefingStateActive)
-	if strings.EqualFold(strings.TrimSpace(item.Urgency), "action") {
+	switch strings.ToLower(strings.TrimSpace(item.Urgency)) {
+	case "action":
 		item.Urgency = "action"
-	} else {
+	case "low":
+		item.Urgency = "low"
+	default:
 		item.Urgency = "fyi"
 	}
+	item.CardKind = cmp.Or(strings.ToLower(strings.TrimSpace(item.CardKind)), DeriveCardKind(item.Category, item.Archetype, item.RollingKey))
+	item.AttentionKind = DeriveAttentionKind(item)
+	if item.WorkstreamKey == "" {
+		item.WorkstreamKey, item.WorkstreamLabel = fallbackWorkstreamForCategory(item.Category, "")
+	} else {
+		item.WorkstreamKey = normalizeWorkstreamKey(item.WorkstreamKey)
+		item.WorkstreamLabel = cmp.Or(strings.TrimSpace(item.WorkstreamLabel), item.WorkstreamKey)
+	}
+	item.CardBlocks = SanitizeBriefingBlocks(item.CardBlocks)
 	normalizeBriefingGroupKeyAndLabel(&item)
-	item.Headline = truncateText(cmp.Or(strings.TrimSpace(item.Headline), "Briefing Item"), 200)
+	if item.GoalTitle != "" && item.CardKind == "agent_work" {
+		item.Headline = truncateText(strings.TrimSpace(item.GoalTitle), 200)
+	} else {
+		item.Headline = truncateText(cmp.Or(strings.TrimSpace(item.Headline), item.GoalTitle, "Briefing Item"), 200)
+	}
 	item.Summary = truncateText(strings.TrimSpace(item.Summary), 1600)
 	item.LiveStatus = truncateText(strings.TrimSpace(item.LiveStatus), 200)
 	item.SuggestedAction = truncateText(strings.TrimSpace(item.SuggestedAction), 240)
@@ -230,19 +265,24 @@ func (s *Store) CreateBriefingItem(item BriefingItem, digestID, role string) (Br
 	item.PriorityReason = polishBriefingPriorityReason(item.PriorityReason)
 	if _, err := tx.Exec(
 		`INSERT INTO assistant_briefing_items(
-			id, channel_id, trace_key, category, archetype, rolling_key, subject, severity, trusted,
+			id, channel_id, trace_key, category, archetype, card_kind, attention_kind,
+			workstream_key, workstream_label, goal_title, due_at, rolling_key, subject, severity, trusted,
 			group_key, group_label, state, urgency, priority_score, priority_reason,
 			headline, summary, live_status, suggested_action, facts_json, open_loops_json,
+			card_blocks_json, ui_surface_json, ui_surface_rev, pinned_fields_json, acknowledged_at,
 			external_links_json, bindings_json, untrusted_events_json, watch_condition,
 			next_check_at, check_count, watch_max_checks, snoozed_until, expires_at,
 			expiry_reason, resolved_by, resolution_reason, resolved_at, briefing_message_id,
 			worker_status, worker_step, worker_run_id, worker_updated_at, actions_taken_json, suggested_actions_json,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		item.ID, item.ChannelID, item.TraceKey, item.Category, item.Archetype, item.RollingKey, item.Subject, item.Severity, boolToSQLInt(item.Trusted),
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		item.ID, item.ChannelID, item.TraceKey, item.Category, item.Archetype, item.CardKind, item.AttentionKind,
+		item.WorkstreamKey, item.WorkstreamLabel, item.GoalTitle, item.DueAt, item.RollingKey, item.Subject, item.Severity, boolToSQLInt(item.Trusted),
 		item.GroupKey, item.GroupLabel, item.State, item.Urgency, item.PriorityScore, item.PriorityReason,
 		item.Headline, item.Summary, item.LiveStatus, item.SuggestedAction,
 		marshalDigestJSON(item.Facts, "[]"), marshalDigestJSON(item.OpenLoops, "[]"),
+		marshalDigestJSON(item.CardBlocks, "[]"), marshalUISurfaceJSON(item.UISurface), item.UISurfaceRev,
+		marshalDigestJSON(item.PinnedFields, "[]"), item.AcknowledgedAt,
 		marshalExternalLinksJSON(item.ExternalLinks), marshalDigestJSON(item.Bindings, "[]"),
 		marshalUntrustedEventsJSON(item.UntrustedEvents), item.WatchCondition,
 		item.NextCheckAt, item.CheckCount, item.WatchMaxChecks, item.SnoozedUntil, item.ExpiresAt,
@@ -303,18 +343,25 @@ func (s *Store) UpdateBriefingFromTriage(id string, patch BriefingUpdatePatch, d
 
 	if _, err := tx.Exec(
 		`UPDATE assistant_briefing_items
-		 SET channel_id = ?, archetype = ?, rolling_key = ?, severity = ?, trusted = ?, group_key = ?, group_label = ?,
+		 SET channel_id = ?, archetype = ?, card_kind = ?, attention_kind = ?,
+		     workstream_key = ?, workstream_label = ?, goal_title = ?, due_at = ?,
+		     rolling_key = ?, severity = ?, trusted = ?, group_key = ?, group_label = ?,
 		     state = ?, urgency = ?, priority_score = ?, priority_reason = ?,
 		     headline = ?, summary = ?, live_status = ?, suggested_action = ?,
-		     facts_json = ?, open_loops_json = ?, external_links_json = ?, bindings_json = ?,
+		     facts_json = ?, open_loops_json = ?, card_blocks_json = ?,
+		     ui_surface_json = ?, ui_surface_rev = ?, pinned_fields_json = ?,
+		     external_links_json = ?, bindings_json = ?,
 		     untrusted_events_json = ?, watch_condition = ?, next_check_at = ?,
 		     watch_max_checks = ?, expires_at = ?, worker_status = ?, worker_step = ?, worker_run_id = ?,
 		     worker_updated_at = ?, actions_taken_json = ?, suggested_actions_json = ?, updated_at = ?
 		 WHERE id = ?`,
-		cur.ChannelID, cur.Archetype, cur.RollingKey, cur.Severity, boolToSQLInt(cur.Trusted), cur.GroupKey, cur.GroupLabel,
+		cur.ChannelID, cur.Archetype, cur.CardKind, cur.AttentionKind,
+		cur.WorkstreamKey, cur.WorkstreamLabel, cur.GoalTitle, cur.DueAt,
+		cur.RollingKey, cur.Severity, boolToSQLInt(cur.Trusted), cur.GroupKey, cur.GroupLabel,
 		cur.State, cur.Urgency, cur.PriorityScore, cur.PriorityReason,
 		cur.Headline, cur.Summary, cur.LiveStatus, cur.SuggestedAction,
-		marshalDigestJSON(cur.Facts, "[]"), marshalDigestJSON(cur.OpenLoops, "[]"),
+		marshalDigestJSON(cur.Facts, "[]"), marshalDigestJSON(cur.OpenLoops, "[]"), marshalDigestJSON(cur.CardBlocks, "[]"),
+		marshalUISurfaceJSON(cur.UISurface), cur.UISurfaceRev, marshalDigestJSON(cur.PinnedFields, "[]"),
 		marshalExternalLinksJSON(cur.ExternalLinks), marshalDigestJSON(cur.Bindings, "[]"),
 		marshalUntrustedEventsJSON(cur.UntrustedEvents), cur.WatchCondition, cur.NextCheckAt,
 		cur.WatchMaxChecks, cur.ExpiresAt, cmp.Or(cur.WorkerStatus, WorkerStatusIdle), cur.WorkerStep, cur.WorkerRunID,
@@ -488,7 +535,7 @@ func (s *Store) FindRecentClosedBriefing(traceKey string, withinDays int, now ti
 	defer s.mu.Unlock()
 	it, err := scanBriefingItem(s.db.QueryRow(
 		`SELECT `+briefingItemSelectCols+` FROM assistant_briefing_items
-		 WHERE state IN ('resolved', 'dismissed', 'expired')
+		 WHERE state IN ('acknowledged', 'resolved', 'dismissed', 'expired')
 		   AND LOWER(trace_key) = LOWER(?)
 		   AND updated_at >= ?
 		 ORDER BY updated_at DESC, id DESC LIMIT 1`,
@@ -658,7 +705,7 @@ func (s *Store) ListRecentlyClearedBriefings(limit int) ([]LiveBriefingClearedIt
 	rows, err := s.db.Query(
 		`SELECT id, category, channel_id, state, headline, resolution_reason, resolved_by, resolved_at
 		 FROM assistant_briefing_items
-		 WHERE state IN ('resolved', 'dismissed', 'expired') AND resolved_at != ''
+		 WHERE state IN ('acknowledged', 'resolved', 'dismissed', 'expired') AND resolved_at != ''
 		   AND resolution_reason NOT LIKE 'merged_into:%'
 		 ORDER BY resolved_at DESC, id DESC LIMIT ?`,
 		limit,
@@ -846,118 +893,6 @@ func (s *Store) PruneOldBriefings(now time.Time, retainDays int) (int64, error) 
 	_, _ = s.db.Exec(`DELETE FROM assistant_briefing_keys WHERE briefing_id NOT IN (SELECT id FROM assistant_briefing_items)`)
 	_, _ = s.db.Exec(`DELETE FROM assistant_briefing_link_suggestions WHERE source_briefing_id NOT IN (SELECT id FROM assistant_briefing_items) OR target_briefing_id NOT IN (SELECT id FROM assistant_briefing_items)`)
 	return deleted, nil
-}
-
-func mergeOpenLoops(existing, added []PacketOpenLoop) []PacketOpenLoop {
-	if len(added) == 0 {
-		return dedupeOpenLoops(existing)
-	}
-	combined := make([]PacketOpenLoop, 0, len(existing)+len(added))
-	combined = append(combined, existing...)
-	combined = append(combined, added...)
-	return dedupeOpenLoops(combined)
-}
-
-func applyBriefingTextAndPriorityPatch(cur *BriefingItem, patch BriefingUpdatePatch) {
-	if patch.ChannelID != "" {
-		cur.ChannelID = normalizeDigestChannel(patch.ChannelID)
-	}
-	if arch := events.NormalizeArchetype(patch.Archetype); arch != "" {
-		cur.Archetype = arch
-	}
-	if rk := strings.ToLower(strings.TrimSpace(patch.RollingKey)); rk != "" {
-		cur.RollingKey = rk
-	}
-	if patch.Urgency != "" {
-		switch strings.ToLower(strings.TrimSpace(patch.Urgency)) {
-		case "action":
-			cur.Urgency = "action"
-		case "low":
-			cur.Urgency = "low"
-		default:
-			if cur.Urgency == "" {
-				cur.Urgency = "fyi"
-			}
-		}
-	}
-	if patch.State != "" {
-		cur.State = strings.ToLower(strings.TrimSpace(patch.State))
-	}
-	if patch.PriorityScore > 0 {
-		cur.PriorityScore = patch.PriorityScore
-	}
-	if patch.PriorityReason != "" {
-		cur.PriorityReason = polishBriefingPriorityReason(patch.PriorityReason)
-	}
-	if patch.Headline != "" {
-		cur.Headline = polishBriefingHeadline(patch.Headline)
-	}
-	if patch.Summary != "" {
-		cur.Summary = polishBriefingSummary(patch.Summary, cur.Headline)
-	}
-	if patch.LiveStatus != "" {
-		cur.LiveStatus = polishBriefingLiveStatus(patch.LiveStatus)
-	}
-	if patch.SuggestedAction != "" {
-		cur.SuggestedAction = polishBriefingSuggestedAction(patch.SuggestedAction)
-	}
-	if patch.Severity != "" {
-		cur.Severity = higherSeverity(cur.Severity, patch.Severity)
-	}
-	if patch.GroupKey != "" {
-		cur.GroupKey = patch.GroupKey
-	}
-	if patch.GroupLabel != "" {
-		cur.GroupLabel = patch.GroupLabel
-	}
-}
-
-func applyBriefingRollingContextPatch(cur *BriefingItem, patch BriefingUpdatePatch) {
-	if patch.ReplaceFacts {
-		cur.Facts = append([]string(nil), patch.Facts...)
-	} else if len(patch.Facts) > 0 {
-		for _, f := range patch.Facts {
-			cur.Facts = appendUniqueBriefingFact(cur.Facts, f)
-		}
-		if len(cur.Facts) > 12 {
-			cur.Facts = cur.Facts[len(cur.Facts)-12:]
-		}
-	}
-	if patch.ReplaceLoops {
-		cur.OpenLoops = dedupeOpenLoops(patch.OpenLoops)
-	} else if len(patch.OpenLoops) > 0 {
-		cur.OpenLoops = mergeOpenLoops(cur.OpenLoops, patch.OpenLoops)
-	}
-	switch {
-	case patch.WatchCondition != "":
-		cur.WatchCondition = polishBriefingWatchCondition(patch.WatchCondition)
-	case cur.State != BriefingStateWatching:
-		cur.WatchCondition = ""
-	case cur.WatchCondition != "":
-		cur.WatchCondition = polishBriefingWatchCondition(cur.WatchCondition)
-	}
-	applyBriefingWorkerAndActionPatch(cur, patch)
-	if patch.NextCheckAt != "" {
-		cur.NextCheckAt = patch.NextCheckAt
-	}
-	if patch.WatchMaxChecks > 0 {
-		cur.WatchMaxChecks = patch.WatchMaxChecks
-	}
-	if patch.ExpiresAt != "" {
-		cur.ExpiresAt = patch.ExpiresAt
-	}
-	if len(patch.ExternalLinks) > 0 {
-		cur.ExternalLinks = dedupeBriefingExternalLinks(append(cur.ExternalLinks, patch.ExternalLinks...), maxDigestExternalLinks)
-	}
-	if len(patch.Bindings) > 0 {
-		cur.Bindings = mergeDigestBindings(cur.Bindings, patch.Bindings)
-	}
-	if patch.Trusted != nil && !*patch.Trusted {
-		cur.Trusted = false
-	}
-	if len(patch.UntrustedEvents) > 0 {
-		cur.UntrustedEvents = NormalizeUntrustedEventRefs(append(cur.UntrustedEvents, patch.UntrustedEvents...))
-	}
 }
 
 func (s *Store) queryOverflowBriefingDropIDsLocked(excess int) []string {

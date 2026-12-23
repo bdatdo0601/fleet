@@ -11,8 +11,10 @@ import type { BriefingItem } from './briefingGroups';
 
 export interface BriefingActionOptions {
   hours?: number;
+  untilPreset?: string;
   scope?: DigestIgnoreScope;
   onTimeout?: string;
+  waitFor?: string;
   forceNewTopic?: boolean;
   itemText?: string;
   itemUrl?: string;
@@ -23,8 +25,12 @@ export interface BriefingActionOptions {
 }
 
 const STATUS_BY_ACTION: Partial<Record<DigestActionKind, string>> = {
+  ack: 'acknowledged',
+  resolve: 'done',
   done: 'done',
+  mute_thread: 'ignored',
   defer: 'deferred',
+  watch: 'watching',
   ignore_events: 'ignored',
   investigate: 'investigate',
   open_thread: 'open_thread',
@@ -63,7 +69,9 @@ export async function runBriefingDigestAction(
       channelId: item.channel_id,
       messageId: opts.messageId,
       hours: opts.hours,
+      untilPreset: opts.untilPreset,
       scope: opts.scope,
+      waitFor: opts.waitFor,
       onTimeout: opts.onTimeout,
       forceNewTopic: opts.forceNewTopic,
       itemText: opts.itemText,

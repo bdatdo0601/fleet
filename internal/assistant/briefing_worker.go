@@ -45,6 +45,12 @@ func reportTriageEvidenceToolSpec() ToolSpec {
 						"type": "string",
 						"enum": []string{"update_briefing", "create_briefing", "resolve_briefing", "needs_input", "escalate_topic", "digest_only"},
 					},
+					"card_kind":        strProp("Optional open card kind (meeting, agent_work, message_thread, pr_rollup, billing, travel, incident, custom)"),
+					"attention_kind":   strProp("Optional attention_kind (needs_you | upcoming | in_progress | waiting_other | fyi | low)"),
+					"workstream_key":   strProp("Optional target workstream key"),
+					"workstream_label": strProp("Optional target workstream label"),
+					"card_blocks":      map[string]any{"type": "array", "description": "Optional composable BriefingBlock objects ({kind, title?, tone?, data})"},
+					"ui_dsl":           strProp("Optional compact OpenUI DSL compiled to cached A2UI v0.9"),
 				}, "headline"),
 			},
 		}, "findings"),
@@ -76,6 +82,12 @@ type triageEvidenceFindingItem struct {
 	ResolvedEvidence   string                    `json:"resolved_evidence"`
 	Confidence         string                    `json:"confidence"`
 	RecommendedOutcome string                    `json:"recommended_outcome"`
+	CardKind           string                    `json:"card_kind,omitempty"`
+	AttentionKind      string                    `json:"attention_kind,omitempty"`
+	WorkstreamKey      string                    `json:"workstream_key,omitempty"`
+	WorkstreamLabel    string                    `json:"workstream_label,omitempty"`
+	CardBlocks         []BriefingBlock           `json:"card_blocks,omitempty"`
+	UIDSL              string                    `json:"ui_dsl,omitempty"`
 }
 
 func normalizeRecommendedOutcome(raw string) string {
@@ -269,6 +281,12 @@ func parseTriageEvidenceFindings(args map[string]any) ([]triageEvidenceFindingIt
 			ResolvedEvidence:   strArg(m, "resolved_evidence"),
 			Confidence:         strArg(m, "confidence"),
 			RecommendedOutcome: normalizeRecommendedOutcome(strArg(m, "recommended_outcome")),
+			CardKind:           strArg(m, "card_kind"),
+			AttentionKind:      strArg(m, "attention_kind"),
+			WorkstreamKey:      strArg(m, "workstream_key"),
+			WorkstreamLabel:    strArg(m, "workstream_label"),
+			CardBlocks:         decodeToolCardBlocks(m["card_blocks"]),
+			UIDSL:              strArg(m, "ui_dsl"),
 		})
 	}
 	if len(findings) == 0 {

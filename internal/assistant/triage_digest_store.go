@@ -19,7 +19,8 @@ import (
 var syntheticDigestEventSeq atomic.Int64
 
 const digestPacketSelectCols = `
-	id, trace_key, category, archetype, rolling_key, subject, suggested_channel, title, summary, severity,
+	id, trace_key, category, archetype, card_kind, workstream_key, workstream_label, goal_title, due_at,
+	rolling_key, subject, suggested_channel, title, summary, severity,
 	session_id, repo, event_count, latest_event_id, trusted, untrusted_events_json,
 	bindings_json, external_links_json, settle_tier, first_event_at, settle_until,
 	packet_state, sealed_at, packet_summary_json, triage_outcome, triage_rule_id,
@@ -32,6 +33,11 @@ type AppendDigestEventInput struct {
 	TraceKey                     string
 	Category                     string
 	Archetype                    string
+	CardKind                     string
+	WorkstreamKey                string
+	WorkstreamLabel              string
+	GoalTitle                    string
+	DueAt                        string
 	RollingKey                   string
 	Subject                      string
 	SuggestedChannel             string
@@ -56,7 +62,8 @@ func scanDigestPacket(scanner rowScanner) (DigestPacket, error) {
 	var trustedInt int
 	var untrustedJSON, bindingsJSON, linksJSON, summaryJSON string
 	err := scanner.Scan(
-		&p.ID, &p.TraceKey, &p.Category, &p.Archetype, &p.RollingKey, &p.Subject, &p.SuggestedChannel,
+		&p.ID, &p.TraceKey, &p.Category, &p.Archetype, &p.CardKind, &p.WorkstreamKey, &p.WorkstreamLabel, &p.GoalTitle, &p.DueAt,
+		&p.RollingKey, &p.Subject, &p.SuggestedChannel,
 		&p.Title, &p.Summary, &p.Severity, &p.SessionID, &p.Repo,
 		&p.EventCount, &p.LatestEventID, &trustedInt, &untrustedJSON,
 		&bindingsJSON, &linksJSON, &p.SettleTier, &p.FirstEventAt, &p.SettleUntil,
@@ -268,6 +275,11 @@ func createNewDigestPacketTx(tx *sql.Tx, in AppendDigestEventInput, traceKey, ca
 		TraceKey:         traceKey,
 		Category:         category,
 		Archetype:        cmp.Or(events.NormalizeArchetype(in.Archetype), MatchStreamProfileByCategory(category, nil).Archetype),
+		CardKind:         truncateText(strings.ToLower(strings.TrimSpace(in.CardKind)), 48),
+		WorkstreamKey:    normalizeWorkstreamKey(in.WorkstreamKey),
+		WorkstreamLabel:  truncateText(strings.TrimSpace(in.WorkstreamLabel), 80),
+		GoalTitle:        truncateText(strings.TrimSpace(in.GoalTitle), 120),
+		DueAt:            truncateText(strings.TrimSpace(in.DueAt), 64),
 		RollingKey:       strings.ToLower(strings.TrimSpace(in.RollingKey)),
 		Subject:          subject,
 		SuggestedChannel: suggestedCh,
@@ -291,12 +303,14 @@ func createNewDigestPacketTx(tx *sql.Tx, in AppendDigestEventInput, traceKey, ca
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO assistant_digests(
-			id, trace_key, category, archetype, rolling_key, subject, suggested_channel, title, summary, severity,
+			id, trace_key, category, archetype, card_kind, workstream_key, workstream_label, goal_title, due_at,
+			rolling_key, subject, suggested_channel, title, summary, severity,
 			session_id, repo, event_count, latest_event_id, trusted, untrusted_events_json,
 			bindings_json, external_links_json, settle_tier, first_event_at, settle_until,
 			packet_state, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		pkt.ID, pkt.TraceKey, pkt.Category, pkt.Archetype, pkt.RollingKey, pkt.Subject, pkt.SuggestedChannel,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		pkt.ID, pkt.TraceKey, pkt.Category, pkt.Archetype, pkt.CardKind, pkt.WorkstreamKey, pkt.WorkstreamLabel, pkt.GoalTitle, pkt.DueAt,
+		pkt.RollingKey, pkt.Subject, pkt.SuggestedChannel,
 		pkt.Title, pkt.Summary, pkt.Severity, pkt.SessionID, pkt.Repo,
 		pkt.EventCount, pkt.LatestEventID, boolToSQLInt(pkt.Trusted),
 		marshalUntrustedEventsJSON(pkt.UntrustedEvents),
@@ -317,6 +331,28 @@ func createNewDigestPacketTx(tx *sql.Tx, in AppendDigestEventInput, traceKey, ca
 		pkt.RawEvents = []DigestRawEvent{in.RawEvent}
 	}
 	return pkt, true, nil
+}
+
+func applyExistingDigestV9Fields(existing *DigestPacket, in AppendDigestEventInput) {
+	if arch := events.NormalizeArchetype(in.Archetype); arch != "" && existing.Archetype == "" {
+		existing.Archetype = arch
+	}
+	if rk := strings.ToLower(strings.TrimSpace(in.RollingKey)); rk != "" && existing.RollingKey == "" {
+		existing.RollingKey = rk
+	}
+	if existing.CardKind == "" && strings.TrimSpace(in.CardKind) != "" {
+		existing.CardKind = truncateText(strings.ToLower(strings.TrimSpace(in.CardKind)), 48)
+	}
+	if existing.WorkstreamKey == "" && strings.TrimSpace(in.WorkstreamKey) != "" {
+		existing.WorkstreamKey = normalizeWorkstreamKey(in.WorkstreamKey)
+		existing.WorkstreamLabel = truncateText(strings.TrimSpace(in.WorkstreamLabel), 80)
+	}
+	if existing.GoalTitle == "" && strings.TrimSpace(in.GoalTitle) != "" {
+		existing.GoalTitle = truncateText(strings.TrimSpace(in.GoalTitle), 120)
+	}
+	if strings.TrimSpace(in.DueAt) != "" {
+		existing.DueAt = truncateText(strings.TrimSpace(in.DueAt), 64)
+	}
 }
 
 func appendToExistingDigestPacketTx(tx *sql.Tx, existing DigestPacket, in AppendDigestEventInput, maxEvents int, nowISO string) (DigestPacket, bool, error) {
@@ -345,12 +381,7 @@ func appendToExistingDigestPacketTx(tx *sql.Tx, existing DigestPacket, in Append
 	existing.Severity = higherSeverity(existing.Severity, sev)
 	existing.SessionID = cmp.Or(existing.SessionID, strings.TrimSpace(in.SessionID))
 	existing.Repo = cmp.Or(existing.Repo, strings.TrimSpace(in.Repo))
-	if arch := events.NormalizeArchetype(in.Archetype); arch != "" && existing.Archetype == "" {
-		existing.Archetype = arch
-	}
-	if rk := strings.ToLower(strings.TrimSpace(in.RollingKey)); rk != "" && existing.RollingKey == "" {
-		existing.RollingKey = rk
-	}
+	applyExistingDigestV9Fields(&existing, in)
 	if in.Title != "" && len(in.Title) >= len(existing.Title) {
 		existing.Title = truncateText(strings.TrimSpace(in.Title), 160)
 	}
@@ -369,12 +400,14 @@ func appendToExistingDigestPacketTx(tx *sql.Tx, existing DigestPacket, in Append
 
 	if _, err := tx.Exec(
 		`UPDATE assistant_digests
-		 SET archetype = ?, rolling_key = ?, title = ?, summary = ?, severity = ?, session_id = ?, repo = ?,
+		 SET archetype = ?, card_kind = ?, workstream_key = ?, workstream_label = ?, goal_title = ?, due_at = ?,
+		     rolling_key = ?, title = ?, summary = ?, severity = ?, session_id = ?, repo = ?,
 		     event_count = ?, latest_event_id = ?, trusted = ?, untrusted_events_json = ?,
 		     bindings_json = ?, external_links_json = ?, settle_tier = ?, settle_until = ?,
 		     packet_state = ?, defer_until = ?, updated_at = ?
 		 WHERE id = ?`,
-		existing.Archetype, existing.RollingKey, existing.Title, existing.Summary, existing.Severity, existing.SessionID, existing.Repo,
+		existing.Archetype, existing.CardKind, existing.WorkstreamKey, existing.WorkstreamLabel, existing.GoalTitle, existing.DueAt,
+		existing.RollingKey, existing.Title, existing.Summary, existing.Severity, existing.SessionID, existing.Repo,
 		existing.EventCount, existing.LatestEventID, boolToSQLInt(existing.Trusted),
 		marshalUntrustedEventsJSON(existing.UntrustedEvents),
 		marshalDigestJSON(existing.Bindings, "[]"),

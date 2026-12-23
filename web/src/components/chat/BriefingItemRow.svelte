@@ -1,6 +1,7 @@
 <script lang="ts">
   import { relTime } from "../../lib/api";
-  import { openCreateBriefingRuleModal } from "../../lib/chat/briefingActions";
+  import type { BriefingActionOptions } from "../../lib/chat/briefingActions";
+  import { attentionBadgeForItem, isNeedsYou } from "../../lib/chat/briefingDimensions";
   import {
     type BriefingItem,
     briefLineForItem,
@@ -15,22 +16,20 @@
     distinctOpenLoops,
     textOverlaps,
   } from "../../lib/chat/briefingText";
-  import { isPendingSuggestion, type MergeTargetOption, mergeBriefings } from "../../lib/chat/briefingTracks";
-  import { readErrorMessage } from "../../lib/decode";
+  import { isPendingSuggestion, type MergeTargetOption } from "../../lib/chat/briefingTracks";
   import type { ExternalLink } from "../../lib/externalLinks";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
-  import { appStore } from "../../lib/stores/app.svelte";
-  import type { DigestIgnoreScope } from "../../lib/triageTypes";
+  import type { BriefingWorkstream } from "../../lib/triageTypes";
   import Badge from "../Badge.svelte";
-  import BriefingFullTextModal from "./BriefingFullTextModal.svelte";
-  import BriefingItemMenu from "./BriefingItemMenu.svelte";
   import BriefingLinkedChips from "./BriefingLinkedChips.svelte";
   import BriefingLinkGroups from "./BriefingLinkGroups.svelte";
-  import BriefingRankModal from "./BriefingRankModal.svelte";
   import BriefingRollingItems from "./BriefingRollingItems.svelte";
   import BriefingSuggestedActions from "./BriefingSuggestedActions.svelte";
   import BriefingTimeline from "./BriefingTimeline.svelte";
   import BriefingTracksSection from "./BriefingTracksSection.svelte";
+  import BriefingBlockRenderer from "./briefing/BriefingBlockRenderer.svelte";
+  import BriefingCustomSurface from "./briefing/BriefingCustomSurface.svelte";
+  import BriefingRowActionsBar from "./briefing/BriefingRowActionsBar.svelte";
 
   interface Props {
     item: BriefingItem;
@@ -39,22 +38,14 @@
     busy?: boolean;
     urgent?: boolean;
     standalone?: boolean;
+    workstreams?: BriefingWorkstream[];
     mergeTargets?: MergeTargetOption[];
     onFocusTopic?: (topicID: string, channelID?: string) => Promise<void> | void;
     onRefreshBoard?: () => Promise<void> | void;
     onAction: (
       item: BriefingItem,
       action: DigestActionKind,
-      opts?: {
-        hours?: number;
-        scope?: DigestIgnoreScope;
-        onTimeout?: string;
-        forceNewTopic?: boolean;
-        itemText?: string;
-        itemUrl?: string;
-        itemTitle?: string;
-        prompt?: string;
-      },
+      opts?: BriefingActionOptions,
     ) => Promise<void> | void;
   }
 
@@ -65,6 +56,7 @@
     busy = false,
     urgent = false,
     standalone = false,
+    workstreams = [],
     mergeTargets = [],
     onFocusTopic,
     onRefreshBoard,
@@ -73,27 +65,19 @@
 
   let expanded = $state(false);
   let showAllLoops = $state(false);
-  let menuOpen = $state(false);
-  let wrapEl = $state<HTMLDivElement | null>(null);
 
-  function openRuleModal() {
-    closeMenu();
-    openCreateBriefingRuleModal(
-      item,
-      `Filter ${item.group_label || item.category || item.subject}`,
-    );
-  }
-
-  const line = $derived(briefLineForItem(item));
+  const line = $derived(item.goal_title || briefLineForItem(item));
   const sevLower = $derived(item.severity.trim().toLowerCase());
   const isNeedsInput = $derived(item.briefing_state.trim().toLowerCase() === "needs_input");
+  const isActionItem = $derived(urgent || isNeedsYou(item));
+  const recheckHint = $derived(formatBriefingNextCheckHint(item.next_check_at, nowMs));
 
-  const isActionItem = $derived(
-    urgent || item.urgency.trim().toLowerCase() === "action" || sevLower === "warn" || isNeedsInput,
+  const priorityBadge = $derived(
+    priorityBadgeForScore(item.priority_score, item.priority_reason, isActionItem) ||
+      attentionBadgeForItem(item),
   );
 
-  const recheckHint = $derived(formatBriefingNextCheckHint(item.next_check_at, nowMs));
-  const priorityBadge = $derived(priorityBadgeForScore(item.priority_score, item.priority_reason));
+  const cardBlocks = $derived(item.card_blocks ?? []);
 
   const ongoingLinkedTopics = $derived(
     (item.linked_topics ?? []).filter((lt) => lt.status === "ongoing"),
@@ -197,30 +181,8 @@
       : "px-2.5 py-2 flex flex-col gap-1.5 shrink-0 min-w-0 hover:bg-surface-alt/35 transition-colors",
   );
 
-  function closeMenu() {
-    menuOpen = false;
-  }
-
-  function openFullText(initialTab: "details" | "trace" = "details") {
-    closeMenu();
-    appStore.openModal(
-      initialTab === "trace" ? "Briefing Trace" : "Briefing",
-      BriefingFullTextModal,
-      { item, timestamp, initialTab },
-      { wide: true },
-    );
-  }
-
   function dropLink(link: ExternalLink, fullLabel: string) {
     return onAction(item, "drop_item", { itemUrl: link.url, itemTitle: fullLabel });
-  }
-
-  function openRankModal() {
-    closeMenu();
-    appStore.openModal("Rank & Teach Triage", BriefingRankModal, {
-      item,
-      onDone: onRefreshBoard,
-    });
   }
 
   function openLoopLabel(owner?: string) {
@@ -236,44 +198,6 @@
 
     return "Open";
   }
-
-  async function handleMergeInto(target: MergeTargetOption) {
-    closeMenu();
-
-    try {
-      await mergeBriefings(target.id, item.digest_id, "Merged from briefing card menu");
-      appStore.toast(`Merged into "${target.title}"`, "ok");
-      await onRefreshBoard?.();
-    } catch (err) {
-      appStore.toast(readErrorMessage(err), "error");
-    }
-  }
-
-  $effect(() => {
-    if (!menuOpen || typeof document === "undefined") {
-      return;
-    }
-
-    const onDocClick = (ev: MouseEvent) => {
-      if (wrapEl && ev.target instanceof Node && !wrapEl.contains(ev.target)) {
-        menuOpen = false;
-      }
-    };
-
-    const onDocKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        menuOpen = false;
-      }
-    };
-
-    document.addEventListener("click", onDocClick);
-    document.addEventListener("keydown", onDocKey);
-
-    return () => {
-      document.removeEventListener("click", onDocClick);
-      document.removeEventListener("keydown", onDocKey);
-    };
-  });
 </script>
 
 <article class={containerCls}>
@@ -350,18 +274,34 @@
       <button
         type="button"
         class="inline-flex items-center justify-center w-6 h-6 rounded-[6px] border-0 bg-transparent text-[11.5px] text-text-soft hover:text-text hover:bg-surface-alt cursor-pointer"
-        aria-label="Done"
-        title="Mark done (acknowledge read; future updates will resurface)"
+        aria-label="Caught up"
+        title="Caught up — hides until next update (does not close topics)"
         disabled={busy}
-        onclick={() => void onAction(item, "done")}
+        onclick={() => void onAction(item, "ack")}
       >
         ✓
       </button>
     </div>
   </div>
 
+  {#if !expanded && cardBlocks.length > 0}
+    <div class="pl-4 min-w-0">
+      <BriefingBlockRenderer blocks={cardBlocks} compact={true} />
+    </div>
+  {/if}
+
   {#if expanded}
     <div class="flex flex-col gap-2 pl-4 pt-1 text-[11.5px] leading-[1.4] min-w-0">
+      {#if item.ui_surface}
+        <BriefingCustomSurface
+          surface={item.ui_surface}
+          onAction={(prompt) => onAction(item, "investigate", { prompt })}
+        />
+      {/if}
+
+      {#if cardBlocks.length > 0}
+        <BriefingBlockRenderer blocks={cardBlocks} compact={false} />
+      {/if}
       {#if showTopAction}
         <div class="flex flex-wrap items-center gap-1.5 rounded-[6px] bg-surface-alt/70 border border-border-subtle px-2 py-1 min-w-0">
           {#if isNeedsInput}
@@ -498,82 +438,17 @@
         </div>
       {/if}
 
-      <div bind:this={wrapEl} class="relative flex flex-wrap items-center gap-1.5 pt-0.5">
-        <button
-          type="button"
-          class={`btn px-2 py-[2px] text-[11px] ${urgent ? "" : "btn-primary"}`}
-          disabled={busy}
-          onclick={() => void onAction(item, "open_thread")}
-        >
-          {urgent ? "Open Thread" : "Thread"}
-        </button>
-
-        {#if ongoingLinkedTopics.length > 0}
-          <button
-            type="button"
-            class="btn px-2 py-[2px] text-[11px]"
-            disabled={busy}
-            onclick={() => void onAction(item, "open_thread", { forceNewTopic: true })}
-          >
-            New thread
-          </button>
-        {/if}
-
-        {#if !urgent}
-          <button
-            type="button"
-            class="btn px-2 py-[2px] text-[11px]"
-            disabled={busy}
-            onclick={() => void onAction(item, "investigate")}
-          >
-            Investigate
-          </button>
-        {/if}
-
-        <button type="button" class="btn px-2 py-[2px] text-[11px]" onclick={() => openFullText("details")}>
-          Full text
-        </button>
-
-        <button type="button" class="btn px-2 py-[2px] text-[11px]" onclick={() => openFullText("trace")}>
-          Trace
-        </button>
-
-        <button
-          type="button"
-          class="btn px-2 py-[2px] text-[11px]"
-          disabled={busy}
-          onclick={openRankModal}
-        >
-          Rank
-        </button>
-
-        <button
-          type="button"
-          class={`btn px-1.5 py-[2px] text-[11px]${menuOpen ? " bg-accent-soft text-accent-text" : ""}`}
-          aria-label="More briefing actions"
-          aria-haspopup="menu"
-          aria-expanded={menuOpen ? "true" : "false"}
-          disabled={busy}
-          onclick={(ev) => {
-            ev.stopPropagation();
-            menuOpen = !menuOpen;
-          }}
-        >
-          ⋯
-        </button>
-
-        {#if menuOpen}
-          <BriefingItemMenu
-            {item}
-            {mergeTargets}
-            onClose={closeMenu}
-            {onAction}
-            onMergeInto={handleMergeInto}
-            onOpenRank={openRankModal}
-            onOpenRule={openRuleModal}
-          />
-        {/if}
-      </div>
+      <BriefingRowActionsBar
+        {item}
+        {timestamp}
+        {busy}
+        {urgent}
+        hasOngoingTopics={ongoingLinkedTopics.length > 0}
+        {workstreams}
+        {mergeTargets}
+        {onRefreshBoard}
+        {onAction}
+      />
     </div>
   {/if}
 </article>

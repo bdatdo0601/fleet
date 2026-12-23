@@ -151,9 +151,13 @@ func TestBriefingTopicBidirectionalSyncAndMultiTopicSpawning(t *testing.T) {
 	}
 	for _, tid := range []string{strVal(rA["topic_id"]), strVal(rB["topic_id"])} {
 		tp, tErr := eng.store.GetTopic(tid)
-		if tErr != nil || tp.Status != TopicStatusDone {
-			t.Fatalf("expected topic %s closed by ClearLiveBriefingBoard, got %+v err=%v", tid, tp, tErr)
+		if tErr != nil || tp.Status != TopicStatusOngoing {
+			t.Fatalf("expected topic %s to remain ongoing after non-destructive ClearLiveBriefingBoard ack, got %+v err=%v", tid, tp, tErr)
 		}
+	}
+	brClear, bErr := eng.store.GetBriefingItem("br-sync-clear")
+	if bErr != nil || brClear == nil || brClear.State != BriefingStateAcknowledged {
+		t.Fatalf("expected br-sync-clear acknowledged after board clear, got %+v err=%v", brClear, bErr)
 	}
 }
 

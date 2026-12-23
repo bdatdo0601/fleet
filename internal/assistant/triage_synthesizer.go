@@ -29,6 +29,12 @@ func Stage3SynthesizerJSONSchema(batchSize int) map[string]any {
 					"type": "object",
 					"properties": map[string]any{
 						"digest_id":          map[string]any{"type": "string"},
+						"card_kind":          map[string]any{"type": "string"},
+						"attention_kind":     map[string]any{"type": "string", "enum": []string{AttentionNeedsYou, AttentionUpcoming, AttentionInProgress, AttentionWaitingOther, AttentionFYI, AttentionLow}},
+						"workstream_key":     map[string]any{"type": "string"},
+						"workstream_label":   map[string]any{"type": "string"},
+						"goal_title":         map[string]any{"type": "string"},
+						"due_at":             map[string]any{"type": "string"},
 						"headline":           map[string]any{"type": "string"},
 						"summary":            map[string]any{"type": "string"},
 						"live_status":        map[string]any{"type": "string"},
@@ -38,6 +44,8 @@ func Stage3SynthesizerJSONSchema(batchSize int) map[string]any {
 						"facts":              map[string]any{"type": "array", "maxItems": 4, "items": map[string]any{"type": "string"}},
 						"replace_facts":      map[string]any{"type": "boolean"},
 						"open_loops":         map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"ask": map[string]any{"type": "string"}, "owner": map[string]any{"type": "string"}, "by": map[string]any{"type": "string"}}}},
+						"card_blocks":        map[string]any{"type": "array", "maxItems": 8, "items": map[string]any{"type": "object", "properties": map[string]any{"kind": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "tone": map[string]any{"type": "string"}, "data": map[string]any{"type": "object"}}, "required": []string{"kind", "data"}}},
+						"ui_dsl":             map[string]any{"type": "string"},
 						"keep_item_indices":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
 						"track_status":       map[string]any{"type": "string"},
 						"track_status_line":  map[string]any{"type": "string"},
@@ -65,10 +73,21 @@ Return exactly one card per input item, using its digest_id. Omit irrelevant opt
 Produce clean, scannable live Briefing cards with calibrated priority rankings (no muting/dropping).
 
 Rules:
-- headline (<=90 chars, no trailing period): crisp subject + live state.
+- headline (<=90 chars, no trailing period): crisp subject + live state. For agent_work, ALWAYS set goal_title to the stable goal name and keep transient status in live_status/summary.
+- attention_kind (single source of truth for visual emphasis):
+  * "needs_you" — ONLY when the user must reply, decide, review, approve, or unblock.
+  * "upcoming" — scheduled meetings/deadlines/reminders (no immediate blocker).
+  * "in_progress" — active agents, self-fixing errors, or running CI.
+  * "waiting_other" — user already replied or waiting on someone else.
+  * "fyi" — awareness/highlights/rollups requiring no action.
+  * "low" — promos, routine housekeeping, receipts (notify_mode MUST be "silent").
+- workstream_key / workstream_label: pick from the provided active workstreams list whenever one fits; avoid inventing near-duplicate names.
+- card_kind: open string ("meeting", "agent_work", "message_thread", "pr_rollup", "digest_bundle", "billing", "travel", "incident", "custom", etc.).
+- card_blocks: optional composable UI primitives (kind: status_strip | schedule | entity_list | metrics | conversation | vault_notes | checklist | key_values | callout). Use metrics for bills/stats, callout for conflicts/blockers, checklist for tasks.
+- ui_dsl: ONLY emit compact OpenUI DSL for card_kind="custom" or genuinely complex briefings with >=3 heterogeneous tracks.
 - summary (1-2 sentences, <=300 chars): what happened, who is involved, why it matters. Do NOT repeat headline.
 - live_status (<=40 chars): 2-5 word status pill.
-- urgency: "action" (70-100), "fyi" (30-69), "low" (1-29, notify_mode MUST be "silent").
+- urgency: "action" (70-100, when attention_kind="needs_you"), "fyi" (30-69), "low" (1-29, notify_mode MUST be "silent").
 - priority_reason (<=140 chars): why this score was chosen.
 - facts: concrete details NOT already in headline/summary (0-4 bullets <=140 chars). Set replace_facts=true on updates.
 - open_loops: unresolved asks (owner: user|other|unclear).
@@ -173,6 +192,11 @@ func (e *Engine) callStage3SynthesizerLLM(
 		"now":                formatTimerUTC(now.UTC()),
 		"quiet_hours_active": inQuietHours(cfg.Events, now),
 		"items":              views,
+	}
+	if e.store != nil {
+		if wsList, err := e.store.ListWorkstreams(false); err == nil && len(wsList) > 0 {
+			reqBody["workstreams"] = buildWorkstreamPromptViews(wsList)
+		}
 	}
 	if len(userCtx) > 0 {
 		reqBody["user_context"] = userCtx
@@ -370,6 +394,11 @@ func (e *Engine) applyWorkerFindingToBriefing(ctx context.Context, cfg Config, b
 	suggested := e.resolveBriefingSuggestedActions(ctx, cfg, *brief, f.ProposedActions, "")
 	patch := BriefingUpdatePatch{
 		ChannelID:               brief.ChannelID,
+		CardKind:                f.CardKind,
+		AttentionKind:           f.AttentionKind,
+		WorkstreamKey:           f.WorkstreamKey,
+		WorkstreamLabel:         f.WorkstreamLabel,
+		CardBlocks:              f.CardBlocks,
 		Headline:                f.Headline,
 		Summary:                 f.Summary,
 		Facts:                   f.Facts,
@@ -382,9 +411,16 @@ func (e *Engine) applyWorkerFindingToBriefing(ctx context.Context, cfg Config, b
 		SuggestedActions:        suggested,
 		ReplaceSuggestedActions: true,
 	}
+	if f.UIDSL != "" {
+		if surf, rev, sErr := CompileBriefingUISurface(f.UIDSL, cmp.Or(f.Headline, brief.Headline), f.Summary); sErr == nil {
+			patch.UISurface = surf
+			patch.UISurfaceRev = rev
+		}
+	}
 	if f.RecommendedOutcome == "needs_input" {
 		patch.State = BriefingStateNeedsInput
 		patch.Urgency = "action"
+		patch.AttentionKind = AttentionNeedsYou
 	}
 	updated, uErr := e.store.UpdateBriefingFromTriage(brief.ID, patch, "", "")
 	if uErr != nil {
@@ -434,11 +470,17 @@ func (e *Engine) applyWorkerFindingToDigest(ctx context.Context, cfg Config, tCf
 	if f.RecommendedOutcome == "needs_input" {
 		state = BriefingStateNeedsInput
 	}
-	created, cErr := e.store.CreateBriefingItem(BriefingItem{
+	createdItem := BriefingItem{
 		ChannelID:       cmp.Or(pkt.SuggestedChannel, "general"),
 		TraceKey:        pkt.TraceKey,
 		Category:        pkt.Category,
 		Archetype:       pkt.Archetype,
+		CardKind:        cmp.Or(f.CardKind, pkt.CardKind),
+		AttentionKind:   NormalizeAttentionKind(f.AttentionKind),
+		WorkstreamKey:   cmp.Or(f.WorkstreamKey, pkt.WorkstreamKey),
+		WorkstreamLabel: cmp.Or(f.WorkstreamLabel, pkt.WorkstreamLabel),
+		GoalTitle:       pkt.GoalTitle,
+		DueAt:           pkt.DueAt,
 		RollingKey:      pkt.RollingKey,
 		Subject:         pkt.Subject,
 		Severity:        pkt.Severity,
@@ -451,6 +493,7 @@ func (e *Engine) applyWorkerFindingToDigest(ctx context.Context, cfg Config, tCf
 		Summary:         cmp.Or(f.Summary, pkt.Summary),
 		Facts:           f.Facts,
 		OpenLoops:       f.OpenLoops,
+		CardBlocks:      SanitizeBriefingBlocks(f.CardBlocks),
 		ExternalLinks:   append(pkt.ExternalLinks, f.ExternalLinks...),
 		Bindings:        pkt.Bindings,
 		UntrustedEvents: pkt.UntrustedEvents,
@@ -459,7 +502,14 @@ func (e *Engine) applyWorkerFindingToDigest(ctx context.Context, cfg Config, tCf
 		ExpiresAt:       resolveBriefingTTLHours(tCfg, pkt.Category, urgency),
 		CreatedAt:       nowISO,
 		UpdatedAt:       nowISO,
-	}, pkt.ID, BriefingDigestRoleCreated)
+	}
+	if f.UIDSL != "" {
+		if surf, rev, sErr := CompileBriefingUISurface(f.UIDSL, createdItem.Headline, createdItem.Summary); sErr == nil {
+			createdItem.UISurface = surf
+			createdItem.UISurfaceRev = rev
+		}
+	}
+	created, cErr := e.store.CreateBriefingItem(createdItem, pkt.ID, BriefingDigestRoleCreated)
 	if cErr != nil {
 		return
 	}

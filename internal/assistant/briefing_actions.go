@@ -17,6 +17,7 @@ type DigestActionOptions struct {
 	Prompt        string
 	MessageID     int64
 	Hours         int
+	UntilPreset   string // tomorrow_morning | next_briefing
 	Scope         string // item | source
 	WaitFor       string
 	OnTimeout     string // re_evaluate | surface | noise
@@ -119,6 +120,28 @@ func (e *Engine) ExecuteDigestAction(
 }
 
 // ExecuteDigestActionWithOptions dispatches one Briefing action (`done`, `snooze`/`defer`, `add_rule`/`ignore_events`, `open_thread`, `investigate`).
+func normalizeDigestActionVerb(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "dismiss", "resolve":
+		return "done"
+	case "defer":
+		return "snooze"
+	case "ignore_events":
+		return "add_rule"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func shouldDistillAfterAction(cleanAction string) bool {
+	switch cleanAction {
+	case "done", "ack", "caught_up", "reopen", "undo", "mute_thread":
+		return false
+	default:
+		return true
+	}
+}
+
 func (e *Engine) ExecuteDigestActionWithOptions(ctx context.Context, id string, opts DigestActionOptions) (map[string]any, error) {
 	if e == nil || e.store == nil {
 		return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
@@ -130,15 +153,7 @@ func (e *Engine) ExecuteDigestActionWithOptions(ctx context.Context, id string, 
 	if item == nil {
 		return nil, newErr(fmt.Sprintf("briefing %q not found", id), http.StatusNotFound)
 	}
-	cleanAction := strings.ToLower(strings.TrimSpace(opts.Action))
-	switch cleanAction {
-	case "dismiss":
-		cleanAction = "done"
-	case "defer":
-		cleanAction = "snooze"
-	case "ignore_events":
-		cleanAction = "add_rule"
-	}
+	cleanAction := normalizeDigestActionVerb(opts.Action)
 
 	now := e.nowUTC()
 	nowISO := formatTimerUTC(now.UTC())
@@ -150,6 +165,14 @@ func (e *Engine) ExecuteDigestActionWithOptions(ctx context.Context, id string, 
 		actErr error
 	)
 	switch cleanAction {
+	case "ack", "caught_up":
+		res, actErr = e.execBriefingAck(item, chID, cleanNote, nowISO)
+	case "reopen", "undo":
+		res, actErr = e.execBriefingReopen(item, chID, nowISO)
+	case "watch":
+		res, actErr = e.execBriefingWatch(item, opts, now, nowISO)
+	case "mute_thread":
+		res, actErr = e.execBriefingMuteThread(ctx, item, chID, cleanNote, nowISO)
 	case "done":
 		res, actErr = e.execBriefingDone(ctx, item, chID, cleanNote, nowISO)
 	case "snooze":
@@ -172,10 +195,128 @@ func (e *Engine) ExecuteDigestActionWithOptions(ctx context.Context, id string, 
 	if actErr != nil {
 		return nil, actErr
 	}
-	if cleanAction != "done" {
+	if shouldDistillAfterAction(cleanAction) {
 		e.maybeDistillTriagePolicyAsync(ctx)
 	}
 	return res, nil
+}
+
+func (e *Engine) execBriefingAck(item *BriefingItem, chID, cleanNote, nowISO string) (map[string]any, error) {
+	reason := cmp.Or(cleanNote, "Caught up")
+	updated, err := e.store.AcknowledgeBriefingItem(item.ID, reason, nowISO)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		BriefingID: updated.ID,
+		Stage:      DecisionStageUser,
+		Outcome:    "acknowledged",
+		ActorType:  ActorTypeUser,
+		ActorID:    "user",
+		Reason:     reason,
+		ChannelID:  chID,
+		CreatedAt:  nowISO,
+	})
+	e.signalReceiptKeys(receiptKey("briefing", updated.ID))
+	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "acknowledged", "item": updated}})
+	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "id": updated.ID, "action": "ack"}})
+	return map[string]any{"ok": true, "action": "ack", "briefing_id": updated.ID, "item": updated}, nil
+}
+
+func (e *Engine) execBriefingReopen(item *BriefingItem, chID, nowISO string) (map[string]any, error) {
+	updated, err := e.store.ReopenBriefingItem(item.ID, nowISO)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		BriefingID: updated.ID,
+		Stage:      DecisionStageUser,
+		Outcome:    "reopened",
+		ActorType:  ActorTypeUser,
+		ActorID:    "user",
+		Reason:     "Reopened by user",
+		ChannelID:  chID,
+		CreatedAt:  nowISO,
+	})
+	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "reopened", "item": updated}})
+	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "id": updated.ID, "action": "reopen"}})
+	return map[string]any{"ok": true, "action": "reopen", "briefing_id": updated.ID, "item": updated}, nil
+}
+
+func (e *Engine) execBriefingWatch(item *BriefingItem, opts DigestActionOptions, now time.Time, nowISO string) (map[string]any, error) {
+	cond := cmp.Or(strings.TrimSpace(opts.WaitFor), strings.TrimSpace(opts.Note), "Watching until next update")
+	updated, err := e.store.UpdateBriefingFromTriage(item.ID, BriefingUpdatePatch{
+		State:          BriefingStateWatching,
+		AttentionKind:  AttentionWaitingOther,
+		Urgency:        "fyi",
+		LiveStatus:     "Watching for next update",
+		WatchCondition: cond,
+		NextCheckAt:    formatTimerUTC(now.UTC().Add(30 * time.Minute)),
+	}, "", "")
+	if err != nil {
+		return nil, err
+	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		BriefingID: updated.ID,
+		Stage:      DecisionStageUser,
+		Outcome:    "watching",
+		ActorType:  ActorTypeUser,
+		ActorID:    "user",
+		Reason:     cond,
+		ChannelID:  updated.ChannelID,
+		CreatedAt:  nowISO,
+	})
+	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "watching", "item": updated}})
+	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "id": updated.ID, "action": "watch"}})
+	return map[string]any{"ok": true, "action": "watch", "briefing_id": updated.ID, "item": updated}, nil
+}
+
+func (e *Engine) execBriefingMuteThread(ctx context.Context, item *BriefingItem, chID, cleanNote, nowISO string) (map[string]any, error) {
+	reason := cmp.Or(cleanNote, "Muted this thread")
+	var matchExpr string
+	switch {
+	case item.TraceKey != "":
+		matchExpr = fmt.Sprintf(`trace_key == %q`, item.TraceKey)
+	case item.Subject != "" && !sharedSubject(item.Subject):
+		matchExpr = fmt.Sprintf(`subject == %q`, item.Subject)
+	}
+	var rule *TriageRule
+	if matchExpr != "" {
+		r, rErr := e.store.UpsertTriageRule(TriageRule{
+			Name:      "Mute thread: " + truncateText(cmp.Or(item.GoalTitle, item.Headline, item.Subject, item.ID), 48),
+			Enabled:   true,
+			Origin:    TriageRuleOriginUser,
+			MatchExpr: matchExpr,
+			Action:    TriageRuleActionResolveBriefing,
+			Reason:    reason,
+		})
+		if rErr == nil {
+			rule = &r
+		}
+	}
+	updated, err := e.store.ResolveBriefingItem(item.ID, BriefingStateDismissed, "user_mute_thread", reason, "")
+	if err != nil {
+		return nil, err
+	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		BriefingID: updated.ID,
+		Stage:      DecisionStageUser,
+		Outcome:    "user_muted_thread",
+		ActorType:  ActorTypeUser,
+		ActorID:    "user",
+		Reason:     reason,
+		ChannelID:  chID,
+		CreatedAt:  nowISO,
+	})
+	e.refreshBriefingSeedMessages(updated.ID)
+	e.closeLinkedTopicsForBriefing(ctx, updated.ID)
+	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "muted_thread", "item": updated}})
+	e.publishEvent(StreamEvent{Type: "attention_updated", Data: map[string]any{"kind": "briefing", "id": updated.ID, "action": "mute_thread"}})
+	resp := map[string]any{"ok": true, "action": "mute_thread", "briefing_id": updated.ID, "item": updated}
+	if rule != nil {
+		resp["rule"] = *rule
+	}
+	return resp, nil
 }
 
 func (e *Engine) execBriefingDone(ctx context.Context, item *BriefingItem, chID, cleanNote, nowISO string) (map[string]any, error) {
@@ -207,13 +348,25 @@ func (e *Engine) execBriefingDone(ctx context.Context, item *BriefingItem, chID,
 	return map[string]any{"ok": true, "action": "done", "briefing_id": updated.ID, "item": updated}, nil
 }
 
-func (e *Engine) execBriefingSnooze(item *BriefingItem, opts DigestActionOptions, now time.Time) (map[string]any, error) {
+func resolveSnoozeUntil(now time.Time, opts DigestActionOptions) (string, string) {
+	switch strings.ToLower(strings.TrimSpace(opts.UntilPreset)) {
+	case "tomorrow_morning":
+		next := now.AddDate(0, 0, 1)
+		tmrw := time.Date(next.Year(), next.Month(), next.Day(), 9, 0, 0, 0, now.Location())
+		return formatTimerUTC(tmrw.UTC()), "Snoozed until tomorrow 9:00"
+	case "next_briefing":
+		return formatTimerUTC(now.UTC().Add(4 * time.Hour)), "Deferred to next briefing"
+	}
 	hours := opts.Hours
 	if hours <= 0 {
 		hours = 4
 	}
 	hours = min(hours, 168)
-	snoozedUntil := formatTimerUTC(now.UTC().Add(time.Duration(hours) * time.Hour))
+	return formatTimerUTC(now.UTC().Add(time.Duration(hours) * time.Hour)), fmt.Sprintf("Snoozed %dh", hours)
+}
+
+func (e *Engine) execBriefingSnooze(item *BriefingItem, opts DigestActionOptions, now time.Time) (map[string]any, error) {
+	snoozedUntil, defaultReason := resolveSnoozeUntil(now, opts)
 	updated, err := e.store.SnoozeBriefingItem(item.ID, snoozedUntil)
 	if err != nil {
 		return nil, err
@@ -224,7 +377,7 @@ func (e *Engine) execBriefingSnooze(item *BriefingItem, opts DigestActionOptions
 		Outcome:    "snoozed",
 		ActorType:  ActorTypeUser,
 		ActorID:    "user",
-		Reason:     cmp.Or(opts.Note, fmt.Sprintf("Snoozed %dh", hours)),
+		Reason:     cmp.Or(opts.Note, defaultReason),
 		ChannelID:  updated.ChannelID,
 		CreatedAt:  formatTimerUTC(now.UTC()),
 	})

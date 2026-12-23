@@ -538,7 +538,7 @@ func TestUpdateBriefingReplacesOpenLoops(t *testing.T) {
 		Summary:   "Initial CI run started.",
 		OpenLoops: []PacketOpenLoop{{Ask: "Old job check", Owner: "other"}, {Ask: "Wait for merge", Owner: "other"}},
 	}, tCfg, now)
-	created, _, err := eng.persistBriefingMutation(tCfg, nil, pkt, triageDecisionItem{
+	created, _, err := eng.persistBriefingMutation(t.Context(), tCfg, nil, pkt, triageDecisionItem{
 		Action:   "create_briefing",
 		Headline: "PR #274 CI running",
 		Summary:  "Initial CI run started.",
@@ -563,7 +563,7 @@ func TestUpdateBriefingReplacesOpenLoops(t *testing.T) {
 	if !updatePrep.replaceLoops {
 		t.Fatalf("expected replaceLoops=true when dec.OpenLoops is explicitly present")
 	}
-	updated, _, err := eng.persistBriefingMutation(tCfg, &created, pkt2, updateDec, updatePrep, "general", formatTimerUTC(now.Add(time.Minute)))
+	updated, _, err := eng.persistBriefingMutation(t.Context(), tCfg, &created, pkt2, updateDec, updatePrep, "general", formatTimerUTC(now.Add(time.Minute)))
 	if err != nil {
 		t.Fatalf("update briefing failed: %v", err)
 	}
@@ -588,7 +588,7 @@ func TestUpdateBriefingReplacesOpenLoops(t *testing.T) {
 	if !clearPrep.replaceLoops || len(clearPrep.loops) != 0 {
 		t.Fatalf("expected explicit empty open_loops to clear without packet summary fallback, got replace=%v loops=%+v", clearPrep.replaceLoops, clearPrep.loops)
 	}
-	cleared, _, err := eng.persistBriefingMutation(tCfg, &updated, pkt3, clearDec, clearPrep, "general", formatTimerUTC(now.Add(2*time.Minute)))
+	cleared, _, err := eng.persistBriefingMutation(t.Context(), tCfg, &updated, pkt3, clearDec, clearPrep, "general", formatTimerUTC(now.Add(2*time.Minute)))
 	if err != nil {
 		t.Fatalf("clear briefing loops failed: %v", err)
 	}
