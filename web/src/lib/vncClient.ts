@@ -1,4 +1,35 @@
 import RFB from '@novnc/novnc';
+import { isJsonObject, isNumber, isString, type JsonObject } from './decode';
+
+export interface VncEndpointInfo {
+  vnc_url: string;
+  vnc_addr: string;
+  vnc_port: number;
+}
+
+export function parseVncEndpoints(raw: JsonObject | undefined) {
+  const map = new Map<string, VncEndpointInfo>();
+
+  if (!raw) {
+    return map;
+  }
+
+  for (const [leaseId, entry] of Object.entries(raw)) {
+    if (!isJsonObject(entry)) {
+      continue;
+    }
+
+    const vncUrl = isString(entry.vnc_url) ? entry.vnc_url : '';
+    const vncAddr = isString(entry.vnc_addr) ? entry.vnc_addr : '';
+    const vncPort = isNumber(entry.vnc_port) ? entry.vnc_port : 0;
+
+    if (vncUrl && vncAddr && vncPort > 0) {
+      map.set(leaseId, { vnc_url: vncUrl, vnc_addr: vncAddr, vnc_port: vncPort });
+    }
+  }
+
+  return map;
+}
 
 export type VncCredentialType = 'username' | 'password' | 'target';
 

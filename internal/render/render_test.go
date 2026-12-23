@@ -201,6 +201,9 @@ func TestRenderDisconnectInvalidAndManagedOutboundScope(t *testing.T) {
 			t.Fatalf("hardened lighthouse config must not contain %q:\n%s", forbid, lhHard)
 		}
 	}
+	if !strings.Contains(lhHard, "port: 5901-5999") {
+		t.Fatalf("hardened lighthouse config must allow leased VNC TCP proxy range 5901-5999:\n%s", lhHard)
+	}
 	wsHard, err := RenderForDevice("mac", "workstation", hardenedSettings, nil, "")
 	if err != nil {
 		t.Fatal(err)
@@ -209,5 +212,8 @@ func TestRenderDisconnectInvalidAndManagedOutboundScope(t *testing.T) {
 		if strings.Contains(wsHard, forbid) {
 			t.Fatalf("hardened workstation config must not contain %q:\n%s", forbid, wsHard)
 		}
+	}
+	if !strings.Contains(wsHard, "port: 5901-5999") {
+		t.Fatalf("hardened workstation config must allow leased VNC TCP proxy range 5901-5999 to lighthouse:\n%s", wsHard)
 	}
 }

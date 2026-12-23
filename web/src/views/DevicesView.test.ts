@@ -992,4 +992,234 @@ describe('DevicesView', () => {
 
     expect(sentCreds).toEqual([{ password: 'vncpass' }]);
   });
+
+  it('renders Remote Access Guide snippets, updates commands on device change, and switches tabs', async () => {
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: [] })),
+      http.get('/v1/vnc/leases', () => HttpResponse.json({ leases: [], online_agents: ['mbp'] })),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          ca_id: 'ca-test',
+          devices: [
+            {
+              name: 'mbp',
+              ip: '10.213.0.5',
+              kind: 'mac',
+              group: 'workstation',
+              profile: 'personal',
+              tags: [],
+              last_seen: '2026-12-22T05:00:00Z',
+              not_after: '2027-03-22T00:00:00Z',
+              client_version: 'go/1234567',
+            },
+            {
+              name: 'mbpppf2',
+              ip: '10.213.0.6',
+              kind: 'mac',
+              group: 'workstation',
+              profile: 'work',
+              tags: [],
+              last_seen: '2026-12-22T05:00:00Z',
+              not_after: '2027-03-22T00:00:00Z',
+              client_version: 'go/1234567',
+            },
+            {
+              name: 'phone',
+              ip: '10.213.0.3',
+              kind: 'mobile',
+              group: 'mobile-admin',
+              profile: 'personal',
+              tags: [],
+              last_seen: '2026-12-22T05:00:00Z',
+              not_after: '2027-12-22T00:00:00Z',
+              client_version: '-',
+            },
+            {
+              name: 'oldmac',
+              ip: '10.213.0.9',
+              kind: 'mac',
+              group: 'workstation',
+              profile: 'personal',
+              tags: [],
+              last_seen: '2026-12-01T05:00:00Z',
+              not_after: '2027-03-22T00:00:00Z',
+              revoked_at: '2026-12-10T00:00:00Z',
+              client_version: 'go/1234567',
+            },
+          ],
+        })
+      )
+    );
+
+    window.location.hash = '#devices';
+    await appStore.refresh();
+
+    render(DevicesView);
+
+    const heading = await screen.findByRole('heading', { name: /Remote Access Guide/i });
+    const section = heading.closest('section');
+    expect(section).toBeTruthy();
+
+    if (!section) {
+      return;
+    }
+
+    const picker = within(section).getByLabelText<HTMLSelectElement>('Target device for commands');
+    const options = Array.from(picker.options).map((o) => o.value);
+    expect(options).toEqual(['mbp', 'mbpppf2']);
+    expect(within(section).getByText('vnc-agent online')).toBeTruthy();
+    expect(within(section).getByText('fleet rex connect mbp')).toBeTruthy();
+    expect(within(section).getByText('fleet rex connect mbp --allow-app')).toBeTruthy();
+
+    await fireEvent.change(picker, { target: { value: 'mbpppf2' } });
+    expect(within(section).getByText('vnc-agent offline')).toBeTruthy();
+    expect(within(section).getByText('fleet rex connect mbpppf2')).toBeTruthy();
+
+    await fireEvent.click(within(section).getByRole('tab', { name: 'VNC (Screen)' }));
+    expect(within(section).getByText('fleet vnc connect mbpppf2')).toBeTruthy();
+    expect(within(section).getByText('sudo fleet vnc harden-firewall')).toBeTruthy();
+
+    await fireEvent.click(within(section).getByRole('tab', { name: 'SSH' }));
+    expect(within(section).getByText('fleet ssh-login')).toBeTruthy();
+    expect(within(section).getByText('ssh 10.213.0.6')).toBeTruthy();
+
+    await fireEvent.click(within(section).getByRole('tab', { name: 'Setup & Checks' }));
+    expect(within(section).getByText(/Remote Management overrides Screen Sharing/i)).toBeTruthy();
+    expect(within(section).getByText(/kickstart -activate -configure/i)).toBeTruthy();
+  });
+
+  it('offers 30m VNC duration even on 15m break-glass trust and supports Unlock for VNC App link', async () => {
+    let rfbCreated = 0;
+
+    setVncRfbFactoryForTest(() => {
+      rfbCreated += 1;
+
+      return {
+        scaleViewport: false,
+        clipViewport: false,
+        dragViewport: false,
+        resizeSession: false,
+        showDotCursor: false,
+        viewOnly: false,
+        addEventListener() {
+          return undefined;
+        },
+        sendCredentials() {
+          return undefined;
+        },
+        sendKey() {
+          return undefined;
+        },
+        sendCtrlAltDel() {
+          return undefined;
+        },
+        clipboardPasteFrom() {
+          return undefined;
+        },
+        focus() {
+          return undefined;
+        },
+        blur() {
+          return undefined;
+        },
+        disconnect() {
+          return undefined;
+        },
+      };
+    });
+
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: [] })),
+      http.get('/v1/vnc/leases', () => HttpResponse.json({ leases: [], online_agents: ['mbp'] })),
+      http.get('/v1/rex/trust', () =>
+        HttpResponse.json({
+          score: 50,
+          tier: 'break_glass',
+          allowed: true,
+          max_ttl_minutes: 15,
+          idle_timeout_minutes: 10,
+          factors: [],
+        })
+      ),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          ca_id: 'ca-test',
+          devices: [
+            {
+              name: 'mbp',
+              ip: '10.213.0.5',
+              kind: 'mac',
+              group: 'workstation',
+              profile: 'personal',
+              tags: [],
+              last_seen: '2026-12-22T05:00:00Z',
+              not_after: '2027-03-22T00:00:00Z',
+              client_version: 'go/1234567',
+            },
+          ],
+        })
+      )
+    );
+
+    const createReq = mockPostJson('/v1/vnc/leases', {
+      lease: {
+        id: 'vnc-app-1',
+        service: 'vnc',
+        caller_device: 'ipadpro',
+        caller_ip: '10.213.0.7',
+        caller_sub: 'owner',
+        target_device: 'mbp',
+        auth_mode: 'oidc_session',
+        trust_score: 50,
+        trust_tier: 'break_glass',
+        trust_factors: [],
+        created_at: '2026-12-22T15:00:00Z',
+        expires_at: '2026-12-22T15:30:00Z',
+        idle_timeout_sec: 1800,
+        last_activity_at: '2026-12-22T15:00:00Z',
+      },
+      ws_path: '/v1/vnc/ws?lease_id=vnc-app-1',
+      vnc_url: 'vnc://vnc-mbp.fleet.example.com:5905',
+      vnc_addr: 'vnc-mbp.fleet.example.com:5905',
+      vnc_port: 5905,
+    });
+
+    window.location.hash = '#devices';
+    await appStore.refresh();
+
+    render(DevicesView);
+    render(ModalHost);
+
+    const table = await screen.findByRole('table');
+    await fireEvent.click(within(table).getByRole('button', { name: 'VNC' }));
+
+    const dialog = await screen.findByRole('dialog');
+
+    const durationSelect =
+      await within(dialog).findByLabelText<HTMLSelectElement>(/Lease Duration/i);
+
+    const options = Array.from(durationSelect.options).map((o) => o.value);
+    expect(options).toContain('30');
+    expect(durationSelect.value).toBe('30');
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Unlock for VNC App' }));
+    const sent = await createReq;
+    expect(sent).toEqual({
+      target_device: 'mbp',
+      ttl_minutes: 30,
+      auth_mode: 'oidc_session',
+    });
+
+    const appLink = await within(dialog).findByRole('link', { name: 'Open VNC App' });
+    expect(appLink.getAttribute('href')).toBe('vnc://vnc-mbp.fleet.example.com:5905');
+    expect(within(dialog).getByRole('button', { name: 'Copy Address' })).toBeTruthy();
+    expect(rfbCreated).toBe(0);
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Open in Browser (noVNC)' }));
+    await waitFor(() => {
+      expect(rfbCreated).toBe(1);
+    });
+  });
 });

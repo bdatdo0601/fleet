@@ -121,6 +121,7 @@ func (f *Fleet) DNSRecords() (tlsdns.DNSSnapshot, error) {
 		records[lowerName+"."+cfg.Domain] = d.IP
 		if d.Kind == "mac" || d.Kind == "lighthouse" {
 			records["rex-"+lowerName+"."+cfg.Domain] = paths.LighthouseIP
+			records["vnc-"+lowerName+"."+cfg.Domain] = paths.LighthouseIP
 		}
 	}
 	if installedPlugins, pErr := plugins.LoadAll(f.Root); pErr == nil {

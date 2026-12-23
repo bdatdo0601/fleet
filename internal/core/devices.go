@@ -23,6 +23,9 @@ func normalizeApproveOpts(opts ApproveOpts) (ApproveOpts, error) {
 	if paths.ReserveRexPrefix(opts.Name) {
 		return opts, newFleetErr("device names cannot start with reserved prefix 'rex-'", 400)
 	}
+	if paths.ReserveVNCPrefix(opts.Name) {
+		return opts, newFleetErr("device names cannot start with reserved prefix 'vnc-'", 400)
+	}
 	if opts.Kind != "mac" && opts.Kind != "mobile" {
 		return opts, newFleetErr(fmt.Sprintf("unknown kind %q", opts.Kind), 400)
 	}

@@ -155,7 +155,7 @@ func validateEdgeConfig(edge *EdgeConfig, svc *ServiceConfig) error {
 		if !paths.NamePattern.MatchString(sub) {
 			return fmt.Errorf("invalid edge.subdomain %q", edge.Subdomain)
 		}
-		if reservedSubdomains[sub] || paths.ReserveRexPrefix(sub) {
+		if reservedSubdomains[sub] || paths.ReserveRexPrefix(sub) || paths.ReserveVNCPrefix(sub) {
 			return fmt.Errorf("edge.subdomain %q is reserved", sub)
 		}
 		if svc == nil || strings.TrimSpace(svc.Upstream) == "" {
