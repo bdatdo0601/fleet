@@ -172,8 +172,9 @@ func wantsJSONAuthError(r *http.Request, isPlugin bool) bool {
 	if !isPlugin && strings.HasPrefix(r.URL.Path, "/v1/") {
 		return true
 	}
+	sfm := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")))
 	sfd := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")))
-	if sfd != "" && sfd != "document" && sfd != "iframe" {
+	if sfm != "navigate" && sfd != "" && sfd != "document" && sfd != "iframe" && sfd != "frame" && sfd != "fencedframe" && sfd != "nested-document" {
 		return true
 	}
 	accept := strings.ToLower(r.Header.Get("Accept"))
@@ -589,6 +590,7 @@ func respondUnauthenticatedEdge(w http.ResponseWriter, r *http.Request, st edgeA
 	if !strings.EqualFold(r.Host, authHost) {
 		target = "https://" + authHost + target
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
